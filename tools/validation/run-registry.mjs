@@ -282,7 +282,7 @@ function appendTail(buf, chunk) {
  * leftovers. `onStdout(chunk)` may return a number to re-arm the kill timer
  * (batched chunks use it to give every file its own budget).
  */
-function runProcess(cmd, args, { cwd, timeoutMs, env = null, onStdout = null }) {
+function runProcess(cmd, args, { cwd, timeoutMs, env = null, onStdout = null, native = false }) {
   return new Promise((resolve) => {
     const started = Date.now();
     let out = Buffer.alloc(0);
@@ -302,7 +302,16 @@ function runProcess(cmd, args, { cwd, timeoutMs, env = null, onStdout = null }) 
         try { child.kill('SIGKILL'); } catch { /* already gone */ }
       }
     };
-    const arm = (ms) => setTimeout(() => { timedOut = true; kill(); }, ms);
+    const arm = (ms) => setTimeout(() => {
+      timedOut = true;
+      // Native compilers own their linker groups. Let the runner stop them
+      // and clean its workspace before enforcing the outer hard deadline.
+      if (native && process.platform !== 'win32' && child.kill('SIGTERM')) {
+        timer = setTimeout(kill, 2000);
+      } else {
+        kill();
+      }
+    }, ms);
     let timer = arm(timeoutMs);
     child.stdout.on('data', (c) => {
       out = appendTail(out, c);
@@ -512,6 +521,7 @@ export async function runRegistry({
         const proc = await runProcess(command.cmd, command.args, {
           cwd,
           timeoutMs: budgetOf(entry),
+          native: entry.runner === 'cpp-native',
           env: childEnv,
         });
         detail = { ...classifyResult(entry, proc, now), durationMs: proc.durationMs };

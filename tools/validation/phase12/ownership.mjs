@@ -129,7 +129,7 @@ export function inventoryFromGit(baseSha, headSha, root = ROOT) {
 
 export function inventoryDigest(files) {
   const crypto = awaitImportCrypto();
-  return crypto.createHash('sha256').update([...new Set(files.map(normalize).filter(Boolean))].sort().join('\n')).digest('hex');
+  return crypto.createHash('sha256').update([...new Set(files.map(normalize).filter(Boolean))].sort().join('\0')).digest('hex');
 }
 
 function awaitImportCrypto() {

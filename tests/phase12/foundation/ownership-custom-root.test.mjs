@@ -4,7 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
-import { inventoryFromGit } from '../../../tools/validation/phase12/ownership.mjs';
+import { inventoryDigest, inventoryFromGit } from '../../../tools/validation/phase12/ownership.mjs';
+
+assert.notEqual(inventoryDigest(['a\nb', 'c']), inventoryDigest(['a', 'b\nc']));
+assert.equal(inventoryDigest(['a', 'b']), inventoryDigest(['b', 'a', 'a']));
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phase12-ownership-root-'));
 
