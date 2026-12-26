@@ -2832,6 +2832,10 @@ function renderExplorer(app, router, route, routeContext = {}) {
         column.dataset.column = key;
         columns.append(column);
       }
+      // Where the menu of orders has no room, its fourth order stands here.
+      const priority = uiButton(text('優先度', 'Rank'), { cls: 'nt-column', pressed: sortMode === 'priority', ariaLabel: text('優先度順', 'Sort by priority'), onClick: () => { sortSelect.value = 'priority'; sortSelect.dispatchEvent(new Event('change')); } });
+      priority.dataset.column = 'priority';
+      columns.append(priority);
       content.append(columns);
     } else {
       const columns = indexColumns(scope);
@@ -6322,21 +6326,36 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
   fn.addEventListener('click', onFnClick, sigOpts);
   detachFns.push(() => fn.removeEventListener?.('click', onFnClick));
 
+  const openPseudocode = (target, addr) => {
+    if (target == null) {
+      toast(text('この位置の関数を特定できませんでした。', 'Could not identify a function at this address.'));
+      return;
+    }
+    const targetBig = BigInt(target);
+    const query = addr != null && BigInt(addr) !== targetBig ? ('?addr=' + BigInt(addr).toString()) : '';
+    if (addr != null) setSyncAddress(app, targetBig, addr);
+    router.navigate('/function/' + targetBig.toString() + '/pseudocode' + query);
+  };
   const pseudo = uiButton(text('疑似C', 'Pseudo-C'), {
     cls: 'addr-pseudo',
     ariaLabel: text('現在の関数を疑似Cで開く', 'Open current function as pseudocode'),
-    onClick: () => requireFile(app, () => {
-      const target = fnStart ?? currentFunctionAddr(app);
-      if (target == null) {
-        toast(text('この位置の関数を特定できませんでした。', 'Could not identify a function at this address.'));
-        return;
-      }
-      const targetBig = BigInt(target);
-      const query = curAddr != null && BigInt(curAddr) !== targetBig ? ('?addr=' + BigInt(curAddr).toString()) : '';
-      if (curAddr != null) setSyncAddress(app, targetBig, curAddr);
-      router.navigate('/function/' + targetBig.toString() + '/pseudocode' + query);
-    }),
+    onClick: () => requireFile(app, () => openPseudocode(fnStart ?? currentFunctionAddr(app), curAddr)),
   });
+  // REG-INSPECTOR-ADDRESS (#10182): the pane below the code keeps explaining
+  // the selected line after it has scrolled away, while this bar moves on to
+  // the top line. Its buttons name their own address: with 0x490 explained
+  // and 0x7000 on top, 「書き換え」 must patch 0x490, never 0x7000.
+  const onLineAction = (event) => {
+    const { action, address } = event.detail || {};
+    if (typeof address !== 'bigint') return;
+    requireFile(app, () => {
+      if (action === 'xrefs') showXrefs(app, address);
+      else if (action === 'patch') inlinePatchAddress(app, address);
+      else if (action === 'pseudo') openPseudocode(app.symbols?.functionAt?.(address)?.start ?? app.symbols?.functionStartAt?.(address) ?? null, address);
+    });
+  };
+  addrbar.addEventListener('hex:line-action', onLineAction, sigOpts);
+  detachFns.push(() => addrbar.removeEventListener?.('hex:line-action', onLineAction));
   pseudo.hidden = true;
   pseudo.title = text('現在の関数を疑似Cで開く (Space)', 'Open current function as pseudocode (Space)');
 

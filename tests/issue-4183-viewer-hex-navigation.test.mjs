@@ -105,4 +105,21 @@ for (const words of [2, 4]) {
   assert.equal(viewer.selectedRow - viewer.topRow(), 10);
 }
 
+// REG-JUMP-LABEL (#10182): a recycled row that showed "b #0x2000" must not keep
+// loc_2000 when it is painted as "bl #0x2000", nor the other way round.
+{
+  const viewer = makeViewer('asm', 4, { size: 0x800n });
+  viewer.symbols = { functionCount: 0, nameAt: () => '' };
+  const node = () => ({ dataset: {}, classList: { add() {} }, children: [], textContent: '', appendChild(child) { this.children.push(child); return child; } });
+  const before = globalThis.document;
+  globalThis.document = { createElement: node, createTextNode: (text) => ({ textContent: text }) };
+  try {
+    const row = { _o: node() };
+    const label = (mn) => { row._o.children = []; viewer._setOps(row, '#0x2000', mn); return row._o.children[0]?.textContent; };
+    assert.equal(label('b'), 'loc_2000');
+    assert.equal(label('bl'), 'sub_2000');
+    assert.equal(label('b'), 'loc_2000');
+  } finally { globalThis.document = before; }
+}
+
 console.log('Issue #4183 viewer hex navigation regression passed');

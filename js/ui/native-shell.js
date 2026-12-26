@@ -1,9 +1,9 @@
-// @ts-nocheck
+// @ts-check
 /*
  * Native shell: arranges the existing parts the way a desktop or tablet app
  * does. Nothing is reimplemented here. The navigation, the file name, the
  * assistant button and the actions of the address bar are the same elements
- * (or press the same elements); this file only decides where they stand.
+ * (or ask the address bar to act); this file only decides where they stand.
  *
  *  - wide windows: navigation leaves the toolbar for a column of its own, the
  *    toolbar names what is open, and one pane below the code explains the
@@ -45,13 +45,18 @@ export function installNativeShell(app, ui) {
   shell.append(inspector);
 
   const text = (selector) => shell.querySelector(selector)?.textContent || '';
-  // The same buttons as in the address bar, so there is one behaviour.
-  const press = (selector) => () => shell.querySelector(selector)?.click();
-  const action = (glyph, label, selector) => {
+  // The address bar carries these out, for the line explained here: that line
+  // may have scrolled away while the bar already names another one.
+  const press = (name) => () => {
+    if (!selected) return;
+    shell.querySelector('.addrbar')?.dispatchEvent(new CustomEvent('hex:line-action', { detail: { action: name, address: BigInt('0x' + selected.addr) } }));
+  };
+  const action = (glyph, label, name) => {
     const button = h('button', 'nt-ins-action');
     button.type = 'button';
     button.append(icon(glyph, { size: 16 }) || '', h('span', null, label));
-    button.addEventListener('click', press(selector));
+    button.dataset.action = name;
+    button.addEventListener('click', press(name));
     return button;
   };
   let selected = null;
@@ -64,6 +69,8 @@ export function installNativeShell(app, ui) {
       return;
     }
     const { addr, bytes, mnemonic, operands, note } = selected;
+    const patch = actions.querySelector('[data-action="patch"]');
+    if (patch) patch.hidden = !!shell.querySelector('.addr-patch')?.hasAttribute('hidden'); // ARM64 code only
     insName.replaceChildren(h('b', null, mnemonic), ' ', h('span', null, operands));
     insNote.textContent = note;
     facts.replaceChildren(...[
@@ -75,9 +82,9 @@ export function installNativeShell(app, ui) {
   const labelInspector = () => {
     inspector.setAttribute('aria-label', pick('選んだ命令', 'Selected instruction'));
     actions.replaceChildren(
-      action('callers', pick('参照元', 'References'), '.addr-xrefs'),
-      action('patch', pick('書き換え', 'Patch'), '.addr-patch'),
-      action('code', pick('疑似C', 'Pseudo-C'), '.addr-pseudo'),
+      action('callers', pick('参照元', 'References'), 'xrefs'),
+      action('patch', pick('書き換え', 'Patch'), 'patch'),
+      action('code', pick('疑似C', 'Pseudo-C'), 'pseudo'),
     );
     showSelected();
   };
@@ -121,10 +128,10 @@ export function installNativeShell(app, ui) {
       const heading = screen.querySelector('.ui-screen-title');
       set(name, (heading?.firstChild?.textContent || '').trim());
       const count = heading?.querySelector('.ui-result-count')?.textContent;
-      set(sub, screen.dataset.screen === 'function'
+      set(sub, screen.getAttribute('data-screen') === 'function'
         ? (screen.querySelector('.ui-screen-subtitle')?.textContent || '')
-        : count || (screen.dataset.screen === 'explorer' ? (screen.querySelector('.ui-explorer-content > [role="status"]')?.textContent || '') : shell.querySelector('#tb-name')?.textContent || ''));
-      shell.dataset.at = screen.dataset.screen || '';
+        : count || (screen.getAttribute('data-screen') === 'explorer' ? (screen.querySelector('.ui-explorer-content > [role="status"]')?.textContent || '') : shell.querySelector('#tb-name')?.textContent || ''));
+      shell.dataset.at = screen.getAttribute('data-screen') || '';
     } else {
       set(name, shell.querySelector('.addr-fn')?.textContent || shell.querySelector('#tb-name')?.textContent || '');
       set(sub, (shell.querySelector('.addr-cur')?.textContent || '').replace(/^—$/, ''));

@@ -1515,7 +1515,10 @@ export class CodeViewer {
     const isJump=isTargetMn&&!/^adrp?$/i.test(mn);
     // The label depends on the known functions, so a row painted before they
     // were found is repainted once their number changes.
-    const labels=isJump?this.symbols?.functionCount||0:0;
+    // REG-JUMP-LABEL (#10182): the same row painted "b #0x2000" (loc_2000) and
+    // then "bl #0x2000" must become sub_2000, so a call counts as another label.
+    const called=isJump&&/^(?:bl|call)/i.test(mn);
+    const labels=isJump?(this.symbols?.functionCount||0)*2+Number(called):0;
     if(el._ops===str&&el._opsTarget===isTargetMn&&el._opsLabels===labels){
       if(el._opsHlReg!==this.highlightedReg)this._applyRegHighlightToRow(el,this.highlightedReg);
       return;
@@ -1539,7 +1542,7 @@ export class CodeViewer {
         }
         // A jump reads as the name of its destination, as in the function list:
         // "bl strlen", "bl sub_275C", "b.eq loc_834". The address stays in the title.
-        const label=isTarget&&isJump?this._targetLabel(s.dataset.targetAddr,s.title,/^(?:bl|call)/i.test(mn)):'';
+        const label=isTarget&&isJump?this._targetLabel(s.dataset.targetAddr,s.title,called):'';
         if(label){s.classList.add('tok-label');s.title='0x'+addrText(BigInt(s.dataset.targetAddr),1);s.textContent=label;}
         else s.textContent=m[1];
         // Show the target's name next to its address ("adrp x0, #0x10d80 name").

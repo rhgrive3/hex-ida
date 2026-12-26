@@ -594,8 +594,56 @@ async function largeList() {
   await close();
 }
 
+// The pane below the code explains one line and acts on that line.
+async function inspector() {
+  const { page, close } = await open(1440, 620);
+  const selectLine = async () => {
+    await go(page, `/code/${await address(page, '_apply_damage')}`);
+    await page.locator('.nt-ins-facts dd').first().filter({ hasText: '100000490' }).waitFor();
+  };
+  const scrollAway = async () => {
+    await page.evaluate(() => { const v = window.__app.viewer; v.goToRow(0, 'top'); v.invalidate(); });
+    await page.waitForFunction(() => !/100000490/.test(document.querySelector('.addr-cur').textContent));
+  };
+  await check('REG-INSPECTOR-ADDRESS: after scrolling, the pane still acts on the line it explains', async () => {
+    await selectLine(); await scrollAway();
+    assert.match(await page.locator('.nt-ins-facts dd').first().textContent(), /100000490/);
+    await page.locator('.nt-ins-action[data-action="patch"]').click();
+    await page.locator('.inline-patch-input').waitFor();
+    const patched = await page.evaluate(() => { const v = window.__app.viewer; return v.rowAddress(v.selectedRow).toString(16); });
+    assert.equal(patched, '100000490');
+    await page.keyboard.press('Escape');
+    await selectLine(); await scrollAway();
+    await page.locator('.nt-ins-action[data-action="pseudo"]').click();
+    await page.locator('.ui-screen-title').filter({ hasText: '_apply_damage' }).waitFor();
+    await selectLine(); await scrollAway();
+    await page.locator('.nt-ins-action[data-action="xrefs"]').click();
+    await page.locator('#overlays .sheet:not(.parked)').filter({ hasText: /100000490|_apply_damage/ }).waitFor();
+    await page.locator('#overlays .sheet:not(.parked) .sheet-done').last().click();
+  });
+  await check('REG-INSPECTOR-SELBAR: copy and clear are reachable while several lines are selected', async () => {
+    await selectLine();
+    const rows = page.locator('#rows > .row:visible');
+    await rows.nth(3).click(); await rows.nth(6).click({ modifiers: ['Shift'] });
+    await page.locator('#selbar:not([hidden])').waitFor();
+    const covered = await page.locator('#selbar button').evaluateAll((buttons) => buttons.filter((b) => b.offsetParent).filter((b) => { const q = b.getBoundingClientRect(); return !b.contains(document.elementFromPoint(q.x + q.width / 2, q.y + q.height / 2)); }).map((b) => b.id || b.textContent));
+    assert.deepEqual(covered, []);
+    assert.equal(await page.locator('.nt-inspector').isVisible(), false);
+  });
+  await close();
+  const tablet = await open(820, 1180);
+  await check('tablet: REG-INDEX-PRIORITY: the order by priority can still be chosen', async () => {
+    await go(tablet.page, '/explorer/functions');
+    const priority = tablet.page.locator('.nt-column[data-column="priority"]');
+    await priority.click();
+    await tablet.page.locator('.nt-column[data-column="priority"][aria-pressed="true"]').waitFor();
+    assert.equal(await tablet.page.locator('.ui-explorer-sort').evaluate((node) => node.value), 'priority');
+  });
+  await tablet.close();
+}
+
 // The analysis has a wall-clock budget per function: give it the machine alone.
-try { await findings(); await Promise.all([columns(), narrower(), frame()]); await Promise.all([narrowFrame(), controls(), largeList()]); }
+try { await findings(); await Promise.all([columns(), narrower(), frame()]); await inspector(); await Promise.all([narrowFrame(), controls(), largeList()]); }
 finally { await browser.close(); server.close(); }
 console.log(`${failures} failure(s)`);
 process.exitCode = failures ? 1 : 0;
