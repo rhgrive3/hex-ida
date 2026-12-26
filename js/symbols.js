@@ -71,6 +71,9 @@ export class SymbolIndex {
   get [Symbol.for('hex.standardExact')]() {
     return this.exact === SymbolIndex.prototype.exact && !this.renames.size;
   }
+  get [Symbol.for('hex.standardStarts')]() {
+    return this.isFunctionStart === SymbolIndex.prototype.isFunctionStart;
+  }
   get [Symbol.for('hex.standardRanges')]() {
     return this.functionStartAt === SymbolIndex.prototype.functionStartAt &&
       this.functionAt === SymbolIndex.prototype.functionAt &&

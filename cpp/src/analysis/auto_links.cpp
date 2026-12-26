@@ -7,9 +7,9 @@ namespace hex::runtime { Arena* shared_scratch_arena(); }
 
 namespace {
 
-bool valid(uint8_t* block, uint32_t bytes) {
+bool valid(uint8_t* block, uint32_t bytes, uint32_t limit = 4194304) {
   const auto addr = reinterpret_cast<uintptr_t>(block);
-  if (!block || (addr & 7u) || bytes > 4u * 1024u * 1024u) return false;
+  if (!block || (addr & 7u) || bytes > limit) return false;
 #if defined(HEX_UNIFIED_WASM)
   const auto* arena = hex::runtime::shared_scratch_arena();
   const auto base = reinterpret_cast<uintptr_t>(arena->base());
@@ -152,24 +152,34 @@ int32_t hex_auto_merge_calls(uint8_t* block, uint32_t bytes, uint32_t nodes,
   if (kinds >= 256) {
     if (!valid(block, bytes) || nodes || first || capacity || !rows) return -1;
     auto* a = reinterpret_cast<uint64_t*>(block);
-    if (kinds == 256) {
-      // [start, explicit end, region start, region size, next] -> end.
+    if (kinds == 256 || kinds == 259) {
+      // REG-CALL-COLUMNS. 259 reads starts plus one successor, native
+      // ends, region pairs, optional one-based region codes and carries.
+      // Zero regions denotes one pair per row for external providers.
+      const bool columns=kinds==259;
+      if (rows>16384 || calls>65537 || (!columns && calls)) return -1;
+      const auto regions=calls ? calls : rows;
+      const auto expected=columns ? 8+(calls ? 21 : 17)*rows+16*regions : rows*41;
+      if (bytes!=expected) return -1;
+      auto* top=block+bytes-rows;
+      const auto* codes=reinterpret_cast<const uint32_t*>(block+8*(2*rows+1+2*regions));
       // #10180 (tests/wasm-auto-links.test.mjs): 0xfffffffffffffff0 + 16
-      // ends at 2^64. A separate carry byte keeps that distinct from
-      // unknown (zero) and from UINT64_MAX, which excludes the last VA.
-      if (calls || rows > 16384 || bytes != rows * 41) return -1;
-      auto* top = block + rows * 40;
-      for (uint32_t i = 0; i < rows; ++i) {
-        const auto* r = a + i * 5;
-        const auto start = r[0], end = r[1], next = r[4];
-        if (top[i] > 1 || (top[i] && end)) return -1;
-        if (top[i] || end > start) { a[i] = end; continue; }
-        const auto limit = r[2] + r[3];
-        const bool overflow = limit < r[2];
-        if (next > start && (!r[3] || overflow || next <= limit)) a[i] = next;
+      // ends at 2^64. Keep it distinct from unknown and UINT64_MAX.
+      for (uint32_t i=0;i<rows;++i) {
+        const auto key=calls ? codes[i] : i+1;
+        if (!key || key>regions) return -1;
+        const auto start=columns ? a[i] : a[5*i];
+        const auto next=columns ? a[i+1] : a[5*i+4];
+        const auto end=columns ? a[rows+1+i] : a[5*i+1];
+        const auto* region=columns ? a+2*rows+1+2*(key-1) : a+5*i+2;
+        if (top[i]>1 || (top[i] && end)) return -1;
+        if (top[i] || end>start) { a[i]=end; continue; }
+        const auto limit=region[0]+region[1];
+        const bool overflow=limit<region[0];
+        if (next>start && (!region[1] || overflow || next<=limit)) a[i]=next;
         else if (overflow && limit) return -1;
-        else if (overflow) { a[i] = 0; top[i] = 1; }
-        else a[i] = r[3] && limit > start ? limit : 0;
+        else if (overflow) { a[i]=0; top[i]=1; }
+        else a[i]=region[1] && limit>start ? limit : 0;
       }
       return rows;
     }
@@ -198,20 +208,46 @@ int32_t hex_auto_merge_calls(uint8_t* block, uint32_t bytes, uint32_t nodes,
     }
     return -1;
   }
+  // REG-CALL-STREAM (wasm-auto-links.test.mjs). Keep both complete
+  // function columns resident. A bounded input window may consume fewer
+  // rows than it contains: [8,24) and [16,40) both see the site at 20.
+  const bool stream = kinds & 4u;
+  const bool more = kinds & 8u;
   const auto kind_bytes = (kinds & 1u) ? calls : 0u;
-  const auto top_bytes = (kinds & 2u) ? rows : 0u;
-  if (!valid(block, bytes) || !nodes || nodes > 262144 || !rows || rows > 16384 ||
-      first > nodes || rows > nodes - first || !calls || calls > 65536 ||
-      capacity > 98304 || kinds > 3 ||
-      bytes != (nodes + rows + 2 * calls + capacity) * 8 + kind_bytes + top_bytes) return -1;
+  const auto count = stream ? nodes : rows;
+  const auto top_bytes = (kinds & 2u) ? count : 0u;
+  if (!valid(block, bytes, stream ? 8388608 : 4194304) || !nodes || nodes > 262144 ||
+      rows > 16384 || first > nodes || rows > nodes - first || !calls || calls > 65536 ||
+      (!rows && (!stream || first != nodes)) || capacity > 98304 || kinds > 15 || (more && !stream) ||
+      bytes != (nodes + count + 2 * calls + capacity) * 8 + kind_bytes + top_bytes + (stream ? 16 : 0)) return -1;
   const auto* starts = reinterpret_cast<const uint64_t*>(block);
-  const auto* ends = starts + nodes;
-  const auto* from = ends + rows;
+  const auto* ends = starts + nodes + (stream ? first : 0);
+  const auto* from = starts + nodes + count;
   const auto* to = from + calls;
-  auto* src = reinterpret_cast<uint32_t*>(block + (nodes + rows + 2 * calls) * 8);
+  auto* src = reinterpret_cast<uint32_t*>(block + (nodes + count + 2 * calls) * 8);
   auto* dst = src + capacity;
-  const auto* kind = reinterpret_cast<const uint8_t*>(dst + capacity);
-  const auto* top = kind + kind_bytes;
+  auto* cursor = dst + capacity;
+  const auto* kind = reinterpret_cast<const uint8_t*>(cursor + (stream ? 4 : 0));
+  const auto* top = kind + kind_bytes + (stream && top_bytes ? first : 0);
+  if (stream) {
+    const auto boundary = *reinterpret_cast<const uint64_t*>(cursor);
+    for (uint32_t j=1;j<calls;++j) if (from[j]<from[j-1]) return -1;
+    if (more && from[calls-1]>boundary) return -1;
+    uint32_t admitted=0;
+    while (admitted<rows) {
+      const uint32_t high=top_bytes ? top[admitted] : 0;
+      if (high>1 || (high && ends[admitted])) return -1;
+      if (more && (high || ends[admitted]>boundary)) break;
+      ++admitted;
+    }
+    const uint32_t next=first+admitted;
+    const uint32_t consumed=next==nodes ? calls : lower_bound(from,calls,starts[next]);
+    // A full page from one oversized caller cannot safely be split.
+    if (!admitted && !consumed) return -1;
+    cursor[2]=admitted;
+    cursor[3]=consumed;
+    rows=admitted;
+  }
   uint32_t used = 0, pos = 0;
   uint16_t stamp[512] = {};
   uint64_t seen[512];

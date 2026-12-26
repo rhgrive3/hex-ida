@@ -125,3 +125,24 @@ test('REG-SHAPE-JOINS: same offsets across objects preserve peer and goal order'
     for (const offset of [60,64]) assert.deepEqual(index.evidence(offset,goal),evidenceFor(expected,offset,goal));
   }
 });
+
+test('REG-SHAPE-FUSED: resolve peers, repeated edges and evidence buckets in a single batch', async () => {
+  const {getWasmCallCount} = await import('../js/core/wasm-telemetry.js');
+  // More edges than rows exercises the overlapping move into the rating table.
+  const count = 400;
+  const rows = f => Array.from({length:count},(_,i)=>f(i));
+  const scan = {
+    count, addr:rows(i=>BigInt(i)), disp:rows(i=>32+i%20), amtDisp:rows(i=>32+Math.floor(i/20)),
+    flags:rows(()=>9), amtKind:rows(()=>1), size:rows(()=>4), amtSize:rows(()=>4),
+    baseIdentity:rows(()=>'A'), amtBaseIdentity:rows(()=>'B'),
+  };
+  const map = foldAutoShapes(scan);
+  const before = getWasmCallCount('auto_shapes');
+  const index = autoShapeIndex(map);
+  assert.equal(getWasmCallCount('auto_shapes')-before,1);
+  const expected = foldShapes(scan);
+  for (const goal of ['hp','cooldown','money','item','damage']) {
+    assert.deepEqual(index.byGoal(goal,24),byGoal(expected,goal,24));
+    for (let i=32;i<52;++i) assert.deepEqual(index.evidence(i,goal),evidenceFor(expected,i,goal));
+  }
+});

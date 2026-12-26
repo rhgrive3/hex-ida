@@ -1,8 +1,12 @@
 import { isWasmEngineAvailable } from '../core/hex-engine-bridge.js';
-import { autoCallTargets, verifyAutoRows } from '../analysis/auto-verify-wasm.js';
+import { captureAutoWords, autoWordTargets, verifyAutoRows } from '../analysis/auto-verify-wasm.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { analyzeFunctionCached, resolvePointerBytes, supportsArm64SemanticAnalysis } from '../analyze.js';
 import { CHUNK_ROWS } from '../backend.js';
+
+// Only windows captured here own transferable bytes. An external rows
+// option, including its nested buffers, always remains caller-owned.
+const workerTransfers = new WeakMap();
 
 const DEFAULT_PER_FUNCTION_BUDGET_MS = 1500;
 const DEFAULT_WORKER_IDLE_TIMEOUT_MS = 30_000;
@@ -198,6 +202,7 @@ function markWorkerFallbackError(error) {
 export function createPinpointWorkerClient({
   WorkerCtor = typeof globalThis.Worker === 'function' ? globalThis.Worker : null,
   workerUrl = DEFAULT_PINPOINT_WORKER_URL,
+  autoVerify = false,
   idleTimeoutMs = DEFAULT_WORKER_IDLE_TIMEOUT_MS,
 } = {}) {
   let worker = null;
@@ -278,7 +283,7 @@ export function createPinpointWorkerClient({
     }
     let created;
     try {
-      created = new WorkerCtor(workerUrl, { type: 'module' });
+      created = new WorkerCtor(workerUrl, autoVerify ? { type: 'module', name: 'hex-pinpoint-auto' } : { type: 'module' });
     } catch (err) {
       throw markWorkerFallbackError(err);
     }
@@ -379,7 +384,7 @@ export function createPinpointWorkerClient({
           addr: entry.addr,
           rows: entry.rows,
           options: entry.options,
-        });
+        }, workerTransfers.get(entry.rows) ?? []);
         return;
       } catch (err) {
         if (activeEntry === entry) activeEntry = null;
@@ -485,7 +490,9 @@ function cloneableAnalyzeOptions(options) {
 
 async function collectWorkerRows(app, owner, startRow, endRow, signal, autoVerify=false) {
   const first = Math.floor(startRow / CHUNK_ROWS);
-  const last = Math.floor((autoVerify ? Math.min(endRow, startRow+5999) : endRow) / CHUNK_ROWS);
+  const stop = autoVerify ? Math.min(endRow, startRow+5999) : endRow;
+  const last = Math.floor(stop / CHUNK_ROWS);
+  const windowRows = autoVerify ? { words: new Uint32Array(stop-startRow+1), mn: [], ops: [] } : null;
   const chunks = [];
   const symbolNameEntries = [];
   const symbolLabelEntries = [];
@@ -497,6 +504,7 @@ async function collectWorkerRows(app, owner, startRow, endRow, signal, autoVerif
     seenAddrs.add(addr);
     const n = typeof symbols.nameAt === 'function' ? symbols.nameAt(addr) : null;
     if (n) symbolNameEntries.push([addr, n]);
+    if (autoVerify) return; // The automatic verifier uses names only.
     const l = typeof symbols.label === 'function' ? symbols.label(addr) : null;
     if (l) symbolLabelEntries.push([addr, l]);
   };
@@ -542,22 +550,32 @@ async function collectWorkerRows(app, owner, startRow, endRow, signal, autoVerif
     if (signal?.aborted) throw abortError(signal);
     const entry = await awaitAbortableChunk(app.backend.fetchChunk(owner.id, c, true, { signal }));
     if (signal?.aborted) throw abortError(signal);
-    const mn = entry?.mn ? Array.from(entry.mn) : [];
-    const ops = entry?.ops ? Array.from(entry.ops) : [];
     const bytes = entry?.bytes instanceof Uint8Array
       ? entry.bytes
       : (Array.isArray(entry?.bytes) ? entry.bytes : (entry?.bytes ? new Uint8Array(entry.bytes) : null));
+    if (windowRows) {
+      const base = c * CHUNK_ROWS, from = Math.max(startRow, base);
+      const count = Math.min(stop + 1, base + CHUNK_ROWS) - from;
+      const words = windowRows.words.subarray(from-startRow, from-startRow+count);
+      captureAutoWords(bytes, from-base, count, words);
+      for (let j=from-base; j<from-base+count; ++j) {
+        windowRows.mn.push(entry?.mn?.[j] || '');
+        windowRows.ops.push(entry?.ops?.[j] || '');
+      }
+      if (symbols) {
+        const pc = owner.vmAddr + BigInt(from)*4n;
+        for (const target of autoWordTargets(words, pc)) recordSymbol(target);
+      }
+      continue;
+    }
+    const mn = entry?.mn ? Array.from(entry.mn) : [];
+    const ops = entry?.ops ? Array.from(entry.ops) : [];
     chunks.push([c, { mn, ops, bytes }]);
 
     if (symbols) {
       const base = c * CHUNK_ROWS;
       const from = Math.max(startRow, base);
       const to = Math.min(endRow, base + CHUNK_ROWS - 1);
-      if (autoVerify) {
-        const pc = owner.vmAddr + BigInt(from)*4n;
-        for (const target of autoCallTargets(bytes, from-base, Math.min(to,startRow+5999)-from+1, pc)) recordSymbol(target);
-        continue;
-      }
       for (let row = from; row <= to; row++) {
         const opStr = ops[row - base];
         if (!opStr || !opStr.includes('0x')) continue;
@@ -570,7 +588,7 @@ async function collectWorkerRows(app, owner, startRow, endRow, signal, autoVerif
     }
   }
 
-  return {
+  const rows = {
     region: {
       id: owner.id,
       vmAddr: owner.vmAddr,
@@ -579,9 +597,11 @@ async function collectWorkerRows(app, owner, startRow, endRow, signal, autoVerif
     },
     startRow,
     endRow,
-    chunks,
+    ...(windowRows ? { autoWindow:windowRows } : { chunks }),
     symbols: symbols ? { gen: symbols.gen ?? 0, names: symbolNameEntries, labels: symbolLabelEntries } : null,
   };
+  if (windowRows) workerTransfers.set(rows, [windowRows.words.buffer]);
+  return rows;
 }
 
 export function makePinpointAnalyzer(
@@ -606,6 +626,7 @@ export function makePinpointAnalyzer(
     ? createPinpointWorkerClient({
         WorkerCtor: runtimeOptions?.WorkerCtor ?? globalThis.Worker,
         workerUrl: runtimeOptions?.workerUrl ?? DEFAULT_PINPOINT_WORKER_URL,
+        autoVerify: runtimeOptions?.autoVerify === true,
         idleTimeoutMs: runtimeOptions?.idleTimeoutMs ?? DEFAULT_WORKER_IDLE_TIMEOUT_MS,
       })
     : null;
