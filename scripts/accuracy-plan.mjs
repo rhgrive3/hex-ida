@@ -34,7 +34,18 @@ export const ALL_PARTITIONS = Object.freeze([...HEAVY_PARTITIONS, ...LIGHT_PARTI
 
 export const resultFile = (target, partition) => `accuracy-part-${target}-${partition}.json`;
 
-export function resultKeys({ root = ROOT, runnerOs = process.env.RUNNER_OS || 'Linux', runnerArch = process.env.RUNNER_ARCH || 'X64', digest = partitionDigest, oraclePythonVersion = process.env.ORACLE_PYTHON_VERSION || 'local-unspecified', oracleInputHash = process.env.ORACLE_INPUT_HASH || 'local-unspecified' } = {}) {
+export function resultKeys({
+  root = ROOT, runnerOs = process.env.RUNNER_OS || process.platform,
+  runnerArch = process.env.RUNNER_ARCH || process.arch, digest = partitionDigest,
+  oraclePythonVersion = process.env.ORACLE_PYTHON_VERSION,
+  oracleInputHash = process.env.ORACLE_INPUT_HASH,
+} = {}) {
+  // #10194 B-R5-003: callers outside main must also reject an unspecified
+  // oracle instead of sharing one cache key (tests/ci/build-audit.test.mjs).
+  if (typeof oraclePythonVersion !== 'string' || !oraclePythonVersion.trim()
+      || typeof oracleInputHash !== 'string' || !/^[a-f0-9]{64}$/.test(oracleInputHash)) {
+    throw new Error('accuracy result keys require the exact oracle Python version and input hash');
+  }
   const digests = new Map(ALL_PARTITIONS.map((partition) => [partition, digest(root, partition)]));
   const keys = {};
   for (const target of TARGETS) {
@@ -71,15 +82,12 @@ function writeOutputs(lines) {
 const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
   const [command, ...rest] = process.argv.slice(2);
-  const dirIndex = rest.indexOf('--dir');
-  const dir = dirIndex >= 0 ? rest[dirIndex + 1] : '.';
-  if (command === 'keys') {
-    if (!process.env.ORACLE_PYTHON_VERSION || !/^[a-f0-9]{64}$/.test(process.env.ORACLE_INPUT_HASH || '')) {
-      throw new Error('accuracy result keys require the exact oracle Python version and input hash');
-    }
+  const dir = rest.length === 0 ? '.' : rest[1];
+  if (command === 'keys' && !rest.length) {
     const keys = resultKeys();
     writeOutputs([`keys=${JSON.stringify(keys)}`, `node=${process.version}`]);
-  } else if (command === 'matrix') {
+  } else if (command === 'matrix' && (!rest.length ||
+      (rest.length === 2 && rest[0] === '--dir' && dir.trim() && !dir.startsWith('--')))) {
     const present = new Set();
     for (const target of TARGETS) {
       for (const partition of ALL_PARTITIONS) {

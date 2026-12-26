@@ -3,6 +3,7 @@
 # failure. An explicit timestamp remains strict. Every successful candidate
 # still runs build-shadow's complete lock, closure and offline smoke checks.
 set -euo pipefail
+(( $# == 3 )) || { echo 'Usage: build-with-snapshot-fallback.sh OUT SNAPSHOT TAG' >&2; exit 2; }
 out="$(realpath "$1")"
 requested="$2"
 tag="$3"
@@ -16,7 +17,11 @@ else
   # object or an unavailable index without relaxing signed package checks.
   # Try the older snapshot second to avoid correlated missing objects at
   # adjacent timestamps; the newest is a separate last-resort candidate.
-  snapshots=("$(date -u -d '2 days ago' +%Y%m%dT000000Z)" "$(date -u -d '7 days ago' +%Y%m%dT000000Z)" "$(date -u -d '1 day ago' +%Y%m%dT000000Z)")
+  snapshots=()
+  for days in 2 7 1; do
+    snapshot="$(node -e 'console.log(new Date(Date.now() - Number(process.argv[1]) * 86400000).toISOString().slice(0,10).replaceAll("-", "")+"T000000Z")' "$days")"
+    snapshots+=("$snapshot")
+  done
 fi
 scratch="$(mktemp -d "$out/.snapshot-attempt.XXXXXX")"
 trap 'rm -rf -- "$scratch"' EXIT

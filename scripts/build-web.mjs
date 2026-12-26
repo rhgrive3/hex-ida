@@ -11,6 +11,7 @@
  * local development continues to work seamlessly.
  */
 
+import { replaceBuildOutputs } from './build-output.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -49,15 +50,19 @@ export function rewriteIndexHtml(html, replacements = [
   }
   let rewritten = html;
   for (const { from, to } of replacements) {
-    const escaped = from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const scriptRe = new RegExp(
-      `(<script\\b[^>]*\\btype=["']module["'][^>]*\\bsrc=["'])${escaped}(["'][^>]*>)`,
-      'g',
-    );
     let matches = 0;
-    rewritten = rewritten.replace(scriptRe, (_, prefix, suffix) => {
+    // #10194 B-R7-002: src may precede type. Read quoted attributes
+    // independently so data-src and text inside values cannot qualify.
+    // Regression: tests/ci/build-audit.test.mjs.
+    rewritten = rewritten.replace(/<!--[\s\S]*?-->|<script\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, (tag) => {
+      if (tag.startsWith('<!--')) return tag;
+      const attrs = [...tag.matchAll(/\s+([^\s=/>]+)\s*=\s*(["'])(.*?)\2/gs)];
+      const value = name => attrs.find(a => a[1].toLowerCase() === name);
+      const src = value('src');
+      if (value('type')?.[3].toLowerCase() !== 'module' || src?.[3] !== from) return tag;
       matches += 1;
-      return `${prefix}${to}${suffix}`;
+      const end = src.index + src[0].length - 1;
+      return tag.slice(0, end - from.length) + to + tag.slice(end);
     });
     if (matches !== 1) {
       throw new Error(
@@ -96,6 +101,13 @@ function assertSafeOutDir(rootDir, outDir) {
   if (resolvedOut === path.join(resolvedRoot, 'js')) {
     throw new Error(`Refusing to overwrite source js/ directory: ${resolvedOut}`);
   }
+  const existing = fs.lstatSync(resolvedOut, { throwIfNoEntry: false });
+  // #10194 B-R7-003: never clean an arbitrary directory such as scripts/
+  // or a symlink to it (tests/ci/build-audit.test.mjs).
+  if (existing && (!existing.isDirectory() || (fs.readdirSync(resolvedOut).length &&
+      !fs.lstatSync(path.join(resolvedOut, MANIFEST_FILENAME), { throwIfNoEntry: false })?.isFile()))) {
+    throw new Error(`Refusing to overwrite non-bundle directory: ${resolvedOut}`);
+  }
   return resolvedOut;
 }
 
@@ -105,7 +117,27 @@ function assertSafeOutDir(rootDir, outDir) {
  */
 export async function buildWebBundle(options = {}) {
   const rootDir = path.resolve(options.rootDir || DEFAULT_ROOT_DIR);
-  const outDir = assertSafeOutDir(rootDir, options.outDir || path.join(rootDir, 'dist'));
+  const targetDir = assertSafeOutDir(rootDir, options.outDir || path.join(rootDir, 'dist'));
+  fs.mkdirSync(path.dirname(targetDir), { recursive: true });
+  const stage = fs.mkdtempSync(path.join(path.dirname(targetDir), '.tmp-web-bundle-'));
+  try {
+    if (options.clean === false && fs.existsSync(targetDir)) {
+      fs.cpSync(targetDir, stage, { recursive: true, filter(file) {
+        if (fs.lstatSync(file).isSymbolicLink()) throw new Error(`Refusing symlink in web bundle: ${file}`);
+        return true;
+      } });
+    }
+    const built = await emitWebBundle(rootDir, stage, options);
+    assertSafeOutDir(rootDir, targetDir);
+    await replaceBuildOutputs([targetDir], () => fs.renameSync(stage, targetDir));
+    return { ...built, outDir: targetDir, manifestPath: path.join(targetDir, MANIFEST_FILENAME),
+      indexPath: path.join(targetDir, 'index.html') };
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true });
+  }
+}
+
+async function emitWebBundle(rootDir, outDir, options) {
   const entryPoints = Array.isArray(options.entryPoints) && options.entryPoints.length > 0
     ? [...options.entryPoints]
     : [...DEFAULT_ENTRY_POINTS];
@@ -114,7 +146,6 @@ export async function buildWebBundle(options = {}) {
     : [...DEFAULT_TARGET];
   const minify = Boolean(options.minify);
   const sourcemap = Boolean(options.sourcemap);
-  const clean = options.clean !== false;
 
   const sourceIndexPath = path.join(rootDir, 'index.html');
   if (!fs.existsSync(sourceIndexPath)) {
@@ -126,11 +157,6 @@ export async function buildWebBundle(options = {}) {
       throw new Error(`Missing entry point: ${ep}`);
     }
   }
-
-  if (clean && fs.existsSync(outDir)) {
-    fs.rmSync(outDir, { recursive: true, force: true });
-  }
-  fs.mkdirSync(outDir, { recursive: true });
 
   const result = await esbuild.build({
     absWorkingDir: rootDir,
@@ -248,9 +274,6 @@ export async function buildWebBundle(options = {}) {
   fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
 
   return {
-    outDir,
-    manifestPath,
-    indexPath: distIndexPath,
     warnings: result.warnings || [],
     manifest,
   };
@@ -286,6 +309,7 @@ export function parseCliArgs(argv) {
       i += 1;
     } else if (arg.startsWith('--root=')) {
       opts.rootDir = arg.slice('--root='.length);
+      if (!opts.rootDir.trim()) throw new Error('--root= requires a non-empty path');
     } else if (arg === '--minify') {
       opts.minify = true;
     } else if (arg === '--no-minify') {

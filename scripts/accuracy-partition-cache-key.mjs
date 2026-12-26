@@ -111,7 +111,7 @@ export function featureEntryModules(root = ROOT) {
   // js/** selection. The real repository is pinned by
   // tests/issue-3123-cross-binary-partitions.mjs (every feature declared).
   if (source === null) return new Map();
-  const starts = [...source.matchAll(/^feature\('([^']+)'/gm)].map((match) => ({ name: match[1], index: match.index }));
+  const starts = [...source.matchAll(/^\s*feature\s*\(\s*(['"])([^'"]+)\1/gm)].map((match) => ({ name: match[2], index: match.index }));
   const modules = new Map();
   starts.forEach(({ name, index }, i) => {
     const block = source.slice(index, i + 1 < starts.length ? starts[i + 1].index : source.length);
@@ -309,7 +309,7 @@ export function partitionDigest(root = ROOT, partition, {
     ? `kind=pseudoc;features=pseudoc;heap=2600;workers=2;shard=${partition.slice('pseudoc-'.length)}/4`
     : `kind=nonpseudoc;features=${PARTITIONS[partition].join(',')};heap=4096`;
   // The executing Node runtime is part of the result identity.
-  hash.update(`accuracy-result-v9\0${partition}\0${contract}\0node=${process.version}\0`);
+  hash.update(`accuracy-result-v9\0${partition}\0${contract}\0node=${process.version}\0platform=${process.platform}\0arch=${process.arch}\0`);
   for (const relative of selectedFiles) {
     const fullPath = path.join(root, relative);
     hash.update(relative);
@@ -318,10 +318,11 @@ export function partitionDigest(root = ROOT, partition, {
     // Once traversal selected an input, hashing must either account for its
     // identity/bytes or fail closed. Do not turn EACCES/EIO/races into an
     // apparently valid digest with an empty payload.
-    const lstat = fsImpl.lstatSync(fullPath);
+    // #10194: match fstatStable precision even above 2^53 (tests/ci/build-audit.test.mjs).
+    const lstat = fsImpl.lstatSync(fullPath, { bigint: true });
     if (lstat.isSymbolicLink()) {
       const linkText = fsImpl.readlinkSync(fullPath);
-      const afterReadlink = fsImpl.lstatSync(fullPath);
+      const afterReadlink = fsImpl.lstatSync(fullPath, { bigint: true });
       if (!afterReadlink.isSymbolicLink() || !sameFileIdentity(lstat, afterReadlink)) {
         throw new Error(`accuracy cache key: selected symlink identity changed before hashing: ${relative}`);
       }
@@ -340,14 +341,14 @@ export function partitionDigest(root = ROOT, partition, {
         }
         throw error;
       }
-      const targetStat = fsImpl.statSync(fullPath);
+      const targetStat = fsImpl.statSync(fullPath, { bigint: true });
       if (targetStat.isFile()) {
         if (!pathIsWithin(allowedRealRoot, realTarget)) {
           throw new Error(`accuracy cache key: selected input escapes repository while hashing: ${relative}`);
         }
         hash.update(readBoundRegularFile(realTarget, targetStat, allowedRealRoot, fsImpl));
       }
-      const finalLink = fsImpl.lstatSync(fullPath);
+      const finalLink = fsImpl.lstatSync(fullPath, { bigint: true });
       const finalRealTarget = fsImpl.realpathSync(fullPath);
       if (!finalLink.isSymbolicLink()
           || !sameFileIdentity(lstat, finalLink)
@@ -356,7 +357,7 @@ export function partitionDigest(root = ROOT, partition, {
       }
     } else if (lstat.isFile()) {
       hash.update(readBoundRegularFile(fullPath, lstat, allowedRealRoot, fsImpl));
-      const finalEntry = fsImpl.lstatSync(fullPath);
+      const finalEntry = fsImpl.lstatSync(fullPath, { bigint: true });
       if (!finalEntry.isFile() || finalEntry.isSymbolicLink() || !sameFileIdentity(lstat, finalEntry)) {
         throw new Error(`accuracy cache key: selected input identity changed during hashing: ${relative}`);
       }
@@ -371,7 +372,7 @@ export function partitionDigest(root = ROOT, partition, {
   return hash.digest('hex');
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   if (process.argv.length !== 3) {
     console.error('Usage: accuracy-partition-cache-key.mjs <partition>');
     process.exit(1);

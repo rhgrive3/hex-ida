@@ -41,7 +41,7 @@ import {
 import { createCapstoneArm64Session } from '../tests/machine-effects/helpers/arm64-capstone-session.mjs';
 import { createCapstoneX86Session } from '../tests/phase5/helpers/capstone-session.mjs';
 
-const REAL_CORPUS_SPECS = [
+export const REAL_CORPUS_SPECS = [
   { id: 'macho-sample-arm64', expectedArch: 'arm64', bytes: buildSampleBinary() },
   { id: 'arm64-semantic-holdout', expectedArch: 'arm64', file: 'tests/scpa/fixtures/arm64-real-byte-semantic-holdout.elf' },
   { id: 'arm64-fpsimd-holdout', expectedArch: 'arm64', file: 'tests/scpa/fixtures/arm64-real-byte-fpsimd-atomic-holdout.elf' },
@@ -53,21 +53,21 @@ const REAL_CORPUS_SPECS = [
   { id: 'x86_64-sysv-elf', expectedArch: 'x86_64', file: 'tests/phase5/corpus/fixtures/vertical-sysv-amd64.elf' },
   { id: 'x86_64-pe-exe', expectedArch: 'x86_64', file: 'tests/phase5/corpus/fixtures/vertical-microsoft-x64.exe' },
   { id: 'x86_64-macho-o', expectedArch: 'x86_64', file: 'tests/phase12/rebuild/fixtures/vertical-macho-x86_64.o' },
-  { id: 'x86_64-stripped-elf', expectedArch: 'arm64', file: 'tests/fixtures/cxx-dwarf-holdout/holdout.stripped.elf' },
+  { id: 'arm64-stripped-elf', expectedArch: 'arm64', file: 'tests/fixtures/cxx-dwarf-holdout/holdout.stripped.elf' },
   { id: 'x86-pe-exe', expectedArch: 'x86', file: 'tests/phase12/rebuild/fixtures/vertical-microsoft-x86.exe' },
 ];
 
-function parseCliArgs(argv) {
+export function parseCliArgs(argv) {
   let rounds = 3;
   let wasm7Iters = 20;
   for (const arg of argv) {
-    if (arg.startsWith('--rounds=')) {
-      const n = Number.parseInt(arg.slice('--rounds='.length), 10);
-      if (Number.isInteger(n) && n >= 1) rounds = n;
-    } else if (arg.startsWith('--wasm7-iters=')) {
-      const n = Number.parseInt(arg.slice('--wasm7-iters='.length), 10);
-      if (Number.isInteger(n) && n >= 1) wasm7Iters = n;
-    }
+    // #10194: --rounds=1junk must not measure a single round by
+    // truncation (tests/ci/build-audit.test.mjs).
+    const match = /^--(rounds|wasm7-iters)=(\d+)$/.exec(arg);
+    const n = Number(match?.[2]);
+    if (!Number.isSafeInteger(n) || n < 1) throw new Error(`Invalid benchmark option: ${arg}`);
+    if (match[1] === 'rounds') rounds = n;
+    else wasm7Iters = n;
   }
   return { rounds, wasm7Iters };
 }
@@ -830,7 +830,7 @@ async function main() {
   }
 }
 
-main().catch((err) => {
+if (import.meta.main) main().catch((err) => {
   console.error(err);
   process.exit(1);
 });
