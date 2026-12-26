@@ -21,13 +21,13 @@ bool valid(void* p, unsigned bytes) {
 // Group by the complete pair of endpoints, then recover the input order
 // inside each receiver. First-occurrence ordinals are stable group IDs.
 // The four input columns are identity handles and signed displacement bits.
-bool groups(unsigned* p, unsigned n, unsigned direction) {
+bool groups(unsigned* p, unsigned n, unsigned direction, bool packed=false) {
   const unsigned* base = p + (direction ? 2*n : 0);
   const unsigned* peer = p + (direction ? 0 : 2*n);
   unsigned* order = p + 4*n;
-  unsigned* work = order + n;
+  unsigned* work = order + (packed ? 3 : 1)*n;
   unsigned* first = work + n;
-  unsigned* edge = first + n;
+  unsigned* edge = packed ? order+n : first+n;
   unsigned* ends = edge + n;
   for (unsigned i = 0; i < n; ++i) order[i] = i;
   auto radix = [&](const unsigned* key) {
@@ -64,7 +64,8 @@ bool groups(unsigned* p, unsigned n, unsigned direction) {
     if (i+1 == n || first[k] != first[order[i+1]]) ends[count++] = i+1;
   }
   for (unsigned i = 0; i < n; ++i) edge[i] = work[edge[i]];
-  p[9*n] = count;
+  if (packed) __builtin_memset(ends+count,0,(n-count)*4);
+  p[(packed ? 7 : 9)*n] = count;
   return true;
 }
 
@@ -186,7 +187,30 @@ bool join_keys(unsigned* p,unsigned n,unsigned m) {
   }
   return true;
 }
-bool rate(Shape* r,unsigned n,unsigned m,bool project) {
+// REG-SHAPE-FUSED (tests/wasm-auto-shapes.test.mjs). Do not round-trip
+// the join table through JS. The first 17 doubles of each Shape and the
+// hit column precede the key plan. Even including join_keys scratch this
+// uses only 172*n+16*m bytes, within the original rating budget.
+bool expand_shapes(Shape* rows,unsigned n,unsigned m) {
+  auto* compact=reinterpret_cast<double*>(rows);
+  auto* counts=compact+17*n;
+  auto* plan=reinterpret_cast<unsigned*>(counts+m);
+  if (!join_keys(plan,n,m)) return false;
+  for (unsigned i=0;i<n;++i) {
+    compact[17*i+14]=plan[5*i];
+    compact[17*i+16]=plan[5*i+1];
+  }
+  // Move rightmost columns first. Sources can overlap their destinations.
+  auto* hits=reinterpret_cast<double*>(rows+n);
+  __builtin_memmove(hits+m,plan+5*n,4*m);
+  __builtin_memmove(hits,counts,8*m);
+  for (unsigned i=n;i--;) {
+    __builtin_memmove(rows+i,compact+17*i,17*8);
+    __builtin_memset(&rows[i].res,0,19*8);
+  }
+  return true;
+}
+bool rate(Shape* r,unsigned n,unsigned m,bool project,const unsigned* indexes=nullptr) {
   auto* edge = reinterpret_cast<double*>(r+n);
   const Shape empty{};
   unsigned end = 0;
@@ -209,11 +233,11 @@ bool rate(Shape* r,unsigned n,unsigned m,bool project) {
       auto& s = r[i];
       s.against = 0;
       for (; j < s.edge_end; ++j) {
-        const double index = edge[2*j];
+        const double index = indexes ? indexes[j] : edge[2*j];
         if (!idx(index,n)) return false;
         if (!index) continue;
         const auto& target = r[unsigned(index)-1];
-        if (pass ? target.selected : target.res) s.against += edge[2*j+1];
+        if (pass ? target.selected : target.res) s.against += edge[indexes ? j : 2*j+1];
       }
       const auto& peer = s.peer ? r[unsigned(s.peer)-1] : empty;
       const double damage = s.damage(peer);
@@ -329,6 +353,25 @@ HexStatus hex_auto_shapes(void* ptr,uint32_t bytes,uint32_t cmd,uint32_t n,uint3
     return groups(static_cast<unsigned*>(ptr),n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if ((cmd == 5 || cmd == 6) && n <= 4096 && bytes == n*sizeof(Fold)+m*sizeof(SiteEvent))
     return fold<SiteEvent>(static_cast<Fold*>(ptr),n,m,cmd==6) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  if (cmd == 10 && n <= 200000 && m <= 1 && bytes == (9*n+1)*4)
+    return groups(static_cast<unsigned*>(ptr),n,m,true) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  if ((cmd == 11 || cmd == 12) && n <= 4096 && bytes == n*sizeof(Fold)+m*sizeof(SiteEvent)) {
+    // Input has one end per row. Expand backwards to avoid clobbering
+    // the next end. Only the hit column of the events is output.
+    auto* rows=static_cast<Fold*>(ptr);
+    auto* words=static_cast<unsigned*>(ptr);
+    auto* events=reinterpret_cast<SiteEvent*>(rows+n);
+    __builtin_memmove(events,words+n,m*sizeof(SiteEvent));
+    for (unsigned i=n;i--;) rows[i].end=words[i];
+    if (!fold<SiteEvent>(rows,n,m,cmd==12)) return HEX_ERR_INVALID_ARG;
+    for (unsigned i=0;i<m;++i) words[36*n+i]=events[i].hits;
+    return HEX_OK;
+  }
+  if (cmd == 9 && n <= 29000 && bytes == n*sizeof(Shape)+m*16) {
+    auto* rows=static_cast<Shape*>(ptr);
+    auto* indexes=reinterpret_cast<unsigned*>(reinterpret_cast<double*>(rows+n)+m);
+    return expand_shapes(rows,n,m) && rate(rows,n,m,true,indexes) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  }
   if (cmd == 7 && n <= 29000 && bytes == 4*(9*n+2*m))
     return join_keys(static_cast<unsigned*>(ptr),n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if ((cmd == 2 || cmd == 8) && n <= 29000 && bytes == n*sizeof(Shape)+m*16)

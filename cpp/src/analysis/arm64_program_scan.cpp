@@ -994,6 +994,60 @@ void step_loop(LoopState& state, uint32_t word, uint8_t kind, uint64_t pc, uint3
   }
   if (((kKillLowRegKinds >> kind) & 1u) && !writes_fp_dest_reg(word, kind)) forget(word & 31u);
 }
+
+// REG-STAGE1-LIVE (tests/wasm-parallel-stage1.test.mjs). Only one of
+// 4096 headers escapes the page. Expand ranges, (target,last source)
+// and (source,target) pairs in private scratch. Never import local saves.
+bool loop_marks(const uint32_t* page, uint32_t size, uint32_t lo, uint32_t count,
+                uint32_t slots, uint32_t edges, LoopHeader* headers, uint32_t* marks) {
+  if (size<2 || page[0]>count || page[1]>slots || page[1]>edges ||
+      slots-page[1]>count || size!=2+2*(page[0]+slots+edges)) return false;
+  const uint32_t hi=lo+4*count, ranges=page[0], imported=page[1];
+  const auto* spans=page+2;
+  const auto* targets=spans+2*ranges;
+  const auto* checks=targets+2*slots;
+  __builtin_memset(marks,0,count*4);
+  for (uint32_t i=0;i<ranges;++i) {
+    const uint32_t start=spans[2*i], end=spans[2*i+1];
+    if (start>=hi || end<=lo || start>=end || ((start-lo)&3) ||
+        (i && spans[2*i-1]>start)) return false;
+    if (start>=lo) marks[(start-lo)/4]|=0x80000000u;
+    if (end<=hi) {
+      if ((end-lo)&3) return false;
+      marks[(end-lo)/4-1]|=0x40000000u;
+    }
+  }
+  for (uint32_t i=0;i<slots;++i) {
+    const uint32_t target=targets[2*i], last=targets[2*i+1];
+    if (target>=hi || ((target-lo)&3) || last<target || last<lo ||
+        (i && targets[2*i-2]>=target) || (i<imported)!=(target<lo)) return false;
+    if (target<lo) {
+      if (headers[i].offset!=target) return false;
+    } else marks[(target-lo)/4]|=i+1;
+  }
+  for (uint32_t i=0;i<edges;++i) {
+    const uint32_t source=checks[2*i], target=checks[2*i+1];
+    if (source<lo || source>=hi || target>source || ((source-lo)&3) ||
+        ((target-lo)&3) || (i && checks[2*i-2]>=source)) return false;
+    uint32_t slot=0;
+    if (target>=lo) {
+      const auto id=marks[(target-lo)/4]&0x7fffu;
+      if (!id || id>slots) return false;
+      slot=id-1;
+    } else {
+      uint32_t end=imported;
+      while (slot<end) {
+        const uint32_t mid=(slot+end)/2;
+        if (targets[2*mid]<target) slot=mid+1;
+        else end=mid;
+      }
+      if (slot==imported || targets[2*slot]!=target) return false;
+    }
+    if (targets[2*slot+1]<source) return false;
+    marks[(source-lo)/4]|=(slot+1)<<15;
+  }
+  return true;
+}
 } // namespace
 
 extern "C" {
@@ -1035,11 +1089,21 @@ int32_t hex_arm64_scan_loop_kills(const uint32_t* words, uint32_t count, uint64_
   // may have backedges in several pages. In automatic scans carry the
   // union with the snapshot, preserving per-edge masks in legacy modes.
   const bool accumulate = (full_decode & 0x100u) != 0;
-  full_decode &= ~0x100u;
+  const bool sparse = (full_decode & 0x200u) != 0;
+  const uint32_t mark_words = sparse ? full_decode >> 10 : count;
+  full_decode &= sparse ? 0xffu : ~0x100u;
   if (full_decode > 1u || count > 8192u || slots > 16384u || capacity > count ||
       count > (UINT32_MAX - offset) / 4u || base > UINT64_MAX - offset - count * 4u ||
-      !stage1_slice(words, count) || !stage1_slice(marks, count) || !stage1_slice(state, 1) ||
-      !stage1_slice(headers, slots) || !stage1_slice(masks, capacity)) return -1;
+      !stage1_slice(words, count) || !stage1_slice(marks, mark_words) || !stage1_slice(state, 1) ||
+      !stage1_slice(headers, slots) || !stage1_slice(masks, capacity+(sparse ? count+1 : 0))) return -1;
+  const uint32_t* targets=nullptr;
+  if (sparse) {
+    auto* expanded=masks+capacity+1;
+    if (mark_words<2 || marks[0]>count || 2+2*marks[0]>mark_words) return -1;
+    targets=marks+2+2*marks[0];
+    if (!loop_marks(marks,mark_words,offset,count,slots,capacity,headers,expanded)) return -1;
+    marks=expanded;
+  }
   uint32_t n = 0;
   for (uint32_t i = 0; i < count; ++i, offset += 4) {
     const uint32_t mark = marks[i];
@@ -1047,7 +1111,10 @@ int32_t hex_arm64_scan_loop_kills(const uint32_t* words, uint32_t count, uint64_
       *state = {};
       state->active = 1;
     }
-    if (!state->active) continue;
+    if (!state->active) {
+      if (sparse && mark) return -1;
+      continue;
+    }
     const uint32_t save = mark & 0x7fffu, check = (mark >> 15) & 0x7fffu;
     if (save > slots || check > slots) return -1;
     if (save) headers[save - 1] = {state->values, offset, 0};
@@ -1076,6 +1143,18 @@ int32_t hex_arm64_scan_loop_kills(const uint32_t* words, uint32_t count, uint64_
       *state = {};
       state->active = 1;
     }
+  }
+  if (sparse) {
+    // Preserve the accumulated mask even on pages without a new save.
+    uint32_t live=0;
+    for (uint32_t i=0;i<slots;++i) {
+      if (headers[i].offset!=targets[2*i]) return -1;
+      if (targets[2*i+1]>=offset) {
+        if (live!=i) headers[live]=headers[i];
+        ++live;
+      }
+    }
+    masks[capacity]=live;
   }
   return static_cast<int32_t>(n);
 }

@@ -1,6 +1,6 @@
 /**
  * Unified metadata normalizer for C++ RTTI, Objective-C, Swift 5, and SymbolIndex inputs.
- * Zero-dependency pure JS module producing canonical UnifiedClassRecord[] and
+ * Produces canonical UnifiedClassRecord[] and
  * Map<bigint, UnifiedMethodRef> with strict BigInt addresses and partial-completeness reporting.
  */
 
@@ -255,6 +255,30 @@ function convertRttiLinkToUnified(va, link) {
   );
 }
 
+// A provider can reuse its link and owner list on the next lookup.
+function snapshotLink(i, { primaryOwner, slotIndex, isShared, sharedOwners }) {
+  return { i, primaryOwner, slotIndex, isShared,
+    sharedOwners: Array.isArray(sharedOwners) && sharedOwners.length ? sharedOwners.slice() : null };
+}
+
+function backfillLinks(source, map, native, visit) {
+  const block = [];
+  function drain() {
+    if (!block.length) return;
+    native.references(block).forEach((ref, i) => visit(block[i].i, ref));
+    block.length = 0;
+  }
+  for (const [va, link] of source.entries()) {
+    if (!link || typeof link !== 'object' || map.has(va)) continue;
+    if (!native) visit(va, convertRttiLinkToUnified(va, link));
+    else {
+      block.push(snapshotLink(va, link));
+      if (block.length === 4096) drain();
+    }
+  }
+  drain();
+}
+
 const mapGet = Map.prototype.get;
 const mapSet = Map.prototype.set;
 
@@ -274,9 +298,21 @@ class LazyUnifiedMethodMap extends Map {
   }
 
   _readAuto(keys, normalize) {
-    const rows = normalize(keys.map(va => super.has(va) || this._deleted?.has(va)
-      ? undefined : this._backing?.get(va)));
-    return keys.map((va, i) => super.has(va) ? super.get(va) : rows[i]);
+    const result = new Array(keys.length), pending = [];
+    for (let i = 0; i < keys.length; ++i) {
+      const va = keys[i];
+      if (super.has(va)) { result[i] = super.get(va); continue; }
+      if (!this._initialBackingCount || this._deleted?.has(va)) continue;
+      const link = this._backing.get(va);
+      if (!link || typeof link !== 'object') continue;
+      pending.push(snapshotLink(i, link));
+    }
+    if (pending.length) normalize(pending).forEach((ref, j) => {
+      if (!ref) return;
+      ref.classId = ref.className ? makeClassId('cpp', ref.className) : null;
+      result[pending[j].i] = ref;
+    });
+    return result;
   }
 
   _forEachAuto(cb, normalize) {
@@ -368,8 +404,15 @@ class LazyUnifiedMethodMap extends Map {
   }
 
   set(key, value) {
+    return this._store(key, value, this._inInitialBacking(key));
+  }
+
+  // REG-TREE-LAZY-BINDINGS (tests/wasm-auto-tree.test.mjs). During
+  // construction the native batch already identified every backing
+  // override. Counting a second write twice would shrink the live map.
+  _store(key, value, inBacking) {
     if (this._deleted) this._deleted.delete(key);
-    if (this._inInitialBacking(key)) {
+    if (inBacking) {
       if (!this._excludedBacking) this._excludedBacking = new Set();
       this._excludedBacking.add(key);
     }
@@ -628,66 +671,40 @@ function materializeLazyClassMethods(obj) {
   const st = LAZY_CLASS_STATE.get(obj);
   if (st.methodsCache !== null) return st.methodsCache;
   const byAddr = new Map();
-  const lazyCxxList = st.lazyCxxList;
-  const lazyExtra = st.lazyExtra;
-  const backingRttiByFn = st.backingRttiByFn;
-  if (lazyCxxList) {
-    for (let ci = 0; ci < lazyCxxList.length; ci++) {
-      const srcCls = lazyCxxList[ci];
-      const srcMethods = Array.isArray(srcCls.methods) ? srcCls.methods : [];
-      for (let j = 0; j < srcMethods.length; j++) {
-        const m = srcMethods[j];
-        if (!m || typeof m !== 'object') continue;
-        const fnVa = toBigIntVa(m.fnVa ?? m.addr ?? m.address);
-        if (fnVa == null) continue;
-        const link = backingRttiByFn ? backingRttiByFn.get(fnVa) : null;
-        const rawSlot = m.slotIndex ?? link?.slotIndex;
-        const normSlot = typeof rawSlot === 'number' && Number.isInteger(rawSlot) && rawSlot >= 0
-          ? rawSlot
-          : null;
-        const sharedOwners = link?.sharedOwners ? extractUniqueSortedStrings(link.sharedOwners) : EMPTY_STRINGS;
-        mergeMethodIntoAddrMap(byAddr, {
-          fnVa,
-          classId: obj.id,
-          className: obj.className,
-          language: obj.language,
-          methodName: normalizeNonEmptyString(m.methodName ?? m.name ?? null),
-          slotIndex: normSlot,
-          isShared: Boolean(link?.isShared || sharedOwners.length > 1),
-          sharedOwners,
-        });
-      }
-    }
-  }
-  if (lazyExtra) {
-    for (let i = 0; i < lazyExtra.length; i++) {
-      const ex = lazyExtra[i];
-      const normSlot = typeof ex.slotIndex === 'number' && Number.isInteger(ex.slotIndex) && ex.slotIndex >= 0
-        ? ex.slotIndex
-        : null;
-      const sharedOwners = extractUniqueSortedStrings(ex.sharedOwners);
+  const native = st.bindings?.();
+  const rec = { id: obj.id, className: obj.className, language: obj.language, methodsByAddr: byAddr };
+  function append(fnVa, methodName, slot, link, eager = false) {
+    if (native) {
+      native.register(null, rec, fnVa, methodName, slot, link?.isShared, link?.sharedOwners, false, eager);
+    } else if (eager) {
+      mergeMethodIntoAddrMap(byAddr, link);
+    } else {
+      const sharedOwners = extractUniqueSortedStrings(link?.sharedOwners);
       mergeMethodIntoAddrMap(byAddr, {
-        fnVa: ex.fnVa,
-        classId: obj.id,
-        className: obj.className,
-        language: obj.language,
-        methodName: null,
-        slotIndex: normSlot,
-        isShared: Boolean(ex.isShared || sharedOwners.length > 1),
+        fnVa, classId: obj.id, className: obj.className, language: obj.language, methodName,
+        slotIndex: Number.isInteger(slot) && slot >= 0 ? slot : null,
+        isShared: Boolean(link?.isShared || sharedOwners.length > 1),
         sharedOwners,
       });
     }
   }
-  if (st.eagerMethodsArr !== null) {
-    for (let i = 0; i < st.eagerMethodsArr.length; i++) {
-      mergeMethodIntoAddrMap(byAddr, st.eagerMethodsArr[i]);
-    }
-  } else if (st.eagerMethodsByAddr !== null && st.eagerMethodsByAddr.size > 0) {
-    for (const ref of st.eagerMethodsByAddr.values()) {
-      mergeMethodIntoAddrMap(byAddr, ref);
+  for (const cls of st.lazyCxxList ?? []) {
+    const methods = Array.isArray(cls.methods) ? cls.methods : [];
+    for (const m of methods) {
+      if (!m || typeof m !== 'object') continue;
+      const va = toBigIntVa(m.fnVa ?? m.addr ?? m.address);
+      if (va == null) continue;
+      const link = st.backingRttiByFn?.get(va);
+      append(va, normalizeNonEmptyString(m.methodName ?? m.name), m.slotIndex ?? link?.slotIndex, link);
     }
   }
-  st.methodsCache = Array.from(byAddr.values()).sort((a, b) => compareBigInt(a.fnVa, b.fnVa));
+  for (const ex of st.lazyExtra ?? []) append(ex.fnVa, null, ex.slotIndex, ex);
+  for (const ref of st.eagerMethodsArr ?? st.eagerMethodsByAddr?.values() ?? []) {
+    append(ref.fnVa, ref.methodName, ref.slotIndex, ref, true);
+  }
+  native?.flush();
+  st.methodsCache = native ? native.sortedMethods(byAddr)
+    : Array.from(byAddr.values()).sort((a, b) => compareBigInt(a.fnVa, b.fnVa));
   return st.methodsCache;
 }
 
@@ -723,7 +740,7 @@ const LAZY_METHODS_DESC = {
 };
 
 class LazyUnifiedClassRecord {
-  constructor(rec, baseClassNames, backingRttiByFn) {
+  constructor(rec, baseClassNames, backingRttiByFn, bindings) {
     this.id = rec.id;
     this.language = rec.language;
     this.className = rec.className;
@@ -736,7 +753,7 @@ class LazyUnifiedClassRecord {
       lazyExtra: rec._lazyExtraCxx,
       eagerMethodsByAddr: rec.methodsByAddr,
       eagerMethodsArr: rec._methodsArr,
-      backingRttiByFn,
+      backingRttiByFn, bindings,
       methodsCache: null,
     });
     Object.defineProperty(this, 'methods', LAZY_METHODS_DESC);
@@ -955,7 +972,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
     const cleanMethodName = methodName == null ? null : normalizeNonEmptyString(methodName);
     if (native) {
       native.register(methodsByFn, classRec, va, cleanMethodName, slotIndex, isShared,
-        sharedAlreadyNormalized ? sharedOwners : sharedNames(sharedOwners), isPrimaryForGlobal);
+        sharedOwners, isPrimaryForGlobal, sharedAlreadyNormalized);
       return;
     }
     const normSlot = typeof slotIndex === 'number' && Number.isInteger(slotIndex) && slotIndex >= 0
@@ -1179,9 +1196,13 @@ export function normalizeUnifiedMetadata(opts = {}) {
           const fnVa = toBigIntVa(m.fnVa ?? m.addr ?? m.address);
           if (fnVa == null) continue;
           const link = byFunctionMap.get(fnVa) || null;
-          const isPrimary = link
-            ? (link.primaryOwner === className || (link.primaryOwner == null && !link.isShared && m.isPrimaryOwner !== false))
-            : (m.isPrimaryOwner !== false);
+          // Op 13 needs raw (untrimmed) owner identity, distinct from an
+          // absent owner. Shared declarations need an explicit owner match.
+          const owner = link?.primaryOwner;
+          const declared = m.isPrimaryOwner !== false;
+          const isPrimary = native
+            ? 2 | Number(declared) | (Number(owner == null) << 2) | (Number(owner === className) << 3)
+            : owner === className || (owner == null && !link?.isShared && declared);
           registerMethodDirect(
             rec,
             fnVa,
@@ -1197,41 +1218,15 @@ export function normalizeUnifiedMetadata(opts = {}) {
 
       // Backfill any function present in cxxRtti.byFunction not yet indexed globally.
       native?.flush();
-      for (const [fnVa, link] of byFunctionMap.entries()) {
-        if (!link || typeof link !== 'object') continue;
-        if (methodsByFn.has(fnVa)) continue;
-        const primaryName = normalizeNonEmptyString(link.primaryOwner);
-        const sharedOwners = sharedNames(link.sharedOwners);
-        if (!primaryName) {
-          if (sharedOwners.length === 0) continue;
-          const normSlot = typeof link.slotIndex === 'number' && Number.isInteger(link.slotIndex) && link.slotIndex >= 0
-            ? link.slotIndex
-            : null;
-          methodsByFn.set(fnVa, {
-            fnVa,
-            classId: null,
-            className: null,
-            language: 'cpp',
-            methodName: null,
-            slotIndex: normSlot,
-            isShared: true,
-            sharedOwners,
-          });
-          continue;
+      backfillLinks(byFunctionMap, methodsByFn, native, (fnVa, ref) => {
+        if (!ref) return;
+        if (!ref.className) {
+          methodsByFn.set(fnVa, { fnVa, classId: null, methodName: null, ...ref });
+          return;
         }
-        const rec = getOrCreateClass('cpp', primaryName, null, null, null, 'high');
-        if (!rec) continue;
-        registerMethodDirect(
-          rec,
-          fnVa,
-          null,
-          link.slotIndex ?? null,
-          Boolean(link.isShared),
-          sharedOwners,
-          true,
-          true,
-        );
-      }
+        const rec = getOrCreateClass('cpp', ref.className, null, null, null, 'high');
+        registerMethodDirect(rec, fnVa, null, ref.slotIndex, ref.isShared, ref.sharedOwners, true, true);
+      });
     }
   }
 
@@ -1675,7 +1670,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
           scanned++;
         }
       }
-    } else if (native && isProductionSymbolIndex && symbols.funcs instanceof BigUint64Array && symbols.addrs instanceof BigUint64Array) {
+    } else if (native && isProductionSymbolIndex) {
       if (symbols.funcs.length > symbolLimit) addPartialReason('symbols_truncated');
       native.symbolNames(symbols.funcs, symbols.addrs, symbols.names, symbols.renames, symbolLimit, ingestSymbol);
     } else if (isProductionSymbolIndex) {
@@ -1761,23 +1756,25 @@ export function normalizeUnifiedMetadata(opts = {}) {
   let swiftClasses = 0;
 
   const sortedIds = native ? native.sortedWords(classMap.keys()) : Array.from(classMap.keys()).sort(compareStringsCodepoint);
+  const ordered = native?.sortedClasses(sortedIds, classMap);
+  let baseGroup = 0, methodGroup = 0;
   const backingRttiByFn = hasFastCxxRtti ? cxxRtti.byFunction : null;
   for (let i = 0; i < sortedIds.length; i++) {
     const rec = classMap.get(sortedIds[i]);
     const baseClassNames = rec.baseSet !== null && rec.baseSet.size > 0
       ? (rec.baseSet.size === 1
         ? [rec.baseSet.values().next().value]
-        : native ? native.sortedWords(rec.baseSet) : Array.from(rec.baseSet).sort(compareStringsCodepoint))
+        : native ? ordered.bases[baseGroup++] : Array.from(rec.baseSet).sort(compareStringsCodepoint))
       : EMPTY_STRINGS;
     if (rec._lazyCxxClsList || rec._lazyExtraCxx) {
-      classes[i] = new LazyUnifiedClassRecord(rec, baseClassNames, backingRttiByFn);
+      classes[i] = new LazyUnifiedClassRecord(rec, baseClassNames, backingRttiByFn, native?.bindings);
     } else {
       let methods;
       if (rec._methodsArr !== null) {
         // Strictly ascending and deduplicated during registration; no Map/sort needed.
         methods = rec._methodsArr;
       } else if (rec.methodsByAddr !== null && rec.methodsByAddr.size > 0) {
-        methods = native ? native.sortedMethods(rec.methodsByAddr) : Array.from(rec.methodsByAddr.values()).sort((a, b) => compareBigInt(a.fnVa, b.fnVa));
+        methods = native ? ordered.methods[methodGroup++].map(va => rec.methodsByAddr.get(va)) : Array.from(rec.methodsByAddr.values()).sort((a, b) => compareBigInt(a.fnVa, b.fnVa));
       } else {
         methods = [];
       }

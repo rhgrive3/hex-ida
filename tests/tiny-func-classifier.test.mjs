@@ -553,3 +553,46 @@ it('REG-TINY-FAMILY: native architecture trim, case, NUL and fractional byte lim
     assert.deepEqual(actual.counts,reference.counts);
   }
 });
+
+it('REG-TINY-SPANS: coalesce adjacent selected bytes while preserving gaps, overlaps and original ordinals',async()=>{
+  const {getHexEngineExports}=await import('../js/core/hex-engine-wasm.js');
+  const ex=getHexEngineExports(), base=0x8200000000000000n;
+  const offsets=[0,4,9,9,1,20,24], n=offsets.length;
+  const codeBytes=new Uint8Array(24);
+  for (const off of [0,4,9,20]) codeBytes.set(arm64Bytes([0xd65f03c0]),off);
+  const functions=offsets.map(off=>({addr:base+BigInt(off),size:4}));
+  const options={functions,codeBytes,textVa:base,arch:'arm64'};
+  const reference=classifyTinyFunctions(options);
+  const size=64+32*n+codeBytes.length, ptr=ex.hex_engine_scratch_alloc(size);
+  try {
+    const packet=new Uint32Array(ex.memory.buffer,ptr,size/4);
+    packet.fill(0);
+    const raw=new Uint8Array(ex.memory.buffer,ptr,size);
+    raw.set(new TextEncoder().encode('arm64'),32);
+    const keys=new BigUint64Array(ex.memory.buffer,ptr+64,3*n);
+    for (let i=0;i<n;++i) {
+      keys[i*3]=functions[i].addr;
+      keys[i*3+1]=4n;
+    }
+    const scan=(pass,bytes=size)=>ex.hex_auto_tiny(ptr,bytes,n,16,codeBytes.length,base,pass);
+    assert.equal(scan(3),0);
+    assert.equal(packet[7],4);
+    const spans=packet.subarray(16+6*n,16+6*n+8);
+    assert.deepEqual([...spans],[0,8,9,4,1,4,20,4]);
+    let dest=64+32*n;
+    for (let i=0;i<spans.length;i+=2) {
+      raw.set(codeBytes.subarray(spans[i],spans[i]+spans[i+1]),dest);
+      dest+=spans[i+1];
+    }
+    assert.notEqual(scan(4,dest-4),0);
+    packet.fill(0,0,7);
+    assert.equal(scan(4),0);
+    assert.equal(packet[7],6);
+    assert.deepEqual(Array.from({length:6},(_,i)=>packet[16+3*i]),[0,1,2,4,5,6]);
+    assert.equal(packet[0],reference.counts.total);
+    assert.equal(packet[1],reference.counts.retOnly);
+  } finally {ex.hex_engine_scratch_reset();}
+  const result=classifyTinyFunctions({...options,autoWasm:true});
+  assert.deepEqual([...result.byAddress],[...reference.byAddress]);
+  assert.deepEqual(result.counts,reference.counts);
+});

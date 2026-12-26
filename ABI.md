@@ -106,3 +106,110 @@ The automatic worker receives a private instruction window with one u32 word
 and two display strings per row. The sender retains the disassembly chunks.
 Only dedicated buffers may be transferred. Manual analysis keeps its original
 chunk and explicit JS interfaces.
+
+### Automatic analysis batches
+
+- `hex_arm64_scan_loop_kills` accepts sparse page events when mode bit 9
+  is set. Bits 10–31 give the input length in u32 words. The page starts
+  with range and imported-header counts, then pairs of range bounds,
+  sorted (target, last source) slots and ordered (source, target) edges.
+  Offsets are bytes relative to the region. Only the imported prefix of
+  the 68-word header slots needs initialization. The masks buffer needs
+  one word per edge, one live count and one scratch word per instruction.
+  On success the live count follows the edge masks and the corresponding
+  headers occupy the start of the slot buffer. Dense mode is unchanged.
+- `hex_auto_helper_ids` accepts count bit 31 for sparse results. It returns
+  a u32 hit count followed by ordered (local input index, helper ID) u32
+  pairs. The input count excluding bit 31 remains 1–8192.
+- `hex_auto_shapes` command 9 combines key joins and scoring within the
+  existing 288n + 16m byte limit. Input is the first 17 doubles per row,
+  m double hit counts, 5n u32 key fields and m u32 edge keys. Only the
+  n full scoring rows are output. Command 10 takes the same four input
+  columns as command 4, returning order, edges, ends and group count at
+  word 4n. Commands 11 and 12 take n u32 end positions and m nine-word
+  site events within the original fold capacity. Output is n complete
+  36-word fold rows followed by m hit counts.
+- Structure 26 mode 2 takes 1–8192 64-byte windows with zero region end
+  and region bits 2, 4 and 16 clear, then up to 65536 ordered u64
+  (start, end, prefix max end) triples. The result matches mode 1,
+  with n u64 ends followed by ceil(n/32) carry words.
+
+### Automatic map batches
+
+- Tree 14 mode 2 takes 2 + 3n u32 words. The total and one padding word
+  precede n f64 slots and n masks. Bits 0–3 signal owner, shared, vtable
+  and known class. Bits 4–31 hold the saturated owner count. The output
+  is the updated total followed by n flag words, as in mode 1.
+
+- Tree 23 with nonzero flags accepts up to 8192 triples starting with
+  each owner's UTF-16 length, followed by a dictionary and owner strings.
+  Arguments m and flags specify dictionary and total UTF-16 units. Each
+  output triple holds the first matching rule bit, literal length and
+  identifier length. Literal and identifier strings follow the triples.
+  Zero flags retain mask accumulation.
+- Tree 42 flag 1 accepts up to 8192 metadata rows in the existing format.
+  It emits a count and one word per hit with the row in bits 0–12,
+  write, keep and multi flags in bits 17, 20 and 23 and the three
+  two-bit source fields starting at bit 24. Flag 0 retains dense results.
+
+These internal commands use the existing exports and synchronous little-endian
+scratch ABI. The sender owns the source columns. All returned views are copied
+or consumed before a lease ends. An unavailable or rejected automatic command
+fails the report with `AUTO_WASM_REQUIRED`.
+
+- Summary 22 takes up to 256 classes. Modes 0 and 1 start and resume a page.
+  The three-word header gives the active count, completed count and exclusive
+  state end. Only active descriptors and occupied votes travel to the next
+  page. Mode 2 totals groups of 20 counts.
+- Xref 19 joins sorted function starts to symbol IDs and exclusive ends.
+  Xref 20 builds the sorted table and its kind keys in one pass through the
+  boundary. The running-maximum column initially contains the kind numbers.
+  Xref 21 expands four-word events in place. The low two selector bits
+  encode the source and the remaining bits carry the table key or base mask.
+  Merge-call command 259 consumes starts with a successor, ends, region
+  pairs, optional 1-based region codes and carry bytes. Merge flag 4 holds
+  both function columns in a single 8 MiB lease. After the edge columns a
+  16-byte trailer carries the first excluded site (u64, valid with flag 8)
+  and returns complete callers and consumed sites (two u32s). Sites can be
+  retained for overlapping callers. A page without progress fails.
+  Tiny passes 3 and 4 exchange copy spans and compact classification results.
+- Structure 43–47 handle grouped addresses and words, reference clusters,
+  region codes and site ordinals. A private instance may retain one immutable
+  range table between requests. Switching table or engine invalidates it.
+  Structure 30 returns a dense end column in mode zero. Commands 35 and 36
+  group references by original ordinal and admit samples in encounter order.
+  Command 37 returns owner IDs and 46 validates range keys and lookahead.
+  For 43 and 44, flag 4 keeps the four lowest distinct keys in each group.
+  Structure 48 validates raw field records and expands each over the
+  indicated owner run before ranking. Each record occupies 56 bytes.
+- Tree 47 and 48 consume complete dense edge columns within 8 MiB. They use
+  `2*(nodes+edges)` and `3*(nodes+edges)` u32 words respectively. Caller order,
+  distinct caller limits and the first accepted owner determine the output.
+  Larger graphs use bounded native windows. Tree 25 flags 32–34 also allow
+  8 MiB for immutable address columns, probes, handles and hash slots.
+  They return first occurrences, bound handles or eager and lazy partitions.
+  Tree 25 mode 35 takes the first key index, total key count, cursor and
+  number of processed functions, followed by rename flags and aligned u64
+  function and key columns. Overlapping key pages preserve cursor position.
+  Rename flags become 1-based hits or zero. Mode 36 appends a u32 tag per
+  address in the same order. Tags 0 and 1 represent BigInt and Number.
+  Tags starting at 2 are UTF-16 spelling ranks shared by both columns.
+  Only string pairs compare by rank. Hits require matching types and
+  values. Both modes retain the 4 MiB limit.
+  Shared evidence uses both high bits of the unit count and four words per
+  card. Tree 13 mode 2 updates two binding views from one method record.
+  Tree 35 mode 1 reuses the prior handle and flags as the result handle and
+  action. Segment IDs 1 and 2 represent root and Unclassified. Action bit
+  3 reserves the plain ID. Tree 49 returns the first available numeric
+  suffix in an eight-bit occupancy window or zero to advance the window.
+  Other tree commands retain their 4 MiB limit.
+- Swift field metadata scanner capacity 0x80000001 selects a single
+  descriptor probe. It takes a 16-byte header and the remaining length
+  (u64), marks success with bit 31, and uses the zero descriptor offset
+  for the high 32 bits of the consumed length.
+- RTTI supports packed owners and batches of descriptor, slot and name
+  requests. Tagged success uses bit 30 with a bounded count or selection
+  mask. A negative status is always an error. Addresses retain all 64 bits.
+  Slot encodings 6 and 7 produce separate table and slot columns (u16 or
+  u32) for owner modes 4 and 5. In index window mode (count bit 31), the
+  consumed prefix is overwritten with links and its length follows the keys.

@@ -53,8 +53,27 @@ bool normalize(U* p, U words, U n, U flags) {
 
 struct Table { V start,end,prefix; U raw,kind; };
 static_assert(sizeof(Table)==32);
-bool tables(U* p,U words,U n) {
-  if (8ull*n!=words || n>65536) return false;
+// REG-XREF-TABLE-KEYS (wasm-auto-links.test.mjs): spans do not
+// participate in identity. Preserve the first sorted (address, kind).
+template<class Address,class Kind,class Store>
+void indexTable(U n,U* slots,Address address,Kind kind,Store store) {
+  const U count=2*n+1;
+  __builtin_memset(slots,0,count*sizeof(U));
+  for (U i=0;i<n;++i) {
+    const V va=address(i),tag=kind(i);
+    U h=U((va^(va>>32)^tag^(tag>>32))*2654435761u)%count;
+    while (slots[h]) {
+      const U j=slots[h]-1;
+      if (address(j)==va && kind(j)==tag) break;
+      h=(h+1)%count;
+    }
+    if (!slots[h]) slots[h]=i+1;
+    store(i,slots[h]-1);
+  }
+}
+
+bool tables(U* p,U words,U n,bool indexed=false) {
+  if (n>65536 || words!=(indexed ? 10*n+1 : 8*n)) return false;
   auto* t=reinterpret_cast<Table*>(p);
   auto before=[](const Table& a,const Table& b) {
     if (a.start!=b.start) return a.start<b.start;
@@ -81,6 +100,11 @@ bool tables(U* p,U words,U n) {
     const auto first=t[0]; t[0]=t[i-1]; t[i-1]=first;
     sift(0,i-1);
   }
+  // The input kind occupies the future prefix field. Normalize
+  // signed floating-point zero before writing the running maximum.
+  if (indexed) indexTable(n,p+8*n,[&](U i){return t[i].start;},
+    [&](U i)->V{return t[i].prefix<<1 ? t[i].prefix : 0;},
+    [&](U i,U k){t[i].kind=k;});
   V prefix=0;
   for (U i=0;i<n;++i) {
     if (prefix<t[i].end) prefix=t[i].end;
@@ -328,26 +352,12 @@ bool field_access(U* p,U words,U n,U m,bool packet) {
   p[5]=full!=0;
   return true;
 }
-// REG-AUTO-XREF (wasm-auto-links.test.mjs). Assign equal table addresses
-// and kinds the same ID even when a different span separates duplicates.
 bool tableKeys(U* p,U words,U n) {
   if (n>65536 || words!=7ull*n+1) return false;
-  auto* values=reinterpret_cast<V*>(p);
-  U* keys=p+4*n;
-  auto* slots=keys+n;
-  const U count=2*n+1;
-  __builtin_memset(slots,0,count*sizeof(U));
-  for (U i=0;i<n;++i) {
-    const V va=values[2*i],kind=values[2*i+1];
-    U h=U((va^(va>>32)^kind^(kind>>32))*2654435761u)%count;
-    while (slots[h]) {
-      const U j=slots[h]-1;
-      if (values[2*j]==va && values[2*j+1]==kind) break;
-      h=(h+1)%count;
-    }
-    if (!slots[h]) slots[h]=i+1;
-    keys[i]=slots[h]-1;
-  }
+  const auto* values=reinterpret_cast<const V*>(p);
+  auto* keys=p+4*n;
+  indexTable(n,keys+n,[&](U i){return values[2*i];},[&](U i){return values[2*i+1];},
+    [&](U i,U k){keys[i]=k;});
   return true;
 }
 
@@ -405,8 +415,50 @@ bool compactLinks(U* p,U words,U n,U tables) {
   return true;
 }
 
+// REG-XREF-EVENTS (tests/wasm-auto-links.test.mjs). The wire supplies
+// four words per hit. Expand backwards into scratch so owner 7's second
+// table reference can be rejected without overwriting its prior tags.
+bool eventLinks(U* p,U words,U n,U tables) {
+  if (tables>65536 || n>16384 || words!=5ull+11ull*n+tables) return false;
+  for (U i=n;i;--i) {
+    const auto* in=p+4+4*(i-1);
+    const U type=in[2]&3, payload=in[2]>>2;
+    if (type==3 ? payload>=tables : payload>7) return false;
+    const Link r{in[0],type==3?payload:0,in[1],0,type,in[3],type==3?0:payload};
+    __builtin_memcpy(p+4+7*(i-1),&r,sizeof(r));
+  }
+  return compactLinks(p,words,n,tables);
+}
+
 // Match sorted starts with sorted names, preserving the first matching
 // source row across duplicate addresses, including at a window boundary.
+// REG-XREF-COLUMNS (tests/wasm-auto-links.test.mjs). Standard symbol
+// tables have strict function starts, but names may repeat an address.
+// Join the first name and close open ranges in a single forward pass.
+bool functionColumns(U* p,U words,U n,U m) {
+  if (!n || words!=2ull+5ull*n+2ull*m) return false;
+  auto* values=reinterpret_cast<V*>(p);
+  const V hi=values[0];
+  const auto* starts=values+1;
+  auto* ends=values+1+n;
+  const auto* names=ends+n;
+  auto* ids=p+2+4*n+2*m;
+  for (U j=1;j<m;++j) if (names[j]<names[j-1]) return false;
+  U j=0;
+  for (U i=0;i<n;++i) {
+    const V at=starts[i];
+    if (i && starts[i-1]>=at) return false;
+    while (j<m && names[j]<at) ++j;
+    ids[i]=j<m && names[j]==at ? j+1 : 0;
+    if (ends[i]>at) continue;
+    if (i+1<n) ends[i]=starts[i+1];
+    else if (hi>at) ends[i]=hi;
+    else if (at<=UINT64_MAX-4) ends[i]=at+4;
+    else return false;
+  }
+  return true;
+}
+
 bool symbolNames(U* p,U words,U n,U m) {
   if (words!=2ull+3ull*n+2ull*m || !n || !m) return false;
   const auto* starts=reinterpret_cast<V*>(p+2);
@@ -450,8 +502,11 @@ HexStatus hex_auto_xref(uint32_t* p,uint32_t bytes,uint32_t cmd,uint32_t n,uint3
     case 14: if (words>=6) ok=merge_hits(p,words,n,flags,p[1],true); break;
     case 15: ok=indexedLinks(p,words,n,flags); break;
     case 16: ok=tableKeys(p,words,n); break;
+    case 19: ok=functionColumns(p,words,n,flags); break;
+    case 20: ok=!flags && tables(p,words,n,true); break;
     case 17: ok=symbolNames(p,words,n,flags); break;
     case 18: ok=compactLinks(p,words,n,flags); break;
+    case 21: ok=eventLinks(p,words,n,flags); break;
     case 10: {
       if (bytes<20 || n>bytes-20) break;
       const auto* roles=reinterpret_cast<const uint8_t*>(p+5);

@@ -349,3 +349,223 @@ test('REG-XREF-SNAPSHOT: reuse an extent column across link pages and refresh it
   vtables.splice(0,vtables.length,{firstFnVa:28n});
   assert.equal(run().byFunction['0x14'].end,32n);
 });
+
+test('REG-CSR-INCOMING dense edge lists retain duplicate votes, hub exclusion and owner order', async () => {
+  const {autoTree}=await import('../js/analysis/auto-tree-wasm.js');
+  const {buildVirtualFolderTree}=await import('../js/analysis/virtual-tree.js');
+  const {buildSemanticNames}=await import('../js/analysis/semantic-namer.js');
+  const n=65537, nodes=BigUint64Array.from({length:n},(_,i)=>0xe000000000000000n+BigInt(i)*16n);
+  const edgeSrc=new Uint32Array(n+64), edgeDst=new Uint32Array(n+64);
+  const byFunction=new Map([[nodes[0],{primaryOwner:'Game::Player'}]]);
+  const input={callgraph:{nodes,edgeSrc,edgeDst},functions:nodes,cxxRtti:{byFunction},maxFunctions:3,
+    autoWasm:true,autoTree};
+  edgeDst.fill(50000);
+  for (let i=0;i<17;++i) {
+    edgeSrc[i]=i;
+    edgeDst[i]=60000;
+  }
+  edgeSrc[17]=0xffffffff;
+  edgeDst[18]=0xffffffff;
+  edgeDst[19]=65536;
+  edgeSrc[20]=65536;
+  edgeDst[20]=30000;
+  edgeSrc[21]=30000;
+  edgeDst[21]=30001;
+  const before=getWasmCallCount('auto_tree.47');
+  const tree=buildVirtualFolderTree(input);
+  assert.equal(getWasmCallCount('auto_tree.47'),before+2);
+  assert.equal(tree.functionToFolderId.get(nodes[50000]),'Game/Player/helpers');
+  assert.equal(tree.functionToFolderId.get(nodes[60000]),'Unclassified');
+  assert.equal(tree.functionToFolderId.get(nodes[30000]),'Game/Player/helpers');
+  assert.equal(tree.functionToFolderId.get(nodes[30001]),'Unclassified');
+  const owners=getWasmCallCount('auto_tree.48');
+  const result=buildSemanticNames(input);
+  assert.equal(getWasmCallCount('auto_tree.48'),owners+1);
+  const expected=buildSemanticNames({...input,autoWasm:false});
+  assert.deepEqual([...result.byFunction],[...expected.byFunction]);
+  const ex=getHexEngineExports(), ptr=ex.hex_engine_scratch_alloc(64);
+  try {
+    assert.notEqual(ex.hex_auto_tree(ptr,64,47,1,0xffffffff,0),0);
+    assert.notEqual(ex.hex_auto_tree(ptr,64,48,1,1,0),0);
+    const data=new Uint32Array(ex.memory.buffer,ptr,6);
+    data.set([1,1,0,0,0,0]);
+    assert.notEqual(ex.hex_auto_tree(ptr,24,48,1,1,0),0);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-XREF-COLUMNS joins first names and exact or inferred ends without duplicating the range table',async()=>{
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {autoXref}=await import('../js/analysis/auto-xref-wasm.js');
+  const base=0xd123456700000000n;
+  const funcs=BigUint64Array.of(base,base+8n,base+16n);
+  const sym=new SymbolIndex({funcs,funcEnds:BigUint64Array.of(base+4n,0n,0n),
+    addrs:BigUint64Array.of(base,base,base+16n),names:['first','second','last']});
+  const before=getWasmCallCount('auto_xref.columns');
+  const actual=autoXref.normalize(sym,base+24n);
+  assert.equal(getWasmCallCount('auto_xref.columns'),before+1);
+  assert.deepEqual(actual,[
+    {start:base,end:base+4n,name:'first'},
+    {start:base+8n,end:base+16n,name:null},
+    {start:base+16n,end:base+24n,name:'last'},
+  ]);
+  sym.renames.set(String(base),'renamed');
+  assert.equal(autoXref.normalize(sym,null)[0].name,'renamed');
+  sym._functionEnd=()=>base+32n;
+  assert.equal(autoXref.normalize(sym,null)[1].end,base+32n);
+  assert.equal(getWasmCallCount('auto_xref.columns'),before+2);
+});
+
+test('REG-MAP-CALL-UPLOAD automatic merge uploads the complete node index once across caller pages', () => {
+  const count=16386;
+  const funcs=BigUint64Array.from({length:count},(_,i)=>0x100000000n+BigInt(4*i));
+  const symbols={funcs,functionCount:count};
+  const program={symbols,_regionBounds:[],callFrom:BigUint64Array.of(funcs[0],funcs[16384]),
+    calleesOf(){assert.fail("unexpected fallback")},callTo:BigUint64Array.of(funcs[16385],funcs[0]),functionRange:a=>({end:a+4n})};
+  const proto=Object.getPrototypeOf(BigUint64Array.prototype);
+  const set=proto.set;
+  let uploads=0;
+  try {
+    proto.set=function(values,...args) {
+      if (this instanceof BigUint64Array && this.length>count && values.length===count &&
+          values[0]===funcs[0] && values[count-1]===funcs[count-1]) ++uploads;
+      return set.call(this,values,...args);
+    };
+    const graph=extractCallGraphFromProgram(program,symbols,{autoWasm:true});
+    assert.deepEqual([...graph.edgeSrc],[0,16384]);
+    assert.deepEqual([...graph.edgeDst],[16385,0]);
+  } finally { proto.set=set; }
+  assert.equal(uploads,1);
+});
+
+test('REG-CALL-STREAM one native page admits complete callers and retains overlapping sites', () => {
+  const ex=getHexEngineExports(), bytes=16*(3+3)+8*4+16+3;
+  const ptr=ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const cols=new BigUint64Array(ex.memory.buffer,ptr,12);
+    const cursor=new Uint32Array(ex.memory.buffer,ptr+bytes-11,2);
+    const boundary=new BigUint64Array(ex.memory.buffer,ptr+bytes-19,1);
+    const top=new Uint8Array(ex.memory.buffer,ptr+bytes-3,3);
+    const merge=()=>ex.hex_auto_merge_calls(ptr,bytes,3,0,3,3,4,14);
+    // [8,24) and [16,40) share the site 20. Only the first is complete.
+    cols.set([8n,16n,32n,24n,40n,48n,8n,20n,24n,32n,8n,16n]);
+    top.fill(0);
+    boundary[0]=32n;
+    assert.equal(merge(),2);
+    assert.deepEqual([...cursor],[1,1]);
+    assert.deepEqual([...new Uint32Array(ex.memory.buffer,ptr+112,2)],[2,0]);
+    boundary[0]=23n;
+    assert.equal(merge(),-1,'descending pair across pages');
+    boundary[0]=32n;
+    top[0]=1;
+    assert.equal(merge(),-1,'carry with nonzero low word');
+    top.fill(0);
+    assert.equal(ex.hex_auto_merge_calls(ptr,bytes-1,3,0,3,3,4,14),-1);
+    assert.equal(ex.hex_auto_merge_calls(ptr,bytes,3,0,4,3,4,14),-1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-CALL-STREAM ignores a long prefix and checks order past the last function', () => {
+  const count=131075;
+  const funcs=BigUint64Array.of(65537n,65538n);
+  const symbols={funcs,functionCount:2};
+  const program={symbols,_regionBounds:[],callFrom:BigUint64Array.from({length:count},(_,i)=>BigInt(i)),
+    callTo:new BigUint64Array(count).fill(65537n),calleesOf(){assert.fail('unexpected fallback')},
+    functionRange:a=>({end:a+1n})};
+  const run=()=>extractCallGraphFromProgram(program,symbols,{autoWasm:true});
+  const before=getWasmCallCount('auto_merge_calls');
+  assert.deepEqual([...run().edgeSrc],[0,1]);
+  assert.equal(getWasmCallCount('auto_merge_calls')-before,4);
+  program.callFrom[count-1]=3n;
+  assert.throws(run,{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-CALL-COLUMNS indexed successors respect region codes, carry and exact packet size', () => {
+  const ex=getHexEngineExports(), bytes=8+3*21+2*16, ptr=ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const rows=new BigUint64Array(ex.memory.buffer,ptr,11);
+    const codes=new Uint32Array(ex.memory.buffer,ptr+88,3);
+    const hi=new Uint8Array(ex.memory.buffer,ptr+bytes-3,3);
+    const run=(size=bytes)=>ex.hex_auto_merge_calls(ptr,size,0,0,3,2,0,259);
+    rows.set([8n,32n,(1n<<64n)-4n,0n,0n,46n,0n,8n,16n,(1n<<64n)-16n,16n]);
+    codes.set([1,1,2]);
+    hi.fill(0);
+    assert.equal(run(bytes-1),-1);
+    assert.equal(run(),3);
+    assert.deepEqual([...rows.slice(0,3)],[24n,46n,0n]);
+    assert.deepEqual([...hi],[0,0,1]);
+    codes[0]=3;
+    assert.equal(run(),-1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-XREF-TABLE-KEYS native table sorting, prefix maxima and identity share a single packet',()=>{
+  const ex=getHexEngineExports(), words=41, ptr=ex.hex_engine_scratch_alloc(words*4);
+  try {
+    const data=new Uint32Array(ex.memory.buffer,ptr,words);
+    const keys=new BigUint64Array(ex.memory.buffer,ptr,16);
+    const kinds=new Float64Array(ex.memory.buffer,ptr,16);
+    for (const [i,va,size,kind] of [[0,12n,2n,-0],[1,12n,8n,0],[2,12n,4n,3],[3,24n,2n,3]]) {
+      keys[4*i]=va;
+      keys[4*i+1]=size;
+      kinds[4*i+2]=kind;
+      data[8*i+6]=i;
+    }
+    assert.notEqual(ex.hex_auto_xref(ptr,words*4-4,20,4,0),0);
+    assert.equal(ex.hex_auto_xref(ptr,words*4,20,4,0),0);
+    assert.deepEqual([data[6],data[14],data[22],data[30]],[1,2,0,3]);
+    assert.deepEqual([data[7],data[15],data[23],data[31]],[0,1,0,3]);
+    assert.deepEqual([keys[2],keys[6],keys[10],keys[14]],[20n,20n,20n,26n]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-ID-WINDOW keeps reserved and literal path IDs distinct through occupied suffix pages',async()=>{
+  const {autoTree}=await import('../js/analysis/auto-tree-wasm.js');
+  const {buildVirtualFolderTree}=await import('../js/analysis/virtual-tree.js');
+  const names=['root#1','root','Unclassified',...Array.from({length:17},(_,i)=>'A/B#'+(i+1)),'A/B','A::B'];
+  const functions=names.map((_,i)=>0x100000000n+BigInt(i));
+  const byFunction=new Map(functions.map((va,i)=>[va,{primaryOwner:names[i]}]));
+  const input={functions:[...functions,9n],cxxRtti:{byFunction}};
+  const manual=buildVirtualFolderTree(input);
+  const before=getWasmCallCount('auto_tree.49');
+  const native=buildVirtualFolderTree({...input,autoWasm:true,autoTree});
+  assert.deepEqual(native.nodes,manual.nodes);
+  assert.deepEqual([...native.functionToFolderId],[...manual.functionToFolderId]);
+  for(const key of ['root#2','Unclassified#1','Unclassified','A/B#18']) assert.ok(native.nodes.has(key),key);
+  assert.ok(getWasmCallCount('auto_tree.49')>before);
+  const ex=getHexEngineExports(),ptr=ex.hex_engine_scratch_alloc(8);
+  try {
+    const data=new Uint32Array(ex.memory.buffer,ptr,2);
+    data[0]=0xff;
+    assert.equal(ex.hex_auto_tree(ptr,4,49,1,0,0),0);
+    assert.equal(data[0],0);
+    data[0]=0xf7;
+    assert.equal(ex.hex_auto_tree(ptr,4,49,9,0,0),0);
+    assert.equal(data[0],12);
+    assert.equal(ex.hex_auto_tree(ptr,8,49,1,0,0),-1);
+    assert.equal(ex.hex_auto_tree(ptr,4,49,0xfffffffa,0,0),-1);
+    data[0]=256;
+    assert.equal(ex.hex_auto_tree(ptr,4,49,1,0,0),-1);
+  } finally {ex.hex_engine_scratch_reset();}
+});
+
+test('REG-XREF-EVENTS: condensed sites retain tags, first available base and table carry',()=>{
+  const ex=getHexEngineExports(), n=4, size=4*(5+11*n+1), ptr=ex.hex_engine_scratch_alloc(size);
+  try {
+    const words=new Uint32Array(ex.memory.buffer,ptr,size/4);
+    words.fill(0);
+    words.set([7,0,3,1, 7,0,3,1, 7,0,2|(6<<2),0, 8,0,3,1],4);
+    const run=()=>ex.hex_auto_xref(ptr,size,21,n,1);
+    assert.equal(run(),0);
+    assert.deepEqual([...words.slice(0,4)],[0,1,2,3]);
+    assert.deepEqual([words[4],words[7],words[10]],[0,2,3]);
+    assert.equal(words[9],1);
+    assert.equal(words[8]&0x1ff,(4<<6)|(2<<3)|3);
+    assert.equal(words.at(-1),9);
+    words.fill(0);
+    words[6]=2|(8<<2);
+    assert.notEqual(run(),0);
+    words[6]=3|(1<<2);
+    assert.notEqual(run(),0);
+    assert.notEqual(ex.hex_auto_xref(ptr,size-4,21,n,1),0);
+  } finally {ex.hex_engine_scratch_reset();}
+});

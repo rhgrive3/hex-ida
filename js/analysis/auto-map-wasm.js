@@ -5,7 +5,9 @@ import { autoApiBatch } from './auto-api-wasm.js';
 import { autoVendorBatch, vendorsOf } from '../vendors.js';
 import { summaryBatch, scanSummaryText, summaryAddress, addressRows } from './auto-summary-wasm.js';
 
-const CLASS_WORDS = 394, GROUP_WORDS = 422, STRING_GROUP_WORDS = 20 + 18 * 304;
+import { requireAutoBatch, autoWasmRequired } from '../core/wasm-auto-batch.js';
+
+const GROUP_WORDS = 422, STRING_GROUP_WORDS = 20 + 18 * 304;
 const API_CATEGORIES = [
   'network', 'httpapi', 'crypto', 'secret', 'keychain', 'antidebug', 'storage',
   'io', 'database', 'prefs', 'ui', 'log', 'error',
@@ -66,21 +68,23 @@ function method(cls, index) {
   return index < n ? cls.methods[index] : cls.classMethods[index - n];
 }
 
-function queryMethods(ctx, classes, rows, details, pending) {
+function queryMethods(ctx, classes, state, details, rows) {
   const { program, symbols, strings } = ctx;
   const referenced = [], slots = [], callees = [];
-  for (let i = 0; i < classes.length; ++i) {
-    const p = 1 + i * CLASS_WORDS, request = rows[p + 8];
-    if (!request) continue;
-    pending.push(p);
-    rows.fill(0, p + 34, p + 106);
-    const m = method(classes[i], rows[p + 7]);
-    const range = m?.addr == null ? null : program.functionRange(m.addr);
+  const standard = Symbol.for('hex.standardRanges');
+  // Only the extent is consumed below. Avoid a region lookup per method
+  // on the standard index, retaining custom range providers (#5208).
+  const sym = program[standard] && program.symbols?.[standard] && program.symbols?.[Symbol.for('hex.autoIndex')]
+    ? program.symbols : null;
+  for (let i = 0; i < state[0]; ++i) {
+    const desc = 3 + 3 * i, p = i * 72, request = state[desc + 1];
+    const m = method(classes[state[desc]], state[desc + 2]);
+    const range = m?.addr == null ? null : sym ? sym.functionAt(m.addr) : program.functionRange(m.addr);
     // #5208: do not issue an unbounded program query for a method of
     // unknown extent. The engine receives no string or API response.
     if (range?.end == null) continue;
     if (request & 1) {
-      let k = p + 34;
+      let k = p;
       for (const ref of program.refsFrom(range.start, range.end, 24)) {
         const text = strings.get(summaryAddress(ref.target));
         if (text == null) continue;
@@ -88,17 +92,17 @@ function queryMethods(ctx, classes, rows, details, pending) {
         referenced.push({ text });
         rows[k + 1] = details.push({ text, sel: m.sel }) - 1;
         k += 2;
-        if (k >= p + 82) break;
+        if (k >= p + 48) break;
       }
     }
     if (request & 2) {
-      let k = p + 82;
+      let k = p + 48;
       for (const callee of program.calleesOf(range.start, range.end, 12)) {
         const name = symbols.nameAt(callee.addr);
         if (!name) continue;
         callees.push({ name, sel: m.sel, k });
         k += 2;
-        if (k >= p + 106) break;
+        if (k >= p + 72) break;
       }
     }
   }
@@ -114,12 +118,65 @@ function queryMethods(ctx, classes, rows, details, pending) {
   scanSummaryText(referenced, 1, (i, out, p) => { rows[slots[i]] = out[p + 3]; });
 }
 
+// REG-MAP-STREAM (tests/wasm-auto-summary.test.mjs). Each response
+// contains only live requests, their sparse native state and the newly
+// completed results. A provider may re-enter WASM between any two calls.
+function classStep(input, state, n, hosts) {
+  const reserved = 3 + 297 * n;
+  const words = reserved + input.length + (state?.length ?? 0);
+  return requireAutoBatch('auto.summary.22', 'hex_auto_summary', 4 * words, (run, memory, ptr) => {
+    const packet = new Uint32Array(memory, ptr, words);
+    packet.set(input, reserved);
+    if (state) packet.set(state, reserved + input.length);
+    if (run(ptr, words * 4, 22, n, hosts, +!!state)) return null;
+    const end = packet[2] + 18 * packet[1];
+    if (packet[0] + packet[1] !== n || packet[2] < 3 + packet[0] * 3 || end > reserved) return null;
+    return packet.slice(0, end);
+  });
+}
+
+function classifications(ctx, classes, hosts, input, details) {
+  const results = new Uint32Array(18 * classes.length);
+  let rows = classStep(input, null, classes.length, hosts);
+  for (;;) {
+    for (let k = rows[2]; k < rows.length; k += 18)
+      results.set(rows.subarray(k, k + 18), 18 * rows[k]);
+    const n = rows[0];
+    if (!n) return results;
+    const answers = new Uint32Array(72 * n);
+    queryMethods(ctx, classes, rows, details, answers);
+    rows = classStep(answers, rows.subarray(0, rows[2]), n, hosts);
+  }
+}
+
+function callTotals(program, classes, results) {
+  if (!program) return null;
+  const index = program[Symbol.for('hex.autoIndex')];
+  const bulk = index?.callCounts && program[Symbol.for('hex.standardStats')];
+  const targets = bulk ? new Array(classes.length * 20) : null;
+  const direct = targets ? null : new Uint32Array(classes.length * 20);
+  let requested = false;
+  for (let i = 0; i < classes.length; ++i) {
+    for (let j = 0; j < results[18 * i + 2]; ++j) {
+      const m = method(classes[i], j);
+      if (m.addr == null) continue;
+      requested = true;
+      if (targets) targets[20 * i + j] = summaryAddress(m.addr);
+      else direct[20 * i + j] = program.callCountOf(m.addr);
+    }
+  }
+  if (!requested) return new Uint32Array(classes.length);
+  const calls = targets ? index.callCounts(program, targets, false) : direct;
+  if (!calls) return autoWasmRequired('auto.summary.22', 'call_counts');
+  return summaryBatch(22, calls, classes.length, 0, 2, classes.length);
+}
+
 function classify(ctx, classes, vendorData) {
   const hosts = (ctx.program ? 1 : 0) | (ctx.program && ctx.symbols ? 2 : 0);
-  const input = new Uint32Array(1 + classes.length * CLASS_WORDS);
+  const input = new Uint32Array(5 * classes.length);
   const details = [];
   scanSummaryText(classes.map(c => ({ text: c.name })), 2, (i, out, k) => {
-    const p = 1 + i * CLASS_WORDS, c = classes[i], vendor = vendorData[i];
+    const p = 5 * i, c = classes[i], vendor = vendorData[i];
     input[p] = c.methods?.length ?? 0;
     input[p + 1] = c.classMethods?.length ?? 0;
     input[p + 2] = out[k + 3];
@@ -127,38 +184,13 @@ function classify(ctx, classes, vendorData) {
     if (vendor) input[p + 4] = 1 | (vendor.via === 'cluster' ? 2 : 0) |
         (vendor.confidence === 'low' ? 4 : 0) | (vendor.kind === 'ads' ? 8 : 0);
   });
-  let rows = summaryBatch(11, input, classes.length, hosts);
-  while (rows[0]) {
-    // Rows are independent. WASM emits a zero request once that class
-    // is finished. Keep completed rows here for the final ordered pass.
-    const pending = [];
-    queryMethods(ctx, classes, rows, details, pending);
-    for (let i = 0; i < pending.length; ++i) {
-      const p = pending[i];
-      input.set(rows.subarray(p, p + CLASS_WORDS), 1 + i * CLASS_WORDS);
-    }
-    const batch = summaryBatch(11, input.subarray(0, 1 + pending.length * CLASS_WORDS), pending.length, hosts, 1);
-    rows[0] = batch[0];
-    for (let i = 0; i < pending.length; ++i) {
-      const p = 1 + i * CLASS_WORDS;
-      rows.set(batch.subarray(p, p + CLASS_WORDS), pending[i]);
-    }
-  }
-  if (ctx.program) {
-    for (let i = 0; i < classes.length; ++i) {
-      const p = 1 + i * CLASS_WORDS;
-      for (let j = 0; j < rows[p + 5]; ++j) {
-        const m = method(classes[i], j);
-        if (m.addr != null) rows[p + 14 + j] = ctx.program.callCountOf(m.addr);
-      }
-    }
-  }
-  rows = summaryBatch(11, rows, classes.length, hosts, 2);
+  const rows = classifications(ctx, classes, hosts, input, details);
+  const totals = callTotals(ctx.program, classes, rows);
   return classes.map((c, i) => {
-    const p = 1 + i * CLASS_WORDS, f = rows[p + 11], id = category(f);
+    const p = 18 * i, f = rows[p + 3], id = category(f);
     const why = [];
-    for (let j = 0; j < rows[p + 13]; ++j) {
-      const k = p + 106 + f * 15 + 3 + 2 * j;
+    for (let j = 0; j < rows[p + 5]; ++j) {
+      const k = p + 6 + 2 * j;
       const code = REASONS[rows[k] >> 8], points = rows[k] & 255;
       const detail = code === 'vendor' ? { name: c.name, vendor: vendorData[i].vendor }
         : code === 'class-name' ? { name: c.name } : details[rows[k + 1]];
@@ -167,9 +199,9 @@ function classify(ctx, classes, vendorData) {
     return {
       f,
       item: {
-        name: c.name, superName: c.superName, category: id, categoryScore: rows[p + 12], why,
-        methods: rows[p + 6], fields: c.ivars?.length ?? 0, instanceSize: c.instanceSize,
-        calls: rows[p + 393], addr: c.methods?.[0]?.addr ?? c.classMethods?.[0]?.addr ?? null, info: c,
+        name: c.name, superName: c.superName, category: id, categoryScore: rows[p + 4], why,
+        methods: rows[p + 1], fields: c.ivars?.length ?? 0, instanceSize: c.instanceSize,
+        calls: totals?.[i] ?? 0, addr: c.methods?.[0]?.addr ?? c.classMethods?.[0]?.addr ?? null, info: c,
       },
     };
   });

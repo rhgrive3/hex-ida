@@ -201,3 +201,31 @@ test('REG-STAGE1-ST1: full WASM decode preserves X0 across NEON transfers and re
     }
   }
 });
+
+test('REG-STAGE1-LIVE: page-local headers never cross the bridge, repeated remote checks share one import',async()=>{
+  const {context}=worker('scan-worker.js');
+  const words=new Uint32Array(8196).fill(nop);
+  words[1]=0x58000004;
+  for (let i=3;i<8192;i+=2) words[i]=cond(i,i-1);
+  words.set([cond(8192,0),0x58000005,cond(8194,0),back(8195,0)],8192);
+  const input={file:new Blob([words]),region:{vmAddr:base,fileOffset:0n,size:BigInt(words.byteLength)},
+    functionStarts:[base],chunkStart:0,chunkEnd:words.byteLength};
+  const core=context.HexScanCore, oracle=await core.scanStage1Chunk(input);
+  const pages=[];
+  const native={...bridge,wasmScanArm64LoopKills(...args){
+    const output=bridge.wasmScanArm64LoopKills(...args);
+    pages.push([args[5].length,output?.live?.length]);
+    return output;
+  }};
+  const found=await core.scanStage1Chunk({...input,bridge:native,autoWasm:true});
+  assert.deepEqual(found.loopKillAddrs,oracle.loopKillAddrs);
+  assert.deepEqual(found.loopKillMasks,oracle.loopKillMasks);
+  assert.deepEqual(pages,[[0,1],[68,0]]);
+  const state=new Uint32Array(100);
+  const invalid=packet=>bridge.wasmScanArm64LoopKills(words.subarray(0,2),base,0,
+    Uint32Array.from(packet),state,new Uint32Array(0),1,false,true,1);
+  assert.equal(invalid([1,0,8,0,4,4,0]),null); // missing range start
+  assert.equal(invalid([1,0,0,8,0,4,4,1]),null); // no such saved target
+  assert.equal(invalid([1,0,0,8,0,4,8,0]),null); // source outside page
+  assert.deepEqual(state,new Uint32Array(100));
+});

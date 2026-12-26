@@ -18,7 +18,7 @@
  */
 
 import {
-  OBJC_HELPER_ID, OBJC_RUNTIME_HELPERS,
+  OBJC_RUNTIME_HELPERS,
   lookupObjcHelper,
 } from '../analysis/objc-runtime-helpers.js';
 import {
@@ -45,27 +45,6 @@ const DEFAULT_MAX_INSNS = 64;
 const MAX_OUTLINER_THUNK_INSNS = 12;
 const ARM64_IMM26_MIN = -33554432n; // -(1 << 25)
 const ARM64_IMM26_MAX = 33554431n;  // (1 << 25) - 1
-
-/**
- * Map `OBJC_HELPER_ID` (objc-runtime-helpers.js) -> WASM ABI v1 `HexFieldHelperId`
- * (`cpp/src/analysis/field_access_verifier.hpp`).
- */
-const OBJC_ID_TO_WASM_HELPER_ID = Object.freeze(Object.fromEntries([
-  [OBJC_HELPER_ID.NONE, HEX_FIELD_HELPER_ID.NONE],
-  [OBJC_HELPER_ID.GET_PROPERTY, HEX_FIELD_HELPER_ID.OBJC_GET_PROPERTY],
-  [OBJC_HELPER_ID.SET_PROPERTY, HEX_FIELD_HELPER_ID.OBJC_SET_PROPERTY],
-  [OBJC_HELPER_ID.SET_PROPERTY_4, HEX_FIELD_HELPER_ID.OBJC_SET_PROPERTY4],
-  [OBJC_HELPER_ID.STORE_STRONG, HEX_FIELD_HELPER_ID.OBJC_STORE_STRONG],
-  [OBJC_HELPER_ID.LOAD_WEAK, HEX_FIELD_HELPER_ID.OBJC_LOAD_WEAK],
-  [OBJC_HELPER_ID.LOAD_WEAK_RETAINED, HEX_FIELD_HELPER_ID.OBJC_LOAD_WEAK],
-  [OBJC_HELPER_ID.STORE_WEAK, HEX_FIELD_HELPER_ID.OBJC_STORE_WEAK],
-  [OBJC_HELPER_ID.INIT_WEAK, HEX_FIELD_HELPER_ID.OBJC_STORE_WEAK],
-  [OBJC_HELPER_ID.COPY_WEAK, HEX_FIELD_HELPER_ID.OBJC_STORE_WEAK],
-  [OBJC_HELPER_ID.MOVE_WEAK, HEX_FIELD_HELPER_ID.OBJC_STORE_WEAK],
-  [OBJC_HELPER_ID.COPY_STRUCT, HEX_FIELD_HELPER_ID.OBJC_COPY_STRUCT],
-  [OBJC_HELPER_ID.ARC_IDENTITY, HEX_FIELD_HELPER_ID.ARC_IDENTITY],
-  [OBJC_HELPER_ID.ARC_RELEASE, HEX_FIELD_HELPER_ID.ARC_RELEASE],
-]));
 
 const helperDictionary = Object.entries(OBJC_RUNTIME_HELPERS).map(([name, entry]) => [name, entry.helperId]);
 
@@ -102,15 +81,8 @@ export function resolveWasmHelperId(symbolName) {
   if (name.startsWith('imp.')) name = name.slice(4);
   if (name.endsWith('$stub')) name = name.slice(0, -5);
 
-  const entry = lookupObjcHelper(name);
-  if (entry) {
-    return OBJC_ID_TO_WASM_HELPER_ID[entry.helperId] ?? HEX_FIELD_HELPER_ID.NONE;
-  }
-  const canonical = name.charCodeAt(0) === 95 ? name.slice(1) : name;
-  if (canonical === 'objc_release') {
-    return HEX_FIELD_HELPER_ID.ARC_RELEASE;
-  }
-  return HEX_FIELD_HELPER_ID.NONE;
+  // The shared dictionary already uses HexFieldHelperId, including ARC release.
+  return lookupObjcHelper(name)?.helperId ?? HEX_FIELD_HELPER_ID.NONE;
 }
 
 /**
@@ -135,12 +107,12 @@ export function buildHelperTable(symbols, extraHelpers = null, autoWasm = false)
     // Production SymbolIndex layout: parallel addrs (BigUint64Array) & names (string[])
     if (symbols.addrs && Array.isArray(symbols.names)) {
       const len = Math.min(symbols.addrs.length, symbols.names.length);
-      const ids = resolveHelperNames(symbols.names, len, helperDictionary, resolveWasmHelperId, autoWasm);
-      for (let i = 0; i < len; i++) {
-        const helperId = ids ? ids[i] : autoWasm ? autoWasmRequired('auto_helper_ids', 'hex_auto_helper_ids') : resolveWasmHelperId(symbols.names[i]);
-        if (helperId !== HEX_FIELD_HELPER_ID.NONE) {
-          addEntry(symbols.addrs[i], helperId);
-        }
+      const ids = resolveHelperNames(symbols.names, len, helperDictionary, resolveWasmHelperId, autoWasm, true);
+      if (autoWasm) {
+        for (let i = 0; i < ids.length; i += 2) addEntry(symbols.addrs[ids[i]], ids[i+1]);
+      } else for (let i = 0; i < len; i++) {
+        const id = ids ? ids[i] : resolveWasmHelperId(symbols.names[i]);
+        if (id !== HEX_FIELD_HELPER_ID.NONE) addEntry(symbols.addrs[i], id);
       }
     } else if (autoWasm && (symbols instanceof Map || Array.isArray(symbols))) {
       const records = [];
@@ -207,20 +179,42 @@ export function buildIvarOffsetTable(ctx = {}) {
   return ivarTable(ctx, false);
 }
 
+// REG-AUTO-IVAR-REUSE (tests/wasm-auto-verify.test.mjs). A getter can
+// change an offset in place. Compare every primitive input in order and
+// replay the prefix on a miss without reading any getter again. Keep the
+// packed result private. Larger inputs still use the regular bounded batch.
+const ivarSnapshots = new WeakMap();
+const MAX_CACHED_VALUES = 524288;
 function ivarTable(ctx, packed) {
   const table = new Map();
   const indexed = ctx?.fields?.byOffsetVar;
-  const columns = ctx?.autoWasm ? autoIvarColumns(indexed instanceof Map ? 2*indexed.size : 0, packed) : null;
-
+  const auto = !!ctx?.autoWasm;
+  const estimate = auto && indexed instanceof Map ? 2 * indexed.size : 0;
+  const cacheable = auto && packed && indexed instanceof Map && 2 * estimate <= MAX_CACHED_VALUES;
+  const prior = cacheable && ivarSnapshots.get(indexed);
+  let pairs = cacheable ? prior?.pairs ?? [] : null;
+  let pos = 0;
+  let columns = auto && !prior ? autoIvarColumns(estimate, packed) : null;
+  function replay() {
+    columns = autoIvarColumns(Math.max(estimate, pos/2), true);
+    pairs = pairs.slice(0, pos);
+    for (let i = 0; i < pos; i += 2) columns.add(pairs[i], pairs[i+1]);
+  }
   const addEntry = (rawVa, rawOffset) => {
-    if (columns) {
-      columns.add(typeof rawVa==='number' ? rawVa : toBigIntOrNull(rawVa),
-        typeof rawOffset==='number' ? rawOffset : toBigIntOrNull(rawOffset));
-      return;
+    const va = auto && typeof rawVa === 'number' ? rawVa : toBigIntOrNull(rawVa);
+    const offset = auto && typeof rawOffset === 'number' ? rawOffset : toBigIntOrNull(rawOffset);
+    if (va == null || offset == null) return;
+    if (pairs) {
+      if (!columns && pairs[pos] === va && pairs[pos+1] === offset) {
+        pos += 2;
+        return;
+      }
+      if (!columns) replay();
+      if (pairs.length === MAX_CACHED_VALUES) pairs = null;
+      else pairs.push(va, offset);
     }
-    const va = toBigIntOrNull(rawVa);
-    const offset = toBigIntOrNull(rawOffset);
-    if (va != null && offset != null) table.set(va, offset);
+    if (columns) columns.add(va, offset);
+    else table.set(va, offset);
   };
 
   if (!ctx || typeof ctx !== 'object') return table;
@@ -236,29 +230,18 @@ function ivarTable(ctx, packed) {
     }
   }
 
-  // 2. FieldIndex.classes (Map<className, { ivars }>)
+  // FieldIndex then raw ObjC classes, preserving override order.
+  function addClasses(classes) {
+    for (const cls of classes) {
+      for (const iv of cls?.ivars || []) {
+        if (iv && iv.offsetVar != null) addEntry(iv.offsetVar, iv.offset);
+      }
+    }
+  }
   const fieldClasses = c.fields?.classes;
-  if (fieldClasses instanceof Map) {
-    for (const cls of fieldClasses.values()) {
-      for (const iv of cls?.ivars || []) {
-        if (iv && iv.offsetVar != null) {
-          addEntry(iv.offsetVar, iv.offset);
-        }
-      }
-    }
-  }
-
-  // 3. Raw objcModel.classes
+  if (fieldClasses instanceof Map) addClasses(fieldClasses.values());
   const objcClasses = c.objcModel?.classes || c.objc?.classes;
-  if (Array.isArray(objcClasses)) {
-    for (const cls of objcClasses) {
-      for (const iv of cls?.ivars || []) {
-        if (iv && iv.offsetVar != null) {
-          addEntry(iv.offsetVar, iv.offset);
-        }
-      }
-    }
-  }
+  if (Array.isArray(objcClasses)) addClasses(objcClasses);
 
   // 4. Program metadata or explicit override table
   const explicit = c.ivarOffsetTable || c.ivarOffsets || c.program?.ivarOffsets;
@@ -273,7 +256,13 @@ function ivarTable(ctx, packed) {
     for (const [k, v] of Object.entries(explicit)) addEntry(k, v);
   }
 
-  return columns ? columns.finish() : table;
+  if (prior && !columns) {
+    if (pos === pairs.length) return prior.result;
+    replay();
+  }
+  const result = columns ? columns.finish() : table;
+  if (pairs) ivarSnapshots.set(indexed, {pairs, result});
+  return result;
 }
 
 /**

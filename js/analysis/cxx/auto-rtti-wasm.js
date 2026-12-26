@@ -1,5 +1,6 @@
 // @ts-check
-import { sortedWords } from '../auto-structure-wasm.js';
+import { getEngineMode } from '../../core/hex-engine-bridge.js';
+import { sortedWords, sortedWordGroups } from '../auto-structure-wasm.js';
 import { requireAutoBatch, autoWasmRequired } from '../../core/wasm-auto-batch.js';
 
 // mode 0 selects the most-derived constructor class, modes 1 and 2 resolve
@@ -55,13 +56,13 @@ function orderRows(rows,va,len,tables) {
   if (!n) return tables ? [] : { ids: new Uint32Array(), batches: new Uint32Array() };
   const size = 32*n;
   const input = new Float64Array(3*n);
-  rows.forEach((row,i) => {
+  const flags = new Uint32Array(input.buffer);
+  for(let i=0;i<n;++i) {
+    const row=rows[i];
     input[3*i]=Number(row.start);
     input[3*i+1]=Number(row.end ?? 0);
-    input[3*i+2]=0;
-  });
-  const flags = new Uint32Array(input.buffer);
-  rows.forEach((row,i) => { flags[6*i+4]=+!!row.known; });
+    flags[6*i+4]=+!!row.known;
+  }
   return requireAutoBatch('auto_vtable_ranges','hex_auto_vtable_ranges',size,(run,buffer,ptr) => {
     new Uint32Array(buffer,ptr,6*n).set(flags);
     const count = run(ptr,size,n,va,len,tables ? 1 : 2) - (tables ? 0 : 0x40000000);
@@ -288,48 +289,153 @@ export function slotReader(entries,headers,types,numericHeaders,numericTypes,ima
   };
 }
 
+// Caller callbacks (including resolveBindSymbol) may overwrite an earlier
+// table. Snapshot that table before visiting the next type. Copy the
+// result columns directly to private slot buffers while scratch is live.
+export function packedSlotWriter(state,image,lo,hi,ensure) {
+  const rows=new Uint32Array(2*1024), requests=[];
+  const {SlotArray}=state, width=SlotArray.BYTES_PER_ELEMENT;
+  const input=new Uint8Array(8*(width===2?131072:250000));
+  let first=0, used=0;
+  function flush() {
+    const n=requests.length;
+    if (!n) return;
+    const start=state.slotCount;
+    ensure(start+used);
+    const size=8*n+(12+2*width)*used;
+    const count=requireAutoBatch('auto_rtti_slots','hex_auto_rtti_slots',size,(run,buffer,ptr)=>{
+      const ranges=new Uint32Array(buffer,ptr,2*n);
+      ranges.set(rows.subarray(0,2*n));
+      new Uint8Array(buffer,ptr+8*n,8*used).set(input.subarray(0,8*used));
+      const count=run(ptr,size,n,used,8,width===2?6:7,0,0,BigInt(first),image,lo,hi,0)-0x40000000;
+      if(count<0 || count>used || ranges[2*n-2]!==count) return null;
+      rows.set(ranges);
+      const base=ptr+8*(n+used);
+      state.slotFnOff.set(new Int32Array(buffer,base,count),start);
+      state.slotVtIdArr.set(new SlotArray(buffer,base+4*used,count),start);
+      state.slotIdxArr.set(new SlotArray(buffer,base+(4+width)*used,count),start);
+      return count;
+    });
+    for(let i=0,prev=0;i<n;++i) {
+      const cls=requests[i],end=rows[2*i];
+      if(end===prev) continue;
+      if(!cls._slotRanges) cls._slotRanges=[];
+      cls._slotRanges.push(start+prev,start+end);
+      cls.methodCount+=end-prev;
+      prev=end;
+    }
+    state.slotCount+=count;
+    requests.length=0;
+    used=0;
+  }
+  function add(cls,id,section,offset,end,planned) {
+    const n=Math.min(planned.limit,Math.floor((end-offset)/8));
+    // REG-RTTI-COLUMNS: preserve the scalar decoder's 250000 slot
+    // bound for a single wide table (stripped-rtti-resolver.test.mjs).
+    if(n>250000) autoWasmRequired('auto_rtti_slots','table_limit');
+    if(requests.length===rows.length/2 || (used+n)*8>input.length) flush();
+    if(!requests.length) first=id;
+    rows[2*requests.length]=n;
+    rows[2*requests.length+1]=planned.minimum;
+    input.set(new Uint8Array(section.dv.buffer,section.dv.byteOffset+offset,n*8),used*8);
+    requests.push(cls);
+    used+=n;
+  }
+  return {add,flush};
+}
+
 export function indexSlots(state) {
   let start = 0;
   while (start<state.slotCount) {
     if (state.htCount>=state.htLimit) state.rehash();
     const slots = state.htKey.length;
-    const n = Math.min(state.slotCount-start,state.htLimit-state.htCount,196608);
-    const size = 8*(slots+n);
+    const n = Math.min(state.slotCount-start, 524288);
+    const size = 8*slots+4*(n+1);
     state.htCount = requireAutoBatch('auto_rtti_index','hex_auto_rtti_index',size,(run,buffer,ptr) => {
       const words = new Int32Array(buffer,ptr,size/4);
       words.set(state.htKey);
       words.set(state.htHead,slots);
       words.set(state.slotFnOff.subarray(start,start+n),slots*2);
-      const count = run(ptr,size,n,slots,start,state.htCount);
-      if (count<0 || count>slots) return null;
+      const count = run(ptr,size,n,slots,start,state.htCount|0x80000000)-0x40000000;
+      const consumed = words[slots*2+n];
+      if (count<0 || count>state.htLimit || consumed<=0 || consumed>n) return null;
       state.htKey.set(words.subarray(0,slots));
       state.htHead.set(words.subarray(slots,slots*2));
-      const links = words.subarray(slots*2+n);
-      if (state.slotPack) {
-        for (let j=0;j<n;++j) state.slotPack[(start+j)*2]=links[j];
-      } else state.slotNext.set(links,start);
+      state.slotNext.set(words.subarray(slots*2,slots*2+consumed),start);
+      start+=consumed;
       return count;
     });
-    start+=n;
   }
 }
+// The packed representation fits a single lease for ordinary images. Keep
+// chunked native groups for larger indexes. Neither path runs
+// ownership selection in JS.
+function packedOwners(state,types,vtIds,vtOffsets,primary,slot,shared) {
+  const n=types.length, tables=vtIds.length, size=state.htKey.length, slots=state.slotCount;
+  const wide=Number(state.SlotArray===Uint32Array);
+  const words=3+2*(tables+size)+(3+wide)*slots;
+  if(words>2000000) return false;
+  const offsets=new Uint32Array(n+1), parents=[];
+  for(let i=0;i<n;++i) {
+    for(const id of types[i].baseIds) parents.push(id);
+    offsets[i+1]=parents.length;
+  }
+  const bytes=4*(7*n+1+parents.length+words);
+  if(bytes>8388608) return false;
+  const ids=requireAutoBatch('auto_rtti_owners','hex_auto_rtti_owners',bytes,(run,buffer,ptr)=>{
+    const data=new Int32Array(buffer,ptr,bytes/4);
+    data.set(offsets);
+    data.set(parents,n+1);
+    const at=n+1+parents.length;
+    data.set([size,tables,slots],at);
+    data.set(vtIds,at+3);
+    data.set(vtOffsets,at+3+tables);
+    const keys=at+3+2*tables;
+    data.set(state.htKey,keys);
+    data.set(state.htHead,keys+size);
+    const links=keys+2*size;
+    data.set(state.slotNext.subarray(0,slots),links);
+    const meta=new state.SlotArray(buffer,ptr+4*(links+slots),2*slots);
+    meta.set(state.slotVtIdArr.subarray(0,slots));
+    meta.set(state.slotIdxArr.subarray(0,slots),slots);
+    const used=run(ptr,bytes,n,parents.length,words,4+wide)-0x40000000;
+    if(used<0 || used>slots) return null;
+    primary.set(data.subarray(keys,keys+size));
+    slot.set(data.subarray(keys+size,keys+2*size));
+    const first=links+(2+wide)*slots;
+    return data.slice(first,first+used);
+  });
+  const hashes=[], groups=[];
+  let start=0;
+  for(let h=0;start<ids.length && h<size;++h) {
+    if(primary[h]>=0) continue;
+    const end=start-primary[h];
+    primary[h]=-1;
+    hashes.push(h);
+    groups.push(Array.from(ids.subarray(start,end),i=>types[i].className));
+    start=end;
+  }
+  const names=sortedWordGroups(groups,true);
+  for(let i=0;i<hashes.length;++i) shared.set(hashes[i],names[i]);
+  return true;
+}
+
 export function compactOwners(state,types,vtIds,vtOffsets,primary,slot,shared) {
+  if(packedOwners(state,types,vtIds,vtOffsets,primary,slot,shared)) return shared.size;
   const owners = nativeOwners(types.map(t => t.baseIds),1,(h,id,index,ids) => {
     primary[h]=id;
     slot[h]=index;
     if (ids) shared.set(h,sortedWords(Array.from(ids,i=>types[i].className), true));
   });
-  const {slotPack,slotNext,slotVtIdArr,slotIdxArr,htHead,htKey} = state;
-  const next = p => slotPack ? slotPack[2*p] : slotNext[p];
+  const {slotNext,slotVtIdArr,slotIdxArr,htHead,htKey} = state;
   for (let h=0;h<htKey.length;++h) {
     if (!htKey[h]) continue;
     let count=0;
-    for (let p=htHead[h];p>=0;p=next(p)) ++count;
+    for (let p=htHead[h];p>=0;p=slotNext[p]) ++count;
     owners.add(h,count,put => {
-      for (let p=htHead[h];p>=0;p=next(p)) {
-        const vt = slotPack ? slotPack[2*p+1]>>>16 : slotVtIdArr[p];
-        const index = slotPack ? slotPack[2*p+1]&65535 : slotIdxArr[p];
-        put(vtIds[vt],index,vtOffsets[vt]);
+      for (let p=htHead[h];p>=0;p=slotNext[p]) {
+        const vt = slotVtIdArr[p];
+        put(vtIds[vt],slotIdxArr[p],vtOffsets[vt]);
       }
     });
   }
@@ -356,57 +462,176 @@ export function generalOwners(groups,types,byFunction,empty) {
 }
 
 const decoder = new TextDecoder(), encoder = new TextEncoder();
-function readAt(section, address, limit) {
-  if (!section) return null;
-  const offset = section.fileOffset + Number(address-section.va);
-  return section.bytes.subarray(offset,Math.min(offset+limit,section.fileOffset+section.fileSize));
+function snapshot(section,address,limit,page=null,index=0) {
+  if(!section) return null;
+  const offset=Number(address-section.va);
+  const live=new Uint8Array(section.dv.buffer,section.dv.byteOffset+section.fileOffset+offset,
+    Math.min(limit,section.fileSize-offset));
+  if(!page) return {live,input:live.slice()};
+  const input=page.subarray(index*limit,index*limit+live.length);
+  input.set(live);
+  return {live,input};
 }
-function readName(section, address) {
-  const input = readAt(section,address,257);
-  if (!input) return null;
-  return requireAutoBatch('auto_rtti_name','hex_auto_rtti_name',17000,(run,buffer,ptr) => {
-    new Uint8Array(buffer,ptr+2,input.length).set(input);
-    const result = run(ptr,17000,input.length);
-    if (result<0 || result>33) return null;
-    if (!result) return false;
-    const parts = new Uint32Array(buffer,ptr+16704,66);
-    const text = new Uint8Array(buffer,ptr+304,parts[1]);
-    const className = decoder.decode(text);
-    const paths = Array.from({length:result-1},(_,i) => {
-      const start = parts[2*i+2];
-      return decoder.decode(text.subarray(start,start+parts[2*i+3]));
-    });
-    return {mangledName:decoder.decode(input.subarray(0,parts[0])),className,
-      shortClassName:paths.pop() || className,namespacePath:paths};
+
+// REG-RTTI-BATCH (tests/stripped-rtti-resolver.test.mjs). A preceding
+// bind callback can change both a descriptor and the spelling behind an
+// unchanged pointer. Check each speculative snapshot on first use only.
+// Once visited, the ordinary depth-first caches retain their old semantics.
+function current(row) {
+  const {live,input}=row;
+  if(live.length!==input.length) return false;
+  for(let i=0;i<input.length;++i) if(live[i]!==input[i]) return false;
+  return true;
+}
+
+function decodeNames(rows) {
+  const n=rows.length;
+  if(!n) return;
+  const bytes=17000*n;
+  requireAutoBatch('auto_rtti_name','hex_auto_rtti_name',bytes,(run,buffer,ptr)=>{
+    for(let i=0;i<n;++i) {
+      const {input}=rows[i], base=ptr+17000*i;
+      new Uint8Array(buffer,base+2,input.length).set(input);
+      new Uint32Array(buffer,base+16992,1)[0]=input.length;
+    }
+    if(run(ptr,bytes,0x40000000+n)!==0x40000000+n) return null;
+    for(let i=0;i<n;++i) {
+      const base=ptr+17000*i;
+      const count=new Uint32Array(buffer,base+16996,1)[0];
+      if(count>33) return null;
+      if(!count) continue;
+      const parts=new Uint32Array(buffer,base+16704,66);
+      if(parts[1]>16384 || parts[0]>rows[i].input.length) return null;
+      const text=new Uint8Array(buffer,base+304,parts[1]);
+      const className=decoder.decode(text), paths=[];
+      for(let j=1;j<count;++j) {
+        const start=parts[2*j];
+        paths.push(decoder.decode(text.subarray(start,start+parts[2*j+1])));
+      }
+      rows[i].info={mangledName:decoder.decode(rows[i].input.subarray(0,parts[0])),className,
+        shortClassName:paths.pop() || className,namespacePath:paths};
+    }
+    return true;
+  });
+}
+
+function decodeTypes(rows,regions,context) {
+  const {image,lo,hi,format,pac,stride,fast}=context;
+  const n=rows.length;
+  if(!n) return;
+  const bytes=regions.byteLength+984*n;
+  requireAutoBatch('auto_rtti_type','hex_auto_rtti_type',bytes,(run,buffer,ptr)=>{
+    new BigUint64Array(buffer,ptr,regions.length).set(regions);
+    const base=ptr+regions.byteLength;
+    const addrs=new BigUint64Array(buffer,base,n*123);
+    const fields=new Uint32Array(buffer,base,n*246);
+    for(let i=0;i<n;++i) {
+      const {va,input,encoding}=rows[i];
+      addrs[123*i]=va;
+      fields[246*i+2]=input.length;
+      fields[246*i+3]=encoding==='relative32'?2:encoding==='chained_offset'?1:0;
+      new Uint8Array(buffer,base+984*i+448,input.length).set(input);
+    }
+    if(run(ptr,bytes,0n,image,lo,hi,stride,+(format===6),format || 0,+pac,regions.length/2,n,4+Number(fast))!==0x40000000+n)
+      return null;
+    for(let i=0;i<n;++i) {
+      const p=123*i+2, name=addrs[p];
+      if(!name) continue;
+      const count=Number(addrs[p+4]);
+      if(count>32) return null;
+      const locations=fields.slice(2*p+74,2*p+76+count);
+      rows[i].data={locations,name,vptr:addrs[p+1],ordinal:addrs[p+2],single:addrs[p+3],
+        multiple:Array.from(addrs.subarray(p+5,p+5+count))};
+    }
+    return true;
   });
 }
 
 export function typeReader(reader, records, known, numeric, context, incomplete) {
-  const {image,lo,hi,format,pac,stride,symbols,bind,fast,maxDepth} = context;
-  const regions = sectionRanges(reader.entries);
-  const cache = new Map(), names = new Map(), parsed = new Map(), active = new Set();
-  function descriptor(va, encoding, section) {
-    if (cache.has(va)) return cache.get(va);
-    const input = readAt(reader.entries[section-1],va,536);
-    if (!input) return null;
-    const kind = encoding==='relative32' ? 2 : encoding==='chained_offset' ? 1 : 0;
-    const fmt = !kind && format===6 ? 0 : format || 0;
-    const skip = regions.byteLength, bytes = skip+432+input.length;
-    const data = requireAutoBatch('auto_rtti_type','hex_auto_rtti_type',bytes,(run,buffer,ptr) => {
-      new BigUint64Array(buffer,ptr,regions.length).set(regions);
-      new Uint8Array(buffer,ptr+skip+432,input.length).set(input);
-      const status = run(ptr,bytes,va,image,lo,hi,stride,kind,fmt,+pac,skip/16,input.length,2|+(fast && kind===1));
-      if (status<0) return null;
-      if (!status) return false;
-      const out = new BigUint64Array(buffer,ptr+skip,37);
-      const locations=new Uint32Array(buffer,ptr+skip+296,2+Number(out[4])).slice();
-      return {locations,name:out[0],vptr:out[1],ordinal:out[2],single:out[3],multiple:Array.from(out.subarray(5,5+Number(out[4])))};
-    });
-    if (data && !names.has(data.name)) names.set(data.name,readName(reader.entries[data.locations[0]-1],data.name));
-    const name = data && names.get(data.name);
-    const value = name ? {...data,info:name} : null;
+  const {symbols,bind,maxDepth,plan}=context;
+  const regions=sectionRanges(reader.entries);
+  const cache=new Map(), names=new Map(), parsed=new Map(), active=new Set();
+  // Each page owns at most 256 roots, 256 bases and their names.
+  // Only decoded records survive a page change, so reuse the snapshots.
+  const typeBytes=plan.length>=256 ? new Uint8Array(512*536) : null;
+  const nameBytes=plan.length>=256 ? new Uint8Array(512*257) : null;
+  const pending=new Map(), pendingNames=new Map(), policies=new Map();
+  let nextPage=0;
+  function prefetch(start) {
+    pending.clear();
+    pendingNames.clear();
+    nextPage=Math.min(start+256,plan.length);
+    function queue(batch,va,section,encoding) {
+      if(!section || batch.length>=256 || cache.has(va) || pending.has(va)) return;
+      const row={...snapshot(reader.entries[section-1],va,536,typeBytes,pending.size),va,encoding};
+      pending.set(va,row);
+      batch.push(row);
+    }
+    const roots=[], bases=[];
+    for(let i=start;i<nextPage;++i) {
+      const item=plan[i];
+      if(item) queue(roots,item.type,item.typeSection,item.encoding);
+    }
+    decodeTypes(roots,regions,context);
+    // A base can live outside this page or have no vtable at all. Prefetch
+    // one bounded generation, without committing lookup order or encoding.
+    for(const {data,encoding} of roots) {
+      if(!data) continue;
+      queue(bases,data.single,data.locations[1],encoding);
+      for(let i=0;i<data.multiple.length;++i)
+        queue(bases,data.multiple[i],data.locations[2+i],encoding);
+    }
+    decodeTypes(bases,regions,context);
+    for(const {data} of pending.values()) {
+      if(!data || names.has(data.name) || pendingNames.has(data.name)) continue;
+      const row=snapshot(reader.entries[data.locations[0]-1],data.name,257,nameBytes,pendingNames.size);
+      if(row) pendingNames.set(data.name,row);
+    }
+    const spellings=Array.from(pendingNames.values());
+    for(let i=0;i<spellings.length;i+=256) decodeNames(spellings.slice(i,i+256));
+  }
+  function descriptor(va,encoding,section) {
+    if(cache.has(va)) return cache.get(va);
+    let row=pending.get(va);
+    if(!row || row.encoding!==encoding || !current(row)) {
+      const input=snapshot(reader.entries[section-1],va,536);
+      if(!input) return null;
+      row={...input,va,encoding};
+      decodeTypes([row],regions,context);
+    }
+    const data=row.data;
+    if(data && !names.has(data.name)) {
+      let entry=pendingNames.get(data.name);
+      if(!entry || !current(entry)) {
+        entry=snapshot(reader.entries[data.locations[0]-1],data.name,257);
+        if(entry) decodeNames([entry]);
+      }
+      names.set(data.name,entry?.info);
+    }
+    const info=data && names.get(data.name);
+    const value=info ? {...data,info} : null;
     cache.set(va,value);
     return value;
+  }
+  function policy(symbol) {
+    const text=symbol || '';
+    // REG-RTTI-BATCH: a bind resolver may switch modes after the first
+    // symbol. The next identical symbol must still fail closed in JS mode.
+    if(typeof text==='string' && policies.has(text)) {
+      if(getEngineMode()==='js') autoWasmRequired('auto_rtti_bases','hex_auto_rtti_bases');
+      return policies.get(text);
+    }
+    const name=encoder.encode(text);
+    const size=name.length || 1;
+    const result=requireAutoBatch('auto_rtti_bases','hex_auto_rtti_bases',size,(run,buffer,ptr)=>{
+      const target=new Uint8Array(buffer,ptr,size);
+      target[0]=0;
+      target.set(name);
+      const selected=run(ptr,size,-1,-1)-0x40000000;
+      return selected<0 || selected>255 ? null : selected;
+    });
+    if(typeof text==='string' && policies.size<128 && text.length<=1024) policies.set(text,result);
+    return result;
   }
   function lookupSymbol(desc) {
     try {
@@ -416,7 +641,8 @@ export function typeReader(reader, records, known, numeric, context, incomplete)
       return null;
     }
   }
-  function read(va,encoding,section,depth=0) {
+  function read(va,encoding,section,depth=0,index=-1) {
+    if(index>=nextPage) prefetch(index);
     if (active.has(va)) incomplete();
     if (parsed.has(va)) return parsed.get(va);
     if (depth>=maxDepth) incomplete();
@@ -426,14 +652,8 @@ export function typeReader(reader, records, known, numeric, context, incomplete)
     const available = (a,i) => known.has(a) || numeric?.has(Number(a)) || descriptor(a,encoding,desc.locations[i]);
     const single = !!(desc.single && available(desc.single,1));
     const multiple = desc.multiple.length && desc.multiple.every((a,i)=>available(a,i+2));
-    const name = encoder.encode(lookupSymbol(desc) || '');
-    const size = name.length || 1;
-    const kind = requireAutoBatch('auto_rtti_bases','hex_auto_rtti_bases',size,(run,buffer,ptr) => {
-      const target = new Uint8Array(buffer,ptr,size);
-      target[0]=0;target.set(name);
-      const selected = run(ptr,size,+single,+multiple);
-      return selected<0 ? null : selected;
-    });
+    const availability=Number(single)+2*Number(!!multiple);
+    const kind=(policy(lookupSymbol(desc))>>>(2*availability))&3;
     const bases = kind===1 ? [desc.single] : kind===2 ? desc.multiple : [];
     const record = {...desc.info,namespacePath:desc.info.namespacePath.slice(),_id:records.length,
       rttiVa:va,baseIds:[],baseClassNames:[],baseRttiVas:bases};
