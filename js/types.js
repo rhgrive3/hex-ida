@@ -1,3 +1,86 @@
 /* Backward-compatible type facade plus Semantic IR type recovery. */
 export * from './types-legacy.js';
 export { inferSemanticTypes, semanticSignature, typeNameOf, mergeRecoveredTypes } from './decompiler/type-recovery.js';
+
+import { inferTypes, typeFromAccess } from './types-legacy.js';
+import { countObjcMethodTypeArgs, decodeTypeEncoding, validateObjcSelectorTypeArity } from './objc-legacy.js';
+
+function registerType(encoding) {
+  if (encoding === 'v') return 'void';
+  const t = decodeTypeEncoding(encoding);
+  switch (t.kind) {
+    case 'int': return typeFromAccess(t.bytes, { signed:t.signed });
+    case 'bool': return 'bool';
+    case 'object': return 'id';
+    case 'selector': return 'SEL';
+    case 'class': return 'Class';
+    case 'cstring': return 'char *';
+    case 'pointer': return 'void *';
+    default: return null;
+  }
+}
+
+// REG-10194-OBJC (issue-5660-types-legacy-register-text-strict): an
+// unused x2 does not remove the argument in v24@0:8@16. Only project
+// unambiguous, verified declarations fitting the GP register bank.
+export function objcDeclaration(app, address) {
+  const arch = app?.store?.get?.('architecture');
+  if (!['arm64','arm64e','aarch64'].includes(arch)) return null;
+  const runtime = app?.objcRuntime ?? app?.objcModel?.runtimeIndex;
+  const entries = runtime?.methodsByIMP?.get?.(String(address));
+  if (address == null || entries?.length !== 1) return null;
+  const method = entries[0];
+  if (method?.raw?.implementationProven !== true || String(method.imp) !== String(address)) return null;
+  const arity = validateObjcSelectorTypeArity(method.selector, method.types);
+  if (!arity.ok || arity.argCount == null || arity.argCount > 6) return null;
+  const parsed = countObjcMethodTypeArgs(method.types);
+  if (!parsed) return null;
+  const [ret, ...params] = parsed;
+  const types = params.map(registerType);
+  const returnType = registerType(ret);
+  if (!returnType || !['@','#'].includes(params[0]) || types.some(t=>!t || t === 'void')) return null;
+  return {types, returnType, encoding:method.types, name:method.raw.name};
+}
+
+export function inferFunctionTypes(app, model) {
+  const inferred = inferTypes(model);
+  const declared = objcDeclaration(app, model?.startAddress);
+  if (!declared) return inferred;
+  const { types, returnType, encoding } = declared;
+  const declaration = type => ({type, conf:1, source:'objc', why:[{why:'Objective-C · ' + encoding}]});
+  return {
+    ...inferred,
+    args:types.map((type,index)=>({
+      ...declaration(type), index, reg:'x' + index, name:['self','_cmd'][index] ?? 'a' + (index + 1),
+    })),
+    ret:declaration(returnType),
+  };
+}
+
+// REG-10194-OBJC: the native getter fix can remove every live-in from
+// its caller. The interactive declaration still has self, _cmd and the
+// selector's parameters. Change only the single matching signature row,
+// keeping parameter identifiers in use and instruction provenance intact.
+export function objcDisplaySignature(value, declaration) {
+  if (typeof declaration?.name !== 'string' || !declaration.name || !Array.isArray(value?.lines) || typeof value.pseudocode !== 'string') return value;
+  const signatures = value.lines.filter(line => line?.kind === 'sig');
+  if (signatures.length !== 1) return value;
+  const sig = signatures[0];
+  if (typeof sig.text !== 'string') return value;
+  const {name, types, returnType} = declaration;
+  const nativeName = name.replace(/[^a-zA-Z0-9_]/g, '_');
+  const native = sig.text === 'void ' + nativeName + '(void)' && returnType === 'void';
+  const explicit = types.slice(2).map((type,i)=>type + ' a' + (i+3));
+  const generic = explicit.map((_,i)=>'uint64 a' + (i+3)).join(', ') || 'void';
+  if (!native && sig.text !== 'uint64 ' + name + '(' + generic + ')') return value;
+  if (!native && returnType === 'void') return value;
+  if (native && /\b(?:self|_cmd|a[3-8])\b/.test(value.pseudocode)) return value;
+  const args = native ? [types[0] + ' self', 'SEL _cmd', ...explicit] : explicit;
+  const signature = returnType + ' ' + (native ? nativeName : name) + '(' + (args.join(', ') || 'void') + ')';
+  const lines = value.pseudocode.split('\n');
+  const index = lines.indexOf(sig.text);
+  if (index < 0 || index !== lines.lastIndexOf(sig.text)) return value;
+  lines[index] = signature;
+  return {...value, signature, pseudocode:lines.join('\n'),
+    lines:value.lines.map(line=>line === sig ? {...line,text:signature} : line)};
+}

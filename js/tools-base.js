@@ -34,7 +34,7 @@ import { loadDisplayDataForApp, nameDataSlots } from './decompiler/data-slots.js
 import { indexDecompilerInstructions, formatDecompilerSource, fullDecompilerSourceText, hasSingleDecompilerInstruction, primaryDecompilerAddress } from './decompiler/provenance.js';
 import { showDecompilerProvenanceSheet } from './ui/decompiler-provenance-sheet.js';
 import { cfgGraph, callGraph, renderGraph, graphLegend } from './graphview.js';
-import { inferTypes, recoverStruct, TypeStore, structToC, BASIC_TYPES, typeJa } from './types.js';
+import { inferFunctionTypes, recoverStruct, TypeStore, structToC, BASIC_TYPES, typeJa } from './types.js';
 import { prettyName, readableName, shortName, isMangled, findCxxClasses, readVtable, rttiPointerContextForSlice } from './rtti.js';
 import { importList, importsByFramework, exportList, findGlobals } from './linkage.js';
 import { assemble, parseHexBytes, isHexBytes, hexOf, validatePatchRange, validateMultiInstructionPatchRange, instructionPatchArchitectureSupported } from './patch.js';
@@ -859,7 +859,7 @@ export async function showTypes(app, addr) {
   if (!res || !res.model) { status.textContent = pick('この場所は関数として解析できませんでした。', 'Could not analyse this location as a function.'); return; }
   status.remove();
 
-  const types = inferTypes(res.model);
+  const types = inferFunctionTypes(app, res.model);
   sheet.body.append(el('div', 'hint', fnName(app, addr)));
 
   const render = () => {
@@ -873,15 +873,17 @@ export async function showTypes(app, addr) {
     };
     const localsShown = types.locals.slice(0, 60);
     const marks = new Set([...types.args, types.ret, ...localsShown].map(v => confidenceMark(v.conf)));
-    const mark = v => marks.size > 1 ? confidenceMark(v.conf) : '';
+    const declared = types.ret.source === 'objc';
+    const mark = v => v.source !== 'objc' && (declared || marks.size > 1) ? confidenceMark(v.conf) : '';
 
     const args = list();
-    args.append(groupRow('受け取っているもの（引数）'));
-    if (!types.args.length) args.append(tapRow('引数はなさそうです', { disabled: true, sub: 'x0〜x7 を値の設定前に参照していません。' }));
+    args.append(groupRow(declared ? pick('引数（Objective-C の宣言）', 'Arguments (Objective-C declaration)') : '受け取っているもの（引数）'));
+    if (!types.args.length) args.append(tapRow('命令から引数を特定できません', { disabled: true, sub: 'x0〜x7 を値の設定前に参照していません。' }));
     for (const a of types.args) {
       const custom = app.notes.typeOf(addr, 'a' + a.index);
-      explain('a' + (a.index + 1), a.why);
-      args.append(tapRow((custom || a.type) + '  a' + (a.index + 1), {
+      const name = a.name ?? 'a' + (a.index + 1);
+      if (!declared) explain(name, a.why);
+      args.append(tapRow((custom || a.type) + '  ' + name, {
         mono: true,
         sub: 'レジスタ ' + a.reg + '  ·  ' + typeJa(custom || a.type) +
           (custom ? '\n（自分で決めた型）' : ''),
@@ -892,9 +894,9 @@ export async function showTypes(app, addr) {
     body.append(args);
 
     const ret = list();
-    ret.append(groupRow('返しているもの（戻り値）'));
+    ret.append(groupRow(declared ? pick('戻り値（Objective-C の宣言）', 'Return type (Objective-C declaration)') : '返しているもの（戻り値）'));
     const rt = app.notes.typeOf(addr, 'ret') || types.ret.type;
-    explain(pick('戻り値', 'Return value'), types.ret.why);
+    explain(declared ? pick('メソッドの型', 'Method encoding') : pick('戻り値', 'Return value'), types.ret.why);
     ret.append(tapRow(rt, {
       mono: true,
       sub: typeJa(rt) === rt ? '' : typeJa(rt),
@@ -905,7 +907,7 @@ export async function showTypes(app, addr) {
 
     const locals = list();
     locals.append(groupRow('スタック上の変数（ローカル変数）'));
-    if (!types.locals.length) locals.append(tapRow('スタックは使っていません', { disabled: true }));
+    if (!types.locals.length) locals.append(tapRow('ローカル変数は見つかりませんでした', { disabled: true }));
     for (const l of localsShown) {
       const custom = app.notes.typeOf(addr, l.slot);
       const name = 'var_' + Math.abs(l.offset).toString(16).toUpperCase();
@@ -919,9 +921,11 @@ export async function showTypes(app, addr) {
     }
     body.append(locals);
 
-    if (marks.size === 1) body.append(el('div', 'hint', pick('推定した型すべて · ', 'Confidence for all inferred types · ') + confidenceMark(types.ret.conf)));
+    if (!declared && marks.size === 1) body.append(el('div', 'hint', pick('推定した型すべて · ', 'Confidence for all inferred types · ') + confidenceMark(types.ret.conf)));
     if (evidence.childElementCount > 1) body.append(evidence);
-    body.append(noteBox(pick('命令から推定した型です。選択して変更できます。', 'Types are inferred from instructions. Select a type to change it.')));
+    body.append(noteBox(declared
+      ? pick('引数と戻り値は Objective-C の宣言に基づきます。選択して変更できます。', 'Argument and return types come from Objective-C declarations. Select a type to change it.')
+      : pick('命令から推定した型です。選択して変更できます。', 'Types are inferred from instructions. Select a type to change it.')));
   };
 
   const body = el('div');
