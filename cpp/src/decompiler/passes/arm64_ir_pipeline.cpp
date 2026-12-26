@@ -628,9 +628,9 @@ bool resolve_known_library_call_proto(
 // REG-ARM64-SPILL-ARGS (test_spilled_word_leaf): GCC -O0 add spills W0
 // and W1 and reloads W1 as a temporary. Scanning caller writes also saw
 // the stale X2 from a preceding buffer copy. Count the actual register
-// inputs of a single-block word leaf with a private, balanced spill frame.
+// inputs of a word leaf with a private, balanced spill frame.
 static uint32_t spilled_word_inputs(const uint32_t* words, const ir::DecInsn* dec, uint32_t n,
-                                    uint8_t& gp_writes) {
+                                    bool diamond, uint8_t& gp_writes, bool& possible_pair) {
   using namespace hex::decompiler::ir;
   if (n < 3u || dec[0].kind != DEC_SP_ADD_IMM || dec[n - 1u].kind != DEC_SP_ADD_IMM)
     return 0u;
@@ -638,8 +638,30 @@ static uint32_t spilled_word_inputs(const uint32_t* words, const ir::DecInsn* de
   if (bytes <= 0 || bytes > 256 || (bytes & 15) || dec[0].imm_s != -bytes) return 0u;
 
   uint64_t slots = 0u, written = 0u, inputs = 0u;
+  uint64_t entry_slots = 0u, entry_written = 0u, fallthrough_written = 0u;
+  uint32_t alternate = 0u;
+  bool flags_defined = false;
   for (uint32_t i = 1u; i + 1u < n; ++i) {
     const auto& op = dec[i];
+    // REG-ARM64-SPILL-DIAMOND (test_word_diamond): B.cond splits two
+    // arms. Only the shared frame teardown may follow their join.
+    if (diamond && op.kind == DEC_B_COND) {
+      if (!flags_defined || alternate || op.target_idx <= i + 1u || op.target_idx >= n - 1u)
+        return 0u;
+      alternate = op.target_idx;
+      if (dec[alternate - 1u].kind != DEC_B || dec[alternate - 1u].target_idx != n - 1u)
+        return 0u;
+      entry_slots = slots;
+      entry_written = written;
+      continue;
+    }
+    if (diamond && i + 1u == alternate) {
+      if (!slots || !(written & 1u)) return 0u;
+      fallthrough_written = written;
+      slots = entry_slots;
+      written = entry_written;
+      continue;
+    }
     if (op.width != 32u || (op.flags & (DEC_FLAG_FP_SIMD | DEC_FLAG_USES_SP))) return 0u;
     switch (op.kind) {
       case DEC_MEM_LOAD: case DEC_MEM_STORE: {
@@ -656,14 +678,22 @@ static uint32_t spilled_word_inputs(const uint32_t* words, const ir::DecInsn* de
       case DEC_LOGIC_REG: case DEC_LOGIC_IMM: case DEC_MADD: case DEC_MSUB:
       case DEC_MOVZ: case DEC_MOVN:
         break;
+      case DEC_COND_SEL:
+        if (!diamond || !flags_defined) return 0u;
+        break;
       default: return 0u;
     }
+    if (op.flags & DEC_FLAG_SETS_FLAGS) flags_defined = true;
     const auto effects = arm64_reg_effects(words[i], op);
-    if (effects.may_write & ~0x3ffffULL) return 0u;  // only W0..W17
+    if (effects.may_write & ~(diamond ? 0xffULL : 0x3ffffULL)) return 0u;
     gp_writes |= static_cast<uint8_t>(effects.may_write & 0xfeu);
     inputs |= effects.reads & ~written;
     written |= effects.writes;
   }
+  // REG-ARM64-DIAMOND-PAIR (test_word_diamond): X1 can be a result
+  // only when both paths define it. A name conveys no result shape.
+  if (diamond && (!alternate || inputs != 1u)) return 0u;
+  possible_pair = (fallthrough_written & written & 2u) != 0u;
   if (!slots || !(written & 1u) || !inputs || inputs > 0xffu || (inputs & (inputs + 1u))) return 0u;
   uint32_t count = 0u;
   for (; inputs; inputs >>= 1u) ++count;
@@ -696,18 +726,24 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
   opts.run_optimize = false;
   const auto st = build_arm64_ssa(scratch, words, n + 1u, addr, &opts, &fn);
   if (st != HEX_OK) return st;
-  if (fn.num_blocks != 1u || fn.terms[0].op != TERM_RET ||
+  // Limit this refinement to the named-call argument scan.
+  const bool diamond = fn.num_blocks == 4u && n <= 32u && ctx.lookup_name(addr);
+  if ((!diamond && fn.num_blocks != 1u) || fn.terms[fn.num_blocks - 1u].op != TERM_RET ||
       fn.ret_abi_ambiguous || !fn.has_ret_val) return HEX_ERR_UNSUPPORTED;
 
   uint8_t gp_writes = 0u;
-  if (const uint32_t count = spilled_word_inputs(words, fn.dec, n, gp_writes)) {
+  bool possible_pair = false;
+  if (const uint32_t count = spilled_word_inputs(words, fn.dec, n, diamond, gp_writes, possible_pair)) {
     // REG-ARM64-SPILL-TAIL (test_spilled_word_leaf): reading an untouched
     // X1 after BL consumes its original value. A load into W1, however,
     // can provide a second result. Keep preservation separate from arity.
     uint8_t kinds[8]{};
     for (uint32_t i = 0u; i < count; ++i) kinds[i] = PK_UINT;
-    return ctx.add_call_proto(addr, count, RET_NONE, kCallProtoInferred, kinds, count, true, gp_writes);
+    // Let the caller establish whether the second result is used.
+    const auto result = diamond && !possible_pair ? RET_UINT : RET_NONE;
+    return ctx.add_call_proto(addr, count, result, kCallProtoInferred, kinds, count, true, gp_writes);
   }
+  if (diamond) return HEX_ERR_UNSUPPORTED;
 
   // A single scalar bank and width must describe the entire leaf. In
   // particular a call, stack access or a second result register requires

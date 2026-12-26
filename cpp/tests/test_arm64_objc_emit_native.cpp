@@ -31,6 +31,83 @@ std::string decompile_ir(const uint32_t* words, uint32_t count, uint64_t base,
   return out;
 }
 
+// REG-ARM64-SPILL-DIAMOND: clamp_hp's non-negative path uses W1
+// and W2 as temporaries. The caller's former HP in W1 is not an input.
+void test_word_diamond() {
+  constexpr uint64_t target = 0x938;
+  auto& ctx = hex::decompiler::get_user_decompile_context();
+  uint32_t body[] = {0xd10043ffu, 0xb9000fe0u, 0xb9400fe0u, 0x7100001fu, 0x540000ebu,
+                     0xb9400fe2u, 0xb9400fe1u, 0x52800c80u, 0x7101905fu, 0x1a80d020u,
+                     0x14000002u, 0x52800000u, 0x910043ffu, 0xd65f03c0u};
+  const uint32_t caller[] = {0xa9be7bfdu, 0x910003fdu, 0xf9000fe0u, 0xb90017e1u,
+                             0xf9400fe0u, 0xb9400001u, 0xb94017e0u, 0x4b000020u,
+                             0x97ffff83u, 0x2a0003e1u, 0xf9400fe0u, 0xb9000001u,
+                             0xf9400fe0u, 0xb9400000u, 0xa8c27bfdu, 0xd65f03c0u};
+  hex_engine_user_ctx_reset();
+  assert(hex_engine_user_ctx_infer_arm64_leaf(target, body, 14u) == HEX_ERR_UNSUPPORTED);
+  assert(hex_engine_user_ctx_add_name(target, "clamp_hp", 8u) == HEX_OK);
+  assert(hex_engine_user_ctx_infer_arm64_leaf(target, body, 14u) == HEX_OK);
+  const auto* proto = ctx.lookup_call_proto(target);
+  assert(proto && proto->arg_count == 1u && proto->leaf_gp_writes == 6u);
+  for (uint32_t flags : {uint32_t(HEX_EMIT_FLAG_FOLD_GLOBALS), uint32_t(HEX_EMIT_FLAG_RECOMPILE_C)}) {
+    assert(hex_engine_decompile_arm64(caller, 16u, 0xb0c, "apply_damage", 12u, flags) == HEX_OK);
+    const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    const auto call = c.find("= clamp_hp(");
+    assert(call != std::string::npos);
+    const auto expression = c.substr(call, c.find(';', call) - call);
+    assert(expression.find(" - ") != std::string::npos && expression.find(',') == std::string::npos);
+    assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+    for (uint32_t r = 1u; r <= 3u; ++r) {
+      const uint32_t tail[] = {0xa9bf7bfdu, 0x52800080u | r, 0x12800000u, 0x97ffff88u,
+                               0x8b000000u | (r << 16u), 0xa8c17bfdu, 0xd65f03c0u};
+      const auto status = hex_engine_decompile_arm64(tail, 7u, 0xb0c, "entry", 5u, flags);
+      if (r < 3u) {
+        assert(status == HEX_ERR_UNSUPPORTED);  // X1 and X2 depend on the branch
+      } else {
+        assert(status == HEX_OK);
+        const std::string out(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+        assert(out.find(" + (uint64_t)4;") != std::string::npos);
+      }
+    }
+  }
+  // REG-ARM64-DIAMOND-PAIR: the other arm now also defines X1. A
+  // label alone cannot rule out a pair when the caller reads X0 + X1.
+  // X2 is still written on only one arm.
+  const uint32_t pair[] = {0xd10043ffu, 0xb9000fe0u, 0xb9400fe0u, 0x7100001fu, 0x540000ebu,
+                           0xb9400fe2u, 0xb9400fe1u, 0x52800c80u, 0x7101905fu, 0x1a80d020u,
+                           0x14000003u, 0x52800000u, 0x528000a1u, 0x910043ffu, 0xd65f03c0u};
+  hex_engine_user_ctx_reset();
+  assert(hex_engine_user_ctx_add_name(target, "combine", 7u) == HEX_OK);
+  assert(hex_engine_user_ctx_infer_arm64_leaf(target, pair, 15u) == HEX_OK);
+  for (uint32_t flags : {uint32_t(HEX_EMIT_FLAG_FOLD_GLOBALS), uint32_t(HEX_EMIT_FLAG_RECOMPILE_C)}) {
+    uint32_t use[] = {0xa9bf7bfdu, 0x52800081u, 0x12800000u, 0x97ffff88u,
+                      0x8b010000u, 0xa8c17bfdu, 0xd65f03c0u};
+    assert(hex_engine_decompile_arm64(use, 7u, 0xb0c, "entry", 5u, flags) == HEX_OK);
+    const std::string out(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    assert(out.find("hex_ret_gp2_t") != std::string::npos);
+    assert(out.find(".r0") != std::string::npos && out.find(".r1") != std::string::npos);
+    use[4] = 0x8b020000u;  // ADD X0,X0,X2
+    assert(hex_engine_decompile_arm64(use, 7u, 0xb0c, "entry", 5u, flags) == HEX_ERR_UNSUPPORTED);
+  }
+  hex_engine_user_ctx_reset();
+  assert(hex_engine_user_ctx_add_name(target, "clamp_hp", 8u) == HEX_OK);
+  auto reject = [&](unsigned i, uint32_t word) {
+    const uint32_t saved = body[i];
+    body[i] = word;
+    assert(hex_engine_user_ctx_infer_arm64_leaf(target, body, 14u) == HEX_ERR_UNSUPPORTED);
+    assert(!ctx.lookup_call_proto(target));
+    body[i] = saved;
+  };
+  reject(3u, 0x11000000u);   // branch depends on incoming flags
+  reject(4u, 0x54ffffebu);   // backward edge
+  reject(10u, 0x14000003u);  // skips frame teardown
+  reject(11u, 0x2a0103e0u);  // W1 defined only on the other path
+  reject(11u, 0xb94013e0u);  // incoming stack argument
+  body[5] = 0xb9000be0u;     // slot initialized only on the other path
+  reject(11u, 0xb9400be0u);
+  hex_engine_user_ctx_reset();
+}
+
 // REG-ARM64-SPILL-ARGS. The two local reloads in this -O0 ELF leaf
 // overwrite W1/W0. X2, used for a buffer copy in the caller, is unrelated.
 void test_spilled_word_leaf() {
@@ -320,6 +397,7 @@ int main() {
   hex_engine_user_ctx_reset();
   test_leaf_call_evidence();
   test_spilled_word_leaf();
+  test_word_diamond();
   std::printf("test_arm64_objc_emit_native (unified IR): ALL PASS\n");
   return 0;
 }

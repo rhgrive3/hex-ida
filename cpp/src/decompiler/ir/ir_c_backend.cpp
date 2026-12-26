@@ -10234,6 +10234,13 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             fp_ids[r] = c;
           }
         }
+        // REG-ARM64-DIAMOND-PAIR (test_word_diamond): a word leaf can
+        // define X1 on both arms and write X2 on only one. AAPCS64
+        // cannot represent that X2 read as a third GP return piece.
+        if (site && site->callee_inferred && !naming_cfg.is_swift_abi && (gp_mask & ~2u)) {
+          ++res.unhandled_op_count;
+          return res;
+        }
         const bool x0_live = (use_counts[i] > 0u);
         // #10016 (2029), test_saved_double_results. X0 and four low D
         // pieces are live together. Each D must be consumed exactly once
