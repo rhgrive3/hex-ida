@@ -1007,6 +1007,16 @@ test('REG-RTTI-RANK-SLOTS projects only selected methods and honors public edits
   assert.equal(getWasmCallCount('auto_rtti_rank_slots'),projected+1);
   assert.equal(cls._methodsCache,null,'disjoint constructor links must leave methods lazy');
   const a=imageBase+0x2010n;
+  // REG-RTTI-DISJOINT: the public lazy iterator reads each range
+  // once. A second read could switch slot zero to the last slot.
+  const live=resolveStrippedCxxRtti({...opts,autoWasm:true});
+  const goals=prepareRttiGoals(live,GOALS,null,null,null,{autoWasm:true});
+  live.byFunction.set(unrelated,{isVtableRef:true});
+  const ranges=live.classes[0]._slotRanges, start=ranges[0];
+  let rangeReads=0;
+  Object.defineProperty(ranges,0,{get(){return rangeReads++ ? start+2 : start;}});
+  assert.deepEqual(collectCxxRttiGoalSeeds(goal,{cxxRtti:live,rttiGoals:goals}),expected);
+  assert.equal(rangeReads,1);
   // Even the standard lazy getter delegates to super.get first.
   const override=resolveStrippedCxxRtti({...opts,autoWasm:true});
   const overrideGoals=prepareRttiGoals(override,GOALS,null,null,null,{autoWasm:true});

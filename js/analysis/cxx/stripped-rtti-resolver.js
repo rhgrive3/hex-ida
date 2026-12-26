@@ -876,16 +876,25 @@ export function visitAutoRttiMethods(cxx,selected,owners,tiny,emit,ordinary) {
     const classes=Object.getOwnPropertyDescriptor(cxx,'classes')?.value;
     const cls=classes && Object.getOwnPropertyDescriptor(classes,index)?.value;
     const compact=compactContext(cls);
-    const next=compact && directRankInput(compact,cls,owners,tiny) ? compact : null;
+    let next=compact && directRankInput(compact,cls,owners,tiny) ? compact : null;
+    const ranges=next && Object.getOwnPropertyDescriptor(cls,'_slotRanges')?.value;
+    // REG-RTTI-DISJOINT (wasm-auto-rank.test.mjs). An endpoint getter
+    // may return slot 2 on its second read. Leave such ranges to the
+    // public iterator and never read them ahead of preceding owners.
+    let count=0;
+    if(!Array.isArray(ranges)) next=null;
+    else for(let r=0;r<ranges.length;r+=2) {
+      const start=Object.getOwnPropertyDescriptor(ranges,r)?.value;
+      const end=Object.getOwnPropertyDescriptor(ranges,r+1)?.value;
+      if(!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start<0 ||
+         end<start || end>next.slotFnOff.length) { next=null;break; }
+      count+=end-start;
+    }
     if(next!==ctx && !flush()) return;
     ctx=next;
     if(!ctx) { ordinary(cxx.classes[index],group); continue; }
-    const ranges=cls._slotRanges || [];
     if(owners && mapSize.call(owners)) {
-      // REG-RTTI-DISJOINT. A shadow in the second page must not
-      // replay the first page of the same class. Keep classes whole.
-      let count=0;
-      for(let r=0;r<ranges.length;r+=2) count+=ranges[r+1]-ranges[r];
+      // A shadow in the second page must not replay the first page.
       if(used+count>SLOT_PAGE_SIZE && !flush()) return;
       if(count>SLOT_PAGE_SIZE) { ordinary(cls,group); continue; }
     }
