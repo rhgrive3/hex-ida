@@ -12,6 +12,23 @@
 #include "hex_type_system.hpp"
 using namespace hex_decomp;
 static std::string str(Str x) { return std::string(x.p, x.n); }
+// PR #10198: write-only cleanup may drop pure expressions or extract a
+// verified bare call. An exhausted delimiter stack permits neither.
+static void test_message_send_depth() {
+  using namespace hex_style;
+  for (unsigned depth : {255u, 256u}) {
+    const auto nested = std::string(depth, '(') + "x" + std::string(depth, ')');
+    for (const auto& send : {"[recv sel: " + nested + "]", "[" + nested + " sel]"}) {
+      const Str expr = str_c(send.c_str());
+      assert(!c_is_pure_expr(expr));
+      assert(c_bare_call(expr).n == (depth == 255u ? expr.n : 0u));
+    }
+    const auto array = "array[" + nested + "]";
+    assert(c_is_pure_expr(str_c(array.c_str())));
+  }
+  assert(c_is_pure_expr(str_c("[recv sel: (x}]")));
+}
+
 static std::string tidy(std::vector<std::string> lines,
                         const HexExprTidyKv* global = nullptr,
                         size_t declaration_count = 1) {
@@ -283,6 +300,7 @@ static void sm(bool nested) {
          std::string::npos);
 }
 int main() {
+  test_message_send_depth();
   using hex_style::is_stack_buf_store_only;
   assert(!is_stack_buf_store_only(str_c("*(T *)&local_ptr->field = 99;")));
   assert(!is_stack_buf_store_only(str_c("*(T *)&my_global = 99;")));

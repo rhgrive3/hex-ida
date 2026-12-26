@@ -51,7 +51,7 @@ inline bool decode_b_uncond(uint32_t w, int64_t& delta) {
 // B1-006 (arm64_switch_contracts): B.NE can skip a case body and enter
 // another decision, even after a RET. Within the supplied code, require
 // the non-matching path to leave dispatch before claiming a default.
-inline bool leaves_dispatch(const uint8_t* code, uint32_t limit, int64_t pos, uint8_t index) {
+inline bool leaves_dispatch(const uint8_t* code, uint32_t limit, int64_t pos) {
   for (unsigned step = 0; step < kMaxLookback; ++step) {
     if (pos < 0 || pos >= limit) return true;
     const uint32_t w = read_u32_le(code, static_cast<uint32_t>(pos));
@@ -64,7 +64,7 @@ inline bool leaves_dispatch(const uint8_t* code, uint32_t limit, int64_t pos, ui
     const auto usage = hex::arm64::decode_reg_usage(w);
     if (usage.is_call || usage.is_ret || hex::arm64::is_uncond_branch(w)) return true;
     if (usage.is_branch) return false;
-    if (usage.gp_write & (1u << index)) return true;
+    // MOV W0,W0 can preserve the index. A write alone does not end dispatch.
     pos += 4;
   }
   return false;
@@ -706,7 +706,7 @@ HexStatus hex_sparse_switch_detect(
           acc[last_cmp_reg].last_off = off;
           acc[last_cmp_reg].eq_count++;
           if (inverted) {
-            if (br_delta != 4 && leaves_dispatch(code_ptr, limit, int64_t(off) + br_delta, last_cmp_reg))
+            if (br_delta != 4 && leaves_dispatch(code_ptr, limit, int64_t(off) + br_delta))
               acc[last_cmp_reg].default_va = target;
             has_last_cmp = false;
           }

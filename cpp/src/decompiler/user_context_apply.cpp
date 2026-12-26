@@ -2520,6 +2520,14 @@ static bool try_transform_local_decl_type(
                               cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
   };
 
+  // PR #10198 (test_local_decl_tail): renaming v in "uint64_t v = 0; return v;"
+  // must also rename the use. Scan the suffix once at top level so a trailing
+  // block comment carries its state into the next line.
+  auto emit_tail = [&]() {
+    transform_code_line_depth(ctx, local_structs, local_arrays, line + semi, len - semi,
+                              cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
+  };
+
   if (!has_top_comma) {
     // Single declaration: `<base_type> [*]<name>([arr])?(= <init>)?;`
     const char* vname = line + name_start;
@@ -2565,7 +2573,7 @@ static bool try_transform_local_decl_type(
     if (!ty_ov) return false;
     out.put_bytes(line, i);
     emit_override(ty_ov, renamed, name_start, name_end, eq_pos, semi);
-    out.put_bytes(line + semi, len - semi);
+    emit_tail();
     return true;
   }
 
@@ -2656,10 +2664,7 @@ static bool try_transform_local_decl_type(
           cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
     }
   }
-  out.put_ch(';');
-  if (semi + 1u < len) {
-    out.put_bytes(line + semi + 1u, len - (semi + 1u));
-  }
+  emit_tail();
   return true;
 }
 
