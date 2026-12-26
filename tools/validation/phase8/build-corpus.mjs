@@ -230,11 +230,12 @@ function compileLinkSupport(clang, architecture, optimization, directory) {
   return compileObject(clang, architecture, optimization, sourcePath, outputPath);
 }
 
-function linkObjects(clang, architecture, optimization, objectPaths, outputPath) {
+function linkObjects(clang, linkerPath, architecture, optimization, objectPaths, outputPath) {
   const linked = spawnSync(clang, [
     `--target=${architecture.targetTriple}`,
     ...architecture.compilerArgs,
     '-fuse-ld=lld',
+    ...(linkerPath ? [`--ld-path=${linkerPath}`] : []),
     '-nostdlib',
     '-no-pie',
     '-Wl,--build-id=none',
@@ -261,7 +262,6 @@ const CORPUS_CACHE_DIR = path.join(
   typeof process.getuid === 'function' ? `hex-phase8-corpus-cache-v1-${process.getuid()}` : 'hex-phase8-corpus-cache-v1',
 );
 
-const toolBinaryIdentityCache = new Map();
 function resolveExecutablePath(command) {
   if (!command) return null;
   if (command.includes(path.sep) || command.includes('/')) {
@@ -269,7 +269,7 @@ function resolveExecutablePath(command) {
   }
   const pathEntries = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
   for (const dir of pathEntries) {
-    const candidate = path.join(dir, command);
+    const candidate = path.resolve(dir, command);
     try {
       const stat = fs.statSync(candidate);
       if (stat.isFile()) return candidate;
@@ -279,18 +279,13 @@ function resolveExecutablePath(command) {
 }
 
 function toolBinaryIdentity(command) {
-  const key = `${command}\0${process.env.PATH || ''}`;
-  if (toolBinaryIdentityCache.has(key)) return toolBinaryIdentityCache.get(key);
   const resolved = resolveExecutablePath(command);
-  if (!resolved) {
-    toolBinaryIdentityCache.set(key, null);
-    return null;
-  }
+  if (!resolved) return null;
   let info = null;
   try {
     const real = fs.realpathSync(resolved);
     const stat = fs.statSync(real);
-    const versionRun = spawnSync(command, ['--version'], { encoding:'utf8' });
+    const versionRun = spawnSync(resolved, ['--version'], { encoding:'utf8' });
     const fullVersion = versionRun.status === 0
       ? String(versionRun.stdout || versionRun.stderr || '').trim()
       : null;
@@ -307,7 +302,6 @@ function toolBinaryIdentity(command) {
   } catch {
     info = null;
   }
-  toolBinaryIdentityCache.set(key, info);
   return info;
 }
 
@@ -338,10 +332,12 @@ export function buildCorpus({ clang = process.env.CLANG || 'clang', includeMemor
   const compilerBinary = useCache && process.env.HEX_PHASE8_CORPUS_NO_CACHE !== '1'
     ? toolBinaryIdentity(clang)
     : null;
-  const linkerBinary = compilerBinary
-    ? toolBinaryIdentity(process.env.LD_LLD || 'ld.lld')
-    : null;
   const needsLinker = selectedArchitectures.some((architecture) => architecture.representation !== 'assembly');
+  // #10194: Clang can prefer a sibling ld.lld over PATH. Pin the same
+  // executable for cached and uncached builds, preserving its ld.lld argv[0].
+  const linkerPath = needsLinker ? resolveExecutablePath(process.env.LD_LLD || 'ld.lld') : null;
+  if (needsLinker && process.env.LD_LLD && !linkerPath) throw new Error('phase8 corpus: LD_LLD is unavailable');
+  const linkerBinary = compilerBinary && linkerPath ? toolBinaryIdentity(linkerPath) : null;
   const cacheEnabled = Boolean(compilerBinary) && (!needsLinker || Boolean(linkerBinary));
   const cacheKey = cacheEnabled ? stableDigest({
     schemaVersion:2,
@@ -400,7 +396,7 @@ export function buildCorpus({ clang = process.env.CLANG || 'clang', includeMemor
             const linkedPath = path.join(temporaryDirectory, `${stem}.elf`);
             compileObject(clang, architecture, optimization, sourcePath, objectPath);
             const supportObject = compileLinkSupport(clang, architecture, optimization, temporaryDirectory);
-            const linked = linkObjects(clang, architecture, optimization, [objectPath, supportObject], linkedPath);
+            const linked = linkObjects(clang, linkerPath, architecture, optimization, [objectPath, supportObject], linkedPath);
             for (const name of names) {
               const evidence = extractElfFunctionEvidence(linked, name);
               if (!evidence) throw new Error(`phase8 corpus: function not found in linked ELF: ${architecture.architectureId} ${name} ${optimization}`);

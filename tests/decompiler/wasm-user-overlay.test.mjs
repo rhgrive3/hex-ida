@@ -1010,3 +1010,28 @@ test('#10186 grouped ARM64 writes after statement keywords preserve integer stor
   assert.ok(indirect.includes('Widget *selfObj'), indirect);
   assert.ok(indirect.includes('*(int32_t *)(selfObj) += 8;'));
 });
+
+test('#10194 manual ARM64 receivers use the full GP parameter range and respect explicit types', () => {
+  const render = (receiver, param, notes = {}) => applyWasmUserOverlay({
+    pseudocode: `int32_t sub_1000(int64_t ${param})\n{\n    return *(int32_t *)(${param} + 16);\n}`,
+  }, {
+    addr: 0x1000n, arch: 'arm64', notes,
+    cxxEvidence: { receiver, className: 'Player',
+      members: new Map([[16, { name: 'hp', type: 'int32_t', size: 4 }]]) },
+  }).pseudocode;
+  const conflict = render('x0', 'a1', { types: { a1: 'uint32_t *' } });
+  assert.match(conflict, /uint32_t\s*\*\s*this/);
+  assert.doesNotMatch(conflict, /->hp/);
+  assert.match(conflict, /\(int64_t\)this\s*\+\s*16/);
+  for (const type of ['Player **', 'int64_t', 'Other *']) {
+    assert.doesNotMatch(render('x0', 'a1', { vars: { a1: 'self' }, types: { self: type } }), /->hp/);
+  }
+  assert.match(render('x0', 'a1', { types: { a1: 'const struct Player *' } }), /this->hp/);
+  for (let i = 0; i < 8; ++i) {
+    const param = `a${i + 1}`;
+    const byReg = render(`x${i}`, param);
+    assert.equal(byReg, render(param, param));
+    assert.match(byReg, /return this->hp;/);
+  }
+  assert.match(render('x20', 'swift_self'), /return this->hp;/);
+});

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 
 import { decodeRiscv64InstructionWord, riscvInstructionLength } from '../../../js/targets/architecture/riscv64/instruction-word.js';
-import { loadCorpus } from '../../../tools/validation/phase8/build-corpus.mjs';
+import { buildCorpus, loadCorpus } from '../../../tools/validation/phase8/build-corpus.mjs';
 
 const DIRECT_RISCV_TRANSFERS = new Set(['jal', 'beq', 'bne', 'blt', 'bge', 'bltu', 'bgeu']);
 
@@ -29,4 +31,29 @@ test('frozen RISC-V corpus has relocation-resolved direct control transfers', ()
 
   assert.deepEqual(failures, [],
     'the Phase 8 source corpus contains no intentional self-loop; zero direct branch displacements here mean ET_REL relocation placeholders leaked into frozen product evidence');
+});
+
+test('#10194 corpus links through the exact executable identified for caching', (t) => {
+  const original = process.env.LD_LLD;
+  process.env.LD_LLD = process.execPath;
+  const commands = [];
+  // Stop at the link command. No host compiler or linker is required.
+  t.mock.method(childProcess, 'spawnSync', (command, args) => {
+    commands.push([command, args]);
+    if (args.includes('-nostdlib')) throw new Error('reached final link');
+    return { status: 0, stdout: 'phase8-test-tool' };
+  });
+  syncBuiltinESMExports();
+  try {
+    for (const useCache of [true, false]) {
+      assert.throws(() => buildCorpus({ clang: process.execPath, architectures: ['x86_64'], useCache }),
+        /reached final link/);
+      assert.ok(commands.at(-1)[1].includes(`--ld-path=${process.execPath}`));
+    }
+  } finally {
+    if (original === undefined) delete process.env.LD_LLD;
+    else process.env.LD_LLD = original;
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
 });

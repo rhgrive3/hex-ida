@@ -951,7 +951,11 @@ function extractCxxOverlayInfo(cxxEvidence, arm64) {
   if (hasExplicitReg && VALID_IDENT_RE.test(regFromRec.trim())) {
     const trimmed = regFromRec.trim();
     receiverRegs.push(trimmed);
-    const mapped = ABI_RECEIVER_TO_PARAM[trimmed.toLowerCase()];
+    // #10194 (wasm-user-overlay.test.mjs): x4..x7 are a5..a8 in
+    // native output too, even when a Map forces manual overlay.
+    const reg = trimmed.toLowerCase();
+    const mapped = arm64 && /^x[0-7]$/.test(reg)
+      ? `a${Number(reg[1]) + 1}` : ABI_RECEIVER_TO_PARAM[reg];
     if (mapped && !receiverRegs.includes(mapped)) receiverRegs.push(mapped);
   } else if (!hasExplicitReg && (active || memberFields.size > 0)) {
     receiverRegs.push('a1', 'x0');
@@ -1785,11 +1789,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
   const retTypeOverride = lookupType(notesIndex, funcAddrBig, rawFuncAddr, 'ret') || sanitizeTypeString(/** @type {any} */ (opts)?.functionPrototype?.returnType);
 
   const varTypeMap = new Map();
-  if (cxxReceiverVar && cxxInfo.className) {
-    varTypeMap.set(cxxReceiverVar, `${cxxInfo.className} *`);
-  }
-
-  const resolveVarType = (currentName) => {
+  const explicitVarType = (currentName) => {
     const origName = reverseVarMap.get(currentName);
     const direct = lookupType(notesIndex, funcAddrBig, rawFuncAddr, currentName);
     if (direct) return direct;
@@ -1797,6 +1797,25 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
       const fromOrig = lookupType(notesIndex, funcAddrBig, rawFuncAddr, origName);
       if (fromOrig) return fromOrig;
     }
+    return null;
+  };
+  if (arm64 && cxxReceiverVar) {
+    // #10194: a user-selected uint32_t* cannot expose Player::hp.
+    // Match the same original/renamed type precedence as the signature.
+    const explicit = explicitVarType(cxxReceiverVar);
+    if (explicit && (!/^[^*]+\*[^*]*$/.test(explicit)
+        || normalizeStructTypeName(explicit) !== cxxInfo.className)) {
+      cxxInfo.className = null;
+      cxxInfo.memberFields.clear();
+    }
+  }
+  if (cxxReceiverVar && cxxInfo.className) {
+    varTypeMap.set(cxxReceiverVar, `${cxxInfo.className} *`);
+  }
+
+  const resolveVarType = (currentName) => {
+    const explicit = explicitVarType(currentName);
+    if (explicit) return explicit;
     if (cxxReceiverVar && currentName === cxxReceiverVar && cxxInfo.className) {
       return `${cxxInfo.className} *`;
     }
@@ -1806,7 +1825,9 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
   const cxxReceiverVars = new Set();
   if (cxxReceiverVar) {
     cxxReceiverVars.add(cxxReceiverVar);
-    const aliases = cxxPrimaryOrigReg ? PARAM_TO_ABI_REGS[cxxPrimaryOrigReg] : null;
+    const aliases = arm64 && /^a[1-8]$/.test(cxxPrimaryOrigReg)
+      ? [`x${Number(cxxPrimaryOrigReg[1]) - 1}`]
+      : (cxxPrimaryOrigReg ? PARAM_TO_ABI_REGS[cxxPrimaryOrigReg] : null);
     if (aliases) {
       for (const alias of aliases) {
         const renamedAlias = varRenameMap.get(alias) || alias;
