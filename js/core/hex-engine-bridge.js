@@ -6051,7 +6051,7 @@ export function applyIrV2UnkMaterialization(post, mat) {
   return post;
 }
 
-export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fileBytes, sections, allowHelperInlining = true, functionPrototype = null, allowGeneralObjcWasm = false, rawName = '', preserveCustomObjcName = false, isGeneralOutput = null, emitterKind = null, emitterId = 0, emitMeta = null } = {}) {
+export function postprocessWasmGeneralC(text, { autoWasm = false, baseAddr = 0n, symbolFor, readBytes, fileBytes, sections, allowHelperInlining = true, functionPrototype = null, allowGeneralObjcWasm = false, rawName = '', preserveCustomObjcName = false, isGeneralOutput = null, emitterKind = null, emitterId = 0, emitMeta = null } = {}) {
   // WO-1 E17 (P6-2): IR v2 output (emitter_id === 1) must bypass legacy JS
   // text post-processing completely and pass through verbatim.
   if (Number(emitterId) === 1 || Number(emitMeta?.emitterId) === 1) {
@@ -6381,7 +6381,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
   let inlinedHelperLinesTotal = 0;
   const helperCache = getCalleeHelperCache(fileBytes, symbolFor);
   const tryInlineTextHelper = (hex, hAddr, { addCallerRegs = true, skipGlobalFuncSyms = false } = {}) => {
-    const key = hex.toUpperCase();
+    const key = (autoWasm ? 'auto:' : '') + hex.toUpperCase();
     if (inlinedHelperByHex.has(key)) return inlinedHelperByHex.get(key);
     if (
       !allowHelperInlining
@@ -6421,6 +6421,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       const dv = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
       for (let i = 0; i < wordCnt; i++) hWords[i] = dv.getUint32(off0 + i * 4, true);
       const hRes = wasmDecompileArm64Function({
+        autoWasm,
         words: hWords,
         baseAddr: hAddr,
         funcName: `sub_${hex}`,
@@ -8769,7 +8770,7 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
     const wasmEmitterKind = typeof ex.hex_engine_decompile_get_emitter_kind === 'function'
       ? (ex.hex_engine_decompile_get_emitter_kind() === 1 ? 'general' : 'simple')
       : null;
-    const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed), emitterKind: wasmEmitterKind, emitterId: wasmEmitterId });
+    const post = postprocessWasmGeneralC(rawPseudocode, { autoWasm, baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed), emitterKind: wasmEmitterKind, emitterId: wasmEmitterId });
     // REG-IDA-DISPLAY. IR v2 returns the untouched emitter text. Capture
     // its plan before any external symbol or byte reader can reenter the
     // decompiler and invalidate that text. Edited output uses one upload.

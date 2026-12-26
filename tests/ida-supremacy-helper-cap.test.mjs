@@ -258,3 +258,37 @@ test('decompile: runs liftReexecutableLines on simple K&R functions without uint
   assert.match(out.pseudocode, /^short process_short\(short a, short b\)\n\{/m, 'K&R header should be lifted to Allman style with DWARF short prototype');
   assert.doesNotMatch(out.pseudocode, /int32 process_short/, 'stale int32 signature must be replaced');
 });
+
+test('automatic helper expansion cannot reuse a manual display plan from a previous engine', async () => {
+  const { getHexEngineExports, resetHexEngineForTest } = await import('../js/core/hex-engine-wasm.js');
+  const fileBytes = buildMinimalArm64Elf({ textWords: [0x91000400, 0xd65f03c0] });
+  const caller = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_1000 (__HEX_ANY_ARGS);',
+    'uint64 caller_fn(uint64 a1)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    x0 = sub_1000(/* arguments unknown */);',
+    '    return x0;',
+    '}',
+  ].join('\n');
+  const opts = { fileBytes, baseAddr: 0x2000n };
+  const Native = WebAssembly.Instance;
+  resetHexEngineForTest();
+  try {
+    WebAssembly.Instance = function(module, imports) {
+      const ex = new Native(module, imports).exports;
+      return { exports: { ...ex, hex_ida_cleanup(...a) {
+        return a[4] === 24 ? -1 : ex.hex_ida_cleanup(...a);
+      } } };
+    };
+    assert.ok(getHexEngineExports());
+    const definition = /^static\s+\S+\s+sub_1000\(/m;
+    assert.match(postprocessWasmGeneralC(caller, opts).text, definition);
+    assert.doesNotMatch(postprocessWasmGeneralC(caller, { ...opts, autoWasm: true }).text, definition);
+    assert.match(postprocessWasmGeneralC(caller, opts).text, definition);
+  } finally {
+    WebAssembly.Instance = Native;
+    resetHexEngineForTest();
+  }
+});
