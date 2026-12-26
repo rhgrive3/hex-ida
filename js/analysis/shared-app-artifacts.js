@@ -472,7 +472,8 @@ function createStringEntry(app, key, initialOptions = {}, previous = null) {
     const prefix = previous?.result;
     const rows = prefix ? prefix.concat(table.toArray()) : table.toArray();
     const advanced = !previous || cursor.regionIndex > previous.resume.cursor.regionIndex
-      || cursor.byteOffset > previous.resume.cursor.byteOffset;
+      || cursor.byteOffset > previous.resume.cursor.byteOffset
+      || cursor.acceptedInRegion > previous.resume.cursor.acceptedInRegion;
     const canContinue = advanced && !res.backendIncomplete && cursor.regionIndex < targets.length;
     if (canContinue) entry.resume = { targets, cursor };
     const skippedIds = [...new Set(res.skippedRegions.map((region) => region.id))];
