@@ -517,6 +517,7 @@ function inferArm64AbiJs(u8, outerTruncated) {
 
   // PR #10197 (tests/wasm-abi-scanner.test.mjs): 0xf8200101 uses X8 as
   // a base, so the wire class is SRET_X8 (5), distinct from SWIFT_MULTI (6).
+  /** @type {(typeof ABI_V2_RET_CLASS)[keyof typeof ABI_V2_RET_CLASS]} */
   let retClass = ABI_V2_RET_CLASS.VOID;
   if (hasX8Sret) retClass = ABI_V2_RET_CLASS.SRET_X8;
   else if (popcountU32(fpRetMask & 0x0F) >= 2) retClass = ABI_V2_RET_CLASS.HFA_HVA;
