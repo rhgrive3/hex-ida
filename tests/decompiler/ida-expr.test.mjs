@@ -1155,8 +1155,10 @@ test('W6-L2 safety: preserves double-precision promotion, non-exact float litera
 
 test('W7-L2: strips redundant O0 casts (sizeof, same-addr sub, zeroVars, 1b-array, 1c ptr/FILE*, ptr sink, double ptr(u64), mprotect == 0, folded lit)', () => {
   const out = runTidy({
-    sig: 'int w7_fn(int *arr, void *buf, int size, const char *path)',
-    params: [['arr', 'int *'], ['buf', 'void *'], ['size', 'int'], ['path', 'const char *']],
+    // REG-10201: only a matching pointee type makes the dp cast redundant.
+    // part3-c5.test.mjs also tests the original int * initializer in WASM.
+    sig: 'int w7_fn(_DWORD *arr, void *buf, int size, const char *path)',
+    params: [['arr', '_DWORD *'], ['buf', 'void *'], ['size', 'int'], ['path', 'const char *']],
     decls: [
       'unsigned __int8 __hex_stack_frame[4096] = {0};',
       'unsigned __int64 sp = (unsigned __int64)(__hex_stack_frame + sizeof(__hex_stack_frame));',

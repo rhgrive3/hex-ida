@@ -58,7 +58,9 @@ try {
   const wasmOut = path.join(TMP_DIR, 'llvm_demangle.wasm');
   console.log('[OSS Track A] Compiling llvm_demangle_wasm.cpp (upstream LLVM Itanium + Rust) to wasm32...');
   execFileSync(
-    'clang++',
+    // REG-10201: pr-full supplies the frozen LLVM compiler via CLANGXX.
+    // PATH may select a different toolchain and invalidate the 160 KiB comparison.
+    process.env.CLANGXX || 'clang++',
     [
       '--target=wasm32',
       '-std=c++20',

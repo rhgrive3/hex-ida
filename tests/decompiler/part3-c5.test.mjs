@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { tidyExpressionsWasm } from '../../js/decompiler/ida-expr-wasm-bridge.js';
 import { idaStyleCoreWasm } from '../../js/decompiler/ida-style-wasm-bridge.js';
 import {
   HEX_CV_FLAG_APPLE_FOLD_ARC, HEX_CV_FLAG_APPLE_NO_SUMMARY, HEX_CV_FLAG_COLLAPSE_DUP_ASM,
@@ -122,5 +123,20 @@ test('C6-CAND-001 expression tidy preserves discarded volatile reads', () => {
       '    (void)y;', '    return x;', '}'], { reexecutable, tidyExpressions: true });
     assert.match(render('volatile int'), /\(void\)\s*y;/);
     assert.doesNotMatch(render('int'), /\(void\)\s*y;/);
+  }
+});
+
+test('REG-10201: pointer initializers retain the signed-to-unsigned cast only when needed', () => {
+  for (const reexecutable of [false, true]) {
+    for (const type of ['int', '_DWORD']) {
+      const decl = { kind: 'decl', code: '_DWORD *dp = (_DWORD *)arr;', indent: 1 };
+      const recs = [decl, { kind: 'stmt', code: 'return (int)dp[0];', indent: 1 }];
+      const changed = tidyExpressionsWasm({
+        recs, declRecs: [decl], params: new Map([['arr', type + ' *']]), ret: 'int',
+        sigRec: { kind: 'sig', code: `int f(${type} *arr)`, indent: 0 }, reexecutable,
+      });
+      assert.notEqual(changed, null);
+      assert.equal(decl.code, type === 'int' ? '_DWORD *dp = (_DWORD *)arr;' : '_DWORD *dp = arr;');
+    }
   }
 });
