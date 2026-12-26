@@ -474,6 +474,16 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
       if (target === 'arm64-darwin') assert.equal(expected.arguments[0].extension, 'zero-extend-to-32');
       assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, target, vector), expected);
     }
+    for (const [type, bits] of [['float_t', 32], ['double_t', 64]]) {
+      const proto = {args:[{type, bits}], returnType:type, returnBits:bits, returnsValue:true};
+      for (const operation of ['classifyArguments','classifyCallReturn','classifyFunctionReturn']) {
+        const vector = {id:type,operation,input:
+          operation === 'classifyFunctionReturn' ? {functionPrototype:proto} : {callPrototype:proto}};
+        const expected = executeJsClassifier(plugin, vector);
+        assert.equal(expected.arguments?.[0].reg ?? expected.reg, 'v0');
+        assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, target, vector), expected);
+      }
+    }
     for (const last of ['float','int',null]) {
       const members = ['float','float',last].map((type, i) =>
         ({...(type ? {type} : {}),bits:32,bytes:4,byteOffset:4*i,alignment:4}));

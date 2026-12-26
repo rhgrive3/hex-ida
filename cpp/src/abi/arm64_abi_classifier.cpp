@@ -237,6 +237,8 @@ inline bool has_fp_prefix(const char* type) {
   if (!t) return false;
   return starts_type_token(t, "float") ||
          starts_type_token(t, "double") ||
+         // C <math.h> typedefs use FP registers on both ARM64 targets.
+         starts_type_token(t, "float_t") || starts_type_token(t, "double_t") ||
          starts_type_token(t, "float16_t") || starts_type_token(t, "float32_t") ||
          starts_type_token(t, "float64_t") || starts_type_token(t, "float128_t") ||
          starts_type_token(t, "__fp16") ||
@@ -837,11 +839,11 @@ inline bool is_fp_leaf_type(const MemberDesc& m, bool long_double_64) {
            span_eq_ci(p, len, "fp16") || span_eq_ci(p, len, "f16");
   }
   if (m.bits == 32u) {
-    return span_eq_ci(p, len, "float") || span_eq_ci(p, len, "float32_t") ||
+    return span_eq_ci(p, len, "float") || span_eq_ci(p, len, "float_t") || span_eq_ci(p, len, "float32_t") ||
            span_eq_ci(p, len, "f32") || span_eq_ci(p, len, "binary32");
   }
   if (m.bits == 64u) {
-    return span_eq_ci(p, len, "double") || span_eq_ci(p, len, "float64_t") ||
+    return span_eq_ci(p, len, "double") || span_eq_ci(p, len, "double_t") || span_eq_ci(p, len, "float64_t") ||
            span_eq_ci(p, len, "f64") || span_eq_ci(p, len, "binary64") ||
            (long_double_64 && span_is_long_double(p, len));
   }
