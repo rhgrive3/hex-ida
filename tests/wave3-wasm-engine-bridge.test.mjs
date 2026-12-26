@@ -416,3 +416,41 @@ test('A64W-R3-002: large low-pressure functions do not commit the maximum scratc
     assert.ok(ex.memory.buffer.byteLength - before <= 30 * 1024 * 1024);
   }
 });
+
+test('A64W-R3-003: displayed FCMP/CSET preserves every NZCV outcome including unordered', () => {
+  const module = new WebAssembly.Module(fs.readFileSync(new URL('../wasm/hex_engine.wasm', import.meta.url)));
+  const ex = new WebAssembly.Instance(module).exports;
+  assert.equal(ex.hex_engine_init(), HEX_OK);
+  const p = ex.hex_engine_scratch_alloc(12);
+  assert.ok(p);
+  // FCMP has exactly four outcomes for both widths. Derive ConditionHolds
+  // directly from N,Z,C,V and compare to the actual C operator selected.
+  const outcomes = [[1, 1, 6], [1, 2, 8], [2, 1, 2], [NaN, 1, 3]];
+  const operators = {
+    '==': (a, b) => a === b, '!=': (a, b) => a !== b,
+    '<': (a, b) => a < b, '>': (a, b) => a > b,
+    '<=': (a, b) => a <= b, '>=': (a, b) => a >= b,
+  };
+  for (const fcmp of [0x1e212000, 0x1e612000]) {
+    for (let cc = 0; cc < 14; cc++) {
+      const cset = 0x1a9f07e0 | ((cc ^ 1) << 12);
+      new Uint32Array(ex.memory.buffer, p, 3).set([fcmp, cset, 0xd65f03c0]);
+      assert.equal(ex.hex_engine_decompile_arm64(p, 3, 0x1000n, 0, 0, 0), HEX_OK);
+      const text = Buffer.from(ex.memory.buffer, ex.hex_engine_decompile_get_text_ptr(),
+        ex.hex_engine_decompile_get_text_len()).toString();
+      const expected = outcomes.map(([, , nzcv]) => {
+        const [n, z, c, v] = [8, 4, 2, 1].map(bit => Boolean(nzcv & bit));
+        const positive = [z, c, n, v, c && !z, n === v, !z && n === v][cc >> 1];
+        return positive !== Boolean(cc & 1);
+      });
+      const op = Object.keys(operators).find(key =>
+        outcomes.every(([a, b], i) => operators[key](a, b) === expected[i]));
+      if (op) {
+        assert.ok(text.includes(`fa1 ${op} fa2`), text);
+        assert.doesNotMatch(text, />>|\?/);
+      } else {
+        assert.match(text, />>/);
+      }
+    }
+  }
+});

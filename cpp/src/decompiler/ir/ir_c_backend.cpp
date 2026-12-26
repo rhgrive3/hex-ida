@@ -4666,6 +4666,46 @@ struct LoweringCtx {
       case OP_SELECT:
       case OP_FP_SELECT: {
         if (display_abi_gaps && ins.op == OP_SELECT) {
+          // A64W-R3-003: FCMP S0,S1; CSET W0,GT should display fa1 > fa2.
+          // Only discard a single-use flags lookup on two pure inputs. Match
+          // the effective condition after CSET inversion, including unordered
+          // (NZCV=3), since e.g. ARM LT accepts NaN but C '<' does not.
+          // Exhaustive predicate check: wave3-wasm-engine-bridge.test.mjs.
+          if (ins.width == 32u && ins.reg_class == REG_CLASS_GP && ins.subop < 14u &&
+              ins.src0 < idx && value_uses && value_uses[ins.src0] == 1u) {
+            const auto& fl = insts[ins.src0];
+            auto param = [&](uint32_t v) {
+              return v < ins.src0 && !insts[v].dead && insts[v].op == OP_PARAM &&
+                     insts[v].reg_class == REG_CLASS_VEC;
+            };
+            auto bit = [&](uint32_t v) -> unsigned {
+              v = follow_copies(insts, inst_count, v);
+              return v < idx && !insts[v].dead && insts[v].op == OP_CONST &&
+                     insts[v].width == 32u && insts[v].imm <= 1u
+                         ? static_cast<unsigned>(insts[v].imm) : 2u;
+            };
+            if (fl.op == OP_FP_CMP && !fl.dead && fl.block == blk &&
+                (fl.width == 32u || fl.width == 64u) && param(fl.src0) && param(fl.src1) &&
+                bit(ins.src1) + bit(ins.src2) == 1u) {
+              const uint8_t cc = static_cast<uint8_t>(ins.subop ^ bit(ins.src2));
+              constexpr uint16_t eq = 1u << 6, lt = 1u << 8, gt = 1u << 2, un = 1u << 3;
+              const auto outcomes = kConditionMasks[cc] & (eq | lt | gt | un);
+              auto compare = [&](CCmpOp op) {
+                auto* a = fp_scalar_operand(fl.src0, fl.width, fl.pc, blk, depth);
+                auto* b = fp_scalar_operand(fl.src1, fl.width, fl.pc, blk, depth);
+                auto* result = builder->make_compare(op, a, b, fl.pc, blk);
+                return required_cast(CType::u(32u), result, pc, blk);
+              };
+              switch (outcomes) {
+                case eq: return compare(CCMP_EQ);
+                case lt | gt | un: return compare(CCMP_NE);
+                case lt: return compare(CCMP_LT);
+                case gt: return compare(CCMP_GT);
+                case lt | eq: return compare(CCMP_LE);
+                case gt | eq: return compare(CCMP_GE);
+              }
+            }
+          }
           const auto p = match_display_ccmp_cset(insts, inst_count, value_uses, idx);
           if (p.flag != kNoVal) {
             CExpr* gate = build_folded_cmp_expr(p.gate, pc, blk, depth + 1u);
