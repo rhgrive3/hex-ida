@@ -564,6 +564,8 @@ bool compute_postdom_idom(
   return compute_idom_chk(scratch, np1, rev_off, rev_dst, rp_off, rp_src, pdom_reach, n, out_pdom_idom);
 }
 
+}  // namespace
+
 void compute_structural_digest(IrFunction& fn) {
   uint64_t lo = kFnvOffsetLo;
   uint64_t hi = kFnvOffsetHi;
@@ -586,14 +588,16 @@ void compute_structural_digest(IrFunction& fn) {
     hash_u32_pair(lo, hi, blk.ipdom);
     hash_u32_pair(lo, hi, blk.scc_id);
     hash_u32_pair(lo, hi, blk.loop_header);
-    const uint32_t sb = fn.succ_off[b];
-    const uint32_t se = fn.succ_off[b + 1];
-    for (uint32_t e = sb; e < se; ++e) {
+    // B5-002: optimizer-only IR (test_ir_optimizer_native) can omit
+    // both CFG index tables. Resident IR includes successors and DF.
+    const uint32_t sb = b + 1u < fn.succ_off.size() ? fn.succ_off[b] : 0u;
+    const uint32_t se = b + 1u < fn.succ_off.size() ? fn.succ_off[b + 1u] : 0u;
+    for (uint32_t e = sb; e < se && e < fn.succ_dst.size(); ++e) {
       hash_u32_pair(lo, hi, static_cast<uint32_t>(fn.succ_dst[e]));
     }
-    const uint32_t db = fn.df_off[b];
-    const uint32_t de = fn.df_off[b + 1];
-    for (uint32_t e = db; e < de; ++e) {
+    const uint32_t db = b + 1u < fn.df_off.size() ? fn.df_off[b] : 0u;
+    const uint32_t de = b + 1u < fn.df_off.size() ? fn.df_off[b + 1u] : 0u;
+    for (uint32_t e = db; e < de && e < fn.df_blocks.size(); ++e) {
       hash_u32_pair(lo, hi, fn.df_blocks[e]);
     }
   }
@@ -630,14 +634,12 @@ void compute_structural_digest(IrFunction& fn) {
     hash_u32_pair(lo, hi, def.def_block);
     hash_u32_pair(lo, hi, def.def_site);
     hash_u32_pair(lo, hi, static_cast<uint32_t>(def.kind));
-    hash_u32_pair(lo, hi, fn.use_off[v + 1] - fn.use_off[v]);
+    hash_u32_pair(lo, hi, v + 1 < fn.use_off.size() ? fn.use_off[v + 1] - fn.use_off[v] : 0u);
   }
 
   fn.header.digest_lo64 = js::mix64(lo);
   fn.header.digest_hi64 = js::mix64(hi ^ lo);
 }
-
-}  // namespace
 
 void IrFunction::init(Arena* arena, uint32_t entry_block) {
   mem_set(&header, 0, sizeof(header));

@@ -329,6 +329,27 @@ void test_and_u32_mask_with_dirty_scratch_arena() {
 
 int main() {
   std::printf("Running test_ir_optimizer_native...\n");
+  // B5-002: identity optimization must retain both digest words.
+  HexIrStats first{};
+  for (uint64_t imm : {42u, 43u}) {
+    HexIrHandle h{};
+    assert(hex_ir_create(0u, &h) == HEX_OK);
+    assert(hex_ir_add_block(h, nullptr) == HEX_OK);
+    assert(hex_ir_add_block(h, nullptr) == HEX_OK);
+    assert(hex_ir_add_edge(h, 0u, 1u) == HEX_OK);
+    assert(hex_ir_add_inst(h, 0u, HEX_IR_OP_CONST, 0u, 0u, kNone, kNone, kNone, imm, nullptr) == HEX_OK);
+    assert(hex_ir_add_inst(h, 1u, HEX_IR_OP_RET, 0u, kNone, 0u, kNone, kNone, 0u, nullptr) == HEX_OK);
+    assert(hex_ir_run_cfg_and_ssa(h) == HEX_OK);
+    HexIrStats before{}, after{};
+    assert(hex_ir_get_stats(h, &before) == HEX_OK);
+    uint32_t changed = 1u;
+    assert(hex_decomp_optimize_ir(h, 8u, &changed) == HEX_OK && changed == 0u);
+    assert(hex_ir_get_stats(h, &after) == HEX_OK);
+    assert(after.digest_lo64 == before.digest_lo64 && after.digest_hi64 == before.digest_hi64);
+    if (imm == 42u) first = after;
+    else assert(after.digest_lo64 != first.digest_lo64 || after.digest_hi64 != first.digest_hi64);
+    assert(hex_ir_release(h) == HEX_OK);
+  }
   test_const_fold_64_32_shifts_and_divzero();
   test_width32_identity_lowers_to_zext32();
   test_cse_cmp_immediate_and_commutativity();
