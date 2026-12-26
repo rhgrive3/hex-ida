@@ -163,7 +163,7 @@
 
   .app > .ui-function-list { grid-area: 2 / 1 / -1 / 2; z-index: 0; margin: 128px 0 34px; width: auto; height: auto; min-height: 0; border: 0; background: transparent; display: flex; flex-direction: column; }
   .ui-function-list-head { padding: 0 10px 6px; border: 0; background: transparent; }
-  .ui-function-list-head .ui-function-list-toggle { display: none; }
+  
   .ui-function-list-head::before { content: none; }
   .ui-function-list .ui-virtual-list { border: 0; background: transparent; scrollbar-width: thin; }
   .ui-function-list .ui-virtual-row { padding: 0 10px; border: 0; }
@@ -431,3 +431,14 @@
 /* Bytes have no instruction to explain. */
 .app:has(.viewport.mode-hex) .nt-inspector { display: none !important; }
 .app.ui-code-route .mode-asm .rows > .row.sel::after { background: transparent; color: inherit; }
+
+@media (min-width: 920px) {
+  .ui-function-list-head { display: flex; gap: 4px; align-items: center; }
+  .ui-function-list-head .ui-function-list-toggle { flex: none; display: grid; place-items: center; width: 28px; min-width: 28px; height: 28px; min-height: 28px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--nt-label-2); }
+  .ui-function-list.is-collapsed > :not(.ui-function-list-head), .ui-function-list.is-collapsed .ui-function-filter { display: none; }
+  .ui-explorer-sort { display: block; order: 3; height: 26px; min-height: 0; font-size: 12px; margin-left: 8px; }
+}
+@media (min-width: 920px) and (pointer: coarse) { .ui-function-list-head .ui-function-list-toggle { width: 40px; height: 40px; } }
+/* The docked assistant takes its own column. */
+@media (min-width: 920px) { html.ai-docked.product-ui-ready:is(:has(.auto-hud), :root) .app { padding-right: var(--ai-panel-width); } }
+html.ai-docked .nt-inspector { display: none !important; }

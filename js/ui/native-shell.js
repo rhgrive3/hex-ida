@@ -75,7 +75,7 @@ export function installNativeShell(app, ui) {
     facts.replaceChildren(
       ...fact(pick('アドレス', 'Address'), '0x' + addr),
       ...fact(pick('バイト', 'Bytes'), row.querySelector('.c-hex')?.textContent),
-      ...fact(pick('区画', 'Section'), shell.querySelector('.addr-region')?.textContent),
+      ...fact(pick('区画', 'Section'), [shell.querySelector('.addr-region')?.textContent, shell.querySelector('.addr-range')?.textContent].filter(Boolean).join(' ')),
     );
   };
 
