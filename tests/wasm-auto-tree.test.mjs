@@ -778,3 +778,123 @@ test('REG-TREE-CARD-WIRE: pack decisions without losing accepted handles or admi
     assert.deepEqual([...words.slice(0, 6)], [0, 1, 0, 6, 0x0400b034, 17]);
   } finally { ex.hex_engine_scratch_reset(); }
 });
+
+test('REG-TREE-SHARED-PATHS: batch shared prefixes in exact publication order, including capped paths', () => {
+  const methodsByFn = new Map();
+  for (let i = 0; i < 1024; ++i) {
+    const name = 'N' + i;
+    methodsByFn.set(base + BigInt(2 * i), { language: 'cpp', isShared: true,
+      sharedOwners: [name + '::Pair<A::B>::Foo', name + '::Pair<A::B>::Foobar'] });
+    methodsByFn.set(base + BigInt(2 * i + 1), { language: 'cpp', className: name + '::Concrete' });
+  }
+  methodsByFn.set(base + 2048n, { language: 'cpp', isShared: true, sharedOwners: ['A::Foo::X', 'A::Foobar::Y'] });
+  const input = { unifiedMetadata: { methodsByFn } };
+  const before = [5, 35, 43].map(op => getWasmCallCount('auto_tree.' + op));
+  const tree = checkTree(input);
+  assert.equal(tree.functionToFolderId.get(base), 'N0/Pair<A::B>/Shared');
+  assert.equal(tree.functionToFolderId.get(base + 2048n), 'A/Shared');
+  assert.deepEqual([5, 35, 43].map((op, i) => getWasmCallCount('auto_tree.' + op) - before[i]), [0, 1, 1]);
+  for (const maxNodes of [1, 3, 4, 5, 13]) checkTree({ ...input, maxNodes, maxDepth: 3 });
+});
+
+test('REG-TREE-TEXT-SPANS: compact only changed UTF-16 and reject invalid shared name ranges', () => {
+  const ex = getHexEngineExports(), ptr = ex.hex_engine_scratch_alloc(256);
+  try {
+    const words = new Uint32Array(ex.memory.buffer, ptr, 64);
+    words.fill(0);
+    words.set([0, 0, 3, 0, 1, 0, 3, 0]);
+    const text = new Uint16Array(ex.memory.buffer, ptr + 32, 112);
+    text.set([97, 95, 98], 4);
+    text[17] = 0xd800;
+    text.set([0xfeff, 95, 0xdc00], 24);
+    assert.equal(ex.hex_auto_tree(ptr, 256, 1, 4, 0x80000004, 0), 0);
+    assert.deepEqual([...words.slice(0, 8)], [0, 6, 0, 3, 0xffffffff, 1, 3, 3]);
+    assert.deepEqual([...text.slice(0, 6)], [97, 32, 98, 0xfeff, 32, 0xdc00]);
+    words.set([2, 1, 3]);
+    assert.equal(ex.hex_auto_tree(ptr, 24, 43, 1, 2, 32), -1);
+    words.set([3, 1, 3]);
+    assert.equal(ex.hex_auto_tree(ptr, 28, 43, 1, 2, 32), -1);
+    words.set([1, 1, 0xffffffff]);
+    assert.equal(ex.hex_auto_tree(ptr, 256, 43, 1, 2, 32), -1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-DENSE-JOIN: high occupancy keeps first aliases and rejects overfull continuations', () => {
+  const ex = getHexEngineExports(), ptr = ex.hex_engine_scratch_alloc(512);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, 128);
+    data.fill(0);
+    data.set([0, 0, 100, 131072]);
+    new BigUint64Array(ex.memory.buffer, ptr + 16, 16).set([...Array.from({ length: 15 }, (_, i) => base + BigInt(i)), base]);
+    assert.equal(ex.hex_auto_tree(ptr, 512, 25, 16, 16, 30), 0);
+    assert.equal(data[0], 14);
+    assert.equal(data[3], 14);
+    assert.deepEqual([...data.slice(65, 68)], [131086, 0, 131073]);
+    data[0] = 15;
+    assert.equal(ex.hex_auto_tree(ptr, 512, 25, 16, 16, 30), -1);
+    data[0] = 14;
+    assert.equal(ex.hex_auto_tree(ptr, 512, 25, 16, 16, 14), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 512, 25, 16, 16, 16), -1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-HELPER-DELTA: a duplicate VA and an existing helpers class retain the first assigned vote', () => {
+  const nodes = BigUint64Array.of(base, base + 1n, base + 2n, base + 2n, base + 3n);
+  const byFunction = new Map([[base, { primaryOwner: 'A' }], [base + 1n, { primaryOwner: 'A::helpers' }]]);
+  const graph = { nodes, edgeSrc: Uint32Array.of(0, 3), edgeDst: Uint32Array.of(2, 4) };
+  // f1a273853's automatic path resolves labels by VA. The manual CSR
+  // adapter indexes callers by row instead and leaves the alias unresolved.
+  const before = getWasmCallCount('auto_tree.40');
+  const tree = buildVirtualFolderTree({ ...wasm, functions: nodes, cxxRtti: { byFunction }, callgraph: graph });
+  assert.equal(tree.functionToFolderId.get(base + 2n), 'A/helpers');
+  assert.equal(tree.functionToFolderId.get(base + 3n), 'A/helpers/helpers');
+  assert.equal(getWasmCallCount('auto_tree.40') - before, 1);
+  const direct = { ...graph, edgeSrc: Uint32Array.of(0, 2) };
+  checkTree({ functions: nodes, cxxRtti: { byFunction: new Map([[base, { primaryOwner: 'A' }]]) }, callgraph: direct });
+});
+
+test('REG-TREE-QUEUE-SNAPSHOT: duplicate priorities, lazy addresses and function tails share bounded joins', () => {
+  const functions = Array.from({ length: 36 }, (_, i) => base + BigInt(i));
+  const byFunction = new Map([[base, { primaryOwner: 'A' }]]);
+  const virtualTree = buildVirtualFolderTree({ ...wasm, functions: functions.slice(0, 30), cxxRtti: { byFunction } });
+  const data = { functions, virtualTree, cxxRtti: { byFunction }, stringsByFunc: new Map([[base + 2n, ['coin']]]),
+    apisByFunc: new Map([[base + 1n, ['verify']], [base + 2n, ['save']]]),
+    xrefLinks: { byFunction: new Map([[base + 3n, { tags: ['state_write'] }]]) } };
+  const before = getWasmCallCount('auto_tree.25');
+  const result = buildSemanticNames({ ...data, ...wasm });
+  assert.equal(result.byFunction.size, functions.length);
+  assert.deepEqual(result.byFunction._unclassifiedAddrs, functions.slice(4, 30));
+  assert.equal(getWasmCallCount('auto_tree.25') - before, 3);
+  for (const maxFunctions of [1, 2, 3, 4, 5, 18, 31, 36]) checkNames({ ...data, maxFunctions });
+});
+
+test('REG-TREE-CLASS-SORT: method and base order stay local to each eager class', () => {
+  const classes = Array.from({ length: 100 }, (_, i) => ({
+    name: 'C' + i,
+    methods: [5, 3, 4].map(j => ({ imp: base + BigInt(i * 10 + j), selector: 'f' + j })),
+  }));
+  const data = { objcModel: { classes } };
+  const before = getWasmCallCount('auto_structure.43');
+  const result = normalizeUnifiedMetadata({ ...data, ...wasm });
+  assert.deepEqual(result, normalizeUnifiedMetadata(data));
+  assert.equal(getWasmCallCount('auto_structure.43') - before, 1);
+});
+
+test('REG-TREE-SHARED-PATHS: snapshot a reused provider list before the next lookup', () => {
+  const methodsByFn = new Map([[base, null], [base + 1n, null]]);
+  const names = [];
+  methodsByFn._forEachUnified = visit => {
+    for (const va of methodsByFn.keys()) visit(va, 'cpp', null, null, true);
+  };
+  methodsByFn.get = va => {
+    const prefix = va === base ? 'A' : 'B';
+    names[0] = prefix + '::X';
+    names[1] = prefix + '::Y';
+    return { language: 'cpp', sharedOwners: names, isShared: true };
+  };
+  const before = getWasmCallCount('auto_tree.43');
+  const tree = checkTree({ unifiedMetadata: { methodsByFn } });
+  assert.equal(tree.functionToFolderId.get(base), 'A/Shared');
+  assert.equal(tree.functionToFolderId.get(base + 1n), 'B/Shared');
+  assert.equal(getWasmCallCount('auto_tree.43') - before, 1);
+});

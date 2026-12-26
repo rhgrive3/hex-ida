@@ -117,12 +117,47 @@ function ranges(items, hi, provider) {
   return output;
 }
 
+// REG-XREF-COLUMNS (tests/wasm-auto-links.test.mjs). Read the existing
+// native extent column directly. Only the final function records need
+// host objects, and neither the start nor symbol keys are copied back.
+function functionColumns(sym, hi) {
+  const index=sym?.[Symbol.for('hex.autoIndex')];
+  if (!index?.extents || !sym[Symbol.for('hex.standardRanges')] ||
+      typeof sym.functionRange==='function' || typeof sym.functions==='function' ||
+      Array.isArray(sym.functions) || !(sym.funcs instanceof BigUint64Array) ||
+      !(sym.addrs instanceof BigUint64Array) || !Array.isArray(sym.names) ||
+      !(sym.renames instanceof Map) || sym.names.length!==sym.addrs.length) return null;
+  const {funcs,addrs,names,renames}=sym;
+  const n=funcs.length, m=addrs.length, words=2+5*n+2*m;
+  if (!n || words>2097152 || !ordered(funcs,true) || !ordered(addrs)) return null;
+  const {values}=index.extents(sym);
+  const {ends,ids}=requireAutoBatch('auto_xref.columns','hex_auto_xref',words*4,(run,memory,ptr)=>{
+    const data=new BigUint64Array(memory,ptr,1+2*n+m);
+    data[0]=hi ?? 0n;
+    data.set(funcs,1);
+    for (let i=0;i<n;++i) data[1+n+i]=values[5*i+1];
+    data.set(addrs,1+2*n);
+    if (run(ptr,4*words,19,n,m)) return null;
+    return {ends:data.slice(1+n,1+2*n),ids:new Uint32Array(memory,ptr+data.byteLength,n).slice()};
+  });
+  const out=new Array(n);
+  for (let i=0;i<n;++i) {
+    const start=funcs[i];
+    const rename=renames.size ? nameOf(renames.get(start.toString())) : null;
+    out[i]={start,end:ends[i],name:rename ?? (ids[i] ? nameOf(names[ids[i]-1]) : null)};
+  }
+  return out;
+}
+
 function normalize(src, textHi) {
   const hi=vaOf(textHi);
   src=typeof src?.functionRange==='function' ? autoIndices(src,src.symbols).program : autoIndices(null,src).symbols;
-  let rows=snapshot(src);
-  if (typeof src?.functionRange==='function') rows=ranges(rows,hi,src);
-  const out=ranges(rows,hi,null);
+  let out=functionColumns(src,hi);
+  if (!out) {
+    let rows=snapshot(src);
+    if (typeof src?.functionRange==='function') rows=ranges(rows,hi,src);
+    out=ranges(rows,hi,null);
+  }
   Object.defineProperty(out,meta,{value:{length:out.length,textHi:hi,safe53:false,auto:true}});
   return out;
 }

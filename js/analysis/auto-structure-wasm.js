@@ -1,6 +1,6 @@
 // @ts-check
 import { getEngineMode } from '../core/hex-engine-bridge.js';
-import { autoWasmRequired, queryOwnerTable, requireAutoBatch } from '../core/wasm-auto-batch.js';
+import { autoWasmRequired, queryOwnerTable, requireAutoBatch, withOwnerTable } from '../core/wasm-auto-batch.js';
 
 function call(input, op, n = 0, m = 0, flags = 0, length = input.length) {
   return requireAutoBatch('auto_structure.' + op, 'hex_auto_structure', input.byteLength, (run, memory, ptr) => {
@@ -153,7 +153,7 @@ function merge(a, b, flags) {
   const result = new Uint32Array(a.length + b.length);
   let i = 0, j = 0;
   while (i < a.length && j < b.length) {
-    const left = a.subarray(i, i + 65536), right = b.subarray(j, j + 65536);
+    const left = a.subarray(i, i + 262136), right = b.subarray(j, j + 262136);
     const size = left.length + right.length;
     // Both runs are already private snapshots. Copy the proven prefix
     // directly into its destination without round-tripping the input.
@@ -180,9 +180,12 @@ function merge(a, b, flags) {
 // Merge runs in scratch windows so the input itself need not fit the arena.
 export function ordered(items, flags = 0) {
   let runs = [];
-  for (let start = 0; start < items.length; start += 16384) {
-    const n = Math.min(16384, items.length - start);
-    const input = new Uint32Array(2 + n * 16);
+  // Two columns of 32-byte rows fit a 4 MiB lease. The second
+  // column is workspace only and never crosses the bridge.
+  const width = flags & 2 ? 16384 : 65535;
+  for (let start = 0; start < items.length; start += width) {
+    const n = Math.min(width, items.length - start);
+    const input = new Uint32Array(2 + n * 8);
     const va = new BigUint64Array(input.buffer), values = new Float64Array(input.buffer);
     for (let i = 0; i < n; ++i) {
       const item = items[start + i], p = 2 + 8 * i;
@@ -194,7 +197,15 @@ export function ordered(items, flags = 0) {
       if (flags & 24) va[p / 2 + 3] = item.site ?? 0n;
       else values[p / 2 + 3] = item.value;
     }
-    runs.push(call(input, 1, n, 0, flags, 2 + n * 8).subarray(2));
+    const rows = input.subarray(2), bytes = 8 + rows.byteLength * 2;
+    requireAutoBatch('auto_structure.1','hex_auto_structure',bytes,(run,memory,ptr)=>{
+      const page = new Uint32Array(memory,ptr+8,rows.length);
+      page.set(rows);
+      if (run(ptr,bytes,1,n,0,flags)) return null;
+      rows.set(page);
+      return true;
+    });
+    runs.push(rows);
   }
   while (runs.length > 1) {
     const next = [];
@@ -225,6 +236,103 @@ export function lexical(source) {
   });
   const out = call(input, 2, names.length, units, 0, names.length * 3);
   return names.map((_, i) => names[out[3 * i + 2]]);
+}
+
+// REG-STRUCTURE-GROUPS. Keep independent folders separate, even for
+// duplicate addresses or empty groups. Snapshot iterators before a lease.
+export function sortedAddressGroups(groups) {
+  const result = [];
+  let page = [], n = 0;
+  function flush() {
+    if (!page.length) return;
+    const m = page.length, header = (m+1)&~1;
+    const ends = new Uint32Array(m), keys = new BigUint64Array(n);
+    let at = 0;
+    for (let i=0; i<m; ++i) {
+      keys.set(page[i],at);
+      ends[i] = at += page[i].length;
+    }
+    const bytes = header*4 + 16*n;
+    requireAutoBatch('auto_structure.43','hex_auto_structure',bytes,(run,memory,ptr)=>{
+      new Uint32Array(memory,ptr,m).set(ends);
+      const data = new BigUint64Array(memory,ptr+header*4,n);
+      data.set(keys);
+      if (run(ptr,bytes,43,n,m,0)) return null;
+      keys.set(data);
+      return true;
+    });
+    for (let i=0; i<m; ++i) result.push(Array.from(keys.subarray(i ? ends[i-1] : 0,ends[i])));
+    page = []; n = 0;
+  }
+  for (const group of groups) {
+    const keys = Array.from(group);
+    if (page.length >= 16384 || n + keys.length > 250000) flush();
+    if (keys.length > 250000) {
+      result.push(Array.from(addressOrder(keys)[nativeIndex].keys));
+      continue;
+    }
+    page.push(keys);
+    n += keys.length;
+  }
+  flush();
+  return result;
+}
+
+// The packed text is sent once. Native sorting and deduplication return
+// group boundaries and original ordinals without echoing UTF-16 strings.
+function wordPage(groups,n,units,unique,result) {
+  const m = groups.length, input = new Uint32Array(m+n+Math.ceil(units/2));
+  const chars = new Uint16Array(input.buffer,4*(m+n));
+  let at = 0, used = 0;
+  for (let i=0; i<m; ++i) {
+    for (const key of groups[i]) {
+      input[m+at++] = key.length;
+      for (let j=0; j<key.length; ++j) chars[used++] = key.charCodeAt(j);
+    }
+    input[i] = at;
+  }
+  const bytes = input.byteLength + n*24;
+  const out = requireAutoBatch('auto_structure.44','hex_auto_structure',bytes,(run,memory,ptr)=>{
+    const data = new Uint32Array(memory,ptr,input.length);
+    data.set(input);
+    if (run(ptr,bytes,44,n,m,+unique) || data[m-1]>n) return null;
+    return data.slice(0,m+data[m-1]);
+  });
+  for (let i=0, first=0, pos=0; i<m; ++i) {
+    const group=groups[i], keys=[];
+    if (out[i]<pos || out[i]>out[m-1]) autoWasmRequired('auto_structure.44','group');
+    for (; pos<out[i]; ++pos) {
+      const index=out[m+pos]-first;
+      if (index<0 || index>=group.length) autoWasmRequired('auto_structure.44','ordinal');
+      keys.push(group[index]);
+    }
+    result.push(keys);
+    first += group.length;
+  }
+}
+
+export function sortedWordGroups(groups,unique=false) {
+  const result = [];
+  let page = [], n = 0, units = 0;
+  function flush() {
+    if (page.length) wordPage(page,n,units,unique,result);
+    page = []; n = units = 0;
+  }
+  for (const group of groups) {
+    const keys = Array.from(group);
+    let size = 0;
+    for (const key of keys) size += key.length;
+    if (page.length>=16384 || n+keys.length>65536 || units+size>1000000) flush();
+    if (keys.length>65536 || size>1000000) {
+      result.push(sortedWords(keys,unique));
+      continue;
+    }
+    page.push(keys);
+    n += keys.length;
+    units += size;
+  }
+  flush();
+  return result;
 }
 
 // WASM sorts each window, merges the proven prefix and reports both read
@@ -271,14 +379,18 @@ export function sortedWords(source, unique = false) {
   }
   let runs = [];
   for (let i = 0; i < keys.length;) {
-    const end = endOfBatch(keys, i);
-    const run = lexical(keys.slice(i, end));
-    if (unique) {
-      const compact = [];
-      mergeNames(run, run.length, true, compact);
-      if (compact.length) runs.push(compact);
-    } else runs.push(run);
-    i = end;
+    let end=i, units=0;
+    while (end<keys.length && end-i<65536 && units+keys[end].length<=1000000)
+      units+=keys[end++].length;
+    if (end===i) {
+      // Retain op 2's full single-key capacity for unusually long names.
+      const run=lexical([keys[end++]]);
+      runs.push(run);
+    } else {
+      const page=i===0 && end===keys.length ? keys : keys.slice(i,end);
+      wordPage([page],page.length,units,unique,runs);
+    }
+    i=end;
   }
   while (runs.length > 1) {
     const next = [];
@@ -374,11 +486,31 @@ export function siteResolver(ranges,textVa) {
     }
     return keys;
   }
-  let table;
+  let table, resident;
   return function resolve(sites,visit) {
     if (!table && ranges.length<=width) table=pack(0,ranges.length);
     for (let base=0;base<sites.length;base+=32768) {
       const n=Math.min(32768,sites.length-base);
+      // REG-SITE-RESIDENT. Small one-off lookups keep op 3; streaming
+      // pages reuse the exact packed ranges for this resolver only.
+      if (table && (resident || (ranges.length>=4096 && n>=8192))) {
+        resident ??= {rows:new Uint32Array(table.buffer),data:new Uint32Array(0)};
+        const page=new BigUint64Array(1+n);
+        page[0]=address(textVa) ?? 0n;
+        for (let i=0;i<n;++i) page[i+1]=sites[base+i].off;
+        const count=table.length/2;
+        const hits=withOwnerTable(resident,page.byteLength,47,(run,memory,ptr,offset)=>{
+          new BigUint64Array(memory,ptr+offset,page.length).set(page);
+          if (run(ptr,offset+page.byteLength,47,n,count,0)) return null;
+          return new Uint32Array(memory,ptr+offset+8,n).slice();
+        });
+        for (let i=0;i<n;++i) if (hits[i]) {
+          if (hits[i]>count) autoWasmRequired('auto_structure.47','ordinal');
+          const index=hits[i]-1;
+          visit(table[index*2],sites[base+i].hit,true,index);
+        }
+        continue;
+      }
       const state=new Uint32Array(2+6*n);
       const input=new BigUint64Array(state.buffer);
       input[0]=address(textVa) ?? 0n;
@@ -573,8 +705,48 @@ function exact(program, va) {
     ? program.symbols.isFunctionStart(va) === true : program.functionStartOf(va) === va;
 }
 
-function readReferences(ctx, base, n) {
-  const { program, rtti, hubs, excluded, config } = ctx;
+// REG-CLUSTER-COLUMNS. A custom isFunctionStart may reject a real
+// start or admit an alias. Keep those callbacks, and provider site reads,
+// outside the resident table lease. Only native, sorted columns qualify.
+function clusterColumns(ctx,base,n) {
+  const {program}=ctx, sym=program.symbols, standard=Symbol.for('hex.standardRanges');
+  if (!program[nativeIndex] || !program[standard] || !sym?.[standard] ||
+      !sym[Symbol.for('hex.standardStarts')] || !sym[nativeIndex] ||
+      !(program.refFrom instanceof BigUint64Array) || !(program.refTo instanceof BigUint64Array) ||
+      !(sym.funcs instanceof BigUint64Array) || sym.funcs.length<4096) return null;
+  const table=sym[nativeIndex].extents(sym);
+  if (!fitsOwnerTable(table)) return null;
+  if (ctx.checkedTable!==table) {
+    ctx.sorted=orderedAddresses(sym.funcs);
+    ctx.checkedTable=table;
+  }
+  if (!ctx.sorted) return null;
+  const targets=program.refTo.subarray(base,base+n), sites=program.refFrom.subarray(base,base+n);
+  const bytes=8+16*n;
+  return withOwnerTable(table,bytes,45,(run,memory,ptr,offset)=>{
+    const addr=ptr+offset;
+    const keys=new BigUint64Array(memory,addr+8,n), owners=new BigUint64Array(memory,addr+8+8*n,n);
+    keys.set(targets);
+    owners.set(sites);
+    if (run(ptr,offset+bytes,45,n,table.rows.length/10,table.data.length/6)) return null;
+    const used=new Uint32Array(memory,addr,1)[0];
+    if (used>n) return null;
+    return {keys:keys.slice(0,used),owners:owners.slice(0,used)};
+  });
+}
+
+function referenceRequests(ctx,base,n) {
+  const {program,rtti}=ctx;
+  const columns=clusterColumns(ctx,base,n);
+  const requests=[];
+  if (columns) {
+    const {keys,owners}=columns;
+    for (let i=0;i<keys.length;++i) {
+      const from=owners[i], owner=rtti.get(from)?.primaryOwner;
+      if (owner) requests.push({va:keys[i],from,owner});
+    }
+    return requests;
+  }
   const input = new Uint32Array(n * 6);
   const values = new BigUint64Array(input.buffer);
   for (let i = 0; i < n; ++i) {
@@ -584,7 +756,7 @@ function readReferences(ctx, base, n) {
   }
   const targets = call(input, 9, n);
   const addresses = new BigUint64Array(targets.buffer);
-  const requests = [], selected = [], sites = [];
+  const selected = [], sites = [];
   for (let i = 0; i < n; ++i) {
     const lookup = targets[6 * i + 5], target = addresses[3 * i + 1];
     if (!lookup || (lookup === 2 && !exact(program, target))) continue;
@@ -598,6 +770,12 @@ function readReferences(ctx, base, n) {
     const owner = from == null ? null : rtti.get(from)?.primaryOwner;
     if (owner) requests.push({ va: target, from, owner });
   }
+  return requests;
+}
+
+function readReferences(ctx, base, n) {
+  const { program, hubs, excluded, config } = ctx;
+  const requests=referenceRequests(ctx,base,n);
   if (!requests.length) return;
   const table = new Uint32Array(20 + requests.length * 12);
   table.set(config);
@@ -1269,25 +1447,32 @@ function rangePage(program, nodes, first, count) {
   const sym = program.symbols;
   const bounds = program._regionBounds;
   if (!program[standard] || !sym?.[standard] || !sym[nativeIndex] ||
-      !Array.isArray(bounds) || first + count > sym.funcs.length) return null;
-  const { rows, values } = sym[nativeIndex].extents(sym);
+      !Array.isArray(bounds) || !count || !(sym.funcs instanceof BigUint64Array) ||
+      first + count > sym.funcs.length) return null;
+  const { values } = sym[nativeIndex].extents(sym);
   for (let i=first; i<first+count; ++i) {
     if (nodes[i] !== values[i*5] || nodes[i] === sym.funcs[i+1]) return null;
   }
+  // REG-REGION-COLUMN. Only the start column participates in address
+  // lookup. Keep end and region objects in their original tables.
   const data = bands(bounds);
-  const input = new Uint32Array(2 + 10*count + data.length);
-  input.set(rows.subarray(first*10,(first+count)*10),2);
-  input.set(data,2+10*count);
-  const out = call(input,30,count,bounds.length,2,2+10*count);
+  const starts = sym.funcs.subarray(first,first+count);
+  const bytes = starts.byteLength+data.byteLength;
+  const out = requireAutoBatch('auto_structure.46','hex_auto_structure',bytes,(run,memory,ptr)=>{
+    new BigUint64Array(memory,ptr,count).set(starts);
+    new Uint32Array(memory,ptr+starts.byteLength,data.length).set(data);
+    if (run(ptr,bytes,46,count,bounds.length,0)) return null;
+    return new Uint32Array(memory,ptr,count).slice();
+  });
   if (this.rangeRegions?.bounds!==bounds || this.rangeRegions?.funcs!==sym.funcs) {
     this.rangeRegions={bounds,funcs:sym.funcs,exact:sym[nativeIndex].exactRows(sym.funcs),
       codes:new Uint32Array(sym.funcs.length)};
   }
   const {codes}=this.rangeRegions;
-  for (let i=0;i<count;++i) codes[first+i]=1+out[10+10*i];
+  codes.set(out,first);
   return i => ({
     end:values[(first+i)*5+1],
-    region:bounds[out[10+10*i]-1]?.region || program.region,
+    region:bounds[out[i]-2]?.region || program.region,
   });
 }
 

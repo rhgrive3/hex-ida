@@ -1761,13 +1761,15 @@ export function normalizeUnifiedMetadata(opts = {}) {
   let swiftClasses = 0;
 
   const sortedIds = native ? native.sortedWords(classMap.keys()) : Array.from(classMap.keys()).sort(compareStringsCodepoint);
+  const ordered = native?.sortedClasses(sortedIds, classMap);
+  let baseGroup = 0, methodGroup = 0;
   const backingRttiByFn = hasFastCxxRtti ? cxxRtti.byFunction : null;
   for (let i = 0; i < sortedIds.length; i++) {
     const rec = classMap.get(sortedIds[i]);
     const baseClassNames = rec.baseSet !== null && rec.baseSet.size > 0
       ? (rec.baseSet.size === 1
         ? [rec.baseSet.values().next().value]
-        : native ? native.sortedWords(rec.baseSet) : Array.from(rec.baseSet).sort(compareStringsCodepoint))
+        : native ? ordered.bases[baseGroup++] : Array.from(rec.baseSet).sort(compareStringsCodepoint))
       : EMPTY_STRINGS;
     if (rec._lazyCxxClsList || rec._lazyExtraCxx) {
       classes[i] = new LazyUnifiedClassRecord(rec, baseClassNames, backingRttiByFn);
@@ -1777,7 +1779,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
         // Strictly ascending and deduplicated during registration; no Map/sort needed.
         methods = rec._methodsArr;
       } else if (rec.methodsByAddr !== null && rec.methodsByAddr.size > 0) {
-        methods = native ? native.sortedMethods(rec.methodsByAddr) : Array.from(rec.methodsByAddr.values()).sort((a, b) => compareBigInt(a.fnVa, b.fnVa));
+        methods = native ? ordered.methods[methodGroup++].map(va => rec.methodsByAddr.get(va)) : Array.from(rec.methodsByAddr.values()).sort((a, b) => compareBigInt(a.fnVa, b.fnVa));
       } else {
         methods = [];
       }

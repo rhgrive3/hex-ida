@@ -407,6 +407,33 @@ bool compactLinks(U* p,U words,U n,U tables) {
 
 // Match sorted starts with sorted names, preserving the first matching
 // source row across duplicate addresses, including at a window boundary.
+// REG-XREF-COLUMNS (tests/wasm-auto-links.test.mjs). Standard symbol
+// tables have strict function starts, but names may repeat an address.
+// Join the first name and close open ranges in a single forward pass.
+bool functionColumns(U* p,U words,U n,U m) {
+  if (!n || words!=2ull+5ull*n+2ull*m) return false;
+  auto* values=reinterpret_cast<V*>(p);
+  const V hi=values[0];
+  const auto* starts=values+1;
+  auto* ends=values+1+n;
+  const auto* names=ends+n;
+  auto* ids=p+2+4*n+2*m;
+  for (U j=1;j<m;++j) if (names[j]<names[j-1]) return false;
+  U j=0;
+  for (U i=0;i<n;++i) {
+    const V at=starts[i];
+    if (i && starts[i-1]>=at) return false;
+    while (j<m && names[j]<at) ++j;
+    ids[i]=j<m && names[j]==at ? j+1 : 0;
+    if (ends[i]>at) continue;
+    if (i+1<n) ends[i]=starts[i+1];
+    else if (hi>at) ends[i]=hi;
+    else if (at<=UINT64_MAX-4) ends[i]=at+4;
+    else return false;
+  }
+  return true;
+}
+
 bool symbolNames(U* p,U words,U n,U m) {
   if (words!=2ull+3ull*n+2ull*m || !n || !m) return false;
   const auto* starts=reinterpret_cast<V*>(p+2);
@@ -450,6 +477,7 @@ HexStatus hex_auto_xref(uint32_t* p,uint32_t bytes,uint32_t cmd,uint32_t n,uint3
     case 14: if (words>=6) ok=merge_hits(p,words,n,flags,p[1],true); break;
     case 15: ok=indexedLinks(p,words,n,flags); break;
     case 16: ok=tableKeys(p,words,n); break;
+    case 19: ok=functionColumns(p,words,n,flags); break;
     case 17: ok=symbolNames(p,words,n,flags); break;
     case 18: ok=compactLinks(p,words,n,flags); break;
     case 10: {

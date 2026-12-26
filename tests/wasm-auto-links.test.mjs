@@ -349,3 +349,90 @@ test('REG-XREF-SNAPSHOT: reuse an extent column across link pages and refresh it
   vtables.splice(0,vtables.length,{firstFnVa:28n});
   assert.equal(run().byFunction['0x14'].end,32n);
 });
+
+test('REG-CSR-INCOMING dense edge lists retain duplicate votes, hub exclusion and owner order', async () => {
+  const {autoTree}=await import('../js/analysis/auto-tree-wasm.js');
+  const {buildVirtualFolderTree}=await import('../js/analysis/virtual-tree.js');
+  const {buildSemanticNames}=await import('../js/analysis/semantic-namer.js');
+  const n=65537, nodes=BigUint64Array.from({length:n},(_,i)=>0xe000000000000000n+BigInt(i)*16n);
+  const edgeSrc=new Uint32Array(n+64), edgeDst=new Uint32Array(n+64);
+  const byFunction=new Map([[nodes[0],{primaryOwner:'Game::Player'}]]);
+  const input={callgraph:{nodes,edgeSrc,edgeDst},functions:nodes,cxxRtti:{byFunction},maxFunctions:3,
+    autoWasm:true,autoTree};
+  edgeDst.fill(50000);
+  for (let i=0;i<17;++i) {
+    edgeSrc[i]=i;
+    edgeDst[i]=60000;
+  }
+  edgeSrc[17]=0xffffffff;
+  edgeDst[18]=0xffffffff;
+  edgeDst[19]=65536;
+  edgeSrc[20]=65536;
+  edgeDst[20]=30000;
+  edgeSrc[21]=30000;
+  edgeDst[21]=30001;
+  const before=getWasmCallCount('auto_tree.47');
+  const tree=buildVirtualFolderTree(input);
+  assert.equal(getWasmCallCount('auto_tree.47'),before+2);
+  assert.equal(tree.functionToFolderId.get(nodes[50000]),'Game/Player/helpers');
+  assert.equal(tree.functionToFolderId.get(nodes[60000]),'Unclassified');
+  assert.equal(tree.functionToFolderId.get(nodes[30000]),'Game/Player/helpers');
+  assert.equal(tree.functionToFolderId.get(nodes[30001]),'Unclassified');
+  const owners=getWasmCallCount('auto_tree.48');
+  const result=buildSemanticNames(input);
+  assert.equal(getWasmCallCount('auto_tree.48'),owners+1);
+  const expected=buildSemanticNames({...input,autoWasm:false});
+  assert.deepEqual([...result.byFunction],[...expected.byFunction]);
+  const ex=getHexEngineExports(), ptr=ex.hex_engine_scratch_alloc(64);
+  try {
+    assert.notEqual(ex.hex_auto_tree(ptr,64,47,1,0xffffffff,0),0);
+    assert.notEqual(ex.hex_auto_tree(ptr,64,48,1,1,0),0);
+    const data=new Uint32Array(ex.memory.buffer,ptr,6);
+    data.set([1,1,0,0,0,0]);
+    assert.notEqual(ex.hex_auto_tree(ptr,24,48,1,1,0),0);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-XREF-COLUMNS joins first names and exact or inferred ends without duplicating the range table',async()=>{
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {autoXref}=await import('../js/analysis/auto-xref-wasm.js');
+  const base=0xd123456700000000n;
+  const funcs=BigUint64Array.of(base,base+8n,base+16n);
+  const sym=new SymbolIndex({funcs,funcEnds:BigUint64Array.of(base+4n,0n,0n),
+    addrs:BigUint64Array.of(base,base,base+16n),names:['first','second','last']});
+  const before=getWasmCallCount('auto_xref.columns');
+  const actual=autoXref.normalize(sym,base+24n);
+  assert.equal(getWasmCallCount('auto_xref.columns'),before+1);
+  assert.deepEqual(actual,[
+    {start:base,end:base+4n,name:'first'},
+    {start:base+8n,end:base+16n,name:null},
+    {start:base+16n,end:base+24n,name:'last'},
+  ]);
+  sym.renames.set(String(base),'renamed');
+  assert.equal(autoXref.normalize(sym,null)[0].name,'renamed');
+  sym._functionEnd=()=>base+32n;
+  assert.equal(autoXref.normalize(sym,null)[1].end,base+32n);
+  assert.equal(getWasmCallCount('auto_xref.columns'),before+2);
+});
+
+test('REG-MAP-CALL-UPLOAD automatic merge uploads the complete node index once across caller pages', () => {
+  const count=16386;
+  const funcs=BigUint64Array.from({length:count},(_,i)=>0x100000000n+BigInt(4*i));
+  const symbols={funcs,functionCount:count};
+  const program={symbols,_regionBounds:[],callFrom:BigUint64Array.of(funcs[0],funcs[16384]),
+    calleesOf(){assert.fail("unexpected fallback")},callTo:BigUint64Array.of(funcs[16385],funcs[0]),functionRange:a=>({end:a+4n})};
+  const proto=Object.getPrototypeOf(BigUint64Array.prototype);
+  const set=proto.set;
+  let uploads=0;
+  try {
+    proto.set=function(values,...args) {
+      if (this instanceof BigUint64Array && this.length>count && values.length===count &&
+          values[0]===funcs[0] && values[count-1]===funcs[count-1]) ++uploads;
+      return set.call(this,values,...args);
+    };
+    const graph=extractCallGraphFromProgram(program,symbols,{autoWasm:true});
+    assert.deepEqual([...graph.edgeSrc],[0,16384]);
+    assert.deepEqual([...graph.edgeDst],[16385,0]);
+  } finally { proto.set=set; }
+  assert.equal(uploads,1);
+});

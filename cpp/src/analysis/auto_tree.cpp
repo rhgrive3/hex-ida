@@ -238,8 +238,12 @@ void tokenize(Text s,Writer& out,bool subject_mode) {
   }
 }
 bool transform(U* p, U words, U n, U mode, U limit) {
-  if (n>words/2) return false;
+  const bool compact=mode>>31;
+  mode&=0x7fffffff;
+  if (n>words/2 || (compact && !n)) return false;
   auto* base=reinterpret_cast<C*>(p+2*n);
+  C* packed=base;
+  U used=0;
   U left=(words-2*n)*2;
   Text dictionary{};
   for (U i=0;i<n;++i) {
@@ -292,9 +296,21 @@ bool transform(U* p, U words, U n, U mode, U limit) {
     } else if (mode==18) {
       out.p[out.used++]=listed(s,lit(u"objc"))?'2':listed(s,lit(u"swift"))?'3':'1';
     } else return false;
+    if (compact) {
+      // REG-TREE-TEXT-SPANS (tests/wasm-auto-tree.test.mjs): retain
+      // dictionary bytes until all records have used them. Only completed
+      // slots are reclaimed. Same length alone is insufficient (a_b -> a b).
+      if (!i) packed+=len;
+      else {
+        const bool same=eq(s,{out.p,out.used});
+        p[2*i]=same?none:used;
+        if (!same) for (U j=0;j<out.used;++j) packed[used++]=out.p[j];
+      }
+    }
     p[2*i+1]=out.used;
     left-=3*len+4; base+=3*len+4;
   }
+  if (compact) p[1]=used;
   return true;
 }
 
@@ -388,6 +404,99 @@ bool vote(U* p, U words, U n, U edges,U scoped) {
 // One frozen folder table per hop. A window contains 17 words per target
 // and streams the same two CSR columns over it, using only bounded scratch.
 // Folder 0 is unassigned, none is out of scope. No source state is mutated.
+// REG-CSR-INCOMING (tests/wasm-auto-links.test.mjs). A call graph can
+// exceed four destination windows. Chain the incoming edges once, in
+// reverse, so each target sees its original stream, including duplicates.
+// Links are built here from bounded indices, never supplied by the host.
+bool incoming_votes(U* p,U words,U nodes,U edges) {
+  if (!nodes || nodes>262144 || 2ull*nodes+2ull*edges!=words) return false;
+  const U* labels=p;
+  U* heads=p+nodes;
+  const U* src=heads+nodes;
+  U* next=heads+nodes+edges;
+  for (U v=0;v<nodes;++v) heads[v]=none;
+  for (U k=edges;k;--k) {
+    const U i=k-1, v=next[i], u=src[i];
+    if (v>=nodes || u>=nodes || u==v || labels[v]) continue;
+    next[i]=heads[v];
+    heads[v]=i;
+  }
+  for (U v=0;v<nodes;++v) {
+    U from[16], folder[16], used=0,total=0;
+    for (U i=heads[v];i!=none;i=next[i]) {
+      const U u=src[i];
+      U j=0;
+      while (j<used && from[j]!=u) ++j;
+      if (j!=used) continue;
+      // The seventeenth distinct caller excludes the hub, even if
+      // it is unnamed. Duplicate sites must not consume the cap.
+      if (used==16) { total=0; break; }
+      from[used++]=u;
+      if (labels[u] && labels[u]!=none) folder[total++]=labels[u];
+    }
+    heads[v]=majority(folder,total);
+  }
+  return true;
+}
+
+bool incoming_owners(U* p,U words,U nodes,U edges) {
+  if (!nodes || nodes>262144 || 3ull*nodes+3ull*edges!=words) return false;
+  const U* alias=p;
+  const U* labels=alias+nodes;
+  U* heads=p+2*nodes;
+  U* order=heads+nodes;
+  U* src=order+edges;
+  U* next=src+edges;
+  for (U v=0;v<nodes;++v) heads[v]=none;
+  for (U k=edges;k;--k) {
+    const U i=k-1;
+    order[i]=0;
+    if (src[i]>=nodes || next[i]>=nodes) continue;
+    const U from=alias[src[i]], to=alias[next[i]];
+    if (from>=nodes || to>=nodes) return false;
+    if (from==to) continue;
+    src[i]=labels[from];
+    next[i]=heads[to];
+    heads[to]=i;
+  }
+  for (U v=0;v<nodes;++v) {
+    U seen[8],used=0,visits=0,first=none,tail=none;
+    // REG-CSR-INCOMING: the first 32 non-self edges consume the
+    // budget, including unnamed and repeated owners. Only the first
+    // named edge orders a group. Keep at most eight distinct labels.
+    for (U i=heads[v];i!=none && visits<32 && used<8;i=next[i],++visits) {
+      if (!src[i]) continue;
+      U j=0;
+      while (j<used && seen[j]!=src[i]) ++j;
+      if (j<used) continue;
+      if (used) next[tail]=i;
+      else first=i;
+      tail=i;
+      seen[used++]=src[i];
+    }
+    if (used) order[first]=(v<<4)|used;
+  }
+  // Compact in first-accepted order before reusing the order column.
+  // At most nodes pairs, then at most nodes headers and edges labels.
+  U pairs=0;
+  for (U i=0;i<edges;++i) if (order[i]) {
+    p[pairs++]=order[i];
+    p[pairs++]=i;
+  }
+  U at=2*nodes;
+  for (U i=0;i<pairs;i+=2) {
+    const U key=p[i], count=key&15;
+    p[at++]=key;
+    U e=p[i+1];
+    for (U j=0;j<count;++j) {
+      p[at++]=src[e];
+      e=next[e];
+    }
+  }
+  p[0]=at;
+  return true;
+}
+
 bool csr_vote(U* p,U words,U nodes,U edges,U flags) {
   if (words<2 || nodes>262144 || nodes>words-2 || flags>3) return false;
   const U first=p[0],count=p[1];
@@ -490,6 +599,47 @@ bool common(U* p,U words,U n) {
   }
   p[0]=keep;
   return true;
+}
+
+// REG-TREE-SHARED-PATHS (tests/wasm-auto-tree.test.mjs). Split a whole
+// batch of owner lists and retain only the shared namespace, never the
+// final class segment. A NUL is the segment separator in split_name's
+// wire format. Include it in a match to distinguish Foo from Foobar.
+// Layout: group counts, per-name lengths, UTF-16 names, split scratch.
+bool shared_paths(U* p,U words,U groups,U n,U depth) {
+  if (!groups || groups>n || n>words || groups>words-n) return false;
+  const auto* lengths=p+groups;
+  const U cap=(words-groups-n)*2;
+  U units=0;
+  for (U i=0;i<n;++i) {
+    if (lengths[i]>cap/2-units) return false;
+    units+=lengths[i];
+  }
+  auto* raw=reinterpret_cast<C*>(p+groups+n);
+  C* dest=raw;
+  U index=0;
+  for (U i=0;i<groups;++i) {
+    const U count=p[i];
+    if (!count || count>n-index) return false;
+    U keep=0;
+    for (U k=0;k<count;++k) {
+      const U len=lengths[index++];
+      Writer out{raw+units};
+      split_name({raw,len},out,false,depth);
+      raw+=len;
+      units-=len;
+      U limit=k && keep<out.used?keep:out.used;
+      keep=0;
+      for (U j=0;j<limit;++j) {
+        if (k && dest[j]!=out.p[j]) break;
+        if (!out.p[j]) keep=j+1;
+      }
+      if (!k) for (U j=0;j<keep;++j) dest[j]=out.p[j];
+    }
+    p[i]=keep;
+    dest+=keep;
+  }
+  return index==n;
 }
 
 bool counts(U* p, U words, U n) {
@@ -1011,8 +1161,16 @@ bool folder_queue(U* p,U words,U n) {
 // half-full, leaving unmatched rows for the next table. Occupancy is the
 // nonzero payload, so both 0 and UINT64_MAX are valid keys.
 bool address_stream(U* p,U words,U n,U slots,U lookup) {
+  // REG-TREE-DENSE-JOIN (tests/wasm-auto-tree.test.mjs): keep a full
+  // 194912-node join in one page, including aliases after row 131072.
+  // Only columnar packets may opt in. The odd probe step permutes a
+  // power-of-two table. Reserve at least 1/8 of the slots for misses.
+  const bool dense=lookup&16;
+  lookup&=~16u;
+  const U capacity=dense?slots-slots/8:slots/2;
   if (words<4 || n>(words-4)/4 || slots<2 || (slots&(slots-1)) ||
-      slots>(words-4-4*n)/3 || p[0]>slots/2 || p[1]>p[2]) return false;
+      slots>(words-4-4*n)/3 || p[0]>capacity || p[1]>p[2] ||
+      (dense && (slots<16 || !(lookup&2)))) return false;
   // REG-TREE-ORDINAL: a wrapped proposal would equal the empty sentinel.
   // Flags 6/14 derive one-based payloads from the packet's starting index.
   // Flag 14 also returns just the new indices, in original input order.
@@ -1042,7 +1200,7 @@ bool address_stream(U* p,U words,U n,U slots,U lookup) {
         if (entry[0]!=r[0] || entry[1]!=r[1]) continue;
         canonical=entry[2]; proposal=0;
       } else if (!lookup && p[1]<p[2]) {
-        if (p[0]==slots/2) { if (!compact) p[3]=1; break; }
+        if (p[0]==capacity) { if (!compact) p[3]=1; break; }
         if (!proposal) return false;
         entry[0]=r[0]; entry[1]=r[1]; entry[2]=canonical=proposal;
         if (compact) p[4+2*n+p[3]++]=i;
@@ -1355,7 +1513,7 @@ struct Method {
 };
 static_assert(sizeof(Method)==40);
 struct Binding { U language, named, slot, shared; };
-bool unify(U* p,U words,U n,U count) {
+bool unify(U* p,U words,U n,U count,bool compact=false) {
   if (n>words/10 || count>(words-10*n)/4) return false;
   auto* methods=reinterpret_cast<Method*>(p);
   auto* state=reinterpret_cast<Binding*>(methods+n);
@@ -1380,6 +1538,8 @@ bool unify(U* p,U words,U n,U count) {
       prev.shared=(r.mask&8)!=0;
     }
   }
+  // Consume all overlapping rows before returning just the decisions.
+  if (compact) for (U i=0;i<n;++i) p[i]=methods[i].mask;
   return true;
 }
 
@@ -1387,7 +1547,7 @@ struct Backing {
   double slot;
   U owner, shared, owners, vtable, known, flags;
 };
-bool backing(U* p,U words,U n) {
+bool backing(U* p,U words,U n,bool compact=false) {
   if (words<2 || n>(words-2)/8) return false;
   auto* rows=reinterpret_cast<Backing*>(p+2);
   for (U i=0;i<n;++i) {
@@ -1400,6 +1560,7 @@ bool backing(U* p,U words,U n) {
     if (valid) r.flags|=8;
     if (!r.owner || r.shared || r.owners>1) r.flags|=16;
   }
+  if (compact) for (U i=0;i<n;++i) p[1+i]=rows[i].flags;
   return true;
 }
 
@@ -1499,7 +1660,10 @@ extern "C" HEX_WASM_EXPORT("hex_auto_tree")
 int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32_t m,uint32_t flags) {
   using namespace hex::preset;
   const auto addr=reinterpret_cast<uintptr_t>(ptr);
-  if (!ptr || (addr&7) || !bytes || (bytes&3) || bytes>4*1024*1024) return -1;
+  // REG-CSR-INCOMING: only the two exact-width graph layouts may use
+  // the full 8 MiB lease. Legacy variable-width commands retain 4 MiB.
+  const U cap=(op==47 || op==48) ? 8388608u : 4194304u;
+  if (!ptr || (addr&7) || !bytes || (bytes&3) || bytes>cap) return -1;
 #if defined(HEX_UNIFIED_WASM)
   auto* a=hex::runtime::shared_scratch_arena();
   const auto base=reinterpret_cast<uintptr_t>(a->base());
@@ -1522,13 +1686,15 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 10: ok=unique_labels(ptr,words,n,m,flags); break;
     case 11: ok=caller_owners(ptr,words,n,m); break;
     case 12: ok=rmw(ptr,words,n,m); break;
-    case 13: ok=unify(ptr,words,n,m); break;
-    case 14: ok=backing(ptr,words,n); break;
+    case 13: ok=flags<=1 && unify(ptr,words,n,m,flags); break;
+    case 14: ok=flags<=1 && backing(ptr,words,n,flags); break;
     case 15: ok=summary(ptr,words,n); break;
     case 16: ok=allow(ptr,words,n); break;
     case 17: ok=hits(ptr,words,n,m,flags); break;
     case 18: ok=preference(ptr,words,n,m,flags); break;
     case 19: ok=merge_names(ptr,words,n,m,flags); break;
+    case 47: ok=!flags && incoming_votes(ptr,words,n,m); break;
+    case 48: ok=!flags && incoming_owners(ptr,words,n,m); break;
     case 20: ok=csr_vote(ptr,words,n,m,flags); break;
     case 21: ok=csr_owners(ptr,words,n,m,flags); break;
     case 22: ok=evidence(ptr,words,n,m,flags); break;
@@ -1552,6 +1718,7 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 40: ok=scoped_labels(ptr,words,n); break;
     case 41: ok=semantic_cards(ptr,words,n,m,flags); break;
     case 42: ok=!flags && metadata_packet(ptr,words,n,m); break;
+    case 43: ok=shared_paths(ptr,words,n,m,flags); break;
   }
   return ok ? 0 : -1;
 }

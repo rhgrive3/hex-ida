@@ -560,7 +560,8 @@ function checkCallOrder(from, length) {
 // includes destinations outside the function index.
 function mergeTypedCalls(nodes, ends, callFrom, callTo, callKind, callLen, batch = runAutoBatch) {
   const blocks = [];
-  let total = 0;
+  const pages = [];
+  let total = 0, leaseBytes = 0;
   const automatic = batch === requireAutoBatch;
   const effective = automatic ? ends.values : new BigUint64Array(nodes.length);
   if (!automatic) for (let i = 0; i < nodes.length; i++) {
@@ -598,9 +599,19 @@ function mergeTypedCalls(nodes, ends, callFrom, callTo, callKind, callLen, batch
       const from = callFrom.subarray(start, start + calls), to = callTo.subarray(start, start + calls);
       const kind = kinds ? callKind.subarray(start, start + calls) : null;
       const local = effective.subarray(first, first + n);
-      const block = batch('auto_merge_calls', 'hex_auto_merge_calls', bytes, (merge, buffer, ptr) => {
+      pages.push({first,n,calls,capacity,kinds,top,bytes,from,to,kind,local});
+      leaseBytes = Math.max(leaseBytes, bytes);
+    }
+    first += n;
+  }
+  // REG-MAP-CALL-UPLOAD (wasm-auto-links.test.mjs). Plan before leasing
+  // scratch: the planner uses the same arena. Merge only overwrites the
+  // output columns, so the sorted node prefix is valid for every page.
+  if (pages.length) {
+    const ok = batch('auto_merge_calls', 'hex_auto_merge_calls', leaseBytes, (merge, buffer, ptr) => {
+      new BigUint64Array(buffer, ptr, leaseBytes >>> 3).set(nodes);
+      for (const {first,n,calls,capacity,kinds,top,bytes,from,to,kind,local} of pages) {
         const input = new BigUint64Array(buffer, ptr, nodes.length + n + calls * 2);
-        input.set(nodes);
         input.set(local, nodes.length);
         input.set(from, nodes.length + n);
         input.set(to, nodes.length + n + calls);
@@ -614,13 +625,13 @@ function mergeTypedCalls(nodes, ends, callFrom, callTo, callKind, callLen, batch
         for (let j = 0; j < used; j++) {
           if (src[j] < first || src[j] >= first + n || dst[j] >= nodes.length) return null;
         }
-        return { src:src.slice(), dst:dst.slice() };
-      });
-      if (!block) return null;
-      blocks.push(block);
-      total += block.src.length;
-    }
-    first += n;
+        blocks.push({src:src.slice(), dst:dst.slice()});
+        total += used;
+      }
+      return true;
+    });
+    if (!ok) return null;
+    for (let i = 1; i < pages.length; ++i) recordWasmCall('auto_merge_calls');
   }
   const edgeSrc = new Uint32Array(total), edgeDst = new Uint32Array(total);
   let offset = 0;

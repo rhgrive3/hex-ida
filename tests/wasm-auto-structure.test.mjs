@@ -402,3 +402,123 @@ test('REG-OWNER-SMALL: standard queries share a resident lease even for a short 
   program.functionStartOf=()=>4n;
   assert.equal(index.ownersFor(program,sites),null);
 });
+
+test('REG-STRUCTURE-GROUPS: sort independent columns in one lease and compact only within each group',async()=>{
+  const {sortedAddressGroups,sortedWordGroups,sortedWords,sortObjects}=await import('../js/analysis/auto-structure-wasm.js');
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  const words=[[],['A','','A','a','🐞','日本語','\udfff'],['A','A'],['',''],['z','z','A']];
+  const vas=[[],[origin,1n,origin,0xffffffffffffffffn],[0n],[],[2n,0n]];
+  const start=getWasmCallCount('auto_structure.43'), text=getWasmCallCount('auto_structure.44');
+  assert.deepEqual(sortedAddressGroups(vas.map(group=>group.values())),vas.map(group=>group.slice().sort((a,b)=>Number(a-b))));
+  assert.deepEqual(sortedWordGroups(words.map(group=>group.values())),words.map(group=>group.slice().sort()));
+  assert.deepEqual(sortedWordGroups(words,true),words.map(group=>[...new Set(group.filter(Boolean))].sort()));
+  assert.equal(getWasmCallCount('auto_structure.43')-start,1);
+  assert.equal(getWasmCallCount('auto_structure.44')-text,2);
+  const names=Array.from({length:65539},(_,i)=>['','z','a','A'][i%4]);
+  assert.deepEqual(sortedWords(names,true),['A','a','z']);
+  const items=Array.from({length:65539},(_,i)=>({va:origin+BigInt(i%3),i}));
+  assert.deepEqual(sortObjects(items),items.slice().sort((a,b)=>Number(a.va-b.va)));
+  const saved=globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE='js';
+    assert.throws(()=>sortedWordGroups(words),{code:'AUTO_WASM_REQUIRED'});
+    assert.throws(()=>sortedAddressGroups(vas),{code:'AUTO_WASM_REQUIRED'});
+  } finally {
+    if (saved==null) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE=saved;
+  }
+});
+
+test('REG-CLUSTER-COLUMNS: exact odd targets, masked aliases, containment, budget and custom starts',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  const funcs=BigUint64Array.from({length:4096},(_,i)=>origin+16n*BigInt(i));
+  funcs[17]=funcs[16]+1n;
+  const ends=BigUint64Array.from(funcs,x=>x+4n);
+  ends[0]=funcs[3];
+  const symbols=new SymbolIndex({funcs,funcEnds:ends});
+  const refTo=new BigUint64Array(8195).fill(origin-1n), refFrom=new BigUint64Array(refTo.length).fill(origin+24n);
+  refTo[0]=funcs[17];
+  refTo[8191]=funcs[18]+1n;
+  refTo[8192]=funcs[19]+3n;
+  refTo[8193]=funcs[20];
+  refFrom[8193]=origin-1n;
+  refTo[8194]=funcs[21];
+  const source=new ProgramIndex({refFrom,refTo,refKind:new Uint8Array(refTo.length)},symbols);
+  source.callCountOf=()=>500;
+  const cxxRtti={byFunction:new Map([[origin,{primaryOwner:'One'}]])};
+  const {program}=autoIndices(source,symbols);
+  const run=(native,left=Infinity)=>discoverCocitationHubClusters({
+    cxxRtti,program:native ? program : source,...native ? automatic : {},budget:{trySpend:()=>--left>=0},
+  });
+  const before=getWasmCallCount('auto_structure.45');
+  const all=run(true);
+  assert.equal(getWasmCallCount('auto_structure.45')-before,2);
+  assert.deepEqual(all,run(false));
+  assert.deepEqual(all.excludedHighFanIn.map(row=>row.addr),[funcs[17],funcs[18],funcs[21]]);
+  for (const left of [0,1,8191,8192,8194]) assert.deepEqual(run(true,left),run(false,left));
+  ends[0]=origin+4n;
+  symbols.funcEnds=ends.slice();
+  assert.deepEqual(run(true),run(false));
+  const last=getWasmCallCount('auto_structure.45');
+  let reads=0;
+  symbols.isFunctionStart=()=>{ ++reads; return false; };
+  assert.deepEqual(run(true).excludedHighFanIn,[]);
+  assert.ok(reads>=refTo.length);
+  assert.equal(getWasmCallCount('auto_structure.45'),last);
+});
+
+test('REG-SITE-RESIDENT and REG-REGION-COLUMN: alternating tables preserve gaps, first region and snapshots',async()=>{
+  const {autoIndices,siteResolver}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  const funcs=BigUint64Array.from({length:4096},(_,i)=>origin+16n*BigInt(i));
+  const sym=new SymbolIndex({funcs});
+  const regions=[{vmAddr:origin,size:32n},{vmAddr:origin,size:64n}];
+  const {program,symbols}=autoIndices(new ProgramIndex({regions},sym),sym);
+  const index=program[Symbol.for('hex.autoIndex')];
+  const before=getWasmCallCount('auto_structure.46');
+  const page=index.rangePage(program,funcs,0,funcs.length);
+  assert.equal(getWasmCallCount('auto_structure.46')-before,1);
+  assert.equal(page(0).region,program.regions[0]);
+  assert.equal(page(2).region,program.regions[1]);
+  assert.equal(page(4).region,null);
+  const ranges=Array.from(funcs,start=>({start,end:start+8n}));
+  const resolve=siteResolver(ranges,origin);
+  const input=Array(8192).fill({off:8n});
+  input[0]={off:16n,hit:'one'};
+  input[1]={off:0x8000000000000000n,hit:'overflow'};
+  input[8191]={off:65527n,hit:'last'};
+  const hits=[], visit=(va,id,ok,i)=>hits.push([va,id,ok,i]);
+  const start=getWasmCallCount('auto_structure.47');
+  resolve(input,visit);
+  assert.deepEqual(hits,[[funcs[1],'one',true,1],[funcs.at(-1),'last',true,4095]]);
+  ranges[1].end=funcs[1]+1n;
+  assert.equal(symbols.functionStartAt(origin+2n),origin);
+  resolve([{off:17n,hit:'snapshot'}],visit);
+  assert.equal(getWasmCallCount('auto_structure.47')-start,2);
+  assert.deepEqual(hits.at(-1),[funcs[1],'snapshot',true,1]);
+  assert.equal(symbols.functionStartAt(origin+2n),origin);
+  siteResolver(ranges,origin)(input.map(()=>({off:17n})),visit);
+  assert.equal(hits.length,3);
+});
+
+test('REG-STRUCTURE-GROUPS: malformed boundaries, lengths and truncated query columns fail closed',()=>{
+  const ex=getHexEngineExports(), ptr=ex.hex_engine_scratch_alloc(128);
+  try {
+    const data=new Uint32Array(ex.memory.buffer,ptr,32);
+    for (const [op,words,n,m,flags,head] of [
+      [43,6,1,2,0,[2,1]], [44,9,1,2,0,[2,1]], [44,8,1,1,0,[1,1]],
+      [43,6,1,1,1,[1]], [44,8,1,1,2,[1]], [45,15,1,1,0,[]],
+      [46,7,1,1,0,[]], [47,7,1,1,0,[]],
+    ]) {
+      data.fill(0);
+      data.set(head);
+      assert.equal(ex.hex_auto_structure(ptr,4*words,op,n,m,flags),-1);
+      assert.equal(ex.hex_auto_structure(ptr,4*words,op,0xffffffff,m,flags),-1);
+    }
+  } finally { ex.hex_engine_scratch_reset(); }
+});

@@ -421,3 +421,29 @@ test('REG-INPUT-BULK: contiguous automatic file reads use bounded pages and pres
   assert.equal(lengths.length,13);
   reader.clear();
 });
+
+test('REG-MAP-STREAM interleaved method requests keep sparse votes and bounded call totals across pages',async()=>{
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const funcs=BigUint64Array.of(64n,80n,96n);
+  const symbols=new SymbolIndex({funcs,funcEnds:BigUint64Array.of(80n,96n,0n)});
+  const program=new ProgramIndex({callFrom:BigUint64Array.of(64n,68n,72n),callTo:BigUint64Array.of(80n,80n,96n),
+    refFrom:BigUint64Array.of(80n),refTo:BigUint64Array.of(512n)},symbols,{vmAddr:64n,size:48n});
+  const classes=new Map(Array.from({length:257},(_,i)=>{
+    const name='BattleUnit'+i;
+    return [name,{name,methods:i%2 ? [] : [{addr:80n,sel:'units'}],
+      classMethods:[{addr:96n,sel:'shared'}],ivars:[]}];
+  }));
+  const opts={fields:{classes,classCount:classes.size},strings:[{addr:512n,text:'VerifyPayment'}]};
+  const expected=buildAppMap({...opts,program,symbols});
+  const before=getWasmCallCount('auto.summary.22');
+  const actual=autoMap({...opts,...autoIndices(program,symbols)});
+  assert.deepEqual(actual,expected);
+  assert.ok(getWasmCallCount('auto.summary.22')>before);
+  assert.throws(()=>summaryBatch(22,new Uint32Array(300),1,1,1),{code:'AUTO_WASM_REQUIRED'});
+  const continuation=new Uint32Array(300+72+6+9);
+  continuation.set([1,0,15,0,1,0],372);
+  continuation[continuation.length-1]=1;
+  assert.throws(()=>summaryBatch(22,continuation,1,1,1),{code:'AUTO_WASM_REQUIRED'});
+});

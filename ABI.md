@@ -106,3 +106,29 @@ The automatic worker receives a private instruction window with one u32 word
 and two display strings per row. The sender retains the disassembly chunks.
 Only dedicated buffers may be transferred. Manual analysis keeps its original
 chunk and explicit JS interfaces.
+
+### Automatic map batches
+
+These internal commands use the existing exports and synchronous little-endian
+scratch ABI. The sender owns the source columns. All returned views are copied
+or consumed before a lease ends. An unavailable or rejected automatic command
+fails the report with `AUTO_WASM_REQUIRED`.
+
+- Summary 22 takes up to 256 classes. Modes 0 and 1 start and resume a page.
+  The three-word header gives the active count, completed count and exclusive
+  state end. Only active descriptors and occupied votes travel to the next
+  page. Mode 2 totals groups of 20 counts.
+- Xref 19 joins sorted function starts to symbol IDs and exclusive ends.
+  Merge-call pages may reuse the read-only sorted starts within a single lease.
+  Tiny passes 3 and 4 exchange copy spans and compact classification results.
+- Structure 43–47 handle grouped addresses and words, reference clusters,
+  region codes and site ordinals. A private instance may retain one immutable
+  range table between requests. Switching table or engine invalidates it.
+- Tree 47 and 48 consume complete dense edge columns within 8 MiB. They use
+  `2*(nodes+edges)` and `3*(nodes+edges)` u32 words respectively. Caller order,
+  distinct caller limits and the first accepted owner determine the output.
+  Larger graphs use the bounded native windows. Other tree commands retain
+  their 4 MiB limit.
+- RTTI supports packed owners and batches of descriptor, slot and name
+  requests. Tagged success uses bit 30 with a bounded count or selection
+  mask. A negative status is always an error. Addresses retain all 64 bits.
