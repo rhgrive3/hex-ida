@@ -813,6 +813,7 @@ export class App {
 
   dispose() {
     this._lifecycleController?.abort('app-disposed');
+    this._fileErrorController?.abort();
     this._openSequence = (this._openSequence || 0) + 1;
     this.store?.set?.({ fileLoading: false });
     this.dom?.app?.classList?.remove?.('is-file-loading');
@@ -3996,8 +3997,13 @@ export class App {
     if (!file || this._lifecycleController?.signal?.aborted) return;
     void this.flushDeltaSave();
     void this.persistAnalysisSession();
+    // REG-OPEN-FEEDBACK: only dismiss errors tied to the previous file
+    // attempt. An unrelated confirmation can still be awaiting a decision.
+    this._fileErrorController?.abort();
+    this._fileErrorController = new AbortController();
+    const { signal } = this._fileErrorController;
     const fileSize = Number(file.size);
-    if (!Number.isFinite(fileSize) || fileSize <= 0) { alertDialog(t('err.emptyTitle'), t('err.emptyText')); return; }
+    if (!Number.isFinite(fileSize) || fileSize <= 0) { alertDialog(t('err.emptyTitle'), t('err.emptyText'), { signal }); return; }
     const sampleOpen = !!(opts && opts.sample);
     const restoredOpen = !!(opts && opts.restored);
     this.workspace?.autosave({ immediate: true });
@@ -4016,7 +4022,7 @@ export class App {
       try { info = await this.backend.open(file); }
       catch (err) {
         if (openSeq !== this._openSequence || this._lifecycleController?.signal?.aborted || (err && (err.stale || err.code === 'BACKEND_DISPOSED'))) return;
-        alertDialog(t('err.openTitle'), friendly(err.message));
+        alertDialog(t('err.openTitle'), friendly(err.message), { signal });
         return;
       }
       if (openSeq !== this._openSequence || this._lifecycleController?.signal?.aborted) return;
@@ -4113,7 +4119,7 @@ export class App {
     }).catch(() => false);
     if (info.warnings && info.warnings.length) toast(friendlyWarning(info.warnings[0]));
     const slice=this.currentSlice();
-    if (slice && slice.info && slice.info.encrypted) alertDialog(t('err.encryptedTitle'),t('err.encryptedText'));
+    if (slice && slice.info && slice.info.encrypted) alertDialog(t('err.encryptedTitle'),t('err.encryptedText'), { signal });
     if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
       document.dispatchEvent(new CustomEvent('hex:file-opened',{detail:{name:info.name,sample:this.sampleOpen}}));
     }
@@ -4192,18 +4198,23 @@ export class App {
   async openSample() {
     // #2622: the practice binary is optional. A later file open must win
     // even if the first dynamic import is still fetching its module.
+    this._fileErrorController?.abort();
+    this._fileErrorController = new AbortController();
+    let { signal } = this._fileErrorController;
     const sequence = this._openSequence;
-    const stale = () => sequence !== this._openSequence || this._lifecycleController?.signal?.aborted;
+    const stale = () => signal.aborted || sequence !== this._openSequence || this._lifecycleController?.signal?.aborted;
     let opened = false;
     try {
       const { makeSampleFile } = await import('./sample.js');
       if (stale()) return;
       const file = makeSampleFile();
       opened = true;
-      await this.openFile(file, { sample: true });
+      const pending = this.openFile(file, { sample: true });
+      signal = this._fileErrorController.signal;
+      await pending;
     } catch (err) {
-      if (!opened && stale()) return;
-      alertDialog(t('err.openTitle'), friendly(err && err.message));
+      if (signal.aborted || (!opened && stale())) return;
+      alertDialog(t('err.openTitle'), friendly(err && err.message), { signal });
     }
   }
 
