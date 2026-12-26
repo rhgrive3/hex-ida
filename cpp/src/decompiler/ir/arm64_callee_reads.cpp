@@ -574,7 +574,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         break;
       }
       DecInsn d{};
-      if (++insns > kMaxInsnsPerNode || ++c.steps > kMaxTotalSteps || !decode_arm64_word(w, pc, pc, 1u, &d)) return false;
+      if (++insns > kMaxInsnsPerNode || ++c.steps > kMaxTotalSteps || !decode_arm64_for_lifting(w, pc, pc, 1u, &d)) return false;
       if (is_return(d) || is_indirect_jump(d) || d.kind == DEC_TRAP) break;
       const bool jump = d.kind == DEC_B || d.kind == DEC_B_TAIL;
       if (!jump && !is_cond_branch(d.kind)) continue;
@@ -607,7 +607,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
       }
       uint32_t w = 0u;
       DecInsn d{};
-      if (++c.steps > kMaxTotalSteps || !fetch(c, pc, &w) || !decode_arm64_word(w, pc, pc, 1u, &d)) return false;
+      if (++c.steps > kMaxTotalSteps || !fetch(c, pc, &w) || !decode_arm64_for_lifting(w, pc, pc, 1u, &d)) return false;
       if (d.kind == DEC_TRAP) {
         // REG-CALLEE-READS-TRAP: `cbz w0,L; ret; L: str w1,[x20]; brk` needs
         // X20 from its caller. So does `bl g; str w1,[x20]; brk`: an earlier

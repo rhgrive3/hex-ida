@@ -71,6 +71,9 @@ inline bool step(State& s, uint32_t w, uint32_t index, Event& out) {
 
   HexArm64MemAccess mem;
   if (!structure_transfer(w) && hex_arm64_memory_access(w, &mem) && !mem.indexed && mem.has_disp) {
+    // DEC-D2-007: LDR D1,literal (0x5c000081) has a PC-relative
+    // displacement, not a register span (test_auto_scan_edges_native).
+    if (mem.base >= 32) return false;
     if (mem.mode == HEX_ARM64_MEM_MODE_PRE || mem.mode == HEX_ARM64_MEM_MODE_POST) {
       // HEX-AUDIT-R2-B-01 / B9-003: STR [X1],#8 changes X1. Neither
       // X1 nor fields identified by its old value can prove a later RMW

@@ -121,15 +121,7 @@ constexpr bool is_add_sub_extended(uint32_t w) {
   if (((w >> 10) & 7U) > 4U) return false;  // imm3 > 4 is UNALLOCATED
   return true;
 }
-// PR #10194 DEC-R10-002. DecodeBitMasks requires a size bit and at
-// least one lower zero in imms (0x9200fc00 is reserved). test_arm64_decode_native.cpp
-constexpr bool is_logic_imm(uint32_t w) {
-  if (masked(w, 0x1f800000U) != 0x12000000U) return false;
-  const uint32_t n = (w >> 22) & 1U;
-  if (n && !(w >> 31)) return false;
-  const uint32_t bits = (n << 6) | (~(w >> 10) & 63U);
-  return (bits & (bits - 1U)) != 0;
-}
+using hex::arm64::is_logic_imm;
 constexpr bool is_logic_shifted(uint32_t w) {
   if (masked(w, 0x1f000000U) != 0x0a000000U) return false;
   if (((w >> 31) & 1U) == 0U && ((w >> 15) & 1U) != 0U) return false;  // 32-bit imm6 >= 32
@@ -143,13 +135,7 @@ constexpr bool is_move_wide(uint32_t w) {
   const uint32_t hw = (w >> 21) & 3U;
   return is64 || hw < 2U;
 }
-// PR #10194 DEC-R10-001. 0x13200000 shifts outside a W register.
-// Require allocated opc, N == sf and in-range immediates (test_arm64_decode_native.cpp).
-constexpr bool is_bitfield(uint32_t w) {
-  if (masked(w, 0x1f800000U) != 0x13000000U || ((w >> 29) & 3U) == 3U) return false;
-  const uint32_t sf = w >> 31;
-  return sf == ((w >> 22) & 1U) && (sf || !(w & 0x00208000U));
-}
+using hex::arm64::is_bitfield;
 constexpr bool is_dp3(uint32_t w) {
   if (masked(w, 0x7f000000U) != 0x1b000000U) return false;  // op54 (bits 30:29) must be 00
   const bool sf = ((w >> 31) & 1U) != 0U;
@@ -158,9 +144,7 @@ constexpr bool is_dp3(uint32_t w) {
   return true;
 }
 constexpr bool is_dp2(uint32_t w) { return masked(w, 0x7fe00000U) == 0x1ac00000U; }
-// PR #10194 DEC-R11-002. 0x1a800800 and 0x3a400010 set fixed-zero
-// fields and must remain OTHER (test_arm64_decode_native.cpp).
-constexpr bool is_cond_select(uint32_t w) { return masked(w, 0x3fe00800U) == 0x1a800000U; }
+using hex::arm64::is_cond_select;
 constexpr bool is_cond_compare(uint32_t w) { return masked(w, 0x3fe00410U) == 0x3a400000U; }
 
 // PR #10194 DEC-R11-001. 0x1ea00800 has no scalar precision, and
@@ -198,9 +182,12 @@ constexpr bool is_fp_fixed_convert(uint32_t w) {
 constexpr bool is_simd_scalar_int_float_convert(uint32_t w) {
   return masked(w, 0xdf3ffc00U) == 0x5e21d800U;
 }
-constexpr bool is_integer_one_source_bit_op(uint32_t w) {
-  return masked(w, 0x7fe00000U) == 0x5ac00000U;
-}
+// ARM64-R1D1-002: 0x5ac02420 is reserved, not a shift. Share the
+// opcode and opcode2 checks with GP analysis (test_arm64_decode_native).
+using hex::arm64::is_one_source_bit_op;
+using hex::arm64::is_cssc_unary;
+using hex::arm64::is_cssc_reg;
+using hex::arm64::is_cssc_imm;
 
 constexpr bool is_multiply(uint32_t w) {
   if (!is_dp3(w)) return false;
@@ -233,7 +220,7 @@ constexpr bool is_fp_mul_div(uint32_t w) {
 constexpr bool is_fp_add_sub(uint32_t w) {
   if (!is_fp_dp2(w)) return false;
   const uint32_t opcode = (w >> 12) & 0xfU;
-  return opcode == 2U || opcode == 3U || opcode == 4U || opcode == 5U;
+  return opcode >= 2U && opcode <= 7U;  // DEC-D2-005 includes FMAXNM/FMINNM
 }
 
 constexpr bool is_simd(uint32_t w) {
@@ -244,18 +231,24 @@ constexpr bool is_simd(uint32_t w) {
   return false;
 }
 
-constexpr bool is_nop(uint32_t w) {
-  if (w == 0xd503201fU) return true;
-  if (masked(w, 0xffffff3fU) == 0xd503241fU) return true;
-  if (masked(w, 0xfffff01fU) == 0xd503201fU) return true;
-  if (w == 0xd503233fU || w == 0xd503237fU) return true;
-  if (w == 0xd50323bfU || w == 0xd50323ffU) return true;
-  return false;
+// ARM64-R1D3-005: HVC/SMC are exception calls, like SVC. HLT
+// stops execution like BRK (0xd4400020, test_arm64_decode_native).
+constexpr bool is_hlt(uint32_t w) { return masked(w, 0xffe0001fU) == 0xd4400000U; }
+constexpr bool is_exception_call(uint32_t w) {
+  return masked(w, 0xffe0001cU) == 0xd4000000U && (w & 3U);
+}
+
+// ARM64-R1D3-006: decode only the fixed SVE contiguous LD1W/ST1W
+// and SME ZERO/FMOPA (S/D) classes. 0xa540a020 is a predicated
+// load, with a runtime VL, not a fixed-size load (test_arm64_decode_native).
+constexpr bool is_ld1w(uint32_t w) { return masked(w, 0xfff0e000U) == 0xa540a000U; }
+constexpr bool is_st1w(uint32_t w) { return masked(w, 0xfff0e000U) == 0xe540e000U; }
+constexpr bool is_zero_za(uint32_t w) { return masked(w, 0xffffff00U) == 0xc0080000U; }
+constexpr bool is_fmopa(uint32_t w) {
+  return masked(w, 0xffe0001cU) == 0x80800000U || masked(w, 0xffe00018U) == 0x80c00000U;
 }
 
 constexpr bool is_system(uint32_t w) { return masked(w, 0xffc00000U) == 0xd5000000U; }
-
-constexpr bool is_svc(uint32_t w) { return masked(w, 0xffe0001fU) == 0xd4000001U; }
 
 constexpr bool is_adc_sbc(uint32_t w) { return masked(w, 0x1fe0fc00U) == 0x1a000000U; }
 
@@ -267,15 +260,8 @@ constexpr bool is_extr(uint32_t w) {
   return sf != 0U || ((w >> 10) & 0x3fU) < 32U;
 }
 
-constexpr bool is_ldapur_stlur(uint32_t w) {
-  if (masked(w, 0x3f200c00U) != 0x19000000U) return false;
-  const uint32_t size = (w >> 30) & 3U;
-  const uint32_t opc = (w >> 22) & 3U;
-  return !(opc == 2U && size == 3U) && !(opc == 3U && size >= 2U);
-}
-
-constexpr bool is_ldraa_ldrab(uint32_t w) { return masked(w, 0xff200400U) == 0xf8200400U; }
-
+using hex::arm64::is_ldapur_stlur_insn;
+using hex::arm64::is_ldraa_ldrab_insn;
 using hex::arm64::is_neon_struct_ldst;
 using hex::arm64::NeonStructInfo;
 using hex::arm64::decode_neon_struct;
@@ -296,8 +282,8 @@ constexpr bool valid_exclusive_or_cas(uint32_t w) {
 }
 
 constexpr uint8_t classify_memory_kind(uint32_t w) {
-  if (hex::arm64::is_ldapr_insn(w) || is_ldapur_stlur(w)) return HEX_ARM64_KIND_ATOMIC;
-  if (is_ldraa_ldrab(w)) return HEX_ARM64_KIND_LOAD;
+  if (hex::arm64::is_ldapr_insn(w) || is_ldapur_stlur_insn(w)) return HEX_ARM64_KIND_ATOMIC;
+  if (is_ldraa_ldrab_insn(w)) return HEX_ARM64_KIND_LOAD;
   if (is_neon_struct_ldst(w)) {
     const NeonStructInfo ni = decode_neon_struct(w);
     if (!ni.valid) return HEX_ARM64_KIND_OTHER;
@@ -499,6 +485,56 @@ void format_mem_bracket(StrBuf& ops, uint8_t base, uint8_t mode, bool has_disp, 
   }
 }
 
+// ARM64-R2D3-002: 0xd5034fdf writes DAIFSet, not a register.
+// Keep op0=0 immediate, op0=1 SYS and op0>=2 register transfers
+// distinct. Unknown system registers use architectural generic spelling.
+// See test_arm64_decode_native.
+void format_system(uint32_t w, StrBuf& mn, StrBuf& ops) {
+  const bool read = (w >> 21) & 1U;
+  const unsigned op0 = (w >> 19) & 3U, op1 = (w >> 16) & 7U;
+  const unsigned cn = (w >> 12) & 15U, cm = (w >> 8) & 15U, op2 = (w >> 5) & 7U;
+  if (!op0) {
+    if (read || cn != 4 || reg_rd(w) != 31) return;
+    unsigned imm;
+    const char* name = hex::arm64::pstate_field(w, imm);
+    if (!name) return;
+    mn.append("msr");
+    ops.append(name);
+    ops.append(", ");
+    ops.append_imm_hex(imm);
+    return;
+  }
+  mn.append(op0 == 1 ? (read ? "sysl" : "sys") : (read ? "mrs" : "msr"));
+  if (read) {
+    ops.append_gp_reg(reg_rd(w), true, false);
+    ops.append(", ");
+  }
+  if (op0 == 1) {
+    ops.push('#'); ops.append_u64_dec(op1);
+    ops.append(", c"); ops.append_u64_dec(cn);
+    ops.append(", c"); ops.append_u64_dec(cm);
+    ops.append(", #"); ops.append_u64_dec(op2);
+  } else {
+    switch (w & 0x1fffe0U) {
+      case 0x1bd040: ops.append("tpidr_el0"); break;
+      case 0x1b4200: ops.append("nzcv"); break;
+      case 0x1b4220: ops.append("daif"); break;
+      case 0x1b4400: ops.append("fpcr"); break;
+      case 0x1b4420: ops.append("fpsr"); break;
+      default:
+        ops.push('s'); ops.append_u64_dec(op0);
+        ops.push('_'); ops.append_u64_dec(op1);
+        ops.append("_c"); ops.append_u64_dec(cn);
+        ops.append("_c"); ops.append_u64_dec(cm);
+        ops.push('_'); ops.append_u64_dec(op2);
+    }
+  }
+  if (!read && (op0 != 1 || reg_rd(w) != 31U)) {
+    ops.append(", ");
+    ops.append_gp_reg(reg_rd(w), true, false);
+  }
+}
+
 void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops_out[64]) {
   const uint32_t w = d.word;
   StrBuf mn;
@@ -542,8 +578,9 @@ void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops
     ops.append_imm_hex((w >> 5) & 0xffffU);
     return;
   }
-  if (is_svc(w)) {
-    mn.append("svc");
+  if (is_exception_call(w) || is_hlt(w)) {
+    static constexpr const char* names[] = {"hlt", "svc", "hvc", "smc"};
+    mn.append(names[w & 3U]);
     ops.append_imm_hex((w >> 5) & 0xffffU);
     return;
   }
@@ -597,12 +634,15 @@ void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops
     mn.append(((w >> 10) & 1U) ? "retab" : "retaa");
     return;
   }
+  if (w == 0xd69f03e0U) { mn.append("eret"); return; }
   if (masked(w, 0xfffffbffU) == 0xd69f0bffU) {
     mn.append(((w >> 10) & 1U) ? "eretab" : "eretaa");
     return;
   }
   if (masked(w, 0xfffffbe0U) == 0xd65f0be0U) {
-    mn.append(((w >> 10) & 1U) ? "retabsppcr" : "retaasppcr");
+    // ARM64-R2D3-001: llvm-mc-18 accepts RETAASPPC X16 for
+    // 0xd65f0bf0. Preserve the register operand (test_arm64_decode_native).
+    mn.append(((w >> 10) & 1U) ? "retabsppc" : "retaasppc");
     ops.append_gp_reg(reg_rd(w), true, false);
     return;
   }
@@ -892,13 +932,70 @@ void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops
     return;
   }
 
-  // HEX-AUDIT-R2-B-01: the recognized post-index LDAPR has its own atomic
-  // memory class. Its transfer uses the old base; render the update after "]".
-  if (d.has_memory && hex::arm64::is_ldapr_post_index(w)) {
-    const HexArm64MemAccess& m = d.memory;
-    mn.append("ldapr");
-    ops.append_gp_reg(m.reg, m.size == 8U, false);
+  if (d.kind == HEX_ARM64_KIND_LITERAL) {
+    const unsigned opc = w >> 30;
+    mn.append(!d.memory.vector && opc == 2 ? "ldrsw" : "ldr");
+    if (d.memory.vector) ops.append_fp_reg(reg_rd(w), d.memory.size);
+    else ops.append_gp_reg(reg_rd(w), opc != 0, false);
     ops.append(", ");
+    ops.append_imm_hex(d.target);
+    return;
+  }
+
+  if (d.has_memory && d.memory.atomic) {
+    const HexArm64MemAccess& m = d.memory;
+    const bool wide = m.element_size == 8U || m.sign_extend_to == 8U;
+    auto operand = [&](uint8_t reg) {
+      ops.append_gp_reg(reg, wide, false);
+      ops.append(", ");
+    };
+    auto suffix = [&](bool acquire, bool release) {
+      if (acquire) mn.push('a');
+      if (release) mn.push('l');
+    };
+    // ARM64-MEM-006/007: 0xf8a1705f retains the encoded 'a' in
+    // LDUMINA even though Rt=ZR drops the acquire semantics. Only
+    // A=0 RMW forms have a store alias (test_arm64_decode_native).
+    if (m.atomic_op >= HEX_ARM64_ATOMIC_LDADD && m.atomic_op <= HEX_ARM64_ATOMIC_SWP) {
+      const bool a = (w & 0x00800000U) != 0;
+      const bool alias = !a && m.result_reg == 31U && m.atomic_op != HEX_ARM64_ATOMIC_SWP;
+      const char* name = hex_arm64_atomic_op_name(m.atomic_op);
+      if (alias) mn.append("st");
+      mn.append(alias ? name + 2 : name);
+      suffix(a, m.release);
+      operand(m.source_reg);
+      if (!alias) operand(m.result_reg);
+    } else if (m.rmw) {
+      mn.append(hex_arm64_atomic_op_name(m.atomic_op));
+      suffix(m.acquire, m.release);
+      operand(m.compare_reg);
+      if (m.pair) operand(m.compare_reg2);
+      operand(m.value_reg);
+      if (m.pair) operand(m.value_reg2);
+    } else {
+      // ARM64-R3D3-001 / HEX-AUDIT-R2-B-01: LDAPR post-index
+      // transfers through the old base and renders the update after ']'.
+      if (hex::arm64::is_ldapr_insn(w)) mn.append("ldapr");
+      else if (is_ldapur_stlur_insn(w)) {
+        mn.append(!m.load ? "stlur" : m.signed_ext ? "ldapurs" : "ldapur");
+        if (m.signed_ext && m.size == 4U) mn.push('w');
+      } else if (m.atomic_op == HEX_ARM64_ATOMIC_LDLAR || m.atomic_op == HEX_ARM64_ATOMIC_STLLR) {
+        mn.append(hex_arm64_atomic_op_name(m.atomic_op));
+      } else if (m.atomic_op == HEX_ARM64_ATOMIC_ACQ_LOAD || m.atomic_op == HEX_ARM64_ATOMIC_REL_STORE) {
+        mn.append(m.load ? "ldar" : "stlr");
+      } else {
+        mn.append(m.load ? (m.acquire ? "ldax" : "ldx") : (m.release ? "stlx" : "stx"));
+        mn.push(m.pair ? 'p' : 'r');
+        if (m.has_status_reg) {
+          ops.append_gp_reg(m.status_reg, false, false);
+          ops.append(", ");
+        }
+      }
+      operand(m.reg);
+      if (m.pair) operand(m.reg2);
+    }
+    if (m.element_size == 1U) mn.push('b');
+    if (m.element_size == 2U) mn.push('h');
     format_mem_bracket(ops, m.base, m.mode, m.has_disp != 0U, m.disp);
     return;
   }
@@ -906,7 +1003,7 @@ void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops
   // Memory load/store (pair & scalar/SIMD immediate)
   if (d.has_memory && !d.memory.atomic) {
     const HexArm64MemAccess& m = d.memory;
-    if (is_ldraa_ldrab(w)) {
+    if (is_ldraa_ldrab_insn(w)) {
       const bool key_b = ((w >> 23) & 1U) != 0U;
       mn.append(key_b ? "ldrab" : "ldraa");
       ops.append_gp_reg(m.reg, true, false);
@@ -1024,7 +1121,7 @@ void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops
         const bool reg64 = (m.size == 8U) || (is_signed_load && opc == 2U);
         ops.append_gp_reg(m.reg, reg64, false);
       }
-      const uint32_t opt = (w >> 13) & 7U;
+      const uint32_t opt = m.option;
       const bool s_bit = ((w >> 12) & 1U) != 0U;
       const bool rm64 = (opt & 1U) != 0U;
       ops.append(", [");
@@ -1056,6 +1153,76 @@ void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops
       ops.append_fmov_imm8(imm8);
       return;
     }
+  }
+
+  if (is_system(w)) {
+    format_system(w, mn, ops);
+    return;
+  }
+  if (is_cssc_unary(w) || is_cssc_reg(w) || is_cssc_imm(w)) {
+    static constexpr const char* unary[] = {"ctz", "cnt", "abs"};
+    static constexpr const char* minmax[] = {"smax", "umax", "smin", "umin"};
+    const unsigned op = (w >> (is_cssc_imm(w) ? 18 : 10)) & 3U;
+    mn.append(is_cssc_unary(w) ? unary[((w >> 10) & 63U) - 6] : minmax[op]);
+    ops.append_gp_reg(reg_rd(w), w >> 31, false);
+    ops.append(", ");
+    ops.append_gp_reg(reg_rn(w), w >> 31, false);
+    if (!is_cssc_unary(w)) ops.append(", ");
+    if (is_cssc_reg(w)) ops.append_gp_reg(reg_rm(w), w >> 31, false);
+    if (is_cssc_imm(w)) {
+      const unsigned imm = (w >> 10) & 255U;
+      ops.append_signed_imm_hex((op & 1U) ? imm : sign_extend(imm, 8));
+    }
+    return;
+  }
+  if (is_ld1w(w) || is_st1w(w)) {
+    mn.append(is_ld1w(w) ? "ld1w" : "st1w");
+    ops.append("{z"); ops.append_u64_dec(reg_rd(w));
+    ops.append(".s}, p"); ops.append_u64_dec((w >> 10) & 7U);
+    ops.append(is_ld1w(w) ? "/z, [" : ", [");
+    ops.append_gp_reg(reg_rn(w), true, true);
+    const int64_t offset = sign_extend((w >> 16) & 15U, 4);
+    if (offset) {
+      ops.append(", "); ops.append_signed_imm_hex(offset); ops.append(", mul vl");
+    }
+    ops.push(']');
+    return;
+  }
+  if (masked(w, 0xff3ffc10U) == 0x2518e000U) {
+    const unsigned pat = (w >> 5) & 31U;
+    if (pat > 13 && pat < 29) return;
+    mn.append("ptrue");
+    ops.push('p'); ops.append_u64_dec(w & 15U);
+    ops.push('.'); ops.push("bhsd"[(w >> 22) & 3U]);
+    if (pat == 0) ops.append(", pow2");
+    else if (pat == 29) ops.append(", mul4");
+    else if (pat == 30) ops.append(", mul3");
+    else if (pat != 31) {
+      ops.append(", vl"); ops.append_u64_dec(pat <= 8 ? pat : 16U << (pat - 9));
+    }
+    return;
+  }
+  if (is_zero_za(w)) {
+    mn.append("zero");
+    if ((w & 255U) == 255U) { ops.append("{za}"); return; }
+    ops.push('{');
+    for (unsigned i = 0; i < 8; ++i) {
+      if (!(w & (1U << i))) continue;
+      if (w & ((1U << i) - 1U)) ops.append(", ");
+      ops.append("za"); ops.append_u64_dec(i); ops.append(".d");
+    }
+    ops.push('}');
+    return;
+  }
+  if (is_fmopa(w)) {
+    const char* suffix = (w & 0x00400000U) ? ".d" : ".s";
+    mn.append("fmopa");
+    ops.append("za"); ops.append_u64_dec(w & 7U); ops.append(suffix);
+    ops.append(", p"); ops.append_u64_dec((w >> 10) & 7U);
+    ops.append("/m, p"); ops.append_u64_dec((w >> 13) & 7U);
+    ops.append("/m, z"); ops.append_u64_dec(reg_rn(w)); ops.append(suffix);
+    ops.append(", z"); ops.append_u64_dec(reg_rm(w)); ops.append(suffix);
+    return;
   }
 
   // Unformatted valid instruction: leave mn/ops empty rather than misreporting as "udf".
@@ -1246,7 +1413,7 @@ const char* hex_arm64_kind_name(uint8_t kind) {
 }
 
 const char* hex_arm64_atomic_op_name(uint8_t atomic_op) {
-  static constexpr const char* kAtomicOpNames[18] = {
+  static constexpr const char* kAtomicOpNames[] = {
       "",
       "cas",
       "casp",
@@ -1264,16 +1431,16 @@ const char* hex_arm64_atomic_op_name(uint8_t atomic_op) {
       "ldsmin",
       "ldumax",
       "ldumin",
-      "swp",
+      "swp", "ldlar", "stllr",
   };
-  return atomic_op < 18U ? kAtomicOpNames[atomic_op] : "";
+  return atomic_op <= HEX_ARM64_ATOMIC_STLLR ? kAtomicOpNames[atomic_op] : "";
 }
 
 const char* hex_arm64_ordering_name(uint8_t ordering) {
-  static constexpr const char* kOrderNames[4] = {
-      "relaxed", "acquire", "release", "acq_rel",
+  static constexpr const char* kOrderNames[] = {
+      "relaxed", "acquire", "release", "acq_rel", "limited-acquire", "limited-release",
   };
-  return ordering < 4U ? kOrderNames[ordering] : "relaxed";
+  return ordering <= HEX_ARM64_ORDER_LIMITED_RELEASE ? kOrderNames[ordering] : "relaxed";
 }
 
 const char* hex_arm64_mem_mode_name(uint8_t mode) {
@@ -1385,6 +1552,17 @@ int32_t hex_arm64_memory_access(uint32_t w, HexArm64MemAccess* out) {
   hex::mem_set(out, 0, sizeof(*out));
   const uint32_t atomic_class = masked(w, 0x3f000000U);
 
+  // DEC-D2-007: S/D/Q literal loads have a signed PC displacement
+  // and no GP base. 0xdc000000 is reserved (test_arm64_decode_native).
+  if (masked(w, 0x3f000000U) == 0x1c000000U && (w >> 30) < 3U) {
+    out->valid = out->load = out->vector = out->has_disp = 1U;
+    out->base = 0xffU;
+    out->reg = reg_rd(w);
+    out->size = out->element_size = static_cast<uint8_t>(4U << (w >> 30));
+    out->disp = sign_extend((w >> 5) & 0x7ffffU, 19) * 4LL;
+    return 1;
+  }
+
   // LDAPR (FEAT_LRCPC, or FEAT_LRCPC3 for post-index).
   if (hex::arm64::is_ldapr_insn(w)) {
     const bool post = hex::arm64::is_ldapr_post_index(w);
@@ -1408,7 +1586,7 @@ int32_t hex_arm64_memory_access(uint32_t w, HexArm64MemAccess* out) {
   }
 
   // LDAPUR / STLUR (FEAT_LRCPC2)
-  if (is_ldapur_stlur(w)) {
+  if (is_ldapur_stlur_insn(w)) {
     const uint32_t size_code = (w >> 30) & 3U;
     const uint32_t opc = (w >> 22) & 3U;
     const bool is_load = (opc != 0U);
@@ -1437,7 +1615,7 @@ int32_t hex_arm64_memory_access(uint32_t w, HexArm64MemAccess* out) {
   }
 
   // LDRAA / LDRAB (FEAT_PAuth authenticated load)
-  if (is_ldraa_ldrab(w)) {
+  if (is_ldraa_ldrab_insn(w)) {
     const uint32_t simm10 = (((w >> 22) & 1U) << 9) | ((w >> 12) & 0x1ffU);
     out->valid = 1U;
     out->load = 1U;
@@ -1550,6 +1728,14 @@ int32_t hex_arm64_memory_access(uint32_t w, HexArm64MemAccess* out) {
       out->acquire = (load && release_bit) ? 1U : 0U;
       out->release = (!load && release_bit) ? 1U : 0U;
     } else {
+      // ARM64-MEM-001: 0xc8df7c20 (LDLAR) orders only within the
+      // limited ordering region. Bit 15 distinguishes LDAR/STLR.
+      // Regression and controls in test_arm64_decode_native.
+      if (!release_bit) {
+        out->atomic_op = load ? HEX_ARM64_ATOMIC_LDLAR : HEX_ARM64_ATOMIC_STLLR;
+        out->ordering = load ? HEX_ARM64_ORDER_LIMITED_ACQUIRE : HEX_ARM64_ORDER_LIMITED_RELEASE;
+        return 1;
+      }
       out->atomic_op = load ? HEX_ARM64_ATOMIC_ACQ_LOAD : HEX_ARM64_ATOMIC_REL_STORE;
       out->ordering = load ? HEX_ARM64_ORDER_ACQUIRE : HEX_ARM64_ORDER_RELEASE;
       out->acquire = load ? 1U : 0U;
@@ -1571,7 +1757,9 @@ int32_t hex_arm64_memory_access(uint32_t w, HexArm64MemAccess* out) {
     const uint32_t op_code = (w >> 12) & 0xfU;
     if (op_code < 9U) {
       const uint8_t size = static_cast<uint8_t>(1U << ((w >> 30) & 3U));
-      const bool acquire = ((w >> 23) & 1U) == 1U;
+      // ARM64-MEM-007: LDUMINA X1,XZR,[X2] loses acquire but keeps
+      // any release. CAS uses Rs instead (test_arm64_decode_native).
+      const bool acquire = hex::arm64::lse_rmw_acquires(w);
       const bool release = ((w >> 22) & 1U) == 1U;
       const uint8_t source_reg = static_cast<uint8_t>((w >> 16) & 0x1fU);
       const uint8_t result_reg = reg_rd(w);
@@ -1738,6 +1926,9 @@ int32_t hex_arm64_memory_access(uint32_t w, HexArm64MemAccess* out) {
     out->reg2 = reg_rm(w);
     out->has_disp = 0U;
     out->disp = s_bit ? static_cast<int64_t>(scale) : 0;
+    // ARM64-MEM-004: UXTW and SXTW differ for 0xffffffff. Retain the
+    // option in ABI padding (test_arm64_decode_native).
+    out->option = static_cast<uint8_t>((w >> 13) & 7U);
     out->indexed = 1U;
     return 1;
   }
@@ -1758,8 +1949,11 @@ int32_t hex_arm64_compare_immediate(uint32_t w, int64_t* out_imm) {
 uint8_t hex_arm64_classify_word(uint32_t w) {
   switch ((w >> 25) & 0xfU) {
     case 0:
+      if (is_zero_za(w) || is_fmopa(w)) return HEX_ARM64_KIND_SIMD;
       return masked(w, 0xffff0000U) == 0x00000000U ? HEX_ARM64_KIND_TRAP : HEX_ARM64_KIND_OTHER;
     case 2:
+      if (is_ld1w(w)) return HEX_ARM64_KIND_LOAD;
+      if (is_st1w(w)) return HEX_ARM64_KIND_STORE;
       return HEX_ARM64_KIND_SIMD;
     case 4:
       return classify_memory_kind(w);
@@ -1786,6 +1980,7 @@ uint8_t hex_arm64_classify_word(uint32_t w) {
     case 7:
       return is_simd(w) ? HEX_ARM64_KIND_SIMD : HEX_ARM64_KIND_OTHER;
     case 8:
+      if (is_cssc_imm(w)) return HEX_ARM64_KIND_ARITH;
       if (masked(w, 0x1f000000U) == 0x10000000U) return HEX_ARM64_KIND_ADRP;
       if (is_add_sub_imm(w)) {
         const uint32_t op = (w >> 30) & 1U;
@@ -1811,7 +2006,11 @@ uint8_t hex_arm64_classify_word(uint32_t w) {
       if (is_bitfield(w) || is_extr(w)) return HEX_ARM64_KIND_SHIFT;
       return HEX_ARM64_KIND_OTHER;
     case 10:
-      if (is_nop(w)) return HEX_ARM64_KIND_NOP;
+      // ARM64-R1D3-004: PACIASP (0xd503233f) is a PAC operation even
+      // in the HINT space. Keep ordinary hints (test_arm64_decode_native).
+      if (masked(w, 0xfffff01fU) == 0xd503201fU)
+        return hex_arm64_is_pac_word(w) ? HEX_ARM64_KIND_SYS : HEX_ARM64_KIND_NOP;
+      if (is_hlt(w)) return HEX_ARM64_KIND_TRAP;
       if (masked(w, 0xffe0001fU) == 0xd4200000U) return HEX_ARM64_KIND_TRAP;
       if (is_ret(w)) return HEX_ARM64_KIND_RET;
       if (is_call_imm(w)) return HEX_ARM64_KIND_CALL;
@@ -1819,7 +2018,7 @@ uint8_t hex_arm64_classify_word(uint32_t w) {
       if (masked(w, 0xff000010U) == 0x54000000U || masked(w, 0x7e000000U) == 0x34000000U) {
         return HEX_ARM64_KIND_CONDBR;
       }
-      if (is_svc(w) || is_system(w)) return HEX_ARM64_KIND_SYS;
+      if (is_exception_call(w) || is_system(w)) return HEX_ARM64_KIND_SYS;
       return HEX_ARM64_KIND_OTHER;
     case 11:
       if (is_call_imm(w)) return HEX_ARM64_KIND_CALL;
@@ -1842,7 +2041,8 @@ uint8_t hex_arm64_classify_word(uint32_t w) {
       if (is_multiply(w)) return HEX_ARM64_KIND_MUL;
       if (is_divide(w)) return HEX_ARM64_KIND_DIV;
       if (is_cond_select(w)) return HEX_ARM64_KIND_CSEL;
-      if (is_shift_op(w) || is_integer_one_source_bit_op(w)) return HEX_ARM64_KIND_SHIFT;
+      if (is_cssc_reg(w) || is_cssc_unary(w)) return HEX_ARM64_KIND_ARITH;
+      if (is_shift_op(w) || is_one_source_bit_op(w)) return HEX_ARM64_KIND_SHIFT;
       return HEX_ARM64_KIND_OTHER;
     case 15:
       if (is_fp_compare(w)) return HEX_ARM64_KIND_CMP;
@@ -1895,8 +2095,7 @@ uint8_t hex_arm64_looks_like_end(uint32_t w) {
   return (is_ret(w) ||
           is_branch_imm(w) ||
           is_br(w) ||
-          w == 0xd69f03e0U ||
-          masked(w, 0xfffffbffU) == 0xd69f0bffU ||
+          is_hlt(w) ||
           masked(w, 0xffe0001fU) == 0xd4200000U)
              ? 1U
              : 0U;

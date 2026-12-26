@@ -8,6 +8,7 @@
 
 #include "targets/riscv64_decomp.hpp"
 
+extern "C" int32_t hex_arm64_value_shapes(const uint32_t*, uint32_t, void*, void*, uint32_t);
 extern "C" int32_t hex_arm64_scan_loop_kills(const uint32_t*, uint32_t, uint64_t, uint32_t, const uint32_t*, void*,
                                              void*, uint32_t, uint32_t*, uint32_t, uint32_t);
 extern "C" HexStatus hex_arm64_program_scan_init(uint32_t, uint32_t, uint32_t, uint32_t);
@@ -95,6 +96,12 @@ int main() {
   CHECK(merge(0x10u, 0x20u) == 0);
   CHECK(merge(0x80000000u, 0xC0000000u) != 0);
 
+  // DEC-D2-007: LDR D1,literal targets V1. It neither changes X1
+  // nor provides a GP base for field discovery.
+  const uint32_t literal[] = {0xf9400441, 0x91000421, 0x5c000081, 0xf9000441};
+  uint32_t state[384]{}, events[9]{};
+  CHECK(hex_arm64_value_shapes(literal, 4, state, events, 1) == 1);
+  CHECK(events[0] == 3 && events[1] == 8);
   // ARM64-R2-D6-001: self-adds with nonzero immediates change X1.
   CHECK(kills(0x91000421u) == 2u);
   CHECK(kills(0x91400421u) == 2u);

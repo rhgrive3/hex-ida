@@ -79,6 +79,12 @@ inline constexpr bool is_ldapr_post_index(uint32_t w) {
   return (w & 0xBFFFFC00u) == 0x99C00800u;
 }
 
+// ARM64-MEM-007: only for LSE RMW/SWP. Rt=ZR drops acquire, even
+// for SWPA. See test_arm64_ir_decode_native and test_arm64_decode_native.
+inline constexpr bool lse_rmw_acquires(uint32_t w) {
+  return (w & 0x00800000u) && (w & 31u) != 31u;
+}
+
 inline constexpr bool is_ldapr_insn(uint32_t w) {
   return (w & 0x3FFFFC00u) == 0x38BFC000u || is_ldapr_post_index(w);
 }
@@ -96,70 +102,35 @@ inline constexpr bool is_crc32(uint32_t w) {
          (((w >> 10) & 3u) == 3u) == ((w >> 31) != 0u);
 }
 
-// Lightweight GP write register mask matching decode_reg_usage(w).gp_write
-// for instructions that reach step 4 of scan_arm64_rmw_core.
-inline uint32_t gp_write_reg_mask(uint32_t w) {
-  if (is_one_source_bit_op(w) || is_crc32(w) || (is_ldapr_insn(w) && !is_ldapr_post_index(w))) {
-    return (w & 31u) == 31u ? 0u : 1u << (w & 31u);
-  }
-  if (is_ldapr_post_index(w)) {
-    const uint32_t rt = w & 31u, rn = (w >> 5) & 31u;
-    return (rt < 31u ? 1u << rt : 0u) | (rn < 31u ? 1u << rn : 0u);
-  }
-  // Register-offset Load
-  if ((w & 0x3B200C00u) == 0x38200800u && ((w >> 14) & 1u) != 0u && (w & 0x04000000u) == 0u) {
-    const uint32_t size = (w >> 30) & 3u;
-    const uint32_t opc = (w >> 22) & 3u;
-    if (opc != 0u && !(opc == 2u && size == 3u) && !(opc == 3u && size >= 2u)) {
-      const uint8_t rt = static_cast<uint8_t>(w & 31u);
-      return (rt < 31u) ? (1u << rt) : 0u;
-    }
-    return 0u;
-  }
-  // LDP / STP (integer load pair + pre/post-index Rn writeback)
-  if ((w & 0x3A000000u) == 0x28000000u) {
-    const uint32_t opc = (w >> 30) & 3u;
-    const bool is_fp = ((w >> 26) & 1u) != 0u;
-    const uint32_t mode = (w >> 23) & 3u;
-    if (opc == 3u || (!is_fp && opc == 1u && mode == 0u)) return 0u;
-    uint32_t mask = 0u;
-    if (mode == 1u || mode == 3u) {
-      const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
-      if (rn < 31u) mask |= (1u << rn);
-    }
-    if (((w >> 22) & 1u) != 0u && !is_fp) {
-      const uint8_t rt = static_cast<uint8_t>(w & 31u);
-      const uint8_t rt2 = static_cast<uint8_t>((w >> 10) & 31u);
-      if (rt < 31u) mask |= (1u << rt);
-      if (rt2 < 31u) mask |= (1u << rt2);
-    }
-    return mask;
-  }
-  // MOVZ/MOVN/MOVK, ADRP/ADR, ADD/SUB imm/reg, Logical reg/imm, Bitfield, Mul/Div/CSEL
-  const uint32_t op1 = w & 0x1F000000u;
-  if (op1 == 0x10000000u || op1 == 0x0B000000u || op1 == 0x0A000000u || op1 == 0x1B000000u) {
-    const uint8_t rd = static_cast<uint8_t>(w & 31u);
-    return (rd < 31u) ? (1u << rd) : 0u;
-  }
-  const uint32_t op2 = w & 0x1F800000u;
-  if (op2 == 0x12800000u) {
-    const bool is64 = ((w >> 31) & 1u) != 0u;
-    const uint32_t opc = (w >> 29) & 3u;
-    const uint32_t hw = (w >> 21) & 3u;
-    if (opc == 1u || (!is64 && hw >= 2u)) return 0u;
-    const uint8_t rd = static_cast<uint8_t>(w & 31u);
-    return (rd < 31u) ? (1u << rd) : 0u;
-  }
-  if (op2 == 0x11000000u || op2 == 0x12000000u || op2 == 0x13000000u) {
-    const uint8_t rd = static_cast<uint8_t>(w & 31u);
-    return (rd < 31u) ? (1u << rd) : 0u;
-  }
-  if ((w & 0x7FE0F800u) == 0x1AC00800u || (w & 0x1FE00800u) == 0x1A800000u) {
-    const uint8_t rd = static_cast<uint8_t>(w & 31u);
-    return (rd < 31u) ? (1u << rd) : 0u;
-  }
-  return 0u;
+// PR #10194 DEC-R10-002. DecodeBitMasks requires a size bit and at
+// least one lower zero in imms (0x9200fc00 is reserved). test_arm64_decode_native.cpp
+inline constexpr bool is_logic_imm(uint32_t w) {
+  if ((w & 0x1f800000U) != 0x12000000U) return false;
+  const uint32_t n = (w >> 22) & 1U;
+  if (n && !(w >> 31)) return false;
+  const uint32_t bits = (n << 6) | (~(w >> 10) & 63U);
+  return (bits & (bits - 1U)) != 0;
 }
+// PR #10194 DEC-R10-001. 0x13200000 shifts outside a W register.
+// Require allocated opc, N == sf and in-range immediates (test_arm64_decode_native.cpp).
+inline constexpr bool is_bitfield(uint32_t w) {
+  if ((w & 0x1f800000U) != 0x13000000U || ((w >> 29) & 3U) == 3U) return false;
+  const uint32_t sf = w >> 31;
+  return sf == ((w >> 22) & 1U) && (sf || !(w & 0x00208000U));
+}
+// PR #10194 DEC-R11-002. 0x1a800800 and 0x3a400010 set fixed-zero
+// fields and must remain OTHER (test_arm64_decode_native.cpp).
+inline constexpr bool is_cond_select(uint32_t w) { return (w & 0x3fe00800U) == 0x1a800000U; }
+
+// ARM64-R3D1-003: FEAT_CSSC CNT/CTZ/ABS and signed/unsigned min/max
+// have distinct immediate, two-register and three-register forms.
+// Test 0xdac01820 (CTZ) and adjacent opcodes in test_arm64_decode_native.
+inline constexpr bool is_cssc_unary(uint32_t w) {
+  const unsigned op = (w >> 10) & 63u;
+  return (w & 0x7fff0000u) == 0x5ac00000u && op >= 6u && op <= 8u;
+}
+inline constexpr bool is_cssc_reg(uint32_t w) { return (w & 0x7fe0f000u) == 0x1ac06000u; }
+inline constexpr bool is_cssc_imm(uint32_t w) { return (w & 0x7ff00000u) == 0x11c00000u; }
 
 inline bool is_hw_crypto(uint32_t w) {
   if ((w & 0xFF3E0C00u) == 0x4E280800u) {
@@ -183,7 +154,8 @@ inline bool is_hw_crypto(uint32_t w) {
 constexpr bool is_ret_sppc_imm(uint32_t w) { return (w & 0xffc0001fU) == 0x5500001fU; }
 
 constexpr bool is_ret(uint32_t w) {
-  return (w & 0xfffffc1fU) == 0xd65f0000U ||  // ret [Xn]
+  return w == 0xd69f03e0U ||                 // ERET (ARM64-R1D3-003)
+         (w & 0xfffffc1fU) == 0xd65f0000U ||  // ret [Xn]
          (w & 0xfffffbffU) == 0xd65f0bffU ||  // retaa / retab
          is_ret_sppc_imm(w) ||                     // retaasppc / retabsppc
          (w & 0xfffffbe0U) == 0xd65f0be0U ||  // retaasppcr / retabsppcr
@@ -312,6 +284,34 @@ constexpr NeonStructInfo decode_neon_struct(uint32_t w) {
   info.total_bytes = static_cast<uint8_t>(selem * info.elem_size);
   info.valid = true;
   return info;
+}
+
+// ARM64-R2D3-002: DAIFSet accepts all CRm bits, ALLINT and PM
+// share one selector and reserve CRm >= 4 (test_arm64_ir_decode_native).
+inline const char* pstate_field(uint32_t w, unsigned& imm) {
+  if ((w & 0xfff8f01fu) != 0xd500401fu) return nullptr;
+  const unsigned op1 = (w >> 16) & 7u, op2 = (w >> 5) & 7u, cm = (w >> 8) & 15u;
+  const char* name = nullptr;
+  imm = cm;
+  switch (op1 * 8 + op2) {
+    case 3: name = "uao"; break;
+    case 4: name = "pan"; break;
+    case 5: name = "spsel"; break;
+    case 8:
+      if (cm < 4) name = cm < 2 ? "allint" : "pm";
+      imm &= 1;
+      break;
+    case 25: name = "ssbs"; break;
+    case 26: name = "dit"; break;
+    case 27:
+      if (cm >= 2 && cm < 8) name = cm < 4 ? "svcrsm" : cm < 6 ? "svcrza" : "svcrsmza";
+      imm &= 1;
+      break;
+    case 28: name = "tco"; break;
+    case 30: name = "daifset"; break;
+    case 31: name = "daifclr"; break;
+  }
+  return name;
 }
 
 inline bool is_ldapur_stlur_insn(uint32_t w) {
@@ -457,7 +457,7 @@ inline bool is_arith_add_sub(uint32_t w, bool& is_sub, bool& is_float,
 }
 
 inline bool is_clamp_or_cond(uint32_t w) {
-  if ((w & 0x1FE00800u) == 0x1A800000u) return true; // CSEL/CSINC/CSINV/CSNEG
+  if (is_cond_select(w)) return true; // CSEL/CSINC/CSINV/CSNEG
   if ((w & 0xFF200C00u) == 0x1E200C00u) return true; // FCSEL
   if ((w & 0xFF20CC00u) == 0x1E204800u) {
     const uint32_t op = (w >> 12) & 0xFu;
@@ -726,19 +726,42 @@ inline RegUsage decode_reg_usage(uint32_t w) {
     return u;
   }
 
-  // Register-offset Load
-  {
-    uint8_t rt = 0, rn = 0, rm = 0, width = 0;
-    if (is_reg_offset_load(w, rt, rn, rm, width)) {
-      if (rn < 31u) {
-        u.gp_read |= (1u << rn);
-        u.gp_base_read |= (1u << rn);
-      }
-      add_gp_r(rm);
-      const bool is_signed64 = (((w >> 22) & 3u) == 2u);
-      add_gp_w(rt, width >= 8u || is_signed64);
-      return u;
+  // ARM64-R3D1-002: MRS X0,TPIDR_EL0 defines X0, MSR reads it.
+  // SYS/SYSL also use Rt. PSTATE immediates have no GP operand.
+  // See test_arm64_decode_native.
+  if ((w & 0xffc00000u) == 0xd5000000u && (w & 0x00180000u)) {
+    if (w & 0x00200000u) add_gp_w(w & 31u, true);
+    else add_gp_r(w & 31u);
+    return u;
+  }
+
+  // DEC-D2-007: LDR Q2,literal writes V2, never X2. Exclude PRFM
+  // and reserved V=1,opc=3 (test_arm64_decode_native).
+  if ((w & 0x3b000000u) == 0x18000000u && (w >> 30) != 3u) {
+    if (w & 0x04000000u) add_fp_w(w & 31u, (w >> 30) != 0u);
+    else add_gp_w(w & 31u, (w >> 30) != 0u);
+    return u;
+  }
+
+  // DEC-D2-006: STR Q0,[X2,X3,LSL #4] consumes V0 and both GP
+  // inputs. Reuse the validity checks in classify_insn for both banks.
+  if ((w & 0x3b200c00u) == 0x38200800u) {
+    const auto kind = classify_insn(w);
+    if (kind != InsnClass::LOAD && kind != InsnClass::STORE) return u;
+    const uint8_t rt = w & 31u;
+    add_gp_r((w >> 5) & 31u);
+    u.gp_base_read = u.gp_read;
+    add_gp_r((w >> 16) & 31u);
+    const bool vector = (w & 0x04000000u) != 0;
+    if (kind == InsnClass::STORE) {
+      if (vector) add_fp_r(rt);
+      else add_gp_r(rt);
+    } else if (vector) {
+      add_fp_w(rt, (w >> 30) == 3u || (w & 0x00800000u));
+    } else {
+      add_gp_w(rt, (w >> 30) == 3u || ((w >> 22) & 3u) == 2u);
     }
+    return u;
   }
 
   // LDAPR / LDAPUR / STLUR / LDRAA / LDRAB
@@ -881,7 +904,8 @@ inline RegUsage decode_reg_usage(uint32_t w) {
   }
 
   // Logical imm / Bitfield
-  if ((w & 0x1F800000u) == 0x12000000u || (w & 0x1F800000u) == 0x13000000u) {
+  if (is_logic_imm(w) || is_bitfield(w)) {
+    if (is_bitfield(w) && ((w >> 29) & 3u) == 1u) add_gp_r(w & 31u); // BFM preserves Rd
     const bool is64 = ((w >> 31) & 1u) != 0u;
     add_gp_r(static_cast<uint8_t>((w >> 5) & 31u));
     add_gp_w(static_cast<uint8_t>(w & 31u), is64);
@@ -906,17 +930,17 @@ inline RegUsage decode_reg_usage(uint32_t w) {
     return u;
   }
 
-  if (is_one_source_bit_op(w) || is_crc32(w)) {
+  if (is_one_source_bit_op(w) || is_cssc_unary(w) || is_cssc_imm(w) || is_crc32(w)) {
     add_gp_r((w >> 5) & 31u);
     if (is_crc32(w)) add_gp_r((w >> 16) & 31u);
     add_gp_w(w & 31u, !is_crc32(w) && (w >> 31) != 0);
     return u;
   }
 
-  // Multiply / Divide / CSEL
+  // Multiply / Divide / CSEL / LSLV..RORV
   if ((w & 0x1F000000u) == 0x1B000000u ||
       (w & 0x7FE0F800u) == 0x1AC00800u ||
-      (w & 0x1FE00800u) == 0x1A800000u) {
+      (w & 0x7fe0f000u) == 0x1ac02000u || is_cssc_reg(w) || is_cond_select(w)) {
     const bool is64 = ((w >> 31) & 1u) != 0u;
     add_gp_r(static_cast<uint8_t>((w >> 5) & 31u));
     add_gp_r(static_cast<uint8_t>((w >> 16) & 31u));
@@ -931,12 +955,17 @@ inline RegUsage decode_reg_usage(uint32_t w) {
     return u;
   }
 
-  // Scalar FP 2-source (FADD/FSUB/FMUL/FDIV/FMAX/FMIN)
-  if ((w & 0xFF200C00u) == 0x1E200800u) {
+  // DEC-D2-002/006: FNMADD H0,H1,H2,H3 also consumes Ra. FCSEL
+  // consumes both candidates. Type 3 is half, only type 2 is reserved.
+  // See test_arm64_decode_native.
+  const bool madd = (w & 0xff000000u) == 0x1f000000u;
+  if (madd || (w & 0xff200c00u) == 0x1e200c00u ||
+      ((w & 0xff200c00u) == 0x1e200800u && ((w >> 12) & 15u) <= 8u)) {
     const uint32_t ftype = (w >> 22) & 3u;
-    if (ftype <= 1u) {
+    if (ftype != 2u) {
       add_fp_r(static_cast<uint8_t>((w >> 5) & 31u));
       add_fp_r(static_cast<uint8_t>((w >> 16) & 31u));
+      if (madd) add_fp_r((w >> 10) & 31u);
       add_fp_w(static_cast<uint8_t>(w & 31u), ftype == 1u);
       return u;
     }
@@ -954,7 +983,7 @@ inline RegUsage decode_reg_usage(uint32_t w) {
         add_fp_w(static_cast<uint8_t>(w & 31u), dst_opc == 1u);
         return u;
       }
-    } else if (ftype <= 1u) {
+    } else if (ftype != 2u && opcode != 13u && (opcode < 16u || (opcode <= 19u && ftype != 3u))) {
       add_fp_r(static_cast<uint8_t>((w >> 5) & 31u));
       add_fp_w(static_cast<uint8_t>(w & 31u), ftype == 1u);
       return u;
@@ -964,7 +993,7 @@ inline RegUsage decode_reg_usage(uint32_t w) {
   // Scalar FCMP
   if ((w & 0xFF20FC07u) == 0x1E202000u) {
     const uint32_t ftype = (w >> 22) & 3u;
-    if (ftype <= 1u) {
+    if (ftype != 2u) {
       add_fp_r(static_cast<uint8_t>((w >> 5) & 31u));
       if (((w >> 3) & 1u) == 0u) add_fp_r(static_cast<uint8_t>((w >> 16) & 31u));
       return u;
@@ -974,13 +1003,20 @@ inline RegUsage decode_reg_usage(uint32_t w) {
   // Scalar FP imm (FMOV S/D, #imm)
   if ((w & 0xFF201FE0u) == 0x1E201000u) {
     const uint32_t ftype = (w >> 22) & 3u;
-    if (ftype <= 1u) {
+    if (ftype != 2u) {
       add_fp_w(static_cast<uint8_t>(w & 31u), ftype == 1u);
       return u;
     }
   }
 
   return u;
+}
+
+// ARM64-R2D1-001/R1D1-001/R3D1-001: ADC, variable shifts and
+// e.g. LDRAA X0,[X1,#8]! must invalidate pending RMW bases just like
+// the usage scan. Keep one authoritative mask (test_arm64_decode_native).
+inline uint32_t gp_write_reg_mask(uint32_t w) {
+  return decode_reg_usage(w).gp_write;
 }
 
 // Shared RMW+Clamp core used by both Track 1 (scanner) and Track 8 (behavior classifier).
@@ -1260,7 +1296,7 @@ inline uint32_t scan_arm64_rmw_core(const uint8_t* code_ptr, uint32_t code_len,
     }
 
     // 3. Check CSEL / FCSEL / FMAX / FMIN register propagation
-    if ((w & 0x1FE00800u) == 0x1A800000u) { // CSEL/CSINC/CSINV/CSNEG
+    if (is_cond_select(w)) { // CSEL/CSINC/CSINV/CSNEG
       const uint8_t crd = static_cast<uint8_t>(w & 31u);
       const uint8_t crn = static_cast<uint8_t>((w >> 5) & 31u);
       const uint8_t crm = static_cast<uint8_t>((w >> 16) & 31u);
