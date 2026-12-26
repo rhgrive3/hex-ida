@@ -1,3 +1,4 @@
+#include <initializer_list>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -442,6 +443,8 @@ static void test_e3_explicit_ops_zero_unhandled() {
       insts[3].subop = malformed_rev ? BITOP_CLZ : BITOP_REV;
       insts[3].src1 = insts[3].src2 = kNoVal;
     }
+    // D8-R1-004: the zero tag means LDXR. Exercise the actual RMW tag.
+    if (op == OP_ATOMIC_RMW) insts[3].subop = ATOMIC_LDADD;
     if (op == OP_ATOMIC_CAS) {
       insts[3].reg_class = REG_CLASS_GP;
       insts[3].subop = ATOMIC_CAS;
@@ -968,6 +971,31 @@ static void test_atomic_cas_fail_closed_and_diag() {
     assert(!contains(res.printed, "uint64_t __cas_exp_3;"));
     assert(contains(res.printed, "__cas_exp_3_1"));
     assert(contains(res.printed, "__atomic_compare_exchange_n("));
+  }
+
+  // D8-R1-004/005: an unknown operation cannot be rendered as LDADD,
+  // even with a dead result. A collision must not shadow the function.
+  for (unsigned tag : {0u, 255u, unsigned(ATOMIC_LDADD), unsigned(ATOMIC_LDSMAX)}) {
+    for (uint32_t ret : {0u, 3u}) {
+      IrInst insts[8]{};
+      make_cas_base(insts);
+      insts[3].op = OP_ATOMIC_RMW;
+      insts[3].subop = static_cast<uint8_t>(tag);
+      insts[3].src2 = kNoVal;
+      IrCBackendConfig c{};
+      c.naming.default_func_name = "__at_ptr_3";
+      c.naming.default_func_name_len = 10u;
+      const auto res = run_cas(insts, 4u, ret, c);
+      const bool valid = tag == ATOMIC_LDADD || tag == ATOMIC_LDSMAX;
+      assert(res.ok && res.unhandled_op_count == (valid ? 0u : 1u));
+      assert(validate_ir_v2_c_output(res).ok == valid);
+      assert(contains(res.printed, "__atomic_fetch_add(") == (tag == ATOMIC_LDADD));
+      assert(contains(res.printed, "__hex_atomic_rmw(") == !valid);
+      if (tag == ATOMIC_LDSMAX) {
+        assert(contains(res.printed, "__at_ptr_3_1"));
+        assert(contains(res.printed, "__atomic_compare_exchange_n("));
+      }
+    }
   }
 
   // Unused malformed CAS (REG_CLASS_MEM, result not read) still fails closed.

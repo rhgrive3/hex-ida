@@ -1940,7 +1940,7 @@ struct LoweringCtx {
     const CType elem_ty = ctype_for_mem_bytes(bytes, false, false);
     CExpr* ptr = build_atomic_ptr_expr(idx, ins.src0, elem_ty, pc, blk, depth);
     CExpr* val = builder->make_cast(elem_ty, build_val_expr(ins.src1, depth + 1u), pc, blk);
-    const char* fn = "__atomic_fetch_add";
+    const char* fn = nullptr;
     switch (ins.subop) {
       case ATOMIC_LDCLR:
         fn = "__atomic_fetch_and";
@@ -1956,9 +1956,12 @@ struct LoweringCtx {
         fn = "__atomic_exchange_n";
         break;
       case ATOMIC_LDADD:
-      default:
         fn = "__atomic_fetch_add";
         break;
+      default:
+        // D8-R1-004 (test_ir_c_validate_native): tag 255 is unknown.
+        // Never fabricate a fetch-add effect, even for a discarded result.
+        return build_atomic_diag_expr(idx, depth);
     }
     CExpr* order = builder->make_var(atomic_mem_order_name(ins.mem_flags), CType::u(32u), pc, blk);
     CExpr* args[3] = {ptr, val, order};
@@ -2042,10 +2045,10 @@ struct LoweringCtx {
     return true;
   }
 
-  // Display/diagnostic pseudo-C for OP_ATOMIC_CAS that preserves all known fields
+  // Display/diagnostic pseudo-C for OP_ATOMIC_CAS and OP_ATOMIC_RMW that preserves all known fields
   // (subop, mem_bytes, width, mem_flags, ptr, expected, desired) and marks unknown
   // operands explicitly as __hex_unknown while failing closed via unhandled_op_count.
-  CExpr* build_atomic_cas_diag_expr(uint32_t idx, uint32_t depth) const {
+  CExpr* build_atomic_diag_expr(uint32_t idx, uint32_t depth) const {
     const IrInst& ins = insts[idx];
     const uint64_t pc = ins.pc;
     const uint32_t blk = ins.block;
@@ -2065,7 +2068,9 @@ struct LoweringCtx {
         builder->make_const_int(ins.mem_flags, CType::u(32u), false, ins.mem_flags != 0u, pc, blk),
         diag_operand(ins.src0),
         diag_operand(ins.src1),
-        diag_operand(ins.src2)};
+        ins.op == OP_ATOMIC_CAS ? diag_operand(ins.src2) : nullptr};
+    if (ins.op == OP_ATOMIC_RMW)
+      return builder->make_call(hex::StringView("__hex_atomic_rmw", 16u), args, 6u, ty, pc, blk);
     return builder->make_call(hex::StringView("__hex_atomic_cas", 16u), args, 7u, ty, pc, blk);
   }
 
@@ -4770,7 +4775,7 @@ struct LoweringCtx {
         return build_atomic_rmw_expr(idx, depth);
 
       case OP_ATOMIC_CAS:
-        return build_atomic_cas_diag_expr(idx, depth);
+        return build_atomic_diag_expr(idx, depth);
 
       case OP_MEM_LOAD:
       case OP_LOAD: {
@@ -11067,6 +11072,35 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   }
 
   const bool multi_step_frame = frame_steps && frame_gp_mask && lctx.private_stack_bytes;
+  // D8-R1-005 (test_ir_c_validate_native): a function named __at_ptr_3
+  // must not be hidden by an RMW temporary. Apply the same suffix search
+  // to every min/max and CAS name, and reject an exhausted name space.
+  auto atomic_temp_name = [&](const char* prefix, uint32_t id, char (&buf)[32], uint32_t& n) {
+    auto decimal = [&](uint32_t v) {
+      char digits[10];
+      uint32_t count = 0u;
+      do { digits[count++] = static_cast<char>('0' + v % 10u); v /= 10u; } while (v);
+      while (count) buf[n++] = digits[--count];
+    };
+    n = 0u;
+    while (prefix[n]) {
+      if (n >= 17u) return false;  // 10 id digits, '_', 3 suffix digits, NUL
+      buf[n] = prefix[n];
+      ++n;
+    }
+    decimal(id);
+    const uint32_t base = n;
+    for (uint32_t suffix = 0u; suffix < 1000u; ++suffix) {
+      n = base;
+      if (suffix) {
+        buf[n++] = '_';
+        decimal(suffix);
+      }
+      buf[n] = '\0';
+      if (!name_table_has_name(&name_table, buf, n)) return true;
+    }
+    return false;
+  };
   const bool epilogue_frame = frame_epilogue && frame_gp_mask && lctx.private_stack_bytes && !multi_step_frame;
   const bool terminal_frame = frame_gp_mask && lctx.private_stack_bytes && !multi_step_frame && !epilogue_frame;
   const bool entry_frame = resume_frame || terminal_frame || multi_step_frame || epilogue_frame || (guard_prefix && lctx.private_stack_bytes);
@@ -11136,10 +11170,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         auto mk_temp = [&](const char* prefix, CType ty) -> hex::StringView {
           char nb[32];
           uint32_t n = 0u;
-          while (prefix[n] != '\0' && n < 20u) { nb[n] = prefix[n]; ++n; }
-          char db[12]; uint32_t nd = 0u; uint32_t v = i;
-          do { db[nd++] = static_cast<char>('0' + (v % 10u)); v /= 10u; } while (v != 0u);
-          while (nd > 0u) nb[n++] = db[--nd];
+          if (!atomic_temp_name(prefix, i, nb, n)) ++res.unhandled_op_count;
           hex::StringView sv = builder.clone_str(hex::StringView(nb, n));
           if (extra_atomic_decls && extra_atomic_count < extra_atomic_cap) {
             extra_atomic_decls[extra_atomic_count++] = builder.make_decl(sv, ty, nullptr, {}, ins.pc, b, false);
@@ -11213,35 +11244,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           (use_counts[i] == 0u || materialized[i] != 0u);
       char nb[32];
       uint32_t n = 0u;
-      if (cas_sound) {
-        const char* prefix = "__cas_exp_";
-        while (prefix[n] != '\0') { nb[n] = prefix[n]; ++n; }
-        char db[12]; uint32_t nd = 0u; uint32_t v = i;
-        do { db[nd++] = static_cast<char>('0' + (v % 10u)); v /= 10u; } while (v != 0u);
-        while (nd > 0u) nb[n++] = db[--nd];
-        nb[n] = '\0';
-        const uint32_t base_n = n;
-        // Checks func_name and params/locals (not TU-level globals/externs).
-        if (name_table_has_name(&name_table, nb, n)) {
-          bool unique_found = false;
-          for (uint32_t sfx = 1u; sfx < 1000u; ++sfx) {
-            uint32_t pos = base_n;
-            nb[pos++] = '_';
-            uint32_t sv = sfx; uint32_t sn = 0u; char sd[12];
-            do { sd[sn++] = static_cast<char>('0' + (sv % 10u)); sv /= 10u; } while (sv != 0u);
-            while (sn > 0u && pos + 1u < sizeof(nb)) nb[pos++] = sd[--sn];
-            nb[pos] = '\0';
-            n = pos;
-            if (!name_table_has_name(&name_table, nb, n)) {
-              unique_found = true;
-              break;
-            }
-          }
-          if (!unique_found) cas_sound = false;
-        }
-      }
+      if (cas_sound) cas_sound = atomic_temp_name("__cas_exp_", i, nb, n);
       if (!cas_sound) {
-        CExpr* diag = lctx.build_atomic_cas_diag_expr(i, 0u);
+        CExpr* diag = lctx.build_atomic_diag_expr(i, 0u);
         if (materialized[i] != 0u && use_counts[i] != 0u) {
           stmt = builder.make_assign(lctx.make_var_for_inst(i, ins.pc, b), diag, CASSIGN_EQ, ins.pc, b);
         } else {
