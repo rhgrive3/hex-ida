@@ -773,6 +773,73 @@ static void test_import_tail_returns() {
   }
 }
 
+// PR #10186: BL has an X0 carrier even when the declared result is signed W0.
+// Only a direct, unmodified return can inherit that declaration.
+static void test_verified_bl_returns() {
+  constexpr uint32_t save = 0xa9bf7bfdu, restore = 0xa8c17bfdu, ret = 0xd65f03c0u;
+  const uint32_t plain[] = {save, enc_bl(63), restore, ret};
+  const uint32_t widen[] = {save, enc_bl(63), 0x93407c00u, restore, ret}; // sxtw x0,w0
+  const uint32_t narrow[] = {save, enc_bl(63), 0x2a0003e0u, restore, ret}; // mov w0,w0
+  const uint32_t add[] = {save, enc_bl(63), 0x91000400u, restore, ret}; // add x0,x0,#1
+  const uint32_t replace[] = {save, enc_bl(63), enc_movz_w(0u, 42u), restore, ret};
+  // CBZ X3 selects between two distinct exits.
+  const uint32_t mixed[] = {0xb40000a3u, save, enc_bl(62), restore, ret, enc_movz_x(0u, 42u), ret};
+  const uint32_t both[] = {0xb40000a3u, save, enc_bl(62), restore, ret, save, enc_bl(58), restore, ret};
+  constexpr uint8_t inferred = 2u, verified = inferred | 4u;
+  const struct {
+    const uint32_t* words;
+    uint32_t count;
+    const char* name;
+    uint8_t flags;
+    const char* signature;
+    const char* body;
+    const char* caller_ret = nullptr;
+    uint32_t emit = HEX_EMIT_FLAG_NONE;
+  } cases[] = {
+      {plain, 4u, "memcmp", verified, "int32_t wrapper(", "return memcmp("},
+      {plain, 4u, "strlen", verified, "uint64_t wrapper(", "return strlen("},
+      {plain, 4u, "malloc", verified, "void* wrapper(", "return malloc("},
+      {plain, 4u, "free", verified, "void wrapper(", "free("},
+      {plain, 4u, "memcmp", verified, "int32_t wrapper(", " = memcmp(", nullptr, HEX_EMIT_FLAG_RECOMPILE_C},
+      {plain, 4u, "strlen", verified, "uint64_t wrapper(", " = strlen(", nullptr, HEX_EMIT_FLAG_RECOMPILE_C},
+      {plain, 4u, "memcmp", inferred, "int64_t wrapper(", "memcmp("},
+      {plain, 4u, "strlen", 0u, "int64_t wrapper(", "strlen("},
+      {plain, 4u, "opaque", inferred, "int64_t wrapper(", "opaque("},
+      {plain, 4u, "memcmp", verified, "uint64_t wrapper(", "memcmp(", "uint64_t"},
+      {plain, 4u, "memcmp", verified, "void wrapper(", "memcmp(", "void"},
+      {widen, 5u, "memcmp", verified, "int64_t wrapper(", "return (int64_t)memcmp("},
+      {narrow, 5u, "strlen", verified, "uint32_t wrapper(", "(uint32_t)strlen("},
+      {add, 5u, "strlen", verified, "int64_t wrapper(", " + 1;"},
+      {replace, 5u, "memcmp", verified, "uint32_t wrapper(", "return 42;"},
+      {mixed, 7u, "memcmp", verified, "int64_t wrapper(", "return 42;"},
+      {both, 9u, "memcmp", verified, "int32_t wrapper(", "return memcmp("},
+  };
+  for (const auto& c : cases) {
+    hex::Arena emit, scratch;
+    emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+    user->reset();
+    constexpr uint64_t target = kBase + 0x100u;
+    CHECK(user->add_name(target, c.name, std::strlen(c.name)) == HEX_OK);
+    if (c.flags) CHECK(user->add_call_proto(target, 0u, 9u, c.flags, nullptr, 0u) == HEX_OK);
+    if (c.caller_ret) CHECK(user->set_func("wrapper", 7u, c.caller_ret, std::strlen(c.caller_ret)) == HEX_OK);
+    hex::decompiler::DecompSession session{};
+    session.emit = &emit;
+    session.scratch = &scratch;
+    session.uctx = user.get();
+    session.emit_flags = c.emit;
+    CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, c.words, c.count, kBase, "wrapper", 7u) == HEX_OK);
+    const auto& result = session.result;
+    CHECK(str_contains(result.text, result.text_len, (std::string("\n") + c.signature).c_str()));
+    const auto* body = body_text(result.text);
+    CHECK(body && std::strstr(body, c.body));
+    if (std::strncmp(c.signature, "void ", 5u) == 0) CHECK(!std::strstr(body, "return "));
+    if (c.flags == verified) CHECK(result.loss_flags == HEX_DECOMP_LOSS_NONE);
+  }
+}
+
 static void test_budget_and_empty_inputs() {
   hex::Arena out_arena;
   hex::Arena scratch_arena;
@@ -10213,6 +10280,7 @@ int main() {
   test_wide_wrapper_return_requires_both_ret_pieces();
   test_tail_call_return_contract();
   test_import_tail_returns();
+  test_verified_bl_returns();
   test_indirect_branch_uses_select_register_width();
   test_indirect_branch_to_local_page_address();
   test_indirect_branch_self_loop();

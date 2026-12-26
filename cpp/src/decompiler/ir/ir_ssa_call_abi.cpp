@@ -5414,6 +5414,34 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     const auto whole_gp = [](const IrInst& arg) {
       return arg.width == 64u || (arg.op == OP_CONST && arg.width == 32u && arg.imm <= INT32_MAX);
     };
+    // REG-DARWIN-LOADED-D0 (test_darwin_loaded_d0, corpus 1418).
+    // LDR D0,[X8,#off]; STR D0,[SP,#8]; BL exposes the same bits in
+    // two places. The scalar bank writer copies eight bytes and clears
+    // V0.high, exactly as LDR D0 does. Require one live definition for
+    // the frame store and the BL snapshot. No variadic extent is inferred.
+    const auto darwin_loaded_d0 = [&](uint32_t arg, uint32_t call) {
+      const auto& load = fn.insts[arg];
+      const auto& bl = fn.insts[call];
+      const uint64_t pc = load.pc - fn.base_addr;
+      if (load.op != OP_MEM_LOAD || load.width != 64u || load.mem_bytes != 8u ||
+          load.block != bl.block || load.pc >= bl.pc || pc % 4u || pc / 4u >= fn.word_count)
+        return false;
+      const auto& ld = fn.dec[pc / 4u];
+      if (ld.kind != DEC_MEM_LOAD || ld.flags != DEC_FLAG_FP_SIMD || ld.subop ||
+          ld.width != 64u || ld.rd != 0u || ld.addr_mode != ADDR_UNSIGNED_OFFSET)
+        return false;
+      bool stored = false;
+      for (uint32_t j = arg + 1u; j < call; ++j) {
+        const auto& st = fn.insts[j];
+        if (st.dead || st.block != bl.block) continue;
+        if (st.op == OP_CALL || st.op == OP_ICALL) return false;
+        if (st.op == OP_MEM_STORE && st.src1 == arg && st.mem_bytes == 8u &&
+            st.pc > load.pc && st.pc < bl.pc && sp.has_offset(st.src0) &&
+            sp.offset_of(st.src0) >= base && sp.offset_of(st.src0) <= saved_top - 8)
+          stored = true;
+      }
+      return stored;
+    };
     for (uint32_t c = 0u; c < k; ++c) {
       const auto& site = sites[c];
       const auto id = site.call_inst_id;
@@ -5593,7 +5621,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           if (fn.insts[arg].width == 32u) u32_args[c] |= 1u << gp_cnt;
           ++gp_cnt;
         } else if (fn.insts[arg].reg_class == REG_CLASS_VEC) {
-          if (darwin) return 0u;
+          if (darwin && (fp_cnt || !darwin_loaded_d0(arg, id))) return 0u;
           seen_fp = true;
           const uint32_t w = fn.insts[arg].width;
           if (fp_cnt >= 8u || (w != 32u && w != 64u && w != 128u) || snap->vec[fp_cnt] != arg)

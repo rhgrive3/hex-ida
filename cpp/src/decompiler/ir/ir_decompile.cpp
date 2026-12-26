@@ -1666,17 +1666,18 @@ static uint32_t cstr_len_bounded(const char* s, uint32_t cap) {
   return n;
 }
 
-// A sibling branch has no local RET/SSA result, but it forwards the
-// callee's return registers. Recover that shape only from a known ABI,
-// not from pre-branch x0, from the branch encoding, or from a symbol name.
-static CType tail_return_type(const IrV2Inputs& in, const SsaCallSite& site) {
+// Sibling branches and proven direct BL/RET wrappers both forward the
+// callee's return registers. Recover that shape only from a known ABI.
+static CType forwarded_call_return_type(const IrV2Inputs& in, const SsaCallSite& site, bool local_gp) {
   if (!site.has_proto || !in.protos || !in.protos->resolve) return CType::unknown();
   hex::abi::CallPrototype proto{};
   // PR #10186, comment 5057967506 (test_import_tail_returns): naming a
   // B target strlen cannot prove that the wrapper forwards X0.
   if (!in.protos->resolve(in.protos->user, site.target, site.call_inst_id, &proto) ||
       !proto.has_return || proto.name_only) return CType::unknown();
-  if (in.user_ctx) {
+  const bool verified_library = site.library_proto && site.ret_declared && proto.library_proto &&
+      !site.proto_inferred && !site.callee_inferred && !proto.caller_inferred && !proto.callee_inferred;
+  if (!verified_library && in.user_ctx) {
     // #10090, tests/decompiler/arm64-signature-recovery.test.mjs: b memcmp@plt
     // forwards signed W0 and b strlen@plt forwards unsigned X0. The bridge
     // marks even verified imports as inferred so the library table can
@@ -1685,9 +1686,7 @@ static CType tail_return_type(const IrV2Inputs& in, const SsaCallSite& site) {
     constexpr uint8_t kCallerInferred = 2u;
     const auto* context_proto = in.user_ctx->lookup_call_proto(site.target);
     if (context_proto && (context_proto->proto_flags & kCallerInferred) != 0u) {
-      const bool verified_library = site.library_proto && site.ret_declared && proto.library_proto &&
-          !site.proto_inferred && !site.callee_inferred && !proto.caller_inferred && !proto.callee_inferred;
-      if (!verified_library) return CType::unknown();
+      return CType::unknown();
     }
   }
 
@@ -1697,6 +1696,16 @@ static CType tail_return_type(const IrV2Inputs& in, const SsaCallSite& site) {
     return CType::unknown();
   }
   using AbiClass = hex::abi::AbiClass;
+  // PR #10186, test_verified_bl_returns: the default unsigned carrier of
+  // an untyped BL is not evidence for size_t. Require both ABI lookups to
+  // agree on a verified pointer or explicitly signed/unsigned GP result.
+  if (local_gp) {
+    if (!verified_library || ret.bits != site.abi.ret.bits) return CType::unknown();
+    if (ret.abi_class != AbiClass::POINTER &&
+        (ret.abi_class != AbiClass::INTEGER || (ret.bits != 32u && ret.bits != 64u) ||
+         proto.ret.is_signed != (site.abi.ret.is_signed ? hex::abi::TriBool::TRUE_VAL
+                                                       : hex::abi::TriBool::FALSE_VAL))) return CType::unknown();
+  }
   if (ret.is_void) return CType::void_t();
   if (ret.abi_class == AbiClass::POINTER && ret.bits == 64u) {
     return CType::ptr_to(CType::void_t());
@@ -1714,6 +1723,53 @@ static CType tail_return_type(const IrV2Inputs& in, const SsaCallSite& site) {
 
 static bool same_return_type(const CType& a, const CType& b) {
   return a.kind == b.kind && a.width_bits == b.width_bits && a.ptr_depth == b.ptr_depth;
+}
+
+// PR #10186, test_verified_bl_returns: BL memcmp; LDP X29,X30,[SP],#16;
+// RET forwards signed W0. The 64-bit SSA carrier does not imply int64_t.
+// Require the exact call result on every reachable return, without other
+// consumers or conversions (e.g. SXTW X0,W0 establishes a wider result).
+static CType forwarded_library_gp_type(const IrV2Inputs& in, const SsaFunction& fn,
+                                       const SsaCallAbiTable& table, uint32_t returns) {
+  if (!returns || returns > table.count || fn.ret_abi_ambiguous ||
+      fn.ret_gp_x1 != kNoVal || fn.hfa_count) return CType::unknown();
+  CType common = CType::unknown();
+  for (uint32_t i = 0u; i < table.count; ++i) {
+    const auto& site = table.sites[i];
+    const auto id = site.call_inst_id;
+    const auto& call = fn.insts[id];
+    const auto b = call.block;
+    if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET || fn.terms[b].val != id) continue;
+    const auto& ret = site.abi.ret;
+    if (call.dead || call.op != OP_CALL || call.use_count != 1u ||
+        !site.library_proto || !site.has_arg_proto() || site.partial || site.abi.partial ||
+        ret.kind != hex::decomp::ir::CallReturnKind::GPR1 || ret.is_aggregate || ret.partial ||
+        ret.reg_count != 1u || ret.regs[0].bank != hex::abi::RegBank::GP || ret.regs[0].index != 0u ||
+        site.ret_value_count != 1u || site.ret_value_ids[0] != id) return CType::unknown();
+
+    // Check the decoded epilogue too: an optimizer can discard an apparently
+    // redundant MOV W0,W0 that writes the upper half of X0.
+    uint32_t end = fn.blk_end[b];
+    const uint32_t start = fn.blk_start[b];
+    if (end <= start || fn.dec[end - 1u].kind != DEC_RET || fn.dec[end - 1u].rn != 30u)
+      return CType::unknown();
+    for (--end; end > start; --end) {
+      const auto& d = fn.dec[end - 1u];
+      if (d.kind == DEC_BL) break;
+      if (d.kind == DEC_NOP || d.kind == DEC_SP_ADD_IMM || d.kind == DEC_SP_FROM_FP) continue;
+      if (d.rn == 31u && d.rd != 0u &&
+          (d.kind == DEC_MEM_LOAD || (d.kind == DEC_LDP && d.rm != 0u))) continue;
+      return CType::unknown();
+    }
+    if (end == start || fn.dec[end - 1u].pc != call.pc ||
+        fn.dec[end - 1u].target_addr != site.target) return CType::unknown();
+
+    const CType type = forwarded_call_return_type(in, site, true);
+    if (!type.is_known() || (common.is_known() && !same_return_type(common, type))) return CType::unknown();
+    common = type;
+    --returns;
+  }
+  return returns == 0u ? common : CType::unknown();
 }
 
 static uint16_t arm64_long_double_bits(hex::abi::Arm64AbiVariant abi) {
@@ -3163,13 +3219,11 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     }
   }
 
-  bool has_local_return = false;
+  uint32_t local_returns = 0u;
   for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
-    if (fn.cfg.reachable_mask[b] && fn.terms[b].op == TERM_RET) {
-      has_local_return = true;
-      break;
-    }
+    if (fn.cfg.reachable_mask[b] && fn.terms[b].op == TERM_RET) ++local_returns;
   }
+  const bool has_local_return = local_returns != 0u;
   bool has_reachable_tailcall = false;
   for (uint32_t i = 0u; i < table.count; ++i) {
     const IrInst& call = fn.insts[table.sites[i].call_inst_id];
@@ -3192,7 +3246,11 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
                            : fn.ret_is_fp ? CType::f(rw)
                                         : (rw == 32u ? CType::u(32u) : CType::i(rw));
     if (!explicit_return && !fn.ret_is_fp && has_local_return && !has_reachable_tailcall) {
-      if (rw == 64u) {
+      const auto forwarded = forwarded_library_gp_type(in, fn, table, local_returns);
+      if (forwarded.is_known()) {
+        backend_cfg.ret_type = forwarded;
+        backend_cfg.forwards_library_gp = true;
+      } else if (rw == 64u) {
         CAstBuilder ret_builder(&scratch_arena);
         bool all_ptr = true;
         bool saw_ptr = false;
@@ -3296,7 +3354,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     const SsaCallSite& site = table.sites[i];
     const IrInst& call = fn.insts[site.call_inst_id];
     if (call.op != OP_TAILCALL || !fn.cfg.reachable_mask[call.block]) continue;
-    const CType type = tail_return_type(in, site);
+    const CType type = forwarded_call_return_type(in, site, false);
     if (!type.is_known() ||
         (explicit_return && !explicit_tail_return_matches(in.user_ctx, type, in.abi_variant))) {
       unproven_tail_return = true;

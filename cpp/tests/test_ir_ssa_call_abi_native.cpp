@@ -14297,6 +14297,98 @@ original:
   }
 }
 
+// REG-DARWIN-LOADED-D0. The first BL changes both memory and Q0. The next
+// BL must see the loaded payload in D0 and on the stack after the source
+// is cleared. Exercise a NaN payload and negative zero bit for bit.
+static void test_darwin_loaded_d0() {
+  for (unsigned mode = 0u; mode < 9u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(48u), enc_stp_x_off(20u, 19u, 31u, 16u),
+        enc_stp_x_off(29u, 30u, 31u, 32u), enc_add_x_sp(29u, 32u),
+        enc_mov_x(19u, 0u), enc_bl(59),
+        0xfd400260u, 0xfd0007e0u, // ldr d0,[x19] / str d0,[sp,#8]
+        0xf900027fu, // str xzr,[x19]
+        enc_add_x_sp(0u, 8u), enc_bl(118), enc_ldr_x_sp(0u, 8u),
+        enc_ldp_x_off(29u, 30u, 31u, 32u), enc_ldp_x_off(20u, 19u, 31u, 16u),
+        enc_add_sp(48u), enc_ret()};
+    if (mode == 1u) { words[6] = 0xbd400260u; words[7] = 0xbd000be0u; } // S0
+    if (mode == 2u) { words[6] = 0xfd400261u; words[7] = 0xfd0007e1u; } // D1
+    if (mode == 3u) words[7] = enc_str_x_sp(19u, 8u); // unrelated store
+    if (mode == 4u) words[6] = 0xfc400260u; // ldur d0,[x19]
+    if (mode == 5u) words[6] = 0xfd401be0u; // ldr d0,[sp,#48] (caller)
+    if (mode == 6u) words[6] = enc_fmov_d_x(0u, 19u); // no load
+    if (mode == 7u) words[6] = 0xfd400be0u; // ldr d0,[sp,#16] (saved X20)
+    if (mode == 8u) words[8] = 0xfd400660u; // ldr d0,[x19,#8] after STR
+    Built b;
+    build_unproto(b, words, sizeof(words) / sizeof(words[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 2u);
+    CHECK(b.table.resume_bytes == (mode ? 0u : 48u));
+    CHECK(b.table.sites[1].unprototyped_stack_args_unknown && b.table.sites[1].partial);
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r, nullptr, kBase, "loaded_entry");
+    if (mode) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    std::string probe = R"asm(
+.text
+.globl _start, sub_100100, sub_100200
+_start:
+  sub sp, sp, #16
+  sub x28, sp, #48
+  .irp target,original,loaded_entry
+    .irp payload,0x7ff8000000000042,0x8000000000000000
+      ldr x27, =\payload
+      str xzr, [sp]
+      mov x0, sp
+      bl \target
+      ldr x9, [sp]
+      cbnz x9, fail
+      eor x9, x27, #1
+      cmp x0, x9
+      b.ne fail
+    .endr
+  .endr
+  mov x0, #0
+  b done
+fail:
+  mov x0, #1
+done:
+  mov x8, #93
+  svc #0
+sub_100100:
+  str x27, [x0]
+  movi v0.16b, #255
+  ret
+sub_100200:
+  cmp sp, x28
+  b.ne fail
+  add x9, sp, #8
+  cmp x0, x9
+  b.ne fail
+  umov x9, v0.d[1]
+  cbnz x9, fail
+  fmov x9, d0
+  cmp x9, x27
+  b.ne fail
+  ldr x10, [sp, #8]
+  cmp x9, x10
+  b.ne fail
+  eor x9, x9, #1
+  str x9, [x0]
+  ret
+original:
+)asm";
+    for (uint32_t word : words) {
+      if (word == enc_bl(59)) probe += "bl sub_100100\n";
+      else if (word == enc_bl(118)) probe += "bl sub_100200\n";
+      else probe += ".inst " + std::to_string(word) + "\n";
+    }
+    run_entry_probe(r.text, probe.c_str(), false, "sub_100100");
+  }
+}
+
 // #10016 (Round 8 Agent D): Generalized stack-only AAPCS64 resumable frame
 // for fixed-frame functions with stack-derived pointer escapes and/or pre-escape
 // stack stores. Includes negative controls proving caller-stack reads,
@@ -19787,6 +19879,7 @@ int main() {
   test_frame_step_callee_saved_carry();
   test_frame_step_three_block_skip_and_carry_return();
   test_darwin_live_frame();
+  test_darwin_loaded_d0();
   test_resumable_stack_frame();
   test_stack_bridge_more_than_8_mixed_args();
   test_pure_noreturn_frame_record_stack_window();

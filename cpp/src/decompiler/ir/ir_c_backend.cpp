@@ -11498,6 +11498,20 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               piece_lhs, fld, CASSIGN_EQ, ins.pc, b);
         }
       } else if (materialized[i] != 0u && use_counts[i] > 0u) {
+        // PR #10186, test_verified_bl_returns: the sole use is RET. The
+        // temporary and call must agree with the declaration, otherwise
+        // a negative memcmp result passes through an unsigned temporary.
+        if (config.forwards_library_gp && use_counts[i] == 1u &&
+            input.block_terms[b].op == TERM_RET && input.block_terms[b].val == i &&
+            call_site && call_site->library_proto && call_e && call_e->call_sig) {
+          const auto& type = call_e->call_sig->ret_type;
+          if (!upgraded_var_types_map.set(scratch_arena, i, type, &upgraded_oom)) {
+            res.arena_oom = true;
+            res.arena_bytes_used = out_arena.used() - arena_start;
+            return res;
+          }
+          call_e->type = type;
+        }
         CExpr* lhs = lctx.make_var_for_inst(i, ins.pc, b);
         if (void_self_gp_use(i)) {
           blk_stmts[b][blk_stmt_written[b]++] = builder.make_expr_stmt(call_e, ins.pc, b);

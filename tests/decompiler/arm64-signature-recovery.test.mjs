@@ -33,8 +33,52 @@ function parseSignature(sigLine) {
   return { retType, name, params };
 }
 
-test('1. real ARM64 -O2 ELF: recovers parameter counts and non-void return types', { skip: !hasAArch64Gcc() }, async () => {
+// PR #10186: the same wrappers compiled without sibling-call optimization
+// have a real BL, a frame restore and RET. Exercise the emitted C on AArch64.
+async function verifyBlReturns(dir, cPath) {
+  const so = path.join(dir, 'calls.so');
+  execFileSync('aarch64-linux-gnu-gcc', ['-O2', '-fno-optimize-sibling-calls', '-shared', '-fPIC', '-o', so, cPath]);
+  const product = await openProduct(so);
+  const emitted = [];
+  try {
+    const page = await product.query.functions(await product.query.snapshot(), {}, { offset: 0, limit: 1000 });
+    for (const [name, ret, call] of [
+      ['func_tail_passthru', 'int32_t', 'memcmp'],
+      ['func_tail_strlen', 'uint64_t', 'strlen'],
+    ]) {
+      const fn = page.value.find((f) => f.name === name);
+      assert.ok(fn, `compiled function ${name} not found in ELF`);
+      const { value } = await product.query.decompile(await product.query.snapshot(), fn.address);
+      assert.equal(value.wasmAccelerated, true);
+      assert.equal(parseSignature(value.lines.find((l) => l.kind === 'sig').text).retType, ret);
+      assert.match(value.pseudocode, new RegExp(`\\breturn ${call}\\(`));
+      emitted.push(value.pseudocode);
+    }
+  } finally {
+    await product.close();
+  }
+  // A stub can supply a full-width size_t without a multi-gigabyte buffer.
+  const exe = path.join(dir, 'roundtrip');
+  execFileSync('aarch64-linux-gnu-gcc', ['-std=gnu11', '-O2', '-fno-builtin', '-static', '-x', 'c', '-', '-o', exe], {
+    input: `
+#include <string.h>
+#define strlen test_length
+${emitted.join('\n')}
+#undef strlen
+__SIZE_TYPE__ test_length(const char *s) { return *s == 'a' ? UINT64_MAX : 0; }
+int main(void) {
+  uintptr_t a = (uintptr_t)"a", b = (uintptr_t)"b";
+  return func_tail_passthru(a, b, 1) >= 0 || func_tail_passthru(b, a, 1) <= 0 ||
+         func_tail_passthru(a, a, 1) != 0 || func_tail_strlen(a) != UINT64_MAX || func_tail_strlen(b) != 0;
+}
+`,
+  });
+  execFileSync('qemu-aarch64', [exe]);
+}
+
+test('1. real ARM64 -O2 ELF: recovers parameter counts and non-void return types', { skip: !hasAArch64Gcc() }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arm64-sig-recovery-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const cPath = path.join(dir, 'sig_cases.c');
   const soPath = path.join(dir, 'sig_cases.so');
   fs.writeFileSync(cPath, `
@@ -126,8 +170,8 @@ int func_tail_unknown(const char *s) {
     }
   } finally {
     await product.close();
-    fs.rmSync(dir, { recursive: true, force: true });
   }
+  await verifyBlReturns(dir, cPath);
 });
 
 test('#10090: a strlen name alone cannot prove a tail return', () => {

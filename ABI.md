@@ -35,6 +35,12 @@
 - `hex_engine_decompile_set_rodata_slice`, `hex_engine_decompile_clear_rodata_slice`
 - `hex_set_runtime_profile`, `hex_get_runtime_profile`, `hex_get_runtime_limits`
 
+#### ARM64 call results and Darwin arguments
+
+A direct `BL` to a verified library import can supply the enclosing function's integer or pointer return type when every reachable return forwards the same type unchanged. The engine checks both the SSA result and the decoded instructions before `RET`. A conversion, an unrelated exit or a user-supplied return type prevents this inference. See `test_verified_bl_returns`.
+
+For Darwin C calls in a verified fixed frame, a scalar `LDR D0` can supply both a register argument and an eight-byte frame store. The call snapshot and store must refer to the same live value. Replay preserves its bits and clears the upper lane of V0. The variadic argument extent remains unknown. See `test_darwin_loaded_d0`.
+
 #### ARM64 receiver evidence
 
 `hex_engine_user_ctx_set_flags(uint32_t flags, const char* cxx_this_class, uint32_t cxx_this_class_len)` accepts a class name and an optional ARM64 receiver binding. Bit 2 enables the binding. Bits 8–12 hold the X register number. X0–X7 map to `a1`–`a8` and Swift X20 maps to `swift_self`. A missing class or a clear bit 2 leaves this binding inactive. Bits 0 and 1 retain their Objective-C syntax and beginner-mode meanings.
