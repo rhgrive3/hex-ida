@@ -486,7 +486,9 @@ int32_t hex_auto_rtti_slots(uint8_t* block,U bytes,U n,U guaranteed,U stride,U e
     A raw=0;
     __builtin_memcpy(&raw,src+i*stride,stride);
     bool bind=false;
-    const A target=space.decode(raw,table+4*i,bind);
+    // B9-002: REL32 in slot 1 with stride 8 is relative to table+8
+    // (arm64_scan_contracts), even though only four offset bytes are used.
+    const A target=space.decode(raw,table+stride*i,bind);
     if(!bind && (!target || (hi>lo?target<lo || target>=hi:!space.known(target)))) {
       if(i>=guaranteed) break;
       continue;

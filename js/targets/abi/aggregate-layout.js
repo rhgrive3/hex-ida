@@ -507,8 +507,8 @@ function explicitFpWidthMismatch(member, longDoubleBits) {
   const spelling = raw.toLowerCase().replace(/\b(?:const|volatile|restrict|__restrict|__restrict__)\b/g, ' ').trim().replace(/\s+/g, ' ');
   let width;
   if (/^(?:_float16|__fp16|float16_t|half|fp16|f16)$/.test(spelling)) width = 16;
-  else if (/^(?:float|float32_t|f32|binary32)$/.test(spelling)) width = 32;
-  else if (/^(?:double|float64_t|f64|binary64)$/.test(spelling)) width = 64;
+  else if (/^(?:float|float_t|float32_t|f32|binary32)$/.test(spelling)) width = 32;
+  else if (/^(?:double|double_t|float64_t|f64|binary64)$/.test(spelling)) width = 64;
   else if (spelling === 'long double') width = longDoubleBits;
   else if (/^(?:_float128|__float128|float128_t|f128|binary128)$/.test(spelling)) width = 128;
   return width !== undefined && (member.bits !== width || member.bytes !== width / 8);
@@ -600,7 +600,7 @@ function normalizedTypeSpelling(raw) {
 }
 function knownFpScalarSpelling(member) {
   const s = normalizedTypeSpelling(member.type);
-  return s !== null && /^(?:_float16|__fp16|float16_t|half|fp16|f16|bfloat16_t|__bf16|float|float32_t|f32|binary32|_float32|double|float64_t|f64|binary64|_float64|long double|_float128|__float128|float128_t|f128|binary128)$/.test(s);
+  return s !== null && /^(?:_float16|__fp16|float16_t|half|fp16|f16|bfloat16_t|__bf16|float|float_t|float32_t|f32|binary32|_float32|double|double_t|float64_t|f64|binary64|_float64|long double|_float128|__float128|float128_t|f128|binary128)$/.test(s);
 }
 const SIMD_VECTOR_LANE_WIDTHS = Object.freeze({
   simd_char8:64, simd_uchar8:64, simd_short4:64, simd_ushort4:64, simd_half4:64,
@@ -631,9 +631,9 @@ export function nestedMemberTreeSome(member, predicate) {
 export function nestedVectorLeafNode(node) {
   return layoutChildMembers(node).length === 0 && knownVectorLaneWidth(node) !== undefined;
 }
-// Infer a bank only for a nested union whose alternatives and surrounding
-// members all establish a compatible typed lane. Untyped descriptors still
-// require an explicit ABI hint; shape alone cannot establish FP vs GP.
+// ARM64-ABI-R1-002: a complete flat {float a,b,c} supplies an HFA
+// without a hint. Equal widths without typed leaves do not establish a bank
+// (arm64-abi-wasm-js-conformance.test.mjs).
 export function inferNestedUnionHomogeneousKind(layout, longDoubleBits = 128) {
   if (!layout || layout.padding.length || !layout.leafMembers.length || layout.leafMembers.length > 4) return null;
   let hasUnion = false;
@@ -652,13 +652,14 @@ export function inferNestedUnionHomogeneousKind(layout, longDoubleBits = 128) {
     }
     const leaf = layoutSizedMember(node);
     const spelling = normalizedTypeSpelling(leaf.type);
-    fp = fp && !!spelling && /^(?:_float16|__fp16|float16_t|half|fp16|f16|float|float32_t|f32|binary32|double|float64_t|f64|binary64|long double|_float128|__float128|float128_t|f128|binary128)$/.test(spelling)
+    fp = fp && !!spelling && /^(?:_float16|__fp16|float16_t|half|fp16|f16|float|float_t|float32_t|f32|binary32|double|double_t|float64_t|f64|binary64|long double|_float128|__float128|float128_t|f128|binary128)$/.test(spelling)
       && !explicitFpWidthMismatch(leaf,longDoubleBits) && !explicitNonFpMember(leaf);
     vec = vec && (leaf.bits === 64 || leaf.bits === 128) && knownVectorLaneWidth(leaf) === leaf.bits && !explicitNonVectorMember(leaf);
   }
   layout.members.forEach(visit);
   const first = layout.leafMembers[0];
-  if (!hasUnion || layout.bits !== first.bits * layout.leafMembers.length ||
+  const flatFp = fp && layout.members.every(member => layoutChildMembers(member).length === 0);
+  if ((!hasUnion && !flatFp) || layout.bits !== first.bits * layout.leafMembers.length ||
       layout.bytes !== first.bytes * layout.leafMembers.length ||
       first.bits !== first.bytes * 8 ||
       !layout.leafMembers.every((m,i)=>m.bits===first.bits && m.bytes===first.bytes && m.byteOffset===i*first.bytes)) return null;

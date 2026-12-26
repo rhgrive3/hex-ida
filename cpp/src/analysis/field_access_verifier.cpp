@@ -1,5 +1,7 @@
 #include "analysis/field_access_verifier.hpp"
 
+#include "targets/arm64_decode.hpp"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -538,8 +540,6 @@ HexFieldVerifyRes verify_arm64(
     res.match_insn_off = HEX_FIELD_NO_MATCH_OFF;
     return res;
   }
-  gp[self_reg] = make_self(0);
-
   // Set incoming setter value argument registers based on calling convention.
   if (req.call_conv == HEX_FIELD_CC_SWIFT) {
     gp[0] = make_arg_val();
@@ -552,6 +552,10 @@ HexFieldVerifyRes verify_arm64(
     gp[2] = make_arg_val();
     fp[0] = make_arg_val();
   }
+
+  // B2-004 (test_arm64_effective_addresses): explicit ObjC self=x2
+  // takes priority over the convention's default value argument.
+  gp[self_reg] = make_self(0);
 
   const uint8_t default_direct_via = direct_via_for_cc(req.call_conv);
   const uint32_t total_words = code_len / 4u;
@@ -743,7 +747,13 @@ HexFieldVerifyRes verify_arm64(
       const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
       const uint8_t rd = static_cast<uint8_t>(w & 31u);
       if (rd < 31u) {
-        if (rn == 31u) {
+        // B2-002 (test_arm64_effective_addresses): ADD W8,W0,#16 loses
+        // self's high half. Only constants survive as zero-extended words.
+        if (!(w >> 31)) {
+          gp[rd] = gp[rn].kind == ValKind::kConstImm
+              ? make_const(uint32_t(gp[rn].val) + uint32_t(delta), gp[rn].from_ivar)
+              : make_unknown();
+        } else if (rn == 31u) {
           // Pointer into stack frame (e.g. struct arg address for objc_copyStruct)
           gp[rd] = make_arg_ptr();
         } else if (gp[rn].kind == ValKind::kSelfPlusOff) {
@@ -855,116 +865,77 @@ HexFieldVerifyRes verify_arm64(
       continue;
     }
 
-    // 12. LDR/STR (unsigned offset), LDUR/STUR (unscaled), LDR/STR (register offset)
-    const bool is_uimm_ls = ((w & 0x3B000000u) == 0x39000000u);
-    const bool is_unscaled_ls = ((w & 0x3B200C00u) == 0x38000000u);
-    const bool is_reg_ls = ((w & 0x3B200C00u) == 0x38200800u);
-    if (is_uimm_ls || is_unscaled_ls || is_reg_ls) {
-      const uint8_t size_bits = static_cast<uint8_t>((w >> 30) & 3u);
-      const uint8_t is_fp = static_cast<uint8_t>((w >> 26) & 1u);
-      const uint8_t opc = static_cast<uint8_t>((w >> 22) & 3u);
-      const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
-      const uint8_t rt = static_cast<uint8_t>(w & 31u);
-
-      // PRFM / PRFUM (prefetch): is_fp == 0, size_bits == 3, opc == 2 -> NOP
-      if (is_fp == 0u && size_bits == 3u && opc == 2u) {
-        continue;
+    // 12. Single and paired loads/stores. Use the engine's transfer
+    // validity, widths and displacements. B2-008: STGP [X0,#16] stores
+    // two 8-byte fields at +16,+24 (test_arm64_effective_addresses).
+    if ((w & 0x3B000000u) == 0x39000000u || (w & 0x3B200000u) == 0x38000000u ||
+        (w & 0x3B200C00u) == 0x38200800u || (w & 0x3A000000u) == 0x28000000u) {
+      HexArm64MemAccess mem{};
+      if (!hex_arm64_memory_access(w, &mem) || mem.prefetch) continue;
+      const uint8_t rn = mem.base;
+      const RegVal base = gp[rn];
+      const bool wb = mem.mode == HEX_ARM64_MEM_MODE_PRE || mem.mode == HEX_ARM64_MEM_MODE_POST;
+      if (wb && !mem.vector && rn < 31u && (rn == mem.reg || (mem.pair && rn == mem.reg2))) {
+        // Constrained unpredictable overlapping writeback cannot prove a field.
+        st.hit_partial = true;
+        break;
       }
-
-      bool is_store = false;
-      uint32_t scale = size_bits;
-      if (is_fp != 0u) {
-        const bool is_128 = ((opc & 2u) != 0u && size_bits == 0u);
-        is_store = ((opc & 1u) == 0u);
-        scale = is_128 ? 4u : size_bits;
-      } else {
-        is_store = (opc == 0u);
-      }
-      const uint16_t width = static_cast<uint16_t>(1u << scale);
-
-      // Compute effective address relative to self or global VA.
-      bool is_self_mem = false;
-      int64_t eff_off = 0;
-      uint8_t from_ivar = 0u;
-      bool is_global_mem = false;
-      uint64_t global_va = 0ULL;
-
-      if (rn < 31u) {
-        if (is_uimm_ls) {
-          const uint64_t imm12 = static_cast<uint64_t>((w >> 10) & 0xFFFu);
-          const int64_t disp = static_cast<int64_t>(imm12 << scale);
-          if (gp[rn].kind == ValKind::kSelfPlusOff) {
-            is_self_mem = true;
-            eff_off = wrapping_add_i64(gp[rn].val, disp);
-            from_ivar = gp[rn].from_ivar;
-          } else if (gp[rn].kind == ValKind::kPageAddr) {
-            if (add_va_signed(gp[rn].va, disp, global_va)) {
-              is_global_mem = true;
-            }
-          }
-        } else if (is_unscaled_ls) {
-          const int64_t disp = sign_extend((w >> 12) & 0x1FFu, 9u);
-          if (gp[rn].kind == ValKind::kSelfPlusOff) {
-            is_self_mem = true;
-            eff_off = wrapping_add_i64(gp[rn].val, disp);
-            from_ivar = gp[rn].from_ivar;
-          } else if (gp[rn].kind == ValKind::kPageAddr) {
-            if (add_va_signed(gp[rn].va, disp, global_va)) {
-              is_global_mem = true;
-            }
-          }
-        } else {
-          // Register offset: [rn, rm{, extend/shift}]
-          const uint8_t rm = static_cast<uint8_t>((w >> 16) & 31u);
-          const uint8_t s_bit = static_cast<uint8_t>((w >> 12) & 1u);
-          const uint32_t idx_shift = (s_bit != 0u) ? scale : 0u;
-          const RegVal idx_val = (rm < 31u) ? gp[rm] : make_const(0);
-          if (gp[rn].kind == ValKind::kSelfPlusOff && idx_val.kind == ValKind::kConstImm) {
-            const int64_t disp = static_cast<int64_t>(static_cast<uint64_t>(idx_val.val) << idx_shift);
-            is_self_mem = true;
-            eff_off = wrapping_add_i64(gp[rn].val, disp);
-            from_ivar = gp[rn].from_ivar | idx_val.from_ivar;
-          }
+      // B2-003: LDP [X8],#32 reads +0,+8, then advances X8 by 32.
+      // PRE uses the updated address (test_arm64_effective_addresses).
+      int64_t disp = mem.mode == HEX_ARM64_MEM_MODE_POST ? 0 : mem.disp;
+      uint8_t from_ivar = base.from_ivar;
+      bool known_disp = mem.has_disp;
+      if (mem.indexed) {
+        const RegVal index = mem.reg2 == 31u ? make_const(0) : gp[mem.reg2];
+        known_disp = index.kind == ValKind::kConstImm;
+        if (known_disp) {
+          // B2-001: W1=~0 with SXTW #3 is -8, not 0x7fffffff8.
+          // The shared decoder rejects option<1> == 0 and supplies the
+          // size shift. test_arm64_effective_addresses covers each bit.
+          uint64_t value = static_cast<uint64_t>(index.val);
+          const uint32_t option = (w >> 13) & 7u;
+          if (option == 2) value = uint32_t(value);
+          if (option == 6) value = static_cast<uint64_t>(sign_extend(value, 32));
+          disp = static_cast<int64_t>(value << mem.disp);
+          from_ivar |= index.from_ivar;
         }
       }
-
-      if (is_store) {
-        if (is_self_mem) {
-          if (from_ivar != 0u) st.flags |= HEX_FIELD_RES_FLAG_INDEXED_RESOLVED;
-          if (eff_off == req.target_offset) {
-            const RegVal src = (is_fp != 0u) ? fp[rt] : (rt < 31u ? gp[rt] : make_const(0));
-            const bool from_arg = (src.kind == ValKind::kArgValue);
-            const uint8_t acc_via = (from_ivar != 0u) ? HEX_VIA_INDEXED_IVAR : default_direct_via;
-            st.note_setter(width, acc_via, from_arg, insn_off, pc);
-          } else {
-            st.others.add(eff_off);
-          }
-        }
-      } else {
-        // Load
+      const uint16_t width = mem.element_size;
+      for (unsigned lane = 0; lane < (mem.pair ? 2u : 1u); ++lane) {
+        const uint8_t rt = lane ? mem.reg2 : mem.reg;
+        RegVal& reg = mem.vector ? fp[rt] : gp[rt];
         RegVal loaded = make_unknown();
-        if (is_self_mem) {
-          if (from_ivar != 0u) st.flags |= HEX_FIELD_RES_FLAG_INDEXED_RESOLVED;
-          if (eff_off == req.target_offset) {
-            const uint8_t acc_via = (from_ivar != 0u) ? HEX_VIA_INDEXED_IVAR : default_direct_via;
+        const int64_t delta = wrapping_add_i64(disp, lane * width);
+        if (known_disp && base.kind == ValKind::kSelfPlusOff) {
+          const int64_t offset = wrapping_add_i64(base.val, delta);
+          if (from_ivar) st.flags |= HEX_FIELD_RES_FLAG_INDEXED_RESOLVED;
+          const uint8_t via = from_ivar ? HEX_VIA_INDEXED_IVAR : default_direct_via;
+          if (offset != req.target_offset) {
+            st.others.add(offset);
+          } else if (mem.store) {
+            st.note_setter(width, via, reg.kind == ValKind::kArgValue, insn_off, pc);
+          } else {
             st.record_match_site(insn_off, pc);
-            loaded = make_loaded_target(width, acc_via, from_ivar);
-          } else {
-            st.others.add(eff_off);
+            loaded = make_loaded_target(width, via, from_ivar);
           }
-        } else if (is_global_mem && is_fp == 0u) {
-          int64_t ivar_off = 0;
-          if (lookup_ivar_offset(ivar_offsets, ivar_offset_count, global_va, ivar_off)) {
-            loaded = make_const(ivar_off, 1u);
-          } else {
-            loaded = make_loaded_va(global_va);
+        } else if (known_disp && mem.load && !mem.vector && base.kind == ValKind::kPageAddr) {
+          uint64_t addr;
+          int64_t ivar_off;
+          if (add_va_signed(base.va, delta, addr)) {
+            loaded = lookup_ivar_offset(ivar_offsets, ivar_offset_count, addr, ivar_off)
+                ? make_const(ivar_off, 1u) : make_loaded_va(addr);
           }
         }
-
-        if (is_fp != 0u) {
-          fp[rt] = loaded;
-        } else if (rt < 31u) {
-          gp[rt] = loaded;
+        if (mem.load && (mem.vector || rt < 31u)) reg = loaded;
+      }
+      if (wb && rn < 31u) {
+        uint64_t addr;
+        if (base.kind == ValKind::kSelfPlusOff) {
+          gp[rn] = make_self(wrapping_add_i64(base.val, mem.disp), base.from_ivar);
+        } else if (base.kind == ValKind::kPageAddr && add_va_signed(base.va, mem.disp, addr)) {
+          gp[rn] = make_page_addr(addr);
+        } else {
+          gp[rn] = make_unknown();
         }
       }
       continue;
@@ -1005,73 +976,7 @@ HexFieldVerifyRes verify_arm64(
       continue;
     }
 
-    // 14. LDP / STP (load/store pair — ignore stack frame save/restore when rn == 31)
-    if ((w & 0x3A000000u) == 0x28000000u) {
-      const uint8_t opc = static_cast<uint8_t>((w >> 30) & 3u);
-      const uint8_t is_fp = static_cast<uint8_t>((w >> 26) & 1u);
-      const uint8_t is_load = static_cast<uint8_t>((w >> 22) & 1u);
-      const uint8_t rt2 = static_cast<uint8_t>((w >> 10) & 31u);
-      const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
-      const uint8_t rt1 = static_cast<uint8_t>(w & 31u);
-      const uint32_t scale = (is_fp != 0u) ? (opc + 2u) : ((opc == 2u) ? 3u : 2u);
-      if (scale <= 4u) {
-        const uint16_t width = static_cast<uint16_t>(1u << scale);
-        const int64_t disp = sign_extend((w >> 15) & 0x7Fu, 7u) * static_cast<int64_t>(width);
-        if (rn < 31u && gp[rn].kind == ValKind::kSelfPlusOff) {
-          const int64_t off1 = wrapping_add_i64(gp[rn].val, disp);
-          const int64_t off2 = wrapping_add_i64(off1, static_cast<int64_t>(width));
-          const uint8_t from_ivar = gp[rn].from_ivar;
-          const uint8_t acc_via = (from_ivar != 0u) ? HEX_VIA_INDEXED_IVAR : default_direct_via;
-          if (is_load != 0u) {
-            RegVal v1 = make_unknown();
-            RegVal v2 = make_unknown();
-            if (off1 == req.target_offset) {
-              st.record_match_site(insn_off, pc);
-              v1 = make_loaded_target(width, acc_via, from_ivar);
-            } else {
-              st.others.add(off1);
-            }
-            if (off2 == req.target_offset) {
-              st.record_match_site(insn_off, pc);
-              v2 = make_loaded_target(width, acc_via, from_ivar);
-            } else {
-              st.others.add(off2);
-            }
-            if (is_fp != 0u) {
-              fp[rt1] = v1;
-              fp[rt2] = v2;
-            } else {
-              if (rt1 < 31u) gp[rt1] = v1;
-              if (rt2 < 31u) gp[rt2] = v2;
-            }
-          } else {
-            const RegVal s1 = (is_fp != 0u) ? fp[rt1] : (rt1 < 31u ? gp[rt1] : make_const(0));
-            const RegVal s2 = (is_fp != 0u) ? fp[rt2] : (rt2 < 31u ? gp[rt2] : make_const(0));
-            if (off1 == req.target_offset) {
-              st.note_setter(width, acc_via, s1.kind == ValKind::kArgValue, insn_off, pc);
-            } else {
-              st.others.add(off1);
-            }
-            if (off2 == req.target_offset) {
-              st.note_setter(width, acc_via, s2.kind == ValKind::kArgValue, insn_off, pc);
-            } else {
-              st.others.add(off2);
-            }
-          }
-        } else if (is_load != 0u && rn != 31u) {
-          if (is_fp != 0u) {
-            fp[rt1] = make_unknown();
-            fp[rt2] = make_unknown();
-          } else {
-            if (rt1 < 31u) gp[rt1] = make_unknown();
-            if (rt2 < 31u) gp[rt2] = make_unknown();
-          }
-        }
-      }
-      continue;
-    }
-
-    // 15. Any other GP data-processing instruction conservatively clobbers Rd.
+    // 14. Any other GP data-processing instruction conservatively clobbers Rd.
     // Most ARM64 DP instructions place destination in bits 4..0.
     const uint8_t rd = static_cast<uint8_t>(w & 31u);
     if (rd < 31u && ((w & 0x1C000000u) == 0x10000000u || (w & 0x0E000000u) == 0x0A000000u)) {

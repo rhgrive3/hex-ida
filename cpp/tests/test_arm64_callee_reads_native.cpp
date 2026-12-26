@@ -49,6 +49,10 @@ static void test_register_reads() {
   }
   CHECK(!prove({0xDAC10020u, 0xD65F03C0u}).never_reads_gp(1u)); // PACIA X0,X1
   CHECK(!prove({0x9AC13040u, 0xD65F03C0u}).never_reads_gp(1u)); // PACGA X0,X2,X1
+  // DEC-R9-001: PACGA X2,X3,X4 writes X2 without consuming the old value.
+  const auto ga = prove({0x9AC43062u, 0xD65F03C0u});
+  CHECK(ga.never_reads_gp(2u) && !ga.never_reads_gp(3u) && !ga.never_reads_gp(4u));
+  CHECK(!prove({0x9AC43042u, 0xD65F03C0u}).never_reads_gp(2u)); // Rd aliases Rn
   // add x0,x0,x2; ret
   Arm64CalleeReads r = prove({0x8B020000u, 0xD65F03C0u});
   CHECK(!r.never_reads_gp(0u) && r.never_reads_gp(1u) && !r.never_reads_gp(2u) && r.never_reads_gp(8u));

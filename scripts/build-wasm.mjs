@@ -198,7 +198,6 @@ const OPTIONAL_TARGET_SRCS = [
 
 const OPTIONAL_RUNTIME_SRCS = [
   'cpp/src/engine_runtime.cpp',
-  'cpp/src/runtime/engine_runtime.cpp',
 ];
 
 // REG-WASM-SIZE-HEADROOM: the 4 MiB raw cap was hit twice (PR #10016: 4,194,430
@@ -394,7 +393,6 @@ function buildHexEngineUnified(tmpDir) {
   }
   // Phase 6b: legacy specialized passes (kPasses[0..11], arm64_general_emit) are retired;
   // only cpp/src/decompiler/passes/arm64_ir_pipeline.cpp is explicitly listed in HEX_ENGINE_CPP_SRCS.
-  const hasDecompPasses = true;
   for (const rel of OPTIONAL_RUNTIME_SRCS) {
     const abs = path.join(ROOT, rel);
     if (fs.existsSync(abs)) {
@@ -630,7 +628,6 @@ function buildHexEngineUnified(tmpDir) {
     '-fno-rtti',
     '-mbulk-memory',
     '-DHEX_UNIFIED_WASM=1',
-    ...(hasDecompPasses ? ['-DHEX_HAS_DECOMP_PASSES=1'] : []),
     `-I${path.join(ROOT, 'cpp/include')}`,
     `-I${path.join(ROOT, 'cpp/src')}`,
   ];

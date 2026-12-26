@@ -85,6 +85,77 @@ static void init_arena(uint8_t* storage, size_t cap, hex::Arena& arena) {
   arena.init_fixed(storage, cap);
 }
 
+// B6-003/005/006: the signed NEG overflow domain is a singleton. Check
+// the actual printed expression against the exact 64-bit modular result
+// as a C constant expression, with overflow diagnostics promoted to errors.
+static void test_integer_grouping_and_literals() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+  auto print = [&](CExpr* expr) {
+    const auto pr = print_c_expr(arena, expr);
+    assert(pr.ok && !pr.truncated);
+    return std::string(pr.text);
+  };
+  const CType u64 = CType::u(64u), i64 = CType::i(64u);
+  constexpr uint64_t high = UINT64_C(1) << 63;
+  std::string tu = "#include <stdint.h>\n";
+  for (uint64_t n : {high - 1u, high, UINT64_MAX}) {
+    const auto literal = print(b.make_const_int(n, u64, false, false));
+    assert(literal == std::to_string(n) + (n >= high ? "ULL" : ""));
+    tu += "_Static_assert(" + literal + " == " + std::to_string(n) + "ULL, \"decimal\");\n";
+  }
+  // REG-PRINT-NEG-MIN: a hexadecimal preference must not make NEG X
+  // produce an unsigned token when its result is signed.
+  for (bool hex : {false, true}) {
+    auto* minimum = b.make_const_int(high, i64, true, hex);
+    for (CType result : {i64, u64}) {
+      const auto neg = print(b.make_unary(CUN_NEG, minimum, result));
+      tu += "_Static_assert((uint64_t)(" + neg + ") == 0ULL - 9223372036854775808ULL, \"NEG X\");\n";
+      tu += "_Static_assert((" + neg + ") < 0 == " + (result.kind == CTYPE_INT ? "1" : "0") + ", \"sign\");\n";
+    }
+  }
+  // REG-PRINT-U64-CMP: the unsigned conversion of -1 is UINT64_MAX.
+  auto* s = b.make_var("s", i64);
+  tu += "#define s ((int64_t)-1)\n";
+  for (uint64_t n : {uint64_t{0}, uint64_t{17}, high - 1u, high, UINT64_MAX}) {
+    auto* k = b.make_const_int(n, u64, false, false);
+    const auto gt = print(b.make_compare(CCMP_GT, k, s));
+    const auto le = print(b.make_compare(CCMP_LE, s, k));
+    tu += "_Static_assert(!(" + gt + "), \"unsigned left\");\n";
+    tu += "_Static_assert((" + le + ") == " + (n == UINT64_MAX ? "1" : "0") + ", \"unsigned right\");\n";
+  }
+  auto* k = b.make_const_int(17, u64, false, false);
+  assert(print(b.make_compare(CCMP_GT, k, b.make_var("u", u64))) == "17 > u");
+  assert(print(b.make_compare(CCMP_GT, b.make_const_int(17, i64), s)) == "17 > s");
+  // REG-PRINT-BIT-GROUP: the inner uint32_t result must zero extend.
+  auto* a = b.make_var("a", u64);
+  auto* x = b.make_var("b", CType::i(32));
+  auto* y = b.make_var("c", CType::u(32));
+  tu += "#define a UINT64_C(0)\n#define b ((int32_t)-1)\n#define c UINT32_C(0)\n";
+  for (auto op : {CBIN_BIT_XOR, CBIN_BIT_OR, CBIN_BIT_AND}) {
+    auto* rhs = b.make_binary(op, x, y, CType::u(32));
+    const auto expr = print(b.make_binary(op, a, rhs, u64));
+    assert(expr.find("(b ") != std::string::npos);
+    tu += "_Static_assert((" + expr + ") == " + (op == CBIN_BIT_AND ? "0" : "UINT32_MAX") +
+          ", \"inner promotion\");\n";
+  }
+  assert(print(b.make_binary(CBIN_LOG_AND, a, b.make_binary(CBIN_LOG_AND, x, y))) == "a && b && c");
+  assert(print(b.make_unary(CUN_NEG, b.make_const_int(high + 1u, i64, true, false))) == "-(-9223372036854775807)");
+  for (CType t : {CType::i(32u), i64}) {
+    auto* a = b.make_var("a", t);
+    auto* x = b.make_var("b", t);
+    auto* y = b.make_var("c", t);
+    for (auto op : {CBIN_ADD, CBIN_MUL}) {
+      auto* rhs = b.make_binary(op, x, y, t);
+      assert(print(b.make_binary(op, a, rhs, t)) == (op == CBIN_ADD ? "a + (b + c)" : "a * (b * c)"));
+    }
+  }
+  assert(check_c_syntax_cc("gcc", tu.c_str(), "-std=c11", "-pedantic-errors -Werror=overflow"));
+  assert(check_c_syntax_cc("clang", tu.c_str(), "-std=c11", "-pedantic-errors -Werror=integer-overflow"));
+}
+
 static void test_minimal_parens_and_casts() {
   static uint8_t buf[256 * 1024];
   hex::Arena arena;
@@ -4886,6 +4957,14 @@ static void test_r15_agent_p_fixes() {
     return {st, (res.text && res.text_len) ? std::string(res.text, res.text_len) : std::string()};
   };
 
+  // REG-PRINT-U64-CMP: CMP X0,#17 / CSET W0,LT / RET is signed.
+  {
+    const uint32_t words[] = {0xf100441fu, 0x1a9fa7e0u, 0xd65f03c0u};
+    const auto [st, txt] = run_ir_v2_recompile(words, 3u, 0x1000u, "lt17");
+    assert(st == HEX_OK && contains(txt.c_str(), "lt17(int64_t a1)"));
+    assert(contains(txt.c_str(), "a1 >= 17 ? 0 : 1"));
+  }
+
   // P-1920 positive: narrow GP param a7 widened to uint64_t a7_gp + local int32_t a7 = (int32_t)a7_gp
   {
     static const uint32_t kWords1920[] = {
@@ -5207,6 +5286,7 @@ int main() {
   static_assert(CType::custom(hex::StringView("ret"), 256u).width_bits == 256u);
   static_assert(CType::custom(hex::StringView("ret"), 384u).width_bits == 384u);
   static_assert(CType::custom(hex::StringView("ret"), 512u).width_bits == 512u);
+  test_integer_grouping_and_literals();
   test_minimal_parens_and_casts();
   test_decl_aggregation_indent_and_linemap();
   test_two_run_byte_determinism();

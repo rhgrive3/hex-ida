@@ -948,7 +948,60 @@ void test_l10_wave2_regressions() {
   }
 }
 
+// ARM64 audit B2-001..004, B2-008. Encodings checked with llvm-mc +mte.
+static void test_arm64_effective_addresses() {
+  auto verify = [](int64_t target, std::initializer_list<uint32_t> words,
+                   uint8_t self = HEX_FIELD_REG_DEFAULT) {
+    std::vector<uint8_t> code;
+    for (auto w : words) push_u32(code, w);
+    push_u32(code, kArm64Ret);
+    HexFieldVerifyReq req{0x400000, 0, 0, target, 8, HEX_FIELD_ARCH_ARM64,
+                          HEX_FIELD_CC_DARWIN_ARM64, self, HEX_FIELD_MODE_ANY, 0, 0};
+    return run_single(code, req);
+  };
+  const uint32_t mov_self = arm64_mov_x_reg(8, 0), load = arm64_ldr_x_uimm(0, 8, 0);
+  assert(verify(-8, {0x12800001, 0xf861d800}).getter);
+  assert(!verify(-8, {0x12800001, 0xf8615800}).getter);  // UXTW
+  // Check the complete option/S field and each bit of the input against
+  // ExtendReg. Each output bit is a copy of one input bit or zero.
+  for (unsigned opt = 0; opt < 8; ++opt) {
+    for (unsigned s = 0; s <= 1; ++s) {
+      for (unsigned bit = 0; bit < 64; ++bit) {
+        const uint64_t raw = uint64_t{1} << bit;
+        uint64_t extended = raw;
+        if (opt == 2) extended = uint32_t(raw);
+        if (opt == 6) extended = int32_t(raw);
+        const uint32_t mov = arm64_movz_x(1, 1u << (bit % 16), bit / 16);
+        const uint32_t ldr = 0xf8610800 | (opt << 13) | (s << 12);
+        const int64_t target = int64_t(extended * (s ? 8 : 1));
+        const auto result = verify(target, {mov, ldr});
+        assert(bool(result.getter) == bool(opt & 2));
+      }
+    }
+  }
+  assert(!verify(16, {0x11004008, load}).getter);  // add w8,w0,#16
+  assert(!verify(-16, {0x51004008, load}).getter);
+  assert(verify(16, {0x91004008, load}).getter);
+  assert(verify(0, {0x12800001, 0x11000421, 0xf8616800}).getter); // W wrap
+  assert(verify(0xffffffff, {0x52800001, 0x51000421, 0xf8616800}).getter);
+  assert(verify(0, {mov_self, 0xa8c20500}).getter); // ldp x0,x1,[x8],#32
+  assert(!verify(32, {mov_self, 0xa8c20500}).getter);
+  assert(verify(32, {mov_self, 0xa8c20500, load}).getter);
+  assert(verify(16, {mov_self, 0xf8410d00}).getter); // ldr x0,[x8,#16]!
+  assert(verify(16, {mov_self, 0xf8410d00, load}).getter);
+  assert(verify(0, {mov_self, 0xf8010502}).from_argument); // str x2,[x8],#16
+  assert(verify(16, {mov_self, 0xf8010502, load}).getter);
+  assert(verify(32, {mov_self, 0xa9820d02, load}).getter);
+  assert(verify(8, {arm64_ldr_x_uimm(0, 2, 8)}, 2).getter);
+  assert(!verify(8, {arm64_ldr_x_uimm(0, 2, 8)}).getter);
+  const auto tag = verify(16, {0x69008c02}); // stgp x2,x3,[x0,#16]
+  assert(tag.setter && tag.from_argument && tag.measured_size == 8);
+  assert(verify(24, {0x69008c02}).setter);
+  assert(!verify(4, {0x69008c02}).setter);
+}
+
 int main() {
+  test_arm64_effective_addresses();
   test_abi_and_boundaries();
   test_direct_all_arches();
   test_indexed_ivar_all_arches();

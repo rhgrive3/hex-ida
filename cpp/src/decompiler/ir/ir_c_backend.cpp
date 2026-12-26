@@ -1276,6 +1276,14 @@ struct LoweringCtx {
           if (msb_set || out_of_width) {
             return required_cast(CType::i(cmp_w), e, addr, blk);
           }
+          // REG-PRINT-U64-CMP (test_c_printer_native, lt17): CMP X0,#17
+          // followed by CSET LT must accept -1. A shared unsigned immediate
+          // must not force an unsigned comparison. The sign and range checks
+          // above prove that the signed literal has the same value.
+          if (e->type.equals(CType::u(64u)) &&
+              (e->flags & (kCExprFlagSigned | kCExprFlagPreferHex)) == 0u)
+            return builder->make_const_int(trunc, CType::i(cmp_w), true, false,
+                                           e->source_addr, e->source_block);
           return e;
         } else {
           const bool neg_signed =
@@ -4675,6 +4683,46 @@ struct LoweringCtx {
       case OP_SELECT:
       case OP_FP_SELECT: {
         if (display_abi_gaps && ins.op == OP_SELECT) {
+          // A64W-R3-003: FCMP S0,S1; CSET W0,GT should display fa1 > fa2.
+          // Only discard a single-use flags lookup on two pure inputs. Match
+          // the effective condition after CSET inversion, including unordered
+          // (NZCV=3), since e.g. ARM LT accepts NaN but C '<' does not.
+          // Exhaustive predicate check: wave3-wasm-engine-bridge.test.mjs.
+          if (ins.width == 32u && ins.reg_class == REG_CLASS_GP && ins.subop < 14u &&
+              ins.src0 < idx && value_uses && value_uses[ins.src0] == 1u) {
+            const auto& fl = insts[ins.src0];
+            auto param = [&](uint32_t v) {
+              return v < ins.src0 && !insts[v].dead && insts[v].op == OP_PARAM &&
+                     insts[v].reg_class == REG_CLASS_VEC;
+            };
+            auto bit = [&](uint32_t v) -> unsigned {
+              v = follow_copies(insts, inst_count, v);
+              return v < idx && !insts[v].dead && insts[v].op == OP_CONST &&
+                     insts[v].width == 32u && insts[v].imm <= 1u
+                         ? static_cast<unsigned>(insts[v].imm) : 2u;
+            };
+            if (fl.op == OP_FP_CMP && !fl.dead && fl.block == blk &&
+                (fl.width == 32u || fl.width == 64u) && param(fl.src0) && param(fl.src1) &&
+                bit(ins.src1) + bit(ins.src2) == 1u) {
+              const uint8_t cc = static_cast<uint8_t>(ins.subop ^ bit(ins.src2));
+              constexpr uint16_t eq = 1u << 6, lt = 1u << 8, gt = 1u << 2, un = 1u << 3;
+              const auto outcomes = kConditionMasks[cc] & (eq | lt | gt | un);
+              auto compare = [&](CCmpOp op) {
+                auto* a = fp_scalar_operand(fl.src0, fl.width, fl.pc, blk, depth);
+                auto* b = fp_scalar_operand(fl.src1, fl.width, fl.pc, blk, depth);
+                auto* result = builder->make_compare(op, a, b, fl.pc, blk);
+                return required_cast(CType::u(32u), result, pc, blk);
+              };
+              switch (outcomes) {
+                case eq: return compare(CCMP_EQ);
+                case lt | gt | un: return compare(CCMP_NE);
+                case lt: return compare(CCMP_LT);
+                case gt: return compare(CCMP_GT);
+                case lt | eq: return compare(CCMP_LE);
+                case gt | eq: return compare(CCMP_GE);
+              }
+            }
+          }
           const auto p = match_display_ccmp_cset(insts, inst_count, value_uses, idx);
           if (p.flag != kNoVal) {
             CExpr* gate = build_folded_cmp_expr(p.gate, pc, blk, depth + 1u);
@@ -10091,11 +10139,17 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   char gp2_buf[32]{};
   hex::StringView gp2_name("__gp2_ret", 9u);
   CType gp2_type{};
-  const bool epilogue_gp2_ret = frame_epilogue && frame_gp_mask && !frame_steps &&
-      input.ret_gp_x1 != kNoVal && !input.hfa_count && !config.display_abi_gaps &&
+  // A64W-R3-001 (test_ir_decompile_native): leaf X0:X1 results do not
+  // need a call epilogue. Reuse the two-word ABI carrier in both modes.
+  const bool leaf_gp2_ret = !input.call_snap_count && input.block_count == 1u &&
+      input.block_terms[0].op == TERM_RET && input.block_terms[0].val < inst_count &&
+      input.ret_gp_x1 < inst_count && !input.hfa_count &&
       !(input.user_ctx && input.user_ctx->has_ret_type());
+  const bool gp2_ret = leaf_gp2_ret || (frame_epilogue && frame_gp_mask && !frame_steps &&
+      input.ret_gp_x1 != kNoVal && !input.hfa_count && !config.display_abi_gaps &&
+      !(input.user_ctx && input.user_ctx->has_ret_type()));
   uint32_t extra_call_ret_cap = 0u;
-  if (epilogue_gp2_ret) {
+  if (gp2_ret) {
     if (name_table_has_name(&name_table, gp2_name.data(), gp2_name.size())) {
       const auto len = format_unique_temp_name(&name_table, inst_count, gp2_buf, sizeof(gp2_buf));
       gp2_name = hex::StringView(gp2_buf, len);
@@ -11023,7 +11077,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   for (uint32_t b = 0u; b < input.block_count; ++b) {
     if (input.fp_returns && input.fp_returns[b].count)
       blk_stmt_counts[b] += input.hfa_count ? input.hfa_count : 1u;
-    if (epilogue_gp2_ret && input.block_terms[b].op == TERM_RET)
+    if (gp2_ret && input.block_terms[b].op == TERM_RET)
       blk_stmt_counts[b] += 2u;
     if ((input.block_terms[b].op == TERM_TRAP && input.block_terms[b].val == kNoVal) ||
         (input.block_terms[b].op == TERM_NONE && !ret_is_void_for_cnt)) {
@@ -11052,7 +11106,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     extra_call_ret_decls[extra_call_ret_count++] =
         builder.make_decl(hfa_name, hfa_type, nullptr, {}, 0u, input.entry_block, false);
   }
-  if (epilogue_gp2_ret) {
+  if (gp2_ret) {
     extra_call_ret_decls[extra_call_ret_count++] =
         builder.make_decl(gp2_name, gp2_type, nullptr, {}, 0u, input.entry_block, false);
   }
@@ -11111,6 +11165,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     return false;
   };
   const bool epilogue_frame = frame_epilogue && frame_gp_mask && lctx.private_stack_bytes && !multi_step_frame;
+  const bool use_gp2_return = leaf_gp2_ret || (gp2_ret && epilogue_frame);
   const bool terminal_frame = frame_gp_mask && lctx.private_stack_bytes && !multi_step_frame && !epilogue_frame;
   const bool entry_frame = resume_frame || terminal_frame || multi_step_frame || epilogue_frame || (guard_prefix && lctx.private_stack_bytes);
   for (uint32_t i = 0u; i < inst_count; ++i) {
@@ -11687,7 +11742,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         blk_stmts[b][blk_stmt_written[b]++] = stmt;
       }
     }
-    if (term.op == TERM_RET && term.val != kNoVal && !terminal_frame && epilogue_gp2_ret && epilogue_frame) {
+    if (term.op == TERM_RET && term.val != kNoVal && !terminal_frame && use_gp2_return) {
       CExpr* r0_val = lctx.coerce_assign_rhs(CType::u(64u), lctx.build_val_expr(term.val, 0u), term.pc, b, term.val);
       CExpr* r1_val = lctx.coerce_assign_rhs(CType::u(64u), lctx.build_val_expr(input.ret_gp_x1, 0u), term.pc, b, input.ret_gp_x1);
       auto* f0 = builder.make_field(builder.make_var(gp2_name, gp2_type, term.pc, b),
@@ -11707,7 +11762,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (term.op == TERM_COND_FLAG || term.op == TERM_COND_ZERO ||
         term.op == TERM_COND_BIT || term.op == TERM_SWITCH) {
       sblocks[b].cond = build_term_cond(lctx, term, &block_cmps[b], b);
-    } else if (term.op == TERM_RET && term.val != kNoVal && !terminal_frame && !(epilogue_gp2_ret && epilogue_frame)) {
+    } else if (term.op == TERM_RET && term.val != kNoVal && !terminal_frame && !use_gp2_return) {
       if (ret_is_void) {
         // The return type was decided as void: x0 at the RET is not a result.
         ++res.void_ret_value_drops;
@@ -13311,7 +13366,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           (config.ret_type.ptr_depth > 0u || config.ret_type.kind == CTYPE_PTR ||
            ((config.ret_type.kind == CTYPE_INT || config.ret_type.kind == CTYPE_UINT) &&
             config.ret_type.width_bits <= 64u));
-      if (!scalar_gp_ret && !epilogue_gp2_ret) ++res.unhandled_op_count;
+      if (!scalar_gp_ret && !gp2_ret) ++res.unhandled_op_count;
       else func_ast.arm64_frame_epilogue = true;
     }
   } else if (lctx.private_stack_bytes && guard_prefix) {
@@ -13521,7 +13576,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     func_ast.ret_type = CType::custom(
         builder.clone_str(hex::StringView(input.user_ctx->ret_type, input.user_ctx->ret_type_len)));
   } else {
-    func_ast.ret_type = input.hfa_count ? hfa_type : ((epilogue_gp2_ret && epilogue_frame) ? gp2_type : config.ret_type);
+    func_ast.ret_type = input.hfa_count ? hfa_type : (use_gp2_return ? gp2_type : config.ret_type);
   }
   func_ast.params = params;
   func_ast.param_count = pi;

@@ -19,6 +19,7 @@ const wasmPath = path.join(tmpDir, 'track02.wasm');
 const cppSources = [
   path.join(ROOT, 'cpp/src/analysis/bitfield_struct_scanner.cpp'),
   path.join(ROOT, 'cpp/src/analysis/hexsig_engine.cpp'),
+  path.join(ROOT, 'cpp/src/analysis/type_arena.cpp'),
   path.join(ROOT, 'cpp/src/analysis/sparse_switch_lsda.cpp'),
 ];
 

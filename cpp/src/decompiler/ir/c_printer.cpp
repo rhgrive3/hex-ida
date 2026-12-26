@@ -896,13 +896,17 @@ static inline bool is_associative_same_binary_op(const CExpr* parent, const CExp
       // Guard HEX-AUD-001 (regression: test_ir_c_semantics_native aud001_fadd/fmul):
       // IEEE-754 float/double + and * are NOT associative. Dropping right-child
       // parens turns 1.0f + (1e20f + -1e20f) [expected 1.0f] into 0.0f.
-      if (parent->type.kind == CTYPE_FLOAT || child->type.kind == CTYPE_FLOAT) {
-        return false;
-      }
-      return true;
+      // B6-005 (test_integer_grouping_and_literals): INT_MAX + (1 + -1)
+      // is defined, but (INT_MAX + 1) + -1 overflows. Result annotations
+      // alone cannot prove the promotions of the regrouped operands.
+      return false;
     case CBIN_BIT_AND:
     case CBIN_BIT_XOR:
     case CBIN_BIT_OR:
+      // REG-PRINT-BIT-GROUP (test_integer_grouping_and_literals):
+      // 0ULL ^ (-1 ^ 0U) is UINT32_MAX. Flattening widens -1 before
+      // the inner unsigned conversion and yields UINT64_MAX.
+      return false;
     case CBIN_LOG_AND:
     case CBIN_LOG_OR:
     case CBIN_COMMA:
@@ -7285,6 +7289,14 @@ typedef struct {
     return var_decl_index_->find(e->text, out);
   }
 
+  // REG-PRINT-NEG-MIN (test_integer_grouping_and_literals): NEG X
+  // preserves the high bit alone. Hexadecimal spelling must not turn
+  // a signed result into unsigned (-0x8000000000000000 < 0 is false).
+  static bool signed_min_operand(const CExpr* inner) {
+    return inner && inner->kind == CEXPR_CONST_INT &&
+           (inner->flags & kCExprFlagSigned) != 0u && inner->int_val == (1ULL << 63u);
+  }
+
   // Exact C11 type of an emitted expression when provably identical to its AST type
   // (used to elide redundant kCExprFlagKeepCast wrappers without losing width/signedness).
   // Strictly O(1): bounded by a 16-node visit budget to avoid exponential re-walks on shared DAGs.
@@ -7381,6 +7393,8 @@ typedef struct {
       }
       case CEXPR_UNARY: {
         const CUnaryOp op = static_cast<CUnaryOp>(e->op);
+        if (op == CUN_NEG && signed_min_operand(e->lhs))
+          return e->type.kind == CTYPE_UINT ? CType::u(64u) : CType::i(64u);
         if (op == CUN_NEG || op == CUN_BIT_NOT) {
           const CType lt = exact_emitted_c_type_bounded(e->lhs, depth + 1u, budget);
           uint16_t lb = 0u;
@@ -7718,6 +7732,9 @@ typedef struct {
           emit_i64_dec(static_cast<int64_t>(e->int_val));
         } else {
           emit_u64_dec(e->int_val);
+          // B6-003: decimal 2^63 through UINT64_MAX need an unsigned
+          // suffix in ISO C. See test_integer_grouping_and_literals.
+          if (e->int_val > static_cast<uint64_t>(INT64_MAX)) emit_c("ULL");
         }
         break;
       }
@@ -7801,14 +7818,21 @@ typedef struct {
         const bool postfix = (uop == CUN_POST_INC || uop == CUN_POST_DEC);
         bool need_p = opts_.minimal_parens ? (iprec < (postfix ? 15u : 14u)) : (iprec < 15u);
         if (uop == CUN_NEG && inner) {
+          // B6-006 (test_integer_grouping_and_literals): NEG X of the
+          // signed minimum returns its own bit pattern. Spelling the
+          // negation as a signed C operation would overflow.
+          if (signed_min_operand(inner)) {
+            if (e->type.kind == CTYPE_UINT) emit_c("9223372036854775808ULL");
+            else emit_i64_dec(INT64_MIN);
+            break;
+          }
           if (inner->kind == CEXPR_UNARY &&
               (inner->op == CUN_NEG || inner->op == CUN_PRE_DEC)) {
             need_p = true;
           } else if (inner->kind == CEXPR_CONST_INT &&
                      (inner->flags & kCExprFlagSigned) != 0u &&
                      (inner->flags & kCExprFlagPreferHex) == 0u &&
-                     static_cast<int64_t>(inner->int_val) < 0 &&
-                     static_cast<int64_t>(inner->int_val) != INT64_MIN) {
+                     static_cast<int64_t>(inner->int_val) < 0) {
             need_p = true;
           } else if (inner->kind == CEXPR_CONST_FLOAT) {
             const bool is_f32 = (inner->flags & kCExprFlagFloat32) != 0u;
@@ -7961,9 +7985,23 @@ typedef struct {
         const uint8_t rprec = expr_precedence(r);
         const bool lp = opts_.minimal_parens ? (lprec < pprec) : (lprec < 15u);
         const bool rp = opts_.minimal_parens ? (rprec <= pprec) : (rprec < 15u);
-        emit_child_expr(l, lp, depth);
+        // REG-PRINT-U64-CMP (test_integer_grouping_and_literals):
+        // 17ULL > (int64_t)-1 is false, whereas 17 > -1 is true.
+        // Preserve the conversion in ordered comparisons on either side.
+        // Check the original operand so an elided signed cast still wins.
+        auto emit_operand = [&](const CExpr* raw, const CExpr* operand, const CExpr* other, bool parens) {
+          emit_child_expr(operand, parens, depth);
+          if (e->op == CCMP_EQ || e->op == CCMP_NE || !raw || !other ||
+              raw->kind != CEXPR_CONST_INT || !raw->type.equals(CType::u(64u)) ||
+              (raw->flags & (kCExprFlagSigned | kCExprFlagPreferHex)) != 0u ||
+              raw->int_val > static_cast<uint64_t>(INT64_MAX)) return;
+          CType peer = exact_emitted_c_type(other, depth);
+          if (!cur_func_ && other->kind == CEXPR_VAR) peer = other->type;
+          if (promoted_gp_int_type(peer).kind == CTYPE_INT) emit_c("ULL");
+        };
+        emit_operand(e->lhs, l, r, lp);
         emit_c(cmp_op_str(static_cast<CCmpOp>(e->op)));
-        emit_child_expr(r, rp, depth);
+        emit_operand(e->rhs, r, l, rp);
         break;
       }
 

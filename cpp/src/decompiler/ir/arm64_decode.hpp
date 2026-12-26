@@ -118,6 +118,15 @@ enum DecKind : uint8_t {
   DEC_BARRIER,      // DSB/DMB/ISB: subop=class, aux=option, imm_u=encoding
   DEC_SIMD_TAIL = 100, // Clusters 2D/2E/2F NEON integer/widening/saturating/shift ops
 
+  // Recognized machine operations that require additional lowering semantics.
+  DEC_RCPC_LOAD,    // LDAPR / LDAPUR, aux element bytes, imm_s byte displacement
+  DEC_RCPC_STORE,   // STLUR
+  DEC_STGP,         // store pair with allocation tag
+  DEC_CASP,         // compare pair Ra:Ra+1 with desired pair Rd:Rd+1
+  DEC_SYS,          // SYS with encoded system operation in imm_u
+  DEC_SYSL,
+  DEC_MSR_IMM,      // PSTATE field in subop (op1:op2), CRm in imm_u
+
   // Compatibility aliases matching arm64_ir_pipeline.cpp naming
   DK_INVALID = DEC_INVALID,
   DK_NOP = DEC_NOP,
@@ -485,8 +494,22 @@ struct DecInsn {
 };
 
 // Pure freestanding ARM64 32-bit instruction decoder.
-// Returns true on supported instructions, false with d->kind == DEC_INVALID on unsupported/invalid encodings.
+// Returns true on recognized instructions, false with DEC_INVALID otherwise.
 bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t word_count, DecInsn* d);
+
+// ARM64-MEM-003 / ARM64-R3D3-001 / ARM64-R2D3-002: recognizing STGP
+// (0x69000440) does not license treating it as STP and dropping the tag.
+// Preserve the unsupported path until the exact effects can be lowered.
+// See test_arm64_ir_decode_native.
+inline bool decode_arm64_for_lifting(uint32_t w, uint64_t pc, uint64_t base_addr,
+                                     uint32_t word_count, DecInsn* d) {
+  if (!decode_arm64_word(w, pc, base_addr, word_count, d)) return false;
+  if (d->kind < DEC_RCPC_LOAD || d->kind > DEC_MSR_IMM) return true;
+  *d = DecInsn{};
+  d->pc = pc;
+  d->target_idx = kInvalidTargetIdx;
+  return false;
+}
 
 // Bitmask immediate decoder exposed for reuse by lifting/testing.
 bool decode_arm64_bitmask_imm(uint32_t sf, uint32_t N, uint32_t immr, uint32_t imms, uint64_t* out);

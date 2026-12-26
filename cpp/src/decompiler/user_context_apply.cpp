@@ -2483,6 +2483,51 @@ static bool try_transform_local_decl_type(
   if (ty_end <= i) return false;
   if (!is_valid_local_decl_type_prefix(line + i, ty_end - i)) return false;
 
+  // B8-001 (test_user_context_native): FILE *a = (uint64_t)foo()
+  // requires the same explicit pointer conversion in "a = ..., b = 1"
+  // as in a standalone declaration. Keep each initializer with its name.
+  auto emit_override = [&](const char* type, const char* renamed, uint32_t ns,
+                           uint32_t ne, uint32_t eq, uint32_t end) {
+    out.put_cstr(type);
+    const uint32_t tl = cstr_len(type);
+    if (tl && type[tl - 1u] != '*') out.put_ch(' ');
+    if (renamed) out.put_cstr(renamed);
+    else out.put_bytes(line + ns, ne - ns);
+
+    uint32_t start = eq < end ? eq + 1u : end;
+    while (start < end && is_space(line[start])) ++start;
+    if (start < end && line[start] == '(' && type_has_pointer_star(type, tl)) {
+      uint32_t depth = 1u, close = start + 1u;
+      while (close < end && depth) {
+        if (line[close] == '(') ++depth;
+        else if (line[close] == ')') --depth;
+        ++close;
+      }
+      bool fp = false, ptr = false;
+      if (!depth && close < end &&
+          parse_scalar_type_width(line + start + 1u, close - start - 2u, &fp, &ptr) && !ptr) {
+        out.put_bytes(line + ne, eq + 1u - ne);
+        out.put_cstr(" (");
+        out.put_cstr(type);
+        out.put_cstr(")(");
+        transform_code_line_depth(ctx, local_structs, local_arrays, line + start, end - start,
+                                  cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
+        out.put_ch(')');
+        return;
+      }
+    }
+    transform_code_line_depth(ctx, local_structs, local_arrays, line + ne, end - ne,
+                              cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
+  };
+
+  // PR #10198 (test_local_decl_tail): renaming v in "uint64_t v = 0; return v;"
+  // must also rename the use. Scan the suffix once at top level so a trailing
+  // block comment carries its state into the next line.
+  auto emit_tail = [&]() {
+    transform_code_line_depth(ctx, local_structs, local_arrays, line + semi, len - semi,
+                              cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
+  };
+
   if (!has_top_comma) {
     // Single declaration: `<base_type> [*]<name>([arr])?(= <init>)?;`
     const char* vname = line + name_start;
@@ -2526,54 +2571,9 @@ static bool try_transform_local_decl_type(
     }
 
     if (!ty_ov) return false;
-    const uint32_t tl = cstr_len(ty_ov);
-    if (init_ptr && init_len > 0u && type_has_pointer_star(ty_ov, tl)) {
-      // Guard against GCC 14 -Wint-conversion when overriding `uint64 v = (uint64)...` to `FILE *` / `T *`.
-      uint32_t ia = 0u, ib = init_len;
-      while (ia < ib && is_space(init_ptr[ia])) ++ia;
-      while (ib > ia && is_space(init_ptr[ib - 1u])) --ib;
-      if (ia < ib && !str_eq(init_ptr + ia, ib - ia, "0") &&
-          !str_eq(init_ptr + ia, ib - ia, "0U") &&
-          !str_eq(init_ptr + ia, ib - ia, "0ULL") &&
-          !str_eq(init_ptr + ia, ib - ia, "NULL") &&
-          !str_eq(init_ptr + ia, ib - ia, "nullptr")) {
-        if (init_ptr[ia] == '(') {
-          uint32_t d = 1u, cl = ia + 1u;
-          while (cl < ib && d > 0u) {
-            if (init_ptr[cl] == '(') ++d;
-            else if (init_ptr[cl] == ')') --d;
-            ++cl;
-          }
-          if (d == 0u && cl < ib) {
-            bool c_fp = false, c_ptr = false;
-            const uint32_t cw = parse_scalar_type_width(init_ptr + ia + 1u, (cl - 1u) - (ia + 1u), &c_fp, &c_ptr);
-            if (cw > 0u && !c_ptr) {
-              out.put_bytes(line, i);
-              out.put_cstr(ty_ov);
-              if (tl > 0u && ty_ov[tl - 1u] != '*') out.put_ch(' ');
-              if (renamed) out.put_cstr(renamed);
-              else out.put_bytes(vname, vlen);
-              out.put_bytes(line + name_end, (eq_pos + 1u) - name_end);
-              out.put_bytes(" (", 2u);
-              out.put_cstr(ty_ov);
-              out.put_bytes(")(", 2u);
-              transform_code_line_depth(
-                  ctx, local_structs, local_arrays, init_ptr + ia, ib - ia, cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
-              out.put_ch(')');
-              out.put_bytes(line + semi, len - semi);
-              return true;
-            }
-          }
-        }
-      }
-    }
     out.put_bytes(line, i);
-    out.put_cstr(ty_ov);
-    if (tl > 0u && ty_ov[tl - 1u] != '*') out.put_ch(' ');
-    if (renamed) out.put_cstr(renamed);
-    else out.put_bytes(vname, vlen);
-    transform_code_line_depth(
-        ctx, local_structs, local_arrays, line + name_end, len - name_end, cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
+    emit_override(ty_ov, renamed, name_start, name_end, eq_pos, semi);
+    emit_tail();
     return true;
   }
 
@@ -2581,7 +2581,7 @@ static bool try_transform_local_decl_type(
   // Split top-level comma items starting after base type `ty_end`.
   struct DeclItem {
     uint32_t item_s, item_e;
-    uint32_t name_s, name_e;
+    uint32_t name_s, name_e, eq;
     const char* ty_ov;
     const char* renamed;
   };
@@ -2641,50 +2641,30 @@ static bool try_transform_local_decl_type(
     if (renamed) {
       record_local_struct_binding(ctx, local_structs, renamed, cstr_len(renamed), eff_ty, eff_ty_len, init_ptr, init_len);
     }
-    items[item_count++] = DeclItem{ia, ib, ns, ne, ty_ov, renamed};
+    items[item_count++] = DeclItem{ia, ib, ns, ne, eqp, ty_ov, renamed};
     cur = (seg_e < semi) ? (seg_e + 1u) : semi;
   }
   if (cur < semi || !any_override) return false;
 
-  // Emit overridden declarators as standalone statements, then remaining declarators under base type.
+  // Preserve source order: b may depend on a or call a second function.
   out.put_bytes(line, i);
-  bool emitted_any = false;
   for (uint32_t idx = 0u; idx < item_count; ++idx) {
-    if (!items[idx].ty_ov) continue;
-    if (emitted_any) out.put_ch(' ');
-    out.put_cstr(items[idx].ty_ov);
-    const uint32_t tl = cstr_len(items[idx].ty_ov);
-    if (tl > 0u && items[idx].ty_ov[tl - 1u] != '*') out.put_ch(' ');
-    if (items[idx].renamed) out.put_cstr(items[idx].renamed);
-    else out.put_bytes(line + items[idx].name_s, items[idx].name_e - items[idx].name_s);
-    transform_code_line_depth(
-        ctx, local_structs, local_arrays, line + items[idx].name_e, items[idx].item_e - items[idx].name_e,
-        cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
-    out.put_ch(';');
-    emitted_any = true;
-  }
-  bool has_remaining = false;
-  for (uint32_t idx = 0u; idx < item_count; ++idx) {
-    if (!items[idx].ty_ov) { has_remaining = true; break; }
-  }
-  if (has_remaining) {
-    if (emitted_any) out.put_ch(' ');
-    out.put_bytes(line + i, ty_end - i);
-    out.put_ch(' ');
-    bool first_rem = true;
-    for (uint32_t idx = 0u; idx < item_count; ++idx) {
-      if (items[idx].ty_ov) continue;
-      if (!first_rem) out.put_bytes(", ", 2u);
+    const auto& item = items[idx];
+    const bool same_base = idx && !item.ty_ov && !items[idx - 1u].ty_ov;
+    if (idx) out.put_cstr(same_base ? ", " : "; ");
+    if (item.ty_ov) {
+      emit_override(item.ty_ov, item.renamed, item.name_s, item.name_e, item.eq, item.item_e);
+    } else {
+      if (!same_base) {
+        out.put_bytes(line + i, ty_end - i);
+        out.put_ch(' ');
+      }
       transform_code_line_depth(
-          ctx, local_structs, local_arrays, line + items[idx].item_s, items[idx].item_e - items[idx].item_s,
+          ctx, local_structs, local_arrays, line + item.item_s, item.item_e - item.item_s,
           cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
-      first_rem = false;
     }
-    out.put_ch(';');
   }
-  if (semi + 1u < len) {
-    out.put_bytes(line + semi + 1u, len - (semi + 1u));
-  }
+  emit_tail();
   return true;
 }
 

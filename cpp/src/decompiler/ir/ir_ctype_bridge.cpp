@@ -115,6 +115,10 @@ CType ctype_from_ir_type(CAstBuilder& builder, const IrType& t) {
             base = CType::void_t();
           } else if (sv == hex::StringView("bool", 4u) || sv == hex::StringView("_Bool", 5u)) {
             base = CType::bool_t();
+          } else if (sv == hex::StringView("char", 4u)) {
+            // B6-007 (test_pointers_and_arena_cloning): char* has a byte
+            // stride but char is distinct from signed and unsigned char.
+            base = CType::custom(builder.clone_str(sv), 8u);
           } else if (sv == hex::StringView("int8_t", 6u) || sv == hex::StringView("signed char", 11u)) {
             base = CType::i(8u);
           } else if (sv == hex::StringView("uint8_t", 7u) || sv == hex::StringView("unsigned char", 13u)) {

@@ -41,7 +41,7 @@ int32_t table_index(const Interval* tables, uint32_t n, uint64_t target) {
   return -1;
 }
 
-// Match the dependency set of gpWriteMaskArm64, not the broader ABI
+// Match the dependency set of decodeRegUsage(w).gpWrite, not the broader ABI
 // effects used by optimizers. E.g. a store with post-index kills Rn, not Rt.
 uint32_t writes(uint32_t w, const hex::arm64::MemOp& mem) {
   const uint32_t rd = w & 31u, rn = (w >> 5) & 31u;
@@ -51,8 +51,7 @@ uint32_t writes(uint32_t w, const hex::arm64::MemOp& mem) {
   }
   if (hex::arm64::is_ldapr_post_index(w)) return hex::arm64::gp_write_reg_mask(w);
   if (hex::arm64::is_ldapr_insn(w) ||
-      (hex::arm64::is_ldapur_stlur_insn(w) && ((w >> 22) & 3u)) ||
-      ((w & 0x7fa00000u) == 0x13800000u && (w >> 31) == ((w >> 22) & 1u))) return 1u << rd;
+      (hex::arm64::is_ldapur_stlur_insn(w) && ((w >> 22) & 3u))) return 1u << rd;
   if (hex::arm64::is_ldraa_ldrab_insn(w)) return (1u << rd) | ((w & 0x800u) ? 1u << rn : 0u);
   if (hex::arm64::is_neon_struct_ldst(w) && (w & 0x800000u)) return 1u << rn;
   return hex::arm64::gp_write_reg_mask(w);

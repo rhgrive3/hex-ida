@@ -7,6 +7,7 @@
 #include "decompiler/ir/ir_core.hpp"
 #include "decompiler/ir/ir_expr_simplify.hpp"
 #include "decompiler/ir/ir_ssa.hpp"
+#include "decompiler/ir/ir_sp_analysis.hpp"
 #include "decompiler/ir/ir_ssa_types.hpp"
 #include "decompiler/ir/ir_type_env.hpp"
 #include "decompiler/ir/ir_types.hpp"
@@ -367,7 +368,43 @@ void test_c_backend_reclaims_stage3_and_sp_scratch() {
 
 }  // namespace
 
+// ARM64-MEM-005. Check the predecessor step shared by save and restore walks.
+static void test_memory_inputs() {
+  uint32_t stamps[2]{}, list[2]{};
+  MemSsaScratch ms{stamps, list, 2, 0};
+  PhiArg args[] = {{0, 0}, {1, 1}};
+  IrInst i{};
+  i.op = OP_PHI;
+  i.phi_cnt = 2;
+  uint32_t tail = 0;
+  auto check = [&] {
+    tail = 0;
+    ms.next_stamp();
+    return ms.enqueue_memory_inputs(i, args, 2, tail);
+  };
+  assert(check() && tail == 2 && list[0] == 0 && list[1] == 1);
+  args[1].val = 0;
+  assert(check() && tail == 1);
+  args[1].val = kNoVal;
+  assert(!check());
+  i.phi_off = 1;
+  assert(!check());
+  i.phi_cnt = 0;
+  assert(!check());
+  i.op = OP_COPY;
+  i.src0 = 2;
+  assert(!check());
+  i.src0 = 1;
+  assert(check() && tail == 1 && list[0] == 1);
+  i.op = OP_MEM_STORE;
+  i.mem_token = kNoVal;
+  assert(!check());
+  i.mem_token = 0;
+  assert(check() && tail == 1 && list[0] == 0);
+}
+
 int main() {
+  test_memory_inputs();
   test_compact_ir_type_map_multi_chunk();
   test_sparse_inst_map_multi_chunk_and_oob();
   test_simplify_sparse_matches_dense();

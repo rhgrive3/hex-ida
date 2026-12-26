@@ -1,6 +1,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "hex_abi.hpp"
+#include "arm64_insn_bits.hpp"
 
 namespace {
 
@@ -93,6 +94,21 @@ inline bool is_arm64_cond_or_indirect_branch(uint32_t w) {
   // BRAA / BRAB / BLRAA / BLRAB / BRAAZ / BRABZ / BLRAAZ / BLRABZ
   if ((w & 0xFEFFF800u) == 0xD61F0800u || (w & 0xFEFFF800u) == 0xD63F0800u) return true;
   return false;
+}
+
+// B3-005 (test_swift_register_tracking): BL; MOV X0,#0; RET returns
+// zero, not the callee result. Only accept an actual frame epilogue.
+inline bool witness_epilogue(uint32_t w) {
+  if (w == 0xd503201fu || w == 0xd50323bfu || w == 0xd50323ffu) return true; // NOP, AUTI*SP
+  if ((w & 0xff8003ffu) == 0x910003ffu || (w & 0xff8003ffu) == 0xd10003bfu ||
+      w == 0x910003bfu) return true; // restore SP
+  const auto mem = hex::arm64::decode_imm_mem(w);
+  if (mem.valid) {
+    return !mem.is_store && mem.rn == 31u && (mem.is_float ? mem.rt >= 8u : mem.rt >= 19u);
+  }
+  if ((w & 0x3a4003e0u) != 0x284003e0u) return false;
+  const uint32_t first = (w & 0x04000000u) ? 8u : 19u;
+  return (w & 31u) >= first && ((w >> 10) & 31u) >= first;
 }
 
 // Detect LDR/LDP/LDUR/ADD|SUB (imm) using self reg (x0 or x19) as base (inline deinit indicator)
@@ -491,6 +507,10 @@ uint32_t hex_swift_unwrap_arm64_thunk_batch(
           terminated = (call_count == 1u);
           break;
         }
+        if (call_count && !witness_epilogue(w)) {
+          rejected = true;
+          break;
+        }
       }
 
       if (!rejected && terminated && call_count == 1u &&
@@ -712,10 +732,13 @@ uint32_t hex_swift_inspect_metadata_accessor_batch(
     uint32_t n_insns = req.code_len >> 2;
     if (n_insns > 16u) n_insns = 16u;
 
-    uint64_t page[32] = {};
-    bool has_page[32] = {};
-    uint64_t reg_va[32] = {};
-    bool has_reg_va[32] = {};
+    // B3-001: ADRP; ADD #0x100; ADD #0x20 forms page+0x120.
+    // Keep one current address per register. A bare page is insufficient
+    // evidence for a metadata pointer (test_swift_register_tracking).
+    enum class Address { Unknown, Page, Complete };
+    Address state[32]{};
+    uint64_t reg_va[32]{};
+    uint64_t class_arg = 0;
     bool saw_bl = false;
 
     for (uint32_t i = 0u; i < n_insns; ++i) {
@@ -726,51 +749,40 @@ uint32_t hex_swift_inspect_metadata_accessor_batch(
       }
       const uint64_t pc = req.accessor_va + off_bytes;
 
-      // ADRP Xd, #page
-      if ((w & 0x9F000000u) == 0x90000000u) {
-        const uint32_t rd = w & 31u;
-        if (rd != 31u) {
-          const uint32_t immlo = (w >> 29) & 3u;
-          const uint32_t immhi = (w >> 5) & 0x7FFFFu;
-          const uint32_t imm21 = (immhi << 2) | immlo;
-          const uint64_t pc_page = pc & ~0xFFFULL;
-          if ((imm21 & 0x100000u) != 0u) {
-            const uint64_t mag = static_cast<uint64_t>((1u << 21) - imm21) << 12;
-            if (mag <= pc_page) {
-              page[rd] = pc_page - mag;
-              has_page[rd] = true;
-              has_reg_va[rd] = false;
-            }
-          } else {
-            const uint64_t pos = static_cast<uint64_t>(imm21) << 12;
-            if (pos <= UINT64_MAX - pc_page) {
-              page[rd] = pc_page + pos;
-              has_page[rd] = true;
-              has_reg_va[rd] = false;
-            }
-          }
+      const uint32_t rd = w & 31u;
+      if ((w & 0x9F000000u) == 0x90000000u && rd != 31u) {
+        const uint32_t imm21 = (((w >> 5) & 0x7FFFFu) << 2) | ((w >> 29) & 3u);
+        const uint64_t pc_page = pc & ~0xFFFULL;
+        const bool neg = (imm21 & 0x100000u) != 0u;
+        const uint64_t mag = uint64_t(neg ? (1u << 21) - imm21 : imm21) << 12;
+        state[rd] = Address::Unknown;
+        if (rd == 0) class_arg = 0;
+        if (neg ? mag <= pc_page : mag <= UINT64_MAX - pc_page) {
+          reg_va[rd] = neg ? pc_page - mag : pc_page + mag;
+          state[rd] = Address::Page;
         }
         continue;
       }
 
-      // ADD Xd, Xn, #imm12 (64-bit unsigned immediate)
-      if ((w & 0xFF800000u) == 0x91000000u) {
-        const uint32_t rd = w & 31u;
-        const uint32_t rn = (w >> 5) & 31u;
-        const uint32_t imm12 = (w >> 10) & 0xFFFu;
-        const uint32_t sh = (w >> 22) & 1u;
-        if (rd != 31u && rn != 31u && has_page[rn]) {
-          const uint64_t add_val = static_cast<uint64_t>(imm12) << (sh ? 12u : 0u);
-          if (add_val <= UINT64_MAX - page[rn]) {
-            reg_va[rd] = page[rn] + add_val;
-            has_reg_va[rd] = true;
-          }
+      uint8_t dst, src;
+      uint32_t imm;
+      if ((w >> 31) && hex::arm64::is_add_imm(w, dst, src, imm) && dst != 31u) {
+        if (dst == 0) class_arg = 0;
+        if (state[src] != Address::Unknown && imm <= UINT64_MAX - reg_va[src]) {
+          reg_va[dst] = reg_va[src] + imm;
+          state[dst] = Address::Complete;
+        } else {
+          state[dst] = Address::Unknown;
         }
         continue;
       }
 
-      // BL <target>
+      // Class Ma accessors pass the static address in X0 to their
+      // initializer. Keep that evidence separately from call-clobbered X0.
       if ((w & 0xFC000000u) == 0x94000000u) {
+        class_arg = state[0] == Address::Complete ? reg_va[0] : 0;
+        for (unsigned r = 0; r <= 18; ++r) state[r] = Address::Unknown;
+        state[30] = Address::Unknown;
         saw_bl = true;
         continue;
       }
@@ -780,8 +792,8 @@ uint32_t hex_swift_inspect_metadata_accessor_batch(
         uint64_t target = 0ULL;
         if (!saw_bl && resolve_arm64_b26(pc, w, false, target)) {
           const bool desc_match =
-              (has_reg_va[4] && reg_va[4] == req.descriptor_va) ||
-              (has_reg_va[1] && reg_va[1] == req.descriptor_va);
+              (state[4] == Address::Complete && reg_va[4] == req.descriptor_va) ||
+              (state[1] == Address::Complete && reg_va[1] == req.descriptor_va);
           if (desc_match && req.descriptor_va != 0ULL && target != req.accessor_va) {
             res.generic_instantiator_va = target;
             res.kind_flags |= 2u;
@@ -792,14 +804,23 @@ uint32_t hex_swift_inspect_metadata_accessor_batch(
 
       // RET / RETAA / RETAB
       if (is_arm64_ret_insn(w)) {
-        if (has_reg_va[0] && reg_va[0] != 0ULL) {
-          res.static_metadata_va = reg_va[0];
+        const uint64_t metadata = state[0] == Address::Complete ? reg_va[0] : class_arg;
+        if (metadata) {
+          res.static_metadata_va = metadata;
           res.kind_flags |= 1u;
           if (saw_bl) {
             res.kind_flags |= 4u;
           }
         }
         break;
+      }
+      if (is_arm64_cond_or_indirect_branch(w)) break;
+      uint32_t writes = hex::arm64::decode_reg_usage(w).gp_write;
+      if ((w & 0x3f000000u) == 0x18000000u && (w >> 30) != 3u) writes |= 1u << rd;
+      if (writes & 1u) class_arg = 0;
+      while (writes) {
+        state[__builtin_ctz(writes)] = Address::Unknown;
+        writes &= writes - 1;
       }
     }
   }

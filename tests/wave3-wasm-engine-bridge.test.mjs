@@ -383,3 +383,74 @@ test('REG-IR-RODATA: only read immutable sections as external jump tables', () =
     if (writable !== false) assert.doesNotMatch(result.pseudocode, /\bswitch\s*\(/);
   }
 });
+
+test('B10-002: invalid IR probes reject before committing dynamic pages', () => {
+  const module = new WebAssembly.Module(fs.readFileSync(new URL('../wasm/hex_engine.wasm', import.meta.url)));
+  const ex = new WebAssembly.Instance(module).exports;
+  assert.equal(ex.hex_engine_init(), HEX_OK);
+  const p = ex.hex_engine_scratch_alloc(4);
+  assert.ok(p);
+  const before = ex.memory.buffer.byteLength;
+  for (const [ptr, n, stage] of [[0, 0x100000, 1], [p, 0, 1], [p, 8193, 8]]) {
+    assert.equal(ex.hex_engine_decompile_arm64_ir_v2_probe(ptr, n, 0x1000, 0), stage);
+    assert.equal(ex.memory.buffer.byteLength, before);
+  }
+  new Uint32Array(ex.memory.buffer, p, 1)[0] = 0xd65f03c0;
+  assert.equal(ex.hex_engine_decompile_arm64_ir_v2_probe(p, 1, 0x1000, 0), 0);
+});
+
+test('A64W-R3-002: large low-pressure functions do not commit the maximum scratch tier', () => {
+  const module = new WebAssembly.Module(fs.readFileSync(new URL('../wasm/hex_engine.wasm', import.meta.url)));
+  const ex = new WebAssembly.Instance(module).exports;
+  assert.equal(ex.hex_engine_init(), HEX_OK);
+  const p = ex.hex_engine_scratch_alloc(8192 * 4);
+  assert.ok(p);
+  const before = ex.memory.buffer.byteLength;
+  for (const n of [4096, 8192]) {
+    const words = new Uint32Array(ex.memory.buffer, p, n);
+    words.fill(0xd503201f);
+    words[n - 1] = 0xd65f03c0;
+    assert.equal(ex.hex_engine_decompile_arm64(p, n, 0x1000n, 0, 0, 1), HEX_OK);
+    assert.equal(ex.hex_engine_decompile_get_emitter_id(), 1);
+    // Up to 8 MiB shared scratch, 4 MiB emit, 18 MiB dynamic scratch.
+    assert.ok(ex.memory.buffer.byteLength - before <= 30 * 1024 * 1024);
+  }
+});
+
+test('A64W-R3-003: displayed FCMP/CSET preserves every NZCV outcome including unordered', () => {
+  const module = new WebAssembly.Module(fs.readFileSync(new URL('../wasm/hex_engine.wasm', import.meta.url)));
+  const ex = new WebAssembly.Instance(module).exports;
+  assert.equal(ex.hex_engine_init(), HEX_OK);
+  const p = ex.hex_engine_scratch_alloc(12);
+  assert.ok(p);
+  // FCMP has exactly four outcomes for both widths. Derive ConditionHolds
+  // directly from N,Z,C,V and compare to the actual C operator selected.
+  const outcomes = [[1, 1, 6], [1, 2, 8], [2, 1, 2], [NaN, 1, 3]];
+  const operators = {
+    '==': (a, b) => a === b, '!=': (a, b) => a !== b,
+    '<': (a, b) => a < b, '>': (a, b) => a > b,
+    '<=': (a, b) => a <= b, '>=': (a, b) => a >= b,
+  };
+  for (const fcmp of [0x1e212000, 0x1e612000]) {
+    for (let cc = 0; cc < 14; cc++) {
+      const cset = 0x1a9f07e0 | ((cc ^ 1) << 12);
+      new Uint32Array(ex.memory.buffer, p, 3).set([fcmp, cset, 0xd65f03c0]);
+      assert.equal(ex.hex_engine_decompile_arm64(p, 3, 0x1000n, 0, 0, 0), HEX_OK);
+      const text = Buffer.from(ex.memory.buffer, ex.hex_engine_decompile_get_text_ptr(),
+        ex.hex_engine_decompile_get_text_len()).toString();
+      const expected = outcomes.map(([, , nzcv]) => {
+        const [n, z, c, v] = [8, 4, 2, 1].map(bit => Boolean(nzcv & bit));
+        const positive = [z, c, n, v, c && !z, n === v, !z && n === v][cc >> 1];
+        return positive !== Boolean(cc & 1);
+      });
+      const op = Object.keys(operators).find(key =>
+        outcomes.every(([a, b], i) => operators[key](a, b) === expected[i]));
+      if (op) {
+        assert.ok(text.includes(`fa1 ${op} fa2`), text);
+        assert.doesNotMatch(text, />>|\?/);
+      } else {
+        assert.match(text, />>/);
+      }
+    }
+  }
+});
