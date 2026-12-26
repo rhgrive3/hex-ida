@@ -89,10 +89,12 @@ async function createDefaultWorkerAdapter() {
 export function createEngineClient({
   maxWorkers = 1,
   workerFactory = null,
+  rehydrateTimeoutMs = 60_000,
   respawnThresholdUnits = DEFAULT_RESPAWN_WORK_THRESHOLD,
 } = {}) {
   const workerLimit = Math.max(1, Math.min(2, Number(maxWorkers) || 1));
   let nextId = 1;
+  let lastRespawnError = null;
   const pending = new Map();
   const retainedBinaries = new Map(); // binaryId -> Uint8Array (for re-hydration after respawn)
   const binaryMutations = new Map(); // binaryId -> ordering state while requests remain outstanding
@@ -184,12 +186,20 @@ export function createEngineClient({
     function sendRehydration(method, args, transfer) {
       const id = nextId++;
       return new Promise((resolve, reject) => {
-        pending.set(id, { resolve, budgetUnits: Infinity, cleanupAbort: null, gen });
+        // #10194 ERR-R4-001 (tests/platform/engine-worker.test.mjs):
+        // an unacknowledged binary.load must release queued calls. Only
+        // transport setup has a deadline, never the analysis itself.
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`Worker rehydration failed during ${method}: timed out`));
+        }, rehydrateTimeoutMs);
+        pending.set(id, { resolve, budgetUnits: Infinity, cleanupAbort: () => clearTimeout(timer), gen });
         try {
           adapter.postMessage({ type: 'call', id, method, args, budgetUnits: Infinity }, transfer);
         } catch (error) {
           // Audit F-03: a synchronous send refusal cannot leave an orphaned
           // pending receipt. Regression: tests/platform/engine-worker.test.mjs.
+          clearTimeout(timer);
           pending.delete(id);
           reject(error);
         }
@@ -273,23 +283,26 @@ export function createEngineClient({
         const onAbort = () => {
           const reason = signal.reason ?? 'aborted';
           if (!pending.has(id)) return;
+          // #10194 ERR-R4-002 (tests/platform/engine-worker.test.mjs):
+          // a failed abort send leaves the worker busy. Retire it and
+          // expose both transport and asynchronous replacement failures.
+          let error = { code: 'aborted', message: 'aborted', reason };
           try {
             worker.postMessage({ type: 'abort', id, reason });
           } catch (err) {
-            if (typeof console !== 'undefined' && typeof console.warn === 'function') {
-              console.warn('[engine-worker-client] postMessage abort failed:', err);
-            }
+            error = { code:'transport_error', message:err instanceof Error ? err.message : String(err), reason };
           }
           settlePending(id, {
             ok: false,
-            error: { code: 'aborted', message: 'aborted', reason },
+            error,
             budget: { units: budgetUnits, used: 0, exhausted: false },
             reasons: [],
           });
 
-          if (shouldRespawnOnAbort({ nonInterruptible, estimatedUnits, respawnThresholdUnits })) {
+          if (error.code === 'transport_error' || shouldRespawnOnAbort({ nonInterruptible, estimatedUnits, respawnThresholdUnits })) {
             failPendingForGeneration(callGen, 'aborted', 'worker respawned', reason);
             lifecycle.respawn(reason).catch((err) => {
+              lastRespawnError = err;
               if (typeof console !== 'undefined' && typeof console.warn === 'function') {
                 console.warn('[engine-worker-client] respawn failed:', err);
               }
@@ -406,6 +419,7 @@ export function createEngineClient({
     respawn,
     dispose,
     get maxWorkers() { return workerLimit; },
+    get lastRespawnError() { return lastRespawnError; },
     get pendingCount() { return pending.size; },
     get generation() { return lifecycle.generation; },
     get respawnCount() { return lifecycle.respawnCount; },

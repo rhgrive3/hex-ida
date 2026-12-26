@@ -131,3 +131,18 @@ test('consumer: usable, empty, mixed and failed batches retain every original ro
     }
   }
 });
+
+test('#10194 ERR-R10-001: a trapped engine receives neither cleanup nor subsequent chunks', () => {
+  const { options, calls, run } = fixture(new WebAssembly.RuntimeError('trap'));
+  const ex = options.wasmExports;
+  ex.memory.buffer = new ArrayBuffer(2 * 1024 * 1024);
+  let resets = 0;
+  const reset = ex.hex_engine_scratch_reset;
+  ex.hex_engine_scratch_reset = () => { resets++; reset(); };
+  const task = { bytes:new Uint8Array(700 * 1024) };
+  const result = run([task, task, task]);
+  assert.deepEqual(calls, [1]);
+  assert.equal(resets, 1);
+  assert.equal(result.reason, 'wasm-exception');
+  assert.deepEqual(result.results.map(r => r.engine), ['none', 'none', 'none']);
+});
