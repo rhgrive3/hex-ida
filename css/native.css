@@ -941,8 +941,8 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-investigate-hero .ui-section-heading { padding: 22px 2px 4px; }
 
   /* before the first analysis: what the file is, beside the way to start */
-  .app .ui-screen[data-screen="results"] .ui-screen-body > *:has(> .auto-index:not([hidden])), .app .ui-screen[data-screen="results"] .ui-screen-body:has(> .auto-index:not([hidden])) { display: grid; grid-template-columns: minmax(0, 1fr) var(--nt-info); min-height: var(--nt-page); padding: 0; }
-  .app .ui-screen[data-screen="results"] .auto-index:not([hidden]) { grid-area: 1 / 2; margin: 0; padding: 24px 18px !important; border-left: 1px solid var(--nt-line); background: var(--nt-pane); }
+  .app .ui-screen[data-screen="results"] .ui-screen-body > *:has(> .auto-index:not([hidden])):has(> .ui-state), .app .ui-screen[data-screen="results"] .ui-screen-body:has(> .auto-index:not([hidden])):has(> .ui-state) { display: grid; grid-template-columns: minmax(0, 1fr) var(--nt-info); min-height: var(--nt-page); padding: 0; }
+  .app .ui-screen[data-screen="results"] :has(> .ui-state) > .auto-index:not([hidden]) { grid-area: 1 / 2; margin: 0; padding: 24px 18px !important; border-left: 1px solid var(--nt-line); background: var(--nt-pane); }
   .app .ui-screen[data-screen="results"] :has(> .auto-index) > .ui-state { grid-area: 1 / 1; margin: auto; }
 
   /* a function: who it calls as a table, what it is in the column */
@@ -958,6 +958,8 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-related .ui-card-body > .ui-list-row:nth-child(even) { background: var(--nt-stripe); } .app .ui-related .ui-list-row:hover { background: var(--nt-fill-2) !important; }
   .app .ui-related .ui-list-row .ui-list-row-main { display: grid; grid-template-columns: minmax(0, 1fr) 150px; align-items: center; } .app .ui-related .ui-list-row .ui-chevron { display: none; }
   .app .ui-related .ui-list-row :is(.ui-list-row-title, .ui-list-row-subtitle) { font: 400 12px var(--ui-mono); }
+
+  :root .app .ui-screen[data-screen="function"] .ui-overview-grid .ui-card:not(.ui-related, .ui-facts) :is(.ui-list-row, .ui-role-reasons, summary) { padding-inline: 2px; }
 
   /* running it: one line of the form for each way */
   :root .app .ui-screen[data-screen="function"] .ui-workspace-content > .ui-runtime-grid { display: block; max-width: none; padding: 0 24px 24px; }
