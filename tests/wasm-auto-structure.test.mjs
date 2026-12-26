@@ -522,3 +522,24 @@ test('REG-STRUCTURE-GROUPS: malformed boundaries, lengths and truncated query co
     }
   } finally { ex.hex_engine_scratch_reset(); }
 });
+
+test('REG-INDEX-COLD a dense call page crosses the existing probe budget before any scalar searches',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  const addresses=BigUint64Array.from({length:32768},(_,i)=>origin+BigInt(i));
+  const {program}=autoIndices(new ProgramIndex({callFrom:addresses,callTo:addresses},null),null);
+  const index=program[Symbol.for('hex.autoIndex')];
+  const order=program._callToOrder();
+  const sparse=new Array(5120);
+  sparse[0]=origin;
+  sparse[18]=null;
+  assert.equal(index.callCounts(program,sparse,false)[0],1);
+  assert.equal(order[Symbol.for('hex.autoIndex')].counts,undefined);
+  const batch=Array.from(addresses.subarray(0,85));
+  batch.push(origin-1n,origin);
+  const before=getWasmCallCount('auto_structure.29');
+  assert.deepEqual([...index.callCounts(program,batch,false)],batch.map(k=>k===origin-1n ? 0 : 1));
+  assert.equal(getWasmCallCount('auto_structure.29'),before);
+  assert.equal(order[Symbol.for('hex.autoIndex')].counts.size,addresses.length);
+});

@@ -1124,10 +1124,13 @@ function exactRows(values) {
 // million distinct keys must not retain a million BigInt Map entries.
 // A directory probe touches up to three pages of 128 keys. Build the
 // full run index only for bulk users or after comparable query volume.
+function probeBudgetReached(lookup,incoming) {
+  return lookup.keys.length<=4096 || ((lookup.probes ?? 0)+incoming)*384>=lookup.keys.length;
+}
+
 function frequent(lookup) {
-  if (lookup.keys.length<=4096) return true;
-  lookup.probes=(lookup.probes ?? 0)+1;
-  return lookup.probes*384>=lookup.keys.length;
+  if (lookup.keys.length>4096) lookup.probes=(lookup.probes ?? 0)+1;
+  return probeBudgetReached(lookup,0);
 }
 
 function targetCounts(order,bulk=true) {
@@ -1146,10 +1149,17 @@ function callCounts(program,targets,bulk=true) {
   if (!program[Symbol.for('hex.standardStats')]) return null;
   const order=program._callToOrder();
   if (!order[nativeIndex]) return null;
-  // REG-INDEX-COLD (wasm-auto-summary.test.mjs). Sparse class pages
-  // must earn the histogram through the ordinary native probe budget.
-  if (!bulk && !order[nativeIndex].counts)
-    return Uint32Array.from(targets,key=>key==null ? 0 : program.callCountOf(key));
+  // REG-INDEX-COLD (wasm-auto-structure and wasm-auto-summary). Count
+  // only live addresses. If this page alone would trigger the histogram,
+  // build it once before spending thousands of calls on directory probes.
+  const lookup=order[nativeIndex];
+  if (!bulk && !lookup.counts) {
+    let incoming=0;
+    for (const key of targets) if (key!=null) ++incoming;
+    if (!incoming) return new Uint32Array(targets.length);
+    if (!probeBudgetReached(lookup,incoming))
+      return Uint32Array.from(targets,key=>key==null ? 0 : program.callCountOf(key));
+  }
   const counts=targetCounts(order);
   return Uint32Array.from(targets,key=>counts.get(key) ?? 0);
 }
