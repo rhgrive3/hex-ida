@@ -1,5 +1,5 @@
 // @ts-check
-import { autoWasmRequired } from '../core/wasm-auto-batch.js';
+import { autoWasmRequired, withOwnerTable } from '../core/wasm-auto-batch.js';
 import { FieldIndex } from '../fields.js';
 import { evidence } from '../evidence.js';
 import { stripHeavyIrRefs } from '../dataflow.js';
@@ -156,21 +156,57 @@ function siteKeys(send,sites,functions,shortlist) {
     const key=put(at,raw ? fn??addr : fn==null?'s'+addr:String(fn),raw && fn==null ? 1 : 0);
     d[at+2]=key | put(at+1,addr,0)<<2 | +(sites[i].kind!=='load')<<4;
   }
-  return send(d,28,n,+shortlist,view=>{
-    if (shortlist) return readGroups(view,n);
-    const count=view[0];
-    if (!Number.isInteger(count) || count<0 || count>n) return null;
-    return view.slice(H,H+3*n+count);
-  },H+SITE*n);
+  return send(d,28,n,+shortlist,view=>sitePacket(view,n,shortlist),H+SITE*n);
+}
+
+function sitePacket(view,n,shortlist) {
+  if (shortlist) return readGroups(view,n);
+  const count=view[0];
+  if (!Number.isInteger(count) || count<0 || count>n) return null;
+  return view.slice(H,H+3*n+count);
+}
+
+// REG-SITE-OWNER-FUSION (tests/wasm-auto-fusion.test.mjs). Keep owner lookup
+// and grouping in one private lease. Only the retained groups need host
+// addresses. Snapshot all provider reads before entering that lease.
+function residentGroups(program,addresses,sites,shortlist) {
+  const n=sites.length, sym=program?.symbols, standard=Symbol.for('hex.standardRanges');
+  const index=sym?.[Symbol.for('hex.autoIndex')];
+  if (!n || n>65536 || !index || !program[standard] || !sym[standard] ||
+      sym.funcs.length<4096 || !addresses.every(a=>typeof a==='bigint' && a>=0n && a<=0xffffffffffffffffn)) return null;
+  const table=index.extents(sym), pad=8*Math.ceil(n/2), words=H+SITE*n, bytes=pad+8*words;
+  if (table.rows.byteLength+table.data.byteLength+bytes>8388608) return null;
+  const input=new BigUint64Array(2*n);
+  for (let i=0;i<n;++i) {
+    input[2*i]=addresses[i];
+    input[2*i+1]=sites[i].kind==='load' ? 0n : 1n;
+  }
+  return withOwnerTable(table,bytes,51,(run,buffer,ptr,offset,fuse)=>{
+    const start=ptr+offset+pad;
+    const ids=new Uint32Array(buffer,ptr+offset,n);
+    new BigUint64Array(buffer,start+8*words-input.byteLength,2*n).set(input);
+    if (run(ptr,offset+bytes,51,n,table.rows.length/10,table.data.length/6) ||
+        fuse(start,8*words,28,n,+shortlist)) return null;
+    const keys=sitePacket(new Float64Array(buffer,start,words),n,shortlist);
+    if (!keys) return null;
+    const functions=new Array(n);
+    for (const idx of shortlist ? keys.map(g=>g.idx) : keys.subarray(3*n)) {
+      if (ids[idx]>table.rows.length/10) return null;
+      functions[idx]=ids[idx] ? table.values[5*(ids[idx]-1)] : null;
+    }
+    return {keys,functions};
+  });
 }
 
 function groupSites(send,sites,program,fields,className) {
-  const functions=program?.[Symbol.for('hex.autoIndex')]?.ownersFor(program,sites.map(s=>s.addr))
-    ?? sites.map(s=>program?.functionStartOf(s.addr)??null);
   // REG-SITE-SHORTLIST. Custom providers can observe lookup order.
   const shortlist=!className && (!fields || (fields instanceof FieldIndex &&
     fields.ownersOf===FieldIndex.prototype.ownersOf && fields.classInfo===FieldIndex.prototype.classInfo));
-  const keys=siteKeys(send,sites,functions,shortlist), owners=[];
+  const index=program?.[Symbol.for('hex.autoIndex')], addresses=index && sites.map(s=>s.addr);
+  const packed=index && residentGroups(program,addresses,sites,shortlist);
+  const functions=packed?.functions ?? index?.ownersFor(program,addresses)
+    ?? sites.map(s=>program?.functionStartOf(s.addr)??null);
+  const keys=packed?.keys ?? siteKeys(send,sites,functions,shortlist), owners=[];
   const groups=shortlist ? keys : rankByOwner(send,keys,functions,fields,className,owners);
   const selected=shortlist ? ownersFor(send,fields,groups.map(g=>({addr:functions[g.idx]}))) : null;
   return groups.map(({idx,ids,verdict,sameClass,subclass,stores,loads},i)=>({
@@ -189,8 +225,8 @@ function rankByOwner(send,keys,functions,fields,className,owners) {
   function register(s) {
     const id=name(s);
     for (let k=0;k<8 && s && !parents[name(s)-1];++k) {
-      const parent=fields?.classInfo?.(s)?.superName;
-      parents[name(s)-1]=name(parent);
+      const info=fields?.classInfo?.(s), parent=info?.superName;
+      parents[name(s)-1]=info ? name(parent) : -1;
       s=parent;
     }
     return id;

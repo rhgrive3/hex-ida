@@ -579,7 +579,7 @@ test('REG-AUTO-IVAR-REUSE skips unchanged snapshots and rereads mutable metadata
   await verify(0,false,false);
 });
 
-test('REG-VERIFY-SPARSE only live updates, order indices and steps cross the scratch boundary',()=>{
+test('REG-VERIFY-SPARSE only live columns and sorted updates cross the scratch boundary',()=>{
   const memory=getHexEngineExports().memory, slice=Uint32Array.prototype.slice;
   for (const [n,seq] of [[6000,'nop'],[161,'load add store cmp'],[9,'load add store arg getter']]) {
     const input=rows(seq);
@@ -595,7 +595,8 @@ test('REG-VERIFY-SPARSE only live updates, order indices and steps cross the scr
     } finally { Uint32Array.prototype.slice=slice; }
     const updates=model._precomputedUpdates;
     const steps=updates.reduce((count,u)=>count+u.steps.length,0);
-    assert.equal(copied,16+23*n+19*updates.length+6*steps);
+    assert.equal(copied,16+15*n+12*updates.length+3*steps);
+    assert.ok(copied<16+23*n+19*updates.length+6*steps);
     if (seq==='nop') assert.deepEqual(updates,[]);
     else {
       assert.equal(updates[0].steps[0].imm,1n);
@@ -673,4 +674,101 @@ test('REG-VERIFY-JOIN candidate scanner workspace must fit exactly and cannot pu
     if (prior===undefined) delete globalThis.HEX_ENGINE;
     else globalThis.HEX_ENGINE=prior;
   }
+});
+
+test('REG-VERIFY-COLUMNS native projection keeps ordered operands, writeback and sorted field evidence',()=>{
+  const words=[0x8b090129,0xa9bf7bfd,0xa8c17bfd,0x1e212800,0xb900001f,0x3d8003e0,0x3d8003ff];
+  const expected=[
+    [['x9'],['x9']], // add x9, x9, x9
+    [['x29','x30','sp'],['sp']], // stp x29, x30, [sp, #-16]!
+    [['sp'],['x29','x30','sp']], // ldp x29, x30, [sp], #16
+    [['v0','v1'],['v0']], // fadd s0, s0, s1
+    [['x0'],[]], // str wzr, [x0]
+    [['v0','sp'],[]], // str q0, [sp]
+    [['v31','sp'],[]], // str q31, [sp]
+  ];
+  const ex=getHexEngineExports();
+  for(const n of [16,160,161,6000]) {
+    const input=[...words.map(word=>({word})),...rows('arg load subImm store getter ret')];
+    input.push(...Array(n-input.length).fill(rows('nop')[0]));
+    const start=(n+1)&~1, size=4*(start+16+62*n+6*n*(n>160?24:48))+(n>160?0:3*1024*1024);
+    ex.hex_engine_scratch_reset();
+    let fields, masks;
+    try {
+      const ptr=ex.hex_engine_scratch_alloc(size+4), data=new Uint32Array(ex.memory.buffer,ptr,size/4+1);
+      data.fill(0xfee1dead);
+      data.set(input.map(t=>t.word));
+      assert.equal(ex.hex_auto_verify(ptr,size,n,base,0),0);
+      const old=data.slice(start);
+      assert.equal(old[14],1);
+      const count=old[0], steps=old[1];
+      masks=Uint32Array.from(input,(_,i)=>old[16+22*i+21]);
+      fields=new Uint32Array(4*(n+count));
+      for(let i=0;i<n;i++){
+        const p=16+22*i;
+        fields.set([old[p],old[p+1],old[p+8],old[p+19]],4*i);
+      }
+      for(let i=0;i<count;i++){
+        const p=16+22*n+18*old[16+58*n+i];
+        fields.set([old[p],old[p+1],old[p+15],old[p+4]],4*(n+i));
+      }
+      assert.notEqual(ex.hex_auto_verify(ptr,size,0,base,0x80000000),0);
+      assert.notEqual(ex.hex_auto_verify(ptr,size,n,base,0x80002001),0);
+      if (n>160) assert.notEqual(ex.hex_auto_verify(ptr,size-4,n,base,0x80000000),0);
+      assert.notEqual(ex.hex_auto_verify(ptr,size,n,base,0xc0000000),0);
+      assert.equal(ex.hex_auto_verify(ptr,size,n,base,0x80000000),0);
+      assert.equal(data.at(-1),0xfee1dead);
+      assert.equal(data[start+14],2);
+      assert.equal(data[start+15],15*n+12*count+3*steps);
+      const p=start+16+60*n+3*steps;
+      assert.equal(data[p+9],0xffffff09); // x9 once, trailing absent registers
+      assert.equal(data[p+2*10+8],0x1f1f1e1d); // x29, x30, sp writeback and base
+      assert.equal(data[p+4*10+9],0xffffff00); // x0 only, ZR never read
+    } finally {ex.hex_engine_scratch_reset();}
+    const model=structuredClone(verifyAutoRows(base,input,1024).model);
+    assert.deepEqual(model.instructions.slice(0,words.length).map(t=>[t.reads,t.writes]),expected);
+    assert.deepEqual(model._autoFields,fields);
+    assert.deepEqual(model._autoMasks,masks);
+    assert.equal(fieldUse(model,4n).rmw[0].steps[0].op,'sub');
+  }
+});
+
+test('REG-VERIFY-COLUMNS helper names retain sorted address identity across native pages',()=>{
+  const input=[{word:0xaa0203e1},{word:0x91012000},{word:0x140003fe}];
+  const target=base+4096n;
+  const names=new Map([[target,' imp._objc_storeStrong$stub ']]);
+  for (let i=4095;i>=0;--i) names.set(target-1n-BigInt(i),'other');
+  input.symbols={names};
+  const verify=()=>verifyAutoRows(base,input,1024).model;
+  const before=getWasmCallCount('auto_helper_ids');
+  const m=verify();
+  assert.equal(getWasmCallCount('auto_helper_ids'),before+2);
+  assert.equal(findValueUpdates(m)[0].helper,names.get(target));
+  assert.equal(m.rawBytes.buffer.byteLength,12);
+  names.set(target,' '.repeat(3)+'_objc_storeStrong'+'$stub'.repeat(30));
+  assert.deepEqual(findValueUpdates(verify()),[]);
+  names.set(target,'Ŀbjc_storeStrong');
+  assert.deepEqual(findValueUpdates(verify()),[]);
+  names.set(String(target),'_objc_storeStrong');
+  assert.throws(verify,{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-VERIFY-COLUMNS never decodes an old layout after a successful native call',async t=>{
+  const {resetHexEngineForTest}=await import('../js/core/hex-engine-wasm.js');
+  const Native=WebAssembly.Instance;
+  resetHexEngineForTest();
+  t.after(resetHexEngineForTest);
+  let calls=0;
+  try {
+    WebAssembly.Instance=function(module,imports) {
+      const ex=new Native(module,imports).exports;
+      return {exports:{...ex,hex_auto_verify(ptr,bytes,n,addr,names) {
+        ++calls;
+        return ex.hex_auto_verify(ptr,bytes,n,addr,names&0x7fffffff);
+      }}};
+    };
+    assert.ok(getHexEngineExports());
+  } finally { WebAssembly.Instance=Native; }
+  assert.throws(()=>verifyAutoRows(base,rows('ret'),32),{code:'AUTO_WASM_REQUIRED'});
+  assert.equal(calls,1);
 });

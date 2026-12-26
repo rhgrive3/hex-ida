@@ -69,7 +69,7 @@ int32_t hex_auto_rank_vendors(uint8_t* block,U bytes,U events,U groups,U vendors
 }
 
 namespace {
-enum Goal : U { Numeric=1,Store=2,Compare=4,Crypto=8,Game=16,Ads=32,Purchase=64,Program=128 };
+enum Goal : U { Numeric=1,Store=2,Compare=4,Crypto=8,Game=16,Ads=32,Purchase=64,Program=128,NoVendorConflicts=256 };
 enum Name : U { Stub=16,Peripheral=32,Context=64,NonValue=128 };
 enum Vendor : U { System=1,Advertising=2,Security=3,Commerce=4,OtherConflict=5,Low=8 };
 constexpr U none=UINT32_MAX;
@@ -538,7 +538,12 @@ int32_t hex_auto_rank_classes(uint8_t* block,U bytes,U n,U goal) {
     auto& r=rows[i];
     if(!(r.vendor>=0 && r.vendor<=15 && r.score>=0 && r.score<=2)) return -1;
     const U v=r.vendor;
-    if(v && !(v&Low)) r.score*=v==System?0.08:conflicts(goal,v)?0.15:0.45;
+    // REG-RTTI-FREE. Without vendorConflicts, only the ordinary vendor
+    // demotion and the independent system penalty apply.
+    if(v && !(v&Low)) {
+      const bool conflict=!(goal&NoVendorConflicts) && conflicts(goal,v);
+      r.score*=v==System?0.08:conflict?0.15:0.45;
+    }
     if(r.score>0) order[count++]=i;
   }
   sort_indices(order,order+n,count,[&](U a,U b){return rows[a].score>rows[b].score;});

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { GOALS, goalFromPreset, matchText, matchField, normalizeIdentifierBoundaries } from '../js/goals.js';
+import { GOALS, goalFromPreset, parseGoal, matchText, matchField, normalizeIdentifierBoundaries } from '../js/goals.js';
 import { autoVendorBatch, vendorsOf, vendorOf, vendorConflicts } from '../js/vendors.js';
 import { prepareRttiGoals, collectCxxRttiGoalSeeds } from '../js/analysis/cxx/rtti-goal-seeder.js';
 import { autoPresetTextMatches, autoPresetFieldMatches, presetGoalBit, presetTextGoalMasks, prepareRankContext, rankCandidates } from '../js/rank.js';
@@ -1494,4 +1494,84 @@ test('REG-OWNER-COLUMNS keeps late field rules, blocked occurrences and dynamic 
   assert.deepEqual(hits.map(r=>[r.index,r.term,r.length]),[
     [0,'payload',1],[2,'payload',0],[3,'xsuffix',1],[4,'ysuffix',1],[6,'\0!',0],
   ]);
+});
+
+test('REG-RTTI-NO-RETRY: direct automatic seeding without a prepared batch stays native',()=>{
+  const goal=goalFromPreset('money');
+  const cxxRtti={classes:[{className:'Coin',methods:[{addr:1024n,slotIndex:0}]}]};
+  const opts={cxxRtti,matchText,program:{functionRange:()=>({start:1024n,end:1280n})}};
+  const manual=mode('js',()=>collectCxxRttiGoalSeeds(goal,opts));
+  assert.ok(manual.length);
+  for (const rttiGoals of [undefined,{}]) {
+    const input={...opts,rttiGoals,autoWasm:true};
+    mode('js',()=>assert.throws(()=>collectCxxRttiGoalSeeds(goal,input),{code:'AUTO_WASM_REQUIRED'}));
+    assert.deepEqual(mode('auto',()=>collectCxxRttiGoalSeeds(goal,input)),manual);
+  }
+});
+
+test('REG-RTTI-FREE: direct free queries use their own native class and owner column',()=>{
+  const cxxRtti={classes:[
+    {className:'FlamingoAbacus',methods:[{addr:1024n,slotIndex:0},2048n]},
+    {className:'ZebraLedger',methods:[3072n]},
+  ],byFunction:new Map([[1024n,{primaryOwner:'Base::Abacus'}],[2048n,{primaryOwner:'Other'}]])};
+  const opts={cxxRtti,matchText,program:{functionRange:start=>({start,end:start+256n})}};
+  const query=parseGoal('FlamingoAbacus');
+  const manual=mode('js',()=>collectCxxRttiGoalSeeds(query,opts));
+  assert.deepEqual(manual.map(s=>s.addr),[1024n]);
+  mode('auto',()=>{
+    const input={...opts,autoWasm:true};
+    const before=getWasmCallCount('auto_rank_methods');
+    assert.deepEqual(collectCxxRttiGoalSeeds(query,input),manual);
+    assert.equal(getWasmCallCount('auto_rank_methods'),before+1);
+    const rttiGoals=prepareRttiGoals(cxxRtti,GOALS,null,null,null,{autoWasm:true});
+    const expanded={...parseGoal('Oriole'),raw:'Flamingo',words:['Abacus'],terms:[{word:'Ledger'}]};
+    for (const goal of [query,parseGoal('ZebraLedger'),parseGoal('Flamingo Ledger'),expanded]) {
+      assert.deepEqual(collectCxxRttiGoalSeeds(goal,{...input,rttiGoals}),collectCxxRttiGoalSeeds(goal,opts));
+    }
+    const unsupported={...query,extraTerms:[{word:'Abacus',weight:0.75}]};
+    for (const goal of [parseGoal('"Abacus"'),{id:'unknown'},unsupported]) {
+      assert.throws(()=>collectCxxRttiGoalSeeds(goal,input),{code:'AUTO_WASM_REQUIRED'});
+    }
+  });
+  mode('js',()=>assert.throws(()=>collectCxxRttiGoalSeeds(query,{...opts,autoWasm:true}),
+    {code:'AUTO_WASM_REQUIRED'}));
+});
+
+test('REG-RTTI-FREE: Bird ignores nonmatching substrings and unrelated preset hits',()=>{
+  const goal=parseGoal('Bird');
+  const classes=['Bird','Seabird','Birds','Birdwatcher','Coin'].map((className,i)=>({
+    className,methods:[1024n+BigInt(256*i)],
+  }));
+  const opts={cxxRtti:{classes},matchText,program:{functionRange:start=>({start,end:start+256n})}};
+  const manual=mode('js',()=>collectCxxRttiGoalSeeds(goal,opts));
+  assert.deepEqual(manual.map(s=>s.className),['Bird']);
+  assert.deepEqual(mode('auto',()=>collectCxxRttiGoalSeeds(goal,{...opts,autoWasm:true})),manual);
+});
+
+test('REG-RTTI-FREE: native weighted text and optional vendor conflicts preserve specificity',()=>{
+  const classes=[{className:'FirebaseOriole',methods:[1024n]},{className:'FlamingoAbacus',methods:[2048n]}];
+  const base={cxxRtti:{classes},matchText,program:{functionRange:start=>({start,end:start+256n})}};
+  const prefix=parseGoal('Flamin');
+  const synonym={...parseGoal('Oriole'),extraTerms:[{word:'Flamin',weight:1}]};
+  for (const goal of [prefix,parseGoal('Oriole'),synonym]) {
+    for (const vendors of [{},{vendorOf},{vendorOf,vendorConflicts}]) {
+      const opts={...base,...vendors};
+      const manual=mode('js',()=>collectCxxRttiGoalSeeds(goal,opts));
+      assert.ok(manual.length);
+      assert.deepEqual(mode('auto',()=>collectCxxRttiGoalSeeds(goal,{...opts,autoWasm:true})),manual);
+    }
+  }
+});
+
+test('REG-RTTI-FREE: context-sensitive casing and custom scorers cannot change scores silently',()=>{
+  for (const [text,className,overrides] of [
+    ['in','İn',{}],['in','I\u0307n',{}],['ος','ΟΣ',{}],
+    ['Oriole','FirebaseOriole',{vendorOf,vendorConflicts:()=>false}],
+    ['Oriole','FirebaseOriole',{vendorOf:()=>null}],
+    ['Oriole','FirebaseOriole',{matchText:()=>assert.fail('manual text scorer')}],
+  ]) {
+    const opts={cxxRtti:{classes:[{className,methods:[1024n]}]},matchText,autoWasm:true,...overrides};
+    mode('auto',()=>assert.throws(()=>collectCxxRttiGoalSeeds(parseGoal(text),opts),
+      {code:'AUTO_WASM_REQUIRED'}));
+  }
 });

@@ -3,7 +3,7 @@ import { readAutoFolders } from './virtual-tree.js';
 import { recordWasmCall } from '../core/wasm-telemetry.js';
 import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { encodeLexicon, scanLexicon, selectorMaskBatch } from './auto-rank-text.js';
-import { address, lexical, ordered, resolveSites, sortedWords, sortedWordGroups, sortedAddressGroups } from './auto-structure-wasm.js';
+import { address, lexical, ordered, resolveSites, sortedWords, sortedWordGroups, sortedAddressGroups, sortedAddressColumn } from './auto-structure-wasm.js';
 
 // Full packets are private, single-use allocations and may be reused.
 // REG-AUTO-TREE-PREFIX: 17 object-context views can have an odd number
@@ -227,27 +227,6 @@ function roles(ctx, addrs, patterns, generic, read) {
     planPaths(ctx.hierarchy, paths);
     for (const path of paths) if (path.id) assign(path.va, path.id, 2);
   }
-}
-
-function sortedVas(iterable) {
-  const keys = Array.isArray(iterable) ? iterable : Array.from(iterable);
-  // A compact VA column needs only 16 bytes per key including scratch.
-  // Larger sets retain the stable external merge and its bounded windows.
-  if (!keys.length) return keys;
-  if (keys.length <= 262144) {
-    const values = addressColumn(keys);
-    return requireAutoBatch('auto_structure.20', 'hex_auto_structure', values.byteLength * 2, (run, memory, ptr) => {
-      const rows = new BigUint64Array(memory, ptr, keys.length);
-      rows.set(values);
-      if (run(ptr, values.byteLength * 2, 20, keys.length, 0, 0)) return null;
-      return Array.from(rows);
-    });
-  }
-  const rows = ordered(keys.map(va => ({ va })));
-  const values = new BigUint64Array(rows.buffer, rows.byteOffset, rows.length / 2);
-  const out = [];
-  for (let i = 0; i < values.length; i += 4) out.push(values[i]);
-  return out;
 }
 
 // One lease may now service several native windows. Preserve per-operation
@@ -626,7 +605,7 @@ function place(ctx) {
     ctx.graph.nodes.length <= 262144 && ctx.graph.edgeSrc instanceof Uint32Array && ctx.graph.edgeDst instanceof Uint32Array;
   ctx.targets = csr ? ctx.graph.nodes : null;
   ctx.members = addressJoin(ctx.addrSet, ctx.targets, null, keys);
-  const addrs = sortedVas(keys);
+  const [addrs] = sortedAddressGroups([keys]);
   const counts = ctx.events && tierCounts(ctx.state, null);
   if (ctx.stringsMap.size || ctx.apisMap.size)
     roles(ctx, addrs, ctx.patterns, ctx.directories, ctx.read);
@@ -971,12 +950,6 @@ function addressStream(limit = 0xffffffff) {
   return { add, lookup, get size() { return size; } };
 }
 
-function uniqueAddresses(...inputs) {
-  const index = addressStream(), out = [];
-  for (const input of inputs) index.add(Array.from(input), out);
-  return out;
-}
-
 function classPools(strings, records) {
   const result = new Map(), labels = dictionary();
   let owners = dictionary();
@@ -1098,7 +1071,10 @@ function semanticQueue(o, env, rmw, xrefs, callers, addresses, maxFunctions, rec
     else if (source === 10) take(locality?.keys());
     else if (source === 11) {
       const rows = nodes?.get('Unclassified')?.functionAddrs;
-      if (Array.isArray(rows)) index.add(sortedVas(rows), lazy);
+      // REG-TREE-LAZY-ADDRESS-COLUMN. Read by index even if a provider
+      // overrides the array iterator. The shared sorter keeps u64 columns
+      // beyond the first lease instead of building an object per key.
+      if (Array.isArray(rows)) index.add(sortedAddressColumn(addressColumn(rows)), lazy);
     } else if (source === 12) {
       index.flush();
       if (plan()[0]) take(folders.keys());
@@ -1397,43 +1373,58 @@ function callerOwners(graph, records) {
   if (!(graph instanceof Map) && graph.nodes instanceof BigUint64Array && graph.nodes.length <= 262144 &&
       graph.edgeSrc instanceof Uint32Array && graph.edgeDst instanceof Uint32Array)
     return csrOwners(graph, records, names, trimmed);
+  // REG-TREE-CALLER-RUNS. Intern both endpoints in a page-local
+  // dictionary. Run IDs distinguish Map entries that normalize to the
+  // same VA. Continued groups carry opaque state, never edge lists.
   const keys = new Map(), links = [];
-  function flush() {
+  function slot(va) {
+    if (!keys.has(va)) keys.set(va, keys.size);
+    return keys.get(va);
+  }
+  function flush(final = false) {
     if (!links.length) return;
-    const size = keys.size * 10, input = new Uint32Array(size + links.length);
-    for (const [va, slot] of keys) {
-      const prior = state.get(va);
-      if (prior) input.set(prior, slot * 10);
-    }
-    input.set(links, size);
-    const out = call(input, 11, keys.size, links.length / 2);
-    const addrs = Array.from(keys.keys());
-    for (let j = size; j < out.length; j += 2)
-      if (out[j + 1]) result.set(addrs[out[j]], null);
-    for (const [va, slot] of keys) {
-      const p = slot * 10, row = out.subarray(p, p + 10);
-      state.set(va, row);
-      if (row[1]) result.set(va, Array.from(row.subarray(2, 2 + row[1]), h => names.values[h]));
-    }
+    const head = 11 * keys.size, bytes = 4 * (head + links.length), vas = Array.from(keys.keys());
+    requireAutoBatch('auto_tree.51', 'hex_auto_tree', bytes, (run, memory, ptr) => {
+      const data = new Uint32Array(memory, ptr, bytes / 4);
+      data.fill(0, 0, head);
+      if (state.size) for (let i = 0; i < vas.length; ++i) {
+        const prior = state.get(vas[i]);
+        if (prior) data.set(prior, 11 * i);
+      }
+      data.set(links, head);
+      if (run(ptr, bytes, 51, vas.length, links.length / 4, 0) || data[head] > links.length / 4) return null;
+      if (!final) for (let i = 0; i < vas.length; ++i)
+        if (data[11 * i]) state.set(vas[i], data.slice(11 * i, 11 * i + 11));
+      for (let i = head + 1; i <= head + 2 * data[head]; i += 2) {
+        const va = vas[data[i]];
+        if (va == null || !names.values[data[i + 1]]) return null;
+        if (!result.has(va)) result.set(va, []);
+        result.get(va).push(names.values[data[i + 1]]);
+      }
+      return true;
+    });
     keys.clear();
     links.length = 0;
   }
-  function write(from, to) {
-    if (from == null || to == null || from === to) return;
-    if (!keys.has(to)) keys.set(to, keys.size);
-    links.push(keys.get(to), trimmed.get(records.get(from)?.owner) ?? 0);
-    if (links.length >= 32768) flush();
+  const owner = va => trimmed.get(records.get(va)?.owner) ?? 0;
+  function write(from, to, run = 0, name = owner(from)) {
+    if (from == null || to == null) return;
+    if (links.length === 4 * 32768) flush();
+    links.push(slot(from), slot(to), run, name);
   }
   if (graph instanceof Map) {
+    let run = 0;
     for (const [from, rows] of graph) {
       if (!(Array.isArray(rows) || rows instanceof Set)) continue;
-      for (const to of uniqueAddresses(Array.from(rows, va => address(va)).filter(va => va != null))) write(address(from), to);
+      const source = address(from), name = owner(source);
+      ++run;
+      for (const to of rows) write(source, address(to), run, name);
     }
   } else if (graph.nodes && graph.edgeSrc && graph.edgeDst) {
     for (let i = 0; i < Math.min(graph.edgeSrc.length, graph.edgeDst.length); ++i)
       write(address(graph.nodes[graph.edgeSrc[i]]), address(graph.nodes[graph.edgeDst[i]]));
   }
-  flush();
+  flush(true);
   return result;
 }
 
@@ -2250,7 +2241,7 @@ function bindings() {
     if (queue.length === 4096) flush();
   }
   function sortedMethods(map) {
-    return sortedVas(map.keys()).map(va => map.get(va));
+    return sortedAddressGroups([map.keys()])[0].map(va => map.get(va));
   }
   return { register, flush, sortedMethods };
 }

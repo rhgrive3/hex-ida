@@ -217,9 +217,13 @@ export function isDisplayOrLogLeaf(strings) {
 // every class. Bind each score to the original name and term list. A rename
 // or new query falls through to the ordinary scorer (REG-RTTI-REUSE).
 const preparedScores = new WeakMap();
+export function automaticRttiGoals(cxxRtti, free = null) {
+  return prepareAutoRtti(cxxRtti, [STL_CONTROL_BLOCK_RE, LAMBDA_CLOSURE_RE,
+    CXX_OPERATOR_TOKEN_RE, ASSET_PATH_RE, LOG_OR_FMT_RE], free);
+}
+
 export function prepareRttiGoals(cxxRtti, goals, textMasks, goalBit, matchText, {autoWasm = false} = {}) {
-  if (autoWasm) return prepareAutoRtti(cxxRtti, [STL_CONTROL_BLOCK_RE, LAMBDA_CLOSURE_RE,
-    CXX_OPERATOR_TOKEN_RE, ASSET_PATH_RE, LOG_OR_FMT_RE]);
+  if (autoWasm) return automaticRttiGoals(cxxRtti);
   const classes = cxxRtti?.classes;
   if (!Array.isArray(classes) || !classes.length || classes.length > 100000 ||
       !goals.length || goals.length > 32) return null;
@@ -256,7 +260,15 @@ export function collectCxxRttiGoalSeeds(goal, opts = {}) {
     return [];
   }
 
-  if (opts.rttiGoals?.autoWasm) return collectAutoRtti(opts.rttiGoals, goal, cxxRtti, opts, toBigIntAddr);
+  // REG-RTTI-NO-RETRY (wasm-auto-rank.test.mjs). A direct automatic
+  // query without a prepared index must not enter the manual scorer.
+  if (opts.autoWasm || opts.rttiGoals?.autoWasm) {
+    // All free queries share one id. Never reuse a preset or another query's column.
+    const native = goal.id === 'free'
+      ? automaticRttiGoals(cxxRtti, {goal, matchText:opts.matchText, vendorOf:opts.vendorOf, vendorConflicts:opts.vendorConflicts})
+      : opts.rttiGoals?.autoWasm ? opts.rttiGoals : automaticRttiGoals(cxxRtti);
+    return collectAutoRtti(native, goal, cxxRtti, opts, toBigIntAddr);
+  }
   const queryTerms = extractGoalTerms(goal);
   const matchText = typeof opts.matchText === 'function' ? opts.matchText : null;
   if (queryTerms.all.length === 0 && !matchText) return [];

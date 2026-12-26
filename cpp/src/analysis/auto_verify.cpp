@@ -265,6 +265,10 @@ static void helpers(Scan& s) {
   }
 }
 
+static uint32_t step_op(const Row& r) {
+  return r.op==Adds ? Add : r.op==Subs ? Sub : r.op;
+}
+
 static void summarize(Scan& s, uint32_t* order, uint32_t* bins) {
   const Update* first=nullptr;
   __builtin_memset(bins,0,s.n*sizeof(uint32_t));
@@ -280,7 +284,7 @@ static void summarize(Scan& s, uint32_t* order, uint32_t* bins) {
     for (uint32_t j=0;j<u.count;++j) {
       const auto& step=s.steps[u.first+j];
       const auto& t=s.rows[step.row];
-      const auto k=t.op==Adds ? Add : t.op==Subs ? Sub : t.op;
+      const auto k=step_op(t);
       if (t.has(Clamp) || (k>=Csel && k<=Csneg) || (k>=Fmax && k<=Fminnm)) {
         clamped=true;
         if (!cap && step.origin==Field) cap=j+1;
@@ -311,6 +315,92 @@ static void summarize(Scan& s, uint32_t* order, uint32_t* bins) {
   for (const auto score : scores)
     for (uint32_t i=0;i<total;++i) if (s.updates[bins[i]].score==score) order[p++]=bins[i];
 }
+
+// REG-AUTO-GUARD-PROJECTION (tests/wasm-auto-verify.test.mjs). A CMP
+// against w9 is unresolved until propagation proves it. CBZ implies zero.
+static uint32_t comparison(const Scan& s, const Row& r) {
+  uint32_t code=r.has(HasCompare) && (!s.sum.multi || !r.has(Propagated)) ? 16u : 0u;
+  if (r.guard!=none) {
+    const auto& g=s.rows[r.guard];
+    const bool exact=g.has(HasCompare) && g.cmp_reg==r.dst;
+    code|=g.has(Imm)?1u:g.has(Fused)?2u:exact?3u:0u;
+    if (exact) code|=g.has(Propagated)?12u:4u;
+  }
+  return code;
+}
+
+static uint32_t pack_bytes(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+  return (a&255u) | ((b&255u)<<8) | ((c&255u)<<16) | (d<<24);
+}
+
+// REG-VERIFY-COLUMNS (#10195, tests/wasm-auto-verify.test.mjs).
+// ADD x9,x9,x9 reads x9 once. STR WZR,[x0] reads only x0. Preserve the
+// original operand order, including FP register 31, without sorting by ID.
+static uint32_t read_registers(const Row& r) {
+  const uint32_t operands[]={r.a,r.b,r.c,r.base};
+  uint64_t seen=0;
+  uint32_t packed=UINT32_MAX, shift=0;
+  for (const auto regno : operands) {
+    if (regno>=zr || (seen&(1ull<<regno))) continue;
+    seen|=1ull<<regno;
+    packed=(packed&~(255u<<shift)) | (regno<<shift);
+    shift+=8;
+  }
+  return packed;
+}
+
+static void compact(Scan& s, const uint32_t* order, uint32_t* out) {
+  // Only dead step storage is reused. Even with every step occupied,
+  // halving their width leaves >=72*n words for at most 15*n+12*2*n.
+  static_assert(max_rows<8192 && Rev<64 && zr<127 && GlobalValue<8);
+  const uint32_t count=s.sum.updates;
+  s.sum.reserved[0]=2;
+  s.sum.reserved[1]=3*s.sum.steps+15*s.n+12*count;
+  for (uint32_t i=0;i<s.sum.steps;++i) {
+    const auto step=s.steps[i];
+    const auto& r=s.rows[step.row];
+    const uint32_t packed=step.row | (step_op(r)<<13) | (step.source<<19) |
+        ((step.other&127u)<<21) | (step.origin<<28) | (uint32_t(r.has(Clamp))<<31);
+    const uint32_t words[]={uint32_t(step.value),uint32_t(step.value>>32),packed};
+    __builtin_memcpy(out+3*i,words,sizeof(words));
+  }
+  auto* rows=out+3*s.sum.steps;
+  auto* updates=rows+10*s.n;
+  auto* fields=updates+8*count;
+  auto* masks=fields+4*(s.n+count);
+  for (uint32_t i=0;i<s.n;++i) {
+    const auto& r=s.rows[i];
+    auto* p=rows+10*i;
+    __builtin_memcpy(p,&r.imm,sizeof(r.imm));
+    __builtin_memcpy(p+2,&r.target,sizeof(r.target));
+    __builtin_memcpy(p+4,&r.threshold,sizeof(r.threshold));
+    p[6]=pack_bytes(r.op,r.bits,r.size,r.cmp_reg);
+    p[7]=pack_bytes(r.a,r.b,r.c,comparison(s,r));
+    p[8]=pack_bytes(r.dst,r.dst2,r.has(Pre|Post) ? r.base : none,r.base);
+    p[9]=read_registers(r);
+    __builtin_memcpy(fields+4*i,&r.disp,sizeof(r.disp));
+    fields[4*i+2]=r.flags;
+    fields[4*i+3]=r.guard;
+    masks[i]=r.self_mask;
+  }
+  for (uint32_t i=0;i<count;++i) {
+    const auto& u=s.updates[order[i]];
+    auto* p=updates+8*i;
+    const bool read=u.kind==Read;
+    const auto from=read ? u.offset : u.from_offset;
+    __builtin_memcpy(p,&from,sizeof(from));
+    p[2]=u.root;
+    p[3]=u.row | (u.load<<16);
+    p[4]=pack_bytes(u.base,read ? u.base : u.from,u.size,u.reg);
+    p[5]=u.first;
+    p[6]=pack_bytes(u.count,u.score,u.origin,0);
+    p[7]=u.operation;
+    auto* field=fields+4*(s.n+i);
+    __builtin_memcpy(field,&u.offset,sizeof(u.offset));
+    field[2]=u.flags;
+    field[3]=u.kind;
+  }
+}
 } // namespace hex::verify
 
 // Input: ARM64 words, sorted (pcLo,pcHi,helper) triples and 8-byte padding.
@@ -319,7 +409,9 @@ static void summarize(Scan& s, uint32_t* order, uint32_t* bins) {
 extern "C" HEX_WASM_EXPORT("hex_auto_verify")
 HexStatus hex_auto_verify(uint32_t* buf, uint32_t bytes, uint32_t n, uint64_t pc, uint32_t names) {
   using namespace hex::verify;
-  if (!valid(buf,bytes) || n>max_rows || names>8192 || pc>UINT64_MAX-4ull*n ||
+  const bool columns=(names&0x80000000u)!=0;
+  names&=0x7fffffffu;
+  if (!valid(buf,bytes) || (columns && !n) || n>max_rows || names>8192 || pc>UINT64_MAX-4ull*n ||
       (pc&3u)) return HEX_ERR_INVALID_ARG;
   const auto start=(n+names*3+1u)&~1u;
   const auto capacity=n*(n<=ssa_limit ? 48u : 24u);
@@ -352,22 +444,11 @@ HexStatus hex_auto_verify(uint32_t* buf, uint32_t bytes, uint32_t n, uint64_t pc
   if (s.failed) return HEX_ERR_RESOURCE_LIMIT;
   accessors(s);
   summarize(s,order,buf+end);
-  // REG-AUTO-GUARD-PROJECTION (tests/wasm-auto-verify.test.mjs). Guard
-  // existence does not imply a known operand: cmp w8,w9 has no threshold
-  // until propagation proves w9. A CBZ uses zero even without a CMP row.
-  // Reuse the now-dead step capacity / sort workspace for one word per row.
-  auto* projection=buf+start+16+60*n+6*a->steps;
-  a->reserved[0]=1;
-  for(uint32_t i=0;i<n;++i) {
-    const auto& r=rows[i];
-    uint32_t code=r.has(HasCompare) && (!a->multi || !r.has(Propagated)) ? 16u : 0u;
-    if(r.guard!=none) {
-      const auto& g=rows[r.guard];
-      const bool exact=g.has(HasCompare) && g.cmp_reg==r.dst;
-      code|=g.has(Imm)?1u:g.has(Fused)?2u:exact?3u:0u;
-      if(exact) code|=g.has(Propagated)?12u:4u;
-    }
-    projection[i]=code;
+  if (columns) compact(s,order,buf+start+16+60*n);
+  else {
+    auto* projection=buf+start+16+60*n+6*a->steps;
+    a->reserved[0]=1;
+    for (uint32_t i=0;i<n;++i) projection[i]=comparison(s,rows[i]);
   }
   return HEX_OK;
 }

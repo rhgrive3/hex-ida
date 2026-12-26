@@ -138,8 +138,12 @@ bool sites(double* p,unsigned n,unsigned m,bool resolve=false) {
   const double* parents=p+H+Site*n;
   auto related=[&](double a,double b){
     for (unsigned k=0;k<8 && a && b && index_ok(a,m+1);++k) {
+      // REG-SITE-OWNER-FUSION (wasm-auto-fusion.test.mjs). An owner named
+      // Box without a class record has a name match but no type proof.
+      const double parent=parents[unsigned(a)-1];
+      if (parent==-1) return false;
       if (a==b) return true;
-      a=parents[unsigned(a)-1];
+      a=parent;
     }
     return false;
   };

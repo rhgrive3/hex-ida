@@ -1795,3 +1795,104 @@ test('REG-TREE-LIVE-METHODS: late replacements update unread slots and folders w
     assert.deepEqual([...map.keys()], [base, next]);
   }
 });
+
+test('REG-TREE-CALLER-RUNS: batch Map entries and keep a caller distinct over page boundaries', () => {
+  const a = base + 1n, b = base + 2n, c = base + 3n;
+  const callgraph = new Map([[a, [a, b, b, c]]]);
+  for (let i = 0n; i < 29n; ++i) callgraph.set(i, [b, c]);
+  // A long list crosses two page boundaries. Repeated calls cannot
+  // consume the last slot on b. An extra caller on c must exclude it.
+  callgraph.set(30n, Array(65537).fill(b).concat([c]));
+  callgraph.set(31n, new Set([c]));
+  callgraph.set(32n, [c, b, a]);
+  callgraph.set(33n, [a]);
+  const byFunction = new Map([[32n, { primaryOwner: ' First ' }], [33n, { primaryOwner: 'Second' }]]);
+  const start = getWasmCallCount('auto_tree.51'), joins = getWasmCallCount('auto_tree.25');
+  const names = checkNames({ callgraph, cxxRtti: { byFunction }, maxFunctions: 2 });
+  assert.deepEqual([...names.byFunction.keys()], [b, a]);
+  assert.deepEqual(names.byFunction.get(b).evidence.callerOwners, ['First']);
+  assert.deepEqual(names.byFunction.get(a).evidence.callerOwners, ['First', 'Second']);
+  assert.equal(getWasmCallCount('auto_tree.51') - start, 3);
+  assert.ok(getWasmCallCount('auto_tree.25') - joins < 4);
+});
+
+test('REG-TREE-CALLER-RUNS: repeated CSR edges still consume the budget and aliases remain self calls', () => {
+  const nodes = [base, base + 1n, base, base + 2n];
+  const edgeSrc = [...Array(32).fill(0), 3, 3], edgeDst = [...Array(32).fill(1), 1, 2];
+  const callgraph = { nodes, edgeSrc, edgeDst };
+  const cxxRtti = { byFunction: new Map([[nodes[3], { primaryOwner: 'B' }]]) };
+  const start = getWasmCallCount('auto_tree.51');
+  const names = checkNames({ callgraph, cxxRtti });
+  assert.equal(names.byFunction.has(nodes[1]), false);
+  assert.deepEqual(names.byFunction.get(base).evidence.callerOwners, ['B']);
+  assert.equal(getWasmCallCount('auto_tree.51') - start, 1);
+  // In the automatic path, two indices with the same VA form a
+  // self-call even if the original indices differ.
+  const alias = buildSemanticNames({ ...wasm, cxxRtti: { byFunction: new Map([[base, { primaryOwner: 'A' }]]) },
+    callgraph: { nodes, edgeSrc: [0], edgeDst: [2] } });
+  assert.deepEqual(alias.byFunction.get(base).evidence.callerOwners, []);
+});
+
+test('REG-TREE-CALLER-RUNS: validate state, aliases and edge spans before appending names', () => {
+  const ex = getHexEngineExports(), bytes = 4 * (22 + 12), ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const words = new Uint32Array(ex.memory.buffer, ptr, bytes / 4);
+    const run = () => ex.hex_auto_tree(ptr, bytes, 51, 2, 3, 0);
+    words.fill(0);
+    words.set([0, 1, 42, 2, 0, 1, 43, 8, 1, 1, 44, 7], 22);
+    assert.equal(ex.hex_auto_tree(ptr, bytes - 4, 51, 2, 3, 0), -1);
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 51, 0xffffffff, 3, 0), -1);
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 51, 2, 0xffffffff, 0), -1);
+    words[23] = 2;
+    assert.equal(run(), -1);
+    words[23] = 1;
+    words.set([31, 9], 11);
+    assert.equal(run(), -1);
+    words.set([31, 0], 11);
+    words[21] = 42;
+    assert.equal(run(), 0);
+    assert.deepEqual([...words.slice(11, 14)], [32, 1, 8]);
+    assert.deepEqual([...words.slice(21, 25)], [43, 1, 1, 8]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-LAZY-ADDRESS-COLUMN: sort the indexed rows of a long lazy list in one native column', () => {
+  const last = 0xffffffffffffffffn, rows = Array(262145).fill(last);
+  rows[262143] = base;
+  rows[262144] = 0n;
+  rows[Symbol.iterator] = function* () { yield 777n; };
+  const nodes = new Map([['Unclassified', { id: 'Unclassified', source: 'unclassified', functionAddrs: rows }]]);
+  const before = getWasmCallCount('auto_structure.28');
+  const result = buildSemanticNames({ ...wasm, virtualTree: { nodes }, maxFunctions: 3 });
+  assert.deepEqual(result.byFunction._unclassifiedAddrs, [0n, base, last]);
+  assert.equal(getWasmCallCount('auto_structure.28') - before, 1);
+});
+
+test('REG-TREE-CALLER-RUNS: aliases of a caller start new runs and providers may reenter before the next page', () => {
+  const target = base + 7n, callgraph = new Map([[0n, [target]], ['0', [target]]]);
+  for (let i = 1n; i <= 30n; ++i) callgraph.set(i, [target]);
+  const rows = Array(32768).fill(base);
+  Object.defineProperty(rows, 32767, { get() {
+    assert.deepEqual(autoTree.split('X::Y', 2), ['X', 'Y']);
+    return target;
+  } });
+  callgraph.set(31n, rows);
+  const cxxRtti = { byFunction: new Map([[31n, { primaryOwner: 'A' }]]) };
+  const start = getWasmCallCount('auto_tree.51');
+  const names = checkNames({ callgraph, cxxRtti });
+  assert.equal(getWasmCallCount('auto_tree.51') - start, 2);
+  assert.equal(names.byFunction.has(target), false);
+  assert.deepEqual(names.byFunction.get(base).evidence.callerOwners, ['A']);
+});
+
+test('REG-TREE-CALLER-RUNS: engine loss after the final caller stops automatic analysis', () => {
+  const saved = globalThis.HEX_ENGINE, rows = [0n];
+  Object.defineProperty(rows, 0, { get() { globalThis.HEX_ENGINE = 'js'; return 0n; } });
+  try {
+    assert.throws(() => buildSemanticNames({ ...wasm, callgraph: new Map([[base, rows]]) }),
+      { code: 'AUTO_WASM_REQUIRED', domain: 'auto_tree.51' });
+  } finally {
+    if (saved == null) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = saved;
+  }
+});

@@ -307,6 +307,12 @@ export function sortedWordGroups(groups,unique=false) {
   return sortedGroups(groups,true,Number(!!unique));
 }
 
+// REG-TREE-LAZY-ADDRESS-COLUMN. The caller already owns a private
+// typed snapshot. Keep both input and output unboxed.
+export function sortedAddressColumn(column) {
+  return addressOrder(column)[nativeIndex].keys;
+}
+
 export function sortedAddressGroups(groups) {
   return sortedGroups(groups,false);
 }

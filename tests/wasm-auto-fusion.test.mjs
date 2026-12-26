@@ -592,3 +592,39 @@ test('REG-SITE-SHORTLIST rejects reserved bits and out-of-range packed IDs on di
     assert.equal(d[52+9],1);
   } finally { ex.hex_engine_scratch_reset(); }
 });
+
+test('REG-SITE-OWNER-FUSION resolves and groups sites in resident memory without a JS owner column',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const start=0xfff8000000000010n;
+  const sym=new SymbolIndex({funcs:BigUint64Array.from({length:110000},(_,i)=>start+16n*BigInt(i))});
+  const source=new ProgramIndex({},sym,null);
+  const {program}=autoIndices(source,sym);
+  const fields=new FieldIndex(null);
+  fields.methodOwner.set(String(start),[{className:'Box'}]);
+  const sites=[-4,0,4,4,16,2,32,24,48].map((v,i)=>({addr:start+BigInt(v),kind:i%2?'load':'store'}));
+  for (const cls of [null,'Box']) {
+    const expected=groupSites(sites,source,fields,cls);
+    const before=getWasmCallCount('auto_structure.51'),previous=getWasmCallCount('auto_structure.39');
+    assert.deepEqual(autoEvidence.location.groupSites(sites,program,fields,cls),expected);
+    assert.equal(getWasmCallCount('auto_structure.51')-before,1);
+    assert.equal(getWasmCallCount('auto_structure.39'),previous);
+  }
+  const ex=getHexEngineExports(), words=10+2+104+28, bytes=words*4;
+  ex.hex_engine_scratch_reset();
+  try {
+    const ptr=ex.hex_engine_scratch_alloc(bytes);
+    const d=new Uint32Array(ex.memory.buffer,ptr,words);
+    d.fill(0);
+    const run=(size=bytes,n=1)=>ex.hex_auto_structure(ptr,size,51,n,1,0);
+    assert.notEqual(run(bytes-8),0);
+    assert.notEqual(run(bytes,0),0);
+    d[words-2]=2;
+    assert.notEqual(run(),0);
+    d[words-2]=1;
+    assert.equal(run(),0);
+    assert.equal(d[10],1);
+    assert.equal(new Float64Array(d.buffer,ptr+bytes-8,1)[0],16);
+  } finally { ex.hex_engine_scratch_reset(); }
+});

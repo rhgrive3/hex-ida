@@ -1545,6 +1545,44 @@ bool targetWindows(U* p,U words,U n,U m,U mode) {
   return true;
 }
 
+U upperStart(const Extent* rows,U count,V va) {
+  U lo=0,hi=count;
+  while (lo<hi) {
+    const U mid=(lo+hi)/2;
+    if (rows[mid].start<=va) lo=mid+1;
+    else hi=mid;
+  }
+  return lo;
+}
+
+// REG-SITE-OWNER-FUSION (tests/wasm-auto-fusion.test.mjs). Two stores at the
+// same site count twice but give one address. Feed command 28 in place,
+// keeping the one-based extent ordinals separate for the retained groups.
+bool siteOwners(U* p,U words,U n,U count,U m) {
+  if (!n || n>65536 || !count || count>209715 || m>65536 ||
+      words!=10ull*count+6ull*m+((n+1)&~1u)+104+28*n) return false;
+  const auto* rows=reinterpret_cast<const Extent*>(p);
+  const auto* regions=reinterpret_cast<const Band*>(rows+count);
+  U* ids=p+10*count+6*m;
+  const U* input=p+words-4*n;
+  U* out=p+words-6*n;
+  for (U i=0;i<n;++i,input+=4,out+=6) {
+    V va;
+    __builtin_memcpy(&va,input,8);
+    const U store=input[2];
+    if (store>1 || input[3]) return false;
+    U query[4]={};
+    ownerWindow(query,va,rows,upperStart(rows,count,va),regions,m,1);
+    const U id=ids[i]=query[2];
+    const V fn=id ? rows[id-1].start : va;
+    const double flags=16*store+!id;
+    __builtin_memcpy(out,&fn,8);
+    __builtin_memcpy(out+2,&va,8);
+    __builtin_memcpy(out+4,&flags,8);
+  }
+  return true;
+}
+
 // REG-OWNER-PAGES. Work backwards over disjoint extent windows. Each
 // request advances past its nearest start only once. Older starts must
 // have an explicit enclosing extent, even in another transfer window.
@@ -1570,12 +1608,7 @@ bool ownerPages(U* p,U words,U n,U count,U m,bool resident,bool strings) {
     if (p[2]>=2) continue;
     const V va=*reinterpret_cast<V*>(p);
     if (!strings && rows[0].start>va) continue;
-    U lo=0,hi=count;
-    while (lo<hi) {
-      const U mid=(lo+hi)/2;
-      if (rows[mid].start<=va) lo=mid+1;
-      else hi=mid;
-    }
+    const U lo=upperStart(rows,count,va);
     ownerWindow(p,va,rows,lo,regions,m,p[2] ? 3 : 1);
     if (p[2]) {
       *reinterpret_cast<V*>(p)=rows[p[2]-1].start;
@@ -1723,7 +1756,7 @@ bool countKinds(U* p,U words,U n) {
 extern "C" HEX_WASM_EXPORT("hex_auto_structure")
 int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
   const auto addr = reinterpret_cast<uintptr_t>(ptr);
-  if (!ptr || (addr & 7) || !bytes || (bytes & 3) || bytes > (op==15 || op==20 || op==21 || op==25 || op==39 || op==41 || op==42 || op==45 || (op==28 && flags>=3 && flags<=8) ? 8u:4u) * 1024 * 1024) return -1;
+  if (!ptr || (addr & 7) || !bytes || (bytes & 3) || bytes > (op==15 || op==20 || op==21 || op==25 || op==39 || op==41 || op==42 || op==45 || op==51 || (op==28 && flags>=3 && flags<=8) ? 8u:4u) * 1024 * 1024) return -1;
 #if defined(HEX_UNIFIED_WASM)
   const auto* a = hex::runtime::shared_scratch_arena();
   const auto base = reinterpret_cast<uintptr_t>(a->base());
@@ -1772,6 +1805,7 @@ int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
     case 31: ok=findOwner(ptr,words,n,m,flags); break;
     case 32: ok=objcStubs(ptr,words,n,m); break;
     case 49: ok=dispatchColumn(ptr,words,n,m,flags); break;
+    case 51: ok=siteOwners(ptr,words,n,m,flags); break;
     case 50: ok=extentColumns(ptr,words,n,m,flags); break;
     case 33: ok=countKinds(ptr,words,n); break;
     case 35: ok=referenceGroups(ptr,words,n,m,flags); break;

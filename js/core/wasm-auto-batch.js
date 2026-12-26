@@ -102,7 +102,7 @@ export function withOwnerTable(table,bytes,op,call,xref=false) {
       new Uint32Array(buffer,ptr+rows.byteLength,data.length).set(data);
       ownerTables.set(table,resident);
     }
-    const result=call(ex[name],buffer,ptr,offset);
+    const result=call(ex[name],buffer,ptr,offset,ex.hex_auto_fusion);
     if (result==null) autoWasmRequired(domain,name);
     recordWasmCall(domain);
     return result;

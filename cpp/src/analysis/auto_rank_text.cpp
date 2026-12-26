@@ -6,7 +6,7 @@ namespace hex::runtime { Arena* shared_scratch_arena(); }
 namespace hex::preset {
 namespace {
 enum Mode : U { Labels, Names, ExactText, SymbolDetails, OwnerDetails,
-                VendorName, VendorText, VendorSymbol, Learn, TrimmedFirstMatch, OwnerNames, Fields, Rtti, Role, FieldDetails, RawName, ClassScope, FunctionSymbol, AllMatches, SelectorMasks, PatternMasks, OwnerScopes };
+                VendorName, VendorText, VendorSymbol, Learn, TrimmedFirstMatch, OwnerNames, Fields, Rtti, Role, FieldDetails, RawName, ClassScope, FunctionSymbol, AllMatches, SelectorMasks, PatternMasks, OwnerScopes, FreeRtti };
 enum Check : U {
   Dollar,CodeKeyword,Symbols,Dialogue,Asset,Japanese,
   DiagPrefix,MathSign,DiagIndex,Identifier,
@@ -122,7 +122,7 @@ struct Dictionary {
   Rule* rules;
   Re checks[Count],roles[7];
   Goal goals[31];
-  U size,columns;
+  U size,columns,extra_begin;
   struct Link { U rule; uint16_t next,slot; };
   U singles[1024],pairs[4096],links;
   Candidates always;
@@ -226,6 +226,7 @@ struct Dictionary {
       i+=dict[i+3]+4;
       ++count;
     }
+    extra_begin=count;
     const U cap=units*2+8;
     rules=mem.take<Rule>(count);
     vm={dict,mem.take<Inst>(cap),cap,0,false};
@@ -248,7 +249,7 @@ struct Dictionary {
         if(id>=31) return false;
         auto& g=goals[id];
         if(!kind) {
-          if(id!=columns++) return false;
+          if(extra_begin<count || id!=columns++) return false;
           g.flags=flags;
           g.asked=normalize(s,mem,vm.failed,true);
         } else {
@@ -278,6 +279,9 @@ struct Dictionary {
       } else if(kind==14 || kind==15) {
         if(id>=columns) return false;
         query[id].add(s,kind==14,vm.failed);
+      } else if(kind==16) {
+        if(mode!=FreeRtti || !n || id+1!=columns || (flags!=6 && flags!=10)) return false;
+        if(extra_begin==count) extra_begin=size;
       }
       bool leading_boundary=false;
       if(fields && (kind==4 || kind==13 || kind==5)) {
@@ -287,12 +291,12 @@ struct Dictionary {
       }
       rules[size++]={re,id,kind,flags,s,boundary,leading_boundary};
     }
-    if(mode==Rtti) {
+    if(mode==Rtti || mode==FreeRtti) {
       for(U id=0;id<columns;++id) {
         for(U j=0;j<query[id].n;++j) token_goals[token_bucket(query[id].words[j])]|=1u<<id;
       }
     }
-    return !vm.failed && (mode!=Rtti || extra==3) && (mode==AllMatches || (mode>=VendorName && mode<=TrimmedFirstMatch) || (seenRoles==7 && seenChecks==Count && columns));
+    return !vm.failed && ((mode!=Rtti && mode!=FreeRtti) || extra==3) && (mode==AllMatches || (mode>=VendorName && mode<=TrimmedFirstMatch) || (seenRoles==7 && seenChecks==Count && columns));
   }
   // REG-LEXICON-COLUMNS. "Coin::CoinCoin<T>" has two independent
   // denominators. Tokenize each namespace component once across all goals.
@@ -659,35 +663,100 @@ Text outer_name(Text s,Re op,Patterns& vm,Memory& mem) {
   return b.text();
 }
 
-void rtti(Dictionary& d,Text name,Memory mem,U row,Output& out) {
+// REG-RTTI-FREE (wasm-auto-rank.test.mjs). A query such as Bird must
+// match BirdController, not Seabird. Treat camel-case cuts as word edges.
+bool extraBoundary(Text s,U i,bool start) {
+  if(!i || i>=s.n) return true;
+  C prev=s[i-1],next=s[i],edge=start?prev:next;
+  if(!upper(edge) && !lower(edge) && !digit(edge)) return true;
+  return upper(next) && (lower(prev) || digit(prev) ||
+    (upper(prev) && (lower(s[i+1]) || digit(s[i+1]))));
+}
+bool containsExtra(Text s,Text term,U& budget) {
+  bool ascii=true;
+  for(U i=0;i<term.n;++i) if(!upper(term[i]) && !lower(term[i]) && !digit(term[i])) { ascii=false;break; }
+  for(U i=0;i+term.n<=s.n;++i) {
+    if(!budget) return false;
+    --budget;
+    if(ascii && !extraBoundary(s,i,true)) continue;
+    U j=0;
+    for(;j<term.n && unicode::lowercase(s[i+j])==unicode::lowercase(term[j]);++j) {
+      if(!budget) return false;
+      --budget;
+    }
+    if(j!=term.n) continue;
+    const U end=i+j;
+    if(!ascii || j>5 || extraBoundary(s,end,false)) return true;
+    if(j==5 && ((fold(s[end])=='s' && extraBoundary(s,end+1,false)) ||
+      (fold(s[end])=='e' && fold(s[end+1])=='s' && extraBoundary(s,end+2,false)))) return true;
+  }
+  return false;
+}
+// Simple per-unit lowercase cannot represent expanding U+0130, final
+// sigma or supplementary cased letters. Reject these weighted comparisons
+// rather than admitting a different owner. Token-only queries are unaffected.
+bool simpleCasing(Text text) {
+  for(U i=0;i<text.n;++i) {
+    const C c=text[i];
+    if(c==0x130 || c==0x3a3 || (c>=0xd800 && c<=0xdfff)) return false;
+  }
+  return true;
+}
+double extraScore(Dictionary& d,Text s,Memory mem) {
+  if(d.exclude(s)) return 0;
+  if(!simpleCasing(s)) { d.vm.failed=true;return 0; }
+  auto norm=normalize(s,mem,d.vm.failed,false,false);
+  if(!d.vm.failed && !simpleCasing(norm)) d.vm.failed=true;
+  if(d.vm.failed) return 0;
+  if(eq(s,norm)) norm={};
+  double best=0;
+  U budget=1u<<22;
+  for(U i=d.extra_begin;i<d.size;++i) {
+    const auto& rule=d.rules[i];
+    if(rule.kind!=16) continue;
+    if(!simpleCasing(rule.text)) { d.vm.failed=true;return 0; }
+    if(containsExtra(s,rule.text,budget) || containsExtra(norm,rule.text,budget)) {
+      best=0.85*(rule.flags==10?1.0:0.6);
+      if(rule.flags==10) break;
+    }
+    if(!budget) { d.vm.failed=true;return 0; }
+  }
+  return best?best*d.quality(s):0;
+}
+
+void rtti(Dictionary& d,Text name,Memory mem,U row,Output& out,bool freeQuery) {
   auto& bad=d.vm.failed;
   const bool stl=d.vm.search(d.rtti[0],trim(name)).start!=none;
   const bool lambda=d.vm.search(d.rtti[1],name).start!=none;
   Text outer=outer_name(name,d.rtti[2],d.vm,mem);
   const bool templates=!eq(outer,name);
-  auto raw=d.prepare(name,mem);
-  auto head=templates?d.prepare(outer,mem):raw;
+  auto raw=freeQuery?Subject{}:d.prepare(name,mem);
+  auto head=templates && !freeQuery?d.prepare(outer,mem):raw;
   double outer_scores[31]={},full_scores[31]={};
   if(!stl) {
     d.token_scores(outer,outer_scores);
     if(templates) d.token_scores(name,full_scores);
   }
-  for(U id=0;id<d.columns;++id) {
+  for(U id=freeQuery?d.columns-1:0;id<d.columns;++id) {
     double score=outer_scores[id];
     if(!score) score=full_scores[id]*0.35;
-    if(!score && !stl) {
+    if(freeQuery && !score && !stl && d.extra_begin<d.size) {
+      score=extraScore(d,outer,mem)*0.35;
+      if(!score && templates) score=extraScore(d,name,mem)*0.35*0.35;
+    } else if(!freeQuery && !score && !stl) {
       score=d.match(id,head,mem,false).score*0.35;
       if(!score && templates) score=d.match(id,raw,mem,false).score*0.35*0.35;
     }
     if(lambda) score*=0.35;
-    const bool owner=score>0 || d.match(id,raw,mem,false).score>0;
+    const bool owner=score>0 || (freeQuery ? stl && d.extra_begin<d.size && extraScore(d,name,mem)>0
+                                           : d.match(id,raw,mem,false).score>0);
     if(score || owner) out.push(row,id,owner,0,{},score);
     if(bad) return;
   }
 }
 
 void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out) {
-  if(mode==Rtti) { rtti(d,s,mem,row,out);return; }
+  if(mode==Rtti || mode==FreeRtti) { rtti(d,s,mem,row,out,mode==FreeRtti);return; }
   if(mode==AllMatches) {
     U mask=0;
     for(U i=0;i<d.size && !out.full;++i) {
@@ -860,7 +929,7 @@ int32_t hex_auto_rank_text(uint8_t* block,uint32_t bytes,uint32_t dict_len,
   using namespace hex::preset;
   const auto addr=reinterpret_cast<uintptr_t>(block);
   if(!block || (addr&7) || (bytes&7) || bytes>8u*1024u*1024u || !count || count>8192
-     || dict_len>bytes/2 || mode>OwnerScopes || (mode==OwnerScopes && column)) return -1;
+     || dict_len>bytes/2 || mode>FreeRtti || (mode==OwnerScopes && column)) return -1;
   // Mode 20 changes only the output of mode 18. Search raw spellings
   // in dictionary order without selector normalization or exclusions.
   const bool masks=mode==SelectorMasks || mode==PatternMasks;

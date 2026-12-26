@@ -117,6 +117,16 @@ with `AUTO_WASM_REQUIRED`.
   Misses emit no row. Field selection requests these masks only for the
   projected owners of each goal and reuses them by exact spelling within
   the investigation.
+  Mode 22 scores the final RTTI column for a free-text query. In addition
+  to primary and secondary tokens (14 and 15), kind 16 carries a nonempty
+  UTF-16 literal for the last column and a weight in tenths (6 or 10).
+  The engine checks identifier boundaries, plural endings and normalized
+  spelling when token matching yields no score. Invalid weights reject
+  the packet. Weighted matches that need an expanding or contextual
+  lowercase mapping (U+0130, U+03A3) or contain surrogate units reject
+  the batch. The output uses the same sparse rows as mode 12.
+  For these queries bit 8 of the `hex_auto_rank_classes` flags suppresses
+  vendor conflict penalties when no conflict provider was requested.
 - `hex_auto_rank_fields` uses reserved selectors `0xa0000001`, `0xa0000002` and
   `0xa0000003` for owner indexing, goal selection and multi-goal accessor
   matching. Only the current investigation can reuse a column. Changes to
@@ -143,7 +153,8 @@ with `AUTO_WASM_REQUIRED`.
   slots with the class ID and owner count. Command 29 reads the target ID,
   those triples and m parent IDs from the end of a `52+14*n+m` slot buffer
   and returns command 23's groups. Class IDs start at one, with zero for
-  an unknown class. Both commands use zero-based site indices.
+  an unknown class. A parent entry of -1 for a missing class record
+  blocks a subclass proof, including a match on its own name. Both commands use zero-based site indices.
 - `hex_auto_fusion` commands 26 and 27 retain the 52-f64 header and
   outputs of commands 5 and 20. Each of 1–4096 rows has six f64 values.
   The first is a six-bit mask for verified evidence, missing physical
@@ -246,6 +257,14 @@ chunk and explicit JS interfaces.
   u32 length per candidate and up to 1048576 UTF-16 units (m) padded to
   a word. It returns a count and packed hits. Bits 0–4 hold 1 for a
   dispatcher or the selector offset. Higher bits hold the input index.
+- Structure 51 uses the resident extent table of command 39, with
+  1–65,536 sites, one u32 owner ordinal per site padded to eight bytes,
+  and the command 28 fusion workspace of 52+14*n eight-byte slots.
+  The last n pairs are u64 site addresses and u64 store flags (0 or 1).
+  It returns one-based extent ordinals (zero if unknown) and expands the
+  pairs into command 28 triples in place. The same instance runs fusion
+  before releasing memory. Neither command modifies the extent table.
+  The entire allocation including extents is limited to 8 MiB.
 - Structure 50 uses the same result and allocation as Structure 30 mode
   zero. The leading u64 prefix maximum is followed by workspace, then n
   u64 starts (1–8192), one successor if flag bit 0 is set, flags >> 1
@@ -373,6 +392,13 @@ chunk and explicit JS interfaces.
   output triple holds the first matching rule bit, literal length and
   identifier length. Literal and identifier strings follow the triples.
   Zero flags retain mask accumulation.
+- Tree 51 uses flags 0 and up to 4 MiB of u32 words. For n target
+  states, each row holds the visit count, owner count, eight owner IDs,
+  and the last Map entry ID. The m four-word edges hold zero-based
+  source and target indices, a Map entry ID (zero for indexed edges),
+  and an owner ID (zero for an unnamed caller). Both counts must be
+  positive. States persist between windows. The engine replaces the edges
+  with a count followed by accepted (target index, owner ID) pairs in order.
 - Tree 50 accepts up to 131072 read-modify-write hits with a four-word
   header, n u64 addresses, n handles, m hash slots, n prior counts if
   flag 1 is set, and one byte per hit padded to a u32 boundary. Bits 0
@@ -598,4 +624,17 @@ absolute packet origin outside the u32 columns.
 - `hex_auto_verify_candidate(uint32_t* buf, uint32_t bytes, uint32_t n, uint32_t flags, uint32_t strings, uint32_t input) -> HexStatus` retains the existing 68-word result when bit 6 of `flags` is clear. Bits 7 and above are invalid.
 - Bit 6 (`0x40`) requests behavior, ABI v2 and function fingerprint results from the same `n` ARM64 words at `buf + 86`. This mode requires 1–6000 words and at least 152 workspace bytes in addition to the input. The workspace must also accommodate the existing candidate analysis. The scanners reuse it after that analysis. `input` counts 32-bit words, including alignment padding, and must be even.
 - On `HEX_OK` with bit 6 set, `buf[16]` contains the raw `hex_fingerprint_simhash_version()` and `buf[17]` contains 152. At `buf + input`, the byte offsets are 0 for the 32-byte behavior record, 32 for the 56-byte ABI v2 record and 88 for the 64-byte fingerprint record. Each record uses its standalone scanner layout, including the ABI scanner’s truncation flag above 4096 words. Copy the records before resetting scratch. Reject a failed call or missing size marker.
-- `hex_auto_verify` retains its existing layout. The host copies the live update and order prefixes, followed by the live steps and per-row projection, skipping unused table capacity.
+- `hex_auto_verify` keeps its original layout when bit 31 of `names` is clear.
+  Set this bit for 1–6,000 rows and a symbol count of 0–8,192 in the
+  remaining bits. Summary words 14 and 15 give version 2 and the packed
+  length in words, `3*steps + 15*n + 12*updates`. The packet begins
+  `16 + 60*n` words from the summary in the original scratch allocation.
+  It contains three words per step (u64 value and packed row, operation,
+  source, other, origin and clamp at bits 0, 13, 19, 21, 28 and 31),
+  ten per row (u64 immediate, target and threshold, then bytes for the
+  operation, widths, comparison, operands, projection, destinations,
+  writeback, base and ordered unique reads), eight per sorted update
+  (u64 source offset, root, u16 row and load, base/source/size/register
+  bytes, first step, count/score/origin bytes and operation), four per
+  field (u64 offset, flags and guard or kind for each row then update),
+  then one self mask per row. All-ones register fields represent absence.

@@ -1,13 +1,14 @@
 // @ts-check
 // Binary transport for the automatic ARM64 verifier. No disassembly text is
 // parsed here. Descriptions are retained verbatim for the UI.
+import { resolveHelperNames } from './auto-evidence-wasm.js';
 import { sortObjects } from './auto-structure-wasm.js';
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { arm64DecodedEncodingWord, arm64EncodingWord } from '../targets/architecture/arm64/encoding-word.js';
 import { OBJC_RUNTIME_HELPERS } from './objc-runtime-helpers.js';
 
 const NONE = 0xffffffff, MAX_ROWS = 6000, SSA_LIMIT = 160;
-const ROW = 22, UPDATE = 18, STEP = 6, SUMMARY = 16;
+const ROW = 10, UPDATE = 8, STEP = 3, SUMMARY = 16;
 const OP = [null, ...('mov add sub mul madd msub smull umull sdiv udiv and orr eor bic lsl lsr asr neg mvn ' +
   'fadd fsub fmul fdiv fmadd fmsub fneg fmov fmax fmin fmaxnm fminnm movz movk sxtw uxtw sxth uxth sxtb uxtb ' +
   'csel csinc csinv csneg adds subs rev').split(' ')];
@@ -18,7 +19,7 @@ const ORIGIN = [null, 'imm', 'arg', 'field', 'call', 'computed', 'stack', 'globa
 const LEVEL = { 100:'confirmed', 85:'high', 75:'high', 60:'inferred' };
 const LOAD=1, STORE=2, CALL=4, RET=8, BRANCH=16, COND=32, PAIR=64, STACK=128, INDEXED=256;
 const PRE=512, POST=1024, IMM=2048, JOIN=8192, SELF=16384, CMP=32768, PROP=65536;
-const UNKNOWN=131072, CLAMP=8388608, DIRECT=16777216, START=67108864;
+const UNKNOWN=131072, DIRECT=16777216, START=67108864;
 const wide = (a, i) => BigInt(a[i]) | (BigInt(a[i+1]) << 32n);
 const signed = (a, i) => BigInt.asIntN(64, wide(a, i));
 const reg = r => r < 31 ? 'x'+r : r === 31 ? 'sp' : r < 64 ? 'v'+(r-32) : null;
@@ -35,35 +36,18 @@ function invalidInput(reason) {
     { code:'AUTO_WASM_REQUIRED', domain:'auto_verify', operation:'hex_auto_verify' });
 }
 
-function encodeSymbols(names, input, pos) {
-  if (!names.size) return;
-  const entries = sortObjects(Array.from(names, pair => ({va:BigInt(pair[0]),pair}))).map(row=>row.pair);
-  const raw = new Uint32Array(34 * (dictionary.length + entries.length));
-  const bytes = new Uint8Array(raw.buffer);
-  const offsets = [];
-  let p = 0;
-  function write(name, id) {
-    const str = typeof name === 'string' ? name.trim() : '';
-    const len = str.length <= 128 ? str.length : 0;
-    raw[p++] = len;
-    raw[p++] = id;
-    for (let j=0; j<len; j++) bytes[p*4+j] = Math.min(128, str.charCodeAt(j));
-    p += (len+3) >>> 2;
+function encodeSymbols(names) {
+  const result=new Uint32Array(3*names.size);
+  if (!names.size) return result;
+  const entries=sortObjects(Array.from(names,([va,name])=>({va:BigInt(va),name})));
+  const ids=resolveHelperNames(entries.map(row=>row.name),entries.length,dictionary,null,true);
+  for (let i=0;i<entries.length;++i) {
+    const pc=entries[i].va;
+    result[3*i]=Number(pc & 0xffffffffn);
+    result[3*i+1]=Number(pc >> 32n);
+    result[3*i+2]=ids[i];
   }
-  for (const [name, id] of dictionary) write(name, id);
-  for (const [, name] of entries) { offsets.push(p+1); write(name, 0); }
-  const ids = requireAutoBatch('auto_helper_ids', 'hex_auto_helper_ids', 4*p, (scan, buffer, ptr) => {
-    const view = new Uint32Array(buffer, ptr, p);
-    view.set(raw.subarray(0,p));
-    if (scan(ptr, 4*p, dictionary.length, entries.length)) return null;
-    return offsets.map(i => view[i]);
-  });
-  for (let i=0; i<entries.length; i++) {
-    const pc = BigInt(entries[i][0]);
-    input[pos++] = Number(pc & 0xffffffffn);
-    input[pos++] = Number(pc >> 32n);
-    input[pos++] = ids[i];
-  }
+  return result;
 }
 
 function register(r, bits) {
@@ -76,26 +60,35 @@ function register(r, bits) {
   return { k:'reg', cls, num, bits, text };
 }
 
-function instruction(a, p, row, address, word, mn, operands) {
-  const f=a[p+8], op=OP[a[p+9]], bits=a[p+10], dst=a[p+11], x=a[p+12], y=a[p+13], z=a[p+14];
-  const dst2=a[p+15], base=a[p+16], size=a[p+17], ops=[];
-  const target=f&DIRECT ? wide(a,p+4) : null;
+function registers(packed, count) {
+  const list=[];
+  for (let i=0;i<count;++i,packed>>>=8) {
+    const name=reg(packed&255);
+    if (name) list.push(name);
+  }
+  return list;
+}
+
+function instruction(a, p, f, fields, index, row, address, word, mn, operands) {
+  const info=a[p+6], src=a[p+7], dest=a[p+8], op=OP[info&255], bits=(info>>>8)&255;
+  const dst=dest&255, x=src&255, y=(src>>>8)&255, z=(src>>>16)&255;
+  const dst2=(dest>>>8)&255, base=dest>>>24, size=(info>>>16)&255, ops=[];
+  const target=f&DIRECT ? wide(a,p+2) : null;
   const push = r => { const v=register(r,bits); if (v) ops.push(v); };
   let memory = null;
   if (f & (LOAD|STORE)) {
     push(f&LOAD ? dst : x);
     if (f&PAIR) push(f&LOAD ? dst2 : y);
-    const mode=f&PRE ? 'pre' : f&POST ? 'post' : 'offset', disp=signed(a,p);
+    const mode=f&PRE ? 'pre' : f&POST ? 'post' : 'offset', disp=signed(fields,index);
     memory = { kind:f&LOAD ? 'load' : 'store', base:reg(base), disp, size, stack:!!(f&STACK),
       indexed:!!(f&INDEXED), index:reg(z), indexAddr:null, mode, writebackDisp:null };
     ops.push({ k:'mem', base:register(base,64), disp:imm(disp), addressDisp:imm(disp), mode, index:register(z,64) });
   } else {
     push(dst); push(x); push(y); push(z);
-    if (f&IMM) ops.push(imm(wide(a,p+2)));
+    if (f&IMM) ops.push(imm(wide(a,p)));
     if (f&(BRANCH|CALL) && target != null) ops.push(imm(target));
   }
-  const reads = [...new Set([x,y,z,base].map(reg).filter(Boolean))];
-  const writes = [reg(dst), reg(dst2), f&(PRE|POST) ? reg(base) : null].filter(Boolean);
+  const reads=registers(a[p+9],4), writes=registers(dest,3);
   const mnemonic=mn || op || memory?.kind || '';
   return { row, address, word, mnemonic, operands, ops, reads, writes, memory,
     isCall:!!(f&CALL), isReturn:!!(f&RET), isBranch:!!(f&(BRANCH|RET)), isConditional:!!(f&COND),
@@ -117,26 +110,26 @@ function originAt(type, value, other, insn, list, engine) {
   return { kind, row, engine };
 }
 
-function readUpdate(a, p, stepRows, instructions, engine) {
-  const disp=signed(a,p), kind=KIND[a[p+4]], insn=instructions[a[p+5]], load=instructions[a[p+6]];
-  const root=a[p+7], base=reg(a[p+8]), size=a[p+10], register=reg(a[p+11]);
-  const first=a[p+12], count=a[p+13], score=a[p+14], flags=a[p+15], packed=a[p+16];
-  const key=flags&32 ? null : flags&2 ? 'global@'+wide(a,p).toString(16) : base+'@'+disp;
+function readUpdate(a, p, fields, index, instructions, engine) {
+  const disp=signed(fields,index), flags=fields[index+2], kind=KIND[fields[index+3]];
+  const root=a[p+2], insn=instructions[a[p+3]&65535], loadIndex=a[p+3]>>>16, load=instructions[loadIndex];
+  const regs=a[p+4], base=reg(regs&255), size=(regs>>>16)&255, register=reg(regs>>>24);
+  const first=a[p+5], count=a[p+6]&255, score=(a[p+6]>>>8)&255, origin=a[p+6]>>>16, packed=a[p+7];
+  const key=flags&32 ? null : flags&2 ? 'global@'+wide(fields,index).toString(16) : base+'@'+disp;
   const location={ base, disp, size, stack:!!(flags&4), key, indexAddr:null, self:!!(flags&1),
     irKey:key == null ? null : 'wasm:'+root+'@'+disp, irKind:flags&2 ? 'global' : flags&4 ? 'stack' : 'field' };
-  const fromBase=kind==='read' ? base : reg(a[p+9]);
-  const fromDisp=kind==='read' ? disp : signed(a,p+2);
+  const fromBase=reg((regs>>>8)&255), fromDisp=signed(a,p);
   const from=load ? { row:load.row, address:load.address, base:fromBase, disp:fromDisp,
     size:load.memory?.size ?? size, key:fromBase+'@'+fromDisp } : null;
   const steps=[], evidence=[];
   if (from) evidence.push({ code:'load', row:from.row, detail:{ base:fromBase, disp:fromDisp, engine } });
   for (let j=0; j<count; ++j) {
-    const q=STEP*(first+j), t=instructions[stepRows[q+2]], other=stepRows[q+4], value=wide(stepRows,q);
-    const otherOrigin=originAt(stepRows[q+5],value,other,t,instructions,engine);
-    const op=t._autoOp==='subs' ? 'sub' : t._autoOp==='adds' ? 'add' : t._autoOp;
-    const step={ op, imm:stepRows[q+5]===1 ? value : null, immFloat:null, other:reg(other), otherOrigin,
-      row:t.row, address:t.address, engine, sourceOperandIndex:stepRows[q+3], sourceOnLeft:stepRows[q+3]===0 };
-    if (t._autoFlags&CLAMP) step.signMaskClamp=true;
+    const q=STEP*(first+j), bits=a[q+2], t=instructions[bits&8191], op=OP[(bits>>>13)&63];
+    const sourceOperandIndex=(bits>>>19)&3, other=(bits>>>21)&127, type=(bits>>>28)&7, value=wide(a,q);
+    const otherOrigin=originAt(type,value,other,t,instructions,engine);
+    const step={ op, imm:type===1 ? value : null, immFloat:null, other:reg(other), otherOrigin,
+      row:t.row, address:t.address, engine, sourceOperandIndex, sourceOnLeft:sourceOperandIndex===0 };
+    if (bits>>>31) step.signMaskClamp=true;
     steps.push(step);
     evidence.push({ code:'compute', row:t.row, detail:{ op, imm:step.imm, engine } });
   }
@@ -149,7 +142,7 @@ function readUpdate(a, p, stepRows, instructions, engine) {
     cappedBy:capStep?.otherOrigin ?? null, ops:steps.map(step=>step.op) };
   const update={ kind, operationKind:kind==='read' ? undefined : OP_KIND[packed&255], engine, location, from, steps,
     store, register, confidence:score/100, level:LEVEL[score], evidence, _autoAmount };
-  if (a[p+17]) update.origin=originAt(a[p+17],load ? BigInt(a[p+6]) : wide(a,p+2),a[p+11],insn,instructions,engine);
+  if (origin) update.origin=originAt(origin,load ? BigInt(loadIndex) : wide(a,p),regs>>>24,insn,instructions,engine);
   if (flags&8) {
     update.helper=insn._autoName;
     for (const e of evidence) e.detail.helper=insn._autoName;
@@ -231,7 +224,7 @@ export function verifyAutoRows(addr, rows, chunkRows) {
   if (windowRows && (!(windowRows.words instanceof Uint32Array) || windowRows.words.length!==n ||
       windowRows.mn?.length!==n || windowRows.ops?.length!==n)) invalidInput('命令範囲');
   const chunks=flat || windowRows ? null : new Map(rows.chunks);
-  const input=new Uint32Array((n+names.size*3+1)&~1);
+  const input=new Uint32Array(n);
   const mn=windowRows ? windowRows.mn : [], ops=windowRows ? windowRows.ops : [];
   if (windowRows) input.set(windowRows.words);
   else for (let i=0; i<n; ++i) {
@@ -243,74 +236,67 @@ export function verifyAutoRows(addr, rows, chunkRows) {
     mn.push((flat ? src.mn ?? src.mnemonic : src.mn?.[j]) || '');
     ops.push((flat ? src.operands ?? src.ops : src.ops?.[j]) || '');
   }
-  encodeSymbols(names,input,n);
+  const symbols=encodeSymbols(names);
   const capacity=(n<=SSA_LIMIT ? 48 : 24)*n;
-  const updates=SUMMARY+ROW*n, order=updates+2*n*UPDATE, steps=order+2*n;
-  const bytes=4*(input.length+steps+STEP*capacity+2*n)+(n<=SSA_LIMIT ? 3*1024*1024 : 0);
-  const symbols=names.size;
-  const {a,orderRows,stepRows}=requireAutoBatch('auto_verify','hex_auto_verify',bytes,(verify,buffer,ptr)=>{
+  const start=(n+symbols.length+1)&~1, steps=start+SUMMARY+60*n;
+  const bytes=4*(steps+6*capacity+2*n)+(n<=SSA_LIMIT ? 3*1024*1024 : 0);
+  const {summary,a,fields,masks}=requireAutoBatch('auto_verify','hex_auto_verify',bytes,(verify,buffer,ptr)=>{
     const raw=new Uint32Array(buffer,ptr,bytes/4);
     raw.set(input);
-    if (verify(ptr,bytes,n,pc,symbols)!==0) return null;
-    const p=input.length;
-    if (raw[p]>n*2 || raw[p+1]>capacity || (raw[p+2]!==1 && raw[p+2]!==2)) return null;
-    if (raw[p+14]!==1) return null;
-    // REG-VERIFY-SPARSE (wasm-auto-verify.test.mjs). A 6000-NOP window
-    // has zero updates. The two reserved 2*n tables contain stale scratch
-    // past their live prefixes, so snapshot only those prefixes.
-    const count=raw[p];
-    return {
-      a:raw.slice(p,p+updates+count*UPDATE),
-      orderRows:raw.slice(p+order,p+order+count),
-      stepRows:raw.slice(p+steps,p+steps+raw[p+1]*STEP+n),
-    };
+    raw.set(symbols,n);
+    if (verify(ptr,bytes,n,pc,0x80000000|names.size)!==0) return null;
+    const summary=raw.slice(start,start+SUMMARY), count=summary[0];
+    if (count>n*2 || summary[1]>capacity || (summary[2]!==1 && summary[2]!==2)) return null;
+    // REG-VERIFY-COLUMNS (wasm-auto-verify.test.mjs). Require the native
+    // layout marker before copying. Stale scratch follows the live masks.
+    const end=steps+STEP*summary[1]+ROW*n+UPDATE*count, mask=end+4*(n+count);
+    if (summary[14]!==2 || summary[15]!==mask+n-steps) return null;
+    return {summary,a:raw.slice(steps,end),fields:raw.slice(end,mask),masks:raw.slice(mask,mask+n)};
   });
-  const engine=a[2]===1 ? 'wasm-ssa' : 'wasm-scan';
+  const engine=summary[2]===1 ? 'wasm-ssa' : 'wasm-scan', first=STEP*summary[1];
   const instructions=[], calls=[], basicBlocks=[], constants=[], scoped=[], all=[], visible=[];
-  const fields=new Uint32Array(4*(n+a[0])), guards=[], masks=new Uint32Array(n), stringRefs=[];
+  const guards=[], stringRefs=[];
   for (let i=0; i<n; ++i) {
-    const p=SUMMARY+i*ROW, row=startRow+i, address=pc+4n*BigInt(i), f=a[p+8];
-    const t=instruction(a,p,row,address,input[i],mn[i],ops[i]);
+    const p=first+i*ROW, row=startRow+i, address=pc+4n*BigInt(i), f=fields[4*i+2];
+    const t=instruction(a,p,f,fields,4*i,row,address,input[i],mn[i],ops[i]);
     instructions.push(t);
-    if (f&0x40000000) stringRefs.push({row,addr:wide(a,p+4)});
+    if (f&0x40000000) stringRefs.push({row,addr:wide(a,p+2)});
     if (f&CALL) {
       t._autoName=names.get(t.callTarget) ?? null;
       calls.push({ row, address, target:t.callTarget, name:t._autoName });
     }
     if (f&START) basicBlocks.push({ startRow:row, endRow:row, isJoin:!!(f&JOIN) });
     basicBlocks[basicBlocks.length-1].endRow=row;
-    fields.set([a[p],a[p+1],f,a[p+19]],4*i);
-    masks[i]=a[p+21];
-    const projection=stepRows[stepRows.length-n+i];
+    const projection=a[p+7]>>>24;
     if (f&CMP) {
-      const fact={ row, address, register:reg(a[p+20]), value:wide(a,p+6), float:null,
+      const fact={ row, address, register:reg(a[p+6]>>>24), value:wide(a,p+4), float:null,
         mnemonic:t.mnemonic, engine, propagated:!!(f&PROP) };
       constants.push(fact);
       if (projection&16) scoped.push(fact);
     }
-    if (a[p+19]!==NONE) {
-      const j=a[p+19], q=SUMMARY+j*ROW, source=projection&3;
-      const value=source===1 ? wide(a,q+2) : source===2 ? 0n : source===3 ? wide(a,q+6) : null;
+    const j=fields[4*i+3];
+    if (j!==NONE) {
+      const q=first+j*ROW, source=projection&3;
+      const value=source===1 ? wide(a,q) : source===2 ? 0n : source===3 ? wide(a,q+4) : null;
       guards[i]={ row:startRow+j, address:pc+4n*BigInt(j), mnemonic:mn[j], value, float:null,
         engine:projection&4 ? engine : null, propagated:!!(projection&8) };
     }
   }
-  for (let i=0; i<a[0]; ++i) {
-    const p=updates+UPDATE*orderRows[i];
-    const update=readUpdate(a,p,stepRows,instructions,engine);
-    fields.set([a[p],a[p+1],a[p+15],a[p+4]],4*(n+i));
+  for (let i=0; i<summary[0]; ++i) {
+    const index=4*(n+i);
+    const update=readUpdate(a,first+n*ROW+UPDATE*i,fields,index,instructions,engine);
     all.push(update);
-    if (!(a[p+15]&2)) visible.push(update);
+    if (!(fields[index+2]&2)) visible.push(update);
   }
   const calledNames=calls.filter(c=>c.name);
-  const facts={ instructionCount:n, calls:a[5], namedCalls:calledNames.length, indirectCalls:a[8],
-    loops:a[9], conditionals:a[6], returns:a[7], loads:a[3], stores:a[4], argRegs:maskNames(a[10]),
-    calledNames, selectors:[], apis:[], categories:[], features:[], stringRefs, leaf:!a[5] };
+  const facts={ instructionCount:n, calls:summary[5], namedCalls:calledNames.length, indirectCalls:summary[8],
+    loops:summary[9], conditionals:summary[6], returns:summary[7], loads:summary[3], stores:summary[4], argRegs:maskNames(summary[10]),
+    calledNames, selectors:[], apis:[], categories:[], features:[], stringRefs, leaf:!summary[5] };
   return { model:{ startRow, endRow:startRow+n-1, startAddress:pc, name:names.get(pc) ?? null,
-    truncated:n<total, architecture:'arm64', rawBytes:new Uint8Array(input.buffer,0,4*n).slice(),
+    truncated:n<total, architecture:'arm64', rawBytes:new Uint8Array(input.buffer),
     diagnostics:[], instructions, calls, basicBlocks, facts, argRegs:facts.argRegs,
     _precomputedEngine:'wasm-arm64', _precomputedUpdates:all, _precomputedConstants:constants,
-    _autoVisible:visible, _autoScoped:scoped, _autoMasks:masks, _autoSelf:maskNames(a[11]).map(reg),
+    _autoVisible:visible, _autoScoped:scoped, _autoMasks:masks, _autoSelf:maskNames(summary[11]).map(reg),
     _autoFields:fields, _autoGuards:guards, _autoMode:engine } };
 }
 

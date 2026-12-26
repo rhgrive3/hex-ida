@@ -817,23 +817,51 @@ bool unique_labels(U* p,U words,U groups,U n,U mode) {
   return true;
 }
 
+bool append_caller(U* row,U name) {
+  if (row[0]>=32) return false;
+  ++row[0];
+  if (!name || row[1]>=8) return false;
+  for (U j=0;j<row[1];++j) if (row[j+2]==name) return false;
+  row[2+row[1]++]=name;
+  return true;
+}
+
 bool caller_owners(U* p,U words,U groups,U n) {
   if (groups>words/10 || n>(words-groups*10)/2) return false;
   U* edges=p+groups*10;
   for (U i=0;i<n;++i) {
     const U dst=edges[2*i], name=edges[2*i+1];
     if (dst>=groups) return false;
-    edges[2*i+1]=0;
     U* row=p+10*dst;
     if (row[1]>8) return false;
-    if (row[0]>=32) continue;
-    ++row[0];
-    if (!name || row[1]>=8) continue;
-    U j=0;
-    while (j<row[1] && row[j+2]!=name) ++j;
-    if (!row[1]) edges[2*i+1]=1;
-    if (j==row[1]) row[2+row[1]++]=name;
+    edges[2*i+1]=append_caller(row,name) && row[1]==1;
   }
+  return true;
+}
+
+// REG-TREE-CALLER-RUNS (tests/wasm-auto-tree.test.mjs). A Map entry
+// with 65537 copies of B spends one of B's 32 visits, even across
+// leases. Run 0 is an indexed edge, where repeats DO spend visits.
+// Only accepted owner deltas leave the engine, in first-edge order.
+bool caller_runs(U* p,U words,U groups,U n) {
+  if (!groups || !n || 11ull*groups+4ull*n!=words) return false;
+  U* edges=p+11*groups;
+  U used=0;
+  for (U i=0;i<n;++i) {
+    const U* edge=edges+4*i;
+    const U from=edge[0], to=edge[1], run=edge[2], name=edge[3];
+    if (from>=groups || to>=groups) return false;
+    if (from==to) continue;
+    U* row=p+11*to;
+    if (row[0]>32 || row[1]>8 || row[1]>row[0]) return false;
+    if (run && row[10]==run) continue;
+    row[10]=run;
+    if (append_caller(row,name)) {
+      edges[1+2*used]=to;
+      edges[2+2*used++]=name;
+    }
+  }
+  edges[0]=used;
   return true;
 }
 
@@ -864,17 +892,10 @@ bool csr_owners(U* p,U words,U nodes,U edges,U width) {
     if (from==to || to<first || to-first>=width) continue;
     auto* row=p+header+10*(to-first);
     if (row[0]>32 || row[1]>8 || row[1]>row[0]) return false;
-    if (row[0]==32) continue;
-    ++row[0];
-    const U label=labels[from];
-    if (!label || row[1]==8) continue;
-    U j=0;
-    while (j<row[1] && row[2+j]!=label) ++j;
-    if (!row[1]) {
+    if (append_caller(row,labels[from]) && row[1]==1) {
       if (compact) { src[accepted]=i; dst[accepted++]=to+1; }
       else order[i]=to+1;
     }
-    if (j==row[1]) row[2+row[1]++]=label;
   }
   if (compact) order[0]=accepted;
   return true;
@@ -2203,6 +2224,7 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 9: ok=decide(ptr,words,n); break;
     case 10: ok=unique_labels(ptr,words,n,m,flags); break;
     case 11: ok=caller_owners(ptr,words,n,m); break;
+    case 51: ok=!flags && caller_runs(ptr,words,n,m); break;
     case 12: ok=rmw(ptr,words,n,m); break;
     case 50: ok=rmw_snapshot(ptr,words,n,m,flags); break;
     case 13: ok=flags<=2 && unify(ptr,words,n,m,flags); break;

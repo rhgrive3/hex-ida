@@ -668,7 +668,7 @@ export async function pinpointFunction(opts) {
     : o.autoWasm ? null : getCachedStringsByFunction(o.program, o.strings);
   const rttiSeeds = cxxRtti
     ? collectCxxRttiGoalSeeds(goal, {
-      cxxRtti, rttiGoals: o.rttiGoals,
+      cxxRtti, rttiGoals: o.rttiGoals, autoWasm: o.autoWasm,
       wasmAnalysis: o.wasmAnalysis,
       program: o.program,
       matchText,
@@ -954,6 +954,33 @@ export async function pinpointFunction(opts) {
   let aborted = false;
   if (o.analyze) {
     const seen = new Set();
+    async function verifyTargets(targets, phase) {
+      const dirty = [];
+      for (const c of targets) {
+        if (cancelled() || spent(o)) break;
+        seen.add(c.key);
+        progress({ phase: 'verify-fn', done: checked, all: checked + targets.length });
+        charge(o);
+        const beforeLen = c.evidence.length;
+        try { await verifyFunctionCandidate(c, goal, o); } catch (err) {
+          if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
+          if (isCancellationError(err)) {
+            aborted = true;
+            diagnostics.push({ phase, key: c.key, cancelled: true, message: String(err?.message || err) });
+            break;
+          }
+          diagnostics.push({ phase, key: c.key, message: String(err?.message || err) });
+        }
+        if (c.evidence.length !== beforeLen) dirty.push(c);
+        checked++;
+      }
+      if (dirty.length) {
+        if (o.autoWasm) o.autoEvidence.fuseBatch(dirty, { candidates: universe });
+        else for (const c of dirty) c.fusion = fuse(c.evidence, { candidates: universe });
+        order(candidates);
+        result = decide(candidates);
+      }
+    }
     for (let round = 0; round < MAX_ROUNDS; round++) {
       if (aborted || cancelled() || spent(o)) break;
       let targets;
@@ -966,59 +993,11 @@ export async function pinpointFunction(opts) {
         targets = candidates.filter((c) => !seen.has(c.key)).slice(0, VERIFY_ROUND);
       }
       if (!targets.length) break;
-      const dirty = [];
-      for (const c of targets) {
-        if (cancelled() || spent(o)) break;
-        seen.add(c.key);
-        progress({ phase: 'verify-fn', done: checked, all: checked + targets.length });
-        charge(o);
-        const beforeLen = c.evidence.length;
-        try { await verifyFunctionCandidate(c, goal, o); } catch (err) {
-          if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
-          if (isCancellationError(err)) {
-            aborted = true;
-            diagnostics.push({ phase: 'verify-fn', key: c.key, cancelled: true, message: String(err?.message || err) });
-            break;
-          }
-          diagnostics.push({ phase: 'verify-fn', key: c.key, message: String(err?.message || err) });
-        }
-        if (c.evidence.length !== beforeLen) dirty.push(c);
-        checked++;
-      }
-      if (dirty.length) {
-        if (o.autoWasm) o.autoEvidence.fuseBatch(dirty, { candidates: universe });
-        else for (const c of dirty) c.fusion = fuse(c.evidence, { candidates: universe });
-        order(candidates);
-        result = decide(candidates);
-      }
+      await verifyTargets(targets, 'verify-fn');
     }
     if (!aborted && expandedCallers.length && result.verdict !== VERDICT.CONFIRMED && !cancelled() && !spent(o)) {
       const pendingCallers = native ? native.verify(expandedCallers, seen, false, Infinity) : expandedCallers.filter((c) => !seen.has(c.key));
-      const dirty = [];
-      for (const c of pendingCallers) {
-        if (cancelled() || spent(o)) break;
-        seen.add(c.key);
-        progress({ phase: 'verify-fn', done: checked, all: checked + pendingCallers.length });
-        charge(o);
-        const beforeLen = c.evidence.length;
-        try { await verifyFunctionCandidate(c, goal, o); } catch (err) {
-          if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
-          if (isCancellationError(err)) {
-            aborted = true;
-            diagnostics.push({ phase: 'verify-fn-caller', key: c.key, cancelled: true, message: String(err?.message || err) });
-            break;
-          }
-          diagnostics.push({ phase: 'verify-fn-caller', key: c.key, message: String(err?.message || err) });
-        }
-        if (c.evidence.length !== beforeLen) dirty.push(c);
-        checked++;
-      }
-      if (dirty.length) {
-        if (o.autoWasm) o.autoEvidence.fuseBatch(dirty, { candidates: universe });
-        else for (const c of dirty) c.fusion = fuse(c.evidence, { candidates: universe });
-        order(candidates);
-        result = decide(candidates);
-      }
+      await verifyTargets(pendingCallers, 'verify-fn-caller');
     }
   }
 
