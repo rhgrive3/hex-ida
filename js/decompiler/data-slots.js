@@ -7,20 +7,19 @@
  *   and `NSLog(&global_1027620F0)`.
  * 0x10291F370 is an `__objc_classrefs` slot whose chained fixup binds
  * `_OBJC_CLASS_$_NSString`, and 0x1027620F0 is a `__cfstring` object, so the
- * reader must see `[NSString stringWithUTF8String:…]` and `NSLog(@"…")`.
+ * reader can see the initial class NSString and `NSLog(@"…")`.
  *
- * Every decompiler route (WASM engine, semantic, fallback) prints such a slot
- * as `global_HEX`, so the names are put in once, on the finished display lines,
- * instead of in each renderer. The self-contained C behind the Copy button is
- * not touched.
+ * The IR display uses `unk_HEX` for an address and other routes use
+ * `global_HEX` for a value. WASM identifies whole pointer reads in the former.
+ * Names are applied once to the display lines, leaving Copy C untouched.
  *
  * A name is published only when the section says what the slot is and the exact
- * fixup in the file says what it holds. Anything else stays `global_HEX`:
+ * fixup in the file proves the initial contents. Other slots keep their addresses:
  *   - a slot that is off its fixup chain, or whose import has an addend;
  *   - a CFString whose class, flags, length or terminator does not match;
  *   - a name that is not an identifier.
  *
- * Why this is not in the C++ engine: it reads the handful of slots one function
+ * The browser adapter reads the handful of slots one function
  * shows (tens of bytes each) through the async file API and edits display text.
  * Measured on a 44 MB app (Node, five slots): 54 ms for the first function of a
  * session, most of it reading the import table, and 4 ms after that. All 41,000
@@ -31,8 +30,10 @@
 
 import { cStringLiteral, loadStringLiteralsForApp, stringLookup } from './string-literals.js';
 import { openMachOSlots } from '../chained.js';
+import { ptrScanSpansWasm } from './ida-stages-wasm-bridge.js';
 
 const MAX_SLOTS = 4096;
+const MAX_SLOT_CODE_UNITS = 128 * 1024;
 const MAX_CFSTRING_UNITS = 2048;
 const MAX_NAME_BYTES = 1024;
 const CFSTRING_BYTES = 32n;
@@ -41,22 +42,22 @@ const CFSTRING_ASCII = 0x7c8n;
 const CFSTRING_UTF16 = 0x7d0n;
 const RO_META = 1;
 
-const GLOBAL_RE = /\bglobal_([0-9A-Fa-f]{3,16})\b/g;
+const GLOBAL_RE = /\b(?:global|unk)_([0-9A-Fa-f]{3,16})\b/g;
 const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SELECTOR_RE = /^[A-Za-z_$][\w$]*$|^[A-Za-z_$][\w$:]*:$/;
 const CLASS_IMPORT_RE = /^_OBJC_(META)?CLASS_\$_(.+)$/;
 
 /**
- * @typedef {{ kind: 'class' | 'metaclass' | 'selector' | 'cfstring', name: string, address: bigint }} DataSlot
+ * @typedef {{ kind: 'class' | 'metaclass' | 'selector' | 'cfstring', name: string, address: bigint, initialOnly?: boolean }} DataSlot
  */
 
-/** Addresses printed as `global_HEX` in the given lines. */
+/** Candidate addresses, including the IR display’s `unk_HEX` globals. */
 export function globalSlotAddresses(lines) {
   const found = new Set();
   if (!Array.isArray(lines)) return found;
   for (const line of lines) {
     const text = typeof line === 'string' ? line : line?.text;
-    if (typeof text !== 'string' || !text.includes('global_')) continue;
+    if (typeof text !== 'string' || (!text.includes('global_') && !text.includes('unk_'))) continue;
     for (const match of text.matchAll(GLOBAL_RE)) {
       found.add(BigInt('0x' + match[1]));
       if (found.size >= MAX_SLOTS) return found;
@@ -180,7 +181,9 @@ export async function loadDataSlots(file, sliceIndex, addresses, { signal } = /*
   for (const address of addresses) {
     if (signal?.aborted) break;
     const slot = await resolveSlot(image, address);
-    if (slot) slots.set(address, slot);
+    // REG-OBJC-SLOT-WRITE: a file fixup supplies no lifetime or alias
+    // guarantee for a class or selector. See objc-data-slots.test.mjs.
+    if (slot) slots.set(address, slot.kind === 'cfstring' ? slot : { ...slot, initialOnly: true });
   }
   return slots;
 }
@@ -223,6 +226,7 @@ export async function loadSlotCommentsForApp(app, model, options = {}) {
   return comments;
 }
 
+const initialNote = (slot) => ` /* initial ${slot.kind} ${slot.name} */`;
 const symbolOf = (slot) => `OBJC_${slot.kind === 'metaclass' ? 'METACLASS' : 'CLASS'}___${slot.name}`;
 
 /**
@@ -230,7 +234,7 @@ const symbolOf = (slot) => `OBJC_${slot.kind === 'metaclass' ? 'METACLASS' : 'CL
  * @param {string} before code left of the token (and of its `&`)
  * @param {string} after code right of the token
  */
-function spelling(slot, addressOf, before, after) {
+function spelling(slot, addressOf, before, after, whole) {
   const next = after.trimStart();
   if (slot.kind === 'cfstring') {
     // Only the object's address is the string; `global_X` is its first field.
@@ -240,6 +244,7 @@ function spelling(slot, addressOf, before, after) {
   // `&global_X` is the slot, not the class it holds, and a store changes the slot.
   if (addressOf || /^(?:(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--|\[|\(|\.|->)/.test(next)
       || /(?:\+\+|--)\s*$/.test(before)) return null;
+  if (slot.initialOnly) return { text: whole + initialNote(slot), token: whole };
   if (slot.kind === 'selector') return { text: `@selector(${slot.name})`, token: null };
   const receiver = slot.kind === 'class' && /^\s+[A-Za-z_]/.test(after)
     && /(?:^|[^\w)\]\s"]|\breturn)\s*\[\s*$/.test(before);
@@ -249,7 +254,7 @@ function spelling(slot, addressOf, before, after) {
 }
 
 /** Apply `edit` to the code of a line, skipping string literals and comments. */
-function mapCode(text, state, edit) {
+function mapCode(text, state, edit, protect = (part) => part) {
   let out = '';
   let from = 0;
   let at = 0;
@@ -259,7 +264,7 @@ function mapCode(text, state, edit) {
       const end = text.indexOf('*/', at);
       at = end < 0 ? text.length : end + 2;
       state.comment = end < 0;
-      out += text.slice(from, at);
+      out += protect(text.slice(from, at));
       from = at;
       continue;
     }
@@ -269,11 +274,11 @@ function mapCode(text, state, edit) {
       at++;
       while (at < text.length && text[at] !== ch) at += text[at] === '\\' ? 2 : 1;
       at = Math.min(at + 1, text.length);
-      out += text.slice(from, at);
+      out += protect(text.slice(from, at));
       from = at;
     } else if (ch === '/' && text[at + 1] === '/') {
       flush(at);
-      return out + text.slice(at);
+      return out + protect(text.slice(at));
     } else if (ch === '/' && text[at + 1] === '*') {
       flush(at);
       state.comment = true;
@@ -284,9 +289,59 @@ function mapCode(text, state, edit) {
   return out;
 }
 
+// REG-OBJC-IR-SLOT: the IR and IDA spelling of the same read must use
+// the same proven slot. Batch the displayed code for the pointer scanner.
+// Mask comments and literals without moving the offsets (UTF-16 to ASCII).
+function irSlotLoads(lines, textOf) {
+  const loads = new Map();
+  const state = { comment: false };
+  const batch = [];
+  const rows = [];
+  const shadowed = new Set();
+  let size = 0;
+  for (let index = 0; index < lines.length; ++index) {
+    const text = textOf(lines[index]);
+    if (!state.comment && !text.includes('/*') && !text.includes('unk_')) continue;
+    if (size + text.length + 1 > MAX_SLOT_CODE_UNITS || batch.length >= MAX_SLOTS) return null;
+    const code = mapCode(text, state, (part) => part, (part) =>
+      (part.startsWith('"') || part.startsWith("'") ? '?' : ' ').repeat(part.length));
+    if (!code.includes('unk_')) continue;
+    // REG-OBJC-IR-SLOT: a parameter or local called unk_102924708 hides
+    // the global. Its pointer has no file provenance (objc-data-slots.test.mjs).
+    const kind = lines[index]?.kind;
+    if ((kind === 'sig' || kind === 'decl') && !IR_DEFINITION_RE.test(code)) {
+      // A single initializer (unsigned __int64 v1 = *(_QWORD *)unk_X)
+      // reads the slot. Keep multi-declarator lines conservative.
+      const bindings = kind === 'decl' && !code.includes(',') ? code.split('=', 1)[0] : code;
+      for (const match of bindings.matchAll(GLOBAL_RE)) shadowed.add(match[0]);
+    }
+    if (!code.includes('*(')) continue;
+    rows.push({ index, start: size, end: size + code.length });
+    batch.push(code.replace(/[^\x00-\x7f]/g, '?'));
+    size += code.length + 1;
+  }
+  if (!batch.length) return loads;
+  // A non-whitespace separator prevents one line supplying another's context.
+  const spans = ptrScanSpansWasm(batch.join('#'), (type) => type);
+  if (!spans) return null;
+  let row = 0;
+  for (const span of spans) {
+    if (!span.slotLoad || shadowed.has(span.operand)) continue;
+    while (row < rows.length && rows[row].end <= span.start) ++row;
+    const line = rows[row];
+    if (!line || span.end > line.end) continue;
+    const start = span.start - line.start, end = span.end - line.start;
+    if (textOf(lines[line.index]).slice(start, end) !== batch[row].slice(start, end)) continue;
+    if (!loads.has(line.index)) loads.set(line.index, []);
+    loads.get(line.index).push({ end, token: span.operand, address: BigInt('0x' + span.operand.slice(4)) });
+  }
+  return loads;
+}
+
 // The definitions the C output puts before the function for one global: its
 // storage, its value, or an alias macro.
 const DEFINITION_RE = /^\s*(?:#define\s+global_([0-9A-Fa-f]+)\b|(?:(?:static|extern|const|volatile)\s+)+[A-Za-z_][\w ]*[ *](?:__hex_)?global_([0-9A-Fa-f]+)(?:_(?:backing|buf))?(?:\[\d*\])?\s*(?:=.*)?;\s*$)/;
+const IR_DEFINITION_RE = /^\s*extern unsigned char unk_([0-9A-Fa-f]{3,16})\[\];\s*$/;
 const GLOBAL_USE_RE = /\b(?:__hex_)?global_([0-9A-Fa-f]{3,16})(?:_(?:backing|buf))?\b/g;
 
 /**
@@ -298,22 +353,24 @@ const GLOBAL_USE_RE = /\b(?:__hex_)?global_([0-9A-Fa-f]{3,16})(?:_(?:backing|buf
  *
  * @param {Array<any>} lines
  * @param {Map<bigint, DataSlot> | null | undefined} slots
- * @returns {{ lines: Array<any>, tokens: Map<string, bigint>, literals: Map<string, bigint | null> }}
+ * @returns {{ lines: Array<any>, tokens: Map<string, bigint>, literals: Map<string, bigint | null>, partial: boolean }}
  *   `tokens` and `literals` give the slot address behind a displayed name or
  *   string (null when two slots read the same).
  */
 export function nameDataSlots(lines, slots) {
   const tokens = new Map();
   const literals = new Map();
-  if (!Array.isArray(lines) || !slots?.size) return { lines, tokens, literals };
+  if (!Array.isArray(lines) || !slots?.size) return { lines, tokens, literals, partial: false };
   const textOf = (line) => (typeof line === 'string' ? line : String(line?.text ?? ''));
   const signature = lines.findIndex((line) => line?.kind === 'sig');
   const definitions = new Map();
+  const loads = irSlotLoads(lines, textOf);
+  const partial = loads === null;
   const state = { comment: false };
   const named = lines.map((line, index) => {
     const text = textOf(line);
-    if (!state.comment && !text.includes('global_') && !text.includes('/*')) return line;
-    const definition = index < signature ? DEFINITION_RE.exec(text) : null;
+    if (!state.comment && !text.includes('global_') && !text.includes('unk_') && !text.includes('/*')) return line;
+    const definition = index < signature && !state.comment ? DEFINITION_RE.exec(text) : null;
     if (definition) {
       const address = BigInt('0x' + (definition[1] ?? definition[2]));
       if (slots.has(address)) {
@@ -321,9 +378,23 @@ export function nameDataSlots(lines, slots) {
         return line;
       }
     }
-    const next = mapCode(text, state, (code) => code.replace(/(&?)\bglobal_([0-9A-Fa-f]{3,16})\b/g, (whole, amp, hex, at) => {
+    let from = 0, prefix = '';
+    for (const { end, token, address } of loads?.get(index) ?? []) {
+      const slot = slots.get(address);
+      if (!slot || slot.kind === 'cfstring') continue;
+      // REG-OBJC-SLOT-WRITE: str x0,[x8,#0x108] followed by ldr x0
+      // reads x0, even if the image initially held AppDelegate. Keep the
+      // dereference and its exact navigation target, including after aliases.
+      // Regression: writable class slot in objc-data-slots.test.mjs.
+      const note = initialNote(slot);
+      prefix += text.slice(from, end);
+      if (!text.startsWith(note, end)) prefix += note;
+      tokens.set(token, address);
+      from = end;
+    }
+    const next = mapCode(prefix + text.slice(from), state, (code) => code.replace(/(&?)\bglobal_([0-9A-Fa-f]{3,16})\b/g, (whole, amp, hex, at) => {
       const slot = slots.get(BigInt('0x' + hex));
-      const named = slot && spelling(slot, amp === '&', code.slice(0, at), code.slice(at + whole.length));
+      const named = slot && spelling(slot, amp === '&', code.slice(0, at), code.slice(at + whole.length), whole);
       if (!named) return whole;
       if (named.token) {
         // #10170: a second class/super reference can spell the same
@@ -339,7 +410,7 @@ export function nameDataSlots(lines, slots) {
     }));
     return next === text ? line : typeof line === 'string' ? next : { ...line, text: next };
   });
-  if (!definitions.size) return { lines: named, tokens, literals };
+  if (!definitions.size) return { lines: named, tokens, literals, partial };
 
   const stillUsed = new Set();
   named.forEach((line, index) => {
@@ -363,5 +434,5 @@ export function nameDataSlots(lines, slots) {
     if (tokens.get(symbolOf(slot)) === address) texts.push(`extern struct objc_class ${symbolOf(slot)};${where}`);
     for (const text of texts) out.push(typeof line === 'string' ? text : { ...line, text });
   });
-  return { lines: out, tokens, literals };
+  return { lines: out, tokens, literals, partial };
 }

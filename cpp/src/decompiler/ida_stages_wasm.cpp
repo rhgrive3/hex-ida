@@ -621,6 +621,40 @@ static inline uint32_t skip_u64_cast_prefix(const char* s, uint32_t len, uint32_
   return pos;
 }
 
+// REG-OBJC-IR-SLOT: v2 = *(_QWORD *)unk_102924708 reads RootViewController.
+// An unk_ symbol is the address of the slot. Mark only a complete pointer
+// read, never the bare address, a store, a narrower read, or multiplication.
+// The caller supplies code with comments masked and checks the Mach-O fixup.
+// See pointer_spans() in test_pr9993_recovery_contracts_native.cpp and
+// tests/decompiler/objc-data-slots.test.mjs.
+static bool slot_load_context(const char* s, uint32_t len, uint32_t start,
+                              uint32_t ts, uint32_t te, uint32_t op, uint32_t end) {
+  if (end - op < 7u || end - op > 20u || !bytes_eq(s + op, "unk_", 4u)) return false;
+  for (uint32_t i = op + 4u; i < end; ++i) if (!is_hex(s[i])) return false;
+  // Only the integer spellings used by the IR printer and Clean View. An
+  // eight-byte floating load has the same size but a different value.
+  if (!((te - ts == 6u && bytes_eq(s + ts, "_QWORD", 6u)) ||
+        (te - ts == 8u && bytes_eq(s + ts, "uint64_t", 8u)) ||
+        (te - ts == 16u && bytes_eq(s + ts, "unsigned __int64", 16u)))) return false;
+  uint32_t left = start, right = end;
+  while (left && is_ws(s[left - 1u])) --left;
+  while (right < len && is_ws(s[right])) ++right;
+  if (!left || right == len) return false;
+  const char prev = s[left - 1u], next = s[right];
+  if (prev == '[' && right > end && is_ident_start(next)) return true; // ObjC receiver
+  if (next != ';' && next != ',' && next != ')') return false;
+  if (prev == '=' || prev == ',') return true;
+  // REG-OBJC-IR-SLOT: UICKeyChainStore also passes a class as the first
+  // argument of a cast callee, ((T (*)(uint64_t))fn)(*(_QWORD *)unk_X).
+  if (prev == '(' && left >= 2u && s[left - 2u] == ')') return true;
+  if (prev == '(' && left >= 2u && is_word(s[left - 2u])) {
+    // A grouped lvalue (&(*...)) and sizeof(*...) are not argument reads.
+    return !(left >= 7u && bytes_eq(s + left - 7u, "sizeof", 6u));
+  }
+  return left >= 6u && bytes_eq(s + left - 6u, "return", 6u) &&
+         (left == 6u || !is_word(s[left - 7u]));
+}
+
 __attribute__((noinline)) static int32_t ptr_scan_spans_impl(
     const char* s, uint32_t len, HexPtrSpan* out_spans, uint32_t out_cap) {
   uint32_t count = 0u;
@@ -729,6 +763,10 @@ __attribute__((noinline)) static int32_t ptr_scan_spans_impl(
     uint8_t flags = (is_deref ? HEX_PTR_SPAN_DEREF : 0u) |
                     (is_const ? HEX_PTR_SPAN_CONST : 0u) |
                     (parenthesized ? HEX_PTR_SPAN_PARENS : 0u);
+    if (is_deref && elem_size == 8u && op_start == after_cast && !parenthesized &&
+        slot_load_context(s, len, start, t_start, t_end, op_start, op_end)) {
+      flags |= HEX_PTR_SPAN_SLOT_LOAD;
+    }
     out_spans[count++] = {
       start,
       op_end,
