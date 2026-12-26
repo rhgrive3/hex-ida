@@ -13,7 +13,8 @@ import { createAppAnalysisQueryAdapter } from '../../js/analysis/query/app-adapt
 import { AnalysisQueryAPI } from '../../js/analysis/query/api.js';
 import { decompileOffThread, setDecompileFallbackClientForTest } from '../../js/platform/decompile-rpc.js';
 import { idaStyleText } from '../../js/decompiler/ida-style.js';
-import { literalAddresses } from '../../js/decompiler/string-literals.js';
+import { explainDecompiledLine } from '../../js/decompiler/line-notes.js';
+import { literalAddresses, loadStringLiteralsForApp, stringLookup } from '../../js/decompiler/string-literals.js';
 
 const BASE = 0x1025C0000n;
 
@@ -260,3 +261,317 @@ test('REG-ELF-DISPLAY-STRINGS: an unknown callee can observe pointer identity', 
   assert.match(unsafe, /remember_address\([^;]*unk_705/);
   assert.doesNotMatch(unsafe, /end\*\/comment/);
 });
+
+test('REG-ELF-DISPLAY-STRINGS: legacy global_ line notes and Clean View use the same evidence', async () => {
+  const regions = [{ name: '.rodata', vmAddr: 0x700n, size: 0x100n, fileOffset: 0x300n, read: true, write: false, exec: false }];
+  const app = { backend: { file: new Blob([displayElf()]), formatId: 'elf' }, store: { get: k => k === 'regions' ? regions : null } };
+  const lines = ['puts((const char *)&global_733);', 'v1 = global_760;', 'v2 = global_780;'];
+  const map = await loadStringLiteralsForApp(app, lines);
+  assert.deepEqual([...map], [[0x733n, 'ACCESS GRANTED']]);
+  const stringAt = stringLookup(map);
+  assert.match(idaStyleText('void f(void) {\n    ' + lines[0] + '\n}', { stringAt }).code, /puts\([^;]*global_733\);.*\/\/ "ACCESS GRANTED"/);
+  assert.doesNotMatch(explainDecompiledLine(lines[1], { stringAt }).en, /string|"d"/);
+  assert.equal((await loadStringLiteralsForApp(app, lines, { signal: AbortSignal.abort() })).size, 0);
+  app.patches = { size: 1 };
+  assert.equal((await loadStringLiteralsForApp(app, lines)).size, 0);
+});
+
+function elfApp(file) {
+  const regions = [{ name: '.rodata', vmAddr: 0x700n, size: 0x100n, fileOffset: 0x300n, read: true, write: false, exec: false }];
+  return { backend: { file, formatId: 'elf' }, store: { get: k => k === 'regions' ? regions : null } };
+}
+
+test('REG-ELF-DISPLAY-STRINGS: address 65 and the last allowed candidate are checked', async () => {
+  const lines = Array.from({ length: 512 }, (_, i) => 'v = unk_' + (0x1000 + i).toString(16) + ';');
+  lines[64] = 'puts((void*)unk_733);';
+  lines[511] = 'puts((void*)unk_705);';
+  const map = await loadStringLiteralsForApp(elfApp(displayElf()), lines);
+  assert.deepEqual([...map], [[0x733n, 'ACCESS GRANTED'], [0x705n, 'HEX-TEST-SECRET-42']]);
+});
+
+test('REG-ELF-DISPLAY-STRINGS: short text stays visible without mislabeling Player', async () => {
+  const file = displayElf();
+  file.set([79, 75, 0], 0x333);
+  const lines = ['puts((const char *)&global_733);', 'v2 = global_760;'];
+  const map = await loadStringLiteralsForApp(elfApp(file), lines);
+  assert.deepEqual([...map], [[0x733n, 'OK']]);
+  assert.match(explainDecompiledLine(lines[0], { stringAt: stringLookup(map) }).en, /OK/);
+});
+
+test('REG-ELF-DISPLAY-STRINGS: read bounded windows of large ELF files at real offsets', async () => {
+  const head = displayElf();
+  const off = 10 * 1024 * 1024;
+  const d = new DataView(head.buffer);
+  d.setBigUint64(72, BigInt(off), true);
+  d.setBigUint64(0x198, BigInt(off), true);
+  const blob = new Blob([head, new Uint8Array(off - head.length), head.slice(0x300, 0x400)]);
+  let bytes = 0;
+  const file = { size: blob.size, slice(a, b) { bytes += b - a; return blob.slice(a, b); } };
+  const app = elfApp(file);
+  const lines = ['puts((const char *)&global_733);', 'v2 = global_760;', 'v3 = global_780;', 'v4 = global_7A0;'];
+  const map = await loadStringLiteralsForApp(app, lines);
+  assert.deepEqual([...map], [[0x733n, 'ACCESS GRANTED']]);
+  assert.ok(bytes > 0 && bytes <= 1024 * 1024);
+  assert.match(idaStyleText('void f(void) {\n    ' + lines[0] + '\n}', { stringAt: stringLookup(map) }).code, /puts\([^;]*global_733\);.*\/\/ "ACCESS GRANTED"/);
+});
+
+test('REG-ELF-DISPLAY-STRINGS: Clean View keeps unknown legacy operands and variadic pointer values', async () => {
+  const lines = ['remember_address((const char *)&global_733);', 'remember_address((void*)unk_733);',
+    'printf("%p", (void*)unk_733);'];
+  const map = await loadStringLiteralsForApp(elfApp(displayElf()), lines);
+  for (const line of lines) {
+    const code = idaStyleText('void f(void) {\n    ' + line + '\n}', { stringAt: stringLookup(map) }).code;
+    assert.match(code, /(?:global|unk)_733\);.*\/\/ "ACCESS GRANTED"/, line);
+  }
+});
+
+test('REG-ELF-DISPLAY-STRINGS: a pointer parameter does not prove a string-consuming operand', async () => {
+  const base = '(const char *)&global_733';
+  const calls = [
+    'strchr(' + base + ', 0)', 'strrchr(' + base + ', 65)', 'strstr(' + base + ', "G")',
+    'strstr("G", ' + base + ')', 'dlsym(0, ' + base + ')', 'memchr(' + base + ', 65, 4)',
+    'getenv(' + base + ')', 'strdup(' + base + ')', 'strpbrk(' + base + ', "A")',
+    'strchr((void*)unk_733, 0)', 'strstr((char*)0x733, "G")', 'dlsym(0, (void*)unk_733)',
+  ];
+  const map = await loadStringLiteralsForApp(elfApp(displayElf()), calls);
+  const stringAt = stringLookup(map);
+  for (const call of calls) {
+    const code = idaStyleText('void f(void) {\n    ' + call + ';\n}', { stringAt }).code;
+    assert.match(code, /(?:global_|unk_|0x)733.*;.*\/\/ "ACCESS GRANTED"/, call);
+    assert.doesNotMatch(code, /\([^;]*"ACCESS GRANTED"/, call);
+  }
+  const code = idaStyleText('void f(void) {\n    printf(' + base + ', (void*)unk_733);\n}', { stringAt }).code;
+  assert.match(code, /printf\([^;]*global_733, .*unk_733\);.*\/\/ "ACCESS GRANTED"/);
+});
+
+test('REG-ELF-DISPLAY-STRINGS: numeric text, UTF-8 and merged suffixes remain visible in notes', async () => {
+  const file = displayElf();
+  const put = (at, text) => file.set(new TextEncoder().encode(text + '\0'), at);
+  put(0x318, '42');
+  put(0x323, 'café');
+  put(0x3d4, 'foobar');
+  put(0x3dc, '日本語');
+  file.set([0xed, 0xa0, 0x80, 0], 0x3e6);
+  file.set([0xc0, 0xaf, 0], 0x3ea);
+  file.set([0xe2, 0x82, 0], 0x3ed);
+  const addresses = [0x718, 0x723, 0x7d7, 0x7dc, 0x760, 0x782, 0x7a2, 0x727, 0x7e6, 0x7ea, 0x7ed];
+  const lines = addresses.map(a => 'puts((const char *)&global_' + a.toString(16) + ');');
+  const expected = [[0x718n, '42'], [0x723n, 'café'], [0x7d7n, 'bar'], [0x7dcn, '日本語']];
+  for (const input of [file, new Blob([file, new Uint8Array(1024 * 1024)])]) {
+    const map = await loadStringLiteralsForApp(elfApp(input), lines);
+    assert.deepEqual([...map], expected);
+    const stringAt = stringLookup(map);
+    for (const [i, [, text]] of expected.entries()) {
+      assert.ok(explainDecompiledLine(lines[i], { stringAt }).en.includes(text), lines[i]);
+      assert.ok(idaStyleText('void f(void) {\n    ' + lines[i] + '\n}', { stringAt }).code.includes('"' + text + '"'));
+    }
+  }
+});
+
+test('REG-ELF-DISPLAY-STRINGS: a local libc homonym may compare the address', async () => {
+  const lines = ['puts((void*)unk_733);', 'puts((const char *)&global_733);',
+    'p = strcmp((const char *)&global_733, input);', 'printf((char*)0x733);'];
+  const stringAt = stringLookup(await loadStringLiteralsForApp(elfApp(displayElf()), lines));
+  for (const line of lines) {
+    const code = idaStyleText('void f(void) {\n    ' + line + '\n}', { stringAt }).code;
+    assert.match(code, /(?:global_|unk_|0x)733.*;.*\/\/ "ACCESS GRANTED"/, line);
+    assert.doesNotMatch(code, /\([^;]*"ACCESS GRANTED"/, line);
+  }
+});
+
+test('REG-ELF-DISPLAY-STRINGS: stream large symbol tables including conflicts in the last record', async () => {
+  const n = 45002;
+  const header = displayElf();
+  const d = new DataView(header.buffer);
+  d.setBigUint64(0x1d8, BigInt(header.length), true);
+  d.setBigUint64(0x1e0, BigInt(n * 24), true);
+  const symbols = new Uint8Array(n * 24);
+  for (let i = 1; i < n - 1; ++i) {
+    symbols[i * 24 + 4] = 0x12; // STB_GLOBAL | STT_FUNC
+    symbols[i * 24 + 6] = 2;
+  }
+  symbols.set(header.subarray(0x418, 0x430), (n - 1) * 24);
+  const blob = new Blob([header, symbols]);
+  const reads = [];
+  const file = { size: blob.size, slice(a, b) { reads.push(b - a); return blob.slice(a, b); } };
+  const lines = ['puts((void*)unk_733);', 'v1 = global_780;', 'v2 = global_760;', 'v3 = global_7A0;'];
+  const map = await loadStringLiteralsForApp(elfApp(file), lines);
+  assert.deepEqual([...map], [[0x733n, 'ACCESS GRANTED']]);
+  assert.ok(Math.max(...reads) <= 65536);
+  assert.ok(reads.reduce((a,b) => a + b, 0) <= symbols.length + 4096);
+  const code = idaStyleText('void f(void) {\n    ' + lines[0] + '\n}', { stringAt: stringLookup(map) }).code;
+  assert.match(code, /unk_733\);.*\/\/ "ACCESS GRANTED"/);
+});
+
+test('REG-ELF-DISPLAY-STRINGS: dense symbols have one budget for every note on either side of 1 MiB', async () => {
+  const header = displayElf();
+  const d = new DataView(header.buffer);
+  const n = 40000;
+  d.setBigUint64(0x1d8, BigInt(header.length), true);
+  d.setBigUint64(0x1e0, BigInt(n * 24), true);
+  const symbols = new Uint8Array(n * 24);
+  for (let i = 1; i < n - 1; ++i) {
+    symbols[i * 24 + 4] = 0x12; // STT_FUNC
+    symbols[i * 24 + 6] = 2;
+  }
+  symbols.set(header.subarray(0x418, 0x430), (n - 1) * 24);
+  const expected = Array.from({ length: 12 }, (_, i) => {
+    const text = 'note' + i;
+    header.set(new TextEncoder().encode(text + '\0'), 0x300 + i * 8);
+    return [BigInt(0x700 + i * 8), text];
+  });
+  const lines = expected.map(([addr]) => 'v = unk_' + addr.toString(16) + ';');
+  lines.push('v1 = global_780;', 'v2 = global_760;', 'v3 = global_7A0;');
+  for (const pad of [0, 100000]) {
+    const file = new Blob([header, symbols, new Uint8Array(pad)]);
+    const map = await loadStringLiteralsForApp(elfApp(file), lines);
+    assert.deepEqual([...map], expected, 'file size ' + file.size);
+  }
+});
+
+test('REG-ELF-DISPLAY-STRINGS: a one-character string and a Player initializer in the same image', async () => {
+  const file = displayElf();
+  const d = new DataView(file.buffer);
+  // Linked images can combine a mergeable byte-string pool and aligned
+  // object initializers in .rodata. Include both in the same section.
+  d.setBigUint64(0x188, 0x32n, true); // SHF_ALLOC | SHF_MERGE | SHF_STRINGS
+  d.setBigUint64(0x1b8, 1n, true);
+  file.set(new TextEncoder().encode('7\0A\0message\0'), 0x333);
+  const lines = ['puts((void*)unk_733);', 'puts((void*)unk_735);', 'v = global_760;'];
+  for (const pad of [0, 1024 * 1024]) {
+    const map = await loadStringLiteralsForApp(elfApp(new Blob([file, new Uint8Array(pad)])), lines);
+    assert.deepEqual([...map], [[0x733n, '7'], [0x735n, 'A']]);
+    const stringAt = stringLookup(map);
+    assert.match(explainDecompiledLine(lines[0], { stringAt }).en, /"7"/);
+    assert.doesNotMatch(explainDecompiledLine(lines[2], { stringAt }).en, /string|"d"/);
+    assert.match(idaStyleText('void f(void) {\n    ' + lines[0] + '\n}', { stringAt }).code, /unk_733\);.*\/\/ "7"/);
+  }
+});
+
+test('REG-ELF-DISPLAY-STRINGS: unmarked one-byte data requires an adjacent string run', async () => {
+  const file = displayElf();
+  file.set(new TextEncoder().encode('7\0section\0'), 0x333);
+  file.set([55, 0, 0, 0, 3, 0, 0, 0], 0x360);
+  file.set([65, 0], 0x379);
+  const lines = ['puts((void*)unk_733);', 'v1 = global_760;', 'v2 = global_779;'];
+  for (const pad of [0, 1024 * 1024]) {
+    const map = await loadStringLiteralsForApp(elfApp(new Blob([file, new Uint8Array(pad)])), lines);
+    assert.deepEqual([...map], [[0x733n, '7']]);
+  }
+});
+
+for (const marked of [false, true]) {
+  const layout = marked ? 'packed fields' : 'adjacent numeric words';
+  for (const pad of [0, 1024 * 1024]) {
+    test(`REG-ELF-DISPLAY-STRINGS: ${layout} are not one-byte strings (${pad ? 'sparse' : 'contiguous'})`, async () => {
+      const file = displayElf();
+      const d = new DataView(file.buffer);
+      if (marked) {
+        d.setBigUint64(0x188, 0x32n, true);
+        d.setBigUint64(0x1b8, 1n, true);
+        file.copyWithin(0x361, 0x360, 0x368);
+      } else {
+        file.set([100, 0, 65, 66, 67, 68, 0, 0], 0x360);
+      }
+      const id = marked ? '761' : '760';
+      file.set(new TextEncoder().encode('7\0section\0'), 0x333);
+      const lines = [
+        'return *(uint32_t*)unk_' + id + ';', 'v2 = *(_QWORD *)&global_' + id + ';',
+        '*(unsigned short*)0x' + id + ' = value;', 'x = ((uint64_t*)unk_' + id + ')[0];',
+        'puts((uint32_t*)unk_' + id + ');', 'puts(*(const char**)unk_' + id + ');',
+        'puts((void*)unk_' + id + ' + 1);', 'x = global_' + id + ';',
+      ];
+      const good = 'puts((const char *)&global_733);';
+      const app = elfApp(new Blob([file, new Uint8Array(pad)]));
+      for (const bad of lines) {
+        const map = await loadStringLiteralsForApp(app, [good, bad]);
+        assert.deepEqual([...map], [[0x733n, '7']], bad);
+        assert.doesNotMatch(explainDecompiledLine(bad, { stringAt: stringLookup(map) })?.en ?? '', /string|"d"/, bad);
+      }
+      // Even a known string address can appear as an integer load. A
+      // shared address map must not leak an annotation into that use.
+      const mixed = await loadStringLiteralsForApp(app, [good, 'x = *(uint32_t*)unk_733;']);
+      assert.equal(mixed.has(0x733n), false);
+    });
+  }
+}
+
+for (const pad of [0, 1024 * 1024]) {
+  test(`REG-ELF-DISPLAY-STRINGS: emitted return call and its declaration retain a one-byte note (${pad ? 'sparse' : 'contiguous'})`, async () => {
+    const file = displayElf();
+    file.set(new TextEncoder().encode('7\0section\0'), 0x333);
+    const code = callWithAddress(file, 0x733);
+    const lines = code.split('\n');
+    const returned = lines.find(line => line.includes('return puts('));
+    assert.match(returned, /return puts\(\(void\*\)unk_733\);/);
+    assert.match(code, /extern unsigned char unk_733\[\];/);
+    const app = elfApp(new Blob([file, new Uint8Array(pad)]));
+    for (const input of [[returned], lines]) {
+      const map = await loadStringLiteralsForApp(app, input);
+      assert.deepEqual([...map], [[0x733n, '7']]);
+      const stringAt = stringLookup(map);
+      assert.match(explainDecompiledLine(returned, { stringAt }).en, /"7"/);
+      assert.match(idaStyleText(code, { stringAt }).code, /unk_733\);.*\/\/ "7"/);
+    }
+  });
+
+  test(`REG-ELF-DISPLAY-STRINGS: repeated string arguments tolerate scalar result wrappers (${pad ? 'sparse' : 'contiguous'})`, async () => {
+    const file = displayElf();
+    file.set(new TextEncoder().encode('7\0section\0'), 0x333);
+    const app = elfApp(new Blob([file, new Uint8Array(pad)]));
+    const decl = 'extern unsigned char unk_733[];';
+    const lines = [
+      'puts((void*)unk_733);', 'fputs((const char *)&global_733, stderr);',
+      'uint32_t x = (uint32_t)puts((const char *)unk_733);',
+      'v1 = ((int32_t)strlen((const char *)unk_733));', 'return (int)puts(((void*)unk_733));',
+      'return strcmp(a1, (const char *)&global_733) == 0;', 'puts((char *)0x733);',
+    ];
+    const legacy = 'extern uint8 global_733[]; /* hex: named global address 0x733 */';
+    for (const input of [...lines.map(line => [line]), [decl, lines[0]], [legacy, lines[1]],
+      ['extern uint64 global_733;', lines[0]], lines.slice(0, 2), [decl, ...lines]]) {
+      const map = await loadStringLiteralsForApp(app, input);
+      assert.deepEqual([...map], [[0x733n, '7']], input.join('\n'));
+    }
+    for (const bad of [decl, 'x = *(uint32_t*)unk_733;', 'return puts((void*)unk_733 + 1);',
+      'return myputs((void*)unk_733);', 'return puts((void*)unk_733[0]);', 'puts((char*)*(uint32_t*)unk_733);']) {
+      const input = bad === decl ? [decl] : [decl, ...lines, bad];
+      assert.equal((await loadStringLiteralsForApp(app, input)).size, 0, bad);
+    }
+  });
+}
+
+for (const pad of [0, 1024 * 1024]) {
+  for (const [kind, invalid] of [
+    ['qualified calls', [
+      'return ops->puts(0x733);', 'return ops.puts(0x733);', 'return ns::puts(0x733);',
+      'v1 = ops -> /* member */ puts(0x733);', 'return ::puts(0x733);',
+      'return (ops->puts)(0x733);', 'return (*puts)(0x733);', 'return (puts)(0x733);',
+    ]],
+    ['commas in subscripts', [
+      'return snprintf(buffers[i++, j], 0x733, "%s", text);',
+      'return snprintf(buffers[i++, j], 0x733, fmt, text);',
+      'return snprintf(get_buf(i, j), 0x733, fmt, text);',
+      'return snprintf(buf /* , */, 0x733, fmt, text);',
+      'return snprintf(",", 0x733, fmt, text);',
+    ]],
+    ['commas in initializers', [
+      'return snprintf((char [64]){1, 2}, 0x733, "%s", text);',
+      'return snprintf((struct pair){1, 2}, 0x733, fmt, text);',
+    ]],
+  ]) {
+    test(`REG-ELF-DISPLAY-STRINGS: reject ambiguous one-byte evidence from ${kind} (${pad ? 'sparse' : 'contiguous'})`, async () => {
+      const file = displayElf();
+      file.set(new TextEncoder().encode('7\0section\0'), 0x333);
+      const app = elfApp(new Blob([file, new Uint8Array(pad)]));
+      const direct = 'return snprintf(buf, n, (const char *)unk_733, text);';
+      assert.deepEqual([...await loadStringLiteralsForApp(app, [direct])], [[0x733n, '7']]);
+      for (const line of invalid) {
+        for (const input of [[line], [direct, line]]) {
+          const map = await loadStringLiteralsForApp(app, input);
+          assert.equal(map.has(0x733n), false, line);
+          assert.doesNotMatch(explainDecompiledLine(line, { stringAt: stringLookup(map) })?.en ?? '', /"7"/, line);
+        }
+      }
+    });
+  }
+}

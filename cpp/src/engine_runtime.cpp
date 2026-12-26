@@ -3,6 +3,7 @@
 #include "decompiler/arm64_ptr_array_pass.hpp"
 #include "decompiler/decomp_session.hpp"
 #include "decompiler/ir/ir_shadow.hpp"
+#include "decompiler/ir/elf_display_strings.hpp"
 #include "decompiler/ir/ir_decompile.hpp"
 #include "decompiler/passes/arm64_ir_pipeline.hpp"
 #include "decompiler/user_context_apply.hpp"
@@ -576,6 +577,64 @@ static bool live_display_input(const void* ptr, uint32_t size) {
   const uintptr_t start = reinterpret_cast<uintptr_t>(g_scratch_arena.base());
   const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
   return ptr && p >= start && size <= g_scratch_arena.used() && p - start <= g_scratch_arena.used() - size;
+}
+
+// Filter provisional (VA, byte count including NUL) pairs against whole
+// records of one symbol or relocation table. Zero length means rejected.
+HEX_WASM_EXPORT("hex_engine_elf_display_filter")
+HexStatus hex_engine_elf_display_filter(const uint8_t* bytes, uint32_t size, uint32_t kind,
+                                        uint64_t* spans, uint32_t count) {
+  ensure_initialized();
+  if (!count || count > 512u || !size || size > 49152u || (reinterpret_cast<uintptr_t>(spans) & 7u) ||
+      !live_display_input(bytes, size) || !live_display_input(spans, count * 16u)) return HEX_ERR_INVALID_ARG;
+  return hex::decompiler::ir::ElfDisplayStrings::filter_table(kind, bytes, size, spans, count)
+      ? HEX_OK : HEX_ERR_INVALID_ARG;
+}
+
+// Batch for legacy global_ references and line notes. On return each
+// input VA is replaced with a packed offset and byte length. Sparse
+// results are provisional until every planned filter has completed.
+// Optional uses contains one NUL-terminated context per candidate.
+HEX_WASM_EXPORT("hex_engine_elf_display_strings")
+HexStatus hex_engine_elf_display_strings(
+    const uint8_t* image, uint32_t size, uint64_t* addresses, uint32_t count,
+    uint64_t file_size, void* windows, const char* uses, uint32_t use_bytes) {
+  ensure_initialized();
+  using namespace hex::decompiler::ir;
+  if (!count || count > ElfDisplayStrings::max_notes || (reinterpret_cast<uintptr_t>(addresses) & 7u) ||
+      !live_display_input(image, size) || !live_display_input(addresses, count * 8u) ||
+      (use_bytes && (use_bytes > 131072u || !live_display_input(uses, use_bytes)))) return HEX_ERR_INVALID_ARG;
+  auto* ranges = static_cast<ElfDisplayRanges*>(windows);
+  if (ranges) {
+    if ((reinterpret_cast<uintptr_t>(ranges) & 7u) || !live_display_input(ranges, sizeof(*ranges)) ||
+        ranges->have > ElfDisplayRanges::capacity) return HEX_ERR_INVALID_ARG;
+    ranges->want = ranges->have;
+  }
+  ElfDisplayStrings strings({image, size}, file_size, ranges);
+  if (!strings.valid()) return ranges && ranges->want > ranges->have ? HEX_OK : HEX_ERR_UNSUPPORTED;
+  uint64_t out[ElfDisplayStrings::max_notes]{};
+  uint64_t spans[2u * ElfDisplayStrings::max_notes]{};
+  uint32_t pos = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    hex::StringView use;
+    if (use_bytes) {
+      const uint32_t start = pos;
+      while (pos < use_bytes && uses[pos]) ++pos;
+      if (pos == use_bytes) return HEX_ERR_INVALID_ARG;
+      use = {uses + start, pos - start};
+      ++pos;
+    }
+    const auto text = strings.at(addresses[i], /*for_notes=*/true, use);
+    if (!text.empty()) {
+      const auto offset = reinterpret_cast<const uint8_t*>(text.data()) - image;
+      out[i] = (uint64_t{text.size()} << 32u) | static_cast<uint32_t>(offset);
+      spans[i * 2u] = addresses[i];
+      spans[i * 2u + 1u] = text.size() + 1u;
+    }
+  }
+  if (!strings.check_tables(spans, count)) return HEX_ERR_RESOURCE_LIMIT;
+  for (uint32_t i = 0; i < count; ++i) addresses[i] = spans[i * 2u + 1u] ? out[i] : 0u;
+  return HEX_OK;
 }
 
 // Borrow a small linked image for the interactive AST projection only.

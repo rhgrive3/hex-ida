@@ -44,7 +44,7 @@ const NUM_LITERAL_RE = /^(?:0[xX][0-9A-Fa-f]+|-?\d+)$/;
 const LOCAL_SP_RE = /^local_sp_[0-9A-Fa-f]+$/;
 const NARROW_32_RE = /\(\s*(?:u?int32(?:_t)?|uint32|unsigned int|int)\s*\)/;
 const LEADING_NARROW_32_RE = /^\(\s*(?:u?int32(?:_t)?|uint32|unsigned int|int)\s*\)/;
-const STRING_ADDR_RE = /\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*|global_[0-9A-Fa-f]{3,})\b/g;
+const STRING_ADDR_RE = /\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*|(?:global|unk)_[0-9A-Fa-f]{3,})\b/g;
 
 const PRELUDE_SKIP_RE = /^#|^typedef\b|^static\s+inline\b/;
 const ASM_RE = /^__asm\b/;
@@ -407,14 +407,18 @@ function assignNote(lhs, rhs) {
 
 /**
  * @param {string} text one line of pseudo-C
- * @param {{ stringAt?: (literal: string) => string | null }} [options]
+ * @param {{ stringAt?: ((literal: string) => string | null) & {addressEvidenceOnly?: boolean} }} [options]
  * @returns {{ ja: string, en: string } | null}
  */
 export function explainDecompiledLine(text, options = {}) {
   const stripped = stripComment(String(text ?? ''));
   const base = explainLineStripped(stripped);
   if (typeof options?.stringAt !== 'function') return base;
-  if (!stripped.includes('0x') && !stripped.includes('0X') && !stripped.includes('global_')) return base;
+  // REG-ELF-DISPLAY-STRINGS: native and legacy spellings share the
+  // same verified address map. Leave unrelated lookup callbacks alone.
+  const includeUnk = options.stringAt.addressEvidenceOnly === true;
+  if (!stripped.includes('0x') && !stripped.includes('0X') && !stripped.includes('global_') &&
+      !(includeUnk && stripped.includes('unk_'))) return base;
   let scanText = stripped;
   if (stripped.includes('"') || stripped.includes("'")) {
     let buf = '';
@@ -436,6 +440,7 @@ export function explainDecompiledLine(text, options = {}) {
   STRING_ADDR_RE.lastIndex = 0;
   let m;
   while ((m = STRING_ADDR_RE.exec(scanText)) !== null) {
+    if (!includeUnk && m[1].startsWith('unk_')) continue;
     const found = options.stringAt(m[1]);
     if (found != null) { hitLit = m[1]; str = found; break; }
   }

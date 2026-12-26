@@ -3141,7 +3141,8 @@ function applyUnkStrings(out, options) {
         const hit = textOf(arg);
         if (!hit) return arg;
         const type = Array.isArray(paramTypes) ? paramTypes[k] : null;
-        if ((type && type !== 'ptr') || STYLE_BYTE_COPY_RE.test(name) || read.has(hit.ident) || hit.text.length < 4) {
+        if ((type && type !== 'ptr') || STYLE_BYTE_COPY_RE.test(name) || read.has(hit.ident) ||
+            hit.text.length < 4 || options.stringAt.addressEvidenceOnly) {
           note ??= hit.text;
           return arg;
         }
@@ -3166,6 +3167,9 @@ function applyStringAtToBody(out, options) {
     if (r.blank) continue;
     const notText = new Set();
     r.code = r.code.replace(STYLE_CHAR_CAST_RE, (all, lit1, lit2) => {
+      // REG-ELF-DISPLAY-STRINGS: a cast alone cannot establish a
+      // string parameter. Leave these for the call-argument pass.
+      if (options.stringAt.addressEvidenceOnly) return all;
       const lit = lit1 ?? lit2;
       const text = safeStringAt(options.stringAt, lit);
       if (text == null) return all;
@@ -3195,6 +3199,12 @@ function applyStringAtToBody(out, options) {
           const lit = am ? (am[1] ?? am[2]) : null;
           const text = lit ? safeStringAt(options.stringAt, lit) : null;
           if (text == null) return arg;
+          // A displayed name could be a local homonym. Only native
+          // lowering has evidence that the call targets an import.
+          if (options.stringAt.addressEvidenceOnly) {
+            if (!r.cmt) r.cmt = `// ${cStringLiteral(text)}`;
+            return arg;
+          }
           touched = true;
           r.lits = [...r.lits, cStringLiteral(text)];
           return `${/^\s/.test(arg) ? ' ' : ''}__hexlit${r.lits.length - 1}__`;

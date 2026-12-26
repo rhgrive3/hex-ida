@@ -1153,7 +1153,9 @@ export function annotateNames(recs, options = {}) {
 function run(recs, options) {
   if (!Array.isArray(recs) || recs.length === 0) return null;
   const opts = options && typeof options === 'object' ? options : {};
-  const stringAt = typeof opts.stringAt === 'function' ? opts.stringAt : null;
+  // REG-ELF-DISPLAY-STRINGS: the Clean View argument pass has already
+  // annotated these addresses. Do not reinterpret its retained operands.
+  const stringAt = typeof opts.stringAt === 'function' && !opts.stringAt.addressEvidenceOnly ? opts.stringAt : null;
   const symbolAt = makeSymbolLookup(opts.symbolAt);
 
   // Per-invocation memoization for string and symbol lookups.
