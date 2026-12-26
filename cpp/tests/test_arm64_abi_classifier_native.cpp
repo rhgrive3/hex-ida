@@ -1560,7 +1560,75 @@ void test_arg_signed_metadata() {
 
 }  // namespace
 
+void test_arm64_wasm_layout_and_aliases() {
+  using namespace hex::abi;
+  TypeDesc t{};
+  CallPrototype p{};
+  p.has_args = p.has_return = true;
+  p.fixed_param_count = -1;
+  p.arg_count = 1;
+  p.args = &t;
+  ClassifiedCallArgs a{};
+  ClassifiedReturn r{};
+  for (auto abi : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+    for (auto name : {"float_bits", "double_word", "__fp16_bits", "VectorClock", "StructOffset", "InternalId"}) {
+      t = {};
+      t.type_name = name;
+      t.bits = 16;
+      t.bytes = 2;
+      p.ret = t;
+      classify_arguments(abi, p, a);
+      assert(a.src_count == 1 && a.srcs[0].reg.bank == RegBank::GP && !a.args[0].aggregate);
+      if (abi == Arm64AbiVariant::DARWIN_ARM64) assert(a.args[0].extension == CallerExtension::ZERO_EXTEND_32);
+      classify_call_return(abi, p, r);
+      assert(r.reg_count == 1 && r.regs[0].bank == RegBank::GP && r.bytes == 2);
+    }
+    for (auto name : {"float", "const double", "void *", "simd_float4"}) {
+      t = {};
+      t.type_name = name;
+      t.bits = !strcmp(name,"float") ? 32 : !strcmp(name, "simd_float4") ? 128 : 64;
+      t.bytes = t.bits / 8;
+      p.ret = t;
+      classify_function_return(abi, p, r);
+      assert(r.reg_count == 1 && r.bytes == t.bytes);
+      assert(r.regs[0].bank == (!strcmp(name,"void *") ? RegBank::GP : RegBank::FP));
+    }
+    MemberDesc fields[3]{};
+    for (unsigned i=0;i<3;++i) {
+      fields[i].type_name = "float";
+      fields[i].bits = 32;
+      fields[i].bytes = fields[i].alignment = 4;
+      fields[i].byte_offset = 4 * i;
+    }
+    t = {};
+    t.type_name = "struct Point";
+    t.bits = 96;
+    t.bytes = 12;
+    t.alignment = 4;
+    t.has_explicit_bytes = t.has_layout = true;
+    t.members = fields;
+    t.member_count = 3;
+    for (const char* last : {"float", "int", ""}) {
+      fields[2].type_name = *last ? last : nullptr;
+      const bool hfa = !strcmp(last, "float");
+      p.ret = t;
+      classify_arguments(abi, p, a);
+      classify_call_return(abi, p, r);
+      assert(a.src_count == (hfa ? 3u : 2u) && r.reg_count == a.src_count);
+      for (unsigned i=0;i<a.src_count;i++) {
+        assert(a.srcs[i].reg.bank == (hfa ? RegBank::FP : RegBank::GP));
+        assert(r.regs[i].bank == a.srcs[i].reg.bank && r.regs[i].index == i);
+      }
+    }
+    fields[2].type_name = "float";
+    t.is_hfa = TriBool::FALSE_VAL;
+    classify_arguments(abi, p, a);
+    assert(a.src_count == 2 && a.srcs[0].reg.bank == RegBank::GP);
+  }
+}
+
 int main() {
+  test_arm64_wasm_layout_and_aliases();
   test_arg_signed_metadata();
   test_pointer_spelling_cannot_override_aggregate();
   test_darwin_variadic_stack_overalignment();

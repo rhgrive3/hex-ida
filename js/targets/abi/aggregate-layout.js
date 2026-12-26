@@ -631,9 +631,9 @@ export function nestedMemberTreeSome(member, predicate) {
 export function nestedVectorLeafNode(node) {
   return layoutChildMembers(node).length === 0 && knownVectorLaneWidth(node) !== undefined;
 }
-// Infer a bank only for a nested union whose alternatives and surrounding
-// members all establish a compatible typed lane. Untyped descriptors still
-// require an explicit ABI hint; shape alone cannot establish FP vs GP.
+// ARM64-ABI-R1-002: a complete flat {float a,b,c} supplies an HFA
+// without a hint. Equal widths without typed leaves do not establish a bank
+// (arm64-abi-wasm-js-conformance.test.mjs).
 export function inferNestedUnionHomogeneousKind(layout, longDoubleBits = 128) {
   if (!layout || layout.padding.length || !layout.leafMembers.length || layout.leafMembers.length > 4) return null;
   let hasUnion = false;
@@ -658,7 +658,8 @@ export function inferNestedUnionHomogeneousKind(layout, longDoubleBits = 128) {
   }
   layout.members.forEach(visit);
   const first = layout.leafMembers[0];
-  if (!hasUnion || layout.bits !== first.bits * layout.leafMembers.length ||
+  const flatFp = fp && layout.members.every(member => layoutChildMembers(member).length === 0);
+  if ((!hasUnion && !flatFp) || layout.bits !== first.bits * layout.leafMembers.length ||
       layout.bytes !== first.bytes * layout.leafMembers.length ||
       first.bits !== first.bytes * 8 ||
       !layout.leafMembers.every((m,i)=>m.bits===first.bits && m.bytes===first.bytes && m.byteOffset===i*first.bytes)) return null;

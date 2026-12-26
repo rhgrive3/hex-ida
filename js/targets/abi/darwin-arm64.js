@@ -1,5 +1,5 @@
 import { ABIPlugin } from './registry.js';
-import { hasAAPCS64PointerEvidence } from './aapcs64-core.js';
+import { arm64FpSpelling, arm64VectorSpelling, hasAAPCS64PointerEvidence } from './aapcs64-core.js';
 import {
   aggregateLayoutDescriptorPresent,
   aggregateRequiresIndirectCopy,
@@ -157,10 +157,10 @@ function parameterClass(param) {
   const homogeneous = hfa || hva;
   const aggregateDescriptorPresent = aggregateLayoutDescriptorPresent(param);
   const aggregateHint = param?.aggregate === true || param?.isAggregate === true
-    || aggregateDescriptorPresent || /aggregate|struct|union|record|array|composite/.test(`${type} ${cls}`);
-  const vector = !pointer && !aggregateHint && (param?.vector === true || cls.includes('vector') || /vector|simd/.test(type));
+    || aggregateDescriptorPresent || /\b(?:aggregate|struct|union|record|array|composite)\b/.test(`${type} ${cls}`);
+  const vector = !pointer && !aggregateHint && (param?.vector === true || cls.includes('vector') || arm64VectorSpelling(type));
   const aggregate = !pointer && !homogeneous && !appleLongDouble && aggregateHint;
-  const fp = !pointer && !aggregate && (appleLongDouble || hfa || vector || cls.includes('float') || cls.includes('fp') || /^(float|double|__fp16)/.test(type));
+  const fp = !pointer && !aggregate && (appleLongDouble || hfa || vector || cls.includes('float') || cls.includes('fp') || arm64FpSpelling(type));
   // A nested layout descriptor is the canonical aggregate source.  Resolve it
   // before reading legacy aliases so a classifier cannot publish bits/member
   // lanes from one descriptor while the validated physical layout comes from
@@ -295,7 +295,7 @@ function parameterClass(param) {
       alignmentBytes = Math.max(alignmentBytes, aggregateAlignment.alignment);
     }
   }
-  const signed = param?.signed === true || /(^|\s)(?:signed|int\d*)/.test(type);
+  const signed = param?.signed === true || /(^|\s)(?:signed|int(?:\d+(?:_t)?)?)\b/.test(type);
   return {
     pointer, hfa, hva, homogeneous, homogeneousLayoutProven, aggregateMetadataInvalid,
     aggregate, aggregateLayoutProven, aggregateAlignmentProven:!aggregate || aggregateAlignment.proven, aggregateLayout:layoutEvidence,

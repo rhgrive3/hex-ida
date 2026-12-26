@@ -1494,7 +1494,15 @@ void write_arg(JsonWriter& w, const ClassifiedArg& a, Arm64AbiVariant variant) {
           (a.abi_class == AbiClass::AGGREGATE && a.location == ArgLocation::REGISTERS)) {
         w.kv_u32("alignment", a.alignment_bytes, f);
       }
-      if (a.bytes > 0u && a.abi_class != AbiClass::VARIADIC_UNKNOWN_GP &&
+      // ARM64-ABI-R1-001: float_bits with bits:16 has a GP register
+      // width but no owner byte span. Only publish explicit scalar sizes
+      // (arm64-abi-wasm-js-conformance.test.mjs, JS scalarLayout).
+      const CallPrototype& proto = workspace().proto;
+      const bool scalar = a.abi_class == AbiClass::INTEGER || a.abi_class == AbiClass::FP ||
+                          a.abi_class == AbiClass::VECTOR;
+      const bool explicit_bytes = a.index >= 0 && static_cast<uint32_t>(a.index) < proto.arg_count &&
+                                  proto.args && proto.args[a.index].has_explicit_bytes;
+      if ((!scalar || explicit_bytes) && a.bytes > 0u && a.abi_class != AbiClass::VARIADIC_UNKNOWN_GP &&
           a.abi_class != AbiClass::VARIADIC_UNKNOWN_FP_VECTOR) {
         w.kv_u32("bytes", a.bytes, f);
       }

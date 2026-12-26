@@ -464,6 +464,30 @@ test('WASM === JS 166/166 conformance (fail-closed, requires WASM ABI classifier
 test('source-built ARM64 ABI bridge preserves mixed register banks and structured aggregate returns', () => {
   const { exports: wasmExports } = compileStandaloneAbiWasmExports();
   const swiftClassifier = findWasmClassifierExport(wasmExports);
+  // ARM64-ABI-R1-001..004: a type name is not a partial keyword, and
+  // positive FP lane evidence does not require an explicit HFA hint.
+  for (const {target, plugin} of SUITES) {
+    for (const type of ['float_bits','double_word','VectorClock','StructOffset','InternalId']) {
+      const vector = {id:type,operation:'classifyArguments',input:{callPrototype:{args:[{type,bits:16}]}}};
+      const expected = executeJsClassifier(plugin, vector);
+      assert.equal(expected.arguments[0].reg, 'x0');
+      if (target === 'arm64-darwin') assert.equal(expected.arguments[0].extension, 'zero-extend-to-32');
+      assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, target, vector), expected);
+    }
+    for (const last of ['float','int',null]) {
+      const members = ['float','float',last].map((type, i) =>
+        ({...(type ? {type} : {}),bits:32,bytes:4,byteOffset:4*i,alignment:4}));
+      const shape = {type:'struct Point',members,bits:96,bytes:12,alignment:4,aggregate:true};
+      const proto = {...shape,args:[shape],returnType:shape.type,returnBits:96,returnsValue:true};
+      for (const operation of ['classifyArguments','classifyCallReturn','classifyFunctionReturn']) {
+        const vector = {id:'flat-typed',operation,input:
+          operation === 'classifyFunctionReturn' ? {functionPrototype:proto} : {callPrototype:proto}};
+        const expected = executeJsClassifier(plugin, vector);
+        assert.deepEqual(expected.arguments?.[0].regs ?? expected.regs, last === 'float' ? ['v0','v1','v2'] : ['x0','x1']);
+        assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, target, vector), expected);
+      }
+    }
+  }
   // B10-001: distinct Swift aliases are affirmative even when another key is false.
   for (const flags of [{swiftThrows:false,throws:true}, {swiftAsync:false,async:true},
       {swiftThrows:true,throws:false,swiftAsync:true,async:false}, {throws:false,async:false}]) {

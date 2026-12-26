@@ -128,6 +128,16 @@ export function hasAAPCS64PointerEvidence(desc, type, cls, returnPosition = fals
   return aggregate !== true && /\*|(?:^|[^a-z0-9_])(?:pointer|ptr|object|class|block|closure)(?![a-z0-9_])/.test(type + ' ' + cls);
 }
 
+// ARM64-ABI-R1-001/004: float_bits and VectorClock do not designate
+// FP/SIMD scalars (arm64-abi-wasm-js-conformance.test.mjs).
+export function arm64VectorSpelling(type) {
+  return /\b(?:vector|simd)\b/.test(type) || nestedVectorLeafNode({type});
+}
+
+export function arm64FpSpelling(type) {
+  return /^\s*(?:(?:const|volatile|restrict|__restrict|__restrict__)\s+)*(?:float|float(?:16|32|64|128)_t|double|long\s+double|__fp16|_float128|__float128)\b/.test(type);
+}
+
 function parameterAbiClass(param, options = {}) {
   const type = String(param?.type || param?.name || '').toLowerCase();
   const cls = String(param?.abiClass || param?.class || param?.kind || '').toLowerCase();
@@ -172,10 +182,10 @@ function parameterAbiClass(param, options = {}) {
   const hva = !pointer && (hvaMeta.value === true || cls.includes('hva') || inferred === 'hva');
   const homogeneous = hfa || hva;
   const aggregateDescriptorPresent = aggregateLayoutDescriptorPresent(param);
-  const vector = !scalableClass && !pointer && (cls.includes('vector') || /vector|simd/.test(type));
+  const vector = !scalableClass && !pointer && (cls.includes('vector') || arm64VectorSpelling(type));
   const aggregate = !scalableClass && !pointer && !homogeneous && (param?.aggregate === true || param?.isAggregate === true
-    || complex || aggregateDescriptorPresent || /aggregate|struct|union|record|array|composite/.test(type + ' ' + cls));
-  const fp = !scalableClass && !aggregate && !pointer && (homogeneous || vector || cls.includes('float') || cls.includes('fp') || /^(?:(?:const|volatile|restrict)\s+)*(?:float|double|long\s+double|__fp16|_float128|__float128)/.test(type));
+    || complex || aggregateDescriptorPresent || /\b(?:aggregate|struct|union|record|array|composite)\b/.test(type + ' ' + cls));
+  const fp = !scalableClass && !aggregate && !pointer && (homogeneous || vector || cls.includes('float') || cls.includes('fp') || arm64FpSpelling(type));
   // `layout` is the canonical aggregate descriptor when present.  Classifier
   // fields are only aliases; consuming a top-level width/member list here
   // would create a second truth and can turn a nested exact layout into bits=0
@@ -728,7 +738,7 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
     || aggregateLayoutDescriptorPresent(proto)
     || malformedReturnAggregate
     || isComplex
-    ||/aggregate|struct|union|record|array|composite/.test(type+' '+cls));
+    ||/\b(?:aggregate|struct|union|record|array|composite)\b/.test(type+' '+cls));
   const explicitReturnBits = explicitReturnBitsOf(proto.returnBits, proto.bits);
   if (!isPointer && isComplex && !aggregateLayoutDescriptorPresent(proto) && !malformedReturnAggregate) {
     if (proto?.indirectResult === true || cls === 'indirect') return explicitReturnBits != null ? indirectReturnResult(pointerBits) : { reg:null, regs:[], bits:null, bytes:null, aggregate:true, partial:true, reason:'aapcs64-aggregate-return-size-not-proven' };
@@ -785,7 +795,7 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
       elementBits:homogeneous.elementBits, homogeneousLayoutProven:true,
     };
   }
-  if (!isPointer && !isComplex && (cls.includes('fp') || cls.includes('float') || cls.includes('vector') || /^(?:(?:const|volatile|restrict)\s+)*(?:float|double|long\s+double|__fp16|_float128|__float128)/.test(type))) {
+  if (!isPointer && !isComplex && (cls.includes('fp') || cls.includes('float') || cls.includes('vector') || arm64VectorSpelling(type) || arm64FpSpelling(type))) {
     const fpBits = (explicitReturnBits == null && /^(?:(?:const|volatile|restrict)\s+)*(?:long\s+double|_float128|__float128)\b/.test(type)) ? 128 : returnBits;
     return { reg:'v0', bits:fpBits };
   }
@@ -830,7 +840,7 @@ export function classifyAAPCS64FunctionReturn(opts = {}, swiftAggregateEvidence 
     || aggregateLayoutDescriptorPresent(proto)
     || malformedReturnAggregate
     || isComplex
-    ||/aggregate|struct|union|record|array|composite/.test(type+' '+cls));
+    ||/\b(?:aggregate|struct|union|record|array|composite)\b/.test(type+' '+cls));
   const explicitReturnBits = explicitReturnBitsOf(opts?.returnBits, proto?.returnBits, proto?.bits);
   if (!isPointer && isComplex && !aggregateLayoutDescriptorPresent(proto) && !malformedReturnAggregate) {
     if (proto?.indirectResult === true || cls === 'indirect') return explicitReturnBits != null ? indirectReturnResult(pointerBits) : { reg:null, regs:[], bits:null, bytes:null, aggregate:true, partial:true, reason:'aapcs64-aggregate-return-size-not-proven' };
@@ -884,7 +894,7 @@ export function classifyAAPCS64FunctionReturn(opts = {}, swiftAggregateEvidence 
       elementBits:homogeneous.elementBits, homogeneousLayoutProven:true,
     };
   }
-  if (!isPointer && !isComplex && (cls.includes('fp') || cls.includes('float') || cls.includes('vector') || /^(?:(?:const|volatile|restrict)\s+)*(?:float|double|long\s+double|__fp16|_float128|__float128)/.test(type))) {
+  if (!isPointer && !isComplex && (cls.includes('fp') || cls.includes('float') || cls.includes('vector') || arm64VectorSpelling(type) || arm64FpSpelling(type))) {
     const fpBits = (explicitReturnBits == null && /^(?:(?:const|volatile|restrict)\s+)*(?:long\s+double|_float128|__float128)\b/.test(type)) ? 128 : returnBits;
     return { reg:'v0', bits:fpBits };
   }
