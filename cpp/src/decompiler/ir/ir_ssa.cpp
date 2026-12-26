@@ -2228,28 +2228,7 @@ static HexStatus mark_proven_callee_saved_spills(
               }
             }
           }
-          if (ti.op == OP_PHI) {
-            if (!fn.phi_args || ti.phi_cnt == 0u || ti.phi_off > fn.num_phi_args ||
-                ti.phi_cnt > fn.num_phi_args - ti.phi_off) {
-              s_ok = false;
-              break;
-            }
-            for (uint32_t k = 0u; k < ti.phi_cnt; ++k) {
-              const uint32_t pv = fn.phi_args[ti.phi_off + k].val;
-              if (pv >= ni) { s_ok = false; break; }
-              if (ms.stamp[pv] != m_st) {
-                ms.stamp[pv] = m_st;
-                ms.worklist[mqt++] = pv;
-              }
-            }
-          } else {
-            const uint32_t next = (ti.op == OP_COPY) ? ti.src0 : ti.mem_token;
-            if (next >= ni) { s_ok = false; break; }
-            if (ms.stamp[next] != m_st) {
-              ms.stamp[next] = m_st;
-              ms.worklist[mqt++] = next;
-            }
-          }
+          s_ok = ms.enqueue_memory_inputs(ti, fn.phi_args, fn.num_phi_args, mqt);
         }
       }
 
@@ -2342,26 +2321,7 @@ static HexStatus mark_proven_callee_saved_spills(
           if (!proven_spill[tok]) all_proven = false;
           continue;
         }
-        if (ti.op == OP_PHI) {
-          if (!fn.phi_args || ti.phi_off > fn.num_phi_args ||
-              ti.phi_cnt > fn.num_phi_args - ti.phi_off) {
-            all_proven = false;
-            break;
-          }
-          for (uint32_t k = 0u; k < ti.phi_cnt; ++k) {
-            const uint32_t pv = fn.phi_args[ti.phi_off + k].val;
-            if (pv < ni && ms.stamp[pv] != m_st) {
-              ms.stamp[pv] = m_st;
-              ms.worklist[mqt++] = pv;
-            }
-          }
-        } else {
-          const uint32_t next = (ti.op == OP_COPY) ? ti.src0 : ti.mem_token;
-          if (next < ni && ms.stamp[next] != m_st) {
-            ms.stamp[next] = m_st;
-            ms.worklist[mqt++] = next;
-          }
-        }
+        all_proven = ms.enqueue_memory_inputs(ti, fn.phi_args, fn.num_phi_args, mqt);
       }
       if (!all_proven) mark_restore[lid] = 0u;
     }
