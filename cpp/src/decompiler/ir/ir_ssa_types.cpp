@@ -620,7 +620,12 @@ struct SsaSolverCtx {
       return;
     }
     if (!valid_val(val)) return;
-    const IrType deref_ty = valid_val(base) ? deref_pointer_type(type_at(base)) : IrType::unknown();
+    // PR #10194 D4-R8-001. LDR W0,[X0,#16] through int ** reads a
+    // word. Only a full pointer at the base has the declared pointee
+    // type (test_ir_ssa_types_native.cpp, test_pointer_load_width_and_offset).
+    const bool direct_pointer = valid_val(base) && extra_off == 0 && ins.mem_bytes == 8u &&
+                                !(ins.mem_flags & IR_MEM_FP_SIMD);
+    const IrType deref_ty = direct_pointer ? deref_pointer_type(type_at(base)) : IrType::unknown();
     if (!deref_ty.is_unknown()) {
       constrain(val, deref_ty, TypeSource::INFERRED);
     } else if (!is_store || type_at(val).is_unknown()) {

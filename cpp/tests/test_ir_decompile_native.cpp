@@ -627,6 +627,13 @@ static void test_tail_call_return_contract() {
     t.is_signed = TriBool::TRUE_VAL;
     return t;
   }();
+  // PR #10194 D4-R9-001. A prototype may specify the spelling
+  // without a separate signedness field.
+  TypeDesc i32{};
+  i32.type_name = "int32_t";
+  i32.bits = 32u;
+  i32.bytes = 4u;
+  i32.is_signed = TriBool::UNSET;
   const TypeDesc f64 = []() {
     TypeDesc t{};
     t.type_name = "double";
@@ -652,6 +659,7 @@ static void test_tail_call_return_contract() {
     bool context_label = false;
   };
   const Case cases[] = {
+      {plain, 1u, &i32, "int32_t wrapper(", "return target();", false},
       {plain, 1u, &i64, "int64_t wrapper(", "return target();", false},
       // PR #10186: an independent declaration remains valid with a user label.
       {plain, 1u, &i64, "int64_t wrapper(", "return target();", false, false, nullptr, true},
@@ -698,6 +706,7 @@ static void test_tail_call_return_contract() {
     }
     IrV2Result res{};
     CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+    if (test.callee_type == &i32) CHECK(!str_contains(res.text, res.text_len, "uint32_t wrapper("));
     CHECK(str_contains(res.text, res.text_len, test.signature));
     CHECK(str_contains(res.text, res.text_len, test.sequence));
     CHECK(((res.loss_flags & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL) != 0u) == test.unknown);

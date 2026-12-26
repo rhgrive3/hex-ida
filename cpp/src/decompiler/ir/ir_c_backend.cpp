@@ -302,6 +302,10 @@ static inline CType ctype_from_ir_inst(const IrInst& ins) {
   if (ins.reg_class == REG_CLASS_VEC ||
       (ins.op >= OP_FP_ADD && ins.op <= OP_FP_SELECT &&
        ins.op != OP_FP_FCVTZS && ins.op != OP_FP_FCVTZU && ins.op != OP_FP_CMP)) {
+    // PR #10194 D4-R4-001. H0 is a half-precision value. The generic
+    // bridge declines unsupported widths, so preserve the hardware type
+    // here (test_ir_c_backend_native.cpp, test_half_scalar_parameter).
+    if (bits == 16u) return CType::custom(hex::StringView("__fp16", 6u), 16u);
     return CType::f(bits == 32u ? 32u : 64u);
   }
   if (ins.is_signed_hint != 0u || (ins.mem_flags & IR_MEM_SIGNED) != 0u) {
@@ -388,7 +392,7 @@ static inline CType ctype_from_call_abi_ret(const IrInst& ins, const SsaCallSite
       const uint8_t bits = (b == 8u || b == 16u || b == 32u || b == 64u)
                                ? static_cast<uint8_t>(b)
                                : 64u;
-      return (ins.is_signed_hint != 0u) ? CType::i(bits) : CType::u(bits);
+      return (site.abi.ret.is_signed || ins.is_signed_hint != 0u) ? CType::i(bits) : CType::u(bits);
     }
     default:
       return CType::unknown();
@@ -11456,10 +11460,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           call_site->sret_value_id != kNoVal && call_site->sret_value_id < inst_count) {
         const CType sret_val_ty = resolve_inst_ctype(
             builder, input.insts, inst_count, i, effective_types, input.call_abi, true);
-        const CType pointee_ty =
-            (sret_val_ty.kind == CTYPE_VOID && sret_val_ty.ptr_depth == 0u)
-                ? CType::u(64u)
-                : sret_val_ty;
+        // PR #10194 D4-R6-001. A void SRET_X8 call cannot be assigned to
+        // *x8. Keep diagnostic output, but reject it even for zero arguments
+        // (test_ir_c_abi_restoration_native.cpp).
+        const bool unknown_sret = sret_val_ty.kind == CTYPE_VOID && sret_val_ty.ptr_depth == 0u;
+        if (unknown_sret) ++res.unhandled_op_count;
+        const CType pointee_ty = unknown_sret ? CType::u(64u) : sret_val_ty;
         CExpr* sret_ptr = builder.make_cast(
             CType::ptr_to(pointee_ty), lctx.build_val_expr(call_site->sret_value_id, 0u), ins.pc, b);
         CExpr* lhs = builder.make_deref(sret_ptr, pointee_ty, ins.pc, b);

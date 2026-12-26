@@ -347,6 +347,22 @@ void test_til_struct_layout() {
   mount();
   check(load, 2u, "->while", false);  // invalid identifier
   assert(hex_til_unmount_pack(0u) == HEX_OK);
+
+  // PR #10194 D4-003. Both APIs fall back to the base record when
+  // two otherwise valid extensions disagree about the same type.
+  write_u32_le(blob + ext + 4u, 2u);
+  for (uint32_t i = 0; i < 2; ++i) {
+    uint8_t* layout = blob + ext + 8 + 12 * i;
+    write_u16_le(layout, TIL_CORE_MIN);
+    write_u16_le(layout + 2, 0u);
+    write_u32_le(layout + 4, 32u + i * 8);
+    write_u32_le(layout + 8, 32u);
+  }
+  mount();
+  HexTypeRecord rec{};
+  assert(hex_til_lookup_type(TIL_CORE_MIN, &rec) == HEX_OK && rec.byte_size == 16u);
+  assert(hex::til::lookup_type(TIL_CORE_MIN, &rec) && rec.byte_size == 16u);
+  assert(hex_til_unmount_pack(0u) == HEX_OK);
 }
 
 void test_precedence_and_conflict_diagnostics(void) {

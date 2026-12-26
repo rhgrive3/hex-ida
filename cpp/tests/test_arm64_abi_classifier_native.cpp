@@ -1489,6 +1489,11 @@ void test_arg_signed_metadata() {
 
   struct SignedCase { const char* name; TriBool explicit_signed; bool expected; };
   const SignedCase signed_cases[] = {
+      {"int", TriBool::UNSET, true},
+      {"int32_t", TriBool::UNSET, true},
+      {"__int128", TriBool::UNSET, true},
+      {"short", TriBool::UNSET, true},
+      {"Interval", TriBool::UNSET, false},
       {"const int32_t", TriBool::UNSET, true},
       {"long int const", TriBool::UNSET, true},
       {"long long", TriBool::UNSET, true},
@@ -1520,10 +1525,27 @@ void test_arg_signed_metadata() {
     param.type_name = c.name;
     param.bits = std::strstr(c.name, "__int128") ? 128u : 64u;
     param.is_signed = c.explicit_signed;
+    proto.has_return = true;
+    proto.ret = param;
     hex::decomp::ir::IrCallSiteMaterialization ir_call{};
     hex::decomp::ir::materialize_call_abi(Arm64AbiVariant::DARWIN_ARM64, 0, proto, ir_call);
     assert(ir_call.arg_count == 1u && ir_call.args[0].kind != hex::decomp::ir::CallArgBindingKind::UNKNOWN);
     assert(ir_call.args[0].is_signed == c.expected);
+    // PR #10194 D4-R9-001. A missing signed field follows the same
+    // complete type spelling on return as on input.
+    assert(ir_call.ret.is_signed == c.expected);
+  }
+  for (const auto& c : {SignedCase{"short", TriBool::UNSET, true},
+                        SignedCase{"Interval", TriBool::UNSET, false},
+                        SignedCase{"unsigned short", TriBool::UNSET, false}}) {
+    param.type_name = c.name;
+    param.bits = 16;
+    param.is_signed = c.explicit_signed;
+    ClassifiedCallArgs classified{};
+    classify_arguments(Arm64AbiVariant::DARWIN_ARM64, proto, classified);
+    assert(classified.arg_count == 1 && classified.args[0].caller_extended);
+    assert(classified.args[0].extension == (c.expected ? CallerExtension::SIGN_EXTEND_32
+                                                      : CallerExtension::ZERO_EXTEND_32));
   }
 
   for (const char* name : {"struct StatePoint", "struct uint_pair", "struct signed_result"}) {

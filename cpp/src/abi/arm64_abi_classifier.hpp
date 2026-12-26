@@ -167,6 +167,9 @@ struct TypeDesc {
   bool complex_return_member_metadata_present = false;
 };
 
+// Explicit signedness takes priority over a complete builtin/alias spelling.
+bool infer_signed_from_type_desc(const TypeDesc& td);
+
 struct CallPrototype {
   const TypeDesc* args;
   uint32_t arg_count;
