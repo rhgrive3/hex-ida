@@ -6,6 +6,7 @@ import { zlibSync } from '../js/vendor/fflate.js';
 import {
   decodeImmMem,
   decodeRegUsage,
+  scanArm64RmwCore,
   decodeBrReg,
   isPauthBr,
   isNeonStructLdst,
@@ -620,4 +621,19 @@ test('A09-10: buildCTranslationUnit topologically orders value-embedded synthesi
   const alphaIdx = tu.source.indexOf('struct AlphaStruct {');
   assert.ok(zetaIdx >= 0 && alphaIdx >= 0, 'Both synthesized struct definitions must be emitted');
   assert.ok(zetaIdx < alphaIdx, 'Dependency ZetaStruct must be defined before embedding AlphaStruct');
+});
+
+test('REG-EXTR manual RMW scan rejects base writes and preserves reserved encodings', () => {
+  for (const [writes, words] of [
+    [true, [0x9ac22001, 0xd53bd041, 0x1a800001, 0x13807c01, 0x58000001, 0xdac01801, 0x1ac04001, 0x12000001, 0x33000001, 0x1ac06001, 0x11c00001]],
+    [false, [0x3a800001, 0x13808001, 0xd51bd041, 0x9c000001, 0x5ac02401, 0x9ac04001, 0x12007c01, 0x13200001, 0x73000001]],
+  ]) {
+    for (const w of words) {
+      const bytes = new Uint8Array(16);
+      const view = new DataView(bytes.buffer);
+      [0xb9400023, 0x11000463, w, 0xb9000023].forEach((v, i) => view.setUint32(i * 4, v, true));
+      assert.equal(decodeRegUsage(w).gpWrite, writes ? 2 : 0, w.toString(16));
+      assert.equal(scanArm64RmwCore(bytes).summary.total, writes ? 0 : 1, w.toString(16));
+    }
+  }
 });

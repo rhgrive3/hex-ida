@@ -118,6 +118,16 @@ inline constexpr bool is_bitfield(uint32_t w) {
   const uint32_t sf = w >> 31;
   return sf == ((w >> 22) & 1U) && (sf || !(w & 0x00208000U));
 }
+// REG-EXTR: 0x13808001 has imm6[5] set in the W form. It must
+// not invalidate X1 in RMW or ADRP scans (test_arm64_decode_native).
+inline constexpr bool is_extr(uint32_t w) {
+  if ((w & 0x7fa00000U) != 0x13800000U) return false;
+  const uint32_t sf = (w >> 31) & 1U;
+  const uint32_t n_bit = (w >> 22) & 1U;
+  if (sf != n_bit) return false;
+  return sf != 0U || ((w >> 10) & 0x3fU) < 32U;
+}
+
 // PR #10194 DEC-R11-002. 0x1a800800 and 0x3a400010 set fixed-zero
 // fields and must remain OTHER (test_arm64_decode_native.cpp).
 inline constexpr bool is_cond_select(uint32_t w) { return (w & 0x3fe00800U) == 0x1a800000U; }
@@ -640,7 +650,7 @@ inline InsnClass classify_insn(uint32_t w) {
   }
   if ((w & 0x1F800000u) == 0x13000000u ||
       (w & 0x7FE0F000u) == 0x1AC02000u ||
-      ((w & 0x7FA00000u) == 0x13800000u && ((w >> 31) & 1u) == ((w >> 22) & 1u))) {
+      is_extr(w)) {
     return InsnClass::BITWISE;
   }
 
@@ -922,7 +932,7 @@ inline RegUsage decode_reg_usage(uint32_t w) {
   }
 
   // EXTR (Extract register / ROR immediate)
-  if ((w & 0x7FA00000u) == 0x13800000u && ((w >> 31) & 1u) == ((w >> 22) & 1u)) {
+  if (is_extr(w)) {
     const bool is64 = ((w >> 31) & 1u) != 0u;
     add_gp_r(static_cast<uint8_t>((w >> 5) & 31u));
     add_gp_r(static_cast<uint8_t>((w >> 16) & 31u));

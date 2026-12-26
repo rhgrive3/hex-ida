@@ -715,10 +715,20 @@ static void test_gp_clobbers() {
     uint32_t words[] = {0xb9400023u, 0x11000463u, w, 0xb9000023u};
     return scan_arm64_rmw_core(reinterpret_cast<const uint8_t*>(words), sizeof(words), nullptr, 0, nullptr);
   };
+  // REG-EXTR: every sf/N/imm6 combination, including W #31 and #32.
+  for (unsigned sf : {0u, 1u}) for (unsigned n : {0u, 1u}) {
+    for (unsigned imm = 0; imm < 64; ++imm) {
+      const unsigned w = 0x13800001u | (sf << 31) | (n << 22) | (imm << 10);
+      const bool valid = sf == n && imm < (32u << sf);
+      assert((hex_arm64_classify_word(w) == HEX_ARM64_KIND_SHIFT) == valid);
+      assert(gp_write_reg_mask(w) == (valid ? 2u : 0u));
+      assert(hits(w) == (valid ? 0u : 1u));
+    }
+  }
   for (uint32_t w : {0xd9408041u, 0xf8201c20u, 0x4cdf7020u, 0x4c9f7020u,
                      0x9ac22001u, 0x9a020001u, 0xd53bd041u})
     assert(hits(w) == 0);
-  for (uint32_t w : {0xd9408020u, 0xf8201420u, 0x4c407020u, 0xd503201fu})
+  for (uint32_t w : {0xd9408020u, 0xf8201420u, 0x4c407020u, 0xd503201fu, 0x3a800001u})
     assert(hits(w) == 1);
 }
 

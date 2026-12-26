@@ -444,3 +444,17 @@ test('203/204. writeback expires the page hint; FP lanes never alias GP lanes', 
     }
   }
 });
+
+test('REG-EXTR ADRP clobbers match across Number and BigInt addresses', () => {
+  for (const textVa of [0x10000n, 0x1000000000010000n]) {
+    const page = textVa + 0x40000n;
+    for (const [w, links] of [[0x9ac22001, 0], [0xd53bd041, 0], [0x3a800001, 1], [0x13808001, 1], [0x13807c01, 0]]) {
+      const codeBytes = packInsns([encAdrp(1, textVa, page), w, encAddImm64(8, 1, 0x60)]);
+      const result = linkWasmStructuralHints({
+        textVa, codeBytes, functions: [{ start: textVa, end: textVa + 0x40n }],
+        constTables: [{ va: page + 0x60n, byteLen: 32, kind: 1 }],
+      });
+      assert.equal(result.stats.constTableLinks, links, w.toString(16));
+    }
+  }
+});

@@ -96,6 +96,32 @@ export function isNeonStructLdst(w) {
     ((w & 0xBF800000) >>> 0) === 0x0D800000;
 }
 
+// REG-EXTR: reserved W shifts (#32..63) and CSEL with S=1 must
+// preserve the base register. See audit-fix-lane04.test.mjs.
+function isExtr(w) {
+  const sf = w >>> 31;
+  return (w & 0x7fa00000) === 0x13800000 && sf === ((w >>> 22) & 1) &&
+    (sf !== 0 || !(w & 0x8000));
+}
+
+// DEC-R10-001/002: match is_bitfield and is_logic_imm for GP usage.
+function isBitfield(w) {
+  const sf = w >>> 31;
+  return (w & 0x1f800000) === 0x13000000 && ((w >>> 29) & 3) !== 3 &&
+    sf === ((w >>> 22) & 1) && (sf !== 0 || !(w & 0x00208000));
+}
+
+function isLogicImm(w) {
+  if ((w & 0x1f800000) !== 0x12000000) return false;
+  const n = (w >>> 22) & 1;
+  const bits = (n << 6) | (~(w >>> 10) & 63);
+  return n <= (w >>> 31) && (bits & (bits - 1)) !== 0;
+}
+
+function isCondSelect(w) {
+  return (w & 0x3fe00800) === 0x1a800000;
+}
+
 // HEX-AUDIT-R2-B-01: only the word/dword LDAPR forms have post-index.
 export function isLdaprPostIndex(w) {
   return ((w & 0xBFFFFC00) >>> 0) === 0x99C00800;
@@ -256,7 +282,7 @@ export function decodeArithAddSub(w) {
 
 export function isClampOrCond(w) {
   w = w >>> 0;
-  if (((w & 0x1FE00800) >>> 0) === 0x1A800000) return true;
+  if (isCondSelect(w)) return true;
   if (((w & 0xFF200C00) >>> 0) === 0x1E200C00) return true;
   if (((w & 0xFF20CC00) >>> 0) === 0x1E204800) {
     const op = (w >>> 12) & 0xF;
@@ -419,7 +445,7 @@ export function classifyInsn(w) {
   }
   if (((w & 0x1F800000) >>> 0) === 0x13000000 ||
       ((w & 0x7FE0F000) >>> 0) === 0x1AC02000 ||
-      (((w & 0x7FA00000) >>> 0) === 0x13800000 && ((w >>> 31) & 1) === ((w >>> 22) & 1))) {
+      isExtr(w)) {
     return INSN_CLASS.BITWISE;
   }
   return INSN_CLASS.OTHER;
@@ -496,6 +522,18 @@ export function decodeRegUsage(w) {
       if (mem.isFloat) addFpW(mem.rt, mem.width >= 8);
       else addGpW(mem.rt, mem.width >= 8 || isSigned64);
     }
+    return u;
+  }
+
+  // ARM64-R3D1-002: MRS/SYSL define Rt, MSR/SYS read it.
+  if (((w & 0xffc00000) >>> 0) === 0xd5000000 && (w & 0x00180000)) {
+    if (w & 0x00200000) addGpW(w & 31, true);
+    else addGpR(w & 31);
+    return u;
+  }
+  if ((w & 0x3b000000) === 0x18000000 && (w >>> 30) !== 3) {
+    if (w & 0x04000000) addFpW(w & 31, (w >>> 30) !== 0);
+    else addGpW(w & 31, (w >>> 30) !== 0);
     return u;
   }
 
@@ -624,7 +662,9 @@ export function decodeRegUsage(w) {
     return u;
   }
 
-  if (((w & 0x1F800000) >>> 0) === 0x12000000 || ((w & 0x1F800000) >>> 0) === 0x13000000) {
+  const bitfield = isBitfield(w);
+  if (isLogicImm(w) || bitfield) {
+    if (bitfield && ((w >>> 29) & 3) === 1) addGpR(w & 31);
     const is64 = ((w >>> 31) & 1) !== 0;
     addGpR((w >>> 5) & 31);
     addGpW(w & 31, is64);
@@ -641,7 +681,7 @@ export function decodeRegUsage(w) {
   }
 
   // EXTR (Extract register / ROR immediate)
-  if (((w & 0x7FA00000) >>> 0) === 0x13800000 && (((w >>> 31) & 1) === ((w >>> 22) & 1))) {
+  if (isExtr(w)) {
     const is64 = ((w >>> 31) & 1) !== 0;
     addGpR((w >>> 5) & 31);
     addGpR((w >>> 16) & 31);
@@ -649,9 +689,20 @@ export function decodeRegUsage(w) {
     return u;
   }
 
+  const op = (w >>> 10) & 63;
+  const unary = (w & 0x7fff0000) === 0x5ac00000 && op <= 8 && (op !== 3 || (w >>> 31) !== 0);
+  const crc = (w & 0x7fe0e000) === 0x1ac04000 && ((op & 3) === 3) === Boolean(w >>> 31);
+  if (unary || (w & 0x7ff00000) === 0x11c00000 || crc) {
+    addGpR((w >>> 5) & 31);
+    if (crc) addGpR((w >>> 16) & 31);
+    addGpW(w & 31, !crc && (w >>> 31) !== 0);
+    return u;
+  }
+
   if (((w & 0x1F000000) >>> 0) === 0x1B000000 ||
       ((w & 0x7FE0F800) >>> 0) === 0x1AC00800 ||
-      ((w & 0x1FE00800) >>> 0) === 0x1A800000) {
+      (w & 0x7fe0f000) === 0x1ac02000 || (w & 0x7fe0f000) === 0x1ac06000 ||
+      isCondSelect(w)) {
     const is64 = ((w >>> 31) & 1) !== 0;
     addGpR((w >>> 5) & 31);
     addGpR((w >>> 16) & 31);
@@ -857,7 +908,7 @@ export function scanArm64RmwCore(u8, maxOut = 4096, collectHits = true) {
       continue;
     }
 
-    if (((w & 0x1FE00800) >>> 0) === 0x1A800000) {
+    if (isCondSelect(w)) {
       const crd = w & 31;
       const crn = (w >>> 5) & 31;
       const crm = (w >>> 16) & 31;

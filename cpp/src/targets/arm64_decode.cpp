@@ -252,14 +252,7 @@ constexpr bool is_system(uint32_t w) { return masked(w, 0xffc00000U) == 0xd50000
 
 constexpr bool is_adc_sbc(uint32_t w) { return masked(w, 0x1fe0fc00U) == 0x1a000000U; }
 
-constexpr bool is_extr(uint32_t w) {
-  if (masked(w, 0x7fa00000U) != 0x13800000U) return false;
-  const uint32_t sf = (w >> 31) & 1U;
-  const uint32_t n_bit = (w >> 22) & 1U;
-  if (sf != n_bit) return false;
-  return sf != 0U || ((w >> 10) & 0x3fU) < 32U;
-}
-
+using hex::arm64::is_extr;
 using hex::arm64::is_ldapur_stlur_insn;
 using hex::arm64::is_ldraa_ldrab_insn;
 using hex::arm64::is_neon_struct_ldst;
