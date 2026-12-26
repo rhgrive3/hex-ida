@@ -219,6 +219,7 @@ async function columns() {
       await setTheme(null);
       const dark = await style();
       assert.equal(dark.background, 'rgb(30, 30, 31)');
+      assert.equal(await code.evaluate(el => getComputedStyle(el).getPropertyValue('--nt-window').trim()), '#1e1e1f');
       assert.equal(new Set(dark.colors).size, 4);
       assert.ok(dark.colors.every((c, i) => c !== light.colors[i]));
       await page.emulateMedia({ colorScheme: 'light' });
@@ -559,6 +560,73 @@ async function narrowFrame() {
 async function controls() {
   for (const [name, width, height] of [['phone', 393, 852], ['tablet', 820, 1180], ['desktop', 1440, 900]]) {
     const { page, close } = await open(width, height);
+    if (name === 'phone') await check('REG-10194-WRAP: returning to C preserves the wrap choice for this file', async () => {
+      await pseudocode(page, '_apply_damage');
+      const button = page.locator('.ui-code-toolbar .ui-quick-wrap');
+      await button.tap();
+      assert.equal(await button.getAttribute('aria-pressed'), 'true');
+      await go(page, '/code');
+      await page.locator('.ui-code-route').waitFor();
+      await pseudocode(page, '_apply_damage');
+      assert.equal(await button.getAttribute('aria-pressed'), 'true');
+      assert.ok(await page.locator('.ui-pseudocode').first().evaluate(el => el.classList.contains('wrap')));
+    });
+    if (name === 'phone') {
+      await check('REG-10194-SHEET: long titles clear the grip and version details fit on a phone', async () => {
+        await go(page, '/settings');
+        const version = page.locator('.ui-list-row-meta').filter({ hasText: 'Capstone' }).first();
+        await version.waitFor();
+        assert.ok(await version.evaluate(n => n.scrollWidth <= n.clientWidth + 1));
+        const clear = await page.evaluate(async () => {
+          const { Sheet } = await import('/js/ui.js');
+          const sheet = new Sheet('参照元: -[AppController applicationDidEnterBackground:]');
+          const title = sheet.root.querySelector('.sheet-title').getBoundingClientRect();
+          const head = sheet.root.querySelector('.sheet-head').getBoundingClientRect();
+          sheet.destroy();
+          return title.top >= head.top + 9 && title.bottom <= head.bottom + 1;
+        });
+        assert.ok(clear);
+      });
+      await check('REG-10194-ROLE: the reason and its classification share an inset', async () => {
+        await go(page, `/function/${await address(page, '_apply_damage')}/overview`);
+        await page.locator('.ui-role-reasons').waitFor();
+        const distance = await page.evaluate(() => {
+          const reasons = document.querySelector('.ui-role-reasons');
+          const title = document.querySelector('.ui-role-summary .ui-list-row-title');
+          return reasons.getBoundingClientRect().left + parseFloat(getComputedStyle(reasons).paddingLeft) - title.getBoundingClientRect().left;
+        });
+        assert.ok(Math.abs(distance) <= 1, 'indent differs by ' + distance);
+      });
+      await check('REG-10194-GRAPH-SHEET: readable title and floating zoom controls leave nodes visible at fit', async () => {
+        const addr = await address(page, '_apply_damage');
+        await page.evaluate(async a => (await import('/js/tools.js')).showCallGraphPanel(window.__app, BigInt(a)), addr);
+        const sheet = page.locator('.sheet:not(.parked)');
+        try {
+          await sheet.locator('.graphwrap .g-node').first().waitFor();
+          await sheet.locator('.graph-tools button').last().tap();
+          const state = await sheet.evaluate(el => {
+            const box = s => el.querySelector(s).getBoundingClientRect();
+            const title = el.querySelector('.sheet-title');
+            return { title:title.innerText, height:box('.graphwrap').height,
+              clear:[...el.querySelectorAll('.g-node')].every(n => n.getBoundingClientRect().bottom <= box('.graph-tools').top + 1),
+              controls:el.querySelectorAll('.graph-tools button').length };
+          });
+          assert.equal(state.title, 'コールグラフ');
+          assert.equal(state.controls, 4);
+          assert.ok(state.height > 400 && state.clear, JSON.stringify(state));
+        } finally { await sheet.locator('.sheet-done').tap(); }
+      });
+    }
+    if (name === 'desktop') await check('REG-10194-FOOT: counts stay clear of the progress indicator', async () => {
+      await pseudocode(page, '_apply_damage');
+      await page.locator('.ui-function-list-foot span').first().waitFor();
+      const gap = await page.evaluate(() => {
+        const hud = document.getElementById('st-auto');
+        hud.hidden = false;
+        return hud.getBoundingClientRect().top - document.querySelector('.ui-function-list-foot').getBoundingClientRect().bottom;
+      });
+      assert.ok(gap >= -1, 'the two sidebar rows overlap');
+    });
     await check(`${name}: REG-CONTROL-LANGUAGE: the goals and the steps fill their plates`, async () => {
       await go(page, '/investigate');
       await page.locator('.ui-purpose-presets .ui-suggestion').first().waitFor();
@@ -646,6 +714,18 @@ async function largeList() {
       return [...root.querySelectorAll('.ui-function-list-row')].map((row) => { const part = row.querySelector('.ui-fn-selector'); return { text: row.textContent, readable: !!part && part.clientWidth / part.scrollWidth > 0.7 }; });
     });
     assert.deepEqual(shown, [{ text: '-[AppController applicationDidBecomeActive:]', readable: true }, { text: '-[AppController applicationWillTerminate:]', readable: true }]);
+  });
+  await check('REG-10194-NAMES: filtered Objective-C results show both class and selector', async () => {
+    await page.evaluate(() => {
+      window.__big.rows = ['AppController', 'NJPurchaseURLConnectionOperation'].map((name, i) => ({
+        addr: BigInt(4096 + i * 4), name: '-[' + name + ' applicationDidEnterBackground:]',
+      }));
+    });
+    await list.locator('input').fill('applicationDidEnterBackground');
+    await list.locator('.ui-fn-class').filter({hasText:'NJPurchase'}).waitFor();
+    const fits = await list.locator('.ui-fn-class, .ui-fn-selector').evaluateAll(nodes =>
+      nodes.map(n => n.scrollWidth <= n.clientWidth + 1 && n.scrollHeight <= n.clientHeight + 1));
+    assert.deepEqual(fits, [true, true, true, true]);
   });
   await close();
 }

@@ -65,7 +65,7 @@ import {
   codeElementHasIdentifier,
 } from './decompiler-provenance.js';
 import { createAssemblyPane } from './assembly-pane.js';
-import { createFunctionSidebar } from './function-sidebar.js';
+import { addNameBreaks, createFunctionSidebar } from './function-sidebar.js';
 import { createFileMap } from './file-map.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns } from './index-columns.js';
@@ -4822,6 +4822,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           },
           extraToolbarActions,
           hostViewMenu: true,
+          wrapFile: app.store.get('fileInfo'),
           functionComment,
           initialAddr,
           onSelectAddress:onLineSelected,
@@ -6125,7 +6126,9 @@ const DECOMPILE_WARNING_TEXT = [
   [/^unshown-exception-code:(\d+)$/, (m) => [`例外が起きたときの後片付けのコード（${m[1]} か所、関数の呼び出しを含む）は、疑似Cに出ていません。アセンブリで確認してください。`, `Exception clean-up code (${m[1]} place${m[1] === '1' ? '' : 's'}, with function calls) is not in this pseudocode. See the assembly.`]],
   [/^unresolved-indirect-branch$/, () => ['行き先が分からない間接分岐があり、その先の処理は出ていません。', 'An indirect branch could not be resolved; the code behind it is missing.']],
   [/^unresolved-indirect-call$/, () => ['呼び出し先が分からない間接呼び出しがあります。', 'Some indirect calls have an unknown target.']],
-  [/^dropped-tail-call$/, () => ['関数の最後で別の関数へ移る呼び出しが省かれています。', 'A tail call at the end of the function is missing.']],
+  // REG-10194-TAIL (issue-bainary-L6-prelude-fold): BR x1 can be printed
+  // as a call. The IR flag records an unproven forwarded return.
+  [/^dropped-tail-call$/, () => ['末尾の呼び出しで、戻り値がどう引き継がれるか確認できません。', 'How the tail call forwards its return value is uncertain.']],
   [/^cfg-incomplete$/, () => ['関数の流れを最後まで追えず、出ていない処理があります。', 'The control flow is incomplete; some code is missing.']],
   [/^output-truncated$/, () => ['長すぎるため、途中までの表示です。', 'The output was cut off because it is too long.']],
 ];
@@ -7186,7 +7189,10 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       } else if (item.badge) left.append(h('span', 'ui-command-result-badge', item.badge));
       const symbol = ['function', 'external', 'data'].includes(item.kind);
       const title = h('span', 'ui-command-result-title' + (symbol ? ' mono' : ''), symbol ? prettyName(item.title) : item.title);
-      if (symbol) title.title = item.title;
+      if (symbol) {
+        title.title = item.title;
+        addNameBreaks(title);
+      }
       left.append(title);
       if (item.note) left.append(h('span', 'ui-command-result-note', item.note));
       const rightText = (
@@ -7331,6 +7337,12 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     refreshHint();
     scheduleDropdown();
   });
+  // REG-10194-LIVE-SEARCH: a query typed while the binary opens can
+  // initially match just strings. Refresh when the method names arrive.
+  const unsubscribeSymbols = app.store?.subscribe?.((_state, patch) => {
+    if (document.activeElement !== input || !input.value.trim() || results.hidden || activeIndex > 0) return;
+    if (patch && ('symbolsGen' in patch || 'symbolsReady' in patch)) scheduleDropdown();
+  });
   input.addEventListener('focus', () => { scheduleDropdown(); });
   // Keep the selected row until submit, just as option clicks keep focus.
   // Any other blur (including iPad Done) must clear even a fresh list.
@@ -7405,6 +7417,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   };
   const destroy = () => {
     cancelPendingSubmit();
+    unsubscribeSymbols?.();
     hideResults();
     document.removeEventListener('pointerdown', onDocPointerDown);
     window.removeEventListener('resize', onViewportOmniboxSync);

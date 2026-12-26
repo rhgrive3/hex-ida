@@ -684,18 +684,17 @@ export function showXrefs(app, target) {
   );
   const updateStatus = () => {
     const state = completeness || 'unknown';
-    const stateJa = { partial: '途中まで', unknown: '不明' }[state] || state;
     if (!loaded && nextOffset == null) {
       if (state === 'complete') {
         status.textContent = t('xref.none');
       } else if (isIndexingInProgress()) {
         status.textContent = pick(
-          `解析索引を構築中です（解析状態: ${stateJa}）。完了すると自動で再取得します…`,
+          `索引を作成中です（${xrefStateLabel(state)}）。完了後に自動で更新します。`,
           `Building analysis index (analysis state: ${state}); results will refresh automatically…`,
         );
       } else {
         status.textContent = pick(
-          `この時点では参照を確認できません（解析状態: ${stateJa}）。`,
+          `この時点では参照を確認できません（${xrefStateLabel(state)}）。`,
           `No references confirmed yet (analysis state: ${state}).`,
         );
       }

@@ -400,7 +400,7 @@ export async function showCallGraphPanel(app, addr) {
     currentGraph?.dispose?.();
     currentGraph = null;
   };
-  const sheet = new Sheet(pick('コールグラフ（呼び出し関係図）', 'Call graph'), {
+  const sheet = new Sheet(pick('コールグラフ', 'Call graph'), {
     size:'full',
     onClose:() => {
       closed = true;
@@ -412,6 +412,9 @@ export async function showCallGraphPanel(app, addr) {
     && epoch === app.backend?.gen && sliceIndex === app.store?.get?.('sliceIndex');
   const status = el('div', 'hint', pick('解析データから呼び出し関係を集計しています…', 'Collecting call relationships from AnalysisQueryAPI…'));
   const host = el('div', 'graph-host');
+  // REG-10194-GRAPH-SHEET: a content-sized host left the lower node
+  // underneath the zoom overlay despite an empty full-height sheet.
+  sheet.body.classList.add('call-graph-body');
   sheet.body.append(status, host);
   let depth = 1;
   let drawSerial = 0;

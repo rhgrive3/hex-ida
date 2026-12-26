@@ -214,7 +214,7 @@ function programArtifactIdentity(app, architecture = programArchitecture(app)) {
 function programCacheKey(epoch, artifact, symbolsGeneration, key, sourceGeneration, strict) {
   return `${epoch}:${artifact}:${symbolsGeneration}:${key}:${sourceGeneration}:${+!!strict}`;
 }
-async function ensureCurrentProgramForInvestigation(app, options = {}) {
+export async function ensureCurrentProgram(app, options = {}, isCurrent = () => true) {
   // A shared ProgramIndex is intentionally generation-bound: if another
   // producer refines symbols while the scan is running, the old producer must
   // reject rather than publish against stale symbols. That race is expected
@@ -231,7 +231,7 @@ async function ensureCurrentProgramForInvestigation(app, options = {}) {
       return await app.ensureProgram(options);
     } catch (error) {
       const retryable = error?.stale === true && error?.message === 'stale shared program symbols';
-      if (!retryable || attempt >= MAX_STALE_SYMBOL_RETRIES) throw error;
+      if (!retryable || attempt >= MAX_STALE_SYMBOL_RETRIES || !isCurrent()) throw error;
     }
   }
 }
@@ -419,7 +419,7 @@ function canonicalStringResultRow(item) {
   } catch { return null; }
 }
 
-function createStringEntry(app, key, initialOptions = {}) {
+function createStringEntry(app, key, initialOptions = {}, previous = null) {
   const controller = new AbortController();
   const epoch = epochOf(app);
   const artifact = artifactIdentityOf(app);
@@ -432,14 +432,17 @@ function createStringEntry(app, key, initialOptions = {}) {
     epoch, artifact, sourceGeneration, progressIsCurrent:isCurrent, evictWhenSettled:false,
   };
   entry.promise = (async () => {
-    const targets = stringTargets(app);
+    // REG-10194-RESUME (wasm-worker-strings): the overview used to replay
+    // 23,145 rows. Resume the same ordered regions, staging the new batch
+    // separately so an aborted scan cannot mutate a published snapshot.
+    const targets = previous?.resume.targets ?? stringTargets(app);
     const current = storeValue(app, 'currentRegion');
     if (!targets.length && current && current.size > 0n) targets.push(current);
     const totalInputBytes = targets.reduce((sum, r) => sum + Number(r?.size || 0), 0);
     const batchConfig = computeStringBatchBudget(totalInputBytes, STRING_SCAN_BUDGET);
     const sliceIndex = Number(storeValue(app, 'sliceIndex') ?? -1);
     const table = new CompactStringTable();
-    const cursor = createStringCursor({ regionIndex: 0, byteOffset: 0, acceptedInRegion: 0, epoch, sliceIndex });
+    const cursor = createStringCursor(previous?.resume.cursor ?? { epoch, sliceIndex });
     let res;
     try {
       res = await scanStringBatch({
@@ -466,35 +469,39 @@ function createStringEntry(app, key, initialOptions = {}) {
     }
     throwIfAborted(controller.signal);
     if (!isCurrent()) throw Object.assign(new Error('stale shared strings'), { stale:true });
-    const rows = table.toArray();
+    const prefix = previous?.result;
+    const rows = prefix ? prefix.concat(table.toArray()) : table.toArray();
+    const advanced = !previous || cursor.regionIndex > previous.resume.cursor.regionIndex
+      || cursor.byteOffset > previous.resume.cursor.byteOffset;
+    const canContinue = advanced && !res.backendIncomplete && cursor.regionIndex < targets.length;
+    if (canContinue) entry.resume = { targets, cursor };
     const skippedIds = [...new Set(res.skippedRegions.map((region) => region.id))];
     Object.assign(rows, {
-      complete:res.complete,
+      complete:res.complete, canContinue,
       truncated:res.truncated,
       truncationReason:res.truncationReason,
-      scannedBytes:res.scannedBytes,
+      scannedBytes:(prefix?.scannedBytes ?? 0) + res.scannedBytes,
       scannedRegions:res.scannedRegions,
       totalRegions:res.totalRegions,
       cursor:res.cursor,
-      estimatedHeapBytes:res.estimatedHeapBytes,
+      estimatedHeapBytes:(prefix?.estimatedHeapBytes ?? 0) + res.estimatedHeapBytes,
       skippedRegions:skippedIds,
       unscannedRegions:skippedIds,
       producer:'shared-string-artifact/v1',
       producerPriority:entry.producerOptions.priority,
       producerBudgetSupplied:entry.producerOptions.budget != null,
     });
-    // Deterministic local budget truncation is terminal and stays cached, but a
-    // transient backend partial must not pin: the next caller retries (#5337).
-    // Backend-partial regions are also listed in skipped, so only the local
-    // budget verdict decides terminality here.
+    // Cache local budget stops until explicit continuation. Retry transient
+    // backend partials even when the local budget also ran out (#5337).
     Object.defineProperties(rows, {
       __hexAutoWasm: { value: initialOptions.autoWasm === true, enumerable:false },
       __hexEpoch: { value: epoch, enumerable: false, configurable: true },
       __hexArtifact: { value: artifact, enumerable: false, configurable: true },
       __hexSourceGeneration: { value: sourceGeneration, enumerable: false, configurable: true },
     });
-    entry.retryableIncomplete = res.backendIncomplete === true && (res.truncationReason === 'backend-partial' || res.truncationReason === 'backend-malformed');
+    entry.retryableIncomplete = res.backendIncomplete === true;
     app.stringIndex = rows;
+    previous = null; // Do not retain every earlier batch through this entry.
     entry.result = rows;
     return rows;
   })().then((value) => {
@@ -504,7 +511,10 @@ function createStringEntry(app, key, initialOptions = {}) {
   }).catch((error) => {
     entry.settled = true;
     const live = mapFor(STRING_ENTRIES, app);
-    if (live.get(key) === entry) live.delete(key);
+    if (live.get(key) === entry) {
+      if (previous && !entry.evictWhenSettled) live.set(key, previous);
+      else live.delete(key);
+    }
     throw error;
   }).finally(() => {
     if (app.stringsBusyEpoch === epoch && app.stringsBusy === entry.promise) {
@@ -796,8 +806,9 @@ async function runNoreturnRefinement(app) {
 export function installSharedAppArtifacts(app) {
   if (!app || app.__sharedAppArtifactsVersion === INSTALL_VERSION) return app;
 
-  app.ensureStrings = function sharedStrings(rawOptions = {}) {
+  function sharedStrings(rawOptions = {}, resume = false) {
     const options = normalizeOptions(rawOptions);
+    if (resume && rawOptions?.autoWasm == null && app.stringIndex?.__hexAutoWasm) options.autoWasm = true;
     if (options.signal?.aborted) return Promise.reject(abortError(options.signal));
     const epoch = epochOf(app);
     const artifact = artifactIdentityOf(app);
@@ -814,8 +825,19 @@ export function installSharedAppArtifacts(app) {
       || (cachedStrings?.__hexSourceGeneration === undefined && sourceGeneration === 1);
     if ((!options.autoWasm || cachedStrings?.__hexAutoWasm === true) && cachedStrings?.complete === true && stringsStampMatches && stringsSourceMatches) return Promise.resolve(cachedStrings);
     let entry = liveEntry(map, key, map.get(key));
-    if (!entry) {
-      entry = createStringEntry(app, key, options);
+    const previous = resume && entry?.settled && entry.resume ? entry : null;
+    if (!entry || previous) {
+      entry = createStringEntry(app, key, options, previous);
+      if (previous) {
+        // Restore synchronously on last-waiter abort, even when a retry is
+        // launched before the cancelled request's rejection has settled.
+        const restore = () => {
+          if (map.get(key) === entry) map.set(key, previous);
+        };
+        entry.controller.signal.addEventListener('abort', restore, { once:true });
+        const detach = () => entry.controller.signal.removeEventListener('abort', restore);
+        entry.promise.then(detach, detach);
+      }
       // The producer IIFE starts synchronously inside createStringEntry, so a
       // consumer abort during that window reaches attach() unregistered. A
       // zero-waiter producer must be cancelled and detached, never left to
@@ -828,7 +850,9 @@ export function installSharedAppArtifacts(app) {
       }
     }
     return attach(entry, options);
-  };
+  }
+  app.ensureStrings = (options) => sharedStrings(options);
+  app.continueStrings = (options) => sharedStrings(options, true);
 
   app.ensureProgram = function sharedProgram(rawOptions = {}) {
     const options = normalizeOptions(rawOptions);
@@ -885,7 +909,8 @@ export function installSharedAppArtifacts(app) {
   // one producer per artifact instead of maintaining parallel whole-binary scans.
   const service = investigationServiceFor(app);
   service.collectStrings = (options = {}) => app.ensureStrings(options);
-  service.buildProgram = (options = {}) => ensureCurrentProgramForInvestigation(app, options);
+  service.continueStrings = (options = {}) => app.continueStrings(options);
+  service.buildProgram = (options = {}) => ensureCurrentProgram(app, options);
 
   Object.defineProperty(app, '__sharedAppArtifactsVersion', { value:INSTALL_VERSION, configurable:true });
   return app;

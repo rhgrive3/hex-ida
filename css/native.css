@@ -154,8 +154,10 @@
 .app .auto-index .ui-card-body { display: block; max-width: 420px; margin-top: 8px; }
 .app .auto-index .ui-card-body .ui-list-row { display: flex; flex-direction: row; justify-content: space-between; align-items: center; width: 100%; min-height: 26px; padding: 0; border: 0; border-top: 1px solid var(--nt-hair); background: transparent; }
 .app .auto-index .ui-list-row .ui-list-row-title { font-size: 13px; font-weight: 400; color: var(--nt-label-2); order: 0; }
-.app .auto-index .ui-list-row .ui-list-row-tail { order: 1; } .app .auto-index .ui-list-row .ui-list-row-meta { font: 400 13px var(--ui-sans); font-variant-numeric: tabular-nums; color: var(--nt-label); }
+.app .auto-index .ui-list-row .ui-list-row-main { min-width: 0; }
+.app .auto-index .ui-list-row .ui-list-row-tail { order: 1; flex: none; max-width: none; } .app .auto-index .ui-list-row .ui-list-row-meta { font: 400 13px var(--ui-sans); font-variant-numeric: tabular-nums; color: var(--nt-label); }
 .app .auto-index .ui-card-title { font: 700 13px var(--ui-sans); }
+.app .ui-screen[data-screen="results"] .auto-index .ui-card-subtitle { display: block; margin: 2px 0 0; }
 
 /* ── the code ─────────────────────────────────────────────────────────── */
 .viewport .rows > .row { border: 0; }
@@ -218,19 +220,33 @@
   /* REG-SIDEBAR-OBJC-NAMES: at 232px the class and selector share a row.
      Keep applicationDidBecomeActive: distinguishable from applicationWillTerminate:. */
   .ui-function-list .ui-function-list-row:where(.is-method) { font-size: 12px; }
+  .ui-function-list .show-method-names .ui-function-list-row.is-method {
+    flex-direction: column; justify-content: center; align-items: stretch;
+    font-size: 12px; line-height: 15px;
+  }
+  .show-method-names .is-method :is(.ui-fn-class, .ui-fn-selector) {
+    flex: none; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+    white-space: normal; overflow-wrap: anywhere; text-wrap: balance;
+  }
   .ui-function-list .ui-function-list-row.is-unnamed { color: var(--nt-label-2); }
   .ui-function-list .ui-function-list-row:hover { background: transparent; }
   .ui-function-list .ui-function-list-row[aria-current="true"] { background: color-mix(in srgb, var(--nt-tint) 16%, transparent); color: var(--nt-label); font-weight: 600; }
   .ui-function-list-foot { position: absolute; bottom: 0; right: 12px; height: 32px; padding: 0; border: 0; background: transparent; font-size: 11px; color: var(--nt-label-2); }
   .ui-function-list { position: relative; }
   .ui-function-list-foot { bottom: -34px; }
+  /* REG-10194-FOOT: library counts and the progress indicator need separate rows. */
+  .product-ui-ready:has(.auto-hud:not([hidden])) .ui-function-list-foot {
+    position: static;
+    flex: none;
+    margin-inline: 12px;
+  }
 
   /* background work reports at the foot of the source list */
   .auto-hud, .product-ui-ready:has(.ui-code-route) .auto-hud { left: 0; right: auto; bottom: 0; width: calc(var(--nt-side) - 78px); height: 34px; padding: 0 0 0 14px; gap: 8px; border: 0; background: transparent; box-shadow: none; font-size: 11px; color: var(--nt-label-2); z-index: 5; }
   .auto-hud :is(.auto-hud-kicker, .auto-hud-steps, .auto-hud-bar) { display: none; }
   .auto-hud .st-auto-text { color: var(--nt-label-2); font-weight: 400; font-size: 11px; }
   .auto-hud .st-auto-cancel { position: static; flex: none; min-height: 22px; padding: 0 8px; border: 0; border-radius: 5px; background: var(--nt-fill-2); color: var(--nt-label); font-size: 11px; font-weight: 400; }
-  .auto-hud, .product-ui-ready:has(.ui-code-route) .auto-hud { width: calc(var(--nt-side) - 64px); min-width: 0; max-width: none; animation: none; }
+  .auto-hud, .product-ui-ready:has(.ui-code-route) .auto-hud { width: var(--nt-side); padding-right: 12px; min-width: 0; max-width: none; animation: none; }
   .auto-hud .auto-hud-main { flex: 1; min-width: 0; } .auto-hud .st-auto-text { display: block; min-width: 0; }
   .ui-command-center .ui-command-go { display: none; }
 
@@ -527,7 +543,7 @@
 .app:has(.viewport.mode-hex) .nt-inspector { display: none !important; }
 /* Several selected lines have their own bar with copy and clear. */
 .app:has(> .selbar:not([hidden])) .nt-inspector { display: none !important; }
-.app.ui-code-route .mode-asm .rows > .row.sel::after { background: transparent; color: inherit; }
+.app.ui-code-route .mode-asm .rows > .row.sel::after { background: transparent; color: var(--nt-select-text); }
 
 @media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
   .ui-function-list-head { display: flex; gap: 4px; align-items: center; }
@@ -807,10 +823,14 @@ html.ai-docked .nt-ins-facts { display: none; }
 
 /* ── search results under the toolbar field ───────────────────────────── */
 .app .ui-command-center .ui-global-command:is(:focus, :focus-visible) { outline: 0; box-shadow: none; }
-.app .ui-command-results { padding: 5px; border: 0; border-radius: 9px; background: var(--nt-menu); -webkit-backdrop-filter: blur(30px) saturate(1.8); backdrop-filter: blur(30px) saturate(1.8); box-shadow: var(--ui-shadow), inset 0 0 0 .5px var(--nt-hair); }
+.app .ui-command-results { padding: 5px; border: 0; border-radius: 9px; background: var(--nt-group); box-shadow: var(--ui-shadow), inset 0 0 0 .5px var(--nt-hair); }
 .app .ui-command-result { min-height: 28px; padding: 3px 10px; border: 0; border-radius: 5px; background: transparent; box-shadow: none; }
 .app .ui-command-result :is(.ui-command-result-title, .ui-command-result-badge) { font-size: 13px; font-weight: 400; color: var(--nt-label); } .app .ui-command-result .ui-command-result-badge { width: 18px; color: var(--nt-label-2); }
 .app .ui-command-result :is(.ui-command-result-addr, .ui-command-result-note) { font-size: 11px; color: var(--nt-label-2); }
+.app .ui-command-result .ui-command-result-title.mono {
+  white-space: normal; overflow-wrap: anywhere; line-height: 1.25;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3;
+}
 .app .ui-command-result:is(.active, [aria-selected="true"], :hover) { background: var(--nt-select); } .app .ui-command-result:is(.active, [aria-selected="true"], :hover) span { color: var(--nt-select-text); }
 @media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) { .app .ui-product-chrome .ui-command-center .ui-command-go.ui-command-go { display: none; } }
 @media (pointer: coarse), (max-width: 743.98px) { .app .ui-command-result { min-height: 44px; } .app .ui-command-result :is(.ui-command-result-title, .ui-command-result-badge) { font-size: 16px; } .app .ui-command-result :is(.ui-command-result-addr, .ui-command-result-note) { font-size: 12px; } }
@@ -1092,7 +1112,6 @@ html.ai-docked .nt-ins-facts { display: none; }
 .nt-tools-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--nt-label); }
 .product-ui-ready .sheet.nt-tools .sheet-body .list li.tappable { font-weight: 400; }
 /* The title is centred on the sheet, not on the space 閉じる leaves. */
-@media (max-width: 743.98px) { .sheet .sheet-head { position: relative; } .sheet .sheet-head .sheet-title { position: absolute; left: 62px; right: 62px; padding: 0; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .sheet .sheet-head .sheet-done { margin-left: auto; } }
 
 /* zoom controls stand on a strip of their own, never on the drawing */
 .app .ui-graph-shell .graph-tools.graph-tools, .sheet .graph-tools.graph-tools { left: 0; right: 0; bottom: 0; width: 100%; max-width: none; margin: 0; padding: 4px 8px; justify-content: center; gap: 2px; border: 0; border-top: 1px solid var(--nt-hair); border-radius: 0; background: var(--nt-bar); box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
@@ -1294,3 +1313,35 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-explorer-pagination.ui-explorer-pagination > :is(button, input) { width: auto; min-height: 30px; height: 30px; padding: 0 10px; font-size: 12px; }
   .app .ui-explorer-content > .ui-explorer-more:not(.is-auto) { order: 5; flex: none; }
 }
+
+@media (max-width: 743.98px) {
+  /* REG-10194-SHEET: a multi-line title must contribute to the height of
+     the header, with space for the grip and both history buttons. */
+  .sheet .sheet-head {
+    position: relative; display: grid; grid-template-columns: 88px minmax(0, 1fr) 88px;
+    padding: 10px 4px 0; gap: 0;
+  }
+  .sheet .sheet-head .sheet-title { grid-area: 1 / 2; padding: 0; font-size: 15px; overflow-wrap: anywhere; }
+  .sheet .sheet-head .sheet-done { grid-area: 1 / 3; margin-left: auto; }
+  .sheet .sheet-head .sheet-history-actions { grid-area: 1 / 1; gap: 0; }
+  .app .ui-about-version .ui-list-row-tail { flex: none; max-width: none; }
+  .app .ui-about-version .ui-list-row-subtitle { text-wrap: balance; }
+}
+
+/* REG-10194-GRAPH-SHEET: keep the floating controls within thumb reach.
+   The graph expands into unused space; short landscape sheets can scroll. */
+.sheet .sheet-body.call-graph-body { display: flex; flex-direction: column; gap: 8px; }
+.call-graph-body > .graph-host { flex: 1 0 240px; min-height: 240px; }
+.call-graph-body > :not(.graph-host) { flex: none; }
+.call-graph-body > .chips { justify-content: center; }
+.call-graph-body > .graph-legend { border: 0; background: transparent; }
+.call-graph-body .graphwrap > .graph { margin-bottom: 72px; }
+@media (pointer: coarse) {
+  .sheet .sheet-head .sheet-done.sheet-done { background: transparent; color: var(--nt-tint); font-weight: 600; }
+}
+@media (max-width: 743.98px) {
+  .app .ui-route-host:has(.ui-workspace-content > .ui-decompiler-provenance) { background: var(--syntax-pane); }
+}
+.sheet .type-evidence { margin: 6px 0; padding: 0 14px; color: var(--nt-label-2); font-size: 13px; }
+.sheet .type-evidence > summary { color: var(--nt-tint); padding: 12px 0; }
+.sheet .type-evidence p { margin: 0 0 8px; overflow-wrap: anywhere; }

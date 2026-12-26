@@ -212,3 +212,40 @@ test('REG-AUTO-CONTINUE: a continuation retains its engine and never appends to 
     assert.deepEqual(calls.at(-1),[true,0]);
   }
 });
+
+test('REG-10194-RESUME: shared overview advances the same WASM cursor, even after cancellation', async () => {
+  const { investigationServiceFor } = await import('../js/analysis/investigation-service.js');
+  const regions = [{ id:'r', section:'__cstring', size:8388608n, vmAddr:0x1000n }];
+  const calls = [];
+  const app = {
+    store:{get:key=>key === 'regions' ? regions : null},
+    backend:{gen:1, async strings(opts) {
+      const offset = opts.startOffset || 0;
+      calls.push([!!opts.autoWasm, offset]);
+      if (calls.length === 2) return new Promise(() => {});
+      return {complete:true, scannedBytes:opts.maxBytes, results:[{addr:0x1000n + BigInt(offset), text:offset ? 'second' : 'first'}]};
+    }},
+  };
+  installSharedAppArtifacts(app);
+  const service = investigationServiceFor(app);
+  const first = await service.collectStrings({autoWasm:true});
+  assert.equal(first.complete, false);
+  const abort = new AbortController();
+  const cancelled = service.continueStrings({autoWasm:true, signal:abort.signal});
+  abort.abort();
+  await assert.rejects(cancelled, {name:'AbortError'});
+  const [second, concurrent] = await Promise.all([service.continueStrings({autoWasm:true}), app.continueStrings()]);
+  assert.equal(second, concurrent);
+  assert.deepEqual(calls, [[true,0],[true,4194304],[true,4194304]]);
+  assert.deepEqual(second.map(r=>r.text), ['first','second']);
+  assert.equal(second.scannedBytes, 8388608);
+  assert.equal(second.canContinue, false);
+  assert.equal(second.complete, true);
+  assert.equal(first.length, 1);
+  assert.equal(first.canContinue, true);
+  assert.equal(await service.collectStrings({autoWasm:true}), second);
+  app.backend.gen++;
+  const next = await service.continueStrings({autoWasm:true});
+  assert.deepEqual(calls.at(-1), [true,0]);
+  assert.equal(next.length, 1);
+});

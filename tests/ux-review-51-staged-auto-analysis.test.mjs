@@ -955,3 +955,24 @@ test('REG-AUTO-METADATA: unavailable native metadata never publishes a provision
     app.v6.dispose();
   }
 });
+
+test('REG-10194-GRAPH: a symbol refinement during automatic indexing retries only the stale projection', async () => {
+  for (const persistent of [false, true]) {
+    const app = createHarnessApp();
+    app.ensureStrings = async () => [];
+    let attempts = 0;
+    app.ensureProgram = async options => {
+      assert.equal(options.autoWasm, true);
+      if (++attempts === 1 || persistent) throw Object.assign(new Error('stale shared program symbols'), {stale:true});
+      return {callCount:17, refCount:2};
+    };
+    app.getBeginnerAutoGuide = () => ({ starterFunctions:[] });
+    const finished = waitForIndexes(app.v6);
+    app._startV6AutoAnalysis(1, 0);
+    const { stages } = await finished;
+    app.v6.dispose();
+    assert.equal(stages.callgraph.status, persistent ? 'error' : 'done');
+    assert.equal(attempts, persistent ? 4 : 2);
+    if (!persistent) assert.equal(stages.callgraph.callCount, 17);
+  }
+});
