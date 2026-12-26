@@ -1125,9 +1125,8 @@ test('REG-FN-MERGE native labels use one packet and owner replacements retain th
   const {autoFunctions}=await import('../js/analysis/auto-function-wasm.js');
   const goal=goalFromPreset('score');
   const label=text=>({text,users:1,score:1});
-  const second=[label('stale')];
-  const first={addr:1n,get strings(){ second[0]=label('Score 1'); return [label('Score 1')]; }};
-  const api=autoFunctions({},goal,[first,{addr:2n,strings:second},null,{addr:null}]);
+  const api=autoFunctions({},goal,[{addr:1n,strings:[label('Score 1')]},
+    {addr:2n,strings:[label('Score 1')]},null,{addr:null}]);
   const count=getWasmCallCount('auto_function_labels');
   const owners=['Score','Score2','Score3'].map((className,i)=>({
     addr:1n,className,rankScore:1,via:'cxx-rtti',slotIndex:i,
@@ -1141,4 +1140,69 @@ test('REG-FN-MERGE native labels use one packet and owner replacements retain th
   assert.equal(candidates[0].evidence[1].detail.className,'Score3');
   assert.throws(()=>mode('js',()=>api.mergeFunctions(api,{},goal,new Map(),owners,null,[],new Map())),
     {code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-FN-READ-ORDER freezes selected evidence before a getter edits live inputs',async()=>{
+  const {pinpointFunction}=await import('../js/pinpoint/location-function.js');
+  const {autoEvidence}=await import('../js/analysis/auto-fusion-wasm.js');
+  const goal=goalFromPreset('score');
+  for (const hook of ['strings','reason','label','sameRow','addr','inherited']) {
+    const label=text=>({text,users:1,score:1});
+    const shared=[label('Score 1')], added=label('Score 3');
+    const original={text:'Score 1'}, numeric={value:5};
+    const reasons=[{code:'string-ref',points:16,detail:original},{code:'numeric',points:17,detail:numeric}];
+    function edit() {
+      original.text='stale';
+      if (hook==='sameRow') return;
+      reasons.length=0;
+      if (hook==='reason') shared.length=0;
+      else Object.assign(shared[0],{text:'changed',users:2,score:0});
+    }
+    const first={addr:1n,reasons,strings:shared}, second={addr:2n,strings:[label('Score 2')]};
+    if (hook==='strings') Object.defineProperty(second,'strings',{get(){edit();return [label('Score 2')];}});
+    if (hook==='reason') second.reasons=[{get code(){edit();return 'numeric';},points:10}];
+    if (hook==='addr') {
+      let reads=0;
+      Object.defineProperty(second,'addr',{get(){if (++reads===2) edit();return 2n;}});
+    }
+    if (hook==='inherited') Object.setPrototypeOf(second,{get vendor(){edit();return null;}});
+    if (hook==='label') Object.defineProperty(second.strings[0],'score',{get(){edit();return 1;}});
+    if (hook==='sameRow') Object.defineProperty(first,'strings',{get(){edit();return shared;}});
+    const ranked=[first,second,{addr:1n,strings:[added]},{addr:3n,strings:shared}];
+    const {candidates}=await pinpointFunction({goal,ranked,autoEvidence,autoWasm:true,shapeIndex:{byGoal:()=>[]}});
+    const at=addr=>candidates.find(c=>c.addr===addr);
+    assert.equal(at(1n).strings,shared);
+    assert.equal(at(3n).strings,shared);
+    assert.equal(shared.at(-1),added);
+    const [ref,num,hit]=at(1n).evidence;
+    assert.equal(ref.detail.text,'Score 1',hook);
+    assert.equal(ref.detail.sourceKey,'string:Score 1');
+    assert.equal(num.detail,numeric);
+    assert.deepEqual([hit.detail.text,hit.detail.users,hit.lr],['Score 1',1,500]);
+    assert.deepEqual(at(3n).evidence.filter(e=>e.code==='fn-string-exclusive').map(e=>e.detail.text),
+      hook==='sameRow'?['Score 1','Score 3']:['Score 3']);
+  }
+});
+
+test('REG-FN-READ-ORDER a strings getter can change the next label and merge key',async()=>{
+  const {autoFunctions}=await import('../js/analysis/auto-function-wasm.js');
+  const goal=goalFromPreset('score');
+  const label=text=>({text,users:1,score:1});
+  for (const [initial,next] of [[2n,2n],[2n,1n],[1n,2n],[2n,null]]) {
+    const second={addr:initial,strings:[label('stale')]};
+    const first={addr:1n,get strings(){
+      second.addr=next;
+      second.strings[0]=label(next===1n?'Score 2':'Score 1');
+      return [label('Score 1')];
+    }};
+    const api=autoFunctions({},goal,[first,second,null,{addr:null}]);
+    const count=getWasmCallCount('auto_function_labels');
+    const candidates=[],byKey=new Map();
+    api.mergeFunctions(api,{},goal,new Map(),[],null,candidates,byKey);
+    assert.equal(getWasmCallCount('auto_function_labels'),count+(next==null?1:2));
+    assert.deepEqual(candidates.map(c=>c.addr),next===2n?[1n,2n]:[1n]);
+    assert.deepEqual(candidates.map(c=>c.evidence[0].detail.text),next===2n?['Score 1','Score 1']:['Score 1']);
+    assert.deepEqual(byKey.get('1').strings.map(s=>s.text),next===1n?['Score 1','Score 2']:['Score 1']);
+    assert.deepEqual([...byKey.keys()],next===2n?['1','2']:['1']);
+  }
 });

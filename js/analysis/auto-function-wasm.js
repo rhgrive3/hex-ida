@@ -223,53 +223,88 @@ function attachOwners(pending) {
   }
 }
 
+// REG-FN-READ-ORDER (tests/wasm-auto-rank.test.mjs). A later getter may
+// erase an earlier label or edit its string-ref. Only read ahead through
+// plain inputs. On a boundary build that row in order, still using WASM.
+function plainInputs(c) {
+  function data(o,keys) {
+    if (!o) return true;
+    const proto=Object.getPrototypeOf(o);
+    return (proto===Object.prototype || proto===null) && keys.every(k=>!Object.getOwnPropertyDescriptor(o,k)?.get);
+  }
+  function list(rows,keys,reasons=false) {
+    if (!rows) return true;
+    if (!Array.isArray(rows) || Object.getPrototypeOf(rows)!==Array.prototype || Object.hasOwn(rows,Symbol.iterator)) return false;
+    for (let i=0;i<rows.length;++i) {
+      const d=Object.getOwnPropertyDescriptor(rows,i);
+      if (!d || d.get || !data(d.value,keys)) return false;
+      if (reasons && !data(d.value?.detail,['text'])) return false;
+    }
+    return true;
+  }
+  return data(c,['addr','name','strings','reasons','vendor','stats']) && data(c.vendor,['kind','confidence']) &&
+    list(c.strings,['text','users','score','addr','site']) && list(c.reasons,['code','points','detail'],true);
+}
+
 function mergeFunctions(api,o,goal,shapes,rtti,stringsByFunc,candidates,byKey) {
   const ids = new Map(), rows = [];
   function add(key,kind,score) {
     if (!ids.has(key)) ids.set(key,ids.size);
     rows.push([ids.get(key),kind,scalar(score)]);
   }
-  const ranked = [], indices=[];
+  const ranked = [], indices=[], sources=[], pending=[];
+  function publish(i,candidate) {
+    sources[i]=candidate;
+    candidates.push(candidate);
+    byKey.set(candidate.key,candidate);
+  }
+  let done=0;
+  function mergeRanked({selected,header},built=null) {
+    // After the first duplicate an earlier append can change a later
+    // input by reference. Read those labels only when building the row.
+    const projected=built ? [] : api.project(ranked.slice(done,header[0]));
+    for (let i=done;i<ranked.length;++i) {
+      const first=selected[i].r[3];
+      const candidate=built ?? api.build(ranked[i],indices[i],projected[i-done]);
+      if (first===i) publish(i,candidate);
+      else appendLabels(sources[first].strings,ranked[i].strings);
+    }
+    done=ranked.length;
+  }
   for (const [i,c] of api.inputs.entries()) {
-    const addr=c?.addr;
+    // REG-FN-READ-ORDER. An address getter can clear earlier labels, or a
+    // strings getter can change the next address from 2n to 1n. Publish
+    // preceding rows before an accessor and merge its actual key now.
+    if (!c) continue;
+    const dynamic=!plainInputs(c);
+    if (dynamic && done<ranked.length) mergeRanked(batch(mode.merge,rows));
+    const addr=c.addr;
     if (addr==null) continue;
-    add(addr.toString(),0,null);
+    const built=dynamic ? api.build(c,i) : null;
+    add(built ? built.key : addr.toString(),0,null);
     ranked.push(c);
     indices.push(i);
+    if (built) mergeRanked(batch(mode.merge,rows),built);
   }
   const seeds = Array.from(shapes.values());
   for (const s of seeds) add(s.addr.toString(),1,s.score);
   const start = ranked.length + seeds.length;
   for (const s of rtti) add(s.addr.toString(),2,s.rankScore);
-  const sources = [], pending = [];
-  const {selected,header} = batch(mode.merge,rows);
-  // After the first duplicate, an earlier append can change a later
-  // input by reference. Read those labels only when building the row.
-  const projected = api.project(ranked.slice(0,header[0]));
-  for (const {i,r} of selected) {
+  const merged=batch(mode.merge,rows);
+  mergeRanked(merged);
+  for (const {i,r} of merged.selected.slice(ranked.length)) {
     const first = r[3], seed = i<start ? seeds[i-ranked.length] : rtti[i-start];
     if (i===first) {
-      let candidate;
-      if (i<ranked.length) candidate=api.build(ranked[i],indices[i],projected[i]);
-      else {
-        const addr=seed.addr, name=typeof o.symbols?.nameAt==='function' ? o.symbols.nameAt(addr)||null : null;
-        const strings = i>=start && stringsByFunc ? (stringsByFunc.get(addr)||[]).map(text=>({text})) : [];
-        candidate=api.build({addr,name,reasons:[],strings});
-      }
-      sources[i]=candidate;
-      candidates.push(candidate);
-      byKey.set(candidate.key,candidate);
-    } else if (i<ranked.length) {
-      // Preserve any validation error in a discarded ranked row.
-      api.build(ranked[i],indices[i],projected[i]);
-      appendLabels(sources[first].strings,ranked[i].strings);
+      const addr=seed.addr, name=typeof o.symbols?.nameAt==='function' ? o.symbols.nameAt(addr)||null : null;
+      const strings = i>=start && stringsByFunc ? (stringsByFunc.get(addr)||[]).map(text=>({text})) : [];
+      publish(i,api.build({addr,name,reasons:[],strings}));
     }
     const candidate=sources[first];
     if (i>=start) {
       if (r[5]) { attachOwners(pending); pending.length=0; }
       pending.push({candidate,seed,strength:r[4]});
     }
-    else if (i>=ranked.length) candidate.evidence.push(evidence('fn-shape-site',r[4],{
+    else candidate.evidence.push(evidence('fn-shape-site',r[4],{
       offset:seed.offset,goal:goal.id,sites:seed.sites,
     }));
   }
@@ -291,9 +326,13 @@ export function autoFunctions(o, goal, ranked) {
   const universe = batch(mode.reasons,[],[rawTotal]).header[0];
   function project(list) {
     let rows=[];
-    const reasons=list.map(()=>[]);
+    const reasons=list.map(()=>[]), sources=[];
     function flush() {
-      for (const {r} of batch(mode.reasons,rows,[rawTotal,0,1]).selected) reasons[r[4]].push(r);
+      for (const {r} of batch(mode.reasons,rows,[rawTotal,0,1]).selected) {
+        const detail=sources[r[4]][r[6]].detail;
+        const value=r[2]===1 && detail?.text ? {...detail,sourceKey:'string:'+detail.text} : detail;
+        reasons[r[4]].push(evidence(outputs[r[2]],r[3],value));
+      }
       rows=[];
     }
     const packed=labels(list,flags,universe,(c,group)=>{
@@ -306,20 +345,18 @@ export function autoFunctions(o, goal, ranked) {
         const id=reasonCodes.indexOf(source[i].code);
         rows.push([id<0 ? 0 : id,source[i].points,0,0,group,low,i]);
       }
-      return {source,name,details,strings:c.strings || [],vendor:encodeVendor(c.vendor),
+      sources.push(source);
+      // A strings getter can also edit its own reasons. Finish those first.
+      if (list.length===1 && rows.length) flush();
+      return {name,details,strings:c.strings || [],vendor:encodeVendor(c.vendor),
         role:details.flags,hits:[],reasons:reasons[group]};
     });
     if (rows.length) flush();
     return packed;
   }
   function build(c,index,projected=undefined) {
-    const ev = [], owner = !o.fields ? null : index==null ? o.autoEvidence.location.ownerOf(o.fields,c.addr) : owners[index];
-    const {source,name,details,strings,hits,reasons}=projected ?? project([c])[0];
-    for (const r of reasons) {
-      const detail=source[r[6]].detail;
-      const value=r[2]===1 && detail?.text ? {...detail,sourceKey:'string:'+detail.text} : detail;
-      ev.push(evidence(outputs[r[2]],r[3],value));
-    }
+    const owner = !o.fields ? null : index==null ? o.autoEvidence.location.ownerOf(o.fields,c.addr) : owners[index];
+    const {name,details,strings,hits,reasons:ev}=projected ?? project([c])[0];
     for (const {i,lr} of hits) {
       const {text,addr,site,users}=strings[i];
       ev.push(evidence('fn-string-exclusive',1,{text,addr,site,users,of:universe,sourceKey:'string:'+text},lr));
