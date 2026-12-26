@@ -385,6 +385,26 @@ bool indexedLinks(U* p,U words,U n,U tables) {
   return link(p,4+9*n,n);
 }
 
+// REG-XREF-COMPACT (tests/wasm-auto-links.test.mjs). Two identical
+// constant sites for owner 7 emit a single handle. Preserve the full
+// per-table state at the tail for the following window. Three output
+// words per admitted event never overwrite an unread seven-word row.
+bool compactLinks(U* p,U words,U n,U tables) {
+  if (!indexedLinks(p,words,n,tables)) return false;
+  const auto* rows=reinterpret_cast<const Link*>(p+4);
+  U count=0;
+  for (U i=0;i<n;++i) {
+    const auto row=rows[i];
+    if (!row.seen) continue;
+    auto* out=p+4+3*count++;
+    out[0]=i;
+    out[1]=row.tags;
+    out[2]=row.bases;
+  }
+  p[3]=count;
+  return true;
+}
+
 // Match sorted starts with sorted names, preserving the first matching
 // source row across duplicate addresses, including at a window boundary.
 bool symbolNames(U* p,U words,U n,U m) {
@@ -431,6 +451,7 @@ HexStatus hex_auto_xref(uint32_t* p,uint32_t bytes,uint32_t cmd,uint32_t n,uint3
     case 15: ok=indexedLinks(p,words,n,flags); break;
     case 16: ok=tableKeys(p,words,n); break;
     case 17: ok=symbolNames(p,words,n,flags); break;
+    case 18: ok=compactLinks(p,words,n,flags); break;
     case 10: {
       if (bytes<20 || n>bytes-20) break;
       const auto* roles=reinterpret_cast<const uint8_t*>(p+5);

@@ -36,54 +36,92 @@ export function autoMetadataTable(entries, helpers) {
   return table;
 }
 
-// Preserve exact values for the public Map and return the verifier's
-// compact ABI for automatic calls. Only out-of-width or oversized inputs
-// use the native token-table operation, which accepts arbitrary BigInt keys.
-export function autoPackedIvars(addresses, values, packed=true, helpers=false) {
-  const n=addresses.length, bytes=4*(1+6*n);
-  function tokenTable() {
-    const entries=[];
-    for(let i=0;i<n;++i) {
-      const addr=addresses[i], value=values[i];
-      entries.push([addr,typeof value==='number' && !helpers
-        ? Number.isSafeInteger(value) ? BigInt(value) : null : value]);
-    }
-    return autoMetadataTable(entries,helpers);
+// REG-AUTO-IVAR-COLUMNS (tests/wasm-auto-verify.test.mjs). Capture mutable
+// sources directly into the two interleaved verifier columns. A Number
+// stays a double until the native snapshot validates it.
+const maxRows=Math.floor((8388608-4)/24);
+export function autoIvarColumns(estimate, packed, helpers=false) {
+  let input=new BigUint64Array(2*Math.min(estimate,maxRows));
+  let numbers=new Float64Array(input.buffer);
+  let tags=new Uint32Array(input.length/2);
+  let n=0, tokens=null;
+  // Public Maps preserve out-of-width and signed values exactly.
+  const originals=new Map();
+  function valueAt(i) {
+    if ((tags[i]&7)===2) return numbers[2*i+1];
+    if (helpers) return Number(input[2*i+1]);
+    return originals.get(i) ?? input[2*i+1];
   }
-  if (bytes>8*1024*1024) return tokenTable();
-  const input=new BigUint64Array(2*n), numbers=new Float64Array(input.buffer);
-  const tags=new Uint32Array(n);
-  for (let i=0;i<n;++i) {
-    const addr=addresses[i], value=values[i];
-    if (addr==null || value==null) continue;
-    if (addr<0n || addr>0xffffffffffffffffn) return tokenTable();
-    input[2*i]=addr;
+  function token(value) {
+    return typeof value==='number' ? Number.isSafeInteger(value) ? BigInt(value) : null : value;
+  }
+  function add(addr,value) {
+    if (addr==null || value==null) return;
+    const numeric=typeof addr==='number';
+    if (tokens || n===maxRows || (numeric ? addr<0 : BigInt.asUintN(64,addr)!==addr)) {
+      // Keep arbitrary BigInt identities distinct in the native token table.
+      if (!tokens) {
+        tokens=[];
+        for (let i=0;i<n;++i) {
+          const key=tags[i]&8 ? token(numbers[2*i]) : input[2*i];
+          const v=valueAt(i);
+          tokens.push([key,helpers?v:token(v)]);
+        }
+      }
+      tokens.push([token(addr),helpers?value:token(value)]);
+      return;
+    }
+    if (n===tags.length) {
+      const size=Math.min(maxRows,Math.max(64,2*n));
+      const pairs=new BigUint64Array(2*size), next=new Uint32Array(size);
+      pairs.set(input);
+      next.set(tags);
+      input=pairs;
+      numbers=new Float64Array(input.buffer);
+      tags=next;
+    }
+    let tag=0;
+    if (numeric) { tag=8; numbers[2*n]=addr; }
+    else input[2*n]=addr;
     if (helpers) {
-      tags[i]=3;
-      input[2*i+1]=BigInt(value);
+      tags[n]=tag|3;
+      input[2*n+1]=BigInt(value);
     } else if (typeof value==='number') {
-      tags[i]=2;
-      numbers[2*i+1]=value;
+      tags[n]=tag|2;
+      numbers[2*n+1]=value;
     } else {
-      tags[i]=1;
-      input[2*i+1]=value;
+      tags[n]=tag|1;
+      input[2*n+1]=value;
+      if (BigInt.asUintN(64,value)!==value) originals.set(n,value);
     }
+    ++n;
   }
-  const result=requireAutoBatch('auto_accessor','hex_auto_accessor',bytes,(scan,buffer,ptr)=>{
-    const data=new BigUint64Array(buffer,ptr,2*n);
-    data.set(input);
-    new Uint32Array(buffer,ptr+16*n,n).set(tags);
-    if (scan(ptr,bytes,SNAPSHOT,n,+!packed)) return null;
-    const size=new Uint32Array(buffer,ptr+bytes-4,1)[0];
-    return size<=n ? {size,packed:data.slice(0,2*size)} : null;
-  });
-  if(packed) return result;
-  const table=new Map();
-  for(let i=0;i<result.size;++i) {
-    const index=Number(result.packed[2*i+1]);
-    table.set(result.packed[2*i],helpers?values[index]:BigInt(values[index]));
+  function finish() {
+    if (tokens) return autoMetadataTable(tokens,helpers);
+    const bytes=4*(1+6*n);
+    const result=requireAutoBatch('auto_accessor','hex_auto_accessor',bytes,(scan,buffer,ptr)=>{
+      const data=new BigUint64Array(buffer,ptr,2*n);
+      data.set(input.subarray(0,2*n));
+      new Uint32Array(buffer,ptr+16*n,n).set(tags.subarray(0,n));
+      if (scan(ptr,bytes,SNAPSHOT,n,+!packed)) return null;
+      const size=new Uint32Array(buffer,ptr+bytes-4,1)[0];
+      return size<=n ? {size,packed:data.slice(0,2*size)} : null;
+    });
+    if (packed) return result;
+    const table=new Map();
+    for(let i=0;i<result.size;++i) {
+      const value=valueAt(Number(result.packed[2*i+1]));
+      table.set(result.packed[2*i],helpers?value:BigInt(value));
+    }
+    return table;
   }
-  return table;
+  return {add,finish};
+}
+
+export function autoPackedIvars(addresses, values, packed=true, helpers=false) {
+  const columns=autoIvarColumns(addresses.length,packed,helpers);
+  for(let i=0;i<addresses.length;++i) columns.add(addresses[i],values[i]);
+  return columns.finish();
 }
 
 export function autoTailTarget(pc, index, word) {

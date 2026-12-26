@@ -30,7 +30,7 @@ import {
 } from '../analysis/wasm-suite.js';
 
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
-import { autoPackedIvars, autoTailTarget, autoRelocateThunk, autoAccessorSummary } from '../analysis/auto-accessors-wasm.js';
+import { autoIvarColumns, autoTailTarget, autoRelocateThunk, autoAccessorSummary } from '../analysis/auto-accessors-wasm.js';
 import { resolveHelperNames } from '../analysis/auto-evidence-wasm.js';
 
 export {
@@ -120,12 +120,12 @@ export function resolveWasmHelperId(symbolName) {
  */
 export function buildHelperTable(symbols, extraHelpers = null, autoWasm = false) {
   const table = new Map();
-  const addresses = [], ids = [];
+  const columns = autoWasm ? autoIvarColumns(0, false, true) : null;
 
   const addEntry = (rawVa, rawId) => {
     const va = toBigIntOrNull(rawVa);
     const id = Number(rawId) >>> 0;
-    if (autoWasm) { addresses.push(va); ids.push(id); }
+    if (columns) columns.add(va,id);
     else if (va != null && id > 0) {
       table.set(va, id);
     }
@@ -196,7 +196,7 @@ export function buildHelperTable(symbols, extraHelpers = null, autoWasm = false)
     }
   }
 
-  return autoWasm ? autoPackedIvars(addresses,ids,false,true) : table;
+  return columns ? columns.finish() : table;
 }
 
 /**
@@ -209,16 +209,16 @@ export function buildIvarOffsetTable(ctx = {}) {
 
 function ivarTable(ctx, packed) {
   const table = new Map();
-  const addresses = [], values = [];
-  const autoWasm = !!ctx?.autoWasm;
+  const indexed = ctx?.fields?.byOffsetVar;
+  const columns = ctx?.autoWasm ? autoIvarColumns(indexed instanceof Map ? 2*indexed.size : 0, packed) : null;
 
   const addEntry = (rawVa, rawOffset) => {
-    const va = toBigIntOrNull(rawVa);
-    if (autoWasm) {
-      addresses.push(va);
-      values.push(typeof rawOffset==='number' ? rawOffset : toBigIntOrNull(rawOffset));
+    if (columns) {
+      columns.add(typeof rawVa==='number' ? rawVa : toBigIntOrNull(rawVa),
+        typeof rawOffset==='number' ? rawOffset : toBigIntOrNull(rawOffset));
       return;
     }
+    const va = toBigIntOrNull(rawVa);
     const offset = toBigIntOrNull(rawOffset);
     if (va != null && offset != null) table.set(va, offset);
   };
@@ -227,7 +227,7 @@ function ivarTable(ctx, packed) {
   /** @type {any} */ const c = ctx;
 
   // 1. FieldIndex.byOffsetVar (Map<addrKey, { className, field }>)
-  const byOffsetVar = c.fields?.byOffsetVar;
+  const byOffsetVar = indexed;
   if (byOffsetVar instanceof Map) {
     for (const [key, rec] of byOffsetVar.entries()) {
       const iv = rec?.field ?? rec;
@@ -273,8 +273,7 @@ function ivarTable(ctx, packed) {
     for (const [k, v] of Object.entries(explicit)) addEntry(k, v);
   }
 
-  if (!autoWasm) return table;
-  return autoPackedIvars(addresses, values, packed);
+  return columns ? columns.finish() : table;
 }
 
 /**

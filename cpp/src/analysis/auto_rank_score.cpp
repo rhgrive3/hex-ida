@@ -679,6 +679,48 @@ void find_accessors(MemberFacts& v,const MethodFacts* methods,U n,Strings text) 
     if(kind==2 && !v.setter) v.setter=i+1;
   }
 }
+
+// REG-AUTO-SPARSE-METHODS (tests/wasm-auto-rank.test.mjs). Only surviving
+// owners need selector rows. An explicit getter at index 120 still wins
+// over an inferred getter at index zero. The 120 limit applies solely
+// to class evidence, never to accessor resolution.
+U selector_count(const MethodFacts* methods,U count,U mask) {
+  U hits=0;
+  for(U i=0;i<count && i<120;++i) if(methods[i].hit&mask) ++hits;
+  return hits;
+}
+int32_t field_accessors(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U mask) {
+  const U fixed=8*nc+16*ni+nm*sizeof(MethodFacts)+4*(nt+1);
+  if(fixed>bytes || !nc || !ni) return -1;
+  auto* counts=reinterpret_cast<U*>(block);
+  auto* rows=counts+2*nc;
+  const auto* methods=reinterpret_cast<const MethodFacts*>(rows+4*ni);
+  const auto* offsets=reinterpret_cast<const U*>(methods+nm);
+  if(offsets[0] || offsets[1] || offsets[nt]!=(bytes-fixed)/2) return -1;
+  for(U i=0;i<nt;++i) if(offsets[i]>offsets[i+1]) return -1;
+  const Strings names{offsets,reinterpret_cast<char16_t*>(block+fixed),nt};
+  for(U i=0;i<nm;++i) if(methods[i].name>=nt || methods[i].defined>1) return -1;
+  U member=0,method=0;
+  for(U ci=0;ci<nc;++ci) {
+    const U n=counts[2*ci],m=counts[2*ci+1];
+    if(!n || n>ni-member || m>nm-method) return -1;
+    const U hits=selector_count(methods+method,m,mask);
+    for(U j=0;j<n;++j) {
+      const auto* in=rows+4*member;
+      if(in[0]>=nt || in[1]>=nt || in[2]>=nt || in[3]>=nt) return -1;
+      MemberFacts v{};
+      v.name=in[0]; v.prop=in[1]; v.get=in[2]; v.set=in[3];
+      find_accessors(v,methods+method,m,names);
+      // Each four-word link is consumed before this three-word write.
+      rows[3*member]=hits;
+      rows[3*member+1]=v.getter;
+      rows[3*member+2]=v.setter;
+      ++member;
+    }
+    method+=m;
+  }
+  return member==ni && method==nm?static_cast<int32_t>(member):-1;
+}
 } // namespace
 
 extern "C" HEX_WASM_EXPORT("hex_auto_rank_types")
@@ -693,10 +735,18 @@ int32_t hex_auto_rank_types(uint8_t* block,U bytes) {
 // Adapted members still obey the same typed name gates as ObjC and Swift.
 extern "C" HEX_WASM_EXPORT("hex_auto_rank_fields")
 int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U want,U categories) {
-  if(!valid(block,bytes) || nc>65536 || ni>140000 || nm>500000 || nt>500000 || !nt || (bytes&1)) return -1;
+  if(!valid(block,bytes) || nc>65536 || ni>140000 || nm>500000 || nt>500000 || (bytes&1)) return -1;
+  const bool sparse=goal&0x80000000u;
+  if(sparse) {
+    goal&=0x7fffffffu;
+    const U column=goal>>24;
+    if(!column || column>31) return -1;
+    if(nt) return field_accessors(block,bytes,nc,ni,nm,nt,1u<<(column-1));
+    if(nm || (goal&0xc00000)!=0xc00000 || bytes!=nc*sizeof(ClassFacts)+ni*sizeof(MemberLink)) return -1;
+  } else if(!nt) return -1;
   const bool pooled=goal&0x00400000;
   U fixed=nc*sizeof(ClassFacts)+ni*(pooled?sizeof(MemberLink):sizeof(MemberFacts))
-    +nm*sizeof(MethodFacts)+(nt+1)*4;
+    +nm*sizeof(MethodFacts)+(sparse?0:(nt+1)*4);
   if(fixed>bytes) return -1;
   auto* classes=reinterpret_cast<ClassFacts*>(block);
   auto* fields=reinterpret_cast<MemberFacts*>(classes+nc);
@@ -707,7 +757,7 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
   // first dictionary entries, followed by method-only spellings.
   const MemberMask* masks=nullptr;
   U members=0;
-  if(pooled) {
+  if(pooled && !sparse) {
     if(!(goal&0x00800000)) return -1;
     // Both offsets of the empty name are zero. Reuse the first slot
     // for the mask count so even two distinct names per member fit.
@@ -740,14 +790,23 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
     if(cls.members>ni-base || cls.methods>nm-method) return -1;
     const bool cxx=cls.source&IsCxx;
     if(compact && cxx && (cls.source&64)) cls.has_name=0;
-    cls.siblings=cls.selectors=0;
+    const U first=accepted;
+    cls.siblings=0;
     cls.conflict=conflicts(goal,cls.vendor);
     cls.category_hit=!cxx && (cls.category&categories);
-    for(U j=0;j<cls.methods && j<120;++j) if(methods[method+j].hit&mask) ++cls.selectors;
+    cls.selectors=selector_count(methods+method,cls.methods,mask);
     for(U j=0;j<cls.members;++j) {
       MemberFacts local{};
       auto& v=pooled?local:fields[base+j];
-      if(pooled) {
+      if(sparse) {
+        // The first word combines source and type. Two native vocabulary
+        // triples follow. No text or selector strings are needed yet.
+        const auto& in=links[base+j];
+        local.source=in.source&255;
+        local.type=in.source>>8;
+        local.hit=project(in.type,in.name,in.prop);
+        local.prop_hit=project(in.get,in.set,in.reserved);
+      } else if(pooled) {
         const auto& in=links[base+j];
         if(in.name>members || in.prop>members || in.get>=nt || in.set>=nt) return -1;
         const auto hit=[&](U id) -> U {
@@ -776,7 +835,7 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
       if(v.prop_hit) v.output|=HasProperty;
       const U strength=v.hit?v.hit:v.prop_hit;
       v.strength=strength?((strength&0x10000)?3:strength>=6000?2:1):0;
-      find_accessors(v,methods+method,cls.methods,names);
+      if(!sparse) find_accessors(v,methods+method,cls.methods,names);
       if(pooled) {
         links[accepted++]={ci,j,v.output,v.fit,v.strength,v.getter,v.setter};
       } else if(compact) {
@@ -784,6 +843,12 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
         v.type=j;
         fields[accepted++]=v;
       }
+    }
+    if(sparse && first<accepted) {
+      // Group length and class context travel only on the leading link.
+      links[first].set=accepted-first;
+      links[first].reserved=cls.siblings;
+      links[first].name|=(cls.has_name<<6)|(cls.conflict<<7)|(cls.category_hit<<8);
     }
     base+=cls.members;
     method+=cls.methods;

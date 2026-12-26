@@ -14,11 +14,11 @@ const missing = ['need-name-evidence', 'need-verification', 'need-independent-ev
 const codes = new Map([...Object.keys(EVIDENCE), ...Object.keys(ADAPTER_EVIDENCE)].sort().map((key,i) => [key,i]));
 const H = 52, W = 22;
 const meta = new WeakMap();
-function send(data, cmd, n = 0, m = 0, read = null) {
-  const size = data.byteLength;
+function send(data, cmd, n = 0, m = 0, read = null, words = data.length) {
+  const size = words * 8;
   return requireAutoBatch('auto_fusion', 'hex_auto_fusion', size, (run, buffer, ptr) => {
-    const view = new Float64Array(buffer, ptr, data.length);
-    view.set(data);
+    const view = new Float64Array(buffer, ptr, words);
+    view.set(data, words - data.length);
     if (run(ptr, size, cmd, n, m) !== 0) return null;
     if (read) return read(view);
     data.set(view);
@@ -28,8 +28,10 @@ function send(data, cmd, n = 0, m = 0, read = null) {
 function num(x) { return typeof x === 'number' ? x : NaN; }
 function intern(table, key) {
   if (typeof key !== 'string' || !key) return 0;
-  if (!table.has(key)) table.set(key, table.size+1);
-  return table.get(key);
+  const token=table.get(key);
+  if (token) return token;
+  table.set(key,table.size+1);
+  return table.size;
 }
 function fusionInput(items, opts) {
   const { rows, curve } = automaticEvidenceInputs(items, opts);
@@ -38,52 +40,55 @@ function fusionInput(items, opts) {
   if (n > 1024 || points.length > 8192) autoWasmRequired('auto_fusion','record_size');
   return { rows, points, length:H + W*n + 2*points.length };
 }
-function writeFusion(d, { rows, points }, opts) {
-  const n = rows.length;
-  const sources = new Map(), correlated = new Map(), unknown = new Map();
-  d.set([num(opts.candidates), num(opts.absent), num(opts.prior)]);
-  for (let i=0;i<n;++i) {
-    const r=rows[i], at=H+W*i;
-    d[at]=codes.get(r.code) ?? codes.size+intern(unknown,r.code);
-    d[at+1]=families.indexOf(r.family);
-    d[at+2]=groups.indexOf(r.group);
-    d[at+3]=Number(r.id);
-    d[at+4]=Number(r.kind==='verified');
-    d[at+5]=intern(sources,r.detail?.sourceKey);
-    d[at+6]=intern(correlated,r.correlated);
-    d[at+7]=r.lr;
-    d[at+8]=num(r.strength);
-    d[at+9]=r.cap;
-    d[at+10]=Number(!!r.explicitLr);
-    d[at+11]=Number(r.staticFactory);
-    d[at+12]=num(r.tableLr);
-    d[at+13]=num(r.tableCap);
-    d[at+14]=num(r.requestedCap);
-    d[at+21]=Number(!!r.detail);
+// Only transfer observations. The engine expands authenticated flags,
+// pools identities per candidate and computes all score and reason columns.
+// Capture caller-owned getters before borrowing shared scratch.
+function scorePacket(packet, words, opts) {
+  const sources = new Map(), correlated = new Map();
+  const size = packet.reduce((total,{input}) => total+5+12*input.rows.length+2*input.points.length,0);
+  const d = new Float64Array(size);
+  let at = 0;
+  for (const {input:{rows,points}} of packet) {
+    let unknown;
+    d[at++]=rows.length;
+    d[at++]=points.length;
+    d[at++]=num(opts.candidates);
+    d[at++]=num(opts.absent);
+    d[at++]=num(opts.prior);
+    for (const r of rows) {
+      d[at++]=codes.get(r.code) ?? codes.size+intern(unknown ??= new Map(),r.code);
+      d[at++]=families.indexOf(r.family);
+      d[at++]=groups.indexOf(r.group);
+      d[at++]=+r.id | +(r.kind==='verified')<<1 | +!!r.explicitLr<<2 |
+        +r.staticFactory<<3 | +!!r.detail<<4;
+      d[at++]=intern(sources,r.detail?.sourceKey);
+      d[at++]=intern(correlated,r.correlated);
+      d[at++]=r.lr;
+      d[at++]=num(r.strength);
+      d[at++]=r.cap;
+      d[at++]=num(r.tableLr);
+      d[at++]=num(r.tableCap);
+      d[at++]=num(r.requestedCap);
+    }
+    for (const pt of points) {
+      d[at++]=num(pt.score);
+      d[at++]=num(pt.observed);
+    }
   }
-  for (const [i, pt] of points.entries()) d.set([num(pt.score), num(pt.observed)], H+W*n+2*i);
-  d[50] = n;
-  d[51] = points.length;
+  return send(d,21,packet.length,size,view => packet.map(({input,offset}) =>
+    readFusion(view.subarray(offset,offset+input.length),input)),words);
 }
 function fuse(items, opts = {}) {
   const input = fusionInput(items, opts);
-  const d = new Float64Array(input.length);
-  writeFusion(d, input, opts);
-  return send(d, 0, input.rows.length, input.points.length, view => readFusion(view, input));
+  return scorePacket([{input,offset:0}],input.length,opts)[0];
 }
 
-// Keep authentication and interning local to each candidate. Snapshot
-// caller-owned evidence outside scratch, and publish only copied outputs.
 function fuseBatch(candidates, opts = {}) {
   let packet = [], words = 0;
   function flush() {
     if (!packet.length) return;
-    const data = new Float64Array(words);
-    for (const {input, offset} of packet) writeFusion(data.subarray(offset, offset + input.length), input, opts);
-    // Read only the private authenticated records while scratch is live.
-    // Candidate setters may reenter the engine, so publish after reset.
-    const results = send(data, 16, packet.length, 0, view => packet.map(({input,offset}) =>
-      readFusion(view.subarray(offset, offset+input.length),input)));
+    const results = scorePacket(packet,words,opts);
+    // Candidate setters may reenter the engine. Publish only after reset.
     for (let i=0;i<packet.length;++i) packet[i].candidate.fusion=results[i];
     packet = [];
     words = 0;
