@@ -1043,6 +1043,26 @@ if (!pw) {
         }
       });
 
+      await check(`${name}: REG-WORDING-LEARN-LINES: sentence-long register lines wrap instead of scrolling sideways`, async () => {
+        const got = await page.evaluate(async () => {
+          const { CHAPTERS, codeLines } = await import('/js/learn.js');
+          const lines = CHAPTERS.flatMap((c) => c.body || c.blocks || []).map((b) => b.lines).filter(Boolean).map((l) => [].concat(l));
+          const long = lines.find((l) => l.some((s) => s.startsWith('x9 ')));
+          const pre = document.body.appendChild(document.createElement('pre'));
+          pre.style.cssText = 'position:fixed;left:0;top:0;width:300px;overflow:auto';
+          codeLines(pre, long);
+          const over = pre.scrollWidth - pre.clientWidth;
+          const text = pre.textContent.trimEnd() === long.join('\n').trimEnd();
+          codeLines(pre, ['x0 1', 'x1 2']);
+          const short = pre.children.length;
+          pre.remove();
+          return { over, text, short };
+        });
+        assert.ok(got.over <= 1, `overflow ${got.over}`);
+        assert.ok(got.text, 'the copied text is unchanged');
+        assert.equal(got.short, 0);
+      });
+
       await check(`${name}: no horizontal page scroll and no page errors`, async () => {
         for (const route of ['/investigate', '/explorer/strings', '/results', '/settings', '/help', '/learn', '/advanced', '/diff', `/function/${fn}/calls`]) {
           await go(route);

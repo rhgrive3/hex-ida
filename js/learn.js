@@ -659,6 +659,22 @@ function isPlainObject(value) {
   return proto === Object.prototype || proto === null;
 }
 
+/** REG-WORDING-LEARN-LINES: a code block whose lines are sentences (the register
+ * table) would scroll sideways for several screens. Such a block wraps each line
+ * under its own explanation; short listings keep their columns. */
+export function codeLines(pre, lines) {
+  const list = Array.isArray(lines) ? lines : String(lines || '').split('\n');
+  const width = (line) => [...line].reduce((n, ch) => n + (ch.codePointAt(0) > 0x2e7f ? 2 : 1), 0);
+  if (!list.some((line) => width(line) > 100)) { pre.textContent = list.join('\n'); return pre; }
+  pre.classList.add('nt-wrapped-lines');
+  pre.replaceChildren(...list.flatMap((line) => String(line).split('\n')).map((line) => {
+    const row = document.createElement('span');
+    row.textContent = line + '\n';
+    return row;
+  }));
+  return pre;
+}
+
 export function loadProgress() {
   try {
     const raw = localStorage.getItem(KEY);

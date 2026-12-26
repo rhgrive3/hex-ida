@@ -685,7 +685,7 @@ const FRAME = `<!doctype html><meta charset="utf-8">
     workerPort.onmessage = (e) => {
       const data = e.data;
       if (!isControlMessage(data)) { failWorker('不正なsandbox Workerメッセージです。'); return; }
-      if (data.t === 'outputLimit') { failWorker('出力サイズが安全上限を超えたため、安全に停止しました。出力内容を減らして再実行してください。'); return; }
+      if (data.t === 'outputLimit') { failWorker('出力が安全上限を超えたため停止しました。'); return; }
       port.postMessage(data);
     };
     workerPort.start();
@@ -699,7 +699,7 @@ const FRAME = `<!doctype html><meta charset="utf-8">
         return;
       }
       if (publicOutputLimit(data)) {
-        failWorker('出力サイズが安全上限を超えたため、安全に停止しました。出力内容を減らして再実行してください。');
+        failWorker('出力が安全上限を超えたため停止しました。');
       }
     };
     worker.onerror = (e) => {

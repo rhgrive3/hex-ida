@@ -2,7 +2,7 @@ import {
   h, uiButton, screen, card, listRow, sectionTitle, emptyState, bindIndexSearch,
 } from './primitives.js';
 import { pick, lang } from '../i18n.js';
-import { CHAPTERS, loadProgress, saveProgress, chapterById } from '../learn.js';
+import { CHAPTERS, codeLines, loadProgress, saveProgress, chapterById } from '../learn.js';
 import { GLOSSARY, searchGlossary } from '../glossary.js';
 import { toast } from '../ui.js';
 
@@ -272,7 +272,7 @@ function chapterBlock(app, router, block) {
     case 'h': return h('h3', 'ui-learn-heading', block.text);
     case 'code': {
       const pre = h('pre', 'ui-learn-code');
-      pre.append(h('code', null, Array.isArray(block.lines) ? block.lines.join('\n') : String(block.lines || '')));
+      pre.append(codeLines(h('code'), block.lines));
       return pre;
     }
     case 'note': return h('aside', 'ui-learn-note', block.text);

@@ -551,6 +551,18 @@ html.ai-docked .nt-ins-facts { display: none; }
 .empty .btn-primary, .empty .btn-primary:hover { background: var(--nt-select); color: var(--nt-select-text); }
 .empty .btn-secondary, .empty .btn-secondary:hover { background: var(--nt-fill-2); color: var(--nt-label); }
 .empty .empty-actions svg { display: none; }
+/* REG-WORDING-WELCOME: the privacy sentence is two sentences long now. When the
+   screen is shorter than the text, start at the title and scroll;
+   a phone on its side puts the mark beside the text so both buttons stay in view. */
+.empty { align-items: safe center; overflow: hidden auto; }
+@media (max-height: 499.98px) {
+  .empty { padding-block: 12px; }
+  .empty .empty-inner { flex-direction: row; gap: 28px; max-width: 600px; }
+  .empty .empty-mark { flex: none; width: 88px; height: 88px; }
+  .empty .empty-lead { flex: 1; }
+  .empty .empty-actions { flex-flow: row; margin-block: 12px 10px; }
+  .empty .empty-actions > button { flex: 1; }
+}
 .empty :is(.empty-text, .empty-drop) { font-size: 12px; line-height: 1.6; color: var(--nt-label-2); }
 .empty .empty-links { justify-content: center; gap: 20px; margin-top: 12px; } .empty .linkbtn { min-height: 28px; font-size: 13px; font-weight: 400; color: var(--nt-tint); }
 
@@ -1055,3 +1067,8 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .nt-reader { grid-template-columns: 236px minmax(0, 1fr); } .app .nt-text-pane { padding: 22px 24px 32px; }
   .app .ui-screen[data-screen="help"] > .ui-screen-body { display: block; padding-bottom: 28px; } :root .app .ui-screen[data-screen="help"] .ui-screen-body > .ui-shortcuts-card.ui-card { padding: 22px 0 0; margin: 0 28px !important; border: 0; background: transparent; }
 }
+
+/* REG-WORDING-LEARN-LINES: a line that is a sentence wraps, its second line starting under the explanation */
+.nt-wrapped-lines > span { display: block; padding-left: 12ch; text-indent: -12ch; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 743.98px) { .nt-wrapped-lines > span { padding-left: 3ch; text-indent: -3ch; } }
+.nt-wrapped-lines > span + span { margin-top: 4px; }

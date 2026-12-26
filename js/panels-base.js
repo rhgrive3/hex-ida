@@ -25,7 +25,7 @@ import { t, isJa, pick } from './i18n.js';
 import { explain, operandNotes, categoryLabel, isBranch, isCall } from './arm64.js';
 import { supportsBeginnerInstructionNotes } from './viewer/architecture-presentation.js';
 import { GLOSSARY, searchGlossary } from './glossary.js';
-import { CHAPTERS, loadProgress, saveProgress } from './learn.js';
+import { CHAPTERS, codeLines, loadProgress, saveProgress } from './learn.js';
 import { analyzeFunctionCached, describeFunction, supportsArm64SemanticAnalysis } from './analyze.js';
 import { canVerifyPinpointWithWasm, makePinpointAnalyzer, makePinpointAccessScanner } from './ui/pinpoint-runtime.js';
 import { cxxMemberIndexForApp, recoverCxxMembersForQuery } from './analysis/query/app-adapter.js';
@@ -6085,7 +6085,7 @@ export function showChapter(app, index) {
     switch (b.t) {
       case 'p': doc.append(para(b.text)); break;
       case 'h': doc.append(heading(b.text)); break;
-      case 'code': doc.append(codeBlock(b.lines)); break;
+      case 'code': doc.append(codeLines(codeBlock(''), b.lines)); break;
       case 'note': doc.append(noteBox(b.text)); break;
       case 'list': doc.append(bullets(b.items)); break;
       case 'term': {
