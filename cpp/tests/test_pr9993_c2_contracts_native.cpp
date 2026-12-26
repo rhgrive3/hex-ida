@@ -339,6 +339,10 @@ static void arm64_switch_contracts() {
        count == 3 && !plan.default_va && !(plan.flags & HEX_SWITCH_FLAG_HAS_DEFAULT),
        "B1-006 branch past RET to NOP and another comparison");
   test(detect({0x7100041f,eq,0x7100081f,eq,0x71000c1f,0x54000041,
+               ret,0x2a0003e0,0x7100101f,eq,ret,ret}) &&
+       count == 3 && !plan.default_va && !(plan.flags & HEX_SWITCH_FLAG_HAS_DEFAULT),
+       "B1-006 MOV W0,W0 before another comparison is still dispatch");
+  test(detect({0x7100041f,eq,0x7100081f,eq,0x71000c1f,0x54000041,
                ret,0x52800000,ret}) && count == 3 && plan.default_va == 0x101c,
        "B1-006 terminal B.NE to a default that returns zero");
   // B1-006: exhaust sf, imm12 and shift. CMN's Z holds precisely

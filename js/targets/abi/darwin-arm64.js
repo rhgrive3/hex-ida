@@ -139,6 +139,26 @@ function complexLayoutMatches(type,layout,longDoubleBits) {
       !memberTreeExplicitNonFp(m) && (normalized===null || spellings.includes(normalized));
   });
 }
+
+// PR #10198: int_least8_t sign-extends while InternalId zero-extends.
+// Match infer_signed_from_type_desc on complete specifiers and aliases
+// (arm64-abi-wasm-js-conformance.test.mjs).
+function signedIntegerType(type) {
+  const tokens = type.split(/\s+/).filter(token => token &&
+    !/^(?:const|volatile|restrict|__restrict|__restrict__)$/.test(token));
+  if (tokens.length === 1) {
+    const [name] = tokens;
+    if (/^int(?:_(?:least|fast))?(?:8|16|32|64)_t$/.test(name)
+        || /^(?:__int128_t|int128_t|intptr_t|intmax_t|ssize_t|ptrdiff_t)$/.test(name)) return true;
+  }
+  const explicit = tokens.length === 2 && tokens.includes('signed');
+  if (tokens.length === 1 || explicit) {
+    const base = explicit && tokens[0] === 'signed' ? tokens[1] : tokens[0];
+    if ((explicit && base === 'char') || /^__int(?:8|16|32|64|128)$/.test(base)) return true;
+  }
+  return tokens.length > 0 && tokens.every(token => /^(?:signed|short|int|long)$/.test(token));
+}
+
 function parameterClass(param) {
   const type = String(param?.type || param?.name || '').toLowerCase();
   const cls = String(param?.abiClass || param?.class || param?.kind || '').toLowerCase();
@@ -295,7 +315,7 @@ function parameterClass(param) {
       alignmentBytes = Math.max(alignmentBytes, aggregateAlignment.alignment);
     }
   }
-  const signed = param?.signed === true || /(^|\s)(?:signed|int(?:\d+(?:_t)?)?)\b/.test(type);
+  const signed = Object.hasOwn(param ?? {}, 'signed') ? param.signed === true : signedIntegerType(type);
   return {
     pointer, hfa, hva, homogeneous, homogeneousLayoutProven, aggregateMetadataInvalid,
     aggregate, aggregateLayoutProven, aggregateAlignmentProven:!aggregate || aggregateAlignment.proven, aggregateLayout:layoutEvidence,
@@ -824,8 +844,11 @@ export function classifyDarwinSwiftArm64Arguments(insn, opts = {}) {
   const seenSwiftRoles = new Set();
   let duplicateSwiftRole = false;
   let hasSwiftSelf = false;
-  let hasSwiftError = proto?.swiftThrows === true || proto?.throws === true;
-  let hasSwiftAsync = proto?.swiftAsync === true || proto?.async === true;
+  // PR #10198: swiftThrows:false with swift_throws:true still needs x21.
+  // Any affirmative alias selects its dedicated input, including x22 for
+  // swift_async (arm64-abi-wasm-js-conformance.test.mjs).
+  let hasSwiftError = proto?.swiftThrows === true || proto?.throws === true || proto?.swift_throws === true;
+  let hasSwiftAsync = proto?.swiftAsync === true || proto?.async === true || proto?.swift_async === true;
   const origFixedCount = Number.isInteger(proto?.fixedParameterCount) ? proto.fixedParameterCount : null;
   let extractedBeforeFixed = 0;
 

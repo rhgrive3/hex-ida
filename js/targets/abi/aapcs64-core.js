@@ -709,6 +709,14 @@ function invalidStructuredReturnKind(proto) {
   return {reg:null,partial:true,exact:false,certainty:'unknown',reason:'abi-prototype-metadata-invalid'};
 }
 
+// PR #10198: struct vector { uint64_t a, b; } returns in x0/x1. Only
+// scalars can select v0 by spelling after the homogeneous layout checks.
+// Regression: arm64-abi-wasm-js-conformance.test.mjs.
+function scalarFpReturn(type, cls, isPointer, aggregate) {
+  return !isPointer && !aggregate && (cls.includes('fp') || cls.includes('float')
+    || cls.includes('vector') || arm64VectorSpelling(type) || arm64FpSpelling(type));
+}
+
 export function classifyAAPCS64CallReturn(insn, opts = {}) {
   const convention = opts?.callingConvention || insn?.callingConvention
     || (opts?.abiMetadata?.aarch64VariantPcs || insn?.abiMetadata?.aarch64VariantPcs ? 'aarch64-variant-pcs' : null);
@@ -795,7 +803,7 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
       elementBits:homogeneous.elementBits, homogeneousLayoutProven:true,
     };
   }
-  if (!isPointer && !isComplex && (cls.includes('fp') || cls.includes('float') || cls.includes('vector') || arm64VectorSpelling(type) || arm64FpSpelling(type))) {
+  if (scalarFpReturn(type, cls, isPointer, aggregate)) {
     const fpBits = (explicitReturnBits == null && /^(?:(?:const|volatile|restrict)\s+)*(?:long\s+double|_float128|__float128)\b/.test(type)) ? 128 : returnBits;
     return { reg:'v0', bits:fpBits };
   }
@@ -894,7 +902,7 @@ export function classifyAAPCS64FunctionReturn(opts = {}, swiftAggregateEvidence 
       elementBits:homogeneous.elementBits, homogeneousLayoutProven:true,
     };
   }
-  if (!isPointer && !isComplex && (cls.includes('fp') || cls.includes('float') || cls.includes('vector') || arm64VectorSpelling(type) || arm64FpSpelling(type))) {
+  if (scalarFpReturn(type, cls, isPointer, aggregate)) {
     const fpBits = (explicitReturnBits == null && /^(?:(?:const|volatile|restrict)\s+)*(?:long\s+double|_float128|__float128)\b/.test(type)) ? 128 : returnBits;
     return { reg:'v0', bits:fpBits };
   }

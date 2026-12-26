@@ -30,8 +30,9 @@ __attribute__((noinline)) inline bool has_top_ternary(const char* p, uint32_t fr
   return false;
 }
 
-// End index of the message send opening at `[`, or -1. A `[` right after an
-// operand is a subscript.
+// End index of the message send opening at `[`, -1 for no match (including
+// a subscript), or kDepthLimit if the delimiters could not be verified.
+inline constexpr int32_t kDepthLimit = -2;
 __attribute__((noinline)) inline int32_t message_send_end(const char* p, uint32_t n, uint32_t open) {
   if (open >= n || p[open] != '[') return -1;
   uint32_t b = open;
@@ -62,7 +63,10 @@ __attribute__((noinline)) inline int32_t message_send_end(const char* p, uint32_
     }
     if (c == '"' || c == '\'') { quote = c; continue; }
     if (c == '[' || c == '(' || c == '{') {
-      if (depth == sizeof(closers)) return -1;
+      // PR #10198 (test_message_send_depth): [recv sel: x] with 256
+      // parentheses around x may have effects. Keep it out of both pure
+      // expressions and verified bare calls, even if the receiver overflows.
+      if (depth == sizeof(closers)) return kDepthLimit;
       closers[depth++] = c == '[' ? ']' : c == '(' ? ')' : '}';
     } else if (c == ']' || c == ')' || c == '}') {
       if (closers[--depth] != c) return -1;
@@ -95,14 +99,15 @@ __attribute__((noinline)) inline bool has_message_send(const char* p, uint32_t n
       continue;
     }
     if (c == '"' || c == '\'') quote = c;
-    else if (c == '[' && message_send_end(p, n, i) >= 0) return true;
+    else if (c == '[' && message_send_end(p, n, i) != -1) return true;
   }
   return false;
 }
 
 // True when the text is one whole message send.
 inline bool is_whole_message_send(const char* p, uint32_t n) {
-  return n > 0u && p[0] == '[' && message_send_end(p, n, 0u) == static_cast<int32_t>(n - 1u);
+  const int32_t end = message_send_end(p, n, 0u);
+  return end >= 0 && static_cast<uint32_t>(end) == n - 1u;
 }
 
 }  // namespace hex_ida_msg

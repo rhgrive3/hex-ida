@@ -2595,9 +2595,11 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
 
   // ARM64-ABI-R1-006: expose the byte width even for a scalar in one
   // register (e.g. 32-bit float -> 4, test_arm64_abi_classifier_native.cpp).
-  // Scalar FP / vector return in v0.
+  // PR #10198: struct vector { uint64_t a, b; } returns in x0/x1.
+  // Its tag cannot override the layout. HFAs/HVAs are handled above.
+  // Regression: test_arm64_abi_classifier_native.cpp.
   const bool vector_return = ret.is_vector == TriBool::TRUE_VAL || has_vector_spelling(type, cls);
-  if (!is_ptr && (vector_return ||
+  if (!is_ptr && !aggregate && (vector_return ||
                   str_contains_ci(cls, "fp") || str_contains_ci(cls, "float") ||
                   (has_fp_prefix(type) || has_fp128_prefix(type)))) {
     out.is_void = false;
