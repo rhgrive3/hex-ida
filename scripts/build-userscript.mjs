@@ -3,8 +3,7 @@ import { build, transform } from 'esbuild';
 import { privilegedIdentity, releaseIdentityFor, assertStandardGraph, assertPrivilegedGraph } from './auth-build-policy.mjs';
 import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import { gzipSync, gunzipSync } from 'node:zlib';
-import { lstatSync } from 'node:fs';
-import { access, readFile, mkdir, realpath } from 'node:fs/promises';
+import { access, lstat, readFile, mkdir, realpath } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveUserscriptReleaseVersion } from './userscript-release-version.mjs';
@@ -564,7 +563,12 @@ export async function buildUserscript() {
     // #10194 B-R8-009: a missing index.html must restore the deployed
     // commit alongside the old runtime (tests/ci/build-audit.test.mjs).
     await assertSafePublicationDirectory(dirname(deploymentIdentityStamp), { containmentRoot: root });
-    const prior = lstatSync(deploymentIdentityStamp, { throwIfNoEntry: false });
+    // #5082: use the existing asynchronous filesystem API, keeping the
+    // classic bundle's node:fs externalization isolated from real imports.
+    const prior = await lstat(deploymentIdentityStamp).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
     if (prior && !prior.isFile()) throw new Error('Unexpected deployment identity output');
     return replaceBuildOutputs([deploymentIdentityStamp], buildUserscriptOutputs);
   });
