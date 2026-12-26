@@ -255,6 +255,7 @@ function makeCompleteProvenanceQuery({ lines, addressCount = 2 } = {}) {
 // Import target modules after helpers (safe in Node without window)
 import { RENDER_PROVENANCE_VERSION } from '../js/decompiler/phase8/render-provenance.js';
 import { App } from '../js/app.js';
+import { Store } from '../js/state.js';
 import { EMPTY_INDEX } from '../js/symbols.js';
 import { EMPTY_NOTES } from '../js/names.js';
 import {
@@ -658,4 +659,138 @@ test('[Wave5-B P1/P2] showFunctionSummary does not misattribute malformed lastGo
     null,
     'malformed lastGoalContext address must not be misattributed as explicit banner to unrelated function',
   );
+});
+
+// REG-DEVICE-RAW-IDENTITY: imports are explicit, but decoder choices are
+// still bound to bytes. Use real App session methods with in-memory storage.
+function rawSession(hash = 'a'.repeat(64)) {
+  const app = Object.create(App.prototype);
+  app.store = new Store();
+  const raw = { id: 'raw', vmAddr: 0n, size: 8n };
+  app.store.set({ fileInfo: { name: 'raw.bin', format: 'Raw binary', raw, slices: [] },
+    architecture: 'unknown', displayMode: 'hex' });
+  app.backend = { gen: 1, contentHash: hash, probe: async () => {} };
+  app.viewer = { topAddress: () => 0n, setMode() {} };
+  app.updateChrome = app.updateModeUI = app.selectRegion = app.syncSymbolsStore = () => {};
+  app.deltaSession = { save: async () => true };
+  return app;
+}
+
+test('REG-DEVICE-RAW-IDENTITY: even a forced import cannot choose a decoder for other bytes', async () => {
+  const source = rawSession();
+  source.setRawArchitecture('arm64');
+  for (const hash of ['b'.repeat(64), null]) {
+    const app = rawSession(hash);
+    app.backend.ensureBinaryId = async () => (app.backend.binaryId = 'bin_sha256_' + 'b'.repeat(64));
+    const result = await app.importDeltaJson(source.exportDeltaJson().json, { allowMismatch: true });
+    assert.equal(result.ok, true);
+    assert.equal(result.hashMismatch, true);
+    assert.equal(app.store.get('architecture'), 'unknown');
+    assert.equal(app.store.get('displayMode'), 'hex');
+  }
+});
+
+test('REG-DEVICE-RAW-IDENTITY: wait for identity before replacing a manual choice and ignore stale files', async () => {
+  const source = rawSession();
+  source.setRawArchitecture('arm64');
+  for (const changeFile of [false, true]) {
+    const app = rawSession(null);
+    app.setRawArchitecture('x86_64');
+    app.backend.ensureBinaryId = async () => {
+      if (changeFile) app.backend.gen++;
+      return app.backend.binaryId = 'bin_sha256_' + 'a'.repeat(64);
+    };
+    const result = await app.importDeltaJson(source.exportDeltaJson().json);
+    assert.equal(result.ok, !changeFile);
+    assert.equal(app.store.get('architecture'), changeFile ? 'x86_64' : 'arm64');
+  }
+});
+
+test('REG-DEVICE-RAW-IDENTITY: missing identity cannot authorize a CPU change', async () => {
+  const source = rawSession();
+  source.setRawArchitecture('arm64');
+  const app = rawSession(null);
+  app.backend.ensureBinaryId = async () => { throw new Error('read failed'); };
+  const refused = await app.importDeltaJson(source.exportDeltaJson().json, { allowMismatch: true });
+  assert.equal(refused.ok, false);
+  assert.equal(app.store.get('architecture'), 'unknown');
+
+  // Older exports can lack a digest. Simulate one without relying on
+  // today's exporter producing a file with missing identity.
+  const legacy = JSON.parse(source.exportDeltaJson().json);
+  legacy.fingerprint.sha256 = null;
+  legacy.fingerprint.prefix = null;
+  const verified = rawSession();
+  await verified.importDeltaJson(JSON.stringify(legacy));
+  assert.equal(verified.store.get('architecture'), 'unknown');
+});
+
+test('REG-DEVICE-RAW-EXPORT: a pending digest binds the selected decoder to the exported bytes', async () => {
+  const app = rawSession(null);
+  let resolve;
+  const digest = new Promise(done => { resolve = done; });
+  app.backend.ensureBinaryId = () => digest;
+  app.setRawArchitecture('arm64');
+  const pending = app.exportDeltaJson();
+  const hash = 'a'.repeat(64);
+  app.backend.binaryId = 'bin_sha256_' + hash;
+  resolve(app.backend.binaryId);
+  const { json } = await pending;
+  const record = JSON.parse(json);
+  assert.equal(record.fingerprint.sha256, hash);
+  assert.equal(record.fingerprint.prefix, hash.slice(0, 16));
+  assert.equal(record.resume.rawArchitecture, 'arm64');
+  app.setRawArchitecture('x86_64');
+  assert.equal((await app.importDeltaJson(json)).ok, true);
+  assert.equal(app.store.get('architecture'), 'arm64');
+});
+
+test('REG-DEVICE-RAW-EXPORT: a switched file or failed digest cannot produce a raw export', async () => {
+  for (const reason of ['switch', 'read', 'invalid']) {
+    const app = rawSession(null);
+    app.setRawArchitecture('arm64');
+    app.backend.ensureBinaryId = async () => {
+      if (reason === 'read') throw new Error('read failed');
+      if (reason === 'invalid') return 'invalid';
+      app.backend.gen++;
+      app.store.set({ fileInfo: { ...app.store.get('fileInfo'), name: 'next.bin' } });
+      return 'bin_sha256_' + 'b'.repeat(64);
+    };
+    await assert.rejects(async () => app.exportDeltaJson(), reason === 'switch' ? /stale-file/ : /binary-id-unavailable/);
+  }
+});
+
+test('REG-DEVICE-RAW-IDENTITY: a Hex-only export clears the selected decoder for matching bytes', async () => {
+  const app = rawSession();
+  app.setRawArchitecture('unknown');
+  const exported = app.exportDeltaJson();
+  app.setRawArchitecture('x86_64');
+  assert.equal((await app.importDeltaJson(exported.json)).ok, true);
+  assert.equal(app.store.get('architecture'), 'unknown');
+  assert.equal(app.store.get('displayMode'), 'hex');
+  assert.equal(app.store.get('canDisassemble'), false);
+});
+
+test('REG-DEVICE-RAW-IDENTITY: a choice made while loading is saved after restore, including a cache miss', async () => {
+  for (const hit of [false, true]) {
+    const app = rawSession();
+    const source = rawSession();
+    source.setRawArchitecture('arm64');
+    app.deltaSession.load = async () => {
+      app.setRawArchitecture('x86_64');
+      assert.equal(app._deltaSaveTimer == null, true);
+      return hit ? source._captureDeltaRecord() : null;
+    };
+    let saved;
+    app.deltaSession.save = async (_key, record) => { saved = record; return true; };
+    await app.restoreDeltaSession();
+    assert.ok(app._deltaSaveTimer, 'queue a save once the previous session has loaded');
+    await app.flushDeltaSave();
+    assert.equal(saved.resume.rawArchitecture, 'x86_64');
+    const reopened = rawSession();
+    reopened.deltaSession.load = async () => saved;
+    await reopened.restoreDeltaSession();
+    assert.equal(reopened.store.get('architecture'), 'x86_64');
+    assert.equal(reopened._deltaSaveTimer == null, true);
+  }
 });

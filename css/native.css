@@ -117,6 +117,10 @@
 .app :is(.ui-search-field, .ui-function-filter) { min-height: 28px; height: 28px; padding: 0 8px; border: 0; border-radius: 6px; background: var(--nt-fill); font-size: 13px; box-shadow: none; }
 .app :is(input, select):focus-visible { outline: 3px solid color-mix(in srgb, var(--nt-tint) 55%, transparent); outline-offset: 0; }
 .app select { min-height: 28px; height: 28px; border: 0; border-radius: 6px; background-color: var(--nt-fill-2); font-size: 13px; padding-left: 10px; }
+.app #raw-architecture { flex: none; align-self: center; margin-block: 4px; color: inherit; border: 1px solid currentColor; }
+@media (pointer: coarse), (max-width: 899px) {
+  .app #raw-architecture { min-height: 44px; margin-block: 0; font-size: 16px; }
+}
 .evidence-badge { padding: 0; border: 0; background: transparent; font-size: 12px; font-weight: 400; color: var(--nt-label-2); }
 
 /* ── menus ────────────────────────────────────────────────────────────── */

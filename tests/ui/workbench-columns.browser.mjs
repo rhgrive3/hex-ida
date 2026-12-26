@@ -765,6 +765,108 @@ async function deviceOpen() {
       assert.equal(await page.locator('.addrbar').getAttribute('aria-label'), '現在位置と操作');
       await page.keyboard.press('Escape');
     });
+
+    await check('REG-DEVICE-RAW: decode only on explicit choice, keep the choice local to these bytes', async () => {
+      await page.setViewportSize({ width: 320, height: 568 });
+      await page.evaluate(() => { window.__HEX_EPHEMERAL_MODE__ = false; });
+      const bytes = { name: 'raw.bin', mimeType: 'application/octet-stream', buffer: Buffer.from('2000000bc0035fd6', 'hex') };
+      await page.locator('#file-input').setInputFiles(bytes);
+      const select = page.locator('#raw-architecture');
+      await select.waitFor();
+      await page.evaluate(() => window.__app.analysisResumeReady);
+      assert.equal(await select.inputValue(), 'unknown');
+      assert.equal(await page.evaluate(() => window.__app.store.get('displayMode')), 'hex');
+      const box = await select.boundingBox();
+      assert.ok(box.x >= 0 && box.x + box.width <= 320 && box.height >= 44);
+      assert.equal(await page.locator('#integrity-banner summary').innerText(), '形式不明');
+      await page.locator('.integrity-banner-close').click();
+      await select.selectOption('arm64');
+      await page.locator('#rows .c-mn').filter({ hasText: /^ret$/ }).first().waitFor();
+      assert.match(await page.locator('#rows').innerText(), /add[\s\S]*w0, w1, w0/);
+      const saved = await page.evaluate(() => {
+        const { fingerprint, resume } = window.__app._captureDeltaRecord();
+        return { identity: fingerprint.architecture, choice: resume.rawArchitecture };
+      });
+      assert.deepEqual(saved, { identity: 'unknown', choice: 'arm64' });
+      const exported = await page.evaluate(() => window.__app.exportDeltaJson().json);
+      await select.selectOption('x86_64');
+      await page.locator('#rows .c-mn').filter({ hasText: /^and$/ }).first().waitFor();
+      await page.locator('#st-left').filter({ hasText: /4 行/ }).waitFor({ state: 'attached' });
+      assert.equal(await page.evaluate(() => window.__app.backend.formatId), 'unknown');
+      await select.selectOption('riscv64');
+      await page.locator('#rows .c-mn').filter({ hasText: /^c\.addi4spn$/ }).first().waitFor();
+      await select.selectOption('unknown');
+      await page.locator('#viewport.mode-hex').waitFor();
+      // REG-DEVICE-RAW-IMPORT: a deliberate import supersedes a decoder
+      // chosen earlier in this session, including a return to Hex-only.
+      for (const choice of ['unknown', 'x86_64']) {
+        await select.selectOption(choice);
+        const restored = await page.evaluate(async json => {
+          const app = window.__app;
+          const { ok } = await app.importDeltaJson(json);
+          return { ok, arch: app.store.get('architecture'), mode: app.store.get('displayMode') };
+        }, exported);
+        assert.deepEqual(restored, { ok: true, arch: 'arm64', mode: 'asm' });
+        assert.equal(await select.inputValue(), 'arm64');
+        await page.locator('#rows .c-mn').filter({ hasText: /^ret$/ }).first().waitFor();
+      }
+      assert.equal(await page.evaluate(() => window.__app.flushDeltaSave()), true);
+      await upload();
+      assert.equal(await select.count(), 0);
+      assert.equal(await page.evaluate(() => window.__app.store.get('displayMode')), 'hex');
+
+      // A name and size match is insufficient to reuse a saved decoder.
+      const reopen = buffer => page.evaluate(async data => {
+        const app = window.__app;
+        await app.openFile(new File([new Uint8Array(data)], 'raw.bin'));
+        await app.analysisResumeReady;
+      }, [...buffer]);
+      await reopen(Buffer.alloc(bytes.buffer.length));
+      assert.equal(await select.inputValue(), 'unknown');
+      await reopen(bytes.buffer);
+      assert.equal(await select.inputValue(), 'arm64');
+      await page.locator('#rows .c-mn').filter({ hasText: /^ret$/ }).first().waitFor();
+      await page.evaluate(() => window.__app.setMode('hex'));
+      assert.equal(await page.evaluate(() => window.__app.flushDeltaSave()), true);
+      await reopen(bytes.buffer);
+      assert.equal(await select.inputValue(), 'arm64');
+      assert.equal(await page.evaluate(() => window.__app.store.get('displayMode')), 'hex');
+
+      // Conversely, a late automatic restore must respect the new choice.
+      await page.evaluate(async data => {
+        const app = window.__app;
+        const load = app.deltaSession.load;
+        app.deltaSession.load = async function (...args) {
+          const saved = await load.apply(this, args);
+          app.setRawArchitecture('x86_64');
+          return saved;
+        };
+        try {
+          await app.openFile(new File([new Uint8Array(data)], 'raw.bin'));
+          await app.analysisResumeReady;
+        } finally {
+          app.deltaSession.load = load;
+        }
+      }, [...bytes.buffer]);
+      assert.equal(await page.evaluate(() => window.__app.lastDeltaRestore?.record.resume.rawArchitecture), 'arm64');
+      assert.equal(await select.inputValue(), 'x86_64');
+      assert.equal(await page.evaluate(() => window.__app.store.get('displayMode')), 'asm');
+      // Observe the scheduled write before another open can flush it.
+      await page.waitForFunction(async () => {
+        const app = window.__app;
+        const saved = await app.deltaSession.load(app._currentDeltaKey());
+        return saved?.resume.rawArchitecture === 'x86_64';
+      }, null, { polling: 100 });
+      await reopen(bytes.buffer);
+      assert.equal(await select.inputValue(), 'x86_64');
+      await select.selectOption('unknown');
+      const hexOnly = await page.evaluate(() => window.__app.exportDeltaJson().json);
+      await select.selectOption('x86_64');
+      assert.equal(await page.evaluate(async json => (await window.__app.importDeltaJson(json)).ok, hexOnly), true);
+      assert.equal(await select.inputValue(), 'unknown');
+      await page.locator('#viewport.mode-hex').waitFor();
+      assert.deepEqual(errors, []);
+    });
   } finally { await close(); }
 }
 
