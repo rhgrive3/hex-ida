@@ -57,7 +57,11 @@ function nameAt(app, addr, savedName = '') {
     const sym = app?.symbols?.nameAt?.(addr);
     if (sym) return sym;
     const sem = app?.v6Workbench?.getSemanticName?.(addr);
-    const semName = sem?.nameEn || sem?.labelJa || sem?.naming?.nameEn || sem?.naming?.labelJa || '';
+    // REG-DEVICE-REPORT-15: a low-confidence label describes a missing
+    // role. Export an address-based identifier for unnamed functions.
+    const semName = sem?.nameEn || sem?.naming?.nameEn
+      || (sem?.confidence !== 'low' && sem?.labelJa)
+      || (sem?.naming?.confidence !== 'low' && sem?.naming?.labelJa);
     if (semName) return semName;
     return savedName || `sub_${addr.toString(16).toUpperCase()}`;
   } catch {

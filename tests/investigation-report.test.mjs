@@ -486,3 +486,23 @@ test('REG-DEVICE-REPORT-12D only exact indexed references receive priority', () 
   assert.equal(rows.length, 256);
   assert.ok(rows.slice(1).every(row => row.text === 'ordinary'));
 });
+
+test('REG-DEVICE-REPORT-15 exported function names exclude low-confidence role placeholders', async () => {
+  const app = {
+    symbols: { funcs: [4n, 8n, 12n, 16n], nameAt: addr => addr === 16n ? '日本語の名前' : null },
+    v6Workbench: { getSemanticName: addr => {
+      const low = { confidence: 'low', labelJa: '役割未確定の処理', nameEn: null };
+      if (addr === 4n) return low;
+      if (addr === 8n) return { naming: low };
+      return { confidence: 'high', nameEn: 'loadDocument', labelJa: '文書を開く' };
+    } },
+  };
+  for (const ja of [true, false]) for (const format of ['html', 'md']) {
+    const output = await reportFile(app, format, { ja }).blob.text();
+    assert.doesNotMatch(output, /役割未確定の処理/);
+    assert.match(output, /sub\\?_4/);
+    assert.match(output, /sub\\?_8/);
+    assert.match(output, /loadDocument/);
+    assert.match(output, /日本語の名前/);
+  }
+});
