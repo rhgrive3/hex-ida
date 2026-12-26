@@ -392,13 +392,21 @@ export function autoFunctions(o, goal, ranked) {
 // invoking another destination getter when the current packet matches.
 function freshEvidence(candidate,item) {
   const keys=new Map([[item.detail.to,0]]), ids=[];
-  for (const e of candidate.evidence) if (e.code===item.code) {
-    const d=e.detail, field=d && Object.getOwnPropertyDescriptor(d,'to');
-    if (ids.length && (!field || field.get)) {
-      if (!idBatch(mode.prior,ids,0)) return false;
-      ids.length=0;
+  const list=candidate.evidence;
+  for (let i=0,n=list.length;i<n;++i) {
+    // Only pack consecutive data properties. An indexed getter, code or
+    // detail getter can throw or mutate the list after an earlier match.
+    if (ids.length) {
+      const own=(o,k)=>o==null ? undefined : Object.getOwnPropertyDescriptor(o,k)?.value;
+      const entry=own(list,i), code=own(entry,'code');
+      if (code==null || (code===item.code && own(own(entry,'detail'),'to')===undefined)) {
+        if (!idBatch(mode.prior,ids,0)) return false;
+        ids.length=0;
+      }
     }
-    ids.push(token(keys,d?.to));
+    if (!(i in list)) continue;
+    const e=list[i];
+    if (e.code===item.code) ids.push(token(keys,e.detail?.to));
   }
   return !ids.length || idBatch(mode.prior,ids,0);
 }

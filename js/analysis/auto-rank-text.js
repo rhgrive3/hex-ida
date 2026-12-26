@@ -27,11 +27,11 @@ function decode(units, offset, size) {
   return text;
 }
 
-// The selector-only path writes one mask per spelling, including misses.
-// Other modes keep the ordered sparse projection used for details and scores.
-export function selectorMaskBatch(dictionary, texts) {
+// Mode 19 searches selectors. Mode 20 keeps the raw spelling and
+// kind-7 regular expressions of mode 18. Both return zero for a miss.
+export function selectorMaskBatch(dictionary, texts, rawPatterns = false) {
   const masks = new Uint32Array(texts.length);
-  scanBatches(dictionary, texts, 19, 0, [], masks);
+  scanBatches(dictionary, texts, rawPatterns ? 20 : 19, 0, [], masks);
   return masks;
 }
 
@@ -57,7 +57,7 @@ function scanBatches(dictionary, texts, mode, column, out, masks) {
   const dictLength = dict.length;
   const bytes = 4 * 1024 * 1024;
   const calls = requireAutoBatch('auto_rank_text', 'hex_auto_rank_text', bytes, (scan, buffer, ptr) => {
-    if ((mode === 19) !== !!masks) return null;
+    if ((mode === 19 || mode === 20) !== !!masks) return null;
     const units = new Uint16Array(buffer, ptr, bytes / 2);
     units.set(dict);
     const view = new DataView(buffer, ptr, bytes);

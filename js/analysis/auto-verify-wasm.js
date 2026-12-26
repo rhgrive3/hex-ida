@@ -311,11 +311,17 @@ export function wasmAutoFieldUse(model, want, selfOnly, accessor=null, max=0) {
   const rows=model._autoFields, pos=4*(n+count), bytes=4*(pos+8+n+count);
   const use={ loads:0, stores:0, sites:[], compares:[], rmw:[], self:false };
   if (want<-(1n<<63n) || want>=(1n<<63n)) return accessor || use;
+  let rmw;
   const result=requireAutoBatch('auto_field_use','hex_auto_field_use',bytes,(scan,buffer,ptr)=>{
     const data=new Uint32Array(buffer,ptr,bytes/4);
     data.set(rows);
     if (scan(ptr,bytes,n,count,want,+selfOnly,max)!==0) return null;
-    return data.slice(pos);
+    // REG-FIELD-SNAPSHOT (wasm-auto-verify.test.mjs). The gap between
+    // the hit and RMW columns contains stale scratch, even for zero hits.
+    const hits=data[pos]+data[pos+1], updates=data[pos+7];
+    if (hits>n || updates>count) return null;
+    if (!accessor && updates) rmw=data.slice(pos+8+n,pos+8+n+updates);
+    return data.slice(pos,pos+8+(accessor ? Math.min(1,hits) : hits));
   });
   use.loads=result[0]; use.stores=result[1]; use.self=!!result[2];
   if (accessor) {
@@ -336,7 +342,7 @@ export function wasmAutoFieldUse(model, want, selfOnly, accessor=null, max=0) {
     use.sites.push({ row, address, kind:memory.kind, base:memory.base, size:memory.size, self:!!(rows[4*i+2]&SELF) });
     if (model._autoGuards[i]) use.compares.push(model._autoGuards[i]);
   }
-  for (let k=0;k<result[7];++k) use.rmw.push(model._precomputedUpdates[result[8+n+k]]);
+  if (rmw) for (const index of rmw) use.rmw.push(model._precomputedUpdates[index]);
   return use;
 }
 

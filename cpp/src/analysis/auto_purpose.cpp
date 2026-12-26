@@ -143,22 +143,30 @@ HexStatus proof(U* b,U words,U n) {
   return HEX_OK;
 }
 
-HexStatus formats(U* b,U words,U n) {
+HexStatus formats(U* b,U words,U n,bool packed=false,U unique=0) {
   using namespace hex::preset;
-  if (n>8192 || words<header+4*n) return HEX_ERR_INVALID_ARG;
+  if (n>8192 || unique>n) return HEX_ERR_INVALID_ARG;
+  U pos=header+(packed?n+unique:4*n), seen=0;
+  if (words<pos) return HEX_ERR_INVALID_ARG;
   constexpr Text pattern=lit(uR"re(%(?:[-+#0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|j|z|t|L)?[diouxXeEfFgGaAcspn@]| +[-+#0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|j|z|t|L)?[diouxXeEfFgGaA](?![A-Za-z])))re");
   Inst code[512];
   Patterns vm{pattern,code,512,0,false};
   const auto re=vm.compile(0,pattern.n,false);
   if (vm.failed) return HEX_ERR_INVALID_ARG;
-  U pos=header+4*n;
   b[0]=b[1]=b[2]=0;
   for (U i=0;i<n;++i) {
-    auto* row=b+header+i*4;
+    // REG-PURPOSE-DICTIONARY (wasm-auto-verify.test.mjs). A second
+    // "%d" contributes to the total but never replaces the first row.
+    // A missing ID must not read the next string as an earlier result.
+    const U id=packed?b[header+i]:0;
+    if (packed && (!id || id>unique || id>seen+1)) return HEX_ERR_INVALID_ARG;
+    U* row=b+header+(packed?n+id-1:i*4);
+    if (packed && id<=seen) { b[0]+=row[0]; continue; }
     if (row[0]>65535 || row[0]>2*(words-pos)) return HEX_ERR_INVALID_ARG;
     auto* p=reinterpret_cast<char16_t*>(b+pos);
     Text s{p,row[0]};
-    pos+=(row[0]+1)/2;
+    pos+=(s.n+1)/2;
+    if (packed) { ++seen; row[0]=0; }
     if (!s.n) continue;
     U j=0;
     for (U k=0;k<s.n;++k) {
@@ -187,9 +195,11 @@ HexStatus formats(U* b,U words,U n) {
     const bool fmt=vm.search(re,s).start!=UINT32_MAX;
     if (vm.failed) return HEX_ERR_RESOURCE_LIMIT;
     if (fmt) ++b[0];
-    if (!row[1] && b[1]<6) b[3+b[1]++]=i;
-    if (fmt && !row[1] && b[2]<6) b[9+b[2]++]=i;
+    if (packed) row[0]=fmt;
+    if ((packed || !row[1]) && b[1]<6) b[3+b[1]++]=i;
+    if (fmt && (packed || !row[1]) && b[2]<6) b[9+b[2]++]=i;
   }
+  if (packed && (seen!=unique || pos!=words)) return HEX_ERR_INVALID_ARG;
   return HEX_OK;
 }
 } // namespace
@@ -200,6 +210,7 @@ HexStatus hex_auto_purpose(U* buf,U bytes,U command,U n,U count) {
   if (command==0) return purpose(buf,bytes/4,n,count);
   if (command==1) return proof(buf,bytes/4,n);
   if (command==2) return formats(buf,bytes/4,n);
+  if (command==4) return formats(buf,bytes/4,n,true,count);
   if (command==3 && n<=bytes/4-header && count<header-1) {
     buf[0]=0;
     for (U i=0;i<n && buf[0]<count;++i)

@@ -998,7 +998,29 @@ test('REG-RTTI-RANK-SLOTS projects only selected methods and honors public edits
   assert.deepEqual(expected.map(m=>m.slotIndex),[0,2,0]);
   assert.equal(getWasmCallCount('auto_rtti_rank_slots'),before+1);
   assert.equal(cls._methodsCache,null,'slot projection must leave public vtables lazy');
+  // REG-RTTI-DISJOINT. wasm-suite merges constructor references into
+  // the public map. Such a link has no entry among the selected slots.
+  const unrelated=imageBase+0x3500n;
+  cxxRtti.byFunction.set(unrelated,{isVtableRef:true,get primaryOwner(){assert.fail('unrelated owner read');}});
+  const projected=getWasmCallCount('auto_rtti_rank_slots');
+  assert.deepEqual(collect(),expected);
+  assert.equal(getWasmCallCount('auto_rtti_rank_slots'),projected+1);
+  assert.equal(cls._methodsCache,null,'disjoint constructor links must leave methods lazy');
   const a=imageBase+0x2010n;
+  // Even the standard lazy getter delegates to super.get first.
+  const override=resolveStrippedCxxRtti({...opts,autoWasm:true});
+  const overrideGoals=prepareRttiGoals(override,GOALS,null,null,null,{autoWasm:true});
+  override.byFunction.set(unrelated,{isVtableRef:true});
+  const get=Map.prototype.get;
+  let overridden;
+  try {
+    Map.prototype.get=function(key) {
+      if(this===override.byFunction && key===a) return {primaryOwner:'OpaqueBox'};
+      return get.call(this,key);
+    };
+    overridden=collectCxxRttiGoalSeeds(goal,{cxxRtti:override,rttiGoals:overrideGoals});
+  } finally { Map.prototype.get=get; }
+  assert.deepEqual(overridden,expected.slice(1));
   // .entries() retains the current row even if a provider removes it,
   // and observes edits to later rows in the same public array.
   for (const hook of ['get','has','primaryOwner']) {
@@ -1059,6 +1081,20 @@ test('REG-RTTI-RANK-SLOTS drops a full page of binds without narrowing the next 
   assert.deepEqual(seeds.map(m=>[m.addr,m.slotIndex]),[[imageBase+0x1020n,65536]]);
   assert.equal(getWasmCallCount('auto_rtti_rank_slots'),before+2);
   assert.equal(cxxRtti.classes[0]._methodsCache,null);
+
+  // A backing entry on the second page may read live state. Each
+  // address must still be presented to the program only once.
+  slots[0]=0x1010n;
+  const fresh=resolveStrippedCxxRtti({autoWasm:true,imageBase,dataVa,dataBytes,
+    textLo:imageBase+0x1000n,textHi:imageBase+0x2000n,maxSlotsPerVtable:n,
+    vtables:[{va:dataVa+128n,entryCount:n,hasRtti:true,rttiVa:dataVa+16n,encoding:'chained_offset'}]});
+  const goals=prepareRttiGoals(fresh,GOALS,null,null,null,{autoWasm:true});
+  const reads=[];
+  fresh.byFunction.set(imageBase+0x1020n,{get primaryOwner(){reads.push('owner');return null;}});
+  const result=collectCxxRttiGoalSeeds(goalFromPreset('money'),{cxxRtti:fresh,rttiGoals:goals,
+    program:{functionRange(addr){reads.push(addr);}}});
+  assert.deepEqual(reads,['owner',imageBase+0x1010n,imageBase+0x1020n]);
+  assert.deepEqual(result.map(m=>m.slotIndex),[0,65536]);
 });
 
 test('REG-RTTI-RANK-SLOTS honors a later class edited by the first owner lookup',async()=>{
@@ -1080,6 +1116,21 @@ test('REG-RTTI-RANK-SLOTS honors a later class edited by the first owner lookup'
   };
   const seeds=collectCxxRttiGoalSeeds(goalFromPreset('money'),{cxxRtti,rttiGoals});
   assert.deepEqual(seeds.map(m=>m.addr),[imageBase+0x1000n,123n]);
+
+  // A backing entry can shadow a still-indexed address. The owner's
+  // getter replaces the next selected class before its methods are read.
+  const fresh=resolveStrippedCxxRtti({autoWasm:true,imageBase,dataVa,dataBytes,vtables,
+    textLo:imageBase+0x1000n,textHi:imageBase+0x2000n});
+  const goals=prepareRttiGoals(fresh,GOALS,null,null,null,{autoWasm:true});
+  let reads=0;
+  Map.prototype.set.call(fresh.byFunction,imageBase+0x1000n,{get primaryOwner(){
+    ++reads;
+    fresh.classes[1]={className:'Coin',methods:[{fnVa:321n}]};
+    return null;
+  }});
+  const changed=collectCxxRttiGoalSeeds(goalFromPreset('money'),{cxxRtti:fresh,rttiGoals:goals});
+  assert.equal(reads,1);
+  assert.deepEqual(changed.map(m=>m.addr),[imageBase+0x1000n,321n]);
 });
 
 test('REG-FN-MERGE native rank, shape and RTTI merge preserves first evidence and live string aliases', async () => {
@@ -1265,6 +1316,7 @@ test('REG-CALLER-VISITS native traversal waits for stats and site callbacks, the
   const prior={to:0n}, target=candidates[6];
   target.evidence.push(evidence('fn-callee-match',1,prior),
     evidence('fn-callee-match',1,{get to(){throw new Error('past duplicate');}}));
+  Object.defineProperty(target.evidence[1], 'code', { get() { throw new Error('read code past duplicate'); } });
   const program={
     callersOf(addr) {
       trace.push(addr);

@@ -6,7 +6,7 @@ namespace hex::runtime { Arena* shared_scratch_arena(); }
 namespace hex::preset {
 namespace {
 enum Mode : U { Labels, Names, ExactText, SymbolDetails, OwnerDetails,
-                VendorName, VendorText, VendorSymbol, Learn, TrimmedFirstMatch, OwnerNames, Fields, Rtti, Role, FieldDetails, RawName, ClassScope, FunctionSymbol, AllMatches, SelectorMasks };
+                VendorName, VendorText, VendorSymbol, Learn, TrimmedFirstMatch, OwnerNames, Fields, Rtti, Role, FieldDetails, RawName, ClassScope, FunctionSymbol, AllMatches, SelectorMasks, PatternMasks };
 enum Check : U {
   Dollar,CodeKeyword,Symbols,Dialogue,Asset,Japanese,
   DiagPrefix,MathSign,DiagIndex,Identifier,
@@ -647,12 +647,18 @@ void rtti(Dictionary& d,Text name,Memory mem,U row,Output& out) {
 void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out) {
   if(mode==Rtti) { rtti(d,s,mem,row,out);return; }
   if(mode==AllMatches) {
+    U mask=0;
     for(U i=0;i<d.size && !out.full;++i) {
       const auto& rule=d.rules[i];
-      if(rule.kind!=7) { d.vm.failed=true;return; }
+      // REG-TREE-ROLE-MASKS (wasm-auto-tree.test.mjs). ID 31 is the
+      // high bit. Reject 32 even on a miss before shifting by the ID.
+      if(rule.kind!=7 || (out.selectors && rule.id>=32)) { d.vm.failed=true;return; }
       const auto hit=d.vm.search(rule.re,s);
-      if(hit.start!=none) out.push(row,rule.id,0,hit.start,s.slice(hit.start,hit.end));
+      if(hit.start==none) continue;
+      if(out.selectors) mask|=1u<<rule.id;
+      else out.push(row,rule.id,0,hit.start,s.slice(hit.start,hit.end));
     }
+    if(out.selectors) out.selectors[row]=mask;
     return;
   }
   if(mode==FunctionSymbol) {
@@ -796,7 +802,11 @@ int32_t hex_auto_rank_text(uint8_t* block,uint32_t bytes,uint32_t dict_len,
   using namespace hex::preset;
   const auto addr=reinterpret_cast<uintptr_t>(block);
   if(!block || (addr&7) || (bytes&7) || bytes>8u*1024u*1024u || !count || count>8192
-     || dict_len>bytes/2 || mode>SelectorMasks) return -1;
+     || dict_len>bytes/2 || mode>PatternMasks) return -1;
+  // Mode 20 changes only the output of mode 18. Search raw spellings
+  // in dictionary order without selector normalization or exclusions.
+  const bool masks=mode==SelectorMasks || mode==PatternMasks;
+  if(mode==PatternMasks) mode=AllMatches;
 #if defined(HEX_UNIFIED_WASM)
   auto* arena=hex::runtime::shared_scratch_arena();
   const auto base=reinterpret_cast<uintptr_t>(arena->base());
@@ -817,9 +827,9 @@ int32_t hex_auto_rank_text(uint8_t* block,uint32_t bytes,uint32_t dict_len,
   __builtin_memset(dict,0,sizeof(*dict));
   if(!dict->init({data,dict_len},mem,mode) || (mode!=AllMatches && (mode<VendorName || mode>TrimmedFirstMatch) && column>=dict->columns)) return -1;
   const U work=8192+maxlen*(mode==AllMatches || (mode>=VendorName && mode<=TrimmedFirstMatch)?8:mode==Labels || mode==ExactText?52:180);
-  // Mode 19 writes one mask per input at the tail, no sparse rows.
+  // Modes 19 and 20 write one mask per input at the tail.
   U* selectors=nullptr;
-  if(mode==SelectorMasks) {
+  if(masks) {
     if(mem.left<count*sizeof(U)) return -1;
     mem.left-=count*sizeof(U);
     selectors=reinterpret_cast<U*>(block+bytes)-count;

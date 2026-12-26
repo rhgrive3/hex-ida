@@ -1,7 +1,7 @@
 // @ts-check
 import { recordWasmCall } from '../core/wasm-telemetry.js';
 import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
-import { encodeLexicon, scanLexicon } from './auto-rank-text.js';
+import { encodeLexicon, scanLexicon, selectorMaskBatch } from './auto-rank-text.js';
 import { address, lexical, ordered, resolveSites, sortedWords, sortedWordGroups, sortedAddressGroups } from './auto-structure-wasm.js';
 
 // Full packets are private, single-use allocations and may be reused.
@@ -1303,26 +1303,8 @@ function readRmw(o, intervals) {
 }
 
 function matchMasks(patterns, texts) {
-  if (texts.length > 65536) {
-    const result = new Uint32Array(texts.length);
-    for (let i = 0; i < texts.length; i += 65536)
-      result.set(matchMasks(patterns, texts.slice(i, i + 65536)), i);
-    return result;
-  }
-  const hits = matches(patterns, texts);
-  let result = new Uint32Array(texts.length);
-  for (let first = 0; first < hits.length; first += 65536) {
-    const count = Math.min(hits.length - first, 65536);
-    const data = new Uint32Array(result.length + 2 * count);
-    data.set(result);
-    for (let i = 0; i < count; ++i) {
-      const { index, id } = hits[first + i];
-      data[result.length + 2 * i] = index;
-      data[result.length + 2 * i + 1] = id;
-    }
-    result = call(data, 23, result.length, count, 0, result.length);
-  }
-  return result;
+  const dictionary = encodeLexicon(patterns.map((re, id) => [7, id, re]));
+  return selectorMaskBatch(dictionary, texts, true);
 }
 
 // REG-TREE-OWNER-SUBJECT. The names here are private interned strings.
@@ -1477,7 +1459,7 @@ function semantic(o, env) {
   function evidence(map, i, bit) {
     if (!members || (i < members.length && (members[i] & (1 << bit)))) return map.get(all[i]);
   }
-  const owners = dictionary(), paths = dictionary(), labels = new Set(), apiNames = new Set();
+  const owners = dictionary(), roles = new Map(), labels = new Set(), apiNames = new Set();
   const empty = view.empty.ownStrings;
   const folderIds = folders._readAuto?.(all, references, unified, refsByVa);
   // Keep references and handles to avoid a second join per field.
@@ -1490,7 +1472,8 @@ function semantic(o, env) {
     folderNodes[i] = node;
     metadataRows[i] = rec;
     if (rec?.owner) ownerIds[i] = owners.id(rec.owner);
-    paths.id(node?.fullPath);
+    const path = node?.fullPath;
+    if (typeof path === 'string' && path) roles.set(path, null);
     const own = ownStrings[i] = evidence(strings, i, 20) ?? empty;
     const api = calls[i] = evidence(apis, i, 21) ?? empty;
     for (const s of own) labels.add(s);
@@ -1504,9 +1487,9 @@ function semantic(o, env) {
     owner.units = 0;
     for (const s of owner.pool) { labels.add(s); owner.units += 1 + s.length; }
   }
-  const pathNames = paths.values.slice(1);
+  const pathNames = Array.from(roles.keys());
   const roleNames = transform(pathNames, 7, Array.from(dict.folderSubjects.keys()).join('|'));
-  const roles = new Map(pathNames.map((path, i) => [path, dict.folderSubjects.get(roleNames[i])]));
+  for (let i = 0; i < pathNames.length; ++i) roles.set(pathNames[i], dict.folderSubjects.get(roleNames[i]));
   const saves = new Set(), apiTexts = Array.from(apiNames);
   for (const text of apiTexts) labels.add(text);
   for (const hit of matches([dict.purposes[2]], apiTexts)) saves.add(apiTexts[hit.index]);

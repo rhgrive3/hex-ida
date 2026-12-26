@@ -846,8 +846,17 @@ export function visitAutoRttiMethods(cxx,selected,owners,tiny,emit,ordinary) {
   const columns=[],spans=[];
   let ctx=null,used=0;
   function flush() {
-    if(!used) return;
+    if(!used) return true;
     const {addresses,ids}=projectRankSlots(ctx.bounds,columns,used);
+    // REG-RTTI-DISJOINT (tests/wasm-auto-rank.test.mjs). Constructor
+    // 0x3500 cannot affect slot 0x2010. But a backing entry at 0x2010
+    // can replace later classes during primaryOwner. Check actual keys
+    // before publishing this page, including Map.prototype.set shadows.
+    if(owners && mapSize.call(owners) && addresses.some(addr=>originalHas.call(owners,addr))) {
+      for(let group=spans[0].group;group<selected.length;++group)
+        ordinary(cxx.classes[selected[group].index],group);
+      return false;
+    }
     let i=0;
     for(const {end,delta,group,cls} of spans) {
       while(i<ids.length && ids[i]<end) {
@@ -859,6 +868,7 @@ export function visitAutoRttiMethods(cxx,selected,owners,tiny,emit,ordinary) {
       }
     }
     spans.length=columns.length=used=0;
+    return true;
   }
   for(let group=0;group<selected.length;++group) {
     // A getter for classes[i] must run once, after any preceding owners.
@@ -867,10 +877,18 @@ export function visitAutoRttiMethods(cxx,selected,owners,tiny,emit,ordinary) {
     const cls=classes && Object.getOwnPropertyDescriptor(classes,index)?.value;
     const compact=compactContext(cls);
     const next=compact && directRankInput(compact,cls,owners,tiny) ? compact : null;
-    if(next!==ctx) flush();
+    if(next!==ctx && !flush()) return;
     ctx=next;
     if(!ctx) { ordinary(cxx.classes[index],group); continue; }
     const ranges=cls._slotRanges || [];
+    if(owners && mapSize.call(owners)) {
+      // REG-RTTI-DISJOINT. A shadow in the second page must not
+      // replay the first page of the same class. Keep classes whole.
+      let count=0;
+      for(let r=0;r<ranges.length;r+=2) count+=ranges[r+1]-ranges[r];
+      if(used+count>SLOT_PAGE_SIZE && !flush()) return;
+      if(count>SLOT_PAGE_SIZE) { ordinary(cls,group); continue; }
+    }
     for(let r=0;r<ranges.length;r+=2) {
       for(let pos=ranges[r];pos<ranges[r+1];) {
         const n=Math.min(SLOT_PAGE_SIZE-used,ranges[r+1]-pos);
@@ -878,7 +896,7 @@ export function visitAutoRttiMethods(cxx,selected,owners,tiny,emit,ordinary) {
         spans.push({end:used+n,delta:pos-used,group,cls});
         used+=n;
         pos+=n;
-        if(used===SLOT_PAGE_SIZE) flush();
+        if(used===SLOT_PAGE_SIZE && !flush()) return;
       }
     }
   }
@@ -1056,6 +1074,7 @@ class LazyRttiFunctionMap extends Map {
 // shift the current methods array or rewrite the next class. Only batch
 // native buckets and plain lookups. Public map entries can have getters.
 const originalGet=LazyRttiFunctionMap.prototype.get;
+const originalMapGet=Map.prototype.get;
 const originalHas=Map.prototype.has;
 const mapSize=Object.getOwnPropertyDescriptor(Map.prototype,'size').get;
 function directRankInput(ctx,cls,owners,tiny) {
@@ -1063,7 +1082,10 @@ function directRankInput(ctx,cls,owners,tiny) {
     (!owners || (owners===ctx.byFunction && !Object.hasOwn(owners,'get') &&
       Object.getPrototypeOf(owners)===LazyRttiFunctionMap.prototype &&
       Object.getOwnPropertyDescriptor(LazyRttiFunctionMap.prototype,'get')?.value===originalGet &&
-      mapSize.call(owners)===0)) &&
+      // REG-RTTI-DISJOINT. A custom super.get may supply an owner
+      // for 0x2010 even when the only stored key is 0x3500.
+      Object.getPrototypeOf(LazyRttiFunctionMap.prototype)===Map.prototype &&
+      Object.getOwnPropertyDescriptor(Map.prototype,'get')?.value===originalMapGet)) &&
     (!(tiny instanceof Map) || (Object.getPrototypeOf(tiny)===Map.prototype &&
       !Object.hasOwn(tiny,'has') && Object.getOwnPropertyDescriptor(Map.prototype,'has')?.value===originalHas));
 }

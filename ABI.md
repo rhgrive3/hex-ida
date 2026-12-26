@@ -93,6 +93,9 @@ with `AUTO_WASM_REQUIRED`.
 - `hex_auto_rank_text` mode 19 returns one u32 goal mask per selector, including
   zero for misses. Its bit positions match the goal IDs in mode 15. Modes 2
   and 15 include a cumulative mask in each sparse hit for that spelling.
+  Mode 20 runs mode 18's raw kind-7 expressions with IDs 0–31. It writes
+  the union of matching ID bits for each input at the end of the buffer
+  in input order and returns the number of masks, including misses.
 - `hex_auto_rank_fields` uses reserved selectors `0xa0000001`, `0xa0000002` and
   `0xa0000003` for owner indexing, goal selection and multi-goal accessor
   matching. Only the current investigation can reuse a column. Changes to
@@ -101,6 +104,12 @@ with `AUTO_WASM_REQUIRED`.
   shared evidence header. Command 24 emits the scores for global ordering.
   Command 25 emits 20 summary values and the fusion record for each selected
   row. The limit applies after global ordering, including ties across packets.
+- `hex_auto_purpose` command 4 takes a 32-word header, up to 8192
+  occurrence IDs numbered from 1 in first-seen order, then one u32
+  length per distinct string and the corresponding UTF-16 strings,
+  each padded to a u32 boundary. The count argument is the dictionary
+  size. Lengths are overwritten with format flags. Header words 0–14
+  have the same counts and first occurrence indices as command 2.
 - `hex_auto_fusion` commands 26 and 27 retain the 52-f64 header and
   outputs of commands 5 and 20. Each of 1–4096 rows has six f64 values.
   The first is a six-bit mask for verified evidence, missing physical
@@ -211,8 +220,8 @@ chunk and explicit JS interfaces.
   header, n u64 addresses, n handles, m hash slots, n prior counts if
   flag 1 is set, and one byte per hit padded to a u32 boundary. Bits 0
   and 1 mark current and prior clamping. Header word 0 returns the number
-  of distinct addresses. Each output pair is the first ordinal with its
-  clamp bit at 31 and the cumulative count.
+  of distinct addresses. Each output pair is the first ordinal in the
+  current packet with its clamp bit at 31 and the cumulative count.
 - Tree 42 flag 1 accepts up to 8192 metadata rows in the existing format.
   It emits a count and one word per hit with the row in bits 0–12,
   write, keep and multi flags in bits 17, 20 and 23 and the three

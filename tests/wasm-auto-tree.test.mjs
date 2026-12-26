@@ -1345,3 +1345,32 @@ test('REG-TREE-RMW: reject malformed columns and return only first rows with the
     assert.deepEqual([...data.slice(4, 10)], [0x80000000, 11, 0x80000001, 3, 3, 1]);
   } finally { ex.hex_engine_scratch_reset(); }
 });
+
+test('REG-TREE-ROLE-MASKS: overlapping raw rules preserve order, high bits and misses across windows', async () => {
+  const { encodeLexicon, scanLexicon, selectorMaskBatch } = await import('../js/analysis/auto-rank-text.js');
+  const dictionary = encodeLexicon([[7, 31, /Coin|CoinShop/], [7, 0, /shop/i], [7, 31, /Shop$/], [7, 4, /^coin$/]]);
+  const samples = ['CoinShop', 'shop', 'coin', 'COIN', 'Coin', '', 'x\0Shop'];
+  const hits = scanLexicon(dictionary, samples, 18);
+  assert.deepEqual(hits.filter(x => !x.index).map(x => [x.id, x.term]), [[31, 'Coin'], [0, 'Shop'], [31, 'Shop']]);
+  const expected = new Uint32Array(samples.length);
+  for (const hit of hits) expected[hit.index] |= 1 << hit.id;
+  assert.deepEqual([...expected], [0x80000001, 1, 16, 0, 0x80000000, 0, 0x80000001]);
+  const texts = Array.from({ length: 8193 }, (_, i) => samples[i % samples.length]);
+  const before = getWasmCallCount('auto_rank_text');
+  assert.deepEqual(selectorMaskBatch(dictionary, texts, true), Uint32Array.from(texts, (_, i) => expected[i % samples.length]));
+  assert.equal(getWasmCallCount('auto_rank_text') - before, 2);
+  const invalid = encodeLexicon([[7, 32, /other/]]);
+  assert.equal(scanLexicon(invalid, ['other'], 18)[0].id, 32);
+  for (const bad of [invalid, dictionary.subarray(0, 3), encodeLexicon([[8, 0, /coin/]])])
+    assert.throws(() => selectorMaskBatch(bad, ['coin'], true), { code: 'AUTO_WASM_REQUIRED' });
+  assert.throws(() => selectorMaskBatch(dictionary, ['x'.repeat(65536)], true), { code: 'AUTO_WASM_REQUIRED' });
+});
+
+test('REG-TREE-ROLE-MASKS: virtual folder roles consume native masks without a sparse-hit round trip', () => {
+  const functions = [base, base + 4n, base + 8n];
+  const stringsByFunc = new Map([[base, ['Audio Mixer', 'UIView']], [base + 4n, ['coin']], [base + 8n, ['unknown']]]);
+  const before = getWasmCallCount('auto_tree.23');
+  const tree = checkTree({ functions, stringsByFunc });
+  assert.equal(tree.functionToFolderId.get(base + 4n), 'Roles/Game');
+  assert.equal(getWasmCallCount('auto_tree.23'), before);
+});

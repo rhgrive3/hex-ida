@@ -52,6 +52,56 @@ test('REG-AUTO-VERIFY native SSA matches independent manual queries for direct w
   assert.equal(findValueUpdates(global,{ includeGlobals:true })[0].location.key,'global@100001080');
 });
 
+test('REG-PURPOSE-DICTIONARY counts duplicates but emits the first source row once',async()=>{
+  const ex=getHexEngineExports();
+  const read=(words,n=3,count=2)=>{
+    ex.hex_engine_scratch_reset();
+    try {
+      const bytes=(32+words.length)*4, ptr=ex.hex_engine_scratch_alloc(bytes);
+      const data=new Uint32Array(ex.memory.buffer,ptr,bytes/4);
+      data.set(words,32);
+      return ex.hex_auto_purpose(ptr,bytes,4,n,count)===0 ? [...data.slice(0,10)] : null;
+    } finally { ex.hex_engine_scratch_reset(); }
+  };
+  const fmt=0x00640025;
+  const result=read([1,2,2,0,2,fmt]);
+  assert.ok(result);
+  assert.deepEqual([...result.slice(0,4),result[9]],[2,1,1,1,1]);
+  for (const words of [[1,2,2,0,2],[1,1,1,0,2,fmt],[2,1,1,0,2,fmt],
+    [0,1,2,0,2,fmt],[1,2,3,0,2,fmt],[1,2,2,0,65536,fmt],[1,2,2,0,2,fmt,0]]) {
+    assert.equal(read(words),null);
+  }
+  const {autoChangeAt}=await import('../js/analysis/auto-purpose-wasm.js');
+  const {describePurpose}=await import('../js/purpose.js');
+  const model=(await run('nop ret')).result.model;
+  const strings=['','A','B','C','D','E','F','%d','%d','A','%s','%%','%s','%d😀','%f','%x','%i','%X'];
+  model.facts.stringRefs=strings.map((text,row)=>({text,row,addr:base+BigInt(row)}));
+  assert.deepEqual(autoChangeAt(model,base,null).purpose,describePurpose({model,addr:base}));
+});
+
+test('REG-FIELD-SNAPSHOT copies only initialized field results before releasing scratch',async()=>{
+  const m=(await run('load add store cmp ret')).result.model;
+  const memory=getHexEngineExports().memory, slice=Uint32Array.prototype.slice;
+  let words=0;
+  try {
+    Uint32Array.prototype.slice=function(...args) {
+      const copy=slice.apply(this,args);
+      if (this.buffer===memory.buffer) words+=copy.length;
+      return copy;
+    };
+    const use=fieldUse(m,4n);
+    assert.equal(use.rmw.length,1);
+    assert.equal(use.sites.length,2);
+    assert.equal(words,8+2+1);
+    words=0;
+    assert.equal(verifyAccessor(m,{offset:4n}).row,use.sites[0].row);
+    assert.equal(words,9);
+    words=0;
+    assert.equal(fieldUse(m,16n).sites.length,0);
+    assert.equal(words,8);
+  } finally { Uint32Array.prototype.slice=slice; }
+});
+
 test('REG-AUTO-VERIFY field queries and return/copy proofs survive structured cloning',async()=>{
   const m=structuredClone((await run('load add store cmp ret')).result.model);
   const count=getWasmCallCount('auto_field_use');
