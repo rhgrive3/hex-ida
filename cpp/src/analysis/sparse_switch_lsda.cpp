@@ -48,6 +48,28 @@ inline bool decode_b_uncond(uint32_t w, int64_t& delta) {
   return true;
 }
 
+// B1-006 (arm64_switch_contracts): B.NE can skip a case body and enter
+// another decision, even after a RET. Within the supplied code, require
+// the non-matching path to leave dispatch before claiming a default.
+inline bool leaves_dispatch(const uint8_t* code, uint32_t limit, int64_t pos, uint8_t index) {
+  for (unsigned step = 0; step < kMaxLookback; ++step) {
+    if (pos < 0 || pos >= limit) return true;
+    const uint32_t w = read_u32_le(code, static_cast<uint32_t>(pos));
+    int64_t delta;
+    if (decode_b_uncond(w, delta)) {
+      pos += delta;
+      continue;
+    }
+    if (hex::arm64::sets_nzcv_flags(w)) return false;
+    const auto usage = hex::arm64::decode_reg_usage(w);
+    if (usage.is_call || usage.is_ret || hex::arm64::is_uncond_branch(w)) return true;
+    if (usage.is_branch) return false;
+    if (usage.gp_write & (1u << index)) return true;
+    pos += 4;
+  }
+  return false;
+}
+
 inline bool decode_cbz_cbnz(uint32_t w, bool& is_nz, uint8_t& rt, int64_t& delta) {
   if ((w & 0x7E000000u) != 0x34000000u) return false;
   is_nz = ((w >> 24) & 1u) != 0u;
@@ -334,6 +356,7 @@ HexStatus hex_sparse_switch_detect(
     bool has_table_va = false;
     uint64_t table_va = 0ULL;
     bool has_bounds = false;
+    bool index_clobbered = false;
     bool inverted_bounds = false;
     uint32_t entry_count = 0u;
     int64_t min_case = 0;
@@ -378,6 +401,14 @@ HexStatus hex_sparse_switch_detect(
         }
       }
 
+      // B1-002 (arm64_switch_contracts): MOV W0,#31 between the
+      // bounds branch and LDRSW changes the index even with NZCV intact.
+      // Continue looking for the table address independently.
+      if (has_load && !has_bounds && !index_clobbered &&
+          (hex::arm64::gp_write_reg_mask(iw) & (1u << index_reg))) {
+        index_clobbered = true;
+      }
+
       if (has_load && !has_table_va) {
         if (!has_pending_add) {
           uint8_t rd = 0u, rn = 0u;
@@ -408,7 +439,7 @@ HexStatus hex_sparse_switch_detect(
         }
       }
 
-      if (!has_bounds) {
+      if (has_load && !has_bounds && !index_clobbered) {
         uint8_t cond = 0u;
         int64_t br_delta = 0;
         if (decode_b_cond(iw, cond, br_delta) &&
@@ -423,7 +454,7 @@ HexStatus hex_sparse_switch_detect(
             if (hex::arm64::is_call_or_ret(cw) || hex::arm64::is_uncond_branch(cw)) break;
             uint8_t cmp_rn = 0u;
             uint32_t imm = 0u;
-            if (hex::arm64::is_cmp_imm(cw, cmp_rn, imm) && (!has_load || cmp_rn == index_reg)) {
+            if (hex::arm64::is_cmp_imm(cw, cmp_rn, imm) && cmp_rn == index_reg) {
               const uint32_t ec = (is_hi || cond == 9u) ? (imm + 1u) : imm;
               if (ec >= 2u && ec <= 4097u) {
                 has_bounds = true;
@@ -433,7 +464,6 @@ HexStatus hex_sparse_switch_detect(
                 if (!is_inv) {
                   default_va = func_va + static_cast<uint64_t>(ioff) + static_cast<uint64_t>(br_delta);
                 }
-                if (index_reg == kNoReg) index_reg = cmp_rn;
                 for (uint32_t m = 1u; m <= 2u && coff >= m * 4u; ++m) {
                   uint8_t srd = 0u, srn = 0u;
                   uint32_t simm = 0u;
@@ -446,7 +476,8 @@ HexStatus hex_sparse_switch_detect(
                 break;
               }
             }
-            if (hex::arm64::sets_nzcv_flags(cw)) break;
+            if (hex::arm64::sets_nzcv_flags(cw) ||
+                (hex::arm64::gp_write_reg_mask(cw) & (1u << index_reg))) break;
           }
         }
       }
@@ -675,7 +706,8 @@ HexStatus hex_sparse_switch_detect(
           acc[last_cmp_reg].last_off = off;
           acc[last_cmp_reg].eq_count++;
           if (inverted) {
-            acc[last_cmp_reg].default_va = target;
+            if (br_delta != 4 && leaves_dispatch(code_ptr, limit, int64_t(off) + br_delta, last_cmp_reg))
+              acc[last_cmp_reg].default_va = target;
             has_last_cmp = false;
           }
         } else if (is_ordering_cond(cond) &&

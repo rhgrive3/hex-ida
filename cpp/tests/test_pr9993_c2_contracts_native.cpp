@@ -298,6 +298,24 @@ static void arm64_switch_contracts() {
     test(hex_scan_arm64_jumptables(reinterpret_cast<const uint8_t*>(words.begin()),words.size()*4,
          0x1000,0,out,1) == 1 && out[8] == entries, "B1-003 FCCMP/E cancels CMP");
   }
+  // B1-002: MOV W0,#31 leaves NZCV intact but changes the table index.
+  // Check both scheduling positions, with MOV W1,#31 as a control.
+  for (bool before_branch : {false, true}) {
+    for (uint32_t rd : {0u,1u}) {
+      const uint32_t mov = 0x528003e0u | rd, hi = 0x54000148;
+      const std::initializer_list<uint32_t> words = {
+          0x7100101f, before_branch ? mov : hi, before_branch ? hi : mov,
+          0x90000009,0x91040129,0xb8a0792a,0x8b0a012a,0xd61f0140};
+      const unsigned entries = rd ? 5 : 0;
+      test(detect(words) && plan.table_va == 0x1100 && plan.case_count == entries &&
+           bool(plan.flags & HEX_SWITCH_FLAG_HAS_DEFAULT) == bool(rd),
+           "B1-002 only a live checked index establishes sparse bounds");
+      uint8_t out[24]{};
+      test(hex_scan_arm64_jumptables(reinterpret_cast<const uint8_t*>(words.begin()),
+           words.size()*4,0x1000,0,out,1) == 1 && out[8] == entries && (out[23] & 1) == rd,
+           "B1-002 only a live checked index establishes jump table bounds");
+    }
+  }
   constexpr uint32_t eq = 0x540000c0, ne = 0x540000c1, ret = 0xd65f03c0;
   test(detect({0x31001c1f,eq,0x7100141f,eq,0x7100541f,ne,ret}) &&
        count == 3 && cases[0].case_value == -7 && cases[2].case_value == 21 &&
@@ -309,6 +327,20 @@ static void arm64_switch_contracts() {
        "B1-006 ORR from a nonzero register is not a constant");
   test(!detect({0x31001c1f,eq,0x7100141f,eq,0x7100541f,ne}),
        "B1-006 no fallthrough beyond end of input");
+  // B1-006: B.NE skips the matching case to continue dispatching.
+  // Preserve case 3's fallthrough, but 0x101c compares W0 with 4.
+  test(detect({0x7100041f,0x54000120,0x7100081f,0x54000100,0x71000c1f,0x54000041,
+               0x14000006,0x7100101f,0x54000080,0x52800000,ret,ret,ret,ret}) &&
+       count == 4 && cases[2].target_va == 0x1018 && cases[3].target_va == 0x1030 &&
+       !plan.default_va && !(plan.flags & HEX_SWITCH_FLAG_HAS_DEFAULT),
+       "B1-006 B.NE to another comparison cannot prove a default");
+  test(detect({0x7100041f,eq,0x7100081f,eq,0x71000c1f,0x54000041,
+               ret,nop,0x7100101f,eq,ret,ret}) &&
+       count == 3 && !plan.default_va && !(plan.flags & HEX_SWITCH_FLAG_HAS_DEFAULT),
+       "B1-006 branch past RET to NOP and another comparison");
+  test(detect({0x7100041f,eq,0x7100081f,eq,0x71000c1f,0x54000041,
+               ret,0x52800000,ret}) && count == 3 && plan.default_va == 0x101c,
+       "B1-006 terminal B.NE to a default that returns zero");
   // B1-006: exhaust sf, imm12 and shift. CMN's Z holds precisely
   // for the unique additive inverse modulo 2^width.
   bool exact = true;
