@@ -124,12 +124,35 @@ with `AUTO_WASM_REQUIRED`.
   its own group. Grouped reason rows use header 2 and row columns 4–5
   for group and low vendor confidence.
 
+- `hex_auto_function` stages 18 and 19 use one u32 token per input.
+  Stage 18 takes the prior dictionary size as tail. New IDs are dense
+  and positions for all new edges are returned in input order, including
+  repeated edges within this batch. Stage 4 subtracts the prior size in
+  header word 6 before deduplicating edges by priority. Stage 19 returns
+  0 if the target token in tail was already observed, otherwise 1.
+
 The automatic worker receives a private instruction window with one u32 word
 and two display strings per row. The sender retains the disassembly chunks.
 Only dedicated buffers may be transferred. Manual analysis keeps its original
 chunk and explicit JS interfaces.
 
+### Reexecutable pseudo-C
+
+- `hex_ida_cleanup` operation 23 accepts 1–65536 raw lines in the
+  8 MiB scratch limit. Three u32 words per line precede the NUL-terminated
+  UTF-8 strings. Bits 0–2 mark signature, blank and declaration, bit 5
+  identifies an object line and bit 6 selects the explicit indentation
+  starting at bit 8. The operation masks literals, computes whitespace
+  and emits the operation 14 plan without intermediate text copies to JS.
+
 ### Automatic analysis batches
+
+- `hex_auto_vtable_ranges` mode 4 uses the mode 2 allocation of 32n
+  bytes. Input consists of n f64 start and bound pairs followed by n
+  flag bytes. Bit 0 marks functions with known owners and bit 1 selects
+  size instead of absolute end. Addresses use the existing safe-integer
+  text range. The output plan matches mode 2. Scan pages recover each
+  function address from the original batch base and the relative span.
 
 - `hex_arm64_scan_loop_kills` accepts sparse page events when mode bit 9
   is set. Bits 10–31 give the input length in u32 words. The page starts
@@ -184,6 +207,12 @@ chunk and explicit JS interfaces.
   output triple holds the first matching rule bit, literal length and
   identifier length. Literal and identifier strings follow the triples.
   Zero flags retain mask accumulation.
+- Tree 50 accepts up to 131072 read-modify-write hits with a four-word
+  header, n u64 addresses, n handles, m hash slots, n prior counts if
+  flag 1 is set, and one byte per hit padded to a u32 boundary. Bits 0
+  and 1 mark current and prior clamping. Header word 0 returns the number
+  of distinct addresses. Each output pair is the first ordinal with its
+  clamp bit at 31 and the cumulative count.
 - Tree 42 flag 1 accepts up to 8192 metadata rows in the existing format.
   It emits a count and one word per hit with the row in bits 0–12,
   write, keep and multi flags in bits 17, 20 and 23 and the three

@@ -60,6 +60,23 @@ extern "C" HEX_WASM_EXPORT("hex_auto_vtable_ranges")
 int32_t hex_auto_vtable_ranges(uint8_t* block,U bytes,U n,double va,U length,U tables) {
   if(!valid(block,bytes) || n>262144 || bytes!=32*n || !__builtin_isfinite(va)) return -1;
   auto* rows=reinterpret_cast<Range*>(block);
+  // REG-VTABLE-PACKED (wasm-rtti-xref-pipeline.test.mjs). A known
+  // function at +24 still bounds its predecessor. Preserve the first
+  // duplicate's size before sorting. The final work column protects
+  // flags from the backward expansion of contiguous address pairs.
+  if(tables==4) {
+    const auto* pairs=reinterpret_cast<const double*>(block);
+    auto* flags=block+28*n;
+    __builtin_memcpy(flags,block+16*n,n);
+    for(U i=0;i<n;++i) if(flags[i]>3) return -1;
+    for(U i=n;i;) {
+      --i;
+      const double start=pairs[2*i], value=pairs[2*i+1];
+      const double end=(flags[i]&2) && value>0 ? start+value : value;
+      rows[i]={start,end,U(flags[i]&1),0};
+    }
+    tables=2;
+  }
   // REG-RTTI-SLOT-PLAN. Sections can start above 2^53 and duplicate
   // mappings retain input order. The last matching start wins.
   const bool sections=tables==3;

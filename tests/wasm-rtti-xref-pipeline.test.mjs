@@ -426,3 +426,22 @@ test('REG-RTTI-RANGE-PLAN: nested ranges respect both scan limits and retain sor
   assert.equal(getWasmCallCount('auto_vtable_refs') - before, 2);
   assert.deepEqual([...result.addedByFunction.keys()], [textVa, textVa + 4096n, textVa + 8192n]);
 });
+
+test('REG-VTABLE-PACKED: size hints, known starts and duplicate boundaries survive packed planning', async () => {
+  const { getHexEngineExports } = await import('../js/core/hex-engine-wasm.js');
+  const engine = getHexEngineExports(), size = 32*5;
+  const ptr=engine.hex_engine_scratch_alloc(size), va=0x100000000;
+  try {
+    const nums=new Float64Array(engine.memory.buffer,ptr,10);
+    const flags=new Uint8Array(engine.memory.buffer,ptr+80,5);
+    const data=new Uint32Array(engine.memory.buffer,ptr,size/4);
+    const run=()=>engine.hex_auto_vtable_ranges(ptr,size,5,va,256,4);
+    nums.set([va+40,32,va,0,va+24,0,va+40,0,va+80,va+128]);
+    flags.set([2,0,1,0,4]);
+    assert.equal(run(),-1);
+    flags[4]=0;
+    assert.equal(engine.hex_auto_vtable_ranges(ptr,size-4,5,va,256,4),-1);
+    assert.equal(run(),0x40000003);
+    assert.deepEqual([...data.slice(0,10)],[0,24,40,72,80,128,3,0,128,26]);
+  } finally { engine.hex_engine_scratch_reset(); }
+});

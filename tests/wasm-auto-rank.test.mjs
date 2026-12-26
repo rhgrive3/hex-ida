@@ -1233,3 +1233,87 @@ for (const hook of ['sel','className','metadata','vendor','confidence']) {
     }
   });
 }
+
+test('REG-CALLER-VISITS native admission preserves the order of new duplicates and exact destination IDs', () => {
+  function run(stage, ids, key, bytes=ids.length*4) {
+    return runAutoBatch('auto_function_callers','hex_auto_function',bytes,(invoke,buffer,ptr)=>{
+      const view=new Uint32Array(buffer,ptr,ids.length);
+      view.set(ids);
+      const used=invoke(ptr,bytes,stage,ids.length,key);
+      return used<0 ? null : [used,...view.slice(0,used)];
+    });
+  }
+  // IDs 0..5 were seeds. Both edges to 6 must reach stats before priority sorting.
+  assert.deepEqual(run(18,[5,6,7,6,0],6),[3,1,2,3]);
+  assert.deepEqual(run(18,[6,7,0],8),[0]);
+  assert.equal(run(18,[7],6),null);
+  assert.equal(run(18,[6],6,8),null);
+  assert.deepEqual(run(19,[4,1,3],1),[0]);
+  assert.equal(run(19,[4,1,3],2)[0],1);
+});
+
+test('REG-CALLER-VISITS native traversal waits for stats and site callbacks, then stops before reading later destinations',async()=>{
+  const {autoFunctions}=await import('../js/analysis/auto-function-wasm.js');
+  const {autoEvidence}=await import('../js/analysis/auto-fusion-wasm.js');
+  const {WorkBudget}=await import('../js/platform/work-budget.js');
+  const base=0xfedcba9876543200n, caller=base+6n, next=base+7n;
+  const api=autoFunctions({},goalFromPreset('score'),[]);
+  const candidates=Array.from({length:7},(_,i)=>api.build({addr:base+BigInt(i)}));
+  const byKey=new Map(candidates.map(c=>[c.key,c]));
+  const trace=[], reasons=[], budget=new WorkBudget({units:10});
+  const {evidence}=await import('../js/evidence.js');
+  const prior={to:0n}, target=candidates[6];
+  target.evidence.push(evidence('fn-callee-match',1,prior),
+    evidence('fn-callee-match',1,{get to(){throw new Error('past duplicate');}}));
+  const program={
+    callersOf(addr) {
+      trace.push(addr);
+      if (addr!==base) return [caller,next,base];
+      return [base,base+1n,caller,{addr:caller,kind:'tail',get site(){
+        trace.push('site');
+        prior.to=base;
+        return 99n;
+      }}];
+    },
+    indirectCallersOf:addr=>addr===base ? [next] : [],
+    functionRange:start=>({start,end:start+4n}),
+    statsOf(start) { trace.push('stats:'+start);return {store:Number(trace.length===3)}; },
+  };
+  const opts={program,autoEvidence,callerWorkBudget:budget};
+  const calls=getWasmCallCount('auto_function_callers');
+  const result=api.callers(opts,api,candidates,byKey,reasons,()=>budget.used===2);
+  assert.deepEqual(trace,[base,'stats:'+caller,'stats:'+caller,'stats:'+next,'site',base+1n]);
+  assert.equal(target.evidence.length,2);
+  assert.equal(target.edgeKind,'tail');
+  assert.deepEqual(result.expanded.map(c=>c.addr),[next]);
+  assert.equal(result.expanded[0].evidence[0].code,'fn-callee-candidate');
+  assert.equal(result.partial,true);
+  assert.deepEqual(reasons,['caller-cancelled']);
+  assert.equal(budget.used,2);
+  assert.ok(getWasmCallCount('auto_function_callers')>=calls+3);
+  assert.throws(()=>mode('js',()=>api.callers(opts,api,candidates,byKey,[],()=>false)),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-CALLER-VISITS keeps code and destination types distinct on an incomplete page',async()=>{
+  const {autoFunctions}=await import('../js/analysis/auto-function-wasm.js');
+  const {autoEvidence}=await import('../js/analysis/auto-fusion-wasm.js');
+  const api=autoFunctions({},goalFromPreset('score'),[]);
+  const candidates=Array.from({length:7},(_,i)=>api.build({addr:BigInt(i+1)}));
+  const byKey=new Map(candidates.map(c=>[c.key,c]));
+  const {evidence}=await import('../js/evidence.js');
+  const target=byKey.get('7'), reasons=[];
+  target.evidence.push(evidence('fn-callee-match',1,{to:1}),
+    evidence('fn-callee-candidate',1,{to:1n}),evidence('fn-callee-match',1,{to:2n}));
+  const program={callersOf:addr=>{
+    assert.equal(addr,1n);
+    return Object.assign([7n,7n],{complete:false,incompleteReason:'query-limit'});
+  }};
+  const before=getWasmCallCount('auto_function_callers');
+  const result=api.callers({program,autoEvidence},api,candidates,byKey,reasons,()=>false);
+  assert.equal(target.evidence.length,4);
+  assert.equal(target.evidence[3].code,'fn-callee-match');
+  assert.equal(target.evidence[3].detail.to,1n);
+  assert.deepEqual(result,{partial:true,expanded:[]});
+  assert.deepEqual(reasons,['query-limit']);
+  assert.equal(getWasmCallCount('auto_function_callers'),before+2);
+});

@@ -150,7 +150,7 @@ int32_t hex_auto_function_labels(uint8_t* block,U bytes,U n,U goal,U vendor,doub
 }
 
 namespace {
-enum Stage : U { Reasons,Seeds,Frontier,Admission,Edges,Expanded,Verify,Relay,Anchors,Shapes,Strengths,Location,Ranked,Thin,Local,Merge,MergeLabels,Owners };
+enum Stage : U { Reasons,Seeds,Frontier,Admission,Edges,Expanded,Verify,Relay,Anchors,Shapes,Strengths,Location,Ranked,Thin,Local,Merge,MergeLabels,Owners,CallerVisits,CallerEvidence };
 struct Row {
   double f[16];
   double& operator[](U i) { return f[i]; }
@@ -186,7 +186,27 @@ double strength(double kind,double value) {
 extern "C" HEX_WASM_EXPORT("hex_auto_function")
 int32_t hex_auto_function(uint8_t* block,U bytes,U stage,U count,U tail) {
   if(!valid(block,bytes) || (stage!=MergeLabels && count>64000) || tail>1000000 ||
-     stage>Owners) return -1;
+     stage>CallerEvidence) return -1;
+  // REG-CALLER-VISITS (tests/wasm-auto-rank.test.mjs). The packet holds
+  // dense address IDs. With six seeds, [5,6,7,6,0] must request stats
+  // for positions 1,2,3. Either edge to 6 could turn out to be a writer.
+  if(stage==CallerVisits || stage==CallerEvidence) {
+    if(bytes!=4*count) return -1;
+    auto* ids=reinterpret_cast<U*>(block);
+    if(stage==CallerEvidence) {
+      // Prior observations of the same code, after the edge site read.
+      for(U i=0;i<count;++i) if(ids[i]==tail) return 0;
+      return 1;
+    }
+    U next=tail,used=0;
+    for(U i=0;i<count;++i) {
+      const U id=ids[i];
+      if(id>next) return -1;
+      if(id==next) ++next;
+      if(id>=tail) ids[used++]=i;
+    }
+    return used;
+  }
   // REG-FN-MERGE (tests/wasm-auto-rank.test.mjs). A second ranked row
   // can add "B" to ["A","A"]. Leave that original array intact and
   // return positions of first unseen texts from the incoming row only.
@@ -387,12 +407,17 @@ int32_t hex_auto_function(uint8_t* block,U bytes,U stage,U count,U tail) {
     });
     h[5]=0;
     // The last work array is now a set keyed by compact address ID.
-    if(stage==Edges) __builtin_memset(order+count,0,count*4);
+    if(stage==Edges) {
+      if(!valid_count(h[6],1000000)) return -1;
+      __builtin_memset(order+count,0,count*4);
+    }
     for(U i=0;i<count;++i) {
       auto& r=data[order[i]];
       if(stage==Edges) {
-        if(!valid_count(r[5],count-1)) return -1;
-        auto& seen=order[count+static_cast<U>(r[5])];
+        // Compact only the current adjacency list, after stable priority sort.
+        const double id=r[5]-h[6];
+        if(!valid_count(id,count-1)) return -1;
+        auto& seen=order[count+static_cast<U>(id)];
         if(seen) continue;
         seen=1;
         if(h[0]>=h[1]) { h[5]=1;break; }

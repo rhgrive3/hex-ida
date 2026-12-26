@@ -1210,6 +1210,7 @@ int32_t hex_ida_cleanup(uint32_t* buffer,uint32_t bytes,uint32_t n,uint32_t leng
   }
   if (pos!=end) return -1;
   if (op==14) return unitPlan(a,rows,n);
+  if (op==23) return maskedUnitPlan(a,rows,n);
   if (op==22) {
     // REG-IDA-NATIVE-STRUCT-ARG: typedefs follow the prelude but must
     // precede the outer Allman signature. Never insert at a control block.

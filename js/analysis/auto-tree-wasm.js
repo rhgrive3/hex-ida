@@ -1249,36 +1249,55 @@ function intervals(items) {
 }
 
 function readRmw(o, intervals) {
-  const hits = [], sites = [];
+  const hits = [], addresses = [], sites = [];
   for (const source of [o.rmw, o.x86Rmw]) {
     for (const hit of (Array.isArray(source) ? source : source?.hits ?? [])) {
       if (!hit || typeof hit !== 'object') continue;
-      const entry = { va: address(hit.fnVa ?? hit.addr ?? hit.funcVa), hit };
-      hits.push(entry);
-      if (entry.va == null) {
+      const va = address(hit.fnVa ?? hit.addr ?? hit.funcVa);
+      if (va == null) {
         const off = address(hit.loadOff ?? hit.storeOff ?? hit.arithOff);
-        if (off != null) sites.push({ off, hit: entry });
+        if (off == null) continue;
+        sites.push({ off, hit: hits.length });
       }
+      hits.push(hit);
+      addresses.push(va);
     }
   }
-  resolveSites(sites, { functions: intervals, textVa: o.textVa }, (va, entry) => { entry.va = va; });
+  resolveSites(sites, { functions: intervals, textVa: o.textVa }, (va, i) => { addresses[i] = va; });
   const result = new Map();
-  for (let base = 0; base < hits.length; base += 32768) {
-    const ids = new Map(), rows = [];
-    for (const { va, hit } of hits.slice(base, base + 32768)) {
+  for (let base = 0; base < hits.length; base += 131072) {
+    // REG-TREE-RMW. Snapshot clamped getters before borrowing scratch.
+    // Later pages include prior totals. WASM chooses the first row per VA.
+    const size = Math.min(131072, hits.length - base);
+    const keys = new BigUint64Array(size), clamp = new Uint8Array(size);
+    const counts = result.size ? new Uint32Array(size) : null;
+    let n = 0;
+    for (let i = base; i < base + size; ++i) {
+      const va = addresses[i];
       if (va == null) continue;
-      if (!ids.has(va)) ids.set(va, ids.size);
-      rows.push(ids.get(va), Number(!!hit.clamped));
+      keys[n] = va;
+      clamp[n] = Number(!!hits[i].clamped);
+      if (counts) {
+        const previous = result.get(va);
+        counts[n] = previous?.count ?? 0;
+        clamp[n] |= Number(!!previous?.clamped) << 1;
+      }
+      ++n;
     }
-    if (!rows.length) continue;
-    const data = new Uint32Array(ids.size * 2 + rows.length);
-    for (const [va, i] of ids) {
-      data[i * 2] = result.get(va)?.count;
-      data[i * 2 + 1] = Number(result.get(va)?.clamped);
-    }
-    data.set(rows, ids.size * 2);
-    const out = call(data, 12, ids.size, rows.length / 2);
-    for (const [va, i] of ids) result.set(va, { count: out[i * 2], clamped: !!out[i * 2 + 1] });
+    if (!n) continue;
+    const slots = 2 ** Math.ceil(Math.log2(Math.max(16, 2 * n)));
+    const end = 4 + 3 * n + slots, flags = end + (counts ? n : 0);
+    const bytes = 4 * (flags + Math.ceil(n / 4));
+    const out = requireAutoBatch('auto_tree.50', 'hex_auto_tree', bytes, (run, memory, ptr) => {
+      const data = new Uint32Array(memory, ptr, bytes / 4);
+      new BigUint64Array(memory, ptr + 16, n).set(keys.subarray(0, n));
+      if (counts) data.set(counts.subarray(0, n), end);
+      new Uint8Array(memory, ptr + 4 * flags, n).set(clamp.subarray(0, n));
+      if (run(ptr, bytes, 50, n, slots, Number(!!counts)) || data[0] > n) return null;
+      return data.slice(4, 4 + 2 * data[0]);
+    });
+    for (let i = 0; i < out.length; i += 2)
+      result.set(keys[out[i] & 0x7fffffff], { count: out[i + 1], clamped: !!(out[i] >>> 31) });
   }
   return result;
 }

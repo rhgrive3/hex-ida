@@ -459,3 +459,53 @@ test('REG-10178-DWARF-MACROS: a standard macro cannot replace an argument',async
     assert.deepEqual(debugLayoutsWasm(lines,options),lines,name);
   }
 });
+
+test('REG-IDA-UNIT-MASK: one planning batch preserves literal braces, source rows and blank lines',()=>{
+  const input=['int f(int n)', '', '{','    puts("日本語 }"); // }','    return n;', '}']
+    .map((text,row)=>({text,row,addr:4096+4*row}));
+  const expected={applied:true,lines:[0,2,3,4,5].map(row=>({
+    ...input[row],text:input[row].text.trim(),kind:row===0?'sig':'stmt',indent:row===3||row===4?1:0,
+  }))};
+  for (const autoWasm of [true,false]) {
+    const before=getWasmCallCount('ida_unit'), mask=getWasmCallCount('ida_mask_lines');
+    assert.deepEqual(idaStyleLines(input,{autoWasm,reexecutable:true}),expected);
+    assert.equal(getWasmCallCount('ida_mask_lines'),mask+1);
+    assert.equal(getWasmCallCount('ida_unit'),before);
+  }
+  const strict={autoWasm:true,reexecutable:true};
+  for (const bad of ['x\0y','\ud800','int\u00a0x;', '""'.repeat(257)]) {
+    assert.throws(()=>idaStyleLines([...input,bad],strict),{code:'AUTO_WASM_REQUIRED'});
+  }
+  const before=getWasmCallCount('ida_mask_lines');
+  assert.throws(()=>idaStyleLines(input,{...strict,_engine:'js'}),{code:'AUTO_WASM_REQUIRED'});
+  assert.match(idaStyleLines(input,{reexecutable:true,_engine:'js'}).lines.map(line=>line.text).join('\n'),/return n;/);
+  assert.equal(getWasmCallCount('ida_mask_lines'),before);
+});
+
+test('REG-IDA-UNIT-MASK: raw plans match the two-call planner for string and object input',async()=>{
+  const {maskLinesWasm,unitPlanWasm}=await import('../js/decompiler/ida-batch-wasm.js');
+  const {detectIndentUnit,lineIndent,lineText}=await import('../js/decompiler/ida-style-lines.js');
+  const opts={autoWasm:true};
+  const source=['static int live(int a);','extern uint32_t global_AB;','static int main(int x) {',
+    '  return x;', '}', '\uFEFFint main(int x)\u00a0','\t','{','  if (x) {','    int x = 2;',
+    '    puts("}"); // }','  }','\treturn live(x);','}'];
+  const objects=source.map((text,row)=>({text,row,indent:row===9?2:undefined,kind:row===9?'decl':'stmt'}));
+  for (const lines of [source,objects,['int f() {','  __hex_state = 1;', '\t{','  }','}']]) {
+    const texts=lines.map(lineText);
+    const masks=maskLinesWasm(texts.map(text=>text.trim()),opts);
+    const unit=lines===objects?4:detectIndentUnit(lines);
+    const records=masks.map(({code},i)=>({code,kind:lines[i].kind,blank:texts[i].trim()==='',
+      indent:lineIndent(lines[i],texts[i],unit)}));
+    const expected=unitPlanWasm(records,lines,opts);
+    assert.ok(expected.plans.length);
+    const actual=unitPlanWasm(null,lines,opts);
+    assert.deepEqual(actual,expected);
+    assert.equal(actual.lines[0],lines[0]);
+  }
+  assert.equal(unitPlanWasm(null,Array(65537).fill(''),opts),null);
+  const before=getWasmCallCount('ida_mask_lines');
+  const stopped=decompile({architecture:'arm64',instructions:[{word:0xd65f03c0,row:0,address:0x1000n}]},
+    {...opts,shouldAbort:()=>true});
+  assert.equal(stopped.aborted,true);
+  assert.equal(getWasmCallCount('ida_mask_lines'),before);
+});

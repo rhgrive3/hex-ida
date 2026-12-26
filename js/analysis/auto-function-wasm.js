@@ -19,9 +19,9 @@ const structure = ['fn-writes-field', 'fn-field-rmw-clamped', 'fn-field-rmw', 'f
   'fn-string-relay', 'fn-caller-write-target', 'fn-name-match', 'fn-owner-class'];
 const kinds = ['', 'direct', 'indirect-resolved', 'tail'];
 const W = 16;
-const mode = { reasons:0, seeds:1, frontier:2, admission:3, edges:4, expanded:5,
+const mode = { reasons:0, seeds:1, frontier:2, edges:4, expanded:5,
   verify:6, relay:7, anchors:8, shapes:9, location:11, ranked:12, thin:13, local:14,
-  merge:15, mergeLabels:16, owners:17 };
+  merge:15, mergeLabels:16, owners:17, visits:18, prior:19 };
 
 // Scratch is never live across a ProgramIndex query, owner lookup or evidence
 // factory call. The indirection vector carries native selections and ordering.
@@ -44,6 +44,22 @@ function batch(command, rows, inputs = [], extra = []) {
     return {i,r:data.subarray((i+1)*W,(i+2)*W)};
   });
   return {header:data.subarray(0,W), selected};
+}
+function token(ids,key) {
+  let id=ids.get(key);
+  if (id===undefined) ids.set(key,id=ids.size);
+  return id;
+}
+function idBatch(command,ids,key) {
+  const merge=command===mode.mergeLabels, n=ids.length, size=n*(merge?8:4);
+  const domain=merge ? 'auto_function_merge' : 'auto_function_callers';
+  return requireAutoBatch(domain,'hex_auto_function',size,(run,buffer,ptr)=>{
+    const view=new Uint32Array(buffer,ptr,n);
+    view.set(ids);
+    const used=merge ? run(ptr,size,command,key,n) : run(ptr,size,command,n,key);
+    if (command===mode.prior) return used===0 || used===1 ? used : null;
+    return used<0 || used>(merge?n-key:n) ? null : view.slice(0,used);
+  });
 }
 function scalar(v) { return typeof v === 'number' ? v : NaN; }
 // REG-FN-MERGE. Pack entire label lists together, never split a
@@ -95,9 +111,8 @@ function labels(groups, flags, total, describe) {
       const text=s?.text;
       const type=text==null ? 0 : typeof text==='string' ? 1 : 2;
       const body=type===1 ? text : '';
-      if (!ids.has(text)) ids.set(text,ids.size);
       size+=41+body.length*2;
-      return {body,type,id:ids.get(text),users:s?.users==null ? 0 : scalar(s.users),score:scalar(s?.score),
+      return {body,type,id:token(ids,text),users:s?.users==null ? 0 : scalar(s.users),score:scalar(s?.score),
         group,i,start:i ? 0 : 1 | +!!role<<1 | vendor<<2};
     });
     if (bytes+size>8388608 || rows.length+block.length>100000) flush();
@@ -137,8 +152,7 @@ function shapeSeeds(o, list) {
       ?? o.symbols?.functionStartAt?.(addr) ?? addr;
     const fn = address(start);
     if (fn == null) continue;
-    if (!ids.has(fn)) ids.set(fn,ids.size);
-    sites.push({sh,addr:fn,id:ids.get(fn)});
+    sites.push({sh,addr:fn,id:token(ids,fn)});
   }
   const out = new Map();
   for (const {i,r} of batch(mode.shapes,sites.map(s => [s.id,s.sh.score ?? 0.7])).selected) {
@@ -185,33 +199,21 @@ function appendLabels(target, incoming) {
   let at = 0;
   for (const list of [target,incoming]) for (const item of list) {
     if (at>=target.length && !item) { texts[at++]=0xffffffff; continue; }
-    const text = item?.text;
-    if (!ids.has(text)) ids.set(text,ids.size);
-    texts[at++] = ids.get(text);
+    texts[at++] = token(ids,item?.text);
   }
-  const existing = target.length;
-  const order = requireAutoBatch('auto_function_merge','hex_auto_function',8*n,(run,buffer,ptr) => {
-    const view = new Uint32Array(buffer,ptr,n);
-    view.set(texts);
-    const count = run(ptr,8*n,mode.mergeLabels,existing,n);
-    return count < 0 || count > n-existing ? null : view.slice(0,count);
-  });
+  const order=idBatch(mode.mergeLabels,texts,target.length);
   for (const i of order) target.push(incoming[i]);
 }
 
 function attachOwners(pending) {
   if (!pending.length) return;
   const ids = new Map(), extra = [];
-  function token(name) {
-    if (!ids.has(name)) ids.set(name,ids.size);
-    return ids.get(name);
-  }
   const rows = pending.map(({candidate,seed}) => {
     const at = extra.length;
     for (const [i,e] of candidate.evidence.entries()) {
-      if (e.code==='fn-owner-class') extra.push(token(e.detail?.className),+(e.detail?.via==='cxx-rtti'),i);
+      if (e.code==='fn-owner-class') extra.push(token(ids,e.detail?.className),+(e.detail?.via==='cxx-rtti'),i);
     }
-    return [(extra.length-at)/3,token(seed.className)];
+    return [(extra.length-at)/3,token(ids,seed.className)];
   });
   for (const {i,r} of batch(mode.owners,rows,[],extra).selected) {
     const {candidate,seed,strength} = pending[i];
@@ -253,8 +255,7 @@ function plainInputs(c,owner) {
 function mergeFunctions(api,o,goal,shapes,rtti,stringsByFunc,candidates,byKey) {
   const ids = new Map(), rows = [];
   function add(key,kind,score) {
-    if (!ids.has(key)) ids.set(key,ids.size);
-    rows.push([ids.get(key),kind,scalar(score)]);
+    rows.push([token(ids,key),kind,scalar(score)]);
   }
   const ranked = [], indices=[], sources=[], pending=[];
   function publish(i,candidate) {
@@ -386,6 +387,22 @@ export function autoFunctions(o, goal, ranked) {
   return {build,inputs,universe,canBatch,project,preload,verify,relay,mergeFunctions,shapeSeeds,callers,localCores};
 }
 
+// REG-CALLER-VISITS (tests/wasm-auto-rank.test.mjs). A site getter can
+// change the prior destination. Preserve strict key types and stop before
+// invoking another destination getter when the current packet matches.
+function freshEvidence(candidate,item) {
+  const keys=new Map([[item.detail.to,0]]), ids=[];
+  for (const e of candidate.evidence) if (e.code===item.code) {
+    const d=e.detail, field=d && Object.getOwnPropertyDescriptor(d,'to');
+    if (ids.length && (!field || field.get)) {
+      if (!idBatch(mode.prior,ids,0)) return false;
+      ids.length=0;
+    }
+    ids.push(token(keys,d?.to));
+  }
+  return !ids.length || idBatch(mode.prior,ids,0);
+}
+
 // ProgramIndex owns the adjacency lists and their work budget. Keep those
 // callbacks outside scratch. Each native step admits edges before stats I/O,
 // then orders and deduplicates the returned rows and scores their paths.
@@ -405,7 +422,10 @@ function callers(o, api, candidates, byKey, reasons, cancelled) {
   let frontier = seed.selected.map(({i,r}) => ({
     addr:candidates[i].addr, name:candidates[i].name, write:r[4], odds:r[5], proven:1,
   }));
-  const visited = new Set(frontier.map(n => n.addr.toString()));
+  // Each complete adjacency list admits every new address exactly once.
+  // Truncation ends traversal, so all IDs from previous lists are visited.
+  const ids=new Map();
+  for (const n of frontier) token(ids,n.addr.toString());
   const expanded = [], dirty = new Set();
   let partial = false, nodes = 0;
   const stop = reason => { partial = true; if (reason) reasons.push(reason); };
@@ -428,43 +448,46 @@ function callers(o, api, candidates, byKey, reasons, cancelled) {
         stop(indirect.incompleteReason);
         if (exhausted) stop('caller-work-budget');
       }
-      const edges = [];
+      const edges=[], tokens=[], first=ids.size;
       function append(list, fallback) {
         for (const edge of list) {
           const addr = address(typeof edge === 'object' ? edge?.addr : edge);
           if (addr == null) continue;
           const kind = edge?.kind || edge?.edgeKind || fallback;
-          edges.push({edge,addr,kind,key:addr.toString()});
+          const key=addr.toString();
+          tokens.push(token(ids,key));
+          edges.push({edge,addr,kind,key,stats:null,name:null});
         }
       }
       append(direct,'direct');
       append(indirect,'address-taken');
       if (direct.length || indirect.length) byKey.get(node.addr.toString()).hasExpandedCallers = true;
-      const admitted = batch(mode.admission,edges.map(e => [+(e.addr===node.addr),+visited.has(e.key)]));
-      const ids = new Map();
-      const available = admitted.selected.map(({i}) => {
-        const e = edges[i], range = program.functionRange?.(e.addr);
-        const stats = range && typeof program.statsOf === 'function' ? program.statsOf(range.start,range.end) : null;
-        if (!ids.has(e.addr)) ids.set(e.addr,ids.size);
-        return {...e,stats};
-      });
-      const step = batch(mode.edges,available.map(e => [...columns(e.addr),e.stats?.store,
-        e.stats?.atomic,kinds.indexOf(e.kind),ids.get(e.addr)]),[nodes,nodeBudget,node.proven,hop,node.odds]);
-      nodes = step.header[0];
+      const admitted=tokens.length ? idBatch(mode.visits,tokens,first) : [];
+      if (!admitted.length) { if (partial) break; continue; }
+      for (const i of admitted) {
+        const e=edges[i], range=program.functionRange?.(e.addr);
+        if (range && typeof program.statsOf==='function') e.stats=program.statsOf(range.start,range.end);
+      }
+      const step=batch(mode.edges,Array.from(admitted,i=>{
+        const e=edges[i];
+        return [...columns(e.addr),e.stats?.store,e.stats?.atomic,kinds.indexOf(e.kind),tokens[i]];
+      }),[nodes,nodeBudget,node.proven,hop,node.odds,0,first]);
+      nodes=step.header[0];
       if (step.header[5]) stop('caller-node-budget');
-      const selected = step.selected.map(({i,r}) => {
-        const e = available[i];
-        return {...e,r,name:o.symbols?.nameAt?.(e.addr) || null};
-      });
-      api.preload(selected.map(e => e.name));
-      for (const {edge,key,addr,stats,name,kind,r} of selected) {
-        visited.add(key);
+      api.preload(step.selected.map(({i})=>{
+        const e=edges[admitted[i]];
+        e.name=o.symbols?.nameAt?.(e.addr) || null;
+        return e.name;
+      }));
+      for (const {i,r} of step.selected) {
+        const {edge,key,addr,stats,name,kind}=edges[admitted[i]];
         const code = r[8] ? 'fn-callee-match' : 'fn-callee-candidate';
         const item = evidence(code,r[9],{
           to:node.addr,toName:node.name || null,site:edge?.site ?? null,hop,edgeKind:kind,
           confidence:r[8] ? 'proven' : 'candidate',candidate:!r[8],via:hop+'-hop-'+kind,
         });
-        let cand = byKey.get(key);
+        const existing=byKey.get(key);
+        let cand=existing;
         if (!cand) {
           cand = api.build({addr,name,stats,reasons:[],strings:[]});
           cand.hasWriteStats = !!r[6];
@@ -475,7 +498,7 @@ function callers(o, api, candidates, byKey, reasons, cancelled) {
         cand.hop ??= hop;
         cand.edgeKind ||= kind;
         if (r[6]) cand.hasWriteStats = true;
-        if (!cand.evidence.some(e => e.code===code && e.detail?.to===node.addr)) {
+        if (!existing || freshEvidence(cand,item)) {
           cand.evidence.push(item);
           dirty.add(cand);
         }
@@ -568,8 +591,7 @@ function localCores(candidates, o) {
     }));
     for (const {i:index,size} of localRows(neighbors,c.name)) {
       const row = neighbors[index];
-      if (!candidatesByAddress.has(row.addr)) candidatesByAddress.set(row.addr,candidatesByAddress.size);
-      all.push({c,addr:row.addr,id:candidatesByAddress.get(row.addr),size,callees:calleeCount(row,200)});
+      all.push({c,addr:row.addr,id:token(candidatesByAddress,row.addr),size,callees:calleeCount(row,200)});
     }
   }
   const values = all.map(row => [row.id,row.size,row.callees,...columns(row.addr),...columns(row.c.addr)]);

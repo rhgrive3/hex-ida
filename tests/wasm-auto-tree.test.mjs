@@ -1298,3 +1298,50 @@ test('REG-TREE-QUEUE-COLUMNS: keep a duplicate function tail in bounded native s
   assert.equal(result.byFunction.has(0n), true);
   assert.equal(getWasmCallCount('auto_tree.25') - before, 4);
 });
+
+test('REG-TREE-RMW: native VA groups keep first order, counts and clamp across sources and pages', () => {
+  const last = 0xffffffffffffffffn;
+  const rmw = Array(131072).fill({ fnVa: last });
+  rmw[1] = { storeOff: 4 };
+  rmw[2] = { fnVa: 0n, clamped: true };
+  let calls = 0;
+  const late = { addr: last, get clamped() {
+    ++calls;
+    assert.deepEqual(autoTree.split('A::B', 4), ['A', 'B']);
+    return true;
+  } };
+  const before = getWasmCallCount('auto_tree.50');
+  const result = checkNames({ rmw, functions: [{ start: base, size: 12n }], textVa: base,
+    x86Rmw: { hits: [{ arithOff: 40 }, late, { funcVa: 0n }, { fnVa: last }, { addr: base }] } });
+  assert.equal(calls, 2);
+  assert.deepEqual([...result.byFunction.keys()], [last, base, 0n]);
+  const reasons = va => result.byFunction.get(va).naming.reasons.join();
+  assert.match(reasons(last), /RMW 131072件・クランプあり/);
+  assert.match(reasons(0n), /RMW 2件・クランプあり/);
+  assert.match(reasons(base), /RMW 2件\)/);
+  assert.equal(getWasmCallCount('auto_tree.50') - before, 2);
+});
+
+test('REG-TREE-RMW: reject malformed columns and return only first rows with their totals', () => {
+  const ex = getHexEngineExports(), n = 5, slots = 16, offset = 4 + n * 3 + slots;
+  const bytes = 4 * (offset + n + 2), ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, bytes / 4);
+    const clamp = new Uint8Array(ex.memory.buffer, ptr + 4 * (offset + n), n);
+    const run = (size = bytes, rows = n, capacity = slots, prior = 1) =>
+      ex.hex_auto_tree(ptr, size, 50, rows, capacity, prior);
+    new BigUint64Array(ex.memory.buffer, ptr + 16, n).set([base, 0n, base, 1n, base]);
+    data.set([8, 2, 8, 0, 8], offset);
+    clamp.set([0, 2, 0, 0, 1]);
+    assert.equal(run(bytes - 4), -1);
+    assert.equal(run(bytes, 0xffffffff), -1);
+    assert.equal(run(bytes, n, 0xffffffff), -1);
+    assert.equal(run(bytes, n, slots, 2), -1);
+    clamp[0] = 4;
+    assert.equal(run(), -1);
+    clamp[0] = 0;
+    assert.equal(run(), 0);
+    assert.equal(data[0], 3);
+    assert.deepEqual([...data.slice(4, 10)], [0x80000000, 11, 0x80000001, 3, 3, 1]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});

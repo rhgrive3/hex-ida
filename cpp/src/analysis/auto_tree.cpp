@@ -1719,6 +1719,39 @@ bool intervals(U* p,U words,U n,U last,U extended) {
   return true;
 }
 
+// REG-TREE-RMW (tests/wasm-auto-tree.test.mjs). A late x86 hit can
+// clamp an earlier ARM hit. Use the first VA ordinal for both columns,
+// applying the previous page's total just once. After the join the VA
+// pairs are dead and can hold [first row | clamp bit, count] in order.
+bool rmw_snapshot(U* p,U words,U n,U slots,U prior) {
+  if (!n || n>131072 || slots>words || prior>1) return false;
+  const U end=4+3*n+slots;
+  if (end+prior*n+(n+3)/4!=words) return false;
+  const U* counts=p+end;
+  const auto* clamp=reinterpret_cast<const uint8_t*>(counts+prior*n);
+  p[0]=p[1]=p[2]=0;
+  p[3]=n;
+  if (!address_snapshot(p,end,n,0,0)) return false;
+  U* rows=p+4;
+  U* handles=rows+2*n;
+  U used=0;
+  for (U i=0;i<n;++i) {
+    if (clamp[i]>(prior?3:1)) return false;
+    const U first=handles[i]-1;
+    if (first==i) {
+      handles[i]=used;
+      rows[2*used]=i;
+      rows[2*used+1]=prior ? counts[i] : 0;
+      ++used;
+    }
+    const U index=handles[first];
+    if (clamp[i]) rows[2*index]|=1u<<31;
+    ++rows[2*index+1];
+  }
+  p[0]=used;
+  return true;
+}
+
 bool rmw(U* p,U words,U groups,U n) {
   if (groups>words/2 || n>(words-groups*2)/2) return false;
   U* hits=p+groups*2;
@@ -1937,6 +1970,7 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 10: ok=unique_labels(ptr,words,n,m,flags); break;
     case 11: ok=caller_owners(ptr,words,n,m); break;
     case 12: ok=rmw(ptr,words,n,m); break;
+    case 50: ok=rmw_snapshot(ptr,words,n,m,flags); break;
     case 13: ok=flags<=2 && unify(ptr,words,n,m,flags); break;
     case 14: ok=backing(ptr,words,n,flags); break;
     case 15: ok=summary(ptr,words,n); break;
