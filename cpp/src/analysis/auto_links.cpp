@@ -213,21 +213,34 @@ int32_t hex_auto_merge_calls(uint8_t* block, uint32_t bytes, uint32_t nodes,
   // rows than it contains: [8,24) and [16,40) both see the site at 20.
   const bool stream = kinds & 4u;
   const bool more = kinds & 8u;
-  const auto kind_bytes = (kinds & 1u) ? calls : 0u;
+  const bool resident = kinds & 16u;
+  const bool indexed = kinds & 32u;
+  const uint32_t marks = indexed ? 2*nodes : 0;
   const auto count = stream ? nodes : rows;
   const auto top_bytes = (kinds & 2u) ? count : 0u;
   if (!valid(block, bytes, stream ? 8388608 : 4194304) || !nodes || nodes > 262144 ||
       rows > 16384 || first > nodes || rows > nodes - first || !calls || calls > 65536 ||
-      (!rows && (!stream || first != nodes)) || capacity > 98304 || kinds > 15 || (more && !stream) ||
-      bytes != (nodes + count + 2 * calls + capacity) * 8 + kind_bytes + top_bytes + (stream ? 16 : 0)) return -1;
+      (!rows && (!stream || first != nodes)) || capacity > 98304 || kinds > 63 || (indexed && !resident) ||
+      ((more || resident) && !stream)) return -1;
+  // REG-CALL-RESIDENT (wasm-auto-links.test.mjs). A short last
+  // window must not move the target, kind or carry columns. Keep the
+  // unread suffix in the same lease even if no caller was admitted.
+  const uint32_t fixed=(nodes+count+capacity)*8+top_bytes+marks+(stream ? 16 : 0);
+  const uint32_t stride=(kinds & 1u) ? 17 : 16;
+  if (bytes<fixed) return -1;
+  const uint32_t width=resident ? (bytes-fixed)/stride : calls;
+  if (width<calls || width>65536 || (more && width!=calls) || bytes!=fixed+stride*width) return -1;
+  const uint32_t kind_bytes=(kinds & 1u) ? width : 0;
   const auto* starts = reinterpret_cast<const uint64_t*>(block);
   const auto* ends = starts + nodes + (stream ? first : 0);
   const auto* from = starts + nodes + count;
-  const auto* to = from + calls;
-  auto* src = reinterpret_cast<uint32_t*>(block + (nodes + count + 2 * calls) * 8);
+  const auto* to = from + width;
+  auto* src = reinterpret_cast<uint32_t*>(block + (nodes + count + 2 * width) * 8);
   auto* dst = src + capacity;
   auto* cursor = dst + capacity;
-  const auto* kind = reinterpret_cast<const uint8_t*>(cursor + (stream ? 4 : 0));
+  auto* flags=reinterpret_cast<uint8_t*>(cursor + (stream ? 4 : 0));
+  auto* mark=reinterpret_cast<uint16_t*>(flags);
+  const auto* kind = flags+marks;
   const auto* top = kind + kind_bytes + (stream && top_bytes ? first : 0);
   if (stream) {
     const auto boundary = *reinterpret_cast<const uint64_t*>(cursor);
@@ -249,6 +262,7 @@ int32_t hex_auto_merge_calls(uint8_t* block, uint32_t bytes, uint32_t nodes,
     rows=admitted;
   }
   uint32_t used = 0, pos = 0;
+  if (indexed) __builtin_memset(mark,0,marks);
   uint16_t stamp[512] = {};
   uint64_t seen[512];
   for (uint32_t i = 0; i < rows; ++i) {
@@ -261,21 +275,40 @@ int32_t hex_auto_merge_calls(uint8_t* block, uint32_t bytes, uint32_t nodes,
     // REG-CALL-CARRY. Enforce the same wire contract during the join.
     if (top_bytes && (top[i]>1 || (top[i] && end))) return -1;
     const bool at_top = top_bytes && top[i];
-    for (uint32_t k = pos; k < calls && (at_top || from[k] < end) && distinct < kFanout; ++k) {
+    for (uint32_t k = pos; k < calls && (at_top || from[k] < end) && (indexed || distinct < kFanout); ++k) {
       if (kind_bytes && kind[k] > 2) continue;
       const auto target = to[k];
-      uint32_t slot = static_cast<uint32_t>(((target >> 2) * 2654435761u) >> 23) & 511u;
-      while (stamp[slot] == i + 1 && seen[slot] != target) slot = (slot + 1) & 511u;
-      if (stamp[slot] == i + 1) continue;
-      stamp[slot] = static_cast<uint16_t>(i + 1);
-      seen[slot] = target;
-      ++distinct;
+      // REG-CALL-RESIDENT / REG-MCP-AARCH64-ELF-FANOUT. Ordinary
+      // reports count off-index targets toward the 200-address limit.
+      // Uncapped graphs need only the first occurrence of each known VA.
+      if (!indexed) {
+        uint32_t slot = static_cast<uint32_t>(((target >> 2) * 2654435761u) >> 23) & 511u;
+        while (stamp[slot] == i + 1 && seen[slot] != target) slot = (slot + 1) & 511u;
+        if (stamp[slot] == i + 1) continue;
+        stamp[slot] = static_cast<uint16_t>(i + 1);
+        seen[slot] = target;
+        ++distinct;
+      }
       const auto v = lower_bound(starts, nodes, target);
       if (v >= nodes || starts[v] != target) continue;
+      if (indexed) {
+        if (mark[v]==i+1) continue;
+        mark[v]=static_cast<uint16_t>(i+1);
+      }
       if (used == capacity) return -1;
       src[used] = first + i;
       dst[used] = v;
       ++used;
+    }
+  }
+  if (resident && cursor[3] && cursor[3]<calls) {
+    const auto drop=cursor[3], keep=calls-drop;
+    auto* input=block+(nodes+count)*8;
+    __builtin_memmove(input,input+8*drop,8*keep);
+    input+=8*width;
+    __builtin_memmove(input,input+8*drop,8*keep);
+    if (kind_bytes) {
+      __builtin_memmove(flags+marks,flags+marks+drop,keep);
     }
   }
   return static_cast<int32_t>(used);

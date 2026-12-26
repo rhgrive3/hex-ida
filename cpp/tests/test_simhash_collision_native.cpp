@@ -4,7 +4,10 @@
 #include <unordered_set>
 #include <vector>
 
-#include "../src/analysis/func_fingerprint_wasm.cpp"
+#include "arm64_insn_bits.hpp"
+
+// Link the same shared scanner used by the native verification candidate.
+extern "C" uint32_t hex_fingerprint_arm64_func(const uint8_t*, uint32_t, uint8_t*);
 
 namespace {
 

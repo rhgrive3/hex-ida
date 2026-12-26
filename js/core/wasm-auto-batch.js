@@ -1,7 +1,9 @@
 // @ts-check
 import { getHexEngineExports, getHexEngineWasmModule } from './hex-engine-wasm.js';
 import { getEngineMode, recordFallback, recordWasmCall } from './hex-engine-bridge.js';
-import { isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
+import { autoWasmRequired, isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
+
+export { autoWasmRequired };
 
 // Borrow one contiguous scratch block per synchronous batch. Callers must
 // snapshot caller-owned data before entry, run no callbacks while borrowing
@@ -45,13 +47,6 @@ export function requireAutoBatch(domain, name, size, call) {
   return autoWasmRequired(domain, name);
 }
 
-/** @returns {never} */
-export function autoWasmRequired(domain, operation) {
-  throw Object.assign(new Error(`自動解析用の WASM 処理を実行できませんでした（${domain}）。ページを再読み込みして再試行してください。`), {
-    code: 'AUTO_WASM_REQUIRED', domain, operation,
-  });
-}
-
 // REG-OWNER-RESIDENT. A single private instance of the validated module
 // holds the last immutable extent table. Other analyses can reset shared
 // scratch between queries. Never retain the table object or a caller view.
@@ -72,12 +67,12 @@ export function queryOwnerTable(table, requests, strings=false) {
 
 // As with runAutoBatch, only private packet code may run during the
 // lease. Never invoke a provider or expose a view of resident memory.
-export function withOwnerTable(table,bytes,op,call) {
-  const domain='auto_structure.'+op, name='hex_auto_structure';
+export function withOwnerTable(table,bytes,op,call,xref=false) {
+  const domain=xref?'auto_xref.resident':'auto_structure.'+op, name=xref?'hex_auto_xref':'hex_auto_structure';
   if (getEngineMode()==='js') autoWasmRequired(domain,name);
   const {rows,data}=table;
   const offset=rows.byteLength+data.byteLength;
-  if (!Number.isSafeInteger(bytes) || bytes<=0 || rows.length%(op===47 ? 4 : 10) || data.length%6 ||
+  if (!Number.isSafeInteger(bytes) || bytes<=0 || rows.length%(xref || op===47 ? 4 : 10) || (!xref && data.length%6) ||
       offset+bytes>8388608) autoWasmRequired(domain,name);
   try {
     const engine=getHexEngineExports(), module=getHexEngineWasmModule();

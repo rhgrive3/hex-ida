@@ -593,3 +593,59 @@ it('REG-EMU-SCRATCH-BOUNDS: never release a trapped emulator and do not publish 
     assert.equal(getWasmCallCount('mini_arm64_emu'), 0);
   }
 });
+
+it('REG-IDA-DISPLAY: a trapped native display plan cannot trigger scratch cleanup on retired exports',async()=>{
+  const {wasmDecompileArm64Function}=await import('../js/core/hex-engine-bridge.js');
+  const Native=WebAssembly.Instance;
+  let trapped=false, afterTrap=0;
+  resetHexEngineForTest();
+  try {
+    WebAssembly.Instance=function(module,imports) {
+      const ex=new Native(module,imports).exports;
+      return {exports:{...ex,
+        hex_ida_cleanup(...args) {
+          if (args[4]!==24) return ex.hex_ida_cleanup(...args);
+          trapped=true;
+          throw new WebAssembly.RuntimeError('display trap');
+        },
+        hex_engine_scratch_reset() {
+          if (trapped) ++afterTrap;
+          ex.hex_engine_scratch_reset();
+        },
+      }};
+    };
+    assert.ok(getHexEngineExports());
+  } finally { WebAssembly.Instance=Native; }
+  const result=wasmDecompileArm64Function({words:Uint32Array.of(0x11000400,0xd65f03c0),
+    baseAddr:0x1000n,funcName:'increment'});
+  assert.equal(trapped,true);
+  assert.equal(result,null);
+  assert.equal(afterTrap,0);
+  assert.equal(getHexEngineStatus().ready,false);
+});
+
+it('REG-IDA-DISPLAY-COMPAT: a previous engine keeps manual mappings but cannot serve automatic requests',async()=>{
+  const {wasmDecompileArm64Function}=await import('../js/core/hex-engine-bridge.js');
+  const args={words:Uint32Array.of(0xb8615800,0xb861d802,0x0b020000,0xd65f03c0),
+    baseAddr:0x100000n,funcName:'mixed_ext_idx'};
+  const current=wasmDecompileArm64Function(args);
+  assert.ok(current?.sourceMap?.length);
+  const Native=WebAssembly.Instance;
+  let probes=0;
+  resetHexEngineForTest();
+  try {
+    WebAssembly.Instance=function(module,imports) {
+      const ex=new Native(module,imports).exports;
+      return {exports:{...ex,hex_ida_cleanup(...a) {
+        if (a[4]!==24) return ex.hex_ida_cleanup(...a);
+        if (a[1]===20 && a[3]===0) ++probes;
+        return -1;
+      }}};
+    };
+    assert.ok(getHexEngineExports());
+  } finally { WebAssembly.Instance=Native; }
+  assert.deepEqual(wasmDecompileArm64Function(args),current);
+  assert.equal(probes,1);
+  assert.equal(wasmDecompileArm64Function({...args,autoWasm:true}),null);
+  assert.equal(probes,1);
+});

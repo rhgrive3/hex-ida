@@ -998,7 +998,47 @@ test('REG-RTTI-RANK-SLOTS projects only selected methods and honors public edits
   assert.deepEqual(expected.map(m=>m.slotIndex),[0,2,0]);
   assert.equal(getWasmCallCount('auto_rtti_rank_slots'),before+1);
   assert.equal(cls._methodsCache,null,'slot projection must leave public vtables lazy');
+  // REG-RTTI-DISJOINT. wasm-suite merges constructor references into
+  // the public map. Such a link has no entry among the selected slots.
+  const unrelated=imageBase+0x3500n;
+  cxxRtti.byFunction.set(unrelated,{isVtableRef:true,get primaryOwner(){assert.fail('unrelated owner read');}});
+  const projected=getWasmCallCount('auto_rtti_rank_slots');
+  assert.deepEqual(collect(),expected);
+  assert.equal(getWasmCallCount('auto_rtti_rank_slots'),projected+1);
+  assert.equal(cls._methodsCache,null,'disjoint constructor links must leave methods lazy');
   const a=imageBase+0x2010n;
+  // REG-RTTI-DISJOINT: the public lazy iterator reads each range
+  // once. A second read could switch slot zero to the last slot.
+  const live=resolveStrippedCxxRtti({...opts,autoWasm:true});
+  const goals=prepareRttiGoals(live,GOALS,null,null,null,{autoWasm:true});
+  live.byFunction.set(unrelated,{isVtableRef:true});
+  const ranges=live.classes[0]._slotRanges, start=ranges[0];
+  let rangeReads=0;
+  Object.defineProperty(ranges,0,{get(){return rangeReads++ ? start+2 : start;}});
+  assert.deepEqual(collectCxxRttiGoalSeeds(goal,{cxxRtti:live,rttiGoals:goals}),expected);
+  assert.equal(rangeReads,1);
+  const wrapped=resolveStrippedCxxRtti({...opts,autoWasm:true});
+  const wrappedGoals=prepareRttiGoals(wrapped,GOALS,null,null,null,{autoWasm:true});
+  wrapped.byFunction.set(unrelated,{isVtableRef:true});
+  const record=wrapped.classes[0];
+  record._slotRanges=new Proxy(record._slotRanges,{
+    getOwnPropertyDescriptor(){assert.fail('the public iterator never probes a replacement array');}
+  });
+  assert.deepEqual(collectCxxRttiGoalSeeds(goal,{cxxRtti:wrapped,rttiGoals:wrappedGoals}),expected);
+  // Even the standard lazy getter delegates to super.get first.
+  const override=resolveStrippedCxxRtti({...opts,autoWasm:true});
+  const overrideGoals=prepareRttiGoals(override,GOALS,null,null,null,{autoWasm:true});
+  override.byFunction.set(unrelated,{isVtableRef:true});
+  const get=Map.prototype.get;
+  let overridden;
+  try {
+    Map.prototype.get=function(key) {
+      if(this===override.byFunction && key===a) return {primaryOwner:'OpaqueBox'};
+      return get.call(this,key);
+    };
+    overridden=collectCxxRttiGoalSeeds(goal,{cxxRtti:override,rttiGoals:overrideGoals});
+  } finally { Map.prototype.get=get; }
+  assert.deepEqual(overridden,expected.slice(1));
   // .entries() retains the current row even if a provider removes it,
   // and observes edits to later rows in the same public array.
   for (const hook of ['get','has','primaryOwner']) {
@@ -1059,6 +1099,20 @@ test('REG-RTTI-RANK-SLOTS drops a full page of binds without narrowing the next 
   assert.deepEqual(seeds.map(m=>[m.addr,m.slotIndex]),[[imageBase+0x1020n,65536]]);
   assert.equal(getWasmCallCount('auto_rtti_rank_slots'),before+2);
   assert.equal(cxxRtti.classes[0]._methodsCache,null);
+
+  // A backing entry on the second page may read live state. Each
+  // address must still be presented to the program only once.
+  slots[0]=0x1010n;
+  const fresh=resolveStrippedCxxRtti({autoWasm:true,imageBase,dataVa,dataBytes,
+    textLo:imageBase+0x1000n,textHi:imageBase+0x2000n,maxSlotsPerVtable:n,
+    vtables:[{va:dataVa+128n,entryCount:n,hasRtti:true,rttiVa:dataVa+16n,encoding:'chained_offset'}]});
+  const goals=prepareRttiGoals(fresh,GOALS,null,null,null,{autoWasm:true});
+  const reads=[];
+  fresh.byFunction.set(imageBase+0x1020n,{get primaryOwner(){reads.push('owner');return null;}});
+  const result=collectCxxRttiGoalSeeds(goalFromPreset('money'),{cxxRtti:fresh,rttiGoals:goals,
+    program:{functionRange(addr){reads.push(addr);}}});
+  assert.deepEqual(reads,['owner',imageBase+0x1010n,imageBase+0x1020n]);
+  assert.deepEqual(result.map(m=>m.slotIndex),[0,65536]);
 });
 
 test('REG-RTTI-RANK-SLOTS honors a later class edited by the first owner lookup',async()=>{
@@ -1080,6 +1134,21 @@ test('REG-RTTI-RANK-SLOTS honors a later class edited by the first owner lookup'
   };
   const seeds=collectCxxRttiGoalSeeds(goalFromPreset('money'),{cxxRtti,rttiGoals});
   assert.deepEqual(seeds.map(m=>m.addr),[imageBase+0x1000n,123n]);
+
+  // A backing entry can shadow a still-indexed address. The owner's
+  // getter replaces the next selected class before its methods are read.
+  const fresh=resolveStrippedCxxRtti({autoWasm:true,imageBase,dataVa,dataBytes,vtables,
+    textLo:imageBase+0x1000n,textHi:imageBase+0x2000n});
+  const goals=prepareRttiGoals(fresh,GOALS,null,null,null,{autoWasm:true});
+  let reads=0;
+  Map.prototype.set.call(fresh.byFunction,imageBase+0x1000n,{get primaryOwner(){
+    ++reads;
+    fresh.classes[1]={className:'Coin',methods:[{fnVa:321n}]};
+    return null;
+  }});
+  const changed=collectCxxRttiGoalSeeds(goalFromPreset('money'),{cxxRtti:fresh,rttiGoals:goals});
+  assert.equal(reads,1);
+  assert.deepEqual(changed.map(m=>m.addr),[imageBase+0x1000n,321n]);
 });
 
 test('REG-FN-MERGE native rank, shape and RTTI merge preserves first evidence and live string aliases', async () => {
@@ -1233,3 +1302,196 @@ for (const hook of ['sel','className','metadata','vendor','confidence']) {
     }
   });
 }
+
+test('REG-CALLER-VISITS native admission preserves the order of new duplicates and exact destination IDs', () => {
+  function run(stage, ids, key, bytes=ids.length*4) {
+    return runAutoBatch('auto_function_callers','hex_auto_function',bytes,(invoke,buffer,ptr)=>{
+      const view=new Uint32Array(buffer,ptr,ids.length);
+      view.set(ids);
+      const used=invoke(ptr,bytes,stage,ids.length,key);
+      return used<0 ? null : [used,...view.slice(0,used)];
+    });
+  }
+  // IDs 0..5 were seeds. Both edges to 6 must reach stats before priority sorting.
+  assert.deepEqual(run(18,[5,6,7,6,0],6),[3,1,2,3]);
+  assert.deepEqual(run(18,[6,7,0],8),[0]);
+  assert.equal(run(18,[7],6),null);
+  assert.equal(run(18,[6],6,8),null);
+  assert.deepEqual(run(19,[4,1,3],1),[0]);
+  assert.equal(run(19,[4,1,3],2)[0],1);
+});
+
+test('REG-CALLER-VISITS native traversal waits for stats and site callbacks, then stops before reading later destinations',async()=>{
+  const {autoFunctions}=await import('../js/analysis/auto-function-wasm.js');
+  const {autoEvidence}=await import('../js/analysis/auto-fusion-wasm.js');
+  const {WorkBudget}=await import('../js/platform/work-budget.js');
+  const base=0xfedcba9876543200n, caller=base+6n, next=base+7n;
+  const api=autoFunctions({},goalFromPreset('score'),[]);
+  const candidates=Array.from({length:7},(_,i)=>api.build({addr:base+BigInt(i)}));
+  const byKey=new Map(candidates.map(c=>[c.key,c]));
+  const trace=[], reasons=[], budget=new WorkBudget({units:10});
+  const {evidence}=await import('../js/evidence.js');
+  const prior={to:0n}, target=candidates[6];
+  target.evidence.push(evidence('fn-callee-match',1,prior),
+    evidence('fn-callee-match',1,{get to(){throw new Error('past duplicate');}}));
+  target.evidence[1]=new Proxy(target.evidence[1],{
+    getOwnPropertyDescriptor(){assert.fail('probed the item after the duplicate');},
+    get(){assert.fail('read the item after the duplicate');}
+  });
+  const program={
+    callersOf(addr) {
+      trace.push(addr);
+      if (addr!==base) return [caller,next,base];
+      return [base,base+1n,caller,{addr:caller,kind:'tail',get site(){
+        trace.push('site');
+        prior.to=base;
+        return 99n;
+      }}];
+    },
+    indirectCallersOf:addr=>addr===base ? [next] : [],
+    functionRange:start=>({start,end:start+4n}),
+    statsOf(start) { trace.push('stats:'+start);return {store:Number(trace.length===3)}; },
+  };
+  const opts={program,autoEvidence,callerWorkBudget:budget};
+  const calls=getWasmCallCount('auto_function_callers');
+  const result=api.callers(opts,api,candidates,byKey,reasons,()=>budget.used===2);
+  assert.deepEqual(trace,[base,'stats:'+caller,'stats:'+caller,'stats:'+next,'site',base+1n]);
+  assert.equal(target.evidence.length,2);
+  assert.equal(target.edgeKind,'tail');
+  assert.deepEqual(result.expanded.map(c=>c.addr),[next]);
+  assert.equal(result.expanded[0].evidence[0].code,'fn-callee-candidate');
+  assert.equal(result.partial,true);
+  assert.deepEqual(reasons,['caller-cancelled']);
+  assert.equal(budget.used,2);
+  assert.ok(getWasmCallCount('auto_function_callers')>=calls+3);
+  assert.throws(()=>mode('js',()=>api.callers(opts,api,candidates,byKey,[],()=>false)),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-CALLER-VISITS keeps code and destination types distinct on an incomplete page',async()=>{
+  const {autoFunctions}=await import('../js/analysis/auto-function-wasm.js');
+  const {autoEvidence}=await import('../js/analysis/auto-fusion-wasm.js');
+  const api=autoFunctions({},goalFromPreset('score'),[]);
+  const candidates=Array.from({length:7},(_,i)=>api.build({addr:BigInt(i+1)}));
+  const byKey=new Map(candidates.map(c=>[c.key,c]));
+  const {evidence}=await import('../js/evidence.js');
+  const target=byKey.get('7'), reasons=[];
+  target.evidence.push(evidence('fn-callee-match',1,{to:1}),
+    evidence('fn-callee-candidate',1,{to:1n}),evidence('fn-callee-match',1,{to:2n}));
+  const program={callersOf:addr=>{
+    assert.equal(addr,1n);
+    return Object.assign([7n,7n],{complete:false,incompleteReason:'query-limit'});
+  }};
+  const before=getWasmCallCount('auto_function_callers');
+  const result=api.callers({program,autoEvidence},api,candidates,byKey,reasons,()=>false);
+  assert.equal(target.evidence.length,4);
+  assert.equal(target.evidence[3].code,'fn-callee-match');
+  assert.equal(target.evidence[3].detail.to,1n);
+  assert.deepEqual(result,{partial:true,expanded:[]});
+  assert.deepEqual(reasons,['query-limit']);
+  assert.equal(getWasmCallCount('auto_function_callers'),before+2);
+});
+
+test('REG-OWNER-COLUMNS joins currency and ordinary scopes without confusing goal IDs', async()=>{
+  const {rankDictionary}=await import('../js/rank.js');
+  const {automaticLookups}=await import('../js/analysis/auto-rank-lookup.js');
+  const {scanLexicon}=await import('../js/analysis/auto-rank-text.js');
+  const dict=rankDictionary();
+  const names=['AdInventory','AdsManager','CoinViewController','Player','LayerShopPopup','API::CoinsResponse',
+    'CurrencyLedger','Foo::lambda','Api::lambda::AdInventory','RequestCoins','Store::ScorePanel()','得点',''];
+  const lookup=automaticLookups(dict);
+  const columns=GOALS.map(g=>lookup.forGoal(goalFromPreset(g.id)));
+  const {createPeripheralOwnerCheck,createContextOnlyOwnerCheck}=await import('../js/purpose-scope.js');
+  const expected=scanLexicon(dict,names,16);
+  const masks=scanLexicon(dict,names,21);
+  assert.equal(new Set(masks.map(r=>r.index)).size,masks.length);
+  assert.ok(masks.length>0 && masks.length<expected.length);
+  const texts=Array.from({length:8193},(_,i)=>names[i%names.length]);
+  const before=getWasmCallCount('auto_rank_text');
+  assert.deepEqual(scanLexicon(dict,texts,21),texts.flatMap((_,i)=>{
+    const row=masks.find(r=>r.index===i%names.length);
+    return row ? [{...row,index:i}] : [];
+  }));
+  assert.equal(getWasmCallCount('auto_rank_text'),before+2);
+  columns[0].preload(names,[],[]);
+  const warmed=getWasmCallCount('auto_rank_text');
+  for(const [id,column] of columns.entries()) {
+    const goal=goalFromPreset(GOALS[id].id);
+    const peripheral=createPeripheralOwnerCheck(goal), context=createContextOnlyOwnerCheck(goal);
+    for(const [index,name] of names.entries()) {
+      const flags=expected.find(r=>r.index===index && r.id===id)?.flags || 0;
+      const mask=masks.find(r=>r.index===index);
+      assert.equal(column.scope(name),flags);
+      assert.equal(!!(mask?.flags&(1<<id)),peripheral(name));
+      assert.equal(!!(mask?.length&(1<<id)),context(name));
+    }
+  }
+  assert.equal(getWasmCallCount('auto_rank_text'),warmed);
+  assert.throws(()=>scanLexicon(dict,names,21,1),{code:'AUTO_WASM_REQUIRED'});
+  assert.throws(()=>scanLexicon(dict.subarray(0,3),names,21),{code:'AUTO_WASM_REQUIRED'});
+  assert.throws(()=>mode('js',()=>scanLexicon(dict,names,21)),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-OWNER-COLUMNS classifies projected spellings once and follows mutable category links', async()=>{
+  const {collectFieldCandidates}=await import('../js/pinpoint/candidates.js');
+  const {lookupForAutoGoal}=await import('../js/goals.js');
+  const goal=goalFromPreset('money',{autoWasm:true});
+  rankCandidates({goal,sharedContext:prepareRankContext({autoWasm:true})});
+  const owner=name=>({name,ivars:[{name:'_opaque',type:{kind:'int'},offset:8}],methods:[]});
+  const first=owner('Player'), other=owner('OpaqueView');
+  const fields={classes:new Map([[1,first],[2,other]]),classCount:2};
+  const entry={name:first.name,category:'item'};
+  const collect=()=>collectFieldCandidates(goal,{fields,map:{classes:[entry]}}).raw;
+  const lookup=lookupForAutoGoal(goal);
+  const [initial]=collect();
+  assert.equal(initial.cls,first);
+  assert.equal(initial.ctx.peripheralPurposeScope,false);
+  const warmed=getWasmCallCount('auto_rank_text');
+  assert.equal(lookup.scope(first.name),0);
+  assert.equal(getWasmCallCount('auto_rank_text'),warmed);
+  assert.equal(lookup.scope(other.name),32);
+  assert.equal(getWasmCallCount('auto_rank_text'),warmed+1);
+  entry.name=other.name;
+  const [selected]=collect();
+  assert.equal(selected.cls,other);
+  assert.equal(selected.ctx.peripheralPurposeScope,true);
+  other.name=entry.name='PlainObject';
+  assert.equal(collect()[0].ctx.peripheralPurposeScope,false);
+  const replacement=owner('AdInventory');
+  fields.classes.set(2,replacement);
+  entry.name=replacement.name;
+  const [current]=collect();
+  assert.equal(current.cls,replacement);
+  assert.equal(current.ctx.peripheralPurposeScope,true);
+});
+
+test('REG-OWNER-COLUMNS retains field rule order, exact matches and independent weak columns', async()=>{
+  const names=['coinBalance','coins','creditCard','storeKit','defaultCoins','userDefaultHP','scoreRecord',
+    'coin','_m_Coins','hpMax','highScore','coolDown','coolCoin','isHealthCheck','cost','itemCount',
+    '総HP','鍵','コイン','メダル','offence','resistance','rootDetect','setRootDetection','price_stone','api'];
+  const rows=autoPresetFieldMatches(names);
+  for(const {id} of GOALS) {
+    const goal=goalFromPreset(id);
+    for(const [i,name] of names.entries()) {
+      const hit=matchField(goal,name);
+      assert.deepEqual(rows.get(id).get(i),hit && {
+        score:hit.score,term:hit.term,exact:hit.exact,role:hit.role,
+      } || undefined,id+' '+name);
+    }
+  }
+});
+
+test('REG-OWNER-COLUMNS keeps late field rules, blocked occurrences and dynamic prefixes', async()=>{
+  const {rankDictionary}=await import('../js/rank.js');
+  const {encodeLexicon,scanLexicon}=await import('../js/analysis/auto-rank-text.js');
+  const id=GOALS.length;
+  const extra=[[0,id,'payload',8],[3,id,/blocked payload/],
+    ...Array.from({length:1024},()=>[4,id,/unrelated/]),[4,id,/\bpayload\b/],
+    [0,id+1,'optional',8],[4,id+1,/[xy]suffix/],
+    [0,id+2,'embedded',8],[4,id+2,'\\b\0!']];
+  const dictionary=Uint16Array.from([...rankDictionary(),...encodeLexicon(extra)]);
+  const fields=['payload','blocked payload','blocked payload payload','xsuffix','ysuffix','apayload','x\0!'];
+  const hits=scanLexicon(dictionary,fields,14).filter(r=>r.id>=id && r.id<=id+2);
+  assert.deepEqual(hits.map(r=>[r.index,r.term,r.length]),[
+    [0,'payload',1],[2,'payload',0],[3,'xsuffix',1],[4,'ysuffix',1],[6,'\0!',0],
+  ]);
+});

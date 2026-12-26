@@ -104,8 +104,12 @@ bool site_keys(double* p,unsigned n) {
       }
       return false;
     };
-    for(unsigned i=0;i<n;++i) row(i)[8]=i;
-    for(unsigned width=1;width<n;width*=2) {
+    bool sorted=true;
+    for(unsigned i=0;i<n;++i) {
+      row(i)[8]=i;
+      if (sorted && i && less(i,i-1)) sorted=false;
+    }
+    for(unsigned width=1;!sorted && width<n;width*=2) {
       for(unsigned start=0;start<n;start+=2*width) {
         const unsigned mid=start+width<n?start+width:n;
         const unsigned end=mid+width<n?mid+width:n;
@@ -180,36 +184,26 @@ bool sites(double* p,unsigned n,unsigned m,bool resolve=false) {
 // REG-VERIFY-SITES (tests/wasm-auto-fusion.test.mjs). Only the first
 // occurrence of a function needs an owner lookup. Keep address identity
 // and load/store counts distinct: a repeated address still counts as a hit.
-bool site_queries(double* p, unsigned n) {
-  const double* input = p + H + (Site-7)*n;
-  for (unsigned i=0; i<n; ++i) {
-    double* r=p+H+Site*i;
-    for (unsigned j=0; j<6; ++j) r[j]=*input++;
-    r[12]=*input++;
-    if (!index_ok(r[12],2)) return false;
-  }
-  if (!site_keys(p,n)) return false;
+bool pack_queries(double* p, unsigned n, bool compact=false) {
   double* packed=p+H;
   for (unsigned i=0; i<n; ++i) {
     const double* r=p+H+Site*i;
-    packed[3*i]=r[6]; packed[3*i+1]=r[7]; packed[3*i+2]=r[12];
+    if (compact) {
+      // Two 16-bit first-occurrence IDs and one store flag. Leave two
+      // empty slots for the host's class ID and owner count.
+      packed[3*i]=r[6]+65536.*r[7]+4294967296.*r[12];
+      packed[3*i+1]=packed[3*i+2]=0;
+    } else {
+      packed[3*i]=r[6]; packed[3*i+1]=r[7]; packed[3*i+2]=r[12];
+    }
   }
   unsigned count=0;
-  for (unsigned i=0; i<n; ++i) if (packed[3*i]==i) packed[3*n+count++]=i;
+  for (unsigned i=0; i<n; ++i) if (uint16_t(uint64_t(packed[3*i]))==i) packed[3*n+count++]=i;
   p[0]=count;
   return true;
 }
 
-bool site_groups(double* p, unsigned n, unsigned m) {
-  const double* input=p+H+(Site-5)*n-1;
-  p[0]=*input++;
-  if (!index_ok(p[0],m+1)) return false;
-  for (unsigned i=0; i<n; ++i) {
-    double* r=p+H+Site*i;
-    for (unsigned j=0; j<5; ++j) r[j]=*input++;
-    if (!index_ok(r[0],i+1) || !index_ok(r[1],i+1) || !index_ok(r[2],2)) return false;
-    for (unsigned j=5; j<Site; ++j) r[j]=0;
-  }
+bool rank_groups(double* p,unsigned n,unsigned m) {
   if (!sites(p,n,m,true)) return false;
   // Use the two obsolete key columns to link each first-seen address into
   // its group. Reverse insertion preserves encounter order without a JS scan.
@@ -222,6 +216,65 @@ bool site_groups(double* p, unsigned n, unsigned m) {
     head=i;
   }
   return true;
+}
+
+bool site_queries(double* p, unsigned n) {
+  const double* input = p + H + (Site-7)*n;
+  for (unsigned i=0; i<n; ++i) {
+    double* r=p+H+Site*i;
+    for (unsigned j=0; j<6; ++j) r[j]=*input++;
+    r[12]=*input++;
+    if (!index_ok(r[12],2)) return false;
+  }
+  if (!site_keys(p,n)) return false;
+  return pack_queries(p,n);
+}
+
+// REG-SITE-SHORTLIST (tests/wasm-auto-fusion.test.mjs). A classless
+// query cannot prefer any owner, so only the retained 40 need owner
+// metadata. E.g. a shared IMP with two stores still ranks above a
+// single-owner IMP with one. Keep the same key and group algorithms.
+bool packed_sites(double* p,unsigned n,bool shortlist) {
+  const double* in=p+H+(Site-3)*n;
+  for (unsigned i=0;i<n;++i,in+=3) {
+    uint64_t va[2];
+    __builtin_memcpy(va,in,sizeof(va));
+    if (!index_ok(in[2],32) || (unsigned(in[2])&4)) return false;
+    const unsigned flags=unsigned(in[2]);
+    double* r=p+H+Site*i;
+    r[0]=flags&3; r[1]=va[0]>>32; r[2]=uint32_t(va[0]);
+    r[3]=(flags>>2)&3; r[4]=va[1]>>32; r[5]=uint32_t(va[1]);
+    r[12]=flags>>4;
+  }
+  if (!site_keys(p,n)) return false;
+  if (!shortlist) return pack_queries(p,n,true);
+  p[0]=0;
+  for (unsigned i=0;i<n;++i) {
+    double* r=p+H+Site*i;
+    r[0]=r[6]; r[1]=r[7]; r[2]=r[12];
+    for (unsigned j=3;j<Site;++j) r[j]=0;
+  }
+  return rank_groups(p,n,0);
+}
+
+bool site_groups(double* p, unsigned n, unsigned m, bool compact=false) {
+  const double* input=p+H+(Site-(compact?3:5))*n-1;
+  p[0]=*input++;
+  if (!index_ok(p[0],m+1)) return false;
+  for (unsigned i=0; i<n; ++i) {
+    double* r=p+H+Site*i;
+    if (compact) {
+      if (!index_ok(*input,8589934592.)) return false;
+      const uint64_t key=uint64_t(*input++);
+      r[0]=uint16_t(key); r[1]=uint16_t(key>>16); r[2]=key>>32;
+      r[3]=*input++; r[4]=*input++;
+    } else {
+      for (unsigned j=0; j<5; ++j) r[j]=*input++;
+    }
+    if (!index_ok(r[0],i+1) || !index_ok(r[1],i+1) || !index_ok(r[2],2)) return false;
+    for (unsigned j=5; j<Site; ++j) r[j]=0;
+  }
+  return rank_groups(p,n,m);
 }
 
 // Class ranges and fields are stored once per batch. An explicit non-self
@@ -271,8 +324,9 @@ bool dispatch(double* p,unsigned bytes,unsigned cmd,unsigned n,unsigned m) {
     }
     return true;
   }
+  if (cmd==28 && m<=1 && bytes==8*(H+n*Site)) return packed_sites(p,n,m!=0);
   if (cmd==22 && !m && bytes==8*(H+n*Site)) return site_queries(p,n);
-  if (cmd==23 && bytes==8*(H+n*Site+m)) return site_groups(p,n,m);
+  if ((cmd==23 || cmd==29) && bytes==8*(H+n*Site+m)) return site_groups(p,n,m,cmd==29);
   if(cmd==17 && !m && bytes==8*(H+n*Site)) return site_keys(p,n);
   if (cmd==12 && n<=1024 && m<=65536 && bytes==8*(H+8*n+6*m)) return lookup(p,n,m);
   if (cmd==13 && bytes==8*(H+n)) {

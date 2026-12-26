@@ -9,6 +9,10 @@
  */
 import { autoVerificationAllowed } from '../analysis/auto-control-wasm.js';
 import { wasmVerifyCandidate } from '../analysis/auto-verify-wasm.js';
+import { decodeArm64Behavior } from '../analysis/wasm-behavior-classifier.js';
+import { decodeArm64AbiV2Buffer } from '../analysis/wasm-abi-scanner.js';
+import { decodeArm64Fingerprint } from '../analysis/wasm-func-fingerprint.js';
+import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { analyzeCryptoInsnDensity } from '../analysis/crypto-entropy.js';
 import { scanArm64RmwFields, classifyArm64Behavior, inferArm64Abi, fingerprintArm64Func } from '../analysis/wasm-suite.js';
 import {
@@ -1840,7 +1844,7 @@ async function verifyFunctionCandidate(c, goal, o) {
 
   const field = o.field || null;
   const auto = o.autoWasm || model._precomputedEngine === 'wasm-arm64'
-    ? wasmVerifyCandidate(model, c, goal, o) : null;
+    ? wasmVerifyCandidate(model, c, goal, o, true) : null;
   const ownerMismatch = !auto && !!(
     field && c.owner && c.owner.className && field.className &&
     c.owner.className !== field.className &&
@@ -1862,11 +1866,15 @@ async function verifyFunctionCandidate(c, goal, o) {
     for (const [code, strength, detail] of auto.items) c.evidence.push(evidence(code, strength, detail));
     c.verifications.push(...auto.proofs, { what:'instructions', instructions:c.instructions });
     if (auto.verified) c.verified = true;
-    if (!model.rawBytes.length) return;
-    const opts = { arch:'arm64', autoWasm:true };
-    c.wasmBehavior = classifyArm64Behavior(model.rawBytes, opts);
-    c.wasmAbi = inferArm64Abi(model.rawBytes, opts);
-    c.wasmFingerprint = fingerprintArm64Func(model.rawBytes, opts);
+    if (!auto.scans) return;
+    const { buffer, simhashVersion } = auto.scans;
+    const abi = decodeArm64AbiV2Buffer(buffer,32,{ maxBytes:56 });
+    if (!abi) autoWasmRequired('abi_scanner','hex_auto_verify_candidate');
+    // The 6000-word verifier cap is below both public byte limits.
+    // The ABI scanner reports its independent 4096-word cap in its header.
+    c.wasmBehavior = decodeArm64Behavior(new DataView(buffer,0,32),false);
+    c.wasmAbi = abi;
+    c.wasmFingerprint = decodeArm64Fingerprint(new DataView(buffer,88,64),false,simhashVersion);
     return;
   }
 

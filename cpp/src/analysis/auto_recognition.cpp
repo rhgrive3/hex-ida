@@ -1,4 +1,5 @@
 #include "hex_abi.hpp"
+#include "auto_symbol_digest.hpp"
 
 #if defined(HEX_UNIFIED_WASM)
 namespace hex::runtime { Arena* shared_scratch_arena(); }
@@ -8,7 +9,7 @@ namespace {
 
 enum Class : uint32_t { Application = 0, Runtime = 2, Generated = 5, Unknown = 6 };
 enum Signal : uint32_t {
-  Objc = 1, Swift = 2, Writes = 4, Fields = 8, Entry = 16, NoVendor = 32,
+  Objc = 1, Swift = 2, Writes = 4, Fields = 8, Entry = 16, NoVendor = 32, RuntimeImport = 64,
 };
 
 struct Row {
@@ -117,12 +118,22 @@ void recognize(Row& row, Name name) {
   row.score = score <= 0 ? 0 : score > 1 ? 1 : score;
   row.flags = cls;
 }
+// REG-RECOGNITION-EVIDENCE (wasm-auto-recognition.test.mjs). A j_
+// thunk with a runtime import only reports its generated name. Fields
+// affect the score but never contribute a state-write reason.
+uint32_t evidence(uint32_t cls, uint32_t flags) {
+  if (cls == Generated) return 64;
+  if (cls == Runtime) return 128;
+  return (flags & (Objc | Swift | Writes)) | ((flags & (Entry | NoVendor | RuntimeImport)) >> 1);
+}
 }  // namespace
 
 // [rows][concatenated UTF-16 names]. Only primitive input fields cross this
 // boundary. The caller owns the evidence strings and fingerprint objects.
 extern "C" HEX_WASM_EXPORT("hex_auto_recognition")
 HexStatus hex_auto_recognition(uint8_t* block, uint32_t bytes, uint32_t count) {
+  const bool reasons = count >> 31;
+  count &= 0x7fffffffu;
   const auto addr = reinterpret_cast<uintptr_t>(block);
   if (!addr || (addr & 7u) || !count || count > 8192 || bytes > 1048576u ||
       (bytes & 1u) || count * sizeof(Row) > bytes) return HEX_ERR_INVALID_ARG;
@@ -138,8 +149,10 @@ HexStatus hex_auto_recognition(uint8_t* block, uint32_t bytes, uint32_t count) {
   uint32_t remaining = (bytes - count * sizeof(Row)) / 2;
   for (uint32_t i = 0; i < count; ++i) {
     const uint32_t n = rows[i].name_length;
-    if (n > remaining || rows[i].flags > 63u) return HEX_ERR_INVALID_ARG;
+    const uint32_t flags = rows[i].flags;
+    if (n > remaining || flags > (reasons ? 127u : 63u)) return HEX_ERR_INVALID_ARG;
     recognize(rows[i], {names, n});
+    if (reasons) rows[i].name_length = evidence(rows[i].flags, flags);
     names += n;
     remaining -= n;
   }
@@ -151,6 +164,34 @@ HexStatus hex_auto_recognition(uint8_t* block, uint32_t bytes, uint32_t count) {
 // half. Only a unique IMP owner may identify a class in a fingerprint.
 // Output: nonnegative extent, Swift descriptor length and unique-owner flag.
 namespace {
+// REG-SYMBOL-DIGEST (wasm-auto-recognition.test.mjs). UINT64_MAX rounds
+// to 2^64 as a JS Number. Its JSON spelling is 18446744073709552000.
+// Use the engine formatter outside the safe integer domain.
+bool symbol_hash(const uint16_t* owner, unsigned cls, const uint16_t* name, unsigned prefix,
+                 uint64_t size, uint64_t& hash) {
+  unsigned units;
+  if (size <= 9007199254740991ull) {
+    uint8_t digits[16];
+    unsigned pos = sizeof(digits);
+    do {
+      digits[--pos] = '0' + size % 10;
+      size /= 10;
+    } while (size);
+    hash = hex::analysis::symbol_digest(owner,cls,name,prefix,digits+pos,sizeof(digits)-pos,units);
+  } else {
+    uint8_t buffer[512];
+    hex::Arena arena;
+    arena.init_fixed(buffer,sizeof(buffer));
+    hex::StringView text;
+    if (hex::identity::stable_stringify(arena,hex::identity::JsonValue::make_number(double(size)),&text)
+        != HEX_OK) return false;
+    hash = hex::analysis::symbol_digest(owner,cls,name,prefix,
+        reinterpret_cast<const uint8_t*>(text.data()),text.size(),units);
+  }
+  // Preserve symbolHashes' 4 MiB scalar budget, counted after JSON escaping.
+  return 12 + 3*units <= 4194304u;
+}
+
 HexStatus symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n, bool classify) {
   // REG-RECOGNITION-PLAN (wasm-auto-recognition.test.mjs). Only rows
   // with authoritative metadata occupy a digest slot. A repeated name
@@ -161,7 +202,12 @@ HexStatus symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n, bool classi
   // one decision per (class, metadata) pair, including the evidence ID.
   // In particular a runtime name can still have a unique ObjC owner.
   const bool palette = sparse && (n & 0x40000000u);
-  if (sparse) n &= 0x3fffffffu;
+  // REG-SYMBOL-DIGEST. Bit 29 extends the palette packet. Each name
+  // is followed by a UTF-16 class string. No metadata crosses the bridge
+  // again for hashing. Other modes retain their original row layout.
+  const bool packed = palette && (n & 0x20000000u);
+  const bool external = packed && (n & 0x10000000u);
+  if (sparse) n &= packed ? 0x0fffffffu : 0x3fffffffu;
   unsigned digest = 0;
   const unsigned stride = classify && !palette ? 5 : 3;
   constexpr unsigned decisions=4*(Unknown+1);
@@ -185,10 +231,12 @@ HexStatus symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n, bool classi
     // REG-SYMBOL-EXCLUSIVE. A carried end must have zero low bits.
     const bool top=unsigned(r[2])>>31;
     if (top && r[1]) return HEX_ERR_INVALID_ARG;
-    const unsigned len = unsigned(r[2])&0x7fffffffu;
+    const unsigned len = unsigned(r[2]) & (packed ? 0x7ffffu : 0x7fffffffu);
+    const unsigned owner = packed ? (unsigned(r[2]) >> 19) & 0xfffu : 0;
+    if ((external && owner) || owner > remaining || len > remaining - owner) return HEX_ERR_INVALID_ARG;
     // REG-SYMBOL-STREAM (tests/wasm-auto-recognition.test.mjs): merging
     // the two passes must still reject a 524288-unit classifier name.
-    if (len > remaining || (classify && len > (1048576 - sizeof(Row))/2))
+    if (classify && len > (1048576 - sizeof(Row))/2)
       return HEX_ERR_INVALID_ARG;
     r[2] = (r[2] >> 32) == 1;
     unsigned j = len;
@@ -204,7 +252,7 @@ HexStatus symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n, bool classi
     r[1] = method ? j-9 : 0;
     if (classify) {
       const uint32_t flags = NoVendor | (r[2] ? Objc : 0u) | (method ? Swift : 0u);
-      if (sparse && (flags & (Objc|Swift))) r[1] |= uint64_t(++digest)<<32;
+      if (sparse && !packed && (flags & (Objc|Swift))) r[1] |= uint64_t(++digest)<<32;
       Row decision{flags,len,0,0};
       recognize(decision,{p,len});
       if (palette) {
@@ -212,18 +260,32 @@ HexStatus symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n, bool classi
         const unsigned index=4*decision.flags+metadata;
         if (!(seen & (1u<<index))) {
           seen |= 1u<<index;
-          decision.name_length=decision.flags==Generated ? 4u : decision.flags==Runtime ? 5u : metadata;
+          decision.name_length=packed ? evidence(decision.flags,flags) :
+              decision.flags==Generated ? 4u : decision.flags==Runtime ? 5u : metadata;
           table[index]=decision;
         }
-        r[2]=(uint64_t(metadata&Objc)<<32) | index;
+        if (packed) {
+          const unsigned cls = metadata & Objc ? owner : 0;
+          const double size = double(r[0]);
+          // External JSON scalar pages still request every metadata row
+          // in source order, including a unique owner with an empty class.
+          const bool present = external ? metadata != 0 : cls || method;
+          r[2] = 0;
+          if (present && !external && !symbol_hash(p+len,cls,p,unsigned(r[1]),r[0],r[2]))
+            return HEX_ERR_RESOURCE_LIMIT;
+          __builtin_memcpy(r,&size,sizeof(size));
+          r[1] |= uint64_t(index | (present ? 32u : 0u)) << 32;
+        } else {
+          r[2]=(uint64_t(metadata&Objc)<<32) | index;
+        }
       } else {
         r[2] = (uint64_t(flags)<<32) | decision.flags;
         __builtin_memcpy(r+3, &decision.confidence, sizeof(double));
         __builtin_memcpy(r+4, &decision.score, sizeof(double));
       }
     }
-    remaining -= len;
-    p += len;
+    remaining -= len+owner;
+    p += len+owner;
   }
   return remaining == 0 ? HEX_OK : HEX_ERR_INVALID_ARG;
 }

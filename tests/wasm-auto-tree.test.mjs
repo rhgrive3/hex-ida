@@ -1298,3 +1298,500 @@ test('REG-TREE-QUEUE-COLUMNS: keep a duplicate function tail in bounded native s
   assert.equal(result.byFunction.has(0n), true);
   assert.equal(getWasmCallCount('auto_tree.25') - before, 4);
 });
+
+test('REG-TREE-RMW: native VA groups keep first order, counts and clamp across sources and pages', () => {
+  const last = 0xffffffffffffffffn;
+  const rmw = Array(131072).fill({ fnVa: last });
+  rmw[1] = { storeOff: 4 };
+  rmw[2] = { fnVa: 0n, clamped: true };
+  let calls = 0;
+  const late = { addr: last, get clamped() {
+    ++calls;
+    assert.deepEqual(autoTree.split('A::B', 4), ['A', 'B']);
+    return true;
+  } };
+  const before = getWasmCallCount('auto_tree.50');
+  const result = checkNames({ rmw, functions: [{ start: base, size: 12n }], textVa: base,
+    x86Rmw: { hits: [{ arithOff: 40 }, late, { funcVa: 0n }, { fnVa: last }, { addr: base }] } });
+  assert.equal(calls, 2);
+  assert.deepEqual([...result.byFunction.keys()], [last, base, 0n]);
+  const reasons = va => result.byFunction.get(va).naming.reasons.join();
+  assert.match(reasons(last), /RMW 131072 件・クランプあり/);
+  assert.match(reasons(0n), /RMW 2 件・クランプあり/);
+  assert.match(reasons(base), /RMW 2 件）/);
+  assert.equal(getWasmCallCount('auto_tree.50') - before, 2);
+});
+
+test('REG-TREE-RMW: reject malformed columns and return only first rows with their totals', () => {
+  const ex = getHexEngineExports(), n = 5, slots = 16, offset = 4 + n * 3 + slots;
+  const bytes = 4 * (offset + n + 2), ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, bytes / 4);
+    const clamp = new Uint8Array(ex.memory.buffer, ptr + 4 * (offset + n), n);
+    const run = (size = bytes, rows = n, capacity = slots, prior = 1) =>
+      ex.hex_auto_tree(ptr, size, 50, rows, capacity, prior);
+    new BigUint64Array(ex.memory.buffer, ptr + 16, n).set([base, 0n, base, 1n, base]);
+    data.set([8, 2, 8, 0, 8], offset);
+    clamp.set([0, 2, 0, 0, 1]);
+    assert.equal(run(bytes - 4), -1);
+    assert.equal(run(bytes, 0xffffffff), -1);
+    assert.equal(run(bytes, n, 0xffffffff), -1);
+    assert.equal(run(bytes, n, slots, 2), -1);
+    clamp[0] = 4;
+    assert.equal(run(), -1);
+    clamp[0] = 0;
+    assert.equal(run(), 0);
+    assert.equal(data[0], 3);
+    assert.deepEqual([...data.slice(4, 10)], [0x80000000, 11, 0x80000001, 3, 3, 1]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-ROLE-MASKS: overlapping raw rules preserve order, high bits and misses across windows', async () => {
+  const { encodeLexicon, scanLexicon, selectorMaskBatch } = await import('../js/analysis/auto-rank-text.js');
+  const dictionary = encodeLexicon([[7, 31, /Coin|CoinShop/], [7, 0, /shop/i], [7, 31, /Shop$/], [7, 4, /^coin$/]]);
+  const samples = ['CoinShop', 'shop', 'coin', 'COIN', 'Coin', '', 'x\0Shop'];
+  const hits = scanLexicon(dictionary, samples, 18);
+  assert.deepEqual(hits.filter(x => !x.index).map(x => [x.id, x.term]), [[31, 'Coin'], [0, 'Shop'], [31, 'Shop']]);
+  const expected = new Uint32Array(samples.length);
+  for (const hit of hits) expected[hit.index] |= 1 << hit.id;
+  assert.deepEqual([...expected], [0x80000001, 1, 16, 0, 0x80000000, 0, 0x80000001]);
+  const texts = Array.from({ length: 8193 }, (_, i) => samples[i % samples.length]);
+  const before = getWasmCallCount('auto_rank_text');
+  assert.deepEqual(selectorMaskBatch(dictionary, texts, true), Uint32Array.from(texts, (_, i) => expected[i % samples.length]));
+  assert.equal(getWasmCallCount('auto_rank_text') - before, 2);
+  const invalid = encodeLexicon([[7, 32, /other/]]);
+  assert.equal(scanLexicon(invalid, ['other'], 18)[0].id, 32);
+  for (const bad of [invalid, dictionary.subarray(0, 3), encodeLexicon([[8, 0, /coin/]])])
+    assert.throws(() => selectorMaskBatch(bad, ['coin'], true), { code: 'AUTO_WASM_REQUIRED' });
+  assert.throws(() => selectorMaskBatch(dictionary, ['x'.repeat(65536)], true), { code: 'AUTO_WASM_REQUIRED' });
+});
+
+test('REG-TREE-ROLE-MASKS: virtual folder roles consume native masks without a sparse-hit round trip', () => {
+  const functions = [base, base + 4n, base + 8n];
+  const stringsByFunc = new Map([[base, ['Audio Mixer', 'UIView']], [base + 4n, ['coin']], [base + 8n, ['unknown']]]);
+  const before = getWasmCallCount('auto_tree.23');
+  const tree = checkTree({ functions, stringsByFunc });
+  assert.equal(tree.functionToFolderId.get(base + 4n), 'Roles/Game');
+  assert.equal(getWasmCallCount('auto_tree.23'), before);
+});
+
+test('REG-TREE-FOLDER-COLUMNS: keep aliases, anchors and helper votes in one native packet', () => {
+  const ex = getHexEngineExports(), n = 4, m = 5, folders = 4;
+  const targets = 4 + 2 * n, results = targets + 2 * m, table = results + m + (m & 1);
+  const labels = table + 3 * folders, words = labels + n + 16;
+  const ptr = ex.hex_engine_scratch_alloc(4 * words);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, words);
+    const addresses = new BigUint64Array(ex.memory.buffer, ptr + 16, n + m);
+    const join = () => ex.hex_auto_tree(ptr, 4 * words, 25, n, m, 38);
+    const project = mode => ex.hex_auto_tree(ptr + 4 * table, 4 * (3 * folders + n), 29, folders, n, mode);
+    const locality = op => ex.hex_auto_tree(ptr + 4 * targets, 4 * (table - targets + 2 * folders), op, m, folders, 0xffffffff);
+    const descriptors = [0, 6, 0, 0, 0x102, 0, 1, 0x101, 2, 1, 0x503, 2];
+    data.set([folders, 0, 0, 0xffffffff]);
+    addresses.set([0n, 6n, 0n, 4n, 0n, 2n, 4n, 6n, 8n]);
+    data.set(descriptors, table);
+    data[table + 11] = 3;
+    assert.equal(project(1), -1);
+    data.set(descriptors, table);
+    assert.equal(project(2), 0);
+    assert.deepEqual([...data.slice(labels, labels + n)], [2, 2, 1, 1]);
+    data.set(descriptors, table);
+    assert.equal(project(1), 0);
+    assert.deepEqual([...data.slice(labels, labels + n)], [2, 2, 3, 3]);
+    data[0] = 0xffffffff;
+    assert.equal(join(), -1);
+    data[0] = folders;
+    assert.equal(join(), 0);
+    assert.deepEqual([...addresses.slice(n)], [0n, 2n, 4n, 6n, 8n]);
+    assert.deepEqual([...data.slice(results, results + m)], [2, 0, 3, 2, 0]);
+    data[results] = folders;
+    assert.equal(locality(30), -1);
+    data[results] = 2;
+    assert.equal(locality(30), 0);
+    assert.equal(locality(31), 0);
+    assert.deepEqual([...data.slice(results, results + m)], [2, (1 << 30) | 2, 3, 2, 0]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-FOLDER-COLUMNS: one native gap spans a former anchor page seam', () => {
+  const functions = Array.from({ length: 65550 }, (_, i) => base + BigInt(i * 4));
+  const owners = new Map([[functions[65385], { primaryOwner: 'Game::Store' }],
+    [functions[65450], { primaryOwner: 'Game::Store' }], [functions[65516], { primaryOwner: 'Game::Other' }]]);
+  const before = getWasmCallCount('auto_tree.31');
+  const tree = checkTree({ functions, cxxRtti: { byFunction: owners } });
+  assert.equal(tree.functionToFolderId.get(functions[65410]), 'Game/Store');
+  assert.equal(tree.functionToFolderId.get(functions[65451]), 'Unclassified');
+  assert.equal(getWasmCallCount('auto_tree.31') - before, 1);
+});
+
+test('REG-TREE-OWNER-COLUMNS: retain first aliases and sparse metadata before folding CSR edges', () => {
+  const ex = getHexEngineExports(), n = 5, m = 3, words = 4 + 3 * (n + m) + 16;
+  const ptr = ex.hex_engine_scratch_alloc(4 * words);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, words);
+    const keys = new BigUint64Array(ex.memory.buffer, ptr + 16, n + m);
+    const last = 0xffffffffffffffffn;
+    data.set([0, 0, 0, 0xffffffff]);
+    keys.set([last, 0n, 1n, 0n, last, 0n, last, 9n]);
+    data.set([17, 42, 33], words - m);
+    assert.equal(ex.hex_auto_tree(ptr, 4 * (words - 1), 25, n, m, 39), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 4 * words, 25, n, 0xffffffff, 39), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 4 * words, 25, n, m, 39), 0);
+    assert.deepEqual([...data.slice(0, 2 * n)], [0, 1, 2, 1, 0, 42, 17, 0, 0, 0]);
+    data.set([4, 3, 1, 2], 3 * n + 2);
+    assert.equal(ex.hex_auto_tree(ptr, 12 * (n + 2), 48, n, 2, 0), 0);
+    assert.deepEqual([...data.slice(2 * n, data[0])], [17, 42, 33, 17]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-QUEUE-PREFIX: resume eager and lazy membership from a compact prefix and retain mixed high words', () => {
+  const ex = getHexEngineExports(), n = 6, words = 12 + 3 * n + 16, offset = words - 16;
+  const ptr = ex.hex_engine_scratch_alloc(4 * words);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, words);
+    const keys = new BigUint64Array(ex.memory.buffer, ptr + 48, n);
+    const run = () => ex.hex_auto_tree(ptr, 4 * words, 25, n, 0, 40);
+    data.set([0, 2, 4, 6, 1, 1, 0, 0, 0, 0, 0, 0]);
+    keys.set([base, base, base + 3n, base, base + 2n, base + 3n]);
+    assert.equal(run(), 0);
+    assert.deepEqual([...data.slice(0, 4)], [2, 1, 1, 0xf1000000]);
+    assert.deepEqual([...data.slice(offset, offset + 3)], [0, 2, 3]);
+    assert.deepEqual([...data.slice(offset - n, offset - n + 2)], [3 << 20, 4]);
+    data.set([3, 3, 3, 5, 0, 0, 0, 0, 0, 0, 1, 0xf1000000]);
+    data.copyWithin(12, offset, offset + 3);
+    keys.set([base + 3n, 3n, base + 2n], 3);
+    data[0] = 0xffffffff;
+    assert.equal(run(), -1);
+    data[0] = 3;
+    assert.equal(run(), 0);
+    assert.deepEqual([...data.slice(0, 3)], [1, 0, 0]);
+    assert.equal(data[offset - n], 4);
+    data.set([3, 3, 3, 5, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 2]);
+    assert.equal(run(), -1, 'an encoded prior column has distinct addresses');
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-QUEUE-PREFIX: multi-page function callbacks retain ordering and stop at the native budget', () => {
+  const rows = Array(65535).fill(base);
+  rows.push(base + 2n, 0n, 0xffffffffffffffffn);
+  const lazy = [base + 2n, base + 3n], calls = [];
+  const funcs = { functionList() { calls.push('list'); return rows; } };
+  const nodes = new Map([['Unclassified', { id: 'Unclassified', source: 'unclassified', functionAddrs: lazy }]]);
+  const names = buildSemanticNames({ ...wasm, functions: funcs, virtualTree: { nodes }, maxFunctions: 4,
+    stringsByFunc: new Map([[base, ['coin']]]), apisByFunc: new Map([[base, ['verify']]]) });
+  assert.deepEqual(calls, ['list']);
+  assert.deepEqual(names.byFunction._unclassifiedAddrs, lazy);
+  assert.equal(names.byFunction.has(0n), true);
+  assert.equal(names.byFunction.has(0xffffffffffffffffn), false);
+  assert.deepEqual(names.byFunction.get(base).evidence.apiCalls, ['verify']);
+});
+
+test('REG-TREE-CARD-SPANS: sparse rows retain owner bit 31, mixed hints and independent counts without text', () => {
+  const ex = getHexEngineExports(), bytes = 4194304, ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const words = new Uint32Array(ex.memory.buffer, ptr, bytes / 4);
+    const run = () => ex.hex_auto_tree(ptr, bytes, 41, 2, 9, 0xe0000000);
+    // One plain owner, then the same owner with a single crypto hint.
+    words.set([0, 0, 0, 0, 3, 0, 8, 1 << 24, 0, 0x80000000, 0, 0, 0, 0, 3, 1, 17]);
+    words[6] = 2;
+    assert.equal(run(), -1, 'the list must have a prefix after the dictionary size');
+    words[6] = 10;
+    assert.equal(run(), -1, 'out-of-range list');
+    words[6] = 8;
+    words[15] = 2;
+    assert.equal(run(), -1, 'truncated list');
+    words[15] = 1 << 8;
+    words[16] = 3;
+    assert.equal(run(), -1, 'string evidence requires label text');
+    words[16] = 17;
+    words[15] = 1;
+    words[7] = 2 << 24;
+    assert.equal(run(), -1, 'reserved flags');
+    words[7] = 1 << 24;
+    assert.equal(run(), 0);
+    assert.deepEqual([...words.slice(0, 7)], [0, 1, 1, 7, 0x101006, 0x4101038, 17]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-CARD-SPANS: mixed labels and text-free pages preserve order, card and naming identities', () => {
+  const keys = Array.from({ length: 2051 }, (_, i) => base + BigInt(i));
+  const byFunction = new Map(keys.map((va, i) => [va, { primaryOwner: i < 2 ? 'Game::Actor' : 'World::Cat', slotIndex: i }]));
+  const result = checkNames({ cxxRtti: { byFunction }, stringsByFunc: new Map([[base, ['coin', 'save']]]),
+    apisByFunc: new Map([[base + 1n, ['verify']]]) }).byFunction;
+  assert.deepEqual([...result.keys()], keys);
+  assert.equal([...result.values()][1024], result.get(keys[1024]));
+  assert.notEqual(result.get(keys[1024]), result.get(keys[2048]));
+  assert.equal(result.get(keys[1024]).naming, result.get(keys[2048]).naming);
+  assert.equal(result.get(keys[1024]).evidence, result.get(keys[2048]).evidence);
+  assert.notEqual(result.get(keys[0]).evidence, result.get(keys[1]).evidence);
+});
+
+test('REG-TREE-CARD-SPANS: repeated labels distinguish list boundaries, supplied subjects and hash collisions', () => {
+  const ex = getHexEngineExports(), bytes = 4194304, ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const infer = 0xffffffff;
+    const rows = [[1, 0, infer], [1, 0, infer], [0, 1, infer], [0, 1, 8],
+      [0, 1, 16], [0, 1, infer], [1, 0, infer], [1, 0, infer]];
+    const words = new Uint32Array(ex.memory.buffer, ptr, 6 * rows.length);
+    for (const [i, [strings, apis, subject]] of rows.entries())
+      words.set([strings, apis, 0, subject, 0, 0], i * 6);
+    // Purpose /^a $/ sees the trailing separator only for strings.
+    // Subject /a/ sees both. The last label shares the low byte of 'a'.
+    const rules = [0, 0, 0, 4, 94, 97, 32, 36, 1, 0, 0, 1, 97];
+    const text = new Uint16Array(ex.memory.buffer, ptr + words.byteLength, rules.length + 2 * rows.length);
+    text.set(rules);
+    for (let i = 0; i < rows.length; ++i)
+      text.set([1, i === rows.length - 1 ? 0x161 : 97], rules.length + 2 * i);
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 33, rows.length, rules.length, text.length), 0);
+    assert.deepEqual(rows.map((_, i) => [...words.slice(6 * i + 3, 6 * i + 6)]), [
+      [1, 1, 0], [1, 1, 0], [1, 0, 0], [8, 0, 0], [16, 0, 0], [1, 0, 0], [1, 1, 0], [0, 0, 0],
+    ]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-QUEUE-METADATA: project the first metadata row onto each eager card without reordering priorities', () => {
+  const ex = getHexEngineExports(), n = 10, m = 4, head = 12;
+  const out = head + 2 * (n + m), words = out + n + 16, bytes = 4 * words;
+  const ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, words);
+    const keys = new BigUint64Array(ex.memory.buffer, ptr + 4 * head, n + m);
+    const run = () => ex.hex_auto_tree(ptr, bytes, 25, n, m, 41);
+    const a = base + 1n, b = base + 2n, lazy = base + 3n, last = base + 4n;
+    // RMW, strings, APIs, two eager, three lazy and two tail entries.
+    data.set([0, 5, 8, 5, 1, 1, 0, 1, 0, 0, 0, 0]);
+    keys.set([a, a, b, a, base, lazy, base, a, last, 0n, last, a, lazy, a]);
+    assert.equal(ex.hex_auto_tree(ptr, bytes - 4, 25, n, m, 41), -1);
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 25, n, 0xffffffff, 41), -1);
+    data[0] = 1;
+    assert.equal(run(), -1, 'only the first snapshot can join metadata');
+    data[0] = 0;
+    assert.equal(run(), 0);
+    assert.deepEqual([...data.slice(0, 4)], [4, 1, 1, 0xf1000000]);
+    assert.deepEqual([...data.slice(head, head + 4)], [2, 0, 0, 1]);
+    assert.deepEqual([...data.slice(out, out + 4)], [9 << 20, (2 << 20) | 2, 4, 8]);
+    assert.equal(data[out + n - 3], 5);
+    assert.deepEqual([...data.slice(out + n, out + n + 5)], [1, 2, 0, 4, 3]);
+    assert.equal(data[4], 1);
+    data.set([0, 5, 8, 5, 1, 1, 0, 1, 0, 0, 1, 0xf1000000]);
+    data.set([1, 1, 2, 1, 0, 3, 0, 1, 4, 9, 4, 1, 3, 9], head);
+    assert.equal(run(), -1, 'a compact prior prefix is invalid on the first join');
+    data[10] = 2;
+    assert.equal(run(), 0);
+    assert.equal(data[4], 0, 'a metadata key beyond the budget was not admitted');
+    assert.deepEqual([...data.slice(head, head + 4)], [2, 0, 0, 1]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-QUEUE-METADATA: a reused unified key keeps its priority but its final reference wins', () => {
+  const ex = getHexEngineExports(), n = 9, words = 4 + 3 * n + 16;
+  const ptr = ex.hex_engine_scratch_alloc(4 * words);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, words);
+    const keys = new BigUint64Array(ex.memory.buffer, ptr + 16, n);
+    const run = () => ex.hex_auto_tree(ptr, 4 * words, 25, n, 0, 42);
+    const last = 0xffffffffffffffffn;
+    keys.set([base, last, 0n, base, base, 0n, 7n, 7n, 1n]);
+    data.set([0, 2, 7, 0xffffffff]);
+    assert.equal(ex.hex_auto_tree(ptr, 4 * words - 4, 25, n, 0, 42), -1);
+    data[3] = 4;
+    assert.equal(run(), -1);
+    data[3] = 0xffffffff;
+    data[2] = 10;
+    assert.equal(run(), -1);
+    data[2] = 7;
+    assert.equal(run(), 0);
+    assert.deepEqual([...data.slice(0, 2)], [5, 3]);
+    assert.deepEqual([...data.slice(4, 9)], [3, 0, 4, 5, 0]);
+    assert.deepEqual([...data.slice(4 + n, 7 + n)], [0, 1, 4]);
+    assert.deepEqual([...data.slice(4 + 2 * n, 9 + 2 * n)], [0, 1, 2, 6, 8]);
+    data.set([0, 2, 7, 0, 4, 5, 0, 4, 4, 0, 7, 7, 1]);
+    assert.equal(ex.hex_auto_tree(ptr, 4 * words, 25, 0xffffffff, 0, 42), -1);
+    assert.equal(run(), 0);
+    assert.deepEqual([...data.slice(4, 9)], [3, 0, 4, 5, 0]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-QUEUE-METADATA: duplicate lazy methods keep first order, current slots and live folder overrides', () => {
+  const a = base, b = base + 1n, c = base + 2n;
+  const methodsByFn = new Map([[a, { language: 'cpp', className: 'A' }], [b, { language: 'cpp', className: 'B' }]]);
+  const unifiedMetadata = { methodsByFn };
+  const virtualTree = buildVirtualFolderTree({ ...wasm, unifiedMetadata });
+  const input = { ...wasm, unifiedMetadata, virtualTree, functions: [c],
+    xrefLinks: { byFunction: new Map([[a, { tags: ['irrelevant'] }]]) } };
+  let owner = 'A';
+  methodsByFn._forEachAuto = visit => {
+    visit(b, 'cpp', 'B', null, false, 1, []);
+    visit(a, 'cpp', 'A', null, false, 2, []);
+    visit(b, 'cpp', owner, null, false, 3, []);
+  };
+  const first = buildSemanticNames(input).byFunction;
+  assert.deepEqual([...first.keys()], [b, a, c]);
+  assert.equal(first.get(b).folderPath, 'A');
+  assert.equal(first.get(b).slotIndex, 3);
+  owner = 'B';
+  virtualTree.functionToFolderId.set(a, 'B');
+  const second = buildSemanticNames(input).byFunction;
+  assert.equal(second.get(b).folderPath, 'B');
+  assert.equal(second.get(a).folderPath, 'B');
+  assert.equal(second.get(a).slotIndex, 2);
+  assert.equal(second.get(c).slotIndex, null);
+
+  const calls = [];
+  virtualTree.functionToFolderId._readAuto = function (keys, normalize, unified, snapshot) {
+    calls.push(arguments.length);
+    assert.deepEqual([...snapshot.keys()], [b, a]);
+    assert.equal(snapshot.get(b).slotIndex, 3);
+    assert.deepEqual(autoTree.split('Game::B', 2), ['Game', 'B']);
+    keys.reverse();
+    return keys.map(() => 'A');
+  };
+  const third = buildSemanticNames(input).byFunction;
+  assert.deepEqual(calls, [4]);
+  assert.deepEqual([...third.keys()], [c, a, b]);
+  assert.equal(third.get(c).slotIndex, null);
+  assert.equal(third.get(b).slotIndex, 3);
+});
+
+test('REG-TREE-QUEUE-METADATA: a host address outside u64 cannot supply a wrapped alias with metadata', () => {
+  const extra = 1n << 64n;
+  const byFunction = new Map([[extra, { primaryOwner: 'Other', slotIndex: 9 }]]);
+  const data = { ...wasm, cxxRtti: { byFunction }, apisByFunc: new Map([[0n, ['verify']]]) };
+  const result = buildSemanticNames(data).byFunction;
+  assert.deepEqual([...result.keys()], [0n]);
+  assert.equal(result.get(0n).slotIndex, null);
+});
+
+test('REG-TREE-QUEUE-METADATA: repeated callbacks beyond a snapshot preserve the last slot and first order', () => {
+  const methodsByFn = new Map([[base, {}], [base + 1n, {}]]);
+  const a = { className: 'A', slotIndex: 1 }, b = { className: 'B', slotIndex: 2 };
+  methodsByFn.set(base, a);
+  methodsByFn.set(base + 1n, b);
+  methodsByFn._forEachAuto = visit => {
+    visit(base + 1n);
+    for (let i = 0; i < 458752; ++i) visit(base);
+    methodsByFn.set(base + 1n, { className: 'B', slotIndex: 9 });
+    visit(base + 1n);
+  };
+  const names = buildSemanticNames({ ...wasm, unifiedMetadata: { methodsByFn } }).byFunction;
+  assert.deepEqual([...names.keys()], [base + 1n, base]);
+  assert.equal(names.get(base + 1n).slotIndex, 9);
+});
+
+test('REG-TREE-QUEUE-METADATA: sibling pools reuse the keyed index without allocating queue probes', () => {
+  const n = 17, byFunction = new Map(Array.from({ length: n }, (_, i) =>
+    [base + BigInt(i), { primaryOwner: 'Game::Wolf', slotIndex: i }]));
+  const data = { ...wasm, cxxRtti: { byFunction }, apisByFunc: new Map([[base, ['verify']]]) };
+  const stringsByFunc = new Map([[base, ['coin']], [base + 1n, ['save']]]);
+  // Only the initial address column and the optional metadata probes
+  // have n entries. The queue has further API and string keys.
+  const Column = globalThis.BigUint64Array;
+  let copies = 0;
+  try {
+    globalThis.BigUint64Array = class extends Column {
+      constructor(...args) {
+        super(...args);
+        if (args[0] === n) ++copies;
+      }
+    };
+    const pooled = buildSemanticNames({ ...data, stringsByFunc }).byFunction;
+    assert.deepEqual(pooled.get(base).evidence.siblingStrings, ['save']);
+    assert.equal(pooled.get(base + 1n).slotIndex, 1);
+    assert.equal(copies, 1);
+    copies = 0;
+    const callgraph = new Map([[base, [base + 1n]]]);
+    const viaGraph = buildSemanticNames({ ...data, callgraph }).byFunction;
+    assert.deepEqual(viaGraph.get(base + 1n).evidence.callerOwners, ['Game::Wolf']);
+    assert.equal(copies, 1, 'the host graph also provides a reusable index');
+    copies = 0;
+    assert.equal(buildSemanticNames(data).byFunction.get(base + 1n).slotIndex, 1);
+    assert.equal(copies, 2, 'the unindexed queue receives a native probe column');
+  } finally { globalThis.BigUint64Array = Column; }
+});
+
+test('REG-TREE-REF-COVERAGE: unrelated xrefs never force a full method snapshot on a folder miss', () => {
+  const ref = { language: 'cpp', className: 'A', slotIndex: 2 };
+  const methodsByFn = new Map([[base, ref]]);
+  const unifiedMetadata = { methodsByFn };
+  const virtualTree = buildVirtualFolderTree({ ...wasm, unifiedMetadata });
+  methodsByFn._forEachAuto = visit => { visit(base); visit(base); };
+  const miss = base + 1n;
+  const input = { ...wasm, unifiedMetadata, virtualTree, functions: [miss],
+    xrefLinks: { byFunction: new Map([[miss, { tags: ['unrelated'] }]]) } };
+  const set = Map.prototype.set;
+  let copies = 0;
+  try {
+    Map.prototype.set = function (key, value) {
+      if (value === ref) ++copies;
+      return set.call(this, key, value);
+    };
+    const names = buildSemanticNames(input).byFunction;
+    assert.equal(names.get(base).slotIndex, 2);
+    assert.equal(names.get(miss).folderPath, null);
+    assert.equal(copies, 0);
+  } finally { Map.prototype.set = set; }
+});
+
+test('REG-TREE-REF-COVERAGE: omitted methods and later host visits retain folder lookup order', () => {
+  const next = base + 1n, other = base + 2n;
+  const methodsByFn = new Map([[base, { language: 'cpp', className: 'A' }]]);
+  const unifiedMetadata = { methodsByFn };
+  const virtualTree = buildVirtualFolderTree({ ...wasm, unifiedMetadata });
+  const calls = [];
+  let append;
+  methodsByFn._forEachAuto = visit => {
+    append = visit;
+    visit(base);
+    if (methodsByFn.has(next)) visit(next);
+  };
+  const original = virtualTree.functionToFolderId._lazyResolver;
+  virtualTree.functionToFolderId._lazyResolver = ref => {
+    calls.push('folder');
+    return ref.marker ?? original(ref);
+  };
+  // The unrelated slot makes two output rows for two methods even
+  // when the second method was omitted. Counts alone are insufficient.
+  const byFunction = new Map([[next, {}], [other, { slotIndex: 4 }]]);
+  byFunction.get = key => {
+    calls.push(key);
+    if (key === next && !methodsByFn.has(next)) append(next, 'cpp', 'A', null, false, 3, []);
+    return Map.prototype.get.call(byFunction, key);
+  };
+  const input = { ...wasm, unifiedMetadata, virtualTree, cxxRtti: { byFunction } };
+  assert.equal(buildSemanticNames(input).byFunction.get(next).folderPath, 'A');
+  assert.deepEqual(calls, [base, next, other, 'folder', 'folder']);
+  calls.length = 0;
+  methodsByFn.set(next, { marker: 'A' });
+  assert.equal(buildSemanticNames(input).byFunction.get(next).folderPath, 'A');
+  assert.deepEqual(calls, [base, next, other, 'folder', 'folder']);
+});
+
+test('REG-TREE-LIVE-METHODS: late replacements update unread slots and folders without adding queue keys', () => {
+  const next = base + 1n, fresh = base + 2n;
+  const methodsByFn = new Map([[base, { language: 'cpp', className: 'A' }],
+    [next, { language: 'cpp', className: 'B' }]]);
+  const unifiedMetadata = { methodsByFn };
+  const virtualTree = buildVirtualFolderTree({ ...wasm, unifiedMetadata });
+  let append;
+  methodsByFn._forEachAuto = visit => {
+    append = visit;
+    visit(base, 'cpp', 'A', null, false, 1, []);
+    visit(next, 'cpp', 'B', null, false, 2, []);
+  };
+  const byFunction = new Map([[base, {}]]);
+  byFunction.get = key => {
+    if (key === base) {
+      append(base, 'cpp', 'B', null, false, 6, []);
+      append(next, 'cpp', 'A', null, false, 7, []);
+      append(fresh, 'cpp', 'A', null, false, 8, []);
+    }
+  };
+  for (const xrefLinks of [undefined, { byFunction: new Map([[base + 3n, { tags: ['unrelated'] }]]) }]) {
+    const map = buildSemanticNames({ ...wasm, unifiedMetadata, virtualTree, cxxRtti: { byFunction }, xrefLinks }).byFunction;
+    assert.equal(map.get(next).slotIndex, 7);
+    assert.equal(map.get(base).slotIndex, 1, 'the current slot was read before the RTTI callback');
+    assert.equal(map.get(base).folderPath, 'B');
+    assert.equal(map.get(next).folderPath, 'A');
+    assert.deepEqual([...map.keys()], [base, next]);
+  }
+});

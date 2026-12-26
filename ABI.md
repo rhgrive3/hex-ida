@@ -107,6 +107,16 @@ with `AUTO_WASM_REQUIRED`.
 - `hex_auto_rank_text` mode 19 returns one u32 goal mask per selector, including
   zero for misses. Its bit positions match the goal IDs in mode 15. Modes 2
   and 15 include a cumulative mask in each sparse hit for that spelling.
+  Mode 20 runs mode 18's raw kind-7 expressions with IDs 0–31. It writes
+  the union of matching ID bits for each input at the end of the buffer
+  in input order and returns the number of masks, including misses.
+  Mode 21 accepts column zero and projects the scope flags of mode 16
+  for a batch of owner spellings. Each matching owner emits one sparse
+  row in input order with ID zero. The flags and length words hold the
+  peripheral and context-only goal masks, respectively, using bits 0–30.
+  Misses emit no row. Field selection requests these masks only for the
+  projected owners of each goal and reuses them by exact spelling within
+  the investigation.
 - `hex_auto_rank_fields` uses reserved selectors `0xa0000001`, `0xa0000002` and
   `0xa0000003` for owner indexing, goal selection and multi-goal accessor
   matching. Only the current investigation can reuse a column. Changes to
@@ -115,6 +125,25 @@ with `AUTO_WASM_REQUIRED`.
   shared evidence header. Command 24 emits the scores for global ordering.
   Command 25 emits 20 summary values and the fusion record for each selected
   row. The limit applies after global ordering, including ties across packets.
+- `hex_auto_purpose` command 4 takes a 32-word header, up to 8192
+  occurrence IDs numbered from 1 in first-seen order, then one u32
+  length per distinct string and the corresponding UTF-16 strings,
+  each padded to a u32 boundary. The count argument is the dictionary
+  size. Lengths are overwritten with format flags. Header words 0–14
+  have the same counts and first occurrence indices as command 2.
+- `hex_auto_fusion` command 28 groups up to 65,536 sites in a buffer of
+  `52+14*n` eight-byte slots. Each of the last n triples contains a raw
+  u64 function key, a raw u64 site key and f64 flags (bit 0 for no function,
+  bits 1 and 3 for opaque function and site keys, bit 4 for a store).
+  With m=1, rank without a target class and return command 23's top 40
+  linked groups. With m=0, return the owner query count in slot 0, then
+  n triples at slot 52 followed by the queried indices. Each triple starts
+  with the first function index (bits 0–15), first site index (bits 16–31)
+  and store bit (32), encoded as an exact f64 integer. Fill the remaining
+  slots with the class ID and owner count. Command 29 reads the target ID,
+  those triples and m parent IDs from the end of a `52+14*n+m` slot buffer
+  and returns command 23's groups. Class IDs start at one, with zero for
+  an unknown class. Both commands use zero-based site indices.
 - `hex_auto_fusion` commands 26 and 27 retain the 52-f64 header and
   outputs of commands 5 and 20. Each of 1–4096 rows has six f64 values.
   The first is a six-bit mask for verified evidence, missing physical
@@ -138,12 +167,158 @@ with `AUTO_WASM_REQUIRED`.
   its own group. Grouped reason rows use header 2 and row columns 4–5
   for group and low vendor confidence.
 
+- `hex_auto_function` stages 18 and 19 use one u32 token per input.
+  Stage 18 takes the prior dictionary size as tail. New IDs are dense
+  and positions for all new edges are returned in input order, including
+  repeated edges within this batch. Stage 4 subtracts the prior size in
+  header word 6 before deduplicating edges by priority. Stage 19 returns
+  0 if the target token in tail was already observed, otherwise 1.
+
 The automatic worker receives a private instruction window with one u32 word
 and two display strings per row. The sender retains the disassembly chunks.
 Only dedicated buffers may be transferred. Manual analysis keeps its original
 chunk and explicit JS interfaces.
 
+### Reexecutable pseudo-C
+
+- `hex_ida_cleanup` operation 23 accepts 1–65536 raw lines in the
+  8 MiB scratch limit. Three u32 words per line precede the NUL-terminated
+  UTF-8 strings. Bits 0–2 mark signature, blank and declaration, bit 5
+  identifies an object line and bit 6 selects the explicit indentation
+  starting at bit 8. The operation masks literals, computes whitespace
+  and emits the operation 14 plan without intermediate text copies to JS.
+
+### Automatic recognition and fingerprint batches
+
+- `hex_auto_recognition` accepts count bit 31 for ordered evidence.
+  In this mode input flags bit 6 denotes a runtime import. The u32 name
+  length becomes the evidence mask after the name is consumed. Bits 0–7
+  denote ObjC type, Swift type, state writes, application entry path,
+  unknown vendor, runtime import, generated name and runtime name in
+  public order. The last two masks each suppress all other reasons.
+  The 8192-row, 1 MiB limit and unflagged mode are unchanged.
+- `hex_auto_recognize_symbols` accepts count tag 0xE0000000 on 1–8192
+  rows in the existing 2 MiB packet. Each 24-byte input contains u64
+  address and exclusive end, u32 lengths and u32 owner count. Length
+  bits 0–18 count name units, 19–30 count class units and bit 31
+  carries an end of 2^64 with zero low bits. A 28-entry palette of
+  24-byte decisions follows the rows, then one UTF-16 name and class
+  per row. Only a unique owner contributes to the v4 digest.
+- Output contains the f64 extent, u32 Swift prefix length, u32 palette
+  index with bit 5 marking a present digest, and the u64 FNV-1a digest
+  of the canonical UTF-8 JSON. Each referenced palette entry contains
+  the u32 classification and evidence mask, f64 confidence and f64 score.
+  Index bits 0 and 1 indicate unique ownership and Swift metadata.
+  The original limit of 524276 name units and the 4 MiB escaped scalar
+  budget still apply.
+- Tag 0xF0000000 reserves zero class units and returns zero digest words.
+  Bit 5 then requests a metadata row in the existing native
+  `hex_auto_symbol_fingerprints` batch. This keeps custom JSON serialization
+  outside scratch leases and preserves original page boundaries when
+  class data cannot fit. All other packet modes are unchanged.
+
 ### Automatic analysis batches
+
+- `hex_auto_merge_calls` flag 16 retains the unread tail of a stream
+  (flag 4). Window width, up to 65536, is derived from the full allocation.
+  Both call columns and the optional kind column use that width even for
+  the final short page. On return the unconsumed calls occupy their
+  prefixes. Flag 32 requires flag 16. It adds one u16 per node after the
+  stream cursor and before the kind bytes. This selects the uncapped
+  graph of distinct indexed destinations. The ordinary per-caller
+  budget remains 200 distinct destinations including off-index calls.
+- `hex_auto_vtable_refs` capacity 0x80000000 builds the scan plan from
+  the packed function pairs and flags of `hex_auto_vtable_ranges` mode 4.
+  Mode 5 of that planner emits only absolute offsets. The scan packet
+  is the larger of 32n and 8(n+36)+12v+786432 bytes for at most 262144
+  functions and 262144 vtables. After the n range pairs, the 288-byte
+  cursor holds six u32 words (count, first, exclusive last, byte start,
+  exclusive end, sort state) and 33 u64 words of ARM64 page state.
+  Upload v u64 vtable addresses once after initialization, reserve v
+  u32 ordinals, then a 256 KiB code window and 512 KiB for result pairs.
+  For each nonempty byte request, capacity 0x80000001 advances the
+  cursor and returns the number of (original function byte offset,
+  original vtable ordinal) pairs. A zero byte end signals completion.
+- Structure 49 screens ObjC dispatch names in one scratch lease. Mode 0
+  takes a header word and 1–262143 UTF-16 pairs at indices 1 and 8
+  (low and high halfword respectively). It returns the count and ordered
+  candidate indices. Mode 1 retains the header and n slots, appends one
+  u32 length per candidate and up to 1048576 UTF-16 units (m) padded to
+  a word. It returns a count and packed hits. Bits 0–4 hold 1 for a
+  dispatcher or the selector offset. Higher bits hold the input index.
+- Structure 50 uses the same result and allocation as Structure 30 mode
+  zero. The leading u64 prefix maximum is followed by workspace, then n
+  u64 starts (1–8192), one successor if flag bit 0 is set, flags >> 1
+  declared u64 ends and up to 65536 region triples. Topology overrides
+  and non-typed starts continue to use Structure 30.
+- `hex_auto_rank_fields` accepts 0xc0c00000 with the preset column in
+  bits 24–28 and goal flags in the low byte. The existing member packet
+  holds a right-aligned input of two words per owner (member count,
+  source flags with vendor at bit 8, category at 12, name hit at 23)
+  and one source/type word per member. Bits 14 and 15 indicate optional
+  name and property mask triples, nm in total. Each retained link returns
+  the owner index and group length at bit 10, member slot and flags at
+  bit 18, fit at 27 and strength at 29, then sibling count. The return
+  value encodes the retained count above the byte 224 | column.
+  Mode 0xa0000004 right-aligns selector pairs (ID shifted by one, address
+  presence in bit 0, then goal mask) in the original method area.
+  A zero want selects 32 counters per class as in mode 0xa0000003.
+  Values 1–31 request one column without the counter prefix.
+- Tree 29 modes 1 and 2 consume n folder triples (parent, flags, member
+  count) followed by m payload slots. The low bytes of flags hold kind
+  and source. Bits 16 and 17 mark reserved and shared folders. The result
+  starts with n (parent, locality flags) pairs. The m slots at word 3n
+  receive the folder ID or helper vote for each run member. Mode 3 uses
+  a folder ID in place of the count, m = 0, and returns a triple (parent,
+  locality flags, vote) for each row.
+- Tree 25 mode 38 preserves probe addresses. Its header contains the
+  number of folders, two zeros and UINT32_MAX. After n keys and m probes
+  (u64), reserve m output labels padded to an even word count, then the
+  Tree 29 packet and hash slots. Tree 30 and 31 with UINT32_MAX flags
+  use the contiguous probe, padded label and parent-pair columns, with
+  n targets and m folders. Tree 30 marks original anchors in bit 31.
+  Tree 31 consumes those marks, filling only gaps and packing the
+  locality reason above the 30-bit folder ID.
+- Tree 25 mode 39 takes the mode 32 layout with zero prior and lazy
+  ranges, UINT32_MAX limit and m owner IDs appended after the hash
+  slots. The first 2n words become canonical node indices and owner IDs
+  for Tree 48. Only the first index of a duplicate VA owns a label.
+  Modes 38 and 39 retain the 8 MiB snapshot limit. Tree 29–31 retain
+  their 4 MiB limits even when operating on a subrange of a snapshot.
+- Tree 25 mode 40 resumes a semantic queue. It uses the eight MiB
+  snapshot limit, m = 0, and mode 37's header with two extra words
+  (compact prefix flag, common upper address word). A prior prefix
+  excludes evidence lengths. When compact, its distinct low words start
+  at word 12. New u64 keys always start at word 12 + 2 * prior. After
+  the join, words 0–3 hold eager and lazy counts, a new prefix flag and
+  the upper word. If flagged, the retired hash slots hold low words in
+  prior, new eager and new lazy order. Duplicate-only pages reuse the
+  previous prefix. Mixed upper words continue with full u64 addresses.
+- Tree 25 mode 41 joins the first mode 40 queue page to m nonempty
+  metadata probes. It requires zero prior rows. The probes follow the
+  n keys before the handles and hash slots. Header word 10 selects
+  full u64 input (0) or n + m low words sharing word 11 (2). Reserve
+  the full u64 space in both cases. The consumed keys at word 12
+  return a one-based first metadata probe per eager row, zero for
+  misses. Word 4 is one if every probe matched an admitted key.
+  The prefix, membership masks and lazy ordinals are unchanged.
+- Tree 25 mode 42 uses the mode 32 allocation with m = 0 for metadata
+  source keys in xref, unified method and RTTI order. Header words
+  1 and 2 bound the half-open method range. Header words 0 and 3
+  are zero and UINT32_MAX for full u64 keys, or the common high word
+  and zero for n low words. Output words 0 and 1 count distinct keys
+  overall and within the method range. At words 4, 4 + n and 4 + 2n
+  are the last one-based method ordinal per distinct key (zero if
+  absent), distinct method ordinals and distinct input ordinals.
+  Both distinct lists use zero-based first occurrence in their
+  respective ranges. Modes 41 and 42 retain the 8 MiB snapshot limit.
+
+- `hex_auto_vtable_ranges` mode 4 uses the mode 2 allocation of 32n
+  bytes. Input consists of n f64 start and bound pairs followed by n
+  flag bytes. Bit 0 marks functions with known owners and bit 1 selects
+  size instead of absolute end. Addresses use the existing safe-integer
+  text range. The output plan matches mode 2. Scan pages recover each
+  function address from the original batch base and the relative span.
 
 - `hex_arm64_scan_loop_kills` accepts sparse page events when mode bit 9
   is set. Bits 10–31 give the input length in u32 words. The page starts
@@ -198,6 +373,24 @@ chunk and explicit JS interfaces.
   output triple holds the first matching rule bit, literal length and
   identifier length. Literal and identifier strings follow the triples.
   Zero flags retain mask accumulation.
+- Tree 50 accepts up to 131072 read-modify-write hits with a four-word
+  header, n u64 addresses, n handles, m hash slots, n prior counts if
+  flag 1 is set, and one byte per hit padded to a u32 boundary. Bits 0
+  and 1 mark current and prior clamping. Header word 0 returns the number
+  of distinct addresses. Each output pair is the first ordinal in the
+  current packet with its clamp bit at 31 and the cumulative count.
+- Tree 41 flags `0xe0000000 | units` select shared card rows with optional
+  evidence spans. Three confidence totals and the result length precede
+  n pairs of u32 words, m marker words and `units` UTF-16 code units.
+  The first word of each pair is an owner handle, or a marker-table
+  offset when bit 24 of the second word is set. In that case the two
+  words immediately before the offset give the owner handle and the
+  hint, string and API counts in the low three bytes. Their handles
+  begin at the offset in that order. The low 24 bits of the second
+  word retain the existing proof flags. Marker word 0 is the dictionary
+  length. It may be zero only when the packet has no text, direct string
+  or API labels, or selected siblings. The result layout and limits of
+  1024 rows and 4 MiB are unchanged.
 - Tree 42 flag 1 accepts up to 8192 metadata rows in the existing format.
   It emits a count and one word per hit with the row in bits 0–12,
   write, keep and multi flags in bits 17, 20 and 23 and the three
@@ -269,3 +462,140 @@ fails the report with `AUTO_WASM_REQUIRED`.
   Slot encodings 6 and 7 produce separate table and slot columns (u16 or
   u32) for owner modes 4 and 5. In index window mode (count bit 31), the
   consumed prefix is overwritten with links and its length follows the keys.
+
+### Resident reference events
+
+`hex_auto_xref` command 22 consumes 1–16,384 events in a private instance.
+The final argument is a count of 1–196,608 sorted function ranges. The
+packet holds u64 start/end pairs (exclusive end, zero is open), one u32
+tag state per range, a u32 table count up to 65,536 and one u32 last-owner
+cursor per table. This prefix is followed by four u32 counters (vtable,
+method, constant, emitted) and four words per event (low/high VA, command
+21 type/payload, kind). In place of the input, each admitted event returns
+its zero-based input and owner ordinals, accumulated tags and selected
+base index. Gaps and repeated constant references are omitted. The bridge
+mirrors admitted updates for reentrant table changes. Larger provider
+tables retain the bounded native page lookup and command 21.
+
+### ARM64 display plan
+
+`hex_ida_cleanup` operation 24 takes the number of lines (including
+a final empty line), three u32 inputs (nonnegative outer-signature
+index, raw loss mask, original unknown-argument and unproven-argument
+bits), and space for two u32s per line. A length of UINT32_MAX selects
+the current engine emission before any host callbacks. Otherwise the
+UTF-8 text follows the reserved rows. On success the function returns
+the line count and replaces the first two inputs with the legacy-mode
+bit and final loss mask. Each pair is display flags and the count of
+leading UTF-16 whitespace units. Bits 0–2 select blank, declaration,
+signature, control, comment or statement. Bits 3–8 flag prelude, brace,
+synthetic assignment, variable, source-map entry and folded statement.
+Two-bit fields at bits 9 and 11 select address list and first address
+origins (none, function entry, line map). Invalid packets return -1.
+
+For an unmodified resident IR v2 result, option bit 2 requests both the
+display plan and its distinct source addresses. It requires the resident
+length sentinel and a lease of at least `16 + 12 * lines + 16 * count`
+bytes, where count is the emitter's map length (at most 32,768). The
+emitter's one-based line numbers must be nondecreasing and in range.
+The option word retains bit 2 and reports callee-saved parameter leakage
+in bit 3. After the pairs, one u32 per line gives its exclusive end in
+the u64 address column that follows, aligned to eight bytes with zero
+padding. Addresses retain their first occurrence order per line. The
+caller snapshots the occupied prefix before invoking any symbol reader.
+The original raw line map, including block IDs, stays unchanged.
+A 20-byte empty-line probe (one line, length and options zero) returns
+one with option bit 4 set if the engine supports packing. Manual callers
+may retry without packing only when an older op 24 leaves this word zero.
+Automatic mode rejects a missing or invalid packed result.
+
+### IR v2 global symbol names
+
+`hex_ida_cleanup` operation 25 uses two independent, synchronous leases.
+The `n` parameter selects discovery (1), naming for export (2), or display
+naming (3). The length parameter is the source byte count. Each packet
+starts with a u32 name count, one u32 byte length per name, the UTF-8
+source, then the concatenated UTF-8 names without terminators. The caller
+reserves additional space within the lease for tables and output.
+
+Discovery takes zero names. It returns the number of distinct visible
+`unk_<hex>` spellings, in first-use order including declarations. The
+first two words give the byte offset and length of a newline-separated
+list of `0x` addresses. The caller copies this list and releases scratch
+before calling the resolver. Each spelling gets one lookup even when two
+spellings identify the same address. The host folds display `$` and `.`
+to `_` and checks the shared C/POSIX dictionary. Missing or reserved
+names occupy zero-length slots.
+
+The second call repeats the same source with one name per discovered
+spelling. The engine excludes comments and literals, aggregates scalar
+and address uses by full address, and rejects name collisions. Success
+returns the same count and two words for the edited source offset and
+length. A zero output length means unchanged. Both phases reject malformed
+sizes, mismatched counts, exhausted tables or scratch with -1. Limits are
+32,768 distinct spellings and 8 MiB per lease. Automatic use fails closed.
+Manual tools can still use the prior engine and reuse completed lookups
+if a rewrite exceeds the lease.
+
+### IR v2 global materialization extents
+
+`hex_ida_cleanup` operation 26 takes mode 1 and the UTF-8 source byte
+count. Reserve three u32s followed by that source and scratch in the
+same lease (8 MiB maximum). The bridge blanks exact printer extern
+declarations first. Other occurrences, including comments and literals,
+participate in the scan. The scanner can blank Unicode whitespace bytes
+in place, preserving byte positions.
+
+Success returns the distinct spelling count (at most 32,768). The three
+output words are the byte offsets of the row table and reference column
+and the number of u32 references. Each row in first-use order has ten
+u32s giving the spelling's source byte offset and length, flags, total
+uses, access uses, exact and padded typed extents, then three exclusive
+ends in the reference column. Starting at the previous row's final end
+(or zero), those runs give indexed offsets, scaled pointer additions,
+and raw byte additions, each in source order. A cast addition contributes
+both its scaled and raw offsets. A finite offset outside 64 KiB forces
+an extent above 65,536 and needs no reference entry.
+
+Flag bits 0, 1 and 2 indicate an apparent definition, a scaled index
+requiring the existing masked-table proof, and dynamic access. Raw string
+tails still require the byte source. The bridge owns the result before
+releasing scratch and invoking readers. Invalid modes, lengths, exhausted
+tables and insufficient space return -1. Automatic mode requires this
+operation. Manual callers retain compatibility with earlier engines.
+
+#### Automatic type and structure bindings (UCT1)
+
+`hex_engine_user_ctx_bind_var_struct(0, 0x31544355, packet, byteCount)` reserves a previously invalid null-slot call. The existing scalar form is unchanged. Call once after context reset and optional flags and renames, before populating any type, structure-field or binding table. On failure the batch publishes none of these tables. The bridge resets the context and automatic decompilation reports `AUTO_WASM_REQUIRED` on rejected overlays, including engines without UCT1.
+
+The packet begins with a little-endian u32 receiver mode (0 for normal processing, 1 to check x86 receiver renames, 2 to also bind unclaimed x86 receiver slots to the class from the flags). Ordered records follow to the end of the packet. Each contains five little-endian u32 values (kind, name bytes, type bytes, field offset, field size), then the two unpadded UTF-8 slices. Kind 1 registers a variable type. Kind 2 declares a structure, including an empty one, with an empty type slice. Kind 3 adds a field of the preceding declaration. Types precede declarations. Up to 256 type records, 16,384 total records and 8 MiB are accepted subject to existing context and scratch capacities. Explicit matching slots bind first, then the first matching parameter in source order supplies each unclaimed register alias. This uses one scratch allocation and one native call for the note types, structures and bindings. No pseudocode or expanded alias strings are returned.
+
+### x86-64 read-modify-write batches
+
+`hex_auto_xref` command 23 accepts 1–65,536 x86-64 scanner records and
+1–n nonempty groups in the last argument. The packet has exactly
+`3 + 3 * groups + 11 * n` u32 words. The first three are the remaining
+output limit (0–262,144), previous truncation bit and exclusive load
+cutoff (next chunk start relative to the packet origin, all ones at EOF).
+Each group has a relative chunk start (at most 0x7fffffff and below
+the cutoff), record count and `guardBytes | (scannerCapacity << 8)`,
+followed by that many 20-byte records from `hex_scan_x86_64_rmw_fields`.
+The guard is 0–16 and capacity is 1–16,384. A first group with zero
+start and policy carries previous overlap records. The final 6n words
+are scratch. Load, arithmetic and store offsets must be nondecreasing
+within a record and below 960 KiB.
+
+The engine excludes loads inside the guard, sorts by load and store,
+and keeps the largest flags byte per pair, breaking ties by first
+occurrence. The output header is emitted count, truncation bit and
+carry count. A saturated scanner group or excess distinct pairs set
+truncation. Emitted records use packet-relative offsets. Carry records
+follow and use offsets relative to the next chunk. The host keeps the
+absolute packet origin outside the u32 columns.
+
+#### Automatic instruction verification (`cpp/src/analysis/auto_verify.cpp`)
+
+- `hex_auto_verify_candidate(uint32_t* buf, uint32_t bytes, uint32_t n, uint32_t flags, uint32_t strings, uint32_t input) -> HexStatus` retains the existing 68-word result when bit 6 of `flags` is clear. Bits 7 and above are invalid.
+- Bit 6 (`0x40`) requests behavior, ABI v2 and function fingerprint results from the same `n` ARM64 words at `buf + 86`. This mode requires 1–6000 words and at least 152 workspace bytes in addition to the input. The workspace must also accommodate the existing candidate analysis. The scanners reuse it after that analysis. `input` counts 32-bit words, including alignment padding, and must be even.
+- On `HEX_OK` with bit 6 set, `buf[16]` contains the raw `hex_fingerprint_simhash_version()` and `buf[17]` contains 152. At `buf + input`, the byte offsets are 0 for the 32-byte behavior record, 32 for the 56-byte ABI v2 record and 88 for the 64-byte fingerprint record. Each record uses its standalone scanner layout, including the ABI scanner’s truncation flag above 4096 words. Copy the records before resetting scratch. Reject a failed call or missing size marker.
+- `hex_auto_verify` retains its existing layout. The host copies the live update and order prefixes, followed by the live steps and per-row projection, skipping unused table capacity.

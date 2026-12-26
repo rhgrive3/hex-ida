@@ -1,5 +1,5 @@
 #include "hex_abi.hpp"
-#include "core/identity_engine.hpp"
+#include "auto_symbol_digest.hpp"
 
 #if defined(HEX_UNIFIED_WASM)
 namespace hex::runtime { Arena* shared_scratch_arena(); }
@@ -159,27 +159,6 @@ HexStatus hex_auto_fingerprint_texts(uint32_t* block, uint32_t bytes, uint32_t c
   return offset == bytes ? HEX_OK : HEX_ERR_INVALID_ARG;
 }
 
-namespace {
-// Fingerprint schema v4 uses sorted JSON object keys. Stream the fixed
-// sparse schema directly instead of building and sorting empty JS objects.
-struct SparseDigest {
-  uint64_t value = HEX_FNV64_OFFSET_BASIS;
-  void bytes(const uint8_t* data, unsigned size) {
-    value = hex_identity_fnv64_bytes(data,size,value);
-  }
-  template<unsigned N> void text(const char (&s)[N]) {
-    bytes(reinterpret_cast<const uint8_t*>(s),N-1);
-  }
-  void component(bool present, uint64_t v) {
-    if (!present) { text("null"); return; }
-    uint8_t digits[18];
-    digits[0]=digits[17]='"';
-    for (unsigned i=16;i;--i,v>>=4) digits[i]="0123456789abcdef"[v&15];
-    bytes(digits,18);
-  }
-};
-}  // namespace
-
 // [lengths of the three JSON scalars per symbol][UTF-8 scalar payloads].
 // Only the values used by buildRecognitionState are admitted here.
 extern "C" HEX_WASM_EXPORT("hex_auto_symbol_fingerprints")
@@ -191,28 +170,9 @@ HexStatus hex_auto_symbol_fingerprints(uint32_t* block,uint32_t bytes,uint32_t n
     auto* r=block+3*i;
     const unsigned cls=r[0], desc=r[1], size=r[2];
     if (uint64_t(cls)+desc+size>left || !size) return HEX_ERR_INVALID_ARG;
-    SparseDigest objc,swift,hash;
-    if (cls) {
-      objc.text(R"({"categories":[],"class":)");
-      objc.bytes(tail,cls);
-      objc.text(R"(,"ivars":[],"messageSendProfile":[],"methodKind":null,"protocols":[],"selector":null,"selectors":[]})");
-    }
-    if (desc) {
-      swift.text(R"({"conformances":[],"metadata":[],"metadataAccessors":[],"runtimeCalls":[],"typeDescriptor":)");
-      swift.bytes(tail+cls,desc);
-      swift.text(R"(,"vtableUsage":[],"witnessUsage":[]})");
-    }
-    if (cls || desc) {
-      hash.text(R"({"architecture":"unknown","components":{"calls":null,"cfgHash":null,"constants":null,"imports":null,"instructionBagHash":null,"instructionSequenceHash":null)");
-      hash.text(R"(,"normalizedBytesHash":null,"normalizedOperandBagHash":null,"normalizedOperandsHash":null,"objc":)");
-      hash.component(cls!=0,objc.value);
-      hash.text(R"(,"semanticHash":null,"strings":null,"swift":)");
-      hash.component(desc!=0,swift.value);
-      hash.text(R"(},"size":)");
-      hash.bytes(tail+cls+desc,size);
-      hash.text("}");
-    }
-    r[0]=uint32_t(hash.value); r[1]=uint32_t(hash.value>>32); r[2]=cls || desc;
+    unsigned units;
+    const auto digest = hex::analysis::symbol_digest(tail,cls,tail+cls,desc,tail+cls+desc,size,units);
+    r[0]=uint32_t(digest); r[1]=uint32_t(digest>>32); r[2]=cls || desc;
     tail+=cls+desc+size;
     left-=cls+desc+size;
   }

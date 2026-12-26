@@ -6,7 +6,7 @@ namespace hex::runtime { Arena* shared_scratch_arena(); }
 namespace hex::preset {
 namespace {
 enum Mode : U { Labels, Names, ExactText, SymbolDetails, OwnerDetails,
-                VendorName, VendorText, VendorSymbol, Learn, TrimmedFirstMatch, OwnerNames, Fields, Rtti, Role, FieldDetails, RawName, ClassScope, FunctionSymbol, AllMatches, SelectorMasks };
+                VendorName, VendorText, VendorSymbol, Learn, TrimmedFirstMatch, OwnerNames, Fields, Rtti, Role, FieldDetails, RawName, ClassScope, FunctionSymbol, AllMatches, SelectorMasks, PatternMasks, OwnerScopes };
 enum Check : U {
   Dollar,CodeKeyword,Symbols,Dialogue,Asset,Japanese,
   DiagPrefix,MathSign,DiagIndex,Identifier,
@@ -39,7 +39,7 @@ struct Rule {
   Re re;
   U id,kind,flags;
   Text text;
-  bool boundary;
+  bool boundary,leading_boundary;
 };
 struct Output {
   uint8_t* block;
@@ -101,12 +101,18 @@ struct Terms {
     });
   }
 };
-struct Candidates {
-  static constexpr U limit=128;
+template<U Limit> struct CandidateSet {
+  static constexpr U limit=Limit;
   U bits[limit/32];
-  void add(U slot) { bits[slot/32]|=1u<<(slot%32); }
+  void add(U slot) { if(slot<limit) bits[slot/32]|=1u<<(slot%32); }
   bool has(U slot) const { return slot>=limit || (bits[slot/32]&(1u<<(slot%32))); }
 };
+// REG-OWNER-COLUMNS (tests/wasm-auto-rank.test.mjs). A "co" prefix
+// admits coins and cooldown while other rules need their own prefixes.
+// Keep candidate rule IDs in addition to the goal mask. Unindexed goals
+// and IDs beyond the fixed bitset always run the original ordered scan.
+using Candidates=CandidateSet<128>;
+using FieldRules=CandidateSet<1024>;
 struct Dictionary {
   Terms query[31];
   Re rtti[3];
@@ -159,11 +165,26 @@ struct Dictionary {
   // retain both the max role and HP field. Prefixes only admit candidates;
   // collisions, optional prefixes and exhausted link space must never reject
   // a match. Run the original ordered matcher for each admitted column.
-  Candidates candidates(Text s) const {
+  Candidates candidates(Text s,FieldRules* fields=nullptr) const {
     Candidates result=always;
+    const auto visit=[&](U k,U i) {
+      for(;k;k=heads[k].next) {
+        const auto& head=heads[k];
+        if(fields) {
+          // REG-OWNER-COLUMNS. Test the leading boundary of "count"
+          // at the c in "discount" only when the compiler certifies
+          // that first literal. A leading NUL has no such initial.
+          const auto& r=rules[head.rule];
+          if(r.re.initial && (fold(s[i])!=fold(r.re.initial) ||
+             (r.leading_boundary && word(s[i])==word(s[i-1])))) continue;
+          fields->add(head.rule);
+        }
+        result.add(head.slot);
+      }
+    };
     for(U i=0;i<s.n;++i) {
-      for(U k=singles[fold(s[i])&1023];k;k=heads[k].next) result.add(heads[k].slot);
-      for(U k=pairs[pair(s[i],s[i+1])];k;k=heads[k].next) result.add(heads[k].slot);
+      visit(singles[fold(s[i])&1023],i);
+      visit(pairs[pair(s[i],s[i+1])],i);
     }
     return result;
   }
@@ -258,7 +279,13 @@ struct Dictionary {
         if(id>=columns) return false;
         query[id].add(s,kind==14,vm.failed);
       }
-      rules[size++]={re,id,kind,flags,s,boundary};
+      bool leading_boundary=false;
+      if(fields && (kind==4 || kind==13 || kind==5)) {
+        U pc=re.start;
+        while(vm.ins[pc].op==Jump) pc=vm.ins[pc].a;
+        leading_boundary=vm.ins[pc].op==Boundary;
+      }
+      rules[size++]={re,id,kind,flags,s,boundary,leading_boundary};
     }
     if(mode==Rtti) {
       for(U id=0;id<columns;++id) {
@@ -405,6 +432,18 @@ struct Dictionary {
     }
     return answer;
   }
+  Answer field_match(U id,Text field,Memory mem,U kind,const FieldRules& possible) {
+    const auto& g=goals[id];
+    bool triggered=false;
+    if(always.has(id)) return single(g,field,mem,kind,{},nullptr,triggered);
+    for(U i=g.begin[kind];i<g.end[kind];++i) {
+      if(!possible.has(i)) continue;
+      const FirstHit hit{i,vm.search(rules[i].re,field)};
+      if(hit.span.start!=none)
+        return single(g,field,mem,kind,{},nullptr,triggered,false,&hit);
+    }
+    return {};
+  }
   Answer match(U id,Subject& sub,Memory mem,bool filter,bool presence=false) {
     if(!(sub.possible&(1u<<id))) return {};
     const auto& g=goals[id];
@@ -469,7 +508,7 @@ struct Dictionary {
     }
     return Neutral;
   }
-  U scope(const Goal& g,Text owner,Memory mem,bool context) {
+  U scope(const Goal& g,Text owner,Memory mem,bool context,U* ordinary=nullptr) {
     if(!(g.flags&Scoped) || !owner.n) return 0;
     U pos=last_scope(owner);
     auto leaf=owner.slice(pos);
@@ -483,10 +522,13 @@ struct Dictionary {
     auto* writable=const_cast<C*>(norm.p);
     for(U i=0;i<norm.n;++i) writable[i]=fold(norm[i]);
     U result=0;
-    if(test(External,norm) || test(ExternalError,norm) ||
-       ((g.flags&Currency) && test(AdInventory,norm)) || test(DisplayScope,norm)) result|=Peripheral;
+    const bool external=test(External,norm) || test(ExternalError,norm);
+    const bool ad=!external && (g.flags&Currency) && test(AdInventory,norm);
+    if(external || ((!ad || ordinary) && test(DisplayScope,norm))) result|=Peripheral;
+    if(context && test(Closure,owner)) result|=Context;
+    if(ordinary) *ordinary=result;
+    if(ad) result|=Peripheral;
     if(!context) return result;
-    if(test(Closure,owner)) result|=Context;
     if((g.flags&Currency) && !test(Storage,norm)) {
       auto ns=pos?normalize(owner.slice(0,pos-2),mem,vm.failed):Text{};
       for(U i=0;i<ns.n;++i) const_cast<C*>(ns.p)[i]=fold(ns[i]);
@@ -647,12 +689,18 @@ void rtti(Dictionary& d,Text name,Memory mem,U row,Output& out) {
 void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out) {
   if(mode==Rtti) { rtti(d,s,mem,row,out);return; }
   if(mode==AllMatches) {
+    U mask=0;
     for(U i=0;i<d.size && !out.full;++i) {
       const auto& rule=d.rules[i];
-      if(rule.kind!=7) { d.vm.failed=true;return; }
+      // REG-TREE-ROLE-MASKS (wasm-auto-tree.test.mjs). ID 31 is the
+      // high bit. Reject 32 even on a miss before shifting by the ID.
+      if(rule.kind!=7 || (out.selectors && rule.id>=32)) { d.vm.failed=true;return; }
       const auto hit=d.vm.search(rule.re,s);
-      if(hit.start!=none) out.push(row,rule.id,0,hit.start,s.slice(hit.start,hit.end));
+      if(hit.start==none) continue;
+      if(out.selectors) mask|=1u<<rule.id;
+      else out.push(row,rule.id,0,hit.start,s.slice(hit.start,hit.end));
     }
+    if(out.selectors) out.selectors[row]=mask;
     return;
   }
   if(mode==FunctionSymbol) {
@@ -692,6 +740,22 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
     out.push(row,column,d.role(d.goals[column],callable(s),mem),0);
     return;
   }
+  if(mode==OwnerScopes) {
+    // REG-OWNER-COLUMNS (tests/wasm-auto-rank.test.mjs). AdInventory
+    // is peripheral only for currency goals. Share leaf normalization,
+    // display and closure checks, then attach each variant to its own IDs.
+    U plain=0,currency=0;
+    for(U id=0;id<d.columns;++id) {
+      const auto flags=d.goals[id].flags;
+      if(flags&Scoped) ((flags&Currency) ? currency : plain)|=1u<<id;
+    }
+    U ordinary=0,money=0;
+    if(currency) money=d.scope(d.goals[__builtin_ctz(currency)],s,mem,true,plain ? &ordinary : nullptr);
+    else if(plain) ordinary=d.scope(d.goals[__builtin_ctz(plain)],s,mem,true);
+    const auto mask=[&](U flag) { return (ordinary&flag ? plain : 0) | (money&flag ? currency : 0); };
+    if(ordinary || money) out.push(row,0,mask(Peripheral),mask(Context));
+    return;
+  }
   if(mode==ClassScope) {
     // scope depends only on Scoped and Currency. Compute each variant
     // once per owner even if several goals request the same checks.
@@ -707,7 +771,8 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
   }
   if(mode==Fields || mode==FieldDetails) {
     Text field=normalize(s,mem,d.vm.failed,true);
-    const auto possible=d.candidates(field);
+    FieldRules rules{};
+    const auto possible=d.candidates(field,&rules);
     U role=0;
     while(role<7 && (!possible.has(31+role) || d.vm.search(d.roles[role],field).start==none)) ++role;
     // REG-AUTO-FIELD-MASKS (tests/wasm-auto-rank.test.mjs). The member
@@ -718,13 +783,12 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
     if(mode==FieldDetails) out.push(row,31,role,s.n-strip(s).n,field);
     for(U id=0;id<d.columns;++id) {
       if(!possible.has(id)) continue;
-      bool triggered=false;
       const auto& g=d.goals[id];
-      auto hit=d.single(g,field,mem,4,{},nullptr,triggered);
+      auto hit=d.field_match(id,field,mem,4,rules);
       const bool exact=hit.score && eq(hit.term,field);
       double score=exact?1:0.75;
       if(!hit.score) {
-        hit=d.single(g,field,mem,13,{},nullptr,triggered);
+        hit=d.field_match(id,field,mem,13,rules);
         if(!hit.score) continue;
         score=0.4;
       }
@@ -796,7 +860,11 @@ int32_t hex_auto_rank_text(uint8_t* block,uint32_t bytes,uint32_t dict_len,
   using namespace hex::preset;
   const auto addr=reinterpret_cast<uintptr_t>(block);
   if(!block || (addr&7) || (bytes&7) || bytes>8u*1024u*1024u || !count || count>8192
-     || dict_len>bytes/2 || mode>SelectorMasks) return -1;
+     || dict_len>bytes/2 || mode>OwnerScopes || (mode==OwnerScopes && column)) return -1;
+  // Mode 20 changes only the output of mode 18. Search raw spellings
+  // in dictionary order without selector normalization or exclusions.
+  const bool masks=mode==SelectorMasks || mode==PatternMasks;
+  if(mode==PatternMasks) mode=AllMatches;
 #if defined(HEX_UNIFIED_WASM)
   auto* arena=hex::runtime::shared_scratch_arena();
   const auto base=reinterpret_cast<uintptr_t>(arena->base());
@@ -817,9 +885,9 @@ int32_t hex_auto_rank_text(uint8_t* block,uint32_t bytes,uint32_t dict_len,
   __builtin_memset(dict,0,sizeof(*dict));
   if(!dict->init({data,dict_len},mem,mode) || (mode!=AllMatches && (mode<VendorName || mode>TrimmedFirstMatch) && column>=dict->columns)) return -1;
   const U work=8192+maxlen*(mode==AllMatches || (mode>=VendorName && mode<=TrimmedFirstMatch)?8:mode==Labels || mode==ExactText?52:180);
-  // Mode 19 writes one mask per input at the tail, no sparse rows.
+  // Modes 19 and 20 write one mask per input at the tail.
   U* selectors=nullptr;
-  if(mode==SelectorMasks) {
+  if(masks) {
     if(mem.left<count*sizeof(U)) return -1;
     mem.left-=count*sizeof(U);
     selectors=reinterpret_cast<U*>(block+bytes)-count;

@@ -426,3 +426,57 @@ test('REG-RTTI-RANGE-PLAN: nested ranges respect both scan limits and retain sor
   assert.equal(getWasmCallCount('auto_vtable_refs') - before, 2);
   assert.deepEqual([...result.addedByFunction.keys()], [textVa, textVa + 4096n, textVa + 8192n]);
 });
+
+test('REG-VTABLE-PACKED: size hints, known starts and duplicate boundaries survive packed planning', async () => {
+  const { getHexEngineExports } = await import('../js/core/hex-engine-wasm.js');
+  const engine = getHexEngineExports(), size = 32*5;
+  const ptr=engine.hex_engine_scratch_alloc(size), va=0x100000000;
+  try {
+    const nums=new Float64Array(engine.memory.buffer,ptr,10);
+    const flags=new Uint8Array(engine.memory.buffer,ptr+80,5);
+    const data=new Uint32Array(engine.memory.buffer,ptr,size/4);
+    const run=()=>engine.hex_auto_vtable_ranges(ptr,size,5,va,256,4);
+    nums.set([va+40,32,va,0,va+24,0,va+40,0,va+80,va+128]);
+    flags.set([2,0,1,0,4]);
+    assert.equal(run(),-1);
+    flags[4]=0;
+    assert.equal(engine.hex_auto_vtable_ranges(ptr,size-4,5,va,256,4),-1);
+    assert.equal(run(),0x40000003);
+    assert.deepEqual([...data.slice(0,10)],[0,24,40,72,80,128,3,0,128,26]);
+  } finally { engine.hex_engine_scratch_reset(); }
+});
+
+test('REG-VTABLE-RESIDENT: scan cursor owns split offsets and validates every span',async()=>{
+  const {getHexEngineExports}=await import('../js/core/hex-engine-wasm.js');
+  const ex=getHexEngineExports(), limit=262144, size=8*37+24+limit*3;
+  const ptr=ex.hex_engine_scratch_alloc(size), va=0x100000000n, length=limit+8;
+  try {
+    const a=new Float64Array(ex.memory.buffer,ptr,2);
+    const head=new Uint32Array(ex.memory.buffer,ptr+8,6);
+    const code=new Uint32Array(ex.memory.buffer,ptr+8*37+24,limit/4);
+    const hits=new Uint32Array(ex.memory.buffer,ptr+8*37+24+limit,2);
+    const run=(step=0,bytes=size)=>ex.hex_auto_vtable_refs(ptr,bytes,va,1,2,0x80000000+step,length);
+    const init=()=>{
+      a.set([Number(va),Number(va)+length]);
+      new Uint8Array(ex.memory.buffer,ptr+16,1)[0]=0;
+      assert.equal(run(),0);
+      new BigUint64Array(ex.memory.buffer,ptr+8*37,2).set([va+BigInt(limit)-4096n+0x120n,va]);
+      code.fill(0);
+      code[code.length-1]=0x90000008;
+    };
+    assert.equal(run(0,size-1),-1);
+    init();
+    assert.deepEqual([...head.slice(0,5)],[1,0,1,0,limit]);
+    assert.equal(run(1),0);
+    assert.deepEqual([...head.slice(3,5)],[limit,length]);
+    code[0]=0x91048100;
+    assert.equal(run(1),1);
+    assert.deepEqual([...hits],[0,0]);
+    assert.equal(head[4],0);
+    assert.equal(run(1),-1);
+    init(); head[2]=2;
+    assert.equal(run(1),-1);
+    init(); head[4]=limit+1;
+    assert.equal(run(1),-1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});

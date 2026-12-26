@@ -1,5 +1,6 @@
 // @ts-check
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
+import { FieldIndex } from '../fields.js';
 import { evidence } from '../evidence.js';
 import { stripHeavyIrRefs } from '../dataflow.js';
 
@@ -136,30 +137,27 @@ function merge(send,list,o,goal) {
   return result;
 }
 
-// Full-width VAs are two exact words. Foreign keys can also be supplied
-// by custom indexes. Only those opaque host values need transport tokens.
-function siteKeys(send,sites,functions) {
-  const n=sites.length;
-  const d=new Float64Array(7*n);
-  const foreign=ids();
+// Copy raw u64s through same-type array.set, preserving even NaN bits.
+// Only opaque host values from custom indexes need transport tokens.
+function siteKeys(send,sites,functions,shortlist) {
+  const n=sites.length, foreign=ids();
+  const d=new Float64Array(3*n), va=new BigUint64Array(d.buffer);
   const raw=sites.every((site,i)=>typeof site.addr==='bigint' && (functions[i]==null || typeof functions[i]==='bigint'));
   function put(at,addr,tag) {
     if(raw && addr>=0n && addr<=0xffffffffffffffffn) {
-      d[at]=tag;
-      d[at+1]=Number(addr>>32n);
-      d[at+2]=Number(addr&0xffffffffn);
-    } else {
-      d[at]=tag+2;
-      d[at+2]=foreign(addr);
+      va[at]=addr;
+      return tag;
     }
+    va[at]=BigInt(foreign(addr));
+    return tag+2;
   }
   for(let i=0;i<n;++i) {
-    const at=i*7, fn=functions[i], addr=sites[i].addr;
-    put(at,raw ? fn??addr : fn==null?'s'+addr:String(fn),raw && fn==null ? 1 : 0);
-    put(at+3,addr,0);
-    d[at+6]=+(sites[i].kind!=='load');
+    const at=i*3, fn=functions[i], addr=sites[i].addr;
+    const key=put(at,raw ? fn??addr : fn==null?'s'+addr:String(fn),raw && fn==null ? 1 : 0);
+    d[at+2]=key | put(at+1,addr,0)<<2 | +(sites[i].kind!=='load')<<4;
   }
-  return send(d,22,n,0,view=>{
+  return send(d,28,n,+shortlist,view=>{
+    if (shortlist) return readGroups(view,n);
     const count=view[0];
     if (!Number.isInteger(count) || count<0 || count>n) return null;
     return view.slice(H,H+3*n+count);
@@ -169,8 +167,20 @@ function siteKeys(send,sites,functions) {
 function groupSites(send,sites,program,fields,className) {
   const functions=program?.[Symbol.for('hex.autoIndex')]?.ownersFor(program,sites.map(s=>s.addr))
     ?? sites.map(s=>program?.functionStartOf(s.addr)??null);
-  const keys=siteKeys(send,sites,functions);
-  const names=new Map(), parents=[], owners=[];
+  // REG-SITE-SHORTLIST. Custom providers can observe lookup order.
+  const shortlist=!className && (!fields || (fields instanceof FieldIndex &&
+    fields.ownersOf===FieldIndex.prototype.ownersOf && fields.classInfo===FieldIndex.prototype.classInfo));
+  const keys=siteKeys(send,sites,functions,shortlist), owners=[];
+  const groups=shortlist ? keys : rankByOwner(send,keys,functions,fields,className,owners);
+  const selected=shortlist ? ownersFor(send,fields,groups.map(g=>({addr:functions[g.idx]}))) : null;
+  return groups.map(({idx,ids,verdict,sameClass,subclass,stores,loads},i)=>({
+    addr:functions[idx],owner:selected ? selected[i] : readOwner(owners[idx],verdict),first:sites[idx].addr,
+    addrs:ids.map(id=>sites[id].addr),sameClass,subclass,stores,loads,
+  }));
+}
+
+function rankByOwner(send,keys,functions,fields,className,owners) {
+  const names=new Map(), parents=[];
   function name(s) {
     if (!s) return 0;
     if (!names.has(s)) names.set(s,names.size+1);
@@ -185,47 +195,36 @@ function groupSites(send,sites,program,fields,className) {
     }
     return id;
   }
-  const target=register(className), n=sites.length;
-  const queries=keys.subarray(3*n);
-  const classes=[];
+  const target=register(className), n=functions.length, queries=keys.subarray(3*n);
   for (const idx of queries) {
     const list=ownerList(fields,functions[idx]);
     owners[idx]=list;
-    classes[idx]=register(list[0]?.className);
+    keys[3*idx+1]=register(list[0]?.className);
   }
-  const d=new Float64Array(1+5*n+names.size);
+  for (const idx of queries) keys[3*idx+2]=owners[idx].length;
+  const d=new Float64Array(1+3*n+names.size);
   d[0]=target;
-  for(let i=0;i<n;++i) {
-    d[1+5*i]=keys[3*i];
-    d[2+5*i]=keys[3*i+1];
-    d[3+5*i]=keys[3*i+2];
-  }
-  for (const idx of queries) {
-    d[4+5*idx]=classes[idx];
-    d[5+5*idx]=owners[idx].length;
-  }
-  d.set(parents,1+5*n);
+  d.set(keys.subarray(0,3*n),1);
+  d.set(parents,1+3*n);
   // Copy only the retained groups. Accessors on user-supplied sites must
   // never run while the engine's scratch buffer is borrowed.
-  const groups=send(d,23,n,names.size,view=>{
-    const out=[];
-    let left=n;
-    for (let i=0;i<view[0];++i) {
-      const idx=view[H+i*SITE+13], at=H+idx*SITE;
-      const ids=[];
-      for (let id=view[at];id;id=view[H+(id-1)*SITE+1]) {
-        if (!left-- || !Number.isInteger(id) || id<1 || id>n) return null;
-        ids.push(id-1);
-      }
-      out.push({idx,ids,verdict:view[at+4],sameClass:!!view[at+6],
-        subclass:!!view[at+7],stores:view[at+8],loads:view[at+9]});
+  return send(d,29,n,names.size,view=>readGroups(view,n),H+SITE*n+names.size);
+}
+
+function readGroups(view,n) {
+  const out=[];
+  let left=n;
+  for (let i=0;i<view[0];++i) {
+    const idx=view[H+i*SITE+13], at=H+idx*SITE;
+    const ids=[];
+    for (let id=view[at];id;id=view[H+(id-1)*SITE+1]) {
+      if (!left-- || !Number.isInteger(id) || id<1 || id>n) return null;
+      ids.push(id-1);
     }
-    return out;
-  },H+SITE*n+names.size);
-  return groups.map(({idx,ids,verdict,sameClass,subclass,stores,loads})=>({
-    addr:functions[idx],owner:readOwner(owners[idx],verdict),first:sites[idx].addr,
-    addrs:ids.map(id=>sites[id].addr),sameClass,subclass,stores,loads,
-  }));
+    out.push({idx,ids,verdict:view[at+4],sameClass:!!view[at+6],
+      subclass:!!view[at+7],stores:view[at+8],loads:view[at+9]});
+  }
+  return out;
 }
 
 export function locationOperations(send) {
