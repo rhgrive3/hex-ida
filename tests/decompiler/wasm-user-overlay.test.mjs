@@ -930,3 +930,26 @@ test('#10186 ARM64 retains byte offsets when only some receiver fields can be na
   const unchanged = run([], { types: new Map([['4096:a1', 'int64_t']]) });
   assert.ok(unchanged.includes('return *(int32_t *)(this + 24);'));
 });
+
+test('#10186 ARM64 byte arithmetic is independent of constant field matching', () => {
+  const pseudocode = [
+    'int32_t f(int64_t a1, int32_t i)', '{',
+    '    *(int32_t *)(a1 - 8) = *(int32_t *)(a1 + 8);',
+    '    *(int32_t *)(i + (a1)) = *(int32_t *)((a1) - (i << 2));',
+    '    use(a1 /* base */ + i, (uint8_t *)a1 + i, (uintptr_t)(a1) - i);',
+    '    log("a1 + i", helper(a1) + i, obj.a1 + i); // a1 - 8',
+    '    return *(int32_t *)(a1 + i);', '}',
+  ].join('\n');
+  const run = (members) => applyWasmUserOverlay({ pseudocode }, {
+    arch: 'arm64', cxxEvidence: { receiver: 'x0', className: 'Widget', members },
+  }).pseudocode;
+  for (const members of [[], [{ offset: 8, name: 'height', type: 'int32_t' }]]) {
+    const result = run(members);
+    assert.ok(result.includes('return *(int32_t *)((int64_t)this + i);'), result);
+    assert.ok(result.includes('*(int32_t *)((int64_t)this - 8) = ' +
+      (members.length ? 'this->height;' : '*(int32_t *)((int64_t)this + 8);')));
+    assert.ok(result.includes('*(int32_t *)(i + ((int64_t)this)) = *(int32_t *)(((int64_t)this) - (i << 2));'));
+    assert.ok(result.includes('use((int64_t)this /* base */ + i, (uint8_t *)this + i, (uintptr_t)(this) - i);'));
+    assert.ok(result.includes('log("a1 + i", helper(this) + i, obj.a1 + i); // a1 - 8'));
+  }
+});

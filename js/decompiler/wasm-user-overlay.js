@@ -1041,9 +1041,8 @@ function rewriteStructDerefsInLine(
   cxxMemberFields,
   initialInBlockComment = false,
   origNonBytePtrVars = null,
-  addressTypes = new Map(),
 ) {
-  if (!structsByName.size && !cxxMemberFields.size && !addressTypes.size) return line;
+  if (!structsByName.size && !cxxMemberFields.size) return line;
   if (!line.includes('*')) return line;
 
   let cur = line;
@@ -1069,17 +1068,7 @@ function rewriteStructDerefsInLine(
         cxxReceiverVar,
         cxxMemberFields,
       );
-      if (!field || !matchesFieldAccess(field, m[0])) {
-        // #10186 (wasm-user-overlay.test.mjs): after int64_t a1 becomes
-        // Widget *this, a rejected load at a1 + 24 still needs 24 bytes,
-        // not 24 Widgets. Keep any explicit address cast from the emitter.
-        const original = hasOffset && !innerByteCast && addressTypes.get(varName);
-        if (!original) continue;
-        const start = m.index + m[0].lastIndexOf(varName, m[0].lastIndexOf('+'));
-        out += cur.slice(last, start) + `(${original})`;
-        last = start;
-        continue;
-      }
+      if (!field || !matchesFieldAccess(field, m[0])) continue;
       out += cur.slice(last, m.index) + `${varName}->${field.name}`;
       last = m.index + m[0].length;
     }
@@ -1091,6 +1080,42 @@ function rewriteStructDerefsInLine(
   applyPattern(DEREF_OFFSET_RE, true);
   applyPattern(DEREF_ZERO_RE, false);
   return cur;
+}
+
+// #10186, wasm-user-overlay.test.mjs: once int64_t a1 becomes Widget *this,
+// a1 + 24, a1 + i and a1 - 8 still count bytes. Restore the original operand
+// type on remaining arithmetic after handling proven constant-offset fields.
+function preserveAddressArithmetic(line, addressTypes, inBlockComment) {
+  if (!addressTypes.size || !/[+-]/.test(line)) return line;
+  const { mask } = scanLineCodeState(line, inBlockComment);
+  const tokens = Array.from(line.matchAll(/[A-Za-z0-9_$]+|->|\+\+|--|\+=|-=|\S/g))
+    .filter(token => mask[token.index]);
+  const at = i => tokens[i]?.[0];
+  let out = '';
+  let last = 0;
+  for (const [i, token] of tokens.entries()) {
+    const original = addressTypes.get(token[0]);
+    if (!original) continue;
+    let left = i - 1;
+    let right = i + 1;
+    // Only peel grouping parentheses. In helper(this) + i it is the
+    // result of the call that participates in the arithmetic.
+    while (at(left) === '(' && at(right) === ')') {
+      const owner = at(left - 1);
+      if (owner && VALID_IDENT_RE.test(owner) && owner !== 'return') break;
+      left--;
+      right++;
+    }
+    const before = at(left);
+    const after = at(right);
+    // A cast such as (uint8_t *)this already determines the stride.
+    if (before === ')' || before === '.' || before === '->' ||
+        after === '.' || after === '->' || after === '[' || after === '(') continue;
+    if (after !== '+' && after !== '-' && before !== '+' && before !== '-') continue;
+    out += line.slice(last, token.index) + `(${original})`;
+    last = token.index;
+  }
+  return out + line.slice(last);
 }
 
 /* ── ObjC Bracket -> objc_msgSend C Syntax Rewriting ────────────────────── */
@@ -1844,8 +1869,8 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
         cxxInfo.memberFields,
         startInBlockComment,
         origNonBytePtrVars,
-        addressTypes,
       );
+      line = preserveAddressArithmetic(line, addressTypes, startInBlockComment);
       if (wantObjcC) {
         line = rewriteObjcToCInLine(line, 0, startInBlockComment, i > sigIdx ? castTracker?.has : null);
       }
