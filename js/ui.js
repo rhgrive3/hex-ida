@@ -552,7 +552,9 @@ function armMenuDismiss(entry) {
 
 /* Keyboard hints such as "(Space)" or "(Shift+N)" mean nothing on a touch
    screen without a keyboard, so menus drop them there. */
-const KEY_HINT_RE = /\s*\((?:(?:Shift|Ctrl|Alt|Cmd|Option|⌘|⇧|⌥)\+)*(?:[A-Za-z0-9;:\/?.,\[\]]|Space|Enter|Esc|Tab|Del|Delete|Backspace)\)\s*$/;
+/* REG-WORDING-KEY-HINT: Japanese labels may write the hint in full-width
+   parentheses, "（Shift+N）". */
+const KEY_HINT_RE = /\s*[(（](?:(?:Shift|Ctrl|Alt|Cmd|Option|⌘|⇧|⌥)\+)*(?:[A-Za-z0-9;:\/?.,\[\]]|Space|Enter|Esc|Tab|Del|Delete|Backspace)[)）]\s*$/;
 export function stripKeyHint(label) {
   return typeof label === 'string' ? label.replace(KEY_HINT_RE, '') : label;
 }

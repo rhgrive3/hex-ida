@@ -662,7 +662,7 @@ if (!pw) {
           // #10172: even without a range toolbar, the toast must clear the explanation.
           assert.ok(await page.evaluate(async () => {
             const { toast } = await import('/js/ui.js');
-            toast('もう一度タップで命令の詳細を表示');
+            toast('もう一度タップすると命令の詳細を表示します。');
             const message = document.querySelector('.toast').getBoundingClientRect();
             const detail = document.querySelector('#instruction-detail').getBoundingClientRect();
             return message.top >= 0 && message.bottom <= detail.top;

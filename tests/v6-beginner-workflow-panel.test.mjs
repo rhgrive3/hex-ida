@@ -194,7 +194,7 @@ function makeSampleModel(overrides = {}) {
       headline: '自動解析を実行中です',
       nextAction: '重要度の高い関数から確認できます',
       phases: [
-        { id: 'til', label: '型ライブラリ (TIL)', status: AUTO_ANALYSIS_STATUS.DONE, detail: '2 packs' },
+        { id: 'til', label: '型ライブラリ（TIL）', status: AUTO_ANALYSIS_STATUS.DONE, detail: '2 packs' },
         { id: 'hexsig', label: 'ライブラリ関数照合', status: AUTO_ANALYSIS_STATUS.RUNNING, completed: 10, total: 20, detail: '' },
         { id: 'deobf', label: '難読化解除', status: AUTO_ANALYSIS_STATUS.IDLE, detail: '' },
       ],
@@ -204,7 +204,7 @@ function makeSampleModel(overrides = {}) {
         vaHex: '0x100004000',
         displayName: 'main',
         score: 95,
-        reason: 'プログラムの開始地点です',
+        reason: 'エントリポイントです',
         category: 'entrypoint',
       },
       {
@@ -233,14 +233,14 @@ function makeSampleModel(overrides = {}) {
     glossaryEntries: [
       {
         key: 'cff',
-        term: '制御フロー平坦化 (CFF)',
+        term: '制御フロー平坦化（CFF）',
         shortLabel: 'CFF',
         explanation: '分岐構造を大きな switch ループに隠す難読化手法です。',
         tip: '状態変数の遷移を追うと元の流れが見えます。',
       },
       {
         key: 'pac',
-        term: 'ポインタ認証 (PAC)',
+        term: 'ポインタ認証（PAC）',
         shortLabel: 'PAC',
         explanation: 'ARM64e でポインタ改ざんを検出する仕組みです。',
         tip: 'paciasp / autiasp 周辺は慎重に扱ってください。',
@@ -553,7 +553,7 @@ describe('v6-beginner-workflow-panel (Track 8)', () => {
     assert.ok(jaText.includes('選択中の関数ガイド'));
     assert.ok(jaText.includes('パッチ安全性'));
     assert.ok(jaText.includes('用語ガイド'));
-    assert.ok(jaText.includes('中リスク (MEDIUM)'));
+    assert.ok(jaText.includes('中リスク（MEDIUM）'));
 
     setLang('en');
     handle.update(makeSampleModel());

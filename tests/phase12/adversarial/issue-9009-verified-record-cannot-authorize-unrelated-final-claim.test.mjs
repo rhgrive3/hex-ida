@@ -67,9 +67,9 @@ test('#9009 counterexample A: an authentic verified record cannot authorize an u
   assert.deepEqual(result.evidence.map((item) => item.id), [verified.id],
     'the authentic record stays attached as provenance');
   assert.ok(result.confidence <= 0.5, `an unbound citation must keep the no-authority cap, got ${result.confidence}`);
-  assert.ok(!result.answer.includes('Hex が確認できた根拠は'),
+  assert.ok(!result.answer.includes('Hex が確認した根拠は'),
     'beginner prose must not present the unrelated proof as confirmed evidence');
-  assert.ok(result.answer.includes('この回答には、Hex が確認済みにした根拠がまだありません'),
+  assert.ok(result.answer.includes('この回答には確認済みの根拠がまだありません'),
     'the missing proof stays visible instead of being laundered');
   assert.equal(result.activity.some((event) => event.type === 'consistency-check'), true,
     'the demotion must be observable, not silent');
@@ -80,7 +80,7 @@ test('#9009: a matching deterministic claim binding keeps the intended terminal 
   const result = await turn();
   assert.equal(result.evidence.map((item) => item.id)[0], verified.id);
   assert.ok(result.confidence > 0.5, 'the proof of the asserted subject must still carry the answer');
-  assert.ok(result.answer.includes('Hex が確認できた根拠は'), 'confirmed prose stays available for bound proof');
+  assert.ok(result.answer.includes('Hex が確認した根拠は'), 'confirmed prose stays available for bound proof');
 });
 
 test('#9009: an address-free provider claim cannot turn a selected verified record into claim authority', async () => {
@@ -89,7 +89,7 @@ test('#9009: an address-free provider claim cannot turn a selected verified reco
   assert.deepEqual(result.evidence.map((item) => item.id), [verified.id],
     'the authentic verified record remains attached as provenance');
   assert.ok(result.confidence <= 0.5, `untyped provider prose must keep the no-authority cap, got ${result.confidence}`);
-  assert.ok(!result.answer.includes('Hex が確認できた根拠は'),
+  assert.ok(!result.answer.includes('Hex が確認した根拠は'),
     'address-free provider prose must not present record verification as claim verification');
   const session = await runtime.sessionStore.get(result.sessionId);
   assert.deepEqual(session.investigationMemory.confirmedFacts, [],
@@ -116,7 +116,7 @@ test('#9009: partial coverage fails closed instead of averaging authority', asyn
   const result = await runtime.turn({ mode: 'chat', style: 'beginner', scope: 'binary', goal: 'what are 0x1000 and 0xDEAD?', budget: { maxModelCalls: 1, maxToolCalls: 0 } });
   assert.equal(result.evidence.length, 2, 'both authentic records remain citable as provenance');
   assert.ok(result.confidence <= 0.5, `two verified records must not substitute for the missing proof, got ${result.confidence}`);
-  assert.ok(!result.answer.includes('Hex が確認できた根拠は'));
+  assert.ok(!result.answer.includes('Hex が確認した根拠は'));
 });
 
 test('#9009: the analyst surface obeys the same claim-authority rule without any prose', async () => {

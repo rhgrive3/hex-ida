@@ -738,7 +738,7 @@ export const GLOSSARY = {
   returnvalue: {
     term: '戻り値',
     read: 'かえりち / return value',
-    aliases: ['return value', 'return', '戻り値', '結果', '出力'],
+    aliases: ['return value', 'return', '戻り値', '返り値', '結果', '出力'],
     short: '関数が仕事を終えたあとに呼び出し元へ返す答え。',
     body:
       '計算結果の数値や、「成功した（1）／失敗した（0）」といった判定結果が戻り値です。\n\nたとえば「購入済みか調べる関数」の戻り値を常に 1 に書き換えると、呼び出し元からは常に「購入済み」に見えるようになります。',
@@ -814,7 +814,7 @@ export const GLOSSARY = {
   pseudocode: {
     term: '疑似C（読みやすいコード表示）',
     read: 'ぎじシー / pseudocode',
-    aliases: ['pseudocode', 'デコンパイル', 'decompile', '擬似コード', 'C風コード'],
+    aliases: ['pseudocode', 'デコンパイル', 'decompile', '擬似コード', '擬似C', 'C風コード'],
     short: '機械語を、人間が読みやすい計算式や if 文の形に自動翻訳したもの。',
     body:
       'アセンブリは何十行にも分かれて読みにくいため、計算や条件分岐をまとめて「もし〜なら〜する」という形に整理したものが疑似Cです。\n\nC 言語を知らなくても、「日本語の要約」で全体をつかみ、「疑似C」で条件や数値の式を確認する使い方がおすすめです。',

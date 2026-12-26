@@ -165,7 +165,7 @@ async function main() {
     await page.evaluate(async () => { const a = window.__app; await a.symbolsReady; await a.ensureFunctions(a.codeRegion()); });
     await closeSheets(page);
 
-    /* 関数を 1 つ選んでおく（ツールは「いま見ている関数」に効く） */
+    /* 関数を 1 つ選んでおく（ツールは「表示中の関数」に効く） */
     await openSheet(page, 'showFunctions');
     // #10172: the first BattleCats entry is an empty thunk. Use a function
     // with a body so that both the assignment and call-graph probes are real.
@@ -212,20 +212,20 @@ async function main() {
       check('アセンブリを併記できる', /;\s*(ldr|str|mov|add|sub|bl|ret|stp|ldp|b)\b/.test(withAsm));
     } else check('アセンブリを併記できる', false, 'ボタンが無い');
 
-    /* ── 制御フロー図 ── */
-    console.log('\n制御フロー図');
-    ok = await openTool(page, '制御フロー図');
+    /* ── CFG（処理の流れ図） ── */
+    console.log('\nCFG（処理の流れ図）');
+    ok = await openTool(page, 'CFG（処理の流れ図）');
     await sheetOf(page).locator('svg.graph .g-box').first().waitFor();
     const boxes = await page.locator('#overlays .sheet svg.graph .g-box').count();
     check('CFG が図として描かれる', ok && boxes > 0, boxes + ' 個の箱');
     if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'cfg.png') });
 
-    /* ── 呼び出し図 ── */
-    console.log('\n呼び出し図');
-    ok = await openTool(page, '呼び出し図');
+    /* ── Call Graph（呼び出し関係図） ── */
+    console.log('\nCall Graph（呼び出し関係図）');
+    ok = await openTool(page, 'Call Graph（呼び出し関係図）');
     await page.locator('#overlays .sheet svg.graph .g-box').first().waitFor({ timeout: 15000 });
     const callBoxes = await page.locator('#overlays .sheet svg.graph .g-box').count();
-    check('呼び出し図が描かれる', ok && callBoxes > 0, callBoxes + ' 個の箱');
+    check('Call Graph（呼び出し関係図）が描かれる', ok && callBoxes > 0, callBoxes + ' 個の箱');
 
     /* ── 型 ── */
     console.log('\n引数と戻り値');
@@ -240,12 +240,12 @@ async function main() {
     ok = await openTool(page, 'デバッガ');
     text = ok ? await sheetOf(page).innerText() : '';
     check('デバッガの画面が開く', ok && /レジスタ/.test(text));
-    const runBtn = page.locator('#overlays .sheet button', { hasText: '最後まで走らせる' }).first();
+    const runBtn = page.locator('#overlays .sheet button', { hasText: '最後まで実行' }).first();
     if (await runBtn.count()) {
       await runBtn.click();
       await page.waitForTimeout(3000);
       const after = await sheetOf(page).innerText();
-      check('実際に命令が動く', /合計 \d+ 命令|命令ぶん進んだ|実行おわり|命令まで進みました|ブレークポイント/.test(after),
+      check('実際に命令が動く', /合計 \d+ 命令|命令ぶん進んだ|実行完了|命令まで進みました|ブレークポイント/.test(after),
         (after.match(/合計 \d+ 命令[^\n]*/) || [''])[0]);
       check('レジスタの値が 16 進で出る', /0x[0-9A-F]{16}/.test(after));
     } else check('実際に命令が動く', false, 'ボタンが無い');
@@ -289,9 +289,9 @@ async function main() {
     const runScript = page.locator('#overlays .sheet button', { hasText: '実行' }).first();
     if (ok && await runScript.count()) {
       await runScript.click();
-      await sheetOf(page).locator('.codeview .cl').filter({ hasText: /— おわり —|⚠/ }).last().waitFor();
+      await sheetOf(page).locator('.codeview .cl').filter({ hasText: /— 完了 —|⚠/ }).last().waitFor();
       text = await sheetOf(page).innerText();
-      check('スクリプトが動いて結果が出る', /— おわり —/.test(text) && !/⚠/.test(text),
+      check('スクリプトが動いて結果が出る', /— 完了 —/.test(text) && !/⚠/.test(text),
         (text.match(/0x[0-9A-F]+[^\n]*/) || [''])[0]);
       await page.evaluate(() => { window.__sandboxLeak = 0; });
       const source = sheetOf(page).locator('textarea').first();

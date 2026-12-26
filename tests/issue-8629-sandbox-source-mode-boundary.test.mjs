@@ -67,7 +67,7 @@ test('runInSandbox rejects malformed source before allocating browser resources 
   try {
     for (const source of [[], ['print("array")'], {}, new String('print("boxed")'), hostile, null, undefined]) {
       const result = await runInSandbox({ source, mode: 'script', api: {}, out() {}, timeout: 100 });
-      assert.equal(result.error, '実行ソースが無効です。');
+      assert.equal(result.error, '実行するスクリプトの内容が無効です。プラグインのスクリプトを確認してください。');
     }
     assert.equal(created, 0);
     assert.equal(coercions, 0, 'invalid source must not execute caller coercion hooks');
@@ -93,7 +93,7 @@ test('runInSandbox rejects malformed mode before allocating browser resources', 
   try {
     for (const mode of [['plugin'], {}, new String('plugin'), hostile, 'unknown', '', 0, true, null]) {
       const result = await runInSandbox({ source: '', mode, index: ['1'], api: {}, out() {}, timeout: 100 });
-      assert.equal(result.error, '実行モードが無効です。');
+      assert.equal(result.error, '指定された実行モードが無効です。設定を確認してもう一度お試しください。');
     }
     assert.equal(created, 0);
     assert.equal(coercions, 0, 'invalid mode must not execute caller coercion hooks');

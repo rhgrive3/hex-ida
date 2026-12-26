@@ -404,7 +404,7 @@ async function checkFirstRead(browser, browserName, baseUrl) {
     // paragraph. The first screen needs the path to _add before opening.
     const copy = guide.locator('.guide .doc-p');
     check(label + ': first step gives the path to _add', await copy.count() === 1
-      && await guide.locator('.guide-example').innerText() === (ja ? '練習ガイド → _add' : 'Practice → _add'));
+      && await guide.locator('.guide-example').innerText() === (ja ? '練習ガイド: _add' : 'Practice → _add'));
     check(label + ': first page offers the sample without scrolling', await start.isVisible()
       && await start.evaluate(b => b.getBoundingClientRect().bottom <= innerHeight));
     await next.tap();

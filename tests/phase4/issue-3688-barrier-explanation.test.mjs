@@ -44,11 +44,11 @@ test('#3688 gives DMB, DSB, and ISB distinct bilingual semantics', () => {
   const dsbJa = explainIn('ja', 'dsb', 'sy');
   const isbJa = explainIn('ja', 'isb');
   assert.match(dmbJa.summary, /データメモリアクセス.*順序/);
-  assert.match(dmbJa.summary, /完了を待つ命令ではない/);
+  assert.match(dmbJa.summary, /完了自体は待ちません/);
   assert.match(dsbJa.summary, /データメモリアクセス.*完了を待って/);
   assert.match(isbJa.summary, /コンテキスト変更/);
   assert.match(isbJa.summary, /命令ストリームを同期/);
-  assert.doesNotMatch(isbJa.summary, /スレッド間のデータ順序付け/);
+  assert.doesNotMatch(isbJa.summary, /スレッド間のデータ順序付け(?!ではありません)/);
 });
 
 test('#3688 keeps finite option labels truthful and makes unknown options explicit', () => {

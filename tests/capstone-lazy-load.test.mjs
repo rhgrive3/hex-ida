@@ -170,7 +170,7 @@ test('assembly view still probes on open, and a failure falls back to hex until 
   await settle();
   assert.equal(app.store.get('displayMode'), 'hex');
   assert.equal(app.store.get('canDisassemble'), false);
-  assert.ok(texts.some((text) => /解析エンジンが止まりました|Analysis engine stopped/.test(text)), 'the failure must be shown');
+  assert.ok(texts.some((text) => /解析エンジンが停止しました|Analysis engine stopped/.test(text)), 'the failure must be shown');
   app.setMode('asm');
   await settle();
   assert.equal(app.probes, 2);

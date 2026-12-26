@@ -288,12 +288,14 @@ test('the 解析 sheet lists only tools with no other home, without badges', asy
     const { showTools } = await import('../../js/tools.js');
     showTools({ store: { get: () => null }, symbols: null, viewer: null });
     const sheetText = dom.body.textContent;
-    for (const dup of ['自動解析', '目的から探す', '逆コンパイル', '制御フロー図', '呼び出し図', '名前を付ける / メモを書く']) {
+    for (const dup of ['自動解析', '目的から探す', '逆コンパイル', 'CFG（処理の流れ図）', 'Call Graph（呼び出し関係図）', 'リネーム・メモ']) {
       assert.ok(!sheetText.includes(dup), `duplicate of a tab or menu: ${dup}`);
     }
     for (const jargon of ['canonical', 'projection', 'edge', 'Query層']) assert.ok(!sheetText.includes(jargon), jargon);
-    for (const badge of ['事実', '推定', '参考']) assert.ok(!sheetText.includes(badge), badge);
-    for (const keep of ['構造体を組み立てる', 'パッチの一覧', 'スクリプト', 'プラグイン', 'IL2CPP', 'RTTI', 'グローバル変数', 'インポート']) {
+    for (const badge of ['事実', '推定', '参考']) {
+      assert.ok(![...dom.body.querySelectorAll('*')].some((node) => node.textContent.trim() === badge), badge);
+    }
+    for (const keep of ['構造体を推定', 'パッチの一覧', 'スクリプト', 'プラグイン', 'IL2CPP', 'RTTI', 'グローバル変数', 'インポート']) {
       assert.ok(sheetText.includes(keep), keep);
     }
   } finally {

@@ -354,9 +354,12 @@ test('#10172: section and history menu labels keep literal parenthesized suffixe
 
 test('menus drop keyboard hints on screens without hover', () => {
   assert.equal(stripKeyHint('疑似Cを開く (Space)'), '疑似Cを開く');
-  assert.equal(stripKeyHint('分岐: 決して飛ばない (Shift+N)'), '分岐: 決して飛ばない');
+  assert.equal(stripKeyHint('分岐: 常に通過しない（Shift+N）'), '分岐: 常に通過しない');
   assert.equal(stripKeyHint('メモを書く (;)'), 'メモを書く');
-  assert.equal(stripKeyHint('差分を書き出し (.json)'), '差分を書き出し (.json)');
+  // REG-WORDING-KEY-HINT: both kinds of parentheses are hints.
+  assert.equal(stripKeyHint('分岐: 条件を反転する (Shift+I)'), '分岐: 条件を反転する');
+  assert.equal(stripKeyHint('呼び出しをスキップ（nop）（Shift+N）'), '呼び出しをスキップ（nop）');
+  assert.equal(stripKeyHint('差分を書き出し（.json）'), '差分を書き出し（.json）');
   const touch = installFakeDom({ hoverNone: true });
   try {
     const { app } = fakeAsmApp();

@@ -31,7 +31,7 @@ const LONG_PROMPT = [
   'Use only the ASCII double quote character U+0022 (") for JSON delimiters.',
   '',
   '<HEX_DATA>',
-  JSON.stringify({ protocol: 'hex-chatgpt-web-v1', sessionId: 'ai_test_1', mode: 'chat', style: 'beginner', scope: 'project', messages: [{ role: 'user', content: '解析の始め方を教えて' }], tools: ['search_functions', 'search_strings'] }),
+  JSON.stringify({ protocol: 'hex-chatgpt-web-v1', sessionId: 'ai_test_1', mode: 'chat', style: 'beginner', scope: 'project', messages: [{ role: 'user', content: '解析の始め方' }], tools: ['search_functions', 'search_strings'] }),
   '</HEX_DATA>',
 ].join('\n');
 const SHORT_PROMPT = '短い質問です';

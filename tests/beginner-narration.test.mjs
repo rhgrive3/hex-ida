@@ -68,7 +68,7 @@ test('narrate: comprehensionHeadline and roleProofText do not leak raw register 
 test('narrate: factText, evidenceText, and useText translate register and opcode jargon', () => {
   const retFact = factText({ code: 'returns-value', detail: {} });
   assert.doesNotMatch(retFact, /\bx0\b/);
-  assert.match(retFact, /返り値/);
+  assert.match(retFact, /戻り値/);
 
   const argFact = factText({ code: 'arguments', detail: { regs: [0, 1] } });
   assert.doesNotMatch(argFact, /\bx[01]\b/);
@@ -172,7 +172,7 @@ test('narrate: patchImpactPreview explains impact in 1 plain-Japanese sentence',
   assert.match(branch, /スキップ/);
 
   const ret = patchImpactPreview({ isReturn: true, mnemonic: 'ret' });
-  assert.match(ret, /返り値/);
+  assert.match(ret, /戻り値/);
 
   const arith = patchImpactPreview({ mnemonic: 'add' });
   assert.match(arith, /増減/);
@@ -266,7 +266,7 @@ test('arm64-operands: describeOperandPlain & explainOperandsForBeginner hide raw
   const items = explainOperandsForBeginner('x0, [x29, #-0x20], #0x10');
   assert.equal(items.length, 3);
 
-  assert.match(items[0].summary, /1番目の入力/);
+  assert.match(items[0].summary, /1 番目の入力/);
   assert.doesNotMatch(items[0].summary, /\bx0\b/);
   assert.equal(items[0].technical, 'x0');
 

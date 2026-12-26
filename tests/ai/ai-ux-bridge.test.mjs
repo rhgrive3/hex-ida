@@ -71,10 +71,15 @@ test('Goal 3: patch_suggestion task template and function-level auto scope resol
   assert.ok(/matching the user's language/i.test(hint));
   assert.doesNotMatch(hint, /Japanese/i);
 
+  // REG-WORDING-AI-TASK: the buttons' new wording and what people still type.
+  assert.equal(detectTask('パッチ（書き換え）方法'), 'patch_suggestion');
   assert.equal(detectTask('書き換える方法を教えて'), 'patch_suggestion');
+  assert.equal(detectTask('わかりやすく説明して'), 'explain_function');
+  assert.equal(detectTask('関数名を提案'), 'rename_suggestion');
+  assert.equal(detectTask('選択した命令で扱う値のデータフロー（参照元・書き込み先）を教えてください。'), 'trace_value');
   assert.equal(detectTask('このチェックをバイパスしたい'), 'patch_suggestion');
   assert.equal(detectTask('How do I bypass this check?'), 'patch_suggestion');
-  assert.equal(detectTask('わかりやすく説明して'), 'explain_function');
+  assert.equal(detectTask('簡潔に説明'), 'explain_function');
 
   const state = { selection: 'instruction', functionAddress: 0x1000n, fileOpen: true };
   assert.equal(resolveScope('auto', { ...state, task: 'patch_suggestion' }), 'function');
@@ -93,11 +98,11 @@ test('Goal 4: local-engine-base guides user when no function/binary is selected 
     mode: 'chat',
     style: 'beginner',
     scope: 'function',
-    question: 'この関数は何をしている？',
+    question: 'この関数の役割',
     context: {},
     onActivity: () => {},
   });
-  assert.match(res.answer, /まずは関数を選択するかバイナリを開いてください/);
+  assert.match(res.answer, /関数を選択するかバイナリを開いてください/);
   assert.doesNotMatch(res.answer, /接続できない|unreachable/i);
 });
 
@@ -135,8 +140,8 @@ test('Goal 5: workbenchContext includes staged patches and assistant.js offers b
   assert.ok(block.includes('staged patches (2): 0x00001000 4B nop, 0x00001004 4B mov w0, #1'));
 
   const prompts = suggestionsFor(mockApp);
-  assert.ok(prompts.includes('わかりやすく説明して'));
-  assert.ok(prompts.includes('書き換える方法を教えて'));
+  assert.ok(prompts.includes('簡潔に説明'));
+  assert.ok(prompts.includes('パッチ（書き換え）方法'));
 });
 
 test('Review Finding 2: open-patch-editor omits insnArg when cached rowData has null mnemonic', async () => {
@@ -169,16 +174,16 @@ test('Review Finding 4: progressive/stative Japanese field-writer queries are no
   assert.equal(detectTask('HPを書き換えている場所'), 'find_field_writer');
   assert.equal(detectTask('HPを書き換えていた処理'), 'find_field_writer');
   assert.equal(detectTask('HPを書き換えて'), 'patch_suggestion');
-  assert.equal(detectTask('書き換える方法を教えて'), 'patch_suggestion');
+  assert.equal(detectTask('パッチ（書き換え）方法'), 'patch_suggestion');
 });
 
 test('Review Finding 5: local-engine-base treats beginner chips as function-scoped and calls streamGemini instead of falsely returning unreachable', async () => {
   assert.deepEqual(
-    localChatDependencies({ question: 'わかりやすく説明して', scope: 'auto', hasFunction: true }),
+    localChatDependencies({ question: '簡潔に説明', scope: 'auto', hasFunction: true }),
     { functionContext: true, assembly: false },
   );
   assert.deepEqual(
-    localChatDependencies({ question: '書き換える方法を教えて', scope: 'auto', hasFunction: true }),
+    localChatDependencies({ question: 'パッチ（書き換え）方法', scope: 'auto', hasFunction: true }),
     { functionContext: true, assembly: false },
   );
 
@@ -242,7 +247,7 @@ test('Review Finding 5: local-engine-base treats beginner chips as function-scop
       mode: 'chat',
       style: 'beginner',
       scope: 'auto',
-      question: 'わかりやすく説明して',
+      question: '簡潔に説明',
       context: {
         function: { name: 'sub_1000', address: '0x1000', addressValue: 0x1000n },
       },

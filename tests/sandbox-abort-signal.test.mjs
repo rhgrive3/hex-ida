@@ -81,7 +81,7 @@ test('malformed signal fails closed before sandbox resources are created', async
       out() {},
       signal: { aborted: false },
     });
-    assert.match(result.error || '', /キャンセルシグナル/);
+    assert.match(result.error || '', /キャンセル設定/);
     assert.equal(created, 0);
   } finally {
     restoreDocument();

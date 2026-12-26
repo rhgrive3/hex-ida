@@ -67,7 +67,7 @@ try {
   setLang('ja');
   const movzJapanese = explain('movz', 'w0, #1, lsl #16', 0n, {});
   assert.equal(movzJapanese.handlerError, undefined);
-  assert.match(movzJapanese.summary, /16 ビット左/);
+  assert.match(movzJapanese.summary, /左へ 16 ビット/);
   assert.match(movzJapanese.summary, /32 ビット幅/);
   const movnJapanese = explain('movn', 'x0, #0x1234, lsl #32', 0n, {});
   assert.equal(movnJapanese.handlerError, undefined);
