@@ -1279,7 +1279,7 @@ export class CodeViewer {
     const rowH=Number.isFinite(this.rowH)&&this.rowH>0?this.rowH:24;
     const rawVpH=Number(this.vp.clientHeight);
     const canvasWidth=this.vp.clientWidth;
-    const showBranches=this.mode==='asm' && canvasWidth>=580;
+    const showBranches=this.mode==='asm' && canvasWidth>=340;
     const vpH=Number.isFinite(rawVpH)&&rawVpH>0?rawVpH:0;
     const rawScrollTop=Number(this.vp.scrollTop);
     const scrollTop=Number.isFinite(rawScrollTop)?Math.max(0,rawScrollTop):0;
