@@ -3,6 +3,7 @@ import { build, transform } from 'esbuild';
 import { privilegedIdentity, releaseIdentityFor, assertStandardGraph, assertPrivilegedGraph } from './auth-build-policy.mjs';
 import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import { gzipSync, gunzipSync } from 'node:zlib';
+import { lstatSync } from 'node:fs';
 import { access, readFile, mkdir, realpath } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +11,7 @@ import { resolveUserscriptReleaseVersion } from './userscript-release-version.mj
 import { buildTilHub } from './build-til-hub.mjs';
 import { runImportRizinSigdb } from './import-rizin-sigdb.mjs';
 import { parseImportScriptsArguments } from './userscript-classic-imports.mjs';
+import { assertSafePublicationDirectory } from './userscript-publication.mjs';
 import { writeFileVerified, publishUserscriptFiles } from './userscript-publication.mjs';
 import { readResolvedRepositorySource, readStableRepositoryFile, resolveRepositorySource } from './stable-repository-source.mjs';
 
@@ -331,6 +333,7 @@ function scanSource(source, findModuleUrls = false) {
   function scanCode(start, stopAtTemplateBrace = false) {
     let i = start;
     let braceDepth = 0;
+    const controlParens = [];
     let lastSignificantCodeChar = '';
     let lastWord = '';
     while (i < len) {
@@ -472,13 +475,17 @@ function scanSource(source, findModuleUrls = false) {
       if (/[A-Za-z_$]/.test(ch)) {
         let end = i + 1;
         while (end < len && /[A-Za-z0-9_$]/.test(source[end])) end++;
-        lastWord = source.slice(i, end);
+        lastWord = lastSignificantCodeChar === '.' ? '' : source.slice(i, end);
         lastSignificantCodeChar = 'word';
         i = end;
         continue;
       }
+      // #10194 B-R8-001: after if (active) a slash can start a regex
+      // statement, while f(x) / import.meta.url.length is division.
+      // Account for nested conditions (tests/ci/build-audit.test.mjs).
+      if (ch === '(') controlParens.push(/^(?:if|while|for|with)$/.test(lastWord));
       if (!/\s/.test(ch)) {
-        lastSignificantCodeChar = ch;
+        lastSignificantCodeChar = ch === ')' && controlParens.pop() ? '' : ch;
         lastWord = '';
       }
       i++;
@@ -553,7 +560,14 @@ export function readSignaturePack(rootDir, file) {
 
 export async function buildUserscript() {
   // Embedded assets must occupy .runtime-build while esbuild resolves them.
-  return replaceBuildOutputs([dist, generated], buildUserscriptOutputs);
+  return replaceBuildOutputs([dist, generated], async () => {
+    // #10194 B-R8-009: a missing index.html must restore the deployed
+    // commit alongside the old runtime (tests/ci/build-audit.test.mjs).
+    await assertSafePublicationDirectory(dirname(deploymentIdentityStamp), { containmentRoot: root });
+    const prior = lstatSync(deploymentIdentityStamp, { throwIfNoEntry: false });
+    if (prior && !prior.isFile()) throw new Error('Unexpected deployment identity output');
+    return replaceBuildOutputs([deploymentIdentityStamp], buildUserscriptOutputs);
+  });
 }
 
 async function buildUserscriptOutputs() {

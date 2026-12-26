@@ -88,6 +88,31 @@ function collectFilesRecursive(dir, baseDir = dir) {
   return out;
 }
 
+// #10194 B-R7-003: userscript:build and hubs:build also own the default
+// dist/. Require their manifests and reject unrelated entries. A custom
+// output directory never gets this exception (tests/ci/build-audit.test.mjs).
+function isSharedDist(root, dir) {
+  if (dir !== path.join(root, 'dist')) return false;
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  const userscript = entries.some(entry => entry.name === 'runtime-manifest.json');
+  const folders = ['til-hub', 'hexsig-hub'];
+  const files = [];
+  if (userscript) {
+    folders.push('assets', '.runtime', 'userscript');
+    files.push('index.html', 'runtime-manifest.json');
+  }
+  if (entries.length !== folders.length + files.length || !entries.every(entry =>
+    (entry.isDirectory() && folders.includes(entry.name)) || (entry.isFile() && files.includes(entry.name)))) return false;
+  const manifest = relative => {
+    const file = path.join(dir, relative);
+    if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return null;
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  };
+  return manifest('til-hub/manifest.json')?.schema === 'til-hub-manifest/v1'
+    && manifest('hexsig-hub/manifest.json')?.schema === 'hex-hexsig-hub/v1'
+    && (!userscript || /^[a-f0-9]{24}$/.test(manifest('runtime-manifest.json')?.buildId));
+}
+
 function assertSafeOutDir(rootDir, outDir) {
   const resolvedRoot = path.resolve(rootDir);
   const resolvedOut = path.resolve(outDir);
@@ -105,7 +130,8 @@ function assertSafeOutDir(rootDir, outDir) {
   // #10194 B-R7-003: never clean an arbitrary directory such as scripts/
   // or a symlink to it (tests/ci/build-audit.test.mjs).
   if (existing && (!existing.isDirectory() || (fs.readdirSync(resolvedOut).length &&
-      !fs.lstatSync(path.join(resolvedOut, MANIFEST_FILENAME), { throwIfNoEntry: false })?.isFile()))) {
+      !fs.lstatSync(path.join(resolvedOut, MANIFEST_FILENAME), { throwIfNoEntry: false })?.isFile() &&
+      !isSharedDist(resolvedRoot, resolvedOut)))) {
     throw new Error(`Refusing to overwrite non-bundle directory: ${resolvedOut}`);
   }
   return resolvedOut;

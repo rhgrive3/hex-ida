@@ -144,16 +144,51 @@ test('#10194 module rewrites admit either order, reject empty root and preserve 
   assert.equal(read(path.join(dir, 'scripts/keep')), 'source');
 });
 
+test('#10194 default web output accepts shared builders and refuses unrelated files', async t => {
+  const dir = directory(t);
+  fs.mkdirSync(path.join(dir, 'js'));
+  for (const f of ['app', 'ux']) fs.writeFileSync(path.join(dir, 'js', f + '.js'), 'console.log(1);');
+  fs.writeFileSync(path.join(dir, 'index.html'),
+    '<script src="./js/app.js" type="module"></script><script type="module" src="./js/ux.js"></script>');
+  const out = path.join(dir, 'dist');
+  for (const userscript of [false, true]) {
+    for (const [name, schema] of [['til-hub', 'til-hub-manifest/v1'], ['hexsig-hub', 'hex-hexsig-hub/v1']]) {
+      fs.mkdirSync(path.join(out, name), { recursive: true });
+      fs.writeFileSync(path.join(out, name, 'manifest.json'), JSON.stringify({ schema }));
+    }
+    if (userscript) {
+      for (const name of ['assets', '.runtime', 'userscript']) fs.mkdirSync(path.join(out, name));
+      fs.writeFileSync(path.join(out, 'index.html'), 'old loader');
+      fs.writeFileSync(path.join(out, 'runtime-manifest.json'), JSON.stringify({ buildId: 'a'.repeat(24) }));
+    }
+    fs.writeFileSync(path.join(out, 'keep'), 'unrelated');
+    await assert.rejects(buildWebBundle({ rootDir: dir }), /Refusing/);
+    assert.equal(read(path.join(out, 'keep')), 'unrelated');
+    fs.unlinkSync(path.join(out, 'keep'));
+    fs.renameSync(out, path.join(dir, 'other'));
+    await assert.rejects(buildWebBundle({ rootDir: dir, outDir: path.join(dir, 'other') }), /Refusing/);
+    fs.renameSync(path.join(dir, 'other'), out);
+    const built = await buildWebBundle({ rootDir: dir });
+    assert.equal(built.manifest.totals.entryCount, 2);
+    fs.rmSync(out, { recursive: true });
+  }
+});
+
 test('#10194 both userscript loaders rewrite expressions only and enforce pack containment', async t => {
   const dir = directory(t);
   const file = path.join(dir, 'entry.js');
   const source = '// import.meta.url\nconst s="import.meta.url", r=/import.meta.url/, t=`import.meta.url ${import.meta.url}`;';
-  fs.writeFileSync(file, source);
+  const input = source + '\nif (active) /import.meta.url/.test(input);'
+    + '\nif (check(input)) /import.meta.url/.exec(input);'
+    + '\nconst q = f(x) / import.meta.url.length / 2;';
+  fs.writeFileSync(file, input);
   for (const plugin of [protectedImportMetaPlugin({ rootDir: dir }),
     boundGraphSourcePlugin({ rootDir: dir, rewriteImportMeta: true }).plugin]) {
     let load;
     plugin.setup({ onLoad: (_, cb) => { load = cb; } });
-    assert.equal((await load({ path: file })).contents, source.replace('${import.meta.url}', '${"https://hex.invalid/entry.js"}'));
+    assert.equal((await load({ path: file })).contents, input
+      .replace('/ import.meta.url.length', '/ "https://hex.invalid/entry.js".length')
+      .replace('${import.meta.url}', '${"https://hex.invalid/entry.js"}'));
   }
   assert.throws(() => readSignaturePack(dir, '../outside.hsig1.gz'), /Invalid/);
   fs.symlinkSync(import.meta.filename, path.join(dir, 'alias.hsig1.gz'));
@@ -178,7 +213,7 @@ test('#10194 symlinked build CLIs run, reject overlapping WASM and roll back a f
   }
   for (const name of ['tools', 'node_modules']) fs.symlinkSync(path.join(root, name), path.join(dir, name));
   const dependencies = [...read('scripts/build-userscript.mjs').matchAll(/from '\.\/([\w.-]+\.mjs)'/g)].map(match => match[1]);
-  for (const file of ['build-userscript.mjs', 'build-wasm.mjs', ...dependencies]) {
+  for (const file of ['build-userscript.mjs', 'build-wasm.mjs', ...new Set(dependencies)]) {
     const from = path.join(root, 'scripts', file), to = path.join(dir, 'scripts', file);
     if (['build-wasm.mjs', 'build-userscript.mjs'].includes(file)) fs.copyFileSync(from, to);
     else fs.symlinkSync(from, to);
@@ -191,9 +226,17 @@ test('#10194 symlinked build CLIs run, reject overlapping WASM and roll back a f
     { encoding: 'utf8', env: { PATH: process.env.PATH } });
   assert.match(wasm.stderr, /EEXIST.*wasm-build-tmp/);
   assert.equal(read(path.join(dir, '.wasm-build-tmp/owner')), 'active');
-  const result = run(link(path.join(dir, 'scripts/build-userscript.mjs')));
+  const stamp = path.join(dir, 'js/userscript/deployment-identity.generated.js');
+  const previous = 'export const DEPLOYMENT_COMMIT = "' + 'a'.repeat(40) + '";\n';
+  fs.writeFileSync(stamp, previous);
+  const userscript = link(path.join(dir, 'scripts/build-userscript.mjs'));
+  const result = run(userscript);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /ENOENT.*index\.html/);
+  assert.equal(read(stamp), previous);
+  fs.unlinkSync(stamp);
+  assert.match(run(userscript).stderr, /ENOENT.*index\.html/);
+  assert.equal(fs.existsSync(stamp), false);
   for (const file of ['dist/old', '.runtime-build/old']) assert.equal(read(path.join(dir, file)), 'previous');
 });
 
