@@ -535,6 +535,9 @@ bool same_elem_type(VolatileArena& a, Str a_ty, Str b_ty) {
   Str ea = elem_type(a, a_ty);
   Str eb = elem_type(a, b_ty);
   if (ea.eq(eb)) return true;
+  // B7-001 (test_ida_output_native, ptrs): char can be unsigned on
+  // AArch64. Keep *(signed char*)p < 0 for char* p (0xff must be -1).
+  if (ea.eq_c("char") || eb.eq_c("char")) return false;
   CanonElem ca = canon_elem_of(ea);
   return ca != CANON_NONE && ca == canon_elem_of(eb);
 }
