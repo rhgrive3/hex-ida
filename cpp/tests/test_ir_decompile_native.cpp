@@ -83,13 +83,17 @@ static void test_leaf_return_lanes() {
   // A64W-R3-001: mov x8,x0; add x0,x1,x0; eor x1,x1,x8; ret.
   const uint32_t pair[] = {0xaa0003e8u, 0x8b000020u, 0xca080021u, enc_ret()};
   const uint32_t consumed[] = {pair[0], pair[2], pair[1], enc_ret()};
+  // A dead X1 computation is not an independent return lane, even if
+  // X0 and X1 share one input. ADD X0,X0,#1 / EOR X1,X1,X2 / RET.
+  const uint32_t unrelated[] = {0x91000400u, 0xca020021u, enc_ret()};
+  const uint32_t one_shared[] = {pair[1], unrelated[1], enc_ret()};
   // D8-R3-001: MOVI D0,#0 is width-polymorphic.
   const uint32_t zero[] = {0x2f00e400u, enc_ret()};
   // IR-R2-D5-001: FADD D2,D0,D1; CMP WZR,WZR; FCSEL S0,S2,S1,EQ.
   const uint32_t fcsel[] = {0x1e612802u, 0x6b1f03ffu, 0x1e210c40u, enc_ret()};
   for (const auto intent : {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile})
     for (const auto abi : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64})
-      for (const auto words : {pair, consumed, zero, fcsel}) {
+      for (const auto words : {pair, consumed, unrelated, one_shared, zero, fcsel}) {
         for (const bool explicit_scalar : {false, true}) {
           if (explicit_scalar && words != pair) continue;
           hex::Arena out, scratch;
@@ -97,7 +101,7 @@ static void test_leaf_return_lanes() {
           scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
           IrV2Inputs in{};
           in.words = words;
-          in.word_count = words == zero ? 2u : 4u;
+          in.word_count = words == zero ? 2u : (words == unrelated || words == one_shared) ? 3u : 4u;
           in.base_addr = kBase;
           in.output_intent = intent;
           in.abi_variant = abi;
@@ -121,6 +125,9 @@ static void test_leaf_return_lanes() {
             CHECK(std::strstr(res.text, "double from; uint64_t to;"));
             CHECK(std::strstr(res.text, "uint32_t from; float to;"));
             CHECK(std::strstr(res.text, ".from = fa1 + fa2"));
+          } else if (words == unrelated || words == one_shared) {
+            CHECK(!std::strstr(res.text, "hex_ret_gp2_t"));
+            CHECK(std::strstr(res.text, words == unrelated ? "return a1 + 1;" : "return a2 + a1;"));
           } else if (words == pair && !explicit_scalar) {
             CHECK(std::strstr(res.text, "hex_ret_gp2_t sub_"));
             CHECK(std::strstr(res.text, ".r0 = a2 + a1;"));

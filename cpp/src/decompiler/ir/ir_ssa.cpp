@@ -9929,9 +9929,27 @@ HexStatus build_arm64_ssa(
           return false;
         return (((non_ret_used[v >> 5u] >> (v & 31u)) & 1u) == 0u);
       };
-      if ((!leaf || follow_copy_id(out->terms[0].val) != follow_copy_id(single_ret_gp_hi[0])) &&
-          unused_gp_result(out->terms[0].val) &&
-          unused_gp_result(single_ret_gp_hi[0])) {
+      // Unrelated scratch writes (ADD X0,X0,#1; EOR X1,X1,X2) are
+      // equally unused. Without a call, require corroboration from two
+      // distinct incoming GP arguments shared by both binary results.
+      auto paired_leaf_inputs = [&]() {
+        const auto lo = follow_copy_id(out->terms[0].val);
+        const auto hi = follow_copy_id(single_ret_gp_hi[0]);
+        if (lo == hi || lo >= out->num_insts || hi >= out->num_insts) return false;
+        const auto& x = out->insts[lo];
+        const auto& y = out->insts[hi];
+        if (x.src2 != kNoVal || y.src2 != kNoVal) return false;
+        auto argument = [&](uint32_t v) {
+          return v < out->num_insts && out->insts[v].op == OP_PARAM &&
+                 out->insts[v].reg_class == REG_CLASS_GP && out->insts[v].imm < 8u;
+        };
+        const auto a = follow_copy_id(x.src0), b = follow_copy_id(x.src1);
+        if (a == b || !argument(a) || !argument(b)) return false;
+        const auto c = follow_copy_id(y.src0), d = follow_copy_id(y.src1);
+        return (a == c && b == d) || (a == d && b == c);
+      };
+      if (unused_gp_result(out->terms[0].val) && unused_gp_result(single_ret_gp_hi[0]) &&
+          (!leaf || paired_leaf_inputs())) {
         if (unused_gp_result(single_ret_gp_hi[1]) ||
             unused_gp_result(single_ret_gp_hi[2]) ||
             unused_vec_result(ret_vec[0])) {
