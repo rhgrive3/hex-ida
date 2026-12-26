@@ -1086,6 +1086,46 @@ function rewriteStructDerefsInLine(
   return cur;
 }
 
+function operandNeighbors(at, i) {
+  let left = i - 1;
+  let right = i + 1;
+  // Only peel grouping parentheses. In helper(this) + i it is the
+  // result of the call that participates in the arithmetic.
+  while (at(left) === '(' && at(right) === ')') {
+    const owner = at(left - 1);
+    if (owner && VALID_IDENT_RE.test(owner) && owner !== 'return') break;
+    left--;
+    right++;
+  }
+  return { before: at(left), after: at(right), prior: at(left - 1) };
+}
+
+// PR #10186 (wasm-user-overlay.test.mjs): a1 += 8 or a1++ must update
+// the original integer lvalue. A cast would lose assignability, and after
+// a write even a previously proven member offset has a different base.
+function receiverIsWritten(rawLines, name) {
+  let inComment = false;
+  const tokens = [];
+  for (const line of rawLines) {
+    const scan = scanLineCodeState(line, inComment);
+    inComment = scan.nextInBlockComment;
+    for (const match of scan.codeOnly.matchAll(/[A-Za-z0-9_$]+|->|\+\+|--|<<=|>>=|[-+*/%&^|=!<>]=|\S/g)) {
+      tokens.push(match[0]);
+    }
+  }
+  const at = i => tokens[i];
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i] !== name) continue;
+    const { before, after, prior } = operandNeighbors(at, i);
+    if (before === '.' || before === '->' || after === '.' || after === '->' || after === '[') continue;
+    if (before === '++' || before === '--' || after === '++' || after === '--') return true;
+    // *a1 and *(int32_t *)(a1) write through the receiver.
+    if (before === '*' || (before === ')' && prior === '*')) continue;
+    if (/^(?:[-+*/%&^|]|<<|>>)?=$/.test(after)) return true;
+  }
+  return false;
+}
+
 // #10186, wasm-user-overlay.test.mjs: once int64_t a1 becomes Widget *this,
 // a1 + 24, a1 + i and a1 - 8 still count bytes. Restore the original operand
 // type on remaining arithmetic after handling proven constant-offset fields.
@@ -1100,18 +1140,7 @@ function preserveAddressArithmetic(line, addressTypes, inBlockComment) {
   for (const [i, token] of tokens.entries()) {
     const original = addressTypes.get(token[0]);
     if (!original) continue;
-    let left = i - 1;
-    let right = i + 1;
-    // Only peel grouping parentheses. In helper(this) + i it is the
-    // result of the call that participates in the arithmetic.
-    while (at(left) === '(' && at(right) === ')') {
-      const owner = at(left - 1);
-      if (owner && VALID_IDENT_RE.test(owner) && owner !== 'return') break;
-      left--;
-      right++;
-    }
-    const before = at(left);
-    const after = at(right);
+    const { before, after } = operandNeighbors(at, i);
     // A cast such as (uint8_t *)this already determines the stride.
     if (before === ')' || before === '.' || before === '->' ||
         after === '.' || after === '->' || after === '[' || after === '(') continue;
@@ -1674,8 +1703,8 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
       ? preferredRegs
       : cxxInfo.receiverRegs.filter((r) => codeIdents.has(r));
 
-    if (targetRegs.length > 0) {
-      const primaryReg = targetRegs[0];
+    const primaryReg = targetRegs[0];
+    if (primaryReg && (!arm64 || !receiverIsWritten(rawLines, primaryReg))) {
       // PR #10186, wasm-first-migration.test.mjs: rebinding uint32_t*
       // to Player* would silently change the stride of a1[4] and *a1.
       if (arm64 && pointerParams.has(primaryReg)) {

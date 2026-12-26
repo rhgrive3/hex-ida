@@ -969,3 +969,26 @@ test('#10186 ARM64 does not name a partial dereference inside a dynamic address'
   assert.ok(output.includes('*(int32_t *)(((int64_t)this) + i) = *(int32_t *)(((int64_t)this + 16) - i);'), output);
   assert.ok(output.includes('return this->first + this->last;'), output);
 });
+
+test('#10186 ARM64 keeps an updated integer receiver assignable with its original byte stride', () => {
+  const run = (body, notes) => applyWasmUserOverlay({
+    pseudocode: ['int64_t f(int64_t a1, int32_t i)', '{', body, '    return *(int32_t *)(a1 + 8);', '}'].join('\n'),
+  }, {
+    arch: 'arm64', addr: 4096n, notes, cxxEvidence: {
+      receiver: 'x0', className: 'Widget', members: [{ offset: 8, name: 'height', type: 'int32_t' }],
+    },
+  }).pseudocode;
+  const notes = { vars: new Map([['4096:a1', 'selfObj']]) };
+  for (const expr of ['a1 += 8', 'a1 -= i', '++a1', 'a1++', '--(a1)', '(a1)--',
+    '(a1) /* step */ += i', 'a1 = a1 + i', 'a1\n    -= 4']) {
+    const out = run('    use(' + expr + ');', notes);
+    assert.ok(out.includes('int64_t f(int64_t selfObj, int32_t i)'), out);
+    assert.ok(out.includes('use(' + expr.replaceAll('a1', 'selfObj') + ');'), out);
+    assert.ok(out.includes('return *(int32_t *)(selfObj + 8);'), out);
+  }
+  assert.ok(run('    a1++;').includes('int64_t f(int64_t a1, int32_t i)'));
+  assert.ok(run('    if (i) a1 += 4;').includes('int64_t f(int64_t a1, int32_t i)'));
+  const plain = run('    use("a1++", obj.a1++, a1 == 0); // a1 -= 8');
+  assert.ok(plain.includes('Widget *this'));
+  assert.ok(plain.includes('return this->height;'));
+});
