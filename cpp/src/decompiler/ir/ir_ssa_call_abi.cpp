@@ -2596,6 +2596,53 @@ uint32_t joined_copy_cursor(const SsaFunction& fn) {
   return kNoVal;
 }
 
+bool stack_frame_may_depend_on_clobber(const SsaFunction& fn, uint32_t root,
+                                       const SpOffsetTable& sp, int64_t base,
+                                       int64_t saved_top, bool darwin) {
+  uint32_t stack[64]{};
+  uint32_t seen_ids[64]{};
+  uint32_t sp_top = 0u, seen_cnt = 0u;
+  bool incomplete = false;
+  auto push = [&](uint32_t vid) {
+    if (vid >= fn.num_insts) { incomplete = true; return; }
+    for (uint32_t j = 0u; j < seen_cnt; ++j)
+      if (seen_ids[j] == vid) return;
+    if (seen_cnt < 64u && sp_top < 64u) {
+      seen_ids[seen_cnt++] = vid;
+      stack[sp_top++] = vid;
+    } else incomplete = true;
+  };
+  push(root);
+  while (sp_top && !incomplete) {
+    const uint32_t cur = stack[--sp_top];
+    const auto& ci = fn.insts[cur];
+    if (ci.op == OP_CALL_CLOBBER) return true;
+    // #10016, test_reused_stack_arguments: a prior BL can write a
+    // pointer to [SP] later reloaded into X8 alongside X0 = SP+8.
+    // Darwin replay excludes stacked sources of hidden registers.
+    // A truncated dependency walk cannot establish this exclusion.
+    if (darwin && ci.op == OP_MEM_LOAD && sp.is_derived(ci.src0)) return true;
+    if (ci.dead && ci.op == OP_MEM_LOAD && sp.is_derived(ci.src0) &&
+        (!sp.has_offset(ci.src0) || !ci.mem_bytes || sp.offset_of(ci.src0) < base ||
+         sp.offset_of(ci.src0) > saved_top - static_cast<int64_t>(ci.mem_bytes)))
+      return true;
+    if (ci.op == OP_PHI) {
+      // PR #10194 IR-R4-002. A PHI starting at UINT32_MAX with one
+      // argument must not wrap to zero (test_stack_frame_dependency_limit).
+      if (!fn.phi_args || !ci.phi_cnt || static_cast<uint64_t>(ci.phi_off) + ci.phi_cnt > fn.num_phi_args) return true;
+      for (uint32_t pi = 0u; pi < ci.phi_cnt; ++pi) push(fn.phi_args[ci.phi_off + pi].val);
+    } else if (ci.op != OP_CALL && ci.op != OP_ICALL && ci.op != OP_PARAM && ci.op != OP_CONST) {
+      if (ci.src0 != kNoVal) push(ci.src0);
+      if (ci.src1 != kNoVal) push(ci.src1);
+      if (ci.src2 != kNoVal) push(ci.src2);
+    }
+  }
+  // PR #10194 IR-R4-001. X4 after 65 ADDs may depend on a
+  // clobber beyond the walk budget on AAPCS64 as well as Darwin.
+  // test_ir_ssa_call_abi_native.cpp, test_stack_frame_dependency_limit.
+  return incomplete;
+}
+
 HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVariant variant,
                                      const SsaCallProtoLookup* lookup, hex::Arena& out_arena,
                                      SsaCallAbiTable* out, SsaCallAbiWorkStats* work,
@@ -5331,44 +5378,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       if (!ok) write_count = saved_wc;
       return ok;
     };
-    auto has_call_clobber_dep_sf = [&](uint32_t root) -> bool {
-      uint32_t stack[64]{};
-      uint32_t seen_ids[64]{};
-      uint32_t sp_top = 0u, seen_cnt = 0u;
-      bool incomplete = false;
-      auto push = [&](uint32_t vid) {
-        if (vid >= fn.num_insts) return;
-        for (uint32_t j = 0u; j < seen_cnt; ++j)
-          if (seen_ids[j] == vid) return;
-        if (seen_cnt < 64u && sp_top < 64u) {
-          seen_ids[seen_cnt++] = vid;
-          stack[sp_top++] = vid;
-        } else incomplete = true;
-      };
-      push(root);
-      while (sp_top) {
-        const uint32_t cur = stack[--sp_top];
-        const auto& ci = fn.insts[cur];
-        if (ci.op == OP_CALL_CLOBBER) return true;
-        // #10016, test_reused_stack_arguments: a prior BL can write a
-        // pointer to [SP] later reloaded into X8 alongside X0 = SP+8.
-        // Darwin replay excludes stacked sources of hidden registers.
-        // A truncated dependency walk cannot establish this exclusion.
-        if (darwin && ci.op == OP_MEM_LOAD && sp.is_derived(ci.src0)) return true;
-        if (ci.dead && ci.op == OP_MEM_LOAD && sp.is_derived(ci.src0) &&
-            (!sp.has_offset(ci.src0) || !ci.mem_bytes || sp.offset_of(ci.src0) < base ||
-             sp.offset_of(ci.src0) > saved_top - static_cast<int64_t>(ci.mem_bytes)))
-          return true;
-        if (ci.op == OP_PHI) {
-          if (!fn.phi_args || ci.phi_off + ci.phi_cnt > fn.num_phi_args) return true;
-          for (uint32_t pi = 0u; pi < ci.phi_cnt; ++pi) push(fn.phi_args[ci.phi_off + pi].val);
-        } else if (ci.op != OP_CALL && ci.op != OP_ICALL && ci.op != OP_PARAM && ci.op != OP_CONST) {
-          if (ci.src0 != kNoVal) push(ci.src0);
-          if (ci.src1 != kNoVal) push(ci.src1);
-          if (ci.src2 != kNoVal) push(ci.src2);
-        }
-      }
-      return darwin && incomplete;
+    auto has_call_clobber_dep_sf = [&](uint32_t root) {
+      return stack_frame_may_depend_on_clobber(fn, root, sp, base, saved_top, darwin);
     };
     // #10016 (R13 Agent C, test_stack_capture_restored_entry_gp): Track
     // whether any OP_CALL/OP_ICALL can execute before each block so an
@@ -5544,7 +5555,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           while (qi < qn) {
             const uint32_t pid = q[qi++];
             const auto& pi = fn.insts[pid];
-            if (!fn.phi_args || pi.phi_off + pi.phi_cnt > fn.num_phi_args) return false;
+            if (!fn.phi_args || static_cast<uint64_t>(pi.phi_off) + pi.phi_cnt > fn.num_phi_args) return false;
             for (uint32_t a = 0u; a < pi.phi_cnt; ++a) {
               const auto& pa = fn.phi_args[pi.phi_off + a];
               const uint32_t av = peel(pa.val);
@@ -7333,7 +7344,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
              sp.offset_of(ci.src0) > -save_bytes - static_cast<int64_t>(ci.mem_bytes)))
           return true;
         if (ci.op == OP_PHI) {
-          if (!fn.phi_args || ci.phi_off + ci.phi_cnt > fn.num_phi_args) return true;
+          if (!fn.phi_args || static_cast<uint64_t>(ci.phi_off) + ci.phi_cnt > fn.num_phi_args) return true;
           for (uint32_t pi = 0u; pi < ci.phi_cnt; ++pi)
             push(fn.phi_args[ci.phi_off + pi].val, cur_n.need_hi64);
         } else if (ci.op == OP_COPY) {
@@ -8873,7 +8884,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           } else if (ins.op == OP_COPY && ins.src0 != kNoVal) {
             push(ins.src0);
           } else if (ins.op == OP_PHI && fn.phi_args &&
-                     ins.phi_off + ins.phi_cnt <= fn.num_phi_args) {
+                     static_cast<uint64_t>(ins.phi_off) + ins.phi_cnt <= fn.num_phi_args) {
             for (uint32_t pi = 0u; pi < ins.phi_cnt; ++pi)
               push(fn.phi_args[ins.phi_off + pi].val);
           }

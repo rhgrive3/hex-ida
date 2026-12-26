@@ -228,6 +228,74 @@ source = SOURCE.read_text()
 def section(begin, end):
     a = source.index(begin)
     return source[a:source.index(end, a)]
+
+# PR #10194 IR-001. Replay the production C++ helper on arbitrary 64-bit
+# source words. Compare its result against the high half of the mathematical
+# double-width product. test_width_sensitive_folds enumerates the actual
+# simplifier's complete width field and both signedness tags.
+mulh_driver = r"""
+#include <cstdint>
+#include <iostream>
+#include <string>
+struct Symbol {
+  std::string term;
+  Symbol(std::string s) : term(s) {}
+  Symbol(uint64_t n) : term("(_ bv" + std::to_string(n) + " 64)") {}
+  Symbol op(const char *name, Symbol rhs) const {
+    return Symbol("(" + std::string(name) + " " + term + " " + rhs.term + ")");
+  }
+  Symbol operator&(Symbol rhs) const { return op("bvand", rhs); }
+  Symbol operator^(Symbol rhs) const { return op("bvxor", rhs); }
+  Symbol operator-(Symbol rhs) const { return op("bvsub", rhs); }
+  Symbol operator*(Symbol rhs) const {
+    std::cout << term << '\n' << rhs.term << '\n';
+    return Symbol("p");
+  }
+  Symbol operator>>(unsigned n) const {
+    if (n >= 64) std::abort();
+    return op("bvlshr", n);
+  }
+};
+""" + section("template<class Word>\nstatic inline Word narrow_mulh(", "// Pure 64x64") + r"""
+int main() {
+  for (unsigned w : {8u, 16u, 32u})
+    for (bool s : {false, true})
+      std::cout << narrow_mulh(Symbol("a"), Symbol("b"), w, s).term << '\n';
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    exe = Path(tmp) / "mulh"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-x", "c++", "-", "-o", exe],
+                   input=mulh_driver, text=True, check=True, timeout=30)
+    terms = subprocess.check_output([exe], text=True, timeout=10).splitlines()
+    # Split at multiplication so the solver never has to rediscover
+    # equality of two differently expressed 64-bit multipliers.
+    groups = zip(*[iter(terms)] * 3, strict=True)
+    for (w, ext), (lhs, rhs, term) in zip(((w, ext) for w in (8, 16, 32) for ext in ("zero", "sign")),
+                                         groups, strict=True):
+        prove(f"IR-001 {ext}-extended {w}-bit operands", f"""
+(set-logic QF_BV)
+(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(define-fun wide ((v (_ BitVec 64))) (_ BitVec 64)
+  ((_ {ext}_extend {64-w}) ((_ extract {w-1} 0) v)))
+(assert (or (distinct {lhs} (wide a)) (distinct {rhs} (wide b))))
+(check-sat)
+""")
+        # A modular 64-bit product has exactly the same low 2w bits
+        # as a modular 2w-bit product of the low 2w bits of the inputs.
+        prove(f"IR-001 {ext}-extended {w}-bit high product", f"""
+(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const y (_ BitVec 64))
+(define-fun p () (_ BitVec 64) (bvmul x y))
+(define-fun lo ((v (_ BitVec 64))) (_ BitVec {2*w}) ((_ extract {2*w-1} 0) v))
+(define-fun expected () (_ BitVec 64)
+  ((_ zero_extend {64-w}) ((_ extract {2*w-1} {w}) (bvmul (lo x) (lo y)))))
+(assert (distinct {term} expected))
+(check-sat)
+""")
+
 hi = section("static inline uint64_t mul64_hi_u(", "// Exact 128-bit by 64-bit unsigned division")
 helpers = section("template<class Eval>\nstatic bool verify_unsigned_division_endpoints", "// Unwrap OP_ZEXT")
 harness = r"""

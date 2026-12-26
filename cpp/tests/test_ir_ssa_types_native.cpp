@@ -354,6 +354,31 @@ void test_user_context_seed_propagation() {
 }
 
 // ---------------------------------------------------------------------------
+void test_pointer_load_width_and_offset() {
+  // PR #10194 D4-R8-001. A pointer-to-pointer supplies a type only
+  // for a complete pointer accessed at the base.
+  hex_engine_user_ctx_reset();
+  auto& ctx = hex::decompiler::get_user_decompile_context();
+  assert(ctx.add_var_type("a1", 2u, "int **", 6u) == HEX_OK);
+  for (uint32_t offset : {0u, 16u}) {
+    for (bool wide : {false, true}) {
+      const uint32_t prog[] = {
+          wide ? enc_ldr_x(0, 0, offset) : enc_ldr_w(0, 0, offset), enc_ret()};
+      SsaHarness h;
+      h.build(prog, 2u);
+      TypeEnv env;
+      env.reset();
+      env.attach_user_context(&ctx);
+      IrTypeMap map{};
+      assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, nullptr, nullptr) == HEX_OK);
+      const auto ty = map.type_of(h.ret_val());
+      if (wide && !offset) assert(ty.kind == TypeKind::PTR && ty.ptr_depth == 1);
+      else assert(ty.kind == TypeKind::UINT_N && ty.bit_width == (wide ? 64 : 32));
+    }
+  }
+  hex_engine_user_ctx_reset();
+}
+
 // 1b. FP return type is not forced onto x0 (TERM_RET carries x0 only)
 // ---------------------------------------------------------------------------
 void test_fp_return_type_not_applied_to_x0() {
@@ -2129,6 +2154,7 @@ void test_invalid_and_empty() {
 int main(void) {
   test_atomic_address_is_not_narrowed_by_w_view();
   test_user_context_seed_propagation();
+  test_pointer_load_width_and_offset();
   test_fp_return_type_not_applied_to_x0();
   test_til_call_from_call_site_meta();
   test_long_call_symbol_til_lookup();

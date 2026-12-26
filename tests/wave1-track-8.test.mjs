@@ -523,3 +523,32 @@ test('[W1-T8-7][P2] scanNextStringRegion attaches rejection handler on immediate
     process.off('unhandledRejection', onUnhandled);
   }
 });
+
+test('#10194 ERR-R2-005: artifact compensation failure remains observable after cancellation or rejection', async () => {
+  for (const cancel of [true, false]) {
+    const controller = new AbortController();
+    const reason = new Error('cancel');
+    const backend = createArtifactBackend();
+    const put = backend.putAtomic.bind(backend);
+    let current = true;
+    backend.putAtomic = async (...args) => {
+      const result = await put(...args);
+      if (cancel) controller.abort(reason);
+      else current = false;
+      return result;
+    };
+    backend.deleteIfMatches = async () => { throw new Error('storage unavailable'); };
+    const store = createArtifactStore({ backend });
+    try {
+      const desc = makeDescriptor('rollback');
+      await assert.rejects(store.publish(desc, { version:1 }, {
+        signal:controller.signal, isCurrent:() => current,
+      }), error => cancel ? error === reason : error.code === 'artifact-scoped-dependencies-changed-during-publish');
+      assert.equal(store.stats().storageFailures, 1);
+      assert.equal(store.stats().publishes, 0);
+      assert.equal((await store.get(desc)).status, 'quarantined');
+    } finally {
+      await store.close();
+    }
+  }
+});

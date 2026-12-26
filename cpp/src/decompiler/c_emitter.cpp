@@ -503,6 +503,15 @@ struct EmitterCtx {
     used_types |= type_bit_for(w, is_signed);
   }
 
+  // OUT-001 (test_signed_compare_widths): a word lhs must not truncate
+  // a 64-bit rhs. Cast each at its defining width before C promotions.
+  const char* signed_compare_cast(uint32_t src) {
+    const uint8_t w = src < max_val_id && def_inst[src] >= 0
+      ? normalize_width(view.insts[def_inst[src]].width) : 64u;
+    note_type(w, true);
+    return w == 8u ? "(int8)" : w == 16u ? "(int16)" : w == 32u ? "(int32)" : "(int64)";
+  }
+
   // True when `src_val`'s defining instruction already has matching (width, is_signed),
   // making an explicit CEMIT_IR_CAST or CEMIT_UN_ZEXT redundant.
   bool src_matches_type(uint32_t src_val, uint8_t target_w, bool target_signed) const {
@@ -661,19 +670,11 @@ struct EmitterCtx {
           if (!expr_stack.push_back(rp)) { out.oom = true; break; }
         }
         if (is_signed_cmp) {
-          uint8_t op_w = 64u;
-          if (inst.src0 != CEMIT_IR_NO_VAL && inst.src0 < max_val_id && def_inst[inst.src0] >= 0) {
-            op_w = normalize_width(view.insts[def_inst[inst.src0]].width);
-          } else if (inst.src1 != CEMIT_IR_NO_VAL && inst.src1 < max_val_id && def_inst[inst.src1] >= 0) {
-            op_w = normalize_width(view.insts[def_inst[inst.src1]].width);
-          }
-          used_types |= type_bit_for(op_w, true);
-          const char* cast_str = (op_w == 8u) ? "(int8)" : (op_w == 16u) ? "(int16)" : (op_w == 32u) ? "(int32)" : "(int64)";
           ExprTok rhs{}; rhs.kind = ExprTok::TOK_VAL; rhs.parent_prec = 14u; rhs.val_id = inst.src1;
-          ExprTok rcast{}; rcast.kind = ExprTok::TOK_STR; rcast.str = cast_str;
+          ExprTok rcast{}; rcast.kind = ExprTok::TOK_STR; rcast.str = signed_compare_cast(inst.src1);
           ExprTok op{}; op.kind = ExprTok::TOK_STR; op.str = cmp_symbol(subop);
           ExprTok lhs{}; lhs.kind = ExprTok::TOK_VAL; lhs.parent_prec = 14u; lhs.val_id = inst.src0;
-          ExprTok lcast{}; lcast.kind = ExprTok::TOK_STR; lcast.str = cast_str;
+          ExprTok lcast{}; lcast.kind = ExprTok::TOK_STR; lcast.str = signed_compare_cast(inst.src0);
           if (!expr_stack.push_back(rhs) || !expr_stack.push_back(rcast) ||
               !expr_stack.push_back(op) || !expr_stack.push_back(lhs) ||
               !expr_stack.push_back(lcast)) {
@@ -1083,18 +1084,10 @@ struct EmitterCtx {
               (subop == CEMIT_CMP_SLT || subop == CEMIT_CMP_SLE ||
                subop == CEMIT_CMP_SGT || subop == CEMIT_CMP_SGE);
           if (is_signed_cmp) {
-            uint8_t op_w = 64u;
-            if (inst.src0 != CEMIT_IR_NO_VAL && inst.src0 < max_val_id && def_inst[inst.src0] >= 0) {
-              op_w = normalize_width(view.insts[def_inst[inst.src0]].width);
-            } else if (inst.src1 != CEMIT_IR_NO_VAL && inst.src1 < max_val_id && def_inst[inst.src1] >= 0) {
-              op_w = normalize_width(view.insts[def_inst[inst.src1]].width);
-            }
-            note_type(op_w, true);
-            const char* cast_str = (op_w == 8u) ? "(int8)" : (op_w == 16u) ? "(int16)" : (op_w == 32u) ? "(int32)" : "(int64)";
-            out.put_str(cast_str);
+            out.put_str(signed_compare_cast(inst.src0));
             emit_expr(inst.src0, 14u);
             out.put_str(cmp_symbol(inst.flags));
-            out.put_str(cast_str);
+            out.put_str(signed_compare_cast(inst.src1));
             emit_expr(inst.src1, 14u);
           } else {
             const uint8_t prec = cmp_precedence(subop);

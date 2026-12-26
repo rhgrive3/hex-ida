@@ -7,20 +7,10 @@ import {
   classifyAAPCS64FunctionReturn,
 } from './aapcs64-core.js';
 
-function parameterList(insn, opts) {
-  let proto = insn?.callPrototype || null;
-  if (!proto) {
-    try { proto = opts?.callPrototypeFor?.(insn?.callTarget ?? null, insn) || null; } catch { proto = null; }
-  }
-  const list = proto && (proto.args || proto.parameters || proto.params || proto.arguments);
-  return Array.isArray(list) ? list : null;
-}
-
-function stackAlignment(param, argument) {
+function stackAlignment(argument) {
   if (argument?.abiClass === 'aggregate-indirect-copy' && argument?.pointer === true) return 8;
-  const explicit = Number(param?.alignment ?? param?.align ?? param?.alignmentBytes);
-  if (Number.isFinite(explicit) && explicit > 0) return Math.min(16, Math.max(8, Math.floor(explicit)));
-  // The core allocator has already validated nested aggregate alignment.
+  // #10194 D4-002: reuse the core's validated alignment, so an invalid
+  // scalar hint cannot reintroduce a 12-byte stack slot (issue-4942 test).
   if (Number.isSafeInteger(argument?.alignment) && argument.alignment > 8) return Math.min(16, argument.alignment);
   if (argument?.abiClass === 'vector' && Number(argument?.bits) === 128) return 16;
   if (Number(argument?.stackElementBytes) >= 16) return 16;
@@ -28,8 +18,8 @@ function stackAlignment(param, argument) {
   return 8;
 }
 
-function normalizeAAPCS64StackLayout(result, params) {
-  if (!result || !params) return result;
+function normalizeAAPCS64StackLayout(result) {
+  if (!result) return result;
   const arguments_ = result.arguments.map((argument) => ({ ...argument }));
   const removedRegisters = new Set();
 
@@ -70,7 +60,7 @@ function normalizeAAPCS64StackLayout(result, params) {
   for (let index = 0; index < arguments_.length; index++) {
     const argument = arguments_[index];
     if (argument.location !== 'stack') continue;
-    const alignment = stackAlignment(params[argument.index ?? index], argument);
+    const alignment = stackAlignment(argument);
     cursor = Math.ceil(cursor / alignment) * alignment;
     const displacement = cursor - argument.offset;
     argument.offset = cursor;
@@ -97,7 +87,7 @@ function normalizeAAPCS64StackLayout(result, params) {
 }
 
 export function classifyAAPCS64Arguments(insn, opts = {}) {
-  return normalizeAAPCS64StackLayout(classifyAAPCS64ArgumentsCore(insn, opts), parameterList(insn, opts));
+  return normalizeAAPCS64StackLayout(classifyAAPCS64ArgumentsCore(insn, opts));
 }
 
 export { classifyAAPCS64CallReturn, classifyAAPCS64FunctionReturn };

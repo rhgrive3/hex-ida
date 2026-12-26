@@ -359,12 +359,17 @@ export class DebuggerProvider extends DebugAdapterRuntimeProvider {
         if (typeof this.adapter.setEpoch === 'function') this.adapter.setEpoch(next);
         else if (typeof this.adapter.nextEpoch === 'function') this.adapter.nextEpoch();
         if (capture.overflowed) {
+          // #10194 ERR-R2-004 (tests/phase10/debugger/debugger-provider.test.mjs):
+          // a refused setEpoch rollback must be observable alongside overflow.
+          let rollbackFailure = null;
           let rolledBack = false;
           if (typeof this.adapter.setEpoch === 'function') {
             try {
               this.adapter.setEpoch(prevEpoch);
               rolledBack = true;
-            } catch {}
+            } catch (rollbackError) {
+              rollbackFailure = { rollbackError };
+            }
           }
           if (!rolledBack) {
             // R2-F-03: keep the failed epoch transition authoritative, but
@@ -375,7 +380,7 @@ export class DebuggerProvider extends DebugAdapterRuntimeProvider {
             });
           }
           throw new DebugAdapterError('runtime-epoch-handoff-overflow',
-            'next-generation events exceeded the handoff buffer; the epoch transition fails closed');
+            'next-generation events exceeded the handoff buffer; the epoch transition fails closed', rollbackFailure);
         }
         committed = session.newEpoch(reason);
         normalizer.resetEpoch(committed);

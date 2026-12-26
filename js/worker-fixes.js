@@ -178,7 +178,7 @@ async function findXrefsHardened({ regionId, target, limit, requestId, epoch }, 
       const byteOff = pos + i * 4;
       const pc = region.vmAddr + BigInt(byteOff);
       const direct = Words.wordTarget(w, pc);
-      if (direct != null && direct === want && pushHit(byteOff, pc, Words.classifyWord(w) === Words.KIND.LITERAL ? 'load' : 'branch')) break;
+      if (direct != null && direct === want && pushHit(byteOff, pc, directXrefKind(Words.classifyWord(w)))) break;
 
       const loopKills = entryKills?.get(pc);
       if (loopKills) {

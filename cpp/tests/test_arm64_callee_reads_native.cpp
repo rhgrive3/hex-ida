@@ -42,6 +42,13 @@ static Arm64CalleeReads prove(const std::vector<uint32_t>& code, uint32_t at = 0
 static bool nothing_proven(const Arm64CalleeReads& r) { return r.reads == ~0ULL && r.stack; }
 
 static void test_register_reads() {
+  // PR #10194 DEC-R9-001. XPACI/D, PACIA/AUTIA X0,X2, PACIZA.
+  for (uint32_t w : {0xDAC143E0u, 0xDAC147E0u, 0xDAC10040u, 0xDAC11040u, 0xDAC123E0u}) {
+    const auto pac = prove({w, 0xD65F03C0u});
+    CHECK(!pac.never_reads_gp(0u) && pac.never_reads_gp(1u));
+  }
+  CHECK(!prove({0xDAC10020u, 0xD65F03C0u}).never_reads_gp(1u)); // PACIA X0,X1
+  CHECK(!prove({0x9AC13040u, 0xD65F03C0u}).never_reads_gp(1u)); // PACGA X0,X2,X1
   // add x0,x0,x2; ret
   Arm64CalleeReads r = prove({0x8B020000u, 0xD65F03C0u});
   CHECK(!r.never_reads_gp(0u) && r.never_reads_gp(1u) && !r.never_reads_gp(2u) && r.never_reads_gp(8u));

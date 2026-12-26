@@ -138,3 +138,16 @@ test('#4942: a structured declared alignment fails closed to the derived alignme
   assert.equal(aggregate.location, 'stack');
   assert.equal(aggregate.offset, 8, 'structured alignment evidence is never coerced into padding');
 });
+
+test('#10194 D4-002 scalar stack alignment uses only valid powers of two', async () => {
+  for (const module of ['aapcs64-core', 'aapcs64']) {
+    const { classifyAAPCS64Arguments } = await import(`../../../js/targets/abi/${module}.js`);
+    for (const alignment of [3, 12, 24, 16, { valueOf() { throw new Error('untrusted'); } }]) {
+      const scalar = { type:'uint64_t', bits:64 };
+      const args = [...Array(9).fill(scalar), { ...scalar, alignment }, scalar];
+      const result = classifyAAPCS64Arguments({ callPrototype:{ args } });
+      const offset = alignment === 16 ? 16 : 8;
+      assert.deepEqual(result.stackArguments.map(a => a.offset), [0, offset, offset + 8]);
+    }
+  }
+});

@@ -258,17 +258,6 @@ inline bool has_wide_int128_spelling(const char* type, const char* cls) {
          str_contains_ci(cls, "uint128_t");
 }
 
-inline bool has_signed_spelling(const char* type) {
-  if (!type) return false;
-  const size_t n = cstr_len(type);
-  for (size_t i = 0u; i < n; ++i) {
-    if (i > 0u && !is_space(type[i - 1u])) continue;
-    if (str_starts_with_ci(type + i, "signed")) return true;
-    if (str_starts_with_ci(type + i, "int")) return true;
-  }
-  return false;
-}
-
 inline AbiClass check_scalable_class(const char* type, const char* cls) {
   if (str_contains_word_ci(type, "svbool_t") || str_contains_word_ci(cls, "svbool_t") ||
       str_contains_word_ci(type, "predicate") || str_contains_word_ci(cls, "predicate")) {
@@ -1790,8 +1779,9 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
       else if (bytes >= 2u) align_bytes = 2u;
     }
 
-    const bool is_signed = (param.is_signed == TriBool::TRUE_VAL) ||
-                           (param.is_signed == TriBool::UNSET && has_signed_spelling(type));
+    // PR #10194 D4-R11-001. Darwin sign-extends short but not a
+    // typedef named Interval (test_arm64_abi_classifier_native.cpp).
+    const bool is_signed = infer_signed_from_type_desc(param);
     const bool apple_ld_conflict = apple_ld && explicit_bits_proven && bits != 64u;
 
     if (!homogeneous && !aggregate && !apple_ld && !pointer && !vector &&
@@ -2800,6 +2790,66 @@ void classify_darwin_swift_return_impl(
 }
 
 }  // namespace
+
+// AUDIT-R1-D-006: CGPoint/NSPoint are not signed types merely because
+// their name ends in "int". Recognize complete primitive specifiers and
+// whole standard aliases only; leave unknown named types unspecified.
+// Regression: cpp/tests/test_arm64_abi_classifier_native.cpp.
+bool infer_signed_from_type_desc(const hex::abi::TypeDesc& td) {
+  if (td.is_signed != hex::abi::TriBool::UNSET) {
+    return td.is_signed == hex::abi::TriBool::TRUE_VAL;
+  }
+  auto type_space = [](char c) { return is_space(c) || c == '\f' || c == '\v'; };
+  const char* p = td.type_name;
+  if (!p) return false;
+  bool primitive_signed = false;
+  bool plain_char = false;
+  bool explicit_signed = false;
+  bool signed_alias = false;
+  bool accepts_signed_prefix = false;
+  uint32_t tokens = 0u;
+  while (*p != '\0') {
+    if (type_space(*p)) { ++p; continue; }
+    const char* begin = p++;
+    while (*p != '\0' && !type_space(*p)) ++p;
+    const auto eq = [&](const char* keyword) {
+      const char* t = begin;
+      for (; t != p && *keyword; ++t, ++keyword) {
+        char c = *t;
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+        if (c != *keyword) return false;
+      }
+      return t == p && *keyword == '\0';
+    };
+
+    if (eq("const") || eq("volatile") || eq("restrict") ||
+        eq("__restrict") || eq("__restrict__")) continue;
+    ++tokens;
+    if (eq("signed")) {
+      explicit_signed = true;
+      primitive_signed = true;
+    } else if (eq("int") || eq("short") || eq("long")) {
+      primitive_signed = true;
+    } else if (eq("char")) {
+      plain_char = true;
+    } else if (eq("__int8") || eq("__int16") || eq("__int32") || eq("__int64") || eq("__int128")) {
+      // #10174: signed __int128 is a signed builtin even without is_signed.
+      // Do not extend that grammar to typedefs (test_arm64_abi_classifier_native).
+      signed_alias = true;
+      accepts_signed_prefix = true;
+    } else if (eq("__int128_t") || eq("int8_t") || eq("int16_t") ||
+               eq("int32_t") || eq("int64_t") || eq("int128_t") || eq("intptr_t") ||
+               eq("int_least8_t") || eq("int_least16_t") || eq("int_least32_t") || eq("int_least64_t") ||
+               eq("int_fast8_t") || eq("int_fast16_t") || eq("int_fast32_t") || eq("int_fast64_t") ||
+               eq("intmax_t") || eq("ssize_t") || eq("ptrdiff_t")) {
+      signed_alias = true;
+    } else {
+      return false;  // unsigned, pointers, aggregates, FP, or an unknown name
+    }
+  }
+  if (signed_alias) return tokens == 1u || (accepts_signed_prefix && explicit_signed && tokens == 2u);
+  return primitive_signed && (!plain_char || (explicit_signed && tokens == 2u));
+}
 
 bool flatten_homogeneous_aggregate(
     const MemberDesc* members,

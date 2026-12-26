@@ -6,6 +6,7 @@ import {
   isMainThreadWasmGuardEnabled,
   MainThreadWasmForbiddenError,
 } from '../../js/platform/engine-worker-client.js';
+import { decompileOffThread } from '../../js/platform/decompile-rpc.js';
 import { createRespawnController } from '../../js/platform/engine-worker-abort.js';
 import { createWorkerMessageDispatcher, registerHandler } from '../../js/platform/engine-worker.js';
 import {
@@ -585,4 +586,127 @@ test('a handler error keeps the RPC category and carries its own code as causeCo
   assert.equal(replies[1].error.code, 'internal');
   assert.equal(replies[1].error.causeCode, undefined);
   assert.equal(replies[2].error.causeCode, undefined);
+});
+
+for (const mode of ['timeout', 'dispose']) {
+  test(`#10194 ERR-R4-001 / R5-003: stalled rehydration, ${mode}`, { timeout: 2000 }, async () => {
+    const started = Promise.withResolvers();
+    const terminated = [], received = [];
+    const client = createEngineClient({
+      rehydrateTimeoutMs: 20,
+      workerFactory(gen) {
+        let deliver;
+        return {
+          onMessage(fn) { deliver = fn; },
+          onError() {},
+          terminate() { terminated.push(gen); },
+          postMessage(msg) {
+            received.push([gen, msg.method]);
+            if (gen === 2) started.resolve();
+            else queueMicrotask(() => deliver({ type:'result', id:msg.id, ok:true }));
+          },
+        };
+      },
+    });
+    try {
+      await client.loadBinary('sticky', Uint8Array.of(7), { retainForRespawn:true });
+      const restart = client.respawn();
+      await started.promise;
+      const settled = Promise.allSettled([restart, client.call('ping')]);
+      if (mode === 'dispose') await client.dispose();
+      for (const result of await settled) {
+        assert.equal(result.status, 'rejected');
+        assert.match(result.reason.message, mode === 'dispose' ? /disposed/ : /binary.load.*timed out/);
+      }
+      assert.equal(client.pendingCount, 0);
+      assert.deepEqual(terminated, [1, 2]);
+      if (mode === 'timeout') {
+        assert.equal((await client.call('ping')).ok, true);
+        assert.deepEqual(received.slice(-2), [[3, 'binary.load'], [3, 'ping']]);
+      }
+    } finally {
+      await client.dispose();
+    }
+  });
+}
+
+test('#10197: an uncloneable abort reason leaves sibling RPCs on the same real worker', async () => {
+  const client = createEngineClient();
+  try {
+    assert.equal((await client.call('ping')).ok, true);
+    const generation = client.generation;
+    const reason = Symbol('cancel');
+    const ac = new AbortController();
+    const sibling = client.call('ping', { echo: 'unrelated' });
+    const decompile = decompileOffThread({}, {}, { client, signal: ac.signal });
+    await Promise.resolve();
+    assert.equal(client.pendingCount, 2, 'both calls must have been dispatched');
+    ac.abort(reason);
+    await assert.rejects(decompile, err => err.name === 'AbortError' && err.reason === reason);
+    assert.deepEqual((await sibling).value, { pong: true, echo: 'unrelated' });
+    assert.equal(client.pendingCount, 0);
+    assert.equal(client.generation, generation);
+    assert.equal(client.respawnCount, 0);
+  } finally {
+    await client.dispose();
+  }
+});
+
+test('#10194 ERR-R4-002: abort transport failure retires the worker and exposes restart failure', async () => {
+  const sent = Promise.withResolvers();
+  const client = createEngineClient({
+    workerFactory(gen) {
+      if (gen === 2) throw new Error('restart refused');
+      return {
+        onMessage() {}, onError() {}, terminate() {},
+        postMessage(message) {
+          if (message.type === 'abort') throw new Error('channel closed');
+          sent.resolve();
+        },
+      };
+    },
+  });
+  try {
+    const ac = new AbortController();
+    const result = client.call('hang', {}, { signal:ac.signal });
+    await sent.promise;
+    ac.abort('cancel');
+    const { error } = await result;
+    assert.equal(error.code, 'transport_error');
+    assert.match(error.message, /channel closed/);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(client.lastRespawnError.message, 'restart refused');
+    assert.equal(client.pendingCount, 0);
+  } finally {
+    await client.dispose();
+  }
+});
+
+test('#10194 ERR-R4-001: a transport deadline never shortens dispatched analysis', async () => {
+  const client = createEngineClient({
+    rehydrateTimeoutMs: 5,
+    workerFactory() {
+      let deliver;
+      return {
+        onMessage(fn) { deliver = fn; },
+        onError() {},
+        terminate() {},
+        postMessage({ method, id }) {
+          const reply = () => deliver({ type:'result', id, ok:true, value:42 });
+          if (method === 'wasm.runStructuralAnalysis') setTimeout(reply, 25);
+          else queueMicrotask(reply);
+        },
+      };
+    },
+  });
+  try {
+    await client.loadBinary('retained', Uint8Array.of(1), { retainForRespawn:true });
+    await client.respawn();
+    const result = await client.call('wasm.runStructuralAnalysis', {}, { budgetUnits:100 });
+    assert.equal(result.value, 42);
+    assert.equal(client.pendingCount, 0);
+    assert.equal(client.generation, 2);
+  } finally {
+    await client.dispose();
+  }
 });

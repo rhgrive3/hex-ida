@@ -1,4 +1,5 @@
 #include "hex_ida_structure.hpp"
+#include "decompiler/ida_condition.hpp"
 
 extern "C" {
 void* hex_engine_scratch_alloc(uint32_t size);
@@ -289,7 +290,8 @@ __attribute__((noinline)) static int32_t negate_cond_impl(
     Str rest = str_trim({s.p + 1u, s.n - 1u});
     if (rest.n >= 2u && rest.p[0] == '(' && rest.p[rest.n - 1u] == ')' &&
         match_paren(rest, 0u) == static_cast<int32_t>(rest.n - 1u)) {
-      return emit_str(strip_outer_parens(rest), HEX_STRUCT_NEG_OK);
+      const Str inner = strip_outer_parens(rest);
+      return emit_str(needs_logical_group(inner) ? rest : inner, HEX_STRUCT_NEG_OK);
     }
     if (rest.n > 0u && is_ident_start(rest.p[0])) {
       bool all_word = true;
