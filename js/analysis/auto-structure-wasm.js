@@ -3,12 +3,7 @@ import { getEngineMode } from '../core/hex-engine-bridge.js';
 import { autoWasmRequired, queryOwnerTable, requireAutoBatch, withOwnerTable } from '../core/wasm-auto-batch.js';
 
 function call(input, op, n = 0, m = 0, flags = 0, length = input.length) {
-  return requireAutoBatch('auto_structure.' + op, 'hex_auto_structure', input.byteLength, (run, memory, ptr) => {
-    const data = new Uint32Array(memory, ptr, input.length);
-    data.set(input);
-    if (run(ptr, input.byteLength, op, n, m, flags) !== 0) return null;
-    return data.slice(0, length);
-  });
+  return columns(op,n,m,flags,[input],data=>data.slice(0,length));
 }
 
 // Copy each typed column once. Numeric entries reserve output or scratch
@@ -150,11 +145,8 @@ export function symbolWindowEnds(sym, first, n, keys = null) {
 
 export function symbolOrder(scores) {
   const n = scores.length;
-  return requireAutoBatch('auto_structure.25','hex_auto_structure',12*n,(run,memory,ptr)=>{
-    new Float64Array(memory,ptr,n).set(scores);
-    if (run(ptr,12*n,25,n,0,0)) return null;
-    return new Uint32Array(memory,ptr+8*n,n).slice();
-  });
+  const input=scores instanceof Float64Array ? scores : Float64Array.from(scores);
+  return columns(25,n,0,0,[input,4*n],p=>p.slice(2*n));
 }
 
 // Runs are private snapshots. Each native merge reports how much of
@@ -1261,6 +1253,9 @@ function addressOrder(values) {
 function bound(values, target, upper = false) {
   if (target < 0n) return 0;
   if (target > 0xffffffffffffffffn) return values.length;
+  // REG-EXTENT-COLUMNS. Run ordinals are rightmost, even for duplicates.
+  const exact=upper ? this.exact?.get(values)?.get(target) : null;
+  if (exact!=null && getEngineMode()!=='js') return exact+1;
   let levels = this.directories.get(values);
   const width = 128;
   if (!levels || levels[0].length !== values.length) {
@@ -1310,23 +1305,22 @@ function bands(regions) {
 
 function region(regions,addr,ordered=true) {
   if (!regions.length || addr<0n || addr>0xffffffffffffffffn) return null;
-  // REG-AUTO-RANGES. Reuse region ordinals emitted for standard
-  // function starts. Non-starts and other providers still use command 30.
-  const page=this.rangeRegions;
-  if (!ordered && page?.bounds===regions && getEngineMode()!=='js') {
-    const index=page.exact.get(addr);
-    const code=index==null ? 0 : page.codes[index];
+  // REG-BAND-REUSE / REG-AUTO-RANGES (wasm-auto-structure). Symbol
+  // extents use the innermost band, program pages the first match.
+  if (getEngineMode()==='js') autoWasmRequired('auto_structure.30','hex_auto_structure');
+  if (ordered && this.regions===regions) {
+    const i=this.exact.get(this.starts)?.get(addr);
+    if (i!=null) return regions[this.table.rows[10*i+8]-1] ?? null;
+  } else if (!ordered && this.rangeRegions?.bounds===regions) {
+    const {exact,codes}=this.rangeRegions, code=codes[exact.get(addr)];
     if (code) return code===1 ? null : regions[code-2] ?? null;
   }
   if (this.regionSource!==regions) {
     this.regionData=bands(regions);
     this.regionSource=regions;
   }
-  const data = this.regionData;
-  const input = new Uint32Array(12+data.length);
-  new BigUint64Array(input.buffer)[1]=addr;
-  input.set(data,12);
-  return regions[call(input,30,1,regions.length,ordered?1:2,12)[10]-1] ?? null;
+  const code=columns(30,1,regions.length,ordered?1:2,[8,BigUint64Array.of(addr),32,this.regionData],p=>p[10]);
+  return regions[code-1] ?? null;
 }
 
 function extents(sym) {
@@ -1337,20 +1331,35 @@ function extents(sym) {
   const prefix=new Uint32Array(2);
   for (let first=0; first<sym.funcs.length; first+=8192) {
     const n=Math.min(8192,sym.funcs.length-first);
-    const input=rows.subarray(first*10,(first+n)*10);
-    const values=new BigUint64Array(input.buffer,input.byteOffset,5*n);
-    for (let i=0; i<n; ++i) {
-      const j=first+i, k=5*i, start=sym.funcs[j];
-      const cap=sym.functionTopologyEnds.size ? sym.functionTopologyEnds.get(String(start)) : null;
-      values[k]=start;
-      values[k+1]=sym.funcEnds?.[j] ?? 0n;
-      values[k+2]=cap ?? 0n;
-      values[k+3]=sym.funcs[j+1] ?? 0n;
-      input[2*k+9]=+(cap!=null) | +(j+1<sym.funcs.length)<<1;
+    // REG-EXTENT-READS (wasm-auto-structure). A getter can return a
+    // different end column per row. Stage it in the unused output page.
+    const typed=ArrayBuffer.isView(sym.funcs) && sym.funcs instanceof BigUint64Array && !sym.functionTopologyEnds.size;
+    let parts,flags=0;
+    if (typed) {
+      const starts=sym.funcs.subarray(first,first+n+1);
+      let count=0;
+      for (let i=0;i<n;++i) {
+        const end=sym.funcEnds?.[first+i];
+        if (end!=null) { ends[first+i]=end; count=i+1; }
+      }
+      flags=2*count+starts.length-n;
+      parts=[prefix,8*(6*n-starts.length-count),starts,ends.subarray(first,first+count),data];
+    } else {
+      const input=rows.subarray(first*10,(first+n)*10), values=new BigUint64Array(input.buffer,input.byteOffset,5*n);
+      for (let i=0; i<n; ++i) {
+        const j=first+i, k=5*i, start=sym.funcs[j];
+        const cap=sym.functionTopologyEnds.size ? sym.functionTopologyEnds.get(String(start)) : null;
+        values[k]=start;
+        values[k+1]=sym.funcEnds?.[j] ?? 0n;
+        values[k+2]=cap ?? 0n;
+        values[k+3]=sym.funcs[j+1] ?? 0n;
+        input[2*k+9]=+(cap!=null) | +(j+1<sym.funcs.length)<<1;
+      }
+      parts=[prefix,input,8*n,data];
     }
-    columns(30,n,sym.functionRegions.length,0,[prefix,input,8*n,data],(page,memory,ptr)=>{
+    columns(typed ? 50 : 30,n,sym.functionRegions.length,flags,parts,(page,memory,ptr)=>{
       prefix.set(page.subarray(0,2));
-      input.set(page.subarray(2,2+10*n));
+      rows.set(page.subarray(2,2+10*n),10*first);
       ends.set(new BigUint64Array(memory,ptr+8+40*n,n),first);
       return true;
     });
@@ -1386,11 +1395,8 @@ function owner(sym, addr, estimate) {
   let flags=+estimate;
   while (stop) {
     const n=Math.min(stop,flags&2 ? 128 : 8), first=stop-n;
-    const input=new Uint32Array(4+10*n+data.length);
-    new BigUint64Array(input.buffer)[0]=addr;
-    input.set(rows.subarray(first*10,stop*10),4);
-    input.set(data,4+10*n);
-    const result=call(input,31,n,sym.functionRegions.length,flags,4);
+    const result=columns(31,n,sym.functionRegions.length,flags,
+      [BigUint64Array.of(addr),8,rows.subarray(first*10,stop*10),data],p=>p.slice(0,4));
     if (result[2]) {
       const index=first+result[2]-1;
       const start=values[index*5];
@@ -1407,19 +1413,28 @@ function messages(program,order,stubs,addresses) {
   let names=[],targets=[],units=0;
   function flush() {
     if (!names.length) return;
-    const count=names.length, words=new Uint32Array(2*count+Math.ceil(units/2));
-    const chars=new Uint16Array(words.buffer,count*8);
-    let pos=0;
-    for (let i=0;i<count;++i) {
-      words[2*i]=pos;
-      words[2*i+1]=names[i].length;
-      for (let j=0;j<names[i].length;++j) chars[pos++]=names[i].charCodeAt(j);
-    }
-    const found=call(words,32,count,units,0,2*count);
-    for (let i=0;i<count;++i) {
-      const offset=found[2*i];
+    // REG-MSG-COLUMN. Snapshot two code units per target. Only possible
+    // matches need the complete spelling and only exact hits leave scratch.
+    const n=names.length, bytes=4*(1+2*n+Math.ceil(units/2));
+    const found=requireAutoBatch('auto_structure.49','hex_auto_structure',bytes,(run,mem,ptr)=>{
+      const data=new Uint32Array(mem,ptr,1+2*n);
+      for (let i=0;i<n;++i) data[1+i]=names[i].charCodeAt(1) | names[i].charCodeAt(8)<<16;
+      if (run(ptr,4*(1+n),49,n,0,0) || data[0]>n) return null;
+      const count=data[0], start=1+n+count;
+      const chars=new Uint16Array(mem,ptr+4*start,units);
+      let pos=0;
+      for (let i=0;i<count;++i) {
+        const name=names[data[i+1]];
+        data[1+n+i]=name.length;
+        for (let j=0;j<name.length;++j) chars[pos++]=name.charCodeAt(j);
+      }
+      if (count && (run(ptr,4*(start+Math.ceil(pos/2)),49,n,pos,1) || data[0]>count)) return null;
+      return data.slice(1,1+data[0]);
+    });
+    for (const hit of found) {
+      const i=hit>>>5, offset=hit&31;
       if (offset===1) addresses.add(targets[i]);
-      else if (offset) {
+      else {
         const key=names[i].slice(offset);
         if (!stubs.has(key)) stubs.set(key,[]);
         stubs.get(key).push(targets[i]);
@@ -1431,8 +1446,8 @@ function messages(program,order,stubs,addresses) {
     const name=program.symbols.nameAt(addr);
     if (!name) continue;
     const text=String(name);
-    if (text.length>1048576) autoWasmRequired('auto_structure.32','hex_auto_structure');
-    if (units+text.length>1048576) flush();
+    if (text.length>1048576) autoWasmRequired('auto_structure.49','hex_auto_structure');
+    if (units+text.length>1048576 || names.length===262143) flush();
     targets.push(addr); names.push(text); units+=text.length;
   }
   flush();
@@ -1442,10 +1457,8 @@ function countKinds(source,first,last,stats) {
   let counts=new Uint32Array(30);
   for (let i=first;i<last;i+=262144) {
     const n=Math.min(last-i,262144);
-    const input=new Uint32Array(30+Math.ceil(n/4));
-    input.set(counts);
-    new Uint8Array(input.buffer,120).set(source.subarray(i,i+n));
-    counts=call(input,33,n,0,0,30);
+    const page=source.subarray(i,i+n);
+    counts=columns(33,n,0,0,[counts,page instanceof Uint8Array ? page : Uint8Array.from(page),(-n)&3],p=>p.slice(0,30));
   }
   return readKindCounts(counts,stats);
 }
@@ -1541,14 +1554,9 @@ export function targetWindows(keys,queries,kinds=null) {
   const n=keys.length, m=queries.length;
   const size=8*(n+m)+(kinds ? 4*Math.ceil(n/4) : 0);
   if (!m || size>8388608 || (kinds && kinds.length!==n)) return null;
-  return requireAutoBatch('auto_structure.41','hex_auto_structure',size,(run,mem,ptr)=>{
-    const data=new BigUint64Array(mem,ptr,n+m);
-    data.set(keys);
-    data.set(queries,n);
-    if (kinds) new Uint8Array(mem,ptr+8*(n+m),n).set(kinds);
-    if (run(ptr,size,41,n,m,+!!kinds)) return null;
-    return new Uint32Array(mem,ptr+8*n,2*m).slice();
-  });
+  const parts=[keys,queries];
+  if (kinds) parts.push(kinds,(-n)&3);
+  return columns(41,n,m,+!!kinds,parts,page=>page.slice(2*n,2*(n+m)));
 }
 
 // A whole set of one-byte string lookups shares the same reference order

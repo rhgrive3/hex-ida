@@ -1,5 +1,5 @@
 // @ts-check
-import { getEngineMode } from '../../core/hex-engine-bridge.js';
+import { getEngineMode, recordWasmCall } from '../../core/hex-engine-bridge.js';
 import { sortedWords, sortedWordGroups } from '../auto-structure-wasm.js';
 import { requireAutoBatch, autoWasmRequired } from '../../core/wasm-auto-batch.js';
 
@@ -54,51 +54,34 @@ export function nativeOwners(bases, mode, emit) {
 // REG-VTABLE-PACKED. Keep callback reads outside scratch. Pass raw
 // address pairs and one byte of flags per function. Even a known
 // function may terminate its predecessor, so filtering stays native.
-function orderRows(source,va,len,opts=null,parse=null) {
-  const tables=!opts, width=tables ? 3 : 2;
+function referenceInputs(source,opts,parse) {
   const cap=262144;
-  let n=0, input=new Float64Array(width*Math.min(cap,source.length || 0));
-  let flags=new Uint8Array(tables ? 0 : input.length/width);
+  let n=0, input=new Float64Array(2*Math.min(cap,source.length || 0));
+  let flags=new Uint8Array(input.length/2);
   const rows=typeof source[Symbol.iterator]==='function' ? source : Array.from(source);
   for (const f of rows) {
     if (n===cap) autoWasmRequired('auto_vtable_ranges','range_limit');
-    if (width*n===input.length) {
+    if (2*n===input.length) {
       const count=Math.min(cap,Math.max(16,n*2));
-      const next=new Float64Array(count*width), bits=new Uint8Array(count);
+      const next=new Float64Array(2*count), bits=new Uint8Array(count);
       next.set(input); bits.set(flags); input=next; flags=bits;
     }
-    if (tables) input[3*n]=f;
-    else {
-      const known=opts.cxxRtti.byFunction;
-      const start=typeof f==='bigint' ? f : parse(f?.start ?? f?.va ?? f?.addr ?? f?.address);
-      const end=parse(f?.end), size=parse(f?.size);
-      input[2*n]=Number(start ?? NaN);
-      input[2*n+1]=Number(end ?? size ?? 0);
-      flags[n]=+!!known?.has(start) | (end==null ? 2 : 0);
-    }
+    const known=opts.cxxRtti.byFunction;
+    const start=typeof f==='bigint' ? f : parse(f?.start ?? f?.va ?? f?.addr ?? f?.address);
+    const end=parse(f?.end), size=parse(f?.size);
+    input[2*n]=Number(start ?? NaN);
+    input[2*n+1]=Number(end ?? size ?? 0);
+    flags[n]=+!!known?.has(start) | (end==null ? 2 : 0);
     ++n;
   }
-  if (!n) return tables ? [] : {spans:new Uint32Array(),batches:new Uint32Array()};
-  const size=32*n;
-  return requireAutoBatch('auto_vtable_ranges','hex_auto_vtable_ranges',size,(run,buffer,ptr)=>{
-    new Float64Array(buffer,ptr,width*n).set(input.subarray(0,width*n));
-    if (!tables) new Uint8Array(buffer,ptr+16*n,n).set(flags.subarray(0,n));
-    const count=run(ptr,size,n,va,len,tables ? 1 : 4)-(tables ? 0 : 0x40000000);
-    if (count<0 || count>n) return null;
-    if (tables) return new Uint32Array(buffer,ptr+24*n,count).slice();
-    const groups=new Uint32Array(buffer,ptr+28*n,1)[0];
-    if (groups>count || (!groups && count)) return null;
-    const plan=new Uint32Array(buffer,ptr,2*count+4*groups).slice();
-    return {spans:plan.subarray(0,2*count),batches:plan.subarray(2*count)};
-  });
+  return {input,flags,n};
 }
 
 export function automaticReferences(opts,classes,tableMap,codeBytes,textVa,parse) {
-  const ranges=orderRows(opts.functions || [],Number(textVa),codeBytes.length,opts,parse);
-  const tables=Array.from(tableMap.keys());
-  const ordered=orderRows(tables,0,0);
-  const addresses=BigUint64Array.from(ordered,i=>BigInt(tables[i]));
-  const tableClasses=Array.from(ordered,i=>tableMap.get(tables[i]));
+  const {n,input,flags}=referenceInputs(opts.functions || [],opts,parse);
+  if (tableMap.size>262144) autoWasmRequired('auto_vtable_ranges','range_limit');
+  const addresses=BigUint64Array.from(tableMap.keys(),BigInt);
+  const tableClasses=Array.from(tableMap.values());
   const names = new Map(Array.from(classes,(c,i) => [c?.className,i]));
   const parents = Array.from(classes,c => (c?.baseClassNames || []).map(name => names.get(name)).filter(i => i!=null));
   const addedByFunction = new Map();
@@ -110,50 +93,43 @@ export function automaticReferences(opts,classes,tableMap,codeBytes,textVa,parse
     addedByFunction.set(fnVa,{fnVa,primaryOwner:cls?.className ?? null,primaryRttiVa:cls?.rttiVa ?? null,
       slotIndex:null,isShared:!!shared,sharedOwners:shared?sortedWords(Array.from(shared,i=>classes[i].className)):[],isVtableRef:true});
   });
-  // Worst case one reference per instruction. Limit both covered bytes and
-  // summed range lengths to avoid overrunning output even for nested ranges.
-  const limit = 256*1024;
-  let state = new BigUint64Array(33);
-  const hits = new Map();
-  function scan(first,last,lo,hi,capacity,split,origin) {
-    const n = last-first, v = addresses.length, length = hi-lo;
-    const size = (33+n+v+capacity)*8+length;
-    const va = textVa+BigInt(lo);
-    const pairs = requireAutoBatch('auto_vtable_refs','hex_auto_vtable_refs',size,(run,buffer,ptr) => {
-      const words = new BigUint64Array(buffer,ptr,33+v);
-      words.set(state);
-      words.set(addresses,33);
-      const spans = new Uint32Array(buffer,ptr+8*(33+v),2*n);
-      if (split) { spans[0]=0; spans[1]=length; }
-      else spans.set(ranges.spans.subarray(first*2,last*2));
-      new Uint8Array(buffer,ptr+size-length,length).set(codeBytes.subarray(lo,hi));
-      const used = run(ptr,size,va,n,v,capacity,length);
-      if (used<0 || used>capacity) return null;
-      state.set(words.subarray(0,33));
-      return new Uint32Array(buffer,ptr+8*(33+v+n),used*2).slice();
-    });
+  const v=addresses.length, limit=256*1024;
+  const bytes=Math.max(32*n,8*(n+36)+12*v+3*limit);
+  const code=new Uint8Array(codeBytes.buffer,codeBytes.byteOffset,codeBytes.length);
+  const hits=[], byFunction=new Map();
+  // REG-VTABLE-RESIDENT. Only native byte requests cross the boundary.
+  // A provider or an owner callback must never run during this lease.
+  const scannedFunctions=!n ? 0 : requireAutoBatch('auto_vtable_ranges','hex_auto_vtable_refs',bytes,(run,buffer,ptr)=>{
+    new Float64Array(buffer,ptr,2*n).set(input.subarray(0,2*n));
+    new Uint8Array(buffer,ptr+16*n,n).set(flags.subarray(0,n));
+    if (run(ptr,bytes,textVa,n,v,0x80000000,code.length)!==0) return null;
+    const page=new Uint32Array(buffer,ptr+8*n,5);
+    new BigUint64Array(buffer,ptr+8*(n+36),v).set(addresses);
+    const base=ptr+8*(n+36)+12*v;
+    const data=new Uint8Array(buffer,base,limit);
+    const pairs=new Uint32Array(buffer,base+limit,limit/2);
+    while (page[4]) {
+      data.set(code.subarray(page[3],page[4]));
+      const used=run(ptr,bytes,textVa,n,v,0x80000001,code.length);
+      if (used<0 || used>limit/4) return null;
+      hits.push(pairs.slice(0,2*used));
+    }
+    return page[0];
+  });
+  for (const pairs of hits) {
+    recordWasmCall('auto_vtable_refs');
     for (let i=0;i<pairs.length;i+=2) {
-      // A split continues the same function, independent of its page VA.
-      const fn = textVa+BigInt(origin+ranges.spans[2*(first+pairs[i])]);
-      if (!hits.has(fn)) hits.set(fn,[]);
-      const group = tableClasses[pairs[i+1]];
-      if (Array.isArray(group)) for (const id of group) hits.get(fn).push(id);
-      else hits.get(fn).push(group);
+      const fn=textVa+BigInt(pairs[i]), group=tableClasses[pairs[i+1]];
+      if (!byFunction.has(fn)) byFunction.set(fn,[]);
+      if (Array.isArray(group)) for (const id of group) byFunction.get(fn).push(id);
+      else byFunction.get(fn).push(group);
     }
   }
-  const batches = ranges.batches;
-  for (let p=0,first=0;p<batches.length;p+=4) {
-    const last=batches[p], lo=batches[p+1], hi=batches[p+2], capacity=batches[p+3];
-    state.fill(0n);
-    for (let offset=lo;offset<hi;offset+=limit)
-      scan(first,last,offset,Math.min(hi,offset+limit),capacity,hi-lo>limit,lo);
-    first=last;
-  }
-  for (const [fn,ids] of hits) owners.add(fn,ids.length,put => {
+  for (const [fn,ids] of byFunction) owners.add(fn,ids.length,put => {
     for (const id of ids) put(id,0,0);
   });
   owners.flush();
-  return {addedByFunction,stats:{scannedFunctions:ranges.spans.length/2,resolvedUnique,resolvedShared,elapsedMs:0}};
+  return {addedByFunction,stats:{scannedFunctions,resolvedUnique,resolvedShared,elapsedMs:0}};
 }
 
 const maxAddress=0xffffffffffffffffn;

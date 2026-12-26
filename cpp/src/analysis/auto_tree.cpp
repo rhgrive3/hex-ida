@@ -1298,30 +1298,49 @@ constexpr U queue_sources[]={4,1,2,3,5,6,7,8,9,10,11,12,13};
 // of copying VAs into hash slots. Reclaim probes in place as hits.
 // [prior, lazy begin, lazy end, limit], VAs, probes, n handles, slots.
 bool address_snapshot(U* p,U words,U n,U m,U mode) {
-  const bool evidence=mode==3;
-  const U head=evidence?10:4;
-  if (words<head || !n || n>(words-head)/3 || m>(words-head-3*n)/2 || mode>3) return false;
-  const U slots=words-head-3*n-2*m;
-  const U prior=p[0], begin=p[1], end=p[2], limit=p[3];
+  if (mode<32 || (mode>34 && mode!=37 && mode!=38 && mode!=40)) return false;
+  const bool compact=mode==40, folders=mode==38;
+  const U head=compact?12:mode==37?10:4;
+  if (words<head || !n || n>(words-head)/3 || m>(words-head-3*n)/2) return false;
+  // REG-TREE-FOLDER-COLUMNS (tests/wasm-auto-tree.test.mjs). Leave
+  // every probe VA intact for locality. A forged folder count must
+  // never push the payload or slot table past the end of the lease.
+  const U tail=words-head-3*n-2*m, padded=m+(m&1);
+  if (folders && (tail<padded || !p[0] || p[0]>(tail-padded)/3 || p[1] || p[2] || p[3]!=none))
+    return false;
+  const U extra=folders?padded+3*p[0]:0, slots=tail-extra;
+  const U prior=folders?0:p[0], begin=p[1], end=p[2], limit=p[3];
+  if (folders) mode=33;
   if (slots<16 || (slots&(slots-1)) || (n<limit?n:limit)>slots-slots/8 ||
       prior>begin || begin>end || end>n || prior>limit) return false;
+  // REG-TREE-QUEUE-PREFIX (tests/wasm-auto-tree.test.mjs). A later
+  // function page can repeat a lazy VA from the first page. Restore
+  // its full key before probing. A zero high word is also a valid page.
+  if (compact) {
+    if (m || p[10]>1 || (p[10] && !prior)) return false;
+    if (p[10]) for (U i=prior;i;--i) {
+      p[head+2*i-1]=p[11];
+      p[head+2*i-2]=p[head+i-1];
+    }
+  }
   // REG-TREE-QUEUE-COLUMNS (tests/wasm-auto-tree.test.mjs). A key
   // first seen in RMW can also have strings and callers. Merge all six
   // sources before compacting, rejecting spans that reach the lazy rows.
   U ends[6]{}, source=0, prefix=0;
-  if (evidence) {
-    if (prior || m) return false;
+  if (mode==37 || compact) {
+    if ((!compact && prior) || m) return false;
     for (U j=0;j<6;++j) {
       const U count=p[3+queue_sources[j]];
       if (count>n-prefix) return false;
       prefix+=count;
       ends[j]=prefix;
     }
-    if (prefix>limit || (begin!=end && prefix>begin)) return false;
+    if ((prior && prefix) || prefix>limit || (begin!=end && prefix>begin)) return false;
   }
   const U* keys=p+head;
   U* probes=p+head+2*n;
-  U* handles=probes+2*m;
+  U* handles=probes+2*m+extra;
+  U* hits=folders?probes+2*m:probes;
   U* table=handles+n;
   for (U i=0;i<slots;++i) table[i]=0;
   U used=0, eager=0, lazy=0;
@@ -1336,14 +1355,17 @@ bool address_snapshot(U* p,U words,U n,U m,U mode) {
     }
     U& index=table[h&(slots-1)];
     if (i<n && !index && used<limit) {
-      if (mode==1 && !handles[i]) return false;
+      if (mode==33 && (!handles[i] || (folders && handles[i]>=p[0]))) return false;
       index=i+1;
       ++used;
-      if (mode>=2 && i>=prefix && i>=prior) {
+      if (mode>=34 && i>=prefix && i>=prior) {
         if (i>=begin && i<end) handles[n-(end-begin)+lazy++]=i;
         else handles[eager++]=i;
       }
     }
+    // REG-TREE-QUEUE-PREFIX. Duplicate prior rows could reserve more
+    // output slots than the limit permits. The persisted set is unique.
+    if (compact && p[10] && i<prior && index!=i+1) return false;
     if (i<prefix) {
       // prefix <= limit guarantees a nonzero first occurrence. All
       // indices fit in 20 bits under the 8 MiB limit. Keep them one
@@ -1355,11 +1377,48 @@ bool address_snapshot(U* p,U words,U n,U m,U mode) {
         for (U j=0;j<prefix;++j) if (handles[j]) handles[eager++]=handles[j]-1;
       }
     }
-    if (i>=n) probes[i-n]=mode==1 && index ? handles[index-1] : index;
-    else if (!mode) handles[i]=index;
+    if (i>=n) hits[i-n]=mode==33 && index ? handles[index-1] : index;
+    else if (mode==32) handles[i]=index;
+  }
+  if (compact) {
+    // The hash table is dead. Reuse its first occupied-count words
+    // for an immutable low-half column. Equal lows at 3 and 2^32+3
+    // must never alias: a mixed prefix stays in the full u64 layout.
+    const U high=keys[1], split=n-(end-begin);
+    // A full, live host prefix can change between calls. Keep it
+    // uncompressed if it no longer has distinct keys.
+    p[2]=used==prior+eager+lazy && (eager || lazy);
+    p[3]=high;
+    for (U i=0;p[2] && i<used;++i) {
+      U id=i;
+      if (i>=prior) {
+        const U row=i-prior;
+        id=handles[row<eager?row:split+(row-eager)]&0xfffff;
+      }
+      if (keys[2*id+1]!=high) { p[2]=0; break; }
+      table[i]=keys[2*id];
+    }
   }
   p[0]=eager;
   p[1]=lazy;
+  return true;
+}
+
+// REG-TREE-OWNER-COLUMNS (tests/wasm-auto-tree.test.mjs). A callee
+// can be reached through a duplicate node, but only its first row owns
+// the label. Probe the sparse metadata once. Reclaim the VA column as
+// the two input columns of incoming_owners without spilling the aliases.
+bool owner_columns(U* p,U words,U n,U m) {
+  if (words<4 || m>words-4 || p[0] || p[1] || p[2] || p[3]!=none ||
+      !address_snapshot(p,words-m,n,m,32)) return false;
+  const U* hits=p+4+2*n;
+  const U* indices=hits+2*m;
+  const U* names=p+words-m;
+  for (U i=0;i<n;++i) {
+    p[i]=indices[i]-1;
+    p[n+i]=0;
+  }
+  for (U i=0;i<m;++i) if (hits[i]) p[n+hits[i]-1]=names[i];
   return true;
 }
 
@@ -1608,22 +1667,97 @@ bool tree_summary(U* p,U words) {
 
 // Encode each folder once. A helper votes for its parent and cannot form
 // a second helpers/helpers level. Store the locality flags on the same row.
+U folder_flags(const Ancestor& node) {
+  return U(node.tier1()) | (U(node.synthetic())<<1) | (U(node.reserved!=0)<<2)
+       | (U(node.kind==1 || node.kind==2)<<3) | (U(node.kind==1)<<4);
+}
+
 bool folders(U* p,U words,U n) {
   if (n>words/8) return false;
   for (U i=0;i<n;++i) {
     U* r=p+8*i;
     r[6]=r[1]==3 ? r[0] : r[5];
     const Ancestor node{r[5],r[1],r[2],r[3],r[4]};
-    r[7]=U(node.tier1()) | (U(node.synthetic())<<1) | (U(node.reserved!=0)<<2)
-       | (U(node.kind==1 || node.kind==2)<<3) | (U(node.kind==1)<<4);
+    r[7]=folder_flags(node);
   }
   return true;
+}
+
+// REG-TREE-FOLDER-COLUMNS. A class called "helpers" still votes for
+// itself. Expand the native vote or identity over its whole membership
+// run before the first-VA join. Mode 3 returns one vote per descriptor
+// for a sparse helper update or a run larger than a scratch page.
+bool folder_columns(U* p,U words,U n,U members,U mode) {
+  if (mode>3 || n>words/3 || members!=words-3*n || (mode==3 && members)) return false;
+  U used=0;
+  for (U i=0;i<n;++i) {
+    const U parent=p[3*i], bits=p[3*i+1], value=p[3*i+2];
+    if (bits>>18) return false;
+    const Ancestor node{i,bits&255,(bits>>8)&255,(bits>>16)&1,bits>>17};
+    const U vote=node.kind==3?parent:mode==3?value:i;
+    if (mode==3) {
+      p[3*i+1]=folder_flags(node);
+      p[3*i+2]=vote;
+      continue;
+    }
+    if (value>members-used) return false;
+    p[2*i]=parent;
+    p[2*i+1]=folder_flags(node);
+    for (U j=0;j<value;++j) p[3*n+used++]=mode==2?vote:i;
+  }
+  return used==members;
 }
 
 // REG-TREE-STREAM. Snapshot all labels before publishing any gap. A
 // locality result at the end of a block must not anchor the next block.
 // Parent indices decrease strictly. Walk both chains from the larger index
 // until they meet, carrying unfinished pairs down to the next folder page.
+bool common_folder(const U* table,U count,U first,U& a,U& b,U left,U right,U& reason) {
+  while (a && b && (a>=first || b>=first)) {
+    U& higher=a>b?a:b;
+    if (higher-first>=count) return false;
+    const U* node=table+2*(higher-first);
+    if (node[0]>=higher) return false;
+    if (a!=b) { higher=node[0]; continue; }
+    if (node[1]&2) { a=b=node[0]; continue; }
+    if (!(node[1]&4) && (node[1]&8))
+      reason=a==right && b==left && (node[1]&16)?1:2;
+    break;
+  }
+  return true;
+}
+
+// REG-TREE-FOLDER-COLUMNS. After the join, the probe VAs, labels
+// and compact parent table are adjacent. Mark the original anchors
+// once. Only gaps receive reason bits, never another anchor.
+bool folder_locality(U* p,U words,U n,U count,bool mark) {
+  if (3ull*n+(n&1)+2ull*count!=words) return false;
+  const auto* va=reinterpret_cast<const V*>(p);
+  U* labels=p+2*n;
+  const U* table=labels+n+(n&1);
+  constexpr U anchor=1u<<31;
+  U prev=none;
+  for (U i=0;i<n;++i) {
+    const U id=mark?labels[i]:labels[i]&~anchor;
+    if (id>=count) return false;
+    const bool tier1=table[2*id+1]&1;
+    if (mark) {
+      if (tier1) labels[i]|=anchor;
+      continue;
+    }
+    if (tier1!=bool(labels[i]&anchor)) return false;
+    labels[i]=id;
+    if (!tier1) continue;
+    if (prev!=none && i-prev>1 && i-prev<=65 && va[i]-va[prev]<=262144) {
+      U a=labels[prev],b=id,reason=0;
+      if (!common_folder(table,count,0,a,b,a,b,reason)) return false;
+      if (reason) for (U j=prev+1;j<i;++j) if (!labels[j]) labels[j]=a|(reason<<30);
+    }
+    prev=i;
+  }
+  return true;
+}
+
 bool join_locality(U* p,U words,U n,U count,U first) {
   if (n>words/8 || count>(words-8*n)/2 || first>none-count) return false;
   struct Row { V va; U node,flags,left,right,target,reason; };
@@ -1634,24 +1768,13 @@ bool join_locality(U* p,U words,U n,U count,U first) {
     auto& row=rows[i];
     if (!(row.flags&1)) continue;
     if (prev!=none && i-prev>1 && i-prev<=65 && row.va-rows[prev].va<=262144) {
-      auto& a=row.left;
-      auto& b=row.right;
-      while (a && b && (a>=first || b>=first)) {
-        U& higher=a>b?a:b;
-        if (higher-first>=count) return false;
-        const U* node=table+2*(higher-first);
-        if (node[0]>=higher) return false;
-        if (a!=b) { higher=node[0]; continue; }
-        const bool exact=a==row.node && b==rows[prev].node;
-        if (node[1]&2) { a=b=node[0]; continue; }
-        if (!(node[1]&4) && (node[1]&8)) {
-          for (U j=prev+1;j<i;++j) if (!rows[j].node) {
-            rows[j].target=a;
-            rows[j].reason=exact && (node[1]&16)?1:2;
-          }
-        }
-        a=b=0;
+      U reason=0;
+      if (!common_folder(table,count,first,row.left,row.right,rows[prev].node,row.node,reason)) return false;
+      if (reason) for (U j=prev+1;j<i;++j) if (!rows[j].node) {
+        rows[j].target=row.left;
+        rows[j].reason=reason;
       }
+      if (row.left==row.right && row.left>=first) row.left=row.right=0;
     }
     prev=i;
   }
@@ -1731,7 +1854,7 @@ bool rmw_snapshot(U* p,U words,U n,U slots,U prior) {
   const auto* clamp=reinterpret_cast<const uint8_t*>(counts+prior*n);
   p[0]=p[1]=p[2]=0;
   p[3]=n;
-  if (!address_snapshot(p,end,n,0,0)) return false;
+  if (!address_snapshot(p,end,n,0,32)) return false;
   U* rows=p+4;
   U* handles=rows+2*n;
   U used=0;
@@ -1945,7 +2068,7 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
   const auto addr=reinterpret_cast<uintptr_t>(ptr);
   // REG-CSR-INCOMING: only the graph and snapshot column layouts may
   // use the full 8 MiB lease. Variable-width commands retain 4 MiB.
-  const bool snapshot=op==25 && ((flags>=32 && flags<=34) || flags==37);
+  const bool snapshot=op==25 && ((flags>=32 && flags<=34) || (flags>=37 && flags<=40));
   const U cap=(op==47 || op==48 || snapshot) ? 8388608u : 4194304u;
   if (!ptr || (addr&7) || !bytes || (bytes&3) || bytes>cap) return -1;
 #if defined(HEX_UNIFIED_WASM)
@@ -1986,14 +2109,15 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 23: ok=flags ? owner_subjects(ptr,words,n,m,flags) : match_masks(ptr,words,n,m); break;
     case 24: ok=folder_queue(ptr,words,n); break;
     case 25: ok=(flags==35 || flags==36) ? symbol_cursor(ptr,words,n,m,flags==36)
-                         : snapshot ? address_snapshot(ptr,words,n,m,flags==37?3:flags-32)
+                         : flags==39 ? owner_columns(ptr,words,n,m)
+                         : snapshot ? address_snapshot(ptr,words,n,m,flags)
                          : address_stream(ptr,words,n,m,flags); break;
     case 26: ok=queue_plan(ptr,words); break;
     case 27: ok=pools(ptr,words,n,m); break;
     case 28: ok=routes(ptr,words,n,m); break;
-    case 29: ok=folders(ptr,words,n); break;
-    case 30: ok=anchors(ptr,words,n); break;
-    case 31: ok=join_locality(ptr,words,n,m,flags); break;
+    case 29: ok=flags?folder_columns(ptr,words,n,m,flags):folders(ptr,words,n); break;
+    case 30: ok=flags==none?folder_locality(ptr,words,n,m,true):anchors(ptr,words,n); break;
+    case 31: ok=flags==none?folder_locality(ptr,words,n,m,false):join_locality(ptr,words,n,m,flags); break;
     case 32: ok=intervals(ptr,words,n,flags,m); break;
     case 33: ok=semantic_masks(ptr,words,n,m,flags); break;
     case 34: ok=owner_groups(ptr,words,n,m); break;

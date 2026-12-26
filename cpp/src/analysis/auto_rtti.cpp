@@ -40,10 +40,21 @@ struct SlotColumns {
 extern "C" uint32_t hex_scan_arm64_vtable_refs_state(
     const uint8_t*,U,U,U,const U*,U,const A*,U,U*,U,A*);
 
+namespace {
+// REG-VTABLE-RESIDENT (wasm-rtti-xref-pipeline.test.mjs). Keep the sorted
+// ranges, address dictionary and ADRP registers in one lease. The host only
+// has to read the next byte window and the populated prefix of hits.
+constexpr U windowBytes=256*1024;
+struct ScanCursor { U count,first,last,lo,hi,sorted; A state[33]; };
+static_assert(sizeof(ScanCursor)==36*8);
+int32_t scanWindow(uint8_t* block,U bytes,A va,U n,U v,U mode,U len);
+}
+
 // Chunked ARM64 scan. Carry the live ADRP page registers over a split
 // inside one function only. Calls for whole functions start with zero state.
 extern "C" HEX_WASM_EXPORT("hex_auto_vtable_refs")
 int32_t hex_auto_vtable_refs(uint8_t* block,U bytes,A va,U n,U v,U capacity,U len) {
+  if(capacity&0x80000000u) return scanWindow(block,bytes,va,n,v,capacity&0x7fffffffu,len);
   if(!valid(block,bytes) || n>1000000 || v>1000000 || capacity>1000000 ||
      !n || !v || !capacity || !len || len>bytes || bytes!=8*(33+n+v+capacity)+len) return -1;
   A* state=reinterpret_cast<A*>(block);
@@ -64,7 +75,8 @@ int32_t hex_auto_vtable_ranges(uint8_t* block,U bytes,U n,double va,U length,U t
   // function at +24 still bounds its predecessor. Preserve the first
   // duplicate's size before sorting. The final work column protects
   // flags from the backward expansion of contiguous address pairs.
-  if(tables==4) {
+  const bool resident=tables==5;
+  if(tables==4 || resident) {
     const auto* pairs=reinterpret_cast<const double*>(block);
     auto* flags=block+28*n;
     __builtin_memcpy(flags,block+16*n,n);
@@ -142,6 +154,7 @@ int32_t hex_auto_vtable_ranges(uint8_t* block,U bytes,U n,double va,U length,U t
     const U pair[]={rows[i].known,rows[i].id};
     __builtin_memcpy(spans+2*i,pair,sizeof(pair));
   }
+  if(resident) return 0x40000000|used;
   auto* batches=spans+2*used;
   U groups=0;
   for(U i=0;i<used;) {
@@ -167,6 +180,113 @@ int32_t hex_auto_vtable_ranges(uint8_t* block,U bytes,U n,double va,U length,U t
   if(n) tmp[0]=groups;
   // Distinguish a plan from an older engine's plain id list.
   return 0x40000000|used;
+}
+
+namespace {
+// Keep the public registry's ordinal even when vtable addresses arrive
+// in class order. REG-VTABLE-RESIDENT covers reversed addresses.
+void orderVtables(A* keys,U* ids,U n) {
+  bool ordered=true;
+  for(U i=0;i<n;++i) {
+    ids[i]=i;
+    if(i && keys[i-1]>keys[i]) ordered=false;
+  }
+  if(ordered) return;
+  auto swap=[&](U a,U b) {
+    const A key=keys[a]; keys[a]=keys[b]; keys[b]=key;
+    const U id=ids[a]; ids[a]=ids[b]; ids[b]=id;
+  };
+  auto sift=[&](U i,U end) {
+    for(U child=2*i+1;child<end;child=2*i+1) {
+      if(child+1<end && keys[child]<keys[child+1]) ++child;
+      if(keys[i]>=keys[child]) break;
+      swap(i,child);
+      i=child;
+    }
+  };
+  for(U i=n/2;i;--i) sift(i-1,n);
+  for(U i=n;i>1;--i) { swap(0,i-1); sift(0,i-1); }
+}
+
+int32_t scanWindow(uint8_t* block,U bytes,A va,U n,U v,U mode,U len) {
+  if (!n || n>262144 || !v || v>262144 || !len || mode>1 ||
+      !valid(block,bytes)) return -1;
+  const U size=8*(n+36)+12*v+3*windowBytes;
+  if(bytes!=(size>32*n ? size : 32*n)) return -1;
+  auto* spans=reinterpret_cast<U*>(block);
+  auto& page=*reinterpret_cast<ScanCursor*>(block+8*n);
+  auto* tables=reinterpret_cast<A*>(&page+1);
+  auto* ids=reinterpret_cast<U*>(tables+v);
+  auto* code=reinterpret_cast<uint8_t*>(ids+v);
+  auto* hits=reinterpret_cast<U*>(code+windowBytes);
+  U used=0;
+  if (!mode) {
+    const auto status=hex_auto_vtable_ranges(block,32*n,n,double(va),len,5);
+    if (status<0x40000000) return -1;
+    page={};
+    page.count=status-0x40000000;
+  } else {
+    const U first=page.first, last=page.last, lo=page.lo, hi=page.hi;
+    if (page.count>n || first>=last || last>page.count ||
+        lo>=hi || hi>len || hi-lo>windowBytes) return -1;
+    U part[]={0,hi-lo};
+    auto* ranges=spans+2*first;
+    const U origin=ranges[0], end=ranges[1];
+    if (end<=origin || end>len) return -1;
+    const bool split=end-origin>windowBytes;
+    if (split) {
+      if (last!=first+1 || lo<origin || hi>end || (lo-origin)%windowBytes ||
+          (hi<end && hi-lo!=windowBytes)) return -1;
+      ranges=part;
+    } else {
+      U remaining=windowBytes;
+      for (U i=first;i<last;++i) {
+        auto& a=spans[2*i]; auto& b=spans[2*i+1];
+        if (a<lo || b>hi || b<=a || b-a>remaining) return -1;
+        remaining-=b-a;
+        a-=lo; b-=lo;
+      }
+    }
+    if (!page.sorted) {
+      orderVtables(tables,ids,v);
+      page.sorted=1;
+    }
+    const A pc=va+lo;
+    used=hex_scan_arm64_vtable_refs_state(code,hi-lo,pc,pc>>32,ranges,last-first,
+                                          tables,v,hits,windowBytes/4,page.state);
+    if (used>windowBytes/4) return -1;
+    for (U j=0;j<used;++j) {
+      auto& i=hits[2*j];
+      auto& key=hits[2*j+1];
+      if (i>=last-first || key>=v || ids[key]>=v) return -1;
+      key=ids[key];
+      i=split ? origin : lo+ranges[2*i];
+    }
+    if (split && hi<end) {
+      page.lo=hi;
+      page.hi=end-hi>windowBytes ? hi+windowBytes : end;
+      return used;
+    }
+    page.first=last;
+    page.state[32]=0;
+  }
+  if (page.first==page.count) { page.lo=page.hi=0; return used; }
+  const U lo=spans[2*page.first], end=spans[2*page.first+1];
+  if (lo>=end || end>len) return -1;
+  page.lo=lo;
+  page.hi=end-lo>windowBytes ? lo+windowBytes : end;
+  page.last=page.first+1;
+  U total=end-lo;
+  while (total<windowBytes && page.last<page.count) {
+    const U a=spans[2*page.last],b=spans[2*page.last+1];
+    if (a<lo || b<=a || b>len) return -1;
+    if (b-lo>windowBytes || b-a>windowBytes-total) break;
+    if (b>page.hi) page.hi=b;
+    total+=b-a;
+    ++page.last;
+  }
+  return used;
+}
 }
 
 // A constructor belongs to a class derived from every other class it

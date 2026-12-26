@@ -721,12 +721,54 @@ int32_t select_owners(U* words,U bytes,U nc,U column,U categories) {
   return static_cast<int32_t>(kept);
 }
 
-int32_t field_accessors(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U mask,uint8_t* columns=nullptr) {
+// REG-FIELD-LINKS (wasm-auto-structure.test.mjs). Inputs end at the
+// packet boundary. Expand each record only after consuming its complete
+// payload. A fabricated mask count must not overwrite unread members.
+bool expand_members(U* words,U nc,U ni,U masks) {
+  if(!nc || nc>1024 || masks>2*ni) return false;
+  auto* const end=words+10*nc+7*ni;
+  const U* input=end-(2*nc+ni+3*masks);
+  for(U ci=0;ci<nc;++ci) {
+    const U count=*input++,f=*input++;
+    if(f>>24) return false;
+    const ClassFacts cls{count,0,f&255,(f>>8)&15,(f>>12)&2047,f>>23,0,0,0,0};
+    __builtin_memcpy(words,&cls,sizeof(cls));
+    words+=10;
+  }
+  for(U i=0;i<ni;++i) {
+    if(input==end) return false;
+    const U f=*input++;
+    const U name=(f>>14)&1,prop=(f>>15)&1;
+    if(f>>16 || name+prop>masks) return false;
+    masks-=name+prop;
+    MemberLink row{};
+    row.source=f&0x3fff;
+    if(name) { row.type=input[0]; row.name=input[1]; row.prop=input[2]; input+=3; }
+    if(prop) { row.get=input[0]; row.set=input[1]; row.reserved=input[2]; input+=3; }
+    if(input<words+7) return false;
+    __builtin_memcpy(words,&row,sizeof(row));
+    words+=7;
+  }
+  return !masks && input==end;
+}
+
+int32_t field_accessors(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U mask,uint8_t* columns=nullptr,bool packed=false) {
   const U fixed=8*nc+16*ni+nm*sizeof(MethodFacts)+4*(nt+1);
   if(fixed>bytes || !nc || !ni) return -1;
   auto* counts=reinterpret_cast<U*>(block);
   auto* rows=counts+2*nc;
-  const auto* methods=reinterpret_cast<const MethodFacts*>(rows+4*ni);
+  auto* methods=reinterpret_cast<MethodFacts*>(rows+4*ni);
+  // REG-ACCESSOR-LINKS (wasm-auto-structure.test.mjs). A selector
+  // without an address still contributes a hit but cannot be an accessor.
+  // The compact pairs end at the same boundary as the original triples.
+  if(packed) {
+    const auto* pairs=rows+4*ni+nm;
+    for(U i=0;i<nm;++i) {
+      const U id=pairs[2*i];
+      const MethodFacts row{id>>1,id&1,pairs[2*i+1]};
+      __builtin_memcpy(methods+i,&row,sizeof(row));
+    }
+  }
   const auto* offsets=reinterpret_cast<const U*>(methods+nm);
   if(offsets[0] || offsets[1] || offsets[nt]!=(bytes-fixed)/2) return -1;
   for(U i=0;i<nt;++i) if(offsets[i]>offsets[i+1]) return -1;
@@ -787,6 +829,20 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
     return select_owners(reinterpret_cast<U*>(block),bytes,nc,want,categories);
   if(goal==0xa0000003 && nt && !want && !categories && bytes>=32*nc)
     return field_accessors(block+32*nc,bytes-32*nc,nc,ni,nm,nt,0,block);
+  if(goal==0xa0000004 && nt && want<=31 && !categories) {
+    const U prefix=want ? 0 : 32*nc;
+    if(bytes<prefix) return -1;
+    return field_accessors(block+prefix,bytes-prefix,nc,ni,nm,nt,want ? 1u<<(want-1) : 0,
+                           want ? nullptr : block,true);
+  }
+  const bool packed=(goal&0xe0000000u)==0xc0000000u;
+  if(packed) {
+    if(nt || (goal&0xc00000)!=0xc00000 || !(goal&0x1f000000) ||
+       bytes!=nc*sizeof(ClassFacts)+ni*sizeof(MemberLink) ||
+       !expand_members(reinterpret_cast<U*>(block),nc,ni,nm)) return -1;
+    goal&=~0x40000000u;
+    nm=0;
+  }
   const bool sparse=goal&0x80000000u;
   if(sparse) {
     goal&=0x7fffffffu;
@@ -905,6 +961,18 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
     method+=cls.methods;
   }
   if(base!=ni || method!=nm) return -1;
+  if(packed) {
+    // 1024 classes need 10 bits. Both the group length and the member
+    // slot can reach 140000, so neither may be narrowed to u16.
+    auto* out=reinterpret_cast<U*>(block);
+    for(U i=0;i<accepted;++i) {
+      const MemberLink r=links[i];
+      out[3*i]=r.source|(r.set<<10);
+      out[3*i+1]=r.type|(r.name<<18)|(r.prop<<27)|(r.get<<29);
+      out[3*i+2]=r.reserved;
+    }
+    return static_cast<int32_t>((accepted<<8)|224|column);
+  }
   // The marker distinguishes an empty result from an older scalar engine.
   return static_cast<int32_t>(compact ? (accepted<<8)|(pooled?192:128)|column : column);
 }

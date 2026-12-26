@@ -676,3 +676,154 @@ test('REG-ADDRESS-DISTINCT: a large repeated target column stays in one lease wi
     if (to[a]>to[b] || (to[a]===to[b] && a>=b)) assert.fail('unstable row '+i);
   }
 });
+
+test('REG-MSG-COLUMN: sparse dispatch names retain source order, exact Unicode and one read per target',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  const names=['x'.repeat(1048576),'objc_msgSend$coin','objc_msgSendSuper2$coin',
+    '_objc_msgSendSuper2_noarg_stret','objc_msgSend$\udfff','objc_msgSend$bad\u2029',
+    'obXXXXXXSend','_objc_msgSendSuper3','objc_msgSend$','objc_msgSend','_objc_msgSendSuper$🐞'];
+  const starts=names.map((_,i)=>origin+BigInt(i));
+  const to=BigUint64Array.from([...starts,...starts].reverse());
+  const reads=[], provider={nameAt(a){reads.push(a);return names[Number(a-origin)];}};
+  const source=new ProgramIndex({callTo:to,callFrom:to},provider);
+  const read=()=>autoIndices(source,provider).program._objcMsgSendIndex();
+  const before=getWasmCallCount('auto_structure.49');
+  const actual=read();
+  assert.deepEqual(reads,starts);
+  assert.deepEqual(actual,source._objcMsgSendIndex());
+  assert.deepEqual(actual.stubsBySelector.get('coin'),starts.slice(1,3));
+  assert.equal(getWasmCallCount('auto_structure.49')-before,2);
+  names[0]+='!';
+  assert.throws(read,{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-BAND-REUSE: reuse native symbol extents for exact starts only, including misses',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  const funcs=BigUint64Array.from({length:256},(_,i)=>origin+16n*BigInt(i));
+  const sym=new SymbolIndex({funcs,regions:[{vmAddr:origin,size:2048n,exec:true},
+    {vmAddr:funcs[3],size:32n,exec:true}]});
+  const {symbols}=autoIndices(null,sym);
+  assert.equal(symbols.functionAt(origin).start,origin);
+  const before=getWasmCallCount('auto_structure.30');
+  for(const va of funcs) assert.equal(symbols._functionRegion(va),sym._functionRegion(va));
+  assert.equal(getWasmCallCount('auto_structure.30'),before);
+  assert.equal(symbols._functionRegion(origin+1n),sym._functionRegion(origin+1n));
+  sym.setFunctionRegions([{vmAddr:funcs[10],size:20n,exec:true}]);
+  assert.equal(symbols._functionRegion(origin),null);
+  assert.equal(symbols._functionRegion(funcs[10]),sym._functionRegion(funcs[10]));
+});
+
+test('REG-MSG-COLUMN: reject corrupt sparse ordinals and truncated UTF-16 before projecting selectors',()=>{
+  const ex=getHexEngineExports(), ptr=ex.hex_engine_scratch_alloc(64);
+  try {
+    const data=new Uint32Array(ex.memory.buffer,ptr,16);
+    data.set([0,98|83<<16,111|103<<16,98|83<<16,97|83<<16]);
+    assert.equal(ex.hex_auto_structure(ptr,20,49,4,0,0),0);
+    assert.deepEqual([...data.subarray(0,4)],[3,0,1,2]);
+    for (const [bytes,n,m,mode,rows] of [[20,0xffffffff,0,0,[]],[20,4,0,2,[]],
+        [28,2,4,1,[2,0,0,2,2]],[28,2,4,1,[2,1,0,2,2]],[28,2,4,1,[2,1,2,2,2]],
+        [28,2,4,1,[2,0,1,2,1]],[28,2,4,1,[2,0,1,2,3]],[24,2,4,1,[2,0,1,2,2]]]) {
+      data.set(rows);
+      assert.equal(ex.hex_auto_structure(ptr,bytes,49,n,m,mode),-1);
+    }
+  } finally {ex.hex_engine_scratch_reset();}
+});
+
+test('REG-FIELD-LINKS: sparse native projection preserves large group lengths, member slots and mask precedence',()=>{
+  const ex=getHexEngineExports(), n=140000, bytes=4*(10+7*n);
+  const ptr=ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const data=new Uint32Array(ex.memory.buffer,ptr,bytes/4);
+    // All but the last row are canonical. Name and property both match
+    // on the last row. The weak name takes precedence over exact property.
+    const start=data.length-(n+8);
+    data.set([n,0],start);
+    data.fill(4,start+2,data.length-7);
+    data.set([0xc000,1,0,0,1,1,1],data.length-7);
+    const run=(masks=2,count=n)=>ex.hex_auto_rank_fields(ptr,bytes,1,count,masks,0,0xc1c00000,1,0);
+    assert.equal(run(),(n<<8)|225);
+    assert.equal(data[0]>>>10,n);
+    assert.equal(data[2],1);
+    const last=data[(n-1)*3+1];
+    assert.equal(last&0x3ffff,n-1);
+    assert.equal(last>>>29,1);
+    assert.equal((last>>>18)&48,48);
+    assert.equal(run(2,n+1),-1);
+    assert.equal(run(2*n+1),-1);
+    data.fill(0);
+    data.set([n,0],start);
+    assert.equal(run(),-1,'unconsumed mask triples');
+    data.set([n,0,0x4000],data.length-n-2);
+    assert.equal(run(0),-1,'absent mask');
+    assert.equal(ex.hex_auto_rank_fields(ptr,bytes-4,1,n,2,0,0xc1c00000,1,0),-1);
+  } finally {ex.hex_engine_scratch_reset();}
+});
+
+test('REG-EXTENT-COLUMNS: typed starts share lookahead, partial declared ends and rightmost duplicates',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  const funcs=BigUint64Array.from({length:8196},(_,i)=>origin+BigInt(i)*8n);
+  funcs[8192]=funcs[8191];
+  const funcEnds=new BigUint64Array(8193);
+  funcEnds[8190]=funcs[8193]+1n;
+  funcEnds[8192]=funcs[8193]-1n;
+  const sym=new SymbolIndex({funcs,funcEnds});
+  const {symbols}=autoIndices(null,sym);
+  const before=getWasmCallCount('auto_structure.50');
+  for (const i of [0,8190,8191,8192,8193,8194,8195]) {
+    for (const d of [0n,1n,7n]) {
+      const va=funcs[i]+d;
+      assert.deepEqual(symbols.functionAt(va),sym.functionAt(va));
+      assert.equal(symbols.functionStartAt(va),sym.functionStartAt(va));
+    }
+  }
+  assert.equal(getWasmCallCount('auto_structure.50')-before,2);
+  const probes=getWasmCallCount('auto_structure.29');
+  assert.equal(symbols.nextFunctionStart(funcs[8191]),funcs[8193]);
+  assert.equal(getWasmCallCount('auto_structure.29'),probes);
+  const ex=getHexEngineExports(), p=ex.hex_engine_scratch_alloc(64);
+  try {
+    for (const [size,n,m,flags] of [[56,0,0,1],[56,1,0,4],[52,1,0,0],[56,1,0xffffffff,0],[56,0xffffffff,0,0]])
+      assert.equal(ex.hex_auto_structure(p,size,50,n,m,flags),-1);
+  } finally {ex.hex_engine_scratch_reset();}
+});
+
+test('REG-ACCESSOR-LINKS: packed selector IDs keep evidence distinct from address presence',()=>{
+  const ex=getHexEngineExports(), bytes=32+4*(2+4+6+3)+2;
+  const p=ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const input=new Uint32Array(ex.memory.buffer,p+32,15);
+    function run(second) {
+      input.set([1,2,1,0,1,1,0,0,2,1,second,2,0,0,1]);
+      new Uint16Array(ex.memory.buffer,p+bytes-2,1)[0]=120;
+      return ex.hex_auto_rank_fields(p,bytes,1,1,2,2,0xa0000004,0,0);
+    }
+    assert.equal(run(3),1);
+    assert.deepEqual([...new Uint8Array(ex.memory.buffer,p,2)],[1,1]);
+    assert.deepEqual([...input.subarray(2,5)],[0,2,2]);
+    assert.equal(run(5),-1,'selector ID past dictionary');
+  } finally {ex.hex_engine_scratch_reset();}
+});
+
+test('REG-EXTENT-READS: dynamic end columns are observed once per row before binding the cache',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const funcs=BigUint64Array.of(origin,origin+8n,origin+16n);
+  const sym=new SymbolIndex({funcs});
+  let reads=0;
+  Object.defineProperty(sym,'funcEnds',{get(){
+    const values=new BigUint64Array(3);
+    if (reads<3) values[reads]=funcs[reads]+4n;
+    ++reads;
+    return values;
+  }});
+  const {symbols}=autoIndices(null,sym);
+  const {ends}=symbols[Symbol.for('hex.autoIndex')].extents(symbols);
+  assert.deepEqual([...ends],[origin+4n,origin+12n,origin+20n]);
+  assert.equal(reads,4);
+});

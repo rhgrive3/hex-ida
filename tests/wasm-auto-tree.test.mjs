@@ -1374,3 +1374,114 @@ test('REG-TREE-ROLE-MASKS: virtual folder roles consume native masks without a s
   assert.equal(tree.functionToFolderId.get(base + 4n), 'Roles/Game');
   assert.equal(getWasmCallCount('auto_tree.23'), before);
 });
+
+test('REG-TREE-FOLDER-COLUMNS: keep aliases, anchors and helper votes in one native packet', () => {
+  const ex = getHexEngineExports(), n = 4, m = 5, folders = 4;
+  const targets = 4 + 2 * n, results = targets + 2 * m, table = results + m + (m & 1);
+  const labels = table + 3 * folders, words = labels + n + 16;
+  const ptr = ex.hex_engine_scratch_alloc(4 * words);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, words);
+    const addresses = new BigUint64Array(ex.memory.buffer, ptr + 16, n + m);
+    const join = () => ex.hex_auto_tree(ptr, 4 * words, 25, n, m, 38);
+    const project = mode => ex.hex_auto_tree(ptr + 4 * table, 4 * (3 * folders + n), 29, folders, n, mode);
+    const locality = op => ex.hex_auto_tree(ptr + 4 * targets, 4 * (table - targets + 2 * folders), op, m, folders, 0xffffffff);
+    const descriptors = [0, 6, 0, 0, 0x102, 0, 1, 0x101, 2, 1, 0x503, 2];
+    data.set([folders, 0, 0, 0xffffffff]);
+    addresses.set([0n, 6n, 0n, 4n, 0n, 2n, 4n, 6n, 8n]);
+    data.set(descriptors, table);
+    data[table + 11] = 3;
+    assert.equal(project(1), -1);
+    data.set(descriptors, table);
+    assert.equal(project(2), 0);
+    assert.deepEqual([...data.slice(labels, labels + n)], [2, 2, 1, 1]);
+    data.set(descriptors, table);
+    assert.equal(project(1), 0);
+    assert.deepEqual([...data.slice(labels, labels + n)], [2, 2, 3, 3]);
+    data[0] = 0xffffffff;
+    assert.equal(join(), -1);
+    data[0] = folders;
+    assert.equal(join(), 0);
+    assert.deepEqual([...addresses.slice(n)], [0n, 2n, 4n, 6n, 8n]);
+    assert.deepEqual([...data.slice(results, results + m)], [2, 0, 3, 2, 0]);
+    data[results] = folders;
+    assert.equal(locality(30), -1);
+    data[results] = 2;
+    assert.equal(locality(30), 0);
+    assert.equal(locality(31), 0);
+    assert.deepEqual([...data.slice(results, results + m)], [2, (1 << 30) | 2, 3, 2, 0]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-FOLDER-COLUMNS: one native gap spans a former anchor page seam', () => {
+  const functions = Array.from({ length: 65550 }, (_, i) => base + BigInt(i * 4));
+  const owners = new Map([[functions[65385], { primaryOwner: 'Game::Store' }],
+    [functions[65450], { primaryOwner: 'Game::Store' }], [functions[65516], { primaryOwner: 'Game::Other' }]]);
+  const before = getWasmCallCount('auto_tree.31');
+  const tree = checkTree({ functions, cxxRtti: { byFunction: owners } });
+  assert.equal(tree.functionToFolderId.get(functions[65410]), 'Game/Store');
+  assert.equal(tree.functionToFolderId.get(functions[65451]), 'Unclassified');
+  assert.equal(getWasmCallCount('auto_tree.31') - before, 1);
+});
+
+test('REG-TREE-OWNER-COLUMNS: retain first aliases and sparse metadata before folding CSR edges', () => {
+  const ex = getHexEngineExports(), n = 5, m = 3, words = 4 + 3 * (n + m) + 16;
+  const ptr = ex.hex_engine_scratch_alloc(4 * words);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, words);
+    const keys = new BigUint64Array(ex.memory.buffer, ptr + 16, n + m);
+    const last = 0xffffffffffffffffn;
+    data.set([0, 0, 0, 0xffffffff]);
+    keys.set([last, 0n, 1n, 0n, last, 0n, last, 9n]);
+    data.set([17, 42, 33], words - m);
+    assert.equal(ex.hex_auto_tree(ptr, 4 * (words - 1), 25, n, m, 39), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 4 * words, 25, n, 0xffffffff, 39), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 4 * words, 25, n, m, 39), 0);
+    assert.deepEqual([...data.slice(0, 2 * n)], [0, 1, 2, 1, 0, 42, 17, 0, 0, 0]);
+    data.set([4, 3, 1, 2], 3 * n + 2);
+    assert.equal(ex.hex_auto_tree(ptr, 12 * (n + 2), 48, n, 2, 0), 0);
+    assert.deepEqual([...data.slice(2 * n, data[0])], [17, 42, 33, 17]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-QUEUE-PREFIX: resume eager and lazy membership from a compact prefix and retain mixed high words', () => {
+  const ex = getHexEngineExports(), n = 6, words = 12 + 3 * n + 16, offset = words - 16;
+  const ptr = ex.hex_engine_scratch_alloc(4 * words);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, words);
+    const keys = new BigUint64Array(ex.memory.buffer, ptr + 48, n);
+    const run = () => ex.hex_auto_tree(ptr, 4 * words, 25, n, 0, 40);
+    data.set([0, 2, 4, 6, 1, 1, 0, 0, 0, 0, 0, 0]);
+    keys.set([base, base, base + 3n, base, base + 2n, base + 3n]);
+    assert.equal(run(), 0);
+    assert.deepEqual([...data.slice(0, 4)], [2, 1, 1, 0xf1000000]);
+    assert.deepEqual([...data.slice(offset, offset + 3)], [0, 2, 3]);
+    assert.deepEqual([...data.slice(offset - n, offset - n + 2)], [3 << 20, 4]);
+    data.set([3, 3, 3, 5, 0, 0, 0, 0, 0, 0, 1, 0xf1000000]);
+    data.copyWithin(12, offset, offset + 3);
+    keys.set([base + 3n, 3n, base + 2n], 3);
+    data[0] = 0xffffffff;
+    assert.equal(run(), -1);
+    data[0] = 3;
+    assert.equal(run(), 0);
+    assert.deepEqual([...data.slice(0, 3)], [1, 0, 0]);
+    assert.equal(data[offset - n], 4);
+    data.set([3, 3, 3, 5, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 2]);
+    assert.equal(run(), -1, 'an encoded prior column has distinct addresses');
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-QUEUE-PREFIX: multi-page function callbacks retain ordering and stop at the native budget', () => {
+  const rows = Array(65535).fill(base);
+  rows.push(base + 2n, 0n, 0xffffffffffffffffn);
+  const lazy = [base + 2n, base + 3n], calls = [];
+  const funcs = { functionList() { calls.push('list'); return rows; } };
+  const nodes = new Map([['Unclassified', { id: 'Unclassified', source: 'unclassified', functionAddrs: lazy }]]);
+  const names = buildSemanticNames({ ...wasm, functions: funcs, virtualTree: { nodes }, maxFunctions: 4,
+    stringsByFunc: new Map([[base, ['coin']]]), apisByFunc: new Map([[base, ['verify']]]) });
+  assert.deepEqual(calls, ['list']);
+  assert.deepEqual(names.byFunction._unclassifiedAddrs, lazy);
+  assert.equal(names.byFunction.has(0n), true);
+  assert.equal(names.byFunction.has(0xffffffffffffffffn), false);
+  assert.deepEqual(names.byFunction.get(base).evidence.apiCalls, ['verify']);
+});

@@ -303,7 +303,7 @@ function link(opts, scan) {
     scan(code,text,summary[0],intervals,(i,table)=>{
       const pc=text+4n*BigInt(i);
       queue(pc,{type:3,table,pc});
-    });
+    },()=>WIDTH-sites.length);
   }
   if (sites.length) flush();
   const byFunction={};

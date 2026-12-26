@@ -154,7 +154,112 @@ chunk and explicit JS interfaces.
   starting at bit 8. The operation masks literals, computes whitespace
   and emits the operation 14 plan without intermediate text copies to JS.
 
+### Automatic recognition and fingerprint batches
+
+- `hex_auto_recognition` accepts count bit 31 for ordered evidence.
+  In this mode input flags bit 6 denotes a runtime import. The u32 name
+  length becomes the evidence mask after the name is consumed. Bits 0–7
+  denote ObjC type, Swift type, state writes, application entry path,
+  unknown vendor, runtime import, generated name and runtime name in
+  public order. The last two masks each suppress all other reasons.
+  The 8192-row, 1 MiB limit and unflagged mode are unchanged.
+- `hex_auto_recognize_symbols` accepts count tag 0xE0000000 on 1–8192
+  rows in the existing 2 MiB packet. Each 24-byte input contains u64
+  address and exclusive end, u32 lengths and u32 owner count. Length
+  bits 0–18 count name units, 19–30 count class units and bit 31
+  carries an end of 2^64 with zero low bits. A 28-entry palette of
+  24-byte decisions follows the rows, then one UTF-16 name and class
+  per row. Only a unique owner contributes to the v4 digest.
+- Output contains the f64 extent, u32 Swift prefix length, u32 palette
+  index with bit 5 marking a present digest, and the u64 FNV-1a digest
+  of the canonical UTF-8 JSON. Each referenced palette entry contains
+  the u32 classification and evidence mask, f64 confidence and f64 score.
+  Index bits 0 and 1 indicate unique ownership and Swift metadata.
+  The original limit of 524276 name units and the 4 MiB escaped scalar
+  budget still apply.
+- Tag 0xF0000000 reserves zero class units and returns zero digest words.
+  Bit 5 then requests a metadata row in the existing native
+  `hex_auto_symbol_fingerprints` batch. This keeps custom JSON serialization
+  outside scratch leases and preserves original page boundaries when
+  class data cannot fit. All other packet modes are unchanged.
+
 ### Automatic analysis batches
+
+- `hex_auto_merge_calls` flag 16 retains the unread tail of a stream
+  (flag 4). Window width, up to 65536, is derived from the full allocation.
+  Both call columns and the optional kind column use that width even for
+  the final short page. On return the unconsumed calls occupy their
+  prefixes. Flag 32 requires flag 16. It adds one u16 per node after the
+  stream cursor and before the kind bytes. This selects the uncapped
+  graph of distinct indexed destinations. The ordinary per-caller
+  budget remains 200 distinct destinations including off-index calls.
+- `hex_auto_vtable_refs` capacity 0x80000000 builds the scan plan from
+  the packed function pairs and flags of `hex_auto_vtable_ranges` mode 4.
+  Mode 5 of that planner emits only absolute offsets. The scan packet
+  is the larger of 32n and 8(n+36)+12v+786432 bytes for at most 262144
+  functions and 262144 vtables. After the n range pairs, the 288-byte
+  cursor holds six u32 words (count, first, exclusive last, byte start,
+  exclusive end, sort state) and 33 u64 words of ARM64 page state.
+  Upload v u64 vtable addresses once after initialization, reserve v
+  u32 ordinals, then a 256 KiB code window and 512 KiB for result pairs.
+  For each nonempty byte request, capacity 0x80000001 advances the
+  cursor and returns the number of (original function byte offset,
+  original vtable ordinal) pairs. A zero byte end signals completion.
+- Structure 49 screens ObjC dispatch names in one scratch lease. Mode 0
+  takes a header word and 1–262143 UTF-16 pairs at indices 1 and 8
+  (low and high halfword respectively). It returns the count and ordered
+  candidate indices. Mode 1 retains the header and n slots, appends one
+  u32 length per candidate and up to 1048576 UTF-16 units (m) padded to
+  a word. It returns a count and packed hits. Bits 0–4 hold 1 for a
+  dispatcher or the selector offset. Higher bits hold the input index.
+- Structure 50 uses the same result and allocation as Structure 30 mode
+  zero. The leading u64 prefix maximum is followed by workspace, then n
+  u64 starts (1–8192), one successor if flag bit 0 is set, flags >> 1
+  declared u64 ends and up to 65536 region triples. Topology overrides
+  and non-typed starts continue to use Structure 30.
+- `hex_auto_rank_fields` accepts 0xc0c00000 with the preset column in
+  bits 24–28 and goal flags in the low byte. The existing member packet
+  holds a right-aligned input of two words per owner (member count,
+  source flags with vendor at bit 8, category at 12, name hit at 23)
+  and one source/type word per member. Bits 14 and 15 indicate optional
+  name and property mask triples, nm in total. Each retained link returns
+  the owner index and group length at bit 10, member slot and flags at
+  bit 18, fit at 27 and strength at 29, then sibling count. The return
+  value encodes the retained count above the byte 224 | column.
+  Mode 0xa0000004 right-aligns selector pairs (ID shifted by one, address
+  presence in bit 0, then goal mask) in the original method area.
+  A zero want selects 32 counters per class as in mode 0xa0000003.
+  Values 1–31 request one column without the counter prefix.
+- Tree 29 modes 1 and 2 consume n folder triples (parent, flags, member
+  count) followed by m payload slots. The low bytes of flags hold kind
+  and source. Bits 16 and 17 mark reserved and shared folders. The result
+  starts with n (parent, locality flags) pairs. The m slots at word 3n
+  receive the folder ID or helper vote for each run member. Mode 3 uses
+  a folder ID in place of the count, m = 0, and returns a triple (parent,
+  locality flags, vote) for each row.
+- Tree 25 mode 38 preserves probe addresses. Its header contains the
+  number of folders, two zeros and UINT32_MAX. After n keys and m probes
+  (u64), reserve m output labels padded to an even word count, then the
+  Tree 29 packet and hash slots. Tree 30 and 31 with UINT32_MAX flags
+  use the contiguous probe, padded label and parent-pair columns, with
+  n targets and m folders. Tree 30 marks original anchors in bit 31.
+  Tree 31 consumes those marks, filling only gaps and packing the
+  locality reason above the 30-bit folder ID.
+- Tree 25 mode 39 takes the mode 32 layout with zero prior and lazy
+  ranges, UINT32_MAX limit and m owner IDs appended after the hash
+  slots. The first 2n words become canonical node indices and owner IDs
+  for Tree 48. Only the first index of a duplicate VA owns a label.
+  Modes 38 and 39 retain the 8 MiB snapshot limit. Tree 29–31 retain
+  their 4 MiB limits even when operating on a subrange of a snapshot.
+- Tree 25 mode 40 resumes a semantic queue. It uses the eight MiB
+  snapshot limit, m = 0, and mode 37's header with two extra words
+  (compact prefix flag, common upper address word). A prior prefix
+  excludes evidence lengths. When compact, its distinct low words start
+  at word 12. New u64 keys always start at word 12 + 2 * prior. After
+  the join, words 0–3 hold eager and lazy counts, a new prefix flag and
+  the upper word. If flagged, the retired hash slots hold low words in
+  prior, new eager and new lazy order. Duplicate-only pages reuse the
+  previous prefix. Mixed upper words continue with full u64 addresses.
 
 - `hex_auto_vtable_ranges` mode 4 uses the mode 2 allocation of 32n
   bytes. Input consists of n f64 start and bound pairs followed by n

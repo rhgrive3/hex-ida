@@ -569,3 +569,79 @@ test('REG-XREF-EVENTS: condensed sites retain tags, first available base and tab
     assert.notEqual(ex.hex_auto_xref(ptr,size-4,21,n,1),0);
   } finally {ex.hex_engine_scratch_reset();}
 });
+
+test('REG-CALL-RESIDENT keeps the unused suffix of every typed column inside WASM',()=>{
+  const ex=getHexEngineExports(), capacity=4, nodes=3, width=4;
+  const bytes=16*nodes+capacity*8+16+17*width+nodes;
+  const ptr=ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const memory=ex.memory.buffer;
+    const cols=new BigUint64Array(memory,ptr,2*(nodes+width));
+    const out=ptr+cols.byteLength, cursor=out+8*capacity;
+    const edges=new Uint32Array(memory,out,2*capacity);
+    const remaining=new Uint32Array(memory,cursor+8,2);
+    const flags=new Uint8Array(memory,cursor+16,width+nodes);
+    const run=(first,n,m,more,size=bytes)=>ex.hex_auto_merge_calls(ptr,size,nodes,first,n,m,capacity,23+(more?8:0));
+    // The site at 20 belongs to both [8,24) and [16,40). Its kind is
+    // speculative. The carry for the last caller stays at a fixed offset.
+    cols.set([8n,16n,32n,24n,40n,0n,8n,20n,24n,32n,32n,8n,16n,32n]);
+    new BigUint64Array(memory,cursor,1)[0]=36n;
+    flags.set([1,7,2,0,0,0,1]);
+    assert.equal(run(0,3,4,true,bytes-1),-1);
+    assert.equal(run(0,3,4,true),1);
+    assert.deepEqual([...remaining],[1,1]);
+    assert.deepEqual([...cols.slice(6,9)],[20n,24n,32n]);
+    assert.deepEqual([...cols.slice(10,13)],[8n,16n,32n]);
+    assert.deepEqual([...flags.slice(0,3)],[7,2,0]);
+    assert.equal(run(1,2,3,false),3);
+    assert.deepEqual([...edges.slice(0,3)],[1,1,2]);
+    assert.deepEqual([...edges.slice(4,7)],[1,2,2]);
+    assert.deepEqual([...remaining],[2,3]);
+    assert.equal(run(1,2,3,true),-1,'only the final window may be short');
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-CONST-RESIDENT sends one interval column for a sparse scan across three windows',async()=>{
+  const {autoXref}=await import('../js/analysis/auto-xref-wasm.js');
+  const chunk=131072, words=new Uint32Array(2*chunk+8), textVa=0x100000000n;
+  const page=textVa+BigInt(4*chunk)-4096n;
+  words.set([0x90000008,0x91048100],chunk-1);
+  words.set([0x90000008,0x91048100],2*chunk-1);
+  const opts={textVa,codeBytes:new Uint8Array(words.buffer),
+    functions:[{start:textVa,end:textVa+BigInt(words.byteLength)}],
+    constTables:[{va:page,byteLen:512,kind:1},{va:page+BigInt(4*chunk),byteLen:512,kind:2}]};
+  const expected=linkWasmStructuralHints({...opts,engine:'js'});
+  assert.equal(expected.stats.constTableLinks,2);
+  const save=BigUint64Array.prototype.set;
+  let uploads=0, result;
+  try {
+    BigUint64Array.prototype.set=function(input,...args) {
+      if (input.length===6 && input[0]===page && input[1]===page+512n) ++uploads;
+      return save.call(this,input,...args);
+    };
+    result=linkWasmStructuralHints({...opts,autoWasm:true,autoXref});
+  } finally { BigUint64Array.prototype.set=save; }
+  assert.deepEqual(result,expected);
+  assert.equal(uploads,1);
+});
+
+test('REG-CALL-RESIDENT retains every indexed callee in uncapped graphs beyond the display limit',()=>{
+  const funcs=BigUint64Array.from({length:520},(_,i)=>0xff00000000000000n+BigInt(i*8));
+  const targets=[...funcs,funcs[0],funcs[300],funcs[1],0n];
+  const program={_regionBounds:[],calleesOf(){assert.fail('unexpected callback');},
+    callFrom:new BigUint64Array(targets.length).fill(funcs[0]),
+    callTo:BigUint64Array.from(targets),callKind:new Uint8Array(targets.length)};
+  program.callKind[259]=7;
+  for (const source of [funcs,Array.from(funcs)]) {
+    const all={allIndexedCallees:true}, symbols={funcs:source};
+    const manual=extractCallGraphFromProgram(program,symbols,{...all,engine:'js'});
+    assert.equal(manual.edgeDst.length,519);
+    const before=getWasmCallCount('auto_merge_calls');
+    assert.deepEqual(extractCallGraphFromProgram(program,symbols,all),manual);
+    assert.equal(getWasmCallCount('auto_merge_calls'),before+1);
+    const auto=extractCallGraphFromProgram(program,symbols,{...all,autoWasm:true});
+    assert.deepEqual(auto.edgeDst,manual.edgeDst);
+    assert.deepEqual(auto.edgeSrc,manual.edgeSrc);
+    assert.equal(extractCallGraphFromProgram(program,symbols,{autoWasm:true}).edgeDst.length,200);
+  }
+});
