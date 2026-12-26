@@ -953,3 +953,19 @@ test('#10186 ARM64 byte arithmetic is independent of constant field matching', (
     assert.ok(result.includes('log("a1 + i", helper(this) + i, obj.a1 + i); // a1 - 8'));
   }
 });
+
+test('#10186 ARM64 does not name a partial dereference inside a dynamic address', () => {
+  const pseudocode = [
+    'int32_t f(int64_t a1, int32_t i)', '{',
+    '    *(int32_t *)((a1) + i) = *(int32_t *)((a1 + 16) - i);',
+    '    return *(int32_t *)((a1)) + *(int32_t *)((a1) + 16);', '}',
+  ].join('\n');
+  const output = applyWasmUserOverlay({ pseudocode }, {
+    arch: 'arm64', cxxEvidence: { className: 'Widget', receiver: 'x0', members: [
+      { offset: 0, type: 'int32_t', name: 'first' },
+      { offset: 16, type: 'int32_t', name: 'last' },
+    ] },
+  }).pseudocode;
+  assert.ok(output.includes('*(int32_t *)(((int64_t)this) + i) = *(int32_t *)(((int64_t)this + 16) - i);'), output);
+  assert.ok(output.includes('return this->first + this->last;'), output);
+});

@@ -968,8 +968,12 @@ function extractCxxOverlayInfo(cxxEvidence, arm64) {
 /* ── Struct Field Dereference Rewriting ─────────────────────────────────── */
 
 const INNER_CAST_RE_SRC = '(?:\\(\\s*(?:(?:const|volatile|restrict)\\s+)*(?:uintptr_t|intptr_t|uint64_t|uint64|int64_t|size_t|unsigned\\s+char\\s*\\*|char\\s*\\*|uint8_t\\s*\\*|int8_t\\s*\\*|void\\s*\\*|BYTE\\s*\\*)\\s*\\)\\s*)';
-const DEREF_OFFSET_RE = new RegExp(`\\*\\s*\\(\\s*[^()]+?\\*+\\s*\\)\\s*${INNER_CAST_RE_SRC}*\\(\\s*(${INNER_CAST_RE_SRC}*)\\(?\\s*([A-Za-z_$][A-Za-z0-9_$]*)\\s*\\)?\\s*\\+\\s*(0x[0-9a-fA-F]+|\\d+)[uUlL]*\\s*\\)`, 'g');
-const DEREF_ZERO_RE = new RegExp(`\\*\\s*\\(\\s*[^()]+?\\*+\\s*\\)\\s*${INNER_CAST_RE_SRC}*(?:\\(\\s*${INNER_CAST_RE_SRC}*\\(?\\s*([A-Za-z_$][A-Za-z0-9_$]*)\\s*\\)?\\s*\\)|([A-Za-z_$][A-Za-z0-9_$]*)\\b(?!\\s*(?:[+\\-*/%&|^\\[(.]|->)))`, 'g');
+// PR #10186 (wasm-user-overlay.test.mjs): match a complete base operand.
+// Independent optional parentheses let *(int32_t *)((a1) + i) match a
+// zero-offset field at the inner ')' and leave a dangling "+ i)".
+const DEREF_BASE_RE_SRC = '(?:\\(\\s*(?<grouped>[A-Za-z_$][A-Za-z0-9_$]*)\\s*\\)|(?<plain>[A-Za-z_$][A-Za-z0-9_$]*))';
+const DEREF_OFFSET_RE = new RegExp(`\\*\\s*\\(\\s*[^()]+?\\*+\\s*\\)\\s*${INNER_CAST_RE_SRC}*\\(\\s*(?<cast>${INNER_CAST_RE_SRC}*)${DEREF_BASE_RE_SRC}\\s*\\+\\s*(?<offset>0x[0-9a-fA-F]+|\\d+)[uUlL]*\\s*\\)`, 'g');
+const DEREF_ZERO_RE = new RegExp(`\\*\\s*\\(\\s*[^()]+?\\*+\\s*\\)\\s*${INNER_CAST_RE_SRC}*(?:\\(\\s*${INNER_CAST_RE_SRC}*${DEREF_BASE_RE_SRC}\\s*\\)|(?<bare>[A-Za-z_$][A-Za-z0-9_$]*)\\b(?!\\s*(?:[+\\-*/%&|^\\[(.]|->)))`, 'g');
 
 function resolveStructField(varName, offsetBig, varTypeMap, structsByName, cxxReceiverVars, cxxMemberFields) {
   if (offsetBig === null) return null;
@@ -1054,10 +1058,10 @@ function rewriteStructDerefsInLine(
     let m;
     while ((m = regex.exec(cur)) !== null) {
       if (mask[m.index] !== 1) continue;
-      const innerByteCast = hasOffset ? (m[1] || '') : '';
-      const varName = hasOffset ? m[2] : (m[1] || m[2]);
-      const offsetBig = hasOffset ? toBigIntSafe(m[3]) : 0n;
-      if (hasOffset && !innerByteCast.trim() && origNonBytePtrVars && origNonBytePtrVars.has(varName)) {
+      const { grouped, plain, bare, cast, offset } = m.groups;
+      const varName = grouped || plain || bare;
+      const offsetBig = hasOffset ? toBigIntSafe(offset) : 0n;
+      if (hasOffset && !cast && origNonBytePtrVars && origNonBytePtrVars.has(varName)) {
         continue;
       }
       const field = resolveStructField(
