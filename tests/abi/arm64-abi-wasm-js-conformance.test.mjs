@@ -464,6 +464,29 @@ test('WASM === JS 166/166 conformance (fail-closed, requires WASM ABI classifier
 test('source-built ARM64 ABI bridge preserves mixed register banks and structured aggregate returns', () => {
   const { exports: wasmExports } = compileStandaloneAbiWasmExports();
   const swiftClassifier = findWasmClassifierExport(wasmExports);
+  // B10-001: distinct Swift aliases are affirmative even when another key is false.
+  for (const flags of [{swiftThrows:false,throws:true}, {swiftAsync:false,async:true},
+      {swiftThrows:true,throws:false,swiftAsync:true,async:false}, {throws:false,async:false}]) {
+    const vector = { id:'swift-argument-aliases', operation:'classifyArguments',
+      input:{callPrototype:{args:[{type:'int',bits:32}], ...flags}} };
+    const expected = executeJsClassifier(DARWIN_SWIFT_ARM64_ABI, vector);
+    const actual = executeWasmClassifier(wasmExports, swiftClassifier, 'arm64-darwin-swift', vector);
+    assert.deepEqual(actual, expected);
+  }
+  // B10-003/004: exactly one JSON value, targeting a supported ABI.
+  const rawPayload = target => JSON.stringify({target,operation:'classifyArguments',input:{callPrototype:{args:[]}}});
+  const readPayload = text => executeWasmClassifierText(wasmExports, swiftClassifier, text, 'ABI payload');
+  const valid = rawPayload('arm64-aapcs64');
+  for (const tail of ['junk', '{}', '\0', ' 42']) assert.equal(readPayload(valid + tail), null);
+  for (const target of ['x86_64', 'arm64-unknown', '']) assert.equal(readPayload(rawPayload(target)), null);
+  assert.ok(readPayload(valid + ' \t\r\n'));
+  // B10-005: an explicitly void prototype takes precedence over an outer true.
+  for (const {target, plugin} of SUITES) {
+    const vector = {id:'explicit-void-prototype',operation:'classifyFunctionReturn',
+      input:{returnsValue:true,functionPrototype:{returnsValue:false,returnType:'int',returnBits:32}}};
+    assert.equal(executeJsClassifier(plugin, vector), null);
+    assert.equal(executeWasmClassifier(wasmExports, swiftClassifier, target, vector), null);
+  }
   // AUDIT-R2-D-01: pointer-like tags cannot overrule explicit by-value
   // metadata at the real source-built WASM bridge boundary.
   for (const { target, plugin } of SUITES) {
