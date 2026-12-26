@@ -1,3 +1,4 @@
+#define HEX_C_EMITTER_LEGACY_NAMES 1
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>

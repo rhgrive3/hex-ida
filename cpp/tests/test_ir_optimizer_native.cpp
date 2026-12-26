@@ -1,9 +1,12 @@
+#include "decompiler/c_emitter.hpp"
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
 
 #include "../src/decompiler/ir_optimizer.hpp"
+
+static_assert(HEX_IR_BIN_AND == 3 && CEMIT_BIN_AND == 6);
 
 namespace {
 

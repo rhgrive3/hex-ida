@@ -3,6 +3,10 @@
 #include <vector>
 
 #include "../src/semantics/resident_ir.hpp"
+#include "decompiler/c_emitter.hpp"
+
+// B5-006/B6-009: whichever header comes first, opcodes stay distinct.
+static_assert(HEX_IR_BIN_AND == 3 && CEMIT_BIN_AND == 6);
 
 using hex::Arena;
 using hex::ir::IrFunction;
