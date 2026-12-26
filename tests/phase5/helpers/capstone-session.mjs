@@ -10,17 +10,17 @@ import '../../../js/targets/architecture/x86_64/capstone-structured.js';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const SCRATCH_SIZE = 16384;
 let cachedFactory = null;
-let cachedModulePath = null;
 
 function loadCapstoneFactory() {
   if (cachedFactory) return cachedFactory;
-  cachedModulePath = path.join(os.tmpdir(), `hex-p5-capstone-session-${process.pid}-${threadId}-${Date.now()}.cjs`);
-  fs.copyFileSync(path.join(root, 'capstone.js'), cachedModulePath);
-  const require = createRequire(import.meta.url);
-  cachedFactory = require(cachedModulePath);
-  process.once('exit', () => {
-    try { if (cachedModulePath) fs.unlinkSync(cachedModulePath); } catch { /* best effort */ }
-  });
+  const modulePath = path.join(os.tmpdir(), `hex-p5-capstone-session-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.cjs`);
+  fs.copyFileSync(path.join(root, 'capstone.js'), modulePath);
+  try {
+    const require = createRequire(import.meta.url);
+    cachedFactory = require(modulePath);
+  } finally {
+    fs.rmSync(modulePath, { force: true });
+  }
   return cachedFactory;
 }
 

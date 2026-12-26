@@ -42,7 +42,7 @@ function structuralPasses({ corpus, outcomes, decompilerTimeBudgetMs }) {
   return collectStructuralPasses({ corpus, decompilerTimeBudgetMs, outcomes });
 }
 
-function runMetricWorker(task, { corpus, observations = null, decompilerTimeBudgetMs, startIndex = 0, endIndex = null, includePublicationDigests = false }) {
+function runMetricWorker(task, { corpus, observations = null, decompilerTimeBudgetMs, startIndex = 0, stride = 1, includePublicationDigests = false }) {
   return new Promise((resolve, reject) => {
     const worker = new Worker(WORKER_URL, {
       workerData: {
@@ -51,7 +51,7 @@ function runMetricWorker(task, { corpus, observations = null, decompilerTimeBudg
         firstObservations: task === 'determinism' ? observations : null,
         decompilerTimeBudgetMs,
         startIndex,
-        endIndex,
+        stride,
         includePublicationDigests,
       },
     });
@@ -132,10 +132,8 @@ export async function runIndependentPhase8MetricPasses({
 }
 
 /**
- * Same evidence contract as collectPhase8Metrics(), but independent whole-corpus
- * verification passes run on bounded worker threads. The production performance
- * measurement remains exclusive and starts only after every proof worker has
- * exited, so worker CPU contention cannot contaminate the release latency metric.
+ * Observe every function in a Phase 8 corpus across bounded worker threads using
+ * round-robin strided partitioning so heavy functions are balanced evenly.
  */
 export async function observeCorpusParallel({
   corpus = loadCorpus(),
@@ -163,7 +161,7 @@ export async function observeCorpusParallel({
       corpus,
       decompilerTimeBudgetMs,
       startIndex: workerId,
-      endIndex: workers,
+      stride: workers,
       includePublicationDigests,
     }));
   }
@@ -181,6 +179,12 @@ export async function observeCorpusParallel({
   return includePublicationDigests ? { observations, publicationDigests } : observations;
 }
 
+/**
+ * Same evidence contract as collectPhase8Metrics(), but independent whole-corpus
+ * verification passes run on bounded worker threads. The production performance
+ * measurement remains exclusive and starts only after every proof worker has
+ * exited, so worker CPU contention cannot contaminate the release latency metric.
+ */
 export async function collectPhase8MetricsParallel({ repetitions = 3, includePerformance = true, env = process.env } = {}) {
   const corpus = loadCorpus();
   const baseline = loadFrozenBaseline();

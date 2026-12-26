@@ -109,7 +109,7 @@ function compileClang(source, language, opt) {
     : language === 'objective-c'
       ? ['-x','objective-c']
       : ['-x','c'];
-  const prefKey = `${clang}::${language}`;
+  const prefKey = `${clang}::${language}::${source}`;
   const preferred = clangPreferredTargetCache.get(prefKey);
   const targets = preferred ? [preferred, ...clangTargets.filter((t) => t !== preferred)] : clangTargets;
   let last = null;

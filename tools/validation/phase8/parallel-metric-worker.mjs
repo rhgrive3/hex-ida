@@ -31,7 +31,7 @@ try {
       break;
     case 'observe-slice': {
       const startIndex = workerData.startIndex ?? 0;
-      const stride = Math.max(1, workerData.endIndex ?? 1);
+      const stride = Math.max(1, workerData.stride ?? 1);
       const includePublicationDigests = Boolean(workerData.includePublicationDigests);
       const observations = [];
       const publicationDigests = includePublicationDigests ? [] : null;

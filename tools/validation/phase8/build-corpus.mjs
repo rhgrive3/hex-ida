@@ -272,11 +272,12 @@ export function buildCorpus({ clang = process.env.CLANG || 'clang', includeMemor
     corpusVersion:CORPUS_VERSION,
     compiler:identity,
     includeMemorySegments:Boolean(includeMemorySegments),
-    architectures:selectedArchitectures.map((architecture) => architecture.architectureId),
+    optimizationLevels:OPTIMIZATION_LEVELS,
+    architectures:selectedArchitectures,
     sourceDigest,
   }) : null;
   const cachePath = cacheKey ? path.join(CORPUS_CACHE_DIR, `${cacheKey}.json`) : null;
-  if (cachePath && fs.existsSync(cachePath)) {
+  if (cachePath) {
     try {
       const cached = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
       if (cached && cached.sourceDigest === sourceDigest

@@ -49,14 +49,18 @@ test('C4-05 all 272 frozen scalar cells retain their bounded Pareto extraction u
       }
       continue;
     }
-    let baselineChoices = null;
+    assert.ok(EGRAPH_RULE_ORDERS.length >= 2 && EGRAPH_RULE_ORDERS.includes('canonical'));
+    const canonicalSearch = saturatePureExpression(f.before,guard(),'canonical');
+    assert.equal(canonicalSearch.ruleOrder,'canonical');
+    assert.equal(canonicalSearch.saturated,true);
+    const baselineChoices = choices(canonicalSearch);
+    searches++;
     for (const order of EGRAPH_RULE_ORDERS) {
+      if (order === 'canonical') continue;
       const search = saturatePureExpression(f.before,guard(),order);
       assert.equal(search.ruleOrder,order);
       assert.equal(search.saturated,true);
-      const current = choices(search);
-      if (baselineChoices === null) baselineChoices = current;
-      else assert.deepEqual(current,baselineChoices,`${f.id}/${order}`);
+      assert.deepEqual(choices(search),baselineChoices,`${f.id}/${order}`);
       searches++;
     }
   }
@@ -111,11 +115,12 @@ test('C4-05 all 14 Bool families retain their extracted meaning and actual recei
   const {p,q,cases} = boolFixtures();
   assert.equal(cases.length,14);
   for (const [id,before,expected] of cases) {
-    let baseline = null;
+    assert.ok(EGRAPH_RULE_ORDERS.length >= 2 && EGRAPH_RULE_ORDERS.includes('canonical'));
+    const baseline = choices(saturatePureExpression(before,guard(),'canonical'));
     for (const order of EGRAPH_RULE_ORDERS) {
-      const current = choices(saturatePureExpression(before,guard(),order));
-      if (baseline === null) baseline = current;
-      else assert.deepEqual(current,baseline,`${id}/${order}`);
+      if (order !== 'canonical') {
+        assert.deepEqual(choices(saturatePureExpression(before,guard(),order)),baseline,`${id}/${order}`);
+      }
       const r = await run({id:`bool/${id}`,before},order);
       assert.equal(r.status,'complete',`${id}/${order}:${r.reason}`);
       assert.ok(r.candidates.length);

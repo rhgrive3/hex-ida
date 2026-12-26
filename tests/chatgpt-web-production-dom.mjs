@@ -47,7 +47,11 @@ const bundle = (await build({
 })).outputFiles[0].text;
 
 const engines = await loadEngines();
-for (const [name, browser] of engines) await run(name, browser);
+try {
+  for (const [name, browser] of engines) await run(name, browser);
+} finally {
+  await Promise.allSettled(engines.map(([, browser]) => browser.close()));
+}
 console.log(`chatgpt-web-production-dom: ok (${engines.map(([name]) => name).join(', ')})`);
 
 async function run(name, browser) {
