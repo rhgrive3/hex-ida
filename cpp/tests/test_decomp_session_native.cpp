@@ -58,6 +58,37 @@ static void test_session_direct_ir_pipeline() {
   assert(std::memcmp(copy1, legacy_txt, len1) == 0);
 }
 
+// B5-004: X1 left by g is unknown, but a mapped h reads only X0/X2.
+// The evidence is the same with a separate, borrowed or absent scratch arena.
+static void test_session_callee_code() {
+  alignas(16) static uint8_t emit_buf[4u * 1024u * 1024u], scratch_buf[2u * 1024u * 1024u];
+  const uint32_t words[] = {
+      0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu, 0xaa0003f3u, 0xf9401000u,
+      0x940000fbu, 0xa9420a60u, 0xa9417bfdu, 0xa8c24ff4u, 0x14000107u};
+  const uint32_t g[] = {0x91000400u, 0xd65f03c0u};
+  const uint32_t h[] = {0x8b020000u, 0xd65f03c0u};
+  hex::Arena out, scratch;
+  scratch.init_fixed(scratch_buf, sizeof(scratch_buf));
+  for (int i = 0; i < 3; ++i) {
+    hex::decompiler::DecompSession s{};
+    s.emit = &out;
+    s.scratch = i == 0 ? &scratch : i == 1 ? &out : nullptr;
+    s.emit_flags = HEX_EMIT_FLAG_RECOMPILE_C;
+    s.callee_code.regions[0] = {0x1400u, g, 2u};
+    s.callee_code.regions[1] = {0x1440u, h, 2u};
+    for (unsigned count = 1u; count <= 2u; ++count) {
+      out.init_fixed(emit_buf, sizeof(emit_buf));
+      s.callee_code.count = count;
+      const auto st = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+          s, words, 10u, 0x1000u, "f", 1u);
+      assert(st == (count == 2u ? HEX_OK : HEX_ERR_UNSUPPORTED));
+      assert((s.result.text != nullptr) == (count == 2u));
+      assert(!scratch.used());
+      if (count == 1u) assert(!out.used());
+    }
+  }
+}
+
 static void test_session_null_emit_fail_closed() {
   const uint32_t words[] = {0xD65F03C0u};
   hex::decompiler::DecompSession s{};
@@ -175,6 +206,7 @@ static void test_session_uctx_and_budget_forwarding() {
 
 int main() {
   test_session_direct_ir_pipeline();
+  test_session_callee_code();
   test_session_null_emit_fail_closed();
   test_default_session_exports_and_lifetime_contract();
   test_abi_variant_of_and_real_til_view();

@@ -68,6 +68,21 @@ int main() {
     assert(proto.arg_count == 2u && std::strcmp(proto.args[1].type_name, "int *") == 0);
   }
 
+  // B5-003: honor import decoration without treating arbitrary locals
+  // with the same name as a verified library function.
+  for (auto name : {"plt._j0f@PLT", "j__j1f", "__imp__y1f@LIBM"}) {
+    CallPrototype proto{};
+    assert(resolve_known_library_call_proto(name, &proto, arg_buf, 16u));
+    assert(!proto.library_proto && proto.arg_count == 1u && proto.args[0].bits == 32u);
+  }
+  {
+    CallPrototype proto{};
+    assert(!resolve_known_library_call_proto("_lgammaf_r", &proto, arg_buf, 16u));
+    assert(resolve_known_library_call_proto("_lgammaf_r@LIBM", &proto, arg_buf, 16u, true));
+    assert(proto.library_proto && proto.arg_count == 2u);
+    assert(!resolve_known_library_call_proto("plt._j0f_suffix", &proto, arg_buf, 16u));
+  }
+
   // 3) Negative tests: unknown sub_* or user symbols must NEVER fabricate a prototype
   const char* unknown_names[] = {
       nullptr,
