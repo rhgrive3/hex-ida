@@ -426,3 +426,55 @@ its zero-based input and owner ordinals, accumulated tags and selected
 base index. Gaps and repeated constant references are omitted. The bridge
 mirrors admitted updates for reentrant table changes. Larger provider
 tables retain the bounded native page lookup and command 21.
+
+### ARM64 display plan
+
+`hex_ida_cleanup` operation 24 takes the number of lines (including
+a final empty line), three u32 inputs (nonnegative outer-signature
+index, raw loss mask, original unknown-argument and unproven-argument
+bits), and space for two u32s per line. A length of UINT32_MAX selects
+the current engine emission before any host callbacks. Otherwise the
+UTF-8 text follows the reserved rows. On success the function returns
+the line count and replaces the first two inputs with the legacy-mode
+bit and final loss mask. Each pair is display flags and the count of
+leading UTF-16 whitespace units. Bits 0–2 select blank, declaration,
+signature, control, comment or statement. Bits 3–8 flag prelude, brace,
+synthetic assignment, variable, source-map entry and folded statement.
+Two-bit fields at bits 9 and 11 select address list and first address
+origins (none, function entry, line map). Invalid packets return -1.
+
+#### Automatic type and structure bindings (UCT1)
+
+`hex_engine_user_ctx_bind_var_struct(0, 0x31544355, packet, byteCount)` reserves a previously invalid null-slot call. The existing scalar form is unchanged. Call once after context reset and optional flags and renames, before populating any type, structure-field or binding table. On failure the batch publishes none of these tables. The bridge resets the context and automatic decompilation reports `AUTO_WASM_REQUIRED` on rejected overlays, including engines without UCT1.
+
+The packet begins with a little-endian u32 receiver mode (0 for normal processing, 1 to check x86 receiver renames, 2 to also bind unclaimed x86 receiver slots to the class from the flags). Ordered records follow to the end of the packet. Each contains five little-endian u32 values (kind, name bytes, type bytes, field offset, field size), then the two unpadded UTF-8 slices. Kind 1 registers a variable type. Kind 2 declares a structure, including an empty one, with an empty type slice. Kind 3 adds a field of the preceding declaration. Types precede declarations. Up to 256 type records, 16,384 total records and 8 MiB are accepted subject to existing context and scratch capacities. Explicit matching slots bind first, then the first matching parameter in source order supplies each unclaimed register alias. This uses one scratch allocation and one native call for the note types, structures and bindings. No pseudocode or expanded alias strings are returned.
+
+### x86-64 read-modify-write batches
+
+`hex_auto_xref` command 23 accepts 1–65,536 x86-64 scanner records and
+1–n nonempty groups in the last argument. The packet has exactly
+`3 + 3 * groups + 11 * n` u32 words. The first three are the remaining
+output limit (0–262,144), previous truncation bit and exclusive load
+cutoff (next chunk start relative to the packet origin, all ones at EOF).
+Each group has a relative chunk start (at most 0x7fffffff and below
+the cutoff), record count and `guardBytes | (scannerCapacity << 8)`,
+followed by that many 20-byte records from `hex_scan_x86_64_rmw_fields`.
+The guard is 0–16 and capacity is 1–16,384. A first group with zero
+start and policy carries previous overlap records. The final 6n words
+are scratch. Load, arithmetic and store offsets must be nondecreasing
+within a record and below 960 KiB.
+
+The engine excludes loads inside the guard, sorts by load and store,
+and keeps the largest flags byte per pair, breaking ties by first
+occurrence. The output header is emitted count, truncation bit and
+carry count. A saturated scanner group or excess distinct pairs set
+truncation. Emitted records use packet-relative offsets. Carry records
+follow and use offsets relative to the next chunk. The host keeps the
+absolute packet origin outside the u32 columns.
+
+#### Automatic instruction verification (`cpp/src/analysis/auto_verify.cpp`)
+
+- `hex_auto_verify_candidate(uint32_t* buf, uint32_t bytes, uint32_t n, uint32_t flags, uint32_t strings, uint32_t input) -> HexStatus` retains the existing 68-word result when bit 6 of `flags` is clear. Bits 7 and above are invalid.
+- Bit 6 (`0x40`) requests behavior, ABI v2 and function fingerprint results from the same `n` ARM64 words at `buf + 86`. This mode requires 1–6000 words and at least 152 workspace bytes in addition to the input. The workspace must also accommodate the existing candidate analysis. The scanners reuse it after that analysis. `input` counts 32-bit words, including alignment padding, and must be even.
+- On `HEX_OK` with bit 6 set, `buf[16]` contains the raw `hex_fingerprint_simhash_version()` and `buf[17]` contains 152. At `buf + input`, the byte offsets are 0 for the 32-byte behavior record, 32 for the 56-byte ABI v2 record and 88 for the 64-byte fingerprint record. Each record uses its standalone scanner layout, including the ABI scanner’s truncation flag above 4096 words. Copy the records before resetting scratch. Reject a failed call or missing size marker.
+- `hex_auto_verify` retains its existing layout. The host copies the live update and order prefixes, followed by the live steps and per-row projection, skipping unused table capacity.

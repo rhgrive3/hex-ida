@@ -697,3 +697,65 @@ test('REG-XREF-RESIDENT: gaps, duplicate starts, cross-page table cursors and in
     assert.notEqual(run(),0);
   } finally {ex.hex_engine_scratch_reset();}
 });
+
+test('REG-X86-RMW-MERGE: automatic chunks preserve overlap, caps, bisection and manual parity', async () => {
+  const { scanX86_64RmwFields: scan } = await import('../js/analysis/wasm-x86-64-rmw-scanner.js');
+  const code = new Uint8Array(4 * 40000);
+  for (let at = 0; at < code.length; at += 4) code.set([0x29, 0x47, 0x10, 0x90], at);
+  for (const [input, opts] of [[code, {chunkSize:1024}], [code, {maxOut:33000}],
+    [code.subarray(0, 16), {maxOut:4}], [code.subarray(0, 16), {maxOut:3}]]) {
+    const before = getWasmCallCount('auto_xref.x86_rmw');
+    const expected = scan(input, {...opts, engine:'js'});
+    assert.equal(expected.engine, 'js');
+    assert.equal(getWasmCallCount('auto_xref.x86_rmw'), before);
+    const result = scan(input, {...opts, autoWasm:true});
+    assert.deepEqual(result, {...expected, engine:'wasm'});
+    assert.ok(getWasmCallCount('auto_xref.x86_rmw') - before >= (input === code ? 2 : 1));
+  }
+  assert.throws(() => scan(code, {autoWasm:true, engine:'js'}), {code:'AUTO_WASM_REQUIRED'});
+  const oversized = {
+    memory: new WebAssembly.Memory({initial:2}),
+    hex_scan_x86_64_rmw_fields: () => 3, // maxOut + 1 reserves only two rows here
+  };
+  assert.throws(() => scan(code.subarray(0, 16), {autoWasm:true, maxOut:1, wasmExports:oversized}),
+    {code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-X86-RMW-MERGE: native overlap winners, stable ties, rebasing and packet rejection', () => {
+  const ex = getHexEngineExports(), n = 7, groups = 2;
+  const bytes = 4 * (3 + 3 * groups + 11 * n);
+  const ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, bytes / 4);
+    const hit = (load, store, flags, disp) => [load, store, disp, (4 << 24) | (flags << 16), load];
+    const packet = [3, 0, 80, 0, 4, 8 << 8, ...hit(82, 86, 4, 1), ...hit(32, 38, 6, 2),
+      ...hit(32, 36, 4, 3), ...hit(32, 36, 4, 4),
+      16, 3, (8 << 8) | 16, ...hit(15, 15, 4, 5), ...hit(16, 22, 1, 6), ...hit(66, 70, 5, 7)];
+    const run = (size = bytes, rows = n, chunks = groups) => ex.hex_auto_xref(ptr, size, 23, rows, chunks);
+    data.set(packet);
+    assert.notEqual(run(bytes - 4), 0);
+    assert.notEqual(run(bytes, 0xffffffff), 0);
+    assert.notEqual(run(bytes, n, 0xffffffff), 0);
+    for (const [word, bad] of [[0, 262145], [1, 2], [2, 16], [4, n + 1],
+      [5, 3 << 8], [5, (8 << 8) | 17], [7, 960 * 1024], [10, 81], [28, 0]]) {
+      data.set(packet);
+      data[word] = bad;
+      assert.notEqual(run(), 0, `word ${word} must reject ${bad}`);
+    }
+    data.set(packet);
+    assert.equal(run(), 0);
+    // ARM's clamp priority would choose flags 1 over 6. x86 compares the byte numerically.
+    assert.deepEqual([...data.slice(0, 18)], [2, 0, 1, ...hit(32, 36, 4, 3),
+      ...hit(32, 38, 6, 2), ...hit(2, 6, 5, 7)]);
+    const carry = data.slice(13, 18);
+    data.set(packet);
+    data[0] = 2;
+    assert.equal(run(), 0);
+    assert.deepEqual([...data.slice(0, 3)], [2, 1, 0]);
+    // A saturated leaf is partial even when every hit repeats a prior key.
+    // The carry comes first, and a later equal flags byte cannot displace it.
+    data.set([1, 0, 0xffffffff, 0, 1, 0, ...carry, 0, 1, 1 << 8, ...hit(2, 6, 5, 8)]);
+    assert.equal(run(4 * (3 + 3 * groups + 11 * 2), 2), 0);
+    assert.deepEqual([...data.slice(0, 8)], [1, 1, 0, ...hit(2, 6, 5, 7)]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});

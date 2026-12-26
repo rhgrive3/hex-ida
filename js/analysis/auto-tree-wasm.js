@@ -1138,21 +1138,24 @@ function metadata(unified, rtti, raw, tags) {
       header[2 * n + 1] = count;
       for (let i = 0; i < count; ++i) ids.push(tagIds.get(tags[i]) ?? 0);
     }
-    const out = requireAutoBatch('auto_tree.42', 'hex_auto_tree', 4 * (2 * n + ids.length), (run, memory, ptr) => {
+    requireAutoBatch('auto_tree.42', 'hex_auto_tree', 4 * (2 * n + ids.length), (run, memory, ptr) => {
       const data = new Uint32Array(memory, ptr, 2 * n + ids.length);
       data.set(header.subarray(0, 2 * n));
       data.set(ids, 2 * n);
       if (run(ptr, data.byteLength, 42, n, ids.length, 1) || data[0] > n) return null;
-      return data.slice(1, 1 + data[0]);
+      // All provider values were snapshotted above. Project the private
+      // handles before releasing scratch, without copying an output page.
+      for (let j=1;j<=data[0];++j) {
+        const hit=data[j], i=hit&8191, va=addresses[base+i], p=4*i;
+        if (i>=n) return null;
+        records.set(va, {
+          owner: names[p + ((hit >>> 24) & 3)], slot: slots[p + ((hit >>> 26) & 3)],
+          flags: hit & 0xff0000, sharedOwners: lists[p + (hit >>> 28)],
+        });
+        if (hit & (1 << 20)) xrefs.push(va);
+      }
+      return true;
     });
-    for (const hit of out) {
-      const i = hit & 8191, va = addresses[base + i], p = 4 * i;
-      records.set(va, {
-        owner: names[p + ((hit >>> 24) & 3)], slot: slots[p + ((hit >>> 26) & 3)],
-        flags: hit & 0xff0000, sharedOwners: lists[p + (hit >>> 28)],
-      });
-      if (hit & (1 << 20)) xrefs.push(va);
-    }
     base += n;
   }
   return { records, xrefs, unifiedKeys, refsByVa };
@@ -1377,16 +1380,19 @@ function readRmw(o, intervals) {
     const slots = 2 ** Math.ceil(Math.log2(Math.max(16, 2 * n)));
     const end = 4 + 3 * n + slots, flags = end + (counts ? n : 0);
     const bytes = 4 * (flags + Math.ceil(n / 4));
-    const out = requireAutoBatch('auto_tree.50', 'hex_auto_tree', bytes, (run, memory, ptr) => {
+    requireAutoBatch('auto_tree.50', 'hex_auto_tree', bytes, (run, memory, ptr) => {
       const data = new Uint32Array(memory, ptr, bytes / 4);
       new BigUint64Array(memory, ptr + 16, n).set(keys.subarray(0, n));
       if (counts) data.set(counts.subarray(0, n), end);
       new Uint8Array(memory, ptr + 4 * flags, n).set(clamp.subarray(0, n));
       if (run(ptr, bytes, 50, n, slots, Number(!!counts)) || data[0] > n) return null;
-      return data.slice(4, 4 + 2 * data[0]);
+      for (let i=4;i<4+2*data[0];i+=2) {
+        const index=data[i]&0x7fffffff;
+        if (index>=n) return null;
+        result.set(keys[index], { count: data[i+1], clamped: !!(data[i]>>>31) });
+      }
+      return true;
     });
-    for (let i = 0; i < out.length; i += 2)
-      result.set(keys[out[i] & 0x7fffffff], { count: out[i + 1], clamped: !!(out[i] >>> 31) });
   }
   return result;
 }

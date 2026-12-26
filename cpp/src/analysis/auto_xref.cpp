@@ -293,6 +293,70 @@ bool merge_hits(U* p,U words,U n,U mode,U width,bool streaming=false) {
   p[0]=complete;
   return true;
 }
+
+// REG-X86-RMW-MERGE (tests/wasm-auto-links.test.mjs). Relative offsets
+// are local to this packet. A later overlapping chunk can replace a hit
+// at the same (load, store) with a larger flags byte. For example 6 then
+// 1 keeps 6 on x86, whereas the ARM clamp rule would choose 1.
+bool x86_rmw(U* p,U words,U n,U groups) {
+  if (!n || n>65536 || !groups || groups>n || words!=3+3*groups+11*n) return false;
+  const U limit=p[0],cut=p[2];
+  if (limit>262144 || p[1]>1) return false;
+  U truncated=p[1];
+  const U* src=p+3;
+  auto* rows=reinterpret_cast<Hit*>(p+3+3*groups+5*n);
+  U remaining=n,used=0;
+  for (U g=0;g<groups;++g) {
+    const U start=src[0],count=src[1],guard=src[2]&255,cap=src[2]>>8;
+    if (!count || count>remaining || guard>16 || start>0x7fffffffu || start>=cut) return false;
+    // A saturated leaf may have omitted hits, even if all returned rows
+    // were duplicates. The carry is not a scan and has no scanner cap.
+    if (!cap) {
+      if (g || start || guard) return false;
+    } else {
+      if (cap>16384 || count>cap) return false;
+      if (count==cap) truncated=1;
+    }
+    remaining-=count;
+    src+=3;
+    for (U i=0;i<count;++i,src+=5) {
+      // Every scanner hit has load <= arithmetic <= store. Check before
+      // rebasing so a bad carry cannot wrap into an unrelated low offset.
+      if (src[0]>src[4] || src[4]>src[1] || src[1]>=960*1024) return false;
+      if (src[0]<guard) continue;
+      // Mode 9 orders the load/store pair by input ordinal on a tie.
+      // The remaining words carry the packed attributes, disp and arithmetic offset.
+      rows[used]={start+src[0],start+src[1],src[3],src[2],start+src[4],used};
+      ++used;
+    }
+  }
+  if (remaining) return false;
+  sort_hits(rows,used,9);
+  U done=0,kept=0;
+  for (U i=0;i<used;) {
+    auto best=rows[i++];
+    while (i<used && rows[i].start==best.start && rows[i].len==best.len) {
+      if (((rows[i].flags>>16)&255)>((best.flags>>16)&255)) best=rows[i];
+      ++i;
+    }
+    // Once the sorted prefix fills the budget, later rows cannot enter
+    // it. A duplicate can still improve a retained row in the next page.
+    if (kept==limit) { truncated=1; break; }
+    const U delta=best.start<cut ? 0 : cut;
+    if (best.start<cut) ++done;
+    auto* out=p+3+5*kept++;
+    out[0]=best.start-delta;
+    out[1]=best.len-delta;
+    out[2]=best.stride;
+    out[3]=best.flags;
+    out[4]=best.elem-delta;
+  }
+  p[0]=done;
+  p[1]=truncated;
+  p[2]=kept-done;
+  return true;
+}
+
 // One request spans multiple input blocks. Return only selected hits, and
 // carry independent per-offset limits through the caller-owned state.
 // [limit:f64, found, emitted, full, capped][queries][words][events][hits][hash]
@@ -558,6 +622,7 @@ HexStatus hex_auto_xref(uint32_t* p,uint32_t bytes,uint32_t cmd,uint32_t n,uint3
     case 20: ok=!flags && tables(p,words,n,true); break;
     case 17: ok=symbolNames(p,words,n,flags); break;
     case 18: ok=compactLinks(p,words,n,flags); break;
+    case 23: ok=x86_rmw(p,words,n,flags); break;
     case 22: ok=resolveLinks(p,words,n,flags); break;
     case 21: ok=eventLinks(p,words,n,flags); break;
     case 10: {

@@ -555,6 +555,169 @@ HexStatus UserDecompileContext::bind_var_struct(
   return HEX_OK;
 }
 
+namespace {
+
+// Match ECMAScript trim on the UTF-8 name after removing qualifiers.
+// Non-ASCII bytes inside a symbol still go through the normal validator.
+uint32_t trim_space(const char* text, uint32_t len) {
+  const auto* p = reinterpret_cast<const unsigned char*>(text);
+  if (p[0] == 32 || (p[0] >= 9 && p[0] <= 13)) return 1;
+  if (len >= 2 && p[0] == 0xc2 && p[1] == 0xa0) return 2;
+  if (len < 3) return 0;
+  if ((p[0] == 0xe1 && p[1] == 0x9a && p[2] == 0x80) ||
+      (p[0] == 0xe2 && p[1] == 0x80 && ((p[2] >= 0x80 && p[2] <= 0x8a) ||
+        p[2] == 0xa8 || p[2] == 0xa9 || p[2] == 0xaf)) ||
+      (p[0] == 0xe2 && p[1] == 0x81 && p[2] == 0x9f) ||
+      (p[0] == 0xe3 && p[1] == 0x80 && p[2] == 0x80) ||
+      (p[0] == 0xef && p[1] == 0xbb && p[2] == 0xbf)) return 3;
+  return 0;
+}
+
+// REG-AUTO-TYPE-BIND (test_user_context_native): "constable" is a
+// symbol, "const" is a token. Match JS word boundaries before deleting
+// '*', retaining internal whitespace and excluding '$' from word chars.
+uint32_t struct_key(const char* text, uint32_t len, char* out) {
+  auto word = [](char c) { return c != '$' && is_ident_cont_ch(c); };
+  static constexpr const char* qualifiers[] = {
+    "const", "volatile", "restrict", "struct", "class", "union"
+  };
+  uint32_t used = 0, end = 0;
+  for (uint32_t i = 0; i < len;) {
+    if (text[i] == '*') { ++i; continue; }
+    const uint32_t space = trim_space(text + i, len - i);
+    if (space && !used) { i += space; continue; }
+    uint32_t next = i + (space ? space : 1);
+    if (word(text[i])) {
+      while (next < len && word(text[next])) ++next;
+      bool skip = false;
+      for (const char* q : qualifiers) {
+        if (slice_equals(text + i, next - i, q, cstr_len(q))) { skip = true; break; }
+      }
+      if (skip) { i = next; continue; }
+    }
+    while (i < next) {
+      if (used < HEX_USER_CTX_SYMBOL_CAP) out[used++] = text[i];
+      ++i;
+    }
+    if (!space) end = used;
+  }
+  return end;
+}
+
+struct TypeMatch {
+  const char* slot;
+  uint32_t slot_len;
+  uint32_t key_len;
+  char key[HEX_USER_CTX_TYPE_CAP];
+  bool matched;
+};
+
+HexStatus apply_type_batch(UserDecompileContext& ctx, const char* data, uint32_t bytes) {
+  if (!data || bytes < 4) return HEX_ERR_INVALID_ARG;
+  if (bytes > 8u * 1024u * 1024u) return HEX_ERR_RESOURCE_LIMIT;
+#ifdef __wasm__
+  if (uint64_t(reinterpret_cast<uintptr_t>(data)) + bytes >
+      uint64_t(__builtin_wasm_memory_size(0)) * 65536u) return HEX_ERR_INVALID_ARG;
+#endif
+  auto word = [&]() {
+    const auto* p = reinterpret_cast<const unsigned char*>(data);
+    data += 4;
+    bytes -= 4;
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) |
+           (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+  };
+  const uint32_t receiver = word();
+  if (receiver > 2 || (receiver && !ctx.has_cxx_this_class())) return HEX_ERR_INVALID_ARG;
+  static constexpr const char* receiver_slots[] = {"a1", "this", "x0", "rdi", "rcx"};
+  if (receiver) {
+    for (const char* slot : receiver_slots) {
+      if (slot != receiver_slots[1] && ctx.lookup_var_rename(slot)) return HEX_ERR_UNSUPPORTED;
+    }
+  }
+
+  // Keep the original source order even when add_var_type upserts a slot.
+  // The normal automatic store has at most 64 distinct type overrides.
+  static constexpr uint32_t max_types = 256;
+  TypeMatch types[max_types];
+  uint32_t count = 0, rows = 0;
+  char declared[HEX_USER_CTX_SYMBOL_CAP];
+  uint32_t declared_len = 0;
+  bool in_struct = false;
+  while (bytes) {
+    if (++rows > 16384) return HEX_ERR_RESOURCE_LIMIT;
+    if (bytes < 20) return HEX_ERR_INVALID_ARG;
+    const uint32_t kind = word(), n = word(), t = word(), offset = word(), size = word();
+    if (n > bytes || t > bytes - n) return HEX_ERR_INVALID_ARG;
+    const char* name = data;
+    const char* type = name + n;
+    data += n + t;
+    bytes -= n + t;
+    if (kind == 1 && !in_struct) {
+      if (count == max_types) return HEX_ERR_RESOURCE_LIMIT;
+      const HexStatus st = ctx.add_var_type(name, n, type, t);
+      if (st != HEX_OK) return st;
+      TypeMatch& m = types[count++];
+      m.slot = name;
+      m.slot_len = n;
+      m.key_len = struct_key(type, t, m.key);
+      m.matched = false;
+    } else if (kind == 2 && t == 0) {
+      in_struct = true;
+      declared_len = struct_key(name, n, declared);
+      // A declaration with fields: [] still reserves its explicit slot.
+      for (uint32_t i = 0; declared_len && i < count; ++i) {
+        TypeMatch& m = types[i];
+        if (slice_equals(declared, declared_len, m.key, m.key_len)) m.matched = true;
+      }
+    } else if (kind == 3 && in_struct) {
+      if (!declared_len) continue;
+      const HexStatus st = ctx.add_struct_field(declared, declared_len, offset, name, n, type, t, size);
+      if (st != HEX_OK) return st;
+    } else {
+      return HEX_ERR_INVALID_ARG;
+    }
+  }
+
+  // Explicit registers win regardless of insertion order. Overlapping
+  // aliases (a2/a3 -> rdx) take the first matching declaration, not the
+  // last type upsert. See test_type_batch and wasm-first-migration.test.mjs.
+  for (uint32_t i = 0; i < count; ++i) {
+    const TypeMatch& m = types[i];
+    if (!m.matched) continue;
+    const HexStatus st = ctx.bind_var_struct(m.slot, m.slot_len, m.key, m.key_len);
+    if (st != HEX_OK) return st;
+  }
+  static constexpr const char* aliases[][4] = {
+    {"a1", "x0", "rdi", "rcx"}, {"a2", "x1", "rsi", "rdx"},
+    {"a3", "x2", "rdx", "r8"}, {"a4", "x3", "rcx", "r9"},
+    {"swift_self", "x20"}, {"swift_error", "x21"}, {"swift_async", "x22"}
+  };
+  auto bind_default = [&](const char* slot, const char* key, uint32_t len) {
+    if (ctx.lookup_var_struct(slot)) return HEX_OK;
+    return ctx.bind_var_struct(slot, cstr_len(slot), key, len);
+  };
+  for (uint32_t i = 0; i < count; ++i) {
+    const TypeMatch& m = types[i];
+    if (!m.matched) continue;
+    for (const auto& group : aliases) {
+      if (!slice_equals(m.slot, m.slot_len, group[0], cstr_len(group[0]))) continue;
+      for (unsigned j = 1; j < 4 && group[j]; ++j) {
+        const HexStatus st = bind_default(group[j], m.key, m.key_len);
+        if (st != HEX_OK) return st;
+      }
+    }
+  }
+  if (receiver == 2) {
+    for (const char* slot : receiver_slots) {
+      const HexStatus st = bind_default(slot, ctx.cxx_this_class, ctx.cxx_this_class_len);
+      if (st != HEX_OK) return st;
+    }
+  }
+  return HEX_OK;
+}
+
+}  // namespace
+
 HexStatus UserDecompileContext::add_comment(
     uint64_t addr, const char* comment, uint32_t comment_len) {
   const HexStatus st =
@@ -923,7 +1086,16 @@ HexStatus hex_engine_user_ctx_bind_var_struct(
     uint32_t var_name_len,
     const char* struct_name,
     uint32_t struct_name_len) {
-  return hex::decompiler::get_user_decompile_context().bind_var_struct(
+  auto& ctx = hex::decompiler::get_user_decompile_context();
+  // UCT1 reserves an invalid scalar call. Older engines reject the null
+  // slot, and malformed batches never leave partial tables visible.
+  if (!var_name && var_name_len == 0x31544355u) {
+    if (ctx.var_type_count || ctx.struct_field_count || ctx.var_struct_count) return HEX_ERR_INVALID_ARG;
+    const HexStatus st = hex::decompiler::apply_type_batch(ctx, struct_name, struct_name_len);
+    if (st != HEX_OK) ctx.var_type_count = ctx.struct_field_count = ctx.var_struct_count = 0;
+    return st;
+  }
+  return ctx.bind_var_struct(
       var_name, var_name_len, struct_name, struct_name_len);
 }
 

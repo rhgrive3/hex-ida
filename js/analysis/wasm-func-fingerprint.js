@@ -86,6 +86,31 @@ function getWasmSimhashVersion(ex) {
   return 0;
 }
 
+export function decodeArm64Fingerprint(dv, truncated, simhashVersion = 0) {
+  const simhashLo = dv.getUint32(0, true);
+  const simhashHi = dv.getUint32(4, true);
+  const insnCount = dv.getUint32(8, true);
+  const uniqueBigrams = dv.getUint32(12, true);
+  const classCounts = new Uint32Array(12);
+  for (let i = 0; i < 12; i++) {
+    classCounts[i] = dv.getUint32(16 + (i << 2), true);
+  }
+  const simhash = (BigInt(simhashHi) << 32n) | BigInt(simhashLo);
+  return {
+    simhash,
+    simhashLo,
+    simhashHi,
+    simhashVersion,
+    insnCount,
+    uniqueBigrams,
+    classCounts,
+    valid: true,
+    engine: 'wasm',
+    truncated,
+    unsupportedArch: false,
+  };
+}
+
 function normalizeSimhashVersion(v) {
   if (v === 0 || v === 1) return v;
   throw new RangeError(`Unsupported simhashVersion: ${v} (expected 0 or 1)`);
@@ -323,29 +348,11 @@ export function fingerprintArm64Func(bytes, opts = {}) {
         const ok = ex.hex_fingerprint_arm64_func(inPtr, slice.length, outPtr) >>> 0;
         if (ok === 1) {
           const dv = new DataView(ex.memory.buffer, outPtr, 64);
-          const simhashLo = dv.getUint32(0, true);
-          const simhashHi = dv.getUint32(4, true);
-          const insnCount = dv.getUint32(8, true);
-          const uniqueBigrams = dv.getUint32(12, true);
-          const classCounts = new Uint32Array(12);
-          for (let i = 0; i < 12; i++) {
-            classCounts[i] = dv.getUint32(16 + (i << 2), true);
-          }
-          const simhash = (BigInt(simhashHi) << 32n) | BigInt(simhashLo);
+          // Read the record before a caller-supplied version export can grow memory.
+          const result = decodeArm64Fingerprint(dv, truncated);
           recordWasmCall('func_fingerprint');
-          return {
-            simhash,
-            simhashLo,
-            simhashHi,
-            simhashVersion: getWasmSimhashVersion(ex),
-            insnCount,
-            uniqueBigrams,
-            classCounts,
-            valid: true,
-            engine: 'wasm',
-            truncated,
-            unsupportedArch: false,
-          };
+          result.simhashVersion = getWasmSimhashVersion(ex);
+          return result;
         }
       }
       recordFallback('func_fingerprint:wasm_failed');

@@ -3,7 +3,7 @@
  * WASM-accelerated via `hex_scan_x86_64_rmw_fields` and `hex_classify_x86_64_behavior`
  * with 1:1 JS fallback parity.
  */
-import { autoWasmRequired } from '../core/wasm-auto-batch.js';
+import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { isRetiredEngine, withScannerScratch } from '../core/wasm-scratch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
@@ -923,20 +923,19 @@ function scanX86_64RmwCoreJs(code, baseOff, maxOut, collectHits) {
   return { hits: hits || [], summary };
 }
 
-function decodeWasmHits(buffer, outPtr, count) {
+function decodeWasmHits(buffer, outPtr, count, origin = 0, out = []) {
   const dv = new DataView(buffer, outPtr, count * RMW_HIT_BYTES);
-  const out = new Array(count);
   for (let i = 0; i < count; i++) {
     const base = i * RMW_HIT_BYTES;
-    const loadOff = dv.getUint32(base + 0, true);
-    const storeOff = dv.getUint32(base + 4, true);
+    const loadOff = origin + dv.getUint32(base + 0, true);
+    const storeOff = origin + dv.getUint32(base + 4, true);
     const disp = dv.getInt32(base + 8, true);
     const baseReg = dv.getUint8(base + 12);
     const opKind = dv.getUint8(base + 13);
     const flags = dv.getUint8(base + 14);
     const width = dv.getUint8(base + 15);
-    const arithOff = dv.getUint32(base + 16, true);
-    out[i] = {
+    const arithOff = origin + dv.getUint32(base + 16, true);
+    out.push({
       loadOff,
       storeOff,
       arithOff,
@@ -949,9 +948,56 @@ function decodeWasmHits(buffer, outPtr, count) {
       locked: (flags & 8) !== 0,
       width,
       flags,
-    };
+    });
   }
   return out;
+}
+
+// REG-X86-RMW-MERGE (tests/wasm-auto-links.test.mjs). Chunks, including
+// the leaves of a bisection, are visited in increasing start order. Only
+// loads before the next start are final. Keep the overlap as raw scanner
+// records so the engine can choose the winner before JS creates objects.
+function nativeX86Merge(hits, maxOut, chunkMaxOut) {
+  const chunks = [];
+  let origin = 0, count = 0, truncated = false;
+  function flush(next) {
+    if (!count) return;
+    const bytes = 4 * (3 + 3 * chunks.length + 11 * count);
+    const carry = requireAutoBatch('auto_xref.x86_rmw', 'hex_auto_xref', bytes, (run, buffer, ptr) => {
+      const data = new Uint32Array(buffer, ptr, bytes / 4);
+      data[0] = maxOut - hits.length;
+      data[1] = Number(truncated);
+      data[2] = Math.min(0xffffffff, next - origin);
+      let pos = 3;
+      for (const {start, policy, rows} of chunks) {
+        data[pos++] = start - origin;
+        data[pos++] = rows.length / 5;
+        data[pos++] = policy;
+        data.set(rows, pos);
+        pos += rows.length;
+      }
+      if (run(ptr, bytes, 23, count, chunks.length) || data[0] + data[2] > count ||
+          data[0] + data[2] > maxOut - hits.length || data[1] > 1 || (next === Infinity && data[2])) return null;
+      truncated = !!data[1];
+      decodeWasmHits(buffer, ptr + 12, data[0], origin, hits);
+      const end = 3 + 5 * data[0];
+      return data.slice(end, end + 5 * data[2]);
+    });
+    chunks.length = 0;
+    count = carry.length / 5;
+    origin = next;
+    if (count) chunks.push({ start: next, policy: 0, rows: carry });
+  }
+  function add(rows, start, guard) {
+    if (!rows.length) return;
+    // Keep the packet base in JS, even for byte offsets beyond 4 GiB.
+    // The remaining half of the u32 range covers any 960 KiB raw chunk.
+    if (count + rows.length / 5 > 32768 || start - origin > 0x7fffffff) flush(start);
+    if (!count) origin = start;
+    chunks.push({ start, policy: guard | (chunkMaxOut << 8), rows });
+    count += rows.length / 5;
+  }
+  return { add, finish() { flush(Infinity); return truncated; } };
 }
 
 function mergeChunkHits(target, seen, chunkHits, chunkStart, minRelOff = 0) {
@@ -988,15 +1034,16 @@ function mergeChunkHits(target, seen, chunkHits, chunkStart, minRelOff = 0) {
   }
 }
 
-function runChunkedScan(u8, maxOut, effChunkSize, scanChunk) {
+function runChunkedScan(u8, maxOut, effChunkSize, scanChunk, autoWasm = false) {
   const hits = [];
-  const seen = new Map();
+  const chunkMaxOut = Math.min(CHUNK_MAX_OUT, maxOut + 1);
+  const native = autoWasm ? nativeX86Merge(hits, maxOut, chunkMaxOut) : null;
+  const seen = native ? null : new Map();
   let truncated = false;
 
   const effOverlap = effChunkSize > OVERLAP
     ? OVERLAP
     : Math.max(16, Math.floor(effChunkSize / 2));
-  const chunkMaxOut = Math.min(CHUNK_MAX_OUT, maxOut + 1);
   const minBisectLen = Math.max(effOverlap * 4, 512);
   const syncGuard = Math.min(16, Math.floor(effOverlap / 2));
 
@@ -1007,7 +1054,8 @@ function runChunkedScan(u8, maxOut, effChunkSize, scanChunk) {
     const chunkHits = scanChunk(chunk, chunkMaxOut, start);
     if (chunkHits === null) return false;
 
-    if (chunkHits.length >= chunkMaxOut) {
+    const count = native ? chunkHits.length / 5 : chunkHits.length;
+    if (count >= chunkMaxOut) {
       if (depth < MAX_BISECT_DEPTH && len >= minBisectLen) {
         const mid = start + Math.floor(len / 2);
         const leftEnd = Math.min(end, mid + effOverlap);
@@ -1016,10 +1064,11 @@ function runChunkedScan(u8, maxOut, effChunkSize, scanChunk) {
         if (!scanRange(rightStart, end, depth + 1)) return false;
         return true;
       }
-      truncated = true;
+      if (!native) truncated = true;
     }
 
-    mergeChunkHits(hits, seen, chunkHits, start, start > 0 ? syncGuard : 0);
+    if (native) native.add(chunkHits, start, start > 0 ? syncGuard : 0);
+    else mergeChunkHits(hits, seen, chunkHits, start, start > 0 ? syncGuard : 0);
     return true;
   };
 
@@ -1034,6 +1083,7 @@ function runChunkedScan(u8, maxOut, effChunkSize, scanChunk) {
     chunkStart = nextStart > chunkStart ? nextStart : chunkEnd;
   }
 
+  if (native) return { hits, truncated: native.finish() };
   hits.sort((a, b) => (a.loadOff - b.loadOff) || (a.storeOff - b.storeOff));
   if (hits.length > maxOut) {
     hits.length = maxOut;
@@ -1065,6 +1115,7 @@ export function scanX86_64RmwFields(bytes, opts = {}) {
 
   const effChunkSize = resolveChunkSize(chunkSize);
   const engineOpts = normalizeEngineOpts(opts);
+  const autoWasm = !!opts.autoWasm;
   const ex = resolveWasmExports(opts, engineOpts, 'hex_scan_x86_64_rmw_fields', 'x86_64_rmw_scanner');
 
   if (ex) {
@@ -1100,9 +1151,14 @@ export function scanX86_64RmwFields(bytes, opts = {}) {
             outPtr,
             chunkMaxOut,
           ) >>> 0;
+          if (autoWasm) {
+            // REG-X86-RMW-MERGE: only the allocated scanner rows can be copied.
+            if (count > chunkMaxOut) return null;
+            return new Uint32Array(ex.memory.buffer, outPtr, count * 5).slice();
+          }
           return decodeWasmHits(ex.memory.buffer, outPtr, count);
         });
-      });
+      }, autoWasm);
 
       if (wasmResult !== null) {
         recordWasmCall('x86_64_rmw_scanner');
@@ -1113,11 +1169,12 @@ export function scanX86_64RmwFields(bytes, opts = {}) {
           unsupportedArch: false,
         };
       }
-    } catch {
+    } catch (error) {
+      if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
       recordFallback('x86_64_rmw_scanner:scan_failed');
     }
   }
-  if (opts.autoWasm) autoWasmRequired('x86_64_rmw_scanner', 'scan');
+  if (autoWasm) autoWasmRequired('x86_64_rmw_scanner', 'scan');
 
   const jsResult = runChunkedScan(u8, maxOut, effChunkSize, (chunk, chunkMaxOut, chunkStart) => (
     scanX86_64RmwCoreJs(chunk, chunkStart, chunkMaxOut, true).hits

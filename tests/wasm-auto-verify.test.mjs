@@ -578,3 +578,99 @@ test('REG-AUTO-IVAR-REUSE skips unchanged snapshots and rereads mutable metadata
   fields.byOffsetVar.clear();
   await verify(0,false,false);
 });
+
+test('REG-VERIFY-SPARSE only live updates, order indices and steps cross the scratch boundary',()=>{
+  const memory=getHexEngineExports().memory, slice=Uint32Array.prototype.slice;
+  for (const [n,seq] of [[6000,'nop'],[161,'load add store cmp'],[9,'load add store arg getter']]) {
+    const input=rows(seq);
+    input.push(...Array(n-input.length-1).fill(rows('nop')[0]),...rows('ret'));
+    let copied=0, model;
+    try {
+      Uint32Array.prototype.slice=function(...args) {
+        const copy=slice.apply(this,args);
+        if (this.buffer===memory.buffer) copied+=copy.length;
+        return copy;
+      };
+      model=verifyAutoRows(base,input,1024).model;
+    } finally { Uint32Array.prototype.slice=slice; }
+    const updates=model._precomputedUpdates;
+    const steps=updates.reduce((count,u)=>count+u.steps.length,0);
+    assert.equal(copied,16+23*n+19*updates.length+6*steps);
+    if (seq==='nop') assert.deepEqual(updates,[]);
+    else {
+      assert.equal(updates[0].steps[0].imm,1n);
+      assert.equal(fieldUse(model,4n).rmw.length,1);
+    }
+  }
+});
+
+test('REG-VERIFY-JOIN one candidate upload supplies behavior, ABI and fingerprint, including the ABI cap',async()=>{
+  const {pinpointFunction}=await import('../js/pinpoint/location-function.js');
+  const {goalFromPreset}=await import('../js/goals.js');
+  const {autoEvidence}=await import('../js/analysis/auto-fusion-wasm.js');
+  const goal=goalFromPreset('damage',{autoWasm:true});
+  const ranked=[{addr:base,name:'takeDamage',reasons:[]}];
+  for (const n of [5,4096,4097,6000]) {
+    const input=[...rows('load subs csel store'),...Array(n-5).fill(rows('nop')[0]),...rows('ret')];
+    const model=verifyAutoRows(base,input,1024).model;
+    const bytes=model.rawBytes, opts={arch:'arm64',autoWasm:true};
+    const behavior=classifyArm64Behavior(bytes,opts);
+    const abi=inferArm64Abi(bytes,opts);
+    const fingerprint=fingerprintArm64Func(bytes,opts);
+    const before=getWasmCallCount('auto_verify_candidate');
+    const set=Uint8Array.prototype.set;
+    let uploads=0, result;
+    try {
+      Uint8Array.prototype.set=function(src,...args) {
+        if (src===bytes) uploads++;
+        return set.call(this,src,...args);
+      };
+      result=await pinpointFunction({goal,ranked,analyze:async()=>model,
+        autoWasm:true,autoEvidence,shapeIndex:{byGoal:()=>[]}});
+    } finally { Uint8Array.prototype.set=set; }
+    assert.equal(result.checked,1);
+    assert.equal(getWasmCallCount('auto_verify_candidate'),before+1);
+    assert.deepEqual(result.top.wasmBehavior,behavior);
+    assert.deepEqual(result.top.wasmAbi,abi);
+    assert.equal(result.top.wasmAbi.truncated,n>4096);
+    assert.deepEqual(result.top.wasmFingerprint,fingerprint);
+    assert.equal(uploads,1);
+  }
+});
+
+test('REG-VERIFY-JOIN candidate scanner workspace must fit exactly and cannot publish a partial packet',()=>{
+  const ex=getHexEngineExports(), input=88, bytes=4*input+152;
+  ex.hex_engine_scratch_reset();
+  try {
+    const ptr=ex.hex_engine_scratch_alloc(bytes+4);
+    const data=new Uint32Array(ex.memory.buffer,ptr,bytes/4+1);
+    data.fill(0x41514151);
+    data[86]=fixture.ret[2];
+    const before=data.slice();
+    for (const [size,n,flags] of [[bytes-4,1,64],[bytes,0,64],[bytes,1,128]]) {
+      assert.notEqual(ex.hex_auto_verify_candidate(ptr,size,n,flags,0,input),0);
+      assert.deepEqual(data,before);
+    }
+    assert.equal(ex.hex_auto_verify_candidate(ptr,bytes,1,64,0,input),0);
+    assert.equal(data[16],ex.hex_fingerprint_simhash_version());
+    assert.equal(data[17],152);
+    assert.equal(data[input+6],1);
+    assert.equal(data[input+8],0x32494241);
+    assert.equal(data[input+24],1);
+    assert.equal(data.at(-1),0x41514151);
+    data.set(before);
+    assert.equal(ex.hex_auto_verify_candidate(ptr,bytes-4,1,0,0,input),0);
+    assert.equal(data[17],0);
+  } finally { ex.hex_engine_scratch_reset(); }
+  const model=verifyAutoRows(base,rows('ret'),1024).model;
+  const verify=m=>wasmVerifyCandidate(m,{evidence:[]},{},{},true);
+  assert.throws(()=>verify({...model,rawBytes:new Uint8Array(3)}),{code:'AUTO_WASM_REQUIRED'});
+  const prior=globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE='js';
+    assert.throws(()=>verify(model),{code:'AUTO_WASM_REQUIRED',domain:'auto_verify_candidate'});
+  } finally {
+    if (prior===undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE=prior;
+  }
+});

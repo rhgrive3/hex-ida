@@ -898,3 +898,32 @@ test('#10186 manual ARM64 C++ overlays preserve the stride of native word access
     }
   }
 });
+
+test('REG-AUTO-TYPE-BIND: qualified NoteStore declarations use one native batch per function', () => {
+  const arm = makeArm64Fixture([
+    { mn: 'ldr', ops: 'w0, [x0, #16]', word: 0xb9401000 },
+    { mn: 'ret', word: 0xd65f03c0 },
+  ]);
+  const x86 = makeX86_64Fixture([
+    { mn: 'mov', ops: 'rax, [rdi + 0x10]', rawBytes: [0x48, 0x8b, 0x47, 0x10] },
+    { mn: 'ret', rawBytes: [0xc3] },
+  ]);
+  for (const { model, opts } of [arm, x86]) {
+    const notes = {
+      types: new Map([[`${opts.addr}:a1`, 'const volatile struct Player *']]),
+      structs: [{ name: 'class Player **', fields: [{ name: 'health', offset: 16, type: opts.arch === 'arm64' ? 'int32_t' : 'int64_t' }] }],
+    };
+    const manual = decompile(model, { ...opts, preserveRegisterLevel: true, notes });
+    assert.match(manual.pseudocode, /->health/);
+    resetAllTelemetry();
+    const automatic = decompile(model, { ...opts, preserveRegisterLevel: true, notes, autoWasm: true });
+    assert.equal(automatic.nativeWasmUserContext, true);
+    assert.equal(automatic.pseudocode, manual.pseudocode);
+    assert.deepEqual(automatic.sourceMap, manual.sourceMap);
+    assert.equal(getWasmCallCounts().user_context_types, 1);
+  }
+  const types = Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`v${i}`, 'int']));
+  const opts = { ...arm.opts, preserveRegisterLevel: true, autoWasm: true };
+  assert.throws(() => decompile(arm.model, { ...opts, notes: { types } }), { code: 'AUTO_WASM_REQUIRED' });
+  assert.doesNotMatch(decompile(arm.model, opts).pseudocode, /health|Player/);
+});

@@ -55,6 +55,7 @@ test('REG-IDA-REFERENCE-BATCH: cascades, cycles, quoted names, commented uses an
 });
 
 test('automatic ARM64 pseudo-C actually runs the batch and the native style core',()=>{
+  const display=getWasmCallCount("ida_display");
   const before=getWasmCallCount('ida_mask_lines'), core=getWasmCallCount('ida_style_full');
   const instructions=[0x11000400,0xd65f03c0].map((word,i)=>({word,address:0x1000n+4n*BigInt(i),row:i}));
   const result=decompile({architecture:'arm64',instructions},{name:'increment',addr:0x1000n,autoWasm:true});
@@ -66,6 +67,7 @@ test('automatic ARM64 pseudo-C actually runs the batch and the native style core
   assert.match(result.pseudocode,/return/);
   assert.ok(getWasmCallCount('ida_mask_lines')>before);
   assert.ok(getWasmCallCount('ida_style_full')>core);
+  assert.ok(getWasmCallCount("ida_display")>display);
   assert.ok(result.sourceMap.length>0);
 });
 
@@ -508,4 +510,38 @@ test('REG-IDA-UNIT-MASK: raw plans match the two-call planner for string and obj
     {...opts,shouldAbort:()=>true});
   assert.equal(stopped.aborted,true);
   assert.equal(getWasmCallCount('ida_mask_lines'),before);
+});
+
+test('REG-IDA-DISPLAY: masked braces, typed locals, source origins, legacy and loss flags',async()=>{
+  const {getHexEngineExports}=await import('../js/core/hex-engine-wasm.js');
+  const ex=getHexEngineExports();
+  function plan(lines,delta=0,short=false) {
+    const text=new TextEncoder().encode(lines.join('\n'));
+    const n=lines.length+delta, prefix=12+n*8, bytes=prefix+text.length;
+    const ptr=ex.hex_engine_scratch_alloc(bytes);
+    try {
+      const out=new Uint32Array(ex.memory.buffer,ptr,prefix/4);
+      out.set([0,18,1]);
+      new Uint8Array(ex.memory.buffer,ptr+prefix,text.length).set(text);
+      if (ex.hex_ida_cleanup(ptr,bytes-Number(short),n,text.length,24)!==n) return null;
+      return {legacy:out[0],loss:out[1],flags:lines.map((_,i)=>out[3+2*i]),trim:lines.map((_,i)=>out[4+2*i])};
+    } finally {ex.hex_engine_scratch_reset();}
+  }
+  const source=['#include <stdint.h>','int f(void)','{','    puts("}"); /* {','    } */',
+    '\u3000   uint64 x0 = a1;','    unsigned int *local_n;','    *(int *)(ptr) += 1;',
+    '    /* BLR unknown */','    return 0;','}'];
+  const p=plan(source);
+  assert.equal(p.legacy,0);
+  assert.equal(p.loss,16);
+  assert.deepEqual(p.flags.map(f=>f&7),[1,2,3,5,5,1,1,5,4,5,3]);
+  assert.equal(p.trim[5],4);
+  assert.deepEqual(p.flags.map(f=>f>>9&3),[1,1,0,2,2,2,2,2,0,2,0]);
+  assert.deepEqual(p.flags.slice(5,8).map(f=>f&384),[128,0,384]);
+  const legacy=plan(['int f(void)','{','uint64 x1;','x1 = a1;','return;','}']);
+  assert.equal(legacy.legacy,1);
+  assert.equal(legacy.flags[3]>>11,0);
+  assert.equal(legacy.flags[4]&7,3);
+  assert.equal(plan(source,1),null);
+  assert.equal(plan(source,-1),null);
+  assert.equal(plan(source,0,true),null);
 });

@@ -370,6 +370,80 @@ void test_invalid_inputs_and_edge_lengths(void) {
   assert(lookup_struct_field_by_struct(nullptr, 0u) == nullptr);
 }
 
+// REG-AUTO-TYPE-BIND: use the actual wasm wire, including duplicate source
+// spellings of the same slot, declarations with zero fields and shared rdx.
+void test_type_batch() {
+  char packet[16384]{};
+  uint32_t used = 0;
+  auto word = [&](uint32_t value) {
+    for (unsigned i = 0; i < 4; ++i) packet[used++] = char(value >> (8 * i));
+  };
+  auto row = [&](uint32_t kind, const char* name, const char* type = "") {
+    word(kind); word(slen(name)); word(slen(type)); word(16); word(4);
+    memcpy(packet + used, name, slen(name)); used += slen(name);
+    memcpy(packet + used, type, slen(type)); used += slen(type);
+  };
+  auto submit = [&] {
+    return hex_engine_user_ctx_bind_var_struct(nullptr, 0x31544355u, packet, used);
+  };
+  hex_engine_user_ctx_reset();
+  word(0);
+  row(1, "a2", "const volatile struct First **");
+  row(1, "a3", "Second *");
+  row(1, "a2", "Second *");
+  row(1, "x1", "Opaque *");
+  row(1, "swift_self", "restrict union Second *");
+  row(1, "swift_error", "constable *");
+  row(1, "swift_async", "Missing *");
+  row(1, "constructor", "Second *");
+  row(2, "class First *");
+  row(3, "field", "int32_t");
+  row(2, "struct Second");
+  row(2, "const\xC2\xA0Opaque");
+  row(2, "constable");
+  assert(submit() == HEX_OK);
+  assert(strcmp(lookup_var_type("a2"), "Second *") == 0);
+  assert(strcmp(lookup_var_struct("a2"), "Second") == 0);
+  assert(strcmp(lookup_var_struct("x1"), "Opaque") == 0);
+  assert(strcmp(lookup_var_struct("rdx"), "First") == 0);
+  assert(strcmp(lookup_struct_field("rsi", 16)->field_name, "field") == 0);
+  assert(strcmp(lookup_var_struct("x20"), "Second") == 0);
+  assert(strcmp(lookup_var_struct("x21"), "constable") == 0);
+  assert(!lookup_var_struct("x22"));
+  assert(strcmp(lookup_var_type("swift_async"), "Missing *") == 0);
+  assert(strcmp(lookup_var_struct("constructor"), "Second") == 0);
+
+  hex_engine_user_ctx_reset();
+  --used;
+  assert(submit() == HEX_ERR_INVALID_ARG);
+  assert(!lookup_var_type("a2"));
+  assert(!lookup_struct_field_by_struct("First", 16));
+  used = 0;
+  word(2);
+  row(1, "a1", "First *");
+  row(1, "rdi", "Second *");
+  row(2, "First");
+  row(2, "Second");
+  assert(hex_engine_user_ctx_set_flags(0, "Hint", 4) == HEX_OK);
+  assert(submit() == HEX_OK);
+  assert(strcmp(lookup_var_struct("rdi"), "Second") == 0);
+  assert(strcmp(lookup_var_struct("rcx"), "First") == 0);
+  assert(strcmp(lookup_var_struct("this"), "Hint") == 0);
+
+  hex_engine_user_ctx_reset();
+  used = 0;
+  word(0);
+  for (unsigned i = 0; i < HEX_USER_CTX_MAX_VAR_STRUCTS + 1; ++i) {
+    char key[16];
+    snprintf(key, sizeof(key), "slot%u", i);
+    row(1, key, "First");
+  }
+  row(2, "First");
+  assert(submit() == HEX_ERR_RESOURCE_LIMIT);
+  assert(!lookup_var_struct("slot0"));
+  assert(!lookup_var_type("slot0"));
+}
+
 }  // namespace
 
 int main(void) {
@@ -378,6 +452,7 @@ int main(void) {
   test_capacity_boundaries_fail_closed();
   test_reset_clears_all_state();
   test_invalid_inputs_and_edge_lengths();
+  test_type_batch();
   printf("test_user_context_native: PASS\n");
   return 0;
 }

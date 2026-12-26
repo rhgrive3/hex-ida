@@ -7966,10 +7966,13 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
   const notes = userOverlayOpts.notes && typeof userOverlayOpts.notes === 'object' ? userOverlayOpts.notes : null;
   let funcNameOverride = '';
   let retTypeOverride = userOverlayOpts.autoWasm ? sanitizeType(userOverlayOpts.functionPrototype?.returnType) : '';
+  // Automatic overlays pack each source spelling once. A stale engine
+  // rejects the reserved null-slot form instead of retrying in JavaScript.
+  const typeRows = userOverlayOpts.autoWasm ? [] : null;
   const syncedTypePairs = [];
   const explicitlyBoundVars = new Set();
   const renamedVars = new Set();
-  const paramSlotAliases = {
+  const paramSlotAliases = typeRows ? null : {
     a1: ['x0', 'rdi', 'rcx'],
     a2: ['x1', 'rsi', 'rdx'],
     a3: ['x2', 'rdx', 'r8'],
@@ -7978,8 +7981,8 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
     swift_error: ['x21'],
     swift_async: ['x22'],
   };
-  const receiverRenameSlots = arm64 ? [] : ['a1', ...paramSlotAliases.a1];
-  const receiverBindSlots = arm64 ? [] : ['a1', 'this', ...paramSlotAliases.a1];
+  const receiverRenameSlots = arm64 || typeRows ? [] : ['a1', ...paramSlotAliases.a1];
+  const receiverBindSlots = arm64 || typeRows ? [] : ['a1', 'this', ...paramSlotAliases.a1];
 
   if (notes) {
     if (notes.names != null && !(notes.names instanceof Map)) needsFallback = true;
@@ -8037,6 +8040,12 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
           } else {
             const cleanSlot = sanitizeIdent(slot);
             if (!cleanSlot) continue;
+            if (typeRows) {
+              if (typeRows.length >= 256) { ok = false; break; }
+              typeRows.push([1, cleanSlot, cleanType]);
+              anySet = true;
+              continue;
+            }
             const sb = writeUtf8ToScratch(ex, cleanSlot);
             const tb = writeUtf8ToScratch(ex, cleanType);
             if (!sb || !tb || ex.hex_engine_user_ctx_add_var_type(sb.ptr, sb.len, tb.ptr, tb.len) !== HEX_OK) ok = false;
@@ -8064,7 +8073,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
           const ob = writeUtf8ToScratch(ex, cleanReg);
           const nb = writeUtf8ToScratch(ex, cleanNew);
           if (!ob || !nb || ex.hex_engine_user_ctx_add_var_rename(ob.ptr, ob.len, nb.ptr, nb.len) !== HEX_OK) ok = false;
-          renamedVars.add(cleanReg);
+          if (!typeRows) renamedVars.add(cleanReg);
           anySet = true;
         }
       }
@@ -8077,28 +8086,37 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
     }
     if (Array.isArray(notes.structs)) {
       const structNames = new Set();
-      for (const st of notes.structs) {
+      structures: for (const st of notes.structs) {
         if (!st || typeof st.name !== 'string' || !st.name.trim()) continue;
         if (st.members != null && (!Array.isArray(st.members) || st.members.length > 0)) {
           needsFallback = true;
           continue;
         }
         if (!Array.isArray(st.fields)) continue;
-        const sname = st.name
-          .replace(/\b(?:const|volatile|restrict|struct|class|union)\b/g, '')
-          .replace(/\*+/g, '')
-          .trim();
-        if (!sname) continue;
-        structNames.add(sname);
-        const sb = writeUtf8ToScratch(ex, sname);
-        if (!sb) {
-          ok = false;
-          continue;
+        let sb;
+        if (typeRows) {
+          if (typeRows.length >= 16384) { ok = false; break; }
+          typeRows.push([2, st.name, '']);
+        } else {
+          const sname = st.name
+            .replace(/\b(?:const|volatile|restrict|struct|class|union)\b/g, '')
+            .replace(/\*+/g, '')
+            .trim();
+          if (!sname) continue;
+          structNames.add(sname);
+          sb = writeUtf8ToScratch(ex, sname);
+          if (!sb) {
+            ok = false;
+            continue;
+          }
         }
         for (const f of st.fields) {
           if (!f) continue;
+          if (typeRows && typeRows.length >= 16384) { ok = false; break structures; }
           if (f.offsetBytes != null || f.byteOffset != null || f.fieldName != null || f.label != null) {
-            needsFallback = true;
+            // Empty normalized declarations ignore even unsupported fields.
+            if (typeRows) typeRows.push([3, '', '']);
+            else needsFallback = true;
             continue;
           }
           const cleanFieldName = sanitizeIdent(f.name);
@@ -8108,7 +8126,8 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
           const off = arm64 ? arm64FieldOffset(f) : Number(rawOff);
           if (!Number.isSafeInteger(off) || off < 0) continue;
           if (off > 0xFFFFFFFF) {
-            needsFallback = true;
+            if (typeRows) typeRows.push([3, '', '']);
+            else needsFallback = true;
             continue;
           }
           // PR #10186 review 5057967511: an int32_t field without a size
@@ -8117,13 +8136,18 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
           const ftype = sanitizeType(f.type) || (arm64 ? '' : 'uint64');
           const fsize = arm64 ? arm64FieldSize(f) : Number(f.size ?? f.bytes ?? 8) >>> 0;
           if (!Number.isSafeInteger(fsize) || fsize < 0 || fsize > 0xffffffff) continue;
+          if (typeRows) {
+            typeRows.push([3, cleanFieldName, ftype, off, fsize]);
+            anySet = true;
+            continue;
+          }
           const fb = writeUtf8ToScratch(ex, cleanFieldName);
           const tb = writeUtf8ToScratch(ex, ftype);
           if (!fb || !tb || ex.hex_engine_user_ctx_add_struct_field(sb.ptr, sb.len, off >>> 0, fb.ptr, fb.len, tb.ptr, tb.len, fsize) !== HEX_OK) ok = false;
           anySet = true;
         }
       }
-      if (structNames.size > 0 && syncedTypePairs.length > 0) {
+      if (!typeRows && structNames.size > 0 && syncedTypePairs.length > 0) {
         const bindIfStruct = (varName, typeStr) => {
           const clean = String(typeStr || '')
             .replace(/\b(?:const|volatile|restrict|struct|class|union)\b/g, '')
@@ -8160,6 +8184,11 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
         }
       }
     }
+  }
+
+  if (ok && typeRows && (typeRows.length || (!arm64 && cxxClass))) {
+    const receiver = arm64 || !cxxClass ? 0 : (hasNonEmptyArrayMembers || hasNonEmptyArrayFields ? 2 : 1);
+    ok = syncTypeBatch(ex, typeRows, receiver);
   }
 
   if (cxx && cxxClass) {
@@ -8237,6 +8266,38 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
     }
     throw err;
   }
+}
+
+// UCT1 (user_context.cpp). No pseudocode or expanded aliases cross the
+// boundary. Encode directly in the current scratch lease, without resetting
+// the instruction, symbol or read-only data buffers already allocated there.
+function syncTypeBatch(ex, rows, receiver) {
+  if (typeof ex.hex_engine_user_ctx_bind_var_struct !== 'function') return false;
+  let capacity = 4 + rows.length * 20;
+  for (const [, name, type] of rows) capacity += 3 * (name.length + type.length);
+  if (capacity > 8 * 1024 * 1024) return false;
+  const ptr = allocEngineScratch(ex, capacity);
+  if (!ptr) return false;
+  const out = new Uint8Array(ex.memory.buffer, ptr, capacity);
+  const view = new DataView(out.buffer, ptr, capacity);
+  view.setUint32(0, receiver, true);
+  let cursor = 4;
+  for (const [kind, name, type, offset = 0, size = 0] of rows) {
+    const header = cursor;
+    cursor += 20;
+    const n = textEncoder.encodeInto(name, out.subarray(cursor)).written;
+    cursor += n;
+    const t = textEncoder.encodeInto(type, out.subarray(cursor)).written;
+    cursor += t;
+    view.setUint32(header, kind, true);
+    view.setUint32(header + 4, n, true);
+    view.setUint32(header + 8, t, true);
+    view.setUint32(header + 12, offset, true);
+    view.setUint32(header + 16, size, true);
+  }
+  if (ex.hex_engine_user_ctx_bind_var_struct(0, 0x31544355, ptr, cursor) !== HEX_OK) return false;
+  recordWasmCall('user_context_types');
+  return true;
 }
 
 function* directArm64Targets(words, base) {
@@ -8709,6 +8770,11 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       ? (ex.hex_engine_decompile_get_emitter_kind() === 1 ? 'general' : 'simple')
       : null;
     const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed), emitterKind: wasmEmitterKind, emitterId: wasmEmitterId });
+    // REG-IDA-DISPLAY. IR v2 returns the untouched emitter text. Capture
+    // its plan before any external symbol or byte reader can reenter the
+    // decompiler and invalidate that text. Edited output uses one upload.
+    const originalPlan=post.bypassedForIrV2 && !displayGlobals && !rawPseudocode.includes('unk_')
+      ? decompileDisplayPlan(ex,post,post.lines,rawLossFlags,rawHadUnknownArgs,true) : null;
     // REG-GLOBAL-DISPLAY-REGISTER-INPUT: Swift passes self in X20 and outlined
     // code reads its caller's registers. `f(uint64_t a1, uint64_t* in_x20)` says
     // so to a reader; the JS text for the same code (corpus v1 #774) was only
@@ -8746,14 +8812,10 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
     }
 
     const rawLines = post.lines || pseudocode.split('\n');
-    const legacyRawRegDeclRe = /^\s*(?:u?int(?:8|16|32|64|128)(?:_t)?|float|double)\s+[xw]\d+;/;
-    const hasGeneralQDecl = rawLines.some((l) => /^\s*uint128\s+q\d+\s*=\s*0;/.test(l));
-    const isLegacyOutput = !hasGeneralQDecl && rawLines.some((l) => (
-      l.includes('// … ほかに ')
-      || l.includes('*(uint128 *)')
-      || l.includes('__builtin_trap();   // ここに来たら異常')
-      || legacyRawRegDeclRe.test(l)
-    ));
+    const plan=originalPlan && pseudocode===rawPseudocode ? originalPlan :
+      decompileDisplayPlan(ex,post,rawLines,rawLossFlags,rawHadUnknownArgs,false);
+    if (!plan) return noteFallback('decompile','invalid_display_plan');
+    const isLegacyOutput=!!plan[0], lossFlags=plan[1];
     const baseAddrBig = BigInt(baseAddr);
     let addrToRow = null;
     if (Array.isArray(insns)) {
@@ -8772,169 +8834,19 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
           return row < count ? row : undefined;
         };
 
-    const bodyDeclRe = /^(?:const\s+)?(?:u?int(?:8|16|32|64|128)(?:_t)?|float|double|vector128|void\s*\*|id|int|unsigned\s+int|long|char)\s+\*?[A-Za-z_]\w*(?:\s*\[[^\]]*\])?(?:\s*,\s*\*?[A-Za-z_]\w*(?:\s*\[[^\]]*\])?)*(?:\s*=\s*[^;]+)?\s*;$/;
-    const synthAssignRe = /^x\d+\s*=\s*a\d+;$/;
-
-    const lines = [];
-    const sourceMap = [];
-    let bodyLineNo = 0;
-    let seenSig = false;
-    let bodyBraceDepth = 0;
-    let preludeBraceDepth = 0;
-    let inPreludeHelperFn = false;
-    let pendingPreludeHelper = false;
-    const maskedRawLines = maskCCodeForUnkScan(rawLines.join('\n')).split('\n');
-    for (let idx = 0; idx < rawLines.length; idx += 1) {
-      const text = rawLines[idx];
-      const maskedLine = maskedRawLines[idx] || '';
-      const trimmed = text.trimStart();
-      const indent = trimmed.length === 0 ? 0 : Math.floor((text.length - trimmed.length) / 4);
-      let lineOpenBraces = 0;
-      let lineCloseBraces = 0;
-      let leadingCloseBraces = 0;
-      let sawNonCloseBrace = false;
-      for (let bi = 0; bi < maskedLine.length; bi += 1) {
-        const ch = maskedLine[bi];
-        if (ch === '}') {
-          lineCloseBraces += 1;
-          if (!sawNonCloseBrace) leadingCloseBraces += 1;
-        } else if (ch === '{') {
-          lineOpenBraces += 1;
-          sawNonCloseBrace = true;
-        } else if (ch !== ' ' && ch !== '\t') {
-          sawNonCloseBrace = true;
-        }
-      }
-      const isPrelude = !seenSig && (
-        inPreludeHelperFn
-        || pendingPreludeHelper
-        || preludeBraceDepth > 0
-        || trimmed.startsWith('/*')
-        || trimmed.startsWith('typedef ')
-        || trimmed.startsWith('#')
-        || trimmed.startsWith('static ')
-        || trimmed.startsWith('extern ')
-        || trimmed.startsWith('_Alignas(')
-        || trimmed.endsWith(';')
-        || (post.outerSigLine > 0 && idx < post.outerSigLine)
-      );
-      const isCtrlText = (
-        trimmed === '{' || trimmed === '}' || trimmed.startsWith('if ')
-        || trimmed.startsWith('if(') || trimmed.startsWith('while ')
-        || trimmed.startsWith('while(') || trimmed.startsWith('for ')
-        || trimmed.startsWith('for(') || trimmed.startsWith('switch ')
-        || trimmed.startsWith('switch(') || trimmed.startsWith('} else')
-        || trimmed.startsWith('else') || trimmed === 'continue;'
-        || trimmed === 'break;' || trimmed.startsWith('goto ')
-        || trimmed.startsWith('do ') || trimmed === 'do {'
-      );
-      const isBodyDeclCandidate = (
-        trimmed.length > 0
-        && trimmed.charCodeAt(trimmed.length - 1) === 59
-        && (
-          trimmed.charCodeAt(0) === 99
-          || trimmed.charCodeAt(0) === 117
-          || trimmed.charCodeAt(0) === 105
-          || trimmed.charCodeAt(0) === 102
-          || trimmed.charCodeAt(0) === 100
-          || trimmed.charCodeAt(0) === 118
-          || trimmed.charCodeAt(0) === 108
-        )
-        && bodyDeclRe.test(trimmed)
-      );
-      let kind;
-      if (isPrelude) {
-        if (!inPreludeHelperFn && /^static\s+inline\b/.test(trimmed)) {
-          kind = 'decl';
-          if (lineOpenBraces > 0) {
-            inPreludeHelperFn = true;
-            pendingPreludeHelper = false;
-          } else if (!trimmed.endsWith(';')) {
-            pendingPreludeHelper = true;
-          }
-        } else if (pendingPreludeHelper) {
-          if (lineOpenBraces > 0) {
-            kind = 'ctrl';
-            inPreludeHelperFn = true;
-            pendingPreludeHelper = false;
-          } else {
-            kind = trimmed.length === 0 ? 'blank' : 'decl';
-            if (trimmed.endsWith(';')) pendingPreludeHelper = false;
-          }
-        } else if (inPreludeHelperFn) {
-          const effDepth = Math.max(0, preludeBraceDepth - leadingCloseBraces);
-          if (trimmed.length === 0) kind = 'blank';
-          else if (trimmed.startsWith('//') || trimmed.startsWith('/*')) kind = 'comment';
-          else if (isCtrlText) kind = 'ctrl';
-          else if (effDepth === 1 && lineOpenBraces === 0 && lineCloseBraces === 0 && isBodyDeclCandidate) kind = 'decl';
-          else kind = 'stmt';
-        } else {
-          kind = 'decl';
-        }
-        preludeBraceDepth = Math.max(0, preludeBraceDepth + lineOpenBraces - lineCloseBraces);
-        if (inPreludeHelperFn && preludeBraceDepth === 0) inPreludeHelperFn = false;
-      } else if (!seenSig) {
-        kind = 'sig';
-        seenSig = true;
-        bodyBraceDepth = Math.max(0, lineOpenBraces - lineCloseBraces);
-      } else {
-        const effDepth = Math.max(0, bodyBraceDepth - leadingCloseBraces);
-        if (trimmed.length === 0) {
-          kind = 'blank';
-        } else if (
-          isCtrlText
-          || (isLegacyOutput && (trimmed === 'return;' || trimmed.startsWith('return ') || trimmed.startsWith('__builtin_trap()')))
-        ) {
-          kind = 'ctrl';
-        } else if (trimmed.startsWith('//') || trimmed.startsWith('/*')) {
-          kind = 'comment';
-        } else if (effDepth === 1 && lineOpenBraces === 0 && lineCloseBraces === 0 && isBodyDeclCandidate) {
-          kind = 'decl';
-        } else {
-          kind = 'stmt';
-        }
-        bodyBraceDepth = Math.max(0, bodyBraceDepth + lineOpenBraces - lineCloseBraces);
-      }
-
-      const mappedSet = rawLinemap.get(idx + 1);
-      const mappedAddrs = mappedSet ? Array.from(mappedSet) : [];
-      const isBraceOrElse = kind === 'ctrl' && (
-        trimmed === '{' || trimmed === '}' || trimmed === '} else {' || trimmed === 'else {'
-      );
-      const isSynthLegacyAssign = isLegacyOutput && kind === 'stmt' && synthAssignRe.test(trimmed);
-
-      let firstAddr;
-      let lineAddresses;
-      if (isLegacyOutput) {
-        if (isPrelude || kind === 'decl' || kind === 'comment' || kind === 'blank' || isBraceOrElse || isSynthLegacyAssign) {
-          firstAddr = null;
-        } else if (kind === 'sig') {
-          firstAddr = baseAddrBig;
-        } else {
-          firstAddr = mappedAddrs[0] ?? null;
-        }
-        if (isPrelude) {
-          lineAddresses = [baseAddrBig];
-        } else if (kind === 'decl') {
-          lineAddresses = /\bvar_/.test(trimmed) ? [] : [baseAddrBig];
-        } else {
-          lineAddresses = [];
-        }
-      } else {
-        firstAddr = isPrelude || kind === 'decl' || kind === 'comment' || kind === 'blank' || isBraceOrElse
-          ? null
-          : (kind === 'sig' ? baseAddrBig : (mappedAddrs[0] ?? null));
-        lineAddresses = isPrelude || kind === 'sig'
-          ? [baseAddrBig]
-          : kind === 'decl'
-            ? (mappedAddrs.length > 0 ? mappedAddrs.slice() : [])
-            : (kind === 'comment' || kind === 'blank' || isBraceOrElse)
-              ? []
-              : mappedAddrs.slice();
-      }
-      const lineRows = lineAddresses
-        .map(lookupRow)
-        .filter((r) => r !== undefined);
+    const lines = [], sourceMap = [];
+    const kinds=['blank','decl','sig','ctrl','comment','stmt'];
+    let bodyLineNo=0;
+    for (let idx=0;idx<rawLines.length;++idx) {
+      const flags=plan[3+2*idx], prefix=plan[4+2*idx];
+      const kind=kinds[flags&7], text=rawLines[idx];
+      if (!kind || prefix>text.length) return noteFallback('decompile','invalid_display_row');
+      const trimmed=text.slice(prefix), indent=trimmed.length ? Math.floor(prefix/4) : 0;
+      const mappedSet=rawLinemap.get(idx+1);
+      const origin=(flags>>>9)&3, first=(flags>>>11)&3;
+      const lineAddresses=origin===1 ? [baseAddrBig] : origin===2 && mappedSet ? Array.from(mappedSet) : [];
+      const firstAddr=first===1 ? baseAddrBig : first===2 ? (mappedSet?.values().next().value ?? null) : null;
+      const lineRows=lineAddresses.map(lookupRow).filter(r=>r!==undefined);
       lines.push({
         kind,
         indent,
@@ -8946,19 +8858,10 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
         note: null,
       });
 
-      if (!isLegacyOutput && !isPrelude && !(kind === 'decl' && !/^uint64\s+x\d+\s*=\s*a[1-8];$/.test(trimmed) && /\b(?:local_|var_|call_|self\b|a[1-8]\b)/.test(trimmed))) {
-        bodyLineNo += 1;
-        const foldedExtra = (kind === 'stmt' && /^\*\([^)]+\)\(.*\)\s*[-+]=\s*/.test(trimmed)) ? 2 : 0;
-        const addresses = kind === 'sig'
-          ? [baseAddrBig]
-          : kind === 'decl'
-            ? (mappedAddrs.length > 0 ? mappedAddrs.slice() : [])
-            : (kind === 'comment' || kind === 'blank' || isBraceOrElse)
-              ? []
-              : mappedAddrs.slice();
-        const rows = addresses
-          .map(lookupRow)
-          .filter((r) => r !== undefined);
+      if (flags&128) {
+        bodyLineNo+=1;
+        const foldedExtra=flags&256 ? 2 : 0;
+        const addresses=lineAddresses.slice(), rows=lineRows.slice();
         sourceMap.push({
           outputStartLine: bodyLineNo,
           outputEndLine: bodyLineNo + foldedExtra,
@@ -8978,43 +8881,9 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
 
     const lossReasonSet = new Set();
     if (linkedStorageTypeUnproven) lossReasonSet.add('linked-storage-source-type-unproven');
-    let lossFlags = 0;
-    const rawHadUnknownCallArgs = rawPseudocode.includes('/* arguments unknown */');
-    const hasUnknownCallArgs = pseudocode.includes('/* arguments unknown */') || post.hasUnprovenCallArgs === true;
-    const hasUnresolvedIndirectBranch = pseudocode.includes('/* unresolved indirect branch');
-    if ((rawLossFlags & 1) !== 0 || hasUnresolvedIndirectBranch) {
-      lossFlags |= 1;
-      lossReasonSet.add('unresolved-indirect-branch');
-    }
-    // WASM sets rawLossFlags bit 2 whenever it emits `/* arguments unknown */`
-    // placeholders for calls. Once postprocessWasmGeneralC resolves every such
-    // call with proven arguments (libc specs, inlined helpers, self-call
-    // signatures, or callee entry register-read scans), clear the stale bit
-    // rather than falsely downgrading a clean structured function to `partial`.
-    if (((rawLossFlags & 2) !== 0 && !rawHadUnknownCallArgs) || hasUnknownCallArgs) {
-      lossFlags |= 2;
-      lossReasonSet.add('unknown-call-arguments');
-    }
-    if ((rawLossFlags & 4) !== 0) {
-      lossFlags |= 4;
-      lossReasonSet.add('dropped-tail-call');
-    }
-    if ((rawLossFlags & 8) !== 0) {
-      lossFlags |= 8;
-      lossReasonSet.add('unsupported-instruction');
-    }
-    if ((rawLossFlags & 16) !== 0 && /\/\*\s*(?:unresolved\s+indirect|indirect\s+call|blr\b)/i.test(pseudocode)) {
-      lossFlags |= 16;
-      lossReasonSet.add('unresolved-indirect-call');
-    }
-    if ((rawLossFlags & 32) !== 0) {
-      lossFlags |= 32;
-      lossReasonSet.add('cfg-incomplete');
-    }
-    if ((rawLossFlags & 64) !== 0) {
-      lossFlags |= 64;
-      lossReasonSet.add('output-truncated');
-    }
+    const reasons=['unresolved-indirect-branch','unknown-call-arguments','dropped-tail-call',
+      'unsupported-instruction','unresolved-indirect-call','cfg-incomplete','output-truncated'];
+    for (let i=0;i<reasons.length;++i) if (lossFlags&(1<<i)) lossReasonSet.add(reasons[i]);
     const lossReasons = Array.from(lossReasonSet);
     const partial = lossReasons.length > 0;
     const completeness = partial ? 'partial' : 'complete';
@@ -9031,6 +8900,35 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
 // ---------------------------------------------------------------------------
 // Shared Engine Scratch + Decompiler Output Helpers (Wave 8)
 // ---------------------------------------------------------------------------
+function decompileDisplayPlan(ex,post,lines,rawLossFlags,hadUnknown,resident) {
+  const domain='ida_display';
+  if (typeof ex.hex_ida_cleanup!=='function' || isRetiredEngine(ex)) return null;
+  const n=lines.length, prefix=12+8*n;
+  const text=resident ? '' : post.text;
+  const size=Math.min(8388608,prefix+3*text.length);
+  if (!n || prefix+text.length>size || !resetScratchSafe(ex,domain)) return null;
+  let result=null;
+  try {
+    const ptr=allocEngineScratch(ex,size);
+    if (!ptr) return null;
+    const buffer=ex.memory.buffer, plan=new Uint32Array(buffer,ptr,prefix/4);
+    plan[0]=Math.max(0,post.outerSigLine || 0);
+    plan[1]=rawLossFlags;
+    plan[2]=Number(hadUnknown) | (post.hasUnprovenCallArgs===true ? 2 : 0);
+    let length=0xffffffff;
+    if (!resident) {
+      const encoded=textEncoder.encodeInto(text,new Uint8Array(buffer,ptr+prefix,size-prefix));
+      if (encoded.read!==text.length) return null;
+      length=encoded.written;
+    }
+    if (ex.hex_ida_cleanup(ptr,size,n,length,24)===n) result=plan.slice();
+  } finally {
+    if (!resetScratchSafe(ex,domain)) result=null;
+  }
+  if (result) recordWasmCall(domain);
+  return result;
+}
+
 function allocEngineScratch(ex, bytes) {
   if (typeof ex.hex_engine_scratch_alloc === 'function') return ex.hex_engine_scratch_alloc(bytes);
   return allocScratch(ex, bytes);

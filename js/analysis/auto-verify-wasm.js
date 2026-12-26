@@ -117,7 +117,7 @@ function originAt(type, value, other, insn, list, engine) {
   return { kind, row, engine };
 }
 
-function readUpdate(a, p, stepStart, instructions, engine) {
+function readUpdate(a, p, stepRows, instructions, engine) {
   const disp=signed(a,p), kind=KIND[a[p+4]], insn=instructions[a[p+5]], load=instructions[a[p+6]];
   const root=a[p+7], base=reg(a[p+8]), size=a[p+10], register=reg(a[p+11]);
   const first=a[p+12], count=a[p+13], score=a[p+14], flags=a[p+15], packed=a[p+16];
@@ -131,11 +131,11 @@ function readUpdate(a, p, stepStart, instructions, engine) {
   const steps=[], evidence=[];
   if (from) evidence.push({ code:'load', row:from.row, detail:{ base:fromBase, disp:fromDisp, engine } });
   for (let j=0; j<count; ++j) {
-    const q=stepStart+STEP*(first+j), t=instructions[a[q+2]], other=a[q+4], value=wide(a,q);
-    const otherOrigin=originAt(a[q+5],value,other,t,instructions,engine);
+    const q=STEP*(first+j), t=instructions[stepRows[q+2]], other=stepRows[q+4], value=wide(stepRows,q);
+    const otherOrigin=originAt(stepRows[q+5],value,other,t,instructions,engine);
     const op=t._autoOp==='subs' ? 'sub' : t._autoOp==='adds' ? 'add' : t._autoOp;
-    const step={ op, imm:a[q+5]===1 ? value : null, immFloat:null, other:reg(other), otherOrigin,
-      row:t.row, address:t.address, engine, sourceOperandIndex:a[q+3], sourceOnLeft:a[q+3]===0 };
+    const step={ op, imm:stepRows[q+5]===1 ? value : null, immFloat:null, other:reg(other), otherOrigin,
+      row:t.row, address:t.address, engine, sourceOperandIndex:stepRows[q+3], sourceOnLeft:stepRows[q+3]===0 };
     if (t._autoFlags&CLAMP) step.signMaskClamp=true;
     steps.push(step);
     evidence.push({ code:'compute', row:t.row, detail:{ op, imm:step.imm, engine } });
@@ -248,14 +248,22 @@ export function verifyAutoRows(addr, rows, chunkRows) {
   const updates=SUMMARY+ROW*n, order=updates+2*n*UPDATE, steps=order+2*n;
   const bytes=4*(input.length+steps+STEP*capacity+2*n)+(n<=SSA_LIMIT ? 3*1024*1024 : 0);
   const symbols=names.size;
-  const a=requireAutoBatch('auto_verify','hex_auto_verify',bytes,(verify,buffer,ptr)=>{
+  const {a,orderRows,stepRows}=requireAutoBatch('auto_verify','hex_auto_verify',bytes,(verify,buffer,ptr)=>{
     const raw=new Uint32Array(buffer,ptr,bytes/4);
     raw.set(input);
     if (verify(ptr,bytes,n,pc,symbols)!==0) return null;
     const p=input.length;
     if (raw[p]>n*2 || raw[p+1]>capacity || (raw[p+2]!==1 && raw[p+2]!==2)) return null;
     if (raw[p+14]!==1) return null;
-    return raw.slice(p,p+steps+raw[p+1]*STEP+n);
+    // REG-VERIFY-SPARSE (wasm-auto-verify.test.mjs). A 6000-NOP window
+    // has zero updates. The two reserved 2*n tables contain stale scratch
+    // past their live prefixes, so snapshot only those prefixes.
+    const count=raw[p];
+    return {
+      a:raw.slice(p,p+updates+count*UPDATE),
+      orderRows:raw.slice(p+order,p+order+count),
+      stepRows:raw.slice(p+steps,p+steps+raw[p+1]*STEP+n),
+    };
   });
   const engine=a[2]===1 ? 'wasm-ssa' : 'wasm-scan';
   const instructions=[], calls=[], basicBlocks=[], constants=[], scoped=[], all=[], visible=[];
@@ -273,7 +281,7 @@ export function verifyAutoRows(addr, rows, chunkRows) {
     basicBlocks[basicBlocks.length-1].endRow=row;
     fields.set([a[p],a[p+1],f,a[p+19]],4*i);
     masks[i]=a[p+21];
-    const projection=a[a.length-n+i];
+    const projection=stepRows[stepRows.length-n+i];
     if (f&CMP) {
       const fact={ row, address, register:reg(a[p+20]), value:wide(a,p+6), float:null,
         mnemonic:t.mnemonic, engine, propagated:!!(f&PROP) };
@@ -288,8 +296,8 @@ export function verifyAutoRows(addr, rows, chunkRows) {
     }
   }
   for (let i=0; i<a[0]; ++i) {
-    const p=updates+UPDATE*a[order+i];
-    const update=readUpdate(a,p,steps,instructions,engine);
+    const p=updates+UPDATE*orderRows[i];
+    const update=readUpdate(a,p,stepRows,instructions,engine);
     fields.set([a[p],a[p+1],a[p+15],a[p+4]],4*(n+i));
     all.push(update);
     if (!(a[p+15]&2)) visible.push(update);
@@ -348,16 +356,17 @@ export function wasmAutoFieldUse(model, want, selfOnly, accessor=null, max=0) {
 
 // Wire input for candidate evidence. Class names are interned for identity,
 // and formula strings stay UTF-16 so match positions agree with the UI.
-export function wasmVerifyCandidate(model, c, goal, o) {
+export function wasmVerifyCandidate(model, c, goal, o, includeScans=false) {
   if (model?._precomputedEngine !== 'wasm-arm64') invalidInput('解析モデル');
   const n=model.instructions.length;
+  const scan=includeScans && n>0;
   const expects=goal.expects || {};
   const strings=expects.numeric ? c.strings || [] : [];
   const field=o.field;
   const flags=(expects.store ? 1 : 0) | (expects.numeric ? 2 : 0) |
     (expects.crypto || goal.id==='crypto' ? 4 : 0) | (field ? 8 : 0) |
     (field?.offset != null && field.source!=='cxx' ? 16 : 0) |
-    (c.evidence.some(e=>e.code==='fn-numeric') ? 32 : 0);
+    (c.evidence.some(e=>e.code==='fn-numeric') ? 32 : 0) | (scan ? 64 : 0);
   const names=new Map();
   const intern=name=>{
     if (!name) return 0;
@@ -390,7 +399,10 @@ export function wasmVerifyCandidate(model, c, goal, o) {
   const input=new Uint32Array(len);
   const chars=new Uint16Array(input.buffer);
   input.set(owners,68);
-  new Uint8Array(input.buffer,86*4,n*4).set(model.rawBytes);
+  // REG-VERIFY-JOIN. A partial word must not be zero-padded for the scanners.
+  const rawBytes=model.rawBytes;
+  if (includeScans && rawBytes?.length!==4*n) invalidInput('命令バイト');
+  new Uint8Array(input.buffer,86*4,n*4).set(rawBytes);
   let p=86+n;
   for (let i=0;i<texts.length;++i) {
     const text=texts[i];
@@ -400,14 +412,18 @@ export function wasmVerifyCandidate(model, c, goal, o) {
     p+=(text.length+1)>>>1;
   }
   const count=texts.length;
-  const out=requireAutoBatch('auto_verify_candidate','hex_auto_verify_candidate',bytes,(verify,buffer,ptr)=>{
+  const {out,scans}=requireAutoBatch('auto_verify_candidate','hex_auto_verify_candidate',bytes,(verify,buffer,ptr)=>{
     const view=new Uint32Array(buffer,ptr,len);
     view.set(input);
     if (verify(ptr,bytes,n,flags,count,len)!==0) return null;
-    return view.slice(0,68);
+    // REG-VERIFY-JOIN (wasm-auto-verify.test.mjs). The engine reuses
+    // the row workspace for the 32/56/64-byte scanner records.
+    if (scan && view[17]!==152) return null;
+    return {out:view.slice(0,68),scans:scan ? new Uint8Array(buffer,ptr+4*len,152).slice() : null};
   });
   const weight=new Float64Array(out.buffer,56*4,6);
   const result={ field:!!out[15], items:[], proofs:[], verified:false };
+  if (scans) result.scans={buffer:scans.buffer,simhashVersion:out[16]>=2 ? 1 : 0};
   if (out[0]) result.items.push(['fn-store-observed',weight[0],{ n:out[0], self:true }]);
   if (out[1]) result.items.push(['fn-numeric',weight[1],{ n:out[1] }]);
   if (out[2]) {

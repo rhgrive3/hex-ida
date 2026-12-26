@@ -3,6 +3,12 @@
 #include "analysis/auto_verify_ssa.hpp"
 #include "analysis/field_access_verifier.hpp"
 
+// The automatic path calls the same standalone scanners as the public API.
+extern "C" uint32_t hex_classify_arm64_behavior(const uint8_t*, uint32_t, uint8_t*);
+extern "C" uint32_t hex_infer_arm64_abi_v2(const uint8_t*, uint32_t, uint8_t*, uint32_t);
+extern "C" uint32_t hex_fingerprint_arm64_func(const uint8_t*, uint32_t, uint8_t*);
+uint32_t hex_fingerprint_simhash_version();
+
 #if defined(HEX_UNIFIED_WASM)
 namespace hex::runtime { Arena* shared_scratch_arena(); }
 #endif
@@ -405,8 +411,13 @@ extern "C" HEX_WASM_EXPORT("hex_auto_verify_candidate")
 HexStatus hex_auto_verify_candidate(uint32_t* buf, uint32_t bytes, uint32_t n, uint32_t flags,
                                     uint32_t strings, uint32_t input) {
   using namespace hex::verify;
-  if (!valid(buf,bytes) || n>max_rows || flags>63 || strings>8192 ||
+  constexpr uint32_t scan_flag=64u, behavior_bytes=32u, abi_bytes=56u, fingerprint_bytes=64u;
+  constexpr uint32_t scan_bytes=behavior_bytes+abi_bytes+fingerprint_bytes;
+  if (!valid(buf,bytes) || n>max_rows || flags>127 || strings>8192 ||
       input>bytes/4 || input<86+n || (input&1u)) return HEX_ERR_INVALID_ARG;
+  // REG-VERIFY-JOIN (tests/wasm-auto-verify.test.mjs). One RET needs
+  // only 108 bytes for row/hits, but all three scan outputs need 152.
+  if ((flags&scan_flag) && (!n || bytes-4*input<scan_bytes)) return HEX_ERR_INVALID_ARG;
   if (!n) { __builtin_memset(buf,0,68*sizeof(uint32_t)); return HEX_OK; }
   hex::preset::Memory workspace{reinterpret_cast<uint8_t*>(buf+input),bytes-4*input};
   auto* rows=workspace.take<Row>(n);
@@ -441,6 +452,18 @@ HexStatus hex_auto_verify_candidate(uint32_t* buf, uint32_t bytes, uint32_t n, u
   if (flags&WantsStores) c.rmw(hits);
   if (flags&WantsNumeric) c.numeric(formula);
   if (flags&WantsDensity) c.density();
+  if (flags&scan_flag) {
+    // All candidate reads of rows, hits and formula storage are complete.
+    // Reuse their workspace. The instruction words precede it and stay live.
+    const auto* code=reinterpret_cast<const uint8_t*>(words);
+    auto* out=reinterpret_cast<uint8_t*>(buf+input);
+    if (hex_classify_arm64_behavior(code,4*n,out)!=1u ||
+        hex_infer_arm64_abi_v2(code,4*n,out+behavior_bytes,abi_bytes)!=1u ||
+        hex_fingerprint_arm64_func(code,4*n,out+behavior_bytes+abi_bytes)!=1u)
+      return HEX_ERR_INTERNAL;
+    buf[16]=hex_fingerprint_simhash_version();
+    buf[17]=scan_bytes;
+  }
   return HEX_OK;
 }
 

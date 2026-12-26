@@ -1187,16 +1187,18 @@ bool retained(Arena& a,Row* rows,U n,Pass pass) {
   return !a.failed;
 }
 } // namespace ida_cleanup
+#include "ida_display_plan.hpp"
 extern "C" HEX_WASM_EXPORT("hex_ida_cleanup")
 int32_t hex_ida_cleanup(uint32_t* buffer,uint32_t bytes,uint32_t n,uint32_t length,uint32_t op) {
   using namespace ida_cleanup;
-  if (!buffer || (reinterpret_cast<uintptr_t>(buffer)&7) || !n || n>65536 ||
-      bytes>8388608 || length>bytes || 12*n+length>bytes) return -1;
+  if (!buffer || (reinterpret_cast<uintptr_t>(buffer)&7) || !n || bytes>8388608) return -1;
 #if defined(HEX_UNIFIED_WASM)
   const auto* scratch=hex::runtime::shared_scratch_arena();
   const auto addr=reinterpret_cast<uintptr_t>(buffer), base=reinterpret_cast<uintptr_t>(scratch->base());
   if (addr<base || bytes>scratch->used() || addr-base>scratch->used()-bytes) return -1;
 #endif
+  if (op==24) return display::plan(buffer,bytes,n,length);
+  if (n>65536 || length>bytes || 12*n+length>bytes) return -1;
   U pos=12*n,end=pos+length;
   Arena a{reinterpret_cast<char*>(buffer),end,bytes};
   auto* rows=a.alloc<Row>(n);
