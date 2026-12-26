@@ -198,3 +198,31 @@ test('Static verification: zero remaining .localeCompare() in all fixed Group C 
   const stableSection = semCore.slice(0, semCore.indexOf('export function sortedUnique'));
   assert.doesNotMatch(stableSection, /\.localeCompare\s*\(/, 'Unexpected .localeCompare() in semantic-v2/core.mjs stableValue');
 });
+
+test('#10194 CLI-R5-002: persistent publication allows the root and only cleans its own pending file', async t => {
+  const { persistentWrite } = await import('../scripts/jev-realgame-final-contract.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jev-publish-'));
+  const root = path.join(dir, 'root');
+  const previous = process.env.HEX_PERSISTENT_ROOT;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HEX_PERSISTENT_ROOT;
+    else process.env.HEX_PERSISTENT_ROOT = previous;
+    fs.rmSync(dir, { recursive:true, force:true });
+  });
+  fs.mkdirSync(root);
+  process.env.HEX_PERSISTENT_ROOT = root;
+  const target = path.join(root, 'evidence');
+  persistentWrite(target, 'ok');
+  assert.equal(fs.readFileSync(target, 'utf8'), 'ok');
+  assert.throws(() => persistentWrite(path.join(dir, 'root-other', 'x'), 'bad'), /persistent storage/);
+  fs.symlinkSync(dir, path.join(root, 'escape'), 'dir');
+  assert.throws(() => persistentWrite(path.join(root, 'escape', 'x'), 'bad'), /persistent storage/);
+  const blocked = path.join(root, 'blocked');
+  fs.mkdirSync(blocked);
+  assert.throws(() => persistentWrite(blocked, 'bad'));
+  const pending = blocked + '.pending-' + process.pid;
+  assert.equal(fs.existsSync(pending), false);
+  fs.writeFileSync(pending, 'other writer');
+  assert.throws(() => persistentWrite(blocked, 'bad'));
+  assert.equal(fs.readFileSync(pending, 'utf8'), 'other writer');
+});
