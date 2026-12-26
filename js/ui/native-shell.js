@@ -193,8 +193,6 @@ export function installNativeShell(app, ui) {
       if (guide) entries.push({ label: guide.textContent.trim(), action: () => guide.click() });
       const more = [...shell.querySelectorAll('.ui-workspace-head .ui-screen-actions > .ui-icon-action:not(.ui-star-btn)')].pop();
       if (more) entries.push({ label: pick('関数の操作…', 'Function actions…'), action: () => requestAnimationFrame(() => more.click()) });
-    } else if (at === 'explorer') {
-      for (const tab of shell.querySelectorAll('.ui-screen[data-screen="explorer"] .ui-tab')) entries.push({ label: tab.textContent.trim(), checked: tab.classList.contains('active'), action: () => tab.click() });
     } else return;
     const box = title.getBoundingClientRect();
     menu(entries, box.left + 110, box.bottom - 4);
@@ -277,17 +275,22 @@ export function installNativeShell(app, ui) {
     showFunction();
   };
   const set = (node, value) => { if (node.textContent !== value) node.textContent = value; };
+  // A page range means little on a phone, where the list simply goes on.
+  const totalOf = (screen) => {
+    const line = screen.querySelector('.ui-explorer-content > [role="status"]')?.textContent || '';
+    const total = /([\d,]+\+?)\s*件/.exec(line)?.[1] || /of\s+([\d,]+\+?)/.exec(line)?.[1];
+    const scope = screen.querySelector('.ui-tab.active')?.textContent.trim() || '';
+    return total ? `${scope} ${pick(`${total} 件`, `(${total})`)}` : scope;
+  };
   const sync = () => {
     const screen = shell.querySelector('.ui-route-host:not([hidden]) > .ui-screen');
     if (screen) {
       const heading = screen.querySelector('.ui-screen-title');
-      if (wide.matches || screen.getAttribute('data-screen') !== 'explorer') set(name, (heading?.firstChild?.textContent || '').trim());
-      const scope = !wide.matches && screen.getAttribute('data-screen') === 'explorer' ? screen.querySelector('.ui-tab.active')?.textContent.trim() : '';
-      if (screen.getAttribute('data-screen') === 'explorer' && !wide.matches) set(name, scope || (heading?.firstChild?.textContent || '').trim());
+      set(name, (heading?.firstChild?.textContent || '').trim());
       const count = heading?.querySelector('.ui-result-count')?.textContent;
       set(sub, screen.getAttribute('data-screen') === 'function'
         ? (screen.querySelector('.ui-screen-subtitle')?.textContent || '')
-        : count || (screen.getAttribute('data-screen') === 'explorer' ? (screen.querySelector('.ui-explorer-content > [role="status"]')?.textContent || '') : shell.querySelector('#tb-name')?.textContent || ''));
+        : count || (screen.getAttribute('data-screen') === 'explorer' ? (wide.matches ? screen.querySelector('.ui-explorer-content > [role="status"]')?.textContent || '' : totalOf(screen)) : shell.querySelector('#tb-name')?.textContent || ''));
       shell.dataset.at = screen.getAttribute('data-screen') || '';
       if (shell.dataset.at === 'function') {
         const tab = screen.querySelector('.ui-workspace-head .ui-tab.active')?.textContent.trim();

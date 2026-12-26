@@ -1442,6 +1442,12 @@ function runInvestigation(app, query) {
   });
 }
 
+const PURPOSE_GROUPS = [
+  { id: 'battle', label: ['戦闘', 'Battle'], ids: ['hp', 'attack', 'damage', 'cooldown', 'speed'] },
+  { id: 'goods', label: ['お金とアイテム', 'Money and items'], ids: ['money', 'battle-money', 'item', 'purchase'] },
+  { id: 'other', label: ['記録と広告', 'Records and ads'], ids: ['score', 'medal', 'ads'] },
+];
+
 export function renderInvestigate(app, router, route = null, routeContext = {}) {
   const s = screen(text('調べる', 'Investigate'), {
     id: 'investigate',
@@ -1506,8 +1512,21 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
     { id: 'speed', label: text(...GOAL_BUTTON_LABELS.speed), query: text('移動速度を設定する処理', 'where movement speed is set') },
   ]) {
     presetLabels.set(preset.id, preset.label || preset.query);
-    commonGoals.append(goalPresetButton(preset, 'ui-suggestion ui-purpose-chip', () => selectPreset(preset)));
+    const chip = goalPresetButton(preset, 'ui-suggestion ui-purpose-chip', () => selectPreset(preset));
+    chip.dataset.group = PURPOSE_GROUPS.find((group) => group.ids.includes(preset.id))?.id || 'other';
+    commonGoals.append(chip);
   }
+  // Shown where the purposes stand in one column (a phone).
+  for (const group of PURPOSE_GROUPS) {
+    const heading = h('h3', 'ui-purpose-group', text(...group.label));
+    heading.dataset.group = group.id;
+    commonGoals.append(heading);
+  }
+  // The examples belong to the empty field: a phone shows them while it is in
+  // use, and a moment longer so that a tap on one still lands.
+  let leaving = 0;
+  hero.root.addEventListener('focusin', () => { clearTimeout(leaving); hero.root.classList.add('is-asking'); });
+  hero.root.addEventListener('focusout', () => { clearTimeout(leaving); leaving = setTimeout(() => hero.root.classList.remove('is-asking'), 250); }); // clock-ok: lets a tap land (UI only)
   if (isTruncatedWithoutFunctions(app)) hero.body.append(buildTruncatedGoalWarning());
   hero.body.append(suggestions, sectionTitle(text('よく使う調査', 'Common searches')), commonGoals);
 let disposed = false;
