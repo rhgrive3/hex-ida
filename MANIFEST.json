@@ -1,25 +1,25 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-26T00:42:00.000Z",
-  "baseCommit": "a604c4ec4a2c",
+  "generatedAt": "2026-12-26T02:50:33.000Z",
+  "baseCommit": "3488913d71e6",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "a82ccdeea0f88aac2d94f575d561fe333efa4fc36ebaa179011c902142d13318",
+    "sourceFingerprint": "528d0936ce33fc3a932ae9af8727a34399dae67bb5ad99b4fd3f2952cd118708",
     "artifactBlobs": {
-      "wasm/hex_engine.wasm": "e2ea8405c9ecccc8d33833a13b8c4e9174f7daf0",
-      "js/core/hex-engine-wasm.js": "86a1b34d9cefe73deaf1dbd007e9ab8115c8c1e0",
-      "userscript/hex.user.template.js": "6cb3487314590f87d8976075ac6e4d4bab2af9c5",
-      "userscript/release-version.json": "432aaba4df58a78c060011e4e6252e12303b44b8"
+      "wasm/hex_engine.wasm": "f8c4e6754d5001a2f23fad9aff2faf00844c5256",
+      "js/core/hex-engine-wasm.js": "6e580548bee55b61972ac2dc94a401e2fac33d10",
+      "userscript/hex.user.template.js": "0f6e7eb0ab08c23dbca34a55098e3365d4911c5c",
+      "userscript/release-version.json": "a5b3f0aae662e9b4e994bd74cdc208e315e16400"
     }
   },
   "summary": {
     "totalFiles": 1271,
-    "totalLines": 623316,
-    "totalFunctions": 16531,
+    "totalLines": 623804,
+    "totalFunctions": 16550,
     "totalClasses": 320,
-    "totalConstants": 7812,
-    "totalExports": 7591,
-    "totalGlobals": 245,
+    "totalConstants": 7820,
+    "totalExports": 7596,
+    "totalGlobals": 246,
     "parseErrors": 0,
     "byGroup": {
       "abi": {
@@ -36,8 +36,8 @@
       },
       "root": {
         "files": 116,
-        "lines": 100633,
-        "functions": 2290,
+        "lines": 100647,
+        "functions": 2291,
         "classes": 25
       },
       "agent": {
@@ -54,8 +54,8 @@
       },
       "analysis": {
         "files": 250,
-        "lines": 121397,
-        "functions": 2869,
+        "lines": 121821,
+        "functions": 2886,
         "classes": 60
       },
       "apple": {
@@ -168,8 +168,8 @@
       },
       "pinpoint": {
         "files": 5,
-        "lines": 5352,
-        "functions": 103,
+        "lines": 5381,
+        "functions": 104,
         "classes": 0
       },
       "platform": {
@@ -246,7 +246,7 @@
       },
       "ui": {
         "files": 63,
-        "lines": 41160,
+        "lines": 41181,
         "functions": 776,
         "classes": 5
       },
@@ -6121,7 +6121,7 @@
       "path": "js/analysis/auto-accessors-wasm.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 220,
+      "lines": 221,
       "dependencies": [
         "js/analysis/auto-rank-lookup.js",
         "js/analysis/auto-verify-wasm.js",
@@ -6271,7 +6271,7 @@
       "path": "js/analysis/auto-function-wasm.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 388,
+      "lines": 391,
       "dependencies": [
         "js/analysis/auto-rank-lookup.js",
         "js/analysis/auto-rank-run.js",
@@ -6324,7 +6324,7 @@
       "path": "js/analysis/auto-fusion-wasm.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 343,
+      "lines": 493,
       "dependencies": [
         "js/analysis/auto-location-wasm.js",
         "js/core/wasm-auto-batch.js",
@@ -6336,12 +6336,15 @@
         "num",
         "intern",
         "fusionInput",
+        "writeObservations",
         "scorePacket",
         "fuse",
         "fuseBatch",
         "readFusion",
         "decide",
         "decision",
+        "orderPacket",
+        "orderIndices",
         "order",
         "explain",
         "stars",
@@ -6354,7 +6357,11 @@
         "proofFlags",
         "proofOffset",
         "proofDetail",
+        "putField",
+        "materializeField",
         "fieldEvidence",
+        "fieldPacket",
+        "rankFields",
         "finishFunctions"
       ],
       "classes": [],
@@ -6371,6 +6378,12 @@
         "typeNames",
         "nameCodes",
         "fitId",
+        "fieldCodes",
+        "templates",
+        "fieldInput",
+        "fieldSummary",
+        "fieldScore",
+        "fieldOutput",
         "autoEvidence"
       ],
       "exports": [
@@ -6579,7 +6592,7 @@
       "path": "js/analysis/auto-rank-fields.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 276,
+      "lines": 423,
       "dependencies": [
         "js/analysis/auto-rank-bounds.js",
         "js/analysis/auto-rank-lookup.js",
@@ -6598,14 +6611,20 @@
         "putMasks",
         "nameMatch",
         "categoryRows",
+        "sameOwners",
+        "ownerIndex",
+        "mapCategories",
+        "projectOwners",
         "memberColumns",
+        "sameMethods",
         "accessorColumns",
         "autoFieldCandidates"
       ],
       "classes": [],
       "constants": [
         "vendorCache",
-        "categoryIds"
+        "categoryIds",
+        "investigations"
       ],
       "exports": [
         "autoClassLabels",
@@ -6621,7 +6640,7 @@
       "path": "js/analysis/auto-rank-lookup.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 91,
+      "lines": 118,
       "dependencies": [
         "js/analysis/auto-rank-text.js",
         "js/core/wasm-auto-batch.js",
@@ -6652,7 +6671,7 @@
       "path": "js/analysis/auto-rank-presets.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 40,
+      "lines": 43,
       "dependencies": [
         "js/analysis/auto-rank-text.js",
         "js/goals.js",
@@ -6677,7 +6696,7 @@
       "path": "js/analysis/auto-rank-rtti.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 146,
+      "lines": 166,
       "dependencies": [
         "js/analysis/auto-rank-run.js",
         "js/analysis/auto-rank-score.js",
@@ -6799,19 +6818,23 @@
       "path": "js/analysis/auto-rank-text.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 78,
+      "lines": 116,
       "dependencies": [
-        "js/core/wasm-auto-batch.js"
+        "js/core/wasm-auto-batch.js",
+        "js/core/wasm-telemetry.js"
       ],
       "functions": [
         "encodeLexicon",
         "decode",
-        "scanLexicon"
+        "selectorMaskBatch",
+        "scanLexicon",
+        "scanBatches"
       ],
       "classes": [],
       "constants": [],
       "exports": [
         "encodeLexicon",
+        "selectorMaskBatch",
         "scanLexicon"
       ],
       "globals": [],
@@ -7305,7 +7328,7 @@
       "path": "js/analysis/auto-verify-wasm.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 430,
+      "lines": 445,
       "dependencies": [
         "js/analysis/auto-structure-wasm.js",
         "js/analysis/objc-runtime-helpers.js",
@@ -7325,7 +7348,9 @@
         "originAt",
         "readUpdate",
         "ensureAutoModel",
+        "captureAutoWords",
         "autoCallTargets",
+        "autoWordTargets",
         "verifyAutoRows",
         "wasmAutoFieldUse",
         "wasmVerifyCandidate"
@@ -7369,7 +7394,9 @@
       ],
       "exports": [
         "ensureAutoModel",
+        "captureAutoWords",
         "autoCallTargets",
+        "autoWordTargets",
         "verifyAutoRows",
         "wasmAutoFieldUse",
         "wasmVerifyCandidate",
@@ -10512,15 +10539,12 @@
       "path": "js/analysis/pinpoint-worker.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 170,
+      "lines": 190,
       "dependencies": [
-        "js/analysis/auto-verify-wasm.js",
-        "js/analyze.js",
-        "js/backend.js",
-        "js/core/identity/index.js",
-        "js/dataflow.js"
+        "js/analysis/auto-verify-wasm.js"
       ],
       "functions": [
+        "manualAnalysis",
         "precomputeLightweightDataflow",
         "stripNonCloneableModelFields",
         "buildWorkerBackendAndRange",
@@ -10534,7 +10558,9 @@
         "WORKER_SEMANTIC_IR_MAX_INSNS",
         "handlePinpointWorkerMessage"
       ],
-      "globals": [],
+      "globals": [
+        "manualModules"
+      ],
       "migrationStatus": "pending",
       "testStatus": "untested"
     },
@@ -18158,7 +18184,7 @@
       "path": "js/backend.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 2494,
+      "lines": 2495,
       "dependencies": [
         "js/binary/riscv-isa.js",
         "js/cache/analysis-cache.js",
@@ -18220,7 +18246,6 @@
         "MAX_PROGRAM_KIND_WORDS",
         "MAX_SHAPE_EVENTS",
         "SCAN_PROGRESS_THROTTLE_MS",
-        "CHUNK_ROWS",
         "CHUNK_BYTES",
         "CHUNK_CACHE",
         "MAX_INFLIGHT",
@@ -33031,7 +33056,7 @@
       "path": "js/evidence.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1634,
+      "lines": 1635,
       "dependencies": [],
       "functions": [
         "groupOf",
@@ -33068,6 +33093,7 @@
         "validCalibrationPoints",
         "calibrateProbability",
         "calibrationReport",
+        "isValidatedEvidenceTableV2",
         "validateEvidenceTableV2",
         "loadEvidenceTableV2",
         "resolveEvidenceTableV2",
@@ -33142,6 +33168,7 @@
         "calibrateProbability",
         "calibrationReport",
         "EVIDENCE_TABLE_V2_SCHEMA",
+        "isValidatedEvidenceTableV2",
         "validateEvidenceTableV2",
         "loadEvidenceTableV2",
         "CORRELATED_EVIDENCE_GROUPS",
@@ -40024,7 +40051,7 @@
       "path": "js/pinpoint/rank-core.js",
       "group": "pinpoint",
       "sourceType": "module",
-      "lines": 970,
+      "lines": 999,
       "dependencies": [
         "js/analysis/auto-accessors-wasm.js",
         "js/analysis/auto-control-wasm.js",
@@ -40060,6 +40087,7 @@
         "makeDefaultDeepVerifier",
         "selectDeepContenders",
         "runStoppingRuleVerification",
+        "verifyRankedFields",
         "runFieldPinpointCore"
       ],
       "classes": [],
@@ -44201,7 +44229,7 @@
       "path": "js/scan-planner.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 494,
+      "lines": 496,
       "dependencies": [
         "js/words.js"
       ],
@@ -44221,6 +44249,7 @@
       ],
       "classes": [],
       "constants": [
+        "CHUNK_ROWS",
         "DEFAULT_PARALLEL_THRESHOLD_BYTES",
         "PROGRAM_INDEX_BUDGET_BYTES",
         "MAX_EDGES",
@@ -44234,6 +44263,7 @@
         "SHAPE_SPLIT_BACKWARD_WINDOW_BYTES"
       ],
       "exports": [
+        "CHUNK_ROWS",
         "DEFAULT_PARALLEL_THRESHOLD_BYTES",
         "PROGRAM_INDEX_BUDGET_BYTES",
         "MAX_EDGES",
@@ -57185,7 +57215,7 @@
       "path": "js/ui/pinpoint-runtime.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 804,
+      "lines": 825,
       "dependencies": [
         "js/analysis/auto-verify-wasm.js",
         "js/analyze.js",
@@ -57217,6 +57247,7 @@
       ],
       "classes": [],
       "constants": [
+        "workerTransfers",
         "DEFAULT_PER_FUNCTION_BUDGET_MS",
         "DEFAULT_WORKER_IDLE_TIMEOUT_MS",
         "WORKER_STARTUP_TIMEOUT_MS",
@@ -60159,7 +60190,7 @@
       "path": "js/vendors.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 719,
+      "lines": 729,
       "dependencies": [
         "js/analysis/auto-rank-vendors.js"
       ],
