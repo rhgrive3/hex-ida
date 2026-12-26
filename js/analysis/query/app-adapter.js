@@ -1,6 +1,7 @@
 import { scopedAnalysisHost, scopedImmutableSourceIdentity } from './scoped-host.js';
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
 import { buildOverlay } from '../../narrate.js';
+import { getEngineMode, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
 import { decompile, extractArm64Words } from '../../decompile.js';
 import { signedLowReturnWidth } from '../../decompiler/linked-arm64-display.js';
 import { decompileOffThread, isReducedDecompileResult } from '../../platform/decompile-rpc.js';
@@ -2708,6 +2709,54 @@ export function createAppAnalysisQueryAdapter(app) {
       if (!localProjection && typeof app?.getDecompile === 'function') {
         const value = await app.getDecompile(id, options);
         if (value != null) return publish(value);
+      }
+      // REG-X86-DISPLAY (tests/decompiler/x86_64-wasm-coverage.test.mjs).
+      // "add" at 0x1129 has a one-byte push at 0x112d. Preserve the decoder's
+      // variable boundaries and let only the native emitter consume the bytes.
+      // This interactive projection does not replace semantic IR or export.
+      if (options.globalDataDisplay === true && architectureOf(app) === 'x86_64' &&
+          (options.autoWasm || getEngineMode(options) !== 'js')) {
+        const range = rangeFor(app, id);
+        if (!range.ok || range.complete === false) return unsupported(id, range.reason || 'function-end-unproven');
+        const length = range.end - range.start;
+        if (length <= 0n || length > BigInt(X86_64_DECOMPILE_MAX_BYTES)) return unsupported(id, 'x86-display-limit');
+        const metadata = await metadataSummary();
+        throwIfAborted(options.signal);
+        const descriptor = descriptorMetadata(app);
+        // x32 pointers and unresolved ELF object relocations have different
+        // meanings from a linked LP64 image, even for identical instructions.
+        const format = formatOf(app);
+        const linkedElf = format === 'elf' && [2, 3].includes(metadata?.metadata?.type ?? descriptor.type);
+        if ((descriptor.bits ?? metadata?.summary?.bits) !== 64 || (!linkedElf && format !== 'pe')) {
+          return unsupported(id, 'x86-display-image');
+        }
+        const abi = await abiFor('x86_64');
+        throwIfAborted(options.signal);
+        if (!['sysv-amd64', 'microsoft-x64'].includes(abi.abiId)) return unsupported(id, 'x86-display-image');
+        const backend = patchedBackendFor(app.backend, app.patches, storeValue(app, 'regions') ?? [range.region]);
+        const decoded = await backend?.disassembleAt?.(range.start, {
+          architecture:'x86_64', length:Number(length), signal:options.signal,
+        });
+        throwIfAborted(options.signal);
+        const instructions = decoded?.instructions;
+        const last = Array.isArray(instructions) ? instructions.at(-1) : null;
+        // A decoded prefix ending before the final RET is not the function.
+        // extractX86_64Bytes checks continuity between these endpoints.
+        if (decoded?.supported !== true || decoded.found !== true || decoded.readComplete !== true ||
+            !last?.rawBytes?.length || instructions[0]?.address !== range.start ||
+            typeof last.address !== 'bigint' || last.address + BigInt(last.rawBytes.length) !== range.end) {
+          return unsupported(id, 'x86-display-decode');
+        }
+        try {
+          const output = await decompileOffThread({ arch:'x86_64', instructions }, {
+            addr:range.start, name:app.symbols?.nameAt?.(range.start) || '', abiId:abi.abiId,
+            _engine:options._engine, autoWasm:true,
+          }, { signal:options.signal });
+          return publish(output, 'partial', { reason:'x86-display-experimental' });
+        } catch (error) {
+          if (error?.code === 'AUTO_WASM_REQUIRED' && !options.autoWasm) return unsupported(id, 'x86-display-decode');
+          throw error;
+        }
       }
       const startPatchVersion = app?.patches?.version ?? 0;
       const startPatchSize = app?.patches?.size ?? 0;

@@ -3,7 +3,7 @@ import { findingCodeSite } from './finding-site.js';
 import { groupReportRows, reportPreset, reportSections, structuralReason } from './auto-report-view.js';
 import { missingText, proofText, reasonText as candidateReason } from '../narrate.js';
 import { regionContainingAddress } from '../binary/region-lookup.js';
-import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget, openAddressInPseudocode } from './product.js';
+import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget, openAddressInPseudocode, requiresAssemblyView } from './product.js';
 import { createProductSurfaceQueries, isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner, functionTabPath } from './registry.js';
 import { h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, tabRail, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText } from './primitives.js';
@@ -618,8 +618,7 @@ function claimCodeSite(app, claim) {
 
 function openClaimCode(app, router, site) {
   const architecture = String(app.store?.get?.('architecture') || '').toLowerCase();
-  // Pseudo-C is ARM64 only; elsewhere the instruction itself is the code.
-  if (architecture && architecture !== 'arm64' && architecture !== 'aarch64') return router.navigate(`/code/${site.address.toString()}`);
+  if (requiresAssemblyView(architecture)) return router.navigate(`/code/${site.address.toString()}`);
   if (site.address === site.functionStart) return router.navigate(functionTabPath(site.functionStart, 'pseudocode'));
   return openAddressInPseudocode(app, router, site.address, { functionStart:site.functionStart });
 }

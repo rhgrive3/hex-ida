@@ -1,3 +1,4 @@
+import { X86_64_DECOMPILE_MAX_BYTES } from '../core/hex-engine-bridge.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { regionContainingAddress, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from '../binary/region-lookup.js';
 import { ProductRouter, createChildTaskScope } from './router.js';
@@ -3433,6 +3434,30 @@ function evidenceSubtitle(item) {
   return bits.join(' · ');
 }
 
+// REG-X86-DISPLAY: the interactive query has its own variable-width path.
+// Other architectures must still stop before the fixed-width ARM64 route.
+export function requiresAssemblyView(currentArch) {
+  return !!currentArch && currentArch !== 'arm64' && currentArch !== 'aarch64' && currentArch !== 'x86_64';
+}
+
+// REG-X86-ASSEMBLY-PAGES (tests/ui/pseudocode-offthread-decompile.test.mjs):
+// A complete function can span several query pages even within the byte cap.
+export async function loadX86Assembly(analysisQueries, addr, signal) {
+  const snapshot = await analysisQueries.snapshot({ signal });
+  const rows = [];
+  while (!signal?.aborted) {
+    const offset = rows.length;
+    const { completeness, value, page } = await analysisQueries.instructions(
+      snapshot, { functionId:addr }, { offset, limit:5000 }, { signal });
+    if (signal?.aborted || completeness !== 'complete' || !Array.isArray(value)) return null;
+    if (page?.offset !== offset || offset + value.length > X86_64_DECOMPILE_MAX_BYTES) return null;
+    rows.push(...value);
+    if (page.next == null) return rows.length === page.total ? rows : null;
+    if (!value.length || page.next !== rows.length) return null;
+  }
+  return null;
+}
+
 function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   const rawAddrParam = route.params?.address;
   let addr = safeNonNegativeBigInt(rawAddrParam);
@@ -3442,11 +3467,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     return { root: s.root };
   }
   if (addr == null) addr = currentFunctionAddr(app);
-  // Pseudo-C is ARM64 only. The message alone left a beginner with nothing to
-  // press on an x86 file; offer the assembly of the same function.
+  // Keep the same function accessible even without a pseudocode producer.
   const unsupportedPseudocodeState = () => emptyState(
     text('このアーキテクチャの疑似Cは未対応です', 'Pseudocode is unavailable for this architecture'),
-    text('疑似Cへの変換は、いまは ARM64 だけに対応しています。ほかの CPU の命令を ARM64 として読み違えないよう、表示を止めています。', 'The Semantic Decompiler currently targets ARM64; Hex will not reinterpret another CPU as ARM64.'),
+    text('疑似Cは ARM64 と一部の x86_64 関数で表示できます。この関数はアセンブリで確認できます。', 'Pseudo-C is available for ARM64 and selected x86_64 functions. You can read this function in Assembly.'),
     uiButton(text('アセンブリで読む', 'Read the assembly'), {
       cls: 'ui-secondary-action',
       onClick: () => { if (addr != null) router.navigate('/code/' + addr.toString()); },
@@ -4593,7 +4617,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
 
     try {
       const currentArch = String(app.store?.get?.('architecture') || app.store?.get?.('capability')?.architecture || '').toLowerCase();
-      if (currentArch && currentArch !== 'arm64' && currentArch !== 'aarch64') {
+      if (requiresAssemblyView(currentArch)) {
         content.replaceChildren(unsupportedPseudocodeState());
         return;
       }
@@ -4692,6 +4716,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         const makeAssemblyPane = () => createAssemblyPane({
           text,
           load: async () => {
+            if (currentArch === 'x86_64') {
+              return loadX86Assembly(app.analysisQueries, addr, localSignal);
+            }
             let model = res.value?.model;
             if (!model?.instructions?.length) model = (await app.analyzeFunctionAt?.(addr))?.model;
             slotComments = await loadSlotCommentsForApp(app, model, { signal: localSignal });

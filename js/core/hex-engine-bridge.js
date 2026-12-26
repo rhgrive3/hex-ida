@@ -9185,7 +9185,7 @@ function resolveX86_64AbiId(abiId, abi) {
   return fromAbi != null ? fromAbi : 0;
 }
 
-const X86_64_DECOMPILE_MAX_BYTES = 32768;
+export const X86_64_DECOMPILE_MAX_BYTES = 32768;
 
 export function wasmDecompileX86_64Function({
   bytes,
