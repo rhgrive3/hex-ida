@@ -3,14 +3,42 @@
  * user found and changed. Only recorded facts are written; nothing is inferred.
  */
 import { recordFallback } from '../core/wasm-telemetry.js';
+import { cachedProductStrings, canonicalClaimFields, canonicalClaimVerdict, isUnmappedFileRegion, reportHasGaps } from '../analysis/query/product-surface.js';
 import { goalLabel } from '../goals.js';
 import { libraryInfoAt, isFoldable } from '../analysis/library-code.js';
 
-const VERDICT_TEXT = {
+const PIN_VERDICTS = {
   confirmed: ['確認済み', 'Confirmed'],
   likely: ['可能性が高い', 'Likely'],
   ambiguous: ['候補あり', 'Ambiguous'],
 };
+
+const VERDICT_TEXT = {
+  ...PIN_VERDICTS,
+  contradicted: ['矛盾あり', 'Contradicted'],
+  supported: ['裏付けあり', 'Supported'],
+  inconclusive: ['結論なし', 'Inconclusive'],
+  unknown: ['不明', 'Unknown'],
+};
+
+// REG-DEVICE-REPORT-12 (tests/investigation-report.test.mjs): limit reads
+// before filtering sparse indexes or escaping binary strings. The user's
+// own notes and patch bytes have separate tables and do not use these caps.
+const FUNCTION_LIMIT = 1024;
+const STRING_LIMIT = 256;
+const STRING_SAMPLE = 1024;
+const FINDING_LIMIT = 100;
+const CAPTION_LIMIT = 256;
+function caption(value) {
+  if (typeof value !== 'string') return '';
+  return value.length > CAPTION_LIMIT ? value.slice(0, CAPTION_LIMIT).replace(/[\uD800-\uDBFF]$/, '') + '…' : value;
+}
+function address(value) {
+  if (typeof value === 'string' && (value.length > 32 || !/^(?:0[xX][0-9a-fA-F]+|[0-9]+)$/.test(value.trim()))) return null;
+  if (typeof value !== 'string' && typeof value !== 'bigint' && !Number.isSafeInteger(value)) return null;
+  const addr = toBig(value);
+  return addr != null && addr >= 0n && addr <= 0xFFFFFFFFFFFFFFFFn ? addr : null;
+}
 
 function toBig(value) {
   if (typeof value === 'bigint') return value;
@@ -45,47 +73,203 @@ function reasonText(reason) {
   if (typeof reason.detail === 'string' && reason.detail) return reason.detail;
   if (reason.detail && typeof reason.detail === 'object') {
     const d = reason.detail;
-    const concrete = d.text || d.string || d.name || d.field || d.fromName || d.toName || d.vendor || d.algo || '';
-    const base = String(reason.code || reason.kind || '');
+    const concrete = caption(d.text || d.string || d.name || d.field || d.fromName || d.toName || d.vendor || d.algo);
+    const base = caption(reason.code || reason.kind);
     if (concrete && base) return `${base}: ${concrete}`;
-    if (concrete) return String(concrete);
+    if (concrete) return concrete;
   }
-  return String(reason.kind || reason.code || '');
+  return caption(reason.kind || reason.code);
 }
 
 function targetOf(app, pin) {
   const top = pin?.top || null;
   if (!top) return null;
   if (top.kind === 'field' && top.className && top.field) {
-    return { kind: 'field', label: `${top.className}.${String(top.field.name || '').replace(/^_/, '') || '?'}`, addr: null };
+    return { kind: 'field', label: `${caption(top.className)}.${caption(top.field.name).replace(/^_/, '') || '?'}`, addr: null };
   }
-  const addr = toBig(top.addr ?? top.function ?? top.address);
+  const addr = address(top.addr ?? top.function ?? top.address ?? top.functionAddr);
   if (addr == null) return null;
   return { kind: 'function', label: top.name || nameAt(app, addr), addr };
+}
+
+// REG-DEVICE-REPORT-12B (tests/investigation-report.test.mjs): the menu can
+// open during the first string batch. Never launch or cancel work for export,
+// and never finish a delayed download against a different binary or slice.
+export async function waitForReportStrings(app, timeoutMs = 1500) {
+  const file = app.store.get('fileInfo');
+  const slice = app.store.get('sliceIndex');
+  const backend = app.backend;
+  const gen = backend?.gen;
+  let timer;
+  try {
+    await Promise.race([app.stringsBusy, new Promise(resolve => { timer = setTimeout(resolve, timeoutMs); })]);
+  } catch {
+    recordFallback('investigation-report:strings-unavailable');
+  } finally {
+    clearTimeout(timer);
+  }
+  return !app.store.get('fileLoading') && file === app.store.get('fileInfo')
+    && slice === app.store.get('sliceIndex') && backend === app.backend && gen === backend?.gen;
+}
+
+function referenced(item) {
+  return item?.status === 'referenced' || (Array.isArray(item?.users) && item.users.length > 0);
+}
+
+function stringAddress(item) {
+  const addr = address(item?.addr ?? item?.address);
+  if (item?.address != null && item?.addr != null && addr !== address(item.address)) return null;
+  return addr;
+}
+
+function collectIndex(app, { recorded, references }) {
+  const starts = app?.symbols?.funcs;
+  const hasFunctions = Array.isArray(starts) || starts instanceof BigUint64Array;
+  const index = app?.stringIndex ?? app?.store?.get?.('strings') ?? app?.strings;
+  const complete = index?.complete !== false && !index?.truncated;
+  let source = Array.isArray(index) ? { rows: index, total: index.length, complete } : null;
+  const cached = cachedProductStrings(app, STRING_SAMPLE, !!source?.total && complete);
+  if (cached && (!source?.total || (!complete && (cached.total > source.total || cached.complete)))) source = cached;
+  if (!hasFunctions && !source && !recorded.length) return null;
+  const functions = [];
+  const strings = [];
+  let partialFunctions = app?.symbols?.functionStartsComplete === false
+    || app?.symbols?.functionDiscovery?.complete === false || app?.symbols?.functionDiscovery?.capped || !!app?.functionsBusy;
+  let partialStrings = !source?.complete || (!!cached?.matches.length && !cached.complete);
+  for (let i = 0; hasFunctions && i < Math.min(starts.length, FUNCTION_LIMIT); i++) {
+    const addr = address(starts[i]);
+    if (addr == null) { partialFunctions = true; continue; }
+    functions.push({ addr, text: caption(nameAt(app, addr)) });
+  }
+  // Place already recorded references and Explorer hits before a bounded
+  // sample. A function's deep-analysis text carries no string address.
+  const seen = new Set();
+  const add = (item, allowTextOnly = false) => {
+    if (item?.region?.stringMetadata || isUnmappedFileRegion(item?.region)) return;
+    const addr = stringAddress(item);
+    const textOnly = allowTextOnly && typeof item === 'string';
+    const text = caption(textOnly ? item : item?.text);
+    if ((addr == null && !textOnly) || !text) { partialStrings = true; return; }
+    const key = JSON.stringify([addr?.toString(), text]);
+    if (seen.has(key) || seen.size > STRING_LIMIT) return;
+    seen.add(key);
+    if (strings.length < STRING_LIMIT) strings.push({ addr, text });
+  };
+  const ordinary = [];
+  for (let i = 0; source && i < Math.min(source.rows.length, STRING_SAMPLE); i++) {
+    const item = source.rows[i];
+    const matched = typeof item?.text === 'string' && item.text.length <= CAPTION_LIMIT
+      && references.get(stringAddress(item))?.has(item.text);
+    if (referenced(item) || matched) recorded.push(item);
+    else ordinary.push(item);
+  }
+  // REG-DEVICE-REPORT-12C (tests/investigation-report.test.mjs): either
+  // source can fill all 256 rows. Share the slots, then use any remaining
+  // space for the longer list. Duplicates still consume only one slot.
+  const matches = cached?.matches || [];
+  for (let i = 0; i < Math.max(recorded.length, matches.length); i++) {
+    if (i < recorded.length) add(recorded[i], true);
+    if (i < matches.length) add(matches[i]);
+  }
+  const prioritized = strings.length > 0;
+  for (const item of ordinary) add(item);
+  const total = source?.total ?? (strings.length ? seen.size : null);
+  return {
+    functions: { rows: functions, total: hasFunctions ? starts.length : null, partial: !!partialFunctions, limit: FUNCTION_LIMIT },
+    strings: { rows: strings, total, partial: !!partialStrings, limit: STRING_LIMIT,
+      prioritized, omitted: seen.size > STRING_LIMIT || source?.total > STRING_SAMPLE },
+  };
 }
 
 function collectFindings(app) {
   const out = [];
   const seen = new Set();
+  const report = app?.autoReport?.report;
+  let partial = reportHasGaps(report) || report?.partial === true || report?.complete === false
+    || report?.completeness === 'partial';
+  const valid = item => {
+    // REG-DEVICE-REPORT-12C (tests/investigation-report.test.mjs): an
+    // address of "garbage" must not turn into an addressless confirmation.
+    // A pin's .function can be a nested alternative, not an address (#2528).
+    const locations = [item.addr, item.address, item.functionAddr, item.top?.addr,
+      item.top?.address, item.top?.functionAddr, item.top?.function];
+    if (!item.top || typeof item.function !== 'object') locations.push(item.function);
+    if (locations.some(value => value != null && address(value) == null)) {
+      partial = true;
+      return false;
+    }
+    // The canonical validator checks each evidence ID. Decline oversized
+    // imported lists rather than validate only a prefix and claim success.
+    if (item?.evidenceIds?.length > 256 || !canonicalClaimFields(item)) {
+      partial = true;
+      return false;
+    }
+    return true;
+  };
+  const recorded = [];
+  const references = new Map();
+  const remember = strings => {
+    if (!Array.isArray(strings) || recorded.length > STRING_LIMIT) return;
+    for (const item of strings.slice(0, 16)) if (item) recorded.push(item);
+  };
   const push = (goal, pin) => {
     // #9993: only recorded verdict categories belong in findings.
-    if (!goal || !pin?.top || !Object.hasOwn(VERDICT_TEXT, pin.verdict)) return;
+    if (!goal || !pin?.top || typeof pin.verdict !== 'string' || !Object.hasOwn(PIN_VERDICTS, pin.verdict)) return;
     const target = targetOf(app, pin);
     if (!target) return;
-    const key = `${goal.id ?? goalLabel(goal)}|${target.label}`;
+    target.label = caption(target.label);
+    const label = caption(typeof goal === 'string' ? goal : goalLabel(goal) || goal.text || goal.id);
+    const key = JSON.stringify([caption(goal.id) || label, target.addr?.toString(), target.label]);
     if (seen.has(key)) return;
     seen.add(key);
+    remember(pin.top.strings);
+    const reasons = pin.top.reasons || pin.reasons;
     out.push({
-      goal: goalLabel(goal),
+      goal: label,
       verdict: pin.verdict,
       target,
-      reasons: (pin.top.reasons || pin.reasons || []).map(reasonText).filter(Boolean).slice(0, 3),
+      reasons: Array.isArray(reasons) ? reasons.slice(0, 12).map(reasonText).map(caption).filter(Boolean).slice(0, 3) : [],
     });
   };
   const ctx = app?.lastGoalContext;
-  if (ctx?.goal && ctx?.pinpoint) push(ctx.goal, ctx.pinpoint);
-  for (const g of app?.autoReport?.report?.goals || []) push(g?.goal, g?.pinned);
-  return out;
+  if (ctx?.goal && ctx?.pinpoint && valid(ctx.pinpoint)) push(ctx.goal, ctx.pinpoint);
+  remember(ctx?.candidate?.strings);
+  const visit = (rows, add) => {
+    if (!Array.isArray(rows)) return;
+    if (rows.length > FINDING_LIMIT) partial = true;
+    for (const item of rows.slice(0, FINDING_LIMIT)) if (item && valid(item)) add(item);
+  };
+  visit(report?.goals, g => {
+    if (g.pinned && valid(g.pinned)) push(g.goal, g.pinned);
+    remember(g.best?.strings);
+  });
+  visit(report?.pinned, pin => push(pin.goal, pin));
+  visit(report?.confirmed, pin => push(pin.goal, pin));
+  visit(report?.findings ?? report?.results, item => {
+    const goal = caption(item.title || item.label || item.id);
+    const label = caption(item.text || item.name);
+    if (!goal && !label) return;
+    // REG-DEVICE-REPORT-12D (tests/investigation-report.test.mjs): a
+    // referenced constant's text can be a generated description. Only
+    // prioritize matching indexed literals, never emit the finding as one.
+    // Skip oversized keys so matching never hashes unbounded input.
+    const addr = stringAddress(item);
+    if (addr != null && referenced(item) && typeof item.text === 'string' && item.text.length <= CAPTION_LIMIT
+        && !item.region?.stringMetadata && !isUnmappedFileRegion(item.region)) {
+      if (!references.has(addr)) references.set(addr, new Set());
+      references.get(addr).add(item.text);
+    }
+    out.push({
+      goal, verdict: canonicalClaimVerdict(item),
+      target: { label, addr: address(item.top?.addr ?? item.top?.address ?? item.top?.functionAddr
+        ?? item.top?.function ?? item.addr ?? item.address ?? item.functionAddr ?? item.function) },
+      reasons: [item.status, item.summary || item.description || item.detail].map(caption).filter(Boolean),
+    });
+  });
+  if (Array.isArray(report?.deep)) {
+    for (const fn of report.deep.slice(0, FINDING_LIMIT)) remember(fn?.strings);
+  }
+  return { rows: out, partial, recorded, references };
 }
 
 function collectFunctions(app) {
@@ -135,10 +319,11 @@ function collectPatches(app) {
 
 /** @param {any} app @param {any} [opts] */
 export function collectReport(app, opts = {}) {
-  const { now } = (opts && typeof opts === 'object') ? opts : {};
+  const { now, includeIndex = true } = (opts && typeof opts === 'object') ? opts : {};
   const safeNow = (now instanceof Date && Number.isFinite(now.getTime())) ? now : new Date();
   const info = app?.store?.get?.('fileInfo') || {};
   const sliceIndex = app?.store?.get?.('sliceIndex');
+  const findings = collectFindings(app);
   const slice = Array.isArray(info.slices) ? info.slices[sliceIndex] : null;
   return {
     file: {
@@ -148,7 +333,9 @@ export function collectReport(app, opts = {}) {
       size: info.size != null && Number.isFinite(Number(info.size)) ? Number(info.size) : null,
     },
     generatedAt: safeNow.toISOString(),
-    findings: collectFindings(app),
+    findings: findings.rows,
+    partialFindings: findings.partial,
+    index: includeIndex ? collectIndex(app, findings) : null,
     functions: collectFunctions(app),
     patches: collectPatches(app),
   };
@@ -175,16 +362,23 @@ export function reportMarkdown(model, opts = {}) {
   const functions = Array.isArray(model.functions) ? model.functions : [];
   const patches = Array.isArray(model.patches) ? model.patches : [];
   model = { ...model, file, findings, functions, patches, generatedAt: model.generatedAt ?? '' };
-  const md = (s) => String(s ?? '').replace(/[\\`*_[\]<>|#()!]/g, (c) => '\\' + c).replace(/\r\n|\r|\n/g, ' ');
-  const mdCode = (s) => String(s ?? '').replace(/`/g, "'").replace(/\|/g, '\\|').replace(/\r\n|\r|\n/g, ' ');
+  const singleLine = (s) => String(s ?? '').replace(/\r\n|[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, ' ');
+  // REG-DEVICE-REPORT-12B: GFM renders ~~state~~ as deleted text and
+  // decodes &copy; unless both the delimiter and entity opener are escaped.
+  const md = (s) => singleLine(s).replace(/&(?=[#a-zA-Z])/g, '&amp;').replace(/[~\\`*_[\]<>|#()!]/g, (c) => '\\' + c);
+  const mdCode = (s) => singleLine(s).replace(/`/g, "'").replace(/\|/g, '\\|');
   const out = [];
   out.push(`# ${md(model.file.name || 'Hex')} — ${L('調査レポート', 'Investigation report', ja)}`);
   out.push('');
   out.push(`- ${L('形式', 'Format', ja)}: ${md([model.file.format, model.file.architecture].filter(Boolean).join(' · '))}`);
   if (model.file.size != null) out.push(`- ${L('サイズ', 'Size', ja)}: ${model.file.size.toLocaleString()} bytes`);
   out.push(`- ${L('作成', 'Created', ja)}: ${md(model.generatedAt)}`);
-  if (model.findings.length) {
+  if (model.findings.length || model.index || model.partialFindings) {
     out.push('', `## ${L('調べた結果', 'Findings', ja)}`, '');
+    if (!model.findings.length && !model.partialFindings) out.push(L('調査結果はまだ記録されていません。', 'No findings recorded yet.', ja));
+    if (model.partialFindings) out.push(L('調査結果は一部のみです。', 'Partial findings only.', ja), '');
+  }
+  if (model.findings.length) {
     out.push(`| ${L('目的', 'Goal', ja)} | ${L('答え', 'Answer', ja)} | ${L('判定', 'Verdict', ja)} | ${L('根拠', 'Evidence', ja)} |`, '|---|---|---|---|');
     for (const f of model.findings) {
       const target = f.target.addr != null ? `${md(f.target.label)} (\`${hex(f.target.addr)}\`)` : md(f.target.label);
@@ -206,7 +400,31 @@ export function reportMarkdown(model, opts = {}) {
     out.push(`| ${L('アドレス', 'Address', ja)} | ${L('ファイル位置', 'File offset', ja)} | ${L('元', 'Before', ja)} | ${L('後', 'After', ja)} | ${L('メモ', 'Label', ja)} |`, '|---|---|---|---|---|');
     for (const p of model.patches) out.push(`| \`${hex(p.addr)}\` | \`${hex(p.offset)}\` | \`${mdCode(p.before)}\` | \`${mdCode(p.after)}\` | ${md(p.label)} |`);
   }
-  if (!model.findings.length && !model.functions.length && !model.patches.length) out.push('', md(L(EMPTY_REPORT_TEXT[0], EMPTY_REPORT_TEXT[1], ja)));
+  const writeIndex = (section, heading, column, unavailable) => {
+    const count = section.total == null ? '' : ` (${section.rows.length})`;
+    out.push('', `## ${heading}${count}`, '');
+    if (section.total == null) { out.push(unavailable); return; }
+    if (section.partial) out.push(L('索引は一部のみです。', 'Partial index.', ja), '');
+    if (section.prioritized && section.omitted) out.push(L(
+      `記録された文字列と検索結果を優先し、最大 ${section.limit} 件を掲載しています。`,
+      `Limited to ${section.limit} strings, with recorded references and search matches first.`, ja), '');
+    else if (section.total > section.limit && section.omitted !== false) out.push(L(
+      `索引 ${section.total} 件のうち先頭 ${section.limit} 件が対象です。`,
+      `Limited to the first ${section.limit} of ${section.total} index entries.`, ja), '');
+    if (!section.rows.length) return;
+    out.push(`| ${L('アドレス', 'Address', ja)} | ${column} |`, '|---|---|');
+    for (const row of section.rows) {
+      const location = row.addr == null ? '—' : '`' + hex(row.addr) + '`';
+      out.push(`| ${location} | ${md(row.text)} |`);
+    }
+  };
+  if (model.index) {
+    writeIndex(model.index.functions, L('関数', 'Functions', ja), L('名前', 'Name', ja),
+      L('関数の索引はまだありません。', 'The function index is not available yet.', ja));
+    writeIndex(model.index.strings, L('文字列', 'Strings', ja), L('文字列', 'Text', ja),
+      L('「索引」の「文字列」を開いてから再度書き出してください。', 'Open Strings in Explorer, then export again.', ja));
+  }
+  if (!model.index && !model.partialFindings && !model.findings.length && !model.functions.length && !model.patches.length) out.push('', md(L(EMPTY_REPORT_TEXT[0], EMPTY_REPORT_TEXT[1], ja)));
   out.push('');
   return out.join('\n');
 }
@@ -227,8 +445,11 @@ export function reportHtml(model, opts = {}) {
   const parts = [];
   parts.push(`<h1>${esc(title)}</h1>`);
   parts.push(`<p class="meta">${esc([model.file.format, model.file.architecture].filter(Boolean).join(' · '))}${model.file.size != null ? ` · ${esc(model.file.size.toLocaleString())} bytes` : ''} · ${esc(model.generatedAt)}</p>`);
-  if (model.findings.length) {
+  if (model.findings.length || model.partialFindings) {
     parts.push(`<h2>${esc(L('調べた結果', 'Findings', ja))}</h2>`);
+    if (model.partialFindings) parts.push(`<p>${L('調査結果は一部のみです。', 'Partial findings only.', ja)}</p>`);
+  }
+  if (model.findings.length) {
     parts.push(table([L('目的', 'Goal', ja), L('答え', 'Answer', ja), L('判定', 'Verdict', ja), L('根拠', 'Evidence', ja)], model.findings.map((f) => {
       const verdictPair = Object.hasOwn(VERDICT_TEXT, f.verdict) ? VERDICT_TEXT[f.verdict] : ['未確認', 'Unverified'];
       return `<tr><td>${esc(f.goal)}</td><td>${esc(f.target.label)}${f.target.addr != null ? ` <code>${esc(hex(f.target.addr))}</code>` : ''}</td><td><span class="v v-${esc(f.verdict)}">${esc(L(...verdictPair, ja))}</span></td><td>${f.reasons.map(esc).join('<br>')}</td></tr>`;
@@ -247,7 +468,7 @@ export function reportHtml(model, opts = {}) {
     parts.push(`<h2>${esc(L('パッチ', 'Patches', ja))}</h2>`);
     parts.push(table([L('アドレス', 'Address', ja), L('ファイル位置', 'File offset', ja), L('元', 'Before', ja), L('後', 'After', ja), L('メモ', 'Label', ja)], model.patches.map((p) => `<tr><td><code>${esc(hex(p.addr))}</code></td><td><code>${esc(hex(p.offset))}</code></td><td><code>${esc(p.before)}</code></td><td><code>${esc(p.after)}</code></td><td>${esc(p.label)}</td></tr>`)));
   }
-  if (!model.findings.length && !model.functions.length && !model.patches.length) parts.push(`<p>${esc(L(EMPTY_REPORT_TEXT[0], EMPTY_REPORT_TEXT[1], ja))}</p>`);
+  if (!model.partialFindings && !model.findings.length && !model.functions.length && !model.patches.length) parts.push(`<p>${esc(L(EMPTY_REPORT_TEXT[0], EMPTY_REPORT_TEXT[1], ja))}</p>`);
   const css = ':root{color-scheme:light dark;--fg:#1c2321;--bg:#f7f5ef;--line:#d9d5ca;--mut:#5f6b67;--acc:#1f6b57}'
     + '@media (prefers-color-scheme:dark){:root{--fg:#e6ece9;--bg:#101918;--line:#2a3633;--mut:#9aa8a3;--acc:#5cc2a3}}'
     + 'body{margin:0 auto;max-width:960px;padding:24px 16px;font:15px/1.6 system-ui,-apple-system,"Hiragino Sans",sans-serif;color:var(--fg);background:var(--bg)}'
@@ -261,7 +482,7 @@ export function reportHtml(model, opts = {}) {
 
 export function reportFile(app, format = 'html', opts = {}) {
   const { ja = true, now } = /** @type {any} */ ((opts && typeof opts === 'object') ? opts : {});
-  const model = collectReport(app, { now });
+  const model = collectReport(app, { now, includeIndex: format === 'md' });
   const base = String(model.file.name || 'hex').replace(/[\u0000-\u001F\u007F]/g, '').replace(/[\\/:*?"<>|]+/g, '_').replace(/^\.+/, '').replace(/\.\.+/g, '_').trim() || 'hex';
   if (format === 'md') {
     return { name: `${base}-report.md`, blob: new Blob([reportMarkdown(model, { ja })], { type: 'text/markdown;charset=utf-8' }) };

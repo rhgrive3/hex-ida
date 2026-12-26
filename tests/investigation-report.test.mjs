@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createProductSurfaceQueries } from '../js/analysis/query/product-surface.js';
+import { createAnalysisSnapshot } from '../js/analysis/query/snapshot.js';
+import { SymbolIndex } from '../js/symbols.js';
 import { BookmarkStore } from '../js/cache/delta-session.js';
 import { NoteStore } from '../js/names.js';
-import { collectReport, reportHtml, reportMarkdown } from '../js/ui/investigation-report.js';
+import { collectReport, reportHtml, reportMarkdown, reportFile } from '../js/ui/investigation-report.js';
 // Keep the two caption-formatting audit rows exercised by the registered suite.
 import '../docs/audit/repro-pr-9993-caption-format.mjs';
 
@@ -111,4 +114,357 @@ test('#9993: array and scalar bookmark tags keep their first occurrence and orde
   assert.equal(model.functions[3].name, 'sub_40');
   assert.ok(reportHtml(model).includes('#summer #fruit #fresh #market'));
   assert.ok(reportMarkdown(model).includes('\\#summer \\#fruit \\#fresh \\#market'));
+});
+
+// REG-DEVICE-REPORT-12: arm64.elf had 21 functions, but exporting before
+// adding a note wrote just the header and "Nothing recorded yet."
+test('Markdown downloads include the loaded indexes and recorded results alongside edits', async () => {
+  const app = fakeApp();
+  app.symbols = new SymbolIndex({
+    funcs: new BigUint64Array([0n, 0x1000n, 0x2000n]),
+    addrs: new BigUint64Array([0n, 0x1000n, 0x2000n]),
+    names: ['main', 'old', 'addCoins'], kinds: new Uint8Array([1, 1, 1]),
+    functionStartsComplete: true,
+  });
+  app.symbols.rename(0x1000n, 'current');
+  app.stringIndex = [
+    { addr: 1n, text: '.text', region: { section: '.shstrtab', mapped: false } },
+    { addr: 0x705n, text: 'HEX-TEST-SECRET-42', region: { section: '.rodata', read: true } },
+  ];
+  app.autoReport.report.findings = [
+    { id: 'label', text: 'caption', addr: 0x705n, status: 'referenced', users: [], confidence: 1 },
+    { title: 'Saved finding', address: 0x3000n, verdict: 'contradicted', summary: 'Evidence differs' },
+  ];
+  const file = reportFile(app, 'md', { ja: false });
+  assert.equal(file.name, 'game_bin-report.md');
+  const md = await file.blob.text();
+  assert.match(md, /## Functions\b/);
+  assert.ok(md.includes('| `0x0` | main |'));
+  assert.ok(md.includes('| `0x1000` | current |'));
+  assert.match(md, /## Strings\b/);
+  assert.ok(md.includes('| `0x705` | HEX-TEST-SECRET-42 |'));
+  assert.doesNotMatch(md, /\.text|Nothing recorded yet/);
+  assert.match(md, /## Findings[\s\S]*addCoins.*Likely/);
+  assert.match(md, /label.*caption.*Unverified.*referenced/);
+  assert.doesNotMatch(md.split('## Strings')[1], /caption/);
+  assert.match(md, /Saved finding.*0x3000.*Contradicted.*Evidence differs/);
+  assert.match(md, /## Names and notes[\s\S]*2行目 \\\| pipe/);
+  assert.match(md, /## Patches[\s\S]*C0 03 5F D6.*1F 20 03 D5.*nop/);
+  const ja = reportMarkdown(collectReport(app));
+  assert.match(ja, /## 関数/);
+  assert.match(ja, /## 文字列/);
+  assert.match(ja, /## 調べた結果/);
+});
+
+test('Markdown reads a bounded Explorer snapshot without rescanning or crossing slices', async () => {
+  const snapshot = createAnalysisSnapshot({ binaryId: 'report-test', analysisEpoch: 1 });
+  let calls = 0;
+  const state = { sliceIndex: 0, regions: [{ id: 'r', section: '.rodata', size: 32n, vmAddr: 0n, cstrings: true }] };
+  const app = {
+    analysisQueries: { snapshot: async () => snapshot },
+    backend: { gen: 1, binaryId: 'report-test', strings: async request => {
+      calls++;
+      return { complete: true, scannedBytes: request.maxBytes, results: [{ addr: 0n, text: 'from Explorer' }] };
+    } },
+    store: { get: k => state[k] }, symbols: { funcs: [16n] },
+  };
+  await createProductSurfaceQueries(app).strings(snapshot);
+  const md = () => reportMarkdown(collectReport(app), { ja: false });
+  assert.match(md(), /from Explorer/);
+  assert.match(md(), /No findings recorded/);
+  state.sliceIndex = 1;
+  assert.doesNotMatch(md(), /from Explorer/);
+  state.sliceIndex = 0;
+  app.backend.gen++;
+  assert.doesNotMatch(md(), /from Explorer/);
+  app.backend.gen--;
+  app.backend.binaryId = 'another-file';
+  assert.doesNotMatch(md(), /from Explorer/);
+  assert.equal(calls, 1);
+});
+
+test('Markdown bounds input reads and cell sizes and reports partial, unavailable and malformed data', () => {
+  const hostile = '<b> | \r\n## header\u2028![link](x) `tick`\u0000' + 'x'.repeat(100_000);
+  const sparse = entry => {
+    const rows = new Array(1_000_000);
+    rows[0] = entry;
+    Object.defineProperty(rows, 5000, { get() { throw new Error('unbounded scan'); } });
+    return rows;
+  };
+  const app = {
+    symbols: { funcs: sparse(0n), nameAt: () => hostile, functionStartsComplete: false },
+    stringIndex: Object.assign(sparse({ addr: 0n, text: hostile }), { complete: false }),
+    autoReport: { report: {
+      goals: sparse({ goal: { free: true, text: 'query' }, pinned: {
+        verdict: 'likely', top: { addr: 0n, name: 'target', reasons: sparse(hostile) },
+      } }),
+      findings: sparse({ title: 'observation', summary: hostile }),
+    } },
+  };
+  const md = reportMarkdown(collectReport(app), { ja: false });
+  assert.ok(md.length < 12000);
+  assert.ok(md.includes('\\<b\\> \\|  \\#\\# header \\!\\[link\\]\\(x\\) \\`tick\\`'));
+  assert.doesNotMatch(md, /[\r\u0000\u2028]|\n## header|\[object Object\]/);
+  assert.match(md, /Partial/i);
+  assert.match(md, /1000000/);
+  assert.match(md, /…/);
+  const empty = reportMarkdown(collectReport({
+    symbols: { funcs: [null, true, -1n, ' ', {}, Number.MAX_SAFE_INTEGER + 1] },
+    stringIndex: Object.assign([], { complete: false }),
+    autoReport: { report: { goals: {}, findings: [null] } },
+  }), { ja: false });
+  assert.doesNotMatch(empty, /`0x|Nothing recorded yet/);
+  assert.match(empty, /## Strings[\s\S]*partial/i);
+  assert.match(reportMarkdown(collectReport({ symbols: { funcs: [32n] } }), { ja: false }), /Explorer/);
+});
+
+test('Markdown distinguishes capped output from incomplete producer data and preserves repeated pin addresses', () => {
+  const pin = addr => ({ goal: { free: true, text: 'query' }, verdict: 'likely', top: { addr, name: 'same' } });
+  const app = {
+    symbols: { funcs: BigUint64Array.from({ length: 1025 }, (_, i) => BigInt(i)), functionStartsComplete: true },
+    stringIndex: Array.from({ length: 257 }, (_, i) => ({ addr: i, text: 'row ' + i })),
+    autoReport: { report: { pinned: [pin(0n), pin(0n), pin(1n)], completeness: { complete: false } } },
+  };
+  const model = collectReport(app);
+  assert.deepEqual(model.findings.map(f => f.target.addr), [0n, 1n]);
+  const md = reportMarkdown(model, { ja: false });
+  assert.match(md, /Partial findings only/);
+  assert.match(md, /first 1024 of 1025/);
+  assert.match(md, /first 256 of 257/);
+  assert.match(md, /row 255/);
+  assert.doesNotMatch(md, /row 256|Partial index/);
+  app.symbols.funcs = app.symbols.funcs.slice(0, 1024);
+  app.stringIndex.pop();
+  assert.doesNotMatch(reportMarkdown(collectReport(app), { ja: false }), /Limited to/);
+});
+
+// REG-DEVICE-REPORT-12B: a filtered hit after 256 rows used to disappear
+// on export, even though the Explorer query had already returned the text.
+test('recent Explorer matches and referenced strings precede the bounded index sample', async () => {
+  const snapshot = createAnalysisSnapshot({ binaryId: 'large', analysisEpoch: 3 });
+  const regions = [{ id: 'r', section: '.rodata', size: 45n * 1024n * 1024n, vmAddr: 0n, cstrings: true }];
+  let calls = 0;
+  const results = Array.from({ length: 256 }, (_, i) => ({ addr: BigInt(i * 16), text: 'ordinary ' + i }));
+  results.push({ addr: 4096n, text: 'last match' });
+  const app = {
+    analysisQueries: { snapshot: async () => snapshot },
+    backend: { gen: 3, binaryId: 'large', strings: async request => {
+      calls++;
+      return { complete: false, scannedBytes: request.maxBytes, results };
+    } },
+    store: { get: k => k === 'regions' ? regions : null },
+    stringIndex: [...results.slice(0, 256), { addr: 12288n, text: 'recorded string' }],
+    lastGoalContext: { candidate: { strings: [{ addr: 8192n, text: 'goal reference' }] } },
+    autoReport: { report: { findings: [
+      { id: 'tag', addr: 12288n, text: 'recorded string', status: 'referenced', users: [{ addr: 32n }] },
+    ] } },
+  };
+  const found = await createProductSurfaceQueries(app).strings(snapshot, { text: 'last match' });
+  assert.equal(found.value[0].text, 'last match');
+  const before = calls;
+  const strings = collectReport(app).index.strings;
+  assert.equal(calls, before);
+  assert.equal(strings.rows.length, 256);
+  for (const text of ['last match', 'goal reference', 'recorded string']) {
+    assert.ok(strings.rows.slice(0, 3).some(r => r.text === text), text);
+  }
+  assert.ok(strings.partial);
+  app.stringIndex.pop();
+  const withoutLiteral = collectReport(app);
+  assert.ok(!withoutLiteral.index.strings.rows.some(r => r.text === 'recorded string'));
+  assert.ok(withoutLiteral.findings.some(f => f.target.label === 'recorded string'));
+  app.backend.gen++;
+  assert.ok(!collectReport(app).index.strings.rows.some(r => r.text === 'last match'));
+});
+
+test('loaded strings after unmapped metadata and direct references survive a full prefix', () => {
+  const rows = Array.from({ length: 256 }, (_, i) => ({ addr: i, text: 'noise', region: { mapped: false } }));
+  rows.push({ addr: 0x705n, text: 'mapped' });
+  assert.deepEqual(collectReport({ stringIndex: rows }).index.strings.rows, [{ addr: 0x705n, text: 'mapped' }]);
+  const dense = Array.from({ length: 256 }, (_, i) => ({ addr: i, text: 'ordinary ' + i }));
+  dense.push({ addr: 0x706n, text: 'referenced', status: 'referenced' });
+  const sample = collectReport({ stringIndex: dense }).index.strings;
+  assert.equal(sample.rows.length, 256);
+  assert.equal(sample.rows[0].text, 'referenced');
+  const app = {
+    lastGoalContext: { candidate: { strings: [{ addr: 0x705n, text: 'mapped' }] } },
+    autoReport: { report: { deep: [{ addr: 2048n, strings: ['already seen'] }] } },
+  };
+  const md = reportMarkdown(collectReport(app), { ja: false });
+  assert.match(md, /## Strings[\s\S]*0x705.*mapped/);
+  assert.match(md, /\| — \| already seen \|/);
+  assert.doesNotMatch(md, /0x800|Open Strings in Explorer/);
+});
+
+test('reports and canonical Results agree about invalid claims and incomplete coverage', async () => {
+  const snapshot = createAnalysisSnapshot({ binaryId: 'results', analysisEpoch: 1 });
+  const app = { analysisQueries: { snapshot: async () => snapshot }, autoReport: {} };
+  for (const incomplete of [
+    { stats: { capped: true } }, { stats: { statsComplete: false } }, { unexamined: ['coins'] },
+    { truncated: true }, { completeness: { complete: false } },
+    ...[{ confidence: 1.01 }, { confidence: '1' }, { claimId: '' }, { evidenceIds: [null] }].map(bad =>
+      ({ findings: [{ title: 'malformed', verdict: 'confirmed', ...bad }] })),
+  ]) {
+    app.autoReport.report = incomplete;
+    const result = await createProductSurfaceQueries(app).claims(snapshot);
+    assert.equal(result.completeness, 'partial');
+    assert.equal(result.value.length, 0);
+    const model = collectReport(app);
+    for (const render of [reportHtml, reportMarkdown]) {
+      const rendered = render(model, { ja: false });
+      assert.doesNotMatch(rendered, /malformed|Confirmed|Nothing recorded yet/);
+      assert.match(rendered, /Partial findings/);
+    }
+  }
+  app.autoReport.report = { pinned: [{ goal: 'invalid', top: { addr: 0n }, verdict: 'confirmed', confidence: -1 }] };
+  assert.deepEqual(collectReport(app).findings, []);
+});
+
+test('GFM cells protect literal strikethrough markers and named and numeric entities', () => {
+  const literal = '~~state~~ &copy; &#169; &#xA9; | <tag>';
+  const md = reportMarkdown(collectReport({ stringIndex: [{ addr: 1n, text: literal }] }), { ja: false });
+  assert.ok(md.includes('\\~\\~state\\~\\~ &amp;copy; &amp;\\#169; &amp;\\#xA9; \\| \\<tag\\>'));
+});
+
+test('fresh downloads wait only for an existing scan and stop if its file changes', async () => {
+  const report = await import('../js/ui/investigation-report.js');
+  const state = { fileInfo: {}, sliceIndex: 0 };
+  const app = {
+    store: { get: key => state[key] }, backend: { gen: 1 },
+    ensureStrings: () => assert.fail('export must not launch analysis'),
+  };
+  app.stringsBusy = Promise.resolve().then(() => { app.stringIndex = [{ addr: 16n, text: 'ready' }]; });
+  assert.equal(await report.waitForReportStrings(app), true);
+  assert.match(await report.reportFile(app, 'md').blob.text(), /ready/);
+  app.stringIndex = null;
+  for (const change of [() => state.sliceIndex++, () => app.backend.gen++, () => { state.fileInfo = {}; }]) {
+    app.stringsBusy = Promise.resolve().then(change);
+    assert.equal(await report.waitForReportStrings(app), false);
+  }
+  app.stringsBusy = new Promise(() => {});
+  assert.equal(await report.waitForReportStrings(app, 1), true);
+  assert.equal(app.stringIndex, null);
+});
+
+// REG-DEVICE-REPORT-12C: a broken imported address must not become a
+// seemingly valid addressless confirmation. A missing address is legitimate.
+test('explicit malformed finding addresses are omitted and both downloads disclose the gap', async () => {
+  const bad = { title: 'bad claim', verdict: 'confirmed' };
+  for (const fields of [
+    { address: 'garbage' }, { addr: -1n }, { functionAddr: '  ' }, { function: true },
+    { address: Number.MAX_SAFE_INTEGER + 1 }, { address: '0x10000000000000000' },
+    { addr: 0n, address: 'garbage' }, { address: {} }, { top: { addr: 'garbage' } },
+  ]) {
+    const app = { autoReport: { report: { findings: [{ ...bad, ...fields }] } } };
+    for (const format of ['md', 'html']) {
+      const text = await reportFile(app, format, { ja: false }).blob.text();
+      assert.doesNotMatch(text, /bad claim|Confirmed/);
+      assert.match(text, /Partial findings/);
+    }
+  }
+  const model = collectReport({ autoReport: { report: { findings: [
+    { title: 'no location', verdict: 'confirmed' },
+    { title: 'null location', address: null, verdict: 'confirmed' },
+    { title: 'zero', address: 0, verdict: 'confirmed' },
+    { title: 'maximum', address: '0xFFFFFFFFFFFFFFFF', verdict: 'confirmed' },
+  ] } } });
+  assert.equal(model.partialFindings, false);
+  assert.deepEqual(model.findings.map(f => f.target.addr), [null, null, 0n, 0xFFFFFFFFFFFFFFFFn]);
+  assert.equal(model.findings.filter(f => f.verdict === 'confirmed').length, 4);
+  const references = collectReport({ lastGoalContext: { candidate: { strings: [
+    { addr: 'garbage', text: 'bad reference' }, { address: 0, text: 'valid reference' },
+  ] } } });
+  assert.deepEqual(references.index.strings.rows, [{ addr: 0n, text: 'valid reference' }]);
+  assert.equal(references.index.strings.partial, true);
+});
+
+test('a full Explorer page cannot displace recorded goal references from the string budget', async () => {
+  const snapshot = createAnalysisSnapshot({ binaryId: 'full-page', analysisEpoch: 1 });
+  const regions = [{ id: 'r', cstrings: true, vmAddr: 0n, size: 8192n }];
+  const results = Array.from({ length: 256 }, (_, i) => ({ addr: BigInt(i * 16), text: 'match ' + i }));
+  const app = {
+    analysisQueries: { snapshot: async () => snapshot },
+    backend: { gen: 1, binaryId: snapshot.binaryId, strings: async request =>
+      ({ complete: true, scannedBytes: request.maxBytes, results }) },
+    store: { get: k => k === 'regions' ? regions : null },
+    lastGoalContext: { candidate: { strings: [{ addr: 4096n, text: 'goal reference' }, results[0]] } },
+  };
+  const page = await createProductSurfaceQueries(app).strings(snapshot, { text: 'match' }, { limit: 256 });
+  assert.equal(page.value.length, 256);
+  const strings = collectReport(app).index.strings;
+  assert.equal(strings.rows.length, 256);
+  assert.ok(strings.rows.some(row => row.text === 'goal reference' && row.addr === 4096n));
+  assert.equal(strings.rows.filter(row => row.text === 'match 0').length, 1);
+  assert.equal(strings.rows.filter(row => row.text.startsWith('match ')).length, 255);
+  assert.equal(strings.omitted, true);
+  app.stringIndex = [{ addr: 5010n, text: 'indexed reference' }];
+  app.autoReport = { report: { findings: [{ addr: 5010n, text: 'indexed reference', status: 'referenced' }] } };
+  const withFinding = collectReport(app).index.strings.rows;
+  assert.ok(withFinding.some(row => row.text === 'indexed reference'));
+  assert.ok(withFinding.some(row => row.text === 'goal reference'));
+  assert.equal(withFinding.filter(row => row.text.startsWith('match ')).length, 254);
+});
+
+// REG-DEVICE-REPORT-12D: generated constant labels have the same reference
+// fields as string findings. Only actual string sources can supply literals.
+test('REG-DEVICE-REPORT-12D generated descriptions stay under Findings', () => {
+  const findings = [
+    { id: 'crypto', level: 'high', text: 'AES S-box (aes) [.rodata]', addr: 16n,
+      actionable: true, status: 'referenced', users: [{ addr: 80n }] },
+    { id: 'other', text: 'generated description', addr: 32n, users: [{ addr: 80n }] },
+    { id: 'string', text: 'no location', status: 'referenced' },
+    { id: 'string', text: 'metadata', addr: 48n, status: 'referenced' },
+  ];
+  const app = { autoReport: { report: { findings } }, stringIndex: [
+    { addr: 32n, text: 'actual literal' },
+    { addr: 48n, text: 'metadata', region: { stringMetadata: true } },
+  ] };
+  const report = collectReport(app);
+  assert.deepEqual(report.findings.map(f => f.target.label), findings.map(f => f.text));
+  const [before, strings] = reportMarkdown(report, { ja: false }).split('## Strings');
+  assert.match(before, /## Findings[\s\S]*AES S-box/);
+  assert.match(strings, /actual literal/);
+  assert.doesNotMatch(strings, /AES S-box|generated description|no location|metadata/);
+  assert.deepEqual(report.index.strings.rows, [{ addr: 32n, text: 'actual literal' }]);
+  assert.equal(collectReport({ autoReport: app.autoReport }).index, null);
+});
+
+test('REG-DEVICE-REPORT-12D malformed string locations cannot supply literal rows', () => {
+  const bad = [
+    { text: 'missing address' }, { addr: 'bad', text: 'invalid' },
+    { addr: 0n, address: 1n, text: 'conflicting' },
+    { addr: 0n, address: 'bad', text: 'invalid alias' },
+    { addr: 2n, text: { label: 'not a string' } },
+    { addr: 4n, text: 'unmapped', region: { mapped: false } },
+  ];
+  const literal = { addr: 0n, address: '0x0', text: 'mapped' };
+  const app = {
+    stringIndex: [...bad, literal],
+    lastGoalContext: { candidate: { strings: [...bad, literal] } },
+    autoReport: { report: { deep: [{ strings: ['text only'] }] } },
+  };
+  const strings = collectReport(app).index.strings;
+  assert.deepEqual(strings.rows, [{ addr: 0n, text: 'mapped' }, { addr: null, text: 'text only' }]);
+  assert.equal(strings.partial, true);
+});
+
+test('REG-DEVICE-REPORT-12D only exact indexed references receive priority', () => {
+  const prefix = 'a'.repeat(256);
+  const app = {
+    stringIndex: [
+      ...Array.from({ length: 256 }, (_, addr) => ({ addr, text: 'ordinary' })),
+      { addr: 256, text: prefix + 'x' }, { addr: 257, text: 'other address' },
+      { addr: 258, text: 'literal' }, { addr: 259, text: 'fake users' },
+    ],
+    autoReport: { report: { results: [
+      { addr: 256, text: prefix + 'y', status: 'referenced' },
+      { addr: 500, text: 'other address', status: 'referenced' },
+      { address: '0x102', text: 'literal', users: [{ addr: 80n }] },
+      { addr: 259, text: 'fake users', users: { length: 1 } },
+    ] } },
+  };
+  const rows = collectReport(app).index.strings.rows;
+  assert.deepEqual(rows[0], { addr: 258n, text: 'literal' });
+  assert.equal(rows.length, 256);
+  assert.ok(rows.slice(1).every(row => row.text === 'ordinary'));
 });

@@ -196,6 +196,7 @@ function newStringState(app, snapshot = null, { epochReset = false } = {}) {
     complete: targets.length === 0,
     truncationReason: null,
     epochReset,
+    recentMatches: [],
     inFlight: null,
   };
 }
@@ -216,6 +217,16 @@ function stringState(app, snapshot = null) {
     STRING_STATES.set(app, state);
   }
   return state;
+}
+
+// REG-DEVICE-REPORT-12 (tests/investigation-report.test.mjs): Explorer
+// may have rows before app.stringIndex exists. A synchronous export must
+// neither scan nor borrow a previous binary, generation or slice's table.
+export function cachedProductStrings(app, limit, matchesOnly = false) {
+  const state = STRING_STATES.get(app);
+  if (!state || state.key !== canonicalSliceStateDimension(app)) return null;
+  const rows = matchesOnly ? [] : state.table.sliceRows(0, pageOf({ limit }).limit);
+  return { rows, total: state.table.length, complete: state.complete, matches: state.recentMatches };
 }
 
 function waitForShared(entry, signal) {
@@ -340,6 +351,22 @@ function canonicalClaimEvidenceIds(value) {
   return ids;
 }
 
+// REG-DEVICE-REPORT-12B: Results and downloaded reports must agree on
+// invalid confidence, claim IDs and evidence IDs, and on coverage gaps.
+export function canonicalClaimFields(item, index = 0) {
+  const claimId = canonicalClaimId(item, index);
+  const confidence = canonicalClaimConfidence(item?.confidence);
+  const evidenceIds = canonicalClaimEvidenceIds(item?.evidenceIds);
+  if (claimId == null || confidence === undefined || evidenceIds == null) return null;
+  return { claimId, confidence, evidenceIds };
+}
+
+export function reportHasGaps(report) {
+  return report?.truncated === true || report?.completeness?.complete === false
+    || report?.stats?.capped === true || report?.stats?.statsComplete === false
+    || (Array.isArray(report?.unexamined) && report.unexamined.length > 0);
+}
+
 function claimRows(report, snapshot) {
   const structured = [
     ...(Array.isArray(report?.confirmed) ? report.confirmed : []),
@@ -363,13 +390,13 @@ function claimRows(report, snapshot) {
     // assessment object, not an address. Keep legacy scalar addresses.
     const raw = item?.top?.addr ?? item?.addr ?? item?.address ?? item?.functionAddr ?? item?.function;
     const address = ['string', 'number', 'bigint'].includes(typeof raw) ? raw : null;
-    let claimId = canonicalClaimId(item, index);
-    const confidence = canonicalClaimConfidence(item?.confidence);
-    const evidenceIds = canonicalClaimEvidenceIds(item?.evidenceIds);
-    if (claimId == null || confidence === undefined || evidenceIds == null) {
+    const fields = canonicalClaimFields(item, index);
+    if (!fields) {
       invalidCount++;
       continue;
     }
+    const { confidence, evidenceIds } = fields;
+    let { claimId } = fields;
     if (seen.has(claimId) && item?.claimId == null && item?.id && Array.isArray(item.users)) {
       let suffix = index;
       const category = claimId;
@@ -497,6 +524,13 @@ export function createProductSurfaceQueries(app) {
       const globallyComplete = state.complete === true;
       const next = offset + value.length < totalMatches || (!globallyComplete && value.length === limit) ? offset + value.length : null;
       await assertCurrentSnapshot(app, snapshot, options);
+      // REG-DEVICE-REPORT-12B (tests/investigation-report.test.mjs): the first
+      // hit for a query can be far beyond the export sample. Keep only its
+      // bounded first page with this validated slice, without a second search.
+      if (needle && offset === 0) {
+        state.recentMatches = value.slice(0, 256).map(({ addr, text, region }) =>
+          ({ addr, text: text.slice(0, 257), region }));
+      }
       const scannedRegions = Math.min(state.cursor.regionIndex, state.totalRegions);
       const partiallyScanned = state.cursor.byteOffset > 0 && state.cursor.regionIndex < state.targets.length
         ? [state.targets[state.cursor.regionIndex].id]
@@ -547,8 +581,7 @@ export function createProductSurfaceQueries(app) {
       const value = rows.slice(offset, offset + limit);
       const sourceInvalid = projected.invalidCount > 0;
       const unexamined = Array.isArray(report.unexamined) ? report.unexamined.length : 0;
-      const reportIncomplete = report?.truncated === true || report.completeness?.complete === false
-        || report.stats?.capped === true || report.stats?.statsComplete === false || unexamined > 0;
+      const reportIncomplete = reportHasGaps(report);
       const incomplete = sourceInvalid || reportIncomplete;
       await assertCurrentSnapshot(app, snapshot, options);
       return queryEnvelope(snapshot, value, incomplete ? 'partial' : 'complete', {

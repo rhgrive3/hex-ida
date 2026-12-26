@@ -50,7 +50,7 @@ import { machOObjectDecompileRequiresLink, resolveUserFunctionPrototype } from '
 import { askAiMenuItem, functionAiItems } from '../ai/interaction/contextual.js';
 import { productDescriptor } from '../platform/product-descriptor.js';
 import * as explorerIndex from './explorer-index.js';
-import { reportFile } from './investigation-report.js';
+import { reportFile, waitForReportStrings } from './investigation-report.js';
 import { setSyncAddress, syncAddressFor, highlightGraphNode } from './view-sync.js';
 import { findEntryPaths } from '../analysis/entry-paths.js';
 import { getCanonicalCounts } from './canonical-counts.js';
@@ -5816,8 +5816,9 @@ async function exportProjectFromProduct(app) {
   try { const blob=await app.exportProjectFile(); downloadBlob(blob,(app.store.get('fileInfo')?.name||'analysis')+'.hexproj'); toast(text('プロジェクトを書き出しました。','Project exported.')); }
   catch(error){toast(formatProjectError(error, i18nLang()));}
 }
-function exportReportFromProduct(app, format) {
+async function exportReportFromProduct(app, format) {
   if (guardFileLoading(app)) return;
+  if (format === 'md' && !app.stringIndex && app.stringsBusy && !(await waitForReportStrings(app))) return;
   try { const { blob, name } = reportFile(app, format, { ja: ja() }); downloadBlob(blob, name); markMission(app, 'report'); toast(text('レポートを書き出しました。', 'Report exported.')); }
   catch (error) { toast(text('レポートを書き出せませんでした。', 'Could not export the report.')); console.error(error); }
 }
