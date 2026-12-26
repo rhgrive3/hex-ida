@@ -1593,6 +1593,32 @@ void test_arm64_wasm_layout_and_aliases() {
       assert(r.reg_count == 1 && r.bytes == t.bytes);
       assert(r.regs[0].bank == (!strcmp(name,"void *") ? RegBank::GP : RegBank::FP));
     }
+    // PR #10198: a tag named vector does not change integer members to SIMD.
+    MemberDesc pair[2]{};
+    for (unsigned i = 0; i < 2; ++i) {
+      pair[i].type_name = "uint64_t";
+      pair[i].bits = 64;
+      pair[i].bytes = pair[i].alignment = 8;
+      pair[i].byte_offset = i * 8;
+    }
+    t = {};
+    t.type_name = "struct vector";
+    t.bits = 128;
+    t.bytes = 16;
+    t.alignment = 8;
+    t.has_explicit_bytes = t.has_layout = true;
+    t.members = pair;
+    t.member_count = 2;
+    p.ret = t;
+    const auto check_pair = [&r] {
+      assert(r.aggregate && r.abi_class == AbiClass::AGGREGATE && r.reg_count == 2);
+      assert(r.regs[0].bank == RegBank::GP && r.regs[0].index == 0);
+      assert(r.regs[1].bank == RegBank::GP && r.regs[1].index == 1);
+    };
+    classify_call_return(abi, p, r);
+    check_pair();
+    classify_function_return(abi, p, r);
+    check_pair();
     MemberDesc fields[3]{};
     for (unsigned i=0;i<3;++i) {
       fields[i].type_name = "float";

@@ -474,7 +474,7 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
       if (target === 'arm64-darwin') assert.equal(expected.arguments[0].extension, 'zero-extend-to-32');
       assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, target, vector), expected);
     }
-    for (const [type, bits] of [['float_t', 32], ['double_t', 64]]) {
+    for (const [type, bits] of [['float_t', 32], ['double_t', 64], ['simd_float4', 128]]) {
       const proto = {args:[{type, bits}], returnType:type, returnBits:bits, returnsValue:true};
       for (const operation of ['classifyArguments','classifyCallReturn','classifyFunctionReturn']) {
         const vector = {id:type,operation,input:
@@ -483,6 +483,17 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
         assert.equal(expected.arguments?.[0].reg ?? expected.reg, 'v0');
         assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, target, vector), expected);
       }
+    }
+    // PR #10198: even a complete SIMD keyword can be a struct tag.
+    const pair = {type:'struct vector', bits:128, bytes:16, alignment:8,
+      members:[0,8].map(byteOffset => ({type:'uint64_t', bits:64, bytes:8, alignment:8, byteOffset}))};
+    const proto = {...pair, args:[pair], returnType:pair.type, returnBits:128, returnsValue:true};
+    for (const operation of ['classifyArguments','classifyCallReturn','classifyFunctionReturn']) {
+      const vector = {id:'vector-tag', operation, input:
+        operation === 'classifyFunctionReturn' ? {functionPrototype:proto} : {callPrototype:proto}};
+      const expected = executeJsClassifier(plugin, vector);
+      assert.deepEqual(expected.arguments?.[0].regs ?? expected.regs, ['x0','x1']);
+      assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, target, vector), expected);
     }
     for (const last of ['float','int',null]) {
       const members = ['float','float',last].map((type, i) =>
@@ -497,6 +508,33 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
         assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, target, vector), expected);
       }
     }
+  }
+  // PR #10198: signed aliases, explicit overrides, and unrelated identifiers.
+  const narrow = [
+    [{type:'int_least8_t',bits:8}, true], [{type:'int_least16_t',bits:16}, true],
+    [{type:'int_fast8_t',bits:8}, true], [{type:'int_fast16_t',bits:16}, true],
+    [{type:'const int_fast8_t',bits:8}, true], [{type:'short',bits:16}, true],
+    [{type:'signed char',bits:8}, true], [{type:'__int16',bits:16}, true],
+    [{type:'InternalId',bits:16}, false], [{type:'uint_least8_t',bits:8}, false],
+    [{type:'int_fast16_t_extra',bits:16}, false], [{type:'unsigned short int',bits:16}, false],
+    [{type:'int_least8_t',bits:8,signed:false}, false], [{type:'InternalId',bits:16,signed:true}, true],
+  ];
+  for (const [param, signed] of narrow) {
+    const vector = {id:param.type, operation:'classifyArguments', input:{callPrototype:{args:[param]}}};
+    const expected = executeJsClassifier(DARWIN_ARM64_ABI, vector);
+    assert.equal(expected.arguments[0].extension, signed ? 'sign-extend-to-32' : 'zero-extend-to-32', param.type);
+    assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, 'arm64-darwin', vector), expected);
+  }
+  for (const [flags, regs] of [
+    [{swiftThrows:false,swift_throws:true}, ['x21']],
+    [{swiftAsync:false,swift_async:true}, ['x22']],
+    [{throws:false,swift_throws:true,async:false,swift_async:true}, ['x21','x22']],
+    [{swift_throws:'true',swift_async:1}, []],
+  ]) {
+    const vector = {id:'swift-snake-case', operation:'classifyArguments', input:{callPrototype:{args:[], ...flags}}};
+    const expected = executeJsClassifier(DARWIN_SWIFT_ARM64_ABI, vector);
+    assert.deepEqual(expected.srcs.map(src => src.reg), regs);
+    assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, 'arm64-darwin-swift', vector), expected);
   }
   // B10-001: distinct Swift aliases are affirmative even when another key is false.
   for (const flags of [{swiftThrows:false,throws:true}, {swiftAsync:false,async:true},
