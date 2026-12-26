@@ -414,10 +414,13 @@ test('identifier and address inputs turn off iOS capitalisation and autocorrect'
 
 test('解説 keeps one-line rows where the architecture has no notes', () => {
   const layout = (arch, size) => CodeViewer.prototype._notesLayoutFor.call({
-    showNotes: true, fixedInstructionSize: () => size, architectureId: () => arch,
+    showNotes: true, region: {}, mode: 'asm', isVariableAsm: CodeViewer.prototype.isVariableAsm,
+    fixedInstructionSize: () => size, architectureId: () => arch,
   });
   assert.equal(layout('arm64', 4), true);
-  assert.equal(layout('x86_64', null), false);
+  assert.equal(layout('x86_64', null), true);
+  assert.equal(layout('unknown', null), false);
+  assert.equal(layout('riscv64', null), false);
   // A viewer built before the file opened still assumes 4-byte rows; the
   // architecture alone must keep x86-64 compact.
   assert.equal(layout('x86_64', 4), false);

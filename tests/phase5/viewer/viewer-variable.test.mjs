@@ -102,3 +102,42 @@ test('selection exposes real address/length truth for variable rows',async()=>{
   assert.equal(range.count,3);assert.equal(range.startAddress,viewer.rowAddress(1));assert.equal(range.endAddress,viewer.rowAddress(3));assert.ok(range.endLength>=1&&range.endLength<=15);assert.equal(range.endExclusive,range.endAddress+BigInt(range.endLength));
   viewer.dispose();
 });
+
+test('REG-X86-NOTES: decoded variable rows use localized notes and respect user comments', async () => {
+  const { lang, setLang } = await import('../../../js/i18n.js');
+  const previous = lang();
+  installDom();
+  const backend = makeViewerBackend();
+  const viewer = new CodeViewer({ viewport:viewport(), rows:rows(), backend });
+  try {
+    viewer.setRegion({ id:'x86', vmAddr:0x1000n, size:64n, disasm:true, capability:backend.platformInfo.capability });
+    await settle();
+    const entry = viewer.variableRows[0];
+    const decoded = { architecture:'x86_64', opcodeName:'nop', detailAvailable:true };
+    viewer.variableRows = [{ ...entry, decoded }];
+    setLang('en');
+    viewer.setNotes(true);
+    viewer._render();
+    const painted = viewer.pool[0];
+    assert.match(painted._nt.nodeValue, /Do nothing/);
+    viewer.variableRows = [{ ...entry, decoded:{ ...decoded, opcodeName:'call', detail:{ operands:[{ type:'memory' }] } } }];
+    viewer._paintVariableRow(painted, 0, 0);
+    assert.match(painted._nt.nodeValue, /address is stored in memory/);
+    viewer.variableRows = [{ ...entry, decoded }];
+    setLang('ja');
+    viewer._paintVariableRow(painted, 0, 0);
+    assert.match(painted._nt.nodeValue, /何もしない/);
+    viewer.commentFor = () => 'user';
+    viewer._paintVariableRow(painted, 0, 0);
+    assert.equal(painted._nt.nodeValue, '// user');
+    viewer.commentFor = null;
+    for (const change of [{ detailAvailable:false }, { opcodeName:'unsupported' }, { architecture:'arm64' }]) {
+      viewer.variableRows = [{ ...entry, decoded:{ ...decoded, ...change } }];
+      viewer._paintVariableRow(painted, 0, 0);
+      assert.equal(painted._nt.nodeValue, '');
+    }
+  } finally {
+    viewer.dispose();
+    setLang(previous);
+  }
+});

@@ -13,7 +13,7 @@ import { addrText, bytesHex, bytesAscii, mnemonicClass } from './format.js';
 import { EMPTY_INDEX } from './symbols.js';
 import { lang } from './i18n.js';
 import { uiRoot } from './ui-root.js';
-import { instructionCategory, instructionNote, isImmediateBranchInstruction, supportsBeginnerInstructionNotes } from './viewer/architecture-presentation.js';
+import { instructionCategory, instructionNote, variableInstructionNote, isImmediateBranchInstruction, supportsBeginnerInstructionNotes } from './viewer/architecture-presentation.js';
 import { VariableInstructionIndex } from './viewer/variable-instruction-index.js';
 
 const WINDOW_PX = 6_000_000;
@@ -258,7 +258,9 @@ export class CodeViewer {
   }
 
   _notesLayoutFor() {
-    return !!(this.showNotes && this.fixedInstructionSize() && supportsBeginnerInstructionNotes(this.architectureId()));
+    if (!this.showNotes) return false;
+    if (this.isVariableAsm()) return this.architectureId() === 'x86_64';
+    return !!this.fixedInstructionSize() && supportsBeginnerInstructionNotes(this.architectureId());
   }
   _applyRowHeight() {
     const root = uiRoot();
@@ -1426,7 +1428,12 @@ export class CodeViewer {
     if(this._notesLayout&&this.mode==='asm'){
       const fnName=isFnStart?(prettyName(this.symbols.nameAt(address))||''):'';if(el._fn!==fnName){el._f.textContent=fnName?fnName:'';el._fn=fnName;}
       const blkName=blk?.title||'';if(el._sblkName!==blkName){el._bt.textContent=blkName?blkName:'';el._sblkName=blkName;}
-      let note=userComment;if(!note&&mn&&mn!=='…'&&mn!=='???'&&fixedCtx)note=this._cachedNoteFor(row,arch,address,mn,ops,fixedCtx);if(el._note!==note){el._nt.nodeValue=note;el._note=note;}
+      let note = userComment;
+      if (!note && !patch && mn && mn !== '…' && mn !== '???') {
+        if (fixedCtx) note = this._cachedNoteFor(row, arch, address, mn, ops, fixedCtx);
+        else if (isVarAsm) note = variableInstructionNote(arch, this.variableRows[row]?.decoded);
+      }
+      if (el._note !== note) { el._nt.nodeValue = note; el._note = note; }
     }else if((userComment||inlineFn)&&this.mode==='asm'){
       if(el._fn!==inlineFn){el._f.textContent=inlineFn?inlineFn:'';el._fn=inlineFn;}
       if(el._sblkName!==''){el._bt.textContent='';el._sblkName='';}

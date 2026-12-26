@@ -23,7 +23,7 @@ import { rangeCopyMenu } from './rangecopy.js';
 import { askAiMenuItem, instructionAiItems, stringAiItems } from './ai/interaction/contextual.js';
 import { t, isJa, pick } from './i18n.js';
 import { explain, operandNotes, categoryLabel, isBranch, isCall } from './arm64.js';
-import { supportsBeginnerInstructionNotes } from './viewer/architecture-presentation.js';
+import { supportsBeginnerInstructionNotes, variableInstructionNote } from './viewer/architecture-presentation.js';
 import { GLOSSARY, searchGlossary } from './glossary.js';
 import { CHAPTERS, codeLines, loadProgress, saveProgress } from './learn.js';
 import { analyzeFunctionCached, describeFunction, supportsArm64SemanticAnalysis } from './analyze.js';
@@ -1053,7 +1053,8 @@ function renderDetail(app, sheet, root, d, row, region) {
       return null;
     },
   };
-  const e = canExplain ? explain(mn, ops, d.address, ctx) : null;
+  const caption = canAsm && !d.patched ? variableInstructionNote(architecture, d.decoded) : '';
+  const e = canExplain ? explain(mn, ops, d.address, ctx) : caption ? { title:caption } : null;
 
   /* 見出し: アドレスと、関数の中の位置 */
   const head = el('div', 'det-head');
@@ -1173,7 +1174,7 @@ function renderDetail(app, sheet, root, d, row, region) {
     }
 
     /* 部品の意味 */
-    const notes = operandNotes(mn, ops);
+    const notes = canExplain ? operandNotes(mn, ops) : [];
     if (notes.length) {
       const b4 = block(t('detail.operands'));
       const ul = list();
