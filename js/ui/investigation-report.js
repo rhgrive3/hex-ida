@@ -341,6 +341,30 @@ export function collectReport(app, opts = {}) {
   };
 }
 
+// Both download formats use the same row counts, limits and coverage notes.
+function indexSections(index, ja) {
+  if (!index) return [];
+  const sections = [];
+  const add = (section, title, column, unavailable) => {
+    const notes = [];
+    const count = section.total == null ? '' : ` (${section.rows.length})`;
+    sections.push({ heading: title + count, column, notes, rows: section.rows });
+    if (section.total == null) { notes.push(unavailable); return; }
+    if (section.partial) notes.push(L('索引は一部のみです。', 'Partial index.', ja));
+    if (section.prioritized && section.omitted) notes.push(L(
+      `記録された文字列と検索結果を優先し、最大 ${section.limit} 件を掲載しています。`,
+      `Limited to ${section.limit} strings, with recorded references and search matches first.`, ja));
+    else if (section.total > section.limit && section.omitted !== false) notes.push(L(
+      `索引 ${section.total} 件のうち先頭 ${section.limit} 件が対象です。`,
+      `Limited to the first ${section.limit} of ${section.total} index entries.`, ja));
+  };
+  add(index.functions, L('関数', 'Functions', ja), L('名前', 'Name', ja),
+      L('関数の索引はまだありません。', 'The function index is not available yet.', ja));
+  add(index.strings, L('文字列', 'Strings', ja), L('文字列', 'Text', ja),
+      L('「索引」の「文字列」を開いてから再度書き出してください。', 'Open Strings in Explorer, then export again.', ja));
+  return sections;
+}
+
 function L(ja, en, isJa) { return isJa ? ja : en; }
 
 // REG-UI-EMPTY-REPORT (found by using the app: Export report on a freshly
@@ -400,29 +424,15 @@ export function reportMarkdown(model, opts = {}) {
     out.push(`| ${L('アドレス', 'Address', ja)} | ${L('ファイル位置', 'File offset', ja)} | ${L('元', 'Before', ja)} | ${L('後', 'After', ja)} | ${L('メモ', 'Label', ja)} |`, '|---|---|---|---|---|');
     for (const p of model.patches) out.push(`| \`${hex(p.addr)}\` | \`${hex(p.offset)}\` | \`${mdCode(p.before)}\` | \`${mdCode(p.after)}\` | ${md(p.label)} |`);
   }
-  const writeIndex = (section, heading, column, unavailable) => {
-    const count = section.total == null ? '' : ` (${section.rows.length})`;
-    out.push('', `## ${heading}${count}`, '');
-    if (section.total == null) { out.push(unavailable); return; }
-    if (section.partial) out.push(L('索引は一部のみです。', 'Partial index.', ja), '');
-    if (section.prioritized && section.omitted) out.push(L(
-      `記録された文字列と検索結果を優先し、最大 ${section.limit} 件を掲載しています。`,
-      `Limited to ${section.limit} strings, with recorded references and search matches first.`, ja), '');
-    else if (section.total > section.limit && section.omitted !== false) out.push(L(
-      `索引 ${section.total} 件のうち先頭 ${section.limit} 件が対象です。`,
-      `Limited to the first ${section.limit} of ${section.total} index entries.`, ja), '');
-    if (!section.rows.length) return;
+  for (const { heading, column, notes, rows } of indexSections(model.index, ja)) {
+    out.push('', '## ' + heading, '');
+    for (const note of notes) out.push(note, '');
+    if (!rows.length) continue;
     out.push(`| ${L('アドレス', 'Address', ja)} | ${column} |`, '|---|---|');
-    for (const row of section.rows) {
+    for (const row of rows) {
       const location = row.addr == null ? '—' : '`' + hex(row.addr) + '`';
       out.push(`| ${location} | ${md(row.text)} |`);
     }
-  };
-  if (model.index) {
-    writeIndex(model.index.functions, L('関数', 'Functions', ja), L('名前', 'Name', ja),
-      L('関数の索引はまだありません。', 'The function index is not available yet.', ja));
-    writeIndex(model.index.strings, L('文字列', 'Strings', ja), L('文字列', 'Text', ja),
-      L('「索引」の「文字列」を開いてから再度書き出してください。', 'Open Strings in Explorer, then export again.', ja));
   }
   if (!model.index && !model.partialFindings && !model.findings.length && !model.functions.length && !model.patches.length) out.push('', md(L(EMPTY_REPORT_TEXT[0], EMPTY_REPORT_TEXT[1], ja)));
   out.push('');
@@ -468,7 +478,15 @@ export function reportHtml(model, opts = {}) {
     parts.push(`<h2>${esc(L('パッチ', 'Patches', ja))}</h2>`);
     parts.push(table([L('アドレス', 'Address', ja), L('ファイル位置', 'File offset', ja), L('元', 'Before', ja), L('後', 'After', ja), L('メモ', 'Label', ja)], model.patches.map((p) => `<tr><td><code>${esc(hex(p.addr))}</code></td><td><code>${esc(hex(p.offset))}</code></td><td><code>${esc(p.before)}</code></td><td><code>${esc(p.after)}</code></td><td>${esc(p.label)}</td></tr>`)));
   }
-  if (!model.partialFindings && !model.findings.length && !model.functions.length && !model.patches.length) parts.push(`<p>${esc(L(EMPTY_REPORT_TEXT[0], EMPTY_REPORT_TEXT[1], ja))}</p>`);
+  for (const { heading, column, notes, rows } of indexSections(model.index, ja)) {
+    parts.push(`<h2>${esc(heading)}</h2>`);
+    for (const note of notes) parts.push(`<p>${esc(note)}</p>`);
+    if (rows.length) parts.push(table([L('アドレス', 'Address', ja), column], rows.map(row => {
+      const location = row.addr == null ? '—' : `<code>${esc(hex(row.addr))}</code>`;
+      return `<tr><td>${location}</td><td>${esc(row.text)}</td></tr>`;
+    })));
+  }
+  if (!model.index && !model.partialFindings && !model.findings.length && !model.functions.length && !model.patches.length) parts.push(`<p>${esc(L(EMPTY_REPORT_TEXT[0], EMPTY_REPORT_TEXT[1], ja))}</p>`);
   const css = ':root{color-scheme:light dark;--fg:#1c2321;--bg:#f7f5ef;--line:#d9d5ca;--mut:#5f6b67;--acc:#1f6b57}'
     + '@media (prefers-color-scheme:dark){:root{--fg:#e6ece9;--bg:#101918;--line:#2a3633;--mut:#9aa8a3;--acc:#5cc2a3}}'
     + 'body{margin:0 auto;max-width:960px;padding:24px 16px;font:15px/1.6 system-ui,-apple-system,"Hiragino Sans",sans-serif;color:var(--fg);background:var(--bg)}'
@@ -482,7 +500,7 @@ export function reportHtml(model, opts = {}) {
 
 export function reportFile(app, format = 'html', opts = {}) {
   const { ja = true, now } = /** @type {any} */ ((opts && typeof opts === 'object') ? opts : {});
-  const model = collectReport(app, { now, includeIndex: format === 'md' });
+  const model = collectReport(app, { now });
   const base = String(model.file.name || 'hex').replace(/[\u0000-\u001F\u007F]/g, '').replace(/[\\/:*?"<>|]+/g, '_').replace(/^\.+/, '').replace(/\.\.+/g, '_').trim() || 'hex';
   if (format === 'md') {
     return { name: `${base}-report.md`, blob: new Blob([reportMarkdown(model, { ja })], { type: 'text/markdown;charset=utf-8' }) };

@@ -5851,7 +5851,7 @@ async function exportProjectFromProduct(app) {
 }
 async function exportReportFromProduct(app, format) {
   if (guardFileLoading(app)) return;
-  if (format === 'md' && !app.stringIndex && app.stringsBusy && !(await waitForReportStrings(app))) return;
+  if (!app.stringIndex && app.stringsBusy && !(await waitForReportStrings(app))) return;
   try { const { blob, name } = reportFile(app, format, { ja: ja() }); downloadBlob(blob, name); markMission(app, 'report'); toast(text('レポートを書き出しました。', 'Report exported.')); }
   catch (error) { toast(text('レポートを書き出せませんでした。', 'Could not export the report.')); console.error(error); }
 }

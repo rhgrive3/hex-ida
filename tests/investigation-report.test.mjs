@@ -118,6 +118,24 @@ test('#9993: array and scalar bookmark tags keep their first occurrence and orde
 
 // REG-DEVICE-REPORT-12: arm64.elf had 21 functions, but exporting before
 // adding a note wrote just the header and "Nothing recorded yet."
+test('HTML downloads include escaped function and string indexes with honest coverage', async () => {
+  const app = {
+    symbols: { funcs: [0n], nameAt: () => '<entry>', functionStartsComplete: false },
+    stringIndex: Array.from({ length: 257 }, (_, i) => ({ addr: i, text: '<script>label' + i + '</script>' })),
+    autoReport: { report: { findings: [{ title: 'Evidence record' }] } },
+  };
+  const html = await reportFile(app, 'html', { ja: false }).blob.text();
+  assert.match(html, /<h2>Functions \(1\)<\/h2>[\s\S]*Partial index\.[\s\S]*0x0[\s\S]*&lt;entry&gt;/);
+  assert.match(html, /<h2>Strings \(256\)<\/h2>[\s\S]*Limited to the first 256 of 257/);
+  assert.match(html, /&lt;script&gt;label255&lt;\/script&gt;/);
+  assert.match(html, /Evidence record/);
+  assert.doesNotMatch(html, /<script>|label256|Nothing recorded yet/);
+  const ja = await reportFile({ symbols: app.symbols }, 'html', { ja: true }).blob.text();
+  assert.match(ja, /関数 \(1\)/);
+  assert.match(ja, /「文字列」を開いて/);
+  assert.doesNotMatch(ja, /Nothing recorded yet|Partial index/);
+});
+
 test('Markdown downloads include the loaded indexes and recorded results alongside edits', async () => {
   const app = fakeApp();
   app.symbols = new SymbolIndex({
