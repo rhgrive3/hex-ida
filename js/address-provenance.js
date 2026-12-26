@@ -31,10 +31,11 @@
 
     const pageOf = new Array(32).fill(null);
     const pageAt = new Array(32).fill(-1);
-    // A loop-entry kill invalidates the merge state for address construction,
-    // but a direct memory access at that first linear visit still observes the
-    // incoming value on the preheader path.  Retain that value as an explicit,
-    // short-lived fallback instead of silently dropping the memory reference.
+    // Entry fallback can supply the first linear memory access. Only a
+    // completed address (marked by ADD) may also supply pointer arithmetic.
+    const MATERIALIZED = 1, DERIVED = 2;
+    const addressFlags = new Uint8Array(32);
+    let previousWord = 0, currentWord = 0;
     const entryFallbackOf = new Array(32).fill(null);
     const entryFallbackAt = new Array(32).fill(-1);
     // enter() advances monotonically, so normalize external boundaries once.
@@ -129,6 +130,7 @@
     function clear() {
       pageOf.fill(null);
       pageAt.fill(-1);
+      addressFlags.fill(0);
       entryFallbackOf.fill(null);
       entryFallbackAt.fill(-1);
       generation++;
@@ -140,6 +142,7 @@
       pageOf[r] = null;
       pageAt[r] = -1;
       if (!preserveEntryFallback) {
+        addressFlags[r] = 0;
         entryFallbackOf[r] = null;
         entryFallbackAt[r] = -1;
       }
@@ -156,6 +159,7 @@
       if (v == null) { kill(r); return; }
       entryFallbackOf[r] = null;
       entryFallbackAt[r] = -1;
+      addressFlags[r] = 0;
       pageOf[r] = v;
       pageAt[r] = at;
     }
@@ -171,6 +175,39 @@
       return entryFallbackOf[r];
     }
 
+    // REG-LOOP-FIRST-ADD (#10197, tests/scan-parallel-equivalence.test.mjs).
+    // ADRP; ADD X10,#128; NOP; loop: ADD X10,#1; LDRB [X10] must
+    // reference page+129 twice even though X10 changes on the back-edge.
+    // #1900/#2117: a bare page cannot start a new chain at the merge.
+    function resolvePair(pair, index) {
+      const { rn, rd } = pair;
+      // REG-PRFM-PRFOP (#10130, scan-parallel-equivalence): PRFM [x1]
+      // uses prfop and must not assign a GP destination.
+      const add = !pair.load && !pair.store && !pair.prefetch;
+      const source = base(rn, index, {
+        allowEntryFallback: pair.load || pair.store || (add && rn < 31 && rd < 31 && (addressFlags[rn] & MATERIALIZED)),
+      });
+      if (source == null) return null;
+      const full = BigInt.asUintN(64, source + pair.imm);
+      if (add) {
+        if (pageOf[rn] != null) {
+          note(rd, full, index);
+          addressFlags[rd] = MATERIALIZED;
+        } else {
+          // #6225: a derived value remains fallback-only, with the original
+          // window even for a self-ADD. Capture its birth before killing rd.
+          const born = entryFallbackAt[rn];
+          kill(rd);
+          entryFallbackOf[rd] = full;
+          entryFallbackAt[rd] = born;
+          addressFlags[rd] = MATERIALIZED | DERIVED;
+        }
+      } else if (pair.load && pair.gpDest !== false) {
+        kill(rd);
+      }
+      return full;
+    }
+
     function scanIndexAt(pc) {
       if (rangeStart == null) return null;
       const delta = pc - rangeStart;
@@ -184,7 +221,17 @@
       branchEntries.add(target);
     }
 
-    function enter(pcValue) {
+    function endFirstVisit(keepDerived) {
+      for (let r = 0; r < 32; r++) {
+        if (entryFallbackOf[r] == null) continue;
+        if (!keepDerived && (addressFlags[r] & DERIVED)) kill(r);
+        else addressFlags[r] &= ~MATERIALIZED;
+      }
+    }
+
+    function enter(pcValue, word) {
+      previousWord = currentWord;
+      currentWord = word;
       const pc = asBigInt(pcValue);
       if (pc == null) return false;
       let fullBoundary = false;
@@ -202,9 +249,16 @@
       }
       const kills = entryKills.get(pc);
       if (kills) {
+        endFirstVisit(false);
         const scanIndex = scanIndexAt(pc);
         for (const reg of kills) {
           const r = reg;
+          // #289: direct xrefs discard loop-killed pages even when
+          // adjacent. Only a completed chain may supply a first visit.
+          if (opts.materializedEntryOnly && !addressFlags[r]) {
+            kill(r);
+            continue;
+          }
           // A complete exact address chain immediately before the target is
           // part of the first linear visit to that instruction. Preserve it
           // even when a later loop-carried path redefines the same register;
@@ -244,6 +298,20 @@
       }
       if (kind === K.CONDBR) {
         const target = words.condBranchTarget(word, pc);
+        const rt = word & 31;
+        const testsPrevious = (word & 0x7e000000) === 0x34000000 && rt !== 31 && rt === (previousWord & 31);
+        // REG-LOOP-FIRST-ADD (tests/scan-parallel-equivalence.test.mjs):
+        // after three iterations of ADD X9,X9,#16 the exit cannot use +16.
+        // CBZ/CBNZ testing a fresh GP load (LDRB W11,[X10],#1; CBNZ W11)
+        // can fall through immediately, so retain it for memory uses only.
+        if (target != null && target <= pc) {
+          const freshLoad = (previousWord & 0x3fc00000) === 0x39400000 ||
+            ((previousWord & 0x3fe00c00) === 0x38400400 && ((previousWord >>> 5) & 31) !== rt);
+          endFirstVisit(testsPrevious && freshLoad);
+        } else if (testsPrevious && (previousWord & 0x3f800000) === 0x12800000) {
+          // MOVZ/MOVN; CBNZ may skip the ADD on the first iteration.
+          endFirstVisit(false);
+        }
         markForwardEntry(target, pc);
         return { barrier: false, conditional: true, target };
       }
@@ -261,7 +329,7 @@
     }
 
     return {
-      enter, note, base, kill, clear, control,
+      enter, note, base, resolvePair, kill, clear, control,
       get generation() { return generation; },
       get pendingEntries() { return branchEntries.size + entryKills.size; },
       get branchEntryCount() { return branchEntries.size; },

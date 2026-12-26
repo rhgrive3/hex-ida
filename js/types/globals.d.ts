@@ -52,6 +52,7 @@ interface HexWordsGlobal {
     [key: string]: unknown;
   } | null;
   memoryAccess(w: number): {
+    statusReg?: number;
     load?: boolean;
     store?: boolean;
     atomic?: boolean;
@@ -163,7 +164,31 @@ interface HexAddressProvenanceGlobal {
   readonly DEFAULT_WINDOW: number;
   readonly CALLER_SAVED_LAST: number;
   readonly LINK_REGISTER: number;
-  create(words: HexWordsGlobal, options?: Record<string, unknown>): Record<string, unknown>;
+  create(options?: {
+    words?: HexWordsGlobal;
+    pairWindow?: number;
+    materializedEntryOnly?: boolean;
+    rangeStart?: bigint | number;
+    rangeEnd?: bigint | number;
+    functionStarts?: Iterable<bigint | number>;
+    branchEntries?: Iterable<bigint | number>;
+    entryKills?: Iterable<readonly [bigint | number, Iterable<number>]> | null;
+  }): {
+    enter(pc: bigint, word?: number): boolean;
+    note(reg: number, value: bigint, index: number): void;
+    base(reg: number, index: number, options?: { allowEntryFallback?: boolean }): bigint | null;
+    resolvePair(pair: NonNullable<ReturnType<HexWordsGlobal['pairedOffset']>>, index: number): bigint | null;
+    kill(reg: number): void;
+    clear(): void;
+    control(word: number, pc: bigint, kind: number): {
+      barrier: boolean; target: bigint | null; call?: boolean; conditional?: boolean;
+    };
+    readonly generation: number;
+    readonly pendingEntries: number;
+    readonly branchEntryCount: number;
+    readonly pairWindow: number;
+    entryKillsSnapshot(): Map<bigint, Set<number>> | null;
+  };
 }
 declare var AddressProvenance: HexAddressProvenanceGlobal;
 

@@ -28,6 +28,9 @@ struct ProgramScanState {
   uint32_t flags;  // bit0: canonical_kinds, bit1: tag_memwrite_refs, bit2: parallel worker projection
   uint32_t valid_mask;
   uint32_t fallback_mask;
+  uint32_t materialized_mask; // Only meaningful for a live primary or fallback.
+  uint32_t derived_mask;      // First-visit ADD results among live fallbacks.
+  uint32_t previous_word;
   uint64_t page_of[32];
   uint32_t page_at[32];
   uint64_t fallback_of[32];
@@ -70,6 +73,29 @@ constexpr uint32_t kCallClobberedMask = ((1u << 19) - 1u) | (1u << 30);
 
 inline bool is_prefetch_literal(uint32_t w) {
   return (w & 0xff000000u) == 0xd8000000u;
+}
+
+// REG-LOOP-FIRST-VISIT (test_auto_scan_edges_native): MOV X10,V0.D[1]
+// (0x4e183c0a) overwrites X10 before an ADD at YWP 0x100e71aa8.
+// UMOV/SMOV have a GP destination even under the SIMD classification.
+// Discard provenance conservatively for reserved lane sizes too. Rd=31 is ZR.
+inline bool lane_writes_gp(uint32_t w) {
+  return (w & 0xbfe0ec00u) == 0x0e002c00u && (w & 31u) != 31u;
+}
+
+// REG-LOOP-FIRST-VISIT (test_auto_scan_edges_native): YWP 0x100167084
+// LDRB W11,[X10],#1; CBNZ W11,loop can fall through on the first byte.
+// Accept only a direct test of a fresh scalar GP load (unsigned immediate
+// or post-indexed, without destination/writeback overlap).
+inline bool tests_previous_result(uint32_t branch, uint32_t prev) {
+  return (branch & 0x7e000000u) == 0x34000000u && (branch & 31u) != 31u &&
+      (branch & 31u) == (prev & 31u);
+}
+
+inline bool branches_on_load(uint32_t branch, uint32_t prev) {
+  return tests_previous_result(branch, prev) &&
+      ((prev & 0x3fc00000u) == 0x39400000u ||
+       ((prev & 0x3fe00c00u) == 0x38400400u && ((prev >> 5) & 31u) != (prev & 31u)));
 }
 
 inline bool is_fp_cond_select(uint32_t w) {
@@ -425,6 +451,8 @@ void scan_chunk_impl(
 
   uint32_t active_page_mask = g_scan.valid_mask;
   uint32_t active_fallback_mask = g_scan.fallback_mask;
+  uint32_t materialized_mask = g_scan.materialized_mask;
+  uint32_t derived_mask = g_scan.derived_mask;
   uint32_t ek_cursor = g_scan.entry_kill_cursor;
   const uint32_t ek_count = g_scan.entry_kill_count;
   const bool parallel = (g_scan.flags & 4u) != 0;
@@ -455,6 +483,14 @@ void scan_chunk_impl(
     }
   };
 
+  // #10197 (test_auto_scan_edges_native): after three increments by 16,
+  // the exit load cannot refer to the first increment. Expire arithmetic
+  // at the back-edge or a nested loop, preserving older memory-only bases.
+  auto end_first_visit = [&](bool allow_memory) {
+    materialized_mask &= ~active_fallback_mask;
+    if (!allow_memory) active_fallback_mask &= ~derived_mask;
+  };
+
   for (uint32_t i = 0u; i < word_count; ++i, ++idx, pc += 4ULL) {
     while (ek_cursor < ek_count && g_entry_kill_idx[ek_cursor] < idx) {
       ++ek_cursor;
@@ -468,6 +504,7 @@ void scan_chunk_impl(
       active_fallback_mask = 0u;
       if (has_ek) ++ek_cursor;
     } else if (has_ek) {
+      end_first_visit(false);
       uint32_t km = g_entry_kill_mask[ek_cursor++] & active_page_mask;
       while (km != 0u) {
         const uint32_t r = static_cast<uint32_t>(__builtin_ctz(km));
@@ -505,6 +542,8 @@ void scan_chunk_impl(
       // ADR/ADRP discard writes to XZR; encoding 31 is not SP here.
       if (rd == 31u) continue;
       const uint32_t rd_bit = 1u << rd;
+      materialized_mask &= ~rd_bit;
+      derived_mask &= ~rd_bit;
       const uint32_t raw_imm = (((w >> 5) & 0x7ffffu) << 2) | ((w >> 29) & 3u);
       const int64_t imm = static_cast<int64_t>(static_cast<int32_t>(raw_imm << 11) >> 11);
       if ((w & 0x80000000u) != 0u) {
@@ -586,6 +625,16 @@ void scan_chunk_impl(
       uint64_t target = 0ULL;
       if (decode_cond_branch_target_inline(w, pc, &target)) {
         mark_forward(target, pc);
+        if (active_fallback_mask) {
+          const uint32_t prev = i ? words_ptr[i - 1] : g_scan.previous_word;
+          if (target <= pc) {
+            end_first_visit(branches_on_load(w, prev));
+          } else if (tests_previous_result(w, prev) && (prev & 0x3f800000u) == 0x12800000u) {
+            // REG-LOOP-FIRST-VISIT: MOVZ W11,#3; CBNZ W11,skip can
+            // bypass the first ADD. Treat MOVN the same until proven.
+            end_first_visit(false);
+          }
+        }
       }
       continue;
     }
@@ -610,17 +659,36 @@ void scan_chunk_impl(
     // pairedOffset: ADD (immediate, 64-bit) with optional LSL #12
     if ((w & 0xff800000u) == 0x91000000u) {
       const uint32_t rn = (w >> 5) & 31u;
-      if (((active_page_mask >> rn) & 1u) != 0u && idx >= page_at[rn] && (idx - page_at[rn]) <= kPairWindow) {
-        const uint32_t rd = w & 31u;
+      const uint32_t rd = w & 31u;
+      const bool primary = (active_page_mask & (1u << rn)) != 0u &&
+          idx >= page_at[rn] && idx - page_at[rn] <= kPairWindow;
+      // REG-LOOP-FIRST-VISIT (#10197, test_auto_scan_edges_native):
+      // ADRP+ADD X10; loop: ADD X10,X10,#16; LDRB [X10] observes the
+      // increment on the first visit. Keep the original fallback lifetime
+      // (#6225), never promote the result or extend a bare page (#1900).
+      const bool fallback = rn != 31u && rd != 31u &&
+          (active_fallback_mask & materialized_mask & (1u << rn)) != 0u &&
+          idx >= fallback_at[rn] && idx - fallback_at[rn] <= kPairWindow;
+      if (primary || fallback) {
         const uint32_t rd_bit = 1u << rd;
         const uint64_t imm =
             static_cast<uint64_t>((w >> 10) & 0xfffu) << (((w >> 22) & 1u) ? 12u : 0u);
-        const uint64_t full = page_of[rn] + imm;
+        const uint64_t full = (primary ? page_of[rn] : fallback_of[rn]) + imm;
         emit_ref(pc, full, 0u);
-        page_of[rd] = full;
-        page_at[rd] = idx;
-        active_page_mask |= rd_bit;
-        active_fallback_mask &= ~rd_bit;
+        materialized_mask |= rd_bit;
+        if (primary) {
+          derived_mask &= ~rd_bit;
+          page_of[rd] = full;
+          page_at[rd] = idx;
+          active_page_mask |= rd_bit;
+          active_fallback_mask &= ~rd_bit;
+        } else {
+          derived_mask |= rd_bit;
+          fallback_of[rd] = full;
+          fallback_at[rd] = fallback_at[rn];
+          active_fallback_mask |= rd_bit;
+          active_page_mask &= ~rd_bit;
+        }
         continue;
       }
     } else if ((w & 0x3b000000u) == 0x39000000u && single_transfer_size_opc_valid_inline(w)) {
@@ -722,7 +790,7 @@ void scan_chunk_impl(
       }
     }
 
-    if (((kKillLowRegKinds >> kind) & 1u) != 0u) {
+    if (((kKillLowRegKinds >> kind) & 1u) != 0u || lane_writes_gp(w)) {
       if (!writes_fp_dest_reg(w, kind) && !is_prefetch_literal(w)) {
         const uint32_t rb = 1u << (w & 0x1fu);
         active_page_mask &= ~rb;
@@ -733,6 +801,9 @@ void scan_chunk_impl(
 
   g_scan.valid_mask = active_page_mask;
   g_scan.fallback_mask = active_fallback_mask;
+  g_scan.materialized_mask = materialized_mask;
+  g_scan.derived_mask = derived_mask;
+  g_scan.previous_word = words_ptr[word_count - 1];
   g_scan.entry_kill_cursor = ek_cursor;
   g_scan.cur_index = idx;
   out_counts[0] = n_calls;
@@ -769,6 +840,9 @@ HexStatus hex_arm64_program_scan_init(
   g_scan.flags = flags;
   g_scan.valid_mask = 0u;
   g_scan.fallback_mask = 0u;
+  g_scan.materialized_mask = 0u;
+  g_scan.derived_mask = 0u;
+  g_scan.previous_word = 0u;
   g_scan.entry_kill_count = 0u;
   g_scan.entry_kill_cursor = 0u;
   g_scan.active = 1u;
@@ -994,7 +1068,8 @@ void step_loop(LoopState& state, uint32_t word, uint8_t kind, uint64_t pc, uint3
     }
     return;
   }
-  if (((kKillLowRegKinds >> kind) & 1u) && !writes_fp_dest_reg(word, kind)) forget(word & 31u);
+  if (lane_writes_gp(word) || (((kKillLowRegKinds >> kind) & 1u) &&
+                             !writes_fp_dest_reg(word, kind))) forget(word & 31u);
 }
 
 // REG-STAGE1-LIVE (tests/wasm-parallel-stage1.test.mjs). Only one of

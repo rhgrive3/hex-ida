@@ -12,6 +12,7 @@
 extern "C" int32_t hex_arm64_value_shapes(const uint32_t*, uint32_t, void*, void*, uint32_t);
 extern "C" int32_t hex_arm64_scan_loop_kills(const uint32_t*, uint32_t, uint64_t, uint32_t, const uint32_t*, void*,
                                              void*, uint32_t, uint32_t*, uint32_t, uint32_t);
+extern "C" HexStatus hex_arm64_program_scan_add_entry_kills(const uint32_t*, const uint32_t*, uint32_t);
 extern "C" HexStatus hex_arm64_program_scan_init(uint32_t, uint32_t, uint32_t, uint32_t);
 extern "C" HexStatus hex_arm64_program_scan_chunk(const uint32_t*, uint32_t, uint8_t*, uint64_t*, uint64_t*,
                                                   uint32_t, uint64_t*, uint64_t*, uint8_t*, uint32_t, uint32_t*);
@@ -65,6 +66,68 @@ static void test_pc_relative_zero_register_does_not_write_sp() {
   CHECK(kills(0x90000002u) == (1u << 2u));
 }
 
+// REG-LOOP-FIRST-VISIT (#10197). Force a chunk boundary after each
+// instruction, including the loop entry and both ADDs.
+static void test_loop_first_visit() {
+  constexpr uint32_t page = 0x9000000a, add = 0x9100414a, nop = 0xd503201f; // X10, +16
+  constexpr uint32_t load = 0x3940014c, prefetch = 0xf9800140; // LDRB W12 / PRFM [X10]
+  constexpr uint32_t umov = 0x4e183c0a; // MOV X10,V0.D[1] at YWP 0x100e71aa0
+  CHECK(kills(umov) == (1u << 10));
+  CHECK(kills(0x0e013c0au) == (1u << 10)); // UMOV W10,V0.B[0]
+  CHECK(kills(0x4e042c0au) == (1u << 10)); // SMOV X10,V0.S[0]
+  CHECK(kills(0x4e183c1fu) == 0);          // MOV XZR,V0.D[1]
+  CHECK(kills(0x4e081c0au) == 0);          // INS V10.D[0],X0
+  using Refs = std::vector<uint64_t>;
+  for (const uint32_t flags : {0u, 1u, 4u, 12u}) {
+    auto scan = [flags](std::vector<uint32_t> words, uint32_t header = 3, bool nested = false) {
+      const uint32_t entries[] = {header, 5};
+      const uint32_t masks[] = {1u << 10, 1u << 12};
+      CHECK(hex_arm64_program_scan_init(0x1000u, 0u, words.size(), flags) == HEX_OK);
+      CHECK(hex_arm64_program_scan_add_entry_kills(entries, masks, nested ? 2 : 1) == HEX_OK);
+      Refs refs;
+      for (uint32_t word : words) {
+        uint8_t kind{}, ref_kind{};
+        uint64_t call_from{}, call_to{}, ref_from{}, ref_to{};
+        uint32_t counts[2]{};
+        CHECK(hex_arm64_program_scan_chunk(&word, 1, &kind, &call_from, &call_to, 1,
+                                           &ref_from, &ref_to, &ref_kind, 1, counts) == HEX_OK);
+        if (counts[1]) refs.push_back(ref_to);
+      }
+      return refs;
+    };
+    // ADD X2,X10,#24; ADD X10,X10,#16; LDRB. PRFM only accepts primary
+    // provenance and must not see a promoted loop-carried value.
+    CHECK((scan({page, add, nop, 0x91006142, add, load, prefetch, 0x54ffff81}) ==
+           Refs{0x1010, 0x1028, 0x1020, 0x1020}));
+    CHECK((scan({page, add, nop, 0x4e081c0a, add}) == Refs{0x1010, 0x1020}));
+    CHECK((scan({page, add, nop, umov, add, load}) == Refs{0x1010}));
+    CHECK((scan({page, add, umov, add, load}, 0) == Refs{0x1010}));
+    CHECK((scan({page, add, nop, 0x94000020, add, load}) == Refs{0x1010})); // BL
+    CHECK((scan({page, add, nop, 0xd63f0000, add, load}) == Refs{0x1010})); // BLR X0
+    CHECK((scan({page, add, nop, 0x14000002, add, load}) == Refs{0x1010})); // B
+    // #1900/#2117: the speculative page is not a materialized pointer.
+    CHECK((scan({page, nop, nop, add}) == Refs{}));
+    CHECK((scan({page, add, page, nop, add}, 4) == Refs{0x1010}));
+    CHECK((scan({page, nop, nop, load}) == Refs{0x1000}));
+    CHECK((scan({page, add, nop, 0x9100415f}) == Refs{0x1010})); // ADD SP,X10,#16
+    // A counted loop exits at +0x40, never at its first increment +0x20.
+    // MOV X11,#3; loop: LDRB; ADD; SUBS X11,X11,#1; B.NE loop; LDRB
+    CHECK((scan({page, add, 0xd280006b, load, add, 0xf100056b, 0x54ffffa1, load}) ==
+           Refs{0x1010, 0x1010, 0x1020}));
+    CHECK((scan({page, add, nop, add, nop, load}, 3, true) == Refs{0x1010, 0x1020}));
+    // YWP 0x100167084: the loaded byte may be zero on the first visit.
+    // The same CBNZ on a different register gives no such evidence.
+    constexpr uint32_t next = 0x3840152b; // LDRB W11,[X9],#1
+    CHECK((scan({page, add, nop, add, next, 0x35ffffcb, load}) == Refs{0x1010, 0x1020, 0x1020}));
+    CHECK((scan({page, add, nop, add, next, 0x35ffffcc, load}) == Refs{0x1010, 0x1020}));
+    CHECK((scan({page, add, nop, add, next, 0x35ffffcb, add}) == Refs{0x1010, 0x1020}));
+    CHECK((scan({page, add, nop, nop, 0x54ffffe1, add}) == Refs{0x1010}));
+    // MOVZ W11,#3; CBNZ W11,skip bypasses the first ADD.
+    CHECK((scan({page, add, 0x5280006b, 0x3500006b, add, nop, load, 0x54ffff81}) == Refs{0x1010}));
+    CHECK((scan({page, add, 0x5280006b, 0x3500006b, load}) == Refs{0x1010, 0x1010}));
+  }
+}
+
 // REG-FUNCTION-WINDOW-ABSENT
 static std::vector<uint64_t> window(const std::vector<uint64_t>& starts, uint64_t anchor) {
   const uint32_t n = static_cast<uint32_t>(starts.size());
@@ -94,6 +157,7 @@ static int32_t merge(uint32_t start, uint32_t len) {
 
 int main() {
   test_pc_relative_zero_register_does_not_write_sp();
+  test_loop_first_visit();
   CHECK(merge(0x10u, 0x20u) == 0);
   CHECK(merge(0x80000000u, 0xC0000000u) != 0);
 
