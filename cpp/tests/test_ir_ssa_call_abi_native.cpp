@@ -14331,6 +14331,11 @@ static void test_darwin_loaded_d0() {
       continue;
     }
     CHECK(status == HEX_OK && r.validate.ok && r.text);
+    // PR #10186, review 5058185808: using the guard as the input let
+    // STR XZR,[X19] hide a write to the guard. Keep the caller's guard
+    // at +0 and pass its +8 slot as input. With the 48-byte target frame
+    // these are SP+48 and SP+56 in both stubs. A clear delayed until
+    // after the second BL would pass a return-only check.
     std::string probe = R"asm(
 .text
 .globl _start, sub_100100, sub_100200
@@ -14340,11 +14345,13 @@ _start:
   .irp target,original,loaded_entry
     .irp payload,0x7ff8000000000042,0x8000000000000000
       ldr x27, =\payload
-      str xzr, [sp]
-      mov x0, sp
+      mov x9, #-1
+      stp xzr, x9, [sp]
+      add x0, sp, #8
       bl \target
-      ldr x9, [sp]
+      ldp x9, x10, [sp]
       cbnz x9, fail
+      cbnz x10, fail
       eor x9, x27, #1
       cmp x0, x9
       b.ne fail
@@ -14358,12 +14365,20 @@ done:
   mov x8, #93
   svc #0
 sub_100100:
+  cmp sp, x28
+  b.ne fail
+  add x9, sp, #56
+  cmp x0, x9
+  b.ne fail
   str x27, [x0]
   movi v0.16b, #255
   ret
 sub_100200:
   cmp sp, x28
   b.ne fail
+  ldp x9, x10, [sp, #48]
+  cbnz x9, fail
+  cbnz x10, fail
   add x9, sp, #8
   cmp x0, x9
   b.ne fail
