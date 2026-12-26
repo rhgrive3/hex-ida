@@ -252,20 +252,63 @@ function entryId(sourceName, functionName, optimization, architectureId) {
   return architectureId === 'arm64' ? legacy : `${architectureId}.${legacy}`;
 }
 
-const BUILDER_SOURCE_DIGEST = stableDigest(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8'));
+const BUILDER_DEPENDENCY_DIGEST = stableDigest([
+  fs.readFileSync(fileURLToPath(import.meta.url), 'utf8'),
+  fs.readFileSync(path.join(ROOT, 'js/core/identity/index.js'), 'utf8'),
+]);
 const CORPUS_CACHE_DIR = path.join(
   os.tmpdir(),
   typeof process.getuid === 'function' ? `hex-phase8-corpus-cache-v1-${process.getuid()}` : 'hex-phase8-corpus-cache-v1',
 );
 
-let cachedLldIdentity = undefined;
-function lldIdentity() {
-  if (cachedLldIdentity !== undefined) return cachedLldIdentity;
-  const result = spawnSync('ld.lld', ['--version'], { encoding:'utf8' });
-  cachedLldIdentity = result.status === 0
-    ? String(result.stdout || result.stderr || '').split(/\r?\n/)[0].trim()
-    : '';
-  return cachedLldIdentity;
+const toolBinaryIdentityCache = new Map();
+function resolveExecutablePath(command) {
+  if (!command) return null;
+  if (command.includes(path.sep) || command.includes('/')) {
+    return fs.existsSync(command) ? path.resolve(command) : null;
+  }
+  const pathEntries = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const dir of pathEntries) {
+    const candidate = path.join(dir, command);
+    try {
+      const stat = fs.statSync(candidate);
+      if (stat.isFile()) return candidate;
+    } catch { /* try next PATH entry */ }
+  }
+  return null;
+}
+
+function toolBinaryIdentity(command) {
+  const key = `${command}\0${process.env.PATH || ''}`;
+  if (toolBinaryIdentityCache.has(key)) return toolBinaryIdentityCache.get(key);
+  const resolved = resolveExecutablePath(command);
+  if (!resolved) {
+    toolBinaryIdentityCache.set(key, null);
+    return null;
+  }
+  let info = null;
+  try {
+    const real = fs.realpathSync(resolved);
+    const stat = fs.statSync(real);
+    const versionRun = spawnSync(command, ['--version'], { encoding:'utf8' });
+    const fullVersion = versionRun.status === 0
+      ? String(versionRun.stdout || versionRun.stderr || '').trim()
+      : null;
+    if (fullVersion) {
+      info = {
+        command,
+        resolved,
+        real,
+        size:stat.size,
+        mtimeMs:stat.mtimeMs,
+        fullVersion,
+      };
+    }
+  } catch {
+    info = null;
+  }
+  toolBinaryIdentityCache.set(key, info);
+  return info;
 }
 
 function isSafeCacheDir(dir) {
@@ -292,13 +335,22 @@ export function buildCorpus({ clang = process.env.CLANG || 'clang', includeMemor
 
   const sourceEntries = sources.map((name) => ({ name, text:fs.readFileSync(path.join(SOURCE_DIRECTORY, name), 'utf8') }));
   const sourceDigest = stableDigest(sourceEntries);
-  const cacheEnabled = useCache && process.env.HEX_PHASE8_CORPUS_NO_CACHE !== '1';
+  const compilerBinary = useCache && process.env.HEX_PHASE8_CORPUS_NO_CACHE !== '1'
+    ? toolBinaryIdentity(clang)
+    : null;
+  const linkerBinary = compilerBinary
+    ? toolBinaryIdentity(process.env.LD_LLD || 'ld.lld')
+    : null;
+  const needsLinker = selectedArchitectures.some((architecture) => architecture.representation !== 'assembly');
+  const cacheEnabled = Boolean(compilerBinary) && (!needsLinker || Boolean(linkerBinary));
   const cacheKey = cacheEnabled ? stableDigest({
     schemaVersion:2,
     corpusVersion:CORPUS_VERSION,
-    builderDigest:BUILDER_SOURCE_DIGEST,
+    builderDependencyDigest:BUILDER_DEPENDENCY_DIGEST,
+    runtime:{ node:process.version, platform:process.platform, arch:process.arch },
     compiler:identity,
-    linker:lldIdentity(),
+    compilerBinary,
+    linkerBinary:needsLinker ? linkerBinary : null,
     includeMemorySegments:Boolean(includeMemorySegments),
     optimizationLevels:OPTIMIZATION_LEVELS,
     architectures:selectedArchitectures,
