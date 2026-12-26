@@ -8085,7 +8085,20 @@ typedef struct {
     if (s && !s->comment.empty()) {
       emit_c(" // ");
       emit_comment_inline(s->comment);
+      return;
     }
+    // REG-DISPLAY-WORD-SENTINEL (test_display_word_sentinel). A classifier
+    // returning MOVN W0,#0 can mean either UINT32_MAX or -1. Keep the bits,
+    // type and user notes intact. X0 = 0xFFFFFFFF is positive as int64_t.
+    if (!s || opts_.strict_int_to_ptr || !cur_func_) return;
+    const bool ret = s->kind == CSTMT_RETURN;
+    if (!ret && (s->kind != CSTMT_ASSIGN || s->assign_op != CASSIGN_EQ)) return;
+    const CExpr* value = ret ? s->expr : s->rhs;
+    if (!value || value->kind != CEXPR_CONST_INT || value->int_val != UINT32_MAX ||
+        !(value->flags & kCExprFlagPreferHex)) return;
+    const CType dst = ret ? cur_func_->ret_type : printed_type(s->expr);
+    if (!dst.ptr_depth && dst.width_bits == 32u && (dst.kind == CTYPE_INT || dst.kind == CTYPE_UINT))
+      emit_c(" // -1 as int32_t");
   }
 
   void emit_block_body(const CStmt* body, uint32_t indent, uint32_t depth) {
