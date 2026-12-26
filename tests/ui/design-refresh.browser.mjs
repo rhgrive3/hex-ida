@@ -758,14 +758,23 @@ if (!pw) {
             }));
           } finally { await page.setViewportSize({ width: 320, height: 667 }); }
         });
-        await check('REG-UI-FLOW-READ: a legible default and a true whole-graph view', async () => {
+        await check('REG-UI-FLOW-READ: open fitted, then read the entry block at full size', async () => {
           await go('/function/' + damage + '/flow');
           const graph = page.locator('.ui-graph-host .graphwrap');
           await graph.locator('.g-line').first().waitFor();
           await afterPaint();
           const pct = graph.locator('.graph-tools button').nth(1);
+          const fitted = await pct.innerText();
+          assert.ok(parseInt(fitted, 10) > 0 && parseInt(fitted, 10) < 100, fitted);
+          assert.ok(await graph.evaluate(n => n.scrollHeight <= n.clientHeight + 1 && n.scrollWidth <= n.clientWidth + 1));
+          await pct.click();
           assert.equal(await pct.innerText(), '100%');
+          assert.ok(await graph.evaluate(n => {
+            const first = n.querySelector('.g-line').getBoundingClientRect();
+            return first.top >= n.getBoundingClientRect().top && first.bottom <= n.querySelector('.graph-tools').getBoundingClientRect().top;
+          }));
           await graph.getByRole('button', { name: '全体を画面に収める' }).click();
+          assert.equal(await pct.innerText(), fitted);
           assert.ok(await graph.evaluate(n => n.scrollHeight <= n.clientHeight + 1 && n.scrollWidth <= n.clientWidth + 1));
           await pct.click();
           assert.equal(await pct.innerText(), '100%');
@@ -800,6 +809,16 @@ if (!pw) {
           await go('/function/' + fn + '/calls');
           const graph = page.locator('.ui-graph-shell .graphwrap');
           await graph.waitFor();
+          await afterPaint();
+          assert.ok(await graph.evaluate(n => {
+            const bounds = n.getBoundingClientRect();
+            const tools = n.querySelector('.graph-tools').getBoundingClientRect();
+            const parts = [...n.querySelectorAll('.g-node, .g-edge')];
+            return parts.length > 0 && parts.every(el => {
+              const r = el.getBoundingClientRect();
+              return r.left >= bounds.left && r.right <= bounds.right && r.top >= bounds.top && r.bottom <= tools.top;
+            });
+          }));
           const rect = await graph.boundingBox();
           assert.ok(rect.y < height - 280, JSON.stringify(rect));
           if (width > 1000) assert.ok(rect.x > (await page.locator('.ui-graph-shell .ui-card').first().boundingBox()).x + 250);
