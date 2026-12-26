@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test } from 'node:test';
+import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
 import {
   scanObjcPtrList,
   scanSwift5Rel32List,
@@ -355,7 +356,7 @@ test('4. Swift 5 fieldmd: multiple descriptors, num_fields==0 && record_size==0,
     mangledTypeNameVa: 0n,
   });
 
-  // Small chunkSize (64B) forces record-boundary advancing AND single-record JS fallback for Descriptor 2 (112B > 64B)
+  // Small chunkSize (64B) forces record-boundary advancing and a single-record probe for Descriptor 2 (112B > 64B)
   const wasmChunked = scanSwift5FieldMd(buf, baseOpts({ secVa, chunkSize: 64 }));
   const jsChunked = scanSwift5FieldMd(buf, { secVa, chunkSize: 64, engine: 'js' });
   assert.equal(wasmChunked.engine, 'wasm');
@@ -376,6 +377,37 @@ test('4. Swift 5 fieldmd: multiple descriptors, num_fields==0 && record_size==0,
   assert.equal(ovfWasm.descriptors.length, 0);
   assert.equal(ovfWasm.consumedBytes, 0);
   assert.deepEqual(ovfWasm.descriptors, ovfJs.descriptors);
+});
+
+test('REG-SWIFT-HEADER: oversized descriptors and maxOut probes both use the native scanner', () => {
+  const ex = STANDALONE_EXPORTS ?? getHexEngineExports();
+  const buf = new Uint8Array(16 + 4096 * 256 + 16);
+  const next = writeFieldDescriptor(buf, 0, { mangledTypeName: -64, recordSize: 256, numFields: 4096 });
+  writeFieldDescriptor(buf, next, { kind: 1 });
+  const opts = { secVa: 0x100000020n, maxOut: 1 };
+  let probes = 0;
+  const wasmExports = {
+    ...ex,
+    hex_scan_swift5_fieldmd(...args) {
+      if (args[5] === 0x80000001) {
+        assert.equal(args[1], 24, 'only the header and remaining length should cross the boundary');
+        probes++;
+      }
+      return ex.hex_scan_swift5_fieldmd(...args);
+    },
+  };
+  const scan = () => scanSwift5FieldMd(buf, { ...opts, autoWasm: true, wasmExports });
+  const manual = scanSwift5FieldMd(buf, { ...opts, engine: 'js' });
+  assert.equal(manual.truncated, true);
+  assert.equal(manual.consumedBytes, next);
+  assert.deepEqual(scan(), { ...manual, engine: 'wasm' });
+  assert.equal(probes, 2);
+  writeU16(buf, next + 8, 11);
+  assert.equal(scan().truncated, false);
+  writeU32(buf, 12, 0x1000000); // 4 GiB of fields would wrap a 32-bit length.
+  assert.equal(scan().consumedBytes, 0);
+  wasmExports.hex_scan_swift5_fieldmd = () => 0;
+  assert.throws(scan, { code: 'AUTO_WASM_REQUIRED' });
 });
 
 test('5. scanObjcSwiftMetadataFromImage: extracts and aggregates all 8 ObjC/Swift5 sections with WASM === JS parity', () => {

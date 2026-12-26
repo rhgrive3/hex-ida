@@ -121,6 +121,8 @@ fails the report with `AUTO_WASM_REQUIRED`.
 - Xref 19 joins sorted function starts to symbol IDs and exclusive ends.
   Xref 20 builds the sorted table and its kind keys in one pass through the
   boundary. The running-maximum column initially contains the kind numbers.
+  Xref 21 expands four-word events in place. The low two selector bits
+  encode the source and the remaining bits carry the table key or base mask.
   Merge-call command 259 consumes starts with a successor, ends, region
   pairs, optional 1-based region codes and carry bytes. Merge flag 4 holds
   both function columns in a single 8 MiB lease. After the edge columns a
@@ -134,14 +136,30 @@ fails the report with `AUTO_WASM_REQUIRED`.
   Structure 30 returns a dense end column in mode zero. Commands 35 and 36
   group references by original ordinal and admit samples in encounter order.
   Command 37 returns owner IDs and 46 validates range keys and lookahead.
+  For 43 and 44, flag 4 keeps the four lowest distinct keys in each group.
+  Structure 48 validates raw field records and expands each over the
+  indicated owner run before ranking. Each record occupies 56 bytes.
 - Tree 47 and 48 consume complete dense edge columns within 8 MiB. They use
   `2*(nodes+edges)` and `3*(nodes+edges)` u32 words respectively. Caller order,
   distinct caller limits and the first accepted owner determine the output.
   Larger graphs use bounded native windows. Tree 25 flags 32–34 also allow
   8 MiB for immutable address columns, probes, handles and hash slots.
   They return first occurrences, bound handles or eager and lazy partitions.
+  Tree 25 mode 35 takes the first key index, total key count, cursor and
+  number of processed functions, followed by rename flags and aligned u64
+  function and key columns. Overlapping key pages preserve cursor position.
+  Rename flags become 1-based hits or zero. The limit is 4 MiB.
   Shared evidence uses both high bits of the unit count and four words per
-  card. Other tree commands retain their 4 MiB limit.
+  card. Tree 13 mode 2 updates two binding views from one method record.
+  Tree 35 mode 1 reuses the prior handle and flags as the result handle and
+  action. Segment IDs 1 and 2 represent root and Unclassified. Action bit
+  3 reserves the plain ID. Tree 49 returns the first available numeric
+  suffix in an eight-bit occupancy window or zero to advance the window.
+  Other tree commands retain their 4 MiB limit.
+- Swift field metadata scanner capacity 0x80000001 selects a single
+  descriptor probe. It takes a 16-byte header and the remaining length
+  (u64), marks success with bit 31, and uses the zero descriptor offset
+  for the high 32 bits of the consumed length.
 - RTTI supports packed owners and batches of descriptor, slot and name
   requests. Tagged success uses bit 30 with a bounded count or selection
   mask. A negative status is always an error. Addresses retain all 64 bits.

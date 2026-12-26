@@ -1018,3 +1018,86 @@ test('REG-TREE-LAZY-BINDINGS: one lookup per symbol retains shared slots, exclus
   assert.equal(map.size, 3);
   assert.equal(tree.functionToFolderId.has(base), false);
 });
+
+test('REG-TREE-RTTI-PAIR: preserve explicit, inferred and anonymous owners in native bindings', () => {
+  const byFunction = new Map([
+    [base, { primaryOwner: 'B', isShared: true, slotIndex: 7, sharedOwners: ['B', 'A'] }],
+    [base + 1n, { primaryOwner: null, sharedOwners: ['A', 'C'], slotIndex: -1 }],
+    [base + 2n, { primaryOwner: null, isShared: true, sharedOwners: ['A'], slotIndex: 3.5 }],
+    [base + 3n, { primaryOwner: ' ', sharedOwners: [] }],
+    [base + 4n, { primaryOwner: ' D ', sharedOwners: ['D', ' D '], slotIndex: 0 }],
+    [base + 5n, { primaryOwner: ' A ', slotIndex: 1 }],
+  ]);
+  const data = { cxxRtti: { byFunction, classes: [
+    { className: 'A', methods: Array.from({ length: 7 }, (_, i) => ({ fnVa: base + BigInt(i), name: 'a' + i })) },
+    { className: 'B', methods: [{ fnVa: base, isPrimaryOwner: false, name: 'winner' }] },
+  ] } };
+  const before = getWasmCallCount('auto_tree.14');
+  const actual = normalizeUnifiedMetadata({ ...data, ...wasm });
+  assert.deepEqual(actual, normalizeUnifiedMetadata(data));
+  assert.equal(actual.methodsByFn.get(base).methodName, 'winner');
+  assert.equal(actual.methodsByFn.get(base + 2n).classId, null);
+  assert.equal(actual.methodsByFn.get(base + 2n).slotIndex, null);
+  assert.equal(actual.methodsByFn.get(base + 5n).methodName, null);
+  assert.ok(getWasmCallCount('auto_tree.14') > before);
+});
+
+test('REG-TREE-LAZY-METHODS: normalize current backing links once and merge repeated addresses in WASM', () => {
+  const byFunction = new Map([
+    [base, { primaryOwner: 'A', slotIndex: 3, sharedOwners: ['A'] }],
+    [base + 1n, { primaryOwner: 'A', slotIndex: 4, sharedOwners: ['A'] }],
+    [base + 2n, { primaryOwner: 'A', slotIndex: 5, sharedOwners: ['A'] }],
+  ]);
+  byFunction._forEachPrimaryDetailed = visit => {
+    for (const [va, link] of byFunction) visit(va, link.primaryOwner, 0n, link.slotIndex, false, link.sharedOwners, va === base + 2n);
+  };
+  const data = { cxxRtti: { byFunction, classes: [{ className: 'A', methods: [
+    { fnVa: base + 1n, slotIndex: 2.25 }, { fnVa: base, name: ' inner ' }, { fnVa: base + 1n, name: 'outer' },
+  ] }] } };
+  const actual = normalizeUnifiedMetadata({ ...data, ...wasm }).classes[0];
+  const expected = normalizeUnifiedMetadata(data).classes[0];
+  const owners = [], reused = {};
+  byFunction.get = va => {
+    const raw = Map.prototype.get.call(byFunction, va);
+    owners.splice(0, owners.length, 'A', va === base ? ' B ' : 'A');
+    return Object.assign(reused, raw, { sharedOwners: owners });
+  };
+  const before = getWasmCallCount('auto_tree.13');
+  const methods = actual.methods;
+  assert.deepEqual(methods, expected.methods);
+  assert.deepEqual(methods.map(m => m.slotIndex), [3, 4, 5]);
+  assert.deepEqual(methods[0].sharedOwners, ['A', 'B']);
+  assert.equal(actual.methods, methods);
+  assert.equal(getWasmCallCount('auto_tree.13') - before, 1);
+});
+
+test('REG-TREE-ARRAY-SYMBOLS: array-backed symbol rows retain first hits and strict raw address types', () => {
+  const symbols = {
+    funcs: BigUint64Array.of(base + 1n, 10n, 15n, base, base + 2n),
+    addrs: [10, base, base, base + 1n, base + 2n],
+    names: ['T::wrong', 'T::first', 'T::second', 'T::next'],
+    renames: new Map([[String(base + 2n), 'T::renamed']]),
+  };
+  symbols.names[-1] = 'T::miss';
+  const before = getWasmCallCount('auto_tree.25');
+  const actual = normalizeUnifiedMetadata({ ...wasm, symbols });
+  assert.deepEqual(actual, normalizeUnifiedMetadata({ symbols }));
+  assert.equal(actual.methodsByFn.get(base).methodName, 'first');
+  assert.equal(actual.methodsByFn.has(10n), false);
+  assert.ok(getWasmCallCount('auto_tree.25') > before);
+});
+
+test('REG-TREE-SYMBOL-CURSOR: follow the array reader across unsorted rows, renames and page seams', () => {
+  for (const symbols of [
+    { funcs: [1n, 2n, 4n], addrs: [4n, 1n, 2n], names: ['T::first', 'T::hidden', 'T::last'] },
+    { funcs: [6n, 3n], addrs: [5n, 1n, 3n], names: ['T::first', 'T::middle', 'T::hidden'], renames: new Map([['6', 'T::override']]) },
+    { funcs: [200000n, 199999n, 0n, 200001n], addrs: BigUint64Array.from({ length: 200002 }, (_, i) => BigInt(i)),
+      names: Object.assign(new Array(200002), { 0: 'T::first', 199999: 'T::left', 200000: 'T::right', 200001: 'T::last' }) },
+  ]) {
+    symbols.renames ??= new Map();
+    assert.deepEqual(normalizeUnifiedMetadata({ ...wasm, symbols }), normalizeUnifiedMetadata({ symbols }));
+  }
+  const symbols = { funcs: [0n, 1n << 64n], addrs: [0n, 1n << 64n], names: ['A::first', 'A::wide'], renames: new Map() };
+  assert.equal(normalizeUnifiedMetadata({ symbols }).methodsByFn.size, 2);
+  assert.throws(() => normalizeUnifiedMetadata({ ...wasm, symbols }), { code: 'AUTO_WASM_REQUIRED', domain: 'auto_tree.25' });
+});

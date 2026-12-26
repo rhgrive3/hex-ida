@@ -224,16 +224,15 @@ function link(opts, scan) {
   let methodLinks=0;
   function flush() {
     const hits=[];
-    const words=new Uint32Array(4+7*sites.length);
+    const words=new Uint32Array(4+4*sites.length);
     words.set([stats.vtableLinks,methodLinks,stats.constTableLinks]);
     resolve(sites,(_addr,hit,_found,index)=>{
-      const p=4+7*hits.length, sources=hit.bases;
+      const p=4+4*hits.length, sources=hit.bases;
+      const payload=sources ? +!!sources[0] | +!!sources[1]<<1 | +!!sources[2]<<2 : hit.table?.key ?? 0;
       words[p]=index;
-      words[p+1]=hit.table?.key ?? 0;
-      words[p+2]=linked.get(index)?.tags ?? 0;
-      words[p+4]=hit.type;
-      words[p+5]=hit.table?.kind ?? 0;
-      if (sources) words[p+6]=+!!sources[0] | +!!sources[1]<<1 | +!!sources[2]<<2;
+      words[p+1]=linked.get(index)?.tags ?? 0;
+      words[p+2]=hit.type | payload<<2;
+      words[p+3]=hit.table?.kind ?? 0;
       hits.push(hit);
     });
     sites.length=0;
@@ -244,9 +243,9 @@ function link(opts, scan) {
     const size=4*(5+11*n+last.length);
     const data=requireAutoBatch('auto_xref','hex_auto_xref',size,(run,memory,ptr)=>{
       const rows=new Uint32Array(memory,ptr,size/4);
-      rows.set(words.subarray(0,4+7*n));
+      rows.set(words.subarray(0,4+4*n));
       rows.set(last,5+11*n);
-      if (run(ptr,size,18,n,last.length) || rows[3]>n) return null;
+      if (run(ptr,size,21,n,last.length) || rows[3]>n) return null;
       last.set(rows.subarray(5+11*n));
       return rows.slice(0,4+3*rows[3]);
     });
@@ -254,7 +253,7 @@ function link(opts, scan) {
     methodLinks=data[1];
     stats.constTableLinks=data[2];
     for (let p=4;p<data.length;p+=3) {
-      const i=data[p], hit=hits[i], index=words[4+7*i];
+      const i=data[p], hit=hits[i], index=words[4+4*i];
       if (!hit) autoWasmRequired('auto_xref','hex_auto_xref');
       let entry=linked.get(index);
       if (!entry) {

@@ -322,6 +322,16 @@ uint32_t hex_scan_swift5_fieldmd(
     return 0u;
   }
 
+  // REG-SWIFT-HEADER (wasm-objc-swift-scanner.test.mjs): a 1 MiB descriptor
+  // exceeds scratch. Probe one header plus a u64 available payload length.
+  // Echo the tag so old engines cannot silently treat it as malformed data.
+  constexpr uint32_t kHeaderProbe = 0x80000000u;
+  const bool probe = max_out == (kHeaderProbe | 1u);
+  if (probe) {
+    if (data_len != 24u) return 0u;
+    max_out = 1u;
+  }
+
   const uint64_t sec_va =
       static_cast<uint64_t>(sec_va_lo) | (static_cast<uint64_t>(sec_va_hi) << 32);
 
@@ -353,7 +363,7 @@ uint32_t hex_scan_swift5_fieldmd(
 
     const uint64_t fields_bytes =
         static_cast<uint64_t>(num_fields) * static_cast<uint64_t>(record_size);
-    const uint64_t remaining = static_cast<uint64_t>(data_len - off - 16u);
+    const uint64_t remaining = probe ? read_u64_le(data_ptr + 16u) : data_len - off - 16u;
     if (fields_bytes > remaining) {
       break;
     }
@@ -370,7 +380,8 @@ uint32_t hex_scan_swift5_fieldmd(
     }
 
     uint8_t* rec = out_ptr + count * 24u;
-    write_u32_le(rec + 0u, off);
+    // A probe always starts at zero. Its offset slot extends consumed to 64 bits.
+    write_u32_le(rec + 0u, probe ? static_cast<uint32_t>((fields_bytes + 16u) >> 32) : off);
     write_u32_le(rec + 4u, num_fields);
     write_u16_le(rec + 8u, kind);
     write_u16_le(rec + 10u, record_size);
@@ -385,7 +396,7 @@ uint32_t hex_scan_swift5_fieldmd(
   if (out_consumed_ptr != nullptr) {
     *out_consumed_ptr = off;
   }
-  return count;
+  return probe ? (kHeaderProbe | count) : count;
 }
 
 HEX_WASM_EXPORT("hex_swift_unwrap_arm64_thunk_batch")

@@ -599,3 +599,34 @@ test('REG-REF-ORDINAL: invalid original indices and fabricated carries are rejec
     assert.equal(ex.hex_auto_structure(ptr,16,36,1,1,0),-1);
   } finally { ex.hex_engine_scratch_reset(); }
 });
+
+test('REG-FIELD-RAW: classify once before shared-owner fan-out and reject malformed offsets',async()=>{
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  const cxxRtti={classes:['A','B'].map(className=>({className,methods:[{fnVa:origin}]}))};
+  const accessesByFunc=new Map([[origin,[
+    {kind:' READ_WRITE ',offset:8,get disp(){assert.fail('unused disp');},get isFloat(){assert.fail('unused float');}}, {kind:'STORE',disp:8n},
+    {kind:'write\0',offset:8}, {kind:'write',offset:'8',disp:8}, {offset:1n<<64n},
+    {kind:'readWrite',offset:0x10000000}, {kind:'rmw',offset:Infinity},
+  ]]]);
+  const rmw=[{funcVa:origin,disp:12,isFloat:true,
+    get offset(){assert.fail('unused offset');},get typeHint(){assert.fail('unused hint');}}];
+  const before=getWasmCallCount('auto_structure.48');
+  const result=compareFields({cxxRtti,accessesByFunc,rmw});
+  for (const name of ['A','B']) {
+    const [first,second,last]=result.layouts.get(name).fields;
+    assert.deepEqual([first.reads,first.writes,second.typeHint,last.offset],[2,2,'float',0x10000000]);
+  }
+  assert.equal(getWasmCallCount('auto_structure.48')-before,1);
+});
+
+test('REG-HUB-SAMPLES: unique four names and addresses survive a repeated reference page',async()=>{
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  const data=graph(), {program}=data;
+  data.cxxRtti.byFunction.get(program.refFrom[0]).primaryOwner='あ'.repeat(150);
+  for (const key of ['refFrom','refTo']) program[key]=BigUint64Array.from([...Array(8193).fill(program[key][0]),...program[key]]);
+  const before=getWasmCallCount('auto_structure.43');
+  const result=discoverCocitationHubClusters({...data,...automatic});
+  assert.deepEqual(result,discoverCocitationHubClusters(data));
+  assert.deepEqual(result.clusters[0].anchors,['1','A','b','z']);
+  assert.ok(getWasmCallCount('auto_structure.43')>before);
+});

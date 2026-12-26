@@ -1180,6 +1180,31 @@ U address_hash(const U* key) {
   return h^(h>>15);
 }
 
+// REG-TREE-SYMBOL-CURSOR. Unlike the canonical typed index, plain
+// arrays historically use a bidirectional cursor, even when unordered.
+// A renamed function does not move it. Restart a boundary query with
+// both neighbors present, so duplicates spanning a page keep first hit.
+bool symbol_cursor(U* p,U words,U n,U m) {
+  if (4ull + 3ull*m + (m&1) + 2ull*n > words) return false;
+  const U base=p[0], total=p[1];
+  if (base>total || n>total-base || p[2]<base || p[2]>base+n || p[3]>m) return false;
+  U pos=p[2]-base;
+  auto* hits=p+4;
+  const auto* funcs=reinterpret_cast<const V*>(hits+m+(m&1));
+  const V* keys=funcs+m;
+  for (U& i=p[3];i<m;++i) {
+    if (hits[i]) { hits[i]=0; continue; }
+    const V va=funcs[i];
+    while (pos && keys[pos-1]>=va) --pos;
+    if (!pos && base) break;
+    while (pos<n && keys[pos]<va) ++pos;
+    if (pos==n && base+n<total) break;
+    hits[i]=pos<n && keys[pos]==va ? base+pos+1 : 0;
+  }
+  p[2]=base+pos;
+  return true;
+}
+
 // REG-TREE-SNAPSHOT-JOIN (tests/wasm-auto-tree.test.mjs). A lazy key
 // repeated in the function tail must keep its first slot and consume
 // budget only once. Keep indices into the immutable VA column instead
@@ -1376,22 +1401,36 @@ bool scoped_labels(U* p,U words,U count) {
   return true;
 }
 
+// REG-TREE-ID-WINDOW (tests/wasm-auto-links.test.mjs). A literal
+// A/B#1 occupies the first alias of A::B when A/B already exists.
+// An all-occupied window requests the next eight public Map keys.
+bool folder_suffix(U* p,U words,U first) {
+  if (words!=1 || *p>255 || !first || first>0xfffffff8u) return false;
+  const U available=255u^*p;
+  *p=available ? first+__builtin_ctz(available) : 0;
+  return true;
+}
+
 // Plan class paths in encounter order. The caller supplies child handles
 // from the previous snapshot. This packet's new children are indexed by
 // (parent, segment), never by the unescaped display path. REG-TREE-PATHS
 // (tests/wasm-auto-tree.test.mjs): A/B and A::B are distinct. When the
 // cap is hit, keep the deepest allocated prefix and do not promote it.
-bool hierarchy(U* p,U words,U n,U slots) {
-  if (words<4 || n>(words-4)/6 || slots>words-4-6*n || slots<2*n ||
+bool hierarchy(U* p,U words,U n,U slots,bool ids=false) {
+  // Compact packets reuse the prior handle and flags as outputs. Keep
+  // the segment and parent live until every alias has been probed.
+  const U width=ids ? 4 : 6, handle=ids ? 1 : 4;
+  if (words<4 || n>(words-4)/width || slots>words-4-width*n || slots<2*n ||
+      (ids && slots!=words-4-width*n) ||
       !slots || (slots&(slots-1)) || !p[0] || p[0]>p[1]) return false;
   const U initial=p[0];
-  auto* table=p+4+6*n;
+  auto* table=p+4+width*n;
   for (U k=0;k<slots;++k) table[k]=0;
   p[2]=0;
   U parent=0;
   bool capped=false,skip=false;
   for (U i=0;i<n;++i) {
-    auto* r=p+4+6*i;
+    auto* r=p+4+width*i;
     const U segment=r[0],prior=r[1],flags=r[2];
     const U kind=(flags>>2)&7;
     if (!segment || prior>=initial || flags>63 || kind>5) return false;
@@ -1404,10 +1443,15 @@ bool hierarchy(U* p,U words,U n,U slots) {
       parent=r[3];
       capped=false;
     }
-    if (skip) { r[4]=r[5]=0; continue; }
+    // In ID mode the first two dictionary handles name the root and
+    // the catch-all folder. Only a top-level segment can claim them.
+    const bool reserved=ids && !parent && (segment==1 || (segment==2 && kind!=5));
+    U& child=r[handle];
+    U& action=r[handle+1];
+    if (skip) { child=action=0; continue; }
     r[3]=parent;
-    r[4]=prior;
-    r[5]=0;
+    child=prior;
+    action=0;
     if (!capped && !prior) {
       U h=(segment*0x9e3779b9u)^(parent*0x85ebca6bu);
       h^=h>>16;
@@ -1415,13 +1459,13 @@ bool hierarchy(U* p,U words,U n,U slots) {
         if (probe>=slots) return false;
         U& key=table[h&(slots-1)];
         if (key) {
-          const auto* other=p+4+6*(key-1);
+          const auto* other=p+4+width*(key-1);
           if (other[0]!=segment || other[3]!=parent) continue;
-          r[4]=other[4];
+          child=other[handle];
         } else if (p[0]<p[1]) {
           key=i+1;
-          r[4]=p[0]++;
-          r[5]=flags&2?(kind?kind:1):kind==4?4:2;
+          child=p[0]++;
+          action=flags&2?(kind?kind:1):kind==4?4:2;
         } else {
           p[2]=1;
           capped=true;
@@ -1430,9 +1474,10 @@ bool hierarchy(U* p,U words,U n,U slots) {
       }
     }
     // A failed helper must not be published as its owning class.
-    if (capped) r[4]=kind==3?0:parent;
-    else if (!r[5] && (flags&2) && kind<=1) r[5]=6;
-    parent=r[4];
+    if (capped) child=kind==3?0:parent;
+    else if (!action && (flags&2) && kind<=1) action=6;
+    if (reserved && action && action!=6) action|=8;
+    parent=child;
   }
   p[3]=capped;
   return true;
@@ -1577,34 +1622,47 @@ bool rmw(U* p,U words,U groups,U n) {
 // the binding or the vtable slot selected by richer runtime metadata.
 struct Method {
   double slot;
-  U key, language, named, shared, owners, primary, mask, reserved;
+  U key, language, named, shared, owners, primary, mask, global;
 };
 static_assert(sizeof(Method)==40);
 struct Binding { U language, named, slot, shared; };
-bool unify(U* p,U words,U n,U count,bool compact=false) {
+U bind_method(Binding& prev,const Method& r) {
+  const bool slot=r.slot>=0 && __builtin_isfinite(r.slot) && __builtin_floor(r.slot)==r.slot;
+  const bool replace=r.language>prev.language;
+  const bool equal=r.language==prev.language;
+  const bool shared=r.shared || r.owners>1;
+  U mask=replace ? 1 : 0;
+  if (r.named && (replace || !prev.named)) { mask|=2; prev.named=1; }
+  if (slot && (replace || (equal && !prev.slot))) { mask|=4; prev.slot=1; }
+  if (replace || equal) {
+    if (shared || (equal && prev.shared)) mask|=8;
+    if (replace || (shared && !prev.shared) || r.owners) mask|=16;
+    if (r.owners) mask|=32;
+    prev.language=r.language;
+    prev.shared=(mask&8)!=0;
+  }
+  return mask;
+}
+bool unify(U* p,U words,U n,U count,U compact) {
   if (n>words/10 || count>(words-10*n)/4) return false;
   auto* methods=reinterpret_cast<Method*>(p);
   auto* state=reinterpret_cast<Binding*>(methods+n);
   for (U i=0;i<n;++i) {
     auto& r=methods[i];
     if (r.key>=count) return false;
-    auto& prev=state[r.key];
-    r.mask=0;
-    if (!r.primary) continue;
-    const bool slot=r.slot>=0 && __builtin_isfinite(r.slot) && __builtin_floor(r.slot)==r.slot;
-    const bool replace=r.language>prev.language;
-    const bool equal=r.language==prev.language;
-    const bool shared=r.shared || r.owners>1;
-    if (replace) r.mask|=1;
-    if (r.named && (replace || !prev.named)) { r.mask|=2; prev.named=1; }
-    if (slot && (replace || (equal && !prev.slot))) { r.mask|=4; prev.slot=1; }
-    if (replace || equal) {
-      if (shared || (equal && prev.shared)) r.mask|=8;
-      if (replace || (shared && !prev.shared) || r.owners) r.mask|=16;
-      if (r.owners) r.mask|=32;
-      prev.language=r.language;
-      prev.shared=(r.mask&8)!=0;
+    if (compact!=2) {
+      r.mask=r.primary ? bind_method(state[r.key],r) : 0;
+      continue;
     }
+    // REG-TREE-RTTI-PAIR. One candidate contributes to both views. Raw
+    // RTTI (bit 1) prefers an exact owner match, then an unowned,
+    // unshared declaration. A lazy class read has no global side effects.
+    if (r.primary>15 || (r.global!=~U{0} && r.global>=count)) return false;
+    r.mask=bind_method(state[r.key],r);
+    const bool primary=(r.primary&2)
+      ? (r.primary&8) || ((r.primary&4) && !r.shared && (r.primary&1))
+      : (r.primary&1);
+    if (r.global!=~U{0} && primary) r.mask|=bind_method(state[r.global],r)<<8;
   }
   // Consume all overlapping rows before returning just the decisions.
   if (compact) for (U i=0;i<n;++i) p[i]=methods[i].mask;
@@ -1755,7 +1813,7 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 10: ok=unique_labels(ptr,words,n,m,flags); break;
     case 11: ok=caller_owners(ptr,words,n,m); break;
     case 12: ok=rmw(ptr,words,n,m); break;
-    case 13: ok=flags<=1 && unify(ptr,words,n,m,flags); break;
+    case 13: ok=flags<=2 && unify(ptr,words,n,m,flags); break;
     case 14: ok=flags<=1 && backing(ptr,words,n,flags); break;
     case 15: ok=summary(ptr,words,n); break;
     case 16: ok=allow(ptr,words,n); break;
@@ -1769,7 +1827,8 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 22: ok=evidence(ptr,words,n,m,flags); break;
     case 23: ok=match_masks(ptr,words,n,m); break;
     case 24: ok=folder_queue(ptr,words,n); break;
-    case 25: ok=snapshot ? address_snapshot(ptr,words,n,m,flags-32)
+    case 25: ok=flags==35 ? symbol_cursor(ptr,words,n,m)
+                         : snapshot ? address_snapshot(ptr,words,n,m,flags-32)
                          : address_stream(ptr,words,n,m,flags); break;
     case 26: ok=queue_plan(ptr,words); break;
     case 27: ok=pools(ptr,words,n,m); break;
@@ -1780,7 +1839,8 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 32: ok=intervals(ptr,words,n,flags,m); break;
     case 33: ok=semantic_masks(ptr,words,n,m,flags); break;
     case 34: ok=owner_groups(ptr,words,n,m); break;
-    case 35: ok=hierarchy(ptr,words,n,m); break;
+    case 35: ok=flags<=1 && hierarchy(ptr,words,n,m,flags); break;
+    case 49: ok=!m && !flags && folder_suffix(ptr,words,n); break;
     case 36: ok=tree_summary(ptr,words); break;
     case 37: ok=class_lists(ptr,words,n,m,flags); break;
     case 38: ok=cluster_claims(ptr,words,n,m); break;

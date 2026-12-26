@@ -552,9 +552,11 @@ function scanSwift5FieldMdChunkJs(chunk, baseOffset, chunkSecVa, maxOut) {
   return { descriptors, consumed: off };
 }
 
-function scanSwift5FieldMdChunkWasm(ex, chunk, baseOffset, chunkSecVa, maxOut) {
-  const len = chunk.length;
-  if (len < 16 || maxOut <= 0) return { descriptors: [], consumed: 0 };
+const FIELDMD_HEADER_PROBE = 0x80000000;
+
+function scanSwift5FieldMdChunkWasm(ex, chunk, baseOffset, chunkSecVa, maxOut, probe = false) {
+  if (chunk.length < 16 || maxOut <= 0) return { descriptors: [], consumed: 0 };
+  const len = probe ? 24 : chunk.length;
   return withScannerScratch(ex, 'swift5_fieldmd_scanner', () => {
     const inPtr = ex.hex_engine_scratch_alloc(len) >>> 0;
     const outPtr = ex.hex_engine_scratch_alloc(maxOut * FIELDMD_RECORD_BYTES) >>> 0;
@@ -562,28 +564,34 @@ function scanSwift5FieldMdChunkWasm(ex, chunk, baseOffset, chunkSecVa, maxOut) {
     if (!inPtr || !outPtr || !consumedPtr) {
       throw new Error('swift5_fieldmd_scanner:scratch_alloc_failed');
     }
-    new Uint8Array(ex.memory.buffer, inPtr, len).set(chunk);
+    new Uint8Array(ex.memory.buffer, inPtr, len).set(probe ? chunk.subarray(0, 16) : chunk);
+    if (probe) new DataView(ex.memory.buffer, inPtr, len).setBigUint64(16, BigInt(chunk.length - 16), true);
     const secVaLo = Number(chunkSecVa & 0xffffffffn) >>> 0;
     const secVaHi = Number((chunkSecVa >> 32n) & 0xffffffffn) >>> 0;
 
-    const count = ex.hex_scan_swift5_fieldmd(
+    const status = ex.hex_scan_swift5_fieldmd(
       inPtr,
       len,
       secVaLo,
       secVaHi,
       outPtr,
-      maxOut >>> 0,
+      probe ? FIELDMD_HEADER_PROBE + 1 : maxOut,
       consumedPtr,
     ) >>> 0;
 
-    const consumedDv = new DataView(ex.memory.buffer, consumedPtr, 4);
-    const consumed = consumedDv.getUint32(0, true);
+    // REG-SWIFT-HEADER (wasm-objc-swift-scanner.test.mjs): reject untagged zero
+    // from old engines so a 1 MiB descriptor cannot silently disappear.
+    const count = probe ? status - FIELDMD_HEADER_PROBE : status;
+    if (count < 0 || count > maxOut) throw new Error('swift5_fieldmd_scanner:invalid_count');
+    let consumed = new DataView(ex.memory.buffer, consumedPtr, 4).getUint32(0, true);
 
     const descriptors = new Array(count);
     const dv = new DataView(ex.memory.buffer, outPtr, count * FIELDMD_RECORD_BYTES);
     for (let i = 0; i < count; i += 1) {
       const base = i * FIELDMD_RECORD_BYTES;
-      const descOff = baseOffset + dv.getUint32(base, true);
+      const relative = dv.getUint32(base, true);
+      const descOff = probe ? baseOffset : baseOffset + relative;
+      if (probe) consumed += relative * 0x100000000;
       const numFields = dv.getUint32(base + 4, true);
       const kind = dv.getUint16(base + 8, true);
       const recordSize = dv.getUint16(base + 10, true);
@@ -630,13 +638,12 @@ export function scanSwift5FieldMd(bytes, opts = {}) {
     const descriptors = [];
     let offset = 0;
     let truncated = false;
+    const probe = () => scanChunkFn(u8.subarray(offset), offset, secVa + BigInt(offset), 1, true);
 
     while (offset < u8.length && (u8.length - offset) >= 16) {
       const remaining = maxOut - descriptors.length;
       if (remaining <= 0) {
-        if (parseSingleFieldMdJs(u8, offset, secVa) !== null) {
-          truncated = true;
-        }
+        truncated = probe().consumed > 0;
         break;
       }
 
@@ -645,32 +652,18 @@ export function scanSwift5FieldMd(bytes, opts = {}) {
       if (chunkSecVa > U64_MAX) break;
 
       const chunkMaxOut = Math.min(FIELDMD_CHUNK_MAX_OUT, remaining);
-      const { descriptors: hits, consumed } = scanChunkFn(
+      let page = scanChunkFn(
         u8.subarray(offset, offset + chunkLen),
         offset,
         chunkSecVa,
         chunkMaxOut,
       );
 
-      if (consumed > 0) {
-        for (let i = 0; i < hits.length; i += 1) {
-          descriptors.push(hits[i]);
-        }
-        offset += consumed;
-        continue;
-      }
-
-      // If 0 bytes consumed and more bytes remain beyond this chunk, a single record
-      // may span past chunkSize: fall back to JS for that single oversized record only.
-      if (offset + chunkLen < u8.length) {
-        const single = parseSingleFieldMdJs(u8, offset, secVa);
-        if (single !== null) {
-          descriptors.push(single.record);
-          offset += single.totalBytes;
-          continue;
-        }
-      }
-      break;
+      // A descriptor may span several chunks. Validate its header against the full tail.
+      if (!page.consumed && offset + chunkLen < u8.length) page = probe();
+      if (!page.consumed) break;
+      for (const descriptor of page.descriptors) descriptors.push(descriptor);
+      offset += page.consumed;
     }
 
     return { descriptors, consumedBytes: offset, truncated };
@@ -678,15 +671,7 @@ export function scanSwift5FieldMd(bytes, opts = {}) {
 
   if (ex) {
     try {
-      const { descriptors, consumedBytes, truncated } = runChunked(
-        (chunk, baseOffset, chunkSecVa, chunkMaxOut) => scanSwift5FieldMdChunkWasm(
-          ex,
-          chunk,
-          baseOffset,
-          chunkSecVa,
-          chunkMaxOut,
-        ),
-      );
+      const { descriptors, consumedBytes, truncated } = runChunked(scanSwift5FieldMdChunkWasm.bind(null, ex));
       recordWasmCall('swift5_fieldmd_scanner');
       return { descriptors, consumedBytes, engine: 'wasm', truncated };
     } catch {
@@ -695,14 +680,7 @@ export function scanSwift5FieldMd(bytes, opts = {}) {
   }
   if (opts.autoWasm) autoWasmRequired('swift5_fieldmd_scanner', 'scan');
 
-  const { descriptors, consumedBytes, truncated } = runChunked(
-    (chunk, baseOffset, chunkSecVa, chunkMaxOut) => scanSwift5FieldMdChunkJs(
-      chunk,
-      baseOffset,
-      chunkSecVa,
-      chunkMaxOut,
-    ),
-  );
+  const { descriptors, consumedBytes, truncated } = runChunked(scanSwift5FieldMdChunkJs);
   return { descriptors, consumedBytes, engine: 'js', truncated };
 }
 

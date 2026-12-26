@@ -1647,6 +1647,9 @@ export function runWasmStructuralAnalysis(opts = {}) {
         out.classFields = fields;
       }
     } catch (err) {
+      // REG-AUTO-FIELD-FAIL (wasm-rtti-xref-pipeline.test.mjs): missing aggregate
+      // on a direct RTTI + RMW scan must fail instead of returning a partial map.
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       out.classFields = null;
       if (typeof o.onError === 'function') o.onError('classFields', err);
     }

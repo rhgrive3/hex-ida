@@ -672,7 +672,49 @@ function evidenceLists(map, api = false, hints = false) {
   return out;
 }
 
+// REG-TREE-SYMBOL-CURSOR. Keep the raw arrays for strict identity
+// (10 and 10n are ordered alike but never the same SymbolIndex key).
+function arraySymbolNames(funcs, addrs, names, renames, limit, visit) {
+  const m = Math.min(funcs.length, limit), total = Math.min(addrs.length, names.length);
+  const n = Math.min(total, 200000); // Two VA columns and m rename/hit words fit a 4 MiB page.
+  const header = 4 + m + (m & 1);
+  const input = new Uint32Array(header + 2 * (m + n));
+  const rows = new BigUint64Array(input.buffer, header * 4);
+  const overrides = renames.size ? new Array(m) : [];
+  function pack(dst, values) {
+    if (values instanceof BigUint64Array) { dst.set(values.subarray(0, dst.length)); return; }
+    for (let i = 0; i < dst.length; ++i) {
+      const va = address(values[i]);
+      if (va == null) autoWasmRequired('auto_tree.25', 'hex_auto_tree');
+      dst[i] = va;
+    }
+  }
+  const keys = total === n ? rows.subarray(m)
+    : addrs instanceof BigUint64Array ? addrs : new BigUint64Array(total);
+  if (keys !== addrs) pack(keys, addrs);
+  pack(rows.subarray(0, m), funcs);
+  if (renames.size) for (let i = 0; i < m; ++i) {
+    overrides[i] = renames.get(String(funcs[i]));
+    input[4 + i] = Number(!!overrides[i]);
+  }
+  input[1] = total;
+  while (input[3] < m) {
+    const cursor = input[2], processed = input[3];
+    const start = input[0] = Math.min(total - n, Math.max(0, cursor - (n >>> 1)));
+    if (total > n) rows.set(keys.subarray(start, start + n), m);
+    input.set(call(input, 25, n, m, 35, header));
+    if (cursor === input[2] && processed === input[3]) autoWasmRequired('auto_tree.25', 'hex_auto_tree');
+  }
+  for (let i = 0; i < m; ++i) {
+    const va = funcs[i], j = input[4 + i] - 1;
+    const name = overrides[i] || (j >= 0 && va === addrs[j] && names[j]);
+    if (name) visit(va, name);
+  }
+}
+
 function symbolNames(funcs, addrs, names, renames, limit, visit) {
+  if (!(funcs instanceof BigUint64Array && addrs instanceof BigUint64Array))
+    return arraySymbolNames(funcs, addrs, names, renames, limit, visit);
   const keys = addrs.subarray(0, names.length), rows = funcs.subarray(0, limit);
   // REG-TREE-DENSE-SYMBOLS. Probe all function pages before recycling
   // the native table. A single short query retains the streaming path.
@@ -684,7 +726,8 @@ function symbolNames(funcs, addrs, names, renames, limit, visit) {
     hits = index.lookup(rows);
   }
   for (let i = 0; i < rows.length; ++i) {
-    const va = rows[i], name = (renames.size && renames.get(String(va))) || names[hits[i] - 1];
+    const va = rows[i], j = hits[i] - 1;
+    const name = (renames.size && renames.get(String(va))) || (j >= 0 && names[j]);
     if (name) visit(va, name);
   }
 }
@@ -1503,6 +1546,18 @@ function treeSummary(first, second, third, fourth, nodes, truncated, partial) {
     functions: out[9], folders: out[10], completeness: out[11] ? 'partial' : 'complete' };
 }
 
+// REG-TREE-ID-WINDOW. Only collisions need extra probes of the public
+// ID Map. Pass the occupancy bitmap, never the path text or the Map.
+function collisionId(nodes, path) {
+  const bits = new Uint32Array(1);
+  for (let first = 1; ; first += 8) {
+    bits[0] = 0;
+    for (let i = 0; i < 8; ++i) bits[0] |= Number(nodes.has(path + '#' + (first + i))) << i;
+    const suffix = call(bits, 49, first)[0];
+    if (suffix) return path + '#' + suffix;
+  }
+}
+
 // The child Maps store previously published handles. Native planning
 // handles aliases within a packet and allocates all new nodes in order.
 function planPaths({ state, append }, paths) {
@@ -1528,8 +1583,9 @@ function planPaths({ state, append }, paths) {
       continue;
     }
     if (!count) { base = end; continue; }
-    const names = new Map(), slots = 2 ** Math.ceil(Math.log2(count * 2));
-    const input = new Uint32Array(4 + 6 * count);
+    const names = new Map([['root', 1], ['Unclassified', 2]]);
+    const slots = 2 ** Math.ceil(Math.log2(count * 2));
+    const input = new Uint32Array(4 + 4 * count);
     input[0] = allNodes.length;
     input[1] = state.maxNodes;
     let at = 4;
@@ -1548,14 +1604,14 @@ function planPaths({ state, append }, paths) {
         input[at + 1] = parent;
         input[at + 2] = Number(!i) | (Number(!more && i + 1 === parts.length) << 1)
           | (kind << 2) | (Number(!!alternative) << 5);
-        at += 6;
+        at += 4;
       }
     }
     const bytes = input.byteLength + slots * 4;
     requireAutoBatch('auto_tree.35', 'hex_auto_tree', bytes, (run, memory, ptr) => {
       const data = new Uint32Array(memory, ptr, input.length);
       data.set(input);
-      if (run(ptr, bytes, 35, count, slots, 0)) return null;
+      if (run(ptr, bytes, 35, count, slots, 1)) return null;
       input.set(data);
       return true;
     });
@@ -1565,12 +1621,12 @@ function planPaths({ state, append }, paths) {
       const { route, cache, name, parts, confidence = 'high' } = paths[j];
       let index = 0;
       for (const part of parts) {
-        index = input[at + 4];
-        const action = input[at + 5];
+        index = input[at + 1];
+        const action = input[at + 2] & 7;
         if (action === 6) allNodes[index].kind = 'class';
         else if (action) append(state, input[at + 3], part, KIND[action], SOURCE[route], confidence,
-          action === 5 ? '__reserved:Unclassified' : part);
-        at += 6;
+          action === 5 ? '__reserved:Unclassified' : part, collisionId, input[at + 2] & 8);
+        at += 4;
       }
       paths[j].index = index;
       paths[j].id = index ? allNodes[index].id : undefined;
@@ -1826,32 +1882,27 @@ function normalizedWords(raw) {
   return sortedWords(transform(values, 15), true);
 }
 
-function unified() {
-  const languages = ['', 'symbol', 'swift', 'objc', 'cpp'];
-  const policy = call(new Uint32Array(8), 15);
-  const queue = [];
-  function parts(text, delim) {
-    const result = transform([text], delim === '.' ? 9 : 8)[0];
-    return result ? result.split('\0') : [];
-  }
-  const words = normalizedWords;
+const languages = ['', 'symbol', 'swift', 'objc', 'cpp'];
+
+// Use a private queue per lazy getter. A provider can read another class
+// during a lookup, including before this class has flushed its first page.
+function bindings() {
+  const queue = [], raw = [];
   function flush() {
     if (!queue.length) return;
-    const keys = new Map(), groups = [], rows = [];
-    function write(map, entry, accept) {
+    const keys = new Map(), groups = [];
+    function group(map, va) {
       if (!keys.has(map)) keys.set(map, new Map());
       const handles = keys.get(map);
-      const va = entry.va;
       if (!handles.has(va)) {
         handles.set(va, groups.length);
         groups.push({ map, value: map._readAuto ? undefined : map.get(va) });
       }
-      rows.push({ key: handles.get(va), entry, accept });
+      return handles.get(va);
     }
     for (const entry of queue) {
-      if (!entry.rec.methodsByAddr) entry.rec.methodsByAddr = new Map();
-      write(entry.rec.methodsByAddr, entry, true);
-      write(entry.map, entry, entry.primary);
+      entry.key = group(entry.rec.methodsByAddr ??= new Map(), entry.va);
+      entry.global = entry.map ? group(entry.map, entry.va) : 0xffffffff;
     }
     // Only lazy maps need normalization. One read per distinct VA,
     // before borrowing scratch, preserves first binding across windows.
@@ -1860,28 +1911,32 @@ function unified() {
       let i = 0;
       for (const key of handles.values()) groups[key].value = refs[i++];
     }
-    const data = new Uint32Array(rows.length * 10 + groups.length * 4);
+    const data = new Uint32Array(queue.length * 10 + groups.length * 4);
     const numbers = new Float64Array(data.buffer);
     groups.forEach(({ value }, i) => {
-      const pos = rows.length * 10 + i * 4;
+      const pos = queue.length * 10 + i * 4;
       data[pos] = value ? languages.indexOf(value.language) : 0;
       data[pos + 1] = Number(value?.methodName != null);
       data[pos + 2] = Number(value?.slotIndex != null);
       data[pos + 3] = Number(value?.isShared);
     });
-    rows.forEach(({ key, entry, accept }, i) => {
+    if (raw.length) {
+      ownerGroups(raw).forEach((owners, i) => { raw[i].owners = owners; });
+      raw.length = 0;
+    }
+    queue.forEach((entry, i) => {
       const p = i * 10;
       numbers[i * 5] = typeof entry.slot === 'number' ? entry.slot : NaN;
-      data[p + 2] = key;
+      data[p + 2] = entry.key;
       data[p + 3] = languages.indexOf(entry.rec.language);
       data[p + 4] = Number(!!entry.name);
-      data[p + 5] = Number(entry.shared);
+      data[p + 5] = Number(!!entry.shared);
       data[p + 6] = entry.owners.length;
-      data[p + 7] = Number(accept);
+      data[p + 7] = Number(entry.primary);
+      data[p + 9] = entry.global;
     });
-    const out = call(data, 13, rows.length, groups.length, 1, rows.length);
-    rows.forEach(({ key, entry }, i) => {
-      const mask = out[i];
+    const out = call(data, 13, queue.length, groups.length, 2, queue.length);
+    function publish(key, entry, mask) {
       if (!(mask & 23)) return;
       const slot = groups[key], previous = slot.value, cls = entry.rec;
       const owners = previous?.sharedOwners ?? [];
@@ -1892,18 +1947,42 @@ function unified() {
         methodName: mask & 2 ? entry.name : previous?.methodName ?? null,
         slotIndex: mask & 4 ? entry.slot : previous?.slotIndex ?? null,
         isShared: mask & 16 ? !!(mask & 8) : previous.isShared,
-        sharedOwners: mask & 32 ? sortedWords([...owners, ...entry.owners], true) : owners,
+        sharedOwners: mask & 32
+          ? (owners.length ? sortedWords([...owners, ...entry.owners], true) : entry.owners.slice())
+          : owners,
       };
       slot.value = value;
       if (slot.map._store) slot.map._store(entry.va, value, previous && !Map.prototype.has.call(slot.map, entry.va));
       else slot.map.set(entry.va, value);
+    }
+    queue.forEach((entry, i) => {
+      publish(entry.key, entry, out[i] & 255);
+      publish(entry.global, entry, out[i] >>> 8);
     });
     queue.length = 0;
   }
-  function register(map, rec, va, name, slot, shared, owners, primary) {
-    queue.push({ map, rec, va, name, slot, shared, owners, primary });
+  function register(map, rec, va, name, slot, shared, owners, primary, normalized) {
+    const entry = { map, rec, va, name, slot, shared, owners: normalized ? owners : [], primary };
+    if (!normalized && Array.isArray(owners) && owners.length) {
+      entry.sharedOwners = owners.slice();
+      raw.push(entry);
+    }
+    queue.push(entry);
     if (queue.length === 4096) flush();
   }
+  function sortedMethods(map) {
+    return sortedVas(map.keys()).map(va => map.get(va));
+  }
+  return { register, flush, sortedMethods };
+}
+
+function unified() {
+  const policy = call(new Uint32Array(8), 15);
+  function parts(text, delim) {
+    const result = transform([text], delim === '.' ? 9 : 8)[0];
+    return result ? result.split('\0') : [];
+  }
+  const words = normalizedWords;
   function backing(links, getClass) {
     const pending = [], incomplete = new Set();
     let total = 0;
@@ -1958,9 +2037,6 @@ function unified() {
     const out = call(data, 15, classes.length);
     return { completeness: out[0] ? 'complete' : 'partial', swiftClasses: out[2], objcClasses: out[3], cppClasses: out[4] };
   }
-  function sortedMethods(map) {
-    return sortedVas(map.keys()).map(va => map.get(va));
-  }
   function sortedClasses(ids, classes) {
     const bases = [], methods = [];
     for (const id of ids) {
@@ -1984,7 +2060,7 @@ function unified() {
     names.forEach((name, i) => { cache.set(raw[i], name || null); if (name) cache.set(name, name); });
     return cache;
   }
-  return { parts, words, references, classLabels, symbolNames, sortedWords, sortedMethods, sortedClasses, register, flush, backing, symbols, stats, symbolLimit: policy[5] };
+  return { parts, words, references, classLabels, symbolNames, sortedWords, sortedClasses, bindings, ...bindings(), backing, symbols, stats, symbolLimit: policy[5] };
 }
 
 function preferenceGate(policy, local, goal) {

@@ -517,3 +517,55 @@ test('REG-XREF-TABLE-KEYS native table sorting, prefix maxima and identity share
     assert.deepEqual([keys[2],keys[6],keys[10],keys[14]],[20n,20n,20n,26n]);
   } finally { ex.hex_engine_scratch_reset(); }
 });
+
+test('REG-TREE-ID-WINDOW keeps reserved and literal path IDs distinct through occupied suffix pages',async()=>{
+  const {autoTree}=await import('../js/analysis/auto-tree-wasm.js');
+  const {buildVirtualFolderTree}=await import('../js/analysis/virtual-tree.js');
+  const names=['root#1','root','Unclassified',...Array.from({length:17},(_,i)=>'A/B#'+(i+1)),'A/B','A::B'];
+  const functions=names.map((_,i)=>0x100000000n+BigInt(i));
+  const byFunction=new Map(functions.map((va,i)=>[va,{primaryOwner:names[i]}]));
+  const input={functions:[...functions,9n],cxxRtti:{byFunction}};
+  const manual=buildVirtualFolderTree(input);
+  const before=getWasmCallCount('auto_tree.49');
+  const native=buildVirtualFolderTree({...input,autoWasm:true,autoTree});
+  assert.deepEqual(native.nodes,manual.nodes);
+  assert.deepEqual([...native.functionToFolderId],[...manual.functionToFolderId]);
+  for(const key of ['root#2','Unclassified#1','Unclassified','A/B#18']) assert.ok(native.nodes.has(key),key);
+  assert.ok(getWasmCallCount('auto_tree.49')>before);
+  const ex=getHexEngineExports(),ptr=ex.hex_engine_scratch_alloc(8);
+  try {
+    const data=new Uint32Array(ex.memory.buffer,ptr,2);
+    data[0]=0xff;
+    assert.equal(ex.hex_auto_tree(ptr,4,49,1,0,0),0);
+    assert.equal(data[0],0);
+    data[0]=0xf7;
+    assert.equal(ex.hex_auto_tree(ptr,4,49,9,0,0),0);
+    assert.equal(data[0],12);
+    assert.equal(ex.hex_auto_tree(ptr,8,49,1,0,0),-1);
+    assert.equal(ex.hex_auto_tree(ptr,4,49,0xfffffffa,0,0),-1);
+    data[0]=256;
+    assert.equal(ex.hex_auto_tree(ptr,4,49,1,0,0),-1);
+  } finally {ex.hex_engine_scratch_reset();}
+});
+
+test('REG-XREF-EVENTS: condensed sites retain tags, first available base and table carry',()=>{
+  const ex=getHexEngineExports(), n=4, size=4*(5+11*n+1), ptr=ex.hex_engine_scratch_alloc(size);
+  try {
+    const words=new Uint32Array(ex.memory.buffer,ptr,size/4);
+    words.fill(0);
+    words.set([7,0,3,1, 7,0,3,1, 7,0,2|(6<<2),0, 8,0,3,1],4);
+    const run=()=>ex.hex_auto_xref(ptr,size,21,n,1);
+    assert.equal(run(),0);
+    assert.deepEqual([...words.slice(0,4)],[0,1,2,3]);
+    assert.deepEqual([words[4],words[7],words[10]],[0,2,3]);
+    assert.equal(words[9],1);
+    assert.equal(words[8]&0x1ff,(4<<6)|(2<<3)|3);
+    assert.equal(words.at(-1),9);
+    words.fill(0);
+    words[6]=2|(8<<2);
+    assert.notEqual(run(),0);
+    words[6]=3|(1<<2);
+    assert.notEqual(run(),0);
+    assert.notEqual(ex.hex_auto_xref(ptr,size-4,21,n,1),0);
+  } finally {ex.hex_engine_scratch_reset();}
+});

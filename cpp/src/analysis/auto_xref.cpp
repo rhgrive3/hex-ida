@@ -415,6 +415,21 @@ bool compactLinks(U* p,U words,U n,U tables) {
   return true;
 }
 
+// REG-XREF-EVENTS (tests/wasm-auto-links.test.mjs). The wire supplies
+// four words per hit. Expand backwards into scratch so owner 7's second
+// table reference can be rejected without overwriting its prior tags.
+bool eventLinks(U* p,U words,U n,U tables) {
+  if (tables>65536 || n>16384 || words!=5ull+11ull*n+tables) return false;
+  for (U i=n;i;--i) {
+    const auto* in=p+4+4*(i-1);
+    const U type=in[2]&3, payload=in[2]>>2;
+    if (type==3 ? payload>=tables : payload>7) return false;
+    const Link r{in[0],type==3?payload:0,in[1],0,type,in[3],type==3?0:payload};
+    __builtin_memcpy(p+4+7*(i-1),&r,sizeof(r));
+  }
+  return compactLinks(p,words,n,tables);
+}
+
 // Match sorted starts with sorted names, preserving the first matching
 // source row across duplicate addresses, including at a window boundary.
 // REG-XREF-COLUMNS (tests/wasm-auto-links.test.mjs). Standard symbol
@@ -491,6 +506,7 @@ HexStatus hex_auto_xref(uint32_t* p,uint32_t bytes,uint32_t cmd,uint32_t n,uint3
     case 20: ok=!flags && tables(p,words,n,true); break;
     case 17: ok=symbolNames(p,words,n,flags); break;
     case 18: ok=compactLinks(p,words,n,flags); break;
+    case 21: ok=eventLinks(p,words,n,flags); break;
     case 10: {
       if (bytes<20 || n>bytes-20) break;
       const auto* roles=reinterpret_cast<const uint8_t*>(p+5);

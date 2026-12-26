@@ -185,13 +185,21 @@ bool groupEnds(const U* ends, U m, U n) {
   return true;
 }
 
-bool addressGroups(U* p,U words,U n,U m) {
-  if (words != 4ull*n + m + (m&1) || !groupEnds(p,m,n)) return false;
+// REG-HUB-SAMPLES (wasm-auto-structure.test.mjs). A page of identical
+// references must not displace any smaller, distinct anchor on a later page.
+bool addressGroups(U* p,U words,U n,U m,U limit) {
+  if ((limit && limit!=4) || words != 4ull*n + m + (m&1) || !groupEnds(p,m,n)) return false;
   auto* rows = reinterpret_cast<V*>(p+m+(m&1));
-  U first=0;
+  U first=0,count=0;
   for (U i=0; i<m; ++i) {
-    sort(rows+first,rows+n,p[i]-first,[](V a,V b){return a<b;});
-    first=p[i];
+    const U end=p[i], base=count;
+    sort(rows+first,rows+n,end-first,[](V a,V b){return a<b;});
+    if (limit) {
+      for (U j=first; j<end && count-base<limit; ++j)
+        if (count==base || rows[count-1]!=rows[j]) rows[count++]=rows[j];
+      p[i]=count;
+    }
+    first=end;
   }
   return true;
 }
@@ -200,7 +208,7 @@ bool addressGroups(U* p,U words,U n,U m) {
 // Return group ends and original ordinals only. As in auto_tree.19,
 // unique runs discard empty names, including at the start of each group.
 bool wordGroups(U* p,U words,U n,U m,U unique) {
-  if (unique>1 || 7ull*n + m > words || !groupEnds(p,m,n)) return false;
+  if ((unique>1 && unique!=4) || 7ull*n + m > words || !groupEnds(p,m,n)) return false;
   auto* ids=p+m;
   const auto* data=reinterpret_cast<const uint16_t*>(ids+n);
   const U units=(words-m-7*n)*2;
@@ -215,9 +223,9 @@ bool wordGroups(U* p,U words,U n,U m,U unique) {
   const WordLess less{data};
   U first=0,count=0;
   for (U i=0; i<m; ++i) {
-    const U end=p[i];
+    const U end=p[i], base=count;
     sort(rows+first,rows+n,end-first,less);
-    for (U j=first; j<end; ++j)
+    for (U j=first; j<end && (unique!=4 || count-base<4); ++j)
       if (!unique || (rows[j].length && (j==first || less(rows[j-1],rows[j]))))
         ids[count++]=rows[j].index;
     first=end;
@@ -344,6 +352,52 @@ bool methodStream(U* p,U words,U n,U classes) {
     accepted[i]=valid ? owner : 0;
   }
   return true;
+}
+
+// REG-FIELD-RAW (wasm-auto-structure.test.mjs). A shared method has
+// one observation and a run of owner IDs. Validate before narrowing or
+// expanding it: 2^64 must not alias offset zero, and a malformed explicit
+// offset must not fall through to a valid displacement.
+struct Access {
+  V va;
+  double offset, disp, width;
+  U hint, end;
+  uint8_t flags, length, kind[10];
+  U pad;
+};
+static_assert(sizeof(Access)==56);
+bool fieldPage(U* p,U words,U n,U owners,U floatHint) {
+  if (!n || n>owners || owners>32768) return false;
+  const U input=14*n+owners;
+  if (words!=2+8*owners+(input>8*owners ? input : 8*owners)) return false;
+  auto* rows=reinterpret_cast<Row*>(p+2);
+  const auto* records=reinterpret_cast<const Access*>(rows+owners);
+  const auto* ids=reinterpret_cast<const U*>(records+n);
+  U first=0,used=0;
+  for (U i=0;i<n;++i) {
+    const auto& r=records[i];
+    if (r.end<=first || r.end>owners || r.flags>15) return false;
+    const bool rmw=r.flags&1;
+    const double offset=(rmw ? (r.flags&8)!=0 : (r.flags&4)==0) ? r.disp : r.offset;
+    if (offset>=0 && offset<=0x10000000 && __builtin_floor(offset)==offset) {
+      auto matches=[&](const char* text) {
+        U j=0;
+        for (;text[j];++j) {
+          const U c=r.kind[j];
+          if ((c>='A' && c<='Z' ? c+32 : c)!=U(text[j])) return false;
+        }
+        return r.length==j;
+      };
+      const U kind=rmw || matches("rmw") || matches("readwrite") || matches("read_write")
+          ? 3 : (matches("write") || matches("store")) ? 1 : 0;
+      const U hint=rmw && (r.flags&2) ? floatHint : r.hint;
+      for (U j=first;j<r.end;++j)
+        rows[used++]={r.va,ids[j],U(offset),hint,kind,r.width};
+    }
+    first=r.end;
+  }
+  p[0]=used;
+  return first==owners && rank(p,words,used,0,4);
 }
 
 struct Field {
@@ -1522,9 +1576,10 @@ int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
     case 38:
     case 39:
     case 42: ok=ownerPages(ptr,words,n,m,flags,op!=38,op==42); break;
-    case 43: ok=!flags && addressGroups(ptr,words,n,m); break;
+    case 43: ok=addressGroups(ptr,words,n,m,flags); break;
     case 44: ok=wordGroups(ptr,words,n,m,flags); break;
     case 45: ok=clusterReferences(ptr,words,n,m,flags); break;
+    case 48: ok=fieldPage(ptr,words,n,m,flags); break;
     case 47: ok=!flags && siteOrdinals(ptr,words,n,m); break;
     case 46: ok=regionCodes(ptr,words,n,m,flags); break;
     case 41: ok=targetWindows(ptr,words,n,m,flags); break;

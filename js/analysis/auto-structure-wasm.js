@@ -225,7 +225,7 @@ export function ordered(items, flags = 0) {
       va[p / 2] = item.va;
       input[p + 2] = item.group;
       input[p + 3] = item.offset;
-      input[p + 4] = flags === 4 ? item.hint : start + i;
+      input[p + 4] = start + i;
       input[p + 5] = item.kind;
       if (flags & 24) va[p / 2 + 3] = item.site ?? 0n;
       else values[p / 2 + 3] = item.value;
@@ -243,7 +243,7 @@ export function sortObjects(items, mode = 0) {
 
 // REG-STRUCTURE-GROUPS. Only private snapshots containing primitive
 // strings or integer addresses may be packed directly in the lease.
-function addressPage(groups,n,result) {
+function addressPage(groups,n,result,limit=0) {
   const m=groups.length, header=(m+1)&~1, bytes=header*4+16*n;
   requireAutoBatch('auto_structure.43','hex_auto_structure',bytes,(run,memory,ptr)=>{
     const ends=new Uint32Array(memory,ptr,m), keys=new BigUint64Array(memory,ptr+header*4,n);
@@ -251,7 +251,7 @@ function addressPage(groups,n,result) {
       keys.set(groups[i],at);
       ends[i]=at+=groups[i].length;
     }
-    if (run(ptr,bytes,43,n,m,0)) return null;
+    if (run(ptr,bytes,43,n,m,limit)) return null;
     for (let i=0;i<m;++i) result.push(Array.from(keys.subarray(i ? ends[i-1] : 0,ends[i])));
     return true;
   });
@@ -285,18 +285,18 @@ function wordPage(groups,n,units,unique,result) {
   });
 }
 
-function sortedGroups(groups,words,unique=false) {
+function sortedGroups(groups,words,unique=0) {
   const result=[], limit=words ? 65536 : 250000;
   let page=[], n=0, units=0;
   function flush() {
     if (!page.length) return;
     if (words) wordPage(page,n,units,unique,result);
-    else addressPage(page,n,result);
+    else addressPage(page,n,result,unique);
     page=[];
     n=units=0;
   }
   for (const group of groups) {
-    const keys=Array.from(group);
+    const keys=unique===4 ? group : Array.from(group);
     let size=0;
     for (let i=0;i<keys.length;++i) {
       if (words) {
@@ -306,7 +306,13 @@ function sortedGroups(groups,words,unique=false) {
     }
     if (page.length>=16384 || n+keys.length>limit || units+size>1000000) flush();
     if (keys.length>limit || size>1000000) {
-      result.push(words ? sortedWords(keys,unique) : Array.from(addressOrder(keys)[nativeIndex].keys));
+      if (unique===4) {
+        // REG-HUB-SAMPLES. A long-name page may not fit op 44. Merge
+        // unique words first, then select their ordinals with op 43.
+        const names=sortedWords(keys,true), selected=[];
+        addressPage([names.map((_,i)=>BigInt(i))],names.length,selected,4);
+        result.push(selected[0].map(i=>names[Number(i)]));
+      } else result.push(words ? sortedWords(keys,!!unique) : Array.from(addressOrder(keys)[nativeIndex].keys));
       continue;
     }
     page.push(keys);
@@ -318,7 +324,7 @@ function sortedGroups(groups,words,unique=false) {
 }
 
 export function sortedWordGroups(groups,unique=false) {
-  return sortedGroups(groups,true,unique);
+  return sortedGroups(groups,true,Number(!!unique));
 }
 
 export function sortedAddressGroups(groups) {
@@ -589,19 +595,57 @@ function methodLinks(source, count) {
   return { owners, counts };
 }
 
+// REG-FIELD-RAW. Only private snapshots enter the lease. The native
+// sort reuses the raw access and owner columns as temporary storage.
+function fieldPage(rows, start, n, owners, handles) {
+  const bytes = 4 * (2 + 8 * owners + Math.max(14 * n + owners, 8 * owners));
+  return requireAutoBatch('auto_structure.48', 'hex_auto_structure', bytes, (run, memory, ptr) => {
+    const data = new Uint32Array(memory, ptr, bytes / 4);
+    const base = ptr + 8 + 32 * owners;
+    const addresses = new BigUint64Array(memory, base, 7 * n);
+    const values = new Float64Array(memory, base, 7 * n);
+    const raw = new Uint8Array(memory, base, 56 * n);
+    const words = new Uint32Array(memory, base, 14 * n + owners);
+    let end = 0;
+    for (let i = 0; i < n; ++i) {
+      const r = rows[start + i], k = 56 * i + 40;
+      addresses[7 * i] = r.va;
+      values[7 * i + 1] = r.offset;
+      values[7 * i + 2] = r.disp;
+      values[7 * i + 3] = r.width;
+      words[14 * i + 8] = handles.get(r.hint) || 0;
+      words.set(r.ids, 14 * n + end);
+      words[14 * i + 9] = end += r.ids.length;
+      raw[k] = r.flags;
+      raw[k + 1] = Math.min(255, r.kind.length);
+      for (let j = 0; j < 10 && j < r.kind.length; ++j) raw[k + 2 + j] = Math.min(255, r.kind.charCodeAt(j));
+    }
+    if (run(ptr, bytes, 48, n, owners, handles.get('float') ?? 0) || data[0] > owners) return null;
+    return data.slice(2, 2 + 8 * data[0]);
+  });
+}
+
 function fieldRows(o, owners) {
   const rows = [], sites = [], dictionary = new Set();
+  const number = v => typeof v === 'bigint' || typeof v === 'number' ? Number(v) : NaN;
   function visit(va, rec, rmw) {
     const ids = owners.get(va);
     if (!ids || !rec || typeof rec !== 'object') return;
-    const value = rmw ? rec.disp ?? rec.offset : rec.offset ?? rec.disp;
-    const offset = (typeof value === 'bigint' || Number.isInteger(value)) && value >= 0 && value <= 0xffffffff
-      ? Number(value) : 0xffffffff;
-    const valueKind = typeof rec.kind === 'string' ? rec.kind.trim().toLowerCase() : '';
-    const kind = rmw ? 3 : 1 + ['write', 'store', 'rmw', 'readwrite', 'read_write'].indexOf(valueKind);
-    const hint = rmw && rec.isFloat === true ? 'float' : typeof rec.typeHint === 'string' ? rec.typeHint.trim() : '';
+    // Only fetch a fallback property when needed. Provider getters can
+    // be expensive or unavailable, including typeHint on float RMW hits.
+    let offset, disp;
+    if (rmw) { disp = rec.disp; if (disp == null) offset = rec.offset; }
+    else { offset = rec.offset; if (offset == null) disp = rec.disp; }
+    const isFloat = rmw && rec.isFloat === true;
+    const typeHint = isFloat ? null : rec.typeHint, { kind, width } = rec;
+    if (isFloat) dictionary.add('float');
+    const hint = typeof typeHint === 'string' ? typeHint.trim() : '';
     if (hint) dictionary.add(hint);
-    for (const id of ids) rows.push({ va, group: id, offset, kind, text: hint, value: typeof rec.width === 'number' ? rec.width : 0 });
+    const flags = +rmw | +isFloat << 1 | +(offset != null) << 2 | +(disp != null) << 3;
+    const row = { va, ids, flags, hint, kind: typeof kind === 'string' ? kind.trim() : '',
+      offset: number(offset), disp: number(disp), width: typeof width === 'number' ? width : 0 };
+    if (ids.length <= 32768) rows.push(row);
+    else for (let i = 0; i < ids.length; i += 32768) rows.push({ ...row, ids: ids.slice(i, i + 32768) });
   }
   const data = o.accessesByFunc;
   for (const [raw, records] of data instanceof Map ? data : Object.entries(data || {})) {
@@ -623,8 +667,14 @@ function fieldRows(o, owners) {
   resolveSites(sites, o, visit);
   const hints = sortedWords(dictionary);
   const handles = new Map(hints.map((s, i) => [s, i + 1]));
-  for (const r of rows) r.hint = handles.get(r.text) || 0;
-  return { hints, orderedRows: ordered(rows, 4) };
+  const runs = [];
+  for (let start = 0; start < rows.length;) {
+    let end = start, count = 0;
+    while (end < rows.length && count + rows[end].ids.length <= 32768) count += rows[end++].ids.length;
+    runs.push(fieldPage(rows, start, end - start, count, handles));
+    start = end;
+  }
+  return { hints, orderedRows: mergeRuns(runs, merge, 4) ?? new Uint32Array(0) };
 }
 
 function aggregate(o) {
@@ -642,17 +692,19 @@ function aggregate(o) {
   const names = Array.from(source.names.keys());
   const { owners, counts } = methodLinks(source, policy[4]);
   const { hints, orderedRows } = fieldRows(o, owners);
-  let state = new Uint32Array(1056 + (hints.length + 1 & ~1));
+  const state = new Uint32Array(1056 + (hints.length + 1 & ~1));
   for (let start = 0; start < orderedRows.length; start += 8192 * 8) {
     const rows = orderedRows.subarray(start, start + 8192 * 8);
-    const n = rows.length / 8, data = new Uint32Array(state.length + 32 * n + 24);
-    data.set(state);
-    data.set(rows, state.length);
-    const out = call(data, 7, n, hints.length, Number(start + rows.length === orderedRows.length));
-    state = out.slice(0, state.length);
+    const n = rows.length / 8, last = Number(start + rows.length === orderedRows.length);
+    const out = columns(7, n, hints.length, last, [state, rows, 96 * (n + 1)], data => {
+      if (data[1055] > n + 1) return null;
+      state.set(data.subarray(0, state.length));
+      const base = state.length + rows.length;
+      return data.slice(base, base + 24 * state[1055]);
+    });
     const values = new BigUint64Array(out.buffer);
     for (let j = 0; j < state[1055]; ++j) {
-      const p = state.length + rows.length + j * 24;
+      const p = j * 24;
       const id = out[p] - 1, className = names[id];
       if (!layouts.has(className)) layouts.set(className, { className, methodCount: counts[id], fields: [] });
       layouts.get(className).fields.push({
@@ -784,19 +836,25 @@ function readReferences(ctx, base, n) {
     candidates[pos + 10] = count;
   });
   const result = call(candidates, 10, requests.length);
-  const sizes = new BigUint64Array(result.buffer);
+  const sizes = new BigUint64Array(result.buffer), changed = new Set();
   requests.forEach((entry, i) => {
     const pos = 20 + i * 12;
     if (result[pos + 11] === 1) excluded.set(entry.va, result[pos + 9]);
     if (result[pos + 11] !== 3) return;
     if (!hubs.has(entry.va)) hubs.set(entry.va, {
       va: entry.va, size: Number(sizes[pos / 2 + 3]), directCalleeCount: result[pos + 10],
-      anchors: new Set(), anchorFns: new Set(),
+      anchors: [], anchorFns: [],
     });
     const hub = hubs.get(entry.va);
-    hub.anchors.add(entry.owner);
-    hub.anchorFns.add(entry.from);
+    changed.add(hub);
+    hub.anchors.push(entry.owner);
+    hub.anchorFns.push(entry.from);
   });
+  // Only four distinct samples per column survive into the next page.
+  const batch = Array.from(changed);
+  const names = sortedGroups(batch.map(h => h.anchors), true, 4);
+  const functions = sortedGroups(batch.map(h => h.anchorFns), false, 4);
+  batch.forEach((hub, i) => { hub.anchors = names[i]; hub.anchorFns = functions[i]; });
 }
 
 function readCallees(program, va) {
@@ -878,8 +936,7 @@ function expand(ctx, hub) {
   }
   return {
     hubVa: hub.va, hubSize: hub.size, directCalleeCount: hub.directCalleeCount,
-    anchors: sortedWords(hub.anchors).slice(0, 4),
-    anchorFns: sortObjects(Array.from(hub.anchorFns, va => ({ va }))).slice(0, 4).map(row => row.va),
+    anchors: hub.anchors, anchorFns: hub.anchorFns,
     memberCount: members.length, members, subClusters,
     score: new Float64Array(out.buffer, 0, 2)[1],
   };
