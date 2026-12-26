@@ -631,6 +631,16 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
   uint32_t n = 0;
   while (n < word_count && words[n] != 0xd65f03c0u) ++n;
   if (!n || n == word_count) return HEX_ERR_UNSUPPORTED;
+  // REG-10194-GETTER (test_leaf_call_evidence): incoming X0..X2 were
+  // forwarded to a global getter. ADRP Xt; LDR X0,[Xt,#imm]; RET reads
+  // no arguments. Restrict Xt to the result or a scratch register, so
+  // this summary cannot hide a second result or a callee-saved write.
+  const uint32_t tmp = words[0] & 31u;
+  if (n == 2u && (tmp == 0u || (tmp >= 8u && tmp <= 17u)) &&
+      (words[0] & 0x9f000000u) == 0x90000000u &&
+      (words[1] & 0xffc003ffu) == (0xf9400000u | (tmp << 5u))) {
+    return ctx.add_call_proto(addr, 0u, RET_UINT64, kCallProtoInferred, nullptr, 0u, true);
+  }
   SsaFunction fn{};
   SsaBuildOptions opts{};
   opts.run_optimize = false;
