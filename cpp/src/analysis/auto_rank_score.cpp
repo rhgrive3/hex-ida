@@ -689,7 +689,39 @@ U selector_count(const MethodFacts* methods,U count,U mask) {
   for(U i=0;i<count && i<120;++i) if(methods[i].hit&mask) ++hits;
   return hits;
 }
-int32_t field_accessors(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U mask) {
+// REG-AUTO-OWNER-MASKS (tests/wasm-auto-rank.test.mjs). A class with
+// no vocabulary hits can still contribute every canonical C++ member, or
+// match the current map category. The index is a conservative union only:
+// the usual field gate still sees all siblings of each selected class.
+int32_t index_owners(U* words,U bytes,U nc,U ni) {
+  if(!nc || bytes!=4*(2*nc+3*ni)) return -1;
+  const auto* members=words+2*nc;
+  U at=0;
+  for(U ci=0;ci<nc;++ci) {
+    const U count=words[2*ci];
+    if(count>ni-at) return -1;
+    U matches=words[2*ci+1];
+    for(U j=0;j<count;++j,++at) {
+      const auto* row=members+3*at;
+      if(row[0]>1) return -1;
+      matches|=row[0]?~0u:(row[1]|row[2]);
+    }
+    words[2*ci]=count?matches:0;
+    words[2*ci+1]=0; // current category supplied at projection time
+  }
+  return at==ni?static_cast<int32_t>(nc):-1;
+}
+int32_t select_owners(U* words,U bytes,U nc,U column,U categories) {
+  if(!nc || bytes!=8*nc || !column || column>31) return -1;
+  const U mask=1u<<(column-1);
+  U kept=0;
+  for(U ci=0;ci<nc;++ci) {
+    if((words[2*ci]&mask) || (words[2*ci+1]&categories)) words[kept++]=ci;
+  }
+  return static_cast<int32_t>(kept);
+}
+
+int32_t field_accessors(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U mask,uint8_t* columns=nullptr) {
   const U fixed=8*nc+16*ni+nm*sizeof(MethodFacts)+4*(nt+1);
   if(fixed>bytes || !nc || !ni) return -1;
   auto* counts=reinterpret_cast<U*>(block);
@@ -704,7 +736,18 @@ int32_t field_accessors(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U mask) {
   for(U ci=0;ci<nc;++ci) {
     const U n=counts[2*ci],m=counts[2*ci+1];
     if(!n || n>ni-member || m>nm-method) return -1;
-    const U hits=selector_count(methods+method,m,mask);
+    // REG-AUTO-ACCESSOR-COLUMNS. The first 120 selectors contribute
+    // once per matched goal (one byte suffices). Getter/setter indices
+    // are goal independent and still use the complete method list.
+    if(columns) {
+      auto* counts_by_goal=columns+32*ci;
+      __builtin_memset(counts_by_goal,0,32);
+      for(U i=0;i<m && i<120;++i) {
+        for(U bits=methods[method+i].hit;bits;bits&=bits-1)
+          ++counts_by_goal[__builtin_ctz(bits)];
+      }
+    }
+    const U hits=columns?0:selector_count(methods+method,m,mask);
     for(U j=0;j<n;++j) {
       const auto* in=rows+4*member;
       if(in[0]>=nt || in[1]>=nt || in[2]>=nt || in[3]>=nt) return -1;
@@ -736,6 +779,14 @@ int32_t hex_auto_rank_types(uint8_t* block,U bytes) {
 extern "C" HEX_WASM_EXPORT("hex_auto_rank_fields")
 int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U want,U categories) {
   if(!valid(block,bytes) || nc>65536 || ni>140000 || nm>500000 || nt>500000 || (bytes&1)) return -1;
+  // Column 32 is outside the preset domain. Use it for index creation,
+  // projection and the multi-column accessor packet, respectively.
+  if(goal==0xa0000001 && !nm && !nt && !want && !categories)
+    return index_owners(reinterpret_cast<U*>(block),bytes,nc,ni);
+  if(goal==0xa0000002 && !ni && !nm && !nt)
+    return select_owners(reinterpret_cast<U*>(block),bytes,nc,want,categories);
+  if(goal==0xa0000003 && nt && !want && !categories && bytes>=32*nc)
+    return field_accessors(block+32*nc,bytes-32*nc,nc,ni,nm,nt,0,block);
   const bool sparse=goal&0x80000000u;
   if(sparse) {
     goal&=0x7fffffffu;

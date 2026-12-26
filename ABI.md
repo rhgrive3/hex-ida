@@ -83,3 +83,26 @@
   - `g_emit_arena`: dedicated C emitter output and linemap buffer (survives subsequent `hex_engine_scratch_alloc` calls; `HEX_ENGINE_MAX_DECOMP_WORDS = 8192`)
   - Dedicated subsystem arenas/buffers for `TypeArena`, `TIL`, `HEX-SIG`, `Recovery`, `Deobf`, and `Demangle`
 - Whenever any WASM call may touch linear memory, JS callers re-acquire `DataView`/`TypedArray` views from `exports.memory.buffer` before reading output pointers.
+
+### Automatic instruction verification
+
+These internal commands use the engine scratch buffer. They require the matching
+engine build. Invalid packets or unavailable operations fail the automatic job
+with `AUTO_WASM_REQUIRED`.
+
+- `hex_auto_rank_text` mode 19 returns one u32 goal mask per selector, including
+  zero for misses. Its bit positions match the goal IDs in mode 15. Modes 2
+  and 15 include a cumulative mask in each sparse hit for that spelling.
+- `hex_auto_rank_fields` uses reserved selectors `0xa0000001`, `0xa0000002` and
+  `0xa0000003` for owner indexing, goal selection and multi-goal accessor
+  matching. Only the current investigation can reuse a column. Changes to
+  source metadata invalidate the affected results.
+- `hex_auto_fusion` commands 24 and 25 take 23 f64 values per field after the
+  shared evidence header. Command 24 emits the scores for global ordering.
+  Command 25 emits 20 summary values and the fusion record for each selected
+  row. The limit applies after global ordering, including ties across packets.
+
+The automatic worker receives a private instruction window with one u32 word
+and two display strings per row. The sender retains the disassembly chunks.
+Only dedicated buffers may be transferred. Manual analysis keeps its original
+chunk and explicit JS interfaces.

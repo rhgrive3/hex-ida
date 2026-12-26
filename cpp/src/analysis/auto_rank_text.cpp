@@ -6,7 +6,7 @@ namespace hex::runtime { Arena* shared_scratch_arena(); }
 namespace hex::preset {
 namespace {
 enum Mode : U { Labels, Names, ExactText, SymbolDetails, OwnerDetails,
-                VendorName, VendorText, VendorSymbol, Learn, TrimmedFirstMatch, OwnerNames, Fields, Rtti, Role, FieldDetails, RawName, ClassScope, FunctionSymbol, AllMatches };
+                VendorName, VendorText, VendorSymbol, Learn, TrimmedFirstMatch, OwnerNames, Fields, Rtti, Role, FieldDetails, RawName, ClassScope, FunctionSymbol, AllMatches, SelectorMasks };
 enum Check : U {
   Dollar,CodeKeyword,Symbols,Dialogue,Asset,Japanese,
   DiagPrefix,MathSign,DiagIndex,Identifier,
@@ -45,6 +45,7 @@ struct Output {
   uint8_t* block;
   U bytes,top,used;
   bool full;
+  U* selectors;
   void push(U row,U id,U flags,U length,Text term={},double score=0,double diag=1) {
     if(full || term.n*2+sizeof(Row)>bytes-top-used*sizeof(Row)) { full=true;return; }
     auto* result=reinterpret_cast<Row*>(block+bytes);
@@ -99,61 +100,72 @@ struct Terms {
       words[n++]=token;
     });
   }
-  double score(Text s) const {
-    double best=0;
-    U start=0;
-    for(U i=0;i<=s.n;++i) {
-      if(i<s.n && !(s[i]==':' && s[i+1]==':')) continue;
-      U count=0,found=0;
-      tokens(s.slice(start,i),[&](Text token){++count;found|=lookup(token);});
-      if(found) {
-        const U p=found&primary;
-        double score=double(__builtin_popcount(p?p:found))/count;
-        if(!p) score*=0.55;
-        if(score>best) best=score;
-      }
-      ++i;
-      start=i+1;
-    }
-    return best;
-  }
+};
+struct Candidates {
+  static constexpr U limit=128;
+  U bits[limit/32];
+  void add(U slot) { bits[slot/32]|=1u<<(slot%32); }
+  bool has(U slot) const { return slot>=limit || (bits[slot/32]&(1u<<(slot%32))); }
 };
 struct Dictionary {
   Terms query[31];
   Re rtti[3];
+  U token_goals[256];
 
   Patterns vm;
   Rule* rules;
   Re checks[Count],roles[7];
   Goal goals[31];
   U size,columns;
-  struct Link { U rule,next; };
-  U singles[1024],pairs[4096],all,links;
+  struct Link { U rule; uint16_t next,slot; };
+  U singles[1024],pairs[4096],links;
+  Candidates always;
   Link heads[1536];
-  void add(U& bucket,U rule) {
-    if(links+1>=1536) { all|=1u<<rules[rule].id;return; }
-    heads[++links]={rule,bucket};
+  void add(U& bucket,U rule,U slot) {
+    if(links+1>=1536) { always.add(slot);return; }
+    heads[++links]={rule,static_cast<uint16_t>(bucket),static_cast<uint16_t>(slot)};
     bucket=links;
   }
   static U pair(C a,C b) { return ((fold(a)&63)<<6)|(fold(b)&63); }
   // Derive necessary first-code-unit pairs from the compiled expressions.
   // Dynamic classes or optional prefixes conservatively admit more columns.
-  void index(U pc,U rule,C first=0,U depth=0) {
-    if(depth>15) { all|=1u<<rules[rule].id;return; }
+  void index(U pc,U rule,U slot,C first=0,U depth=0,bool anywhere=false) {
+    if(always.has(slot)) return;
+    if(depth>15) { always.add(slot);return; }
     while(true) {
       const auto& x=vm.ins[pc++];
-      if(x.op==Split) { index(x.a,rule,first,depth+1);index(x.b,rule,first,depth+1);return; }
-      if(x.op==Jump) { pc=x.a;continue; }
-      if(x.op==Start || x.op==Boundary) continue;
-      if(x.op!=Literal || !x.min) {
-        if(first) add(singles[fold(first)&1023],rule);
-        else all|=1u<<rules[rule].id;
+      if(x.op==Split) {
+        index(x.a,rule,slot,first,depth+1,anywhere);
+        index(x.b,rule,slot,first,depth+1,anywhere);
         return;
       }
-      if(first) { add(pairs[pair(first,x.a)],rule);return; }
+      if(x.op==Jump) { pc=x.a;continue; }
+      if(x.op==Start || x.op==Boundary) continue;
+      // Vendor prefixes may start with ^_?. Ignoring leading optional
+      // literals is conservative only for an anywhere filter. The text
+      // matcher must run at the true beginning of the match.
+      if(anywhere && !first && x.op==Literal && !x.min && x.max==1) continue;
+      if(x.op!=Literal || !x.min) {
+        if(first) add(singles[fold(first)&1023],rule,slot);
+        else always.add(slot);
+        return;
+      }
+      if(first) { add(pairs[pair(first,x.a)],rule,slot);return; }
       first=x.a;
-      if(x.max!=1) { add(singles[fold(first)&1023],rule);return; }
+      if(x.max!=1) { add(singles[fold(first)&1023],rule,slot);return; }
     }
+  }
+  // REG-LEXICON-COLUMNS (tests/wasm-auto-rank.test.mjs). "max HP" must
+  // retain both the max role and HP field. Prefixes only admit candidates;
+  // collisions, optional prefixes and exhausted link space must never reject
+  // a match. Run the original ordered matcher for each admitted column.
+  Candidates candidates(Text s) const {
+    Candidates result=always;
+    for(U i=0;i<s.n;++i) {
+      for(U k=singles[fold(s[i])&1023];k;k=heads[k].next) result.add(heads[k].slot);
+      for(U k=pairs[pair(s[i],s[i+1])];k;k=heads[k].next) result.add(heads[k].slot);
+    }
+    return result;
   }
   void scan(U bucket,Text s,U i,Hits& hits) {
     while(bucket) {
@@ -161,7 +173,7 @@ struct Dictionary {
       const auto& r=rules[index];
       bucket=heads[bucket].next;
       const U bit=1u<<r.id;
-      if(all&bit) continue;
+      if(always.bits[0]&bit) continue;
       auto& best=hits.first[r.id];
       // REG-RANK-FIRST (tests/wasm-auto-rank.test.mjs): "wallet coin" must
       // prefer the earlier dictionary rule for coin, even at a later offset.
@@ -179,7 +191,7 @@ struct Dictionary {
     }
   }
   void mask(Text s,Hits& result) {
-    result.mask=all;
+    result.mask=always.bits[0];
     for(U i=0;i<s.n;++i) {
       scan(singles[fold(s[i])&1023],s,i,result);
       scan(pairs[pair(s[i],s[i+1])],s,i,result);
@@ -198,6 +210,8 @@ struct Dictionary {
     vm={dict,mem.take<Inst>(cap),cap,0,false};
     if(!rules || !vm.ins) return false;
     U seenChecks=0,seenRoles=0,extra=0;
+    const bool fields=mode==Fields || mode==FieldDetails;
+    const bool vendor=mode>=VendorName && mode<=TrimmedFirstMatch;
     for(U i=0;i<dict.n;) {
       U kind=dict[i],id=dict[i+1],flags=dict[i+2],n=dict[i+3];
       i+=4;
@@ -219,11 +233,11 @@ struct Dictionary {
         } else {
           if(id>=columns) return false;
           if(!g.begin[kind]) g.begin[kind]=size;
-          else if(kind<=2 && g.end[kind]!=size) all|=1u<<id;
+          else if(g.end[kind]!=size && (fields?(kind==4 || kind==13):kind<=2)) always.add(id);
           g.end[kind]=size+1;
-          if(kind<=2) {
-            rules[size].id=id;
-            index(re.start,size);
+          if(fields && (kind==4 || kind==13)) index(re.start,size,id);
+          if(!fields && !vendor && kind<=2) {
+            index(re.start,size,id);
             for(U k=0;k<n;++k) if(s[k]=='^' || s[k]=='$' ||
                 (s[k]=='\\' && (s[k+1]=='b' || s[k+1]=='B'))) boundary=true;
           }
@@ -231,10 +245,12 @@ struct Dictionary {
       } else if(kind==5) {
         if(id!=seenRoles++ || id>=7) return false;
         roles[id]=re;
+        if(fields) index(re.start,size,31+id);
       } else if(kind==6) {
         if(id!=seenChecks++ || id>=Count) return false;
         checks[id]=re;
       }
+      else if(vendor && kind==7 && size<Candidates::limit) index(re.start,size,size,0,0,true);
       else if(kind==9) {
         if(id!=extra++ || id>=3) return false;
         rtti[id]=re;
@@ -244,7 +260,40 @@ struct Dictionary {
       }
       rules[size++]={re,id,kind,flags,s,boundary};
     }
+    if(mode==Rtti) {
+      for(U id=0;id<columns;++id) {
+        for(U j=0;j<query[id].n;++j) token_goals[token_bucket(query[id].words[j])]|=1u<<id;
+      }
+    }
     return !vm.failed && (mode!=Rtti || extra==3) && (mode==AllMatches || (mode>=VendorName && mode<=TrimmedFirstMatch) || (seenRoles==7 && seenChecks==Count && columns));
+  }
+  // REG-LEXICON-COLUMNS. "Coin::CoinCoin<T>" has two independent
+  // denominators. Tokenize each namespace component once across all goals.
+  // Count repeated tokens, but credit each query term only once per component.
+  static U token_bucket(Text t) { return (fold(t[0])&31)*8+(t.n&7); }
+  void token_scores(Text s,double* best) const {
+    U start=0;
+    for(U i=0;i<=s.n;++i) {
+      if(i<s.n && !(s[i]==':' && s[i+1]==':')) continue;
+      U count=0,found[31]={},matched=0;
+      tokens(s.slice(start,i),[&](Text token) {
+        ++count;
+        for(U bits=token_goals[token_bucket(token)];bits;bits&=bits-1) {
+          const U id=__builtin_ctz(bits);
+          found[id]|=query[id].lookup(token);
+          if(found[id]) matched|=1u<<id;
+        }
+      });
+      for(;matched;matched&=matched-1) {
+        const U id=__builtin_ctz(matched);
+        const U p=found[id]&query[id].primary;
+        double score=double(__builtin_popcount(p?p:found[id]))/count;
+        if(!p) score*=0.55;
+        if(score>best[id]) best[id]=score;
+      }
+      ++i;
+      start=i+1;
+    }
   }
   bool test(Check key, Text s) {
     return vm.search(checks[key],s).start!=none;
@@ -356,19 +405,21 @@ struct Dictionary {
     }
     return answer;
   }
-  Answer match(U id,Subject& sub,Memory mem,bool filter) {
+  Answer match(U id,Subject& sub,Memory mem,bool filter,bool presence=false) {
     if(!(sub.possible&(1u<<id))) return {};
     const auto& g=goals[id];
     bool triggered=false;
     const U bit=1u<<id;
     Answer best{};
     if(sub.direct.mask&bit) best=single(g,sub.raw,mem,1,{},nullptr,triggered,false,
-                                       all&bit ? nullptr : &sub.direct.first[id]);
+                                       always.bits[0]&bit ? nullptr : &sub.direct.first[id]);
+    if(best.score && presence) return best;
     if(best.score<1 && (sub.normalized.mask&bit)) {
       auto normalized=single(g,sub.norm,mem,1,sub.raw,sub.map,triggered,filter,
-                             all&bit ? nullptr : &sub.normalized.first[id]);
+                             always.bits[0]&bit ? nullptr : &sub.normalized.first[id]);
       if(normalized.score>best.score) best=normalized;
     }
+    if(presence) return best;
     if(filter && !triggered) return {};
     if(best.score && !sub.quality) sub.quality=quality(sub.raw);
     best.score*=sub.quality;
@@ -504,9 +555,10 @@ void prefixes(Text s,Emit emit) {
   }
 }
 const Rule* vendor_rule(Dictionary& d,Text name,U kind) {
+  const auto possible=kind==7?d.candidates(name):Candidates{};
   for(U i=0;i<d.size;++i) {
     const auto& r=d.rules[i];
-    if(r.kind!=kind) continue;
+    if(r.kind!=kind || (kind==7 && !possible.has(i))) continue;
     if(kind>=10?eq(name,r.text):d.vm.search(r.re,name).start!=none) return &r;
   }
   return nullptr;
@@ -573,10 +625,14 @@ void rtti(Dictionary& d,Text name,Memory mem,U row,Output& out) {
   const bool templates=!eq(outer,name);
   auto raw=d.prepare(name,mem);
   auto head=templates?d.prepare(outer,mem):raw;
+  double outer_scores[31]={},full_scores[31]={};
+  if(!stl) {
+    d.token_scores(outer,outer_scores);
+    if(templates) d.token_scores(name,full_scores);
+  }
   for(U id=0;id<d.columns;++id) {
-    const auto& terms=d.query[id];
-    double score=stl?0:terms.score(outer);
-    if(!score && templates && !stl) score=terms.score(name)*0.35;
+    double score=outer_scores[id];
+    if(!score) score=full_scores[id]*0.35;
     if(!score && !stl) {
       score=d.match(id,head,mem,false).score*0.35;
       if(!score && templates) score=d.match(id,raw,mem,false).score*0.35*0.35;
@@ -651,8 +707,9 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
   }
   if(mode==Fields || mode==FieldDetails) {
     Text field=normalize(s,mem,d.vm.failed,true);
+    const auto possible=d.candidates(field);
     U role=0;
-    while(role<7 && d.vm.search(d.roles[role],field).start==none) ++role;
+    while(role<7 && (!possible.has(31+role) || d.vm.search(d.roles[role],field).start==none)) ++role;
     // REG-AUTO-FIELD-MASKS (tests/wasm-auto-rank.test.mjs). The member
     // metadata row carries three exact 31-bit columns in its unused doubles.
     // Keep exactness separate: a role penalty can lower an exact match.
@@ -660,6 +717,7 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
     const U meta=out.used;
     if(mode==FieldDetails) out.push(row,31,role,s.n-strip(s).n,field);
     for(U id=0;id<d.columns;++id) {
+      if(!possible.has(id)) continue;
       bool triggered=false;
       const auto& g=d.goals[id];
       auto hit=d.single(g,field,mem,4,{},nullptr,triggered);
@@ -686,7 +744,7 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
   }
   if(mode==TrimmedFirstMatch) { vendor(d,trim(s),mem,VendorText,row,out);return; }
   if(mode>=VendorName && mode<=TrimmedFirstMatch) { vendor(d,s,mem,mode,row,out);return; }
-  const bool name=mode==RawName || mode==OwnerNames || mode==Names || mode==SymbolDetails || mode==OwnerDetails;
+  const bool name=mode==SelectorMasks || mode==RawName || mode==OwnerNames || mode==Names || mode==SymbolDetails || mode==OwnerDetails;
   const bool detail=mode==SymbolDetails || mode==OwnerDetails;
   auto raw=d.prepare(s,mem);
   Callable info{};
@@ -703,6 +761,15 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
   while(possible && !d.vm.failed && !out.full) {
     U id=__builtin_ctz(possible);
     possible&=possible-1;
+    // REG-LEXICON-COLUMNS (tests/wasm-auto-rank.test.mjs). "HealthCheck"
+    // is blocked while "HealthCheck health" still matches. Scores need
+    // quality factors (always >=0.15), presence needs only an unblocked
+    // span in either spelling. Keep the same exclusions and attempt limit.
+    if(mode==SelectorMasks) {
+      if(d.match(id,raw,mem,false,true).score || d.match(id,normalized,mem,false,true).score)
+        selector_mask|=1u<<id;
+      continue;
+    }
     Answer best=d.match(id,raw,mem,mode==Labels);
     if(name) {
       auto score=d.match(id,normalized,mem,false);
@@ -711,10 +778,12 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
     if(!best.score && !detail) continue;
     U flags=0,length=0;
     if(name && mode!=RawName) flags=d.features(id,s,info,mem,length,mode==OwnerDetails || mode==OwnerNames);
-    else if(mode==RawName) flags=(selector_mask|=1u<<id);
+    // The last sparse hit carries the full mask for both class and selector lookups.
+    else if(mode==RawName || mode==ExactText) flags=(selector_mask|=1u<<id);
     else if(mode==Labels && !diag) diag=d.diagnostic(s);
     out.push(row,id,flags,length,best.term,best.score,diag?diag:1);
   }
+  if(mode==SelectorMasks) out.selectors[row]=selector_mask;
 }
 } // namespace
 } // namespace hex::preset
@@ -727,7 +796,7 @@ int32_t hex_auto_rank_text(uint8_t* block,uint32_t bytes,uint32_t dict_len,
   using namespace hex::preset;
   const auto addr=reinterpret_cast<uintptr_t>(block);
   if(!block || (addr&7) || (bytes&7) || bytes>8u*1024u*1024u || !count || count>8192
-     || dict_len>bytes/2 || mode>AllMatches) return -1;
+     || dict_len>bytes/2 || mode>SelectorMasks) return -1;
 #if defined(HEX_UNIFIED_WASM)
   auto* arena=hex::runtime::shared_scratch_arena();
   const auto base=reinterpret_cast<uintptr_t>(arena->base());
@@ -748,11 +817,18 @@ int32_t hex_auto_rank_text(uint8_t* block,uint32_t bytes,uint32_t dict_len,
   __builtin_memset(dict,0,sizeof(*dict));
   if(!dict->init({data,dict_len},mem,mode) || (mode!=AllMatches && (mode<VendorName || mode>TrimmedFirstMatch) && column>=dict->columns)) return -1;
   const U work=8192+maxlen*(mode==AllMatches || (mode>=VendorName && mode<=TrimmedFirstMatch)?8:mode==Labels || mode==ExactText?52:180);
+  // Mode 19 writes one mask per input at the tail, no sparse rows.
+  U* selectors=nullptr;
+  if(mode==SelectorMasks) {
+    if(mem.left<count*sizeof(U)) return -1;
+    mem.left-=count*sizeof(U);
+    selectors=reinterpret_cast<U*>(block+bytes)-count;
+  }
   const U avail=mem.left>8192?mem.left-8192:0;
   if(!avail) return -1;
   if(work>avail && count>1) return -2;
   mem.left=work>avail?avail:work;
-  Output out{block,bytes,static_cast<U>(mem.p-block)+mem.left,0,false};
+  Output out{block,bytes,static_cast<U>(mem.p-block)+mem.left,0,false,selectors};
   i=dict_len;
   for(U row=0;row<count;++row) {
     const U len=data[i++];
@@ -761,5 +837,5 @@ int32_t hex_auto_rank_text(uint8_t* block,uint32_t bytes,uint32_t dict_len,
     if(dict->vm.failed) return -1;
     i+=len;
   }
-  return static_cast<int32_t>(out.used);
+  return static_cast<int32_t>(selectors?count:out.used);
 }

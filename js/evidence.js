@@ -1395,6 +1395,7 @@ const REQUIRED_V2_FAMILIES = Object.freeze(Object.values(FAMILY));
 const ALLOWED_V2_FAMILIES = new Set(REQUIRED_V2_FAMILIES);
 const ALLOWED_V2_KINDS = new Set(['verified', 'fact', 'inference']);
 const VALIDATED_V2_TABLES = new WeakSet();
+export const isValidatedEvidenceTableV2 = table => VALIDATED_V2_TABLES.has(table);
 
 /**
  * L8 `tools/pinpoint/fit-evidence.mjs` が出力した v2 証拠表オブジェクトを検証する。
