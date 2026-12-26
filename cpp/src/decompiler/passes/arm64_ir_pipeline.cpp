@@ -391,6 +391,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     hex::decompiler::WorkBudget* session_budget,
     hex::decompiler::RodataSlice* rodata,
     const hex::decompiler::CalleeCode* callee_code,
+    hex::Span<const uint8_t> display_elf,
     hex::Arena& emit_arena,
     hex::Arena* scratch_arena,
     const char** out_text,
@@ -457,6 +458,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     v2_in.protos = &proto_lookup;
   }
   v2_in.user_ctx = uctx_ptr;
+  v2_in.display_elf = display_elf;
   v2_in.til = session_til;
   v2_in.budget = session_budget;
   if (rodata && rodata->bytes) {
@@ -792,7 +794,7 @@ HexStatus try_emit_arm64_ir_pipeline_session(
   const HexStatus st = try_emit_arm64_ir_pipeline_impl(
       words, word_count, base_addr, func_name_utf8, func_name_len,
       session.emit_flags, session.uctx, session.til, session.abi, &session.budget, &session.rodata,
-      &session.callee_code,
+      &session.callee_code, session.display_elf,
       *session.emit, session.scratch,
       &txt, &txt_len, &lm, &lm_cnt, &uctx_applied, &loss_flags);
   if (st == HEX_OK && txt && txt_len > 0u) {
@@ -821,7 +823,7 @@ HexStatus try_emit_arm64_ir_pipeline(
     uint32_t* out_linemap_count) {
   return try_emit_arm64_ir_pipeline_impl(
       words, word_count, base_addr, func_name_utf8, func_name_len,
-      emit_flags, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+      emit_flags, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {},
       emit_arena, g_ir_scratch_arena,
       out_text, out_text_len, out_linemap, out_linemap_count, nullptr, nullptr);
 }

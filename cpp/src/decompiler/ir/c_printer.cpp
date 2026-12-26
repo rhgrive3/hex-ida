@@ -7561,7 +7561,7 @@ typedef struct {
         }
         break;
       }
-      if (e->kind != CEXPR_CAST || !e->lhs) break;
+      if (e->kind != CEXPR_CAST || !e->lhs || !e->text.empty()) break;
       if ((e->flags & kCExprFlagKeepCast) != 0u) {
         // Even for kCExprFlagKeepCast, elide when the collapsed inner expression
         // already has the exact same C11 printed type (e.g. `(void*)v` where v is `void*`,
@@ -7899,6 +7899,9 @@ typedef struct {
         emit_type(e->type);
         emit_ch(')');
         emit_child_expr(inner, need_p, depth);
+        // REG-ELF-DISPLAY-STRINGS: an address-valued operand retains
+        // its identity even when its pointee has a printable prefix.
+        if (!e->text.empty()) { emit_c(" /* "); emit_sv(e->text); emit_c(" */"); }
         break;
       }
 

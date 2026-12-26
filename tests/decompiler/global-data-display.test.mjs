@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 
 import { buildSemanticModel } from '../../js/blocks.js';
 import { decompile } from '../../js/decompile.js';
-import { nameIrV2UnkGlobals } from '../../js/core/hex-engine-bridge.js';
+import { nameIrV2UnkGlobals, wasmDecompileArm64Function } from '../../js/core/hex-engine-bridge.js';
 import { createAppAnalysisQueryAdapter } from '../../js/analysis/query/app-adapter.js';
 import { AnalysisQueryAPI } from '../../js/analysis/query/api.js';
 import { decompileOffThread, setDecompileFallbackClientForTest } from '../../js/platform/decompile-rpc.js';
@@ -179,4 +179,84 @@ test('other uses of the address keep the name', () => {
   }
   // Data that is also read as an array is not replaced by a literal.
   assert.match(style('    v1 = ((uint8_t*)unk_3000)[a0];\n    log_line((void*)unk_3000);'), /log_line\(.*unk_3000\)/);
+});
+
+// REG-ELF-DISPLAY-STRINGS. A PIE with a read-only LOAD, one .rodata
+// section at a different file offset, a named object and a relocation.
+function displayElf() {
+  const bytes = new Uint8Array(0x500);
+  const d = new DataView(bytes.buffer);
+  const u16 = (off, n) => d.setUint16(off, n, true);
+  const u32 = (off, n) => d.setUint32(off, n, true);
+  const u64 = (off, n) => d.setBigUint64(off, BigInt(n), true);
+  const put = (off, s) => bytes.set(new TextEncoder().encode(s), off);
+  bytes.set([0x7f, 69, 76, 70, 2, 1, 1]);
+  u16(16, 3); u16(18, 183); u32(20, 1);
+  u64(32, 64); u64(40, 0x100);
+  u16(52, 64); u16(54, 56); u16(56, 1); u16(58, 64); u16(60, 5); u16(62, 1);
+  u32(64, 1); u32(68, 4); u64(72, 0x300); u64(80, 0x700);
+  u64(96, 0x100); u64(104, 0x100); u64(112, 0x100);
+  const section = (i, name, type, flags, va, offset, size, stride) => {
+    const at = 0x100 + i * 64;
+    u32(at, name); u32(at + 4, type); u64(at + 8, flags); u64(at + 16, va);
+    u64(at + 24, offset); u64(at + 32, size); u64(at + 56, stride);
+  };
+  section(1, 1, 3, 0, 0, 0x280, 64, 0);
+  section(2, 11, 1, 2, 0x700, 0x300, 256, 0);
+  section(3, 19, 2, 0, 0, 0x400, 48, 24);
+  section(4, 27, 4, 0, 0, 0x440, 24, 24);
+  put(0x280, '\0.shstrtab\0.rodata\0.symtab\0.rela.dyn\0player\0');
+  u32(0x1e8, 1); u32(0x228, 3);
+  u32(0x418, 37); bytes[0x41c] = 1; u16(0x41e, 2); u64(0x420, 0x780); u64(0x428, 16);
+  u64(0x440, 0x7a0); u32(0x448, 1027);
+  put(0x305, 'HEX-TEST-SECRET-42\0');
+  put(0x333, 'ACCESS GRANTED\0');
+  put(0x348, 'a"b\\c\n\t%d\0');
+  bytes.set([100, 0, 0, 0, 3, 0, 0, 0], 0x360);
+  put(0x380, 'named object\0');
+  put(0x3a0, 'relocated\0');
+  put(0x3c0, 'attack at dawn\0');
+  put(0x3f8, 'unterminated');
+  return bytes;
+}
+
+function callWithAddress(fileBytes, address, callee = 'puts') {
+  // adrp x0, 0; add x0, x0, #address; bl callee; ret
+  const words = Uint32Array.of(0x90000000, 0x91000000 + (address << 10), 0x94000006, 0xd65f03c0);
+  return wasmDecompileArm64Function({
+    words, fileBytes, baseAddr: 0x100n, funcName: 'test', arch: 'arm64',
+    symbolFor: a => a === 0x120n ? callee : null, allowGeneralObjcWasm: true, globalDataDisplay: true,
+  }).pseudocode;
+}
+
+test('REG-ELF-DISPLAY-STRINGS: a name without verified import evidence retains the address and escaped text', () => {
+  const file = displayElf();
+  const shown = callWithAddress(file, 0x705);
+  assert.match(shown, /return puts\([^;]*unk_705 \/\* "HEX-TEST-SECRET-42" \*\/\);/);
+  assert.equal(callWithAddress(file, 0x705), shown);
+  assert.ok(callWithAddress(file, 0x748).includes(String.raw`unk_748 /* "a\"b\\c\n\t%d" */`));
+  for (const address of [0x706, 0x760, 0x780, 0x7a0, 0x7f8]) {
+    const out = callWithAddress(file, address);
+    assert.ok(out.includes('unk_' + address.toString(16).toUpperCase()));
+    assert.doesNotMatch(out, /\/\* "/);
+  }
+  for (const [byte, value] of [[68, 6], [112, 3], [0x188, 3], [0x188, 6], [0x184, 8], [0x198, 1]]) {
+    const bad = file.slice();
+    bad[byte] = value;
+    assert.doesNotMatch(callWithAddress(bad, 0x705), /HEX-TEST-SECRET/);
+  }
+  const changed = file.slice();
+  changed[0x305] = 1;
+  assert.doesNotMatch(callWithAddress(changed, 0x705), /HEX-TEST-SECRET/);
+});
+
+test('REG-ELF-DISPLAY-STRINGS: an unknown callee can observe pointer identity', () => {
+  const file = displayElf();
+  const out = callWithAddress(file, 0x705, 'remember_address');
+  assert.match(out, /remember_address\([^;]*unk_705 \/\* "HEX-TEST-SECRET-42" \*\/\)/);
+  assert.ok(callWithAddress(file, 0x748, 'remember_address').includes(String.raw`unk_748 /* "a\"b\\c\n\t%d" */`));
+  file.set(new TextEncoder().encode('end*/comment\0'), 0x305);
+  const unsafe = callWithAddress(file, 0x705, 'remember_address');
+  assert.match(unsafe, /remember_address\([^;]*unk_705/);
+  assert.doesNotMatch(unsafe, /end\*\/comment/);
 });

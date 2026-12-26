@@ -101,6 +101,7 @@ struct IrCBackendConfig {
   // Interactive display: print page + offset as one address
   // (ir_global_display.hpp). Ignored without display_abi_gaps.
   bool fold_global_addresses = false;
+  hex::Span<const uint8_t> display_elf{};
   bool forwards_library_gp = false;  // Every RET directly forwards a verified GP library result.
 };
 

@@ -13602,6 +13602,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   if (config.display_abi_gaps)
     DisplayFolder(func_ast, builder, scratch_arena).run(name_table, input.insts, inst_count);
 
+  // REG-ELF-DISPLAY-STRINGS: inserting a long printf format before
+  // DisplayFolder's text budget creates four extra argument temporaries.
+  // Annotate the final operands after the folding decisions are made.
+  if (config.fold_global_addresses && config.display_abi_gaps && !config.display_elf.empty())
+    display_elf_strings(scratch_arena, &func_ast, input.insts, inst_count, &name_table, config.display_elf);
+
   res.func_ast = func_ast;
   auto print_options = config.printer;
   print_options.compact_zero_tests = config.display_abi_gaps;

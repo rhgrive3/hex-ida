@@ -8623,14 +8623,18 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
           }
         }
       }
-      status = ex.hex_engine_decompile_arm64(
-        wordsPtr,
-        count,
-        BigInt(baseAddr),
-        namePtr,
-        nameLen,
-        emitFlags,
-      );
+      // REG-ELF-DISPLAY-STRINGS: the native display pass checks the file
+      // mapping, object and relocation evidence. Older engines keep addresses.
+      let imagePtr = 0;
+      if (displayGlobals && typeof ex.hex_engine_decompile_arm64_elf_display === 'function'
+          && fileBytes instanceof Uint8Array && fileBytes.length <= MAX_DISPLAY_ELF_BYTES
+          && fileBytes[0] === 0x7f && fileBytes[1] === 0x45 && fileBytes[2] === 0x4c && fileBytes[3] === 0x46) {
+        imagePtr = allocEngineScratch(ex, fileBytes.length);
+        if (imagePtr) new Uint8Array(ex.memory.buffer, imagePtr, fileBytes.length).set(fileBytes);
+      }
+      status = imagePtr
+        ? ex.hex_engine_decompile_arm64_elf_display(wordsPtr, count, BigInt(baseAddr), namePtr, nameLen, emitFlags, imagePtr, fileBytes.length)
+        : ex.hex_engine_decompile_arm64(wordsPtr, count, BigInt(baseAddr), namePtr, nameLen, emitFlags);
       if (status !== HEX_OK && allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+['))) {
         const fallbackIdent = `objc_${rawName.replace(/[^A-Za-z0-9_]+/g, '_').replace(/^_+|_+$/g, '') || 'method'}`;
         const fbBytes = textEncoder.encode(fallbackIdent);
@@ -9040,6 +9044,8 @@ function resetEngineScratch(ex) {
   if (typeof ex.hex_engine_scratch_reset === 'function') ex.hex_engine_scratch_reset();
   else resetScratch(ex);
 }
+
+export const MAX_DISPLAY_ELF_BYTES = 1024 * 1024;
 
 function normalizeDecompileSymbolName(funcName, domain) {
   const rawName = typeof funcName === 'string' ? funcName : '';

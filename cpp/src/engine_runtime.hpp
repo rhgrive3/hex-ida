@@ -116,6 +116,14 @@ HexStatus hex_engine_decompile_arm64(
     uint32_t func_name_len,
     uint32_t emit_flags);
 
+// Borrow a small linked image for the interactive AST projection only.
+// The span does not persist across decompiles or scratch resets.
+HEX_WASM_EXPORT("hex_engine_decompile_arm64_elf_display")
+HexStatus hex_engine_decompile_arm64_elf_display(
+    const uint32_t* words, uint32_t word_count, uint64_t base_addr,
+    const char* func_name_utf8, uint32_t func_name_len, uint32_t emit_flags,
+    const uint8_t* image, uint32_t size);
+
 HEX_WASM_EXPORT("hex_engine_decompile_get_text_ptr")
 const char* hex_engine_decompile_get_text_ptr(void);
 
