@@ -22,7 +22,7 @@ export function installNativeShell(app, ui) {
   const shell = document.getElementById('app');
   const chrome = shell?.querySelector('.ui-product-chrome');
   const nav = chrome?.querySelector('.ui-bottom-nav');
-  if (!root || !shell || !chrome || !nav) return ui;
+  if (!root || !shell || !chrome || !nav || !app.viewer || typeof MutationObserver !== 'function') return ui;
   const wide = window.matchMedia(WIDE_WINDOW);
   const abort = new AbortController();
   const { signal } = abort;

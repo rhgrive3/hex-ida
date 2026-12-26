@@ -720,11 +720,11 @@ html.ai-docked .nt-ins-facts { display: none; }
 .sheet .blk { margin: 0; padding: 12px 0; border: 0; border-top: 1px solid var(--nt-hair); border-radius: 0; background: transparent; }
 .sheet .codeview, .sheet pre { border: 0; border-radius: 8px; background: var(--nt-field); box-shadow: 0 0 0 .5px var(--nt-edge); }
 .sheet .guide-example { padding: 8px 12px; border: 0; border-radius: 8px; background: var(--nt-cells); color: var(--nt-label); }
-.sheet .action-btn { justify-content: flex-start; min-height: 36px; padding: 6px 12px; } .sheet .action-btn .action-hint { font-size: 11px; color: inherit; opacity: .75; }
+.sheet .action-btn { justify-content: flex-start; padding: 6px 12px; } .sheet .action-btn .action-hint { font-size: 11px; color: inherit; opacity: .75; }
 .sheet .list > li.disabled { color: var(--nt-label-2); opacity: 1; }
 .sheet .list .v { font-size: 12px; color: var(--nt-label-2); font-weight: 400; }
 @media (pointer: coarse), (max-width: 743.98px) {
-  .sheet :is(.chip, .goalchip, .termchip, .action-btn, .btn-primary, .btn-secondary), .sheet :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"]), select) { min-height: 40px; font-size: 15px; border-radius: 9px; }
+  .sheet :is(.chip, .goalchip, .termchip, .action-btn, .btn-primary, .btn-secondary), .sheet :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"]), select) { min-height: 44px; font-size: 15px; border-radius: 9px; }
   .sheet textarea { font-size: 16px; } .sheet :is(.doc-p, .doc-note, .story-steps) { font-size: 15px; } .sheet :is(.hint, .doc-p.sub) { font-size: 13px; }
   .sheet .chips:not(:has(> .chip:not([aria-pressed]))) { height: 36px; border-radius: 9px; } .sheet .chips:not(:has(> .chip:not([aria-pressed]))) > .chip { height: 32px; border-radius: 7px; font-size: 14px; }
 }
@@ -814,8 +814,12 @@ html.ai-docked .nt-ins-facts { display: none; }
 @media (max-width: 374px) { .app .ui-product-chrome .ui-command-center { display: flex; } }
 @media (max-width: 374px) {
   .app .ui-product-chrome .ui-command-center > .ui-icon { display: block; } .app .ui-product-chrome .ui-command-center { min-width: 0; } .app .ui-command-center > .ui-global-command { padding-inline: 40px 8px; }
-  .app .ui-code-toolbar { flex-wrap: nowrap; padding: 0 2px; gap: 0; } .app .ui-code-toolbar :is(.ui-secondary-action, button, summary, .ui-prelude-fold-bar) { flex: none; padding-inline: 5px; font-size: 14px; letter-spacing: -.01em; }
+  .app .ui-code-toolbar { flex-wrap: nowrap; padding: 0 2px; gap: 0; } .app .ui-code-toolbar :is(.ui-secondary-action, button, summary, .ui-prelude-fold-bar) { flex: none; padding-inline: 3px; font-size: 13px; }
 }
 @media (min-width: 1000px) and (pointer: coarse), (min-width: 744px) and (min-height: 500px) and (pointer: coarse) {
   .app .ui-nav-item { height: 44px; min-height: 44px; } .app > .ui-function-list { margin-top: 194px; } :root .ui-screen[data-screen="explorer"] .ui-tab-rail { top: 246px; } :root .ui-screen[data-screen="explorer"] .ui-tab { height: 44px; min-height: 44px; }
 }
+@media (min-width: 375px) and (max-width: 743.98px) { .app .ui-code-toolbar { flex-wrap: nowrap; padding: 0 6px; gap: 0; } .app .ui-code-toolbar > * { flex: none; } .app .ui-code-toolbar > :is(.ui-secondary-action, .ui-prelude-fold-bar) { padding-inline: 8px; font-size: 14px; } .app .ui-code-toolbar > .ui-decompile-notice { margin-left: auto; } }
+@media (max-width: 743.98px) { .app .ui-screen[data-screen="function"] .ui-workspace-content > .ui-decompiler-provenance { margin-inline: -16px; } }
+@media (max-width: 743.98px) { .app .ui-decompiler-provenance > :is(.ui-hint, .ui-sub, p) { padding-inline: 16px; } }
+.sheet .action-btn.action-btn { min-height: 44px; }
