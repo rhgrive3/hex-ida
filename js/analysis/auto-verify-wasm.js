@@ -235,7 +235,7 @@ export function verifyAutoRows(addr, rows, chunkRows) {
   const mn=windowRows ? windowRows.mn : [], ops=windowRows ? windowRows.ops : [];
   if (windowRows) input.set(windowRows.words);
   else for (let i=0; i<n; ++i) {
-    const j=(startRow+i)%chunkRows;
+    const j=flat ? i : (startRow+i)%chunkRows;
     const src=flat ? rows[i] : chunks.get(Math.floor((startRow+i)/chunkRows));
     const word=flat ? arm64DecodedEncodingWord(src) : arm64EncodingWord(src?.bytes,j);
     if (word==null) invalidInput('命令バイト');

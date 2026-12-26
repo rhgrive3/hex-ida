@@ -12,14 +12,13 @@
  */
 
 import { verifyAutoRows } from './auto-verify-wasm.js';
-import { CHUNK_ROWS } from '../core/chunk-layout.js';
 
 // Automatic jobs execute only the WASM verifier. Avoid loading the manual
 // IR graph on this path, but keep its startup outside manual job budgets.
 let manualModules;
 function manualAnalysis() {
   return manualModules ??= Promise.all([
-    import('../analyze.js'), import('../core/identity/index.js'), import('../dataflow.js'),
+    import('../analyze.js'), import('../core/identity/index.js'), import('../dataflow.js'), import('../backend.js'),
   ]);
 }
 
@@ -69,14 +68,14 @@ function stripNonCloneableModelFields(res, precomputed = null) {
   return { ...res, model: cloneableModel };
 }
 
-function buildWorkerBackendAndRange(addr, rows) {
+function buildWorkerBackendAndRange(addr, rows, chunkRows) {
   if (Array.isArray(rows)) {
     const startAddr = BigInt(addr ?? 0n);
     const total = rows.length;
     const chunkMap = new Map();
-    for (let i = 0; i < total; i += CHUNK_ROWS) {
-      const c = Math.floor(i / CHUNK_ROWS);
-      const slice = rows.slice(i, i + CHUNK_ROWS);
+    for (let i = 0; i < total; i += chunkRows) {
+      const c = Math.floor(i / chunkRows);
+      const slice = rows.slice(i, i + chunkRows);
       const mn = slice.map((r) => String(r?.mn ?? r?.mnemonic ?? ''));
       const ops = slice.map((r) => String(r?.ops ?? r?.operands ?? ''));
       // REG-PINPOINT-MISSING-WORD (tests/wasm-identity-stream.test.mjs):
@@ -143,9 +142,15 @@ function buildWorkerBackendAndRange(addr, rows) {
 export async function handlePinpointWorkerMessage(payload) {
   const { id, addr, rows, options } = payload || {};
   try {
-    if (options?.autoVerify === true) return { id, ok: true, result: verifyAutoRows(addr, rows, CHUNK_ROWS) };
-    const [{ analyzeFunction }, identity, dataflow] = await manualAnalysis();
-    const { backend, region, startRow, endRow, symbols } = buildWorkerBackendAndRange(addr, rows);
+    if (options?.autoVerify === true) {
+      // #8712: adding a shared module to backend.js pushed the startup
+      // graph to 200. Only legacy chunk jobs need the backend layout.
+      const chunkRows = !Array.isArray(rows) && rows?.chunks != null
+        ? (await import('../backend.js')).CHUNK_ROWS : undefined;
+      return { id, ok: true, result: verifyAutoRows(addr, rows, chunkRows) };
+    }
+    const [{ analyzeFunction }, identity, dataflow, { CHUNK_ROWS }] = await manualAnalysis();
+    const { backend, region, startRow, endRow, symbols } = buildWorkerBackendAndRange(addr, rows, CHUNK_ROWS);
     const analyzeOpts = { ...(options && typeof options === 'object' ? options : {}), texts: false };
     const rawResult = await analyzeFunction(backend, region, startRow, endRow, symbols, null, analyzeOpts);
     let precomputed = null;

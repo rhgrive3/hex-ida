@@ -1,5 +1,4 @@
 /* Format-neutral backend facade. Legacy ARM64/Mach-O worker remains a compatibility engine. */
-import { CHUNK_ROWS } from './core/chunk-layout.js';
 import { LRU } from './lru.js';
 import { markMachOSymbolTruthIncomplete, mergeMachOAnalysisResults } from './macho-analysis-merge.js';
 import { AnalysisCache } from './cache/analysis-cache.js';
@@ -207,7 +206,7 @@ function semanticFunctionAddress(value) {
   throw new TypeError('semantic-function-address-required');
 }
 
-export { CHUNK_ROWS };
+export const CHUNK_ROWS = 1024;
 export const CHUNK_BYTES = CHUNK_ROWS * 4;
 const CHUNK_CACHE = 64;
 const MAX_INFLIGHT = 6;
