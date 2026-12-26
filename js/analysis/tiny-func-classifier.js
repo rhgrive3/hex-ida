@@ -589,21 +589,28 @@ function batchTinyWasm(functions, code, base, arch, maxBytes, byAddress, counts)
     requireAutoBatch('auto_tiny', 'hex_auto_tiny', bytes, (scan, buffer, ptr) => {
       const view = new Uint32Array(buffer, ptr, end);
       view.set(input.subarray(0, end));
-      if (scan(ptr, bytes, n, limit, length, base, 0)) return null;
-      for (let i=0; i<n; ++i) {
-        const p = 16 + i*6, size = view[p+4], off = view[p+2];
-        if (!size || off === 0xffffffff) continue;
-        const dest = view[p+3];
-        if (off+size > length || data+dest+size > bytes) return null;
-        new Uint8Array(buffer, ptr+data+dest, size).set(new Uint8Array(src, start+off, size));
+      if (scan(ptr, bytes, n, limit, length, base, 3) || view[7]>n) return null;
+      // REG-TINY-SPANS. Only the native plan determines which bytes
+      // to gather. Sparse descriptors need no full-code scratch mirror.
+      if (view[7]) {
+        const spans = new Uint32Array(buffer, ptr+4*end, 2*view[7]);
+        const source = new Uint8Array(src, start, length);
+        const dest = new Uint8Array(buffer, ptr+data, bytes-data);
+        let used = 0;
+        for (let i=0; i<spans.length; i+=2) {
+          const off = spans[i], size = spans[i+1];
+          if (!size || off+size>length || used+size>dest.length) return null;
+          dest.set(source.subarray(off, off+size), used);
+          used += size;
+        }
       }
-      if (scan(ptr, bytes, n, limit, length, base, 1)) return null;
-      input.set(view);
+      if (scan(ptr, bytes, n, limit, length, base, 4) || view[7]>n) return null;
+      input.set(view.subarray(0, 16 + 3*view[7]));
       return true;
     });
-    for (let i=0; i<n; ++i) {
-      const p = 16 + i*6;
-      if (input[p+5]) byAddress.set(addresses[i], makeResult(TINY_KINDS[input[p+5]], input[p+4]));
+    for (let i=0; i<input[7]; ++i) {
+      const p = 16 + i*3;
+      byAddress.set(addresses[input[p]], makeResult(TINY_KINDS[input[p+2]], input[p+1]));
     }
     addresses.length = 0;
   };

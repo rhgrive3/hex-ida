@@ -375,3 +375,38 @@ test('REG-SYMBOL-EXCLUSIVE: retain 2^64 through the recognition window and size 
   assert.deepEqual(rows.map(r=>r.size),[Number(top),16,0]);
   assert.throws(()=>autoSymbolWindows([{address:start,windowEnd:top+1n}]),{code:'AUTO_WASM_REQUIRED'});
 });
+
+test('REG-WINDOW-REGIONS: one native pass respects nested regions, gaps and the exclusive top',async()=>{
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {symbolWindowEnds,autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const top=1n<<64n;
+  const funcs=[4n,8n,12n,24n,40n,60n,72n,top-12n];
+  const sym=new SymbolIndex({funcs,regions:[
+    {exec:true,vmAddr:4n,size:36n},{exec:true,vmAddr:8n,size:8n},
+    {exec:true,vmAddr:60n,size:16n},{exec:true,vmAddr:top-12n,size:12n},
+  ]});
+  const expected=funcs.map(addr=>sym.functionWindowBound(addr) ?? 0n);
+  assert.deepEqual(expected,[40n,12n,16n,40n,0n,72n,76n,top]);
+  const {symbols}=autoIndices(null,sym);
+  const regions=getWasmCallCount('auto_structure.30'), bounds=getWasmCallCount('auto_structure.26');
+  assert.deepEqual([...symbolWindowEnds(symbols,0,funcs.length)],expected);
+  assert.equal(getWasmCallCount('auto_structure.26'),bounds+1);
+  assert.equal(getWasmCallCount('auto_structure.30'),regions);
+});
+
+test('REG-WINDOW-REGIONS: reject stale region flags and incomplete or oversized band tables',()=>{
+  const ex=getHexEngineExports({_engine:'wasm'});
+  try {
+    const p=ex.hex_engine_scratch_alloc(88);
+    const data=new BigUint64Array(ex.memory.buffer,p,11);
+    data.set([40n,0n,44n,0n,0n,0n,0n,4n,4n,40n,40n]);
+    assert.notEqual(ex.hex_auto_structure(p,88,26,1,1,2),0);
+    data[7]=0n;
+    assert.notEqual(ex.hex_auto_structure(p,84,26,1,1,2),0);
+    assert.notEqual(ex.hex_auto_structure(p,88,26,1,65537,2),0);
+    assert.equal(ex.hex_auto_structure(p,88,26,1,1,2),0);
+    assert.equal(data[0],0n);
+  } finally {
+    ex.hex_engine_scratch_reset();
+  }
+});

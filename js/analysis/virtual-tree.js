@@ -1101,19 +1101,15 @@ function ensureChildSegmentIdx(state, pIdx, seg, isLeaf, leafKind, source, confi
 }
 
 // Project the selected child into the public Map and its string ID space.
-function appendFolder(state, pIdx, seg, kind, source, confidence, childKey = seg) {
+function appendFolder(state, pIdx, seg, kind, source, confidence, childKey = seg, collisionId = null, reserved = 0) {
   const { nodes, allNodes, allParents, childMaps, firstSeg, firstIdx } = state;
   const cMap = childMaps[pIdx];
   const parentNode = allNodes[pIdx];
   const basePath = parentNode.fullPath ? `${parentNode.fullPath}/${seg}` : seg;
   let nextId = basePath;
-  if (!state.hasSlashSeg && seg.indexOf('/') !== -1) {
-    state.hasSlashSeg = true;
-  }
-  const isReservedCollision = nextId === ROOT_ID
-    || (nextId === UNCLASSIFIED_ID && kind !== 'unclassified');
-  if (isReservedCollision || ((state.hasSlashSeg || state.hasIdCollision) && nodes.has(nextId))) {
-    state.hasIdCollision = true;
+  if (collisionId) {
+    if (reserved || nodes.has(basePath)) nextId = collisionId(nodes, basePath);
+  } else if (basePath === ROOT_ID || (basePath === UNCLASSIFIED_ID && kind !== 'unclassified') || nodes.has(basePath)) {
     let suffix = 1;
     while (nodes.has(`${basePath}#${suffix}`)) suffix++;
     nextId = `${basePath}#${suffix}`;
@@ -1314,8 +1310,6 @@ export function buildVirtualFolderTree(opts = {}) {
     firstIdx: [-1],
     maxNodes,
     truncated: false,
-    hasSlashSeg: false,
-    hasIdCollision: false,
   };
   nodes.set(ROOT_ID, rootNode);
 
