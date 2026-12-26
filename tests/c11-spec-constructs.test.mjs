@@ -666,3 +666,76 @@ test('REG-C11-SIZEOF-UNSAFE / GENERIC-DUPLICATE / void / unary operand', () => {
     assert.notDeepEqual(res.diagnostics, [], bad);
   }
 });
+
+test('#10194 ANA-R7-001 / R8-001 rejects unsafe extents and IR bit counts', () => {
+  const parsed = parseLocalTypesHeader(`
+    struct Dim { int a[2147483647][2147483647]; int tail; };
+    struct Callbacks { int (*a[2147483647][2147483647])(void); };
+    struct Bytes { int a[4503599627370496]; };
+    struct Bits { char a[1125899906842624]; };
+    union Big { struct Bits x; int y; };
+    struct Sum { char a[1125899906842623]; char b; };
+    typedef int Huge[4503599627370496];
+    typedef char Limit[1125899906842623];
+    struct Small { int a[2][3]; int tail; };
+  `);
+  for (const def of [...parsed.structs.values(), ...parsed.unions.values()]) {
+    if (def.name !== 'Small') assert.equal(def.layoutState, 'partial', def.name);
+  }
+  const ir = compileParsedHeaderToIr(parsed);
+  assert.ok(ir.types.every(t => Number.isSafeInteger(t.bits)));
+  assert.equal(ir.types.find(t => t.name === 'Limit').bits, 9007199254740984);
+  assert.deepEqual(ir.structLayouts.map(t => t.name), ['Small']);
+  assert.equal(ir.structLayouts[0].members[1].offset, 24);
+});
+
+test('#10194 ANA-R7-002 packed mixed bitfields consume only occupied bytes', () => {
+  for (const tag of ['struct __attribute__((packed))', '#pragma pack(1)\nstruct']) {
+    const parsed = parseLocalTypesHeader(tag + ' S { unsigned char a:4; unsigned b:5; char c; };');
+    const s = compileParsedHeaderToIr(parsed).structLayouts[0];
+    assert.equal(s.totalSize, 3);
+    assert.deepEqual(s.members.map(m => [m.offset, m.size, m.bfLsb, m.bfWidth]),
+      [[0, 1, 0, 4], [0, 2, 4, 5], [2, 1, 0, 0]]);
+  }
+});
+
+test('#10194 ANA-R8-002 preserves parenthesized names on members and parameters', () => {
+  const parsed = parseLocalTypesHeader('struct S { int (a); int ((b))[2]; }; void f(int (p));');
+  assert.deepEqual(parsed.structs.get('S').members.map(m => [m.name, m.size]), [['a', 4], ['b', 8]]);
+  assert.equal(parsed.functions[0].params[0].name, 'p');
+});
+
+test('#10194 ANA-R8-003 inner dimensions must be complete', () => {
+  const parsed = parseLocalTypesHeader('struct S { int a[4][]; int b; }; struct F { int n; int a[][4]; };');
+  assert.equal(parsed.structs.get('S').layoutState, 'partial');
+  assert.equal(parsed.structs.get('F').size, 4);
+  assert.deepEqual(compileParsedHeaderToIr(parsed).structLayouts.map(s => s.name), ['F']);
+});
+
+test('#10194 ANA-R8-004 diagnoses invalid signed floating-point types', () => {
+  const parsed = parseLocalTypesHeader('unsigned double x; signed float y; long double valid;');
+  assert.deepEqual(parsed.diagnostics.map(d => d.message), [
+    "Invalid type specifier combination 'unsigned double'",
+    "Invalid type specifier combination 'signed float'",
+  ]);
+});
+
+test('#10194 ANA-R9-001 implicit enum type covers the full enumerator range', () => {
+  const parsed = parseLocalTypesHeader(`
+    enum E { A = 0x8000000000000000ULL, B };
+    struct S { enum E e; char tail; };
+    enum N { M = -0x100000000LL };
+    enum F { U = 0xFFFFFFFFU };
+    enum G { V = 2 };
+    enum Explicit : unsigned short { Small = 2 };
+  `);
+  const ir = compileParsedHeaderToIr(parsed);
+  assert.deepEqual(ir.enums.find(e => e.name === 'E').items.map(i => i.value),
+    [0x8000000000000000n, 0x8000000000000001n]);
+  assert.equal(ir.structLayouts[0].members[1].offset, 8);
+  assert.equal(ir.structLayouts[0].totalSize, 16);
+  for (const [name, bits, tid] of [['E', 64, 10], ['N', 64, 9], ['F', 32, 8], ['G', 32, 7], ['Explicit', 16, 6]]) {
+    const t = ir.types.find(t => t.name === name);
+    assert.deepEqual([t.bits, t.pointeeTid], [bits, tid], name);
+  }
+});
