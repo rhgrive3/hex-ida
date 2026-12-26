@@ -22,6 +22,8 @@ static const StrU32 kElemSize[] = {
   {"long", 8}, {"unsigned long", 8}, {"long long", 8}, {"unsigned long long", 8},
   {"double", 8}, {"size_t", 8}, {"uintptr_t", 8},
   {"_OWORD", 16}, {"__int128", 16}, {"unsigned __int128", 16}, {"uint128", 16}, {"int128", 16}, {"uint128_t", 16}, {"int128_t", 16},
+  // #10197 (Phase 13 parity): *(_OWORD *)p also spans one __int128_t.
+  {"__uint128_t", 16}, {"__int128_t", 16},
 };
 
 uint32_t elem_size_of(Str elem) {
@@ -50,7 +52,7 @@ static const StrCanon kCanonElem[] = {
   {"_WORD", CANON_U16}, {"unsigned __int16", CANON_U16}, {"uint16_t", CANON_U16}, {"uint16", CANON_U16}, {"unsigned short", CANON_U16},
   {"_DWORD", CANON_U32}, {"unsigned __int32", CANON_U32}, {"uint32_t", CANON_U32}, {"uint32", CANON_U32}, {"unsigned int", CANON_U32},
   {"_QWORD", CANON_U64}, {"unsigned __int64", CANON_U64}, {"uint64_t", CANON_U64}, {"uint64", CANON_U64}, {"uintptr_t", CANON_U64}, {"size_t", CANON_U64},
-  {"_OWORD", CANON_U128}, {"unsigned __int128", CANON_U128}, {"uint128", CANON_U128}, {"uint128_t", CANON_U128},
+  {"_OWORD", CANON_U128}, {"unsigned __int128", CANON_U128}, {"uint128", CANON_U128}, {"uint128_t", CANON_U128}, {"__uint128_t", CANON_U128},
   {"__int8", kCanonS8}, {"int8_t", kCanonS8}, {"char", kCanonS8}, {"signed char", kCanonS8},
   {"__int32", CANON_S32}, {"int32_t", CANON_S32}, {"int32", CANON_S32}, {"int", CANON_S32},
   {"__int64", CANON_S64}, {"int64_t", CANON_S64}, {"long", CANON_S64}, {"long long", CANON_S64},
@@ -1920,7 +1922,7 @@ bool match_deref_type(Str s, uint32_t& out_len) {
     }
   }
   static const char* const kSingleTypes[] = {
-    "__int128", "uint128_t", "int128_t", "uint128", "int128", "__int64", "__int32", "__int16", "__int8",
+    "__int128", "__uint128_t", "__int128_t", "uint128_t", "int128_t", "uint128", "int128", "__int64", "__int32", "__int16", "__int8",
     "uint64_t", "uint32_t", "uint16_t", "uint8_t",
     "uint64", "uint32", "uint16", "uint8",
     "int64_t", "int32_t", "int16_t", "int8_t",
