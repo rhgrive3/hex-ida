@@ -2,7 +2,7 @@
  * "Where does this come from?": shortest caller chains from well-known entry
  * points (app launch, screen display, touch, network, per-frame, purchase)
  * down to one function. Uses only direct call edges; an entry is recognised by
- * its symbol name. Functions without direct callers end a chain as 'root'.
+ * its symbol name. Only complete searches can establish a callerless root.
  */
 
 export const ENTRY_KINDS = Object.freeze([
@@ -25,11 +25,11 @@ function toBig(value) {
 }
 
 /**
- * @param {{callersOf:Function}} program
+ * @param {{callersOf:Function, graphCompleteness?:{callsComplete?:boolean}}} program
  * @param {(addr:bigint)=>string|null} nameOf
  * @returns {{paths:Array<{kind:string, ja:string, en:string, nodes:bigint[]}>, complete:boolean}}
  */
-export function findEntryPaths(program, nameOf, target, { maxDepth = 8, maxNodes = 4000, maxPaths = 3, callerLimit = 64 } = {}) {
+export function findEntryPaths(program, nameOf, target, { maxDepth = 8, maxNodes = 4000, maxPaths = 3, callerLimit = 64, callsComplete = true } = {}) {
   const start = toBig(target);
   if (start == null || typeof program?.callersOf !== 'function') return { paths: [], complete: false };
   const parent = new Map([[start.toString(), null]]);
@@ -37,7 +37,7 @@ export function findEntryPaths(program, nameOf, target, { maxDepth = 8, maxNodes
   const queue = [start];
   const hits = [];
   const roots = [];
-  let complete = true;
+  let complete = callsComplete && program.graphCompleteness?.callsComplete !== false;
   const ownKind = entryKindOf(nameOf(start));
   if (ownKind) hits.push({ entry: ownKind, addr: start });
   for (let head = 0; head < queue.length && hits.length < maxPaths; head++) {
@@ -89,7 +89,10 @@ export function findEntryPaths(program, nameOf, target, { maxDepth = 8, maxNodes
     return out; // entry first, target last
   };
   const paths = hits.map((h) => ({ kind: h.entry.kind, ja: h.entry.ja, en: h.entry.en, nodes: chain(h.addr) }));
-  if (!paths.length) {
+  // REG-CALLS-ENTRY (#10211, tests/entry-paths.test.mjs): when the
+  // _main → 0x2000 region fails, an empty query for 0x2000 cannot prove
+  // it is a root. Named paths above still have positive edge evidence.
+  if (!paths.length && complete) {
     // REG-UI-ENTRY-ROOT-LABEL: this label names the chain's first node. The
     // old "No direct caller" was shown as `No direct caller  _start → div7` on
     // div7's Calls tab, right above "Callers (1): _start", and read as if div7

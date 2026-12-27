@@ -5317,8 +5317,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         } catch { recordFallback('product-base:catch_L4106'); }
         return null;
       };
-      const { paths, complete } = findEntryPaths(program, nameOf, addr);
-      if (!paths.length && !previewHint) {
+      // REG-CALLS-ENTRY (#10211, fewer-clearer-screens.test.mjs): a local
+      // preview can be complete within its region and still miss _main.
+      const { paths, complete } = findEntryPaths(program, nameOf, addr, { callsComplete:!previewHint });
+      if (!paths.length && complete && !previewHint) {
         origin.body.append(h('p', 'ui-sub', text('入口までの道は見つかりませんでした。', 'No path from a known entry point.')));
       } else {
         for (const path of paths) {

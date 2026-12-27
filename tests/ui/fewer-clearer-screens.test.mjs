@@ -7,6 +7,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import fs from 'node:fs';
+import { findEntryPaths } from '../../js/analysis/entry-paths.js';
 import { FUNCTION_TABS, functionTabPath } from '../../js/ui/registry.js';
 import { FUNCTION_VIEWS } from '../../js/ui/next-views.js';
 
@@ -367,7 +368,7 @@ test('REG-CALLS-RETRY: Calls keeps the preview until the retried graph publishes
           rendered.push(program);
           return { nodes:[], edges:[] };
         },
-        findEntryPaths:() => ({ paths:[], complete:true }), functionName:() => 'main',
+        findEntryPaths, ja:() => false, functionName:() => 'main',
         disposeGraphWraps() { for (const node of wrappers) node.dispose(); wrappers.clear(); },
         trackGraphWrap(node) { wrappers.add(node); return node; },
         graphViewKey:() => 'calls', graphLegend:() => new MockElement(),
@@ -476,7 +477,7 @@ for (const autoWasm of [false, true]) {
       const render = runInNewContext(body + '\nrenderCalls', {
         ...priority, app, content, addr, text:(_ja,en) => en, h, card, uiButton, loadingState, listRow, callGraph,
         tabRenderScope:{ spawn:() => signal }, viewCurrent:() => true, routeSignal:signal,
-        findEntryPaths:() => ({ paths:[], complete:true }), functionName:() => 'main',
+        findEntryPaths, ja:() => false, functionName:() => 'main',
         safeBigInt:BigInt, addressText:String, disposeGraphWraps() {}, trackGraphWrap:node => node,
         graphViewKey:() => 'calls', graphLegend:() => new MockElement(),
         renderGraph:(_nodes, edges) => { graphs.push(edges); return new MockElement(); },
@@ -570,30 +571,117 @@ for (const autoWasm of [false, true]) {
         const render = runInNewContext(body + '\nrenderCalls', {
           ...priority, app, content, addr, text:(_ja,en) => en, h, card, uiButton, loadingState, listRow, emptyState, callGraph,
           tabRenderScope:{ spawn:() => signal }, viewCurrent:() => true, routeSignal:signal,
-          findEntryPaths:() => ({ paths:[], complete:true }), functionName:(_app, a) => String(a),
+          findEntryPaths, ja:() => false, functionName:(_app, a) => String(a),
           safeBigInt:BigInt, addressText:String, disposeGraphWraps() {}, trackGraphWrap:node => node,
           graphViewKey:() => 'calls', graphLegend:() => new MockElement(), recordFallback() {},
           renderGraph:(_nodes, edges) => { graphs.push(edges.map(e => [BigInt(e.from), BigInt(e.to)])); return new MockElement(); },
         });
         await render();
         assert.deepEqual(modes, [autoWasm]);
+        assert.doesNotMatch(content.textContent, /From a function nothing calls/);
         pending.resolve(index(published, complete));
         await tick();
         assert.doesNotMatch(content.textContent, /unsupported|Indexing is in progress/i);
         assert.ok(content.textContent.includes(`Callers (${expected.filter(([,to]) => to === addr).length})`), content.textContent);
         assert.ok(content.textContent.includes(`Callees (${expected.filter(([from]) => from === addr).length})`), content.textContent);
-        if (complete) assert.doesNotMatch(content.textContent, /incomplete/i);
-        else {
+        if (complete) {
+          assert.doesNotMatch(content.textContent, /incomplete/i);
+          assert.match(content.textContent, /From a function nothing calls/);
+        } else {
           assert.match(content.textContent, /incomplete/i);
           assert.doesNotMatch(content.textContent, /No callers found|No callees found|No path from a known entry point/);
+          assert.doesNotMatch(content.textContent, /From a function nothing calls/);
         }
         assert.doesNotMatch(content.textContent, /×2/, 'overlapping scans must not double the site count');
         assert.deepEqual(graphs.at(-1).toSorted(), expected.toSorted());
         content.querySelectorAll('button').find(button => button.dataset.depth === '2').click();
         const deeper = scenario === 'both directions' ? [...expected, [c, b], [a, c]] : expected;
         assert.deepEqual(graphs.at(-1).toSorted(), deeper.toSorted());
-        if (!complete) assert.match(content.textContent, /incomplete/i);
+        if (!complete) {
+          assert.match(content.textContent, /incomplete/i);
+          assert.doesNotMatch(content.textContent, /From a function nothing calls/);
+        }
       } finally { dom.restore(); }
     });
   }
+}
+
+for (const autoWasm of [false, true]) {
+  test(`REG-CALLS-ENTRY: ${autoWasm ? 'automatic' : 'manual'} partial scans preserve proven launches without inventing roots`, async () => {
+    const { runInNewContext } = await import('node:vm');
+    const { setImmediate:tick } = await import('node:timers/promises');
+    const { installDemandDrivenAnalysis } = await import('../../js/analysis/demand-driven-runtime.js');
+    const { installSharedAppArtifacts, ensureCurrentProgram } = await import('../../js/analysis/shared-app-artifacts.js');
+    const priority = await import('../../js/analysis/interactive-priority.js');
+    const { callGraph } = await import('../../js/graphview-base.js');
+    const { h, card, uiButton, loadingState, listRow } = await import('../../js/ui/primitives.js');
+    const base = read('js/ui/product-base.js');
+    const body = base.slice(base.indexOf('let callDepth = 1;'), base.indexOf('const renderEvidence = (res) => {'));
+    const dom = setupMockDom();
+    try {
+      const addr = 0x1000n, caller = 0x2000n, main = 0x3000n;
+      const funcs = [addr, caller, main];
+      const regions = ['text', 'caller', 'launch'].map((id, i) => ({
+        id, section:id, exec:true, vmAddr:funcs[i], size:16n, fileOffset:BigInt(i * 16),
+      }));
+      const started = Promise.withResolvers(), release = Promise.withResolvers();
+      let failed = 'launch';
+      const modes = [];
+      const app = {
+        backend:{ gen:1, binaryId:'entry', async scanProgram(id, _report, options) {
+          modes.push(!!options.autoWasm);
+          if (options.analysisPriority !== 'interactive') {
+            started.resolve();
+            await release.promise;
+            if (id === failed) throw new Error('region unavailable');
+          }
+          const { vmAddr } = regions.find(region => region.id === id);
+          const to = id === 'launch' ? caller : id === 'caller' ? addr : null;
+          return { regionId:id, vmAddr, callCount:to ? 1 : 0,
+            callFrom:new BigUint64Array(to ? [vmAddr + 4n] : []), callTo:new BigUint64Array(to ? [to] : []) };
+        } },
+        store:new Map([['architecture','arm64'], ['regions',regions], ['currentRegion',regions[0]]]),
+        programRegions:() => regions, codeRegion:() => regions[0], executableRegionFor:() => regions[0],
+        symbols:{ gen:0, functionStartsComplete:true, funcs, functionCount:funcs.length,
+          nameAt:a => a === main ? '_main' : null,
+          functionAt(site) {
+            const start = funcs.find(a => site >= a && site < a + 16n);
+            return start == null ? null : { start, end:start + 16n };
+          } },
+      };
+      installDemandDrivenAnalysis(app);
+      installSharedAppArtifacts(app);
+      const signal = new AbortController().signal, content = new MockElement();
+      const render = runInNewContext(body + '\nrenderCalls', {
+        ...priority, app, content, addr, text:(_ja,en) => en, ja:() => false, h, card, uiButton, loadingState, listRow,
+        callGraph, findEntryPaths, functionName:(_app, a) => app.symbols.nameAt(a) ?? '0x' + a.toString(16),
+        tabRenderScope:{ spawn:() => signal }, viewCurrent:() => true, routeSignal:signal,
+        safeBigInt:BigInt, addressText:String, disposeGraphWraps() {}, trackGraphWrap:node => node,
+        graphViewKey:() => 'calls', graphLegend:() => new MockElement(), renderGraph:() => new MockElement(),
+      });
+      const publication = ensureCurrentProgram(app, { autoWasm, priority:'background' });
+      await started.promise;
+      await render();
+      assert.match(content.textContent, /Callers \(0\)/);
+      release.resolve();
+      const partial = await publication;
+      await tick();
+      assert.ok(partial.graphCompleteness.reasons.includes('launch:program-scan-failed'));
+      assert.match(content.textContent, /Callers \(1\)/);
+      assert.match(content.textContent, /Partial search/);
+      assert.doesNotMatch(content.textContent, /From a function nothing calls|No path from a known entry point|App launch/);
+      // The target region contains no call sites. Losing it leaves both incoming edges proven.
+      failed = 'text';
+      await render();
+      assert.ok(app.program.graphCompleteness.reasons.includes('text:program-scan-failed'));
+      assert.match(content.textContent, /App launch_main→0x2000→0x1000/);
+      assert.match(content.textContent, /Partial search/);
+      failed = null;
+      await render();
+      assert.equal(app.program.graphCompleteness.callsComplete, true);
+      assert.match(content.textContent, /App launch_main→0x2000→0x1000/);
+      assert.doesNotMatch(content.textContent, /From a function nothing calls|Partial search|incomplete/);
+      assert.deepEqual(modes, Array(10).fill(autoWasm));
+    } finally { dom.restore(); }
+  });
 }

@@ -66,3 +66,20 @@ test('cycles terminate and budgets mark the search partial', () => {
   assert.equal(deep.complete, false);
   assert.equal(findEntryPaths(program([[0x200n, 0x400n]], { incomplete: true }), nameOf, 0x400n).complete, false);
 });
+
+test('REG-CALLS-ENTRY: incomplete incoming coverage cannot establish a root, but preserves named entry paths', () => {
+  const chain = [[0x300n, 0x400n]];
+  const missing = program(chain, { incomplete:true });
+  assert.deepEqual(findEntryPaths(missing, nameOf, 0x400n), { complete:false, paths:[] });
+  const failed = { callersOf(node) {
+    if (node === 0x300n) throw new Error('caller query failed');
+    return [{ addr:0x300n }];
+  } };
+  assert.deepEqual(findEntryPaths(failed, nameOf, 0x400n), { complete:false, paths:[] });
+  const partial = { ...program(chain), graphCompleteness:{ callsComplete:false } };
+  assert.deepEqual(findEntryPaths(partial, nameOf, 0x400n), { complete:false, paths:[] });
+  const known = program([...chain, [0x100n, 0x300n]], { incomplete:true });
+  const result = findEntryPaths(known, nameOf, 0x400n);
+  assert.equal(result.complete, false);
+  assert.deepEqual(result.paths.map(p => [p.kind, p.nodes]), [['launch', [0x100n, 0x300n, 0x400n]]]);
+});
