@@ -90,14 +90,48 @@ export function emulatorImage(app, isCurrent = () => true, overlay = null) {
       const step = stride || 4;
       slots ??= import('./chained.js').then(({ openMachOSlots }) => openMachOSlots(file, slice));
       const reader = await slots;
-      reader?.beginBatch();
-      for (let off = lo - Number((start - r.vmAddr) % BigInt(step)); off < lo + n; off += step) {
+      // #10208 (patch-emulate-ux): when chain metadata exceeds the
+      // reader's limits even mixed __objc_data can contain encoded binds.
+      if (!reader?.hasChainMetadata) {
+        mask.fill(2, lo, lo + n);
+        continue;
+      }
+      reader.beginBatch();
+      // #10208: a 16 KiB dyld page may contain a pointer at +0xffc.
+      // Probe every section slot overlapping this slice, including a
+      // preceding partial slot, and project only its intersecting bytes.
+      const delta = start - r.vmAddr;
+      const first = delta > 7n ? delta - 7n : 0n;
+      const aligned = (first + BigInt(step - 1)) / BigInt(step) * BigInt(step);
+      for (let off = lo + Number(aligned - delta); off < lo + n; off += step) {
         if (signal?.aborted) return null;
         const addr = page + BigInt(off);
-        const pointer = off >= lo && off + 8 <= lo + n ? await reader?.readSlot(addr, { rebaseOnly:true }) : null;
+        const pointer = addr + 8n <= r.vmAddr + r.size ? await reader.readSlot(addr, { rebaseOnly:true }) : null;
         if (!pointer && !stride) continue;
-        if (pointer?.kind === 'rebase') view.setBigUint64(off, pointer.target, true);
-        else mask.fill(2, Math.max(lo, off), Math.min(off + 8, lo + n));
+        const begin = Math.max(lo, off);
+        const end = Math.min(off + 8, lo + n);
+        // #10208 (malformed sibling chain): probes every four bytes
+        // overlap. An unverified probe cannot obscure a proven rebase.
+        // A proven bind (2) still wins over either temporary state.
+        if (pointer?.kind === 'unverified') {
+          for (let i = begin; i < end; i++) if (mask[i] === 1) mask[i] = 3;
+          continue;
+        }
+        if (pointer?.kind !== 'rebase') {
+          mask.fill(2, begin, end);
+          continue;
+        }
+        for (let i = begin; i < end; i++) if (mask[i] !== 2) mask[i] = 4;
+        if (end - begin === 8) view.setBigUint64(off, pointer.target, true);
+        else {
+          const partial = new DataView(new ArrayBuffer(8));
+          partial.setBigUint64(0, pointer.target, true);
+          bytes.set(new Uint8Array(partial.buffer, begin - off, end - begin), begin);
+        }
+      }
+      for (let i = lo; i < lo + n; i++) {
+        if (mask[i] === 3) mask[i] = 2;
+        else if (mask[i] === 4) mask[i] = 1;
       }
     }
     if (!current() || signal?.aborted) return null;

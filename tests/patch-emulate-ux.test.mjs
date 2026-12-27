@@ -316,11 +316,12 @@ test('Review Finding 12: suggestPatches does not capture hex bit index as tbz/tb
   assert.equal(recipes.some((r) => r.id === 'always'), false);
 });
 
-async function debuggerImage() {
+async function debuggerImage(extraFixup) {
   const { BASE, buildObjcImage } = await import('./helpers/objc-macho-image.mjs');
   const { bytes, address } = buildObjcImage({ mutate(fixups, words, slot) {
     fixups.delete(slot.superMeta);
     words.set(slot.superMeta, 0n);
+    if (extraFixup) fixups.set(0x4ffc, extraFixup);
   } });
   const file = new Blob([bytes]);
   const regions = [
@@ -355,6 +356,57 @@ test('REG-EMU-FIXUP: the debugger reads proven rebases, stopping on unresolved s
   bytes.fill(0, 0x8000);
   app.store.set('file', new Blob([bytes]));
   await assert.rejects(makeEmulator(app).load(address.superLocal, 8), { code: 'unresolved-fixup' });
+});
+
+test('#10208: a 16 KiB chain can cross two emulator pages in mixed data', async () => {
+  for (const fixup of [{ target: 0x4300 }, { bind: 0, addend: 1 }]) {
+    const { app, BASE, address } = await debuggerImage(fixup);
+    const slot = BASE + 0x4ffcn;
+    app.store.get('regions').push({ segment: '__DATA', section: '__data',
+      vmAddr: slot - 8n, size: 24n, fileOffset: 0x4ff4n });
+    const emu = makeEmulator(app);
+    if (fixup.target) {
+      assert.equal(await emu.load(slot + 4n, 4), address.ro >> 32n);
+      assert.equal(await emu.load(slot, 8), address.ro);
+    } else {
+      for (const [addr, size] of [[slot + 4n, 4], [slot, 4], [slot, 8]]) {
+        await assert.rejects(emu.load(addr, size), { code: 'unresolved-fixup' });
+      }
+    }
+    assert.equal(await emu.load(slot - 8n, 8), 0n);
+    assert.equal(await emu.load(slot + 8n, 8), 0n);
+  }
+});
+
+test('#10208: a malformed sibling chain cannot obscure a proven mixed-data rebase', async () => {
+  const { app, bytes, address } = await debuggerImage();
+  const view = new DataView(bytes.buffer);
+  const seg = 0x8000 + 32 + 16;
+  view.setUint32(seg, 28, true);
+  view.setUint16(seg + 22, 0x8001, true); // MULTI, two starts
+  view.setUint16(seg + 24, 0x3ffc, true); // past the last full slot
+  view.setUint16(seg + 26, 0x8000, true); // original chain, LAST
+  app.store.set('file', new Blob([bytes]));
+  const emu = makeEmulator(app);
+  assert.equal(await emu.load(address.classObject + 32n, 8), address.ro);
+  await assert.rejects(emu.load(address.classObject + 28n, 4), { code: 'unresolved-fixup' });
+});
+
+test('#10208: unavailable chain metadata cannot turn a bind into a scalar', async () => {
+  for (const limit of ['payload', 'imports']) {
+    const { app, bytes, address } = await debuggerImage();
+    const view = new DataView(bytes.buffer);
+    view.setBigUint64(0x4220, (1n << 63n) | (1n << 24n), true);
+    if (limit === 'payload') {
+      const lastCommand = 32 + view.getUint32(20, true) - 16;
+      assert.equal(view.getUint32(lastCommand, true), 0x80000034);
+      view.setUint32(lastCommand + 12, 16 * 1024 * 1024 + 1, true);
+    } else {
+      view.setUint32(0x8000 + 16, 250001, true);
+    }
+    app.store.set('file', new Blob([bytes]));
+    await assert.rejects(makeEmulator(app).load(address.classObject + 32n, 8), { code: 'unresolved-fixup' });
+  }
 });
 
 test('REG-EMU-REBASE: the debugger resolves the Class data pointer in __objc_data', async () => {
