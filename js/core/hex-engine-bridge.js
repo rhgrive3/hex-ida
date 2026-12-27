@@ -2890,35 +2890,181 @@ export function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null, sel
   return inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker, selector);
 }
 
-// #10201: grouped operands can contain a call anywhere in an expression,
-// e.g. x2 = 7, consume() + 1. Comments and literals are already masked.
-function hasEvaluatedOperandCall(text, start) {
-  const calls = /(\b[A-Za-z_]\w*|\]|\(([^()]*)\))\s*(?=\()/g;
-  calls.lastIndex = start;
+// Use the same type heads for casts and sizeof VLA bounds as WASM.
+function isOperandType(head) {
+  return C_TYPE_IDENT_SET.has(head) || C_TYPE_QUALIFIERS.has(head) ||
+    /^(?:_Atomic|typeof|__typeof__|struct|union|enum|Class|BOOL|vector128|_Float16|__fp16|__SIZE_TYPE__|u?int128|(?:__)?u?int128_t|__int(?:8|16|32|64|128)|_(?:BYTE|[DQO]?WORD))$/.test(head);
+}
+
+// Caller text is masked before scanning. Skip one balanced group plus trivia.
+function afterCallerGroup(text, pos) {
+  const open = text[pos++];
+  const close = open === '[' ? ']' : ')';
+  let level = 1;
+  while (level && pos < text.length) {
+    const ch = text[pos++];
+    if (ch === open) ++level;
+    else if (ch === close) --level;
+  }
+  while (/\s/.test(text[pos])) ++pos;
+  return pos;
+}
+
+// #10201 (part3-c2.test.mjs): side = consume() + 1 kills the earlier
+// receiver even when a builtin or arithmetic follows the call. Comments
+// and literals are already masked, and statement expressions are split.
+function hasEvaluatedOperandCall(text, nesting = 0) {
+  if (nesting >= 64) return true; // Match the bounded WASM expression stack.
+  if (!text.includes(')')) return false;
+  // #10201 (part3-c2): sizeof nested(consume()) also hides the arguments.
+  const calls = /(\b(?:sizeof|__alignof__|__alignof)\b|(?:\b[A-Za-z_]\w*|\]|\))(?=\s*\())\s*/g;
+  const unary = /(?:[!*~&+-]\s*)*(?:[A-Za-z_]\w*\s*)?/y;
+  const member = /(?:\.|->)\s*[A-Za-z_]\w*\s*/y;
+  const arrayType = /\s*([A-Za-z_]\w*)\b[\w\s*]*/y;
+  const pointerTail = /(?:\s|\*|(?:const|volatile|restrict|_Atomic|__restrict|__restrict__)\b)*/y;
+  const pointerType = /(?:\(\s*)+\*/y;
+  const dereferencedCast = /\s*\*\s*(?:\(\s*)+/y;
   for (let match; (match = calls.exec(text));) {
-    // A parenthesized callee may instead be a cast, e.g. (uint64_t)(a1).
-    if (match[2] !== undefined && text[calls.lastIndex + 1] !== ')') {
-      const name = match[2].trim();
+    const headToken = match[1];
+    // #10201: int (*fp)(char a[f()]) and (int ((*))(int))p are
+    // declarators. Skip the prototype, never its initializer or operand.
+    pointerType.lastIndex = calls.lastIndex;
+    if ((isOperandType(headToken) || /^hex_ret_(?:gp|f32x|f64x|v128x)[234]_t$/.test(headToken)) &&
+        pointerType.test(text)) {
+      let before = match.index;
+      while (before && /\s/.test(text[before - 1])) --before;
+      if (text[before - 1] === '=' || text[before - 1] === '.' || text.slice(before - 2, before) === '->') return true;
+      const params = afterCallerGroup(text, calls.lastIndex);
+      // A pointer to an array has no parameter list to skip. Scan from
+      // the opening group so bounds on either side of ')' are visited.
+      if (text[params] === '[') continue;
+      if (text[params] === '(') {
+        // A bound on the pointer array is evaluated, unlike the prototype.
+        const bound = text.indexOf('[', calls.lastIndex);
+        if (bound >= 0 && bound < params &&
+            hasEvaluatedOperandCall(text.slice(bound, params - 1).trimEnd(), nesting + 1)) return true;
+        const end = afterCallerGroup(text, params);
+        calls.lastIndex = text[end] === ')' ? end + 1 : end;
+        continue;
+      }
+    }
+    // #10201: _Generic does not evaluate the controlling expression.
+    // Calls in a potentially selected association still form barriers.
+    if (headToken === '_Generic') {
+      let pos = calls.lastIndex + 1;
+      while (pos < text.length && text[pos] !== ',' && text[pos] !== ')') {
+        pos = text[pos] === '(' || text[pos] === '[' ? afterCallerGroup(text, pos) : pos + 1;
+      }
+      calls.lastIndex = pos + 1;
+      continue;
+    }
+    if (headToken === ')') {
+      // #10201: as in paren_head, preserve (Status)(a1) immediately
+      // after an assignment, but (cb)() cannot be a cast (part3-c2).
+      let arg = calls.lastIndex + 1;
+      while (/\s/.test(text[arg])) ++arg;
+      if (text[arg] === ')') return true;
+      let before = match.index;
+      let depth = 1;
+      while (before && depth) {
+        const ch = text[--before];
+        if (ch === ')') ++depth;
+        else if (ch === '(') --depth;
+      }
+      if (depth) continue;
+      const name = text.slice(before + 1, match.index).trim();
+      while (before && /\s/.test(text[before - 1])) --before;
+      // A grouped lvalue can immediately follow a control condition.
+      if (/\b(?:if|while|for|switch)$/.test(text.slice(Math.max(0, before - 7), before))) continue;
+      if (text[before - 1] === '=' && /^[A-Za-z_]\w*$/.test(name)) continue;
+      if (/^(?:typeof|__typeof__|_Atomic)\s*\(/.test(name)) continue;
       // Match the type words used by WASM's paren_head, including
       // qualifiers, without treating a member access like id -> cb as a type.
       const head = name.split(/[\s*]/, 1)[0];
-      if (name.endsWith('*') || (/^[\w\s*]+$/.test(name) && (
-        C_TYPE_IDENT_SET.has(head) || C_TYPE_QUALIFIERS.has(head) ||
-        /^(?:_Atomic|struct|union|enum|Class|BOOL|vector128|_Float16|__fp16|__SIZE_TYPE__|u?int128|(?:__)?u?int128_t|__int(?:8|16|32|64|128)|_(?:BYTE|[DQO]?WORD))$/.test(head)
-      ))) continue;
+      if (name.endsWith('*') || (/^[\w\s*]+$/.test(name) && isOperandType(head))) continue;
     }
-    if (match[1].startsWith('__hex_')) continue;
-    if (!/^(?:sizeof|alignof|_Alignof|__alignof__|typeof|__typeof__)$/.test(match[1])) return true;
-    // Skip the entire unevaluated operand, including nested calls.
-    ++calls.lastIndex;
-    let level = 1;
-    while (level && calls.lastIndex < text.length) {
-      const ch = text[calls.lastIndex++];
-      if (ch === '(') ++level;
-      else if (ch === ')') --level;
+    if (headToken.startsWith('__hex_') || /^(?:if|while|for|switch)$/.test(headToken)) continue;
+    const postfix = /^(?:sizeof|__alignof__|__alignof)$/.test(headToken);
+    if (!postfix && !/^(?:_Atomic|alignof|_Alignof|typeof|__typeof__|__builtin_(?:constant_p|types_compatible_p|classify_type|has_attribute))$/.test(headToken)) return true;
+    // #10201: a VLA type needs its bound, but an array element does
+    // not evaluate its index. Keep scanning inside a type for nested sizeof.
+    if (headToken === 'sizeof' && text[calls.lastIndex] === '(') {
+      dereferencedCast.lastIndex = calls.lastIndex + 1;
+      const dereferenced = dereferencedCast.test(text);
+      arrayType.lastIndex = dereferenced ? dereferencedCast.lastIndex : calls.lastIndex + 1;
+      const type = arrayType.exec(text)?.[1];
+      if (type && isOperandType(type)) {
+        let end = arrayType.lastIndex;
+        // #10201: the bound in sizeof(_Atomic(int)[f()]) is evaluated.
+        if (text[end] === '(' && /\b(?:_Atomic|typeof|__typeof__)\s*$/.test(text.slice(calls.lastIndex + 1, end))) {
+          end = afterCallerGroup(text, end);
+          pointerTail.lastIndex = end;
+          pointerTail.test(text);
+          end = pointerTail.lastIndex;
+        }
+        // #10201 (part3-c2): (*[n]) measures an array of pointers.
+        // (*)[n] only needs n if the pointer is dereferenced.
+        if (text[end] === '(') {
+          pointerTail.lastIndex = end + 1;
+          pointerTail.test(text);
+          if (text.slice(end + 1, pointerTail.lastIndex).includes('*')) {
+            if (text[pointerTail.lastIndex] === '[') end = pointerTail.lastIndex;
+            else if (dereferenced && text[pointerTail.lastIndex] === ')') end = afterCallerGroup(text, end);
+          }
+        }
+        if (text[end] === '[') {
+          // #10201: in sizeof(int (*[2])[f()]) only [2] contributes
+          // to the size. Scan just the dimensions before the pointer.
+          const begin = end;
+          while (text[end] === '[') end = afterCallerGroup(text, end);
+          if (hasEvaluatedOperandCall(text.slice(begin, end), nesting + 1)) return true;
+        }
+      }
     }
+    if (postfix) {
+      // sizeof *pointer() and sizeof (state).items[f()] consume the
+      // full unary operand, stopping before the next binary operator.
+      unary.lastIndex = calls.lastIndex;
+      if (unary.test(text)) calls.lastIndex = unary.lastIndex;
+    }
+    do {
+      if (postfix) {
+        member.lastIndex = calls.lastIndex;
+        while (member.test(text)) calls.lastIndex = member.lastIndex;
+        if (text[calls.lastIndex] !== '[' && text[calls.lastIndex] !== '(') break;
+      }
+      calls.lastIndex = afterCallerGroup(text, calls.lastIndex);
+    } while (postfix);
   }
   return false;
+}
+
+// Input is already masked. A comma in a call, subscript, or the middle
+// operand of ?: does not sequence two independent register assignments.
+function callerCommaOperands(text, start, end) {
+  let depth = 0, ternary = 0;
+  const parts = [];
+  for (let i = start; i < end; ++i) {
+    const ch = text[i];
+    if (ch === '(' || ch === '[') ++depth;
+    else if (ch === ')' || ch === ']') {
+      if (!depth) return null;
+      --depth;
+    } else if (!depth && ch === '?') ++ternary;
+    else if (!depth && ch === ':' && ternary) --ternary;
+    else if (!depth && !ternary && ch === ',') {
+      parts.push(text.slice(start, i).trim() + ';');
+      start = i + 1;
+    }
+  }
+  if (!parts.length || depth || ternary) return null;
+  parts.push(text.slice(start, end).trim() + ';');
+  return parts;
+}
+
+// An unbraced control header guards every operand on this line.
+function callerHasGuard(text) {
+  return /^(?:if|while|for|switch|else|do|return|goto)\b/.test(text);
 }
 
 function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null, selector = false) {
@@ -2951,86 +3097,25 @@ function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null, selector
     // #10201 (part3-c2.test.mjs): only a completed statement can
     // establish x0/d0, including when the call starts on the next line.
     if (!trimmed.endsWith(';')) return false;
-    // #10201: the RHS of x0 = (a1, x2 = 7) completes before x0.
-    // Visit each top-level operand backwards, respecting call barriers.
-    const group = selector && !operand && trimmed.includes(',') && /^([A-Za-z_]\w*)\s*=\s*\(/.exec(trimmed);
-    if (group && /\)\s*;$/.test(trimmed)) {
-      const parts = [];
-      let start = group[0].length, depth = 1;
-      for (let i = start; i < trimmed.length; ++i) {
-        const ch = trimmed[i];
-        if (ch === '(' || ch === '[') ++depth;
-        if (ch === ')' || ch === ']') --depth;
-        if (!depth || (depth === 1 && ch === ',')) {
-          if (!depth && i !== trimmed.lastIndexOf(')')) { parts.length = 0; break; }
-          parts.push(trimmed.slice(start, i).trim() + ';');
-          start = i + 1;
-          if (!depth) break;
-        }
-      }
-      if (!depth && parts.length > 1 && !trimmed.includes('?')) {
-        inspectStmt(group[1] + ' = ();', true);
+    // #10201: sequence each comma operand independently, including
+    // x2 = consume() + 1, side = 0. Calls only kill earlier writes.
+    if (!operand && trimmed.includes(',') && !callerHasGuard(trimmed)) {
+      let parts = callerCommaOperands(trimmed, 0, trimmed.length - 1);
+      const lhs = !parts && selector && /\)\s*;$/.test(trimmed) && /^([A-Za-z_]\w*)\s*=\s*\(/.exec(trimmed);
+      if (lhs) parts = callerCommaOperands(trimmed, lhs[0].length, trimmed.lastIndexOf(')'));
+      if (parts) {
+        if (lhs) inspectStmt(lhs[1] + ' = ();', true);
         for (let i = parts.length - 1; i >= 0; --i) {
-          if (inspectStmt(parts[i], true, true)) return true;
+          if (inspectStmt(parts[i], true, Boolean(lhs))) return true;
         }
         return false;
       }
     }
-    // Stop at a prior call statement (direct or indirect, balanced parens), preserving x0/d0 return
-    const isPriorCall = (() => {
-      if (operand) return hasEvaluatedOperandCall(trimmed, 0);
-      let p = trimmed.length - 1;
-      while (p > 0 && /\s/.test(trimmed[p - 1])) p -= 1;
-      if (p === 0 || trimmed[p - 1] !== ')') return false;
-      p -= 1;
-      let depth = 1;
-      while (p > 0 && depth > 0) {
-        p -= 1;
-        if (!inline && trimmed[p] === ';') return false;
-        if (trimmed[p] === ')') depth += 1;
-        else if (trimmed[p] === '(') depth -= 1;
-      }
-      if (depth !== 0) return false;
-      const open = p;
-      while (p > 0 && /\s/.test(trimmed[p - 1])) p -= 1;
-      // #10201: a discarded (consume()) still clobbers the receiver,
-      // including when it follows a statement expression and comma.
-      if (p === 0 || trimmed[p - 1] === ',' || trimmed[p - 1] === '=') {
-        return hasEvaluatedOperandCall(trimmed, open + 1);
-      }
-      if (trimmed[p - 1] === ']') return true;
-      if (trimmed[p - 1] === ')') {
-        let q = p - 1;
-        let pd = 1;
-        let hasFnPtr = false;
-        while (q > 0 && pd > 0) {
-          q -= 1;
-          if (trimmed[q] === ')') pd += 1;
-          else if (trimmed[q] === '(') pd -= 1;
-          if (q + 2 < p && trimmed[q] === '(' && trimmed[q + 1] === '*') hasFnPtr = true;
-        }
-        // (cb)() is also indirect. Leave assignment casts such as
-        // x2 = (Status)(x8) alone.
-        return hasFnPtr || (selector && q === 0 && pd === 0);
-      }
-      if (trimmed.includes('__hex_')) return false;
-      return /[A-Za-z_][A-Za-z0-9_]*$/.test(trimmed.slice(0, p));
-    })();
+    const isPriorCall = hasEvaluatedOperandCall(trimmed);
     if (isPriorCall) {
-      // Only the last operand of a comma chain can capture this call.
-      // Literals and comments have already been masked above.
-      if (trimmed.includes(',') && /^[A-Za-z_]\w*\s*=(?!=)/.test(trimmed)) {
-        let depth = 0;
-        for (let i = trimmed.length - 1; i >= 0; --i) {
-          if (trimmed[i] === ')' || trimmed[i] === ']') ++depth;
-          else if (trimmed[i] === '(' || trimmed[i] === '[') --depth;
-          else if (trimmed[i] === ',' && !depth) {
-            trimmed = trimmed.slice(i + 1).trimStart();
-            break;
-          }
-        }
-      }
-      if (!operand && !/^[xd]0\s*=(?!=)/.test(trimmed)) return true;
+      // The RHS call clobbers earlier writes, not its own destination.
+      // As in WASM, require a subsequent receiver for non-return registers.
+      if (!operand && !(intWrites & 1) && !/^[xd]0\s*=(?!=)/.test(trimmed)) return true;
     }
     const xm = trimmed.match(/^x([0-7])\s*=(?!=)/);
     if (xm) {
@@ -3082,10 +3167,10 @@ function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null, selector
     if (labels.length === line.length) continue;
     // A skipped assignment can also skip the entire comma chain.
     // Use a non-identifier so the chain cannot supply a result.
-    if (!atBoundary) code[i] = labels + line.slice(labels.length).replace(/^[A-Za-z_]\w*(?=\s*=(?!=))/, '?');
+    if (!atBoundary) code[i] = labels + '?' + line.slice(labels.length);
     // Carry a direct assignment chain across a line-ending comma,
     // while retaining the guard of a conditional chain.
-    if (line.endsWith(',') && /^[A-Za-z_]\w*\s*=(?!=)/.test(line)) {
+    if (line.endsWith(',') && !callerHasGuard(line)) {
       // An argument separator in f(a1,\n x0 = make()) is not a
       // sequence point. The outer call can still clobber x0.
       // A group opened directly after '=' can also sequence operands.
@@ -3098,10 +3183,9 @@ function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null, selector
           if (--depth === 0) grouped = false;
         }
       }
-      if (!depth) continue;
       // Reassemble the RHS once, preserving its destination and the
       // 16-line evidence window. The operand scan handles both layouts.
-      if (grouped && depth === 1 && atBoundary && i >= code.length - 17 && i + 1 < code.length) {
+      if ((!depth || (grouped && depth === 1)) && atBoundary && i >= code.length - 17 && i + 1 < code.length) {
         code[i + 1] = line + code[i + 1];
         code[i] = '';
         continue;
