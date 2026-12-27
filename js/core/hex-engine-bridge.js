@@ -2835,15 +2835,23 @@ export function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null) {
         const curLinePrefix = markerPos > 0 ? curLine.slice(0, markerPos) : '';
         const curLinePrefixBytes = textEncoder.encode(curLinePrefix);
         const curLineBytes = textEncoder.encode(curLine);
-        const totalLen = prefixBytes.length + curLineBytes.length;
-        const callOffset = prefixBytes.length + curLinePrefixBytes.length;
+        // #10201: supply bounded lexical context for comments crossing
+        // the 16-line inference window. Never displace a line of evidence.
+        const context = startLine > 0
+          ? textEncoder.encode(lines.slice(Math.max(0, startLine - 16), startLine).join('\n') + '\n')
+          : null;
+        const size = prefixBytes.length + curLineBytes.length;
+        const contextLen = context && context.length + size <= 16384 ? context.length : 0;
+        const totalLen = contextLen + size;
+        const callOffset = contextLen + prefixBytes.length + curLinePrefixBytes.length;
         if (totalLen > 0 && totalLen <= 16384) {
           resetEngineScratch(ex);
           const ptr = allocEngineScratch(ex, totalLen);
           if (ptr) {
             const mem = new Uint8Array(ex.memory.buffer, ptr, totalLen);
-            mem.set(prefixBytes, 0);
-            mem.set(curLineBytes, prefixBytes.length);
+            if (contextLen) mem.set(context, 0);
+            mem.set(prefixBytes, contextLen);
+            mem.set(curLineBytes, contextLen + prefixBytes.length);
             const packed = ex.hex_infer_caller_arg_regs(ptr, totalLen, callOffset) >>> 0;
             recordWasmCall('analysis');
             return {
