@@ -317,12 +317,11 @@ function __addressBitmap(region) {
   };
 }
 
-async function __functionEvidence(region, slice, requestId, unwindLimit = 200_000) {
-  const autoWasm = arguments[5] === true;
-  const explicitEpoch = arguments.length > 4 && arguments[4] !== undefined;
-  const epoch = explicitEpoch
-    ? arguments[4]
-    : __resolveActiveGuessEpoch(requestId);
+async function __functionEvidence(region, slice, requestId, unwindLimit = 200_000,
+                                  requestEpoch = undefined, strict = false, background = false) {
+  const autoWasm = strict === true;
+  const explicitEpoch = requestEpoch !== undefined;
+  const epoch = explicitEpoch ? requestEpoch : __resolveActiveGuessEpoch(requestId);
   // Guard ID: lane2-worker-fixes-002 / lane2-worker-fixes-003 — fail closed if
   // concurrent epochs share the same bare requestId (epoch === null), and never
   // fall back to currentEpoch when epoch is null/undefined because doing so
@@ -608,7 +607,9 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
         const block=buf.byteOffset%4?buf.slice(i,i+n*4):buf.subarray(i,i+n*4);
         consume(new Uint32Array(block.buffer,block.byteOffset,n),false);
         await pause();
-        await globalThis.HexScanCore?.indexCheckpoint?.(() => cancelled(requestId,epoch));
+        // REG-INDEX-EVIDENCE (#10211, scan-parallel-equivalence.test.mjs):
+        // foreground evidence must not wait behind a paused background scan.
+        if (background) await globalThis.HexScanCore?.indexCheckpoint?.(() => cancelled(requestId,epoch));
       }
     }
     consume(new Uint32Array(),true);
@@ -1303,7 +1304,7 @@ async function guessFunctionsHardened(args) {
     const result = await __budgetedLegacyGuessFunctions(args);
     if (!result || result.cancelled || !result.starts || !result.starts.length) return result;
     if (!region) return result;
-    const ev = await __functionEvidence(region, slice, args.requestId, result.cap, reqEpoch, args.autoWasm);
+    const ev = await __functionEvidence(region, slice, args.requestId, result.cap, reqEpoch, args.autoWasm, args.analysisPriority === 'background');
     if (!ev || ev.cancelled || cancelled(args.requestId, reqEpoch)) return { starts: new BigUint64Array(0), cancelled: true };
 
   const kept = new Set();

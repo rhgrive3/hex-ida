@@ -342,8 +342,12 @@ export class ScanWorkerPool {
           // REG-POOL-SPAWN (interactive-graph.test.mjs): at capacity or
           // after a failed spawn, an xref can be waiting on a pool of
           // parked workers. Drain one chunk to free a slot for that xref.
-          if (this.indexPaused && this._workers.size && [...this._workers].every(w => w.currentJob?.paused)) {
-            this._pauseIndexJob(this._workers.values().next().value, false);
+          // REG-POOL-MIXED (interactive-graph.test.mjs): a busy foreground
+          // worker can itself be waiting on I/O. Drain at most one index
+          // chunk even if several foreground tasks queue before it finishes.
+          if (this.indexPaused) {
+            const indexing = [...this._workers].filter(w => w.currentJob?.payload.background && !w.currentJob.settled);
+            if (indexing.length && indexing.every(w => w.currentJob.paused)) this._pauseIndexJob(indexing[0], false);
           }
           break;
         }

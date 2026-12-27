@@ -549,6 +549,10 @@ function installCancellableFunctionDiscovery(app) {
       const regionSetKey = unique.map((item) => item.id).join('|');
       const discoveryKey = `${epoch}:${artifact}:${regionSetKey}`;
       const autoWasm = options.autoWasm === true;
+      // REG-DISCOVERY-PRIORITY (#10211, interactive-graph.test.mjs):
+      // automatic foreground discovery also uses WASM. Only a background
+      // producer should park its discovery and coverage pages.
+      const scheduling = options.priority === 'background' ? { analysisPriority:'background' } : {};
       const key = autoWasm ? 'auto:' + discoveryKey : discoveryKey;
       const compatible = !autoWasm || symbols.functionDiscovery?.autoWasm === true;
       // A completed symbol set is reusable only when it was produced for this
@@ -622,7 +626,7 @@ function installCancellableFunctionDiscovery(app) {
               const { done, all } = progress ?? {};
               if (Number.isFinite(done) && Number.isFinite(all) && all > 0) fraction = Math.max(fraction, Math.min(1, done / all));
               emitProgress(index, item, fraction);
-            }, { autoWasm });
+            }, { autoWasm, ...scheduling });
             const onAbort = () => request.cancel?.();
             producerController.signal.addEventListener('abort', onAbort, { once:true });
             try {
@@ -660,6 +664,7 @@ function installCancellableFunctionDiscovery(app) {
                 const request = app.backend.classifyExecutableCoverage({
                   gaps,
                   regionIds:unique.map((r) => r.id),
+                  ...scheduling,
                   architecture,
                   endian,
                 });

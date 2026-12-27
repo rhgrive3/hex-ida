@@ -2713,11 +2713,13 @@ test('REG-INTERACTIVE-GRAPH: small interactive scans avoid a parked legacy WASM 
   const finish = await started.promise;
   backend.setIndexPriority(true);
   try {
-    const result = await backend.scanProgram(region.id, null, { analysisPriority:'interactive', autoWasm:true });
-    assert.equal(result.callCount, 1);
-    assert.equal(result.callTo[0], 0x1008n);
-    assert.equal(result.refCount, 1);
-    assert.equal(result.refTo[0], 0x1004n);
+    for (const analysisPriority of ['interactive', 'user-visible', undefined]) {
+      const result = await backend.scanProgram(region.id, null, { analysisPriority, autoWasm:true });
+      assert.equal(result.callCount, 1);
+      assert.equal(result.callTo[0], 0x1008n);
+      assert.equal(result.refCount, 1);
+      assert.equal(result.refTo[0], 0x1004n);
+    }
   } finally {
     backend.setIndexPriority(false);
     finish({ ok:true });
@@ -2840,7 +2842,7 @@ test('REG-CALLS-MODE: manual classic indexing previews and refreshes in explicit
   assert.equal(rendered[1], full);
 });
 
-test('REG-CALLS-JOIN: aborting the second waiter leaves Calls subscribed to the first waiter’s retry', async () => {
+async function assertCallsRetry(priority) {
   const { installSharedAppArtifacts, ensureCurrentProgram } = await import('../js/analysis/shared-app-artifacts.js');
   const { app, target, requests } = await localGraphWorker(await import('../js/core/hex-engine-bridge.js'),
     async () => ({ starts:[], complete:true }));
@@ -2849,13 +2851,13 @@ test('REG-CALLS-JOIN: aborting the second waiter leaves Calls subscribed to the 
   const started = Promise.withResolvers(), release = Promise.withResolvers();
   let attempts = 0;
   app.backend.scanProgram = async (...args) => {
-    if (args[2].analysisPriority === 'background' && ++attempts === 1) {
+    if (args[2].analysisPriority === (priority ?? 'user-visible') && ++attempts === 1) {
       started.resolve();
       await release.promise;
     }
     return scan(...args);
   };
-  const options = { autoWasm:true, priority:'background' };
+  const options = priority ? { autoWasm:true, priority } : {};
   const first = ensureCurrentProgram(app, options);
   await started.promise;
   const controller = new AbortController();
@@ -2870,11 +2872,19 @@ test('REG-CALLS-JOIN: aborting the second waiter leaves Calls subscribed to the 
   const full = await first;
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(attempts, 2);
-  assert.deepEqual(requests.map(request => request.autoWasm), [true, true, true]);
+  if (priority) assert.deepEqual(requests.map(request => request.autoWasm), [true, true, true]);
+  else assert.deepEqual(requests.map(request => [request.analysisPriority, request.autoWasm]), [
+    ['interactive', false], ['user-visible', undefined], ['user-visible', undefined],
+  ]);
   assert.equal(rendered.length, 2);
   assert.equal(rendered[1], full);
   assert.equal(full.gen, app.symbols.gen);
-});
+}
+
+test('REG-CALLS-JOIN: aborting the second waiter leaves Calls subscribed to the first waiter’s retry',
+  () => assertCallsRetry('background'));
+test('REG-CALLS-JOIN: manual requests without priority retain their originating retry',
+  () => assertCallsRetry());
 
 test('REG-CALLS-OVERLAP: a successful manual preview refresh never joins newer unavailable automatic work', async () => {
   const { installSharedAppArtifacts, ensureCurrentProgram } = await import('../js/analysis/shared-app-artifacts.js');
@@ -2957,3 +2967,97 @@ for (const cancelled of [0, 1]) {
     assert.equal(app.program, full);
   });
 }
+
+test('REG-INDEX-EARLY: pre-cancelled scan tasks release the pause and active job id', async () => {
+  const worker = createVmScanWorker();
+  const { ctx, HexScanCore:core } = worker;
+  const resets = [];
+  ctx.HexScanCore = { ...core, setIndexPaused(value) { resets.push(value); core.setIndexPaused(value); } };
+  ctx.onmessage({ data:{ t:'cancel', requestId:9, epoch:1 } });
+  await ctx.handleTask({ t:'scanProgram', background:true, id:41, requestId:9, epoch:1 });
+  assert.deepEqual(resets, [false]);
+  assert.equal(vm.runInContext('activeJobsById.size', ctx), 0);
+});
+
+test('REG-INDEX-OWNER: cancelling the last parked legacy request frees the next scan without releasing a peer', async () => {
+  const { worker } = await localGraphWorker(await import('../js/core/hex-engine-bridge.js'));
+  const core = worker.sandbox.HexScanCore;
+  const post = data => worker.sandbox.onmessage({ data:{ epoch:1, ...data } });
+  const entered = Promise.withResolvers();
+  let checkpoints = 0;
+  worker.sandbox.HexScanCore = { ...core, scanStage1Chunk(options) {
+    if (++checkpoints === 2) entered.resolve();
+    return core.scanStage1Chunk(options);
+  } };
+  await post({ t:'indexPriority', paused:true });
+  const scan = id => post({ t:'scanProgram', regionId:'text', analysisPriority:'background', id, requestId:id });
+  const a = scan(51), b = scan(52);
+  await entered.promise;
+  await post({ t:'cancel', requestId:51 });
+  await a;
+  let released = false;
+  const probe = core.indexCheckpoint().then(() => { released = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(released, false);
+  await post({ t:'cancel', requestId:52 });
+  await b;
+  await new Promise(resolve => setImmediate(resolve));
+  try { assert.equal(released, true); }
+  finally { core.setIndexPaused(false); await probe; }
+  const result = await worker.call('scanProgram', { regionId:'text', analysisPriority:'background' });
+  assert.equal(result.callCount, 1);
+});
+
+test('REG-INDEX-COVERAGE: foreground classification ignores the index pause and reads full blocks', async () => {
+  const { worker, target } = await localGraphWorker(await import('../js/core/hex-engine-bridge.js'));
+  const { sandbox } = worker;
+  const reads = [], read = sandbox.readScanBlock;
+  let checks = 0;
+  sandbox.HexScanCore = { ...sandbox.HexScanCore, async indexCheckpoint() { checks++; } };
+  sandbox.readScanBlock = (offset, length) => { reads.push(length); return read(offset, length); };
+  const request = { regionIds:['text'], gaps:[{ start:target, end:target + 524288n }] };
+  const fast = await worker.call('classifyExecutableCoverage', request);
+  assert.equal(checks, 0);
+  assert.deepEqual(reads.splice(0), [524288]);
+  const staged = await worker.call('classifyExecutableCoverage', { ...request, analysisPriority:'background' });
+  assert.deepEqual(staged, fast);
+  assert.equal(checks, 2);
+  assert.deepEqual(reads, [262144, 262144]);
+});
+
+test('REG-INDEX-EVIDENCE: automatic foreground discovery bypasses both legacy and evidence checkpoints', async () => {
+  const worker = createClassicLegacyWorker();
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  worker.sandbox.__HEX_ENGINE_BRIDGE__ = bridge;
+  worker.sandbox.Words.setWasmBridge(bridge);
+  const file = makeFileFromBytes('discovery.bin', wordsToBytes([0x94000002, RET, 0xa9bf7bfd, 0x910003fd, RET, NOP]));
+  const region = { id:'text', section:'__text', vmAddr:0x1000n, fileOffset:0n, size:BigInt(file.size), exec:true };
+  await setupWorkerWithRegions(worker, { file, regions:[region], functionStarts:[region.vmAddr] });
+  let checks = 0;
+  const { sandbox } = worker;
+  sandbox.HexScanCore = { ...sandbox.HexScanCore, async indexCheckpoint() { checks++; } };
+  const req = { regionId:'text', autoWasm:true, limit:50 };
+  const foreground = await worker.call('guessFunctions', req);
+  assert.equal(checks, 0);
+  const background = await worker.call('guessFunctions', { ...req, analysisPriority:'background' });
+  assert.ok(checks >= 3, 'block, discovery batch and evidence page all cooperated');
+  assert.deepEqual(background, foreground);
+});
+
+test('REG-INDEX-OWNER: final progress can park a completing scan, discovery or coverage request', async () => {
+  const { worker, target } = await localGraphWorker(await import('../js/core/hex-engine-bridge.js'));
+  const { sandbox } = worker;
+  const core = sandbox.HexScanCore, post = sandbox.postMessage;
+  sandbox.postMessage = msg => {
+    if (msg.t === 'ok') core.setIndexPaused(true);
+    post(msg);
+  };
+  for (const t of ['scanProgram', 'guessFunctions', 'classifyExecutableCoverage']) {
+    await worker.call(t, { regionId:'text', gaps:[{ start:target, end:target + 8n }], analysisPriority:'background' });
+    let released = false;
+    const probe = core.indexCheckpoint().then(() => { released = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    try { assert.equal(released, true, t); }
+    finally { core.setIndexPaused(false); await probe; }
+  }
+});

@@ -893,6 +893,9 @@ export class Backend {
     } catch (openError) {
       if (this._opening === opening && this.transportEpoch === openTransportEpoch && !this.disposed) {
         this._cancelTransport(openTransportEpoch, 'rollback');
+        // REG-INDEX-ROLLBACK (interactive-graph.test.mjs): a foreground
+        // hold during a failed open otherwise leaves the restored pool parked.
+        this._scanPool?.setIndexPriority?.(false);
         this.transportEpoch = opening.rollbackEpoch;
         this._opening = null;
       }
@@ -1314,6 +1317,7 @@ export class Backend {
       return options.autoWasm ? restoreAutoWasmError(request,request,'function_seeds','関数候補の抽出用 WASM モジュールを実行できませんでした。ページを再読み込みし、改善しない場合はブラウザを更新してください。') : request;
     }
     const params = options.autoWasm ? { regionId, limit, autoWasm:true } : { regionId, limit };
+    if (options.analysisPriority === 'background') params.analysisPriority = 'background';
     const request = this.call('guessFunctions', params, null, onProgress);
     return options.autoWasm ? restoreAutoWasmError(request, request, 'function_discovery', '関数検出用 WASM モジュールを実行できませんでした。ページを再読み込みし、改善しない場合は別のブラウザでお試しください。') : request;
   }
@@ -1451,14 +1455,17 @@ export class Backend {
     return promise;
   }
 
-  classifyExecutableCoverage({ gaps, regionIds, architecture, endian } = {}) {
+  /** @param {{gaps?: Array<{start:bigint, end:bigint}>, regionIds?: Array<string|number>, architecture?:string, endian?:string, analysisPriority?:string}} [options] */
+  classifyExecutableCoverage({ gaps, regionIds, architecture, endian, analysisPriority } = {}) {
     if (this._engineWorker('readAt') !== 'legacy' || !isAarch64Architecture(architecture)) {
       const promise = /** @type {any} */ (Promise.resolve(null));
       promise.requestId = null;
       promise.cancel = () => {};
       return promise;
     }
-    return this._callTo('legacy', 'classifyExecutableCoverage', { gaps, regionIds, endian });
+    const params = { gaps, regionIds, endian };
+    if (analysisPriority === 'background') params.analysisPriority = 'background';
+    return this._callTo('legacy', 'classifyExecutableCoverage', params);
   }
 
   scanProgram(regionId, onProgress, limits = {}) {
@@ -1547,7 +1554,7 @@ export class Backend {
         // even a 12-byte foreground scan cannot acquire the single WASM
         // session held by a paused legacy scan. Use one independent worker
         // without inventing a split or discarding the background cursor.
-        const busy = limits.analysisPriority === 'interactive' && this._indexPaused
+        const busy = !background && this._indexPaused
           && [...this.pending.values()].some(request => request.indexing);
         if (!busy) return await runLegacyFallback();
         chunks = [{ chunkIndex:0, chunkStart:0, chunkEnd:regionSize - regionSize % 4,

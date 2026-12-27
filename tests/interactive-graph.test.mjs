@@ -307,3 +307,80 @@ for (const stage of ['factory', 'dispatch']) {
     }
   });
 }
+
+test('REG-POOL-MIXED: queued foreground work drains one parked slot beside a busy foreground worker', async t => {
+  const sent = [];
+  const pool = new ScanWorkerPool({ maxWorkers:3, workerFactory:() => ({
+    postMessage(msg) { sent.push({ msg, worker:this }); }, terminate() {},
+  }) });
+  t.after(() => pool.dispose());
+  const run = (requestId, background) => pool.runTask({
+    t:'scanStage1', requestId, epoch:1, priority:background ? -1 : 1, payload:{ background },
+  });
+  const finish = ({ msg, worker }) => worker.onmessage({ data:{ ...msg, t:'res', ok:true, result:msg.requestId } });
+  const jobs = [run(1, true), run(2, true), run(3, false)];
+  pool.setIndexPriority(true);
+  jobs.push(run(4, false), run(5, false), run(6, true));
+  const settled = Promise.allSettled(jobs);
+  t.after(() => settled);
+  assert.deepEqual(sent.slice(3).map(({ msg }) => msg.paused), [true, true, false]);
+  const draining = sent.at(-1).worker;
+  finish(sent.slice(0, 2).find(item => item.worker === draining));
+  // Dispatch #4 immediately. Only now can the remaining foreground
+  // backlog release the second parked slot for #5.
+  const fourth = sent.at(-2);
+  assert.equal(fourth.msg.requestId, 4);
+  assert.equal(sent.at(-1).msg.paused, false);
+  finish(sent.slice(0, 2).find(item => item.worker !== draining));
+  assert.equal(sent.at(-1).msg.requestId, 5);
+  finish(sent.at(-1));
+  finish(fourth);
+  finish(sent[2]);
+  assert.equal(pool.queuedCount, 1);
+  pool.setIndexPriority(false);
+  assert.equal(sent.at(-1).msg.requestId, 6);
+  finish(sent.at(-1));
+  assert.deepEqual(await Promise.all(jobs), [1, 2, 3, 4, 5, 6]);
+});
+
+test('REG-INDEX-ROLLBACK: a failed open releases the paused scan pool', async t => {
+  const { Backend } = await import('../js/backend.js');
+  const backend = new Backend();
+  t.after(() => backend.dispose());
+  const pool = new ScanWorkerPool({ maxWorkers:1 });
+  backend._scanPool = pool;
+  const fail = Promise.withResolvers();
+  backend._callTo = async (_worker, action) => {
+    assert.equal(action, 'open');
+    return fail.promise;
+  };
+  const opening = backend.open({ name:'failed.bin', size:10 });
+  backend.setIndexPriority(true);
+  assert.equal(pool.indexPaused, true);
+  fail.reject(Object.assign(new Error('cancelled open'), { name:'AbortError' }));
+  await assert.rejects(opening, /cancelled open/);
+  assert.equal(backend._indexPaused, false);
+  assert.equal(pool.indexPaused, false);
+});
+
+test('REG-DISCOVERY-PRIORITY: only background producers mark legacy discovery and coverage as pausable', async t => {
+  const { Backend } = await import('../js/backend.js');
+  for (const priority of ['background', 'user-visible']) {
+    const backend = new Backend();
+    t.after(() => backend.dispose());
+    const calls = [];
+    backend._callTo = async (worker, action, payload) => {
+      calls.push([worker, action, payload.analysisPriority]);
+      return action === 'guessFunctions' ? { starts:[], complete:true } : { spans:payload.gaps.map(gap => ({ ...gap, class:'padding' })) };
+    };
+    const app = fixture();
+    app.backend = backend;
+    app.symbols.funcs = [];
+    app.symbols.functionCount = 0;
+    await app.ensureFunctions(region, { priority, autoWasm:true });
+    assert.deepEqual(calls.map(([worker, action]) => [worker, action]), [
+      ['legacy', 'guessFunctions'], ['legacy', 'classifyExecutableCoverage'],
+    ]);
+    for (const [, , mode] of calls) assert.equal(mode === 'background', priority === 'background');
+  }
+});

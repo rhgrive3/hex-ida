@@ -20,7 +20,7 @@ export function programAutoWasm(app) {
 }
 
 // REG-CALLS-JOIN (scan-parallel-equivalence.test.mjs): wait for the
-// producer itself first. On a stale attempt any live background waiter
+// producer itself first. On a stale attempt any live waiter
 // can publish the retry, even if another waiter has already cancelled.
 const publications = new WeakMap();
 export function trackProgramPublication(attempt, publication) {

@@ -241,7 +241,9 @@ export async function ensureCurrentProgram(app, options = {}, isCurrent = () => 
     // REG-CALLS-OVERLAP (scan-parallel-equivalence.test.mjs): a manual
     // scan may own programBusy when a waiter joins the automatic scan.
     // Direct producers return the attempt itself, shared ones wrap it.
-    if (options?.priority === 'background' && request?.then) {
+    // REG-CALLS-JOIN (#10211): a manual Most Called request has no
+    // priority but can also retry while Calls is showing its preview.
+    if (request?.then) {
       trackProgramPublication(PROGRAM_ATTEMPTS.get(request) ?? request, publication);
     }
     return publication;
