@@ -193,6 +193,7 @@ struct SsaBuildOptions {
   // False when the user declared a result that is not a known 128-bit vector.
   bool infer_vec128_return = true;
   bool preserve_display_returns = false;
+  bool preserve_discarded_loads = false;  // Display only. No effect on return inference.
   // Display only. A reachable word that the decoder does not know ends its path
   // with a TRAP_UNDECODED marker, and SVC becomes an opaque call. The backend
   // prints both as unresolved helpers and reports the loss. When false (the

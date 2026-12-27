@@ -1773,7 +1773,12 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
     // belongs to that parameter unless a1 has an explicit rename.
     const receiver = arm64 && opts.objcMethod && ident === 'a1' &&
       sigParamNames.has('a1') && !codeIdents.has('self');
-    const renamed = lookupVarName(notesIndex, funcAddrBig, rawFuncAddr, ident) ??
+    // #10212: the typed v16@0:8 load uses self directly. An explicit
+    // a1 rename must still win in that view (decompile-engine-field).
+    const typedReceiver = arm64 && opts.objcMethod?.voidReceiver && ident === 'self' &&
+      sigParamNames.has('self') && !codeIdents.has('a1');
+    const renamed = (typedReceiver ? lookupVarName(notesIndex, funcAddrBig, rawFuncAddr, 'a1') : null) ??
+      lookupVarName(notesIndex, funcAddrBig, rawFuncAddr, ident) ??
       (receiver ? lookupVarName(notesIndex, funcAddrBig, rawFuncAddr, 'self') : null);
     if (renamed && renamed !== ident) {
       varRenameMap.set(ident, renamed);

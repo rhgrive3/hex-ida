@@ -638,6 +638,8 @@ static bool try_recover_pic_jump_table(hex::Arena& arena,
 
 static inline bool ir_op_has_side_effect(const IrInst& ins) {
   switch (ins.op) {
+    case OP_MEM_LOAD:
+      return (ins.call_arg_flags & IR_MEM_DISPLAY_EVAL) != 0u;
     case OP_ATOMIC_LOAD:
       return ins.imm == 0ULL;  // a pair result projection is not another access
     case OP_EXCLUSIVE_CLEAR:
@@ -6375,6 +6377,16 @@ HexStatus build_arm64_ssa(
       out->has_ret_val = false;
       out->ret_is_fp = false;
       out->ret_width = 0u;
+      // #10212 (test_objc_dispatch_display_native): X0 and V0 have
+      // no return use. Root the reads themselves through both DCE passes
+      // so an intervening ADD or store cannot move them to the RET.
+      if (eff_opts.preserve_discarded_loads) {
+        for (uint32_t i = 0; i < out->num_insts; ++i) {
+          auto& ins = out->insts[i];
+          if (ins.op == OP_MEM_LOAD && !(ins.mem_flags & (IR_MEM_CALLEE_SPILL | IR_MEM_FRAME_RECORD)))
+            ins.call_arg_flags |= IR_MEM_DISPLAY_EVAL;
+        }
+      }
     } else {
     out->has_ret_val = any_x0_written;
     // Without signature metadata, recover a scalar FP return only when

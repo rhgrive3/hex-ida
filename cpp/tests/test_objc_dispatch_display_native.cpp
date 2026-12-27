@@ -116,12 +116,29 @@ void verified_void() {
   assert(local.find("void __Bag_clear_(") != std::string::npos);
   assert(local.find(" removeAllObjects];") != std::string::npos);
   assert(local.find("return ") == std::string::npos);
+  assert(local.find(" removeAllObjects];") == local.rfind(" removeAllObjects];"));
+  // #10212: void suppresses the result, not the read feeding X0.
+  const auto load = emit("-[Bag clear]", {0xf9400400, 0xd65f03c0});
+  assert(load.find("[1];") != std::string::npos && load.find("return ") == std::string::npos);
+  assert(load.find("[1]") == load.rfind("[1]"));
+  const auto used = emit("-[Bag clear]", {0xf9400400, 0xf9000040, 0xd65f03c0});
+  assert(used.find("[1]") != std::string::npos && used.find("[1]") == used.rfind("[1]"));
+  const auto adjusted = emit("-[Bag clear]", {0xf9400400, 0x91000400, 0xd65f03c0});
+  assert(adjusted.find("[1];") != std::string::npos && adjusted.find("return ") == std::string::npos);
+  assert(hex_engine_user_ctx_set_flags(HEX_USER_CTX_FLAG_OBJC_VOID_RECEIVER, nullptr, 0) == HEX_OK);
+  const auto typed = emit("-[Bag clear]", {0xf9400400, 0xd65f03c0});
+  assert(typed.find("void __Bag_clear_(id self, SEL _cmd)") != std::string::npos);
+  assert(typed.find("((uint64_t*)self)[1];") != std::string::npos);
+  assert(hex_engine_user_ctx_add_var_rename("a1", 2, "customer", 8) == HEX_OK);
+  const auto renamed = emit("-[Bag clear]", {0xf9400400, 0xd65f03c0});
+  assert(renamed.find("customer[1];") != std::string::npos);
 #if __has_include("decompiler/ir/ir_objc_display.hpp")
   // #10208 has its own AST projection. It needs unsynthesized parameter names.
   hex_engine_user_ctx_reset();
   const auto projected = emit("-[Bag clear]", {0xf9400400, 0xd65f03c0}, display | HEX_EMIT_FLAG_OBJC_VOID_METHOD);
   assert(projected.find("void __Bag_clear_(id self, SEL _cmd)") != std::string::npos);
   assert(projected.find("return ") == std::string::npos);
+  assert(projected.find("((uint64_t*)self)[1];") != std::string::npos);
   // #10212: the final #10208 AST projection declines opaque message
   // text, so the BL result at RET must already have been treated as void.
   bind(0x4100, "_objc_msgSend$removeAllObjects", 1);

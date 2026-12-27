@@ -18,6 +18,8 @@ static const uint32_t HEX_USER_CTX_FLAG_BEGINNER_MODE = 1u << 1;
 // #10090: bits 8..12 carry the ARM64 C++ receiver X register number.
 // Zero retains the default x0. The class is required for this to take effect.
 static const uint32_t HEX_USER_CTX_FLAG_ARM64_RECEIVER = 1u << 2;
+// #10212: bridge-verified v16@0:8, independent of GP forwarding in bits 16..18.
+static const uint32_t HEX_USER_CTX_FLAG_OBJC_VOID_RECEIVER = 1u << 19;
 static const uint32_t HEX_USER_CTX_RECEIVER_SHIFT = 8u;
 
 // Capacity limits (bounded fixed storage, zero heap allocation).

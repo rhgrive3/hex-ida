@@ -2851,7 +2851,8 @@ export function createAppAnalysisQueryAdapter(app) {
       // and only forward arguments for a complete GP declaration.
       const objcMethod = methodDisplay && displayDeclaration?.name === methodName &&
           !result.value.model.functionPrototype && !options.ir && !options.fileBytes
-        ? {returnType:displayDeclaration.returnType, gpArgs:displayDeclaration.types ? displayDeclaration.types.length - 2 : 0}
+        ? {returnType:displayDeclaration.returnType, gpArgs:displayDeclaration.types ? displayDeclaration.types.length - 2 : 0,
+           voidReceiver:displayDeclaration.encoding === 'v16@0:8'}
         : null;
       const displayModel = objcDisplaySlots?.length || objcMethod
         ? {...result.value.model, objcDisplaySlots, objcMethod} : result.value.model;

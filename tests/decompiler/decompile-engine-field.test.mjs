@@ -1027,4 +1027,40 @@ test('#10212 unrelated variable notes preserve the two-register display load', a
   const renamed = await load({notes});
   assert.match(renamed.pseudocode, /void __Bag_clear_/);
   assert.equal(renamed.pseudocode, plain.pseudocode);
+  assert.match(plain.pseudocode, /\[1\];/);
+  assert.match(renamed.pseudocode, /\[1\];/);
+});
+
+// #10212: preserve the evaluated load even when a local variable note
+// selects the generic user-context path instead of the final projection.
+test('#10212 verified void receiver and selector notes keep one memory read', async () => {
+  const {BASE} = await import('../helpers/objc-macho-image.mjs');
+  const load = (notes, warm) => verifiedDispatch('clear', 'v16@0:8', null, false, {notes, warm, loadOnly:true});
+  for (const warm of [false, true]) {
+    const plain = await load(null, warm);
+    assert.match(plain.pseudocode, /\[1\];/);
+    for (const format of ['store', 'decimal', 'hex', 'object', 'hex-object']) {
+      for (const slot of ['unrelated', 'self', 'a1', 'a3', '_cmd']) {
+        const address = slot === 'unrelated' ? BASE + 0x800n : BASE;
+        const name = slot === 'unrelated' ? 'a3' : slot;
+        const key = (format.startsWith('hex') ? '0x' + address.toString(16) : String(address)) + ':' + name;
+        const notes = format === 'store' ? new NoteStore(null) :
+          {vars:format.endsWith('object') ? {[key]:'customer'} : new Map([[key,'customer']])};
+        if (format === 'store') notes.setVarName(address, name, 'customer', {save:false});
+        const result = await load(notes, warm);
+        const label = [format, slot, warm, result.pseudocode].join(' ');
+        assert.equal(result.wasmAccelerated, true, label);
+        const receiver = slot === 'self' || slot === 'a1' ? 'customer' : 'self';
+        const selector = slot === '_cmd' ? 'customer' : '_cmd';
+        assert.ok(result.pseudocode.includes('void __Bag_clear_(id ' + receiver + ', SEL ' + selector + ')'), label);
+        assert.ok(result.pseudocode.replaceAll(' ', '').includes('((uint64_t*)' + receiver + ')[1];'), label);
+        assert.doesNotMatch(result.pseudocode, /return [^;]|\ba3\b/, label);
+        assert.equal(result.pseudocode.match(/\[1\];/g)?.length, 1, label);
+        if (slot === 'a3' || slot === 'unrelated') {
+          assert.doesNotMatch(result.pseudocode, /customer/, label);
+          if (slot === 'unrelated') assert.equal(result.pseudocode, plain.pseudocode, label);
+        }
+      }
+    }
+  }
 });

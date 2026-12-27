@@ -775,6 +775,7 @@ struct LoweringCtx {
   static constexpr hex::StringView entry_vectors[2] = {
       hex::StringView("in_q0_q3", 8u), hex::StringView("in_q4_q7", 8u)};
   bool display_abi_gaps = false;
+  uint32_t void_receiver = kNoVal;
   bool writes_fpcr = false;  // REG-DISPLAY-FPCR-ROUNDING
   bool swift_abi = false;
   // Fail-closed validation counters (see IrCBackendResult validate counters).
@@ -979,6 +980,10 @@ struct LoweringCtx {
                       !(insts[idx].op == OP_PHI && insts[idx].reg_class == REG_CLASS_SP && has_sp_off && has_sp_off[idx] != 0u));
         }
         if (!declared && undeclared_ref_count) ++*undeclared_ref_count;
+        if (idx == void_receiver) {
+          auto* self = builder->make_var("self", CType::custom("id", 64u), addr, blk);
+          return required_cast(ty, self, addr, blk);
+        }
         return builder->make_var(hex::StringView(ve->final_name, ve->final_name_len), ty, addr, blk);
       }
     }
@@ -10845,6 +10850,31 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   res.ambiguous_return = config.printer.ambiguous_return;
   lctx.value_uses = use_counts;
   lctx.display_abi_gaps = config.display_abi_gaps;
+  // #10212 (test_objc_dispatch_display_native): on the generic v16@0:8
+  // path a discarded read can be the only use of X0. For a leaf with
+  // just the receiver live, expose both proven parameters. Cast each use
+  // back to its machine type so self[1] still reads at byte offset eight.
+  if (config.display_abi_gaps && config.fold_global_addresses && !config.objc_c_syntax &&
+      input.user_ctx && (input.user_ctx->flags & HEX_USER_CTX_FLAG_OBJC_VOID_RECEIVER) &&
+      user_declares_void_return(input.user_ctx) && !input.user_ctx->objc_c_syntax &&
+      !input.user_ctx->has_cxx_this_class() && !input.user_ctx->has_func_name() &&
+      !input.user_ctx->var_type_count && !name_table.user_rename_count &&
+      !name_table.til_name_count && !name_table.collision_count && !naming_cfg.is_swift_abi &&
+      name_table.param_count == 1u && (!input.call_abi || !input.call_abi->count) &&
+      !objc_method_selector(method).empty() && method.find(':') == hex::StringView::npos &&
+      !name_table_has_name(&name_table, "self", 4u) && !name_table_has_name(&name_table, "_cmd", 4u)) {
+    bool discarded_read = false;
+    for (uint32_t i = 0; i < inst_count && !discarded_read; ++i) {
+      const auto& ins = input.insts[i];
+      discarded_read = !ins.dead && ins.op == OP_MEM_LOAD && !use_counts[i] &&
+                       (ins.call_arg_flags & IR_MEM_DISPLAY_EVAL);
+    }
+    for (uint32_t v = 0; discarded_read && v < name_table.var_count; ++v) {
+      const auto& param = name_table.vars[v];
+      if (param.kind == IR_VAR_PARAM && param.slot == kSlotX0 && param.inst_idx < inst_count)
+        lctx.void_receiver = param.inst_idx;
+    }
+  }
   // `dead` is not consulted: an FPCR write is an effect, and an extra match only
   // selects the more exact name.
   for (uint32_t i = 0u; config.display_abi_gaps && i < inst_count; ++i)
@@ -11247,6 +11277,13 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       CExpr* expr = builder.make_call(hex::StringView("__hex_clrex", 11u),
                                      args, config.display_abi_gaps ? 0u : 2u, CType::void_t(), ins.pc, b);
       stmt = builder.make_expr_stmt(expr, ins.pc, b);
+    } else if (ins.op == OP_MEM_LOAD && (ins.call_arg_flags & IR_MEM_DISPLAY_EVAL) &&
+               !use_counts[i]) {
+      // #10212 (test_objc_dispatch_display_native): LDR X0,[X0,#8]; RET
+      // still reads memory in a void method. A consumed load already
+      // belongs to its user or materialized assignment, so emit it once.
+      materialized[i] = 0u;
+      stmt = builder.make_expr_stmt(lctx.build_inst_rhs(i, 0u), ins.pc, b);
     } else if (ins.op == OP_ATOMIC_STORE || ins.op == OP_ATOMIC_LOAD) {
       // Emit the transaction exactly once even when its result is discarded.
       // A pair's unused second value has no additional side effect.
@@ -12674,6 +12711,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
            input.insts[ve.inst_idx].reg_class == REG_CLASS_GP && input.insts[ve.inst_idx].imm == 8u;
   };
   uint32_t param_count = lctx.forward_entry_vectors ? 2u : 0u;
+  if (lctx.void_receiver != kNoVal) ++param_count;
   uint32_t extra_saved_locals = 0u;
   for (uint32_t sl = 0u; sl < kSlotV0 + 32u; ++sl) {
     if (lctx.entry_value_used[sl]) ++extra_saved_locals;
@@ -12836,6 +12874,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       params[pi++] = builder.make_decl(gname, CType::u(64u), nullptr, {}, pc, blk, true);
       CExpr* narrowed = lctx.required_cast(ty, builder.make_var(gname, CType::u(64u), pc, blk), pc, blk);
       locals[li++] = builder.make_decl(nm, ty, narrowed, {}, pc, blk, false);
+    } else if (lctx.void_receiver != kNoVal && idx == lctx.void_receiver) {
+      params[pi++] = builder.make_decl("self", CType::custom("id", 64u), nullptr, {}, pc, blk, true);
+      params[pi++] = builder.make_decl("_cmd", CType::custom("SEL", 64u), nullptr, {}, pc, blk, true);
     } else if (ve.kind == IR_VAR_PARAM || ve.kind == IR_VAR_SWIFT_SPECIAL) {
       params[pi++] = builder.make_decl(nm, ty, nullptr, {}, pc, blk, true);
     } else if (ve.kind == IR_VAR_LOCAL && idx < inst_count &&

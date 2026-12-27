@@ -8687,6 +8687,9 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain, autoWasm) 
   const method = arm64 && !userOverlayOpts.functionPrototype ? userOverlayOpts.objcMethod : null;
   if (Number.isInteger(method?.gpArgs) && method.gpArgs > 0 && method.gpArgs <= 6)
     flags |= method.gpArgs << 16;
+  // #10212 (decompile-engine-field): a local rename routes v16@0:8
+  // through the generic context. Zero known GP slots alone cannot prove it.
+  if (method?.voidReceiver && method.returnType === 'void' && method.gpArgs === 0) flags |= 1 << 19;
   const evidence = userOverlayOpts.cxxEvidence;
   const receiverIndex = arm64 ? scopedArm64ReceiverIndex(evidence, addrBig) : null;
   const cxx = arm64 ? (receiverIndex == null ? null : evidence)

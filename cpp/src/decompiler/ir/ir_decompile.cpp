@@ -1263,6 +1263,8 @@ namespace {
 
 static inline bool post_call_dce_has_side_effect(const IrInst& ins) {
   switch (ins.op) {
+    case OP_MEM_LOAD:
+      return (ins.call_arg_flags & IR_MEM_DISPLAY_EVAL) != 0u;
     case OP_ATOMIC_LOAD:
       return ins.imm == 0ULL;
     case OP_EXCLUSIVE_CLEAR:
@@ -2126,6 +2128,12 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   ssa_opts.mark_unmodeled_insns = in.output_intent == IrV2OutputIntent::Display;
   ssa_opts.check_executable_return_abi = in.output_intent == IrV2OutputIntent::Recompile;
   ssa_opts.explicit_ret_bank = user_explicit_ret_bank(in.user_ctx, in.abi_variant);
+  // #10212 (test_objc_dispatch_display_native): v16@0:8 rules out
+  // returning X0, not evaluating the LDR that populated it.
+  ssa_opts.preserve_discarded_loads = in.output_intent == IrV2OutputIntent::Display &&
+      in.fold_global_addresses && in.raw_name && in.user_ctx && !in.user_ctx->objc_c_syntax &&
+      ssa_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::VOID &&
+      !objc_method_selector({in.raw_name, in.raw_name_len}).empty();
   // An unresolved user spelling gives no evidence for or against Q0.
   ssa_opts.infer_vec128_return = !in.user_ctx || !in.user_ctx->has_ret_type() ||
                                  user_declares_vec128_return(in.user_ctx);
