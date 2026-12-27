@@ -521,3 +521,67 @@ test('undoToast button routes through shared chronological app.undoEdit() path',
     assert.equal(app.patches.size, 0, 'second click undid Patch A');
   } finally { setLang('ja'); env.restore(); }
 });
+
+for (const locale of ['en', 'ja']) {
+  test(`REG-TOOLS-I18N: Plugins, sample preview and URL dialog follow ${locale}`, async () => {
+    const env = installDom();
+    const { closeAllSheets } = await import('../js/ui.js');
+    closeAllSheets();
+    const en = locale === 'en';
+    setLang(locale);
+    try {
+      const { showPlugins } = await import('../js/tools-base.js');
+      const { PluginHost } = await import('../js/plugins.js');
+      const app = { plugins: new PluginHost({}) };
+      await app.plugins.ready;
+      showPlugins(app);
+      const sheet = visibleSheet(env.overlays);
+      assert.match(sheet.querySelector('.sheet-title').textContent, en ? /^Plugins$/ : /^プラグイン$/);
+      assert.match(sheet.textContent, en ? /Installed plugins \(0\)/ : /登録済みプラグイン（0）/);
+      assert.match(sheet.textContent, en ? /None yet/ : /まだありません/);
+      if (en) assert.doesNotMatch(sheet.querySelector('.sheet-body').textContent, /[ぁ-んァ-ヶ一-龠]/);
+      const button = (label) => sheet.querySelectorAll('button').find(b => b.textContent === label);
+      button(en ? 'Load from URL' : 'URL から読み込む').click();
+      const dialog = visibleSheet(env.overlays);
+      assert.match(dialog.textContent, en ? /Enter the HTTPS URL/ : /URL（https:\/\/）を入力/);
+      assert.match((await app.plugins.installFromUrl('http://example.org')).error,
+        en ? /must use https/ : /https:\/\/ のみ/);
+      dialog.querySelectorAll('.sheet-trail-link').at(-1).click();
+      assert.equal(dialog.classList.contains('parked'), true);
+      assert.equal(sheet.classList.contains('parked'), false);
+      button(en ? 'View example' : 'サンプルを見る').click();
+      const preview = visibleSheet(env.overlays);
+      const source = preview.querySelector('.doc-code').textContent;
+      assert.match(source, en ? /Largest functions/ : /大きい関数を並べる/);
+      if (en) assert.doesNotMatch(preview.querySelector('.sheet-body').textContent, /[ぁ-んァ-ヶ一-龠]/);
+      let installed;
+      app.plugins.install = async text => { installed = text; return { added: [] }; };
+      setLang(en ? 'ja' : 'en');
+      preview.querySelector('.strong').click();
+      assert.equal(installed, source, 'install exactly the reviewed source even after a language change');
+      await tick();
+    } finally { closeAllSheets(); setLang('ja'); env.restore(); }
+  });
+
+  test(`REG-TOOLS-I18N: Patches counts, controls and Mach-O note follow ${locale}`, async () => {
+    const env = installDom();
+    const { closeAllSheets } = await import('../js/ui.js');
+    closeAllSheets();
+    const en = locale === 'en';
+    setLang(locale);
+    try {
+      const { showPatches } = await import('../js/tools-base.js');
+      const { app, state } = makeApp();
+      state.fileInfo = { formatId: 'macho' };
+      showPatches(app, 0x1008n);
+      const sheet = visibleSheet(env.overlays);
+      assert.match(sheet.textContent, en ? /Patches \(0, 0 enabled\)/ : /書き換えの一覧（0 件・有効 0）/);
+      assert.match(sheet.textContent, en ? /Patch here \(0x00001008\)/ : /この箇所を書き換える（0x00001008）/);
+      assert.match(sheet.textContent, en ? /code-signed/ : /再署名/);
+      if (en) assert.doesNotMatch(sheet.querySelector('.sheet-body').textContent, /[ぁ-んァ-ヶ一-龠]/);
+      state.fileInfo = { formatId: 'elf' };
+      showPatches(app);
+      assert.doesNotMatch(visibleSheet(env.overlays).textContent, /code-signed|再署名/);
+    } finally { closeAllSheets(); setLang('ja'); env.restore(); }
+  });
+}
