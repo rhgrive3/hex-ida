@@ -125,6 +125,38 @@ async function findings() {
       await button.click();
       await atUpdate();
     });
+    if (width >= 900) await check('REG-FINDING-HISTORY: Back restores the chosen finding even when two lead to the same instruction', async () => {
+      await go(page, '/results');
+      const rows = page.locator('.ui-findings button.ui-list-row');
+      const detail = page.locator('.nt-detail');
+      const damage = rows.filter({ hasText: 'ダメージ計算' });
+      await damage.click();
+      assert.equal(await detail.locator('.nt-detail-title').innerText(), 'ダメージ計算');
+      await detail.getByRole('button', { name: 'コードを開く', exact: true }).click();
+      await page.waitForURL(/\/function\/\d+\/pseudocode\?addr=4294968492/);
+      const code = page.url();
+      await page.goBack();
+      await damage.waitFor();
+      assert.equal(await detail.locator('.nt-detail-title').innerText(), 'ダメージ計算');
+      assert.equal(await damage.getAttribute('aria-pressed'), 'true');
+      assert.equal(await rows.first().getAttribute('aria-pressed'), 'false');
+
+      // A different file can reuse the same claim ID. Old history must
+      // fall back to the first live finding when the snapshot differs.
+      await page.evaluate(() => {
+        const state = history.state;
+        state.viewState.selectedFinding.snapshotId = 'other-file';
+        history.replaceState(state, '');
+      });
+      await page.goForward();
+      await page.waitForURL(code);
+      await page.goBack();
+      await damage.waitFor();
+      assert.equal(await detail.locator('.nt-detail-title').innerText(), 'HP・体力');
+      assert.equal(await rows.first().getAttribute('aria-pressed'), 'true');
+      await page.goForward();
+      await page.waitForURL(code);
+    });
     await check(`${name}: REG-FINDING-TO-CODE: a field whose code was not read yet leads to its uses`, async () => {
       await page.evaluate(() => {
         const top = window.__app.autoReport.report.pinned.find((p) => p.goal?.id === 'hp').top;
