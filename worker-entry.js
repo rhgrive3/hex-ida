@@ -378,6 +378,20 @@ async function serveUserscript(request, env, url, metadataOnly) {
     return new Response('Hex userscript has not been built.', { status: 503 });
   }
   let body = (await source.text()).replaceAll('__HEX_ORIGIN__', url.origin);
+  if (body.includes('__HEX_UPDATE_VERSION__')) {
+    // Cloudflare stamps the immutable version at upload. Preserve fractional
+    // seconds beyond Date's millisecond precision and ignore request order.
+    const timestamp = env.CF_VERSION_METADATA?.timestamp;
+    const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z$/.exec(timestamp);
+    const seconds = match ? Date.parse(match[1] + 'Z') / 1000 : NaN;
+    if (!Number.isSafeInteger(seconds) || seconds < 1) {
+      return new Response('Worker version unavailable.', {
+        status: 503, headers: { ...securityHeaders(), 'cache-control': 'no-store' },
+      });
+    }
+    const nanos = Number((match[2] || '').padEnd(9, '0'));
+    body = body.replace('__HEX_UPDATE_VERSION__', '2.1.' + seconds + '.' + nanos);
+  }
   if (metadataOnly) { const marker = '// ==/UserScript=='; const end = body.indexOf(marker); if (end < 0) return new Response('Invalid userscript metadata.', { status: 500 }); body = body.slice(0, end + marker.length) + '\n'; }
   return new Response(request.method === 'HEAD' ? null : body, { headers: { ...securityHeaders(), 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-cache, no-store, must-revalidate' } });
 }

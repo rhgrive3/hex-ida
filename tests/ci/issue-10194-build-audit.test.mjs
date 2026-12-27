@@ -238,6 +238,19 @@ test('#10194 symlinked build CLIs run, reject overlapping WASM and roll back a f
   const previous = 'export const DEPLOYMENT_COMMIT = "' + 'a'.repeat(40) + '";\n';
   fs.writeFileSync(stamp, previous);
   const userscript = link(path.join(dir, 'scripts/build-userscript.mjs'));
+  // REG-WORKERS-MAIN: a failed compiler download must stop before the
+  // production bundle can consume the checked-in engine. No network in CI.
+  fs.copyFileSync(path.join(root, 'scripts/workers-build-wasm.sh'), path.join(dir, 'scripts/workers-build-wasm.sh'));
+  fs.writeFileSync(path.join(dir, 'curl'), '#!/bin/sh\necho download-blocked >&2\nexit 17\n', { mode: 0o755 });
+  const workersBuild = branch => spawnSync(process.execPath, [userscript], {
+    encoding: 'utf8', env: { PATH: dir + path.delimiter + process.env.PATH, WORKERS_CI: '1', WORKERS_CI_BRANCH: branch },
+  });
+  const blocked = workersBuild('main');
+  assert.notEqual(blocked.status, 0);
+  assert.match(blocked.stderr, /download-blocked/);
+  assert.doesNotMatch(blocked.stderr, /ENOENT.*index\.html/);
+  assert.equal(read(stamp), previous);
+  assert.match(workersBuild('preview').stderr, /ENOENT.*index\.html/);
   const result = run(userscript);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /ENOENT.*index\.html/);
