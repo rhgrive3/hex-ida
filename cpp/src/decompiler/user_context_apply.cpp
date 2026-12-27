@@ -2416,7 +2416,9 @@ static void transform_code_line_depth(
       if (!parens && (c == ',' || c == ';' || c == '{' || c == '}')) {
         finish_update(statements && c == ';');
       }
-      if (statements && (c == '{' || c == '}')) {
+      // PR #10201 (test_bindings). In if (check((int[]){0})) shifted = ...;
+      // the literal must not consume the conditional scope of the assignment.
+      if (statements && !parens && (c == '{' || c == '}')) {
         if (c == '{') {
           ++local_structs->scope;
           // Beyond the bound, the enclosing switch invalidates a superset.

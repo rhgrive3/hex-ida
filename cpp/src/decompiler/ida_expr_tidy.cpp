@@ -572,7 +572,9 @@ static uint32_t tidy_bin(TidyCtx& c, Str op, uint32_t l, uint32_t r, bool under_
               signed_cmp_ok = true;
             }
           }
-          if (signed_cmp_ok && xid != kNoNode) {
+          // PR #10201 (test_volatile_reads). The bias and the sign test
+          // must read the same value before contracting to one division.
+          if (signed_cmp_ok && xid != kNoNode && is_pure_node(c.pool, xid)) {
             Str xname = c.pool.nodes[xid].text;
             uint32_t pos_br = cn.text.eq_c("<") ? tn.c : tn.b;
             uint32_t neg_br = cn.text.eq_c("<") ? tn.b : tn.c;
@@ -616,7 +618,8 @@ static uint32_t tidy_bin(TidyCtx& c, Str op, uint32_t l, uint32_t r, bool under_
       uint32_t le = c.pool.nodes[l].a;
       if (is_int(ct) && ct.w == 32u && ct.s && c.pool.nodes[le].kind == NK_BIN && c.pool.nodes[le].text.eq_c("+")) {
         auto match_div2 = [&](uint32_t sh, uint32_t idn) -> uint32_t {
-          if (c.pool.nodes[idn].kind != NK_ID) return kNoNode;
+          // Likewise, ((unsigned)y >> 31) + y reads volatile y twice.
+          if (c.pool.nodes[idn].kind != NK_ID || !is_pure_node(c.pool, idn)) return kNoNode;
           Type idt = c.type_of(idn, nullptr);
           if (!(is_int(idt) && idt.w == 32u)) return kNoNode;
           const ExprNode& sn = c.pool.nodes[sh];
@@ -2012,7 +2015,10 @@ static void reset_cur_state(TidyCtx& c) {
 
 static void update_cur_after_assign(TidyCtx& c, uint32_t vid, uint32_t rhs) {
   const VarInfo& v = c.vars[vid];
-  if (!(is_int(v.live_type) && v.live_type.w == 64u) || c.addr_taken.has(vid) || is_sp_or_dunder(v.name)) {
+  // PR #10201 (test_volatile_reads). After volatile uint64_t y = 0,
+  // y >> 1 still has to reload y. No stored value bounds a later read.
+  if (v.is_volatile || !(is_int(v.live_type) && v.live_type.w == 64u) ||
+      c.addr_taken.has(vid) || is_sp_or_dunder(v.name)) {
     c.cur_u32.reset(vid);
     c.cur_i32.reset(vid);
     c.zero_vars.reset(vid);
@@ -2180,6 +2186,9 @@ void TidyCtx::run_pass2_and_emit() {
           bool init_zero = (pool.nodes[init_n.b].kind == NK_NUM && is_zero_lit(pool.nodes[init_n.b].text));
           bool init_fits32 = init_zero || fits32_now(*this, init_n.b);
           if (vid >= 0 && init_fits32 && !addr_taken.has(static_cast<uint32_t>(vid)) &&
+              // #10201 (test_volatile_reads). y < 5 cannot prove that a
+              // subsequent (uint32_t)y in the loop body is redundant.
+              !vars[static_cast<uint32_t>(vid)].is_volatile &&
               is_int(vars[static_cast<uint32_t>(vid)].live_type) &&
               vars[static_cast<uint32_t>(vid)].live_type.w == 64u &&
               !vars[static_cast<uint32_t>(vid)].live_type.s) {

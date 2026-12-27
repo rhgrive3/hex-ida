@@ -294,9 +294,10 @@ Str voidArgs(Arena& a,Types& types,Str t) {
 // must explicitly truncate it or copy the value to an ordinary scalar.
 // In particular a vararg, &v, sizeof(v), v++ or arithmetic use vetoes
 // the entire change. See ida-u32-scale.smt2 and wasm-pseudoc-batch.
-bool narrowLocals(Arena& a,Types& types,Row* rows,U begin,U end) {
+bool narrowLocals(Arena& a,Types& types,Row* rows,U begin,U end,const bool* scoped) {
   U candidates=0;
   for (U i=begin;i<end;++i) {
+    if (scoped && scoped[i-begin]) continue;
     Cursor c{rows[i].text}; c.space();
     if (!c.one("uint64_t uint64") || !c.space()) continue;
     Str id=c.id(); c.space();
@@ -307,6 +308,7 @@ bool narrowLocals(Arena& a,Types& types,Row* rows,U begin,U end) {
   if (!uses.cells) return false;
   enum : U { Invalid=1, Stored=2, Observed=4 };
   for (U i=begin;i<end;++i) {
+    if (scoped && scoped[i-begin]) continue;
     Cursor c{rows[i].text}; c.space();
     Str type=c.id();
     if (!any(type,"uint64_t uint64") || !c.space()) continue;
@@ -323,6 +325,7 @@ bool narrowLocals(Arena& a,Types& types,Row* rows,U begin,U end) {
     tokens(line,block,[&](Str name,U pos) {
       auto* entry=uses.find(name);
       if (!entry || entry->width==i+1 || entry->bits&Invalid) return;
+      if (scoped && scoped[i-begin]) { entry->bits|=Invalid; return; }
       Cursor rhs{line,pos+name.n}; rhs.space();
       const Str prefix=str_trim(sub(line,0,pos));
       if (!prefix.n && rhs.take('=')) {
@@ -407,27 +410,89 @@ bool casts(Arena& a,Row* rows,U n) {
     split(sub(t,lp+1,rp),[&](Str arg){declareType(locals,arg);});
     // A block-local name can also hide a global absent from the table.
     // Treat those declarations as barriers even if there is only one.
-    U scope=1;
+    U scope=1,initializer=0,decl=a.pos;
+    bool inAssignment=false;
+    U parens=0;
     for (U j=open+1;j<end;++j) {
       Str line=rows[j].text;
       U start=0;
       for (U k=0;k<line.n;) {
         U next=skipLiteral(line,k);
-        if (next!=k) { k=next; continue; }
+        if (next!=k) {
+          k=next;
+          continue;
+        }
         char ch=line.p[k++];
+        // PR #10201 (part3-c6.test.mjs). In uint64_t a[] = {0}, x;
+        // x hides a uint32_t global. Keep the declarators together, omitting
+        // initializer contents so their commas cannot introduce bindings.
+        if (initializer) {
+          if (ch=='{') ++initializer;
+          if (ch=='}' && !--initializer) start=k;
+          continue;
+        }
+        // A brace anywhere in a declarator's initializer can begin a
+        // compound literal, including after an arithmetic operator. Only
+        // a top-level assignment starts this mode, never an if condition.
+        if (ch=='(') ++parens;
+        if (ch==')' && parens) --parens;
+        if (!parens && ch=='=') inAssignment=true;
+        if (ch=='{' && inAssignment) {
+          a.put(sub(line,start,k-1));
+          initializer=1;
+          continue;
+        }
         if (ch==';' || ch=='{' || ch=='}') {
-          declareType(locals,sub(line,start,k),scope>1);
+          inAssignment=false;
+          Str part=sub(line,start,k);
+          if (a.pos!=decl) { a.put(part); part=a.since(decl); }
+          declareType(locals,part,scope>1);
+          decl=a.pos;
           start=k;
           if (ch=='{') ++scope;
           if (ch=='}' && scope) --scope;
         }
       }
-      if (start<line.n) declareType(locals,sub(line,start,line.n),scope>1);
+      if (!initializer && start<line.n) {
+        Str part=sub(line,start,line.n);
+        if (a.pos!=decl || inAssignment) { a.put(part); a.put(" "); }
+        else declareType(locals,part,scope>1);
+      }
     }
-    if (!narrowLocals(a,types,rows,open+1,end)) return false;
+    // GNU statement expressions have their own declarations, including
+    // nested compound initializers. The function-wide type table cannot
+    // justify rewrites there. Preserve just the affected rows and resume
+    // normal cleanup after the closing brace, without leaking local types.
+    bool* scoped=nullptr;
+    U statementDepth=0;
+    char previous=0;
     for (U j=open+1;j<end;++j) {
       Str text=rows[j].text;
-      if (findChar(text,'(')==text.n) continue;
+      bool localScope=statementDepth!=0;
+      for (U k=0;k<text.n;) {
+        U next=skipLiteral(text,k);
+        if (next!=k) {
+          if (text.p[k]!='/') previous=0;
+          k=next;
+          continue;
+        }
+        char ch=text.p[k++];
+        if (ch=='{' && (previous=='(' || statementDepth)) {
+          ++statementDepth;
+          localScope=true;
+        } else if (ch=='}' && statementDepth) --statementDepth;
+        if (!is_ws(ch)) previous=ch;
+      }
+      if (localScope) {
+        if (!scoped) scoped=a.alloc<bool>(end-open-1);
+        if (!scoped) return false;
+        scoped[j-open-1]=true;
+      }
+    }
+    if (!narrowLocals(a,types,rows,open+1,end,scoped)) return false;
+    for (U j=open+1;j<end;++j) {
+      Str text=rows[j].text;
+      if ((scoped && scoped[j-open-1]) || findChar(text,'(')==text.n) continue;
       text=castLine(a,types,text);
       if (a.failed) return false;
       text=voidArgs(a,types,text);

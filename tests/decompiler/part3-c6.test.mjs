@@ -55,6 +55,45 @@ test('C6-002 a shadowing declaration cannot supply the outer cast type', () => {
   assert.equal(clean(5, simple)[2], '    return x;');
 });
 
+test('#10201 initializer braces keep later declarators in the same scope', () => {
+  for (const decl of [
+    ['uint64_t a[] = {0}, x;'],
+    ['uint64_t a = (uint64_t){0}, x;'],
+    ['uint64_t a = 1 + (uint64_t){0}, x;'],
+    ['uint64_t a = f((uint64_t){0}, 1), x;'],
+    ['uint64_t a = (uint64_t)', '{0}, x;'],
+    ['uint64_t a[][2] = {{0, 1}, {2, 3}}, x;'],
+    ['uint64_t a[] = {', '    0, 1', '}, x;'],
+  ]) {
+    const input = ['static uint32_t x;', ...rows('void f(void)', [
+      ...decl, 'x = 0x100000000ULL;', 'use((uint32_t)x);',
+    ])];
+    assert.deepEqual(clean(5, input), input);
+  }
+  const statement = ['static uint32_t x;', ...rows('void f(void)', [
+    'uint64_t a = 1 + ({ uint64_t x = 0x100000000ULL; use((uint32_t)x); 0; });',
+  ])];
+  assert.deepEqual(clean(5, statement), statement);
+  for (const expression of [
+    ['uint64_t a = 1 + ({ uint64_t x = (uint64_t){0x100000000ULL}; use((uint32_t)x); 0; });'],
+    ['uint64_t a = 1 + ({', 'uint64_t x = (uint64_t){0x100000000ULL};', 'use((uint32_t)x);', '0; });'],
+  ]) {
+    const nested = ['static uint32_t x;', ...rows('void f(void)', [
+      ...expression, 'printf("%p", &x);', 'use((uint32_t)x);',
+    ])];
+    const expected = nested.slice();
+    expected[expected.length - 3] = '    printf("%p", (void *)&x);';
+    expected[expected.length - 2] = '    use(x);';
+    assert.deepEqual(clean(5, nested), expected);
+  }
+  const shadow = rows('void f(uint64_t x)', [
+    'uint64_t a = 1 + ({', 'uint64_t x;', 'x = 1;', 'use((uint32_t)x);', '0; });',
+  ]);
+  assert.deepEqual(clean(5, shadow), shadow);
+  const simple = rows('void f(void)', ['uint32_t a[] = {0}, x;', 'x = 1;', 'use((uint32_t)x);']);
+  assert.equal(clean(5, simple).at(-2), '    use(x);');
+});
+
 test('#10201 a postfix volatile qualifier shadows the outer cast type', () => {
   for (const type of ['volatile uint64_t', 'uint64_t volatile', 'uint64_t const volatile']) {
     const input = rows('uint32_t f(uint32_t x)', [

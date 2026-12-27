@@ -158,6 +158,21 @@ void test_bindings() {
   assert(std::strstr(out, "baselost = *(uint32_t *)((uintptr_t)v - 8);"));
   assert(!std::strstr(out, "fallback = v->bar;"));
 
+  // PR #10201. A compound literal in the condition is not the if body.
+  const char literals[] =
+      "void f(uint64_t a2) {\n"
+      "  uint64_t shifted = unknown();\n"
+      "  if (check((int[]){0})) shifted = (uintptr_t)a2 + 8;\n"
+      "  result = *(uint32_t *)((uintptr_t)shifted - 8);\n"
+      "  if (check((int[]){1, 2})) { shifted = (uintptr_t)a2 + 8;\n"
+      "    inner = *(uint32_t *)((uintptr_t)shifted - 8); }\n"
+      "  after = *(uint32_t *)((uintptr_t)shifted - 8);\n"
+      "}\n";
+  assert(apply_user_context_to_text(ctx, literals, sizeof(literals) - 1, nullptr, 0, out, sizeof(out), &len) == HEX_OK);
+  assert(std::strstr(out, "result = *(uint32_t *)((uintptr_t)shifted - 8);"));
+  assert(std::strstr(out, "inner = a2->bar;"));
+  assert(std::strstr(out, "after = *(uint32_t *)((uintptr_t)shifted - 8);"));
+
   // PR #10201 r5063521969. The statement after a label runs on entry
   // to this arm. Its binding cannot survive another entry or the join.
   const char labels[] =

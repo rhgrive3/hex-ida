@@ -607,20 +607,19 @@ struct Parser {
       // C8-003 (test_part3_c8_native.cpp): validate sizeof(struct foo),
       // sizeof(void *) and sizeof(x + 1), keeping the unevaluated operand
       // verbatim so later passes cannot fold away a type-changing cast.
+      // PR #10201 (test_sizeof_dependencies). Keep x + 1 for the use
+      // walker too. A narrower x would change sizeof(x + 1) from 8 to 4.
       const int32_t type_end = type_ahead();
       if (!take_op("(") || at_end()) { err = true; return kNoNode; }
       const uint32_t begin = toks[i].off;
+      ExprNode n;
+      n.kind = NK_SIZEOF;
       if (type_end >= 0) {
         i = static_cast<uint32_t>(type_end);
       } else {
-        const uint32_t nodes = pool.nodes.len, args = pool.call_args.len;
-        parse_assign(depth + 1u);
-        pool.nodes.len = nodes;
-        pool.call_args.len = args;
+        n.a = parse_assign(depth + 1u);
       }
       if (err || !take_op(")")) return kNoNode;
-      ExprNode n;
-      n.kind = NK_SIZEOF;
       n.text = src.slice(begin, toks[i - 1u].off).trim();
       return checked(pool.add(n));
     }
@@ -1474,6 +1473,9 @@ bool is_pure_node(const AstPool& pool, uint32_t id, uint32_t depth) {
   if (id == kNoNode || depth > kMaxDepth) return false;
   const ExprNode& n = pool.nodes[id];
   switch (n.kind) {
+    // PR #10201 (test_volatile_reads). Even y & 0 must load volatile y.
+    case NK_ID:
+      return !(n.flags & ExprNode::kVolatileId);
     case NK_CALL:
     case NK_ASG:
     case NK_POST:

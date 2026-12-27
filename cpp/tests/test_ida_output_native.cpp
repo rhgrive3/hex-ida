@@ -31,7 +31,8 @@ static void test_message_send_depth() {
 
 static std::string tidy(std::vector<std::string> lines,
                         const HexExprTidyKv* global = nullptr,
-                        size_t declaration_count = 1) {
+                        size_t declaration_count = 1,
+                        size_t target = 0) {
   std::vector<HexExprTidyRec> recs(lines.size());
   std::string text = "int f()";
   for (size_t i = 0; i < lines.size(); i++) {
@@ -67,11 +68,41 @@ static std::string tidy(std::vector<std::string> lines,
   assert(rc >= 0);
   for (uint32_t i = 0; i < n; i++) {
     const auto& e = edits[i];
-    if (e.target_idx == 0)
+    if (e.target_idx == target)
       return std::string(result + e.new_code_off, e.new_code_len);
   }
-  return lines.front();
+  return lines[target];
 }
+// PR #10201. sizeof observes the operand's type without reading its value.
+static void test_sizeof_dependencies() {
+  const char* decl = "uint64_t x = 1;";
+  for (auto use : {"return sizeof(x + 1);", "return sizeof(x);", "return sizeof(1 + (x << 1));"}) {
+    assert(tidy({decl, use}) == decl);
+    assert(tidy({decl, use}, nullptr, 1, 1) == use);
+  }
+  assert(tidy({decl, "uint64_t n = sizeof(x + 1);", "return n;"}, nullptr, 2) == decl);
+  for (auto use : {"return sizeof(int);", "return sizeof(struct x);", R"(return sizeof("x");)"})
+    assert(tidy({decl, use}) == "uint32_t x = 1;");
+}
+
+// PR #10201. Folding cannot drop or merge reads of a volatile object,
+// or infer its next value from an initializer, assignment or loop bound.
+static void test_volatile_reads() {
+  for (auto use : {"return y & 0;", "return 0 & (y + 1);", "return y && 0 ? 1 : 2;"})
+    assert(tidy({"volatile int y = x;", use}, nullptr, 1, 1) == use);
+  assert(tidy({"int y = x;", "return y & 0;"}, nullptr, 1, 1) == "return 0;");
+  const auto div = tidy({"volatile int y = x;", "return (int32_t)(((uint32_t)y >> 31) + y) >> 1;"},
+                        nullptr, 1, 1);
+  assert(div.find('y') != div.rfind('y'));
+  const char* shift = "return y >> 1;";
+  assert(tidy({"volatile uint64_t y = 0;", shift}, nullptr, 1, 1) == shift);
+  assert(tidy({"volatile uint64_t y;", "y = 0;", shift}, nullptr, 1, 2) == shift);
+  assert(tidy({"uint64_t y = 0;", shift}, nullptr, 1, 1) == "return 0ULL;");
+  const char* body = "z = (uint32_t)y == 0;";
+  assert(tidy({"volatile uint64_t y;", "for (y = 0; y < 5; ++y) {", body, "}"},
+              nullptr, 1, 2) == body);
+}
+
 static void ptrs() {
   using namespace hex_pointers;
   VolatileArena a;
@@ -309,6 +340,8 @@ int main() {
   assert(is_stack_buf_store_only(str_c("stack_buf[10] = 99;")));
   assert(is_stack_buf_store_only(str_c("local_sp_1a = 99;")));
   assert(hex_type_arena_init() == HEX_OK);
+  test_sizeof_dependencies();
+  test_volatile_reads();
   ptrs();
   test_switch_case_values();
   test_frame_offset_grouping();
