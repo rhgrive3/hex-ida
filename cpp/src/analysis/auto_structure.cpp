@@ -1246,22 +1246,18 @@ bool addressPermutation(U* p,U words,U n,U split,U flags) {
     order=temp;
   }
   if (flags==5) {
-    // Apply the generated permutation by cycles, using the idle radix
-    // buffer for visited flags. No extra 64-bit column in the 8 MiB lease.
-    U* done=order+n;
-    __builtin_memset(done,0,n*sizeof(U));
-    for (U i=0;i<n;++i) {
-      if (done[i]) continue;
-      const V saved=keys[i];
-      U j=i;
-      do {
-        const U from=order[j];
-        keys[j]=from==i ? saved : keys[from];
-        order[j]=split+from;
-        done[j]=1;
-        j=from;
-      } while (j!=i);
+    // REG-ADDRESS-COLUMNS (tests/wasm-auto-structure.test.mjs).
+    // Gather each varying half into the idle radix buffer. Copy only
+    // that half back before reading the other, preserving both source
+    // columns for arbitrary cycles and both byte orders.
+    U* buffer=order+n;
+    for (U shift=0;shift<64;shift+=32) {
+      if (!U(varying>>shift)) continue;
+      for (U i=0;i<n;++i) buffer[i]=U(keys[order[i]]>>shift);
+      const V keep=~(V(0xffffffffu)<<shift);
+      for (U i=0;i<n;++i) keys[i]=(keys[i]&keep)|(V(buffer[i])<<shift);
     }
+    if (split) for (U i=0;i<n;++i) order[i]+=split;
   }
   return true;
 }
