@@ -4,7 +4,7 @@ import { classifyInsn, decodeRegUsage, INSN_CLASS } from '../../js/analysis/arm6
 import { getHexEngineExports } from '../../js/core/hex-engine-wasm.js';
 import {
   scanArm64EntryArgRegs, inferCallerDefinedArgRegs, parseFormatSpecifiers,
-  classifySectionWasm, lookupCallAbiWasm, replaceVoidTailReturn, getWasmCallCount,
+  classifySectionWasm, lookupCallAbiWasm, postprocessWasmGeneralC, replaceVoidTailReturn, getWasmCallCount,
   HEX_SEC_CLASS_RODATA,
 } from '../../js/core/hex-engine-bridge.js';
 
@@ -253,4 +253,94 @@ test('C2-CAND-004 multiline void tail return and empty replacement tail', () => 
     ['if (a) return\r\n foo();', 'return;', 'if (a) {\n  bar();\n  return;\n}'],
     ['// return foo();\n  return foo();', 'return;', '// return foo();\n  bar();\n  return;'],
   ]) assert.equal(both(() => replaceVoidTailReturn(src, 'foo()', 'bar()', tail)), expected);
+});
+
+test('#10201 C2-CAND-001: selector stubs supply x1 without removing other caller uses', () => {
+  const previous = globalThis.HEX_ENGINE;
+  try {
+    for (const [symbol, stub] of [
+      ['imp___stubs___objc_msgSend$foo:', true],
+      ['_objc_msgSend$foo:', true],
+      ['imp___stubs__objc_msgSendSuper2$foo:', true],
+      ['imp___stubs___objc_msgSend', false],
+      ['imp___stubs___objc_msgSend$foo@GLIBC_2.17', false],
+      ['imp___stubs___objc_msgSend$', false],
+      ['imp___stubs___objc_msgSend$foo:bar', false],
+      ['imp___stubs___objc_msgSend$foo:2bar:', false],
+      ['imp___stubs___objc_msgSend$fo\u00a0o:', false],
+      ['imp___stubs___objc_msgSend$日本語:', true],
+    ]) {
+      assert.equal(!!both(() => lookupCallAbiWasm(symbol))?.isObjcMsgSendStub, stub);
+      for (const mode of ['wasm', 'js']) {
+        globalThis.HEX_ENGINE = mode;
+        for (const setup of ['x1 = 2;\n  x2 = 3;', 'x2 = x1;', 'x1 += 2;\n  x2 = 3;']) {
+          const source = [
+            'uint64 f(uint64 a1, uint64 a2)', '{',
+            '  x0 = 1;', '  ' + setup,
+            '  x0 = sub_100020000(/* arguments unknown */);',
+            '  return x0;', '}',
+          ].join('\n');
+          const { text } = postprocessWasmGeneralC(source, { symbolFor: () => symbol });
+          const context = mode + ' ' + symbol + '\n' + text;
+          assert.ok(text.includes(stub ? '(x0, x2);' : '(x0, x1, x2);'), context);
+          assert.ok(text.includes(stub ? '(uint64, uint64);' : '(uint64, uint64, uint64);'), context);
+          assert.match(text, /uint64 x1 = a2;/, context);
+        }
+      }
+    }
+  } finally {
+    if (previous === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = previous;
+  }
+});
+
+test('#10201 selector stubs retain forwarded parameter copies and never infer zero receivers', () => {
+  const previous = globalThis.HEX_ENGINE;
+  try {
+    for (const mode of ['wasm', 'js']) {
+      globalThis.HEX_ENGINE = mode;
+      const render = (setup, selector = 'foo:', preamble = '') => postprocessWasmGeneralC([
+        preamble + 'uint64 f(uint64 a1, uint64 a2, uint64 a3)', '{',
+        '  uint64 x0 = a1;', setup,
+        '  x0 = sub_100020000(/* arguments unknown */);',
+        '  return x0;', '}',
+      ].join('\n'), { symbolFor: () => 'imp___stubs___objc_msgSend$' + selector });
+      const forwarded = render('  uint64 x2 = a3;');
+      assert.match(forwarded.text, /imp___stubs___objc_msgSend_foo_\(x0, x2\);/);
+      const called = render('  x7();\n  x2 = 3; // d7', 'foo:', 'extern uint64 x7(void);\n');
+      assert.match(called.text, /imp___stubs___objc_msgSend_foo_\(x0, x2\);/);
+      assert.doesNotMatch(called.text, /(?:uint64 x7|double d7)\s*=/);
+      for (const prior of ['consume(); // prior call\n', 'consume(); /* prior call */\n', 'consume(")"); /* prior call */']) {
+        const stale = render('  x2 = 3;\n  ' + prior + '  x0 = a1;');
+        assert.equal(stale.hasUnprovenCallArgs, true, mode + '\n' + stale.text);
+        assert.match(stale.text, /imp___stubs___objc_msgSend_foo_\(x0\);/);
+      }
+      const unknown = render('  uint64 x2 = 0;');
+      assert.match(unknown.text, /imp___stubs___objc_msgSend_foo_\(x0\);/);
+      assert.equal(unknown.hasUnprovenCallArgs, true);
+      const absent = postprocessWasmGeneralC('uint64 f(void)\n{\n  return sub_10100(/* arguments unknown */);\n}',
+        { symbolFor: () => 'imp___stubs___objc_msgSend$title' });
+      assert.equal(absent.hasUnprovenCallArgs, true);
+      assert.doesNotMatch(absent.text, /uint64 x0 = 0/);
+      const mixed = render('  d0 = 1.5;\n  x2 = 3;', 'setRatio:count:');
+      assert.equal(mixed.hasUnprovenCallArgs, true);
+      assert.doesNotMatch(mixed.text, /\(x0, x2, d0\)/);
+      const title = render('  x1 = 2;\n  x2 = 3;', 'title');
+      assert.match(title.text, /imp___stubs___objc_msgSend_title\(x0\);/);
+      assert.match(title.text, /uint64 x1 = a2;/);
+      assert.match(title.text, /uint64 x2 = a3;/);
+      assert.equal(render('  x2 = 3;', 'foo:bar:').hasUnprovenCallArgs, true);
+      const gap = render('  x3 = 4;', 'foo:bar:');
+      assert.equal(gap.hasUnprovenCallArgs, true);
+      assert.doesNotMatch(gap.text, /x2 = 0|\(x0, x2, x3\)/);
+      const repeated = render('  x2 = 3;\n  x0 = sub_100020000(/* arguments unknown */);');
+      assert.equal(repeated.hasUnprovenCallArgs, true);
+      assert.doesNotMatch(repeated.text, /\(x0, x2\)/);
+      assert.equal(render('  x2 = 3;\n  x0 = sub_100020000(/* arguments unknown */);\n  x2 = 5;').hasUnprovenCallArgs, false);
+      assert.equal(render('  x2 = 3;\n  x3 = 4;', 'foo:bar:').hasUnprovenCallArgs, false);
+    }
+  } finally {
+    if (previous === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = previous;
+  }
 });

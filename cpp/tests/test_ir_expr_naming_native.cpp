@@ -513,6 +513,10 @@ static void test_declaration_and_selector_names() {
       {"Gallery::frame", "Gallery__frame", false}, {"title2", "title2", false},
       {"objc_msgSend$title", "objc_msgSend_title", true},
       {"_objc_msgSend$setTint:blue_2:", "_objc_msgSend_setTint_blue_2_", true},
+      {"imp___stubs___objc_msgSend$foo:", "imp___stubs___objc_msgSend_foo_", true},
+      {"imp___stubs__objc_msgSend$title", "imp___stubs__objc_msgSend_title", true},
+      {"imp___stubs___objc_msgSend$", "imp___stubs___objc_msgSend_", false},
+      {"imp___stubs___objc_msgSend$foo:bar", "imp___stubs___objc_msgSend_foo_bar", false},
       {"objc_msgSend$", "objc_msgSend_", false},
       {"objc_msgSend$Palette::set<Blue>", "objc_msgSend_Palette__set_Blue_", false},
   };
@@ -1339,6 +1343,23 @@ static void test_objc_snapshot_and_delimiters() {
   snap.gp[2] = arg;
   CHECK(lower("_objc_msgSend").msg_arg_count == 2);
   CHECK(lower("_objc_msgSend$one:").msg_arg_count == 1);
+  // #10201: TIL symbols can reach lowering without the naming pass.
+  info = lower("imp___stubs___objc_msgSend$foo:");
+  CHECK(info.kind == CALL_KIND_OBJC_MSG_SEND_STUB && info.receiver_val == recv);
+  CHECK(info.selector_val == kNoVal && std::strcmp(info.selector, "foo:") == 0);
+  CHECK(info.msg_arg_count == 1 && info.msg_args[0] == arg);
+  CHECK(lower("imp___stubs___objc_msgSend$foo@GLIBC_2.17").kind == CALL_KIND_NORMAL);
+  CHECK(lower("imp___stubs___objc_msgSend$").kind == CALL_KIND_NORMAL);
+  CHECK(lower("imp___stubs___objc_msgSend$foo:bar").kind == CALL_KIND_NORMAL);
+  CHECK(lower("imp___stubs___objc_msgSend$1foo:").kind == CALL_KIND_NORMAL);
+  CHECK(lower("imp___stubs___objc_release_x19").kind == CALL_KIND_NORMAL);
+  constexpr char prefix[] = "imp___stubs___objc_msgSend$";
+  char long_stub[sizeof(prefix) + kObjcSelectorCap]{};
+  std::memcpy(long_stub, prefix, sizeof(prefix) - 1);
+  std::memset(long_stub + sizeof(prefix) - 1, 'a', kObjcSelectorCap);
+  CHECK(lower(long_stub).kind == CALL_KIND_NORMAL);
+  long_stub[sizeof(long_stub) - 2] = '\0';
+  CHECK(lower(long_stub).selector_len == kObjcSelectorCap - 1);
   CHECK(lower("_objc_retain_x0").kind == CALL_KIND_OBJC_ARC_RETAIN);
   info = lower("_objc_release_x19");
   CHECK(info.kind == CALL_KIND_OBJC_ARC_RELEASE && info.receiver_val == helper_arg);

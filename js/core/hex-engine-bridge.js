@@ -2198,7 +2198,13 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'wctomb': [2, 2, 0, 8, -1],
 });
 
-const OBJC_MSGSEND_STUB_RE = /^_?objc_msgSend(?:Super2?)?\$[^@\s\0]+$/;
+// #10201: a keyword selector ends with a colon. The generated ABI table
+// recognizes the prefix alone, so validate its flag before omitting x1.
+const OBJC_MSGSEND_STUB_RE = /^_?objc_msgSend(?:Super2?)?\$(?:[\p{ID_Start}_][\p{ID_Continue}]*|(?:(?:[\p{ID_Start}_][\p{ID_Continue}]*)?:)+)$/u;
+
+export function isObjcMsgSendStubName(name) {
+  return typeof name === 'string' && OBJC_MSGSEND_STUB_RE.test(name.trim().replace(/^imp___stubs__/, ''));
+}
 
 export function lookupCallAbiWasm(rawName) {
   if (typeof rawName !== 'string' || !rawName) return null;
@@ -2206,7 +2212,10 @@ export function lookupCallAbiWasm(rawName) {
     const ex = getHexEngineExportsSafe();
     if (ex && typeof ex.hex_lookup_call_abi === 'function') {
       try {
-        const nameBytes = textEncoder.encode(rawName);
+        // #10201 (part3-c2.test.mjs): a nonbreaking space in "fo\u00a0o:"
+        // must reject the selector in both modes. Normalize JS whitespace
+        // for the ASCII tokenizer before the ABI lookup.
+        const nameBytes = textEncoder.encode(rawName.replace(/\s/g, ' '));
         if (nameBytes.length > 0 && nameBytes.length <= 512) {
           resetEngineScratch(ex);
           const namePtr = allocEngineScratch(ex, nameBytes.length);
@@ -2218,6 +2227,7 @@ export function lookupCallAbiWasm(rawName) {
             if (rc !== 1) return null;
             const dv = new DataView(ex.memory.buffer, outPtr, 8);
             const flags = dv.getUint8(6);
+            if ((flags & 64) && !isObjcMsgSendStubName(rawName)) return null;
             return {
               retKind: dv.getUint8(3),
               fixedIntArgs: dv.getUint8(4),
@@ -2821,7 +2831,7 @@ function resolveFormatStringBeforeLine(lines, lineIdx, fmtRegIndex, binaryCtx, c
   return null;
 }
 
-export function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null) {
+export function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null, selector = false) {
   if (Array.isArray(lines) && lineIdx >= 0 && lineIdx < lines.length && getEngineMode() !== 'js' && isWasmBulkMemorySupported()) {
     const ex = getHexEngineExportsSafe();
     if (ex && typeof ex.hex_infer_caller_arg_regs === 'function') {
@@ -2858,6 +2868,7 @@ export function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null) {
               intCount: packed & 0xff,
               fpCount: (packed >>> 8) & 0xff,
               found: ((packed >>> 16) & 1) !== 0,
+              ...(selector && { contiguous: Boolean(packed & (1 << 17)), receiverWritten: Boolean(packed & (1 << 18)) }),
             };
           }
         }
@@ -2867,13 +2878,22 @@ export function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null) {
       }
     }
   }
-  return inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker);
+  return inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker, selector);
 }
 
-function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null) {
+function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null, selector = false) {
+  let intWrites = 2, fpWrites = 0; // x0 and the stub-supplied x1 are outside the method arguments.
   let maxInt = -1;
   let maxFp = -1;
   const inspectStmt = (trimmed, inline = false) => {
+    // #10201 (part3-c2.test.mjs): consume(); with a trailing comment
+    // still kills x2 before $foo:. Stop at unmatched block endings or
+    // multiple statements on a prior line the fallback cannot classify.
+    if (selector && /["'/]/.test(trimmed)) {
+      trimmed = maskCCodeForUnkScan(trimmed).trim();
+      if (trimmed.includes('*/')) return true;
+    }
+    if (selector && !inline && /;\s*\S/.test(trimmed)) return true;
     if (!trimmed) return false;
     if (
       trimmed === '{'
@@ -2918,19 +2938,22 @@ function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null) {
       return /[A-Za-z_][A-Za-z0-9_]*$/.test(trimmed.slice(0, p));
     })();
     if (isPriorCall) {
-      if (/^x0\s*=(?!=)/.test(trimmed) && maxInt < 0) maxInt = 0;
+      if (/^x0\s*=(?!=)/.test(trimmed)) { intWrites |= 1; if (maxInt < 0) maxInt = 0; }
       if (/^d0\s*=(?!=)/.test(trimmed) && maxFp < 0) maxFp = 0;
+      if (/^d0\s*=(?!=)/.test(trimmed)) fpWrites |= 1;
       return true;
     }
     const xm = trimmed.match(/^x([0-7])\s*=(?!=)/);
     if (xm) {
       const k = Number(xm[1]);
+      intWrites |= 1 << k;
       if (k > maxInt) maxInt = k;
       return false;
     }
     const dm = trimmed.match(/^d([0-7])\s*=(?!=)/);
     if (dm) {
       const k = Number(dm[1]);
+      fpWrites |= 1 << k;
       if (k > maxFp) maxFp = k;
     }
     return false;
@@ -2950,6 +2973,7 @@ function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null) {
     intCount: maxInt >= 0 ? maxInt + 1 : 0,
     fpCount: maxFp >= 0 ? maxFp + 1 : 0,
     found: maxInt >= 0 || maxFp >= 0,
+    ...(selector && { receiverWritten: Boolean(intWrites & 1), contiguous: !((intWrites | 1) & ((intWrites | 1) + 1)) && !(fpWrites & (fpWrites + 1)) }),
   };
 }
 
@@ -6765,6 +6789,8 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       }
 
       const outLines = out.split('\n');
+      let selectorLines;
+      let includedSelectorLocals = false;
       for (const hex of remainingHexes) {
         const callAddr = BigInt(`0x${hex}`);
         const isSelfCall = baseAddr > 0n && callAddr === baseAddr && Boolean(outerName);
@@ -6785,6 +6811,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         // Priority 2: Self call, knownCallSignature whitelist, 0-colon objc_msgSend$<sel>, or callee entry scan
         let argSpec = null;
         let resolvedWrapperSym = null;
+        const abi = lookupCallAbiWasm(rawSym);
         if (isSelfCall && outerSigM) {
           const pStr = outerSigM[3].trim();
           const params = (!pStr || pStr === 'void') ? [] : pStr.split(',').map((s) => s.trim());
@@ -6797,7 +6824,6 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
           argSpec = { intCount, fpCount, proven: true };
         } else {
           if (typeof rawSym === 'string' && rawSym) {
-            const abi = lookupCallAbiWasm(rawSym);
             if (
               abi
               && !abi.isVariadic
@@ -6806,7 +6832,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
               && (abi.fixedIntArgs > 0 || abi.isVoidReturn || abi.isInLibcSpecs || abi.isStdDeclared)
             ) {
               argSpec = { intCount: abi.fixedIntArgs, fpCount: 0, proven: true, retVoid: abi.isVoidReturn };
-            } else if (/^_?objc_msgSend\$([A-Za-z_][A-Za-z0-9_]*)$/.test(rawSym.trim())) {
+            } else if (abi?.isObjcMsgSendStub && !rawSym.includes(':')) {
               const bareNeedle = `sub_${hex}(/* arguments unknown */)`;
               let sawX8Write = false;
               for (let li = 0; li < outLines.length; li += 1) {
@@ -6816,14 +6842,10 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
                   break;
                 }
               }
-              if (!sawX8Write) {
-                argSpec = { intCount: 1, fpCount: 0, proven: true };
-              } else {
-                hasUnprovenCallArgs = true;
-              }
+              if (sawX8Write) hasUnprovenCallArgs = true;
             }
           }
-          if (!argSpec) {
+          if (!argSpec && !abi?.isObjcMsgSendStub) {
             const argRegCache = getCalleeArgRegCache(fileBytes);
             const argCacheKey = callAddr.toString(16);
             let scanned = argRegCache && argRegCache.has(argCacheKey) ? argRegCache.get(argCacheKey) : undefined;
@@ -6861,25 +6883,56 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
           }
         }
 
-        const isObjcMsgSendStub = typeof rawSym === 'string' && OBJC_MSGSEND_STUB_RE.test(rawSym);
         const hasProvenTargetSym = Boolean(cName || resolvedWrapperSym);
 
         // Priority 3: Caller-side defined argument registers before call site
+        const selectorArity = abi?.isObjcMsgSendStub ? rawSym.split(':').length - 1 : null;
         if (!argSpec || argSpec.isTailThunk) {
           const bareNeedle = `sub_${hex}(/* arguments unknown */)`;
           let bestInt = argSpec ? argSpec.intCount : 0;
           let bestFp = argSpec ? argSpec.fpCount : 0;
           let foundCaller = false;
+          let ambiguousSelector = false;
+          let missingReceiver = false;
           for (let li = 0; li < outLines.length; li += 1) {
             if (!outLines[li].includes(bareNeedle)) continue;
-            const inferred = inferCallerDefinedArgRegs(outLines, li, bareNeedle);
+            // #10201 (tests/decompiler/part3-c2.test.mjs): uint64 x2 = a3;
+            // forwards x2 to $foo:. Present these parameter copies as writes
+            // to the caller scanner, keeping synthetic zero initializers out.
+            if (abi?.isObjcMsgSendStub) {
+              selectorLines ??= outLines.map(line => line.replace(
+                /^(\s*)uint64(?:_t)?\s+(?=x[0-7]\s*=\s*a[1-8]\s*;)/, '$1'));
+            }
+            const inferred = inferCallerDefinedArgRegs(abi?.isObjcMsgSendStub ? selectorLines : outLines, li, bareNeedle, selectorArity !== null);
+            if (selectorArity !== null) {
+              // #10201 (part3-c2): a later x3 write does not prove x2.
+              // One replacement is shared by every site for this target.
+              // Keep only the receiver if any site lacks compatible evidence.
+              const gp = Math.max(0, inferred.intCount - 2);
+              // #10201: a selector determines the count, not the interleaving
+              // of integer and FP arguments. Do not manufacture a zero receiver.
+              if (!inferred.receiverWritten) missingReceiver = true;
+              if (selectorArity === 0) { bestInt = 1; foundCaller = true; continue; }
+              if (!inferred.contiguous || (gp && inferred.fpCount) || gp + inferred.fpCount !== selectorArity ||
+                  (foundCaller && inferred.fpCount !== bestFp) ||
+                  outLines[li].indexOf(bareNeedle) !== outLines[li].lastIndexOf(bareNeedle)) {
+                ambiguousSelector = true;
+              }
+            }
             if (inferred.found) {
               foundCaller = true;
               if (inferred.intCount > bestInt) bestInt = inferred.intCount;
               if (inferred.fpCount > bestFp) bestFp = inferred.fpCount;
             }
           }
-          if (foundCaller) {
+          if (missingReceiver) {
+            hasUnprovenCallArgs = true;
+            continue;
+          }
+          if (ambiguousSelector) {
+            argSpec = { intCount: 1, fpCount: 0, proven: false };
+            hasUnprovenCallArgs = true;
+          } else if (foundCaller) {
             // Resolved external symbol (.plt / shared lib / 1-2 hop wrapper to __stubs) with concrete caller-set arg regs
             argSpec = { intCount: bestInt, fpCount: bestFp, proven: hasProvenTargetSym };
             if (!hasProvenTargetSym) hasUnprovenCallArgs = true;
@@ -6890,12 +6943,32 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         }
 
         if (!argSpec) continue;
+        // #10201: even without caller evidence the stub takes a receiver.
+        // Do not certify the unknown method arguments (part3-c2.test.mjs).
+        if (abi?.isObjcMsgSendStub) {
+          argSpec.intCount = Math.max(argSpec.intCount, abi.fixedIntArgs);
+          // A zero-argument selector can still follow local register writes.
+          if (!includedSelectorLocals) {
+            // #10201 (part3-c2.test.mjs): injecting uint64 x7 for x7()
+            // shadows the function, even when its prototype is in scope.
+            const code = maskCCodeForUnkScan(out);
+            const callees = new Set();
+            for (const [, name] of code.matchAll(/\b([xd][0-7])\s*\(/g)) callees.add(name);
+            for (const [reg] of code.matchAll(/\b[xd][0-7]\b/g)) {
+              if (!callees.has(reg)) extraRegs.add(reg);
+            }
+            includedSelectorLocals = true;
+          }
+        }
 
         const targetName = cName || `sub_${hex}`;
         const callArgs = [];
         const paramTypes = [];
         for (let k = 0; k < argSpec.intCount; k += 1) {
-          if (isObjcMsgSendStub && k === 1) continue;
+          // #10201 (tests/decompiler/part3-c2.test.mjs): after x2 = x1,
+          // imp___stubs___objc_msgSend$foo: takes (x0, x2). The stub
+          // supplies x1, but the earlier read still needs uint64 x1 = a2.
+          if (abi?.isObjcMsgSendStub && k === 1) continue;
           callArgs.push(`x${k}`);
           paramTypes.push('uint64');
           extraRegs.add(`x${k}`);
@@ -8585,7 +8658,13 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
           }
           const trimmed = typeof rawSym === 'string' ? rawSym.trim() : '';
           if (!trimmed && !body) continue;
-          const baseSym = trimmed.replace(/@[A-Za-z0-9_.-]+$/, '');
+          let baseSym = trimmed.replace(/@[A-Za-z0-9_.-]+$/, '');
+          // #10201 (decompile-engine-field.test.mjs): stripping @GLIBC_2.17
+          // from imp___stubs___objc_msgSend$foo@GLIBC_2.17 would turn an
+          // ordinary call into a selector stub and discard its x1 argument.
+          if (baseSym !== trimmed && isObjcMsgSendStubName(baseSym)) {
+            baseSym = baseSym.replace(/[$:]/g, '_');
+          }
           if (trimmed && !/^[A-Za-z_$~][A-Za-z0-9_$:<>~]*$/.test(baseSym)) continue;
           processedTargets.add(target);
           if (!userCtxState.dirty && typeof ex.hex_engine_user_ctx_reset === 'function') {

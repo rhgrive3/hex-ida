@@ -6,6 +6,7 @@
 
 #include "decompiler/ir/arm64_decode.hpp"
 #include "decompiler/ir/ir_decompile.hpp"
+#include "decompiler/ir/ir_objc_swift.hpp"
 #include "decompiler/ir/ir_ssa.hpp"
 #include "decompiler/known_call_sigs_table.hpp"
 #include "decompiler/user_context_apply.hpp"
@@ -379,6 +380,18 @@ static bool resolve_user_ctx_call_proto(
     // its display hint distinguishable from an independent declaration.
     out->name_only = !pe;
     return true;
+  }
+
+  // #10201 (test_arm64_objc_emit_native): for imp___stubs___objc_msgSend$foo:
+  // with X2=3, the scan stops at X0 for a forwarded receiver or X1 for
+  // a local one. Neither prefix binds the method ABI. Keep X2 in SSA for
+  // [a1 foo:3] or [1 foo:3] and preserve explicit and callee evidence.
+  if (pe && pe->proto_flags == kCallProtoInferred && !pe->leaf_evidence &&
+      (pe->arg_count == 0u ||
+       (pe->arg_count == 1u && pe->arg_kinds[0] == hex_known_sigs::PK_UINT64)) &&
+      pe->ret_kind == hex_known_sigs::RET_UINT64 && sym &&
+      !hex::decompiler::ir::objc_msgsend_stub_selector(sym).empty()) {
+    return false;
   }
 
   // Fallback to caller-inferred prototype (proto_flags bit 1 set).

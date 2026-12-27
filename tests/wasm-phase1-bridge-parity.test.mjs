@@ -239,6 +239,36 @@ test('hex_infer_caller_arg_regs: #10201 quoted delimiters do not hide a prior ca
   }
 });
 
+test('hex_infer_caller_arg_regs: #10201 bit 17 requires contiguous x2+ and d0+ writes', () => {
+  const ex = getHexEngineExports();
+  for (const [prefix, ints, fps, contiguous, receiver = false] of [
+    ['', 0, 0, true],
+    ['x1=1;', 2, 0, true],
+    ['x2=2; x3=3; d0=0; d1=1;', 4, 2, true],
+    ['x0=0; x1=1; x3=3;', 4, 0, false, true],
+    ['x0=0; bar(); x2=2;', 3, 0, true],
+    ['x0=bar(); x2=2;', 3, 0, true, true],
+    ['x2=2; x2=3; x4=4;', 5, 0, false],
+    ['x2=2; d1=1;', 3, 2, false],
+    ['d0=0; d2=2;', 0, 3, false],
+    ['x2=2; bar(")"); x3=3;', 4, 0, false],
+    ['x2=2;\nloc_next:\nx3=3;', 4, 0, false],
+    ['d0=0; if (cond) { d1=1;', 0, 2, false],
+    ['d0=bar(";"); d1=1;', 0, 2, true],
+    ['x2==2; /* x2=2; */ x3=3;', 4, 0, false],
+    ['x2=2;\n' + '\n'.repeat(16) + 'x3=3;', 4, 0, false],
+  ]) {
+    const bytes = new TextEncoder().encode(prefix + 'foo();');
+    ex.hex_engine_scratch_reset();
+    const ptr = ex.hex_engine_scratch_alloc(bytes.length);
+    assert.ok(ptr);
+    new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+    const packed = ex.hex_infer_caller_arg_regs(ptr, bytes.length, bytes.length - 6) >>> 0;
+    const expected = ints | (fps << 8) | (ints || fps ? 1 << 16 : 0) | (contiguous ? 1 << 17 : 0) | (receiver ? 1 << 18 : 0);
+    assert.equal(packed, expected, prefix + 'foo();');
+  }
+});
+
 test('hex_parse_format_specifiers: 1:1 JS vs WASM parity for printf/scanf/flags/width/scansets/caps/malformed + ObjC %@ & positional', () => {
   const parityCases = [
     ['hello world', 'printf', 0],

@@ -12,6 +12,8 @@ import { analyzeGraph } from '../controlflow.js';
 import { inferSemanticTypes, semanticSignature, typeNameOf } from './type-recovery.js';
 import { cppMemberTypeLabel, currentCppMember, currentCppReceiver, currentCppVirtualSlot, isCppReceiverAlias } from './cxx-evidence.js';
 import { buildAppleRuntimeIndex, resolveAppleCall, shouldFoldRuntimeCall, runtimeOriginForSymbol } from '../apple/runtime.js';
+import { isObjcMsgSendStubName } from '../core/hex-engine-bridge.js';
+import { selectorFromSymbol } from '../apple/selector-stubs.js';
 import { callArgumentIndices, knownCallPrototype, knownCallSignature } from './call-prototypes.js';
 import { sourceOf, mergeSource } from './ast/nodes.js';
 import { isNZCVCondition, renderNZCVCondition } from './flag-semantics.js';
@@ -2794,8 +2796,13 @@ function callRecord(inst, ctx) {
   let rec;
   if (savedLedger) ctx.renderedGlobalLedger = extraCallLedger;
   try {
-    origin = runtimeOriginForSymbol(name);
-    objc = origin === 'objc' || /objc_msgSend/.test(name);
+    // #10201 (decompile-engine-field.test.mjs): treating an imported
+    // objc_msgSend$foo: as C after omitting X0/X1 prints only (3), losing
+    // the receiver in [1 foo:3]. Use the same stub check as ABI publication.
+    const stub = isObjcMsgSendStubName(name);
+    origin = stub ? 'objc' : runtimeOriginForSymbol(name);
+    objc = origin === 'objc';
+    if (stub && !selector) selector = selectorFromSymbol(name);
     if (objc) {
       const selValue = values[1];
       const selAddr = selValue?.const ?? (selValue?.def?.op === OP.ADDR ? selValue.const : null);
@@ -2812,7 +2819,7 @@ function callRecord(inst, ctx) {
       } else {
         const indexes = Array.from({ length: selectorArity }, (_, i) => i + 2).filter((i) => i < 8);
         logicalArgs = indexes.map((i) => argText[i]).filter((x) => x != null);
-        sourceArgIndices = [0, 1, ...indexes].filter((i) => values[i]);
+        sourceArgIndices = [0, 1, ...indexes].filter((i) => values[i] && !(stub && i === 1));
       }
     } else {
       let override = null;
@@ -2994,7 +3001,8 @@ function callRecord(inst, ctx) {
     const objcCallee = /objc_msgSendSuper2/.test(name || '') ? 'objc_msgSendSuper2' : 'objc_msgSend';
     const info = {
       name, target, runtime: origin, args: logicalArgs, arityKnown, variadicPrefixOnly, sourceArgIndices, resolvedArgs,
-      receiver: argText[0] || 'receiver', receiverType, selector,
+      receiver: argText[0] || (ctx.forwardedReceiver === inst ? ctx.opts.notes?.varName?.(ctx.opts.addr, 'a0') || 'a1' : 'receiver'),
+      receiverType, selector,
       callee: objcCallee,
       ...(objcCMode ? { style: 'c' } : {}),
       stubAddress: target, callingConvention: ctx.opts.swiftCallingConventionFor?.(target, name) || null,
@@ -5554,7 +5562,19 @@ export function decompileSemantic(model, rawOpts = {}) {
   });
   if (!ir || !ir.instructions?.length) return null;
   const runtime = runtimeFromOpts(opts);
-  const types = inferSemanticTypes(ir, model, { runtime, abiAdapter: opts.abiAdapter ?? null });
+  let types = inferSemanticTypes(ir, model, { runtime, abiAdapter: opts.abiAdapter ?? null });
+  // #10201: a leaf tail branch has no explicit call inputs. An untouched
+  // x0 is the incoming receiver, never an uninitialized local (field test).
+  const tail = ir.instructions.at(-1);
+  const forwardedReceiver = tail?.extra?.isTailCall && isObjcMsgSendStubName(tail.extra.name)
+    && isAArch64Context(ir, opts) && tail.block === (ir.entry || 0)
+    && (!types.args.length || types.args[0].reg === 'x0')
+    && !opts.prototype && !opts.argTypes && !opts.paramTypes && !ir.signature?.params
+    && !ir.instructions.some(i => i.op === OP.CALL || i.op === OP.UNKNOWN || /^(?:x|w)0$/.test(i.dst?.reg))
+    && !reachingRegisterValue(ir, tail, 'x0', true);
+  if (forwardedReceiver && !types.args.length) {
+    types = { ...types, args: [{ reg: 'x0', index: 0, type: 'uint64' }] };
+  }
   const graph = analyzeGraph(ir.blocks.map((b) => b.succ), ir.entry || 0);
   ir.loops = graph.loops;
   // Post-dominance is already computed by analyzeGraph. Attaching it here is
@@ -5577,6 +5597,7 @@ export function decompileSemantic(model, rawOpts = {}) {
   const funcAddr = opts.addr ?? firstAddr;
   const { sigReturnType, abiReturnType } = resolveEffectiveReturnType(opts, types, funcAddr);
   const ctx = {
+    forwardedReceiver: forwardedReceiver ? tail : null,
     ir, model, opts, runtime, types, graph, rmw,
     funcAddr,
     callerReturnType: abiReturnType,

@@ -752,6 +752,11 @@ uint32_t hex_infer_caller_arg_regs(
 
   int32_t max_int = -1;
   int32_t max_fp = -1;
+  uint32_t written_int = 0u, written_fp = 0u;
+  auto reset_defs = [&]() {
+    max_int = max_fp = -1;
+    written_int = written_fp = 0u;
+  };
   uint32_t line_start = call_byte_offset;
   while (line_start > 0u && c_text_utf8[line_start - 1u] != '\n') --line_start;
   uint32_t first = line_start;
@@ -784,8 +789,10 @@ uint32_t hex_infer_caller_arg_regs(
     int32_t arg = -1, fp = -1;
     if (process_caller_stmt(c_text_utf8 + start, end - start, arg, fp, implicit_semi)) {
       // Drop earlier statements but retain a prior call's x0/d0 result.
-      max_int = max_fp = -1;
+      reset_defs();
     }
+    if (arg >= 0) written_int |= 1u << arg;
+    if (fp >= 0) written_fp |= 1u << fp;
     if (arg > max_int) max_int = arg;
     if (fp > max_fp) max_fp = fp;
     start = call_byte_offset;
@@ -829,7 +836,7 @@ uint32_t hex_infer_caller_arg_regs(
     } else if (k < first) {
       if (ch == '"' || ch == '\'') quote = ch;
     } else if (k >= line_start && ch == '{') {
-      max_int = max_fp = -1;
+      reset_defs();
       start = call_byte_offset;
       depth = 0u;
     } else if (ch == ';' && !depth) {
@@ -851,7 +858,16 @@ uint32_t hex_infer_caller_arg_regs(
   const uint32_t int_count = (max_int >= 0) ? static_cast<uint32_t>(max_int + 1) : 0u;
   const uint32_t fp_count = (max_fp >= 0) ? static_cast<uint32_t>(max_fp + 1) : 0u;
   const uint32_t found = (max_int >= 0 || max_fp >= 0) ? HEX_CALLER_ARG_FOUND_BIT : 0u;
-  return (int_count & 0xFFu) | ((fp_count & 0xFFu) << 8) | found;
+  // #10201: x3=3; alone cannot supply x2. Selector arguments start at
+  // x2 and d0, so require every write in those ranges since the barrier.
+  // Regression: tests/wasm-phase1-bridge-parity.test.mjs.
+  const uint32_t required_int = ((1u << int_count) - 1u) & ~3u;
+  const uint32_t required_fp = (1u << fp_count) - 1u;
+  const bool contiguous = (written_int & required_int) == required_int &&
+                          (written_fp & required_fp) == required_fp;
+  return (int_count & 0xFFu) | ((fp_count & 0xFFu) << 8) | found |
+         (contiguous ? HEX_CALLER_ARG_CONTIGUOUS_BIT : 0u) |
+         ((written_int & 1u) ? HEX_CALLER_ARG_RECEIVER_BIT : 0u);
 }
 
 // ============================================================================

@@ -31,7 +31,13 @@ uint32_t hex_scan_arm64_entry_arg_regs(const uint8_t* code, uint32_t byte_len);
 //   bits  0..7 : int_count (0..8)
 //   bits  8..15: fp_count  (0..8)
 //   bit  16    : found (1 if any x0..x7 or d0..d7 def found before barrier)
+//   bit  17    : contiguous selector arguments. Since the last barrier,
+//                all x2..x(int_count-1) and d0..d(fp_count-1) are written.
+//                Empty ranges pass. x0 and x1 do not affect this bit.
+//   bit  18    : explicit x0 write since last barrier (receiver evidence)
+static const uint32_t HEX_CALLER_ARG_RECEIVER_BIT = 1u << 18;
 static const uint32_t HEX_CALLER_ARG_FOUND_BIT = 1u << 16;
+static const uint32_t HEX_CALLER_ARG_CONTIGUOUS_BIT = 1u << 17;
 
 HEX_WASM_EXPORT("hex_infer_caller_arg_regs")
 uint32_t hex_infer_caller_arg_regs(

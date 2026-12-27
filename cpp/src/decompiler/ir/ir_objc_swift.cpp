@@ -280,6 +280,28 @@ bool is_swift_mangled_name(const char* name, uint32_t len) {
   return false;
 }
 
+// #10201 (tests/decompiler/decompile-engine-field.test.mjs): preserve the
+// punctuation in imp___stubs___objc_msgSend$foo: through naming so lowering
+// prints [1 foo:3] for X0..X2 = 1,2,3. Only strip the import prefix for this
+// exact stub form. Ordinary imports and versioned names still need sanitizing.
+hex::StringView objc_msgsend_stub_selector(hex::StringView name) {
+  constexpr hex::StringView import_prefix("imp___stubs__");
+  constexpr hex::StringView send_prefix("objc_msgSend$");
+  if (name.starts_with(import_prefix)) name = name.substr(import_prefix.size());
+  if (!name.empty() && name[0] == '_') name = name.substr(1u);
+  if (!name.starts_with(send_prefix)) return {};
+  const auto selector = name.substr(send_prefix.size());
+  if (selector.empty() || selector.size() >= kObjcSelectorCap) return {};
+  for (size_t i = 0; i < selector.size(); ++i) {
+    const char ch = selector[i];
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_') continue;
+    if (ch >= '0' && ch <= '9' && i != 0 && selector[i - 1] != ':') continue;
+    if (ch == ':' && selector[selector.size() - 1] == ':') continue;
+    return {};
+  }
+  return selector;
+}
+
 ObjcSwiftCallKind classify_objc_swift_symbol(
     const char* name,
     uint32_t name_len,
@@ -294,20 +316,19 @@ ObjcSwiftCallKind classify_objc_swift_symbol(
   if (out_stub_sel_len) *out_stub_sel_len = 0u;
   if (!name || name_len == 0u) return CALL_KIND_NORMAL;
 
-  const char* s = name;
-  uint32_t n = name_len;
-  strip_leading_underscore(s, n);
-
-  // Modern Apple arm64 direct-selector stub: objc_msgSend$<selector>
-  if (starts_with_c(s, n, "objc_msgSend$") && n > 13u) {
-    const char* sel_ptr = s + 13u;
-    const uint32_t sel_len = n - 13u;
+  const auto selector = objc_msgsend_stub_selector({name, name_len});
+  if (!selector.empty()) {
     if (out_stub_sel && out_stub_sel_cap > 0u) {
-      const uint32_t copied = copy_str(out_stub_sel, out_stub_sel_cap, sel_ptr, sel_len);
+      const uint32_t copied = copy_str(out_stub_sel, out_stub_sel_cap, selector.data(),
+                                       static_cast<uint32_t>(selector.size()));
       if (out_stub_sel_len) *out_stub_sel_len = static_cast<uint16_t>(copied);
     }
     return CALL_KIND_OBJC_MSG_SEND_STUB;
   }
+
+  const char* s = name;
+  uint32_t n = name_len;
+  strip_leading_underscore(s, n);
 
   // objc_msgSendSuper / objc_msgSendSuper2 family
   if (str_eq_c(s, n, "objc_msgSendSuper2")) {
