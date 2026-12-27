@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { dropStackProtector, promoteStackSlots } from '../../js/decompiler/ida-frame.js';
-import { idaStyleText } from '../../js/decompiler/ida-style.js';
+import { idaStyleLines, idaStyleText } from '../../js/decompiler/ida-style.js';
 
 const PRELUDE = `#include <stddef.h>
 typedef __UINT64_TYPE__ uint64;
@@ -1160,7 +1160,13 @@ test('REG-IDA-GROUPED-SP promotes isolated, in-bounds grouped SP dereferences in
     sp = sp + 32;
     return x8;
 }`;
-    const out = idaStyleText(PRELUDE + src, { _engine: 'js' }).code;
+    // The executable path keeps the typed assignment. Display propagation
+    // is safe here only for a full-width slot.
+    const out = idaStyleText(PRELUDE + src, { _engine: 'js', reexecutable: true }).code;
+    assert.match(out, /uint32_t \w+ = a1;/, out);
+    const display = idaStyleText(PRELUDE + src.replaceAll('uint32_t', 'uint64'), { _engine: 'js' }).code;
+    assert.doesNotMatch(display, /__hex_stack_frame|stack_ptr/, display);
+    assert.match(display, /return a1;/, display);
     assert.doesNotMatch(out, /__hex_stack_frame|stack_ptr/, out);
     assert.match(out, /return .*a1|= .*a1[\s\S]*return/, out);
   }
@@ -1178,7 +1184,8 @@ test('REG-IDA-GROUPED-SP preserves widths and offsets alongside a standard slot'
     '    sp += 32;',
     '    return x8 + x9;',
   ]);
-  const promoted = promoteStackSlots(body, 1, { _engine: 'js' });
+  assert.equal(promoteStackSlots(body, 1, { _engine: 'js' }), null);
+  const promoted = promoteStackSlots(body, 1, { _engine: 'js', reexecutable: true });
   assert.deepEqual(promoted.filter(r => r.kind === 'decl').map(r => [r.frameSlot, r.code]), [
     [0, 'uint32_t local_frame_0 = 0;'], [16, 'uint64 local_frame_10 = 0;'],
   ]);
@@ -1217,3 +1224,29 @@ test('REG-IDA-DEAD-FRAME drops only a genuinely unused synthetic buffer', () => 
     }
   }
 });
+
+for (const [type, displayType] of [
+  ['uint8_t', '_BYTE'], ['int8_t', '__int8'], ['uint16_t', '_WORD'],
+  ['int16_t', '__int16'], ['uint32_t', '_DWORD'], ['int32_t', 'int'],
+]) {
+  test(`#10216 idaStyleLines retains the ${type} store and reload conversion`, () => {
+    for (const value of ['a1', '256', '-1', '0x100000000']) {
+      const src = `uint64 f(uint64 a1)
+{
+    uint8_t __hex_stack_frame[4096] = {0};
+    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));
+    uint64 x8;
+    sp -= 32;
+    *(${type} *)(sp) = ${value};
+    x8 = *(${type} *)(sp);
+    sp += 32;
+    return x8;
+}`;
+      const { lines } = idaStyleLines(src.split('\n'), { _engine: 'js' });
+      const code = lines.join('\n');
+      const slot = `*(${displayType} *)stack_ptr`;
+      assert.ok(code.includes(`${slot} = ${value};`), code);
+      assert.ok(code.includes(`return ${slot};`), code);
+    }
+  });
+}

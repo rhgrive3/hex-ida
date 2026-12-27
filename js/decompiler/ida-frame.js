@@ -2898,9 +2898,18 @@ function run(body, bodyIndent, opts = null) {
 
   // REG-IDA-GROUPED-SP: overlapping uint32 at +0 and uint16 at +2
   // must keep the original storage. Reuse the slot overlap check above.
-  if (groupedSp && (escapes.length || all.some(s => !s.ok || s.types.size !== 1))) {
-    rollback();
-    return null;
+  // #10216 (ida-frame.test.mjs): display copy propagation can replace
+  // a uint8_t store/reload with return a1 (256 instead of 0). Only the
+  // re-executable pipeline retains the typed local for narrow stores.
+  if (groupedSp) {
+    const unsafe = all.some(s => {
+      if (!s.ok || s.types.size !== 1) return true;
+      return opts?.reexecutable !== true && !s.types.has('uint64') && !s.types.has('uint64_t');
+    });
+    if (escapes.length || unsafe) {
+      rollback();
+      return null;
+    }
   }
 
   const unboundedEscapes = hasNegPtrDeref ? escapes : escapes.filter((e) => !e.bounded);

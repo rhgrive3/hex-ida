@@ -19,6 +19,24 @@ function normalized(text) {
     .replace(/(?<![\w.])(0[xX][0-9A-Fa-f]+|\d+)(?:[uU]?[lL]{0,2})(?![\w.])/g, (_, n) => BigInt(n).toString());
 }
 
+// #10216 (ida-call-conservation.test.mjs): the legacy printer spells W8
+// as (int32)x8. At 0x100000000 it tests zero while X8 does not. Keep the
+// cast as part of the operand unless it preserves the register's width.
+function cmpOperand(text) {
+  const casts = text.match(CAST_RE);
+  const value = normalized(text);
+  if (!casts) return value;
+  if (casts.length !== 1 || !/^(?:[A-Za-z_]\w*|\d+)$/.test(value)) return null;
+  const cast = casts[0];
+  const bits = /^\((?:(?:unsigned|signed)\s+)?(?:u?int|__int)(8|16|32|64)(?:_t)?\)$/.exec(cast)?.[1];
+  if (!bits) return null;
+  if (bits === '64' && /^x\d+$/.test(value)) return value;
+  if (bits === '32' && /^w\d+$/.test(value)) return value;
+  // The printer also casts small positive immediates on both operands.
+  if (/^\d+$/.test(value) && BigInt(value) < (1n << (BigInt(bits) - 1n))) return value;
+  return cast + value;
+}
+
 /** Where the statement tests its condition: `if (C) ...`, `while (C) ...`, `v = C ? a : b;`. */
 function testedCondition(text) {
   const head = /^(?:if|(?:\}\s*)?while)\s*(?=\()/.exec(text);
@@ -54,25 +72,29 @@ function restates(m, cond, adjacent, copies) {
   // Parentheses in a call are significant. In particular, a test of
   // x8() does not test the register x8, even if whitespace is removed.
   if (/\b\w+\s*\(/.test(test) || /\b\w+\s*\(/.test(m[2] ?? m[4]) || /\b\w+\s*\(/.test(m[3] ?? m[5])) return false;
-  // #10216 (ida-call-conservation.test.mjs): after x10 = x8, a CBZ
-  // on (int32)x10 sees zero for x8 = 0x100000000, but CMP x8, 0 does
-  // not. Check casts before normalization erases the register width.
-  if (m[1] === 'cmp' && /^[wx]\d+$/.test(m[2])) {
-    const width = m[2][0] === 'x' ? '64' : '32';
-    for (const [cast] of test.matchAll(CAST_RE)) {
-      if (/^\((?:u?int|__int)(32|64)(?:_t)?\s*\)$/.exec(cast)?.[1] !== width) return false;
-    }
+  const integer = m[1] === 'cmp';
+  const operand = integer ? cmpOperand : normalized;
+  const a = operand(m[2] ?? m[4]);
+  const b = m[1] ? operand(m[3]) : `~${normalized(m[5])}`;
+  if (a === null || b === null) return false;
+  let c;
+  if (integer && test.match(CAST_RE)) {
+    const comparison = /^([^<>=!]+)(==|!=|<=|>=|<|>)([^<>=!]+)$/.exec(test);
+    if (!comparison) return false;
+    const lhs = cmpOperand(comparison[1]), rhs = cmpOperand(comparison[3]);
+    if (lhs === null || rhs === null) return false;
+    c = lhs + comparison[2] + rhs;
+  } else {
+    c = normalized(test);
   }
-  let c = normalized(test);
   if (copies) c = c.replace(/\b[wx]\d+\b/g, reg => copies.get(reg) ?? reg);
-  const [a, b] = m[1] ? [normalized(m[2]), normalized(m[3])] : [normalized(m[4]), `~${normalized(m[5])}`];
   const rel = ['==', '!=', '<=', '>=', '<', '>'];
   if (m[1] === 'cmp' || m[1] === 'fcmp' || m[1] === 'fcmpe') {
     // #10170: CMP x8,0 followed by CBZ x9 (or renamed v1) uses
     // independent inputs. Keep CMP visible. ida-call-conservation.test.mjs
     // also covers the pre-existing v1 == 1 nonzero rename case.
     if (rel.some(op => c === a + op + b)) return true;
-    if (/^[A-Za-z_]\w*$/.test(a) && /^(?:[A-Za-z_]\w*|\d+)$/.test(b)) {
+    if (/^[A-Za-z_]\w*$/.test(normalized(m[2])) && /^(?:[A-Za-z_]\w*|\d+)$/.test(normalized(m[3]))) {
       if (rel.some(op => c === b + op + a)) return true;
       if (m[1] === 'cmp' && b === '0' && /^!?\s*[A-Za-z_]\w*$/.test(test)
           && m[2] === a && (c === a || c === '!' + a)) return true;

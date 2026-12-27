@@ -259,3 +259,31 @@ test('#10216: a W-register zero test cannot replace a full X-register compare', 
   assert.equal(out.length, 2);
   assert.deepEqual(out[1].source.addresses, [0x108n, 0x100n]);
 });
+
+for (const [name, setup, condition] of [
+  ['copied uint32', ['x10 = x8;'], '(uint32_t)x10 == 0'],
+  ['copied legacy int32', ['x10 = x8;'], '(int32)x10 == 0'],
+  ['reversed byte', [], '0 == (uint8_t)x8'],
+  ['reversed copied halfword', ['x10 = x8;'], '0 == (unsigned __int16)x10'],
+  ['nested conversion', ['x10 = x8;'], '(uint64_t)(uint32_t)x10 == 0'],
+  ['direct legacy int32', [], '(int32)x8 == 0'],
+]) {
+  test(`#10216 CMP x8 survives a narrower test (${name})`, () => {
+    const lines = [CMP('cmp x8, 0'), ...setup, `if (${condition}) goto loc_10;`];
+    assert.deepEqual(hideRepeatedCompareComments(lines), lines);
+  });
+}
+
+test('#10216 matching widths still hide copied and reversed comparisons', () => {
+  for (const [compare, ...body] of [
+    ['cmp x8, 0', 'x10 = x8;', 'if ((uint64_t)x10 == 0) goto loc_10;'],
+    ['cmp x8, 0', 'if (0 == (unsigned __int64)x8) goto loc_10;'],
+    ['cmp w8, 0', 'w10 = w8;', 'if ((int32)w10 == 0) goto loc_10;'],
+    ['cmp (int32)x8, 0', 'if (0 == (int32)x8) goto loc_10;'],
+  ]) assert.deepEqual(hideRepeatedCompareComments([CMP(compare), ...body]), body);
+  for (const lines of [
+    [CMP('cmp (int32)x8, 0'), 'if (0 == x8) goto loc_10;'],
+    [CMP('cmp w8, 0'), 'w10 = w8;', 'if ((uint64)w10 == 0) goto loc_10;'],
+    [CMP('cmp x8, x9'), 'x10 = x9;', 'if (x8 == (int32)x10) goto loc_10;'],
+  ]) assert.deepEqual(hideRepeatedCompareComments(lines), lines);
+});
