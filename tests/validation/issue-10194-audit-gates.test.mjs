@@ -19,11 +19,11 @@ function run(file, args, input = '') {
   return spawnSync(process.execPath, [file,...args], {cwd:root, input, encoding:'utf8'});
 }
 
-test('TEST-003 empty Phase 12 selection fails', async t => {
+test('#10194 TEST-003 empty Phase 12 selection fails', async t => {
   await assert.rejects(runPhase12Tests([], { root:temp(t) }), /no tests/);
 });
 
-test('TEST-007 discover JavaScript tests across module formats', t => {
+test('#10194 TEST-007 discover JavaScript tests across module formats', t => {
   const dir = temp(t);
   fs.mkdirSync(path.join(dir,'tests'));
   const files = ['tests/a.test.js','tests/b.test.cjs','tests/c.test.mjs'];
@@ -31,7 +31,7 @@ test('TEST-007 discover JavaScript tests across module formats', t => {
   assert.deepEqual(discoverTestFiles(dir), files);
 });
 
-test('TEST-R9-001/002 missing evidence and suppressions cannot replace the baseline', t => {
+test('#10194 TEST-R9-001/002 missing evidence and suppressions cannot replace the baseline', t => {
   const dir = temp(t);
   fs.mkdirSync(path.join(dir,'js'));
   const file = 'js/a.js';
@@ -51,13 +51,13 @@ test('TEST-R9-001/002 missing evidence and suppressions cannot replace the basel
   assert.equal(evaluateTypecheckRatchet({repoRoot:dir,targetFiles:[file],baseline:JSON.parse(original),errorCounts:new Map(),globalErrors}).ok,false);
 });
 
-test('TEST-R9-004 registry CLI rejects incomplete and invalid selections', () => {
+test('#10194 TEST-R9-004 registry CLI rejects incomplete and invalid selections', () => {
   for (const args of [['--lane','missing'],['--lane'],['--jobs','2oops'],['--timeout-ms','-1']]) {
     assert.equal(run('tools/validation/run-registry.mjs',['--list',...args]).status,2);
   }
 });
 
-test('TEST-R7-002 timing CLI runs under paths with spaces', t => {
+test('#10194 TEST-R7-002 timing CLI runs under paths with spaces', t => {
   const script = path.join(temp(t),'build timings.mjs');
   fs.copyFileSync(path.join(root,'tools/validation/build-registry-timings.mjs'),script);
   assert.equal(run(script,[]).status,2);
@@ -66,14 +66,14 @@ test('TEST-R7-002 timing CLI runs under paths with spaces', t => {
 import { verificationPassed } from '../phase4/verification/oracles.mjs';
 import { createBatchParser } from '../../tools/validation/run-registry.mjs';
 
-test('TEST-R2-001 assertion-only failures fail verification', () => {
+test('#10194 TEST-R2-001 assertion-only failures fail verification', () => {
   const pass = {verificationCases:[{status:'pass'}],rawFailures:{count:0}};
   assert.equal(verificationPassed(pass),true);
   assert.equal(verificationPassed({...pass, verificationCases:[{status:'fail'}]}),false);
   assert.equal(verificationPassed({...pass, rawFailures:{count:1}}),false);
 });
 
-test('TEST-005 batch budget advances for either event order, even in mixed chunks', () => {
+test('#10194 TEST-005 batch budget advances for either event order, even in mixed chunks', () => {
   const parser = createBatchParser();
   const event = (k,file) => '\x01HEXBATCH '+JSON.stringify({k,file})+'\n';
   assert.equal(parser.feed(event('file','a')),false);

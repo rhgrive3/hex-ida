@@ -1042,7 +1042,7 @@ if (import.meta.main) {
     if(fs.existsSync(inventoryPath))throw Error('inventory output already exists');
   }
   // #10194 CLI-R10-001: lock before clearing shared outputs. An overlapping
-  // build cannot remove the owner's scratch files (tests/ci/build-audit.test.mjs).
+  // build cannot remove the owner's scratch files (tests/ci/issue-10194-build-audit.test.mjs).
   try {
     fs.mkdirSync(tmpDir);
   } catch (error) {

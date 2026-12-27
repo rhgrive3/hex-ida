@@ -716,7 +716,7 @@ export async function buildTilHub({
 } = {}) {
   fs.mkdirSync(outDir, { recursive: true });
   // #10194 B-R7-006/007: a late compilation failure must not leave a new
-  // core pack beside an old manifest (tests/ci/build-audit.test.mjs).
+  // core pack beside an old manifest (tests/ci/issue-10194-build-audit.test.mjs).
   const stage = fs.mkdtempSync(path.join(outDir, '.tmp-til-'));
   try {
     const manifest = await compileHub(stage, quiet, includeSystemHeaders, searchDirs);

@@ -8,7 +8,7 @@ export function compilerCommand(compiler,args,env=process.env,platform=process.p
   // Do not enable direct mode or any sloppiness. Cache the compiler contents,
   // and do not use unreviewed per-user config or remote cache endpoints.
   // #10194 B-R5-002: C:\cache is absolute only on Windows. Reject drive
-  // relative paths and mixed-separator traversal (tests/ci/build-audit.test.mjs).
+  // relative paths and mixed-separator traversal (tests/ci/issue-10194-build-audit.test.mjs).
   const dir=env.CCACHE_DIR;
   const absolute=typeof dir==='string' && (platform==='win32'
     ? path.win32.isAbsolute(dir) && path.win32.parse(dir).root.length>1

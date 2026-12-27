@@ -53,7 +53,7 @@ export function rewriteIndexHtml(html, replacements = [
     let matches = 0;
     // #10194 B-R7-002: src may precede type. Read quoted attributes
     // independently so data-src and text inside values cannot qualify.
-    // Regression: tests/ci/build-audit.test.mjs.
+    // Regression: tests/ci/issue-10194-build-audit.test.mjs.
     rewritten = rewritten.replace(/<!--[\s\S]*?-->|<script\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, (tag) => {
       if (tag.startsWith('<!--')) return tag;
       const attrs = [...tag.matchAll(/\s+([^\s=/>]+)\s*=\s*(["'])(.*?)\2/gs)];
@@ -90,7 +90,7 @@ function collectFilesRecursive(dir, baseDir = dir) {
 
 // #10194 B-R7-003: userscript:build and hubs:build also own the default
 // dist/. Require their manifests and reject unrelated entries. A custom
-// output directory never gets this exception (tests/ci/build-audit.test.mjs).
+// output directory never gets this exception (tests/ci/issue-10194-build-audit.test.mjs).
 function isSharedDist(root, dir) {
   if (dir !== path.join(root, 'dist')) return false;
   const entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -128,7 +128,7 @@ function assertSafeOutDir(rootDir, outDir) {
   }
   const existing = fs.lstatSync(resolvedOut, { throwIfNoEntry: false });
   // #10194 B-R7-003: never clean an arbitrary directory such as scripts/
-  // or a symlink to it (tests/ci/build-audit.test.mjs).
+  // or a symlink to it (tests/ci/issue-10194-build-audit.test.mjs).
   if (existing && (!existing.isDirectory() || (fs.readdirSync(resolvedOut).length &&
       !fs.lstatSync(path.join(resolvedOut, MANIFEST_FILENAME), { throwIfNoEntry: false })?.isFile() &&
       !isSharedDist(resolvedRoot, resolvedOut)))) {

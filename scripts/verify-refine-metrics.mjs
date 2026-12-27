@@ -149,7 +149,7 @@ export function toPercent(v, { isRatio = false } = {}) {
   }
   const n = toNumber(v);
   // #10194 B-R9-003: a malformed derived ratio 42 cannot become 4200%
-  // and pass the minimum (tests/ci/build-audit.test.mjs).
+  // and pass the minimum (tests/ci/issue-10194-build-audit.test.mjs).
   if (n === null || n < 0 || n > (isRatio ? 1 : 100)) return null;
   // Ratio fields (`[0, 1]`) are scaled by 100; percent fields (`[0, 100]`) are kept verbatim.
   return isRatio ? +(n * 100).toFixed(4) : +n.toFixed(4);
@@ -339,7 +339,7 @@ function runCiSummaryGate(ciSummaryPath, diffSummaryPath = null) {
     companions.push(JSON.parse(fs.readFileSync(absDiff, 'utf8')));
   }
   // #10194 B-R9-004: a stale sibling diff-summary.json could supply missing
-  // metrics. Only use explicitly selected evidence (tests/ci/build-audit.test.mjs).
+  // metrics. Only use explicitly selected evidence (tests/ci/issue-10194-build-audit.test.mjs).
 
   console.log(`\n[ci-gate] Evaluating CI summary: ${absPrimary}`);
   const metrics = extractCiMetrics(primary, companions);

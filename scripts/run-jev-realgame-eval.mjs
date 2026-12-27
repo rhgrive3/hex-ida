@@ -214,7 +214,7 @@ export function isGoldMatch(cand, gold) {
   const candClass = cand.className ?? cand.class ?? cand.key?.split('#')?.[0];
   const candField = cand.fieldName ?? cand.field?.name ?? cand.name ?? cand.key?.split('#')?.[2];
   // #10194 B-R9-005: two absent labels cannot establish a match, including
-  // through alternatives (tests/ci/build-audit.test.mjs).
+  // through alternatives (tests/ci/issue-10194-build-audit.test.mjs).
   if (![candClass, candField].every(value => typeof value === 'string' && value.trim())) return false;
   if (candClass === gold.class && candField === gold.field) return true;
   if (Array.isArray(gold.alternatives)) {

@@ -318,7 +318,7 @@ export function partitionDigest(root = ROOT, partition, {
     // Once traversal selected an input, hashing must either account for its
     // identity/bytes or fail closed. Do not turn EACCES/EIO/races into an
     // apparently valid digest with an empty payload.
-    // #10194: match fstatStable precision even above 2^53 (tests/ci/build-audit.test.mjs).
+    // #10194: match fstatStable precision even above 2^53 (tests/ci/issue-10194-build-audit.test.mjs).
     const lstat = fsImpl.lstatSync(fullPath, { bigint: true });
     if (lstat.isSymbolicLink()) {
       const linkText = fsImpl.readlinkSync(fullPath);

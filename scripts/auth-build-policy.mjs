@@ -49,7 +49,7 @@ function provenanceForInput(provenance, rawPath, repoRoot, { caseInsensitive = f
 }
 
 function effectiveStandardInputPath(inputPath, repoRoot, { realpathSync = fs.realpathSync } = {}) {
-  // #10194 CLI-R10-003 (tests/ci/build-audit.test.mjs): a simulated win32
+  // #10194 CLI-R10-003 (tests/ci/issue-10194-build-audit.test.mjs): a simulated win32
   // policy on POSIX must still resolve an alias to a forbidden input.
   const candidate = path.isAbsolute(inputPath) ? inputPath : path.resolve(repoRoot, inputPath);
   try {
@@ -105,7 +105,7 @@ export function assertPrivilegedGraph(metafile, kind, options = {}) {
     : ['js/ai/dev/supervisor/dev-supervisor-v0.js', 'js/ai/dev/ui/settings.js', 'js/ai/dev/ui/engine-router.js', 'js/ai/dev/ui/controls.js'];
   const policyPath = (value) => caseInsensitive ? String(value).toLowerCase() : String(value);
   // #10194 B-R2-003: JS/... on Windows must use the same identity for
-  // membership and anchor checks. See tests/ci/build-audit.test.mjs.
+  // membership and anchor checks. See tests/ci/issue-10194-build-audit.test.mjs.
   const inputSet = new Set(normalizedInputs.map(({ normalized }) => policyPath(normalized)));
   const requiredByPolicyPath = new Map(required.map((requiredPath) => [policyPath(requiredPath), requiredPath]));
   const realpathSync = options?.realpathSync ?? fs.realpathSync;

@@ -1,4 +1,4 @@
-# #10194 B-R6-001 (tests/ci/build-audit.test.mjs). GitHub UTC timestamps
+# #10194 B-R6-001 (tests/ci/issue-10194-build-audit.test.mjs). GitHub UTC timestamps
 # may omit zero fractions. Compare validated seconds and canonical fractional
 # digits separately so .20Z == .2Z, and .2Z > Z even within the same second.
 def instant:

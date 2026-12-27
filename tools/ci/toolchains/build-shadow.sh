@@ -33,7 +33,7 @@ if ! docker build --progress=plain --platform linux/amd64 --pull=false \
   --build-arg "APT_CA_SHA256=$ca" \
   -f "$context/tools/ci/toolchains/Dockerfile" -t "$tag" "$context" 2>&1 | tee "$build_log"; then
   # #10194 B-R6-002: allow BuildKit's '#12 3.45s' and ANSI decoration,
-  # never a marker embedded in another error (tests/ci/build-audit.test.mjs).
+  # never a marker embedded in another error (tests/ci/issue-10194-build-audit.test.mjs).
   if sed -E $'s/\x1b\\[[0-9;]*m//g' "$build_log" |
     grep -E '^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z +)?(#[0-9]+ +[0-9]+([.][0-9]+)?s? +)?HEX_SNAPSHOT_RETRYABLE[[:space:]]*$' >/dev/null; then exit 75; fi
   exit 1

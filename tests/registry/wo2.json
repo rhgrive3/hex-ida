@@ -1,10 +1,10 @@
 {
   "owner": "WO-2",
   "tests": [
-    { "path": "tests/validation/audit-publication.test.mjs", "runner": "node-test", "lane": "pr-fast" },
-    { "path": "tests/ci/build-audit.test.mjs", "runner": "node-test", "lane": "pr-fast" },
+    { "path": "tests/validation/issue-10194-audit-publication.test.mjs", "runner": "node-test", "lane": "pr-fast" },
+    { "path": "tests/ci/issue-10194-build-audit.test.mjs", "runner": "node-test", "lane": "pr-fast" },
     {
-      "path": "tests/validation/audit-gates.test.mjs",
+      "path": "tests/validation/issue-10194-audit-gates.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },

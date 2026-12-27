@@ -22,7 +22,7 @@ const __filename = fileURLToPath(import.meta.url);
 const ROOT = path.resolve(path.dirname(__filename), '..');
 
 // #10194 B-R9-009: --count=NaN used to audit one function and
-// --seed=oops silently selected seed 0. See tests/ci/build-audit.test.mjs.
+// --seed=oops silently selected seed 0. See tests/ci/issue-10194-build-audit.test.mjs.
 function integer(value, flag, min = 1, max = 0x7fffffff) {
   if (!/^\d+$/.test(value) || Number(value) < min || Number(value) > max) {
     throw new Error(`Invalid ${flag}: ${value}`);
@@ -202,7 +202,7 @@ export function checkInvariants(addrHex, model, res, idaText, rawText, world) {
 
   // 9. Direct call (`bl`) target disappearance (excluding known ARC/EH noise & tail-merged helpers)
   // #10194 B-R9-001: 13 calls to one address are one target, not
-  // grounds to suppress a missing call (tests/ci/build-audit.test.mjs).
+  // grounds to suppress a missing call (tests/ci/issue-10194-build-audit.test.mjs).
   const blTargets = new Map();
   for (const ins of insns) {
     const mn = String(ins.mnemonic || ins.mn || '').toLowerCase();
@@ -421,7 +421,7 @@ function writeReport(file, data) {
 }
 
 // #10194 B-R9-002: a worker failure or SIGINT must stop the rest and
-// wait for close before deleting their files. tests/ci/build-audit.test.mjs.
+// wait for close before deleting their files. tests/ci/issue-10194-build-audit.test.mjs.
 export async function auditWorkers(binaryPath, buckets, forkWorker = fork) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-bainary-audit-'));
   const active = new Set();

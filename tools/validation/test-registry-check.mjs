@@ -23,7 +23,7 @@ const VALID_RUNNERS = new Set(['node-test', 'node-script', 'cpp-native']);
 function cmp(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
 
 // #10196: only publish a fully written baseline on the same filesystem.
-// Regression: tests/validation/audit-gates.test.mjs.
+// Regression: tests/validation/issue-10194-audit-gates.test.mjs.
 export function publishRegistryBaseline(outPath, payload) {
   const staging = fs.mkdtempSync(outPath + '.' + process.pid + '.');
   try {

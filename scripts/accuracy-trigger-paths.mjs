@@ -45,7 +45,7 @@ export function globToRegExp(glob) {
     const ch = glob[i];
     if (ch === '*' && glob[i + 1] === '*') {
       // #10194 B-R5-001: **/b.js may skip directories but cannot match
-      // notb.js (tests/ci/build-audit.test.mjs).
+      // notb.js (tests/ci/issue-10194-build-audit.test.mjs).
       if ((i === 0 || glob[i - 1] === '/') && glob[i + 2] === '/') {
         out += '(?:[^/]+/)*';
         i += 2;

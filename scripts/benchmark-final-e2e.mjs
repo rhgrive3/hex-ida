@@ -62,7 +62,7 @@ export function parseCliArgs(argv) {
   let wasm7Iters = 20;
   for (const arg of argv) {
     // #10194: --rounds=1junk must not measure a single round by
-    // truncation (tests/ci/build-audit.test.mjs).
+    // truncation (tests/ci/issue-10194-build-audit.test.mjs).
     const match = /^--(rounds|wasm7-iters)=(\d+)$/.exec(arg);
     const n = Number(match?.[2]);
     if (!Number.isSafeInteger(n) || n < 1) throw new Error(`Invalid benchmark option: ${arg}`);

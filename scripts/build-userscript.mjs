@@ -316,7 +316,7 @@ function regexMayStartAfter(lastSignificantCodeChar, lastWord) {
 
 // #10194 B-R8-001: rewrite only expressions, including template
 // interpolations. A quoted "import.meta.url" must stay literal.
-// Regression: tests/ci/build-audit.test.mjs.
+// Regression: tests/ci/issue-10194-build-audit.test.mjs.
 function rewriteModuleUrl(source, logical) {
   const value = JSON.stringify(`https://hex.invalid/${logical}`);
   for (const { start, end } of scanSource(source, true).reverse()) {
@@ -482,7 +482,7 @@ function scanSource(source, findModuleUrls = false) {
       }
       // #10194 B-R8-001: after if (active) a slash can start a regex
       // statement, while f(x) / import.meta.url.length is division.
-      // Account for nested conditions (tests/ci/build-audit.test.mjs).
+      // Account for nested conditions (tests/ci/issue-10194-build-audit.test.mjs).
       if (ch === '(') controlParens.push({
         control: /^(?:if|while|for|with)$/.test(lastWord),
         forDepth: lastWord === 'for' ? blockBraces.length : null,
@@ -553,7 +553,7 @@ function b64(value) { return Buffer.from(value).toString('base64url'); }
 async function writeGeneratedModule(name, source) { const path = resolve(root, '.runtime-build', name); await mkdir(dirname(path), { recursive: true }); await writeFile(path, source); }
 
 // #10194 CLI-R10-002: ../x and symlinks must not copy files outside
-// the source pack directory into dist (tests/ci/build-audit.test.mjs).
+// the source pack directory into dist (tests/ci/issue-10194-build-audit.test.mjs).
 export function readSignaturePack(rootDir, file) {
   if (typeof file !== 'string' || !/^[\w.-]+\.hsig1\.gz$/.test(file)) {
     throw new Error(`Invalid signature pack filename: ${file}`);
@@ -565,7 +565,7 @@ export async function buildUserscript() {
   // Embedded assets must occupy .runtime-build while esbuild resolves them.
   return replaceBuildOutputs([dist, generated], async () => {
     // #10194 B-R8-009: a missing index.html must restore the deployed
-    // commit alongside the old runtime (tests/ci/build-audit.test.mjs).
+    // commit alongside the old runtime (tests/ci/issue-10194-build-audit.test.mjs).
     await assertSafePublicationDirectory(dirname(deploymentIdentityStamp), { containmentRoot: root });
     // #5082: use the existing asynchronous filesystem API, keeping the
     // classic bundle's node:fs externalization isolated from real imports.

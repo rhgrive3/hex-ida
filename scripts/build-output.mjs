@@ -5,7 +5,7 @@ import path from 'node:path';
 // publication fails. All entries are siblings owned by one builder. A fixed
 // backup directory prevents overlapping builds from deleting another's
 // outputs and retains recoverable bytes on rollback failure.
-// Regression: tests/ci/build-audit.test.mjs.
+// Regression: tests/ci/issue-10194-build-audit.test.mjs.
 export async function replaceBuildOutputs(outputs, publish) {
   const parent = path.dirname(outputs[0]);
   const lock = path.join(parent, `.tmp-${path.basename(outputs[0])}-previous`);

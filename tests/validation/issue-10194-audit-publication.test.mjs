@@ -15,7 +15,7 @@ function temp(t) {
   return dir;
 }
 
-test('CLI-R8-001/002 failed identity build restores outputs and reports nested errors', t => {
+test('#10194 CLI-R8-001/002 failed identity build restores outputs and reports nested errors', t => {
   const root = temp(t);
   const dist = path.join(root,'dist');
   const asset = path.join(dist,'example');
@@ -36,7 +36,7 @@ test('CLI-R8-001/002 failed identity build restores outputs and reports nested e
   assert.equal(describeDeployError(new AggregateError([new Error('build'),cleanup],'deploy')), 'deploy\nbuild\ncleanup\nunlink');
 });
 
-test('CLI-R8-002 prebuild owns the dist lock across its child builds', t => {
+test('#10194 CLI-R8-002 prebuild owns the dist lock across its child builds', t => {
   const root = temp(t);
   const dist = path.join(root, 'dist');
   const lock = path.join(root, '.tmp-dist-previous');
@@ -57,7 +57,7 @@ test('CLI-R8-002 prebuild owns the dist lock across its child builds', t => {
   assert.deepEqual(fs.readdirSync(root), []);
 });
 
-test('CLI-R9-001 failed mirror rename leaves no pending files', t => {
+test('#10194 CLI-R9-001 failed mirror rename leaves no pending files', t => {
   const mirrorRoot = temp(t);
   let attempts = 0;
   ensureMirror({mirrorRoot,fsImpl:{...fs,renameSync(){ attempts++; throw new Error('rename failure'); }}});
@@ -65,13 +65,13 @@ test('CLI-R9-001 failed mirror rename leaves no pending files', t => {
   assert.equal(fs.readdirSync(mirrorRoot,{recursive:true}).some(f => f.includes('.tmp-')),false);
 });
 
-test('CLI-R9-003 fixtures must be local cache filenames', async () => {
+test('#10194 CLI-R9-003 fixtures must be local cache filenames', async () => {
   for (const file of ['../outside', 'sub/file', 'C:\\file', '/absolute']) {
     await assert.rejects(fetchFixture('bad',{file}),/invalid fixture filename/);
   }
 });
 
-test('CLI-R9-004 incomplete imports leave existing packs untouched', t => {
+test('#10194 CLI-R9-004 incomplete imports leave existing packs untouched', t => {
   const dir = temp(t);
   const input = 'elf_arm_64_android-ndk.sig';
   fs.copyFileSync(path.join('third_party/rizin-sigdb',input),path.join(dir,input));
@@ -82,7 +82,7 @@ test('CLI-R9-004 incomplete imports leave existing packs untouched', t => {
   assert.equal(fs.readdirSync(dir).length,2);
 });
 
-test('CLI-R9-004 Mach-O __text section follows another section', () => {
+test('#10194 CLI-R9-004 Mach-O __text section follows another section', () => {
   const buf = Buffer.alloc(340);
   buf.writeUInt32LE(0xfeedfacf,0); buf.writeUInt32LE(2,16);
   buf.writeUInt32LE(0x19,32); buf.writeUInt32LE(232,36); buf.writeUInt32LE(2,96);
@@ -96,7 +96,7 @@ test('CLI-R9-004 Mach-O __text section follows another section', () => {
   assert.deepEqual(extractFunctionsFromMachO64(buf), []);
 });
 
-test('CLI-03 and B-R8-006 invalid CLI arguments fail before starting work', () => {
+test('#10194 CLI-03 and B-R8-006 invalid CLI arguments fail before starting work', () => {
   for (const args of [['--root'],['--root='],['--root','--help']]) {
     const result = spawnSync(process.execPath,['scripts/hex-ida-mcp.mjs',...args],{encoding:'utf8'});
     assert.notEqual(result.status,0);
@@ -107,7 +107,7 @@ test('CLI-03 and B-R8-006 invalid CLI arguments fail before starting work', () =
   assert.match(run.stderr,/Invalid value for --jobs/);
 });
 
-test('CLI-R2-003 regex search preserves case folding and releases failed workers', async () => {
+test('#10194 CLI-R2-003 regex search preserves case folding and releases failed workers', async () => {
   const { matchSymbolRegex } = await import('../../scripts/hex-ida-mcp.mjs');
   await assert.rejects(matchSymbolRegex('[', []), /Invalid regex pattern/);
   await assert.rejects(matchSymbolRegex('a'.repeat(4097), []), /4096/);

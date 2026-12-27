@@ -41,7 +41,7 @@ export function resultKeys({
   oracleInputHash = process.env.ORACLE_INPUT_HASH,
 } = {}) {
   // #10194 B-R5-003: callers outside main must also reject an unspecified
-  // oracle instead of sharing one cache key (tests/ci/build-audit.test.mjs).
+  // oracle instead of sharing one cache key (tests/ci/issue-10194-build-audit.test.mjs).
   if (typeof oraclePythonVersion !== 'string' || !oraclePythonVersion.trim()
       || typeof oracleInputHash !== 'string' || !/^[a-f0-9]{64}$/.test(oracleInputHash)) {
     throw new Error('accuracy result keys require the exact oracle Python version and input hash');
