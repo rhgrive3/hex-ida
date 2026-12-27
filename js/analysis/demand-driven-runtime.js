@@ -888,6 +888,7 @@ function installDemandQueryAPI(app, recognitionVersion) {
       return result;
     },
     async xrefs(_snapshot, id, page = {}, options = {}) {
+      if (page?.dataPointersOnly === true) return base.xrefs(_snapshot, id, page, options);
       const address = addressOf(id); if (address == null) return unsupported('function-address-invalid');
       const { program, reason, scannedRegionIds, unscannedRegionIds } = await localProgram(address, 'xrefs', options); if (!program) return unsupported(reason || 'program-index-unavailable');
       if (graphUnsupported(program)) return unsupported(program.queryIncompleteReason || reason || 'unsupported-program-analysis');

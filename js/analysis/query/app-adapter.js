@@ -1366,7 +1366,7 @@ export async function programXrefRows(app, program, address, cap, signal) {
   const complete = refs.complete !== false && calls.complete !== false && pointers?.complete !== false && !queryLimited;
   const reason = refs.incompleteReason ?? calls.incompleteReason ?? (queryLimited ? 'query-limit'
     : pointers?.complete === false ? 'data-references-incomplete' : null);
-  return { rows, queryLimited, complete, reason };
+  return { rows, queryLimited, complete, reason, pointersAvailable:pointers != null };
 }
 
 function cumulativePageLimit(offset, limit) {
@@ -2580,21 +2580,34 @@ export function createAppAnalysisQueryAdapter(app) {
 
     async xrefs(_snapshot, id, page = {}, options = {}) {
       const address = addressOf(id);
-      if (address == null || typeof app?.ensureProgram !== 'function') return unsupported(id, 'program-index-unavailable');
-      const program = await app.ensureProgram({ signal:options.signal ?? null, onProgress:options.onProgress, priority:options.priority, budget:options.budget });
-      if (!program) return unsupported(id, 'program-index-unavailable');
-      if (program.graphCompleteness && (!program.graphCompleteness.supported || program.graphCompleteness.unsupported)) {
-        return unsupported(id, program.graphCompleteness.reasons?.[0] || program.queryIncompleteReason || 'unsupported-program-analysis');
-      }
-      if (program.unsupported) {
-        return unsupported(id, program.queryIncompleteReason || 'unsupported-program-analysis');
+      if (address == null) return unsupported(id, 'program-index-unavailable');
+      // REG-CALLS-TABLE (issue-3882-analysis-query-xrefs-continuation.test.mjs):
+      // keep table slots visible even behind a full page of code sites, without
+      // starting another code scan when the published call index is partial.
+      const tablesOnly = page?.dataPointersOnly === true;
+      let program;
+      if (tablesOnly) {
+        if (typeof app?.backend?.dataReferencesTo !== 'function') return unsupportedPage(id, page, 'data-references-unavailable');
+        program = {};
+      } else {
+        if (typeof app?.ensureProgram !== 'function') return unsupported(id, 'program-index-unavailable');
+        program = await app.ensureProgram({ signal:options.signal ?? null, onProgress:options.onProgress, priority:options.priority, budget:options.budget });
+        if (!program) return unsupported(id, 'program-index-unavailable');
+        if (program.graphCompleteness && (!program.graphCompleteness.supported || program.graphCompleteness.unsupported)) {
+          return unsupported(id, program.graphCompleteness.reasons?.[0] || program.queryIncompleteReason || 'unsupported-program-analysis');
+        }
+        if (program.unsupported) {
+          return unsupported(id, program.queryIncompleteReason || 'unsupported-program-analysis');
+        }
       }
       const { offset, limit } = pageOf(page);
       const cap = cumulativePageLimit(offset, limit);
       if (cap == null) return unsupportedPage(id, page, 'page-range-overflow');
-      const { rows, queryLimited, complete, reason } = await programXrefRows(app, program, address, cap, options.signal);
+      const { rows, queryLimited, complete, reason, pointersAvailable } = await programXrefRows(app, program, address, cap, options.signal);
+      if (tablesOnly && !pointersAvailable) return unsupportedPage(id, page, 'data-references-unavailable');
       const result = paged(rows, page, complete ? 'complete' : 'partial', {
         reason,
+        ...(tablesOnly ? { scope:'data-pointers' } : {}),
         ...(queryLimited ? { truncationReason:'query-limit' } : {}),
       });
       if (queryLimited && result.page.next == null && rows.length >= result.page.offset) {

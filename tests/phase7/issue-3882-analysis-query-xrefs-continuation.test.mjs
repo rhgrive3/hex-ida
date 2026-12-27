@@ -254,3 +254,38 @@ test('base and demand xrefs page table pointers separately from actual calls', a
     assert.equal(second.page.next,null);
   }
 });
+
+// REG-CALLS-TABLE: the Calls card already knows its callers. A table
+// lookup must neither start another code scan nor lose sites behind calls.
+test('table-only xrefs page independently of the code index in both runtimes', async () => {
+  for (const demand of [false, true]) {
+    const scan = scanFor({ calls:[0x1100n] });
+    const app = appForScan(scan, false);
+    let scans = 0;
+    app.ensureProgram = async () => { scans++; return baseProgram(scan, false); };
+    app.backend.scanProgram = async () => { scans++; return scan; };
+    app.backend.dataReferencesTo = async (address, _slice, limit) => {
+      assert.equal(address, TARGET);
+      const sites = [0x4000n, 0x4010n];
+      return { sites:sites.slice(0, limit), complete:limit >= sites.length, queryLimited:limit < sites.length };
+    };
+    const api = demand ? installDemandDrivenAnalysis(app) : new AnalysisQueryAPI(createAppAnalysisQueryAdapter(app));
+    const snapshot = await api.snapshot();
+    const first = await api.xrefs(snapshot, TARGET, { dataPointersOnly:true, limit:1 });
+    assert.equal(scans, 0);
+    assert.deepEqual(first.value, [{ kind:'data-pointer', site:0x4000n, target:TARGET }]);
+    assert.equal(first.page.next, 1);
+    const second = await api.xrefs(snapshot, TARGET, { dataPointersOnly:true, offset:1, limit:1 });
+    assert.equal(scans, 0);
+    assert.deepEqual(second.value, [{ kind:'data-pointer', site:0x4010n, target:TARGET }]);
+    assert.equal(second.page.next, null);
+    const all = await api.xrefs(snapshot, TARGET, { limit:1 });
+    assert.equal(all.value[0].kind, 'call');
+    assert.equal(scans, 1);
+    app.backend.dataReferencesTo = () => null;
+    const unavailable = await api.xrefs(snapshot, TARGET, { dataPointersOnly:true, limit:5 });
+    assert.equal(unavailable.completeness, 'unsupported');
+    assert.deepEqual(unavailable.value, []);
+    assert.equal(scans, 1);
+  }
+});

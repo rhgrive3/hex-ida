@@ -5309,7 +5309,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
       const local = supportedCalls(program) ? program : null;
       const hint = local ? h('p', 'ui-hint', text('索引作成中です。現在の領域の結果を表示しています。', 'Indexing is in progress. Showing local results.')) : loading;
-      if (local) drawCalls(local, hint);
+      if (local) drawCalls(local, hint, true);
       publication.then(full => {
         if (!viewCurrent() || tabSignal.aborted) return;
         if (!full) {
@@ -5391,13 +5391,13 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           || value?.startAddress !== addr || proof?.complete !== true || typeof end !== 'bigint'
           || end <= addr || end !== value.endAddress || end > range.end || proof.regionId !== range.region.id) return;
         provenRange = { start:addr, end, regionId:proof.regionId };
-        drawCalls(displayed.program, displayed.previewHint);
+        drawCalls(displayed.program, displayed.previewHint, displayed.localOnly);
       } catch (error) {
         if (viewCurrent() && !tabSignal.aborted) recordFallback('product-base:calls-end', error);
       }
     }
 
-    function drawCalls(program, previewHint) {
+    function drawCalls(program, previewHint, localOnly = false) {
       if (!viewCurrent() || tabSignal.aborted) return;
       if (!supportedCalls(program)) {
         content.replaceChildren(emptyState(
@@ -5448,7 +5448,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           onClick: () => {
             if (callDepth === d) return;
             callDepth = d;
-            drawCalls(program, previewHint);
+            drawCalls(program, previewHint, localOnly);
           },
         });
         dBtn.dataset.depth = String(d);
@@ -5530,7 +5530,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         try {
           const snapshot = await app.analysisQueries.snapshot({ signal:tabSignal });
           if (!current()) return;
-          const refs = await app.analysisQueries.xrefs(snapshot, addr, { offset:0, limit:400 }, { signal:tabSignal });
+          const refs = await app.analysisQueries.xrefs(snapshot, addr, { offset:0, limit:5, dataPointersOnly:true }, { signal:tabSignal });
           if (!current()) return;
           const pointers = refs.value.filter(row => row.kind === 'data-pointer');
           if (pointers.length) {
@@ -5592,7 +5592,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         if (callersTruncated) {
           callersCard.body.append(uiButton(text('さらに読み込む（+50）', 'Load more (+50)'), {
             cls: 'ui-secondary-action',
-            onClick: () => { callersLimit += 50; drawCalls(program, previewHint); },
+            onClick: () => { callersLimit += 50; drawCalls(program, previewHint, localOnly); },
           }));
         }
       }
@@ -5621,7 +5621,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         if (calleesTruncated) {
           calleesCard.body.append(uiButton(text('さらに読み込む（+50）', 'Load more (+50)'), {
             cls: 'ui-secondary-action',
-            onClick: () => { calleesLimit += 50; drawCalls(program, previewHint); },
+            onClick: () => { calleesLimit += 50; drawCalls(program, previewHint, localOnly); },
           }));
         }
       }
@@ -5646,14 +5646,16 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
       disposeGraphWraps();
       trackGraphWrap(graphWrap);
-      displayed = { program, previewHint };
+      displayed = { program, previewHint, localOnly };
       if (openEnd && !proofRequested) {
         proofRequested = true;
         void resolveRootEnd();
       }
       // #10211 / #10214: publish the graph synchronously and never append
       // table references to a preview replaced during the lookup.
-      if (!callers.length && !previewHint && rawCallers.complete !== false && app.analysisQueries?.xrefs) {
+      // REG-CALLS-TABLE: a partial index cannot rule out callers, but
+      // an independently confirmed data pointer still belongs on the card.
+      if (!localOnly && !callers.length && app.analysisQueries?.xrefs) {
         void appendTableReferences(callersCard.body);
       }
     }

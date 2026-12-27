@@ -242,10 +242,15 @@ test('REG-CALLS-TABLE: a pending table lookup never blocks the graph or changes 
       functionRange:start => ({ start, end:start + 16n }),
       callersOf:() => [], calleesOf:() => [{ addr:0x5000n, count:1 }],
     };
-    for (const scenario of ['pointer', 'aborted', 'failed']) {
+    for (const scenario of ['pointer', 'aborted', 'failed', 'partial', 'partial-empty']) {
+      const partial = scenario.startsWith('partial');
+      const empty = scenario === 'partial-empty';
+      program.graphCompleteness = { supported:true, callsComplete:!partial };
+      if (empty) program.calleesOf = () => [];
       const tab = new AbortController(), content = new MockElement(), pending = Promise.withResolvers();
+      let request;
       const app = { program, ensureProgram:async () => program,
-        analysisQueries:{ snapshot:async () => ({}), xrefs:() => pending.promise } };
+        analysisQueries:{ snapshot:async () => ({}), xrefs:(_snapshot, _addr, page) => { request = page; return pending.promise; } } };
       const render = runInNewContext(body + '\nrenderCalls', {
         app, content, addr, text:(_ja,en) => en, h, card, uiButton, loadingState, listRow, callGraph,
         tabRenderScope:{ spawn:() => tab.signal }, viewCurrent:() => true, routeSignal:tab.signal,
@@ -256,9 +261,13 @@ test('REG-CALLS-TABLE: a pending table lookup never blocks the graph or changes 
       });
       const ready = render();
       await tick();
-      assert.match(content.textContent, /Callees \(1\)/);
-      assert.match(content.textContent, /edges=1/);
-      assert.match(content.textContent, /No direct callers confirmed/);
+      assert.match(content.textContent, empty ? /Callees \(0\)/ : /Callees \(1\)/);
+      assert.match(content.textContent, empty ? /edges=0/ : /edges=1/);
+      assert.equal(request?.dataPointersOnly, true);
+      if (partial) {
+        assert.match(content.textContent, /call index is incomplete/i);
+        assert.doesNotMatch(content.textContent, /No direct callers confirmed|No callers found|No callees found|No path from a known entry point/);
+      } else assert.match(content.textContent, /No direct callers confirmed/);
       const before = content.textContent;
       if (scenario === 'aborted') tab.abort();
       if (scenario === 'failed') pending.reject(new Error('table unavailable'));
@@ -266,8 +275,11 @@ test('REG-CALLS-TABLE: a pending table lookup never blocks the graph or changes 
       await ready;
       await tick();
       assert.match(content.textContent, /Callers \(0\)/);
-      assert.match(content.textContent, /edges=1/);
-      if (scenario === 'pointer') assert.match(content.textContent, /A table points.*24576/);
+      assert.match(content.textContent, empty ? /edges=0/ : /edges=1/);
+      if (scenario === 'pointer' || partial) {
+        assert.match(content.textContent, /A table points.*24576/);
+        assert.equal(content.textContent.split('24576').length - 1, 1);
+      }
       if (scenario === 'aborted') assert.equal(content.textContent, before);
       if (scenario === 'failed') assert.match(content.textContent, /Data references could not be checked/);
     }
