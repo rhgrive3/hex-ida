@@ -257,7 +257,7 @@ import { RENDER_PROVENANCE_VERSION } from '../js/decompiler/phase8/render-proven
 import { App } from '../js/app.js';
 import { Store } from '../js/state.js';
 import { EMPTY_INDEX } from '../js/symbols.js';
-import { EMPTY_NOTES } from '../js/names.js';
+import { EMPTY_NOTES, NoteStore } from '../js/names.js';
 import {
   createDecompilerNavigation,
   createDecompilerProvenanceView,
@@ -673,6 +673,10 @@ function rawSession(hash = 'a'.repeat(64)) {
   app.viewer = { topAddress: () => 0n, setMode() {} };
   app.updateChrome = app.updateModeUI = app.selectRegion = app.syncSymbolsStore = () => {};
   app.deltaSession = { save: async () => true };
+  // #10208 / #10214: imports require attached notes and invalidate undo.
+  app.notes = new NoteStore('raw-test', [], { memoryOnly: true });
+  app._undoStack = [];
+  app._redoStack = [];
   return app;
 }
 
@@ -793,4 +797,23 @@ test('REG-DEVICE-RAW-IDENTITY: a choice made while loading is saved after restor
     assert.equal(reopened.store.get('architecture'), 'x86_64');
     assert.equal(reopened._deltaSaveTimer == null, true);
   }
+});
+
+test('REG-DEVICE-RAW-IDENTITY: declining replacement preserves notes, history and decoder', async () => {
+  const source = rawSession();
+  source.setRawArchitecture('arm64');
+  const app = rawSession();
+  app.setRawArchitecture('x86_64');
+  app.notes.names.set('4', 'keep');
+  app._undoStack.push({ kind: 'rename' });
+  const { json } = source.exportDeltaJson();
+  const result = await app.importDeltaJson(json, { confirmReplace: () => false });
+  assert.equal(result.cancelled, true);
+  assert.equal(app.notes.names.get('4'), 'keep');
+  assert.equal(app._undoStack.length, 1);
+  assert.equal(app.store.get('architecture'), 'x86_64');
+  assert.equal((await app.importDeltaJson(json, { confirmReplace: () => true })).ok, true);
+  assert.equal(app.notes.names.size, 0);
+  assert.equal(app._undoStack.length, 0);
+  assert.equal(app.store.get('architecture'), 'arm64');
 });
