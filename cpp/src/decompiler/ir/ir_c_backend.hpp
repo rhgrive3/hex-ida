@@ -109,6 +109,7 @@ struct IrCBackendConfig {
 struct IrCBackendResult {
   bool ok = false;
   bool arena_oom = false;
+  bool unsupported_gp_return = false;
 
   CPrintResult printed{};
   CFuncAst func_ast{};

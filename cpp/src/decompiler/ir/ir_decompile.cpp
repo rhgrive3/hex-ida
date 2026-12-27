@@ -3424,6 +3424,9 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       (!(res.func_ast.resume_general || (joined_result && res.func_ast.resume_x8_general)) ||
        !res.func_ast.resume_sites || res.func_ast.resume_count != table.count))
     return reject_opaque();
+  // REG-ARM64-DIAMOND-PAIR (test_word_diamond): the X2 read was
+  // rejected before structuring. Report the ABI gap, not a CFG failure.
+  if (res.unsupported_gp_return) return reject_opaque();
   if (!res.structurer.ok) {
     out->status = HEX_ERR_INTERNAL;
     out->failed_stage = IRV2_STRUCTURE;

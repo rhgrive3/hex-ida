@@ -10239,6 +10239,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         // define X1 on both arms and write X2 on only one. AAPCS64
         // cannot represent that X2 read as a third GP return piece.
         if (site && site->callee_inferred && !naming_cfg.is_swift_abi && (gp_mask & ~2u)) {
+          res.unsupported_gp_return = true;
           ++res.unhandled_op_count;
           return res;
         }
