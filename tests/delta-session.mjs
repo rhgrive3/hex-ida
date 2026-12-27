@@ -408,6 +408,62 @@ function createMockIndexedDB() {
   ls.setItem(store._lsKey('old'), original);
   assert.equal(await store.load('old'), null);
   assert.equal(ls.getItem(store._lsKey('old')), original);
+
+  // PR #10214 (PRRT_kwDOTzQT387JWD5j): pagehide saves an empty session
+  // after a rejected restore. Neither that write nor pruning for another
+  // binary may discard the original, even when a valid fallback was loaded.
+  for (const rejected of ['local', 'idb']) {
+    for (const fallback of [false, true]) {
+      const localStorage = createMemoryLocalStorage();
+      const indexedDB = rejected === 'idb' || fallback ? createMockIndexedDB() : null;
+      const sessions = new DeltaSessionStore({ indexedDB, localStorage, maxRecents: 1 });
+      const valid = { delta: { comments: { 4096: 'fallback' } }, updatedAt: 10 };
+      // Seed real recents entries before substituting the legacy payload.
+      if (indexedDB) assert.equal(await sessions.save('old', valid), true);
+      if (rejected === 'local' || fallback) {
+        const local = new DeltaSessionStore({ indexedDB: null, localStorage });
+        assert.equal(await local.save('old', valid), true);
+      }
+      const key = sessions._lsKey('old');
+      const rows = indexedDB?._stores.get('sessions').data;
+      if (rejected === 'local') localStorage.setItem(key, original);
+      else rows.set('old', { deltaKey: 'old', ...JSON.parse(original) });
+      const originals = () => [localStorage.getItem(key), JSON.stringify(rows?.get('old'))];
+      const before = originals();
+      // Cover both an already rejected load and pagehide while IDB is still reading.
+      const restoring = sessions.load('old');
+      const autosave = () => sessions.save('old', { delta: {} });
+      const queued = fallback ? autosave() : null;
+      const loaded = await restoring;
+      if (fallback) assert.equal(loaded.delta.comments['4096'], 'fallback');
+      else assert.equal(loaded, null);
+      assert.equal(await (queued ?? autosave()), false, `${rejected} lost to autosave`);
+      assert.equal(sessions.lastError.code, 'DELTA_RESTORE_BLOCKED');
+      assert.equal(sessions.isSaveBlocked('old'), true);
+      assert.deepEqual(originals(), before);
+
+      assert.equal(sessions.isSaveBlocked('other'), false);
+      assert.equal(await sessions.save('other', { ...valid, updatedAt: 20 }), true);
+      assert.equal((await sessions.load('other')).delta.comments['4096'], 'fallback');
+      assert.equal(sessions.isSaveBlocked('old'), true);
+      assert.deepEqual(originals(), before);
+      assert.equal(await sessions.remove('old'), true);
+      assert.equal(sessions.isSaveBlocked('old'), false);
+      assert.deepEqual(originals(), [null, undefined]);
+      assert.equal(await sessions.save('old', { delta: {}, updatedAt: 30 }), true);
+      assert.deepEqual((await sessions.load('old')).delta.patches, []);
+    }
+  }
+
+  // A failed removal keeps the guard. Repairing the saved flags clears it.
+  const remove = ls.removeItem;
+  ls.removeItem = () => { throw Error('storage unavailable'); };
+  assert.equal(await store.remove('old'), false);
+  ls.removeItem = remove;
+  assert.equal(store.isSaveBlocked('old'), true);
+  ls.setItem(store._lsKey('old'), json);
+  assert.deepEqual((await store.load('old')).delta.patches, patches);
+  assert.equal(store.isSaveBlocked('old'), false);
 }
 
 /* ── 4. DeltaSessionStore (localStorage fallback + guards + LRU) */

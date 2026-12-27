@@ -1,5 +1,5 @@
 import { recordFallback } from '../../core/wasm-telemetry.js';
-import { Sheet, el, button, list, tapRow, alertDialog, userError } from '../../ui.js';
+import { Sheet, el, button, list, tapRow, toast, alertDialog, userError } from '../../ui.js';
 import { addrText, parseAddress, parseHexPattern } from '../../format.js';
 import { numberQuery } from '../numeric-pattern.js';
 import { t, pick } from '../../i18n.js';
@@ -777,6 +777,14 @@ export function showSearch(app, opts = {}) {
   // a rejected query must retire the old results, including in-flight pages.
   function invalid(key) {
     retireResults('invalid-query');
+    // T5-05 (tests/fe-sweep-r1-track-05.test.mjs): after invalid hex
+    // such as ZZZ, keep wildcard help visible and discard stale counts.
+    if (kind === 'hex') {
+      const label = searchScope === 'all' ? allLabel : regionLabel(region);
+      status.textContent = t('search.help.hex', { region: label });
+      toast(t(key));
+      return;
+    }
     status.textContent = t(key);
   }
   async function run() {

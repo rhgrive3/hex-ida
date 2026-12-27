@@ -3852,6 +3852,7 @@ export class App {
 
   scheduleDeltaSave() {
     if (Boolean(this._isEphemeralMode?.()) || this.sampleOpen || !this.store.get('fileInfo') || !this._isDeltaReady()) return false;
+    if (this.deltaSession?.isSaveBlocked?.(this._currentDeltaKey())) return false;
     if (this._deltaSaveTimer != null) clearTimeout(this._deltaSaveTimer);
     this._deltaSaveTimer = setTimeout(() => {
       this._deltaSaveTimer = null;
@@ -3867,7 +3868,7 @@ export class App {
     }
     if (Boolean(this._isEphemeralMode?.()) || this.sampleOpen || !this.store.get('fileInfo') || !this._isDeltaReady()) return false;
     const deltaKey = this._currentDeltaKey();
-    if (!deltaKey) return false;
+    if (!deltaKey || this.deltaSession?.isSaveBlocked?.(deltaKey)) return false;
     try {
       const epoch = this.backend.gen;
       const sliceIndex = this.store.get('sliceIndex');
@@ -3891,7 +3892,12 @@ export class App {
     let record = null;
     try {
       record = await this.deltaSession.load(deltaKey);
-      if (!record || epoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex || this._isDeltaReady()) return null;
+      if (epoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex || this._isDeltaReady()) return null;
+      // PR #10214 (tests/audit-review-bugfixes.test.mjs): an ambiguous
+      // legacy patch set can coexist with a usable fallback. Finish loading
+      // once, but warn before editing and keep pagehide from overwriting it.
+      if (this.deltaSession.isSaveBlocked?.(deltaKey)) this._reportRestoreError({ code: 'DELTA_RESTORE_BLOCKED' });
+      if (!record) return null;
       this._applyDeltaRecord(record, { restoreNavigation: true, mergeExisting: true });
       const restoreInfo = {
         deltaKey,

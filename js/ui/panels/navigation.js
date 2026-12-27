@@ -765,7 +765,11 @@ export function showXrefs(app, target) {
           // listing first left an extra stop, so Back from the caller went to
           // a listing the reader had never seen.
           const routeBefore = router?.current;
-          const navigated = app.goToAddress(site, { announce:true, preferPseudocode:!pointer, functionStart:callerStart });
+          // #10214 (ui-xref-string-navigation, issue-bainary-L3-show-xrefs):
+          // only code references have a caller to open in pseudocode.
+          const navigated = app.goToAddress(site, pointer
+            ? { announce:true, preferPseudocode:false }
+            : { announce:true, preferPseudocode:true, functionStart:callerStart });
           if (router && router.current === routeBefore && routeBefore?.route?.id !== 'code' && typeof router.navigate === 'function') {
             router.navigate('/code/' + site.toString());
           }

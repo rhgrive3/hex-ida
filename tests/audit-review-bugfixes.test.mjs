@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { DeltaSessionStore, serializeDeltaJson } from '../js/cache/delta-session.js';
+import { formatProjectError } from '../js/project/errors.js';
 import { App } from '../js/app.js';
 import { NoteStore } from '../js/names.js';
 import { PatchSet } from '../js/patch.js';
@@ -514,4 +516,43 @@ test('recordFallback automatically invalidates poisoned WASM instance on any bri
   recordFallback('ida_webs_full:wasm_throw');
   const exAfterThrow = getHexEngineExports({ _engine: 'wasm' });
   assert.notStrictEqual(exAfterThrow.memory.buffer, bufAfterTrap, 'ida_webs_full:wasm_throw must invalidate trapped WASM instance');
+});
+
+// #10214: load rejected overlapping records but pagehide still wrote the
+// empty live maps over them. A different file must keep autosaving normally.
+test('rejected legacy delta survives restore, edits, and a pagehide flush', async () => {
+  const legacy = JSON.parse(serializeDeltaJson({delta: {
+    patches: [true, false].map((enabled, offset) => ({offset, enabled, before:[0,0], after:[1,1]})),
+    bookmarks: [{addr:12n, label:'keep'}],
+  }}));
+  for (const patch of legacy.delta.patches) delete patch.enabled;
+  const raw = JSON.stringify(legacy);
+  const records = new Map();
+  const localStorage = {
+    getItem:key => records.get(key) ?? null,
+    setItem:(key, value) => records.set(key, value),
+    removeItem:key => records.delete(key),
+  };
+  const deltaSession = new DeltaSessionStore({indexedDB:null, localStorage});
+  records.set(deltaSession._lsKey('file1'), raw);
+  const errors = [];
+  const app = Object.assign(Object.create(App.prototype), {
+    backend:{gen:1}, store:{get:key => ({sliceIndex:0, fileInfo:{}})[key]},
+    deltaSession, _isEphemeralMode:() => false,
+    _currentDeltaKey:() => 'file' + app.backend.gen,
+    _captureDeltaRecord:() => ({delta:{comments:{12:'new'}}}),
+    _reportRestoreError:error => errors.push(error.code),
+  });
+  await app.restoreDeltaSession();
+  assert.equal(await app.flushDeltaSave(), false);
+  assert.equal(records.get(deltaSession._lsKey('file1')), raw);
+  assert.equal(app.scheduleDeltaSave(), false);
+  assert.deepEqual(errors, ['DELTA_RESTORE_BLOCKED']);
+  assert.match(formatProjectError({code:errors[0]}, 'en'), /autosave/i);
+  assert.match(formatProjectError({code:errors[0]}, 'ja'), /自動保存/);
+  app.backend.gen++;
+  await app.restoreDeltaSession();
+  assert.equal(await app.flushDeltaSave(), true);
+  assert.equal((await deltaSession.load('file2')).delta.comments[12], 'new');
+  assert.equal(records.get(deltaSession._lsKey('file1')), raw);
 });

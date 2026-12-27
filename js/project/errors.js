@@ -101,6 +101,10 @@ const MESSAGES = {
     ja: '変更点の置き換えには確認が必要です。',
     en: 'Confirm replacement before importing changes.',
   },
+  DELTA_RESTORE_BLOCKED: {
+    ja: '復元できない保存データを保護するため、このファイルの差分の自動保存を停止しました。新しい変更は差分ファイルに書き出してください。',
+    en: 'Delta autosave is paused for this file to protect saved data that could not be restored. Export your new changes to a delta file.',
+  },
   DELTA_JSON_TOO_LARGE: {
     ja: '変更点がファイルの容量上限を超えました。プロジェクト（.hexproj）を書き出してください。',
     en: 'The changes exceed the delta file size limit. Export a project (.hexproj) instead.',

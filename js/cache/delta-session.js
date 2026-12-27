@@ -929,6 +929,12 @@ export class DeltaSessionStore {
       : MAX_RECENT_DELTAS;
     this.dbPromise = null;
     this._writeChain = Promise.resolve();
+    // PR #10214 (tests/delta-session.mjs): old overlapping patches with no
+    // enabled flags cannot be restored safely. A valid fallback must not
+    // authorize overwriting the rejected copy on pagehide. Track each
+    // source separately until it can be read again or explicitly deleted.
+    this._rejectedIdb = new Set();
+    this._rejectedLs = new Set();
     this.lastError = null;
     this.storageFailureCount = 0;
     this.lastStorageFailure = null;
@@ -937,6 +943,11 @@ export class DeltaSessionStore {
   _noteStorageFailure(code) {
     this.storageFailureCount += 1;
     this.lastStorageFailure = { code };
+  }
+
+  isSaveBlocked(deltaKey) {
+    const key = typeof deltaKey === 'string' ? deltaKey.trim() : '';
+    return this._rejectedIdb.has(key) || this._rejectedLs.has(key);
   }
 
   async _openDb() {
@@ -1079,6 +1090,8 @@ export class DeltaSessionStore {
     const evictNext = () => {
       while (victimIndex < entries.length) {
         const victim = entries[victimIndex++];
+        // Still count protected bytes against the quota (PR #10214).
+        if (this.isSaveBlocked(victim.deltaKey)) continue;
         try {
           const old = ls.getItem(victim.storageKey);
           ls.removeItem(victim.storageKey);
@@ -1145,7 +1158,7 @@ export class DeltaSessionStore {
 
     const retained = new Set(indexed.map((r) => r.deltaKey));
     for (const old of recents) {
-      if (retained.has(old.deltaKey) || evicted.has(old.deltaKey)) continue;
+      if (retained.has(old.deltaKey) || evicted.has(old.deltaKey) || this.isSaveBlocked(old.deltaKey)) continue;
       try { ls.removeItem(this._lsKey(old.deltaKey)); }
       catch { this._noteStorageFailure('RECENTS_PRUNE_FAILED'); }
     }
@@ -1164,7 +1177,7 @@ export class DeltaSessionStore {
     const dropLocalStorageKeys = (keys) => {
       if (!this.localStorage || !keys.length) return;
       try {
-        const drop = new Set(keys);
+        const drop = new Set(keys.filter(k => !this.isSaveBlocked(k)));
         for (const k of drop) {
           this.localStorage.removeItem(this._lsKey(k));
         }
@@ -1194,7 +1207,8 @@ export class DeltaSessionStore {
         const rStore = pruneTx.objectStore(RECENTS_STORE);
         for (const v of victims) {
           if (v?.deltaKey) {
-            sStore.delete(v.deltaKey);
+            // Bound the recent list without discarding a rejected session.
+            if (!this.isSaveBlocked(v.deltaKey)) sStore.delete(v.deltaKey);
             rStore.delete(v.deltaKey);
             prunedKeys.push(v.deltaKey);
           }
@@ -1215,6 +1229,13 @@ export class DeltaSessionStore {
     }
     const cleanKey = deltaKey.trim();
     const task = async () => {
+      if (this.isSaveBlocked(cleanKey)) {
+        this.lastError = {
+          code: 'DELTA_RESTORE_BLOCKED',
+          message: 'A saved session failed validation. Repair or remove it before saving over it.',
+        };
+        return false;
+      }
       let storageRecord;
       try {
         storageRecord = normalizeDeltaForStorage(payload);
@@ -1269,21 +1290,31 @@ export class DeltaSessionStore {
 
   async load(deltaKey) {
     if (typeof deltaKey !== 'string' || !deltaKey.trim()) return null;
-    const cleanKey = deltaKey.trim();
-    await this._writeChain.catch(() => {});
+    // PR #10214: a save queued while IDB is reading must observe this
+    // load's validation result. Keep the record itself off the write chain.
+    const task = () => this._load(deltaKey.trim());
+    const pending = this._writeChain.then(task, task);
+    this._writeChain = pending.then(() => undefined, () => undefined);
+    return pending;
+  }
 
+  async _load(cleanKey) {
     let idbRecord = null;
     const db = await this._openDb();
     if (db) {
       try {
         const tx = db.transaction([SESSIONS_STORE], 'readonly');
         const done = txDone(tx);
-        const raw = await idbRequest(tx.objectStore(SESSIONS_STORE).get(cleanKey));
-        await done;
+        const [raw] = await Promise.all([idbRequest(tx.objectStore(SESSIONS_STORE).get(cleanKey)), done]);
         if (raw && raw.format === DELTA_SESSION_FORMAT && SUPPORTED_DELTA_VERSIONS.has(raw.version)) {
           idbRecord = hydrateDeltaRecord(raw);
         }
-      } catch { recordFallback('delta-session:catch_L1222');
+        this._rejectedIdb.delete(cleanKey);
+      } catch (error) {
+        if (error instanceof DeltaValidationError) {
+          this._rejectedIdb.add(cleanKey);
+          this._noteStorageFailure(error.code);
+        } else recordFallback('delta-session:catch_L1222');
         // Fall through to localStorage fallback.
       }
     }
@@ -1291,8 +1322,9 @@ export class DeltaSessionStore {
     let lsRecord = null;
     if (this.localStorage) {
       const lsKey = this._lsKey(cleanKey);
+      let rawText;
       try {
-        const rawText = this.localStorage.getItem(lsKey);
+        rawText = this.localStorage.getItem(lsKey);
         if (rawText) {
           const parsed = JSON.parse(rawText);
           if (parsed && !hasForbiddenJsonKeys(parsed) && parsed.format === DELTA_SESSION_FORMAT && SUPPORTED_DELTA_VERSIONS.has(parsed.version)) {
@@ -1301,14 +1333,17 @@ export class DeltaSessionStore {
             try { this.localStorage.removeItem(lsKey); } catch { recordFallback('delta-session:catch_L1237'); /* ignore */ }
           }
         }
+        this._rejectedLs.delete(cleanKey);
       } catch (error) {
         // REG-PATCH-SESSION-STATE (tests/delta-session.mjs): old overlapping
         // entries without flags are ambiguous. Reject restoration, but keep
         // the original JSON available instead of deleting it as corrupt syntax.
-        if (error instanceof DeltaValidationError) this._noteStorageFailure(error.code);
-        else {
+        if (error instanceof DeltaValidationError) {
+          this._rejectedLs.add(cleanKey);
+          this._noteStorageFailure(error.code);
+        } else if (rawText && error instanceof SyntaxError) {
           try { this.localStorage.removeItem(lsKey); } catch { recordFallback('delta-session:catch_L1241'); /* ignore */ }
-        }
+        } else this._noteStorageFailure('STORAGE_READ_FAILED');
         lsRecord = null;
       }
     }
@@ -1331,18 +1366,20 @@ export class DeltaSessionStore {
           tx.objectStore(SESSIONS_STORE).delete(cleanKey);
           tx.objectStore(RECENTS_STORE).delete(cleanKey);
           await txDone(tx);
+          this._rejectedIdb.delete(cleanKey);
           removed = true;
         } catch { recordFallback('delta-session:catch_L1265'); /* fall through */ }
       }
       if (this.localStorage) {
         try {
           this.localStorage.removeItem(this._lsKey(cleanKey));
+          this._rejectedLs.delete(cleanKey);
           const recents = this._readLsRecents().filter((r) => r.deltaKey !== cleanKey);
           this._writeLsRecents(recents);
           removed = true;
         } catch { recordFallback('delta-session:catch_L1273'); /* ignore */ }
       }
-      return removed;
+      return removed && !this.isSaveBlocked(cleanKey);
     };
     const pending = this._writeChain.then(task, task);
     this._writeChain = pending.catch(() => false);
@@ -1397,6 +1434,7 @@ export class DeltaSessionStore {
           tx.objectStore(SESSIONS_STORE).clear();
           tx.objectStore(RECENTS_STORE).clear();
           await txDone(tx);
+          this._rejectedIdb.clear();
           cleared = true;
         } catch { recordFallback('delta-session:catch_L1331'); /* fall through */ }
       }
@@ -1408,10 +1446,11 @@ export class DeltaSessionStore {
             if (typeof k === 'string' && k.startsWith(LS_PREFIX)) toDelete.push(k);
           }
           for (const k of toDelete) this.localStorage.removeItem(k);
+          this._rejectedLs.clear();
           cleared = true;
         } catch { recordFallback('delta-session:catch_L1342'); /* ignore */ }
       }
-      return cleared;
+      return cleared && !this._rejectedIdb.size && !this._rejectedLs.size;
     };
     const pending = this._writeChain.then(task, task);
     this._writeChain = pending.catch(() => false);
