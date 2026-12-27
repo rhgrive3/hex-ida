@@ -533,8 +533,9 @@ export class NotesIdbBackend {
               for (const key of staleKeys) entries.delete(key);
               meta.put(nextMeta);
             } catch (error) {
-              try { tx.abort?.(); } catch { /* already aborted */ }
-              await done.catch(() => {});
+              try { tx.abort?.(); } catch { recordFallback('notes-idb:replace-abort-failed'); }
+              // Wait for rollback without masking the original write or guard error.
+              await Promise.allSettled([done]);
               throw error;
             }
             await done;
