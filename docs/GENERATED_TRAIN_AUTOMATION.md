@@ -21,7 +21,7 @@ writes main. Retries verify and reuse identical existing branch trees.
   `Generated userscript main sync` publishes the then-current main. A generated
   merge therefore puts open PRs behind main at most once per publication. The
   committed WASM can lag main by up to a day (longer if main moves during the
-  run); dispatch the workflow before a deploy that needs newer source.
+  run). Workers Builds on main compiles directly from source.
 
 - **Provenance-only rebuilds are not published.** When a main push leaves every
   artifact byte-identical and the manifest differs only in `generatedAt`,
@@ -38,9 +38,60 @@ writes main. Retries verify and reuse identical existing branch trees.
 
 ## Production handoff
 
-Source PR CI can rebuild and test an exact-head `registry-current-source-wasm` artifact without updating the tracked release files. Passing that job or merging the source PR does not publish a browser build. The main-sync workflow builds the canonical outputs when needed. With the publisher credential configured, a changed projection for the still-current main SHA is published via a separate, protected `generated-train` PR by the daily or a manually dispatched run.
+For production, connect the `ida` Worker to this repository in Cloudflare
+**Settings → Build**. Select `main` as the production branch, the repository
+root and automatic builds on push. Leave the build command empty so the
+deploy prebuild runs once. Include C++, headers and build scripts if
+configuring watch paths. Use this entire line for **Deploy command** on the
+production trigger. It must live in the dashboard, outside the checkout.
 
-Before deploying from a clean checkout of the current `main`, run `node tools/validation/generated-train.mjs plan`. A result of `true` means the committed projection is missing or stale; dispatch the main-sync workflow (or wait for its daily run), let the matching generated-train PR merge and recheck. The one exception is a provenance-only rebuild: if the main-sync run of that exact main SHA succeeded and its stage step logged `Rebuilt artifacts equal HEAD`, the committed artifacts are current and no PR will follow. `npm run deploy:production` builds the browser bundle from the checkout's existing WASM, not from C++ source. After publication, verify the active deployment identity.
+<!-- workers-main-command -->
+```sh
+test "$WORKERS_CI:$WORKERS_CI_BRANCH" = 1:main && test -f scripts/workers-build-wasm.sh && sha="$WORKERS_CI_COMMIT_SHA" && test -n "$sha" && test "$(git rev-parse HEAD)" = "$sha" && remote=$(git ls-remote --exit-code https://github.com/rhgrive3/hex-ida.git refs/heads/main) && test "$remote" = "$(printf '%s\trefs/heads/main' "$sha")" && npm run deploy:production
+```
+
+[Workers Builds retries](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/#build-settings)
+use the current trigger configuration. This command rejects checkouts from
+before the in-tree guard existed, even if their old deploy script would
+otherwise succeed. Save it as part of activation and verify it on the
+production trigger. Keep one publisher for this Worker. The last ref
+check and the upload are separate operations. Do not run overlapping
+production deploys. On accounts with parallel builds, cancel any older
+deployment before retrying the current main build.
+
+On `WORKERS_CI=1` and `WORKERS_CI_BRANCH=main`, the userscript entry point
+extracts checksum-pinned Ubuntu 24.04 amd64 build tools in temporary storage.
+It rebuilds the engine and JS wrapper in a temporary archive of HEAD, verifies
+the output inventory and runs bridge tests before bundling. A failure stops
+publication. No git writes or GitHub deployment secrets are required.
+Check the Cloudflare build log for the engine size and passing tests, then
+confirm the deployed version in Workers Builds. Only the runtime outputs and
+identity placeholder leave the temporary directory. The original checkout
+stays clean for the existing commit identity check. Workers Builds must supply
+`WORKERS_CI_COMMIT_SHA`. The identity step checks the clean checkout against
+this SHA and the live GitHub main ref. The deploy command rechecks that ref
+just before invoking Wrangler. Stale reruns and unavailable refs stop the
+deployment. Retry the current main build if the ref lookup fails.
+
+For the two production userscript routes, the manager's update number is
+`2.1.<Unix seconds>.<nanoseconds>` from the immutable Cloudflare version
+creation timestamp. It is independent of request order and the daily train.
+The loader still uses its original 2.0 bootstrap and encrypted runtime pins.
+This needs only the read-only version metadata binding. No storage or
+Durable Object migrations are involved. Missing metadata stops the two
+update routes with 503 rather than publishing a placeholder.
+
+Use direct deployments of freshly built versions on main. An emergency
+Cloudflare rollback restores an old version and its original update number.
+Userscript managers do not automatically downgrade. To also update clients
+that installed the reverted version, revert the source on main and let
+Workers Builds publish a fresh version. Verify `/hex.meta.js` and
+`/hex.user.js` report the same newer number.
+
+The daily generated train still maintains tracked release artifacts for
+other consumers. Local builds and preview branches use the checked-in WASM.
+
+Before deploying locally from a clean checkout of the current `main`, run `node tools/validation/generated-train.mjs plan`. A result of `true` means the committed projection is missing or stale; dispatch the main-sync workflow (or wait for its daily run), let the matching generated-train PR merge and recheck. The one exception is a provenance-only rebuild: if the main-sync run of that exact main SHA succeeded and its stage step logged `Rebuilt artifacts equal HEAD`, the committed artifacts are current and no PR will follow. `npm run deploy:production` builds the browser bundle from the checkout's existing WASM, not from C++ source. After publication, verify the active deployment identity.
 
 ## One-time activation
 

@@ -1,3 +1,4 @@
+import { assertWorkersMain } from './write-deployment-identity.mjs';
 import { withOutputRollback } from './output-rollback.mjs';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -519,6 +520,8 @@ export function runProductionDeploy({
             stdio: ['inherit', 'inherit', 'inherit', handoffDirectoryFd, snapshotAssetsFd],
           };
 
+          // Recheck after snapshotting: main can move while Wrangler's inputs are prepared.
+          assertWorkersMain(process.env);
           deploymentAttempted = true;
           const deployment = run(process.execPath, deploymentArgs, deploymentOptions);
           status = subprocessStatus(deployment, 'Wrangler deployment');

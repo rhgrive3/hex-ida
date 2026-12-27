@@ -29,6 +29,24 @@ const repo = new AuthRepository(db, owner), assets = [];
 const env = { AUTH_DB: db, HEX_OWNER_DISCORD_ID: owner, ASSETS: { fetch(request) { assets.push(new URL(request.url).pathname); return new Response('public backing'); } } };
 const get = (path, token) => worker.fetch(new Request('https://hex.test' + path, { headers: token ? { authorization: `Bearer ${token}` } : {} }), env, {});
 try {
+  // REG-WORKERS-MAIN: update checks and downloads must agree even when
+  // the first request reaches the newer edge and builds finish in one second.
+  const template = '// ==UserScript==\n// @version      __HEX_UPDATE_VERSION__\n// ==/UserScript==\n"2.0.2322242553"';
+  const readScript = (path, timestamp, source = template) => worker.fetch(new Request('https://hex.test' + path), {
+    ...env, ASSETS: { fetch: () => new Response(source) }, CF_VERSION_METADATA: { timestamp },
+  }, {});
+  const older = '2026-12-27T11:00:00.123Z', newer = '2026-12-27T11:00:00.123456Z';
+  const seconds = Math.floor(Date.parse(older) / 1000);
+  const meta = await (await readScript('/hex.meta.js', newer)).text();
+  const oldScript = await (await readScript('/hex.user.js', older)).text();
+  const script = await (await readScript('/hex.user.js', newer)).text();
+  assert.ok(meta.includes('@version      2.1.' + seconds + '.123456000'));
+  assert.ok(oldScript.includes('@version      2.1.' + seconds + '.123000000'));
+  assert.ok(script.startsWith(meta) && script.endsWith('"2.0.2322242553"'));
+  assert.equal((await readScript('/hex.meta.js', undefined)).status, 503);
+  assert.equal((await readScript('/hex.user.js', 'invalid')).status, 503);
+  const local = template.replace('__HEX_UPDATE_VERSION__', '2.0.2322242553');
+  assert.equal(await (await readScript('/hex.user.js', undefined, local)).text(), local);
   const rawPaths = ['/.runtime-build/privileged-assets.js', '/.runtime/runtime.bin', '/js/auth/privileged/child-entry.js', '/js/auth/admin-app.js', '/auth-assets/admin.js', '/scripts/build-userscript.mjs', '/migrations/auth/0001_auth.sql', '/%2e%72untime-build/privileged-assets.js', '/%61dmin/app.js', '/ad%6din/app.js', '/%2561dmin/app.js'];
   for (const path of rawPaths) { const response = await get(path); assert.equal(response.status, 404, path); }
   assert.equal(assets.length, 0, 'raw private assets never reach ASSETS');
