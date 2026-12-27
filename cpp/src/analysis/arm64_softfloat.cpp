@@ -235,11 +235,13 @@ inline bool fp_fz(uint32_t fpcr) {
   return (fpcr & Fmt::kFzMask) != 0u;
 }
 
-// Flush subnormal input to signed zero if FZ is active, setting FPSR.IDC.
+// SF-003: FADD H with FZ16, inputs 1 and 1, yields zero without IDC.
+// SF-004: FPUnpack runs before NaN propagation, so sNaN + FZ subnormal
+// raises IOC and IDC (test_arm64_fp_environment_native.cpp).
 template <typename Fmt>
 inline typename Fmt::Bits flush_input(typename Fmt::Bits v, uint32_t fpcr, uint32_t* fpsr) {
   if (fp_fz<Fmt>(fpcr) && fp_is_subnormal<Fmt>(v)) {
-    raise_flag(fpsr, kFpsrIdc);
+    if constexpr (Fmt::kTotalBits != 16) raise_flag(fpsr, kFpsrIdc);
     return fp_pack<Fmt>(fp_sign<Fmt>(v), 0u, 0ULL);
   }
   return v;
@@ -390,13 +392,13 @@ inline typename Fmt::Bits round_and_pack(bool sign, int32_t exp, uint64_t sig_gr
 template <typename Fmt>
 typename Fmt::Bits fp_add_impl(typename Fmt::Bits a, typename Fmt::Bits b,
                                bool negate_b, uint32_t fpcr, uint32_t* fpsr) {
+  a = flush_input<Fmt>(a, fpcr, fpsr);
+  b = flush_input<Fmt>(b, fpcr, fpsr);
+
   typename Fmt::Bits nan_out = 0;
   if (process_nan2<Fmt>(a, b, fpcr, fpsr, nan_out)) {
     return nan_out;
   }
-
-  a = flush_input<Fmt>(a, fpcr, fpsr);
-  b = flush_input<Fmt>(b, fpcr, fpsr);
 
   const bool sa = fp_sign<Fmt>(a);
   const bool sb = negate_b ? !fp_sign<Fmt>(b) : fp_sign<Fmt>(b);
@@ -454,13 +456,13 @@ typename Fmt::Bits fp_add_impl(typename Fmt::Bits a, typename Fmt::Bits b,
 template <typename Fmt>
 typename Fmt::Bits fp_mul_impl(typename Fmt::Bits a, typename Fmt::Bits b,
                                uint32_t fpcr, uint32_t* fpsr) {
+  a = flush_input<Fmt>(a, fpcr, fpsr);
+  b = flush_input<Fmt>(b, fpcr, fpsr);
+
   typename Fmt::Bits nan_out = 0;
   if (process_nan2<Fmt>(a, b, fpcr, fpsr, nan_out)) {
     return nan_out;
   }
-
-  a = flush_input<Fmt>(a, fpcr, fpsr);
-  b = flush_input<Fmt>(b, fpcr, fpsr);
 
   const bool res_sign = fp_sign<Fmt>(a) ^ fp_sign<Fmt>(b);
   const bool inf_a = fp_is_inf<Fmt>(a);
@@ -497,13 +499,13 @@ typename Fmt::Bits fp_mul_impl(typename Fmt::Bits a, typename Fmt::Bits b,
 template <typename Fmt>
 typename Fmt::Bits fp_div_impl(typename Fmt::Bits a, typename Fmt::Bits b,
                                uint32_t fpcr, uint32_t* fpsr) {
+  a = flush_input<Fmt>(a, fpcr, fpsr);
+  b = flush_input<Fmt>(b, fpcr, fpsr);
+
   typename Fmt::Bits nan_out = 0;
   if (process_nan2<Fmt>(a, b, fpcr, fpsr, nan_out)) {
     return nan_out;
   }
-
-  a = flush_input<Fmt>(a, fpcr, fpsr);
-  b = flush_input<Fmt>(b, fpcr, fpsr);
 
   const bool res_sign = fp_sign<Fmt>(a) ^ fp_sign<Fmt>(b);
   const bool inf_a = fp_is_inf<Fmt>(a);
@@ -562,6 +564,10 @@ template <typename Fmt>
 typename Fmt::Bits fp_madd_impl(typename Fmt::Bits a, typename Fmt::Bits b,
                                 typename Fmt::Bits c,
                                 uint32_t fpcr, uint32_t* fpsr) {
+  a = flush_input<Fmt>(a, fpcr, fpsr);
+  b = flush_input<Fmt>(b, fpcr, fpsr);
+  c = flush_input<Fmt>(c, fpcr, fpsr);
+
   // ARMv8 FPProcessNaNs3(addend=c, op1=a, op2=b) + 0*Inf+QNaN IOC rule.
   const bool snan_c = fp_is_snan<Fmt>(c);
   const bool snan_a = fp_is_snan<Fmt>(a);
@@ -577,10 +583,8 @@ typename Fmt::Bits fp_madd_impl(typename Fmt::Bits a, typename Fmt::Bits b,
     // ARM ARM FPMulAdd (FPCR.AH=0): when c is QNaN and a*b is 0*Inf or Inf*0,
     // raise IOC and return DefaultNaN (matching mini-arm64-emu.js).
     if (qnan_c && !qnan_a && !qnan_b) {
-      const typename Fmt::Bits af = flush_input<Fmt>(a, fpcr, fpsr);
-      const typename Fmt::Bits bf = flush_input<Fmt>(b, fpcr, fpsr);
-      if ((fp_is_inf<Fmt>(af) && fp_is_zero<Fmt>(bf)) ||
-          (fp_is_zero<Fmt>(af) && fp_is_inf<Fmt>(bf))) {
+      if ((fp_is_inf<Fmt>(a) && fp_is_zero<Fmt>(b)) ||
+          (fp_is_zero<Fmt>(a) && fp_is_inf<Fmt>(b))) {
         raise_flag(fpsr, kFpsrIoc);
         return Fmt::kDefaultNan;
       }
@@ -590,10 +594,6 @@ typename Fmt::Bits fp_madd_impl(typename Fmt::Bits a, typename Fmt::Bits b,
     if (qnan_a) return a;
     return b;
   }
-
-  a = flush_input<Fmt>(a, fpcr, fpsr);
-  b = flush_input<Fmt>(b, fpcr, fpsr);
-  c = flush_input<Fmt>(c, fpcr, fpsr);
 
   const bool sp = fp_sign<Fmt>(a) ^ fp_sign<Fmt>(b);
   const bool sc = fp_sign<Fmt>(c);
@@ -623,13 +623,10 @@ typename Fmt::Bits fp_madd_impl(typename Fmt::Bits a, typename Fmt::Bits b,
     return fp_pack<Fmt>(get_rmode(fpcr) == kRModeRM, 0u, 0ULL);
   }
   if (zp) return c;
-  if (zc) {
-    const typename Fmt::Bits p = fp_mul_impl<Fmt>(a, b, fpcr, fpsr);
-    if (fp_is_zero<Fmt>(p) && (sp != sc)) {
-      return fp_pack<Fmt>(get_rmode(fpcr) == kRModeRM, 0u, 0ULL);
-    }
-    return p;
-  }
+  // SF-002: a and b are finite and nonzero here. Adding zero preserves
+  // the exact product, including its sign if it rounds to zero (e.g.
+  // h: 0x8400 * 0x0400 + 0 -> -0, test_arm64_fp_environment_native.cpp).
+  if (zc) return fp_mul_impl<Fmt>(a, b, fpcr, fpsr);
 
   int32_t ea = 0, eb = 0, ec = 0;
   uint64_t ma = 0ULL, mb = 0ULL, mc = 0ULL;
@@ -754,6 +751,9 @@ template <typename Fmt>
 typename Fmt::Bits fp_minmax_impl(typename Fmt::Bits a, typename Fmt::Bits b,
                                   bool is_max, bool is_num,
                                   uint32_t fpcr, uint32_t* fpsr) {
+  a = flush_input<Fmt>(a, fpcr, fpsr);
+  b = flush_input<Fmt>(b, fpcr, fpsr);
+
   if (is_num) {
     // FMINNM / FMAXNM: SNaN still raises IOC and propagates; single QNaN returns the number.
     if (fp_is_snan<Fmt>(a)) return process_nan1<Fmt>(a, fpcr, fpsr);
@@ -761,8 +761,8 @@ typename Fmt::Bits fp_minmax_impl(typename Fmt::Bits a, typename Fmt::Bits b,
     const bool qa = fp_is_qnan<Fmt>(a);
     const bool qb = fp_is_qnan<Fmt>(b);
     if (qa && qb) return is_dn(fpcr) ? Fmt::kDefaultNan : a;
-    if (qa) return flush_input<Fmt>(b, fpcr, fpsr);
-    if (qb) return flush_input<Fmt>(a, fpcr, fpsr);
+    if (qa) return b;
+    if (qb) return a;
   } else {
     typename Fmt::Bits nan_out = 0;
     if (process_nan2<Fmt>(a, b, fpcr, fpsr, nan_out)) {
@@ -770,8 +770,6 @@ typename Fmt::Bits fp_minmax_impl(typename Fmt::Bits a, typename Fmt::Bits b,
     }
   }
 
-  a = flush_input<Fmt>(a, fpcr, fpsr);
-  b = flush_input<Fmt>(b, fpcr, fpsr);
   const int cmp = fp_cmp_ordered<Fmt>(a, b, true);
   if (is_max) return (cmp >= 0) ? a : b;
   return (cmp <= 0) ? a : b;
@@ -780,6 +778,9 @@ typename Fmt::Bits fp_minmax_impl(typename Fmt::Bits a, typename Fmt::Bits b,
 template <typename Fmt>
 uint32_t fp_cmp_impl(typename Fmt::Bits a, typename Fmt::Bits b,
                      uint32_t fpcr, uint32_t* fpsr, bool signal_qnan) {
+  a = flush_input<Fmt>(a, fpcr, fpsr);
+  b = flush_input<Fmt>(b, fpcr, fpsr);
+
   const bool nan_a = fp_is_nan<Fmt>(a);
   const bool nan_b = fp_is_nan<Fmt>(b);
   if (nan_a || nan_b) {
@@ -788,8 +789,6 @@ uint32_t fp_cmp_impl(typename Fmt::Bits a, typename Fmt::Bits b,
     }
     return kNzcvC | kNzcvV;  // Unordered: N=0, Z=0, C=1, V=1 (0x30000000)
   }
-  a = flush_input<Fmt>(a, fpcr, fpsr);
-  b = flush_input<Fmt>(b, fpcr, fpsr);
   const int cmp = fp_cmp_ordered<Fmt>(a, b, false);
   if (cmp == 0) return kNzcvZ | kNzcvC;  // Equal: 0x60000000
   if (cmp < 0)  return kNzcvN;           // Less than: 0x80000000
@@ -799,6 +798,10 @@ uint32_t fp_cmp_impl(typename Fmt::Bits a, typename Fmt::Bits b,
 // Format conversion SrcFmt -> DstFmt.
 template <typename SrcFmt, typename DstFmt>
 typename DstFmt::Bits fp_convert_impl(typename SrcFmt::Bits a, uint32_t fpcr, uint32_t* fpsr) {
+  // SF-001/005: FCVT between formats ignores FZ16 in both directions.
+  // Half 0x0001 is exactly 2^-24; 2^-25 rounds to half zero with UFC|IXC.
+  // Ordinary half arithmetic still flushes (test_arm64_fp_environment_native.cpp).
+  fpcr &= ~kFpcrFz16;
   if (fp_is_nan<SrcFmt>(a)) {
     if (fp_is_snan<SrcFmt>(a)) {
       raise_flag(fpsr, kFpsrIoc);

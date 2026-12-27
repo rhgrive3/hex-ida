@@ -18,6 +18,14 @@ const TYPING_DELAY = 120;
 const PAGE = 1_000_000;
 const OBJC_METHOD = /^([-+]\[\S+ )(.+\])$/;
 
+// Break long identifiers between words without changing the symbol text.
+export function addNameBreaks(node) {
+  const words = node.textContent.split(/(?<=[a-z])(?=[A-Z])/);
+  if (words.length < 2) return;
+  node.replaceChildren(words[0]);
+  for (const word of words.slice(1)) node.append(h('wbr'), word);
+}
+
 /**
  * @param {{
  *   app: any,
@@ -65,6 +73,9 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     collapse.title = label;
   };
 
+  const listRowHeight = () => body.classList.contains('show-method-names')
+    ? Math.max(68, rowHeightFor(4)) : rowHeightFor(4);
+
   const rowFor = (item) => {
     const address = BigInt(item.addr);
     const label = labelOf(item);
@@ -75,7 +86,13 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     const method = OBJC_METHOD.exec(label);
     if (method) {
       row.classList.add('is-method');
-      row.append(h('span', 'ui-fn-class', method[1]), h('span', 'ui-fn-selector', method[2]));
+      const owner = h('span', 'ui-fn-class', method[1]);
+      const selector = h('span', 'ui-fn-selector', method[2]);
+      if (body.classList.contains('show-method-names')) {
+        addNameBreaks(owner);
+        addNameBreaks(selector);
+      }
+      row.append(owner, selector);
     } else row.textContent = label;
     row.type = 'button';
     row.title = `${label}\n0x${address.toString(16).toUpperCase()}`;
@@ -153,7 +170,13 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       const anchor = sameQuery ? visibleAnchor() : null;
       rows = found || [];
       body.dataset.query = search.value;
-      const rowHeight = rowHeightFor(4);
+      // REG-10194-NAMES (workbench-columns): the same long selector can
+      // occur on different classes. Give filtered matches separate lines,
+      // keeping one height throughout the virtual window.
+      const visibleRows = Math.ceil(body.clientHeight / rowHeightFor(4));
+      const methods = search.value.trim() && rows.slice(0, Math.max(1, visibleRows)).some(item => OBJC_METHOD.test(labelOf(item)));
+      body.classList.toggle('show-method-names', Boolean(methods));
+      const rowHeight = listRowHeight();
       if (list && list.rowHeight !== rowHeight) { list.dispose(); list = null; }
       if (!rows.length) {
         list?.dispose();
@@ -266,7 +289,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       }
       mounted = visible;
       if (!visible) return;
-      if (list && list.rowHeight !== rowHeightFor(4)) invalidate();
+      if (list && list.rowHeight !== listRowHeight()) invalidate();
       markCurrent();
     },
     markCurrent,

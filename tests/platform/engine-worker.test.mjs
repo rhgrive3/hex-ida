@@ -6,6 +6,7 @@ import {
   isMainThreadWasmGuardEnabled,
   MainThreadWasmForbiddenError,
 } from '../../js/platform/engine-worker-client.js';
+import { decompileOffThread } from '../../js/platform/decompile-rpc.js';
 import { createRespawnController } from '../../js/platform/engine-worker-abort.js';
 import { createWorkerMessageDispatcher, registerHandler } from '../../js/platform/engine-worker.js';
 import {
@@ -628,6 +629,28 @@ for (const mode of ['timeout', 'dispose']) {
     }
   });
 }
+
+test('#10197: an uncloneable abort reason leaves sibling RPCs on the same real worker', async () => {
+  const client = createEngineClient();
+  try {
+    assert.equal((await client.call('ping')).ok, true);
+    const generation = client.generation;
+    const reason = Symbol('cancel');
+    const ac = new AbortController();
+    const sibling = client.call('ping', { echo: 'unrelated' });
+    const decompile = decompileOffThread({}, {}, { client, signal: ac.signal });
+    await Promise.resolve();
+    assert.equal(client.pendingCount, 2, 'both calls must have been dispatched');
+    ac.abort(reason);
+    await assert.rejects(decompile, err => err.name === 'AbortError' && err.reason === reason);
+    assert.deepEqual((await sibling).value, { pong: true, echo: 'unrelated' });
+    assert.equal(client.pendingCount, 0);
+    assert.equal(client.generation, generation);
+    assert.equal(client.respawnCount, 0);
+  } finally {
+    await client.dispose();
+  }
+});
 
 test('#10194 ERR-R4-002: abort transport failure retires the worker and exposes restart failure', async () => {
   const sent = Promise.withResolvers();

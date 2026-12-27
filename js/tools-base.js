@@ -34,7 +34,7 @@ import { loadDisplayDataForApp, nameDataSlots } from './decompiler/data-slots.js
 import { indexDecompilerInstructions, formatDecompilerSource, fullDecompilerSourceText, hasSingleDecompilerInstruction, primaryDecompilerAddress } from './decompiler/provenance.js';
 import { showDecompilerProvenanceSheet } from './ui/decompiler-provenance-sheet.js';
 import { cfgGraph, callGraph, renderGraph, graphLegend } from './graphview.js';
-import { inferTypes, recoverStruct, TypeStore, structToC, BASIC_TYPES, typeJa } from './types.js';
+import { inferFunctionTypes, recoverStruct, TypeStore, structToC, BASIC_TYPES, typeJa } from './types.js';
 import { prettyName, readableName, shortName, isMangled, findCxxClasses, readVtable, rttiPointerContextForSlice } from './rtti.js';
 import { importList, importsByFramework, exportList, findGlobals } from './linkage.js';
 import { assemble, parseHexBytes, isHexBytes, hexOf, validatePatchRange, validateMultiInstructionPatchRange, instructionPatchArchitectureSupported } from './patch.js';
@@ -772,7 +772,7 @@ export async function showCallGraphPanel(app, addr) {
     currentGraph?.dispose?.();
     currentGraph = null;
   };
-  const sheet = new Sheet(pick('コールグラフ（呼び出し関係図）', 'Call Graph'), {
+  const sheet = new Sheet(pick('コールグラフ', 'Call graph'), {
     size: 'full',
     onClose: () => { disposeCurrentGraph(); },
   });
@@ -782,7 +782,7 @@ export async function showCallGraphPanel(app, addr) {
   if (!isAppEpochCurrent(app, snap, sheet)) return;
   if (!app.program) { status.textContent = pick('呼び出し関係を作れませんでした。', 'Could not build call relationships.'); return; }
   status.remove();
-  sheet.setTitle(pick('コールグラフ（呼び出し関係図）', 'Call Graph') + ' — ' + fnName(app, addr));
+  sheet.body.append(el('div', 'hint', fnName(app, addr)));
 
   let depth = 1;
   const head = el('div', 'graph-head');
@@ -800,7 +800,7 @@ export async function showCallGraphPanel(app, addr) {
   head.append(chips, button('この図の読み方', 'chip', () => showGraphHelp('call')));
 
   const wrap = el('div', 'graph-host');
-  sheet.body.classList.add('nogrow');
+  sheet.body.classList.add('call-graph-body');
   sheet.body.append(head, wrap, graphLegend('call'));
 
   function draw() {
@@ -859,57 +859,73 @@ export async function showTypes(app, addr) {
   if (!res || !res.model) { status.textContent = pick('この場所は関数として解析できませんでした。', 'Could not analyse this location as a function.'); return; }
   status.remove();
 
-  const types = inferTypes(res.model);
-  sheet.body.append(el('div', 'hint',
-    fnName(app, addr) + '\n' +
-    '型は「そのバイト列を何として扱うか」を表します。バイナリには明示されないため、\n命令の使い方（読み書きサイズ・渡し先）から推定しています。'));
+  const types = inferFunctionTypes(app, res.model);
+  sheet.body.append(el('div', 'hint', fnName(app, addr)));
 
   const render = () => {
     body.replaceChildren();
+    const evidence = el('details', 'type-evidence');
+    evidence.append(el('summary', null, pick('型の推定根拠', 'Type evidence')));
+    // A type may have several observations pointing to the same evidence.
+    const explain = (name, observations) => {
+      const reasons = [...new Set(observations.map(w => w.why).filter(Boolean))];
+      if (reasons.length) evidence.append(el('p', null, name + ' · ' + reasons.join(' / ')));
+    };
+    const localsShown = types.locals.slice(0, 60);
+    const marks = new Set([...types.args, types.ret, ...localsShown].map(v => confidenceMark(v.conf)));
+    const declared = types.ret.source === 'objc';
+    const mark = v => v.source !== 'objc' && (declared || marks.size > 1) ? confidenceMark(v.conf) : '';
 
     const args = list();
-    args.append(groupRow('受け取っているもの（引数）'));
-    if (!types.args.length) args.append(tapRow('引数はなさそうです', { disabled: true, sub: 'x0〜x7 を値の設定前に参照していません。' }));
+    args.append(groupRow(declared ? pick('引数（Objective-C の宣言）', 'Arguments (Objective-C declaration)') : '受け取っているもの（引数）'));
+    if (!types.args.length) args.append(tapRow('命令から引数を特定できません', { disabled: true, sub: 'x0〜x7 を値の設定前に参照していません。' }));
     for (const a of types.args) {
       const custom = app.notes.typeOf(addr, 'a' + a.index);
-      args.append(tapRow((custom || a.type) + '  a' + (a.index + 1), {
+      const name = a.name ?? 'a' + (a.index + 1);
+      if (!declared) explain(name, a.why);
+      args.append(tapRow((custom || a.type) + '  ' + name, {
         mono: true,
         sub: 'レジスタ ' + a.reg + '  ·  ' + typeJa(custom || a.type) +
-          (a.why.length ? '\n根拠: ' + a.why.map((w) => w.why).join(' / ') : '') +
           (custom ? '\n（自分で決めた型）' : ''),
-        right: confidenceMark(a.conf),
+        right: mark(a),
         onTap: () => pickType(app, addr, 'a' + a.index, custom || a.type, render),
       }));
     }
     body.append(args);
 
     const ret = list();
-    ret.append(groupRow('返しているもの（戻り値）'));
+    ret.append(groupRow(declared ? pick('戻り値（Objective-C の宣言）', 'Return type (Objective-C declaration)') : '返しているもの（戻り値）'));
     const rt = app.notes.typeOf(addr, 'ret') || types.ret.type;
+    explain(declared ? pick('メソッドの型', 'Method encoding') : pick('戻り値', 'Return value'), types.ret.why);
     ret.append(tapRow(rt, {
-        mono: true,
-      sub: typeJa(rt) + (types.ret.why.length ? '\n根拠: ' + types.ret.why.map((w) => w.why).join(' / ') : ''),
-      right: confidenceMark(types.ret.conf),
+      mono: true,
+      sub: typeJa(rt) === rt ? '' : typeJa(rt),
+      right: mark(types.ret),
       onTap: () => pickType(app, addr, 'ret', rt, render),
     }));
     body.append(ret);
 
     const locals = list();
     locals.append(groupRow('スタック上の変数（ローカル変数）'));
-    if (!types.locals.length) locals.append(tapRow('スタックは使っていません', { disabled: true }));
-    for (const l of types.locals.slice(0, 60)) {
+    if (!types.locals.length) locals.append(tapRow('ローカル変数は見つかりませんでした', { disabled: true }));
+    for (const l of localsShown) {
       const custom = app.notes.typeOf(addr, l.slot);
-      locals.append(tapRow((custom || l.type) + '  var_' + Math.abs(l.offset).toString(16).toUpperCase(), {
+      const name = 'var_' + Math.abs(l.offset).toString(16).toUpperCase();
+      explain(name, l.why);
+      locals.append(tapRow((custom || l.type) + '  ' + name, {
         mono: true,
-        sub: l.slot + '  ·  ' + typeJa(custom || l.type) +
-          (l.why.length ? '\n' + l.why.map((w) => w.why).join(' / ') : ''),
-        right: confidenceMark(l.conf),
+        sub: l.slot + '  ·  ' + typeJa(custom || l.type),
+        right: mark(l),
         onTap: () => pickType(app, addr, l.slot, custom || l.type, render),
       }));
     }
     body.append(locals);
 
-    body.append(noteBox(pick('型を選ぶと変更できます。', 'Select a type to change it.')));
+    if (!declared && marks.size === 1) body.append(el('div', 'hint', pick('推定した型すべて · ', 'Confidence for all inferred types · ') + confidenceMark(types.ret.conf)));
+    if (evidence.childElementCount > 1) body.append(evidence);
+    body.append(noteBox(declared
+      ? pick('引数と戻り値は Objective-C の宣言に基づきます。選択して変更できます。', 'Argument and return types come from Objective-C declarations. Select a type to change it.')
+      : pick('命令から推定した型です。選択して変更できます。', 'Types are inferred from instructions. Select a type to change it.')));
   };
 
   const body = el('div');
@@ -953,16 +969,13 @@ export async function showStructRecover(app, addr) {
   if (!res || !res.model) { status.textContent = pick('解析できませんでした。', 'Could not analyse.'); return; }
   status.remove();
 
-  sheet.body.append(el('div', 'hint',
-    'ひとつのレジスタが [x19, #0x10] / [x19, #0x18] のように使われている場合、\nx19 は連続したメモリ領域（複数の値を持つ塊）を指しています。\nその配置をまとめたものが構造体（struct）です。'));
-
   const rec = recoverStruct(res.model, null);
   if (!rec) {
     sheet.body.append(noteBox('この関数では、構造体として扱える連続アクセスは見つかりませんでした。'));
     return;
   }
 
-  const head = block(rec.base + ' が指している箱');
+  const head = block(pick(rec.base + ' が指す構造体', 'Structure at ' + rec.base));
   head.append(el('div', 'hint', '全体で ' + rec.size + ' バイト、' + rec.members.length + ' フィールドを使用しています。'));
   sheet.body.append(head);
 
@@ -990,7 +1003,10 @@ export async function showStructRecover(app, addr) {
     }
   }));
   actions.append(button('C としてコピー', 'chip', () => copyText(structToC(rec), '構造体')));
-  sheet.body.append(actions);
+  sheet.body.append(actions, el('div', 'hint', pick(
+    '同じレジスタを基準にした読み書きから配置を推定しています。',
+    'Layout inferred from accesses relative to the same register.',
+  )));
 }
 
 // Match structToC for display only. A missing offset follows the high-water
@@ -1099,9 +1115,6 @@ function showStructDetail(app, s, onChange) {
 
 export function showCxxClasses(app) {
   const sheet = new Sheet('C++ のクラス', { size: 'inspector' });
-  sheet.body.append(el('div', 'hint',
-    'C++ ではクラスごとに「仮想関数テーブル（vtable）」と「実行時型情報（RTTI）」が\nバイナリに残る場合があります。これらからクラス名やメンバ構成を特定できます。'));
-
   const classes = findCxxClasses(app.symbols);
   if (!classes.length) {
     sheet.body.append(noteBox(
@@ -1113,7 +1126,10 @@ export function showCxxClasses(app) {
   sheet.body.append(field(search, '探す', () => render()));
   const status = el('div', 'hint', classes.length + ' 個のクラスが見つかりました。');
   const l = list();
-  sheet.body.append(status, l);
+  sheet.body.append(status, l, el('div', 'hint', pick(
+    '実行時型情報（RTTI）や仮想関数テーブルから復元した候補です。',
+    'Candidates recovered from RTTI and virtual function tables.',
+  )));
   const classNamesLower = classes.map((c) => c.name.toLowerCase());
 
   function render() {
@@ -2968,7 +2984,7 @@ export function showIl2cpp(app) {
   sheet.onClose = abortActive;
 
   sheet.body.append(el('div', 'hint',
-    'Unity のアプリは C# で書かれていますが、出荷時にはクラス名やメソッド名が\n' +
+    'Unity のアプリは C# で書かれていますが、出荷時にはクラス名やメソッド名が' +
     '実行ファイルから消え、global-metadata.dat という別ファイルに移ります。\n' +
     'そのファイルを読み込むと、名前の一覧が戻ります。'));
 

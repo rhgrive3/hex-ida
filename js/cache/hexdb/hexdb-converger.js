@@ -220,15 +220,25 @@ export class HexDbConverger {
         this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
       } else if (this._manualPaused) {
         this._setState(CONVERGER_STATE.PAUSED_MANUAL);
-      } else if (this._queue.length > 0) {
-        this._setState(KIND_TO_PHASE[this._queue[0].kind] ?? CONVERGER_STATE.PHASE2_SIG_PROP_AND_STRUCT);
-        if (this._running) this._scheduleNextSlice();
-      } else if (this._queue.length === 0 && this._completedCount > 0) {
-        this._setState(CONVERGER_STATE.CONVERGED);
       } else {
-        this._setState(CONVERGER_STATE.IDLE);
+        this._resumeWork();
       }
     }
+  }
+
+  _resumeWork() {
+    // #10197 (tests/v6-track09-hexdb-budgets.test.mjs): pausing can
+    // cancel the retry timer after the last task failed to checkpoint.
+    // Resume that write before queued jobs, even if no jobs remain.
+    if (this._checkpointPending) {
+      this._setState(CONVERGER_STATE.VERIFYING_CHECKPOINT);
+    } else if (this._queue.length > 0) {
+      this._setState(KIND_TO_PHASE[this._queue[0].kind] ?? CONVERGER_STATE.PHASE2_SIG_PROP_AND_STRUCT);
+    } else {
+      this._setState(this._completedCount > 0 ? CONVERGER_STATE.CONVERGED : CONVERGER_STATE.IDLE);
+      return;
+    }
+    if (this._running) this._scheduleNextSlice();
   }
 
   pauseForPressure() {
@@ -256,14 +266,7 @@ export class HexDbConverger {
       this._setState(CONVERGER_STATE.PAUSED_MANUAL);
       return;
     }
-    if (this._queue.length > 0) {
-      this._setState(KIND_TO_PHASE[this._queue[0].kind] ?? CONVERGER_STATE.PHASE2_SIG_PROP_AND_STRUCT);
-      if (this._running) this._scheduleNextSlice();
-    } else if (this._completedCount > 0) {
-      this._setState(CONVERGER_STATE.CONVERGED);
-    } else {
-      this._setState(CONVERGER_STATE.IDLE);
-    }
+    this._resumeWork();
   }
 
   pause() {
@@ -302,12 +305,7 @@ export class HexDbConverger {
       this._showPressurePause();
       return;
     }
-    if (this._queue.length > 0) {
-      this._setState(KIND_TO_PHASE[this._queue[0].kind] ?? CONVERGER_STATE.PHASE2_SIG_PROP_AND_STRUCT);
-      if (this._running) this._scheduleNextSlice();
-    } else {
-      this._setState(this._completedCount > 0 ? CONVERGER_STATE.CONVERGED : CONVERGER_STATE.IDLE);
-    }
+    this._resumeWork();
   }
 
   /**

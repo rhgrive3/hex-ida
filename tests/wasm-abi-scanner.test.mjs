@@ -224,3 +224,58 @@ test('6. Direct WASM null/short-length guard returns 0', () => {
   assert.equal(standaloneExports.hex_infer_arm64_abi(1024, 16, 0), 0);
   assert.equal(standaloneExports.hex_infer_arm64_abi(1024, 3, 2048), 0);
 });
+
+// PR #10197, matching arm64_scan_contracts in test_pr9993_c2_contracts_native.cpp.
+// The tracked release can predate the native fix. The pr-fast registry
+// restores the current-source projection after setting HEX_REGISTRY_SOURCE_ROOT.
+function checkV2(words, expected) {
+  const bytes = packArm64([...words, 0xd65f03c0]);
+  const jsRes = inferArm64Abi(bytes, { engine: 'js' });
+  assert.equal(jsRes.engine, 'js');
+  assert.equal(jsRes.abiVersion, 2);
+  for (const [key, value] of Object.entries(expected)) {
+    assert.equal(jsRes[key], value, key);
+  }
+  if (standaloneExports || process.env.HEX_REGISTRY_SOURCE_ROOT) {
+    const wasmRes = inferArm64Abi(bytes, { wasmExports: standaloneExports });
+    assert.deepEqual(wasmRes, { ...jsRes, engine: 'wasm' });
+  }
+}
+
+test('PR #10197: X29 must have a known offset from entry SP', () => {
+  const stp32 = 0xa9be7bfd, movFp = 0x910003fd;
+  const loadFp16 = 0xf9400ba9, loadFp32 = 0xf94013a9;
+  checkV2([stp32, movFp, loadFp16], { stackArgBytes: 0 });
+  checkV2([stp32, movFp, loadFp32], { stackArgBytes: 8 });
+  checkV2([stp32, 0x910043fd, loadFp16], { stackArgBytes: 8 }); // ADD X29, SP, #16
+  checkV2([stp32, loadFp32], { stackArgBytes: 0 }); // saving FP does not define it
+  checkV2([stp32, movFp, 0xd280001d, loadFp32], { stackArgBytes: 0 }); // MOV X29, #0
+  checkV2([stp32, movFp, 0x910043a0], { variadicEvidence: 0 }); // FP+16 is local
+  checkV2([stp32, movFp, 0x910083a0], { variadicEvidence: 1 }); // FP+32 reaches entry SP
+});
+
+test('PR #10197: SP releases move the base for later loads but preserve frame size', () => {
+  const sub16 = 0xd10043ff, loadSp = 0xf94003ea;
+  for (const release of [0x910043ff, 0xf84107e9, 0xa8c12be9]) { // ADD, post-index LDR / LDP
+    checkV2([sub16, release, loadSp], { stackFrameBytes: 16, stackArgBytes: 8 });
+  }
+});
+
+test('PR #10197: STGP displacement uses tag granules, STP W and LDPSW use words', () => {
+  checkV2([0x69bf0fe2], { stackFrameBytes: 32 });
+  checkV2([0x29bf0fe2], { stackFrameBytes: 8 });
+  checkV2([0x69410fe2], { stackArgBytes: 16 }); // LDPSW X2, X3, [SP, #8]
+});
+
+test('PR #10197: Swift tuples need X0 through X2 in one return block', () => {
+  const x0 = 0xd2800000, x1 = 0xd2800001, x2 = 0xd2800022, ret = 0xd65f03c0;
+  checkV2([x2, x0], { gpRetMask: 5, retClass: 1 });
+  checkV2([x2, ret, x1, x0], { gpRetMask: 7, retClass: 2 });
+  checkV2([x2, x1, x0], { gpRetMask: 7, retClass: 6 });
+  checkV2([x2, x1, x0, ret, x0], { gpRetMask: 7, retClass: 6 });
+});
+
+test('PR #10197: X8 indirect returns use class 5 even with Swift tuple writes', () => {
+  checkV2([0xf8200101], { hasX8Sret: true, retClass: 5 });
+  checkV2([0xf8200101, 0xd2800022, 0xd2800001, 0xd2800000], { hasX8Sret: true, retClass: 5 });
+});

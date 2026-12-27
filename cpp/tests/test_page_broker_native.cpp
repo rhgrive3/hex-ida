@@ -347,6 +347,17 @@ void test_fragmented_page_accounting() {
   assert(!broker.is_span_active(profile));
   assert(broker.next_page() == 2u * n && broker.free_lease_pages() == n);
 
+  // An interior release can fail without relinquishing ownership.
+  fragmented(n);
+  PageSpan interior{};
+  assert(broker.alloc_pages(RegionKind::LEASE, 2u, 1u, &interior) == HEX_OK);
+  assert(broker.alloc_pages(RegionKind::LEASE, 2u, 2u, &end) == HEX_OK);
+  assert(broker.release_lease(&interior) == HEX_ERR_RESOURCE_LIMIT);
+  assert(broker.is_span_active(interior) && broker.is_span_active(end));
+  assert(broker.release_lease(&end) == HEX_OK);
+  assert(broker.release_lease(&interior) == HEX_OK);
+  assert(broker.next_page() == 2u * n && broker.free_lease_pages() == n);
+
   // When a free tail already occupies the last slot, reclaim that slot and
   // retry the interior release, for both a lease and a profile.
   for (const auto kind : {RegionKind::LEASE, RegionKind::PROFILE}) {

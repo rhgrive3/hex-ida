@@ -21,6 +21,8 @@ using hex::ir::IrPhiIncoming;
 using hex::ir::IrUse;
 using hex::ir::kNone;
 
+#if !HEX_DECOMP_HAS_RESIDENT_IR
+// The standalone build has no resident CFG or value tables.
 constexpr uint64_t kFnvOffsetLo = 0xcbf29ce484222325ULL;
 constexpr uint64_t kFnvOffsetHi = 0x84222325cbf29ce4ULL;
 constexpr uint64_t kFnvPrime = 0x100000001b3ULL;
@@ -92,6 +94,8 @@ void recompute_digest(IrFunction& fn) {
   fn.header.digest_lo64 = js::mix64(lo);
   fn.header.digest_hi64 = js::mix64(hi ^ lo);
 }
+
+#endif
 
 inline uint64_t mask_width(uint64_t v, bool width32) {
   return width32 ? (v & 0xffffffffULL) : v;
@@ -997,7 +1001,13 @@ HexStatus optimize_ir(
 
   const HexStatus du_st = rebuild_def_use(fn, scratch, call_cont);
   if (du_st != HEX_OK) return du_st;
+#if HEX_DECOMP_HAS_RESIDENT_IR
+  // B5-002 (test_ir_optimizer_native): CONST 42; RET v0 did not
+  // change at all, but the partial hash omitted edges and value uses.
+  hex::ir::compute_structural_digest(fn);
+#else
   recompute_digest(fn);
+#endif
 
   if (out_stats) *out_stats = stats;
   return converged ? HEX_OK : HEX_ERR_RESOURCE_LIMIT;

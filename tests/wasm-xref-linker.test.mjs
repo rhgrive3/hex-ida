@@ -444,3 +444,38 @@ test('203/204. writeback expires the page hint; FP lanes never alias GP lanes', 
     }
   }
 });
+
+test('REG-EXTR ADRP clobbers match across Number and BigInt addresses', () => {
+  for (const textVa of [0x10000n, 0x1000000000010000n]) {
+    const page = textVa + 0x40000n;
+    for (const [w, links] of [[0x9ac22001, 0], [0xd53bd041, 0], [0x3a800001, 1], [0x13808001, 1], [0x13807c01, 0]]) {
+      const codeBytes = packInsns([encAdrp(1, textVa, page), w, encAddImm64(8, 1, 0x60)]);
+      const result = linkWasmStructuralHints({
+        textVa, codeBytes, functions: [{ start: textVa, end: textVa + 0x40n }],
+        constTables: [{ va: page + 0x60n, byteLen: 32, kind: 1 }],
+      });
+      assert.equal(result.stats.constTableLinks, links, w.toString(16));
+    }
+  }
+});
+
+test('B10-010 ADRP X19 evidence follows exclusive and FP transfer destinations', () => {
+  for (const textVa of [0x10000n, 0x1000000000010000n]) {
+    const page = textVa + 0x40000n;
+    for (const [links, words] of [
+      [0, [0xc85f7c33, 0x885ffc33, 0xc87fcc22, 0xc8dffc33, 0xc8137c22, 0xc8b37c24,
+        0x48327c24, 0xf8240033, 0x9e660013, 0x9eae0013, 0x1e260013, 0x1ee60013, 0x9ee60013, 0x9e780013, 0x9e58f413]],
+      [1, [0xc8027c33, 0xc89ffc33, 0x9e670260, 0x9eaf0260, 0x9e620260, 0x9e42f660,
+        0x1e660013, 0x9e260013, 0xc85e7c33, 0xc85f7833, 0x48337c24]],
+    ]) {
+      for (const w of words) {
+        const codeBytes = packInsns([encAdrp(19, textVa, page), w, encAddImm64(0, 19, 0x60)]);
+        const result = linkWasmStructuralHints({
+          textVa, codeBytes, functions: [{ start: textVa, end: textVa + 0x40n }],
+          constTables: [{ va: page + 0x60n, byteLen: 32, kind: 1 }],
+        });
+        assert.equal(result.stats.constTableLinks, links, w.toString(16));
+      }
+    }
+  }
+});

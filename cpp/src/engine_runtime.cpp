@@ -63,7 +63,9 @@ extern "C" uint32_t hex_type_arena_reserved_end_page(void) __attribute__((weak))
 // Rebinding the engine invalidates both views, including on a failed upgrade.
 struct DecompMemory {
 #if !defined(__wasm__)
-  alignas(64) uint8_t native_pool[kNativeDecompPoolBytes];
+  // PR #10197: embedding the pool beside PageBroker's nonzero defaults
+  // adds 42 MiB to .data. Give it separate zero-initialized storage in BSS.
+  alignas(64) static inline uint8_t native_pool[kNativeDecompPoolBytes]{};
 #endif
   hex::core::PageBroker broker{};
   hex::core::PageSpan emit_lease{};
@@ -79,6 +81,11 @@ struct DecompMemory {
     scratch_arena.init_fixed(nullptr, 0u);
   }
 };
+
+#if !defined(__wasm__)
+static_assert(sizeof(DecompMemory) < kNativeDecompPoolBytes,
+              "Keep native pool storage separate from initialized lease state");
+#endif
 
 // Keep startup constant-initialized. A dynamic WASM constructor can run
 // again at each exported entry and invalidate already-bound arena views.
@@ -114,8 +121,8 @@ void ensure_decomp_broker_initialized() {
       start_page, HEX_PROFILE_MOBILE, hex::core::kDefaultMobileSoftLimitBytes);
 #else
   (void)broker.init_native(
-      g_decomp_memory.native_pool, sizeof(g_decomp_memory.native_pool),
-      HEX_PROFILE_MOBILE, static_cast<uint32_t>(sizeof(g_decomp_memory.native_pool)));
+      DecompMemory::native_pool, kNativeDecompPoolBytes,
+      HEX_PROFILE_MOBILE, static_cast<uint32_t>(kNativeDecompPoolBytes));
 #endif
 }
 
@@ -463,10 +470,19 @@ static HexStatus hex_engine_decompile_arm64_core(
   ScopedPageLease scratch_lease{};
   hex::Arena dynamic_scratch_arena;
   bool lease_oom = false;
-  hex::Arena* active_emit = select_decomp_emit_arena(word_count, &lease_oom);
+  // A64W-R3-002: a cold 8192-word NOP/RET input fits the 18 MiB tier.
+  // WASM pages cannot shrink. Start there and retain the capped OOM retry
+  // below for dense IR. Always pass the true word count to the pipeline
+  // (wave3-wasm-engine-bridge.test.mjs).
+#if defined(__wasm__)
+  const uint32_t first_tier = word_count > 2048u ? 2048u : word_count;
+#else
+  const uint32_t first_tier = word_count;
+#endif
+  hex::Arena* active_emit = select_decomp_emit_arena(first_tier, &lease_oom);
   if (lease_oom || !active_emit) return HEX_ERR_OOM;
   hex::Arena* active_scratch = select_decomp_scratch_arena(
-      word_count, scratch_lease, dynamic_scratch_arena, &lease_oom);
+      first_tier, scratch_lease, dynamic_scratch_arena, &lease_oom);
   if (lease_oom || !active_scratch) return HEX_ERR_OOM;
 
   hex::decompiler::passes::set_ir_pipeline_scratch_arena(active_scratch);
@@ -476,28 +492,34 @@ static HexStatus hex_engine_decompile_arm64_core(
   HexStatus ir_st = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
       g_default_decomp_session,
       words, word_count, base_addr, func_name_utf8, func_name_len);
-  // Cold-start outlier retry: if a function hit OOM on a lower size tier, retry once
-  // at the capped maximum tier so order-of-execution never causes a spurious OOM.
-  if (hex::runtime::should_retry_decomp_at_max_tier(
-          ir_st, g_decomp_memory.external,
-          active_scratch->capacity(), active_emit->capacity())) {
+  // A small input can exhaust just the fixed 1 MiB emit buffer. On WASM
+  // try the 4 MiB emit buffer with the same 18 MiB scratch tier as a
+  // large input before growing memory again (wo5-large-function-oom).
+  uint32_t tier = first_tier;
+  while (tier < HEX_ENGINE_MAX_DECOMP_WORDS &&
+         hex::runtime::should_retry_decomp_at_max_tier(
+             ir_st, g_decomp_memory.external,
+             active_scratch->capacity(), active_emit->capacity())) {
+#if defined(__wasm__)
+    tier = tier <= 512u ? 2048u : HEX_ENGINE_MAX_DECOMP_WORDS;
+#else
+    tier = HEX_ENGINE_MAX_DECOMP_WORDS;
+#endif
     bool retry_oom = false;
-    hex::Arena* retry_emit = select_decomp_emit_arena(HEX_ENGINE_MAX_DECOMP_WORDS, &retry_oom);
-    hex::Arena* retry_scratch = (!retry_oom && retry_emit)
-        ? select_decomp_scratch_arena(
-              HEX_ENGINE_MAX_DECOMP_WORDS, scratch_lease, dynamic_scratch_arena, &retry_oom)
-        : nullptr;
-    if (!retry_oom && retry_emit && retry_scratch) {
-      active_emit = retry_emit;
-      active_scratch = retry_scratch;
-      hex::decompiler::passes::set_ir_pipeline_scratch_arena(active_scratch);
-      g_default_decomp_session.emit = active_emit;
-      g_default_decomp_session.scratch = active_scratch;
-      g_default_decomp_session.emit_flags = arm64_emit_flags;
-      ir_st = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
-          g_default_decomp_session,
-          words, word_count, base_addr, func_name_utf8, func_name_len);
-    }
+    hex::Arena* retry_emit = select_decomp_emit_arena(tier, &retry_oom);
+    if (retry_oom || !retry_emit) break;
+    hex::Arena* retry_scratch = select_decomp_scratch_arena(
+        tier, scratch_lease, dynamic_scratch_arena, &retry_oom);
+    if (retry_oom || !retry_scratch) break;
+    active_emit = retry_emit;
+    active_scratch = retry_scratch;
+    hex::decompiler::passes::set_ir_pipeline_scratch_arena(active_scratch);
+    g_default_decomp_session.emit = active_emit;
+    g_default_decomp_session.scratch = active_scratch;
+    g_default_decomp_session.emit_flags = arm64_emit_flags;
+    ir_st = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        g_default_decomp_session,
+        words, word_count, base_addr, func_name_utf8, func_name_len);
   }
   hex::decompiler::passes::set_ir_pipeline_scratch_arena(&g_scratch_arena);
   g_default_decomp_session.scratch = &g_scratch_arena;
@@ -616,6 +638,11 @@ uint32_t hex_engine_decompile_arm64_ir_v2_probe(
     const uint32_t* words, uint32_t n, uint32_t base_lo, uint32_t base_hi) {
   if (!g_initialized) return static_cast<uint32_t>(hex::decompiler::ir::IRV2_DECODE);
   clear_last_output();
+  // B10-002: probe(nullptr, 0x100000) must fail at decode before a
+  // dynamic lease grows memory. Preserve IR stage precedence for invalid
+  // input versus a budget error (wave3-wasm-engine-bridge.test.mjs).
+  if (!words || !n) return static_cast<uint32_t>(hex::decompiler::ir::IRV2_DECODE);
+  if (n > HEX_ENGINE_MAX_DECOMP_WORDS) return static_cast<uint32_t>(hex::decompiler::ir::IRV2_BUDGET);
   ScopedPageLease scratch_lease{};
   hex::Arena dynamic_scratch_arena;
   bool lease_oom = false;

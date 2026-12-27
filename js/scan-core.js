@@ -188,7 +188,9 @@
       // REG-PRFM-PRFOP (#10130, scan-parallel-equivalence): PRFM [x1] uses prfop, not a GP destination.
       if (!pair.load && !pair.store && !pair.prefetch) {
         const value = values && values[pair.rn] != null ? values[pair.rn] + pair.imm : null;
-        write(pair.rd, value, pair.rd !== pair.rn);
+        // ARM64-R2-D6-001: ADD X1,X1,#1 invalidates X1 even without a known
+        // start address (scan-parallel-equivalence.test.mjs).
+        write(pair.rd, value, pair.rd !== pair.rn || pair.imm !== 0n);
       } else if (pair.load && pair.gpDest !== false) {
         unknown(pair.rd);
       }
@@ -560,7 +562,8 @@
                   if (r >= 0 && r < 32) {
                     const rnVal = values[pair.rn];
                     values[r] = rnVal != null ? rnVal + pair.imm : null;
-                    if (r !== pair.rn) lastWrite[r] = byteOff;
+                    // Same self-add rule as noteLoopProvenanceState (ARM64-R2-D6-001).
+                    if (r !== pair.rn || pair.imm !== 0n) lastWrite[r] = byteOff;
                   }
                 } else if (pair.load && pair.gpDest !== false) {
                   const r = pair.rd;
@@ -933,7 +936,7 @@
           const index = chunkWordBase + localIndex;
           const w = dv.getUint32(i * 4, true);
           const pc = regionVm + BigInt(pos + i * 4);
-          provenance.enter(pc);
+          provenance.enter(pc, w);
           const kind = Words.classifyWord(w);
           if (localIndex < kinds.length) kinds[localIndex] = canonicalProgramKind(w, kind, Words);
 
@@ -955,22 +958,16 @@
           if (rel) {
             // ADR/ADRP XZR discard the write and leave SP untouched.
             if (rel.reg === 31) continue;
-            provenance.note(rel.reg, rel.value, index);
+            provenance.note(rel.reg, rel.value, index, !rel.page);
             if (!rel.page) addRef(pc, rel.value, 0);
             if (budgetCapped) break;
             continue;
           }
 
           const pair = Words.pairedOffset(w);
-          const base = pair ? provenance.base(pair.rn, index, {
-            allowEntryFallback: pair.load || pair.store,
-          }) : null;
-          if (pair && base != null) {
-            const full = base + pair.imm;
+          const full = pair ? provenance.resolvePair(pair, index) : null;
+          if (full != null) {
             addRef(pc, full, pair.load ? 1 : pair.store ? 2 : 0);
-            // REG-PRFM-PRFOP (#10130, scan-parallel-equivalence): PRFM [x1] uses prfop, not a GP destination.
-            if (!pair.load && !pair.store && !pair.prefetch) provenance.note(pair.rd, full, index);
-            else if (pair.load && pair.gpDest !== false) provenance.kill(pair.rd);
             if (budgetCapped) break;
             continue;
           }

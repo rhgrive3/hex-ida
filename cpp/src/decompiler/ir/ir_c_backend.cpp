@@ -56,7 +56,8 @@ static inline uint32_t format_prefixed_hex(const char* prefix, uint64_t v, char*
   return out;
 }
 
-static inline bool name_table_has_name(const IrNameTable* table, const char* name, uint32_t len) {
+static inline bool name_table_has_name(const IrNameTable* table, const char* name, uint32_t len,
+                                       const uint64_t* own_target = nullptr) {
   if (!table || !name || len == 0u) return false;
   if (table->func_name_len == len) {
     bool eq = true;
@@ -78,6 +79,14 @@ static inline bool name_table_has_name(const IrNameTable* table, const char* nam
       }
     }
     if (eq) return true;
+  }
+  // PR #10199 (test_atomic_cas_fail_closed_and_diag): a local
+  // __at_ptr_3_1 must not hide the later call __at_ptr_3_1(). A tail
+  // transfer checking its own symbol allows references to that address.
+  for (uint32_t i = 0u; i < table->call_count; ++i) {
+    const auto& symbol = table->calls[i];
+    if (own_target && symbol.target_addr == *own_target) continue;
+    if (hex::StringView(symbol.name, symbol.name_len) == hex::StringView(name, len)) return true;
   }
   return false;
 }
@@ -1267,6 +1276,14 @@ struct LoweringCtx {
           if (msb_set || out_of_width) {
             return required_cast(CType::i(cmp_w), e, addr, blk);
           }
+          // REG-PRINT-U64-CMP (test_c_printer_native, lt17): CMP X0,#17
+          // followed by CSET LT must accept -1. A shared unsigned immediate
+          // must not force an unsigned comparison. The sign and range checks
+          // above prove that the signed literal has the same value.
+          if (e->type.equals(CType::u(64u)) &&
+              (e->flags & (kCExprFlagSigned | kCExprFlagPreferHex)) == 0u)
+            return builder->make_const_int(trunc, CType::i(cmp_w), true, false,
+                                           e->source_addr, e->source_block);
           return e;
         } else {
           const bool neg_signed =
@@ -1940,7 +1957,7 @@ struct LoweringCtx {
     const CType elem_ty = ctype_for_mem_bytes(bytes, false, false);
     CExpr* ptr = build_atomic_ptr_expr(idx, ins.src0, elem_ty, pc, blk, depth);
     CExpr* val = builder->make_cast(elem_ty, build_val_expr(ins.src1, depth + 1u), pc, blk);
-    const char* fn = "__atomic_fetch_add";
+    const char* fn = nullptr;
     switch (ins.subop) {
       case ATOMIC_LDCLR:
         fn = "__atomic_fetch_and";
@@ -1956,9 +1973,12 @@ struct LoweringCtx {
         fn = "__atomic_exchange_n";
         break;
       case ATOMIC_LDADD:
-      default:
         fn = "__atomic_fetch_add";
         break;
+      default:
+        // D8-R1-004 (test_ir_c_validate_native): tag 255 is unknown.
+        // Never fabricate a fetch-add effect, even for a discarded result.
+        return build_atomic_diag_expr(idx, depth);
     }
     CExpr* order = builder->make_var(atomic_mem_order_name(ins.mem_flags), CType::u(32u), pc, blk);
     CExpr* args[3] = {ptr, val, order};
@@ -2042,10 +2062,10 @@ struct LoweringCtx {
     return true;
   }
 
-  // Display/diagnostic pseudo-C for OP_ATOMIC_CAS that preserves all known fields
+  // Display/diagnostic pseudo-C for OP_ATOMIC_CAS and OP_ATOMIC_RMW that preserves all known fields
   // (subop, mem_bytes, width, mem_flags, ptr, expected, desired) and marks unknown
   // operands explicitly as __hex_unknown while failing closed via unhandled_op_count.
-  CExpr* build_atomic_cas_diag_expr(uint32_t idx, uint32_t depth) const {
+  CExpr* build_atomic_diag_expr(uint32_t idx, uint32_t depth) const {
     const IrInst& ins = insts[idx];
     const uint64_t pc = ins.pc;
     const uint32_t blk = ins.block;
@@ -2065,7 +2085,9 @@ struct LoweringCtx {
         builder->make_const_int(ins.mem_flags, CType::u(32u), false, ins.mem_flags != 0u, pc, blk),
         diag_operand(ins.src0),
         diag_operand(ins.src1),
-        diag_operand(ins.src2)};
+        ins.op == OP_ATOMIC_CAS ? diag_operand(ins.src2) : nullptr};
+    if (ins.op == OP_ATOMIC_RMW)
+      return builder->make_call(hex::StringView("__hex_atomic_rmw", 16u), args, 6u, ty, pc, blk);
     return builder->make_call(hex::StringView("__hex_atomic_cas", 16u), args, 7u, ty, pc, blk);
   }
 
@@ -4661,6 +4683,46 @@ struct LoweringCtx {
       case OP_SELECT:
       case OP_FP_SELECT: {
         if (display_abi_gaps && ins.op == OP_SELECT) {
+          // A64W-R3-003: FCMP S0,S1; CSET W0,GT should display fa1 > fa2.
+          // Only discard a single-use flags lookup on two pure inputs. Match
+          // the effective condition after CSET inversion, including unordered
+          // (NZCV=3), since e.g. ARM LT accepts NaN but C '<' does not.
+          // Exhaustive predicate check: wave3-wasm-engine-bridge.test.mjs.
+          if (ins.width == 32u && ins.reg_class == REG_CLASS_GP && ins.subop < 14u &&
+              ins.src0 < idx && value_uses && value_uses[ins.src0] == 1u) {
+            const auto& fl = insts[ins.src0];
+            auto param = [&](uint32_t v) {
+              return v < ins.src0 && !insts[v].dead && insts[v].op == OP_PARAM &&
+                     insts[v].reg_class == REG_CLASS_VEC;
+            };
+            auto bit = [&](uint32_t v) -> unsigned {
+              v = follow_copies(insts, inst_count, v);
+              return v < idx && !insts[v].dead && insts[v].op == OP_CONST &&
+                     insts[v].width == 32u && insts[v].imm <= 1u
+                         ? static_cast<unsigned>(insts[v].imm) : 2u;
+            };
+            if (fl.op == OP_FP_CMP && !fl.dead && fl.block == blk &&
+                (fl.width == 32u || fl.width == 64u) && param(fl.src0) && param(fl.src1) &&
+                bit(ins.src1) + bit(ins.src2) == 1u) {
+              const uint8_t cc = static_cast<uint8_t>(ins.subop ^ bit(ins.src2));
+              constexpr uint16_t eq = 1u << 6, lt = 1u << 8, gt = 1u << 2, un = 1u << 3;
+              const auto outcomes = kConditionMasks[cc] & (eq | lt | gt | un);
+              auto compare = [&](CCmpOp op) {
+                auto* a = fp_scalar_operand(fl.src0, fl.width, fl.pc, blk, depth);
+                auto* b = fp_scalar_operand(fl.src1, fl.width, fl.pc, blk, depth);
+                auto* result = builder->make_compare(op, a, b, fl.pc, blk);
+                return required_cast(CType::u(32u), result, pc, blk);
+              };
+              switch (outcomes) {
+                case eq: return compare(CCMP_EQ);
+                case lt | gt | un: return compare(CCMP_NE);
+                case lt: return compare(CCMP_LT);
+                case gt: return compare(CCMP_GT);
+                case lt | eq: return compare(CCMP_LE);
+                case gt | eq: return compare(CCMP_GE);
+              }
+            }
+          }
           const auto p = match_display_ccmp_cset(insts, inst_count, value_uses, idx);
           if (p.flag != kNoVal) {
             CExpr* gate = build_folded_cmp_expr(p.gate, pc, blk, depth + 1u);
@@ -4770,7 +4832,7 @@ struct LoweringCtx {
         return build_atomic_rmw_expr(idx, depth);
 
       case OP_ATOMIC_CAS:
-        return build_atomic_cas_diag_expr(idx, depth);
+        return build_atomic_diag_expr(idx, depth);
 
       case OP_MEM_LOAD:
       case OP_LOAD: {
@@ -10077,11 +10139,17 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   char gp2_buf[32]{};
   hex::StringView gp2_name("__gp2_ret", 9u);
   CType gp2_type{};
-  const bool epilogue_gp2_ret = frame_epilogue && frame_gp_mask && !frame_steps &&
-      input.ret_gp_x1 != kNoVal && !input.hfa_count && !config.display_abi_gaps &&
+  // A64W-R3-001 (test_ir_decompile_native): leaf X0:X1 results do not
+  // need a call epilogue. Reuse the two-word ABI carrier in both modes.
+  const bool leaf_gp2_ret = !input.call_snap_count && input.block_count == 1u &&
+      input.block_terms[0].op == TERM_RET && input.block_terms[0].val < inst_count &&
+      input.ret_gp_x1 < inst_count && !input.hfa_count &&
       !(input.user_ctx && input.user_ctx->has_ret_type());
+  const bool gp2_ret = leaf_gp2_ret || (frame_epilogue && frame_gp_mask && !frame_steps &&
+      input.ret_gp_x1 != kNoVal && !input.hfa_count && !config.display_abi_gaps &&
+      !(input.user_ctx && input.user_ctx->has_ret_type()));
   uint32_t extra_call_ret_cap = 0u;
-  if (epilogue_gp2_ret) {
+  if (gp2_ret) {
     if (name_table_has_name(&name_table, gp2_name.data(), gp2_name.size())) {
       const auto len = format_unique_temp_name(&name_table, inst_count, gp2_buf, sizeof(gp2_buf));
       gp2_name = hex::StringView(gp2_buf, len);
@@ -11009,7 +11077,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   for (uint32_t b = 0u; b < input.block_count; ++b) {
     if (input.fp_returns && input.fp_returns[b].count)
       blk_stmt_counts[b] += input.hfa_count ? input.hfa_count : 1u;
-    if (epilogue_gp2_ret && input.block_terms[b].op == TERM_RET)
+    if (gp2_ret && input.block_terms[b].op == TERM_RET)
       blk_stmt_counts[b] += 2u;
     if ((input.block_terms[b].op == TERM_TRAP && input.block_terms[b].val == kNoVal) ||
         (input.block_terms[b].op == TERM_NONE && !ret_is_void_for_cnt)) {
@@ -11038,7 +11106,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     extra_call_ret_decls[extra_call_ret_count++] =
         builder.make_decl(hfa_name, hfa_type, nullptr, {}, 0u, input.entry_block, false);
   }
-  if (epilogue_gp2_ret) {
+  if (gp2_ret) {
     extra_call_ret_decls[extra_call_ret_count++] =
         builder.make_decl(gp2_name, gp2_type, nullptr, {}, 0u, input.entry_block, false);
   }
@@ -11067,7 +11135,37 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   }
 
   const bool multi_step_frame = frame_steps && frame_gp_mask && lctx.private_stack_bytes;
+  // D8-R1-005 (test_ir_c_validate_native): a function named __at_ptr_3
+  // must not be hidden by an RMW temporary. Apply the same suffix search
+  // to every min/max and CAS name, and reject an exhausted name space.
+  auto atomic_temp_name = [&](const char* prefix, uint32_t id, char (&buf)[32], uint32_t& n) {
+    auto decimal = [&](uint32_t v) {
+      char digits[10];
+      uint32_t count = 0u;
+      do { digits[count++] = static_cast<char>('0' + v % 10u); v /= 10u; } while (v);
+      while (count) buf[n++] = digits[--count];
+    };
+    n = 0u;
+    while (prefix[n]) {
+      if (n >= 17u) return false;  // 10 id digits, '_', 3 suffix digits, NUL
+      buf[n] = prefix[n];
+      ++n;
+    }
+    decimal(id);
+    const uint32_t base = n;
+    for (uint32_t suffix = 0u; suffix < 1000u; ++suffix) {
+      n = base;
+      if (suffix) {
+        buf[n++] = '_';
+        decimal(suffix);
+      }
+      buf[n] = '\0';
+      if (!name_table_has_name(&name_table, buf, n)) return true;
+    }
+    return false;
+  };
   const bool epilogue_frame = frame_epilogue && frame_gp_mask && lctx.private_stack_bytes && !multi_step_frame;
+  const bool use_gp2_return = leaf_gp2_ret || (gp2_ret && epilogue_frame);
   const bool terminal_frame = frame_gp_mask && lctx.private_stack_bytes && !multi_step_frame && !epilogue_frame;
   const bool entry_frame = resume_frame || terminal_frame || multi_step_frame || epilogue_frame || (guard_prefix && lctx.private_stack_bytes);
   for (uint32_t i = 0u; i < inst_count; ++i) {
@@ -11136,10 +11234,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         auto mk_temp = [&](const char* prefix, CType ty) -> hex::StringView {
           char nb[32];
           uint32_t n = 0u;
-          while (prefix[n] != '\0' && n < 20u) { nb[n] = prefix[n]; ++n; }
-          char db[12]; uint32_t nd = 0u; uint32_t v = i;
-          do { db[nd++] = static_cast<char>('0' + (v % 10u)); v /= 10u; } while (v != 0u);
-          while (nd > 0u) nb[n++] = db[--nd];
+          if (!atomic_temp_name(prefix, i, nb, n)) ++res.unhandled_op_count;
           hex::StringView sv = builder.clone_str(hex::StringView(nb, n));
           if (extra_atomic_decls && extra_atomic_count < extra_atomic_cap) {
             extra_atomic_decls[extra_atomic_count++] = builder.make_decl(sv, ty, nullptr, {}, ins.pc, b, false);
@@ -11213,35 +11308,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           (use_counts[i] == 0u || materialized[i] != 0u);
       char nb[32];
       uint32_t n = 0u;
-      if (cas_sound) {
-        const char* prefix = "__cas_exp_";
-        while (prefix[n] != '\0') { nb[n] = prefix[n]; ++n; }
-        char db[12]; uint32_t nd = 0u; uint32_t v = i;
-        do { db[nd++] = static_cast<char>('0' + (v % 10u)); v /= 10u; } while (v != 0u);
-        while (nd > 0u) nb[n++] = db[--nd];
-        nb[n] = '\0';
-        const uint32_t base_n = n;
-        // Checks func_name and params/locals (not TU-level globals/externs).
-        if (name_table_has_name(&name_table, nb, n)) {
-          bool unique_found = false;
-          for (uint32_t sfx = 1u; sfx < 1000u; ++sfx) {
-            uint32_t pos = base_n;
-            nb[pos++] = '_';
-            uint32_t sv = sfx; uint32_t sn = 0u; char sd[12];
-            do { sd[sn++] = static_cast<char>('0' + (sv % 10u)); sv /= 10u; } while (sv != 0u);
-            while (sn > 0u && pos + 1u < sizeof(nb)) nb[pos++] = sd[--sn];
-            nb[pos] = '\0';
-            n = pos;
-            if (!name_table_has_name(&name_table, nb, n)) {
-              unique_found = true;
-              break;
-            }
-          }
-          if (!unique_found) cas_sound = false;
-        }
-      }
+      if (cas_sound) cas_sound = atomic_temp_name("__cas_exp_", i, nb, n);
       if (!cas_sound) {
-        CExpr* diag = lctx.build_atomic_cas_diag_expr(i, 0u);
+        CExpr* diag = lctx.build_atomic_diag_expr(i, 0u);
         if (materialized[i] != 0u && use_counts[i] != 0u) {
           stmt = builder.make_assign(lctx.make_var_for_inst(i, ins.pc, b), diag, CASSIGN_EQ, ins.pc, b);
         } else {
@@ -11673,7 +11742,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         blk_stmts[b][blk_stmt_written[b]++] = stmt;
       }
     }
-    if (term.op == TERM_RET && term.val != kNoVal && !terminal_frame && epilogue_gp2_ret && epilogue_frame) {
+    if (term.op == TERM_RET && term.val != kNoVal && !terminal_frame && use_gp2_return) {
       CExpr* r0_val = lctx.coerce_assign_rhs(CType::u(64u), lctx.build_val_expr(term.val, 0u), term.pc, b, term.val);
       CExpr* r1_val = lctx.coerce_assign_rhs(CType::u(64u), lctx.build_val_expr(input.ret_gp_x1, 0u), term.pc, b, input.ret_gp_x1);
       auto* f0 = builder.make_field(builder.make_var(gp2_name, gp2_type, term.pc, b),
@@ -11693,7 +11762,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (term.op == TERM_COND_FLAG || term.op == TERM_COND_ZERO ||
         term.op == TERM_COND_BIT || term.op == TERM_SWITCH) {
       sblocks[b].cond = build_term_cond(lctx, term, &block_cmps[b], b);
-    } else if (term.op == TERM_RET && term.val != kNoVal && !terminal_frame && !(epilogue_gp2_ret && epilogue_frame)) {
+    } else if (term.op == TERM_RET && term.val != kNoVal && !terminal_frame && !use_gp2_return) {
       if (ret_is_void) {
         // The return type was decided as void: x0 at the RET is not a result.
         ++res.void_ret_value_drops;
@@ -13149,12 +13218,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   func_ast.unknown_fp_arg_bits = lctx.unknown_fp_arg_bits;
   func_ast.mixed_fp_arg_holes = lctx.mixed_fp_arg_holes;
   auto helper_conflict = [&](hex::StringView name) {
-    if (name_table_has_name(&name_table, name.data(), name.size())) return true;
-    for (uint32_t i = 0; i < name_table.call_count; ++i) {
-      const auto& symbol = name_table.calls[i];
-      if (hex::StringView(symbol.name, symbol.name_len) == name) return true;
-    }
-    return false;
+    return name_table_has_name(&name_table, name.data(), name.size());
   };
   if ((lctx.unknown_gp_arg && helper_conflict("__unknown_gp")) ||
       (lctx.unknown_fp_arg_bits && helper_conflict("__unknown_fp")) ||
@@ -13288,13 +13352,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       char buf[40];
       const auto symbol = cs && cs->name_len ? hex::StringView(cs->name, cs->name_len)
           : hex::StringView(buf, format_prefixed_hex("sub_", addr, buf, sizeof(buf)));
-      bool conflict = (cs && (cs->from_user_ctx || cs->from_til) && !cs->exact_identifier) ||
-          symbol == func_ast.name || name_table_has_name(&name_table, symbol.data(), symbol.size());
-      for (uint32_t i = 0u; i < name_table.call_count; ++i) {
-        const auto& other = name_table.calls[i];
-        if (other.target_addr != addr && hex::StringView(other.name, other.name_len) == symbol)
-          conflict = true;
-      }
+      const bool conflict = (cs && (cs->from_user_ctx || cs->from_til) && !cs->exact_identifier) ||
+          symbol == func_ast.name || name_table_has_name(&name_table, symbol.data(), symbol.size(), &addr);
       if (conflict) ++res.unhandled_op_count;
       else func_ast.arm64_frame_tail = builder.clone_str(symbol);
     }
@@ -13307,7 +13366,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           (config.ret_type.ptr_depth > 0u || config.ret_type.kind == CTYPE_PTR ||
            ((config.ret_type.kind == CTYPE_INT || config.ret_type.kind == CTYPE_UINT) &&
             config.ret_type.width_bits <= 64u));
-      if (!scalar_gp_ret && !epilogue_gp2_ret) ++res.unhandled_op_count;
+      if (!scalar_gp_ret && !gp2_ret) ++res.unhandled_op_count;
       else func_ast.arm64_frame_epilogue = true;
     }
   } else if (lctx.private_stack_bytes && guard_prefix) {
@@ -13517,7 +13576,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     func_ast.ret_type = CType::custom(
         builder.clone_str(hex::StringView(input.user_ctx->ret_type, input.user_ctx->ret_type_len)));
   } else {
-    func_ast.ret_type = input.hfa_count ? hfa_type : ((epilogue_gp2_ret && epilogue_frame) ? gp2_type : config.ret_type);
+    func_ast.ret_type = input.hfa_count ? hfa_type : (use_gp2_return ? gp2_type : config.ret_type);
   }
   func_ast.params = params;
   func_ast.param_count = pi;

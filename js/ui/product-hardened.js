@@ -566,8 +566,10 @@ function indexSummary(app) {
     const signature = JSON.stringify([file?.name, file?.format, architecture, rows]);
     if (signature === last) return;
     last = signature;
+    // Counts belong to the indexing stages. A later scan can find more
+    // strings or functions without changing that snapshot.
     const c = card(file?.name || text('ファイルの索引', 'File index'), {
-      subtitle: file?.name ? [file.format, architecture].filter(Boolean).join(' · ') : '',
+      subtitle: [text('索引作成時の件数', 'Counts at indexing'), file?.format, architecture].filter(Boolean).join(' · '),
     });
     for (const row of rows) c.body.append(listRow(row));
     root.replaceChildren(c.root);

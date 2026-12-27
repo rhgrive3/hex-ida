@@ -745,3 +745,152 @@ test('#10194 ANA-R8-004 invalid members cannot silently shrink the surrounding l
   assert.equal(parsed.structs.get('S').layoutState, 'partial');
   assert.deepEqual(compileParsedHeaderToIr(parsed).structLayouts, []);
 });
+
+test('#10197 unknown array bounds still decay in function parameters only', () => {
+  const parsed = parse(`
+    void f(unsigned n, int a[n]);
+    void g(int a[*]);
+    void controls(int scalar, int *ptr, int (*row)[4], int a[3], int *items[*]);
+    struct Unknown { int a[missing]; char tail; };
+  `);
+  const ir = compileParsedHeaderToIr(parsed);
+  const [f, g, controls] = ir.functions;
+  const [scalar, ptr, row, fixed, items] = controls.paramHexTypes;
+  assert.notEqual(scalar, ptr);
+  assert.deepEqual([f.paramHexTypes[1], g.paramHexTypes[0], row, fixed], [ptr, ptr, ptr, ptr]);
+  assert.notEqual(items, ptr);
+  assert.deepEqual(parsed.functions[2].params.map(p => p.type.ptrDepth), [0, 1, 1, 1, 2]);
+  assert.equal(parsed.structs.get('Unknown').layoutState, 'partial');
+  assert.deepEqual(ir.structLayouts, []);
+});
+
+test('#10197 zero-width barriers in packed records follow target alignment', () => {
+  // Clang 18 -Xclang -fdump-record-layouts-complete. AAPCS64 also
+  // propagates the barrier alignment to the enclosing record.
+  for (const [target, align, size, tail] of [
+    ['x86_64-linux-gnu', 1, 6, 5],
+    ['aarch64-linux-gnu', 4, 8, 5],
+    ['arm64-apple-darwin', 1, 6, 5],
+    ['x86_64-pc-windows-msvc', 1, 9, 8],
+    ['x86_64-w64-windows-gnu', 4, 12, 8],
+  ]) {
+    for (const tag of ['struct __attribute__((packed))', '#pragma pack(1)\nstruct']) {
+      const parsed = parse(tag + ' S { unsigned a:1; unsigned :0; unsigned b:1; char tail; };', { target });
+      assert.deepEqual(parsed.diagnostics, []);
+      const s = compileParsedHeaderToIr(parsed).structLayouts[0];
+      assert.deepEqual([s.totalSize, parsed.structs.get('S').align], [size, align], target);
+      assert.deepEqual(s.members.map(m => [m.name, m.offset, m.bfLsb]),
+        [['a', 0, 0], ['b', 4, 0], ['tail', tail, 0]], target);
+    }
+  }
+});
+
+test('#10197 packed and ordinary members share the same next bit on GNU targets', () => {
+  for (const target of ['x86_64-linux-gnu', 'aarch64-linux-gnu']) {
+    for (const [first, second, bit, tail, size] of [
+      ['4 __attribute__((packed))', '5', 4, 2, 4],
+      ['4', '5 __attribute__((packed))', 4, 2, 4],
+      ['4', '5', 4, 2, 4],
+      // Only a packed second member may straddle the 32-bit boundary.
+      ['30 __attribute__((packed))', '5', 32, 5, 8],
+      ['30', '5 __attribute__((packed))', 30, 5, 8],
+      ['4', '5 __attribute__((packed, aligned(2)))', 16, 3, 4],
+    ]) {
+      const src = `struct S { unsigned a:${first}; unsigned b:${second}; char tail; };`;
+      const parsed = parse(src, { target });
+      assert.deepEqual(parsed.diagnostics, [], src);
+      const s = compileParsedHeaderToIr(parsed).structLayouts[0];
+      const [a, b, c] = s.members;
+      assert.deepEqual([a.offset, a.bfLsb, b.offset * 8 + b.bfLsb, b.bfWidth, c.offset, s.totalSize],
+        [0, 0, bit, 5, tail, size], src);
+    }
+  }
+});
+
+test('#10197 packed specifier positions and anonymous padding survive layout export', () => {
+  for (const decl of ['__attribute__((packed)) unsigned b:5', 'unsigned __attribute__((packed)) b:5']) {
+    const p = parse(`struct S { unsigned a:30; ${decl}; char tail; };
+      struct Pad { unsigned :3; };
+      struct Unknown { unsigned a:MISSING __attribute__((packed)); int b; };`,
+      { target: 'x86_64-linux-gnu' });
+    const layouts = compileParsedHeaderToIr(p).structLayouts;
+    assert.deepEqual(layouts.map(s => [s.name, s.totalSize]), [['S', 8], ['Pad', 1]]);
+    const b = layouts[0].members[1];
+    assert.deepEqual([b.offset, b.bfLsb, b.bfWidth], [3, 6, 5]);
+    assert.equal(layouts[1].members[0].size, 1);
+    assert.equal(p.structs.get('Unknown').layoutState, 'partial');
+  }
+});
+
+test('#10197 Microsoft bitfield barriers require a preceding allocation unit', () => {
+  for (const target of ['x86_64-w64-windows-gnu', 'x86_64-pc-windows-msvc']) {
+    for (const [pragma, attr] of [['', '__attribute__((packed))'], ['#pragma pack(1)', ''], ['', '']]) {
+      const p = parse(`
+        ${pragma}
+        struct ${attr} S { char x; unsigned :0; char tail; };
+        union ${attr} U { char x; unsigned :0; char tail; };
+        struct ${attr} T { unsigned :0; char tail; };
+        _Static_assert(_Alignof(struct S) == 1 && sizeof(struct S) == 2, "inactive barrier");
+      `, { target });
+      assert.deepEqual(p.diagnostics, [], target);
+      for (const [name, tail, size] of [['S', 1, 2], ['U', 0, 1], ['T', 0, 1]]) {
+        const def = p.structs.get(name) ?? p.unions.get(name);
+        assert.deepEqual([def.members.at(-1).offset, def.size, def.align], [tail, size, 1], target);
+      }
+    }
+  }
+});
+
+test('#10197 pragma caps record alignment but does not clamp bitfield positions', () => {
+  const cycle = parse('struct S { struct S x; unsigned b:2; }; _Static_assert(_Alignof(struct S)==1,"cycle");');
+  assert.ok(cycle.diagnostics.some(d => /could not be evaluated: cycle/.test(d.message)));
+  for (const target of ['x86_64-linux-gnu', 'aarch64-linux-gnu']) {
+    for (const cap of [1, 2]) {
+      const recordAlign = target === 'aarch64-linux-gnu' ? 8 : cap;
+      const size = recordAlign === 8 ? 16 : 10;
+      const p = parse(`
+        #pragma pack(${cap})
+        struct Barrier { unsigned a:3; unsigned :0 __attribute__((aligned(8))); unsigned b:2; char tail; };
+        struct Over { unsigned a:3; unsigned b:1 __attribute__((aligned(8))); char tail; };
+        struct Exact { unsigned a:3; unsigned b:1 __attribute__((aligned(${cap}))); char tail; };
+        struct Packed { unsigned char a:3; unsigned b:1 __attribute__((packed)); char tail; };
+        _Static_assert(_Alignof(struct Barrier) == ${recordAlign} && sizeof(struct Barrier) == ${size}, "barrier");
+        _Static_assert(_Alignof(struct Packed) == ${cap}, "pragma");
+      `, { target });
+      assert.deepEqual(p.diagnostics, [], target);
+      const layouts = compileParsedHeaderToIr(p).structLayouts;
+      assert.deepEqual(layouts.map(s => {
+        const [, b, tail] = s.members;
+        return [s.name, b.offset * 8 + b.bfLsb, tail.offset, s.totalSize, p.structs.get(s.name).align];
+      }), [
+        ['Barrier', 64, 9, size, recordAlign],
+        ['Over', 3, 1, 2, cap],
+        ['Exact', cap * 8, cap + 1, cap + 2, cap],
+        ['Packed', 3, 1, 2, cap],
+      ]);
+    }
+  }
+});
+
+test('#10197 Microsoft packed units and union barriers follow Clang record layouts', () => {
+  for (const [target, msvc] of [['x86_64-w64-windows-gnu', false], ['x86_64-pc-windows-msvc', true]]) {
+    const p = parse(`
+      #pragma pack(1)
+      struct Same { char x; unsigned a:1; unsigned :0; char tail; };
+      struct Wide { char x; unsigned a:25; unsigned :0; char tail; };
+      struct Mixed { unsigned char a:3; unsigned b:4; char tail; };
+      union Active { unsigned char a:1; unsigned :0; char x; };
+      union Empty { unsigned :0; };
+    `, { target });
+    assert.deepEqual(p.diagnostics, []);
+    const shape = name => {
+      const d = p.structs.get(name) ?? p.unions.get(name);
+      return [d.size, d.align, d.members.map(m => m.offset)];
+    };
+    assert.deepEqual(shape('Same'), msvc ? [6, 1, [0, 1, 5]] : [8, 4, [0, 1, 4]]);
+    assert.deepEqual(shape('Wide'), msvc ? [6, 1, [0, 1, 5]] : [12, 4, [0, 1, 8]]);
+    assert.deepEqual(shape('Mixed'), [6, 1, [0, 1, 5]]);
+    assert.deepEqual(shape('Active'), [msvc ? 4 : 1, 1, [0, 0]]);
+    assert.deepEqual(shape('Empty'), [msvc ? 4 : 1, 1, []]);
+  }
+});

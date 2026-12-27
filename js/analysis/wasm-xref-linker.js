@@ -14,8 +14,6 @@ import {
   decodeAddImm,
   decodeImmMem,
   decodeRegUsage,
-  isLdaprInsn,
-  isLdaprPostIndex,
 } from './arm64-insn-bits.js';
 
 export const DEFAULT_MAX_INSNS = 16_000_000;
@@ -783,138 +781,6 @@ function findContainingConstTableNum(tables, targetVaNum) {
 }
 
 /**
- * Zero-allocation ARM64 GP register write bitmask matching `decodeRegUsage(w).gpWrite`
- * from `./arm64-insn-bits.js`.
- */
-function gpWriteMaskArm64(w) {
-  // Ret / BL / BLR / B / BR / B.cond / CBZ / CBNZ / TBZ / TBNZ
-  if (
-    ((w & 0xFC000000) >>> 0) === 0x94000000
-    || ((w & 0xFC000000) >>> 0) === 0x14000000
-    || ((w & 0xFF000010) >>> 0) === 0x54000000
-    || ((w & 0x7E000000) >>> 0) === 0x34000000
-    || ((w & 0x7E000000) >>> 0) === 0x36000000
-    || ((w & 0xFFFFFC1F) >>> 0) === 0xD65F0000
-    || w === 0xD65F0BFF
-    || w === 0xD65F0FFF
-    || ((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000
-    || (((w & 0xFFFFF81F) >>> 0) === 0xD63F081F || ((w & 0xFFFFF800) >>> 0) === 0xD73F0800)
-    || ((w & 0xFFFFFC1F) >>> 0) === 0xD61F0000
-  ) {
-    return 0;
-  }
-
-  // ImmMem (unsigned offset / unscaled / pre-index / post-index)
-  const isUnsignedImmMem = ((w & 0x3B000000) >>> 0) === 0x39000000;
-  const idxMode = (w >>> 10) & 3;
-  const isImm9Mem = ((w & 0x3B200000) >>> 0) === 0x38000000 && (idxMode === 0 || idxMode === 1 || idxMode === 3);
-  if (isUnsignedImmMem || isImm9Mem) {
-    const isFp = ((w >>> 26) & 1) !== 0;
-    const opc = (w >>> 22) & 3;
-    const size = (w >>> 30) & 3;
-    if (!isFp && ((opc === 2 && size === 3) || (opc === 3 && size >= 2))) return 0;
-    if (isFp && ((size | ((opc & 2) ? 4 : 0)) > 4)) return 0;
-    let mask = 0;
-    const writeback = isImm9Mem && (idxMode === 1 || idxMode === 3);
-    if (writeback) {
-      const rn = (w >>> 5) & 31;
-      if (rn < 31) mask |= (1 << rn);
-    }
-    if (!isFp && opc !== 0) {
-      const rt = w & 31;
-      if (rt < 31) mask |= (1 << rt);
-    }
-    return mask >>> 0;
-  }
-
-  // Reg-offset load
-  if (((w & 0x3B200C00) >>> 0) === 0x38200800 && ((w >>> 14) & 1) !== 0 && (w & 0x04000000) === 0) {
-    const opc = (w >>> 22) & 3;
-    const size = (w >>> 30) & 3;
-    if (opc === 0 || (opc === 2 && size === 3) || (opc === 3 && size >= 2)) return 0;
-    const rt = w & 31;
-    return rt < 31 ? (1 << rt) : 0;
-  }
-
-  // LDAPR / LDAPUR / LDRAA / LDRAB / NEON struct post-index
-  if (isLdaprInsn(w)) {
-    const rt = w & 31;
-    const rn = (w >>> 5) & 31;
-    return ((rt < 31 ? 1 << rt : 0) | (isLdaprPostIndex(w) && rn < 31 ? 1 << rn : 0)) >>> 0;
-  }
-  if (((w & 0x3F200C00) >>> 0) === 0x19000000) {
-    const size = (w >>> 30) & 3;
-    const opc = (w >>> 22) & 3;
-    if (opc === 0 || (opc === 2 && size === 3) || (opc === 3 && size >= 2)) return 0;
-    const rt = w & 31;
-    return rt < 31 ? (1 << rt) : 0;
-  }
-  if (((w & 0xFF200400) >>> 0) === 0xF8200400) {
-    let mask = 0;
-    const rt = w & 31;
-    if (rt < 31) mask |= (1 << rt);
-    if (((w >>> 11) & 1) !== 0) {
-      const rn = (w >>> 5) & 31;
-      if (rn < 31) mask |= (1 << rn);
-    }
-    return mask >>> 0;
-  }
-  if ((((w & 0xBFA00000) >>> 0) === 0x0C800000) || (((w & 0xBF800000) >>> 0) === 0x0D800000)) {
-    const rn = (w >>> 5) & 31;
-    return rn < 31 ? (1 << rn) : 0;
-  }
-
-  // LDP / STP (with pre/post-index writeback on Rn)
-  if (((w & 0x3A000000) >>> 0) === 0x28000000) {
-    const opc = (w >>> 30) & 3;
-    const isFp = ((w >>> 26) & 1) !== 0;
-    const mode = (w >>> 23) & 3;
-    if (opc === 3 || (!isFp && opc === 1 && mode === 0)) return 0;
-    let mask = 0;
-    if (mode === 1 || mode === 3) {
-      const rn = (w >>> 5) & 31;
-      if (rn < 31) mask |= (1 << rn);
-    }
-    if (((w >>> 22) & 1) !== 0 && !isFp) {
-      const rt = w & 31;
-      const rt2 = (w >>> 10) & 31;
-      if (rt < 31) mask |= (1 << rt);
-      if (rt2 < 31) mask |= (1 << rt2);
-    }
-    return mask >>> 0;
-  }
-
-  // MOVZ / MOVN / MOVK, ADR / ADRP, ADD/SUB imm, ADD/SUB/Logic reg, Logic/Bitfield imm, MADD/DIV/CSEL
-  const top1F8 = (w & 0x1F800000) >>> 0;
-  if (top1F8 === 0x12800000) {
-    const is64 = ((w >>> 31) & 1) !== 0;
-    const opc = (w >>> 29) & 3;
-    const hw = (w >>> 21) & 3;
-    if (opc === 1 || (!is64 && hw >= 2)) return 0;
-    const rd = w & 31;
-    return rd < 31 ? (1 << rd) : 0;
-  }
-  const top1F0 = (w & 0x1F000000) >>> 0;
-  if (
-    top1F0 === 0x10000000
-    || top1F8 === 0x11000000
-    || top1F0 === 0x0B000000
-    || top1F0 === 0x0A000000
-    || top1F8 === 0x12000000
-    || top1F8 === 0x13000000
-    || top1F0 === 0x1B000000
-    || ((w & 0x7FE0F800) >>> 0) === 0x1AC00800
-    || ((w & 0x1FE00800) >>> 0) === 0x1A800000
-    || (((w & 0x7FA00000) >>> 0) === 0x13800000 && ((w >>> 31) & 1) === ((w >>> 22) & 1))
-  ) {
-    const rd = w & 31;
-    return rd < 31 ? (1 << rd) : 0;
-  }
-
-  return 0;
-}
-
-/**
  * Link Vtable and ConstTable scan results back to normalized functions as
  * non-destructive structural hints.
  *
@@ -1510,10 +1376,8 @@ export function linkWasmStructuralHints(opts = {}, scanConstRefs = null) {
           }
         }
 
-        const gpWrite = gpWriteMaskArm64(w);
-        if (gpWrite !== 0) {
-          activeMask &= ~gpWrite;
-        }
+        // Use the same clobbers as the BigInt path and manual RMW scans.
+        if (activeMask !== 0) activeMask &= ~decodeRegUsage(w).gpWrite;
       }
     } else if (!scanSafe53) {
       const regPages = new Map();

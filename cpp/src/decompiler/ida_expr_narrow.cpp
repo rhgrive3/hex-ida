@@ -1817,6 +1817,9 @@ void TidyCtx::run_narrowing_passes() {
           if (auses[k].aid != ai) continue;
           const uint32_t* p = apaths.data + auses[k].path_off;
           uint32_t plen = auses[k].path_len;
+          // PR #10197, OUT-R7-002: a declaration stores just its initializer
+          // as the expression root. In 'unsigned int *p = a;', changing a to
+          // int[] would give p an incompatible pointer (test_ida_output_native.cpp).
           if (plen < 2u) { ok = false; break; }
           uint32_t node = p[plen - 1u];
           const ExprNode& parent = pool.nodes[p[plen - 2u]];

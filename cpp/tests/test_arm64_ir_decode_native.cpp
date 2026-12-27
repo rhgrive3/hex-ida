@@ -774,7 +774,58 @@ static void test_fixed_point_inverse_decode() {
   must_reject(0x1E184000u);
 }
 
+// ARM64-MEM-003/007, ARM64-R2D3-002, ARM64-R3D3-001. Verify actual
+// IR operands separately from eligibility to generate SSA.
+static void test_extended_decoding() {
+  const struct { uint32_t word; DecKind kind; } cases[] = {
+    {0xf8bfc020, DEC_RCPC_LOAD}, {0x38bfc020, DEC_RCPC_LOAD},
+    {0xd9c009e3, DEC_RCPC_LOAD}, {0xd9408020, DEC_RCPC_LOAD},
+    {0x99800020, DEC_RCPC_LOAD}, {0x19000020, DEC_RCPC_STORE},
+    {0x69000440, DEC_STGP}, {0x69bf0fe2, DEC_STGP},
+    {0x08207c42, DEC_CASP}, {0x4860fc42, DEC_CASP},
+    {0xd50f9643, DEC_SYS}, {0xd52a6525, DEC_SYSL},
+  };
+  for (auto& ex : cases) {
+    auto d = must_decode(ex.word);
+    assert(d.kind == ex.kind && d.rn == (ex.kind == DEC_SYS || ex.kind == DEC_SYSL ? 0u : (ex.word >> 5) & 31u));
+    assert(d.rd == (ex.word & 31));
+    assert(!decode_arm64_for_lifting(ex.word, kBase, kBase, 1, &d));
+    assert(d.kind == DEC_INVALID && d.pc == kBase && d.target_idx == kInvalidTargetIdx);
+  }
+  auto d = must_decode(0xd9c009e3);
+  assert(d.addr_mode == ADDR_POST_INDEX && d.imm_s == 8 && d.width == 64 && d.flags == DEC_FLAG_ACQUIRE);
+  d = must_decode(0x99800020);
+  assert(d.aux == 4 && d.width == 64 && d.flags == (DEC_FLAG_SIGNED | DEC_FLAG_ACQUIRE));
+  d = must_decode(0x19000020);
+  assert(d.addr_mode == ADDR_UNSCALED && d.aux == 1 && d.flags == DEC_FLAG_RELEASE);
+  d = must_decode(0x69bf0fe2);
+  assert(d.imm_s == -32 && d.width == 64 && d.rm == 3 && d.addr_mode == ADDR_PRE_INDEX);
+  d = must_decode(0x4860fc42);
+  assert(d.aux == 8 && d.ra == 0 && d.flags == (DEC_FLAG_ACQUIRE | DEC_FLAG_RELEASE));
+  must_reject(0xf8201c20); // PR #9993 B6, authentication requires explicit IR
+  must_reject(0xf8a00c20);
+  for (uint32_t w : {0xd5034fdfu, 0xd50340ffu, 0xd50041bfu, 0xd500419fu, 0xd503415fu, 0xd503413fu,
+                     0xd500417fu, 0xd503419fu, 0xd501411fu, 0xd501431fu, 0xd503437fu, 0xd503457fu, 0xd503477fu}) {
+    d = must_decode(w);
+    assert(d.kind == DEC_MSR_IMM && d.imm_u == ((w >> 8) & 15));
+    assert(!decode_arm64_for_lifting(w, kBase, kBase, 1, &d));
+  }
+  assert(decode_arm64_for_lifting(0xd53bd040, kBase, kBase, 1, &d) && d.kind == DEC_MRS);
+  assert(decode_arm64_for_lifting(0xd5192384, kBase, kBase, 1, &d) && d.kind == DEC_MSR);
+  for (uint32_t w : {0x087f0440u, 0x08200440u, 0x08217c02u, 0x08207c01u, 0x68000440u,
+                     0xd9c00800u, 0xf8200c00u, 0xd501441fu, 0xd5034fdeu, 0x38bec020u})
+    must_reject(w);
+  for (uint32_t op = 0; op < 9; ++op) {
+    const uint32_t w = 0xf8a00020u | op << 12;
+    assert(must_decode(w).flags == DEC_FLAG_ACQUIRE);
+    assert(must_decode(w | 31).flags == 0);
+    assert(must_decode(w | 0x40001f).flags == DEC_FLAG_RELEASE);
+  }
+  assert(must_decode(0xc8ff7c20).flags == DEC_FLAG_ACQUIRE); // CASA uses different fields
+}
+
 int main() {
+  test_extended_decoding();
   test_rescued_decode_fields();
   test_barrier_decode();
   test_fixed_point_inverse_decode();

@@ -31,8 +31,12 @@ const C_TOKEN = /(\/\*[\s\S]*?(?:\*\/|$)|\/\/.*$)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'
 const C_TOKEN_CLASS = ['tok-cmt', 'tok-str', 'tok-pp', 'tok-num', 'tok-kw', 'tok-type', 'tok-internal', 'tok-fn', 'tok-id'];
 const CMT_ADDR_RE = /^(\/\*\s*(?:block|entry|case)\s+)(0x[0-9a-fA-F]+)(\s*\*\/)$/;
 
+// REG-10194-WRAP (workbench-columns): going to an instruction rebuilds
+// the view. Retain both modes only for the lifetime of the open file.
+const wrapsByFile = new WeakMap();
+
 // The legend stays outside <pre> so Copy and line navigation still use C.
-export function createReadingControls(text, code, redraw, { quickWrap = false } = {}) {
+export function createReadingControls(text, code, redraw, { quickWrap = false, file = null } = {}) {
   const hint = h('div', 'ui-hint ui-reading-hint');
   for (const [word, label] of [
     ['let', text('変数を用意', 'declare a variable')],
@@ -50,7 +54,8 @@ export function createReadingControls(text, code, redraw, { quickWrap = false } 
   )));
   hint.hidden = true;
   // Keep independent wrap choices for C and the longer annotated spelling.
-  const wraps = { c: false, reading: true };
+  const wraps = wrapsByFile.get(file) ?? { c: false, reading: true };
+  if (file && typeof file === 'object') wrapsByFile.set(file, wraps);
   const updateWrap = () => {
     const enabled = hint.hidden ? wraps.c : wraps.reading;
     code.classList.toggle('wrap', enabled);
@@ -79,6 +84,7 @@ export function createReadingControls(text, code, redraw, { quickWrap = false } 
       redraw();
     },
   });
+  updateWrap();
   return { hint, button, wrap, shortcut, get enabled() { return !hint.hidden; } };
 }
 
@@ -1430,7 +1436,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         return typeof c === 'string' ? c : decompiledText(c);
       })()), userVarNames);
 
-  const reading = createReadingControls(text, code, () => renderReading?.(), { quickWrap: options.hostViewMenu });
+  const reading = createReadingControls(text, code, () => renderReading?.(), { quickWrap: options.hostViewMenu, file: options.wrapFile });
   if (reading.shortcut) controls.append(reading.shortcut);
   let renderReading = null;
   addViewToggle(reading.wrap);

@@ -1010,3 +1010,72 @@ test('#10186 grouped ARM64 writes after statement keywords preserve integer stor
   assert.ok(indirect.includes('Widget *selfObj'), indirect);
   assert.ok(indirect.includes('*(int32_t *)(selfObj) += 8;'));
 });
+
+test('#10194 manual ARM64 receivers use the full GP parameter range and respect explicit types', () => {
+  const render = (receiver, param, notes = {}) => applyWasmUserOverlay({
+    pseudocode: `int32_t sub_1000(int64_t ${param})\n{\n    return *(int32_t *)(${param} + 16);\n}`,
+  }, {
+    addr: 0x1000n, arch: 'arm64', notes,
+    cxxEvidence: { receiver, className: 'Player',
+      members: new Map([[16, { name: 'hp', type: 'int32_t', size: 4 }]]) },
+  }).pseudocode;
+  const conflict = render('x0', 'a1', { types: { a1: 'uint32_t *' } });
+  assert.match(conflict, /uint32_t\s*\*\s*this/);
+  assert.doesNotMatch(conflict, /->hp/);
+  assert.match(conflict, /\(int64_t\)this\s*\+\s*16/);
+  for (const type of ['Player **', 'int64_t', 'Other *']) {
+    assert.doesNotMatch(render('x0', 'a1', { vars: { a1: 'self' }, types: { self: type } }), /->hp/);
+  }
+  assert.match(render('x0', 'a1', { types: { a1: 'const struct Player *' } }), /this->hp/);
+  for (let i = 0; i < 8; ++i) {
+    const param = `a${i + 1}`;
+    const byReg = render(`x${i}`, param);
+    assert.equal(byReg, render(param, param));
+    assert.match(byReg, /return this->hp;/);
+  }
+  assert.match(render('x20', 'swift_self'), /return this->hp;/);
+});
+
+const playerField = { offset: 16, name: 'hp', type: 'int32_t', size: 4 };
+function renderArm64Alias(i, before, notes = {}, fieldBase = 'x' + i) {
+  const param = 'a' + (i + 1);
+  const pseudocode = [
+    `int32_t sub_1000(int64_t ${param})`, '{', '    ' + before,
+    `    return *(int32_t *)(${fieldBase} + 16);`, '}',
+  ].join('\n');
+  return applyWasmUserOverlay({ pseudocode }, {
+    addr: 0x1000n, arch: 'arm64',
+    cxxEvidence: { receiver: 'x' + i, className: 'Player', members: new Map([[16, playerField]]) },
+    notes: { structs: [{ name: 'Player', members: [playerField] }], ...notes },
+  }).pseudocode;
+}
+
+test('#10200 ARM64 receiver aliases stop at register writes, declarations and type conflicts', () => {
+  for (let i = 0; i < 8; ++i) {
+    const reg = 'x' + i;
+    const param = 'a' + (i + 1);
+    assert.ok(renderArm64Alias(i, `// ${reg}++;`).includes(`return ${reg}->hp;`));
+    for (const before of [`${reg} = value;`, `(${reg}) += 8;`, `${reg}++;`, `int64_t ${reg};`,
+      `int64_t ${reg} = ${param};\n    ${reg} = value;`]) {
+      assert.doesNotMatch(renderArm64Alias(i, before), /->hp/);
+    }
+    const rename = { vars: { [reg]: 'other' } };
+    assert.doesNotMatch(renderArm64Alias(i, `${reg} = value;`, rename), /->hp/);
+    for (const key of [reg, 'other']) {
+      assert.doesNotMatch(renderArm64Alias(i, '', { ...rename, types: { [key]: 'Other *' } }), /->hp/);
+    }
+    assert.match(renderArm64Alias(i, `${reg} = value;`, {}, param), /return this->hp;/);
+  }
+});
+
+test('#10200 ARM64 struct lookup requires a single pointer even with an explicit layout', () => {
+  for (const type of ['Player **', 'Player * const *', 'Player']) {
+    const out = renderArm64Alias(0, '', { types: { a1: type } }, 'a1');
+    assert.doesNotMatch(out, /->hp/);
+    if (type.includes('*')) assert.match(out, /\(int64_t\)this\s*\+\s*16/);
+  }
+  const notes = { types: { a1: 'const struct Other *' },
+    structs: [{ name: 'Other', members: [{ ...playerField, name: 'score' }] }] };
+  assert.match(renderArm64Alias(0, '', notes, 'a1'), /return this->score;/);
+  assert.match(renderArm64Alias(4, '', { ...notes, types: { x4: 'Other *' } }), /return x4->score;/);
+});

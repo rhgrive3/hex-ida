@@ -45,6 +45,23 @@ void test_leaf_call_evidence() {
     return hex_engine_user_ctx_infer_arm64_leaf(target, body, 3u);
   };
   const uint32_t gp[] = {0xd2800020u, 0x9400003fu, ret};  // mov x0,#1; bl; ret
+  // REG-10194-GETTER: a global load is independent of the caller's arguments.
+  hex_engine_user_ctx_reset();
+  const uint32_t getter[] = {0x90009648u, 0xf9415d00u, ret};
+  assert(hex_engine_user_ctx_infer_arm64_leaf(target, getter, 3u) == HEX_OK);
+  assert(ctx.lookup_call_proto(target)->arg_count == 0u);
+  assert(ctx.lookup_call_proto(target)->leaf_evidence);
+  assert(hex_engine_user_ctx_add_name(target, "readGlobal", 10u) == HEX_OK);
+  const uint32_t caller[] = {0xa9bf7bfdu, 0x910003fdu, 0x9400003eu,
+                             0xf9400008u, 0xf9400d01u, 0xa8c17bfdu, 0xd61f0020u};
+  const auto output = decompile_ir(caller, 7, 0x4000, "-[App background:]");
+  assert(output.find("readGlobal()") != std::string::npos);
+  hex_engine_user_ctx_reset();
+  for (uint32_t load : {0xf9415c00u, 0xf9415d01u, 0xf9015d00u, 0xb9415d00u}) {
+    const uint32_t other[] = {getter[0], load, ret};
+    assert(hex_engine_user_ctx_infer_arm64_leaf(target, other, 3u) == HEX_ERR_UNSUPPORTED);
+    assert(!ctx.lookup_call_proto(target));
+  }
   assert(bind(0x8b010000u) == HEX_OK);  // add x0,x0,x1
   assert(decompile_ir(gp, 3, 0x4000, "parent").find("combine(1, a2)") != std::string::npos);
   assert(hex_engine_decompile_get_loss_flags() == HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);

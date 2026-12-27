@@ -27,7 +27,7 @@ import { regionContainingAddress } from './binary/region-lookup.js';
 import { decompiledText } from './decompile.js';
 import { decompileOffThread } from './platform/decompile-rpc.js';
 import { readableName } from './rtti.js';
-import { inferTypes, recoverStruct } from './types.js';
+import { inferFunctionTypes, recoverStruct } from './types.js';
 import { parseHexBytes, isHexBytes, validatePatchRange, decodeArm64PatchWord } from './patch.js';
 import { architectureAdapter, unsupportedArchitectureResult, UnsupportedArchitectureError } from './architecture/index.js';
 import { Emulator } from './emu.js';
@@ -442,7 +442,7 @@ export function createApi(app, out, options = {}) {
       const [addr] = args;
       throwIfAborted(signal);
       const res = await app.analyzeFunctionAt(BigInt(addr), { signal });
-      return res ? inferTypes(res.model) : null;
+      return res ? inferFunctionTypes(app, res.model) : null;
     },
 
     /** 構造体の自動復元。 */

@@ -708,6 +708,7 @@ async function scanStrings(msg, signal) {
   const regionBytes = regionSize(region.size);
   const total = msg.maxBytes == null ? regionBytes : boundedOffset(msg.maxBytes, regionBytes, 'maxBytes');
   const native = typeof wasmScanWorkerStrings === 'function' && await wasmScanWorkerStrings({
+    pageStart:msg.pageStart, pageSize:msg.pageSize, partialInput:total < regionBytes,
     platform:true, vmAddr:BigInt(region.vmAddr), total, blockSize:SCAN_BLOCK, min:minLength, cap, utf16:msg.utf16 ?? 'both',
     read:(off, size) => readFileRange(BigInt(region.fileOffset) + off, size, signal),
     cancelled:() => signal.aborted,
@@ -716,6 +717,7 @@ async function scanStrings(msg, signal) {
   });
   if (native) return native.cancelled ? native : {
     results:native.results, cancelled:false, capped:native.capped,
+    ...(native.pageStart != null ? { pageStart:native.pageStart } : {}),
     truncationReason:native.capped ? 'result-limit' : total < regionBytes ? 'input-budget' : null,
     scannedBytes:native.scannedBytes, complete:BigInt(native.scannedBytes) >= regionBytes && !native.capped,
   };

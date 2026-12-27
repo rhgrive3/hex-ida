@@ -339,7 +339,7 @@ int32_t hex_stack_web_split(
     // - cross-offset partial overlap (also propagates escaped across overlapping offsets)
     // - cross-block accesses (prevents diamond-with-load & loop backedge mis-splits)
     // - escaped / address-taken slots
-    // - width mismatch or >128 stores
+    // - width mismatch or more than kMaxDefsPerSlot stores
     if (has_partial_overlap || multi_block || escaped || width_mismatch ||
         store_count > kMaxDefsPerSlot) {
       if (total_webs >= out_webs_cap) {

@@ -119,6 +119,37 @@ int main() {
     assert(has(c, "t_late(uint64_t a1, uint64_t a2, uint64_t a3)\n{"));
   }
 
+  // B6-002: a repeated register is two distinct stores, never duplicate
+  // members of the frame structure.
+  {
+    hex::Arena ast, scratch;
+    ast.init_fixed(g_out, sizeof(g_out));
+    scratch.init_fixed(g_scratch, sizeof(g_scratch));
+    CAstBuilder b(&ast);
+    const CType word = CType::u(64u), ptr = CType::ptr_to(CType::u(8u));
+    CDecl local = b.make_decl("stack_frame[32]", CType::custom("uint8_t"));
+    CDecl param = b.make_decl("in_x19", word);
+    CStmt* saves[2]{};
+    for (unsigned i = 0; i < 2; ++i) {
+      CExpr* slot = b.make_binary(CBIN_ADD, b.make_var("stack_frame", ptr), b.make_const_int(8u * (i + 1u)), ptr);
+      saves[i] = b.make_assign(b.make_deref(b.make_cast(CType::ptr_to(word), slot), word), b.make_var("in_x19", word));
+    }
+    CFuncAst fn{};
+    fn.name = "two_saves";
+    fn.ret_type = CType::void_t();
+    fn.locals = &local;
+    fn.local_count = 1u;
+    fn.params = &param;
+    fn.param_count = 1u;
+    fn.body = b.make_block(saves, 2u);
+    name_frame_objects(ast, scratch, &fn, 32u);
+    const auto printed = print_c_function(ast, fn);
+    assert(printed.ok && !printed.truncated);
+    assert(lacks(printed.text, "saved_x19"));
+    assert(has(printed.text, "frame.local_18 = in_x19;"));
+    assert(has(printed.text, "frame.local_10 = in_x19;"));
+  }
+
   // D8/D9 are callee-saved as well.
   const uint32_t fp[] = {
       0xd10103ffu, 0x6d0123e9u, 0xa9024ff4u, 0xa9037bfdu, 0x1e604008u, 0xaa0003f3u, 0x910023e0u,

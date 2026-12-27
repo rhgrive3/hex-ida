@@ -649,7 +649,36 @@ static bool decompose_existing_ptr_addr_rw(VolatileArena& a, Str operand, Str na
   return true;
 }
 
-static Str fold_cast_subscript_existing_rw(VolatileArena& a, Str code, const AVec<ExistingPtr>& existing_ptrs) {
+// #10197, OUT-R9-002 (wasm-phase13-ida-pointers-full-parity.test.mjs):
+// *(_DWORD *)p displays as *p for int *p. Only a display width marker
+// in the cast can defer to the declaration. An explicit ((int32_t *)p)[i]
+// on uint32_t *p must keep the signed read before a right shift.
+static bool compatible_deref(VolatileArena& a, Str cast, Str declared, bool reexecutable) {
+  if (same_elem_type(a, cast, declared)) return true;
+  if (reexecutable || !(cast.eq_c("_BYTE") || cast.eq_c("_WORD") || cast.eq_c("_DWORD") ||
+                        cast.eq_c("_QWORD") || cast.eq_c("_OWORD"))) return false;
+  return deref_int_width_of(cast) == deref_int_width_of(declared);
+}
+
+// #10197: (++ and -- included) rewriting (*(_DWORD *)p)++ as (*p)++
+// would write through const int *p. See the Phase 13 parity regression.
+static bool writes_lvalue(Str code, uint32_t start, uint32_t end) {
+  Str before = code.slice(0, start).trim_end();
+  Str after = code.slice(end, code.n).trim_start();
+  while (before.ends_with_c("(") && after.starts_with_c(")")) {
+    before = before.slice(0, before.n - 1).trim_end();
+    after = after.slice(1, after.n).trim_start();
+  }
+  if (before.ends_with_c("++") || before.ends_with_c("--") ||
+      after.starts_with_c("++") || after.starts_with_c("--")) return true;
+  uint32_t p = 0;
+  if (after.starts_with_c("<<") || after.starts_with_c(">>")) p = 2;
+  else if (after.n && str_c("+-*/%&|^").find_char(after.p[0]) >= 0) p = 1;
+  return p < after.n && after.p[p] == '=' && (p + 1 == after.n || after.p[p + 1] != '=');
+}
+
+static Str fold_cast_subscript_existing_rw(VolatileArena& a, Str code,
+                                           const AVec<ExistingPtr>& existing_ptrs, bool reexecutable) {
   if (code.find_c("((") < 0 || code.find_char('[') < 0) return code;
   AVec<TextEdit> edits;
   for (uint32_t i = 0u; i + 8u < code.n; ++i) {
@@ -676,8 +705,7 @@ static Str fold_cast_subscript_existing_rw(VolatileArena& a, Str code, const AVe
     const ExistingPtr& ex = existing_ptrs[ei];
     if (ex.elem.eq_c("void") || ex.elem.starts_with_c("volatile ") ||
         (ex.is_array && elem_size_of(ex.elem) < 4u)) continue;
-    // OUT-R9-002: ((int32_t*)p)[i] >> 2 needs the signed read, even on uint32_t* p.
-    if (!same_elem_type(a, celem, ex.elem)) continue;
+    if (!compatible_deref(a, celem, ex.elem, reexecutable)) continue;
     int32_t br_cl = -1;
     int32_t bd = 0;
     for (uint32_t k = q; k < code.n; ++k) {
@@ -685,15 +713,7 @@ static Str fold_cast_subscript_existing_rw(VolatileArena& a, Str code, const AVe
       else if (code.p[k] == ']') { --bd; if (bd == 0) { br_cl = static_cast<int32_t>(k); break; } }
     }
     if (br_cl < 0) continue;
-    if (ex.is_const) {
-      Str after = code.slice(static_cast<uint32_t>(br_cl) + 1u, code.n).trim_start();
-      uint32_t ap = 0u;
-      if (after.n >= 2u && ((after.p[0] == '<' && after.p[1] == '<') || (after.p[0] == '>' && after.p[1] == '>'))) ap = 2u;
-      else if (after.n >= 1u && (after.p[0] == '+' || after.p[0] == '-' || after.p[0] == '*' ||
-                                 after.p[0] == '/' || after.p[0] == '%' || after.p[0] == '&' ||
-                                 after.p[0] == '|' || after.p[0] == '^')) ap = 1u;
-      if (ap < after.n && after.p[ap] == '=' && (ap + 1u >= after.n || after.p[ap + 1u] != '=')) continue;
-    }
+    if (ex.is_const && writes_lvalue(code, i, static_cast<uint32_t>(br_cl) + 1u)) continue;
     edits.push(a, {i, u_ocl + 1u, ex.name});
   }
   return apply_edits(a, code, edits);
@@ -743,7 +763,7 @@ static Str rewrite_existing_ptr_derefs_in_line_impl(VolatileArena& a, Str code,
     }
   }
 
-  code = fold_cast_subscript_existing_rw(a, code, existing_ptrs);
+  code = fold_cast_subscript_existing_rw(a, code, existing_ptrs, reexecutable);
   AVec<DerefCastSpan> spans;
   find_deref_and_cast_spans(a, code, spans);
   if (spans.len == 0) return code;
@@ -759,7 +779,8 @@ static Str rewrite_existing_ptr_derefs_in_line_impl(VolatileArena& a, Str code,
       const ExistingPtr& ex = existing_ptrs[ei];
       if (ex.elem.eq_c("void") || ex.elem.starts_with_c("volatile ") ||
           (ex.is_array && elem_size_of(ex.elem) < 4u) || !contains_sub_rw(sp.operand, ex.name)) continue;
-      bool match_elem = same_elem_type(a, sp.elem, ex.elem);
+      bool match_elem = sp.is_deref ? compatible_deref(a, sp.elem, ex.elem, reexecutable)
+                                    : same_elem_type(a, sp.elem, ex.elem);
       if (!match_elem) continue;
       if (!sp.parenthesized && sp.operand.eq(ex.name)) {
         matched_ei = static_cast<int32_t>(ei);
@@ -781,16 +802,7 @@ static Str rewrite_existing_ptr_derefs_in_line_impl(VolatileArena& a, Str code,
     Str rep = {nullptr, 0};
 
     if (sp.is_deref) {
-      if (ex.is_const) {
-        Str after = code.slice(sp.end, code.n).trim_start();
-        // ^(?:[+\-*/%&|^]|<<|>>)?=(?!=)
-        uint32_t p = 0;
-        if (after.n >= 2 && ((after.p[0] == '<' && after.p[1] == '<') || (after.p[0] == '>' && after.p[1] == '>'))) p = 2;
-        else if (after.n >= 1 && (after.p[0] == '+' || after.p[0] == '-' || after.p[0] == '*' ||
-                                  after.p[0] == '/' || after.p[0] == '%' || after.p[0] == '&' ||
-                                  after.p[0] == '|' || after.p[0] == '^')) p = 1;
-        if (p < after.n && after.p[p] == '=' && (p + 1 >= after.n || after.p[p + 1] != '=')) continue;
-      }
+      if (ex.is_const && writes_lvalue(code, sp.start, sp.end)) continue;
       if (matched_off.len == 0) {
         StrBuf sb; sb.push_ch(a, '*'); sb.push_str(a, ex.name);
         rep = sb.view(); has_rep = true;
