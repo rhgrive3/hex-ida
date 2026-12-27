@@ -559,6 +559,38 @@ async function narrowFrame() {
 /* REG-CONTROL-LANGUAGE: every plate of cells is full, so its lines never read
    as a grey slab, and no control draws a shadow or a second outline. */
 async function controls() {
+  await check('#10201: phone investigation buttons keep their own touch targets', async () => {
+    const { page, close } = await open(320, 640, { locale: 'en-US', isMobile: true });
+    try {
+      await pseudocode(page, '_main');
+      await go(page, '/investigate');
+      const rename = page.getByRole('button', { name: 'Give it a name', exact: true });
+      const analyse = page.getByRole('button', { name: 'Analyse the whole file', exact: true });
+      const examples = page.locator('.ui-goal-suggestions:not(.ui-purpose-presets) button');
+      const clearTarget = button => {
+        const box = button.getBoundingClientRect();
+        return button.scrollWidth <= button.clientWidth + 1 && [0.1, 0.5, 0.9].every(f =>
+          document.elementFromPoint(box.x + box.width * f, box.y + box.height / 2)?.closest('button') === button);
+      };
+      await rename.waitFor();
+      for (const width of [390, 320]) {
+        await page.setViewportSize({ width, height: 640 });
+        assert.ok(await rename.evaluate(clearTarget), 'clipped or obstructed mission action at ' + width);
+        await page.locator('.ui-goal-form input').focus();
+        await examples.first().waitFor();
+        assert.ok(await analyse.evaluate(clearTarget), 'examples cover analysis at ' + width);
+        await examples.last().focus();
+        await page.keyboard.press('Tab');
+        assert.ok(await analyse.evaluate(button => button === document.activeElement), 'Tab skipped analysis');
+        assert.ok(await analyse.evaluate(clearTarget), 'focused analysis is covered at ' + width);
+      }
+      await rename.focus();
+      await examples.first().waitFor({ state: 'hidden' });
+      const hp = page.getByRole('button', { name: 'HP / health', exact: true });
+      await hp.tap();
+      await page.locator('#overlays .sheet:not(.parked) .sheet-title').filter({ hasText: 'HP / health' }).waitFor();
+    } finally { await close(); }
+  });
   for (const [name, width, height] of [['phone', 393, 852], ['tablet', 820, 1180], ['desktop', 1440, 900]]) {
     const { page, close } = await open(width, height);
     if (name === 'phone') await check('REG-10194-WRAP: returning to C preserves the wrap choice for this file', async () => {

@@ -1544,7 +1544,11 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
   // The examples belong to the empty field: a phone shows them while it is in
   // use, and a moment longer so that a tap on one still lands.
   let leaving = 0;
-  hero.root.addEventListener('focusin', () => { clearTimeout(leaving); hero.root.classList.add('is-asking'); });
+  hero.root.addEventListener('focusin', (event) => {
+    // Keep an open list in place during Tab or a tap, but never open it over a preset.
+    clearTimeout(leaving);
+    if (event.target === input) hero.root.classList.add('is-asking');
+  });
   hero.root.addEventListener('focusout', () => { clearTimeout(leaving); leaving = setTimeout(() => hero.root.classList.remove('is-asking'), 250); }); // clock-ok: lets a tap land (UI only)
   if (isTruncatedWithoutFunctions(app)) hero.body.append(buildTruncatedGoalWarning());
   hero.body.append(suggestions, sectionTitle(text('よく使う調査', 'Common searches')), commonGoals);
