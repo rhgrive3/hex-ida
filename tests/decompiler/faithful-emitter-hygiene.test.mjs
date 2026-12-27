@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { buildSemanticModel } from '../../js/blocks.js';
+import { resolveAppleCall } from '../../js/apple/runtime.js';
 import { formatObjcMessage } from '../../js/apple/objc-runtime.js';
 import { decompile, ensureLegacyLabelForTesting, hasBalancedBracesForTesting } from '../../js/decompile-base.js';
 import { decompile as legacyDecompile } from '../../js/decompile-legacy.js';
@@ -127,6 +128,14 @@ test('legacy decompiler clamps argc to 0 on malformed colon-heavy selectors and 
 
   const outC = legacyDecompile(model, { objcSyntax: 'c' });
   assert.equal(outC.objcSyntax, 'c');
+
+  // #10201: shared C rendering must retain Super even with an import prefix.
+  const name = 'imp___stubs___objc_msgSendSuper$foo:';
+  const call = { ...model.calls[0], name, selector: 'foo:' };
+  const legacy = legacyDecompile({ ...model, calls: [call] }, { objcSyntax: 'c' });
+  assert.match(legacy.lines.map(l => l.text).join('\n'), /objc_msgSendSuper\(/);
+  const resolved = resolveAppleCall(null, { name, runtime: 'objc', selector: 'foo:', style: 'c', args: ['3'] });
+  assert.match(resolved.message.text, /^objc_msgSendSuper\(/);
 
   const emptyOut = legacyDecompile({ instructions: [] }, { objcSyntax: 'c' });
   assert.equal(emptyOut.objcSyntax, 'c');

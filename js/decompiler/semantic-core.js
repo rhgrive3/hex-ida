@@ -13,7 +13,7 @@ import { inferSemanticTypes, semanticSignature, typeNameOf } from './type-recove
 import { cppMemberTypeLabel, currentCppMember, currentCppReceiver, currentCppVirtualSlot, isCppReceiverAlias } from './cxx-evidence.js';
 import { buildAppleRuntimeIndex, resolveAppleCall, shouldFoldRuntimeCall, runtimeOriginForSymbol } from '../apple/runtime.js';
 import { isObjcMsgSendStubName } from '../core/hex-engine-bridge.js';
-import { selectorFromSymbol } from '../apple/selector-stubs.js';
+import { objcMessageCallee, selectorFromSymbol } from '../apple/selector-stubs.js';
 import { callArgumentIndices, knownCallPrototype, knownCallSignature } from './call-prototypes.js';
 import { sourceOf, mergeSource } from './ast/nodes.js';
 import { isNZCVCondition, renderNZCVCondition } from './flag-semantics.js';
@@ -2998,12 +2998,11 @@ function callRecord(inst, ctx) {
 
     if (!objc && !arityKnown) ctx.unknownCallArities++;
     const objcCMode = ctx.opts?.objcSyntax === 'c';
-    const objcCallee = /objc_msgSendSuper2/.test(name || '') ? 'objc_msgSendSuper2' : 'objc_msgSend';
     const info = {
       name, target, runtime: origin, args: logicalArgs, arityKnown, variadicPrefixOnly, sourceArgIndices, resolvedArgs,
       receiver: argText[0] || (ctx.forwardedReceiver === inst ? ctx.opts.notes?.varName?.(ctx.opts.addr, 'a0') || 'a1' : 'receiver'),
       receiverType, selector,
-      callee: objcCallee,
+      callee: objcMessageCallee(name),
       ...(objcCMode ? { style: 'c' } : {}),
       stubAddress: target, callingConvention: ctx.opts.swiftCallingConventionFor?.(target, name) || null,
       kind: ctx.opts.swiftDispatchFor?.(inst)?.kind || (inst.extra?.indirect ? 'indirect' : 'direct'),

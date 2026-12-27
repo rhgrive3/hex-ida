@@ -276,6 +276,15 @@ test('#10201 manual ARM64 JS keeps imported selector receivers and reports an un
     assert.ok(result.lossReasons.includes('unknown-call-arguments'));
     assert.match(emit(symbol, { objcSyntax: 'c' }).pseudocode, /objc_msgSend\(1, "foo:", 3\)/);
   }
+  for (const prefix of ['_', 'imp___stubs__', 'imp___stubs___']) {
+    for (const dispatch of ['objc_msgSendSuper', 'objc_msgSendSuper2']) {
+      const symbol = prefix + dispatch + '$foo:';
+      const result = emit(symbol, { objcSyntax: 'c' });
+      assert.ok(result.pseudocode.includes(dispatch + '(1, "foo:", 3)'), symbol + '\n' + result.pseudocode);
+    }
+  }
+  assert.match(emit('imp___stubs___objc_msgSend$objc_msgSendSuper2:', { objcSyntax: 'c' }).pseudocode,
+    /objc_msgSend\(1, "objc_msgSendSuper2:", 3\)/);
   for (const suffix of ['$', '$foo@GLIBC_2.17', '$foo:bar', '_wrapper$foo:']) {
     const result = emit('imp___stubs___objc_msgSend' + suffix);
     assert.match(result.pseudocode, /imp___stubs___objc_msgSend\w*\(\/\* arguments unknown \*\/\)/, suffix);

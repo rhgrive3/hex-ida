@@ -2,6 +2,14 @@
 
 const MACHO_STUB_PREFIX_RE = /^(?:imp___(?:stubs|auth_stubs|objc_stubs|got|auth_got|la_symbol_ptr|nl_symbol_ptr)__|__imp_|j_|stub\.)/;
 
+// #10201 (decompile-engine-field.test.mjs): a Super stub receives an
+// objc_super pointer. Only the entry point, never the selector after $,
+// determines which dispatcher to emit in C.
+export function objcMessageCallee(name) {
+  const entry = typeof name === 'string' ? name.trim().replace(MACHO_STUB_PREFIX_RE, '') : '';
+  return /^_?(objc_msgSendSuper2?)(?=\$|_|$)/.exec(entry)?.[1] || 'objc_msgSend';
+}
+
 function selectorFromSymbol(name) {
   let n = typeof name === 'string' ? name : '';
   if (MACHO_STUB_PREFIX_RE.test(n)) {
