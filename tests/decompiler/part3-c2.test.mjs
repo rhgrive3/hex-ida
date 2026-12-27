@@ -195,6 +195,27 @@ test('C2-008 inline statement boundaries ignore quoted braces, semicolons and co
   }
 });
 
+test('#10201 raw ABI lookup rejects punctuation before dropping x1', () => {
+  for (const [sel, stub] of [['foo—bar', false], ['foo-bar', false], ['🚀:', false],
+    ['a\u0301:', true], ['\u0301a:', false], ['𐐀:', true], ['foo:１:', false], ['foo:bar', false], ['foo:2bar:', false],
+    ['foo2:', true], ['foo::', true], ['foo', true], ['日本語:', true]]) {
+    const symbol = '_objc_msgSend$' + sel;
+    assert.equal(Boolean(both(() => lookupCallAbiWasm(symbol))?.isObjcMsgSendStub), stub, symbol);
+    scratch((ptr, buf) => {
+      const len = buf.write(symbol);
+      assert.equal(ex.hex_lookup_call_abi(ptr, len, ptr + 512), Number(stub), symbol);
+      if (stub) assert.equal(buf[512 + 6], 64);
+    });
+  }
+  for (const bytes of [[0xc0, 0xaf], [0xe2, 0x82], [0xed, 0xa0, 0x80], [0xf4, 0x90, 0x80, 0x80]]) {
+    scratch((ptr, buf) => {
+      const n = buf.write('_objc_msgSend$foo');
+      buf.set(bytes, n);
+      assert.equal(ex.hex_lookup_call_abi(ptr, n + bytes.length, ptr + 512), 0);
+    });
+  }
+});
+
 test('C2-CAND-001 selector stub supplies x1, caller supplies receiver x0', () => {
   for (const prefix of ['', 'imp___stubs__']) {
     abi(prefix + '_objc_msgSend$foo:', [2, 1, 0, 64, -1]);
