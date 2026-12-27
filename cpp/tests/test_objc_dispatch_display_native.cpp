@@ -179,6 +179,26 @@ void void_aliases() {
   check("id self, SEL customer", "((uint64_t*)self)[1];");
   rename("self", "while");
   check("id while_1, SEL customer", "((uint64_t*)while_1)[1];");
+
+  // #10212: the address and load also get names. Neither three user
+  // renames nor three keyword collisions can hide a verified selector.
+  reset();
+  rename("a1", "buyer");
+  rename("a2", "action");
+  rename("v1", "amount");
+  rename("v2", "cost");
+  check("uint64_t* buyer, SEL action", "buyer[1];");
+  reset();
+  rename("a1", "while");
+  rename("a2", "action");
+  rename("v1", "while");
+  rename("v2", "while");
+  check("uint64_t* while_1, SEL action", "while_1[1];");
+  const auto c = emit("-[Bag clear]", {0xf9400400, 0xd65f03c0});
+  assert(c.find("uint64_t* while_2;") != std::string::npos);
+  reset();
+  rename("self", "a1");
+  check("id a1, SEL _cmd", "((uint64_t*)a1)[1];");
 }
 
 void anonymous_call() {
@@ -244,7 +264,9 @@ void cfstring() {
   // #10212: reject the malformed 0x4020 literal and discard the previous
   // 0x4000 batch. Neither call may retain an annotation after rejection.
   assert(emit("entry", words).find("Controller") == std::string::npos);
-  assert(emit("entry", page).find("AppController") == std::string::npos);
+  const auto rejected = emit("entry", page);
+  assert(rejected.find("_NSLog(unk_4000)") != std::string::npos);
+  assert(rejected.find("AppController") == std::string::npos);
 }
 
 void mixed_objc_slots() {

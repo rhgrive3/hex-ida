@@ -1343,11 +1343,29 @@ function isSubscriptPrefix(str, bracketIdx, mask = null, declaredCast = null) {
   return false;
 }
 
-function splitObjcReceiverAndMessage(inner) {
-  const s = inner.trim();
-  if (!s) return null;
-  let i = 0;
+// #10212 (wasm-user-overlay): [self/*gap*/ self /*end*/] has two
+// different bindings. Keep offsets in the original bracket contents.
+function skipObjcTrivia(s, i) {
+  while (i < s.length) {
+    if (/\s/.test(s[i])) { i += 1; continue; }
+    if (!s.startsWith('/*', i)) break;
+    const end = s.indexOf('*/', i + 2);
+    if (end < 0) return -1;
+    i = end + 2;
+  }
+  return i;
+}
+
+function splitObjcReceiverAndMessage(s) {
+  let i = skipObjcTrivia(s, 0);
   const len = s.length;
+  if (i < 0 || i === len) return null;
+  function splitAt(end) {
+    const receiver = s.slice(0, end).trim();
+    const start = skipObjcTrivia(s, end);
+    if (start < 0 || start === len || !receiver || receiver === '=' || receiver === '&' || receiver.endsWith(',')) return null;
+    return { receiver, start, rest: s.slice(start).trimEnd() };
+  }
   let depthParen = 0;
   let depthBracket = 0;
   let depthBrace = 0;
@@ -1369,15 +1387,9 @@ function splitObjcReceiverAndMessage(inner) {
       continue;
     }
     if (ch === '/' && s[i + 1] === '*') {
+      if (depthParen === 0 && depthBracket === 0 && depthBrace === 0) return splitAt(i);
       const endCmt = s.indexOf('*/', i + 2);
       if (endCmt < 0) return null;
-      if (depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
-        const receiver = s.slice(0, i).trim();
-        const rest = s.slice(endCmt + 2).trim();
-        if (receiver && rest && receiver !== '=' && receiver !== '&' && !receiver.endsWith(',')) {
-          return { receiver, rest };
-        }
-      }
       i = endCmt + 2;
       continue;
     }
@@ -1390,45 +1402,20 @@ function splitObjcReceiverAndMessage(inner) {
     else if (depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
       // C++ lambda capture lists use top-level commas (`[x, y]`, `[=, &x]`)
       if (ch === ',') return null;
-      if (ch === ' ' || ch === '\t') {
-        const receiver = s.slice(0, i).trim();
-        let j = i;
-        while (j < len) {
-          if (s[j] === ' ' || s[j] === '\t') { j += 1; continue; }
-          if (s[j] === '/' && s[j + 1] === '*') {
-            const endCmt = s.indexOf('*/', j + 2);
-            if (endCmt < 0) return null;
-            j = endCmt + 2;
-            continue;
-          }
-          break;
-        }
-        const rest = s.slice(j).trim();
-        if (!receiver || !rest || receiver === '=' || receiver === '&' || receiver.endsWith(',')) return null;
-        return { receiver, rest };
-      }
+      if (ch === ' ' || ch === '\t') return splitAt(i);
     }
     i += 1;
   }
   return null;
 }
 
-function stripLeadingObjcComments(str) {
-  let s = str.trim();
-  while (s.startsWith('/*')) {
-    const end = s.indexOf('*/', 2);
-    if (end < 0) break;
-    s = s.slice(end + 2).trim();
-  }
-  return s;
-}
-
 function parseObjcSelectorAndArgs(s) {
   if (!s) return null;
 
   // Zero-argument selector: `[recv sel]`
-  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(s)) {
-    return { selector: s, args: [] };
+  const unary = /^[A-Za-z_][A-Za-z0-9_]*/.exec(s);
+  if (unary && skipObjcTrivia(s, unary[0].length) === s.length) {
+    return { selector: unary[0], args: [] };
   }
 
   // Keyword selector: `sel1:arg1 sel2:arg2`
@@ -1514,15 +1501,11 @@ function objcSelectorOffsets(line, mask) {
     if (line[i] !== ']' || !opens.length) continue;
     const open = opens.pop();
     if (opens.length >= MAX_OBJC_DEPTH || isSubscriptPrefix(line, open, mask)) continue;
-    const inner = line.slice(open + 1, i).trimEnd();
-    const split = splitObjcReceiverAndMessage(inner);
+    const split = splitObjcReceiverAndMessage(line.slice(open + 1, i));
     if (!split) continue;
-    const message = stripLeadingObjcComments(split.rest);
-    const parsed = parseObjcSelectorAndArgs(message);
+    const parsed = parseObjcSelectorAndArgs(split.rest);
     if (!parsed) continue;
-    // The trimmed message is a suffix, even when a comment separates it
-    // from the receiver or the same word appears in an argument.
-    const start = open + 1 + inner.length - message.length;
+    const start = open + 1 + split.start;
     if (!parsed.kwPositions) offsets.add(start);
     else for (const {start: pos} of parsed.kwPositions) offsets.add(start + pos);
   }
@@ -1545,7 +1528,7 @@ function rewriteObjcToCInLine(line, depth = 0, initialInBlockComment = false, de
     const inner = line.slice(i + 1, closeIdx);
     const split = splitObjcReceiverAndMessage(inner);
     if (!split) continue;
-    const parsed = parseObjcSelectorAndArgs(stripLeadingObjcComments(split.rest));
+    const parsed = parseObjcSelectorAndArgs(split.rest);
     if (!parsed) continue;
 
     const rwReceiver = rewriteObjcToCInLine(split.receiver, depth + 1, false, declaredCast);
@@ -1717,6 +1700,8 @@ function resolveObjcRenames(renames, params, hidden, identifiers) {
     const base = displaced ? binding.physical : renames.get(name) ?? name;
     let candidate = base;
     if (used.has(base) || (displaced && requested.has(base))) {
+      // #10212: [a3 a3_1:a3_1] separates the selector from its argument
+      // by syntax. Only variable bindings compete for the suffix.
       let suffix = nextSuffix.get(base) ?? 1;
       do {
         candidate = base + '_' + suffix++;
