@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { buildSemanticModel, makeInstruction } from '../../js/blocks.js';
+import { NoteStore } from '../../js/names.js';
 import { decompile } from '../../js/decompile.js';
 import { decompileSemantic } from '../../js/decompiler/semantic-core.js';
 import { analyzeSemanticFunction } from '../../js/analysis/semantic-function.js';
@@ -852,7 +853,9 @@ test('REG-CFSTRING-OPERAND only annotates the matched unshadowed object address'
 });
 
 // #10212 review. These use physical forwarding, without MOV X2 or MOV X3.
-async function verifiedDispatch(selector, types, target, legacy = false, { unrelated = false, prepareFp = false } = {}) {
+async function verifiedDispatch(selector, types, target, legacy = false, {
+  unrelated = false, prepareFp = false, notes = null, loadOnly = false, warm = false,
+} = {}) {
   const { BASE, buildObjcImage } = await import('../helpers/objc-macho-image.mjs');
   const {bytes, address} = buildObjcImage({chained:false});
   const name = '-[Bag ' + selector + ']';
@@ -866,7 +869,7 @@ async function verifiedDispatch(selector, types, target, legacy = false, { unrel
     {mn:'ret',word:0xd65f03c0},
   ] : [
     prepareFp ? {mn:'fmov',ops:'d0, #1.0',word:0x1e6e1000} : {mn:'ldr',ops:'x0, [x0, #8]',word:0xf9400400},
-    {mn:'b',ops:'#0x100000100',word:0x1400003f},
+    loadOnly ? {mn:'ret',word:0xd65f03c0} : {mn:'b',ops:'#0x100000100',word:0x1400003f},
   ], {baseAddr:BASE, name, symbolFor});
   if (legacy) model.addressRefs = [{addr:address.sel, load:true, row:2}];
   const app = {
@@ -881,8 +884,11 @@ async function verifiedDispatch(selector, types, target, legacy = false, { unrel
         decompiler:{engine:'wasm', pseudocode:'int64_t stale(void) {}'}};
     },
   };
+  const adapter = createAppAnalysisQueryAdapter(app);
+  if (warm) await adapter.decompile(null, BASE, {globalDataDisplay:true});
+  if (notes) app.notes = notes;
   if (unrelated) app.notes = {vars:new Map([[String(BASE + 0x800n) + ':a3', 'customer']])};
-  const result = await createAppAnalysisQueryAdapter(app).decompile(null, BASE, {globalDataDisplay:true});
+  const result = await adapter.decompile(null, BASE, {globalDataDisplay:true});
   return result.value;
 }
 
@@ -948,7 +954,8 @@ test('#10212 void is independent of FP and HFA argument classification', async (
   for (const types of ['v24@0:8d16','v24@0:8{Pair=ff}16']) {
     const result = await verifiedDispatch('update:', types, '_objc_msgSend$update:');
     assert.match(result.pseudocode, /void __Bag_update__/);
-    assert.match(result.pseudocode, /update:/);
+    assert.match(result.pseudocode, /_objc_msgSend\$update:\(a1\[1\]\);/);
+    assert.doesNotMatch(result.pseudocode, /update:a1\[/);
     assert.doesNotMatch(result.pseudocode, /return [^;]|unresolved GP|\ba3\b/);
     assert.ok(result.lossReasons.includes('unknown-call-arguments'));
   }
@@ -963,4 +970,61 @@ test('#10212 a prepared D0 never replaces the forwarded receiver', async () => {
     if (types[0] === 'v') assert.doesNotMatch(result.pseudocode, /return [^;]/);
     assert.ok(result.lossReasons.includes('unknown-call-arguments'));
   }
+});
+
+// #10212: a variable name changes spelling, never the verified IMP ABI.
+test('#10212 current variable names preserve verified Objective-C arguments and returns', async () => {
+  const {BASE} = await import('../helpers/objc-macho-image.mjs');
+  for (const key of ['store', String(BASE), '0x' + BASE.toString(16)]) {
+    const notes = slot => {
+      if (key !== 'store') return {vars:new Map([[key + ':' + slot, 'customer']])};
+      const store = new NoteStore(null);
+      assert.equal(store.setVarName(BASE, slot, 'customer', {save:false}), true);
+      return store;
+    };
+    const set = await verifiedDispatch('setValue:', 'v24@0:8@16', '_objc_msgSend$setValue:', false, {notes:notes('a3')});
+    assert.match(set.pseudocode, /void __Bag_setValue__/);
+    assert.match(set.pseudocode, / setValue:customer\];/);
+    assert.doesNotMatch(set.pseudocode, /return [^;]|unresolved GP|\ba3\b/);
+    const open = await verifiedDispatch('openURL:options:', '@32@0:8@16@24', '_objc_msgSend', true, {notes:notes('a3')});
+    assert.match(open.pseudocode, /id -\[Bag openURL:options:\]/);
+    assert.match(open.pseudocode, /return .*\[self openURL:customer options:a4\]/);
+    const clear = await verifiedDispatch('clear', 'v16@0:8', '_objc_msgSend$removeAllObjects', false, {notes:notes('self')});
+    assert.match(clear.pseudocode, /void __Bag_clear_/);
+    assert.match(clear.pseudocode, /\[customer\[1\] removeAllObjects\];/);
+    assert.match(clear.pseudocode, / removeAllObjects\];/);
+    assert.doesNotMatch(clear.pseudocode, /return [^;]|unresolved GP/);
+  }
+});
+
+test('#10212 a new decimal Map rename supersedes a cached verified signature', async () => {
+  const {BASE} = await import('../helpers/objc-macho-image.mjs');
+  const notes = {vars:new Map([[BASE + ':self', 'receiver'], [BASE + ':a1', 'customer']])};
+  const value = await verifiedDispatch('clear', 'v16@0:8', '_objc_msgSend$removeAllObjects', false, {notes, warm:true});
+  assert.match(value.pseudocode, /void __Bag_clear_\(uint64_t\*customer\)/);
+  assert.match(value.pseudocode, /\[customer\[1\] removeAllObjects\];/);
+  assert.doesNotMatch(value.pseudocode, /\breceiver\b/);
+});
+
+test('#10212 unrelated variable notes preserve the two-register display load', async () => {
+  const {BASE} = await import('../helpers/objc-macho-image.mjs');
+  const notes = new NoteStore(null);
+  notes.setVarName(BASE + 0x800n, 'a3', 'customer', {save:false});
+  const {model, opts} = makeArm64Fixture([
+    {mn:'ldr',ops:'x0, [x0, #8]',word:0xf9400400},
+    {mn:'ret',word:0xd65f03c0},
+  ], {baseAddr:BASE, name:'-[Bag clear]'});
+  model.objcMethod = {returnType:'void', gpArgs:0};
+  const display = {...opts, objcVoidMethod:true, globalDataDisplay:true, allowGeneralObjcWasm:true};
+  const baseline = decompile(model, display);
+  const result = decompile(model, {...display, notes});
+  assert.equal(result.engine, 'wasm');
+  assert.equal(result.pseudocode, baseline.pseudocode);
+  // #10208 projects the incoming pointer to ((uint64_t*)self)[1].
+  assert.match(result.pseudocode, /(?:self|\(\(uint64_t\s*\*\)self\))\[1\];/);
+  const load = extra => verifiedDispatch('clear', 'v16@0:8', null, false, {loadOnly:true, ...extra});
+  const plain = await load({});
+  const renamed = await load({notes});
+  assert.match(renamed.pseudocode, /void __Bag_clear_/);
+  assert.equal(renamed.pseudocode, plain.pseudocode);
 });

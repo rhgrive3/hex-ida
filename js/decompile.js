@@ -586,7 +586,9 @@ function tryWasmDecompile(model, opts) {
     opts = { ...opts, cxxEvidence: null };
   }
   const overlay = nativeOverlayOptions(opts,baseAddr);
-  const overlayActive = hasOverlayWork(overlay);
+  // #10212 (decompile-engine-field): a variable on a different IMP
+  // must not disable the two-register projection that evaluates the load.
+  const overlayActive = hasOverlayWork(overlay, opts?.objcVoidMethod ? baseAddr : null);
   const pointerSizeBytes = isArm64Ilp32 ? 4 : 8;
   const wasmArgs = {
     autoWasm: !!opts?.autoWasm,
@@ -736,7 +738,9 @@ function tryWasmDecompile(model, opts) {
   if (overlayActive && !wasmRes.userContextApplied) {
     if (opts?.autoWasm) autoWasmRequired('user_context','native_overlay');
     return {
-      result: applyWasmUserOverlay(baseOut, { ...opts, arch, addr: baseAddr, name: funcName }),
+      result: applyWasmUserOverlay(baseOut, {
+        ...opts, arch, addr: baseAddr, name: funcName, objcMethod:wasmArgs.userOverlayOpts?.objcMethod,
+      }),
       fallbackReason: null,
     };
   }

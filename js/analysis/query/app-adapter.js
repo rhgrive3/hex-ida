@@ -2,6 +2,7 @@ import { scopedAnalysisHost, scopedImmutableSourceIdentity } from './scoped-host
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
 import { buildOverlay } from '../../narrate.js';
 import { decompile, extractArm64Words } from '../../decompile.js';
+import { hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
 import { signedLowReturnWidth } from '../../decompiler/linked-arm64-display.js';
 import { decompileOffThread, isReducedDecompileResult } from '../../platform/decompile-rpc.js';
 import { irFor } from '../../ir.js';
@@ -419,23 +420,6 @@ function linkedDwarfCallEvidence(app, address, insns) {
     if (++count === 32) break;
   }
   return count ? entries : null;
-}
-
-function hasUserFuncNotesOverlay(notes, address) {
-  if (!notes || address == null) return false;
-  let decPrefix = null;
-  try { decPrefix = BigInt(address).toString() + ':'; } catch { decPrefix = null; }
-  if (decPrefix && notes.vars instanceof Map) {
-    for (const k of notes.vars.keys()) {
-      if (typeof k === 'string' && k.startsWith(decPrefix)) return true;
-    }
-  }
-  if (decPrefix && notes.types instanceof Map) {
-    for (const k of notes.types.keys()) {
-      if (typeof k === 'string' && k.startsWith(decPrefix)) return true;
-    }
-  }
-  return false;
 }
 
 function notesOverlayCacheKey(notes) {
@@ -2763,8 +2747,11 @@ export function createAppAnalysisQueryAdapter(app) {
       let rebuildCacheMeta = null;
       // REG-OBJC-DISPATCH: an earlier machine-width projection may
       // predate the IMP index (decompile-engine-field.test.mjs).
+      // #10212 (decompile-engine-field): renaming a3 on setValue:
+      // changes its spelling only. Keep the verified IMP return and X2
+      // while respecting explicit type overrides.
       const methodName = globalDisplay && address != null && !startPatchSize && requestedObjcSyntax !== 'c' &&
-        result?.value?.model?.startAddress === address && !hasUserFuncNotesOverlay(app?.notes, address)
+        result?.value?.model?.startAddress === address && !hasUserFuncNotesOverlay({types:app?.notes?.types}, address)
         ? app?.symbols?.nameAt?.(address) : null;
       const voidTwoRegisterMethod = displayDeclaration?.returnType === 'void' && displayDeclaration.types?.length === 2;
       const methodDisplay = /^[-+]\[.+ .+\]$/.test(methodName ?? '');
@@ -2840,7 +2827,11 @@ export function createAppAnalysisQueryAdapter(app) {
       const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
         ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${globalDisplay}|${displayDeclaration?.encoding ?? ''}|${postCxxKey}`
         : null;
-      const decCache = app ? (app.__hexDecompileCache ||= new Map()) : null;
+      // #10212 (decompile-engine-field): plain Maps have no revision.
+      // A cached IMP from before a rename must not hide the new spelling.
+      const unversionedNotes = displayDeclaration && app?.notes?._revCounter == null &&
+        hasUserFuncNotesOverlay(app?.notes, address);
+      const decCache = app && !unversionedNotes ? (app.__hexDecompileCache ||= new Map()) : null;
       if (cacheKey && decCache?.has(cacheKey)) {
         const cached = decCache.get(cacheKey);
         decCache.delete(cacheKey);

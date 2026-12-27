@@ -177,13 +177,30 @@ function hasEntries(collection) {
   return false;
 }
 
-function hasActiveUserNotes(notes) {
+// #10212 (decompile-engine-field): NoteStore uses decimal function keys,
+// while imported notes can use 0x-prefixed keys. Match the same addresses
+// as the rename index. Unscoped slots apply to every function.
+export function hasUserFuncNotesOverlay(notes, address) {
+  const addr = toBigIntSafe(address);
+  if (!notes || addr === null) return false;
+  for (const entries of [notes.vars, notes.types]) {
+    if (!entries) continue;
+    for (const key of entries instanceof Map ? entries.keys() : Object.keys(entries)) {
+      const name = String(key);
+      const sep = name.indexOf(':');
+      if (sep < 0 || toBigIntSafe(name.slice(0, sep)) === addr) return true;
+    }
+  }
+  return false;
+}
+
+function hasActiveUserNotes(notes, address) {
   if (!notes || typeof notes !== 'object') return false;
   if (
     hasEntries(notes.names)
     || hasEntries(notes.comments)
-    || hasEntries(notes.vars)
-    || hasEntries(notes.types)
+    || (address == null ? hasEntries(notes.vars) || hasEntries(notes.types)
+      : hasUserFuncNotesOverlay(notes, address))
     || (Array.isArray(notes.structs) && notes.structs.length > 0)
   ) {
     return true;
@@ -212,9 +229,9 @@ function hasActiveCxxEvidence(cxxEvidence) {
 /**
  * Returns true if any overlay transformation is active for `opts`.
  */
-export function hasOverlayWork(opts = {}) {
+export function hasOverlayWork(opts = {}, address = null) {
   if (!opts || typeof opts !== 'object') return false;
-  if (hasActiveUserNotes(opts.notes)) return true;
+  if (hasActiveUserNotes(opts.notes, address)) return true;
   if (hasActiveCxxEvidence(opts.cxxEvidence)) return true;
   if (opts.objcSyntax === 'c') return true;
   if (opts.beginner === true) return true;
@@ -1751,7 +1768,13 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
 
   // 2. User variable/register renames (`notes.vars` / `varName`)
   for (const ident of codeIdents) {
-    const renamed = lookupVarName(notesIndex, funcAddrBig, rawFuncAddr, ident);
+    // #10212 (decompile-engine-field): the verified void form of
+    // -[Bag clear] spells its receiver a1. A stored self rename still
+    // belongs to that parameter unless a1 has an explicit rename.
+    const receiver = arm64 && opts.objcMethod && ident === 'a1' &&
+      sigParamNames.has('a1') && !codeIdents.has('self');
+    const renamed = lookupVarName(notesIndex, funcAddrBig, rawFuncAddr, ident) ??
+      (receiver ? lookupVarName(notesIndex, funcAddrBig, rawFuncAddr, 'self') : null);
     if (renamed && renamed !== ident) {
       varRenameMap.set(ident, renamed);
       reverseVarMap.set(renamed, ident);
