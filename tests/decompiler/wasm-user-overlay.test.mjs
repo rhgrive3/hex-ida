@@ -1135,3 +1135,30 @@ test('#10212 a generated operand suffix is independent of a commented selector',
   const result = applyWasmUserOverlay({pseudocode}, {arch:'arm64', notes});
   assert.equal(result.pseudocode, 'id -[Bag last](id key, SEL key_1)\n{\n    return [key /* key_1 */ key_1:key_1];\n}');
 });
+
+test('#10212 selector offsets skip intervening comments without skipping operands', () => {
+  const pseudocode = [
+    'id -[Bag last](id self, SEL _cmd)',
+    '{',
+    '    [  self/*self:_cmd*/ /* ] */ self:_cmd /* gap */ _cmd:self  ];',
+    '    return [self /* self */ self /* end */];',
+    '}',
+  ].join('\n');
+  const notes = {vars:new Map([['a1','buyer'], ['a2','action']])};
+  const result = applyWasmUserOverlay({pseudocode}, {arch:'arm64', notes});
+  assert.equal(result.pseudocode, [
+    'id -[Bag last](id buyer, SEL action)',
+    '{',
+    '    [  buyer/*self:_cmd*/ /* ] */ self:action /* gap */ _cmd:buyer  ];',
+    '    return [buyer /* self */ self /* end */];',
+    '}',
+  ].join('\n'));
+});
+
+test('#10212 selector keywords and generated variable suffixes have separate bindings', () => {
+  const pseudocode = 'id -[Bag update:](id self, id a3)\n{\n    return [self a3_1:a3];\n}';
+  const notes = {vars:new Map([['a1','a3']])};
+  const render = objcSyntax => applyWasmUserOverlay({pseudocode}, {arch:'arm64', notes, objcSyntax}).pseudocode;
+  assert.equal(render('objc'), 'id -[Bag update:](id a3, id a3_1)\n{\n    return [a3 a3_1:a3_1];\n}');
+  assert.equal(render('c'), 'id -[Bag update:](id a3, id a3_1)\n{\n    return objc_msgSend(a3, "a3_1:", a3_1);\n}');
+});

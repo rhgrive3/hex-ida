@@ -10896,21 +10896,21 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       discarded_read = !ins.dead && ins.op == OP_MEM_LOAD && !use_counts[i] &&
                        (ins.call_arg_flags & IR_MEM_DISPLAY_EVAL);
     }
-    // #10212 (void_aliases): param_count == 1 leaves only one possible X0.
-    // Its own rename/collision is allowed. A larger count means another
-    // binding changed, outside the receiver-only synthesis contract.
     for (uint32_t v = 0; discarded_read && v < name_table.var_count; ++v) {
       auto& param = name_table.vars[v];
+      // #10212 (void_aliases): a1, v1 and v2 can all be renamed to
+      // "while". Keep the local-only exclusions, but an X0 rename or
+      // resolved collision stays valid regardless of how many locals share it.
       if (param.kind != IR_VAR_PARAM || param.slot != kSlotX0 || param.inst_idx >= inst_count ||
-          name_table.user_rename_count != param.renamed_by_user ||
-          name_table.collision_count != param.collision_resolved) continue;
+          (name_table.user_rename_count != 0u) != (param.renamed_by_user != 0u) ||
+          (name_table.collision_count != 0u) != (param.collision_resolved != 0u)) continue;
       char selector[kIrNameCap];
       const auto len = resolve_void_imp_names(name_table, param, *input.user_ctx, selector);
       if (len) {
         lctx.void_receiver = param.inst_idx;
         lctx.void_selector = builder.clone_str(hex::StringView(selector, len));
+        break;
       }
-      break;
     }
   }
   // `dead` is not consulted: an FPCR write is an effect, and an extra match only
