@@ -48,5 +48,11 @@ test -s "$sdk/outputs.json"
 # Invoke the library entry point once, without recursively running the
 # Workers CLI hook. The caller holds the normal publication/rollback locks.
 "$1" --input-type=module -e 'import { buildUserscript } from "./scripts/build-userscript.mjs"; await buildUserscript()'
+# Verify the freshly generated template and release together before moving
+# only the deployment outputs back to the checkout.
+"$1" tests/auth/build-acceptance.mjs
 mv dist .runtime-build "$root/"
 mv js/userscript/deployment-identity.generated.js "$root/js/userscript/"
+test -s "$root/dist/userscript/hex.user.template.js"
+test -s "$root/.runtime-build/runtime-secrets.js"
+test -s "$root/js/userscript/deployment-identity.generated.js"
