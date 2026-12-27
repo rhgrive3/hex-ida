@@ -356,9 +356,13 @@ export async function runVerificationOracles() {
   return report;
 }
 
-const totalFailures = (raw) => Object.values(raw).reduce((sum, value) => sum + (Number(value) || 0), 0);
+// TEST-R2-001: addCase catches assertions before a raw counter may increment.
+export function verificationPassed({rawFailures, verificationCases}) {
+  return verificationCases.length > 0 && verificationCases.every(item => item.status === 'pass')
+    && Object.values(rawFailures).every(value => value === 0);
+}
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const report = await runVerificationOracles();
   console.log('PHASE4_VERIFICATION_ORACLES ' + JSON.stringify(report));
-  if (totalFailures(report.rawFailures) > 0) process.exitCode = 1;
+  if (!verificationPassed(report)) process.exitCode = 1;
 }

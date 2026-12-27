@@ -28,6 +28,12 @@ const TASK = "Refactor src/core/a.mjs and make the test suite pass.";
 const ROUND_TRIP_MS = Number(process.env.JEV_BENCH_ROUND_TRIP_MS || 700);
 const LIVE = process.argv.includes("--live");
 const TURNS = Number(process.env.JEV_BENCH_TURNS || 60);
+// #10194 CLI-R4-003: reject "abc" before reporting a NaN-turn benchmark
+// (tests/audit-track-r2-06-jev-context.test.mjs).
+if (!Number.isSafeInteger(TURNS) || TURNS < 1) {
+  process.stderr.write("JEV_BENCH_TURNS must be a positive integer\n");
+  process.exit(1);
+}
 
 /* ------------------------------------------------------------ session model */
 

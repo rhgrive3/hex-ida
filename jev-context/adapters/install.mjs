@@ -87,16 +87,19 @@ function isOurs(entry, host, event) {
 }
 
 function backup(filePath) {
+  // #10194 CLI-R3-001 (tests/issue-9389-jev-install-config.test.mjs):
+  // ENOSPC copying hooks.json must stop installation before writeJson.
+  if (!fs.lstatSync(filePath, { throwIfNoEntry: false })) return null;
+  const backupPath = `${filePath}.before-jev-prune`;
   try {
-    if (fs.existsSync(filePath)) {
-      const backupPath = `${filePath}.before-jev-prune`;
-      if (!fs.existsSync(backupPath)) fs.copyFileSync(filePath, backupPath);
-      return backupPath;
+    fs.copyFileSync(filePath, backupPath, fs.constants.COPYFILE_EXCL);
+  } catch (cause) {
+    // A previous successful install retains the original backup.
+    if (cause.code !== "EEXIST" || !fs.lstatSync(backupPath, { throwIfNoEntry:false })?.isFile()) {
+      throw new Error(`jev-prune: cannot create backup: ${backupPath}`, { cause });
     }
-  } catch {
-    /* ignore */
   }
-  return null;
+  return backupPath;
 }
 
 function writeJson(filePath, value) {

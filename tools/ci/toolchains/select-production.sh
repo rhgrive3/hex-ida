@@ -32,9 +32,8 @@ while IFS= read -r id; do
   jq -e --argjson attempt "$attempt" --arg head "$head" '.run_attempt==$attempt and .head_sha==$head and .status=="completed" and .conclusion=="success"' "$tmp/attempt.json" >/dev/null || continue
   started="$(jq -er '.run_started_at' "$tmp/attempt.json")" || continue
   completed="$(jq -er '.updated_at' "$tmp/attempt.json")" || continue
-  [[ "$started" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T && "$completed" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T && "$completed" > "$started" ]] || continue
   api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts?per_page=100" > "$tmp/artifacts.json" || continue
-  jq -ec --arg head "$head" --arg started "$started" --arg completed "$completed" --argjson id "$id" '[.artifacts[] | select(.name=="hex-toolchain-lock-published" and .expired==false and .workflow_run.id==$id and .workflow_run.head_sha==$head and .created_at >= $started and .created_at <= $completed and (.digest|test("^sha256:[a-f0-9]{64}$")))] | select(length==1) | .[0]' "$tmp/artifacts.json" > "$tmp/artifact.json" || continue
+  jq -ec --arg head "$head" --arg started "$started" --arg completed "$completed" --argjson id "$id" -f tools/ci/toolchains/select-artifact.jq "$tmp/artifacts.json" > "$tmp/artifact.json" || continue
   artifact="$(jq -er '.id' "$tmp/artifact.json")" || continue
   digest="$(jq -er '.digest' "$tmp/artifact.json")" || continue
   [[ "$artifact" =~ ^[0-9]+$ ]] || continue
