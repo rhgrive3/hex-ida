@@ -751,7 +751,7 @@ export async function showCfg(app, addr) {
   const map = rowMapper(app);
   const { nodes, edges } = cfgGraph(res.model, {
     rowOfAddress: map.rowOfAddress,
-    text: (insn) => insn.mnemonic + ' ' + insn.operands,
+    nameAt: target => prettyName(app.symbols?.nameAt?.(target)),
     onNode: (b, a) => { sheet.close(); app.goToAddress(a, { announce: true }); },
   });
   if (!nodes.length) { sheet.body.append(el('div', 'hint', '図にできる情報がありませんでした。')); return; }
@@ -761,7 +761,7 @@ export async function showCfg(app, addr) {
     nodes.length + ' ブロック · ' + edges.length + ' エッジ · ノードを押すと該当箇所へ移動します'));
   head.append(button('この図の読み方', 'chip', () => showGraphHelp('cfg')));
   sheet.body.classList.add('nogrow');
-  currentGraph = renderGraph(nodes, edges, {});
+  currentGraph = renderGraph(nodes, edges, { instructions: true });
   sheet.body.append(head, currentGraph, graphLegend('cfg'));
 }
 

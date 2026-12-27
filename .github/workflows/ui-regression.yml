@@ -85,6 +85,7 @@ jobs:
             ['pseudocode-layout', 'node tests/ui/pseudocode-layout.browser.mjs'],
             ['design-refresh', 'node tests/ui/design-refresh.browser.mjs'],
             ['workbench-columns', 'node tests/ui/workbench-columns.browser.mjs'],
+            ['workbench-boundaries', 'node tests/ui/workbench-boundaries.browser.mjs'],
             ['analysis-navigation', 'node tests/ui/analysis-navigation.mjs'],
             ['accessibility', 'node tests/ui/accessibility.mjs'],
             ['ai-browser', 'npm run ai:browser'],

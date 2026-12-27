@@ -911,6 +911,14 @@
       ]
     },
     {
+      "path": "tests/ui/workbench-boundaries.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
       "path": "tests/userscript-decompress.mjs",
       "runner": "node-script",
       "lane": "pr-fast"

@@ -1,6 +1,27 @@
 import assert from 'node:assert/strict';
 import { graphRoutingDiagnostics, layoutNodes } from '../js/graph-routing.js';
 import { renderGraph } from '../js/graphview-base.js';
+import { cfgGraph } from '../js/graphview.js';
+
+// REG-FLOW-CALL: the canonical projection and the row-based CFG share
+// exact target resolution. Text alone and indirect calls are not proof.
+const target = 0x101ac1ca8n;
+const direct = { mnemonic: 'bl', operands: '#0x101ac1ca8', callTarget: target };
+const instructions = [
+  direct,
+  { ...direct, callTarget: null },
+  { ...direct, callTarget: target + 4n, operands: '#0x101ac1cac' },
+  { mnemonic: 'blr', operands: 'x0', callTarget: target },
+].map((inst, row) => ({ ...inst, row }));
+for (const model of [
+  { instructions, basicBlocks: [{ index: 0, rows: [0, 1, 2, 3], startRow: 0, endRow: 3 }] },
+  { __canonicalCfg: { blocks: [{ id: 'entry' }] }, blocks: [{ semanticBlockId: 'entry', insts: instructions }] },
+]) {
+  const graph = cfgGraph(model, { nameAt: addr => addr === target ? '_NSSearchPathForDirectoriesInDomains' : null });
+  assert.deepEqual(graph.nodes[0].lines, [
+    'bl _NSSearchPathForDirectoriesInDomains', 'bl #0x101ac1ca8', 'bl #0x101ac1cac', 'blr x0',
+  ]);
+}
 
 const emptyLayout = layoutNodes([], [], new Map());
 assert.equal(emptyLayout.width, 252);

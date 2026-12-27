@@ -1,7 +1,7 @@
 /* Graph rendering and CFG/Call Graph adapters. Routing lives in graph-routing.js. */
 
 import {
-  MAX_LINES, MAX_CHARS,
+  MAX_LINES, MAX_CHARS, textUnits,
   layoutNodes, routeEdges, roundedOrthogonalPath, graphRoutingDiagnostics,
 } from './graph-routing.js';
 import { mnemonicClass } from './format.js';
@@ -148,10 +148,18 @@ export function renderGraph(nodes, edges, opts) {
         y: start + i * lineHeight, class: 'g-line',
       });
       const s = String(text ?? '');
-      if (s.length > MAX_CHARS) {
-        let end = MAX_CHARS - 1;
-        if (end > 0) { const c = s.charCodeAt(end - 1); if (c >= 0xd800 && c <= 0xdbff) end--; }
-        t.textContent = s.slice(0, end) + '…';
+      // REG-FLOW-CALL (tests/ui/workbench-boundaries.browser.mjs): a
+      // Japanese rename can exceed the box before reaching 46 characters.
+      // Count the same columns as layout and keep complete code points.
+      const clipped = textUnits(s) > MAX_CHARS;
+      if (clipped) {
+        let prefix = '', remaining = MAX_CHARS - 1;
+        for (const ch of s) {
+          remaining -= textUnits(ch);
+          if (remaining < 0) break;
+          prefix += ch;
+        }
+        t.textContent = prefix + '…';
       } else {
         t.textContent = s;
       }
@@ -172,6 +180,11 @@ export function renderGraph(nodes, edges, opts) {
             t.append(span);
           });
         }
+      }
+      if (o.instructions && (clipped || /^bl\s/i.test(s))) {
+        const title = svgEl('title');
+        title.textContent = s;
+        t.append(title);
       }
       g.append(t);
     });

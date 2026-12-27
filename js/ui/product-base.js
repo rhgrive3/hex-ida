@@ -31,7 +31,7 @@ import { idaStyleLines } from '../decompiler/ida-style.js';
 import { cStringLiteral } from '../decompiler/string-literals.js';
 import { loadDisplayDataForApp, loadSlotCommentsForApp, nameDataSlots } from '../decompiler/data-slots.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
-import { cfgGraph, callGraph, renderGraph, graphLegend } from '../graphview.js';
+import { cfgGraph, cfgInstructionText, callGraph, renderGraph, graphLegend } from '../graphview.js';
 import { classifyFunction, discoverSubsystems } from '../recognition/classifier.js';
 import { traceAppFunction, runtimeEvidenceForApp } from '../runtime/app-runtime.js';
 import {
@@ -4697,7 +4697,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             slotComments = await loadSlotCommentsForApp(app, model, { signal: localSignal });
             return model?.instructions ?? null;
           },
-          nameAt: (a) => { try { return prettyName(app.symbols?.nameAt?.(a)) || null; } catch { return null; } },
+          nameAt: instructionNameAt,
           commentAt: (a) => [slotComments.get(String(a)), app.notes?.comment?.(a)].filter(Boolean).join(' · '),
           onSelect: (a) => {
             askedFromAssembly = a;
@@ -4922,6 +4922,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     }
   };
 
+  function instructionNameAt(target) {
+    try { return prettyName(app.symbols?.nameAt?.(target)) || null; }
+    catch { recordFallback('product-base:instruction-name'); return null; }
+  }
+
   const renderFlow = (res) => {
     const map = rowMapper();
     if (!map.supported) {
@@ -4930,7 +4935,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     }
     const graph = cfgGraph(res.model, {
       rowOfAddress: map.rowOfAddress,
-      text: (insn) => insn.mnemonic + ' ' + insn.operands,
+      nameAt: instructionNameAt,
       onNode: (_block, target) => { if (target == null) return; setSyncAddress(app, addr, target); router.navigate('/code/' + BigInt(target).toString()); },
     });
     if (!graph.nodes.length) { content.replaceChildren(emptyState(text('フローを作れませんでした', 'No control flow available'), text('この関数には図にできるブロック情報がありません。', 'This function has no graphable block information.'))); return; }
@@ -5020,9 +5025,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             const insts = Array.isArray(b?.insts) ? b.insts : (Array.isArray(b?.instructions) ? b.instructions : null);
             if (!insts?.length) return [];
             return insts.slice(0, 24).map((inst) => {
-              const mnemonic = String(inst?.mnemonic ?? '').trim();
-              const operands = String(inst?.operands ?? '').trim();
-              if (mnemonic) return operands ? `${mnemonic} ${operands}` : mnemonic;
+              if (String(inst?.mnemonic ?? '').trim()) return cfgInstructionText(inst, instructionNameAt);
               const op = String(inst?.op ?? inst?.kind ?? '').trim();
               const sub = String(inst?.sub ?? '').trim();
               return sub ? `${op}.${sub}` : op;

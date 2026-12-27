@@ -1286,6 +1286,16 @@ export class CodeViewer {
     const trackH=this.track?this.track.clientHeight:0;
     const visible=Math.max(1,Math.floor(vpH/rowH));
 
+    // REG-ASM-EDGE (tests/ui/workbench-boundaries.browser.mjs): a 684px
+    // viewport shows 31 × 22px instructions and 2px of the next. Clip the
+    // painted listing at a row boundary even after a partial wheel scroll.
+    // Keep the viewport, scroll range and overscan pool at their real sizes.
+    const bottom = scrollTop + vpH;
+    const edge = Math.floor(bottom / rowH) * rowH;
+    const clip = this.mode === 'asm' && vpH >= rowH && edge < bottom
+      ? `inset(0 0 calc(100% - ${edge}px) 0)` : '';
+    if (this.rowsEl.style.clipPath !== clip) this.rowsEl.style.clipPath = clip;
+
     if(!this.region||!this.totalRows){
       if(this.branches) this._drawBranches(0, null);
       this._showInstruction(null);
