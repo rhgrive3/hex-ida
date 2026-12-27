@@ -373,7 +373,11 @@ function isAutoDiscoveryComplete(app) {
 
 export function appendCompleteness(body, result, { onContinue = null, app = null, previousCount = null } = {}) {
   if (result?.completeness?.complete) return null;
-  const initialReasons = (result?.completeness?.reasons || []).map((r) => String(r || '').trim()).filter(Boolean);
+  // REG-GOAL-SCAN-STOP: the 1/15 canonical scan reports result-limit
+  // even with zero candidates. Only suppress a display limit below.
+  const strings = result?.context?.strings;
+  const initialReasons = (result?.completeness?.reasons || []).map((r) => String(r || '').trim()).filter(Boolean)
+    .map(r => r === 'result-limit' && strings?.complete === false && strings.truncationReason === r ? 'result-budget' : r);
   const discoveryDone = isAutoDiscoveryComplete(app);
   const candidateCount = Array.isArray(result?.ranked?.candidates) ? result.ranked.candidates.length : null;
   const rawReasons = initialReasons.filter((r) => {
@@ -384,7 +388,6 @@ export function appendCompleteness(body, result, { onContinue = null, app = null
   if (initialReasons.length > 0 && rawReasons.length === 0) return null;
   // Both consumers resume only the string cursor, not RTTI or other evidence.
   // A completed string scan (including recorded unreadable intervals) cannot advance.
-  const strings = result?.context?.strings;
   const canContinueStrings = strings != null
     ? strings.complete !== true && strings.canContinue !== false
     : rawReasons.some(r => r === 'strings-partial' || r === 'input-budget');
@@ -583,6 +586,68 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
   host.append(field, results);
 }
 
+// #9993: a continuation belongs to this sheet and binary, even after an await.
+function scanActions(app, host, sheet, signal, isCurrentBinary, reopen, overview = false) {
+  const current = () => !signal.aborted && sheet.root.isConnected && isCurrentBinary();
+  const resume = strings => async () => {
+    if (!current()) return;
+    const count = strings?.length;
+    try {
+      await investigationServiceFor(app).continueStrings({ signal, autoWasm:overview });
+    } catch (error) {
+      if (current() && !isAbort(error)) toast(pick('文字列の続きの解析に失敗しました。', 'Continuing the string scan failed.'));
+      return;
+    }
+    if (current()) reopen(count);
+  };
+  const failed = error => {
+    if (!current() || isAbort(error)) return;
+    // REG-GOAL-SCAN-STOP (tests/ux-a5-cancel-classtree-pinpoint.test.mjs):
+    // A paused 1/15 scan can coexist with a failed valueShapes worker.
+    // Only an explicit stop on this cursor is resumable. Never publish a
+    // synthetic report or downgrade AUTO_WASM_REQUIRED to a string limit.
+    const code = error?.code ?? error?.reason ?? error?.message;
+    const strings = app.stringIndex;
+    const canResume = index => !error?.stale && index?.complete === false && index.canContinue === true
+        && Number.isSafeInteger(index.__hexEpoch) && index.__hexEpoch === app.backend?.gen
+        && (!overview || index.__hexAutoWasm === true);
+    const resumable = canResume(strings);
+    if (resumable && (code === 'strings-partial' || (['input-budget', 'result-budget', 'result-limit', 'heap-budget'].includes(code)
+          && code === strings.truncationReason))) {
+      sheet.setTitle(pick('解析結果は一部のみです', 'Partial results'));
+      host.replaceChildren(para(pick('文字列の走査が未完了のため、目的別の候補はまだ表示できません。',
+        'Goal matches are unavailable while the string scan is incomplete.')));
+      appendCompleteness(host, { completeness:{complete:false, reasons:[code]}, context:{strings} },
+        {app, onContinue:resume(strings)});
+      return;
+    }
+    if (overview) sheet.setTitle(pick('解析を完了できませんでした', 'Analysis failed'));
+    if (code === 'AUTO_WASM_REQUIRED') {
+      host.replaceChildren(para(error.domain === 'valueShapes'
+        ? pick('WASM で値の変化を解析できませんでした。ページを再読み込みしてください。', 'WASM could not analyse value changes. Reload the page and try again.')
+        : pick('必要な WASM 処理を実行できませんでした。ページを再読み込みしてください。', 'A required WASM operation failed. Reload the page and try again.')));
+      // The independent valueShapes request may reject before the scan publishes.
+      const offerContinuation = () => {
+        const index = app.stringIndex;
+        if (current() && canResume(index)) appendCompleteness(host,
+          { completeness:{complete:false, reasons:['strings-partial']}, context:{strings:index} },
+          {app, onContinue:resume(index)});
+      };
+      if (resumable) offerContinuation();
+      else if (app.stringsBusy && app.stringsBusyEpoch === app.backend?.gen) {
+        void app.stringsBusy.then(offerContinuation, () => {}); // Keep the original WASM error on scan failure.
+      }
+      return;
+    }
+    const retryBtn = el('button', 'ui-primary-action', pick('再試行', 'Retry'));
+    retryBtn.type = 'button';
+    retryBtn.addEventListener('click', () => { if (current()) reopen(); });
+    const reason = error?.stale ? error.message : code;
+    host.replaceChildren(reasonText(reason) ? statusNotice(reason) : para(pick('コードと関数は閲覧できます。目的別の候補は取得できませんでした。', 'Code and functions are available. Goal matches could not be loaded.')), retryBtn);
+  };
+  return {resume, failed};
+}
+
 export function showCandidates(app, goal, previousCount = null) {
   if (!goal) return null;
   app.lastGoal = goal;
@@ -595,6 +660,10 @@ export function showCandidates(app, goal, previousCount = null) {
   const sheet = new Sheet(goalLabel(goal), { onClose:() => controller.abort('candidate-sheet-closed') });
   const progress = progressView(sheet.body, () => { controller.abort('user-cancelled'); sheet.close(); });
   const host = el('div'); sheet.body.append(host);
+  const actions = scanActions(app, host, sheet, controller.signal, isCurrentBinary, count => {
+    sheet.destroy();
+    showCandidates(app, goal, count);
+  });
 
   const run = () => investigationServiceFor(app).investigate(goal, {
     signal:controller.signal,
@@ -605,25 +674,7 @@ export function showCandidates(app, goal, previousCount = null) {
     const candidates = result.ranked?.candidates || [];
     const functionCandidates = candidates.filter((candidate) => navigableAddress(candidate?.addr) != null);
     const supportedCandidates = functionCandidates.filter((candidate) => !candidate.structuralOnly);
-    const stringCount = result.context?.strings?.length;
-    appendCompleteness(host, result, {
-      app, previousCount,
-      onContinue: async () => {
-        // #9993: a completed continuation must not reopen a stale/closed sheet.
-        if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
-        try {
-          await investigationServiceFor(app).continueStrings?.({ signal:controller.signal, autoWasm:false });
-        } catch (error) {
-          if (controller.signal.aborted || isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
-          // #9993: retain the existing results and report a failed continuation.
-          toast(pick('文字列の続きの解析に失敗しました。', 'Continuing the string scan failed.'));
-          return;
-        }
-        if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
-        sheet.destroy();
-        showCandidates(app, goal, stringCount);
-      },
-    });
+    appendCompleteness(host, result, { app, previousCount, onContinue:actions.resume(result.context?.strings) });
     appendLeadSampling(host, result);
     const pin = result.pin;
     recordPinpointEvidence(app?.pinpointEvidence, { goal, query: goal?.text || goalLabel(goal) || '', epoch: initialGen ?? app?.backend?.gen ?? 0, candidates:supportedCandidates, pinpointResult: pin });
@@ -715,7 +766,9 @@ export function showCandidates(app, goal, previousCount = null) {
       // REG-FREE-TERM (tests/ui/investigation-candidate-presentation.test.mjs):
       // An unrecognized phrase can be just one text term, not a behavior.
       // Report a miss only for the current scan, not the entire file.
-      if (!answerField && jumpAddress == null && goal.free && goal.query?.userPhrase &&
+      if (!answerField && jumpAddress == null && result.context?.strings?.complete === false) {
+        host.append(para(pick('走査済みの範囲に開ける関数候補はありません。', 'No navigable function candidates in the scanned data.')));
+      } else if (!answerField && jumpAddress == null && goal.free && goal.query?.userPhrase &&
           !goal.query.action && !goal.query.event && goal.extraTerms?.length === 1 &&
           result.ranked?.matchedStrings?.length === 0) {
         const term = clipDetail(goal.extraTerms[0].word);
@@ -734,12 +787,7 @@ export function showCandidates(app, goal, previousCount = null) {
     });
   }).catch((error) => {
     progress.done();
-    if (isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
-    const retryBtn = el('button', 'ui-primary-action', pick('再試行', 'Retry'));
-    retryBtn.type = 'button';
-    retryBtn.addEventListener('click', () => { sheet.destroy(); showCandidates(app, goal); });
-    const rawMsg = String(error?.message || error);
-    host.replaceChildren(reasonText(rawMsg) ? statusNotice(rawMsg) : para(pick('コードと関数は閲覧できます。目的別の候補は取得できませんでした。', 'Code and functions are available. Goal matches could not be loaded.')), retryBtn);
+    actions.failed(error);
   });
   run();
   return sheet;
@@ -766,6 +814,11 @@ export function showOverview(app, options = {}, previousCount = null) {
     ),
   });
   const host = el('div'); sheet.body.append(host);
+  const actions = scanActions(app, host, sheet, controller.signal, isCurrentBinary, count => {
+    partialReport = null;
+    sheet.destroy();
+    showOverview(app, options, count);
+  }, true);
 
   investigationServiceFor(app).overview({
     signal:controller.signal,
@@ -787,26 +840,7 @@ export function showOverview(app, options = {}, previousCount = null) {
       onReport();
       return;
     }
-    const stringCount = result.context?.strings?.length;
-    appendCompleteness(host, result, {
-      app, previousCount,
-      onContinue: async () => {
-        // #9993: a completed continuation must not reopen a stale/closed sheet.
-        if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
-        try {
-          await investigationServiceFor(app).continueStrings?.({ signal:controller.signal, autoWasm:true });
-        } catch (error) {
-          if (controller.signal.aborted || isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
-          // #9993: retain the existing results and report a failed continuation.
-          toast(pick('文字列の続きの解析に失敗しました。', 'Continuing the string scan failed.'));
-          return;
-        }
-        if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
-        partialReport = null;
-        sheet.destroy();
-        showOverview(app, options, stringCount);
-      },
-    });
+    appendCompleteness(host, result, { app, previousCount, onContinue:actions.resume(result.context?.strings) });
     const report = result.report;
     const summary = list();
     const functionTotal = Number(app?.symbols?.functionCount ?? report?.stats?.functions ?? 0);
@@ -908,13 +942,7 @@ export function showOverview(app, options = {}, previousCount = null) {
     }
   }).catch((error) => {
     progress.done();
-    if (isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
-    const retryBtn = el('button', 'ui-primary-action', pick('再試行', 'Retry'));
-    retryBtn.type = 'button';
-    sheet.setTitle(pick('解析を完了できませんでした', 'Analysis failed'));
-    retryBtn.addEventListener('click', () => { sheet.destroy(); showOverview(app, options); });
-    const rawMsg = String(error?.message || error);
-    host.replaceChildren(reasonText(rawMsg) ? statusNotice(rawMsg) : para(pick('コードと関数は閲覧できます。目的別の候補は取得できませんでした。', 'Code and functions are available. Goal matches could not be loaded.')), retryBtn);
+    actions.failed(error);
   });
   return sheet;
 }
