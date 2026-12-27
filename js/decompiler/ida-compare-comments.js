@@ -54,6 +54,15 @@ function restates(m, cond, adjacent, copies) {
   // Parentheses in a call are significant. In particular, a test of
   // x8() does not test the register x8, even if whitespace is removed.
   if (/\b\w+\s*\(/.test(test) || /\b\w+\s*\(/.test(m[2] ?? m[4]) || /\b\w+\s*\(/.test(m[3] ?? m[5])) return false;
+  // #10216 (ida-call-conservation.test.mjs): after x10 = x8, a CBZ
+  // on (int32)x10 sees zero for x8 = 0x100000000, but CMP x8, 0 does
+  // not. Check casts before normalization erases the register width.
+  if (m[1] === 'cmp' && /^[wx]\d+$/.test(m[2])) {
+    const width = m[2][0] === 'x' ? '64' : '32';
+    for (const [cast] of test.matchAll(CAST_RE)) {
+      if (/^\((?:u?int|__int)(32|64)(?:_t)?\s*\)$/.exec(cast)?.[1] !== width) return false;
+    }
+  }
   let c = normalized(test);
   if (copies) c = c.replace(/\b[wx]\d+\b/g, reg => copies.get(reg) ?? reg);
   const [a, b] = m[1] ? [normalized(m[2]), normalized(m[3])] : [normalized(m[4]), `~${normalized(m[5])}`];

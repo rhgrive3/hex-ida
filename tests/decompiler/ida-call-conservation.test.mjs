@@ -244,3 +244,18 @@ test('REG-IDA-CMP-CONSUMER preserves lost, clobbered and unrelated comparisons',
     [L(cmp, 0x100n), L('x1 = x2;', 0x104n), L(branch, 0x10cn)],
   ]) assert.deepEqual(hideRepeatedCompareComments(lines), lines);
 });
+
+test('#10216: a W-register zero test cannot replace a full X-register compare', () => {
+  const cmp = L(CMP('cmp x8, 0'), 0x100n);
+  const copy = L('x10 = x8;', 0x104n);
+  for (const condition of ['(int32)x10 == 0', '0 != (uint32_t)(x10)', '!((int32)(uint64)x10 == 0)']) {
+    const lines = [cmp, copy, L(`if (${condition}) goto loc_200;`, 0x108n)];
+    assert.deepEqual(hideRepeatedCompareComments(lines), lines);
+  }
+  const direct = [cmp, L('if ((int32)x8 == 0) goto loc_200;', 0x104n)];
+  assert.deepEqual(hideRepeatedCompareComments(direct), direct);
+  const same = L('if ((uint64_t)x10 == 0) goto loc_200;', 0x108n);
+  const out = hideRepeatedCompareComments([cmp, copy, same]);
+  assert.equal(out.length, 2);
+  assert.deepEqual(out[1].source.addresses, [0x108n, 0x100n]);
+});
