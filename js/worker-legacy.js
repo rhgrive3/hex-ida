@@ -3165,7 +3165,7 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
   // C9-006 (scan-parallel-equivalence.test.mjs): reject negative limits
   // before a native argument error can surface as AUTO_WASM_REQUIRED.
   const requestedLimit = Number(limit);
-  if (requestedLimit < 0) throw new RangeError('Invalid negative field access limit.');
+  if (requestedLimit < 0) throw new RangeError('field-access-limit-negative');
   const cap = autoWasm ? 0 : Math.min(requestedLimit || 2000, 4000);
   const total = Number(region.size);
 

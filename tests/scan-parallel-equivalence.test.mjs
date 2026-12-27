@@ -2207,10 +2207,10 @@ test('REG-AUTO-FIELD native worker selects pair widths, signed offsets and per-s
   await assert.rejects(call(true,10,0), /AUTO_WASM_REQUIRED/);
   // C9-006: rejected input is independent of the worker engine and packet format.
   for (const limit of [-1, -Infinity]) {
-    await assert.rejects(call(false,limit,0), /Invalid negative field access limit/);
-    await assert.rejects(call(true,limit,0), /Invalid negative field access limit/);
+    await assert.rejects(call(false,limit,0), { message: 'field-access-limit-negative' });
+    await assert.rejects(call(true,limit,0), { message: 'field-access-limit-negative' });
     await assert.rejects(worker.call('fieldAccess', {regionId:1, offset:0n, autoWasm:true, fieldPacket:1, limit}),
-      /Invalid negative field access limit/);
+      { message: 'field-access-limit-negative' });
   }
   if (bridge.getEngineMode() === 'js') return;
   const before = bridge.getWasmCallCount('field_access_matches');
