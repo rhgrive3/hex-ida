@@ -84,6 +84,7 @@ class MockElement {
     }
   }
   replaceChildren(...nodes) {
+    for (const child of this.children) child.parentNode = null;
     this.children = [];
     this._textContent = '';
     this.append(...nodes);
@@ -325,7 +326,7 @@ test('REG-CALLS-RETRY: Calls keeps the preview until the retried graph publishes
   const body = base.slice(base.indexOf('let callDepth = 1;'), base.indexOf('const renderEvidence = (res) => {'));
   const dom = setupMockDom();
   try {
-    const { h, card, uiButton, loadingState } = await import('../../js/ui/primitives.js');
+    const { h, card, uiButton, loadingState, listRow } = await import('../../js/ui/primitives.js');
     for (const change of ['none', 'tab', 'route', 'failure', 'late-draw-error', 'draw-error', 'append-error', 'commit-error']) {
       const first = Promise.withResolvers(), retry = Promise.withResolvers();
       const tab = new AbortController(), content = new MockElement(), rendered = [];
@@ -340,7 +341,15 @@ test('REG-CALLS-RETRY: Calls keeps the preview until the retried graph publishes
         };
       }
       let attempts = 0, active = true, strict, refreshedStrict;
+      // #10211 / #10214: the preview has no cross-region authority. A
+      // delayed pointer lookup must not attach to a superseded depth.
+      const pending = Promise.withResolvers();
+      let lookups = 0;
       const app = {
+        analysisQueries:{
+          snapshot:async () => ({}),
+          xrefs:async () => ++lookups === 1 ? pending.promise : { value:[{ kind:'data-pointer', site:0x4000n }] },
+        },
         localCallGraph:async (_addr, options) => { strict = options.autoWasm; return { program:local }; },
         ensureProgram(options) {
           if (this.program) {
@@ -354,7 +363,7 @@ test('REG-CALLS-RETRY: Calls keeps the preview until the retried graph publishes
       };
       const indexing = ensureCurrentProgram(app, { priority:'background', autoWasm:true });
       const render = runInNewContext(body + '\nrenderCalls', {
-        ...priority, app, content, addr:0x1000n, text:(_ja,en) => en, card, uiButton, loadingState,
+        ...priority, app, content, addr:0x1000n, text:(_ja,en) => en, card, uiButton, loadingState, listRow, addressText:String,
         h(tag, cls, ...rest) {
           const node = h(tag, cls, ...rest);
           if (change === 'append-error' && cls === 'ui-graph-shell' && draws === 1) {
@@ -384,6 +393,8 @@ test('REG-CALLS-RETRY: Calls keeps the preview until the retried graph publishes
       });
       await render();
       assert.match(content.textContent, /Indexing is in progress/);
+      assert.equal(lookups, 0);
+      assert.doesNotMatch(content.textContent, /No direct callers confirmed/);
       const [previewWrap] = wrappers;
       assert.ok(content.children[0].children.includes(previewWrap));
       first.reject(Object.assign(new Error('stale shared program symbols'), { stale:true }));
@@ -412,9 +423,17 @@ test('REG-CALLS-RETRY: Calls keeps the preview until the retried graph publishes
         assert.equal(refreshedStrict, undefined, 'publication refresh must not start another request');
         assert.equal(rendered[1], full, 'render the originating strict publication directly');
         assert.doesNotMatch(content.textContent, /Showing local results/);
+        const oldShell = content.children[0];
         content.querySelectorAll('button').find(button => button.dataset.depth === '2').click();
         assert.equal(rendered[2], full, 'depth changes retain the bound publication');
         assert.equal(refreshedStrict, undefined);
+        pending.resolve({ value:[{ kind:'data-pointer', site:0x3000n }] });
+        await tick();
+        assert.equal(lookups, 2);
+        assert.doesNotMatch(oldShell.textContent, /Data pointer/);
+        assert.match(content.textContent, /Data pointer/);
+        assert.match(content.textContent, /16384/);
+        assert.doesNotMatch(content.textContent, /12288/);
         await render();
         assert.equal(refreshedStrict, true);
         assert.doesNotMatch(content.textContent, /Showing local results/);
