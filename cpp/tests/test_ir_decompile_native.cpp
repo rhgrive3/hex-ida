@@ -2712,6 +2712,8 @@ static void test_selector_dispatch_does_not_share_return_bank() {
       {"_objc_msgSendSuper2", Til, true},
       {"_objc_msgSendSuper", Context, true},
       {"imp___stubs___objc_msgSend$foo", Callback, true},
+      {"imp___stubs___objc_msgSend$foo", Context, true},
+      {"imp___stubs___objc_msgSend$foo", Til, true},
       {"_imp___stubs___objc_msgSendSuper2", Til, true},
       {"imp___stubs___objc_msgSend", Context, true},
       {"imp___stubs___objc_msgSend_wrapper", Callback, false},
@@ -2758,6 +2760,11 @@ static void test_selector_dispatch_does_not_share_return_bank() {
       }
       if (!strict && c.ambiguous) {
         CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+        if (c.name && std::strcmp(c.name, "imp___stubs___objc_msgSend$foo") == 0) {
+          CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+          CHECK(str_contains(res.text, res.text_len, "[a1 foo]"));
+          CHECK(!str_contains(res.text, res.text_len, " = ?;"));
+        }
         CHECK(str_contains(res.text, res.text_len, "/* unresolved GP/FP return */"));
         bool first = false, second = false;
         for (uint32_t i = 0u; i < res.linemap_count; ++i) {

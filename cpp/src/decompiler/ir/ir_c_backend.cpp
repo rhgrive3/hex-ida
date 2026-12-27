@@ -2850,9 +2850,15 @@ struct LoweringCtx {
                                       site->abi.fp_arg_mask != 0u)))) {
         return unknown_objc_call();
       }
+      // #10201, test_selector_dispatch_does_not_share_return_bank:
+      // D0 can be live across the setup of objc_msgSend$foo. A selector
+      // without a colon has no explicit arguments. Display the validated
+      // receiver and retain the guessed-call diagnostic below.
+      const bool display_nullary_stub = display_abi_gaps &&
+          lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB && lc->expected_arg_count == 0u;
       if (!has_objc_args &&
           ((ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u ||
-           ins.call_arg_cnt > 2u + lc->expected_arg_count)) {
+           (!display_nullary_stub && ins.call_arg_cnt > 2u + lc->expected_arg_count))) {
         // Extra or wide speculative register pieces are not a proven
         // non-variadic Objective-C signature.
         return unknown_objc_call();
