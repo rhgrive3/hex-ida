@@ -244,6 +244,17 @@ try {
   check('swift tuple limit', () => assert.equal(sym('$s' + 'yt'.repeat(65)).status, LIMIT));
   check('swift terminal length', () => assert.equal(sym('$s130' + 'Sg'.repeat(65)).status, LIMIT));
   check('swift identifier contents', () => assert.equal(sym('$s4Demo130' + 'Sg'.repeat(65) + 'V').status, OK));
+  // #10201: a terminal identifier is data, even when its letters look like operators.
+  check('swift terminal identifier', () => {
+    const id = 'y'.repeat(65);
+    for (const prefix of ['$s', '_$s', '$S', '_$S']) {
+      assert.equal(sym(prefix + '65' + id).text, id);
+      assert.equal(sym(prefix + '4Demo65' + id).text, 'Demo' + id);
+    }
+    assert.equal(sym('$s66' + id).status, LIMIT);
+    assert.equal(sym('$s4Demo1f' + id + 'F').status, LIMIT);
+    assert.equal(sym('$sS65' + id).status, LIMIT);
+  });
   check('swift after limit', () => assert.equal(sym(SW).text, 'Demo.f() -> ()'));
 
   // C3-C02: the freestanding %a shim must match the LLVM native spelling.
