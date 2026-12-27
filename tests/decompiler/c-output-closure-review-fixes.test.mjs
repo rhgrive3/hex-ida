@@ -108,6 +108,20 @@ test('deeply nested parenthesized bitwise and ternary expressions complete in O(
   assert.ok(performance.now() - t1 < 50);
 });
 
+test('#10216 spaced wrappers preserve casts, whitespace and sibling expressions', () => {
+  const wrap = (expr) => '(  '.repeat(128) + expr + '\t)'.repeat(128);
+  const result = makeResult([
+    { kind: 'sig', indent: 0, text: 'uint64 spaced(double d, int c, const char *p)' },
+    { kind: 'ctrl', indent: 0, text: '{' },
+    { kind: 'stmt', indent: 1, text: `uint64 a = ${wrap('(d & 1) | (c ^ 3)')};` },
+    { kind: 'ctrl', indent: 1, text: `return a + ${wrap("c ? p : ')' /* ( */")};` },
+    { kind: 'ctrl', indent: 0, text: '}' },
+  ]);
+  closeFunctionOutput(result);
+  assert.ok(result.pseudocode.includes(wrap('(__hex_f64_to_u64(d) & 1) | (c ^ 3)')), result.pseudocode);
+  assert.ok(result.pseudocode.includes(wrap("c ? (uintptr_t)(p) : ')' /* ( */")), result.pseudocode);
+});
+
 test('scalar arrow rewrite does not misparse -> as minus and recursively rewrites nested arrows', () => {
   const result = makeResult([
     { kind: 'sig', indent: 0, text: 'uint64 nested_arrows(uint64 a1, uint64 a2)', row: 0, addr: 0x2000n },
