@@ -128,8 +128,14 @@ import '../js/worker-budget.js';
   assert.match(source, /refCount: nRefs/);
   assert.doesNotMatch(source, /callFrom\.slice\(0, nCalls\)/);
   assert.match(source, /importScripts\([^\n]*address-provenance\.js/);
-  assert.ok((source.match(/AddressProvenance\.create\(/g) || []).length >= 2);
-  assert.ok((source.match(/provenance\.enter\(pc\)/g) || []).length >= 2);
+  for (const name of ['scanProgram', 'findXrefs']) {
+    const start = source.indexOf('async function ' + name + '(');
+    assert.notEqual(start, -1, name);
+    const scan = source.slice(start, source.indexOf('\n}', start));
+    assert.match(scan, /AddressProvenance\.create\(/, name);
+    assert.match(scan, /provenance\.enter\(pc,\s*w\)/, name);
+    assert.match(scan, /provenance\.resolvePair\(pair,\s*index\)/, name);
+  }
   assert.doesNotMatch(source, /function makeAddressProvenance\(/);
   assert.doesNotMatch(source, /function addressProvenanceBase\(/);
 }

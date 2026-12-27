@@ -614,7 +614,12 @@ acquire, release,
     if (kind === KIND.LITERAL) return ((w >>> 26) & 1) !== 0;
     if (kind === KIND.MOVIMM) return isFpImm(w);
     if (kind === KIND.CSEL) return isFpCondSelect(w);
-    if (kind !== KIND.FCONV) return kind === KIND.FARITH || kind === KIND.FMUL || kind === KIND.SIMD;
+    // REG-FP-GP (tests/scan-parallel-equivalence.test.mjs): SMOV/UMOV
+    // including MOV X10,V0.D[1] (0x4e183c0a) clobber the GP destination.
+    // Ignore Q, imm5, the signed/unsigned selector and both registers.
+    // A lane move to XZR discards the result and leaves SP untouched.
+    if (kind === KIND.SIMD) return rd(w) === 31 || masked(w, 0xbfe0ec00) !== 0x0e002c00;
+    if (kind !== KIND.FCONV) return kind === KIND.FARITH || kind === KIND.FMUL;
     if (isFpDp1(w) || isSimdScalarIntFloatConvert(w)) return true;
     const op = (w >>> 16) & 7;
     if (isFpFixedConvert(w)) return op === 2 || op === 3;

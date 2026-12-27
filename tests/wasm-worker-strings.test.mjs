@@ -212,3 +212,98 @@ test('REG-AUTO-CONTINUE: a continuation retains its engine and never appends to 
     assert.deepEqual(calls.at(-1),[true,0]);
   }
 });
+
+test('REG-10194-RESUME: shared overview advances the same WASM cursor, even after cancellation', async () => {
+  const { investigationServiceFor } = await import('../js/analysis/investigation-service.js');
+  const regions = [{ id:'r', section:'__cstring', size:8388608n, vmAddr:0x1000n }];
+  const calls = [];
+  const app = {
+    store:{get:key=>key === 'regions' ? regions : null},
+    backend:{gen:1, async strings(opts) {
+      const offset = opts.startOffset || 0;
+      calls.push([!!opts.autoWasm, offset]);
+      if (calls.length === 2) return new Promise(() => {});
+      return {complete:true, scannedBytes:opts.maxBytes, results:[{addr:0x1000n + BigInt(offset), text:offset ? 'second' : 'first'}]};
+    }},
+  };
+  installSharedAppArtifacts(app);
+  const service = investigationServiceFor(app);
+  const first = await service.collectStrings({autoWasm:true});
+  assert.equal(first.complete, false);
+  const abort = new AbortController();
+  const cancelled = service.continueStrings({autoWasm:true, signal:abort.signal});
+  abort.abort();
+  await assert.rejects(cancelled, {name:'AbortError'});
+  const [second, concurrent] = await Promise.all([service.continueStrings({autoWasm:true}), app.continueStrings()]);
+  assert.equal(second, concurrent);
+  assert.deepEqual(calls, [[true,0],[true,4194304],[true,4194304]]);
+  assert.deepEqual(second.map(r=>r.text), ['first','second']);
+  assert.equal(second.scannedBytes, 8388608);
+  assert.equal(second.canContinue, false);
+  assert.equal(second.complete, true);
+  assert.equal(first.length, 1);
+  assert.equal(first.canContinue, true);
+  assert.equal(await service.collectStrings({autoWasm:true}), second);
+  app.backend.gen++;
+  const next = await service.continueStrings({autoWasm:true});
+  assert.deepEqual(calls.at(-1), [true,0]);
+  assert.equal(next.length, 1);
+});
+
+test('REG-10194-PAGES: tiny merged UTF-8/16 pages equal one complete worker scan', async () => {
+  const { createStringCursor, CompactStringTable, scanStringBatch } = await import('../js/string-budget.js');
+  const input = Buffer.concat(Array.from({length:12}, (_, i) => Buffer.concat([
+    Buffer.from('wide' + i + '\0', 'utf16le'), Buffer.from('ascii_' + i + '\0'),
+  ])));
+  const ctx = worker(engine);
+  const expected = (await classic(ctx, input, {autoWasm:true, min:4})).results;
+  assert.ok(expected.some(r=>r.encoding) && expected.some(r=>!r.encoding));
+  const region = {id:'r', vmAddr:0xffff000000000000n, size:BigInt(input.length)};
+  const backend = {strings:opts=>classic(ctx, input, opts)};
+  const cursor = createStringCursor(), table = new CompactStringTable();
+  let bytes = 0, done = false;
+  for (let page=0; page<=expected.length && !done; page++) {
+    const result = await scanStringBatch({backend, cursor, targets:[region], table, autoWasm:true,
+      batchConfig:{inputBytes:4096, resultLimit:3, estimatedHeapBytes:65536}});
+    assert.ok(result.addedCount <= 3);
+    bytes += result.scannedBytes;
+    done = result.complete;
+  }
+  const fields = ({addr,text,byteLength})=>[addr,text,byteLength];
+  assert.ok(done);
+  assert.deepEqual(table.toArray().map(fields), expected.map(fields));
+  assert.equal(bytes, input.length);
+});
+
+test('REG-10194-PAGES: a stalled capped worker cannot certify the remainder', async () => {
+  const { createStringCursor, CompactStringTable, scanStringBatch } = await import('../js/string-budget.js');
+  const cursor = createStringCursor({acceptedInRegion:1,byteOffset:8});
+  const result = await scanStringBatch({cursor, targets:[{id:'r',size:1024n}],table:new CompactStringTable(),
+    backend:{strings:async()=>({scannedBytes:1024,capped:true,results:[{offset:0,text:'old',addr:1n}]})}});
+  assert.equal(result.complete,false);
+  assert.equal(cursor.regionIndex,0);
+  assert.equal(result.scannedBytes,0);
+});
+
+test('REG-10194-PAGES: platform pages keep the merged order across a split UTF-8 sequence', async t => {
+  const client = await workerClient(new URL('../js/platform/worker.js?pages',import.meta.url));
+  t.after(()=>client.close());
+  const data = new Uint8Array(262144+mixed.length-2);
+  data.set(encode('prefix\0'),0);
+  data.set(mixed,262144-2);
+  await client.open(machoBytes(data));
+  const msg = {t:'strings',regionId:'raw',min:4,autoWasm:true};
+  const expected = await client.request(msg);
+  const first = await client.request({...msg,pageStart:0,pageSize:20,maxBytes:262144});
+  assert.equal(first.complete,false);
+  assert.equal(first.results.length,1);
+  const rows = first.results.slice();
+  for (let n=0; n<expected.results.length; n++) {
+    const next = await client.request({...msg,pageStart:rows.length,pageSize:2,limit:2});
+    assert.equal(next.pageStart,rows.length);
+    assert.ok(next.results.length<=2);
+    rows.push(...next.results);
+    if (next.complete) break;
+  }
+  assert.deepEqual(rows,expected.results);
+});

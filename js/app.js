@@ -1263,7 +1263,9 @@ export class App {
     this.store.set({ selectedRow: row });
     clearTimeout(this._detailTimer);
     this._detailTimer = 0;
-    if (row != null && row >= 0) this._maybeShowRowDetailHint();
+    // Switching to hex also selects a row. Save the one-time instruction
+    // hint for an actual instruction, leaving the final hex rows visible.
+    if (row != null && row >= 0 && this.viewer?.mode !== 'hex') this._maybeShowRowDetailHint();
   }
 
   openRowDetail(row) {
@@ -1282,9 +1284,10 @@ export class App {
     if (this._rowDetailHintShown || this.prefs?.rowDetailHintSeen) return;
     this._rowDetailHintShown = true;
     if (this.prefs) { this.prefs.rowDetailHintSeen = true; this.saveSettings?.(); }
-    const touch = this.viewer?.lastPointerType && this.viewer.lastPointerType !== 'mouse';
+    const pointer = this.viewer?.lastPointerType;
+    const touch = pointer ? pointer !== 'mouse' : globalThis.matchMedia?.('(pointer: coarse)')?.matches;
     toast(touch
-      ? pick('もう一度タップすると命令の詳細を表示します。', 'Tap the line again to see what it does')
+      ? pick('再タップで命令の詳細を表示', 'Tap the line again to see what it does')
       : pick('もう一度クリックすると命令の詳細を表示します。', 'Click the line again (or press Enter) to see what it does'));
   }
 
@@ -3069,13 +3072,16 @@ export class App {
         let program = this.program?.__hexAutoWasm === false || noProgramRegionsRead(this.program) ? null : this.program || null;
         if (!program && (regions.length > 0 || hasCustomProgram) && typeof this.ensureProgram === 'function') {
           try {
-            program = await this.ensureProgram({
+            // REG-10194-GRAPH (ux-review-51): names may arrive mid-scan.
+            // Retry stale symbols only while the same file and slice are open.
+            const { ensureCurrentProgram } = await import('./analysis/shared-app-artifacts.js');
+            program = await ensureCurrentProgram(this, {
               autoWasm:true, signal,
               onProgress: (p) => {
                 if (signal?.aborted || !isCurrent()) return;
                 onProgress?.({ completed: p?.done ?? 0, total: p?.all ?? 0 });
               },
-            });
+            }, isCurrent);
           } catch (error) {
             if (signal?.aborted || !isCurrent()) return null;
             throw error;

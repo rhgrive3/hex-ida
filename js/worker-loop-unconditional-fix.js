@@ -171,7 +171,9 @@ async function __backwardLoopEntryKills(region, requestId, epoch, autoWasm = fal
               if (r >= 0 && r < 32) {
                 const rnVal = values[pair.rn];
                 values[r] = rnVal != null ? rnVal + pair.imm : null;
-                if (r !== pair.rn) lastWrite[r] = byteOff;
+                // ARM64-R2-D6-001: ADD X1,X1,#1 changes X1 across the loop
+                // even without scan-core (tests/scan-parallel-equivalence.test.mjs).
+                if (r !== pair.rn || pair.imm !== 0n) lastWrite[r] = byteOff;
               }
             } else if (pair.load && pair.gpDest !== false) {
               const r = pair.rd;

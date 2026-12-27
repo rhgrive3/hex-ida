@@ -96,6 +96,33 @@ export function isNeonStructLdst(w) {
     ((w & 0xBF800000) >>> 0) === 0x0D800000;
 }
 
+// PR #10197, REG-NEON-USAGE (tests/scan-parallel-equivalence.test.mjs).
+// Match decode_neon_struct before recording any operands. 0x0c001000 has
+// no register list and 0x0d00e000 would be an unallocated replicate store.
+function decodeNeonStructList(w) {
+  const size = (w >>> 10) & 3;
+  if (!(w & 0x01000000)) {
+    const opcode = (w >>> 12) & 15;
+    const interleaved = opcode === 0 || opcode === 4 || opcode === 8;
+    if (interleaved && size === 3 && !(w & 0x40000000)) return null;
+    switch (opcode) {
+      case 0: case 2: return { count:4, lane:false };
+      case 4: case 6: return { count:3, lane:false };
+      case 7: return { count:1, lane:false };
+      case 8: case 10: return { count:2, lane:false };
+      default: return null;
+    }
+  }
+  const opcode = (w >>> 13) & 7;
+  const scale = opcode >>> 1;
+  const s = (w >>> 12) & 1;
+  if (scale === 1 && (size & 1)) return null;
+  if (scale === 2 && (size > 1 || (size === 1 && s))) return null;
+  if (scale === 3 && (!(w & 0x00400000) || s)) return null;
+  const count = 1 + ((opcode & 1) << 1) + ((w >>> 21) & 1);
+  return { count, lane:scale !== 3 };
+}
+
 // REG-EXTR: reserved W shifts (#32..63) and CSEL with S=1 must
 // preserve the base register. See audit-fix-lane04.test.mjs.
 function isExtr(w) {
@@ -422,6 +449,7 @@ export function classifyInsn(w) {
     return (((w >>> 22) & 3) === 0) ? INSN_CLASS.STORE : INSN_CLASS.LOAD;
   }
   if (isNeonStructLdst(w)) {
+    if (!decodeNeonStructList(w)) return INSN_CLASS.OTHER;
     return (((w >>> 22) & 1) !== 0) ? INSN_CLASS.LOAD : INSN_CLASS.STORE;
   }
   if (((w & 0x3A000000) >>> 0) === 0x28000000) {
@@ -628,15 +656,25 @@ export function decodeRegUsage(w) {
     return u;
   }
 
-  const ro = decodeRegOffsetLoad(w);
-  if (ro) {
-    if (ro.rn < 31) {
-      u.gpRead = (u.gpRead | (1 << ro.rn)) >>> 0;
-      u.gpBaseRead = (u.gpBaseRead | (1 << ro.rn)) >>> 0;
+  // PR #10197, REG-OFFSET-USAGE (tests/scan-parallel-equivalence.test.mjs).
+  // STR Q0,[X2,X3,LSL #4] reads V0 and both GPs. Only X2 is the base.
+  // Reuse classification to exclude PRFM and reserved options and scales.
+  if ((w & 0x3b200c00) === 0x38200800) {
+    const kind = classifyInsn(w);
+    if (kind !== INSN_CLASS.LOAD && kind !== INSN_CLASS.STORE) return u;
+    const rt = w & 31;
+    addGpR((w >>> 5) & 31);
+    u.gpBaseRead = u.gpRead;
+    addGpR((w >>> 16) & 31);
+    const vector = (w & 0x04000000) !== 0;
+    if (kind === INSN_CLASS.STORE) {
+      if (vector) addFpR(rt);
+      else addGpR(rt);
+    } else if (vector) {
+      addFpW(rt, (w >>> 30) === 3 || (w & 0x00800000) !== 0);
+    } else {
+      addGpW(rt, (w >>> 30) === 3 || ((w >>> 22) & 3) === 2);
     }
-    addGpR(ro.rm);
-    const isSigned64 = ((w >>> 22) & 3) === 2;
-    addGpW(ro.rt, ro.width >= 8 || isSigned64);
     return u;
   }
 
@@ -680,6 +718,8 @@ export function decodeRegUsage(w) {
   }
 
   if (isNeonStructLdst(w)) {
+    const list = decodeNeonStructList(w);
+    if (!list) return u;
     const rn = (w >>> 5) & 31;
     const rt = w & 31;
     const isLoad = ((w >>> 22) & 1) !== 0;
@@ -690,8 +730,12 @@ export function decodeRegUsage(w) {
       if (isPost) u.gpWrite = (u.gpWrite | (1 << rn)) >>> 0;
     }
     if (isPost) addGpR((w >>> 16) & 31);
-    if (isLoad) addFpW(rt, true);
-    else addFpR(rt);
+    // 0x4cc64bff wraps from V31 to V0,V1. Lane loads preserve other lanes.
+    for (let i = 0; i < list.count; ++i) {
+      const reg = (rt + i) & 31;
+      if (isLoad) addFpW(reg, true);
+      if (!isLoad || list.lane) addFpR(reg);
+    }
     return u;
   }
 
@@ -812,11 +856,18 @@ export function decodeRegUsage(w) {
     return u;
   }
 
-  if (((w & 0xFF200C00) >>> 0) === 0x1E200800) {
+  // PR #10197, REG-FP-USAGE (tests/scan-parallel-equivalence.test.mjs).
+  // FMADD S0,S1,S2,S3 consumes Ra too. FCSEL reads both candidates.
+  // Type 3 is half precision. Type 2 and unallocated opcodes have no effects.
+  const madd = (w & 0xff000000) === 0x1f000000;
+  const fpClass = w & 0xff200c00;
+  if (madd || fpClass === 0x1e200c00 ||
+      (fpClass === 0x1e200800 && ((w >>> 12) & 15) <= 8)) {
     const ftype = (w >>> 22) & 3;
-    if (ftype <= 1) {
+    if (ftype !== 2) {
       addFpR((w >>> 5) & 31);
       addFpR((w >>> 16) & 31);
+      if (madd) addFpR((w >>> 10) & 31);
       addFpW(w & 31, ftype === 1);
       return u;
     }
@@ -832,7 +883,7 @@ export function decodeRegUsage(w) {
         addFpW(w & 31, dstOpc === 1);
         return u;
       }
-    } else if (ftype <= 1) {
+    } else if (ftype !== 2 && opcode !== 13 && (opcode < 16 || (opcode <= 19 && ftype !== 3))) {
       addFpR((w >>> 5) & 31);
       addFpW(w & 31, ftype === 1);
       return u;
@@ -841,7 +892,7 @@ export function decodeRegUsage(w) {
 
   if (((w & 0xFF20FC07) >>> 0) === 0x1E202000) {
     const ftype = (w >>> 22) & 3;
-    if (ftype <= 1) {
+    if (ftype !== 2) {
       addFpR((w >>> 5) & 31);
       if (((w >>> 3) & 1) === 0) addFpR((w >>> 16) & 31);
       return u;
@@ -850,7 +901,7 @@ export function decodeRegUsage(w) {
 
   if (((w & 0xFF201FE0) >>> 0) === 0x1E201000) {
     const ftype = (w >>> 22) & 3;
-    if (ftype <= 1) {
+    if (ftype !== 2) {
       addFpW(w & 31, ftype === 1);
       return u;
     }
