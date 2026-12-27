@@ -8628,7 +8628,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain, autoWasm) 
   }
   const hasAnyOpts = Boolean(
     (autoWasm && userOverlayOpts.functionPrototype?.returnType)
-    || userOverlayOpts.objcObjectResult === true
+    || userOverlayOpts.objcMethod != null
     || userOverlayOpts.objcSyntax === 'c'
     || userOverlayOpts.beginner === true
     || (userOverlayOpts.cxxEvidence && typeof userOverlayOpts.cxxEvidence === 'object')
@@ -8682,6 +8682,11 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain, autoWasm) 
   if (userOverlayOpts.objcSyntax === 'c') flags |= 1;
   if (userOverlayOpts.beginner === true) flags |= 2;
   const arm64 = domain === 'decompile';
+  // #10212: verified explicit GP arguments occupy X2..X7. Do not use
+  // a selector's colon count for this (decompile-engine-field.test.mjs).
+  const method = arm64 && !userOverlayOpts.functionPrototype ? userOverlayOpts.objcMethod : null;
+  if (Number.isInteger(method?.gpArgs) && method.gpArgs > 0 && method.gpArgs <= 6)
+    flags |= method.gpArgs << 16;
   const evidence = userOverlayOpts.cxxEvidence;
   const receiverIndex = arm64 ? scopedArm64ReceiverIndex(evidence, addrBig) : null;
   const cxx = arm64 ? (receiverIndex == null ? null : evidence)
@@ -8722,10 +8727,9 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain, autoWasm) 
 
   const notes = userOverlayOpts.notes && typeof userOverlayOpts.notes === 'object' ? userOverlayOpts.notes : null;
   let funcNameOverride = '';
-  // REG-OBJC-DISPATCH: the query already verified @16@0:8 against this
-  // IMP. Native tail lowering needs id even in manual mode (decompile-engine-field).
+  // #10212: a verified v16@0:8 tail must still evaluate the call (decompile-engine-field).
   let retTypeOverride = (autoWasm && sanitizeType(userOverlayOpts.functionPrototype?.returnType)) ||
-    (arm64 && userOverlayOpts.objcObjectResult === true ? 'id' : '');
+    (method?.returnType === 'id' || method?.returnType === 'void' ? method.returnType : '');
   const typeRows = autoWasm || (!notes && arm64) || supportsTypeBatch(ex) ? [] : null;
   const syncedTypePairs = typeRows ? null : [];
   const explicitlyBoundVars = typeRows ? null : new Set();

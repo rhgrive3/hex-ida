@@ -2767,7 +2767,7 @@ export function createAppAnalysisQueryAdapter(app) {
         result?.value?.model?.startAddress === address && !hasUserFuncNotesOverlay(app?.notes, address)
         ? app?.symbols?.nameAt?.(address) : null;
       const voidTwoRegisterMethod = displayDeclaration?.returnType === 'void' && displayDeclaration.types.length === 2;
-      const methodDisplay = !voidTwoRegisterMethod && /^[-+]\[.+ .+\]$/.test(methodName ?? '');
+      const methodDisplay = /^[-+]\[.+ .+\]$/.test(methodName ?? '');
       if (
         cachedDecompiler
         && !methodDisplay
@@ -2855,13 +2855,15 @@ export function createAppAnalysisQueryAdapter(app) {
       const objcDisplaySlots = globalDisplay && !startPatchSize && !options.fileBytes && !options.ir &&
           !voidTwoRegisterMethod && requestedObjcSyntax !== 'c' && formatOf(app) === 'macho'
         ? await objcSlotsForDisplay(app, result.value.model, options.signal) : null;
-      // REG-OBJC-DISPATCH (decompile-engine-field): pass verified IMP
-      // evidence before IR lowers the tail. A manual user prototype normally
-      // waits for the JS overlay, which is too late for -[Bag last].
-      const objcObjectResult = methodDisplay && displayDeclaration?.returnType === 'id' &&
-        displayDeclaration.name === methodName && !result.value.model.functionPrototype;
-      const displayModel = objcDisplaySlots?.length || objcObjectResult
-        ? {...result.value.model, objcDisplaySlots, objcObjectResult} : result.value.model;
+      // #10212 (decompile-engine-field): objcDeclaration accepts only a
+      // verified all-GP IMP. An untouched D0 in update: is not evidence for X2.
+      // Propagate void before the backend infers a forwarded result from X0.
+      const objcMethod = methodDisplay && displayDeclaration?.name === methodName &&
+          !result.value.model.functionPrototype && !options.ir && !options.fileBytes
+        ? {returnType:displayDeclaration.returnType, gpArgs:displayDeclaration.types.length - 2}
+        : null;
+      const displayModel = objcDisplaySlots?.length || objcMethod
+        ? {...result.value.model, objcDisplaySlots, objcMethod} : result.value.model;
       const projection = await decompileOffThread(displayModel, {
         ...(callInputs ? { linkedCallInputs:callInputs } : {}),
         ...imageOptions,

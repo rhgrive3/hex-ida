@@ -1554,6 +1554,8 @@ static bool every_ret_forwards_void_call(const SsaFunction& fn, const SsaCallAbi
 
 struct CallArgRootCtx {
   const IrV2Inputs* display = nullptr;
+  const SsaFunction* fn = nullptr;
+  const ObjcSelectorTable* slots = nullptr;
   hex::abi::Arm64AbiVariant abi_variant;
   const SsaCallProtoLookup* protos;
 };
@@ -1592,8 +1594,6 @@ static bool resolve_call_arg_roots_v2(void* user,
   hex::abi::CallPrototype proto{};
   if (!ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto)) {
     // #10201, test_objc_dispatch_display_native: the stub supplies X1.
-    // An untyped one-argument IMP may forward incoming X2 to another
-    // one-argument selector. Keep that candidate, never claim a prototype.
     const auto* in = ctx->display;
     if (in && in->user_ctx && target && target != in->base_addr) {
       const char* name = in->user_ctx->lookup_name(target);
@@ -1601,11 +1601,27 @@ static bool resolve_call_arg_roots_v2(void* user,
       if (!sel.empty()) {
         out->selector_stub = true;
         out->nullary_stub = sel.find(':') == hex::StringView::npos;
-        const auto unary = [](hex::StringView s) {
-          return !s.empty() && s.find(':') == s.size() - 1u;
+      }
+      // #10212 (test_objc_dispatch_display_native): a double in D0
+      // can pass through unchanged. Extend only a verified all-GP IMP
+      // with one dispatch and matching selector arity. Never bind a
+      // callee prototype from this caller-side evidence.
+      out->msgsend_slots = ctx->slots && name &&
+          (hex::StringView(name) == "_objc_msgSend" || hex::StringView(name) == "objc_msgSend");
+      const auto* fn = ctx->fn;
+      const unsigned gp = (in->user_ctx->flags >> 16u) & 7u;
+      if (gp && gp <= 6u && in->fold_global_addresses && !in->swift_abi &&
+          fn && fn->num_call_snaps == 1u && fn->call_snaps && fn->call_snaps[0].call_inst == call_inst_id) {
+        auto arity = [](hex::StringView s) {
+          unsigned n = 0;
+          for (size_t i = 0; i < s.size(); ++i) n += s[i] == ':';
+          return n;
         };
-        out->forwarded_x2 = in->fold_global_addresses && unary(sel) &&
-            unary(objc_method_selector({in->raw_name, in->raw_name_len}));
+        const auto method = objc_method_selector({in->raw_name, in->raw_name_len});
+        if (arity(method) == gp && (arity(sel) == gp ||
+            (out->msgsend_slots &&
+             objc_slot_arity(fn->insts, fn->num_insts, fn->call_snaps[0].gp[1], ctx->slots) == gp)))
+          out->forwarded_gp_end = static_cast<uint8_t>(gp + 2u);
       }
     }
     return true;
@@ -2204,7 +2220,19 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     ssa_opts.direct_return_bank_user = const_cast<IrV2Inputs*>(&in);
   }
 
+  ObjcSelectorEntry selectors[HEX_MAX_OBJC_SLOTS];
+  ObjcSelectorTable slots{};
+  if (in.output_intent == IrV2OutputIntent::Display && in.fold_global_addresses &&
+      in.user_ctx && in.user_ctx->selref_count && in.user_ctx->selref_count <= HEX_MAX_OBJC_SLOTS) {
+    for (uint32_t i = 0; i < in.user_ctx->selref_count; ++i) {
+      const auto& ref = in.user_ctx->objc_slots[i];
+      selectors[i] = {ref.address, ref.name, ref.len};
+    }
+    slots = {selectors, in.user_ctx->selref_count, true};
+    root_ctx.slots = &slots;
+  }
   SsaFunction fn{};
+  root_ctx.fn = &fn;
   const HexStatus ssa_st = build_and_optimize_arm64_ssa(
       scratch_arena, in.words, in.word_count, in.base_addr, &ssa_opts, &fn);
   if (ssa_st != HEX_OK) {
@@ -3199,17 +3227,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_in.code_begin = fn.base_addr;
   const uint64_t code_bytes = static_cast<uint64_t>(fn.word_count) * 4ULL;
   backend_in.code_end = fn.base_addr <= UINT64_MAX - code_bytes ? fn.base_addr + code_bytes : 0ULL;
-  ObjcSelectorEntry selectors[HEX_MAX_OBJC_SLOTS];
-  ObjcSelectorTable slots{};
-  if (in.output_intent == IrV2OutputIntent::Display && in.fold_global_addresses &&
-      in.user_ctx && in.user_ctx->selref_count && in.user_ctx->selref_count <= HEX_MAX_OBJC_SLOTS) {
-    for (uint32_t i = 0; i < in.user_ctx->selref_count; ++i) {
-      const auto& ref = in.user_ctx->objc_slots[i];
-      selectors[i] = {ref.address, ref.name, ref.len};
-    }
-    slots = {selectors, in.user_ctx->selref_count, true};
-    backend_in.sel_table = &slots;
-  }
+  backend_in.sel_table = root_ctx.slots;
   backend_in.user_ctx = in.user_ctx;
   backend_in.til_view = env->til_view;
   backend_in.til_syms = effective_til;
@@ -3422,7 +3440,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   // without claiming to know the return bank. Never override a declaration
   // or turn an untyped tail into a proven return for recompilation.
   const bool display_tail = in.output_intent == IrV2OutputIntent::Display &&
-      !explicit_return && !has_local_return && unproven_tail_return &&
+      !projects_void_imp(in) && !explicit_return && !has_local_return && unproven_tail_return &&
       table.count == 1u && !table.sites[0].has_proto && !table.sites[0].ret_only_bound &&
       !table.sites[0].ret_declared && callee_names[0] &&
       !objc_msgsend_stub_selector({callee_names[0], callee_name_lens[0]}).empty();

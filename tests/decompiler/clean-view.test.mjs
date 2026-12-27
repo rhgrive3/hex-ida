@@ -973,3 +973,18 @@ test('REG-ARC-EXTERN folding a release prunes only the unused preamble declarati
     assert.ok(run(body).lines.some(line => line.text === decl));
   }
 });
+
+test('#10212 ARC declarations require a complete, unambiguous preamble and body', () => {
+  const decl = 'extern void _objc_release();';
+  const start = 'void f(void) {\n    _objc_release(v1);\n';
+  for (const text of [
+    decl + '\n' + start + '    if (x) {\n    }',
+    '#define CAT(x,y) x##y\n' + decl + '\n' + start + '    use(CAT(_objc_,release));\n}',
+    decl + '\n' + start + '    use(&_objc_\\\nrelease);\n}',
+    '/*\n' + decl + '\n*/\n' + start + '}',
+    start + decl + '\n}',
+  ]) {
+    const result = formatCleanViewText(text, {autoWasm:true});
+    assert.ok(result.code.includes(decl), result.code);
+  }
+});

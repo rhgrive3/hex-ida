@@ -2823,6 +2823,13 @@ struct LoweringCtx {
          lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB) &&
         !objc_args_unknown) {
       auto unknown_objc_call = [&]() {
+        // #10212 (test_objc_dispatch_display_native): optional slot
+        // metadata must not reject a usable native call. Retry once with
+        // ordinary lowering, keeping the original ABI diagnostics.
+        if (lc->initial_selector || (display_abi_gaps && lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB &&
+            (!site || !site->has_arg_proto()) && lc->expected_arg_count == 1u &&
+            lc->msg_args[0] == kNoVal && ins.call_arg_cnt <= 1u))
+          return lower_call(idx, depth, site, true, out_narrowed_wide_simd);
         if (unknown_arg_count) ++*unknown_arg_count;
         return builder->make_var(hex::StringView("?", 1u), ret_ty, ins.pc, ins.block);
       };
@@ -6416,7 +6423,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   // See test_objc_dispatch_display_native.cpp.
   const hex::StringView method(objc_cfg.func_name, objc_cfg.func_name_len);
   naming_cfg.objc_method = config.display_abi_gaps && config.fold_global_addresses &&
-      !function_returns_void(input, config) && !naming_cfg.is_swift_abi && !config.objc_c_syntax &&
+      !projects_void_imp(config) && !function_returns_void(input, config) && !naming_cfg.is_swift_abi && !config.objc_c_syntax &&
       // An anonymous BL can leave an incidental X0 in a void IMP.
       // Require a declaration or a named call before changing that signature.
       (!input.call_abi || !input.call_abi->count ||

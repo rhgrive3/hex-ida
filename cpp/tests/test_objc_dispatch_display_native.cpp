@@ -47,10 +47,62 @@ void tail() {
 void forwarded() {
   hex_engine_user_ctx_reset();
   bind(0x4100, "_objc_msgSend$objectAtIndex:", 1);
+  assert(hex_engine_user_ctx_set_flags(1u << 16, nullptr, 0) == HEX_OK); // verified integer argument
   const auto c = emit("-[Bag at:]", {0xf9400400, 0x1400003f});
   assert(c.find("objectAtIndex:a3]") != std::string::npos);
   assert(c.find(" a3)") != std::string::npos);
   assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+}
+
+// #10212 review: selector spelling alone cannot distinguish D0 from X2.
+void unclassified_forwarding() {
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend$update:", 1);
+  const auto c = emit("-[Bag update:]", {0xf9400400, 0x1400003f});
+  assert(c.find("a3") == std::string::npos);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+}
+
+void slot_forwarding() {
+  for (unsigned gp : {0u, 2u}) {
+    hex_engine_user_ctx_reset();
+    bind(0x4100, "_objc_msgSend", 0);
+    assert(hex_engine_user_ctx_set_func(nullptr, 0, "id", 2) == HEX_OK);
+    assert(hex_engine_user_ctx_set_flags(gp << 16, nullptr, 0) == HEX_OK);
+    uint8_t slot[136] = {0x20, 0x40};
+    std::memcpy(slot + 8, "openURL:options:", 16);
+    assert(hex_engine_user_ctx_set_objc_slots(slot, sizeof(slot), 1) == HEX_OK);
+    const auto c = emit("-[Bag openURL:options:]", {0xa9bf7bfd, 0x90000008, 0xf9401101,
+                                                   0x9400003d, 0xa8c17bfd, 0xd65f03c0});
+    assert(c.find("id -[Bag openURL:options:]") != std::string::npos);
+    assert(c.find("return ") != std::string::npos);
+    assert(c.find(gp ? "[self openURL:a3 options:a4]" : "_objc_msgSend(") != std::string::npos);
+    if (!gp) assert(c.find("a3") == std::string::npos);
+    assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  }
+}
+
+void renames() {
+  hex_engine_user_ctx_reset();
+  assert(hex_engine_user_ctx_add_var_rename("a3", 2, "self", 4) == HEX_OK);
+  const auto c = emit("-[Bag update:]", {0x8b020000, 0xd65f03c0});
+  assert(c.find("return a1 + self;") != std::string::npos);
+}
+
+void verified_void() {
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend$removeAllObjects", 1);
+  assert(hex_engine_user_ctx_set_func(nullptr, 0, "void", 4) == HEX_OK);
+  const auto c = emit("-[Bag clear]", {0xf9400400, 0x1400003f});
+  assert(c.find("void __Bag_clear_(") != std::string::npos);
+  assert(c.find(" removeAllObjects];") != std::string::npos && c.find("return [") == std::string::npos);
+#if __has_include("decompiler/ir/ir_objc_display.hpp")
+  // #10208 has its own AST projection. It needs unsynthesized parameter names.
+  hex_engine_user_ctx_reset();
+  const auto projected = emit("-[Bag clear]", {0xf9400400, 0xd65f03c0}, display | HEX_EMIT_FLAG_OBJC_VOID_METHOD);
+  assert(projected.find("void __Bag_clear_(id self, SEL _cmd)") != std::string::npos);
+  assert(projected.find("return ") == std::string::npos);
+#endif
 }
 
 void anonymous_call() {
@@ -129,6 +181,10 @@ int main() {
   assert(hex_engine_init() == HEX_OK);
   tail();
   forwarded();
+  verified_void();
+  unclassified_forwarding();
+  slot_forwarding();
+  renames();
   anonymous_call();
   clobber();
   foundation();

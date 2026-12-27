@@ -498,6 +498,33 @@ void assign_ir_names(
     param_insts[j] = cur;
   }
 
+  // #10212 (test_objc_alias_priority): a later explicit a3 -> self
+  // or a local -> _cmd wins over synthesis. Compare sanitized spellings
+  // before assigning the first parameter, independent of definition order.
+  auto reserved_alias = [&](const char* alias) {
+    auto matches = [&](const char* name, uint32_t len) {
+      char clean[kIrNameCap];
+      return len == 4u && sanitize_identifier(name, len, clean, kIrNameCap) == 4u &&
+          str_eq(clean, 4u, alias, 4u);
+    };
+    if (user_ctx && user_ctx->var_renames)
+      for (uint32_t i = 0; i < user_ctx->var_rename_count; ++i) {
+        const auto& v = user_ctx->var_renames[i];
+        if (matches(v.new_name, v.new_len)) return true;
+      }
+    if (til_syms && til_syms->param_names)
+      for (uint32_t i = 0; i < til_syms->param_name_count; ++i) {
+        const auto& v = til_syms->param_names[i];
+        if (matches(v.name, v.name_len)) return true;
+      }
+    if (til_syms && til_syms->local_names)
+      for (uint32_t i = 0; i < til_syms->local_name_count; ++i) {
+        const auto& v = til_syms->local_names[i];
+        if (matches(v.name, v.name_len)) return true;
+      }
+    return false;
+  };
+
   // 3. Name parameters (a1..aN or swift_self/swift_error/swift_async).
   // HEX-AUD-025: Track whether any non-default name starts with "v<digit>".
   // When false, monotonically increasing default local names v1..vN cannot
@@ -580,8 +607,11 @@ void assign_ir_names(
     // REG-OBJC-DISPATCH: use the ABI slot before bracket expressions are
     // rendered. Explicit names still win (test_objc_dispatch_display_native).
     if (cfg.objc_method && !user_ren && !entry.named_by_til && ins.slot <= kSlotX0 + 1u) {
-      cand = ins.slot == kSlotX0 ? "self" : "_cmd";
-      cand_len = 4u;
+      const char* alias = ins.slot == kSlotX0 ? "self" : "_cmd";
+      if (!reserved_alias(alias)) {
+        cand = alias;
+        cand_len = 4u;
+      }
     }
     // #10090: only a proven receiver may be spelled 'this' in the
     // display. A user rename takes precedence and ordinary C++ keywords

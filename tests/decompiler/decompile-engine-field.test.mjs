@@ -743,11 +743,11 @@ test('#10201 manual selector tail reuses the receiver when a2 is forwarded', () 
 });
 
 test('#10201 interactive ARM64 method dispatch keeps results, self and forwarded X2', () => {
-  function emit(funcName, words, selectors, returnType) {
+  function emit(funcName, words, selectors, returnType, gpArgs = 0) {
     const result = wasmDecompileArm64Function({
       words: Uint32Array.from(words), baseAddr: 0x10000n, funcName,
       autoWasm: true, allowGeneralObjcWasm: true, globalDataDisplay: true,
-      userOverlayOpts: returnType ? { functionPrototype: { returnType } } : null,
+      userOverlayOpts: returnType ? { functionPrototype: { returnType } } : {objcMethod:{gpArgs}},
       symbolFor: address => {
         const sel = selectors[Number(address - 0x10100n) / 16];
         return sel ? '_objc_msgSend$' + sel : null;
@@ -761,7 +761,7 @@ test('#10201 interactive ARM64 method dispatch keeps results, self and forwarded
   const count = emit('-[Bag count]', tail, ['count']);
   assert.match(count, /-\[Bag count\]\(.*self\)/);
   assert.match(count, /return \[\w+ count\];/);
-  assert.match(emit('-[Bag at:]', tail, ['objectAtIndex:']), /return \[\w+ objectAtIndex:a3\];/);
+  assert.match(emit('-[Bag at:]', tail, ['objectAtIndex:'], null, 1), /return \[\w+ objectAtIndex:a3\];/);
   const last = emit('-[Bag last]', [0xa9bf7bfd, 0xf9400400, 0x9400003e, 0xaa0003e2, 0xa8c17bfd, 0x1400003f],
     ['lastObject', 'foo:'], 'id');
   assert.match(last, /id -\[Bag last\]\(/);
@@ -849,4 +849,76 @@ test('REG-CFSTRING-OPERAND only annotates the matched unshadowed object address'
   assert.match(emit('AppController'), /unk_10020 \/\* @"AppController" \*\//);
   assert.doesNotMatch(emit('AppController', 0x10028n), /AppController/);
   assert.doesNotMatch(emit('end*/bad'), /bad/);
+});
+
+// #10212 review. These use physical forwarding, without MOV X2 or MOV X3.
+async function verifiedDispatch(selector, types, target, legacy = false) {
+  const { BASE, buildObjcImage } = await import('../helpers/objc-macho-image.mjs');
+  const {bytes, address} = buildObjcImage({chained:false});
+  const name = '-[Bag ' + selector + ']';
+  const symbolFor = a => a === BASE ? name : a === BASE + 0x100n ? target : null;
+  const {model} = makeArm64Fixture(legacy ? [
+    {mn:'stp',ops:'x29, x30, [sp, #-16]!',word:0xa9bf7bfd},
+    {mn:'adrp',ops:'x8, #0x100004000',word:0x90000028},
+    {mn:'ldr',ops:'x1, [x8, #0x130]',word:0xf9409901},
+    {mn:'bl',ops:'#0x100000100',word:0x9400003d},
+    {mn:'ldp',ops:'x29, x30, [sp], #16',word:0xa8c17bfd},
+    {mn:'ret',word:0xd65f03c0},
+  ] : [
+    {mn:'ldr',ops:'x0, [x0, #8]',word:0xf9400400},
+    {mn:'b',ops:'#0x100000100',word:0x1400003f},
+  ], {baseAddr:BASE, name, symbolFor});
+  if (legacy) model.addressRefs = [{addr:address.sel, load:true, row:2}];
+  const app = {
+    store:{get:k => k === 'architecture' ? 'arm64' : null},
+    symbols:{nameAt:symbolFor, gen:1}, readBytes:()=>null,
+    objcRuntime:{methodsByIMP:new Map([[String(BASE), [{imp:BASE, selector, types,
+      raw:{name, implementationProven:true}}]]])},
+    backend:{gen:1, binaryId:'bin_sha256_' + 'b'.repeat(64), formatId:'macho', file:new Blob([bytes]),
+      platformInfo:{capability:{architecture:'arm64'}}},
+    async analyzeFunction() {
+      return {model, startAddress:BASE, completeness:{complete:true},
+        decompiler:{engine:'wasm', pseudocode:'int64_t stale(void) {}'}};
+    },
+  };
+  const result = await createAppAnalysisQueryAdapter(app).decompile(null, BASE, {globalDataDisplay:true});
+  return result.value;
+}
+
+test('#10212 a verified void IMP evaluates tail calls without returning X0', async () => {
+  for (const [name, types, target] of [['clear','v16@0:8','removeAllObjects'], ['setValue:','v24@0:8@16','setValue:']]) {
+    const result = await verifiedDispatch(name, types, '_objc_msgSend$' + target);
+    assert.match(result.pseudocode, /void __Bag_/);
+    assert.match(result.pseudocode, / (?:removeAllObjects|setValue:a3)\];/);
+    assert.doesNotMatch(result.pseudocode, /return [^;]|unresolved GP/);
+  }
+});
+
+test('#10212 verified GP forwarding and FP, HFA and unclassified controls', async () => {
+  const gp = await verifiedDispatch('at:', '@24@0:8Q16', '_objc_msgSend$objectAtIndex:');
+  assert.match(gp.pseudocode, /return \[\w+ objectAtIndex:a3\]/);
+  for (const types of ['@24@0:8d16', '@24@0:8{Pair=ff}16', '@24@0:8{Pair=ii}16', '']) {
+    const value = await verifiedDispatch('update:', types, '_objc_msgSend$update:');
+    assert.doesNotMatch(value.pseudocode, /\ba3\b/);
+    assert.ok(value.lossReasons.includes('unknown-call-arguments'));
+  }
+});
+
+test('#10212 selref forwarding preserves id and unresolved native call diagnostics', async () => {
+  const resolved = await verifiedDispatch('openURL:options:', '@32@0:8@16@24', '_objc_msgSend', true);
+  assert.match(resolved.pseudocode, /id -\[Bag openURL:options:\]/);
+  assert.match(resolved.pseudocode, /return .*\[self openURL:a3 options:a4\]/);
+  const unknown = await verifiedDispatch('last', '@16@0:8', '_objc_msgSend', true);
+  assert.match(unknown.pseudocode, /id -\[Bag last\]/);
+  assert.match(unknown.pseudocode, /return .*_objc_msgSend\(/);
+  for (const result of [resolved, unknown]) assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+});
+
+test('#10212 explicit a3 rename wins over the synthesized receiver', () => {
+  const result = wasmDecompileArm64Function({
+    words:Uint32Array.of(0x8b020000, 0xd65f03c0), baseAddr:0x10000n, funcName:'-[Bag update:]',
+    autoWasm:true, globalDataDisplay:true, allowGeneralObjcWasm:true,
+    userOverlayOpts:{notes:{vars:new Map([['0x10000:a3','self']])}},
+  });
+  assert.match(result.pseudocode, /return a1 \+ self;/);
 });

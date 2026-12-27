@@ -281,6 +281,14 @@ static void append_val_name(
 
 }  // namespace
 
+uint8_t objc_slot_arity(const IrInst* insts, uint32_t count, uint32_t x1, const ObjcSelectorTable* slots) {
+  char selector[kObjcSelectorCap];
+  uint16_t len = 0;
+  if (!slots || !slots->slots_only ||
+      !resolve_selector_from_val(insts, count, x1, slots, selector, sizeof(selector), &len)) return 0;
+  return count_selector_colons(selector, len);
+}
+
 // =============================================================================
 // Public API Implementations
 // =============================================================================

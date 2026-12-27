@@ -10322,6 +10322,20 @@ static bool unproto_arg_source_fails(const SsaFunction& fn, uint32_t root, bool 
   return false;
 }
 
+// #10212 (test_objc_dispatch_display_native): keep the same input
+// positions before DCE and in the final argument list. A clobber, mixed
+// bank, or missing register cannot establish a forwarded GP prefix.
+static uint32_t forwarded_gp_end(const SsaFunction& fn, const SsaCallRegSnapshot& sn,
+                                 uint32_t end, uint32_t fp_count) {
+  if (fp_count || end > 8u || end > kCallSnapGpRegs) return 0;
+  for (uint32_t r = 2; r < end; ++r) {
+    const uint32_t v = sn.gp[r];
+    if (v >= fn.num_insts || fn.insts[v].dead || fn.insts[v].op != OP_PARAM ||
+        fn.insts[v].slot != kSlotX0 + r) return 0;
+  }
+  return end;
+}
+
 HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
   const uint32_t ni = fn.num_insts;
   const uint32_t nb = fn.num_blocks;
@@ -10894,10 +10908,15 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           if (info.selector_stub) {
             ci.src1 = kNoVal;
             if (info.nullary_stub) ci.src2 = kNoVal;
-            if (info.forwarded_x2 && !fp_count && sn.gp[2] < ni &&
-                fn.insts[sn.gp[2]].op == OP_PARAM && fn.insts[sn.gp[2]].slot == kSlotX0 + 2u)
-              mark_live(sn.gp[2]);
           }
+          const auto end = forwarded_gp_end(fn, sn, info.forwarded_gp_end, fp_count);
+          if (end > gp_count) gp_count = end;
+          // #10212: LDR X1 alone does not supply X2. Avoid rooting an
+          // unused incoming a3 through the legacy inline operand when
+          // retaining an unresolved send (slot_forwarding).
+          if (info.msgsend_slots && gp_count == 2u && ci.src2 < ni &&
+              fn.insts[ci.src2].op == OP_PARAM && fn.insts[ci.src2].slot == kSlotX0 + 2u)
+            ci.src2 = kNoVal;
           // Include unchanged forwarded values in the inferred prefix.
           for (uint32_t r = 0u; r < gp_count; ++r)
             if (!info.selector_stub || r != 1u) mark_live(sn.gp[r]);
@@ -11328,9 +11347,8 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           --gp_count;
         }
       }
-      if (info.forwarded_x2 && !fp_count && gp_count < 3u && sn.gp[2] < ni &&
-          !fn.insts[sn.gp[2]].dead && fn.insts[sn.gp[2]].op == OP_PARAM &&
-          fn.insts[sn.gp[2]].slot == kSlotX0 + 2u) gp_count = 3u;
+      const auto end = forwarded_gp_end(fn, sn, info.forwarded_gp_end, fp_count);
+      if (end > gp_count) gp_count = end;
       // Preserve positional holes and all later register candidates. A wide
       // SIMD argument has no proven C type without a prototype: retain the SSA
       // value for analysis and flag the call rather than shortening its list.

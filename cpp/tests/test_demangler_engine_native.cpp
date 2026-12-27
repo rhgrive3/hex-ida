@@ -59,24 +59,37 @@ void check_apple_display_and_call_abi() {
   assert(hex_engine_init() == HEX_OK);
   for (const bool used : {false, true}) {
     hex_engine_scratch_reset();
-    const char* rows[] = {"extern void _objc_release();", "void f(void) {", "_objc_release(v);",
-                          used ? "use(&_objc_release);" : "return;", "}"};
-    std::string text;
-    HexCleanViewInLine in[5]{};
-    for (unsigned i = 0; i < 5; ++i) {
-      in[i].text_off = text.size();
-      in[i].text_len = std::strlen(rows[i]);
-      text += rows[i];
+    // #10212: an inner brace, a macro, a continuation or commented
+    // declaration must not be treated as proof that the extern is dead.
+    for (unsigned shape = 0; shape < 5; ++shape) {
+      const char* rows[] = {"extern void _objc_release();", "void f(void) {", "_objc_release(v);",
+                            used ? "use(&_objc_release);" : "return;", "}"};
+      if (shape == 1) rows[3] = "if (v) {";
+      if (shape == 2) rows[3] = "#define CAT(x,y) x##y";
+      if (shape == 3) rows[3] = "use(&_objc_\\";
+      if (shape == 4) {
+        rows[0] = "/*";
+        rows[1] = "extern void _objc_release();";
+        rows[2] = "*/ void f(void) {";
+        rows[3] = "_objc_release(v);";
+      }
+      std::string text;
+      HexCleanViewInLine in[5]{};
+      for (unsigned i = 0; i < 5; ++i) {
+        in[i].text_off = text.size();
+        in[i].text_len = std::strlen(rows[i]);
+        text += rows[i];
+      }
+      HexCleanViewOutLine out[5]{};
+      char buf[1024]{};
+      HexCleanViewStats stats{};
+      HexCleanViewIo io{text.data(), static_cast<uint32_t>(text.size()), in, 5, buf, sizeof(buf),
+                        0, out, 5, 0, HEX_CV_FLAG_REFINE_APPLE_SWIFT | HEX_CV_FLAG_APPLE_FOLD_ARC |
+                        HEX_CV_FLAG_APPLE_LINE_BY_LINE | HEX_CV_FLAG_APPLE_NO_SUMMARY, {}, &stats};
+      assert(hex_clean_view_run(&io) == HEX_OK);
+      assert(stats.arc_lines_removed == 1 && io.out_line_count == (used || shape ? 4u : 3u));
+      assert(out[0].orig_idx == (used || shape ? 0 : 1));
     }
-    HexCleanViewOutLine out[5]{};
-    char buf[1024]{};
-    HexCleanViewStats stats{};
-    HexCleanViewIo io{text.data(), static_cast<uint32_t>(text.size()), in, 5, buf, sizeof(buf),
-                      0, out, 5, 0, HEX_CV_FLAG_REFINE_APPLE_SWIFT | HEX_CV_FLAG_APPLE_FOLD_ARC |
-                      HEX_CV_FLAG_APPLE_LINE_BY_LINE | HEX_CV_FLAG_APPLE_NO_SUMMARY, {}, &stats};
-    assert(hex_clean_view_run(&io) == HEX_OK);
-    assert(stats.arc_lines_removed == 1 && io.out_line_count == (used ? 4u : 3u));
-    assert(out[0].orig_idx == (used ? 0 : 1));
   }
 }
 

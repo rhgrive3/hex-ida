@@ -160,7 +160,8 @@ struct SsaBuildOptions {
     bool is_variadic = false;
     bool selector_stub = false; // X1 is supplied by the linker stub.
     bool nullary_stub = false;
-    bool forwarded_x2 = false;
+    bool msgsend_slots = false;
+    uint8_t forwarded_gp_end = 0u; // exclusive end of verified GP inputs from X2
     uint64_t reg_mask = 0ULL;
     uint64_t ret_reg_mask = 0ULL;
     uint8_t ret_fp_bits = 0u;

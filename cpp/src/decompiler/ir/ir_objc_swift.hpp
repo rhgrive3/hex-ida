@@ -12,6 +12,13 @@ namespace hex::decompiler::ir {
 
 struct SsaCallRegSnapshot;
 
+// #10212: #10208's optional final AST projection consumes unrenamed a1/a2
+// (test_objc_dispatch_display_native, test_arm64_objc_emit_native).
+template<class Config> constexpr bool projects_void_imp(const Config& config) {
+  if constexpr (requires { config.display_objc_void_method; }) return config.display_objc_void_method;
+  return false;
+}
+
 static constexpr uint32_t kMaxObjcMsgArgs = 8u;
 static constexpr uint32_t kObjcSelectorCap = 128u;
 
@@ -34,6 +41,8 @@ struct ObjcSelectorTable {
 // -----------------------------------------------------------------------------
 // Lowered ObjC / Swift Call Classification
 // -----------------------------------------------------------------------------
+
+uint8_t objc_slot_arity(const IrInst* insts, uint32_t count, uint32_t x1, const ObjcSelectorTable* slots);
 
 enum ObjcSwiftCallKind : uint8_t {
   CALL_KIND_NORMAL = 0,
