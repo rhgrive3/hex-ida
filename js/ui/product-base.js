@@ -5142,6 +5142,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   let calleesLimit = 50;
   const renderCalls = async () => {
     const tabSignal = tabRenderScope.spawn('render-calls');
+    let displayed = null;
+    let provenRange = null;
+    let proofRequested = false;
     const loading = loadingState(text('呼び出し関係を集めています…', 'Mapping calls…'));
     content.replaceChildren(loading);
     try {
@@ -5239,6 +5242,31 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       };
     }
 
+    // REG-CALLS-END (fewer-clearer-screens.test.mjs): the last symbol
+    // may have no end. Keep preview and full publication independent of
+    // the query, and only redraw the most recently committed graph.
+    async function resolveRootEnd() {
+      const api = app.analysisQueries;
+      if (!api?.function || !api.snapshot) return;
+      try {
+        const range = app.validatedFunctionRange?.(addr);
+        if (!range?.ok || range.start !== addr || range.reason !== 'function-end-unproven') return;
+        const snapshot = await api.snapshot({ signal:tabSignal });
+        if (!viewCurrent() || tabSignal.aborted) return;
+        const result = await api.function(snapshot, addr, { signal:tabSignal, texts:false });
+        if (!viewCurrent() || tabSignal.aborted || api !== app.analysisQueries || !displayed) return;
+        const value = result?.value, proof = value?.completeness;
+        const end = proof?.provenEnd;
+        if (!snapshot.snapshotId || result?.snapshotId !== snapshot.snapshotId || result.completeness !== 'complete'
+          || value?.startAddress !== addr || proof?.complete !== true || typeof end !== 'bigint'
+          || end <= addr || end !== value.endAddress || end > range.end || proof.regionId !== range.region.id) return;
+        provenRange = { start:addr, end };
+        drawCalls(displayed.program, displayed.previewHint);
+      } catch (error) {
+        if (viewCurrent() && !tabSignal.aborted) recordFallback('product-base:calls-end', error);
+      }
+    }
+
     function drawCalls(program, previewHint) {
       if (!viewCurrent() || tabSignal.aborted) return;
       if (!supportedCalls(program)) {
@@ -5251,7 +5279,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       if (!previewHint && incompleteCalls(program)) {
         previewHint = h('p', 'ui-hint', text('呼び出し索引が未完成です。一部の呼び出しが表示されない場合があります。', 'The call index is incomplete. Some calls may be missing.'));
       }
+      const fnInfo = app.symbols?.functionAt?.(addr) || null;
+      const openEnd = fnInfo?.start === addr && fnInfo.end == null;
+      const rootRange = openEnd ? provenRange : null;
       const graph = callGraph(program, app.symbols, addr, {
+        rootRange,
         depth: callDepth, limit: 8, label: (a) => functionName(app, a),
         // A caller whose function start is unknown is drawn at its call site.
         // Name it like the Callers list does, never as a made-up sub_ function.
@@ -5346,9 +5378,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       const rawCallers = typeof program.callersOf === 'function' ? (program.callersOf(addr, callersLimit + 1) || []) : [];
       const callersTruncated = rawCallers.length > callersLimit;
       const callers = callersTruncated ? rawCallers.slice(0, callersLimit) : rawCallers;
-      const fnInfo = app.symbols?.functionAt?.(addr) || null;
       const rawCallees = typeof program.calleesOf === 'function'
-        ? (program.calleesOf(fnInfo?.start ?? addr, fnInfo?.end ?? null, calleesLimit + 1) || [])
+        ? (program.calleesOf(fnInfo?.start ?? addr, fnInfo?.end ?? rootRange?.end ?? null, calleesLimit + 1) || [])
         : [];
       const calleesTruncated = rawCallees.length > calleesLimit;
       const callees = calleesTruncated ? rawCallees.slice(0, calleesLimit) : rawCallees;
@@ -5399,7 +5430,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         }
       }
       const calleesCard = card(text(`呼び出し先（${callees.length}${calleesTruncated ? '+' : ''}）`, `Callees (${callees.length}${calleesTruncated ? '+' : ''})`));
-      if (!callees.length && !previewHint && rawCallees.complete !== false) {
+      if (openEnd && !rootRange) {
+        calleesCard.body.append(h('p', 'ui-hint', text('関数の終端が未確定のため、呼び出し先が一部表示されない場合があります。', 'The function end is unknown. Some callees may be missing.')));
+      }
+      if (!callees.length && (!openEnd || rootRange) && !previewHint && rawCallees.complete !== false) {
         calleesCard.body.append(h('p', 'ui-sub', text('呼び出し先は見つかりませんでした。', 'No callees found.')));
       } else {
         if (calleesTruncated) {
@@ -5445,6 +5479,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
       disposeGraphWraps();
       trackGraphWrap(graphWrap);
+      displayed = { program, previewHint };
+      if (openEnd && !proofRequested) {
+        proofRequested = true;
+        void resolveRootEnd();
+      }
     }
   };
 

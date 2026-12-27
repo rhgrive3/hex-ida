@@ -821,7 +821,9 @@ export function callGraph(program, symbols, addr, opts) {
   for (let d = 0; d < depth; d++) {
     const next = [];
     for (const a of frontier) {
-      const range = program ? program.functionRange(a) : null;
+      // A verified end for this view is local to the root, never its neighbours.
+      const range = a === addr && o.rootRange?.start === addr
+        ? o.rootRange : program ? program.functionRange(a) : null;
       if (!range) continue;
       const callees = program.calleesOf(range.start, range.end, limit) || [];
       for (const c of callees) {
