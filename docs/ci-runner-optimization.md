@@ -20,7 +20,7 @@ This document describes the proposed CI architecture building on the cache contr
 
 ## 3. Dependent Job Consolidation & Re-Queue Elimination
 - **`pr-fast-gate.yml`**: Retains a single exact-head `registry-wasm` producer and shares its generated projection with all three pr-fast shards. This avoids triple cold compilation and preserves byte-identical test inputs; the queue and transfer cost remains and must be measured.
-- **`cpp-native-tests.yml`**: Consolidates standard C++20 native tests and ASan+UBSan onto the same runner on `pull_request` (sharing exact-SHA checkout, `clang++-18`, QEMU/AArch64 GCC, and `ccache` in separate named steps), while preserving the separate `Run C++20 native unit tests (ASan + UBSan)` job on `push: main` for `G-RED-FREEZE` compatibility.
+- **`cpp-native-tests.yml`**: Consolidates standard C++20 native tests and ASan+UBSan onto the same runner on `pull_request` (sharing exact-SHA checkout, `clang++-18`, QEMU/AArch64 GCC, and `ccache` in separate named steps), while preserving the separate `Run C++20 native unit tests (ASan + UBSan)` job on `push: main`.
 - **Required check names**: active main Ruleset `22276485` requires `fast` and `Run C++20 native unit tests`; neither the old `registry pr-full (1/4)`–`(4/4)` names nor the new consolidated registry name is listed. The two required names remain unchanged; exact-head CI must still demonstrate their behavior.
 
 ## 4. Runner Efficiency, Shadow Separation, CircleCI Deduplication & Free Compute

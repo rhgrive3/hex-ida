@@ -192,6 +192,28 @@ try {
     assert.equal(view.getBigUint64(summaryPtr + 24, true), 0x1050n);
   });
 
+  test('C1-003: region instruction totals reject overflow without partial outputs', () => {
+    const nodes = alloc(32);
+    const edges = alloc(8);
+    const slice = alloc(24);
+    const ids = alloc(8);
+    const summary = alloc(32);
+    const view = dv();
+    view.setBigUint64(nodes, 0x1000n, true);
+    view.setUint32(nodes + 8, 1, true);
+    view.setBigUint64(nodes + 16, 0x1004n, true);
+    view.setUint32(nodes + 24, 0xfffffffe, true);
+    view.setUint32(edges + 4, 1, true);
+    const extract = () => ex.hex_region_extract(nodes, 2, edges, 1, 0x1000n, 2, 1, slice, ids, 2, summary);
+    assert.equal(extract(), HEX_OK);
+    assert.equal(view.getUint32(summary + 16, true), 0xffffffff);
+    view.setUint32(nodes + 24, 0xffffffff, true);
+    const outputs = new Uint8Array(mem.buffer, slice, summary + 32 - slice);
+    outputs.fill(0xa5);
+    assert.equal(extract(), HEX_ERR_RESOURCE_LIMIT);
+    assert.deepEqual(outputs, new Uint8Array(outputs.length).fill(0xa5));
+  });
+
   test('hex_region_extract: hard node/edge cap, backedge under edge cap, high-VA overflow guard, and out_node_ids_cap enforcement', () => {
     const N = 6;
     const nodesPtr = alloc(N * 16);
@@ -432,11 +454,12 @@ try {
     assert.equal(e.reg_read_mask, (1 << 17) | (1 << 16));
     assert.equal(e.reg_write_mask, 1 << 17);
 
-    // PAC BLRAA x2, x3 (0xD73F0843) -> reads x2|x3, writes x30
+    // PAC BLRAA x2, x3 (0xD73F0843) -> reads x2|x3, clobbers x0..18 and x30
     assert.equal(ex.hex_asm_island_classify(0x400130n, 0xd73f0843, entryPtr), HEX_ASM_ISLAND_PAC);
     e = readEntry();
     assert.equal(e.reg_read_mask, (1 << 2) | (1 << 3));
-    assert.equal(e.reg_write_mask, (1 << 30) >>> 0);
+    assert.equal(e.reg_write_mask, ((1 << 30) | 0x7ffff) >>> 0);
+    assert.ok((e.flags & HEX_ASM_FLAG_CLOBBERS_MEM) !== 0);
 
     // PAC RETAA (0xD65F0BFF) -> reads x30|SP
     assert.equal(ex.hex_asm_island_classify(0x400134n, 0xd65f0bff, entryPtr), HEX_ASM_ISLAND_PAC);

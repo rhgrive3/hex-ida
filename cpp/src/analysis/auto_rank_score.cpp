@@ -69,7 +69,7 @@ int32_t hex_auto_rank_vendors(uint8_t* block,U bytes,U events,U groups,U vendors
 }
 
 namespace {
-enum Goal : U { Numeric=1,Store=2,Compare=4,Crypto=8,Game=16,Ads=32,Purchase=64,Program=128 };
+enum Goal : U { Numeric=1,Store=2,Compare=4,Crypto=8,Game=16,Ads=32,Purchase=64,Program=128,NoVendorConflicts=256 };
 enum Name : U { Stub=16,Peripheral=32,Context=64,NonValue=128 };
 enum Vendor : U { System=1,Advertising=2,Security=3,Commerce=4,OtherConflict=5,Low=8 };
 constexpr U none=UINT32_MAX;
@@ -538,7 +538,12 @@ int32_t hex_auto_rank_classes(uint8_t* block,U bytes,U n,U goal) {
     auto& r=rows[i];
     if(!(r.vendor>=0 && r.vendor<=15 && r.score>=0 && r.score<=2)) return -1;
     const U v=r.vendor;
-    if(v && !(v&Low)) r.score*=v==System?0.08:conflicts(goal,v)?0.15:0.45;
+    // REG-RTTI-FREE. Without vendorConflicts, only the ordinary vendor
+    // demotion and the independent system penalty apply.
+    if(v && !(v&Low)) {
+      const bool conflict=!(goal&NoVendorConflicts) && conflicts(goal,v);
+      r.score*=v==System?0.08:conflict?0.15:0.45;
+    }
     if(r.score>0) order[count++]=i;
   }
   sort_indices(order,order+n,count,[&](U a,U b){return rows[a].score>rows[b].score;});
@@ -571,11 +576,15 @@ int32_t hex_auto_rank_methods(uint8_t* block,U bytes,U n,U variable,U max_seeds,
   U count=0;
   for(U i=0;i<n;++i) {
     auto& r=rows[i];
-    if(r.identity>=n || r.group>=64 || !(r.size>=0 && r.calls>=0 && r.calls<=4294967295.)) return -1;
+    // C9-003 (tests/wasm-auto-rank.test.mjs). binary_log treats +Inf as
+    // a power of two. Reject it and NaN weights before comparing ranks.
+    if(r.identity>=n || r.group>=64 || !__builtin_isfinite(r.size) || !__builtin_isfinite(r.specificity) ||
+       !(r.size>=0 && r.calls>=0 && r.calls<=4294967295.)) return -1;
     if(r.flags || (r.size>0 && r.size<=(variable?8:24))) continue;
     const bool display=r.count>0 && r.display/r.count>=0.6;
     const double complexity=binary_log(r.size<16?16:r.size)+0.8*binary_log(1+r.calls);
     r.rank=r.specificity*(display?0.30:1)*(1+complexity/20);
+    if(!__builtin_isfinite(r.rank)) return -1;
     r.flags=display;
     order[count++]=i;
   }
@@ -618,6 +627,7 @@ struct MemberFacts {
 struct MemberLink { U source,type,name,prop,get,set,reserved; };
 struct MemberMask { U matched,strong,exact; };
 struct MethodFacts { U name,defined,hit; };
+static_assert(sizeof(MethodFacts)==3*sizeof(U));
 struct Strings {
   const U* offsets;
   const char16_t* data;
@@ -721,12 +731,54 @@ int32_t select_owners(U* words,U bytes,U nc,U column,U categories) {
   return static_cast<int32_t>(kept);
 }
 
-int32_t field_accessors(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U mask,uint8_t* columns=nullptr) {
+// REG-FIELD-LINKS (wasm-auto-structure.test.mjs). Inputs end at the
+// packet boundary. Expand each record only after consuming its complete
+// payload. A fabricated mask count must not overwrite unread members.
+bool expand_members(U* words,U nc,U ni,U masks) {
+  if(!nc || nc>1024 || masks>2*ni) return false;
+  auto* const end=words+10*nc+7*ni;
+  const U* input=end-(2*nc+ni+3*masks);
+  for(U ci=0;ci<nc;++ci) {
+    const U count=*input++,f=*input++;
+    if(f>>24) return false;
+    const ClassFacts cls{count,0,f&255,(f>>8)&15,(f>>12)&2047,f>>23,0,0,0,0};
+    __builtin_memcpy(words,&cls,sizeof(cls));
+    words+=10;
+  }
+  for(U i=0;i<ni;++i) {
+    if(input==end) return false;
+    const U f=*input++;
+    const U name=(f>>14)&1,prop=(f>>15)&1;
+    if(f>>16 || name+prop>masks) return false;
+    masks-=name+prop;
+    MemberLink row{};
+    row.source=f&0x3fff;
+    if(name) { row.type=input[0]; row.name=input[1]; row.prop=input[2]; input+=3; }
+    if(prop) { row.get=input[0]; row.set=input[1]; row.reserved=input[2]; input+=3; }
+    if(input<words+7) return false;
+    __builtin_memcpy(words,&row,sizeof(row));
+    words+=7;
+  }
+  return !masks && input==end;
+}
+
+int32_t field_accessors(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U mask,uint8_t* columns=nullptr,bool packed=false) {
   const U fixed=8*nc+16*ni+nm*sizeof(MethodFacts)+4*(nt+1);
   if(fixed>bytes || !nc || !ni) return -1;
   auto* counts=reinterpret_cast<U*>(block);
   auto* rows=counts+2*nc;
-  const auto* methods=reinterpret_cast<const MethodFacts*>(rows+4*ni);
+  auto* methods=reinterpret_cast<MethodFacts*>(rows+4*ni);
+  // REG-ACCESSOR-LINKS (wasm-auto-structure.test.mjs). A selector
+  // without an address still contributes a hit but cannot be an accessor.
+  // The compact pairs end at the same boundary as the original triples.
+  if(packed) {
+    const auto* pairs=rows+4*ni+nm;
+    for(U i=0;i<nm;++i) {
+      const U id=pairs[2*i];
+      const MethodFacts row{id>>1,id&1,pairs[2*i+1]};
+      __builtin_memcpy(methods+i,&row,sizeof(row));
+    }
+  }
   const auto* offsets=reinterpret_cast<const U*>(methods+nm);
   if(offsets[0] || offsets[1] || offsets[nt]!=(bytes-fixed)/2) return -1;
   for(U i=0;i<nt;++i) if(offsets[i]>offsets[i+1]) return -1;
@@ -787,6 +839,20 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
     return select_owners(reinterpret_cast<U*>(block),bytes,nc,want,categories);
   if(goal==0xa0000003 && nt && !want && !categories && bytes>=32*nc)
     return field_accessors(block+32*nc,bytes-32*nc,nc,ni,nm,nt,0,block);
+  if(goal==0xa0000004 && nt && want<=31 && !categories) {
+    const U prefix=want ? 0 : 32*nc;
+    if(bytes<prefix) return -1;
+    return field_accessors(block+prefix,bytes-prefix,nc,ni,nm,nt,want ? 1u<<(want-1) : 0,
+                           want ? nullptr : block,true);
+  }
+  const bool packed=(goal&0xe0000000u)==0xc0000000u;
+  if(packed) {
+    if(nt || (goal&0xc00000)!=0xc00000 || !(goal&0x1f000000) ||
+       bytes!=nc*sizeof(ClassFacts)+ni*sizeof(MemberLink) ||
+       !expand_members(reinterpret_cast<U*>(block),nc,ni,nm)) return -1;
+    goal&=~0x40000000u;
+    nm=0;
+  }
   const bool sparse=goal&0x80000000u;
   if(sparse) {
     goal&=0x7fffffffu;
@@ -815,11 +881,13 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
     members=offsets[0];
     if(members>=nt || members>(bytes-fixed)/sizeof(MemberMask)) return -1;
     fixed+=members*sizeof(MemberMask);
-    offsets[0]=0;
+    // C9-004 (tests/wasm-auto-rank.test.mjs). For [1,1,...] reject
+    // the nonempty sentinel before overwriting the mask count in slot 0.
     if(offsets[1]!=0) return -1;
     masks=reinterpret_cast<MemberMask*>(offsets+nt+1);
   }
-  for(U i=0;i<nt;++i) if(offsets[i]>offsets[i+1] || offsets[i+1]>(bytes-fixed)/2) return -1;
+  for(U i=masks?1:0;i<nt;++i) if(offsets[i]>offsets[i+1] || offsets[i+1]>(bytes-fixed)/2) return -1;
+  if(masks) offsets[0]=0;
   Strings names{offsets,reinterpret_cast<char16_t*>(block+fixed),nt};
   // REG-AUTO-FIELD-COLUMNS (tests/wasm-auto-rank.test.mjs). Selector
   // matches span all preset goals. The high byte is the requested column
@@ -905,6 +973,18 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
     method+=cls.methods;
   }
   if(base!=ni || method!=nm) return -1;
+  if(packed) {
+    // 1024 classes need 10 bits. Both the group length and the member
+    // slot can reach 140000, so neither may be narrowed to u16.
+    auto* out=reinterpret_cast<U*>(block);
+    for(U i=0;i<accepted;++i) {
+      const MemberLink r=links[i];
+      out[3*i]=r.source|(r.set<<10);
+      out[3*i+1]=r.type|(r.name<<18)|(r.prop<<27)|(r.get<<29);
+      out[3*i+2]=r.reserved;
+    }
+    return static_cast<int32_t>((accepted<<8)|224|column);
+  }
   // The marker distinguishes an empty result from an older scalar engine.
   return static_cast<int32_t>(compact ? (accepted<<8)|(pooled?192:128)|column : column);
 }

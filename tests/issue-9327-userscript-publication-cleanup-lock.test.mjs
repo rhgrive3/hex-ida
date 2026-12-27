@@ -60,3 +60,23 @@ test('#9327 successful publication does not treat consumed stage files as cleanu
     await realFs.rm(dir, { recursive:true, force:true });
   }
 });
+
+for (const suffix of ['.lock', '.stage']) {
+  test(`B-R2-001/002 fstat failure cleans the owned ${suffix} only`, async () => {
+    const dir = await realFs.mkdtemp(path.join(os.tmpdir(), 'hex-fstat-'));
+    const files = ['loader','version'].map(name => path.join(dir,name));
+    try {
+      for (const file of files) await realFs.writeFile(file,'old');
+      const io = {...realFs, async open(file, flags) {
+        const handle = await realFs.open(file,flags);
+        if (file.endsWith(suffix)) handle.stat = async () => { throw new Error('fstat failed'); };
+        return handle;
+      }};
+      await assert.rejects(publishUserscriptFiles(files.map(file => ({
+        path:file, expected:Buffer.from('old'), content:'new',
+      })),{io}), /fstat failed/);
+      assert.deepEqual((await realFs.readdir(dir)).sort(),['loader','version']);
+      for (const file of files) assert.equal(await realFs.readFile(file,'utf8'),'old');
+    } finally { await realFs.rm(dir,{recursive:true,force:true}); }
+  });
+}

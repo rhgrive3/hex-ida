@@ -8,12 +8,11 @@
 #include <cstring>
 #include <initializer_list>
 #include <iterator>
+#include <string>
 
 extern "C" void hex_msvc_demangle_set_arena_cap_for_test(size_t cap);
-#if defined(__cpp_exceptions)
 extern "C" void hex_msvc_demangle_set_hard_arena_cap_for_test(size_t cap);
 extern "C" size_t hex_msvc_demangle_arena_used_for_test();
-#endif
 extern "C" bool hex_msvc_demangle_check_string_bound_for_test();
 extern "C" HexStatus hex_lsda_parse(const uint8_t*, uint32_t, uint64_t,
                                     HexLsdaHeader*, HexLsdaCallSite*, uint32_t,
@@ -43,6 +42,112 @@ void check_symbol(const DemangleCase& demo, int32_t status) {
     assert(len == 0u);
     for (size_t i = 1; i < sizeof(result); ++i) assert(result[i] == 0xa5u);
   }
+}
+
+void check_part3_demanglers() {
+  // C3-001: the array dimension does not finish its enclosing pointer type.
+  const std::string prefix = "_Z1f" + std::string(16, 'P') + "A2_";
+  const auto at_limit = prefix + std::string(15, 'P') + "i";
+  const auto over_limit = prefix + std::string(16, 'P') + "i";
+  const auto siblings = "_Z1f" + std::string(30, 'P') + "FivE" + std::string(30, 'P') + "FivE";
+  const auto over_function = "_Z1f" + std::string(32, 'P') + "FivE";
+  const auto unsized = "_Z1f" + std::string(16, 'P') + "A_" + std::string(16, 'P') + "i";
+  check_symbol({over_limit.c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
+  check_symbol({unsized.c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
+  check_symbol({over_function.c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
+  check_symbol({at_limit.c_str(), ("f(int" + std::string(15, '*') + " (" +
+                std::string(16, '*') + ") [2])").c_str()}, HEX_OK);
+  const auto fn = "int (" + std::string(30, '*') + ")()";
+  check_symbol({siblings.c_str(), ("f(" + fn + ", " + fn + ")").c_str()}, HEX_OK);
+
+  // C3-002 / C3-003: only a decorated name may lose the ARM64EC marker.
+  auto kind = [](const char* name) {
+    return hex_demangle_detect_kind(reinterpret_cast<const uint8_t*>(name), std::strlen(name));
+  };
+  assert(kind("#?func@@YAHH@Z") == HEX_DEMANGLE_MSVC_CPP);
+  assert(kind("#?") == HEX_DEMANGLE_NONE);
+  assert(kind("#func") == HEX_DEMANGLE_NONE);
+  check_symbol({"#?func@@YAHH@Z", "int __cdecl func(int)"}, HEX_OK);
+  const std::string name(160, 'P');
+  const auto symbol = "?" + name + "@@YAHH@Z";
+  const auto expected = "int __cdecl " + name + "(int)";
+  check_symbol({symbol.c_str(), expected.c_str()}, HEX_OK);
+  std::string pointers = "?f@@YAX";
+  for (int i = 0; i < 33; ++i) pointers += "PA";
+  pointers += "H@Z";
+  check_symbol({pointers.c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
+
+  // #10201: simple template names and first class arguments end at @.
+  // Type prefixes following the identifier must still consume the budget.
+  for (const char letter : std::string("PQRSAB")) {
+    const std::string id(160, letter);
+    check_symbol({("??$" + id + "@H@@YAXH@Z").c_str(),
+                  ("void __cdecl " + id + "<int>(int)").c_str()}, HEX_OK);
+    check_symbol({("?f@@YAXV?$" + id + "@H@@@Z").c_str(),
+                  ("void __cdecl f(class " + id + "<int>)").c_str()}, HEX_OK);
+    check_symbol({("??$foo@V" + id + "@@@@YAXH@Z").c_str(),
+                  ("void __cdecl foo<class " + id + ">(int)").c_str()}, HEX_OK);
+  }
+  std::string template_ptrs = "??$foo@";
+  for (int i = 0; i < 65; ++i) template_ptrs += "PA";
+  check_symbol({(template_ptrs + "H@@YAXH@Z").c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
+
+  // C3-C03: the last escape fits exactly, or is truncated by one byte.
+  const char* legacy = "_ZN3foo7bar$LT$17h0123456789abcdefE";
+  check_symbol({legacy, "foo::bar<"}, HEX_OK);
+  uint8_t out[10]{};
+  uint32_t len = 0;
+  assert(hex_demangle_symbol(reinterpret_cast<const uint8_t*>(legacy), std::strlen(legacy),
+                             out, sizeof(out), &len) == HEX_OK);
+  assert(len == 9 && std::memcmp(out, "foo::bar<", 10) == 0);
+  assert(hex_demangle_symbol(reinterpret_cast<const uint8_t*>(legacy), std::strlen(legacy),
+                             out, sizeof(out) - 1, &len) == HEX_ERR_OOM);
+  assert(len == 8 && std::memcmp(out, "foo::bar", 9) == 0);
+
+  // #10201: a failed parse must never free the static output buffer.
+  check_symbol({"_RNvC1a", nullptr}, HEX_ERR_INVALID_ARG);
+  // C3-C04: prefixes enclosing a tuple remain active for its second element.
+  const auto tuple = "_RIC1x" + std::string(20, 'R') + "Th" + std::string(19, 'R') + "hEE";
+  check_symbol({tuple.c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
+  for (const char* leaf : {"h", "C1a"}) {
+    const auto allowed = "_RIC1x" + std::string(39, 'R') + leaf + "E";
+    const auto expected_leaf = "x::<" + std::string(39, '&') + (leaf[0] == 'h' ? "u8>" : "a>");
+    check_symbol({allowed.c_str(), expected_leaf.c_str()}, HEX_OK);
+    const auto excessive = "_RIC1x" + std::string(40, 'R') + leaf + "E";
+    check_symbol({excessive.c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
+  }
+  // #10201: references around a named path end before the next tuple member.
+  const auto named = std::string(20, 'R') + "NvC1a1b";
+  const auto pair = "_RIC1xT" + named + named + "EE";
+  const auto member = std::string(20, '&') + "a::b";
+  const auto named_expected = "x::<(" + member + ", " + member + ")>";
+  check_symbol({pair.c_str(), named_expected.c_str()}, HEX_OK);
+  const auto impl = std::string(20, 'R') + "NvMC1ah1b";
+  const auto impl_pair = "_RIC1xT" + impl + impl + "EE";
+  const auto impl_member = std::string(20, '&') + "<u8>::b";
+  const auto impl_expected = "x::<(" + impl_member + ", " + impl_member + ")>";
+  check_symbol({impl_pair.c_str(), impl_expected.c_str()}, HEX_OK);
+  const auto assoc = std::string(41, 'R');
+  const auto dyn = "_RIC1xDC1ap41" + assoc + "hEL_E";
+  const auto dyn_expected = "x::<dyn a<" + assoc + " = u8>>";
+  check_symbol({dyn.c_str(), dyn_expected.c_str()}, HEX_OK);
+  std::string qualified = "_R";
+  for (int i = 0; i < 20; ++i) qualified += "Nv";
+  qualified += "Yh";
+  for (int i = 0; i < 21; ++i) qualified += "Nv";
+  qualified += "C1a";
+  for (int i = 0; i < 41; ++i) qualified += "1b";
+  check_symbol({qualified.c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
+  for (const char* operand : {"YAhj0_", "YAhj2_"}) {
+    auto array_path = qualified;
+    array_path.replace(array_path.find("Yh"), 2, operand);
+    check_symbol({array_path.c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
+  }
+  std::string lifetimes = "_RIC1x";
+  for (int i = 0; i < 40; ++i) lifetimes += "RL_";
+  lifetimes += "hE";
+  check_symbol({lifetimes.c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
+  check_symbol({"_RIC1xRThRhEE", "x::<&(u8, &u8)>"}, HEX_OK);
 }
 
 void check_lsda_zero_va() {
@@ -87,8 +192,7 @@ int main() {
       check_symbol(demo, HEX_OK);
     }
   }
-#if defined(__cpp_exceptions)
-  // These budgets reach the hard limit (not the soft OOM drain) on
+  // C3-005: exercise the same checked allocations with exceptions disabled on
   // ordinary compiler symbols. Sweep every smaller byte capacity so failures
   // cover both root allocations and allocations deep in a recursive parse.
   const DemangleCase nested[] = {
@@ -118,7 +222,6 @@ int main() {
     }
   }
   std::printf("MSVC: %zu hard arena refusals returned typed OOM and recovered.\n", hard_refusals);
-#endif
   for (const auto& demo : others) check_symbol(demo, HEX_OK);
   // Vary bounded, legal source identifiers without creating malformed inputs.
   for (unsigned i = 0; i < 64u; ++i) {
@@ -135,6 +238,7 @@ int main() {
   }
   assert(hex_msvc_demangle_check_string_bound_for_test());
   std::puts("MSVC/Itanium/Rust: 199 valid symbols + 12 injected OOM + 12 recovery; exact string boundary and reject-one-over pass.");
+  check_part3_demanglers();
   check_lsda_zero_va();
   std::puts("LSDA: signed VA zero, missing LP, and positive control pass.");
 }

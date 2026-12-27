@@ -16,6 +16,7 @@
  *    the candidate budget.
  */
 
+import { goalFromPreset } from '../../goals.js';
 import { prepareAutoRtti, collectAutoRtti } from '../auto-rank-rtti.js';
 import { scoreRttiNames } from '../auto-evidence-wasm.js';
 
@@ -217,9 +218,13 @@ export function isDisplayOrLogLeaf(strings) {
 // every class. Bind each score to the original name and term list. A rename
 // or new query falls through to the ordinary scorer (REG-RTTI-REUSE).
 const preparedScores = new WeakMap();
+export function automaticRttiGoals(cxxRtti, query = null) {
+  return prepareAutoRtti(cxxRtti, [STL_CONTROL_BLOCK_RE, LAMBDA_CLOSURE_RE,
+    CXX_OPERATOR_TOKEN_RE, ASSET_PATH_RE, LOG_OR_FMT_RE], query);
+}
+
 export function prepareRttiGoals(cxxRtti, goals, textMasks, goalBit, matchText, {autoWasm = false} = {}) {
-  if (autoWasm) return prepareAutoRtti(cxxRtti, [STL_CONTROL_BLOCK_RE, LAMBDA_CLOSURE_RE,
-    CXX_OPERATOR_TOKEN_RE, ASSET_PATH_RE, LOG_OR_FMT_RE]);
+  if (autoWasm) return automaticRttiGoals(cxxRtti);
   const classes = cxxRtti?.classes;
   if (!Array.isArray(classes) || !classes.length || classes.length > 100000 ||
       !goals.length || goals.length > 32) return null;
@@ -256,7 +261,20 @@ export function collectCxxRttiGoalSeeds(goal, opts = {}) {
     return [];
   }
 
-  if (opts.rttiGoals?.autoWasm) return collectAutoRtti(opts.rttiGoals, goal, cxxRtti, opts, toBigIntAddr);
+  // REG-RTTI-NO-RETRY (wasm-auto-rank.test.mjs). A direct automatic
+  // query without a prepared index must not enter the manual scorer.
+  if (opts.autoWasm || opts.rttiGoals?.autoWasm) {
+    // #10195 (wasm-auto-rank.test.mjs): a shared preset index contains
+    // stock text hits, including when the caller passes only the index.
+    // Never reuse those columns for a different set of search terms.
+    const shared = opts.rttiGoals?.autoWasm && goal.id !== 'free' && !goal.raw &&
+      !goal.words?.length && !goal.terms?.length && !goal.extraTerms?.length &&
+      (goal.text == null || goal.text === goalFromPreset(goal.id)?.text);
+    const native = shared ? opts.rttiGoals : automaticRttiGoals(cxxRtti, {
+      goal, matchText:opts.matchText, vendorOf:opts.vendorOf, vendorConflicts:opts.vendorConflicts,
+    });
+    return collectAutoRtti(native, goal, cxxRtti, opts, toBigIntAddr);
+  }
   const queryTerms = extractGoalTerms(goal);
   const matchText = typeof opts.matchText === 'function' ? opts.matchText : null;
   if (queryTerms.all.length === 0 && !matchText) return [];

@@ -78,7 +78,7 @@ const cancelledRequests = new Set();          // "${epoch}:${id}"
 const requestKey = (epoch, id) => `${epoch}:${id}`;
 
 const blocks = new Map();             // blockIndex -> Uint8Array (insertion-ordered LRU)
-const blockInflight = new Map();       // blockIndex -> { epoch, file, promise }
+const blockInflight = new Map();       // blockIndex or field window key -> { epoch, file, promise }
 
 /* ── Messaging ──────────────────────────────────────────────── */
 
@@ -481,6 +481,21 @@ async function readRange(offset, length) {
     bi++;
   }
   return written === length ? out : out.subarray(0, written);
+}
+
+const fileReadRange = readRange;
+async function readFieldWindow(offset, length) {
+  if (readRange !== fileReadRange) return readRange(offset, length);
+  // REG-FIELD-STREAM (tests/scan-parallel-equivalence.test.mjs): two
+  // concurrent verifications must share a pending 1 MiB read just like
+  // getBlock, without retaining its bytes or sharing across file opens.
+  const key = `field:${offset}:${length}`;
+  const pending = blockInflight.get(key);
+  if (pending && pending.epoch === currentEpoch && pending.file === file) return pending.promise;
+  const entry = { epoch: currentEpoch, file, promise: readScanBlock(offset, length) };
+  blockInflight.set(key, entry);
+  try { return await entry.promise; }
+  finally { if (blockInflight.get(key) === entry) blockInflight.delete(key); }
 }
 
 async function getBlock(bi) {
@@ -2646,7 +2661,7 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
       for (let i = 0; i < n; i++, index++) {
         const w = blockWords ? blockWords[i] : dv.getUint32(i * 4, true);
         const pc = region.vmAddr + BigInt(pos + i * 4);
-        provenance.enter(pc);
+        provenance.enter(pc, w);
         const kind = blockKinds ? blockKinds[i] : Words.classifyWord(w);
         if (index < kinds.length) kinds[index] = inlineCanonicalKinds ? canonicalProgramKind(w, kind) : kind;
 
@@ -2666,21 +2681,15 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
         const rel = Words.pcRelTarget(w, pc);
         if (rel) {
           if (rel.reg === 31) continue; // ADR/ADRP XZR do not write SP.
-          provenance.note(rel.reg, rel.value, index);
+          provenance.note(rel.reg, rel.value, index, !rel.page);
           if (!rel.page) addRef(pc, rel.value, 0);
           continue;
         }
 
         const pair = Words.pairedOffset(w);
-        const base = pair ? provenance.base(pair.rn, index, {
-          allowEntryFallback: pair.load || pair.store,
-        }) : null;
-        if (pair && base != null) {
-          const full = base + pair.imm;
+        const full = pair ? provenance.resolvePair(pair, index) : null;
+        if (full != null) {
           addRef(pc, full, pair.load ? 1 : pair.store ? 2 : 0);
-          // REG-PRFM-PRFOP (#10130, scan-parallel-equivalence): PRFM [x1] uses prfop, not a GP destination.
-          if (!pair.load && !pair.store && !pair.prefetch) provenance.note(pair.rd, full, index);
-          else if (pair.load && pair.gpDest !== false) provenance.kill(pair.rd);
           continue;
         }
 
@@ -3162,7 +3171,11 @@ if (n >= MAX_SHAPE_EVENTS) capped = true;
 async function findFieldAccess({ regionId, offset, size, limit, offsets, requestId, epoch, autoWasm, fieldPacket }) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
-  const cap = autoWasm ? 0 : Math.min(Number(limit) || 2000, 4000);
+  // C9-006 (scan-parallel-equivalence.test.mjs): reject negative limits
+  // before a native argument error can surface as AUTO_WASM_REQUIRED.
+  const requestedLimit = Number(limit);
+  if (requestedLimit < 0) throw new RangeError('field-access-limit-negative');
+  const cap = autoWasm ? 0 : Math.min(requestedLimit || 2000, 4000);
   const total = Number(region.size);
 
   /*
@@ -3201,7 +3214,7 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
   }
   if (state) {
     const values = new Float64Array(state.buffer);
-    values[0] = Number(limit);
+    values[0] = requestedLimit;
     for (let i = 0; i < slots.length; i++) {
       const { want, size } = slots[i];
       values[3 + 2 * i] = size;
@@ -3248,12 +3261,24 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
       }
     }
   }
+  function cancelledResult() {
+    return pages ? packet(true, false, false)
+      : { results: firstOf(), groups: groupsOf(), cancelled: true, capped: false, complete: false };
+  }
+  // REG-FIELD-STREAM (tests/scan-parallel-equivalence.test.mjs): a 6 MiB
+  // pass used to evict every block needed by a repeat capped at 4 MiB.
+  // Keep the prefix that fits the LRU, stream later windows without a
+  // concatenation copy, and never bypass a virtual readRange source.
+  const cacheBytes = state ? BLOCK_CACHE * BLOCK_BYTES - num(region.fileOffset) % BLOCK_BYTES : 0;
   let pos = 0;
   while (pos < total && !allFull()) {
-    if (cancelled(requestId, epoch)) return pages ? packet(true, false, false)
-      : { results: firstOf(), groups: groupsOf(), cancelled: true, capped: false, complete: false };
+    if (cancelled(requestId, epoch)) return cancelledResult();
     const wantBytes = Math.min(SCAN_BLOCK, total - pos);
-    const blk = await readRange(region.fileOffset + BigInt(pos), wantBytes);
+    const reader = state && pos + wantBytes > cacheBytes ? readFieldWindow : readRange;
+    const blk = await reader(region.fileOffset + BigInt(pos), wantBytes);
+    // REG-FIELD-STREAM: cancellation during the last four bytes must
+    // discard the pending hit even when there is no next loop iteration.
+    if (state && cancelled(requestId, epoch)) return cancelledResult();
     if (blk.length < 4) break;
     const words = Math.floor(blk.length / 4);
     const bytes = blk.byteOffset % 4 ? blk.slice() : blk;
@@ -3301,6 +3326,7 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
     scanProgress(requestId, epoch, pos, total, found);
     await yieldToQueue();
   }
+  if (state && cancelled(requestId, epoch)) return cancelledResult();
   const capped = state ? !!state[5] : Array.from(wanted.values()).some((s) => s.out.length >= cap);
   const complete = pos >= total && !capped;
   if (pages) return packet(false, capped, complete);
@@ -3640,6 +3666,13 @@ const wordTarget = Words.wordTarget;
 const pcRelTarget = Words.pcRelTarget;
 const pairedOffset = Words.pairedOffset;
 
+function directXrefKind(kind) {
+  // PR #10197: RETAASPPC #-4 (0x5500003f) uses PC-4 for authentication.
+  // Keep that address out of branch xrefs (scan-parallel-equivalence.test.mjs).
+  if (kind === Words.KIND.RET) return 'address';
+  return kind === Words.KIND.LITERAL ? 'load' : 'branch';
+}
+
 /**
  * `target` を指している命令を region の中から探す。
  * 直接の分岐に加えて、adrp + add / adrp + ldr の 2 行組も解決する
@@ -3674,12 +3707,12 @@ async function findXrefs({ regionId, target, limit, requestId, epoch }, region =
       const w = dv.getUint32(i * 4, true);
       const byteOff = pos + i * 4;
       const pc = region.vmAddr + BigInt(byteOff);
-      provenance.enter(pc);
+      provenance.enter(pc, w);
 
       const kind = Words.classifyWord(w);
       const direct = wordTarget(w, pc);
       if (direct !== null && direct === want) {
-        out.push({ row: byteOff / 4, addr: pc, kind: kind === Words.KIND.LITERAL ? 'load' : 'branch' });
+        out.push({ row: byteOff / 4, addr: pc, kind: directXrefKind(kind) });
         if (out.length >= cap) break;
       }
       if (kind === Words.KIND.CALL || kind === Words.KIND.INDCALL ||
@@ -3690,7 +3723,7 @@ async function findXrefs({ regionId, target, limit, requestId, epoch }, region =
       }
       const rel = pcRelTarget(w, pc);
       if (rel) {
-        provenance.note(rel.reg, rel.value, index);
+        provenance.note(rel.reg, rel.value, index, !rel.page);
         if (!rel.page && rel.value === want) {
           out.push({ row: byteOff / 4, addr: pc, kind: 'address' });
           if (out.length >= cap) break;
@@ -3698,11 +3731,8 @@ async function findXrefs({ regionId, target, limit, requestId, epoch }, region =
         continue;
       }
       const pair = pairedOffset(w);
-      const base = pair ? provenance.base(pair.rn, index, {
-        allowEntryFallback: pair.load || pair.store,
-      }) : null;
-      if (pair && base != null) {
-        const full = base + pair.imm;
+      const full = pair ? provenance.resolvePair(pair, index) : null;
+      if (full != null) {
         if (full === want) {
           out.push({
             row: byteOff / 4, addr: pc,
@@ -3710,14 +3740,13 @@ async function findXrefs({ regionId, target, limit, requestId, epoch }, region =
           });
           if (out.length >= cap) break;
         }
-        // REG-PRFM-PRFOP (#10130, scan-parallel-equivalence): PRFM [x1] uses prfop, not a GP destination.
-        if (!pair.load && !pair.store && !pair.prefetch) provenance.note(pair.rd, full, index);
-        else if (pair.load && pair.gpDest !== false) provenance.kill(pair.rd);
         continue;
       }
       const memWrite = Words.memoryAccess(w);
       if (memWrite) {
-        const knownBase = !memWrite.indexed && memWrite.disp != null
+        // REG-LOOP-FIRST-ADD: a rejected PRFM pair must not reappear as
+        // a store through the generic memory route (scan-parallel-equivalence).
+        const knownBase = !pair && !memWrite.indexed && memWrite.disp != null
           ? provenance.base(memWrite.base, index, { allowEntryFallback: true }) : null;
         if (knownBase != null) {
           const full = memWrite.mode === 'post' ? knownBase : knownBase + memWrite.disp;

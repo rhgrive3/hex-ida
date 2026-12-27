@@ -401,7 +401,10 @@ function aggregateUnionExtent(parameter) {
  */
 function collectFlattenLeaves(member, offset, abiFlen) {
   const classifiedMember = parameterClass(member);
-  if (classifiedMember.vector || (!classifiedMember.floating && classifiedMember.bits > XLEN)) {
+  // #10194 D4-001 (tests/phase6/abi/issue-5619-riscv-nested-aggregate-flattening.test.mjs):
+  // a 128-bit nested pair of doubles uses fa0/fa1. XLEN limits integer
+  // leaves, so test widths only after descending through the container.
+  if (classifiedMember.vector || (!classifiedMember.aggregate && !classifiedMember.floating && classifiedMember.bits > XLEN)) {
     return { state:'ineligible' };
   }
   if (!classifiedMember.aggregate) {

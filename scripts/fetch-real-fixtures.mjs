@@ -470,6 +470,10 @@ export async function fetchFixture(name, spec, {
   captureCacheIdentityImpl = captureFixtureCacheDirectoryIdentity,
   assertCacheIdentityImpl = assertFixtureCacheDirectoryIdentity,
 } = {}) {
+  // CLI-R9-003: the identity guard covers the cache directory itself,
+  // so a manifest entry must name an immediate child on either platform.
+  if (!spec.file || /[\\/]/.test(spec.file) || ['.', '..'].includes(spec.file) ||
+      path.win32.parse(spec.file).root) throw new Error(`${name}: invalid fixture filename`);
   const target = join(outputDirPath, spec.file);
   await ensureCacheDirImpl(outputDirPath, { containmentRoot: cacheContainmentRoot, create: false });
   try {

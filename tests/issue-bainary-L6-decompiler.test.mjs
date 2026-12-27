@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { buildSemanticModel } from '../js/blocks.js';
+import { getHexEngineExports, resetHexEngineForTest } from '../js/core/hex-engine-wasm.js';
+import { getFallbackCount } from '../js/core/wasm-telemetry.js';
 import { decompile } from '../js/decompile.js';
 import { decompile as baseDecompile } from '../js/decompile-base.js';
 import { idaStyleLines } from '../js/decompiler/ida-style.js';
@@ -157,4 +160,80 @@ test('decompile handles ObjC class method with allowGeneralObjcWasm without fall
   assert.equal(res.wasmAccelerated, true);
   assert.equal(res.legacyFallback, undefined);
   assert.match(res.pseudocode, /42|0x2a/i);
+});
+
+test('REG-AUTO-OBJC-C automatic ARM64 methods preserve the native getter, setter and category result', () => {
+  const manifest = JSON.parse(readFileSync(new URL('./fixtures/decomp-golden/manifest.json', import.meta.url)));
+  const jsBefore = getFallbackCount('decompile_result:js');
+  const rejectedBefore = getFallbackCount('decompile:unsupported_objc_name');
+  for (const [name, statement] of [
+    ['-[Foo count]', 'return *(uint32_t *)((uint64_t)a1 + *(int32_t *)unk_0);'],
+    ['-[Foo setCount:]', '*(uint32_t *)((uint64_t)a1 + *(int32_t *)unk_0) = a3;'],
+    ['-[Foo(Cat) p]', 'return 7;'],
+  ]) {
+    const entry = manifest.functions.find(row => row.name === name);
+    const addr = BigInt(entry.base);
+    const model = { architecture: 'arm64', instructions: entry.words_hex.map((word, row) =>
+      ({ word: Number(word), row, address: addr + BigInt(4 * row) })) };
+    const result = decompile(model, { name, addr, autoWasm: true });
+    const explicit = decompile(model, { name, addr, allowGeneralObjcWasm: true });
+    assert.equal(result.engine, 'wasm');
+    assert.equal(result.pseudocode, explicit.pseudocode);
+    assert.deepEqual(result.sourceMap, explicit.sourceMap);
+    assert.ok(result.lines.some(line => line.text === statement && line.address != null), result.pseudocode);
+  }
+  assert.equal(getFallbackCount('decompile:unsupported_objc_name'), rejectedBefore);
+  assert.equal(getFallbackCount('decompile_result:js'), jsBefore);
+});
+
+test('REG-AUTO-OBJC-C class methods respect manual mode, explicit opt-out and malformed names', () => {
+  const model = { architecture: 'arm64', name: '+[Counter value]', instructions: [
+    { row: 0, address: BASE, word: 0xd2800540, mn: 'mov', operands: 'x0, #42' },
+    { row: 1, address: BASE + 4n, word: 0xd65f03c0, mn: 'ret', operands: '' },
+  ] };
+  const automatic = decompile(model, { autoWasm: true });
+  assert.equal(automatic.engine, 'wasm');
+  assert.match(automatic.pseudocode, /return 42;/);
+  const multi = decompile(model, { autoWasm: true, name: '-[Counter(Fields) set:forKey:]' });
+  assert.equal(multi.engine, 'wasm');
+  assert.match(multi.pseudocode, /return 42;/);
+  const jsBefore = getFallbackCount('decompile_result:js');
+  for (const opts of [{ allowGeneralObjcWasm: false }, { objcSyntax: 'objc' },
+    { name: '-[Counter value' }, { name: '+[Counter\nvalue]' }, { name: '-[Counter set:forKey]' }]) {
+    assert.throws(() => decompile(model, { autoWasm: true, ...opts }),
+      { code: 'AUTO_WASM_REQUIRED', domain: 'decompile', operation: 'wasm_rejected' });
+  }
+  assert.equal(getFallbackCount('decompile_result:js'), jsBefore);
+  const manual = decompile(model, { _engine: 'auto' });
+  assert.equal(manual.engine, 'js');
+  assert.equal(manual.fallbackReason, 'wasm_rejected');
+  const explicit = decompile(model, { _engine: 'js', allowGeneralObjcWasm: true });
+  assert.equal(explicit.engine, 'js');
+  assert.equal(explicit.fallbackReason, 'wasm_disabled');
+});
+
+test('REG-AUTO-OBJC-C native resource rejection cannot retry with a JS-rewritten name', t => {
+  const name = '-[Counter update:]';
+  const model = makeModel(Array(8193).fill({ word: 0xd503201f }), { name });
+  resetHexEngineForTest();
+  t.after(resetHexEngineForTest);
+  const Native = WebAssembly.Instance;
+  const uploads = [];
+  try {
+    WebAssembly.Instance = function(module, imports) {
+      const ex = new Native(module, imports).exports;
+      return { exports: { ...ex, hex_engine_decompile_arm64(...args) {
+        uploads.push(new TextDecoder().decode(new Uint8Array(ex.memory.buffer, args[3], args[4])));
+        return ex.hex_engine_decompile_arm64(...args);
+      } } };
+    };
+    assert.ok(getHexEngineExports());
+  } finally {
+    WebAssembly.Instance = Native;
+  }
+  const before = getFallbackCount('decompile:wasm_status_3');
+  assert.throws(() => decompile(model, { autoWasm: true, allowGeneralObjcWasm: true }),
+    { code: 'AUTO_WASM_REQUIRED', domain: 'decompile', operation: 'wasm_rejected' });
+  assert.equal(getFallbackCount('decompile:wasm_status_3'), before + 1);
+  assert.deepEqual(uploads, [name]);
 });

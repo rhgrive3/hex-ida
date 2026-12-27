@@ -154,14 +154,14 @@ export function tokenize(src) {
     }
     if (ch === '"' || ch === "'") {
       const startLine = line;
-      i++;
+      const start = ++i;
       while (i < n && src[i] !== ch) {
         if (src[i] === '\\') { if (src[i + 1] === '\n') line++; i += 2; continue; }
         if (src[i] === '\n') break; // unterminated; stop at line end
         i++;
       }
       i++;
-      push('str', ch, startLine);
+      push('str', src.slice(start, i - 1), startLine);
       continue;
     }
     if (ch === '`') {
@@ -340,20 +340,24 @@ function findClockReads(tokens, match, depth) {
     const t = tokens[i];
     if (t.type !== 'name') continue;
     // X.now() / X?.now?.()
-    if ((t.value === 'Date' || t.value === 'performance') && accessor(tokens[i + 1]) && isName(tokens[i + 2], 'now')) {
-      let j = i + 3;
+    const bracketNow = isPunct(tokens[i + 1], '[') && tokens[i + 2]?.type === 'str'
+      && tokens[i + 2].value === 'now' && isPunct(tokens[i + 3], ']');
+    if ((t.value === 'Date' || t.value === 'performance') &&
+        (bracketNow || (accessor(tokens[i + 1]) && isName(tokens[i + 2], 'now')))) {
+      let j = i + (bracketNow ? 4 : 3);
       if (isPunct(tokens[j], '?.')) j++;
       if (isPunct(tokens[j], '(') && match[j] > 0 && match[j] === j + 1) {
         reads.push({ start: i, end: j + 1, kind: t.value === 'Date' ? 'Date.now' : 'performance.now' });
       }
       continue;
     }
-    if (t.value === 'Date' && isName(tokens[i - 1], 'new')) {
+    const ctor = isPunct(tokens[i - 1], '.') && isName(tokens[i - 2], 'globalThis') ? i - 3 : i - 1;
+    if (t.value === 'Date' && isName(tokens[ctor], 'new')) {
       const next = tokens[i + 1];
       if (isPunct(next, '(') && match[i + 1] === i + 2) {
-        reads.push({ start: i - 1, end: i + 2, kind: 'new Date' });
+        reads.push({ start: ctor, end: i + 2, kind: 'new Date' });
       } else if (!isPunct(next, '(') && !accessor(next)) {
-        reads.push({ start: i - 1, end: i, kind: 'new Date' });
+        reads.push({ start: ctor, end: i, kind: 'new Date' });
       }
       continue;
     }
@@ -432,7 +436,7 @@ function makeClassifier(tokens, struct) {
       if (!isCall) return false;
       // Math.max(…), Math.floor(…) and friends compute directly
       if (p.type === 'name' && isPunct(tokens[o - 2], '.') && isName(tokens[o - 3], 'Math')) return false;
-      if (p.type === 'name' && ['Number', 'BigInt', 'parseInt', 'parseFloat'].includes(p.value)) return false;
+      if (p.type === 'name' && ['Number', 'Boolean', 'BigInt', 'parseInt', 'parseFloat'].includes(p.value)) return false;
       return true;
     }
     return false;
@@ -617,6 +621,15 @@ function makeClassifier(tokens, struct) {
       const t = tokens[j];
       if (t.type !== 'name' || t.value !== name) continue;
       const prev = tokens[j - 1];
+      // TEST-R8-001: the second binding in let a = 1, b = Date.now()
+      // is local. Do not cross statement or enclosing group boundaries.
+      if (isPunct(prev, ',')) {
+        for (let k = j - 2; k >= fn.start && depth[k] >= depth[j]; --k) {
+          if (depth[k] !== depth[j]) continue;
+          if (isStatementTerminator(k, depth[j])) break;
+          if (isName(tokens[k], 'const') || isName(tokens[k], 'let') || isName(tokens[k], 'var')) return 'local';
+        }
+      }
       if (isName(prev, 'const') || isName(prev, 'let') || isName(prev, 'var') || isName(prev, 'function') || isName(prev, 'class')) return 'local';
     }
     return paramsOf(fn).has(name) ? 'param' : 'outer';

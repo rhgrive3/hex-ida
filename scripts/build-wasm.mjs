@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { compilerCommand } from '../tools/ci/compiler-cache.mjs';
 import { createWasmInventory, prepareWasmOutputs } from '../tools/ci/wasm-inventory.mjs';
@@ -165,12 +165,12 @@ const OPTIONAL_TARGET_SRCS = [
   'cpp/src/analysis/auto_phi.cpp',
   'cpp/src/analysis/auto_links.cpp',
   'cpp/src/analysis/auto_recognition.cpp',
-  'cpp/src/analysis/func_fingerprint_wasm.cpp',
+  'cpp/src/analysis/func_fingerprint.cpp',
   'cpp/src/analysis/jumptable_scanner.cpp',
   'cpp/src/analysis/abi_param_scanner.cpp',
   'cpp/src/analysis/const_table_scanner.cpp',
   'cpp/src/analysis/callgraph_metrics_wasm.cpp',
-  'cpp/src/analysis/behavior_classifier_wasm.cpp',
+  'cpp/src/analysis/behavior_classifier.cpp',
   'cpp/src/analysis/x86_64_rmw_scanner.cpp',
   'cpp/src/analysis/objc_swift_metadata_scanner.cpp',
   // v6 Beyond-IDA C++20 modules (Tracks 1-5)
@@ -198,7 +198,6 @@ const OPTIONAL_TARGET_SRCS = [
 
 const OPTIONAL_RUNTIME_SRCS = [
   'cpp/src/engine_runtime.cpp',
-  'cpp/src/runtime/engine_runtime.cpp',
 ];
 
 // REG-WASM-SIZE-HEADROOM: the 4 MiB raw cap was hit twice (PR #10016: 4,194,430
@@ -394,7 +393,6 @@ function buildHexEngineUnified(tmpDir) {
   }
   // Phase 6b: legacy specialized passes (kPasses[0..11], arm64_general_emit) are retired;
   // only cpp/src/decompiler/passes/arm64_ir_pipeline.cpp is explicitly listed in HEX_ENGINE_CPP_SRCS.
-  const hasDecompPasses = true;
   for (const rel of OPTIONAL_RUNTIME_SRCS) {
     const abs = path.join(ROOT, rel);
     if (fs.existsSync(abs)) {
@@ -630,7 +628,6 @@ function buildHexEngineUnified(tmpDir) {
     '-fno-rtti',
     '-mbulk-memory',
     '-DHEX_UNIFIED_WASM=1',
-    ...(hasDecompPasses ? ['-DHEX_HAS_DECOMP_PASSES=1'] : []),
     `-I${path.join(ROOT, 'cpp/include')}`,
     `-I${path.join(ROOT, 'cpp/src')}`,
   ];
@@ -1035,7 +1032,7 @@ function verifyFrozenToolchainVersions() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (import.meta.main) {
   verifyFrozenToolchainVersions();
 
   const tmpDir = path.join(ROOT, '.wasm-build-tmp');
@@ -1043,10 +1040,20 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   if(inventoryPath){
     if(!path.isAbsolute(inventoryPath))throw Error('inventory path must be absolute');
     if(fs.existsSync(inventoryPath))throw Error('inventory output already exists');
-    prepareWasmOutputs(ROOT);
   }
-  fs.mkdirSync(tmpDir, { recursive: true });
+  // #10194 CLI-R10-001: lock before clearing shared outputs. An overlapping
+  // build cannot remove the owner's scratch files (tests/ci/issue-10194-build-audit.test.mjs).
   try {
+    fs.mkdirSync(tmpDir);
+  } catch (error) {
+    // #10196: never remove a concurrent builder's scratch directory.
+    if (error.code === 'EEXIST') {
+      console.error('Check for a running WASM build. Only if none is active, remove the stale directory and retry:', tmpDir);
+    }
+    throw error;
+  }
+  try {
+    if (inventoryPath) prepareWasmOutputs(ROOT);
     const built=[];
     for (const target of LEGACY_C_TARGETS) {
       if(buildLegacyCTarget(target, tmpDir))built.push(target.name);

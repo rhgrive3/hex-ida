@@ -620,7 +620,12 @@ struct SsaSolverCtx {
       return;
     }
     if (!valid_val(val)) return;
-    const IrType deref_ty = valid_val(base) ? deref_pointer_type(type_at(base)) : IrType::unknown();
+    // PR #10194 D4-R8-001. LDR W0,[X0,#16] through int ** reads a
+    // word. Only a full pointer at the base has the declared pointee
+    // type (test_ir_ssa_types_native.cpp, test_pointer_load_width_and_offset).
+    const bool direct_pointer = valid_val(base) && extra_off == 0 && ins.mem_bytes == 8u &&
+                                !(ins.mem_flags & IR_MEM_FP_SIMD);
+    const IrType deref_ty = direct_pointer ? deref_pointer_type(type_at(base)) : IrType::unknown();
     if (!deref_ty.is_unknown()) {
       constrain(val, deref_ty, TypeSource::INFERRED);
     } else if (!is_store || type_at(val).is_unknown()) {
@@ -630,8 +635,11 @@ struct SsaSolverCtx {
       // the wider incoming GP register (OP_PARAM or OP_CALLEE_SAVED), that
       // store cannot determine the incoming register's width (PR #10061 Devin review:
       // `strb w19, [x0]; mov x0, x19; ret` with x19=0x1234 expected 0x1234, got 0x34).
+      // ARM64-ABI-R2-C01: a 64-bit copy of x1 can itself be returned.
+      // A STRB must not reduce that copy from 0x1234 to 0x34
+      // (test_ir_ssa_types_native.cpp, test_narrow_store_of_copy).
       if (is_store && is_scalar_int(access_ty) && access_ty.bit_width < source.width &&
-          (source.op == OP_PARAM || source.op == OP_CALLEE_SAVED) &&
+          (source.op == OP_PARAM || source.op == OP_CALLEE_SAVED || source.op == OP_COPY) &&
           source.reg_class == REG_CLASS_GP &&
           (value_read_wider(val, access_ty.bit_width) || value_in_call_snap(val))) {
         return;

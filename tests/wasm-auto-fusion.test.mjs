@@ -541,3 +541,143 @@ test('REG-FIELD-PACKED: compact verification plans and decisions preserve every 
     }
   } finally { ex.hex_engine_scratch_reset(); }
 });
+
+test('REG-SITE-SHORTLIST groups full-width sites before reading owners when the target class is absent',()=>{
+  const fields=new FieldIndex(null), base=0xfff8000000000000n;
+  const sites=Array.from({length:110},(_,i)=>({addr:base+BigInt(i),kind:i%2?'load':'store'}));
+  for (const {addr} of sites) fields.methodOwner.set(String(addr),[{className:'A'},{className:'B'}]);
+  sites.push({addr:base+109n},{addr:base+109n},{addr:base+110n},{addr:base+111n});
+  const program={functionStartOf:addr=>addr===base+110n?null:addr===base+111n?base+110n:addr};
+  const expected=groupSites(sites,program,fields,null);
+  const seen=[], get=fields.methodOwner.get.bind(fields.methodOwner);
+  fields.methodOwner.get=key=>{seen.push(key);return get(key);};
+  const actual=autoEvidence.location.groupSites(sites,program,fields,null);
+  assert.deepEqual(actual,expected);
+  assert.equal(actual[0].stores,2);
+  assert.equal(actual[0].addrs.length,1);
+  assert.equal(actual[0].owner.ambiguous,true);
+  assert.equal(seen.length,40);
+});
+
+test('REG-SITE-SHORTLIST preserves custom owner calls and foreign identities',()=>{
+  const calls=[], fields={ownersOf(addr){calls.push(addr);return [];},ownerOf:()=>null};
+  const sites=[-1n,0n,1n,0x10000000000000000n,0xffffffffffffffffn,1n].map(addr=>({addr}));
+  const program={functionStartOf:addr=>addr};
+  const loc=autoEvidence.location;
+  assert.deepEqual(loc.groupSites(sites,program,fields,null),groupSites(sites,program,fields,null));
+  assert.deepEqual(calls,sites.slice(0,-1).map(s=>s.addr));
+  const custom={functionStartOf:addr=>addr===1n?'X':null};
+  assert.deepEqual(loc.groupSites(sites,custom,null,'C'),groupSites(sites,custom,null,'C'));
+  assert.deepEqual(loc.groupSites([],program,null,null),[]);
+});
+
+test('REG-SITE-SHORTLIST rejects reserved bits and out-of-range packed IDs on dirty scratch',()=>{
+  const ex=getHexEngineExports(), words=52+14*2, bytes=words*8, ptr=ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const d=new Float64Array(ex.memory.buffer,ptr,words);
+    const run=(cmd,input,m=0,size=bytes)=>{
+      d.fill(NaN);
+      d.set(input,words-input.length);
+      return ex.hex_auto_fusion(ptr,size,cmd,2,m);
+    };
+    for (const flag of [4,32,-1,0.5,NaN]) assert.notEqual(run(28,[0,0,0,0,0,flag]),0);
+    assert.notEqual(run(28,[0,0,0,0,0,0],2),0);
+    assert.notEqual(run(28,[0,0,0,0,0,0],1,bytes-8),0);
+    assert.equal(run(28,[0,0,0,0,1,16]),0);
+    assert.deepEqual([...d.slice(52,59)],[0,0,0,2**32+65536,0,0,0]);
+    for (const key of [NaN,-1,2,0.5,2*65536,2**33]) assert.notEqual(run(29,[0,0,0,0,key,0,0]),0);
+    assert.equal(run(29,[0,0,0,0,2**32+65536,0,0]),0);
+    assert.equal(d[0],1);
+    assert.equal(d[52+8],1);
+    assert.equal(d[52+9],1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-SITE-OWNER-FUSION resolves and groups sites in resident memory without a JS owner column',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const start=0xfff8000000000010n;
+  const sym=new SymbolIndex({funcs:BigUint64Array.from({length:110000},(_,i)=>start+16n*BigInt(i))});
+  const source=new ProgramIndex({},sym,null);
+  const {program}=autoIndices(source,sym);
+  const fields=new FieldIndex(null);
+  fields.methodOwner.set(String(start),[{className:'Box'}]);
+  const sites=[-4,0,4,4,16,2,32,24,48].map((v,i)=>({addr:start+BigInt(v),kind:i%2?'load':'store'}));
+  for (const cls of [null,'Box']) {
+    const expected=groupSites(sites,source,fields,cls);
+    const before=getWasmCallCount('auto_structure.51'),previous=getWasmCallCount('auto_structure.39');
+    assert.deepEqual(autoEvidence.location.groupSites(sites,program,fields,cls),expected);
+    assert.equal(getWasmCallCount('auto_structure.51')-before,1);
+    assert.equal(getWasmCallCount('auto_structure.39'),previous);
+  }
+  const ex=getHexEngineExports(), words=10+2+104+28, bytes=words*4;
+  ex.hex_engine_scratch_reset();
+  try {
+    const ptr=ex.hex_engine_scratch_alloc(bytes);
+    const d=new Uint32Array(ex.memory.buffer,ptr,words);
+    d.fill(0);
+    const run=(size=bytes,n=1)=>ex.hex_auto_structure(ptr,size,51,n,1,0);
+    assert.notEqual(run(bytes-8),0);
+    assert.notEqual(run(bytes,0),0);
+    d[words-2]=2;
+    assert.notEqual(run(),0);
+    d[words-2]=1;
+    assert.equal(run(),0);
+    assert.equal(d[10],1);
+    assert.equal(new Float64Array(d.buffer,ptr+bytes-8,1)[0],16);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('C9-001 invalid probabilities and odds cannot confirm a candidate', () => {
+  const ex = getHexEngineExports(), bytes = 52 * 8, ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const d = new Float64Array(ex.memory.buffer, ptr, 52);
+    for (const cmd of [1, 6]) {
+      function decide(top, rival, probability, identifying = 1, verified = 1) {
+        d.fill(0);
+        d.set([top, Number(rival !== null), rival ?? NaN, probability, identifying, verified, 14, 0, 0, -1]);
+        assert.equal(ex.hex_auto_fusion(ptr, bytes, cmd, 0, 0), 0);
+        return [d[0], d[4], d[1], d[2]];
+      }
+      assert.deepEqual(decide(4, null, 0.99), [3, 0, Infinity, Infinity]);
+      assert.deepEqual(decide(4, 0, 0.99).slice(0, 2), [3, 0]);
+      assert.deepEqual(decide(4, 0, 1.01).slice(0, 2), [0, 8]);
+      for (const bad of [NaN, Infinity, -Infinity]) {
+        assert.deepEqual(decide(4, 0, 1, bad).slice(0, 2), [1, 1]);
+        assert.deepEqual(decide(4, 0, 1, 1, bad).slice(0, 2), [2, 2]);
+        assert.deepEqual(decide(4, 0, bad).slice(0, 2), [0, 8]);
+        assert.deepEqual(decide(bad, null, 1), [1, 16, -Infinity, 0]);
+        assert.deepEqual(decide(4, bad, 1), [1, 16, -Infinity, 0]);
+        assert.deepEqual(decide(bad, 0, bad), [0, 24, -Infinity, 0]);
+      }
+    }
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('C9-002 calibration uses only finite pairs and reports an empty curve as uncalibrated', () => {
+  const point = (score, observed) => ({ score, observed });
+  const bad = [point(NaN, 1), point(0.25, NaN), point(0.5, Infinity), point(-Infinity, 0)];
+  for (const calibration of [bad, [...bad, point(1, 0.9)], [point(0, 0.2), ...bad, point(1, 1)],
+    [point(1, 1), ...bad, point(0, 0.2)], [point(0.25, 0.8), point(0.25, 0.1)]]) {
+    const opts = { prior: 0.25, calibration };
+    const actual = autoEvidence.fuse([], opts), expected = manualEvidence.fuse([], opts);
+    close(actual.probability, expected.probability);
+    assert.equal(actual.calibrated, expected.calibrated);
+    assert.equal(autoEvidence.stars(actual), manualEvidence.stars(expected));
+  }
+});
+
+test('C9-007 an invalid compare count cannot bypass the per-location cap of four', () => {
+  const ex = getHexEngineExports(), words = 52 + 4 * 15, ptr = ex.hex_engine_scratch_alloc(words * 8);
+  try {
+    const d = new Float64Array(ex.memory.buffer, ptr, words);
+    for (const bad of [NaN, Infinity, -Infinity]) {
+      d.fill(0);
+      [bad, 100, 100, 3].forEach((count, i) => d.set([i === 3 ? 2 : 1, 0, i, 1, count], 52 + 15 * i));
+      assert.equal(ex.hex_auto_fusion(ptr, words * 8, 9, 4, 0), 0);
+      assert.equal(d[52 + 13], 4);
+      assert.deepEqual([0, 1, 2, 3].map(i => d[52 + 15 * i + 14]), [0, 4, 0, 3]);
+    }
+  } finally { ex.hex_engine_scratch_reset(); }
+});

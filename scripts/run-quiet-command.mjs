@@ -67,7 +67,7 @@ function ownsPosixProcessGroup(child) {
   return process.platform !== 'win32' && Number.isInteger(child?.pid) && child.pid > 0;
 }
 
-function signalOwnedProcessTree(child, signal) {
+export function signalOwnedProcessTree(child, signal) {
   if (ownsPosixProcessGroup(child)) {
     try {
       process.kill(-child.pid, signal);
@@ -167,7 +167,37 @@ function createTerminationController(child, { graceMs, forceSettleMs }) {
   return Object.freeze({ requestedPromise, settledStatus, request, stop });
 }
 
+// CLI-01 / CLI-R9-002 (issue-9301 test). One handler per runner, even
+// when the pool owns many detached process groups. No launches after abort.
+export async function runCommandLine(run) {
+  const controller = new AbortController();
+  const interrupt = signal => controller.abort(signal);
+  process.on('SIGINT', interrupt);
+  process.on('SIGTERM', interrupt);
+  try {
+    const result = await run(options => runQuietCommand({ ...options, signal:controller.signal }));
+    const signal = controller.signal.reason ?? result.signal;
+    if (signal && os.constants.signals[signal]) process.exitCode = 128 + os.constants.signals[signal];
+    else if (!result.ok) process.exitCode = result.status || 1;
+  } finally {
+    process.off('SIGINT', interrupt);
+    process.off('SIGTERM', interrupt);
+  }
+}
+
+async function waitForTree(child, controller, signal) {
+  signal?.addEventListener('abort', controller.request);
+  try {
+    const status = await Promise.race([waitForChild(child), controller.requestedPromise]);
+    return status ?? await controller.settledStatus;
+  } finally {
+    signal?.removeEventListener('abort', controller.request);
+    controller.stop();
+  }
+}
+
 export async function runQuietCommand({
+  signal,
   label,
   command,
   args = [],
@@ -183,13 +213,18 @@ export async function runQuietCommand({
   forceSettleMs = DEFAULT_FORCE_SETTLE_MS,
 } = {}) {
   if (!label || !command) throw new TypeError('label and command are required');
+  if (signal?.aborted) return { ok:false, signal:signal.reason, status:null, durationMs:0 };
+  const limits = {
+    graceMs: Math.max(0, Number(terminationGraceMs) || 0),
+    forceSettleMs: Math.max(0, Number(forceSettleMs) || 0),
+  };
   const selectedMode = String(env.HEX_TEST_OUTPUT ?? '').trim().toLowerCase();
   const verbose = selectedMode === 'verbose' || selectedMode === 'full';
   const started = process.hrtime.bigint();
 
   if (verbose) {
-    const child = spawnImpl(commandForPlatform(command), args, { cwd, env, stdio: 'inherit' });
-    const status = await waitForChild(child);
+    const child = spawnImpl(commandForPlatform(command), args, { cwd, env, stdio: 'inherit', detached:process.platform !== 'win32' });
+    const status = await waitForTree(child, createTerminationController(child, limits), signal);
     if (status.error) throw status.error;
     return Object.freeze({
       ok: status.code === 0,
@@ -276,11 +311,8 @@ export async function runQuietCommand({
     throw error;
   }
 
-  const childStatus = waitForChild(child);
-  terminationController = createTerminationController(child, {
-    graceMs: Math.max(0, Number(terminationGraceMs) || 0),
-    forceSettleMs: Math.max(0, Number(forceSettleMs) || 0),
-  });
+  terminationController = createTerminationController(child, limits);
+  const childStatus = waitForTree(child, terminationController, signal);
   if (logError) terminationController.request();
 
   if (child.stdout) sources.add(child.stdout);
@@ -307,14 +339,7 @@ export async function runQuietCommand({
   capture(child.stdout, '');
   capture(child.stderr, '[stderr] ');
 
-  const firstOutcome = await Promise.race([
-    childStatus.then((status) => ({ kind: 'child', status })),
-    terminationController.requestedPromise.then(() => ({ kind: 'termination' })),
-  ]);
-  const status = firstOutcome.kind === 'termination'
-    ? await terminationController.settledStatus
-    : firstOutcome.status;
-  terminationController.stop();
+  const status = await childStatus;
   const controlledError = firstInfrastructureKind === 'pipe'
     ? firstInfrastructureError
     : status.error;
@@ -379,8 +404,7 @@ export async function runQuietCommand({
 
 async function main() {
   const parsed = parseQuietCommandArgs(process.argv.slice(2));
-  const result = await runQuietCommand(parsed);
-  if (!result.ok) process.exitCode = result.status || 1;
+  await runCommandLine(run => run(parsed));
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

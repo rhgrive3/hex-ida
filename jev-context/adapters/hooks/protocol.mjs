@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-
-const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4));
+import { acquireLock, releaseLock } from "../../core/file-lock.mjs";
 
 /**
  * Maximum raw hook stdin accepted before JSON parsing. The 1 MiB envelope is
@@ -9,30 +8,6 @@ const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4));
  * budget, while bounding the host payload before the parser can materialize it.
  */
 export const MAX_HOOK_INPUT_BYTES = 1024 * 1024;
-
-function acquireSessionLock(lockPath, { timeoutMs = 1000 } = {}) {
-  const deadline = Date.now() + timeoutMs;
-  while (true) {
-    try {
-      const fd = fs.openSync(lockPath, "wx", 0o600);
-      fs.writeFileSync(fd, `${process.pid} ${Date.now()}\n`);
-      return fd;
-    } catch (error) {
-      if (!error || error.code !== "EEXIST") return null;
-      if (Date.now() >= deadline) return null;
-      // Do not try to reap a "stale" lock here. An unlink-after-stat scheme has
-      // an ABA race where one waiter can delete a different process's newly
-      // acquired lock. A leftover lock therefore degrades to the safe path
-      // below (no persisted observation) until an operator clears it.
-      Atomics.wait(LOCK_SLEEP, 0, 0, Math.min(10, Math.max(1, deadline - Date.now())));
-    }
-  }
-}
-
-function releaseSessionLock(lockPath, fd) {
-  try { fs.closeSync(fd); } catch { /* ignore */ }
-  try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
-}
 
 /**
  * Shared hook protocol for hosts whose extension point is an external command
@@ -137,7 +112,7 @@ export function createSessionStore(options = {}) {
     }
   }
 
-  function save(state) {
+  function saveUnlocked(state) {
     if (!filePath) return { saved: false };
     try {
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -173,7 +148,7 @@ export function createSessionStore(options = {}) {
     }
 
     const lockPath = `${filePath}.lock`;
-    const lock = acquireSessionLock(lockPath, { timeoutMs: options.lockTimeoutMs || 1000 });
+    const lock = acquireLock(lockPath, { timeoutMs: options.lockTimeoutMs || 1000 });
     if (lock == null) {
       const error = new Error(`jev session store lock unavailable: ${lockPath}`);
       error.code = "JEV_SESSION_STORE_LOCK_UNAVAILABLE";
@@ -190,7 +165,7 @@ export function createSessionStore(options = {}) {
       const items = [...existing, appended];
       if (items.length > maxItems) items.splice(0, items.length - maxItems);
       state[key] = items;
-      const saved = save(state);
+      const saved = saveUnlocked(state);
       if (!saved.saved) {
         const error = new Error(`jev session store save failed: ${filePath}`);
         error.code = "JEV_SESSION_STORE_SAVE_FAILED";
@@ -198,7 +173,7 @@ export function createSessionStore(options = {}) {
       }
       return items;
     } finally {
-      releaseSessionLock(lockPath, lock);
+      releaseLock(lockPath, lock);
     }
   }
 
@@ -225,14 +200,33 @@ export function createSessionStore(options = {}) {
     return counts;
   }
 
-  function clear() {
-    if (!filePath) return { cleared: false };
+  // #10194 CLI-R3-005 (tests/audit-track-r2-06-jev-context.test.mjs):
+  // serialize clear and direct save with remember. As with remember,
+  // never reap session locks: an age check cannot prove ownership.
+  function mutate(operation, failure) {
+    if (!filePath) return failure;
+    const lockPath = `${filePath}.lock`;
+    let lock;
     try {
-      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-      return { cleared: true };
+      fs.mkdirSync(path.dirname(filePath), { recursive:true });
+      lock = acquireLock(lockPath, { timeoutMs:options.lockTimeoutMs || 1000 });
+      return lock == null ? failure : operation();
     } catch {
-      return { cleared: false };
+      return failure;
+    } finally {
+      releaseLock(lockPath, lock);
     }
+  }
+
+  function save(state) {
+    return mutate(() => saveUnlocked(state), { saved:false });
+  }
+
+  function clear() {
+    return mutate(() => {
+      fs.rmSync(filePath, { force:true });
+      return { cleared:true };
+    }, { cleared:false });
   }
 
   return { load, save, remember, recent, digestCounts, clear };

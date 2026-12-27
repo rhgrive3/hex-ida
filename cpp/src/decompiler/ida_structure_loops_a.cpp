@@ -1,4 +1,5 @@
 #include "ida_structure_common.hpp"
+#include "ida_style_common.hpp"
 
 namespace hex_struct {
 
@@ -229,8 +230,8 @@ bool pass_clean_empty_branches(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<Wor
       int32_t elif_close = find_block_close(dst.data, dst.len, static_cast<uint32_t>(close));
       if (elif_close >= 0 && dst[elif_close].code.eq_c("}")) {
         Str n1 = ctx.negate(cond);
-        bool w1 = n1.find_c("||") >= 0 || n1.find_c("&&") >= 0;
-        bool w2 = cond2.find_c("||") >= 0 || cond2.find_c("&&") >= 0;
+        bool w1 = needs_logical_group(n1) || n1.find_c("||") >= 0 || n1.find_c("&&") >= 0;
+        bool w2 = needs_logical_group(cond2) || cond2.find_c("||") >= 0 || cond2.find_c("&&") >= 0;
         StrBuf sb;
         sb.push_c(ctx.arena, "if (");
         if (w1) sb.push_ch(ctx.arena, '(');
@@ -516,8 +517,8 @@ bool pass_merge_nested_if(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>
     if (inner_close < 0 || inner_close >= close || !rs[inner_close].code.eq_c("}")) continue;
     if (next_non_blank(rs.data, static_cast<uint32_t>(close), static_cast<uint32_t>(inner_close) + 1u) >= 0) continue;
 
-    bool w1 = cond1.find_c("||") >= 0;
-    bool w2 = cond2.find_c("||") >= 0;
+    bool w1 = needs_logical_group(cond1) || cond1.find_c("||") >= 0;
+    bool w2 = needs_logical_group(cond2) || cond2.find_c("||") >= 0;
     bool o0v = is_verbose_o0_expr(cond1) || is_verbose_o0_expr(cond2);
     if (cond1.n + (w1 ? 2u : 0u) + cond2.n + (w2 ? 2u : 0u) + 4u > (o0v ? 240u : 104u)) continue;
 
@@ -658,6 +659,31 @@ bool pass_simplify_while_one(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkR
       }
     }
 
+    // C7-005 (test_part3_c7_native): moving if (x == 0) break;
+    // after the closing brace loses a body-local int x (or binds an
+    // unrelated outer x). The same applies to a moved return sequence.
+    auto tail_uses_local = [&](uint32_t start, uint32_t end) {
+      for (uint32_t j = i + 1u; j < start; ++j) {
+        if (work[j].blank || work[j].indent != ind + 1u) continue;
+        Str decl = work[j].code;
+        if (!is_simple_decl_code(decl)) continue;
+        // Ignore a single initializer. For multiple declarators consider
+        // every identifier, since another declaration may follow a comma.
+        int32_t eq = decl.find_char('=');
+        if (eq >= 0 && decl.find_char(',') < 0) decl = decl.slice(0, eq);
+        for (uint32_t pos = 0; pos < decl.n; ) {
+          if (!is_ident_start(decl.p[pos])) { ++pos; continue; }
+          uint32_t begin = pos++;
+          while (pos < decl.n && is_word(decl.p[pos])) ++pos;
+          Str token = decl.slice(begin, pos);
+          for (uint32_t k = start; k < end; ++k) {
+            if (!work[k].blank && expr_has_ident(work[k].code, token)) return true;
+          }
+        }
+      }
+      return false;
+    };
+
     // 3. Tail break -> do-while
     int32_t last = prev_non_blank(work.data, close - 1);
     if (last > static_cast<int32_t>(i + 1u)) {
@@ -670,7 +696,8 @@ bool pass_simplify_while_one(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkR
             static_cast<int32_t>(tm.end_idx) == last) {
           int32_t prev_b = prev_non_blank(work.data, cand - 1);
           if (prev_b > static_cast<int32_t>(i) && !is_label_code(work[prev_b].code) &&
-              !has_loop_level_continue(work.data, i + 1u, static_cast<uint32_t>(cand))) {
+              !has_loop_level_continue(work.data, i + 1u, static_cast<uint32_t>(cand)) &&
+              !tail_uses_local(cand, tm.end_idx + 1u)) {
             Str neg = ctx.negate(tm.cond);
             StrBuf sb; sb.push_c(ctx.arena, "} while ("); sb.push_str(ctx.arena, neg); sb.push_c(ctx.arena, ");");
             work[i] = clone_rec_code(work[i], str_c("do {"));
@@ -699,7 +726,8 @@ bool pass_simplify_while_one(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkR
           int32_t prev_b = prev_non_blank(work.data, ifs - 1);
           if (prev_b > static_cast<int32_t>(i) && !is_label_code(work[prev_b].code) &&
               !has_loop_level_continue(work.data, i + 1u, static_cast<uint32_t>(ifs)) &&
-              !has_loop_level_break(work.data, i + 1u, static_cast<uint32_t>(ifs))) {
+              !has_loop_level_break(work.data, i + 1u, static_cast<uint32_t>(ifs)) &&
+              !tail_uses_local(ifs, trm.end_idx + 1u)) {
             Str neg = ctx.negate(trm.cond);
             StrBuf sb; sb.push_c(ctx.arena, "} while ("); sb.push_str(ctx.arena, neg); sb.push_c(ctx.arena, ");");
             out.len = 0u;
@@ -1062,6 +1090,112 @@ bool pass_while_to_for(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>& o
   return true;
 }
 
+// #10201 (test_part3_c7_native, ida-structure.test.mjs): <% and %>
+// open and close C blocks. A uint32_t i in such a block can hide a
+// volatile uint8_t parameter. Reject alternate tokens, line splices,
+// unmasked comments and directives the brace scan cannot interpret.
+static bool unresolved_do_scope(Str code) {
+  return code.find_c("<%") >= 0 || code.find_c("%>") >= 0 || code.find_c("%:") >= 0 ||
+         code.find_c("??") >= 0 || code.find_char('#') >= 0 || code.find_char('\\') >= 0 ||
+         code.find_c("/*") >= 0 || code.find_c("*/") >= 0 || code.find_c("//") >= 0 ||
+         code.find_char('\n') >= 0 || code.find_char('\r') >= 0;
+}
+
+// #10201 r5063521973 (test_part3_c7_native, part3-c6.test.mjs): a
+// lower-indented case label does not end the scope of uint8_t i. Using
+// the shadowed uint32_t parameter would let i = 256 skip work(0).
+// Walk lexical braces backwards. Require a unique, unambiguous declaration
+// or a signature parameter with no possible intervening declaration.
+static uint32_t do_integer_type_at(StructCtx& ctx, const AVec<WorkRec>& rs, int32_t at, Str name) {
+  uint32_t closed = 0u, local = 0u;
+  for (int32_t k = at - 1; k >= 0; --k) {
+    if (rs[k].blank) continue;
+    const Str code = rs[k].code;
+    // A local typedef can change the meaning of a familiar integer alias.
+    if (unresolved_do_scope(code) || code.has_word(str_c("typedef"))) return 0u;
+    if (code.has_word(name)) {
+      if (closed || local || code.find_char(';') != static_cast<int32_t>(code.n - 1u)) return 0u;
+      const auto decl = hex_style::parse_decl(code);
+      if (!decl.valid || !decl.name.eq(name)) return 0u;
+      local = do_integer_info(decl.type);
+      if (!local) return 0u;
+    }
+    // Only canonical block edges (including "} else {") are understood.
+    for (uint32_t p = code.n; p > 0u; --p) {
+      if (code.p[p - 1u] == '}') {
+        if (p != 1u) return 0u;
+        ++closed;
+      } else if (code.p[p - 1u] == '{') {
+        if (p != code.n) return 0u;
+        if (closed) --closed;
+      }
+    }
+  }
+  if (closed) return 0u;
+  const auto& stats = ctx.get_ident_stats(rs.data, rs.len);
+  const int32_t idx = stats.find(name);
+  const uint32_t param = idx >= 0 ? stats.entries[idx].param_info : 0u;
+  if (local && param) return 0u;
+  return local ? local : param;
+}
+
+// #10201 (test_part3_c7_native, ida-structure.test.mjs): moving --i
+// past a body-local i changes its binding. Admit only a straight-line
+// sequence of ordinary calls and assignments before the unconditional
+// step. A declaration, label or unrecognized statement blocks the move.
+static bool do_body_allows_step(const WorkRec* rs, int32_t begin, int32_t end) {
+  for (int32_t k = begin; k < end; ++k) {
+    if (rs[k].blank) continue;
+    const Str c = rs[k].code;
+    if (c.empty() || !is_ident_start(c.p[0]) || !c.ends_with_c(";") ||
+        c.find_char(';') != static_cast<int32_t>(c.n - 1u) || unresolved_do_scope(c) ||
+        c.find_char('{') >= 0 || c.find_char('}') >= 0 || is_simple_decl_code(c)) return false;
+    uint32_t p = 1u;
+    while (p < c.n && is_word(c.p[p])) ++p;
+    if (starts_with_ctrl_word(c)) return false;
+    const Str rest = c.slice(p, c.n - 1u).trim();
+    if (rest.starts_with_c("(") && match_paren(rest, 0u) == static_cast<int32_t>(rest.n - 1u)) {
+      // #10201 (part3-c6.test.mjs): counter_t(i); can declare a new i.
+      // Without typedef information, accept only arguments that cannot
+      // start a parenthesized declarator, such as work(+i) or work(p, i).
+      const Str args = rest.slice(1u, rest.n - 1u).trim();
+      if (args.empty() || is_digit(args.p[0]) || args.p[0] == '+' || args.p[0] == '-') continue;
+      uint32_t first = 0u;
+      while (first < args.n && is_word(args.p[first])) ++first;
+      if (first && args.slice(first, args.n).trim_start().starts_with_c(",")) continue;
+      return false;
+    }
+    if (!rest.starts_with_c("=") && !rest.starts_with_c("+=") && !rest.starts_with_c("-=")) return false;
+  }
+  return true;
+}
+
+// #10201 (ida-structure.test.mjs): i -= delta cannot leave delta's scope.
+// Keep the original arithmetic for literal steps. Only an unsuffixed int
+// unit permits ++/-- here: i = INT32_MAX; i = i + 1U uses unsigned addition.
+static Str do_header_step(VolatileArena& arena, const SimpleStep& step) {
+  const Str expr = step.expr;
+  if (expr.starts_with_c("++") || expr.starts_with_c("--") ||
+      expr.ends_with_c("++") || expr.ends_with_c("--")) return expr;
+  Str op = expr.slice(step.var_name.n, expr.n).trim();
+  if (op.starts_with_c("+=") || op.starts_with_c("-=") || op.starts_with_c("*="))
+    return is_int_lit_token(op.slice(2u, op.n)) ? expr : Str{};
+  if (op.starts_with_c("<<=") || op.starts_with_c(">>="))
+    return is_int_lit_token(op.slice(3u, op.n)) ? expr : Str{};
+  if (!op.starts_with_c("=")) return {};
+  const Str rhs = op.slice(1u, op.n).trim();
+  if (rhs.n <= step.var_name.n || !rhs.slice(0u, step.var_name.n).eq(step.var_name)) return {};
+  op = rhs.slice(step.var_name.n, rhs.n).trim();
+  if (!op.starts_with_c("+") && !op.starts_with_c("-")) return {};
+  const Str imm = op.slice(1u, op.n).trim();
+  if (!is_int_lit_token(imm)) return {};
+  if (!imm.eq_c("1")) return expr;
+  StrBuf sb;
+  sb.push_c(arena, op.p[0] == '+' ? "++" : "--");
+  sb.push_str(arena, step.var_name);
+  return sb.view();
+}
+
 // ============================================================================
 // Pass 9: pass_do_while_to_for
 // ============================================================================
@@ -1083,39 +1217,33 @@ bool pass_do_while_to_for(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>
     if (step_idx <= static_cast<int32_t>(i) || work[step_idx].indent != ind + 1u) continue;
 
     SimpleStep step{};
-    bool has_step = parse_simple_step(work[step_idx].code, &step);
     int32_t extra_drop_idx = -1;
-    if (!has_step) {
-      SimpleInit si{};
-      if (parse_simple_init(work[step_idx].code, &si) && is_single_ident(si.rhs) &&
-          !si.rhs.eq(si.var_name) && expr_has_ident(cond, si.var_name)) {
-        const IdentStats& stats = ctx.get_ident_stats(rs.data, rs.len);
-        int32_t pnb = prev_non_blank(work.data, step_idx - 1);
-        if (stats.count_of(si.rhs) == 2u && !stats.is_addr_taken(si.rhs) &&
-            (pnb < 0 || !is_label_code(work[pnb].code))) {
-          uint32_t back = 0u;
-          for (int32_t k = step_idx - 1; k > static_cast<int32_t>(i) && back < 4u; --k) {
-            if (work[k].blank) continue;
-            ++back;
-            if (work[k].indent != ind + 1u || is_label_code(work[k].code)) break;
-            SimpleInit ti{};
-            if (!parse_simple_init(work[k].code, &ti)) break;
-            if (ti.var_name.eq(si.rhs)) {
-              int32_t tp = prev_non_blank(work.data, k - 1);
-              if (tp >= 0 && is_label_code(work[tp].code)) break;
-              StrBuf cs; cs.push_str(ctx.arena, si.var_name); cs.push_c(ctx.arena, " = "); cs.push_str(ctx.arena, ti.rhs); cs.push_ch(ctx.arena, ';');
-              if (parse_simple_step(cs.view(), &step)) { has_step = true; extra_drop_idx = k; }
-              break;
-            }
-            if (!is_pure_scalar_assign(ti) || ti.var_name.eq(si.var_name) || expr_has_ident(ti.rhs, si.rhs)) break;
-          }
-        }
-      }
+    Str copy_temp{};
+    if (!parse_simple_step(work[step_idx].code, &step)) {
+      // #10201 (ida-structure.test.mjs): only fold adjacent copies.
+      // A later write could change the operands of a deferred increment.
+      SimpleInit copy{}, update{};
+      const int32_t prev = prev_non_blank(work.data, step_idx - 1);
+      if (prev <= static_cast<int32_t>(i) || work[prev].indent != ind + 1u ||
+          !parse_simple_init(work[step_idx].code, &copy) || !is_single_ident(copy.rhs) ||
+          copy.rhs.eq(copy.var_name) || !parse_simple_init(work[prev].code, &update) ||
+          !update.var_name.eq(copy.rhs)) continue;
+      const IdentStats& stats = ctx.get_ident_stats(rs.data, rs.len);
+      if (stats.count_of(copy.rhs) != 2u || stats.is_addr_taken(copy.rhs)) continue;
+      StrBuf cs;
+      cs.push_str(ctx.arena, copy.var_name);
+      cs.push_c(ctx.arena, " = ");
+      cs.push_str(ctx.arena, update.rhs);
+      cs.push_ch(ctx.arena, ';');
+      if (!parse_simple_step(cs.view(), &step)) continue;
+      copy_temp = copy.rhs;
+      extra_drop_idx = prev;
     }
-    if (!has_step || !expr_has_ident(cond, step.var_name)) continue;
-    int32_t prev_s = prev_non_blank(work.data, step_idx - 1);
-    if (prev_s >= 0 && is_label_code(work[prev_s].code)) continue;
-    if (has_loop_level_continue(work.data, i + 1u, static_cast<uint32_t>(step_idx))) continue;
+    if (!expr_has_ident(cond, step.var_name)) continue;
+    const int32_t step_start = extra_drop_idx >= 0 ? extra_drop_idx : step_idx;
+    if (!do_body_allows_step(work.data, static_cast<int32_t>(i) + 1, step_start)) continue;
+    const Str clean_step = do_header_step(ctx.arena, step);
+    if (clean_step.empty()) continue;
 
     // Init search
     int32_t init_idx = -1;
@@ -1147,7 +1275,46 @@ bool pass_do_while_to_for(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>
 
     // 3-stage static proof of first iteration
     BigConst init_val = parse_const_big(found_init.rhs);
+    // #10201 r5063521973: uint8_t i; i = 256; do { work(i); ++i; }
+    // while (i != 0); must run work(0). Both the direct and guarded proofs
+    // use the literal, so require assignment to preserve it before either.
+    // See cpp/tests/test_part3_c7_native.cpp and tests/decompiler/part3-c6.test.mjs.
+    // Even 0 and 1 would introduce an observable read of volatile int i
+    // before work(i). Require a known nonvolatile type on every path.
+    const uint32_t dst = do_integer_type_at(ctx, rs, init_idx, step.var_name);
+    if (!dst) continue;
+    // Removing a volatile or narrowing copy (uint8_t t at i = 255)
+    // would lose a store or change the result of the step.
+    if (!copy_temp.empty() && do_integer_type_at(ctx, rs, init_idx, copy_temp) != dst) continue;
+    if (init_val.valid && (init_val.overflow_u64 || init_val.mag > do_init_limit(dst, init_val.neg))) continue;
     bool proven = do_cond_statically_true(ctx, step.var_name, init_val, cond);
+
+    // C7-001/008 (test_part3_c7_native): "i < n" before i = n
+    // proves nothing after the assignment. Check every dependency between
+    // either guard and the do, including writes on both sides of the init.
+    auto remains_true = [&](GuardProof proof, int32_t guard_idx, const Str* mid_vars, uint32_t mid_len) {
+      if (proof.kind == GuardProofKind::None) return false;
+      // #10201 (test_part3_c7_native, ida-structure.test.mjs): if n is a
+      // float typedef, n >= 16777217 can hold at 16777216 after rounding.
+      // An unordered n also falls through n <= 0. Neither proves i < n.
+      if (proof.kind == GuardProofKind::BoundVar &&
+          !do_integer_type_at(ctx, rs, guard_idx, proof.bound_var)) return false;
+      // #10201 (test_part3_c7_native, part3-c6.test.mjs): n != 0 at
+      // n=256 does not imply i != 0 after uint8_t i = n. Check the types
+      // at the guard and assignment before carrying the predicate across.
+      if (proof.kind == GuardProofKind::InitVar) {
+        const uint32_t src = do_integer_type_at(ctx, rs, guard_idx, proof.bound_var);
+        if (!do_assignment_preserves_range(dst, src)) return false;
+      }
+      auto invalidates = [&](Str name) {
+        return proof.kind == GuardProofKind::DirectTrue
+                   ? expr_has_ident(cond, name) : proof.bound_var.eq(name);
+      };
+      if (invalidates(found_init.var_name)) return false;
+      for (uint32_t m = 0; m < mid_len; ++m) if (invalidates(mid_vars[m])) return false;
+      for (uint32_t m = 0; m < inter_len; ++m) if (invalidates(inter[m].var_name)) return false;
+      return true;
+    };
 
     // Stage 2: preceding early-exit guard at same indent
     if (!proven) {
@@ -1168,12 +1335,7 @@ bool pass_do_while_to_for(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>
             int32_t last_b = prev_non_blank(work.data, k - 1);
             if (!gc.empty() && last_b > open && work[last_b].indent == ind + 1u && is_jump_code(work[last_b].code)) {
               GuardProof gp = guard_proves_do_cond(ctx, ctx.negate(gc), step.var_name, init_val, found_init.rhs, cond);
-              if (gp.kind == GuardProofKind::DirectTrue) { proven = true; break; }
-              if (gp.kind == GuardProofKind::BoundVar) {
-                bool clob = false;
-                for (uint32_t m = 0u; m < mid_len; ++m) if (mid_vars[m].eq(gp.bound_var)) { clob = true; break; }
-                if (!clob) { proven = true; break; }
-              }
+              proven = remains_true(gp, open, mid_vars, mid_len);
             }
           }
           break;
@@ -1198,12 +1360,7 @@ bool pass_do_while_to_for(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>
             Str gc = if_head(work[k].code);
             if (!gc.empty()) {
               GuardProof gp = guard_proves_do_cond(ctx, gc, step.var_name, init_val, found_init.rhs, cond);
-              if (gp.kind == GuardProofKind::DirectTrue) proven = true;
-              else if (gp.kind == GuardProofKind::BoundVar) {
-                bool clob = false;
-                for (uint32_t m = 0u; m < mid_len; ++m) if (mid_vars[m].eq(gp.bound_var)) { clob = true; break; }
-                if (!clob) proven = true;
-              }
+              proven = remains_true(gp, k, mid_vars, mid_len);
             }
           }
           break;
@@ -1219,7 +1376,6 @@ bool pass_do_while_to_for(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>
     }
     if (!proven) continue;
 
-    Str clean_step = simplify_step_expr(ctx.arena, step.var_name, step.expr, ctx.get_ident_stats(rs.data, rs.len));
     StrBuf sb;
     sb.push_c(ctx.arena, "for (");
     sb.push_str(ctx.arena, found_init.expr);

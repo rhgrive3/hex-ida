@@ -172,6 +172,41 @@ void test_mount_heapsort_and_ambiguity() {
   assert(res.status == HEX_SIG_MATCH_PROLOGUE);
 }
 
+void test_struct_feature_clobbers() {
+  // C4-002/C4-C02: both feature recognizers must respect writes to x8.
+  auto extract = [](uint32_t first, uint32_t middle, uint32_t last) {
+    uint8_t code[12]{};
+    write_u32(code, 0, first);
+    write_u32(code, 4, middle);
+    write_u32(code, 8, last);
+    HexArm64StructReq req{0x400000ULL, 0u, sizeof(code)};
+    HexArm64StructFeatures f{};
+    uint64_t va = 0;
+    uint32_t count = 0;
+    assert(hex_hexsig_extract_arm64_struct_features_batch(
+        code, sizeof(code), &req, 1u, 0x401000u, 0u, 0x402000u, 0u,
+        &f, &va, 1u, &count) == 1u);
+    assert(count == f.rodata_va_count);
+    if (count) assert(va == 0x401020ULL);
+    return f;
+  };
+  constexpr uint32_t adrp = 0xB0000008u, add = 0x91008108u;
+  constexpr uint32_t mov = 0xD2801588u, svc = 0xD4000001u;
+  for (uint32_t op : {0x94000000u, 0xD63F0000u, 0xD1000508u, 0xA94023E0u,
+                      0xB24003E8u, 0x58000008u, 0xF8008D00u, 0xD65F03C0u}) {
+    assert(extract(adrp, op, add).rodata_va_count == 0u);
+    assert(extract(mov, op, svc).syscall_count == 0u);
+  }
+  // NOP, STR x8,[sp], LDR d8,literal and SUB x9,x8,#1 preserve x8.
+  for (uint32_t op : {0xD503201Fu, 0xF90003E8u, 0x5C000008u, 0xD1000509u}) {
+    assert(extract(adrp, op, add).rodata_va_count == 1u);
+    const auto f = extract(mov, op, svc);
+    assert(f.syscall_count == 1u && f.syscalls[0] == 172u);
+  }
+  const auto fresh = extract(mov, 0xD2800028u, svc);
+  assert(fresh.syscall_count == 1u && fresh.syscalls[0] == 1u);
+}
+
 void test_struct_features_and_scoring_ub() {
   // Test near UINT64_MAX VA, negative ADRP displacement, >4096 insns clamp, zero hist, >4096 cand hist clamp
   std::vector<uint8_t> code(16u, 0u);
@@ -195,6 +230,42 @@ void test_struct_features_and_scoring_ub() {
   assert(feats[0].effective_insns == 4u);
   assert(feats[0].syscall_count == 1u && feats[0].syscalls[0] == 172u);
   assert(feats[0].rodata_va_count == 1u && rovas[feats[0].rodata_va_off] == 0x401020ULL);
+
+  // Only combine the ADD with an ADRP that still reaches it.
+  const auto refs_across = [&](uint32_t reg, uint32_t middle) {
+    write_u32(code.data(), 0, 0xB0000000u | reg);
+    write_u32(code.data(), 4, middle);
+    write_u32(code.data(), 8, 0x91008000u | (reg << 5));
+    write_u32(code.data(), 12, 0xD65F03C0u);
+    assert(hex_hexsig_extract_arm64_struct_features_batch(
+        code.data(), 16u, reqs, 1u, 0x401000u, 0u, 0x402000u, 0u,
+        feats, rovas, 16u, &ro_total) == 1u);
+    assert(ro_total == feats[0].rodata_va_count);
+    if (ro_total) assert(rovas[0] == 0x401020ULL);
+    return ro_total;
+  };
+  assert(refs_across(0, 0x94000000u) == 0u);  // BL clobbers X0
+  assert(refs_across(19, 0x94000000u) == 1u); // preserves X19
+  assert(refs_across(20, 0xA94053F3u) == 0u); // LDP X19,X20,[SP]
+  assert(refs_across(20, 0xA90053F3u) == 1u); // STP X19,X20,[SP]
+  assert(refs_across(0, 0xF8008401u) == 0u);  // STR X1,[X0],#8
+  assert(refs_across(0, 0x9C000000u) == 1u);  // LDR Q0,literal
+  assert(refs_across(0, 0x58000000u) == 0u);  // LDR X0,literal
+  assert(refs_across(0, 0xD8000000u) == 1u);  // PRFM
+  assert(refs_across(19, 0xC85F7C33u) == 0u); // LDXR X19,[X1]
+  assert(refs_across(19, 0x9E660013u) == 0u); // FMOV X19,D0
+  assert(refs_across(19, 0x9E670260u) == 1u); // FMOV D0,X19
+  assert(refs_across(19, 0xD65F03C0u) == 0u); // RET
+
+  for (uint32_t middle : {0x94000000u, 0xAA0103E8u}) { // BL, MOV X8,X1
+    write_u32(code.data(), 0, 0xD2801588u);
+    write_u32(code.data(), 4, middle);
+    write_u32(code.data(), 8, 0xD4000001u);
+    assert(hex_hexsig_extract_arm64_struct_features_batch(
+        code.data(), 16u, reqs, 1u, 0u, 0u, 0u, 0u,
+        feats, rovas, 16u, &ro_total) == 1u);
+    assert(feats[0].syscall_count == 0u);
+  }
 
   // Scoring: zero histogram -> 0, overflow-clamped cand_hist (> 4096) -> safe, tiny syscall !rec -> PASS
   uint32_t zero_hist[16] = {};
@@ -713,6 +784,7 @@ int main() {
   test_landing_pad_boundaries();
   test_normalize_and_alignment();
   test_mount_heapsort_and_ambiguity();
+  test_struct_feature_clobbers();
   test_struct_features_and_scoring_ub();
   test_extra_boundaries_and_hsig_verify();
   test_version_masked_and_candidates();

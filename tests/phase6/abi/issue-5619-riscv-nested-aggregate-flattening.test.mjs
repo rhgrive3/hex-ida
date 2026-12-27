@@ -110,3 +110,23 @@ test('#5619 an unproven nested layout fails closed instead of guessing', () => {
   assert.equal(argument.exact !== true || argument.location === 'unknown', true,
     `a nested layout without member evidence must not produce an exact FP placement: ${JSON.stringify(argument)}`);
 });
+
+test('#10194 D4-001 LP64D applies XLEN to nested leaves, not their container', () => {
+  for (const floating of [true, false]) {
+    const pair = {
+      type:'struct Pair', aggregate:true, bits:128, bytes:16, byteOffset:0,
+      members:[0, 8].map(byteOffset => ({
+        type:floating ? 'double' : 'uint64_t', floating, bits:64, bytes:8, byteOffset,
+      })),
+    };
+    const outer = { ...pair, type:'struct Wrapper', members:[pair] };
+    const expected = floating ? ['f10', 'f11'] : ['x10', 'x11'];
+    const argument = piecesOf(classify([outer]), 0);
+    assert.deepEqual(argument.regs, expected);
+    const result = RISCV_LP64D_ABI.classifyCallReturn({
+      callPrototype:{ returnType:outer.type, returnBits:128, returnAggregate:outer },
+    });
+    assert.deepEqual(result.regs, expected);
+    if (floating) assert.deepEqual(argument.parts.map(part => part.byteOffset), [0, 8]);
+  }
+});

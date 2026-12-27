@@ -358,10 +358,31 @@ test('batching can be disabled and dry-run never batches', async () => {
   const dry = await runRegistry({ repoRoot: root, lane: 'pr-fast', registries, jobs: 2, dryRun: true, batch: true, batchChunkFiles: 3 });
   assert.equal(dry.batching.chunks, 0);
   assert.equal(dry.details.every((d) => d.status !== 'passed'), true);
-  const res = spawnSync(process.execPath, ['tools/validation/run-registry.mjs', '--lane', 'pr-full', '--owner', 'NO-SUCH-OWNER'], {
+  const run = (...args) => spawnSync(process.execPath, ['tools/validation/run-registry.mjs', '--lane', 'pr-full', '--dry-run', ...args], {
     cwd: ROOT, encoding: 'utf8', env: { ...process.env, HEX_REGISTRY_BATCH: '0' },
   });
-  assert.equal(res.status, 0);
+  assert.equal(run('--owner', 'WO-1').status, 0);
+});
+
+test('#10196 invalid registry owners fail before selecting a lane', () => {
+  for (const args of [['--owner'], ['--owner', '--dry-run'], ['--owner', 'NO-SUCH-OWNER'],
+    ['--owner=NO-SUCH-OWNER'], ['--owner', 'WO-1', '--owner', 'WO-2']]) {
+    const result = spawnSync(process.execPath, ['tools/validation/run-registry.mjs', '--list', ...args],
+      { cwd: ROOT, encoding: 'utf8' });
+    assert.equal(result.status, 2, args.join(' '));
+    assert.match(result.stderr, /--owner/);
+  }
+});
+
+test('#10196 explicit filters cannot produce an empty successful gate', () => {
+  const run = (...args) => spawnSync(process.execPath, ['tools/validation/run-registry.mjs', ...args],
+    { cwd: ROOT, encoding: 'utf8' });
+  for (const mode of [[], ['--dry-run'], ['--list']]) {
+    assert.equal(run('--lane', 'pr-fast', '--owner', 'independent-verify', ...mode).status, 2);
+    assert.equal(run('--lane=nightly', '--owner=independent-verify', '--shard=2/2', ...mode).status, 2);
+  }
+  assert.equal(run('--list', '--shard').status, 2);
+  assert.equal(run('--list', '--lane=nightly', '--owner=independent-verify', '--shard=1/2').status, 0);
 });
 
 test('the batch summary object is not part of the JSON summary fields', async () => {
@@ -390,4 +411,26 @@ test('phase8 metric workers default to 1 under the pool unless already set', asy
   } finally {
     if (saved === undefined) delete process.env.HEX_PHASE8_METRIC_WORKERS; else process.env.HEX_PHASE8_METRIC_WORKERS = saved;
   }
+});
+
+test('native timeout permits the compiler owner to clean up before hard kill', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const root = tmpDir('native-timeout');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'scripts'));
+  fs.writeFileSync(path.join(root, 'scripts/run-cpp-native-tests.mjs'), `
+    import fs from 'node:fs';
+    process.once('SIGTERM', () => {
+      fs.writeFileSync('cleaned', 'yes');
+      process.exit(0);
+    });
+    setInterval(() => {}, 100);
+  `);
+  const registries = [{ file: 'r.json', owner: 'FIX',
+    tests: [nt('native.cpp', { runner: 'cpp-native', timeoutMs: 1500 })] }];
+  const res = await runRegistry({ repoRoot: root, lane: 'pr-fast', registries, jobs: 1 });
+  assert.equal(res.details[0].status, 'failed');
+  assert.match(res.details[0].reason, /^timeout/);
+  assert.equal(fs.readFileSync(path.join(root, 'cleaned'), 'utf8'), 'yes');
 });

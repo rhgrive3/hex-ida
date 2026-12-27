@@ -81,6 +81,7 @@ struct NumVal {
 };
 
 struct ExprNode {
+  static constexpr uint8_t kVolatileId = 1u; // NK_ID only
   NodeKind kind = NK_NUM;
   uint8_t  flags = 0;
   uint16_t pad = 0;

@@ -214,3 +214,13 @@ const orderB = new AnalysisCache({ semanticOptions: { x: 1, y: 2 } });
 assert.equal(orderA.analysisIdentity, orderB.analysisIdentity);
 
 console.log('cache-platform: PASS');
+
+// #10194 ERR-R3-003: a fresh fallback map cannot prove durable invalidation.
+{
+  const error = new Error('database unavailable');
+  const cache = new AnalysisCache({ indexedDB:{ open() { throw error; } }, now:() => 0 });
+  await assert.rejects(cache.invalidateStale(), err => err === error);
+  await assert.rejects(cache.invalidateStale(), err => err === error);
+  assert.equal(cache.lastIndexedDBError, error);
+  assert.equal(cache.capabilities().backend, 'memory');
+}

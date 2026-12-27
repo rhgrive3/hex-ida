@@ -331,11 +331,16 @@ HexStatus hex_cff_unflatten(
         out_result->guard_fail_reason = HEX_CFF_GUARD_SPINE_SIDE_EFFECT;
         return HEX_OK;
       }
-      if ((blocks[i].flags & HEX_CFF_BLK_HAS_EXIT) == 0u &&
-          (blocks[i].flags & HEX_CFF_BLK_UPDATES_STATE) == 0u) {
-        is_spine[i] = 1u;
-        ++spine_count;
+      // C1-001 (v6-track05): an unmatched update or exit cannot be
+      // represented by a recovered edge. Dropping it changes the CFG.
+      if ((blocks[i].flags & (HEX_CFF_BLK_HAS_EXIT | HEX_CFF_BLK_UPDATES_STATE |
+                              HEX_CFF_BLK_COND_UPDATE)) != 0u) {
+        out_result->status = HEX_CFF_STATUS_ABORT_GUARD;
+        out_result->guard_fail_reason = HEX_CFF_GUARD_UNRESOLVED_EDGE;
+        return HEX_OK;
       }
+      is_spine[i] = 1u;
+      ++spine_count;
     }
   }
 

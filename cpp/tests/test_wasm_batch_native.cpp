@@ -147,6 +147,14 @@ int main() {
     wire[6]=wire[12]=wire[15]=1u<<8; wire[9]=2u<<8;
     assert(hex_ida_cleanup(wire,sizeof(wire),7,sizeof(unit),14)==0);
     assert((wire[0]&3)==3 && wire[1]==1 && wire[2]==6);
+    // REG-IDA-UNIT-MASK: literal and comment braces must not close the body.
+    const char raw[]="int f(int x)\0 \t\0{\0  puts(\"}\"); // }\0  if (x) {\0    int x = 2;\0  }\0}";
+    std::memset(wire,0,sizeof(wire));
+    std::memcpy(reinterpret_cast<char*>(wire)+96,raw,sizeof(raw));
+    assert(hex_ida_cleanup(wire,sizeof(wire),8,sizeof(raw)-1,23)<0);
+    assert(hex_ida_cleanup(wire,96+sizeof(raw),8,sizeof(raw),23)<0);
+    assert(hex_ida_cleanup(wire,sizeof(wire),8,sizeof(raw),23)==0);
+    assert((wire[0]&3)==3 && wire[1]==2 && wire[2]==7);
     const char slots[]="int var_010;\0int local_10;\0return local_10;";
     std::memset(wire,0,sizeof(wire));
     std::memcpy(reinterpret_cast<char*>(wire)+36,slots,sizeof(slots));

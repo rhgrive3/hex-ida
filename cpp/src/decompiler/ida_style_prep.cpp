@@ -844,6 +844,36 @@ static bool match_cast_paren_atom_type(Str s, uint32_t pos, uint32_t& end_out) {
   return false;
 }
 
+// #10197 C5-001 (tests/decompiler/part3-c5.test.mjs): the final '=' of
+// a comparison is not an assignment boundary. In a == 1 | 2 the left
+// operand of | is a == 1. Only explicit grouping allows a == (1 | 2).
+static bool ends_comparison(Str s, uint32_t eq) {
+  if (eq == 0u || s.p[eq] != '=') return false;
+  const char prev = s.p[eq - 1u];
+  return prev == '=' || prev == '!' || prev == '<' || prev == '>';
+}
+
+// #10197 C5-003 (tests/decompiler/part3-c5.test.mjs): preserve the mask
+// in a == (x & M) != 0 and 2 * (x & M) != 0. The comparison is left
+// associative, and a tighter operator on either side also changes its
+// operands. Parenthesizing a replacement cannot repair a partial match.
+static bool standalone_sign_test(Str s, uint32_t start, uint32_t end) {
+  while (start && is_ws(s.p[start - 1u])) --start;
+  if (start) {
+    const char prev = s.p[start - 1u];
+    if (prev != '(' && prev != '[' && prev != ',' && prev != '?' && prev != ':' &&
+        !(prev == '=' && !ends_comparison(s, start - 1u)) &&
+        !(start >= 2u && (prev == '&' || prev == '|') && s.p[start - 2u] == prev) &&
+        !(start >= 6u && match_word_at(s, start - 6u, "return", 6u))) return false;
+  }
+  while (end < s.n && is_ws(s.p[end])) ++end;
+  if (end == s.n) return true;
+  const char next = s.p[end];
+  return next == ';' || next == ')' || next == ']' || next == ',' || next == '?' ||
+         next == ':' || next == '&' || next == '|' || next == '^' ||
+         ((next == '=' || next == '!') && end + 1u < s.n && s.p[end + 1u] == '=');
+}
+
 static bool is_add_sub_zero_lookahead(Str s, uint32_t pos) {
   // (?=\s*(?:[;),?:+\-]|==|!=|<=|>=|<|>|&&|\|\||$))
   uint32_t i = pos;
@@ -3004,7 +3034,7 @@ Str simplify_expr(StyleCtx& ctx, Str code, const SimplifyEnv& env) {
         // Check prefix (^|[=(,?:)]\s*|\breturn\s+)
         uint32_t pre_end = i;
         bool pre_ok = false;
-        bool pre_ends_rparen = false;
+        bool require_group = false;
         if (match_word_at(s, i, "return", 6u) && i + 6u < s.n && is_ws(s.p[i + 6u])) {
           uint32_t q = i + 6u;
           while (q < s.n && is_ws(s.p[q])) ++q;
@@ -3013,7 +3043,7 @@ Str simplify_expr(StyleCtx& ctx, Str code, const SimplifyEnv& env) {
         } else {
           char c = s.p[i];
           if (i > 0u && (c == '=' || c == '(' || c == ',' || c == '?' || c == ':' || c == ')')) {
-            pre_ends_rparen = (c == ')');
+            require_group = c == ')' || ends_comparison(s, i);
             uint32_t q = i + 1u;
             while (q < s.n && is_ws(s.p[q])) ++q;
             pre_end = q;
@@ -3047,7 +3077,7 @@ Str simplify_expr(StyleCtx& ctx, Str code, const SimplifyEnv& env) {
                 }
                 bool has_close = false;
                 if (p < s.n && s.p[p] == ')') { has_close = true; ++p; }
-                if (has_open == has_close && (has_open || !pre_ends_rparen) &&
+                if (has_open == has_close && (has_open || !require_group) &&
                     (p == s.n || !is_word(s.p[p]))) {
                   uint32_t la = p;
                   while (la < s.n && is_ws(s.p[la])) ++la;
@@ -3293,43 +3323,9 @@ Str simplify_expr(StyleCtx& ctx, Str code, const SimplifyEnv& env) {
         if (changed) s = sb.view();
       }
 
-      // f((size_t)40) -> f(40)
-      if (s.find_c("(size_t)") >= 0) {
-        StrBuf sb{};
-        bool changed = false;
-        uint32_t i = 0u;
-        while (i < s.n) {
-          if (s.p[i] == '(' || s.p[i] == ',') {
-            uint32_t p = i + 1u;
-            while (p < s.n && is_ws(s.p[p])) ++p;
-            uint32_t pre_end = p;
-            if (p + 8u <= s.n && bytes_eq(s.p + p, "(size_t)", 8u)) {
-              p += 8u;
-              while (p < s.n && is_ws(s.p[p])) ++p;
-              uint32_t le = 0u;
-              if (match_num_lit_at(s, p, le)) {
-                bool bad_next = le < s.n && (is_word(s.p[le]) || s.p[le] == '.');
-                uint32_t la = le;
-                while (la < s.n && is_ws(s.p[la])) ++la;
-                uint64_t val = 0ULL;
-                Str lit = s.slice(p, le);
-                if (!bad_next && la < s.n && (s.p[la] == ',' || s.p[la] == ')') &&
-                    parse_u64_lit(lit, val) && val < 0x80000000ULL) {
-                  if (!sb.push_str(a, s.slice(i, pre_end)) || !sb.push_str(a, lit)) {
-                    ctx.oom = true; return s;
-                  }
-                  i = le;
-                  changed = true;
-                  continue;
-                }
-              }
-            }
-          }
-          if (!sb.push_ch(a, s.p[i])) { ctx.oom = true; return s; }
-          ++i;
-        }
-        if (changed) s = sb.view();
-      }
+      // #10197 C5-005 (tests/decompiler/part3-c5.test.mjs): preserve
+      // printf("%zu", (size_t)40). A small int has the wrong variadic type.
+      // Leave argument cast removal to the prototype-aware expression pass.
 
       // RE_UNSIGNED_CMP_LIT
       if (s.find_c("(uint") >= 0) {
@@ -3528,7 +3524,7 @@ Str simplify_expr(StyleCtx& ctx, Str code, const SimplifyEnv& env) {
                   while (q < s.n && (s.p[q] == 'u' || s.p[q] == 'U' || s.p[q] == 'l' || s.p[q] == 'L')) ++q;
                   if (q < s.n && (is_word(s.p[q]) || s.p[q] == '.')) ok_op = false;
                 }
-                if (ok_op) {
+                if (ok_op && standalone_sign_test(s, i, q)) {
                   if (!sb.push_c(a, "(int32_t)") || !sb.push_str(a, atom) ||
                       !sb.push_c(a, is_ne ? " < 0" : " >= 0")) {
                     ctx.oom = true; return s;
@@ -3569,7 +3565,7 @@ Str simplify_expr(StyleCtx& ctx, Str code, const SimplifyEnv& env) {
                 while (q < s.n && (s.p[q] == 'u' || s.p[q] == 'U' || s.p[q] == 'l' || s.p[q] == 'L')) ++q;
                 if (q < s.n && (is_word(s.p[q]) || s.p[q] == '.')) ok_op = false;
               }
-              if (ok_op && width_of_env(env, atom) == 64u) {
+              if (ok_op && width_of_env(env, atom) == 64u && standalone_sign_test(s, i, q)) {
                 if (!sb.push_c(a, "(int64_t)") || !sb.push_str(a, atom) ||
                     !sb.push_c(a, is_ne ? " < 0" : " >= 0")) {
                   ctx.oom = true; return s;

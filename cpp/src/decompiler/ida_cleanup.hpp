@@ -217,7 +217,7 @@ bool stack(Arena&,Row*,U);
 namespace ida_cleanup {
 struct Decl {
   U indent;
-  Str name,value;
+  Str name,value,type;
   bool cast;
 };
 Decl assignment(Str t,bool shadow) {
@@ -232,7 +232,7 @@ Decl assignment(Str t,bool shadow) {
   if (shadow) { c.take("(uint64)"); c.take("(uintptr_t)"); }
   Str value=c.id();
   if (!value.n || !c.take(';') || (c.at() && !(c.space(),c.take("//")))) return {};
-  return {ind,name,value,t.p+pos!=value.p};
+  return {ind,name,value,str_trim(sub(t,ind,U(name.p-t.p))),t.p+pos!=value.p};
 }
 bool contains(Str t,Str word) {
   Cursor c{t};
@@ -285,7 +285,11 @@ bool foldAliases(Arena& a,Row* rows,U n) {
   }
   for (U i=0;i+1<n;++i) {
     const Decl d=decls[i],next=decls[i+1];
+    // C6-001 (tests/decompiler/part3-c6.test.mjs): int32_t a=x; uint64_t b=a;
+    // must sign-extend 0x80000000. Only identical conversions are idempotent.
+    // Also avoid capturing the source in a shadowing declarator (int x=x).
     if (!d.name.n || !next.name.n || d.indent!=next.indent || eq(d.name,d.value) ||
+        !eq(d.type,next.type) || eq(d.value,next.name) ||
         !eq(next.value,d.name) || ends[i]>i+1) continue;
     Str t=rows[i+1].text;
     U pos=U(next.value.p-t.p),start=a.pos;
@@ -1187,16 +1191,22 @@ bool retained(Arena& a,Row* rows,U n,Pass pass) {
   return !a.failed;
 }
 } // namespace ida_cleanup
+#include "ida_display_plan.hpp"
+#include "ida_unk_globals.hpp"
+#include "ida_unk_extents.hpp"
 extern "C" HEX_WASM_EXPORT("hex_ida_cleanup")
 int32_t hex_ida_cleanup(uint32_t* buffer,uint32_t bytes,uint32_t n,uint32_t length,uint32_t op) {
   using namespace ida_cleanup;
-  if (!buffer || (reinterpret_cast<uintptr_t>(buffer)&7) || !n || n>65536 ||
-      bytes>8388608 || length>bytes || 12*n+length>bytes) return -1;
+  if (!buffer || (reinterpret_cast<uintptr_t>(buffer)&7) || !n || bytes>8388608) return -1;
 #if defined(HEX_UNIFIED_WASM)
   const auto* scratch=hex::runtime::shared_scratch_arena();
   const auto addr=reinterpret_cast<uintptr_t>(buffer), base=reinterpret_cast<uintptr_t>(scratch->base());
   if (addr<base || bytes>scratch->used() || addr-base>scratch->used()-bytes) return -1;
 #endif
+  if (op==24) return display::plan(buffer,bytes,n,length);
+  if (op==25) return unk_globals::run(buffer,bytes,n,length);
+  if (op==26) return unk_extents::run(buffer,bytes,n,length);
+  if (n>65536 || length>bytes || 12*n+length>bytes) return -1;
   U pos=12*n,end=pos+length;
   Arena a{reinterpret_cast<char*>(buffer),end,bytes};
   auto* rows=a.alloc<Row>(n);
@@ -1210,6 +1220,7 @@ int32_t hex_ida_cleanup(uint32_t* buffer,uint32_t bytes,uint32_t n,uint32_t leng
   }
   if (pos!=end) return -1;
   if (op==14) return unitPlan(a,rows,n);
+  if (op==23) return maskedUnitPlan(a,rows,n);
   if (op==22) {
     // REG-IDA-NATIVE-STRUCT-ARG: typedefs follow the prelude but must
     // precede the outer Allman signature. Never insert at a control block.

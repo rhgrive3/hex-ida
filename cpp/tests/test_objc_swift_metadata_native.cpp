@@ -319,7 +319,37 @@ void test_inspect_metadata_accessor_batch() {
 }
 }  // namespace
 
+static void test_swift_register_tracking() {
+  auto inspect = [](std::initializer_list<uint32_t> words) {
+    HexSwiftAccessorReq req{0x1000,0,static_cast<uint32_t>(words.size()*4),0x1120};
+    HexSwiftAccessorRes result{};
+    assert(hex_swift_inspect_metadata_accessor_batch(
+        reinterpret_cast<const uint8_t*>(words.begin()),req.code_len,&req,1,&result,1) == 1);
+    return result;
+  };
+  const uint32_t page = 0x90000000, add = enc_add_imm(0,0,0x100), ret = 0xd65f03c0;
+  assert(inspect({page,add,enc_add_imm(0,0,32),ret}).static_metadata_va == 0x1120);
+  assert(inspect({page,enc_add_imm(1,0,256),enc_add_imm(0,1,32),ret}).static_metadata_va == 0x1120);
+  assert(inspect({page,add,enc_add_imm(4,0,32),0x14000008}).kind_flags == 2);
+  assert(!inspect({page,add,0xd2800000,ret}).kind_flags);
+  assert(!inspect({page,add,enc_add_imm(0,9,32),ret}).kind_flags);
+  assert(!inspect({page,ret}).kind_flags); // bare ADRP lacks ADD
+  auto witness = [&](uint32_t middle) {
+    uint8_t req[24]{}, out[16]{};
+    const uint32_t words[] = {0x94000040,middle,ret};
+    write_u64(req,0,0x10000);
+    write_u32(req,12,sizeof words);
+    assert(hex_swift_unwrap_arm64_thunk_batch(reinterpret_cast<const uint8_t*>(words),
+        sizeof words,req,1,nullptr,0,0,out,1) == 1);
+    return read_u32(out,0);
+  };
+  assert(!witness(0xd2800000)); // MOV X0,#0
+  assert(!witness(0x1e2703e0)); // FMOV S0,WZR
+  assert(witness(0xa8c17bfd));  // LDP X29,X30,[SP],#16
+}
+
 int main() {
+  test_swift_register_tracking();
   test_boundaries_and_max_out();
   test_three_modes_and_inline_rejections();
   test_vtable_labels_fail_closed_field_idx();

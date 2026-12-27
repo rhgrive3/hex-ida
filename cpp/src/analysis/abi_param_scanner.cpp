@@ -3,6 +3,7 @@
 
 #include "hex_abi.hpp"
 #include "arm64_insn_bits.hpp"
+#include "targets/arm64_decode.hpp"
 
 namespace {
 
@@ -27,21 +28,18 @@ inline bool decode_ldp_stp_stack_disp(uint32_t w, bool& is_load, bool& is_fp,
                                       int32_t& disp, uint8_t& pair_bytes,
                                       uint8_t* out_mode = nullptr) {
   if ((w & 0x3A000000u) != 0x28000000u) return false;
-  const uint32_t opc = (w >> 30) & 3u;
-  is_fp = ((w >> 26) & 1u) != 0u;
-  const uint32_t mode = (w >> 23) & 3u;
-  if (opc == 3u || (!is_fp && opc == 1u && mode == 0u)) return false;
-  if (out_mode) *out_mode = static_cast<uint8_t>(mode);
-  is_load = ((w >> 22) & 1u) != 0u;
-  rn = static_cast<uint8_t>((w >> 5) & 31u);
-  rt = static_cast<uint8_t>(w & 31u);
-  rt2 = static_cast<uint8_t>((w >> 10) & 31u);
-  const uint32_t scale = is_fp ? (2u + opc) : (2u + (opc >> 1));
-  const uint32_t elem_bytes = 1u << scale;
-  pair_bytes = static_cast<uint8_t>(elem_bytes * 2u);
-  int32_t imm7 = static_cast<int32_t>((w >> 15) & 0x7Fu);
-  if (imm7 & 0x40) imm7 |= ~0x7F;
-  disp = imm7 * static_cast<int32_t>(elem_bytes);
+  // B2-008: STGP [sp,#-32]! uses a 16-byte scale, unlike STP W.
+  // Share the decoder with field verification (arm64_scan_contracts).
+  HexArm64MemAccess mem{};
+  if (!hex_arm64_memory_access(w, &mem)) return false;
+  if (out_mode) *out_mode = static_cast<uint8_t>((w >> 23) & 3u);
+  is_load = mem.load;
+  is_fp = mem.vector;
+  rn = mem.base;
+  rt = mem.reg;
+  rt2 = mem.reg2;
+  pair_bytes = mem.size;
+  disp = static_cast<int32_t>(mem.disp);
   return true;
 }
 
@@ -253,6 +251,10 @@ uint32_t hex_infer_arm64_abi_v2(
   // total (16) gave 0. Regression: cpp/tests/test_pr9993_c2_contracts_native.cpp
   // abi_scan_post_index().
   int64_t sp_depth = 0;
+  // B2-006 (arm64_scan_contracts): FP+16 in a 32-byte frame is local.
+  // Only a known FP definition relates its accesses to the entry SP.
+  int64_t fp_depth = 0;
+  bool fp_known = false;
   uint32_t gp_saved_to_stack = 0u;
   uint32_t fp_saved_to_stack = 0u;
   uint8_t has_frame = 0u;
@@ -263,15 +265,12 @@ uint32_t hex_infer_arm64_abi_v2(
   uint8_t variadic_evidence = 0u;
 
   auto record_stack_arg_load = [&](uint8_t base_reg, int32_t disp, uint32_t width) {
-    if (base_reg == 31u) {
-      const int64_t rel = static_cast<int64_t>(disp) - sp_depth;
+    if (base_reg == 31u || (base_reg == 29u && fp_known)) {
+      const int64_t rel = static_cast<int64_t>(disp) - (base_reg == 31u ? sp_depth : fp_depth);
       if (rel >= 0 && rel <= 0xFFFFFFFFll - width) {
         const uint32_t end_off = static_cast<uint32_t>(rel) + width;
         if (end_off > stack_arg_bytes) stack_arg_bytes = end_off;
       }
-    } else if (base_reg == 29u && has_frame != 0u && disp >= 16) {
-      const uint32_t end_off = static_cast<uint32_t>(disp - 16) + width;
-      if (end_off > stack_arg_bytes) stack_arg_bytes = end_off;
     }
   };
 
@@ -294,9 +293,9 @@ uint32_t hex_infer_arm64_abi_v2(
     {
       uint8_t rd = 0u, rn = 0u;
       uint32_t imm = 0u;
-      if (hex::arm64::is_add_imm(w, rd, rn, imm) && rd < 31u) {
-        if ((rn == 31u && stack_frame_bytes > 0u && imm >= stack_frame_bytes) ||
-            (rn == 29u && has_frame != 0u && imm >= 16u)) {
+      if ((w >> 31) && hex::arm64::is_add_imm(w, rd, rn, imm) && rd < 31u) {
+        if (rd != 29u && ((rn == 31u && sp_depth > 0 && imm >= sp_depth) ||
+                         (rn == 29u && fp_known && imm >= fp_depth))) {
           variadic_evidence |= 0x01u;
         }
       }
@@ -376,6 +375,12 @@ uint32_t hex_infer_arm64_abi_v2(
       if ((live_gp_read & (1u << 22)) != 0u) has_swift_async = 1u;
     }
 
+    if ((w & 0xff8003ffu) == 0x910003fdu) { // ADD X29,SP,#imm (including MOV)
+      fp_known = true;
+      fp_depth = sp_depth - int64_t(((w >> 10) & 4095u) << ((w & (1u << 22)) ? 12 : 0));
+    } else if (ru.gp_write & (1u << 29)) {
+      fp_known = false;
+    }
     written_gp |= ru.gp_write;
     written_fp |= ru.fp_write;
 
@@ -397,6 +402,7 @@ uint32_t hex_infer_arm64_abi_v2(
   uint32_t gp_ret_mask = 0u;
   uint32_t fp_ret_mask = 0u;
   uint32_t ret_site_count = 0u;
+  bool swift_tuple = false;
 
   for (uint32_t i = 0u; i < insn_scanned; ++i) {
     const uint32_t w = hex::arm64::read_u32_le(code_ptr, i * 4u);
@@ -422,6 +428,9 @@ uint32_t hex_infer_arm64_abi_v2(
       }
     }
 
+    // B2-006 (arm64_scan_contracts): X2 may be scratch. A Swift tuple
+    // needs contiguous X0..X2 writes in the same return block.
+    swift_tuple |= (path_gp_ret & 7u) == 7u;
     gp_ret_mask |= path_gp_ret;
     fp_ret_mask |= path_fp_ret;
     if (path_ret_kind > ret_kind) {
@@ -437,7 +446,7 @@ uint32_t hex_infer_arm64_abi_v2(
   } else if ((fp_ret_mask & 0x01u) != 0u &&
              (ret_kind == 3u || ret_kind == 4u || (gp_ret_mask & 0x01u) == 0u)) {
     ret_class = static_cast<uint8_t>(HEX_ABI_RET_FP_SCALAR);
-  } else if ((gp_ret_mask & 0x0Cu) != 0u && (gp_ret_mask & 0x03u) != 0u) {
+  } else if (swift_tuple) {
     ret_class = static_cast<uint8_t>(HEX_ABI_RET_SWIFT_MULTI);
   } else if ((gp_ret_mask & 0x03u) == 0x03u) {
     ret_class = static_cast<uint8_t>(HEX_ABI_RET_GPR2);

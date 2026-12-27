@@ -22,6 +22,7 @@ const srcDirIdx = argv.indexOf('--src-dir');
 const SRC_DIR = srcDirIdx >= 0 ? path.resolve(argv[srcDirIdx + 1]) : path.join(ROOT, 'cpp/src/analysis');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'pr9993-c2-demangle-'));
 
+const CLANGXX = process.env.CLANGXX || 'clang++';
 const OK = 0, INVALID = 1, OOM = 2, LIMIT = 3;
 
 function stubs(dir, list, extra = {}) {
@@ -36,9 +37,9 @@ function stubs(dir, list, extra = {}) {
 }
 
 function compile(src, incs, defs, out) {
-  execFileSync('clang++', [
+  execFileSync(CLANGXX, [
     '--target=wasm32', '-std=c++20', '-Os', '-nostdlib', '-fno-exceptions', '-fno-rtti',
-    '-mbulk-memory', '-w', '-ffunction-sections', '-fdata-sections', '-DHEX_UNIFIED_WASM=1', ...defs,
+    '-mbulk-memory', '-w', '-ffunction-sections', '-fdata-sections', '-DHEX_UNIFIED_WASM=1', '-DHEX_DEMANGLE_TESTING=1', ...defs,
     `-I${path.join(ROOT, 'cpp/include')}`, ...incs.map((i) => `-I${i}`), '-c', '-o', out, src,
   ], { stdio: 'inherit' });
 }
@@ -72,9 +73,14 @@ function build() {
     [path.join(ROOT, 'third_party/swift-demangle/include'), swiftInc], [], objs[1]);
   compile(path.join(SRC_DIR, 'msvc_demangle_wasm.cpp'), [msvcInc], [], objs[2]);
   const out = path.join(TMP, 'demangle.wasm');
-  execFileSync('wasm-ld', ['--no-entry', '--export-dynamic', '--gc-sections',
-    '--export=hex_demangle_msvc_impl', '--export=hex_demangle_swift_impl',
-    '--initial-memory=8388608', '--max-memory=16777216', '-z', 'stack-size=262144', '-o', out, ...objs],
+  // Use the same versioned linker as the registered LLVM 18 test.
+  execFileSync(CLANGXX, ['--target=wasm32', '-nostdlib',
+    '-Wl,--no-entry,--export-dynamic,--gc-sections',
+    '-Wl,--export=hex_demangle_msvc_impl,--export=hex_demangle_swift_impl',
+    '-Wl,--export-if-defined=hex_msvc_demangle_set_hard_arena_cap_for_test',
+    '-Wl,--export-if-defined=hex_msvc_demangle_arena_used_for_test',
+    '-Wl,--export=hex_swift_demangle_vector_reset_for_test',
+    '-Wl,--initial-memory=8388608,--max-memory=16777216,-z,stack-size=262144', '-o', out, ...objs],
   { stdio: 'inherit' });
   return fs.readFileSync(out);
 }
@@ -205,6 +211,64 @@ try {
   // Row 20 (B8): Swift generic/sugar nesting is bounded.
   check('swift generic depth limit', () => assert.equal(swift('$s4Demo1f' + 'y'.repeat(80) + 'F').status, LIMIT));
   check('swift sugar limit', () => assert.equal(swift('$s4Demo1f' + 'Sg'.repeat(80) + 'F').status, LIMIT));
+
+  // C3-005 / C3-C01: verify allocation failures in the exception-free module.
+  check('msvc hard limit and recovery', () => {
+    const normal = sym(MS);
+    assert.equal(normal.status, OK);
+    const used = ex.hex_msvc_demangle_arena_used_for_test();
+    assert.ok(used > 1);
+    try {
+      for (const cap of [1, used - 1]) {
+        ex.hex_msvc_demangle_set_hard_arena_cap_for_test(cap);
+        const refused = sym(MS);
+        assert.equal(refused.status, OOM);
+        assert.equal(refused.len, 0);
+        assert.equal(refused.first, 0);
+      }
+      ex.hex_msvc_demangle_set_hard_arena_cap_for_test(used);
+      assert.deepEqual(sym(MS), normal);
+    } finally {
+      ex.hex_msvc_demangle_set_hard_arena_cap_for_test(0);
+    }
+  });
+  check('swift vector reset', () => {
+    for (let i = 0; i < 2; ++i) {
+      assert.equal(ex.hex_swift_demangle_vector_reset_for_test(), 1);
+      assert.equal(sym(SW).text, 'Demo.f() -> ()');
+    }
+  });
+
+  // C3-004: tuple work and ambiguous terminal lengths must be bounded before parsing.
+  check('swift tuples at limit', () => assert.equal(sym('$s' + 'yt'.repeat(64)).status, OK));
+  check('swift tuple limit', () => assert.equal(sym('$s' + 'yt'.repeat(65)).status, LIMIT));
+  check('swift terminal sugar', () => {
+    const id = 'Sg'.repeat(65);
+    assert.equal(sym('$s130' + id).text, id);
+    assert.equal(sym('$s4Demo130' + id).text, 'Demo' + id);
+    assert.equal(sym('$s131' + id).status, LIMIT);
+    assert.equal(sym('$sSi' + id).status, LIMIT);
+    assert.equal(sym('$sS130' + id).status, LIMIT);
+  });
+  check('swift identifier contents', () => assert.equal(sym('$s4Demo130' + 'Sg'.repeat(65) + 'V').status, OK));
+  // #10201: a terminal identifier is data, even when its letters look like operators.
+  check('swift terminal identifier', () => {
+    const id = 'y'.repeat(65);
+    for (const prefix of ['$s', '_$s', '$S', '_$S']) {
+      assert.equal(sym(prefix + '65' + id).text, id);
+      assert.equal(sym(prefix + '4Demo65' + id).text, 'Demo' + id);
+    }
+    assert.equal(sym('$s66' + id).status, LIMIT);
+    assert.equal(sym('$s4Demo1f' + id + 'F').status, LIMIT);
+    assert.equal(sym('$sS65' + id).status, LIMIT);
+  });
+  check('swift after limit', () => assert.equal(sym(SW).text, 'Demo.f() -> ()'));
+
+  // C3-C02: the freestanding %a shim must match the LLVM native spelling.
+  check('double literal', () => assert.equal(sym('_Z1fILd3ff8000000000000EEvv').text, 'void f<0x1.8p+0>()'));
+  check('negative zero', () => assert.equal(sym('_Z1fILd8000000000000000EEvv').text, 'void f<-0x0p+0>()'));
+  check('subnormal', () => assert.equal(sym('_Z1fILd0000000000000001EEvv').text, 'void f<0x0.0000000000001p-1022>()'));
+  check('float literal', () => assert.equal(sym('_Z1fILf3f800000EEvv').text, 'void f<0x1p+0f>()'));
 
   // Rows 12/16/18/20: in one linked module MSVC and Swift each keep their own std::string ABI
   // (inline namespaces) and arenas reset per call, so alternating calls stay exact.

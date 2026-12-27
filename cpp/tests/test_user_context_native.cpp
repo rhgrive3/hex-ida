@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../src/decompiler/user_context_apply.hpp"
 #include "../src/decompiler/user_context.hpp"
 
 namespace {
@@ -370,14 +371,131 @@ void test_invalid_inputs_and_edge_lengths(void) {
   assert(lookup_struct_field_by_struct(nullptr, 0u) == nullptr);
 }
 
+// REG-AUTO-TYPE-BIND: use the actual wasm wire, including duplicate source
+// spellings of the same slot, declarations with zero fields and shared rdx.
+void test_type_batch() {
+  char packet[16384]{};
+  uint32_t used = 0;
+  auto word = [&](uint32_t value) {
+    for (unsigned i = 0; i < 4; ++i) packet[used++] = char(value >> (8 * i));
+  };
+  auto row = [&](uint32_t kind, const char* name, const char* type = "") {
+    word(kind); word(slen(name)); word(slen(type)); word(16); word(4);
+    memcpy(packet + used, name, slen(name)); used += slen(name);
+    memcpy(packet + used, type, slen(type)); used += slen(type);
+  };
+  auto submit = [&] {
+    return hex_engine_user_ctx_bind_var_struct(nullptr, 0x31544355u, packet, used);
+  };
+  hex_engine_user_ctx_reset();
+  word(0);
+  row(1, "a2", "const volatile struct First **");
+  row(1, "a3", "Second *");
+  row(1, "a2", "Second *");
+  row(1, "x1", "Opaque *");
+  row(1, "swift_self", "restrict union Second *");
+  row(1, "swift_error", "constable *");
+  row(1, "swift_async", "Missing *");
+  row(1, "constructor", "Second *");
+  row(2, "class First *");
+  row(3, "field", "int32_t");
+  row(2, "struct Second");
+  row(2, "const\xC2\xA0Opaque");
+  row(2, "constable");
+  assert(submit() == HEX_OK);
+  assert(strcmp(lookup_var_type("a2"), "Second *") == 0);
+  assert(strcmp(lookup_var_struct("a2"), "Second") == 0);
+  assert(strcmp(lookup_var_struct("x1"), "Opaque") == 0);
+  assert(strcmp(lookup_var_struct("rdx"), "First") == 0);
+  assert(strcmp(lookup_struct_field("rsi", 16)->field_name, "field") == 0);
+  assert(strcmp(lookup_var_struct("x20"), "Second") == 0);
+  assert(strcmp(lookup_var_struct("x21"), "constable") == 0);
+  assert(!lookup_var_struct("x22"));
+  assert(strcmp(lookup_var_type("swift_async"), "Missing *") == 0);
+  assert(strcmp(lookup_var_struct("constructor"), "Second") == 0);
+
+  hex_engine_user_ctx_reset();
+  --used;
+  assert(submit() == HEX_ERR_INVALID_ARG);
+  assert(!lookup_var_type("a2"));
+  assert(!lookup_struct_field_by_struct("First", 16));
+  used = 0;
+  word(2);
+  row(1, "a1", "First *");
+  row(1, "rdi", "Second *");
+  row(2, "First");
+  row(2, "Second");
+  assert(hex_engine_user_ctx_set_flags(0, "Hint", 4) == HEX_OK);
+  assert(submit() == HEX_OK);
+  assert(strcmp(lookup_var_struct("rdi"), "Second") == 0);
+  assert(strcmp(lookup_var_struct("rcx"), "First") == 0);
+  assert(strcmp(lookup_var_struct("this"), "Hint") == 0);
+
+  hex_engine_user_ctx_reset();
+  used = 0;
+  word(0);
+  for (unsigned i = 0; i < HEX_USER_CTX_MAX_VAR_STRUCTS + 1; ++i) {
+    char key[16];
+    snprintf(key, sizeof(key), "slot%u", i);
+    row(1, key, "First");
+  }
+  row(2, "First");
+  assert(submit() == HEX_ERR_RESOURCE_LIMIT);
+  assert(!lookup_var_struct("slot0"));
+  assert(!lookup_var_type("slot0"));
+}
+
+// PR #10198: names following an overridden declaration are still code,
+// except in literals and comments (including a comment spanning lines).
+void test_local_decl_tail() {
+  hex_engine_user_ctx_reset();
+  assert(hex_engine_user_ctx_add_var_rename("v", 1u, "value", 5u) == HEX_OK);
+  assert(hex_engine_user_ctx_add_var_type("v", 1u, "int32_t", 7u) == HEX_OK);
+  auto check = [](const char* src, const char* expected) {
+    char dst[1024]{};
+    uint32_t n = 0u;
+    assert(hex::decompiler::apply_user_context_to_text(active_user_decompile_context(),
+        src, slen(src), nullptr, 0u, dst, sizeof(dst), &n) == HEX_OK);
+    assert(strcmp(dst, expected) == 0);
+  };
+  check("  uint64_t v = 0; return v;",
+        "  int32_t value = 0; return value;");
+  check("  uint64_t v = 0, w = v; /* v\n  v */ return v; // v",
+        "  int32_t value = 0; uint64_t w = value; /* v\n  v */ return value; // v");
+  assert(hex_engine_user_ctx_add_var_type("v", 1u, "FILE *", 6u) == HEX_OK);
+  check("void f(void) {\n  uint64_t v = (uint64_t)foo(); use(\"v\", 'v', v);\n}",
+        "void f(void) {\n  FILE *value = (FILE *)((uint64_t)foo()); use(\"v\", 'v', value);\n}");
+}
+
 }  // namespace
 
 int main(void) {
+  test_local_decl_tail();
+  // B8-001: multi-declarations must share the pointer initializer guard.
+  hex_engine_user_ctx_reset();
+  assert(hex_engine_user_ctx_add_var_type("a", 1u, "FILE *", 6u) == HEX_OK);
+  const char* src = "void f(void) {\n  uint64_t a = (uint64_t)foo(), b = 1;\n}\n";
+  char dst[1024]{};
+  uint32_t n = 0u;
+  assert(hex::decompiler::apply_user_context_to_text(active_user_decompile_context(),
+      src, slen(src), nullptr, 0u, dst, sizeof(dst), &n) == HEX_OK);
+  assert(strstr(dst, "FILE *a = (FILE *)((uint64_t)foo());"));
+  assert(strstr(dst, "uint64_t b = 1;"));
+  src = "void f(void) {\n  uint64_t b = first(), a = (uint64_t)next(b), c = 0;\n}\n";
+  assert(hex::decompiler::apply_user_context_to_text(active_user_decompile_context(),
+      src, slen(src), nullptr, 0u, dst, sizeof(dst), &n) == HEX_OK);
+  assert(strstr(dst, "uint64_t b = first(); FILE *a = (FILE *)((uint64_t)next(b)); uint64_t c = 0;"));
+  // B8-003: reject oversized kind vectors without overwriting the old prototype.
+  uint8_t kinds[HEX_USER_CTX_MAX_CALL_PROTO_ARGS + 1u] = {1u};
+  assert(hex_engine_user_ctx_add_call_proto(16u, 1u, 1u, 0u, kinds, 1u) == HEX_OK);
+  assert(hex_engine_user_ctx_add_call_proto(16u, 1u, 2u, 0u, kinds, sizeof(kinds)) == HEX_ERR_INVALID_ARG);
+  assert(active_user_decompile_context().lookup_call_proto(16u)->ret_kind == 1u);
   test_func_and_flags();
   test_normal_lookups_and_upserts();
   test_capacity_boundaries_fail_closed();
   test_reset_clears_all_state();
   test_invalid_inputs_and_edge_lengths();
+  test_type_batch();
   printf("test_user_context_native: PASS\n");
   return 0;
 }

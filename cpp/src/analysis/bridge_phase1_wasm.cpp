@@ -1,4 +1,6 @@
 #include "hex_bridge_phase1.hpp"
+#include "arm64_insn_bits.hpp"
+#include "../decompiler/ida_style_common.hpp"
 
 namespace {
 
@@ -77,50 +79,236 @@ inline bool starts_with_lit_icase(const char* a, uint32_t alen, const char* lit)
   return true;
 }
 
-inline bool contains_lit(const char* a, uint32_t alen, const char* lit) noexcept {
-  uint32_t llen = 0;
-  while (lit[llen] != '\0') ++llen;
-  if (llen == 0u || llen > alen) return false;
-  for (uint32_t i = 0; i <= alen - llen; ++i) {
-    bool ok = true;
-    for (uint32_t j = 0; j < llen; ++j) {
-      if (a[i + j] != lit[j]) {
-        ok = false;
-        break;
-      }
-    }
-    if (ok) return true;
-  }
-  return false;
-}
-
 inline void trim_span(const char* s, uint32_t& lo, uint32_t& hi) noexcept {
   while (lo < hi && is_ascii_ws(s[lo])) ++lo;
   while (hi > lo && is_ascii_ws(s[hi - 1u])) --hi;
 }
 
-// Check if trimmed statement matches:
-//   /^(?:case\b[^:]*|default|[A-Za-z_][A-Za-z0-9_]*):\s*$/
-bool is_label_stmt(const char* s, uint32_t len) noexcept {
-  if (len < 2u || s[len - 1u] != ':') return false;
-  if (starts_with_lit(s, len, "case") && len > 4u && !is_ident_char(s[4])) {
-    for (uint32_t i = 4u; i + 1u < len; ++i) {
-      if (s[i] == ':') return false;
-    }
-    return true;
+void skip_caller_trivia(const char* s, uint32_t len, uint32_t& i) noexcept {
+  while (i < len) {
+    if (is_ascii_ws(s[i])) { ++i; continue; }
+    if (i + 1u >= len || s[i] != '/' || s[i + 1u] != '*') break;
+    i += 2u;
+    while (i + 1u < len && !(s[i] == '*' && s[i + 1u] == '/')) ++i;
+    if (i + 1u >= len) { i = len; break; }
+    i += 2u;
   }
-  if (eq_lit(s, len, "default:")) return true;
-  if (!is_ident_start(s[0])) return false;
-  for (uint32_t i = 1u; i + 1u < len; ++i) {
+}
+
+// #10201 (part3-c2.test.mjs): x2 = ({ x0 = a1; 3; }) evaluates
+// the body, while x2 = a1 && ({ ... }) may skip every write. Only
+// propagate through the direct assignment form emitted by this pass.
+bool direct_statement_expr(const char* s, uint32_t len) noexcept {
+  if (!len || !is_ident_start(s[0])) return false;
+  uint32_t i = 1;
+  while (i < len && is_ident_char(s[i])) ++i;
+  skip_caller_trivia(s, len, i);
+  if (i >= len || s[i++] != '=') return false;
+  skip_caller_trivia(s, len, i);
+  return i + 1u == len && s[i] == '(';
+}
+
+// A label starts a new incoming path even when a statement follows it
+// on the same line. The scanner supplies the text before the colon.
+bool is_label_name(const char* s, uint32_t len) noexcept {
+  if (!len || !is_ident_start(s[0])) return false;
+  if (len > 4u && starts_with_lit(s, len, "case") && !is_ident_char(s[4])) return true;
+  for (uint32_t i = 1u; i < len; ++i) {
     if (!is_ident_char(s[i])) return false;
   }
   return true;
 }
 
-// Check if trimmed statement matches prior call barrier in inferCallerDefinedArgRegs:
-//   (!contains("__hex_") && (sub_<HEX>|<ident>)(...);) || )(...);
+// #10201: a full 16-line window can start inside /* notes. In that case
+// x7=7; followed by '" */ bar();' must discard the commented-out x7.
+// A balanced literal or // comment containing */ is not evidence of clipping.
+// Regression: tests/wasm-phase1-bridge-parity.test.mjs.
+uint32_t skip_clipped_comment(const char* s, uint32_t first, uint32_t limit) noexcept {
+  char quote = 0;
+  uint32_t possible_end = first;
+  for (uint32_t i = first; i < limit; ++i) {
+    const char ch = s[i];
+    const char next = i + 1u < limit ? s[i + 1u] : '\0';
+    if (ch == '\n') {
+      if (quote && possible_end != first) return possible_end;
+      possible_end = first;
+      quote = 0;
+    } else if (quote) {
+      if (ch == quote) quote = 0;
+      else if (ch == '\\' && i + 1u < limit) ++i;
+      else if (ch == '*' && next == '/' && possible_end == first) possible_end = i + 2u;
+    } else if (ch == '"' || ch == '\'') {
+      quote = ch;
+    } else if (ch == '/' && next == '/') {
+      while (i + 1u < limit && s[i + 1u] != '\n') ++i;
+    } else if (ch == '/' && next == '*') {
+      return first;
+    } else if (ch == '*' && next == '/') {
+      return i + 2u;
+    }
+  }
+  return quote ? possible_end : first;
+}
+
+enum class ParenHead { Group, Direct, Indirect, Control, Unevaluated, Generic, TypeSpecifier, Declarator, Parameters, CastOperand, Builtin };
+
+// #10201: while ((void ( /* note */ * const )(int))x8 != 0) must preserve
+// x7. Match whole qualifiers so (*const_ready)() remains an invocation.
+// Regression: tests/wasm-phase1-bridge-parity.test.mjs.
+bool is_pointer_qualifier(const char* s, uint32_t len) noexcept {
+  return eq_lit(s, len, "const") || eq_lit(s, len, "volatile") ||
+         eq_lit(s, len, "restrict") || eq_lit(s, len, "_Atomic") ||
+         eq_lit(s, len, "__restrict") || eq_lit(s, len, "__restrict__");
+}
+
+// #10201 (part3-c2.test.mjs): 1 + (Status)(a2) is a cast only with
+// evidence such as "typedef uint64 Status;". Track simple aliases in
+// the bounded caller window, never infer them from a name suffix.
+struct CallerTypes {
+  hex_style::Str aliases[32]{};
+  uint32_t levels[32]{}, hidden[32]{};
+  uint32_t count = 0u, level = 0u;
+  void leave_scope() noexcept {
+    while (count && levels[count - 1u] >= level) --count;
+    for (uint32_t j = 0; j < count; ++j) if (hidden[j] > level) hidden[j] = 0u;
+    if (level) --level;
+  }
+  // A local function pointer can hide a file-scope alias, including
+  // Callback Status = cb when Callback itself is a function pointer.
+  void hide(const char* name, uint32_t n) noexcept {
+    for (uint32_t j = 0; j < count; ++j)
+      if (!hidden[j] && eq_bytes(aliases[j].p, aliases[j].n, name, n)) hidden[j] = level + 1u;
+  }
+  void hide_declarator(const char* s, uint32_t len) noexcept {
+    uint32_t n = 1u;
+    while (n < len && is_ident_char(s[n])) ++n;
+    uint32_t i = n;
+    skip_caller_trivia(s, len, i);
+    if (i < len && (s[i] == '=' || s[i] == ';' || s[i] == ',')) hide(s, n);
+  }
+  void hide_pointer(const char* s, uint32_t len) noexcept {
+    uint32_t i = 1u;
+    skip_caller_trivia(s, len, i);
+    // In (*const volatile Status) the name follows the pointer qualifiers.
+    uint32_t name, n;
+    do {
+      while (i < len && s[i] == '(') {
+        ++i;
+        skip_caller_trivia(s, len, i);
+      }
+      name = i;
+      while (i < len && is_ident_char(s[i])) ++i;
+      n = i - name;
+      skip_caller_trivia(s, len, i);
+    } while (n && i < len && (is_ident_start(s[i]) || s[i] == '('));
+    if (!n || i >= len || s[i] != ')') return;
+    hide(s + name, n);
+  }
+  bool contains(hex_style::Str word) const noexcept {
+    for (uint32_t i = 0; i < count; ++i)
+      if (!hidden[i] && eq_bytes(aliases[i].p, aliases[i].n, word.p, word.n)) return true;
+    return false;
+  }
+  void observe(const char* s, uint32_t len) noexcept {
+    if (count == 32u || len <= 7u || !starts_with_lit(s, len, "typedef") || is_ident_char(s[7])) return;
+    uint32_t i = 7u;
+    skip_caller_trivia(s, len, i);
+    if (i == len || !is_ident_start(s[i])) return;
+    while (i < len && is_ident_char(s[i])) ++i;
+    skip_caller_trivia(s, len, i);
+    if (i == len || !is_ident_start(s[i])) return;
+    const uint32_t name = i;
+    while (i < len && is_ident_char(s[i])) ++i;
+    if (i == len) {
+      // A repeated declaration in one scope needs only one slot.
+      for (uint32_t j = count; j && levels[j - 1u] == level; --j)
+        if (eq_bytes(aliases[j - 1u].p, aliases[j - 1u].n, s + name, i - name)) return;
+      hidden[count] = 0u;
+      levels[count] = level;
+      aliases[count++] = {s + name, i - name};
+    }
+  }
+};
+
+struct CallSyntax {
+  const CallerTypes* types = nullptr;
+  bool unevaluated_body = false;
+  ParenHead head = ParenHead::Group;
+  uint32_t last_semi = 0u;
+  uint32_t last_call = 0u;
+  // Bits 0..7 represent x0..x7, bits 8..15 d0..d7.
+  uint32_t grouped_writes = 0u;
+};
+
+// Type heads have the same spelling in casts and sizeof VLA bounds.
+bool is_operand_type(hex_style::Str word) noexcept {
+  return hex_style::is_type_word(word) ||
+         word.eq_c("typeof") || word.eq_c("__typeof__") || word.eq_c("_Atomic") ||
+         // Scalar spellings from the C printer and its type aliases
+         // (part3-c2.test.mjs). Match whole names, never a callee prefix.
+         word.eq_c("__int32") || word.eq_c("_Float16") || word.eq_c("__fp16") ||
+         word.eq_c("__SIZE_TYPE__") || word.eq_c("ptrdiff_t") || word.eq_c("ssize_t") ||
+         word.eq_c("int128_t") || word.eq_c("uint128_t") ||
+         word.eq_c("__int128_t") || word.eq_c("__uint128_t") || word.eq_c("restrict");
+}
+
+// #10201: sizeof(x8) /* note */; and while (ready) /* spin */; preserve
+// x7. Only a call in an evaluated condition, e.g. while (ready());, kills it.
+// Regression: tests/wasm-phase1-bridge-parity.test.mjs.
+ParenHead paren_head(const char* s, uint32_t end, bool callable, uint32_t first_word, bool assignment_rhs,
+                     const CallerTypes* types = nullptr) noexcept {
+  if (end == 0u) return ParenHead::Group;
+  // #10201: while (callbacks[i]()) and while ((ready)()) stop x7. A
+  // parenthesized type, e.g. (unsigned long)(x8), introduces a cast instead.
+  // Regression: tests/wasm-phase1-bridge-parity.test.mjs.
+  if (s[end - 1u] == ']') return ParenHead::Indirect;
+  if (s[end - 1u] == ')' && callable) {
+    if (first_word) {
+      uint32_t i = first_word;
+      while (i < end && is_ident_char(s[i])) ++i;
+      const hex_style::Str word{s + first_word, i - first_word};
+      // A bare identifier may denote either a typedef or a function. Without
+      // declarations, retain the existing assignment interpretation for
+      // (Status)(x8). A suffix alone cannot rule out (ready_t)(x8) in a guard.
+      if (assignment_rhs || is_operand_type(word) || (types && types->contains(word))) return ParenHead::CastOperand;
+    }
+    return ParenHead::Indirect;
+  }
+  uint32_t start = end;
+  while (start && is_ident_char(s[start - 1u])) --start;
+  if (start == end || !is_ident_start(s[start])) return ParenHead::Group;
+  const char* id = s + start;
+  const uint32_t len = end - start;
+  // #10201: (__hex_u32_to_f32(x2)) preserves x0. Its arguments
+  // are still evaluated, so a real call inside the helper counts.
+  if (starts_with_lit(id, len, "__hex_")) return ParenHead::Builtin;
+  if (eq_lit(id, len, "if") || eq_lit(id, len, "while") ||
+      eq_lit(id, len, "for") || eq_lit(id, len, "switch")) return ParenHead::Control;
+  // #10201: in sizeof(_Atomic(int)[f()]), the bound is evaluated.
+  // The type specifier ends at ')', before the bracket (part3-c2).
+  if (eq_lit(id, len, "_Atomic") || eq_lit(id, len, "typeof") ||
+      eq_lit(id, len, "__typeof__")) return ParenHead::TypeSpecifier;
+  // #10201 (part3-c2): _Generic and compiler queries do not run
+  // their controlling expressions. Association expressions may run.
+  if (eq_lit(id, len, "_Generic")) return ParenHead::Generic;
+  if (eq_lit(id, len, "__builtin_constant_p") || eq_lit(id, len, "__builtin_types_compatible_p") ||
+      eq_lit(id, len, "__builtin_classify_type") || eq_lit(id, len, "__builtin_has_attribute"))
+    return ParenHead::TypeSpecifier;
+  if (eq_lit(id, len, "sizeof") ||
+      eq_lit(id, len, "_Alignof") || eq_lit(id, len, "alignof") ||
+      eq_lit(id, len, "__alignof__") || eq_lit(id, len, "__alignof")) {
+    return ParenHead::Unevaluated;
+  }
+  return ParenHead::Direct;
+}
+
+uint32_t find_matching_open_paren(const char* s, uint32_t lo, uint32_t close_idx,
+                                  CallSyntax* call = nullptr) noexcept;
+
+// Check for an evaluated call anywhere in the completed statement.
 // When implicit_semi is true, the statement is an inline prefix segment without trailing ';'.
-bool is_prior_call_stmt(const char* s, uint32_t len, bool implicit_semi) noexcept {
+bool is_prior_call_stmt(const char* s, uint32_t len, bool implicit_semi, uint32_t& grouped_writes,
+                        const CallerTypes& types) noexcept {
   uint32_t p = len;
   if (!implicit_semi) {
     if (len < 4u || s[len - 1u] != ';') return false;
@@ -129,35 +317,42 @@ bool is_prior_call_stmt(const char* s, uint32_t len, bool implicit_semi) noexcep
     if (len < 3u) return false;
   }
   while (p > 0u && is_ascii_ws(s[p - 1u])) --p;
-  if (p == 0u || s[p - 1u] != ')') return false;
-  --p;  // at ')'
-  int32_t depth = 1;
-  while (p > 0u && depth > 0) {
-    --p;
-    if (s[p] == ';') return false;
-    if (s[p] == ')') ++depth;
-    else if (s[p] == '(') --depth;
+  uint32_t last_close = p;
+  while (last_close && s[last_close - 1u] != ')') --last_close;
+  if (!last_close) return false;
+  // An extern prototype declares a name without invoking it. Leave
+  // initializers and variable array bounds to the expression scanner.
+  if (p > 6u && starts_with_lit(s, p, "extern") && !is_ident_char(s[6])) {
+    uint32_t i = 6u;
+    while (i < p && s[i] != '=' && s[i] != '[') ++i;
+    if (i == p) return false;
   }
-  if (depth != 0) return false;
-  while (p > 0u && is_ascii_ws(s[p - 1u])) --p;
-  if (p == 0u) return false;
-  if (s[p - 1u] == ')') {
-    uint32_t q = p - 1u;
-    int32_t pd = 1;
-    bool has_fnptr = false;
-    while (q > 0u && pd > 0) {
-      --q;
-      if (s[q] == ')') ++pd;
-      else if (s[q] == '(') --pd;
-      if (q + 2u < p && s[q] == '(' && s[q + 1u] == '*') has_fnptr = true;
-    }
-    return has_fnptr;
+  // #10201 / C2-008: bar(")") inline and bar(";") on a preceding line
+  // must both stop x7 leaking into foo(). Only unquoted tokens delimit calls.
+  // Regression: tests/wasm-phase1-bridge-parity.test.mjs.
+  CallSyntax args{&types};
+  const uint32_t open = find_matching_open_paren(s, 0u, p - 1u, &args);
+  // #10201: x0 = (a1, x2 = 7) commits both register writes.
+  // Require a directly evaluated RHS, never a list of call arguments.
+  if (open != UINT32_MAX && args.last_semi <= open && args.head == ParenHead::Group &&
+      direct_statement_expr(s, open + 1u)) grouped_writes = args.grouped_writes;
+  // #10201 (part3-c2.test.mjs): side = consume() + 1 kills x0 even
+  // without a final ')'. The body of ({ consume(); x0 = a1; 3; })
+  // was scanned separately, so replaying its call would lose the new x0.
+  return args.last_call > args.last_semi;
+}
+
+// A result annotation may separate the destination from its assignment.
+bool has_assignment_after(const char* s, uint32_t len, uint32_t p) noexcept {
+  while (p < len) {
+    if (is_ascii_ws(s[p])) { ++p; continue; }
+    if (p + 1u >= len || s[p] != '/' || s[p + 1u] != '*') break;
+    p += 2u;
+    while (p + 1u < len && (s[p] != '*' || s[p + 1u] != '/')) ++p;
+    if (p + 1u >= len) return false;
+    p += 2u;
   }
-  if (contains_lit(s, len, "__hex_")) return false;
-  if (!is_ident_char(s[p - 1u])) return false;
-  uint32_t id_start = p - 1u;
-  while (id_start > 0u && is_ident_char(s[id_start - 1u])) --id_start;
-  return is_ident_start(s[id_start]);
+  return p + 1u < len && s[p] == '=' && s[p + 1u] != '=';
 }
 
 // Process one trimmed statement for inferCallerDefinedArgRegs.
@@ -167,54 +362,52 @@ bool process_caller_stmt(
     uint32_t len,
     int32_t& max_int,
     int32_t& max_fp,
-    bool implicit_semi) noexcept {
+    bool implicit_semi, uint32_t& grouped_writes, const CallerTypes& types) noexcept {
   if (len == 0u) return false;
   // Exact-statement `{` or `}` barrier (matches JS `trimmed === '{' || trimmed === '}'`)
   if (eq_lit(s, len, "{") || eq_lit(s, len, "}")) return true;
   if (starts_with_lit(s, len, "return ") || starts_with_lit(s, len, "goto ") ||
-      eq_lit(s, len, implicit_semi ? "break" : "break;") || is_label_stmt(s, len)) {
+      eq_lit(s, len, implicit_semi ? "break" : "break;")) {
     return true;
   }
-  if (is_prior_call_stmt(s, len, implicit_semi)) {
-    if (len >= 3u && s[0] == 'x' && s[1] == '0') {
-      uint32_t p = 2u;
-      while (p < len && is_ascii_ws(s[p])) ++p;
-      if (p < len && s[p] == '=' && (p + 1u >= len || s[p + 1u] != '=')) {
-        if (max_int < 0) max_int = 0;
-      }
-    }
-    if (len >= 3u && s[0] == 'd' && s[1] == '0') {
-      uint32_t p = 2u;
-      while (p < len && is_ascii_ws(s[p])) ++p;
-      if (p < len && s[p] == '=' && (p + 1u >= len || s[p + 1u] != '=')) {
-        if (max_fp < 0) max_fp = 0;
-      }
-    }
-    return true;
-  }
+  // The outer scanner already sequences comma operands. A remaining
+  // comma can belong to a conditional arm, never a new destination.
+  const bool barrier = is_prior_call_stmt(s, len, implicit_semi, grouped_writes, types);
   if (len >= 3u && (s[0] == 'x' || s[0] == 'd') && s[1] >= '0' && s[1] <= '7') {
-    uint32_t p = 2u;
-    while (p < len && is_ascii_ws(s[p])) ++p;
-    if (p < len && s[p] == '=' && (p + 1u >= len || s[p + 1u] != '=')) {
-      int32_t k = static_cast<int32_t>(s[1] - '0');
-      if (s[0] == 'x') {
-        if (k > max_int) max_int = k;
-      } else {
-        if (k > max_fp) max_fp = k;
-      }
-      return false;
+    if (has_assignment_after(s, len, 2u)) {
+      (s[0] == 'x' ? max_int : max_fp) = static_cast<int32_t>(s[1] - '0');
     }
   }
-  return false;
+  return barrier;
 }
 
-// Find matching '(' for closing ')' at s[close_idx], skipping strings, chars, and /* ... */.
-// Returns open index or UINT32_MAX if unmatched.
-uint32_t find_matching_open_paren(const char* s, uint32_t lo, uint32_t close_idx) noexcept {
-  // Scan forward from lo to close_idx tracking paren stack depths on a tiny stack?
-  // Even simpler: forward scan recording the open_idx for each depth up to 64.
-  uint32_t stack[64];
+// Scan through close_idx, recording evaluated calls even if the last token
+// isn't ')'. Return the matching '(' for a final ')' or UINT32_MAX.
+uint32_t find_matching_open_paren(const char* s, uint32_t lo, uint32_t close_idx,
+                                  CallSyntax* call) noexcept {
+  struct OpenParen {
+    uint32_t index; ParenHead head; uint32_t first_word;
+    bool evaluated, sizeof_type, array_type;
+    uint32_t brackets;
+  };
+  OpenParen stack[64];
+  uint32_t token_end = lo, last_fnptr = UINT32_MAX;
+  uint32_t sizeof_operand_end = 0u, sizeof_nesting = 0u;
+  bool sizeof_prefix = false;
+  uint32_t pointer_end = 0u, declarator_end = 0u, parameters_end = 0u;
+  bool callable = false;
+  uint32_t callee_word = 0u;
+  bool expression_name = false;
+  bool assignment_rhs = false;
   uint32_t sp = 0u;
+  bool after_group_comma = false;
+  uint32_t group_subscripts = 0u, pending_write = 0u;
+  uint32_t group_ternary = 0u;
+  uint32_t braces = 0u;
+  auto evaluated_here = [&]() {
+    return !sizeof_nesting && (!sp || sp > 64u || (stack[sp - 1u].head != ParenHead::Generic &&
+        (stack[sp - 1u].evaluated || stack[sp - 1u].brackets)));
+  };
   bool in_str = false;
   bool in_chr = false;
   bool in_blk = false;
@@ -229,12 +422,12 @@ uint32_t find_matching_open_paren(const char* s, uint32_t lo, uint32_t close_idx
     }
     if (in_str) {
       if (c == '\\' && i + 1u <= close_idx) { ++i; continue; }
-      if (c == '"') in_str = false;
+      if (c == '"') { in_str = false; token_end = i + 1u; }
       continue;
     }
     if (in_chr) {
       if (c == '\\' && i + 1u <= close_idx) { ++i; continue; }
-      if (c == '\'') in_chr = false;
+      if (c == '\'') { in_chr = false; token_end = i + 1u; }
       continue;
     }
     if (c == '/' && i + 1u <= close_idx && s[i + 1u] == '*') {
@@ -242,16 +435,233 @@ uint32_t find_matching_open_paren(const char* s, uint32_t lo, uint32_t close_idx
       ++i;
       continue;
     }
+    // A comment following the separator belongs to neither operand.
+    if (call && after_group_comma && !is_ascii_ws(c)) {
+      if ((c == 'x' || c == 'd') && close_idx - i > 2u &&
+          s[i + 1u] >= '0' && s[i + 1u] <= '7' && has_assignment_after(s, close_idx, i + 2u)) {
+        pending_write = 1u << ((c == 'd' ? 8u : 0u) + s[i + 1u] - '0');
+      }
+      after_group_comma = false;
+    }
     if (c == '"') { in_str = true; continue; }
     if (c == '\'') { in_chr = true; continue; }
+    if (call) {
+      // A line comment in a multiline body ends before a call following }).
+      if (c == '/' && i < close_idx && s[i + 1u] == '/') {
+        while (i < close_idx && s[i + 1u] != '\n') ++i;
+        continue;
+      }
+      if (c == '{') {
+        if (i == close_idx) call->unevaluated_body = !evaluated_here();
+        ++braces;
+      } else if (c == '}' && braces) --braces;
+      else if (c == ';' && !braces) call->last_semi = i;
+      if (!braces && sp == 1u && stack[0].head == ParenHead::Group) {
+        if (c == '[') ++group_subscripts;
+        else if (c == ']' && group_subscripts) --group_subscripts;
+        // A comma within the middle arm of ?: is conditional. A comma
+        // after its matching colon starts an unconditional operand.
+        else if (!group_subscripts && c == '?') ++group_ternary;
+        else if (!group_subscripts && c == ':' && group_ternary) --group_ternary;
+        else if (!group_subscripts && !group_ternary && (c == ',' || c == ')')) {
+          // Delay each write until its operand completes. An intervening
+          // call kills previous operands, but not its own destination.
+          call->grouped_writes |= pending_write;
+          pending_write = 0u;
+          after_group_comma = c == ',';
+        }
+      }
+    }
+    const uint32_t preceding_end = token_end;
+    // A member or assignment RHS can call a type-like name: side = id(*p)[4].
+    if (is_ident_start(c) && (i == lo || !is_ident_char(s[i - 1u]))) {
+      expression_name = preceding_end > lo && (s[preceding_end - 1u] == '=' || s[preceding_end - 1u] == '.' ||
+          (preceding_end - lo >= 2u && s[preceding_end - 2u] == '-' && s[preceding_end - 1u] == '>'));
+    }
+    if (!is_ascii_ws(c)) token_end = i + 1u;
+    // #10201 (part3-c2.test.mjs): sizeof values[f()] skips the entire
+    // subscript, unlike the bound in sizeof(int[f()]). Follow subsequent
+    // brackets and calls on the same operand, but stop at binary operators.
+    if (sizeof_nesting) {
+      if (c == '[' || c == '(') ++sizeof_nesting;
+      else if ((c == ']' || c == ')') && --sizeof_nesting == 0u) sizeof_operand_end = token_end;
+    } else if (sizeof_operand_end && preceding_end == sizeof_operand_end && !is_ascii_ws(c)) {
+      if (c == '[' || c == '(') sizeof_nesting = 1u;
+      else if (c == '.' || (c == '-' && i < close_idx && s[i + 1u] == '>') ||
+               (c == '>' && i && s[i - 1u] == '-')) sizeof_operand_end = token_end;
+      else if (is_ident_start(c) && (s[preceding_end - 1u] == '.' || s[preceding_end - 1u] == '>')) {
+        sizeof_operand_end = token_end;
+        while (sizeof_operand_end < close_idx && is_ident_char(s[sizeof_operand_end])) ++sizeof_operand_end;
+      }
+    } else if (call && !is_ascii_ws(c)) {
+      // sizeof consumes a unary expression, including any prefix operators
+      // before the primary and postfix accesses after it (part3-c2).
+      const bool unary_prefix = sizeof_prefix;
+      // #10201: __alignof__ p[f()] also consumes its postfix operand.
+      const auto follows = [&](const char* keyword, uint32_t n) {
+        // __alignof is also a prefix of __alignof__. Match a complete token.
+        return (preceding_end < i || !is_ident_char(c)) && preceding_end >= n &&
+            (preceding_end == n || !is_ident_char(s[preceding_end - n - 1u])) &&
+            eq_lit(s + preceding_end - n, n, keyword);
+      };
+      const bool starts_operand = unary_prefix || follows("sizeof", 6u) ||
+          follows("__alignof__", 11u) || follows("__alignof", 9u);
+      sizeof_prefix = starts_operand && (c == '*' || c == '&' || c == '!' ||
+                                         c == '~' || c == '+' || c == '-');
+      if (starts_operand && is_ident_start(c)) {
+        sizeof_operand_end = token_end;
+        while (sizeof_operand_end < close_idx && is_ident_char(s[sizeof_operand_end])) ++sizeof_operand_end;
+      } else if (unary_prefix && c == '(') {
+        sizeof_nesting = 1u;
+      }
+    }
+    if (call && sp && sp <= 64u) {
+      // #10201: (id->ready)(x8) is an expression even though id also names
+      // a type. See tests/wasm-phase1-bridge-parity.test.mjs.
+      auto& group = stack[sp - 1u];
+      if (group.head == ParenHead::Generic) {
+        if (c == '[') ++group.brackets;
+        else if (c == ',' && !group.brackets) group.head = ParenHead::Builtin;
+      }
+      // #10201: sizeof(int[ready()]) evaluates the VLA bound, unlike
+      // sizeof(values[ready()]). The type can also come from a dereferenced cast.
+      // #10201: sizeof(int (*[f()])(int)) depends on f(). The
+      // declarator, rather than the outer type, owns these dimensions.
+      if (c == '[' && sp >= 2u && last_fnptr == group.index && pointer_end == preceding_end) {
+        const auto& parent = stack[sp - 2u];
+        if (parent.sizeof_type && parent.first_word && !parent.brackets) {
+          uint32_t end = parent.first_word;
+          while (end < i && is_ident_char(s[end])) ++end;
+          group.sizeof_type = group.array_type =
+              is_operand_type({s + parent.first_word, end - parent.first_word});
+        }
+      }
+      if (group.sizeof_type && c == '[' && group.array_type) ++group.brackets;
+      else if (group.sizeof_type && c == '[' && group.first_word) {
+        uint32_t end = group.first_word;
+        while (end < i && is_ident_char(s[end])) ++end;
+        // #10201: every VLA dimension can contain an evaluated call.
+        group.array_type = is_operand_type({s + group.first_word, end - group.first_word});
+        if (group.array_type) group.brackets = 1u;
+      } else if (group.brackets && c == ']') --group.brackets;
+      if (preceding_end == group.index + 1u && is_ident_start(c)) group.first_word = i;
+      else if (!is_ident_char(c) && !is_ascii_ws(c) && c != '*' && c != '(' && c != ')')
+        group.first_word = 0u;
+    }
+    // Follow the tokens of an abstract pointer declarator across trivia.
+    // A name or expression breaks the chain of stars and qualifiers.
+    if (call && c == '*' && preceding_end && s[preceding_end - 1u] == '(') {
+      last_fnptr = preceding_end - 1u;
+      pointer_end = token_end;
+    } else if (call && pointer_end && preceding_end == pointer_end) {
+      if (c == '*') pointer_end = token_end;
+      else if (is_ident_start(c)) {
+        uint32_t end = i + 1u;
+        while (end < close_idx && is_ident_char(s[end])) ++end;
+        if (is_pointer_qualifier(s + i, end - i)) pointer_end = end;
+      }
+    }
     if (c == '(') {
-      if (sp < 64u) stack[sp] = i;
+      // #10201: bar /* note */ (")"); must stop x7. Comments and whitespace
+      // do not change the previous token (tests/wasm-phase1-bridge-parity.test.mjs).
+      auto head = call ? paren_head(s, preceding_end, callable, callee_word, assignment_rhs, call->types) : ParenHead::Group;
+      // #10201: in int (*fp)(char a[f()]), fp is a declared name.
+      // Keep (*fp)(x) callable when there is no preceding type.
+      if (head == ParenHead::Direct) {
+        uint32_t word = preceding_end;
+        while (word && is_ident_char(s[word - 1u])) --word;
+        if (!expression_name && is_operand_type({s + word, preceding_end - word})) {
+          uint32_t next = i;
+          do {
+            ++next;
+            skip_caller_trivia(s, close_idx, next);
+          } while (next < close_idx && s[next] == '(');
+          if (next < close_idx && s[next] == '*') head = ParenHead::Declarator;
+        }
+      }
+      if (sizeof_operand_end && preceding_end == sizeof_operand_end) head = ParenHead::Unevaluated;
+      if (declarator_end && preceding_end == declarator_end) head = ParenHead::Parameters;
+      // #10201: a nested sizeof inside a VLA bound suppresses evaluation
+      // again. Each group inherits the evaluation state at its opening.
+      if (call && sp == 0u) {
+        call->grouped_writes = pending_write = group_subscripts = 0u;
+        group_ternary = 0u;
+        after_group_comma = head == ParenHead::Group;
+      }
+      if (sp < 64u) {
+        const bool live = evaluated_here();
+        const bool is_sizeof = head == ParenHead::Unevaluated && preceding_end >= 6u &&
+            eq_lit(s + preceding_end - 6u, 6u, "sizeof");
+        // sizeof(*(int (*)[n()])p) needs the bound of the pointed-to
+        // array. sizeof((int (*)[n()])p) needs only the pointer size.
+        const bool dereferenced_type = sp && stack[sp - 1u].sizeof_type &&
+            !stack[sp - 1u].brackets && preceding_end && (s[preceding_end - 1u] == '*' ||
+            (stack[sp - 1u].head == ParenHead::Group && preceding_end == stack[sp - 1u].index + 1u));
+        // #10201: the prototype in (int (*)(char a[f()]))p never
+        // evaluates its bounds. Resume at the operand (part3-c2.test.mjs).
+        const bool evaluated = live && head != ParenHead::Unevaluated &&
+            head != ParenHead::TypeSpecifier && head != ParenHead::Parameters;
+        stack[sp] = {i, head, 0u, evaluated,
+                     (live && is_sizeof) || dereferenced_type, false, 0u};
+      }
       ++sp;
+      assignment_rhs = preceding_end && s[preceding_end - 1u] == '=';
     } else if (c == ')') {
-      if (sp == 0u) return UINT32_MAX;
+      // #10201: in "x7); bar();" the first ')' can close a previous line.
+      // Keep looking for bar() but require its own matching '('.
+      // Regression: tests/wasm-phase1-bridge-parity.test.mjs.
+      if (sp == 0u) {
+        if (!call || i == close_idx) return UINT32_MAX;
+        // #10201: (void (*)(int))(uintptr_t)x8)(0); still has a visible
+        // function pointer when its outer '(' is on the previous line.
+        callable = last_fnptr != UINT32_MAX;
+        callee_word = 0u;
+        continue;
+      }
       --sp;
+      if (call && sp < 64u) {
+        // #10201: in while ((void (*)(int))x8 != 0), (*) is an abstract
+        // declarator. Neither void (*) nor its (int) parameter list calls
+        // anything. (*ready)() still does (tests/wasm-phase1-bridge-parity.test.mjs).
+        auto& group = stack[sp];
+        // #10201: (ready_t)() has no operand to cast, so it must be a call
+        // even with a type-like name (tests/wasm-phase1-bridge-parity.test.mjs).
+        // In sizeof (state).values[f()] the member and its subscript
+        // are still part of the unevaluated operand.
+        if (group.head == ParenHead::Unevaluated && !sizeof_nesting) sizeof_operand_end = token_end;
+        if (group.head == ParenHead::CastOperand && preceding_end == group.index + 1u)
+          group.head = ParenHead::Indirect;
+        const bool declarator = group.head == ParenHead::Declarator ||
+            (last_fnptr == group.index && preceding_end == pointer_end);
+        if (declarator || (group.sizeof_type && group.array_type && last_fnptr == group.index)) {
+          declarator_end = token_end;
+          // sizeof(int (*)[f()]) only measures a pointer. Keep the
+          // outer bounds for sizeof(*(int (*)[f()])p) (part3-c2).
+          if (sp && stack[sp - 1u].head == ParenHead::Unevaluated)
+            stack[sp - 1u].first_word = 0u;
+        }
+        if (group.head == ParenHead::Parameters) parameters_end = token_end;
+        // (void (*)(int))(x8) casts x8. The enclosing expression in
+        // ((void (*)(int))x8)(0) is still a callable function pointer.
+        // #10201: a grouped expression such as (ops->ready) can be called
+        // without an explicit '*'. A trailing '*' belongs to a pointer type.
+        // Regression: tests/wasm-phase1-bridge-parity.test.mjs.
+        callable = (group.head == ParenHead::Group && !declarator &&
+                    preceding_end != parameters_end && s[preceding_end - 1u] != '*') ||
+                   group.head == ParenHead::Direct || group.head == ParenHead::Indirect;
+        callee_word = group.head == ParenHead::Group ? group.first_word : 0u;
+        // Inner statements are inspected separately. Record the enclosing
+        // consume(({ 3; })) but do not replay calls within its argument block.
+        if (!braces && !declarator && group.evaluated &&
+            (group.head == ParenHead::Direct || group.head == ParenHead::Indirect)) {
+          call->last_call = group.index;
+          call->grouped_writes = 0u;
+        }
+      }
       if (i == close_idx) {
-        return (sp < 64u) ? stack[sp] : UINT32_MAX;
+        if (sp >= 64u) return UINT32_MAX;
+        if (call) call->head = stack[sp].head;
+        return stack[sp].index;
       }
     }
   }
@@ -439,6 +849,8 @@ uint32_t hex_scan_arm64_entry_arg_regs(const uint8_t* code, uint32_t byte_len) {
         mark_write_int(rd);
       } else if (op23_25 == 6u || op23_25 == 7u) {
         mark_read_int(rn);
+        // C2-002 (tests/decompiler/part3-c2.test.mjs): BFI X0,X2,#12,#4 preserves X0 bits.
+        if (hex::arm64::is_bfm(w)) mark_read_int(rd);
         if (op23_25 == 7u) mark_read_int(rm);
         mark_write_int(rd);
       }
@@ -459,7 +871,23 @@ uint32_t hex_scan_arm64_entry_arg_regs(const uint8_t* code, uint32_t byte_len) {
       const uint32_t is_fp = (w >> 26) & 1u;
       const uint32_t op28_29 = (w >> 28) & 3u;
       const uint32_t op23_25 = (w >> 23) & 7u;
-      if (op28_29 == 2u && (op23_25 <= 3u || op23_25 == 5u)) {
+      // C2-003 (tests/decompiler/part3-c2.test.mjs): LDR X0,#16 overwrites
+      // X0 without a base read. PRFM never writes a register.
+      if (hex::arm64::is_ldr_literal(w)) {
+        if (is_fp) mark_write_fp(rd);
+        else mark_write_int(rd);
+      } else if (hex::arm64::is_lse_rmw(w)) {
+        mark_read_int(rn);
+        mark_read_int(rm);
+        mark_write_int(rd);
+      } else if (hex::arm64::is_ldapur_stlur_insn(w)) {
+        mark_read_int(rn);
+        if (((w >> 22) & 3u) == 0u) mark_read_int(rd); // STLUR
+        else mark_write_int(rd); // LDAPUR
+      } else if (hex::arm64::is_ldraa_ldrab_insn(w) || hex::arm64::is_ldapr_insn(w)) {
+        mark_read_int(rn);
+        mark_write_int(rd);
+      } else if (op28_29 == 2u && (op23_25 <= 3u || op23_25 == 5u)) {
         const uint32_t is_load = (w >> 22) & 1u;
         const uint32_t rt2 = (w >> 10) & 0x1Fu;
         mark_read_int(rn);
@@ -481,7 +909,7 @@ uint32_t hex_scan_arm64_entry_arg_regs(const uint8_t* code, uint32_t byte_len) {
         if (is_store) {
           if (is_fp) mark_read_fp(rd);
           else mark_read_int(rd);
-        } else {
+        } else if (is_fp || size != 3u || opc != 2u) { // exclude PRFM / PRFUM
           if (is_fp) mark_write_fp(rd);
           else mark_write_int(rd);
         }
@@ -493,7 +921,15 @@ uint32_t hex_scan_arm64_entry_arg_regs(const uint8_t* code, uint32_t byte_len) {
     if ((op0 & 0x07u) == 0x05u) {
       const uint32_t op21_24 = (w >> 21) & 0x0Fu;
       const uint32_t op28 = (w >> 28) & 1u;
-      if (op28 == 1u && (op21_24 & 0x08u) == 0x08u) {
+      // C2-001 (tests/decompiler/part3-c2.test.mjs): REV X1,X2 has no Rm.
+      // CCMP X1,#3,#0,eq neither reads X3 nor writes X0 (NZCV).
+      if (hex::arm64::is_cond_compare(w)) {
+        mark_read_int(rn);
+        if ((w & 0x800u) == 0u) mark_read_int(rm);
+      } else if (hex::arm64::is_one_source_bit_op(w)) {
+        mark_read_int(rn);
+        mark_write_int(rd);
+      } else if (op28 == 1u && (op21_24 & 0x08u) == 0x08u) {
         mark_read_int(rn);
         mark_read_int(rm);
         mark_read_int(ra);
@@ -566,63 +1002,279 @@ uint32_t hex_infer_caller_arg_regs(
     uint32_t call_byte_offset) {
   if (!c_text_utf8 || c_text_len == 0u || call_byte_offset > c_text_len) return 0u;
 
-  int32_t max_int = -1;
-  int32_t max_fp = -1;
-  bool stopped = false;
-
+  // #10201 (wasm-phase1-bridge-parity.test.mjs): mark support even
+  // for x3 alone, where both selector flags are false. Legacy readers
+  // continue to use the same counts and found bit.
+  struct CallerWrites {
+    int32_t max_int = -1, max_fp = -1;
+    int32_t result_int = -1, result_fp = -1;
+    uint32_t written_int = 0u, written_fp = 0u;
+  } defs;
+  CallerTypes types;
+  // #10201 (part3-c2.test.mjs): x2 = ({ ({ 3; }); 4; }) still
+  // completes x2. Save each enclosing statement separately. A barrier
+  // invalidates every pending snapshot, including conditional bodies.
+  struct Scope {
+    CallerWrites saved;
+    uint32_t start, depth, brackets, ternary, generation;
+    bool direct;
+  } scopes[64];
+  uint32_t generation = 0u;
+  auto reset_defs = [&]() {
+    ++generation;
+    defs = {};
+  };
   uint32_t line_start = call_byte_offset;
   while (line_start > 0u && c_text_utf8[line_start - 1u] != '\n') --line_start;
+  uint32_t first = line_start;
+  uint32_t lines = 0u;
+  for (; lines < 16u && first > 0u; ++lines) {
+    --first;
+    while (first > 0u && c_text_utf8[first - 1u] != '\n') --first;
+  }
 
-  // 1. Inline prefix statements on the same line before call_byte_offset (no arbitrary 512B cap)
-  if (call_byte_offset > line_start) {
-    uint32_t pref_lo = line_start;
-    const uint32_t pref_hi = call_byte_offset;
-    for (uint32_t k = pref_hi; k > pref_lo; --k) {
-      if (c_text_utf8[k - 1u] == '{') {
-        pref_lo = k;
-        break;
-      }
-    }
-    uint32_t seg_end = pref_hi;
-    while (seg_end > pref_lo && !stopped) {
-      uint32_t seg_start = seg_end;
-      while (seg_start > pref_lo && c_text_utf8[seg_start - 1u] != ';') --seg_start;
-      uint32_t tlo = seg_start;
-      uint32_t thi = seg_end;
-      trim_span(c_text_utf8, tlo, thi);
-      if (thi > tlo) {
-        if (process_caller_stmt(c_text_utf8 + tlo, thi - tlo, max_int, max_fp, /*implicit_semi=*/true)) {
-          stopped = true;
+  // #10201: an earlier /* notes makes // example */ a block-comment end.
+  // Use up to 16 extra lines for lexical state only, never as register writes
+  // (tests/wasm-phase1-bridge-parity.test.mjs).
+  uint32_t scan_start = first;
+  for (uint32_t n = 0u; n < 16u && scan_start > 0u; ++n) {
+    --scan_start;
+    while (scan_start > 0u && c_text_utf8[scan_start - 1u] != '\n') --scan_start;
+  }
+  if (lines == 16u) scan_start = skip_clipped_comment(c_text_utf8, scan_start, call_byte_offset);
+
+  // #10201: in /* note ... bar(")"); ... */ the call must not kill x7,
+  // but a quote inside the comment must not hide a real bar() after */.
+  // Scan the bounded window in source order. Only inspect disjoint code spans,
+  // excluding leading/trailing comments (tests/wasm-phase1-bridge-parity.test.mjs).
+  uint32_t start = call_byte_offset, end = 0u;
+  uint32_t depth = 0u;
+  uint32_t brackets = 0u, ternary = 0u;
+  uint32_t expression_braces = 0u;
+  uint32_t prefix_from = 0u;
+  uint32_t skipped_braces = 0u;
+  bool at_boundary = scan_start == 0u;
+  auto inspect = [&](bool implicit_semi, bool complete) {
+    brackets = ternary = 0u;
+    if (start >= end) return;
+    // #10201: after an unbraced if (a1) on the previous line even a
+    // direct assignment may be skipped. Blank/comment lines do not
+    // start a new statement (part3-c2.test.mjs).
+    // A statement can straddle the window. Its destination is outside
+    // the evidence, but a trailing call inside it still clobbers registers.
+    const bool guaranteed_write = at_boundary && complete && start >= first;
+    at_boundary = complete;
+    if (expression_braces && !complete) scopes[expression_braces - 1u].direct = false;
+    depth = 0u;
+    int32_t arg = -1, fp = -1;
+    uint32_t grouped_writes = 0u;
+    const bool barrier = process_caller_stmt(c_text_utf8 + start, end - start, arg, fp, implicit_semi, grouped_writes, types);
+    if (complete) types.observe(c_text_utf8 + start, end - start);
+    if (barrier) reset_defs();
+    // #10201: in x0 = foo(), the write follows foo. Only a consumed
+    // top-level semicolon commits a result. Still honor control barriers
+    // in the unfinished prefix (tests/decompiler/part3-c2.test.mjs).
+    // Writes inside ({ ... }) can supply calls in the same block.
+    // Nested control-flow joins, not expression nesting, end that proof.
+    if (guaranteed_write) {
+      if (grouped_writes) {
+        defs.written_int |= grouped_writes & 0xffu;
+        defs.written_fp |= grouped_writes >> 8;
+        for (int32_t k = 0; k < 8; ++k) {
+          if (defs.written_int & (1u << k)) defs.max_int = k;
+          if (defs.written_fp & (1u << k)) defs.max_fp = k;
         }
       }
-      if (seg_start <= pref_lo) break;
-      seg_end = seg_start - 1u;
-    }
-  }
-
-  // 2. Walk up to 16 preceding lines backward
-  uint32_t cur_end = line_start;
-  for (uint32_t lines_back = 0u; lines_back < 16u && cur_end > 0u && !stopped; ++lines_back) {
-    uint32_t prev_hi = cur_end - 1u;
-    if (prev_hi > 0u && c_text_utf8[prev_hi - 1u] == '\r') --prev_hi;
-    uint32_t prev_lo = cur_end - 1u;
-    while (prev_lo > 0u && c_text_utf8[prev_lo - 1u] != '\n') --prev_lo;
-
-    uint32_t tlo = prev_lo;
-    uint32_t thi = prev_hi;
-    trim_span(c_text_utf8, tlo, thi);
-    if (thi > tlo) {
-      if (process_caller_stmt(c_text_utf8 + tlo, thi - tlo, max_int, max_fp, /*implicit_semi=*/false)) {
-        stopped = true;
+      // #10201: x2 = consume() + 1 completes after the call. Count
+      // non-return destinations only with a freshly established receiver.
+      if (barrier && arg > 0) { defs.result_int = arg; arg = -1; }
+      if (barrier && fp > 0) { defs.result_fp = fp; fp = -1; }
+      if (defs.written_int & 1u || arg == 0) {
+        if (defs.result_int >= 0) {
+          defs.written_int |= 1u << defs.result_int;
+          if (defs.result_int > defs.max_int) defs.max_int = defs.result_int;
+        }
+        if (defs.result_fp >= 0) {
+          defs.written_fp |= 1u << defs.result_fp;
+          if (defs.result_fp > defs.max_fp) defs.max_fp = defs.result_fp;
+        }
       }
+      if (arg >= 0) defs.written_int |= 1u << arg;
+      if (fp >= 0) defs.written_fp |= 1u << fp;
+      if (arg > defs.max_int) defs.max_int = arg;
+      if (fp > defs.max_fp) defs.max_fp = fp;
     }
-    cur_end = prev_lo;
-  }
+    start = call_byte_offset;
+  };
 
-  const uint32_t int_count = (max_int >= 0) ? static_cast<uint32_t>(max_int + 1) : 0u;
-  const uint32_t fp_count = (max_fp >= 0) ? static_cast<uint32_t>(max_fp + 1) : 0u;
-  const uint32_t found = (max_int >= 0 || max_fp >= 0) ? HEX_CALLER_ARG_FOUND_BIT : 0u;
-  return (int_count & 0xFFu) | ((fp_count & 0xFFu) << 8) | found;
+  bool in_block = false;
+  auto in_typedef = [&]() {
+    return start < end && starts_with_lit(c_text_utf8 + start, end - start, "typedef") &&
+           (end - start == 7u || !is_ident_char(c_text_utf8[start + 7u]));
+  };
+  uint32_t group_opens = 0u;
+  char quote = 0;
+  for (uint32_t k = scan_start; k < call_byte_offset; ++k) {
+    const char ch = c_text_utf8[k];
+    const char next = k + 1u < call_byte_offset ? c_text_utf8[k + 1u] : '\0';
+    if (ch == '\n') {
+      // #10201: a newline in the comment in bar(";" /* ... */); or
+      // callbacks[i] /* ... */ () must not split the call.
+      // Regression: tests/wasm-phase1-bridge-parity.test.mjs.
+      if (in_block && start < end &&
+          (depth || c_text_utf8[end - 1u] == ')' || c_text_utf8[end - 1u] == ']' ||
+           is_ident_char(c_text_utf8[end - 1u]))) continue;
+      // Parenthesized declarators and prototypes can span lines. Keep
+      // their full depth in sync with the uninterrupted opening group.
+      if (depth || in_typedef()) continue;
+      // A comma continues the same statement and its guard across
+      // lines. Do not treat the next operand as a conditional body.
+      if (start < end && c_text_utf8[end - 1u] == ',') continue;
+      if (skipped_braces) continue;
+      inspect(false, false);
+      quote = 0;
+    } else if (in_block) {
+      if (ch == '*' && next == '/') {
+        in_block = false;
+        ++k;
+      }
+    } else if (quote) {
+      if (ch == quote) quote = 0;
+      else if (ch == '\\' && k + 1u < call_byte_offset) ++k;
+      end = k + 1u;
+    } else if (ch == '/' && next == '/') {
+      while (k + 1u < call_byte_offset && c_text_utf8[k + 1u] != '\n') ++k;
+    } else if (ch == '/' && next == '*') {
+      in_block = true;
+      ++k;
+    } else if (skipped_braces) {
+      if (ch == '{') ++skipped_braces;
+      else if (ch == '}') --skipped_braces;
+      else if (ch == '"' || ch == '\'') quote = ch;
+      end = k + 1u;
+    } else if (ch == '{' && (depth || expression_braces)) {
+      // #10201 (part3-c2.test.mjs): sizeof(({ consume(); 3; }))
+      // evaluates neither calls nor writes. Reuse the operand parser so
+      // a statement expression in an evaluated VLA bound still runs.
+      const uint32_t from = start > prefix_from ? start : prefix_from;
+      if (depth && from < k) {
+        CallSyntax prefix{&types};
+        find_matching_open_paren(c_text_utf8 + from, 0u, k - from, &prefix);
+        if (prefix.unevaluated_body) {
+          skipped_braces = 1u;
+          continue;
+        }
+        // Check disjoint prefixes even across chains of statement expressions.
+        if (prefix.last_call > prefix.last_semi) reset_defs();
+      }
+      if (expression_braces == 64u) return HEX_CALLER_ARG_EVIDENCE_BIT | HEX_CALLER_ARG_CONTIGUOUS_BIT;
+      const bool direct = at_boundary && start < end &&
+          (direct_statement_expr(c_text_utf8 + start, end - start) ||
+           (end == start + 1u && c_text_utf8[start] == '('));
+      // A nested ordinary block is a control-flow join, not an expression.
+      if (!depth) {
+        reset_defs();
+        for (uint32_t n = 0; n < expression_braces; ++n) scopes[n].start = call_byte_offset;
+      }
+      scopes[expression_braces++] = {defs, at_boundary ? start : call_byte_offset,
+          depth, brackets, ternary, generation, direct};
+      ++types.level;
+      at_boundary = true;
+      start = call_byte_offset;
+      depth = brackets = ternary = 0u;
+    } else if (ch == '}' && expression_braces) {
+      const auto& outer = scopes[--expression_braces];
+      types.leave_scope();
+      prefix_from = k + 1u;
+      if (!outer.depth) reset_defs();
+      else if (!outer.direct) defs = outer.generation == generation ? outer.saved : CallerWrites{};
+      start = outer.depth ? outer.start : call_byte_offset;
+      depth = start == call_byte_offset ? 0u : outer.depth;
+      brackets = outer.brackets;
+      ternary = outer.ternary;
+    } else if (ch == '{' || ch == '}' ||
+               (ch == ':' && !depth && next != ':' && start < end &&
+                is_label_name(c_text_utf8 + start, end - start))) {
+      // #10201: a jump can bypass every write before L: and a branch
+      // can skip all writes inside { ... }. Keep writes after the join.
+      // A label inside an unbraced control statement does not make
+      // its body unconditional (if (a1) L: x2 = ({ ... });).
+      if (ch != ':') at_boundary = true;
+      if (ch == '{') ++types.level;
+      else if (ch == '}') types.leave_scope();
+      reset_defs();
+      start = call_byte_offset;
+      depth = 0u;
+    } else if (ch == ',' && !depth && !brackets && !ternary && start < end && at_boundary) {
+      // #10201: each top-level operand completes in order. Even a
+      // standalone call can precede a guaranteed write. An unbraced
+      // control header, however, guards the entire comma expression.
+      uint32_t n = 0u;
+      const char* first_token = c_text_utf8 + start;
+      while (n < end - start && is_ident_char(first_token[n])) ++n;
+      if (paren_head(first_token, n, false, 0u, false) == ParenHead::Control ||
+          eq_lit(first_token, n, "else") || eq_lit(first_token, n, "do") ||
+          eq_lit(first_token, n, "return") || eq_lit(first_token, n, "goto")) {
+        end = k + 1u;
+      } else {
+        inspect(true, true);
+      }
+    } else if (ch == ';' && !depth) {
+      // #10201: bar(")"); x0=1; on a preceding line must kill x7 and
+      // retain x0. Split only at unquoted top-level semicolons, including
+      // after trailing comments (tests/wasm-phase1-bridge-parity.test.mjs).
+      inspect(true, true);
+      at_boundary = true;
+    } else if (!is_ascii_ws(ch)) {
+      // #10201: a local label or conditional side effect does not
+      // cancel the outer assignment. Decline explicit jumps, including
+      // if (a1) goto L, but ignore quoted and commented tokens.
+      if (expression_braces && ch == 'g' && (!k || !is_ident_char(c_text_utf8[k - 1u])) &&
+          starts_with_lit(c_text_utf8 + k, call_byte_offset - k, "goto") &&
+          (call_byte_offset - k == 4u || !is_ident_char(c_text_utf8[k + 4u]))) {
+        for (uint32_t n = 0; n < expression_braces; ++n) scopes[n].start = call_byte_offset;
+      }
+      // A pointer name inside a prototype's parameter list goes out
+      // of scope at its closing paren. Only observe local declarators.
+      // Redundant grouping in int ((*const Status))(int) introduces
+      // no parameter scope. A prototype has tokens before its inner group.
+      // Members live in a separate namespace. Use the last code byte
+      // so trivia after a dot or arrow cannot turn a field into a local.
+      // A repeated typedef is still a type, never a value declarator.
+      if (types.count && !depth && !brackets && is_ident_start(ch) &&
+          !in_typedef() &&
+          (!end || (c_text_utf8[end - 1u] != '.' && c_text_utf8[end - 1u] != '>')) &&
+          (!k || !is_ident_char(c_text_utf8[k - 1u])))
+        types.hide_declarator(c_text_utf8 + k, call_byte_offset - k);
+      if (types.count && ch == '*' && depth == group_opens)
+        types.hide_pointer(c_text_utf8 + k, call_byte_offset - k);
+      group_opens = ch == '(' ? group_opens + 1u : 0u;
+      if (ch == '(') ++depth;
+      else if (ch == ')' && depth) --depth;
+      else if (!depth && ch == '[') ++brackets;
+      else if (!depth && ch == ']' && brackets) --brackets;
+      else if (!depth && !brackets && ch == '?') ++ternary;
+      else if (!depth && !brackets && ch == ':' && ternary) --ternary;
+      if (start == call_byte_offset) start = k;
+      if (ch == '"' || ch == '\'') quote = ch;
+      end = k + 1u;
+    }
+  }
+  inspect(true, false);
+
+  const uint32_t int_count = (defs.max_int >= 0) ? static_cast<uint32_t>(defs.max_int + 1) : 0u;
+  const uint32_t fp_count = (defs.max_fp >= 0) ? static_cast<uint32_t>(defs.max_fp + 1) : 0u;
+  const uint32_t found = (defs.max_int >= 0 || defs.max_fp >= 0) ? HEX_CALLER_ARG_FOUND_BIT : 0u;
+  // #10201: x3=3; alone cannot supply x2. Selector arguments start at
+  // x2 and d0, so require every write in those ranges since the barrier.
+  // Regression: tests/wasm-phase1-bridge-parity.test.mjs.
+  const uint32_t required_int = ((1u << int_count) - 1u) & ~3u;
+  const uint32_t required_fp = (1u << fp_count) - 1u;
+  const bool contiguous = (defs.written_int & required_int) == required_int &&
+                          (defs.written_fp & required_fp) == required_fp;
+  return (int_count & 0xFFu) | ((fp_count & 0xFFu) << 8) | found | HEX_CALLER_ARG_EVIDENCE_BIT |
+         (contiguous ? HEX_CALLER_ARG_CONTIGUOUS_BIT : 0u) |
+         ((defs.written_int & 1u) ? HEX_CALLER_ARG_RECEIVER_BIT : 0u);
 }
 
 // ============================================================================
@@ -698,9 +1350,29 @@ int32_t hex_parse_format_specifiers(
       continue;
     }
 
+    // C2-006 (tests/decompiler/part3-c2.test.mjs): %2$3[a-z] has a
+    // position before the field width. %12d alone is still a width.
+    uint32_t pos_arg_idx = 0u;
+    bool has_pos_arg = false;
+    if (i < fmt_len && fmt_utf8[i] >= (is_scanf ? '0' : '1') && fmt_utf8[i] <= '9') {
+      uint32_t save_i = i;
+      uint32_t val = 0u;
+      while (i < fmt_len && fmt_utf8[i] >= '0' && fmt_utf8[i] <= '9') {
+        if (val < 1000u) val = val * 10u + static_cast<uint32_t>(fmt_utf8[i] - '0');
+        ++i;
+      }
+      if (i < fmt_len && fmt_utf8[i] == '$') {
+        has_pos_arg = true;
+        pos_arg_idx = val;
+        ++i;
+      } else {
+        i = save_i;
+      }
+    }
+
     if (is_scanf) {
       bool suppressed = false;
-      if (fmt_utf8[i] == '*') {
+      if (i < fmt_len && fmt_utf8[i] == '*') {
         suppressed = true;
         ++i;
       }
@@ -729,25 +1401,10 @@ int32_t hex_parse_format_specifiers(
         }
       }
       if (!suppressed) {
-        emit_seq(HEX_FMT_ARG_PTR_VOID);
+        if (has_pos_arg) emit_pos(pos_arg_idx, HEX_FMT_ARG_PTR_VOID);
+        else emit_seq(HEX_FMT_ARG_PTR_VOID);
       }
       continue;
-    }
-
-    uint32_t pos_arg_idx = 0u;
-    if (i < fmt_len && fmt_utf8[i] >= '1' && fmt_utf8[i] <= '9') {
-      uint32_t save_i = i;
-      uint32_t val = 0u;
-      while (i < fmt_len && fmt_utf8[i] >= '0' && fmt_utf8[i] <= '9') {
-        if (val < 1000u) val = val * 10u + static_cast<uint32_t>(fmt_utf8[i] - '0');
-        ++i;
-      }
-      if (i < fmt_len && fmt_utf8[i] == '$') {
-        pos_arg_idx = val;
-        ++i;
-      } else {
-        i = save_i;
-      }
     }
 
     while (i < fmt_len) {
@@ -838,14 +1495,14 @@ int32_t hex_parse_format_specifiers(
     } else if (conv == '@' && allow_objc_at) {
       arg_kind = HEX_FMT_ARG_OBJC_ID;
     } else if (conv == '%') {
-      if (pos_arg_idx > 0u) status |= HEX_FMT_STATUS_MALFORMED;
+      if (has_pos_arg) status |= HEX_FMT_STATUS_MALFORMED;
       continue;
     } else {
       status |= HEX_FMT_STATUS_MALFORMED;
       continue;
     }
 
-    if (pos_arg_idx > 0u) emit_pos(pos_arg_idx, arg_kind);
+    if (has_pos_arg) emit_pos(pos_arg_idx, arg_kind);
     else emit_seq(arg_kind);
   }
 
@@ -1049,11 +1706,13 @@ HexStatus hex_rewrite_void_tail_returns(
         starts_with_lit(src_utf8 + i, src_len - i, "return") &&
         is_ascii_ws(src_utf8[i + 6u])) {
       uint32_t p = i + 6u;
-      while (p < src_len && (src_utf8[p] == ' ' || src_utf8[p] == '\t')) ++p;
+      // C2-CAND-004 (tests/decompiler/part3-c2.test.mjs): return followed by
+      // a newline and foo(); is one statement. Emit no line for an empty tail.
+      while (p < src_len && is_ascii_ws(src_utf8[p])) ++p;
       if (old_call_len <= src_len - p &&
           eq_bytes(src_utf8 + p, old_call_len, old_call_utf8, old_call_len)) {
         uint32_t q = p + old_call_len;
-        while (q < src_len && (src_utf8[q] == ' ' || src_utf8[q] == '\t')) ++q;
+        while (q < src_len && is_ascii_ws(src_utf8[q])) ++q;
         if (q < src_len && src_utf8[q] == ';') {
           bool wrap = false;
           if (line_has_code && line_code_lo < i) {
@@ -1071,28 +1730,17 @@ HexStatus hex_rewrite_void_tail_returns(
 
           // Emit `new_call;` and `tail_ret` on SEPARATE lines so downstream `ida-style.js`
           // `isSimpleStmt` / `foldCalleeSaved` / copy-folding continue to recognize both lines!
-          if (wrap) {
-            if (!append_bytes("{\n", 2u) ||
-                !append_bytes(src_utf8 + line_start, indent_len) ||
-                !append_bytes("  ", 2u) ||
-                !append_bytes(new_call_utf8, new_call_len) ||
-                !append_bytes(";\n", 2u) ||
-                !append_bytes(src_utf8 + line_start, indent_len) ||
-                !append_bytes("  ", 2u) ||
-                !append_bytes(tail_ret_utf8, tail_ret_len) ||
-                !append_char('\n') ||
-                !append_bytes(src_utf8 + line_start, indent_len) ||
-                !append_char('}')) {
-              return HEX_ERR_RESOURCE_LIMIT;
-            }
-          } else {
-            if (!append_bytes(new_call_utf8, new_call_len) ||
-                !append_bytes(";\n", 2u) ||
-                !append_bytes(src_utf8 + line_start, indent_len) ||
-                !append_bytes(tail_ret_utf8, tail_ret_len)) {
-              return HEX_ERR_RESOURCE_LIMIT;
-            }
-          }
+          if (wrap && (!append_bytes("{\n", 2u) ||
+                       !append_bytes(src_utf8 + line_start, indent_len) ||
+                       !append_bytes("  ", 2u))) return HEX_ERR_RESOURCE_LIMIT;
+          if (!append_bytes(new_call_utf8, new_call_len) || !append_char(';')) return HEX_ERR_RESOURCE_LIMIT;
+          if (tail_ret_len && (!append_char('\n') ||
+                               !append_bytes(src_utf8 + line_start, indent_len) ||
+                               (wrap && !append_bytes("  ", 2u)) ||
+                               !append_bytes(tail_ret_utf8, tail_ret_len))) return HEX_ERR_RESOURCE_LIMIT;
+          if (wrap && (!append_char('\n') ||
+                       !append_bytes(src_utf8 + line_start, indent_len) ||
+                       !append_char('}'))) return HEX_ERR_RESOURCE_LIMIT;
           record_code_byte(q);
           i = q + 1u;
           continue;
@@ -1196,7 +1844,9 @@ uint32_t hex_classify_section(
   if (!is_zerofill && (!is_exec || macho_ro_override)) {
     if (has_elf_meta) {
       const bool elf_w = (elf_flags & 0x1ULL) != 0ULL;
-      const bool elf_a = (elf_flags == 0ULL) || ((elf_flags & 0x2ULL) != 0ULL);
+      // C2-007 (tests/decompiler/part3-c2.test.mjs): .debug_info with zero
+      // flags is not mapped. Require SHF_ALLOC when ELF metadata is available.
+      const bool elf_a = (elf_flags & 0x2ULL) != 0ULL;
       if (!elf_w && elf_a && !eq_lit(sec_name, sec_len, ".data") && !starts_with_lit(sec_name, sec_len, ".data.")) {
         cls |= HEX_SEC_CLASS_RODATA;
       }

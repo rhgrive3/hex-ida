@@ -27,6 +27,10 @@
 #include <string_view>
 #include <tuple>
 
+// Local change C3-005: the freestanding arena records Demangler::Error on
+// failure. Check its results before dereference so a short arena while parsing
+// ?func@@YAHH@Z returns HEX_ERR_OOM even without exceptions. Regression:
+// cpp/tests/test_demangler_engine_native.cpp (per-byte allocation sweep).
 using namespace llvm;
 using namespace ms_demangle;
 
@@ -66,7 +70,8 @@ static bool startsWith(std::string_view S, std::string_view PrefixA,
 }
 
 bool Demangler::isMemberPointer(std::string_view MangledName, bool &Error) {
-  Error = false;
+  if (Error)
+    return false;
   const char F = MangledName.front();
   MangledName.remove_prefix(1);
   switch (F) {
@@ -279,8 +284,12 @@ demanglePointerCVQualifiers(std::string_view &MangledName) {
 static NodeArrayNode *nodeListToNodeArray(ArenaAllocator &Arena, NodeList *Head,
                                           size_t Count) {
   NodeArrayNode *N = Arena.alloc<NodeArrayNode>();
+  if (!N)
+    return nullptr;
   N->Count = Count;
   N->Nodes = Arena.allocArray<Node *>(Count);
+  if (!N->Nodes)
+    return nullptr;
   for (size_t I = 0; I < Count; ++I) {
     N->Nodes[I] = Head->N;
     Head = Head->Next;
@@ -290,6 +299,8 @@ static NodeArrayNode *nodeListToNodeArray(ArenaAllocator &Arena, NodeList *Head,
 
 std::string_view Demangler::copyString(std::string_view Borrowed) {
   char *Stable = Arena.allocUnalignedBuffer(Borrowed.size());
+  if (!Stable)
+    return {};
   // This is not a micro-optimization, it avoids UB, should Borrowed be an null
   // buffer.
   if (Borrowed.size())
@@ -302,6 +313,8 @@ SpecialTableSymbolNode *
 Demangler::demangleSpecialTableSymbolNode(std::string_view &MangledName,
                                           SpecialIntrinsicKind K) {
   NamedIdentifierNode *NI = Arena.alloc<NamedIdentifierNode>();
+  if (!NI)
+    return nullptr;
   switch (K) {
   case SpecialIntrinsicKind::Vftable:
     NI->Name = "`vftable'";
@@ -320,6 +333,8 @@ Demangler::demangleSpecialTableSymbolNode(std::string_view &MangledName,
   }
   QualifiedNameNode *QN = demangleNameScopeChain(MangledName, NI);
   SpecialTableSymbolNode *STSN = Arena.alloc<SpecialTableSymbolNode>();
+  if (!STSN)
+    return nullptr;
   STSN->Name = QN;
   bool IsMember = false;
   if (MangledName.empty()) {
@@ -342,6 +357,8 @@ Demangler::demangleSpecialTableSymbolNode(std::string_view &MangledName,
     ++Count;
 
     NodeList *Next = Arena.alloc<NodeList>();
+    if (!Next)
+      return nullptr;
     if (TargetCurrent)
       TargetCurrent->Next = Next;
     else
@@ -366,10 +383,14 @@ Demangler::demangleLocalStaticGuard(std::string_view &MangledName,
                                     bool IsThread) {
   LocalStaticGuardIdentifierNode *LSGI =
       Arena.alloc<LocalStaticGuardIdentifierNode>();
+  if (!LSGI)
+    return nullptr;
   LSGI->IsThread = IsThread;
   QualifiedNameNode *QN = demangleNameScopeChain(MangledName, LSGI);
   LocalStaticGuardVariableNode *LSGVN =
       Arena.alloc<LocalStaticGuardVariableNode>();
+  if (!LSGVN)
+    return nullptr;
   LSGVN->Name = QN;
 
   if (consumeFront(MangledName, "4IA"))
@@ -389,6 +410,8 @@ Demangler::demangleLocalStaticGuard(std::string_view &MangledName,
 static NamedIdentifierNode *synthesizeNamedIdentifier(ArenaAllocator &Arena,
                                                       std::string_view Name) {
   NamedIdentifierNode *Id = Arena.alloc<NamedIdentifierNode>();
+  if (!Id)
+    return nullptr;
   Id->Name = Name;
   return Id;
 }
@@ -396,9 +419,15 @@ static NamedIdentifierNode *synthesizeNamedIdentifier(ArenaAllocator &Arena,
 static QualifiedNameNode *synthesizeQualifiedName(ArenaAllocator &Arena,
                                                   IdentifierNode *Identifier) {
   QualifiedNameNode *QN = Arena.alloc<QualifiedNameNode>();
+  if (!QN)
+    return nullptr;
   QN->Components = Arena.alloc<NodeArrayNode>();
+  if (!QN->Components)
+    return nullptr;
   QN->Components->Count = 1;
   QN->Components->Nodes = Arena.allocArray<Node *>(1);
+  if (!QN->Components->Nodes)
+    return nullptr;
   QN->Components->Nodes[0] = Identifier;
   return QN;
 }
@@ -412,6 +441,8 @@ static QualifiedNameNode *synthesizeQualifiedName(ArenaAllocator &Arena,
 static VariableSymbolNode *synthesizeType(ArenaAllocator &Arena, TypeNode *Type,
                                           std::string_view Description) {
   TypeSymbolNode *VSN = Arena.alloc<TypeSymbolNode>();
+  if (!VSN)
+    return nullptr;
   VSN->Type = Type;
   VSN->Name = synthesizeQualifiedName(Arena, Description);
   return VSN;
@@ -424,6 +455,8 @@ Demangler::demangleUntypedVariable(ArenaAllocator &Arena,
   NamedIdentifierNode *NI = synthesizeNamedIdentifier(Arena, VariableName);
   QualifiedNameNode *QN = demangleNameScopeChain(MangledName, NI);
   VariableSymbolNode *VSN = Arena.alloc<VariableSymbolNode>();
+  if (!VSN)
+    return nullptr;
   VSN->Name = QN;
   if (consumeFront(MangledName, "8"))
     return VSN;
@@ -437,6 +470,8 @@ Demangler::demangleRttiBaseClassDescriptorNode(ArenaAllocator &Arena,
                                                std::string_view &MangledName) {
   RttiBaseClassDescriptorNode *RBCDN =
       Arena.alloc<RttiBaseClassDescriptorNode>();
+  if (!RBCDN)
+    return nullptr;
   RBCDN->NVOffset = demangleUnsigned(MangledName);
   RBCDN->VBPtrOffset = demangleSigned(MangledName);
   RBCDN->VBTableOffset = demangleUnsigned(MangledName);
@@ -445,6 +480,8 @@ Demangler::demangleRttiBaseClassDescriptorNode(ArenaAllocator &Arena,
     return nullptr;
 
   VariableSymbolNode *VSN = Arena.alloc<VariableSymbolNode>();
+  if (!VSN)
+    return nullptr;
   VSN->Name = demangleNameScopeChain(MangledName, RBCDN);
   consumeFront(MangledName, '8');
   return VSN;
@@ -455,6 +492,8 @@ Demangler::demangleInitFiniStub(std::string_view &MangledName,
                                 bool IsDestructor) {
   DynamicStructorIdentifierNode *DSIN =
       Arena.alloc<DynamicStructorIdentifierNode>();
+  if (!DSIN)
+    return nullptr;
   DSIN->IsDestructor = IsDestructor;
 
   bool IsKnownStaticDataMember = false;
@@ -576,6 +615,8 @@ StructorIdentifierNode *
 Demangler::demangleStructorIdentifier(std::string_view &MangledName,
                                       bool IsDestructor) {
   StructorIdentifierNode *N = Arena.alloc<StructorIdentifierNode>();
+  if (!N)
+    return nullptr;
   N->IsDestructor = IsDestructor;
   return N;
 }
@@ -591,6 +632,8 @@ LiteralOperatorIdentifierNode *
 Demangler::demangleLiteralOperatorIdentifier(std::string_view &MangledName) {
   LiteralOperatorIdentifierNode *N =
       Arena.alloc<LiteralOperatorIdentifierNode>();
+  if (!N)
+    return nullptr;
   N->Name = demangleSimpleString(MangledName, /*Memorize=*/false);
   return N;
 }
@@ -858,6 +901,8 @@ SymbolNode *Demangler::demangleMD5Name(std::string_view &MangledName) {
   const size_t Count = StartSize - MangledName.size();
   std::string_view MD5(Start, Count);
   SymbolNode *S = Arena.alloc<SymbolNode>(NodeKind::Md5Symbol);
+  if (!S)
+    return nullptr;
   S->Name = synthesizeQualifiedName(Arena, MD5);
 
   return S;
@@ -899,6 +944,8 @@ SymbolNode *Demangler::parse(std::string_view &MangledName) {
   if (SymbolNode *SI = demangleSpecialIntrinsic(MangledName))
     return SI;
 
+  if (Error)
+    return nullptr;
   return demangleDeclarator(MangledName);
 }
 
@@ -927,6 +974,8 @@ VariableSymbolNode *
 Demangler::demangleVariableEncoding(std::string_view &MangledName,
                                     StorageClass SC) {
   VariableSymbolNode *VSN = Arena.alloc<VariableSymbolNode>();
+  if (!VSN)
+    return nullptr;
 
   VSN->Type = demangleType(MangledName, QualifierMangleMode::Drop);
   VSN->SC = SC;
@@ -1031,6 +1080,8 @@ void Demangler::memorizeString(std::string_view S) {
     if (S == Backrefs.Names[i]->Name)
       return;
   NamedIdentifierNode *N = Arena.alloc<NamedIdentifierNode>();
+  if (!N)
+    return;
   N->Name = S;
   Backrefs.Names[Backrefs.NamesCount++] = N;
 }
@@ -1100,6 +1151,8 @@ Demangler::demangleSimpleName(std::string_view &MangledName, bool Memorize) {
     return nullptr;
 
   NamedIdentifierNode *Name = Arena.alloc<NamedIdentifierNode>();
+  if (!Name)
+    return nullptr;
   Name->Name = S;
   return Name;
 }
@@ -1339,8 +1392,14 @@ static unsigned decodeMultiByteChar(const uint8_t *StringBytes,
 FunctionSymbolNode *
 Demangler::demangleVcallThunkNode(std::string_view &MangledName) {
   FunctionSymbolNode *FSN = Arena.alloc<FunctionSymbolNode>();
+  if (!FSN)
+    return nullptr;
   VcallThunkIdentifierNode *VTIN = Arena.alloc<VcallThunkIdentifierNode>();
+  if (!VTIN)
+    return nullptr;
   FSN->Signature = Arena.alloc<ThunkSignatureNode>();
+  if (!FSN->Signature)
+    return nullptr;
   FSN->Signature->FunctionClass = FC_NoParameterList;
 
   FSN->Name = demangleNameScopeChain(MangledName, VTIN);
@@ -1367,6 +1426,8 @@ Demangler::demangleStringLiteral(std::string_view &MangledName) {
   char F;
 
   EncodedStringLiteralNode *Result = Arena.alloc<EncodedStringLiteralNode>();
+  if (!Result)
+    return nullptr;
 
   // Prefix indicating the beginning of a string literal
   if (!consumeFront(MangledName, "@_"))
@@ -1500,6 +1561,8 @@ Demangler::demangleAnonymousNamespaceName(std::string_view &MangledName) {
   consumeFront(MangledName, "?A");
 
   NamedIdentifierNode *Node = Arena.alloc<NamedIdentifierNode>();
+  if (!Node)
+    return nullptr;
   Node->Name = "`anonymous namespace'";
   size_t EndPos = MangledName.find('@');
   if (EndPos == std::string_view::npos) {
@@ -1517,6 +1580,8 @@ Demangler::demangleLocallyScopedNamePiece(std::string_view &MangledName) {
   assert(startsWithLocalScopePattern(MangledName));
 
   NamedIdentifierNode *Identifier = Arena.alloc<NamedIdentifierNode>();
+  if (!Identifier)
+    return nullptr;
   consumeFront(MangledName, '?');
   uint64_t Number = 0;
   bool IsNegative = false;
@@ -1641,6 +1706,8 @@ QualifiedNameNode *
 Demangler::demangleNameScopeChain(std::string_view &MangledName,
                                   IdentifierNode *UnqualifiedName) {
   NodeList *Head = Arena.alloc<NodeList>();
+  if (!Head)
+    return nullptr;
 
   Head->N = UnqualifiedName;
 
@@ -1648,6 +1715,8 @@ Demangler::demangleNameScopeChain(std::string_view &MangledName,
   while (!consumeFront(MangledName, "@")) {
     ++Count;
     NodeList *NewHead = Arena.alloc<NodeList>();
+    if (!NewHead)
+      return nullptr;
     NewHead->Next = Head;
     Head = NewHead;
 
@@ -1665,6 +1734,8 @@ Demangler::demangleNameScopeChain(std::string_view &MangledName,
   }
 
   QualifiedNameNode *QN = Arena.alloc<QualifiedNameNode>();
+  if (!QN)
+    return nullptr;
   QN->Components = nodeListToNodeArray(Arena, Head, Count);
   return QN;
 }
@@ -1916,6 +1987,8 @@ FunctionSignatureNode *
 Demangler::demangleFunctionType(std::string_view &MangledName,
                                 bool HasThisQuals) {
   FunctionSignatureNode *FTy = Arena.alloc<FunctionSignatureNode>();
+  if (!FTy)
+    return nullptr;
 
   if (HasThisQuals) {
     FTy->Quals = demanglePointerExtQualifiers(MangledName);
@@ -1932,6 +2005,8 @@ Demangler::demangleFunctionType(std::string_view &MangledName,
   if (!IsStructor)
     FTy->ReturnType = demangleType(MangledName, QualifierMangleMode::Result);
 
+  if (Error)
+    return nullptr;
   FTy->Params = demangleFunctionParameterList(MangledName, FTy->IsVariadic);
 
   FTy->IsNoexcept = demangleThrowSpecification(MangledName);
@@ -1957,9 +2032,13 @@ Demangler::demangleFunctionEncoding(std::string_view &MangledName) {
   ThunkSignatureNode *TTN = nullptr;
   if (FC & FC_StaticThisAdjust) {
     TTN = Arena.alloc<ThunkSignatureNode>();
+    if (!TTN)
+      return nullptr;
     TTN->ThisAdjust.StaticOffset = demangleSigned(MangledName);
   } else if (FC & FC_VirtualThisAdjust) {
     TTN = Arena.alloc<ThunkSignatureNode>();
+    if (!TTN)
+      return nullptr;
     if (FC & FC_VirtualThisAdjustEx) {
       TTN->ThisAdjust.VBPtrOffset = demangleSigned(MangledName);
       TTN->ThisAdjust.VBOffsetOffset = demangleSigned(MangledName);
@@ -1988,6 +2067,8 @@ Demangler::demangleFunctionEncoding(std::string_view &MangledName) {
   FSN->FunctionClass = FC;
 
   FunctionSymbolNode *Symbol = Arena.alloc<FunctionSymbolNode>();
+  if (!Symbol)
+    return nullptr;
   Symbol->Signature = FSN;
   return Symbol;
 }
@@ -1997,6 +2078,8 @@ CustomTypeNode *Demangler::demangleCustomType(std::string_view &MangledName) {
   MangledName.remove_prefix(1);
 
   CustomTypeNode *CTN = Arena.alloc<CustomTypeNode>();
+  if (!CTN)
+    return nullptr;
   CTN->Identifier = demangleUnqualifiedTypeName(MangledName, /*Memorize=*/true);
   if (!consumeFront(MangledName, '@'))
     Error = true;
@@ -2100,6 +2183,8 @@ TagTypeNode *Demangler::demangleClassType(std::string_view &MangledName) {
     assert(false);
   }
 
+  if (!TT)
+    return nullptr;
   TT->QualifiedName = demangleFullyQualifiedTypeName(MangledName);
   return TT;
 }
@@ -2108,6 +2193,8 @@ TagTypeNode *Demangler::demangleClassType(std::string_view &MangledName) {
 //                       # the E is required for 64-bit non-static pointers
 PointerTypeNode *Demangler::demanglePointerType(std::string_view &MangledName) {
   PointerTypeNode *Pointer = Arena.alloc<PointerTypeNode>();
+  if (!Pointer)
+    return nullptr;
 
   std::tie(Pointer->Quals, Pointer->Affinity) =
       demanglePointerCVQualifiers(MangledName);
@@ -2121,6 +2208,8 @@ PointerTypeNode *Demangler::demanglePointerType(std::string_view &MangledName) {
   Pointer->Quals = Qualifiers(Pointer->Quals | ExtQuals);
 
   Pointer->PointerAuthQualifier = createPointerAuthQualifier(MangledName);
+  if (Error)
+    return nullptr;
 
   Pointer->Pointee = demangleType(MangledName, QualifierMangleMode::Mangle);
   return Pointer;
@@ -2129,6 +2218,8 @@ PointerTypeNode *Demangler::demanglePointerType(std::string_view &MangledName) {
 PointerTypeNode *
 Demangler::demangleMemberPointerType(std::string_view &MangledName) {
   PointerTypeNode *Pointer = Arena.alloc<PointerTypeNode>();
+  if (!Pointer)
+    return nullptr;
 
   std::tie(Pointer->Quals, Pointer->Affinity) =
       demanglePointerCVQualifiers(MangledName);
@@ -2202,13 +2293,22 @@ Demangler::createPointerAuthQualifier(std::string_view &MangledName) {
 
   PointerAuthQualifierNode *PtrAuthQual =
       Arena.alloc<PointerAuthQualifierNode>();
+  if (!PtrAuthQual)
+    return nullptr;
   NodeArrayNode *Array = Arena.alloc<NodeArrayNode>();
+  if (!Array)
+    return nullptr;
   PtrAuthQual->Components = Array;
   Array->Count = NumArgs;
   Array->Nodes = Arena.allocArray<Node *>(NumArgs);
+  if (!Array->Nodes)
+    return nullptr;
 
-  for (unsigned I = 0; I < NumArgs; ++I)
+  for (unsigned I = 0; I < NumArgs; ++I) {
     Array->Nodes[I] = Arena.alloc<IntegerLiteralNode>((*Vals)[I], false);
+    if (!Array->Nodes[I])
+      return nullptr;
+  }
 
   return PtrAuthQual;
 }
@@ -2226,7 +2326,11 @@ ArrayTypeNode *Demangler::demangleArrayType(std::string_view &MangledName) {
   }
 
   ArrayTypeNode *ATy = Arena.alloc<ArrayTypeNode>();
+  if (!ATy)
+    return nullptr;
   NodeList *Head = Arena.alloc<NodeList>();
+  if (!Head)
+    return nullptr;
   NodeList *Tail = Head;
 
   for (uint64_t I = 0; I < Rank; ++I) {
@@ -2237,12 +2341,18 @@ ArrayTypeNode *Demangler::demangleArrayType(std::string_view &MangledName) {
       return nullptr;
     }
     Tail->N = Arena.alloc<IntegerLiteralNode>(D, IsNegative);
+    if (!Tail->N)
+      return nullptr;
     if (I + 1 < Rank) {
       Tail->Next = Arena.alloc<NodeList>();
+      if (!Tail->Next)
+        return nullptr;
       Tail = Tail->Next;
     }
   }
   ATy->Dimensions = nodeListToNodeArray(Arena, Head, Rank);
+  if (!ATy->Dimensions)
+    return nullptr;
 
   if (consumeFront(MangledName, "$$C")) {
     bool IsMember = false;
@@ -2266,6 +2376,8 @@ Demangler::demangleFunctionParameterList(std::string_view &MangledName,
     return nullptr;
 
   NodeList *Head = Arena.alloc<NodeList>();
+  if (!Head)
+    return nullptr;
   NodeList **Current = &Head;
   size_t Count = 0;
   while (!Error && !llvm::itanium_demangle::starts_with(MangledName, '@') &&
@@ -2281,6 +2393,8 @@ Demangler::demangleFunctionParameterList(std::string_view &MangledName,
       MangledName.remove_prefix(1);
 
       *Current = Arena.alloc<NodeList>();
+      if (!*Current)
+        return nullptr;
       (*Current)->N = Backrefs.FunctionParams[N];
       Current = &(*Current)->Next;
       continue;
@@ -2289,6 +2403,8 @@ Demangler::demangleFunctionParameterList(std::string_view &MangledName,
     size_t OldSize = MangledName.size();
 
     *Current = Arena.alloc<NodeList>();
+    if (!*Current)
+      return nullptr;
     TypeNode *TN = demangleType(MangledName, QualifierMangleMode::Drop);
     if (!TN || Error)
       return nullptr;
@@ -2341,6 +2457,8 @@ Demangler::demangleTemplateParameterList(std::string_view &MangledName) {
 
     // Template parameter lists don't participate in back-referencing.
     *Current = Arena.alloc<NodeList>();
+    if (!*Current)
+      return nullptr;
 
     NodeList &TP = **Current;
 
@@ -2372,6 +2490,8 @@ Demangler::demangleTemplateParameterList(std::string_view &MangledName) {
                startsWith(MangledName, "$J", "J", !IsAutoNTTP)) {
       // Pointer to member
       TP.N = TPRN = Arena.alloc<TemplateParameterReferenceNode>();
+      if (!TPRN)
+        return nullptr;
       TPRN->IsMemberPointer = true;
 
       if (!IsAutoNTTP)
@@ -2417,11 +2537,15 @@ Demangler::demangleTemplateParameterList(std::string_view &MangledName) {
       consumeFront(MangledName, "$E");
       // Reference to symbol
       TP.N = TPRN = Arena.alloc<TemplateParameterReferenceNode>();
+      if (!TPRN)
+        return nullptr;
       TPRN->Symbol = parse(MangledName);
       TPRN->Affinity = PointerAffinity::Reference;
     } else if (startsWith(MangledName, "$F", "F", !IsAutoNTTP) ||
                startsWith(MangledName, "$G", "G", !IsAutoNTTP)) {
       TP.N = TPRN = Arena.alloc<TemplateParameterReferenceNode>();
+      if (!TPRN)
+        return nullptr;
 
       // Data member pointer.
       if (!IsAutoNTTP)

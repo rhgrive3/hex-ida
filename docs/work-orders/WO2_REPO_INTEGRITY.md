@@ -80,7 +80,7 @@ cpp-native-tests,cross-binary-accuracy,userscript-host,generated-sync}.yml、pac
 | 段 | 期間 | 中身 |
 |---|---|---|
 | A | 1〜3 日 | main を緑にする。ゲートの土台（テスト登録表、統合列車）を他の WO に渡す |
-| B | 3〜7 日 | ゲームできないゲート（G-ORDER、G-EVIDENCE、G-STRENGTH、G-REGISTERED、G-GENERATED、G-RED-FREEZE、G-SILENT）を PR の前に走らせる |
+| B | 3〜7 日 | ゲームできないゲート（G-ORDER、G-EVIDENCE、G-STRENGTH、G-REGISTERED、G-GENERATED、G-SILENT）を PR の前に走らせる |
 | C | 1〜2 週 | 登録されていない 568 件を全部、登録表に入れる（直す・移す・消すの判断つき）。重いゲートを PR の前に |
 | D | 2〜3 週 | 古いコードの整理（worker の連鎖、legacy、patch-studio）、生成する文書の数字、台帳の修理 |
 
@@ -95,7 +95,7 @@ cpp-native-tests,cross-binary-accuracy,userscript-host,generated-sync}.yml、pac
 | L5 | A→B | テスト登録表と G-REGISTERED、G-STRENGTH | `tests/registry/**`、`tools/validation/test-registry*.mjs`、`tools/validation/assert-strength.mjs` |
 | L6 | B | G-ORDER、G-EVIDENCE、台帳の修理 | `tools/validation/{phase-order,ledger-evidence}.mjs`、`docs/ARCH_CONSOLIDATION_LEDGER.md` |
 | L7 | B | 統合列車と G-GENERATED、WASM の再現ビルド | `.github/workflows/generated-*.yml`、`tools/validation/generated-output-policy.mjs`、`scripts/build-wasm.mjs`（再現のための設定だけ） |
-| L8 | B | G-RED-FREEZE、重いゲートを `pull_request` に、必須チェック | `.github/workflows/**` |
+| L8 | B | 重いゲートを `pull_request` に、必須チェック | `.github/workflows/**` |
 | L9 | B→C | G-SILENT の道具と持ち主ごとの基準値、WO-2 の持ち物の burn-down | `tools/validation/no-silent-catch.mjs`、`tools/validation/silent-catch-baseline.*.json` |
 | L10 | C→D | 登録されていないテストの仕分け（L5 と組む）、legacy の整理、patch-studio、生成する文書の数字 | 各所（持ち主に知らせる） |
 
@@ -107,7 +107,7 @@ cpp-native-tests,cross-binary-accuracy,userscript-host,generated-sync}.yml、pac
 
 1. **L4 が最初の 2 時間で表を作る**: main の最新の SHA の全チェックについて、`gh api repos/rhgrive3/hex-ida/commits/<sha>/check-runs?per_page=100` から、名前、結論、失敗したステップ、失敗の最初の 30 行。`docs/work-orders/state/main-red-<sha>.md` に置く（ここはリードの作業メモ。コミットしてよい）。
 2. 失敗ごとに: (a) 原因の PR を `git bisect` か、過去の run の結論で特定。(b) 「直す」「テストの期待が間違い（直す理由を書く）」「その環境で走れない（理由コードで skip し、別の場所で走らせる）」のどれかに分ける。**期待を緩めて緑にしない**（緩めるなら、その確認が何を守っていたかと、代わりに何が守るかを書く）。
-3. ロードマップ D-6（G-RED-FREEZE）を、段 B を待たずに**運用で**すぐ始める: main が緑になるまで、`fix-main` の PR だけをマージする。他の WO のリードに知らせる。
+3. main の障害は個別に追跡し、他の PR の判定とは分ける（ロードマップ D-6）。
 
 ### 3.2 個別の指示
 
@@ -192,10 +192,10 @@ cpp-native-tests,cross-binary-accuracy,userscript-host,generated-sync}.yml、pac
 - **G-EVIDENCE**（`tools/validation/ledger-evidence.mjs`）: `evidence` の各行を `gh api repos/{owner}/{repo}/actions/runs/{run_id}` で確かめる（`head_sha` が一致、`conclusion == success`、`path` が一致）。Markdown の台帳で「PASS」と書いた行は、`phases.json` の行に対応していること。
 - **台帳の修理**: 今の台帳の「PASS」の行を、実際の run の結論に書き直す。「13 pass, 2 skipped」を消す。gzip の数字に「zlib の版で ±0.5%」と書く。
 
-### 4.6 G-RED-FREEZE と重いゲート（L8）
+### 4.6 PR の重いゲート（L8）
 
 - `pull_request` でも Invariant Gates、UI regression（シャード）、C++ Native Tests（sanitize 込み）、Cross-binary accuracy（PR 用の短い版）を走らせ、**必須チェック**にする（ブランチ保護の設定は人の作業。必要な設定を `docs/` に書いてリードがユーザーに頼む）。
-- `tools/validation/red-main-freeze.mjs`: main の最新の SHA の必須チェックのどれかが失敗なら、`fix-main` ラベルの無い PR を失敗にする。
+- 各 PR の対象 SHA で判定する。main の過去の実行結果はマージ条件に含めない。
 - 時間: PR の全ゲートが 25 分以内に終わるように、シャードを決める。
 
 ### 4.7 G-SILENT（L9）
@@ -246,7 +246,7 @@ cpp-native-tests,cross-binary-accuracy,userscript-host,generated-sync}.yml、pac
 ## 8. WO-2 の受け入れ（全部）
 
 - main の必須チェックが、exact SHA で 5 回続けて緑（run ID を台帳に）。
-- G-ORDER、G-EVIDENCE、G-STRENGTH、G-REGISTERED、G-GENERATED、G-RED-FREEZE、G-SILENT が PR の前に走り、**わざと悪くした PR**（各ゲート 1 つずつ、マージしない）で失敗した記録がある。
+- G-ORDER、G-EVIDENCE、G-STRENGTH、G-REGISTERED、G-GENERATED、G-SILENT が PR の前に走り、**わざと悪くした PR**（各ゲート 1 つずつ、マージしない）で失敗した記録がある。
 - 未登録のテスト 0。`known-failing` は期限つきで一覧にある。
 - 生成物は統合列車でだけコミットされ、CI が作り直してバイト一致を確かめている。
 - 台帳のすべての「PASS」に、本物の run ID がある。

@@ -132,9 +132,9 @@
 - JS の行数制限は廃止する。既存ファイルの増加・新規ファイルの追加を行数だけで禁止しない。
 - C++ / WASM への移行は引き続き設計上の目標とするが、実装言語より意味論的な正確性、性能、保守性、回帰検証を優先する。G-GOLDEN、G-RECOMPILE、その他の品質ゲートは維持する。
 
-### D-6: main が赤い間は、main を直す PR だけをマージする
+### D-6: main の障害と各 PR の判定を分ける
 
-- 対象: Invariant Gates、C++ Native Tests、UI regression、Cross-binary accuracy。WO-2 の最初の仕事。
+- main の失敗は個別に追跡する。各 PR はその変更に対する必須チェックとレビューで判定する。
 
 ### D-7: x86_64 の IR 化（`JS_PARITY` と `ida_*.cpp` 76,404 行の削除の前提）は、この 5 つの作業書には入れない
 
@@ -174,7 +174,6 @@ WO-1（デコンパイラ）   WO-3（グラフと Pinpoint）   WO-4（解析�
 | G-STRENGTH | テストの確認（`assert`、`CHECK`、`expect`）の数が、ファイルごとに減ったら失敗。移した場合は `MIGRATED-FROM:` の印が必須 | WO-2 | PR fast gate |
 | G-REGISTERED | どのテスト登録表にも無い `*.test.mjs` / `*_native.cpp` があったら失敗 | WO-2 | PR fast gate |
 | G-GENERATED | WASM が変わったら、`js/core/hex-engine-wasm.js`、ユーザースクリプト、`MANIFEST.json` も同じ PR で変わっていること。生成物を変えてよいのは統合列車の PR だけ | WO-2 | PR fast gate |
-| G-RED-FREEZE | main の必須チェックが赤い間は、`fix-main` ラベルの PR だけがマージできる | WO-2 | ワークフロー + 運用 |
 | G-SILENT | 黙って捨てる `catch` が持ち主ごとの基準値より増えたら失敗 | WO-2（道具）、全員（自分の分を減らす） | `npm run check` |
 | G-CLOCK | 解析の結果を決める所で時計を読んだら失敗（数は減る方向にだけ動く） | WO-4（道具） | `npm run check` |
 

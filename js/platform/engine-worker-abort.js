@@ -93,7 +93,12 @@ export function createRespawnController({
     if (disposed) {
       throw new Error('Engine worker client has been disposed');
     }
-    if (respawningPromise) {
+    // #10194 ERR-R4-001 (tests/platform/engine-worker.test.mjs): a
+    // retry after a failed binary.load still needs the retained inputs.
+    if (!worker && generation && !spawningPromise && !respawningPromise) {
+      await respawn('recover');
+      if (disposed) throw new Error('Engine worker client has been disposed');
+    } else if (respawningPromise) {
       await respawningPromise;
       if (disposed) {
         throw new Error('Engine worker client has been disposed');
@@ -153,15 +158,17 @@ export function createRespawnController({
         try {
           await onRespawn(spawned, nextGen, reason);
         } catch (err) {
-          if (worker === spawned) worker = null;
-          await safeTerminate(spawned, 'rehydrate_failed');
+          // #10194 ERR-R5-003 (tests/platform/engine-worker.test.mjs):
+          // dispose or worker_error may already own termination while
+          // binary.load is pending. Only release a still-owned worker.
+          if (worker === spawned) {
+            worker = null;
+            await safeTerminate(spawned, 'rehydrate_failed');
+          }
           throw err;
         }
-        if (disposed) {
-          if (worker === spawned) worker = null;
-          await safeTerminate(spawned, 'disposed');
-          return null;
-        }
+        if (disposed) return null;
+        if (worker !== spawned) throw new Error('Worker invalidated during rehydration');
       }
       return { worker, generation };
     })();

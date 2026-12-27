@@ -1,5 +1,6 @@
 #include "decompiler/ir/ir_objc_swift.hpp"
 #include "decompiler/ir/ir_ssa.hpp"
+#include "../../analysis/objc_selector.hpp"
 
 namespace hex::decompiler::ir {
 
@@ -28,6 +29,24 @@ static inline bool starts_with_c(const char* a, uint32_t alen, const char* pfx) 
     if (a[i] != pfx[i]) return false;
   }
   return true;
+}
+
+// B3-004 (test_objc_snapshot_and_delimiters): _objc_release_x19
+// consumes X19, never the default X0. Match only complete Darwin helpers.
+static ObjcSwiftCallKind outlined_arc(const char* s, uint32_t n, uint32_t& reg) {
+  const bool retain = starts_with_c(s, n, "objc_retain_x");
+  if (!retain && !starts_with_c(s, n, "objc_release_x")) return CALL_KIND_NORMAL;
+  const uint32_t prefix = retain ? 13 : 14;
+  if (n <= prefix || n > prefix + 2 || (n == prefix + 2 && s[prefix] == '0'))
+    return CALL_KIND_NORMAL;
+  uint32_t r = 0;
+  for (uint32_t i = prefix; i < n; ++i) {
+    if (s[i] < '0' || s[i] > '9') return CALL_KIND_NORMAL;
+    r = 10 * r + (s[i] - '0');
+  }
+  if (r > 28 || (r >= 16 && r <= 18)) return CALL_KIND_NORMAL;
+  reg = r;
+  return retain ? CALL_KIND_OBJC_ARC_RETAIN : CALL_KIND_OBJC_ARC_RELEASE;
 }
 
 static inline uint32_t copy_str(char* dst, uint32_t cap, const char* src, uint32_t len) {
@@ -262,6 +281,31 @@ bool is_swift_mangled_name(const char* name, uint32_t len) {
   return false;
 }
 
+// #10201 (tests/decompiler/decompile-engine-field.test.mjs): preserve the
+// punctuation in imp___stubs___objc_msgSend$foo: through naming so lowering
+// prints [1 foo:3] for X0..X2 = 1,2,3. Only strip the import prefix for this
+// exact stub form. Ordinary imports and versioned names still need sanitizing.
+static hex::StringView raw_stub_selector(hex::StringView name) {
+  constexpr hex::StringView import_prefix("imp___stubs__");
+  constexpr hex::StringView send_prefix("objc_msgSend$");
+  if (name.starts_with(import_prefix)) name = name.substr(import_prefix.size());
+  if (!name.empty() && name[0] == '_') name = name.substr(1u);
+  if (!name.starts_with(send_prefix)) return {};
+  const auto selector = name.substr(send_prefix.size());
+  if (selector.empty() || selector.size() >= kObjcSelectorCap) return {};
+  if (!hex::objc::valid_selector(selector.data(), static_cast<uint32_t>(selector.size()))) return {};
+  return selector;
+}
+
+// The naming and prototype passes accept only printable ASCII labels.
+// Direct lowering can consume the original UTF-8 selector from the TIL.
+hex::StringView objc_msgsend_stub_selector(hex::StringView name) {
+  const auto selector = raw_stub_selector(name);
+  for (size_t i = 0; i < selector.size(); ++i)
+    if (static_cast<unsigned char>(selector[i]) >= 0x80u) return {};
+  return selector;
+}
+
 ObjcSwiftCallKind classify_objc_swift_symbol(
     const char* name,
     uint32_t name_len,
@@ -276,20 +320,19 @@ ObjcSwiftCallKind classify_objc_swift_symbol(
   if (out_stub_sel_len) *out_stub_sel_len = 0u;
   if (!name || name_len == 0u) return CALL_KIND_NORMAL;
 
-  const char* s = name;
-  uint32_t n = name_len;
-  strip_leading_underscore(s, n);
-
-  // Modern Apple arm64 direct-selector stub: objc_msgSend$<selector>
-  if (starts_with_c(s, n, "objc_msgSend$") && n > 13u) {
-    const char* sel_ptr = s + 13u;
-    const uint32_t sel_len = n - 13u;
+  const auto selector = raw_stub_selector({name, name_len});
+  if (!selector.empty()) {
     if (out_stub_sel && out_stub_sel_cap > 0u) {
-      const uint32_t copied = copy_str(out_stub_sel, out_stub_sel_cap, sel_ptr, sel_len);
+      const uint32_t copied = copy_str(out_stub_sel, out_stub_sel_cap, selector.data(),
+                                       static_cast<uint32_t>(selector.size()));
       if (out_stub_sel_len) *out_stub_sel_len = static_cast<uint16_t>(copied);
     }
     return CALL_KIND_OBJC_MSG_SEND_STUB;
   }
+
+  const char* s = name;
+  uint32_t n = name_len;
+  strip_leading_underscore(s, n);
 
   // objc_msgSendSuper / objc_msgSendSuper2 family
   if (str_eq_c(s, n, "objc_msgSendSuper2")) {
@@ -321,7 +364,11 @@ ObjcSwiftCallKind classify_objc_swift_symbol(
   }
 
   // ObjC ARC runtime calls
+  uint32_t reg;
+  const auto outlined = outlined_arc(s, n, reg);
+  if (outlined != CALL_KIND_NORMAL) return outlined;
   if (str_eq_c(s, n, "objc_retain") ||
+      str_eq_c(s, n, "objc_claimAutoreleasedReturnValue") ||
       str_eq_c(s, n, "objc_retainAutoreleasedReturnValue") ||
       str_eq_c(s, n, "objc_retainAutorelease") ||
       str_eq_c(s, n, "objc_retainAutoreleaseReturnValue") ||
@@ -466,12 +513,18 @@ void lower_objc_swift_ir(
     // list can concatenate GP and FP candidates or flatten aggregate pieces;
     // neither layout is an indexed array of x registers.
     uint32_t raw_argc = 0u;
+    uint32_t arc_reg = 0;
+    if (kind == CALL_KIND_OBJC_ARC_RETAIN || kind == CALL_KIND_OBJC_ARC_RELEASE) {
+      strip_leading_underscore(sym_name, sym_len);
+      outlined_arc(sym_name, sym_len, arc_reg);
+    }
     if (cfg.call_snaps) {
       for (uint32_t n = 0u; n < cfg.call_snap_count; ++n) {
         if (cfg.call_snaps[n].call_inst != i) continue;
         raw_argc = 8u;  // AAPCS64 x0..x7; later arguments need stack/type evidence.
         for (uint32_t r = 0u; r < raw_argc; ++r) {
-          const uint32_t v = resolve_copy_local(insts, inst_count, cfg.call_snaps[n].gp[r]);
+          const uint32_t reg = r == 0 ? arc_reg : r;
+          const uint32_t v = resolve_copy_local(insts, inst_count, cfg.call_snaps[n].gp[reg]);
           raw_args[r] = v < inst_count && !insts[v].dead && insts[v].op != OP_CALL_CLOBBER
                             ? v : kNoVal;
         }
@@ -479,7 +532,7 @@ void lower_objc_swift_ir(
       }
       // Unknown without a matching register snapshot; do not guess from a
       // different encoding of call_args.
-    } else {
+    } else if (!arc_reg) {
       raw_argc = collect_call_args(ins, call_args, call_arg_count, raw_args);
     }
 
@@ -518,8 +571,11 @@ void lower_objc_swift_ir(
       if (info.selector_resolved) {
         expected_args = count_selector_colons(info.selector, info.selector_len);
       } else if (raw_argc > first_msg_arg) {
-        const uint32_t avail = raw_argc - first_msg_arg;
-        expected_args = static_cast<uint8_t>(avail > kMaxObjcMsgArgs ? kMaxObjcMsgArgs : avail);
+        // B3-002: an unresolved selector and only X0/X1 cannot imply
+        // six extra arguments. Preserve positions up to the first gap
+        // (test_objc_snapshot_and_delimiters).
+        while (expected_args < kMaxObjcMsgArgs && first_msg_arg + expected_args < raw_argc &&
+               raw_args[first_msg_arg + expected_args] != kNoVal) ++expected_args;
       }
 
       uint8_t bound = 0u;
@@ -586,13 +642,13 @@ uint32_t format_lowered_objc_call(
   };
 
   if (objc_c_syntax || !info.selector_resolved) {
-    if (info.is_super2) {
-      append_cstr(out_buf, out_cap, pos, "objc_msgSendSuper2(");
-    } else if (info.is_super) {
-      append_cstr(out_buf, out_cap, pos, "objc_msgSendSuper(");
-    } else {
-      append_cstr(out_buf, out_cap, pos, "objc_msgSend(");
-    }
+    // #10201 (test_ir_expr_naming_native.cpp): retain _stret in C
+    // output for objc_msgSendSuper_stret and its sibling entry points.
+    append_cstr(out_buf, out_cap, pos, "objc_msgSend");
+    if (info.is_super2) append_cstr(out_buf, out_cap, pos, "Super2");
+    else if (info.is_super) append_cstr(out_buf, out_cap, pos, "Super");
+    if (info.is_stret) append_cstr(out_buf, out_cap, pos, "_stret");
+    append_char(out_buf, out_cap, pos, '(');
     emit_operand(info.receiver_val, 0u);
     append_cstr(out_buf, out_cap, pos, ", ");
     if (info.selector_resolved) {

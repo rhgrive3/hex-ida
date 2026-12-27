@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
-import {pathToFileURL} from 'node:url';
 import assert from 'node:assert/strict';
 const specs=[
  {id:'hex-engine',source:null,outputs:['wasm/hex_engine.wasm','js/core/hex-engine-wasm.js']},
@@ -50,7 +49,7 @@ export function compareWasmInventories(reference,candidate){
  validateWasmInventory(reference);validateWasmInventory(candidate);
  assert.deepEqual(candidate,reference,'WASM output inventory or bytes changed');
 }
-if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href){
+if(import.meta.main){
  const files=process.argv.slice(2);
  if(files.length<2)throw Error('reference and candidate required');
  const [a,...rest]=files.map(f=>JSON.parse(fs.readFileSync(f,'utf8')));

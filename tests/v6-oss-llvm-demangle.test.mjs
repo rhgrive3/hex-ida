@@ -58,7 +58,9 @@ try {
   const wasmOut = path.join(TMP_DIR, 'llvm_demangle.wasm');
   console.log('[OSS Track A] Compiling llvm_demangle_wasm.cpp (upstream LLVM Itanium + Rust) to wasm32...');
   execFileSync(
-    'clang++',
+    // REG-10201: pr-full supplies the frozen LLVM compiler via CLANGXX.
+    // PATH may select a different toolchain and invalidate the 160 KiB comparison.
+    process.env.CLANGXX || 'clang++',
     [
       '--target=wasm32',
       '-std=c++20',
@@ -72,6 +74,10 @@ try {
       '-Wl,--no-entry',
       '-Wl,--export-dynamic',
       '-Wl,--gc-sections',
+      // REG-10201: without wasm-opt, LLD retains C++ debug names and the
+      // standalone module reaches 181629 bytes. Budget the linked release
+      // module while checking the same public exports and behavior below.
+      '-Wl,--strip-all',
       '-Wl,--initial-memory=1048576',
       '-Wl,--max-memory=4194304',
       '-Wl,-z,stack-size=65536',
@@ -141,6 +147,22 @@ try {
     const nulByte = outCap > 0 && len < outCap ? u8[OUT_PTR + len] : -1;
     const text = len > 0 ? textDecoder.decode(new Uint8Array(ex.memory.buffer, OUT_PTR, len)) : '';
     return { status, len, nulByte, text };
+  }
+
+  // #10201: wasm32 long double is binary128. Check the full 112-bit
+  // fraction, signed zero, extreme exponents and the LLVM literal suffix.
+  for (const [bits, value] of [
+    ['3fff8' + '0'.repeat(27), '0x1.8p+0L'],
+    ['8000' + '0'.repeat(28), '-0x0p+0L'],
+    ['0'.repeat(31) + '1', '0x0.' + '0'.repeat(27) + '1p-16382L'],
+    ['fffe' + 'f'.repeat(28), '-0x1.' + 'f'.repeat(28) + 'p+16383L'],
+    ['7fff' + '0'.repeat(28), 'infL'],
+    ['ffff8' + '0'.repeat(27), '-nanL'],
+  ]) {
+    const result = wasmDemangle('_Z1fILe' + bits + 'EEvv');
+    assert.equal(result.status, HEX_OK);
+    assert.equal(result.text, 'void f<' + value + '>()');
+    assert.equal(result.nulByte, 0);
   }
 
   // 3. NULL / 0-length argument boundary tests
@@ -225,7 +247,9 @@ try {
   // (e) Rust v0 deep nested path DoS (80x Nv)
   assert.equal(wasmDemangle('_R' + 'Nv'.repeat(80) + 'C3foo' + '1a'.repeat(80)).status, HEX_ERR_RESOURCE_LIMIT);
   // (f) Oversized input (> 2048 B)
-  assert.equal(ex.hex_demangle_symbol(IN_PTR, 3000, OUT_PTR, OUT_CAP, OUT_LEN_PTR), HEX_ERR_RESOURCE_LIMIT);
+  // Use the larger buffer as input so size validation is independent of aliasing.
+  assert.equal(ex.hex_demangle_symbol(OUT_PTR, 3000, IN_PTR, IN_CAP, OUT_LEN_PTR), HEX_ERR_RESOURCE_LIMIT);
+  assert.equal(ex.hex_demangle_symbol(OUT_PTR, 3000, OUT_PTR, OUT_CAP, OUT_LEN_PTR), HEX_ERR_INVALID_ARG);
   // (g) Malformed lengths
   assert.notEqual(wasmDemangle('_ZN999999999fooE').status, HEX_OK);
   assert.notEqual(
@@ -270,6 +294,10 @@ try {
   assert.equal(getFallbackCount('symbol_demangle:wasm_disabled'), 3);
 
   console.log('[OSS Track A] PASS: Dedicated I/O buffer consecutive calls, telemetry on non-zero status, JS fallback, INV-005.');
+  // #10201: only the linked freestanding module exercises the Swift
+  // vector fallback after arena exhaustion. A missing hook must fail pr-full.
+  execFileSync(process.execPath, [path.join(ROOT, 'docs/audit/repro-pr-9993-c2-demangle.mjs')],
+    { stdio: 'inherit' });
   console.log('[OSS Track A] ALL TESTS PASSED (100%).');
 } finally {
   fs.rmSync(TMP_DIR, { recursive: true, force: true });

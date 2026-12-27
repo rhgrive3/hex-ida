@@ -26,11 +26,15 @@ test('R3-T8-1: wasmDecompileArm64Function ObjC fallback retry uses allocEngineSc
     /\ballocScratch\s*\(/,
     'wasmDecompileArm64Function must not call allocScratch() (un-reset hex_identity arena)',
   );
-  assert.match(
-    fnBody,
-    /const fbPtr = allocEngineScratch\(ex, fbBytes\.length \+ 1\);/,
-    'ObjC fallback retry must allocate fbPtr via allocEngineScratch()',
-  );
+  // #10195: the retry now shares the UTF-8 writer. Verify both sides
+  // of the call so switching the writer to the identity arena still fails.
+  assert.match(fnBody, /const fallback = writeUtf8ToScratch\(ex, fallbackIdent\);/);
+  assert.match(fnBody, /hex_engine_decompile_arm64\(\s*wordsPtr,\s*count,\s*BigInt\(baseAddr\),\s*fallback\.ptr,\s*fallback\.len,/);
+  const writer = src.match(/function writeUtf8ToScratch\(ex, str\) \{[\s\S]*?\n\}/)?.[0];
+  assert.ok(writer, 'shared UTF-8 writer must exist');
+  assert.doesNotMatch(writer, /\ballocScratch\s*\(/);
+  assert.match(writer, /const ptr = allocEngineScratch\(ex, len \+ 1\);/);
+  assert.match(writer, /return \{ ptr, len \};/);
 
   // Real WASM verification: exhaust hex_identity_alloc completely so any call
   // to allocScratch() would return 0, then verify both engine scratch

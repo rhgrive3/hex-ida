@@ -131,3 +131,18 @@ test('Phase 6 parity: analyseCfgWasm empty-goto 2-cycle memoization matches JS t
   assert.equal(blocks[0].term.to, 1);
   assert.equal(blocks[1].term.to, 1);
 });
+
+test('TEST-R6-004 WASM scratch allocations survive successive exported calls until reset', () => {
+  const ex = getHexEngineExports();
+  ex.hex_engine_scratch_reset();
+  try {
+    const first = ex.hex_engine_scratch_alloc(16);
+    assert.ok(first > 0);
+    const second = ex.hex_engine_scratch_alloc(8);
+    assert.ok(second >= first + 16);
+    ex.hex_engine_scratch_reset();
+    assert.equal(ex.hex_engine_scratch_alloc(8), first);
+  } finally {
+    ex.hex_engine_scratch_reset();
+  }
+});

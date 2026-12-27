@@ -3373,6 +3373,38 @@ static void test_reused_dead_slot_clears_stale_type_map(bool compact) {
   CHECK(std::strstr(res.printed.text, "hex_vec64_t") == nullptr);
 }
 
+static void test_half_scalar_parameter() {
+  // PR #10194 D4-R4-001. An H register must not get a double declaration.
+  MiniIrBuilder b;
+  auto x = b.param(reg_slot_vec(0u), 16u, 0x1000ULL);
+  b.insts[x].reg_class = REG_CLASS_VEC;
+  b.insts[x].vec_subview = VEC_SUB_H;
+  BlockTerm term{};
+  term.op = TERM_RET;
+  term.val = x;
+  term.succ_true = term.succ_false = -1;
+  term.pc = 0x1004ULL;
+  IrCBackendInput in{};
+  in.insts = b.insts;
+  in.io_inst_count = &b.count;
+  in.inst_cap = 128u;
+  in.block_terms = &term;
+  in.block_count = 1u;
+  IrType type = IrType::float32(16u);
+  TypeSource source = TypeSource::INFERRED;
+  IrTypeMap types{1u, &type, &source};
+  in.types = &types;
+  IrCBackendConfig cfg{};
+  cfg.ret_type = CType::custom(hex::StringView("__fp16", 6u), 16u);
+  static uint8_t mem[512u * 1024u];
+  hex::Arena arena;
+  arena.init_fixed(mem, sizeof(mem));
+  const auto r = run_ir_c_backend(arena, in, cfg);
+  CHECK(r.ok && r.printed.text);
+  CHECK(std::strstr(r.printed.text, "__fp16 fa1") != nullptr);
+  CHECK(std::strstr(r.printed.text, "double") == nullptr);
+}
+
 // The matcher uses historical OP_MUL tags; current SSA emits OP_MULH.
 // Unmatched high products must not silently turn into low products.
 static void test_tagged_mulh_fallback() {
@@ -6344,6 +6376,7 @@ static void test_r15_role_s_frame_epilogue_stack_copy_gp2_ret() {
 
 int main() {
   test_user_named_base_w_index_zero_extends();
+  test_half_scalar_parameter();
   test_tagged_mulh_fallback();
   test_magic_division_provenance();
   test_keep_lo64_full_width_return_rejected();

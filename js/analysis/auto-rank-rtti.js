@@ -1,23 +1,68 @@
 // @ts-check
-import { GOALS, goalFromPreset } from '../goals.js';
-import { autoVendorBatch } from '../vendors.js';
+import { GOALS, goalFromPreset, matchText as stockMatchText } from '../goals.js';
+import { autoVendorBatch, vendorOf as stockVendorOf, vendorConflicts as stockVendorConflicts } from '../vendors.js';
 import { presetScopeLexicon } from '../purpose-scope.js';
-import { requireAutoBatch } from '../core/wasm-auto-batch.js';
+import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { rankDictionary } from '../rank.js';
 import { encodeLexicon, scanLexicon } from './auto-rank-text.js';
 import { encodeVendor } from './auto-rank-run.js';
 import { goalFlags } from './auto-rank-score.js';
 import { hasAutoRttiMethods, visitAutoRttiMethods } from './cxx/stripped-rtti-resolver.js';
 
-// Automatic RTTI rows keep the token and vocabulary pass in one engine.
-// The public free-query scorer still accepts its independent callback API.
-export function prepareAutoRtti(cxx, checks) {
+// REG-RTTI-FREE (wasm-auto-rank.test.mjs). Mode 22 tokenizes both
+// primary and secondary terms. Kind 16 checks weighted text matches
+// only when the token score is absent and matchText was requested.
+function addQuery(rules, {goal, matchText, vendorOf, vendorConflicts}) {
+  if ((typeof matchText === 'function' && matchText !== stockMatchText) ||
+      (typeof vendorOf === 'function' && vendorOf !== stockVendorOf) ||
+      (typeof vendorConflicts === 'function' && vendorConflicts !== stockVendorConflicts)) {
+    autoWasmRequired('auto_rank_rtti', 'custom_scorer');
+  }
+  const free = goal.id === 'free';
+  const id = free ? GOALS.length : GOALS.findIndex(g => g.id === goal.id);
+  if (id < 0 || (free && typeof goal.text !== 'string') || goal.literalLabel ||
+      (free && (goal.strong?.length || goal.weak?.length || goal.avoid?.length))) {
+    autoWasmRequired('auto_rank_rtti', 'hex_auto_rank_text');
+  }
+  if (free) rules.push([0, id, '']);
+  if (typeof goal.text === 'string') rules.push([14, id, goal.text]);
+  if (typeof goal.raw === 'string' && goal.raw) rules.push([14, id, goal.raw]);
+  if (!free) rules.push([15, id, goal.id]);
+  for (const list of [goal.words, goal.terms, goal.extraTerms]) {
+    if (!Array.isArray(list)) continue;
+    for (const term of list) {
+      const word = typeof term === 'string' ? term : term?.word;
+      if (typeof word !== 'string' || !word) continue;
+      rules.push([15, id, word]);
+      if (typeof matchText === 'function' && list === goal.extraTerms) {
+        const weight = term.weight;
+        if (weight !== 1 && weight !== 0.6) autoWasmRequired('auto_rank_rtti', 'hex_auto_rank_text');
+        rules.push([16, id, word, weight * 10]);
+      }
+    }
+  }
+  // DirectRtti (23) keeps preset patterns, TokenRtti (24) omits them.
+  return {columnId:free ? 0 : id, mode:free ? 22 : typeof matchText === 'function' ? 23 : 24};
+}
+
+function hitColumn(columns, id) {
+  const column = columns.get(id === GOALS.length ? 'free' : GOALS[id]?.id);
+  if (!column) autoWasmRequired('auto_rank_rtti', 'hex_auto_rank_text');
+  return column;
+}
+
+export function prepareAutoRtti(cxx, checks, query = null) {
   const rules = checks.slice(0, 3).map((re,i) => [9, i, re]);
   const columns = new Map();
-  GOALS.forEach((g, i) => {
-    rules.push([14, i, goalFromPreset(g.id).text], [15, i, g.id]);
-    columns.set(g.id, {matches:new Map(), owners:new Map()});
-  });
+  const {mode, columnId} = query ? addQuery(rules, query) : {mode:12, columnId:0};
+  if (query) {
+    columns.set(query.goal.id, {matches:new Map(), owners:new Map()});
+  } else {
+    GOALS.forEach((g, i) => {
+      rules.push([14, i, goalFromPreset(g.id).text], [15, i, g.id]);
+      columns.set(g.id, {matches:new Map(), owners:new Map()});
+    });
+  }
   const base = rankDictionary(), extras = encodeLexicon(rules);
   const dict = new Uint16Array(base.length + extras.length);
   dict.set(base);
@@ -34,32 +79,37 @@ export function prepareAutoRtti(cxx, checks) {
     if (name.length > 65535 && !(Array.isArray(c.methods) && c.methods.length)) return '';
     return name;
   });
-  const hits = scanLexicon(dict, names, 12);
+  const hits = scanLexicon(dict, names, mode, columnId);
   const byClass = new Map();
   let previous=-1, populated=false;
   for (const row of hits) {
+    const column = hitColumn(columns, row.id);
     if (row.index!==previous) {
       previous=row.index;
       populated=hasAutoRttiMethods(classes[previous]);
     }
     if (!populated) continue;
-    const column = columns.get(GOALS[row.id].id);
     column.matches.set(row.index, row.score);
     column.owners.set(names[row.index], row.flags);
     byClass.set(row.index,0);
   }
-  const vendors = autoVendorBatch(Array.from(byClass.keys(),i=>names[i]), null);
-  let vendor=0;
-  for (const id of byClass.keys()) byClass.set(id,encodeVendor(vendors[vendor++]));
+  if (!query || typeof query.vendorOf === 'function') {
+    const vendors = autoVendorBatch(Array.from(byClass.keys(),i=>names[i]), null);
+    let vendor=0;
+    for (const id of byClass.keys()) byClass.set(id,encodeVendor(vendors[vendor++]));
+  }
   const displayRules = encodeLexicon(checks.slice(3).map((re,i) => [7, i, re]));
-  return { autoWasm:true, columns, names, dict, byClass, displayRules };
+  return { autoWasm:true, columns, names, dict, mode, columnId, byClass, displayRules };
 }
 
-function selectClasses(batch, column, goal) {
+function selectClasses(batch, column, goal, opts) {
   const rows = Array.from(column.matches);
   const n = rows.length, bytes = n * 24;
   if (!n) return [];
-  const flags = goalFlags(goal, null, presetScopeLexicon.values.has(goal.id));
+  // #10195: mode 12 is the shared stock index. Direct queries encode
+  // zero when vendorOf was omitted and opt into conflicts independently.
+  const noConflicts = batch.mode !== 12 && typeof opts.vendorConflicts !== 'function';
+  const flags = goalFlags(goal, null, presetScopeLexicon.values.has(goal.id)) | (noConflicts ? 256 : 0);
   return requireAutoBatch('auto_rank_classes', 'hex_auto_rank_classes', bytes, (run, buffer, ptr) => {
     const data = new Float64Array(buffer, ptr, n * 2);
     for (let i = 0; i < n; ++i) {
@@ -74,8 +124,9 @@ function selectClasses(batch, column, goal) {
 }
 
 export function collectAutoRtti(batch, goal, cxx, opts, toAddress) {
-  const column = batch.columns.get(goal.id);
-  const classes = selectClasses(batch, column, goal);
+  const column = batch.columns?.get(goal.id);
+  if (!column) autoWasmRequired('auto_rank_rtti', 'hex_auto_rank_text');
+  const classes = selectClasses(batch, column, goal, opts);
   const program = opts.program;
   const tiny = opts.tinyFunctions?.byAddress ?? opts.wasmAnalysis?.tinyFunctions?.byAddress;
   const byFunction = cxx.byFunction instanceof Map ? cxx.byFunction : null;
@@ -100,8 +151,8 @@ export function collectAutoRtti(batch, goal, cxx, opts, toAddress) {
   if (extra.size) {
     const names = Array.from(extra);
     for (const name of names) column.owners.set(name, 0);
-    for (const hit of scanLexicon(batch.dict, names, 12)) {
-      batch.columns.get(GOALS[hit.id].id).owners.set(names[hit.index], hit.flags);
+    for (const hit of scanLexicon(batch.dict, names, batch.mode, batch.columnId)) {
+      hitColumn(batch.columns, hit.id).owners.set(names[hit.index], hit.flags);
     }
   }
   const texts = [], refs = [];

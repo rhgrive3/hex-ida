@@ -1,3 +1,4 @@
+// #10201: Run node scripts/build-wasm.mjs before local tests. The bundled WASM may lag this source revision.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
@@ -155,6 +156,168 @@ test('hex_infer_caller_arg_regs: 1:1 JS vs WASM parity across barriers, x0/d0 re
     const wasmRes = withEngineMode('wasm', () => inferCallerDefinedArgRegs(tc.lines, tc.idx, tc.marker));
     assert.deepEqual(wasmRes, jsRes, `Parity mismatch on ${tc.name}`);
   }
+});
+
+test('hex_infer_caller_arg_regs: #10201 quoted delimiters do not hide a prior call', () => {
+  for (const [lines, intCount, fpCount] of [
+    [['x7=7;', 'while ((void (*)(int))x8 != 0) /* spin */;', 'x0=1;', 'foo();'], 8, 0],
+    [['x7=7;', 'while ((void ( * )(int))x8 != 0) /* spin */;', 'x0=1;', 'foo();'], 8, 0],
+    [['x7=7;', 'while ((void (/* note */ *)(int))x8 != 0) /* spin */;', 'x0=1;', 'foo();'], 8, 0],
+    [['x7=7;', 'while ((void (* const)(int))x8 != 0) /* spin */;', 'x0=1;', 'foo();'], 8, 0],
+    [['x7=7;', 'while ((void (* const volatile)(int))(x8) != 0);', 'x0=1;', 'foo();'], 8, 0],
+    [['x7=7;', 'while (( /* note */ * const_ready )());', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'while (((int ( * const )(int))x8)(1));', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'while (((void (*)(int))x8)(0));', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'bar(")"); x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'x0=({', 'int a=1; a; }', ');', 'foo();'], 8, 0],
+    [['x7=7;', 'bar(";"); d0=1; x2=2;', 'foo();'], 3, 1],
+    [['/* notes', ...Array(13).fill(''), 'x7=7;', '// example */', 'x0=1;', 'foo();'], 1, 0],
+    [['// notes', ...Array(13).fill(''), 'x7=7;', '// example */', 'x0=1;', 'foo();'], 8, 0],
+    [['x7=7;', '(void)sizeof(x8) /* note */;', 'x0=1;', 'foo();'], 8, 0],
+    [['x7=7;', 'while (ready == 0) /* spin */;', 'x0=1;', 'foo();'], 8, 0],
+    [['x7=7;', 'while (ready());', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'while ((ready)());', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'while ((ready_t)(x8));', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'x0=(Status)(x8);', 'x0=1;', 'foo();'], 8, 0],
+    [['x7=7;', 'while (sizeof(int[ready()]));', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'while (sizeof(int[2][ready()]));', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'while (sizeof(int[2][sizeof(ready())]));', 'x0=1;', 'foo();'], 8, 0],
+    [['x7=7;', 'while (sizeof(int[sizeof(*(int (*)[ready()])p)]));', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'while (sizeof(int[sizeof((int (*)[ready()])p)]));', 'x0=1;', 'foo();'], 8, 0],
+    [['x7=7;', 'while (sizeof(values[ready()]));', 'x0=1;', 'foo();'], 8, 0],
+    [['x7=7;', 'while (callbacks[i]());', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'callbacks[i] /* note', ' */ (x8);', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'while ((ready_t)(/* empty */));', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'while ((id->ready)(x8));', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'while (((ready)) /* call */ (x8));', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'while ((flag ? a : b)(x8));', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'while ((ops->ready)(x8));', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'while (sizeof((ready)()) + sizeof(callbacks[i]()));', 'x0=1;', 'foo();'], 8, 0],
+    [['x7=7;', 'while ((unsigned /* cast */ long)(x8));', 'x0=1;', 'foo();'], 8, 0],
+    [['x7=7;', 'while ((uintptr_t)(callbacks[i]));', 'x0=1;', 'foo();'], 8, 0],
+    [['x7=7;', 'while ((struct item * const)(x8));', 'x0=1;', 'foo();'], 8, 0],
+    [['x7=7;', 'while ((*ready)()) /* spin */;', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'while (sizeof(ready())) /* spin */;', 'x0=1;', 'foo();'], 8, 0],
+    [['x7=7;', 'bar /* note */ (")");', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'bar /* note', ' */ (")");', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7; (*fp) /**/ /* note */ (";"); x0=1; foo();'], 1, 0],
+    [['x7=7; x0=(int) /* note */ (x8); foo();'], 8, 0],
+    [['x7=7; while_ready /* note */ (")"); x0=1; foo();'], 1, 0],
+    [['/* notes', ...Array(13).fill(''), 'x7=7;', '" */ bar();', 'x0=1;', 'foo();'], 1, 0],
+    [['/* notes', ...Array(13).fill(''), 'x7=7;', '*/', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', ...Array(13).fill(''), 'x2="*/";', '// */', 'foo();'], 8, 0],
+    [['x7=7;', 'bar(")") /* note */;', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'bar(";" /* note', ' */);', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'bar(")") /* note', ' */; x0=1; foo();'], 1, 0],
+    [['x7=7;', '/* note', 'bar(")");', '*/', 'x0=1;', 'foo();'], 8, 0],
+    [['x7=7;', '/* note', '" */ bar();', 'x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', '/* note', 'x6=1; " */ bar(";"); x0=1; foo();'], 1, 0],
+    [['x7=7;', 'bar(); /* note', 'd7=1;', '*/ x0=1;', 'foo();'], 1, 0],
+    [['x7=7;', 'x0="/*";', '// /*', 'bar();', 'x0=1;', 'foo();'], 1, 0],
+    [['x7 = 7;', '(', '  (void (*)(int))(uintptr_t)x8)(0);', 'x0 = 1;', 'foo();'], 1, 0],
+    [['x7=7;', '(', '(void (*)(int))(uintptr_t)x8)(0); x0=1; foo();'], 1, 0],
+    [['x7=7;', 'x0=(', 'int /* (* */)(x8);', 'foo();'], 8, 0],
+    [['x7=7;', 'x0=(', '__typeof__(sizeof("(*")))(x8);', 'foo();'], 8, 0],
+    [['x7 = 7;', 'consume(', '    x7); bar();', 'x0 = 1;', 'foo();'], 1, 0],
+    [['x7=7; bar(")"); x0=1; foo();'], 1, 0],
+    [['x7=7;', 'bar(";");', 'x0=1;', 'foo();'], 1, 0],
+    [[String.raw`x7=7; d0=bar("\")", '\'', '('); foo();`], 0, 1],
+    [['d7=7;', "x0=(*fp)(';', /* ) */ ')');", 'foo();'], 1, 0],
+    [['x7=7;', 'bar(nested("("));', 'foo();'], 0, 0],
+    [['x7=7; bar("__hex_"); foo();'], 0, 0],
+    [['x7=7; (*dispatch[lookup(")")])(0); foo();'], 0, 0],
+    // Keep the exclusions for helpers, non-calls and malformed argument lists.
+    [['x3=7; __hex_helper(")"); foo();'], 4, 0],
+    [['x3=7;', '// bar();', 'foo();'], 4, 0],
+    [['x3=7;', 'bar(a;b);', 'foo();'], 4, 0],
+    [['x3=7; x0="bar();"; foo();'], 4, 0],
+    [["x3=7; x0=(int)(')'); foo();"], 4, 0],
+  ]) {
+    const before = getWasmCallCount('analysis');
+    const result = withEngineMode('wasm', () => inferCallerDefinedArgRegs(lines, lines.length - 1, 'foo()'));
+    assert.equal(getWasmCallCount('analysis'), before + 1);
+    assert.deepEqual(result, { intCount, fpCount, found: intCount + fpCount > 0 }, lines.join('\n'));
+  }
+});
+
+test('hex_infer_caller_arg_regs: #10201 bit 17 requires contiguous x2+ and d0+ writes', () => {
+  const ex = getHexEngineExports();
+  for (const [prefix, ints, fps, contiguous, receiver = false] of [
+    ['', 0, 0, true],
+    ['x1=1;', 2, 0, true],
+    ['x3=3;', 4, 0, false],
+    ['x0=a1; x2=7; sizeof(({ consume(); 3; }));', 3, 0, true, true],
+    ['x0=a1; x2=({ ({ 3; }); 4; });', 3, 0, true, true],
+    ['x0=a1; x2=({ ({ consume(); 3; }); 4; });', 3, 0, true],
+    ['x2=2; x3=3; d0=0; d1=1;', 4, 2, true],
+    ['x0=0; x1=1; x3=3;', 4, 0, false, true],
+    ['x0=0; bar(); x2=2;', 3, 0, true],
+    ['x0=bar(); x2=2;', 3, 0, true, true],
+    ['x2=2; x2=3; x4=4;', 5, 0, false],
+    ['x2=2; d1=1;', 3, 2, false],
+    ['d0=0; d2=2;', 0, 3, false],
+    ['x2=2; bar(")"); x3=3;', 4, 0, false],
+    ['x2=2;\nloc_next:\nx3=3;', 4, 0, false],
+    ['d0=0; if (cond) { d1=1;', 0, 2, false],
+    ['d0=bar(";"); d1=1;', 0, 2, true],
+    ['x2==2; /* x2=2; */ x3=3;', 4, 0, false],
+    ['x2=2;\n' + '\n'.repeat(16) + 'x3=3;', 4, 0, false],
+  ]) {
+    const bytes = new TextEncoder().encode(prefix + 'foo();');
+    ex.hex_engine_scratch_reset();
+    const ptr = ex.hex_engine_scratch_alloc(bytes.length);
+    assert.ok(ptr);
+    new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+    const packed = ex.hex_infer_caller_arg_regs(ptr, bytes.length, bytes.length - 6) >>> 0;
+    const expected = (1 << 19) | ints | (fps << 8) | (ints || fps ? 1 << 16 : 0) | (contiguous ? 1 << 17 : 0) | (receiver ? 1 << 18 : 0);
+    assert.equal(packed, expected, prefix + 'foo();');
+  }
+});
+
+test('#10201 count-only WASM has unknown selector evidence, current sparse writes disprove it', async () => {
+  const { registerHooks } = await import('node:module');
+  const loader = new URL('../js/core/hex-engine-wasm.js', import.meta.url);
+  const source = `
+    import * as engine from '${loader.href}';
+    export * from '${loader.href}';
+    export function getHexEngineExports() {
+      const ex = engine.getHexEngineExports();
+      return { ...ex, hex_infer_caller_arg_regs: (...args) => ex.hex_infer_caller_arg_regs(...args) & 0x1ffff };
+    }`;
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      if (context.parentURL?.endsWith('hex-engine-bridge.js?count-only') && specifier === './hex-engine-wasm.js') {
+        return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(source) };
+      }
+      return next(specifier, context);
+    },
+  });
+  try {
+    const legacy = await import('../js/core/hex-engine-bridge.js?count-only');
+    withEngineMode('auto', () => {
+      const lines = ['x3 = 3;', 'foo();'];
+      const counts = { intCount: 4, fpCount: 0, found: true };
+      assert.deepEqual(legacy.inferCallerDefinedArgRegs(lines, 1), counts);
+      assert.deepEqual(legacy.inferCallerDefinedArgRegs(lines, 1, 'foo()', true),
+        { ...counts, receiverWritten: null, contiguous: null });
+      assert.deepEqual(inferCallerDefinedArgRegs(lines, 1, 'foo()', true),
+        { ...counts, receiverWritten: false, contiguous: false });
+      const render = setup => legacy.postprocessWasmGeneralC([
+        'uint64 f(uint64 a1)', '{', setup, 'x0 = sub_10100(/* arguments unknown */);', 'return x0;', '}',
+      ].join('\n'), { symbolFor: () => 'imp___stubs___objc_msgSend$title' });
+      assert.match(render('x0 = a1;').text, /_title\(x0\)/);
+      assert.equal(render('x3 = 3;').hasUnprovenCallArgs, true);
+    });
+  } finally {
+    hook.deregister();
+  }
+});
+
+test('#10201 automatic caller inference fails closed above the WASM input limit', () => {
+  const lines = ['x0 = a1;', ' '.repeat(16384) + 'foo();'];
+  assert.throws(() => withEngineMode('auto', () => inferCallerDefinedArgRegs(lines, 1, 'foo()')),
+    { code: 'AUTO_WASM_REQUIRED', operation: 'hex_infer_caller_arg_regs' });
+  assert.equal(withEngineMode('js', () => inferCallerDefinedArgRegs(lines, 1, 'foo()')).intCount, 1);
 });
 
 test('hex_parse_format_specifiers: 1:1 JS vs WASM parity for printf/scanf/flags/width/scansets/caps/malformed + ObjC %@ & positional', () => {

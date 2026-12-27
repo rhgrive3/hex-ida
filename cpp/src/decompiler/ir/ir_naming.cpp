@@ -1,4 +1,5 @@
 #include "decompiler/ir/ir_naming.hpp"
+#include "decompiler/ir/ir_objc_swift.hpp"
 #include "decompiler/ir/c_ast.hpp"
 
 namespace hex::decompiler::ir {
@@ -371,32 +372,67 @@ void assign_ir_names(
   out_table->til_name_count = 0u;
   out_table->collision_count = 0u;
 
-  auto is_objc_msgsend_stub = [](const char* raw, uint32_t raw_len) -> bool {
-    if (!raw || raw_len == 0u) return false;
-    uint32_t off = (raw[0] == '_') ? 1u : 0u;
-    const char* pfx = "objc_msgSend$";
-    constexpr uint32_t pfx_len = 13u;
-    if (raw_len <= off + pfx_len) return false;
-    for (uint32_t k = 0u; k < pfx_len; ++k) {
-      if (raw[off + k] != pfx[k]) return false;
-    }
-    for (uint32_t k = off + pfx_len; k < raw_len; ++k) {
-      const char ch = raw[k];
-      const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                      (ch >= '0' && ch <= '9') || ch == '_' || ch == ':';
-      if (!ok) return false;
-    }
-    return true;
-  };
-  auto sanitize_sym = [](const char* raw, uint32_t raw_len, char* dst, uint32_t cap) -> uint16_t {
+  // B6-008 (test_sanitized_symbol_collisions): switch and switch_1
+  // must not both call switch_1. Reserve original identifiers even if
+  // their calls occur later. Repeated uses of one spelling share a label.
+  hex::StringView function_source;
+  auto sanitize_sym = [&](const char* raw, uint32_t raw_len, char* dst, uint32_t cap) -> uint16_t {
+    const hex::StringView source(raw, raw_len);
+    if (dst == out_table->func_name) function_source = source;
     uint32_t len = sanitize_identifier(raw, raw_len, dst, cap);
-    if (len == 0u) {
-      len = copy_str(dst, cap, "sym", 3u);
-    }
-    if (is_reserved_c_cpp_keyword(dst, len) && len + 2u < cap) {
+    if (len == 0u) len = copy_str(dst, cap, "sym", 3u);
+    const bool keyword = is_reserved_c_cpp_keyword(dst, len);
+    if (!keyword && str_eq(raw, raw_len, dst, len)) return static_cast<uint16_t>(len);
+
+    auto taken = [&]() {
+      if (user_ctx && user_ctx->names) {
+        for (uint32_t i = 0; i < user_ctx->name_count; ++i) {
+          const auto& s = user_ctx->names[i];
+          if (str_eq(s.name, s.name_len, dst, len)) return true;
+        }
+      }
+      if (til_syms && til_syms->addr_syms) {
+        for (uint32_t i = 0; i < til_syms->addr_sym_count; ++i) {
+          const auto& s = til_syms->addr_syms[i];
+          if (s.name && str_eq(s.name, s.name_len, dst, len)) return true;
+        }
+      }
+      // B6-008: sub-ABC preceding a call to unnamed 0xABC must not
+      // consume its sub_ABC fallback. Check possible address names before
+      // assigning aliases, independent of call order (test_sanitized_symbol_collisions).
+      if (insts && len >= 5u && len <= 20u &&
+          (str_eq(dst, 4u, "sub_", 4u) || str_eq(dst, 4u, "unk_", 4u))) {
+        for (uint32_t i = 0; i < inst_count; ++i) {
+          const IrInst& ins = insts[i];
+          if (ins.dead || (ins.op != OP_CALL && ins.op != OP_TAILCALL && ins.op != OP_ADDR_GLOBAL))
+            continue;
+          char label[21];
+          const auto n = format_addr_fallback(label, sizeof(label),
+              ins.op == OP_ADDR_GLOBAL ? "unk_" : "sub_", ins.imm);
+          if (str_eq(label, n, dst, len)) return true;
+        }
+      }
+      if (source != function_source && is_name_used_in_scope(*out_table, dst, len)) return true;
+      for (uint32_t i = 0; i < out_table->call_count; ++i) {
+        const auto& c = out_table->calls[i];
+        if (!str_eq(c.name, c.name_len, dst, len)) continue;
+        uint32_t n = 0u;
+        const char* prev = c.from_user_ctx ? user_ctx->lookup_name(c.target_addr)
+                                         : lookup_til_addr_sym(til_syms, c.target_addr, &n);
+        if (c.from_user_ctx) n = cstr_len(prev);
+        if (!prev || !str_eq(prev, n, raw, raw_len)) return true;
+      }
+      return false;
+    };
+    // Truncate only the stem. Both symbol buffers fit '_' plus any
+    // decimal uint32_t suffix and its terminator.
+    const uint32_t stem = len;
+    for (uint32_t suffix = 1u; (suffix == 1u && keyword) || taken(); ++suffix) {
+      char digits[11];
+      const uint32_t n = format_u32_dec(digits, sizeof(digits), suffix);
+      len = stem < cap - n - 2u ? stem : cap - n - 2u;
       dst[len++] = '_';
-      dst[len++] = '1';
-      dst[len] = '\0';
+      len += copy_str(dst + len, cap - len, digits, n);
     }
     return static_cast<uint16_t>(len);
   };
@@ -636,7 +672,7 @@ void assign_ir_names(
       const char* user_sym = (user_ctx && addr != 0ULL) ? user_ctx->lookup_name(addr) : nullptr;
       if (user_sym && user_sym[0] != '\0') {
         const uint32_t ulen = cstr_len(user_sym);
-        cent.name_len = is_objc_msgsend_stub(user_sym, ulen)
+        cent.name_len = !objc_msgsend_stub_selector({user_sym, ulen}).empty()
             ? static_cast<uint16_t>(copy_str(cent.name, kIrCallSymbolCap, user_sym, ulen))
             : sanitize_sym(user_sym, ulen, cent.name, kIrCallSymbolCap);
         cent.from_user_ctx = 1u;
@@ -646,7 +682,7 @@ void assign_ir_names(
         uint32_t til_slen = 0u;
         const char* til_sym = (addr != 0ULL) ? lookup_til_addr_sym(til_syms, addr, &til_slen) : nullptr;
         if (til_sym && til_slen > 0u) {
-          cent.name_len = is_objc_msgsend_stub(til_sym, til_slen)
+          cent.name_len = !objc_msgsend_stub_selector({til_sym, til_slen}).empty()
               ? static_cast<uint16_t>(copy_str(cent.name, kIrCallSymbolCap, til_sym, til_slen))
               : sanitize_sym(til_sym, til_slen, cent.name, kIrCallSymbolCap);
           cent.from_til = 1u;
@@ -654,6 +690,8 @@ void assign_ir_names(
               str_eq(til_sym, til_slen, cent.name, cent.name_len);
           out_table->til_name_count++;
         } else if (ins.op != OP_ADDR_GLOBAL && cfg.func_addr != 0ULL && addr == cfg.func_addr &&
+                   // B6-008: recursive calls use the same bounded spelling as the
+                   // definition, including long valid identifiers.
                    out_table->func_name_len > 0u && func_name_is_c_ident &&
                    is_valid_c_ident(out_table->func_name, out_table->func_name_len)) {
           cent.name_len = static_cast<uint16_t>(

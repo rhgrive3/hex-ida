@@ -213,6 +213,23 @@ export class HexDbWorkerHost {
     }
   }
 
+  async _closeCurrentBackend() {
+    this._clearEvictor();
+    this._converger.reset();
+    // #10197 (tests/v6-track09-hexdb-budgets.test.mjs): a disk-full
+    // checkpoint can reject during close or reopen. Release the old store
+    // after the slice settles, even when the caller receives that error.
+    try {
+      await this._converger.drain();
+    } finally {
+      const backend = this._backend;
+      this._backend = null;
+      this._converger._store = null;
+      this._memoryBudget.setUsage(MEMORY_CATEGORY_HEXDB, 0);
+      if (backend) await backend.close();
+    }
+  }
+
   async _executeMethod(method, params, reqId) {
     if (this._disposed) {
       throw new Error('HEXDB_HOST_DISPOSED');
@@ -230,18 +247,7 @@ export class HexDbWorkerHost {
       case 'open': {
         this._lifecycleDepth += 1;
         try {
-          this._clearEvictor();
-          this._converger.reset();
-          await this._converger.drain();
-          this._converger._store = null;
-          this._memoryBudget.setUsage(MEMORY_CATEGORY_HEXDB, 0);
-          if (this._backend) {
-            try {
-              await this._backend.close();
-            } finally {
-              this._backend = null;
-            }
-          }
+          await this._closeCurrentBackend();
           if (this._disposed) {
             throw new Error('HEXDB_HOST_DISPOSED');
           }
@@ -315,20 +321,7 @@ export class HexDbWorkerHost {
       case 'close': {
         this._lifecycleDepth += 1;
         try {
-          this._converger.reset();
-          await this._converger.drain();
-          this._converger._store = null;
-          this._clearEvictor();
-          this._memoryBudget.setUsage(MEMORY_CATEGORY_HEXDB, 0);
-          try {
-            if (this._backend) {
-              await this._backend.close();
-            }
-          } finally {
-            this._backend = null;
-            this._converger._store = null;
-            this._memoryBudget.setUsage(MEMORY_CATEGORY_HEXDB, 0);
-          }
+          await this._closeCurrentBackend();
           return { closed: true };
         } finally {
           this._lifecycleDepth = Math.max(0, this._lifecycleDepth - 1);

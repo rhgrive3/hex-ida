@@ -412,7 +412,9 @@ export class AnalysisCache {
       if (stale(key, record)) { this.memory.delete(key); removedInMemory++; }
     }
     if (!this.#canTryIdb()) {
-      if (!this.memory) throw this.lastIndexedDBError || new Error('IndexedDB unavailable');
+      // #10194 ERR-R3-003 (tests/cache-platform.mjs): a fallback map
+      // cannot certify durable invalidation during IDB failure/backoff.
+      if (!this._fixedMemory || !this.memory) throw this.lastIndexedDBError || new Error('IndexedDB unavailable');
       return removedInMemory;
     }
     try {
@@ -434,7 +436,10 @@ export class AnalysisCache {
       });
       this.#idbSucceeded();
       return removedInMemory + Number(removedFromIdb);
-    } catch (error) { this.#fallback(error); return removedInMemory; }
+    } catch (error) {
+      this.#fallback(error);
+      throw error || new Error('IndexedDB invalidation failed');
+    }
   }
 
   async clear() {

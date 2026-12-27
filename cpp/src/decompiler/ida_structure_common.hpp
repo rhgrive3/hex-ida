@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include "hex_ida_structure.hpp"
+#include "decompiler/ida_condition.hpp"
 #include "hex_ida_passes.hpp"
 #include "decomp_arena.hpp"
 
@@ -90,6 +91,7 @@ struct IdentEntry {
   uint32_t count;
   uint8_t  addr_taken;
   uint8_t  bits; // 0 = unknown, 32 or 64
+  uint16_t param_info = 0u; // ABI-independent integer type from the signature only
 };
 
 struct IdentStats {
@@ -240,23 +242,46 @@ struct BigConst {
   int64_t  val = 0;
   uint64_t mag = 0ULL;
   bool     neg = false;
+  bool     unsigned_suffix = false;
   bool     valid = false;
   bool     overflow_i64 = false;
   bool     overflow_u64 = false;
   Str      norm = {nullptr, 0u};
 };
+// #10201 r5063521973 (test_part3_c7_native.cpp). Magnitudes that survive
+// assignment form [0, 2^w-1] for unsigned and [0, 2^(w-1)-1 + negative]
+// for signed. Even bool preserves 0 and 1 arithmetically. The caller must
+// still establish a known, nonvolatile integer type before adding a read.
+constexpr uint64_t do_init_limit(uint32_t info, bool negative) {
+  const uint32_t width = info & 0xffu;
+  const bool is_signed = (info & HEX_IDA_INT_SIGNED) != 0u;
+  if (width == 0u) return negative ? 0u : 1u;
+  if (negative && !is_signed) return 0u;
+  const uint32_t value_bits = width - (is_signed ? 1u : 0u);
+  if (value_bits >= 64u) return UINT64_MAX;
+  return (1ULL << value_bits) - (negative ? 0u : 1u);
+}
+uint32_t do_integer_info(Str type);
+// #10201 (test_part3_c7_native): preserve the entire source interval for
+// i = n. A signed destination needs an extra bit for unsigned inputs.
+constexpr bool do_assignment_preserves_range(uint32_t dst, uint32_t src) {
+  if (!dst || !src) return false;
+  const bool dst_signed = (dst & HEX_IDA_INT_SIGNED) != 0u;
+  const bool src_signed = (src & HEX_IDA_INT_SIGNED) != 0u;
+  return (!src_signed || dst_signed) && (dst & 0xffu) - dst_signed >= (src & 0xffu) - src_signed;
+}
 BigConst parse_const_big(Str expr);
 bool eval_safe_int_cmp(const BigConst& a, uint8_t op_code, const BigConst& b);
 bool do_cond_statically_true(const StructCtx& ctx, Str var_name, const BigConst& init_val, Str cond);
 void split_top_logical_and(VolatileArena& arena, Str expr, AVec<Str>& out);
 
-enum class GuardProofKind : uint8_t { None = 0, DirectTrue = 1, BoundVar = 2 };
+enum class GuardProofKind : uint8_t { None = 0, DirectTrue = 1, BoundVar = 2, InitVar = 3 };
 struct GuardProof {
   GuardProofKind kind = GuardProofKind::None;
   Str bound_var = {nullptr, 0u};
 };
 GuardProof guard_proves_do_cond(const StructCtx& ctx, Str live_guard, Str var_name,
-                                const BigConst& init_val, Str init_rhs, Str cond);
+                                const BigConst& init_val, Str init_rhs, Str cond, uint32_t depth = 0u);
 
 uint8_t type_bits(Str t);
 Str simplify_step_expr(VolatileArena& arena, Str var_name, Str expr, const IdentStats& stats);

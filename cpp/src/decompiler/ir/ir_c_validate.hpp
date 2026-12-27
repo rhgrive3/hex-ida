@@ -26,7 +26,8 @@ struct IrCValidateResult {
   uint32_t void_return_value_count = 0u;
   uint32_t unassigned_phi_count = 0u;
   uint32_t truncated_count = 0u;
-  uint32_t empty_loop_body_count = 0u;
+  bool incomplete_ast = false;
+  uint32_t empty_loop_body_count = 0u;  // Includes valid, explicit spin loops.
 };
 
 IrCValidateResult validate_ir_v2_c_output(const IrCBackendResult& backend,

@@ -51,3 +51,37 @@ for names in [['../escape'],['/absolute'],['same','./same']]:
   else: raise AssertionError('unsafe artifact accepted')
 `],{cwd:new URL('../../../',import.meta.url),env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'},stdio:'pipe'});
 });
+
+test('CLI-R6-001 failed extraction can retry the same artifact ID', () => {
+  execFileSync(process.env.PYTHON || 'python3', ['-B', '-c', `
+import importlib.util, tempfile, zipfile
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('downloader', 'scripts/download-jev-action-evidence.py')
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    m.artifact_destination = lambda *args: root / 'result'
+    m.subprocess.check_output = lambda *args: '{"total_count":1,"artifacts":[{"id":2,"name":"case"}]}'
+    m.subprocess.run = lambda *args, **kw: kw['stdout'].write(b'incomplete')
+    try: m.main(1, root)
+    except zipfile.BadZipFile: pass
+    else: raise AssertionError('invalid download accepted')
+    assert not (root / 'result').exists()
+    assert not list(root.glob('result.pending-*'))
+    def download(*args, **kw):
+        with zipfile.ZipFile(kw['stdout'], 'w') as archive:
+            archive.writestr('case', 'ok')
+    m.subprocess.run = download
+    # #10196: a killed writer can leave both a directory and a lock file.
+    (root / 'result.pending').mkdir()
+    with (root / 'result.lock').open('a+b') as lock:
+        m.fcntl.flock(lock, m.fcntl.LOCK_EX | m.fcntl.LOCK_NB)
+        try: m.main(1, root)
+        except BlockingIOError: pass
+        else: raise AssertionError('concurrent download was allowed')
+    m.main(1, root)
+    assert (root / 'result/case').read_text() == 'ok'
+    assert not list(root.glob('result.pending-*'))
+`], { cwd: new URL('../../../', import.meta.url) });
+});

@@ -389,20 +389,22 @@ bool lookup_ext_layout_size(const MountedTilSlot& slot, uint16_t tid,
     const uint16_t raw_tid = read_u16_le(lp + 0u);
     const uint16_t mapped = remap_tid(slot, raw_tid);
     if (mapped == tid) {
-      if (out_member_count) *out_member_count = read_u16_le(lp + 2u);
-      if (out_total_size) *out_total_size = read_u32_le(lp + 4u);
-      if (!members) return true;
-      // REG-TIL-FIELD: duplicate layouts are not evidence for a member.
+      // PR #10194 D4-003. Two layouts for one TID (32 and 40 bytes)
+      // prove neither size nor fields. REG-TIL-FIELD, test_ir_type_env_native.cpp.
       if (found) return false;
-      uint32_t start = 0u;
-      if (!checked_add_u32(base, read_u32_le(lp + 8u), &start) ||
-          start < defs_end || start > slot.len ||
-          read_u16_le(lp + 2u) > (slot.len - start) / 16u) return false;
-      found = slot.data + start;
+      found = lp;
     }
   }
   if (!found) return false;
-  *members = found;
+  if (members) {
+    uint32_t start = 0u;
+    if (!checked_add_u32(base, read_u32_le(found + 8u), &start) ||
+        start < defs_end || start > slot.len ||
+        read_u16_le(found + 2u) > (slot.len - start) / 16u) return false;
+    *members = slot.data + start;
+  }
+  if (out_member_count) *out_member_count = read_u16_le(found + 2u);
+  if (out_total_size) *out_total_size = read_u32_le(found + 4u);
   return true;
 }
 

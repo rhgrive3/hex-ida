@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { validateMutableGlobals } from '../../tools/validation/no-mutable-globals.mjs';
 import { checkTestRegistry } from '../../tools/validation/test-registry-check.mjs';
 import { analyzeTestFileStrength, checkAssertStrength, collectMigratedCreditsFromDiff } from '../../tools/validation/assert-strength.mjs';
 import {
@@ -34,6 +35,26 @@ import { ALLOWED_NODE_FLAGS, checkNeeds, classifyResult, commandForEntry, isKnow
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+
+test('TEST-R6-004: C++ mutable globals stay within per-file and total limits', () => {
+  const result = validateMutableGlobals();
+  assert.equal(result.ok, true, result.error || JSON.stringify(result.violations));
+});
+
+test('TEST-R6-004: a per-file increase fails even with spare total capacity', (t) => {
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-globals-'));
+  t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(repoRoot, 'cpp/src'), { recursive: true });
+  fs.writeFileSync(path.join(repoRoot, 'cpp/src/new.cpp'), 'static unsigned g_count;');
+  fs.writeFileSync(path.join(repoRoot, 'baseline.json'), JSON.stringify({
+    totalMutableGlobals: 2,
+    files: { 'cpp/src/old.cpp': { count: 2 } },
+  }));
+  const result = validateMutableGlobals({ repoRoot, baselinePath: 'baseline.json' });
+  assert.equal(result.totalDelta, -1);
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.violations.map(v => v.file), ['cpp/src/new.cpp']);
+});
 
 test('G-REGISTERED: passes on current repo and catches expired known-failing deadlines', () => {
   const res = checkTestRegistry();
@@ -461,13 +482,19 @@ test('G-RED-FREEZE history: fetch reads job evidence completely and fails closed
   assert.throws(() => fetchMainCheckHistory('rhgrive3/hex-ida', { api: () => { throw new Error('boom'); } }), /boom/);
 });
 
-test('G-RED-FREEZE CLI: history mode is the pr-fast default, exact-sha JSON mode stays fail-closed', () => {
+test('PR fast checks the candidate independently of main history', () => {
   const fast = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
-  assert.match(fast, /- name: G-RED-FREEZE main health\n        if: \$\{\{ !cancelled\(\) && github\.event_name == 'pull_request' \}\}[\s\S]*?run: node tools\/validation\/red-main-freeze\.mjs --mode history/);
+  assert.doesNotMatch(fast, /G-RED-FREEZE|red-main-freeze/);
+  assert.equal(fs.existsSync(new URL('../../.github/workflows/red-main-freeze-release.yml', import.meta.url)), false);
+  assert.match(fast, /node tools\/validation\/phase-order\.mjs --base "\$PR_BASE_SHA"/);
+  assert.match(fast, /node --test tests\/ci\/final-head-admission-controller\.test\.mjs/);
   assert.match(fast, /types: \[[^\]]*\blabeled\b[^\]]*\bunlabeled\b[^\]]*\bedited\b/);
   // Metadata events must not cancel code runs and must not re-run registry shards.
   assert.match(fast, /group: pr-fast-gate-[^\n]*'metadata' \|\| 'code'/);
   assert.match(fast, /registry-pr-fast:\n    name: [^\n]*\n[^\n]*\n    if: \$\{\{ !contains\(fromJSON\('\["labeled","unlabeled","edited"\]'\), github\.event\.action\) \}\}/);
+});
+
+test('Standalone main history diagnostics still distinguish failed runs and invalid input', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'red-freeze-cli-'));
   try {
     const historyFile = path.join(tmp, 'history.json');

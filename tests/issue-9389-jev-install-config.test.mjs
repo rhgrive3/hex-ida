@@ -65,3 +65,13 @@ test("missing and valid configs retain install behavior", () => {
     fs.rmSync(agy, { recursive: true, force: true });
   }
 });
+
+test("#10194 CLI-R3-001: backup failure never overwrites the host configuration", (t) => {
+  const codexHome = temp("jev-backup-");
+  t.after(() => fs.rmSync(codexHome, { recursive:true, force:true }));
+  const file = path.join(codexHome, "hooks.json");
+  fs.writeFileSync(file, "{}");
+  t.mock.method(fs, "copyFileSync", () => { throw new Error("disk full"); });
+  assert.throws(() => installCodex({ codexHome }), /backup/);
+  assert.equal(fs.readFileSync(file, "utf8"), "{}");
+});

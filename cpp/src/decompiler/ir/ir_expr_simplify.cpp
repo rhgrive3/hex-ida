@@ -1,6 +1,7 @@
 #include "decompiler/ir/ir_expr_simplify.hpp"
 
 #include "hex_deobf.hpp"
+#include "decompiler/ir/arm64_decode.hpp"
 
 namespace hex::decompiler::ir {
 
@@ -24,6 +25,19 @@ static inline int64_t sext_width(uint64_t v, uint8_t width) {
     return static_cast<int64_t>(static_cast<int8_t>(static_cast<uint8_t>(v)));
   }
   return static_cast<int64_t>(v);
+}
+
+// PR #10194 IR-001. UMULH32(0xffffffff,3) is 2, not the high
+// half of a 128-bit product. Use unsigned modular arithmetic throughout.
+// Templated so magic-division-proof.py executes this rule on symbolic
+// operands. Width and tag coverage in test_ir_expr_naming_native.cpp.
+template<class Word>
+static inline Word narrow_mulh(Word a, Word b, unsigned width, bool signed_product) {
+  const uint64_t mask = (1ULL << width) - 1u;
+  const uint64_t sign = signed_product ? 1ULL << (width - 1u) : 0u;
+  const Word x = ((a & mask) ^ sign) - sign;
+  const Word y = ((b & mask) ^ sign) - sign;
+  return ((x * y) >> width) & mask;
 }
 
 // Pure 64x64 -> high 64 bits unsigned multiply (zero compiler-rt / __uint128_t calls).
@@ -2167,6 +2181,9 @@ void simplify_ir_expressions(
             case OP_SUB: res = mask_width(a - b, w); break;
             case OP_MUL:
               if (ins.subop == kMulSubopNormal) res = mask_width(a * b, w);
+              else if (w != ins.width) folded = false;
+              else if (w < 64u && (ins.subop == kMulSubopUmulh || ins.subop == kMulSubopSmulh))
+                res = narrow_mulh(a, b, w, ins.subop == kMulSubopSmulh);
               else if (ins.subop == kMulSubopUmulh) res = mul64_hi_u(a, b);
               else if (ins.subop == kMulSubopSmulh) res = static_cast<uint64_t>(mul64_hi_s(static_cast<int64_t>(a), static_cast<int64_t>(b)));
               else folded = false;
@@ -2412,7 +2429,18 @@ void simplify_ir_expressions(
         if (fc.is_const) {
           // HEX-AUD-010: Constant-folded select -> identity of taken arm,
           // preserving 32-bit GP zero-extension (aud010_csel_al).
-          rewrite_to_identity(insts, total, ins, fc.const_val ? ins.src1 : ins.src2);
+          const uint32_t arm = fc.const_val ? ins.src1 : ins.src2;
+          // PR #10194 IR-003. FCSEL S0,S1,S2,AL on 64-bit inputs must
+          // read the S lane through the FP move path. OP_ZEXT converts
+          // the number to an integer (test_ir_expr_naming_native.cpp).
+          if (ins.op == OP_FP_SELECT) {
+            ins.op = OP_FP_MOV;
+            ins.subop = FP_MOV_REG;
+            ins.src0 = arm;
+            ins.src1 = ins.src2 = kNoVal;
+          } else {
+            rewrite_to_identity(insts, total, ins, arm);
+          }
         }
         stats.nzcv_folds++;
       }

@@ -184,11 +184,38 @@ struct LocalStructBinding {
   uint16_t struct_len;
   uint16_t base_var_len;
   int32_t base_offset;
+  uint32_t scope;
 };
 
 struct LocalStructBindings {
   static constexpr uint32_t kMax = 48u;
+  struct Grouping {
+    uint32_t parens, open_groups, label_colons, escape_depth;
+    bool header, prefix_update, address_of, ambiguous_lvalue;
+  } grouping{};
+  // PR #10201 (test_bindings). Once &v escapes, a later write through
+  // the saved address can bypass the scanner, even after v is reassigned.
+  // These spans point into the input or context for this transform only.
+  struct Name { const char* text; uint32_t len; };
+  Name escaped[kMax];
+  uint32_t escaped_count = 0u;
+  bool has_escaped(const char* var, uint32_t len) const {
+    if (escaped_count == kMax) return true;
+    for (uint32_t i = 0; i < escaped_count; ++i) {
+      if (escaped[i].len != len) continue;
+      uint32_t j = 0u;
+      while (j < len && var[j] == escaped[i].text[j]) ++j;
+      if (j == len) return true;
+    }
+    return false;
+  }
+
   LocalStructBinding entries[kMax];
+  uint32_t scope = 0u;
+  bool conditional = false;
+  bool pending_switch = false;
+  uint32_t switch_scopes[kMax];
+  uint32_t switch_count = 0u;
   uint32_t count = 0u;
 
   const LocalStructBinding* lookup_entry(const char* var, uint32_t vlen) const {
@@ -212,23 +239,54 @@ struct LocalStructBindings {
     return e->struct_name;
   }
 
-  void invalidate_dependents(const char* var, uint32_t vlen) {
-    if (!var || vlen == 0u) return;
-    uint32_t dst_i = 0u;
+  // C10-003, test_part3_c10_native.cpp. A write such as v = 42 kills
+  // both v's inferred type and offsets relative to v. Keep the old value
+  // readable while inferring the RHS of v = *(T **)(v), then discard it
+  // unless bind_shifted installed a replacement.
+  void invalidate(const char* var, uint32_t vlen, bool include_self) {
     for (uint32_t i = 0u; i < count; ++i) {
-      bool dep = false;
-      if (entries[i].base_var_len == vlen) {
-        dep = true;
-        for (uint32_t k = 0u; k < vlen; ++k) {
-          if (entries[i].base_var[k] != var[k]) { dep = false; break; }
-        }
-      }
-      if (!dep) {
-        if (dst_i != i) entries[dst_i] = entries[i];
-        ++dst_i;
+      auto& e = entries[i];
+      if (e.base_var_len && str_eq(var, vlen, e.base_var)) {
+        // For shifted = v + 8; v = shifted, the old v can no longer
+        // serve as the base of the new v, even during RHS inference.
+        e.var_len = 0u;
+        e.scope = UINT32_MAX;
+      } else if (include_self && str_eq(var, vlen, e.var_name)) {
+        e.scope = UINT32_MAX;
       }
     }
-    count = dst_i;
+  }
+
+  void invalidate_write(const UserDecompileContext& ctx, const char* lhs_ptr, uint32_t lhs_len,
+                        bool assignment, bool cxx_rename_a1, bool cxx_rename_x0, bool escape = false) {
+    auto forget = [&](const char* name, uint32_t len) {
+      invalidate(name, len, assignment);
+      if (escape && !has_escaped(name, len)) escaped[escaped_count++] = {name, len};
+    };
+    forget(lhs_ptr, lhs_len);
+    if (const char* alias = resolve_var_rename_with_cxx(ctx, lhs_ptr, lhs_len, cxx_rename_a1, cxx_rename_x0)) {
+      forget(alias, cstr_len(alias));
+    }
+    // Match the reverse lookup in resolve_var_struct_name when the printer
+    // already emitted the new name (v1 -> named, followed by named = 42).
+    for (uint32_t j = 0; j < ctx.var_rename_count; ++j) {
+      const auto& rename = ctx.var_renames[j];
+      if (str_eq(lhs_ptr, lhs_len, rename.new_name)) {
+        forget(rename.orig_name, rename.orig_len);
+      }
+    }
+  }
+
+  // A conditional overwrite replaces the incoming fact. On leaving
+  // if (c) { v = bar; } neither bar nor an older foo is certain.
+  void discard_expired(uint32_t first_expired = UINT32_MAX) {
+    uint32_t dst = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+      if (entries[i].scope > scope || entries[i].scope >= first_expired) continue;
+      if (dst != i) entries[dst] = entries[i];
+      ++dst;
+    }
+    count = dst;
   }
 
   void bind_shifted(
@@ -242,6 +300,7 @@ struct LocalStructBindings {
     if (!var || vlen == 0u || vlen >= HEX_USER_CTX_IDENT_CAP) return;
     if (!st || slen == 0u || slen >= HEX_USER_CTX_SYMBOL_CAP) return;
     if (bvlen >= HEX_USER_CTX_IDENT_CAP) return;
+    if (has_escaped(var, vlen) || (bvlen && has_escaped(base_v, bvlen))) return;
     for (uint32_t i = 0u; i < count; ++i) {
       if (entries[i].var_len == vlen) {
         bool eq = true;
@@ -256,6 +315,7 @@ struct LocalStructBindings {
           entries[i].base_var[bvlen] = '\0';
           entries[i].base_var_len = static_cast<uint16_t>(bvlen);
           entries[i].base_offset = base_off;
+          entries[i].scope = scope;
           return;
         }
       }
@@ -272,6 +332,7 @@ struct LocalStructBindings {
     dst.base_var[bvlen] = '\0';
     dst.base_var_len = static_cast<uint16_t>(bvlen);
     dst.base_offset = base_off;
+    dst.scope = scope;
   }
 
   void bind(const char* var, uint32_t vlen, const char* st, uint32_t slen) {
@@ -426,6 +487,27 @@ static inline bool looks_like_cast_token(const char* s, uint32_t len) {
   return str_eq(s + a, b - a, "uintptr_t") || str_eq(s + a, b - a, "intptr_t") ||
          str_eq(s + a, b - a, "uint64") || str_eq(s + a, b - a, "uint64_t") ||
          str_eq(s + a, b - a, "int64_t") || str_eq(s + a, b - a, "size_t");
+}
+
+// #10201 (test_bindings). Only escape tracking may treat an uncertain
+// type as a cast. Never use this weaker test to justify a field rewrite.
+static bool possible_address_cast(const char* text, uint32_t len) {
+  if (looks_like_cast_token(text, len)) return true;
+  char type[128];
+  uint32_t used = 0u;
+  for (uint32_t i = 0u; i < len; ++i) {
+    char c = text[i];
+    if (c == '/' && i + 1u < len && text[i + 1u] == '*') {
+      i += 2u;
+      while (i + 1u < len && !(text[i] == '*' && text[i + 1u] == '/')) ++i;
+      if (i + 1u >= len) return true;
+      ++i;
+      c = ' ';
+    }
+    if (used == sizeof(type)) return true;
+    type[used++] = c;
+  }
+  return looks_like_cast_token(type, used);
 }
 
 // True only when a cast preserves 1-byte stride for `+ offset` arithmetic:
@@ -1503,6 +1585,50 @@ static bool try_parse_const_or_scaled_sum(
   return true;
 }
 
+static uint32_t next_code_token(const char* line, uint32_t len, uint32_t pos) {
+  for (;;) {
+    while (pos < len && (is_space(line[pos]) || line[pos] == '\n')) ++pos;
+    if (starts_with(line + pos, len - pos, "//")) {
+      while (pos < len && line[pos] != '\n') ++pos;
+      continue;
+    }
+    if (!starts_with(line + pos, len - pos, "/*")) return pos;
+    pos += 2u;
+    while (pos < len && !starts_with(line + pos, len - pos, "*/")) ++pos;
+    if (pos == len) return len;
+    pos += 2u;
+  }
+}
+
+static bool has_postfix_operator(const char* tail, uint32_t n) {
+  return (n && (*tail == '(' || *tail == '[' || *tail == '.')) ||
+         starts_with(tail, n, "->") || starts_with(tail, n, "++") || starts_with(tail, n, "--");
+}
+
+// PR #10201 (test_bindings). A store RHS or another argument can run
+// before the load. Accept simple operands and operators, but never a call,
+// address escape, nested write or unrecognized suffix. Bound the lookahead.
+static bool simple_shifted_tail(const char* line, uint32_t len, uint32_t pos) {
+  if (len - pos > 512u) len = pos + 512u;
+  bool allow_store = true;
+  while (pos < len) {
+    const char c = line[pos];
+    if (c == ';') return true;
+    if (c != ')') {
+      if (is_ident_char(c)) {
+        while (pos + 1u < len && is_ident_char(line[pos + 1u])) ++pos;
+      } else if (c == '+' || c == '-') {
+        if (pos + 1u < len && line[pos + 1u] == c) return false;
+      } else if (c != ',' && !(allow_store && c == '=')) {
+        return false;
+      }
+      allow_store = false;
+    }
+    pos = next_code_token(line, len, pos + 1u);
+  }
+  return false;
+}
+
 // Try to parse a struct field dereference starting at `line[pos] == '*'`:
 //   *(type *)((uintptr_t)(var) + offset)
 //   *(const type *)((const uint8_t *)(var) + offset)
@@ -1516,6 +1642,7 @@ static uint32_t try_rewrite_struct_deref(
     const LocalArrayBindings* local_arrays,
     const char* line,
     uint32_t len,
+    uint32_t token_limit,
     uint32_t pos,
     bool cxx_rename_a1,
     bool cxx_rename_x0,
@@ -1554,27 +1681,11 @@ static uint32_t try_rewrite_struct_deref(
       if (is_alpha(line[q])) {
         uint32_t id_end = q;
         while (id_end < len && is_ident_char(line[id_end])) ++id_end;
-        uint32_t after = id_end;
-        while (after < len && is_space(line[after])) ++after;
-        bool bad_follow = false;
-        if (after < len) {
-          const char fc = line[after];
-          const char fc2 = (after + 1u < len) ? line[after + 1u] : '\0';
-          // Only reject postfix operators that bind tighter than unary `*` / cast in C.
-          if (fc == '(' || fc == '[' || fc == '.' ||
-              (fc == '-' && fc2 == '>') ||
-              (fc == '+' && fc2 == '+') ||
-              (fc == '-' && fc2 == '-')) {
-            bad_follow = true;
-          }
-        }
-        if (!bad_follow) {
-          bare_zero_ident = true;
-          bare_a = q;
-          bare_b = id_end;
-          q = id_end;
-          break;
-        }
+        bare_zero_ident = true;
+        bare_a = q;
+        bare_b = id_end;
+        q = id_end;
+        break;
       }
       return 0u;
     }
@@ -1596,6 +1707,12 @@ static uint32_t try_rewrite_struct_deref(
     }
     break;
   }
+
+  // PR #10201 (test_bindings). In *(T *)(v)++ the postfix operator
+  // binds to the address before the cast. Leave both v and (v) visible
+  // to the update scanner or v->field++ would modify the pointee.
+  const uint32_t after = next_code_token(line, token_limit, q);
+  if (has_postfix_operator(line + after, token_limit - after)) return 0u;
 
   uint32_t a = bare_zero_ident ? bare_a : (expr_open + 1u);
   uint32_t b = bare_zero_ident ? bare_b : expr_close;
@@ -1736,6 +1853,7 @@ static uint32_t try_rewrite_struct_deref(
     const LocalStructBinding* sh = local_structs->lookup_entry(line + va, vlen);
     if (!sh && renamed) sh = local_structs->lookup_entry(renamed, cstr_len(renamed));
     if (sh && sh->base_var_len > 0u) {
+      if (!simple_shifted_tail(line, token_limit, after)) return 0u;
       signed_offset += static_cast<int64_t>(sh->base_offset);
       st = sh->struct_name;
       slen = sh->struct_len;
@@ -1811,9 +1929,13 @@ static uint32_t try_rewrite_struct_deref(
   return q - pos;
 }
 
+static void try_propagate_assign_struct_binding(
+    const UserDecompileContext& ctx, LocalStructBindings* local_structs,
+    const char* line, uint32_t len, bool cxx_rename_a1, bool cxx_rename_x0);
+
 static void transform_code_line_depth(
     const UserDecompileContext& ctx,
-    const LocalStructBindings* local_structs,
+    LocalStructBindings* local_structs,
     const LocalArrayBindings* local_arrays,
     const char* line,
     uint32_t len,
@@ -1821,12 +1943,13 @@ static void transform_code_line_depth(
     bool cxx_rename_x0,
     bool* in_block_comment,
     uint32_t depth,
-    OutBuf& out);
+    OutBuf& out,
+    uint32_t continuation = 0u);
 
 // Recursively rewrite ObjC bracket sends `[recv sel:arg1 key:arg2]` -> `objc_msgSend(...)`.
 static uint32_t try_rewrite_objc_bracket(
     const UserDecompileContext& ctx,
-    const LocalStructBindings* local_structs,
+    LocalStructBindings* local_structs,
     const LocalArrayBindings* local_arrays,
     const char* line,
     uint32_t len,
@@ -2015,9 +2138,111 @@ static uint32_t try_rewrite_objc_bracket(
   return q - pos;
 }
 
+// PR #10201 r5063521971 (test_bindings). v += 8 and ++v destroy
+// the inferred base. *v += 8 and ++v->field only change the pointee.
+enum class LocalUpdate { None, IncDec, Assignment, Compound };
+
+static bool is_valid_local_decl_type_prefix(const char* s, uint32_t len);
+
+static bool is_compound_operator(char c) {
+  return c == '+' || c == '-' || c == '*' || c == '/' ||
+         c == '%' || c == '&' || c == '|' || c == '^';
+}
+
+// PR #10201 (test_bindings). A closing ')' alone does not establish a
+// pointee write. Only exempt an actual dereference cast such as *(T *)v.
+static bool follows_deref_cast(const char* line, uint32_t before) {
+  const uint32_t close = before - 1u;
+  uint32_t start = close;
+  while (start && line[start - 1u] != '(' && close - start < HEX_USER_CTX_TYPE_CAP) --start;
+  if (!start || line[start - 1u] != '(' ||
+      !looks_like_cast_token(line + start, close - start) ||
+      !type_has_pointer_star(line + start, close - start)) return false;
+  --start;
+  while (start && is_space(line[start - 1u])) --start;
+  return start && line[start - 1u] == '*';
+}
+
+static LocalUpdate local_update(const char* line, uint32_t len, uint32_t before, uint32_t end,
+                                uint32_t groups, bool prefix_update) {
+  end = next_code_token(line, len, end);
+  while (groups && end < len && line[end] == ')') {
+    --groups;
+    end = next_code_token(line, len, end + 1u);
+  }
+  // PR #10201 (test_bindings). In w * (v += 8) and (T)(v += 8) the
+  // write is inside the group. Tokens outside it cannot qualify its target.
+  if (groups) before = 0u;
+  const char* tail = line + end;
+  const uint32_t n = len - end;
+  const char prev = before ? line[before - 1u] : '\0';
+  // PR #10201 (test_bindings). Neither ::v += 8 nor Scope::v++
+  // writes the local v. Comments after :: do not change that.
+  if ((before >= 2u && prev == ':' && line[before - 2u] == ':') ||
+      starts_with(tail, n, "::")) return LocalUpdate::None;
+  if (prev == '.' || (before >= 2u && line[before - 2u] == '-' && prev == '>')) return LocalUpdate::None;
+  if (starts_with(tail, n, "++") || starts_with(tail, n, "--")) return LocalUpdate::IncDec;
+  if (prefix_update) {
+    return has_postfix_operator(tail, n) ? LocalUpdate::None : LocalUpdate::IncDec;
+  }
+  // PR #10201 (test_bindings). In *(uint8_t *)v += 1 the cast closes
+  // before v. The write targets memory, unlike *(uint8_t *)v++ above.
+  const bool plain = n && *tail == '=' && (n == 1u || tail[1] != '=');
+  const bool assignment = plain || starts_with(tail, n, "<<=") || starts_with(tail, n, ">>=") ||
+      (n >= 2u && tail[1] == '=' && is_compound_operator(*tail));
+  if (!assignment || prev == '*' || (prev == ')' && follows_deref_cast(line, before))) {
+    return LocalUpdate::None;
+  }
+  return plain ? LocalUpdate::Assignment : LocalUpdate::Compound;
+}
+
+// PR #10201 (test_bindings). A backedge after v += 8 makes it unsafe
+// to print shifted - 8 as v->foo even before the first visible write.
+// Retain unaffected facts for simple braced loops. If the body or a
+// target is unclear, forget the incoming facts rather than guessing.
+static void invalidate_loop_writes(const UserDecompileContext& ctx, LocalStructBindings& locals,
+                                   const char* line, uint32_t len, uint32_t pos,
+                                   bool cxx_rename_a1, bool cxx_rename_x0) {
+  if (!locals.count) return;
+  // Bound lookahead independently of nesting, keeping the scanner linear.
+  if (len - pos > 4096u) len = pos + 4096u;
+  uint32_t braces = 0u, parens = 0u;
+  for (uint32_t i = pos; i < len; ++i) {
+    const char c = line[i];
+    if (is_space(c) || c == '\n') continue;
+    if (!braces && !parens && c != '(' && c != '{') break;
+    if (c == '(') ++parens;
+    if (c == ')' && parens) --parens;
+    if (c == '{' && !parens) ++braces;
+    if (c == '}' && !parens && braces && --braces == 0u) {
+      locals.discard_expired();
+      return;
+    }
+    const char next = i + 1u < len ? line[i + 1u] : '\0';
+    if (c == '"' || c == '\'' || c == '\\' || (c == '/' && (next == '/' || next == '*')) ||
+        ((c == '+' || c == '-') && next == c)) break;
+    if (c == '?' || (c == '&' && next != '&' && next != '=' && line[i - 1u] != '&')) break;
+    if (c != '=' || next == '=') continue;
+    const char prev = line[i - 1u];  // pos follows the loop keyword.
+    if (prev == '=' || prev == '!') continue;
+    uint32_t end = i;
+    if (is_compound_operator(prev)) --end;
+    if (prev == '<' || prev == '>') {
+      if (i < 2u || line[i - 2u] != prev) continue;
+      end -= 2u;
+    }
+    while (end > pos && (is_space(line[end - 1u]) || line[end - 1u] == '\n')) --end;
+    uint32_t start = end;
+    while (start > pos && is_ident_char(line[start - 1u])) --start;
+    if (start == end || !is_alpha(line[start])) break;
+    locals.invalidate_write(ctx, line + start, end - start, true, cxx_rename_a1, cxx_rename_x0);
+  }
+  locals.count = 0u;
+}
+
 static void transform_code_line_depth(
     const UserDecompileContext& ctx,
-    const LocalStructBindings* local_structs,
+    LocalStructBindings* local_structs,
     const LocalArrayBindings* local_arrays,
     const char* line,
     uint32_t len,
@@ -2025,7 +2250,33 @@ static void transform_code_line_depth(
     bool cxx_rename_x0,
     bool* in_block_comment,
     uint32_t rec_depth,
-    OutBuf& out) {
+    OutBuf& out,
+    uint32_t continuation) {
+  // PR #10201 (test_bindings). In *(T *)(v) /* ...\n */++ the operator
+  // is on a later line. Only lookahead may cross the line being emitted.
+  const uint32_t token_limit = len + continuation;
+  // PR #10201 (test_bindings). [obj update:v++] writes v even when
+  // lowering the message. Its operands cannot establish statement scopes.
+  const bool track = local_structs && ctx.struct_field_count > 0u;
+  const bool statements = track && rec_depth == 0u;
+  uint32_t statement = 0u;
+  // PR #10201 (test_bindings). Physical line breaks inside an expression
+  // or header do not close it. Recursive message operands have their own groups.
+  LocalStructBindings::Grouping inner{};
+  auto& [parens, open_groups, label_colons, escape_depth, header, prefix_update, address_of, ambiguous_lvalue] =
+      statements ? local_structs->grouping : inner;
+  uint32_t previous_end = 0u;
+  uint32_t group_start = 0u, group_end = 0u;
+  bool nested_group = false;
+  uint32_t update_start = 0u, update_len = 0u;
+  auto finish_update = [&](bool infer_rhs = false) {
+    if (!update_len) return;
+    local_structs->invalidate_write(ctx, line + update_start, update_len, true, cxx_rename_a1, cxx_rename_x0);
+    // Keep the old type available until v = *(T **)(v) has been inferred.
+    if (!infer_rhs) local_structs->discard_expired();
+    update_len = 0u;
+  };
+  bool leading_comment = *in_block_comment;
   uint32_t i = 0u;
   bool in_str = false;
   bool in_chr = false;
@@ -2037,6 +2288,7 @@ static void transform_code_line_depth(
         out.put_ch('/');
         i += 2u;
         *in_block_comment = false;
+        if (leading_comment) statement = i;
         continue;
       }
       ++i;
@@ -2066,9 +2318,10 @@ static void transform_code_line_depth(
     }
     if (c == '/' && i + 1u < len && line[i + 1u] == '/') {
       out.put_bytes(line + i, len - i);
-      return;
+      break;
     }
     if (c == '/' && i + 1u < len && line[i + 1u] == '*') {
+      leading_comment = statement == i;
       out.put_bytes("/*", 2u);
       i += 2u;
       *in_block_comment = true;
@@ -2086,6 +2339,117 @@ static void transform_code_line_depth(
       ++i;
       continue;
     }
+    // C10-003. Use the code scanner so braces and semicolons inside
+    // comments or literals cannot affect flow. Update only after emitting
+    // the RHS, which still reads the previous value (test_part3_c10_native).
+    const uint32_t before = previous_end > statement ? previous_end : 0u;
+    const uint32_t groups = open_groups;
+    const bool prefix = prefix_update;
+    // #10201: &(cond ? v : w) can expose either lvalue beyond this
+    // statement. Keep the escape active through the outer group.
+    const bool escape = address_of || escape_depth != 0u;
+    if (track) {
+      // PR #10201 (test_bindings). Keep the operator itself, not a line
+      // offset, through comments, newlines and grouping in ++ /*...*/ (v).
+      if (!is_space(c) && c != '(') {
+        prefix_update = i && (c == '+' || c == '-') && line[i - 1u] == c;
+        address_of = c == '&' && (!i || line[i - 1u] != '&') &&
+            (i + 1u == len || (line[i + 1u] != '&' && line[i + 1u] != '='));
+        if (address_of && before) {
+          // #10201: (a | b) & (expr) is binary, but (void *)&v is a
+          // cast of an address. Reuse the printer's pointer cast grammar.
+          const char prev = line[before - 1u];
+          if (prev == ')') {
+            if (group_start && group_end == before) {
+              address_of = possible_address_cast(line + group_start, before - 1u - group_start);
+            } else if (nested_group && group_end == before) {
+              address_of = false;  // Nested expression, not a simple cast.
+            }
+          } else if (prev == ']' || is_ident_char(prev)) {
+            address_of = before >= 6u && (before == 6u || !is_ident_char(line[before - 7u])) &&
+                starts_with(line + before - 6u, 6u, "return");
+          }
+        }
+      }
+      // PR #10201 (test_bindings). A conditional or comma expression
+      // can itself be an lvalue. Forget possible targets in either arm.
+      if (!label_colons && (c == '?' || (parens && c == ','))) ambiguous_lvalue = true;
+      if (c == ';' || c == '{' || c == '}') {
+        ambiguous_lvalue = false;
+      }
+      if (statement == i && is_space(c)) ++statement;
+      // Use only delimiters observed outside comments and literals.
+      if (c == ')') {
+        // Without an opening delimiter on this line, a multiline cast
+        // is possible. Suppress escapes only for a known nested operand.
+        nested_group = group_start && group_end > group_start;
+        if (nested_group) group_start = 0u;
+        group_end = i + 1u;
+      }
+      if (c == '(') {
+        group_start = i + 1u;
+        // In ref(v)++ the call owns the outer pair. The inner pair
+        // in sink((v)++) still groups the updated variable.
+        if ((!parens && header) || (before && is_ident_char(line[before - 1u]))) {
+          previous_end = i + 1u;
+        } else {
+          ++open_groups;
+        }
+        ++parens;
+        if (address_of && !escape_depth) escape_depth = parens;
+      } else if (!is_space(c)) {
+        previous_end = i + 1u;
+        open_groups = 0u;
+      }
+      if (c == ')' && escape_depth == parens) escape_depth = 0u;
+      if (c == ')' && parens && --parens == 0u && header) {
+        statement = i + 1u;
+        header = false;
+      }
+      // PR #10201 r5063521969 (test_bindings). In case 0: v = a2;
+      // the assignment starts after the label, not inside its expression.
+      if (label_colons && !parens) {
+        if (c == '?') ++label_colons;
+        if (c == ':' && (!i || line[i - 1u] != ':') && (i + 1u == len || line[i + 1u] != ':') &&
+            --label_colons == 0u) statement = i + 1u;
+      }
+      if (!parens && (c == ',' || c == ';' || c == '{' || c == '}')) {
+        finish_update(statements && c == ';');
+      }
+      // PR #10201 (test_bindings). In if (check((int[]){0})) shifted = ...;
+      // the literal must not consume the conditional scope of the assignment.
+      if (statements && !parens && (c == '{' || c == '}')) {
+        if (c == '{') {
+          ++local_structs->scope;
+          // Beyond the bound, the enclosing switch invalidates a superset.
+          if (local_structs->pending_switch && local_structs->switch_count < LocalStructBindings::kMax) {
+            local_structs->switch_scopes[local_structs->switch_count++] = local_structs->scope;
+          }
+        } else if (local_structs->scope) {
+          if (local_structs->switch_count &&
+              local_structs->switch_scopes[local_structs->switch_count - 1u] == local_structs->scope) {
+            --local_structs->switch_count;
+          }
+          --local_structs->scope;
+          local_structs->discard_expired();
+        } else {
+          local_structs->count = 0u;
+        }
+        local_structs->pending_switch = false;
+        local_structs->conditional = false;
+        statement = i + 1u;
+      } else if (statements && c == ';' && !parens) {
+        local_structs->pending_switch = false;
+        // An unbraced arm has a scope of one statement.
+        if (local_structs->conditional) ++local_structs->scope;
+        try_propagate_assign_struct_binding(ctx, local_structs, line + statement,
+            i + 1u - statement, cxx_rename_a1, cxx_rename_x0);
+        if (local_structs->conditional) --local_structs->scope;
+        local_structs->conditional = false;
+        local_structs->discard_expired();
+        statement = i + 1u;
+      }
+    }
     if (is_digit(c)) {
       const uint32_t start = i++;
       while (i < len && (is_ident_char(line[i]) || line[i] == '.')) ++i;
@@ -2094,7 +2458,7 @@ static void transform_code_line_depth(
     }
     if (c == '*' && (ctx.struct_field_count > 0u || ctx.var_type_count > 0u || (local_arrays && local_arrays->count > 0u))) {
       const uint32_t consumed = try_rewrite_struct_deref(
-          ctx, local_structs, local_arrays, line, len, i, cxx_rename_a1, cxx_rename_x0, out);
+          ctx, local_structs, local_arrays, line, len, token_limit, i, cxx_rename_a1, cxx_rename_x0, out);
       if (consumed > 0u) {
         i += consumed;
         continue;
@@ -2116,7 +2480,64 @@ static void transform_code_line_depth(
       while (i < len && is_ident_char(line[i])) ++i;
       const uint32_t tok_len = i - start;
 
+      if (track) previous_end = str_eq(line + start, tok_len, "return") ? 0u : i;
       if (!after_member) {
+        if (statements && start == statement && !parens) {
+          const bool loop = str_eq(line + start, tok_len, "for") || str_eq(line + start, tok_len, "while");
+          const bool do_loop = str_eq(line + start, tok_len, "do");
+          const bool is_switch = str_eq(line + start, tok_len, "switch");
+          if (is_switch) local_structs->pending_switch = true;
+          header = str_eq(line + start, tok_len, "if") || loop || is_switch;
+          if (loop) {
+            invalidate_loop_writes(ctx, *local_structs, line, token_limit, i, cxx_rename_a1, cxx_rename_x0);
+          }
+          // PR #10201 (test_bindings). do case 1: can bypass an earlier
+          // assignment. The do-while condition also runs after the body.
+          if (do_loop) local_structs->count = 0u;
+          if (header || do_loop || str_eq(line + start, tok_len, "else")) {
+            local_structs->conditional = true;
+            statement = i;
+          } else if (str_eq(line + start, tok_len, "case") || str_eq(line + start, tok_len, "default")) {
+            // PR #10201 (test_bindings). In case 0: v = a1; if (c) { case 1:
+            // direct entry bypasses v = a1 even though it is one scope up.
+            // An immediate unbraced switch (m) case 1: cannot bypass
+            // anything before that switch, including an outer arm's facts.
+            if (!local_structs->pending_switch) {
+              local_structs->discard_expired(local_structs->switch_count
+                  ? local_structs->switch_scopes[local_structs->switch_count - 1u] : 0u);
+            }
+            local_structs->pending_switch = false;
+            label_colons = 1u;
+          } else {
+            const uint32_t colon = next_code_token(line, len, i);
+            if (colon < len && line[colon] == ':' && (colon + 1u == len || line[colon + 1u] != ':')) {
+              // A goto may bypass any preceding local assignment.
+              local_structs->count = 0u;
+              statement = colon + 1u;
+            }
+          }
+        }
+        if (track && (escape || ambiguous_lvalue)) {
+          local_structs->invalidate_write(ctx, line + start, tok_len, true, cxx_rename_a1, cxx_rename_x0, escape);
+          local_structs->discard_expired();
+        } else if (track && local_structs->count) {
+          // PR #10201 (test_bindings). Writes need no parentheses, as in
+          // result = v = a2 or table[v = a2, 0]. Only a statement's own
+          // assignment can wait for RHS inference. A declaration already
+          // has its type recorded by try_transform_local_decl_type.
+          const LocalUpdate update = local_update(line, token_limit, before, i, groups, prefix);
+          const bool plain = update == LocalUpdate::Assignment;
+          const bool declaration = plain && statements && !parens && statement < start &&
+              start - statement <= HEX_USER_CTX_TYPE_CAP &&
+              is_valid_local_decl_type_prefix(line + statement, start - statement);
+          if ((plain || update == LocalUpdate::Compound) && statements && !parens && start == statement) {
+            update_start = start;
+            update_len = tok_len;
+          } else if (update != LocalUpdate::None && !declaration) {
+            local_structs->invalidate_write(ctx, line + start, tok_len, true, cxx_rename_a1, cxx_rename_x0);
+            local_structs->discard_expired();
+          }
+        }
         if (ctx.name_count > 0u && tok_len > 4u && starts_with(line + start, tok_len, "sub_")) {
           uint64_t addr = 0ULL;
           if (parse_u64_hex(line + start + 4u, tok_len - 4u, &addr)) {
@@ -2140,6 +2561,7 @@ static void transform_code_line_depth(
     out.put_ch(c);
     ++i;
   }
+  finish_update();
 }
 
 static void record_local_array_binding(
@@ -2421,7 +2843,8 @@ static bool try_transform_local_decl_type(
     bool cxx_rename_a1,
     bool cxx_rename_x0,
     bool* in_block_comment,
-    OutBuf& out) {
+    OutBuf& out,
+    uint32_t continuation) {
   if (*in_block_comment) return false;
   if (ctx.var_type_count == 0u && ctx.struct_field_count == 0u) return false;
   uint32_t i = 0u;
@@ -2483,6 +2906,51 @@ static bool try_transform_local_decl_type(
   if (ty_end <= i) return false;
   if (!is_valid_local_decl_type_prefix(line + i, ty_end - i)) return false;
 
+  // B8-001 (test_user_context_native): FILE *a = (uint64_t)foo()
+  // requires the same explicit pointer conversion in "a = ..., b = 1"
+  // as in a standalone declaration. Keep each initializer with its name.
+  auto emit_override = [&](const char* type, const char* renamed, uint32_t ns,
+                           uint32_t ne, uint32_t eq, uint32_t end) {
+    out.put_cstr(type);
+    const uint32_t tl = cstr_len(type);
+    if (tl && type[tl - 1u] != '*') out.put_ch(' ');
+    if (renamed) out.put_cstr(renamed);
+    else out.put_bytes(line + ns, ne - ns);
+
+    uint32_t start = eq < end ? eq + 1u : end;
+    while (start < end && is_space(line[start])) ++start;
+    if (start < end && line[start] == '(' && type_has_pointer_star(type, tl)) {
+      uint32_t depth = 1u, close = start + 1u;
+      while (close < end && depth) {
+        if (line[close] == '(') ++depth;
+        else if (line[close] == ')') --depth;
+        ++close;
+      }
+      bool fp = false, ptr = false;
+      if (!depth && close < end &&
+          parse_scalar_type_width(line + start + 1u, close - start - 2u, &fp, &ptr) && !ptr) {
+        out.put_bytes(line + ne, eq + 1u - ne);
+        out.put_cstr(" (");
+        out.put_cstr(type);
+        out.put_cstr(")(");
+        transform_code_line_depth(ctx, local_structs, local_arrays, line + start, end - start,
+                                  cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
+        out.put_ch(')');
+        return;
+      }
+    }
+    transform_code_line_depth(ctx, local_structs, local_arrays, line + ne, end - ne,
+                              cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
+  };
+
+  // PR #10198 (test_local_decl_tail): renaming v in "uint64_t v = 0; return v;"
+  // must also rename the use. Scan the suffix once at top level so a trailing
+  // block comment carries its state into the next line.
+  auto emit_tail = [&]() {
+    transform_code_line_depth(ctx, local_structs, local_arrays, line + semi, len - semi,
+                              cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out, continuation);
+  };
+
   if (!has_top_comma) {
     // Single declaration: `<base_type> [*]<name>([arr])?(= <init>)?;`
     const char* vname = line + name_start;
@@ -2526,54 +2994,9 @@ static bool try_transform_local_decl_type(
     }
 
     if (!ty_ov) return false;
-    const uint32_t tl = cstr_len(ty_ov);
-    if (init_ptr && init_len > 0u && type_has_pointer_star(ty_ov, tl)) {
-      // Guard against GCC 14 -Wint-conversion when overriding `uint64 v = (uint64)...` to `FILE *` / `T *`.
-      uint32_t ia = 0u, ib = init_len;
-      while (ia < ib && is_space(init_ptr[ia])) ++ia;
-      while (ib > ia && is_space(init_ptr[ib - 1u])) --ib;
-      if (ia < ib && !str_eq(init_ptr + ia, ib - ia, "0") &&
-          !str_eq(init_ptr + ia, ib - ia, "0U") &&
-          !str_eq(init_ptr + ia, ib - ia, "0ULL") &&
-          !str_eq(init_ptr + ia, ib - ia, "NULL") &&
-          !str_eq(init_ptr + ia, ib - ia, "nullptr")) {
-        if (init_ptr[ia] == '(') {
-          uint32_t d = 1u, cl = ia + 1u;
-          while (cl < ib && d > 0u) {
-            if (init_ptr[cl] == '(') ++d;
-            else if (init_ptr[cl] == ')') --d;
-            ++cl;
-          }
-          if (d == 0u && cl < ib) {
-            bool c_fp = false, c_ptr = false;
-            const uint32_t cw = parse_scalar_type_width(init_ptr + ia + 1u, (cl - 1u) - (ia + 1u), &c_fp, &c_ptr);
-            if (cw > 0u && !c_ptr) {
-              out.put_bytes(line, i);
-              out.put_cstr(ty_ov);
-              if (tl > 0u && ty_ov[tl - 1u] != '*') out.put_ch(' ');
-              if (renamed) out.put_cstr(renamed);
-              else out.put_bytes(vname, vlen);
-              out.put_bytes(line + name_end, (eq_pos + 1u) - name_end);
-              out.put_bytes(" (", 2u);
-              out.put_cstr(ty_ov);
-              out.put_bytes(")(", 2u);
-              transform_code_line_depth(
-                  ctx, local_structs, local_arrays, init_ptr + ia, ib - ia, cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
-              out.put_ch(')');
-              out.put_bytes(line + semi, len - semi);
-              return true;
-            }
-          }
-        }
-      }
-    }
     out.put_bytes(line, i);
-    out.put_cstr(ty_ov);
-    if (tl > 0u && ty_ov[tl - 1u] != '*') out.put_ch(' ');
-    if (renamed) out.put_cstr(renamed);
-    else out.put_bytes(vname, vlen);
-    transform_code_line_depth(
-        ctx, local_structs, local_arrays, line + name_end, len - name_end, cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
+    emit_override(ty_ov, renamed, name_start, name_end, eq_pos, semi);
+    emit_tail();
     return true;
   }
 
@@ -2581,7 +3004,7 @@ static bool try_transform_local_decl_type(
   // Split top-level comma items starting after base type `ty_end`.
   struct DeclItem {
     uint32_t item_s, item_e;
-    uint32_t name_s, name_e;
+    uint32_t name_s, name_e, eq;
     const char* ty_ov;
     const char* renamed;
   };
@@ -2641,50 +3064,30 @@ static bool try_transform_local_decl_type(
     if (renamed) {
       record_local_struct_binding(ctx, local_structs, renamed, cstr_len(renamed), eff_ty, eff_ty_len, init_ptr, init_len);
     }
-    items[item_count++] = DeclItem{ia, ib, ns, ne, ty_ov, renamed};
+    items[item_count++] = DeclItem{ia, ib, ns, ne, eqp, ty_ov, renamed};
     cur = (seg_e < semi) ? (seg_e + 1u) : semi;
   }
   if (cur < semi || !any_override) return false;
 
-  // Emit overridden declarators as standalone statements, then remaining declarators under base type.
+  // Preserve source order: b may depend on a or call a second function.
   out.put_bytes(line, i);
-  bool emitted_any = false;
   for (uint32_t idx = 0u; idx < item_count; ++idx) {
-    if (!items[idx].ty_ov) continue;
-    if (emitted_any) out.put_ch(' ');
-    out.put_cstr(items[idx].ty_ov);
-    const uint32_t tl = cstr_len(items[idx].ty_ov);
-    if (tl > 0u && items[idx].ty_ov[tl - 1u] != '*') out.put_ch(' ');
-    if (items[idx].renamed) out.put_cstr(items[idx].renamed);
-    else out.put_bytes(line + items[idx].name_s, items[idx].name_e - items[idx].name_s);
-    transform_code_line_depth(
-        ctx, local_structs, local_arrays, line + items[idx].name_e, items[idx].item_e - items[idx].name_e,
-        cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
-    out.put_ch(';');
-    emitted_any = true;
-  }
-  bool has_remaining = false;
-  for (uint32_t idx = 0u; idx < item_count; ++idx) {
-    if (!items[idx].ty_ov) { has_remaining = true; break; }
-  }
-  if (has_remaining) {
-    if (emitted_any) out.put_ch(' ');
-    out.put_bytes(line + i, ty_end - i);
-    out.put_ch(' ');
-    bool first_rem = true;
-    for (uint32_t idx = 0u; idx < item_count; ++idx) {
-      if (items[idx].ty_ov) continue;
-      if (!first_rem) out.put_bytes(", ", 2u);
+    const auto& item = items[idx];
+    const bool same_base = idx && !item.ty_ov && !items[idx - 1u].ty_ov;
+    if (idx) out.put_cstr(same_base ? ", " : "; ");
+    if (item.ty_ov) {
+      emit_override(item.ty_ov, item.renamed, item.name_s, item.name_e, item.eq, item.item_e);
+    } else {
+      if (!same_base) {
+        out.put_bytes(line + i, ty_end - i);
+        out.put_ch(' ');
+      }
       transform_code_line_depth(
-          ctx, local_structs, local_arrays, line + items[idx].item_s, items[idx].item_e - items[idx].item_s,
+          ctx, local_structs, local_arrays, line + item.item_s, item.item_e - item.item_s,
           cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
-      first_rem = false;
     }
-    out.put_ch(';');
   }
-  if (semi + 1u < len) {
-    out.put_bytes(line + semi + 1u, len - (semi + 1u));
-  }
+  emit_tail();
   return true;
 }
 
@@ -2787,17 +3190,13 @@ static void try_propagate_assign_struct_binding(
     const char* line,
     uint32_t len,
     bool cxx_rename_a1,
-    bool cxx_rename_x0,
-    bool in_block_comment) {
-  if (in_block_comment || !local_structs || ctx.struct_field_count == 0u) return;
+    bool cxx_rename_x0) {
   uint32_t i = 0u;
   while (i < len && is_space(line[i])) ++i;
   if (i >= len || (!is_alpha(line[i]) && line[i] != '*')) return;
 
   // Locate first top-level `=` (not `==`, `!=`, `<=`, `>=`) before `;`.
-  uint32_t semi = i;
-  while (semi < len && line[semi] != ';') ++semi;
-  if (semi >= len) return;
+  const uint32_t semi = len - 1u;  // The scanner supplied the terminating semicolon.
   uint32_t eq = semi;
   {
     uint32_t d = 0u;
@@ -2899,6 +3298,10 @@ static void try_propagate_assign_struct_binding(
   if (lhs_start >= lhs_end || !is_alpha(line[lhs_start])) return;
   if (is_control_keyword(line + lhs_start, lhs_end - lhs_start)) return;
   if (lhs_start > i) {
+    // PR #10201 (test_bindings). Scope::v = a2 is not a declaration of v.
+    uint32_t prefix_end = lhs_start;
+    while (prefix_end > i && is_space(line[prefix_end - 1u])) --prefix_end;
+    if (prefix_end > i && line[prefix_end - 1u] == ':') return;
     // Prefix before `lhs_start` must be a clean C type declaration (no `->`, `.`, `[`, `(`).
     uint32_t first_end = i;
     while (first_end < lhs_start && is_ident_char(line[first_end])) ++first_end;
@@ -2911,8 +3314,9 @@ static void try_propagate_assign_struct_binding(
 
   const char* lhs_ptr = line + lhs_start;
   const uint32_t lhs_len = lhs_end - lhs_start;
-  // Invalidate any shifted-pointer binding whose base_var is being reassigned.
-  local_structs->invalidate_dependents(lhs_ptr, lhs_len);
+  // Declarations can already have a type recorded from the declarator.
+  const bool assignment = lhs_start == i;
+  local_structs->invalidate_write(ctx, lhs_ptr, lhs_len, assignment, cxx_rename_a1, cxx_rename_x0);
 
   uint32_t ra = eq + 1u, rb = semi;
   strip_outer_parens(line, &ra, &rb);
@@ -3091,6 +3495,12 @@ HexStatus apply_user_context_to_text(
   static LocalStructBindings local_structs;
   static LocalArrayBindings local_arrays;
   local_structs.count = 0u;
+  local_structs.grouping = {};
+  local_structs.escaped_count = 0u;
+  local_structs.scope = 0u;
+  local_structs.conditional = false;
+  local_structs.pending_switch = false;
+  local_structs.switch_count = 0u;
   local_arrays.count = 0u;
   bool cxx_rename_a1 = false;
   bool cxx_rename_x0 = false;
@@ -3134,12 +3544,13 @@ HexStatus apply_user_context_to_text(
       }
     }
     if (!is_sig_line) {
+      const uint32_t continuation = in_len - pos - llen;
       if (!try_transform_local_decl_type(
-              ctx, &local_structs, &local_arrays, line, llen, cxx_rename_a1, cxx_rename_x0, &in_block_comment, out)) {
-        try_propagate_assign_struct_binding(
-            ctx, &local_structs, line, llen, cxx_rename_a1, cxx_rename_x0, in_block_comment);
+              ctx, &local_structs, &local_arrays, line, llen, cxx_rename_a1, cxx_rename_x0,
+              &in_block_comment, out, continuation)) {
         transform_code_line_depth(
-            ctx, &local_structs, &local_arrays, line, llen, cxx_rename_a1, cxx_rename_x0, &in_block_comment, 0u, out);
+            ctx, &local_structs, &local_arrays, line, llen, cxx_rename_a1, cxx_rename_x0,
+            &in_block_comment, 0u, out, continuation);
       }
     }
 

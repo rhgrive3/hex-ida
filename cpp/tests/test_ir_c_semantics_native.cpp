@@ -1969,6 +1969,11 @@ int main(void) {
     static const uint32_t aud003_4s_words[]   = {0x4F3C0400u, 0x0E043C00u, 0xD65F03C0u};
     static const uint32_t aud006_tbx_words[]  = {0x0E021020u, 0x4E183C00u, 0xD65F03C0u};
     static const uint32_t aud007_fmax_words[] = {0x4E21F400u, 0x0E043C00u, 0xD65F03C0u};
+    // #10201 C10-004. FMAX/FMIN V0,V0,V1 then UMOV X0,V0.D[1] exposes the upper lanes.
+    static const uint32_t fmax_4s_hi[] = {0x4E21F400u, 0x4E183C00u, 0xD65F03C0u};
+    static const uint32_t fmin_4s_hi[] = {0x4EA1F400u, 0x4E183C00u, 0xD65F03C0u};
+    static const uint32_t fmax_2d_hi[] = {0x4E61F400u, 0x4E183C00u, 0xD65F03C0u};
+    static const uint32_t fmin_2d_hi[] = {0x4EE1F400u, 0x4E183C00u, 0xD65F03C0u};
 
     char b1dir[] = "./.hex-ir-aud-b1-XXXXXX";
     if (!mkdtemp(b1dir)) return 1;
@@ -1985,6 +1990,10 @@ int main(void) {
         << decompile(aud003_4s_words, "aud003_4s") << "\n"
         << decompile(aud006_tbx_words, "aud006_tbx") << "\n"
         << decompile(aud007_fmax_words, "aud007_fmax") << "\n"
+        << decompile(fmax_4s_hi, "fmax_4s_hi") << "\n"
+        << decompile(fmin_4s_hi, "fmin_4s_hi") << "\n"
+        << decompile(fmax_2d_hi, "fmax_2d_hi") << "\n"
+        << decompile(fmin_2d_hi, "fmin_2d_hi") << "\n"
         << "static hex_vec128_t mk_v128(uint64_t lo, uint64_t hi) {\n"
         << "  unsigned __int128 u = ((unsigned __int128)hi << 64) | lo;\n"
         << "  hex_vec128_t v; memcpy(&v, &u, 16); return v;\n"
@@ -2000,6 +2009,27 @@ int main(void) {
         << "  assert(aud003_4s(mk_v128(0x80000000ULL, 0ULL)) == 0xF8000000u);\n"
         << "  assert((uint64_t)aud006_tbx(mk_v128(0x1122334455667788ULL, 0xDEADBEEFCAFEBABEULL), mk_v128(0, 0), mk_v128(0xFFFFFFFFFFFFFFFFULL, 0)) == 0ULL);\n"
         << "  assert(aud007_fmax(mk_v128(0x7F800001ULL, 0ULL), mk_v128(0x3F800000ULL, 0ULL)) == 0x7FC00001u);\n"
+        // Ops 9/10 must quiet the sNaN in S[2] independently of the zero tie in S[3].
+        << "  hex_vec128_t sn_z = mk_v128(0, 0x80000000FF800011ULL), qn_z = mk_v128(0, 0x000000007FC00022ULL);\n"
+        << "  assert(fmax_4s_hi(sn_z, qn_z) == 0x00000000FFC00011ULL);\n"
+        << "  assert(fmax_4s_hi(qn_z, sn_z) == 0x00000000FFC00011ULL);\n"
+        << "  assert(fmin_4s_hi(sn_z, qn_z) == 0x80000000FFC00011ULL);\n"
+        << "  assert(fmin_4s_hi(qn_z, sn_z) == 0x80000000FFC00011ULL);\n"
+        << "  hex_vec128_t sn = mk_v128(0, 0xFFF0000000000011ULL), qn = mk_v128(0, 0x7FF8000000000022ULL);\n"
+        << "  assert(fmax_2d_hi(sn, qn) == 0xFFF8000000000011ULL);\n"
+        << "  assert(fmax_2d_hi(qn, sn) == 0xFFF8000000000011ULL);\n"
+        << "  assert(fmin_2d_hi(sn, qn) == 0xFFF8000000000011ULL);\n"
+        << "  assert(fmin_2d_hi(qn, sn) == 0xFFF8000000000011ULL);\n"
+        << "  hex_vec128_t nz = mk_v128(0, 0x8000000000000000ULL), pz = mk_v128(0, 0);\n"
+        << "  assert(fmax_2d_hi(nz, pz) == 0ULL);\n"
+        << "  assert(fmax_2d_hi(pz, nz) == 0ULL);\n"
+        << "  assert(fmin_2d_hi(nz, pz) == 0x8000000000000000ULL);\n"
+        << "  assert(fmin_2d_hi(pz, nz) == 0x8000000000000000ULL);\n"
+        // A lone qNaN distinguishes plain FMAX/FMIN from the numeric variants (11/12).
+        << "  assert(fmax_4s_hi(qn_z, pz) == 0x7FC00022ULL);\n"
+        << "  assert(fmin_4s_hi(pz, qn_z) == 0x7FC00022ULL);\n"
+        << "  assert(fmax_2d_hi(pz, qn) == 0x7FF8000000000022ULL);\n"
+        << "  assert(fmin_2d_hi(qn, pz) == 0x7FF8000000000022ULL);\n"
         << "  assert((uint32_t)__hex_neon_fp_binop(9u, 32u, 1u, 0x7FC00011u, 0xFFC00022u, 0) == 0x7FC00011u);\n"
         << "  assert((uint32_t)__hex_neon_fp_binop(9u, 32u, 1u, 0xFFC00022u, 0x7FC00011u, 0) == 0xFFC00022u);\n"
         << "  assert((uint32_t)__hex_neon_fp_binop(9u, 32u, 1u, 0x7FC00011u, 0xFF800022u, 0) == 0xFFC00022u);\n"
@@ -2040,6 +2070,21 @@ int main(void) {
         << "  assert((uint64_t)__hex_neon_fp_binop(10u, 64u, 1u, 0ULL, 0x8000000000000000ULL, 0) == 0x8000000000000000ULL);\n"
         << "  assert((uint64_t)__hex_neon_fp_binop(10u, 64u, 1u, 0x8000000000000000ULL, 0ULL, 0) == 0x8000000000000000ULL);\n"
         << "  assert((uint64_t)__hex_neon_fp_binop(10u, 64u, 1u, 0x3FF0000000000000ULL, 0x4000000000000000ULL, 0) == 0x3FF0000000000000ULL);\n"
+        // C10-004. A lone qNaN loses to a number. An sNaN wins even against a qNaN.
+        << "  for (unsigned op = 11; op <= 12; ++op) {\n"
+        << "    assert(__hex_neon_fp_binop(op, 32, 1, 0xFF800011u, 0x3F800000u, 0) == 0xFFC00011u);\n"
+        << "    assert(__hex_neon_fp_binop(op, 32, 1, 0x7FC00011u, 0x7F800022u, 0) == 0x7FC00022u);\n"
+        << "    assert(__hex_neon_fp_binop(op, 32, 1, 0x7F800011u, 0xFF800022u, 0) == 0x7FC00011u);\n"
+        << "    assert(__hex_neon_fp_binop(op, 32, 1, 0x7FC00011u, 0xFFC00022u, 0) == 0x7FC00011u);\n"
+        << "    assert(__hex_neon_fp_binop(op, 32, 2, 0x3F8000007FC00011ULL, 0xFFC0002240000000ULL, 0) == 0x3F80000040000000ULL);\n"
+        << "    assert(__hex_neon_fp_binop(op, 64, 1, 0x3FF0000000000000ULL, 0xFFF0000000000022ULL, 0) == 0xFFF8000000000022ULL);\n"
+        << "    assert(__hex_neon_fp_binop(op, 64, 1, 0x7FF0000000000011ULL, 0xFFF8000000000022ULL, 0) == 0x7FF8000000000011ULL);\n"
+        << "    assert(__hex_neon_fp_binop(op, 64, 1, 0x7FF8000000000011ULL, 0xFFF8000000000022ULL, 0) == 0x7FF8000000000011ULL);\n"
+        << "    assert(__hex_neon_fp_binop(op, 64, 1, 0x7FF8000000000011ULL, 0x4000000000000000ULL, 0) == 0x4000000000000000ULL);\n"
+        << "    assert(__hex_neon_fp_binop(op, 32, 1, 0x80000000u, 0, 0) == (op == 11 ? 0 : 0x80000000u));\n"
+        << "    assert(__hex_neon_fp_binop(op, 64, 1, 0, 0x8000000000000000ULL, 0) == (op == 11 ? 0 : 0x8000000000000000ULL));\n"
+        << "    assert(__hex_neon_fp_binop(op, 32, 1, 0x3F800000u, 0x40000000u, 0) == (op == 11 ? 0x40000000u : 0x3F800000u));\n"
+        << "  }\n"
         << "  return 0;\n"
         << "}\n";
     }

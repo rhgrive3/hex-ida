@@ -2,9 +2,7 @@ name: PR fast gate
 
 on:
   pull_request:
-    # labeled/unlabeled/edited re-evaluate only the `fast` job (fix-main label
-    # for G-RED-FREEZE, PR body Phase declarations for G-ORDER); the registry
-    # shards skip those events (see `if:` below).
+    # Re-evaluate G-ORDER on label and body changes without rebuilding registry shards.
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, edited]
   workflow_dispatch:
     inputs:
@@ -70,7 +68,6 @@ jobs:
           node tests/ci/final-head-admission-auto-reviewer-identity-6570.test.mjs
           node tests/ci/final-head-admission-default-base-selection.test.mjs
           node --test tests/ci/final-head-admission-controller.test.mjs
-          node --test tests/validation/red-main-freeze-release.test.mjs
 
       - name: WO-2 quality gates (G-REGISTERED, G-STRENGTH, G-ORDER, G-EVIDENCE, G-SILENT)
         env:
@@ -79,7 +76,6 @@ jobs:
           PR_TITLE: ${{ github.event.pull_request.title || '' }}
           PR_BODY: ${{ github.event.pull_request.body || '' }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
-          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name || fromJSON('[]')) }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           node tools/validation/test-registry-check.mjs
@@ -103,17 +99,6 @@ jobs:
           node tools/validation/golden-rebaseline-gate.mjs --base "$PR_BASE_SHA"
           if [ -f docs/generated/facts.json ] && { [ "$EVENT_NAME" != "pull_request" ] || echo ",$PR_LABELS," | grep -q ",generated-train,"; }; then node tools/docs/gen-facts.mjs --check; fi
           node --test tests/validation/wo2-gates.test.mjs tests/validation/gen-facts.test.mjs tests/validation/wo1-quality-gates.test.mjs tests/validation/wo1-q-corpus-and-measure.test.mjs
-
-      # Kept as the last step of the ruleset-required `fast` job so a red main
-      # still blocks merges, but isolated so (a) it reports even when an
-      # earlier gate failed and (b) red-main-freeze-release.yml can re-run a
-      # `fast` job whose ONLY failure was this step once main is green again.
-      - name: G-RED-FREEZE main health
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-        env:
-          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name || fromJSON('[]')) }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node tools/validation/red-main-freeze.mjs --mode history
 
   # Source PRs may not commit generated outputs. Build once at the exact head
   # and share the ephemeral projection across registry shards; generated-only
@@ -190,7 +175,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/hex-toolchain-work/wasm-ccache
-          key: hex-ccache-wasm-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'wasm/**/*.c', 'wasm/**/*.h', 'scripts/build-wasm.mjs') }}
+          key: hex-ccache-wasm-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'wasm/**/*.c', 'wasm/**/*.h', 'scripts/build-wasm.mjs', 'tools/ci/compiler-cache.mjs', 'tools/ci/wasm-inventory.mjs') }}
           restore-keys: |
             hex-ccache-wasm-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-
       - name: Rebuild exact-head generated projection (ephemeral)

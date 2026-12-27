@@ -612,6 +612,11 @@ void Demangler::demangleType() {
     break;
   default:
     Position = Start;
+#ifdef HEX_RUST_COUNT_PATH_ONCE
+    // hex-ida #10201: forwarding the same token is not a nested type.
+    // SaveRecursionLevel restores the original value on return.
+    --RecursionLevel;
+#endif
     demanglePath(IsInType::Yes);
     break;
   }

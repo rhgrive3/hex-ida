@@ -8,6 +8,7 @@ import { EMPTY_NOTES, NoteStore } from '../../js/names.js';
 import {
   DARWIN_ARM64_ABI,
   DARWIN_SWIFT_ARM64_ABI,
+  semanticAbiAdapter,
 } from '../../js/targets/abi/index.js';
 import {
   getFallbackCounts,
@@ -376,6 +377,39 @@ test('abiAdapter (DARWIN_ARM64_ABI & DARWIN_SWIFT_ARM64_ABI without opts.ir) sta
   resetAllTelemetry();
   const darwinRes = decompile(darwinModel, { ...darwinOpts, abiAdapter: DARWIN_ARM64_ABI });
   assertWasmAttributed(darwinRes, 'ARM64 DARWIN_ARM64_ABI');
+});
+
+test('REG-SWIFT-MODEL-ABI: automatic X20 and X22 inputs require Swift evidence', () => {
+  const { model, opts } = makeArm64Fixture([
+    { mn: 'add', ops: 'x0, x0, x20', word: 0x8b140000 },
+    { mn: 'add', ops: 'x0, x0, x22', word: 0x8b160000 },
+    { mn: 'ret', ops: '', word: 0xd65f03c0 },
+  ], { name: 'swift_task' });
+  const run = (abiAdapter, overrides = {}) =>
+    decompile({ ...model, abiAdapter }, { ...opts, autoWasm: true, ...overrides });
+  const swift = DARWIN_SWIFT_ARM64_ABI;
+  const adapter = semanticAbiAdapter(swift, { architecture: 'arm64', platform: 'ios' });
+  for (const evidence of [swift, adapter]) {
+    resetAllTelemetry();
+    const result = run(evidence);
+    assertWasmAttributed(result, 'Swift model ABI');
+    assert.match(result.pseudocode, /swift_task\(uint64_t a1, uint64_t swift_self, uint64_t swift_async\)/);
+    assert.match(result.pseudocode, /return a1 \+ swift_self \+ swift_async;/);
+  }
+  for (const [evidence, overrides] of [
+    [undefined], [DARWIN_ARM64_ABI], [{ id: swift.id }],
+    [semanticAbiAdapter(swift, { architecture: 'arm64', platform: 'linux' })],
+    [swift, { arch: 'arm64_32' }],
+    [swift, { abiAdapter: DARWIN_ARM64_ABI }],
+    [swift, { functionPrototype: { callingConvention: 'cdecl' } }],
+  ]) {
+    resetAllTelemetry();
+    assert.throws(() => run(evidence, overrides), { code: 'AUTO_WASM_REQUIRED', domain: 'decompile' });
+    assert.equal(getFallbackCounts()['decompile:ir_v2_callee_saved_input'], 1);
+    assert.equal(getFallbackCounts()['decompile_result:js'] ?? 0, 0);
+  }
+  resetAllTelemetry();
+  assertJsAttributed(run(swift, { autoWasm: false, _engine: 'js' }), 'explicit manual JS');
 });
 
 // ============================================================================
@@ -897,4 +931,274 @@ test('#10186 manual ARM64 C++ overlays preserve the stride of native word access
       assert.doesNotMatch(result.pseudocode, /->hp/);
     }
   }
+});
+
+test('REG-AUTO-TYPE-BIND: qualified NoteStore declarations use one native batch per function', () => {
+  const arm = makeArm64Fixture([
+    { mn: 'ldr', ops: 'w0, [x0, #16]', word: 0xb9401000 },
+    { mn: 'ret', word: 0xd65f03c0 },
+  ]);
+  const x86 = makeX86_64Fixture([
+    { mn: 'mov', ops: 'rax, [rdi + 0x10]', rawBytes: [0x48, 0x8b, 0x47, 0x10] },
+    { mn: 'ret', rawBytes: [0xc3] },
+  ]);
+  for (const { model, opts } of [arm, x86]) {
+    const notes = {
+      types: new Map([[`${opts.addr}:a1`, 'const volatile struct Player *']]),
+      structs: [{ name: 'class Player **', fields: [{ name: 'health', offset: 16, type: opts.arch === 'arm64' ? 'int32_t' : 'int64_t' }] }],
+    };
+    const manual = decompile(model, { ...opts, preserveRegisterLevel: true, notes });
+    assert.match(manual.pseudocode, /->health/);
+    resetAllTelemetry();
+    const automatic = decompile(model, { ...opts, preserveRegisterLevel: true, notes, autoWasm: true });
+    assert.equal(automatic.nativeWasmUserContext, true);
+    assert.equal(automatic.pseudocode, manual.pseudocode);
+    assert.deepEqual(automatic.sourceMap, manual.sourceMap);
+    assert.equal(getWasmCallCounts().user_context_types, 1);
+  }
+  const types = Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`v${i}`, 'int']));
+  const opts = { ...arm.opts, preserveRegisterLevel: true, autoWasm: true };
+  assert.throws(() => decompile(arm.model, { ...opts, notes: { types } }), { code: 'AUTO_WASM_REQUIRED' });
+  assert.doesNotMatch(decompile(arm.model, opts).pseudocode, /health|Player/);
+});
+
+function witnessedReturnFixture() {
+  const { model, opts } = makeArm64Fixture([{ mn: 'ret', word: 0xd65f03c0 }]);
+  const type = 'int32_t', paramName = 'quantity';
+  const functionPrototype = { returnType: type, params: [{ name: paramName, type }],
+    dwarfRetX0: { address: String(opts.addr), paramName, type } };
+  return { model, opts, functionPrototype };
+}
+
+async function wrapNativeEngine(t, overrides) {
+  const { getHexEngineExports, resetHexEngineForTest } = await import('../../js/core/hex-engine-wasm.js');
+  resetHexEngineForTest();
+  t.after(resetHexEngineForTest);
+  const Native = WebAssembly.Instance;
+  try {
+    WebAssembly.Instance = function(module, imports) {
+      const ex = new Native(module, imports).exports;
+      return { exports: { ...ex, ...overrides(ex) } };
+    };
+    assert.ok(getHexEngineExports());
+  } finally { WebAssembly.Instance = Native; }
+}
+
+const loadArray = { words: [0x12000c08, 0xd503201f, 0x10080e29, 0xb8685928, 0x0b080500, 0xd65f03c0],
+  baseAddr: 0x21019cn, funcName: 'get_arr', globalDataDisplay: true };
+
+test('#10195 native type binding follows the request even for a synthesized overlay', () => {
+  const { model, opts, functionPrototype } = witnessedReturnFixture();
+  resetAllTelemetry();
+  const identity = decompile(model, { ...opts, autoWasm: true, functionPrototype, preserveRegisterLevel: true });
+  assert.match(identity.pseudocode, /return quantity;/);
+  assert.equal(getWasmCallCounts().user_context_types, 1);
+  for (const autoWasm of [true, false]) {
+    resetAllTelemetry();
+    const result = wasmDecompileArm64Function({ autoWasm, words: [0xb9401000, 0xd65f03c0],
+      baseAddr: opts.addr, funcName: 'health', userOverlayOpts: { notes: {
+        types: new Map([[`${opts.addr}:a1`, 'Player *']]),
+        structs: [{ name: 'Player', fields: [{ name: 'hp', offset: 16, type: 'int32_t' }] }],
+      } } });
+    assert.match(result.pseudocode, /a1->hp/);
+    assert.equal(getWasmCallCounts().user_context_types, 1);
+  }
+});
+
+test('#10195 a current ARM64 emitter cannot silently switch global analysis to JS', async t => {
+  let reject = 0;
+  await wrapNativeEngine(t, ex => ({
+    hex_engine_decompile_get_emitter_id() {
+      return reject === 'emitter' ? -1 : reject === 'legacy' ? 0 : ex.hex_engine_decompile_get_emitter_id();
+    },
+    hex_ida_cleanup(...args) {
+      if (args[4] === reject && reject !== 24) return -1;
+      if (reject === 'edited' && args[4] === 24 && args[3] !== 0xffffffff) return -1;
+      const count = ex.hex_ida_cleanup(...args);
+      if (args[4] === 24 && reject === 24) new Uint32Array(ex.memory.buffer, args[0], 3)[2] &= ~4;
+      return count;
+    },
+  }));
+  const args = loadArray;
+  let callbacks = 0;
+  const symbolFor = addr => { if (addr === 0x220368n) ++callbacks; return 'items'; };
+  assert.match(wasmDecompileArm64Function({ ...args, symbolFor }).pseudocode, /\bitems\b/);
+  reject = 'edited';
+  assert.equal(wasmDecompileArm64Function({ ...args, symbolFor }), null);
+  callbacks = 0;
+  reject = 'legacy';
+  assert.equal(wasmDecompileArm64Function({ ...args, autoWasm: true, symbolFor }), null);
+  reject = 'emitter';
+  assert.equal(wasmDecompileArm64Function({ ...args, autoWasm: true, symbolFor }), null);
+  reject = 24;
+  assert.equal(wasmDecompileArm64Function({ ...args, autoWasm: true, symbolFor }), null);
+  reject = 25;
+  assert.throws(() => wasmDecompileArm64Function({ ...args, symbolFor }),
+    { code: 'AUTO_WASM_REQUIRED', domain: 'ida_unk_globals' });
+  reject = 26;
+  assert.throws(() => wasmDecompileArm64Function({ ...args, globalDataDisplay: false,
+    sections: [{ name: '.data', address: 0x220368n, size: 64 }],
+    readBytes(_, n) { ++callbacks; return new Uint8Array(n); },
+  }), { code: 'AUTO_WASM_REQUIRED', domain: 'ida_unk_extents' });
+  assert.equal(callbacks, 0);
+});
+
+test('#10195 reuse resident global text before an ARM64 symbol resolver reenters', t => {
+  const args = { ...loadArray, autoWasm: true };
+  const plain = wasmDecompileArm64Function(args);
+  const encode = TextEncoder.prototype.encodeInto;
+  let uploads = 0;
+  t.mock.method(TextEncoder.prototype, 'encodeInto', function(source, out) {
+    if (source === plain.pseudocode) ++uploads;
+    return encode.call(this, source, out);
+  });
+  const renamed = wasmDecompileArm64Function({ ...args, symbolFor(addr) {
+    if (addr !== 0x220368n) return null;
+    wasmDecompileArm64Function({ ...args, words: [0x11000400, 0xd65f03c0] });
+    return 'items';
+  } });
+  assert.equal(renamed.pseudocode, plain.pseudocode.replace(/\bunk_220368\b/g, 'items'));
+  assert.deepEqual(renamed.sourceMap, plain.sourceMap);
+  assert.equal(uploads, 1);
+  const cancelled = new DOMException('cancel lookup', 'AbortError');
+  assert.throws(() => wasmDecompileArm64Function({ ...args, symbolFor() { throw cancelled; } }), cancelled);
+  const required = Object.assign(new Error('nested lookup failed'), { code: 'AUTO_WASM_REQUIRED' });
+  assert.throws(() => wasmDecompileArm64Function({ ...args, symbolFor() { throw required; } }), required);
+  assert.equal(uploads, 1);
+});
+
+test('#10195 rejected DWARF parameter bindings cannot become an untyped RET X0', async t => {
+  const { model, opts, functionPrototype } = witnessedReturnFixture();
+  let scalar = 0, batches = 0, emitted = 0;
+  await wrapNativeEngine(t, ex => ({
+    hex_engine_user_ctx_add_var_type(...args) { ++scalar; return ex.hex_engine_user_ctx_add_var_type(...args); },
+    hex_engine_user_ctx_bind_var_struct() { ++batches; return 1; },
+    hex_engine_decompile_arm64(...args) { ++emitted; return ex.hex_engine_decompile_arm64(...args); },
+  }));
+  assert.throws(() => decompile(model, { ...opts, functionPrototype, autoWasm: true }),
+    { code: 'AUTO_WASM_REQUIRED', domain: 'user_context' });
+  assert.deepEqual([scalar, batches, emitted], [0, 1, 0]);
+  assert.match(decompile(model, { ...opts, functionPrototype }).pseudocode, /return quantity;/);
+  assert.deepEqual([scalar, batches, emitted], [1, 2, 1]);
+});
+
+test('#10195 automatic code breaks borrow extracted words and preserve explicit scratch inputs', async t => {
+  const { arm64CodeBreaks } = await import('../../js/decompile.js');
+  const { getHexEngineExports } = await import('../../js/core/hex-engine-wasm.js');
+  const ex = getHexEngineExports();
+  const words = Uint32Array.of(0x11000400, 0xd65f03c0);
+  const from = Uint32Array.from;
+  let copies = 0;
+  t.mock.method(Uint32Array, 'from', function(input, ...args) {
+    if (input === words) ++copies;
+    return from.call(this, input, ...args);
+  });
+  assert.deepEqual(arm64CodeBreaks(words, 0x1000n, { autoWasm: true }), [0x1004n]);
+  assert.equal(copies, 0);
+  const ptr = ex.hex_engine_scratch_alloc(words.byteLength);
+  assert.ok(ptr);
+  const scratchWords = new Uint32Array(ex.memory.buffer, ptr, words.length);
+  scratchWords.set(words);
+  assert.deepEqual(arm64CodeBreaks(scratchWords, 0x1000n, { autoWasm: true }), [0x1004n]);
+});
+
+test('#10195 direct-call resolution may reenter before the caller takes scratch and installs names', () => {
+  const args = { autoWasm: true, words: [0x11000400, 0x94000003, 0xd65f03c0],
+    baseAddr: 0x1000n, funcName: 'outer',
+    userOverlayOpts: { notes: { vars: new Map([['4096:a1', 'value']]) } } };
+  const plain = wasmDecompileArm64Function({ ...args, symbolFor: () => 'callee' });
+  assert.match(plain.pseudocode, /return callee\(\(uint32_t\)value \+ 1\);/);
+  const targets = [];
+  let nested;
+  const result = wasmDecompileArm64Function({ ...args, symbolFor(addr) {
+    targets.push(addr);
+    nested = wasmDecompileArm64Function({ autoWasm: true, words: [0x11000400, 0xd65f03c0],
+      baseAddr: 0x4000n, funcName: 'nested', userOverlayOpts: { notes: { vars: new Map([['16384:a1', 'other']]) } } });
+    return 'callee';
+  } });
+  assert.match(nested.pseudocode, /return \(uint32_t\)other \+ 1;/);
+  assert.deepEqual(targets, [0x1010n]);
+  assert.deepEqual(result, plain);
+
+  const renamed = wasmDecompileArm64Function({ ...args, symbolFor(addr) { targets.push(addr); },
+    userOverlayOpts: { notes: { names: new Map([['0x1010', 'overridden']]) } } });
+  assert.match(renamed.pseudocode, /return overridden\(/);
+  assert.deepEqual(targets, [0x1010n]);
+});
+
+test('#10195 direct-call resolution propagates cancellation and unavailable-engine failures', () => {
+  const args = { autoWasm: true, words: [0x11000400, 0x94000003, 0xd65f03c0],
+    baseAddr: 0x1000n, funcName: 'outer' };
+  const cancelled = new DOMException('cancel direct lookup', 'AbortError');
+  const required = Object.assign(new Error('nested resolution failed'), { code: 'AUTO_WASM_REQUIRED' });
+  for (const error of [cancelled, required]) {
+    assert.throws(() => wasmDecompileArm64Function({ ...args, symbolFor() { throw error; } }), e => e === error);
+  }
+  const unresolved = wasmDecompileArm64Function(args);
+  assert.deepEqual(wasmDecompileArm64Function({ ...args, symbolFor() { throw new Error('no symbol'); } }), unresolved);
+});
+
+test('#10195 automatic failures distinguish rejected user context from rejected output', async t => {
+  let rejectContext = true;
+  await wrapNativeEngine(t, ex => ({
+    hex_engine_user_ctx_bind_var_struct(...args) {
+      return rejectContext ? 1 : ex.hex_engine_user_ctx_bind_var_struct(...args);
+    },
+    hex_ida_cleanup(...args) {
+      return !rejectContext && args[4] === 24 ? -1 : ex.hex_ida_cleanup(...args);
+    },
+  }));
+  const arm = witnessedReturnFixture();
+  const x86 = makeX86_64Fixture([{ mn: 'ret', ops: '', rawBytes: [0xc3] }],
+    { baseAddr: 0x401000n, name: 'sub_401000' });
+  for (const { model, opts } of [arm, x86]) {
+    const notes = { types: new Map([[`${opts.addr}:a1`, 'int32_t']]) };
+    assert.throws(() => decompile(model, { ...opts, notes, autoWasm: true }),
+      { code: 'AUTO_WASM_REQUIRED', domain: 'user_context' });
+  }
+  rejectContext = false;
+  assert.throws(() => decompile(arm.model, { ...arm.opts, functionPrototype: arm.functionPrototype, autoWasm: true }),
+    { code: 'AUTO_WASM_REQUIRED', domain: 'decompile' });
+});
+
+test('#10195 automatic code breaks reject an unwritten native mask', async t => {
+  const { arm64CodeBreaks } = await import('../../js/decompile.js');
+  await wrapNativeEngine(t, ex => ({
+    hex_auto_structure(...args) { return args[2] === 19 ? 0 : ex.hex_auto_structure(...args); },
+  }));
+  for (const words of [Uint32Array.of(0x11000400, 0xd65f03c0), Uint32Array.of(0)]) {
+    assert.throws(() => arm64CodeBreaks(words, 0x1000n, { autoWasm: true }),
+      { code: 'AUTO_WASM_REQUIRED', domain: 'code_breaks' });
+  }
+});
+
+test('#10195 rejected manual overlays leave direct calls available to a nested resolver', () => {
+  const targets = [];
+  const result = wasmDecompileArm64Function({
+    words: [0x11000400, 0x94000003, 0xd65f03c0], baseAddr: 0x1000n, funcName: 'outer',
+    userOverlayOpts: { notes: { names: new Map([['0x1010', 'overridden']]), vars: { a1: 'val' } } },
+    symbolFor(addr) {
+      targets.push(addr);
+      wasmDecompileArm64Function({ words: [0x11000400, 0xd65f03c0], baseAddr: 0x4000n, funcName: 'nested' });
+      return 'callee';
+    },
+  });
+  assert.equal(result.userContextApplied, false);
+  assert.deepEqual(targets, [0x1010n]);
+  assert.match(result.pseudocode, /return callee\(\(uint32_t\)a1 \+ 1\);/);
+});
+
+test('#10195 a deferred manual name uses the first eligible call to the same target', () => {
+  let calls = 0;
+  const args = {
+    words: [0x11000400, 0x94000007, 0x11000400, 0x94000005, 0xd65f03c0],
+    baseAddr: 0x1000n, funcName: 'outer',
+    userOverlayOpts: { notes: { names: new Map([['0x1020', 'overridden']]), vars: { a1: 'val' } } },
+  };
+  const result = wasmDecompileArm64Function({ ...args, symbolFor() { return ++calls === 1 ? null : 'callee'; } });
+  assert.equal(calls, 2);
+  assert.match(result.pseudocode, /\bcallee\(/);
+  assert.doesNotMatch(result.pseudocode, /\ba[23]\b/);
+  const cancelled = new DOMException('cancel', 'AbortError');
+  assert.throws(() => wasmDecompileArm64Function({ ...args, symbolFor() { throw cancelled; } }), e => e === cancelled);
 });

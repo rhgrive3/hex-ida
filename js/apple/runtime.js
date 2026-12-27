@@ -1,5 +1,5 @@
 import { buildObjcRuntimeIndex, cleanClassName, classifyObjcRuntimeCall, isObjcMsgSendSymbol, objcMessage } from './objc-runtime.js';
-import { buildSelectorIndex, resolveSelectorStub } from './selector-stubs.js';
+import { buildSelectorIndex, objcMessageCallee, resolveSelectorStub } from './selector-stubs.js';
 import { buildSwiftRuntimeIndex, classifySwiftRuntimeCall, resolveSwiftDispatch, swiftCallingConvention, formatSwiftCall } from '../swift.js';
 import { classifyLanguageRuntimeCall } from '../metadata/index.js';
 import { canonicalAddress } from '../core/identity/index.js';
@@ -173,13 +173,12 @@ export function resolveAppleCall(index, call = {}) {
         text,
       };
     }
-    const defaultCallee = /objc_msgSendSuper2/.test(name) ? 'objc_msgSendSuper2' : 'objc_msgSend';
     const message = selector ? objcMessage(index?.objc, {
       receiver: call.receiver || 'receiver', receiverType: call.receiverType || null,
       selector, args: call.args || [], classMethod: !!call.classMethod,
       protocols: call.protocols || null,
       style: call.style || 'objc',
-      callee: call.callee || defaultCallee,
+      callee: call.callee || objcMessageCallee(name),
     }) : null;
     return { runtime: 'objc', kind: 'message', message, selectorResolution, resolved: message?.dispatch?.resolved || null, candidates: message?.dispatch?.candidates || selectorResolution?.candidates || [] };
   }

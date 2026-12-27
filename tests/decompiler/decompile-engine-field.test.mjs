@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 
 import { buildSemanticModel, makeInstruction } from '../../js/blocks.js';
 import { decompile } from '../../js/decompile.js';
+import { decompileSemantic } from '../../js/decompiler/semantic-core.js';
 import { analyzeSemanticFunction } from '../../js/analysis/semantic-function.js';
 import { createAppAnalysisQueryAdapter } from '../../js/analysis/query/app-adapter.js';
 import { buildCTranslationUnit } from '../../js/analysis/query/translation-unit.js';
-import { resetHexEngineForTest } from '../../js/core/hex-engine-bridge.js';
+import { resetHexEngineForTest, wasmDecompileArm64Function } from '../../js/core/hex-engine-bridge.js';
 
 function makeArm64Fixture(entries, extra = {}) {
   const base = extra.baseAddr ?? 0x10000n;
@@ -192,6 +193,103 @@ test('decompile() sets engine="js" with exact fallbackReason for wasm_disabled, 
   const unsupportedArchRes = decompile(riscvModel, riscvOpts);
   assert.equal(unsupportedArchRes.engine, 'js');
   assert.equal(unsupportedArchRes.fallbackReason, 'non_arm64_arch:riscv64');
+});
+
+test('#10201 ARM64 IR v2 recognizes imported selector stubs before sanitizing call names', () => {
+  // mov x0, #1; mov x1, #2; mov x2, #3; bl 0x10100; ret
+  const words = Uint32Array.of(0xd2800020, 0xd2800041, 0xd2800062, 0x9400003d, 0xd65f03c0);
+  const emit = (symbol) => {
+    const result = wasmDecompileArm64Function({
+      words, baseAddr: 0x10000n, funcName: 'caller',
+      symbolFor: (address) => address === 0x10100n ? symbol : null,
+    });
+    assert.equal(result?.emitterId, 1, symbol);
+    return result.pseudocode;
+  };
+
+  assert.match(emit('imp___stubs___objc_msgSend$foo@GLIBC_2.17'), /imp___stubs___objc_msgSend_foo\(1, 2, 3\);/);
+  const direct = emit('_objc_msgSend$foo:');
+  assert.match(direct, /\[1 foo:3\]/);
+  for (const symbol of ['imp___stubs___objc_msgSend$foo:', 'imp___stubs__objc_msgSend$foo:']) {
+    assert.equal(emit(symbol), direct, symbol);
+  }
+  for (const symbol of [
+    'imp___stubs___objc_msgSend$', 'imp___stubs___objc_msgSend$foo@GLIBC_2.17',
+    'imp___stubs___objc_msgSend$fo o:', 'imp___stubs___objc_msgSend_wrapper$foo:',
+    'imp___stubs___objc_msgSend', 'imp___stubs___ordinary',
+  ]) {
+    const text = emit(symbol);
+    assert.doesNotMatch(text, /\[1 /, symbol);
+    assert.match(text, /\(1, 2, 3\);/, symbol);
+  }
+});
+
+test('#10201 ARM64 selector stub supplies x1 when only x0 and x2 are prepared', () => {
+  // mov x0, #1; mov x2, #3; bl 0x10100; ret
+  const words = Uint32Array.of(0xd2800020, 0xd2800062, 0x9400003e, 0xd65f03c0);
+  for (const symbol of ['imp___stubs___objc_msgSend$foo:', '_objc_msgSend$foo:']) {
+    const result = wasmDecompileArm64Function({
+      words, baseAddr: 0x10000n, funcName: 'caller',
+      symbolFor: (address) => address === 0x10100n ? symbol : null,
+    });
+    assert.equal(result?.emitterId, 1, symbol);
+    assert.match(result.pseudocode, /\[1 foo:3\]/);
+    assert.equal(result.completeness, 'partial');
+    assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+  }
+});
+
+test('#10201 ARM64 selector stubs retain a forwarded receiver for B and BL', () => {
+  for (const words of [
+    Uint32Array.of(0xd2800062, 0x1400003f), // mov x2, #3; b 0x10100
+    Uint32Array.of(0xa9bf7bfd, 0xd2800062, 0x9400003e, 0xa8c17bfd, 0xd65f03c0),
+  ]) {
+    for (const symbol of ['imp___stubs___objc_msgSend$foo:', '_objc_msgSend$foo:']) {
+      const result = wasmDecompileArm64Function({
+        words, baseAddr: 0x10000n, funcName: 'caller',
+        symbolFor: (address) => address === 0x10100n ? symbol : null,
+      });
+      assert.equal(result?.emitterId, 1, symbol);
+      assert.match(result.pseudocode, /\[a1 foo:3\]/);
+      assert.equal(result.completeness, 'partial');
+      assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+    }
+  }
+});
+
+test('#10201 manual ARM64 JS keeps imported selector receivers and reports an unbound ABI', () => {
+  const emit = (symbol, extra = {}) => {
+    const { model, opts } = makeArm64Fixture([
+      { mn: 'mov', ops: 'x0, #1', word: 0xd2800020 },
+      { mn: 'mov', ops: 'x1, #2', word: 0xd2800041 },
+      { mn: 'mov', ops: 'x2, #3', word: 0xd2800062 },
+      { mn: 'bl', ops: '#0x10100', word: 0x9400003d },
+      { mn: 'ret', word: 0xd65f03c0 },
+    ], { name: 'caller', symbolFor: (address) => address === 0x10100n ? symbol : null });
+    const result = decompile(model, { ...opts, _engine: 'js', ...extra });
+    assert.equal(result.engine, 'js');
+    return result;
+  };
+  for (const symbol of ['imp___stubs___objc_msgSend$foo:', 'imp___stubs__objc_msgSend$foo:']) {
+    const result = emit(symbol);
+    assert.match(result.pseudocode, /\[1 foo:3\]/);
+    assert.equal(result.completeness, 'partial');
+    assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+    assert.match(emit(symbol, { objcSyntax: 'c' }).pseudocode, /objc_msgSend\(1, "foo:", 3\)/);
+  }
+  for (const prefix of ['_', 'imp___stubs__', 'imp___stubs___']) {
+    for (const dispatch of ['objc_msgSendSuper', 'objc_msgSendSuper2']) {
+      const symbol = prefix + dispatch + '$foo:';
+      const result = emit(symbol, { objcSyntax: 'c' });
+      assert.ok(result.pseudocode.includes(dispatch + '(1, "foo:", 3)'), symbol + '\n' + result.pseudocode);
+    }
+  }
+  assert.match(emit('imp___stubs___objc_msgSend$objc_msgSendSuper2:', { objcSyntax: 'c' }).pseudocode,
+    /objc_msgSend\(1, "objc_msgSendSuper2:", 3\)/);
+  for (const suffix of ['$', '$foo@GLIBC_2.17', '$foo:bar', '_wrapper$foo:']) {
+    const result = emit('imp___stubs___objc_msgSend' + suffix);
+    assert.match(result.pseudocode, /imp___stubs___objc_msgSend\w*\(\/\* arguments unknown \*\/\)/, suffix);
+  }
 });
 
 test('JS selector-stub tail fallback with unbound method ABI cannot publish as complete', async () => {
@@ -610,4 +708,36 @@ test('unmodeled ARM64 SIMD integer-to-FP conversion withholds the JS C body', as
   assert.notEqual(native.unsupported, true);
   assert.ok(!native.lossReasons?.includes(reason));
   assert.match(native.pseudocode, /double/);
+});
+
+test('#10201 manual selector tail uses its incoming receiver in C mode', () => {
+  const { model, opts } = makeArm64Fixture([
+    { mn: 'mov', ops: 'x2, #3', word: 0xd2800062 },
+    { mn: 'b', ops: '#0x10100', word: 0x1400003f },
+  ], { name: 'caller', symbolFor: a => a === 0x10100n ? 'imp___stubs___objc_msgSend$foo:' : null });
+  const result = decompile(model, { ...opts, _engine: 'js', objcSyntax: 'c' });
+  assert.match(result.pseudocode, /caller\(uint64 a1\)/);
+  assert.match(result.pseudocode, /objc_msgSend\(a1, "foo:", 3\)/);
+});
+
+test('#10201 an explicit empty functionPrototype suppresses tail receiver inference', () => {
+  const { model, opts } = makeArm64Fixture([
+    { mn: 'mov', ops: 'x2, #3', word: 0xd2800062 },
+    { mn: 'b', ops: '#0x10100', word: 0x1400003f },
+  ], { name: 'caller', symbolFor: a => a === 0x10100n ? 'imp___stubs___objc_msgSend$foo:' : null });
+  const result = decompileSemantic(model, {
+    ...opts, _engine: 'js', objcSyntax: 'c', functionPrototype: { returnType: 'uint64', params: [] },
+  });
+  assert.deepEqual(result.types.args, []);
+  assert.doesNotMatch(result.pseudocode, /objc_msgSend\(a1,/);
+});
+
+test('#10201 manual selector tail reuses the receiver when a2 is forwarded', () => {
+  const { model, opts } = makeArm64Fixture([
+    { mn: 'mov', ops: 'x2, x1', word: 0xaa0103e2 },
+    { mn: 'b', ops: '#0x10100', word: 0x1400003f },
+  ], { name: 'caller', symbolFor: a => a === 0x10100n ? 'imp___stubs___objc_msgSend$foo:' : null });
+  const result = decompile(model, { ...opts, _engine: 'js', objcSyntax: 'c' });
+  assert.match(result.pseudocode, /caller\(uint64 a1, uint64 a2\)/);
+  assert.match(result.pseudocode, /objc_msgSend\(a1, "foo:", a2\)/);
 });

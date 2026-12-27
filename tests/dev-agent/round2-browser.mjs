@@ -1,10 +1,11 @@
 import { loadPlaywright, serve } from '../ai-ui-support.mjs';
 
 const pw = await loadPlaywright();
+if (!pw && process.env.CI) throw new Error('Round 2 requires Playwright in CI');
 if (!pw) { console.log('Playwright is not installed; Round 2 single-tab browser test skipped.'); process.exit(0); }
 const server = await serve();
 const base = `http://127.0.0.1:${server.address().port}/index.html`;
-let failures = 0;
+let failures = 0, launched = 0;
 
 for (const name of ['chromium', 'webkit']) {
   const type = pw[name];
@@ -13,6 +14,7 @@ for (const name of ['chromium', 'webkit']) {
   try { browser = await type.launch({ args: name === 'chromium' ? ['--no-sandbox'] : [] }); }
   catch (error) { console.log(`skip ${name}: ${String(error?.message || error).split('\n')[0]}`); continue; }
   try {
+    launched++;
     const context = await browser.newContext();
     const page = await context.newPage();
     await page.goto(base, { waitUntil: 'domcontentloaded' });
@@ -61,4 +63,5 @@ for (const name of ['chromium', 'webkit']) {
   } finally { await browser.close(); }
 }
 server.close();
+if (process.env.CI && !launched) throw new Error('Round 2 requires a browser in CI');
 if (failures) process.exitCode = 1;

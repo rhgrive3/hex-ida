@@ -90,6 +90,9 @@ struct ObjcSwiftConfig {
 // Returns true if `name[0..len)` has a Swift mangled prefix ($s, _$s, $S, _$S, _T0, _TF).
 bool is_swift_mangled_name(const char* name, uint32_t len);
 
+// Empty unless a direct or imported objc_msgSend stub has a printable selector.
+hex::StringView objc_msgsend_stub_selector(hex::StringView name);
+
 // Classifies an ObjC or Swift runtime symbol name (e.g. `_objc_msgSend`, `_objc_msgSendSuper2`,
 // `_objc_msgSend$initWithFrame:`, `_swift_retain`, `_swift_release`).
 // If `kind == CALL_KIND_OBJC_MSG_SEND_STUB`, writes the embedded selector into `out_stub_sel`.
