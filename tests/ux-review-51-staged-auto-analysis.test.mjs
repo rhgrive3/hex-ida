@@ -1047,3 +1047,85 @@ test('REG-SCAN-ORDER: both automatic program producers check calls and reference
     assert.deepEqual([...program.callTo],[12n,16n]);
   }
 });
+
+test('REG-10218: restored manual and legacy graphs need a WASM scan before automatic reuse', async t => {
+  const { captureAppAnalysisState, applyAppAnalysisState } = await import('../js/cache/analysis-resume.js');
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  for (const shared of [false, true]) {
+    const app = createHarnessApp();
+    t.after(() => app.v6.dispose());
+    app.symbols.functionStartsComplete = true;
+    app.ensureFunctions = async () => app.symbols;
+    app.recoverRangeAppleMetadata = async () => {};
+    app.persistAnalysisSession = async () => {};
+    const modes = [];
+    app.backend.scanProgram = async (regionId, _, options) => {
+      modes.push(options.autoWasm === true);
+      return { regionId, callCount:2, callFrom:BigUint64Array.of(8n,4n), callTo:BigUint64Array.of(16n,12n) };
+    };
+    if (shared) installSharedAppArtifacts(app);
+    const checkpoint = () => structuredClone(captureAppAnalysisState(app, ['programScan', 'programKey']));
+    const providers = app._buildV6AutoProviders(1, 0);
+    await app.ensureProgram();
+    assert.ok(applyAppAnalysisState(app, checkpoint()));
+    await providers.indexCallGraph();
+    assert.deepEqual(modes, [false, true]);
+    const automatic = checkpoint();
+    assert.ok(applyAppAnalysisState(app, automatic));
+    await providers.indexCallGraph();
+    assert.deepEqual(modes, [false, true]);
+    assert.equal(app.program.__hexAutoWasm, true);
+    if (!shared) {
+      app.program = null;
+      const rebound = await app.ensureProgram();
+      assert.equal(await app.ensureProgram({autoWasm:true}), rebound);
+      const legacy = checkpoint();
+      delete legacy.programScan.__hexAutoWasm;
+      assert.ok(applyAppAnalysisState(app, legacy));
+      await app.ensureProgram({autoWasm:true});
+      assert.deepEqual(modes, [false, true, true]);
+    }
+  }
+});
+
+test('REG-10218: a completed delta must not mask a restored legacy graph on reopen', async t => {
+  const { captureAppAnalysisState, applyAppAnalysisState } = await import('../js/cache/analysis-resume.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  app.symbols.functionStartsComplete = true;
+  app.ensureFunctions = async () => app.symbols;
+  app.recoverRangeAppleMetadata = async () => {};
+  const modes = [];
+  app.backend.scanProgram = async (regionId, _, options) => {
+    modes.push(options.autoWasm === true);
+    return { regionId, callCount:1, callFrom:BigUint64Array.of(4n), callTo:BigUint64Array.of(12n) };
+  };
+  await app.ensureProgram();
+  const legacy = structuredClone(captureAppAnalysisState(app, ['programScan', 'programKey']));
+  delete legacy.programScan.__hexAutoWasm;
+  assert.ok(applyAppAnalysisState(app, legacy));
+  const stagedAutoAnalysis = normalizeStagedAutoAnalysis({
+    version:2, stages:{
+      names:{completed:true}, strings:{completed:true},
+      callgraph:{completed:true, callCount:42}, goals:{completed:true, count:1},
+    },
+    goalCandidatesSummary:[{vaHex:'0x1000', name:'stale', score:90}],
+  });
+  app.deltaSession.load = async () => ({ delta:{}, resume:{stagedAutoAnalysis} });
+  app._deltaReadyEpoch = -1;
+  assert.ok(await app.restoreDeltaSession(1, 0));
+  assert.deepEqual(app.stagedGoalCandidates, []);
+  assert.equal(app.getAutoAnalysisState().staged.stages.callgraph.restoredFromCache, false);
+  app.getBeginnerAutoGuide = () => ({ starterFunctions:[] });
+  const finished = waitForIndexes(app.v6);
+  app._startV6AutoAnalysis(1, 0);
+  const { stages } = await finished;
+  assert.deepEqual(modes, [false, true]);
+  assert.equal(stages.names.restoredFromCache, true);
+  assert.equal(stages.strings.restoredFromCache, true);
+  assert.equal(stages.callgraph.callCount, 1);
+  assert.equal(stages.goals.status, 'done');
+  assert.equal(stages.goals.restoredFromCache, false);
+  assert.deepEqual(app.stagedGoalCandidates, []);
+  assert.equal(stagedAutoAnalysis.stages.callgraph.completed, true);
+});

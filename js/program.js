@@ -519,6 +519,11 @@ export class ProgramIndex {
   get [Symbol.for('hex.indexType')]() { return this.constructor === ProgramIndex; }
   constructor(scan, symbols, region) {
     const s = scan || {};
+    // REG-10218 (ux-review-51): only the scan survives checkpoints and symbol
+    // rebinds. Older sessions have no proof that the WASM producer ran.
+    Object.defineProperty(this, '__hexAutoWasm', {
+      value: Object.hasOwn(s, '__hexAutoWasm') && s.__hexAutoWasm === true,
+    });
     this.region = region || null;
     this.regions = Array.isArray(s.regions) && s.regions.length ? s.regions.map((r)=>({ ...r, vmAddr:BigInt(r.vmAddr ?? 0), size:BigInt(r.size ?? 0) })) : (region ? [region] : []);
     this._regionBounds = this.regions.map((r) => {
