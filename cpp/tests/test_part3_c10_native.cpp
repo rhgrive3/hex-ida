@@ -157,6 +157,258 @@ void test_bindings() {
   assert(std::strstr(out, "alias = *(uint32_t *)(named);"));
   assert(std::strstr(out, "baselost = *(uint32_t *)((uintptr_t)v - 8);"));
   assert(!std::strstr(out, "fallback = v->bar;"));
+
+  // PR #10201 r5063521969. The statement after a label runs on entry
+  // to this arm. Its binding cannot survive another entry or the join.
+  const char labels[] =
+      "void f(uint64_t a1, uint64_t a2) {\n"
+      "  v = a1; switch (n) {\n"
+      "    case 0: v = a2; first = *(uint32_t *)(v); break;\n"
+      "    case 1: case 2: second = *(uint32_t *)(v); break;\n"
+      "    case 1 ? 3 : 4: v = a2; choice = *(uint32_t *)(v); break;\n"
+      "    default: /* : */ v = a1; last = *(uint32_t *)(v);\n"
+      "  }\n"
+      "  joined = *(uint32_t *)(v);\n"
+      "  v = a1; L1 : lost = *(uint32_t *)(v);\n"
+      "  L2: v = a2; after = *(uint32_t *)(v);\n"
+      "}\n";
+  assert(apply_user_context_to_text(ctx, labels, sizeof(labels) - 1, nullptr, 0, out, sizeof(out), &len) == HEX_OK);
+  assert(std::strstr(out, "first = v->bar;"));
+  assert(std::strstr(out, "second = *(uint32_t *)(v);"));
+  assert(std::strstr(out, "choice = v->bar;"));
+  assert(std::strstr(out, "last = v->foo;"));
+  assert(std::strstr(out, "joined = *(uint32_t *)(v);"));
+  assert(std::strstr(out, "lost = *(uint32_t *)(v);"));
+  assert(std::strstr(out, "after = v->bar;"));
+
+  // PR #10201. Direct dispatch can bypass a write in the enclosing
+  // switch arm, but cannot bypass the initialization before the switch.
+  const char nested[] =
+      "void f(uint64_t a1, uint64_t a2) {\n"
+      "  keep = a2; switch (n) {\n"
+      "    case 0: v = a1; shifted = (uintptr_t)v + 8;\n"
+      "    switch (m) { case 0: inner = *(uint32_t *)(v); }\n"
+      "    if (cond) { case 1: use(*(uint32_t *)(v));\n"
+      "      bypass = *(uint32_t *)((uintptr_t)shifted - 8);\n"
+      "      safe = *(uint32_t *)(keep); }\n"
+      "    v = a2; { default: fallback = *(uint32_t *)(v); }\n"
+      "  }\n"
+      "}\n";
+  assert(apply_user_context_to_text(ctx, nested, sizeof(nested) - 1, nullptr, 0, out, sizeof(out), &len) == HEX_OK);
+  assert(std::strstr(out, "inner = v->foo;"));
+  assert(std::strstr(out, "use(*(uint32_t *)(v));"));
+  assert(std::strstr(out, "bypass = *(uint32_t *)((uintptr_t)shifted - 8);"));
+  assert(std::strstr(out, "safe = keep->bar;"));
+  assert(std::strstr(out, "fallback = *(uint32_t *)(v);"));
+
+  // PR #10201. The second iteration still loads from shifted - 8,
+  // even though v has advanced. Dispatch to case 1 skips v = a1.
+  const char loops[] =
+      "void f(uint64_t a1, uint64_t a2) {\n"
+      "  keep = a2; switch (n) { case 0: v = a1; shifted = (uintptr_t)v + 8;\n"
+      "    while (cond) { use(*(uint32_t *)((uintptr_t)shifted - 8));\n"
+      "      unaffected = *(uint32_t *)(keep); v += 8; } }\n"
+      "  v = get_v(); switch (n) { case 0: v = a1; do case 1: read(*(uint32_t *)(v)); while (0); }\n"
+      "  v = a1; for (; cond; v++) { outer = *(uint32_t *)(v);\n"
+      "    fresh = a2; inside = *(uint32_t *)(fresh); }\n"
+      "  v = a1; do { prior = *(uint32_t *)(v); v = a2; } while (cond);\n"
+      "  v = a1; while (cond) { simple = *(uint32_t *)(v); }\n"
+      "}\n";
+  assert(apply_user_context_to_text(ctx, loops, sizeof(loops) - 1, nullptr, 0, out, sizeof(out), &len) == HEX_OK);
+  assert(std::strstr(out, "use(*(uint32_t *)((uintptr_t)shifted - 8));"));
+  assert(std::strstr(out, "unaffected = keep->bar;"));
+  assert(std::strstr(out, "read(*(uint32_t *)(v));"));
+  assert(std::strstr(out, "outer = *(uint32_t *)(v);"));
+  assert(std::strstr(out, "inside = fresh->bar;"));
+  assert(std::strstr(out, "prior = *(uint32_t *)(v);"));
+  assert(std::strstr(out, "simple = v->foo;"));
+
+  // PR #10201. A physical line boundary does not end a postfix operand.
+  const char split[] =
+      "void f(uint64_t a1) {\n"
+      "  switch (n) { case 0: v = a1; shifted = (uintptr_t)v + 8;\n"
+      "    sink(*(uint32_t *)(v) /* comment\n"
+      "    */++); after = *(uint32_t *)(v);\n"
+      "    stale = *(uint32_t *)((uintptr_t)shifted - 8); }\n"
+      "  v = a1; sink(*(uint32_t *)(v) // split\r\n"
+      "    --); changed = *(uint32_t *)(v);\n"
+      "  v = a1; sink(*(uint32_t *)(v) /* ordinary\n"
+      "    */); kept = *(uint32_t *)(v);\n"
+      "  switch (n) { case 0: v = a1; if (a1 &&\n"
+      "    a2) case 1: bypass = *(uint32_t *)(v); }\n"
+      "  switch (n) { case 0: v = a1; switch (m) case 1: v = a2;\n"
+      "    join = *(uint32_t *)(v); }\n"
+      "  switch (n) { case 0: v = a1; switch (m) case 1: check(*(uint32_t *)(v)); }\n"
+      "}\n";
+  assert(apply_user_context_to_text(ctx, split, sizeof(split) - 1, nullptr, 0, out, sizeof(out), &len) == HEX_OK);
+  assert(std::strstr(out, "sink(*(uint32_t *)(v) /* comment\n    */++); after = *(uint32_t *)(v);"));
+  assert(std::strstr(out, "stale = *(uint32_t *)((uintptr_t)shifted - 8);"));
+  assert(std::strstr(out, "sink(*(uint32_t *)(v) // split\r\n    --); changed = *(uint32_t *)(v);"));
+  assert(std::strstr(out, "sink(v->foo /* ordinary\n    */); kept = v->foo;"));
+  assert(std::strstr(out, "bypass = *(uint32_t *)(v);"));
+  assert(std::strstr(out, "join = *(uint32_t *)(v);"));
+  assert(std::strstr(out, "check(v->foo);"));
+
+  // PR #10201. A shifted address captures the value of v. In C++17
+  // the RHS of a store runs first, and call arguments can run in either order.
+  const char ordered[] =
+      "void f(uint64_t a1, uint64_t a2) {\n"
+      "  switch (n) {\n"
+      "    case 0: v = a1; shifted = (uintptr_t)v + 8; ++ /* bump\n"
+      "      */ v; split_read(*(uint32_t *)((uintptr_t)shifted - 8)); break;\n"
+      "    case 1: v = a1; shifted = (uintptr_t)v + 8; result = v = a2;\n"
+      "      chain_read(*(uint32_t *)((uintptr_t)shifted - 8)); break;\n"
+      "    case 2: v = a1; shifted = (uintptr_t)v + 8;\n"
+      "      *(uint32_t *)((uintptr_t)shifted - 8) = (v += 8, 55); break;\n"
+      "    case 3: v = a1; shifted = (uintptr_t)v + 8;\n"
+      "      sink(*(uint32_t *)((uintptr_t)shifted - 8), ++v); break;\n"
+      "    case 4: v = a1; shifted = (uintptr_t)v + 8;\n"
+      "      (*(uint32_t *)((uintptr_t)shifted - 8)) /* store */\n"
+      "        += (v = a2, 1); break;\n"
+      "    default: v = a1; shifted = (uintptr_t)v + 8;\n"
+      "      read(*(uint32_t *)((uintptr_t)shifted - 8));\n"
+      "  }\n"
+      "}\n";
+  assert(apply_user_context_to_text(ctx, ordered, sizeof(ordered) - 1, nullptr, 0, out, sizeof(out), &len) == HEX_OK);
+  assert(std::strstr(out, "split_read(*(uint32_t *)((uintptr_t)shifted - 8));"));
+  assert(std::strstr(out, "chain_read(*(uint32_t *)((uintptr_t)shifted - 8));"));
+  assert(std::strstr(out, "*(uint32_t *)((uintptr_t)shifted - 8) = (v += 8, 55);"));
+  assert(std::strstr(out, "sink(*(uint32_t *)((uintptr_t)shifted - 8), ++v);"));
+  assert(std::strstr(out, "(*(uint32_t *)((uintptr_t)shifted - 8)) /* store */"));
+  assert(std::strstr(out, " read(v->foo);"));
+
+  // PR #10201. A conditional lvalue or an escaped address can modify
+  // the base without a write operator next to its name.
+  for (const char* effect : {"*(&v) += 1", "(choose ? v : other) += 1",
+                             "(choose ? other : v) = a2", "++(choose ? v : other)",
+                             "bump(&v)", "bump(& /* escape\n */ (v))"}) {
+    char input[512];
+    int size = std::snprintf(input, sizeof(input),
+        "void f(uint64_t a1, uint64_t a2) {\n"
+        "  switch (n) { case 0: v = a1; shifted = (uintptr_t)v + 8;\n"
+        "    %s; direct = *(uint32_t *)(v);\n"
+        "    return *(uint32_t *)((uintptr_t)shifted - 8); }\n"
+        "}\n", effect);
+    assert(size > 0 && size < static_cast<int>(sizeof(input)));
+    assert(apply_user_context_to_text(ctx, input, size, nullptr, 0, out, sizeof(out), &len) == HEX_OK);
+    assert(std::strstr(out, "direct = *(uint32_t *)(v);"));
+    assert(std::strstr(out, "return *(uint32_t *)((uintptr_t)shifted - 8);"));
+  }
+  const char escaped[] =
+      "void f(uint64_t a1) {\n"
+      "  v = a1; shifted = (uintptr_t)v + 8;\n"
+      "  x = *(uint32_t *)((uintptr_t)shifted - 8) + 1;\n"
+      "  sink(*(uint32_t *)((uintptr_t)shifted - 8), n);\n"
+      "  *(uint32_t *)((uintptr_t)shifted - 8) = 55;\n"
+      "  bits = mask & (1 | (uintptr_t)v); v = a1; bits_field = *(uint32_t *)(v);\n"
+      "  bits = (a | b) & (1 | v); v = a1; grouped = *(uint32_t *)(v);\n"
+      "  q = &(choose ? z : other); z = a1; tmp = (uintptr_t)z + 8; bump(q);\n"
+      "  escaped_arm = *(uint32_t *)((uintptr_t)tmp - 8);\n"
+      "  r = (void *)&u; u = a1; saved_u = (uintptr_t)u + 8; bump(r);\n"
+      "  cast_escape = *(uint32_t *)((uintptr_t)saved_u - 8);\n"
+      "  p = (void /* cast ) */ * /* ( */)&j; j = a1; saved_j = (uintptr_t)j + 8; bump(p);\n"
+      "  comment_escape = *(uint32_t *)((uintptr_t)saved_j - 8);\n"
+      "  p = (void\n  *)&m; m = a1; saved_m = (uintptr_t)m + 8; bump(p);\n"
+      "  multiline_escape = *(uint32_t *)((uintptr_t)saved_m - 8);\n"
+      "  p = &v; v = a1; shifted = (uintptr_t)v + 8; bump(p);\n"
+      "  stale = *(uint32_t *)((uintptr_t)shifted - 8);\n"
+      "  switch (n) { case 0: w = a1; saved = (uintptr_t)w + 8;\n"
+      "    return (bump(&w), *(uint32_t *)((uintptr_t)saved - 8)); }\n"
+      "}\n";
+  assert(apply_user_context_to_text(ctx, escaped, sizeof(escaped) - 1, nullptr, 0, out, sizeof(out), &len) == HEX_OK);
+  assert(std::strstr(out, "x = v->foo + 1;"));
+  assert(std::strstr(out, "sink(v->foo, n);"));
+  assert(std::strstr(out, "v->foo = 55;"));
+  assert(std::strstr(out, "stale = *(uint32_t *)((uintptr_t)shifted - 8);"));
+  assert(std::strstr(out, "bits_field = v->foo;"));
+  assert(std::strstr(out, "grouped = v->foo;"));
+  assert(std::strstr(out, "comment_escape = *(uint32_t *)((uintptr_t)saved_j - 8);"));
+  assert(std::strstr(out, "multiline_escape = *(uint32_t *)((uintptr_t)saved_m - 8);"));
+  assert(std::strstr(out, "cast_escape = *(uint32_t *)((uintptr_t)saved_u - 8);"));
+  assert(std::strstr(out, "escaped_arm = *(uint32_t *)((uintptr_t)tmp - 8);"));
+  assert(std::strstr(out, "return (bump(&w), *(uint32_t *)((uintptr_t)saved - 8));"));
+
+  // PR #10201 r5063521971. A write invalidates both the inferred type
+  // and expressions that would print a field using the old base.
+  for (const char* write : {"v += 8", "v-=8", "v *= 2", "v /= 2", "v %= 2",
+                            "v &= 7", "v |= 1", "v ^= 1", "v <<= 1", "v >>= 1",
+                            "++v", "--v", "v++", "v--", "if (cond) (v)++",
+                            "x = ++v", "if (v--) use()", "(v) += 8", "v /* old */ += 8",
+                            "++\n v", "-- // bump\r\n (v)", "sink(++(/* bump\n */ v))",
+                            "result = v = a1", "result = table[v = a1, 0]", "v /* write */ = 0",
+                            "v\n = 0", "v =\n 0", "v = 0, read(*(uint32_t *)(v))",
+                            "++ /* bump */ v", "-- /* bump */ (v)", "++ (/* bump */ v)",
+                            "sink((uint64_t)(v += 8))", "sink(w * (v += 8))",
+                            "sink(w * ((v) <<= 1))", "sink((uint64_t)((v) = a1))",
+                            "if (a1 &&\n a2) v += 8", "sink(*(uint32_t *)(\n v)++)",
+                            "sink((v)++)", "sink(*(uint32_t *)(v)++)", "sink(*(uint32_t *)v /* bump */ --)",
+                            "sink(*(uint32_t *)((v)) /* bump */ ++)"}) {
+    char input[512];
+    int size = std::snprintf(input, sizeof(input),
+        "void f(uint64_t a1) {\n"
+        "  v = a1; keep = a1; shifted = (uintptr_t)v + 8;\n"
+        "  early = *(uint32_t *)((uintptr_t)shifted - 8);\n"
+        "  %s; x = *(uint32_t *)(v);\n"
+        "  late = *(uint32_t *)((uintptr_t)shifted - 8);\n"
+        "  stable = *(uint32_t *)(keep);\n"
+        "}\n", write);
+    assert(size > 0 && size < static_cast<int>(sizeof(input)));
+    assert(apply_user_context_to_text(ctx, input, size, nullptr, 0, out, sizeof(out), &len) == HEX_OK);
+    // PR #10201. Rewriting *(uint32_t *)(v)++ as v->foo++ would
+    // increment the field instead of the address used by the load.
+    assert(std::strstr(out, write));
+    assert(std::strstr(out, "early = v->foo;"));
+    assert(std::strstr(out, "x = *(uint32_t *)(v);"));
+    assert(std::strstr(out, "late = *(uint32_t *)((uintptr_t)shifted - 8);"));
+    assert(std::strstr(out, "stable = keep->foo;"));
+  }
+  const char controls[] =
+      "void f(uint64_t a1) {\n"
+      "  uint64_t v1 = a1; named++; alias = *(uint32_t *)(v1);\n"
+      "  v = a1; debug(\"v++\"); /* --v; */ obj.v++; p->v += 8;\n"
+      "  *v += 1; ++v->field; v[0]--; if (v >= 0) use(v == 0);\n"
+      "  if (v) ++other;\n"
+      "  shifted = (uintptr_t)v + 8; *(uint8_t *)v += 1;\n"
+      "  * /* pointee */ v -= 1; *(uint8_t *)(v) |= 1;\n"
+      "  sink((uint64_t)(v + 8)); sink(w * (v == 8));\n"
+      "  sink(*(uint8_t *)(v) += 1); *(v) += 8;\n"
+      "  obj./* member */v++; p->/* member */v += 8;\n"
+      "  ref(v)++; ref(v) += 8;\n"
+      "  (*(uint32_t *)(v))++;\n"
+      "  saved = *(uint32_t *)((uintptr_t)shifted - 8);\n"
+      "  kept = *(uint32_t *)(v);\n"
+      "  v += *(uint32_t *)(v); lost = *(uint32_t *)(v);\n"
+      "  v = a1; v++ && use(*(uint32_t *)(v));\n"
+      "}\n";
+  assert(apply_user_context_to_text(ctx, controls, sizeof(controls) - 1, nullptr, 0, out, sizeof(out), &len) == HEX_OK);
+  assert(std::strstr(out, "alias = *(uint32_t *)(named);"));
+  assert(std::strstr(out, "kept = v->foo;"));
+  assert(std::strstr(out, "(v->foo)++;"));
+  assert(std::strstr(out, "saved = v->foo;"));
+  assert(std::strstr(out, "v += v->foo; lost = *(uint32_t *)(v);"));
+  assert(std::strstr(out, "v++ && use(*(uint32_t *)(v));"));
+
+  // PR #10201. Message operands execute even when the bracket syntax
+  // is lowered recursively. Qualified C++ names denote other objects.
+  ctx.objc_c_syntax = true;
+  const char expressions[] =
+      "void f(uint64_t a1, uint64_t a2) {\n"
+      "  v = a1; shifted = (uintptr_t)v + 8;\n"
+      "  ::v += 8; Scope::v++; Scope::v = a2;\n"
+      "  [obj read:v]; [obj test:(v == a2)];\n"
+      "  local = *(uint32_t *)(v); saved = *(uint32_t *)((uintptr_t)shifted - 8);\n"
+      "  [obj update:v++];\n"
+      "  changed = *(uint32_t *)(v); stale = *(uint32_t *)((uintptr_t)shifted - 8);\n"
+      "  v = a1; [obj update:[other add:(v += 8)]]; compound = *(uint32_t *)(v);\n"
+      "  v = a1; [obj update:(v = a2)]; assigned = *(uint32_t *)(v);\n"
+      "}\n";
+  assert(apply_user_context_to_text(ctx, expressions, sizeof(expressions) - 1, nullptr, 0, out, sizeof(out), &len) == HEX_OK);
+  assert(std::strstr(out, "objc_msgSend(obj, \"read:\", v);"));
+  assert(std::strstr(out, "local = v->foo; saved = v->foo;"));
+  assert(std::strstr(out, "objc_msgSend(obj, \"update:\", v++);"));
+  assert(std::strstr(out, "changed = *(uint32_t *)(v); stale = *(uint32_t *)((uintptr_t)shifted - 8);"));
+  assert(std::strstr(out, "compound = *(uint32_t *)(v);"));
+  assert(std::strstr(out, "assigned = *(uint32_t *)(v);"));
 }
 }  // namespace
 
