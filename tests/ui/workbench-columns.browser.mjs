@@ -77,21 +77,34 @@ async function findings() {
       await go(page, '/results');
       await page.locator('[data-screen="results"] .ui-primary-action').click();
       const sheet = page.locator('#overlays .sheet:not(.parked)');
-      // REG-FINDING-TO-CODE: the result route now owns the completed scan.
-      await page.locator('[data-screen="results"] .ui-findings button.ui-list-row').first().waitFor();
-      assert.equal(await sheet.count(), 0, 'no second report on top of the findings');
-      assert.equal(await page.locator('.ui-findings .ui-list-row-title').count(), 3);
-      // On a busy machine the analysis can end before it has read the methods
-      // of the class; the field is then named without a recorded instruction.
+      // REG-AUTO-TIMEOUT: a timed-out scan keeps its sheet open even
+      // with findings. Only a completed scan satisfies the assertions.
+      const first = page.locator('[data-screen="results"] .ui-findings button.ui-list-row').first();
+      const partial = sheet.filter({ hasText: '解析結果は一部のみです' });
+      await first.or(partial).first().waitFor();
+      if (await partial.isVisible()) {
+        assert.equal(await page.evaluate(() => window.__app.autoReport.report.truncated), true);
+        await sheet.locator('.sheet-done').click();
+        await page.locator('[data-screen="results"]').getByRole('button', { name:'再解析', exact:true }).waitFor();
+      } else {
+        // REG-FINDING-TO-CODE: the result route owns the completed scan.
+        assert.equal(await sheet.count(), 0, 'no second report on top of the findings');
+        assert.equal(await page.locator('.ui-findings .ui-list-row-title').count(), 3);
+      }
+      // The class field can be named before its methods have been read.
       for (let again = 0; again < 4 && !await verified(); again++) {
         await page.evaluate(() => window.__app.openOverview());
-        await sheet.filter({ hasText: 'このアプリを解析しました' }).waitFor();
+        await sheet.filter({ hasText: /このアプリを解析しました|解析結果は一部のみです/ }).waitFor();
         await sheet.locator('.sheet-done').click();
       }
       assert.ok(await verified(), 'the analysis read the code of the HP field');
       await go(page, '/results?again');
+      await first.waitFor();
+      assert.equal(await sheet.count(), 0);
+      assert.equal(await page.locator('.ui-findings .ui-list-row-title').count(), 3);
     };
-    const verified = () => page.evaluate(() => window.__app.autoReport.report.pinned.some((p) => p.goal?.id === 'hp' && p.top?.sites?.length > 0));
+    const verified = () => page.evaluate(() => !window.__app.autoReport.report.truncated &&
+      window.__app.autoReport.report.pinned.some((p) => p.goal?.id === 'hp' && p.top?.sites?.length > 0));
     const atUpdate = async () => {
       await page.waitForURL(/\/function\/\d+\/pseudocode\?addr=4294968492/);
       await line(page, calculation).waitFor();
@@ -208,6 +221,21 @@ async function findings() {
       await page.waitForFunction(() => window.reportEvents.length === 2);
       assert.deepEqual(await page.evaluate(() => window.reportEvents), ['partial', 'complete']);
       assert.equal(await sheet.count(), 0);
+
+      // REG-AUTO-TIMEOUT: retry a partial report that still has claims.
+      await page.evaluate(() => {
+        const app = window.__app;
+        app.autoReport = { ...app.autoReport, report:{ ...app.autoReport.report, truncated:true } };
+      });
+      await go(page, '/results?timeout');
+      const note = page.locator('[data-screen="results"] .ui-partial-note');
+      await note.waitFor();
+      assert.equal(await page.locator('.ui-findings .ui-list-row-title').count(), 3);
+      await page.getByRole('button', { name:'再解析', exact:true }).click();
+      await page.waitForURL(/\/results\?run=/);
+      await page.locator('.ui-findings button.ui-list-row').first().waitFor();
+      assert.equal(await note.count(), 0);
+      assert.equal(await page.locator('.ui-findings .ui-list-row-title').count(), 3);
       assert.deepEqual(errors, []);
     });
     await close();
