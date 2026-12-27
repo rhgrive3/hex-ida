@@ -74,6 +74,95 @@ test('C6-003 propagated integers retain the declared type before arithmetic', ()
   }
 });
 
+test('#10201 do-to-for checks the initial comparison after assignment conversion', () => {
+  for (const mode of [true, false]) {
+    const loop = (type, arg = '+i') => style('int f(void)', [
+      `${type} i;`, 'i = 256;', 'do {', `    work(${arg});`, '    ++i;', '} while (i != 0);', 'return i;',
+    ], mode, false);
+    // #10201: work(i) may be a typedef declaration. Unary + rules it out.
+    assert.match(loop('uint16_t', 'i'), /i = 256; do \{ work\(i\); \+\+i; \} while \( i != 0 \);/);
+    assert.match(loop('uint8_t'), /i = 256; do \{ work\(\+i\); \+\+i; \} while \( i != 0 \);/);
+    assert.match(loop('uint16_t'), /for \( i = 256; i != 0; \+\+i \) work\(\+i\);/);
+  }
+});
+
+test('#10201 guarded loop proofs respect stored values, comparison types and target widths', () => {
+  for (const mode of [true, false]) {
+    const guarded = (type, guard, init, cond, arg = '+i') => style('int f(int32_t n)', [
+      `${type} i;`, `if (${guard}) {`, `    i = ${init};`, '    do {', `        work(${arg});`,
+      '        ++i;', `    } while (${cond});`, '}', 'return 0;',
+    ], mode, false);
+    assert.match(guarded('int32_t', 'n != 0', 'n', 'i != 0', 'i'), /do \{ work\(i\); \+\+i; \} while \( i != 0 \);/);
+    assert.match(guarded('uint8_t', 'n != 0', 'n', 'i != 0'), /do \{ work\(\+i\); \+\+i; \} while \( i != 0 \);/);
+    assert.match(guarded('int32_t', 'n > 256U', '256', 'i < n'), /do \{ work\(\+i\); \+\+i; \} while \( i < n \);/);
+    assert.match(guarded('int32_t', 'n != 0', 'n', 'i != 0'), /for \( i = n; i != 0; \+\+i \) work\(\+i\);/);
+    assert.match(style('int f(void)', [
+      'unsigned long i;', 'i = 0x100000000ULL;', 'do {', '    work(+i);', '    ++i;', '} while (i != 0);', 'return 0;',
+    ], mode, false), /do \{ work\(\+i\); \+\+i; \} while \( i != 0 \);/);
+  }
+});
+
+test('#10201 case labels preserve shadowing and typedef bounds require an integer proof', () => {
+  for (const mode of [true, false]) {
+    const scoped = style('int f(uint32_t i, int x)', [
+      'switch (x) {', '    case 0:', '        work(7);', '        uint8_t i;', '    case 1:',
+      '        i = 256;', '        do {', '            work(+i);', '            ++i;',
+      '        } while (i != 0);', '        break;', '}', 'return 0;',
+    ], mode, false);
+    assert.match(scoped, /case 1: i = 256; do \{ work\(\+i\); \+\+i; \} while \( i != 0 \);/);
+    const bounded = (type, arg = '+i') => style(`int f(${type} n)`, [
+      'int32_t i;', 'if (n >= 16777217) {', '    i = 16777216;', '    do {', `        work(${arg});`,
+      '        ++i;', '    } while (i < n);', '}', 'return 0;',
+    ], mode, false);
+    assert.match(bounded('int32_t', 'i'), /do \{ work\(i\); \+\+i; \} while \( i < n \);/);
+    assert.match(bounded('scalar_t'), /do \{ work\(\+i\); \+\+i; \} while \( i < n \);/);
+    assert.match(bounded('int32_t'), /for \( i = 16777216; i < n; \+\+i \) work\(\+i\);/);
+  }
+});
+
+test('#10201 a file-scope alias can narrow 256 to zero or round 16777217 down', () => {
+  for (const reexecutable of [true, false]) {
+    const run = (alias, signature, body) => {
+      const out = idaStyleCoreWasm([alias, ...rows(signature, body)], {
+        _engine: 'wasm', reexecutable, tidyExpressions: false,
+      });
+      assert.ok(Array.isArray(out));
+      return out.join(' ').replace(/\s+/g, ' ');
+    };
+    assert.match(run('typedef unsigned char uint32;', 'int f(uint32 i)', [
+      'i = 256;', 'do {', '    work(+i);', '    ++i;', '} while (i != 0);', 'return i;',
+    ]), /i = 256; do \{ work\(\+i\); \+\+i; \} while \( i != 0 \);/);
+    assert.match(run('typedef float uint32;', 'int f(uint32 n)', [
+      'int32_t i;', 'if (n >= 16777217) {', '    i = 16777216;', '    do {', '        work(+i);',
+      '        ++i;', '    } while (i < n);', '}', 'return 0;',
+    ]), /do \{ work\(\+i\); \+\+i; \} while \( i < n \);/);
+  }
+});
+
+test('#10201 do-to-for must not introduce a volatile read before work', () => {
+  for (const mode of [true, false]) {
+    const loop = (type, arg = '+i') => style('int f(void)', [
+      type + ' i;', 'i = 1;', 'do {', `    work(${arg});`, '    --i;', '} while (i != 0);', 'return i;',
+    ], mode, false);
+    assert.match(loop('int', 'i'), /i = 1; do \{ work\(i\); --i; \} while \( i != 0 \);/);
+    assert.match(loop('volatile int'), /i = 1; do \{ work\(\+i\); --i; \} while \( i != 0 \);/);
+    assert.match(loop('int'), /for \( i = 1; i != 0; --i \) work\(\+i\);/);
+  }
+});
+
+test('#10201 re-executable style keeps a step bound to a parenthesized declarator', () => {
+  // With typedef uint8_t counter_t, work decrements the outer i through p.
+  // Moving --i into the header would decrement it twice and lose a call.
+  for (const decl of ['counter_t (i);', 'counter_t(i);', 'counter_t ((i));']) {
+    const code = style('int f(void)', [
+      'int32_t i;', 'int32_t *p;', 'i = 2;', 'do {', '    p = &i;', '    ' + decl,
+      '    i = 7;', '    work(p, i);', '    --i;', '} while (i != 0);', 'return i;',
+    ], true, false);
+    assert.match(code, /do \{ .*work\(p, i\); --i; \} while \( i != 0 \);/);
+    assert.doesNotMatch(code, /for \(/);
+  }
+});
+
 test('C6-004 write-only volatile locals stay observable while ordinary dead stores disappear', () => {
   for (const mode of [true, false]) {
     const sig = 'int f(int x)';

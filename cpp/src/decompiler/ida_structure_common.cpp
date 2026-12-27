@@ -1378,6 +1378,25 @@ Str strip_cast_and_parens(Str expr) {
   return s;
 }
 
+// #10201 (test_part3_c7_native, part3-c6.test.mjs): the general IDA
+// spelling table includes aliases such as uint32. A file-scope typedef can
+// make that unsigned char (256 stores zero) or float (16777217 rounds down).
+// Accept only unqualified integer keywords and standard fixed-width types.
+// Plain char has unknown sign and long can be 32 bits even on LLP64.
+uint32_t do_integer_info(Str type) {
+  type = type.trim();
+  if (!(type.eq_c("signed char") || type.eq_c("unsigned char") ||
+        type.eq_c("short") || type.eq_c("unsigned short") ||
+        type.eq_c("int") || type.eq_c("unsigned int") ||
+        type.eq_c("long long") || type.eq_c("unsigned long long") ||
+        type.eq_c("__int128") || type.eq_c("unsigned __int128") ||
+        type.eq_c("int8_t") || type.eq_c("uint8_t") ||
+        type.eq_c("int16_t") || type.eq_c("uint16_t") ||
+        type.eq_c("int32_t") || type.eq_c("uint32_t") ||
+        type.eq_c("int64_t") || type.eq_c("uint64_t"))) return 0u;
+  return hex_ida_int_info(type.p, type.n);
+}
+
 // C7-002/003/004 (test_part3_c7_native): only parentheses are transparent
 // throughout the first-iteration proof. (int8_t)255 is negative, (uint8_t)256
 // is zero, and (int32_t)0x80000000u reverses the sign of the bound. Leave
@@ -1385,6 +1404,10 @@ Str strip_cast_and_parens(Str expr) {
 BigConst parse_const_big(Str expr) {
   BigConst out;
   Str s = strip_outer_parens(expr);
+  // #10201: -1U denotes UINT_MAX, and 010 denotes eight. Neither may be
+  // treated as a signed decimal by the do-loop proof (test_part3_c7_native).
+  out.unsigned_suffix = s.find_char('u') >= 0 || s.find_char('U') >= 0;
+  if (s.starts_with_c("-") && out.unsigned_suffix) return out;
   while (s.n > 0u && (s.p[s.n - 1u] == 'u' || s.p[s.n - 1u] == 'U' ||
                       s.p[s.n - 1u] == 'l' || s.p[s.n - 1u] == 'L')) --s.n;
   if (s.empty()) return out;
@@ -1404,7 +1427,9 @@ BigConst parse_const_big(Str expr) {
       if (mag > (0xFFFFFFFFFFFFFFFFULL >> 4)) ovf_u64 = true;
       else mag = (mag << 4) | d;
     }
+    if (neg && mag > 0x7fffffffULL) return out; // Unsuffixed hex may have unsigned type.
   } else {
+    if (s.p[p] == '0' && p + 1u < s.n) return out;
     while (p < s.n) {
       if (!is_digit(s.p[p])) return out;
       uint64_t d = static_cast<uint64_t>(s.p[p++] - '0');
@@ -1424,6 +1449,9 @@ BigConst parse_const_big(Str expr) {
 
 bool eval_safe_int_cmp(const BigConst& a, uint8_t op_code, const BigConst& b) {
   if (!a.valid || !b.valid) return false;
+  // #10201: -1 and 0xffffffffU can compare equal after the usual C
+  // conversions. Without a common signed type, keep the do loop.
+  if (a.neg != b.neg && (a.neg ? b.mag : a.mag) > 0x7fffffffULL) return false;
   if (op_code == HEX_STRUCT_CMP_EQ) {
     if (a.overflow_u64 || b.overflow_u64) return false;
     return a.neg == b.neg && a.mag == b.mag;
@@ -1477,6 +1505,13 @@ void split_top_logical_and(VolatileArena& arena, Str expr, AVec<Str>& out) {
   out.push(arena, expr.slice(start, expr.n).trim());
 }
 
+// #10201 (test_part3_c7_native): n = -1 satisfies n > 256U but fails
+// 256 < n. Require signed constants in the nonnegative int range, including
+// for hex literals (0x80000000 is unsigned even without a U suffix).
+static bool safe_do_guard_imm(const BigConst& imm) {
+  return imm.valid && !imm.unsigned_suffix && !imm.overflow_i64 && imm.val >= 0 && imm.val <= 0x7fffffffLL;
+}
+
 GuardProof guard_proves_do_cond(const StructCtx& ctx, Str live_guard, Str var_name,
                                 const BigConst& init_val, Str init_rhs, Str cond, uint32_t depth) {
   GuardProof none{};
@@ -1518,7 +1553,7 @@ GuardProof guard_proves_do_cond(const StructCtx& ctx, Str live_guard, Str var_na
     }
     if (!bound.empty() && is_single_ident(bound)) {
       auto check_bound = [&](uint8_t op, const BigConst& imm) -> bool {
-        if (!imm.valid || imm.overflow_i64) return false;
+        if (!safe_do_guard_imm(imm)) return false;
         if (op == HEX_STRUCT_CMP_GT && imm.val >= init_val.val) return true;
         if (op == HEX_STRUCT_CMP_GE && imm.val >= init_val.val + 1LL) return true;
         if (c_cmp.op_code == HEX_STRUCT_CMP_NE && op == HEX_STRUCT_CMP_NE && imm.val == init_val.val) return true;
@@ -1544,11 +1579,11 @@ GuardProof guard_proves_do_cond(const StructCtx& ctx, Str live_guard, Str var_na
         (cR.eq(var_name) && (c_cmp.op_code == HEX_STRUCT_CMP_NE || c_cmp.op_code == HEX_STRUCT_CMP_LT) && l_is_0);
     if (cond_nz && gL.eq(clean_init)) {
       BigConst imm = parse_const_big(gR);
-      if (imm.valid && !imm.overflow_i64) {
+      if (safe_do_guard_imm(imm)) {
         if ((g_cmp.op_code == HEX_STRUCT_CMP_NE && imm.val == 0 && c_cmp.op_code == HEX_STRUCT_CMP_NE) ||
             (g_cmp.op_code == HEX_STRUCT_CMP_GT && imm.val >= 0) ||
             (g_cmp.op_code == HEX_STRUCT_CMP_GE && imm.val >= 1)) {
-          return {GuardProofKind::BoundVar, clean_init};
+          return {GuardProofKind::InitVar, clean_init};
         }
       }
     }
@@ -1638,10 +1673,13 @@ const IdentStats& StructCtx::get_ident_stats(const WorkRec* recs, uint32_t count
       while (pos < args->sig_params_len && args->sig_params_buf[pos] != '\0') ++pos;
       Str ptype{args->sig_params_buf + ts, pos - ts};
       ++pos;
-      if (!pname.empty() && ptype.find_char('*') < 0 &&
-          (ptype.find_c("int") >= 0 || ptype.find_c("long") >= 0 ||
-           ptype.find_c("unsigned") >= 0 || ptype.find_c("signed") >= 0)) {
-        if (IdentEntry* e = get_or_add(pname)) e->bits = type_bits(ptype);
+      if (pname.empty() || ptype.find_char('*') >= 0) continue;
+      if (IdentEntry* e = get_or_add(pname)) {
+        e->param_info = static_cast<uint16_t>(do_integer_info(ptype));
+        if (ptype.find_c("int") >= 0 || ptype.find_c("long") >= 0 ||
+            ptype.find_c("unsigned") >= 0 || ptype.find_c("signed") >= 0) {
+          e->bits = type_bits(ptype);
+        }
       }
     }
   }
