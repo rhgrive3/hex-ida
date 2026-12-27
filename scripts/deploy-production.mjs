@@ -1,3 +1,4 @@
+import { assertWorkersMain } from './write-deployment-identity.mjs';
 import { withOutputRollback } from './output-rollback.mjs';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -138,7 +139,7 @@ export function runPrebuild(run, root = repoRoot) {
   fs.mkdirSync(lock, { mode: 0o700 });
   try {
     fs.writeFileSync(resolve(lock, `parent-${process.pid}`), '', { flag: 'wx' });
-    const env = { ...process.env, HEX_PREBUILD_LOCK: lock };
+    const env = { ...process.env, HEX_PREBUILD_LOCK: lock, HEX_PRODUCTION_DEPLOY: '1' };
     return withOutputRollback(root, 'production', outputs.map(file => resolve(root, file)), () => {
       for (const [script, label] of [[userscriptBuilderPath, 'userscript'], [deploymentIdentityPath, 'deployment identity']]) {
         const result = run(process.execPath, [script], { cwd: root, stdio: 'inherit', env });
@@ -360,9 +361,10 @@ export function runProductionDeploy({
       const beforeDeploy = Buffer.from(readSnapshotSync(parentStableConfigPath));
       if (!beforeDeploy.equals(approvedBytes)) throw new Error('Production config snapshot changed after validation.');
 
-      // The worker entrypoint is handed to Wrangler through the locked directory
-      // inode, not through the writable workspace pathname that was validated.
-      const stableMainPath = `/proc/self/fd/${inheritedDirectoryFd}/${HANDOFF_ENTRY_NAME}`;
+      // #9356 (Wrangler subprocesses): the launcher uses fd 3 for IPC,
+      // and esbuild does not inherit the launcher's fds. Keep addressing
+      // the locked snapshots held by this process until spawnSync returns.
+      const deployDirectory = `/proc/${process.pid}/fd/${handoffDirectoryFd}`;
 
       const assetsCandidate = resolve(configRoot, approvedAssetsDirectory);
       let assetsEntry;
@@ -504,22 +506,22 @@ export function runProductionDeploy({
         const snapshotAssetsFd = openSync(handoffAssetsPath, assetsFlags);
         let snapshotAssetsPrimaryError = null;
         try {
-          const inheritedAssetsFd = 4;
-          const stableAssetsPath = `/proc/self/fd/${inheritedAssetsFd}`;
           const deploymentArgs = [
             wranglerPath,
             'deploy',
-            stableMainPath,
+            `${deployDirectory}/${HANDOFF_ENTRY_NAME}`,
             '--config',
-            stableConfigPath,
+            `${deployDirectory}/${HANDOFF_CONFIG_NAME}`,
             '--assets',
-            stableAssetsPath,
+            `/proc/${process.pid}/fd/${snapshotAssetsFd}`,
           ];
           const deploymentOptions = {
             ...childOptions,
             stdio: ['inherit', 'inherit', 'inherit', handoffDirectoryFd, snapshotAssetsFd],
           };
 
+          // Recheck after snapshotting: main can move while Wrangler's inputs are prepared.
+          assertWorkersMain(process.env);
           deploymentAttempted = true;
           const deployment = run(process.execPath, deploymentArgs, deploymentOptions);
           status = subprocessStatus(deployment, 'Wrangler deployment');

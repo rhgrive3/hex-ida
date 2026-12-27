@@ -1128,3 +1128,10 @@ test('#10212 manual IMP renames also disambiguate methods with no live hidden pa
   const result = applyWasmUserOverlay({pseudocode}, {arch:'arm64', notes});
   assert.equal(result.pseudocode, 'id -[Bag pair:with:](id a4, id a4_1)\n{\n    return [a4 pair:a4_1];\n}');
 });
+
+test('#10212 a generated operand suffix is independent of a commented selector', () => {
+  const pseudocode = 'id -[Bag last](id self, SEL _cmd)\n{\n    return [self /* key_1 */ key_1:_cmd];\n}';
+  const notes = {vars:new Map([['a1','key'], ['a2','key']])};
+  const result = applyWasmUserOverlay({pseudocode}, {arch:'arm64', notes});
+  assert.equal(result.pseudocode, 'id -[Bag last](id key, SEL key_1)\n{\n    return [key /* key_1 */ key_1:key_1];\n}');
+});

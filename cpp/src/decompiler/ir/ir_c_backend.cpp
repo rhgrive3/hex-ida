@@ -10869,6 +10869,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       discarded_read = !ins.dead && ins.op == OP_MEM_LOAD && !use_counts[i] &&
                        (ins.call_arg_flags & IR_MEM_DISPLAY_EVAL);
     }
+    // #10212 (void_aliases): param_count == 1 leaves only one possible X0.
+    // Its own rename/collision is allowed. A larger count means another
+    // binding changed, outside the receiver-only synthesis contract.
     for (uint32_t v = 0; discarded_read && v < name_table.var_count; ++v) {
       auto& param = name_table.vars[v];
       if (param.kind != IR_VAR_PARAM || param.slot != kSlotX0 || param.inst_idx >= inst_count ||

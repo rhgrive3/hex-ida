@@ -241,7 +241,10 @@ void cfstring() {
   slot[9] = '*';
   slot[10] = '/';
   assert(hex_engine_user_ctx_set_objc_slots(slot, sizeof(slot), 0) == HEX_ERR_INVALID_ARG);
+  // #10212: reject the malformed 0x4020 literal and discard the previous
+  // 0x4000 batch. Neither call may retain an annotation after rejection.
   assert(emit("entry", words).find("Controller") == std::string::npos);
+  assert(emit("entry", page).find("AppController") == std::string::npos);
 }
 
 void mixed_objc_slots() {
