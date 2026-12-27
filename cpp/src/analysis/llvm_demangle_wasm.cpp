@@ -171,13 +171,49 @@ inline int snprintf(char* buf, size_t cap, const char*, long double val) {
   hex::mem_copy(raw, &val, sizeof(long double));
   static constexpr char kHex[] = "0123456789abcdef";
   size_t pos = 0;
-  auto put = [&](char c) { if (pos + 1u < cap) buf[pos++] = c; };
+  auto put = [&](char c) {
+    if (pos + 1u < cap) buf[pos++] = c;
+    else hex_demangle_detail::g_print.overflowed = true;
+  };
+#if defined(__wasm__)
+  // #10201 (v6-oss-llvm-demangle.test.mjs): LLVM requests %LaL.
+  // wasm32 binary128 3fff8... is 0x1.8p+0L. Keep all 28 fraction
+  // nibbles in little-endian storage without rounding through double.
+  static_assert(sizeof(long double) == 16 && __LDBL_MANT_DIG__ == 113);
+  if (raw[15] & 0x80u) put('-');
+  const int exponent = ((raw[15] & 0x7f) << 8) | raw[14];
+  auto nibble = [&](int i) { return (raw[i / 2] >> (4 * (i % 2))) & 15; };
+  int low = 0;
+  while (low < 28 && nibble(low) == 0) ++low;
+  if (exponent == 0x7fff) {
+    const char* special = low == 28 ? "inf" : "nan";
+    while (*special) put(*special++);
+  } else {
+    put('0'); put('x'); put(exponent ? '1' : '0');
+    if (low < 28) {
+      put('.');
+      for (int i = 27; i >= low; --i) put(kHex[nibble(i)]);
+    }
+    const int power = exponent ? exponent - 16383 : (low == 28 ? 0 : -16382);
+    put('p'); put(power < 0 ? '-' : '+');
+    int magnitude = power < 0 ? -power : power;
+    char digits[5];
+    unsigned count = 0;
+    do {
+      digits[count++] = static_cast<char>('0' + magnitude % 10);
+      magnitude /= 10;
+    } while (magnitude);
+    while (count) put(digits[--count]);
+  }
+  put('L');
+#else
   put('0'); put('x');
   for (size_t i = sizeof(long double); i > 0u; --i) {
     const uint8_t b = raw[i - 1u];
     put(kHex[(b >> 4u) & 0xFu]);
     put(kHex[b & 0xFu]);
   }
+#endif
   buf[pos] = '\0';
   return static_cast<int>(pos);
 }

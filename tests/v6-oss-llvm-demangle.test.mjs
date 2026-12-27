@@ -149,6 +149,22 @@ try {
     return { status, len, nulByte, text };
   }
 
+  // #10201: wasm32 long double is binary128. Check the full 112-bit
+  // fraction, signed zero, extreme exponents and the LLVM literal suffix.
+  for (const [bits, value] of [
+    ['3fff8' + '0'.repeat(27), '0x1.8p+0L'],
+    ['8000' + '0'.repeat(28), '-0x0p+0L'],
+    ['0'.repeat(31) + '1', '0x0.' + '0'.repeat(27) + '1p-16382L'],
+    ['fffe' + 'f'.repeat(28), '-0x1.' + 'f'.repeat(28) + 'p+16383L'],
+    ['7fff' + '0'.repeat(28), 'infL'],
+    ['ffff8' + '0'.repeat(27), '-nanL'],
+  ]) {
+    const result = wasmDemangle('_Z1fILe' + bits + 'EEvv');
+    assert.equal(result.status, HEX_OK);
+    assert.equal(result.text, 'void f<' + value + '>()');
+    assert.equal(result.nulByte, 0);
+  }
+
   // 3. NULL / 0-length argument boundary tests
   assert.equal(ex.hex_demangle_detect_kind(0, 10), DEMANGLE_KIND.NONE);
   assert.equal(ex.hex_demangle_detect_kind(IN_PTR, 0), DEMANGLE_KIND.NONE);
