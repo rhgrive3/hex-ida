@@ -467,3 +467,27 @@ test('REG-INDEX-COLD a sparse class query leaves the full call histogram unalloc
   autoMap({...opts,...empty});
   assert.equal(empty.program._byCallTo,order);
 });
+
+test('REG-FEATURE-SOURCES: metadata is separate and the display cap does not truncate totals', async () => {
+  const { classifyFeaturesAndEngineAsync } = await import('../js/features.js');
+  const { createFeatureScanner } = await import('../js/analysis/auto-summary-wasm.js');
+  const strings = Array.from({ length: 203 }, (_, i) => ({ text: 'gacha_draw', addr: BigInt(i) }));
+  strings.push({ text: 'GADRewardedAd', addr: 301n }, { text: 'GADPresentation', addr: 302n },
+    { text: 'login_bonus', addr: 303n, region: { section: '__objc_classname' } },
+    { text: 'reward', addr: 304n, region: { section: '__objc_methname' } },
+    { text: 'ガチャ 報酬', addr: 305n });
+  const manual = await classifyFeaturesAndEngineAsync(strings, { chunkSize: 100 });
+  const gacha = manual.features.find(f => f.id === 'gacha');
+  assert.equal(gacha.matched, 204);
+  assert.equal(gacha.items.length, 200);
+  assert.equal(gacha.items[0].addr, 305n, 'late strongest hit must survive');
+  assert.equal(manual.count, 206);
+  assert.deepEqual(manual.metadata.map(f => f.items[0].addr), [303n, 304n]);
+  assert.equal(manual.features.some(f => f.id === 'login'), false);
+  const wasm = await classifyFeaturesAndEngineAsync(strings, { chunkSize: 100, scanner: createFeatureScanner() });
+  for (const perFeature of [0, 1]) {
+    const capped = await classifyFeaturesAndEngineAsync(strings, { perFeature, scanner: createFeatureScanner() });
+    assert.deepEqual(capped, await classifyFeaturesAndEngineAsync(strings, { perFeature }));
+  }
+  assert.deepEqual(wasm, manual);
+});

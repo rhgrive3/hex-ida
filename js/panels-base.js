@@ -39,7 +39,9 @@ import {
   functionStory, blockTitle, blockHeading, blockSummary, roleTag, buildOverlay,
   confidenceText, evidenceText, describeValue,
 } from './narrate.js';
-import { groupByFeature, detectEngine, classifyFeaturesAndEngineAsync } from './features.js';
+import { classifyFeaturesAndEngineAsync } from './features.js';
+import { createFeatureScanner } from './analysis/auto-summary-wasm.js';
+import { getEngineMode } from './core/hex-engine-bridge.js';
 import { SAMPLE_GUIDE } from './sample.js';
 import { GOALS, goalFromPreset, parseGoal, goalLabel } from './goals.js';
 import { rankCandidates, breakdown, reasonKind } from './rank.js';
@@ -580,6 +582,11 @@ function rawSection(app, sheet, res, name, region) {
 
      機能 → その機能の言葉（文字列）→ 使っている場所 → 関数 → 意味 */
 
+function featureCount(group) {
+  const n = group.items.length;
+  return pick(n + ' 件表示 / ' + group.matched + ' 件', n + ' shown / ' + group.matched + ' matched');
+}
+
 export function showFeatures(app) {
   const info = app.store.get('fileInfo');
   if (!info) { toast(t('err.openFirst')); return; }
@@ -619,16 +626,19 @@ export function showFeatures(app) {
       'Pick a feature, then a word, then the code that uses it.');
 
     const ul = list();
-    if (!index.features.length) {
+    status.textContent += ' ' + pick(index.count + ' 件の文字列（各項目は最大 200 件）。',
+      index.count + ' strings scanned. Up to 200 shown per group.');
+    if (index.partial) status.textContent += pick(' 走査途中の集計です。', ' Partial scan.');
+    if (!index.features.length && !index.metadata.length) {
       ul.append(tapRow(pick(
         '手がかりになる言葉が見つかりませんでした。文字列が暗号化・難読化されているか、' +
         'ゲームの中身が別のファイル（il2cpp など）にある可能性があります。',
         'No usable words were found — the strings may be obfuscated, or the game logic may live in another file.'),
         { disabled: true }));
     }
-    for (const f of index.features) {
+    for (const f of [...index.features, ...index.metadata]) {
       ul.append(tapRow(f.label, {
-        right: String(f.items.length),
+        right: featureCount(f),
         sub: f.items.slice(0, 2).map((i) => '「' + trimText(i.text, 28) + '」').join('  '),
         onTap: () => { sheet.close(); showFeatureWords(app, f); },
       }));
@@ -640,7 +650,10 @@ export function showFeatures(app) {
       'A nearby word does not prove what the function is for — treat this as a place to start looking.'), 'sub'));
   };
 
-  if (app.featureIndex) { render(app.featureIndex); return; }
+  if (app.featureIndex && app.featureIndex.source === app.stringIndex && !app.featureIndex.partial) {
+    render(app.featureIndex);
+    return;
+  }
 
   const progress = (p) => {
     if (!p.all) return;
@@ -658,13 +671,15 @@ export function showFeatures(app) {
     if (activeRequest === req) activeRequest = null;
     if (!isCurrent()) return;
     const index = await classifyFeaturesAndEngineAsync(strings, {
+      scanner: getEngineMode() === 'js' ? null : createFeatureScanner(),
       signal: controller.signal,
       onProgress: (done, all) => {
         if (all && isCurrent()) fill.style.width = Math.min(100, Math.round((done / all) * 100)) + '%';
       },
     });
     if (!isCurrent()) return;
-    app.featureIndex = index;
+    index.partial = strings?.complete === false || !!strings?.truncated;
+    if (strings === app.stringIndex) app.featureIndex = { ...index, source: strings };
     render(index);
   }).catch((err) => {
     if (!isCurrent() || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') return;
@@ -680,15 +695,17 @@ function collectStrings(app, onProgress) { return app.ensureStrings(onProgress);
 /** ある機能に属する言葉の一覧。 */
 function showFeatureWords(app, feature) {
   const sheet = new Sheet(feature.label);
-  sheet.body.append(el('div', 'hint', pick(
+  if (feature.matched != null) sheet.body.append(el('div', 'hint', featureCount(feature)));
+  if (feature.id?.startsWith('__objc_')) sheet.body.append(para(feature.id));
+  else sheet.body.append(el('div', 'hint', pick(
     'この機能に関係のありそうな言葉です。上にあるものほど手がかりとして濃いものです。\n' +
     '言葉を選ぶと、それを使っている場所を探します。',
     'Words that look related to this feature, strongest first. Pick one to find the code that uses it.')));
   const ul = list();
-  for (const item of feature.items.slice(0, 150)) {
+  for (const item of feature.items) {
     ul.append(tapRow(trimText(item.text, 60), {
       sub: addrHex(item.addr),
-      right: item.score >= 0.75 ? '●' : item.score >= 0.5 ? '◐' : '○',
+      right: item.score == null ? '' : item.score >= 0.75 ? '●' : item.score >= 0.5 ? '◐' : '○',
       onTap: () => { sheet.close(); showXrefs(app, item.addr); },
     }));
   }
