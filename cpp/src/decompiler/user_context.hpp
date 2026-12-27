@@ -173,6 +173,7 @@ struct CallProtoEntry {
   bool leaf_evidence;  // Set only by analysis of the target body, never by external flags.
   uint8_t arg_kinds[HEX_USER_CTX_MAX_CALL_PROTO_ARGS];
   uint8_t leaf_gp_writes;  // Bits 1..7, meaningful only with leaf_evidence.
+  uint8_t leaf_gp_defined;  // Subset of leaf_gp_writes defined on all paths.
 };
 
 // Freestanding, zero-heap, trivially zero-initializable per-decompile user context.
@@ -288,7 +289,8 @@ struct UserDecompileContext {
       const uint8_t* arg_kinds,
       uint32_t arg_kinds_len,
       bool leaf_evidence = false,
-      uint8_t leaf_gp_writes = 0u);
+      uint8_t leaf_gp_writes = 0u,
+      uint8_t leaf_gp_defined = 0u);
 
   // Accessors for function-level overrides and option flags.
   bool has_func_name() const { return func_name_len > 0u; }

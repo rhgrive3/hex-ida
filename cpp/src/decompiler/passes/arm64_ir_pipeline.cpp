@@ -359,6 +359,7 @@ static bool fill_proto_from_entry(
   out->callee_inferred = inferred && pe->leaf_evidence;
   out->caller_inferred = inferred && !out->callee_inferred;
   out->leaf_gp_writes = pe->leaf_gp_writes;
+  out->leaf_gp_defined = pe->leaf_gp_defined;
   return true;
 }
 
@@ -657,7 +658,7 @@ bool resolve_known_library_call_proto(
 // the stale X2 from a preceding buffer copy. Count the actual register
 // inputs of a word leaf with a private, balanced spill frame.
 static uint32_t spilled_word_inputs(const uint32_t* words, const ir::DecInsn* dec, uint32_t n,
-                                    bool diamond, uint8_t& gp_writes, bool& possible_pair) {
+                                    bool diamond, uint8_t& gp_writes, uint8_t& gp_defined) {
   using namespace hex::decompiler::ir;
   if (n < 3u || dec[0].kind != DEC_SP_ADD_IMM || dec[n - 1u].kind != DEC_SP_ADD_IMM)
     return 0u;
@@ -720,7 +721,9 @@ static uint32_t spilled_word_inputs(const uint32_t* words, const ir::DecInsn* de
   // REG-ARM64-DIAMOND-PAIR (test_word_diamond): X1 can be a result
   // only when both paths define it. A name conveys no result shape.
   if (diamond && (!alternate || inputs != 1u)) return 0u;
-  possible_pair = (fallthrough_written & written & 2u) != 0u;
+  // #10208 (test_word_diamond): the union clobbers incoming registers,
+  // but only the intersection can supply independent Swift return pieces.
+  gp_defined = static_cast<uint8_t>((diamond ? fallthrough_written & written : written) & 0xfeu);
   if (!slots || !(written & 1u) || !inputs || inputs > 0xffu || (inputs & (inputs + 1u))) return 0u;
   uint32_t count = 0u;
   for (; inputs; inputs >>= 1u) ++count;
@@ -759,16 +762,16 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
       fn.ret_abi_ambiguous || !fn.has_ret_val) return HEX_ERR_UNSUPPORTED;
 
   uint8_t gp_writes = 0u;
-  bool possible_pair = false;
-  if (const uint32_t count = spilled_word_inputs(words, fn.dec, n, diamond, gp_writes, possible_pair)) {
+  uint8_t gp_defined = 0u;
+  if (const uint32_t count = spilled_word_inputs(words, fn.dec, n, diamond, gp_writes, gp_defined)) {
     // REG-ARM64-SPILL-TAIL (test_spilled_word_leaf): reading an untouched
     // X1 after BL consumes its original value. A load into W1, however,
     // can provide a second result. Keep preservation separate from arity.
     uint8_t kinds[8]{};
     for (uint32_t i = 0u; i < count; ++i) kinds[i] = PK_UINT;
     // Let the caller establish whether the second result is used.
-    const auto result = diamond && !possible_pair ? RET_UINT : RET_NONE;
-    return ctx.add_call_proto(addr, count, result, kCallProtoInferred, kinds, count, true, gp_writes);
+    const auto result = diamond && !(gp_defined & 2u) ? RET_UINT : RET_NONE;
+    return ctx.add_call_proto(addr, count, result, kCallProtoInferred, kinds, count, true, gp_writes, gp_defined);
   }
   if (diamond) return HEX_ERR_UNSUPPORTED;
 

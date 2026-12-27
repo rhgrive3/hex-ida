@@ -186,6 +186,7 @@ struct CallPrototype {
   bool library_proto = false;  // Resolved by the known library signature table.
   bool name_only = false;      // User label matched the table without a declaration.
   uint8_t leaf_gp_writes = 0u;  // Possible writes to X1..X7 in an analyzed leaf.
+  uint8_t leaf_gp_defined = 0u;  // Written on every return path.
 };
 
 struct AbiPiece {

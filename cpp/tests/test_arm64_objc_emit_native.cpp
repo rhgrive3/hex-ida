@@ -79,7 +79,8 @@ void test_word_diamond() {
   hex_engine_user_ctx_reset();
   assert(hex_engine_user_ctx_add_name(target, "combine", 7u) == HEX_OK);
   assert(hex_engine_user_ctx_infer_arm64_leaf(target, pair, 15u) == HEX_OK);
-  for (uint32_t flags : {uint32_t(HEX_EMIT_FLAG_FOLD_GLOBALS), uint32_t(HEX_EMIT_FLAG_RECOMPILE_C)}) {
+  for (uint32_t flags : {uint32_t(HEX_EMIT_FLAG_FOLD_GLOBALS), uint32_t(HEX_EMIT_FLAG_RECOMPILE_C),
+                         uint32_t(HEX_EMIT_FLAG_SWIFT_ABI)}) {
     uint32_t use[] = {0xa9bf7bfdu, 0x52800081u, 0x12800000u, 0x97ffff88u,
                       0x8b010000u, 0xa8c17bfdu, 0xd65f03c0u};
     assert(hex_engine_decompile_arm64(use, 7u, 0xb0c, "entry", 5u, flags) == HEX_OK);
@@ -89,6 +90,21 @@ void test_word_diamond() {
     use[4] = 0x8b020000u;  // ADD X0,X0,X2
     assert(hex_engine_decompile_arm64(use, 7u, 0xb0c, "entry", 5u, flags) == HEX_ERR_UNSUPPORTED);
   }
+  // #10208: a Swift triple is still possible if both arms define X2.
+  uint32_t triple[16]{};
+  std::memcpy(triple, pair, 13u * sizeof(uint32_t));
+  triple[10] = 0x14000004u;  // B to the shared frame teardown
+  triple[13] = 0x528000c2u;  // MOV W2,#6
+  triple[14] = pair[13];
+  triple[15] = pair[14];
+  hex_engine_user_ctx_reset();
+  assert(hex_engine_user_ctx_add_name(target, "combine", 7u) == HEX_OK);
+  assert(hex_engine_user_ctx_infer_arm64_leaf(target, triple, 16u) == HEX_OK);
+  const uint32_t use_third[] = {0xa9bf7bfdu, 0x52800081u, 0x12800000u, 0x97ffff88u,
+                                0x8b020000u, 0xa8c17bfdu, 0xd65f03c0u};
+  assert(hex_engine_decompile_arm64(use_third, 7u, 0xb0c, "entry", 5u, HEX_EMIT_FLAG_SWIFT_ABI) == HEX_OK);
+  const std::string swift(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  assert(swift.find("hex_ret_gp3_t") != std::string::npos && swift.find(".r2") != std::string::npos);
   hex_engine_user_ctx_reset();
   assert(hex_engine_user_ctx_add_name(target, "clamp_hp", 8u) == HEX_OK);
   auto reject = [&](unsigned i, uint32_t word) {

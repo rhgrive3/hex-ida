@@ -10321,7 +10321,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         // REG-ARM64-DIAMOND-PAIR (test_word_diamond): a word leaf can
         // define X1 on both arms and write X2 on only one. AAPCS64
         // cannot represent that X2 read as a third GP return piece.
-        if (site && site->callee_inferred && !naming_cfg.is_swift_abi && (gp_mask & ~2u)) {
+        // #10208: Swift allows more pieces, but X2 written on just one
+        // branch still depends on its incoming value on the other branch.
+        if (site && site->callee_inferred &&
+            ((gp_mask & ~site->leaf_gp_defined) || (!naming_cfg.is_swift_abi && (gp_mask & ~2u)))) {
           res.unsupported_gp_return = true;
           ++res.unhandled_op_count;
           return res;
