@@ -84,7 +84,6 @@ export function computeRepoFacts(repoRoot = DEFAULT_ROOT) {
       'G-ORDER (tools/validation/phase-order.mjs)',
       'G-EVIDENCE (tools/validation/ledger-evidence.mjs)',
       'G-GENERATED (tools/validation/generated-output-policy.mjs)',
-      'G-RED-FREEZE (tools/validation/red-main-freeze.mjs)',
       'G-SILENT (tools/validation/silent-catch-owners.mjs)',
       'runtime-size-gate (tools/validation/runtime-size-gate.mjs)',
     ],

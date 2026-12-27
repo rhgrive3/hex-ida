@@ -15,8 +15,7 @@ on:
       - 'js/viewer.js'
       - 'js/graphview.js'
       # REG-UI-ENGINE-PATHS: the generated train changes only the engine, and the
-      # UI shows its output. Without these a red run stayed the newest push
-      # verdict of G-RED-FREEZE after the train had fixed it (#10171).
+      # UI shows its output. Test changes to the engine itself (#10171).
       - 'wasm/**'
       - 'js/core/hex-engine-wasm.js'
       - 'tests/browser.mjs'

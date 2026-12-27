@@ -16,7 +16,7 @@ writes main. Retries verify and reuse identical existing branch trees.
 ### Fewer, equally strict trains
 
 - **Publication is daily or manual (CI-TRAIN-DAILY).** A main push still plans,
-  builds and stages the projection in the `sync` job, which G-RED-FREEZE reads,
+  builds and stages the projection in the `sync` job,
   but it opens no PR. The daily schedule or a manual dispatch of
   `Generated userscript main sync` publishes the then-current main. A generated
   merge therefore puts open PRs behind main at most once per publication. The
@@ -68,15 +68,8 @@ boundary. The repository owner must explicitly activate that boundary
 after proving the new train works. No branch protection changes are made.
 
 Manual workflow dispatch on main provides publication recovery without a
-schedule. A publishing failure is visible as a failed `publish` job, but does
-not turn the independently verified `sync` job red in G-RED-FREEZE. Rerun
-failed publishing jobs or dispatch on current main to recover publication.
-If `sync` itself failed on a main push, dispatch does not replace push-history
-evidence: rerun that push workflow (on the current main revision) or wait for
-a newer successful main push. The release workflow re-evaluates all required
-main jobs before rerunning freeze-only PR failures, including after a generated
-sync workflow completes with a publishing failure. A completed manual main
-sync dispatch can also wake this re-evaluation; it does not replace required
-push-history evidence. A full rerun can rebuild
+schedule. Investigate a failed `sync` on main independently of open PRs.
+A failed `publish` job can be retried without invalidating a successful
+`sync`. A full rerun can rebuild
 after interruption, so the guarantee is one canonical publication per source
 SHA, not exactly-once CPU execution.
