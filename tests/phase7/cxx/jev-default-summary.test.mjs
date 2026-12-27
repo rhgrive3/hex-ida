@@ -72,6 +72,13 @@ with tempfile.TemporaryDirectory() as tmp:
         with zipfile.ZipFile(kw['stdout'], 'w') as archive:
             archive.writestr('case', 'ok')
     m.subprocess.run = download
+    # #10196: a killed writer can leave both a directory and a lock file.
+    (root / 'result.pending').mkdir()
+    with (root / 'result.lock').open('a+b') as lock:
+        m.fcntl.flock(lock, m.fcntl.LOCK_EX | m.fcntl.LOCK_NB)
+        try: m.main(1, root)
+        except BlockingIOError: pass
+        else: raise AssertionError('concurrent download was allowed')
     m.main(1, root)
     assert (root / 'result/case').read_text() == 'ok'
 `], { cwd: new URL('../../../', import.meta.url) });

@@ -3,6 +3,7 @@
 Usage: python scripts/download-jev-action-evidence.py RUN_ID PERSISTENT_DEST
 Names are display labels; run and artifact IDs are the storage identity.
 """
+import fcntl
 import hashlib
 import json
 import os
@@ -75,14 +76,13 @@ def main(run_id, root):
                     or receipt.get('zipSha256') != hashlib.sha256(archive_file.read_bytes()).hexdigest():
                 raise ValueError('prior artifact receipt does not bind downloaded bytes')
             continue
-        # CLI-R6-001: reserve the ID before download and remove only our own
-        # staging area on failure. No partial extraction can block a retry.
-        pending_destination = destination.with_name(destination.name + '.pending')
-        pending_destination.mkdir(exist_ok=False)
-        try:
+        # CLI-R6-001 / #10196: the OS releases this lock even on SIGKILL.
+        # Keep its inode stable and never reuse another attempt's scratch.
+        with destination.with_suffix('.lock').open('a+b') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if destination.exists():
                 raise ValueError('another writer published this artifact')
-            with tempfile.TemporaryDirectory(dir=pending_destination) as tmp:
+            with tempfile.TemporaryDirectory(prefix=destination.name + '.pending-', dir=destination.parent) as tmp:
                 pending_archive = Path(tmp) / 'evidence.zip'
                 extraction = Path(tmp) / 'contents'
                 extraction.mkdir()
@@ -98,8 +98,6 @@ def main(run_id, root):
                     'zipSha256': hashlib.sha256(pending_archive.read_bytes()).hexdigest()})
                 os.replace(pending_archive, archive_file)
                 os.replace(extraction, destination)
-        finally:
-            pending_destination.rmdir()
         print(artifact_id, artifact['name'], flush=True)
 
 
