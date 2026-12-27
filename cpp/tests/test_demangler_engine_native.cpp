@@ -77,6 +77,21 @@ void check_part3_demanglers() {
   pointers += "H@Z";
   check_symbol({pointers.c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
 
+  // #10201: simple template names and first class arguments end at @.
+  // Type prefixes following the identifier must still consume the budget.
+  for (const char letter : std::string("PQRSAB")) {
+    const std::string id(160, letter);
+    check_symbol({("??$" + id + "@H@@YAXH@Z").c_str(),
+                  ("void __cdecl " + id + "<int>(int)").c_str()}, HEX_OK);
+    check_symbol({("?f@@YAXV?$" + id + "@H@@@Z").c_str(),
+                  ("void __cdecl f(class " + id + "<int>)").c_str()}, HEX_OK);
+    check_symbol({("??$foo@V" + id + "@@@@YAXH@Z").c_str(),
+                  ("void __cdecl foo<class " + id + ">(int)").c_str()}, HEX_OK);
+  }
+  std::string template_ptrs = "??$foo@";
+  for (int i = 0; i < 65; ++i) template_ptrs += "PA";
+  check_symbol({(template_ptrs + "H@@YAXH@Z").c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
+
   // C3-C03: the last escape fits exactly, or is truncated by one byte.
   const char* legacy = "_ZN3foo7bar$LT$17h0123456789abcdefE";
   check_symbol({legacy, "foo::bar<"}, HEX_OK);

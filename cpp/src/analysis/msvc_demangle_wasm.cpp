@@ -667,13 +667,38 @@ static bool is_msvc_nesting_safe(const uint8_t* p, uint32_t len) {
   uint32_t ptr_total = 0u;
   bool after_sep = false;
 
+  // #10201 (check_part3_demanglers): ??$<160 P's>@H@@YAXH@Z names
+  // a template, not 160 pointers. Only skip a complete simple identifier
+  // where demangleUnqualifiedSymbolName/TypeName requires a name. Digits
+  // at the start are backreferences, and '?' can introduce another template.
+  auto name_end = [&](uint32_t start) {
+    uint32_t j = start;
+    for (; j < len; ++j) {
+      const uint8_t c = p[j];
+      if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') continue;
+      if (j != start && c >= '0' && c <= '9') continue;
+      break;
+    }
+    return j < len && p[j] == '@' ? j : start;
+  };
+
   for (uint32_t i = 0u; i < len; ++i) {
     const uint8_t c = p[i];
     if (c == '?' && i + 1u < len && p[i + 1u] == '$') {
       ++tmpl_depth;
       ++tmpl_total;
       if (tmpl_depth > kMaxMsvcDepth || tmpl_total > kMaxMsvcTemplateTotal) return false;
-      ++i;
+      const uint32_t start = i + 2u;
+      uint32_t end = name_end(start);
+      // The first argument may itself start with a named class/struct/union.
+      // Leave the closing @ for the separator logic, including adjacent @@.
+      if (end != start && end + 1u < len &&
+          (p[end + 1u] == 'V' || p[end + 1u] == 'U' || p[end + 1u] == 'T')) {
+        const uint32_t arg = end + 2u;
+        const uint32_t arg_end = name_end(arg);
+        if (arg_end != arg) end = arg_end;
+      }
+      i = end - 1u;
       continue;
     }
     if (c == '@' && i + 1u < len && p[i + 1u] == '@') {
