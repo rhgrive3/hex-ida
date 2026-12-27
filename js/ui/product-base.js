@@ -7236,7 +7236,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     refreshHint();
   };
   const openDropdownItem = (item, { toCode = false } = {}) => {
-    if (!item) return;
+    if (!item || app.store?.get?.('fileLoading')) return;
     hideResults();
     input.blur();
     clearAfterDispatch(item, dispatchOmniboxItem(item, { ...dispatchCtx, toCode }));
@@ -7369,6 +7369,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   });
 
   const refreshDropdown = async () => {
+    if (app.store?.get?.('fileLoading')) { hideResults(); return; }
     const serial = ++dropdownSerial;
     dropdownController?.abort?.('dropdown-superseded');
     dropdownController = null;
@@ -7426,7 +7427,17 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   });
   // REG-10194-LIVE-SEARCH: a query typed while the binary opens can
   // initially match just strings. Refresh when the method names arrive.
-  const unsubscribeSymbols = app.store?.subscribe?.((_state, patch) => {
+  const unsubscribeSearch = app.store?.subscribe?.((_state, patch) => {
+    // REG-OMNIBOX-LOADING / SWITCH (issue-bainary-L3-omnibox.test.mjs):
+    // the old string scan can finish while backend.open is pending.
+    if (patch && (patch.fileLoading === true || 'file' in patch)) {
+      cancelPendingSubmit();
+      hideResults();
+      if (!('file' in patch)) return; // keep the query if opening fails
+      input.value = '';
+      refreshHint();
+      return;
+    }
     if (document.activeElement !== input || !input.value.trim() || results.hidden || activeIndex > 0) return;
     if (patch && ('symbolsGen' in patch || 'symbolsReady' in patch)) scheduleDropdown();
   });
@@ -7470,6 +7481,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     cancelPendingSubmit();
+    if (app.store?.get?.('fileLoading')) { hideResults(); return; }
     const mySerial = submitSerial;
     const rawValue = input.value;
     const rawTrimmed = rawValue.trim();
@@ -7487,7 +7499,13 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     }
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     submitController = controller;
-    const res = await buildOmniboxCandidates(app, rawValue, { ...candidateDeps(), ...(controller ? { signal: controller.signal } : {}) });
+    let res;
+    try {
+      res = await buildOmniboxCandidates(app, rawValue, candidateDeps(controller?.signal));
+    } catch (error) {
+      if (controller?.signal.aborted) return;
+      throw error;
+    }
     if (mySerial !== submitSerial || controller?.signal?.aborted) return;
     submitController = null;
     const top = res?.items?.[0];
@@ -7505,7 +7523,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   };
   const destroy = () => {
     cancelPendingSubmit();
-    unsubscribeSymbols?.();
+    unsubscribeSearch?.();
     hideResults();
     document.removeEventListener('pointerdown', onDocPointerDown);
     window.removeEventListener('resize', onViewportOmniboxSync);

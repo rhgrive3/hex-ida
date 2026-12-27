@@ -409,6 +409,93 @@ test('installCommandCenter: Dropdown Top Item, Enter, and Go button agree across
   }
 });
 
+test('REG-OMNIBOX-SWITCH: file changes retire the active option and a pending submit', async (t) => {
+  const dom = setupMockDom();
+  try {
+    const { installCommandCenter } = await import('../../js/ui/product-base.js');
+    const { Store } = await import('../../js/state.js');
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const app = createSyntheticApp([]);
+    const host = new MockElement();
+    const routes = [];
+    app.store = new Store();
+    const open = () => app.store.set({ file: { name: 'same.bin' }, fileInfo: { name: 'same.bin' } });
+    open();
+    const cc = installCommandCenter(app, { navigate: url => routes.push(url) }, { register() {} }, host, () => null);
+    const form = host.querySelector('.ui-command-center');
+    const list = host.querySelector('.ui-command-results');
+    cc.input.focus();
+    cc.input.value = '> settings';
+    await cc.input.dispatchEvent('input');
+    t.mock.timers.tick(80);
+    assert.ok(list.children.length);
+    app.store.set({ symbolsReady: true });
+    assert.equal(cc.input.value, '> settings');
+    open();
+    assert.equal(cc.input.value, '');
+    assert.equal(form.dataset.intent, 'empty');
+    assert.equal(list.hidden, true);
+    assert.equal(list.children.length, 0);
+    assert.equal(cc.input.getAttribute('aria-activedescendant'), null);
+    await form.dispatchEvent('submit');
+    assert.deepEqual(routes, []);
+
+    cc.input.value = '> settings';
+    const pending = form.dispatchEvent('submit');
+    open();
+    cc.input.value = 'new query';
+    await pending;
+    assert.deepEqual(routes, []);
+    assert.equal(cc.input.value, 'new query');
+    cc.destroy();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('REG-OMNIBOX-LOADING: a pending jump retires before or after the replacement file arrives', async () => {
+  const dom = setupMockDom();
+  try {
+    const { installCommandCenter } = await import('../../js/ui/product-base.js');
+    const { Store } = await import('../../js/state.js');
+    const app = createSyntheticApp([]);
+    const host = new MockElement();
+    const routes = [];
+    app.store = new Store();
+    const publish = () => app.store.set({ file: {}, fileInfo: { name: 'next.bin' } });
+    publish();
+    const cc = installCommandCenter(app, { navigate: url => routes.push(url) }, { register() {} }, host, () => null);
+    const form = host.querySelector('.ui-command-center');
+    for (const publishFirst of [false, true]) {
+      let started, release;
+      const scanning = new Promise(resolve => { started = resolve; });
+      app.ensureStrings = () => new Promise(resolve => { release = resolve; started(); });
+      cc.input.value = 'calc_dama';
+      const pending = form.dispatchEvent('submit');
+      await scanning;
+      app.store.set({ fileLoading: true });
+      if (publishFirst) publish();
+      release([]);
+      await pending;
+      assert.deepEqual(routes, []);
+      if (!publishFirst) publish();
+      app.store.set({ fileLoading: false });
+      assert.equal(cc.input.value, '');
+    }
+    app.ensureStrings = async () => [];
+    app.store.set({ fileLoading:true });
+    cc.input.value = 'calc_dama';
+    await form.dispatchEvent('submit');
+    assert.deepEqual(routes, [], 'Enter while opening cannot navigate the previous binary');
+    app.store.set({ fileLoading:false });
+    await form.dispatchEvent('submit');
+    assert.deepEqual(routes, ['/function/8192/pseudocode']);
+    cc.destroy();
+  } finally {
+    dom.restore();
+  }
+});
+
 test('omnibox saved labels: match displayed ID prefixes as well as compact forms', async () => {
   const { bookmarkLabel } = await import('../../js/ui/product-base.js');
   const rows = [{ addr: '0042' }, { addr: 43n, name: 'Citrus' }, { addr: 42 }, { addr: 0x20000000000001n }];
