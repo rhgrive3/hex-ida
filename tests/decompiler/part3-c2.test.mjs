@@ -99,6 +99,38 @@ test('C2-003 literal loads kill only their own bank and prefetch only reads its 
   scan([0xf8e10040, readX0], 6); // LDADDAL X1,X0,[X2] reads X1 and writes X0
 });
 
+test('#10201 LDR literal and LSE decode agree with both ARM64 entry scanners', () => {
+  // Route both banks through a later read so missing destination kills
+  // are visible even when the load itself has no register inputs.
+  const check = (w, gpRead, gpWrite, fpWrite) => {
+    const { gpRead: gp, fpRead: fp, gpWrite: x, fpWrite: d } = decodeRegUsage(w);
+    assert.equal(classifyInsn(w), INSN_CLASS.LOAD, w.toString(16));
+    assert.deepEqual([gp, fp, x, d], [gpRead, 0, gpWrite, fpWrite], w.toString(16));
+    scan([w, 0x91000400, 0x1e602800], gp | (1 & ~x), fp | (1 & ~d));
+  };
+  for (let size = 0; size < 3; size++) {
+    check((0x18000080 | (size << 30)) >>> 0, 0, 1, 0);
+    check((0x1c000080 | (size << 30)) >>> 0, 0, 0, 1);
+  }
+  for (let size = 0; size < 4; size++) {
+    for (let ordering = 0; ordering < 4; ordering++) {
+      for (let op = 0; op <= 8; op++) {
+        const opBits = 0x38200000 | (size << 30) | (ordering << 22) | (op << 12);
+        // JS reports the highest input. Rotate X7 through each role so a
+        // missing source, base or destination kill changes that count.
+        for (const [src, base, dst] of [[7, 2, 0], [1, 7, 0], [1, 2, 7]]) {
+          const w = (opBits | (src << 16) | (base << 5) | dst) >>> 0;
+          const reads = (1 << src) | (1 << base);
+          const usage = decodeRegUsage(w);
+          assert.equal(classifyInsn(w), INSN_CLASS.LOAD);
+          assert.deepEqual([usage.gpRead, usage.gpWrite], [reads, 1 << dst]);
+          scan([w, (0x91000400 | (dst << 5)) >>> 0], reads);
+        }
+      }
+    }
+  }
+});
+
 function abi(name, expected) {
   const result = both(() => lookupCallAbiWasm(name));
   assert.deepEqual(result && [result.retKind, result.fixedIntArgs, result.fixedFpArgs,
