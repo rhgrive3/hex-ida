@@ -528,10 +528,14 @@ export class NoteStore {
     }
   }
 
-  async saveAsync({ replace = false } = {}) {
+  async saveAsync({ replace = false, pendingImport = null } = {}) {
     if (!this._useIdb) return this.save({ replace });
-    const ok = this.save({ replace });
+    const ok = this.save({ replace, pendingImport });
     if (!ok) return false;
+    if (pendingImport) {
+      await this._idbQueue;
+      return pendingImport.committed === true;
+    }
     await this.flush();
     return this.lastSaveError == null;
   }
@@ -1395,10 +1399,43 @@ export class NoteStore {
     return false;
   }
 
-  save({ replace = false } = {}) {
+  // #10217: persist a detached import under the same writer as ordinary
+  // edits. A subsequent edit must never be cleared by this completion.
+  _queueImport(request) {
+    const rev = this._revCounter;
+    const current = () => !this._disposed && rev === this._revCounter && request.isCurrent();
+    const generation = nextNoteGeneration();
+    const { names, comments, vars, types, structs } = request.delta;
+    const snapshot = { v:2, generation, names, comments, vars, types, structs:structs || [] };
+    this._queueIdbWrite(async () => {
+      if (!current()) return;
+      const result = await this._idb.replaceStore(this.id, snapshot,
+        { replace:true, guard:current, expectedRevision:this._idbRevision });
+      if (!current()) {
+        // The change may race the transaction's completion event. Restore
+        // the live edits only if no other writer has advanced the revision.
+        return this._idb.replaceStore(this.id, this._snapshotObject(),
+          { replace:true, guard:() => true, expectedRevision:result.revision });
+      }
+      this._snapshotGeneration = generation;
+      this._snapshotState = SNAPSHOT_VALID;
+      this._localDirty.clear();
+      this._updateIdbRevision(result.revision);
+      request.committed = request.publish(true);
+      const next = ++this._revCounter;
+      this._broadcastSync({ op:'save', replace:true, generation, rev:next, idbRev:result.revision });
+      this._writePing(next, result.revision);
+      this._notifyChange('save');
+      return result;
+    });
+    return true;
+  }
+
+  save({ replace = false, pendingImport = null } = {}) {
     if (!this.id) return this._saveFailure('NO_ID');
     if (this.memoryOnly) return this._commitInMemory('save');
     if (this._useIdb) {
+      if (replace && pendingImport) return this._queueImport(pendingImport);
       const generation = nextNoteGeneration();
       const rev = ++this._revCounter;
       const snapshot = this._snapshotObject(generation);

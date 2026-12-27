@@ -3688,7 +3688,7 @@ export class App {
     };
   }
 
-  _applyDeltaRecord(record, { restoreNavigation = true, mergeExisting = false, replaceRawChoice = false } = {}) {
+  _applyDeltaRecord(record, { restoreNavigation = true, mergeExisting = false, replaceRawChoice = false, notesPersisted = false } = {}) {
     if (!record || typeof record !== 'object' || !record.delta) return false;
     this._applyingDelta = true;
     try {
@@ -3711,8 +3711,8 @@ export class App {
             if (mergeExisting) for (const [key, value] of entries) map.set(key, value);
           }
           notes.structs = Array.isArray(delta.structs) ? delta.structs.slice() : [];
-          notes.dirty = true;
-          const saved = notes.id && notes.save({ replace: !mergeExisting });
+          notes.dirty = !notesPersisted;
+          const saved = notesPersisted || (notes.id && notes.save({ replace: !mergeExisting }));
           if (!saved && !mergeExisting) return false;
           rollback = false;
         } finally {
@@ -4086,19 +4086,33 @@ export class App {
         return { ok: false, error: 'delta-preview-changed' };
       }
     }
-    if (!this._applyDeltaRecord(parsed.record, {
-      restoreNavigation: true,
-      // REG-DEVICE-RAW-IMPORT (workbench-columns.browser): only an explicit
-      // import for these bytes may override a choice made while loading.
-      replaceRawChoice: Boolean(expectedSha256 && parsed.record.fingerprint?.sha256 === expectedSha256),
-    })) {
+    const publish = (notesPersisted) => {
+      if (!this._applyDeltaRecord(parsed.record, {
+        restoreNavigation: true, notesPersisted,
+        // REG-DEVICE-RAW-IMPORT (workbench-columns.browser): only an explicit
+        // import for these bytes may override a choice made while loading.
+        replaceRawChoice: Boolean(expectedSha256 && parsed.record.fingerprint?.sha256 === expectedSha256),
+      })) return false;
+      this._deltaReadyEpoch = epoch;
+      this._deltaReadySlice = slice;
+      // REG-IMPORT-HISTORY: clear at publication, before any further await.
+      this.clearUndoHistory();
+      return true;
+    };
+    // #10217 (wave5-app-panels-provenance.test.mjs): a queued write can
+    // still fail. Keep the current maps, bookmarks and history live while
+    // the detached replacement is pending, even on a same-file import.
+    if (notes._useIdb) {
+      const reviewed = stableStringify(current);
+      const architecture = this.store.get('architecture');
+      const isCurrent = () => epoch === this.backend.gen && slice === this.store.get('sliceIndex')
+        && notes === this.notes && !this.store.get('fileLoading')
+        && architecture === this.store.get('architecture') && reviewed === stableStringify(this._captureDeltaRecord().delta);
+      const saved = await notes.saveAsync({ replace:true, pendingImport:{ delta:parsed.record.delta, isCurrent, publish } });
+      if (!saved) return { ok:false, error:isCurrent() ? notes.lastSaveError?.code || 'STORAGE_ERROR' : 'delta-preview-changed' };
+    } else if (!publish(false)) {
       return { ok: false, error: notes.lastSaveError?.code || 'STORAGE_ERROR' };
     }
-    this._deltaReadyEpoch = epoch;
-    this._deltaReadySlice = slice;
-    // REG-IMPORT-HISTORY: never replay a previous snapshot's edits on the
-    // replacement. Clear before awaiting the save so new edits remain undoable.
-    this.clearUndoHistory();
     await this.flushDeltaSave();
     this.workspace?.autosave?.();
     this.viewer?.setSymbols?.(this.symbols);
