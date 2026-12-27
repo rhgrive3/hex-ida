@@ -196,6 +196,40 @@ async function loadDataSlotsForApp(app, addresses, options = {}) {
   try { return await loadDataSlots(file, sliceIndex, addresses, options); } catch { return new Map(); }
 }
 
+// REG-GLOBAL-SLOTS (fe-sweep-r1-track-05.test.mjs): display only initial
+// values for the visible rows. GOT names must come from a whole aligned
+// slot with a proven zero-addend bind, never from the nearest symbol.
+export async function globalSlotLabels(app, rows, signal) {
+  const labels = new Map();
+  const file = app?.backend?.file ?? app?.store?.get?.('file');
+  const slice = Number(app?.store?.get?.('sliceIndex') ?? 0);
+  if (!file?.slice || !Number.isSafeInteger(slice) || slice < 0 || signal?.aborted) return labels;
+  const image = await imageFor(file, slice);
+  if (!image || signal?.aborted) return labels;
+  image.beginBatch();
+  for (const row of rows.slice(0, 300)) {
+    if (signal?.aborted) break;
+    const address = row.addr;
+    if (row.named || typeof address !== 'bigint') continue;
+    const section = image.sectionAt(address);
+    if (!section) continue;
+    const offset = address - section.addr;
+    const size = section.section === '__cfstring' ? CFSTRING_BYTES : 8n;
+    if (offset % size || offset + size > section.size) continue;
+    if (section.section === '__got' && /^__(?:DATA|AUTH)/.test(section.segment)) {
+      const held = await image.readSlot(address);
+      if (held?.kind === 'import' && held.name.length <= MAX_NAME_BYTES && !/[\x00-\x1f\x7f]/.test(held.name)) {
+        labels.set(address, held.name);
+      }
+    } else if (/^__(?:cfstring|objc_(?:classrefs|superrefs))$/.test(section.section)) {
+      const slot = await resolveSlot(image, address);
+      if (slot) labels.set(address, slot.kind === 'cfstring'
+        ? '@' + cStringLiteral(slot.name) : slot.kind + ' ' + slot.name);
+    }
+  }
+  return labels;
+}
+
 /** Everything a pseudocode view reads from the file to show its lines. */
 export async function loadDisplayDataForApp(app, lines, options = {}) {
   const [strings, slots] = await Promise.all([

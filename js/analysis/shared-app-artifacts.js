@@ -269,6 +269,8 @@ function standardDataSection(section) {
   // pointer/TLS data families. ELF/PE use dot-prefixed section names; anchor
   // those families so e.g. `.metadata` cannot match merely because it contains
   // the word `data` (#4311).
+  // REG-GLOBAL-SLOTS: read-only Objective-C reference tables also contribute counts.
+  if (section === '__objc_classrefs' || section === '__objc_superrefs') return true;
   if (/^(?:__data(?:$|_)|__bss(?:$|_)|__common(?:$|_)|__const(?:$|_)|__cfstring(?:$|_)|__objc_(?:ivar|const|data)(?:$|_)|__got(?:$|_)|__la_symbol_ptr(?:$|_)|__nl_symbol_ptr(?:$|_)|__mod_(?:init|term)_func(?:$|_)|__thread_(?:data|bss|vars)(?:$|_))/.test(section)) return true;
   return /^\.(?:data(?:[.$]|$)|bss(?:\.|$)|rodata(?:\.|$)|rdata(?:[.$]|$)|sdata(?:\.|$)|sbss(?:\.|$)|tdata(?:\.|$)|tbss(?:\.|$)|got(?:\.|$)|init_array(?:\.|$)|fini_array(?:\.|$)|ctors(?:\.|$)|dtors(?:\.|$))/.test(section);
 }

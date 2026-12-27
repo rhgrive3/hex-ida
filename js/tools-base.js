@@ -30,7 +30,7 @@ import { decompileOffThread } from './platform/decompile-rpc.js';
 import { formatCleanViewLines } from './decompiler/clean-view.js';
 import { explainDecompiledLine } from './decompiler/line-notes.js';
 import { idaStyleLines } from './decompiler/ida-style.js';
-import { loadDisplayDataForApp, nameDataSlots } from './decompiler/data-slots.js';
+import { loadDisplayDataForApp, nameDataSlots, globalSlotLabels } from './decompiler/data-slots.js';
 import { indexDecompilerInstructions, formatDecompilerSource, fullDecompilerSourceText, hasSingleDecompilerInstruction, primaryDecompilerAddress } from './decompiler/provenance.js';
 import { showDecompilerProvenanceSheet } from './ui/decompiler-provenance-sheet.js';
 import { cfgGraph, callGraph, renderGraph, graphLegend } from './graphview.js';
@@ -1418,13 +1418,19 @@ export async function showLinkage(app) {
 
 export async function showGlobals(app) {
   const snap = captureAppEpoch(app);
-  const sheet = new Sheet(pick('グローバル変数', 'Global Variables'), { size: 'inspector' });
+  const controller = new AbortController();
+  const sheet = new Sheet(pick('グローバル変数', 'Global Variables'), { size: 'inspector', onClose: () => controller.abort() });
   const status = el('div', 'hint', pick('参照関係を調べています…', 'Scanning references…'));
   sheet.body.append(status);
   await app.ensureProgram().catch(() => null);
   if (!isAppEpochCurrent(app, snap, sheet)) return;
 
   const globals = findGlobals(app.symbols, app.program, app.store.get('regions') || [], { limit: 400 });
+  const labels = await globalSlotLabels(app, globals, controller.signal).catch(error => {
+    recordFallback('globals:slot-read', error);
+    return null;
+  });
+  if (controller.signal.aborted || !isAppEpochCurrent(app, snap, sheet)) return;
   status.remove();
   sheet.body.append(el('div', 'hint', pick(
     'プログラム全体から参照される領域です。所持金・ログイン状態・設定値などが配置されることが多く、参照頻度の高い順に表示されます。',
@@ -1445,9 +1451,10 @@ export async function showGlobals(app) {
     const refText = g.refs != null
       ? pick(g.refs + ' か所から参照', g.refs + ' references')
       : pick('参照数不明', 'references unknown');
-    l.append(tapRow(g.readable, {
+    const initial = labels?.get(g.addr);
+    l.append(tapRow(initial || g.readable, {
       sub: addrHex(g.addr) + '  ·  ' + g.region + '  ·  ' + refText +
-        (g.named ? '' : '\n' + pick('（シンボル名は残っていません。参照頻度から検出しました）', '(No symbol name — found by reference count)')),
+        (initial ? pick('  ·  初期値', '  ·  initial value') : g.named ? '' : '\n' + pick('（シンボル名は残っていません。参照頻度から検出しました）', '(No symbol name — found by reference count)')),
       onTap: () => { sheet.close(); app.goToAddress(g.addr, { announce: true }); },
     }));
   }
