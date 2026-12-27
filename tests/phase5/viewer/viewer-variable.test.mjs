@@ -76,6 +76,70 @@ test('x86 region never materializes region.size/4 rows and rowData uses actual d
   viewer.dispose();
 });
 
+test('REG-X86-DISJOINT: selection supersedes a pending previous boundary', async () => {
+  installDom();
+  const backend = makeViewerBackend();
+  const viewer = new CodeViewer({ viewport:viewport(), rows:rows(), backend });
+  try {
+    viewer.setRegion({ id:'x86', vmAddr:0x1000n, size:0x10000n, disasm:true, capability:backend.platformInfo.capability });
+    await settle();
+    let release, signal;
+    viewer.variableIndex.previousBoundary = (_addr, opts) => {
+      signal = opts.signal;
+      return new Promise(resolve => { release = resolve; });
+    };
+    viewer.scrollByRows(-1);
+    viewer.select(1);
+    assert.equal(signal.aborted, true);
+    let loads = 0;
+    viewer.variableIndex.ensurePage = async () => { loads++; };
+    release({ status:'proven', address:0xff0n });
+    await settle();
+    assert.equal(loads, 0);
+    assert.equal(viewer.selectedRow, 1);
+  } finally { viewer.dispose(); }
+});
+
+test('REG-X86-DISJOINT: a newer selection keeps its window when an old jump decodes', async () => {
+  installDom();
+  for (const shared of [false, true]) {
+    const backend = makeViewerBackend();
+    const published = [];
+    const viewer = new CodeViewer({ viewport: viewport(), rows: rows(), backend, onSelect: row => published.push(row) });
+    try {
+      viewer.setRegion({ id: 'x86', vmAddr: 0x1000n, size: 0x10000n, disasm: true, capability: backend.platformInfo.capability });
+      await settle();
+      const target = 0x9000n;
+      const decode = backend.disassembleAt;
+      let release;
+      const gate = new Promise(resolve => { release = resolve; });
+      backend.disassembleAt = async (address, options) => {
+        const result = await decode(address, options);
+        if (address === target) await gate;
+        return result;
+      };
+      viewer.symbols = { isFunctionStart: address => address === target };
+      assert.equal(viewer.goToAddress(target), true);
+      assert.equal(viewer.selectAddressWhenReady(target, { onApplied: row => published.push(row) }), false);
+      const other = shared ? viewer.variableIndex.ensurePage(target, { protect: false }) : null;
+      viewer.select(1);
+      release();
+      if (other) assert.equal((await other).start, target);
+      await settle();
+      assert.equal(viewer.topAddress(), 0x1000n);
+      assert.equal(viewer.selectedRow, 1);
+      assert.equal(viewer.rowAddress(viewer.selectedRow), 0x1001n);
+      assert.deepEqual(published, [1]);
+      assert.equal(viewer.variablePending, false);
+      assert.equal(viewer.goToAddress(target), true);
+      viewer.selectAddressWhenReady(target, { onApplied: row => published.push(row) });
+      await settle();
+      assert.equal(viewer.rowAddress(viewer.selectedRow), target);
+      assert.deepEqual(published, [1, 0]);
+    } finally { viewer.dispose(); }
+  }
+});
+
 test('x86 asm -> hex -> asm preserves the top visible address anchor instead of row identity',async()=>{
   installDom();const backend=makeViewerBackend();const vp=viewport();const viewer=new CodeViewer({viewport:vp,rows:rows(),backend});
   viewer.setRegion({id:'x86',vmAddr:0x1000n,size:0x10000n,disasm:true,capability:{architecture:'x86_64',fixedInstructionSize:null,capabilities:{decode:'external-structured-v1'}}});

@@ -112,9 +112,19 @@ export function installNativeShell(app, ui) {
     showSelected();
   };
   app.viewer.onInstruction = (row) => {
-    // Scrolled out of the window or still loading: keep what was explained.
-    if (!row || !row._mn || row._mn === '…') return;
+    // REG-SELECTION-GENERATION (design-refresh.browser.mjs): scrolling
+    // may hide the selected row. Only keep its actions for that same address.
+    if (!row || !row._mn || row._mn === '…') {
+      if (!selected) return;
+      const viewer = app.viewer;
+      if (viewer.mode === 'asm' && viewer.region === selected.region && viewer.selectedRow >= 0 &&
+          viewer.rowAddress(viewer.selectedRow) === BigInt('0x' + selected.addr)) return;
+      selected = null;
+      showSelected();
+      return;
+    }
     const next = {
+      region: app.viewer.region,
       addr: row.querySelector('.c-addr')?.textContent || '',
       bytes: row.querySelector('.c-hex')?.textContent || '',
       mnemonic: row._mn,

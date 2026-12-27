@@ -752,6 +752,25 @@ if (!pw) {
           await detailSheet.waitFor();
           assert.equal(await page.locator('.toast:visible').count(), 0);
           await detailSheet.locator('.sheet-done').click();
+          // REG-SELECTION-GENERATION: an offscreen selection may keep its
+          // explanation, but a new row must retire it before notifying listeners.
+          const detailState = await page.evaluate(async () => {
+            const { viewer, store } = window.__app;
+            const address = () => document.querySelector('.nt-ins-facts dd')?.textContent ?? null;
+            const start = viewer.selectedRow;
+            const seen = [];
+            const stop = store.subscribe((_, patch) => { if ('selectedRow' in patch) seen.push(address()); });
+            viewer.select(start + 1);
+            stop();
+            await new Promise(requestAnimationFrame);
+            const next = address();
+            viewer.deselect();
+            const cleared = address();
+            viewer.select(start);
+            await new Promise(requestAnimationFrame);
+            return { seen, next, cleared, restored: address() };
+          });
+          assert.deepEqual(detailState, { seen: ['0x100000494'], next: '0x100000494', cleared: null, restored: '0x100000490' });
           await go('/settings');
           assert.equal(await page.locator('.nt-inspector').isVisible(), false);
         });
