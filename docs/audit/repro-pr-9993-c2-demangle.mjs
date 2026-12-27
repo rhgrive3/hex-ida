@@ -22,6 +22,7 @@ const srcDirIdx = argv.indexOf('--src-dir');
 const SRC_DIR = srcDirIdx >= 0 ? path.resolve(argv[srcDirIdx + 1]) : path.join(ROOT, 'cpp/src/analysis');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'pr9993-c2-demangle-'));
 
+const CLANGXX = process.env.CLANGXX || 'clang++';
 const OK = 0, INVALID = 1, OOM = 2, LIMIT = 3;
 
 function stubs(dir, list, extra = {}) {
@@ -36,7 +37,7 @@ function stubs(dir, list, extra = {}) {
 }
 
 function compile(src, incs, defs, out) {
-  execFileSync('clang++', [
+  execFileSync(CLANGXX, [
     '--target=wasm32', '-std=c++20', '-Os', '-nostdlib', '-fno-exceptions', '-fno-rtti',
     '-mbulk-memory', '-w', '-ffunction-sections', '-fdata-sections', '-DHEX_UNIFIED_WASM=1', '-DHEX_DEMANGLE_TESTING=1', ...defs,
     `-I${path.join(ROOT, 'cpp/include')}`, ...incs.map((i) => `-I${i}`), '-c', '-o', out, src,
@@ -72,12 +73,14 @@ function build() {
     [path.join(ROOT, 'third_party/swift-demangle/include'), swiftInc], [], objs[1]);
   compile(path.join(SRC_DIR, 'msvc_demangle_wasm.cpp'), [msvcInc], [], objs[2]);
   const out = path.join(TMP, 'demangle.wasm');
-  execFileSync('wasm-ld', ['--no-entry', '--export-dynamic', '--gc-sections',
-    '--export=hex_demangle_msvc_impl', '--export=hex_demangle_swift_impl',
-    '--export-if-defined=hex_msvc_demangle_set_hard_arena_cap_for_test',
-    '--export-if-defined=hex_msvc_demangle_arena_used_for_test',
-    '--export-if-defined=hex_swift_demangle_vector_reset_for_test',
-    '--initial-memory=8388608', '--max-memory=16777216', '-z', 'stack-size=262144', '-o', out, ...objs],
+  // Use the same versioned linker as the registered LLVM 18 test.
+  execFileSync(CLANGXX, ['--target=wasm32', '-nostdlib',
+    '-Wl,--no-entry,--export-dynamic,--gc-sections',
+    '-Wl,--export=hex_demangle_msvc_impl,--export=hex_demangle_swift_impl',
+    '-Wl,--export-if-defined=hex_msvc_demangle_set_hard_arena_cap_for_test',
+    '-Wl,--export-if-defined=hex_msvc_demangle_arena_used_for_test',
+    '-Wl,--export=hex_swift_demangle_vector_reset_for_test',
+    '-Wl,--initial-memory=8388608,--max-memory=16777216,-z,stack-size=262144', '-o', out, ...objs],
   { stdio: 'inherit' });
   return fs.readFileSync(out);
 }
@@ -229,7 +232,12 @@ try {
       ex.hex_msvc_demangle_set_hard_arena_cap_for_test(0);
     }
   });
-  check('swift vector reset', () => assert.equal(ex.hex_swift_demangle_vector_reset_for_test(), 1));
+  check('swift vector reset', () => {
+    for (let i = 0; i < 2; ++i) {
+      assert.equal(ex.hex_swift_demangle_vector_reset_for_test(), 1);
+      assert.equal(sym(SW).text, 'Demo.f() -> ()');
+    }
+  });
 
   // C3-004: tuple work and ambiguous terminal lengths must be bounded before parsing.
   check('swift tuples at limit', () => assert.equal(sym('$s' + 'yt'.repeat(64)).status, OK));

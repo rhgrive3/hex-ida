@@ -278,6 +278,10 @@ try {
   assert.equal(getFallbackCount('symbol_demangle:wasm_disabled'), 3);
 
   console.log('[OSS Track A] PASS: Dedicated I/O buffer consecutive calls, telemetry on non-zero status, JS fallback, INV-005.');
+  // #10201: only the linked freestanding module exercises the Swift
+  // vector fallback after arena exhaustion. A missing hook must fail pr-full.
+  execFileSync(process.execPath, [path.join(ROOT, 'docs/audit/repro-pr-9993-c2-demangle.mjs')],
+    { stdio: 'inherit' });
   console.log('[OSS Track A] ALL TESTS PASSED (100%).');
 } finally {
   fs.rmSync(TMP_DIR, { recursive: true, force: true });
