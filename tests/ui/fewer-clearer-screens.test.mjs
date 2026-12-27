@@ -325,12 +325,19 @@ test('REG-CALLS-RETRY: Calls keeps the preview until the retried graph publishes
   const dom = setupMockDom();
   try {
     const { h, card, uiButton, loadingState } = await import('../../js/ui/primitives.js');
-    for (const change of ['none', 'tab', 'route', 'failure', 'late-draw-error', 'draw-error', 'append-error']) {
+    for (const change of ['none', 'tab', 'route', 'failure', 'late-draw-error', 'draw-error', 'append-error', 'commit-error']) {
       const first = Promise.withResolvers(), retry = Promise.withResolvers();
       const tab = new AbortController(), content = new MockElement(), rendered = [];
       const local = {}, full = { __hexAutoWasm:true };
       const wrappers = new Set(), failures = [];
       let clicks = 0, draws = 0, disposals = 0;
+      if (change === 'commit-error') {
+        const replace = content.replaceChildren.bind(content);
+        content.replaceChildren = (...nodes) => {
+          if (draws === 2) throw new Error('DOM replacement failed');
+          replace(...nodes);
+        };
+      }
       let attempts = 0, active = true, strict, refreshedStrict;
       const app = {
         localCallGraph:async (_addr, options) => { strict = options.autoWasm; return { program:local }; },
@@ -394,8 +401,8 @@ test('REG-CALLS-RETRY: Calls keeps the preview until the retried graph publishes
         await indexing;
       }
       await tick();
-      assert.deepEqual(rendered, ['none', 'late-draw-error', 'append-error'].includes(change) ? [local, full] : [local]);
-      assert.equal(disposals, change === 'none' || change === 'append-error' ? 1 : 0);
+      assert.deepEqual(rendered, ['none', 'late-draw-error', 'append-error', 'commit-error'].includes(change) ? [local, full] : [local]);
+      assert.equal(disposals, ['none', 'append-error', 'commit-error'].includes(change) ? 1 : 0);
       assert.equal(wrappers.size, 1);
       previewWrap.click();
       assert.equal(clicks, change === 'none' ? 0 : 1);
@@ -447,10 +454,11 @@ for (const autoWasm of [false, true]) {
       const region = { id:'text', section:'__text', exec:true, vmAddr:addr, size:16n, fileOffset:0n };
       const started = Promise.withResolvers(), release = Promise.withResolvers();
       const modes = [], graphs = [];
+      let recovered = false;
       const app = {
         backend:{ gen:1, binaryId:'partial', async scanProgram(regionId, _report, limits) {
           modes.push(!!limits.autoWasm);
-          if (limits.analysisPriority !== 'interactive') {
+          if (!recovered && limits.analysisPriority !== 'interactive') {
             started.resolve();
             await release.promise;
             throw new Error('transient region read failure');
@@ -494,12 +502,98 @@ for (const autoWasm of [false, true]) {
       content.querySelectorAll('button').find(button => button.dataset.depth === '2').click();
       assertLocal();
       assert.match(content.textContent, /incomplete/i);
-      assert.equal(graphs.length, 2);
+      assert.equal(graphs.length, 3);
+      assert.deepEqual(graphs[1], graphs[0]);
+      assert.deepEqual(graphs[2], graphs[0]);
       assert.deepEqual(modes, [autoWasm, autoWasm]);
       // A fresh tab without a preview must also qualify negative results.
       await render();
       assert.match(content.textContent, /incomplete/i);
       assert.doesNotMatch(content.textContent, /No callers found|No callees found|No path from a known entry point/);
+      recovered = true;
+      await render();
+      assert.match(content.textContent, /Callers \(1\)/);
+      assert.match(content.textContent, /Callees \(1\)/);
+      assert.deepEqual(graphs.at(-1), graphs[0]);
+      assert.match(content.textContent, /No path from a known entry point/);
+      assert.equal(app.program.graphCompleteness.callsComplete, true);
+      assert.doesNotMatch(content.textContent, /incomplete|Indexing is in progress/i);
+      assert.deepEqual(modes, [autoWasm, autoWasm, autoWasm, autoWasm]);
     } finally { dom.restore(); }
   });
+}
+
+for (const autoWasm of [false, true]) {
+  const addr = 0x1000n, a = 0x2000n, b = 0x3000n, c = 0x4000n;
+  const first = [a, addr], second = [b, addr];
+  for (const [scenario, local, published, expected, complete = false] of [
+    ['empty local', [], [second], [second]],
+    ['overlapping callers', [first], [first, second], [first, second]],
+    ['overlapping callees', [[addr, a]], [[addr, a], [addr, b]], [[addr, a], [addr, b]]],
+    ['missing local', null, [second], [second]],
+    ['rejected local', 'reject', [second], [second]],
+    ['complete after rejection', 'reject', [second], [second], true],
+    ['authoritative replacement', [first], [second], [second], true],
+    ['both directions', [[addr, a], first, [c, b]], [[addr, b], [a, c], second], [first, second, [addr, a], [addr, b]]],
+  ]) {
+    test(`REG-CALLS-UNION: ${autoWasm ? 'automatic' : 'manual'} ${scenario}`, async () => {
+      const { runInNewContext } = await import('node:vm');
+      const { setImmediate:tick } = await import('node:timers/promises');
+      const priority = await import('../../js/analysis/interactive-priority.js');
+      const { ProgramIndex } = await import('../../js/program.js');
+      const { callGraph } = await import('../../js/graphview-base.js');
+      const { h, card, uiButton, loadingState, listRow, emptyState } = await import('../../js/ui/primitives.js');
+      const base = read('js/ui/product-base.js');
+      const body = base.slice(base.indexOf('let callDepth = 1;'), base.indexOf('const renderEvidence = (res) => {'));
+      const dom = setupMockDom();
+      try {
+        const region = { id:'text', vmAddr:addr, size:0x4000n };
+        const symbols = { functionCount:4, functionAt(site) {
+          const start = site & ~0xfffn;
+          return { start, end:start + 0x1000n };
+        } };
+        const index = (edges, complete) => new ProgramIndex({
+          callFrom:new BigUint64Array(edges.map(([from]) => from + 4n)),
+          callTo:new BigUint64Array(edges.map(([,to]) => to)),
+          completeness:{ complete, reasons:complete ? [] : ['other:program-scan-failed'] },
+        }, symbols, region);
+        const pending = Promise.withResolvers(), modes = [], graphs = [];
+        priority.registerProgramMode(pending.promise, autoWasm);
+        const app = { symbols, programBusy:pending.promise,
+          async localCallGraph(_addr, options) {
+            modes.push(options.autoWasm);
+            if (local === 'reject') throw new Error('local region unavailable');
+            return { program:local && index(local, true) };
+          },
+        };
+        const signal = new AbortController().signal, content = new MockElement();
+        const render = runInNewContext(body + '\nrenderCalls', {
+          ...priority, app, content, addr, text:(_ja,en) => en, h, card, uiButton, loadingState, listRow, emptyState, callGraph,
+          tabRenderScope:{ spawn:() => signal }, viewCurrent:() => true, routeSignal:signal,
+          findEntryPaths:() => ({ paths:[], complete:true }), functionName:(_app, a) => String(a),
+          safeBigInt:BigInt, addressText:String, disposeGraphWraps() {}, trackGraphWrap:node => node,
+          graphViewKey:() => 'calls', graphLegend:() => new MockElement(), recordFallback() {},
+          renderGraph:(_nodes, edges) => { graphs.push(edges.map(e => [BigInt(e.from), BigInt(e.to)])); return new MockElement(); },
+        });
+        await render();
+        assert.deepEqual(modes, [autoWasm]);
+        pending.resolve(index(published, complete));
+        await tick();
+        assert.doesNotMatch(content.textContent, /unsupported|Indexing is in progress/i);
+        assert.ok(content.textContent.includes(`Callers (${expected.filter(([,to]) => to === addr).length})`), content.textContent);
+        assert.ok(content.textContent.includes(`Callees (${expected.filter(([from]) => from === addr).length})`), content.textContent);
+        if (complete) assert.doesNotMatch(content.textContent, /incomplete/i);
+        else {
+          assert.match(content.textContent, /incomplete/i);
+          assert.doesNotMatch(content.textContent, /No callers found|No callees found|No path from a known entry point/);
+        }
+        assert.doesNotMatch(content.textContent, /×2/, 'overlapping scans must not double the site count');
+        assert.deepEqual(graphs.at(-1).toSorted(), expected.toSorted());
+        content.querySelectorAll('button').find(button => button.dataset.depth === '2').click();
+        const deeper = scenario === 'both directions' ? [...expected, [c, b], [a, c]] : expected;
+        assert.deepEqual(graphs.at(-1).toSorted(), deeper.toSorted());
+        if (!complete) assert.match(content.textContent, /incomplete/i);
+      } finally { dom.restore(); }
+    });
+  }
 }
