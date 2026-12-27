@@ -480,11 +480,37 @@ if (!pw) {
           await summary.press('Space');
           assert.ok(await detail.isHidden());
           await summary.click();
-          await page.evaluate(() => window.__app._renderIntegrityBanner({ truncated: true }));
+          await page.evaluate(() => {
+            window.warningFile = { truncated: true, warnings: ['code signature structure is partial; validity remains unknown',
+              'chained-fixups: chained import table is incomplete', 'chained-fixups: segment 2 uses unsupported pointer format 8'] };
+            window.__app._renderIntegrityBanner(window.warningFile);
+          });
           assert.match(await summary.innerText(), /不完全/);
           assert.ok(await detail.isHidden());
+          await page.setViewportSize({ width: 480, height: 320 });
+          assert.ok(await summary.evaluate(n => {
+            const range = document.createRange();
+            range.selectNodeContents(n);
+            // Ellipsized text can produce two rectangles on the same line.
+            return range.getBoundingClientRect().height <= parseFloat(getComputedStyle(n).lineHeight) * 1.5;
+          }), 'REG-WARNING-READ: one line in landscape');
+          await summary.click();
+          assert.match(await detail.innerText(), /chained-fixups/);
           await warning.locator('.integrity-banner-close').click();
           assert.ok(await warning.isHidden());
+          await page.evaluate(() => window.__app._renderIntegrityBanner(window.warningFile));
+          assert.ok(await warning.isHidden(), 'REG-WARNING-READ: redraw must respect dismissal');
+          await page.evaluate(() => {
+            window.warningFile.warnings.push('New diagnostic');
+            window.__app._renderIntegrityBanner(window.warningFile);
+          });
+          assert.ok(await warning.isVisible(), 'new warnings still appear');
+          await warning.locator('.integrity-banner-close').click();
+          await page.evaluate(() => {
+            window.__app._renderIntegrityBanner({ ...window.warningFile });
+            delete window.warningFile;
+          });
+          assert.ok(await warning.isVisible(), 'a new file gets its own warning');
         } finally {
           await page.evaluate(() => window.__app._renderIntegrityBanner(null));
           await page.setViewportSize({ width, height });

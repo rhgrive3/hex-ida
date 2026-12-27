@@ -1125,7 +1125,17 @@ export class App {
       }
     }
     const raw = isRawFile(info);
-    if (!info || (!raw && !truncated && warnings.length === 0)) {
+    // REG-WARNING-READ (design-refresh.browser): rendering again rebuilt
+    // a dismissed banner. Match the original diagnostics, not translations.
+    // The hash may still be pending at first paint. Scope any fallback to
+    // this open file and do not suppress a different slice or new warnings.
+    const hash = this.backend?.contentHash;
+    const key = JSON.stringify([truncated, [...warnings].sort()]);
+    const read = this._dismissedIntegrity;
+    if (read && read.info !== info) this._dismissedIntegrity = null;
+    const dismissed = read && read.info === info && read.slice === slice && read.key === key
+      && (!read.hash || !hash || read.hash === hash);
+    if (!info || (!raw && (dismissed || (!truncated && warnings.length === 0)))) {
       banner.hidden = true;
       banner.textContent = '';
       return;
@@ -1182,10 +1192,11 @@ export class App {
         banner.append(select);
       }
       closeBtn.addEventListener('click', () => {
+        this._dismissedIntegrity = { info, slice, hash: this.backend?.contentHash, key };
         if (raw) { disclosure.remove(); closeBtn.remove(); }
         else banner.hidden = true;
       });
-      if (truncated || warnings.length) banner.append(disclosure, closeBtn);
+      if (!dismissed && (truncated || warnings.length)) banner.append(disclosure, closeBtn);
     } else {
       banner.textContent = `${bannerTitle} — ${detail}`;
     }

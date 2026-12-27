@@ -2019,6 +2019,11 @@ body.is-file-loading #overlays {
   line-height: 1.4;
   align-content: center;
 }
+/* A short landscape viewport has room for one summary line. Keep every
+   category in the expanded disclosure, including at larger text sizes. */
+@media (orientation: landscape) and (max-height: 499.98px) {
+  .integrity-banner-body:not([open]) > summary.integrity-limits { white-space: nowrap; }
+}
 .integrity-banner-detail {
   max-height: min(12em, 30vh);
   overflow: auto;
