@@ -74,6 +74,10 @@ try {
       '-Wl,--no-entry',
       '-Wl,--export-dynamic',
       '-Wl,--gc-sections',
+      // REG-10201: without wasm-opt, LLD retains C++ debug names and the
+      // standalone module reaches 181629 bytes. Budget the linked release
+      // module while checking the same public exports and behavior below.
+      '-Wl,--strip-all',
       '-Wl,--initial-memory=1048576',
       '-Wl,--max-memory=4194304',
       '-Wl,-z,stack-size=65536',
