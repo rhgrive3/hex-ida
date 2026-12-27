@@ -1284,10 +1284,19 @@ export class CodeViewer {
     // PR #10210 (tests/ui/workbench-boundaries.browser.mjs): at 90% the
     // physical limit can be 1 CSS px short, while at 150% a 0.67px gap
     // still leaves one real scroll step. Ask the browser for scroll progress.
-    if (Number.isFinite(this.vp.scrollTopMax)) return this.vp.scrollTop >= this.vp.scrollTopMax;
+    // Read after pool cleanup to flush layout. A cached timeline can still
+    // report the previous listing's 0% until the next frame. At the origin
+    // a fresh timeline distinguishes an inactive (fitting) scroller from
+    // one with a single physical step left.
+    const scrollTop = this.vp.scrollTop;
+    if (Number.isFinite(this.vp.scrollTopMax)) return scrollTop >= this.vp.scrollTopMax;
     if (typeof ScrollTimeline === 'function' && this.vp.nodeType === 1) {
-      this._scrollTimeline ??= new ScrollTimeline({ source: this.vp, axis: 'y' });
-      const percent = this._scrollTimeline.currentTime?.value;
+      if (!this._scrollTimeline || scrollTop === 0) {
+        this._scrollTimeline = new ScrollTimeline({ source: this.vp, axis: 'y' });
+      }
+      const time = this._scrollTimeline.currentTime;
+      if (time === null) return true;
+      const percent = time?.value;
       // Converting the timeline to percent can yield 99.99999999999997.
       if (Number.isFinite(percent)) return percent >= 100 - 2 * Number.EPSILON * 100;
     }
@@ -1297,12 +1306,12 @@ export class CodeViewer {
     const viewport = this.vp.getBoundingClientRect?.();
     return rows && viewport
       ? Math.round(rows.bottom * dpr) <= Math.round(viewport.bottom * dpr)
-      : this.vp.scrollTop + this.vp.clientHeight >= this.windowRows * this.rowH;
+      : scrollTop + this.vp.clientHeight >= this.windowRows * this.rowH;
   }
 
   _render() {
     this.frame=0;
-    // Read all layout metrics BEFORE any DOM writes to avoid layout thrash.
+    // Read the viewport dimensions together before updating the row pool.
     const rowH=Number.isFinite(this.rowH)&&this.rowH>0?this.rowH:24;
     const rawVpH=Number(this.vp.clientHeight);
     const canvasWidth=this.vp.clientWidth;
@@ -1313,25 +1322,8 @@ export class CodeViewer {
     const trackH=this.track?this.track.clientHeight:0;
     const visible=Math.max(1,Math.floor(vpH/rowH));
 
-    // REG-ASM-EDGE (tests/ui/workbench-boundaries.browser.mjs): a 684px
-    // viewport shows 31 × 22px instructions and 2px of the next. Clip the
-    // painted listing at a row boundary even after a partial wheel scroll.
-    // Keep the viewport, scroll range and overscan pool at their real sizes.
-    const bottom = scrollTop + vpH;
-    const finalTop = (this.windowRows - 1) * rowH;
-    let clip = '';
-    // PR #10210 (tests/ui/workbench-boundaries.browser.mjs): on a cache
-    // hit, pooled rows from the previous region still extend scrollHeight
-    // until the end of this paint. A window that fits needs no clipping.
-    if (this.mode === 'asm' && vpH >= rowH && this.windowRows > visible) {
-      const edge = Math.min(finalTop, Math.floor(bottom / rowH) * rowH);
-      if (edge < bottom && (bottom <= finalTop || !this._atScrollEnd())) {
-        clip = `inset(0 0 calc(100% - ${edge}px) 0)`;
-      }
-    }
-    if (this.rowsEl.style.clipPath !== clip) this.rowsEl.style.clipPath = clip;
-
     if(!this.region||!this.totalRows){
+      if (this.rowsEl.style.clipPath) this.rowsEl.style.clipPath = '';
       if(this.branches) this._drawBranches(0, null);
       this._showInstruction(null);
       if(this.region&&this.isVariableAsm()&&this.variablePending){
@@ -1384,6 +1376,26 @@ export class CodeViewer {
         this._notesLayout && canvasWidth >= 890);
     }
     for(let i=rowCount;i<this.pool.length;i++) if(this.pool[i].style.display!=='none')this.pool[i].style.display='none';
+
+    // REG-ASM-EDGE (tests/ui/workbench-boundaries.browser.mjs): a 684px
+    // viewport shows 31 × 22px instructions and 2px of the next. Clip the
+    // painted listing at a row boundary even after a partial wheel scroll.
+    // Keep the viewport, scroll range and overscan pool at their real sizes.
+    const bottom = scrollTop + vpH;
+    const finalTop = (windowRows - 1) * rowH;
+    let clip = '';
+    // PR #10210: read physical scroll progress only after recycling and
+    // hiding old rows. On cached switches they can extend the scroll range.
+    // Equal integer clientHeight and listing height can still leave one
+    // physical pixel of overflow at fractional zoom.
+    if (this.mode === 'asm' && vpH >= rowH && windowRows > 0) {
+      const edge = Math.min(finalTop, Math.floor(bottom / rowH) * rowH);
+      if (edge < bottom && (bottom <= finalTop || !this._atScrollEnd())) {
+        clip = `inset(0 0 calc(100% - ${edge}px) 0)`;
+      }
+    }
+    if (this.rowsEl.style.clipPath !== clip) this.rowsEl.style.clipPath = clip;
+
     const localTop=Math.max(0,this.baseRow+Math.floor(scrollTop/rowH));
     const top=this._bigRows()
       ? rowIdentity(bigMax(0n,bigMin(this.totalRowsBig-1n,this.pageRow+BigInt(localTop))))

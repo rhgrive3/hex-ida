@@ -109,28 +109,32 @@ async function listing(page) {
   }
 }
 
-// PR #10210: measure the browser's clamped scrollTop, then move back
-// exactly one rendered pixel. Integer scrollHeight - clientHeight can be
-// either side of the real maximum, even for two adjacent viewport heights.
-async function checkScrollLimit(page, scale) {
-  const viewport = page.locator('#viewport.mode-asm');
-  const lastRow = () => viewport.evaluate(el => {
+async function lastRow(viewport) {
+  return viewport.evaluate(el => {
     const viewer = window.__app.viewer;
     const row = viewer.totalRows - 1;
     const box = viewer.pool.find(node => node._row === row).getBoundingClientRect();
     const x = box.left + box.width / 2, y = box.top + box.height / 2;
     const hit = document.elementFromPoint(x, y)?.closest('#rows > .row')?._row;
-    return { row, x, y, hit, top: el.scrollTop, remaining: el.scrollHeight - el.clientHeight - el.scrollTop };
+    return { row, x, y, hit, top: el.scrollTop, remaining: el.scrollHeight - el.clientHeight - el.scrollTop,
+      over: box.bottom - el.getBoundingClientRect().bottom, clip: viewer.rowsEl.style.clipPath };
   });
+}
+
+// PR #10210: measure the browser's clamped scrollTop, then move back
+// exactly one rendered pixel. Integer scrollHeight - clientHeight can be
+// either side of the real maximum, even for two adjacent viewport heights.
+async function checkScrollLimit(page, scale) {
+  const viewport = page.locator('#viewport.mode-asm');
   await viewport.evaluate(el => { el.scrollTop = el.scrollHeight; });
   await settle(page);
-  const end = await lastRow();
+  const end = await lastRow(viewport);
   const label = `${page.viewportSize().height}px @ ${scale}: ${JSON.stringify(end)}`;
   assert.ok(Math.abs(end.remaining) <= 1, label);
   assert.equal(end.hit, end.row, 'last row ' + label);
   await viewport.evaluate((el, top) => { el.scrollTop = top; }, end.top - 1 / scale);
   await settle(page);
-  const before = await lastRow();
+  const before = await lastRow(viewport);
   assert.ok(Math.abs((end.top - before.top) * scale - 1) < 0.001, label);
   assert.equal(before.hit, undefined, 'partial final row ' + label);
   await page.evaluate(row => {
@@ -139,7 +143,7 @@ async function checkScrollLimit(page, scale) {
     viewer.revealRow(row);
   }, end.row);
   await settle(page);
-  const revealed = await lastRow();
+  const revealed = await lastRow(viewport);
   assert.equal(revealed.top, end.top, 'reveal reaches the physical end ' + label);
   assert.equal(revealed.hit, end.row, 'revealed last row ' + label);
   await page.evaluate(() => window.__app.viewer.deselect());
@@ -192,40 +196,34 @@ async function fractionalListing(page) {
   }
 }
 
+async function selectListing(page, section, rowCount) {
+  await page.evaluate(({ name, count }) => {
+    const app = window.__app;
+    const region = app.store.get('regions').find(r => r.section === name);
+    // Reuse a prefix of the cached ARM64 instructions without changing the sample.
+    app.selectRegion(count ? { ...region, size: BigInt(count * 4) } : region, { silent: true });
+  }, { name: section, count: rowCount });
+  await settle(page);
+}
+
 // PR #10210: a cache hit paints only once. Rows pooled from __text used
 // to inflate the scroll range for that paint and hide the last stub.
 async function cachedShortListing(page) {
-  const select = async section => {
-    await page.evaluate(name => {
-      const app = window.__app;
-      const region = app.store.get('regions').find(r => r.section === name);
-      app.selectRegion(region, { silent: true });
-    }, section);
-    await settle(page);
-  };
-  await select('__stubs');
+  await selectListing(page, '__stubs');
   await page.waitForFunction(() => {
     const { backend, viewer } = window.__app;
     return viewer.region.section === '__stubs' && backend.peek(viewer.region.id, 0, true)?.mn;
   });
   for (const [offset, count] of [[13, 3], ['end', 3], ['end', 20]]) {
-    await select('__text');
+    await selectListing(page, '__text');
     await page.evaluate(value => {
       const el = window.__app.viewer.vp;
       el.scrollTop = value === 'end' ? el.scrollHeight : value;
     }, offset);
     await settle(page);
     assert.ok(await page.evaluate(() => window.__app.viewer.vp.scrollTop > 0));
-    if (count === 3) {
-      await select('__stubs');
-    } else {
-      // Reuse the first 20 cached instructions without changing the sample.
-      await page.evaluate(() => {
-        const app = window.__app;
-        app.selectRegion({ ...app.codeRegion(), size: 80n }, { silent: true });
-      });
-      await settle(page);
-    }
+    if (count === 3) await selectListing(page, '__stubs');
+    else await selectListing(page, '__text', count);
     const result = await page.evaluate(() => {
       const { viewer } = window.__app;
       const last = viewer.pool[viewer.totalRows - 1];
@@ -236,9 +234,41 @@ async function cachedShortListing(page) {
     });
     assert.equal(result.count, count);
     assert.ok(result.height > 0 && !result.scrollable, JSON.stringify(result));
+    assert.equal(result.clip, '', JSON.stringify(result));
     assert.equal(result.hit, count - 1, JSON.stringify(result));
   }
-  await select('__text');
+  await selectListing(page, '__text');
+}
+
+// PR #10210: integer heights match in every case. Only the first three
+// have a half-pixel overhang and a single physical scroll step.
+async function roundedViewportFit(page) {
+  const viewport = page.locator('#viewport.mode-asm');
+  for (const [height, zoom, count, steps] of [
+    [793, 1.25, 21, 1], [947, 1.75, 19, 1], [298, 1.25, 3, 1],
+    [766, 1.25, 20, 0], [986, 1.75, 20, 0],
+  ]) {
+    await viewport.evaluate((el, scale) => { el.style.zoom = scale; }, zoom);
+    await resizeListing(page, height);
+    if (count === 3) await selectListing(page, '__stubs');
+    else await selectListing(page, '__text', count);
+    const before = await lastRow(viewport);
+    const label = `${height}px @ ${zoom}: ${JSON.stringify(before)}`;
+    assert.equal(before.row, count - 1, label);
+    assert.equal(before.top, 0, label);
+    assert.equal(before.remaining, 0, label);
+    assert.equal(before.over, steps * 0.5, label);
+    assert.equal(before.hit, steps ? undefined : count - 1, label);
+    await viewport.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await settle(page);
+    const end = await lastRow(viewport);
+    assert.ok(Math.abs(end.top * zoom - steps) < 0.001, label);
+    assert.equal(end.clip, '', label);
+    assert.equal(end.hit, count - 1, label);
+    await selectListing(page, '__text');
+  }
+  await viewport.evaluate(el => { el.style.zoom = ''; });
+  await resizeListing(page, 900);
 }
 
 async function flow(page, main) {
@@ -307,6 +337,7 @@ try {
         if (locale === 'ja-JP' && width === 1440) {
           await cachedShortListing(page);
           await fractionalListing(page);
+          await roundedViewportFit(page);
         }
         await flow(page, main);
         if (width === 820) {
