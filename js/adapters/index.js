@@ -64,7 +64,7 @@ function registerDelta(before, after) {
 // Structured EmulatorFault/memory-access codes (js/emu.js, js/runtime/memory.js)
 // whose identity must decide the stop taxonomy instead of the human-readable
 // message (issue #5838).
-const FAULT_CODES = new Set(['unmapped-memory', 'memory-read-failed', 'oob', 'permission', 'mmio-unknown']);
+const FAULT_CODES = new Set(['unmapped-memory', 'unresolved-fixup', 'memory-read-failed', 'oob', 'permission', 'mmio-unknown']);
 const RESUMABLE_STOP_CODES = new Set(['max-steps', 'paused', 'cancelled']);
 function clearResumableStop(emulator) {
   if (emulator.stopCode != null) {
@@ -323,7 +323,10 @@ export class LocalFunctionSandboxAdapter extends DebugAdapter {
     const heapSize = boundedInteger(spec.heapSize, RUNTIME_HEAP_SIZE, 0x1000, 16 * 1024 * 1024, 'heapSize');
     const memoryMap = spec.memoryMap instanceof RuntimeMemoryMap ? spec.memoryMap : createSandboxMemoryMap({
       objectBase, objectSize:boundedInteger(spec.maxObjectSize, 0x10000, 0x100, 16 * 1024 * 1024, 'maxObjectSize'),
-      stackTop:STACK_TOP, heapBase, heapSize, globals:spec.globals ?? [], mappings:spec.memoryMappings ?? [], signal
+      stackTop:STACK_TOP, heapBase, heapSize, globals:spec.globals ?? [], signal,
+      // REG-EMU-IMAGE-PAGE (runtime-app-io-alignment-4592.test.mjs):
+      // default launches can read the image. Explicit layouts stay authoritative.
+      mappings:spec.memoryMappings ?? (spec.globals == null ? this.io.image?.mappings : null) ?? []
     });
     const launchGeneration = ++this.launchGeneration;
     const sandbox = createFunctionSandbox(this.io, { objectBase, maxObjectSize:spec.maxObjectSize });

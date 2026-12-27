@@ -646,7 +646,7 @@ export async function openMachOSlots(file, sliceIndex = 0) {
       return out.length === length ? out : null;
     },
     /** `{kind:'import',name}`, `{kind:'rebase',target}` or null when unproven. */
-    async readSlot(addr) {
+    async readSlot(addr, { rebaseOnly = false } = {}) {
       if (!image.fixups) {
         /* Without chained fixups a rebased slot holds the plain address. A bind
            slot holds 0 (its name is in the dyld bind opcodes), so it stays
@@ -658,6 +658,13 @@ export async function openMachOSlots(file, sliceIndex = 0) {
       const found = slotPointer ? await slotPointer(addr) : null;
       if (!found) return null;
       const decoded = decodeChainedPointer(found.ptr, found.format, header?.vmaddr ?? null);
+      // REG-EMU-REBASE. Once membership is proven, an unresolved bind
+      // (including addends) must not be read as scalar data in the emulator.
+      // Name consumers retain the original null-on-uncertainty contract.
+      if (rebaseOnly) {
+        const target = decoded && !decoded.invalidReason && !decoded.bind ? rebase(decoded.target) : null;
+        return target ?? { kind:'unresolved' };
+      }
       if (!decoded || decoded.invalidReason) return null;
       if (!decoded.bind) return rebase(decoded.target);
       const ordinal = bindOrdinal(found.ptr, found.format);
