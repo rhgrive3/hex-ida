@@ -546,6 +546,203 @@ test('[T3-11, T3-12, T3-13] product-evidence-hardened guards unbound binary, inv
   });
 });
 
+const waitFor = async (get, message) => {
+  for (let i = 0; i < 100; i++) {
+    const value = get();
+    if (value) return value;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.fail(message);
+};
+
+const MiB = 1024 * 1024;
+
+function openStrings(doc, sizes, strings, q = '') {
+  const appEl = doc.createElement('div');
+  appEl.id = 'app';
+  const host = doc.createElement('main');
+  host.id = 'ui-route-host';
+  appEl.append(host);
+  doc.body.append(appEl);
+  const snapshot = createAnalysisSnapshot({ binaryId:'scan-fixture', analysisEpoch:1 });
+  const regions = sizes.map((size, id) => ({
+    id:String(id), section:'__cstring', vmAddr:BigInt((id + 1) * MiB), size:BigInt(size),
+  }));
+  const fixture = { fileInfo:{ name:'fixture' }, sliceIndex:0, regions };
+  const route = new AbortController();
+  const signals = new Set();
+  const app = {
+    store:{ get:key => fixture[key] },
+    backend:{ gen:1, strings },
+    analysisQueries:{ async snapshot({ signal }) { signals.add(signal); return snapshot; } },
+  };
+  const router = { onRoute() {}, navigate() {} };
+  wrapHardenedRoutes(app, { router });
+  const view = router.onRoute({
+    route:{ id:'explorer' }, params:{ scope:'strings' }, query:new URLSearchParams({ q }),
+  }, { signal:route.signal });
+  return { host, view, route, signals };
+}
+
+test('REG-STRINGS-DRAIN: one click covers 15 regions and repeated clicks cannot restart the request', async () => {
+  await withFakeEnv(async ({ doc }) => {
+    const reads = [];
+    const { host, view, signals } = openStrings(doc, Array(15).fill(MiB), async ({ regionId, maxBytes }) => {
+      reads.push(regionId);
+      const base = BigInt((Number(regionId) + 1) * MiB);
+      const results = [{ addr:base, text:'region-' + regionId }];
+      if (regionId === '14') {
+        for (let i = 1; i <= 5000; i++) results.push({ addr:base + BigInt(i * 16), text:'extra-' + i });
+      }
+      return { complete:true, scannedBytes:maxBytes, results };
+    });
+    try {
+      const button = await waitFor(() => host.querySelector('.ui-status-action'), 'missing continuation');
+      assert.deepEqual(reads, ['0','1','2','3']);
+      button.click();
+      button.click();
+      const note = await waitFor(() => host.querySelector('.ui-complete-note'), 'one click did not cover all regions');
+      assert.match(note.textContent, /5000/);
+      assert.deepEqual(reads, Array.from({ length:15 }, (_, i) => String(i)));
+      assert.equal(signals.size, 2, 'one initial query and one continuation');
+      assert.match(host.textContent, /15\/15/);
+      assert.match(host.textContent, /region-14/);
+      assert.equal(host.querySelector('.ui-status-action'), null);
+    } finally { view.dispose(); }
+  });
+});
+
+test('REG-STRINGS-DRAIN: a zero-hit search advances inside a single region after its automatic budget', async () => {
+  await withFakeEnv(async ({ doc }) => {
+    const reads = [];
+    const { host, view } = openStrings(doc, [64 * MiB], async ({ maxBytes }) => {
+      reads.push(maxBytes / MiB);
+      return { complete:maxBytes === 64 * MiB, scannedBytes:maxBytes, results:[] };
+    }, 'absent');
+    try {
+      const button = await waitFor(() => host.querySelector('.ui-status-action'), 'missing sparse continuation');
+      // native.css hides direct role=status children at phone widths.
+      const notice = button.closest('[role="status"]');
+      assert.ok(notice && !notice.parentElement.matches('.ui-explorer-content'));
+      assert.deepEqual(reads, [16,32]);
+      button.click();
+      await waitFor(() => reads.length === 4 && host.querySelector('.ui-empty-state'), 'zero-hit scan did not finish');
+      assert.deepEqual(reads, [16,32,48,64]);
+      assert.equal(host.querySelector('.ui-partial-note'), null);
+      assert.match(host.textContent, /completely scanned|完全走査済み/);
+    } finally { view.dispose(); }
+  });
+});
+
+test('REG-STRINGS-DRAIN: a stalled prefix keeps earlier rows and discloses the unread suffix', async () => {
+  await withFakeEnv(async ({ doc }) => {
+    let reads = 0;
+    const { host, view } = openStrings(doc, [16 * MiB], async ({ maxBytes }) => {
+      reads++;
+      if (reads === 1) return { complete:false, scannedBytes:maxBytes, results:[{ addr:BigInt(MiB), text:'retained' }] };
+      return { complete:false, capped:true, scannedBytes:0, results:[] };
+    });
+    try {
+      const button = await waitFor(() => host.querySelector('.ui-status-action'), 'missing continuation');
+      button.click();
+      await waitFor(() => host.textContent.includes('backend-partial'), 'missing stall reason');
+      assert.equal(reads, 2);
+      assert.match(host.textContent, /retained/);
+      assert.match(host.textContent, /0\/1/);
+      assert.equal(host.querySelector('.ui-complete-note'), null);
+      assert.equal(host.querySelector('.ui-status-action'), null);
+    } finally { view.dispose(); }
+  });
+});
+
+test('REG-STRINGS-DRAIN: a stalled A remains partial and one click reaches readable B', async () => {
+  await withFakeEnv(async ({ doc }) => {
+    const reads = [];
+    const { host, view } = openStrings(doc, [16 * MiB, 64], async ({ regionId, maxBytes }) => {
+      reads.push(regionId);
+      if (regionId === '1') return { complete:true, scannedBytes:maxBytes, results:[{ addr:2n * BigInt(MiB), text:'later-region' }] };
+      if (reads.length === 1) return { complete:false, scannedBytes:maxBytes, results:[] };
+      return { complete:false, capped:true, scannedBytes:0, results:[] };
+    });
+    try {
+      const button = await waitFor(() => host.querySelector('.ui-status-action'), 'missing continuation');
+      button.click();
+      await waitFor(() => host.textContent.includes('backend-partial'), 'missing stall reason');
+      assert.deepEqual(reads, ['0','0','1']);
+      assert.match(host.textContent, /later-region/);
+      assert.match(host.textContent, /1\/2/);
+      assert.equal(host.querySelector('.ui-complete-note'), null);
+      assert.equal(host.querySelector('.ui-status-action'), null);
+    } finally { view.dispose(); }
+  });
+});
+
+test('REG-STRINGS-DRAIN: IME candidates leave a pending scan live until composition commits', async () => {
+  await withFakeEnv(async ({ doc }) => {
+    let finish, cancelled = 0;
+    const { host, view, signals } = openStrings(doc, [64], () => {
+      const pending = new Promise(resolve => { finish = resolve; });
+      pending.cancel = () => { cancelled++; };
+      return pending;
+    });
+    try {
+      await waitFor(() => finish, 'initial read never started');
+      const search = host.querySelector('.ui-search-field');
+      search.dispatchEvent({ type:'compositionstart' });
+      search.value = '検索';
+      search.dispatchEvent({ type:'input', isComposing:true });
+      search.dispatchEvent({ type:'input' });
+      assert.equal(cancelled, 0);
+      finish({ complete:true, scannedBytes:64, results:[{ addr:BigInt(MiB), text:'before-commit' }] });
+      await waitFor(() => host.textContent.includes('before-commit'), 'original scan never rendered');
+      assert.equal(signals.size, 1);
+      search.dispatchEvent({ type:'compositionend' });
+      await waitFor(() => host.querySelector('.ui-empty-state'), 'committed text did not filter results');
+      assert.equal(signals.size, 2);
+    } finally { view.dispose(); }
+  });
+});
+
+for (const stop of ['route', 'dispose', 'input']) {
+  test('REG-STRINGS-DRAIN: ' + stop + ' cancels a later batch and stale clicks cannot resume it', async () => {
+    await withFakeEnv(async ({ doc }) => {
+      let reads = 0, cancelled = 0, finish;
+      const { host, view, route, signals } = openStrings(doc, [16 * MiB], ({ maxBytes }) => {
+        reads++;
+        const reply = { complete:maxBytes === 16 * MiB, scannedBytes:maxBytes, results:[] };
+        if (reads !== 3) return Promise.resolve(reply);
+        const pending = new Promise(resolve => { finish = () => resolve(reply); });
+        pending.cancel = () => { cancelled++; };
+        return pending;
+      });
+      try {
+        const button = await waitFor(() => host.querySelector('.ui-status-action'), 'missing continuation');
+        button.click();
+        await waitFor(() => finish, 'third batch never started');
+        if (stop === 'route') route.abort();
+        if (stop === 'dispose') view.dispose();
+        if (stop === 'input') {
+          const search = host.querySelector('.ui-search-field');
+          search.value = 'absent';
+          search.dispatchEvent({ type:'input' });
+        }
+        assert.equal(cancelled, 1);
+        const before = host.textContent;
+        finish();
+        button.click();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(reads, 3);
+        assert.equal(signals.size, 2);
+        assert.equal(host.textContent, before);
+        if (stop === 'input') {
+          await waitFor(() => host.querySelector('.ui-empty-state'), 'replacement query did not finish');
+          assert.equal(reads, 5, 'retry the cancelled prefix then scan the last prefix');
+        }
+      } finally { view.dispose(); }
+    });
+  });
+}
+
 test('[T3-17] Canonical strings disposes detached results before loading and after failure', async () => {
   await withFakeEnv(async ({ doc }) => {
     const appEl = doc.createElement('div');
@@ -579,14 +776,6 @@ test('[T3-17] Canonical strings disposes detached results before loading and aft
     const router = { current: null, onRoute() {}, navigate() { return true; } };
     wrapHardenedRoutes(app, { router });
     const view = router.onRoute({ route: { id: 'explorer' }, params: { scope: 'strings' }, query: new URLSearchParams() });
-    const waitFor = async (get, message) => {
-      for (let i = 0; i < 100; i++) {
-        const value = get();
-        if (value) return value;
-        await new Promise(resolve => setTimeout(resolve, 10));
-      }
-      assert.fail(message);
-    };
     try {
       const previous = await waitFor(() => host.querySelector('.ui-virtual-list'), 'initial string results are missing');
       assert.equal(previous.listeners.get('scroll')?.length, 1);

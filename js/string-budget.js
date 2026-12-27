@@ -630,6 +630,14 @@ export async function scanStringBatch({
       // REG-10194-PAGES: skipping a stalled capped region incorrectly
       // certified a missing suffix (including newCount) as complete.
       if (cursor.acceptedInRegion === prevAddedInRegion) {
+        // REG-STRINGS-DRAIN: retain the unread suffix as a gap, but do
+        // not strand subsequent regions behind a non-advancing backend.
+        if (cursor.regionIndex + 1 < targets.length) {
+          recordGap(false, cursor.byteOffset > 0);
+          cursor.regionIndex++;
+          cursor.byteOffset = cursor.acceptedInRegion = 0;
+          continue;
+        }
         stalled = true;
         break;
       }
