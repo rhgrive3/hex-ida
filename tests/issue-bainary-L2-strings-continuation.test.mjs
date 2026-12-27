@@ -317,6 +317,22 @@ test('REG-INDEX-REPLAY: a sparse 64 MiB region stays resumable within each prefi
 });
 
 for (const consumer of ['goal','explorer']) {
+  test(`REG-INDEX-DATA: ${consumer} scans mapped data with metadata selected`, async () => {
+    const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+    const reads = [];
+    const app = makeFakeApp([
+      {id:'meta', section:'.strtab', stringMetadata:true, size:64n},
+      {id:'data', section:'.data', mapped:true, vmAddr:4096n, size:64n},
+    ], {gen:1, binaryId:'mapped', strings:async ({regionId}) => {
+      reads.push(regionId);
+      return {results:[{text:'payload',offset:0,addr:4096n}],scannedBytes:64,complete:true};
+    }});
+    installSharedAppArtifacts(app);
+    const queries = createProductSurfaceQueries(app);
+    if (consumer === 'goal') await app.ensureStrings({autoWasm:true});
+    else await queries.strings(await queries.snapshot(),{}, {},{autoWasm:true});
+    assert.deepEqual(reads, ['data']);
+  });
   test(`REG-INDEX-RACE: ${consumer} retains a newer cursor beyond its remaining replay allowance`, async () => {
     const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
     const mib = 1024*1024;

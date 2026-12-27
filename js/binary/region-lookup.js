@@ -31,7 +31,10 @@ export function isELFStringMetadata(image, section) {
 }
 
 export function isStringCandidate(region) {
-  return !region.stringMetadata && (region.cstrings || region.stringMetadataRanges?.length > 0 ||
+  // Allocated ELF data can contain literals even when the selected
+  // section is metadata. Never cache a selection-dependent empty scan.
+  return !region.stringMetadata && ((region.section === '.data' && isMappedRegion(region) && !region.zerofill)
+    || region.cstrings || region.stringMetadataRanges?.length > 0 ||
     /string|cstring|objc_methname|objc_method|objc_classname|objc_class|oslogstring|const|ustring|swift5_reflstr/i.test(region.section || ''));
 }
 
