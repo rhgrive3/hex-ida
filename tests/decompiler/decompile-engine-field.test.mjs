@@ -804,10 +804,10 @@ test('REG-OBJC-RESULT: only object-producing selectors feed a following message'
     { mn:'mov', ops:'x2, #3', word:0xd2800062 },
     { mn:'b', ops:'#0x12000', word:0x140007fc },
   ], {symbolFor});
-  for (const returnType of ['id', 'void']) {
+  for (const returnType of ['id', 'void', '__fp16', 'long double', 'CGFloat', 'float32', 'vector']) {
     const out = decompile(model, {...opts, _engine:'js', callPrototypeFor:a => a === 0x11000n ? {returnType} : null});
     const binding = out.pseudocode.match(/(\w+) = \[.+ provider\]/)?.[1];
-    if (returnType === 'void') assert.equal(binding, undefined);
+    if (returnType !== 'id') assert.equal(binding, undefined, returnType);
     else assert.ok(binding && out.pseudocode.includes('[' + binding + ' notify:3]'), out.pseudocode);
   }
 });
@@ -822,6 +822,25 @@ test('REG-DISPLAY-RENAME: project function tokens only and withhold ambiguous or
   assert.equal(render(), '計算(compute); obj.compute(); /* compute() */ 表示("compute()");');
   opts.originalNameAt = () => '_compute';
   assert.equal(render(), code);
+  model.calls.push({target:256n});
+  assert.equal(render(), code, 'another call to the first target cannot undo a collision');
+  model.calls.shift();
+  assert.equal(render(), code, 'the declaration itself is also a possible owner');
+});
+
+test('REG-DISPLAY-RENAME: unrelated aliases preserve the model symbol resolver and argument count', () => {
+  const symbolFor = a => a === 0x11000n ? '_objc_alloc' : null;
+  const { model, opts } = makeArm64Fixture([
+    {mn:'bl', ops:'#0x11000', word:0x94000400}, {mn:'ret', word:0xd65f03c0},
+  ], {symbolFor, globalDataDisplay:true});
+  model.symbolFor = symbolFor;
+  delete opts.symbolFor;
+  const before = decompile(model, opts);
+  assert.match(before.pseudocode, /_objc_alloc\(a1\)/);
+  const notes = {names:new Map([['256', '計算']])};
+  const shown = decompile(model, {...opts, notes});
+  assert.equal(shown.pseudocode, before.pseudocode);
+  assert.equal(shown.engine, before.engine);
 });
 
 test('REG-OBJC-RESULT: folded ARC retain preserves the message that produced the receiver', () => {

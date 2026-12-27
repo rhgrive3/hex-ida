@@ -1631,7 +1631,14 @@ export class App {
           });
           if(fnController.signal.aborted) throw appProducerAbortError(fnController.signal);
           if(epoch!==this.backend.gen)return null;
-          if(res?.starts?.length){sym.addFunctions(res.starts,{source:'heuristic',confidence:0.55,confirmed:false});sym.guessed=true;remaining=Math.max(0,remaining-res.starts.length);}
+          if (res?.starts?.length) {
+            // REG-MACHO-DISCOVERY-BUDGET (tests/audit-9993-app-state.test.mjs):
+            // A replay of 199,941 LC seeds must leave room for all 100 stubs.
+            // They were already charged in sym.functionCount above (#5558).
+            const added = sym.addFunctions(res.starts, { source:'heuristic', confidence:0.55, confirmed:false });
+            sym.guessed = true;
+            remaining = Math.max(0, remaining - (added ?? res.starts.length));
+          }
           const complete=res?.discoveryComplete===true || res?.completeness?.complete===true || res?.complete===true;
           results.push({regionId:r.id,complete,capped:!!res?.capped,discovered:res?.starts?.length||0});
           if(!complete)reasons.push(`${r.id}:${res?.completeness?.reason||res?.truncationReason||'function-discovery-incomplete'}`);

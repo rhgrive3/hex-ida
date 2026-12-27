@@ -67,6 +67,42 @@ function manualBlock(bytes, starts, alignment, narrow, wide, flags, capacity) {
   return hits;
 }
 
+// REG-NUMERIC-DATA-LITERAL (issue-5511-numeric-pattern.test.mjs): the words
+// 52800000 72aa5000 can build the same number as the first raw literal.
+// Mask whole affected instructions before matching so data cannot extend a
+// real MOVZ with a false MOVK. Keep the raw scan on the original bytes.
+function instructionInput(bytes, addr, overlaps, ranges, next) {
+  const limit = addr + BigInt(bytes.length);
+  if (overlaps) {
+    if (!overlaps(addr, BigInt(bytes.length))) return bytes;
+    const copy = new Uint8Array(bytes);
+    // The classic worker owns its indexed data-in-code lookup. Prune disjoint
+    // spans instead of querying metadata for every instruction in the block.
+    function mask(start, words) {
+      if (!words || !overlaps(addr + BigInt(start), BigInt(words * 4))) return;
+      if (words === 1) {
+        copy.fill(0, start, start + 4);
+        return;
+      }
+      const half = words >>> 1;
+      mask(start, half);
+      mask(start + half * 4, words - half);
+    }
+    const first = Number((0n - addr) & 3n);
+    mask(first, Math.max(0, (bytes.length - first) >> 2));
+    return copy;
+  }
+  // The platform worker supplies intervals. Round out even partial words.
+  let copy = bytes;
+  for (let i = next; i < ranges.length && ranges[i].start < limit; i++) {
+    const {start, end} = ranges[i];
+    if (end <= addr) continue;
+    if (copy === bytes) copy = new Uint8Array(bytes);
+    copy.fill(0, Number(start > addr ? start - addr : 0n), Number(end < limit ? end - addr : bytes.length));
+  }
+  return copy;
+}
+
 export async function scanWorkerNumbers(getEngine, {
   number, region, from = 0n, cap, read, cancelled, progress, yieldTask, dataInCode = null, autoWasm = false,
 }) {
@@ -78,6 +114,11 @@ export async function scanWorkerNumbers(getEngine, {
   const code = region.exec && (machine ? /^arm64e?$/i.test(machine) : arm64);
   let flags = narrow === null ? RAW64 : float ? RAW32 | RAW64 : RAW32;
   if (code) flags |= X | (narrow === null ? 0 : W) | (float ? D | (narrow === null ? 0 : S) : 0);
+  const ranges = code && !dataInCode && Array.isArray(region.dataInCode)
+    ? region.dataInCode.filter(r => r?.address != null && r.length > 0)
+      .map(r => ({ start:BigInt(r.address) & ~3n, end:(BigInt(r.address) + BigInt(r.length) + 3n) & ~3n }))
+      .sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : 0) : [];
+  let next = 0;
   const total = BigInt(region.size), base = BigInt(region.vmAddr);
   const results = [];
   let pos = BigInt(from);
@@ -93,30 +134,37 @@ export async function scanWorkerNumbers(getEngine, {
     const starts = pos + BigInt(length) === total ? length : length - 15;
     const alignment = Number((base + pos) & 3n);
     const ex = getEngine();
-    let hits;
-    if (typeof ex?.hex_number_search === 'function') {
-      hits = nativeBlock(ex, bytes, starts, alignment, narrow ?? 0, wide, flags, cap + 1);
-    } else {
+    const native = typeof ex?.hex_number_search === 'function';
+    if (!native) {
       if (autoWasm) autoWasmRequired('byte_search', 'hex_number_search');
       recordFallback('byte_search:manual_number');
-      hits = manualBlock(bytes, starts, alignment, narrow ?? 0, wide, flags, cap + 1);
     }
-    let consumed = starts;
+    const scan = (input, modes) => native
+      ? nativeBlock(ex, input, starts, alignment, narrow ?? 0, wide, modes, cap + 1)
+      : manualBlock(input, starts, alignment, narrow ?? 0, wide, modes, cap + 1);
+    while (next < ranges.length && ranges[next].end <= base + pos) ++next;
+    const codeBytes = code ? instructionInput(bytes, base + pos, dataInCode, ranges, next) : bytes;
+    let hits;
+    if (codeBytes === bytes) hits = scan(bytes, flags);
+    else {
+      // At most one row per address, preferring a real instruction to raw data.
+      const unique = new Map();
+      for (const hit of scan(bytes, flags & (RAW32 | RAW64))) unique.set(hit >>> 3, hit);
+      for (const hit of scan(codeBytes, flags & ~(RAW32 | RAW64))) unique.set(hit >>> 3, hit);
+      hits = [...unique.values()].sort((a, b) => a - b);
+    }
     for (const hit of hits) {
       const i = hit >>> 3, tag = hit & 7;
       const byteOff = pos + BigInt(i);
       const addr = base + byteOff;
       const size = tag === 1 ? 8 : tag > 2 && tag < 6 ? (tag - 1) * 4 : 4;
-      if (tag >= 2 && dataInCode?.(addr, BigInt(size))) continue;
       if (results.length === cap) return finish(false, true);
       const text = tag === 6 ? 'FMOV' : tag >= 2
         ? (bytes[i+3] & 64 ? 'MOVZ' : 'MOVN') + ' + MOVK'.repeat(tag - 2)
         : Array.from(bytes.subarray(i, i + size), b => b.toString(16).padStart(2, '0')).join(' ').toUpperCase();
       results.push({ addr, byteOff:external(byteOff), row:external(byteOff / 4n), text });
     }
-    // Some instruction hits can fall in a declared data-in-code interval.
-    if (hits.length === cap + 1) consumed = (hits[hits.length - 1] >>> 3) + 1;
-    pos += BigInt(consumed);
+    pos += BigInt(starts);
     progress(external(pos - BigInt(from)), external(total - BigInt(from)), results.length);
     if (pos < total) await yieldTask();
   }

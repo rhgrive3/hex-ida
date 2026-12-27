@@ -664,23 +664,31 @@ export async function openMachOSlots(file, sliceIndex = 0) {
         end = table.addr + table.size;
         const format = imports.formats.get(table.segIndex);
         if (format == null) continue;
-        if (!PTR_64.has(format) && !PTR_ARM64E.has(format) && format !== PTR_ARM64E_24) { complete = false; continue; }
+        const stride = chainNext(0n, format)?.stride;
+        if (!stride) { complete = false; continue; }
         for (let pos = 0n; pos + 8n <= table.size;) {
           signal?.throwIfAborted();
           const addr = table.addr + pos;
-          const len = Math.min(DISCOVERY_SCAN_WORDS * 4, Number(table.size - pos)) & ~7;
+          const len = Math.min(DISCOVERY_SCAN_WORDS * 4, Number(table.size - pos)) & -stride;
           const chunk = await this.readBytes(addr, len);
           if (!chunk) return { sites, complete:false };
-          let candidates;
+          const candidates = [];
           if (manual) {
             const view = new DataView(chunk.buffer, chunk.byteOffset, len);
-            candidates = [];
-            for (let i = 0; i < len; i += 8) {
+            for (let i = 0; i + 8 <= len; i += stride) {
               if (decodeChainedPointer(view.getBigUint64(i, true), format, header.vmaddr)?.target === target) candidates.push(i);
             }
           } else {
-            candidates = wasmArm64FunctionMetadata(chunk, addr, header.vmaddr, target, target + 1n, 0, format);
-            if (!candidates) throw Object.assign(new Error('AUTO_WASM_REQUIRED: function_metadata'), {code:'AUTO_WASM_REQUIRED'});
+            // REG-MACHO-XREF-STRIDE (tests/issue-5388-chained-fixups-chain-membership.mjs):
+            // The engine consumes 8-byte records. Format 6 also permits a
+            // slot at +0x304 before +0x310, so merge both alignments before paging.
+            for (let shift = 0; shift < 8 && shift + 8 <= len; shift += stride) {
+              const input = chunk.subarray(shift, shift + ((len - shift) & ~7));
+              const hits = wasmArm64FunctionMetadata(input, addr + BigInt(shift), header.vmaddr, target, target + 1n, 0, format);
+              if (!hits) throw Object.assign(new Error('AUTO_WASM_REQUIRED: function_metadata'), {code:'AUTO_WASM_REQUIRED'});
+              for (const i of hits) candidates.push(i + shift);
+            }
+            if (stride === 4) candidates.sort((a,b) => a - b);
           }
           for (const i of candidates) {
             signal?.throwIfAborted();
@@ -691,7 +699,8 @@ export async function openMachOSlots(file, sliceIndex = 0) {
             if (sites.length === cap) return { sites, complete:false, queryLimited:limit < 5000 };
             sites.push(site);
           }
-          pos += BigInt(len);
+          // Carry the unfinished slot at block end - 4 into the next read.
+          pos += BigInt(len - 8 + stride);
         }
       }
       return { sites, complete };

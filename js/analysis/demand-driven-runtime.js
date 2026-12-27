@@ -617,9 +617,12 @@ function installCancellableFunctionDiscovery(app) {
               abortIfNeeded(producerController.signal);
               if (epoch !== demandAnalysisEpoch(app) || !sameDemandArtifactOrSettled(artifact, demandArtifactIdentity(app))) throw Object.assign(new Error('stale function discovery'), { stale:true });
               if (result?.starts?.length) {
-                symbols.addFunctions(result.starts, { source:'heuristic', confidence:0.55, confirmed:false });
+                // REG-MACHO-DISCOVERY-BUDGET (tests/audit-9993-app-state.test.mjs):
+                // Replaying 199,941 already counted LC starts must leave space
+                // for 100 stubs. Keep the worker's partial status intact (#5558).
+                const added = symbols.addFunctions(result.starts, { source:'heuristic', confidence:0.55, confirmed:false });
                 symbols.guessed = true;
-                remaining = Math.max(0, remaining - result.starts.length);
+                remaining = Math.max(0, remaining - (added ?? result.starts.length));
               }
               const complete = result?.discoveryComplete === true || result?.completeness?.complete === true || result?.complete === true;
               results.push({ regionId:item.id, complete, capped:!!result?.capped, discovered:result?.starts?.length || 0 });

@@ -97,3 +97,24 @@ test('REG-NUMERIC-SEARCH: IEEE-754 literals, FMOV S/D, and exact 64-bit move seq
     assert.deepEqual(result, await scanWorkerNumbers(() => null, options));
   }
 });
+
+test('REG-NUMERIC-DATA-LITERAL: instruction lookalikes cannot hide raw hits or extend preceding moves', async () => {
+  // MOVZ W0,#0 ; MOVK W0,#0x5280,LSL #16. The first word is also the
+  // literal 0x52800000. The second word is data in all three cases.
+  const bytes = new Uint8Array([0,0,128,82, 0,80,170,114]);
+  for (const search of [searchWorkerNumbers, opts => scanWorkerNumbers(() => null, opts)]) {
+    const opts = scanOptions(bytes, '0x52800000');
+    const hit = await search({...opts, dataInCode:() => true});
+    assert.deepEqual(hit.results.map(h => [h.byteOff,h.text]), [[0,'00 00 80 52']]);
+    for (const split of [
+      {dataInCode:(addr, size) => addr + size > opts.region.vmAddr + 4n},
+      {region:{...opts.region, dataInCode:[{address:opts.region.vmAddr + 5n, length:1}]}},
+    ]) {
+      const raw = await search({...opts, ...split});
+      assert.deepEqual(raw.results.map(h => [h.byteOff,h.text]), [[0,'00 00 80 52']]);
+      const zero = await search({...opts, ...split, number:numberQuery('0', 'arm64')});
+      assert.deepEqual(zero.results.map(h => [h.byteOff,h.text]), [[0,'MOVZ']]);
+    }
+    assert.deepEqual(bytes, new Uint8Array([0,0,128,82, 0,80,170,114]));
+  }
+});

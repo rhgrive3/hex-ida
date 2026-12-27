@@ -3713,6 +3713,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const affected = Boolean(detail.bulk)
       || (Array.isArray(detail.affectedAddrs) && detail.affectedAddrs.some((a) => normalizeNodeAddr(a) === addr));
     if (!affected) return;
+    // REG-PATCH-MARKS (tests/ui/workbench-columns.browser.mjs): extending
+    // +0x4ad to four bytes changes two rows but not the active count. Use
+    // the patch set's coalesced invalidation before rendering the tab.
+    if (showPatchStatus && detail.bulk) syncPatchStatus();
     syncLiveName(true, { skipScopedInvalidation: true });
   };
   document.addEventListener('hex:notes-attached', onNotesAttached);
@@ -5648,12 +5652,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     }
   };
 
-  const unsubPatches = showPatchStatus && app.store?.subscribe?.((_state, change) => {
-    if (disposed || !change || !('patches' in change)) return;
-    syncPatchStatus();
-    refreshActiveTabOnRename();
-  });
-
   (async () => {
     try {
       if (tab === 'calls') {
@@ -5724,7 +5722,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       detachPseudoLongPress();
       document.removeEventListener('hex:symbol-renamed', onSymbolRenamed);
       document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated);
-      if (typeof unsubPatches === 'function') unsubPatches();
       if (typeof unsubBookmarks === 'function') unsubBookmarks();
       if (typeof unsubNotes === 'function') unsubNotes();
       fallbackRouteController?.abort('function-workspace-disposed');

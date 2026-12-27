@@ -551,8 +551,14 @@ export function displayAliases(opts, model) {
   const owners = new Map();
   const remember = (id, addr, alias) => {
     if (!id || !/^[a-zA-Z_$][\w$]*$/.test(id) || C_KEYWORDS.has(id)) return;
-    if (owners.has(id) && owners.get(id) !== addr) identifiers.delete(id);
-    else if (alias && /^[\p{ID_Start}_$][\p{ID_Continue}$]*$/u.test(alias)) identifiers.set(id, alias);
+    // REG-DISPLAY-RENAME (decompile-engine-field): A, B, A sharing
+    // _compute must stay ambiguous even when the first owner repeats.
+    if (owners.has(id) && owners.get(id) !== addr) {
+      owners.set(id, null);
+      identifiers.delete(id);
+      return;
+    }
+    if (alias && /^[\p{ID_Start}_$][\p{ID_Continue}$]*$/u.test(alias)) identifiers.set(id, alias);
     if (!owners.has(id)) owners.set(id, addr);
   };
   // Only label the current function and its direct callees. If two targets
@@ -573,10 +579,13 @@ export function displayAliases(opts, model) {
   register(opts.addr, opts.name);
   for (const call of model?.calls || []) if (!call.indirect) register(call.target, call.name);
   const notes = Object.create(opts.notes, { names:{ value:remaining, enumerable:true } });
-  const symbolFor = a => {
-    const name = opts.symbolFor?.(a);
+  // Keep decompile.js's resolver precedence. Otherwise an unrelated 計算
+  // note can turn the model's _objc_alloc(a1) into sub_11000(a1,a2,a3).
+  const resolve = opts.symbolFor ?? model?.symbolFor;
+  const symbolFor = resolve && (a => {
+    const name = resolve(a);
     return name && aliases.get(String(a)) === name ? opts.originalNameAt?.(a) ?? null : name;
-  };
+  });
   const current = aliases.get(String(opts.addr));
   const name = current && current === opts.name ? opts.originalNameAt?.(opts.addr) ?? '' : opts.name;
   return {

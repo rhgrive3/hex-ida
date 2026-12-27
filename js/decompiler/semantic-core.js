@@ -4303,8 +4303,12 @@ function connectObjcResults(ctx) {
       try { prototype = ctx.opts.callPrototypeFor?.(inst.extra?.target, name, inst); }
       catch { continue; }
       prototype ??= inst.callPrototype ?? inst.extra?.callPrototype;
-      const returnType = prototype?.returnType ?? ctx.callByRow.get(inst.row)?.api?.ret;
-      if (prototype?.returnsValue === false || /^(void|double|float)$/i.test(String(returnType).trim())) continue;
+      if (prototype?.returnsValue === false || prototype?.void === true) continue;
+      // REG-OBJC-RESULT (decompile-engine-field): a __fp16 or long double
+      // provider returns in V0, so it cannot supply the next receiver in X0.
+      const type = String(prototype?.returnType ?? prototype?.ret ?? ctx.callByRow.get(inst.row)?.api?.ret ?? '').trim();
+      if (/^(?:CGFloat|long\s+double|float(?:16|32|64))$/i.test(type)) continue;
+      if (type && !x0(returnRegisterForContext({ ir:ctx.ir, opts:ctx.opts, abiReturnType:type }))) continue;
       producer = inst;
     }
     exits.set(block.index, producer);

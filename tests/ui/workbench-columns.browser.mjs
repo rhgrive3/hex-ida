@@ -845,6 +845,15 @@ async function reviewRegressions() {
     assert.equal(await badge.isVisible(), true);
     assert.deepEqual(await page.locator('.ui-asm-row.patched').evaluateAll(rows => rows.map(row => BigInt(row.dataset.address).toString(16))), ['1000004ac']);
     assert.ok(await page.locator('.ui-pseudocode-line.patched').count() > 0);
+    // REG-PATCH-MARKS: growing one active patch crosses into the next
+    // instruction without changing the active count. Stay on this tab.
+    await page.evaluate(async () => {
+      const a = window.__app, offset = 0x4ad;
+      const bytes = new Uint8Array(await a.store.get('file').slice(offset, offset + 4).arrayBuffer());
+      a.patches.add(BigInt(offset), bytes, bytes.map(b => b ^ 4));
+    });
+    await page.locator('.ui-asm-row.patched').nth(1).waitFor({timeout:5000});
+    assert.deepEqual(await page.locator('.ui-asm-row.patched').evaluateAll(rows => rows.map(row => BigInt(row.dataset.address).toString(16))), ['1000004ac', '1000004b0']);
     await go(page, '/function/' + start + '/flow');
     await page.locator('.ui-graph-shell').waitFor();
     assert.equal(await badge.isVisible(), true);
