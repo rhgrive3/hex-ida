@@ -9,6 +9,7 @@ import { registerProgramMode, trackProgramPublication, waitForInteractive } from
 const INSTALL_VERSION = 'shared-app-artifacts/v3';
 const STRING_ENTRIES = new WeakMap();
 const PROGRAM_ENTRIES = new WeakMap();
+const PROGRAM_ATTEMPTS = new WeakMap();
 const DISCOVERY_ONLY_GRAPHS = new WeakMap();
 const ARTIFACT_SOURCES = new WeakMap();
 const SOURCE_OBJECT_IDS = new WeakMap();
@@ -226,15 +227,23 @@ export async function ensureCurrentProgram(app, options = {}, isCurrent = () => 
   // Keep retries bounded: a continuously mutating symbol table is a real
   // instability and must not turn one UI action into an unbounded rescan loop.
   const MAX_STALE_SYMBOL_RETRIES = 3;
-  const build = async () => app.ensureProgram(options);
   const run = (attempt) => {
     throwIfAborted(options?.signal ?? null);
-    const publication = build().catch(error => {
+    const retry = error => {
       const retryable = error?.stale === true && error.message === 'stale shared program symbols';
       if (!retryable || attempt >= MAX_STALE_SYMBOL_RETRIES || !isCurrent()) throw error;
       return run(attempt + 1);
-    });
-    if (options?.priority === 'background') trackProgramPublication(app.programBusy, publication);
+    };
+    let request;
+    try { request = app.ensureProgram(options); }
+    catch (error) { return retry(error); }
+    const publication = Promise.resolve(request).catch(retry);
+    // REG-CALLS-OVERLAP (scan-parallel-equivalence.test.mjs): a manual
+    // scan may own programBusy when a waiter joins the automatic scan.
+    // Direct producers return the attempt itself, shared ones wrap it.
+    if (options?.priority === 'background' && request?.then) {
+      trackProgramPublication(PROGRAM_ATTEMPTS.get(request) ?? request, publication);
+    }
     return publication;
   };
   return run(0);
@@ -908,7 +917,9 @@ export function installSharedAppArtifacts(app) {
         if (app.programBusyEpoch === epoch && app.programBusy === entry.promise) { app.programBusy = null; app.programBusyEpoch = -1; }
       }
     }
-    return attach(entry, options);
+    const request = attach(entry, options);
+    PROGRAM_ATTEMPTS.set(request, entry.promise);
+    return request;
   };
 
   // B1a is an explicit downstream step, single-flighted per bootstrap discovery

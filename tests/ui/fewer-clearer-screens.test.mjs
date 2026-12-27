@@ -324,7 +324,7 @@ test('REG-CALLS-RETRY: Calls keeps the preview until the retried graph publishes
   const dom = setupMockDom();
   try {
     const { h, card, uiButton, loadingState } = await import('../../js/ui/primitives.js');
-    for (const change of ['none', 'tab', 'route', 'failure']) {
+    for (const change of ['none', 'tab', 'route', 'failure', 'draw-error']) {
       const first = Promise.withResolvers(), retry = Promise.withResolvers();
       const tab = new AbortController(), content = new MockElement(), rendered = [];
       const local = {}, full = { __hexAutoWasm:true };
@@ -345,7 +345,11 @@ test('REG-CALLS-RETRY: Calls keeps the preview until the retried graph publishes
       const render = runInNewContext(body + '\nrenderCalls', {
         ...priority, app, content, addr:0x1000n, text:(_ja,en) => en, h, card, uiButton, loadingState,
         tabRenderScope:{ spawn:() => tab.signal }, viewCurrent:() => active, routeSignal:tab.signal,
-        callGraph:program => { rendered.push(program); return { nodes:[], edges:[] }; },
+        callGraph:program => {
+          if (change === 'draw-error' && program === full) throw new Error('render failed');
+          rendered.push(program);
+          return { nodes:[], edges:[] };
+        },
         findEntryPaths:() => ({ paths:[], complete:true }), functionName:() => 'main',
         disposeGraphWraps() {}, trackGraphWrap:node => node, graphViewKey:() => 'calls',
         renderGraph:() => new MockElement(), graphLegend:() => new MockElement(),
@@ -370,13 +374,23 @@ test('REG-CALLS-RETRY: Calls keeps the preview until the retried graph publishes
       await tick();
       assert.deepEqual(rendered, change === 'none' ? [local, full] : [local]);
       if (change === 'none') {
+        assert.equal(refreshedStrict, undefined, 'publication refresh must not start another request');
+        assert.equal(rendered[1], full, 'render the originating strict publication directly');
+        assert.doesNotMatch(content.textContent, /Showing local results/);
+        content.querySelectorAll('button').find(button => button.dataset.depth === '2').click();
+        assert.equal(rendered[2], full, 'depth changes retain the bound publication');
+        assert.equal(refreshedStrict, undefined);
+        await render();
         assert.equal(refreshedStrict, true);
         assert.doesNotMatch(content.textContent, /Showing local results/);
         app.program = { __hexAutoWasm:false };
         await render();
         assert.equal(refreshedStrict, false, 'manual graph stays usable without WASM');
       }
-      if (change === 'failure') assert.match(content.textContent, /full index is unavailable/);
+      if (change === 'failure' || change === 'draw-error') {
+        assert.match(content.textContent, /full index is unavailable/);
+        assert.match(content.textContent, /Callers \(0\)/);
+      }
     }
   } finally { dom.restore(); }
 });

@@ -281,3 +281,29 @@ test('REG-POOL-DOM: dispatch normalizes a read-only exception and retires the fa
   assert.equal(pool.activeWorkerCount, 0);
   assert.equal(pool.queuedCount, 0);
 });
+
+for (const stage of ['factory', 'dispatch']) {
+  test(`REG-POOL-THROWN: ${stage} settles jobs even for unprintable failures`, async t => {
+    const throwing = Object.freeze({
+      get message() { throw new Error('message inaccessible'); },
+      get name() { throw new Error('name inaccessible'); },
+    });
+    for (const cause of [Object.freeze(Object.create(null)), Object.freeze({ message:Symbol('failure') }), throwing]) {
+      const pool = new ScanWorkerPool({ workerFactory() {
+        if (stage === 'factory') throw cause;
+        return { postMessage() { throw cause; }, terminate() {} };
+      } });
+      t.after(() => pool.dispose());
+      const request = pool.runTask({ t:'scanStage1', epoch:1, requestId:1 });
+      await assert.rejects(request, error => {
+        assert.equal(error.cause, cause);
+        assert.equal(error.code, 'WORKER_FAILED');
+        assert.equal(error.workerName, 'scan');
+        assert.ok(typeof error.message === 'string' && error.message.length);
+        return true;
+      });
+      assert.equal(pool.queuedCount, 0);
+      assert.equal(pool.activeWorkerCount, 0);
+    }
+  });
+}

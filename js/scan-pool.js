@@ -29,15 +29,26 @@ function makeDisposedError() {
   return error;
 }
 
+// REG-POOL-THROWN (interactive-graph.test.mjs): thrown values may
+// lack a prototype or have throwing getters. A second throw here would
+// strand every queued job before the rejection or survivor drain.
+function workerFailureDetails(event) {
+  let cause;
+  try {
+    cause = event?.error;
+    const message = String(cause?.message ?? event?.message ?? cause ?? 'Scan worker failed.');
+    const name = cause?.name;
+    return { cause, message, name:typeof name === 'string' && name ? name : 'Error' };
+  } catch {
+    return { cause, message:'Scan worker failed.', name:'Error' };
+  }
+}
+
 function makeWorkerFailedError(event) {
   // REG-POOL-DOM (interactive-graph.test.mjs): UnknownError has a
-  // read-only code. Mutating it strands the queue before a paused worker
-  // can drain, or before queued jobs can reject if no workers survived.
-  const cause = event?.error;
-  const message = cause?.message ?? event?.message ?? String(cause ?? 'Scan worker failed.');
-  const error = new Error(message, { cause });
-  if (cause?.name) error.name = cause.name;
-  return Object.assign(error, { code:'WORKER_FAILED', workerName:'scan' });
+  // read-only code. Set worker metadata only on an owned Error.
+  const { cause, message, name } = workerFailureDetails(event);
+  return Object.assign(new Error(message, { cause }), { name, code:'WORKER_FAILED', workerName:'scan' });
 }
 
 function requestKey(epoch, requestId) {

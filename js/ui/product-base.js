@@ -5149,11 +5149,34 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       // preview and refresh, while retaining explicit manual graphs.
       const indexing = app.programBusy;
       const autoWasm = programAutoWasm(app);
-      const preview = indexing && !app.program && app.localCallGraph
-        ? await app.localCallGraph(addr, { signal:tabSignal, autoWasm }) : null;
-      if (!preview) await app.ensureProgram({ signal:tabSignal, autoWasm });
+      // REG-CALLS-OVERLAP (scan-parallel-equivalence.test.mjs): capture
+      // the outcome before awaiting local edges. A later automatic scan
+      // must never replace the manual graph or redirect its refresh.
+      const publication = indexing && !app.program && app.localCallGraph
+        ? programPublication(indexing).then(full => full, () => null) : null;
+      const preview = publication ? await app.localCallGraph(addr, { signal:tabSignal, autoWasm }) : null;
+      const program = preview ? preview.program : await app.ensureProgram({ signal:tabSignal, autoWasm });
       if (!viewCurrent() || tabSignal.aborted) return;
-      const program = preview?.program ?? app.program;
+      const hint = preview ? h('p', 'ui-hint', text('索引作成中です。現在の領域の結果を表示しています。', 'Indexing is in progress. Showing local results.')) : null;
+      drawCalls(program, hint);
+      if (hint) {
+        const unavailable = () => {
+          if (!viewCurrent() || tabSignal.aborted) return;
+          hint.textContent = text('全体の索引を取得できません。現在の領域の結果のみ表示しています。', 'The full index is unavailable. Showing local results only.');
+        };
+        publication.then(full => {
+          if (!viewCurrent() || tabSignal.aborted) return;
+          if (full) drawCalls(full, null);
+          else unavailable();
+        }).catch(unavailable);
+      }
+    } catch (err) {
+      if (tabSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
+      throw err;
+    }
+
+    function drawCalls(program, previewHint) {
+      if (!viewCurrent() || tabSignal.aborted) return;
       if (!program || program.unsupported || (program.graphCompleteness && !program.graphCompleteness.supported)) {
         content.replaceChildren(emptyState(
           text('呼び出し関係を構築できません', 'Call graph unsupported'),
@@ -5189,7 +5212,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           onClick: () => {
             if (callDepth === d) return;
             callDepth = d;
-            void renderCalls();
+            drawCalls(program, previewHint);
           },
         });
         dBtn.dataset.depth = String(d);
@@ -5228,7 +5251,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         return null;
       };
       const { paths, complete } = findEntryPaths(program, nameOf, addr);
-      if (!paths.length && !preview) {
+      if (!paths.length && !previewHint) {
         origin.body.append(h('p', 'ui-sub', text('入口までの道は見つかりませんでした。', 'No path from a known entry point.')));
       } else {
         for (const path of paths) {
@@ -5277,7 +5300,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         body.append(expand);
       };
       const callersCard = card(text(`呼び出し元（${callers.length}${callersTruncated ? '+' : ''}）`, `Callers (${callers.length}${callersTruncated ? '+' : ''})`));
-      if (!callers.length && !preview) {
+      if (!callers.length && !previewHint) {
         callersCard.body.append(h('p', 'ui-sub', text('呼び出し元は見つかりませんでした。', 'No callers found.')));
         // REG-CALLS-OBJC-NONE: "no callers" for -[AppController application:…]
         // read as dead code; a message send never appears as a direct call.
@@ -5303,12 +5326,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         if (callersTruncated) {
           callersCard.body.append(uiButton(text('さらに読み込む（+50）', 'Load more (+50)'), {
             cls: 'ui-secondary-action',
-            onClick: () => { callersLimit += 50; void renderCalls(); },
+            onClick: () => { callersLimit += 50; drawCalls(program, previewHint); },
           }));
         }
       }
       const calleesCard = card(text(`呼び出し先（${callees.length}${calleesTruncated ? '+' : ''}）`, `Callees (${callees.length}${calleesTruncated ? '+' : ''})`));
-      if (!callees.length && !preview) {
+      if (!callees.length && !previewHint) {
         calleesCard.body.append(h('p', 'ui-sub', text('呼び出し先は見つかりませんでした。', 'No callees found.')));
       } else {
         if (calleesTruncated) {
@@ -5329,7 +5352,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         if (calleesTruncated) {
           calleesCard.body.append(uiButton(text('さらに読み込む（+50）', 'Load more (+50)'), {
             cls: 'ui-secondary-action',
-            onClick: () => { calleesLimit += 50; void renderCalls(); },
+            onClick: () => { calleesLimit += 50; drawCalls(program, previewHint); },
           }));
         }
       }
@@ -5338,20 +5361,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       // REG-UI-CALLS-VIEW: repeated entry steps left no graph visible on phones.
       shell.classList.add('ui-calls');
       shell.append(listsGrid, origin.root, callsActions, trackGraphWrap(renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('calls') })), graphLegend('call'));
-      if (preview) {
-        const hint = h('p', 'ui-hint', text('索引作成中です。現在の領域の結果を表示しています。', 'Indexing is in progress. Showing local results.'));
-        shell.prepend(hint);
-        const refresh = () => {
-          if (!viewCurrent() || tabSignal.aborted) return;
-          if (app.program) void renderCalls();
-          else hint.textContent = text('全体の索引を取得できません。現在の領域の結果のみ表示しています。', 'The full index is unavailable. Showing local results only.');
-        };
-        programPublication(indexing).then(refresh, refresh);
-      }
+      if (previewHint) shell.prepend(previewHint);
       content.replaceChildren(shell);
-    } catch (err) {
-      if (tabSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
-      throw err;
     }
   };
 

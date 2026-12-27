@@ -72,7 +72,7 @@ test('R2-T2-1: product-base renderFlowTab and renderCalls spawn per-render tabSi
   const calls = src.slice(src.indexOf('const renderCalls = async'), src.indexOf('const renderEvidence = (res)'));
   assert.match(calls, /const autoWasm = programAutoWasm\(app\);/);
   assert.match(calls, /await app\.localCallGraph\(addr, \{ signal:tabSignal, autoWasm \}\)/);
-  assert.match(calls, /if \(!preview\) await app\.ensureProgram\(\{ signal:tabSignal, autoWasm \}\);\s*if \(!viewCurrent\(\) \|\| tabSignal\.aborted\) return;/);
+  assert.match(calls, /const program = preview \? preview\.program : await app\.ensureProgram\(\{ signal:tabSignal, autoWasm \}\);\s*if \(!viewCurrent\(\) \|\| tabSignal\.aborted\) return;/);
 });
 
 // R2-T2-2: decompiler-provenance guards already-aborted signal and detaches pointerdown via destroy()

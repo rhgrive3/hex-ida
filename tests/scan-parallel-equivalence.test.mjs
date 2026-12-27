@@ -2875,3 +2875,85 @@ test('REG-CALLS-JOIN: aborting the second waiter leaves Calls subscribed to the 
   assert.equal(rendered[1], full);
   assert.equal(full.gen, app.symbols.gen);
 });
+
+test('REG-CALLS-OVERLAP: a successful manual preview refresh never joins newer unavailable automatic work', async () => {
+  const { installSharedAppArtifacts, ensureCurrentProgram } = await import('../js/analysis/shared-app-artifacts.js');
+  const manual = Promise.withResolvers(), automatic = Promise.withResolvers();
+  const { app, target, requests } = await localGraphWorker({}, (_id, _limit, _progress, options) =>
+    options.autoWasm ? automatic.promise : manual.promise);
+  const { Backend } = await import('../js/backend.js');
+  app.backend._scanProgram = app.backend.scanProgram;
+  app.backend.scanProgram = Backend.prototype.scanProgram;
+  installSharedAppArtifacts(app);
+  const first = app.ensureProgram({ autoWasm:false });
+  const { rendered } = await renderClassicCalls(app, target);
+  const next = ensureCurrentProgram(app, { autoWasm:true, priority:'background' });
+  const newer = app.programBusy;
+  manual.resolve({ starts:[], complete:true });
+  const full = await first;
+  assert.equal(app.programBusy, newer);
+  assert.equal(full.__hexAutoWasm, false);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(rendered.length, 2);
+  assert.equal(rendered[1], full);
+  automatic.resolve({ starts:[], complete:true });
+  await assert.rejects(next, error => {
+    assert.equal(error.code, 'AUTO_WASM_REQUIRED');
+    assert.match(error.cause.message, /AUTO_WASM_REQUIRED: branches/);
+    return true;
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests.map(request => !!request.autoWasm), [false, false, true]);
+  assert.equal(rendered.length, 2);
+});
+
+for (const cancelled of [0, 1]) {
+  test(`REG-CALLS-OVERLAP: automatic retry retains its own preview when waiter ${cancelled + 1} cancels behind a manual scan`, async () => {
+    const { installSharedAppArtifacts, ensureCurrentProgram } = await import('../js/analysis/shared-app-artifacts.js');
+    const { app, target } = await localGraphWorker(await import('../js/core/hex-engine-bridge.js'),
+      async () => ({ starts:[], complete:true }));
+    installSharedAppArtifacts(app);
+    const scan = app.backend.scanProgram;
+    const started = Promise.withResolvers(), release = Promise.withResolvers();
+    const manualStarted = Promise.withResolvers(), manualRelease = Promise.withResolvers();
+    let attempts = 0;
+    app.backend.scanProgram = async (...args) => {
+      const limits = args[2];
+      if (!limits.autoWasm) {
+        manualStarted.resolve();
+        await manualRelease.promise;
+      } else if (limits.analysisPriority === 'background' && ++attempts === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      return scan(...args);
+    };
+    const controllers = [new AbortController(), new AbortController()];
+    const start = index => ensureCurrentProgram(app, {
+      autoWasm:true, priority:'background', signal:controllers[index].signal,
+    });
+    const first = start(0);
+    await started.promise;
+    const { rendered, hint } = await renderClassicCalls(app, target);
+    const manual = app.ensureProgram({ autoWasm:false });
+    await manualStarted.promise;
+    const manualProducer = app.programBusy;
+    const waiters = [first, start(1)];
+    assert.equal(app.programBusy, manualProducer);
+    controllers[cancelled].abort();
+    await assert.rejects(waiters[cancelled], { name:'AbortError' });
+    app.symbols.gen++;
+    release.resolve();
+    const full = await waiters[1 - cancelled];
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(attempts, 2);
+    assert.equal(full.__hexAutoWasm, true);
+    assert.equal(full.gen, app.symbols.gen);
+    assert.doesNotMatch(hint.textContent, /unavailable/);
+    assert.equal(rendered.length, 2);
+    assert.equal(rendered[1], full);
+    manualRelease.resolve();
+    await assert.rejects(manual, /stale shared program symbols/);
+    assert.equal(app.program, full);
+  });
+}
