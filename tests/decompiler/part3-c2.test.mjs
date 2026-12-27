@@ -294,6 +294,234 @@ test('#10201 C2-CAND-001: selector stubs supply x1 without removing other caller
   }
 });
 
+test('#10201 multiline comments preserve ordinary call arguments without contributing writes', () => {
+  for (const prefix of [
+    ['x0 = a1;', '/* notes', 'consume(); x7 = 7;', '*/'],
+    ['x0 = a1; /* notes', 'x7 = 7; */ '],
+    ['/* notes', ...Array(15).fill('x7 = 7;'), '*/ x0 = a1;'],
+  ]) {
+    const lines = [...prefix, 'worker_fn();'];
+    const actual = both(() => inferCallerDefinedArgRegs(lines, lines.length - 1, 'worker_fn()'));
+    assert.deepEqual(actual, { intCount: 1, fpCount: 0, found: true });
+  }
+});
+
+test('#10201 only completed register writes precede a call, never its own result', () => {
+  for (const [prefix, intCount, receiverWritten] of [
+    ['x0 = ', 0, false],
+    ['x0 = (uint64) ', 0, false],
+    ['if (a1)\nx0 = 1; side = 2; ', 0, false],
+    ['if (a1)\nx0 = 1; x2 = 2; ', 3, false],
+    ['if (a1)\nx2 = 2; x0 = 1; ', 1, true],
+    ['x0 = /* result */ ', 0, false],
+    ['x0 /* result */ = ', 0, false],
+    ['x0 = getObject();\nx2 = 3; x3 = 4;\nx0 = ', 4, true],
+    ['x0 = getObject();\nconsume(); x2 = 3; x3 = 4;\nx0 = ', 4, false],
+    ['x0 = getObject();\ncallbacks[i](); x2 = 3;\nx0 = ', 3, false],
+    ['x0 = getObject();\n(cb)(); x2 = 3;\nx0 = ', 3, false],
+    ['x0 = a1; (cb)(); x2 = 3; x0 = ', 3, false],
+    ['x0 = a1; callbacks[i](); x2 = 3;\nx0 = ', 3, false],
+    ['x0 = getObject();\nx2 = 3; L1:\nx0 = ', 0, false],
+    ['x0 = getObject();\nx2 = 3; default:\nx0 = ', 0, false],
+    ['x0 = callbacks[i](); x2 = 3;\nx0 = ', 3, true],
+    ['x0 = getObject();\nx2 = 3; x3 = a2; // saved\nx0 = ', 4, true],
+    ['x0 = a1;\nx2 = 3; x3 = x2 + 1;\nx0 = ', 4, true],
+    ['x0 = a1;\nx2 = 3; x3 = consume();\nx0 = ', 0, false],
+    ['x0 = a1; /* note\nconsume(); x7 = 7;\n*/ x2 = 3; x0 = ', 3, true],
+    ['if (a1) { x0 = a1; } x2 = 3;\nx0 = ', 3, false],
+    ['if (a1) { x0 = a1; } x2 = 3; x0 = ', 3, false],
+    ['if (a1) {\n  x0 = a1; }\nx0 = ', 0, false],
+    ['x2 = ({\n  if (a1) {\n    x0 = a1;\n  }\n  3;\n});\nx0 = ', 0, false],
+    ['x2 = ({\n  x0 = a1;\n  ', 1, true],
+    ['x2 = ({ x0 = a1; ', 1, true],
+    ['x2 = ({ x0 = a1;\n  ', 1, true],
+    ['x2 = ({ x0 = a1;\n  x2 = 3; x3 = x2 + 1; ', 4, true],
+    ['x2 = ({\n  x0 = a1;\n  consume();\n  ', 0, false],
+    ['x2 = ({\n  if (a1) { x0 = a1;\n   ', 1, true],
+    ['x2 = ({\n  if (a1) { x0 = a1; } x0 = a2;\n  ', 1, true],
+    ['x2 = ({\n  if (a1) goto done;\n  x0 = a1;\n  done: 3;\n});\nx0 = ', 0, false],
+    ['x2 = ({\n  if (a1) {\n    x0 = a1;\n  }\n  3;\n});\nx0 = a2; x0 = ', 1, true],
+    ['if (a1) { x0 = a1; } x0 = a2;\nx0 = ', 1, true],
+    ['if (a1) goto L1;\nx0 = a1;\nL1: x2 = 3; x3 = x2 + 1;\nx0 = ', 4, false],
+    ['x0 = a1; L1: x2 = 3; x0 = ', 3, false],
+    ['x0 = a1;\ncase 1: x2 = 3;\nx0 = ', 3, false],
+    ['x0 = a1;\ndefault: x2 = 3;\nx0 = ', 3, false],
+    ['L1: x0 = a1; x2 = 3;\nx0 = ', 3, true],
+    ['x0 = a1;\nx2 = a2 ? 1 : 2; x3 = 4;\nx0 = ', 4, true],
+    ['x0 =\n  ', 0, false],
+    ['x2 = ', 0, false],
+    ['d0 = ', 0, false],
+    ['x2 = 3; x0 = ', 3, false],
+    ['x0 = a1; x0 = ', 1, true],
+    ['x0 = getObject(); x0 = ', 1, true],
+    ['x0 = getObject();\n  x0 = ', 1, true],
+    ['x0 = a1; consume(); x0 = ', 0, false],
+    ['x0 = a1; if (ready()) ', 0, false],
+    ['x0 = getObject(); // prior result\n  x0 = ', 1, true],
+  ]) {
+    const lines = (prefix + 'foo();').split('\n');
+    const actual = both(() => inferCallerDefinedArgRegs(lines, lines.length - 1, 'foo()', true));
+    assert.deepEqual(actual, { intCount, fpCount: 0, found: !!intCount, contiguous: true, receiverWritten }, prefix);
+  }
+});
+
+test('#10201 propagate statement expression writes only on guaranteed paths', () => {
+  const previous = globalThis.HEX_ENGINE;
+  try {
+    for (const [setup, direct] of [
+      ['x2 = ({\n  x0 = a1;\n  3;\n});', true],
+      ['x2 = /* value */ ({\n  x0 = a1;\n  3;\n});', true],
+      ['x0 = a1;\ntmp = ({\n  3;\n});', true],
+      ['x0 = ({\n  x0 = a1;\n  3;\n}), consume();', false],
+      ['x0 = ({\n  x0 = a1;\n  3;\n}), side = 2;', true],
+      ['x0 = ({\n  x0 = a1;\n  3;\n}), x0 = getObject();', true],
+      ['tmp = ({ 3; }), x0 = getObject(), consume();', false],
+      ['tmp = ({ 3; }), x0 = getObject(), consume(a1, a1);', false],
+      ['tmp = ({ 3; }), x0 = getObject(a1, a1);', true],
+      ['tmp = ({ 3; }), x0 = getObject(), x0 = getObject(a1, a1);', true],
+      ['tmp = ({ 3; }), x0 = getObject(), consume(); x0 = a1;', true],
+      ['x0 = callbacks[i, j]();', true],
+      ['x0 = callbacks[i, j](), consume();', false],
+      ['x0 = getObject(), /* note */ x0 = getObject();', true],
+      ['tmp = getObject(), x0 = getObject();', true],
+      ['if (a1) tmp = getObject(), x0 = getObject();', false],
+      ['if (a1)\n  tmp = getObject(), x0 = getObject();', false],
+      ['if (a1)\n  x0 = getObject(), x0 = getObject();', false],
+      ['if (a1)\n  tmp = getObject(), x0 = getObject(); x0 = a1;', true],
+      ['x0 /* result */ = getObject(), x0 = getObject();', true],
+      ['tmp /* result */ = getObject(), x0 /* receiver */ = getObject();', true],
+      ['tmp = getObject(),\n  tmp = getObject(), x0 = getObject();', true],
+      ['tmp = getObject(),\n  x0 = getObject();', true],
+      ['if (a1)\n  tmp = getObject(),\n  tmp = getObject(), x0 = getObject();', false],
+      ['tmp = getObject(),\n  x0 = getObject(), consume();', false],
+      ['tmp = ({ x0 = a1; 1; }), (consume());', false],
+      ['tmp = ({ x0 = a1; 1; }), ((consume(a1, a2)));', false],
+      ['tmp = ({ x0 = a1; 1; }), (a1);', true],
+      ['tmp = ({ x0 = a1; 1; }), (sizeof(a1));', true],
+      ['x0 = a1;\n(sizeof(consume()));', true],
+      ['x0 = a1;\n(sizeof(nested(consume())) + consume());', false],
+      ['x0 = (a1, getObject());', true],
+      ['x0 = (a1,\n  getObject());', true],
+      ['x0 = (a1,\n  getObject()), consume();', false],
+      ['x0 = (a1,\n  getObject());' + '\n// filler'.repeat(15), false],
+      ['if (a1)\n  x0 = (a1,\n  getObject());', false],
+      ['x0 = a1;\n(__hex_u32_to_f32(x2));', true],
+      ['x0 = a1;\n((__hex_u32_to_f32(consume())));', false],
+      ['x0 = a1;\n(__hex_u32_to_f32(x2), consume());', false],
+      ['x0 /* saved */ = (a1, getObject(a1, a2));', true],
+      ['x0 = (a1, getObject()); consume();', false],
+      ['tmp = ({ x0 = a1; 1; }), ((uint64_t)(a1));', true],
+      ...[
+        ['tmp = (a1,', true], ['tmp = (getObject(),', true],
+        ['tmp = getObject(a1,', false], ['tmp = (a1) + getObject(a1,', false],
+      ].flatMap(([prefix, grouped]) => [
+        [prefix + '\n  x0 = getObject());', grouped],
+        [prefix + '\n  x0 = getObject(), consume());', false],
+        [prefix + '\n  x0 = getObject(a1, a2), consume(a1, a2)); x0 = a1;', true],
+      ]),
+      ['tmp = getObject(a1,\n  x0 = getObject());', false],
+      ['tmp = getObject(nested(a1),\n  x0 = getObject());', false],
+      ['tmp = getObject(a1, a1),\n  x0 = getObject();', true],
+      ...[12, 13, 14].map(n => ['tmp = ({\n  x0 = a1;\n  3;\n}), consume();' + '\n// filler'.repeat(n), false]),
+      ['case 1:\n  x0 = a1;', true],
+      ['case 1:\n  x0 = a1;' + '\n  // filler'.repeat(15), true],
+      ['L1:\n  x0 = a1;' + '\n  // filler'.repeat(15), true],
+      ['if (a1)\nL1:\n  x0 = a1;' + '\n  // filler'.repeat(15), false],
+      ['if (a1)\n  x0 = 1; side = 2;', false],
+      ['if (a1)\n  x0 = 1;', false],
+      ['if (a1)\n  /* guard */\n  x0 = getObject(); side = 2;', false],
+      ['if (a1)\nL:\n  x0 = 1; side = 2;', false],
+      ['while (a1)\n  x0 = 1; side = 2;', false],
+      ['if (a1)\n  side = 2; x0 = 1;', true],
+      ['if (a1)\n  x0 = 1; x0 = a1;', true],
+      ['x0 = a1;\nif (a1)\n  x0 = 1; side = 2;', true],
+      ['if (a1)\nL:\n  x2 = ({ x0 = a1; 3; });', false],
+      ['if (a1)\nL:\nM:\n  x2 = ({ x0 = a1; 3; });', false],
+      ['if (a1)\n  x2 = ({ x0 = a1; 3; });', false],
+      ['if (a1)\n  x0 = ({ if (a1) side = 1; a1; });', false],
+      ['if (a1)\n  x0 = ({ 3; });', false],
+      ['if (a1)\nL:\n  x0 = ({ 3; });', false],
+      ['if (a1)\n /* note */\n  x2 = ({\n  x0 = a1;\n  3;\n});', false],
+      ['x2 = a1 && ({\n  x0 = a1;\n  3;\n});', false],
+      ['x2 = a1 || ({\n  x0 = a1;\n  3;\n});', false],
+      ['x2 = a1 ? ({\n  x0 = a1;\n  3;\n}) : 0;', false],
+    ]) {
+      const lines = [...setup.split('\n'), 'x0 = sub_10100(/* arguments unknown */);'];
+      const written = both(() => inferCallerDefinedArgRegs(lines, lines.length - 1, 'sub_10100(', true).receiverWritten);
+      assert.equal(written, direct, setup);
+      for (const mode of ['wasm', 'js']) {
+        globalThis.HEX_ENGINE = mode;
+        const out = postprocessWasmGeneralC(['uint64 f(uint64 a1)', '{', ...lines, 'return x0;', '}'].join('\n'),
+          { symbolFor: () => 'imp___stubs___objc_msgSend$title' });
+        assert.equal(out.hasUnprovenCallArgs, !direct, mode + '\n' + out.text);
+        assert.equal(/_title\(x0\)/.test(out.text), direct, out.text);
+      }
+    }
+  } finally {
+    if (previous === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = previous;
+  }
+});
+
+test('#10201 grouped register writes survive through a selector with arguments', () => {
+  const previous = globalThis.HEX_ENGINE;
+  try {
+    for (const [setup, selector, args] of [
+      ['x0 = (a1,\n  x2 = 7);', 'foo:', 'x0, x2'],
+      ['x0 = (a1, x2 = 7);', 'foo:', 'x0, x2'],
+      ['x0 = (a1,\n  x2 = getObject());', 'foo:', 'x0, x2'],
+      ['x0 = (a1,\n  x2 = 7,\n  x3 = 8);', 'foo:bar:', 'x0, x2, x3'],
+      ['x0 = (a1, x2 = 7, x3 = 8);', 'foo:bar:', 'x0, x2, x3'],
+      ['x0 = (a1,\n  x2 = 7, consume());', 'foo:', null],
+      ['x0 = (a1, x2 = 7, consume() + 1);', 'foo:', null],
+      ['x0 = (a1, x2 = 7, 1 + consume(a1) * 2);', 'foo:', null],
+      ['x0 = (a1, x2 = 7, callbacks[i]() + 1);', 'foo:', null],
+      ['x0 = (a1, x2 = 7, (*cb)() + 1);', 'foo:', null],
+      ['x0 = (a1, x2 = 7, (cb)() + 1);', 'foo:', null],
+      ['x0 = (a1, x2 = 7, (cb)(a1) + 1);', 'foo:', null],
+      ['x0 = (a1, x2 = 7, (ops->consume)(a1) + 1);', 'foo:', null],
+      ['x0 = (a1, x2 = 7, sizeof(consume()) + 1);', 'foo:', 'x0, x2'],
+      ['x0 = (a1, x2 = 7, __hex_u32_to_f32(a1) + 1);', 'foo:', 'x0, x2'],
+      ['x0 = (a1, x2 = 7, __hex_u32_to_f32(consume()) + 1);', 'foo:', null],
+      ['x0 = (a1, x2 = 7, (uint64_t)(a1) + 1);', 'foo:', 'x0, x2'],
+      // Exercise the scalar spellings emitted by CPrinter, including
+      // half precision and the size alias, in both scanner modes.
+      ...['_Float16', '__fp16', 'float', 'double', 'bool', 'int', 'unsigned int',
+        'int8_t', 'int16_t', 'int32_t', 'int64_t', '__int128', 'unsigned __int128',
+        'uint8_t', 'uint16_t', 'uint32_t', 'uint64_t', '__SIZE_TYPE__', 'uintptr_t',
+        'int128_t', 'uint128_t', '__int128_t', '__uint128_t', 'ptrdiff_t', 'ssize_t',
+        'const uint64_t', 'volatile unsigned int', 'const volatile uint64_t', 'uint64_t const',
+        'uint64_t * const', 'const Status', 'enum State', '_DWORD', 'BOOL',
+      ].map(type => [`x2 = 7;\nx0 = (a1, (${type})(a1) + 1);`, 'foo:', 'x0, x2']),
+      ['x2 = 7;\nx0 = (a1, (_Float16)(consume()) + 1);', 'foo:', null],
+      ['x2 = 7;\nx0 = (a1, (_Float16_cb)(a1) + 1);', 'foo:', null],
+      ['x2 = 7;\nx0 = (a1, (id -> cb)(a1) + 1);', 'foo:', null],
+      ['x2 = 7;\nx0 = (a1, (const uint64_t)(consume()) + 1);', 'foo:', null],
+      ['x0 = (a1, x2 = consume() + 1);', 'foo:', 'x0, x2'],
+      ['x0 = (a1, consume() + 1, x2 = 7);', 'foo:', 'x0, x2'],
+      ['x0 = (consume(),\n  x2 = 7);', 'foo:', 'x0, x2'],
+      ['x0 = (a1,\n  x2 == 7);', 'foo:', null],
+      ['x0 = (a1,\n  a1 && (x2 = 7));', 'foo:', null],
+      ['x0 = (a1,\n  getObject(a1, x2 = 7));', 'foo:', null],
+    ]) {
+      const lines = [...setup.split('\n'), 'x0 = sub_10100(/* arguments unknown */);'];
+      const info = both(() => inferCallerDefinedArgRegs(lines, lines.length - 1, 'sub_10100(', true));
+      assert.equal(info.receiverWritten, true, setup);
+      assert.equal(info.intCount, args ? args.split(', ').length + 1 : 1, setup);
+      for (const mode of ['wasm', 'js']) {
+        globalThis.HEX_ENGINE = mode;
+        const out = postprocessWasmGeneralC(['uint64 f(uint64 a1)', '{', ...lines, 'return x0;', '}'].join('\n'),
+          { symbolFor: () => 'imp___stubs___objc_msgSend$' + selector });
+        assert.equal(out.hasUnprovenCallArgs, !args, mode + '\n' + out.text);
+        if (args) assert.ok(out.text.includes(selector.replaceAll(':', '_') + '(' + args + ')'), out.text);
+      }
+    }
+  } finally {
+    if (previous === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = previous;
+  }
+});
+
 test('#10201 selector stubs retain forwarded parameter copies and never infer zero receivers', () => {
   const previous = globalThis.HEX_ENGINE;
   try {
@@ -307,13 +535,30 @@ test('#10201 selector stubs retain forwarded parameter copies and never infer ze
       ].join('\n'), { symbolFor: () => 'imp___stubs___objc_msgSend$' + selector });
       const forwarded = render('  uint64 x2 = a3;');
       assert.match(forwarded.text, /imp___stubs___objc_msgSend_foo_\(x0, x2\);/);
-      const called = render('  x7();\n  x2 = 3; // d7', 'foo:', 'extern uint64 x7(void);\n');
+      // #10201: discarding x7() kills the old receiver. Capturing
+      // its return is positive evidence, and x7 must still be a function.
+      const discarded = render('  x7();\n  x2 = 3; // d7', 'foo:', 'extern uint64 x7(void);\n');
+      assert.equal(discarded.hasUnprovenCallArgs, true);
+      assert.doesNotMatch(discarded.text, /_foo_\(x0, x2\)|(?:uint64 x7|double d7)\s*=/);
+      const called = render('  x0 = x7();\n  x2 = 3; // d7', 'foo:', 'extern uint64 x7(void);\n');
       assert.match(called.text, /imp___stubs___objc_msgSend_foo_\(x0, x2\);/);
       assert.doesNotMatch(called.text, /(?:uint64 x7|double d7)\s*=/);
       for (const prior of ['consume(); // prior call\n', 'consume(); /* prior call */\n', 'consume(")"); /* prior call */']) {
         const stale = render('  x2 = 3;\n  ' + prior + '  x0 = a1;');
         assert.equal(stale.hasUnprovenCallArgs, true, mode + '\n' + stale.text);
         assert.match(stale.text, /imp___stubs___objc_msgSend_foo_\(x0\);/);
+      }
+      for (const setup of [
+        'x0 = a1;\nx2 = ({\n  3;\n});',
+        'x0 = ({ a1; }); x2 = ({ 3; });',
+        'x0 = ({ Local: a1; }); x2 = 3;',
+        'x0 = ({ if (a1) side = 1; a1; }); x2 = 3;',
+        'x0 = ({ if (a1) side = 1; a1; });\nx2 = 3;',
+        'x0 = ({ Local: a1; });\nx2 = 3;',
+        'tmp = ({ x0 = a1; 1; });\nx2 = ({ 3; });',
+      ]) {
+        const expr = render(setup, 'foo:');
+        assert.match(expr.text, /_foo_\(x0, x2\);/, mode + '\n' + expr.text);
       }
       const unknown = render('  uint64 x2 = 0;');
       assert.match(unknown.text, /imp___stubs___objc_msgSend_foo_\(x0\);/);
@@ -322,6 +567,33 @@ test('#10201 selector stubs retain forwarded parameter copies and never infer ze
         { symbolFor: () => 'imp___stubs___objc_msgSend$title' });
       assert.equal(absent.hasUnprovenCallArgs, true);
       assert.doesNotMatch(absent.text, /uint64 x0 = 0/);
+      const assigned = postprocessWasmGeneralC('uint64 f(void)\n{\n  x0 = sub_10100(/* arguments unknown */);\n  return x0;\n}',
+        { symbolFor: () => 'imp___stubs___objc_msgSend$title' });
+      assert.equal(assigned.hasUnprovenCallArgs, true, mode + '\n' + assigned.text);
+      assert.doesNotMatch(assigned.text, /uint64 x0 = 0|_title\(x0\)/);
+      for (const setup of [
+        'if (a1) { x0 = a1; } x2 = 3;',
+        'x2 = a1 && ({ x0 = 7; 1; });',
+        'x2 = a1 || ({ x0 = 7; 1; });',
+        'x2 = a1 ? ({ x0 = 7; 1; }) : 0;',
+        'x2 = a1 && ({\n    x0 = 7;\n    1;\n  });',
+        'x0 = a1;\n  x2 = ({ consume(); 1; });',
+        'x2 = ({\n    if (a1) {\n      x0 = a1;\n    }\n    3;\n  });',
+        'if (a1) goto L1;\n  x0 = a1;\n  L1: x2 = 3; x3 = x2 + 1;',
+      ]) {
+        const branch = postprocessWasmGeneralC([
+          'uint64 f(uint64 a1)', '{', '  ' + setup,
+          '  x0 = sub_10100(/* arguments unknown */);', '  return x0;', '}',
+        ].join('\n'), { symbolFor: () => 'imp___stubs___objc_msgSend$title' });
+        assert.equal(branch.hasUnprovenCallArgs, true, mode + '\n' + branch.text);
+        assert.doesNotMatch(branch.text, /_title\(x0\)/);
+      }
+      const inside = postprocessWasmGeneralC([
+        'uint64 f(uint64 a1)', '{', '  x2 = ({', '    x0 = a1;',
+        '    sub_10100(/* arguments unknown */);', '    3;', '  });', '  return x2;', '}',
+      ].join('\n'), { symbolFor: () => 'imp___stubs___objc_msgSend$title' });
+      assert.equal(inside.hasUnprovenCallArgs, false, mode + '\n' + inside.text);
+      assert.match(inside.text, /_title\(x0\)/);
       const mixed = render('  d0 = 1.5;\n  x2 = 3;', 'setRatio:count:');
       assert.equal(mixed.hasUnprovenCallArgs, true);
       assert.doesNotMatch(mixed.text, /\(x0, x2, d0\)/);

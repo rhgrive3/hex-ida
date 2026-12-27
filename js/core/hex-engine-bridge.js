@@ -2758,6 +2758,10 @@ function extractInlinePrefixStmts(line, callMarker) {
   if (!callMarker || typeof line !== 'string') return [];
   const pos = line.indexOf(callMarker);
   if (pos <= 0) return [];
+  return splitCallerPrefix(line, pos);
+}
+
+function splitCallerPrefix(line, pos) {
   // C2-008: x0 = "{"; is a single statement, as in the WASM scanner
   // (tests/decompiler/part3-c2.test.mjs).
   const stmts = [];
@@ -2776,19 +2780,24 @@ function extractInlinePrefixStmts(line, callMarker) {
       if (end < 0 || end + 2 > pos) break;
       if (!line.slice(start, i).trim()) start = end + 2;
       i = end + 1;
-    } else if (ch === '{' || ch === ';') {
-      if (ch === '{') {
-        stmts.length = 0;
-        stmts.push('{');
-      } else {
-        const stmt = line.slice(start, i).trim();
-        if (stmt) stmts.push(stmt + ';');
-      }
+    } else if (ch === '{' || ch === '}' ||
+      (ch === ':' && line[i + 1] !== ':' && /^(?:case\b[^:]*|[A-Za-z_]\w*)$/.test(line.slice(start, i).trim()))) {
+      // #10201: match the WASM barrier at control-flow joins, even if
+      // the next write or call follows the label or brace on this line.
+      stmts.length = 0;
+      stmts.push('{');
+      start = i + 1;
+    } else if (ch === ';') {
+      const stmt = line.slice(start, i).trim();
+      if (stmt) stmts.push(stmt + ';');
       start = i + 1;
     }
   }
   const last = line.slice(start, pos).trim();
-  if (last) stmts.push(last + ';');
+  // #10201: the last fragment in x0 = foo() is not a finished write.
+  // Ignore comments between x0 and '=' too. Keep control barriers
+  // such as if (ready()) before foo() (part3-c2.test.mjs).
+  if (last && !/^[xd][0-7]\s*=(?!=)/.test(maskCCodeForUnkScan(last).trimStart())) stmts.push(last + ';');
   return stmts;
 }
 
@@ -2881,19 +2890,53 @@ export function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null, sel
   return inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker, selector);
 }
 
+// #10201: grouped operands can contain a call anywhere in an expression,
+// e.g. x2 = 7, consume() + 1. Comments and literals are already masked.
+function hasEvaluatedOperandCall(text, start) {
+  const calls = /(\b[A-Za-z_]\w*|\]|\(([^()]*)\))\s*(?=\()/g;
+  calls.lastIndex = start;
+  for (let match; (match = calls.exec(text));) {
+    // A parenthesized callee may instead be a cast, e.g. (uint64_t)(a1).
+    if (match[2] !== undefined && text[calls.lastIndex + 1] !== ')') {
+      const name = match[2].trim();
+      // Match the type words used by WASM's paren_head, including
+      // qualifiers, without treating a member access like id -> cb as a type.
+      const head = name.split(/[\s*]/, 1)[0];
+      if (name.endsWith('*') || (/^[\w\s*]+$/.test(name) && (
+        C_TYPE_IDENT_SET.has(head) || C_TYPE_QUALIFIERS.has(head) ||
+        /^(?:_Atomic|struct|union|enum|Class|BOOL|vector128|_Float16|__fp16|__SIZE_TYPE__|u?int128|(?:__)?u?int128_t|__int(?:8|16|32|64|128)|_(?:BYTE|[DQO]?WORD))$/.test(head)
+      ))) continue;
+    }
+    if (match[1].startsWith('__hex_')) continue;
+    if (!/^(?:sizeof|alignof|_Alignof|__alignof__|typeof|__typeof__)$/.test(match[1])) return true;
+    // Skip the entire unevaluated operand, including nested calls.
+    ++calls.lastIndex;
+    let level = 1;
+    while (level && calls.lastIndex < text.length) {
+      const ch = text[calls.lastIndex++];
+      if (ch === '(') ++level;
+      else if (ch === ')') --level;
+    }
+  }
+  return false;
+}
+
 function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null, selector = false) {
   let intWrites = 2, fpWrites = 0; // x0 and the stub-supplied x1 are outside the method arguments.
   let maxInt = -1;
   let maxFp = -1;
-  const inspectStmt = (trimmed, inline = false) => {
-    // #10201 (part3-c2.test.mjs): consume(); with a trailing comment
-    // still kills x2 before $foo:. Stop at unmatched block endings or
-    // multiple statements on a prior line the fallback cannot classify.
-    if (selector && /["'/]/.test(trimmed)) {
-      trimmed = maskCCodeForUnkScan(trimmed).trim();
-      if (trimmed.includes('*/')) return true;
+  const inspectStmt = (trimmed, inline = false, operand = false) => {
+    if (trimmed.includes('*/')) return true; // unmatched end at the window boundary
+    if (selector && !inline && /[{}:]|;\s*\S/.test(trimmed)) {
+      // #10201: consume(); x0 = a1; restores the receiver but kills
+      // earlier x2. Never treat pieces of a for header as separate writes.
+      if (/\bfor\s*\(/.test(trimmed)) return true;
+      const stmts = splitCallerPrefix(trimmed, trimmed.length);
+      for (let k = stmts.length - 1; k >= 0; --k) {
+        if (inspectStmt(stmts[k], true)) return true;
+      }
+      return false;
     }
-    if (selector && !inline && /;\s*\S/.test(trimmed)) return true;
     if (!trimmed) return false;
     if (
       trimmed === '{'
@@ -2905,9 +2948,37 @@ function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null, selector
     ) {
       return true;
     }
+    // #10201 (part3-c2.test.mjs): only a completed statement can
+    // establish x0/d0, including when the call starts on the next line.
+    if (!trimmed.endsWith(';')) return false;
+    // #10201: the RHS of x0 = (a1, x2 = 7) completes before x0.
+    // Visit each top-level operand backwards, respecting call barriers.
+    const group = selector && !operand && trimmed.includes(',') && /^([A-Za-z_]\w*)\s*=\s*\(/.exec(trimmed);
+    if (group && /\)\s*;$/.test(trimmed)) {
+      const parts = [];
+      let start = group[0].length, depth = 1;
+      for (let i = start; i < trimmed.length; ++i) {
+        const ch = trimmed[i];
+        if (ch === '(' || ch === '[') ++depth;
+        if (ch === ')' || ch === ']') --depth;
+        if (!depth || (depth === 1 && ch === ',')) {
+          if (!depth && i !== trimmed.lastIndexOf(')')) { parts.length = 0; break; }
+          parts.push(trimmed.slice(start, i).trim() + ';');
+          start = i + 1;
+          if (!depth) break;
+        }
+      }
+      if (!depth && parts.length > 1 && !trimmed.includes('?')) {
+        inspectStmt(group[1] + ' = ();', true);
+        for (let i = parts.length - 1; i >= 0; --i) {
+          if (inspectStmt(parts[i], true, true)) return true;
+        }
+        return false;
+      }
+    }
     // Stop at a prior call statement (direct or indirect, balanced parens), preserving x0/d0 return
     const isPriorCall = (() => {
-      if (!trimmed.endsWith(';')) return false;
+      if (operand) return hasEvaluatedOperandCall(trimmed, 0);
       let p = trimmed.length - 1;
       while (p > 0 && /\s/.test(trimmed[p - 1])) p -= 1;
       if (p === 0 || trimmed[p - 1] !== ')') return false;
@@ -2920,8 +2991,14 @@ function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null, selector
         else if (trimmed[p] === '(') depth -= 1;
       }
       if (depth !== 0) return false;
+      const open = p;
       while (p > 0 && /\s/.test(trimmed[p - 1])) p -= 1;
-      if (p === 0) return false;
+      // #10201: a discarded (consume()) still clobbers the receiver,
+      // including when it follows a statement expression and comma.
+      if (p === 0 || trimmed[p - 1] === ',' || trimmed[p - 1] === '=') {
+        return hasEvaluatedOperandCall(trimmed, open + 1);
+      }
+      if (trimmed[p - 1] === ']') return true;
       if (trimmed[p - 1] === ')') {
         let q = p - 1;
         let pd = 1;
@@ -2932,23 +3009,35 @@ function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null, selector
           else if (trimmed[q] === '(') pd -= 1;
           if (q + 2 < p && trimmed[q] === '(' && trimmed[q + 1] === '*') hasFnPtr = true;
         }
-        return hasFnPtr;
+        // (cb)() is also indirect. Leave assignment casts such as
+        // x2 = (Status)(x8) alone.
+        return hasFnPtr || (selector && q === 0 && pd === 0);
       }
       if (trimmed.includes('__hex_')) return false;
       return /[A-Za-z_][A-Za-z0-9_]*$/.test(trimmed.slice(0, p));
     })();
     if (isPriorCall) {
-      if (/^x0\s*=(?!=)/.test(trimmed)) { intWrites |= 1; if (maxInt < 0) maxInt = 0; }
-      if (/^d0\s*=(?!=)/.test(trimmed) && maxFp < 0) maxFp = 0;
-      if (/^d0\s*=(?!=)/.test(trimmed)) fpWrites |= 1;
-      return true;
+      // Only the last operand of a comma chain can capture this call.
+      // Literals and comments have already been masked above.
+      if (trimmed.includes(',') && /^[A-Za-z_]\w*\s*=(?!=)/.test(trimmed)) {
+        let depth = 0;
+        for (let i = trimmed.length - 1; i >= 0; --i) {
+          if (trimmed[i] === ')' || trimmed[i] === ']') ++depth;
+          else if (trimmed[i] === '(' || trimmed[i] === '[') --depth;
+          else if (trimmed[i] === ',' && !depth) {
+            trimmed = trimmed.slice(i + 1).trimStart();
+            break;
+          }
+        }
+      }
+      if (!operand && !/^[xd]0\s*=(?!=)/.test(trimmed)) return true;
     }
     const xm = trimmed.match(/^x([0-7])\s*=(?!=)/);
     if (xm) {
       const k = Number(xm[1]);
       intWrites |= 1 << k;
       if (k > maxInt) maxInt = k;
-      return false;
+      return isPriorCall;
     }
     const dm = trimmed.match(/^d([0-7])\s*=(?!=)/);
     if (dm) {
@@ -2956,17 +3045,80 @@ function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null, selector
       fpWrites |= 1 << k;
       if (k > maxFp) maxFp = k;
     }
-    return false;
+    return isPriorCall;
   };
-  const inlineStmts = extractInlinePrefixStmts(lines[lineIdx], callMarker);
+  // #10201: mask the bounded prefix in source order so a block comment
+  // can span lines. As in WASM, the extra 16 lines only establish lexical
+  // context. Locate the marker before masking its argument comments.
+  const prior = [];
+  for (let i = Math.max(0, lineIdx - 32); i < lineIdx; ++i) prior.push(lines[i]);
+  const pos = callMarker ? lines[lineIdx]?.indexOf(callMarker) : -1;
+  prior.push(pos > 0 ? lines[lineIdx].slice(0, pos) : '');
+  let code = prior.some(line => /["'/]/.test(line))
+    ? maskCCodeForUnkScan(prior.join('\n')).split('\n') : prior;
+  // #10201: scan flat, directly evaluated statement expressions in
+  // execution order. The outer assignment completes after its body.
+  // Preserve line boundaries and leave the delimiter for the next match.
+  if (selector && code.some(line => line.includes('}'))) {
+    code = code.join('\n').replace(
+      /(?:^|(?<=[;{}]))(\s*([A-Za-z_]\w*)\s*=\s*\(\s*\{)([^{}]*)\}(\s*\)\s*)[;,]/g,
+      (whole, open, lhs, body, close) => {
+        if (/\bgoto\b/.test(body)) return whole;
+        // Only the final assignment is certain after conditional statements.
+        const inner = /\b(?:if|for|while|switch)\b/.test(body) ? '{}' + body.replace(/[^\n]/g, ' ') : body;
+        return open.replace(/[^\n]/g, ' ') + inner + close.replace(/[^\n]/g, ' ') + lhs + ' = ();';
+      },
+    ).split('\n');
+  }
+  // #10201: the first assignment after an unbraced guard can be skipped.
+  // Mask only that destination, keeping call barriers and subsequent writes.
+  let atBoundary = true;
+  for (let i = 0; i < code.length; ++i) {
+    const line = code[i].trim();
+    if (!line) continue;
+    // Labels alone preserve the preceding boundary, including when
+    // the guard or label lies just outside the 16 lines of evidence.
+    const labels = /^(?:(?:case\b[^:]*|[A-Za-z_]\w*)\s*:\s*)*/.exec(line)[0];
+    if (labels.length === line.length) continue;
+    // A skipped assignment can also skip the entire comma chain.
+    // Use a non-identifier so the chain cannot supply a result.
+    if (!atBoundary) code[i] = labels + line.slice(labels.length).replace(/^[A-Za-z_]\w*(?=\s*=(?!=))/, '?');
+    // Carry a direct assignment chain across a line-ending comma,
+    // while retaining the guard of a conditional chain.
+    if (line.endsWith(',') && /^[A-Za-z_]\w*\s*=(?!=)/.test(line)) {
+      // An argument separator in f(a1,\n x0 = make()) is not a
+      // sequence point. The outer call can still clobber x0.
+      // A group opened directly after '=' can also sequence operands.
+      // Stop admitting it when that group closes, even if a call follows.
+      let depth = 0;
+      let grouped = /^[A-Za-z_]\w*\s*=\s*\(/.test(line);
+      for (const ch of line) {
+        if (ch === '(' || ch === '[') ++depth;
+        else if (ch === ')' || ch === ']') {
+          if (--depth === 0) grouped = false;
+        }
+      }
+      if (!depth) continue;
+      // Reassemble the RHS once, preserving its destination and the
+      // 16-line evidence window. The operand scan handles both layouts.
+      if (grouped && depth === 1 && atBoundary && i >= code.length - 17 && i + 1 < code.length) {
+        code[i + 1] = line + code[i + 1];
+        code[i] = '';
+        continue;
+      }
+    }
+    atBoundary = /[;{}]$/.test(line) || /[;{}]\s*(?:case\b[^:]*|[A-Za-z_]\w*)\s*:$/.test(line);
+  }
+  const prefix = code.pop() || '';
+  const inlineStmts = splitCallerPrefix(prefix, prefix.length);
   let stopped = false;
   for (let k = inlineStmts.length - 1; k >= 0; k -= 1) {
     if (inspectStmt(inlineStmts[k], true)) { stopped = true; break; }
   }
   if (!stopped) {
-    const stopLine = Math.max(0, lineIdx - 16);
-    for (let i = lineIdx - 1; i >= stopLine; i -= 1) {
-      if (inspectStmt(lines[i].trim())) break;
+    const stopLine = Math.max(0, code.length - 16);
+    for (let i = code.length - 1; i >= stopLine; i -= 1) {
+      if (inspectStmt(code[i].trim())) break;
     }
   }
   return {
