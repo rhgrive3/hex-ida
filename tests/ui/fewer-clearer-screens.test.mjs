@@ -317,6 +317,75 @@ test('route overrides are installed before the router renders its first route', 
   assert.match(ux, /installProductUI\(window\.__app, \{\s*beforeStart: \(installed\) => installCanonicalProductEvidence\(window\.__app, installed\),/);
 });
 
+test('REG-CALLS-END: use a proven last function end for both Calls views without delaying preview or claiming padding', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const { setImmediate:tick } = await import('node:timers/promises');
+  const priority = await import('../../js/analysis/interactive-priority.js');
+  const { ProgramIndex } = await import('../../js/program.js');
+  const { SymbolIndex } = await import('../../js/symbols.js');
+  const { callGraph } = await import('../../js/graphview-base.js');
+  const { h, card, uiButton, loadingState, listRow } = await import('../../js/ui/primitives.js');
+  const base = read('js/ui/product-base.js');
+  const body = base.slice(base.indexOf('let callDepth = 1;'), base.indexOf('const renderEvidence = (res) => {'));
+  const dom = setupMockDom();
+  try {
+    const addr = 0x4000n, end = addr + 16n;
+    const region = { id:'text', vmAddr:addr, size:32n, exec:true };
+    for (const scenario of ['early', 'late', 'partial', 'stale', 'other', 'outside', 'region', 'aborted', 'failed', 'new-start']) {
+      const symbols = new SymbolIndex({ funcs:[addr], regions:[region] });
+      const index = () => new ProgramIndex({
+        callFrom:new BigUint64Array([addr + 4n, end]), callTo:new BigUint64Array([0x2000n, 0x3000n]),
+      }, symbols, region);
+      const publication = Promise.withResolvers(), proof = Promise.withResolvers();
+      const tab = new AbortController(), content = new MockElement(), graphs = [];
+      const app = { symbols, programBusy:publication.promise, localCallGraph:async () => ({ program:index() }),
+        validatedFunctionRange:() => ({ ok:true, start:addr, end:scenario === 'outside' ? addr + 8n : symbols.functionWindowBound(addr),
+          region, reason:'function-end-unproven' }),
+        analysisQueries:{ snapshot:async () => ({ snapshotId:'current' }), function:() => proof.promise } };
+      const render = runInNewContext(body + '\nrenderCalls', {
+        ...priority, app, content, addr, text:(_ja,en) => en, h, card, uiButton, loadingState, listRow, callGraph,
+        tabRenderScope:{ spawn:() => tab.signal }, viewCurrent:() => true, routeSignal:tab.signal,
+        findEntryPaths, ja:() => false, functionName:(_app, a) => String(a),
+        safeBigInt:BigInt, addressText:String, disposeGraphWraps() {}, trackGraphWrap:node => node,
+        graphViewKey:() => 'calls', graphLegend:() => new MockElement(), recordFallback() {},
+        renderGraph:(_nodes, edges) => { graphs.push(edges.map(e => e.to)); return new MockElement(); },
+      });
+      await render();
+      assert.match(content.textContent, /Indexing is in progress/);
+      let full = index();
+      if (scenario !== 'early' && scenario !== 'new-start') { publication.resolve(full); await tick(); }
+      if (scenario === 'aborted') tab.abort();
+      if (scenario === 'failed') proof.reject(new Error('unavailable'));
+      else proof.resolve({
+        snapshotId:scenario === 'stale' ? 'old' : 'current', completeness:scenario === 'partial' ? 'partial' : 'complete',
+        value:{ startAddress:scenario === 'other' ? addr + 4n : addr, endAddress:end,
+          completeness:{ complete:true, provenEnd:end, regionId:scenario === 'region' ? 'other' : region.id } },
+      });
+      await tick();
+      const valid = scenario === 'early' || scenario === 'late';
+      assert.deepEqual(graphs.at(-1), valid || scenario === 'new-start' ? ['8192'] : [], scenario);
+      if (scenario === 'new-start') {
+        // #10211: discovery gives the call at 0x4004 its own owner.
+        // The earlier proof up to 0x4010 cannot cross the new boundary.
+        symbols.addFunctions([addr + 4n], { source:'heuristic', confirmed:false });
+        full = index();
+        assert.equal(symbols.functionWindowBound(addr), addr + 4n);
+        assert.equal(full.calleesOf(addr, null).length, 0);
+        publication.resolve(full);
+        await tick();
+        assert.deepEqual(graphs.at(-1), [], 'the full graph excludes the neighbouring call');
+        assert.match(content.textContent, /Callees \(0\)/);
+      }
+      if (scenario === 'early') { publication.resolve(full); await tick(); }
+      assert.doesNotMatch(content.textContent, /No callees found|12288/);
+      assert.match(content.textContent, valid ? /Callees \(1\)/ : /function end/i);
+      content.querySelectorAll('button').find(button => button.dataset.depth === '2').click();
+      assert.deepEqual(graphs.at(-1), valid ? ['8192'] : [], scenario);
+      assert.equal(full.functionRange(addr).end, null);
+    }
+  } finally { dom.restore(); }
+});
+
 test('REG-CALLS-RETRY: Calls keeps the preview until the retried graph publishes and respects tab and route changes', async () => {
   const { runInNewContext } = await import('node:vm');
   const { setImmediate:tick } = await import('node:timers/promises');

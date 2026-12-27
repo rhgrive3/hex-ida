@@ -782,7 +782,7 @@ export function cfgGraph(model, opts) {
  * @param {object} program ProgramIndex
  * @param {object} symbols SymbolIndex
  * @param {BigInt} addr 中心の関数
- * @param {{depth?: (number|string), label?: ((addr: any) => any), limit?: number, onNode?: ((addr: any) => void)}} opts {depth, limit, label(addr), onNode}
+ * @param {{depth?: (number|string), label?: ((addr: any) => any), limit?: number, rootRange?: {start: bigint, end: bigint} | null, onNode?: ((addr: any) => void)}} opts
  */
 export function callGraph(program, symbols, addr, opts) {
   const o = opts || {};
@@ -852,7 +852,9 @@ export function callGraph(program, symbols, addr, opts) {
   for (let d = 0; d < depth; d++) {
     const next = [];
     for (const a of frontier) {
-      const range = program ? program.functionRange(a) : null;
+      // A verified end for this view is local to the root, never its neighbours.
+      const range = a === addr && o.rootRange?.start === addr
+        ? o.rootRange : program ? program.functionRange(a) : null;
       if (!range) continue;
       const callees = program.calleesOf(range.start, range.end, limit) || [];
       for (const c of callees) {
