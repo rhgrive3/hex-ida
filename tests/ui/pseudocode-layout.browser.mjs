@@ -12,7 +12,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { isPhone, openFunctionMenu, openTitleMenu, titleItem } from './phone-shell.mjs';
+import { isPhone, openFunctionMenu, openSourceList, openTitleMenu, titleItem } from './phone-shell.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const BINARY = path.join(ROOT, 'benchmarks/public/codefuse-arm64/inputs/a4e4c352d4e684f01b41d1a21a4e83cbc9a24cc57165494df95babd438ee4641.bin');
@@ -158,6 +158,19 @@ try {
           return !!button.closest('.ui-product-chrome') && r.width >= 44
             && r.bottom <= document.querySelector('.ui-function-list').getBoundingClientRect().top;
         }));
+      await page.setViewportSize({ width: 844, height: 390 });
+      await openSourceList(page);
+      const launcher = page.locator('#ai-launcher');
+      await launcher.focus();
+      check(`${name}: landscape launcher stays in the source list above Functions`, await launcher.evaluate(button => {
+        const r = button.getBoundingClientRect();
+        return !!button.closest('.ui-bottom-nav') && r.height >= 44 && r.width >= 44
+          && r.bottom <= document.querySelector('.ui-function-list').getBoundingClientRect().top;
+      }));
+      await page.setViewportSize({ width: 768, height: 1024 });
+      await page.locator('.ui-product-chrome > #ai-launcher').waitFor();
+      check(`${name}: REG-LAUNCHER-FOCUS: returning to tablet keeps keyboard focus on the launcher`,
+        await launcher.evaluate(button => button.matches(':focus') && !button.closest('[inert]')));
       await page.setViewportSize({ width, height });
     }
 

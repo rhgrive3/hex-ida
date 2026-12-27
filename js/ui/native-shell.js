@@ -255,13 +255,19 @@ export function installNativeShell(app, ui) {
   /* ── arrangement ────────────────────────────────────────────────────── */
   const place = () => {
     const launcher = document.getElementById('ai-launcher');
+    // REG-LAUNCHER-FOCUS (pseudocode-layout.browser): moving the focused
+    // button from the open phone list to the iPad toolbar loses focus on
+    // append. Restore it after clearing the toolbar's inert state.
+    const focused = launcher?.matches(':focus');
     if (wide.matches) {
       if (nav.parentNode !== shell) shell.append(nav);
       if (launcher && launcher.parentNode !== chrome) { launcher.classList.add('is-docked'); chrome.append(launcher); }
       setSide(false, { focus: false });
+      if (focused) launcher.focus({ preventScroll: true });
     } else {
       if (nav.parentNode !== shell) shell.append(nav);
       if (launcher && launcher.parentNode !== nav) { launcher.classList.add('is-docked'); nav.append(launcher); }
+      if (focused && !sideOpen) sideButton.focus({ preventScroll: true });
     }
     for (const [key, value] of [['role', 'button'], ['tabindex', '0'], ['aria-haspopup', 'menu']]) {
       if (wide.matches) title.removeAttribute(key); else title.setAttribute(key, value);
