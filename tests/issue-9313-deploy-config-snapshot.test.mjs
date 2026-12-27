@@ -32,7 +32,8 @@ test('#9313 Wrangler receives the immutable approved snapshot, not a later origi
       run(_file, args, options) {
         calls++;
         const inheritedFd = options.stdio[3];
-        assert.equal(args.some((arg) => String(arg).includes('/proc/self/fd/3/wrangler.jsonc')), true);
+        const owner = calls === 1 ? 'self/fd/3' : `${process.pid}/fd/${inheritedFd}`;
+        assert.equal(args.some(arg => String(arg).includes(`/proc/${owner}/wrangler.jsonc`)), true);
         assert.deepEqual(fs.readFileSync(`/proc/self/fd/${inheritedFd}/wrangler.jsonc`), validA);
         if (calls === 1) fs.writeFileSync(configPath, invalidB);
         else assert.deepEqual(fs.readFileSync(configPath), invalidB);

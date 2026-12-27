@@ -63,7 +63,7 @@ test('regular production dist is handed to Wrangler through inherited directory 
     });
     assert.equal(status, 0);
     assert.equal(calls.length, 2);
-    assert.deepEqual(calls[1].args.slice(-2), ['--assets', '/proc/self/fd/4']);
+    assert.deepEqual(calls[1].args.slice(-2), ['--assets', `/proc/${process.pid}/fd/${calls[1].options.stdio[4]}`]);
     assert.equal(Number.isInteger(calls[1].options.stdio[4]), true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
