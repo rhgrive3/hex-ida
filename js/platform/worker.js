@@ -17,7 +17,7 @@ import { analyzeDecodedSemanticFunction, releaseDecoderRevalidationWorker } from
 import { analyzeSemanticFunction } from '../analysis/semantic-function.js';
 import { resolveMachOPointer } from '../binary/macho-dyld.js';
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
-import { wasmScanWorkerStrings } from '../core/hex-engine-bridge.js';
+import { searchWorkerNumbers, wasmScanWorkerStrings } from '../core/hex-engine-bridge.js';
 import { interpreterFilter, programStringWindow, scanUtf16Buffer } from '../binary/strings.js';
 
 const ROW_BYTES = 4;
@@ -331,6 +331,13 @@ async function handle(msg, signal) {
     case 'search': return runSearch(msg, signal);
     case 'readAt': return readAtAddress(msg, signal);
     case 'resolvePointer': return resolvePointer(msg, signal);
+    case 'dataReferencesTo': {
+      const owner = file;
+      const { openMachOSlots } = await import('../chained.js');
+      signal.throwIfAborted();
+      const slots = await openMachOSlots(owner, msg.sliceIndex);
+      return slots ? slots.dataReferencesTo(msg.target, msg.limit, signal) : { sites:[], complete:false };
+    }
     case 'scopedApplePointer': return scopedApplePointer(msg, signal);
     case 'guessFunctions': return genericFunctionSeeds(msg.autoWasm);
     case 'xrefs': return { results: [], cancelled: false, capped: false, unsupported: true };
@@ -838,6 +845,15 @@ async function scanStringRegion(msg, signal, region, read, progress, filter = nu
 async function runSearch(msg, signal) {
   const region = regions.get(msg.regionId);
   if (!region) throw new Error('Unknown region.');
+  if (msg.kind === 'num') {
+    return searchWorkerNumbers({
+      number:msg.number, region, from:boundedOffset(msg.from ?? 0, regionSize(region.size), 'search start'),
+      cap:SEARCH_LIMIT, autoWasm:msg.autoWasm,
+      read:(off, size) => readFileRange(BigInt(region.fileOffset) + off, size, signal),
+      cancelled:() => signal.aborted, yieldTask:() => Promise.resolve(),
+      progress:(done, all, hits) => self.postMessage({t:'searchProgress', requestId:msg.id, epoch:msg.epoch, done, all, hits}),
+    });
+  }
   if (msg.kind !== 'hex' && msg.kind !== 'text') return { cancelled: false, results: [], scanned: 0, capped: false, unsupported: true };
   const total = regionSize(region.size);
   const start = boundedOffset(msg.from ?? 0, total, 'search start');

@@ -329,6 +329,151 @@ function createMockIndexedDB() {
   assert.equal(parseDeltaJson('x'.repeat(MAX_DELTA_ENTRY_BYTES + 10)).ok, false);
 }
 
+// REG-DELTA-ANNOTATION-LENGTH: preserve accepted UTF-16 lengths, including
+// a surrogate pair straddling the old 500-unit cutoff, across all transports.
+{
+  const ending = '終🙂';
+  const comments = Object.fromEntries([499, 500, 501, 600, 2000].map(length =>
+    [String(length), '日'.repeat(length - ending.length) + ending]));
+  const fields = {
+    comments,
+    names: { 4096: 'N'.repeat(253) + ending },
+    vars: { '4096:v0': 'V'.repeat(253) + ending },
+    types: { '4096:ret': 'T'.repeat(125) + ending },
+  };
+  const record = { delta: fields };
+  const check = (delta) => {
+    for (const key of Object.keys(fields)) assert.deepEqual(delta[key], fields[key]);
+  };
+  const json = serializeDeltaJson(record);
+  check(parseDeltaJson(json).record.delta);
+  for (const indexedDB of [null, createMockIndexedDB()]) {
+    const store = new DeltaSessionStore({ indexedDB, localStorage: createMemoryLocalStorage() });
+    assert.equal(await store.save('length', record), true);
+    check((await store.load('length')).delta);
+    for (const [field, entries] of Object.entries(fields)) {
+      const [key, value] = Object.entries(entries).at(-1);
+      const invalid = { ...JSON.parse(json), delta: { [field]: { [key]: value + '!' } } };
+      assert.throws(() => serializeDeltaJson(invalid), { code: 'DELTA_ANNOTATION_TOO_LONG' });
+      assert.equal(parseDeltaJson(JSON.stringify(invalid)).error, 'delta-json-annotation-too-long');
+      assert.equal(await store.save('length', invalid), false);
+      assert.equal(store.lastError.code, 'DELTA_ANNOTATION_TOO_LONG');
+    }
+    // The per-record budget must be checked against the complete UTF-8 payload.
+    const oversized = { delta: { comments: Object.fromEntries(
+      Array.from({ length: 90 }, (_, i) => [i, comments[2000]])) } };
+    assert.throws(() => serializeDeltaJson(oversized), { code: 'DELTA_JSON_TOO_LARGE' });
+    assert.equal(await store.save('length', oversized), false);
+    assert.equal(store.lastError.code, 'ENTRY_TOO_LARGE');
+    check((await store.load('length')).delta);
+  }
+}
+
+// REG-PATCH-SESSION-STATE: mixed active and parked entries, including all
+// descriptive fields, must survive both the storage and hydration steps.
+{
+  const patches = [true, false].map((enabled, i) => ({
+    offset: BigInt(i), before: [0, 255], after: [0, 255], addr: 0x100000000n + BigInt(i),
+    text: '行'.repeat(200) + '🙂', lines: ['行', String(i)], source: 'editor',
+    label: '名称' + i, reason: '確認', enabled,
+  }));
+  const record = { delta: { patches } };
+  const json = serializeDeltaJson(record);
+  assert.deepEqual(JSON.parse(json).delta.patches.map(p => p.enabled), [true, false]);
+  assert.deepEqual(parseDeltaJson(json).record.delta.patches, patches);
+  for (const indexedDB of [null, createMockIndexedDB()]) {
+    const store = new DeltaSessionStore({ indexedDB, localStorage: createMemoryLocalStorage() });
+    assert.equal(await store.save('mixed', record), true);
+    assert.deepEqual((await store.load('mixed')).delta.patches, patches);
+  }
+  const legacy = JSON.parse(json);
+  legacy.delta.patches = legacy.delta.patches.slice(0, 1);
+  delete legacy.delta.patches[0].enabled;
+  for (const version of [1, 2]) {
+    legacy.version = version;
+    assert.equal(parseDeltaJson(JSON.stringify(legacy)).record.delta.patches[0].enabled, true);
+  }
+  const [first, parked] = JSON.parse(json).delta.patches;
+  for (const bad of [
+    [first, { ...parked, enabled: 'false' }],
+    [first, { ...parked, enabled: true }],
+    [first, { ...parked, offset: first.offset }],
+    [{ ...parked, after: [256, 0] }],
+    [{ ...parked, before: [0] }],
+    [{ ...parked, lines: [{}] }],
+  ]) {
+    const invalid = { ...legacy, delta: { patches: bad } };
+    assert.equal(parseDeltaJson(JSON.stringify(invalid)).error, 'delta-json-invalid-patch');
+    assert.throws(() => serializeDeltaJson(invalid), { code: 'DELTA_INVALID_PATCH' });
+  }
+  // An older file could omit both flags despite overlapping ranges. With
+  // no way to choose an active entry, leave the stored original recoverable.
+  const ls = createMemoryLocalStorage();
+  const store = new DeltaSessionStore({ indexedDB: null, localStorage: ls });
+  const ambiguous = JSON.parse(json);
+  for (const p of ambiguous.delta.patches) delete p.enabled;
+  const original = JSON.stringify(ambiguous);
+  ls.setItem(store._lsKey('old'), original);
+  assert.equal(await store.load('old'), null);
+  assert.equal(ls.getItem(store._lsKey('old')), original);
+
+  // PR #10214 (PRRT_kwDOTzQT387JWD5j): pagehide saves an empty session
+  // after a rejected restore. Neither that write nor pruning for another
+  // binary may discard the original, even when a valid fallback was loaded.
+  for (const rejected of ['local', 'idb']) {
+    for (const fallback of [false, true]) {
+      const localStorage = createMemoryLocalStorage();
+      const indexedDB = rejected === 'idb' || fallback ? createMockIndexedDB() : null;
+      const sessions = new DeltaSessionStore({ indexedDB, localStorage, maxRecents: 1 });
+      const valid = { delta: { comments: { 4096: 'fallback' } }, updatedAt: 10 };
+      // Seed real recents entries before substituting the legacy payload.
+      if (indexedDB) assert.equal(await sessions.save('old', valid), true);
+      if (rejected === 'local' || fallback) {
+        const local = new DeltaSessionStore({ indexedDB: null, localStorage });
+        assert.equal(await local.save('old', valid), true);
+      }
+      const key = sessions._lsKey('old');
+      const rows = indexedDB?._stores.get('sessions').data;
+      if (rejected === 'local') localStorage.setItem(key, original);
+      else rows.set('old', { deltaKey: 'old', ...JSON.parse(original) });
+      const originals = () => [localStorage.getItem(key), JSON.stringify(rows?.get('old'))];
+      const before = originals();
+      // Cover both an already rejected load and pagehide while IDB is still reading.
+      const restoring = sessions.load('old');
+      const autosave = () => sessions.save('old', { delta: {} });
+      const queued = fallback ? autosave() : null;
+      const loaded = await restoring;
+      if (fallback) assert.equal(loaded.delta.comments['4096'], 'fallback');
+      else assert.equal(loaded, null);
+      assert.equal(await (queued ?? autosave()), false, `${rejected} lost to autosave`);
+      assert.equal(sessions.lastError.code, 'DELTA_RESTORE_BLOCKED');
+      assert.equal(sessions.isSaveBlocked('old'), true);
+      assert.deepEqual(originals(), before);
+
+      assert.equal(sessions.isSaveBlocked('other'), false);
+      assert.equal(await sessions.save('other', { ...valid, updatedAt: 20 }), true);
+      assert.equal((await sessions.load('other')).delta.comments['4096'], 'fallback');
+      assert.equal(sessions.isSaveBlocked('old'), true);
+      assert.deepEqual(originals(), before);
+      assert.equal(await sessions.remove('old'), true);
+      assert.equal(sessions.isSaveBlocked('old'), false);
+      assert.deepEqual(originals(), [null, undefined]);
+      assert.equal(await sessions.save('old', { delta: {}, updatedAt: 30 }), true);
+      assert.deepEqual((await sessions.load('old')).delta.patches, []);
+    }
+  }
+
+  // A failed removal keeps the guard. Repairing the saved flags clears it.
+  const remove = ls.removeItem;
+  ls.removeItem = () => { throw Error('storage unavailable'); };
+  assert.equal(await store.remove('old'), false);
+  ls.removeItem = remove;
+  assert.equal(store.isSaveBlocked('old'), true);
+  ls.setItem(store._lsKey('old'), json);
+  assert.deepEqual((await store.load('old')).delta.patches, patches);
+  assert.equal(store.isSaveBlocked('old'), false);
+}
+
 /* ── 4. DeltaSessionStore (localStorage fallback + guards + LRU) */
 {
   const ls = createMemoryLocalStorage();

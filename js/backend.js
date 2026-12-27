@@ -2116,6 +2116,12 @@ export class Backend {
     }
     return this.call('readAt', { addr, len, text, priority });
   }
+  dataReferencesTo(target, sliceIndex, limit, signal) {
+    if (this.formatId !== 'macho' || !this.platformInfo?.normalizedDyldTruth ||
+        !this.legacyInfo?.slices?.[sliceIndex]?.info?.isArm64) return null;
+    return awaitCancellableProducer(this._callTo('platform', 'dataReferencesTo', { target, sliceIndex, limit }), signal);
+  }
+
   resolvePointer(raw, context = {}) {
     return this._callTo('platform', 'resolvePointer', { raw, address: context?.address ?? null, sliceIndex: context?.sliceIndex ?? null });
   }

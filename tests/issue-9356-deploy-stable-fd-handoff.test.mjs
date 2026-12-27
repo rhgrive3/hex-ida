@@ -69,7 +69,7 @@ test('#9356 replacement of the old snapshot pathname cannot change Wrangler conf
         // Recreate the old public pathname in the vulnerable interval. Wrangler
         // consumes the inherited directory descriptor instead of this path.
         fs.writeFileSync(snapshotPath, replacementB);
-        assert.equal(args.includes('/proc/self/fd/3/wrangler.jsonc'), true);
+        assert.equal(args.includes(`/proc/${process.pid}/fd/${inheritedDirectoryFd}/wrangler.jsonc`), true);
         assert.deepEqual(fs.readFileSync(stablePath), validA);
         assert.deepEqual(fs.readFileSync(snapshotPath), replacementB);
         return ok;
@@ -99,10 +99,10 @@ test('#9356 Wrangler path-sensitive inputs are derived from the approved config 
     assert.equal(status, 0);
     assert.equal(calls.length, 2);
     const deployArgs = calls[1].args;
-    // Under post-#9479 / #9504 contract, entrypoint and assets are snapshot handed off via /proc/self/fd
-    assert.equal(deployArgs[2], '/proc/self/fd/3/worker-entry.js');
-    assert.deepEqual(deployArgs.slice(-2), ['--assets', '/proc/self/fd/4']);
-    assert.equal(deployArgs.includes('/proc/self/fd/3/wrangler.jsonc'), true);
+    // Both snapshots stay pinned in the deploying parent.
+    assert.equal(deployArgs[2], `/proc/${process.pid}/fd/${calls[1].options.stdio[3]}/worker-entry.js`);
+    assert.deepEqual(deployArgs.slice(-2), ['--assets', `/proc/${process.pid}/fd/${calls[1].options.stdio[4]}`]);
+    assert.equal(deployArgs.includes(`/proc/${process.pid}/fd/${calls[1].options.stdio[3]}/wrangler.jsonc`), true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -136,4 +136,31 @@ test('#9356 the real validator can parse the inherited stable jsonc path', () =>
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('#9356 Wrangler subprocesses can read the same snapshots without inheriting descriptors', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-9356-subprocess-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { configPath } = setupFixture(root);
+  let readSnapshots = false;
+  const status = runProductionDeploy({
+    configPath, snapshotDirectory: root,
+    run(file, args) {
+      if (args[1] !== 'deploy') return ok;
+      // Wrangler's launcher consumes fd 3 for IPC. esbuild similarly
+      // gets no inherited descriptors for the deployment inputs.
+      const result = spawnSync(file, ['-e', `
+        const fs = require('node:fs');
+        const [entry, config, assets] = process.argv.slice(1);
+        process.stdout.write(JSON.stringify([entry, config, assets + '/index.html']
+          .map(path => fs.readFileSync(path, 'utf8'))));
+      `, args[2], args[4], args[6]], { encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout), ['export default {};', validA.toString(), 'OK']);
+      readSnapshots = true;
+      return ok;
+    },
+  });
+  assert.equal(status, 0);
+  assert.equal(readSnapshots, true);
 });

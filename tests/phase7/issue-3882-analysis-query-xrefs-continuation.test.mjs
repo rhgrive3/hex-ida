@@ -232,3 +232,25 @@ test('xrefs does not invent continuation without a partial query-limited page', 
     assert.equal(wrapped.page.next, null);
   }
 });
+
+// REG-MACHO-DATA-XREF: a slot in a data table is a reference, never a
+// caller. Both query paths must page it together with code use sites.
+test('base and demand xrefs page table pointers separately from actual calls', async () => {
+  for (const demand of [false,true]) {
+    const scan = scanFor({calls:[0x1100n]});
+    const app = appForScan(scan,false);
+    app.backend.dataReferencesTo = async (target) => {
+      assert.equal(target,TARGET);
+      return { sites:[0x4000n], complete:true };
+    };
+    app.ensureProgram = async () => baseProgram(scan,false);
+    const api = demand ? installDemandDrivenAnalysis(app) : new AnalysisQueryAPI(createAppAnalysisQueryAdapter(app));
+    const snapshot = await api.snapshot();
+    const first = await api.xrefs(snapshot,TARGET,{offset:0,limit:1});
+    assert.equal(first.value[0].kind,'call');
+    assert.equal(first.page.next,1);
+    const second = await api.xrefs(snapshot,TARGET,{offset:1,limit:1});
+    assert.deepEqual(second.value,[{kind:'data-pointer',site:0x4000n,target:TARGET}]);
+    assert.equal(second.page.next,null);
+  }
+});

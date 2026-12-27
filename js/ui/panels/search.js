@@ -1,7 +1,7 @@
 import { recordFallback } from '../../core/wasm-telemetry.js';
 import { Sheet, el, button, list, tapRow, toast, alertDialog, userError } from '../../ui.js';
 import { addrText, parseAddress, parseHexPattern } from '../../format.js';
-import { numberPattern } from '../numeric-pattern.js';
+import { numberQuery } from '../numeric-pattern.js';
 import { t, pick } from '../../i18n.js';
 import { showCandidates } from './investigation.js';
 import { showField } from './field-access.js';
@@ -603,6 +603,11 @@ export function showSearch(app, opts = {}) {
   resultArea.append(results);
   sheet.body.append(chips, scopeRow, field, bar, status, resultArea); setKind(kind, {initial:true});
   focusTimer = setTimeout(() => { focusTimer = null; if (sheet.root.isConnected) input.focus(); }, 50); // clock-ok: defers input focus after the search sheet opens (UI only)
+  input.addEventListener('input', () => {
+    if (kind !== 'num') return;
+    retireResults('number-edited');
+    status.textContent = '';
+  });
   input.addEventListener('keydown', (event) => { if (event.isComposing || event.keyCode === 229) return; if (event.key === 'Enter') run(); });
 
   function setKind(next, {initial = false} = {}) {
@@ -767,9 +772,23 @@ export function showSearch(app, opts = {}) {
     };
     if (items.length) appendUnifiedPage();
   }
+  // REG-NUMERIC-SEARCH (tests/audit-9993-search-continuation.test.mjs):
+  // a rejected query must retire the old results, including in-flight pages.
+  function invalid(key) {
+    retireResults('invalid-query');
+    // T5-05 (tests/fe-sweep-r1-track-05.test.mjs): after invalid hex
+    // such as ZZZ, keep wildcard help visible and discard stale counts.
+    if (kind === 'hex') {
+      const label = searchScope === 'all' ? allLabel : regionLabel(region);
+      status.textContent = t('search.help.hex', { region: label });
+      toast(t(key));
+      return;
+    }
+    status.textContent = t(key);
+  }
   async function run() {
-    const text=input.value.trim(); app.store?.set?.({searchQuery:text}); if(!text){toast(t('search.needQuery'));return;}
-    if(kind==='addr') { const address=parseAddress(text); if(address==null){toast(t('search.badAddr'));return;} sheet.close(); app.goToAddress(address,{announce:true}); return; }
+    const text=input.value.trim(); app.store?.set?.({searchQuery:text}); if (!text) return invalid('search.needQuery');
+    if(kind==='addr') { const address=parseAddress(text); if (address == null) return invalid('search.badAddr'); sheet.close(); app.goToAddress(address,{announce:true}); return; }
     if(kind==='unified') {
       runs.cancel('search-replaced');
       goBtn.textContent=t('btn.find');
@@ -788,10 +807,12 @@ export function showSearch(app, opts = {}) {
     if (!targetRegions.length) return;
     const scopeLabel = targetRegions === allRegions ? allLabel : regionLabel(targetRegions[0]);
     const query={regionId:targetRegions[0].id,kind,from:0};
-    if(kind==='hex'||kind==='num') {
-      const patternText=kind==='num'?numberPattern(text):text; const pattern=patternText?parseHexPattern(patternText):null;
-      if(!pattern){toast(t(kind==='num'?'search.badNum':'search.badHex'));return;}
-      query.kind='hex'; query.hex=pattern;
+    if (kind === 'num') {
+      query.number = numberQuery(text, app.store?.get?.('architecture'));
+      if (!query.number) return invalid('search.badNum');
+    } else if (kind === 'hex') {
+      query.hex = parseHexPattern(text);
+      if (!query.hex) return invalid('search.badHex');
     } else query.query=text;
     const controller=runs.replace();
     currentMatchCount = 0;

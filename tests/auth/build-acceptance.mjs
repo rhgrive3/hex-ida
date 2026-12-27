@@ -36,6 +36,16 @@ for (const file of await publicFiles(fileURLToPath(new URL('dist/', root)))) {
   for (const payload of privatePayloads) assert.equal(bytes.includes(payload), false, `private bundle bytes leaked into public asset: ${file}`);
 }
 const template = await readFile(new URL('userscript/hex.user.template.js', root), 'utf8');
+// #10209: the published loader can follow the Worker version, but its
+// embedded runtime pins must stay identical to the generated release.
+const served = await readFile(new URL('dist/userscript/hex.user.template.js', root), 'utf8');
+const fromWorker = process.env.HEX_PRODUCTION_DEPLOY === '1' ||
+  (process.env.WORKERS_CI === '1' && process.env.WORKERS_CI_BRANCH === 'main');
+const expected = fromWorker
+  ? template.replace(/^(\/\/ @version[ \t]+)2\.0\.\d+$/m, '$1__HEX_UPDATE_VERSION__')
+  : template;
+if (fromWorker) assert.notEqual(expected, template, 'missing local loader version');
+assert.ok(served === expected, 'published userscript must differ only by the production update number');
 for (const grant of ['getValue', 'setValue', 'deleteValue', 'xmlHttpRequest']) assert.ok(template.includes(`GM.${grant}`));
 const digest = (text) => createHash('sha256').update(text).digest('hex');
 assert.equal(digest(PRIVILEGED_BUILD.childSource), manifest.childHash);

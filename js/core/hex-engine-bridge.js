@@ -9,7 +9,7 @@
  * - Records `recordFallback(domain + ':' + reason)` on every fallback path (no
  *   silent fallbacks).
  */
-import { scanWorkerStrings } from './worker-strings-wasm.js';
+import { scanWorkerNumbers, scanWorkerStrings } from './worker-scans-wasm.js';
 import { autoWasmRequired, isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
 import {
   recordWasmCall,
@@ -9503,6 +9503,9 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
       ? ((ex.hex_engine_decompile_get_loss_flags() ?? 0) >>> 0)
       : 0;
 
+    const rawCallPc = (rawLossFlags & 2) ? ex.hex_engine_decompile_get_uncertain_call_pc?.() : null;
+    const uncertainCallPc = typeof rawCallPc === 'bigint' && rawCallPc !== -1n
+      ? BigInt.asUintN(64, rawCallPc) : null;
     const getTP = ex.hex_engine_decompile_get_text_ptr || ex.hex_decomp_get_text_ptr;
     const getTL = ex.hex_engine_decompile_get_text_len || ex.hex_decomp_get_text_len;
     const textPtr = getTP();
@@ -9580,7 +9583,18 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
     const plan=originalPlan && pseudocode===rawPseudocode ? originalPlan :
       decompileDisplayPlan(ex,post,rawLines,rawLossFlags,rawHadUnknownArgs,false,requireNative);
     if (!plan) return noteFallback('decompile','invalid_display_plan');
-    const isLegacyOutput=!!plan[0], lossFlags=plan[1];
+    // REG-RETURN-REASON (decompile-engine-field.test.mjs). Bit 3 was an
+    // aggregate. The display plan handles the low bits only. Prefer native
+    // details, retaining the explicit printer diagnostic on pre-update builds.
+    const details = rawLossFlags & 0x780;
+    const legacyReturn = !details && (plan[1] & 8) && rawPseudocode.includes('/* unresolved GP/FP return */');
+    const isLegacyOutput = !!plan[0];
+    let lossFlags = plan[1] | details;
+    if (details && !(details & 256)) lossFlags &= ~8;
+    if (legacyReturn) {
+      lossFlags |= 128;
+      if (!rawPseudocode.includes('unresolved: ')) lossFlags &= ~8;
+    }
     const baseAddrBig = BigInt(baseAddr);
     let addrToRow = null;
     if (Array.isArray(insns)) {
@@ -9654,7 +9668,8 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
     const lossReasonSet = new Set();
     if (linkedStorageTypeUnproven) lossReasonSet.add('linked-storage-source-type-unproven');
     const reasons=['unresolved-indirect-branch','unknown-call-arguments','dropped-tail-call',
-      'unsupported-instruction','unresolved-indirect-call','cfg-incomplete','output-truncated'];
+      'unsupported-instruction','unresolved-indirect-call','cfg-incomplete','output-truncated',
+      'ambiguous-return','unsupported-instruction','unresolved-post-call-value','unresolved-jump-table'];
     for (let i=0;i<reasons.length;++i) if (lossFlags&(1<<i)) lossReasonSet.add(reasons[i]);
     const lossReasons = Array.from(lossReasonSet);
     const partial = lossReasons.length > 0;
@@ -9662,8 +9677,8 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
 
     recordWasmCall('decompile');
     return isLegacyOutput
-      ? { pseudocode, lines, sourceMap: undefined, lossFlags, lossReasons, partial, completeness, userContextApplied, emitterId: wasmEmitterId }
-      : { pseudocode, lines, sourceMap, lossFlags, lossReasons, partial, completeness, userContextApplied, emitterId: wasmEmitterId };
+      ? { pseudocode, lines, sourceMap: undefined, lossFlags, lossReasons, partial, completeness, uncertainCallPc, userContextApplied, emitterId: wasmEmitterId }
+      : { pseudocode, lines, sourceMap, lossFlags, lossReasons, partial, completeness, uncertainCallPc, userContextApplied, emitterId: wasmEmitterId };
   } catch (err) {
     if (err?.code === 'AUTO_WASM_REQUIRED' || err?.name === 'AbortError') throw err;
     return noteWasmFailure('decompile', ex, err);
@@ -10735,6 +10750,11 @@ function runChunkedWasmStringScan(ex, bytes, ranges, {
   } catch (err) {
     return noteWasmFailure('strings', ex, err);
   }
+}
+
+export function searchWorkerNumbers(options) {
+  return scanWorkerNumbers(() => getEngineMode() === 'js' || !isWasmBulkMemorySupported()
+    ? null : getHexEngineExportsSafe(), options);
 }
 
 export function wasmScanWorkerStrings(options) {

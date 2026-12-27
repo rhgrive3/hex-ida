@@ -4,7 +4,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { DeltaSessionStore, serializeDeltaJson } from '../js/cache/delta-session.js';
+import { formatProjectError } from '../js/project/errors.js';
 import { App } from '../js/app.js';
+import { NoteStore } from '../js/names.js';
+import { PatchSet } from '../js/patch.js';
 import { ProductWorkspace } from '../js/workspace.js';
 import { idaStyleLines } from '../js/decompiler/ida-style.js';
 import { eliminateDeadPreCallStores } from '../js/decompiler/ida-precall-dce.js';
@@ -108,8 +112,22 @@ test('Ephemeral mode blocks all analysisResume, deltaSession, workspace, and Not
 
     const attached = await fakeApp.attachNotes(fakeApp.store.get('file'), fakeApp.store.get('fileInfo'), 0, 7);
     assert.ok(attached, 'attachNotes must still provide an in-memory NoteStore');
-    attached.setName(0x1000n, 'secret_key_fn');
-    attached.setComment(0x1000n, 'confidential');
+    fakeApp.workspace = ws;
+    fakeApp.patches = new PatchSet();
+    await ws.bind();
+    assert.equal(attached.setName(0x1000n, 'secret_key_fn'), true);
+    assert.equal(attached.setComment(0x1000n, 'confidential'), true);
+    assert.equal(attached.dirty, false);
+    assert.equal(attached.lastSaveError, null);
+    assert.equal(attached._channel, null);
+    const file = await ws.exportProject();
+    assert.equal(attached.clear(), true);
+    assert.equal(attached.comment(0x1000n), null);
+    await ws.importProject(file);
+    assert.equal(attached.comment(0x1000n), 'confidential');
+    assert.equal(attached.lastMutationSaved, true);
+    assert.equal(attached.dirty, false);
+    assert.equal(await ws.flushAutosave(), false);
     assert.equal(attached.nameOf(0x1000n), 'secret_key_fn');
     assert.equal(attached._idb, null);
     assert.equal(attached._storage(), null);
@@ -126,6 +144,17 @@ test('Ephemeral mode blocks all analysisResume, deltaSession, workspace, and Not
     if (prevEphemeral === undefined) delete globalThis.__HEX_EPHEMERAL_MODE__;
     else globalThis.__HEX_EPHEMERAL_MODE__ = prevEphemeral;
   }
+});
+
+test('REG-EPHEMERAL-NOTES: missing storage alone must still report save failures', () => {
+  const notes = new NoteStore('unavailable', [], { storage: null, enableSync: false });
+  assert.equal(notes.setComment(0x1000n, 'backup needed'), false);
+  assert.equal(notes.save({ replace: true }), false);
+  assert.equal(notes.lastSaveError.code, 'STORAGE_ERROR');
+  assert.equal(notes.dirty, true);
+  assert.equal(notes.lastMutationSaved, false);
+  assert.equal(notes.clear(), false);
+  notes.dispose();
 });
 
 test('memcpy coalescing rejects reassigned parameter aliasing local array (JS & WASM parity)', () => {
@@ -487,4 +516,79 @@ test('recordFallback automatically invalidates poisoned WASM instance on any bri
   recordFallback('ida_webs_full:wasm_throw');
   const exAfterThrow = getHexEngineExports({ _engine: 'wasm' });
   assert.notStrictEqual(exAfterThrow.memory.buffer, bufAfterTrap, 'ida_webs_full:wasm_throw must invalidate trapped WASM instance');
+});
+
+// #10214: load rejected overlapping records but pagehide still wrote the
+// empty live maps over them. A different file must keep autosaving normally.
+test('rejected legacy delta survives restore, edits, and a pagehide flush', async () => {
+  const legacy = JSON.parse(serializeDeltaJson({delta: {
+    patches: [true, false].map((enabled, offset) => ({offset, enabled, before:[0,0], after:[1,1]})),
+    bookmarks: [{addr:12n, label:'keep'}],
+  }}));
+  for (const patch of legacy.delta.patches) delete patch.enabled;
+  const raw = JSON.stringify(legacy);
+  const records = new Map();
+  const localStorage = {
+    getItem:key => records.get(key) ?? null,
+    setItem:(key, value) => records.set(key, value),
+    removeItem:key => records.delete(key),
+  };
+  const deltaSession = new DeltaSessionStore({indexedDB:null, localStorage});
+  records.set(deltaSession._lsKey('file1'), raw);
+  const errors = [];
+  const app = Object.assign(Object.create(App.prototype), {
+    backend:{gen:1}, store:{get:key => ({sliceIndex:0, fileInfo:{}})[key]},
+    deltaSession, _isEphemeralMode:() => false,
+    _currentDeltaKey:() => 'file' + app.backend.gen,
+    _captureDeltaRecord:() => ({delta:{comments:{12:'new'}}}),
+    _reportRestoreError:error => errors.push(error.code),
+  });
+  await app.restoreDeltaSession();
+  assert.equal(await app.flushDeltaSave(), false);
+  assert.equal(records.get(deltaSession._lsKey('file1')), raw);
+  assert.equal(app.scheduleDeltaSave(), false);
+  assert.deepEqual(errors, ['DELTA_RESTORE_BLOCKED']);
+  assert.match(formatProjectError({code:errors[0]}, 'en'), /autosave/i);
+  assert.match(formatProjectError({code:errors[0]}, 'ja'), /自動保存/);
+  app.backend.gen++;
+  await app.restoreDeltaSession();
+  assert.equal(await app.flushDeltaSave(), true);
+  assert.equal((await deltaSession.load('file2')).delta.comments[12], 'new');
+  assert.equal(records.get(deltaSession._lsKey('file1')), raw);
+});
+
+// PR #10214: an additions-only delta never enters the confirmation path.
+// A switch while loading the preview must still stop the import before
+// the old file's note at 0x1000 reaches the new workspace.
+test('additions-only delta rechecks the workspace after loading the preview', async () => {
+  const json = serializeDeltaJson({ delta: { comments: { 4096: 'incoming' } } });
+  for (const change of ['file', 'slice', 'notes', 'loading', 'unchanged']) {
+    const state = { fileInfo: {}, sliceIndex: 0, fileLoading: false };
+    const events = [];
+    const app = Object.assign(Object.create(App.prototype), {
+      backend: { gen: 1 }, store: { get: key => state[key] }, notes: { id: 'notes' },
+      _currentDeltaFingerprint: () => null,
+      _captureDeltaRecord: () => ({ delta: { comments: {} } }),
+      _applyDeltaRecord(record) { events.push(record.delta.comments[4096]); return true; },
+      clearUndoHistory() { events.push('clear'); },
+      async flushDeltaSave() { events.push('save'); },
+      syncSymbolsStore() {}, updateChrome() {},
+    });
+    const pending = app.importDeltaJson(json, {
+      confirmReplace() { events.push('confirm'); return true; },
+    });
+    // A dynamic import yields even when the module is already cached.
+    if (change === 'file') app.backend.gen++;
+    if (change === 'slice') state.sliceIndex++;
+    if (change === 'notes') app.notes = { id: 'notes' };
+    if (change === 'loading') state.fileLoading = true;
+    const result = await pending;
+    if (change === 'unchanged') {
+      assert.equal(result.ok, true);
+      assert.deepEqual(events, ['incoming', 'clear', 'save']);
+    } else {
+      assert.deepEqual(result, { ok: false, error: 'delta-preview-changed' }, change);
+      assert.deepEqual(events, [], change);
+    }
+  }
 });

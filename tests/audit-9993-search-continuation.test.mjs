@@ -758,3 +758,30 @@ for (const locale of ['ja', 'en']) {
     assert.equal(body.textContent.includes('orchard stale'), false);
   });
 }
+
+test('REG-NUMERIC-SEARCH: a malformed input retires the previous hits and shows a persistent error', async ctx => {
+  const {body, calls, go, status, flush} = openOrchardList(ctx, false, undefined, {
+    searchKind:'num', searchQuery:'9999999', architecture:'arm64',
+  });
+  go.click(); await flush();
+  calls[0].respond(['old result']); await flush();
+  assert.match(body.textContent, /old result/);
+  body.querySelector('input').value = '1.2.3';
+  go.click(); await flush();
+  assert.equal(status(), t('search.badNum'));
+  assert.doesNotMatch(body.textContent, /old result/);
+  assert.equal(calls.length, 1);
+  body.querySelector('input').value = '-1.5';
+  go.click(); await flush();
+  assert.equal(calls.length, 2);
+  calls[1].respond(['float result']); await flush();
+  assert.match(body.textContent, /float result/);
+  go.click(); await flush();
+  const input = body.querySelector('input');
+  input.value = 'bad number';
+  input.dispatchEvent({ type:'input' });
+  assert.equal(calls[2].signal.aborted, true);
+  go.click(); calls[2].respond(['late result']); await flush();
+  assert.doesNotMatch(body.textContent, /late result/);
+  assert.equal(status(), t('search.badNum'));
+});

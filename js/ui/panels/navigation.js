@@ -3,7 +3,7 @@ import { prettyName } from '../../rtti.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
 import { Sheet, el, button, list, groupRow, tapRow, toast, alertDialog, userError } from "../../ui.js";
 import { addrHex, addrText, parseAddress, parseAddressExpr, parseHexPattern } from "../../format.js";
-import { numberPattern } from "../numeric-pattern.js";
+import { numberQuery } from "../numeric-pattern.js";
 import { t, pick } from "../../i18n.js";
 import { queryStrings } from "../explorer-index.js";
 
@@ -240,6 +240,13 @@ export function showSearch(app) {
   input.addEventListener("keydown", (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === "Enter") run(); });
 
   let running = false;
+  function clearNumberResults() {
+    if (running) stop();
+    results.replaceChildren();
+    fill.style.width = "0%";
+    status.textContent = "";
+  }
+  input.addEventListener("input", () => { if (kind === "num") clearNumberResults(); });
 
   function setKind(k) {
     const safeKind = chipEls.has(k) ? k : "asm";
@@ -253,7 +260,11 @@ export function showSearch(app) {
   function run() {
     const q = input.value.trim();
     app.store.set({ searchQuery: q });
-    if (!q) { toast(t("search.needQuery")); return; }
+    if (!q) {
+      if (kind === "num") { clearNumberResults(); status.textContent = t("search.needQuery"); }
+      else toast(t("search.needQuery"));
+      return;
+    }
 
     if (kind === "addr") {
       const v = parseAddress(q);
@@ -268,11 +279,12 @@ export function showSearch(app) {
       if (!pat) { toast(t("search.badHex")); return; }
       params.hex = pat;
     } else if (kind === "num") {
-      const hexText = numberPattern(q);
-      const pat = hexText ? parseHexPattern(hexText) : null;
-      if (!pat) { toast(t("search.badNum")); return; }
-      params.kind = "hex";
-      params.hex = pat;
+      params.number = numberQuery(q, app.store.get("architecture"));
+      if (!params.number) {
+        clearNumberResults();
+        status.textContent = t("search.badNum");
+        return;
+      }
     } else {
       params.query = q;
     }
@@ -612,6 +624,7 @@ const XREF_KIND_TEXT = Object.freeze({
   read: ['読み取り', 'read'],
   write: ['書き込み', 'write'],
   data: ['データ参照', 'data'],
+  'data-pointer': ['データ内のポインタ', 'data pointer'],
   'address-taken': ['アドレス取得', 'address taken'],
   'indirect-resolved': ['間接呼び出し（解決済み）', 'indirect call (resolved)'],
 });
@@ -722,12 +735,14 @@ export function showXrefs(app, target) {
       // functionAt answers only for functions with a proven end; the
       // containing start is enough to name the caller ("main+0x10"), and
       // without it most rows were bare addresses.
-      const fn = app.symbols?.functionAt?.(site) ?? null;
-      let callerStart = fn?.start ?? null;
-      if (callerStart == null) {
+      // REG-MACHO-DATA-XREF (tests/ui/issue-bainary-L3-show-xrefs.test.mjs):
+      // a table slot at 0x102304698 has no containing caller.
+      const pointer = row.kind === 'data-pointer';
+      let callerStart = pointer ? null : app.symbols?.functionAt?.(site)?.start ?? null;
+      if (!pointer && callerStart == null) {
         try { callerStart = app.symbols?.functionStartAt?.(site) ?? null; } catch { callerStart = null; }
       }
-      if (callerStart == null && row?.caller != null) {
+      if (!pointer && callerStart == null && row?.caller != null) {
         try { callerStart = BigInt(row.caller); } catch { callerStart = null; }
       }
       // Name the place as "function+offset" so a beginner can see where in
@@ -743,7 +758,7 @@ export function showXrefs(app, target) {
         : ownerName;
       frag.append(tapRow(prettyName(owner), {
         mono:true,
-        sub:`${addrHex(site)} · ${xrefKindLabel(row.kind || row.refKind || 'reference')}`,
+        sub:pointer ? xrefKindLabel(row.kind) : `${addrHex(site)} · ${xrefKindLabel(row.kind || row.refKind || 'reference')}`,
         onTap:() => {
           sheet.close();
           const router = typeof window !== 'undefined' ? window.__hexUi?.router : null;
@@ -751,7 +766,11 @@ export function showXrefs(app, target) {
           // listing first left an extra stop, so Back from the caller went to
           // a listing the reader had never seen.
           const routeBefore = router?.current;
-          const navigated = app.goToAddress(site, { announce:true, preferPseudocode:true, functionStart:callerStart });
+          // #10214 (ui-xref-string-navigation, issue-bainary-L3-show-xrefs):
+          // only code references have a caller to open in pseudocode.
+          const navigated = app.goToAddress(site, pointer
+            ? { announce:true, preferPseudocode:false }
+            : { announce:true, preferPseudocode:true, functionStart:callerStart });
           if (router && router.current === routeBefore && routeBefore?.route?.id !== 'code' && typeof router.navigate === 'function') {
             router.navigate('/code/' + site.toString());
           }

@@ -756,6 +756,14 @@ struct LoweringCtx {
   const SsaCallAbiTable* call_abi = nullptr;
   uint32_t* partial_call_count = nullptr;
   uint32_t* guessed_call_count = nullptr;
+  uint64_t* uncertain_call_pc = nullptr;
+
+  // REG-RETURN-REASON: record an actual affected instruction even when
+  // multiple calls fold onto one line. Do not guess from the C text.
+  void count_uncertain_call(uint32_t* counter, uint64_t pc) const {
+    ++*counter;
+    if (uncertain_call_pc && pc < *uncertain_call_pc) *uncertain_call_pc = pc;
+  }
   const uint32_t* value_uses = nullptr;
   mutable bool forward_entry_vectors = false;
   bool has_pass_entry_vectors = false;
@@ -2517,7 +2525,7 @@ struct LoweringCtx {
       if (unknown_arg_count) ++*unknown_arg_count;
       if (call && call->kind == CEXPR_CALL) {
         call->flags |= flag;
-        if (display_abi_gaps && annotated_arg_count) ++*annotated_arg_count;
+        if (display_abi_gaps && annotated_arg_count) count_uncertain_call(annotated_arg_count, insts[idx].pc);
       }
     };
     // #10016 test_unprototyped_indirect_result. Bind the output pointer
@@ -2916,7 +2924,7 @@ struct LoweringCtx {
           ? user_ctx->lookup_call_proto(site->target) : nullptr;
       const bool inferred_objc_proto = context_proto && (context_proto->proto_flags & kCallerInferred) != 0u;
       if ((!has_objc_args || inferred_objc_proto || lc->is_super || objc_c_syntax) && guessed_call_count) {
-        ++*guessed_call_count;
+        count_uncertain_call(guessed_call_count, ins.pc);
       }
       if (!objc_c_syntax) {
         CExpr* rendered = format_objc_message_expr(*builder, *lc, operands, operand_count, ret_ty, ins);
@@ -3108,14 +3116,14 @@ struct LoweringCtx {
         }
       }
       if (saw_partial && partial_call_count) {
-        ++(*partial_call_count);
+        count_uncertain_call(partial_call_count, ins.pc);
       }
-      if ((site->proto_inferred || site->callee_inferred) && guessed_call_count) ++(*guessed_call_count);
+      if ((site->proto_inferred || site->callee_inferred) && guessed_call_count) count_uncertain_call(guessed_call_count, ins.pc);
     } else {
       bool counted_guessed = false;
       if ((!site || !site->has_arg_proto() || site->unprototyped_stack_args_unknown) &&
           guessed_call_count) {
-        ++(*guessed_call_count);
+        count_uncertain_call(guessed_call_count, ins.pc);
         counted_guessed = true;
       }
       auto guessed_arg = [&](uint32_t id) {
@@ -3210,7 +3218,7 @@ struct LoweringCtx {
                 insts[aid].reg_class == REG_CLASS_GP) {
               // Trailing GP missing slot followed only by FP args: drop without shifting FP bank.
               if (!counted_guessed && guessed_call_count) {
-                ++(*guessed_call_count);
+                count_uncertain_call(guessed_call_count, ins.pc);
                 counted_guessed = true;
               }
               continue;
@@ -3241,9 +3249,9 @@ struct LoweringCtx {
             }
             arg_buf[argc++] = builder->make_var(label, hole_type, ins.pc, ins.block);
             if (unknown_arg_count) ++*unknown_arg_count;
-            if (display_abi_gaps && annotated_arg_count) ++*annotated_arg_count;
+            if (display_abi_gaps && annotated_arg_count) count_uncertain_call(annotated_arg_count, insts[idx].pc);
             if (!counted_guessed && guessed_call_count) {
-              ++(*guessed_call_count);
+              count_uncertain_call(guessed_call_count, ins.pc);
               counted_guessed = true;
             }
             continue;
@@ -10826,6 +10834,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.call_abi = input.call_abi;
   lctx.partial_call_count = &res.partial_call_count;
   lctx.guessed_call_count = &res.guessed_call_count;
+  lctx.uncertain_call_pc = &res.uncertain_call_pc;
   res.ambiguous_return = config.printer.ambiguous_return;
   lctx.value_uses = use_counts;
   lctx.display_abi_gaps = config.display_abi_gaps;

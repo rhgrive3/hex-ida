@@ -1819,6 +1819,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
         const mergedOrigIdxs = origIndicesOf(line);
         if (mergedOrigIdxs.length > 0) {
           const primaryOrigIdx = origIdx >= 0 ? origIdx : mergedOrigIdxs[0];
+          if (options.isPatched && sourceAddrsOf(primaryOrigIdx, mergedOrigIdxs).some(options.isPatched)) {
+            row.classList.add('patched');
+            row.title = text('書き換えた命令を含む行', 'Line includes a patched instruction');
+          }
           const semanticIdxs = navigation.available
             ? mergedOrigIdxs.filter((oi) => {
               const rawK = sourceLines?.[oi]?.kind ?? line.kind ?? null;

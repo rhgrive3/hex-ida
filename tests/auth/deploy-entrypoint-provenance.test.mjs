@@ -43,7 +43,7 @@ test('regular production entrypoint is handed to Wrangler through locked inode p
     });
     assert.equal(status, 0);
     assert.equal(calls.length, 2);
-    assert.equal(calls[1].args[2], '/proc/self/fd/3/worker-entry.js');
+    assert.equal(calls[1].args[2], `/proc/${process.pid}/fd/${calls[1].options.stdio[3]}/worker-entry.js`);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

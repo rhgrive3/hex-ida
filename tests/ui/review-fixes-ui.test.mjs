@@ -442,6 +442,33 @@ test('12. commands on a function screen target the function shown, the listing i
   assert.match(productBase, /const activeLineAddr = \(\) => commandLineTarget\(app, curRoute\);/);
 });
 
+test('REG-LISTING-TARGET: commands follow a visible selection or the top row, even across functions', () => {
+  const code = { route: { id: 'code' } };
+  const base = 0x100000440n;
+  const boundary = base + 0x50n;
+  const viewer = {
+    selectedRow: 0, topRow: () => 31, visibleRows: () => 4,
+    rowAddress: (row) => base + 4n * BigInt(row),
+  };
+  const app = {
+    viewer,
+    store: { get: (key) => ({ currentRegion: { vmAddr: base, exec: true }, currentAddress: base })[key] },
+    symbols: { functionCount: 2, functionAt: (addr) => ({ start: addr < boundary ? base : boundary }) },
+  };
+  // The store can still have the old top address until the next render.
+  assert.equal(pbMod.commandLineTarget(app, code), 0x1000004bcn);
+  assert.equal(pbMod.commandFunctionTarget(app, code), boundary);
+  viewer.selectedRow = 34;
+  assert.equal(pbMod.commandLineTarget(app, code), viewer.rowAddress(34), 'last visible row');
+  viewer.selectedRow = 35;
+  assert.equal(pbMod.commandLineTarget(app, code), viewer.rowAddress(31), 'first row below the viewport');
+  viewer.selectedRow = -1;
+  assert.equal(pbMod.commandLineTarget(app, code), viewer.rowAddress(31), 'no selection');
+  viewer.topRow = () => 2n ** 54n + 1n;
+  viewer.selectedRow = viewer.topRow() - 1n;
+  assert.equal(pbMod.commandLineTarget(app, code), viewer.rowAddress(viewer.topRow()), 'exact large row identities');
+});
+
 test('13. a local renamed to a data symbol\'s name is offered as a variable, not as the global', () => {
   const dom = installFakeDom();
   try {

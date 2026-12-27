@@ -741,3 +741,146 @@ test('#10201 manual selector tail reuses the receiver when a2 is forwarded', () 
   assert.match(result.pseudocode, /caller\(uint64 a1, uint64 a2\)/);
   assert.match(result.pseudocode, /objc_msgSend\(a1, "foo:", a2\)/);
 });
+
+test('REG-RETURN-REASON: a GP/FP return ambiguity is not a missing instruction', () => {
+  // Save x19, conditionally call two untyped functions and restore the frame.
+  const result = wasmDecompileArm64Function({
+    baseAddr: 0x1000923a0n, words: Uint32Array.of(
+      0xa9be4ff4, 0xa9017bfd, 0x910043fd, 0xaa0003f4, 0xf9404000, 0xeb01001f,
+      0x54000120, 0xaa0103f3, 0xb4000081, 0xaa1303e0, 0x945f226e, 0xf9404280,
+      0xb4000040, 0x945f2262, 0xf9004293, 0xa9417bfd, 0xa8c24ff4, 0xd65f03c0),
+  });
+  assert.match(result.pseudocode, /unresolved GP\/FP return/);
+  assert.ok(result.partial);
+  assert.ok(result.lossReasons.includes('ambiguous-return'));
+  assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+  assert.ok(!result.lossReasons.includes('unsupported-instruction'));
+});
+
+test('REG-DISPLAY-RENAME: a Japanese name keeps the ARM64 engine and the same call arguments', () => {
+  const entries = [{ mn:'bl', ops:'#0x11000', word:0x94000400 }, { mn:'ret', word:0xd65f03c0 }];
+  const { model, opts } = makeArm64Fixture(entries);
+  const before = decompile(model, { ...opts, globalDataDisplay:true });
+  assert.equal(before.engine, 'wasm');
+  for (const addr of [0x10000n, 0x11000n]) {
+    const name = 'ダメージ計算';
+    const notes = { names:new Map([[String(addr), name]]) };
+    const out = decompile(model, { ...opts, globalDataDisplay:true, notes,
+      name:addr === opts.addr ? name : opts.name, symbolFor:a => a === addr ? name : null });
+    assert.equal(out.engine, before.engine);
+    assert.deepEqual(out.lossReasons, before.lossReasons);
+    assert.equal(out.pseudocode, before.pseudocode.replaceAll('sub_' + addr.toString(16), name));
+    assert.ok(out.lines.some(l => l.text.includes(name)));
+  }
+});
+
+test('REG-OBJC-RESULT: a selector consumes the preceding allocation, unless X0 was overwritten', () => {
+  const symbolFor = a => a === 0x11000n ? '_objc_alloc' : a === 0x12000n ? '_objc_msgSend$initWithServer:' : null;
+  for (const tail of [true, false]) {
+    for (const overwrite of [false, true]) {
+      const { model, opts } = makeArm64Fixture([
+        { mn:'bl', ops:'#0x11000', word:0x94000400 },
+        { mn:'mov', ops:overwrite ? 'x0, #9' : 'x2, #3', word:overwrite ? 0xd2800120 : 0xd2800062 },
+        { mn:tail ? 'b' : 'bl', ops:'#0x12000', word:tail ? 0x140007fe : 0x940007fe },
+        ...(tail ? [] : [{ mn:'ret', word:0xd65f03c0 }]),
+      ], {symbolFor});
+      const {pseudocode} = decompile(model, {...opts, _engine:'js'});
+      if (overwrite) assert.match(pseudocode, /\[9 initWithServer:/);
+      else {
+        const result = pseudocode.match(/(\w+) = objc_alloc\(/)?.[1];
+        assert.ok(result && pseudocode.includes('[' + result + ' initWithServer:3]'), pseudocode);
+        assert.doesNotMatch(pseudocode, /\breceiver\b/);
+      }
+    }
+  }
+});
+
+test('REG-OBJC-RESULT: only object-producing selectors feed a following message', () => {
+  const symbolFor = a => a === 0x11000n ? '_objc_msgSend$provider' : a === 0x12000n ? '_objc_msgSend$notify:' : null;
+  const { model, opts } = makeArm64Fixture([
+    { mn:'bl', ops:'#0x11000', word:0x94000400 },
+    { mn:'cbz', ops:'x19, #0x1000c', word:0xb4000053 },
+    { mn:'mov', ops:'x8, #1', word:0xd2800028 },
+    { mn:'mov', ops:'x2, #3', word:0xd2800062 },
+    { mn:'b', ops:'#0x12000', word:0x140007fc },
+  ], {symbolFor});
+  for (const returnType of ['id', 'void', '__fp16', 'long double', 'CGFloat', 'float32', 'vector']) {
+    const out = decompile(model, {...opts, _engine:'js', callPrototypeFor:a => a === 0x11000n ? {returnType} : null});
+    const binding = out.pseudocode.match(/(\w+) = \[.+ provider\]/)?.[1];
+    if (returnType !== 'id') assert.equal(binding, undefined, returnType);
+    else assert.ok(binding && out.pseudocode.includes('[' + binding + ' notify:3]'), out.pseudocode);
+  }
+  for (const prototype of [{result:'float'}, {returnClass:'fp'}, {abiClass:'vector'},
+    {resultClass:'indirect'}, {indirectResult:true}, {returnType:'id', returnClass:'pointer'}]) {
+    const out = decompile(model, {...opts, _engine:'js', callPrototypeFor:a => a === 0x11000n ? prototype : null});
+    const binding = out.pseudocode.match(/(\w+) = \[.+ provider\]/)?.[1];
+    if (prototype.returnType === 'id') assert.ok(binding && out.pseudocode.includes('[' + binding + ' notify:3]'));
+    else assert.equal(binding, undefined, JSON.stringify(prototype));
+  }
+});
+
+test('REG-DISPLAY-RENAME: project function tokens only and withhold ambiguous original symbols', async () => {
+  const {displayAliases} = await import('../../js/decompiler/wasm-user-overlay.js');
+  const names = new Map([['256', '計算'], ['512', '表示']]);
+  const model = {calls:[{target:256n}, {target:512n}]};
+  const opts = {globalDataDisplay:true, notes:{names}, addr:256n, originalNameAt:a => a === 256n ? '_compute' : '_render'};
+  const code = 'compute(compute); obj.compute(); /* compute() */ render("compute()");';
+  const render = () => displayAliases(opts, model).project({pseudocode:code}).pseudocode;
+  assert.equal(render(), '計算(compute); obj.compute(); /* compute() */ 表示("compute()");');
+  opts.originalNameAt = () => '_compute';
+  assert.equal(render(), code);
+  model.calls.push({target:256n});
+  assert.equal(render(), code, 'another call to the first target cannot undo a collision');
+  model.calls.shift();
+  assert.equal(render(), code, 'the declaration itself is also a possible owner');
+});
+
+test('REG-DISPLAY-RENAME: unrelated aliases preserve the model symbol resolver and argument count', () => {
+  const symbolFor = a => a === 0x11000n ? '_objc_alloc' : null;
+  const { model, opts } = makeArm64Fixture([
+    {mn:'bl', ops:'#0x11000', word:0x94000400}, {mn:'ret', word:0xd65f03c0},
+  ], {symbolFor, globalDataDisplay:true});
+  model.symbolFor = symbolFor;
+  delete opts.symbolFor;
+  const before = decompile(model, opts);
+  assert.match(before.pseudocode, /_objc_alloc\(a1\)/);
+  const notes = {names:new Map([['256', '計算']])};
+  const shown = decompile(model, {...opts, notes});
+  assert.equal(shown.pseudocode, before.pseudocode);
+  assert.equal(shown.engine, before.engine);
+});
+
+test('REG-OBJC-RESULT: folded ARC retain preserves the message that produced the receiver', () => {
+  const symbols = new Map([[0x11000n, '_objc_msgSend$eventHub'], [0x12000n, '_objc_retainAutoreleasedReturnValue'],
+    [0x13000n, '_objc_msgSend$publish:']]);
+  const {model, opts} = makeArm64Fixture([
+    {mn:'mov',ops:'x0, #1',word:0xd2800020},
+    {mn:'bl',ops:'#0x11000',word:0x940003ff},
+    {mn:'mov',ops:'x29, x29',word:0xaa1d03fd},
+    {mn:'bl',ops:'#0x12000',word:0x940007fd},
+    {mn:'mov',ops:'x21, x0',word:0xaa0003f5},
+    {mn:'mov',ops:'x2, #3',word:0xd2800062},
+    {mn:'bl',ops:'#0x13000',word:0x94000bfa},
+    {mn:'ret',word:0xd65f03c0},
+  ], {symbolFor:a => symbols.get(a) ?? null});
+  const out = decompile(model, {...opts, _engine:'js'});
+  const binding = out.pseudocode.match(/(\w+) = \[1 eventHub\]/)?.[1];
+  assert.ok(binding && out.pseudocode.includes('[' + binding + ' publish:3]'), out.pseudocode);
+});
+
+test('REG-DISPLAY-RENAME: caller aliases appear on cached display without changing the export', async () => {
+  const {model, opts} = makeArm64Fixture([{mn:'bl',ops:'#0x11000',word:0x94000400}, {mn:'ret',word:0xd65f03c0}]);
+  const decompiler = decompile(model, opts);
+  const app = {
+    symbols:{nameAt:() => null, gen:1}, _livePropagationEpoch:0,
+    notes:{names:new Map([[String(0x11000n), '計算']])},
+    backend:{gen:1, formatId:'elf', platformInfo:{capability:{architecture:'arm64'}}},
+    async analyzeFunction() { return {model, startAddress:opts.addr, decompiler, completeness:{complete:true}}; },
+  };
+  const api = createAppAnalysisQueryAdapter(app);
+  const shown = await api.decompile(null, opts.addr, {globalDataDisplay:true});
+  assert.match(shown.value.pseudocode, /計算\(/);
+  const plain = await api.decompile(null, opts.addr, {});
+  assert.equal(plain.value.pseudocode, decompiler.pseudocode);
+  assert.match(plain.value.pseudocode, /sub_11000\(/);
+});

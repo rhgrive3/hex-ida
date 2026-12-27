@@ -531,7 +531,87 @@ function isMemberAccessPrefix(str, identStart) {
   return false;
 }
 
-function replaceIdentifiersSafe(line, renameMap, initialInBlockComment = false) {
+// REG-DISPLAY-RENAME (decompile-engine-field): feeding ダメージ計算 to the
+// ASCII-only ABI used to select a different engine and change memcpy's arguments.
+// Keep the underlying names for analysis, then label only code tokens on display.
+export function displayAliases(opts, model) {
+  const names = opts.notes?.names;
+  if (!opts.globalDataDisplay || !(names instanceof Map) || !names.size) return null;
+  const aliases = new Map();
+  const remaining = new Map(names);
+  for (const [key, alias] of names) {
+    if (!/[^\x00-\x7F]/.test(alias)) continue;
+    const addr = toBigIntSafe(key);
+    if (addr == null) continue;
+    aliases.set(String(addr), alias);
+    remaining.delete(key);
+  }
+  if (!aliases.size) return null;
+  const identifiers = new Map();
+  const owners = new Map();
+  const remember = (id, addr, alias) => {
+    if (!id || !/^[a-zA-Z_$][\w$]*$/.test(id) || C_KEYWORDS.has(id)) return;
+    // REG-DISPLAY-RENAME (decompile-engine-field): A, B, A sharing
+    // _compute must stay ambiguous even when the first owner repeats.
+    if (owners.has(id) && owners.get(id) !== addr) {
+      owners.set(id, null);
+      identifiers.delete(id);
+      return;
+    }
+    if (alias && /^[\p{ID_Start}_$][\p{ID_Continue}$]*$/u.test(alias)) identifiers.set(id, alias);
+    if (!owners.has(id)) owners.set(id, addr);
+  };
+  // Only label the current function and its direct callees. If two targets
+  // normalize to the same name there is no address proof for a textual rename.
+  const register = (raw, currentName) => {
+    const addr = toBigIntSafe(raw);
+    if (addr == null) return;
+    const alias = aliases.get(String(addr));
+    const original = alias ? opts.originalNameAt?.(addr) : currentName;
+    const hex = addr.toString(16);
+    remember('sub_' + hex.toUpperCase(), addr, alias);
+    remember('sub_' + hex, addr, alias);
+    if (original) {
+      remember(original, addr, alias);
+      remember(original.replace(/^_+/, ''), addr, alias);
+    }
+  };
+  register(opts.addr, opts.name);
+  for (const call of model?.calls || []) if (!call.indirect) register(call.target, call.name);
+  const notes = Object.create(opts.notes, { names:{ value:remaining, enumerable:true } });
+  // Keep decompile.js's resolver precedence. Otherwise an unrelated 計算
+  // note can turn the model's _objc_alloc(a1) into sub_11000(a1,a2,a3).
+  const resolve = opts.symbolFor ?? model?.symbolFor;
+  const symbolFor = resolve && (a => {
+    const name = resolve(a);
+    return name && aliases.get(String(a)) === name ? opts.originalNameAt?.(a) ?? null : name;
+  });
+  const current = aliases.get(String(opts.addr));
+  const name = current && current === opts.name ? opts.originalNameAt?.(opts.addr) ?? '' : opts.name;
+  return {
+    options: { ...opts, notes, name, symbolFor },
+    project(result) {
+      if (!result?.pseudocode || !identifiers.size) return result;
+      let inBlock = false;
+      const label = line => {
+        const text = replaceIdentifiersSafe(line, identifiers, inBlock, true);
+        inBlock = scanLineCodeState(line, inBlock).nextInBlockComment;
+        return text;
+      };
+      const pseudocode = result.pseudocode.split('\n').map(label).join('\n');
+      inBlock = false;
+      const lines = result.lines?.map(l => {
+        if (typeof l === 'string') return label(l);
+        if (!l?.text) return l;
+        const text = label(l.text);
+        return text === l.text ? l : { ...l, text };
+      });
+      return { ...result, pseudocode, ...(lines ? {lines} : {}) };
+    },
+  };
+}
+
+function replaceIdentifiersSafe(line, renameMap, initialInBlockComment = false, callsOnly = false) {
   if (!renameMap || renameMap.size === 0 || !line) return line;
   let out = '';
   let i = 0;
@@ -599,7 +679,8 @@ function replaceIdentifiersSafe(line, renameMap, initialInBlockComment = false) 
       let j = i + 1;
       while (j < len && IDENT_CHAR_RE.test(line[j])) j += 1;
       const ident = line.slice(i, j);
-      if (renameMap.has(ident) && !isMemberAccessPrefix(line, i)) {
+      if (renameMap.has(ident) && !isMemberAccessPrefix(line, i) &&
+          (!callsOnly || /^\s*\(/.test(line.slice(j)))) {
         out += renameMap.get(ident);
       } else {
         out += ident;

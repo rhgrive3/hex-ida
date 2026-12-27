@@ -280,7 +280,9 @@
   .app[data-at="code"] .nt-title-name { font-family: var(--ui-sans); }
   .ui-chrome-undo { order: 3; margin-left: auto; }
   .ui-chrome-redo { order: 3; }
-  .ui-command-center { order: 4; flex: 0 1 248px; margin-left: 6px; height: 28px; min-height: 0; border: 0; border-radius: 6px; background: var(--nt-fill); }
+  /* REG-TOOLBAR-GAP (tests/ui/workbench-columns.browser.mjs): at 1240px
+     Explain covered Undo by 36px. Keep the right tools in their half. */
+  .ui-command-center { order: 4; flex: 0 1 clamp(150px, 50vw - 440px, 248px); margin-left: 6px; height: 28px; min-height: 0; border: 0; border-radius: 6px; background: var(--nt-fill); }
   .ui-command-center:focus-within { background: var(--nt-window); box-shadow: 0 0 0 3px color-mix(in srgb, var(--nt-tint) 55%, transparent); }
   .ui-command-center .ui-global-command { min-height: 0; height: 28px; border: 0; background: transparent; font-size: 13px; outline: 0; }
   .ui-command-center .ui-command-key { display: none; }
@@ -1398,3 +1400,14 @@ html.ai-docked .nt-ins-facts { display: none; }
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
   html.product-ui-ready:is(:root, :has(.auto-hud)) .toast.toast { bottom: calc(var(--nt-pane-h, 0px) + var(--nt-foot, 0px) + 10px); }
 }
+
+.ui-tab .ui-patch-marker {
+  margin-inline-start: 6px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font: 600 11px/1.4 var(--ui-sans);
+  background: rgb(255 149 0 / 20%);
+  color: var(--nt-label);
+}
+.ui-asm-row.patched, .ui-pseudocode-line.patched { box-shadow: inset 3px 0 #e48400; }
+.ui-asm-row.patched .asm-addr { text-decoration: underline 2px #e48400; }

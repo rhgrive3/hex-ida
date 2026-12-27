@@ -296,6 +296,7 @@ void clear_last_output() {
   g_default_decomp_session.result.linemap = nullptr;
   g_default_decomp_session.result.linemap_count = 0u;
   g_default_decomp_session.result.loss_flags = HEX_DECOMP_LOSS_NONE;
+  g_default_decomp_session.result.uncertain_call_pc = UINT64_MAX;
   g_default_decomp_session.result.user_ctx_applied = false;
   g_default_decomp_session.result.last_tier = HEX_DECOMP_TIER_NONE;
 }
@@ -687,6 +688,11 @@ const HexLineMapEntry* hex_engine_decompile_get_linemap_ptr(void) {
 HEX_WASM_EXPORT("hex_engine_decompile_get_linemap_count")
 uint32_t hex_engine_decompile_get_linemap_count(void) {
   return g_default_decomp_session.result.linemap_count;
+}
+
+HEX_WASM_EXPORT("hex_engine_decompile_get_uncertain_call_pc")
+uint64_t hex_engine_decompile_get_uncertain_call_pc(void) {
+  return g_default_decomp_session.result.uncertain_call_pc;
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_get_loss_flags")

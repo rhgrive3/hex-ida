@@ -53,6 +53,18 @@ void marked(const std::vector<uint32_t>& words) {
 }  // namespace
 
 int main() {
+  // REG-RETURN-REASON: conditional BLs lose return class, not instruction effects.
+  {
+    const IrV2Result r = run({
+      0xa9be4ff4, 0xa9017bfd, 0x910043fd, 0xaa0003f4, 0xf9404000, 0xeb01001f,
+      0x54000120, 0xaa0103f3, 0xb4000081, 0xaa1303e0, 0x945f226e, 0xf9404280,
+      0xb4000040, 0x945f2262, 0xf9004293, 0xa9417bfd, 0xa8c24ff4, 0xd65f03c0},
+      IrV2OutputIntent::Display);
+    CHECK(r.status == HEX_OK);
+    CHECK(r.loss_flags & HEX_DECOMP_LOSS_AMBIGUOUS_RETURN);
+    CHECK(!(r.loss_flags & HEX_DECOMP_LOSS_UNMODELED_OPERATION));
+    CHECK(r.uncertain_call_pc == 0x1028u);
+  }
   // Barriers keep their kind, option and order.
   marked({0xd50339bfu, 0xd5033fdfu, 0xd5033b9fu, kRet});  // dmb ishld; isb; dsb ish
   CHECK(at("__hex_dmb_ishld()") < at("__hex_isb_sy()") && at("__hex_isb_sy()") < at("__hex_dsb_ish()"));
