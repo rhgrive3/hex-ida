@@ -99,7 +99,14 @@ export async function openInlinePatch(app, row, hooks = {}) {
   box.append(input, status);
 
   const hint = el('div', 'inline-patch-hint');
-  hint.style.top = (top + rowH + 2) + 'px';
+  // PR #10210 (tests/ui/workbench-boundaries.browser.mjs): below the
+  // last row the hint extends the scroll range. Focusing the editor can
+  // then scroll by a fractional pixel and fire its close-on-scroll handler.
+  if (viewer.vp && top - viewer.vp.scrollTop + rowH / 2 > viewer.vp.clientHeight / 2) {
+    hint.style.bottom = `calc(100% - ${top - 2}px)`;
+  } else {
+    hint.style.top = (top + rowH + 2) + 'px';
+  }
   hint.style.left = left + 'px';
   viewer.rowsEl.append(box, hint);
   rowEl.classList.add('inline-editing');

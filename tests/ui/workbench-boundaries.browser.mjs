@@ -44,10 +44,34 @@ async function omnibox(page) {
   }
 }
 
+async function editRow(page, { x, y, row }) {
+  await page.mouse.click(x, y);
+  assert.equal(await page.evaluate(() => window.__app.viewer.selectedRow), row);
+  await page.locator('.nt-ins-action[data-action="patch"]').click();
+  const input = page.locator('#rows .inline-patch-input');
+  await input.waitFor();
+  assert.equal(await page.evaluate(() => window.__app.viewer.selectedRow), row);
+  assert.ok(await input.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === el;
+  }), 'Patch input is hit-testable');
+  assert.ok(await page.locator('#rows .inline-patch-hint').evaluate(el => {
+    const hint = el.getBoundingClientRect();
+    const vp = el.closest('#viewport').getBoundingClientRect();
+    return hint.height > 0 && hint.top >= vp.top && hint.bottom <= vp.bottom;
+  }), 'Patch hint fits inside the listing');
+  await input.fill('nop');
+  assert.equal(await input.inputValue(), 'nop');
+  await page.keyboard.press('Escape');
+  await input.waitFor({ state: 'detached' });
+}
+
 async function listing(page) {
   const viewport = page.locator('#viewport.mode-asm');
   await viewport.waitFor();
-  for (const offset of [0, 13, Number.MAX_SAFE_INTEGER]) {
+  // Exactly one CSS pixel short is still a partial row at normal scale.
+  const beforeEnd = await viewport.evaluate(el => el.scrollHeight - el.clientHeight - 1);
+  for (const offset of [0, 13, beforeEnd, Number.MAX_SAFE_INTEGER]) {
     await viewport.evaluate((el, top) => { el.scrollTop = top; }, offset);
     await settle(page);
     const result = await viewport.evaluate(el => {
@@ -71,16 +95,59 @@ async function listing(page) {
     assert.equal(result.peek, false, JSON.stringify(result));
     assert.equal(result.scroll, Math.min(offset, result.max));
     assert.ok(result.max > 13);
-    if (offset === 13) {
-      await page.mouse.click(result.x, result.y);
-      assert.equal(await page.evaluate(() => window.__app.viewer.selectedRow), result.row);
-      await page.locator('.nt-ins-action[data-action="patch"]').click();
-      const input = page.locator('#rows .inline-patch-input');
-      await input.waitFor();
-      assert.equal(await page.evaluate(() => window.__app.viewer.selectedRow), result.row);
-      await page.keyboard.press('Escape');
-      await input.waitFor({ state: 'detached' });
+    if (offset === 13) await editRow(page, result);
+    if (offset === Number.MAX_SAFE_INTEGER) {
+      assert.equal(result.row, await page.evaluate(() => window.__app.viewer.totalRows - 1));
     }
+  }
+}
+
+// PR #10210: rounding at the physical scroll limit used to hide row 62.
+// Check its actual identity, including after revealRow scrolls it into view.
+async function fractionalListing(page) {
+  const viewport = page.locator('#viewport.mode-asm');
+  for (const zoom of [0.9, 1.25, 1.5]) {
+    // Zoom the whole app at 90%. Above 100%, magnify the listing within
+    // the shell so the inspector stays inside the browser viewport.
+    const target = zoom < 1 ? page.locator('html') : viewport;
+    await target.evaluate((el, scale) => { el.style.zoom = scale; }, zoom);
+    await settle(page);
+    await viewport.evaluate(el => { el.scrollTop = 13; });
+    await settle(page);
+    assert.ok(await viewport.evaluate(el => {
+      const r = el.getBoundingClientRect();
+      const x = r.left + r.width / 2;
+      const rowAt = y => document.elementFromPoint(x, y)?.closest('#rows > .row');
+      const partial = [...el.querySelectorAll('#rows > .row')].map(row => row.getBoundingClientRect())
+        .find(box => box.top < r.bottom && box.bottom > r.bottom);
+      return partial && rowAt(partial.top - 2) && !rowAt((partial.top + r.bottom) / 2);
+    }), `no partial row before the end at zoom ${zoom}`);
+
+    await viewport.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await settle(page);
+    const lastRow = () => viewport.evaluate(el => {
+      const viewer = window.__app.viewer;
+      const row = viewer.totalRows - 1;
+      const box = viewer.pool.find(node => node._row === row).getBoundingClientRect();
+      const x = box.left + box.width / 2, y = box.top + box.height / 2;
+      const hit = document.elementFromPoint(x, y)?.closest('#rows > .row')?._row;
+      return { row, x, y, hit, remaining: el.scrollHeight - el.clientHeight - el.scrollTop };
+    });
+    const end = await lastRow();
+    assert.ok(Math.abs(end.remaining) <= 1, JSON.stringify(end));
+    assert.equal(end.hit, end.row, `last row at zoom ${zoom}: ${JSON.stringify(end)}`);
+    await page.evaluate(row => {
+      const viewer = window.__app.viewer;
+      viewer.select(row);
+      viewer.revealRow(row);
+    }, end.row);
+    await settle(page);
+    const revealed = await lastRow();
+    assert.equal(revealed.hit, end.row, `revealed last row at zoom ${zoom}`);
+    await page.evaluate(() => window.__app.viewer.deselect());
+    await editRow(page, revealed);
+    await target.evaluate(el => { el.style.zoom = ''; });
+    await settle(page);
   }
 }
 
@@ -139,6 +206,7 @@ try {
         await page.locator('#viewport.mode-asm').waitFor();
         await omnibox(page);
         await listing(page);
+        if (locale === 'ja-JP' && width === 1440) await fractionalListing(page);
         await flow(page, main);
         if (width === 820) {
           await page.setViewportSize({ width: 393, height: 852 });

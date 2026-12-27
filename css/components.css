@@ -1932,8 +1932,11 @@
   background: var(--surface); border-radius: 6px;
   box-shadow: 0 0 0 2px var(--accent);
 }
+/* PR #10210 (tests/ui/workbench-boundaries.browser.mjs): the global
+   44px text field minimum makes focus scroll a 22px final row, closing
+   its editor. Match the height of the instruction being patched. */
 .rows .inline-patch-input {
-  flex: 1 1 auto; min-width: 0; height: 100%;
+  flex: 1 1 auto; min-width: 0; min-height: 0; height: 100%;
   border: 0; outline: 0; background: transparent; color: var(--label);
   padding: 0 8px; font-size: max(16px, var(--code-size));
 }

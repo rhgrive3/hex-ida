@@ -1292,7 +1292,12 @@ export class CodeViewer {
     // Keep the viewport, scroll range and overscan pool at their real sizes.
     const bottom = scrollTop + vpH;
     const edge = Math.floor(bottom / rowH) * rowH;
-    const clip = this.mode === 'asm' && vpH >= rowH && edge < bottom
+    // PR #10210 (tests/ui/workbench-boundaries.browser.mjs): at 90% zoom
+    // scrollTop + clientHeight stops at 1385.11px for a 1386px listing.
+    // Allow subpixel rounding only at the window end so row 62 remains
+    // editable without rounding up partial rows elsewhere.
+    const atWindowEnd = this.windowRows * rowH - bottom < 1;
+    const clip = this.mode === 'asm' && vpH >= rowH && !atWindowEnd && edge < bottom
       ? `inset(0 0 calc(100% - ${edge}px) 0)` : '';
     if (this.rowsEl.style.clipPath !== clip) this.rowsEl.style.clipPath = clip;
 
