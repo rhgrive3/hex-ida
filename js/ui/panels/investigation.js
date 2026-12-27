@@ -218,7 +218,7 @@ export function describeStrongestAnswer(app, goal, pin, rankedCandidates = []) {
       ? pin.top.reasons
       : (pin?.reasons?.length ? pin.reasons : []);
     const strongestReason = formatCandidateReasons(reasonsSource, 1)[0]
-      || (topField ? pick(`${fieldLabel(topField)} のフィールド参照`, `Field access on ${fieldLabel(topField)}`) : '');
+      || (topField ? pick(`フィールド候補 ${fieldLabel(topField)}`, `Field candidate ${fieldLabel(topField)}`) : '');
     return { address: null, title: prettyName(String(title)), addrText: '', strongestReason, answerField: topField };
   }
   let matchedCandidate = null;
@@ -505,10 +505,29 @@ function candidateGroup(candidate, explicitLabel) {
     ? 'names' : 'main';
 }
 
+// REG-GOAL-COUNTS (tests/ui/investigation-candidate-presentation.test.mjs):
+// Summarize recorded evidence only. Neither a field name nor a generic
+// store instruction establishes a field access or verifies the goal.
+function staticEvidence(candidates, top) {
+  const codes = new Set();
+  for (const row of candidates) {
+    for (const reason of Array.isArray(row.reasons) ? row.reasons : []) codes.add(reason?.code ?? reason);
+  }
+  for (const evidence of Array.isArray(top?.evidence) ? top.evidence : []) codes.add(evidence?.code);
+  const callers = candidates.some(row => Number.isSafeInteger(row.calledCount) && row.calledCount > 0) || codes.has('caller-name')
+    || codes.has('called-by-match') || codes.has('fn-caller-match');
+  const references = candidates.some(row => Array.isArray(row.strings) && row.strings.length)
+    || codes.has('string-ref') || codes.has('fn-string-ref') || codes.has('fn-string-exclusive');
+  const access = codes.has('access-proven') || codes.has('access-verified');
+  const status = found => found ? pick('あり', 'found') : pick('未確認', 'unknown');
+  return pick(`結果全体の静的な証拠 · 呼び出し元 ${status(callers)} · 文字列参照 ${status(references)} · フィールドアクセス ${status(access)}`,
+    `Static evidence across results · Callers ${status(callers)} · String references ${status(references)} · Field access ${status(access)}`);
+}
+
 // REG-LEAD-PREVIEW (tests/ui/investigation-candidate-presentation.test.mjs):
 // A sheet with only weak matches used to show no functions. Preview one per
 // kind without giving it a rank or changing the underlying evidence.
-function appendCandidateList(host, app, candidates, open, { showStructure = false, explicitLabel = false } = {}) {
+function appendCandidateList(host, app, candidates, open, { showStructure = false, explicitLabel = false, ranked = null } = {}) {
   const groups = { main:[], names:[], structure:[], references:[], callees:[] };
   const entries = candidates.map(candidate => {
     const group = candidateGroup(candidate, explicitLabel);
@@ -547,9 +566,34 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     if (index < 0 && groups.main.length) return [];
     return items.splice(Math.max(0, index), 1);
   };
-  const visible = [...groups.main.slice(0, 3), ...preview(groups.names), ...groups.references.splice(0, 1),
+  const namePreview = preview(groups.names);
+  const visible = [...groups.main.slice(0, 3), ...namePreview, ...groups.references.splice(0, 1),
     ...(showStructure ? groups.structure.splice(0) : preview(groups.structure)), ...groups.main.slice(3)];
   if (!visible.length && groups.callees.length) visible.push(groups.callees.shift());
+  // REG-GOAL-COUNTS: 40 ranked names yield one preview and 39 folded
+  // rows. The pre-cutoff total is for all groups, excluding extra leads.
+  const count = el('div', 'hint inv-candidate-count');
+  const folded = new Map();
+  const totals = [];
+  if (ranked && Number.isSafeInteger(ranked.total) && ranked.total >= 0) {
+    const total = ranked.total.toLocaleString('en-US');
+    totals.push(pick(`順位付け対象 ${total} 件`, `${total} ranked`));
+    const names = candidates.filter(c => c.reasons?.some(reason =>
+      ['name-match', 'class-owner'].includes(typeof reason === 'string' ? reason : reason?.code))).length;
+    if (names) totals.push(pick(`一覧内の名前一致 ${names} 件`, `${names} name matches in list`));
+    const extra = ranked.numericLeadCount;
+    if (extra > 0) totals.push(pick(`構造候補を ${extra} 件追加`, `${extra} additional structural leads`));
+    if (ranked.notes?.some(n => n === 'name-matches-capped' || n === 'class-owner-matches-capped')) {
+      totals.push(pick('名前の一致は上限あり', 'Name matches limited'));
+    }
+  }
+  let filtered = null;
+  const updateCount = () => {
+    let shown = visible.length;
+    for (const [details, size] of folded) if (details.open) shown += size;
+    shown = filtered ?? shown;
+    count.textContent = [pick(`${shown} 件表示 / 一覧 ${entries.length} 件`, `${shown} shown / ${entries.length} listed`), ...totals].join(' · ');
+  };
   if (visible.length) original.append(rows(visible));
   for (const [items, label] of [
     [groups.names, pick('名前の一致', 'Name matches')],
@@ -559,8 +603,17 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
   ]) {
     if (!items.length) continue;
     const more = el('details', 'auto-secondary');
-    more.append(el('summary', null, `${label} (${items.length})`), rows(items));
+    const summary = el('summary');
+    summary.append(el('span', null, `${label} (${items.length})`));
+    if (items === groups.names && namePreview.length) summary.append(pick(' ＋ 上に1件', ' + 1 above'));
+    more.append(summary, rows(items));
+    folded.set(more, items.length);
+    more.addEventListener('toggle', updateCount);
     original.append(more);
+  }
+  if (ranked) {
+    updateCount();
+    host.append(count);
   }
   if (entries.length <= 8 && !groups.callees.length) {
     host.append(original);
@@ -577,8 +630,10 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
   results.append(original);
   input.addEventListener('input', () => {
     const query = input.value.trim().normalize('NFC').toLowerCase();
-    if (!query) { results.replaceChildren(original); return; }
+    if (!query) { filtered = null; updateCount(); results.replaceChildren(original); return; }
     const hits = entries.filter(entry => entry.text.includes(query));
+    filtered = hits.length;
+    updateCount();
     results.replaceChildren(hits.length ? rows(hits)
       : para(pick('一致する候補はありません', 'No matching candidates')));
   });
@@ -593,7 +648,9 @@ function scanActions(app, host, sheet, signal, isCurrentBinary, reopen, overview
     if (!current()) return;
     const count = strings?.length;
     try {
-      await investigationServiceFor(app).continueStrings({ signal, autoWasm:overview });
+      // REG-GOAL-CURSOR (investigation-candidate-presentation.test.mjs):
+      // manual goals may be displaying a shared automatic WASM prefix.
+      await investigationServiceFor(app).continueStrings({ signal, autoWasm:overview || strings?.__hexAutoWasm === true });
     } catch (error) {
       if (current() && !isAbort(error)) toast(pick('文字列の続きの解析に失敗しました。', 'Continuing the string scan failed.'));
       return;
@@ -714,7 +771,12 @@ export function showCandidates(app, goal, previousCount = null) {
     const jumpAddress = strongest && !answerField
       ? (directAddress ?? locationAccess ?? navigableAddress(top.representativeAddr) ?? navigableAddress(top.examples?.[0]?.fnVa))
       : null;
-    if (answerField || jumpAddress != null) {
+    const hasAnswer = answerField || jumpAddress != null;
+    if ((hasAnswer || functionCandidates.length) && pin?.verdict !== VERDICT.CONFIRMED
+        && !functionCandidates.some(row => row.verdict === VERDICT.CONFIRMED)) {
+      host.append(el('div', 'hint', staticEvidence(functionCandidates, hasAnswer ? top : null)));
+    }
+    if (hasAnswer) {
       const answer = el('section', 'answer-summary');
       answer.append(el('h3', null, answerField
         ? pick('見つかったフィールド', 'Field result')
@@ -783,7 +845,7 @@ export function showCandidates(app, goal, previousCount = null) {
     }
     host.append(el('div', 'sec-title', pick('関数候補一覧', 'Ranked function candidates')));
     appendCandidateList(host, app, functionCandidates, openCandidateFunction, {
-      explicitLabel:!!goal.literalLabel,
+      explicitLabel:!!goal.literalLabel, ranked:result.ranked,
     });
   }).catch((error) => {
     progress.done();
