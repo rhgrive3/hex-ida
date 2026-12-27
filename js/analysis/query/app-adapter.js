@@ -12,6 +12,7 @@ import { withCxxReturnedMemberPreference } from './cxx-semantic-preference.js';
 import { jevShortlist } from '../../pinpoint.js';
 import { buildCTranslationUnit } from './translation-unit.js';
 import { inferFunctionTypes, objcDeclaration, objcDisplaySignature } from '../../types.js';
+import { loadDataSlots } from '../../decompiler/data-slots.js';
 import { resolveABIPlugin } from '../../targets/abi/index.js';
 import { riscvAbiFromElfFlags } from '../../targets/abi/riscv-lp64.js';
 import { X86_SEMANTIC_FUNCTION_MAX_DECODE_BYTES } from '../../targets/architecture/x86_64/semantic-function-contract.js';
@@ -1936,6 +1937,34 @@ function installRoutes(app, directFetch) {
   }
 }
 
+// REG-SELREF (decompile-engine-field): read only complete slot candidates.
+// The IR call snapshot decides whether X1 actually loads a selector.
+async function objcSlotsForDisplay(app, model, signal) {
+  const file = app?.backend?.file ?? storeValue(app, 'file');
+  const slice = Number(storeValue(app, 'sliceIndex') ?? 0);
+  if (typeof file?.slice !== 'function' || !Number.isSafeInteger(slice) || slice < 0 ||
+      !Array.isArray(model?.addressRefs)) return null;
+  if (!model.calls?.length && model.instructions?.at(-1)?.mn !== 'b') return null;
+  const addresses = new Set();
+  for (const ref of model.addressRefs) {
+    if (typeof ref?.addr === 'bigint' && !ref.value?.partial && !ref.value?.page)
+      addresses.add(ref.addr);
+    if (addresses.size >= 32) break;
+  }
+  if (!addresses.size) return null;
+  try {
+    const slots = await loadDataSlots(file, slice, addresses, {signal});
+    throwIfAborted(signal);
+    // Leave oversized and unaligned entries as ordinary memory loads.
+    return [...slots.values()].filter(slot => !(slot.address & 7n) && slot.name.length < 128 &&
+      (slot.kind === 'selector' || slot.kind === 'cfstring'));
+  } catch (error) {
+    throwIfAborted(signal);
+    if (error?.name === 'AbortError') throw error;
+    return null;
+  }
+}
+
 export function createAppAnalysisQueryAdapter(app) {
   const existingFetch = typeof app?._fetchFunctionModel === 'function' ? app._fetchFunctionModel : null;
   const directFetch = existingFetch?.[QUERY_ROUTED_FETCH] ?? (existingFetch ? existingFetch.bind(app) : null);
@@ -2732,8 +2761,16 @@ export function createAppAnalysisQueryAdapter(app) {
         displayDeclaration = objcDeclaration(app, address);
       }
       let rebuildCacheMeta = null;
+      // REG-OBJC-DISPATCH: an earlier machine-width projection may
+      // predate the IMP index (decompile-engine-field.test.mjs).
+      const methodName = globalDisplay && address != null && !startPatchSize && requestedObjcSyntax !== 'c' &&
+        result?.value?.model?.startAddress === address && !hasUserFuncNotesOverlay(app?.notes, address)
+        ? app?.symbols?.nameAt?.(address) : null;
+      const voidTwoRegisterMethod = displayDeclaration?.returnType === 'void' && displayDeclaration.types.length === 2;
+      const methodDisplay = !voidTwoRegisterMethod && /^[-+]\[.+ .+\]$/.test(methodName ?? '');
       if (
         cachedDecompiler
+        && !methodDisplay
         && (
           requestedObjcSyntax == null
           || normalizeObjcSyntax(cachedDecompiler.objcSyntax) === requestedObjcSyntax
@@ -2815,7 +2852,17 @@ export function createAppAnalysisQueryAdapter(app) {
         ? linkedDwarfCallEvidence(app, address, result.value.model.instructions) : null;
       const callInputs = storageDisplay && startPatchSize === 0
         ? await linkedCallInputs(result.value.model, options.signal) : null;
-      const projection = await decompileOffThread(result.value.model, {
+      const objcDisplaySlots = globalDisplay && !startPatchSize && !options.fileBytes && !options.ir &&
+          !voidTwoRegisterMethod && requestedObjcSyntax !== 'c' && formatOf(app) === 'macho'
+        ? await objcSlotsForDisplay(app, result.value.model, options.signal) : null;
+      // REG-OBJC-DISPATCH (decompile-engine-field): pass verified IMP
+      // evidence before IR lowers the tail. A manual user prototype normally
+      // waits for the JS overlay, which is too late for -[Bag last].
+      const objcObjectResult = methodDisplay && displayDeclaration?.returnType === 'id' &&
+        displayDeclaration.name === methodName && !result.value.model.functionPrototype;
+      const displayModel = objcDisplaySlots?.length || objcObjectResult
+        ? {...result.value.model, objcDisplaySlots, objcObjectResult} : result.value.model;
+      const projection = await decompileOffThread(displayModel, {
         ...(callInputs ? { linkedCallInputs:callInputs } : {}),
         ...imageOptions,
         ...archOptions,

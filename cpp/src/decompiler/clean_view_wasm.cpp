@@ -3367,6 +3367,42 @@ static bool run_apple_swift_pass(
     out_lines[olen++] = wl_with_text(lines[i], cur);
   }
 
+  // REG-ARC-EXTERN: sub_10056AB04 loses _objc_release(v1) during ARC
+  // folding. Remove only standalone ARC declarations in a complete batch.
+  // Any other mention (even an address use) keeps the declaration.
+  // See clean-view.test.mjs and test_demangler_engine_native.cpp.
+  // Clean View passes the whole function even with APPLE_LINE_BY_LINE.
+  // A stream fragment without its closing brace cannot prove non-use.
+  uint32_t end = olen;
+  while (end && !str_trim(wl_str(out_lines[end - 1u])).n) --end;
+  if (fold_arc && stats->arc_lines_removed && end && !state.in_block_comment && !in_block &&
+      str_eq_c(str_trim(wl_str(out_lines[end - 1u])), "}")) {
+    static constexpr const char* names[] = {
+      "objc_release", "_objc_release", "objc_destroyWeak", "_objc_destroyWeak",
+      "swift_release", "_swift_release", "swift_bridgeObjectRelease", "_swift_bridgeObjectRelease",
+      "swift_unknownObjectRelease", "_swift_unknownObjectRelease", "swift_errorRelease", "_swift_errorRelease",
+    };
+    for (const char* name : names) {
+      uint32_t name_len = 0;
+      while (name[name_len]) ++name_len;
+      uint32_t decl = olen;
+      for (uint32_t j = 0; j < olen; ++j) {
+        Str line = str_trim(wl_str(out_lines[j]));
+        if (!str_contains_word(line, name)) continue;
+        if (decl != olen || line.n != name_len + 15u || str_find_c(line, "extern void ") != 0 ||
+            str_find_c(line, name) != 12 || str_find_c(line, "();") != static_cast<int32_t>(line.n - 3u)) {
+          decl = olen;
+          break;
+        }
+        decl = j;
+      }
+      if (decl < olen) {
+        for (uint32_t j = decl + 1; j < olen; ++j) out_lines[j - 1] = out_lines[j];
+        --olen;
+      }
+    }
+  }
+
   if (fold_arc && !(flags & HEX_CV_FLAG_APPLE_NO_SUMMARY) && stats->arc_lines_removed > 0) {
     uint32_t m = out_buf.mark();
     if (!uses_line_objects) out_buf.push_str("  ", 2);

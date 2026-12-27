@@ -1187,7 +1187,9 @@ export const STANDARD_C_POSIX_DECLARED = new Set([
   'csqrt', 'csqrtf', 'csqrtl', 'cexp', 'cexpf', 'cexpl',
   'clog', 'clogf', 'clogl', 'cpow', 'cpowf', 'cpowl',
   'csin', 'csinf', 'csinl', 'ccos', 'ccosf', 'ccosl', 'ctan', 'ctanf', 'ctanl',
-  'casin', 'cacos', 'catan', 'csinh', 'ccosh', 'ctanh', 'casinh', 'cacosh', 'catanh',
+  'cacos', 'cacosh', 'casin', 'casinh', 'catan', 'catanh', 'ccosh', 'csinh', 'ctanh',
+  'cacosf', 'cacoshf', 'casinf', 'casinhf', 'catanf', 'catanhf', 'ccoshf', 'csinhf', 'ctanhf',
+  'cacosl', 'cacoshl', 'casinl', 'casinhl', 'catanl', 'catanhl', 'ccoshl', 'csinhl', 'ctanhl',
   // <netdb.h>
   'gethostbyname', 'gethostbyaddr', 'getaddrinfo', 'freeaddrinfo',
   'gai_strerror', 'getservbyname', 'getprotobyname',
@@ -2000,16 +2002,30 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'bcmp': [2, 3, 0, 8, -1],
   'cabsl': [3, 0, 2, 8, -1],
   'cacos': [3, 0, 2, 8, -1],
+  'cacosf': [3, 0, 2, 8, -1],
+  'cacosl': [3, 0, 2, 8, -1],
   'cacosh': [3, 0, 2, 8, -1],
+  'cacoshf': [3, 0, 2, 8, -1],
+  'cacoshl': [3, 0, 2, 8, -1],
   'cargl': [3, 0, 2, 8, -1],
   'casin': [3, 0, 2, 8, -1],
+  'casinf': [3, 0, 2, 8, -1],
+  'casinl': [3, 0, 2, 8, -1],
   'casinh': [3, 0, 2, 8, -1],
+  'casinhf': [3, 0, 2, 8, -1],
+  'casinhl': [3, 0, 2, 8, -1],
   'catan': [3, 0, 2, 8, -1],
+  'catanf': [3, 0, 2, 8, -1],
+  'catanl': [3, 0, 2, 8, -1],
   'catanh': [3, 0, 2, 8, -1],
+  'catanhf': [3, 0, 2, 8, -1],
+  'catanhl': [3, 0, 2, 8, -1],
   'cbrtl': [3, 0, 1, 8, -1],
   'ccos': [3, 0, 2, 8, -1],
   'ccosf': [3, 0, 2, 8, -1],
   'ccosh': [3, 0, 2, 8, -1],
+  'ccoshf': [3, 0, 2, 8, -1],
+  'ccoshl': [3, 0, 2, 8, -1],
   'ccosl': [3, 0, 2, 8, -1],
   'ceill': [3, 0, 1, 8, -1],
   'cexp': [3, 0, 2, 8, -1],
@@ -2038,6 +2054,8 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'csin': [3, 0, 2, 8, -1],
   'csinf': [3, 0, 2, 8, -1],
   'csinh': [3, 0, 2, 8, -1],
+  'csinhf': [3, 0, 2, 8, -1],
+  'csinhl': [3, 0, 2, 8, -1],
   'csinl': [3, 0, 2, 8, -1],
   'csqrt': [3, 0, 2, 8, -1],
   'csqrtf': [3, 0, 2, 8, -1],
@@ -2045,6 +2063,8 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'ctan': [3, 0, 2, 8, -1],
   'ctanf': [3, 0, 2, 8, -1],
   'ctanh': [3, 0, 2, 8, -1],
+  'ctanhf': [3, 0, 2, 8, -1],
+  'ctanhl': [3, 0, 2, 8, -1],
   'ctanl': [3, 0, 2, 8, -1],
   'difftime': [3, 2, 0, 8, -1],
   'div': [2, 2, 0, 8, -1],
@@ -3534,6 +3554,9 @@ function scanArm64EntryArgRegsJs(bytes) {
           (w & 0x3ffffc00) === 0x38bfc000 || ((w & 0xbffffc00) >>> 0) === 0x99c00800) {
         markReadInt(rn);
         if (lse) markReadInt(rm);
+        // REG-AUTH-WB (part3-c2): indexed LDAPR and LDRAA/B update the base.
+        if (((w & 0xbffffc00) >>> 0) === 0x99c00800 ||
+            ((w & 0xff200c00) >>> 0) === 0xf8200c00) markWriteInt(rn);
         markWriteInt(rd);
         decoded += 1;
         continue;
@@ -8605,6 +8628,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain, autoWasm) 
   }
   const hasAnyOpts = Boolean(
     (autoWasm && userOverlayOpts.functionPrototype?.returnType)
+    || userOverlayOpts.objcObjectResult === true
     || userOverlayOpts.objcSyntax === 'c'
     || userOverlayOpts.beginner === true
     || (userOverlayOpts.cxxEvidence && typeof userOverlayOpts.cxxEvidence === 'object')
@@ -8698,7 +8722,10 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain, autoWasm) 
 
   const notes = userOverlayOpts.notes && typeof userOverlayOpts.notes === 'object' ? userOverlayOpts.notes : null;
   let funcNameOverride = '';
-  let retTypeOverride = autoWasm ? sanitizeType(userOverlayOpts.functionPrototype?.returnType) : '';
+  // REG-OBJC-DISPATCH: the query already verified @16@0:8 against this
+  // IMP. Native tail lowering needs id even in manual mode (decompile-engine-field).
+  let retTypeOverride = (autoWasm && sanitizeType(userOverlayOpts.functionPrototype?.returnType)) ||
+    (arm64 && userOverlayOpts.objcObjectResult === true ? 'id' : '');
   const typeRows = autoWasm || (!notes && arm64) || supportsTypeBatch(ex) ? [] : null;
   const syncedTypePairs = typeRows ? null : [];
   const explicitlyBoundVars = typeRows ? null : new Set();
@@ -9041,6 +9068,39 @@ function* directArm64Targets(words, base) {
       yield { i, target };
     }
   }
+}
+
+// REG-SELREF: marshal verified selectors and CFStrings as a single bounded
+// batch. Reject truncated names and leave X1 unresolved (decompile-engine-field).
+function installObjcSlots(ex, refs) {
+  if (!Array.isArray(refs) || refs.length > 32 || !refs.length ||
+      typeof ex.hex_engine_user_ctx_set_objc_slots !== 'function') return false;
+  const selectors = refs.filter(s => s?.kind === 'selector');
+  const strings = refs.filter(s => s?.kind === 'cfstring' && typeof s.name === 'string' &&
+    s.name.length < 128 && !/[^ -~]/.test(s.name) && !s.name.includes('*/'));
+  const records = [...selectors, ...strings];
+  if (!records.length) return true;
+  const stride = 136;
+  const size = records.length * stride;
+  const ptr = allocEngineScratch(ex, size);
+  if (!ptr) return false;
+  const view = new DataView(ex.memory.buffer, ptr, size);
+  const bytes = new Uint8Array(ex.memory.buffer, ptr, size);
+  bytes.fill(0);
+  for (let i = 0; i < records.length; i++) {
+    const slot = records[i];
+    if (typeof slot.address !== 'bigint' ||
+        BigInt.asUintN(64, slot.address) !== slot.address || typeof slot.name !== 'string' ||
+        slot.name.length >= 128 || slot.name.includes('\0')) return false;
+    const encoded = textEncoder.encode(slot.name);
+    if (encoded.length >= 128) return false;
+    view.setBigUint64(i * stride, slot.address, true);
+    bytes.set(encoded, i * stride + 8);
+  }
+  // A malformed optional slot invalidates the batch, but the native
+  // engine can still display the unresolved call (REG-SELREF).
+  const status = ex.hex_engine_user_ctx_set_objc_slots(ptr, size, selectors.length);
+  return status === HEX_OK || status === HEX_ERR_INVALID_ARG;
 }
 
 function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence, caller) {
@@ -9447,6 +9507,10 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
             }
           }
         }
+        if (displayGlobals && userCtxState.dirty && !ilp32 && pointerSizeBytes !== 4 &&
+            !isSwiftAbiCall && userOverlayOpts?.objcDisplaySlots?.length &&
+            !installObjcSlots(ex, userOverlayOpts.objcDisplaySlots) && autoWasm)
+          autoWasmRequired('user_context', 'selector_refs');
       }
       status = ex.hex_engine_decompile_arm64(
         wordsPtr,

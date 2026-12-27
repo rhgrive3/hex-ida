@@ -577,6 +577,12 @@ void assign_ir_names(
       }
     }
 
+    // REG-OBJC-DISPATCH: use the ABI slot before bracket expressions are
+    // rendered. Explicit names still win (test_objc_dispatch_display_native).
+    if (cfg.objc_method && !user_ren && !entry.named_by_til && ins.slot <= kSlotX0 + 1u) {
+      cand = ins.slot == kSlotX0 ? "self" : "_cmd";
+      cand_len = 4u;
+    }
     // #10090: only a proven receiver may be spelled 'this' in the
     // display. A user rename takes precedence and ordinary C++ keywords
     // remain reserved. See test_ir_decompile_e2e_native.cpp.

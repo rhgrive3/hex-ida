@@ -741,3 +741,112 @@ test('#10201 manual selector tail reuses the receiver when a2 is forwarded', () 
   assert.match(result.pseudocode, /caller\(uint64 a1, uint64 a2\)/);
   assert.match(result.pseudocode, /objc_msgSend\(a1, "foo:", a2\)/);
 });
+
+test('#10201 interactive ARM64 method dispatch keeps results, self and forwarded X2', () => {
+  function emit(funcName, words, selectors, returnType) {
+    const result = wasmDecompileArm64Function({
+      words: Uint32Array.from(words), baseAddr: 0x10000n, funcName,
+      autoWasm: true, allowGeneralObjcWasm: true, globalDataDisplay: true,
+      userOverlayOpts: returnType ? { functionPrototype: { returnType } } : null,
+      symbolFor: address => {
+        const sel = selectors[Number(address - 0x10100n) / 16];
+        return sel ? '_objc_msgSend$' + sel : null;
+      },
+    });
+    assert.equal(result?.emitterId, 1);
+    assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+    return result.pseudocode;
+  }
+  const tail = [0xf9400400, 0x1400003f];
+  const count = emit('-[Bag count]', tail, ['count']);
+  assert.match(count, /-\[Bag count\]\(.*self\)/);
+  assert.match(count, /return \[\w+ count\];/);
+  assert.match(emit('-[Bag at:]', tail, ['objectAtIndex:']), /return \[\w+ objectAtIndex:a3\];/);
+  const last = emit('-[Bag last]', [0xa9bf7bfd, 0xf9400400, 0x9400003e, 0xaa0003e2, 0xa8c17bfd, 0x1400003f],
+    ['lastObject', 'foo:'], 'id');
+  assert.match(last, /id -\[Bag last\]\(/);
+  assert.doesNotMatch(last, /__hex_unknown_post_call_x/);
+  assert.match(last, /return \[\w+ foo:\w+\];/);
+});
+
+test('REG-SELREF legacy msgSend reads exactly one matching selector slot from X1', () => {
+  function emit(insn, refs) {
+    return wasmDecompileArm64Function({
+      words: Uint32Array.of(0x90000008, insn, 0x9400003e, 0xd65f03c0),
+      baseAddr: 0x10000n, funcName: '-[Player count]', autoWasm: true,
+      allowGeneralObjcWasm: true, globalDataDisplay: true,
+      userOverlayOpts: {objcDisplaySlots:refs},
+      symbolFor: a => a === 0x10100n ? '_objc_msgSend' : null,
+    });
+  }
+  const refs = [{address:0x10020n, kind:'selector', name:'count'}];
+  const result = emit(0xf9401101, refs);
+  assert.equal(result?.emitterId, 1);
+  assert.match(result.pseudocode, /\[self count\] \/\* initial selector \*\//);
+  for (const insn of [0x91008101, 0xb9402101, 0xf9401501])
+    assert.match(emit(insn, refs).pseudocode, /_objc_msgSend\(/);
+  assert.match(emit(0xf9401101, [{...refs[0], name:'bad;'}]).pseudocode, /_objc_msgSend\(/);
+  assert.match(emit(0xf9401101, []).pseudocode, /_objc_msgSend\(/);
+});
+
+test('REG-OBJC-DISPATCH verified IMP return and selrefs reach the interactive query together', async () => {
+  const { BASE, buildObjcImage } = await import('../helpers/objc-macho-image.mjs');
+  const {bytes, address} = buildObjcImage({chained:false});
+  const name = '-[Player last]';
+  const symbolFor = a => a === BASE ? name : a === BASE + 0x100n ? '_objc_msgSend' : null;
+  const {model} = makeArm64Fixture([
+    {mn:'adrp', ops:'x8, #0x100004000', word:0x90000028},
+    {mn:'ldr', ops:'x1, [x8, #0x130]', word:0xf9409901},
+    {mn:'mov', ops:'x2, #2', word:0xd2800042},
+    {mn:'mov', ops:'x3, #3', word:0xd2800063},
+    {mn:'bl', ops:'#0x100000100', word:0x9400003c},
+    {mn:'ret', word:0xd65f03c0},
+  ], {baseAddr:BASE, name, symbolFor});
+  model.addressRefs = [{addr:address.sel, load:true, row:1}];
+  const raw = {name, implementationProven:true};
+  const app = {
+    store:{get:k => k === 'architecture' ? 'arm64' : null},
+    symbols:{nameAt:symbolFor, gen:1}, readBytes:()=>null,
+    objcRuntime:{methodsByIMP:new Map([[String(BASE), [{imp:BASE, selector:'last', types:'@16@0:8', raw}]]])},
+    backend:{gen:1, binaryId:'bin_sha256_' + 'b'.repeat(64), formatId:'macho', file:new Blob([bytes]),
+      platformInfo:{capability:{architecture:'arm64'}}},
+    async analyzeFunction() {
+      return {model, startAddress:BASE, completeness:{complete:true},
+        decompiler:{engine:'wasm', pseudocode:'void __Player_last_(void) {}'}};
+    },
+  };
+  const adapter = createAppAnalysisQueryAdapter(app);
+  const opts = {globalDataDisplay:true, autoWasm:true};
+  const shown = await adapter.decompile(null, BASE, opts);
+  assert.match(shown.value.pseudocode, /id -\[Player last\]\(/);
+  assert.match(shown.value.pseudocode, /\[self openURL:2 options:3\]/);
+  raw.implementationProven = false;
+  app.symbols.gen++;
+  assert.doesNotMatch((await adapter.decompile(null, BASE, opts)).value.pseudocode, /id -\[Player last\]/);
+});
+
+test('REG-FOUNDATION-ARITY an inferred GP prefix does not append X3 to the Foundation call', () => {
+  const result = wasmDecompileArm64Function({
+    words: Uint32Array.of(0xd28001a0, 0xd2800021, 0xd2800022, 0xd2800083, 0x9400003c, 0xd65f03c0),
+    baseAddr:0x10000n, funcName:'caller', autoWasm:true, globalDataDisplay:true,
+    symbolFor:a => a === 0x10100n ? '_NSSearchPathForDirectoriesInDomains' : null,
+  });
+  assert.equal(result?.emitterId, 1);
+  assert.match(result.pseudocode, /NSSearchPathForDirectoriesInDomains\(13, 1, 1\);/);
+  assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+});
+
+test('REG-CFSTRING-OPERAND only annotates the matched unshadowed object address', () => {
+  function emit(name, address = 0x10020n) {
+    return wasmDecompileArm64Function({
+      words:Uint32Array.of(0x90000000, 0x91008000, 0x9400003e, 0xd65f03c0),
+      baseAddr:0x10000n, funcName:'entry', autoWasm:true,
+      allowGeneralObjcWasm:true, globalDataDisplay:true,
+      userOverlayOpts:{objcDisplaySlots:[{kind:'cfstring', name, address}]},
+      symbolFor:a => a === 0x10100n ? '_NSLog' : null,
+    }).pseudocode;
+  }
+  assert.match(emit('AppController'), /unk_10020 \/\* @"AppController" \*\//);
+  assert.doesNotMatch(emit('AppController', 0x10028n), /AppController/);
+  assert.doesNotMatch(emit('end*/bad'), /bad/);
+});

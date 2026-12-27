@@ -6411,6 +6411,20 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     naming_cfg.is_swift_abi = true;
   }
 
+  // REG-OBJC-DISPATCH: only interactive pseudo-C may use a raw method
+  // name. Preserve C syntax, explicit overrides and C++ receiver evidence.
+  // See test_objc_dispatch_display_native.cpp.
+  const hex::StringView method(objc_cfg.func_name, objc_cfg.func_name_len);
+  naming_cfg.objc_method = config.display_abi_gaps && config.fold_global_addresses &&
+      !function_returns_void(input, config) && !naming_cfg.is_swift_abi && !config.objc_c_syntax &&
+      // An anonymous BL can leave an incidental X0 in a void IMP.
+      // Require a declaration or a named call before changing that signature.
+      (!input.call_abi || !input.call_abi->count ||
+       (input.user_ctx && (input.user_ctx->has_ret_type() || input.user_ctx->name_count))) &&
+      !(input.user_ctx && (input.user_ctx->objc_c_syntax || input.user_ctx->has_cxx_this_class() ||
+                           input.user_ctx->has_func_name())) &&
+      !objc_method_selector(method).empty();
+
   IrNameTable name_table{};
   name_table.vars = var_entries;
   name_table.var_cap = var_cap;
@@ -13575,7 +13589,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     func_ast.arm64_vec128_typedef =
         need_vec128 || (ret_typedef_mask & (kRetTypedefV128x2 | kRetTypedefV128x3 | kRetTypedefV128x4)) != 0u;
   }
-  func_ast.name = builder.clone_str(hex::StringView(name_table.func_name, name_table.func_name_len));
+  func_ast.name = builder.clone_str(naming_cfg.objc_method && !name_table.func_named_by_til &&
+      !name_table.func_renamed_by_user && !self_call_count ? method :
+      hex::StringView(name_table.func_name, name_table.func_name_len));
   if (ret_is_void) {
     func_ast.ret_type = CType::void_t();
   } else if (input.user_ctx && input.user_ctx->has_ret_type()) {

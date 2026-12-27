@@ -958,3 +958,18 @@ test('#9993 audit B240: a closing brace ends the synthetic spill-display scope',
     assert.deepEqual(result.lines.slice(-suffix.length), suffix);
   }
 });
+
+test('REG-ARC-EXTERN folding a release prunes only the unused preamble declaration', () => {
+  const decl = 'extern void _objc_release();';
+  const run = body => formatCleanViewLines([decl, 'void f(void) {', '_objc_release(v1);', body, '}']
+    .map((text, row) => ({text, row, kind: row ? 'stmt' : 'decl', indent: 0})), {autoWasm:true});
+  const fragment = decl + '\nvoid f(void) {\n    _objc_release(v1);\n';
+  assert.doesNotMatch(formatCleanViewText(fragment + '}\n', {autoWasm:true}).code, /_objc_release/);
+  assert.ok(formatCleanViewText(fragment, {autoWasm:true}).code.includes(decl));
+  const clean = run('return;');
+  assert.equal(clean.stats.arcLinesRemoved, 1);
+  assert.deepEqual(clean.lines.filter(line => line.text.includes('_objc_release')), []);
+  for (const body of ['consume(&_objc_release);', '_objc_release(next());']) {
+    assert.ok(run(body).lines.some(line => line.text === decl));
+  }
+});

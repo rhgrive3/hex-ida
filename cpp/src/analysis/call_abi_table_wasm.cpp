@@ -612,6 +612,19 @@ inline int cmp_name_with_entry(const char* s, uint32_t slen, uint32_t idx) noexc
 
 int32_t bsearch_call_abi(const char* s, uint32_t slen) noexcept {
   uint32_t lo = 0u;
+  // C2-004 (part3-c2): cacosf/cacosl have the same two HFA lanes
+  // and first return register as cacos. Only normalize the missing family.
+  if ((slen == 6u || slen == 7u) && s[0] == 'c' &&
+      (s[slen - 1u] == 'f' || s[slen - 1u] == 'l')) {
+    static constexpr const char* bases[] = {
+      "cacos", "cacosh", "casin", "casinh", "catan", "catanh", "ccosh", "csinh", "ctanh",
+    };
+    for (const char* base : bases) {
+      uint32_t i = 0u;
+      while (i + 1u < slen && base[i] && s[i] == base[i]) ++i;
+      if (i + 1u == slen && !base[i]) { --slen; break; }
+    }
+  }
   uint32_t hi = kCallAbiCount;
   while (lo < hi) {
     const uint32_t mid = lo + ((hi - lo) >> 1);

@@ -158,6 +158,9 @@ struct SsaBuildOptions {
     bool proto_known = false;
     bool ret_proto_known = false;
     bool is_variadic = false;
+    bool selector_stub = false; // X1 is supplied by the linker stub.
+    bool nullary_stub = false;
+    bool forwarded_x2 = false;
     uint64_t reg_mask = 0ULL;
     uint64_t ret_reg_mask = 0ULL;
     uint8_t ret_fp_bits = 0u;

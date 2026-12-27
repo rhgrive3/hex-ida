@@ -1,0 +1,138 @@
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
+#include <string>
+
+#include "engine_runtime.hpp"
+#include "decompiler/known_call_sigs_table.hpp"
+#include "decompiler/user_context.hpp"
+
+extern "C" uint32_t hex_engine_decompile_get_loss_flags();
+
+namespace {
+using namespace hex_known_sigs;
+constexpr uint32_t display = HEX_EMIT_FLAG_FOLD_GLOBALS;
+
+void bind(uint64_t addr, const char* name, uint32_t count, uint32_t flags = 2u) {
+  const uint8_t gp[] = {PK_UINT64, PK_UINT64, PK_UINT64, PK_UINT64};
+  assert(hex_engine_user_ctx_add_name(addr, name, std::strlen(name)) == HEX_OK);
+  assert(hex_engine_user_ctx_add_call_proto(addr, count, RET_UINT64, flags, gp, count) == HEX_OK);
+}
+
+std::string emit(const char* method, std::initializer_list<uint32_t> words, uint32_t flags = display) {
+  const auto status = hex_engine_decompile_arm64(words.begin(), words.size(), 0x4000,
+                                                  method, std::strlen(method), flags);
+  assert(status == HEX_OK);
+  assert(hex_engine_decompile_last_tier() == HEX_DECOMP_TIER_PASS_IR_PIPELINE);
+  return {hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len()};
+}
+
+void tail() {
+  const auto words = {0xf9400400u, 0x1400003fu}; // ldr x0,[x0,#8]; b stub
+  for (const char* symbol : {"_objc_msgSend$count", "imp___stubs___objc_msgSend$count"}) {
+    hex_engine_user_ctx_reset();
+    bind(0x4100, symbol, 1);
+    const auto c = emit("-[Bag count]", words);
+    assert(c.find("return [") != std::string::npos && c.find(" count];") != std::string::npos);
+    assert(c.find("-[Bag count](") != std::string::npos && c.find("self") != std::string::npos);
+    assert(c.find(" a2") == std::string::npos && c.find(" a3") == std::string::npos);
+    assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL);
+    assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+    assert(hex_engine_user_ctx_set_func(nullptr, 0, "void", 4) == HEX_OK);
+    assert(emit("-[Bag clear]", words).find("return [") == std::string::npos);
+  }
+}
+
+void forwarded() {
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend$objectAtIndex:", 1);
+  const auto c = emit("-[Bag at:]", {0xf9400400, 0x1400003f});
+  assert(c.find("objectAtIndex:a3]") != std::string::npos);
+  assert(c.find(" a3)") != std::string::npos);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+}
+
+void anonymous_call() {
+  hex_engine_user_ctx_reset();
+  // A local RET after an unnamed BL may just expose incidental X0.
+  const auto c = emit("-[Bag update]", {0xa9bf7bfd, 0x9400003f, 0xa8c17bfd, 0xd65f03c0});
+  assert(c.find("__Bag_update_(") != std::string::npos);
+}
+
+void clobber() {
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend$lastObject", 1);
+  bind(0x4110, "_objc_msgSend$foo:", 0);
+  assert(hex_engine_user_ctx_set_func(nullptr, 0, "id", 2) == HEX_OK);
+  // BL lastObject; MOV X2,X0; restore frame; B foo: overwrites X1.
+  const auto c = emit("-[Bag last]", {0xa9bf7bfd, 0xf9400400, 0x9400003e, 0xaa0003e2, 0xa8c17bfd, 0x1400003f});
+  assert(c.find("__hex_unknown_post_call_x") == std::string::npos);
+  assert(c.find("id -[Bag last](") != std::string::npos && c.find("self") != std::string::npos);
+  assert(c.find(" lastObject]") != std::string::npos && c.find(" foo:") != std::string::npos);
+  // A genuine add x0,x0,x1 after BL must retain the unknown.
+  const auto use = emit("-[Bag last]", {0xa9bf7bfd, 0xf9400400, 0x9400003e, 0x8b010000, 0xa8c17bfd, 0xd65f03c0});
+  assert(use.find("__hex_unknown_post_call_x(0x4008, 1)") != std::string::npos);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNSUPPORTED_INSN);
+  const auto plain = emit("-[Bag last]", {0xf9400400, 0x1400003f}, HEX_EMIT_FLAG_NONE);
+  assert(plain.find("__Bag_last_(") != std::string::npos);
+}
+
+void foundation() {
+  const auto words = {0xd28001a0u, 0xd2800021u, 0xd2800022u, 0x9400003du, 0xd65f03c0u};
+  for (uint32_t flags : {2u, 0u}) {
+    hex_engine_user_ctx_reset();
+    bind(0x4100, "_NSSearchPathForDirectoriesInDomains", 4, flags);
+    const auto c = emit("caller", words);
+    assert(c.find(flags ? "Domains(13, 1, 1);" : "Domains(13, 1, 1, a4);") != std::string::npos);
+  }
+}
+void cfstring() {
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_NSLog", 1);
+  uint8_t slot[136] = {0x20, 0x40};
+  std::memcpy(slot + 8, "AppController", 13);
+  const auto words = {0x90000000u, 0x91008000u, 0x9400003eu, 0xd65f03c0u};
+  assert(hex_engine_user_ctx_set_objc_slots(slot, sizeof(slot), 0) == HEX_OK);
+  assert(emit("entry", words).find("unk_4020 /* @\"AppController\" */") != std::string::npos);
+  assert(emit("entry", words, HEX_EMIT_FLAG_NONE).find("AppController") == std::string::npos);
+  slot[9] = '*';
+  slot[10] = '/';
+  assert(hex_engine_user_ctx_set_objc_slots(slot, sizeof(slot), 0) == HEX_ERR_INVALID_ARG);
+  assert(emit("entry", words).find("Controller") == std::string::npos);
+}
+
+void selrefs() {
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend", 2);
+  uint8_t slot[136] = {0x20, 0x40, 0, 0, 0, 0, 0, 0, 'c', 'o', 'u', 'n', 't'};
+  const auto words = {0x90000008u, 0xf9401101u, 0x9400003eu, 0xd65f03c0u};
+  assert(emit("-[Player count]", words).find("_objc_msgSend(") != std::string::npos);
+  assert(hex_engine_user_ctx_set_objc_slots(slot, sizeof(slot), 1) == HEX_OK);
+  assert(emit("-[Player count]", words).find("[self count]") != std::string::npos);
+  for (uint32_t load : {0x91008101u, 0xb9402101u, 0xf9401501u}) {
+    const auto c = emit("f", {0x90000008, load, 0x9400003e, 0xd65f03c0});
+    assert(c.find("_objc_msgSend(") != std::string::npos);
+  }
+  assert(emit("f", {0x90000008, 0xf9401101, 0xf9400021, 0x9400003d, 0xd65f03c0})
+             .find("_objc_msgSend(") != std::string::npos);
+  bind(0x4100, "_objc_msgSend", 0);
+  assert(emit("-[Player count]", words).find("[self count]") != std::string::npos);
+  slot[9] = ';';
+  assert(hex_engine_user_ctx_set_objc_slots(slot, sizeof(slot), 1) == HEX_ERR_INVALID_ARG);
+  assert(emit("f", words).find("_objc_msgSend(") != std::string::npos);
+}
+
+} // namespace
+
+int main() {
+  assert(hex_engine_init() == HEX_OK);
+  tail();
+  forwarded();
+  anonymous_call();
+  clobber();
+  foundation();
+  selrefs();
+  cfstring();
+  std::puts("Objective-C dispatch display passed");
+}

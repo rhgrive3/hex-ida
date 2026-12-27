@@ -163,6 +163,17 @@ static bool resolve_selector_from_val(
     uint32_t out_cap,
     uint16_t* out_len) {
   if (!insts || !sel_table || sel_val == kNoVal) return false;
+  // REG-SELREF: ADRP + LDR X1,[X8,#32] reads the selector at
+  // 0x4020. ADD X1,X8,#32, LDR W1 and double loads do not prove it.
+  // See test_objc_dispatch_display_native and decompile-engine-field.
+  if (sel_table->slots_only) {
+    sel_val = resolve_copy_local(insts, inst_count, sel_val);
+    if (sel_val >= inst_count) return false;
+    const auto& load = insts[sel_val];
+    if (load.op != OP_MEM_LOAD || load.mem_bytes != 8u ||
+        load.reg_class != REG_CLASS_GP || (load.mem_flags & IR_MEM_VOLATILE)) return false;
+    sel_val = load.src0;
+  }
   uint32_t cur = sel_val;
   for (uint32_t depth = 0u; depth < 8u; ++depth) {
     cur = resolve_copy_local(insts, inst_count, cur);
@@ -178,6 +189,7 @@ static bool resolve_selector_from_val(
       return false;
     }
     if (ins.op == OP_MEM_LOAD || ins.op == OP_LOAD) {
+      if (sel_table->slots_only) return false;
       // Load from selref pointer (e.g. ldr x1, [adrp+off]).
       cur = ins.src0;
       continue;
@@ -295,6 +307,22 @@ static hex::StringView raw_stub_selector(hex::StringView name) {
   if (selector.empty() || selector.size() >= kObjcSelectorCap) return {};
   if (!hex::objc::valid_selector(selector.data(), static_cast<uint32_t>(selector.size()))) return {};
   return selector;
+}
+
+// REG-OBJC-DISPATCH (test_objc_dispatch_display_native.cpp): preserve
+// -[Bag last], but never splice a raw symbol with delimiters into a signature.
+hex::StringView objc_method_selector(hex::StringView name) {
+  if (name.size() < 6u || (name[0] != '-' && name[0] != '+') ||
+      name[1] != '[' || name[name.size() - 1u] != ']') return {};
+  const auto space = name.find(' ');
+  if (space < 3u || space >= name.size() - 2u) return {};
+  for (size_t i = 2; i < space; ++i) {
+    const char c = name[i];
+    if (!(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          (i > 2u && c >= '0' && c <= '9'))) return {};
+  }
+  auto sel = name.substr(space + 1u, name.size() - space - 2u);
+  return hex::objc::valid_selector(sel.data(), static_cast<uint32_t>(sel.size())) ? sel : hex::StringView{};
 }
 
 // The naming and prototype passes accept only printable ASCII labels.
@@ -562,6 +590,7 @@ void lower_objc_swift_ir(
                   insts, inst_count, info.selector_val, sel_table,
                   info.selector, kObjcSelectorCap, &info.selector_len)) {
             info.selector_resolved = 1u;
+            info.initial_selector = sel_table->slots_only;
           }
         }
         first_msg_arg = 2u;
@@ -700,6 +729,9 @@ uint32_t format_lowered_objc_call(
   }
 
   append_char(out_buf, out_cap, pos, ']');
+  // REG-SELREF: a writable slot may change at runtime. Keep the actual
+  // load visible and distinguish the initial selector (decompile-engine-field).
+  if (info.initial_selector) append_cstr(out_buf, out_cap, pos, " /* initial selector */");
   return pos;
 }
 

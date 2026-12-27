@@ -10888,8 +10888,19 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
             if (!cut && unproto_arg_source_fails(fn, *inline_srcs[s], false, ms_arg)) cut = true;
             if (cut) *inline_srcs[s] = kNoVal;
           }
+          // #10201 (test_objc_dispatch_display_native): X1 after BL is
+          // genuinely unknown, but B objc_msgSend$foo: overwrites it. Drop
+          // only this use. Other instructions may still consume the value.
+          if (info.selector_stub) {
+            ci.src1 = kNoVal;
+            if (info.nullary_stub) ci.src2 = kNoVal;
+            if (info.forwarded_x2 && !fp_count && sn.gp[2] < ni &&
+                fn.insts[sn.gp[2]].op == OP_PARAM && fn.insts[sn.gp[2]].slot == kSlotX0 + 2u)
+              mark_live(sn.gp[2]);
+          }
           // Include unchanged forwarded values in the inferred prefix.
-          for (uint32_t r = 0u; r < gp_count; ++r) mark_live(sn.gp[r]);
+          for (uint32_t r = 0u; r < gp_count; ++r)
+            if (!info.selector_stub || r != 1u) mark_live(sn.gp[r]);
           for (uint32_t v = 0u; v < fp_count; ++v) mark_live(sn.vec[v]);
         }
       }
@@ -11317,6 +11328,9 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           --gp_count;
         }
       }
+      if (info.forwarded_x2 && !fp_count && gp_count < 3u && sn.gp[2] < ni &&
+          !fn.insts[sn.gp[2]].dead && fn.insts[sn.gp[2]].op == OP_PARAM &&
+          fn.insts[sn.gp[2]].slot == kSlotX0 + 2u) gp_count = 3u;
       // Preserve positional holes and all later register candidates. A wide
       // SIMD argument has no proven C type without a prototype: retain the SSA
       // value for analysis and flag the call rather than shortening its list.
@@ -11330,7 +11344,9 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
                 : id;
       };
       for (uint32_t r = 0u; r < gp_count; ++r) {
-        append(sn.gp[r], !self_call && (r + 1u < gp_count));
+        // Preserve X2's index even when the stub replaces X1.
+        if (info.selector_stub && r == 1u) uargs[ucnt++] = kNoVal;
+        else append(sn.gp[r], !self_call && (r + 1u < gp_count));
       }
       // When FP arguments follow, trim trailing GP kNoVal holes so a trailing
       // GP hole is not misclassified as an FP-bank placeholder slot.

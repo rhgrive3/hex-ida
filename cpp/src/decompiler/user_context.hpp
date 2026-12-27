@@ -40,6 +40,12 @@ static const uint32_t HEX_USER_CTX_CALL_SYMBOL_CAP = 512u;
 static const uint32_t HEX_USER_CTX_TYPE_CAP = 96u;
 static const uint32_t HEX_USER_CTX_COMMENT_CAP = 192u;
 
+// Display-only evidence, packed in batches of (little-endian VA, NUL-terminated text).
+// Selector slots precede CFString addresses so the two cannot be confused.
+static const uint32_t HEX_MAX_OBJC_SLOTS = 32u;
+HEX_WASM_EXPORT("hex_engine_user_ctx_set_objc_slots")
+HexStatus hex_engine_user_ctx_set_objc_slots(const uint8_t* records, uint32_t bytes, uint32_t selectors);
+
 HEX_WASM_EXPORT("hex_engine_user_ctx_reset")
 void hex_engine_user_ctx_reset(void);
 
@@ -178,6 +184,11 @@ struct CallProtoEntry {
 // Defaults to bounded static storage when `arena_ == nullptr`; when initialized with
 // `init_with_arena(&arena)`, override tables grow dynamically inside that `hex::Arena`.
 struct UserDecompileContext {
+  struct ObjcDisplaySlot { uint64_t address; uint32_t len; char name[128]; };
+  ObjcDisplaySlot objc_slots[HEX_MAX_OBJC_SLOTS];
+  uint32_t selref_count;
+  uint32_t objc_slot_count;
+
   // Function-level overrides.
   uint16_t func_name_len;
   uint16_t ret_type_len;

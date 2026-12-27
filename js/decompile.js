@@ -607,7 +607,9 @@ function tryWasmDecompile(model, opts) {
     globalDataDisplay: opts?.globalDataDisplay === true,
     dwarfLinkedGpCalls: opts?.allowLinkedStorageDisplay === true ? opts?.dwarfLinkedGpCalls ?? null : null,
     dwarfGlobals: opts?.dwarfGlobals ?? model?.dwarfGlobals ?? null,
-    userOverlayOpts: overlayActive ? overlay : null,
+    userOverlayOpts: (model?.objcDisplaySlots?.length || model?.objcObjectResult) && opts?.globalDataDisplay
+      ? { ...(overlayActive ? overlay : {}), objcDisplaySlots:model.objcDisplaySlots, objcObjectResult:model.objcObjectResult }
+      : overlayActive ? overlay : null,
     // REG-AUTO-OBJC-C (issue-bainary-L6-decompiler.test.mjs): -[Foo count]
     // produces valid native C without an id typedef. Opt into that output
     // only for complete method names when automatic mode has no override.

@@ -28,6 +28,7 @@ struct ObjcSelectorEntry {
 struct ObjcSelectorTable {
   const ObjcSelectorEntry* entries = nullptr;
   uint32_t entry_count = 0u;
+  bool slots_only = false;
 };
 
 // -----------------------------------------------------------------------------
@@ -56,6 +57,7 @@ struct LoweredCallInfo {
   uint8_t is_stret = 0u;
   uint8_t is_arc_op = 0u;
   uint8_t selector_resolved = 0u;
+  bool initial_selector = false;
   uint8_t msg_arg_count = 0u;
   uint8_t expected_arg_count = 0u;
   uint16_t selector_len = 0u;
@@ -89,6 +91,9 @@ struct ObjcSwiftConfig {
 
 // Returns true if `name[0..len)` has a Swift mangled prefix ($s, _$s, $S, _$S, _T0, _TF).
 bool is_swift_mangled_name(const char* name, uint32_t len);
+
+// A validated -[Class selector] or +[Class selector] display name.
+hex::StringView objc_method_selector(hex::StringView name);
 
 // Empty unless a direct or imported objc_msgSend stub has a printable selector.
 hex::StringView objc_msgsend_stub_selector(hex::StringView name);
