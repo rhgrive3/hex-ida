@@ -250,7 +250,9 @@ export function createDecisionCache(options = {}) {
     try {
       if (filePath) {
         fs.mkdirSync(path.dirname(filePath), { recursive:true });
-        lock = acquireLock(lockPath, { timeoutMs:lockTimeoutMs });
+        // #10196: use the same dead-writer recovery as save(), while
+        // keeping live owners protected (audit-track-r2-06-jev-context).
+        lock = acquireLock(lockPath, { timeoutMs: lockTimeoutMs, staleLockMs });
         if (lock == null) return { cleared:false, removed:0 };
       }
       load();

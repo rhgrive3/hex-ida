@@ -3,6 +3,9 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 
 export const DEFAULT_STALE_LOCK_MS = 30_000;
+// Only a marker from our own failed release can be retried while our
+// PID is live. Never reclaim an active marker from another acquisition.
+const deferredReleases = new Map();
 const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4));
 
 function isProcessAlive(pid) {
@@ -26,9 +29,13 @@ function tryReapStaleLock(lockPath, staleLockMs) {
       const match = /^(\d+)\b/.exec(raw);
       if (match) pid = Number(match[1]);
     } catch {
-      /* unreadable lock file past stale threshold is treated as stale */
+      return false;
     }
-    if (pid != null && isProcessAlive(pid)) return false;
+    // In particular, an empty file may still be awaiting its PID stamp.
+    if (pid == null ? ageMs < DEFAULT_STALE_LOCK_MS
+      : !Number.isSafeInteger(pid) || pid > 0x7fffffff || isProcessAlive(pid)) return false;
+    const current = fs.statSync(lockPath);
+    if (current.dev !== stat.dev || current.ino !== stat.ino || current.ctimeMs !== stat.ctimeMs) return false;
     fs.unlinkSync(lockPath);
     return true;
   } catch {
@@ -39,11 +46,56 @@ function tryReapStaleLock(lockPath, staleLockMs) {
 export function acquireLock(lockPath, { timeoutMs = 3000, staleLockMs = null } = {}) {
   // Invalid timeout overrides must not turn a held lock into an infinite wait.
   const deadline = Date.now() + (Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 0);
+  // #10196: serialize creation through the PID stamp with stale
+  // inspection and removal. A dead owner of this gate can be retired
+  // without racing its replacement (audit-track-r2-06-jev-context).
+  if (staleLockMs == null) return acquireFile(lockPath, deadline, null);
+  const guard = path.resolve(lockPath + ".reap");
+  let owner, stamp, fd = null;
+  try {
+    const deferred = deferredReleases.get(guard);
+    if (deferred) releaseProcessLock(guard, deferred.owner);
+    owner = acquireProcessLock(guard, deadline - Date.now());
+    if (!owner) return null;
+    if (deferred?.stamp) {
+      // Rollback may have failed during the same outage. Only remove
+      // our exact abandoned file, under the newly acquired guard.
+      try {
+        if (fs.readFileSync(lockPath, "utf8") === deferred.stamp) fs.unlinkSync(lockPath);
+      } catch (error) {
+        if (error?.code !== "ENOENT") throw error;
+      }
+    }
+    deferredReleases.delete(guard);
+    stamp = `${process.pid} ${Date.now()} ${owner}\n`;
+    fd = acquireFile(lockPath, deadline, staleLockMs, stamp);
+  } catch {
+    // Preserve the existing fail-open API on filesystem errors.
+    fd = null;
+  }
+  if (owner) {
+    // A failed guard cleanup must not strand the acquired descriptor.
+    try {
+      releaseProcessLock(guard, owner);
+    } catch {
+      try {
+        releaseProcessLock(guard, owner);
+      } catch {
+        deferredReleases.set(guard, { owner, stamp:fd == null ? deferredReleases.get(guard)?.stamp : stamp });
+        releaseLock(lockPath, fd);
+        return null;
+      }
+    }
+  }
+  return fd;
+}
+
+function acquireFile(lockPath, deadline, staleLockMs, stamp) {
   while (true) {
     let fd;
     try {
       fd = fs.openSync(lockPath, "wx", 0o600);
-      fs.writeFileSync(fd, `${process.pid} ${Date.now()}\n`);
+      fs.writeFileSync(fd, stamp ?? `${process.pid} ${Date.now()}\n`);
       return fd;
     } catch (error) {
       if (fd != null) {

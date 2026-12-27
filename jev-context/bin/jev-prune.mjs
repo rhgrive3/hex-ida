@@ -128,11 +128,10 @@ function clearCache() {
   if (!cleared) throw new Error("decision cache could not be cleared");
   process.stdout.write(`decision cache cleared (${formatNumber(removed)} entries removed)\n`);
   const elisions = clearElisions({ path: config.elisionPath });
-  process.stdout.write(
-    elisions.cleared
-      ? `elision stash cleared (${formatNumber(elisions.removed)} elided originals removed)\n`
-      : "elision stash could not be cleared\n",
-  );
+  // #10196: a retained original means cache clear failed, even when
+  // the decisions were removed (audit-track-r2-06-jev-context).
+  if (!elisions.cleared) throw new Error("elision stash could not be cleared");
+  process.stdout.write(`elision stash cleared (${formatNumber(elisions.removed)} elided originals removed)\n`);
   return 0;
 }
 

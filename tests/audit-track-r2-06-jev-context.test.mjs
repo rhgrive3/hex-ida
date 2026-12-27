@@ -951,3 +951,151 @@ test("#10194 CLI-R2-007: a delayed lock release cannot remove a replacement writ
   releaseProcessLock(lock, replacement);
   assert.deepEqual(fs.readdirSync(dir), []);
 });
+
+test("#10196 cache clear recovers stale dead writers and reports retained originals", async t => {
+  const { createDecisionCache } = await import("../jev-context/core/decision-cache.mjs");
+  const home = tempDir();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const file = path.join(home, "decision-cache.json");
+  const lock = file + ".lock";
+  fs.writeFileSync(file, "{}");
+  // A live writer may still be between open("wx") and its PID stamp.
+  const creating = fs.openSync(lock, "wx");
+  try {
+    assert.equal(createDecisionCache({ path:file, lockTimeoutMs:5, staleLockMs:0 }).clear().cleared, false);
+    assert.equal(fs.statSync(lock).ino, fs.fstatSync(creating).ino);
+  } finally {
+    fs.closeSync(creating);
+  }
+  fs.utimesSync(lock, 1, 1);
+  assert.equal(createDecisionCache({ path:file, lockTimeoutMs:5, staleLockMs:0 }).clear().cleared, true);
+  fs.writeFileSync(file, "{}");
+  fs.writeFileSync(lock, "0 0\n");
+  const cache = createDecisionCache({ path: file, lockTimeoutMs: 5, staleLockMs: 10000 });
+  assert.equal(cache.clear().cleared, false);
+  fs.utimesSync(lock, 1, 1);
+  assert.equal(cache.clear().cleared, true);
+  assert.equal(fs.existsSync(lock), false);
+  assert.equal(fs.existsSync(file), false);
+  const elisions = path.join(home, "elided");
+  fs.writeFileSync(elisions, "not a directory");
+  const clear = () => execFileSync(process.execPath, [path.join(JEV_ROOT, "bin/jev-prune.mjs"), "cache", "clear"],
+    { env: makeEnv(home), encoding: "utf8", stdio: "pipe" });
+  assert.throws(clear, err => err.status === 1 && /elision stash could not be cleared/.test(err.stderr));
+  fs.unlinkSync(elisions);
+  assert.match(clear(), /elision stash cleared/);
+});
+
+test("#10196 a second cache operation cannot reap a lock under evaluation", async t => {
+  const { createDecisionCache } = await import("../jev-context/core/decision-cache.mjs");
+  const home = tempDir();
+  t.after(() => fs.rmSync(home, { recursive:true, force:true }));
+  const file = path.join(home, "decision-cache.json");
+  const lock = file + ".lock";
+  fs.writeFileSync(lock, "0 0\n");
+  fs.utimesSync(lock, 1, 1);
+  const cache = () => createDecisionCache({ path:file, lockTimeoutMs:5, staleLockMs:10000 });
+  const read = fs.readFileSync;
+  let competing;
+  try {
+    fs.readFileSync = function (name, ...args) {
+      const data = read(name, ...args);
+      if (name === lock) {
+        fs.readFileSync = read;
+        competing = cache().clear().cleared;
+      }
+      return data;
+    };
+    assert.equal(cache().clear().cleared, true);
+    assert.equal(competing, false);
+  } finally {
+    fs.readFileSync = read;
+  }
+  assert.deepEqual(fs.readdirSync(home), []);
+});
+
+test("#10196 stale recovery cannot interrupt a live writer before the PID stamp", async t => {
+  const { acquireLock, releaseLock } = await import("../jev-context/core/file-lock.mjs");
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive:true, force:true }));
+  const lock = path.join(dir, "decisions.lock");
+  const write = fs.writeFileSync;
+  let other, fd;
+  try {
+    fs.writeFileSync = function (target, ...args) {
+      if (typeof target === "number" && fs.existsSync(lock) && fs.fstatSync(target).ino === fs.statSync(lock).ino) {
+        fs.writeFileSync = write;
+        fs.utimesSync(lock, 1, 1);
+        other = acquireLock(lock, { timeoutMs:1, staleLockMs:0 });
+      }
+      return write(target, ...args);
+    };
+    fd = acquireLock(lock, { staleLockMs:0 });
+    assert.notEqual(fd, null);
+    assert.equal(other, null);
+    assert.equal(fs.fstatSync(fd).ino, fs.statSync(lock).ino);
+  } finally {
+    fs.writeFileSync = write;
+    releaseLock(lock, fd);
+  }
+});
+
+test("#10196 transient gate cleanup failure does not orphan a live cache lock", async t => {
+  const { acquireLock, releaseLock } = await import("../jev-context/core/file-lock.mjs");
+  const dir = tempDir(), lock = path.join(dir, "cache.lock");
+  t.after(() => fs.rmSync(dir, { recursive:true, force:true }));
+  const unlink = fs.unlinkSync;
+  let failed = false;
+  try {
+    fs.unlinkSync = function (file) {
+      if (!failed && path.dirname(file) === lock + ".reap") {
+        failed = true;
+        throw Object.assign(new Error("device error"), { code:"EIO" });
+      }
+      return unlink(file);
+    };
+    const fd = acquireLock(lock, { staleLockMs:0 });
+    assert.equal(failed, true);
+    assert.notEqual(fd, null);
+    releaseLock(lock, fd);
+  } finally {
+    fs.unlinkSync = unlink;
+  }
+  const next = acquireLock(lock, { timeoutMs:5, staleLockMs:0 });
+  assert.notEqual(next, null);
+  releaseLock(lock, next);
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+for (const mode of ["guard", "both", "replacement"]) {
+  test(`#10196 cache retries interrupted lock cleanup (${mode}) without reclaiming a replacement`, async t => {
+    const { acquireLock, releaseLock } = await import("../jev-context/core/file-lock.mjs");
+    const dir = tempDir(), lock = path.join(dir, "cache.lock");
+    t.after(() => fs.rmSync(dir, { recursive:true, force:true }));
+    const unlink = fs.unlinkSync;
+    try {
+      fs.unlinkSync = function (file) {
+        if (path.dirname(file) === lock + ".reap" || (mode !== "guard" && file === lock)) {
+          throw Object.assign(new Error("device offline"), { code:"EIO" });
+        }
+        return unlink(file);
+      };
+      assert.equal(acquireLock(lock, { staleLockMs:0 }), null);
+      assert.equal(fs.existsSync(lock), mode !== "guard");
+    } finally {
+      fs.unlinkSync = unlink;
+    }
+    if (mode === "replacement") {
+      fs.unlinkSync(lock);
+      const replacement = `${process.pid} ${Date.now()}\n`;
+      fs.writeFileSync(lock, replacement, { flag:"wx" });
+      assert.equal(acquireLock(lock, { timeoutMs:5, staleLockMs:0 }), null);
+      assert.equal(fs.readFileSync(lock, "utf8"), replacement);
+      fs.unlinkSync(lock);
+    }
+    const next = acquireLock(lock, { timeoutMs:5, staleLockMs:0 });
+    assert.notEqual(next, null);
+    releaseLock(lock, next);
+    assert.deepEqual(fs.readdirSync(dir), []);
+  });
+}
