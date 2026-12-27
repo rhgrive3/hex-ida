@@ -359,6 +359,15 @@ test('REG-ADDRESS-COLUMNS: native sort and merge return full keys and stable glo
     assert.equal(ex.hex_auto_structure(ptr,88,28,5,100,5),0);
     assert.deepEqual([...keys.subarray(0,5)],[0n,1n,origin,origin,max]);
     assert.deepEqual([...rows],[102,104,101,103,100]);
+    // A four-cycle must not overwrite an unread half. Also exercise
+    // skipping a constant low or high half and a non-zero row base.
+    for (const step of [1n,1n<<32n,0x100000001n]) {
+      const input=[3n,1n,2n,2n,4n].map(v=>origin+v*step);
+      keys.set(input);
+      assert.equal(ex.hex_auto_structure(ptr,88,28,5,100,5),0);
+      assert.deepEqual([...keys.subarray(0,5)],[1,2,3,0,4].map(i=>input[i]));
+      assert.deepEqual([...rows],[101,102,103,100,104]);
+    }
     keys.set([origin,max,1n,origin,max]);
     const ids=new Uint32Array(ex.memory.buffer,ptr+8+16*5,10);
     ids.set([100,101,200,201,202]);

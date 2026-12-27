@@ -937,6 +937,53 @@ for (const complete of [false, true]) {
   });
 }
 
+test('REG-INVESTIGATION-MODE: a warm manual program cannot satisfy automatic indexing', async t => {
+  const { InvestigationService } = await import('../js/analysis/investigation-service.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  app.symbols.functionStartsComplete = true;
+  const modes = [];
+  app.backend.scanProgram = async (regionId, _, options) => {
+    modes.push(options.autoWasm === true);
+    return { regionId, callCount:2, callFrom:BigUint64Array.of(8n, 4n), callTo:BigUint64Array.of(16n, 12n) };
+  };
+  const service = new InvestigationService(app);
+  const saved = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    const manual = await service.buildProgram();
+    assert.equal(manual.completeness.complete, true);
+    await assert.rejects(service.buildProgram({autoWasm:true}), {code:'AUTO_WASM_REQUIRED'});
+    assert.equal(await service.buildProgram({autoWasm:true, cachedOnly:true}), null);
+    assert.equal(await service.buildProgram(), manual);
+    assert.deepEqual(modes, [false, true]);
+  } finally {
+    if (saved === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = saved;
+  }
+  const automatic = await service.buildProgram({autoWasm:true});
+  assert.deepEqual([...automatic.callTo], [12n, 16n]);
+  assert.equal(await service.buildProgram({autoWasm:true, cachedOnly:true}), automatic);
+  assert.equal(await service.buildProgram({autoWasm:true}), automatic);
+  assert.deepEqual(modes, [false, true, true]);
+});
+
+test('REG-INVESTIGATION-MODE: automatic and manual scans in flight use separate worker requests', async t => {
+  const { InvestigationService } = await import('../js/analysis/investigation-service.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  app.symbols.functionStartsComplete = true;
+  const service = new InvestigationService(app);
+  const error = Object.assign(new Error('program scan unavailable'), {code:'AUTO_WASM_REQUIRED'});
+  app.backend.scanProgram = async (regionId, _, options) => {
+    if (options.autoWasm) throw error;
+    return { regionId };
+  };
+  const manual = service.buildProgram();
+  await assert.rejects(service.buildProgram({autoWasm:true}), e => e === error);
+  assert.equal((await manual).completeness.complete, true);
+});
+
 test('REG-AUTO-METADATA: unavailable native metadata never publishes a provisional program', async () => {
   const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
   for (const shared of [false, true]) {
@@ -1017,5 +1064,29 @@ test('REG-DISCOVERY-OWNER: staged graph retries discovery on the replacement ind
       if (change !== 'file') assert.equal(result, null);
       assert.ok(!app.program);
     }
+  }
+});
+
+test('REG-SCAN-ORDER: both automatic program producers check calls and references in WASM', async t => {
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const { getWasmCallCount } = await import('../js/core/wasm-telemetry.js');
+  for (const shared of [false, true]) {
+    const app = createHarnessApp();
+    t.after(() => app.v6.dispose());
+    app.symbols.functionStartsComplete = true;
+    app.ensureFunctions = async () => app.symbols;
+    app.recoverRangeAppleMetadata = async () => {};
+    app.backend.scanProgram = async regionId => ({
+      regionId, callCount:2, refCount:2,
+      callFrom:BigUint64Array.of(8n,4n), callTo:BigUint64Array.of(16n,12n),
+      refFrom:BigUint64Array.of(4n,8n), refTo:BigUint64Array.of(12n,16n), refKind:new Uint8Array(2),
+    });
+    if (shared) installSharedAppArtifacts(app);
+    const before = getWasmCallCount('auto_xref');
+    const sorts = getWasmCallCount('auto_structure.28');
+    const program = await app.ensureProgram({autoWasm:true});
+    assert.ok(getWasmCallCount('auto_structure.28') > sorts);
+    assert.ok(getWasmCallCount('auto_xref') >= before + 2);
+    assert.deepEqual([...program.callTo],[12n,16n]);
   }
 });

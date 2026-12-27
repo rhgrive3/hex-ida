@@ -335,8 +335,9 @@ struct Patterns {
     }
     return none;
   }
-  Span search(Re re,Text s,U from=0) {
-    U budget=2000000;
+  Span search(Re re,Text s,U from=0,U* missSteps=nullptr) {
+    constexpr U limit=2000000;
+    U budget=limit;
     if(re.initial && !re.anchored) {
       const auto first=fold(re.initial);
       for(U i=from;i<s.n && !failed;++i) {
@@ -353,6 +354,9 @@ struct Patterns {
       const U end=run(s,re.start,i,budget);
       if(end!=none) return {i,end};
     }
+    // REG-RAW-PREFIX. A miss can be cheap when the leading character
+    // bitmap rules out most positions. Report only actual VM work.
+    if(missSteps) *missSteps=limit-budget;
     return {none,none};
   }
 };

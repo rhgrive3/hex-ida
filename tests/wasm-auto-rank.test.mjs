@@ -523,6 +523,65 @@ test('REG-RANK-FIRST: indexed hits preserve rule priority, exclusion spans, boun
   }
 });
 
+test('REG-RAW-PREFIX: raw matches and masks preserve repeated units, alternatives and the search limit', async () => {
+  const {encodeLexicon,scanLexicon,selectorMaskBatch}=await import('../js/analysis/auto-rank-text.js');
+  const rules=[/absent|apple|axle|amber|arch|also|area|acid|alto|atom|away|axis|army|aqua|auto|aunt/,/abc|abcd|abd|xyz/i,/ab+c|abc?|abĀ|abŃ/,/abc/i,/ab+c/,/abc?/,/^(?:abc|abd|xyz)/,/a(?:bc|bd)/,/\bxy\b/,/[xy]z/,
+    /abĀ/,/abŃ/,/abc|abcd/,new RegExp('\0abc'),/ab(?:c|d)+/,/(?:able|bake|cafe|door|else|feet|goal|hill|idle|join|kiss|lost|main|next|open|play|quit|rule)/];
+  const dict=encodeLexicon(rules.map((re,i)=>[7,i,re]));
+  const texts=['','able','rule','ab','abc','abcd','xABC','abbc','abd','xyz',' xy ','abĀ','abŃ','\0abc','abdc'];
+  const expected=[], masks=new Uint32Array(texts.length);
+  for (const [index,text] of texts.entries()) {
+    for (const [id,re] of rules.entries()) {
+      const match=re.exec(text);
+      if (!match) continue;
+      expected.push([index,id,match.index,match[0]]);
+      masks[index]|=1<<id;
+    }
+  }
+  assert.deepEqual(scanLexicon(dict,texts,18).map(r=>[r.index,r.id,r.length,r.term]),expected);
+  assert.deepEqual(selectorMaskBatch(dict,texts,true),masks);
+  const expensive=encodeLexicon([[7,0,Array(24).fill('ab').join('|')],[7,1,/xy/],[7,2,/yz/],[7,3,/zz/]]);
+  assert.deepEqual(scanLexicon(expensive,['a'.repeat(100)],18),[]);
+  assert.throws(()=>selectorMaskBatch(expensive,['a'.repeat(65535)],true),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-RAW-PREFIX: dense buckets preserve every rule and late hits after filtering stops', async () => {
+  const {encodeLexicon,scanLexicon,selectorMaskBatch}=await import('../js/analysis/auto-rank-text.js');
+  const repeated=Array.from({length:128},(_,i)=>[7,i,/ab/]);
+  const texts=['ab','ab'.repeat(128),...Array(16).fill('ab'.repeat(3900))];
+  const hits=scanLexicon(encodeLexicon(repeated),texts,18);
+  assert.equal(hits.length,texts.length*128);
+  for (const [i,hit] of hits.entries()) {
+    assert.equal(hit.index,Math.floor(i/128));
+    assert.equal(hit.id,i%128);
+    assert.equal(hit.term,'ab');
+  }
+  const short=encodeLexicon(repeated.slice(0,4));
+  assert.deepEqual(selectorMaskBatch(short,Array(1024).fill('ab'.repeat(64)),true),new Uint32Array(1024).fill(15));
+  const mixed=encodeLexicon([...repeated.slice(0,3),[7,3,'z'.repeat(60)]]);
+  assert.deepEqual(selectorMaskBatch(mixed,Array(1024).fill('ab'.repeat(64)),true),new Uint32Array(1024).fill(7));
+  const anchored=encodeLexicon(Array.from({length:4},(_,i)=>[7,i,'^ab'+'a'.repeat(20)]));
+  assert.deepEqual(selectorMaskBatch(anchored,Array(1024).fill('ab'.repeat(64)),true),new Uint32Array(1024));
+  const early=encodeLexicon([/abc|bake|door|feet/,/abc|hill|join|link/,/abc|mint|nest|oval/,/abc|play|quit|rule/].map((re,i)=>[7,i,re]));
+  const dense=Array(960).fill('abc'+'x'.repeat(253));
+  assert.deepEqual(selectorMaskBatch(early,dense,true),new Uint32Array(960).fill(15));
+  assert.equal(scanLexicon(early,dense,18).length,3840);
+  const secondMiss=encodeLexicon([/abc|bake|door|feet/,/violet|kiwi|mint|sage/,/abc|mint|nest|oval/,/abc|play|quit|rule/].map((re,i)=>[7,i,re]));
+  assert.deepEqual(selectorMaskBatch(secondMiss,dense,true),new Uint32Array(960).fill(13));
+  assert.equal(scanLexicon(secondMiss,dense,18).length,2880);
+  const alternating=dense.map((text,i)=>i%2 ? text : '');
+  assert.deepEqual(selectorMaskBatch(early,alternating,true),Uint32Array.from(alternating,t=>t ? 15 : 0));
+  assert.equal(scanLexicon(early,alternating,18).length,1920);
+  const raw=encodeLexicon(repeated.slice(0,32));
+  assert.deepEqual(selectorMaskBatch(raw,texts,true),new Uint32Array(texts.length).fill(0xffffffff));
+  // A third-unit mismatch still spends a link. The final match must not
+  // disappear when an incomplete mask is discarded partway through a row.
+  const collisions=encodeLexicon([[7,2,/absent|apple|axle|amber|arch|also|area|acid|alto|atom|away|axis|army|aqua|auto|aunt/],...Array(33).fill([7,1,/abc|another_literal/]),[7,31,/xyz|later_literal/]]);
+  // The first rule misses on each row. Both subsequent xyz hits need
+  // the overflow path, since xyz is indexed and follows 33 ab links.
+  assert.deepEqual([...selectorMaskBatch(collisions,['miss','abxyz','miss','abcxyz'],true)],[0,0x80000000,0,0x80000002]);
+});
+
 test('REG-LEXICON-COLUMNS: compact selectors and cumulative class masks preserve all goal matches', async () => {
   const {rankDictionary} = await import('../js/rank.js');
   const {matchName} = await import('../js/goals.js');

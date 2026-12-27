@@ -50,6 +50,7 @@ struct Output {
   U bytes,top,used;
   bool full;
   U* selectors;
+  U indexable=0;
   void push(U row,U id,U flags,U length,Text term={},double score=0,double diag=1) {
     if(full || term.n*2+sizeof(Row)>bytes-top-used*sizeof(Row)) { full=true;return; }
     auto* result=reinterpret_cast<Row*>(block+bytes);
@@ -127,26 +128,32 @@ struct Dictionary {
   Re checks[Count],roles[7];
   Goal goals[31];
   U size,columns,extra_begin;
-  struct Link { U rule; uint16_t next,slot; };
+  struct Link { U rule; uint16_t next; uint8_t slot,third; };
   U singles[1024],pairs[4096],links;
   Candidates always;
   Link heads[1536];
-  void add(U& bucket,U rule,U slot) {
+  void add(U& bucket,U rule,U slot,uint8_t third=0) {
     if(links+1>=1536) { always.add(slot);return; }
-    heads[++links]={rule,static_cast<uint16_t>(bucket),static_cast<uint16_t>(slot)};
+    heads[++links]={rule,static_cast<uint16_t>(bucket),static_cast<uint8_t>(slot),third};
     bucket=links;
   }
   static U pair(C a,C b) { return ((fold(a)&63)<<6)|(fold(b)&63); }
   // Derive necessary first-code-unit pairs from the compiled expressions.
   // Dynamic classes or optional prefixes conservatively admit more columns.
-  void index(U pc,U rule,U slot,C first=0,U depth=0,bool anywhere=false) {
+  // REG-RAW-PREFIX (tests/wasm-auto-rank.test.mjs). A long "aaaa..."
+  // can exhaust search's 2M steps even when all branches miss "ab".
+  // For raw searches count every visited prefix instruction on both
+  // branches. A rejected row cannot run past those instructions.
+  static constexpr U prefix_limit=256;
+  void index(U pc,U rule,U slot,C first=0,U depth=0,bool anywhere=false,U* visits=nullptr) {
     if(always.has(slot)) return;
-    if(depth>15) { always.add(slot);return; }
+    if(depth>(visits?31u:15u)) { always.add(slot);return; }
     while(true) {
+      if(visits && ++*visits>prefix_limit) { always.add(slot);return; }
       const auto& x=vm.ins[pc++];
       if(x.op==Split) {
-        index(x.a,rule,slot,first,depth+1,anywhere);
-        index(x.b,rule,slot,first,depth+1,anywhere);
+        index(x.a,rule,slot,first,depth+1,anywhere,visits);
+        index(x.b,rule,slot,first,depth+1,anywhere,visits);
         return;
       }
       if(x.op==Jump) { pc=x.a;continue; }
@@ -160,7 +167,17 @@ struct Dictionary {
         else always.add(slot);
         return;
       }
-      if(first) { add(pairs[pair(first,x.a)],rule,slot);return; }
+      if(first) {
+        // REG-RAW-PREFIX. The third literal of "abc" is required at i+2,
+        // unlike "ab+c". A zero byte or a collision admits the whole rule.
+        uint8_t third=0;
+        if(visits && x.max==1 && vm.ins[pc].op==Literal && vm.ins[pc].min) {
+          if(++*visits>prefix_limit) { always.add(slot);return; }
+          third=static_cast<uint8_t>(fold(vm.ins[pc].a));
+        }
+        add(pairs[pair(first,x.a)],rule,slot,third);
+        return;
+      }
       first=x.a;
       if(x.max!=1) { add(singles[fold(first)&1023],rule,slot);return; }
     }
@@ -169,11 +186,19 @@ struct Dictionary {
   // retain both the max role and HP field. Prefixes only admit candidates;
   // collisions, optional prefixes and exhausted link space must never reject
   // a match. Run the original ordered matcher for each admitted column.
-  Candidates candidates(Text s,FieldRules* fields=nullptr) const {
+  template<bool raw=false> Candidates candidates(Text s,FieldRules* fields=nullptr) const {
     Candidates result=always;
+    // REG-RAW-PREFIX (tests/wasm-auto-rank.test.mjs). For 128 copies of
+    // /ab/ over "abab..." the ordered matcher succeeds at position zero.
+    // Bound even colliding links and discard partial filtering on overflow.
+    U visited=0;
     const auto visit=[&](U k,U i) {
       for(;k;k=heads[k].next) {
+        if constexpr(raw) {
+          if(++visited>32) return false;
+        }
         const auto& head=heads[k];
+        if(head.third && head.third!=static_cast<uint8_t>(fold(s[i+2]))) continue;
         if(fields) {
           // REG-OWNER-COLUMNS. Test the leading boundary of "count"
           // at the c in "discount" only when the compiler certifies
@@ -185,10 +210,13 @@ struct Dictionary {
         }
         result.add(head.slot);
       }
+      return true;
     };
     for(U i=0;i<s.n;++i) {
-      visit(singles[fold(s[i])&1023],i);
-      visit(pairs[pair(s[i],s[i+1])],i);
+      if(!visit(singles[fold(s[i])&1023],i) || !visit(pairs[pair(s[i],s[i+1])],i)) {
+        for(auto& bits:result.bits) bits=none;
+        break;
+      }
     }
     return result;
   }
@@ -277,6 +305,16 @@ struct Dictionary {
         checks[id]=re;
       }
       else if(vendor && kind==7 && size<Candidates::limit) index(re.start,size,size,0,0,true);
+      // REG-RAW-PREFIX. /ab/ and /^ab.../ already have a cheap
+      // search path, even beside a much longer rule. Do not scan the
+      // whole row to prefilter them. Unindexed slots always use the VM.
+      else if(mode==AllMatches && kind==7 && size<Candidates::limit && count>=4) {
+        if (re.initial || re.anchored || n<16) always.add(size);
+        else {
+          U visits=0;
+          index(re.start,size,size,0,0,false,&visits);
+        }
+      }
       else if(kind==9) {
         if(id!=extra++ || id>=3) return false;
         rtti[id]=re;
@@ -795,13 +833,33 @@ void rtti(Dictionary& d,Text name,Memory mem,U row,Output& out,U mode,U column) 
 void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out) {
   if(rtti_mode(mode)) { rtti(d,s,mem,row,out,mode,column);return; }
   if(mode==AllMatches) {
+    // A full pass over long inputs can cost more than an early VM hit.
+    static constexpr U max_units=256;
+    static_assert((max_units+1)*Dictionary::prefix_limit<=2000000);
+    // REG-RAW-PREFIX. Only pay for a pre-scan after a full miss
+    // on this row, with at least two other indexable searches left.
+    // An earlier empty row must not penalize immediate matches here.
+    bool probe=out.indexable>=3 && s.n && s.n<=max_units;
+    bool filtered=false;
+    Candidates possible{};
     U mask=0;
     for(U i=0;i<d.size && !out.full;++i) {
       const auto& rule=d.rules[i];
       // REG-TREE-ROLE-MASKS (wasm-auto-tree.test.mjs). ID 31 is the
       // high bit. Reject 32 even on a miss before shifting by the ID.
       if(rule.kind!=7 || (out.selectors && rule.id>=32)) { d.vm.failed=true;return; }
-      const auto hit=d.vm.search(rule.re,s);
+      if(filtered && !possible.has(i)) continue;
+      U steps=0;
+      const auto hit=d.vm.search(rule.re,s,0,&steps);
+      if(probe && !d.always.has(i)) {
+        // Decide once on the first eligible rule. A hit or a cheap
+        // leading-bitmap miss keeps the original ordered search.
+        probe=false;
+        if(hit.start==none && steps>=2*s.n) {
+          possible=d.candidates<true>(s);
+          filtered=true;
+        }
+      }
       if(hit.start==none) continue;
       if(out.selectors) mask|=1u<<rule.id;
       else out.push(row,rule.id,0,hit.start,s.slice(hit.start,hit.end));
@@ -1003,6 +1061,9 @@ int32_t hex_auto_rank_text(uint8_t* block,uint32_t bytes,uint32_t dict_len,
   if(work>avail && count>1) return -2;
   mem.left=work>avail?avail:work;
   Output out{block,bytes,static_cast<U>(mem.p-block)+mem.left,0,false,selectors};
+  if(mode==AllMatches && dict->links>=16)
+    for(U slot=0;slot<dict->size && slot<Candidates::limit;++slot)
+      if(!dict->always.has(slot)) ++out.indexable;
   i=dict_len;
   for(U row=0;row<count;++row) {
     const U len=data[i++];
