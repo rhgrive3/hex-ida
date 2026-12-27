@@ -943,8 +943,8 @@ test('REG-INVESTIGATION-MODE: cold and manually warmed discovery both require WA
   for (const warm of [false, true]) {
     const app = createHarnessApp();
     t.after(() => app.v6.dispose());
-    app.symbols.functionStartsComplete = warm;
-    app.symbols.functionDiscovery = warm ? { complete:true, autoWasm:false } : null;
+    app.symbols.functionStartsComplete = false;
+    app.symbols.functionDiscovery = null;
     const modes = [];
     const unavailable = Object.assign(new Error('discovery unavailable'), { code:'AUTO_WASM_REQUIRED' });
     app.backend.guessFunctions = async (_id, _limit, _progress, options) => {
@@ -955,12 +955,58 @@ test('REG-INVESTIGATION-MODE: cold and manually warmed discovery both require WA
     let scans = 0;
     app.backend.scanProgram = async regionId => { scans++; return { regionId }; };
     installDemandDrivenAnalysis(app);
+    if (warm) await app.ensureFunctions();
+    const manual = app.symbols.functionDiscovery;
     const service = new InvestigationService(app);
     await assert.rejects(service.buildProgram({ autoWasm:true }), error => error === unavailable);
-    assert.deepEqual(modes, [true]);
+    assert.deepEqual(modes, warm ? [false, true] : [true]);
     assert.equal(scans, 0);
     assert.equal(await service.buildProgram({ autoWasm:true, cachedOnly:true }), null);
+    if (warm) {
+      assert.equal(app.symbols.functionDiscovery, manual);
+      assert.equal((await app.ensureFunctions()).functionStartsComplete, true);
+      assert.equal(manual.complete, true);
+      assert.deepEqual(modes, [false, true]);
+    }
   }
+});
+
+test('REG-INVESTIGATION-MODE: aborting an automatic retry preserves the completed manual discovery', async t => {
+  const { installDemandDrivenAnalysis } = await import('../js/analysis/demand-driven-runtime.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  const started = Promise.withResolvers(), pending = Promise.withResolvers();
+  const controller = new AbortController();
+  let calls = 0;
+  app.backend.guessFunctions = async (_id, _limit, _progress, options) => {
+    calls++;
+    if (!options.autoWasm) return { starts:[], complete:true };
+    started.resolve();
+    return pending.promise;
+  };
+  installDemandDrivenAnalysis(app);
+  await app.ensureFunctions();
+  const manual = app.symbols.functionDiscovery;
+  const retry = app.ensureFunctions(null, { autoWasm:true, signal:controller.signal });
+  await started.promise;
+  assert.equal(app.symbols.functionStartsComplete, true);
+  assert.equal(app.symbols.functionDiscovery, manual);
+  controller.abort();
+  await assert.rejects(retry, { name:'AbortError' });
+  pending.resolve({ starts:[0x1550n], complete:true });
+  await waitTick(0);
+  assert.equal((await app.ensureFunctions()).functionDiscovery, manual);
+  assert.equal(manual.complete, true);
+  assert.equal(app.symbols.functionCount, 4);
+  assert.equal(calls, 2);
+  app.backend.guessFunctions = async () => ({ starts:[], complete:false });
+  await assert.rejects(app.ensureFunctions(null, { autoWasm:true }), { code:'AUTO_WASM_REQUIRED' });
+  assert.equal(app.symbols.functionDiscovery, manual);
+  assert.equal(app.symbols.functionStartsComplete, true);
+  app.backend.guessFunctions = async () => ({ starts:[], complete:true });
+  await app.ensureFunctions(null, { autoWasm:true });
+  assert.equal(app.symbols.functionDiscovery.autoWasm, true);
+  assert.equal(app.symbols.functionDiscovery.complete, true);
 });
 
 test('REG-INVESTIGATION-MODE: manual discovery during a scan cannot certify an automatic index', async t => {

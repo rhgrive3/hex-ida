@@ -563,17 +563,21 @@ function installCancellableFunctionDiscovery(app) {
       // exact binary/slice/region identity. Slice switches can keep the same
       // epoch and region ids, so checking completion before this key would
       // publish the previous slice's starts (#4243).
-      if ((symbols.functionStartsComplete === true || symbols.functionDiscovery?.complete === true)
-        && compatible && symbols.functionDiscovery?.discoveryKey === discoveryKey) return symbols;
-      if (symbols.functionStartsComplete === true || symbols.functionDiscovery?.complete === true) {
+      // REG-INVESTIGATION-MODE (ux-review-51-staged-auto-analysis.test.mjs):
+      // A stricter request must not invalidate a completed manual scan of
+      // the same artifact while waiting for WASM, even if it aborts.
+      const sameArtifact = symbols.functionDiscovery?.discoveryKey === discoveryKey;
+      const wasComplete = symbols.functionStartsComplete === true || symbols.functionDiscovery?.complete === true;
+      if (wasComplete && sameArtifact && compatible) return symbols;
+      if (wasComplete && !sameArtifact) {
         symbols.functionStartsComplete = false;
         if (symbols.functionDiscovery) {
           symbols.functionDiscovery = { ...symbols.functionDiscovery, complete:false, attempted:false };
         }
       }
-      if (symbols.functionDiscovery?.attempted === true && compatible && symbols.functionDiscovery?.discoveryKey === discoveryKey) return symbols;
+      if (symbols.functionDiscovery?.attempted === true && compatible && sameArtifact) return symbols;
       let entry = producers.get(key);
-      if (entry?.cancelled || entry?.symbols !== symbols) entry = null;
+      if (entry?.cancelled || entry?.settled || entry?.symbols !== symbols) entry = null;
       if (!entry) {
         const producerController = new AbortController();
         entry = {
@@ -698,6 +702,11 @@ function installCancellableFunctionDiscovery(app) {
           abortIfNeeded(producerController.signal);
           assertCurrent();
           if (completedByPeer()) return symbols;
+          if (autoWasm && !complete && symbols.functionDiscovery?.discoveryKey === discoveryKey
+            && symbols.functionDiscovery.complete === true) {
+            // Neither replace the complete manual result nor label it as automatic.
+            throw Object.assign(new Error('Automatic function discovery incomplete'), { code:'AUTO_WASM_REQUIRED' });
+          }
           symbols.functionDiscovery = {
             complete, attempted:true, regionSetKey, discoveryKey, autoWasm, regions:results,
             reasons:[...new Set(reasons)], capped:results.some((item) => item.capped), coverage,
