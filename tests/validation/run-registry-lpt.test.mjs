@@ -358,10 +358,20 @@ test('batching can be disabled and dry-run never batches', async () => {
   const dry = await runRegistry({ repoRoot: root, lane: 'pr-fast', registries, jobs: 2, dryRun: true, batch: true, batchChunkFiles: 3 });
   assert.equal(dry.batching.chunks, 0);
   assert.equal(dry.details.every((d) => d.status !== 'passed'), true);
-  const res = spawnSync(process.execPath, ['tools/validation/run-registry.mjs', '--lane', 'pr-full', '--owner', 'NO-SUCH-OWNER'], {
+  const run = (...args) => spawnSync(process.execPath, ['tools/validation/run-registry.mjs', '--lane', 'pr-full', '--dry-run', ...args], {
     cwd: ROOT, encoding: 'utf8', env: { ...process.env, HEX_REGISTRY_BATCH: '0' },
   });
-  assert.equal(res.status, 0);
+  assert.equal(run('--owner', 'WO-1').status, 0);
+});
+
+test('#10196 invalid registry owners fail before selecting a lane', () => {
+  for (const args of [['--owner'], ['--owner', '--dry-run'], ['--owner', 'NO-SUCH-OWNER'],
+    ['--owner=NO-SUCH-OWNER'], ['--owner', 'WO-1', '--owner', 'WO-2']]) {
+    const result = spawnSync(process.execPath, ['tools/validation/run-registry.mjs', '--list', ...args],
+      { cwd: ROOT, encoding: 'utf8' });
+    assert.equal(result.status, 2, args.join(' '));
+    assert.match(result.stderr, /--owner/);
+  }
 });
 
 test('the batch summary object is not part of the JSON summary fields', async () => {

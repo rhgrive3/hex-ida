@@ -681,7 +681,12 @@ if (isMain) {
     const raw = getArg(flag);
     if (args.includes(flag) && (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)) || Number(raw) < min)) usageError(flag);
   }
-  const owner = getArg('--owner');
+  // #10196: a misspelled owner must not turn a gate into an empty
+  // successful run (tests/validation/run-registry-lpt.test.mjs).
+  const ownerFlags = args.filter(arg => arg === '--owner' || arg.startsWith('--owner='));
+  const owner = ownerFlags[0]?.startsWith('--owner=') ? ownerFlags[0].slice(8) : getArg('--owner');
+  const registries = loadRegistries();
+  if (ownerFlags.length && (ownerFlags.length !== 1 || !registries.some(reg => reg.owner === owner))) usageError('--owner');
   const shard = getArg('--shard');
   const jsonOut = getArg('--json-out');
   const jobsArg = Number.parseInt(getArg('--jobs') || process.env.HEX_REGISTRY_JOBS || '', 10);
@@ -694,14 +699,14 @@ if (isMain) {
   const onWarning = (msg) => console.warn(`[run-registry] WARNING: ${msg}`);
 
   if (args.includes('--list')) {
-    for (const e of selectEntries({ lane, owner, shard, shardStrategy, onWarning })) console.log(`${e.lane}\t${e.runner}\t${e.path}${e.knownFailing ? '\t(known-failing)' : ''}`);
+    for (const e of selectEntries({ registries, lane, owner, shard, shardStrategy, onWarning })) console.log(`${e.lane}\t${e.runner}\t${e.path}${e.knownFailing ? '\t(known-failing)' : ''}`);
     process.exit(0);
   }
 
   let done = 0;
   let lastProgress = Date.now();
   const res = await runRegistry({
-    lane, owner, shard, dryRun, jobs, timeoutMs, shardStrategy, onWarning, batch,
+    registries, lane, owner, shard, dryRun, jobs, timeoutMs, shardStrategy, onWarning, batch,
     onResult: () => {
       done += 1;
       // Heartbeat every 60s so CI logs show liveness without streaming per-test lines.
