@@ -291,6 +291,12 @@ test('#10194 refine gate rejects missing paths, impossible rates and implicit si
   assert.equal(extractCiMetrics({ derived: { completeRate: 42 } }).completeRate, null);
   assert.equal(extractCiMetrics({ derived: { completeRate: 0.42 } }).completeRate, 42);
   const dir = directory(t);
+  // #10196 simulate import.meta.main being unavailable without requiring
+  // a second Node installation. A direct symlink must still fail closed.
+  const oldNode = path.join(dir, 'legacy.mjs');
+  fs.writeFileSync(oldNode, read('scripts/verify-refine-metrics.mjs').replace('import.meta.main ??', 'undefined ??'));
+  fs.symlinkSync(oldNode, oldNode + '.mjs');
+  assert.match(run(oldNode + '.mjs', '--skip-local', '--ci-summary').stderr, /requires a file path/);
   const primary = path.join(dir, 'metrics-summary.json'), diff = path.join(dir, 'diff-summary.json');
   fs.writeFileSync(primary, JSON.stringify({ completeRate: 100, minBucketCompleteRate: 100,
     castRatio: 1, gotoRatio: 1, bodyLineRatio: 1, pseudoStack: 0, stateMachineCount: 0,

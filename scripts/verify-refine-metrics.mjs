@@ -392,7 +392,10 @@ function main() {
   console.log('\n[verify-refine-metrics] ALL CHECKS PASSED.');
 }
 
-if (import.meta.main) {
+// #10196: older Node 22 releases lack import.meta.main. Keep imports
+// side-effect free and follow symlinks for direct invocations.
+if (import.meta.main ?? (process.argv[1] && fs.existsSync(process.argv[1])
+    && fs.realpathSync(process.argv[1]) === __filename)) {
   try {
     main();
   } catch (err) {
