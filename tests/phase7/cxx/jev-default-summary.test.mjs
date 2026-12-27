@@ -67,7 +67,8 @@ with tempfile.TemporaryDirectory() as tmp:
     try: m.main(1, root)
     except zipfile.BadZipFile: pass
     else: raise AssertionError('invalid download accepted')
-    assert not (root / 'result.pending').exists()
+    assert not (root / 'result').exists()
+    assert not list(root.glob('result.pending-*'))
     def download(*args, **kw):
         with zipfile.ZipFile(kw['stdout'], 'w') as archive:
             archive.writestr('case', 'ok')
@@ -81,5 +82,6 @@ with tempfile.TemporaryDirectory() as tmp:
         else: raise AssertionError('concurrent download was allowed')
     m.main(1, root)
     assert (root / 'result/case').read_text() == 'ok'
+    assert not list(root.glob('result.pending-*'))
 `], { cwd: new URL('../../../', import.meta.url) });
 });
