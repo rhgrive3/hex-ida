@@ -4205,7 +4205,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         };
       }
       let active = structuredRawLines;
-      if (cleanViewOn) {
+      if (cleanViewOn && !out.warnings?.includes('wasm-style-skipped:work-budget')) {
         try {
           const cleaned = formatCleanViewLines(structuredRawLines, {
             hideTypedefPrelude: false,
@@ -4822,6 +4822,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           },
           extraToolbarActions,
           hostViewMenu: true,
+          // REG-LIGHTNINGCSS-STYLE (pseudocode-offthread-decompile.test):
+          // do not repeat the declined whole-body pass on each string refresh.
+          idaStyle: !res.value.warnings?.includes('wasm-style-skipped:work-budget'),
           wrapFile: app.store.get('fileInfo'),
           functionComment,
           initialAddr,
@@ -5140,16 +5143,22 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const tabSignal = tabRenderScope.spawn('render-calls');
     content.replaceChildren(loadingState(text('呼び出し関係を集めています…', 'Mapping calls…')));
     try {
-      await app.ensureProgram();
+      // REG-INTERACTIVE-GRAPH: while indexing, show the same local edges
+      // as xrefs, then replace the view when the whole graph is published.
+      const indexing = app.programBusy;
+      const preview = indexing && !app.program && app.localCallGraph
+        ? await app.localCallGraph(addr, { signal:tabSignal }) : null;
+      if (!preview) await app.ensureProgram({ signal:tabSignal });
+      const program = preview?.program ?? app.program;
       if (!viewCurrent() || tabSignal.aborted) return;
-      if (!app.program || app.program.unsupported || (app.program.graphCompleteness && !app.program.graphCompleteness.supported)) {
+      if (!program || program.unsupported || (program.graphCompleteness && !program.graphCompleteness.supported)) {
         content.replaceChildren(emptyState(
           text('呼び出し関係を構築できません', 'Call graph unsupported'),
           text('このアーキテクチャまたはフォーマットではプログラム全体の呼び出し索引に対応していません。', 'Whole-program call index is not supported for this architecture or format.'),
         ));
         return;
       }
-      const graph = callGraph(app.program, app.symbols, addr, {
+      const graph = callGraph(program, app.symbols, addr, {
         depth: callDepth, limit: 8, label: (a) => functionName(app, a),
         // A caller whose function start is unknown is drawn at its call site.
         // Name it like the Callers list does, never as a made-up sub_ function.
@@ -5215,8 +5224,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         } catch { recordFallback('product-base:catch_L4106'); }
         return null;
       };
-      const { paths, complete } = findEntryPaths(app.program, nameOf, addr);
-      if (!paths.length) {
+      const { paths, complete } = findEntryPaths(program, nameOf, addr);
+      if (!paths.length && !preview) {
         origin.body.append(h('p', 'ui-sub', text('入口までの道は見つかりませんでした。', 'No path from a known entry point.')));
       } else {
         for (const path of paths) {
@@ -5240,12 +5249,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       disposeGraphWraps();
 
       const listsGrid = h('div', 'ui-card-grid ui-call-summary');
-      const rawCallers = typeof app.program.callersOf === 'function' ? (app.program.callersOf(addr, callersLimit + 1) || []) : [];
+      const rawCallers = typeof program.callersOf === 'function' ? (program.callersOf(addr, callersLimit + 1) || []) : [];
       const callersTruncated = rawCallers.length > callersLimit;
       const callers = callersTruncated ? rawCallers.slice(0, callersLimit) : rawCallers;
       const fnInfo = app.symbols?.functionAt?.(addr) || null;
-      const rawCallees = typeof app.program.calleesOf === 'function'
-        ? (app.program.calleesOf(fnInfo?.start ?? addr, fnInfo?.end ?? null, calleesLimit + 1) || [])
+      const rawCallees = typeof program.calleesOf === 'function'
+        ? (program.calleesOf(fnInfo?.start ?? addr, fnInfo?.end ?? null, calleesLimit + 1) || [])
         : [];
       const calleesTruncated = rawCallees.length > calleesLimit;
       const callees = calleesTruncated ? rawCallees.slice(0, calleesLimit) : rawCallees;
@@ -5265,7 +5274,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         body.append(expand);
       };
       const callersCard = card(text(`呼び出し元（${callers.length}${callersTruncated ? '+' : ''}）`, `Callers (${callers.length}${callersTruncated ? '+' : ''})`));
-      if (!callers.length) {
+      if (!callers.length && !preview) {
         callersCard.body.append(h('p', 'ui-sub', text('呼び出し元は見つかりませんでした。', 'No callers found.')));
         // REG-CALLS-OBJC-NONE: "no callers" for -[AppController application:…]
         // read as dead code; a message send never appears as a direct call.
@@ -5296,7 +5305,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         }
       }
       const calleesCard = card(text(`呼び出し先（${callees.length}${calleesTruncated ? '+' : ''}）`, `Callees (${callees.length}${calleesTruncated ? '+' : ''})`));
-      if (!callees.length) {
+      if (!callees.length && !preview) {
         calleesCard.body.append(h('p', 'ui-sub', text('呼び出し先は見つかりませんでした。', 'No callees found.')));
       } else {
         if (calleesTruncated) {
@@ -5326,6 +5335,16 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       // REG-UI-CALLS-VIEW: repeated entry steps left no graph visible on phones.
       shell.classList.add('ui-calls');
       shell.append(listsGrid, origin.root, callsActions, trackGraphWrap(renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('calls') })), graphLegend('call'));
+      if (preview) {
+        const hint = h('p', 'ui-hint', text('索引作成中です。現在の領域の結果を表示しています。', 'Indexing is in progress. Showing local results.'));
+        shell.prepend(hint);
+        const refresh = () => {
+          if (!viewCurrent() || tabSignal.aborted) return;
+          if (app.program) void renderCalls();
+          else hint.textContent = text('全体の索引を取得できません。現在の領域の結果のみ表示しています。', 'The full index is unavailable. Showing local results only.');
+        };
+        indexing.then(refresh, refresh);
+      }
       content.replaceChildren(shell);
     } catch (err) {
       if (tabSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
@@ -6130,6 +6149,7 @@ const DECOMPILE_WARNING_TEXT = [
   // as a call. The IR flag records an unproven forwarded return.
   [/^dropped-tail-call$/, () => ['末尾の呼び出しで、戻り値がどう引き継がれるか確認できません。', 'How the tail call forwards its return value is uncertain.']],
   [/^cfg-incomplete$/, () => ['関数の流れを最後まで追えず、出ていない処理があります。', 'The control flow is incomplete; some code is missing.']],
+  [/^wasm-style-skipped:work-budget$/, () => ['整形の処理上限に達したため、エンジンの出力をそのまま表示しています。', 'Formatting exceeded its work budget. Showing the original engine output.']],
   [/^output-truncated$/, () => ['長すぎるため、途中までの表示です。', 'The output was cut off because it is too long.']],
 ];
 

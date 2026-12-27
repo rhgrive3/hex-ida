@@ -2641,3 +2641,86 @@ test('REG-FIELD-PACKET: automatic field pages carry native group positions acros
   backend.call = async () => structuredClone(packet);
   await assert.rejects(backend.fieldAccessMany(1,offsets,true), {code:'AUTO_WASM_REQUIRED'});
 });
+
+test('REG-INTERACTIVE-GRAPH: the classic worker services reads before resuming the same WASM scan', async () => {
+  const worker = createClassicLegacyWorker();
+  worker.sandbox.__HEX_ENGINE_BRIDGE__ = await import('../js/core/hex-engine-bridge.js');
+  const code = new Uint32Array(3 * 65536).fill(0xd503201f);
+  for (let i = 0; i < code.length; i += 32) code.set([0x94000002, 0x10000001], i);
+  const file = makeFileFromBytes('preempt.bin', new Uint8Array(code.buffer));
+  const region = {
+    id:'text', section:'__text', segment:'__TEXT', fileOffset:0n,
+    vmAddr:0x1000n, size:BigInt(file.size), exec:true, zerofill:false,
+  };
+  await setupWorkerWithRegions(worker, { file, regions:[region] });
+  const request = { regionId:region.id, autoWasm:true };
+  const expected = await worker.call('scanProgram', request);
+  const signal = (paused, epoch = 1) => worker.sandbox.onmessage({ data:{ t:'indexPriority', paused, epoch } });
+  const ready = Promise.withResolvers(), progress = [];
+  const post = worker.sandbox.postMessage;
+  worker.sandbox.postMessage = msg => {
+    if (msg.t === 'scanProgress') {
+      progress.push(msg.done);
+      if (progress.length === 1) { signal(true); ready.resolve(); }
+    }
+    post(msg);
+  };
+  const indexing = worker.call('scanProgram', { ...request, analysisPriority:'background' });
+  await Promise.race([ready.promise, indexing.then(() => assert.fail('scan never yielded'))]);
+  try {
+    await signal(false, 0); // a delayed resume for the previous file
+    const read = await worker.call('readAt', { addr:region.vmAddr, len:8 });
+    assert.deepEqual([...read.bytes], [...new Uint8Array(code.buffer, 0, 8)]);
+    assert.deepEqual(progress, [256 * 1024]);
+  } finally {
+    await signal(false);
+  }
+  const resumed = await indexing;
+  assert.deepEqual(progress, [256 * 1024, 512 * 1024, file.size]);
+  assert.deepEqual(resumed, expected);
+  assert.equal(resumed.callCount, code.length / 32);
+  assert.equal(resumed.refCount, code.length / 32);
+});
+
+test('REG-INTERACTIVE-GRAPH: small interactive scans avoid a parked legacy WASM session', async t => {
+  const { Backend } = await import('../js/backend.js');
+  const bridge = await import('../js/core/scan-worker-bridge.js');
+  const words = new Uint32Array([0x94000002, 0x10000001, RET]);
+  const file = makeFileFromBytes('small.bin', new Uint8Array(words.buffer));
+  const region = { id:'text', section:'__text', vmAddr:0x1000n, fileOffset:0n, size:BigInt(file.size), exec:true };
+  const backend = new Backend({ scanWorkerFactory:() => {
+    const worker = createVmScanWorker();
+    worker.ctx.Words.setWasmBridge(bridge);
+    return worker;
+  } });
+  t.after(() => backend.dispose());
+  const started = Promise.withResolvers();
+  backend.file = file;
+  backend.formatId = 'macho';
+  backend._activeMachArchitecture = 'arm64';
+  backend.legacyWorker = {
+    terminate() {},
+    postMessage(msg) {
+      const reply = result => this.onmessage({ data:{ t:'ok', id:msg.id, epoch:msg.epoch, result } });
+      if (msg.t === 'getScanMeta') reply({ region, functionStarts:[region.vmAddr], stringRanges:[] });
+      if (msg.t === 'scanProgram') {
+        if (msg.analysisPriority === 'background') started.resolve(reply);
+        else throw new Error('the paused session still owns this worker');
+      }
+    },
+  };
+  const background = backend.scanProgram(region.id, null, { analysisPriority:'background', autoWasm:true });
+  const finish = await started.promise;
+  backend.setIndexPriority(true);
+  try {
+    const result = await backend.scanProgram(region.id, null, { analysisPriority:'interactive', autoWasm:true });
+    assert.equal(result.callCount, 1);
+    assert.equal(result.callTo[0], 0x1008n);
+    assert.equal(result.refCount, 1);
+    assert.equal(result.refTo[0], 0x1004n);
+  } finally {
+    backend.setIndexPriority(false);
+    finish({ ok:true });
+    assert.deepEqual(await background, { ok:true });
+  }
+});

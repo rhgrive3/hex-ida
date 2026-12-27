@@ -588,7 +588,8 @@ export class Backend {
     const uiEpoch = this.gen;
     const transportEpoch = this.transportEpoch;
     const promise = new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, uiEpoch, transportEpoch, workerName, onProgress });
+      const indexing = workerName === 'legacy' && t === 'scanProgram' && payload.analysisPriority === 'background';
+      this.pending.set(id, { resolve, reject, uiEpoch, transportEpoch, workerName, onProgress, indexing });
       try {
         this._worker(workerName).postMessage({ ...payload, t, id, requestId: id, epoch: transportEpoch }, transfer || []);
       } catch (error) {
@@ -625,7 +626,17 @@ export class Backend {
     this._disasmPending.clear();
   }
 
+  setIndexPriority(paused) {
+    // Priority is a scheduling hint only. Do not create a worker, allocate a
+    // request id, or change ownership of an in-flight scan to deliver it.
+    this._indexPaused = paused;
+    try { this._legacyWorker?.postMessage({ t:'indexPriority', epoch:this.transportEpoch, paused }); }
+    catch (error) { console.warn('[backend] index priority unavailable', error); }
+    this._scanPool?.setIndexPriority?.(paused);
+  }
+
   _cancelTransport(epoch, openOutcome = null) {
+    this._indexPaused = false;
     for (const worker of [this._legacyWorker, this._platformWorker]) {
       if (!worker) continue;
       try { worker.postMessage({ t: 'cancel', epoch, ...(openOutcome ? { openOutcome } : {}) }); }
@@ -642,6 +653,7 @@ export class Backend {
     const previousScanEpoch = this._scanEpoch;
     this._scanEpoch++;
     this._scanPool?.cancelEpoch(previousScanEpoch);
+    this._scanPool?.setIndexPriority?.(false);
     const stale = [];
     for (const [id, pending] of this.pending) {
       if (pending.uiEpoch === this.gen) continue;
@@ -678,6 +690,7 @@ export class Backend {
     }
     this._cancelTransport(previousTransportEpoch, superseded ? 'rollback' : null);
     this._scanPool?.cancelEpoch(previousScanEpoch);
+    this._scanPool?.setIndexPriority?.(false);
     const assertCurrent = () => {
       if (this._opening !== opening || this.transportEpoch !== openTransportEpoch) throw new StaleRequestError();
     };
@@ -1310,6 +1323,7 @@ export class Backend {
         maxWorkers: computeMaxScanWorkers({ document: { hidden: false } }),
         workerFactory: this._scanWorkerFactory || undefined,
       });
+      if (this._indexPaused) this._scanPool.setIndexPriority(true);
     }
     return this._scanPool;
   }
@@ -1458,6 +1472,9 @@ export class Backend {
     if (this.disposed) return rejectedDisposedRequest();
     const effectiveArch = this._resolveScanEffectiveArch(limits);
     const payload = { regionId, ...limits };
+    const background = limits.analysisPriority === 'background';
+    if (background) payload.priority = 'background';
+    const priority = background ? -1 : 1;
     if (this.formatId === 'macho' && effectiveArch) {
       if (!isLegacyMachArchitecture(effectiveArch)) {
         return this._callTo('platform', 'scanProgram', payload, null, onProgress);
@@ -1512,25 +1529,29 @@ export class Backend {
       // REG-MACHO-OBJECT-BRANCH26: parallel scan tasks receive raw words
       // but no Mach-O relocation metadata. Use the relocation-aware streaming
       // worker for a section with a relocated branch, before scheduling tasks.
-      if (!region || meta.hasDataInCode || meta.hasObjectBranchRelocations || !Number.isFinite(regionSize) || regionSize < thresholdBytes) {
+      if (!region || meta.hasDataInCode || meta.hasObjectBranchRelocations || !Number.isSafeInteger(regionSize) || regionSize < 4) {
         return await runLegacyFallback();
       }
 
       const isMobile = isMobileDevice();
       const maxWorkers = computeMaxScanWorkers();
-      if (maxWorkers < 2) {
-        return await runLegacyFallback();
-      }
-
-      const chunks = planProgramChunks({
+      let chunks = planProgramChunks({
         region,
         functionStarts: meta.functionStarts,
         maxWorkers,
         isMobile,
         parallelThresholdBytes: thresholdBytes,
       });
-      if (!Array.isArray(chunks) || chunks.length < 2) {
-        return await runLegacyFallback();
+      if (chunks.length < 2) {
+        // REG-INTERACTIVE-GRAPH (scan-parallel-equivalence.test.mjs):
+        // even a 12-byte foreground scan cannot acquire the single WASM
+        // session held by a paused legacy scan. Use one independent worker
+        // without inventing a split or discarding the background cursor.
+        const busy = limits.analysisPriority === 'interactive' && this._indexPaused
+          && [...this.pending.values()].some(request => request.indexing);
+        if (!busy) return await runLegacyFallback();
+        chunks = [{ chunkIndex:0, chunkStart:0, chunkEnd:regionSize - regionSize % 4,
+          wordBase:0, functionStarts:meta.functionStarts }];
       }
 
       const pool = this._ensureScanPool();
@@ -1567,8 +1588,9 @@ export class Backend {
       setActiveChild(cancelStage1);
       for (const chunk of chunks) {
         const job = pool.runTask({
-          t: 'scanStage1',
+          t: 'scanStage1', priority,
           payload: {
+            background,
             ...(limits.autoWasm ? { autoWasm:true } : {}),
             file: sourceFile,
             region,
@@ -1681,8 +1703,9 @@ export class Backend {
         const wavePromises = waveChunks.map((chunk) => {
           const s1 = stage1Results[chunk.chunkIndex];
           const job = pool.runTask({
-            t: 'scanProgramChunk',
+            t: 'scanProgramChunk', priority,
             payload: {
+              background,
               ...(limits.autoWasm ? { autoWasm:true } : {}),
               file: sourceFile,
               region,

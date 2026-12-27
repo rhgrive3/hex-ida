@@ -300,14 +300,38 @@ export class ScanWorkerPool {
     return this.maxWorkers;
   }
 
+  _pauseIndexJob(entry, paused) {
+    const job = entry.currentJob;
+    if (!job?.payload.background || job.settled || job.paused === paused) return;
+    job.paused = paused;
+    try { entry.worker.postMessage({ t:'indexPriority', id:job.id, paused }); }
+    catch (error) { this._onWorkerError(entry, { error }); }
+  }
+
+  setIndexPriority(paused) {
+    if (!!this.indexPaused === paused) return;
+    this.indexPaused = paused;
+    for (const entry of [...this._workers]) this._pauseIndexJob(entry, paused);
+    this._pump();
+  }
+
   _pump() {
     if (this.disposed) return;
     const cap = this._effectiveWorkerCap();
 
     while (this._queue.length > 0) {
+      if (this.indexPaused && this._queue[0].payload.background) break;
       let entry = this._findIdleWorker();
       if (!entry) {
-        if (this._workers.size >= cap) break;
+        if (this._workers.size >= cap) {
+          // REG-INTERACTIVE-GRAPH (interactive-graph.test.mjs): parking
+          // every slot would deadlock an xref waiting for this pool. Let
+          // one chunk finish only if no worker can already make progress.
+          if (this.indexPaused && [...this._workers].every(w => w.currentJob?.paused)) {
+            this._pauseIndexJob(this._workers.values().next().value, false);
+          }
+          break;
+        }
         entry = this._spawnWorker();
         if (!entry) break;
       }

@@ -416,7 +416,7 @@ export function normalizeStackSlotAliases(inputLines, options = {}) {
 
 // REG-IDA-LIFT-DECISION: use the same bounded scanner for automatic output
 // and the stack-frame compatibility route. Forced JS remains a parity oracle.
-function shouldLift(text,options) {
+function liftDecision(text,options) {
   const native=liftHintWasm([text],false,options);
   if (native!=null) return native;
   if (options?.autoWasm) autoWasmRequired('ida_lift','hex_ida_cleanup');
@@ -649,11 +649,11 @@ function tryWasmDecompile(model, opts) {
   let finalPseudocode = wasmRes.pseudocode;
   let finalLines = wasmRes.lines;
   let finalSourceMap = wasmRes.sourceMap;
-  if (
-    opts?.preserveRegisterLevel !== true
+  const lift = opts?.preserveRegisterLevel !== true
     && typeof wasmRes.pseudocode === 'string'
-    && shouldLift(wasmRes.pseudocode,opts)
-  ) {
+    && liftDecision(wasmRes.pseudocode,opts);
+  if (lift === 'work-budget') skippedStyle = lift;
+  if (lift === true) {
     try {
       const inputLines = Array.isArray(wasmRes.lines) && wasmRes.lines.length > 0
         ? wasmRes.lines

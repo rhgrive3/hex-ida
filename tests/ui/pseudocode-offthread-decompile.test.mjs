@@ -15,6 +15,12 @@ function renderPseudocodeTabSource() {
   return productBase.slice(start, end);
 }
 
+test('REG-LIGHTNINGCSS-STYLE: neither display path retries a declined lift on the main thread', () => {
+  assert.match(renderPseudocodeTabSource(), /idaStyle:\s*!res\.value\.warnings\?\.includes\('wasm-style-skipped:work-budget'\)/);
+  assert.match(productBase, /if \(cleanViewOn && !out\.warnings\?\.includes\('wasm-style-skipped:work-budget'\)\)/);
+  assert.match(productBase, /Formatting exceeded its work budget\. Showing the original engine output\./);
+});
+
 test('the query adapter lets the JS fallback run off the main thread, with the view\'s AbortSignal', () => {
   const start = adapter.indexOf('async decompile(_snapshot, id, options = {}) {');
   const end = adapter.indexOf('async translationUnit(', start);

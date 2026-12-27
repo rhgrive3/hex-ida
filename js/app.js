@@ -3076,7 +3076,7 @@ export class App {
             // Retry stale symbols only while the same file and slice are open.
             const { ensureCurrentProgram } = await import('./analysis/shared-app-artifacts.js');
             program = await ensureCurrentProgram(this, {
-              autoWasm:true, signal,
+              autoWasm:true, signal, priority:'background',
               onProgress: (p) => {
                 if (signal?.aborted || !isCurrent()) return;
                 onProgress?.({ completed: p?.done ?? 0, total: p?.all ?? 0 });

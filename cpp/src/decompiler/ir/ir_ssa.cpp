@@ -3093,6 +3093,11 @@ HexStatus build_arm64_ssa(
   uint8_t* term_mask = hex::arena_alloc_zeroed<uint8_t>(arena, nb);
   if (!out->succ_off || !out->succ_dst || !term_mask) return HEX_ERR_OOM;
 
+  // REG-SWITCH-FANOUT (test_arm64_ir_ssa_native): 8192 cases, 256
+  // destinations. Keep first-occurrence order without rescanning the growing
+  // successor list. tmp_start is dead after the copy to blk_start above.
+  uint32_t* switch_seen = tmp_start;
+  for (uint32_t b = 0; b < real_nb; ++b) switch_seen[b] = UINT32_MAX;
   uint32_t edge_cnt = 0u;
   out->succ_off[0] = 0u;
   for (uint32_t b = 0u; b < nb; ++b) {
@@ -3133,7 +3138,10 @@ HexStatus build_arm64_ssa(
       if (sh && sh->target_idxs && sh->target_count > 0u) {
         for (uint32_t k = 0u; k < sh->target_count; ++k) {
           if (sh->target_idxs[k] < word_count) {
-            push_unique_succ(static_cast<int32_t>(out->insn_to_blk[sh->target_idxs[k]]));
+            const uint32_t dst = out->insn_to_blk[sh->target_idxs[k]];
+            if (switch_seen[dst] == b) continue;
+            switch_seen[dst] = b;
+            out->succ_dst[edge_cnt++] = static_cast<int32_t>(dst);
           }
         }
       }

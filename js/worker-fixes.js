@@ -608,6 +608,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
         const block=buf.byteOffset%4?buf.slice(i,i+n*4):buf.subarray(i,i+n*4);
         consume(new Uint32Array(block.buffer,block.byteOffset,n),false);
         await pause();
+        await globalThis.HexScanCore?.indexCheckpoint?.(() => cancelled(requestId,epoch));
       }
     }
     consume(new Uint32Array(),true);

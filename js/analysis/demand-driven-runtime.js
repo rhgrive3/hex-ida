@@ -1,4 +1,5 @@
 import { AnalysisQueryAPI } from './query/api.js';
+import { interactiveQuery } from './interactive-priority.js';
 import { waitForAppDependency } from './producer-wait.js';
 import { createAppAnalysisQueryAdapter as createBaseQueryAdapter } from './query/app-adapter.js';
 import { createBinaryIdFromDigest } from '../core/identity/index.js';
@@ -576,6 +577,15 @@ function installCancellableFunctionDiscovery(app) {
           observers:new Set(),
         };
         entry.promise = (async () => {
+          // REG-DISCOVERY-OWNER (interactive-graph.test.mjs): replacing the
+          // SymbolIndex need not advance the epoch. A late producer must
+          // never send the detached index back to the viewer.
+          const assertCurrent = () => {
+            if (app.symbols !== symbols || epoch !== demandAnalysisEpoch(app)
+              || !sameDemandArtifactOrSettled(artifact, demandArtifactIdentity(app))) {
+              throw Object.assign(new Error('stale function discovery'), { stale:true });
+            }
+          };
           let remaining = Math.max(0, 400_000 - Math.min(400_000, symbols.functionCount || 0));
           let remainingBytes = unique.reduce((sum, item) => sum + BigInt(item.size), 0n);
           const results = [], reasons = [];
@@ -590,7 +600,7 @@ function installCancellableFunctionDiscovery(app) {
           };
           for (let index = 0; index < unique.length; index++) {
             abortIfNeeded(producerController.signal);
-            if (epoch !== demandAnalysisEpoch(app) || !sameDemandArtifactOrSettled(artifact, demandArtifactIdentity(app))) throw Object.assign(new Error('stale function discovery'), { stale:true });
+            assertCurrent();
             const item = unique[index], size = BigInt(item.size);
             const share = remaining > 0 && remainingBytes > 0n
               ? Math.max(1, Math.min(remaining, Number((BigInt(remaining) * size + remainingBytes - 1n) / remainingBytes)))
@@ -615,7 +625,7 @@ function installCancellableFunctionDiscovery(app) {
               // A cancelled worker can still finish before its cancel message
               // arrives. Never publish that result to the live SymbolIndex.
               abortIfNeeded(producerController.signal);
-              if (epoch !== demandAnalysisEpoch(app) || !sameDemandArtifactOrSettled(artifact, demandArtifactIdentity(app))) throw Object.assign(new Error('stale function discovery'), { stale:true });
+              assertCurrent();
               if (result?.starts?.length) {
                 symbols.addFunctions(result.starts, { source:'heuristic', confidence:0.55, confirmed:false });
                 symbols.guessed = true;
@@ -631,7 +641,7 @@ function installCancellableFunctionDiscovery(app) {
             remainingBytes -= size;
           }
           abortIfNeeded(producerController.signal);
-          if (epoch !== demandAnalysisEpoch(app) || !sameDemandArtifactOrSettled(artifact, demandArtifactIdentity(app))) throw Object.assign(new Error('stale function discovery'), { stale:true });
+          assertCurrent();
           const complete = results.length === unique.length && results.every((item) => item.complete === true);
           const coverage = await executableByteCoverage({
             regions:unique,
@@ -662,7 +672,7 @@ function installCancellableFunctionDiscovery(app) {
           // while the old read is in flight; only the current epoch may
           // publish functionDiscovery (#9219).
           abortIfNeeded(producerController.signal);
-          if (epoch !== demandAnalysisEpoch(app) || !sameDemandArtifactOrSettled(artifact, demandArtifactIdentity(app))) throw Object.assign(new Error('stale function discovery'), { stale:true });
+          assertCurrent();
           symbols.functionDiscovery = {
             complete, attempted:true, regionSetKey, discoveryKey, autoWasm, regions:results,
             reasons:[...new Set(reasons)], capped:results.some((item) => item.capped), coverage,
@@ -744,7 +754,9 @@ function installDemandQueryAPI(app, recognitionVersion) {
     }
     return waitForShared(entry, options.signal ?? null);
   };
-  const localProgram = async (id, kind, options = {}) => {
+  const localProgram = (id, kind, options = {}) =>
+    interactiveQuery(app, options, () => buildLocalProgram(id, kind, options));
+  const buildLocalProgram = async (id, kind, options) => {
     abortIfNeeded(options.signal); const address = addressOf(id); if (address == null) return { program:null, reason:'function-address-invalid', scannedRegionIds:[], unscannedRegionIds:[] };
     const { allRegions, target, local, unscanned } = localRegionPlan(app, address, kind);
     if (!local.length) return { program:null, reason:'program-region-unavailable', scannedRegionIds:[], unscannedRegionIds:allRegions.map((r) => r.id) };
@@ -781,9 +793,15 @@ function installDemandQueryAPI(app, recognitionVersion) {
     }
     return built;
   };
+  // Calls and xrefs share the same cancellable region scan. This view
+  // never replaces the canonical graph or its completeness metadata.
+  app.localCallGraph = (address, options) => localProgram(address, 'callers', options);
   const graphUnsupported = (program) => program?.unsupported === true || (program?.graphCompleteness && (!program.graphCompleteness.supported || program.graphCompleteness.unsupported));
   const adapter = {
     ...base,
+    decompile(snapshot, id, options = {}) {
+      return interactiveQuery(app, options, () => base.decompile(snapshot, id, options));
+    },
     async currentIdentity(options = {}) {
       const identity = await base.currentIdentity(options);
       return { ...identity, artifactVersions:{ ...(identity.artifactVersions || {}), demandQueryRuntime:RUNTIME_VERSION, recognitionInputs:recognitionVersion() } };

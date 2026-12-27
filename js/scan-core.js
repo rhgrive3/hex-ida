@@ -10,6 +10,23 @@
   'use strict';
 
   const STREAM_SCAN_BLOCK = 4 * 1024 * 1024;
+  // REG-INTERACTIVE-GRAPH (tests/interactive-graph.test.mjs): checkpoint
+  // only between owned pages. No borrowed WASM views survive the wait.
+  const INDEX_PAGE = 256 * 1024;
+  let paused = false;
+  const waiters = new Set();
+  function setIndexPaused(value) {
+    paused = value;
+    wakeIndex();
+  }
+  function wakeIndex() {
+    for (const resolve of waiters) resolve();
+    waiters.clear();
+  }
+  async function indexCheckpoint(isCancelled) {
+    while (paused && !isCancelled?.()) await new Promise(resolve => waiters.add(resolve));
+  }
+
   const PAIR_WINDOW = Number.MAX_SAFE_INTEGER;
   const MAX_EDGES = 8_000_000;
   const MAX_REFS = 8_000_000;
@@ -386,8 +403,9 @@
     // AND cross-chunk forward branch/call targets (~98% non-branch words skipped
     // without BigInt allocation).
     while (pos < chunkEnd) {
-      if (isCancelled && isCancelled()) return { cancelled: true, __transfer: [] };
-      const want = Math.min(STREAM_SCAN_BLOCK, chunkEnd - pos);
+      if (ctx.background) await indexCheckpoint(isCancelled);
+      if (isCancelled?.()) return { cancelled:true, __transfer:[] };
+      const want = Math.min(ctx.background ? INDEX_PAGE : STREAM_SCAN_BLOCK, chunkEnd - pos);
       const blk = await readBlock(pos, want);
       if (isCancelled?.()) return { cancelled:true, __transfer:[] };
       if (blk.length < 4) break;
@@ -495,8 +513,9 @@
       pos = chunkStart;
 
       while (pos < chunkEnd && rangeIdx < activeRanges.length) {
-        if (isCancelled && isCancelled()) return { cancelled: true, __transfer: [] };
-        const want = Math.min(STREAM_SCAN_BLOCK, chunkEnd - pos);
+        if (ctx.background) await indexCheckpoint(isCancelled);
+        if (isCancelled?.()) return { cancelled:true, __transfer:[] };
+        const want = Math.min(ctx.background ? INDEX_PAGE : STREAM_SCAN_BLOCK, chunkEnd - pos);
         while (rangeIdx < activeRanges.length && activeRanges[rangeIdx].end <= pos) rangeIdx++;
         if (rangeIdx >= activeRanges.length) break;
         if (activeRanges[rangeIdx].start >= pos + want) {
@@ -865,8 +884,9 @@
     if (session) {
       try {
         for (let pos = chunkStart; pos < chunkEnd && !budgetCapped;) {
+          if (ctx.background) await indexCheckpoint(isCancelled);
           if (isCancelled?.()) return { cancelled:true, __transfer:[] };
-          const want = Math.min(STREAM_SCAN_BLOCK, chunkEnd - pos);
+          const want = Math.min(ctx.background ? INDEX_PAGE : STREAM_SCAN_BLOCK, chunkEnd - pos);
           const blk = await readBlock(pos, want);
           if (isCancelled?.()) return { cancelled:true, __transfer:[] };
           const n = Math.floor(blk.length / 4);
@@ -925,8 +945,9 @@
       let pos = chunkStart;
 
       while (pos < chunkEnd && !budgetCapped) {
-        if (isCancelled && isCancelled()) return { cancelled: true, __transfer: [] };
-        const want = Math.min(STREAM_SCAN_BLOCK, chunkEnd - pos);
+        if (ctx.background) await indexCheckpoint(isCancelled);
+        if (isCancelled?.()) return { cancelled:true, __transfer:[] };
+        const want = Math.min(ctx.background ? INDEX_PAGE : STREAM_SCAN_BLOCK, chunkEnd - pos);
         const blk = await readBlock(pos, want);
         if (blk.length < 4) break;
         const n = Math.floor(blk.length / 4);
@@ -1487,6 +1508,7 @@
   }
 
   global.HexScanCore = Object.freeze({
+    INDEX_PAGE, setIndexPaused, wakeIndex, indexCheckpoint,
     STREAM_SCAN_BLOCK,
     PAIR_WINDOW,
     WRITES_LOW_REG,

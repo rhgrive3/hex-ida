@@ -1,7 +1,7 @@
 'use strict';
 
 /* #2117: extend the #1900 backward-loop prepass to unconditional direct B edges. */
-async function __backwardLoopEntryKills(region, requestId, epoch, autoWasm = false) {
+async function __backwardLoopEntryKills(region, requestId, epoch, autoWasm = false, background = false) {
   const Words = globalThis.Words;
   const entries = new Map();
   const total = Number(region?.size ?? 0n);
@@ -25,7 +25,7 @@ async function __backwardLoopEntryKills(region, requestId, epoch, autoWasm = fal
   if (globalThis.HexScanCore?.scanStage1Chunk && vmAddr >= 0n && vmEnd <= 0xffffffffffffffffn) {
     const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await Words.initWasmBridge?.();
     const result = await globalThis.HexScanCore.scanStage1Chunk({
-      bridge, autoWasm, region, chunkStart:0, chunkEnd:total,
+      bridge, autoWasm, background, region, chunkStart:0, chunkEnd:total,
       functionStarts:starts,
       isCancelled:() => cancelled(requestId, epoch),
       readBlock:(pos, len) => reader(region.fileOffset + BigInt(pos), len),

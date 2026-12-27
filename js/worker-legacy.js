@@ -89,7 +89,13 @@ self.onmessage = async (e) => {
     if (msg.id != null) post({ t: 'err', id: msg.id, epoch: msg.epoch, error: 'Invalid request.' });
     return;
   }
+  if (msg.t === 'indexPriority') {
+    if (msg.epoch === currentEpoch) globalThis.HexScanCore?.setIndexPaused?.(msg.paused === true);
+    return;
+  }
   if (msg.t === 'cancel' || msg.t === 'cancelSearch') {
+    if (msg.requestId == null && msg.epoch === currentEpoch) globalThis.HexScanCore?.setIndexPaused?.(false);
+    else globalThis.HexScanCore?.wakeIndex?.();
     if (msg.openOutcome === 'rollback' || msg.openOutcome === 'commit') {
       if (stagedOpen && msg.epoch === stagedOpen.epoch) {
         if (msg.openOutcome === 'commit') committedEpoch = msg.epoch;
@@ -126,6 +132,7 @@ self.onmessage = async (e) => {
       else post({ t: 'fatal', error: 'Stale analysis request.' });
       return;
     }
+    globalThis.HexScanCore?.setIndexPaused?.(false);
     currentEpoch = reqEpoch;
     latestOpen = scheduledEntry;
   }
@@ -1973,6 +1980,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
 
   const maybeYield = createYielder(16);
   while (pos < total) {
+    if (autoWasm) await globalThis.HexScanCore?.indexCheckpoint?.(() => cancelled(requestId, epoch));
     if (cancelled(requestId, epoch)) return { starts: [], cancelled: true };
     const want = Math.min(STREAM_SCAN_BLOCK, total - pos);
     const blk = await readScanBlock(region.fileOffset + BigInt(pos), want);
@@ -1983,6 +1991,8 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
       if (cancelled(requestId, epoch)) return { starts: [], cancelled: true };
       if (autoWasm) {
         consumeEvents(events, dv, pos + base * 4);
+        await maybeYield();
+        await globalThis.HexScanCore?.indexCheckpoint?.(() => cancelled(requestId, epoch));
       } else for (let row = 0; row < length; row++) {
         const header = events ? events[row * 2] : 0;
         const i = base + (events ? header & 0xffff : row);
@@ -2427,8 +2437,13 @@ function functionStartsForRegion(region) {
  *
  * Capstone は通さない。逆アセンブルより桁違いに速いので、数十 MB でも一気に走る。
  */
-async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, kindLimit, autoWasm = false }, region = regions.get(regionId), entryKills = null, programRanges = null) {
+async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, kindLimit, autoWasm = false, analysisPriority }, region = regions.get(regionId), entryKills = null, programRanges = null) {
   if (!region) throw new Error('Unknown region.');
+  const background = analysisPriority === 'background';
+  if (background) {
+    await globalThis.HexScanCore?.indexCheckpoint?.(() => cancelled(requestId, epoch));
+    if (cancelled(requestId, epoch)) return { cancelled:true, __transfer:[] };
+  }
   const total = Number(region.size);
   const words = Math.floor(total / 4);
   const capOf=(value,hard)=>value==null?hard:Math.max(0,Math.min(hard,Math.floor(Number(value)||0)));
@@ -2514,8 +2529,9 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
     const filterMemWriteStrings = inlineStringRefFilter && stringRanges && stringRanges.length > 0;
     try {
       while (pos < total) {
+        if (background) await globalThis.HexScanCore?.indexCheckpoint?.(() => cancelled(requestId, epoch));
         if (cancelled(requestId, epoch)) return { cancelled: true, __transfer: [] };
-        const want = Math.min(STREAM_SCAN_BLOCK, total - pos);
+        const want = Math.min(background ? (globalThis.HexScanCore?.INDEX_PAGE ?? STREAM_SCAN_BLOCK) : STREAM_SCAN_BLOCK, total - pos);
         const blk = await readScanBlock(region.fileOffset + BigInt(pos), want);
         if (blk.length < 4) break;
         const n = Math.floor(blk.length / 4);
@@ -3935,6 +3951,7 @@ async function classifyExecutableCoverage({ gaps, regionIds, endian = 'little', 
 
     let cursor = alignedStart;
     while (cursor < alignedEnd) {
+      await globalThis.HexScanCore?.indexCheckpoint?.(() => cancelled(requestId, epoch));
       if (cancelled(requestId, epoch)) return { spans, cancelled: true };
       const hit = resolveAt(cursor);
       if (!hit) {
@@ -3953,7 +3970,7 @@ async function classifyExecutableCoverage({ gaps, regionIds, endian = 'little', 
 
       if (availBytes >= 4n) {
         const alignedSubEnd = availEnd - (availBytes & 3n);
-        const take = Math.min(STREAM_SCAN_BLOCK, Number(alignedSubEnd - cursor));
+        const take = Math.min(globalThis.HexScanCore?.INDEX_PAGE ?? STREAM_SCAN_BLOCK, Number(alignedSubEnd - cursor));
         const blk = await readScanBlock(hit.offset, take);
         if (blk.length === take) {
           classifySliceWords(blk, 0, take, cursor);

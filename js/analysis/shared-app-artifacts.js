@@ -4,6 +4,7 @@ import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from '../progra
 import { investigationServiceFor } from './investigation-service.js';
 import { buildNoreturnContinuationProposal } from './discovery/noreturn-refinement.js';
 import { commitFunctionTopologyRefinement } from './discovery/topology-refinement-transaction.js';
+import { waitForInteractive } from './interactive-priority.js';
 
 const INSTALL_VERSION = 'shared-app-artifacts/v3';
 const STRING_ENTRIES = new WeakMap();
@@ -325,7 +326,7 @@ function boundedRefCount(scan) {
   const requested = Number.isSafeInteger(scan?.refCount) ? scan.refCount : (scan?.refTo?.length || 0);
   return Math.max(0, Math.min(requested, scan?.refFrom?.length || 0, scan?.refTo?.length || 0, scan?.refKind?.length || 0));
 }
-async function accumulateGlobalRefs(counts, scan, ranges, { signal = null, yieldEvery = null, autoWasm = false } = {}) {
+async function accumulateGlobalRefs(counts, scan, ranges, { signal = null, yieldEvery = null, autoWasm = false, backgroundApp = null } = {}) {
   const count = boundedRefCount(scan);
   if (!ranges?.length) {
     if (count > 0) throwIfAborted(signal);
@@ -347,7 +348,10 @@ async function accumulateGlobalRefs(counts, scan, ranges, { signal = null, yield
         if (previous) ++previous.refs;
         else counts.set(key, { addr, refs:1, region:region.name || region.section || region.id || '' });
       }
-      if (end < count) await yieldMainRealm(signal);
+      if (end < count) {
+        await yieldMainRealm(signal);
+        if (backgroundApp) await waitForInteractive(backgroundApp, signal);
+      }
     }
     return count;
   }
@@ -548,6 +552,7 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
   let cacheKey = initialCacheKey;
   entry.promise = (async () => {
     const primary = regions.find((region) => region.section === '__text') || regions[0];
+    const backgroundApp = initialOptions.priority === 'background' ? app : null;
     let discoveryProgressOpen = true;
     const discoveryRequest = app.ensureFunctions?.(primary, {
       autoWasm:initialOptions.autoWasm,
@@ -623,6 +628,7 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
     let calls = PROGRAM_MERGE_LIMITS.calls, refs = PROGRAM_MERGE_LIMITS.refs, kinds = PROGRAM_MERGE_LIMITS.kindWords;
     let remainingBytes = regions.reduce((sum, region) => sum + BigInt(region.size), 0n);
     for (let index = 0; index < regions.length; index++) {
+      if (backgroundApp) await waitForInteractive(app, controller.signal);
       throwIfAborted(controller.signal);
       if (!isCurrent()) throw Object.assign(new Error('stale shared program'), { stale:true });
       if (symbolsGeneration !== symbolsGenerationOf(app)) throw Object.assign(new Error('stale shared program symbols'), { stale:true });
@@ -647,8 +653,9 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
         const scan = await requestWithSignal(request, controller.signal);
         scanProgressOpen = false;
         if (scan && !scan.cancelled) {
+          if (backgroundApp) await waitForInteractive(app, controller.signal);
           scans.push(scan);
-          scannedRefs += await accumulateGlobalRefs(counts, scan, ranges, { signal:controller.signal, autoWasm:initialOptions.autoWasm });
+          scannedRefs += await accumulateGlobalRefs(counts, scan, ranges, { signal:controller.signal, autoWasm:initialOptions.autoWasm, backgroundApp });
           calls = Math.max(0, calls - Number(scan.callCount ?? scan.callFrom?.length ?? 0));
           refs = Math.max(0, refs - Number(scan.refCount ?? scan.refFrom?.length ?? 0));
           kinds = Math.max(0, kinds - Number(scan.kindsCovered ?? scan.kinds?.length ?? 0));
@@ -661,6 +668,7 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
       }
       remainingBytes -= size;
     }
+    if (backgroundApp) await waitForInteractive(app, controller.signal);
     if (app.symbols?.functionStartsComplete !== true) failures.push('function-discovery-incomplete');
     throwIfAborted(controller.signal);
     if (!isCurrent()) throw Object.assign(new Error('stale shared program'), { stale:true });

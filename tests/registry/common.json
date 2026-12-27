@@ -17443,6 +17443,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/interactive-graph.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/scan-parallel-equivalence.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
