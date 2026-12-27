@@ -22,6 +22,19 @@ const VALID_RUNNERS = new Set(['node-test', 'node-script', 'cpp-native']);
 
 function cmp(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
 
+// #10196: only publish a fully written baseline on the same filesystem.
+// Regression: tests/validation/audit-gates.test.mjs.
+export function publishRegistryBaseline(outPath, payload) {
+  const staging = fs.mkdtempSync(outPath + '.' + process.pid + '.');
+  try {
+    const tmp = path.join(staging, 'baseline.json');
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n');
+    fs.renameSync(tmp, outPath);
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
+
 export function discoverTestFiles(repoRoot = DEFAULT_ROOT) {
   const found = [];
 
@@ -267,7 +280,7 @@ if (isMain) {
       maxUnregistered: res.unregisteredCount,
       files: res.unregistered,
     };
-    fs.writeFileSync(outPath, `${JSON.stringify(payload, null, 2)}\n`);
+    publishRegistryBaseline(outPath, payload);
     console.log(`[G-REGISTERED] Updated ${BASELINE_REL}: discovered=${res.discoveredCount}, registered=${res.registeredCount}, maxUnregistered=${res.unregisteredCount}`);
     process.exit(0);
   }

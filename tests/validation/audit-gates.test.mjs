@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runPhase12Tests } from '../phase12/run.mjs';
 import { evaluateTypecheckRatchet } from '../../tools/validation/typecheck-ratchet.mjs';
-import { discoverTestFiles } from '../../tools/validation/test-registry-check.mjs';
+import { discoverTestFiles, publishRegistryBaseline } from '../../tools/validation/test-registry-check.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 function temp(t) {
@@ -79,4 +79,20 @@ test('TEST-005 batch budget advances for either event order, even in mixed chunk
   assert.equal(parser.feed(event('file','a')),false);
   assert.equal(parser.feed(event('summary','a')+event('file','b')),true);
   assert.equal(parser.feed(event('summary','c')+event('file','c')),true);
+});
+
+test('#10196 publish registry baseline atomically and clean up failed writes', t => {
+  const dir = temp(t), out = path.join(dir, 'baseline.json');
+  fs.writeFileSync(out, 'previous');
+  const rename = fs.renameSync;
+  try {
+    fs.renameSync = () => { throw new Error('interrupted'); };
+    assert.throws(() => publishRegistryBaseline(out, {}), /interrupted/);
+  } finally {
+    fs.renameSync = rename;
+  }
+  assert.equal(fs.readFileSync(out, 'utf8'), 'previous');
+  assert.deepEqual(fs.readdirSync(dir), ['baseline.json']);
+  publishRegistryBaseline(out, { files: [] });
+  assert.deepEqual(JSON.parse(fs.readFileSync(out, 'utf8')), { files: [] });
 });
