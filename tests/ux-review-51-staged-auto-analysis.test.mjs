@@ -937,6 +937,47 @@ for (const complete of [false, true]) {
   });
 }
 
+test('REG-INVESTIGATION-MODE: cold and manually warmed discovery both require WASM for automatic scans', async t => {
+  const { InvestigationService } = await import('../js/analysis/investigation-service.js');
+  const { installDemandDrivenAnalysis } = await import('../js/analysis/demand-driven-runtime.js');
+  for (const warm of [false, true]) {
+    const app = createHarnessApp();
+    t.after(() => app.v6.dispose());
+    app.symbols.functionStartsComplete = warm;
+    app.symbols.functionDiscovery = warm ? { complete:true, autoWasm:false } : null;
+    const modes = [];
+    const unavailable = Object.assign(new Error('discovery unavailable'), { code:'AUTO_WASM_REQUIRED' });
+    app.backend.guessFunctions = async (_id, _limit, _progress, options) => {
+      modes.push(options.autoWasm);
+      if (options.autoWasm) throw unavailable;
+      return { starts:[], complete:true };
+    };
+    let scans = 0;
+    app.backend.scanProgram = async regionId => { scans++; return { regionId }; };
+    installDemandDrivenAnalysis(app);
+    const service = new InvestigationService(app);
+    await assert.rejects(service.buildProgram({ autoWasm:true }), error => error === unavailable);
+    assert.deepEqual(modes, [true]);
+    assert.equal(scans, 0);
+    assert.equal(await service.buildProgram({ autoWasm:true, cachedOnly:true }), null);
+  }
+});
+
+test('REG-INVESTIGATION-MODE: manual discovery during a scan cannot certify an automatic index', async t => {
+  const { InvestigationService } = await import('../js/analysis/investigation-service.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  app.symbols.functionStartsComplete = true;
+  app.symbols.functionDiscovery = { complete:true, autoWasm:true };
+  app.backend.scanProgram = async regionId => {
+    app.symbols.functionDiscovery = { complete:true, autoWasm:false };
+    return { regionId };
+  };
+  const service = new InvestigationService(app);
+  await assert.rejects(service.buildProgram({ autoWasm:true }), { code:'AUTO_WASM_REQUIRED' });
+  assert.equal(await service.buildProgram({ autoWasm:true, cachedOnly:true }), null);
+});
+
 test('REG-INVESTIGATION-MODE: a warm manual program cannot satisfy automatic indexing', async t => {
   const { InvestigationService } = await import('../js/analysis/investigation-service.js');
   const app = createHarnessApp();

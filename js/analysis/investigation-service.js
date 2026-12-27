@@ -858,7 +858,11 @@ export class InvestigationService {
   async discoverFunctions(options = {}) {
     this.#syncEpoch();
     const symbols = this.app.symbols;
-    if (!symbols || symbols.functionStartsComplete === true || symbols.functionDiscovery?.complete === true) return symbols;
+    // REG-INVESTIGATION-MODE (tests/ux-review-51-staged-auto-analysis.test.mjs):
+    // let the discovery owner check both mode and artifact for automatic scans.
+    if (!symbols) return symbols;
+    const complete = symbols.functionStartsComplete === true || symbols.functionDiscovery?.complete === true;
+    if (complete && !options.autoWasm) return symbols;
     if (typeof this.app.ensureFunctions !== 'function') return symbols;
     const region = this.app.codeRegion?.() || execRegions(this.app)[0] || null;
     const optionsObj = {
@@ -867,6 +871,10 @@ export class InvestigationService {
       priority:priorityOf(options),
       budget:options.budget ?? null,
     };
+    // The demand runtime treats a function as just a progress observer.
+    if (options.autoWasm) return this.app.ensureFunctions(region, {
+      ...optionsObj, autoWasm:true, onProgress:p => progress(options, p),
+    });
     const callableOptions = Object.assign((p) => progress(options, p), optionsObj);
     return this.app.ensureFunctions(region, callableOptions);
   }
@@ -931,6 +939,10 @@ export class InvestigationService {
       const orderOps = autoWasm ? (await import('./auto-structure-wasm.js')).scanOrderOps : null;
       abortIfNeeded(signal);
       if (epoch !== epochOf(app)) throw Object.assign(new Error('stale investigation program'), { stale:true });
+      // A concurrent manual discovery may have replaced the symbols while scanning.
+      if (autoWasm && app.symbols?.functionDiscovery?.autoWasm === false) {
+        throw Object.assign(new Error('AUTO_WASM_REQUIRED: function_discovery'), { code:'AUTO_WASM_REQUIRED' });
+      }
       const merged = mergeProgramScans(scans, { regions, reasons:failures, limits }, orderOps);
       const primary = regions.find((r) => r.section === '__text') || regions[0];
       const program = new ProgramIndex(merged, app.symbols, primary);
