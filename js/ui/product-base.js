@@ -5998,7 +5998,11 @@ async function resetDeltaFromProduct(app) {
     return false;
   }
   try {
-    await app.resetDeltaSession();
+    if (!await app.resetDeltaSession()) {
+      toast(text('差分セッションをリセットできませんでした。現在の編集内容は保持されています。',
+        'Could not reset the delta session. Your current edits were kept.'));
+      return false;
+    }
     toast(text('差分セッションをリセットしました。', 'Delta session reset.'));
     return true;
   } catch (error) {

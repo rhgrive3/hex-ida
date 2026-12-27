@@ -147,6 +147,22 @@ async function run() {
     });
     const localEdits = ['local', null, true, 1, true, false];
     assert.deepEqual(await readEdits(), localEdits);
+    // #10214: when removing a protected legacy session fails, the reset
+    // must preserve live work and history, and must not claim success.
+    await page.evaluate(() => {
+      const app = window.__app;
+      if (!app._currentDeltaKey()) throw new Error('missing delta key');
+      app.deltaSession.remove = async () => false;
+    });
+    try {
+      await page.locator('.ui-reset-file').click({ timeout: 5000 });
+      await page.getByRole('alertdialog').getByRole('button', { name: 'Reset', exact: true }).click({ timeout: 4000 });
+      await page.locator('.toast').filter({ hasText: /delta session/i }).waitFor({ timeout: 3000 });
+      assert.deepEqual(await readEdits(), localEdits);
+      assert.match(await page.locator('.toast').innerText(), /could not reset the delta session/i);
+    } finally {
+      await page.evaluate(() => { delete window.__app.deltaSession.remove; });
+    }
     const chooseDelta = async () => {
       const chooser = page.waitForEvent('filechooser', { timeout: 5000 });
       await page.getByText('Import changes (.json)', { exact: true }).click({ timeout: 5000 });

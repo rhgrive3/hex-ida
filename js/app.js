@@ -4009,13 +4009,20 @@ export class App {
     }
     const epoch = this.backend.gen;
     const sliceIndex = this.store.get('sliceIndex');
-    this._deltaReadyEpoch = epoch;
-    this._deltaReadySlice = sliceIndex;
     const deltaKey = this._currentDeltaKey();
     if (deltaKey) {
-      try { await this.deltaSession.remove(deltaKey); } catch { recordFallback('app:catch_L3624'); /* best effort */ }
+      // PR #10214 (tests/ui/project-settings-import.browser.mjs): a failed
+      // deletion of a protected session must leave live edits and undo intact.
+      try {
+        if (!await this.deltaSession.remove(deltaKey)) return false;
+      } catch {
+        recordFallback('app:catch_L3624');
+        return false;
+      }
     }
     if (epoch !== this.backend.gen || sliceIndex !== this.store.get('sliceIndex')) return false;
+    this._deltaReadyEpoch = epoch;
+    this._deltaReadySlice = sliceIndex;
     this._applyingDelta = true;
     try {
       if (this.notes && this.notes !== EMPTY_NOTES) this.notes.clear();
