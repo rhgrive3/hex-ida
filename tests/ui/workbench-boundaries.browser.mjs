@@ -1,0 +1,398 @@
+// Exercise the browser's search decoration, the virtual listing and the real
+// sample's direct calls through the same routes as the workbench.
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright';
+import { serve } from '../ai-ui-support.mjs';
+
+const symbol = '_NSSearchPathForDirectoriesInDomains';
+const longName = '_long_function_とても長い関数名の表示確認と省略記号_suffix';
+const settle = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+// Chromium keeps the actual editable area and × in its user-agent shadow
+// tree. Measuring the input's border box would include both of them.
+async function searchBoxes(page) {
+  const session = await page.context().newCDPSession(page);
+  try {
+    const { root } = await session.send('DOM.getDocument');
+    const { nodeId } = await session.send('DOM.querySelector', { nodeId: root.nodeId, selector: '.ui-command-center > .ui-global-command' });
+    const { node } = await session.send('DOM.describeNode', { nodeId, depth: -1, pierce: true });
+    const parts = node.shadowRoots[0].children.flatMap(child => child.children || []);
+    const box = async id => {
+      const part = parts.find(child => child.attributes?.includes(id));
+      assert.ok(part, `missing native search part ${id}`);
+      const { model } = await session.send('DOM.getBoxModel', { backendNodeId: part.backendNodeId });
+      const [left, top, right, , , bottom] = model.border;
+      assert.ok(right > left && bottom > top, `empty ${id}`);
+      return { left, right, top, bottom };
+    };
+    return [await box('editing-view-port'), await box('search-clear')];
+  } finally { await session.detach(); }
+}
+
+async function omnibox(page) {
+  const input = page.locator('.ui-command-center > .ui-global-command');
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+    await input.fill(theme === 'light' ? 'UIApplicationMain' : 'UIApplicationMain'.repeat(5));
+    await input.press('End');
+    await settle(page);
+    const [editor, clear] = await searchBoxes(page);
+    assert.ok(clear.left - editor.right >= 6, `${theme} caret gap ${clear.left - editor.right}px`);
+    await page.mouse.click((clear.left + clear.right) / 2, (clear.top + clear.bottom) / 2);
+    assert.equal(await input.inputValue(), '');
+    await input.blur();
+  }
+}
+
+async function editRow(page, { x, y, row }) {
+  await page.mouse.click(x, y);
+  assert.equal(await page.evaluate(() => window.__app.viewer.selectedRow), row);
+  await page.locator('.nt-ins-action[data-action="patch"]').click();
+  const input = page.locator('#rows .inline-patch-input');
+  await input.waitFor();
+  assert.equal(await page.evaluate(() => window.__app.viewer.selectedRow), row);
+  assert.ok(await input.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === el;
+  }), 'Patch input is hit-testable');
+  assert.ok(await page.locator('#rows .inline-patch-hint').evaluate(el => {
+    const hint = el.getBoundingClientRect();
+    const vp = el.closest('#viewport').getBoundingClientRect();
+    return hint.height > 0 && hint.top >= vp.top && hint.bottom <= vp.bottom;
+  }), 'Patch hint fits inside the listing');
+  assert.ok(await input.evaluate(el => document.activeElement === el), 'Patch receives focus');
+  await input.fill('invalid_instruction');
+  await page.keyboard.press('Enter');
+  await settle(page);
+  assert.ok(await input.evaluate(el => document.activeElement === el), 'invalid Patch retains focus');
+  assert.equal(await page.locator('#rows .inline-patch-status.bad').textContent(), '✗');
+  await input.fill('nop');
+  assert.equal(await input.inputValue(), 'nop');
+  await page.keyboard.press('Escape');
+  await input.waitFor({ state: 'detached' });
+  assert.ok(await page.locator('#viewport').evaluate(el => document.activeElement === el), 'Escape restores focus');
+}
+
+async function listing(page) {
+  const viewport = page.locator('#viewport.mode-asm');
+  await viewport.waitFor();
+  // Exactly one CSS pixel short is still a partial row at normal scale.
+  const beforeEnd = await viewport.evaluate(el => el.scrollHeight - el.clientHeight - 1);
+  for (const offset of [0, 13, beforeEnd, Number.MAX_SAFE_INTEGER]) {
+    await viewport.evaluate((el, top) => { el.scrollTop = top; }, offset);
+    await settle(page);
+    const result = await viewport.evaluate(el => {
+      const bounds = el.getBoundingClientRect();
+      const map = document.querySelector('.ui-file-map').getBoundingClientRect();
+      const edge = map.height ? map.top : document.querySelector('.nt-inspector').getBoundingClientRect().top;
+      const rows = [...el.querySelectorAll('#rows > .row')].map(row => row.getBoundingClientRect())
+        .filter(r => r.height && r.top < bounds.bottom && r.bottom > bounds.top);
+      const last = rows.filter(r => r.bottom <= bounds.bottom).at(-1);
+      const x = bounds.left + bounds.width / 2;
+      const rowAt = y => document.elementFromPoint(x, y)?.closest('#rows > .row');
+      const row = rowAt(last.bottom - 1);
+      const peek = Array.from({ length: Math.floor(bounds.bottom - last.bottom) },
+        (_, i) => !!rowAt(last.bottom + i + 0.5)).some(Boolean);
+      return { edge, bottom: bounds.bottom, last: last.bottom, height: last.height,
+        row: row?._row, x, y: last.top + last.height / 2, peek,
+        scroll: el.scrollTop, max: el.scrollHeight - el.clientHeight };
+    });
+    assert.ok(result.bottom <= result.edge, JSON.stringify(result));
+    assert.ok(result.row != null && result.bottom - result.last < result.height, JSON.stringify(result));
+    assert.equal(result.peek, false, JSON.stringify(result));
+    assert.equal(result.scroll, Math.min(offset, result.max));
+    assert.ok(result.max > 13);
+    if (offset === 13) await editRow(page, result);
+    if (offset === Number.MAX_SAFE_INTEGER) {
+      assert.equal(result.row, await page.evaluate(() => window.__app.viewer.totalRows - 1));
+    }
+  }
+}
+
+async function lastRow(viewport) {
+  return viewport.evaluate(el => {
+    const viewer = window.__app.viewer;
+    const row = viewer.totalRows - 1;
+    const box = viewer.pool.find(node => node._row === row).getBoundingClientRect();
+    const x = box.left + box.width / 2, y = box.top + box.height / 2;
+    const hit = document.elementFromPoint(x, y)?.closest('#rows > .row')?._row;
+    return { row, x, y, hit, top: el.scrollTop, remaining: el.scrollHeight - el.clientHeight - el.scrollTop,
+      over: box.bottom - el.getBoundingClientRect().bottom, clip: viewer.rowsEl.style.clipPath };
+  });
+}
+
+// PR #10210: measure the browser's clamped scrollTop, then move back
+// exactly one rendered pixel. Integer scrollHeight - clientHeight can be
+// either side of the real maximum, even for two adjacent viewport heights.
+async function checkScrollLimit(page, scale) {
+  const viewport = page.locator('#viewport.mode-asm');
+  await viewport.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await settle(page);
+  const end = await lastRow(viewport);
+  const label = `${page.viewportSize().height}px @ ${scale}: ${JSON.stringify(end)}`;
+  assert.ok(Math.abs(end.remaining) <= 1, label);
+  assert.equal(end.hit, end.row, 'last row ' + label);
+  await viewport.evaluate((el, top) => { el.scrollTop = top; }, end.top - 1 / scale);
+  await settle(page);
+  const before = await lastRow(viewport);
+  assert.ok(Math.abs((end.top - before.top) * scale - 1) < 0.001, label);
+  assert.equal(before.hit, undefined, 'partial final row ' + label);
+  await page.evaluate(row => {
+    const viewer = window.__app.viewer;
+    viewer.select(row);
+    viewer.revealRow(row);
+  }, end.row);
+  await settle(page);
+  const revealed = await lastRow(viewport);
+  assert.equal(revealed.top, end.top, 'reveal reaches the physical end ' + label);
+  assert.equal(revealed.hit, end.row, 'revealed last row ' + label);
+  await page.evaluate(() => window.__app.viewer.deselect());
+  await editRow(page, revealed);
+}
+
+// PR #10210: the app debounces resize before measuring the viewer. Wait
+// for the resize event, its pending measurement and the resulting paint.
+async function resizeListing(page, height) {
+  await page.setViewportSize({ width: 1440, height });
+  await settle(page);
+  await page.waitForFunction(() => window.__app._resizeTimer === null && !window.__app.viewer.frame);
+}
+
+// PR #10210: the debounced measurement must not snap a partial top
+// row into place after ResizeObserver has revealed the selected last row.
+async function resizeSelection(page) {
+  const viewport = page.locator('#viewport.mode-asm');
+  await viewport.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await settle(page);
+  const last = await lastRow(viewport);
+  await page.mouse.click(last.x, last.y);
+  assert.equal(await page.evaluate(() => window.__app.viewer.selectedRow), last.row);
+  await resizeListing(page, 899);
+  const resized = await lastRow(viewport);
+  assert.equal(resized.hit, last.row, JSON.stringify(resized));
+  assert.equal(await page.evaluate(() => window.__app.viewer.selectedRow), last.row);
+
+  // Scrolling the selection out of sight must leave the reader's place
+  // alone, including the partial row at the top.
+  await viewport.evaluate(el => { el.scrollTop = 13; });
+  await settle(page);
+  await resizeListing(page, 898);
+  assert.equal(await viewport.evaluate(el => el.scrollTop), 13);
+  assert.equal(await page.evaluate(() => window.__app.viewer.selectedRow), last.row);
+  await page.evaluate(() => window.__app.viewer.deselect());
+  await resizeListing(page, 900);
+}
+
+async function fractionalListing(page) {
+  const viewport = page.locator('#viewport.mode-asm');
+  for (const zoom of [0.9, 1.1, 1.25, 1.5, 1.75]) {
+    // Zoom the whole app at 90%. Above 100%, magnify the listing within
+    // the shell so the inspector stays inside the browser viewport.
+    const target = zoom < 1 ? page.locator('html') : viewport;
+    await target.evaluate((el, scale) => { el.style.zoom = scale; }, zoom);
+    await settle(page);
+    await viewport.evaluate(el => { el.scrollTop = 13; });
+    await settle(page);
+    assert.ok(await viewport.evaluate(el => {
+      const r = el.getBoundingClientRect();
+      const x = r.left + r.width / 2;
+      const rowAt = y => document.elementFromPoint(x, y)?.closest('#rows > .row');
+      const partial = [...el.querySelectorAll('#rows > .row')].map(row => row.getBoundingClientRect())
+        .find(box => box.top < r.bottom && box.bottom > r.bottom);
+      return partial && rowAt(partial.top - 2) && !rowAt((partial.top + r.bottom) / 2);
+    }), `no partial row before the end at zoom ${zoom}`);
+
+    await checkScrollLimit(page, zoom);
+    if (zoom === 1.1) {
+      // The editor must still close on a real one-device-pixel scroll.
+      await page.locator('.nt-ins-action[data-action="patch"]').click();
+      const input = page.locator('#rows .inline-patch-input');
+      await input.waitFor();
+      await viewport.evaluate((el, scale) => { el.scrollTop -= 1 / scale; }, zoom);
+      await input.waitFor({ state: 'detached' });
+    }
+    if (zoom === 0.9) {
+      await resizeListing(page, 901);
+      await checkScrollLimit(page, zoom);
+      await resizeListing(page, 900);
+    }
+    await target.evaluate(el => { el.style.zoom = ''; });
+    await settle(page);
+  }
+}
+
+async function selectListing(page, section, rowCount) {
+  await page.evaluate(({ name, count }) => {
+    const app = window.__app;
+    const region = app.store.get('regions').find(r => r.section === name);
+    // Reuse a prefix of the cached ARM64 instructions without changing the sample.
+    app.selectRegion(count ? { ...region, size: BigInt(count * 4) } : region, { silent: true });
+  }, { name: section, count: rowCount });
+  await settle(page);
+}
+
+// PR #10210: a cache hit paints only once. Rows pooled from __text used
+// to inflate the scroll range for that paint and hide the last stub.
+async function cachedShortListing(page) {
+  await selectListing(page, '__stubs');
+  await page.waitForFunction(() => {
+    const { backend, viewer } = window.__app;
+    return viewer.region.section === '__stubs' && backend.peek(viewer.region.id, 0, true)?.mn;
+  });
+  for (const [offset, count] of [[13, 3], ['end', 3], ['end', 20]]) {
+    await selectListing(page, '__text');
+    await page.evaluate(value => {
+      const el = window.__app.viewer.vp;
+      el.scrollTop = value === 'end' ? el.scrollHeight : value;
+    }, offset);
+    await settle(page);
+    assert.ok(await page.evaluate(() => window.__app.viewer.vp.scrollTop > 0));
+    if (count === 3) await selectListing(page, '__stubs');
+    else await selectListing(page, '__text', count);
+    const result = await page.evaluate(() => {
+      const { viewer } = window.__app;
+      const last = viewer.pool[viewer.totalRows - 1];
+      const box = last.getBoundingClientRect();
+      const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+      return { count: viewer.totalRows, height: box.height, hit: hit?.closest('.row')?._row,
+        scrollable: viewer.vp.scrollHeight > viewer.vp.clientHeight, clip: viewer.rowsEl.style.clipPath };
+    });
+    assert.equal(result.count, count);
+    assert.ok(result.height > 0 && !result.scrollable, JSON.stringify(result));
+    assert.equal(result.clip, '', JSON.stringify(result));
+    assert.equal(result.hit, count - 1, JSON.stringify(result));
+  }
+  await selectListing(page, '__text');
+}
+
+// PR #10210: integer heights match in every case. Only the first three
+// have a half-pixel overhang and a single physical scroll step.
+async function roundedViewportFit(page) {
+  const viewport = page.locator('#viewport.mode-asm');
+  for (const [height, zoom, count, steps] of [
+    [793, 1.25, 21, 1], [947, 1.75, 19, 1], [298, 1.25, 3, 1],
+    [766, 1.25, 20, 0], [986, 1.75, 20, 0],
+  ]) {
+    await viewport.evaluate((el, scale) => { el.style.zoom = scale; }, zoom);
+    await resizeListing(page, height);
+    if (count === 3) await selectListing(page, '__stubs');
+    else await selectListing(page, '__text', count);
+    const before = await lastRow(viewport);
+    const label = `${height}px @ ${zoom}: ${JSON.stringify(before)}`;
+    assert.equal(before.row, count - 1, label);
+    assert.equal(before.top, 0, label);
+    assert.equal(before.remaining, 0, label);
+    assert.equal(before.over, steps * 0.5, label);
+    assert.equal(before.hit, steps ? undefined : count - 1, label);
+    await viewport.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await settle(page);
+    const end = await lastRow(viewport);
+    assert.ok(Math.abs(end.top * zoom - steps) < 0.001, label);
+    assert.equal(end.clip, '', label);
+    assert.equal(end.hit, count - 1, label);
+    // Home requests offset zero even when the rounded limit is also zero.
+    await viewport.press('Home');
+    await settle(page);
+    const home = await lastRow(viewport);
+    assert.equal(home.top, 0, label);
+    assert.equal(home.hit, before.hit, label);
+    await selectListing(page, '__text');
+  }
+  await viewport.evaluate(el => { el.style.zoom = ''; });
+  await resizeListing(page, 900);
+}
+
+async function flow(page, main) {
+  await page.evaluate(({ symbol, longName }) => {
+    const app = window.__app;
+    const functions = app.symbols.functionList(app.codeRegion(), 50);
+    for (const [name, replacement] of [['_add', symbol], ['_sum_to', longName]]) {
+      app.symbols.rename(functions.find(f => f.name === name).addr, replacement);
+    }
+  }, { symbol, longName });
+  if (page.viewportSize().width >= 1440) {
+    await page.evaluate(addr => window.__hexUi.router.navigate('/function/' + addr + '/pseudocode'), main);
+    await page.locator('.ui-asm-pane .asm-target').filter({ hasText: symbol }).waitFor();
+  }
+  await page.evaluate(addr => window.__hexUi.router.navigate('/function/' + addr + '/flow'), main);
+  const calls = page.locator('.ui-graph-host .g-node.entry .g-line').filter({ hasText: /^bl / });
+  await calls.first().waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  const lines = await calls.evaluateAll(nodes => nodes.map(node => {
+    const box = node.closest('.g-node').querySelector('.g-box').getBoundingClientRect();
+    const copy = node.cloneNode(true);
+    copy.querySelector('title')?.remove();
+    return { text: copy.textContent, title: node.querySelector('title')?.textContent, fits: node.getBoundingClientRect().right <= box.right };
+  }));
+  assert.equal(lines[0].text, 'bl ' + symbol);
+  assert.match(lines[1].text, /^bl _long_function.*…$/);
+  assert.ok(lines[1].title?.includes(longName));
+  assert.equal(lines[2].text, 'bl _greet');
+  assert.ok(lines.every(line => line.fits), JSON.stringify(lines));
+  if (page.viewportSize().width === 820) {
+    // PR #10210: tapping a Flow block navigates to Code. A hover title
+    // alone cannot expose the missing suffix of a clipped call on touch.
+    const list = page.locator('.ui-graph-text');
+    await list.locator('summary').tap();
+    const entry = list.locator('.ui-list-row').first();
+    const text = await entry.innerText();
+    assert.ok(text.includes('bl ' + longName), text);
+    assert.ok(!text.includes('bl ' + symbol), 'short calls stay in the graph');
+    assert.ok(await entry.evaluate(el => el.scrollWidth <= el.clientWidth), 'the full call wraps inside its row');
+    await list.locator('summary').tap();
+  }
+  await calls.first().click();
+  await page.waitForURL(new RegExp('/code/' + main + '$'));
+}
+
+async function samplePage(browser, server, locale, width, height, check) {
+  const page = await browser.newPage({ viewport: { width, height }, locale, hasTouch: width < 900 });
+  const errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+  page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
+  try {
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    await page.waitForFunction(() => !!window.__hexUi);
+    const main = await page.evaluate(async () => {
+      const app = window.__app;
+      await app.openSample();
+      await app.symbolsReady;
+      await app.ensureFunctions(app.codeRegion());
+      const addr = app.symbols.functionList(app.codeRegion(), 50).find(f => f.name === '_main').addr.toString();
+      window.__hexUi.router.navigate('/code/' + addr);
+      return addr;
+    });
+    await page.locator('#viewport.mode-asm').waitFor();
+    await check(page, main);
+    assert.deepEqual(errors, []);
+    console.log(`ok  ${locale} ${width}×${height} workbench boundaries`);
+  } finally { await page.close(); }
+}
+
+const browser = await chromium.launch();
+const server = await serve();
+try {
+  for (const locale of ['ja-JP', 'en']) {
+    for (const [width, height] of [[1440, 900], [820, 1180]]) {
+      await samplePage(browser, server, locale, width, height, async (page, main) => {
+        await omnibox(page);
+        await listing(page);
+        if (locale === 'ja-JP' && width === 1440) {
+          await resizeSelection(page);
+          await cachedShortListing(page);
+          await fractionalListing(page);
+          await roundedViewportFit(page);
+        }
+        await flow(page, main);
+        if (width === 820) {
+          await page.setViewportSize({ width: 393, height: 852 });
+          await omnibox(page);
+        }
+      });
+    }
+  }
+  const scaled = await chromium.launch({ args: ['--force-device-scale-factor=0.9'] });
+  try {
+    await samplePage(scaled, server, 'ja-JP', 1440, 901, page => checkScrollLimit(page, 0.9));
+  } finally { await scaled.close(); }
+} finally { await browser.close(); server.close(); }

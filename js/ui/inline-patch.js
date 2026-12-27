@@ -99,7 +99,14 @@ export async function openInlinePatch(app, row, hooks = {}) {
   box.append(input, status);
 
   const hint = el('div', 'inline-patch-hint');
-  hint.style.top = (top + rowH + 2) + 'px';
+  // PR #10210 (tests/ui/workbench-boundaries.browser.mjs): below the
+  // last row the hint extends the scroll range. Focusing the editor can
+  // then scroll by a fractional pixel and fire its close-on-scroll handler.
+  if (viewer.vp && top - viewer.vp.scrollTop + rowH / 2 > viewer.vp.clientHeight / 2) {
+    hint.style.bottom = `calc(100% - ${top - 2}px)`;
+  } else {
+    hint.style.top = (top + rowH + 2) + 'px';
+  }
   hint.style.left = left + 'px';
   viewer.rowsEl.append(box, hint);
   rowEl.classList.add('inline-editing');
@@ -117,7 +124,14 @@ export async function openInlinePatch(app, row, hooks = {}) {
     if (active && active.close === close) active = null;
     if (refocus) { try { viewer.vp?.focus?.({ preventScroll: true }); } catch { /* best effort */ } }
   };
-  const onScroll = () => close(false);
+  // PR #10210 (tests/ui/inline-patch-wheel.browser.mjs): at 150% zoom
+  // WebKit can move the editor one pixel while scrollTop stays at 930.
+  // Dismiss it before the clipped input can accept invisible edits.
+  const onScroll = () => {
+    if (viewer.vp.scrollTop !== origin.top || viewer.vp.scrollLeft !== origin.left) return close(false);
+    const rect = box.getBoundingClientRect();
+    if (rect.top !== origin.rect.top || rect.left !== origin.rect.left) close(false);
+  };
   active = { close, row };
 
   let symbolMap = null;
@@ -198,7 +212,7 @@ export async function openInlinePatch(app, row, hooks = {}) {
     const v = input.value;
     const head = v.replace(/[^\s;]*$/, '');
     input.value = head + word + ' ';
-    input.focus();
+    input.focus({ preventScroll: true });
     render();
   };
 
@@ -220,7 +234,7 @@ export async function openInlinePatch(app, row, hooks = {}) {
     if (text === seed && !data.patched) { moveTo(1); return; }
     if (text === seed && data.patched) { moveTo(Math.max(1, Math.ceil((patchHere?.after?.length || 4) / 4))); return; }
     const built = render();
-    if (!built.ok) { input.focus(); return; }
+    if (!built.ok) { input.focus({ preventScroll: true }); return; }
     busy = true;
     try {
       const res = await (hooks.stage ? hooks.stage(app, addr, text) : Promise.resolve({ ok: false, error: 'no stage hook' }));
@@ -230,7 +244,7 @@ export async function openInlinePatch(app, row, hooks = {}) {
         status.className = 'inline-patch-status bad';
         status.textContent = '✗';
         hint.prepend(el('div', 'inline-patch-error', res?.error || pick('登録できませんでした。', 'Could not stage the patch.')));
-        input.focus();
+        input.focus({ preventScroll: true });
         return;
       }
       moveTo(Math.max(1, Math.ceil((res.bytes?.length || 4) / 4)));
@@ -264,9 +278,12 @@ export async function openInlinePatch(app, row, hooks = {}) {
   input.addEventListener('blur', () => {
     setTimeout(() => { if (!closed && typeof document !== 'undefined' && document.activeElement !== input && !busy) close(false); }, 180);
   });
-  viewer.vp?.addEventListener?.('scroll', onScroll, { passive: true });
   render();
-  input.focus();
+  input.focus({ preventScroll: true });
   try { input.select(); } catch { /* best effort */ }
+  // Snapshot after focus/select so their queued scroll event is harmless
+  // (tests/ui/workbench-boundaries.browser.mjs).
+  const origin = { top: viewer.vp?.scrollTop, left: viewer.vp?.scrollLeft, rect: box.getBoundingClientRect() };
+  viewer.vp?.addEventListener?.('scroll', onScroll, { passive: true });
   return true;
 }
