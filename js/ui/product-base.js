@@ -3638,7 +3638,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const pseudoView = activeProvenanceView?.root?.isConnected ? activeProvenanceView : null;
     let viewItems = [];
     try { viewItems = pseudoView?.viewMenuItems?.() || []; } catch { viewItems = []; }
-    menu(functionActionMenuItems(app, addr, { assistant, anchor: { x: r.left + r.width / 2, y: r.bottom + 4 }, viewItems }), r.left + r.width / 2, r.bottom + 4);
+    menu(functionActionMenuItems(app, addr, { assistant, anchor: { x: r.left + r.width / 2, y: r.bottom + 4 }, viewItems }), r.left + r.width / 2, r.bottom + 4, e.currentTarget);
   } }));
   const s = screen(functionName(app, addr), { id: 'function', subtitle: addressText(addr), actions });
   s.heading.title = app.symbols?.nameAt?.(addr) || s.heading.textContent;
