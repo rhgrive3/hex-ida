@@ -2826,10 +2826,23 @@ struct LoweringCtx {
         // #10212 (test_objc_dispatch_display_native): optional slot
         // metadata must not reject a usable native call. Retry once with
         // ordinary lowering, keeping the original ABI diagnostics.
-        if (lc->initial_selector || (display_abi_gaps && lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB &&
-            (!site || !site->has_arg_proto()) && lc->expected_arg_count == 1u &&
-            lc->msg_args[0] == kNoVal && ins.call_arg_cnt <= 1u))
+        if (lc->initial_selector)
           return lower_call(idx, depth, site, true, out_narrowed_wide_simd);
+        if (display_abi_gaps && lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB &&
+            (!site || !site->has_arg_proto()) && lc->expected_arg_count == 1u &&
+            lc->msg_args[0] == kNoVal && ins.call_arg_cnt <= 2u) {
+          // #10212 (fp_receiver): a lone D0 is not the receiver. Retry
+          // only with the original X0 and, if present, its FP candidate.
+          const auto off = ins.call_arg_off;
+          if (!ins.call_arg_cnt)
+            return lower_call(idx, depth, site, true, out_narrowed_wide_simd);
+          if (call_args && off <= call_arg_count && ins.call_arg_cnt <= call_arg_count - off &&
+              lc->receiver_val < inst_count && follow_copies(insts, inst_count, call_args[off]) ==
+                  follow_copies(insts, inst_count, lc->receiver_val) &&
+              (ins.call_arg_cnt == 1u || (call_args[off + 1u] < inst_count &&
+                 insts[call_args[off + 1u]].reg_class == REG_CLASS_VEC)))
+            return lower_call(idx, depth, site, true, out_narrowed_wide_simd);
+        }
         if (unknown_arg_count) ++*unknown_arg_count;
         return builder->make_var(hex::StringView("?", 1u), ret_ty, ins.pc, ins.block);
       };

@@ -9356,9 +9356,14 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
     let cleanupOk = true;
     try {
       if (!renamed) installRodata();
-      userCtxState = deferUserOverlayToJs
-        ? { active: false, synced: false, dirty: false, namedAddrs: new Set() }
-        : syncUserContextToWasm(ex, userOverlayOpts, baseAddr, 'decompile', autoWasm);
+      // #10212 (decompile-engine-field): a rename on another function
+      // can defer the manual overlay. Sync verified IMP evidence separately
+      // so the native call still sees its return and forwarded registers.
+      const nativeContext = !deferUserOverlayToJs ? userOverlayOpts
+        : displayGlobals && !functionPrototype && !userOverlayOpts.cxxEvidence && userOverlayOpts.objcMethod
+          ? {objcMethod:userOverlayOpts.objcMethod} : null;
+      userCtxState = syncUserContextToWasm(ex, nativeContext, baseAddr, 'decompile', autoWasm);
+      if (deferUserOverlayToJs) userCtxState.synced = false;
       if (autoWasm && !userCtxState.synced) autoWasmRequired('user_context', 'native_overlay');
       // A rejected manual overlay clears all native names. Resolve the
       // skipped addresses only then, before allocating caller memory.

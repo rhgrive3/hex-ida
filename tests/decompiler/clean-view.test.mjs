@@ -988,3 +988,11 @@ test('#10212 ARC declarations require a complete, unambiguous preamble and body'
     assert.ok(result.code.includes(decl), result.code);
   }
 });
+
+test('#10212 ARC pruning rejects alternate C tokens and raw strings', () => {
+  const decl = 'extern void _objc_release();';
+  for (const line of ['use(&_objc_??/\nrelease);', 'if (v) <%', 'R"tag(" } // )tag"', 'puts(R"tag(hello)tag");', 'if (v) %>']) {
+    const result = formatCleanViewText([decl, 'void f(void) {', '_objc_release(v1);', line, '}'].join('\n'), {autoWasm:true});
+    assert.ok(result.code.includes(decl), result.code);
+  }
+});

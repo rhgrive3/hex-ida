@@ -852,7 +852,7 @@ test('REG-CFSTRING-OPERAND only annotates the matched unshadowed object address'
 });
 
 // #10212 review. These use physical forwarding, without MOV X2 or MOV X3.
-async function verifiedDispatch(selector, types, target, legacy = false) {
+async function verifiedDispatch(selector, types, target, legacy = false, { unrelated = false, prepareFp = false } = {}) {
   const { BASE, buildObjcImage } = await import('../helpers/objc-macho-image.mjs');
   const {bytes, address} = buildObjcImage({chained:false});
   const name = '-[Bag ' + selector + ']';
@@ -865,7 +865,7 @@ async function verifiedDispatch(selector, types, target, legacy = false) {
     {mn:'ldp',ops:'x29, x30, [sp], #16',word:0xa8c17bfd},
     {mn:'ret',word:0xd65f03c0},
   ] : [
-    {mn:'ldr',ops:'x0, [x0, #8]',word:0xf9400400},
+    prepareFp ? {mn:'fmov',ops:'d0, #1.0',word:0x1e6e1000} : {mn:'ldr',ops:'x0, [x0, #8]',word:0xf9400400},
     {mn:'b',ops:'#0x100000100',word:0x1400003f},
   ], {baseAddr:BASE, name, symbolFor});
   if (legacy) model.addressRefs = [{addr:address.sel, load:true, row:2}];
@@ -881,6 +881,7 @@ async function verifiedDispatch(selector, types, target, legacy = false) {
         decompiler:{engine:'wasm', pseudocode:'int64_t stale(void) {}'}};
     },
   };
+  if (unrelated) app.notes = {vars:new Map([[String(BASE + 0x800n) + ':a3', 'customer']])};
   const result = await createAppAnalysisQueryAdapter(app).decompile(null, BASE, {globalDataDisplay:true});
   return result.value;
 }
@@ -921,4 +922,45 @@ test('#10212 explicit a3 rename wins over the synthesized receiver', () => {
     userOverlayOpts:{notes:{vars:new Map([['0x10000:a3','self']])}},
   });
   assert.match(result.pseudocode, /return a1 \+ self;/);
+});
+
+test('#10212 unrelated notes preserve verified IMP returns and forwarding', async () => {
+  for (const [selector, types, target, legacy, body] of [
+    ['clear', 'v16@0:8', '_objc_msgSend$removeAllObjects', false, / removeAllObjects\];/],
+    ['setValue:', 'v24@0:8@16', '_objc_msgSend$setValue:', false, / setValue:a3\];/],
+    ['openURL:options:', '@32@0:8@16@24', '_objc_msgSend', true, /openURL:a3 options:a4/],
+    ['last', '@16@0:8', '_objc_msgSend$lastObject', false, / lastObject\];/],
+  ]) {
+    const result = await verifiedDispatch(selector, types, target, legacy, {unrelated:true});
+    assert.match(result.pseudocode, body);
+    assert.doesNotMatch(result.pseudocode, /customer/);
+    if (types[0] === 'v') {
+      assert.match(result.pseudocode, /void __Bag_/);
+      assert.doesNotMatch(result.pseudocode, /return [^;]|unresolved GP/);
+    } else {
+      assert.match(result.pseudocode, /id -\[Bag /);
+      assert.match(result.pseudocode, /return /);
+    }
+  }
+});
+
+test('#10212 void is independent of FP and HFA argument classification', async () => {
+  for (const types of ['v24@0:8d16','v24@0:8{Pair=ff}16']) {
+    const result = await verifiedDispatch('update:', types, '_objc_msgSend$update:');
+    assert.match(result.pseudocode, /void __Bag_update__/);
+    assert.match(result.pseudocode, /update:/);
+    assert.doesNotMatch(result.pseudocode, /return [^;]|unresolved GP|\ba3\b/);
+    assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+  }
+});
+
+test('#10212 a prepared D0 never replaces the forwarded receiver', async () => {
+  for (const types of ['@24@0:8d16','v24@0:8d16']) {
+    const result = await verifiedDispatch('update:', types, '_objc_msgSend$update:', false, {prepareFp:true});
+    assert.equal(result.wasmAccelerated, true);
+    assert.match(result.pseudocode, /update:\((?:self|a1), 1\.0\)/);
+    assert.doesNotMatch(result.pseudocode, /update:a1|\ba3\b/);
+    if (types[0] === 'v') assert.doesNotMatch(result.pseudocode, /return [^;]/);
+    assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+  }
 });

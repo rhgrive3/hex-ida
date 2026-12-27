@@ -3445,6 +3445,20 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       !table.sites[0].ret_declared && callee_names[0] &&
       !objc_msgsend_stub_selector({callee_names[0], callee_name_lens[0]}).empty();
   if (display_tail) backend_cfg.ret_type = CType::i(64u);
+  // #10212 (test_objc_dispatch_display_native): BL removeAllObjects
+  // leaves incidental X0 at RET. A verified void IMP must not infer a
+  // result even if the optional final AST projection declines the body.
+  // Only discard a call result. Leave loads and other expressions
+  // for the final projection, which preserves their evaluation.
+  bool void_dispatch = projects_void_imp(in) && in.fold_global_addresses &&
+      in.output_intent == IrV2OutputIntent::Display && !explicit_return &&
+      !(in.user_ctx && in.user_ctx->objc_c_syntax) && (has_local_return || has_reachable_tailcall);
+  for (uint32_t b = 0; void_dispatch && b < fn.num_blocks; ++b) {
+    if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
+    const auto v = fn.terms[b].val;
+    void_dispatch = v < fn.num_insts && (fn.insts[v].op == OP_CALL || fn.insts[v].op == OP_ICALL);
+  }
+  if (void_dispatch) backend_cfg.ret_type = CType::void_t();
   backend_cfg.printer.indent_spaces = 4u;
   backend_cfg.printer.emit_stdint_header = in.emit_stdint_header;
   backend_cfg.printer.emit_unk_extern_decls = in.emit_unk_extern_decls;
@@ -3459,6 +3473,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_cfg.printer.forward_joined_result_keep_s0 = keep_s0;
   backend_cfg.printer.group_scalar_locals = backend_cfg.display_abi_gaps && in.fold_global_addresses;
   if (display_tail) backend_cfg.printer.ambiguous_return = true;
+  if (void_dispatch) backend_cfg.printer.ambiguous_return = false;
   if (backend_cfg.display_abi_gaps && in.fold_global_addresses && in.user_ctx &&
       !in.user_ctx->objc_c_syntax && in.user_ctx->objc_slot_count > in.user_ctx->selref_count)
     backend_cfg.printer.objc_slots = in.user_ctx;

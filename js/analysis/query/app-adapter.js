@@ -2708,7 +2708,7 @@ export function createAppAnalysisQueryAdapter(app) {
       let displayDeclaration = null;
       const publish = (value, completeness = null, status = {}) => {
         const { value:published, withheld, unexpected } = publicDecompilerProjection(
-          displayDeclaration ? objcDisplaySignature(value, displayDeclaration) : value,
+          displayDeclaration?.types ? objcDisplaySignature(value, displayDeclaration) : value,
         );
         const valueCompleteness = completenessOf(value, 'complete');
         const baseCompleteness = completeness != null
@@ -2758,7 +2758,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const fallbackProto = address == null ? null : (app?.symbols?.functionPrototypeAt?.(address) ?? null);
       const functionPrototype = address == null ? null : resolveUserFunctionPrototype(app?.notes?.types, address, fallbackProto);
       if (globalDisplay && !functionPrototype && !startPatchSize && address != null && requestedObjcSyntax !== 'c') {
-        displayDeclaration = objcDeclaration(app, address);
+        displayDeclaration = objcDeclaration(app, address, {allowReturnOnly:true});
       }
       let rebuildCacheMeta = null;
       // REG-OBJC-DISPATCH: an earlier machine-width projection may
@@ -2766,7 +2766,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const methodName = globalDisplay && address != null && !startPatchSize && requestedObjcSyntax !== 'c' &&
         result?.value?.model?.startAddress === address && !hasUserFuncNotesOverlay(app?.notes, address)
         ? app?.symbols?.nameAt?.(address) : null;
-      const voidTwoRegisterMethod = displayDeclaration?.returnType === 'void' && displayDeclaration.types.length === 2;
+      const voidTwoRegisterMethod = displayDeclaration?.returnType === 'void' && displayDeclaration.types?.length === 2;
       const methodDisplay = /^[-+]\[.+ .+\]$/.test(methodName ?? '');
       if (
         cachedDecompiler
@@ -2855,12 +2855,12 @@ export function createAppAnalysisQueryAdapter(app) {
       const objcDisplaySlots = globalDisplay && !startPatchSize && !options.fileBytes && !options.ir &&
           !voidTwoRegisterMethod && requestedObjcSyntax !== 'c' && formatOf(app) === 'macho'
         ? await objcSlotsForDisplay(app, result.value.model, options.signal) : null;
-      // #10212 (decompile-engine-field): objcDeclaration accepts only a
-      // verified all-GP IMP. An untouched D0 in update: is not evidence for X2.
-      // Propagate void before the backend infers a forwarded result from X0.
+      // #10212 (decompile-engine-field): an untouched D0 in update:
+      // is not evidence for X2. Propagate the verified return independently
+      // and only forward arguments for a complete GP declaration.
       const objcMethod = methodDisplay && displayDeclaration?.name === methodName &&
           !result.value.model.functionPrototype && !options.ir && !options.fileBytes
-        ? {returnType:displayDeclaration.returnType, gpArgs:displayDeclaration.types.length - 2}
+        ? {returnType:displayDeclaration.returnType, gpArgs:displayDeclaration.types ? displayDeclaration.types.length - 2 : 0}
         : null;
       const displayModel = objcDisplaySlots?.length || objcMethod
         ? {...result.value.model, objcDisplaySlots, objcMethod} : result.value.model;

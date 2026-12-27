@@ -10326,7 +10326,17 @@ static bool unproto_arg_source_fails(const SsaFunction& fn, uint32_t root, bool 
 // positions before DCE and in the final argument list. A clobber, mixed
 // bank, or missing register cannot establish a forwarded GP prefix.
 static uint32_t forwarded_gp_end(const SsaFunction& fn, const SsaCallRegSnapshot& sn,
-                                 uint32_t end, uint32_t fp_count) {
+                                 const SsaBuildOptions::SsaCallArgRootInfo& info,
+                                 uint32_t fp_count) {
+  // #10212 (test_objc_dispatch_display_native): a prepared D0 does
+  // not replace a forwarded receiver. Keep X0 alone without inferring
+  // any GP method arguments from a mixed register bank.
+  if (fp_count && info.selector_stub && !info.nullary_stub) {
+    const uint32_t v = sn.gp[0];
+    if (v < fn.num_insts && !fn.insts[v].dead && fn.insts[v].op == OP_PARAM &&
+        fn.insts[v].slot == kSlotX0) return 1u;
+  }
+  const uint32_t end = info.forwarded_gp_end;
   if (fp_count || end > 8u || end > kCallSnapGpRegs) return 0;
   for (uint32_t r = 2; r < end; ++r) {
     const uint32_t v = sn.gp[r];
@@ -10909,7 +10919,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
             ci.src1 = kNoVal;
             if (info.nullary_stub) ci.src2 = kNoVal;
           }
-          const auto end = forwarded_gp_end(fn, sn, info.forwarded_gp_end, fp_count);
+          const auto end = forwarded_gp_end(fn, sn, info, fp_count);
           if (end > gp_count) gp_count = end;
           // #10212: LDR X1 alone does not supply X2. Avoid rooting an
           // unused incoming a3 through the legacy inline operand when
@@ -11347,7 +11357,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           --gp_count;
         }
       }
-      const auto end = forwarded_gp_end(fn, sn, info.forwarded_gp_end, fp_count);
+      const auto end = forwarded_gp_end(fn, sn, info, fp_count);
       if (end > gp_count) gp_count = end;
       // Preserve positional holes and all later register candidates. A wide
       // SIMD argument has no proven C type without a prototype: retain the SSA

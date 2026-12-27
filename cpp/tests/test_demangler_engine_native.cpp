@@ -61,7 +61,7 @@ void check_apple_display_and_call_abi() {
     hex_engine_scratch_reset();
     // #10212: an inner brace, a macro, a continuation or commented
     // declaration must not be treated as proof that the extern is dead.
-    for (unsigned shape = 0; shape < 5; ++shape) {
+    for (unsigned shape = 0; shape < 9; ++shape) {
       const char* rows[] = {"extern void _objc_release();", "void f(void) {", "_objc_release(v);",
                             used ? "use(&_objc_release);" : "return;", "}"};
       if (shape == 1) rows[3] = "if (v) {";
@@ -73,6 +73,11 @@ void check_apple_display_and_call_abi() {
         rows[2] = "*/ void f(void) {";
         rows[3] = "_objc_release(v);";
       }
+      // #10212: the scanner does not lex trigraphs, digraphs or raw strings.
+      if (shape == 5) rows[3] = "use(&_objc_?" "?/";
+      if (shape == 6) rows[3] = "if (v) <%";
+      if (shape == 7) rows[3] = "puts(R\"tag(hello)tag\");";
+      if (shape == 8) rows[3] = "if (v) %>";
       std::string text;
       HexCleanViewInLine in[5]{};
       for (unsigned i = 0; i < 5; ++i) {

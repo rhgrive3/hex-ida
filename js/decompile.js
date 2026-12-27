@@ -607,9 +607,11 @@ function tryWasmDecompile(model, opts) {
     globalDataDisplay: opts?.globalDataDisplay === true,
     dwarfLinkedGpCalls: opts?.allowLinkedStorageDisplay === true ? opts?.dwarfLinkedGpCalls ?? null : null,
     dwarfGlobals: opts?.dwarfGlobals ?? model?.dwarfGlobals ?? null,
-    // #10212: #10208 supplies its own verified two-register flag and
-    // requires unmodified names (test_objc_dispatch_display_native).
-    userOverlayOpts: (model?.objcDisplaySlots?.length || model?.objcMethod) && opts?.globalDataDisplay && !opts?.objcVoidMethod
+    // #10212 (decompile-engine-field): #10208's two-register flag
+    // requires an empty overlay. Otherwise carry the verified IMP through
+    // the native context even if a rename belongs to another function.
+    userOverlayOpts: (model?.objcDisplaySlots?.length || model?.objcMethod) && opts?.globalDataDisplay &&
+        (!opts?.objcVoidMethod || overlayActive)
       ? { ...(overlayActive ? overlay : {}), objcDisplaySlots:model.objcDisplaySlots, objcMethod:model.objcMethod }
       : overlayActive ? overlay : null,
     // REG-AUTO-OBJC-C (issue-bainary-L6-decompiler.test.mjs): -[Foo count]

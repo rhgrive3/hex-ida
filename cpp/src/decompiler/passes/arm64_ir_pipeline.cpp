@@ -400,6 +400,16 @@ static bool resolve_user_ctx_call_proto(
     return false;
   }
 
+  // #10212 (test_objc_dispatch_display_native): FMOV D0,#1.0
+  // before B objc_msgSend$update: is only a caller observation. The
+  // forwarded X0 receiver must remain available to untyped SSA lowering.
+  if (st->display && sym && pe && pe->proto_flags == kCallProtoInferred && !pe->leaf_evidence &&
+      pe->arg_count == 1u && pe->arg_kinds[0] == hex_known_sigs::PK_DOUBLE &&
+      pe->ret_kind == hex_known_sigs::RET_UINT64) {
+    const auto sel = hex::decompiler::ir::objc_msgsend_stub_selector(sym);
+    if (!sel.empty() && sel.find(':') == sel.size() - 1u) return false;
+  }
+
   // REG-FOUNDATION-ARITY (test_objc_dispatch_display_native): X3 from
   // application:didFinishLaunchingWithOptions: is not a fourth argument
   // to this Foundation API. Only refine the caller's speculative GP prefix.

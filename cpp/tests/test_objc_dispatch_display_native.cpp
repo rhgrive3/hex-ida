@@ -63,6 +63,22 @@ void unclassified_forwarding() {
   assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
 }
 
+// #10212: FMOV D0,#1.0 does not write the X0 receiver.
+void fp_receiver() {
+  for (bool caller_fp : {false, true}) {
+    hex_engine_user_ctx_reset();
+    bind(0x4100, "_objc_msgSend$update:", 0);
+    if (caller_fp) {
+      const uint8_t fp = PK_DOUBLE;
+      assert(hex_engine_user_ctx_add_call_proto(0x4100, 1, RET_UINT64, 2, &fp, 1) == HEX_OK);
+    }
+    const auto c = emit("-[Bag update:]", {0x1e6e1000, 0x1400003f});
+    assert(c.find("update:(self, 1.0)") != std::string::npos);
+    assert(c.find("a3") == std::string::npos);
+    assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  }
+}
+
 void slot_forwarding() {
   for (unsigned gp : {0u, 2u}) {
     hex_engine_user_ctx_reset();
@@ -96,12 +112,24 @@ void verified_void() {
   const auto c = emit("-[Bag clear]", {0xf9400400, 0x1400003f});
   assert(c.find("void __Bag_clear_(") != std::string::npos);
   assert(c.find(" removeAllObjects];") != std::string::npos && c.find("return [") == std::string::npos);
+  const auto local = emit("-[Bag clear]", {0xa9bf7bfd, 0x9400003f, 0xa8c17bfd, 0xd65f03c0});
+  assert(local.find("void __Bag_clear_(") != std::string::npos);
+  assert(local.find(" removeAllObjects];") != std::string::npos);
+  assert(local.find("return ") == std::string::npos);
 #if __has_include("decompiler/ir/ir_objc_display.hpp")
   // #10208 has its own AST projection. It needs unsynthesized parameter names.
   hex_engine_user_ctx_reset();
   const auto projected = emit("-[Bag clear]", {0xf9400400, 0xd65f03c0}, display | HEX_EMIT_FLAG_OBJC_VOID_METHOD);
   assert(projected.find("void __Bag_clear_(id self, SEL _cmd)") != std::string::npos);
   assert(projected.find("return ") == std::string::npos);
+  // #10212: the final #10208 AST projection declines opaque message
+  // text, so the BL result at RET must already have been treated as void.
+  bind(0x4100, "_objc_msgSend$removeAllObjects", 1);
+  const auto call = emit("-[Bag clear]", {0xa9bf7bfd, 0x9400003f, 0xa8c17bfd, 0xd65f03c0},
+                         display | HEX_EMIT_FLAG_OBJC_VOID_METHOD);
+  assert(call.find("void __Bag_clear_(") != std::string::npos);
+  assert(call.find(" removeAllObjects];") != std::string::npos);
+  assert(call.find("return ") == std::string::npos);
 #endif
 }
 
@@ -182,6 +210,7 @@ int main() {
   tail();
   forwarded();
   verified_void();
+  fp_receiver();
   unclassified_forwarding();
   slot_forwarding();
   renames();

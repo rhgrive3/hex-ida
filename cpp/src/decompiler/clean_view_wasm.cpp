@@ -3392,7 +3392,12 @@ static bool run_apple_swift_pass(
       if (line.n > tmp_cap || line.p[line.n - 1u] == '\\' ||
           str_find_c(line, "\n") >= 0 || str_find_c(line, "\r") >= 0) return false;
       if (!signature && str_eq_c(line, "#include <stdint.h>")) continue;
-      if (str_find_c(line, "#") >= 0 || str_find_c(line, "%:") >= 0) return false;
+      // #10212 (test_demangler_engine_native): trigraph splicing,
+      // digraph braces and raw strings can hide a reference or the end
+      // of the body from this line lexer. Keep the extern in those cases.
+      if (str_find_c(line, "#") >= 0 || str_find_c(line, "%:") >= 0 ||
+          str_find_c(line, "??") >= 0 || str_find_c(line, "<%") >= 0 ||
+          str_find_c(line, "%>") >= 0 || str_find_c(line, "R\"") >= 0) return false;
       if (!signature) {
         if (str_find_c(line, "/*") >= 0 || str_find_c(line, "//") >= 0) return false;
         if (str_starts(line, "extern ") && str_ends(line, ";") &&
