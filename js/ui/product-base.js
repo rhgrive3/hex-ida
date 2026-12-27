@@ -5262,8 +5262,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         } catch { recordFallback('product-base:catch_L4106'); }
         return null;
       };
+      // REG-CALLS-TABLE: a published but partial index proves positive
+      // edges only, including when the selected function has no rows yet.
+      const callsIncomplete = app.program.graphCompleteness?.callsComplete === false;
       const { paths, complete } = findEntryPaths(app.program, nameOf, addr);
-      if (!paths.length) {
+      if (!paths.length && complete && !callsIncomplete) {
         origin.body.append(h('p', 'ui-sub', text('入口までの道は見つかりませんでした。', 'No path from a known entry point.')));
       } else {
         for (const path of paths) {
@@ -5283,7 +5286,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           origin.body.append(row);
         }
       }
-      if (!complete) origin.body.append(h('p', 'ui-hint', text('一部のみ探索', 'Partial search')));
+      if (!complete || callsIncomplete) origin.body.append(h('p', 'ui-hint', text('一部のみ探索', 'Partial search')));
       disposeGraphWraps();
 
       const listsGrid = h('div', 'ui-card-grid ui-call-summary');
@@ -5304,7 +5307,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         try {
           const snapshot = await app.analysisQueries.snapshot({ signal:tabSignal });
           if (!current()) return;
-          const refs = await app.analysisQueries.xrefs(snapshot, addr, { offset:0, limit:400 }, { signal:tabSignal });
+          const refs = await app.analysisQueries.xrefs(snapshot, addr, { offset:0, limit:5, dataPointersOnly:true }, { signal:tabSignal });
           if (!current()) return;
           const pointers = refs.value.filter(row => row.kind === 'data-pointer');
           if (pointers.length) {
@@ -5340,9 +5343,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         body.append(expand);
       };
       const callersCard = card(text(`呼び出し元（${callers.length}${callersTruncated ? '+' : ''}）`, `Callers (${callers.length}${callersTruncated ? '+' : ''})`));
-      if (!callers.length) {
+      if (!callers.length && !callsIncomplete && rawCallers.complete !== false) {
         callersCard.body.append(h('p', 'ui-sub', text('直接の呼び出し元は確認できませんでした。', 'No direct callers confirmed.')));
-        if (app.analysisQueries?.xrefs) void appendTableReferences(callersCard.body);
         // REG-CALLS-OBJC-NONE: "no callers" for -[AppController application:…]
         // read as dead code; a message send never appears as a direct call.
         if (/^[-+]\[/.test(functionName(app, fnInfo?.start ?? addr))) {
@@ -5371,8 +5373,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           }));
         }
       }
+      // REG-CALLS-TABLE: a partial index cannot rule out callers, but
+      // an independently confirmed data pointer still belongs on the card.
+      if (!callers.length && app.analysisQueries?.xrefs) void appendTableReferences(callersCard.body);
       const calleesCard = card(text(`呼び出し先（${callees.length}${calleesTruncated ? '+' : ''}）`, `Callees (${callees.length}${calleesTruncated ? '+' : ''})`));
-      if (!callees.length) {
+      if (!callees.length && !callsIncomplete && rawCallees.complete !== false) {
         calleesCard.body.append(h('p', 'ui-sub', text('呼び出し先は見つかりませんでした。', 'No callees found.')));
       } else {
         if (calleesTruncated) {
@@ -5402,6 +5407,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       // REG-UI-CALLS-VIEW: repeated entry steps left no graph visible on phones.
       shell.classList.add('ui-calls');
       shell.append(listsGrid, origin.root, callsActions, trackGraphWrap(renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('calls') })), graphLegend('call'));
+      if (callsIncomplete) shell.prepend(h('p', 'ui-hint', text('呼び出し索引が未完成です。一部の呼び出しが表示されない場合があります。', 'The call index is incomplete. Some calls may be missing.')));
       content.replaceChildren(shell);
     } catch (err) {
       if (tabSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
