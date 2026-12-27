@@ -45,7 +45,7 @@ struct alignas(4) HexPtrRecEdit {
   uint32_t str_len;    // +0x08
 };
 
-struct alignas(4) HexPtrRewriteArgs {
+struct alignas(sizeof(void*)) HexPtrRewriteArgs {
   const char*                 text_buf;         // +0x00
   uint32_t                    text_buf_len;     // +0x04
   const struct HexPtrInRec*   recs;             // +0x08

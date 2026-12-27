@@ -150,6 +150,16 @@ static void test_hfa_and_struct_packed_call_args_and_sret_x8() {
   CHECK(contains_str(c, ", __hex_pack_struct("));
   CHECK(contains_str(c, "= sub_2000("));
   CHECK(!validate_ir_v2_c_output(res).ok);  // synthetic aggregates are diagnostic only
+
+  // PR #10194 D4-R6-001. Even without synthetic aggregate arguments,
+  // a void call cannot supply a value to store through the X8 pointer.
+  site.arg_count = site.abi.arg_count = 0u;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+  const auto no_args = run_ir_c_backend(arena, in, cfg);
+  CHECK(no_args.ok && no_args.printed.text);
+  CHECK(no_args.unhandled_op_count > 0u);
+  CHECK(!validate_ir_v2_c_output(no_args).ok);
+  CHECK(!validate_ir_v2_c_output(no_args, IrV2OutputIntent::Display).ok);
 }
 
 static void test_ambiguous_variadic_order_is_rejected() {

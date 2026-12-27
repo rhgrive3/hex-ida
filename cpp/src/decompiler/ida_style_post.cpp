@@ -324,64 +324,6 @@ static bool has_mem_write(Str code) {
   return false;
 }
 
-static bool is_stack_buf_store_only(Str code) {
-  int32_t eq = code.find_char('=');
-  Str lhs = (eq >= 0 ? code.slice(0u, static_cast<uint32_t>(eq)) : code).trim();
-  if (lhs.find_c("global_") >= 0) {
-    int32_t pos = lhs.find_c("global_");
-    while (pos >= 0) {
-      if (pos == 0 || !is_word(lhs.p[pos - 1])) return false;
-      pos = lhs.find_c("global_", static_cast<uint32_t>(pos + 1));
-    }
-  }
-  auto is_stack_base = [](Str s) -> bool {
-    if (s.starts_with_c("stack_buf") && (s.n == 9u || !is_word(s.p[9u]))) return true;
-    if (s.starts_with_c("local_sp_")) return true;
-    if (s.n > 1u && s.p[0] == '&') {
-      uint32_t k = 1u;
-      while (k < s.n && is_ws(s.p[k])) ++k;
-      if (k < s.n && (is_alpha(s.p[k]) || s.p[k] == '_')) return true;
-    }
-    return false;
-  };
-  if (lhs.starts_with_c("stack_buf") || lhs.starts_with_c("local_sp_")) {
-    uint32_t i = 0u;
-    while (i < lhs.n && is_word(lhs.p[i])) ++i;
-    while (i < lhs.n && is_ws(lhs.p[i])) ++i;
-    if (i < lhs.n && (lhs.p[i] == '[' || lhs.p[i] == '.')) return true;
-  } else if (lhs.n > 0u && (is_alpha(lhs.p[0]) || lhs.p[0] == '_')) {
-    uint32_t i = 0u;
-    while (i < lhs.n && is_word(lhs.p[i])) ++i;
-    while (i < lhs.n && is_ws(lhs.p[i])) ++i;
-    if (i < lhs.n && lhs.p[i] == '.' && lhs.find_c("->") < 0) return true;
-  }
-  if (lhs.n > 1u && lhs.p[0] == '*') {
-    uint32_t i = 1u;
-    if (i < lhs.n && lhs.p[i] == '(') {
-      int32_t cl = match_paren(lhs, i);
-      if (cl > 0) {
-        Str cast_inner = lhs.slice(i + 1u, static_cast<uint32_t>(cl));
-        if (cast_inner.find_char(';') < 0) {
-          uint32_t j = static_cast<uint32_t>(cl) + 1u;
-          while (j < lhs.n && is_ws(lhs.p[j])) ++j;
-          if (j < lhs.n && lhs.p[j] == '(') {
-            ++j;
-            while (j < lhs.n && is_ws(lhs.p[j])) ++j;
-          }
-          if (is_stack_base(lhs.slice(j, lhs.n))) return true;
-        }
-      }
-      uint32_t j = 2u;
-      while (j < lhs.n && is_ws(lhs.p[j])) ++j;
-      if (is_stack_base(lhs.slice(j, lhs.n))) return true;
-    } else {
-      while (i < lhs.n && is_ws(lhs.p[i])) ++i;
-      if (is_stack_base(lhs.slice(i, lhs.n))) return true;
-    }
-  }
-  return false;
-}
-
 static bool is_global_only_read(Str e) {
   if (e.has_word(str_c("stack_buf"))) return false;
   for (uint32_t i = 0u; i < e.n; ++i) {
@@ -15096,20 +15038,10 @@ static bool is_bb_boundary_rec(const StyleRec& r) {
 }
 
 static void push_i64_str(VolatileArena& a, StrBuf& sb, int64_t v) {
-  if (v < 0) {
-    sb.push_ch(a, '-');
-    uint64_t uv = static_cast<uint64_t>(-v);
-    char tmp[24];
-    uint32_t k = 0u;
-    do { tmp[k++] = static_cast<char>('0' + (uv % 10ULL)); uv /= 10ULL; } while (uv > 0ULL);
-    while (k > 0u) sb.push_ch(a, tmp[--k]);
-  } else {
-    uint64_t uv = static_cast<uint64_t>(v);
-    char tmp[24];
-    uint32_t k = 0u;
-    do { tmp[k++] = static_cast<char>('0' + (uv % 10ULL)); uv /= 10ULL; } while (uv > 0ULL);
-    while (k > 0u) sb.push_ch(a, tmp[--k]);
-  }
+  // MEM-R8-001: form |INT64_MIN| in unsigned arithmetic.
+  if (v < 0) sb.push_ch(a, '-');
+  const uint64_t bits = static_cast<uint64_t>(v);
+  sb.push_u64(a, v < 0 ? 0ULL - bits : bits);
 }
 
 struct ArrayDeclInfo {
@@ -15299,7 +15231,7 @@ void coalesce_const_mem_stores(
           sb.push_ch(a, '(');
           sb.push_str(a, base);
           sb.push_c(a, " - ");
-          push_i64_str(a, sb, -min_off);
+          sb.push_u64(a, 0ULL - static_cast<uint64_t>(min_off));
           sb.push_ch(a, ')');
         }
       } else {
@@ -15314,7 +15246,7 @@ void coalesce_const_mem_stores(
           sb.push_c(a, "(uint8_t *)");
           sb.push_str(a, base);
           sb.push_c(a, " - ");
-          push_i64_str(a, sb, -min_off);
+          sb.push_u64(a, 0ULL - static_cast<uint64_t>(min_off));
         }
       }
       sb.push_c(a, ", ");
@@ -15570,7 +15502,7 @@ void coalesce_const_mem_stores(
         sb.push_ch(a, '(');
         sb.push_str(a, base);
         sb.push_c(a, " - ");
-        push_i64_str(a, sb, -off);
+        sb.push_u64(a, 0ULL - static_cast<uint64_t>(off));
         sb.push_ch(a, ')');
       }
     } else {
@@ -15585,7 +15517,7 @@ void coalesce_const_mem_stores(
         sb.push_c(a, is_src ? "(const uint8_t *)" : "(uint8_t *)");
         sb.push_str(a, base);
         sb.push_c(a, " - ");
-        push_i64_str(a, sb, -off);
+        sb.push_u64(a, 0ULL - static_cast<uint64_t>(off));
       }
     }
   };

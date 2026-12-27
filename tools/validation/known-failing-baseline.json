@@ -84,7 +84,6 @@
     "tests/v6-clean-view-ui.test.mjs",
     "tests/v6-oss-llvm-demangle.test.mjs",
     "tests/v6-reactive-explorer-and-pseudocode-ux.test.mjs",
-    "tests/v6-track02-struct-hexsig.test.mjs",
     "tests/v6-track04-region-stack-asm.test.mjs",
     "tests/v6-track05-deobf-emu.test.mjs",
     "tests/v6-track06-til-hub.test.mjs",

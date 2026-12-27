@@ -2661,7 +2661,7 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
       for (let i = 0; i < n; i++, index++) {
         const w = blockWords ? blockWords[i] : dv.getUint32(i * 4, true);
         const pc = region.vmAddr + BigInt(pos + i * 4);
-        provenance.enter(pc);
+        provenance.enter(pc, w);
         const kind = blockKinds ? blockKinds[i] : Words.classifyWord(w);
         if (index < kinds.length) kinds[index] = inlineCanonicalKinds ? canonicalProgramKind(w, kind) : kind;
 
@@ -2681,21 +2681,15 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
         const rel = Words.pcRelTarget(w, pc);
         if (rel) {
           if (rel.reg === 31) continue; // ADR/ADRP XZR do not write SP.
-          provenance.note(rel.reg, rel.value, index);
+          provenance.note(rel.reg, rel.value, index, !rel.page);
           if (!rel.page) addRef(pc, rel.value, 0);
           continue;
         }
 
         const pair = Words.pairedOffset(w);
-        const base = pair ? provenance.base(pair.rn, index, {
-          allowEntryFallback: pair.load || pair.store,
-        }) : null;
-        if (pair && base != null) {
-          const full = base + pair.imm;
+        const full = pair ? provenance.resolvePair(pair, index) : null;
+        if (full != null) {
           addRef(pc, full, pair.load ? 1 : pair.store ? 2 : 0);
-          // REG-PRFM-PRFOP (#10130, scan-parallel-equivalence): PRFM [x1] uses prfop, not a GP destination.
-          if (!pair.load && !pair.store && !pair.prefetch) provenance.note(pair.rd, full, index);
-          else if (pair.load && pair.gpDest !== false) provenance.kill(pair.rd);
           continue;
         }
 
@@ -3638,6 +3632,13 @@ const wordTarget = Words.wordTarget;
 const pcRelTarget = Words.pcRelTarget;
 const pairedOffset = Words.pairedOffset;
 
+function directXrefKind(kind) {
+  // PR #10197: RETAASPPC #-4 (0x5500003f) uses PC-4 for authentication.
+  // Keep that address out of branch xrefs (scan-parallel-equivalence.test.mjs).
+  if (kind === Words.KIND.RET) return 'address';
+  return kind === Words.KIND.LITERAL ? 'load' : 'branch';
+}
+
 /**
  * `target` を指している命令を region の中から探す。
  * 直接の分岐に加えて、adrp + add / adrp + ldr の 2 行組も解決する
@@ -3672,12 +3673,12 @@ async function findXrefs({ regionId, target, limit, requestId, epoch }, region =
       const w = dv.getUint32(i * 4, true);
       const byteOff = pos + i * 4;
       const pc = region.vmAddr + BigInt(byteOff);
-      provenance.enter(pc);
+      provenance.enter(pc, w);
 
       const kind = Words.classifyWord(w);
       const direct = wordTarget(w, pc);
       if (direct !== null && direct === want) {
-        out.push({ row: byteOff / 4, addr: pc, kind: kind === Words.KIND.LITERAL ? 'load' : 'branch' });
+        out.push({ row: byteOff / 4, addr: pc, kind: directXrefKind(kind) });
         if (out.length >= cap) break;
       }
       if (kind === Words.KIND.CALL || kind === Words.KIND.INDCALL ||
@@ -3688,7 +3689,7 @@ async function findXrefs({ regionId, target, limit, requestId, epoch }, region =
       }
       const rel = pcRelTarget(w, pc);
       if (rel) {
-        provenance.note(rel.reg, rel.value, index);
+        provenance.note(rel.reg, rel.value, index, !rel.page);
         if (!rel.page && rel.value === want) {
           out.push({ row: byteOff / 4, addr: pc, kind: 'address' });
           if (out.length >= cap) break;
@@ -3696,11 +3697,8 @@ async function findXrefs({ regionId, target, limit, requestId, epoch }, region =
         continue;
       }
       const pair = pairedOffset(w);
-      const base = pair ? provenance.base(pair.rn, index, {
-        allowEntryFallback: pair.load || pair.store,
-      }) : null;
-      if (pair && base != null) {
-        const full = base + pair.imm;
+      const full = pair ? provenance.resolvePair(pair, index) : null;
+      if (full != null) {
         if (full === want) {
           out.push({
             row: byteOff / 4, addr: pc,
@@ -3708,14 +3706,13 @@ async function findXrefs({ regionId, target, limit, requestId, epoch }, region =
           });
           if (out.length >= cap) break;
         }
-        // REG-PRFM-PRFOP (#10130, scan-parallel-equivalence): PRFM [x1] uses prfop, not a GP destination.
-        if (!pair.load && !pair.store && !pair.prefetch) provenance.note(pair.rd, full, index);
-        else if (pair.load && pair.gpDest !== false) provenance.kill(pair.rd);
         continue;
       }
       const memWrite = Words.memoryAccess(w);
       if (memWrite) {
-        const knownBase = !memWrite.indexed && memWrite.disp != null
+        // REG-LOOP-FIRST-ADD: a rejected PRFM pair must not reappear as
+        // a store through the generic memory route (scan-parallel-equivalence).
+        const knownBase = !pair && !memWrite.indexed && memWrite.disp != null
           ? provenance.base(memWrite.base, index, { allowEntryFallback: true }) : null;
         if (knownBase != null) {
           const full = memWrite.mode === 'post' ? knownBase : knownBase + memWrite.disp;

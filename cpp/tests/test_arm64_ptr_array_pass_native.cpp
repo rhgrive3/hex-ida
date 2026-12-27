@@ -277,6 +277,32 @@ void test_shift_and_element_provenance() {
 
 int main() {
   test_shift_and_element_provenance();
+  // D8-R1-001/002/003: preserve opposite-signed reads, integer initializers
+  // and const byte bases. A uniform, unaliased parameter can still promote.
+  const auto render = [](const char* src) {
+    char dst[4096];
+    uint32_t len = 0u;
+    const auto st = rewrite_typed_pointers_c_ex(src, std::strlen(src), dst, sizeof(dst), &len, true);
+    assert(st == PtrArrayRewriteStatus::Rewritten || st == PtrArrayRewriteStatus::Unchanged);
+    return st == PtrArrayRewriteStatus::Rewritten ? std::string(dst, len) : std::string(src);
+  };
+  const auto mixed = render("uint64_t f(uint64_t p) {\n"
+                            "    return (uint64_t)*(uint32_t *)p + *(int32_t *)p;\n}\n");
+  assert(mixed.find("uint64_t p") != std::string::npos);
+  assert(mixed.find("(uint32_t *)p") != std::string::npos);
+  assert(mixed.find("(int32_t *)p") != std::string::npos);
+  const auto init = render("uint32_t f(uint64_t q) {\n"
+                           "    uint64_t p = q;\n    return *(uint32_t *)p;\n}\n");
+  assert(init.find("uint64_t p = q;") != std::string::npos);
+  const auto bytes = render("uint32_t f(const uint8_t *p) {\n"
+                            "    return *(const uint32_t *)((uintptr_t)p + 1);\n}\n");
+  assert(bytes.find("*(const uint32_t *)&p[1]") != std::string::npos);
+  const auto unqualified = render("uint32_t f(const uint8_t *p) {\n"
+                                  "    return *(uint32_t *)((uintptr_t)p + 1);\n}\n");
+  assert(unqualified.find("unsigned char *)p") == std::string::npos);
+  const auto uniform = render("uint32_t f(uint64_t p) {\n"
+                              "    return *(uint32_t *)p;\n}\n");
+  assert(uniform.find("uint32_t *p") != std::string::npos);
   test_array_subscript_and_deref_rewrites();
   test_c11_and_gcc14_safety_protections();
   test_ida_pseudo_types_safe_skip();

@@ -24,6 +24,25 @@ using hex_decomp::is_hex;
 using hex_decomp::is_ident_start;
 using hex_decomp::is_word;
 using hex_decomp::is_ws;
+
+// OUT-R8-001: address-of or member access does not prove storage duration.
+// Restrict the exception to direct stores into generated stack slots.
+inline bool is_stack_buf_store_only(Str code) {
+  const int32_t eq = code.find_char('=');
+  if (eq < 0) return false;
+  const Str lhs = code.slice(0u, static_cast<uint32_t>(eq)).trim();
+  if (lhs.starts_with_c("stack_buf[") && lhs.n > 11u && lhs.p[lhs.n - 1u] == ']') {
+    for (uint32_t i = 10u; i + 1u < lhs.n; ++i) {
+      if (!is_digit(lhs.p[i])) return false;
+    }
+    return true;
+  }
+  if (!lhs.starts_with_c("local_sp_") || lhs.n <= 9u) return false;
+  for (uint32_t i = 9u; i < lhs.n; ++i) {
+    if (!is_hex(lhs.p[i])) return false;
+  }
+  return true;
+}
 using hex_decomp::str_c;
 
 // ============================================================================

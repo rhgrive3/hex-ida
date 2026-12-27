@@ -1818,11 +1818,13 @@ DarwinSlotResult resolve_darwin_variadic_slot_from_token(const SsaFunction& fn,
       --sp;
     };
 
-    if (ins.dead != 0u) {
+    // A previous call can write to the adjacent outgoing slot. Only the
+    // entry memory token proves there are no more stores to inspect.
+    if (ins.dead != 0u || ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) {
       finish_ambig();
       continue;
     }
-    if (ins.op == OP_PARAM || ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) {
+    if (ins.op == OP_PARAM) {
       finish_clean();
       continue;
     }
@@ -2596,6 +2598,53 @@ uint32_t joined_copy_cursor(const SsaFunction& fn) {
   return kNoVal;
 }
 
+bool stack_frame_may_depend_on_clobber(const SsaFunction& fn, uint32_t root,
+                                       const SpOffsetTable& sp, int64_t base,
+                                       int64_t saved_top, bool darwin) {
+  uint32_t stack[64]{};
+  uint32_t seen_ids[64]{};
+  uint32_t sp_top = 0u, seen_cnt = 0u;
+  bool incomplete = false;
+  auto push = [&](uint32_t vid) {
+    if (vid >= fn.num_insts) { incomplete = true; return; }
+    for (uint32_t j = 0u; j < seen_cnt; ++j)
+      if (seen_ids[j] == vid) return;
+    if (seen_cnt < 64u && sp_top < 64u) {
+      seen_ids[seen_cnt++] = vid;
+      stack[sp_top++] = vid;
+    } else incomplete = true;
+  };
+  push(root);
+  while (sp_top && !incomplete) {
+    const uint32_t cur = stack[--sp_top];
+    const auto& ci = fn.insts[cur];
+    if (ci.op == OP_CALL_CLOBBER) return true;
+    // #10016, test_reused_stack_arguments: a prior BL can write a
+    // pointer to [SP] later reloaded into X8 alongside X0 = SP+8.
+    // Darwin replay excludes stacked sources of hidden registers.
+    // A truncated dependency walk cannot establish this exclusion.
+    if (darwin && ci.op == OP_MEM_LOAD && sp.is_derived(ci.src0)) return true;
+    if (ci.dead && ci.op == OP_MEM_LOAD && sp.is_derived(ci.src0) &&
+        (!sp.has_offset(ci.src0) || !ci.mem_bytes || sp.offset_of(ci.src0) < base ||
+         sp.offset_of(ci.src0) > saved_top - static_cast<int64_t>(ci.mem_bytes)))
+      return true;
+    if (ci.op == OP_PHI) {
+      // PR #10194 IR-R4-002. A PHI starting at UINT32_MAX with one
+      // argument must not wrap to zero (test_stack_frame_dependency_limit).
+      if (!fn.phi_args || !ci.phi_cnt || static_cast<uint64_t>(ci.phi_off) + ci.phi_cnt > fn.num_phi_args) return true;
+      for (uint32_t pi = 0u; pi < ci.phi_cnt; ++pi) push(fn.phi_args[ci.phi_off + pi].val);
+    } else if (ci.op != OP_CALL && ci.op != OP_ICALL && ci.op != OP_PARAM && ci.op != OP_CONST) {
+      if (ci.src0 != kNoVal) push(ci.src0);
+      if (ci.src1 != kNoVal) push(ci.src1);
+      if (ci.src2 != kNoVal) push(ci.src2);
+    }
+  }
+  // PR #10194 IR-R4-001. X4 after 65 ADDs may depend on a
+  // clobber beyond the walk budget on AAPCS64 as well as Darwin.
+  // test_ir_ssa_call_abi_native.cpp, test_stack_frame_dependency_limit.
+  return incomplete;
+}
+
 HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVariant variant,
                                      const SsaCallProtoLookup* lookup, hex::Arena& out_arena,
                                      SsaCallAbiTable* out, SsaCallAbiWorkStats* work,
@@ -2618,14 +2667,10 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   SsaCallSite* sites = out_arena.alloc<SsaCallSite>(n);
   if (!sites) return HEX_ERR_OOM;
 
-  constexpr uint32_t kMaxBridgeOverrides = 128u;
-  SsaCallBridgeOverrides saved_ov[kMaxBridgeOverrides];
-  uint32_t saved_ov_site[kMaxBridgeOverrides];
   constexpr uint32_t kMaxResumeWrites = 512u;
   uint32_t saved_write_ids[kMaxResumeWrites]{};
   uint8_t saved_write_regs[kMaxResumeWrites]{};
   uint32_t write_count = 0u;
-  uint32_t ov_count = 0u;
   uint32_t k = 0u;
   {
   hex::ArenaScope sc(out_arena);
@@ -4365,44 +4410,29 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         producer.restore_entry_gp |= static_cast<uint8_t>((walk.stack_child[i] >> 8u) & 0xffu);
         const uint8_t vec_ov = static_cast<uint8_t>((walk.stack_child[i] >> 16u) & 0xffu);
         const uint8_t gp_ov = static_cast<uint8_t>((walk.stack_child[i] >> 24u) & 0xffu);
-        if (vec_ov || gp_ov) {
-          if (!producer.bridge_overrides) {
-            producer.bridge_overrides = out_arena.alloc<SsaCallBridgeOverrides>(1u);
-            if (!producer.bridge_overrides) return false;
-            for (uint32_t r = 0u; r < 8u; ++r) {
-              producer.bridge_overrides->vec_vals[r] = kNoVal;
-              producer.bridge_overrides->gp_vals[r] = kNoVal;
+        // All consumers see the same pre-call snapshot. Keep the union
+        // of proven overrides if more than one path visits this producer.
+        producer.bridge_vec_mask |= vec_ov;
+        producer.bridge_gp_override_mask |= gp_ov;
+        if (gp_ov) {
+          auto revive_gp_phi = [&](auto& self, uint32_t vid, uint32_t depth) -> void {
+            if (vid >= fn.num_insts || depth >= 8u) return;
+            auto& ins = fn.insts[vid];
+            if (ins.dead && (ins.op == OP_PHI || ins.op == OP_COPY || ins.op == OP_CONST || ins.op == OP_PARAM)) {
+              ins.dead = 0u;
+              if (ins.use_count < 0xffffu) ++ins.use_count;
             }
-          }
-          if (vec_ov) {
-            producer.bridge_vec_mask = vec_ov;
-            for (uint32_t r = 0u; r < 8u; ++r)
-              if (vec_ov & (1u << r)) producer.bridge_overrides->vec_vals[r] = before->vec[r];
-          }
-          if (gp_ov) {
-            producer.bridge_gp_override_mask = gp_ov;
-            auto revive_gp_phi = [&](auto& self, uint32_t vid, uint32_t depth) -> void {
-              if (vid >= fn.num_insts || depth >= 8u) return;
-              auto& ins = fn.insts[vid];
-              if (ins.dead && (ins.op == OP_PHI || ins.op == OP_COPY || ins.op == OP_CONST || ins.op == OP_PARAM)) {
-                ins.dead = 0u;
-                if (ins.use_count < 0xffffu) ++ins.use_count;
-              }
-              if (ins.op == OP_COPY && ins.src0 != kNoVal) {
-                self(self, ins.src0, depth + 1u);
-              } else if (ins.op == OP_PHI && fn.phi_args &&
-                         ins.phi_off <= fn.num_phi_args &&
-                         ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
-                for (uint32_t m = 0u; m < ins.phi_cnt; ++m)
-                  self(self, fn.phi_args[ins.phi_off + m].val, depth + 1u);
-              }
-            };
-            for (uint32_t r = 0u; r < 8u; ++r) {
-              if (gp_ov & (1u << r)) {
-                producer.bridge_overrides->gp_vals[r] = before->gp[r];
-                revive_gp_phi(revive_gp_phi, before->gp[r], 0u);
-              }
+            if (ins.op == OP_COPY && ins.src0 != kNoVal) {
+              self(self, ins.src0, depth + 1u);
+            } else if (ins.op == OP_PHI && fn.phi_args &&
+                       ins.phi_off <= fn.num_phi_args &&
+                       ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
+              for (uint32_t m = 0u; m < ins.phi_cnt; ++m)
+                self(self, fn.phi_args[ins.phi_off + m].val, depth + 1u);
             }
+          };
+          for (uint32_t r = 0u; r < 8u; ++r) {
+            if (gp_ov & (1u << r)) revive_gp_phi(revive_gp_phi, before->gp[r], 0u);
           }
         }
         // PR #10016 (Round 5 Agent D, test_aapcs64_combined_stack_and_local_x8_with_inline_vecs):
@@ -4673,19 +4703,6 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     }
   }
 
-  for (uint32_t j = 0u; j < k; ++j) {
-    if (!sites[j].bridge_overrides) continue;
-    if (ov_count < kMaxBridgeOverrides) {
-      saved_ov[ov_count] = *sites[j].bridge_overrides;
-      saved_ov_site[ov_count] = j;
-      ++ov_count;
-    } else {
-      sites[j].bridge_vec_mask = 0u;
-      sites[j].bridge_gp_override_mask = 0u;
-      sites[j].pass_entry_vectors = false;
-    }
-    sites[j].bridge_overrides = nullptr;
-  }
   // #10016, test_resumable_frame. A call with X0 = SP+8 can retain
   // this address across a later X8 result in the same frame (2368).
   // Prove a fixed frame and a register bank carried by the *actual*
@@ -5331,44 +5348,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       if (!ok) write_count = saved_wc;
       return ok;
     };
-    auto has_call_clobber_dep_sf = [&](uint32_t root) -> bool {
-      uint32_t stack[64]{};
-      uint32_t seen_ids[64]{};
-      uint32_t sp_top = 0u, seen_cnt = 0u;
-      bool incomplete = false;
-      auto push = [&](uint32_t vid) {
-        if (vid >= fn.num_insts) return;
-        for (uint32_t j = 0u; j < seen_cnt; ++j)
-          if (seen_ids[j] == vid) return;
-        if (seen_cnt < 64u && sp_top < 64u) {
-          seen_ids[seen_cnt++] = vid;
-          stack[sp_top++] = vid;
-        } else incomplete = true;
-      };
-      push(root);
-      while (sp_top) {
-        const uint32_t cur = stack[--sp_top];
-        const auto& ci = fn.insts[cur];
-        if (ci.op == OP_CALL_CLOBBER) return true;
-        // #10016, test_reused_stack_arguments: a prior BL can write a
-        // pointer to [SP] later reloaded into X8 alongside X0 = SP+8.
-        // Darwin replay excludes stacked sources of hidden registers.
-        // A truncated dependency walk cannot establish this exclusion.
-        if (darwin && ci.op == OP_MEM_LOAD && sp.is_derived(ci.src0)) return true;
-        if (ci.dead && ci.op == OP_MEM_LOAD && sp.is_derived(ci.src0) &&
-            (!sp.has_offset(ci.src0) || !ci.mem_bytes || sp.offset_of(ci.src0) < base ||
-             sp.offset_of(ci.src0) > saved_top - static_cast<int64_t>(ci.mem_bytes)))
-          return true;
-        if (ci.op == OP_PHI) {
-          if (!fn.phi_args || ci.phi_off + ci.phi_cnt > fn.num_phi_args) return true;
-          for (uint32_t pi = 0u; pi < ci.phi_cnt; ++pi) push(fn.phi_args[ci.phi_off + pi].val);
-        } else if (ci.op != OP_CALL && ci.op != OP_ICALL && ci.op != OP_PARAM && ci.op != OP_CONST) {
-          if (ci.src0 != kNoVal) push(ci.src0);
-          if (ci.src1 != kNoVal) push(ci.src1);
-          if (ci.src2 != kNoVal) push(ci.src2);
-        }
-      }
-      return darwin && incomplete;
+    auto has_call_clobber_dep_sf = [&](uint32_t root) {
+      return stack_frame_may_depend_on_clobber(fn, root, sp, base, saved_top, darwin);
     };
     // #10016 (R13 Agent C, test_stack_capture_restored_entry_gp): Track
     // whether any OP_CALL/OP_ICALL can execute before each block so an
@@ -5544,7 +5525,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           while (qi < qn) {
             const uint32_t pid = q[qi++];
             const auto& pi = fn.insts[pid];
-            if (!fn.phi_args || pi.phi_off + pi.phi_cnt > fn.num_phi_args) return false;
+            if (!fn.phi_args || static_cast<uint64_t>(pi.phi_off) + pi.phi_cnt > fn.num_phi_args) return false;
             for (uint32_t a = 0u; a < pi.phi_cnt; ++a) {
               const auto& pa = fn.phi_args[pi.phi_off + a];
               const uint32_t av = peel(pa.val);
@@ -5717,7 +5698,6 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     // saves. A pointer to SP+48 in a 48-byte frame reaches caller memory.
     if (darwin && (!has_verified_epilogue || !no_caller_stack || saved_fp_mask || saved_top <= base))
       return 0u;
-    ov_count = 0u;
     for (uint32_t c = 0u; c < k; ++c) {
       sites[c].outgoing_frame_bytes = 0u;
       sites[c].guard_before_escape = false;
@@ -7333,7 +7313,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
              sp.offset_of(ci.src0) > -save_bytes - static_cast<int64_t>(ci.mem_bytes)))
           return true;
         if (ci.op == OP_PHI) {
-          if (!fn.phi_args || ci.phi_off + ci.phi_cnt > fn.num_phi_args) return true;
+          if (!fn.phi_args || static_cast<uint64_t>(ci.phi_off) + ci.phi_cnt > fn.num_phi_args) return true;
           for (uint32_t pi = 0u; pi < ci.phi_cnt; ++pi)
             push(fn.phi_args[ci.phi_off + pi].val, cur_n.need_hi64);
         } else if (ci.op == OP_COPY) {
@@ -8817,7 +8797,6 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       const auto& consumer = fn.insts[sites[triple_site].call_inst_id];
       fn.call_args[consumer.call_arg_off + 2u] = triple_x2;
     }
-    ov_count = 0u;
     for (uint32_t c = 0u; c < k; ++c) {
       sites[c].outgoing_frame_bytes = 0u;
       sites[c].guard_before_escape = false;
@@ -8873,7 +8852,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           } else if (ins.op == OP_COPY && ins.src0 != kNoVal) {
             push(ins.src0);
           } else if (ins.op == OP_PHI && fn.phi_args &&
-                     ins.phi_off + ins.phi_cnt <= fn.num_phi_args) {
+                     static_cast<uint64_t>(ins.phi_off) + ins.phi_cnt <= fn.num_phi_args) {
             for (uint32_t pi = 0u; pi < ins.phi_cnt; ++pi)
               push(fn.phi_args[ins.phi_off + pi].val);
           }
@@ -9048,13 +9027,22 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     out->resume_inst_count = fn.num_insts;
     out->resume_writes = writes;
   }
-  if (ov_count > 0u) {
-    auto* perm_ov = out_arena.alloc<SsaCallBridgeOverrides>(ov_count);
-    if (!perm_ov) return HEX_ERR_OOM;
-    for (uint32_t m = 0u; m < ov_count; ++m) {
-      perm_ov[m] = saved_ov[m];
-      sites[saved_ov_site[m]].bridge_overrides = &perm_ov[m];
+  // Materialize directly in permanent storage after scratch has been
+  // released. The snapshot belongs to fn, and alternative resume plans
+  // have already cleared the masks for any bridges they replaced.
+  for (uint32_t j = 0u; j < k; ++j) {
+    auto& site = sites[j];
+    if (!site.bridge_vec_mask && !site.bridge_gp_override_mask) continue;
+    const auto* snap = fn.call_snaps && j < fn.num_call_snaps && fn.call_snaps[j].call_inst == site.call_inst_id
+                           ? &fn.call_snaps[j] : find_snapshot(fn, site.call_inst_id);
+    if (!snap) return HEX_ERR_INVALID_ARG;
+    auto* ov = out_arena.alloc<SsaCallBridgeOverrides>(1u);
+    if (!ov) return HEX_ERR_OOM;
+    for (uint32_t r = 0u; r < 8u; ++r) {
+      ov->vec_vals[r] = (site.bridge_vec_mask & (1u << r)) ? snap->vec[r] : kNoVal;
+      ov->gp_vals[r] = (site.bridge_gp_override_mask & (1u << r)) ? snap->gp[r] : kNoVal;
     }
+    site.bridge_overrides = ov;
   }
 
   out->sites = sites;

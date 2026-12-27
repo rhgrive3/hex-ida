@@ -199,7 +199,7 @@ inline bool is_apple_long_double_scalar(const char* type, const char* cls) {
 inline bool has_aggregate_spelling(const char* type, const char* cls) {
   const char* kWords[6] = {"aggregate", "struct", "union", "record", "array", "composite"};
   for (uint32_t i = 0u; i < 6u; ++i) {
-    if (str_contains_ci(type, kWords[i]) || str_contains_ci(cls, kWords[i])) return true;
+    if (str_contains_word_ci(type, kWords[i]) || str_contains_ci(cls, kWords[i])) return true;
   }
   return false;
 }
@@ -225,28 +225,44 @@ inline const char* skip_cv_qualifiers(const char* s) {
   return s;
 }
 
+// ARM64-ABI-R1-001/004: float_bits and VectorClock are identifiers,
+// not FP or vector type tokens (test_arm64_abi_classifier_native.cpp).
+inline bool starts_type_token(const char* text, const char* token) {
+  return str_starts_with_ci(text, token) && !is_ident_char(text[cstr_len(token)]);
+}
+
 inline bool has_fp_prefix(const char* type) {
   if (has_complex_spelling(type, "")) return false;
   const char* t = skip_cv_qualifiers(type);
   if (!t) return false;
-  return str_starts_with_ci(t, "float") ||
-         str_starts_with_ci(t, "double") ||
-         str_starts_with_ci(t, "__fp16") ||
+  return starts_type_token(t, "float") ||
+         starts_type_token(t, "double") ||
+         // C <math.h> typedefs use FP registers on both ARM64 targets.
+         starts_type_token(t, "float_t") || starts_type_token(t, "double_t") ||
+         starts_type_token(t, "float16_t") || starts_type_token(t, "float32_t") ||
+         starts_type_token(t, "float64_t") || starts_type_token(t, "float128_t") ||
+         starts_type_token(t, "__fp16") ||
          has_long_double_spelling(t);
 }
 
+inline bool is_vec_leaf_type(const MemberDesc& m);
 inline bool has_vector_spelling(const char* type, const char* cls) {
-  return str_contains_ci(cls, "vector") ||
-         str_contains_ci(type, "vector") ||
-         str_contains_ci(type, "simd");
+  if (str_contains_ci(cls, "vector") || str_contains_word_ci(type, "vector") ||
+      str_contains_word_ci(type, "simd")) return true;
+  MemberDesc lane{};
+  lane.type_name = type;
+  lane.bits = 64u;
+  if (is_vec_leaf_type(lane)) return true;
+  lane.bits = 128u;
+  return is_vec_leaf_type(lane);
 }
 
 inline bool has_fp128_prefix(const char* type) {
   if (has_complex_spelling(type, "")) return false;
   const char* t = skip_cv_qualifiers(type);
   if (!t) return false;
-  return str_starts_with_ci(t, "_Float128") ||
-         str_starts_with_ci(t, "__float128");
+  return starts_type_token(t, "_Float128") ||
+         starts_type_token(t, "__float128");
 }
 
 inline bool has_wide_int128_spelling(const char* type, const char* cls) {
@@ -256,17 +272,6 @@ inline bool has_wide_int128_spelling(const char* type, const char* cls) {
          str_contains_ci(cls, "__int128") ||
          str_contains_ci(cls, "int128_t") ||
          str_contains_ci(cls, "uint128_t");
-}
-
-inline bool has_signed_spelling(const char* type) {
-  if (!type) return false;
-  const size_t n = cstr_len(type);
-  for (size_t i = 0u; i < n; ++i) {
-    if (i > 0u && !is_space(type[i - 1u])) continue;
-    if (str_starts_with_ci(type + i, "signed")) return true;
-    if (str_starts_with_ci(type + i, "int")) return true;
-  }
-  return false;
 }
 
 inline AbiClass check_scalable_class(const char* type, const char* cls) {
@@ -390,7 +395,6 @@ struct ValidatedLayout {
 };
 
 inline bool is_fp_leaf_type(const MemberDesc& m, bool long_double_64 = false);
-inline bool is_vec_leaf_type(const MemberDesc& m);
 
 // Validates canonical aggregate layout matching aggregate-layout.js.
 ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t override_bits = 0u, bool long_double_64 = false, bool legacy_homogeneous_alignment = false) {
@@ -835,11 +839,11 @@ inline bool is_fp_leaf_type(const MemberDesc& m, bool long_double_64) {
            span_eq_ci(p, len, "fp16") || span_eq_ci(p, len, "f16");
   }
   if (m.bits == 32u) {
-    return span_eq_ci(p, len, "float") || span_eq_ci(p, len, "float32_t") ||
+    return span_eq_ci(p, len, "float") || span_eq_ci(p, len, "float_t") || span_eq_ci(p, len, "float32_t") ||
            span_eq_ci(p, len, "f32") || span_eq_ci(p, len, "binary32");
   }
   if (m.bits == 64u) {
-    return span_eq_ci(p, len, "double") || span_eq_ci(p, len, "float64_t") ||
+    return span_eq_ci(p, len, "double") || span_eq_ci(p, len, "double_t") || span_eq_ci(p, len, "float64_t") ||
            span_eq_ci(p, len, "f64") || span_eq_ci(p, len, "binary64") ||
            (long_double_64 && span_is_long_double(p, len));
   }
@@ -905,8 +909,9 @@ inline bool is_vec_leaf_type(const MemberDesc& m) {
          span_eq_ci(p, len, "__simd128_t");
 }
 
-// Inference is limited to complete, typed nested-union layouts. An
-// untyped lane never proves a bank without an explicit homogeneous hint.
+// ARM64-ABI-R1-002: three contiguous float members imply v0..v2 even
+// without an HFA hint. An untyped or mixed lane cannot prove that bank
+// (test_arm64_abi_classifier_native.cpp).
 void scan_union_lane_types(const MemberDesc* members, uint32_t count, uint32_t depth,
                            bool long_double_64, bool& has_union, bool& fp, bool& vec) {
   if (depth > kMaxFlattenDepth || !members) { fp = false; vec = false; return; }
@@ -923,14 +928,16 @@ void scan_union_lane_types(const MemberDesc* members, uint32_t count, uint32_t d
     }
   }
 }
-AbiClass infer_nested_union_homogeneous(const TypeDesc& desc, bool long_double_64) {
+AbiClass infer_typed_homogeneous(const TypeDesc& desc, bool long_double_64) {
   if (desc.is_hfa != TriBool::UNSET || desc.is_hva != TriBool::UNSET || desc.padding_count ||
-      !has_nested_or_array_members(desc)) return AbiClass::NONE;
+      !desc.members || !desc.member_count) return AbiClass::NONE;
+  const bool flat = !has_nested_or_array_members(desc);
+  if (flat && (!desc.has_layout || desc.member_count > 4u)) return AbiClass::NONE;
   const char* cls = desc.abi_class_hint ? desc.abi_class_hint : "";
   if (str_contains_ci(cls,"hfa") || str_contains_ci(cls,"hva") || str_contains_ci(cls,"homogeneous")) return AbiClass::NONE;
   bool has_union = false, fp = true, vec = true;
   scan_union_lane_types(desc.members,desc.member_count,0u,long_double_64,has_union,fp,vec);
-  if (!has_union || (!fp && !vec)) return AbiClass::NONE;
+  if ((!has_union && !(flat && fp)) || (!fp && !vec)) return AbiClass::NONE;
   const ValidatedLayout layout = validate_canonical_layout(desc,0u,long_double_64);
   if (!layout.valid || !layout.members_homogeneous || layout.member_count == 0u ||
       layout.member_count > 4u ||
@@ -1097,7 +1104,7 @@ void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& 
         param.member_count == 0u && param.element_bits == 0u;
     const bool agg_meta_invalid =
         (param.is_hfa == TriBool::INVALID) || (param.is_hva == TriBool::INVALID);
-    const AbiClass inferred = !pointer && !is_complex && scalable == AbiClass::NONE ? infer_nested_union_homogeneous(param,false) : AbiClass::NONE;
+    const AbiClass inferred = !pointer && !is_complex && scalable == AbiClass::NONE ? infer_typed_homogeneous(param,false) : AbiClass::NONE;
     const bool hfa = !pointer &&
                      (complex_fast_proven ||
                       (is_complex && !complex_fast) ||
@@ -1687,7 +1694,7 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
         !agg_meta_invalid && param.is_hfa != TriBool::FALSE_VAL &&
         param.is_hva != TriBool::TRUE_VAL && !str_contains_ci(cls, "hva") &&
         param.member_count == 0u && param.element_bits == 0u;
-    const AbiClass inferred = !pointer && !is_complex ? infer_nested_union_homogeneous(param,true) : AbiClass::NONE;
+    const AbiClass inferred = !pointer && !is_complex ? infer_typed_homogeneous(param,true) : AbiClass::NONE;
     const bool hfa = !pointer &&
                      (complex_fast_proven ||
                       is_complex ||
@@ -1790,8 +1797,9 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
       else if (bytes >= 2u) align_bytes = 2u;
     }
 
-    const bool is_signed = (param.is_signed == TriBool::TRUE_VAL) ||
-                           (param.is_signed == TriBool::UNSET && has_signed_spelling(type));
+    // PR #10194 D4-R11-001. Darwin sign-extends short but not a
+    // typedef named Interval (test_arm64_abi_classifier_native.cpp).
+    const bool is_signed = infer_signed_from_type_desc(param);
     const bool apple_ld_conflict = apple_ld && explicit_bits_proven && bits != 64u;
 
     if (!homogeneous && !aggregate && !apple_ld && !pointer && !vector &&
@@ -2532,7 +2540,7 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
   }
 
   // Homogeneous HFA/HVA return check.
-  const AbiClass inferred = !is_ptr && !is_complex ? infer_nested_union_homogeneous(ret,long_double_64) : AbiClass::NONE;
+  const AbiClass inferred = !is_ptr && !is_complex ? infer_typed_homogeneous(ret,long_double_64) : AbiClass::NONE;
   const bool is_hfa = !is_ptr && (is_complex || ret.is_hfa == TriBool::TRUE_VAL || str_contains_ci(cls, "hfa") || str_contains_ci(cls, "homogeneous") || inferred == AbiClass::HFA);
   const bool is_hva = !is_ptr && (ret.is_hva == TriBool::TRUE_VAL || str_contains_ci(cls, "hva") || inferred == AbiClass::HVA);
   if (is_hfa || is_hva) {
@@ -2585,17 +2593,21 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
     return;
   }
 
-  // Scalar FP / vector return in v0.
-  if (!is_ptr && (ret.is_vector == TriBool::TRUE_VAL ||
+  // ARM64-ABI-R1-006: expose the byte width even for a scalar in one
+  // register (e.g. 32-bit float -> 4, test_arm64_abi_classifier_native.cpp).
+  // PR #10198: struct vector { uint64_t a, b; } returns in x0/x1.
+  // Its tag cannot override the layout. HFAs/HVAs are handled above.
+  // Regression: test_arm64_abi_classifier_native.cpp.
+  const bool vector_return = ret.is_vector == TriBool::TRUE_VAL || has_vector_spelling(type, cls);
+  if (!is_ptr && !aggregate && (vector_return ||
                   str_contains_ci(cls, "fp") || str_contains_ci(cls, "float") ||
-                  str_contains_ci(cls, "vector") || (has_fp_prefix(type) || has_fp128_prefix(type)))) {
+                  (has_fp_prefix(type) || has_fp128_prefix(type)))) {
     out.is_void = false;
     out.regs[0] = RegRef{RegBank::FP, 0u};
     out.reg_count = 1u;
     out.bits = return_bits;
-    out.abi_class = (ret.is_vector == TriBool::TRUE_VAL || str_contains_ci(cls, "vector"))
-                        ? AbiClass::VECTOR
-                        : AbiClass::FP;
+    out.bytes = ceil_div(return_bits, 8u);
+    out.abi_class = vector_return ? AbiClass::VECTOR : AbiClass::FP;
     return;
   }
 
@@ -2652,6 +2664,7 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
     out.regs[0] = RegRef{RegBank::GP, 0u};
     out.reg_count = 1u;
     out.bits = return_bits;
+    out.bytes = ceil_div(return_bits, 8u);
     out.abi_class = is_ptr ? AbiClass::POINTER : AbiClass::INTEGER;
   }
 }
@@ -2800,6 +2813,66 @@ void classify_darwin_swift_return_impl(
 }
 
 }  // namespace
+
+// AUDIT-R1-D-006: CGPoint/NSPoint are not signed types merely because
+// their name ends in "int". Recognize complete primitive specifiers and
+// whole standard aliases only; leave unknown named types unspecified.
+// Regression: cpp/tests/test_arm64_abi_classifier_native.cpp.
+bool infer_signed_from_type_desc(const hex::abi::TypeDesc& td) {
+  if (td.is_signed != hex::abi::TriBool::UNSET) {
+    return td.is_signed == hex::abi::TriBool::TRUE_VAL;
+  }
+  auto type_space = [](char c) { return is_space(c) || c == '\f' || c == '\v'; };
+  const char* p = td.type_name;
+  if (!p) return false;
+  bool primitive_signed = false;
+  bool plain_char = false;
+  bool explicit_signed = false;
+  bool signed_alias = false;
+  bool accepts_signed_prefix = false;
+  uint32_t tokens = 0u;
+  while (*p != '\0') {
+    if (type_space(*p)) { ++p; continue; }
+    const char* begin = p++;
+    while (*p != '\0' && !type_space(*p)) ++p;
+    const auto eq = [&](const char* keyword) {
+      const char* t = begin;
+      for (; t != p && *keyword; ++t, ++keyword) {
+        char c = *t;
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+        if (c != *keyword) return false;
+      }
+      return t == p && *keyword == '\0';
+    };
+
+    if (eq("const") || eq("volatile") || eq("restrict") ||
+        eq("__restrict") || eq("__restrict__")) continue;
+    ++tokens;
+    if (eq("signed")) {
+      explicit_signed = true;
+      primitive_signed = true;
+    } else if (eq("int") || eq("short") || eq("long")) {
+      primitive_signed = true;
+    } else if (eq("char")) {
+      plain_char = true;
+    } else if (eq("__int8") || eq("__int16") || eq("__int32") || eq("__int64") || eq("__int128")) {
+      // #10174: signed __int128 is a signed builtin even without is_signed.
+      // Do not extend that grammar to typedefs (test_arm64_abi_classifier_native).
+      signed_alias = true;
+      accepts_signed_prefix = true;
+    } else if (eq("__int128_t") || eq("int8_t") || eq("int16_t") ||
+               eq("int32_t") || eq("int64_t") || eq("int128_t") || eq("intptr_t") ||
+               eq("int_least8_t") || eq("int_least16_t") || eq("int_least32_t") || eq("int_least64_t") ||
+               eq("int_fast8_t") || eq("int_fast16_t") || eq("int_fast32_t") || eq("int_fast64_t") ||
+               eq("intmax_t") || eq("ssize_t") || eq("ptrdiff_t")) {
+      signed_alias = true;
+    } else {
+      return false;  // unsigned, pointers, aggregates, FP, or an unknown name
+    }
+  }
+  if (signed_alias) return tokens == 1u || (accepts_signed_prefix && explicit_signed && tokens == 2u);
+  return primitive_signed && (!plain_char || (explicit_signed && tokens == 2u));
+}
 
 bool flatten_homogeneous_aggregate(
     const MemberDesc* members,

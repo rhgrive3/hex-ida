@@ -354,6 +354,70 @@ void test_user_context_seed_propagation() {
 }
 
 // ---------------------------------------------------------------------------
+// ARM64-ABI-R2-C01: STRB consumes one byte of a copied x1, while
+// the return still needs the entire value, e.g. 0x1234 rather than 0x34.
+void test_narrow_store_of_copy() {
+  for (bool wide_return : {false, true}) {
+    SsaHarness h;
+    IrInst insts[4]{};
+    for (auto& ins : insts) {
+      ins.width = 64u;
+      ins.reg_class = sir::REG_CLASS_GP;
+      ins.src0 = ins.src1 = ins.src2 = ins.mem_token = kNoVal;
+    }
+    insts[0].op = insts[1].op = sir::OP_PARAM;
+    insts[1].imm = 1u;
+    insts[2].op = sir::OP_COPY;
+    insts[2].src0 = 1u;
+    insts[3].op = sir::OP_MEM_STORE;
+    insts[3].mem_bytes = 1u;
+    insts[3].width = 8u;
+    insts[3].src0 = 0u;
+    insts[3].src1 = 2u;
+    sir::BlockTerm term{};
+    term.op = sir::TERM_RET;
+    term.val = 2u;
+    term.width = 64u;
+    h.fn = {};
+    h.fn.insts = insts;
+    h.fn.num_insts = 4u;
+    h.fn.terms = &term;
+    h.fn.num_blocks = 1u;
+    h.fn.has_ret_val = wide_return;
+    TypeEnv env;
+    env.reset();
+    IrTypeMap map{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map) == HEX_OK);
+    if (wide_return) assert(map.type_of(2u).is_unknown() || map.type_of(2u).bit_width == 64u);
+    else assert(is_kind(map, 2u, TypeKind::UINT_N, 8u));
+  }
+}
+
+void test_pointer_load_width_and_offset() {
+  // PR #10194 D4-R8-001. A pointer-to-pointer supplies a type only
+  // for a complete pointer accessed at the base.
+  hex_engine_user_ctx_reset();
+  auto& ctx = hex::decompiler::get_user_decompile_context();
+  assert(ctx.add_var_type("a1", 2u, "int **", 6u) == HEX_OK);
+  for (uint32_t offset : {0u, 16u}) {
+    for (bool wide : {false, true}) {
+      const uint32_t prog[] = {
+          wide ? enc_ldr_x(0, 0, offset) : enc_ldr_w(0, 0, offset), enc_ret()};
+      SsaHarness h;
+      h.build(prog, 2u);
+      TypeEnv env;
+      env.reset();
+      env.attach_user_context(&ctx);
+      IrTypeMap map{};
+      assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, nullptr, nullptr) == HEX_OK);
+      const auto ty = map.type_of(h.ret_val());
+      if (wide && !offset) assert(ty.kind == TypeKind::PTR && ty.ptr_depth == 1);
+      else assert(ty.kind == TypeKind::UINT_N && ty.bit_width == (wide ? 64 : 32));
+    }
+  }
+  hex_engine_user_ctx_reset();
+}
+
 // 1b. FP return type is not forced onto x0 (TERM_RET carries x0 only)
 // ---------------------------------------------------------------------------
 void test_fp_return_type_not_applied_to_x0() {
@@ -2129,6 +2193,8 @@ void test_invalid_and_empty() {
 int main(void) {
   test_atomic_address_is_not_narrowed_by_w_view();
   test_user_context_seed_propagation();
+  test_narrow_store_of_copy();
+  test_pointer_load_width_and_offset();
   test_fp_return_type_not_applied_to_x0();
   test_til_call_from_call_site_meta();
   test_long_call_symbol_til_lookup();

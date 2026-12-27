@@ -96,6 +96,59 @@ export function isNeonStructLdst(w) {
     ((w & 0xBF800000) >>> 0) === 0x0D800000;
 }
 
+// PR #10197, REG-NEON-USAGE (tests/scan-parallel-equivalence.test.mjs).
+// Match decode_neon_struct before recording any operands. 0x0c001000 has
+// no register list and 0x0d00e000 would be an unallocated replicate store.
+function decodeNeonStructList(w) {
+  const size = (w >>> 10) & 3;
+  if (!(w & 0x01000000)) {
+    const opcode = (w >>> 12) & 15;
+    const interleaved = opcode === 0 || opcode === 4 || opcode === 8;
+    if (interleaved && size === 3 && !(w & 0x40000000)) return null;
+    switch (opcode) {
+      case 0: case 2: return { count:4, lane:false };
+      case 4: case 6: return { count:3, lane:false };
+      case 7: return { count:1, lane:false };
+      case 8: case 10: return { count:2, lane:false };
+      default: return null;
+    }
+  }
+  const opcode = (w >>> 13) & 7;
+  const scale = opcode >>> 1;
+  const s = (w >>> 12) & 1;
+  if (scale === 1 && (size & 1)) return null;
+  if (scale === 2 && (size > 1 || (size === 1 && s))) return null;
+  if (scale === 3 && (!(w & 0x00400000) || s)) return null;
+  const count = 1 + ((opcode & 1) << 1) + ((w >>> 21) & 1);
+  return { count, lane:scale !== 3 };
+}
+
+// REG-EXTR: reserved W shifts (#32..63) and CSEL with S=1 must
+// preserve the base register. See audit-fix-lane04.test.mjs.
+function isExtr(w) {
+  const sf = w >>> 31;
+  return (w & 0x7fa00000) === 0x13800000 && sf === ((w >>> 22) & 1) &&
+    (sf !== 0 || !(w & 0x8000));
+}
+
+// DEC-R10-001/002: match is_bitfield and is_logic_imm for GP usage.
+function isBitfield(w) {
+  const sf = w >>> 31;
+  return (w & 0x1f800000) === 0x13000000 && ((w >>> 29) & 3) !== 3 &&
+    sf === ((w >>> 22) & 1) && (sf !== 0 || !(w & 0x00208000));
+}
+
+function isLogicImm(w) {
+  if ((w & 0x1f800000) !== 0x12000000) return false;
+  const n = (w >>> 22) & 1;
+  const bits = (n << 6) | (~(w >>> 10) & 63);
+  return n <= (w >>> 31) && (bits & (bits - 1)) !== 0;
+}
+
+function isCondSelect(w) {
+  return (w & 0x3fe00800) === 0x1a800000;
+}
+
 // HEX-AUDIT-R2-B-01: only the word/dword LDAPR forms have post-index.
 export function isLdaprPostIndex(w) {
   return ((w & 0xBFFFFC00) >>> 0) === 0x99C00800;
@@ -256,7 +309,7 @@ export function decodeArithAddSub(w) {
 
 export function isClampOrCond(w) {
   w = w >>> 0;
-  if (((w & 0x1FE00800) >>> 0) === 0x1A800000) return true;
+  if (isCondSelect(w)) return true;
   if (((w & 0xFF200C00) >>> 0) === 0x1E200C00) return true;
   if (((w & 0xFF20CC00) >>> 0) === 0x1E204800) {
     const op = (w >>> 12) & 0xF;
@@ -380,6 +433,7 @@ export function classifyInsn(w) {
     return (((w >>> 22) & 3) === 0) ? INSN_CLASS.STORE : INSN_CLASS.LOAD;
   }
   if (isNeonStructLdst(w)) {
+    if (!decodeNeonStructList(w)) return INSN_CLASS.OTHER;
     return (((w >>> 22) & 1) !== 0) ? INSN_CLASS.LOAD : INSN_CLASS.STORE;
   }
   if (((w & 0x3A000000) >>> 0) === 0x28000000) {
@@ -419,10 +473,26 @@ export function classifyInsn(w) {
   }
   if (((w & 0x1F800000) >>> 0) === 0x13000000 ||
       ((w & 0x7FE0F000) >>> 0) === 0x1AC02000 ||
-      (((w & 0x7FA00000) >>> 0) === 0x13800000 && ((w >>> 31) & 1) === ((w >>> 22) & 1))) {
+      isExtr(w)) {
     return INSN_CLASS.BITWISE;
   }
   return INSN_CLASS.OTHER;
+}
+
+// Match the target decoder's scalar integer/FP transfer checks.
+// Only D[1] is allocated for type 2. W/D and X/S FMOV are reserved.
+function isFpIntTransfer(w) {
+  const type = (w >>> 22) & 3;
+  const op = (w >>> 16) & 31;
+  const sf = w >>> 31;
+  if ((w & 0x7f20fc00) === 0x1e200000) {
+    if (type === 2) return sf !== 0 && (op === 14 || op === 15);
+    if (op === 30) return !sf && type === 1;
+    if (op === 6 || op === 7) return type === 3 || sf === type;
+    return op < 6 || (op & 7) < 2;
+  }
+  return (w & 0x7f200000) === 0x1e000000 && type !== 2 &&
+    ((op & 30) === 2 || (op & 30) === 24) && (sf !== 0 || (w & 0x8000) !== 0);
 }
 
 export function decodeRegUsage(w) {
@@ -499,15 +569,96 @@ export function decodeRegUsage(w) {
     return u;
   }
 
-  const ro = decodeRegOffsetLoad(w);
-  if (ro) {
-    if (ro.rn < 31) {
-      u.gpRead = (u.gpRead | (1 << ro.rn)) >>> 0;
-      u.gpBaseRead = (u.gpBaseRead | (1 << ro.rn)) >>> 0;
+  // B10-010: LDXR X19,[X1] and FMOV X19,D0 overwrite a pending
+  // ADRP page. See wasm-xref-linker.test.mjs for the reverse controls.
+  if ((w & 0x3f000000) === 0x08000000) {
+    const ordered = (w & 0x00800000) !== 0;
+    const load = (w & 0x00400000) !== 0;
+    const pair = (w & 0x00200000) !== 0;
+    const size = w >>> 30;
+    const rs = (w >>> 16) & 31, rt = w & 31, rt2 = (w >>> 10) & 31;
+    if (ordered) {
+      if (rt2 !== 31 || (!pair && rs !== 31)) return u;
+    } else if (pair && size < 2) {
+      if (rt2 !== 31 || ((rs | rt) & 1)) return u;
+    } else if ((!pair && rt2 !== 31) || (load && rs !== 31)) {
+      return u;
     }
-    addGpR(ro.rm);
-    const isSigned64 = ((w >>> 22) & 3) === 2;
-    addGpW(ro.rt, ro.width >= 8 || isSigned64);
+    addGpR((w >>> 5) & 31);
+    u.gpBaseRead = u.gpRead;
+    if (pair && (ordered || size < 2)) {
+      const is64 = ordered ? size === 3 : size === 1;
+      addGpR(rs);
+      addGpR(rt);
+      addGpW(rs, is64);
+      if (!ordered) {
+        addGpR(rs + 1);
+        addGpR(rt + 1);
+        addGpW(rs + 1, is64);
+      }
+    } else if (load) {
+      addGpW(rt, size === 3);
+      if (pair) addGpW(rt2, size === 3);
+    } else {
+      addGpR(rt);
+      if (pair) addGpR(rt2);
+      if (!ordered) addGpW(rs, false);
+    }
+    return u;
+  }
+  if ((w & 0x3f200c00) === 0x38200000 && ((w >>> 12) & 15) < 9) {
+    addGpR((w >>> 5) & 31);
+    u.gpBaseRead = u.gpRead;
+    addGpR((w >>> 16) & 31);
+    addGpW(w & 31, (w >>> 30) === 3);
+    return u;
+  }
+  if (isFpIntTransfer(w)) {
+    const op = (w >>> 16) & 31;
+    const type = (w >>> 22) & 3;
+    const rn = (w >>> 5) & 31, rd = w & 31;
+    if (op === 2 || op === 3 || op === 7 || op === 15) {
+      addGpR(rn);
+      if (op === 15) addFpR(rd);
+      addFpW(rd, type === 1 || type === 2);
+    } else {
+      addFpR(rn);
+      addGpW(rd, (w >>> 31) !== 0);
+    }
+    return u;
+  }
+
+  // ARM64-R3D1-002: MRS/SYSL define Rt, MSR/SYS read it.
+  if (((w & 0xffc00000) >>> 0) === 0xd5000000 && (w & 0x00180000)) {
+    if (w & 0x00200000) addGpW(w & 31, true);
+    else addGpR(w & 31);
+    return u;
+  }
+  if ((w & 0x3b000000) === 0x18000000 && (w >>> 30) !== 3) {
+    if (w & 0x04000000) addFpW(w & 31, (w >>> 30) !== 0);
+    else addGpW(w & 31, (w >>> 30) !== 0);
+    return u;
+  }
+
+  // PR #10197, REG-OFFSET-USAGE (tests/scan-parallel-equivalence.test.mjs).
+  // STR Q0,[X2,X3,LSL #4] reads V0 and both GPs. Only X2 is the base.
+  // Reuse classification to exclude PRFM and reserved options and scales.
+  if ((w & 0x3b200c00) === 0x38200800) {
+    const kind = classifyInsn(w);
+    if (kind !== INSN_CLASS.LOAD && kind !== INSN_CLASS.STORE) return u;
+    const rt = w & 31;
+    addGpR((w >>> 5) & 31);
+    u.gpBaseRead = u.gpRead;
+    addGpR((w >>> 16) & 31);
+    const vector = (w & 0x04000000) !== 0;
+    if (kind === INSN_CLASS.STORE) {
+      if (vector) addFpR(rt);
+      else addGpR(rt);
+    } else if (vector) {
+      addFpW(rt, (w >>> 30) === 3 || (w & 0x00800000) !== 0);
+    } else {
+      addGpW(rt, (w >>> 30) === 3 || ((w >>> 22) & 3) === 2);
+    }
     return u;
   }
 
@@ -551,6 +702,8 @@ export function decodeRegUsage(w) {
   }
 
   if (isNeonStructLdst(w)) {
+    const list = decodeNeonStructList(w);
+    if (!list) return u;
     const rn = (w >>> 5) & 31;
     const rt = w & 31;
     const isLoad = ((w >>> 22) & 1) !== 0;
@@ -561,8 +714,12 @@ export function decodeRegUsage(w) {
       if (isPost) u.gpWrite = (u.gpWrite | (1 << rn)) >>> 0;
     }
     if (isPost) addGpR((w >>> 16) & 31);
-    if (isLoad) addFpW(rt, true);
-    else addFpR(rt);
+    // 0x4cc64bff wraps from V31 to V0,V1. Lane loads preserve other lanes.
+    for (let i = 0; i < list.count; ++i) {
+      const reg = (rt + i) & 31;
+      if (isLoad) addFpW(reg, true);
+      if (!isLoad || list.lane) addFpR(reg);
+    }
     return u;
   }
 
@@ -624,7 +781,9 @@ export function decodeRegUsage(w) {
     return u;
   }
 
-  if (((w & 0x1F800000) >>> 0) === 0x12000000 || ((w & 0x1F800000) >>> 0) === 0x13000000) {
+  const bitfield = isBitfield(w);
+  if (isLogicImm(w) || bitfield) {
+    if (bitfield && ((w >>> 29) & 3) === 1) addGpR(w & 31);
     const is64 = ((w >>> 31) & 1) !== 0;
     addGpR((w >>> 5) & 31);
     addGpW(w & 31, is64);
@@ -641,7 +800,7 @@ export function decodeRegUsage(w) {
   }
 
   // EXTR (Extract register / ROR immediate)
-  if (((w & 0x7FA00000) >>> 0) === 0x13800000 && (((w >>> 31) & 1) === ((w >>> 22) & 1))) {
+  if (isExtr(w)) {
     const is64 = ((w >>> 31) & 1) !== 0;
     addGpR((w >>> 5) & 31);
     addGpR((w >>> 16) & 31);
@@ -649,9 +808,20 @@ export function decodeRegUsage(w) {
     return u;
   }
 
+  const op = (w >>> 10) & 63;
+  const unary = (w & 0x7fff0000) === 0x5ac00000 && op <= 8 && (op !== 3 || (w >>> 31) !== 0);
+  const crc = (w & 0x7fe0e000) === 0x1ac04000 && ((op & 3) === 3) === Boolean(w >>> 31);
+  if (unary || (w & 0x7ff00000) === 0x11c00000 || crc) {
+    addGpR((w >>> 5) & 31);
+    if (crc) addGpR((w >>> 16) & 31);
+    addGpW(w & 31, !crc && (w >>> 31) !== 0);
+    return u;
+  }
+
   if (((w & 0x1F000000) >>> 0) === 0x1B000000 ||
       ((w & 0x7FE0F800) >>> 0) === 0x1AC00800 ||
-      ((w & 0x1FE00800) >>> 0) === 0x1A800000) {
+      (w & 0x7fe0f000) === 0x1ac02000 || (w & 0x7fe0f000) === 0x1ac06000 ||
+      isCondSelect(w)) {
     const is64 = ((w >>> 31) & 1) !== 0;
     addGpR((w >>> 5) & 31);
     addGpR((w >>> 16) & 31);
@@ -665,11 +835,18 @@ export function decodeRegUsage(w) {
     return u;
   }
 
-  if (((w & 0xFF200C00) >>> 0) === 0x1E200800) {
+  // PR #10197, REG-FP-USAGE (tests/scan-parallel-equivalence.test.mjs).
+  // FMADD S0,S1,S2,S3 consumes Ra too. FCSEL reads both candidates.
+  // Type 3 is half precision. Type 2 and unallocated opcodes have no effects.
+  const madd = (w & 0xff000000) === 0x1f000000;
+  const fpClass = w & 0xff200c00;
+  if (madd || fpClass === 0x1e200c00 ||
+      (fpClass === 0x1e200800 && ((w >>> 12) & 15) <= 8)) {
     const ftype = (w >>> 22) & 3;
-    if (ftype <= 1) {
+    if (ftype !== 2) {
       addFpR((w >>> 5) & 31);
       addFpR((w >>> 16) & 31);
+      if (madd) addFpR((w >>> 10) & 31);
       addFpW(w & 31, ftype === 1);
       return u;
     }
@@ -685,7 +862,7 @@ export function decodeRegUsage(w) {
         addFpW(w & 31, dstOpc === 1);
         return u;
       }
-    } else if (ftype <= 1) {
+    } else if (ftype !== 2 && opcode !== 13 && (opcode < 16 || (opcode <= 19 && ftype !== 3))) {
       addFpR((w >>> 5) & 31);
       addFpW(w & 31, ftype === 1);
       return u;
@@ -694,7 +871,7 @@ export function decodeRegUsage(w) {
 
   if (((w & 0xFF20FC07) >>> 0) === 0x1E202000) {
     const ftype = (w >>> 22) & 3;
-    if (ftype <= 1) {
+    if (ftype !== 2) {
       addFpR((w >>> 5) & 31);
       if (((w >>> 3) & 1) === 0) addFpR((w >>> 16) & 31);
       return u;
@@ -703,7 +880,7 @@ export function decodeRegUsage(w) {
 
   if (((w & 0xFF201FE0) >>> 0) === 0x1E201000) {
     const ftype = (w >>> 22) & 3;
-    if (ftype <= 1) {
+    if (ftype !== 2) {
       addFpW(w & 31, ftype === 1);
       return u;
     }
@@ -857,7 +1034,7 @@ export function scanArm64RmwCore(u8, maxOut = 4096, collectHits = true) {
       continue;
     }
 
-    if (((w & 0x1FE00800) >>> 0) === 0x1A800000) {
+    if (isCondSelect(w)) {
       const crd = w & 31;
       const crn = (w >>> 5) & 31;
       const crm = (w >>> 16) & 31;

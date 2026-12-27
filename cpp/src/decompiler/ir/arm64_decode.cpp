@@ -1,5 +1,7 @@
 #include "decompiler/ir/arm64_decode.hpp"
 
+#include "arm64_insn_bits.hpp"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -325,6 +327,23 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     d->subop = barrier_kind == 0xD503309Fu ? 0u : barrier_kind == 0xD50330BFu ? 1u : 2u;
     d->aux = option;
     d->imm_u = w;
+    return true;
+  }
+
+  // ARM64-R2D3-002: SYS/SYSL have op0=1. MSR immediate writes
+  // PSTATE and has no register source (test_arm64_ir_decode_native).
+  if ((w & 0xffd80000u) == 0xd5080000u) {
+    d->kind = (w & 0x00200000u) ? DEC_SYSL : DEC_SYS;
+    d->width = 64u;
+    d->rd = w & 31u;
+    d->imm_u = (w >> 5) & 0xffffu;
+    return true;
+  }
+  unsigned pstate_imm;
+  if (hex::arm64::pstate_field(w, pstate_imm)) {
+    d->kind = DEC_MSR_IMM;
+    d->subop = static_cast<uint8_t>(((w >> 13) & 56u) | ((w >> 5) & 7u));
+    d->imm_u = (w >> 8) & 15u;
     return true;
   }
 
@@ -820,6 +839,50 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
   // Atomics (Exclusive, Load-Acquire/Store-Release, LSE CAS / LDADD* / SWP*)
   // ---------------------------------------------------------------------------
 
+  // ARM64-MEM-003 / ARM64-R3D3-001: LDAPR (0xf8bfc020) overlaps
+  // the LSE major opcode but is an RCpc load, not a read-modify-write.
+  // Retain addressing, sign and ordering (test_arm64_ir_decode_native).
+  if (hex::arm64::is_ldapr_insn(w) || hex::arm64::is_ldapur_stlur_insn(w)) {
+    const bool unscaled = hex::arm64::is_ldapur_stlur_insn(w);
+    const bool post = hex::arm64::is_ldapr_post_index(w);
+    const unsigned opc = unscaled ? (w >> 22) & 3u : 1u;
+    const uint8_t rt = w & 31u;
+    const uint8_t rn = (w >> 5) & 31u;
+    if (post && rt == rn && rn != 31u) return false; // constrained writeback overlap
+    d->kind = opc ? DEC_RCPC_LOAD : DEC_RCPC_STORE;
+    d->rd = rt;
+    d->rn = rn;
+    d->width = (w >> 30) == 3u || opc == 2u ? 64u : 32u;
+    d->mem_kind = MEM_ATOMIC;
+    d->aux = 1u << (w >> 30);
+    d->flags = !opc ? DEC_FLAG_RELEASE : (post && rt == 31u ? DEC_FLAG_NONE : DEC_FLAG_ACQUIRE);
+    if (opc >= 2u) d->flags |= DEC_FLAG_SIGNED;
+    d->addr_mode = post ? ADDR_POST_INDEX : (unscaled ? ADDR_UNSCALED : ADDR_UNSIGNED_OFFSET);
+    d->imm_s = unscaled ? sign_extend((w >> 12) & 511u, 9) : (post ? d->aux : 0u);
+    return true;
+  }
+  // PR #9993 B6: LDRAA/LDRAB, e.g. 0xf8200420, must remain
+  // undecoded here until authentication has an IR consumer. The target
+  // decoder supplies disassembly (test_pr9993_lane_c1_ir_native).
+  if (hex::arm64::is_ldraa_ldrab_insn(w)) return false;
+
+  // ARM64-MEM-002/003: size < 2 with pair set encodes CASP only
+  // with fixed Rt2=31 and two even starts. 0x087f0440 is unallocated.
+  // See test_arm64_ir_decode_native.
+  if ((w & 0xbfa07c00u) == 0x08207c00u) {
+    if (w & 0x00010001u) return false;
+    d->kind = DEC_CASP;
+    d->mem_kind = MEM_ATOMIC;
+    d->aux = (w >> 30) ? 8u : 4u;
+    d->width = d->aux * 8u;
+    d->rd = w & 31u;
+    d->rn = (w >> 5) & 31u;
+    d->ra = (w >> 16) & 31u;
+    if (w & 0x00400000u) d->flags |= DEC_FLAG_ACQUIRE;
+    if (w & 0x00008000u) d->flags |= DEC_FLAG_RELEASE;
+    return true;
+  }
+
   // LSE CAS / CASA / CASL / CASAL (byte/half/32/64)
   if ((w & 0x3FA07C00u) == 0x08A07C00u) {
     const uint32_t size = (w >> 30u) & 3u;
@@ -900,7 +963,7 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
   // LSE Atomic RMW (LDADD*, LDCLR*, LDEOR*, LDSET*, LDSMAX*, LDSMIN*, LDUMAX*, LDUMIN*) & SWP*
   if ((w & 0x3F200C00u) == 0x38200000u) {
     const uint32_t size = (w >> 30u) & 3u;
-    const bool acq = ((w >> 23u) & 1u) != 0u;
+    const bool acq = hex::arm64::lse_rmw_acquires(w); // ARM64-MEM-007
     const bool rel = ((w >> 22u) & 1u) != 0u;
     const uint32_t o3 = (w >> 15u) & 1u;
     const uint32_t opc = (w >> 12u) & 7u;
@@ -938,11 +1001,12 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
         bytes = 4u;
         width = 32u;
       } else if (opc == 1u) {
-        // LDPSW only (no STPSW, no non-temporal LDNPSW)
-        if (!is_load || mode == 0u) return false;
-        bytes = 4u;
+        // ARM64-MEM-003: 0x69000440 stores two X registers and a tag.
+        // No non-temporal STGP or LDPSW (test_arm64_ir_decode_native).
+        if (mode == 0u) return false;
+        bytes = is_load ? 4u : 8u;
         width = 64u;
-        is_signed = true;
+        is_signed = is_load;
       } else {
         bytes = 8u;
         width = 64u;
@@ -965,7 +1029,8 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
 
     const uint8_t rn = static_cast<uint8_t>((w >> 5u) & 31u);
     const int64_t imm7 = sign_extend((w >> 15u) & 0x7Fu, 7u);
-    d->kind = is_load ? DEC_LDP : DEC_STP;
+    const bool tagged = !is_load && V == 0u && opc == 1u;
+    d->kind = tagged ? DEC_STGP : (is_load ? DEC_LDP : DEC_STP);
     d->width = width;
     d->rd = static_cast<uint8_t>(w & 31u);
     d->rn = rn;
@@ -981,7 +1046,7 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
                  : (mode == 2u) ? ADDR_SIGNED_OFFSET
                                 : ADDR_PRE_INDEX;
     d->vec_subview = sub;
-    d->imm_s = imm7 * static_cast<int64_t>(bytes);
+    d->imm_s = imm7 * static_cast<int64_t>(tagged ? 16u : bytes);
     return true;
   }
 
