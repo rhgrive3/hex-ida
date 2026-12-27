@@ -2839,7 +2839,11 @@ struct LoweringCtx {
     // Do not emit fixed-arity ObjC sugar when arguments are unresolved;
     // fall through to the normal call path so guessed_call_count and
     // HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS are recorded.
+    // #10217 (test_objc_dispatch_display_native::selrefs): X1 loaded
+    // from a mutable slot may differ from its initial spelling. Use the
+    // ordinary ABI call in C mode so the runtime operand survives.
     if (!self_call && lc && lc->selector_resolved != 0u &&
+        !(objc_c_syntax && lc->initial_selector) &&
         (lc->kind == CALL_KIND_OBJC_MSG_SEND ||
          lc->kind == CALL_KIND_OBJC_MSG_SEND_SUPER ||
          lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB) &&

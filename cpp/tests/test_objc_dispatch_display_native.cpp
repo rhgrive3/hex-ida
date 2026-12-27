@@ -297,8 +297,17 @@ void selrefs() {
   uint8_t slot[136] = {0x20, 0x40, 0, 0, 0, 0, 0, 0, 'c', 'o', 'u', 'n', 't'};
   const auto words = {0x90000008u, 0xf9401101u, 0x9400003eu, 0xd65f03c0u};
   assert(emit("-[Player count]", words).find("_objc_msgSend(") != std::string::npos);
+  assert(hex_engine_user_ctx_set_flags(HEX_USER_CTX_FLAG_OBJC_C_SYNTAX, nullptr, 0) == HEX_OK);
+  const auto runtime_call = emit("f", words);
+  assert(runtime_call.find("_objc_msgSend(") != std::string::npos);
+  assert(hex_engine_user_ctx_set_flags(0, nullptr, 0) == HEX_OK);
   assert(hex_engine_user_ctx_set_objc_slots(slot, sizeof(slot), 1) == HEX_OK);
   assert(emit("-[Player count]", words).find("[self count]") != std::string::npos);
+  // #10217: LDR X1,[X8,#32] reads a mutable slot. Its initial
+  // spelling is display metadata and cannot change a C expression.
+  assert(hex_engine_user_ctx_set_flags(HEX_USER_CTX_FLAG_OBJC_C_SYNTAX, nullptr, 0) == HEX_OK);
+  assert(emit("f", words) == runtime_call);
+  assert(hex_engine_user_ctx_set_flags(0, nullptr, 0) == HEX_OK);
   for (uint32_t load : {0x91008101u, 0xb9402101u, 0xf9401501u}) {
     const auto c = emit("f", {0x90000008, load, 0x9400003e, 0xd65f03c0});
     assert(c.find("_objc_msgSend(") != std::string::npos);
