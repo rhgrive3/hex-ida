@@ -1043,7 +1043,15 @@ if (import.meta.main) {
   }
   // #10194 CLI-R10-001: lock before clearing shared outputs. An overlapping
   // build cannot remove the owner's scratch files (tests/ci/build-audit.test.mjs).
-  fs.mkdirSync(tmpDir);
+  try {
+    fs.mkdirSync(tmpDir);
+  } catch (error) {
+    // #10196: never remove a concurrent builder's scratch directory.
+    if (error.code === 'EEXIST') {
+      console.error('Check for a running WASM build. Only if none is active, remove the stale directory and retry:', tmpDir);
+    }
+    throw error;
+  }
   try {
     if (inventoryPath) prepareWasmOutputs(ROOT);
     const built=[];

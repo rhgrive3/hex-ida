@@ -225,6 +225,7 @@ test('#10194 symlinked build CLIs run, reject overlapping WASM and roll back a f
   const wasm = spawnSync(process.execPath, [link(path.join(dir, 'scripts/build-wasm.mjs'))],
     { encoding: 'utf8', env: { PATH: process.env.PATH } });
   assert.match(wasm.stderr, /EEXIST.*wasm-build-tmp/);
+  assert.match(wasm.stderr, /Only if none is active, remove the stale directory/);
   assert.equal(read(path.join(dir, '.wasm-build-tmp/owner')), 'active');
   const stamp = path.join(dir, 'js/userscript/deployment-identity.generated.js');
   const previous = 'export const DEPLOYMENT_COMMIT = "' + 'a'.repeat(40) + '";\n';
