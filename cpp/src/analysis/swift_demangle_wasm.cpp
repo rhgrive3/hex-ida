@@ -804,7 +804,7 @@ extern "C" bool hex_swift_demangle_vector_reset_for_test() {
   }
   reset_arena();
   std::vector<uint32_t> second;
-  const bool clean = second.front() == 0u && g_swift_arena_oom;
+  const bool clean = !g_swift_arena_oom && second.front() == 0u && g_swift_arena_oom;
   reset_arena();
   return clean;
 }
