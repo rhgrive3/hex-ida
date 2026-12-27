@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
 import { searchWorkerNumbers } from '../../js/core/hex-engine-bridge.js';
-import { scanWorkerNumbers } from '../../js/core/worker-number-search.js';
+import { scanWorkerNumbers } from '../../js/core/worker-scans-wasm.js';
 import { numberQuery, numberPattern } from '../../js/ui/numeric-pattern.js';
 
 test('hex prefix case never changes the byte pattern', () => {
