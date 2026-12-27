@@ -338,7 +338,10 @@ test('REG-ELF-PROGRAM-STRINGS: platform WASM scans program data and keeps ELF me
   const regions = desc.slices[0].regions;
   const app = makeApp(regions);
   const targets = App.prototype._stringTargets.call(app);
-  assert.deepEqual(targets.map(r => r.section), ['.rodata']);
+  // REG-INDEX-DATA: both producers must read the mapped writable section.
+  // This fixture's .data has no strings, so every hit still belongs to .rodata.
+  assert.deepEqual(targets.map(r => r.section), ['.rodata', '.data']);
+  const expectedIds = targets.map(r => r.id);
   const requested = [];
   app.backend.strings = params => {
     requested.push(params.regionId);
@@ -346,14 +349,14 @@ test('REG-ELF-PROGRAM-STRINGS: platform WASM scans program data and keeps ELF me
   };
   const result = await createProductSurfaceQueries(app).strings(SNAPSHOT, {}, { offset: 0, limit: 100 });
   assert.equal(result.completeness, 'complete');
-  assert.deepEqual(requested, [targets[0].id]);
+  assert.deepEqual(requested, expectedIds);
   assert.ok(result.value.some(r => r.text === '5Thing' && r.addr === 0x200228n));
   assert.ok(result.value.every(r => r.region.section === '.rodata'));
   const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
   installSharedAppArtifacts(app);
   requested.length = 0;
   const automatic = await app.ensureStrings({ autoWasm: true });
-  assert.deepEqual(requested, [targets[0].id]);
+  assert.deepEqual(requested, expectedIds);
   assert.deepEqual(automatic.map(r => r.text), result.value.map(r => r.text));
   for (const name of ['.shstrtab', '.strtab', '.comment', '.symtab']) {
     const region = regions.find(r => r.section === name);
