@@ -10,6 +10,7 @@
  */
 import { h, uiButton, plainTextInput, VirtualList } from './primitives.js';
 import { rowHeightFor } from './dense-rows.js';
+import { functionCountLabel, getCanonicalCounts, onFunctionIndexChange } from './canonical-counts.js';
 
 const REFRESH_DELAY = 200;
 /** A pause after a key press: short enough to feel immediate, long enough to
@@ -124,15 +125,21 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     if (index >= 0) list.scrollToIndex(index);
   };
 
-  const showFoot = (total, hidden) => {
-    foot.replaceChildren(h('span', null, text(`${total.toLocaleString()} 件`, `${total.toLocaleString()} functions`)));
+  const showFoot = (total, hidden, partial) => {
+    const { countState } = getCanonicalCounts(app).functions;
+    const label = functionCountLabel(countState, text, partial);
+    const count = h('span', null, total || !isBusy() ? text(`${total.toLocaleString()} 件`, `${total.toLocaleString()} functions`) : '');
+    if (label) count.append(h('span', 'ui-count-state', label));
+    foot.replaceChildren(count);
     if (hidden > 0 || showLibraries) {
-      foot.append(uiButton(showLibraries
+      const libraries = uiButton(showLibraries
         ? text('ライブラリを隠す', 'Hide libraries')
         : text(`＋ライブラリ ${hidden.toLocaleString()}`, `+ ${hidden.toLocaleString()} in libraries`), {
         cls: 'ui-function-list-libraries', pressed: showLibraries,
         onClick: () => { showLibraries = !showLibraries; void refresh(); },
-      }));
+      });
+      if (label && !showLibraries) libraries.setAttribute('aria-description', label);
+      foot.append(libraries);
     }
   };
 
@@ -198,11 +205,12 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
         current = null;
         markCurrent({ reveal: !anchor });
       }
-      showFoot(Number(found?.queryPage?.total ?? rows.length), Number(found?.hiddenCount || 0));
+      showFoot(Number(found?.queryPage?.total ?? rows.length), Number(found?.hiddenCount || 0), found?.completeness === 'partial');
     } catch (error) {
       if (own.signal.aborted || destroyed || error?.name === 'AbortError') return;
       list?.dispose();
       list = null;
+      foot.replaceChildren();
       body.replaceChildren(h('p', 'ui-hint', text('関数一覧を表示できません', 'Could not list functions')));
     }
   }
@@ -216,6 +224,8 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     const pause = Math.max(REFRESH_DELAY, Math.ceil(Number(app.symbols?.funcs?.length || 0) / 100));
     timer = setTimeout(() => void refresh(), pause); // clock-ok: paces redraws of the list (UI only)
   };
+
+  const unsubscribeIndex = onFunctionIndexChange(app, invalidate);
 
   // REG-SIDEBAR-TYPING: the pause above is for names arriving in the
   // background. A key press waited it out too: 1.5 s for 154,000 functions.
@@ -325,6 +335,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       destroyed = true;
       clearTimeout(timer);
       controller?.abort('function-list-destroyed');
+      unsubscribeIndex?.();
       observer?.disconnect();
       list?.dispose();
       root.remove();

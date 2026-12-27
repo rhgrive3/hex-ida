@@ -7,6 +7,29 @@
  * and every label can state the exact kind of quantity being shown.
  */
 
+export function functionCountLabel(state, text, partial = false) {
+  if (state === 'indexing') return text('索引作成中…', 'Indexing…');
+  if (state === 'partial' || partial) return text('一部の結果', 'Partial');
+  if (state === 'initial') return text('初期件数', 'Initial');
+  return '';
+}
+
+// Redraw on a stage transition, not on every progress tick of a large scan.
+export function onFunctionIndexChange(app, update) {
+  let previous = app.getAutoAnalysisState?.()?.staged?.status;
+  const unsubscribe = app.subscribeAutoAnalysis?.(state => {
+    const status = state?.staged?.status;
+    if (status === previous) return;
+    previous = status;
+    update();
+  });
+  // Manual discovery publishes symbols before clearing its busy promise.
+  const unsubscribeDiscovery = app.store?.subscribe?.((_state, patch) => {
+    if (patch && Object.hasOwn(patch, 'functionDiscoveryBusy')) update();
+  });
+  return () => { unsubscribe?.(); unsubscribeDiscovery?.(); };
+}
+
 function toNonNegInt(value) {
   const n = Number(value);
   return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : 0;
@@ -52,12 +75,23 @@ export function getCanonicalCounts(app) {
   const fileLoading = Boolean(store?.get?.('fileLoading'));
   let v6State = null;
   try {
-    v6State = app?.v6Workbench?.getAutoAnalysisState?.() ?? null;
+    v6State = app?.getAutoAnalysisState?.() ?? app?.v6Workbench?.getAutoAnalysisState?.() ?? null;
   } catch {
     v6State = null;
   }
   const cgStage = v6State?.staged?.stages?.callgraph ?? null;
-  const discoveryInProgress = Boolean(fileLoading || symbolsReady === false);
+  // REG-INDEX-COUNTS (issue-bainary-L5-canonical-counts): bainary-test
+  // publishes 153,492 starts before indexing adds more. Ready symbols alone
+  // do not establish a final count, even for exact function-start tables.
+  const staged = v6State?.staged;
+  const discoveryInProgress = Boolean(fileLoading || symbolsReady === false || app?.functionsBusy
+    || staged?.status === 'running' || cgStage?.status === 'running');
+  const partial = symbols?.functionStartsComplete === false || symbols?.functionDiscovery?.complete === false
+    || symbols?.functionStartsCapped || symbols?.functionDiscovery?.capped
+    || [staged?.stages?.names, cgStage].some(stage => stage?.partial || ['error', 'aborted', 'skipped'].includes(stage?.status))
+    || ['aborted', 'error'].includes(staged?.status);
+  const countState = discoveryInProgress ? 'indexing' : partial ? 'partial'
+    : staged?.status === 'idle' && fileInfo ? 'initial' : 'complete';
   const callGraphInProgress = Boolean(
     cgStage && (cgStage.status === 'running' || cgStage.status === 'in_progress' || cgStage.status === 'pending'),
   );
@@ -94,6 +128,7 @@ export function getCanonicalCounts(app) {
       symbolTable,
       callGraph,
       inProgress: discoveryInProgress,
+      countState,
       callGraphInProgress,
       sources: {
         discovered: 'app.symbols.functionCount',

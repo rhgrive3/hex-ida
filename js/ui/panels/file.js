@@ -2,7 +2,7 @@ import { Sheet, el, list, groupRow, kvRow, tapRow, noteBox, para, toast } from "
 import { addrHex, sizeText } from "../../format.js";
 import { t, isJa, pick } from "../../i18n.js";
 import { productDescriptor } from "../../platform/product-descriptor.js";
-import { getCanonicalCounts } from "../canonical-counts.js";
+import { functionCountLabel, getCanonicalCounts } from "../canonical-counts.js";
 
 export function showFileInfo(app) {
   const info = app.store.get("fileInfo");
@@ -78,8 +78,9 @@ export function showFileInfo(app) {
     ul.append(groupRow(t("file.group.symbols")));
     ul.append(kvRow(t("l5.counts.symbolTableFunctions"), symCount.toLocaleString()));
     const fnCount = counts.functions.discovered;
+    const stateLabel = functionCountLabel(counts.functions.countState, pick);
     const fnSuffix = (sym?.guessed ? pick("（推定）", " (inferred)") : "")
-      + (counts.functions.inProgress ? t("l5.counts.inProgressSuffix") : "");
+      + (counts.functions.inProgress ? t("l5.counts.inProgressSuffix") : stateLabel ? ` · ${stateLabel}` : "");
     ul.append(kvRow(t("l5.counts.discoveredFunctions"), fnCount.toLocaleString() + fnSuffix));
     if (counts.functions.callGraph != null) {
       ul.append(kvRow(

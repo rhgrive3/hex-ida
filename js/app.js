@@ -1634,6 +1634,7 @@ export class App {
       if (this.functionsBusyEpoch === epoch && this.functionsBusy === fnControl.promise) {
         this.functionsBusy = null;
         this.functionsBusyEpoch = -1;
+        this.store?.set?.({ functionDiscoveryBusy: false });
       }
     };
     fnController.signal.addEventListener('abort', onFnProducerAbort, { once: true });
@@ -1693,10 +1694,15 @@ export class App {
       fnControl.settled=true;
       fnController.signal.removeEventListener('abort', onFnProducerAbort);
       if(this._functionsBusyControl===fnControl)this._functionsBusyControl=null;
-      if(this.functionsBusyEpoch===epoch&&this.functionsBusy===fnControl.promise){this.functionsBusy=null;this.functionsBusyEpoch=-1;}
+      if(this.functionsBusyEpoch===epoch&&this.functionsBusy===fnControl.promise){
+        this.functionsBusy=null;
+        this.functionsBusyEpoch=-1;
+        this.store?.set?.({ functionDiscoveryBusy: false });
+      }
     });
     fnControl.promise.catch(()=>{});
     this.functionsBusy=fnControl.promise;
+    this.store?.set?.({ functionDiscoveryBusy: true });
     return waitForAppProducer(fnControl, signal);
   }
 

@@ -229,3 +229,80 @@ test('Characterization #9993 batch 9: typed symbol sequences and absent callgrap
   assert.equal(empty.functions.symbolTable,0);
   assert.equal(getCanonicalCounts({symbols:{functionCount:0,funcs:[1,2],symbolCount:0,addrs:[1,2,3]}}).functions.discovered,0);
 });
+
+test('REG-INDEX-COUNTS: distinguish initial, indexing, stopped and complete counts after symbols arrive', async () => {
+  const { functionCountLabel, onFunctionIndexChange } = await import('../js/ui/canonical-counts.js');
+  const app = makeSyntheticApp({ fnCount: 153492 });
+  app.symbols.functionStartsComplete = true;
+  const staged = { status: 'idle', stages: { callgraph: { status: 'idle' } } };
+  app.getAutoAnalysisState = app.v6Workbench.getAutoAnalysisState = () => ({ staged });
+  const state = () => getCanonicalCounts(app).functions.countState;
+  assert.equal(state(), 'initial');
+  let emit;
+  app.subscribeAutoAnalysis = fn => { emit = fn; return () => { emit = null; }; };
+  const seen = [];
+  const dispose = onFunctionIndexChange(app, () => seen.push(state()));
+  for (const status of ['running', 'running', 'aborted', 'running', 'done']) {
+    staged.status = status;
+    emit({ staged });
+  }
+  assert.deepEqual(seen, ['indexing', 'partial', 'indexing', 'complete']);
+  dispose();
+  assert.equal(emit, null);
+  const en = (_, english) => english;
+  assert.equal(functionCountLabel(state(), en), '');
+  assert.equal(functionCountLabel(state(), en, true), 'Partial');
+  staged.stages.callgraph.partial = true;
+  assert.equal(state(), 'partial');
+  staged.stages.callgraph.partial = false;
+  app.symbols.functionDiscovery = { complete: false };
+  assert.equal(state(), 'partial');
+  app.functionsBusy = Promise.resolve();
+  assert.equal(functionCountLabel(state(), en), 'Indexing…');
+  const { Store } = await import('../js/state.js');
+  app.store = new Store();
+  app.store.set({ symbolsReady: true, fileLoading: false });
+  const updates = [];
+  const detach = onFunctionIndexChange(app, () => updates.push(state()));
+  app.store.set({ functionDiscoveryBusy: true });
+  app.functionsBusy = null;
+  app.store.set({ functionDiscoveryBusy: false });
+  detach();
+  app.store.set({ functionDiscoveryBusy: true });
+  assert.deepEqual(updates, ['indexing', 'partial']);
+});
+
+test('REG-INDEX-COUNTS: partial filtered results also mark the hidden library count', async () => {
+  const { createFunctionSidebar } = await import('../js/ui/function-sidebar.js');
+  const app = makeSyntheticApp();
+  const originalObserver = globalThis.ResizeObserver;
+  let resize;
+  globalThis.ResizeObserver = class {
+    constructor(callback) { resize = callback; }
+    observe() {}
+    disconnect() {}
+  };
+  let sidebar;
+  try {
+    sidebar = createFunctionSidebar({
+      app, text: (_, en) => en, currentFunction: () => null, isBusy: () => false,
+      labelOf: row => row.name, open() {}, mount() {},
+      query: async () => Object.assign([], { completeness: 'partial', hiddenCount: 4179 }),
+    });
+    sidebar.root.offsetWidth = 208;
+    sidebar.root.querySelector('input').value = 'library';
+    sidebar.setVisible(true);
+    resize();
+    await Promise.resolve();
+    const footer = sidebar.root.querySelector('.ui-function-list-foot');
+    assert.match(footer.textContent, /0 functions/);
+    assert.equal(footer.querySelector('.ui-count-state')?.textContent, 'Partial');
+    const libraries = footer.querySelector('.ui-function-list-libraries');
+    assert.match(libraries.textContent, /4,179 in libraries/);
+    assert.equal(libraries.getAttribute('aria-description'), 'Partial');
+  } finally {
+    sidebar?.destroy();
+    if (originalObserver === undefined) delete globalThis.ResizeObserver;
+    else globalThis.ResizeObserver = originalObserver;
+  }
+});

@@ -54,7 +54,7 @@ import * as explorerIndex from './explorer-index.js';
 import { reportFile, waitForReportStrings } from './investigation-report.js';
 import { setSyncAddress, syncAddressFor, highlightGraphNode } from './view-sync.js';
 import { findEntryPaths } from '../analysis/entry-paths.js';
-import { getCanonicalCounts } from './canonical-counts.js';
+import { functionCountLabel, getCanonicalCounts, onFunctionIndexChange } from './canonical-counts.js';
 import { markMission, missionSteps, missionFunction, notifyMission } from './mission.js';
 import { probeFunction, summarize as summarizeProbe, arityFromPseudocode, formatArgs, formatValue } from '../analysis/io-probe.js';
 import { libraryIndexFor, libraryInfoAt, isFoldable, libraryKindLabel, classifyClassName, recognitionVendorContext } from '../analysis/library-code.js';
@@ -1227,7 +1227,8 @@ export function buildInitialLandingCard(app, router, { onDismiss = null } = {}) 
   const fileName = String(fileInfo.name || fileInfo.fileName || text('開いたバイナリ', 'Opened binary'));
   const counts = getCanonicalCounts(app);
   const fnCount = counts.functions.discovered;
-  const inProgressSuffix = counts.functions.inProgress ? t('l5.counts.inProgressSuffix') : '';
+  const stateLabel = functionCountLabel(counts.functions.countState, text);
+  const inProgressSuffix = counts.functions.inProgress ? t('l5.counts.inProgressSuffix') : stateLabel ? ` · ${stateLabel}` : '';
   const subtitleParts = [
     fnCount > 0
       ? text(
@@ -2764,10 +2765,10 @@ function renderExplorer(app, router, route, routeContext = {}) {
       const total = Number.isSafeInteger(page.total) && page.total >= 0 ? page.total : null;
       const continuation = Number.isSafeInteger(page.next) && page.next > page.offset;
       const counts = scope === 'functions' ? getCanonicalCounts(app) : null;
-      const countSuffix = scope === 'functions'
-        ? (counts?.functions?.inProgress ? ` · ${text('検出中', 'still detecting')}` : '')
-        : '';
-      status.textContent = !items.length ? text('0 件', '0 results') : total != null
+      const label = counts ? functionCountLabel(counts.functions.countState, text, items.completeness === 'partial') : '';
+      const countSuffix = label ? ` · ${label}` : '';
+      if (label) status.dataset.countState = label;
+      status.textContent = !items.length ? text('0 件', '0 results') + countSuffix : total != null
         ? text(`${start.toLocaleString()}–${end.toLocaleString()} / ${total.toLocaleString()} 件${countSuffix}`, `${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()} results${countSuffix}`)
         : text(`${start.toLocaleString()}–${end.toLocaleString()} 件${continuation ? '（続きがあります）' : ''}${countSuffix}`, `${start.toLocaleString()}–${end.toLocaleString()} results${continuation ? ' (more available)' : ''}${countSuffix}`);
       content.append(status);
@@ -3126,6 +3127,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
         if (hiddenCount && items?.length) {
           const note = h('p', 'ui-hint ui-library-hidden-note');
           note.append(text(`ライブラリ ${hiddenCount.toLocaleString()} 件を非表示 `, `${hiddenCount.toLocaleString()} library functions hidden `));
+          const label = content.querySelector('[role="status"]')?.dataset.countState;
+          if (label) note.append(`(${label}) `);
           note.append(uiButton(text('表示', 'Show'), { cls: 'ui-secondary-action', onClick: () => setHideLibrary(false) }));
           const status = content.querySelector('[role="status"]');
           if (status) status.after(note); else content.prepend(note);
@@ -3311,6 +3314,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
     if (scope === 'classes' || scope === 'functions') void update();
   };
   document.addEventListener('hex:wasm-analysis-updated', onWasmAnalysisUpdated);
+  const unsubIndex = scope === 'functions' ? onFunctionIndexChange(app, () => { if (!disposed) void update(); }) : null;
   const isSymbolReactiveScope = scope === 'functions' || scope === 'classes' || scope === 'data' || scope === 'external';
   const unsubStore = isSymbolReactiveScope ? (app.store?.subscribe?.((_state, patch) => {
     if (disposed || !patch) return;
@@ -3339,6 +3343,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       document.removeEventListener('hex:wasm-analysis-updated', onWasmAnalysisUpdated);
       if (typeof unsubBookmarks === 'function') unsubBookmarks();
       if (typeof unsubNotes === 'function') unsubNotes();
+      unsubIndex?.();
       if (typeof unsubStore === 'function') unsubStore();
       queryScope.abort('explorer-disposed');
       fallbackRouteController?.abort('explorer-disposed');
@@ -7652,7 +7657,7 @@ export function installProductUI(app, { beforeStart } = {}) {
   const unsubFunctionSidebar = app.store?.subscribe?.((_state, patch) => {
     if (!patch) return;
     if ('fileInfo' in patch) syncFunctionSidebar();
-    if ('symbolsGen' in patch || 'symbolsReady' in patch) onFunctionsChanged();
+    if ('symbolsGen' in patch || 'symbolsReady' in patch || 'fileLoading' in patch) onFunctionsChanged();
   });
   /*
    * The destinations live in the chrome row, not in a rail down the left edge.
