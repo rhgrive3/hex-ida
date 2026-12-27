@@ -24,14 +24,20 @@ function normalized(text) {
 // cast as part of the operand unless it preserves the register's width.
 function cmpOperand(text) {
   const casts = text.match(CAST_RE);
-  const value = normalized(text);
-  if (!casts) return value;
-  if (casts.length !== 1 || !/^(?:[A-Za-z_]\w*|\d+)$/.test(value)) return null;
+  if (!casts) return normalized(text);
+  if (casts.length !== 1) return null;
   const cast = casts[0];
   const bits = /^\((?:(?:unsigned|signed)\s+)?(?:u?int|__int)(8|16|32|64)(?:_t)?\)$/.exec(cast)?.[1];
   if (!bits) return null;
-  if (bits === '64' && /^x\d+$/.test(value)) return value;
-  if (bits === '32' && /^w\d+$/.test(value)) return value;
+  // #10216 (ida-call-conservation.test.mjs): in (int32)(x8 == 0)
+  // the cast closes beyond the split at ==. It converts the result,
+  // so it cannot justify hiding a 32-bit CMP of (int32)x8.
+  const target = text.slice(text.indexOf(cast) + cast.length).trimStart();
+  if (target.startsWith('(') && matchParen(target, 0) < 0) return null;
+  const value = normalized(text);
+  if (!/^(?:[A-Za-z_]\w*|\d+)$/.test(value)) return null;
+  const registerBits = /^x\d+$/.test(value) ? '64' : /^w\d+$/.test(value) ? '32' : null;
+  if (bits === registerBits) return value;
   // The printer also casts small positive immediates on both operands.
   if (/^\d+$/.test(value) && BigInt(value) < (1n << (BigInt(bits) - 1n))) return value;
   return cast + value;
@@ -78,13 +84,13 @@ function restates(m, cond, adjacent, copies) {
   const b = m[1] ? operand(m[3]) : `~${normalized(m[5])}`;
   if (a === null || b === null) return false;
   let c;
-  if (integer && test.match(CAST_RE)) {
-    const comparison = /^([^<>=!]+)(==|!=|<=|>=|<|>)([^<>=!]+)$/.exec(test);
-    if (!comparison) return false;
+  const comparison = integer && /^([^<>=!]+)(==|!=|<=|>=|<|>)([^<>=!]+)$/.exec(test);
+  if (comparison) {
     const lhs = cmpOperand(comparison[1]), rhs = cmpOperand(comparison[3]);
     if (lhs === null || rhs === null) return false;
     c = lhs + comparison[2] + rhs;
   } else {
+    if (integer && test.match(CAST_RE)) return false;
     c = normalized(test);
   }
   if (copies) c = c.replace(/\b[wx]\d+\b/g, reg => copies.get(reg) ?? reg);

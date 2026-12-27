@@ -287,3 +287,27 @@ test('#10216 matching widths still hide copied and reversed comparisons', () => 
     [CMP('cmp x8, x9'), 'x10 = x9;', 'if (x8 == (int32)x10) goto loc_10;'],
   ]) assert.deepEqual(hideRepeatedCompareComments(lines), lines);
 });
+
+for (const [form, branch] of [
+  ['if', (condition) => `if (${condition}) goto loc_10;`],
+  ['negated while', (condition) => `while (!(${condition})) {`],
+]) {
+  test(`#10216 CMP operand width for the ${form} zero test`, () => {
+    const narrow = CMP('cmp (int32)x8, 0');
+    const wide = CMP('cmp x8, 0');
+    const wTest = branch('(int32)x8 == 0');
+    const xTest = branch('x8 == 0');
+    assert.deepEqual(hideRepeatedCompareComments([narrow, xTest]), [narrow, xTest]);
+    assert.deepEqual(hideRepeatedCompareComments([wide, wTest]), [wide, wTest]);
+    assert.deepEqual(hideRepeatedCompareComments([narrow, wTest]), [wTest]);
+    assert.deepEqual(hideRepeatedCompareComments([wide, xTest]), [xTest]);
+  });
+
+  test(`#10216 a result cast leaves the ${form} zero test full-width`, () => {
+    const cmp = CMP('cmp (int32)x8, 0');
+    const full = branch('(int32)(x8 == 0)');
+    assert.deepEqual(hideRepeatedCompareComments([cmp, full]), [cmp, full]);
+    const grouped = branch('((int32)(x8) == 0)');
+    assert.deepEqual(hideRepeatedCompareComments([cmp, grouped]), [grouped]);
+  });
+}
