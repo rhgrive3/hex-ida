@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import { setImmediate as tick } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { interactiveQuery, waitForInteractive } from '../js/analysis/interactive-priority.js';
 
 import {
   planProgramChunks,
@@ -2979,7 +2981,12 @@ test('REG-INDEX-EARLY: pre-cancelled scan tasks release the pause and active job
   assert.equal(vm.runInContext('activeJobsById.size', ctx), 0);
 });
 
-test('REG-INDEX-OWNER: cancelling the last parked legacy request frees the next scan without releasing a peer', async () => {
+test('REG-INDEX-OWNER: cancelling the last parked legacy request frees the next scan without releasing a peer',
+  () => cancelParkedScans(false));
+test('REG-INDEX-LEASE: cancelling both parked scans preserves the backend pause until resume',
+  () => cancelParkedScans(true));
+
+async function cancelParkedScans(leased) {
   const { worker } = await localGraphWorker(await import('../js/core/hex-engine-bridge.js'));
   const core = worker.sandbox.HexScanCore;
   const post = data => worker.sandbox.onmessage({ data:{ epoch:1, ...data } });
@@ -2989,7 +2996,8 @@ test('REG-INDEX-OWNER: cancelling the last parked legacy request frees the next 
     if (++checkpoints === 2) entered.resolve();
     return core.scanStage1Chunk(options);
   } };
-  await post({ t:'indexPriority', paused:true });
+  if (leased) await post({ t:'indexPriority', paused:true });
+  else core.setIndexPaused(true);
   const scan = id => post({ t:'scanProgram', regionId:'text', analysisPriority:'background', id, requestId:id });
   const a = scan(51), b = scan(52);
   await entered.promise;
@@ -3001,12 +3009,17 @@ test('REG-INDEX-OWNER: cancelling the last parked legacy request frees the next 
   assert.equal(released, false);
   await post({ t:'cancel', requestId:52 });
   await b;
+  if (leased) {
+    await tick();
+    assert.equal(released, false);
+    await post({ t:'indexPriority', paused:false });
+  }
   await new Promise(resolve => setImmediate(resolve));
   try { assert.equal(released, true); }
   finally { core.setIndexPaused(false); await probe; }
   const result = await worker.call('scanProgram', { regionId:'text', analysisPriority:'background' });
   assert.equal(result.callCount, 1);
-});
+}
 
 test('REG-INDEX-COVERAGE: foreground classification ignores the index pause and reads full blocks', async () => {
   const { worker, target } = await localGraphWorker(await import('../js/core/hex-engine-bridge.js'));
@@ -3025,7 +3038,7 @@ test('REG-INDEX-COVERAGE: foreground classification ignores the index pause and 
   assert.deepEqual(reads, [262144, 262144]);
 });
 
-test('REG-INDEX-EVIDENCE: automatic foreground discovery bypasses both legacy and evidence checkpoints', async () => {
+async function discoveryWorker() {
   const worker = createClassicLegacyWorker();
   const bridge = await import('../js/core/hex-engine-bridge.js');
   worker.sandbox.__HEX_ENGINE_BRIDGE__ = bridge;
@@ -3033,6 +3046,11 @@ test('REG-INDEX-EVIDENCE: automatic foreground discovery bypasses both legacy an
   const file = makeFileFromBytes('discovery.bin', wordsToBytes([0x94000002, RET, 0xa9bf7bfd, 0x910003fd, RET, NOP]));
   const region = { id:'text', section:'__text', vmAddr:0x1000n, fileOffset:0n, size:BigInt(file.size), exec:true };
   await setupWorkerWithRegions(worker, { file, regions:[region], functionStarts:[region.vmAddr] });
+  return { worker, file, region };
+}
+
+test('REG-INDEX-EVIDENCE: automatic foreground discovery bypasses both legacy and evidence checkpoints', async () => {
+  const { worker } = await discoveryWorker();
   let checks = 0;
   const { sandbox } = worker;
   sandbox.HexScanCore = { ...sandbox.HexScanCore, async indexCheckpoint() { checks++; } };
@@ -3060,4 +3078,155 @@ test('REG-INDEX-OWNER: final progress can park a completing scan, discovery or c
     try { assert.equal(released, true, t); }
     finally { core.setIndexPaused(false); await probe; }
   }
+});
+
+async function legacyIndexBackend(t) {
+  const { Backend } = await import('../js/backend.js');
+  const { worker, file, region } = await discoveryWorker();
+  const { sandbox } = worker;
+  const backend = new Backend();
+  backend.transportEpoch = 1;
+  backend.file = file;
+  backend.formatId = 'macho';
+  const sent = [], tasks = new Map();
+  backend.legacyWorker = {
+    postMessage(data) {
+      sent.push(data);
+      const task = sandbox.onmessage({ data });
+      if (data.id != null) tasks.set(data.id, task);
+    },
+    terminate() {},
+  };
+  sandbox.postMessage = data => backend.legacyWorker.onmessage({ data });
+  t.after(() => backend.dispose());
+  const coverage = () => backend.classifyExecutableCoverage({
+    architecture:'arm64', analysisPriority:'background', regionIds:[region.id],
+    gaps:[{ start:region.vmAddr, end:region.vmAddr + 8n }],
+  });
+  return { worker, region, sandbox, backend, sent, tasks, coverage };
+}
+
+for (const outcome of ['complete', 'cancel']) {
+  test(`REG-INDEX-LEASE: ${outcome} the last read while a foreground lease owns the next pause`, async t => {
+    const { sandbox, backend, tasks, coverage } = await legacyIndexBackend(t);
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    const read = sandbox.readScanBlock;
+    let reads = 0;
+    sandbox.readScanBlock = async (...args) => {
+      if (++reads === 1) {
+        entered.resolve();
+        await release.promise;
+      }
+      return read(...args);
+    };
+    const first = coverage();
+    await entered.promise;
+    const gate = Promise.withResolvers();
+    const lease = interactiveQuery({ backend }, {}, () => gate.promise);
+    let resumed = false;
+    const resume = waitForInteractive({ backend }).then(() => { resumed = true; });
+    if (outcome === 'cancel') {
+      first.cancel();
+      await assert.rejects(first, { name:'AbortError' });
+    }
+    release.resolve();
+    if (outcome === 'complete') await first;
+    await tasks.get(first.requestId);
+    const second = coverage();
+    await tick();
+    try {
+      assert.equal(backend._indexPaused, true);
+      assert.equal(resumed, false);
+      assert.equal(reads, 1, 'second request must stay at its checkpoint');
+    } finally {
+      gate.resolve();
+      await Promise.all([lease, resume, second]);
+    }
+    assert.equal(reads, 2);
+  });
+}
+
+for (const stage of ['guessFunctions', 'classifyExecutableCoverage']) {
+  test(`REG-DISCOVERY-LEASE: foreground automatic discovery bypasses ${stage} parked on the same region`,
+    t => discoverDuringPause(t, stage));
+}
+
+async function discoverDuringPause(t, stage) {
+  const { backend, sandbox, region, sent } = await legacyIndexBackend(t);
+  const { installDemandDrivenAnalysis } = await import('../js/analysis/demand-driven-runtime.js');
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const app = {
+    backend, symbols:new SymbolIndex(), programRegions:() => [region],
+    store:new Map([['regions',[region]], ['architecture','arm64'], ['currentRegion',region]]),
+  };
+  installDemandDrivenAnalysis(app);
+  const parked = Promise.withResolvers(), gate = Promise.withResolvers();
+  const core = sandbox.HexScanCore;
+  const pause = () => interactiveQuery(app, {}, () => gate.promise);
+  let lease = stage === 'guessFunctions' ? pause() : null;
+  sandbox.HexScanCore = { ...core, indexCheckpoint(cancelled) {
+    if (sent.at(-1).t === stage) {
+      lease ??= pause();
+      parked.resolve();
+    }
+    return core.indexCheckpoint(cancelled);
+  } };
+  const background = app.ensureFunctions(region, { priority:'background', autoWasm:true });
+  await parked.promise;
+  const options = { priority:'user-visible', autoWasm:true };
+  const controller = new AbortController();
+  const leaving = app.ensureFunctions(region, { ...options, signal:controller.signal });
+  const visible = app.ensureFunctions(region, options);
+  controller.abort();
+  await assert.rejects(leaving, { name:'AbortError' });
+  let published;
+  try {
+    assert.equal(sent.filter(msg => msg.t === 'guessFunctions').length, 2);
+    assert.equal(await visible, app.symbols);
+    assert.equal(backend._indexPaused, true);
+    published = app.symbols.functionDiscovery;
+    assert.equal(published.complete, true);
+    assert.equal(published.autoWasm, true);
+  } finally {
+    gate.resolve();
+    await Promise.all([lease, background, visible]);
+  }
+  assert.equal(app.symbols.functionDiscovery, published, 'late background work must preserve the completed discovery');
+}
+
+test('REG-INDEX-RESTORE: failed legacy open releases its pause before reporting and resyncs the restored epoch', async t => {
+  const { worker, sandbox, backend, sent, coverage } = await legacyIndexBackend(t);
+  backend.platformWorker = {
+    postMessage({ t, id, epoch }) {
+      if (t === 'open') this.onmessage({ data:{ t:'ok', id, epoch, result:{ formatId:'macho' } } });
+    },
+    terminate() {},
+  };
+  const entered = Promise.withResolvers(), read = Promise.withResolvers(), failed = Promise.withResolvers();
+  const post = sandbox.postMessage;
+  sandbox.postMessage = data => {
+    if (data.t === 'err' && data.epoch === 2) failed.resolve(data);
+    else post(data);
+  };
+  const opening = backend.open({ name:'broken.bin', size:1, slice() {
+    return { arrayBuffer() { entered.resolve(); return read.promise; } };
+  } });
+  await entered.promise;
+  backend.setIndexPriority(true);
+  read.reject(new Error('failed read'));
+  const error = await failed.promise;
+  assert.equal(worker.evalInContext('currentEpoch'), 1);
+  backend.setIndexPriority(false); // still addressed to epoch 2
+  let restored = false;
+  const probe = sandbox.HexScanCore.indexCheckpoint().then(() => { restored = true; });
+  await tick();
+  const releasedBeforeError = restored;
+  post(error);
+  await assert.rejects(opening, /failed read/);
+  assert.equal(backend.transportEpoch, 1);
+  assert.equal(backend._indexPaused, false);
+  assert.equal(releasedBeforeError, true);
+  assert.deepEqual(sent.filter(msg => msg.t === 'indexPriority').at(-1), { t:'indexPriority', epoch:1, paused:false });
+  await probe;
+  assert.ok((await coverage()).spans.length > 0);
 });

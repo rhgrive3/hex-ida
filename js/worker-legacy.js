@@ -82,6 +82,15 @@ const blockInflight = new Map();       // blockIndex or field window key -> { ep
 
 /* ── Messaging ──────────────────────────────────────────────── */
 
+// REG-INDEX-LEASE (#10211, scan-parallel-equivalence.test.mjs): the
+// backend can hold a foreground lease across two background requests.
+// Finishing the first request must not release the second one.
+let backendIndexPaused = false;
+function setBackendIndexPaused(paused) {
+  backendIndexPaused = paused;
+  globalThis.HexScanCore?.setIndexPaused?.(paused);
+}
+
 self.onmessage = async (e) => {
   const msg = e.data;
   if (!msg || typeof msg !== 'object') return;
@@ -90,11 +99,11 @@ self.onmessage = async (e) => {
     return;
   }
   if (msg.t === 'indexPriority') {
-    if (msg.epoch === currentEpoch) globalThis.HexScanCore?.setIndexPaused?.(msg.paused === true);
+    if (msg.epoch === currentEpoch) setBackendIndexPaused(msg.paused === true);
     return;
   }
   if (msg.t === 'cancel' || msg.t === 'cancelSearch') {
-    if (msg.requestId == null && msg.epoch === currentEpoch) globalThis.HexScanCore?.setIndexPaused?.(false);
+    if (msg.requestId == null && msg.epoch === currentEpoch) setBackendIndexPaused(false);
     else globalThis.HexScanCore?.wakeIndex?.();
     if (msg.openOutcome === 'rollback' || msg.openOutcome === 'commit') {
       if (stagedOpen && msg.epoch === stagedOpen.epoch) {
@@ -134,7 +143,7 @@ self.onmessage = async (e) => {
       else post({ t: 'fatal', error: 'Stale analysis request.' });
       return;
     }
-    globalThis.HexScanCore?.setIndexPaused?.(false);
+    setBackendIndexPaused(false);
     currentEpoch = reqEpoch;
     latestOpen = scheduledEntry;
   }
@@ -166,8 +175,14 @@ self.onmessage = async (e) => {
       post({ t: 'ok', id: msg.id, epoch: reqEpoch, result }, transfer);
     }
   } catch (err) {
-    // Match openFile's rollback without invalidating a newer queued open.
-    if (latestOpen === scheduledEntry) currentEpoch = committedEpoch;
+    // REG-INDEX-RESTORE (#10211, scan-parallel-equivalence.test.mjs):
+    // after a failed open, a resume addressed to the failed epoch will
+    // be ignored. Drop its pause here unless rollback already ran or a
+    // newer open owns the worker.
+    if (latestOpen === scheduledEntry && currentEpoch === reqEpoch) {
+      currentEpoch = committedEpoch;
+      setBackendIndexPaused(false);
+    }
     if (msg.id != null) post({ t: 'err', id: msg.id, epoch: reqEpoch, error: errText(err) });
     else post({ t: 'fatal', error: errText(err) });
   } finally {
@@ -176,7 +191,7 @@ self.onmessage = async (e) => {
     // REG-INDEX-OWNER (#10211, scan-parallel-equivalence.test.mjs): a
     // request-id cancellation can leave the next scan parked forever.
     // Never release another live scan's hold or a newer file's pause.
-    if (background && reqEpoch === currentEpoch
+    if (background && reqEpoch === currentEpoch && !backendIndexPaused
         && ![...scheduledRequests].some(entry => entry.epoch === reqEpoch && entry.background)) {
       globalThis.HexScanCore?.setIndexPaused?.(false);
     }

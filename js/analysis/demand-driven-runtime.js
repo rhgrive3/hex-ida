@@ -552,8 +552,12 @@ function installCancellableFunctionDiscovery(app) {
       // REG-DISCOVERY-PRIORITY (#10211, interactive-graph.test.mjs):
       // automatic foreground discovery also uses WASM. Only a background
       // producer should park its discovery and coverage pages.
-      const scheduling = options.priority === 'background' ? { analysisPriority:'background' } : {};
-      const key = autoWasm ? 'auto:' + discoveryKey : discoveryKey;
+      const background = options.priority === 'background';
+      const scheduling = background ? { analysisPriority:'background' } : {};
+      // REG-DISCOVERY-LEASE (#10211, scan-parallel-equivalence.test.mjs):
+      // foreground discovery cannot join the producer it just paused.
+      // Keep the shared result identity independent of scheduling priority.
+      const key = (background ? 'background:' : '') + (autoWasm ? 'auto:' : '') + discoveryKey;
       const compatible = !autoWasm || symbols.functionDiscovery?.autoWasm === true;
       // A completed symbol set is reusable only when it was produced for this
       // exact binary/slice/region identity. Slice switches can keep the same
@@ -595,6 +599,12 @@ function installCancellableFunctionDiscovery(app) {
               throw Object.assign(new Error('stale function discovery'), { stale:true, symbolsReplaced:true });
             }
           };
+          // REG-DISCOVERY-LEASE (scan-parallel-equivalence.test.mjs): a
+          // resumed worker must not reinsert starts or overwrite complete
+          // foreground evidence with a late partial result.
+          const completedByPeer = () => symbols.functionDiscovery?.discoveryKey === discoveryKey
+            && symbols.functionDiscovery.complete === true
+            && (!autoWasm || symbols.functionDiscovery.autoWasm === true);
           let remaining = Math.max(0, 400_000 - Math.min(400_000, symbols.functionCount || 0));
           let remainingBytes = unique.reduce((sum, item) => sum + BigInt(item.size), 0n);
           const results = [], reasons = [];
@@ -635,6 +645,7 @@ function installCancellableFunctionDiscovery(app) {
               // arrives. Never publish that result to the live SymbolIndex.
               abortIfNeeded(producerController.signal);
               assertCurrent();
+              if (completedByPeer()) return symbols;
               if (result?.starts?.length) {
                 symbols.addFunctions(result.starts, { source:'heuristic', confidence:0.55, confirmed:false });
                 symbols.guessed = true;
@@ -683,6 +694,7 @@ function installCancellableFunctionDiscovery(app) {
           // publish functionDiscovery (#9219).
           abortIfNeeded(producerController.signal);
           assertCurrent();
+          if (completedByPeer()) return symbols;
           symbols.functionDiscovery = {
             complete, attempted:true, regionSetKey, discoveryKey, autoWasm, regions:results,
             reasons:[...new Set(reasons)], capped:results.some((item) => item.capped), coverage,

@@ -893,10 +893,11 @@ export class Backend {
     } catch (openError) {
       if (this._opening === opening && this.transportEpoch === openTransportEpoch && !this.disposed) {
         this._cancelTransport(openTransportEpoch, 'rollback');
-        // REG-INDEX-ROLLBACK (interactive-graph.test.mjs): a foreground
-        // hold during a failed open otherwise leaves the restored pool parked.
-        this._scanPool?.setIndexPriority?.(false);
+        // REG-INDEX-RESTORE (#10211, scan-parallel-equivalence.test.mjs):
+        // the legacy worker may already have restored the old file and
+        // ignored the failed epoch's cancel. Resume both it and the pool.
         this.transportEpoch = opening.rollbackEpoch;
+        this.setIndexPriority(false);
         this._opening = null;
       }
       throw openError;
