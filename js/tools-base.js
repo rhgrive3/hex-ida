@@ -35,7 +35,10 @@ import { indexDecompilerInstructions, formatDecompilerSource, fullDecompilerSour
 import { showDecompilerProvenanceSheet } from './ui/decompiler-provenance-sheet.js';
 import { cfgGraph, callGraph, renderGraph, graphLegend } from './graphview.js';
 import { inferFunctionTypes, recoverStruct, TypeStore, structToC, BASIC_TYPES, typeJa } from './types.js';
-import { prettyName, readableName, shortName, isMangled, findCxxClasses, readVtable, rttiPointerContextForSlice } from './rtti.js';
+import { demangleSymbol } from './analysis/types/core/symbol-demangler.js';
+import { prettyName, readableName, shortName, isMangled, cxxAbiFunctionIdentity, findCxxClasses, readVtable, rttiPointerContextForSlice } from './rtti.js';
+import { splitCppClassPath } from './analysis/cxx/stripped-rtti-resolver.js';
+import { collectInvestigationRtti } from './analysis/investigation-rtti.js';
 import { importList, importsByFramework, exportList, findGlobals } from './linkage.js';
 import { assemble, parseHexBytes, isHexBytes, hexOf, validatePatchRange, validateMultiInstructionPatchRange, instructionPatchArchitectureSupported } from './patch.js';
 import { ARM64_PATCH_MNEMONICS, arm64SyntaxHelp } from './patch-arm64-asm.js';
@@ -1113,14 +1116,128 @@ function showStructDetail(app, s, onChange) {
    C++ のクラス（RTTI / vtable）
    ══════════════════════════════════════════════════════════ */
 
-export function showCxxClasses(app) {
-  const sheet = new Sheet('C++ のクラス', { size: 'inspector' });
-  const classes = findCxxClasses(app.symbols);
-  if (!classes.length) {
-    sheet.body.append(noteBox(
-      'このファイルには C++ のクラス情報が見つかりませんでした。\nObjective-C や Swift 製であるか、情報が削除（strip）されている可能性があります。\nObjective-C のクラスは「構造」画面で確認できます。'));
+// REG-CXX-SCOPES (metadata-extractors-hygiene.test.mjs): a nested
+// function name proves a scope, not a class or a virtual table. Keep
+// candidates local to the view, never feed them back into findCxxClasses.
+export function cxxScopeTree(symbols, classes = []) {
+  const root = { children: new Map(), path: '' };
+  const nodes = [];
+  let partial = false;
+  function insert(path) {
+    let parent = root;
+    for (const part of splitCppClassPath(path)) {
+      if (!parent.children.has(part)) {
+        if (nodes.length >= 32768) { partial = true; return null; }
+        const node = { label: part, path: parent === root ? part : parent.path + '::' + part,
+          children: new Map(), symbols: 0, addr: null, rtti: null };
+        parent.children.set(part, node);
+        nodes.push(node);
+      }
+      parent = parent.children.get(part);
+    }
+    return parent === root ? null : parent;
+  }
+  const names = symbols?.names || [];
+  let budget = 1 << 20;
+  for (let i = 0; i < names.length; i++) {
+    if (i >= 200000 || partial) { partial = true; break; }
+    const name = names[i];
+    if (typeof name !== 'string' || !/^(_?_ZN|\?)/.test(name)) continue;
+    budget -= name.length;
+    if (budget < 0) { partial = true; break; }
+    let owner = cxxAbiFunctionIdentity(name)?.owner;
+    if (name.startsWith('?')) {
+      const readable = demangleSymbol(name);
+      if (readable && readable !== name) {
+        owner = /(?:^|\s)([\w$]+(?:::[\w$]+)*)::~?[\w$]+\(/.exec(readable)?.[1];
+      }
+    }
+    if (!owner) continue;
+    const node = insert(owner);
+    if (!node) continue;
+    node.symbols++;
+    const addr = symbols.addrs?.[i];
+    if (typeof addr === 'bigint' && addr > 0n) node.addr ??= addr;
+  }
+  for (const cls of classes) {
+    if (typeof cls?.className !== 'string' || !cls.className || typeof cls.rttiVa !== 'bigint' || cls.rttiVa <= 0n) continue;
+    const node = insert(cls.className);
+    if (!node) break;
+    node.rtti ??= cls.rttiVa;
+  }
+  return { root, nodes, partial };
+}
+
+async function showCxxScopes(app, sheet, signal) {
+  const snap = captureAppEpoch(app);
+  const status = el('div', 'hint', pick('名前空間を確認中…', 'Looking for C++ scopes…'));
+  sheet.body.append(status);
+  let rtti = app.v6Workbench?.getCxxRtti?.() ?? app.autoReport?.report?.wasmAnalysis?.cxxRtti;
+  let incomplete = rtti?.truncated || rtti?.completeness === 'partial';
+  if (!rtti?.classes?.length && app.backend?.readAt) {
+    try {
+      const result = await collectInvestigationRtti(app, { symbols: app.symbols, signal });
+      rtti = result.rtti;
+      incomplete = result.truncated || result.unavailable;
+    } catch (error) {
+      if (signal.aborted) return;
+      recordFallback('tools:cxx-scopes:rtti', error);
+      incomplete = true;
+    }
+  }
+  if (signal.aborted || !isAppEpochCurrent(app, snap, sheet)) return;
+  const { root, nodes, partial } = cxxScopeTree(app.symbols, rtti?.classes);
+  status.textContent = pick(
+    'シンボルと型情報から得た名前空間の候補です。クラスとは限りません。',
+    'Scopes from demangled symbols and recovered type information. A scope may be a namespace or a class.');
+  if (incomplete || partial) status.textContent += pick(' 一部のみ確認済みです。', ' Partial results.');
+  if (!nodes.length) {
+    sheet.body.append(noteBox(pick('C++ の名前空間や型情報が見つかりませんでした。', 'No C++ scopes or type information found.')));
     return;
   }
+  const search = input(pick('名前空間を検索', 'Search C++ scopes'));
+  const rows = list();
+  const stack = [root];
+  const render = () => {
+    const q = search.value.trim().toLowerCase();
+    const parent = stack.at(-1);
+    const hits = q ? nodes.filter(n => n.path.toLowerCase().includes(q)) : [...parent.children.values()];
+    rows.replaceChildren();
+    if (!q && parent !== root) rows.append(tapRow('‹ ' + parent.path, { onTap: () => { stack.pop(); render(); } }));
+    const addTarget = n => {
+      const addr = n.rtti ?? n.addr;
+      if (addr == null) return;
+      const label = n.rtti != null ? 'RTTI' : pick('シンボル', 'Symbol');
+      rows.append(tapRow(label + '  ' + addrHex(addr), {
+        sub: n.path, onTap: () => { sheet.close(); app.goToAddress(addr, { announce: true }); },
+      }));
+    };
+    if (!q) addTarget(parent);
+    const more = button(pick('続きを表示', 'Show more'), 'chip', () => appendPage());
+    let offset = 0;
+    function appendPage() {
+      more.remove();
+      for (const n of hits.slice(offset, offset + 100)) {
+        rows.append(tapRow(q ? n.path : n.label, {
+          right: '›', sub: [n.rtti != null && 'RTTI', n.symbols && pick(n.symbols + ' シンボル', n.symbols + ' symbols')].filter(Boolean).join(' · '),
+          onTap: () => { stack.push(n); search.value = ''; render(); },
+        }));
+      }
+      offset += 100;
+      if (offset < hits.length) rows.append(more);
+    }
+    appendPage();
+  };
+  sheet.body.append(field(search, pick('探す', 'Search'), render), rows);
+  search.addEventListener('keydown', e => { if (!e.isComposing && e.keyCode !== 229 && e.key === 'Enter') render(); });
+  render();
+}
+
+export function showCxxClasses(app) {
+  const controller = new AbortController();
+  const sheet = new Sheet(pick('C++ のクラス', 'C++ classes'), { size: 'inspector', onClose: () => controller.abort() });
+  const classes = findCxxClasses(app.symbols);
+  if (!classes.length) return showCxxScopes(app, sheet, controller.signal);
 
   const search = input('クラス名で絞り込む');
   sheet.body.append(field(search, '探す', () => render()));

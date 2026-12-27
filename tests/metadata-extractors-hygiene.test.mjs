@@ -452,3 +452,25 @@ test('il2cpp: skips tiny data sections, scans ELF .data/.rodata/.data.rel.ro, an
   assert.equal(methods[0].address, 0x5000n);
   assert.equal(methods[19].address, 0x5000n + 19n * 0x10n);
 });
+
+test('REG-CXX-SCOPES: demangled owners and recovered RTTI share paths, not class claims', async () => {
+  const { cxxScopeTree } = await import('../js/tools-base.js');
+  const symbols = {
+    names: ['__ZN9EventGame7Capsule4openEv', '_ZN9EventGame7Capsule5closeEv',
+      '_ZN3BoxIN3lib4ItemEE3runEv', 'Game::pretend()', '_ZN5Wrong3fooEvJUNK'],
+    addrs: [1n, 2n, 3n, 4n, 5n],
+  };
+  const { root, nodes } = cxxScopeTree(symbols);
+  const msvc = cxxScopeTree({ names: ['?open@Capsule@EventGame@@QEAAXXZ'], addrs: [6n] });
+  assert.equal(msvc.root.children.get('EventGame').children.get('Capsule').addr, 6n);
+  const capsule = root.children.get('EventGame').children.get('Capsule');
+  assert.equal(capsule.path, 'EventGame::Capsule');
+  assert.equal(capsule.symbols, 2);
+  assert.equal(capsule.rtti, null);
+  assert.equal(capsule.addr, 1n);
+  assert.ok(root.children.has('Box<lib::Item>'));
+  assert.equal(nodes.length, 3);
+  const merged = cxxScopeTree(symbols, [{ className: 'EventGame::Capsule', rttiVa: 77n }]);
+  assert.equal(merged.nodes.length, 3);
+  assert.equal(merged.root.children.get('EventGame').children.get('Capsule').rtti, 77n);
+});
