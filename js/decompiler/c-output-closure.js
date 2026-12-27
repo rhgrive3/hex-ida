@@ -2462,25 +2462,39 @@ function splitExprCommentAffixes(raw) {
   };
 }
 
+// #10216 (c-output-closure-review-fixes.test.mjs): scanning each pair
+// separately is quadratic and 128 pairs around (d & 1) used up the
+// rewrite depth before the required __hex_f64_to_u64 conversion.
+// Only the minimum depth across the interior encloses the whole expression:
+// ((a) | (b)) has one enclosing pair, despite two opens and closes.
+function enclosingParenCount(s) {
+  let pairs = 0;
+  while (s[pairs] === '(' && s[s.length - 1 - pairs] === ')') pairs++;
+  if (!pairs) return 0;
+  const end = s.length - pairs;
+  let depth = pairs;
+  let enclosing = pairs;
+  for (let i = pairs; i < end; i++) {
+    const ch = s[i];
+    if (ch === '"' || ch === "'") { i = skipQuoted(s, i); continue; }
+    if (ch === '/' && s[i + 1] === '*') { i = skipBlockComment(s, i); continue; }
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (!depth) return 0;
+      enclosing = Math.min(enclosing, depth);
+    }
+  }
+  return depth === pairs ? enclosing : 0;
+}
+
 function stripOuterParens(text) {
   let s = splitExprCommentAffixes(text).core;
-  while (s.startsWith('(') && s.endsWith(')')) {
-    let depth = 0;
-    let wrapsAll = true;
-    for (let i = 0; i < s.length; i++) {
-      const ch = s[i];
-      if (ch === '"' || ch === "'") { i = skipQuoted(s, i); continue; }
-      if (ch === '/' && s[i + 1] === '*') { i = skipBlockComment(s, i); continue; }
-      if (ch === '(') depth++;
-      else if (ch === ')') {
-        depth--;
-        if (depth === 0 && i < s.length - 1) { wrapsAll = false; break; }
-      }
-    }
-    if (!wrapsAll) break;
-    s = splitExprCommentAffixes(s.slice(1, -1)).core;
+  for (;;) {
+    const count = enclosingParenCount(s);
+    if (!count) return s;
+    s = splitExprCommentAffixes(s.slice(count, -count)).core;
   }
-  return s;
 }
 
 function findTopLevelTernary(expr) {
@@ -3135,12 +3149,13 @@ function rewriteParenthesizedSubexprs(text, transform) {
     if (ch === '(') {
       const closeIdx = findMatchingDelimRaw(text, i, '(', ')');
       if (closeIdx > i) {
-        const inner = text.slice(i + 1, closeIdx);
+        const extra = enclosingParenCount(text.slice(i + 1, closeIdx));
+        const inner = text.slice(i + 1 + extra, closeIdx - extra);
         const parts = splitCallArgs(inner);
         const rewritten = parts.length > 1
           ? parts.map((p) => transform(p)).join(',')
           : transform(inner);
-        out += `(${rewritten})`;
+        out += text.slice(i, i + 1 + extra) + rewritten + text.slice(closeIdx - extra, closeIdx + 1);
         i = closeIdx + 1;
         prevNonWs = ')';
         continue;
