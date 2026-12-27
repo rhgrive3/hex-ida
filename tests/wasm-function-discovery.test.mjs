@@ -522,3 +522,33 @@ test('fixed-width symbol stubs use validated loader records including the first'
   assert.equal(data.unaligned, null);
   assert.equal(data.notStubs, null);
 });
+
+// REG-NUMERIC-MACHO-DICE: classic Mach-O regions do not come from
+// platform/describe. Lookup LC_DATA_IN_CODE before and after analysis.
+test('classic worker number search preserves literals and excludes Mach-O data words', async () => {
+  for (const outOfSlice of [false, true]) {
+    const w = loadWorker(engine);
+    // The second word would extend MOVZ into MOVZ + MOVK. Even one
+    // declared data byte inside it must exclude the entire instruction.
+    w.binary = new Blob([new Uint32Array([0, 0x52800000, 0x72aa5000, 5, 0x10001])]);
+    w.outOfSlice = outOfSlice;
+    w.__HEX_ENGINE_BRIDGE__ = engine;
+    const scans = await vm.runInContext(`(async()=>{
+      file=binary; fileSize=BigInt(file.size);
+      const base=0x100000000n;
+      const regs=[{id:'s',section:'__text',vmAddr:base,fileOffset:4n,size:8n,exec:true}];
+      const info={architecture:'arm64',isArm64:true,is64:true,textVM:base,dataInCode:{dataoff:8,datasize:8},
+        segments:[{vmaddr:base,fileoff:0n,filesize:8n,validMapping:true}]};
+      slices=[{regions:regs,info,offset:4n,size:outOfSlice?8n:16n}]; registerRegions(regs);
+      const scan=number=>handle({t:'search',regionId:'s',kind:'num',requestId:2,epoch:0,autoWasm:true,
+        number:{narrow:number,wide:BigInt(number),float:false,arm64:true}});
+      const first=await scan(0x52800000);
+      await analyzeSlice({sliceIndex:0,id:1,epoch:0});
+      return [first,await scan(0x52800000),await scan(0)];
+    })()`,w);
+    for (const scan of scans.slice(0,2)) {
+      assert.equal(scan.results[0].text, outOfSlice ? 'MOVZ + MOVK' : '00 00 80 52');
+    }
+    assert.equal(scans[2].results.some(h => h.text === 'MOVZ'), !outOfSlice);
+  }
+});

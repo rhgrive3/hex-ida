@@ -810,6 +810,13 @@ test('REG-OBJC-RESULT: only object-producing selectors feed a following message'
     if (returnType !== 'id') assert.equal(binding, undefined, returnType);
     else assert.ok(binding && out.pseudocode.includes('[' + binding + ' notify:3]'), out.pseudocode);
   }
+  for (const prototype of [{result:'float'}, {returnClass:'fp'}, {abiClass:'vector'},
+    {resultClass:'indirect'}, {indirectResult:true}, {returnType:'id', returnClass:'pointer'}]) {
+    const out = decompile(model, {...opts, _engine:'js', callPrototypeFor:a => a === 0x11000n ? prototype : null});
+    const binding = out.pseudocode.match(/(\w+) = \[.+ provider\]/)?.[1];
+    if (prototype.returnType === 'id') assert.ok(binding && out.pseudocode.includes('[' + binding + ' notify:3]'));
+    else assert.equal(binding, undefined, JSON.stringify(prototype));
+  }
 });
 
 test('REG-DISPLAY-RENAME: project function tokens only and withhold ambiguous original symbols', async () => {

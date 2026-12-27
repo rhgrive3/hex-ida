@@ -4306,7 +4306,11 @@ function connectObjcResults(ctx) {
       if (prototype?.returnsValue === false || prototype?.void === true) continue;
       // REG-OBJC-RESULT (decompile-engine-field): a __fp16 or long double
       // provider returns in V0, so it cannot supply the next receiver in X0.
-      const type = String(prototype?.returnType ?? prototype?.ret ?? ctx.callByRow.get(inst.row)?.api?.ret ?? '').trim();
+      // AAPCS64 providers also report {result:'float'} or {returnClass:'fp'}
+      // without returnType. An indirect or non-GP result cannot supply X0.
+      const cls = String(prototype?.returnClass || prototype?.abiClass || prototype?.resultClass || '').trim();
+      if (prototype?.indirectResult || (cls && !/^(?:gp|gpr|integer|int|pointer|ptr|object)$/i.test(cls))) continue;
+      const type = String(prototype?.returnType || prototype?.ret || prototype?.result || ctx.callByRow.get(inst.row)?.api?.ret || '').trim();
       if (/^(?:CGFloat|long\s+double|float(?:16|32|64))$/i.test(type)) continue;
       if (type && !x0(returnRegisterForContext({ ir:ctx.ir, opts:ctx.opts, abiReturnType:type }))) continue;
       producer = inst;

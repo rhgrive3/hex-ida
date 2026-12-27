@@ -796,6 +796,70 @@ async function getChunk({ regionId, chunk, wantAsm }) {
 
 /* ── シンボルと関数の一覧 ───────────────────────────────────── */
 
+function sliceRangeGate(slice) {
+  const base = BigInt(slice.offset ?? 0n);
+  // Production slices always carry the selected-slice size (readSlice() sets
+  // it from the fat arch entry or the whole file). Synthetic analyzeSlice
+  // callers that inject only `info` keep the legacy whole-file view.
+  const sliceSpanValue = slice.size ?? slice.info?.sliceSize ?? null;
+  const sliceSpan = sliceSpanValue == null ? null : BigInt(sliceSpanValue);
+  /**
+   * Slice-relative reader gate. Load-command file ranges name bytes inside the
+   * *selected* embedded Mach-O image, so a range that is not wholly inside
+   * `[0, slice.size)` must never be read from the outer container. Otherwise a
+   * fat slice can point its linkedit commands past its own end and import
+   * another slice's bytes as its own exact evidence (#8835). The subtraction
+   * form rejects `offset + length` integer wrap.
+   */
+  return (offset, length) => {
+    const rel = BigInt(offset);
+    const len = BigInt(length);
+    if (sliceSpan != null && (rel < 0n || len < 0n || rel > sliceSpan || len > sliceSpan - rel)) return null;
+    return base + rel;
+  };
+}
+
+// REG-NUMERIC-MACHO-DICE (tests/wasm-function-discovery.test.mjs):
+// numeric searches may start before analyzeSlice. Both consume the same
+// bounded data-in-code table from the selected slice, never the next image.
+const sliceDataInCode = new WeakMap();
+async function readSliceDataInCode(slice) {
+  if (sliceDataInCode.has(slice)) return sliceDataInCode.get(slice);
+  const info = slice.info;
+  const sliceRelativeRange = sliceRangeGate(slice);
+  let capped = false;
+  // #8838: decode LC_DATA_IN_CODE so a declared data range inside __text can
+  // never be promoted to exact function-start authority. A missing or unread
+  // table is a legitimate no-op; a table that overflows the read clamp or
+  // contains an out-of-slice entry means we can no longer prove the exclusion
+  // set is complete, so function starts must not be blessed as complete.
+  let dataInCodeRanges = [];
+  let dataInCodeIncomplete = false;
+  if (info.dataInCode && info.dataInCode.datasize > 0) {
+    const declared = info.dataInCode.datasize;
+    const diceClamped = declared > DATA_IN_CODE_MAX;
+    const diceStart = sliceRelativeRange(info.dataInCode.dataoff, declared);
+    if (diceStart == null) {
+      // The declared exclusion table is not this slice's: we can no longer
+      // prove which ranges inside __text are data, so function starts must not
+      // be blessed as complete (#8835).
+      capped = true;
+      dataInCodeIncomplete = true;
+    } else {
+      const diceBuf = await readRange(diceStart, Math.min(declared, DATA_IN_CODE_MAX));
+      try {
+        const entries = MachO.parseDataInCode(diceBuf, info);
+        dataInCodeRanges = entries;
+        if (entries.truncated) dataInCodeIncomplete = true;
+      } catch { dataInCodeIncomplete = true; }
+    }
+    if (diceClamped) dataInCodeIncomplete = true;
+  }
+  const result = { dataInCodeRanges, dataInCodeIncomplete, capped };
+  if (dataInCodeRanges.length) sliceDataInCode.set(slice, result);
+  return result;
+}
+
 /**
  * スライス 1 つぶんの「名前」を集める。
  *  - LC_SYMTAB    … 定義されている関数・変数の名前
@@ -816,29 +880,10 @@ async function analyzeSlice({ sliceIndex, id: requestId, epoch }) {
     };
   }
   const info = slice.info;
-  const base = BigInt(slice.offset ?? 0n);
-  // Production slices always carry the selected-slice size (readSlice() sets
-  // it from the fat arch entry or the whole file). Synthetic analyzeSlice
-  // callers that inject only `info` keep the legacy whole-file view.
-  const sliceSpanValue = slice.size ?? info.sliceSize ?? null;
-  const sliceSpan = sliceSpanValue == null ? null : BigInt(sliceSpanValue);
+  const sliceRelativeRange = sliceRangeGate(slice);
   let capped = false;
   if (info.loadCommandStringsCapped) capped = true;
   let sym = null;
-  /**
-   * Slice-relative reader gate. Load-command file ranges name bytes inside the
-   * *selected* embedded Mach-O image, so a range that is not wholly inside
-   * `[0, slice.size)` must never be read from the outer container. Otherwise a
-   * fat slice can point its linkedit commands past its own end and import
-   * another slice's bytes as its own exact evidence (#8835). The subtraction
-   * form rejects `offset + length` integer wrap.
-   */
-  const sliceRelativeRange = (offset, length) => {
-    const rel = BigInt(offset);
-    const len = BigInt(length);
-    if (sliceSpan != null && (rel < 0n || len < 0n || rel > sliceSpan || len > sliceSpan - rel)) return null;
-    return base + rel;
-  };
 
   if (info.symtab && info.symtab.nsyms > 0) {
     const entry = info.is64 ? 16 : 12;
@@ -970,33 +1015,9 @@ async function analyzeSlice({ sliceIndex, id: requestId, epoch }) {
   slice.functionStarts = [];
   slice.functionStartsExact = false;
 
-  // #8838: decode LC_DATA_IN_CODE so a declared data range inside __text can
-  // never be promoted to exact function-start authority. A missing or unread
-  // table is a legitimate no-op; a table that overflows the read clamp or
-  // contains an out-of-slice entry means we can no longer prove the exclusion
-  // set is complete, so function starts must not be blessed as complete.
-  let dataInCodeRanges = [];
-  let dataInCodeIncomplete = false;
-  if (info.dataInCode && info.dataInCode.datasize > 0) {
-    const declared = info.dataInCode.datasize;
-    const diceClamped = declared > DATA_IN_CODE_MAX;
-    const diceStart = sliceRelativeRange(info.dataInCode.dataoff, declared);
-    if (diceStart == null) {
-      // The declared exclusion table is not this slice's: we can no longer
-      // prove which ranges inside __text are data, so function starts must not
-      // be blessed as complete (#8835).
-      capped = true;
-      dataInCodeIncomplete = true;
-    } else {
-      const diceBuf = await readRange(diceStart, Math.min(declared, DATA_IN_CODE_MAX));
-      try {
-        const entries = MachO.parseDataInCode(diceBuf, info);
-        dataInCodeRanges = entries.map((e) => [e[0], e[1]]);
-        if (entries.truncated) dataInCodeIncomplete = true;
-      } catch { dataInCodeIncomplete = true; }
-    }
-    if (diceClamped) dataInCodeIncomplete = true;
-  }
+  const dice = await readSliceDataInCode(slice);
+  const { dataInCodeRanges, dataInCodeIncomplete } = dice;
+  if (dice.capped) capped = true;
 
   if (info.functionStarts && info.functionStarts.datasize > 0 && info.textVM != null) {
     const declared = info.functionStarts.datasize;
@@ -4080,11 +4101,23 @@ async function runSearch({ regionId, kind, query, hex, number, from, requestId, 
   if (kind === 'num') {
     const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await Words.initWasmBridge?.();
     if (!bridge?.searchWorkerNumbers) throw new Error('Number search unavailable');
+    // A MOVK-shaped literal (0x72aa5000) must not extend the preceding
+    // MOVZ. Give the scanner whole intervals, not a lookup for every word.
+    const slice = region.exec && slices.find(s => s.info?.dataInCode && s.regions?.some(r => r.id === regionId));
+    let searchRegion = region;
+    if (slice) {
+      const { dataInCodeRanges } = await readSliceDataInCode(slice);
+      const dataInCode = [...(region.dataInCode || [])];
+      for (const [start, end] of dataInCodeRanges) {
+        if (end > region.vmAddr && start < region.vmAddr + region.size) dataInCode.push({address:start, length:end - start});
+      }
+      searchRegion = { ...region, dataInCode };
+    }
     return bridge.searchWorkerNumbers({
-      region, number, autoWasm, from:startByte, cap:SEARCH_LIMIT,
+      region:searchRegion, number, autoWasm, from:startByte, cap:SEARCH_LIMIT,
       read:(off, size) => readRange(region.fileOffset + off, size),
       cancelled:() => cancelled(requestId, epoch), progress, yieldTask:yieldToQueue,
-      dataInCode:typeof __dicContains === 'function' ? (addr, size) => __dicContains(region, addr, size) : null,
+      dataInCode:!slice && typeof __dicContains === 'function' ? (addr, size) => __dicContains(region, addr, size) : null,
     });
   }
   if (kind === 'hex') {
