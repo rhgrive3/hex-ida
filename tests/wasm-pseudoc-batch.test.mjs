@@ -977,3 +977,28 @@ test('REG-IR-V2-UNK-BATCH: write UTF-8 to bounded leases without a full host cop
   assert.equal(lookups, 1);
   assert.equal(copies, 0);
 });
+
+test('REG-LIGHTNINGCSS-STYLE: bound optional lift work before rewrites, retain the original native C', async () => {
+  const {liftHintWasm} = await import('../js/decompiler/ida-batch-wasm.js');
+  const body = 'goto exit;'.padEnd(63) + '\n';
+  assert.equal(liftHintWasm([body.repeat(1023)], false, {}), true);
+  assert.equal(liftHintWasm([body.repeat(1024)], false, {}), 'work-budget');
+});
+
+test('REG-LIGHTNINGCSS-STYLE: automatic WASM preserves all statements and addresses on a 450-diamond CFG', async () => {
+  const addr = 0x4000n;
+  const words = [];
+  for (let i = 0; i < 450; ++i) words.push(0xb4000040, 0x91000421 + (i << 10));
+  words.push(0xaa0103e0, 0xd65f03c0);
+  const model = { architecture:'arm64', instructions:words.map((word, row) => ({ word, row, address:addr + BigInt(4 * row) })) };
+  const options = { addr, name:'many_diamonds', autoWasm:true, globalDataDisplay:true };
+  const original = decompile(model, { ...options, preserveRegisterLevel:true });
+  assert.equal(original.engine, 'wasm');
+  assert.ok(original.lines.length > 2500);
+  const result = decompile(model, options);
+  assert.equal(result.engine, 'wasm');
+  assert.ok(result.warnings.includes('wasm-style-skipped:work-budget'));
+  assert.equal(result.pseudocode, original.pseudocode);
+  assert.deepEqual(result.lines, original.lines);
+  assert.deepEqual(result.sourceMap, original.sourceMap);
+});

@@ -1,6 +1,7 @@
 import { X86_64_DECOMPILE_MAX_BYTES } from '../core/hex-engine-bridge.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { regionContainingAddress, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from '../binary/region-lookup.js';
+import { programAutoWasm, programPublication } from '../analysis/interactive-priority.js';
 import { ProductRouter, createChildTaskScope } from './router.js';
 import { isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import {
@@ -4310,7 +4311,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         };
       }
       let active = structuredRawLines;
-      if (cleanViewOn) {
+      if (cleanViewOn && !out.warnings?.includes('wasm-style-skipped:work-budget')) {
         try {
           const cleaned = formatCleanViewLines(structuredRawLines, {
             hideTypedefPrelude: false,
@@ -4934,6 +4935,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           },
           extraToolbarActions,
           hostViewMenu: true,
+          // REG-LIGHTNINGCSS-STYLE (pseudocode-offthread-decompile.test):
+          // do not repeat the declined whole-body pass on each string refresh.
+          idaStyle: !res.value.warnings?.includes('wasm-style-skipped:work-budget'),
           wrapFile: app.store.get('fileInfo'),
           functionComment,
           initialAddr,
@@ -5268,18 +5272,116 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   let calleesLimit = 50;
   const renderCalls = async () => {
     const tabSignal = tabRenderScope.spawn('render-calls');
-    content.replaceChildren(loadingState(text('呼び出し関係を集めています…', 'Mapping calls…')));
+    const loading = loadingState(text('呼び出し関係を集めています…', 'Mapping calls…'));
+    content.replaceChildren(loading);
     try {
-      await app.ensureProgram();
+      // REG-CALLS-RETRY (fewer-clearer-screens.test.mjs): keep the local
+      // preview through stale-symbol retries. Stay strict on automatic
+      // preview and refresh, while retaining explicit manual graphs.
+      const indexing = app.programBusy;
+      const autoWasm = programAutoWasm(app);
+      // REG-CALLS-OVERLAP (scan-parallel-equivalence.test.mjs): capture
+      // the outcome before awaiting local edges. A later automatic scan
+      // must never replace the manual graph or redirect its refresh.
+      const publication = indexing && !app.program && app.localCallGraph
+        ? programPublication(indexing).then(full => full, () => null) : null;
+      // REG-CALLS-UNION (fewer-clearer-screens.test.mjs): a failed
+      // local scan must not abandon the independent publication or launch
+      // another producer. Treat it like a missing local region.
+      let preview = null;
+      if (publication) {
+        try {
+          preview = await app.localCallGraph(addr, { signal:tabSignal, autoWasm }) ?? { program:null };
+        } catch (error) {
+          if (!viewCurrent() || tabSignal.aborted) return;
+          recordFallback('product-base:calls-preview', error);
+          preview = { program:null };
+        }
+      }
+      const program = preview ? preview.program : await app.ensureProgram({ signal:tabSignal, autoWasm });
       if (!viewCurrent() || tabSignal.aborted) return;
-      if (!app.program || app.program.unsupported || (app.program.graphCompleteness && !app.program.graphCompleteness.supported)) {
+      if (!publication) {
+        drawCalls(program, null);
+        return;
+      }
+      const local = supportedCalls(program) ? program : null;
+      const hint = local ? h('p', 'ui-hint', text('索引作成中です。現在の領域の結果を表示しています。', 'Indexing is in progress. Showing local results.')) : loading;
+      if (local) drawCalls(local, hint);
+      publication.then(full => {
+        if (!viewCurrent() || tabSignal.aborted) return;
+        if (!full) {
+          hint.textContent = local
+            ? text('全体の索引を取得できません。現在の領域の結果のみ表示しています。', 'The full index is unavailable. Showing local results only.')
+            : text('全体の索引を取得できません。', 'The full index is unavailable.');
+        } else if (local && !supportedCalls(full)) {
+          hint.textContent = text('呼び出し索引が未完成です。現在の領域の結果のみ表示しています。', 'The call index is incomplete. Showing local results only.');
+        } else {
+          drawCalls(local && incompleteCalls(full) ? combinedCalls(local, full) : full, null);
+        }
+      }).catch(error => {
+        if (!viewCurrent() || tabSignal.aborted) return;
+        recordFallback('product-base:calls-draw', error);
+        hint.textContent = local
+          ? text('全体の呼び出しグラフを描画できません。現在の領域の結果のみ表示しています。', 'Could not draw the full call graph. Showing local results only.')
+          : text('呼び出しグラフを描画できません。', 'Could not draw the full call graph.');
+      });
+    } catch (err) {
+      if (tabSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
+      throw err;
+    }
+
+    function supportedCalls(program) {
+      return program && !program.unsupported && program.graphCompleteness?.supported !== false;
+    }
+
+    // REG-CALLS-PARTIAL (fewer-clearer-screens.test.mjs): even a fresh
+    // tab can receive zero edges after a region failure. Prefer the explicit
+    // call coverage and qualify older indexes using their scan flags.
+    function incompleteCalls(program) {
+      const complete = program.graphCompleteness?.callsComplete;
+      if (complete != null) return complete === false;
+      return program.callsCapped || program.completeness?.complete === false;
+    }
+
+    // REG-CALLS-UNION (fewer-clearer-screens.test.mjs): a failed text scan
+    // can lose local edges while other regions add proven callers. Merge the
+    // bounded queries at every hop, without modifying either ProgramIndex.
+    function combinedCalls(local, full) {
+      function mergeRows(first, second, limit) {
+        const rows = new Map();
+        for (const source of [first, second]) {
+          for (const row of source || []) {
+            if (row.candidate || row.confidence === 'candidate') continue;
+            // Match ProgramIndex grouping. Overlapping scans may count the
+            // same sites, so retain the larger proven count rather than sum.
+            const key = `${row.addr ?? 's' + row.site}:${row.edgeKind ?? row.kind ?? 'direct'}`;
+            const prior = rows.get(key);
+            if (!prior || row.count > prior.count) rows.set(key, row);
+          }
+        }
+        return Object.assign([...rows.values()].slice(0, limit), { complete:false });
+      }
+      return {
+        graphCompleteness:{ supported:true, callsComplete:false },
+        functionRange:addr => full.functionRange?.(addr) ?? local.functionRange?.(addr),
+        callersOf:(addr, limit) => mergeRows(local.callersOf?.(addr, limit), full.callersOf?.(addr, limit), limit),
+        calleesOf:(start, end, limit) => mergeRows(local.calleesOf?.(start, end, limit), full.calleesOf?.(start, end, limit), limit),
+      };
+    }
+
+    function drawCalls(program, previewHint) {
+      if (!viewCurrent() || tabSignal.aborted) return;
+      if (!supportedCalls(program)) {
         content.replaceChildren(emptyState(
           text('呼び出し関係を構築できません', 'Call graph unsupported'),
           text('このアーキテクチャまたはフォーマットではプログラム全体の呼び出し索引に対応していません。', 'Whole-program call index is not supported for this architecture or format.'),
         ));
         return;
       }
-      const graph = callGraph(app.program, app.symbols, addr, {
+      if (!previewHint && incompleteCalls(program)) {
+        previewHint = h('p', 'ui-hint', text('呼び出し索引が未完成です。一部の呼び出しが表示されない場合があります。', 'The call index is incomplete. Some calls may be missing.'));
+      }
+      const graph = callGraph(program, app.symbols, addr, {
         depth: callDepth, limit: 8, label: (a) => functionName(app, a),
         // A caller whose function start is unknown is drawn at its call site.
         // Name it like the Callers list does, never as a made-up sub_ function.
@@ -5307,7 +5409,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           onClick: () => {
             if (callDepth === d) return;
             callDepth = d;
-            void renderCalls();
+            drawCalls(program, previewHint);
           },
         });
         dBtn.dataset.depth = String(d);
@@ -5345,8 +5447,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         } catch { recordFallback('product-base:catch_L4106'); }
         return null;
       };
-      const { paths, complete } = findEntryPaths(app.program, nameOf, addr);
-      if (!paths.length) {
+      // REG-CALLS-ENTRY (#10211, fewer-clearer-screens.test.mjs): a local
+      // preview can be complete within its region and still miss _main.
+      const { paths, complete } = findEntryPaths(program, nameOf, addr, { callsComplete:!previewHint });
+      if (!paths.length && complete && !previewHint) {
         origin.body.append(h('p', 'ui-sub', text('入口までの道は見つかりませんでした。', 'No path from a known entry point.')));
       } else {
         for (const path of paths) {
@@ -5367,15 +5471,14 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         }
       }
       if (!complete) origin.body.append(h('p', 'ui-hint', text('一部のみ探索', 'Partial search')));
-      disposeGraphWraps();
 
       const listsGrid = h('div', 'ui-card-grid ui-call-summary');
-      const rawCallers = typeof app.program.callersOf === 'function' ? (app.program.callersOf(addr, callersLimit + 1) || []) : [];
+      const rawCallers = typeof program.callersOf === 'function' ? (program.callersOf(addr, callersLimit + 1) || []) : [];
       const callersTruncated = rawCallers.length > callersLimit;
       const callers = callersTruncated ? rawCallers.slice(0, callersLimit) : rawCallers;
       const fnInfo = app.symbols?.functionAt?.(addr) || null;
-      const rawCallees = typeof app.program.calleesOf === 'function'
-        ? (app.program.calleesOf(fnInfo?.start ?? addr, fnInfo?.end ?? null, calleesLimit + 1) || [])
+      const rawCallees = typeof program.calleesOf === 'function'
+        ? (program.calleesOf(fnInfo?.start ?? addr, fnInfo?.end ?? null, calleesLimit + 1) || [])
         : [];
       const calleesTruncated = rawCallees.length > calleesLimit;
       const callees = calleesTruncated ? rawCallees.slice(0, calleesLimit) : rawCallees;
@@ -5395,33 +5498,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         body.append(expand);
       };
       const callersCard = card(text(`呼び出し元（${callers.length}${callersTruncated ? '+' : ''}）`, `Callers (${callers.length}${callersTruncated ? '+' : ''})`));
-      if (!callers.length) {
+      if (!callers.length && !previewHint && rawCallers.complete !== false) {
         callersCard.body.append(h('p', 'ui-sub', text('直接の呼び出し元は確認できませんでした。', 'No direct callers confirmed.')));
-        // REG-MACHO-DATA-XREF: keep dispatch-table uses distinct from call
-        // edges (tests/phase7/issue-3882-analysis-query-xrefs-continuation.test.mjs).
-        if (app.analysisQueries?.xrefs) {
-          try {
-            const snapshot = await app.analysisQueries.snapshot({ signal:tabSignal });
-            const refs = await app.analysisQueries.xrefs(snapshot, addr, { offset:0, limit:400 }, { signal:tabSignal });
-            if (!viewCurrent() || tabSignal.aborted) return;
-            const pointers = refs.value.filter(row => row.kind === 'data-pointer');
-            if (pointers.length) {
-              callersCard.body.append(h('p', 'ui-hint', text(
-                'データの表がこの関数を指しています。間接呼び出しに使われる可能性があります。',
-                'A table points to this function. It may be called indirectly.')));
-              for (const { site } of pointers.slice(0, 5)) {
-                callersCard.body.append(listRow({
-                  title:addressText(site), subtitle:text('データ内のポインタ', 'Data pointer'),
-                  onClick:() => openAddressTarget(app, router, site),
-                }));
-              }
-            }
-          } catch (error) {
-            if (!viewCurrent() || tabSignal.aborted) return;
-            recordFallback('product-base:table-xrefs-unavailable');
-            callersCard.body.append(h('p', 'ui-hint', text('データからの参照は確認できませんでした。', 'Data references could not be checked.')));
-          }
-        }
         // REG-CALLS-OBJC-NONE: "no callers" for -[AppController application:…]
         // read as dead code; a message send never appears as a direct call.
         if (/^[-+]\[/.test(functionName(app, fnInfo?.start ?? addr))) {
@@ -5446,12 +5524,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         if (callersTruncated) {
           callersCard.body.append(uiButton(text('さらに読み込む（+50）', 'Load more (+50)'), {
             cls: 'ui-secondary-action',
-            onClick: () => { callersLimit += 50; void renderCalls(); },
+            onClick: () => { callersLimit += 50; drawCalls(program, previewHint); },
           }));
         }
       }
       const calleesCard = card(text(`呼び出し先（${callees.length}${calleesTruncated ? '+' : ''}）`, `Callees (${callees.length}${calleesTruncated ? '+' : ''})`));
-      if (!callees.length) {
+      if (!callees.length && !previewHint && rawCallees.complete !== false) {
         calleesCard.body.append(h('p', 'ui-sub', text('呼び出し先は見つかりませんでした。', 'No callees found.')));
       } else {
         if (calleesTruncated) {
@@ -5472,7 +5550,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         if (calleesTruncated) {
           calleesCard.body.append(uiButton(text('さらに読み込む（+50）', 'Load more (+50)'), {
             cls: 'ui-secondary-action',
-            onClick: () => { calleesLimit += 50; void renderCalls(); },
+            onClick: () => { calleesLimit += 50; drawCalls(program, previewHint); },
           }));
         }
       }
@@ -5480,11 +5558,55 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       listsGrid.append(callersCard.root, calleesCard.root);
       // REG-UI-CALLS-VIEW: repeated entry steps left no graph visible on phones.
       shell.classList.add('ui-calls');
-      shell.append(listsGrid, origin.root, callsActions, trackGraphWrap(renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('calls') })), graphLegend('call'));
-      content.replaceChildren(shell);
-    } catch (err) {
-      if (tabSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
-      throw err;
+      // REG-CALLS-RETRY (fewer-clearer-screens.test.mjs): renderGraph may
+      // throw after the lists are built. Keep the visible preview's pan,
+      // zoom and click handlers alive until the new shell is ready.
+      const legend = graphLegend('call');
+      const graphWrap = renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('calls') });
+      try {
+        shell.append(listsGrid, origin.root, callsActions, graphWrap, legend);
+        if (previewHint) shell.prepend(previewHint);
+        // REG-CALLS-RETRY (fewer-clearer-screens.test.mjs): even the DOM
+        // swap can fail. Keep the previous wrappers tracked until it commits.
+        content.replaceChildren(shell);
+      } catch (error) {
+        if ('dispose' in graphWrap && typeof graphWrap.dispose === 'function') graphWrap.dispose();
+        throw error;
+      }
+      disposeGraphWraps();
+      trackGraphWrap(graphWrap);
+      // #10211 / #10214: publish the graph synchronously and never append
+      // table references to a preview replaced during the lookup.
+      if (!callers.length && !previewHint && rawCallers.complete !== false && app.analysisQueries?.xrefs) {
+        void appendTableReferences();
+      }
+
+      // REG-MACHO-DATA-XREF: keep dispatch-table uses distinct from call
+      // edges (tests/phase7/issue-3882-analysis-query-xrefs-continuation.test.mjs).
+      async function appendTableReferences() {
+        try {
+          const snapshot = await app.analysisQueries.snapshot({ signal:tabSignal });
+          if (!viewCurrent() || tabSignal.aborted || shell.parentNode !== content) return;
+          const refs = await app.analysisQueries.xrefs(snapshot, addr, { offset:0, limit:400 }, { signal:tabSignal });
+          if (!viewCurrent() || tabSignal.aborted || shell.parentNode !== content) return;
+          const pointers = refs.value.filter(row => row.kind === 'data-pointer');
+          if (pointers.length) {
+            callersCard.body.append(h('p', 'ui-hint', text(
+              'データの表がこの関数を指しています。間接呼び出しに使われる可能性があります。',
+              'A table points to this function. It may be called indirectly.')));
+            for (const { site } of pointers.slice(0, 5)) {
+              callersCard.body.append(listRow({
+                title:addressText(site), subtitle:text('データ内のポインタ', 'Data pointer'),
+                onClick:() => openAddressTarget(app, router, site),
+              }));
+            }
+          }
+        } catch (error) {
+          if (!viewCurrent() || tabSignal.aborted || shell.parentNode !== content) return;
+          recordFallback('product-base:table-xrefs-unavailable');
+          callersCard.body.append(h('p', 'ui-hint', text('データからの参照は確認できませんでした。', 'Data references could not be checked.')));
+        }
+      }
     }
   };
 
@@ -6344,6 +6466,7 @@ const DECOMPILE_WARNING_TEXT = [
   // as a call. The IR flag records an unproven forwarded return.
   [/^dropped-tail-call$/, () => ['末尾の呼び出しで、戻り値がどう引き継がれるか確認できません。', 'How the tail call forwards its return value is uncertain.']],
   [/^cfg-incomplete$/, () => ['関数の流れを最後まで追えず、出ていない処理があります。', 'The control flow is incomplete; some code is missing.']],
+  [/^wasm-style-skipped:work-budget$/, () => ['整形の処理上限に達したため、エンジンの出力をそのまま表示しています。', 'Formatting exceeded its work budget. Showing the original engine output.']],
   [/^output-truncated$/, () => ['長すぎるため、途中までの表示です。', 'The output was cut off because it is too long.']],
 ];
 

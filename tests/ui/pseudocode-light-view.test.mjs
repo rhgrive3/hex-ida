@@ -141,6 +141,29 @@ test('preludeLength counts every line before the signature, including an _Aligna
   assert.equal(preludeLength(plain), 3);
 });
 
+test('REG-LIGHTNINGCSS-STYLE: string refreshes keep a budgeted view out of the style pass', () => {
+  const restore = installFakeDom();
+  try {
+    const lines = [
+      { kind:'sig', indent:0, text:'void f(void)' }, { kind:'stmt', indent:0, text:'{' },
+      { kind:'stmt', indent:1, text:'puts(&global_1027620F0);' }, { kind:'stmt', indent:0, text:'}' },
+    ];
+    const pseudocode = lines.map(lineText).join('\n');
+    for (const idaStyle of [true, false]) {
+      const view = createDecompilerProvenanceView({ value:{ pseudocode, lines } }, { idaStyle, lineNotes:false });
+      let lookups = 0;
+      for (const literal of ['first', 'refreshed']) {
+        view.setStringAt(() => { lookups++; return literal; });
+        if (idaStyle) assert.ok(view.code.textContent.includes(literal));
+        else assert.equal(view.code.textContent, pseudocode);
+        assert.equal(view.getCompilableText(), pseudocode);
+      }
+      assert.equal(lookups > 0, idaStyle);
+      view.destroy();
+    }
+  } finally { restore(); }
+});
+
 test('folded preamble is one text node per line, gets tokens and links only when unfolded, text unchanged', () => {
   const restore = installFakeDom();
   try {

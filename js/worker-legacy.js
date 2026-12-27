@@ -82,6 +82,15 @@ const blockInflight = new Map();       // blockIndex or field window key -> { ep
 
 /* ── Messaging ──────────────────────────────────────────────── */
 
+// REG-INDEX-LEASE (#10211, scan-parallel-equivalence.test.mjs): the
+// backend can hold a foreground lease across two background requests.
+// Finishing the first request must not release the second one.
+let backendIndexPaused = false;
+function setBackendIndexPaused(paused) {
+  backendIndexPaused = paused;
+  globalThis.HexScanCore?.setIndexPaused?.(paused);
+}
+
 self.onmessage = async (e) => {
   const msg = e.data;
   if (!msg || typeof msg !== 'object') return;
@@ -89,7 +98,13 @@ self.onmessage = async (e) => {
     if (msg.id != null) post({ t: 'err', id: msg.id, epoch: msg.epoch, error: 'Invalid request.' });
     return;
   }
+  if (msg.t === 'indexPriority') {
+    if (msg.epoch === currentEpoch) setBackendIndexPaused(msg.paused === true);
+    return;
+  }
   if (msg.t === 'cancel' || msg.t === 'cancelSearch') {
+    if (msg.requestId == null && msg.epoch === currentEpoch) setBackendIndexPaused(false);
+    else globalThis.HexScanCore?.wakeIndex?.();
     if (msg.openOutcome === 'rollback' || msg.openOutcome === 'commit') {
       if (stagedOpen && msg.epoch === stagedOpen.epoch) {
         if (msg.openOutcome === 'commit') committedEpoch = msg.epoch;
@@ -119,13 +134,16 @@ self.onmessage = async (e) => {
   }
   const reqEpoch = hasEpoch ? msg.epoch : currentEpoch;
   const isOpen = msg.t === 'open';
-  const scheduledEntry = { id: msg.id, epoch: reqEpoch, cancelled: false };
+  const background = msg.analysisPriority === 'background'
+    && (msg.t === 'scanProgram' || msg.t === 'guessFunctions' || msg.t === 'classifyExecutableCoverage');
+  const scheduledEntry = { id: msg.id, epoch: reqEpoch, cancelled: false, background };
   if (isOpen) {
     if (reqEpoch < currentEpoch) {
       if (msg.id != null) post({ t: 'err', id: msg.id, epoch: reqEpoch, error: 'Stale analysis request.' });
       else post({ t: 'fatal', error: 'Stale analysis request.' });
       return;
     }
+    setBackendIndexPaused(false);
     currentEpoch = reqEpoch;
     latestOpen = scheduledEntry;
   }
@@ -157,13 +175,26 @@ self.onmessage = async (e) => {
       post({ t: 'ok', id: msg.id, epoch: reqEpoch, result }, transfer);
     }
   } catch (err) {
-    // Match openFile's rollback without invalidating a newer queued open.
-    if (latestOpen === scheduledEntry) currentEpoch = committedEpoch;
+    // REG-INDEX-RESTORE (#10211, scan-parallel-equivalence.test.mjs):
+    // after a failed open, a resume addressed to the failed epoch will
+    // be ignored. Drop its pause here unless rollback already ran or a
+    // newer open owns the worker.
+    if (latestOpen === scheduledEntry && currentEpoch === reqEpoch) {
+      currentEpoch = committedEpoch;
+      setBackendIndexPaused(false);
+    }
     if (msg.id != null) post({ t: 'err', id: msg.id, epoch: reqEpoch, error: errText(err) });
     else post({ t: 'fatal', error: errText(err) });
   } finally {
     if (latestOpen === scheduledEntry) latestOpen = null;
     scheduledRequests.delete(scheduledEntry);
+    // REG-INDEX-OWNER (#10211, scan-parallel-equivalence.test.mjs): a
+    // request-id cancellation can leave the next scan parked forever.
+    // Never release another live scan's hold or a newer file's pause.
+    if (background && reqEpoch === currentEpoch && !backendIndexPaused
+        && ![...scheduledRequests].some(entry => entry.epoch === reqEpoch && entry.background)) {
+      globalThis.HexScanCore?.setIndexPaused?.(false);
+    }
     if (reqKey != null && activeEntry != null && activeRequests.get(reqKey) === activeEntry) {
       activeRequests.delete(reqKey);
       cancelledRequests.delete(reqKey);
@@ -1776,7 +1807,8 @@ function* functionMetadataSlots(bridge, bytes, field, image, lo, hi, kind, forma
   }
 }
 
-async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = false }, windowScope) {
+async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = false, analysisPriority }, windowScope) {
+  const background = analysisPriority === 'background';
   const region = windowScope?.region ?? regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
   const cap = Math.min(Number(limit) || 400_000, 400_000);
@@ -2002,6 +2034,9 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
 
   const maybeYield = createYielder(16);
   while (pos < total) {
+    // REG-INDEX-EVIDENCE (scan-parallel-equivalence.test.mjs): foreground
+    // WASM discovery must run even while another index is parked.
+    if (background) await globalThis.HexScanCore?.indexCheckpoint?.(() => cancelled(requestId, epoch));
     if (cancelled(requestId, epoch)) return { starts: [], cancelled: true };
     const want = Math.min(STREAM_SCAN_BLOCK, total - pos);
     const blk = await readScanBlock(region.fileOffset + BigInt(pos), want);
@@ -2012,6 +2047,8 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
       if (cancelled(requestId, epoch)) return { starts: [], cancelled: true };
       if (autoWasm) {
         consumeEvents(events, dv, pos + base * 4);
+        await maybeYield();
+        if (background) await globalThis.HexScanCore?.indexCheckpoint?.(() => cancelled(requestId, epoch));
       } else for (let row = 0; row < length; row++) {
         const header = events ? events[row * 2] : 0;
         const i = base + (events ? header & 0xffff : row);
@@ -2456,8 +2493,13 @@ function functionStartsForRegion(region) {
  *
  * Capstone は通さない。逆アセンブルより桁違いに速いので、数十 MB でも一気に走る。
  */
-async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, kindLimit, autoWasm = false }, region = regions.get(regionId), entryKills = null, programRanges = null) {
+async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, kindLimit, autoWasm = false, analysisPriority }, region = regions.get(regionId), entryKills = null, programRanges = null) {
   if (!region) throw new Error('Unknown region.');
+  const background = analysisPriority === 'background';
+  if (background) {
+    await globalThis.HexScanCore?.indexCheckpoint?.(() => cancelled(requestId, epoch));
+    if (cancelled(requestId, epoch)) return { cancelled:true, __transfer:[] };
+  }
   const total = Number(region.size);
   const words = Math.floor(total / 4);
   const capOf=(value,hard)=>value==null?hard:Math.max(0,Math.min(hard,Math.floor(Number(value)||0)));
@@ -2543,8 +2585,9 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
     const filterMemWriteStrings = inlineStringRefFilter && stringRanges && stringRanges.length > 0;
     try {
       while (pos < total) {
+        if (background) await globalThis.HexScanCore?.indexCheckpoint?.(() => cancelled(requestId, epoch));
         if (cancelled(requestId, epoch)) return { cancelled: true, __transfer: [] };
-        const want = Math.min(STREAM_SCAN_BLOCK, total - pos);
+        const want = Math.min(background ? (globalThis.HexScanCore?.INDEX_PAGE ?? STREAM_SCAN_BLOCK) : STREAM_SCAN_BLOCK, total - pos);
         const blk = await readScanBlock(region.fileOffset + BigInt(pos), want);
         if (blk.length < 4) break;
         const n = Math.floor(blk.length / 4);
@@ -3912,7 +3955,11 @@ function getScanMeta({ regionId }, programRanges = null) {
 const COVERAGE_AARCH64_NOP = 0xd503201f;
 const COVERAGE_ORACLE_CHUNK_BYTES = 256 * 1024;
 
-async function classifyExecutableCoverage({ gaps, regionIds, endian = 'little', requestId, epoch }) {
+async function classifyExecutableCoverage({ gaps, regionIds, endian = 'little', requestId, epoch, analysisPriority }) {
+  // REG-INDEX-COVERAGE (scan-parallel-equivalence.test.mjs): foreground
+  // gap reads keep their streaming size and cannot wait for index resume.
+  const background = analysisPriority === 'background';
+  const blockSize = background ? (globalThis.HexScanCore?.INDEX_PAGE ?? STREAM_SCAN_BLOCK) : STREAM_SCAN_BLOCK;
   const spans = [];
   const isBigEndian = endian === 'big';
   const useScoped = Array.isArray(regionIds) && regionIds.length > 0;
@@ -3994,6 +4041,7 @@ async function classifyExecutableCoverage({ gaps, regionIds, endian = 'little', 
 
     let cursor = alignedStart;
     while (cursor < alignedEnd) {
+      if (background) await globalThis.HexScanCore?.indexCheckpoint?.(() => cancelled(requestId, epoch));
       if (cancelled(requestId, epoch)) return { spans, cancelled: true };
       const hit = resolveAt(cursor);
       if (!hit) {
@@ -4012,7 +4060,7 @@ async function classifyExecutableCoverage({ gaps, regionIds, endian = 'little', 
 
       if (availBytes >= 4n) {
         const alignedSubEnd = availEnd - (availBytes & 3n);
-        const take = Math.min(STREAM_SCAN_BLOCK, Number(alignedSubEnd - cursor));
+        const take = Math.min(blockSize, Number(alignedSubEnd - cursor));
         const blk = await readScanBlock(hit.offset, take);
         if (blk.length === take) {
           classifySliceWords(blk, 0, take, cursor);

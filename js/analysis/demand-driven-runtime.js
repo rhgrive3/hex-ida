@@ -1,4 +1,5 @@
 import { AnalysisQueryAPI } from './query/api.js';
+import { interactiveQuery } from './interactive-priority.js';
 import { waitForAppDependency } from './producer-wait.js';
 import { createAppAnalysisQueryAdapter as createBaseQueryAdapter, programXrefRows } from './query/app-adapter.js';
 import { createBinaryIdFromDigest } from '../core/identity/index.js';
@@ -548,7 +549,15 @@ function installCancellableFunctionDiscovery(app) {
       const regionSetKey = unique.map((item) => item.id).join('|');
       const discoveryKey = `${epoch}:${artifact}:${regionSetKey}`;
       const autoWasm = options.autoWasm === true;
-      const key = autoWasm ? 'auto:' + discoveryKey : discoveryKey;
+      // REG-DISCOVERY-PRIORITY (#10211, interactive-graph.test.mjs):
+      // automatic foreground discovery also uses WASM. Only a background
+      // producer should park its discovery and coverage pages.
+      const background = options.priority === 'background';
+      const scheduling = background ? { analysisPriority:'background' } : {};
+      // REG-DISCOVERY-LEASE (#10211, scan-parallel-equivalence.test.mjs):
+      // foreground discovery cannot join the producer it just paused.
+      // Keep the shared result identity independent of scheduling priority.
+      const key = (background ? 'background:' : '') + (autoWasm ? 'auto:' : '') + discoveryKey;
       const compatible = !autoWasm || symbols.functionDiscovery?.autoWasm === true;
       // A completed symbol set is reusable only when it was produced for this
       // exact binary/slice/region identity. Slice switches can keep the same
@@ -576,6 +585,26 @@ function installCancellableFunctionDiscovery(app) {
           observers:new Set(),
         };
         entry.promise = (async () => {
+          // REG-DISCOVERY-OWNER (interactive-graph.test.mjs): replacing the
+          // SymbolIndex need not advance the epoch. A late producer must
+          // never send the detached index back to the viewer.
+          const assertCurrent = () => {
+            if (epoch !== demandAnalysisEpoch(app)
+              || !sameDemandArtifactOrSettled(artifact, demandArtifactIdentity(app))) {
+              throw Object.assign(new Error('stale function discovery'), { stale:true });
+            }
+            // REG-DISCOVERY-OWNER (ux-review-51-staged-auto-analysis):
+            // only a same-artifact replacement can rebind on a staged retry.
+            if (app.symbols !== symbols) {
+              throw Object.assign(new Error('stale function discovery'), { stale:true, symbolsReplaced:true });
+            }
+          };
+          // REG-DISCOVERY-LEASE (scan-parallel-equivalence.test.mjs): a
+          // resumed worker must not reinsert starts or overwrite complete
+          // foreground evidence with a late partial result.
+          const completedByPeer = () => symbols.functionDiscovery?.discoveryKey === discoveryKey
+            && symbols.functionDiscovery.complete === true
+            && (!autoWasm || symbols.functionDiscovery.autoWasm === true);
           let remaining = Math.max(0, 400_000 - Math.min(400_000, symbols.functionCount || 0));
           let remainingBytes = unique.reduce((sum, item) => sum + BigInt(item.size), 0n);
           const results = [], reasons = [];
@@ -590,7 +619,7 @@ function installCancellableFunctionDiscovery(app) {
           };
           for (let index = 0; index < unique.length; index++) {
             abortIfNeeded(producerController.signal);
-            if (epoch !== demandAnalysisEpoch(app) || !sameDemandArtifactOrSettled(artifact, demandArtifactIdentity(app))) throw Object.assign(new Error('stale function discovery'), { stale:true });
+            assertCurrent();
             const item = unique[index], size = BigInt(item.size);
             const share = remaining > 0 && remainingBytes > 0n
               ? Math.max(1, Math.min(remaining, Number((BigInt(remaining) * size + remainingBytes - 1n) / remainingBytes)))
@@ -607,7 +636,7 @@ function installCancellableFunctionDiscovery(app) {
               const { done, all } = progress ?? {};
               if (Number.isFinite(done) && Number.isFinite(all) && all > 0) fraction = Math.max(fraction, Math.min(1, done / all));
               emitProgress(index, item, fraction);
-            }, { autoWasm });
+            }, { autoWasm, ...scheduling });
             const onAbort = () => request.cancel?.();
             producerController.signal.addEventListener('abort', onAbort, { once:true });
             try {
@@ -615,7 +644,8 @@ function installCancellableFunctionDiscovery(app) {
               // A cancelled worker can still finish before its cancel message
               // arrives. Never publish that result to the live SymbolIndex.
               abortIfNeeded(producerController.signal);
-              if (epoch !== demandAnalysisEpoch(app) || !sameDemandArtifactOrSettled(artifact, demandArtifactIdentity(app))) throw Object.assign(new Error('stale function discovery'), { stale:true });
+              assertCurrent();
+              if (completedByPeer()) return symbols;
               if (result?.starts?.length) {
                 // REG-MACHO-DISCOVERY-BUDGET (tests/audit-9993-app-state.test.mjs):
                 // Replaying 199,941 already counted LC starts must leave space
@@ -634,7 +664,7 @@ function installCancellableFunctionDiscovery(app) {
             remainingBytes -= size;
           }
           abortIfNeeded(producerController.signal);
-          if (epoch !== demandAnalysisEpoch(app) || !sameDemandArtifactOrSettled(artifact, demandArtifactIdentity(app))) throw Object.assign(new Error('stale function discovery'), { stale:true });
+          assertCurrent();
           const complete = results.length === unique.length && results.every((item) => item.complete === true);
           const coverage = await executableByteCoverage({
             regions:unique,
@@ -648,6 +678,7 @@ function installCancellableFunctionDiscovery(app) {
                 const request = app.backend.classifyExecutableCoverage({
                   gaps,
                   regionIds:unique.map((r) => r.id),
+                  ...scheduling,
                   architecture,
                   endian,
                 });
@@ -665,7 +696,8 @@ function installCancellableFunctionDiscovery(app) {
           // while the old read is in flight; only the current epoch may
           // publish functionDiscovery (#9219).
           abortIfNeeded(producerController.signal);
-          if (epoch !== demandAnalysisEpoch(app) || !sameDemandArtifactOrSettled(artifact, demandArtifactIdentity(app))) throw Object.assign(new Error('stale function discovery'), { stale:true });
+          assertCurrent();
+          if (completedByPeer()) return symbols;
           symbols.functionDiscovery = {
             complete, attempted:true, regionSetKey, discoveryKey, autoWasm, regions:results,
             reasons:[...new Set(reasons)], capped:results.some((item) => item.capped), coverage,
@@ -719,14 +751,20 @@ function installDemandQueryAPI(app, recognitionVersion) {
     const limits = regionScanLimits(localCount);
     const profile = `${limits.callLimit}:${limits.refLimit}:${limits.kindLimit}`;
     const architecture = architectureOf(app);
-    const key = JSON.stringify([epoch, demandArtifactIdentity(app), region.id, architecture, profile]);
+    // REG-LOCAL-PRIORITY / REG-LOCAL-WASM (scan-parallel-equivalence):
+    // Calls must not join the background scan it just paused. Automatic
+    // queries also cannot reuse a manual producer that may have run in JS.
+    const background = options.priority === 'background';
+    const autoWasm = options.autoWasm === true;
+    const key = JSON.stringify([epoch, demandArtifactIdentity(app), region.id, architecture, profile, background, autoWasm]);
     let entry = regionScans.get(key);
     if (entry?.cancelled) entry = null;
     if (!entry) {
       const request = app.backend.scanProgram(region.id, options.onProgress, {
         ...limits,
         architecture,
-        analysisPriority:options.priority || 'interactive',
+        autoWasm,
+        analysisPriority:background ? 'background' : 'interactive',
       });
       entry = { request, promise:null, settled:false, waiters:0 };
       entry.promise = Promise.resolve(request)
@@ -747,7 +785,9 @@ function installDemandQueryAPI(app, recognitionVersion) {
     }
     return waitForShared(entry, options.signal ?? null);
   };
-  const localProgram = async (id, kind, options = {}) => {
+  const localProgram = (id, kind, options = {}) =>
+    interactiveQuery(app, options, () => buildLocalProgram(id, kind, options));
+  const buildLocalProgram = async (id, kind, options) => {
     abortIfNeeded(options.signal); const address = addressOf(id); if (address == null) return { program:null, reason:'function-address-invalid', scannedRegionIds:[], unscannedRegionIds:[] };
     const { allRegions, target, local, unscanned } = localRegionPlan(app, address, kind);
     if (!local.length) return { program:null, reason:'program-region-unavailable', scannedRegionIds:[], unscannedRegionIds:allRegions.map((r) => r.id) };
@@ -759,7 +799,7 @@ function installDemandQueryAPI(app, recognitionVersion) {
     const primaryRegion = target ?? local[0];
     const scannedRegionIds = local.map((r) => r.id);
     const unscannedRegionIds = unscanned.map((r) => r.id);
-    const cacheKey = JSON.stringify([epoch, artifact, symbolGen, symbolsRef, architecture, kind, primaryRegion.id, scannedRegionIds, unscannedRegionIds]);
+    const cacheKey = JSON.stringify([epoch, artifact, symbolGen, symbolsRef, architecture, kind, primaryRegion.id, scannedRegionIds, unscannedRegionIds, options.autoWasm === true]);
     const cached = localProgramCache.get(cacheKey);
     if (cached) {
       localProgramCache.delete(cacheKey);
@@ -784,9 +824,15 @@ function installDemandQueryAPI(app, recognitionVersion) {
     }
     return built;
   };
+  // Calls and xrefs share the same cancellable region scan. This view
+  // never replaces the canonical graph or its completeness metadata.
+  app.localCallGraph = (address, options) => localProgram(address, 'callers', options);
   const graphUnsupported = (program) => program?.unsupported === true || (program?.graphCompleteness && (!program.graphCompleteness.supported || program.graphCompleteness.unsupported));
   const adapter = {
     ...base,
+    decompile(snapshot, id, options = {}) {
+      return interactiveQuery(app, options, () => base.decompile(snapshot, id, options));
+    },
     async currentIdentity(options = {}) {
       const identity = await base.currentIdentity(options);
       return { ...identity, artifactVersions:{ ...(identity.artifactVersions || {}), demandQueryRuntime:RUNTIME_VERSION, recognitionInputs:recognitionVersion() } };

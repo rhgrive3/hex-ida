@@ -113,6 +113,17 @@ int main() {
     const char hint[]="uint64 x0 = 9;";
     assert(records(17,hint,1,sizeof(hint))==1);
     assert(records(18,hint,1,sizeof(hint))==0);
+    // REG-LIGHTNINGCSS-STYLE: the lift probe must decline excessive
+    // row-by-byte work without changing the separate stack probe.
+    char large[65537];
+    std::memset(large,' ',sizeof(large));
+    std::memcpy(large,"goto exit;",10);
+    large[65536]=0;
+    for (unsigned i=1;i<1024;++i) large[64*i]='\n';
+    assert(records(17,large,1,sizeof(large))==1);
+    large[65535]='\n';
+    assert(records(17,large,1,sizeof(large))==2);
+    assert(records(18,large,1,sizeof(large))==0);
     const char loop[]="  do {";
     assert(records(19,loop,1,sizeof(loop))==1);
     assert(records(7,loop,1,sizeof(loop))==0 && wire[2]==8);
