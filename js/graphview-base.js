@@ -21,7 +21,7 @@ function svgEl(tag, attrs) {
 /**
  * @param {Array} nodes [{id, title, lines:[string], kind, onTap}]
  * @param {Array} edges [{from, to, kind:'true'|'false'|'jump'|'back'|'call', label}]
- * @param {object} opts {height, onNode}
+ * @param {{ instructions?: boolean, viewKey?: string | null, onNode?: (node: object) => void }} opts
  * @returns {HTMLElement} スクロール・拡大縮小できる入れ物
  */
 export function renderGraph(nodes, edges, opts) {
@@ -688,7 +688,12 @@ export function graphLegend(kind) {
 /**
  * 関数 1 つの制御フローグラフ。
  * @param {object} model  Semantic Model
- * @param {object} opts {rowOfAddress, addrOfRow, brief(insn) → 1 行の説明, onNode}
+ * @param {{
+ *   rowOfAddress?: (address: bigint) => number | null,
+ *   isPatched?: ((address: bigint) => boolean) | null,
+ *   text?: (instruction: object) => string,
+ *   onNode?: (block: object, address: bigint) => void
+ * }} opts
  */
 export function cfgGraph(model, opts) {
   const o = opts || {};
@@ -782,7 +787,13 @@ export function cfgGraph(model, opts) {
  * @param {object} program ProgramIndex
  * @param {object} symbols SymbolIndex
  * @param {BigInt} addr 中心の関数
- * @param {{depth?: (number|string), label?: ((addr: any) => any), limit?: number, rootRange?: {start: bigint, end: bigint} | null, onNode?: ((addr: any) => void)}} opts
+ * @param {{
+ *   depth?: number | string, limit?: number,
+ *   label?: (addr: bigint) => string,
+ *   siteLabel?: (addr: bigint) => string,
+ *   rootRange?: {start: bigint, end: bigint} | null,
+ *   onNode?: (addr: bigint) => void
+ * }} opts
  */
 export function callGraph(program, symbols, addr, opts) {
   const o = opts || {};
