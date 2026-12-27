@@ -21,10 +21,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runQuietCommand } from './run-quiet-command.mjs';
+import { runQuietCommand, runCommandLine } from './run-quiet-command.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const EXCLUSIVE_PATTERN = /^(npm run benchmark:baseline|npm run phase7:test)$/;
+const EXCLUSIVE_PATTERN = /^(npm run benchmark:baseline|npm run phase7:test|npm run semantic-v2:check)$/;
 
 function hasTopLevelOrOperator(checkScript) {
   const str = String(checkScript);
@@ -503,8 +503,10 @@ export async function runCheckParallel({
 }
 
 async function main() {
-  const { failures } = await runCheckParallel();
-  if (failures.length > 0) process.exitCode = 1;
+  await runCommandLine(async runCommand => {
+    const { failures } = await runCheckParallel({ runCommand });
+    return { ok:failures.length === 0, signal:failures[0]?.result?.signal };
+  });
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

@@ -4,7 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
-import { inventoryFromGit } from '../../../tools/validation/phase12/ownership.mjs';
+import { inventoryDigest, inventoryFromGit } from '../../../tools/validation/phase12/ownership.mjs';
+
+assert.notEqual(inventoryDigest(['a\nb', 'c']), inventoryDigest(['a', 'b\nc']));
+assert.equal(inventoryDigest(['a', 'b']), inventoryDigest(['b', 'a', 'a']));
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phase12-ownership-root-'));
 
@@ -30,6 +33,12 @@ try {
   const headSha = git(['rev-parse', 'HEAD']);
 
   assert.deepEqual(inventoryFromGit(baseSha, headSha, root), ['head.txt']);
+  const renamed = '日本語\nfile\tname.js';
+  fs.renameSync(path.join(root, 'head.txt'), path.join(root, renamed));
+  git(['add', '-A']);
+  git(['commit', '--quiet', '-m', 'rename']);
+  assert.deepEqual(inventoryFromGit(headSha, git(['rev-parse','HEAD']), root), ['head.txt', renamed]);
+
   assert.throws(() => inventoryFromGit('0'.repeat(40), headSha, root));
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

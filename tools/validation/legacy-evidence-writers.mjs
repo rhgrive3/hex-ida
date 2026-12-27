@@ -1,3 +1,4 @@
+import { tokenize } from "./no-clock-decisions.mjs";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -72,44 +73,6 @@ function evidenceStoreBindings(full, rootDir, codeLines) {
   return bindings;
 }
 
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function stripStringLiterals(line) {
-  if (!line || (!line.includes('"') && !line.includes("'"))) return line;
-  let out = "";
-  let i = 0;
-  const n = line.length;
-  while (i < n) {
-    const ch = line[i];
-    if (ch === '"' || ch === "'") {
-      let j = i + 1;
-      let closed = false;
-      while (j < n) {
-        if (line[j] === "\\") {
-          j += 2;
-          continue;
-        }
-        if (line[j] === ch) {
-          closed = true;
-          j += 1;
-          break;
-        }
-        j += 1;
-      }
-      if (closed) {
-        out += '""';
-        i = j;
-        continue;
-      }
-    }
-    out += ch;
-    i += 1;
-  }
-  return out;
-}
-
 export function scanEvidenceWriters(rootDir = "js") {
   const findings = [];
   function walk(dir) {
@@ -124,19 +87,26 @@ export function scanEvidenceWriters(rootDir = "js") {
         const lines = text.split("\n");
         const codeLines = stripComments(lines);
         const bindings = evidenceStoreBindings(full, rootDir, codeLines);
-        const constructorPattern = new RegExp(`\\bnew\\s+(?:${[...bindings].map(escapeRegExp).join("|")})\\s*\\(`);
-        for (let i = 0; i < lines.length; i++) {
-          const trimmed = lines[i].trim();
-          // Remove double and single quoted strings after comment lexing.
-          const withoutStrings = stripStringLiterals(codeLines[i]);
-          if (constructorPattern.test(withoutStrings)) {
-            findings.push({
-              file: full.replace(/\\/g, "/"),
-              line: i + 1,
-              constructor: "EvidenceStore",
-              snippet: trimmed,
-            });
+        // TEST-R6-002: distinguish template text from its executable
+        // interpolations. Count every constructor, including same-line ones.
+        const { tokens } = tokenize(text);
+        for (let i = 0; i < tokens.length; i++) {
+          const token = tokens[i];
+          if (token.type !== "name" || token.value !== "new") continue;
+          let j = i + 1;
+          if (tokens[j]?.type !== "name") continue;
+          let name = tokens[j++].value;
+          while (tokens[j]?.value === "." && tokens[j + 1]?.type === "name") {
+            name += "." + tokens[j + 1].value;
+            j += 2;
           }
+          if (!bindings.has(name)) continue;
+          findings.push({
+            file: full.replace(/\\/g, "/"),
+            line: token.line,
+            constructor: "EvidenceStore",
+            snippet: lines[token.line - 1].trim(),
+          });
         }
       }
     }
@@ -158,15 +128,11 @@ export function validateEvidenceWriters(options = {}) {
   const allowed = baseline.allowed || [];
 
   const violations = [];
+  const stale = [...allowed];
   for (const f of findings) {
-    const isAllowed = allowed.some((a) => a.file === f.file && a.snippet === f.snippet);
-    if (!isAllowed) violations.push(f);
-  }
-
-  const stale = [];
-  for (const a of allowed) {
-    const isFound = findings.some((f) => f.file === a.file && f.snippet === a.snippet);
-    if (!isFound) stale.push(a);
+    const index = stale.findIndex((a) => a.file === f.file && a.snippet === f.snippet);
+    if (index < 0) violations.push(f);
+    else stale.splice(index, 1);
   }
 
   return {
