@@ -245,6 +245,14 @@ int main() {
   std::memset(data,0,sizeof(data));
   assert(hex_auto_structure(data, 8, 13, 1, 1, 0)<0);
   assert(hex_auto_structure(data, 8, 14, 1, 1, 0)<0);
+  // REG-REF-COUNTS: header, one inclusive range and three references.
+  data[2]=1; data[4]=25; data[6]=11; data[8]=25; data[10]=11;
+  assert(hex_auto_structure(data,92,14,3,1,1)<0);
+  assert(hex_auto_structure(data,96,14,UINT32_MAX,1,1)<0);
+  assert(hex_auto_structure(data,96,14,3,1,1)==0);
+  assert(data[0]==1 && data[1]==0x80000002u && data[12]==0 && data[13]==0 && data[14]==2);
+  assert(data[15]==1 && data[16]==0 && data[17]==1);
+  std::memset(data,0,sizeof(data));
   data[8]=42; data[11]=512; data[12]=1;
   assert(hex_auto_structure(data, 56, 13, 1, 1, 0)==0);
   assert(data[0]==1 && data[2]==42 && data[7]==115);

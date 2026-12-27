@@ -572,3 +572,58 @@ test('REG-INDEX-PAGE-IO: classic short reads retain terminated rows without comp
     assert.deepEqual(Array.from(result.results,row=>row.text),['CONFIRMED']);
   }
 });
+
+test('REG-REF-COUNTS: group repeated VAs while preserving overlap selection and collision order', async () => {
+  const {globalReferenceBatches} = await import('../js/analysis/auto-structure-wasm.js');
+  const ranges = [{lo:1n,hi:20n,region:{name:'a'}},{lo:10n,hi:30n,region:{name:'b'}},
+    {lo:32n,hi:1n<<64n,region:{name:'c'}}];
+  const run = globalReferenceBatches(ranges, true);
+  const batch = refs => {
+    const {hits,width} = run(refs);
+    assert.equal(width,3);
+    return hits;
+  };
+  assert.deepEqual([...batch(BigUint64Array.of(1n))],[0,0,1]);
+  assert.deepEqual([...batch(BigUint64Array.of(11n,25n,11n))],[0,0,2,1,1,1]);
+  assert.deepEqual([...batch(BigUint64Array.of(11n))],[0,1,1]);
+  // 1 and 0x100000000 collide after folding. Both must survive, in order.
+  const refs = BigUint64Array.of(1n,0x100000000n,1n,11n,25n,11n,31n,0xffffffffffffffffn);
+  const scan = {refFrom:refs,refTo:refs,refKind:new Uint8Array(refs.length)};
+  const {accumulateGlobalRefs} = __sharedAppArtifactInternalsForTests;
+  const counts = new Map();
+  const before = getWasmCallCount('auto_structure.14');
+  await accumulateGlobalRefs(counts,scan,ranges,{autoWasm:true});
+  assert.equal(getWasmCallCount('auto_structure.14'),before+1);
+  assert.deepEqual([...counts.values()].map(r=>[r.addr,r.refs,r.region]),
+    [[1n,2,'a'],[0x100000000n,1,'c'],[11n,2,'a'],[25n,1,'b'],[0xffffffffffffffffn,1,'c']]);
+});
+
+test('REG-SCAN-ORDER: automatic merge checks cross-page inversions, ties and logical caps in WASM', async () => {
+  const {mergeProgramScans} = await import('../js/program.js');
+  const {scanOrderOps} = await import('../js/analysis/auto-structure-wasm.js');
+  const n = 16386, origin = 0x8000000000000000n;
+  const src = BigUint64Array.from({length:n+1},(_,i)=>origin+BigInt(i));
+  src[16384] = src[16382];
+  src[n] = 0n;
+  const dest = BigUint64Array.from({length:n+1},(_,i)=>BigInt(i));
+  const scan = {callCount:n,refCount:n,callFrom:src,callTo:dest,refFrom:src,refTo:dest,
+    refKind:new Uint8Array(n+1),callKind:new Uint8Array(n+1)};
+  scan.refKind[16384] = 7;
+  scan.callKind[16384] = 2;
+  const before = getWasmCallCount('auto_xref');
+  const sorts = getWasmCallCount('auto_structure.28');
+  const result = mergeProgramScans([scan],{},scanOrderOps);
+  assert.equal(getWasmCallCount('auto_structure.28'),sorts+2);
+  assert.ok(getWasmCallCount('auto_xref') > before);
+  assert.deepEqual(result,mergeProgramScans([scan]));
+  assert.deepEqual([...result.callTo.slice(-4)],[16382n,16384n,16383n,16385n]);
+  assert.equal(result.callKind[16383],2);
+  assert.equal(result.refKind[16383],7);
+  assert.equal(src[n],0n);
+  const previous = globalThis.HEX_ENGINE;
+  globalThis.HEX_ENGINE='js';
+  try {
+    assert.throws(()=>mergeProgramScans([scan],{},scanOrderOps),{code:'AUTO_WASM_REQUIRED',domain:'auto_xref'});
+    assert.deepEqual(result,mergeProgramScans([scan]));
+  } finally { if (previous === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE=previous; }
+});

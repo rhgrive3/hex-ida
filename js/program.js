@@ -246,7 +246,7 @@ function strictLimit(value, fallback) {
 }
 
 /** Merge independently scanned executable regions without losing provenance. */
-export function mergeProgramScans(scans = [], options = {}) {
+export function mergeProgramScans(scans = [], options = {}, scanOrderOps = null) {
   const callsLimit = strictLimit(options?.limits?.calls, PROGRAM_MERGE_LIMITS.calls);
   const refsLimit = strictLimit(options?.limits?.refs, PROGRAM_MERGE_LIMITS.refs);
   const kindWordsLimit = strictLimit(options?.limits?.kindWords, PROGRAM_MERGE_LIMITS.kindWords);
@@ -363,25 +363,36 @@ export function mergeProgramScans(scans = [], options = {}) {
       if (rt>0) { refFrom.set(sliceView(scan.refFrom,rt),ri); refTo.set(sliceView(scan.refTo,rt),ri); refKind.set(sliceView(scan.refKind,rt),ri); ri+=rt; }
     }
   }
+  // REG-SCAN-ORDER: check the retained prefix including page seams.
+  // A descending pair across pages still needs the stable tuple sort.
   const isSortedBigUint = (arr, len) => {
+    if (scanOrderOps) return scanOrderOps.ordered(arr.subarray(0, len));
     for (let i = 1; i < len; i++) if (arr[i] < arr[i - 1]) return false;
     return true;
   };
   if (ci > 1 && !isSortedBigUint(callFrom, ci)) {
-    const order = sortBigUint64Order(callFrom.subarray(0, ci));
-    const sf = new BigUint64Array(ci), st = new BigUint64Array(ci);
+    const keys = callFrom.subarray(0, ci);
+    const order = scanOrderOps ? scanOrderOps.order(keys) : sortBigUint64Order(keys);
+    const sf = scanOrderOps ? order[nativeIndex].keys : new BigUint64Array(ci);
+    const st = new BigUint64Array(ci);
     const sk = callKind ? new Uint8Array(ci) : null;
     for (let i = 0; i < ci; i++) {
-      sf[i] = callFrom[order[i]]; st[i] = callTo[order[i]];
+      if (!scanOrderOps) sf[i] = callFrom[order[i]];
+      st[i] = callTo[order[i]];
       if (sk) sk[i] = callKind[order[i]];
     }
     callFrom = sf; callTo = st;
     if (sk) callKind = sk;
   }
   if (ri > 1 && !isSortedBigUint(refFrom, ri)) {
-    const order = sortBigUint64Order(refFrom.subarray(0, ri));
-    const sf = new BigUint64Array(ri), st = new BigUint64Array(ri), sk = new Uint8Array(ri);
-    for (let i = 0; i < ri; i++) { sf[i] = refFrom[order[i]]; st[i] = refTo[order[i]]; sk[i] = refKind[order[i]]; }
+    const keys = refFrom.subarray(0, ri);
+    const order = scanOrderOps ? scanOrderOps.order(keys) : sortBigUint64Order(keys);
+    const sf = scanOrderOps ? order[nativeIndex].keys : new BigUint64Array(ri);
+    const st = new BigUint64Array(ri), sk = new Uint8Array(ri);
+    for (let i = 0; i < ri; i++) {
+      if (!scanOrderOps) sf[i] = refFrom[order[i]];
+      st[i] = refTo[order[i]]; sk[i] = refKind[order[i]];
+    }
     refFrom = sf; refTo = st; refKind = sk;
   }
   if (callAvailable > callCap) reasons.push('global-call-edge-budget');

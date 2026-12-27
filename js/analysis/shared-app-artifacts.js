@@ -1,5 +1,5 @@
 import { isStringCandidate } from '../binary/region-lookup.js';
-import { globalReferenceBatches, referenceWindow } from './auto-structure-wasm.js';
+import { globalReferenceBatches, scanOrderOps, referenceWindow } from './auto-structure-wasm.js';
 import { STRING_SCAN_BUDGET, StringCollectionBudget, canReplayStringCursor, resumeRequestedStrings, CompactStringTable, computeStringBatchBudget, createStringCursor, scanStringBatch } from '../string-budget.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from '../program.js';
 import { investigationServiceFor } from './investigation-service.js';
@@ -335,7 +335,7 @@ async function accumulateGlobalRefs(counts, scan, ranges, { signal = null, yield
     return count;
   }
   if (autoWasm && count) {
-    const classify = globalReferenceBatches(ranges);
+    const classify = globalReferenceBatches(ranges, true);
     // REG-AUTO-REF-YIELD (tests/wasm-worker-strings.test.mjs): even with a
     // frozen clock, a 32,769th reference must wait for pending cancellation.
     const batchSize = 32_768;
@@ -343,12 +343,13 @@ async function accumulateGlobalRefs(counts, scan, ranges, { signal = null, yield
       throwIfAborted(signal);
       const end = Math.min(base + batchSize, count);
       const refs = referenceWindow(scan.refTo, base, end);
-      const hits = classify(refs);
-      for (let j=0; j<hits.length; j+=2) {
+      const { hits, width } = classify(refs);
+      for (let j=0; j<hits.length; j+=width) {
         const addr = refs[hits[j]], region = ranges[hits[j+1]].region;
         const key = addr.toString(), previous = counts.get(key);
-        if (previous) ++previous.refs;
-        else counts.set(key, { addr, refs:1, region:region.name || region.section || region.id || '' });
+        const refsAtAddress = width===3 ? hits[j+2] : 1;
+        if (previous) previous.refs += refsAtAddress;
+        else counts.set(key, { addr, refs:refsAtAddress, region:region.name || region.section || region.id || '' });
       }
       if (end < count) await yieldMainRealm(signal);
     }
@@ -683,7 +684,8 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
     if (symbolsGeneration !== symbolsGenerationOf(app)) {
       throw Object.assign(new Error('stale shared program symbols'), { stale:true });
     }
-    const merged = mergeProgramScans(scans, { regions, reasons:failures, limits:PROGRAM_MERGE_LIMITS });
+    const merged = mergeProgramScans(scans, { regions, reasons:failures, limits:PROGRAM_MERGE_LIMITS },
+      initialOptions.autoWasm ? scanOrderOps : null);
     const program = new ProgramIndex(merged, app.symbols, primary);
     const stats = statsFor(program, counts, scannedRefs, entry.producerOptions, dataRangeUniverse.complete);
     Object.defineProperty(program, 'globalReferenceStats', { value:stats, enumerable:false, configurable:true });

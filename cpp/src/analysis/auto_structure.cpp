@@ -677,11 +677,18 @@ bool starters(U* ptr, U words, U n, U limit) {
 
 // REG-GLOBAL-REF-BATCH. The preceding successful range has priority on
 // overlapping mappings, even across a miss or a worker batch boundary.
-bool global_refs(U* ptr, U words, U n, U m) {
-  if (words<2 || ptr[0]>m || m>(words-2)/4 || n>(words-2-4*m)/4) return false;
+bool global_refs(U* ptr, U words, U n, U m, bool counted) {
+  if (words<2 || ptr[0]>m || m>(words-2)/4 || n>(words-2-4*m)/(counted?6:4)) return false;
   const auto* limits=reinterpret_cast<const V*>(ptr+2);
   const auto* refs=limits+2*m;
   auto* out=ptr+2+4*m+2*n;
+  // REG-REF-COUNTS (wasm-worker-strings.test.mjs): 11,25,11 can
+  // select different overlapping ranges for the same address. Classify
+  // every input in order, then count by VA, keeping its first range.
+  // A collision evicts only the lookup slot. The host adds partial
+  // counts in encounter order, so adversarial inputs stay linear.
+  auto* slots=counted ? out+3*n : nullptr;
+  if (counted) __builtin_memset(slots,0,n*sizeof(U));
   U cached=ptr[0], used=0;
   for (U i=0; i<n; ++i) {
     const V va=refs[i];
@@ -696,10 +703,23 @@ bool global_refs(U* ptr, U words, U n, U m) {
         else { hit=mid+1; break; }
       }
     }
-    if (hit) { cached=hit; out[2*used]=i; out[2*used+1]=hit-1; ++used; }
+    if (!hit) continue;
+    cached=hit;
+    if (!counted) { out[2*used]=i; out[2*used+1]=hit-1; ++used; continue; }
+    const U hash=(U(va)^U(va>>32))*2654435761u;
+    U& slot=slots[(V(hash)*n)>>32];
+    if (slot && refs[out[3*(slot-1)]]==va) {
+      ++out[3*(slot-1)+2];
+      continue;
+    }
+    out[3*used]=i;
+    out[3*used+1]=hit-1;
+    out[3*used+2]=1;
+    slot=++used;
   }
   ptr[0]=cached;
-  ptr[1]=used;
+  // A legacy op 14 ignores flags and always returns untagged pairs.
+  ptr[1]=counted ? (used | 0x80000000u) : used;
   return true;
 }
 
@@ -1781,7 +1801,7 @@ int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
     case 11: ok = expand(ptr,words,n,m); break;
     case 12: ok = shared(ptr,words,n); break;
     case 13: ok = starters(ptr,words,n,m); break;
-    case 14: ok = global_refs(ptr,words,n,m); break;
+    case 14: ok = global_refs(ptr,words,n,m,flags==1); break;
     case 15: ok = propagate_tails(ptr,words,n,m,flags); break;
     case 16: ok = select_starts(ptr,words,n); break;
     case 17: ok = promote(ptr,words,n,m); break;

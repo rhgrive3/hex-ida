@@ -23,7 +23,7 @@ import { buildOverlay } from './narrate.js';
 import { buildObjcRuntimeModel, buildObjcRuntimeIndex, filterSharedImpNames } from './objc.js';
 import { buildSwiftMetadataModel, buildSwiftRuntimeIndex, resolveSwiftDispatch } from './swift.js';
 import { fingerprintFunctions } from './fingerprint/index.js';
-import { autoIndices, symbolWindowEnds } from './analysis/auto-structure-wasm.js';
+import { autoIndices, scanOrderOps, symbolWindowEnds } from './analysis/auto-structure-wasm.js';
 import { recognizeSymbols, rankApplicationFunctions } from './recognition/classifier.js';
 import { KnowledgeDB } from './knowledge/index.js';
 import { FieldIndex, EMPTY_FIELDS } from './fields.js';
@@ -1821,7 +1821,8 @@ export class App {
       if (!scans.length && failures.some(reason => reason.endsWith(':program-scan-failed'))) {
         throw new Error('program-scan-failed');
       }
-      const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS});
+      const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS},
+        options.autoWasm ? scanOrderOps : null);
       throwIfAborted();
       if(epoch!==this.backend.gen)return null;
       // REG-AUTO-METADATA (ux-review-51-staged-auto-analysis.test.mjs).

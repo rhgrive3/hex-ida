@@ -1061,10 +1061,10 @@ export function starterBatch(limit) {
   };
 }
 
-export function globalReferenceBatches(ranges) {
+export function globalReferenceBatches(ranges, counted = false) {
   if (ranges.length>196607) autoWasmRequired('auto_structure.14', 'range_count');
-  const base=2+4*ranges.length;
-  const input=new Uint32Array(base+4*32768);
+  const count=ranges.length, base=2+4*count;
+  const input=new Uint32Array(base);
   const values=new BigUint64Array(input.buffer);
   for (const [i,r] of ranges.entries()) {
     if (typeof r.lo!=='bigint' || address(r.lo)===null || typeof r.hi!=='bigint' || r.lo>=r.hi || r.hi>0x10000000000000000n) autoWasmRequired('auto_structure.14', 'range');
@@ -1073,11 +1073,18 @@ export function globalReferenceBatches(ranges) {
   }
   return refs => {
     if (!(refs instanceof BigUint64Array) || refs.length>32768) autoWasmRequired('auto_structure.14', 'references');
-    values.set(refs,base/2);
-    const result=call(input.subarray(0,base+4*refs.length),14,refs.length,ranges.length);
-    input[0]=result[0];
-    const start=base+2*refs.length;
-    return result.subarray(start,start+2*result[1]);
+    // REG-REF-COUNTS: copy just the directory, input and emitted rows.
+    // Older engines ignore flag 1 and emit one pair per hit. Only a
+    // tagged response contains counts, even with extra scratch reserved.
+    const n=refs.length;
+    return columns(14,n,count,+counted,
+      [input,refs,(counted ? 16 : 8)*n],data=>{
+        const width=2+(data[1]>>>31), size=data[1]&0x7fffffff;
+        if (data[0]>count || size>n || (!counted && width!==2)) return null;
+        input[0]=data[0];
+        const start=base+2*n, hits=data.slice(start,start+width*size);
+        return counted ? {hits,width} : hits;
+      });
   };
 }
 
@@ -1545,6 +1552,8 @@ function rangePage(program, nodes, first, count) {
 // REG-API-BLOCK: external symbol columns may be unsorted. Reject
 // binary lookup on such inputs and keep the provider's exact semantics.
 // Overlap by one so a discontinuity across two transfers is visible.
+export const scanOrderOps = Object.freeze({ ordered:orderedAddresses, order:addressOrder });
+
 export function orderedAddresses(entries,strict=false) {
   for (let i=0;i<entries.length;i+=16384) {
     const n=Math.min(entries.length-i,16385),size=8+8*n;
