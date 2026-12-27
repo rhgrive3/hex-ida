@@ -146,6 +146,14 @@ async function checkScrollLimit(page, scale) {
   await editRow(page, revealed);
 }
 
+// PR #10210: the app debounces resize before measuring the viewer. Wait
+// for the resize event, its pending measurement and the resulting paint.
+async function resizeListing(page, height) {
+  await page.setViewportSize({ width: 1440, height });
+  await settle(page);
+  await page.waitForFunction(() => window.__app._resizeTimer === null && !window.__app.viewer.frame);
+}
+
 async function fractionalListing(page) {
   const viewport = page.locator('#viewport.mode-asm');
   for (const zoom of [0.9, 1.1, 1.25, 1.5, 1.75]) {
@@ -175,14 +183,62 @@ async function fractionalListing(page) {
       await input.waitFor({ state: 'detached' });
     }
     if (zoom === 0.9) {
-      await page.setViewportSize({ width: 1440, height: 901 });
-      await settle(page);
+      await resizeListing(page, 901);
       await checkScrollLimit(page, zoom);
-      await page.setViewportSize({ width: 1440, height: 900 });
+      await resizeListing(page, 900);
     }
     await target.evaluate(el => { el.style.zoom = ''; });
     await settle(page);
   }
+}
+
+// PR #10210: a cache hit paints only once. Rows pooled from __text used
+// to inflate the scroll range for that paint and hide the last stub.
+async function cachedShortListing(page) {
+  const select = async section => {
+    await page.evaluate(name => {
+      const app = window.__app;
+      const region = app.store.get('regions').find(r => r.section === name);
+      app.selectRegion(region, { silent: true });
+    }, section);
+    await settle(page);
+  };
+  await select('__stubs');
+  await page.waitForFunction(() => {
+    const { backend, viewer } = window.__app;
+    return viewer.region.section === '__stubs' && backend.peek(viewer.region.id, 0, true)?.mn;
+  });
+  for (const [offset, count] of [[13, 3], ['end', 3], ['end', 20]]) {
+    await select('__text');
+    await page.evaluate(value => {
+      const el = window.__app.viewer.vp;
+      el.scrollTop = value === 'end' ? el.scrollHeight : value;
+    }, offset);
+    await settle(page);
+    assert.ok(await page.evaluate(() => window.__app.viewer.vp.scrollTop > 0));
+    if (count === 3) {
+      await select('__stubs');
+    } else {
+      // Reuse the first 20 cached instructions without changing the sample.
+      await page.evaluate(() => {
+        const app = window.__app;
+        app.selectRegion({ ...app.codeRegion(), size: 80n }, { silent: true });
+      });
+      await settle(page);
+    }
+    const result = await page.evaluate(() => {
+      const { viewer } = window.__app;
+      const last = viewer.pool[viewer.totalRows - 1];
+      const box = last.getBoundingClientRect();
+      const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+      return { count: viewer.totalRows, height: box.height, hit: hit?.closest('.row')?._row,
+        scrollable: viewer.vp.scrollHeight > viewer.vp.clientHeight, clip: viewer.rowsEl.style.clipPath };
+    });
+    assert.equal(result.count, count);
+    assert.ok(result.height > 0 && !result.scrollable, JSON.stringify(result));
+    assert.equal(result.hit, count - 1, JSON.stringify(result));
+  }
+  await select('__text');
 }
 
 async function flow(page, main) {
@@ -248,7 +304,10 @@ try {
       await samplePage(browser, server, locale, width, height, async (page, main) => {
         await omnibox(page);
         await listing(page);
-        if (locale === 'ja-JP' && width === 1440) await fractionalListing(page);
+        if (locale === 'ja-JP' && width === 1440) {
+          await cachedShortListing(page);
+          await fractionalListing(page);
+        }
         await flow(page, main);
         if (width === 820) {
           await page.setViewportSize({ width: 393, height: 852 });

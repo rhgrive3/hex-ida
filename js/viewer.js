@@ -1320,7 +1320,10 @@ export class CodeViewer {
     const bottom = scrollTop + vpH;
     const finalTop = (this.windowRows - 1) * rowH;
     let clip = '';
-    if (this.mode === 'asm' && vpH >= rowH && this.windowRows > 0) {
+    // PR #10210 (tests/ui/workbench-boundaries.browser.mjs): on a cache
+    // hit, pooled rows from the previous region still extend scrollHeight
+    // until the end of this paint. A window that fits needs no clipping.
+    if (this.mode === 'asm' && vpH >= rowH && this.windowRows > visible) {
       const edge = Math.min(finalTop, Math.floor(bottom / rowH) * rowH);
       if (edge < bottom && (bottom <= finalTop || !this._atScrollEnd())) {
         clip = `inset(0 0 calc(100% - ${edge}px) 0)`;
