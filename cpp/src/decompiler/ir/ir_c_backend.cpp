@@ -4,6 +4,7 @@
 #include "decompiler/ir/ir_ctype_bridge.hpp"
 #include "decompiler/ir/ir_frame_display.hpp"
 #include "decompiler/ir/ir_global_display.hpp"
+#include "decompiler/ir/ir_objc_display.hpp"
 #include "decompiler/ir/arm64_decode.hpp"
 #include "decompiler/ir/ir_sp_analysis.hpp"
 
@@ -13614,6 +13615,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   // Annotate the final operands after the folding decisions are made.
   if (config.fold_global_addresses && config.display_abi_gaps && !config.display_elf.empty())
     display_elf_strings(scratch_arena, &func_ast, input.insts, inst_count, &name_table, config.display_elf);
+
+  if (config.display_abi_gaps && config.fold_global_addresses && config.display_objc_void_method &&
+      !self_call_count && !recursive_entry && !config.objc_c_syntax)
+    display_objc_void_method(func_ast, builder, name_table, input.user_ctx);
 
   res.func_ast = func_ast;
   auto print_options = config.printer;

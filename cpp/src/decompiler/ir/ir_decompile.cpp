@@ -3391,6 +3391,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_cfg.printer.strict_int_to_ptr = in.output_intent == IrV2OutputIntent::Recompile;
   backend_cfg.display_abi_gaps = in.output_intent == IrV2OutputIntent::Display;
   backend_cfg.fold_global_addresses = in.fold_global_addresses;
+  backend_cfg.display_objc_void_method = in.display_objc_void_method;
   backend_cfg.display_elf = in.display_elf;
   backend_cfg.printer.ambiguous_return = fn.ret_abi_ambiguous;
   backend_cfg.printer.forward_stack_receiver = table.resume_stack_receiver;

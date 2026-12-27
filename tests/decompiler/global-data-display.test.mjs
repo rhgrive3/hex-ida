@@ -575,3 +575,67 @@ for (const pad of [0, 1024 * 1024]) {
     });
   }
 }
+
+// REG-OBJC-VOID-IMP: an unused _cmd and a call with unknown stack inputs
+// turned v16@0:8 into an integer function with three parameters. Keep the
+// call, actual memory reads, byte store and their source locations.
+test('verified Objective-C method metadata reaches the WASM display signature only', async () => {
+  const name = '-[Controller didLoad]';
+  const method = { imp: BASE, selector: 'didLoad', types: 'v16@0:8', raw: { name, implementationProven: true } };
+  const entries = [method];
+  const model = arm64Model([
+    { mn: 'sub', ops: 'sp, sp, #48', word: 0xd100c3ff },
+    { mn: 'stp', ops: 'x20, x19, [sp, #16]', word: 0xa9014ff4 },
+    { mn: 'stp', ops: 'x29, x30, [sp, #32]', word: 0xa9027bfd },
+    { mn: 'add', ops: 'x29, sp, #32', word: 0x910083fd },
+    { mn: 'mov', ops: 'x19, x0', word: 0xaa0003f3 },
+    { mn: 'adrp', ops: 'x8, #0x1025d0000', word: 0x90000088 },
+    { mn: 'ldr', ops: 'x8, [x8, #0x708]', word: 0xf9438508 },
+    { mn: 'stp', ops: 'x0, x8, [sp]', word: 0xa90023e0 },
+    { mn: 'adrp', ops: 'x8, #0x1025d0000', word: 0x90000088 },
+    { mn: 'ldr', ops: 'x1, [x8, #0x578]', word: 0xf942bd01 },
+    { mn: 'mov', ops: 'x0, sp', word: 0x910003e0 },
+    { mn: 'bl', ops: '#0x1025c012c', word: 0x94000040 },
+    { mn: 'adrp', ops: 'x8, #0x1025d0000', word: 0x90000088 },
+    { mn: 'ldrsw', ops: 'x8, [x8, #0xef4]', word: 0xb98ef508 },
+    { mn: 'strb', ops: 'wzr, [x19, x8]', word: 0x38286a7f },
+    { mn: 'ldp', ops: 'x29, x30, [sp, #32]', word: 0xa9427bfd },
+    { mn: 'ldp', ops: 'x20, x19, [sp, #16]', word: 0xa9414ff4 },
+    { mn: 'add', ops: 'sp, sp, #48', word: 0x9100c3ff },
+    { mn: 'ret', word: 0xd65f03c0 },
+  ]);
+  const decompiler = { engine: 'wasm', name, pseudocode: 'int cached(void);' };
+  const app = {
+    store: { get: k => k === 'architecture' ? 'arm64' : null },
+    symbols: { nameAt: addr => addr === BASE ? name : null, gen: 1 },
+    objcRuntime: { methodsByIMP: new Map([[String(BASE), entries]]) },
+    backend: { gen: 1, binaryId: 'bin_sha256_' + 'a'.repeat(64), formatId: 'macho' },
+    async analyzeFunction() { return { model, startAddress: BASE, decompiler, completeness: { complete: true } }; },
+  };
+  const api = new AnalysisQueryAPI(createAppAnalysisQueryAdapter(app));
+  const snapshot = await api.snapshot();
+  const view = async (opts = {}) => (await api.decompile(snapshot, BASE, { globalDataDisplay: true, ...opts })).value;
+  const shown = await view();
+  const sig = 'void __Controller_didLoad_(id self, SEL _cmd)';
+  assert.equal(shown.lines?.find(l => l.kind === 'sig')?.text, sig);
+  assert.equal(shown.wasmAccelerated, true);
+  assert.ok(shown.pseudocode.includes(sig));
+  assert.doesNotMatch(shown.pseudocode, /\breturn\s+[^;]|\ba[123]\b/);
+  assert.match(shown.pseudocode, /sub_1025C012C\(v\d+, \*\(uint64_t\*\)unk_1025D0578/);
+  assert.match(shown.pseudocode, /self.*unk_1025D0EF4.*= 0;/);
+  assert.ok(idaStyleText(shown.pseudocode).code.includes(sig));
+  assert.equal((await view({ globalDataDisplay: false })).pseudocode, decompiler.pseudocode);
+  assert.equal((await view({ objcSyntax: 'c' })).pseudocode.includes(sig), false);
+  assert.ok(shown.lossReasons.includes('unknown-call-arguments'));
+  for (const invalid of [[method, method], [{...method, types: 'q16@0:8'}],
+    [{...method, raw: {...method.raw, name: '-[Other didLoad]'}}],
+    [{...method, raw: {...method.raw, implementationProven: false}}], [{...method, imp: BASE + 4n}]]) {
+    entries.splice(0, entries.length, ...invalid);
+    assert.equal((await view()).pseudocode.includes(sig), false);
+  }
+  entries.splice(0, entries.length, method);
+  app.notes = { vars: new Map([[`${BASE}:a1`, 'controller']]) };
+  assert.equal((await view()).pseudocode.includes(sig), false);
+  delete app.notes;
+  assert.equal((await view()).pseudocode, shown.pseudocode);
+});

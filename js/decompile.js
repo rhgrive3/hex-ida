@@ -586,6 +586,7 @@ function tryWasmDecompile(model, opts) {
     abiAdapter: opts?.abiAdapter ?? null,
     allowLinkedStorageDisplay: opts?.allowLinkedStorageDisplay === true,
     globalDataDisplay: opts?.globalDataDisplay === true,
+    objcVoidMethod: opts?.objcVoidMethod === true,
     dwarfLinkedGpCalls: opts?.allowLinkedStorageDisplay === true ? opts?.dwarfLinkedGpCalls ?? null : null,
     dwarfGlobals: opts?.dwarfGlobals ?? model?.dwarfGlobals ?? null,
     userOverlayOpts: overlayActive ? overlay : null,

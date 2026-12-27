@@ -35,6 +35,7 @@ const HEX_ERR_OOM = 2;
 export const HEX_EMIT_FLAG_JS_PARITY = 1;
 export const HEX_EMIT_FLAG_SWIFT_ABI = 16;
 export const HEX_EMIT_FLAG_FOLD_GLOBALS = 1 << 10;
+const HEX_EMIT_FLAG_OBJC_VOID_METHOD = 1 << 11;
 
 const FNV64_OFFSET_BASIS = 0xcbf29ce484222325n;
 const SIZEOF_HEX_IMAGE_INFO = 72;
@@ -8305,7 +8306,7 @@ function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence, caller
   return byTarget.size ? byTarget : null;
 }
 
-export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false, allowLinkedStorageDisplay = false, globalDataDisplay = false, dwarfGlobals = null, dwarfLinkedGpCalls = null } = {}) {
+export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false, allowLinkedStorageDisplay = false, globalDataDisplay = false, objcVoidMethod = false, dwarfGlobals = null, dwarfLinkedGpCalls = null } = {}) {
   if (getEngineMode() === 'js') return noteFallback('decompile', 'wasm_disabled');
   const ex = getHexEngineExportsSafe();
   const hasTextPtr = Boolean(
@@ -8447,7 +8448,9 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
     // (its ADRP holds 0), so it keeps the materializer's checks.
     const displayGlobals = globalDataDisplay === true && !isElfRelocatableObject(fileBytes);
     const emitFlags = (allowGeneralObjcWasm ? 0 : HEX_EMIT_FLAG_JS_PARITY) | (isSwiftAbiCall ? HEX_EMIT_FLAG_SWIFT_ABI : 0)
-      | (displayGlobals ? HEX_EMIT_FLAG_FOLD_GLOBALS : 0);
+      | (displayGlobals ? HEX_EMIT_FLAG_FOLD_GLOBALS : 0)
+      | (displayGlobals && objcVoidMethod === true && !ilp32 && !functionPrototype && !userOverlayOpts
+        ? HEX_EMIT_FLAG_OBJC_VOID_METHOD : 0);
     let userCtxState = { active: false, synced: true, dirty: false, namedAddrs: new Set() };
     let status;
     let userContextApplied = false;

@@ -2780,6 +2780,14 @@ export function createAppAnalysisQueryAdapter(app) {
       if (globalDisplay && !functionPrototype && !startPatchSize && address != null && requestedObjcSyntax !== 'c') {
         displayDeclaration = objcDeclaration(app, address);
       }
+      // REG-OBJC-VOID-IMP (global-data-display.test.mjs): a cached integer
+      // signature can predate the method index. Only a unique, verified IMP
+      // matching the selected function may supply this display-only ABI.
+      const objcVoidMethod = displayDeclaration?.encoding === 'v16@0:8'
+        && typeof displayDeclaration.name === 'string' && /^[-+]\[[^\s\[\]]+ [A-Za-z_$][\w$]*\]$/.test(displayDeclaration.name)
+        && result?.value?.model?.startAddress === address
+        && displayDeclaration.name === app?.symbols?.nameAt?.(address)
+        && !hasUserFuncNotesOverlay(app?.notes, address);
       let rebuildCacheMeta = null;
       if (
         cachedDecompiler
@@ -2796,7 +2804,7 @@ export function createAppAnalysisQueryAdapter(app) {
         const wantsGlobalDisplay = globalDisplay && result.value.model
           && result?.status?.producer !== 'canonical-semantic-function'
           && (cachedDecompiler.engine === 'js' || /\bunk_|__hex_unk_/.test(String(cachedDecompiler.pseudocode ?? '')));
-        if (!wantsStorageDisplay && !wantsGlobalDisplay && !shouldBypassCachedDecompiler(app, result, address, cachedDecompiler)) {
+        if (!objcVoidMethod && !wantsStorageDisplay && !wantsGlobalDisplay && !shouldBypassCachedDecompiler(app, result, address, cachedDecompiler)) {
           return publish(cachedDecompiler, result.status?.completeness, functionStatus);
         }
         const liveEpoch = app?._livePropagationEpoch ?? 0;
@@ -2805,7 +2813,7 @@ export function createAppAnalysisQueryAdapter(app) {
         const protoSig = prototypeSignatureKey(functionPrototype);
         const objcSyntaxKey = requestedObjcSyntax ?? 'default';
         const queryOptsKey = (storageDisplay ? 'linked-storage-display|' : '') + (globalDisplay ? 'global-data-display|' : '')
-          + decompilerQueryOptionsKey(options);
+          + (objcVoidMethod ? 'objc-void|' : '') + decompilerQueryOptionsKey(options);
         const cxxKey = cxxIndexCacheKey(app, options);
         const notesKey = notesOverlayCacheKey(app?.notes);
         const cachedRebuild = rebuiltDecompilerByCached.get(cachedDecompiler);
@@ -2850,7 +2858,7 @@ export function createAppAnalysisQueryAdapter(app) {
       if (rebuildCacheMeta) rebuildCacheMeta.cxxKey = postCxxKey;
       const notesKey = notesOverlayCacheKey(app?.notes);
       const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
-        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${globalDisplay}|${displayDeclaration?.encoding ?? ''}|${postCxxKey}`
+        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${globalDisplay}|${displayDeclaration?.encoding ?? ''}|${objcVoidMethod}|${postCxxKey}`
         : null;
       const decCache = app ? (app.__hexDecompileCache ||= new Map()) : null;
       if (cacheKey && decCache?.has(cacheKey)) {
@@ -2871,6 +2879,7 @@ export function createAppAnalysisQueryAdapter(app) {
         ...decompilerOptionsFromQuery(options),
         ...(storageDisplay ? { allowLinkedStorageDisplay:true } : {}),
         ...(globalDisplay ? { globalDataDisplay:true } : {}),
+        ...(objcVoidMethod ? { objcVoidMethod:true } : {}),
         ...(dwarfLinkedGpCalls ? { dwarfLinkedGpCalls } : {}),
         ...(requestedObjcSyntax != null ? { objcSyntax: requestedObjcSyntax } : {}),
         name:address == null ? null : app?.symbols?.nameAt?.(address),

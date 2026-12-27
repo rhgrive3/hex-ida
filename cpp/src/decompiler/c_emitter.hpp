@@ -23,6 +23,8 @@ static const uint32_t HEX_EMIT_FLAG_RECOMPILE_C = 1u << 9u;
 // Interactive display only: print the address of a global as one name instead
 // of a page plus an offset. No effect together with HEX_EMIT_FLAG_RECOMPILE_C.
 static const uint32_t HEX_EMIT_FLAG_FOLD_GLOBALS = 1u << 10u;
+// Verified v16@0:8 declaration for the selected IMP. Interactive display only.
+static const uint32_t HEX_EMIT_FLAG_OBJC_VOID_METHOD = 1u << 11u;
 
 // C-Emitter POD IR opcodes (namespaced to avoid collision with resident_ir.hpp).
 typedef enum CEmitIrOp {

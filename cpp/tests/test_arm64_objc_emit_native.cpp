@@ -294,6 +294,38 @@ void test_leaf_call_evidence() {
   hex_engine_user_ctx_reset();
 }
 
+// REG-OBJC-VOID-IMP: a forwarded register is never evidence of a third
+// source parameter, but a genuine read still needs its original binding.
+void test_void_method_display() {
+  hex_engine_user_ctx_reset();
+  constexpr char name[] = "-[Controller didLoad]";
+  constexpr uint32_t display = HEX_EMIT_FLAG_FOLD_GLOBALS | HEX_EMIT_FLAG_OBJC_VOID_METHOD;
+  auto emit = [&](const uint32_t* words, uint32_t n, uint32_t flags) {
+    assert(hex_engine_decompile_arm64(words, n, 0x1025c0000, name, sizeof(name) - 1u, flags) == HEX_OK);
+    return std::string(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  };
+  const uint32_t body[] = {0xd100c3ff, 0xa9014ff4, 0xa9027bfd, 0x910083fd, 0xaa0003f3,
+                           0x90000088, 0xf9438508, 0xa90023e0, 0x90000088, 0xf942bd01,
+                           0x910003e0, 0x94000040, 0x90000088, 0xb98ef508, 0x38286a7f,
+                           0xa9427bfd, 0xa9414ff4, 0x9100c3ff, 0xd65f03c0};
+  const auto shown = emit(body, 19, display);
+  assert(shown.find("void __Controller_didLoad_(id self, SEL _cmd)") != std::string::npos);
+  assert(shown.find("return ") == std::string::npos);
+  assert(shown.find("a3") == std::string::npos);
+  assert(shown.find("*(uint64_t*)unk_1025D0578") != std::string::npos);
+  assert(shown.find("(uint64_t)self") != std::string::npos);
+  assert(shown == emit(body, 19, display));
+  const auto original = emit(body, 19, HEX_EMIT_FLAG_FOLD_GLOBALS);
+  assert(original.find("return v") != std::string::npos && original.find("a3") != std::string::npos);
+  const uint32_t use_x2[] = {0xf9000002, 0xd65f03c0};  // str x2,[x0]; ret
+  assert(emit(use_x2, 2, display) == emit(use_x2, 2, HEX_EMIT_FLAG_FOLD_GLOBALS));
+  const uint32_t use_x1[] = {0xf9000001, 0xd65f03c0};  // str x1,[x0]; ret
+  assert(emit(use_x1, 2, display).find("(uint64_t)_cmd") != std::string::npos);
+  assert(emit(use_x1, 2, display | HEX_EMIT_FLAG_RECOMPILE_C) ==
+         emit(use_x1, 2, HEX_EMIT_FLAG_RECOMPILE_C));
+  assert(emit(use_x1, 2, HEX_EMIT_FLAG_OBJC_VOID_METHOD) == emit(use_x1, 2, HEX_EMIT_FLAG_NONE));
+}
+
 }  // namespace
 
 int main() {
@@ -398,6 +430,7 @@ int main() {
   test_leaf_call_evidence();
   test_spilled_word_leaf();
   test_word_diamond();
+  test_void_method_display();
   std::printf("test_arm64_objc_emit_native (unified IR): ALL PASS\n");
   return 0;
 }
