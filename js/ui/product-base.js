@@ -5160,19 +5160,33 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       const hint = preview ? h('p', 'ui-hint', text('索引作成中です。現在の領域の結果を表示しています。', 'Indexing is in progress. Showing local results.')) : null;
       drawCalls(program, hint);
       if (hint) {
-        const unavailable = () => {
-          if (!viewCurrent() || tabSignal.aborted) return;
-          hint.textContent = text('全体の索引を取得できません。現在の領域の結果のみ表示しています。', 'The full index is unavailable. Showing local results only.');
-        };
         publication.then(full => {
           if (!viewCurrent() || tabSignal.aborted) return;
-          if (full) drawCalls(full, null);
-          else unavailable();
-        }).catch(unavailable);
+          if (!full) {
+            hint.textContent = text('全体の索引を取得できません。現在の領域の結果のみ表示しています。', 'The full index is unavailable. Showing local results only.');
+          } else if (incompleteCalls(full)) {
+            hint.textContent = text('呼び出し索引が未完成です。現在の領域の結果のみ表示しています。', 'The call index is incomplete. Showing local results only.');
+          } else {
+            drawCalls(full, null);
+          }
+        }).catch(error => {
+          if (!viewCurrent() || tabSignal.aborted) return;
+          recordFallback('product-base:calls-draw', error);
+          hint.textContent = text('全体の呼び出しグラフを描画できません。現在の領域の結果のみ表示しています。', 'Could not draw the full call graph. Showing local results only.');
+        });
       }
     } catch (err) {
       if (tabSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
       throw err;
+    }
+
+    // REG-CALLS-PARTIAL (fewer-clearer-screens.test.mjs): a failed text
+    // region can publish zero edges while the local scan has both directions.
+    // Keep that preview, and qualify incomplete results on a fresh tab too.
+    function incompleteCalls(program) {
+      const coverage = program.graphCompleteness;
+      return program.unsupported || program.callsCapped || program.completeness?.complete === false
+        || coverage?.callsComplete === false || (coverage && !coverage.supported);
     }
 
     function drawCalls(program, previewHint) {
@@ -5183,6 +5197,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           text('このアーキテクチャまたはフォーマットではプログラム全体の呼び出し索引に対応していません。', 'Whole-program call index is not supported for this architecture or format.'),
         ));
         return;
+      }
+      if (!previewHint && incompleteCalls(program)) {
+        previewHint = h('p', 'ui-hint', text('呼び出し索引が未完成です。一部の呼び出しが表示されない場合があります。', 'The call index is incomplete. Some calls may be missing.'));
       }
       const graph = callGraph(program, app.symbols, addr, {
         depth: callDepth, limit: 8, label: (a) => functionName(app, a),
@@ -5272,7 +5289,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         }
       }
       if (!complete) origin.body.append(h('p', 'ui-hint', text('一部のみ探索', 'Partial search')));
-      disposeGraphWraps();
 
       const listsGrid = h('div', 'ui-card-grid ui-call-summary');
       const rawCallers = typeof program.callersOf === 'function' ? (program.callersOf(addr, callersLimit + 1) || []) : [];
@@ -5300,7 +5316,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         body.append(expand);
       };
       const callersCard = card(text(`呼び出し元（${callers.length}${callersTruncated ? '+' : ''}）`, `Callers (${callers.length}${callersTruncated ? '+' : ''})`));
-      if (!callers.length && !previewHint) {
+      if (!callers.length && !previewHint && rawCallers.complete !== false) {
         callersCard.body.append(h('p', 'ui-sub', text('呼び出し元は見つかりませんでした。', 'No callers found.')));
         // REG-CALLS-OBJC-NONE: "no callers" for -[AppController application:…]
         // read as dead code; a message send never appears as a direct call.
@@ -5331,7 +5347,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         }
       }
       const calleesCard = card(text(`呼び出し先（${callees.length}${calleesTruncated ? '+' : ''}）`, `Callees (${callees.length}${calleesTruncated ? '+' : ''})`));
-      if (!callees.length && !previewHint) {
+      if (!callees.length && !previewHint && rawCallees.complete !== false) {
         calleesCard.body.append(h('p', 'ui-sub', text('呼び出し先は見つかりませんでした。', 'No callees found.')));
       } else {
         if (calleesTruncated) {
@@ -5360,8 +5376,20 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       listsGrid.append(callersCard.root, calleesCard.root);
       // REG-UI-CALLS-VIEW: repeated entry steps left no graph visible on phones.
       shell.classList.add('ui-calls');
-      shell.append(listsGrid, origin.root, callsActions, trackGraphWrap(renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('calls') })), graphLegend('call'));
-      if (previewHint) shell.prepend(previewHint);
+      // REG-CALLS-RETRY (fewer-clearer-screens.test.mjs): renderGraph may
+      // throw after the lists are built. Keep the visible preview's pan,
+      // zoom and click handlers alive until the new shell is ready.
+      const legend = graphLegend('call');
+      const graphWrap = renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('calls') });
+      try {
+        shell.append(listsGrid, origin.root, callsActions, graphWrap, legend);
+        if (previewHint) shell.prepend(previewHint);
+      } catch (error) {
+        if ('dispose' in graphWrap && typeof graphWrap.dispose === 'function') graphWrap.dispose();
+        throw error;
+      }
+      disposeGraphWraps();
+      trackGraphWrap(graphWrap);
       content.replaceChildren(shell);
     }
   };

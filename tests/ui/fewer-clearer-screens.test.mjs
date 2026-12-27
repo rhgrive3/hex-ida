@@ -218,8 +218,9 @@ test('duplicate assembly and Xrefs entry points are gone from the function scree
 test('the 呼び出し tab shows the callers and callees lists before the graph', () => {
   const base = read('js/ui/product-base.js');
   const body = base.slice(base.indexOf('const renderCalls = async () => {'), base.indexOf('const renderEvidence = (res) => {'));
-  const appendAt = body.indexOf('shell.append(listsGrid, origin.root, callsActions, trackGraphWrap(renderGraph(');
+  const appendAt = body.indexOf('shell.append(listsGrid, origin.root, callsActions, graphWrap, legend)');
   assert.ok(appendAt > 0, 'lists first, then entry paths, depth controls and graph');
+  assert.ok(body.indexOf('disposeGraphWraps();') > appendAt, 'the visible graph stays live throughout construction');
   assert.equal((body.match(/shell\.append\(/g) || []).length, 1, 'one append, in reading order');
   assert.doesNotMatch(body, /すべての参照元 \(Xrefs\)|どこから来る？/);
 });
@@ -324,10 +325,12 @@ test('REG-CALLS-RETRY: Calls keeps the preview until the retried graph publishes
   const dom = setupMockDom();
   try {
     const { h, card, uiButton, loadingState } = await import('../../js/ui/primitives.js');
-    for (const change of ['none', 'tab', 'route', 'failure', 'draw-error']) {
+    for (const change of ['none', 'tab', 'route', 'failure', 'late-draw-error', 'draw-error', 'append-error']) {
       const first = Promise.withResolvers(), retry = Promise.withResolvers();
       const tab = new AbortController(), content = new MockElement(), rendered = [];
       const local = {}, full = { __hexAutoWasm:true };
+      const wrappers = new Set(), failures = [];
+      let clicks = 0, draws = 0, disposals = 0;
       let attempts = 0, active = true, strict, refreshedStrict;
       const app = {
         localCallGraph:async (_addr, options) => { strict = options.autoWasm; return { program:local }; },
@@ -343,7 +346,14 @@ test('REG-CALLS-RETRY: Calls keeps the preview until the retried graph publishes
       };
       const indexing = ensureCurrentProgram(app, { priority:'background', autoWasm:true });
       const render = runInNewContext(body + '\nrenderCalls', {
-        ...priority, app, content, addr:0x1000n, text:(_ja,en) => en, h, card, uiButton, loadingState,
+        ...priority, app, content, addr:0x1000n, text:(_ja,en) => en, card, uiButton, loadingState,
+        h(tag, cls, ...rest) {
+          const node = h(tag, cls, ...rest);
+          if (change === 'append-error' && cls === 'ui-graph-shell' && draws === 1) {
+            node.append = () => { throw new Error('shell assembly failed'); };
+          }
+          return node;
+        },
         tabRenderScope:{ spawn:() => tab.signal }, viewCurrent:() => active, routeSignal:tab.signal,
         callGraph:program => {
           if (change === 'draw-error' && program === full) throw new Error('render failed');
@@ -351,11 +361,23 @@ test('REG-CALLS-RETRY: Calls keeps the preview until the retried graph publishes
           return { nodes:[], edges:[] };
         },
         findEntryPaths:() => ({ paths:[], complete:true }), functionName:() => 'main',
-        disposeGraphWraps() {}, trackGraphWrap:node => node, graphViewKey:() => 'calls',
-        renderGraph:() => new MockElement(), graphLegend:() => new MockElement(),
+        disposeGraphWraps() { for (const node of wrappers) node.dispose(); wrappers.clear(); },
+        trackGraphWrap(node) { wrappers.add(node); return node; },
+        graphViewKey:() => 'calls', graphLegend:() => new MockElement(),
+        recordFallback:reason => failures.push(reason),
+        renderGraph() {
+          if (++draws === 2 && change === 'late-draw-error') throw new Error('late draw failed');
+          const wrap = new MockElement();
+          const click = () => { clicks++; };
+          wrap.addEventListener('click', click);
+          wrap.dispose = () => { disposals++; wrap.removeEventListener('click', click); };
+          return wrap;
+        },
       });
       await render();
       assert.match(content.textContent, /Indexing is in progress/);
+      const [previewWrap] = wrappers;
+      assert.ok(content.children[0].children.includes(previewWrap));
       first.reject(Object.assign(new Error('stale shared program symbols'), { stale:true }));
       await tick();
       assert.equal(attempts, 2);
@@ -372,7 +394,12 @@ test('REG-CALLS-RETRY: Calls keeps the preview until the retried graph publishes
         await indexing;
       }
       await tick();
-      assert.deepEqual(rendered, change === 'none' ? [local, full] : [local]);
+      assert.deepEqual(rendered, ['none', 'late-draw-error', 'append-error'].includes(change) ? [local, full] : [local]);
+      assert.equal(disposals, change === 'none' || change === 'append-error' ? 1 : 0);
+      assert.equal(wrappers.size, 1);
+      previewWrap.click();
+      assert.equal(clicks, change === 'none' ? 0 : 1);
+      assert.equal(wrappers.has(previewWrap), change !== 'none');
       if (change === 'none') {
         assert.equal(refreshedStrict, undefined, 'publication refresh must not start another request');
         assert.equal(rendered[1], full, 'render the originating strict publication directly');
@@ -387,10 +414,92 @@ test('REG-CALLS-RETRY: Calls keeps the preview until the retried graph publishes
         await render();
         assert.equal(refreshedStrict, false, 'manual graph stays usable without WASM');
       }
-      if (change === 'failure' || change === 'draw-error') {
+      if (change === 'failure') {
         assert.match(content.textContent, /full index is unavailable/);
         assert.match(content.textContent, /Callers \(0\)/);
+        assert.deepEqual(failures, []);
+      }
+      if (change.endsWith('-error')) {
+        assert.match(content.textContent, /could not draw the full call graph/i);
+        assert.doesNotMatch(content.textContent, /full index is unavailable/);
+        assert.match(content.textContent, /Callers \(0\)/);
+        assert.deepEqual(failures, ['product-base:calls-draw']);
+        assert.ok(content.children[0].children.includes(previewWrap));
       }
     }
   } finally { dom.restore(); }
 });
+
+for (const autoWasm of [false, true]) {
+  test(`REG-CALLS-PARTIAL: ${autoWasm ? 'automatic' : 'manual'} failed region cannot erase known edges on publication or depth change`, async () => {
+    const { runInNewContext } = await import('node:vm');
+    const { setImmediate:tick } = await import('node:timers/promises');
+    const { installDemandDrivenAnalysis } = await import('../../js/analysis/demand-driven-runtime.js');
+    const { installSharedAppArtifacts, ensureCurrentProgram } = await import('../../js/analysis/shared-app-artifacts.js');
+    const priority = await import('../../js/analysis/interactive-priority.js');
+    const { callGraph } = await import('../../js/graphview-base.js');
+    const { h, card, uiButton, loadingState, listRow } = await import('../../js/ui/primitives.js');
+    const base = read('js/ui/product-base.js');
+    const body = base.slice(base.indexOf('let callDepth = 1;'), base.indexOf('const renderEvidence = (res) => {'));
+    const dom = setupMockDom();
+    try {
+      const addr = 0x1000n;
+      const region = { id:'text', section:'__text', exec:true, vmAddr:addr, size:16n, fileOffset:0n };
+      const started = Promise.withResolvers(), release = Promise.withResolvers();
+      const modes = [], graphs = [];
+      const app = {
+        backend:{ gen:1, binaryId:'partial', async scanProgram(regionId, _report, limits) {
+          modes.push(!!limits.autoWasm);
+          if (limits.analysisPriority !== 'interactive') {
+            started.resolve();
+            await release.promise;
+            throw new Error('transient region read failure');
+          }
+          return { regionId, vmAddr:addr, callFrom:new BigUint64Array([addr + 4n]), callTo:new BigUint64Array([addr]), callCount:1 };
+        } },
+        store:new Map([['architecture','arm64'], ['regions',[region]], ['currentRegion',region]]),
+        programRegions:() => [region], codeRegion:() => region, executableRegionFor:() => region,
+        symbols:{ gen:0, functionStartsComplete:true, funcs:[addr], functionCount:1,
+          functionAt:() => ({ start:addr, end:addr + region.size }) },
+      };
+      installDemandDrivenAnalysis(app);
+      installSharedAppArtifacts(app);
+      const signal = new AbortController().signal, content = new MockElement();
+      const render = runInNewContext(body + '\nrenderCalls', {
+        ...priority, app, content, addr, text:(_ja,en) => en, h, card, uiButton, loadingState, listRow, callGraph,
+        tabRenderScope:{ spawn:() => signal }, viewCurrent:() => true, routeSignal:signal,
+        findEntryPaths:() => ({ paths:[], complete:true }), functionName:() => 'main',
+        safeBigInt:BigInt, addressText:String, disposeGraphWraps() {}, trackGraphWrap:node => node,
+        graphViewKey:() => 'calls', graphLegend:() => new MockElement(),
+        renderGraph:(_nodes, edges) => { graphs.push(edges); return new MockElement(); },
+      });
+      const full = ensureCurrentProgram(app, { autoWasm, priority:'background' });
+      await started.promise;
+      await render();
+      const assertLocal = () => {
+        assert.match(content.textContent, /Callers \(1\)/);
+        assert.match(content.textContent, /Callees \(1\)/);
+        assert.doesNotMatch(content.textContent, /No callers found|No callees found|No path from a known entry point/);
+        assert.equal(graphs.at(-1).length, 1);
+      };
+      assertLocal();
+      release.resolve();
+      const partial = await full;
+      assert.equal(partial.graphCompleteness.callsComplete, false);
+      assert.ok(partial.graphCompleteness.reasons.includes('text:program-scan-failed'));
+      assert.equal(partial.callCount, 0);
+      await tick();
+      assertLocal();
+      assert.match(content.textContent, /incomplete/i);
+      content.querySelectorAll('button').find(button => button.dataset.depth === '2').click();
+      assertLocal();
+      assert.match(content.textContent, /incomplete/i);
+      assert.equal(graphs.length, 2);
+      assert.deepEqual(modes, [autoWasm, autoWasm]);
+      // A fresh tab without a preview must also qualify negative results.
+      await render();
+      assert.match(content.textContent, /incomplete/i);
+      assert.doesNotMatch(content.textContent, /No callers found|No callees found|No path from a known entry point/);
+    } finally { dom.restore(); }
+  });
+}

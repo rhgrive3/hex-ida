@@ -425,8 +425,10 @@ test('T2-H4: GraphView pinch-to-single-finger release re-anchors remaining point
 /* ── T2-H5: product-base.js tabRenderScope & all 3 renderGraph wraps disposed ── */
 test('T2-H5: product-base.js tracks all 3 renderGraph calls and uses createChildTaskScope for tab refreshes', () => {
   const src = readText('js/ui/product-base.js');
-  const trackedCalls = src.match(/trackGraphWrap\(renderGraph\(/g) || [];
-  assert.equal(trackedCalls.length, 3, 'all 3 renderGraph calls in product-base.js must be tracked for dispose');
+  assert.equal((src.match(/\brenderGraph\(/g) || []).length, 3);
+  assert.equal((src.match(/trackGraphWrap\(renderGraph\(/g) || []).length, 2, 'both flow graph renders are tracked inline');
+  assert.match(src, /const graphWrap = renderGraph\([^;]+;[\s\S]*?disposeGraphWraps\(\);\s*trackGraphWrap\(graphWrap\);\s*content\.replaceChildren\(shell\);/,
+    'Calls tracks its new graph after disposing the old wrappers and before display');
   assert.equal(src.includes('const tabRenderScope = createChildTaskScope(routeSignal);'), true);
   assert.equal(src.includes("tabRenderScope.abort('function-workspace-disposed');"), true);
   assert.equal(src.includes('disposeGraphWraps();'), true);
