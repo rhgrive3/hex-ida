@@ -6,11 +6,12 @@
  *   node scripts/bainary-test-audit.mjs
  *   node scripts/bainary-test-audit.mjs --count=500 --workers=10 --seed=random
  *
- * CI 10-shard matrix mode:
- *   node scripts/bainary-test-audit.mjs --shard=0/10 --count=500 --json-out=out/shard-0.json
+ * CI 10-shard matrix mode (use the same seed for every shard):
+ *   node scripts/bainary-test-audit.mjs --shard=0/10 --seed=42 --count=500 --json-out=out/shard-0.json
  *   node scripts/bainary-test-audit.mjs --merge=out --summary-md=out/summary.md
  */
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import { fork } from 'node:child_process';
@@ -253,7 +254,7 @@ export function checkInvariants(addrHex, model, res, idaText, rawText, world) {
   return findings;
 }
 
-async function runAuditList(binaryPath, addrs) {
+async function runAuditList(binaryPath, addrs, identify = false) {
   const { openBinary } = await import('../tests/harness.mjs');
   const { decompile } = await import('../js/decompile.js');
   const { formatCleanViewLines } = await import('../js/decompiler/clean-view.js');
@@ -333,6 +334,7 @@ async function runAuditList(binaryPath, addrs) {
   }
 
   return {
+    ...(identify && { binarySha256: createHash('sha256').update(fileBytes).digest('hex') }),
     total: addrs.length,
     passed,
     failed,
@@ -478,9 +480,25 @@ async function main() {
         throw new Error('Expected individual audit shard reports');
       }
     }
+    // #10196: the summary job also runs after a shard failure. Never
+    // publish a partial, duplicated or mixed run (tests/ci/build-audit).
+    const seen = new Set();
+    for (const { shardIndex, shardTotal, seed, count, sampleSize, total, binarySha256 } of reports) {
+      if (!Number.isSafeInteger(shardIndex) || shardIndex < 0 || shardIndex >= reports.length
+          || shardTotal !== reports.length || seen.has(shardIndex)
+          || typeof binarySha256 !== 'string' || !/^[a-f0-9]{64}$/.test(binarySha256)
+          || binarySha256 !== reports[0].binarySha256
+          || !Number.isSafeInteger(count) || count < 1 || count !== reports[0].count
+          || !Number.isSafeInteger(sampleSize) || sampleSize < 1 || sampleSize > count || sampleSize !== reports[0].sampleSize
+          || total !== Math.ceil((sampleSize - shardIndex) / shardTotal)
+          || !Number.isSafeInteger(seed) || seed < 0 || seed > 0xffffffff || seed !== reports[0].seed) {
+        throw new Error('Expected a complete set of unique audit shards with the same binary, seed and sample size');
+      }
+      seen.add(shardIndex);
+    }
     const merged = mergeReports(reports);
     if (!merged.total) throw new Error('No audited functions to merge');
-    const md = formatSummaryMarkdown(merged, { workers: files.length });
+    const md = formatSummaryMarkdown(merged, { workers: files.length, seed: reports[0].seed });
     if (opts.summaryMd) writeReport(opts.summaryMd, md);
     if (opts.jsonOut) writeReport(opts.jsonOut, JSON.stringify(merged, null, 2));
     console.log(md);
@@ -516,7 +534,8 @@ async function main() {
     const world = await openBinary(binaryPath, { objc: false, strings: false, texts: false });
     const allPicked = sampleFunctions(world, opts.count, opts.seed);
     const myAddrs = allPicked.filter((_, i) => i % shardTotal === shardIdx);
-    const report = await runAuditList(binaryPath, myAddrs);
+    const report = await runAuditList(binaryPath, myAddrs, true);
+    Object.assign(report, { shardIndex: shardIdx, shardTotal, seed: opts.seed, count: opts.count, sampleSize: allPicked.length });
     if (opts.jsonOut) writeReport(opts.jsonOut, JSON.stringify(report, null, 2));
     console.log(`Shard ${shardIdx}/${shardTotal}: total=${report.total} pass=${report.passed} findings=${report.failed} (${(report.durationMs / 1000).toFixed(2)}s)`);
     if (opts.strict && report.failed > 0) process.exit(1);

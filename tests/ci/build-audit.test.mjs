@@ -256,7 +256,7 @@ test('#10194 audit counts unique call targets, and does not ingest a prior merge
   assert.deepEqual(check('sub_2A();'), []);
   const dir = directory(t);
   const summary = path.join(dir, 'summary.json');
-  fs.writeFileSync(path.join(dir, 'shard.json'), JSON.stringify({ total: 2, passed: 2, failed: 0 }));
+  fs.writeFileSync(path.join(dir, 'shard.json'), JSON.stringify({ total: 2, passed: 2, failed: 0, shardIndex: 0, shardTotal: 1, seed: 5, count: 2, sampleSize: 2, binarySha256: "a".repeat(64) }));
   const merge = (...args) => run('scripts/bainary-test-audit.mjs', '--merge', dir,
     '--json-out', summary, '--summary-md', path.join(dir, 'md/summary.md'), ...args);
   for (const flag of ['--count=oops', '--seed=NaN', '--workers=0']) assert.notEqual(merge(flag).status, 0);
@@ -312,4 +312,20 @@ test('#10194 JEV requires nonempty labels and the benchmark identifies the actua
   const fixture = REAL_CORPUS_SPECS.find(spec => spec.file?.endsWith('holdout.stripped.elf'));
   assert.equal(fs.readFileSync(path.join(root, fixture.file)).readUInt16LE(18), 183);
   assert.equal(fixture.id, 'arm64-stripped-elf');
+});
+
+test('#10196 audit merge rejects missing, duplicate and incompatible shard reports', t => {
+  const dir = directory(t);
+  const write = (name, shardIndex, shardTotal = 2, seed = 5, count = 2, sampleSize = 2, total = 1, binarySha256 = 'a'.repeat(64)) => fs.writeFileSync(path.join(dir, name), JSON.stringify({
+    total, passed: total, failed: 0, shardIndex, shardTotal, seed, count, sampleSize, binarySha256,
+  }));
+  const merge = () => run('scripts/bainary-test-audit.mjs', '--merge', dir, '--strict');
+  write('shard-0.json', 0);
+  assert.notEqual(merge().status, 0);
+  for (const bad of [[0], [2], [1, 3], [1, 2, 6], [1, 2, 5, 1, 1, 0], [1, 2, 5, 3], [1, 2, 5, 2, 2, 0], [1, 2, 5, 2, 2, 1, 'b'.repeat(64)]]) {
+    write('shard-1.json', ...bad);
+    assert.notEqual(merge().status, 0);
+  }
+  write('shard-1.json', 1);
+  assert.equal(merge().status, 0);
 });
