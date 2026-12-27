@@ -137,6 +137,20 @@ test('legacy decompiler clamps argc to 0 on malformed colon-heavy selectors and 
   const resolved = resolveAppleCall(null, { name, runtime: 'objc', selector: 'foo:', style: 'c', args: ['3'] });
   assert.match(resolved.message.text, /^objc_msgSendSuper\(/);
 
+  // #10201: only the entry point determines the C dispatch suffix.
+  for (const entry of ['objc_msgSend', 'objc_msgSendSuper', 'objc_msgSendSuper2']) {
+    const name = '_' + entry + '_stret';
+    const args = { name, runtime: 'objc', receiver: 'obj', selector: 'size', style: 'c' };
+    assert.equal(resolveAppleCall(null, args).message.text, entry + '_stret(obj, "size")');
+    assert.equal(resolveAppleCall(null, { ...args, name: '_' + entry + '$size_stret' }).message.text,
+      entry + '(obj, "size")');
+  }
+
+  const alias = resolveAppleCall({ selectors: { byAddress: new Map() } }, {
+    name: '_objc_msgSend_stret_value', runtime: 'objc', receiver: 'obj', stubAddress: 16, style: 'c',
+  });
+  assert.equal(alias.message.text, 'objc_msgSend(obj, "stret_value")');
+
   // #10201: shortName strips the leading underscores of the __imp_ prefix.
   for (const [symbol, dispatcher] of [
     ['__imp__objc_msgSendSuper2$foo:', 'objc_msgSendSuper2'],

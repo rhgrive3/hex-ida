@@ -638,13 +638,13 @@ uint32_t format_lowered_objc_call(
   };
 
   if (objc_c_syntax || !info.selector_resolved) {
-    if (info.is_super2) {
-      append_cstr(out_buf, out_cap, pos, "objc_msgSendSuper2(");
-    } else if (info.is_super) {
-      append_cstr(out_buf, out_cap, pos, "objc_msgSendSuper(");
-    } else {
-      append_cstr(out_buf, out_cap, pos, "objc_msgSend(");
-    }
+    // #10201 (test_ir_expr_naming_native.cpp): retain _stret in C
+    // output for objc_msgSendSuper_stret and its sibling entry points.
+    append_cstr(out_buf, out_cap, pos, "objc_msgSend");
+    if (info.is_super2) append_cstr(out_buf, out_cap, pos, "Super2");
+    else if (info.is_super) append_cstr(out_buf, out_cap, pos, "Super");
+    if (info.is_stret) append_cstr(out_buf, out_cap, pos, "_stret");
+    append_char(out_buf, out_cap, pos, '(');
     emit_operand(info.receiver_val, 0u);
     append_cstr(out_buf, out_cap, pos, ", ");
     if (info.selector_resolved) {

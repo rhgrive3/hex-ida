@@ -7,7 +7,9 @@ const MACHO_STUB_PREFIX_RE = /^(?:imp___(?:stubs|auth_stubs|objc_stubs|got|auth_
 // determines which dispatcher to emit in C.
 export function objcMessageCallee(name) {
   const entry = typeof name === 'string' ? name.trim().replace(MACHO_STUB_PREFIX_RE, '') : '';
-  return /^_?(objc_msgSendSuper2?)(?=\$|_|$)/.exec(entry)?.[1] || 'objc_msgSend';
+  // #10201 (faithful-emitter-hygiene.test.mjs): _objc_msgSend_stret
+  // retains its suffix in C output, even when the selector is just "size".
+  return /^_?(objc_msgSend(?:Super2?)?(?:_stret(?=(?:_debug|_fixup)?(?:\$|$)))?)(?=\$|_|$)/.exec(entry)?.[1] || 'objc_msgSend';
 }
 
 function selectorFromSymbol(name) {

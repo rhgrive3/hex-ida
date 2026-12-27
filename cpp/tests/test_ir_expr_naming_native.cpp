@@ -841,6 +841,23 @@ static void test_objc_and_swift_lowering() {
     format_lowered_objc_call(lowered[1], &ntbl, true, buf, sizeof(buf));
     CHECK(std::strcmp(buf, "objc_msgSendSuper2(a1, \"initWithFrame:\", a2)") == 0);
 
+    // #10201: C formatting must preserve the classified return convention.
+    for (const char* symbol : {"_objc_msgSend_stret", "_objc_msgSendSuper_stret",
+                               "_objc_msgSendSuper2_stret"}) {
+      auto call = lowered[1];
+      bool super2 = false, stret = false;
+      call.kind = classify_objc_swift_symbol(symbol, std::strlen(symbol), &super2, &stret,
+                                              nullptr, 0u, nullptr);
+      CHECK(stret);
+      call.is_super = call.kind == CALL_KIND_OBJC_MSG_SEND_SUPER;
+      call.is_super2 = super2;
+      call.is_stret = stret;
+      format_lowered_objc_call(call, &ntbl, true, buf, sizeof(buf));
+      char expected[128];
+      std::snprintf(expected, sizeof(expected), "%s(a1, \"initWithFrame:\", a2)", symbol + 1);
+      CHECK(std::strcmp(buf, expected) == 0);
+    }
+
     // Call 3 formatting: objc_msgSend$initWithCoder:
     CHECK(lowered[2].inst_idx == c_stub && lowered[2].kind == CALL_KIND_OBJC_MSG_SEND_STUB);
     CHECK(lowered[2].selector_resolved == 1u && lowered[2].msg_arg_count == 1u);
