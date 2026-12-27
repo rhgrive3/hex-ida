@@ -140,10 +140,11 @@ assert.equal(producers.has(keyOf(RUNS)), true, 'newest settled epoch must remain
     return request;
   };
 
+  // Vary the region keys while keeping all 40 producers on the live index.
+  app.symbols = freshSymbols(200);
   const pending = [];
   for (let index = 0; index < RUNS; index++) {
     activeRegions = [{ id: `race-${index}`, exec: true, size: 64 }];
-    app.symbols = freshSymbols(200);
     pending.push(app.ensureFunctions(activeRegions[0]));
   }
 
@@ -159,7 +160,9 @@ assert.equal(producers.has(keyOf(RUNS)), true, 'newest settled epoch must remain
   for (let index = 0; index < releases.length; index++) {
     releases[index](completedGuess(0x4000n + BigInt(index)));
   }
-  await Promise.all(pending);
+  const completed = await Promise.all(pending);
+  assert.ok(completed.every(symbols => symbols === app.symbols));
+  assert.equal(app.symbols.functionCount, RUNS);
 
   assert.equal(producers.size, CACHE_BUDGET,
     'settle-race pruning must converge to the cache budget without another insertion');

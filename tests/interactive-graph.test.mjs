@@ -234,3 +234,50 @@ for (const persistent of [false, true]) {
     assert.equal(pool.queuedCount, 0);
   });
 }
+
+test('REG-POOL-DOM: worker creation errors with read-only codes reject queued work without a survivor', async t => {
+  const cause = new DOMException('Worker creation failed', 'UnknownError');
+  const pool = new ScanWorkerPool({ maxWorkers:2, workerFactory() { throw cause; } });
+  t.after(() => pool.dispose());
+  pool.setIndexPriority(true);
+  await assert.rejects(pool.runTask({ t:'scanStage1', epoch:1, requestId:1 }), {
+    name:cause.name, message:cause.message, code:'WORKER_FAILED', cause,
+  });
+  assert.equal(pool.queuedCount, 0);
+  assert.equal(cause.code, 0);
+});
+
+test('REG-POOL-DOM: worker creation DOMException drains a paused survivor for the foreground request', async t => {
+  const sent = [];
+  const worker = { postMessage:msg => sent.push(msg), terminate() {} };
+  let created = false;
+  const pool = new ScanWorkerPool({ maxWorkers:2, workerFactory() {
+    if (created) throw new DOMException('Worker creation failed', 'UnknownError');
+    created = true;
+    return worker;
+  } });
+  t.after(() => pool.dispose());
+  const finish = msg => worker.onmessage({ data:{ ...msg, t:'res', ok:true, result:msg.requestId } });
+  const background = pool.runTask({ t:'scanStage1', epoch:1, requestId:1, payload:{ background:true } });
+  pool.setIndexPriority(true);
+  const local = pool.runTask({ t:'scanStage1', epoch:1, requestId:2 });
+  assert.deepEqual(sent.slice(1).map(msg => msg.paused), [true, false]);
+  finish(sent[0]);
+  assert.equal(sent.at(-1).requestId, 2);
+  finish(sent.at(-1));
+  assert.deepEqual(await Promise.all([background, local]), [1, 2]);
+  assert.equal(pool.queuedCount, 0);
+});
+
+test('REG-POOL-DOM: dispatch normalizes a read-only exception and retires the failed worker', async t => {
+  const cause = new DOMException('Message failed', 'UnknownError');
+  const pool = new ScanWorkerPool({ workerFactory:() => ({
+    postMessage() { throw cause; }, terminate() {},
+  }) });
+  t.after(() => pool.dispose());
+  await assert.rejects(pool.runTask({ t:'scanStage1', epoch:1, requestId:1 }), {
+    name:cause.name, message:cause.message, code:'WORKER_FAILED', cause,
+  });
+  assert.equal(pool.activeWorkerCount, 0);
+  assert.equal(pool.queuedCount, 0);
+});

@@ -4,7 +4,7 @@ import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from '../progra
 import { investigationServiceFor } from './investigation-service.js';
 import { buildNoreturnContinuationProposal } from './discovery/noreturn-refinement.js';
 import { commitFunctionTopologyRefinement } from './discovery/topology-refinement-transaction.js';
-import { trackProgramPublication, waitForInteractive } from './interactive-priority.js';
+import { registerProgramMode, trackProgramPublication, waitForInteractive } from './interactive-priority.js';
 
 const INSTALL_VERSION = 'shared-app-artifacts/v3';
 const STRING_ENTRIES = new WeakMap();
@@ -734,6 +734,7 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
     }
   });
   app.programBusyEpoch = epoch;
+  registerProgramMode(entry.promise, initialOptions.autoWasm);
   app.programBusy = entry.promise;
   mapFor(PROGRAM_ENTRIES, app).set(cacheKey, entry);
   return entry;

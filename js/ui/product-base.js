@@ -1,6 +1,6 @@
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { regionContainingAddress, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from '../binary/region-lookup.js';
-import { programPublication } from '../analysis/interactive-priority.js';
+import { programAutoWasm, programPublication } from '../analysis/interactive-priority.js';
 import { ProductRouter, createChildTaskScope } from './router.js';
 import { isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import {
@@ -5147,10 +5147,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       // REG-CALLS-RETRY (fewer-clearer-screens.test.mjs): keep the local
       // preview through stale-symbol retries. Stay strict on automatic
       // preview and refresh, while retaining explicit manual graphs.
-      const indexing = programPublication(app.programBusy);
+      const indexing = app.programBusy;
+      const autoWasm = programAutoWasm(app);
       const preview = indexing && !app.program && app.localCallGraph
-        ? await app.localCallGraph(addr, { signal:tabSignal, autoWasm:true }) : null;
-      const autoWasm = !!indexing || app.program?.__hexAutoWasm === true;
+        ? await app.localCallGraph(addr, { signal:tabSignal, autoWasm }) : null;
       if (!preview) await app.ensureProgram({ signal:tabSignal, autoWasm });
       if (!viewCurrent() || tabSignal.aborted) return;
       const program = preview?.program ?? app.program;
@@ -5346,7 +5346,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           if (app.program) void renderCalls();
           else hint.textContent = text('全体の索引を取得できません。現在の領域の結果のみ表示しています。', 'The full index is unavailable. Showing local results only.');
         };
-        indexing.then(refresh, refresh);
+        programPublication(indexing).then(refresh, refresh);
       }
       content.replaceChildren(shell);
     } catch (err) {

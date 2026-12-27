@@ -2725,7 +2725,7 @@ test('REG-INTERACTIVE-GRAPH: small interactive scans avoid a parked legacy WASM 
   }
 });
 
-async function localGraphWorker(bridge) {
+async function localGraphWorker(bridge, guessFunctions) {
   const { installDemandDrivenAnalysis } = await import('../js/analysis/demand-driven-runtime.js');
   const worker = createClassicLegacyWorker();
   worker.sandbox.__HEX_ENGINE_BRIDGE__ = bridge;
@@ -2739,7 +2739,7 @@ async function localGraphWorker(bridge) {
   const requests = [];
   const app = {
     backend:{
-      gen:1, binaryId:'local',
+      gen:1, binaryId:'local', guessFunctions,
       setIndexPriority:paused => worker.sandbox.onmessage({ data:{ t:'indexPriority', paused, epoch:1 } }),
       scanProgram(regionId, _report, limits) {
         requests.push(limits);
@@ -2784,4 +2784,94 @@ test('REG-LOCAL-WASM: automatic Calls and xrefs cannot reuse manual region or gr
   await assert.rejects(api.xrefs(snapshot, target, {}, strict), /AUTO_WASM_REQUIRED: branches/);
   assert.equal(await app.localCallGraph(target, { autoWasm:false }), manual);
   assert.deepEqual(requests.map(request => !!request.autoWasm), [true, false, true, true]);
+});
+
+// Run the actual Calls tab against the installed producers and classic worker.
+// Stub only the surrounding workspace and DOM, observing both graph renders.
+async function renderClassicCalls(app, addr) {
+  const priority = await import('../js/analysis/interactive-priority.js');
+  const src = fs.readFileSync(path.join(JS_DIR, 'ui/product-base.js'), 'utf8');
+  const body = src.slice(src.indexOf('let callDepth = 1;'), src.indexOf('const renderEvidence = (res) => {'));
+  const signal = new AbortController().signal, rendered = [], hints = [];
+  const h = (_tag, cls, textContent) => {
+    const node = { dataset:{}, children:[], textContent, classList:{ add() {} },
+      append(...items) { this.children.push(...items); }, prepend() {}, setAttribute() {} };
+    if (cls === 'ui-hint') hints.push(node);
+    return node;
+  };
+  const render = vm.runInNewContext(body + '\nrenderCalls', {
+    ...priority, app, addr, content:{ replaceChildren() {} }, text:(_ja,en) => en,
+    tabRenderScope:{ spawn:() => signal }, viewCurrent:() => true, routeSignal:signal,
+    h, card:() => ({ root:h(), body:h() }), uiButton:h, loadingState:h, listRow:h,
+    callGraph:program => { rendered.push(program); return { nodes:[], edges:[] }; },
+    findEntryPaths:() => ({ paths:[], complete:true }), functionName:() => 'main',
+    safeBigInt:BigInt, addressText:String, disposeGraphWraps() {}, trackGraphWrap:node => node,
+    graphViewKey:() => 'calls', renderGraph:h, graphLegend:h,
+  });
+  await render();
+  assert.equal(rendered.length, 1);
+  assert.equal(rendered[0].callCount, 1);
+  const hint = hints.find(node => node.textContent?.includes('Indexing is in progress'));
+  assert.ok(hint);
+  return { rendered, hint };
+}
+
+test('REG-CALLS-MODE: manual classic indexing previews and refreshes in explicit JS mode', async t => {
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const previous = globalThis.HEX_ENGINE;
+  t.after(() => {
+    if (previous === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = previous;
+  });
+  globalThis.HEX_ENGINE = 'js';
+  const discovery = Promise.withResolvers();
+  const { app, worker, target, requests } = await localGraphWorker({}, () => discovery.promise);
+  worker.sandbox.HEX_ENGINE = 'js';
+  installSharedAppArtifacts(app);
+  const indexing = app.ensureProgram({ autoWasm:false });
+  assert.ok(app.programBusy);
+  const { rendered } = await renderClassicCalls(app, target);
+  discovery.resolve({ starts:[], complete:true });
+  const full = await indexing;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(full.__hexAutoWasm, false);
+  assert.deepEqual(requests.map(request => !!request.autoWasm), [false, false]);
+  assert.equal(rendered.length, 2);
+  assert.equal(rendered[1], full);
+});
+
+test('REG-CALLS-JOIN: aborting the second waiter leaves Calls subscribed to the first waiter’s retry', async () => {
+  const { installSharedAppArtifacts, ensureCurrentProgram } = await import('../js/analysis/shared-app-artifacts.js');
+  const { app, target, requests } = await localGraphWorker(await import('../js/core/hex-engine-bridge.js'),
+    async () => ({ starts:[], complete:true }));
+  installSharedAppArtifacts(app);
+  const scan = app.backend.scanProgram;
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  let attempts = 0;
+  app.backend.scanProgram = async (...args) => {
+    if (args[2].analysisPriority === 'background' && ++attempts === 1) {
+      started.resolve();
+      await release.promise;
+    }
+    return scan(...args);
+  };
+  const options = { autoWasm:true, priority:'background' };
+  const first = ensureCurrentProgram(app, options);
+  await started.promise;
+  const controller = new AbortController();
+  const second = ensureCurrentProgram(app, { ...options, signal:controller.signal });
+  const { rendered, hint } = await renderClassicCalls(app, target);
+  controller.abort();
+  await assert.rejects(second, { name:'AbortError' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(hint.textContent, /Indexing is in progress/);
+  app.symbols.gen++;
+  release.resolve();
+  const full = await first;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(attempts, 2);
+  assert.deepEqual(requests.map(request => request.autoWasm), [true, true, true]);
+  assert.equal(rendered.length, 2);
+  assert.equal(rendered[1], full);
+  assert.equal(full.gen, app.symbols.gen);
 });

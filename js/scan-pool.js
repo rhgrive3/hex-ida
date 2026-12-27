@@ -29,12 +29,15 @@ function makeDisposedError() {
   return error;
 }
 
-function makeWorkerFailedError(event, fallback = 'Scan worker failed.') {
-  const message = (event && (event.message || (event.error && event.error.message))) || fallback;
-  const error = event && event.error instanceof Error ? event.error : new Error(message);
-  if (!error.code) error.code = 'WORKER_FAILED';
-  error.workerName = 'scan';
-  return error;
+function makeWorkerFailedError(event) {
+  // REG-POOL-DOM (interactive-graph.test.mjs): UnknownError has a
+  // read-only code. Mutating it strands the queue before a paused worker
+  // can drain, or before queued jobs can reject if no workers survived.
+  const cause = event?.error;
+  const message = cause?.message ?? event?.message ?? String(cause ?? 'Scan worker failed.');
+  const error = new Error(message, { cause });
+  if (cause?.name) error.name = cause.name;
+  return Object.assign(error, { code:'WORKER_FAILED', workerName:'scan' });
 }
 
 function requestKey(epoch, requestId) {
@@ -366,8 +369,7 @@ export class ScanWorkerPool {
     try {
       worker = this._workerFactory();
     } catch (error) {
-      const failErr = error instanceof Error ? error : new Error(String(error));
-      if (!failErr.code) failErr.code = 'WORKER_FAILED';
+      const failErr = makeWorkerFailedError({ error });
       const hasLiveWorker = [...this._workers].some((entry) => !entry.terminated);
       if (!hasLiveWorker) {
         const queued = this._queue.splice(0, this._queue.length);
@@ -421,8 +423,7 @@ export class ScanWorkerPool {
       entry.busy = false;
       job.workerEntry = null;
       this._terminateWorker(entry);
-      const failErr = error instanceof Error ? error : new Error(String(error));
-      if (!failErr.code) failErr.code = 'WORKER_FAILED';
+      const failErr = makeWorkerFailedError({ error });
       this._settleJobReject(job, failErr);
       this._pump();
     }

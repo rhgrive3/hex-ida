@@ -70,7 +70,8 @@ test('R2-T2-1: product-base renderFlowTab and renderCalls spawn per-render tabSi
   assert.match(src, /const renderCalls = async \(\) => \{\s*const tabSignal = tabRenderScope\.spawn\('render-calls'\);/);
   assert.match(src, /const renderEvidenceTab = async \(\) => \{\s*const tabSignal = tabRenderScope\.spawn\('render-evidence'\);/);
   const calls = src.slice(src.indexOf('const renderCalls = async'), src.indexOf('const renderEvidence = (res)'));
-  assert.match(calls, /await app\.localCallGraph\(addr, \{ signal:tabSignal, autoWasm:true \}\)/);
+  assert.match(calls, /const autoWasm = programAutoWasm\(app\);/);
+  assert.match(calls, /await app\.localCallGraph\(addr, \{ signal:tabSignal, autoWasm \}\)/);
   assert.match(calls, /if \(!preview\) await app\.ensureProgram\(\{ signal:tabSignal, autoWasm \}\);\s*if \(!viewCurrent\(\) \|\| tabSignal\.aborted\) return;/);
 });
 
