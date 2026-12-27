@@ -344,81 +344,46 @@ function mergeCallsSameHiU32(
       stamp = 1;
     }
 
-    if (cEnd - cStart <= calleeLimit) {
-      for (let k = cStart; k < cEnd; k++) {
-        if (!isProvenCallRow(callKind, k)) continue;
-        const k2 = k << 1;
-        if (ctU32[k2 + 1] === minHi) {
-          const toLo = ctU32[k2];
-          if (toLo >= minLo && toLo <= maxLo) {
-            const off = (toLo - minLo) >>> 0;
-            const key = (off + 1) | 0;
-            let slot = Math.imul(off >>> 2, 2654435761) & htMask;
-            let v = -1;
-            while (true) {
-              const s2 = slot << 1;
-              const cur = ht[s2];
-              if (cur === key) { v = ht[s2 + 1]; break; }
-              if (cur === 0) break;
-              slot = (slot + 1) & htMask;
-            }
-            if (v >= 0 && seenStamp[v] !== stamp) {
-              seenStamp[v] = stamp;
-              if (edgeCount >= edgeCap) {
-                edgeCap <<= 1;
-                const nextSrc = new Uint32Array(edgeCap);
-                nextSrc.set(edgeSrcBuf);
-                edgeSrcBuf = nextSrc;
-                const nextDst = new Uint32Array(edgeCap);
-                nextDst.set(edgeDstBuf);
-                edgeDstBuf = nextDst;
-              }
-              edgeSrcBuf[edgeCount] = u;
-              edgeDstBuf[edgeCount] = v;
-              edgeCount++;
-            }
-          }
-        }
-      }
-    } else {
-      // Exact ProgramIndex.calleesOf(..., 200) parity for functions with >200 call sites.
-      const seenAll = new Set();
-      for (let k = cStart; k < cEnd; k++) {
-        if (!isProvenCallRow(callKind, k)) continue;
-        const k2 = k << 1;
-        const toLo = ctU32[k2];
-        const toHi = ctU32[k2 + 1];
+    // REG-AUTO-CALL-MERGE. Off-index calls also consume the display
+    // budget. A separate set is only needed when the row can exceed it.
+    const seenAll = cEnd - cStart > calleeLimit ? new Set() : null;
+    for (let k = cStart; k < cEnd; k++) {
+      if (!isProvenCallRow(callKind, k)) continue;
+      const k2 = k << 1;
+      const toLo = ctU32[k2];
+      const toHi = ctU32[k2 + 1];
+      if (seenAll) {
         const seenKey = toHi <= MAX_SAFE_HI ? (toHi * U32_SCALE + toLo) : callTo[k];
         if (seenAll.has(seenKey)) continue;
         if (seenAll.size >= calleeLimit) continue;
         seenAll.add(seenKey);
-        if (toHi === minHi && toLo >= minLo && toLo <= maxLo) {
-          const off = (toLo - minLo) >>> 0;
-          const key = (off + 1) | 0;
-          let slot = Math.imul(off >>> 2, 2654435761) & htMask;
-          let v = -1;
-          while (true) {
-            const s2 = slot << 1;
-            const cur = ht[s2];
-            if (cur === key) { v = ht[s2 + 1]; break; }
-            if (cur === 0) break;
-            slot = (slot + 1) & htMask;
+      }
+      if (toHi === minHi && toLo >= minLo && toLo <= maxLo) {
+        const off = (toLo - minLo) >>> 0;
+        const key = (off + 1) | 0;
+        let slot = Math.imul(off >>> 2, 2654435761) & htMask;
+        let v = -1;
+        while (true) {
+          const s2 = slot << 1;
+          const cur = ht[s2];
+          if (cur === key) { v = ht[s2 + 1]; break; }
+          if (cur === 0) break;
+          slot = (slot + 1) & htMask;
+        }
+        if (v >= 0 && seenStamp[v] !== stamp) {
+          seenStamp[v] = stamp;
+          if (edgeCount >= edgeCap) {
+            edgeCap <<= 1;
+            const nextSrc = new Uint32Array(edgeCap);
+            nextSrc.set(edgeSrcBuf);
+            edgeSrcBuf = nextSrc;
+            const nextDst = new Uint32Array(edgeCap);
+            nextDst.set(edgeDstBuf);
+            edgeDstBuf = nextDst;
           }
-          if (v >= 0 && seenStamp[v] !== stamp) {
-            seenStamp[v] = stamp;
-            if (edgeCount >= edgeCap) {
-              edgeCap <<= 1;
-              const nextSrc = new Uint32Array(edgeCap);
-              nextSrc.set(edgeSrcBuf);
-              edgeSrcBuf = nextSrc;
-              const nextDst = new Uint32Array(edgeCap);
-              nextDst.set(edgeDstBuf);
-              edgeDstBuf = nextDst;
-            }
-            edgeSrcBuf[edgeCount] = u;
-            edgeDstBuf[edgeCount] = v;
-            edgeCount++;
-          }
+          edgeSrcBuf[edgeCount] = u;
+          edgeDstBuf[edgeCount] = v;
+          edgeCount++;
         }
       }
     }
@@ -433,7 +398,7 @@ function mergeCallsSameHiU32(
 
 // The linker remains independent of the engine. The suite injects this
 // scanner only for the ordinary ARM64 path, preserving standalone JS use.
-function scanConstRefs(code, base, count, tables, emit, batch = runAutoBatch) {
+function scanConstRefs(code, base, count, tables, emit, batch = runAutoBatch, remaining = null) {
   if (!IS_LITTLE_ENDIAN || tables.length > 65536) return false;
   const bounds = new BigUint64Array(3 * tables.length);
   for (let i = 0; i < tables.length; i++) {
@@ -442,29 +407,38 @@ function scanConstRefs(code, base, count, tables, emit, batch = runAutoBatch) {
     bounds[i * 3 + 2] = tables[i].prefixMaxEnd;
   }
   const chunk = 131072;
-  for (let first = 0; first < count; first += chunk) {
-    const skip = Math.min(first, 8);
-    const start = first - skip;
-    const n = Math.min(count - first, chunk) + skip;
-    const bytes = bounds.byteLength + 12 * n;
-    const input = code.subarray(start * 4, (start + n) * 4);
-    const hits = batch('auto_const_refs', 'hex_auto_const_refs', bytes, (scan, buffer, ptr) => {
+  const source = new Uint8Array(code.buffer, code.byteOffset, code.length);
+  // REG-CONST-RESIDENT (wasm-auto-links.test.mjs). A full xref queue
+  // can call providers. End the lease at that page, before dispatching
+  // any callback. Standalone scanners retain one callback page at a time.
+  for (let first = 0; first < count;) {
+    const bytes = bounds.byteLength + 12 * Math.min(count, chunk + 8);
+    let room = remaining ? remaining() : 0;
+    const pages = batch('auto_const_refs', 'hex_auto_const_refs', bytes, (scan, buffer, ptr) => {
       new BigUint64Array(buffer, ptr, bounds.length).set(bounds);
-      new Uint8Array(buffer, ptr + bounds.byteLength, input.length).set(input);
-      const used = scan(ptr, bytes, tables.length, n, skip, base + BigInt(start * 4));
-      if (used < 0 || used > n - skip) return null;
-      const rows = new Uint32Array(buffer, ptr + bounds.byteLength + n * 4, used * 2);
-      let last = skip - 1;
-      for (let j = 0; j < rows.length; j += 2) {
-        if (rows[j] <= last || rows[j] >= n || rows[j + 1] >= tables.length) return null;
-        last = rows[j];
-      }
-      return rows.slice();
+      const out = [], offset = ptr + bounds.byteLength;
+      do {
+        const skip = Math.min(first, 8), start = first - skip;
+        const n = Math.min(count - first, chunk) + skip;
+        new Uint8Array(buffer, offset, 4*n).set(source.subarray(start*4, (start+n)*4));
+        const used = scan(ptr, bounds.byteLength + 12*n, tables.length, n, skip, base + BigInt(start*4));
+        if (used < 0 || used > n - skip) return null;
+        const rows = new Uint32Array(buffer, offset + n*4, used*2);
+        let last = skip - 1;
+        for (let j = 0; j < rows.length; j += 2) {
+          if (rows[j] <= last || rows[j] >= n || rows[j+1] >= tables.length) return null;
+          last = rows[j];
+        }
+        out.push({start, hits:rows.slice()});
+        first += n - skip;
+        room -= used;
+      } while (room > 0 && first < count);
+      return out;
     });
-    // A rejected later batch replays JS from word zero. The linker's
-    // first-site deduplication leaves already accepted hits untouched.
-    if (!hits) return false;
-    for (let j = 0; j < hits.length; j += 2) emit(start + hits[j], tables[hits[j + 1]]);
+    if (!pages) return false;
+    for (let i = 1; i < pages.length; ++i) recordWasmCall('auto_const_refs');
+    for (const {start,hits} of pages)
+      for (let j = 0; j < hits.length; j += 2) emit(start + hits[j], tables[hits[j+1]]);
   }
   return true;
 }
@@ -474,8 +448,8 @@ function linksEnabled(opts) {
 }
 
 export function linkWasmStructuralHints(opts = {}) {
-  if (opts.autoWasm) return linkStructuralHints(opts, (code, base, count, tables, emit) => {
-    if (!scanConstRefs(code, base, count, tables, emit, requireAutoBatch)) {
+  if (opts.autoWasm) return linkStructuralHints(opts, (code, base, count, tables, emit, remaining) => {
+    if (!scanConstRefs(code, base, count, tables, emit, requireAutoBatch, remaining)) {
       autoWasmRequired('auto_const_refs', 'hex_auto_const_refs');
     }
     return true;
@@ -538,7 +512,7 @@ function automaticEnds(nodes, program) {
 // REG-CALL-STREAM (wasm-auto-links.test.mjs). The native cursor owns
 // ordering, complete-caller admission and overlap. Keep starts and ends
 // in one lease and use plain views so no provider runs inside the lease.
-function mergeTypedCalls(nodes, ends, callFrom, callTo, callKind, callLen, batch = runAutoBatch) {
+function mergeTypedCalls(nodes, ends, callFrom, callTo, callKind, callLen, batch = runAutoBatch, indexed = false) {
   const automatic = batch === requireAutoBatch;
   const n = nodes.length, high = automatic ? ends.top : null;
   const effective = automatic ? ends.values : new BigUint64Array(n);
@@ -551,28 +525,33 @@ function mergeTypedCalls(nodes, ends, callFrom, callTo, callKind, callLen, batch
   const from = new BigUint64Array(callFrom.buffer, callFrom.byteOffset, callLen);
   const to = new BigUint64Array(callTo.buffer, callTo.byteOffset, callLen);
   const kind = callKind && new Uint8Array(callKind.buffer, callKind.byteOffset, callLen);
-  const capacity = Math.min(98304, n * CALLEE_LIMIT);
-  const fixed = 16 * n + 8 * capacity + 16 + (high ? n : 0);
+  const capacity = Math.min(98304, n * (indexed ? n : CALLEE_LIMIT));
+  const marks = indexed ? 2*n : 0;
+  const fixed = 16 * n + 8 * capacity + 16 + marks + (high ? n : 0);
   const width = Math.min(callLen, 65536), stride = kind ? 17 : 16;
   const blocks = [];
   let total = 0;
-  const ok = batch('auto_merge_calls', 'hex_auto_merge_calls', fixed + stride * width, (merge, memory, ptr) => {
+  const bytes = fixed + stride * width;
+  const ok = batch('auto_merge_calls', 'hex_auto_merge_calls', bytes, (merge, memory, ptr) => {
     const data = new BigUint64Array(memory, ptr, 2 * (n + width));
+    const out = ptr + data.byteLength, tail = out + 8 * capacity;
+    const boundary = new BigUint64Array(memory, tail, 1);
+    const types = kind && new Uint8Array(memory, tail + 16 + marks, width);
+    const flags = 20 | (indexed ? 32 : 0) | Number(!!kind) | (high ? 2 : 0);
     data.set(nodes);
     data.set(effective, n);
-    let previous = 0;
-    for (let first = 0, base = 0; base < callLen;) {
+    if (high) new Uint8Array(memory, tail + 16 + marks + (kind ? width : 0), n).set(high);
+    // REG-CALL-RESIDENT. All retained rows already start at offset zero.
+    // Upload each new call once, including the target and proof kind.
+    for (let first = 0, base = 0, loaded = 0; base < callLen;) {
       const calls = Math.min(width, callLen - base), next = base + calls;
-      const rows = Math.min(16384, n - first);
-      const flags = 4 | Number(!!kind) | (high ? 2 : 0) | (next < callLen ? 8 : 0);
-      data.set(from.subarray(base, next), 2 * n);
-      data.set(to.subarray(base, next), 2 * n + calls);
-      const out = ptr + 16 * (n + calls), tail = out + 8 * capacity;
-      new BigUint64Array(memory, tail, 1)[0] = from[next] ?? 0n;
-      if (kind) new Uint8Array(memory, tail + 16, calls).set(kind.subarray(base, next));
-      if (high && previous !== calls) new Uint8Array(memory, tail + 16 + (kind ? calls : 0), n).set(high);
-      previous = calls;
-      const used = merge(ptr, fixed + stride * calls, n, first, rows, calls, capacity, flags);
+      const rows = Math.min(16384, n - first), kept = loaded - base;
+      data.set(from.subarray(loaded, next), 2 * n + kept);
+      data.set(to.subarray(loaded, next), 2 * n + width + kept);
+      if (kind) types.set(kind.subarray(loaded, next), kept);
+      loaded = next;
+      boundary[0] = from[next] ?? 0n;
+      const used = merge(ptr, bytes, n, first, rows, calls, capacity, flags | (next < callLen ? 8 : 0));
       if (used < 0 || used > capacity) return null;
       const [accepted, consumed] = new Uint32Array(memory, tail + 8, 2);
       if (accepted > rows || consumed > calls || !(accepted + consumed)) return null;
@@ -589,6 +568,7 @@ function mergeTypedCalls(nodes, ends, callFrom, callTo, callKind, callLen, batch
   });
   if (!ok) return null;
   for (let i = 1; i < blocks.length; ++i) recordWasmCall('auto_merge_calls');
+  if (blocks.length === 1) return {edgeSrc:blocks[0].src,edgeDst:blocks[0].dst};
   const edgeSrc = new Uint32Array(total), edgeDst = new Uint32Array(total);
   let offset = 0;
   for (const {src, dst} of blocks) {
@@ -650,86 +630,49 @@ function mergeCallsGeneral(
       seenStamp.fill(0);
       stamp = 1;
     }
-    if (cEnd - cStart <= calleeLimit) {
-      for (let k = cStart; k < cEnd; k++) {
-        if (!isProvenCallRow(callKind, k)) continue;
-        const to = callTo[k];
-        let v = -1;
-        if (useInt32Hash) {
-          if (to >= minNode && to <= maxNode) {
-            const off = Number(to) - minNodeNum;
-            const key = (off + 1) | 0;
-            let slot = Math.imul(off >>> 2, 2654435761) & htMask;
-            while (true) {
-              const s2 = slot << 1;
-              const cur = ht[s2];
-              if (cur === key) { v = ht[s2 + 1]; break; }
-              if (cur === 0) break;
-              slot = (slot + 1) & htMask;
-            }
-          }
-        } else {
-          const idx = addrToIdxMap.get(to);
-          if (idx !== undefined) v = idx;
-        }
-        if (v >= 0 && seenStamp[v] !== stamp) {
-          seenStamp[v] = stamp;
-          if (edgeCount >= edgeCap) {
-            edgeCap <<= 1;
-            const nextSrc = new Uint32Array(edgeCap);
-            nextSrc.set(edgeSrcBuf);
-            edgeSrcBuf = nextSrc;
-            const nextDst = new Uint32Array(edgeCap);
-            nextDst.set(edgeDstBuf);
-            edgeDstBuf = nextDst;
-          }
-          edgeSrcBuf[edgeCount] = u;
-          edgeDstBuf[edgeCount] = v;
-          edgeCount++;
-        }
-      }
-    } else {
-      // Exact ProgramIndex.calleesOf(..., 200) parity for functions with >200 call sites.
-      const seenAll = new Set();
-      for (let k = cStart; k < cEnd; k++) {
-        if (!isProvenCallRow(callKind, k)) continue;
-        const to = callTo[k];
+    // REG-AUTO-CALL-MERGE. Off-index calls also consume the display
+    // budget. A separate set is only needed when the row can exceed it.
+    const seenAll = cEnd - cStart > calleeLimit ? new Set() : null;
+    for (let k = cStart; k < cEnd; k++) {
+      if (!isProvenCallRow(callKind, k)) continue;
+      const to = callTo[k];
+      if (seenAll) {
         if (seenAll.has(to)) continue;
         if (seenAll.size >= calleeLimit) continue;
         seenAll.add(to);
-        let v = -1;
-        if (useInt32Hash) {
-          if (to >= minNode && to <= maxNode) {
-            const off = Number(to) - minNodeNum;
-            const key = (off + 1) | 0;
-            let slot = Math.imul(off >>> 2, 2654435761) & htMask;
-            while (true) {
-              const s2 = slot << 1;
-              const cur = ht[s2];
-              if (cur === key) { v = ht[s2 + 1]; break; }
-              if (cur === 0) break;
-              slot = (slot + 1) & htMask;
-            }
+      }
+      let v = -1;
+      if (useInt32Hash) {
+        if (to >= minNode && to <= maxNode) {
+          const off = Number(to) - minNodeNum;
+          const key = (off + 1) | 0;
+          let slot = Math.imul(off >>> 2, 2654435761) & htMask;
+          while (true) {
+            const s2 = slot << 1;
+            const cur = ht[s2];
+            if (cur === key) { v = ht[s2 + 1]; break; }
+            if (cur === 0) break;
+            slot = (slot + 1) & htMask;
           }
-        } else {
-          const idx = addrToIdxMap.get(to);
-          if (idx !== undefined) v = idx;
         }
-        if (v >= 0 && seenStamp[v] !== stamp) {
-          seenStamp[v] = stamp;
-          if (edgeCount >= edgeCap) {
-            edgeCap <<= 1;
-            const nextSrc = new Uint32Array(edgeCap);
-            nextSrc.set(edgeSrcBuf);
-            edgeSrcBuf = nextSrc;
-            const nextDst = new Uint32Array(edgeCap);
-            nextDst.set(edgeDstBuf);
-            edgeDstBuf = nextDst;
-          }
-          edgeSrcBuf[edgeCount] = u;
-          edgeDstBuf[edgeCount] = v;
-          edgeCount++;
+      } else {
+        const idx = addrToIdxMap.get(to);
+        if (idx !== undefined) v = idx;
+      }
+      if (v >= 0 && seenStamp[v] !== stamp) {
+        seenStamp[v] = stamp;
+        if (edgeCount >= edgeCap) {
+          edgeCap <<= 1;
+          const nextSrc = new Uint32Array(edgeCap);
+          nextSrc.set(edgeSrcBuf);
+          edgeSrcBuf = nextSrc;
+          const nextDst = new Uint32Array(edgeCap);
+          nextDst.set(edgeDstBuf);
+          edgeDstBuf = nextDst;
         }
+        edgeSrcBuf[edgeCount] = u;
+        edgeDstBuf[edgeCount] = v;
+        edgeCount++;
       }
     }
   }
@@ -964,13 +907,14 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
     };
 
     let cachedEnds = null;
-    if (linksEnabled({engine, wasmExports}) && !allIndexedCallees && IS_LITTLE_ENDIAN &&
-        nodes instanceof BigUint64Array && Number.isSafeInteger(callLen) && callLen > 0 &&
+    if (linksEnabled({engine, wasmExports}) && IS_LITTLE_ENDIAN &&
+        (nodes instanceof BigUint64Array || (allIndexedCallees && nodes[0]>=0n && nodes[numNodes-1]<CALL_ADDRESS_LIMIT)) &&
+        Number.isSafeInteger(callLen) && callLen > 0 &&
         (callKind == null || (callKind instanceof Uint8Array && callKind.length >= callLen)) &&
         (autoWasm || isSortedU32(new Uint32Array(callFrom.buffer, callFrom.byteOffset, 2 * callLen), callLen, false))) {
       cachedEnds = autoWasm ? automaticEnds(nodes, progSym ? program : null) : new Array(numNodes);
       if (!autoWasm) for (let i = 0; i < numNodes; i++) cachedEnds[i] = resolveEnd(i);
-      const merged = mergeTypedCalls(nodes, cachedEnds, callFrom, callTo, callKind, callLen, autoWasm ? requireAutoBatch : runAutoBatch);
+      const merged = mergeTypedCalls(nodes, cachedEnds, callFrom, callTo, callKind, callLen, autoWasm ? requireAutoBatch : runAutoBatch, allIndexedCallees);
       if (merged) return {numNodes, nodes, ...merged};
     }
 

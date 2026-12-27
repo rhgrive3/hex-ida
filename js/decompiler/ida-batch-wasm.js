@@ -3,6 +3,7 @@
 // scratch reset. Never pass line getters or callbacks into a borrowed arena.
 import { runAutoBatch } from '../core/wasm-auto-batch.js';
 import { getEngineMode } from '../core/hex-engine-bridge.js';
+import { lineText } from './ida-style-lines.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', {fatal:true, ignoreBOM:true});
@@ -281,26 +282,35 @@ export function debugLayoutsWasm(lines,options) {
 // The plan links signatures to their own braces. Only the caller knows
 // the original line objects, addresses and source-map identities.
 export function unitPlanWasm(records,lines,options) {
-  const n=records.length;
+  // REG-IDA-UNIT-MASK: reexecutable units have no host edits between
+  // masking and planning. Send raw source once. The display path still
+  // supplies masked records after the POSIX arity pass.
+  const raw=records==null, n=raw?lines.length:records.length;
   if (!n || n>65536 || getEngineMode(options)==='js') return null;
-  const texts=records.map(r=>r.code);
+  const texts=raw?lines.map(lineText):records.map(r=>r.code);
   // REG-IDA-UNIT: JS treats NBSP as a separator in a manual signature.
-  // The native lexer must decline before it can report an empty unit.
-  if (texts.some(text=>/[\uD800-\uDFFF]|[^\S\x00-\x7f]/u.test(text))) return null;
+  // Op 23 handles whitespace after decoding the raw, untrimmed text.
+  const invalid=raw?/[\uD800-\uDFFF]/u:/[\uD800-\uDFFF]|[^\S\x00-\x7f]/u;
+  if (texts.some(text=>invalid.test(text))) return null;
   const input=pack(texts);
   if (!input || 12*n+input.length>MAX_BYTES) return null;
   const size=Math.min(MAX_BYTES,65536+240*n+4*input.length);
-  const flags=Uint32Array.from(records,(r,i)=>{
+  const flags=raw?Uint32Array.from(lines,line=>{
+    if (!line || typeof line!=='object') return 0;
+    const {kind,indent}=line;
+    return 32 | +(kind==='sig') | (+(kind==='blank')<<1) | (+(kind==='decl')<<2) |
+      (Number.isInteger(indent)?64|(indent<<8):0);
+  }):Uint32Array.from(records,(r,i)=>{
     const line=lines[i],text=typeof line==='string'?line:line?.text;
     return (r.indent<<8) | +(r.kind==='sig') | (+r.blank<<1) | (+(r.kind==='decl')<<2) |
       (+/^[ \t]+\{\s*$/.test(text)<<5);
   });
-  const result=runAutoBatch('ida_unit','hex_ida_cleanup',size,(run,buffer,ptr)=>{
+  const result=runAutoBatch(raw?'ida_mask_lines':'ida_unit','hex_ida_cleanup',size,(run,buffer,ptr)=>{
     const words=new Uint32Array(buffer,ptr,3*n);
     const bytes=new Uint8Array(buffer,ptr,size);
     for (let i=0;i<n;++i) words[i*3]=flags[i];
     bytes.set(input,n*12);
-    if (run(ptr,size,n,input.length,14)!==0) return null;
+    if (run(ptr,size,n,input.length,raw?23:14)!==0) return null;
     const read=(pos,len)=>{
       if (pos<12*n+input.length || pos+len>size) throw new RangeError('invalid plan string');
       return decoder.decode(bytes.subarray(pos,pos+len));

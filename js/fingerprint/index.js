@@ -1,4 +1,4 @@
-import { runAutoBatch, requireAutoBatch, autoWasmRequired } from '../core/wasm-auto-batch.js';
+import { runAutoBatch, autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { getEngineMode } from '../core/hex-engine-bridge.js';
 import { parseOperands } from '../arm64.js';
 import { fnv64ByteView, fnv64Hex } from '../core/identity/fnv64.js';
@@ -509,84 +509,62 @@ function stackShape(input = {}) {
 // REG-RECOGNITION-BATCH (wasm-auto-evidence.test.mjs). Component digests
 // feed the outer hash, so keep two passes and preserve lexical field order.
 // Each transfer is bounded even if a symbol carries an enormous identifier.
-function hashTexts(texts, strict) {
-  const result = new Array(texts.length);
-  for (let base = 0; base < texts.length;) {
+function hashTexts(inputs, strict, symbols = false) {
+  const result = [];
+  const operation = symbols ? 'hex_auto_symbol_fingerprints' : 'hex_auto_fingerprint_texts';
+  for (let base = 0; base < inputs.length;) {
+    // REG-SYMBOL-DIGEST. Complete provider reads, including custom toJSON,
+    // before borrowing memory. Both packets encode directly into the lease.
+    const fields = [];
     let count = 0, capacity = 0;
-    while (base + count < texts.length && count < 8192) {
-      const bytes = 8 + 3 * texts[base + count].length;
-      if (capacity + bytes > 1024 * 1024) break;
-      capacity += bytes;
+    while (base + count < inputs.length && count < (symbols ? 4096 : 8192)) {
+      const input = inputs[base + count];
+      if (symbols) {
+        const cls = input.objc?.class ? JSON.stringify(input.objc.class) : '';
+        const desc = input.swift?.typeDescriptor ? JSON.stringify(input.swift.typeDescriptor) : '';
+        const size = JSON.stringify(input.size);
+        const bytes = 12 + 3 * (cls.length + desc.length + size.length);
+        if (count && capacity + bytes > 1048576) break;
+        if (bytes > 4194304) autoWasmRequired('auto_fingerprints','symbol-size');
+        fields.push(cls,desc,size);
+        capacity += bytes;
+      } else {
+        const bytes = 8 + 3 * input.length;
+        if (capacity + bytes > 1048576) break;
+        capacity += bytes;
+      }
       count++;
     }
-    const ok = count && runAutoBatch('auto_fingerprints', 'hex_auto_fingerprint_texts', capacity,
-      (hash, buffer, ptr) => {
-        const data = new Uint8Array(buffer, ptr, capacity);
-        const words = new Uint32Array(buffer, ptr, count * 2);
-        let pos = count * 8;
-        for (let i = 0; i < count; ++i) {
-          const text = texts[base + i];
-          const { read, written } = SHARED_TEXT_ENCODER.encodeInto(text, data.subarray(pos));
-          if (read !== text.length) return null;
-          words[2 * i] = written;
-          pos += written;
-        }
-        if (hash(ptr, pos, count) !== 0) return null;
-        for (let i = 0; i < count; ++i) result[base + i] = fnv64Hex(words[2 * i], words[2 * i + 1]);
-        return true;
-      });
+    const ok = count && runAutoBatch('auto_fingerprints', operation, capacity, (hash, buffer, ptr) => {
+      const data = new Uint8Array(buffer, ptr, capacity);
+      const stride = symbols ? 3 : 2;
+      const words = new Uint32Array(buffer, ptr, count * stride);
+      let pos = words.byteLength;
+      for (let i = 0; i < (symbols ? fields.length : count); ++i) {
+        const text = symbols ? fields[i] : inputs[base+i];
+        const { read, written } = SHARED_TEXT_ENCODER.encodeInto(text, data.subarray(pos));
+        if (read !== text.length) return null;
+        words[symbols ? i : 2*i] = written;
+        pos += written;
+      }
+      if (hash(ptr, pos, count) !== 0) return null;
+      for (let i = 0; i < words.length; i += stride) {
+        result[base+i/stride] = symbols && !words[i+2] ? null : fnv64Hex(words[i], words[i+1]);
+      }
+      return true;
+    });
     if (!ok) {
-      if (strict) autoWasmRequired('auto_fingerprints', 'hex_auto_fingerprint_texts');
+      if (strict) autoWasmRequired('auto_fingerprints', operation);
       if (!count) count = 1;
-      for (let i = 0; i < count; ++i) result[base + i] = hashText(texts[base + i]);
+      for (let i = 0; i < count; ++i) result[base + i] = hashText(inputs[base + i]);
     }
     base += count;
   }
   return result;
 }
 
-// The automatic symbol index contains no bytes, instructions or CFG.
-// Preserve v4's public shape, including independent mutable evidence lists.
-// Only encoding scalar inputs and projecting the native digest happen here.
 export function symbolHashes(functions) {
-  const results=[];
-  let start=0;
-  while (start<functions.length) {
-    const rows=[];
-    let capacity=0;
-    while (start+rows.length<functions.length && rows.length<4096) {
-      const f=functions[start+rows.length];
-      const fields=[f.objc?.class ? JSON.stringify(f.objc.class) : '',
-        f.swift?.typeDescriptor ? JSON.stringify(f.swift.typeDescriptor) : '',JSON.stringify(f.size)];
-      const bytes=12+3*(fields[0].length+fields[1].length+fields[2].length);
-      if (rows.length && capacity+bytes>1048576) break;
-      if (bytes>4194304) autoWasmRequired('auto_fingerprints','symbol-size');
-      rows.push(fields);
-      capacity+=bytes;
-    }
-    const data=new Uint8Array(capacity);
-    const header=new Uint32Array(data.buffer,0,3*rows.length);
-    let pos=header.byteLength;
-    for (const [i,fields] of rows.entries()) {
-      for (const [j,text] of fields.entries()) {
-        if (!text) continue;
-        const {written}=SHARED_TEXT_ENCODER.encodeInto(text,data.subarray(pos));
-        header[3*i+j]=written;
-        pos+=written;
-      }
-    }
-    requireAutoBatch('auto_fingerprints','hex_auto_symbol_fingerprints',pos,(run,buffer,ptr)=>{
-      new Uint8Array(buffer,ptr,pos).set(data.subarray(0,pos));
-      if (run(ptr,pos,rows.length)) return null;
-      header.set(new Uint32Array(buffer,ptr,header.length));
-      return true;
-    });
-    for (let i=0;i<rows.length;++i) {
-      results.push(header[3*i+2]?fnv64Hex(header[3*i],header[3*i+1]):null);
-    }
-    start+=rows.length;
-  }
-  return results;
+  return hashTexts(functions,true,true);
 }
 
 export function symbolFingerprints(functions) {

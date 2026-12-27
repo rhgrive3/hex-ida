@@ -490,3 +490,109 @@ test('REG-WINDOW-COLUMNS: the rightmost duplicate owns the table bit and sparse 
   assert.deepEqual([...symbolWindowEnds(sym,2,1)],[24n]);
   assert.throws(()=>symbolWindowEnds(sym,2,2),{code:'AUTO_WASM_REQUIRED'});
 });
+
+test('REG-SYMBOL-DIGEST: recognize and hash the captured owner and Swift prefix in the same native page', async () => {
+  const {buildRecognitionState}=await import('../js/app.js');
+  const top=1n<<64n;
+  const controls=Array.from({length:32},(_,i)=>String.fromCharCode(i)).join('');
+  const names=['_swift_runtime','j_stub','文😺"\\\udfff::method_9','\ud800::method_01','\0::method_4',null,'A::method_8'];
+  const owners=[controls,'Hero','型\0🍊',null,'\\\b\n"\ud800','z'.repeat(4094),'Shared'];
+  const ends=[top,2n**53n+4n,2n**63n+520n,500n,64n,60n,80n];
+  const funcs=names.map((_,i)=>BigInt(i));
+  const sym={gen:1,funcs,functionCount:funcs.length,functionStartsComplete:true,
+    nameAt:a=>names[a],functionWindowBound:a=>ends[a]};
+  const fields={ownersOf(a){return a===6n ? [{className:owners[a]},{}] : [{className:owners[a]}];}};
+  const before=getWasmCallCount('auto_recognize_symbols'), digests=getWasmCallCount('auto_fingerprints');
+  const state=await buildRecognitionState({autoWasm:true,sym,fields,knowledgeLimit:0});
+  assert.equal(getWasmCallCount('auto_recognize_symbols'),before+1);
+  assert.equal(getWasmCallCount('auto_fingerprints'),digests);
+  for(const record of state.records) {
+    const a=record.address;
+    const swift=names[a]?.split('::method_');
+    const expected=fingerprintFunction({address:a,name:names[a],size:Number(ends[a]-a),
+      objc:{class:a===6n ? null : owners[a]},swift:{typeDescriptor:swift?.length===2 ? swift[0] : null}});
+    record.address=999n;
+    record.name='changed';
+    const descriptor=Object.getOwnPropertyDescriptor(record,'fingerprint');
+    assert.equal(descriptor.enumerable && descriptor.configurable,true);
+    assert.equal(Object.getPrototypeOf(record),Object.prototype);
+    assert.deepEqual(Object.getOwnPropertySymbols(record),[]);
+    Object.freeze(record);
+    assert.deepEqual(record.fingerprint,expected);
+    assert.equal(record.fingerprint,record.fingerprint);
+  }
+});
+
+test('REG-SYMBOL-DIGEST: invalid owner spans, stale flags and escaped JSON limits are rejected',async()=>{
+  const ex=getHexEngineExports({_engine:'wasm'});
+  try {
+    const p=ex.hex_engine_scratch_alloc(698);
+    const d=new Uint32Array(ex.memory.buffer,p,174);
+    const run=(length,bytes,flags=0xe0000000)=>{
+      d.fill(0);
+      d[4]=length;
+      d[5]=1;
+      new Uint16Array(ex.memory.buffer,p+696,1)[0]=65;
+      return ex.hex_auto_recognize_symbols(p,bytes,flags|1);
+    };
+    assert.notEqual(run(2<<19,698),0);
+    assert.notEqual(run((1<<19)+1,698),0);
+    assert.notEqual(run(1<<19,696),0);
+    assert.notEqual(run(0,698),0);
+    assert.notEqual(run(1<<19,698,0xa0000000),0);
+    assert.notEqual(run(1<<19,698,0xf0000000),0);
+    assert.equal(run(1<<19,698),0);
+  } finally {
+    ex.hex_engine_scratch_reset();
+  }
+  const {recognizeSymbols}=await import('../js/recognition/classifier.js');
+  const row={address:2n,windowEnd:9n,name:'\0'.repeat(240000)+'::method_1'};
+  assert.throws(()=>recognizeSymbols([row],()=>true), {code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-SYMBOL-DIGEST: preserve owner serialization order after all provider reads and keep long classes intact',async()=>{
+  const {recognizeSymbols}=await import('../js/recognition/classifier.js');
+  const events=[], long='語'.repeat(9000);
+  const rows=[{toJSON(){events.push('json');return 'Dynamic';}},long,'Ignored'].map((cls,i)=>({
+    get name(){events.push('name'+i);return 'App::method_9';},
+    get ownerCount(){events.push('count'+i);return i===2 ? 2 : 1;},
+    get address(){events.push('address'+i);return BigInt(i);},
+    get windowEnd(){events.push('end'+i);return BigInt(i+5);},
+    get objc(){events.push('owner'+i);return {class:cls};},
+  }));
+  const out=recognizeSymbols(rows,()=>true);
+  assert.deepEqual(events,[...[0,1,2].flatMap(i=>['name','count','address','end','owner'].map(k=>k+i)),'json']);
+  assert.equal(out[0].fingerprint.hash,fingerprintFunction({size:5,objc:{class:'Dynamic'},swift:{typeDescriptor:'App'}}).hash);
+  assert.equal(out[1].fingerprint.objc.class,long);
+  assert.equal(out[2].fingerprint.objc.class,null);
+  const replacement={hash:'set'};
+  const child=Object.create(out[1]);
+  child.fingerprint=replacement;
+  assert.equal(child.fingerprint,replacement);
+  assert.equal(out[1].fingerprint.objc.class,long);
+  out[1].fingerprint=replacement;
+  assert.equal(out[1].fingerprint,replacement);
+  Object.freeze(out[2]);
+  assert.throws(()=>{out[2].fingerprint=replacement;},TypeError);
+});
+
+test('REG-RECOGNITION-EVIDENCE: native suppression takes precedence over runtime import evidence',()=>{
+  const ex=getHexEngineExports({_engine:'wasm'});
+  try {
+    const p=ex.hex_engine_scratch_alloc(52);
+    const words=new Uint32Array(ex.memory.buffer,p,13);
+    words.fill(0);
+    words[0]=words[6]=127;
+    words[7]=2;
+    words[12]=0x005f006a; // "j_"
+    assert.notEqual(ex.hex_auto_recognition(p,52,2),0);
+    words[0]=128;
+    assert.notEqual(ex.hex_auto_recognition(p,52,0x80000002),0);
+    words[0]=127;
+    assert.equal(ex.hex_auto_recognition(p,52,0x80000002),0);
+    assert.equal(words[1],63);
+    assert.equal(words[7],64);
+  } finally {
+    ex.hex_engine_scratch_reset();
+  }
+});

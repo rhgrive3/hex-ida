@@ -10,6 +10,10 @@ import { goalFlags } from './auto-rank-score.js';
 
 const vendorCache = new WeakMap();
 const categoryIds = ['battle','character','purchase','item','gacha','login','ads','save','network','ranking','anticheat'];
+function cacheFor(map, key, make) {
+  if (!map.has(key)) map.set(key,new make());
+  return map.get(key);
+}
 function category(value) {
   const i = categoryIds.indexOf(value);
   return i === -1 ? 0 : 1 << i;
@@ -64,14 +68,6 @@ export function autoClassReferences(selected, program, fields) {
 function memberSource(source) {
   return source === 'cxx' ? 1 : source === 'swift' ? 2 : source == null ? 16 : 0;
 }
-// FieldDetails reserves its metadata row for native hit, strong and exact
-// bitsets. Cache one triple per spelling across preset projections.
-function putMasks(words, at, meta) {
-  if (!meta) return;
-  words[at]=meta.score;
-  words[at+1]=meta.diagFactor;
-  words[at+2]=meta.effectiveScore;
-}
 function nameMatch(iv, nameHit, propHit, strength) {
   return {
     primaryNameHit:nameHit || propHit || null,
@@ -86,8 +82,7 @@ function nameMatch(iv, nameHit, propHit, strength) {
 // REG-AUTO-CLASS-JOIN (tests/wasm-auto-rank.test.mjs). Class names
 // are opaque JS strings. Use dictionary tokens on the wire, then let the
 // engine join duplicate map rows in encounter order, including null hits.
-function categoryRows(names, entries) {
-  const rows=Array.isArray(entries) ? entries : Array.from(entries);
+function categoryRows(names, rows) {
   if (!rows.length || !names.length) return [];
   const keys=new Map();
   const ids=new Uint32Array(2+rows.length+names.length);
@@ -135,7 +130,7 @@ function ownerIndex(classes,lookup,canonical,previous) {
   const names=classes.map(cls=>cls.name || '');
   const counts=new Uint32Array(classes.length);
   const members=[], isCanonical=[], pages=[];
-  lookup.preload(names,[],[]);
+  lookup.preload(names,[],[],false);
   for (let begin=0;begin<classes.length;) {
     const first=isCanonical.length;
     let end=begin;
@@ -208,22 +203,33 @@ function projectOwners(index,column,categories) {
 // member attributes and immutable vocabulary masks. The engine determines
 // which owners need method input. Re-read mutable links for each request.
 function memberColumns(classes,begin,end,ni,lookup,canonical,adapted) {
-  const length=(end-begin)*10+ni*7;
-  if (ni>140000 || length>2097152) autoWasmRequired('auto_rank_fields','size');
-  const words=new Uint32Array(length);
-  let at=(end-begin)*10;
-  for(let i=begin;i<end;++i) {
-    const cls=classes[i];
-    words[(i-begin)*10]=cls.ivars?.length || 0;
-    for(const iv of cls.ivars || []) {
-      words[at]=memberSource(iv.source) | +canonical(iv,cls)<<2 | +adapted.has(iv)<<3 |
-        +!!iv.anonymous<<5 | typeCode(iv.type)<<8;
-      putMasks(words,at+1,lookup.fieldMasks(iv.name));
-      putMasks(words,at+4,lookup.fieldMasks(iv.property?.name));
-      at+=7;
+  if (!Number.isSafeInteger(ni) || ni<0 || ni>140000) autoWasmRequired('auto_rank_fields','size');
+  const words=new Uint32Array((end-begin)*2+ni*7);
+  let at=(end-begin)*2, observed=0;
+  function masks(row,flag,meta) {
+    if (!meta) return;
+    const {score,diagFactor,effectiveScore}=meta;
+    if (score) {
+      words[row]|=flag;
+      words[at++]=score;
+      words[at++]=diagFactor;
+      words[at++]=effectiveScore;
     }
   }
-  return words;
+  for(let i=begin;i<end;++i) {
+    const cls=classes[i];
+    words[(i-begin)*2]=cls.ivars?.length || 0;
+    for(const iv of cls.ivars || []) {
+      if (++observed>ni) autoWasmRequired('auto_rank_fields','count');
+      const row=at++;
+      words[row]=memberSource(iv.source) | +canonical(iv,cls)<<2 | +adapted.has(iv)<<3 |
+        +!!iv.anonymous<<5 | typeCode(iv.type)<<8;
+      masks(row,0x4000,lookup.fieldMasks(iv.name));
+      masks(row,0x8000,lookup.fieldMasks(iv.property?.name));
+    }
+  }
+  if (observed!==ni) autoWasmRequired('auto_rank_fields','count');
+  return words.subarray(0,at);
 }
 
 // REG-AUTO-ACCESSOR-COLUMNS (tests/wasm-auto-rank.test.mjs). A selector
@@ -240,22 +246,20 @@ function sameMethods(saved,methods) {
   return true;
 }
 function accessorColumns(classes,begin,links,lookup,cache) {
-  const total=links.length/7, result=new Uint32Array(3*total);
+  const total=links.length/3, result=new Uint32Array(3*total);
   const counts=[], fields=[], methods=[], pending=[], groups=[];
   const pool=new Map([['',0]]), selectors=[], offsets=[0,0];
   function intern(text) {
     if (!text) return 0;
-    let id=pool.get(text);
-    if (id===undefined) {
-      id=pool.size;
-      pool.set(text,id);
-      offsets.push(offsets[id]+text.length);
-    }
-    return id;
+    const known=pool.get(text);
+    if (known!==undefined) return known;
+    offsets.push(offsets[pool.size]+text.length);
+    pool.set(text,pool.size);
+    return pool.size-1;
   }
   const column=lookup.column;
   for(let i=0;i<total;) {
-    const cls=classes[begin+links[7*i]], group=links[7*i+5];
+    const cls=classes[begin+(links[3*i]&1023)], group=links[3*i]>>>10;
     if (!cls || !group || group>total-i) autoWasmRequired('auto_rank_accessors','group');
     const methodsOfClass=cls.methods || [];
     const list=Array.isArray(methodsOfClass) ? methodsOfClass : Array.from(methodsOfClass);
@@ -270,7 +274,7 @@ function accessorColumns(classes,begin,links,lookup,cache) {
     }
     const first=i, start=pending.length;
     for(;i<first+group;++i) {
-      const slot=links[7*i+1], iv=cls.ivars[slot], p=iv.property;
+      const slot=links[3*i+1]&0x3ffff, iv=cls.ivars[slot], p=iv.property;
       const row=saved.rows[slot];
       if (row && row.name===iv.name && row.prop===p?.name && row.get===p?.getter && row.set===p?.setter) {
         result[3*first]=saved.hits[column-1];
@@ -283,17 +287,17 @@ function accessorColumns(classes,begin,links,lookup,cache) {
       }
     }
     if (pending.length===start) continue;
-    groups.push({cls,saved,first});
+    groups.push({cls,saved,first,start});
     counts.push(pending.length-start,list.length);
     for(let j=0;j<list.length;++j) {
       const text=saved.selectors[j] || '';
       selectors.push(text);
-      methods.push(intern(text),saved.defined[j],0);
+      methods.push(2*intern(text)+saved.defined[j],0);
     }
   }
   const ni=pending.length;
   if (!ni) return result;
-  const start=counts.length+fields.length+methods.length+offsets.length;
+  const start=counts.length+fields.length+3*selectors.length+offsets.length;
   const size=4*start+2*offsets.at(-1);
   if(!Number.isSafeInteger(size) || size>8388608) autoWasmRequired('auto_rank_accessors','size');
   // An otherwise valid full-size packet may lack room for all 32 counters.
@@ -301,7 +305,7 @@ function accessorColumns(classes,begin,links,lookup,cache) {
   const prefix=size+groups.length*32<=8388608 ? groups.length*32 : 0;
   const bytes=size+prefix;
   lookup.preload([],selectors,[]);
-  for(let i=0;i<selectors.length;++i) methods[3*i+2]=lookup.selectorMask(selectors[i]);
+  for(let i=0;i<selectors.length;++i) methods[2*i+1]=lookup.selectorMask(selectors[i]);
   const chars=new Uint16Array(offsets.at(-1));
   for(const [text,id] of pool) {
     for(let j=0;j<text.length;++j) chars[offsets[id]+j]=text.charCodeAt(j);
@@ -310,27 +314,23 @@ function accessorColumns(classes,begin,links,lookup,cache) {
     const data=new Uint32Array(buffer,ptr+prefix,start);
     data.set(counts);
     data.set(fields,counts.length);
-    data.set(methods,counts.length+fields.length);
+    data.set(methods,counts.length+fields.length+selectors.length);
     data.set(offsets,start-offsets.length);
     new Uint16Array(buffer,ptr+prefix+start*4,chars.length).set(chars);
-    const mode=prefix ? 0xa0000003 : 0x80000000|column<<24;
-    if(run(ptr,bytes,groups.length,ni,selectors.length,pool.size,mode,0,0)!==ni) return null;
+    if(run(ptr,bytes,groups.length,ni,selectors.length,pool.size,0xa0000004,prefix ? 0 : column,0)!==ni) return null;
     return {hits:new Uint8Array(buffer,ptr,prefix).slice(),rows:data.slice(counts.length,counts.length+3*ni)};
   });
-  for(let j=0,at=0;j<groups.length;++j) {
-    const {cls,saved,first}=groups[j];
+  for(let j=0;j<groups.length;++j) {
+    const {cls,saved,first,start}=groups[j];
     if (prefix) {
       saved.hits=hits.subarray(j*32,j*32+32);
       cache.set(cls,saved);
     }
-    result[3*first]=prefix ? saved.hits[column-1] : rows[3*at];
-    at+=counts[2*j];
+    result[3*first]=prefix ? saved.hits[column-1] : rows[3*start];
   }
   for(let j=0;j<ni;++j) {
     const {i,slot,saved,name,prop,get,set}=pending[j];
-    const getter=rows[3*j+1], setter=rows[3*j+2];
-    result[3*i+1]=getter;
-    result[3*i+2]=setter;
+    const getter=result[3*i+1]=rows[3*j+1], setter=result[3*i+2]=rows[3*j+2];
     if (prefix) saved.rows[slot]={name,prop,get,set,getter,setter};
   }
   return result;
@@ -343,11 +343,7 @@ export function autoFieldCandidates(goal, fields, lookup, categoryEntries, categ
     autoWasmRequired('auto_rank_fields','preset');
   }
   const all=Array.from(fields.classes.values());
-  let indexes=investigations.get(lookup.investigation);
-  if (!indexes) {
-    indexes=new WeakMap();
-    investigations.set(lookup.investigation,indexes);
-  }
+  const indexes=cacheFor(investigations,lookup.investigation,WeakMap);
   const index=ownerIndex(all,lookup,canonical,indexes.get(fields));
   indexes.set(fields,index);
   const categoriesByClass=mapCategories(index,categoryEntries);
@@ -355,13 +351,13 @@ export function autoFieldCandidates(goal, fields, lookup, categoryEntries, categ
   const order=projectOwners(index,lookup.column,categories);
   const classes=order.map(i=>all[i]);
   const names=order.map(i=>index.names[i]);
+  // REG-OWNER-COLUMNS (tests/wasm-auto-rank.test.mjs). A same-size
+  // category edit can expose a previously unseen owner. Warm the exact
+  // projected names in the current investigation before reading scope.
+  lookup.preloadScopes?.(names);
   const vendors = vendorsOf(fields, {autoWasm:true});
   // REG-AUTO-VENDOR-EDIT. Reuse only hits from the same native training result.
-  let cache = vendorCache.get(vendors);
-  if (!cache) {
-    cache = new Map();
-    vendorCache.set(vendors, cache);
-  }
+  const cache=cacheFor(vendorCache,vendors,Map);
   const missing = [...new Set(names.filter(name => !cache.has(name)))];
   const hits = autoVendorBatch(missing,vendors);
   missing.forEach((name,i) => cache.set(name,hits[i]));
@@ -378,30 +374,30 @@ export function autoFieldCandidates(goal, fields, lookup, categoryEntries, categ
       nm+=cls.methods?.length || 0;
     }
     const words=memberColumns(classes,begin,end,ni,lookup,canonical,adapted);
-    const groupSize=(end-begin)*10;
-    for (let ci = begin; ci < end; ++ci) {
-      const cls = classes[ci], name = names[ci], group=(ci-begin)*10;
-      words[group+2]=memberSource(cls.source) | +(!!cls.classIdentity && cls.classIdentity.kind!=='named')<<6;
-      words[group+3]=encodeVendor(cache.get(name));
-      words[group+4]=category(categoriesByClass[order[ci]]?.category);
-      words[group+5]=+!!lookup.text(name);
+    const nc=end-begin;
+    for (let ci=begin;ci<end;++ci) {
+      const cls=classes[ci], name=names[ci];
+      words[2*(ci-begin)+1]=memberSource(cls.source) | +(!!cls.classIdentity && cls.classIdentity.kind!=='named')<<6 |
+        encodeVendor(cache.get(name))<<8 | category(categoriesByClass[order[ci]]?.category)<<12 | +!!lookup.text(name)<<23;
     }
-    const bytes=words.byteLength, column=lookup.column, want=lookup.want;
-    const data = requireAutoBatch('auto_rank_members','hex_auto_rank_fields',bytes,(run,buffer,ptr) => {
-      const io=new Uint32Array(buffer,ptr,words.length);
-      io.set(words);
-      const result=run(ptr,bytes,end-begin,ni,0,0,flags | 0x80c00000 | column<<24,want,categories);
-      if (result<0 || (result&255)!==(192|column) || (result>>>8)>ni) return null;
-      return io.slice(groupSize,groupSize+(result>>>8)*7);
+    // REG-FIELD-LINKS. Empty vocabulary triples do not cross the bridge.
+    // The engine expands into the existing allocation, then compacts hits.
+    const size=10*nc+7*ni, masks=(words.length-2*nc-ni)/3, column=lookup.column, want=lookup.want;
+    const data=requireAutoBatch('auto_rank_members','hex_auto_rank_fields',4*size,(run,buffer,ptr)=>{
+      const io=new Uint32Array(buffer,ptr,size);
+      io.set(words,size-words.length);
+      const result=run(ptr,4*size,nc,ni,masks,0,flags | 0xc0c00000 | column<<24,want,categories);
+      if (result<0 || (result&255)!==(224|column) || (result>>>8)>ni) return null;
+      return io.slice(0,3*(result>>>8));
     });
     const methods=data.length ? accessorColumns(classes,begin,data,lookup,index.methods) : null;
     let previous=-1, ctx;
-    for (let pos=0, mi=0;pos<data.length;pos+=7,mi+=3) {
-      const ci=data[pos], i=data[pos+1], output=data[pos+2], cls=classes[begin+ci], iv=cls.ivars[i];
+    for (let pos=0;pos<data.length;pos+=3) {
+      const ci=data[pos]&1023, i=data[pos+1]&0x3ffff, output=data[pos+1]>>>18, cls=classes[begin+ci], iv=cls.ivars[i];
       if (previous!==ci) {
         const name=names[begin+ci], info=cls.source==='cxx' ? null : categoriesByClass[order[begin+ci]] || null;
         ctx={info,category:info?.category || null,categoryHit:!!(output&256),
-          nameHit:output&64 ? lookup.text(name) : null,siblings:data[pos+6],selectors:methods[mi],
+          nameHit:output&64 ? lookup.text(name) : null,siblings:data[pos+2],selectors:methods[pos],
           strings:cls.source==='cxx' ? 0 : classHits.get(name) || 0,vendor:cache.get(name),
           vendorConflict:!!(output&128),peripheralPurposeScope:!!(lookup.scope(name)&32)};
         previous=ci;
@@ -411,9 +407,9 @@ export function autoFieldCandidates(goal, fields, lookup, categoryEntries, categ
       const nameHit = output&16 ? lookup.field(iv.name) : null, propHit = output&32 ? lookup.field(iv.property.name) : null;
       const key = cxx ? iv.key : source === 'objc' ? cls.name+'#'+iv.offset+'#'+iv.name
         : iv.key || source+':'+cls.name+'#'+(iv.offset ?? i)+'#'+iv.name;
-      const accessors = {getter:cls.methods?.[methods[mi+1]-1] || null, setter:cls.methods?.[methods[mi+2]-1] || null};
+      const accessors = {getter:cls.methods?.[methods[pos+1]-1] || null, setter:cls.methods?.[methods[pos+2]-1] || null};
       raw.push({key,source,cls,iv,cxx,swift,nameHit,propHit,
-        nameMatch:nameMatch(iv,nameHit,propHit,data[pos+4]), fit:fits[data[pos+3]],ctx,accessors,
+        nameMatch:nameMatch(iv,nameHit,propHit,output>>>11), fit:fits[(output>>>9)&3],ctx,accessors,
         ...lookup.describe(iv.name)});
     }
     begin=end;

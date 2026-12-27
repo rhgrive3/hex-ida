@@ -1,7 +1,7 @@
 // @ts-check
 // Automatic counterpart of the standalone xref linker. The suite injects
 // scanConstRefs so both modes use the same chunked ARM64 scanner.
-import { requireAutoBatch, autoWasmRequired } from '../core/wasm-auto-batch.js';
+import { requireAutoBatch, autoWasmRequired, withOwnerTable } from '../core/wasm-auto-batch.js';
 import { address, autoIndices, orderedAddresses as ordered, siteResolver, sortObjects } from './auto-structure-wasm.js';
 
 const WIDTH=16384;
@@ -220,28 +220,54 @@ function link(opts, scan) {
   const last=new Uint32Array(intervals.length);
   const stats={functionsInput:funcs.length,functionsLinked:0,vtableLinks:0,constTableLinks:0,
     scannedInsns:summary[0],truncated:!!summary[1]};
-  const resolve=siteResolver(funcs,0n);
-  let methodLinks=0;
+  const resolve=funcs.length>196608 ? siteResolver(funcs,0n) : null;
+  let methodLinks=0, resident;
   function flush() {
-    const hits=[];
+    // REG-XREF-RESIDENT. Snapshot on first use, before borrowing memory.
+    // The mirror lets an intervening provider query evict the entire
+    // table without losing tag order or constant-table cursors.
+    if (!resolve && !resident) {
+      const keys=new BigUint64Array(funcs.length*2);
+      for (let i=0;i<funcs.length;i++) {
+        keys[2*i]=funcs[i].start;
+        keys[2*i+1]=funcs[i].end ?? 0n;
+      }
+      const data=new Uint32Array(funcs.length+1+last.length);
+      data[funcs.length]=last.length;
+      resident={rows:new Uint32Array(keys.buffer),data};
+    }
+    const hits=resident ? sites : [];
     const words=new Uint32Array(4+4*sites.length);
+    const pairs=new BigUint64Array(words.buffer);
     words.set([stats.vtableLinks,methodLinks,stats.constTableLinks]);
-    resolve(sites,(_addr,hit,_found,index)=>{
-      const p=4+4*hits.length, sources=hit.bases;
+    function pack(p,hit) {
+      const sources=hit.bases;
       const payload=sources ? +!!sources[0] | +!!sources[1]<<1 | +!!sources[2]<<2 : hit.table?.key ?? 0;
-      words[p]=index;
-      words[p+1]=linked.get(index)?.tags ?? 0;
       words[p+2]=hit.type | payload<<2;
       words[p+3]=hit.table?.kind ?? 0;
+    }
+    if (resolve) resolve(sites,(_off,hit,_found,index)=>{
+      const p=4+4*hits.length;
+      words[p]=index;
+      words[p+1]=linked.get(index)?.tags ?? 0;
+      pack(p,hit);
       hits.push(hit);
     });
-    sites.length=0;
+    else for (let i=0;i<sites.length;++i) {
+      pairs[2+2*i]=sites[i].off;
+      pack(4+4*i,sites[i].hit);
+    }
     const n=hits.length;
-    if (!n) return;
-    // REG-XREF-COMPACT. The native index, scratch bitmap and rejected
-    // duplicate rows never cross back to the host.
+    if (!n) { sites.length=0; return; }
     const size=4*(5+11*n+last.length);
-    const data=requireAutoBatch('auto_xref','hex_auto_xref',size,(run,memory,ptr)=>{
+    const data=resident ? withOwnerTable(resident,words.byteLength,22,(run,memory,ptr,offset)=>{
+      const rows=new Uint32Array(memory,ptr+offset,words.length);
+      rows.set(words);
+      if (run(ptr,offset+words.byteLength,22,n,funcs.length) || rows[3]>n) return null;
+      return rows.slice(0,4+4*rows[3]);
+    },true) : requireAutoBatch('auto_xref','hex_auto_xref',size,(run,memory,ptr)=>{
+      // Oversized tables use paged native resolution and the existing
+      // ordinal packet. No range or cursor exceeds the scratch budget.
       const rows=new Uint32Array(memory,ptr,size/4);
       rows.set(words.subarray(0,4+4*n));
       rows.set(last,5+11*n);
@@ -252,9 +278,14 @@ function link(opts, scan) {
     stats.vtableLinks=data[0];
     methodLinks=data[1];
     stats.constTableLinks=data[2];
-    for (let p=4;p<data.length;p+=3) {
-      const i=data[p], hit=hits[i], index=words[4+4*i];
-      if (!hit) autoWasmRequired('auto_xref','hex_auto_xref');
+    for (let pos=4;pos<data.length;pos+=resident ? 4 : 3) {
+      const i=data[pos], p=resident ? pos+1 : pos;
+      const hit=resident ? hits[i]?.hit : hits[i], index=resident ? data[p] : words[4+4*i];
+      if (!hit || index>=funcs.length) autoWasmRequired('auto_xref','hex_auto_xref');
+      if (resident) {
+        resident.data[index]=data[p+1];
+        if (hit.table) resident.data[funcs.length+1+hit.table.key]=index+1;
+      }
       let entry=linked.get(index);
       if (!entry) {
         entry={...funcs[index],vtableRefs:[],constTableRefs:[]};
@@ -272,6 +303,7 @@ function link(opts, scan) {
         entry.cxxClass={...hit.info,baseClassNames:(hit.bases[data[p+2]] || []).slice()};
       }
     }
+    sites.length=0;
   }
   function queue(addr, hit) {
     const off=vaOf(addr);
@@ -303,7 +335,7 @@ function link(opts, scan) {
     scan(code,text,summary[0],intervals,(i,table)=>{
       const pc=text+4n*BigInt(i);
       queue(pc,{type:3,table,pc});
-    });
+    },()=>WIDTH-sites.length);
   }
   if (sites.length) flush();
   const byFunction={};

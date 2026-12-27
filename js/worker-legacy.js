@@ -78,7 +78,7 @@ const cancelledRequests = new Set();          // "${epoch}:${id}"
 const requestKey = (epoch, id) => `${epoch}:${id}`;
 
 const blocks = new Map();             // blockIndex -> Uint8Array (insertion-ordered LRU)
-const blockInflight = new Map();       // blockIndex -> { epoch, file, promise }
+const blockInflight = new Map();       // blockIndex or field window key -> { epoch, file, promise }
 
 /* ── Messaging ──────────────────────────────────────────────── */
 
@@ -481,6 +481,21 @@ async function readRange(offset, length) {
     bi++;
   }
   return written === length ? out : out.subarray(0, written);
+}
+
+const fileReadRange = readRange;
+async function readFieldWindow(offset, length) {
+  if (readRange !== fileReadRange) return readRange(offset, length);
+  // REG-FIELD-STREAM (tests/scan-parallel-equivalence.test.mjs): two
+  // concurrent verifications must share a pending 1 MiB read just like
+  // getBlock, without retaining its bytes or sharing across file opens.
+  const key = `field:${offset}:${length}`;
+  const pending = blockInflight.get(key);
+  if (pending && pending.epoch === currentEpoch && pending.file === file) return pending.promise;
+  const entry = { epoch: currentEpoch, file, promise: readScanBlock(offset, length) };
+  blockInflight.set(key, entry);
+  try { return await entry.promise; }
+  finally { if (blockInflight.get(key) === entry) blockInflight.delete(key); }
 }
 
 async function getBlock(bi) {
@@ -3246,12 +3261,24 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
       }
     }
   }
+  function cancelledResult() {
+    return pages ? packet(true, false, false)
+      : { results: firstOf(), groups: groupsOf(), cancelled: true, capped: false, complete: false };
+  }
+  // REG-FIELD-STREAM (tests/scan-parallel-equivalence.test.mjs): a 6 MiB
+  // pass used to evict every block needed by a repeat capped at 4 MiB.
+  // Keep the prefix that fits the LRU, stream later windows without a
+  // concatenation copy, and never bypass a virtual readRange source.
+  const cacheBytes = state ? BLOCK_CACHE * BLOCK_BYTES - num(region.fileOffset) % BLOCK_BYTES : 0;
   let pos = 0;
   while (pos < total && !allFull()) {
-    if (cancelled(requestId, epoch)) return pages ? packet(true, false, false)
-      : { results: firstOf(), groups: groupsOf(), cancelled: true, capped: false, complete: false };
+    if (cancelled(requestId, epoch)) return cancelledResult();
     const wantBytes = Math.min(SCAN_BLOCK, total - pos);
-    const blk = await readRange(region.fileOffset + BigInt(pos), wantBytes);
+    const reader = state && pos + wantBytes > cacheBytes ? readFieldWindow : readRange;
+    const blk = await reader(region.fileOffset + BigInt(pos), wantBytes);
+    // REG-FIELD-STREAM: cancellation during the last four bytes must
+    // discard the pending hit even when there is no next loop iteration.
+    if (state && cancelled(requestId, epoch)) return cancelledResult();
     if (blk.length < 4) break;
     const words = Math.floor(blk.length / 4);
     const bytes = blk.byteOffset % 4 ? blk.slice() : blk;
@@ -3299,6 +3326,7 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
     scanProgress(requestId, epoch, pos, total, found);
     await yieldToQueue();
   }
+  if (state && cancelled(requestId, epoch)) return cancelledResult();
   const capped = state ? !!state[5] : Array.from(wanted.values()).some((s) => s.out.length >= cap);
   const complete = pos >= total && !capped;
   if (pages) return packet(false, capped, complete);

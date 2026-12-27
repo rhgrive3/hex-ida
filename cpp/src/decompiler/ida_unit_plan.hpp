@@ -256,4 +256,61 @@ int32_t unitPlan(Arena& a,Row* rows,U n) {
   }
   return 0;
 }
+
+// REG-IDA-UNIT-MASK (tests/wasm-pseudoc-batch.test.mjs). Op 23 accepts
+// unmasked source. A brace inside puts("}") cannot end a function. Keep
+// mask_impl's placeholder numbering but discard each row's literal spans.
+int32_t maskedUnitPlan(Arena& a,Row* rows,U n) {
+  constexpr U Object=32,ExplicitIndent=64;
+  U minIndent=~0u;
+  bool objects=false;
+  HexIdaSpan spans[256];
+  for (U i=0;i<n;++i) {
+    auto& row=rows[i];
+    objects|=(row.flags&Object)!=0;
+    Str t=row.text;
+    U start=0,end=t.n,columns=0;
+    bool tab=false,allman=true;
+    // REG-IDA-UNIT: trim the same whitespace as String.trim before
+    // rejecting embedded NBSP. Each non-ASCII space is one UTF-16 unit.
+    while (start<end) {
+      char c=t.p[start];
+      if (is_ws(c)) ++start;
+      else if (uint8_t(c)==0xc2 && end-start>=2 && has_non_ascii_ws(t.p+start,2)) start+=2;
+      else if (uint8_t(c)>=0xe0 && end-start>=3 && has_non_ascii_ws(t.p+start,3)) start+=3;
+      else break;
+      columns+=c=='\t'?4u:1u;
+      tab|=c=='\t';
+      allman&=c==' ' || c=='\t';
+    }
+    while (start<end) {
+      if (is_ws(t.p[end-1])) --end;
+      else if (uint8_t(t.p[end-1])<128) break;
+      else if (end-start>=2 && has_non_ascii_ws(t.p+end-2,2)) end-=2;
+      else if (end-start>=3 && uint8_t(t.p[end-3])>=0xe0 && has_non_ascii_ws(t.p+end-3,3)) end-=3;
+      else break;
+    }
+    t=sub(t,start,end);
+    if (columns && !tab && t.n && columns<minIndent) minIndent=columns;
+    row.flags&=~Object;
+    if (start && allman && eq(t,"{")) row.flags|=32;
+    if (!(row.flags&ExplicitIndent)) row.flags|=columns<<7;
+    if (!t.n) row.flags|=2;
+    HexIdaMaskOut meta{};
+    int32_t status=hex_ida_mask(t.p,t.n,a.data+a.pos,a.cap-a.pos,spans,256,&meta);
+    if (status<0) return -1;
+    if (status) {
+      if (has_non_ascii_ws(t.p,t.n)) return -1;
+      t={a.data+a.pos,meta.code_len};
+      a.pos+=meta.code_len;
+    }
+    row.text=t;
+  }
+  const U unit=!objects && minIndent==2?2:4;
+  for (U i=0;i<n;++i) {
+    U& flags=rows[i].flags;
+    if (!(flags&ExplicitIndent)) flags=(flags&63)|(((flags>>7)/unit)<<8);
+  }
+  return unitPlan(a,rows,n);
+}
 } // namespace ida_cleanup

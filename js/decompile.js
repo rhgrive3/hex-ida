@@ -9,6 +9,7 @@ import { withholdUnmodeledArm64SimdConversion } from './analysis/arm64-simd-conv
 import { optimizeSemanticDecompilation } from './decompiler/pipeline.js';
 import {
   getEngineMode,
+  isObjcMethodSymbol,
   isWasmEngineAvailable,
   isObjcMsgSendStubName,
   recordFallback,
@@ -27,6 +28,7 @@ import { applyWasmUserOverlay, hasOverlayWork, nativeOverlayOptions } from './de
 import { blocksWithoutDirectEntry } from './expr.js';
 import { knownCallSignature } from './decompiler/call-prototypes.js';
 import { liftArm64ControlEffects } from './targets/architecture/arm64/effects/control.js';
+import { DARWIN_SWIFT_ARM64_ABI } from './targets/abi/index.js';
 export { optimizeSemanticDecompilation } from './decompiler/pipeline.js';
 
 export * from './decompile-base.js';
@@ -513,6 +515,7 @@ function tryWasmDecompile(model, opts) {
     const overlay = nativeOverlayOptions(opts,baseAddr);
     const overlayActive = hasOverlayWork(overlay);
     const wasmRes = wasmDecompileX86_64Function({
+      autoWasm: !!opts?.autoWasm,
       bytes,
       baseAddr,
       funcName,
@@ -565,6 +568,20 @@ function tryWasmDecompile(model, opts) {
     recordFallback('decompile:missing_arm64_words');
     return { result: null, fallbackReason: 'missing_arm64_words' };
   }
+  // REG-SWIFT-MODEL-ABI (wasm-first-migration.test.mjs): ADDs from X20 and
+  // X22 need swift_self and swift_async when the model carries the Swift ABI.
+  // A plain symbol or an adapter ID alone cannot prove those inputs. Keep any
+  // explicit convention authoritative, including for the RET X0 guard below.
+  const functionPrototype = opts?.functionPrototype ?? model?.functionPrototype ?? null;
+  if (opts?.autoWasm === true && !isArm64Ilp32 && opts.abiAdapter == null &&
+      functionPrototype?.callingConvention == null && functionPrototype?.convention == null && functionPrototype?.cc == null) {
+    const adapter = model?.abiAdapter;
+    if (adapter === DARWIN_SWIFT_ARM64_ABI ||
+        (adapter?.supported === true && adapter.id === DARWIN_SWIFT_ARM64_ABI.id &&
+         adapter.registryPlugin === DARWIN_SWIFT_ARM64_ABI)) {
+      opts = { ...opts, abiAdapter: DARWIN_SWIFT_ARM64_ABI };
+    }
+  }
   if (opts?.cxxEvidence && !scopedArm64CxxEvidence(opts.cxxEvidence, baseAddr)) {
     opts = { ...opts, cxxEvidence: null };
   }
@@ -572,6 +589,7 @@ function tryWasmDecompile(model, opts) {
   const overlayActive = hasOverlayWork(overlay);
   const pointerSizeBytes = isArm64Ilp32 ? 4 : 8;
   const wasmArgs = {
+    autoWasm: !!opts?.autoWasm,
     words,
     baseAddr,
     funcName,
@@ -583,14 +601,19 @@ function tryWasmDecompile(model, opts) {
     readBytes: opts?.readBytes ?? model?.readBytes ?? null,
     fileBytes: opts?.fileBytes ?? model?.fileBytes ?? null,
     sections: opts?.sections ?? model?.sections ?? null,
-    functionPrototype: opts?.functionPrototype ?? model?.functionPrototype ?? null,
+    functionPrototype,
     abiAdapter: opts?.abiAdapter ?? null,
     allowLinkedStorageDisplay: opts?.allowLinkedStorageDisplay === true,
     globalDataDisplay: opts?.globalDataDisplay === true,
     dwarfLinkedGpCalls: opts?.allowLinkedStorageDisplay === true ? opts?.dwarfLinkedGpCalls ?? null : null,
     dwarfGlobals: opts?.dwarfGlobals ?? model?.dwarfGlobals ?? null,
     userOverlayOpts: overlayActive ? overlay : null,
-    allowGeneralObjcWasm: opts?.allowGeneralObjcWasm === true || opts?.objcSyntax === 'c',
+    // REG-AUTO-OBJC-C (issue-bainary-L6-decompiler.test.mjs): -[Foo count]
+    // produces valid native C without an id typedef. Opt into that output
+    // only for complete method names when automatic mode has no override.
+    allowGeneralObjcWasm: opts?.allowGeneralObjcWasm === true || opts?.objcSyntax === 'c'
+      || (opts?.autoWasm === true && opts.allowGeneralObjcWasm == null && opts.objcSyntax == null
+        && isObjcMethodSymbol(funcName) && (!funcName.includes(':') || funcName.endsWith(':]'))),
   };
   const identityOverlay = witnessedArm64RetX0Overlay(
     words, baseAddr, arch, isArm64Ilp32, wasmArgs.functionPrototype, opts);
@@ -599,6 +622,12 @@ function tryWasmDecompile(model, opts) {
   let wasmRes = identityOverlay
     ? wasmDecompileArm64Function({ ...wasmArgs, functionPrototype: null, userOverlayOpts: identityOverlay })
     : null;
+  // #10195 (wasm-first-migration.test.mjs): a witnessed RET X0 needs its
+  // input binding. Do not silently discard a rejected automatic overlay.
+  if (identityOverlay && opts?.autoWasm) {
+    if (!wasmRes) autoWasmRequired('decompile', 'wasm_rejected');
+    if (!wasmRes.userContextApplied) autoWasmRequired('user_context', 'native_overlay');
+  }
   if (!wasmRes?.userContextApplied) wasmRes = wasmDecompileArm64Function(wasmArgs);
   if (!wasmRes) return { result: null, fallbackReason: 'wasm_rejected' };
   if (checkAbort()) {
@@ -720,7 +749,7 @@ function tryWasmDecompile(model, opts) {
  */
 export function arm64CodeBreaks(words, baseAddr, options = {}) {
   if (words.length && getEngineMode(options)!=='js') {
-    const mask=wasmDiscoveryDecisions(Uint32Array.from(words),19,words.length);
+    const mask=wasmDiscoveryDecisions(words instanceof Uint32Array ? words : Uint32Array.from(words),19,words.length);
     if (mask) {
       const addresses=[];
       for (let i=0;i<mask.length;++i) if (mask[i]) addresses.push(baseAddr+BigInt(i*4));
