@@ -738,6 +738,60 @@ async function largeList() {
   await close();
 }
 
+// #10214: the last function has no following start. The sample's final
+// NOP belongs to the analysis window, but lies outside the proven body.
+async function lastFunctionInspector(page) {
+  await page.setViewportSize({ width: 768, height: 1024 });
+  await pseudocode(page, '_main');
+  await page.locator('#ui-function-panel-assembly-tab').tap();
+  const main = await address(page, '_main');
+  const site = 0x1000004fcn;
+  const tap = async suffix => {
+    await page.locator('#rows .c-addr').filter({ hasText: '100000' + suffix }).tap();
+    await page.locator('.nt-ins-facts dd').first().filter({ hasText: '100000' + suffix }).waitFor();
+  };
+  const pseudo = page.locator('.nt-ins-action[data-action="pseudo"]');
+  await tap('4D0');
+  await tap('4FC');
+  assert.equal(new URL(page.url()).hash, '#/code/' + main);
+  assert.equal(await page.evaluate(addr => window.__app.symbols.functionStartAt(addr), site), null);
+  await pseudo.tap();
+  await page.waitForURL(url => url.hash === `#/function/${main}/pseudocode?addr=${site}`);
+  await page.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
+
+  // Keep the entire sample visible for the padding control, independent
+  // of how a partly visible final listing row is clipped (#10210).
+  await page.setViewportSize({ width: 768, height: 1900 });
+  await go(page, '/code/' + main);
+  await tap('538');
+  const refused = page.locator('.toast').filter({ hasText: '関数を特定できません' });
+  await pseudo.tap();
+  await refused.waitFor();
+  assert.equal(new URL(page.url()).hash, '#/code/' + main);
+  await refused.waitFor({ state: 'detached' });
+  await tap('4FC');
+  await page.evaluate(() => {
+    const api = window.__app.analysisQueries;
+    const original = api.function.bind(api);
+    api.function = async (...args) => {
+      const result = await original(...args);
+      if (!window.holdProof) return { ...result, completeness: 'partial' };
+      return new Promise(resolve => {
+        window.releaseProof = () => resolve(result);
+      });
+    };
+  });
+  await pseudo.tap();
+  await refused.waitFor();
+  assert.equal(new URL(page.url()).hash, '#/code/' + main);
+  await page.evaluate(() => { window.holdProof = true; });
+  await pseudo.tap();
+  await page.waitForFunction(() => !!window.releaseProof);
+  await tap('4D0');
+  await page.evaluate(() => { window.releaseProof(); });
+  assert.equal(new URL(page.url()).hash, '#/code/' + main, 'late proof cannot change the selection');
+}
+
 // The pane below the code explains one line and acts on that line.
 async function inspector() {
   const { page, close } = await open(1440, 620);
@@ -812,6 +866,7 @@ async function inspector() {
     await tablet.page.locator('.nt-column[data-column="priority"][aria-pressed="true"]').waitFor();
     assert.equal(await tablet.page.locator('.ui-explorer-sort').evaluate((node) => node.value), 'priority');
   });
+  await check('tablet: #10214: the inspector needs a proven instruction in the open function', () => lastFunctionInspector(tablet.page));
   await tablet.close();
 }
 
