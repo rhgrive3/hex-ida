@@ -52,7 +52,7 @@ const hex = (value) => {
 };
 const bytesHex = (bytes) => Array.from(bytes || [], (b) => Number(b).toString(16).padStart(2, '0').toUpperCase()).join(' ');
 
-function nameAt(app, addr, savedName = '') {
+function nameAt(app, addr, savedName = '', indexRow = null) {
   try {
     const sym = app?.symbols?.nameAt?.(addr);
     if (sym) return sym;
@@ -62,7 +62,10 @@ function nameAt(app, addr, savedName = '') {
     const semName = sem?.nameEn || sem?.naming?.nameEn
       || (sem?.confidence !== 'low' && sem?.labelJa)
       || (sem?.naming?.confidence !== 'low' && sem?.naming?.labelJa);
-    if (semName) return semName;
+    // REG-REPORT-GUESSES (tests/investigation-report.test.mjs): two
+    // processData guesses need distinct sub_A / sub_B anchors in the index.
+    if (semName && indexRow) indexRow.inferred = caption(semName);
+    else if (semName) return semName;
     return savedName || `sub_${addr.toString(16).toUpperCase()}`;
   } catch {
     return savedName || hex(addr);
@@ -143,7 +146,9 @@ function collectIndex(app, { recorded, references, partialReferences }) {
   for (let i = 0; hasFunctions && i < Math.min(starts.length, FUNCTION_LIMIT); i++) {
     const addr = address(starts[i]);
     if (addr == null) { partialFunctions = true; continue; }
-    functions.push({ addr, text: caption(nameAt(app, addr)) });
+    const row = { addr, text: '' };
+    row.text = caption(nameAt(app, addr, '', row));
+    functions.push(row);
   }
   // Place already recorded references and Explorer hits before a bounded
   // sample. A function's deep-analysis text carries no string address.
@@ -387,7 +392,10 @@ function indexSections(index, ja) {
   const add = (section, title, column, unavailable) => {
     const notes = [];
     const count = section.total == null ? '' : ` (${section.rows.length})`;
-    sections.push({ heading: title + count, column, notes, rows: section.rows });
+    const rows = section.rows.map(row => row.inferred
+      ? { ...row, text: row.text + L(`（推定名：${row.inferred}）`, ` (inferred name: ${row.inferred})`, ja) }
+      : row);
+    sections.push({ heading: title + count, column, notes, rows });
     if (section.partial) notes.push(L('索引は一部のみです。', 'Partial index.', ja));
     if (section.total == null) { notes.push(unavailable); return; }
     if (section.prioritized && section.omitted) notes.push(L(

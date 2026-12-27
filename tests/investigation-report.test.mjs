@@ -709,3 +709,17 @@ test('a renamed function still identifies the same explicit pinned claim at its 
     assert.equal(model.partialFindings, false);
   }
 });
+
+test('REG-REPORT-GUESSES: repeated inferred roles keep distinct listing identifiers', () => {
+  const app = {
+    symbols: { funcs: [10n, 11n, 12n], nameAt: a => a === 12n ? 'savedName' : null },
+    v6Workbench: { getSemanticName: () => ({ nameEn: 'processData', confidence: 'high' }) },
+  };
+  const model = collectReport(app);
+  assert.deepEqual(model.index.functions.rows.map(r => r.text), ['sub_A', 'sub_B', 'savedName']);
+  for (const render of [reportMarkdown, reportHtml]) for (const ja of [true, false]) {
+    const out = render(model, { ja }).replaceAll('\\', '');
+    for (const id of ['sub_A','sub_B']) assert.ok(out.includes(id + (ja ? '（推定名：processData）' : ' (inferred name: processData)')));
+    assert.equal(out.split('processData').length, 3);
+  }
+});
