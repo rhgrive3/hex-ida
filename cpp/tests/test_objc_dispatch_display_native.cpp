@@ -224,10 +224,46 @@ void cfstring() {
   assert(hex_engine_user_ctx_set_objc_slots(slot, sizeof(slot), 0) == HEX_OK);
   assert(emit("entry", words).find("unk_4020 /* @\"AppController\" */") != std::string::npos);
   assert(emit("entry", words, HEX_EMIT_FLAG_NONE).find("AppController") == std::string::npos);
+  const auto recompiled = emit("entry", words, display | HEX_EMIT_FLAG_RECOMPILE_C);
+  assert(recompiled.find("AppController") == std::string::npos);
+  assert(recompiled.find("_NSLog((void*)((uint64_t)unk_4000 + 32))") != std::string::npos);
+  // #10212: recompile mode keeps the page and offset separate. Use a
+  // page-aligned literal too, so both paths see the exact same unk_4000
+  // operand and only the display printer may annotate it.
+  slot[0] = 0;
+  assert(hex_engine_user_ctx_set_objc_slots(slot, sizeof(slot), 0) == HEX_OK);
+  const auto page = {0x90000000u, 0x9400003fu, 0xd65f03c0u};
+  assert(emit("entry", page).find("unk_4000 /* @\"AppController\" */") != std::string::npos);
+  const auto plain = emit("entry", page, display | HEX_EMIT_FLAG_RECOMPILE_C);
+  assert(plain.find("_NSLog(unk_4000)") != std::string::npos);
+  assert(plain.find("AppController") == std::string::npos);
+  slot[0] = 0x20;
   slot[9] = '*';
   slot[10] = '/';
   assert(hex_engine_user_ctx_set_objc_slots(slot, sizeof(slot), 0) == HEX_ERR_INVALID_ARG);
   assert(emit("entry", words).find("Controller") == std::string::npos);
+}
+
+void mixed_objc_slots() {
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend", 2);
+  bind(0x4200, "_NSLog", 1);
+  // #10212: the first record after the selector prefix is a CFString.
+  // A space is legal in a string and invalid in a selector.
+  constexpr size_t stride = 136;
+  uint8_t slots[2 * stride] = {0x20, 0x40};
+  std::memcpy(slots + 8, "count", 5);
+  slots[stride] = 0x28;
+  slots[stride + 1] = 0x40;
+  std::memcpy(slots + stride + 8, "App Controller", 14);
+  assert(hex_engine_user_ctx_set_objc_slots(slots, sizeof(slots), 1) == HEX_OK);
+  const auto msg = emit("-[Player count]", {0x90000008, 0xf9401101, 0x9400003e, 0xd65f03c0});
+  assert(msg.find("[self count]") != std::string::npos);
+  const auto str = emit("entry", {0x90000000, 0x9100a000, 0x9400007e, 0xd65f03c0});
+  assert(str.find("unk_4028 /* @\"App Controller\" */") != std::string::npos);
+  assert(hex_engine_user_ctx_set_objc_slots(slots, sizeof(slots), 2) == HEX_ERR_INVALID_ARG);
+  slots[9] = ' ';
+  assert(hex_engine_user_ctx_set_objc_slots(slots, sizeof(slots), 1) == HEX_ERR_INVALID_ARG);
 }
 
 void selrefs() {
@@ -268,5 +304,6 @@ int main() {
   foundation();
   selrefs();
   cfstring();
+  mixed_objc_slots();
   std::puts("Objective-C dispatch display passed");
 }

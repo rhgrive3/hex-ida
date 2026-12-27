@@ -1725,6 +1725,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
   let cxxReceiverVar = null;
   let cxxPrimaryOrigReg = null;
   const sigParamNames = new Set();
+  const objcParams = new Map();
   let bindingsByRegister;
   const registerBindings = () => bindingsByRegister ??= collectReceiverBindings(rawLines);
   const pointerParams = new Set();
@@ -1735,6 +1736,17 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
         const parsed = parseParamEntry(p);
         if (parsed.name) sigParamNames.add(parsed.name);
         if (parsed.type?.includes('*')) pointerParams.add(parsed.name);
+      }
+      // #10212 (decompile-engine-field): -[Bag last] can expose X0 as
+      // self even for a non-void return. Only bind a hidden parameter
+      // when the signature identifies it and its other spelling is free.
+      if (arm64 && !cxxInfo.active && (opts.objcMethod || VALID_OBJC_METHOD_RE.test(m[3]))) {
+        for (const [physical, alias] of [['a1', 'self'], ['a2', '_cmd']]) {
+          const name = sigParamNames.has(alias) ? alias : physical;
+          if (sigParamNames.has(name) && !codeIdents.has(name === alias ? physical : alias)) {
+            objcParams.set(name, {physical, alias});
+          }
+        }
       }
     }
   }
@@ -1767,23 +1779,27 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
   }
 
   // 2. User variable/register renames (`notes.vars` / `varName`)
+  const varName = slot => lookupVarName(notesIndex, funcAddrBig, rawFuncAddr, slot);
   for (const ident of codeIdents) {
-    // #10212 (decompile-engine-field): the verified void form of
-    // -[Bag clear] spells its receiver a1. A stored self rename still
-    // belongs to that parameter unless a1 has an explicit rename.
-    const receiver = arm64 && opts.objcMethod && ident === 'a1' &&
-      sigParamNames.has('a1') && !codeIdents.has('self');
-    // #10212: the typed v16@0:8 load uses self directly. An explicit
-    // a1 rename must still win in that view (decompile-engine-field).
-    const typedReceiver = arm64 && opts.objcMethod?.voidReceiver && ident === 'self' &&
-      sigParamNames.has('self') && !codeIdents.has('a1');
-    const renamed = (typedReceiver ? lookupVarName(notesIndex, funcAddrBig, rawFuncAddr, 'a1') : null) ??
-      lookupVarName(notesIndex, funcAddrBig, rawFuncAddr, ident) ??
-      (receiver ? lookupVarName(notesIndex, funcAddrBig, rawFuncAddr, 'self') : null);
+    const param = objcParams.get(ident);
+    const renamed = param ? varName(param.physical) ?? varName(param.alias) : varName(ident);
     if (renamed && renamed !== ident) {
       varRenameMap.set(ident, renamed);
       reverseVarMap.set(renamed, ident);
     }
+  }
+  // #10212 (decompile-engine-field): deferred notes are invisible to the
+  // native alias allocator. For ADD X0,X0,X2 with a3 -> self, reserve
+  // that name first and print a1 + self, never self + self. Apply both
+  // substitutions in the same token pass so they cannot cascade.
+  for (const [name, {physical, alias}] of objcParams) {
+    if (name !== alias || varRenameMap.has(name) || !reverseVarMap.has(alias)) continue;
+    let fallback = physical;
+    for (let i = 1; codeIdents.has(fallback) || reverseVarMap.has(fallback); ++i) {
+      fallback = physical + '_' + i;
+    }
+    varRenameMap.set(name, fallback);
+    reverseVarMap.set(fallback, name);
   }
 
   // 3. Callee symbol renames (`sub_<hex>` -> renamed symbol)

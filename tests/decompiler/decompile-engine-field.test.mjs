@@ -1103,3 +1103,59 @@ test('#10212 direct automatic WASM honors verified void receiver and selector al
     }
   }
 });
+
+test('#10212 manual non-void IMP display honors physical receiver and selector names', async () => {
+  const {BASE} = await import('../helpers/objc-macho-image.mjs');
+  const notes = new NoteStore(null);
+  notes.setVarName(BASE, 'a1', 'customer', {save:false});
+  const last = await verifiedDispatch('last', '@16@0:8', '_objc_msgSend$lastObject', false, {notes, warm:true});
+  assert.equal(last.wasmAccelerated, true);
+  assert.match(last.pseudocode, /id -\[Bag last\]\([^)]*\bcustomer\b/);
+  assert.match(last.pseudocode, /\b(v\d+) = customer\[1\];\s*return \[\1 lastObject\];/);
+  assert.doesNotMatch(last.pseudocode, /\b(?:self|shadow|other)\b/);
+
+  // ADD uses both hidden arguments, so the native signature includes X1.
+  for (const [slot, value] of [['self','shadow'], ['a2','selName'], ['_cmd','other']]) {
+    notes.setVarName(BASE, slot, value, {save:false});
+  }
+  const {model, opts} = makeArm64Fixture([
+    {mn:'add',ops:'x0, x0, x1',word:0x8b010000},
+    {mn:'ret',word:0xd65f03c0},
+  ], {baseAddr:BASE, name:'-[Bag last]'});
+  model.objcMethod = {returnType:'id', gpArgs:0};
+  const result = decompile(model, {...opts, notes, globalDataDisplay:true, allowGeneralObjcWasm:true});
+  assert.equal(result.engine, 'wasm');
+  assert.match(result.pseudocode, /-\[Bag last\]\([^)]*\bcustomer, [^)]*\bselName\)/);
+  assert.match(result.pseudocode, /customer \+ selName/);
+  assert.doesNotMatch(result.pseudocode, /\b(?:self|_cmd|shadow|other)\b/);
+});
+
+test('#10212 manual IMP display reserves an explicit argument name before assigning hidden aliases', () => {
+  for (const [slot, word, source, fallback] of [
+    ['self', 0x8b020000, 'x0', 'a1'],
+    ['_cmd', 0x8b020020, 'x1', 'a2'],
+  ]) {
+    const {model, opts} = makeArm64Fixture([
+      {mn:'add',ops:'x0, ' + source + ', x2',word},
+      {mn:'ret',word:0xd65f03c0},
+    ], {name:'-[Bag update:]'});
+    const notes = {vars:new Map([['0x10000:a3',slot]])};
+    const result = decompile(model, {...opts, notes, globalDataDisplay:true, allowGeneralObjcWasm:true});
+    assert.equal(result.engine, 'wasm');
+    assert.ok(result.pseudocode.includes('return ' + fallback + ' + ' + slot + ';'), result.pseudocode);
+    assert.ok(!result.pseudocode.includes(slot + ' + ' + slot), result.pseudocode);
+  }
+});
+
+test('#10212 a manual receiver fallback does not take another argument’s explicit name', () => {
+  const {model, opts} = makeArm64Fixture([
+    {mn:'add',ops:'x0, x0, x2',word:0x8b020000},
+    {mn:'add',ops:'x0, x0, x3',word:0x8b030000},
+    {mn:'ret',word:0xd65f03c0},
+  ], {name:'-[Bag update:by:]'});
+  const notes = {vars:new Map([['0x10000:a3','self'], ['0x10000:a4','a1']])};
+  const result = decompile(model, {...opts, notes, globalDataDisplay:true, allowGeneralObjcWasm:true});
+  assert.equal(result.engine, 'wasm');
+  assert.match(result.pseudocode, /\ba1_1 \+ self\b/);
+  assert.match(result.pseudocode, /\+ a1;/);
+});
