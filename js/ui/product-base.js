@@ -6398,7 +6398,7 @@ function setAttrIfChanged(node, name, value) {
   if (node.getAttribute?.(name) !== value) node.setAttribute(name, value);
 }
 
-function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveModalOverlay } = {}) {
+function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveModalOverlay }) {
   if (!addrbar) return { refreshLanguage() {}, destroy() {} };
   const ac = typeof AbortController === 'function' ? new AbortController() : null;
   const sigOpts = ac ? { signal: ac.signal } : undefined;
