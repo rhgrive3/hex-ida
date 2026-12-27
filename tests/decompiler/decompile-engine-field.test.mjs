@@ -1159,3 +1159,41 @@ test('#10212 a manual receiver fallback does not take another argument’s expli
   assert.match(result.pseudocode, /\ba1_1 \+ self\b/);
   assert.match(result.pseudocode, /\+ a1;/);
 });
+
+test('#10212 manual IMP renames keep distinct physical operands', () => {
+  const {model, opts} = makeArm64Fixture([
+    {mn:'add',ops:'x0, x0, x2',word:0x8b020000},
+    {mn:'ret',word:0xd65f03c0},
+  ], {name:'-[Bag update:]'});
+  for (const [names, left, right] of [
+    [{a1:'a3'}, 'a3', 'a3_1'],
+    [{a1:'buyer', self:'shadow', a3:'buyer'}, 'buyer', 'buyer_1'],
+    [{a3:'buyer', self:'shadow', a1:'buyer'}, 'buyer', 'buyer_1'],
+    [{a1:'a3', a3:'self'}, 'a3', 'self'],
+  ]) {
+    const notes = {vars:new Map(Object.entries(names).map(([key, value]) => ['0x10000:' + key, value]))};
+    const result = decompile(model, {...opts, notes, globalDataDisplay:true, allowGeneralObjcWasm:true});
+    assert.equal(result.engine, 'wasm');
+    assert.ok(result.pseudocode.includes('(uint64_t ' + left + ', uint64_t a2, uint64_t ' + right + ')'), result.pseudocode);
+    assert.ok(result.pseudocode.includes('return ' + left + ' + ' + right + ';'), result.pseudocode);
+  }
+});
+
+test('#10212 manual IMP renames leave unary message selectors intact', async () => {
+  const {BASE} = await import('../helpers/objc-macho-image.mjs');
+  const notes = new NoteStore(null);
+  notes.setVarName(BASE, 'a1', 'customer', {save:false});
+  const last = await verifiedDispatch('last', '@16@0:8', '_objc_msgSend$self', false, {notes});
+  assert.equal(last.wasmAccelerated, true);
+  assert.match(last.pseudocode, /\b(v\d+) = customer\[1\];\s*return \[\1 self\];/);
+});
+
+test('#10212 manual IMP renames leave keyword message selectors intact', async () => {
+  const {BASE} = await import('../helpers/objc-macho-image.mjs');
+  const notes = new NoteStore(null);
+  notes.setVarName(BASE, 'a1', 'customer', {save:false});
+  notes.setVarName(BASE, 'a3', 'item', {save:false});
+  const update = await verifiedDispatch('update:', '@24@0:8@16', '_objc_msgSend$self:', false, {notes});
+  assert.equal(update.wasmAccelerated, true);
+  assert.match(update.pseudocode, /\b(v\d+) = customer\[1\];\s*return \[\1 self:item\];/);
+});

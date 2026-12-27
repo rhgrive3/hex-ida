@@ -548,7 +548,7 @@ function isMemberAccessPrefix(str, identStart) {
   return false;
 }
 
-function replaceIdentifiersSafe(line, renameMap, initialInBlockComment = false) {
+function replaceIdentifiersSafe(line, renameMap, initialInBlockComment, selectors) {
   if (!renameMap || renameMap.size === 0 || !line) return line;
   let out = '';
   let i = 0;
@@ -616,7 +616,7 @@ function replaceIdentifiersSafe(line, renameMap, initialInBlockComment = false) 
       let j = i + 1;
       while (j < len && IDENT_CHAR_RE.test(line[j])) j += 1;
       const ident = line.slice(i, j);
-      if (renameMap.has(ident) && !isMemberAccessPrefix(line, i)) {
+      if (renameMap.has(ident) && !selectors?.has(i) && !isMemberAccessPrefix(line, i)) {
         out += renameMap.get(ident);
       } else {
         out += ident;
@@ -632,11 +632,13 @@ function replaceIdentifiersSafe(line, renameMap, initialInBlockComment = false) 
   return out;
 }
 
-function collectCodeIdentifiers(rawLines) {
+function collectCodeIdentifiers(rawLines, selectorsByLine = null) {
   const idents = new Set();
   let inBlockComment = false;
-  for (const line of rawLines) {
+  for (const [row, line] of rawLines.entries()) {
     const { mask, nextInBlockComment } = scanLineCodeState(line, inBlockComment);
+    const selectors = line.includes('[') ? objcSelectorOffsets(line, mask) : null;
+    if (selectors?.size) selectorsByLine?.set(row, selectors);
     inBlockComment = nextInBlockComment;
     let i = 0;
     while (i < line.length) {
@@ -653,7 +655,7 @@ function collectCodeIdentifiers(rawLines) {
         let j = i + 1;
         while (j < line.length && mask[j] === 1 && IDENT_CHAR_RE.test(line[j])) j += 1;
         const tok = line.slice(i, j);
-        if (!C_KEYWORDS.has(tok) && !isMemberAccessPrefix(line, i)) {
+        if (!C_KEYWORDS.has(tok) && !selectors?.has(i) && !isMemberAccessPrefix(line, i)) {
           idents.add(tok);
         }
         i = j;
@@ -1421,8 +1423,7 @@ function stripLeadingObjcComments(str) {
   return s;
 }
 
-function parseObjcSelectorAndArgs(msgPart) {
-  const s = stripLeadingObjcComments(msgPart);
+function parseObjcSelectorAndArgs(s) {
   if (!s) return null;
 
   // Zero-argument selector: `[recv sel]`
@@ -1498,7 +1499,34 @@ function parseObjcSelectorAndArgs(msgPart) {
   }
 
   const selector = kwPositions.map((k) => `${k.kw}:`).join('');
-  return { selector, args };
+  return { selector, args, kwPositions };
+}
+
+// #10212 (wasm-user-overlay, decompile-engine-field): in [self self:_cmd]
+// only the receiver and argument denote variables. Record exact offsets on
+// the original line, before any substitutions change token lengths.
+function objcSelectorOffsets(line, mask) {
+  const opens = [];
+  const offsets = new Set();
+  for (let i = 0; i < line.length; ++i) {
+    if (!mask[i]) continue;
+    if (line[i] === '[') opens.push(i);
+    if (line[i] !== ']' || !opens.length) continue;
+    const open = opens.pop();
+    if (opens.length >= MAX_OBJC_DEPTH || isSubscriptPrefix(line, open, mask)) continue;
+    const inner = line.slice(open + 1, i).trimEnd();
+    const split = splitObjcReceiverAndMessage(inner);
+    if (!split) continue;
+    const message = stripLeadingObjcComments(split.rest);
+    const parsed = parseObjcSelectorAndArgs(message);
+    if (!parsed) continue;
+    // The trimmed message is a suffix, even when a comment separates it
+    // from the receiver or the same word appears in an argument.
+    const start = open + 1 + inner.length - message.length;
+    if (!parsed.kwPositions) offsets.add(start);
+    else for (const {start: pos} of parsed.kwPositions) offsets.add(start + pos);
+  }
+  return offsets;
 }
 
 function rewriteObjcToCInLine(line, depth = 0, initialInBlockComment = false, declaredCast = null) {
@@ -1517,7 +1545,7 @@ function rewriteObjcToCInLine(line, depth = 0, initialInBlockComment = false, de
     const inner = line.slice(i + 1, closeIdx);
     const split = splitObjcReceiverAndMessage(inner);
     if (!split) continue;
-    const parsed = parseObjcSelectorAndArgs(split.rest);
+    const parsed = parseObjcSelectorAndArgs(stripLeadingObjcComments(split.rest));
     if (!parsed) continue;
 
     const rwReceiver = rewriteObjcToCInLine(split.receiver, depth + 1, false, declaredCast);
@@ -1671,6 +1699,36 @@ function resolveFunctionAddress(opts, metaLines, sourceMap, sigIdx) {
 
 /* ── Main Entry Point ───────────────────────────────────────────────────── */
 
+// #10212 (decompile-engine-field, wasm-user-overlay): ADD X0,X0,X2
+// with a1 -> a3 must still read two different parameters. Allocate in
+// signature order like the native ABI, then handle renamed locals. Reserve
+// untouched identifiers and requested spellings before generating suffixes.
+function resolveObjcRenames(renames, params, hidden, identifiers) {
+  const requested = new Set(renames.values());
+  const used = new Set(identifiers);
+  for (const name of params) used.delete(name);
+  for (const name of renames.keys()) used.delete(name);
+  const nextSuffix = new Map();
+  for (const name of new Set([...params, ...renames.keys()])) {
+    const binding = hidden.get(name);
+    // An explicit a3 -> self owns the alias. Fall back to a1 unless
+    // another rename has already claimed that physical spelling.
+    const displaced = binding?.alias === name && !renames.has(name) && requested.has(name);
+    const base = displaced ? binding.physical : renames.get(name) ?? name;
+    let candidate = base;
+    if (used.has(base) || (displaced && requested.has(base))) {
+      let suffix = nextSuffix.get(base) ?? 1;
+      do {
+        candidate = base + '_' + suffix++;
+      } while (used.has(candidate) || requested.has(candidate) || identifiers.has(candidate));
+      nextSuffix.set(base, suffix);
+    }
+    used.add(candidate);
+    if (candidate !== name) renames.set(name, candidate);
+    else renames.delete(name);
+  }
+}
+
 /**
  * Applies user notes, C++ evidence, ObjC C-syntax conversion, and beginner
  * Japanese annotations to a WASM decompiler result without mutating inputs.
@@ -1708,7 +1766,8 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
   const wantObjcC = opts.objcSyntax === 'c';
   const wantBeginner = opts.beginner === true;
 
-  const codeIdents = collectCodeIdentifiers(rawLines);
+  const selectorsByLine = new Map();
+  const codeIdents = collectCodeIdentifiers(rawLines, selectorsByLine);
   const varRenameMap = new Map();
   const reverseVarMap = new Map();
 
@@ -1725,7 +1784,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
   let cxxReceiverVar = null;
   let cxxPrimaryOrigReg = null;
   const sigParamNames = new Set();
-  const objcParams = new Map();
+  let objcParams = null;
   let bindingsByRegister;
   const registerBindings = () => bindingsByRegister ??= collectReceiverBindings(rawLines);
   const pointerParams = new Set();
@@ -1741,6 +1800,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
       // self even for a non-void return. Only bind a hidden parameter
       // when the signature identifies it and its other spelling is free.
       if (arm64 && !cxxInfo.active && (opts.objcMethod || VALID_OBJC_METHOD_RE.test(m[3]))) {
+        objcParams = new Map();
         for (const [physical, alias] of [['a1', 'self'], ['a2', '_cmd']]) {
           const name = sigParamNames.has(alias) ? alias : physical;
           if (sigParamNames.has(name) && !codeIdents.has(name === alias ? physical : alias)) {
@@ -1770,7 +1830,6 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
         cxxReceiverVar = userOverride;
       } else {
         varRenameMap.set(primaryReg, 'this');
-        reverseVarMap.set('this', primaryReg);
         cxxReceiverVar = 'this';
       }
     } else if (codeIdents.has('this')) {
@@ -1781,26 +1840,14 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
   // 2. User variable/register renames (`notes.vars` / `varName`)
   const varName = slot => lookupVarName(notesIndex, funcAddrBig, rawFuncAddr, slot);
   for (const ident of codeIdents) {
-    const param = objcParams.get(ident);
+    const param = objcParams?.get(ident);
     const renamed = param ? varName(param.physical) ?? varName(param.alias) : varName(ident);
-    if (renamed && renamed !== ident) {
-      varRenameMap.set(ident, renamed);
-      reverseVarMap.set(renamed, ident);
-    }
+    if (renamed && renamed !== ident) varRenameMap.set(ident, renamed);
   }
-  // #10212 (decompile-engine-field): deferred notes are invisible to the
-  // native alias allocator. For ADD X0,X0,X2 with a3 -> self, reserve
-  // that name first and print a1 + self, never self + self. Apply both
-  // substitutions in the same token pass so they cannot cascade.
-  for (const [name, {physical, alias}] of objcParams) {
-    if (name !== alias || varRenameMap.has(name) || !reverseVarMap.has(alias)) continue;
-    let fallback = physical;
-    for (let i = 1; codeIdents.has(fallback) || reverseVarMap.has(fallback); ++i) {
-      fallback = physical + '_' + i;
-    }
-    varRenameMap.set(name, fallback);
-    reverseVarMap.set(fallback, name);
+  if (objcParams && varRenameMap.size) {
+    resolveObjcRenames(varRenameMap, sigParamNames, objcParams, codeIdents);
   }
+  for (const [original, renamed] of varRenameMap) reverseVarMap.set(renamed, original);
 
   // 3. Callee symbol renames (`sub_<hex>` -> renamed symbol)
   const calleeRenameMap = new Map();
@@ -1989,7 +2036,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
       }
     } else {
       if (combinedRenameMap.size > 0) {
-        line = replaceIdentifiersSafe(line, combinedRenameMap, startInBlockComment);
+        line = replaceIdentifiersSafe(line, combinedRenameMap, startInBlockComment, selectorsByLine.get(i));
       }
       line = rewriteLocalDeclarationLine(line, resolveVarType, varTypeMap, startInBlockComment);
       line = rewriteStructDerefsInLine(
