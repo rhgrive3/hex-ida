@@ -1431,9 +1431,10 @@ export function showRename(app, addr) {
 
   function apply(confirmedName = null) {
     // Keep a prefilled original name intact, even when longer than the user limit.
-    const entered = nameIn.value.trim();
-    const keptOriginal = !initialName && entered === shownName && entered !== '';
-    const v = keptOriginal ? '' : cleanName(entered);
+    let v = nameIn.value.trim();
+    const keptOriginal = !initialName && v === shownName && v !== '';
+    if (keptOriginal) v = '';
+    else v = cleanName(v);
     // REG-DISPLAY-RENAME (fe-sweep-r3-track-04): aliases can collide in callers.
     if (v && v !== initialName && v !== shownName && confirmedName !== v) {
       const duplicate = app.notes.nameEntries?.().find(e => e.name === v && e.addr !== addr);

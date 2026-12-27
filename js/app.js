@@ -38,7 +38,6 @@ import { showTools, prettyName } from './tools.js';
 import { NavigationHistory } from './navigation.js';
 import { STRING_SCAN_BUDGET, CompactStringTable, computeStringBatchBudget, createStringCursor, isStringCursorStale, scanStringBatch } from './string-budget.js';
 import { productDescriptor } from './platform/product-descriptor.js';
-import { deltaReplacementSummary } from './cache/delta-replacement.js';
 import { stableStringify } from './core/identity/index.js';
 import { ProductWorkspace } from './workspace.js';
 import { isNotesIdbAvailable, NotesIdbBackend } from './platform/notes-idb.js';
@@ -3962,6 +3961,12 @@ export class App {
     const slice = this.store.get('sliceIndex');
     const notes = this.notes;
     if (!notes?.id || notes === EMPTY_NOTES) return { ok: false, error: 'notes-unavailable' };
+    // #2622 (tests/issue-2622-startup-module-graph.mjs): load the preview
+    // only on import. A file switch while loading must invalidate the request.
+    const { deltaReplacementSummary } = await import('./cache/delta-replacement.js');
+    if (epoch !== this.backend.gen || slice !== this.store.get('sliceIndex') || notes !== this.notes || this.store.get('fileLoading')) {
+      return { ok: false, error: 'delta-preview-changed' };
+    }
     const current = this._captureDeltaRecord().delta;
     const summary = deltaReplacementSummary(current, parsed.record.delta);
     if (summary.deleted || summary.overwritten) {

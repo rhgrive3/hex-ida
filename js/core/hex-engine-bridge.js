@@ -9,7 +9,6 @@
  * - Records `recordFallback(domain + ':' + reason)` on every fallback path (no
  *   silent fallbacks).
  */
-import { scanWorkerNumbers } from './worker-number-search.js';
 import { scanWorkerStrings } from './worker-strings-wasm.js';
 import { autoWasmRequired, isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
 import {
@@ -10598,7 +10597,10 @@ function runChunkedWasmStringScan(ex, bytes, ranges, {
   }
 }
 
-export function searchWorkerNumbers(options) {
+export async function searchWorkerNumbers(options) {
+  // #2622 (tests/issue-2622-startup-module-graph.mjs): the shared bridge
+  // loads at startup, but only a numeric search needs this scanner.
+  const { scanWorkerNumbers } = await import('./worker-number-search.js');
   return scanWorkerNumbers(() => getEngineMode() === 'js' || !isWasmBulkMemorySupported()
     ? null : getHexEngineExportsSafe(), options);
 }
