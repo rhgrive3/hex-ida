@@ -751,7 +751,7 @@ export function cfgGraph(model, opts) {
  * @param {object} program ProgramIndex
  * @param {object} symbols SymbolIndex
  * @param {BigInt} addr 中心の関数
- * @param {{depth?: (number|string), label?: ((addr: any) => any), limit?: number, onNode?: ((addr: any) => void)}} opts {depth, limit, label(addr), onNode}
+ * @param {{depth?: (number|string), label?: ((addr: any) => any), limit?: number, rootRange?: {start: bigint, end: bigint} | null, onNode?: ((addr: any) => void)}} opts
  */
 export function callGraph(program, symbols, addr, opts) {
   const o = opts || {};

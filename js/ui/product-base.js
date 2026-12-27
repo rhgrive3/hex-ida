@@ -5260,7 +5260,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         if (!snapshot.snapshotId || result?.snapshotId !== snapshot.snapshotId || result.completeness !== 'complete'
           || value?.startAddress !== addr || proof?.complete !== true || typeof end !== 'bigint'
           || end <= addr || end !== value.endAddress || end > range.end || proof.regionId !== range.region.id) return;
-        provenRange = { start:addr, end };
+        provenRange = { start:addr, end, regionId:proof.regionId };
         drawCalls(displayed.program, displayed.previewHint);
       } catch (error) {
         if (viewCurrent() && !tabSignal.aborted) recordFallback('product-base:calls-end', error);
@@ -5281,7 +5281,14 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
       const fnInfo = app.symbols?.functionAt?.(addr) || null;
       const openEnd = fnInfo?.start === addr && fnInfo.end == null;
-      const rootRange = openEnd ? provenRange : null;
+      // REG-CALLS-END: discovery can put a new start at 0x4004 inside
+      // the preview's [0x4000, 0x4010) while the symbol end stays null.
+      if (provenRange) {
+        const current = openEnd && app.validatedFunctionRange(addr);
+        if (!current?.ok || current.start !== addr || current.region.id !== provenRange.regionId
+          || current.end < provenRange.end) provenRange = null;
+      }
+      const rootRange = provenRange;
       const graph = callGraph(program, app.symbols, addr, {
         rootRange,
         depth: callDepth, limit: 8, label: (a) => functionName(app, a),

@@ -321,6 +321,7 @@ test('REG-CALLS-END: use a proven last function end for both Calls views without
   const { setImmediate:tick } = await import('node:timers/promises');
   const priority = await import('../../js/analysis/interactive-priority.js');
   const { ProgramIndex } = await import('../../js/program.js');
+  const { SymbolIndex } = await import('../../js/symbols.js');
   const { callGraph } = await import('../../js/graphview-base.js');
   const { h, card, uiButton, loadingState, listRow } = await import('../../js/ui/primitives.js');
   const base = read('js/ui/product-base.js');
@@ -328,16 +329,16 @@ test('REG-CALLS-END: use a proven last function end for both Calls views without
   const dom = setupMockDom();
   try {
     const addr = 0x4000n, end = addr + 16n;
-    const region = { id:'text', vmAddr:addr, size:32n };
-    const symbols = { functionCount:1, functionAt:site => site === addr ? { start:addr, end:null } : null };
-    const index = () => new ProgramIndex({
-      callFrom:new BigUint64Array([addr + 4n, end]), callTo:new BigUint64Array([0x2000n, 0x3000n]),
-    }, symbols, region);
-    for (const scenario of ['early', 'late', 'partial', 'stale', 'other', 'outside', 'region', 'aborted', 'failed']) {
+    const region = { id:'text', vmAddr:addr, size:32n, exec:true };
+    for (const scenario of ['early', 'late', 'partial', 'stale', 'other', 'outside', 'region', 'aborted', 'failed', 'new-start']) {
+      const symbols = new SymbolIndex({ funcs:[addr], regions:[region] });
+      const index = () => new ProgramIndex({
+        callFrom:new BigUint64Array([addr + 4n, end]), callTo:new BigUint64Array([0x2000n, 0x3000n]),
+      }, symbols, region);
       const publication = Promise.withResolvers(), proof = Promise.withResolvers();
       const tab = new AbortController(), content = new MockElement(), graphs = [];
       const app = { symbols, programBusy:publication.promise, localCallGraph:async () => ({ program:index() }),
-        validatedFunctionRange:() => ({ ok:true, start:addr, end:scenario === 'outside' ? addr + 8n : addr + 32n,
+        validatedFunctionRange:() => ({ ok:true, start:addr, end:scenario === 'outside' ? addr + 8n : symbols.functionWindowBound(addr),
           region, reason:'function-end-unproven' }),
         analysisQueries:{ snapshot:async () => ({ snapshotId:'current' }), function:() => proof.promise } };
       const render = runInNewContext(body + '\nrenderCalls', {
@@ -350,8 +351,8 @@ test('REG-CALLS-END: use a proven last function end for both Calls views without
       });
       await render();
       assert.match(content.textContent, /Indexing is in progress/);
-      const full = index();
-      if (scenario !== 'early') { publication.resolve(full); await tick(); }
+      let full = index();
+      if (scenario !== 'early' && scenario !== 'new-start') { publication.resolve(full); await tick(); }
       if (scenario === 'aborted') tab.abort();
       if (scenario === 'failed') proof.reject(new Error('unavailable'));
       else proof.resolve({
@@ -361,7 +362,19 @@ test('REG-CALLS-END: use a proven last function end for both Calls views without
       });
       await tick();
       const valid = scenario === 'early' || scenario === 'late';
-      assert.deepEqual(graphs.at(-1), valid ? ['8192'] : [], scenario);
+      assert.deepEqual(graphs.at(-1), valid || scenario === 'new-start' ? ['8192'] : [], scenario);
+      if (scenario === 'new-start') {
+        // #10211: discovery gives the call at 0x4004 its own owner.
+        // The earlier proof up to 0x4010 cannot cross the new boundary.
+        symbols.addFunctions([addr + 4n], { source:'heuristic', confirmed:false });
+        full = index();
+        assert.equal(symbols.functionWindowBound(addr), addr + 4n);
+        assert.equal(full.calleesOf(addr, null).length, 0);
+        publication.resolve(full);
+        await tick();
+        assert.deepEqual(graphs.at(-1), [], 'the full graph excludes the neighbouring call');
+        assert.match(content.textContent, /Callees \(0\)/);
+      }
       if (scenario === 'early') { publication.resolve(full); await tick(); }
       assert.doesNotMatch(content.textContent, /No callees found|12288/);
       assert.match(content.textContent, valid ? /Callees \(1\)/ : /function end/i);
