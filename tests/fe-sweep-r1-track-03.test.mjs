@@ -557,7 +557,7 @@ const waitFor = async (get, message) => {
 
 const MiB = 1024 * 1024;
 
-function openStrings(doc, sizes, strings, q = '') {
+function openStrings(doc, sizes, strings, q = '', currentSnapshot = null) {
   const appEl = doc.createElement('div');
   appEl.id = 'app';
   const host = doc.createElement('main');
@@ -574,7 +574,7 @@ function openStrings(doc, sizes, strings, q = '') {
   const app = {
     store:{ get:key => fixture[key] },
     backend:{ gen:1, strings },
-    analysisQueries:{ async snapshot({ signal }) { signals.add(signal); return snapshot; } },
+    analysisQueries:{ async snapshot({ signal }) { signals.add(signal); return currentSnapshot?.() ?? snapshot; } },
   };
   const router = { onRoute() {}, navigate() {} };
   wrapHardenedRoutes(app, { router });
@@ -583,6 +583,48 @@ function openStrings(doc, sizes, strings, q = '') {
   }, { signal:route.signal });
   return { host, view, route, signals };
 }
+
+test('#10201: an update before the next batch cannot consume the Continue click', async () => {
+  await withFakeEnv(async ({ doc }) => {
+    let snapshots = 0;
+    let continuing = false;
+    const reads = [];
+    const { host, view } = openStrings(doc, Array(15).fill(MiB), async ({ regionId, maxBytes }) => {
+      reads.push(regionId);
+      return { complete:true, scannedBytes:maxBytes, results:[{addr:BigInt((Number(regionId)+1)*MiB),text:'row-'+regionId}] };
+    }, '', () => createAnalysisSnapshot({
+      binaryId:'scan-fixture', analysisEpoch:1,
+      artifactVersions:{ symbolsGeneration:continuing && ++snapshots > 1 ? 1 : 0 },
+    }));
+    try {
+      const button = await waitFor(() => host.querySelector('.ui-status-action'), 'missing continuation');
+      continuing = true;
+      button.click();
+      await waitFor(() => host.querySelector('.ui-complete-note'), 'stopped on the same cursor');
+      assert.deepEqual(reads, Array.from({ length:15 }, (_, i) => String(i)));
+    } finally { view.dispose(); }
+  });
+});
+
+test('#10201: continuing Strings survives symbol updates while scanning the same 15 regions', async () => {
+  await withFakeEnv(async ({ doc }) => {
+    const reads = [];
+    let symbolsGeneration = 0;
+    const { host, view } = openStrings(doc, Array(15).fill(MiB), async ({ regionId, maxBytes }) => {
+      reads.push(regionId);
+      if (['4', '8', '12'].includes(regionId)) symbolsGeneration++;
+      return { complete:true, scannedBytes:maxBytes, results:[{addr:BigInt((Number(regionId)+1)*MiB),text:'row-'+regionId}] };
+    }, '', () => createAnalysisSnapshot({
+      binaryId:'scan-fixture', analysisEpoch:1, artifactVersions:{ symbolsGeneration },
+    }));
+    try {
+      const button = await waitFor(() => host.querySelector('.ui-status-action'), 'missing continuation');
+      button.click();
+      await waitFor(() => host.querySelector('.ui-complete-note'), 'lost the scan during symbol discovery');
+      assert.deepEqual(reads, Array.from({ length:15 }, (_, i) => String(i)));
+    } finally { view.dispose(); }
+  });
+});
 
 test('REG-STRINGS-DRAIN: one click covers 15 regions and repeated clicks cannot restart the request', async () => {
   await withFakeEnv(async ({ doc }) => {

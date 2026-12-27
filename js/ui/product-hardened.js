@@ -133,8 +133,26 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
       ? (offset === 0 ? options : { ...options, continueScan:false })
       : options;
     const requested = offset === 0 && typeof filter?.text === 'string' && filter.text.trim() && !options.continueScan;
-    const result = await queries.strings(snapshot, filter, { offset, limit:STRING_PAGE_SIZE },
-      requested ? { ...pageOptions, completeScan:true } : pageOptions);
+    const pageRequest = { offset, limit:STRING_PAGE_SIZE };
+    let result;
+    try {
+      result = await queries.strings(snapshot, filter, pageRequest,
+        requested ? { ...pageOptions, completeScan:true } : pageOptions);
+    } catch (error) {
+      // #10201: discovery can update symbols while a scan commits its next
+      // batch. Read back the committed cursor once before requesting more.
+      // Later pages must restart together to avoid mixing snapshots.
+      if (!staleSnapshot(error) || offset || !options.continueScan || !resumeCursor ||
+          options.signal?.aborted || typeof queries.snapshot !== 'function') throw error;
+      snapshot = await queries.snapshot({ signal:options.signal });
+      result = await queries.strings(snapshot, filter, pageRequest, { ...pageOptions, continueScan:false });
+      const cursor = result?.status?.cursor;
+      // If validation failed before the batch ran, let the bounded outer
+      // retry deliver the original click. Never resume across a reset.
+      if (result?.status?.canContinue && !result.status.epochReset && cursor &&
+          cursor.regionIndex === resumeCursor.regionIndex && cursor.byteOffset === resumeCursor.byteOffset &&
+          cursor.acceptedInRegion === resumeCursor.acceptedInRegion) throw error;
+    }
     const rows = Array.isArray(result?.value) ? result.value : null;
     if (!rows) return { value, completeness:'partial', status:result?.status || status };
     value.push(...rows);
