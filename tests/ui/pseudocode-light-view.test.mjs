@@ -487,6 +487,33 @@ test('#10201 folds only a contiguous run of ten or more top-of-body declarations
   } finally { restore(); }
 });
 
+test('#10215 a visible helper cannot take the target function comment or locals fold', () => {
+  const restore = installFakeDom();
+  try {
+    // As in prelude-fold.test.mjs, a multi-line static helper stays visible.
+    const helper = ['static int sub_710(void)', '{', 'return 0;', '}'].map(text => ({ kind: 'decl', text }));
+    const locals = Array.from({ length: 10 }, (_, i) => ({ kind: 'decl', indent: 1, text: `int local_${i};` }));
+    for (const [header, brace] of [
+      [{ kind: 'sig', text: 'int target(void)' }, { kind: 'ctrl', text: '{' }],
+      [{ kind: 'decl', text: '/* unresolved GP/FP return */ int target(void)' }, { kind: 'sig', text: '{' }],
+      [{ kind: 'stmt', text: '- (BOOL)openURL:(NSURL *)url' }, { kind: 'ctrl', text: '{' }],
+    ]) {
+      const lines = [...helper, header, brace, ...locals, { kind: 'stmt', text: 'return sub_710();' }, { kind: 'ctrl', text: '}' }];
+      const view = createDecompilerProvenanceView({ value: { lines } }, {
+        cleanView: false, idaStyle: false, lineNotes: false, functionComment: 'Target note',
+      });
+      const { code } = view;
+      assert.deepEqual(code.querySelectorAll('.is-sig').map(row => row.textContent.trim()), [header.text]);
+      assert.ok(code.textContent.includes('// Target note\n' + header.text));
+      assert.equal(code.querySelector('.prelude'), null);
+      const group = code.querySelector('.ui-local-decls');
+      assert.equal(group.hidden, true);
+      assert.deepEqual(group.children.map(row => row.textContent.trim()), locals.map(line => line.text));
+      view.destroy();
+    }
+  } finally { restore(); }
+});
+
 test('#10201 a goal jump opens a declaration in a later render chunk without losing its row', async () => {
   const restore = installFakeDom();
   try {

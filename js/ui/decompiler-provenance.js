@@ -515,6 +515,30 @@ export function findSignatureLineIndex(rawLines) {
   return -1;
 }
 
+// #10215 (tests/ui/pseudocode-light-view.test.mjs): a visible static
+// sub_710 helper can precede int target(void). Keep the note and locals
+// fold on the tagged target even when the helper is the first visible row.
+function displaySignatureIndex(lines, firstVisible) {
+  const tagged = lines.findIndex(line => line.kind === 'sig');
+  if (tagged >= 0 && lineTextOf(lines[tagged]).trim() !== '{') return tagged;
+
+  // #10201, sub_10056AB64 (tests/ui/pseudocode-first-view.browser.mjs):
+  // the bridge tags the brace after a comment-prefixed header. An
+  // untagged Objective-C method can follow a visible C helper too.
+  const headerAt = i => scanBracesOutsideStrings(lineTextOf(lines[i]), false).code;
+  const hasBody = (i, header) => header.endsWith('{') || lineTextOf(lines[i + 1]).trim() === '{';
+  const candidate = tagged >= 0 ? tagged - 1 : firstVisible;
+  if (candidate < firstVisible) return -1;
+  const header = headerAt(candidate);
+  if (tagged < 0 && /^static\b/.test(header)) {
+    const method = lines.findIndex((line, i) => i > candidate && !line?.indent
+      && /^\s*[+-]\s*(?:\(|\[)/.test(lineTextOf(line)) && hasBody(i, headerAt(i)));
+    if (method >= 0) return method;
+  }
+  return hasBody(candidate, header) && /\(|^[+-]\s*\[/.test(header) && !/^(?:if|while|for|switch)\b/.test(header)
+    ? candidate : -1;
+}
+
 export function preludeLength(lines) {
   if (!Array.isArray(lines) || !lines.length) return 0;
   let firstSig = lines.findIndex((line) => typeof line === 'object' && line?.kind === 'sig');
@@ -1654,14 +1678,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       const activeLines = cleanViewOn ? cleanLines : indexedRaw;
       shownLines = activeLines;
       const activePrelude = preludeLength(activeLines);
-      // #10201, sub_10056AB64 (tests/ui/pseudocode-first-view.browser.mjs):
-      // the bridge tags /* unresolved GP/FP return */ ... as decl and the
-      // following brace as sig. Check the first non-prelude header in both
-      // views, including Objective-C methods without an explicit sig tag.
-      const header = scanBracesOutsideStrings(lineTextOf(activeLines[activePrelude]), false).code;
-      const hasBody = header.endsWith('{') || lineTextOf(activeLines[activePrelude + 1]).trim() === '{';
-      const signature = hasBody && /\(|^[+-]\s*\[/.test(header) && !/^(?:if|while|for|switch)\b/.test(header)
-        ? activePrelude : activeLines.findIndex(line => line.kind === 'sig' && line.text.trim() !== '{');
+      const signature = displaySignatureIndex(activeLines, activePrelude);
       const appendFolded = declarations.prepare(activeLines, signature);
       syncPreludeUi(activePrelude);
       const renderEpoch = ++renderSeq;
