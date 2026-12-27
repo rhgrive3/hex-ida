@@ -12,13 +12,13 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { isPhone, openFunctionMenu, openTitleMenu, titleItem } from './phone-shell.mjs';
+import { isPhone, openFunctionMenu, openSourceList, openTitleMenu, titleItem } from './phone-shell.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const BINARY = path.join(ROOT, 'benchmarks/public/codefuse-arm64/inputs/a4e4c352d4e684f01b41d1a21a4e83cbc9a24cc57165494df95babd438ee4641.bin');
 const VIEWPORTS = [
-  ['phone-small', 375, 667], ['phone', 393, 852], ['phone-landscape', 844, 390],
-  ['ipad-mini', 744, 1133], ['ipad-mini-landscape', 1133, 744], ['ipad', 1024, 1366], ['desktop', 1440, 900],
+  ['phone-en', 320, 568], ['phone-small', 375, 667], ['phone', 393, 852], ['phone-landscape', 844, 390],
+  ['ipad-mini', 744, 1133], ['tablet-en', 768, 1024], ['ipad-mini-landscape', 1133, 744], ['ipad', 1024, 1366], ['desktop', 1440, 900],
 ];
 const MIME = { '.html':'text/html; charset=utf-8', '.js':'text/javascript; charset=utf-8', '.css':'text/css; charset=utf-8', '.wasm':'application/wasm', '.json':'application/json; charset=utf-8' };
 
@@ -52,13 +52,72 @@ for (const [engine, browser] of engines) {
 try {
   for (const [vpName, width, height] of VIEWPORTS) {
     const name = `${engine}/${vpName}`;
-    const page = await browser.newPage({ viewport: { width, height }, hasTouch: width < 1200 });
+    const page = await browser.newPage({ viewport: { width, height }, hasTouch: width < 1200, locale: vpName.endsWith('-en') ? 'en-US' : undefined });
     const errors = [];
     page.on('pageerror', (e) => errors.push(String(e)));
     await page.goto(url, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => !!window.__hexUi, null, { timeout: 15000 });
     await page.setInputFiles('#file-input', BINARY);
     await page.waitForFunction(() => (window.__app?.symbols?.functionCount || 0) > 0, null, { timeout: 60000 });
+    if (vpName === 'phone-en') {
+      const warning = page.locator('#integrity-banner');
+      await page.waitForFunction(() => !window.__app.store.get('fileLoading'));
+      await page.evaluate(() => {
+        window.__app.viewer.select(0, false);
+        window.__app._renderIntegrityBanner({ warnings: [
+          'code signature structure is partial; validity remains unknown',
+          'chained-fixups: segment 2 chained page coverage exceeded the shared metadata budget',
+        ] });
+      });
+      const summary = warning.locator('summary');
+      check(`${name}: REG-DEVICE-WARNING: both limits fit without ellipsis`, await summary.evaluate(n =>
+        n.innerText.includes('Signature unverified') && n.innerText.includes('Partial fixups') && n.scrollWidth <= n.clientWidth + 1));
+      await summary.press('Enter');
+      const detail = warning.locator('.integrity-banner-detail');
+      check(`${name}: Enter opens diagnostics with an instruction selected`,
+        await detail.isVisible() && /partial.*chained-fixups/s.test(await detail.innerText()));
+      check(`${name}: budget exhaustion identifies an analysis limit`, /analysis limit/i.test(await detail.innerText()));
+      await summary.press('Space');
+      check(`${name}: Space collapses diagnostics`, await detail.isHidden());
+      const unsupported = 'chained-fixups: segment 2 uses unsupported pointer format 8';
+      for (const extra of [
+        [unsupported],
+        ['segment 2 uses unsupported pointer format 8'],
+        ['chained-fixups: chained import table is incomplete; binding-site coverage cannot be complete',
+          'chained-fixups: segment 2 chained page coverage exceeded the shared metadata budget'],
+      ]) {
+        await page.evaluate(items => window.__app._renderIntegrityBanner({ warnings: [
+          'code signature structure is partial; validity remains unknown', ...items,
+        ] }), extra);
+        check(`${name}: REG-DEVICE-WARNING: visible categories for ${extra[0]}`, await summary.evaluate((n, imports) =>
+          n.innerText.includes('Signature unverified') && n.innerText.includes('Partial fixups')
+          && (!imports || n.innerText.includes('Partial imports')) && n.scrollWidth <= n.clientWidth + 1
+          && n.scrollHeight <= n.clientHeight + 1 && n.offsetHeight <= 46, extra.length === 2));
+        await summary.press('Enter');
+        check(`${name}: cause remains available`, (await detail.innerText()).includes(extra.length === 1 ? extra[0] : 'Analysis limit'));
+      }
+      // A focused scrolling region must keep Space even when a function is selected.
+      const codeRoute = await page.evaluate(() => {
+        const app = window.__app;
+        const fn = app.symbols.functionList(app.codeRegion(), 50)[0];
+        const route = '/code/' + fn.addr;
+        window.__hexUi.router.navigate(route);
+        app._renderIntegrityBanner({ warnings: Array.from({ length: 30 },
+          (_, i) => 'Diagnostic ' + i + ': warning with a deliberately long explanation') });
+        return route;
+      });
+      await summary.press('Enter');
+      await detail.focus();
+      check(`${name}: expanded diagnostics have keyboard focus and overflow`, await detail.evaluate(el =>
+        el === document.activeElement && el.scrollTop === 0 && el.scrollHeight > el.clientHeight && el.clientHeight > 0));
+      await page.keyboard.press('Space');
+      await page.waitForFunction(route => window.__hexUi.router.current.fullPath !== route
+        || document.querySelector('.integrity-banner-detail').scrollTop > 0, codeRoute, { timeout: 3000 });
+      check(`${name}: REG-DEVICE-WARNING: Space scrolls diagnostics without switching to pseudocode`,
+        await detail.evaluate((el, route) => el.scrollTop > 0 && window.__hexUi.router.current.fullPath === route, codeRoute));
+      await warning.locator('.integrity-banner-close').click();
+    }
+
     const fn = await page.evaluate(() => { const a = window.__app; const l = a.symbols.functionList(a.codeRegion(), 5000); return l[Math.floor(l.length / 2)].addr.toString(); });
     await page.evaluate((a) => window.__hexUi.router.navigate('/function/' + a + '/pseudocode'), fn);
     await page.waitForSelector('.ui-pseudocode-line:not(.prelude)', { timeout: 30000 });
@@ -77,6 +136,44 @@ try {
     }
     check(`${name}: no horizontal page overflow`, await page.evaluate(() => document.body.scrollWidth - innerWidth <= 1));
 
+    if (vpName === 'tablet-en') {
+      const tabs = page.locator('.ui-workspace-head [role="tablist"]');
+      check(`${name}: REG-DEVICE-TABS: all labels through Runtime fit beside the actions`, await tabs.evaluate(el => {
+        const rect = el.getBoundingClientRect();
+        const buttons = [...el.querySelectorAll('[role="tab"]')];
+        return buttons.at(-1)?.textContent.trim() === 'Runtime' && buttons.every(button => {
+          const r = button.getBoundingClientRect();
+          return r.left >= rect.left - 1 && r.right <= rect.right + 1 && r.width > 0
+            && button.scrollWidth <= button.clientWidth + 1 && button.contains(document.elementFromPoint(r.right - 2, r.top + r.height / 2));
+        });
+      }));
+    }
+
+    if (vpName === 'desktop') {
+      await page.setViewportSize({ width: 768, height: 1024 });
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      check(`${name}: REG-DEVICE-LAUNCHER: narrowing with a mouse keeps the launcher above Functions`,
+        await page.locator('#ai-launcher').evaluate(button => {
+          const r = button.getBoundingClientRect();
+          return !!button.closest('.ui-product-chrome') && r.width >= 44
+            && r.bottom <= document.querySelector('.ui-function-list').getBoundingClientRect().top;
+        }));
+      await page.setViewportSize({ width: 844, height: 390 });
+      await openSourceList(page);
+      const launcher = page.locator('#ai-launcher');
+      await launcher.focus();
+      check(`${name}: landscape launcher stays in the source list above Functions`, await launcher.evaluate(button => {
+        const r = button.getBoundingClientRect();
+        return !!button.closest('.ui-bottom-nav') && r.height >= 44 && r.width >= 44
+          && r.bottom <= document.querySelector('.ui-function-list').getBoundingClientRect().top;
+      }));
+      await page.setViewportSize({ width: 768, height: 1024 });
+      await page.locator('.ui-product-chrome > #ai-launcher').waitFor();
+      check(`${name}: REG-LAUNCHER-FOCUS: returning to tablet keeps keyboard focus on the launcher`,
+        await launcher.evaluate(button => button.matches(':focus') && !button.closest('[inert]')));
+      await page.setViewportSize({ width, height });
+    }
+
     // Display toggles live in the function "•••" menu under 「表示」 (one menu
     // instead of a second 「その他 ▾」 next to it).
     // #10108: checked display actions expose menuitemcheckbox, while
@@ -85,7 +182,32 @@ try {
     await openFunctionMenu(page);
     const panel = await page.locator('.menu').boundingBox();
     check(`${name}: More menu stays inside the viewport`, !!panel && panel.x >= 0 && panel.x + panel.width <= width + 1 && panel.y + panel.height <= height + 1, JSON.stringify(panel));
-    check(`${name}: Wrap starts off`, !/^✓/.test((await menuItem(/折り返し|Wrap/).textContent()).trim()));
+    if (phone) {
+      const labelsFit = () => page.locator('.nt-ins-actions').evaluate(bar => {
+        const actions = [...bar.querySelectorAll('button:not([hidden])')];
+        return actions.length === 4 && actions.every(b => {
+          const r = b.getBoundingClientRect();
+          const label = b.querySelector('span');
+          const text = label.getBoundingClientRect();
+          return label.textContent === b.getAttribute('aria-label') && text.height >= 10 && text.width >= label.scrollWidth - 1
+            && text.left >= r.left && text.right <= r.right && text.top >= r.top && text.bottom <= r.bottom
+            && r.width >= 44 && r.height >= 44 && r.bottom <= innerHeight + 1;
+        });
+      });
+      check(`${name}: REG-DEVICE-LABELS: inspector actions have readable labels`, await labelsFit());
+      if (vpName === 'phone-en') {
+        const enlarged = await page.addStyleTag({ content: '.nt-ins-action > span { font-size: 20px !important; }' });
+        try {
+          check(`${name}: REG-DEVICE-LABELS: 20px References and Assembly fit inside their buttons`, await labelsFit());
+        } finally { await enlarged.evaluate(el => el.remove()); }
+      }
+      check(`${name}: REG-DEVICE-WRAP: C fits without horizontal scrolling by default`,
+        await menuItem(/折り返し|Wrap/).getAttribute('aria-checked') === 'true'
+        && await page.locator('.ui-pseudocode').evaluate(el => el.classList.contains('wrap') && el.scrollWidth <= el.clientWidth + 1));
+      await menuItem(/折り返し|Wrap/).click();
+      await openFunctionMenu(page);
+    }
+    check(`${name}: Wrap is off before enabling it`, !/^✓/.test((await menuItem(/折り返し|Wrap/).textContent()).trim()));
     await menuItem(/折り返し|Wrap/).click();
     check(`${name}: Wrap turns on and wraps the code`, await page.locator('.ui-pseudocode').evaluate((el) => el.classList.contains('wrap')));
     await openFunctionMenu(page);
@@ -125,6 +247,28 @@ try {
     await page.waitForTimeout(250);
     const held = await (phone ? page.locator('.nt-title') : bar).boundingBox();
     check(`${name}: toolbar stays visible while the code scrolls`, !!held && held.y >= -1 && held.y < height * 0.3, String(held && Math.round(held.y)));
+    if (vpName === 'tablet-en') {
+      // REG-DEVICE-TABS: the sample adds Practice beside the seven tabs.
+      await page.evaluate(async () => {
+        const app = window.__app;
+        await app.openSample();
+        await app.symbolsReady;
+        await app.ensureFunctions(app.codeRegion());
+        const fn = app.symbols.functionList(app.codeRegion(), 50).find(f => f.name === '_apply_damage');
+        window.__hexUi.router.navigate('/function/' + fn.addr + '/pseudocode');
+      });
+      const guide = page.locator('.ui-workspace-head').getByRole('button', { name: 'Practice' });
+      await guide.waitFor();
+      check(`${name}: REG-DEVICE-TABS: Runtime fits with Practice`,
+        await page.locator('.ui-workspace-head [role="tablist"]').evaluate(el => {
+          const tabs = [...el.querySelectorAll('[role="tab"]')];
+          return tabs.at(-1)?.textContent.trim() === 'Runtime' && el.scrollWidth <= el.clientWidth + 1
+            && tabs.every(t => t.clientWidth > 0 && t.scrollWidth <= t.clientWidth + 1);
+        }));
+      await guide.click();
+      await page.locator('.sheet .sample-guide').waitFor();
+      check(`${name}: Practice opens from the header`, await page.locator('.sheet .sample-guide').isVisible());
+    }
     check(`${name}: no page errors`, errors.length === 0, errors.join(' | ').slice(0, 200));
     await page.close();
   }

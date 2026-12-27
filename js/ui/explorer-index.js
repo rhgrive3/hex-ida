@@ -1,4 +1,5 @@
 import { demangleSymbol } from '../analysis/types/core/symbol-demangler.js';
+import { isMappedRegion } from '../binary/region-lookup.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 const stringCache = new WeakMap();
 const functionSearchCache = new WeakMap();
@@ -23,6 +24,38 @@ function attachQueryStatus(rows, result) {
   return rows;
 }
 
+function canonicalStart(row) {
+  return toBigAddr(row?.address ?? row?.startAddress ?? row?.start ?? row?.id);
+}
+
+// REG-EXPLORER-SIZE (tests/ui/explorer-query-regressions.mjs): a one-row
+// page at 0x1000 still needs 0x1008 as its bound. Look ahead on the same
+// snapshot without changing the returned rows, continuation or totals.
+async function nextPageStart(api, snapshot, result, signal) {
+  const rows = result?.value;
+  if (!Array.isArray(rows) || !rows.length) return null;
+  const last = canonicalStart(rows[rows.length - 1]);
+  if (last == null) return null;
+  let i = rows.length - 1;
+  while (i >= 0 && rows[i]?.size != null && canonicalStart(rows[i]) === last) i--;
+  if (i < 0 || canonicalStart(rows[i]) !== last) return null;
+  let offset = result.page?.next;
+  let limit = 1;
+  while (Number.isSafeInteger(offset) && offset > 0) {
+    const page = await api.functions(snapshot, {}, { offset, limit }, { signal });
+    if (signal?.aborted) throw abortError();
+    if (!Array.isArray(page?.value) || !page.value.length) break;
+    for (const row of page.value) {
+      const start = canonicalStart(row);
+      if (start !== last) return start;
+    }
+    if (page.page?.next !== offset + page.value.length) break;
+    offset = page.page.next;
+    limit = 64; // Batch any further aliases at the same address.
+  }
+  return null;
+}
+
 export async function queryFunctions(app, query, { signal, offset = 0, limit = 200 } = {}) {
   if (!app?.analysisQueries) return [];
   const q = String(query || '').trim().toLowerCase();
@@ -31,7 +64,7 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
   const matchedHex = addressMatch ? (addressMatch[1] || addressMatch[2]) : null;
   const filter = matchedHex ? { address:BigInt('0x' + matchedHex) } : (q ? { text:q } : {});
   const ambiguousLabel = !matchedHex && /^sub_[a-f]+$/i.test(q) ? BigInt('0x' + q.slice(4)) : null;
-  let result;
+  let result, followingStart = null;
   // Lazy function discovery can advance the canonical identity during the
   // first query. Re-snapshot once; never display or accept the stale result.
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -56,6 +89,9 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
       // adapter produces matching page metadata, including off-end pages.
       result = await app.analysisQueries.functions(snapshot, resolvedFilter, { offset, limit }, { signal });
       if (signal?.aborted) throw abortError();
+      if (!q && result?.page?.next != null) {
+        followingStart = await nextPageStart(app.analysisQueries, snapshot, result, signal);
+      }
       break;
     } catch (error) {
       if (signal?.aborted) throw abortError();
@@ -67,7 +103,7 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
   const rawRows = Array.isArray(result?.value) ? result.value : [];
   let invalidRows = result?.value != null && !Array.isArray(result.value);
   for (const row of rawRows) {
-    const addr = toBigAddr(row?.address ?? row?.startAddress ?? row?.start ?? row?.id);
+    const addr = canonicalStart(row);
     if (addr == null) { invalidRows = true; continue; }
     rows.push({ addr, name:row.name || `sub_${addr.toString(16).toUpperCase()}`, size:row.size ?? null });
   }
@@ -89,6 +125,9 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
   if (!alreadySorted) {
     rows.sort((a, b) => (a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0));
   }
+  // REG-EXPLORER-SIZE: a text filter (or a discarded malformed row)
+  // can hide intervening starts. Only unfiltered neighbours bound a gap.
+  if (!q && !invalidRows) estimateFunctionSizes(rows, sizeRegions(app), followingStart);
   return attachQueryStatus(rows, result);
 }
 
@@ -98,7 +137,7 @@ function sizeNumOf(size) {
   if (size == null) return -1;
   if (typeof size === 'bigint') return size <= MAX_SAFE_BIG ? Number(size) : Number.MAX_SAFE_INTEGER;
   const n = Number(size);
-  return Number.isFinite(n) && n >= 0 ? n : -1;
+  return Number.isFinite(n) && n >= 0 ? Math.min(n, Number.MAX_SAFE_INTEGER) : -1;
 }
 
 function toBigAddr(value) {
@@ -135,12 +174,102 @@ async function hasOutOfOrderLabel(addrs, from, signal) {
   return false;
 }
 
-async function getFunctionSearchIndex(symbols, signal) {
+// REG-EXPLORER-SIZE (tests/ui/explorer-query-regressions.mjs): bainary-test
+// has starts but no recorded ends. The gap is a UI hint only. Never supply
+// it to function ownership, or infer it from the filtered or sorted page.
+function sizeRegions(app) {
+  const raw = app?.store?.get?.('regions');
+  const stored = Array.isArray(raw) && raw.length > 0;
+  const regions = stored ? raw : app?.symbols?.functionRegions;
+  if (!regions?.length) return null;
+  const bounds = [];
+  for (const r of regions) {
+    if (stored && (!isMappedRegion(r) || r.exec === false)) continue;
+    const start = toBigAddr(stored ? r.vmAddr : r?.start);
+    if (start == null) continue;
+    const size = stored ? toBigAddr(r.size) : null;
+    const end = stored ? (size == null ? null : start + size) : toBigAddr(r.end);
+    if (end != null && end > start) bounds.push({ start, end });
+  }
+  // As in SymbolIndex, prefer the latest start and then the shortest band.
+  return bounds.sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1
+    : a.end > b.end ? -1 : a.end < b.end ? 1 : 0);
+}
+
+function sameRegions(a, b) {
+  return a === b || (a && b && a.length === b.length &&
+    a.every((r, i) => r.start === b[i].start && r.end === b[i].end));
+}
+
+function gapEstimator(regions) {
+  // Sweep the address-ordered index once, including nested executable bands.
+  const active = [];
+  let cursor = 0, previous = null;
+  return (addr, next) => {
+    if (next == null || next <= addr) return null;
+    if (regions) {
+      if (previous != null && addr < previous) { cursor = 0; active.length = 0; }
+      previous = addr;
+      while (cursor < regions.length && regions[cursor].start <= addr) active.push(regions[cursor++].end);
+      while (active.length && active[active.length - 1] <= addr) active.pop();
+      if (!active.length) return null;
+      const end = active[active.length - 1];
+      if (next > end) next = end;
+    }
+    const gap = next - addr;
+    return gap <= 1048576n ? gap : null;
+  };
+}
+
+function estimateFunctionSizes(entries, regions, followingStart = null) {
+  const estimate = gapEstimator(regions);
+  let next = 1;
+  for (let i = 0; i < entries.length; i++) {
+    const row = entries[i];
+    if (row.size != null) continue;
+    if (next <= i) next = i + 1;
+    while (next < entries.length && entries[next].addr === row.addr) next++;
+    const gap = estimate(row.addr, entries[next]?.addr ?? followingStart);
+    if (gap != null) {
+      row.estimatedSize = gap;
+      if ('sortSizeNum' in row) row.sortSizeNum = Number(gap);
+    }
+  }
+}
+
+// Saved and edited lists can include non-function bookmarks. Look up each
+// actual start in the full symbol table without building a search index.
+export function functionSizeLookup(app) {
+  const estimate = gapEstimator(sizeRegions(app));
+  return addr => {
+    const symbols = app.symbols;
+    const fn = symbols?.functionAt?.(addr);
+    const start = toBigAddr(fn?.start);
+    const end = toBigAddr(fn?.end);
+    if (start != null && end != null && end > start) return { size:end - start };
+    if (start !== addr) return { size:null };
+    // REG-EXPLORER-SIZE: functionAt may pick the first of several aliases.
+    // Match the index's next distinct start, including in Saved and Edited.
+    let next;
+    if (Number.isSafeInteger(fn.index) && symbols.funcs) {
+      let i = fn.index + 1;
+      while (i < symbols.funcs.length && toBigAddr(symbols.funcs[i]) === addr) i++;
+      next = symbols.funcs[i];
+    } else {
+      next = symbols.nextFunctionStart?.(addr);
+    }
+    return { size:null, estimatedSize:estimate(addr, toBigAddr(next)) };
+  };
+}
+
+async function getFunctionSearchIndex(app, signal) {
+  const symbols = app.symbols;
   const gen = symbols.gen ?? 0;
   const cached = functionSearchCache.get(symbols);
-  if (cached && cached.gen === gen) return cached.entries;
+  if (cached && cached.gen === gen && cached.funcs === symbols.funcs && cached.length === symbols.funcs.length &&
+      cached.ends === symbols.funcEnds && sameRegions(cached.regions, sizeRegions(app))) return cached.entries;
 
-  const funcs = isAddrList(symbols.funcs) ? symbols.funcs : [];
+  const funcs = symbols.funcs;
   const n = funcs.length;
   const addrs = isAddrList(symbols.addrs) ? symbols.addrs : [];
   const symNames = Array.isArray(symbols.names) ? symbols.names : [];
@@ -149,7 +278,9 @@ async function getFunctionSearchIndex(symbols, signal) {
   const hasRenames = Boolean(renames && renames.size > 0);
   const renameByBig = hasRenames ? normalizeAddrMap(renames) : null;
   const hasFnEnd = typeof symbols._functionEnd === 'function';
-  const funcEnds = isAddrList(symbols.funcEnds) ? symbols.funcEnds : null;
+  const ends = symbols.funcEnds;
+  const funcEnds = isAddrList(ends) ? ends : null;
+  const changed = () => (symbols.gen ?? 0) !== gen || symbols.funcs !== funcs || funcs.length !== n || symbols.funcEnds !== ends;
 
   const entries = [];
   let symIdx = 0;
@@ -159,7 +290,7 @@ async function getFunctionSearchIndex(symbols, signal) {
   for (let i = 0; i < n; i++) {
     if ((i & (YIELD_EVERY - 1)) === 0 && i > 0) {
       await yieldControl(signal);
-      if ((symbols.gen ?? 0) !== gen) return getFunctionSearchIndex(symbols, signal);
+      if (changed()) return getFunctionSearchIndex(app, signal);
     }
     const addr = toBigAddr(funcs[i]);
     if (addr == null) continue;
@@ -177,7 +308,7 @@ async function getFunctionSearchIndex(symbols, signal) {
         else if (!checkedLabelOrder && symIdx + 1 < m) {
           checkedLabelOrder = true;
           needLookup = await hasOutOfOrderLabel(addrs, symIdx, signal);
-          if ((symbols.gen ?? 0) !== gen) return getFunctionSearchIndex(symbols, signal);
+          if (changed()) return getFunctionSearchIndex(app, signal);
         }
         break;
       }
@@ -187,7 +318,7 @@ async function getFunctionSearchIndex(symbols, signal) {
       for (let j = 0; j < m; j++) {
         if ((j & (YIELD_EVERY - 1)) === 0 && j > 0) {
           await yieldControl(signal);
-          if ((symbols.gen ?? 0) !== gen) return getFunctionSearchIndex(symbols, signal);
+          if (changed()) return getFunctionSearchIndex(app, signal);
         }
         const symAddr = toBigAddr(addrs[j]);
         if (symAddr != null && !namesByAddr.has(symAddr)) namesByAddr.set(symAddr, symNames[j] || null);
@@ -219,11 +350,14 @@ async function getFunctionSearchIndex(symbols, signal) {
       demangledLower,
       hexLower,
       size,
-      sizeNum: sizeNumOf(size),
+      estimatedSize: null,
+      sortSizeNum: sizeNumOf(size),
     });
   }
   if (namesByAddr) entries.sort(compareAddrBig);
-  functionSearchCache.set(symbols, { gen, entries });
+  const regions = sizeRegions(app);
+  estimateFunctionSizes(entries, regions);
+  functionSearchCache.set(symbols, { gen, entries, regions, funcs, length:n, ends });
   return entries;
 }
 
@@ -269,6 +403,30 @@ function compareAddrBig(a, b) {
   return a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0;
 }
 
+function sortSizeOf(item) {
+  return item.sortSizeNum ?? sizeNumOf(item.size ?? item.estimatedSize);
+}
+
+export function compareFunctionSize(a, b) {
+  const sa = sortSizeOf(a), sb = sortSizeOf(b);
+  if (sa !== sb) return sb - sa;
+  // REG-EXPLORER-SIZE: 2^60 and 2^60 + 1 share a numeric sort key.
+  if (sa >= Number.MAX_SAFE_INTEGER) {
+    const aa = toBigAddr(a.size), bb = toBigAddr(b.size);
+    if (aa != null && bb != null && aa !== bb) return aa < bb ? 1 : -1;
+  }
+  return Number(b.size != null) - Number(a.size != null);
+}
+
+export function functionSizePriority(item) {
+  const span = sortSizeOf(item);
+  return span > 0 ? Math.min(200, Math.log2(1 + span) * 10) : 0;
+}
+
+function functionItem({ addr, name, size, estimatedSize }) {
+  return estimatedSize == null ? { addr, name, size } : { addr, name, size, estimatedSize };
+}
+
 function sortMatchedEntries(matched, { sort, hasQuery, prioritySet, savedSet, editedSet }) {
   if (sort === 'name') {
     matched.sort((a, b) => {
@@ -277,16 +435,15 @@ function sortMatchedEntries(matched, { sort, hasQuery, prioritySet, savedSet, ed
     });
   } else if (sort === 'size') {
     matched.sort((a, b) => {
-      const sa = a.sizeNum ?? sizeNumOf(a.size);
-      const sb = b.sizeNum ?? sizeNumOf(b.size);
-      if (sa !== sb) return sb - sa;
+      const diff = compareFunctionSize(a, b);
+      if (diff) return diff;
       if (hasQuery && a.rank !== b.rank) return a.rank - b.rank;
       return compareAddrBig(a, b);
     });
   } else if (sort === 'priority') {
     const useSplitPriority = Boolean(savedSet || editedSet);
     const len = matched.length;
-    const scores = new Int16Array(len);
+    const scores = new Float64Array(len);
     const wrapped = new Array(len);
     for (let i = 0; i < len; i++) {
       const entry = matched[i];
@@ -294,6 +451,7 @@ function sortMatchedEntries(matched, { sort, hasQuery, prioritySet, savedSet, ed
       scores[i] = useSplitPriority
         ? ((setHasAddr(savedSet, addr) ? 1000 : 0) + (setHasAddr(editedSet, addr) ? 500 : 0))
         : (setHasAddr(prioritySet, addr) ? 1000 : 0);
+      scores[i] += functionSizePriority(entry);
       wrapped[i] = i;
     }
     wrapped.sort((ia, ib) => {
@@ -364,11 +522,11 @@ export async function queryFunctionsFast(
       const rank = q ? matchRank(nameLower, hexLower, q, hexQuery) : 0;
       if (q && rank < 0) continue;
       if (normExclude && normExclude.has(addr)) { excludedCount++; continue; }
-      matched.push({ addr, name, nameLower, hexLower, size: row.size ?? null, sizeNum: sizeNumOf(row.size), rank });
+      matched.push({ ...row, addr, name, nameLower, hexLower, sortSizeNum: sortSizeOf(row), rank });
     }
     if (needsPostProcess) {
       sortMatchedEntries(matched, { sort, hasQuery: Boolean(q), prioritySet: normPriority, savedSet: normSaved, editedSet: normEdited });
-      const items = matched.slice(start, start + count).map(({ addr, name, size }) => ({ addr, name, size }));
+      const items = matched.slice(start, start + count).map(functionItem);
       return {
         items,
         total: matched.length,
@@ -376,7 +534,7 @@ export async function queryFunctionsFast(
         complete: (rows?.completeness ? rows.completeness === 'complete' : true) && rows?.queryPage?.next == null,
       };
     }
-    const items = matched.map(({ addr, name, size }) => ({ addr, name, size }));
+    const items = matched.map(functionItem);
     return {
       items,
       total: rows?.queryPage?.total ?? items.length,
@@ -385,7 +543,7 @@ export async function queryFunctionsFast(
     };
   }
 
-  const indexed = await getFunctionSearchIndex(symbols, signal);
+  const indexed = await getFunctionSearchIndex(app, signal);
   if (signal?.aborted) throw abortError();
   const entries = resolveAmbiguousLabel(indexed, q, hexQuery);
   let matched;
@@ -414,7 +572,7 @@ export async function queryFunctionsFast(
   sortMatchedEntries(matched, { sort, hasQuery: Boolean(q), prioritySet: normPriority, savedSet: normSaved, editedSet: normEdited });
 
   const total = matched.length;
-  const items = matched.slice(start, start + count).map(({ addr, name, size }) => ({ addr, name, size }));
+  const items = matched.slice(start, start + count).map(functionItem);
   return { items, total, excludedCount, complete: true };
 }
 

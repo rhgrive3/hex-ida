@@ -529,3 +529,36 @@ test('P3-S07-001: PlatformPluginRegistry.invoke() releases child ResourceBudget 
   assert.equal(coreRes.ok, true);
   assert.equal(coreChildren.size, 0, 'custom mock child scope matched by reference identity must be deleted');
 });
+
+test('REG-STRUCT-PCREL: showStructRecover requires a whole load inside an Objective-C table', async () => {
+  const { doc, overlays } = createFakeDom();
+  const { document, window, requestAnimationFrame } = globalThis;
+  globalThis.document = doc;
+  globalThis.window = { addEventListener() {}, removeEventListener() {}, location: { search: '' } };
+  globalThis.requestAnimationFrame = fn => { fn(); return 1; };
+  const { closeAllSheets } = await import('../js/ui.js');
+  const { lang, setLang } = await import('../js/i18n.js');
+  const original = lang();
+  try {
+    const { buildSemanticModel } = await import('../js/blocks.js');
+    const { showStructRecover } = await import('../js/tools-base.js');
+    const table = { vmAddr: 0x4000n, size: 64n, section: '__objc_selrefs' };
+    const store = new Map([['regions', [table]], ['currentRegion', {}]]);
+    for (const locale of ['ja', 'en']) {
+      setLang(locale);
+      for (const [mn, offset, inside] of [['ldur',60,false],['ldur',56,true],['ldp',-8,false],['ldp',0,true]]) {
+        closeAllSheets();
+        const model = buildSemanticModel([
+          { row: 0, address: 0x1000n, mn: 'adrp', ops: 'x8, #0x4000' },
+          { row: 1, address: 0x1004n, mn, ops: (mn === 'ldp' ? 'x2, ' : '') + 'x1, [x8, #' + offset + ']' },
+        ]);
+        await showStructRecover({ store, analyzeFunctionAt: async () => ({ model }) }, 0x1000n);
+        assert.equal(overlays.textContent.includes('__objc_selrefs'), inside);
+      }
+    }
+  } finally {
+    closeAllSheets();
+    setLang(original);
+    Object.assign(globalThis, { document, window, requestAnimationFrame });
+  }
+});

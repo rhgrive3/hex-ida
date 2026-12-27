@@ -96,6 +96,25 @@ static void chunks() {
 // but incomplete span list. A negative status tells ptrScanSpansWasm to
 // retry the complete statement with the JS parser, retaining both neighbors.
 static void pointer_spans() {
+  // REG-OBJC-IR-SLOT: 0x1005B1C70 reads a class and a selector. Only the
+  // complete pointer reads may be named using the corresponding file slots.
+  const auto slot_load = [](const std::string& text) {
+    HexPtrSpan span{};
+    return hex_ptr_scan_spans(text.data(), static_cast<uint32_t>(text.size()), &span, 1u) == 1 &&
+           (span.flags & HEX_PTR_SPAN_SLOT_LOAD) != 0u;
+  };
+  test(slot_load("v2 = *(_QWORD *)unk_102924708;"), "class load");
+  test(slot_load("sub_101AC3898(v1, *(uint64_t*)unk_1028F1578);"), "selector load");
+  test(slot_load("return *(uint64_t*)unk_102924708;"), "return slot value");
+  test(slot_load("r = ((T (*)(uint64_t))fn)(*(_QWORD *)unk_102924708);"), "cast callee argument");
+  for (const char* text : {
+         "v = (uint64_t*)unk_102924708;", "v = *(double*)unk_102924708;",
+         "v = *(uint32_t*)unk_102924708;", "v = *(uint64_t*)(unk_102924708 + 8);",
+         "*(uint64_t*)unk_102924708 = x;", "++*(uint64_t*)unk_102924708;",
+         "v = &(*(uint64_t*)unk_102924708);", "v = x *(uint64_t*)unk_102924708;",
+         "v = sizeof(*(uint64_t*)unk_102924708);", "v = *(uint64_t*)unk_102924708[1];",
+         "v = *(uint64_t*)unk_102924708_alias;", "v = *(uint64_t*)unk_10000000000000000;"})
+    test(!slot_load(text), text);
   for (uint32_t len : {65534u, 65535u, 65536u, 65537u}) {
     const std::string type = "unsigned" + std::string(len - 11u, ' ') + "int";
     const std::string input = "*(int *)a + *(" + type + " *)b + *(char *)c;";

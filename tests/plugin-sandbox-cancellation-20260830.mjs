@@ -8,7 +8,7 @@ const sandbox = fs.readFileSync(new URL('../js/sandbox.js', import.meta.url), 'u
 assert.match(plugins, /async run\(id, out, options = \{\}\)/);
 assert.match(plugins, /createApi\(this\.app, out, options\)/);
 assert.match(plugins, /mode: 'plugin'[\s\S]*signal \}/);
-assert.match(tools, /new Sheet\('プラグイン', \{[\s\S]*plugin-sheet-closed/);
+assert.match(tools, /new Sheet\(t\('plugins\.title'\), \{\s*onClose: \(\) => runController\?\.abort\('plugin-sheet-closed'\)/);
 const runStart = tools.indexOf('  function runPlugin(p) {');
 const runEnd = tools.indexOf('\n  const body = el(\'div\');', runStart);
 assert.ok(runStart >= 0 && runEnd > runStart, 'plugin runner scope must be present');
@@ -28,3 +28,6 @@ assert.match(sandbox, /signal\.addEventListener\('abort', onAbort, \{ once: true
 assert.match(sandbox, /signal\.removeEventListener\('abort', onAbort\)/);
 
 console.log('plugin sandbox cancellation wiring: PASS');
+
+// A sandbox timeout carries a Japanese fallback message even on English pages.
+assert.match(tools, /res\.timedOut \? t\('plugins\.runTimeout'\) : res\.error/);

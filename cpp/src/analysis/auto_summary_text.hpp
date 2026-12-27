@@ -39,7 +39,7 @@ struct Text {
 };
 
 enum Rule {
-  Any, Whole, BeginWord, EndWord, EndText, Auth, Draw, Present, Progress, Buff, UnitName,
+  Any, Whole, FeatureWord, BeginWord, EndWord, EndText, Auth, Draw, Present, Progress, Buff, UnitName,
   Mission, Clan, Party, Version, Frida, Adjust, Url, Path, Rewarded, Todo,
   Player, ClassParty, Bag, App, Coin, Gem, Api, Ad, Pinning, Hash, Guard, Se, Guide, View, Table,
 };
@@ -53,6 +53,9 @@ inline bool accepts(Text s, uint32_t i, uint32_t j, Rule rule, const Unit* key) 
   switch (rule) {
     case Any: return true;
     case Whole: return !word(prev) && !word(next);
+    // REG-FEATURE-SOURCES (wasm-auto-summary.test.mjs): GADRewardedAd
+    // is not a reward word. Keep underscore-separated resource keys.
+    case FeatureWord: return (!word(prev) || prev == '_') && (!word(next) || next == '_');
     case BeginWord: return !word(prev);
     case EndWord: return !word(next);
     case EndText: return j == s.n;
@@ -122,9 +125,9 @@ constexpr Term terms[] = {
   {1,u"transaction"},{1,u"subscription"},{1,u"restore"},{1,u"price"},{1,u"checkout"},
   {1,u"課金"},{1,u"購入"},{1,u"決済"},{1,u"レシート"},{1,u"支払"},{1,u"有料"},
   {1,u"ストア"},{1,u"石"},{1,u"ジェム"},{1,u"コイン"},
-  {2,u"gacha"},{2,u"lottery"},{2,u"draw",Draw},{2,u"reward"},{2,u"bonus"},{2,u"present",Present},
-  {2,u"gift"},{2,u"ガチャ"},{2,u"抽選"},{2,u"報酬"},{2,u"ボーナス"},{2,u"プレゼント"},
-  {2,u"received"},{2,u"受け取"},{2,u"排出"},{2,u"確率"},{2,u"レア"},
+  {2,u"gacha",FeatureWord},{2,u"lottery",FeatureWord},{2,u"draw",FeatureWord},{2,u"reward",FeatureWord},{2,u"bonus",FeatureWord},{2,u"present",FeatureWord},
+  {2,u"loginbonus",FeatureWord},{2,u"gift",FeatureWord},{2,u"ガチャ"},{2,u"抽選"},{2,u"報酬"},{2,u"ボーナス"},{2,u"プレゼント"},
+  {2,u"received",FeatureWord},{2,u"受け取"},{2,u"排出"},{2,u"確率"},{2,u"レア"},
   {3,u"save"},{3,u"progress",Progress},{3,u"checkpoint"},{3,u"userdefault"},{3,u"preference"},
   {3,u"realm"},{3,u"sqlite"},{3,u".db",EndWord},{3,u"セーブ"},{3,u"保存"},{3,u"データ"},
   {3,u"進行"},{3,u"記録"},

@@ -890,6 +890,10 @@ export class Backend {
   }
 
   probe() {
+    if (this.formatId === 'unknown' && this.legacyInfo?.format === 'Raw binary') {
+      if (this.legacyInfo.raw?.capability?.architecture !== 'arm64') return this.probeArchitectures();
+      return this._callTo('legacy', 'probe', {});
+    }
     if (this.formatId === 'macho' || this.arm64Bridge) return this._callTo('legacy', 'probe', {});
     return this._callTo('platform', 'probe', {});
   }
@@ -2133,11 +2137,16 @@ export class Backend {
     const file = this.file;
     const gen = this.gen;
     const transportEpoch = this.transportEpoch;
-    const result = await awaitCancellableProducer(this._callTo('platform', 'hash', {}, null, onProgress), signal);
+    // REG-DEVICE-RAW: the platform worker rejected this file. Use the same
+    // cancellable file digest as ensureBinaryId so a saved CPU is bound to
+    // the actual bytes, even when another upload has the same name and size.
+    const hash = this.formatId === 'unknown' && this.legacyInfo?.format === 'Raw binary'
+      ? (await sha256BlobHex(file, { signal, onProgress })).hex
+      : (await awaitCancellableProducer(this._callTo('platform', 'hash', {}, null, onProgress), signal)).hash;
     if (this.file !== file || this.gen !== gen || this.transportEpoch !== transportEpoch) {
       throw new StaleRequestError();
     }
-    this.contentHash = result.hash;
+    this.contentHash = hash;
     return this.contentHash;
   }
 
@@ -2149,7 +2158,22 @@ export class Backend {
     if (!support?.support?.[architecture]) return { supported: false, architecture, instructions: [] };
     if (this.formatId === 'macho') return { supported: false, architecture, instructions: [], compatibility: 'legacy-viewer' };
     const requestedLength = Number(Math.min(1024 * 1024, options.length || 4096));
-    const read = await awaitCancellableProducer(this._callTo('platform', 'readAt', { addr, len: requestedLength, text: false }), options.signal ?? null);
+    // REG-DEVICE-RAW (workbench-columns.browser): a raw file has no
+    // platform mapping. Only the chosen viewer decoder can read file offsets.
+    let read;
+    if (this.formatId === 'unknown' && this.legacyInfo?.format === 'Raw binary') {
+      const raw = this.legacyInfo.raw;
+      if (!options.architecture || raw?.capability?.architecture !== options.architecture ||
+          !raw.capability.viewerCanDisassemble || typeof addr !== 'bigint' || addr < 0n || addr >= raw.size ||
+          !Number.isSafeInteger(requestedLength) || requestedLength <= 0) {
+        return { supported: false, architecture, instructions: [] };
+      }
+      const start = Number(addr);
+      const buffer = await awaitCancellableProducer(this.file.slice(start, start + requestedLength).arrayBuffer(), options.signal ?? null);
+      read = { found: true, region: raw.name, fileOffset: addr, bytes: new Uint8Array(buffer), transferredOwnedBytes: true };
+    } else {
+      read = await awaitCancellableProducer(this._callTo('platform', 'readAt', { addr, len: requestedLength, text: false }), options.signal ?? null);
+    }
     if (uiEpoch !== this.gen) throw new StaleRequestError();
     if (!read?.found) return { supported: true, architecture, instructions: [], found: false };
     const readLength = Number(read.bytes?.length ?? 0);

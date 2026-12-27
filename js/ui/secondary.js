@@ -2,6 +2,7 @@ import {
   h, uiButton, screen, card, listRow, sectionTitle, emptyState, bindIndexSearch,
 } from './primitives.js';
 import { pick, lang } from '../i18n.js';
+import { plainInstructionStyleHint } from '../viewer/architecture-presentation.js';
 import { CHAPTERS, codeLines, loadProgress, saveProgress, chapterById } from '../learn.js';
 import { GLOSSARY, searchGlossary } from '../glossary.js';
 import { toast } from '../ui.js';
@@ -102,13 +103,15 @@ function renderSettings(app, router) {
     s.body.append(appearance.root);
 
     const code = card(pick('コード', 'Code'));
+    const styleHint = plainInstructionStyleHint(app.store.get('architecture') || app.store.get('capability')?.architecture);
     code.body.append(choiceRow({
       title: pick('命令の解説を表示', 'Explain each instruction'),
+      subtitle: app.prefs.explain ? styleHint : null,
       selected: !!app.prefs.explain,
       toggle: true,
       onClick: () => { app.setExplain(!app.prefs.explain); render(); },
     }));
-    if (app.prefs.explain) {
+    if (app.prefs.explain && !styleHint) {
       code.body.append(settingRow(pick('解説の形式', 'Explanation style'), 'note-style', [
         ['ja', pick('日本語', 'Plain')],
         ['pseudo', pick('疑似C', 'Pseudocode')],

@@ -8,6 +8,7 @@ import { getEngineMode, recordFallback, recordWasmCall } from '../core/hex-engin
 export const HEX_PTR_SPAN_DEREF  = 1 << 0;
 export const HEX_PTR_SPAN_CONST  = 1 << 1;
 export const HEX_PTR_SPAN_PARENS = 1 << 2;
+export const HEX_PTR_SPAN_SLOT_LOAD = 1 << 3;
 
 export const HEX_WEBS_NODE_REMOVED = 1 << 0;
 export const HEX_WEBS_NODE_IS_FOR  = 1 << 1;
@@ -374,6 +375,7 @@ export function ptrScanSpansWasm(code, elemTypeFn, opts = null) {
       const rawType = s.slice(typeOff, typeOff + typeLen).replace(/\s+/g, ' ').trim();
       rawSpans[i] = {
         kind: (flags & HEX_PTR_SPAN_DEREF) ? 'deref' : 'cast',
+        ...((flags & HEX_PTR_SPAN_SLOT_LOAD) ? { slotLoad: true } : {}),
         start,
         end,
         opStart,

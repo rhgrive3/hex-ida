@@ -7,6 +7,7 @@
  * the startup module graph and load only when a plugin is actually installed
  * or run, so the startup boundary below is dynamic-import only.
  */
+import { t } from './i18n.js';
 import { recordFallback } from './core/wasm-telemetry.js';
 import { stableDigest } from './core/identity/index.js';
 
@@ -123,10 +124,10 @@ function validatePluginUrl(raw) {
   try {
     parsed = new URL(String(raw ?? '').trim());
   } catch {
-    return { ok: false, error: '有効な HTTPS URL を指定してください。' };
+    return { ok: false, error: t('plugins.invalidUrl') };
   }
   if (parsed.protocol !== 'https:') {
-    return { ok: false, error: 'プラグインの URL は https:// のみ使用できます。' };
+    return { ok: false, error: t('plugins.httpsOnly') };
   }
   return { ok: true, href: parsed.href };
 }
@@ -313,26 +314,26 @@ export class PluginHost {
 
   async install(source, origin, opts = {}) {
     if (!opts.fromLoad && this.ready) await this.ready;
-    if (typeof source !== 'string' || !source.trim()) return { error: '中身が空です。' };
-    if (sourceBytes(source) > MAX_PLUGIN_SOURCE_BYTES) return { error: 'プラグインが大きすぎます（512 KB まで）。' };
+    if (typeof source !== 'string' || !source.trim()) return { error: t('plugins.emptySource') };
+    if (sourceBytes(source) > MAX_PLUGIN_SOURCE_BYTES) return { error: t('plugins.tooLarge') };
     const { runInSandbox } = await loadScriptSandbox();
     const discovered = await runInSandbox({
       source, mode: 'discover', api: Object.create(null), out: () => {}, timeout: 10000,
     });
-    if (discovered.error) return { error: '読み込めませんでした: ' + discovered.error };
+    if (discovered.error) return { error: t('plugins.discoverError', { error: discovered.error }) };
     if (!Array.isArray(discovered.value) || discovered.value.length > MAX_PLUGIN_DEFINITIONS) {
-      return { error: 'プラグイン定義が不正または上限（' + MAX_PLUGIN_DEFINITIONS + '件）を超えています。' };
+      return { error: t('plugins.definitionLimit', { max: MAX_PLUGIN_DEFINITIONS }) };
     }
     let totalMetadataBytes = 0;
     for (const def of discovered.value) {
       if (!def || typeof def !== 'object' || Array.isArray(def)) {
-        return { error: '不正なプラグイン定義形式です。' };
+        return { error: t('plugins.invalidDefinition') };
       }
       const name = String(def.name || '').slice(0, 80);
       const desc = String(def.description || '').slice(0, 200);
       totalMetadataBytes += (name.length + desc.length) * 2;
       if (totalMetadataBytes > MAX_PLUGIN_METADATA_BYTES) {
-        return { error: 'プラグイン定義メタデータサイズが上限を超えています。' };
+        return { error: t('plugins.metadataLimit') };
       }
     }
 
@@ -354,7 +355,7 @@ export class PluginHost {
       source,
       origin: origin || '不明',
     }));
-    if (!all.length) return { error: 'プラグインが登録されていません（hex.plugin({…}) を呼び出してください）。' };
+    if (!all.length) return { error: t('plugins.noDefinition') };
     if (opts.fromLoad && opts.loadGeneration != null && this._clearGeneration !== opts.loadGeneration) {
       return { ok: true, added: [], installationId, superseded: true };
     }
@@ -367,7 +368,7 @@ export class PluginHost {
     }
     /* A persisted installation may intentionally have no enabled definitions;
        a fresh installation may not. */
-    if (!added.length && !enabled) return { error: 'プラグインが登録されていません（hex.plugin({…}) を呼び出してください）。' };
+    if (!added.length && !enabled) return { error: t('plugins.noDefinition') };
     if (!opts.fromLoad) {
       for (const plugin of added) this._removedIds?.delete(plugin.id);
     }
@@ -389,7 +390,7 @@ export class PluginHost {
     if (!opts.silent) {
       const saved = saveRegistryOrRollback(this, before);
       if (!saved.ok) {
-        return { error: 'プラグインを保存できませんでした: ' + saved.error, persistenceError: true };
+        return { error: t('plugins.saveError', { error: saved.error }), persistenceError: true };
       }
     }
     return { ok: true, added, installationId };
@@ -418,7 +419,7 @@ export class PluginHost {
       rejectBailout(callerSignal.reason ?? new Error('PLUGIN_ABORT'));
     };
     if (callerSignal) {
-      if (callerSignal.aborted) return { error: 'キャンセルされました。', aborted: true };
+      if (callerSignal.aborted) return { error: t('plugins.cancelled'), aborted: true };
       callerSignal.addEventListener('abort', onCallerAbort, { once: true });
     }
     if (Number.isFinite(deadlineMs)) {
@@ -434,12 +435,12 @@ export class PluginHost {
         const finalChecked = validatePluginUrl(finalUrl);
         if (!finalChecked.ok) {
           try { await res.body?.cancel?.(); } catch { recordFallback('plugins:catch_L435'); }
-          return { error: 'リダイレクト先の URL は https:// のみ使用できます。' };
+          return { error: t('plugins.redirect') };
         }
       }
       if (!res.ok) {
         try { await res.body?.cancel?.(); } catch { recordFallback('plugins:catch_L440'); }
-        return { error: '取得できませんでした（HTTP ' + res.status + '）。' };
+        return { error: t('plugins.httpError', { status: res.status }) };
       }
       return { ok: true, source: await boundedResponseText(res), origin: finalUrl || checked.href, needsConfirmation: true };
     })();
@@ -450,11 +451,11 @@ export class PluginHost {
     try {
       return await Promise.race([exchange, bailout]);
     } catch (err) {
-      if (err?.message === 'PLUGIN_TOO_LARGE') return { error: 'プラグインが大きすぎます（512 KB まで）。' };
-      if (err?.message === 'PLUGIN_UNBOUNDED_RESPONSE') return { error: '応答サイズを確認できないため、安全のため読み込みを中止しました。' };
-      if (callerSignal?.aborted) return { error: 'キャンセルされました。', aborted: true };
-      if (err?.message === 'PLUGIN_TIMEOUT' || err?.name === 'AbortError') return { error: '取得がタイムアウトしました。接続状況を確認して再試行してください。', timeout: true };
-      return { error: '取得に失敗しました: ' + ((err && err.message) || err) };
+      if (err?.message === 'PLUGIN_TOO_LARGE') return { error: t('plugins.tooLarge') };
+      if (err?.message === 'PLUGIN_UNBOUNDED_RESPONSE') return { error: t('plugins.unknownSize') };
+      if (callerSignal?.aborted) return { error: t('plugins.cancelled'), aborted: true };
+      if (err?.message === 'PLUGIN_TIMEOUT' || err?.name === 'AbortError') return { error: t('plugins.timeout'), timeout: true };
+      return { error: t('plugins.fetchError', { error: err?.message || err }) };
     } finally {
       if (timer) clearTimeout(timer);
       if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
@@ -492,16 +493,16 @@ export class PluginHost {
   async run(id, out, options = {}) {
     if (this.ready) await this.ready;
     const p = this.plugins.find((x) => x.id === id);
-    if (!p) return { error: 'そのプラグインが見つかりません。' };
+    if (!p) return { error: t('plugins.notFound') };
     // The manifest check protects restore, but the public registry objects can
     // still be mutated after load. Never execute a selected entry whose source
     // or display metadata has drifted from its canonical installation record.
     const installation = this.installations.get(p.installationId);
     if (!selectedPluginIsBound(p, installation)) {
-      return { error: 'プラグイン定義が保存内容と一致しません。再読み込みしてください。' };
+      return { error: t('plugins.changed') };
     }
     const signal = options?.signal ?? null;
-    if (signal?.aborted) return { error:'キャンセルされました。', aborted:true };
+    if (signal?.aborted) return { error: t('plugins.cancelled'), aborted: true };
     const { createApi, runInSandbox } = await loadScriptSandbox();
     const { api, print } = createApi(this.app, out, options);
     return runInSandbox({ source: p.source, mode: 'plugin', index: p.index, api,
@@ -510,19 +511,24 @@ export class PluginHost {
   }
 }
 
-export const EXAMPLE_PLUGIN = `hex.plugin({
-  name: '大きい関数を並べる',
-  description: '命令数の多い関数から順に 30 個。処理の中心を探すときに。',
+export function examplePluginSource() {
+  return `hex.plugin({
+  name: ${JSON.stringify(t('plugins.exampleName'))},
+  description: ${JSON.stringify(t('plugins.exampleDescription'))},
   async run(hex, print) {
     const list = (await hex.functions())
       .filter((f) => f.size)
       .sort((a, b) => Number(b.size - a.size))
       .slice(0, 30);
     for (const f of list) {
-      print(hex.hex(f.addr), String(Number(f.size) / 4) + ' 命令', f.name || '');
+      print(hex.hex(f.addr), String(Number(f.size) / 4) + ${JSON.stringify(t('plugins.instructions'))}, f.name || '');
     }
   },
 });`;
+}
+
+// Preserve the original string export for callers that import the default example.
+export const EXAMPLE_PLUGIN = examplePluginSource();
 
 export {
   PlatformPluginRegistry, platformPlugins,

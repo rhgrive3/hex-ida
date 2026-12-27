@@ -188,13 +188,18 @@ export function findGlobals(symbols, program, regions, opts) {
   const relationReason = relationSupported
     ? (relationComplete ? null : program?.queryIncompleteReason || graph?.reasons?.[0] || 'program-relations-partial')
     : (program ? 'unsupported-program-analysis' : 'program-relations-unavailable');
+  // REG-GLOBAL-SLOTS: include hot Mach-O reference slots, without letting
+  // imported pointer symbols displace named variables before ranking.
+  const slotRegions = [];
   const dataRegions = (regions || []).filter((r) => {
     if (!r || r.exec) return false;
     if (r.mapped === false || r.unmapped === true) return false;
     if (r.read === false && r.write === false && r.exec === false) return false;
     const vmAddr = toBigIntOrZero(r.vmAddr ?? 0n);
     const spanSize = toBigIntOrZero(r.declaredSize ?? r.size ?? 0n);
-    return vmAddr >= 0n && spanSize > 0n && isGlobalDataSection(r.section);
+    if (vmAddr < 0n || spanSize <= 0n) return false;
+    if (/^__(?:got|objc_(?:classrefs|superrefs))$/.test(r.section)) slotRegions.push(r);
+    return isGlobalDataSection(r.section);
   });
 
   const out = [];
@@ -275,7 +280,7 @@ export function findGlobals(symbols, program, regions, opts) {
   // (up to 2M refs) when callers only need named data symbols for search.
   if (!namedOnly && relationSupported && out.length < limit) {
     const hotRegions = dataRegions.filter((r) => !ELF_PE_READONLY_DATA_SECTION_RE.test(String(r.section || '')));
-    const hot = hotDataAddresses(program, hotRegions, limit - out.length, minRefs);
+    const hot = hotDataAddresses(program, hotRegions.concat(slotRegions), limit - out.length, minRefs);
     for (const h of hot) {
       if (seen.has(h.addr.toString())) continue;
       seen.add(h.addr.toString());

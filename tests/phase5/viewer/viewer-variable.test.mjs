@@ -76,6 +76,70 @@ test('x86 region never materializes region.size/4 rows and rowData uses actual d
   viewer.dispose();
 });
 
+test('REG-X86-DISJOINT: selection supersedes a pending previous boundary', async () => {
+  installDom();
+  const backend = makeViewerBackend();
+  const viewer = new CodeViewer({ viewport:viewport(), rows:rows(), backend });
+  try {
+    viewer.setRegion({ id:'x86', vmAddr:0x1000n, size:0x10000n, disasm:true, capability:backend.platformInfo.capability });
+    await settle();
+    let release, signal;
+    viewer.variableIndex.previousBoundary = (_addr, opts) => {
+      signal = opts.signal;
+      return new Promise(resolve => { release = resolve; });
+    };
+    viewer.scrollByRows(-1);
+    viewer.select(1);
+    assert.equal(signal.aborted, true);
+    let loads = 0;
+    viewer.variableIndex.ensurePage = async () => { loads++; };
+    release({ status:'proven', address:0xff0n });
+    await settle();
+    assert.equal(loads, 0);
+    assert.equal(viewer.selectedRow, 1);
+  } finally { viewer.dispose(); }
+});
+
+test('REG-X86-DISJOINT: a newer selection keeps its window when an old jump decodes', async () => {
+  installDom();
+  for (const shared of [false, true]) {
+    const backend = makeViewerBackend();
+    const published = [];
+    const viewer = new CodeViewer({ viewport: viewport(), rows: rows(), backend, onSelect: row => published.push(row) });
+    try {
+      viewer.setRegion({ id: 'x86', vmAddr: 0x1000n, size: 0x10000n, disasm: true, capability: backend.platformInfo.capability });
+      await settle();
+      const target = 0x9000n;
+      const decode = backend.disassembleAt;
+      let release;
+      const gate = new Promise(resolve => { release = resolve; });
+      backend.disassembleAt = async (address, options) => {
+        const result = await decode(address, options);
+        if (address === target) await gate;
+        return result;
+      };
+      viewer.symbols = { isFunctionStart: address => address === target };
+      assert.equal(viewer.goToAddress(target), true);
+      assert.equal(viewer.selectAddressWhenReady(target, { onApplied: row => published.push(row) }), false);
+      const other = shared ? viewer.variableIndex.ensurePage(target, { protect: false }) : null;
+      viewer.select(1);
+      release();
+      if (other) assert.equal((await other).start, target);
+      await settle();
+      assert.equal(viewer.topAddress(), 0x1000n);
+      assert.equal(viewer.selectedRow, 1);
+      assert.equal(viewer.rowAddress(viewer.selectedRow), 0x1001n);
+      assert.deepEqual(published, [1]);
+      assert.equal(viewer.variablePending, false);
+      assert.equal(viewer.goToAddress(target), true);
+      viewer.selectAddressWhenReady(target, { onApplied: row => published.push(row) });
+      await settle();
+      assert.equal(viewer.rowAddress(viewer.selectedRow), target);
+      assert.deepEqual(published, [1, 0]);
+    } finally { viewer.dispose(); }
+  }
+});
+
 test('x86 asm -> hex -> asm preserves the top visible address anchor instead of row identity',async()=>{
   installDom();const backend=makeViewerBackend();const vp=viewport();const viewer=new CodeViewer({viewport:vp,rows:rows(),backend});
   viewer.setRegion({id:'x86',vmAddr:0x1000n,size:0x10000n,disasm:true,capability:{architecture:'x86_64',fixedInstructionSize:null,capabilities:{decode:'external-structured-v1'}}});
@@ -101,4 +165,43 @@ test('selection exposes real address/length truth for variable rows',async()=>{
   await settle();viewer.beginRange(1);viewer.extendTo(3);const range=viewer.selectionRange();
   assert.equal(range.count,3);assert.equal(range.startAddress,viewer.rowAddress(1));assert.equal(range.endAddress,viewer.rowAddress(3));assert.ok(range.endLength>=1&&range.endLength<=15);assert.equal(range.endExclusive,range.endAddress+BigInt(range.endLength));
   viewer.dispose();
+});
+
+test('REG-X86-NOTES: decoded variable rows use localized notes and respect user comments', async () => {
+  const { lang, setLang } = await import('../../../js/i18n.js');
+  const previous = lang();
+  installDom();
+  const backend = makeViewerBackend();
+  const viewer = new CodeViewer({ viewport:viewport(), rows:rows(), backend });
+  try {
+    viewer.setRegion({ id:'x86', vmAddr:0x1000n, size:64n, disasm:true, capability:backend.platformInfo.capability });
+    await settle();
+    const entry = viewer.variableRows[0];
+    const decoded = { architecture:'x86_64', opcodeName:'nop', detailAvailable:true };
+    viewer.variableRows = [{ ...entry, decoded }];
+    setLang('en');
+    viewer.setNotes(true);
+    viewer._render();
+    const painted = viewer.pool[0];
+    assert.match(painted._nt.nodeValue, /Do nothing/);
+    viewer.variableRows = [{ ...entry, decoded:{ ...decoded, opcodeName:'call', detail:{ operands:[{ type:'memory' }] } } }];
+    viewer._paintVariableRow(painted, 0, 0);
+    assert.match(painted._nt.nodeValue, /address is stored in memory/);
+    viewer.variableRows = [{ ...entry, decoded }];
+    setLang('ja');
+    viewer._paintVariableRow(painted, 0, 0);
+    assert.match(painted._nt.nodeValue, /何もしない/);
+    viewer.commentFor = () => 'user';
+    viewer._paintVariableRow(painted, 0, 0);
+    assert.equal(painted._nt.nodeValue, '// user');
+    viewer.commentFor = null;
+    for (const change of [{ detailAvailable:false }, { opcodeName:'unsupported' }, { architecture:'arm64' }]) {
+      viewer.variableRows = [{ ...entry, decoded:{ ...decoded, ...change } }];
+      viewer._paintVariableRow(painted, 0, 0);
+      assert.equal(painted._nt.nodeValue, '');
+    }
+  } finally {
+    viewer.dispose();
+    setLang(previous);
+  }
 });

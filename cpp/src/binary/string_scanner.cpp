@@ -270,7 +270,7 @@ int32_t hex_worker_strings(uint32_t* h, uint32_t bytes, uint32_t phase) {
   if (addr < base || bytes > arena->used() || addr-base > arena->used()-bytes) return -1;
 #endif
   const uint32_t n = h[0], min = h[1], flags = h[2], limit = h[3];
-  if (n > maxBlock || min < 2 || flags > 15 || limit > 500001 || h[4] > 1600 || h[5] > 0x7fffffff) return -1;
+  if (n > maxBlock || min < 2 || flags > (phase == 1 ? 31u : 15u) || limit > 500001 || h[4] > 1600 || h[5] > 0x7fffffff) return -1;
   const uint32_t offset = (header + 2*n + 7) & ~7u;
   if (offset > bytes) return -1;
   auto* data = reinterpret_cast<uint8_t*>(h) + header;
@@ -324,33 +324,56 @@ int32_t hex_worker_strings(uint32_t* h, uint32_t bytes, uint32_t phase) {
     if (end>n) return -1;
     auto* heap=reinterpret_cast<Candidate*>(work);
     uint32_t used=0;
-    for (uint32_t be=0; be<2; ++be) {
-      if (!(flags & (4u<<be))) continue;
-      for (uint32_t parity=0; parity<2; ++parity) {
-        for (uint32_t p=parity; p+1<end;) {
-          if (claims[p] || claims[p+1]) { p+=2; continue; }
-          uint32_t q=p, chars=0, ascii=0, wrong=0;
-          while (q+1<end && chars<400) {
-            const auto x=utf16_at_packed(data,q,end,be!=0);
-            const auto cp=x>>3;
-            if (!x || !printable_code_point(cp)) break;
-            if (cp<256) ++ascii;
-            else if (!(cp&255) && (cp>>8)>=32 && (cp>>8)<=126) ++wrong;
-            q+=x&7; ++chars;
-          }
-          const bool term=q+1<end && !data[q] && !data[q+1];
-          if (chars>=min && wrong<=ascii && (ascii>=2 || (term && chars>=3))) {
-            uint32_t j=p;
-            while (j<q && !claims[j]) ++j;
-            if (j==q) {
-              if (used>=available/sizeof(Candidate)) return -2;
-              heap[used++]={p, ((q-p)<<2) | (2*ascii>=chars ? 2u : 0u) | be};
+    // REG-ELF-LOAD-STRINGS (tests/reg-ui-unmapped-strings.test.mjs):
+    // A UTF-8 claim inside PT_INTERP separates adjacent wide literals,
+    // but PRE00 and AFTER-PAYLOAD-00 must still compete for one limit.
+    auto collect = [&](uint32_t begin, uint32_t stop) {
+      for (uint32_t be=0; be<2; ++be) {
+        if (!(flags & (4u<<be))) continue;
+        for (uint32_t parity=0; parity<2; ++parity) {
+          for (uint32_t p=begin+((begin^parity)&1); p+1<stop;) {
+            if (claims[p] || claims[p+1]) { p+=2; continue; }
+            uint32_t q=p, chars=0, ascii=0, wrong=0;
+            while (q+1<stop && chars<400) {
+              const auto x=utf16_at_packed(data,q,stop,be!=0);
+              const auto cp=x>>3;
+              if (!x || !printable_code_point(cp)) break;
+              if (cp<256) ++ascii;
+              else if (!(cp&255) && (cp>>8)>=32 && (cp>>8)<=126) ++wrong;
+              q+=x&7; ++chars;
             }
+            const bool term=q+1<stop && !data[q] && !data[q+1];
+            if (chars>=min && wrong<=ascii && (ascii>=2 || (term && chars>=3))) {
+              uint32_t j=p;
+              while (j<q && !claims[j]) ++j;
+              if (j==q) {
+                if (used>=available/sizeof(Candidate)) return false;
+                heap[used++]={p, ((q-p)<<2) | (2*ascii>=chars ? 2u : 0u) | be};
+              }
+            }
+            p=q+(chars==400 ? 0 : 2);
           }
-          p=q+(chars==400 ? 0 : 2);
         }
       }
+      return true;
+    };
+    uint32_t begin=0;
+    if (flags & 16u) {
+      // Phase 1 optionally supplies a block-relative [start, stop).
+      // Split only on complete narrow runs touching it. The path NUL
+      // and other unclaimed bytes can be part of a wide literal.
+      const uint32_t start=h[12], stop=h[13];
+      if (start>=stop || stop>end) return -1;
+      for (uint32_t i=start; i<stop;) {
+        if (!claims[i]) { ++i; continue; }
+        uint32_t left=i;
+        while (left>begin && claims[left-1]) --left;
+        if (!collect(begin,left)) return -2;
+        while (i<end && claims[i]) ++i;
+        begin=i;
+      }
     }
+    if (!collect(begin,end)) return -2;
     // Best-first arbitration prevents quadratic sorted-array insertions.
     for (uint32_t i=used/2; i; --i) sift(heap,i-1,used);
     while (used && count<limit) {

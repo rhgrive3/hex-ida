@@ -8,6 +8,7 @@ import {
   rankSearchResults,
   scoreSearchMatch,
 } from '../ai/interaction/omnibox.js';
+import { isJa } from '../i18n.js';
 import { presetLabelId } from '../goals.js';
 import { compileGoal } from '../goalc.js';
 import { addrHex } from '../format.js';
@@ -52,7 +53,7 @@ function safeBigInt(val) {
 export function buildOmniboxCandidatesSync(app, rawInput, deps = {}) {
   const raw = String(rawInput ?? '').trim();
   const intent = classifyOmnibox(rawInput);
-  const ja = deps.ja ? Boolean(deps.ja()) : true;
+  const ja = deps.ja ? Boolean(deps.ja()) : isJa();
 
   if (!raw || intent.kind === 'empty') {
     const out = [];
@@ -289,7 +290,7 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
 
   const raw = String(rawInput ?? '').trim();
   const { intent } = syncResult;
-  const ja = deps.ja ? Boolean(deps.ja()) : true;
+  const ja = deps.ja ? Boolean(deps.ja()) : isJa();
   const hasFile = Boolean(app?.store?.get?.('fileInfo'));
   const signal = deps.signal;
 
@@ -388,7 +389,7 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
   // 3. Preset goal (matchGoalForQuery)
   let goalMatch = null;
   if (hasFile && parsed == null) {
-    goalMatch = matchGoalForQuery(raw);
+    goalMatch = matchGoalForQuery(raw, ja);
     if (goalMatch) {
       // REG-GOAL-LABEL (tests/ux-review-55-search-relevance.test.mjs):
       // A bare label such as HP names both actions. Keep the exact function

@@ -14,9 +14,44 @@ test('line notes explain loads, stores and calls in plain words', () => {
 
 test('line notes put simple conditions in words, including negations', () => {
   assert.equal(ja('if (x0 == 0) return x0;'), 'x0 が 0 のとき、x0 を返して関数を終える');
-  assert.equal(ja('if (!((uint32_t)x1 >= 8)) {'), 'x1 が 8 より小さいときだけ、次の { } を実行する');
+  assert.equal(ja('if (!((uint32_t)x1 >= 8)) {'), '「(uint32_t)x1 >= 8」が成り立たないときだけ、次の { } を実行する');
   assert.equal(ja('} while (x9 != 0);'), 'x9 が 0 でない間、do へ戻って繰り返す');
-  assert.equal(ja('if ((uint32_t)x0 <= 0x64) {'), 'x0 が 0x64 以下のときだけ、次の { } を実行する');
+  assert.equal(ja('if ((uint32_t)x0 <= 0x64) {'), '(uint32_t)x0 が 0x64 以下のときだけ、次の { } を実行する');
+});
+
+test('REG-NOTE-CAST: branch notes keep conversions without changing the code', () => {
+  for (const type of ['uint8_t', 'int16_t', 'uint32_t', 'unsigned int']) {
+    const value = `(${type})x`;
+    for (const text of [
+      `if (${value}) {`, `if (!(${value})) {`, `if (${value} == 0) {`, `while (${value} != 0) {`,
+      `} while (n < ${value});`, `switch (${value}) {`,
+    ]) {
+      const line = Object.freeze({ text, addr: 123 });
+      for (const lang of ['ja', 'en']) {
+        const [result] = withLineNotes([line], lang);
+        assert.ok(result.note.includes(value), result.note);
+        assert.equal(result.text, text);
+        assert.equal(result.addr, line.addr);
+      }
+    }
+  }
+  assert.equal(ja('if ((long_variable_name_here) == 0) {'), ja('if (long_variable_name_here == 0) {'));
+  assert.match(explainDecompiledLine('if ((uint8_t)(x)) {').en, /when [(]uint8_t[)][(]x[)] is not 0/);
+  for (const op of ['<', '>', '<=', '>=']) {
+    const comparison = `(float)x ${op} 0.0f`;
+    const text = `if (!((${comparison}))) {`;
+    const padded = text.replace(op, ' '.repeat(150) + op);
+    assert.deepEqual(explainDecompiledLine(padded), explainDecompiledLine(text));
+    assert.ok(ja(text).includes(`「${comparison}」が成り立たないとき`));
+    assert.ok(explainDecompiledLine(text).en.includes(`when (${comparison}) is false`));
+  }
+  assert.equal(ja('if (!((x))) {'), ja('if (!x) {'));
+  assert.equal(ja('if (!(uint8_t)x) {'), ja('if (!((uint8_t)x)) {'));
+  assert.match(explainDecompiledLine('if (! (uint8_t)x) {').en, /when [(]uint8_t[)]x is 0/);
+  assert.match(explainDecompiledLine('if (long_variable_name_abc+(x)==0) {').en, /long_variable_name_abc.* is 0/);
+  assert.match(explainDecompiledLine('if ((uint8_t)x) {').en, /when [(]uint8_t[)]x is not 0/);
+  assert.match(explainDecompiledLine('if (!((uint8_t)x)) {').en, /when [(]uint8_t[)]x is 0/);
+  assert.match(explainDecompiledLine('if (((int8_t)(x + 1) < 9U)) {').en, /[(]int8_t[)][(]x [+] 1[)] is less than 9U/);
 });
 
 test('line notes recognise parameters, arithmetic and register save/restore', () => {

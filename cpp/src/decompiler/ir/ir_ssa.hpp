@@ -163,7 +163,8 @@ struct SsaBuildOptions {
     uint8_t ret_fp_bits = 0u;
     bool ret_is_void = false;
     bool proto_inferred = false; // An inferred mask is not authoritative.
-    bool leaf_preserves_arg_tail = false;  // X1..X7 and V1..V7 not written by the target.
+    bool leaf_preserves_arg_tail = false;  // V1..V7 and X1..X7 except possible writes below.
+    uint8_t leaf_gp_writes = 0u;
   };
   using SsaCallArgRootFn = uint64_t (*)(void* user, uint32_t call_inst_id, uint64_t target);
   using SsaCallArgRootInfoFn = bool (*)(void* user, uint32_t call_inst_id, uint64_t target,

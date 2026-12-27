@@ -31,6 +31,187 @@ std::string decompile_ir(const uint32_t* words, uint32_t count, uint64_t base,
   return out;
 }
 
+// REG-ARM64-SPILL-DIAMOND: clamp_hp's non-negative path uses W1
+// and W2 as temporaries. The caller's former HP in W1 is not an input.
+void test_word_diamond() {
+  constexpr uint64_t target = 0x938;
+  auto& ctx = hex::decompiler::get_user_decompile_context();
+  uint32_t body[] = {0xd10043ffu, 0xb9000fe0u, 0xb9400fe0u, 0x7100001fu, 0x540000ebu,
+                     0xb9400fe2u, 0xb9400fe1u, 0x52800c80u, 0x7101905fu, 0x1a80d020u,
+                     0x14000002u, 0x52800000u, 0x910043ffu, 0xd65f03c0u};
+  const uint32_t caller[] = {0xa9be7bfdu, 0x910003fdu, 0xf9000fe0u, 0xb90017e1u,
+                             0xf9400fe0u, 0xb9400001u, 0xb94017e0u, 0x4b000020u,
+                             0x97ffff83u, 0x2a0003e1u, 0xf9400fe0u, 0xb9000001u,
+                             0xf9400fe0u, 0xb9400000u, 0xa8c27bfdu, 0xd65f03c0u};
+  hex_engine_user_ctx_reset();
+  assert(hex_engine_user_ctx_infer_arm64_leaf(target, body, 14u) == HEX_ERR_UNSUPPORTED);
+  assert(hex_engine_user_ctx_add_name(target, "clamp_hp", 8u) == HEX_OK);
+  assert(hex_engine_user_ctx_infer_arm64_leaf(target, body, 14u) == HEX_OK);
+  const auto* proto = ctx.lookup_call_proto(target);
+  assert(proto && proto->arg_count == 1u && proto->leaf_gp_writes == 6u);
+  for (uint32_t flags : {uint32_t(HEX_EMIT_FLAG_FOLD_GLOBALS), uint32_t(HEX_EMIT_FLAG_RECOMPILE_C)}) {
+    assert(hex_engine_decompile_arm64(caller, 16u, 0xb0c, "apply_damage", 12u, flags) == HEX_OK);
+    const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    const auto call = c.find("= clamp_hp(");
+    assert(call != std::string::npos);
+    const auto expression = c.substr(call, c.find(';', call) - call);
+    assert(expression.find(" - ") != std::string::npos && expression.find(',') == std::string::npos);
+    assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+    for (uint32_t r = 1u; r <= 3u; ++r) {
+      const uint32_t tail[] = {0xa9bf7bfdu, 0x52800080u | r, 0x12800000u, 0x97ffff88u,
+                               0x8b000000u | (r << 16u), 0xa8c17bfdu, 0xd65f03c0u};
+      const auto status = hex_engine_decompile_arm64(tail, 7u, 0xb0c, "entry", 5u, flags);
+      if (r < 3u) {
+        assert(status == HEX_ERR_UNSUPPORTED);  // X1 and X2 depend on the branch
+      } else {
+        assert(status == HEX_OK);
+        const std::string out(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+        assert(out.find(" + (uint64_t)4;") != std::string::npos);
+      }
+    }
+  }
+  // REG-ARM64-DIAMOND-PAIR: the other arm now also defines X1. A
+  // label alone cannot rule out a pair when the caller reads X0 + X1.
+  // X2 is still written on only one arm.
+  const uint32_t pair[] = {0xd10043ffu, 0xb9000fe0u, 0xb9400fe0u, 0x7100001fu, 0x540000ebu,
+                           0xb9400fe2u, 0xb9400fe1u, 0x52800c80u, 0x7101905fu, 0x1a80d020u,
+                           0x14000003u, 0x52800000u, 0x528000a1u, 0x910043ffu, 0xd65f03c0u};
+  hex_engine_user_ctx_reset();
+  assert(hex_engine_user_ctx_add_name(target, "combine", 7u) == HEX_OK);
+  assert(hex_engine_user_ctx_infer_arm64_leaf(target, pair, 15u) == HEX_OK);
+  for (uint32_t flags : {uint32_t(HEX_EMIT_FLAG_FOLD_GLOBALS), uint32_t(HEX_EMIT_FLAG_RECOMPILE_C),
+                         uint32_t(HEX_EMIT_FLAG_SWIFT_ABI)}) {
+    uint32_t use[] = {0xa9bf7bfdu, 0x52800081u, 0x12800000u, 0x97ffff88u,
+                      0x8b010000u, 0xa8c17bfdu, 0xd65f03c0u};
+    assert(hex_engine_decompile_arm64(use, 7u, 0xb0c, "entry", 5u, flags) == HEX_OK);
+    const std::string out(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    assert(out.find("hex_ret_gp2_t") != std::string::npos);
+    assert(out.find(".r0") != std::string::npos && out.find(".r1") != std::string::npos);
+    use[4] = 0x8b020000u;  // ADD X0,X0,X2
+    assert(hex_engine_decompile_arm64(use, 7u, 0xb0c, "entry", 5u, flags) == HEX_ERR_UNSUPPORTED);
+  }
+  // #10208: a Swift triple is still possible if both arms define X2.
+  uint32_t triple[16]{};
+  std::memcpy(triple, pair, 13u * sizeof(uint32_t));
+  triple[10] = 0x14000004u;  // B to the shared frame teardown
+  triple[13] = 0x528000c2u;  // MOV W2,#6
+  triple[14] = pair[13];
+  triple[15] = pair[14];
+  hex_engine_user_ctx_reset();
+  assert(hex_engine_user_ctx_add_name(target, "combine", 7u) == HEX_OK);
+  assert(hex_engine_user_ctx_infer_arm64_leaf(target, triple, 16u) == HEX_OK);
+  const uint32_t use_third[] = {0xa9bf7bfdu, 0x52800081u, 0x12800000u, 0x97ffff88u,
+                                0x8b020000u, 0xa8c17bfdu, 0xd65f03c0u};
+  assert(hex_engine_decompile_arm64(use_third, 7u, 0xb0c, "entry", 5u, HEX_EMIT_FLAG_SWIFT_ABI) == HEX_OK);
+  const std::string swift(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  assert(swift.find("hex_ret_gp3_t") != std::string::npos && swift.find(".r2") != std::string::npos);
+  hex_engine_user_ctx_reset();
+  assert(hex_engine_user_ctx_add_name(target, "clamp_hp", 8u) == HEX_OK);
+  auto reject = [&](unsigned i, uint32_t word) {
+    const uint32_t saved = body[i];
+    body[i] = word;
+    assert(hex_engine_user_ctx_infer_arm64_leaf(target, body, 14u) == HEX_ERR_UNSUPPORTED);
+    assert(!ctx.lookup_call_proto(target));
+    body[i] = saved;
+  };
+  reject(3u, 0x11000000u);   // branch depends on incoming flags
+  reject(4u, 0x54ffffebu);   // backward edge
+  reject(10u, 0x14000003u);  // skips frame teardown
+  reject(11u, 0x2a0103e0u);  // W1 defined only on the other path
+  reject(11u, 0xb94013e0u);  // incoming stack argument
+  body[5] = 0xb9000be0u;     // slot initialized only on the other path
+  reject(11u, 0xb9400be0u);
+  hex_engine_user_ctx_reset();
+}
+
+// REG-ARM64-SPILL-ARGS. The two local reloads in this -O0 ELF leaf
+// overwrite W1/W0. X2, used for a buffer copy in the caller, is unrelated.
+void test_spilled_word_leaf() {
+  constexpr uint64_t target = 0x4100;
+  constexpr uint32_t ret = 0xd65f03c0u;
+  auto& ctx = hex::decompiler::get_user_decompile_context();
+  auto bind = [&](uint32_t index, uint32_t replacement) {
+    hex_engine_user_ctx_reset();
+    uint32_t body[] = {0xd10043ffu, 0xb9000fe0u, 0xb9000be1u, 0xb9400fe1u,
+                       0xb9400be0u, 0x0b000020u, 0x910043ffu, ret};
+    body[index] = replacement;
+    return hex_engine_user_ctx_infer_arm64_leaf(target, body, 8u);
+  };
+  assert(bind(7, ret) == HEX_OK);
+  const auto* proto = ctx.lookup_call_proto(target);
+  assert(proto && proto->arg_count == 2u);
+  assert(proto->leaf_evidence && proto->leaf_gp_writes == 2u);  // LDR W1
+  assert(hex_engine_user_ctx_add_name(target, "combine", 7u) == HEX_OK);
+  const uint32_t caller[] = {0xa9bf7bfdu, 0x52800122u, 0x52800081u, 0x52800060u,
+                             0x9400003cu, 0xa8c17bfdu, ret};
+  const auto forwarded = decompile_ir(caller, 7u, 0x4000, "entry");
+  assert(forwarded.find("combine(3, 4)") != std::string::npos);
+  assert(forwarded.find("extern void combine(") == std::string::npos);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  // REG-ARM64-SPILL-PAIR: a leaf can spill W0/W1 and return two updated
+  // registers. The input summary must not force a scalar result or forward
+  // the old W1. The caller consumes both X0 and X1 after the BL.
+  const uint32_t pair[] = {0xd10043ffu, 0xb9000fe0u, 0xb9000be1u, 0xb9400fe0u, 0xb9400be1u,
+                           0x11001400u, 0x11001c21u, 0x910043ffu, ret};
+  const uint32_t use_pair[] = {0xa9bf7bfdu, 0x52800122u, 0x52800081u, 0x52800060u,
+                               0x9400003cu, 0x8b010000u, 0xa8c17bfdu, ret};
+  hex_engine_user_ctx_reset();
+  assert(hex_engine_user_ctx_add_name(target, "combine", 7u) == HEX_OK);
+  assert(hex_engine_user_ctx_infer_arm64_leaf(target, pair, 9u) == HEX_OK);
+  for (uint32_t flags : {uint32_t(HEX_EMIT_FLAG_FOLD_GLOBALS), uint32_t(HEX_EMIT_FLAG_RECOMPILE_C)}) {
+    assert(hex_engine_decompile_arm64(use_pair, 8u, 0x4000, "entry", 5u, flags) == HEX_OK);
+    const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    assert(c.find("hex_ret_gp2_t") != std::string::npos);
+    assert(c.find("combine)(3, 4)") != std::string::npos);
+    assert(c.find(".r0") != std::string::npos && c.find(".r1") != std::string::npos);
+    assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  }
+  assert(ctx.lookup_call_proto(target)->ret_kind == hex_known_sigs::RET_NONE);
+
+  // REG-ARM64-SPILL-TAIL: BL consumes only W0. Using an apparent pair
+  // result instead of the caller's preserved X1 lost the constant 4.
+  // For X2..X7 the leaf also overwrites W1, so all-or-none preservation
+  // would be wrong even though the observed register is untouched.
+  for (uint32_t r = 1u; r <= 7u; ++r) {
+    const uint32_t tmp = r == 1u ? 0u : 1u;
+    const uint32_t scalar[] = {0xd10043ffu, 0xb9000fe0u, 0xb9400fe0u | tmp,
+                               0x11001400u | (tmp << 5u), 0x910043ffu, ret};
+    const uint32_t use_tail[] = {0xa9bf7bfdu, 0x52800122u, 0x52800080u | r, 0x52800060u,
+                                 0x9400003cu, 0x8b000000u | (r << 16u), 0xa8c17bfdu, ret};
+    hex_engine_user_ctx_reset();
+    assert(hex_engine_user_ctx_add_name(target, "combine", 7u) == HEX_OK);
+    assert(hex_engine_user_ctx_infer_arm64_leaf(target, scalar, 6u) == HEX_OK);
+    for (uint32_t flags : {uint32_t(HEX_EMIT_FLAG_FOLD_GLOBALS), uint32_t(HEX_EMIT_FLAG_RECOMPILE_C)}) {
+      assert(hex_engine_decompile_arm64(use_tail, 8u, 0x4000, "entry", 5u, flags) == HEX_OK);
+      const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+      assert(c.find("combine(3)") != std::string::npos);
+      assert(c.find(" + (uint64_t)4;") != std::string::npos);
+      assert(c.find(".r1") == std::string::npos);
+    }
+    // Replacing the inferred prototype with an external record clears
+    // all private preservation evidence, even with the same flag bits.
+    const auto pe = *ctx.lookup_call_proto(target);
+    assert(hex_engine_user_ctx_add_call_proto(target, pe.arg_count, pe.ret_kind, pe.proto_flags,
+                                              pe.arg_kinds, pe.arg_count) == HEX_OK);
+    assert(!ctx.lookup_call_proto(target)->leaf_evidence);
+    assert(ctx.lookup_call_proto(target)->leaf_gp_writes == 0u);
+  }
+
+  assert(bind(5, 0x0b020020u) == HEX_OK);  // ADD W0,W1,W2 really reads W2
+  assert(ctx.lookup_call_proto(target)->arg_count == 3u);
+  assert(bind(2, 0xb9000be2u) == HEX_ERR_UNSUPPORTED);  // hole at W1
+  assert(bind(3, 0xb94013e1u) == HEX_ERR_UNSUPPORTED);  // entry SP
+  assert(bind(3, 0xb94003e1u) == HEX_ERR_UNSUPPORTED);  // uninitialized slot
+  assert(bind(3, 0xb9400001u) == HEX_ERR_UNSUPPORTED);  // nonlocal load
+  assert(bind(3, 0xf94007e1u) == HEX_ERR_UNSUPPORTED);  // wider load
+  assert(bind(3, 0xb84047e1u) == HEX_ERR_UNSUPPORTED);  // post-index
+  assert(bind(3, 0xb9400ff3u) == HEX_ERR_UNSUPPORTED);  // clobbers X19
+  assert(bind(5, 0x94000042u) == HEX_ERR_UNSUPPORTED);  // nested call
+  assert(bind(6, 0x910083ffu) == HEX_ERR_UNSUPPORTED);  // unbalanced SP
+  assert(!ctx.lookup_call_proto(target));
+  hex_engine_user_ctx_reset();
+}
+
 // PR #10016: a caller writes only register zero. The callee consumes
 // the next incoming register too, which a scan of caller writes misses.
 void test_leaf_call_evidence() {
@@ -127,6 +308,38 @@ void test_leaf_call_evidence() {
   assert(hex_engine_user_ctx_infer_arm64_leaf(target, partial, 65) == HEX_ERR_INVALID_ARG);
   assert(!ctx.lookup_call_proto(target));
   hex_engine_user_ctx_reset();
+}
+
+// REG-OBJC-VOID-IMP: a forwarded register is never evidence of a third
+// source parameter, but a genuine read still needs its original binding.
+void test_void_method_display() {
+  hex_engine_user_ctx_reset();
+  constexpr char name[] = "-[Controller didLoad]";
+  constexpr uint32_t display = HEX_EMIT_FLAG_FOLD_GLOBALS | HEX_EMIT_FLAG_OBJC_VOID_METHOD;
+  auto emit = [&](const uint32_t* words, uint32_t n, uint32_t flags) {
+    assert(hex_engine_decompile_arm64(words, n, 0x1025c0000, name, sizeof(name) - 1u, flags) == HEX_OK);
+    return std::string(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  };
+  const uint32_t body[] = {0xd100c3ff, 0xa9014ff4, 0xa9027bfd, 0x910083fd, 0xaa0003f3,
+                           0x90000088, 0xf9438508, 0xa90023e0, 0x90000088, 0xf942bd01,
+                           0x910003e0, 0x94000040, 0x90000088, 0xb98ef508, 0x38286a7f,
+                           0xa9427bfd, 0xa9414ff4, 0x9100c3ff, 0xd65f03c0};
+  const auto shown = emit(body, 19, display);
+  assert(shown.find("void __Controller_didLoad_(id self, SEL _cmd)") != std::string::npos);
+  assert(shown.find("return ") == std::string::npos);
+  assert(shown.find("a3") == std::string::npos);
+  assert(shown.find("*(uint64_t*)unk_1025D0578") != std::string::npos);
+  assert(shown.find("(uint64_t)self") != std::string::npos);
+  assert(shown == emit(body, 19, display));
+  const auto original = emit(body, 19, HEX_EMIT_FLAG_FOLD_GLOBALS);
+  assert(original.find("return v") != std::string::npos && original.find("a3") != std::string::npos);
+  const uint32_t use_x2[] = {0xf9000002, 0xd65f03c0};  // str x2,[x0]; ret
+  assert(emit(use_x2, 2, display) == emit(use_x2, 2, HEX_EMIT_FLAG_FOLD_GLOBALS));
+  const uint32_t use_x1[] = {0xf9000001, 0xd65f03c0};  // str x1,[x0]; ret
+  assert(emit(use_x1, 2, display).find("(uint64_t)_cmd") != std::string::npos);
+  assert(emit(use_x1, 2, display | HEX_EMIT_FLAG_RECOMPILE_C) ==
+         emit(use_x1, 2, HEX_EMIT_FLAG_RECOMPILE_C));
+  assert(emit(use_x1, 2, HEX_EMIT_FLAG_OBJC_VOID_METHOD) == emit(use_x1, 2, HEX_EMIT_FLAG_NONE));
 }
 
 }  // namespace
@@ -262,6 +475,9 @@ int main() {
   }
   hex_engine_user_ctx_reset();
   test_leaf_call_evidence();
+  test_spilled_word_leaf();
+  test_word_diamond();
+  test_void_method_display();
   std::printf("test_arm64_objc_emit_native (unified IR): ALL PASS\n");
   return 0;
 }

@@ -191,6 +191,22 @@ int main() {
   data[7]=15;
   assert(hex_worker_strings(data, sizeof(data), 1)<0);
 
+  // REG-ELF-LOAD-STRINGS: ABC and LONGER straddle a narrow /lod
+  // claim. Only the globally stronger wide candidate fits the cap.
+  std::memset(data, 0, sizeof(data));
+  data[0]=26; data[1]=3; data[2]=6; data[3]=10;
+  std::memcpy(bytes+64, "A\0B\0C\0/lod\0\0L\0O\0N\0G\0E\0R\0\0\0", 26);
+  assert(hex_worker_strings(data, sizeof(data), 0)==1);
+  data[2]|=16; data[3]=1;
+  assert(hex_worker_strings(data, sizeof(data), 0)<0);
+  data[12]=6; data[13]=27;
+  assert(hex_worker_strings(data, sizeof(data), 1)<0);
+  data[13]=6;
+  assert(hex_worker_strings(data, sizeof(data), 1)<0);
+  data[13]=11;
+  assert(hex_worker_strings(data, sizeof(data), 1)==1);
+  assert(data[30]==12 && (data[31]>>2)==12);
+
   std::memset(data, 0, sizeof(data));
   std::memcpy(bytes+48, "x\0f(\"ab\")\0", 10);
   assert(hex_ida_mask_lines(data, sizeof(data), 2, 9)<0);

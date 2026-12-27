@@ -9,6 +9,11 @@ const LAST_FILE_KEY = 'last-file';
 const LAST_FILE_META_KEY = 'last-file-meta';
 const SESSION_PREFIX = 'session:';
 const SESSION_SCHEMA = 2;
+// REG-DEVICE-STRING-RESUME (tests/analysis-resume-persistence.test.mjs):
+// pre-filter indexes can return .dynstr's libc.so.6 or resume at the wrong
+// region. Version the entire field so even a same-build older tab merging
+// its own stringIndex cannot inherit a current tag. Keep other phases.
+const STRING_INDEX_KEY = 'stringIndexV2';
 const LAST_FILE_SCHEMA = 1;
 const DEVELOPMENT_IDENTITY = 'hex-analysis-resume-development-v2';
 
@@ -66,6 +71,11 @@ function captureSymbols(app) {
     funcs:sym.funcs,
     funcEnds:sym.funcEnds || null,
     funcPrototypes:sym.funcPrototypes instanceof Map ? Object.fromEntries(sym.funcPrototypes) : {},
+    // REG-DEVICE-DWARF (dwarf-and-rename-wiring): resuming the symbol
+    // checkpoint used to keep Player *p but discard its field layout.
+    dwarfTypes:sym.dwarfTypes instanceof Map ? Object.fromEntries(sym.dwarfTypes) : {},
+    functionDwarfTypes:sym.functionDwarfTypes instanceof Map ? Object.fromEntries(sym.functionDwarfTypes) : {},
+    dwarfGlobals:sym.dwarfGlobals instanceof Map ? Object.fromEntries(sym.dwarfGlobals) : {},
     regions:app?.store?.get?.('regions') || [],
     capped:!!sym.capped,
     symbolTruth:sym.symbolTruth || null,
@@ -105,7 +115,7 @@ export function captureAppAnalysisState(app, fields = null) {
   const has = (name) => wanted == null || wanted.has(name);
   const out = { schemaVersion:SESSION_SCHEMA, savedAt:Date.now() };
   if (has('symbols')) out.symbols = captureSymbols(app);
-  if (has('strings')) out.stringIndex = app?.stringIndex ?? null;
+  if (has('strings')) out[STRING_INDEX_KEY] = app?.stringIndex ?? null;
   if (has('programScan') || has('programKey')) {
     const unread = noProgramRegionsRead(app?.programScan);
     if (has('programScan')) out.programScan = unread ? null : app?.programScan ?? null;
@@ -135,8 +145,8 @@ function prepareAnalysisState(app, snapshot) {
     symbols = sym;
   }
 
-  if (Object.prototype.hasOwnProperty.call(snapshot, 'stringIndex') && snapshot.stringIndex != null) {
-    prepared.stringIndex = snapshot.stringIndex;
+  if (Object.prototype.hasOwnProperty.call(snapshot, STRING_INDEX_KEY) && snapshot[STRING_INDEX_KEY] != null) {
+    prepared.stringIndex = snapshot[STRING_INDEX_KEY];
   }
 
   // REG-AUTO-RETRY (tests/analysis-resume-persistence.test.mjs): older
@@ -444,6 +454,7 @@ export class AnalysisResumeStore {
         sliceIndex,
         savedAt:Date.now(),
       };
+      delete next.stringIndex; // Retire the unversioned rows and cursor on any checkpoint.
       return this.put(key, next);
     };
     const pending = this.writeChain.then(task, task);
@@ -459,7 +470,10 @@ export class AnalysisResumeStore {
       && record.binaryId === String(binaryId)
       && record.sliceIndex === sliceIndex;
     const value = await this.get(key);
-    if (isValid(value)) return value;
+    if (isValid(value)) {
+      delete value.stringIndex;
+      return value;
+    }
     if (value != null) {
       const task = async () => {
         const latest = await this.get(key);

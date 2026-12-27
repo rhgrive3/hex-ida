@@ -47,7 +47,73 @@ const CType kPtr = CType::ptr_to(CType::void_t());
 
 }  // namespace
 
+// REG-ELF-DISPLAY-STRINGS: an address used as both a direct operand
+// and a load must retain its identity for the latter. In particular a
+// narrow cast, a byte copy or a local named unk_1050 is not a string.
+static void check_display_literals() {
+  uint8_t file[512]{};
+  const auto put = [&](size_t offset, uint64_t value, size_t n = 8u) {
+    for (size_t i = 0; i < n; ++i) file[offset + i] = static_cast<uint8_t>(value >> (i * 8u));
+  };
+  put(0, 0x010102464c457fULL); put(16, 3, 2); put(18, 183, 2); put(20, 1, 4);
+  put(32, 64); put(40, 128); put(52, 64, 2); put(54, 56, 2); put(56, 1, 2);
+  put(58, 64, 2); put(60, 3, 2); put(62, 1, 2);
+  put(64, 1, 4); put(68, 4, 4); put(72, 384); put(80, 0x1000);
+  put(96, 128); put(104, 128); put(112, 128);
+  put(196, 3, 4); put(216, 320); put(224, 32);
+  put(256, 1, 4); put(260, 1, 4); put(264, 2); put(272, 0x1000); put(280, 384); put(288, 128);
+  std::memcpy(file + 321, ".rodata", 8);
+  std::memcpy(file + 392, "attack at dawn", 15);
+  std::memcpy(file + 464, "shadowed", 9);
+  hex::Arena arena;
+  arena.init_fixed(g_ast, sizeof(g_ast));
+  CAstBuilder b(&arena);
+  auto* addr = b.make_var("unk_1008", kPtr);
+  auto* ptr = b.make_cast(kPtr, addr, 0x1234u);
+  auto* narrow = b.make_cast(kPtr, b.make_cast(CType::u(32), addr));
+  auto* shadow = b.make_cast(kPtr, b.make_var("unk_1050", kPtr));
+  auto* load = b.make_deref(b.make_cast(CType::ptr_to(CType::u(64)), addr), CType::u(64));
+  CExpr* args[] = {ptr, narrow, shadow, load};
+  auto* call = b.make_call("consume", args, 4);
+  CFuncSig copy_sig{CType::void_t(), &kPtr, 1u};
+  auto* copy = b.make_call("copy", &ptr, 1);
+  copy->call_sig = &copy_sig;
+  auto* temp = b.make_assign(b.make_var("v1", kPtr), b.make_cast(kPtr, ptr));
+  auto* bytes = b.make_call("memcpy", &ptr, 1);
+  auto* vector = b.make_call("__hex_a64_load_q", &ptr, 1);
+  auto* select = b.make_ternary(b.make_var("ok", CType::u(32)), addr, ptr);
+  auto* puts_call = b.make_call("puts", &select, 1);
+  auto cstr = CType::custom("char", 8u, 1u);
+  cstr.is_const = 1u;
+  CFuncSig puts_sig{CType::i(32), &cstr, 1u};
+  puts_call->call_sig = &puts_sig;
+  auto* remember = b.make_call("remember_address", &ptr, 1);
+  remember->call_sig = &puts_sig;
+  CStmt* body[] = {b.make_expr_stmt(remember), b.make_expr_stmt(call), b.make_expr_stmt(copy), temp, b.make_expr_stmt(bytes),
+                   b.make_expr_stmt(vector), b.make_expr_stmt(puts_call)};
+  CDecl local = b.make_decl("unk_1050", kPtr);
+  CFuncAst fn{};
+  fn.body = b.make_block(body, 7);
+  fn.locals = &local;
+  fn.local_count = 1u;
+  display_elf_strings(arena, &fn, nullptr, 0, nullptr, {file, sizeof(file)});
+  assert(call->args[0]->kind == CEXPR_CAST && call->args[0]->lhs == addr);
+  assert(call->args[0]->text == "\"attack at dawn\"");
+  assert(remember->args[0]->kind == CEXPR_CAST && remember->args[0]->lhs == addr);
+  assert(call->args[0]->source_addr == 0x1234u);
+  assert(call->args[1] == narrow && call->args[2] == shadow);
+  assert(call->args[3] == load && load->lhs->lhs == addr && load->text == "\"attack at dawn\"");
+  assert(copy->args[0]->kind == CEXPR_CAST && copy->args[0]->lhs == addr && ptr->text.empty());
+  assert(bytes->args[0] == ptr && vector->args[0] == ptr);
+  const auto* shown = puts_call->args[0];
+  assert(shown != select && shown->kind == CEXPR_TERNARY && shown->lhs == select->lhs);
+  assert(shown->rhs->kind == CEXPR_CONST_STR && shown->third->kind == CEXPR_CONST_STR);
+  assert(select->rhs == addr && select->third == ptr);
+  assert(temp->rhs->kind == CEXPR_CAST && temp->rhs->lhs == ptr && temp->rhs->text == "\"attack at dawn\"");
+}
+
 int main() {
+  check_display_literals();
   // adrp x8, 0x1025D0000 ; ldr w0, [x8, #0x8e8] ; ret
   const uint32_t load[] = {0x90000088u, 0xb948e900u, 0xd65f03c0u};
   // Without the flag the text that the materializer parses does not change.

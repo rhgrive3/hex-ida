@@ -59,9 +59,9 @@ const SIGNALS = [
 // Row payload is UTF-16 with explicit lengths, including embedded NULs.
 // Mode 0 retains the engine and ranked features across batches, mode 1
 // supplies string-map lookups, mode 2 additionally emits class name hints.
-export function scanSummaryText(source, mode, consume) {
+export function scanSummaryText(source, mode, consume, previous = null, offset = 0) {
   const header = mode ? 0 : FEATURES;
-  let state = new Uint32Array(header);
+  let state = previous ?? new Uint32Array(header);
   for (let first = 0; first < source.length;) {
     const rows = [];
     let units = 0;
@@ -86,12 +86,31 @@ export function scanSummaryText(source, mode, consume) {
         : Number.isInteger(size) && size > 0 && size < 0xffffffff ? size : 0;
       for (let k = 0; k < text.length; ++k) chars[p++] = text.charCodeAt(k);
     }
-    const output = summaryBatch(1, input, rows.length, first, mode, end);
+    const output = summaryBatch(1, input, rows.length, offset + first, mode, end);
     state = output.subarray(0, header);
     for (let i = 0; i < rows.length; ++i) consume(first + i, output, header + i * ROW);
     first += rows.length;
   }
   return state;
+}
+
+// REG-FEATURE-SOURCES (wasm-auto-summary.test.mjs). Keep ranked state
+// across UI yields. The per-row mask precedes top-200 retention, so one
+// string matching two words in a category still contributes just once.
+export function createFeatureScanner() {
+  let state = null;
+  return {
+    append(rows, offset, counts) {
+      state = scanSummaryText(rows, 0, (_, out, pos) => {
+        for (let mask = out[pos + 3]; mask; mask &= mask - 1) {
+          counts[31 - Math.clz32(mask & -mask)]++;
+        }
+      }, state, offset);
+    },
+    finish(source) {
+      return state ? readFeatures(source, state) : { engine: null, features: [] };
+    },
+  };
 }
 
 function readFeatures(source, state) {
