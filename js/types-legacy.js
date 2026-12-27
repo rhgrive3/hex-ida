@@ -444,6 +444,50 @@ export function signatureOf(name, types, notes, funcAddr) {
 
 /* ── 構造体 ─────────────────────────────────────────────── */
 
+// REG-STRUCT-PCREL (review-923-shard-02): exact address values are
+// intentionally lost at joins and after a second ADD. For this manual
+// inspector only, retain a possible PC origin, never a guessed address.
+// Reuse the model's decoded reads/writes and CFG. Each GP register can
+// enter each block once, including on back edges.
+function possiblePageAccesses(model) {
+  const excluded = new Set();
+  const blocks = model?.basicBlocks;
+  if (!blocks?.length || !model.blockSuccessors) return excluded;
+  const byRow = new Map(model.instructions.map(i => [i.row, i]));
+  const incoming = blocks.map(() => new Set());
+  const pending = new Set([0]);
+  const reached = new Set([0]);
+  for (const index of pending) {
+    pending.delete(index);
+    const regs = new Set(incoming[index]);
+    for (const row of blocks[index].rows) {
+      const insn = byRow.get(row);
+      if (!insn) continue;
+      const m = insn.memory;
+      if (m && regs.has(m.base)) excluded.add(insn);
+      if (insn.isCall) {
+        for (let n = 0; n <= 18; n++) regs.delete('x' + n);
+      }
+      const address = !m && !insn.isCall && (
+        /^(?:adr|adrp)$/i.test(insn.mnemonic) || insn.reads.some(r => regs.has(r)));
+      for (const w of insn.writes) {
+        // A pointer loaded from a slot has a new origin. Writeback preserves the base.
+        if (address && w.startsWith('x')) regs.add(w);
+        else if (!m || w !== m.base || m.writebackDisp == null) regs.delete(w);
+      }
+    }
+    for (const next of model.blockSuccessors[index] || []) {
+      if (!incoming[next]) continue;
+      if (!reached.has(next)) { reached.add(next); pending.add(next); }
+      for (const r of regs) if (!incoming[next].has(r)) {
+        incoming[next].add(r);
+        pending.add(next);
+      }
+    }
+  }
+  return excluded;
+}
+
 /**
  * 命令の使い方から構造体を組み立てる。
  *
@@ -455,10 +499,14 @@ export function signatureOf(name, types, notes, funcAddr) {
  * @param {string} reg  たどりたいレジスタ（例 'x19'）。省略時はいちばん使われているもの。
  */
 export function recoverStruct(model, reg) {
-  const insns = model && model.instructions ? model.instructions : [];
+  // REG-STRUCT-PCREL: filter individual accesses before both ranking and
+  // layout. A later mov x8,x0 can reuse the same register for an argument.
+  // Regression: tests/review-923-shard-02.test.mjs.
+  const excluded = possiblePageAccesses(model);
+  const insns = (model?.instructions || []).filter(i => i.memory && !i.memory.stack && !excluded.has(i) &&
+    !i.memory.pcRelativeBase && i.memory.base && i.memory.disp != null);
   const counts = new Map();
   for (const insn of insns) {
-    if (!insn.memory || insn.memory.stack || !insn.memory.base || insn.memory.disp == null) continue;
     counts.set(insn.memory.base, (counts.get(insn.memory.base) || 0) + 1);
   }
   let target = reg;
@@ -471,7 +519,7 @@ export function recoverStruct(model, reg) {
   const members = new Map();
   for (const insn of insns) {
     const m = insn.memory;
-    if (!m || m.base !== target || m.disp == null || m.stack) continue;
+    if (m.base !== target) continue;
     const off = Number(m.disp);
     const size = m.size || 8;
     const cur = members.get(off);

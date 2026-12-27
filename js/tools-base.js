@@ -972,21 +972,46 @@ export async function showStructRecover(app, addr) {
   if (!res || !res.model) { status.textContent = pick('解析できませんでした。', 'Could not analyse.'); return; }
   status.remove();
 
+  // REG-STRUCT-PCREL: only label complete, resolved loads inside an
+  // actual reference table. A page alone does not establish the section.
+  const tables = (app.store.get('regions') || []).filter(r =>
+    r.section === '__objc_selrefs' || r.section === '__objc_classrefs' || r.section === '__objc_superrefs');
+  const examples = new Map();
+  for (const ref of res.model.addressRefs || []) {
+    if (!ref.load || typeof ref.addr !== 'bigint' || ref.value?.partial || ref.value?.page) continue;
+    // An eight-byte LDUR at 0x403C straddles a table ending at 0x4040.
+    // Regression: tests/pass3-track-f-ui-platform.test.mjs.
+    const width = ref.value?.size;
+    if (!Number.isSafeInteger(width) || width <= 0) continue;
+    const start = ref.accessStart ?? ref.addr;
+    const end = start + BigInt(width);
+    const table = tables.find(r => r.vmAddr <= start && end <= r.vmAddr + r.size);
+    if (table && !examples.has(table.section)) examples.set(table.section, addrHex(ref.addr));
+    if (examples.size === tables.length) break;
+  }
+  for (const [section, address] of examples) {
+    sheet.body.append(el('div', 'hint', pick(
+      address + ' は ' + section + ' の参照なので、構造体の推定から除外しました。',
+      address + ' is in the ' + section + ' table and was excluded from the layout.')));
+  }
   const rec = recoverStruct(res.model, null);
   if (!rec) {
-    sheet.body.append(noteBox('この関数では、構造体として扱える連続アクセスは見つかりませんでした。'));
+    sheet.body.append(noteBox(pick('この関数では、構造体として扱える連続アクセスは見つかりませんでした。', 'No accesses suitable for a struct layout were found in this function.')));
     return;
   }
 
   const head = block(pick(rec.base + ' が指す構造体', 'Structure at ' + rec.base));
-  head.append(el('div', 'hint', '全体で ' + rec.size + ' バイト、' + rec.members.length + ' フィールドを使用しています。'));
+  head.append(el('div', 'hint', pick(
+    '推定範囲 ' + rec.size + ' バイト、' + rec.members.length + ' フィールドを使用しています。',
+    'Estimated span ' + rec.size + ' bytes  ·  ' + rec.members.length + ' fields')));
   sheet.body.append(head);
 
   const members = list();
   for (const m of rec.members) {
     members.append(tapRow('+0x' + m.offset.toString(16).toUpperCase() + '  ' + m.type + ' ' + m.name, {
-      sub: m.size + ' バイト  ·  読み ' + m.reads + ' 回 / 書き ' + m.writes + ' 回',
-      onTap: () => toast(typeJa(m.type)),
+      sub: pick(m.size + ' バイト  ·  読み ' + m.reads + ' 回 / 書き ' + m.writes + ' 回',
+        m.size + ' bytes  ·  ' + m.reads + ' reads / ' + m.writes + ' writes'),
+      onTap: () => toast(pick(typeJa(m.type), m.type)),
     }));
   }
   sheet.body.append(members);
@@ -994,18 +1019,18 @@ export async function showStructRecover(app, addr) {
   sheet.body.append(codeBlock(structToC(rec)));
 
   const actions = el('div', 'chips');
-  actions.append(button('この形を保存する', 'chip', () => {
+  actions.append(button(pick('この形を保存する', 'Save layout'), 'chip', () => {
     const store = new TypeStore(app.notes);
     const name = 'struct_' + addr.toString(16).toUpperCase();
     try {
       store.adopt(rec, name);
-      toast(name + ' として保存しました');
+      toast(name + pick(' として保存しました', ' saved'));
     } catch (error) {
       if (error?.name !== 'PersistenceError') throw error;
-      notePersistenceFailure(app, '構造体');
+      notePersistenceFailure(app, pick('構造体', 'Struct'));
     }
   }));
-  actions.append(button('C としてコピー', 'chip', () => copyText(structToC(rec), '構造体')));
+  actions.append(button(pick('C としてコピー', 'Copy as C'), 'chip', () => copyText(structToC(rec), pick('構造体', 'Struct'))));
   sheet.body.append(actions, el('div', 'hint', pick(
     '同じレジスタを基準にした読み書きから配置を推定しています。',
     'Layout inferred from accesses relative to the same register.',
@@ -1025,19 +1050,19 @@ function visitSavedMembers(members, visit) {
 }
 
 export function showStructs(app) {
-  const sheet = new Sheet('構造体', { size: 'inspector' });
+  const sheet = new Sheet(pick('構造体', 'Struct'), { size: 'inspector' });
   sheet.body.append(el('div', 'hint',
-    'ユーザー定義の型一覧です。関数画面の「構造体を推定」から作成できます。'));
+    pick('ユーザー定義の型一覧です。関数画面の「構造体を推定」から作成できます。', 'Create a custom type with Recover Struct in the function view.')));
 
   const render = () => {
     const store = new TypeStore(app.notes);
     body.replaceChildren();
     const l = list();
-    if (!store.list().length) l.append(tapRow('まだ 1 つもありません', { disabled: true }));
+    if (!store.list().length) l.append(tapRow(pick('まだ 1 つもありません', 'No saved structs yet'), { disabled: true }));
     for (const s of store.list()) {
       const members = store.membersOf(s);
       l.append(tapRow(s.name, {
-        sub: members.length + ' 項目  ·  ' + (s.size ?? visitSavedMembers(members)) + ' バイト',
+        sub: members.length + pick(' 項目  ·  ', ' fields  ·  ') + (s.size ?? visitSavedMembers(members)) + pick(' バイト', ' bytes'),
         onTap: () => showStructDetail(app, s, render),
       }));
     }
@@ -1065,12 +1090,12 @@ function showStructDetail(app, s, onChange) {
       // A preview position is not an identity for edits or mirrored fields.
       const inferred = !Number.isFinite(m.offset);
       l.append(tapRow(label + '  ' + m.type + ' ' + m.name, {
-        sub: (m.size || 8) + ' バイト' + (inferred ? '  ·  ' + pick('推定位置（表示のみ）', 'Inferred offset (read-only)') : ''),
+        sub: (m.size || 8) + pick(' バイト', ' bytes') + (inferred ? '  ·  ' + pick('推定位置（表示のみ）', 'Inferred offset (read-only)') : ''),
         disabled: inferred,
         onTap: () => {
-          const nameIn = input('項目の名前', m.name);
+          const nameIn = input(pick('項目の名前', 'Field name'), m.name);
           const d = el('div');
-          d.append(para('この項目に名前を付けます。'), field(nameIn, '決定', () => {
+          d.append(para(pick('この項目に名前を付けます。', 'Name this field.')), field(nameIn, pick('決定', 'Save'), () => {
             try {
               if (!currentStore().renameMember(s, m, nameIn.value.trim() || m.name)) {
                 closeChildSheet(sh);
@@ -1079,33 +1104,33 @@ function showStructDetail(app, s, onChange) {
               }
             } catch (error) {
               if (error?.name !== 'PersistenceError') throw error;
-              onChange(); notePersistenceFailure(app, '構造体'); return;
+              onChange(); notePersistenceFailure(app, pick('構造体', 'Struct')); return;
             }
             closeChildSheet(sh);
             render();
             onChange();
-            toast('名前を付けました');
+            toast(pick('名前を付けました', 'Field renamed'));
           }));
-          const sh = new Sheet('項目の名前');
+          const sh = new Sheet(pick('項目の名前', 'Field name'));
           sh.body.append(d);
         },
       }));
     });
     sheet.body.append(l);
     const chips = el('div', 'chips');
-    chips.append(button('C としてコピー', 'chip', () => {
+    chips.append(button(pick('C としてコピー', 'Copy as C'), 'chip', () => {
       if (!currentStore().hasRecord(s)) { backToList(); return; }
-      copyText(structToC(s), '構造体');
+      copyText(structToC(s), pick('構造体', 'Struct'));
     }));
-    chips.append(button('削除', 'chip danger', () => {
+    chips.append(button(pick('削除', 'Delete'), 'chip danger', () => {
       try {
         if (!currentStore().removeRecord(s)) { backToList(); return; }
       } catch (error) {
         if (error?.name !== 'PersistenceError') throw error;
-        onChange(); notePersistenceFailure(app, '構造体の削除'); return;
+        onChange(); notePersistenceFailure(app, pick('構造体の削除', 'Delete struct')); return;
       }
       backToList();
-      toast('削除しました');
+      toast(pick('削除しました', 'Struct deleted'));
     }));
     sheet.body.append(chips);
   };
