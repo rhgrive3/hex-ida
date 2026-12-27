@@ -137,6 +137,23 @@ test('legacy decompiler clamps argc to 0 on malformed colon-heavy selectors and 
   const resolved = resolveAppleCall(null, { name, runtime: 'objc', selector: 'foo:', style: 'c', args: ['3'] });
   assert.match(resolved.message.text, /^objc_msgSendSuper\(/);
 
+  // #10201: shortName strips the leading underscores of the __imp_ prefix.
+  for (const [symbol, dispatcher] of [
+    ['__imp__objc_msgSendSuper2$foo:', 'objc_msgSendSuper2'],
+    ['__imp_objc_msgSendSuper$foo:', 'objc_msgSendSuper'],
+    ['__imp__objc_msgSendSuper2', 'objc_msgSendSuper2'],
+    ['__imp__objc_msgSend$objc_msgSendSuper2:', 'objc_msgSend'],
+  ]) {
+    const imported = { ...call, selector: symbol.split('$')[1] || 'foo:' };
+    for (const name of [symbol, null]) {
+      const result = legacyDecompile({ ...model, calls: [{ ...imported, name }] }, {
+        objcSyntax: 'c', symbolFor: addr => addr === 0x2000n ? symbol : null,
+      });
+      const rendered = result.lines.map(l => l.text).join('\n');
+      assert.equal(/\b(objc_msgSend(?:Super2?)?)\(/.exec(rendered)?.[1], dispatcher, symbol + '\n' + rendered);
+    }
+  }
+
   const emptyOut = legacyDecompile({ instructions: [] }, { objcSyntax: 'c' });
   assert.equal(emptyOut.objcSyntax, 'c');
 });
