@@ -6516,9 +6516,14 @@ function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveM
       if (!current()) return;
       const value = result.value;
       const proof = value?.completeness;
+      // #10214 (workbench-columns.browser.mjs): discovery can make
+      // 0x1000004FC a new function start without changing the snapshot.
+      // A late proof for _main must still fit its current analysis window.
+      const live = app.validatedFunctionRange(start);
+      if (!live?.ok || live.start !== start || live.region.id !== range.region.id || address >= live.end) return;
       const verified = result.snapshotId === snapshot.snapshotId && result.completeness === 'complete'
         && value?.startAddress === start && proof?.complete === true && proof.regionId === range.region.id
-        && address < proof.provenEnd && proof.provenEnd <= range.end
+        && address < proof.provenEnd && proof.provenEnd <= range.end && proof.provenEnd <= live.end
         && value.model?.instructions?.some(ins => ins.address === address);
       openPseudocode(verified ? start : null, address);
     } catch (error) {

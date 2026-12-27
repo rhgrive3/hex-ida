@@ -822,6 +822,24 @@ async function lastFunctionInspector(page) {
   await tap('4D0');
   await page.evaluate(() => { window.releaseProof(); });
   assert.equal(new URL(page.url()).hash, '#/code/' + main, 'late proof cannot change the selection');
+
+  // Discovery can split the open function while the proof is pending,
+  // without changing the binary, selected row or snapshot identity.
+  await page.evaluate(() => { window.releaseProof = null; });
+  await tap('4FC');
+  await pseudo.tap();
+  await page.waitForFunction(() => !!window.releaseProof);
+  const owner = await page.evaluate(addr => {
+    const app = window.__app;
+    app.symbols.addFunctions([addr]);
+    app.syncSymbolsStore();
+    window.releaseProof();
+    return app.symbols.functionStartAt(addr);
+  }, site);
+  assert.equal(owner, site);
+  assert.equal(new URL(page.url()).hash, '#/code/' + main, 'the old proof cannot cross a newly discovered function start');
+  await pseudo.tap();
+  await page.waitForURL(url => url.hash === `#/function/${site}/pseudocode`);
 }
 
 // The pane below the code explains one line and acts on that line.
