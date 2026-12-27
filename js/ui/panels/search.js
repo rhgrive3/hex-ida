@@ -605,9 +605,10 @@ export function showSearch(app, opts = {}) {
   focusTimer = setTimeout(() => { focusTimer = null; if (sheet.root.isConnected) input.focus(); }, 50); // clock-ok: defers input focus after the search sheet opens (UI only)
   if (opts?.autorun && input.value.trim()) void run();
   input.addEventListener('input', () => {
-    if (kind !== 'num') return;
-    retireResults('number-edited');
-    status.textContent = '';
+    // #10214 (audit-9993-search-continuation.test.mjs): clearing "bl"
+    // left six tappable hits, and a pending page could repopulate them.
+    retireResults('query-edited');
+    showQueryHelp();
   });
   input.addEventListener('keydown', (event) => { if (event.isComposing || event.keyCode === 229) return; if (event.key === 'Enter') run(); });
 
@@ -620,12 +621,15 @@ export function showSearch(app, opts = {}) {
     kind = safeKind; app.store?.set?.({ searchKind: safeKind });
     for (const [key, chip] of chipEls) chip.setAttribute('aria-pressed', String(key === safeKind));
     scopeRow.hidden = safeKind === 'unified' || safeKind === 'addr';
-    if (safeKind === 'unified') {
+    showQueryHelp();
+  }
+  function showQueryHelp() {
+    if (kind === 'unified') {
       input.placeholder = pick('例: HP, 攻撃, Player, _hp', 'e.g. HP, attack, Player, _hp');
       status.textContent = pick('関数・文字列・クラス・フィールドを関連度順で検索します。', 'Search functions, strings, classes, and fields ranked by relevance.');
     } else {
       const scopeLabel = searchScope === 'all' ? allLabel : regionLabel(region);
-      input.placeholder = t('search.ph.' + safeKind); status.textContent = t('search.help.' + safeKind, { region: scopeLabel });
+      input.placeholder = t('search.ph.' + kind); status.textContent = t('search.help.' + kind, { region: scopeLabel });
     }
   }
   function createGoalBridgeRow(goalAction) {

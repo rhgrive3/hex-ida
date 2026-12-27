@@ -239,16 +239,20 @@ export function showSearch(app) {
   input.addEventListener("keydown", (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === "Enter") run(); });
 
   let running = false;
-  function clearNumberResults() {
+  function clearSearchResults() {
     if (running) stop();
     results.replaceChildren();
     fill.style.width = "0%";
     status.textContent = "";
   }
-  input.addEventListener("input", () => { if (kind === "num") clearNumberResults(); });
+  input.addEventListener("input", () => {
+    clearSearchResults();
+    status.textContent = t("search.help." + kind, { region: region.name });
+  });
 
   function setKind(k) {
     const safeKind = chipEls.has(k) ? k : "asm";
+    if (safeKind !== kind) clearSearchResults();
     kind = safeKind;
     app.store.set({ searchKind: safeKind });
     for (const [key, c] of chipEls) c.setAttribute("aria-pressed", String(key === safeKind));
@@ -260,7 +264,7 @@ export function showSearch(app) {
     const q = input.value.trim();
     app.store.set({ searchQuery: q });
     if (!q) {
-      if (kind === "num") { clearNumberResults(); status.textContent = t("search.needQuery"); }
+      if (kind === "num") { clearSearchResults(); status.textContent = t("search.needQuery"); }
       else toast(t("search.needQuery"));
       return;
     }
@@ -280,7 +284,7 @@ export function showSearch(app) {
     } else if (kind === "num") {
       params.number = numberQuery(q, app.store.get("architecture"));
       if (!params.number) {
-        clearNumberResults();
+        clearSearchResults();
         status.textContent = t("search.badNum");
         return;
       }
