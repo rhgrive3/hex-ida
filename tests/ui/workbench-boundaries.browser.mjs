@@ -265,6 +265,12 @@ async function roundedViewportFit(page) {
     assert.ok(Math.abs(end.top * zoom - steps) < 0.001, label);
     assert.equal(end.clip, '', label);
     assert.equal(end.hit, count - 1, label);
+    // Home requests offset zero even when the rounded limit is also zero.
+    await viewport.press('Home');
+    await settle(page);
+    const home = await lastRow(viewport);
+    assert.equal(home.top, 0, label);
+    assert.equal(home.hit, before.hit, label);
     await selectListing(page, '__text');
   }
   await viewport.evaluate(el => { el.style.zoom = ''; });

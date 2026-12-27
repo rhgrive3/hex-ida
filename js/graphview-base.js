@@ -181,7 +181,9 @@ export function renderGraph(nodes, edges, opts) {
           });
         }
       }
-      if (o.instructions && (clipped || /^bl\s/i.test(s))) {
+      // PR #10210 (tests/graph-routing.mjs): clipped Call Graph names
+      // also need their full text, even without instruction formatting.
+      if (clipped || (o.instructions && /^bl\s/i.test(s))) {
         const title = svgEl('title');
         title.textContent = s;
         t.append(title);

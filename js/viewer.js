@@ -864,8 +864,10 @@ export class CodeViewer {
     // PR #10210 (tests/ui/workbench-boundaries.browser.mjs): at 110% and
     // 175% zoom the integer clientHeight clamp moved revealRow one device
     // pixel back from the end. Let the scroller clamp end requests itself.
+    // Home must stay at zero when the rounded limit is zero but the
+    // listing still overflows by one physical pixel (roundedViewportFit).
     const limit = Math.max(0, windowPx - vpH);
-    this.vp.scrollTop = this.mode === 'asm' && offset >= limit && this.vp.scrollHeight
+    this.vp.scrollTop = this.mode === 'asm' && offset > 0 && offset >= limit && this.vp.scrollHeight
       ? this.vp.scrollHeight : Math.max(0, Math.min(limit, offset));
     this._settledScrollTop = this.vp.scrollTop;
     this.invalidate();
