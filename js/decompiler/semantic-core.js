@@ -5552,6 +5552,8 @@ function runtimeFromOpts(opts) {
 
 /** Main IR-first entry point. */
 export function decompileSemantic(model, rawOpts = {}) {
+  // #10201: an explicit signature prevents implicit receiver forwarding.
+  /** @type {ReturnType<typeof applyDecompilerProfile> & { prototype?: unknown, argTypes?: unknown, paramTypes?: unknown }} */
   const opts = applyDecompilerProfile(rawOpts);
   // Internal re-render inputs (REG-NAMED-GLOBAL-STORAGE); not part of the public options shape.
   /** @type {{ _forceUnnamedGlobals?: unknown, _forceUnnamedValueGlobals?: unknown, _mixedWidthNamedGlobals?: unknown }} */
