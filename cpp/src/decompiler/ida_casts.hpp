@@ -30,12 +30,15 @@ void declareType(Table& table,Str t,bool nested=false) {
   }
   U begin=c.i;
   bool constant=false,observable=false;
-  while (true) {
-    if (c.one("const")) constant=true;
-    else if (c.one("volatile")) observable=true;
-    else break;
-    c.space();
-  }
+  auto qualifiers=[&]() {
+    while (true) {
+      if (c.one("const")) constant=true;
+      else if (c.one("volatile")) observable=true;
+      else break;
+      c.space();
+    }
+  };
+  qualifiers();
   const bool uns=c.one("unsigned");
   if (uns || c.one("signed")) c.space();
   Str type=c.id();
@@ -45,6 +48,9 @@ void declareType(Table& table,Str t,bool nested=false) {
     if (!c.space() || !c.id().n) return;
   }
   if (!c.space() && c.at()!='*') return;
+  // #10201 (part3-c6.test.mjs): uint64_t volatile x shadows a uint32_t
+  // parameter. Missing that binding can turn use((uint32_t)x) into use(x).
+  qualifiers();
   U base=c.i;
   split(sub(t,c.i,t.n),[&](Str segment) {
     Cursor item{segment};

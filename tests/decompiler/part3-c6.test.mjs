@@ -55,6 +55,15 @@ test('C6-002 a shadowing declaration cannot supply the outer cast type', () => {
   assert.equal(clean(5, simple)[2], '    return x;');
 });
 
+test('#10201 a postfix volatile qualifier shadows the outer cast type', () => {
+  for (const type of ['volatile uint64_t', 'uint64_t volatile', 'uint64_t const volatile']) {
+    const input = rows('uint32_t f(uint32_t x)', [
+      '{', '    ' + type + ' x = 0;', '    use((uint32_t)x);', '}', 'return x;',
+    ]);
+    assert.deepEqual(clean(5, input), input);
+  }
+});
+
 test('C6-003 propagated integers retain the declared type before arithmetic', () => {
   const sig = 'uint64_t f(int x)';
   for (const mode of [true, false]) {
