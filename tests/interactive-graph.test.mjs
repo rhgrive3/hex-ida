@@ -198,3 +198,39 @@ test('REG-DISCOVERY-OWNER: late discovery cannot republish a detached SymbolInde
   assert.equal(app.symbols.functionCount, 2);
   assert.equal(app.symbols.functionStartsComplete, true);
 });
+
+for (const persistent of [false, true]) {
+  test(`REG-POOL-SPAWN: ${persistent ? 'persistent' : 'transient'} spawn failure drains the paused survivor`, async t => {
+    const sent = [];
+    let attempts = 0;
+    const pool = new ScanWorkerPool({ maxWorkers:2, workerFactory() {
+      if (++attempts === 2 || (persistent && attempts > 2)) throw new Error('worker quota');
+      return { postMessage(msg) { sent.push({ msg, worker:this }); }, terminate() {} };
+    } });
+    t.after(() => pool.dispose());
+    const run = (requestId, background) => pool.runTask({
+      t:'scanStage1', requestId, epoch:1, priority:background ? -1 : 1, payload:{ background },
+    });
+    const finish = ({ msg, worker }) => worker.onmessage({ data:{ ...msg, t:'res', ok:true, result:msg.requestId } });
+    const index = run(1, true);
+    pool.setIndexPriority(true);
+    const first = run(2, false);
+    assert.deepEqual(sent.slice(1).map(({ msg }) => msg.paused), [true, false]);
+    const second = run(3, false);
+    assert.equal(attempts, 3);
+    if (!persistent) {
+      assert.equal(sent.at(-1).msg.requestId, 2);
+      finish(sent.at(-1));
+    }
+    finish(sent[0]);
+    if (persistent) {
+      assert.equal(sent.at(-1).msg.requestId, 2);
+      finish(sent.at(-1));
+    }
+    assert.equal(sent.at(-1).msg.requestId, 3);
+    finish(sent.at(-1));
+    assert.deepEqual(await Promise.all([index, first, second]), [1, 2, 3]);
+    pool.setIndexPriority(false);
+    assert.equal(pool.queuedCount, 0);
+  });
+}

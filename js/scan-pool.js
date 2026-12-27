@@ -323,17 +323,16 @@ export class ScanWorkerPool {
       if (this.indexPaused && this._queue[0].payload.background) break;
       let entry = this._findIdleWorker();
       if (!entry) {
-        if (this._workers.size >= cap) {
-          // REG-INTERACTIVE-GRAPH (interactive-graph.test.mjs): parking
-          // every slot would deadlock an xref waiting for this pool. Let
-          // one chunk finish only if no worker can already make progress.
-          if (this.indexPaused && [...this._workers].every(w => w.currentJob?.paused)) {
+        if (this._workers.size < cap) entry = this._spawnWorker();
+        if (!entry) {
+          // REG-POOL-SPAWN (interactive-graph.test.mjs): at capacity or
+          // after a failed spawn, an xref can be waiting on a pool of
+          // parked workers. Drain one chunk to free a slot for that xref.
+          if (this.indexPaused && this._workers.size && [...this._workers].every(w => w.currentJob?.paused)) {
             this._pauseIndexJob(this._workers.values().next().value, false);
           }
           break;
         }
-        entry = this._spawnWorker();
-        if (!entry) break;
       }
 
       const job = this._queue.shift();

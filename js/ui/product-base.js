@@ -1,5 +1,6 @@
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { regionContainingAddress, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from '../binary/region-lookup.js';
+import { programPublication } from '../analysis/interactive-priority.js';
 import { ProductRouter, createChildTaskScope } from './router.js';
 import { isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import {
@@ -5143,14 +5144,16 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const tabSignal = tabRenderScope.spawn('render-calls');
     content.replaceChildren(loadingState(text('呼び出し関係を集めています…', 'Mapping calls…')));
     try {
-      // REG-INTERACTIVE-GRAPH: while indexing, show the same local edges
-      // as xrefs, then replace the view when the whole graph is published.
-      const indexing = app.programBusy;
+      // REG-CALLS-RETRY (fewer-clearer-screens.test.mjs): keep the local
+      // preview through stale-symbol retries. Stay strict on automatic
+      // preview and refresh, while retaining explicit manual graphs.
+      const indexing = programPublication(app.programBusy);
       const preview = indexing && !app.program && app.localCallGraph
-        ? await app.localCallGraph(addr, { signal:tabSignal }) : null;
-      if (!preview) await app.ensureProgram({ signal:tabSignal });
-      const program = preview?.program ?? app.program;
+        ? await app.localCallGraph(addr, { signal:tabSignal, autoWasm:true }) : null;
+      const autoWasm = !!indexing || app.program?.__hexAutoWasm === true;
+      if (!preview) await app.ensureProgram({ signal:tabSignal, autoWasm });
       if (!viewCurrent() || tabSignal.aborted) return;
+      const program = preview?.program ?? app.program;
       if (!program || program.unsupported || (program.graphCompleteness && !program.graphCompleteness.supported)) {
         content.replaceChildren(emptyState(
           text('呼び出し関係を構築できません', 'Call graph unsupported'),

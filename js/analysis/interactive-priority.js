@@ -6,6 +6,17 @@ import { waitForAppDependency } from './producer-wait.js';
 
 const gates = new WeakMap();
 
+// REG-CALLS-RETRY (fewer-clearer-screens.test.mjs): programBusy describes
+// one attempt. Bind the preview to the staged producer across symbol retries
+// without subscribing it to a different file's subsequent scan.
+const publications = new WeakMap();
+export function trackProgramPublication(attempt, publication) {
+  if (attempt) publications.set(attempt, publication);
+}
+export function programPublication(attempt) {
+  return publications.get(attempt) ?? attempt;
+}
+
 export async function interactiveQuery(app, options, operation) {
   const backend = app.backend;
   if (!backend || options?.priority === 'background') return operation();

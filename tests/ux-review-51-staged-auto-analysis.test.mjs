@@ -976,3 +976,46 @@ test('REG-10194-GRAPH: a symbol refinement during automatic indexing retries onl
     if (!persistent) assert.equal(stages.callgraph.callCount, 17);
   }
 });
+
+test('REG-DISCOVERY-OWNER: staged graph retries discovery on the replacement index only for the same artifact', async t => {
+  const { installDemandDrivenAnalysis } = await import('../js/analysis/demand-driven-runtime.js');
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  for (const change of ['symbols', 'slice', 'file', 'abort']) {
+    const app = createHarnessApp();
+    t.after(() => app.v6.dispose());
+    app.recoverRangeAppleMetadata = async () => {};
+    const old = app.symbols, pending = Promise.withResolvers(), started = Promise.withResolvers();
+    let discoveries = 0, scans = 0;
+    app.backend.guessFunctions = async (_id, _limit, _progress, options) => {
+      assert.equal(options.autoWasm, true);
+      if (++discoveries > 1) return { starts:[0x1500n], complete:true };
+      started.resolve();
+      return pending.promise;
+    };
+    app.backend.scanProgram = async regionId => { scans++; return { regionId }; };
+    installDemandDrivenAnalysis(app);
+    installSharedAppArtifacts(app);
+    const controller = new AbortController();
+    const full = app._buildV6AutoProviders(1, 0).indexCallGraph({ signal:controller.signal });
+    await started.promise;
+    app.symbols = new SymbolIndex({ funcs:[0x1000n], regions:app.store.get('regions') });
+    if (change === 'slice') app.store.set({ sliceIndex:1 });
+    if (change === 'file') app.store.set({ file:{ name:'replacement' } });
+    if (change === 'abort') controller.abort();
+    pending.resolve({ starts:[0x1400n], complete:true });
+    const result = change === 'file' ? await assert.rejects(full, /stale function discovery/) : await full;
+    assert.equal(old.functionCount, 4);
+    if (change === 'symbols') {
+      assert.equal(discoveries, 2);
+      assert.equal(scans, 1);
+      assert.equal(result.functionCount, 2);
+      assert.equal(app.program.symbols, app.symbols);
+      assert.deepEqual(Array.from(app.symbols.funcs), [0x1000n, 0x1500n]);
+    } else {
+      assert.equal(discoveries, 1);
+      assert.equal(scans, 0);
+      if (change !== 'file') assert.equal(result, null);
+      assert.ok(!app.program);
+    }
+  }
+});

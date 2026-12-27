@@ -4,7 +4,7 @@ import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from '../progra
 import { investigationServiceFor } from './investigation-service.js';
 import { buildNoreturnContinuationProposal } from './discovery/noreturn-refinement.js';
 import { commitFunctionTopologyRefinement } from './discovery/topology-refinement-transaction.js';
-import { waitForInteractive } from './interactive-priority.js';
+import { trackProgramPublication, waitForInteractive } from './interactive-priority.js';
 
 const INSTALL_VERSION = 'shared-app-artifacts/v3';
 const STRING_ENTRIES = new WeakMap();
@@ -226,15 +226,18 @@ export async function ensureCurrentProgram(app, options = {}, isCurrent = () => 
   // Keep retries bounded: a continuously mutating symbol table is a real
   // instability and must not turn one UI action into an unbounded rescan loop.
   const MAX_STALE_SYMBOL_RETRIES = 3;
-  for (let attempt = 0; ; attempt++) {
+  const build = async () => app.ensureProgram(options);
+  const run = (attempt) => {
     throwIfAborted(options?.signal ?? null);
-    try {
-      return await app.ensureProgram(options);
-    } catch (error) {
-      const retryable = error?.stale === true && error?.message === 'stale shared program symbols';
+    const publication = build().catch(error => {
+      const retryable = error?.stale === true && error.message === 'stale shared program symbols';
       if (!retryable || attempt >= MAX_STALE_SYMBOL_RETRIES || !isCurrent()) throw error;
-    }
-  }
+      return run(attempt + 1);
+    });
+    if (options?.priority === 'background') trackProgramPublication(app.programBusy, publication);
+    return publication;
+  };
+  return run(0);
 }
 function storeValue(app, key) { try { return app?.store?.get?.(key) ?? null; } catch { return null; } }
 function stringPriority(region) {
@@ -571,7 +574,17 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
     // Changes after this boundary are still rejected below, so a refinement
     // racing the actual program scan cannot publish a projection against stale
     // symbols (#4487).
-    try { await discoveryRequest; } finally { discoveryProgressOpen = false; }
+    try {
+      await discoveryRequest;
+    } catch (error) {
+      // REG-DISCOVERY-OWNER (ux-review-51-staged-auto-analysis): even
+      // same-epoch replacements can belong to a new file or patch set.
+      throwIfAborted(controller.signal);
+      if (error?.symbolsReplaced && isCurrent()) {
+        throw Object.assign(new Error('stale shared program symbols', { cause:error }), { stale:true });
+      }
+      throw error;
+    } finally { discoveryProgressOpen = false; }
     throwIfAborted(controller.signal);
     if (!isCurrent()) throw Object.assign(new Error('stale shared program'), { stale:true });
     // Apple symbol recovery must precede the generation binding and program

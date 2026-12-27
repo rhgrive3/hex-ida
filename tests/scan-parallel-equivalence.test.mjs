@@ -2724,3 +2724,64 @@ test('REG-INTERACTIVE-GRAPH: small interactive scans avoid a parked legacy WASM 
     assert.deepEqual(await background, { ok:true });
   }
 });
+
+async function localGraphWorker(bridge) {
+  const { installDemandDrivenAnalysis } = await import('../js/analysis/demand-driven-runtime.js');
+  const worker = createClassicLegacyWorker();
+  worker.sandbox.__HEX_ENGINE_BRIDGE__ = bridge;
+  worker.sandbox.Words.setWasmBridge(bridge);
+  const words = new Uint32Array(2 * 65536).fill(NOP);
+  words.set([NOP, 0x97ffffff, RET]);
+  const file = makeFileFromBytes('local.bin', new Uint8Array(words.buffer));
+  const target = 0x1000n;
+  const region = { id:'text', section:'__text', vmAddr:target, fileOffset:0n, size:BigInt(file.size), exec:true };
+  await setupWorkerWithRegions(worker, { file, regions:[region], functionStarts:[target] });
+  const requests = [];
+  const app = {
+    backend:{
+      gen:1, binaryId:'local',
+      setIndexPriority:paused => worker.sandbox.onmessage({ data:{ t:'indexPriority', paused, epoch:1 } }),
+      scanProgram(regionId, _report, limits) {
+        requests.push(limits);
+        return worker.call('scanProgram', { regionId, ...limits });
+      },
+    },
+    store:new Map([['architecture','arm64'], ['regions',[region]], ['currentRegion',region]]),
+    programRegions:() => [region], codeRegion:() => region, executableRegionFor:() => region,
+    symbols:{ gen:0, funcs:[target], functionCount:1, functionAt:() => ({ start:target, end:target + 12n }) },
+  };
+  const api = installDemandDrivenAnalysis(app);
+  return { app, api, worker, target, requests, snapshot:await api.snapshot() };
+}
+
+test('REG-LOCAL-PRIORITY: Calls never waits for the same-region classic scan it paused', async () => {
+  const { app, api, worker, target, requests, snapshot } = await localGraphWorker(await import('../js/core/hex-engine-bridge.js'));
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const read = worker.sandbox.readScanBlock;
+  worker.sandbox.readScanBlock = async (...args) => {
+    worker.sandbox.readScanBlock = read;
+    started.resolve();
+    await release.promise;
+    return read(...args);
+  };
+  const refs = api.xrefs(snapshot, target, {}, { priority:'background', autoWasm:true });
+  await Promise.race([started.promise, refs.then(() => assert.fail('expected a background read'))]);
+  const local = app.localCallGraph(target, { autoWasm:true });
+  assert.deepEqual(requests.map(request => request.analysisPriority), ['background', 'interactive']);
+  release.resolve();
+  const [calls, xrefs] = await Promise.all([local, refs]);
+  assert.equal(calls.program.callCount, 1);
+  assert.deepEqual(xrefs.value.map(row => row.site), [target + 4n]);
+});
+
+test('REG-LOCAL-WASM: automatic Calls and xrefs cannot reuse manual region or graph caches', async () => {
+  const { app, api, target, requests, snapshot } = await localGraphWorker({});
+  const strict = { autoWasm:true };
+  await assert.rejects(app.localCallGraph(target, strict), /AUTO_WASM_REQUIRED: branches/);
+  const manual = await app.localCallGraph(target, { autoWasm:false });
+  assert.equal(manual.program.callCount, 1);
+  await assert.rejects(app.localCallGraph(target, strict), /AUTO_WASM_REQUIRED: branches/);
+  await assert.rejects(api.xrefs(snapshot, target, {}, strict), /AUTO_WASM_REQUIRED: branches/);
+  assert.equal(await app.localCallGraph(target, { autoWasm:false }), manual);
+  assert.deepEqual(requests.map(request => !!request.autoWasm), [true, false, true, true]);
+});

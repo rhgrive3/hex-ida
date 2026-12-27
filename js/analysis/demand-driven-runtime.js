@@ -581,9 +581,14 @@ function installCancellableFunctionDiscovery(app) {
           // SymbolIndex need not advance the epoch. A late producer must
           // never send the detached index back to the viewer.
           const assertCurrent = () => {
-            if (app.symbols !== symbols || epoch !== demandAnalysisEpoch(app)
+            if (epoch !== demandAnalysisEpoch(app)
               || !sameDemandArtifactOrSettled(artifact, demandArtifactIdentity(app))) {
               throw Object.assign(new Error('stale function discovery'), { stale:true });
+            }
+            // REG-DISCOVERY-OWNER (ux-review-51-staged-auto-analysis):
+            // only a same-artifact replacement can rebind on a staged retry.
+            if (app.symbols !== symbols) {
+              throw Object.assign(new Error('stale function discovery'), { stale:true, symbolsReplaced:true });
             }
           };
           let remaining = Math.max(0, 400_000 - Math.min(400_000, symbols.functionCount || 0));
@@ -726,14 +731,20 @@ function installDemandQueryAPI(app, recognitionVersion) {
     const limits = regionScanLimits(localCount);
     const profile = `${limits.callLimit}:${limits.refLimit}:${limits.kindLimit}`;
     const architecture = architectureOf(app);
-    const key = JSON.stringify([epoch, demandArtifactIdentity(app), region.id, architecture, profile]);
+    // REG-LOCAL-PRIORITY / REG-LOCAL-WASM (scan-parallel-equivalence):
+    // Calls must not join the background scan it just paused. Automatic
+    // queries also cannot reuse a manual producer that may have run in JS.
+    const background = options.priority === 'background';
+    const autoWasm = options.autoWasm === true;
+    const key = JSON.stringify([epoch, demandArtifactIdentity(app), region.id, architecture, profile, background, autoWasm]);
     let entry = regionScans.get(key);
     if (entry?.cancelled) entry = null;
     if (!entry) {
       const request = app.backend.scanProgram(region.id, options.onProgress, {
         ...limits,
         architecture,
-        analysisPriority:options.priority || 'interactive',
+        autoWasm,
+        analysisPriority:background ? 'background' : 'interactive',
       });
       entry = { request, promise:null, settled:false, waiters:0 };
       entry.promise = Promise.resolve(request)
@@ -768,7 +779,7 @@ function installDemandQueryAPI(app, recognitionVersion) {
     const primaryRegion = target ?? local[0];
     const scannedRegionIds = local.map((r) => r.id);
     const unscannedRegionIds = unscanned.map((r) => r.id);
-    const cacheKey = JSON.stringify([epoch, artifact, symbolGen, symbolsRef, architecture, kind, primaryRegion.id, scannedRegionIds, unscannedRegionIds]);
+    const cacheKey = JSON.stringify([epoch, artifact, symbolGen, symbolsRef, architecture, kind, primaryRegion.id, scannedRegionIds, unscannedRegionIds, options.autoWasm === true]);
     const cached = localProgramCache.get(cacheKey);
     if (cached) {
       localProgramCache.delete(cacheKey);

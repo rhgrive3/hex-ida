@@ -313,3 +313,70 @@ test('route overrides are installed before the router renders its first route', 
   const ux = read('js/ux.js');
   assert.match(ux, /installProductUI\(window\.__app, \{\s*beforeStart: \(installed\) => installCanonicalProductEvidence\(window\.__app, installed\),/);
 });
+
+test('REG-CALLS-RETRY: Calls keeps the preview until the retried graph publishes and respects tab and route changes', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const { setImmediate:tick } = await import('node:timers/promises');
+  const { ensureCurrentProgram } = await import('../../js/analysis/shared-app-artifacts.js');
+  const priority = await import('../../js/analysis/interactive-priority.js');
+  const base = read('js/ui/product-base.js');
+  const body = base.slice(base.indexOf('let callDepth = 1;'), base.indexOf('const renderEvidence = (res) => {'));
+  const dom = setupMockDom();
+  try {
+    const { h, card, uiButton, loadingState } = await import('../../js/ui/primitives.js');
+    for (const change of ['none', 'tab', 'route', 'failure']) {
+      const first = Promise.withResolvers(), retry = Promise.withResolvers();
+      const tab = new AbortController(), content = new MockElement(), rendered = [];
+      const local = {}, full = { __hexAutoWasm:true };
+      let attempts = 0, active = true, strict, refreshedStrict;
+      const app = {
+        localCallGraph:async (_addr, options) => { strict = options.autoWasm; return { program:local }; },
+        ensureProgram(options) {
+          if (this.program) {
+            refreshedStrict = options.autoWasm;
+            return Promise.resolve(this.program);
+          }
+          const request = ++attempts === 1 ? first : retry;
+          this.programBusy = request.promise.finally(() => { this.programBusy = null; });
+          return this.programBusy;
+        },
+      };
+      const indexing = ensureCurrentProgram(app, { priority:'background', autoWasm:true });
+      const render = runInNewContext(body + '\nrenderCalls', {
+        ...priority, app, content, addr:0x1000n, text:(_ja,en) => en, h, card, uiButton, loadingState,
+        tabRenderScope:{ spawn:() => tab.signal }, viewCurrent:() => active, routeSignal:tab.signal,
+        callGraph:program => { rendered.push(program); return { nodes:[], edges:[] }; },
+        findEntryPaths:() => ({ paths:[], complete:true }), functionName:() => 'main',
+        disposeGraphWraps() {}, trackGraphWrap:node => node, graphViewKey:() => 'calls',
+        renderGraph:() => new MockElement(), graphLegend:() => new MockElement(),
+      });
+      await render();
+      assert.match(content.textContent, /Indexing is in progress/);
+      first.reject(Object.assign(new Error('stale shared program symbols'), { stale:true }));
+      await tick();
+      assert.equal(attempts, 2);
+      assert.match(content.textContent, /Indexing is in progress/);
+      assert.equal(strict, true);
+      if (change === 'tab') tab.abort();
+      if (change === 'route') active = false;
+      if (change === 'failure') {
+        retry.reject(new Error('failed scan'));
+        await assert.rejects(indexing, /failed scan/);
+      } else {
+        app.program = full;
+        retry.resolve(full);
+        await indexing;
+      }
+      await tick();
+      assert.deepEqual(rendered, change === 'none' ? [local, full] : [local]);
+      if (change === 'none') {
+        assert.equal(refreshedStrict, true);
+        assert.doesNotMatch(content.textContent, /Showing local results/);
+        app.program = { __hexAutoWasm:false };
+        await render();
+        assert.equal(refreshedStrict, false, 'manual graph stays usable without WASM');
+      }
+      if (change === 'failure') assert.match(content.textContent, /full index is unavailable/);
+    }
+  } finally { dom.restore(); }
+});
