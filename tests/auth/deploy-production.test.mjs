@@ -3,9 +3,32 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { main, runProductionDeploy } from '../../scripts/deploy-production.mjs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { userscriptBuildMode } from '../../scripts/build-userscript.mjs';
+import { main, runPrebuild, runProductionDeploy } from '../../scripts/deploy-production.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+
+test('#10209 local production keeps the Workers update sequence without recompiling WASM', t => {
+  const root = mkdtempSync(resolve(tmpdir(), 'production-version-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const normal = { rebuildWasm: false, versionFromWorker: false };
+  assert.deepEqual(userscriptBuildMode({}), normal);
+  assert.deepEqual(userscriptBuildMode({ WORKERS_CI: '1', WORKERS_CI_BRANCH: 'preview' }), normal);
+  assert.deepEqual(userscriptBuildMode({ WORKERS_CI: '1', WORKERS_CI_BRANCH: 'main' }),
+    { rebuildWasm: true, versionFromWorker: true });
+  let checked = false;
+  assert.equal(runPrebuild((_node, [script], { env }) => {
+    if (script.endsWith('build-userscript.mjs')) {
+      assert.deepEqual(userscriptBuildMode({ ...env, WORKERS_CI: undefined }),
+        { rebuildWasm: false, versionFromWorker: true });
+      checked = true;
+    }
+    return { status: 0 };
+  }, root), 0);
+  assert.equal(checked, true);
+});
 
 test('canonical production deploy validates the default config before invoking Wrangler', async () => {
   const packageJson = JSON.parse(await readFile(resolve(repoRoot, 'package.json'), 'utf8'));
@@ -54,11 +77,11 @@ test('canonical production deploy validates the default config before invoking W
   assert.deepEqual(deployment.args, [
     resolve(repoRoot, 'node_modules/wrangler/bin/wrangler.js'),
     'deploy',
-    '/proc/self/fd/3/worker-entry.js',
+    `/proc/${process.pid}/fd/${deployment.options.stdio[3]}/worker-entry.js`,
     '--config',
-    '/proc/self/fd/3/wrangler.jsonc',
+    `/proc/${process.pid}/fd/${deployment.options.stdio[3]}/wrangler.jsonc`,
     '--assets',
-    '/proc/self/fd/4',
+    `/proc/${process.pid}/fd/${deployment.options.stdio[4]}`,
   ]);
   assert.equal(deployment.options.cwd, validator.options.cwd);
   assert.deepEqual(deployment.options.stdio.slice(0, 3), validator.options.stdio.slice(0, 3));
