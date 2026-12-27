@@ -241,7 +241,8 @@ static uint32_t resolve_unique_ident(
     uint32_t raw_len,
     char* out_buf,
     uint32_t out_cap,
-    bool* out_had_collision) {
+    bool* out_had_collision,
+    const char* reserved_type = nullptr) {
   if (out_had_collision) *out_had_collision = false;
   char clean[kIrNameCap];
   uint32_t clean_len = sanitize_identifier(raw_cand, raw_len, clean, kIrNameCap);
@@ -251,7 +252,8 @@ static uint32_t resolve_unique_ident(
     clean_len = 1u;
   }
 
-  if (!is_reserved_c_cpp_keyword(clean, clean_len) &&
+  if (!(reserved_type && str_eq_c(clean, clean_len, reserved_type)) &&
+      !is_reserved_c_cpp_keyword(clean, clean_len) &&
       !is_name_used_in_scope(table, clean, clean_len)) {
     return copy_str(out_buf, out_cap, clean, clean_len);
   }
@@ -348,6 +350,27 @@ uint32_t sanitize_identifier(const char* src, uint32_t src_len, char* dst, uint3
   }
   dst[pos] = '\0';
   return pos;
+}
+
+uint32_t resolve_void_imp_names(IrNameTable& table, IrVarNameEntry& receiver,
+    const hex::decompiler::UserDecompileContext& ctx, char (&selector)[kIrNameCap]) {
+  // #10212 (test_objc_dispatch_display_native, void_aliases): X1 has no
+  // SSA entry for "ldr x0, [x0, #8]; ret". Resolve its explicit a2 name
+  // before _cmd, just as the existing physical a1 name wins over self.
+  const char* cmd = ctx.lookup_var_rename("a2");
+  if (!cmd) cmd = ctx.lookup_var_rename("_cmd");
+  if (receiver.renamed_by_user && !cmd) return 0u;
+
+  const char* self = receiver.renamed_by_user ? receiver.final_name : ctx.lookup_var_rename("self");
+  // Leave the default receiver as a1 if the selector explicitly owns self.
+  if (!self) self = cmd && str_eq_c(cmd, cstr_len(cmd), "self") ? "a1" : "self";
+  // Remove our old a1 binding during lookup. The receiver must not hide
+  // the SEL type used to declare the next parameter.
+  receiver.final_name_len = 0u;
+  receiver.final_name_len = static_cast<uint16_t>(resolve_unique_ident(
+      table, self, cstr_len(self), receiver.final_name, kIrNameCap, nullptr, "SEL"));
+  if (!cmd) cmd = "_cmd";
+  return resolve_unique_ident(table, cmd, cstr_len(cmd), selector, kIrNameCap, nullptr);
 }
 
 void assign_ir_names(

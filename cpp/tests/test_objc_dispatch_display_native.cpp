@@ -150,6 +150,37 @@ void verified_void() {
 #endif
 }
 
+void void_aliases() {
+  auto reset = [] {
+    hex_engine_user_ctx_reset();
+    assert(hex_engine_user_ctx_set_func(nullptr, 0, "void", 4) == HEX_OK);
+    assert(hex_engine_user_ctx_set_flags(HEX_USER_CTX_FLAG_OBJC_VOID_RECEIVER, nullptr, 0) == HEX_OK);
+  };
+  auto rename = [](const char* slot, const char* value) {
+    assert(hex_engine_user_ctx_add_var_rename(slot, std::strlen(slot), value, std::strlen(value)) == HEX_OK);
+  };
+  auto check = [](const char* params, const char* read) {
+    const auto c = emit("-[Bag clear]", {0xf9400400, 0xd65f03c0});
+    assert(c.find(std::string("void __Bag_clear_(") + params + ")") != std::string::npos);
+    assert(c.find(read) != std::string::npos && c.find("[1]") == c.rfind("[1]"));
+    assert(c.find("return ") == std::string::npos);
+  };
+  reset();
+  rename("self", "customer");
+  check("id customer, SEL _cmd", "((uint64_t*)customer)[1];");
+  rename("_cmd", "customer");
+  check("id customer, SEL customer_1", "((uint64_t*)customer)[1];");
+  rename("a2", "action");
+  check("id customer, SEL action", "((uint64_t*)customer)[1];");
+  rename("a1", "buyer");
+  check("uint64_t* buyer, SEL action", "buyer[1];");
+  reset();
+  rename("_cmd", "customer");
+  check("id self, SEL customer", "((uint64_t*)self)[1];");
+  rename("self", "while");
+  check("id while_1, SEL customer", "((uint64_t*)while_1)[1];");
+}
+
 void anonymous_call() {
   hex_engine_user_ctx_reset();
   // A local RET after an unnamed BL may just expose incidental X0.
@@ -227,6 +258,7 @@ int main() {
   tail();
   forwarded();
   verified_void();
+  void_aliases();
   fp_receiver();
   unclassified_forwarding();
   slot_forwarding();

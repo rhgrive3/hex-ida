@@ -776,6 +776,7 @@ struct LoweringCtx {
       hex::StringView("in_q0_q3", 8u), hex::StringView("in_q4_q7", 8u)};
   bool display_abi_gaps = false;
   uint32_t void_receiver = kNoVal;
+  hex::StringView void_selector{};
   bool writes_fpcr = false;  // REG-DISPLAY-FPCR-ROUNDING
   bool swift_abi = false;
   // Fail-closed validation counters (see IrCBackendResult validate counters).
@@ -980,11 +981,12 @@ struct LoweringCtx {
                       !(insts[idx].op == OP_PHI && insts[idx].reg_class == REG_CLASS_SP && has_sp_off && has_sp_off[idx] != 0u));
         }
         if (!declared && undeclared_ref_count) ++*undeclared_ref_count;
-        if (idx == void_receiver) {
-          auto* self = builder->make_var("self", CType::custom("id", 64u), addr, blk);
+        const hex::StringView name(ve->final_name, ve->final_name_len);
+        if (idx == void_receiver && !ve->renamed_by_user) {
+          auto* self = builder->make_var(name, CType::custom("id", 64u), addr, blk);
           return required_cast(ty, self, addr, blk);
         }
-        return builder->make_var(hex::StringView(ve->final_name, ve->final_name_len), ty, addr, blk);
+        return builder->make_var(name, ty, addr, blk);
       }
     }
     if (callee_in_used && insts[idx].op == OP_CALLEE_SAVED && insts[idx].slot < kSlotV0 + 32u) {
@@ -10858,11 +10860,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       input.user_ctx && (input.user_ctx->flags & HEX_USER_CTX_FLAG_OBJC_VOID_RECEIVER) &&
       user_declares_void_return(input.user_ctx) && !input.user_ctx->objc_c_syntax &&
       !input.user_ctx->has_cxx_this_class() && !input.user_ctx->has_func_name() &&
-      !input.user_ctx->var_type_count && !name_table.user_rename_count &&
-      !name_table.til_name_count && !name_table.collision_count && !naming_cfg.is_swift_abi &&
+      !input.user_ctx->var_type_count && !name_table.til_name_count && !naming_cfg.is_swift_abi &&
       name_table.param_count == 1u && (!input.call_abi || !input.call_abi->count) &&
-      !objc_method_selector(method).empty() && method.find(':') == hex::StringView::npos &&
-      !name_table_has_name(&name_table, "self", 4u) && !name_table_has_name(&name_table, "_cmd", 4u)) {
+      !objc_method_selector(method).empty() && method.find(':') == hex::StringView::npos) {
     bool discarded_read = false;
     for (uint32_t i = 0; i < inst_count && !discarded_read; ++i) {
       const auto& ins = input.insts[i];
@@ -10870,9 +10870,17 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                        (ins.call_arg_flags & IR_MEM_DISPLAY_EVAL);
     }
     for (uint32_t v = 0; discarded_read && v < name_table.var_count; ++v) {
-      const auto& param = name_table.vars[v];
-      if (param.kind == IR_VAR_PARAM && param.slot == kSlotX0 && param.inst_idx < inst_count)
+      auto& param = name_table.vars[v];
+      if (param.kind != IR_VAR_PARAM || param.slot != kSlotX0 || param.inst_idx >= inst_count ||
+          name_table.user_rename_count != param.renamed_by_user ||
+          name_table.collision_count != param.collision_resolved) continue;
+      char selector[kIrNameCap];
+      const auto len = resolve_void_imp_names(name_table, param, *input.user_ctx, selector);
+      if (len) {
         lctx.void_receiver = param.inst_idx;
+        lctx.void_selector = builder.clone_str(hex::StringView(selector, len));
+      }
+      break;
     }
   }
   // `dead` is not consulted: an FPCR write is an effect, and an extra match only
@@ -12875,8 +12883,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       CExpr* narrowed = lctx.required_cast(ty, builder.make_var(gname, CType::u(64u), pc, blk), pc, blk);
       locals[li++] = builder.make_decl(nm, ty, narrowed, {}, pc, blk, false);
     } else if (lctx.void_receiver != kNoVal && idx == lctx.void_receiver) {
-      params[pi++] = builder.make_decl("self", CType::custom("id", 64u), nullptr, {}, pc, blk, true);
-      params[pi++] = builder.make_decl("_cmd", CType::custom("SEL", 64u), nullptr, {}, pc, blk, true);
+      const auto receiver_type = ve.renamed_by_user ? ty : CType::custom("id", 64u);
+      params[pi++] = builder.make_decl(nm, receiver_type, nullptr, {}, pc, blk, true);
+      params[pi++] = builder.make_decl(lctx.void_selector, CType::custom("SEL", 64u), nullptr, {}, pc, blk, true);
     } else if (ve.kind == IR_VAR_PARAM || ve.kind == IR_VAR_SWIFT_SPECIAL) {
       params[pi++] = builder.make_decl(nm, ty, nullptr, {}, pc, blk, true);
     } else if (ve.kind == IR_VAR_LOCAL && idx < inst_count &&

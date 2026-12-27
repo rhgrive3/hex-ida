@@ -1064,3 +1064,42 @@ test('#10212 verified void receiver and selector notes keep one memory read', as
     }
   }
 });
+
+test('#10212 direct automatic WASM honors verified void receiver and selector aliases', async () => {
+  const {BASE} = await import('../helpers/objc-macho-image.mjs');
+  const {model, opts} = makeArm64Fixture([
+    {mn:'ldr',ops:'x0, [x0, #8]',word:0xf9400400},
+    {mn:'ret',word:0xd65f03c0},
+  ], {baseAddr:BASE, name:'-[Bag clear]'});
+  model.objcMethod = {returnType:'void', gpArgs:0, voidReceiver:true};
+  for (const [names, receiver, selector] of [
+    [{self:'customer'}, 'customer', '_cmd'],
+    [{_cmd:'customer'}, 'self', 'customer'],
+    [{_cmd:'self'}, 'a1', 'self'],
+    [{self:'SEL'}, 'SEL_1', '_cmd'],
+    [{a1:'customer'}, 'customer', null],
+    [{a3:'customer'}, 'self', '_cmd'],
+    [{self:'shadow', a1:'customer'}, 'customer', null],
+    [{a2:'action', _cmd:'shadow'}, 'self', 'action'],
+    [{self:'customer', _cmd:'customer'}, 'customer', 'customer_1'],
+    [{a1:'customer', a2:'action', self:'shadow', _cmd:'other'}, 'customer', 'action'],
+  ]) {
+    for (const format of ['store', 'decimal', 'hex']) {
+      const notes = format === 'store' ? new NoteStore(null) : {vars:new Map()};
+      for (const [slot, value] of Object.entries(names)) {
+        if (format === 'store') notes.setVarName(BASE, slot, value, {save:false});
+        else notes.vars.set((format === 'hex' ? '0x' + BASE.toString(16) : String(BASE)) + ':' + slot, value);
+      }
+      const result = decompile(model, {...opts, notes, autoWasm:true, globalDataDisplay:true, allowGeneralObjcWasm:true});
+      const label = [format, JSON.stringify(names), result.pseudocode].join(' ');
+      assert.equal(result.engine, 'wasm', label);
+      assert.equal(result.nativeWasmUserContext, true, label);
+      const param = names.a1 ? 'uint64_t* ' + receiver : 'id ' + receiver;
+      const read = names.a1 ? receiver : '((uint64_t*)' + receiver + ')';
+      assert.ok(result.pseudocode.includes('void __Bag_clear_(' + param + (selector ? ', SEL ' + selector : '') + ')'), label);
+      assert.ok(result.pseudocode.replaceAll(' ', '').includes(read + '[1];'), label);
+      assert.equal(result.pseudocode.match(/\[1\]/g)?.length, 1, label);
+      assert.doesNotMatch(result.pseudocode, /return [^;]|\bshadow\b|\bother\b/, label);
+    }
+  }
+});

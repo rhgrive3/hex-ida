@@ -117,6 +117,11 @@ bool is_reserved_c_cpp_keyword(const char* name, uint32_t len);
 // Sanitizes raw text into a valid C identifier (writes NUL-terminated string, returns length).
 uint32_t sanitize_identifier(const char* src, uint32_t src_len, char* dst, uint32_t dst_cap);
 
+// Finalize names for a verified void IMP with only X0 live. Returns the
+// synthesized selector name length, or zero to retain the physical signature.
+uint32_t resolve_void_imp_names(IrNameTable& table, IrVarNameEntry& receiver,
+    const hex::decompiler::UserDecompileContext& ctx, char (&selector)[kIrNameCap]);
+
 // Assigns IDA-style a1..aN / v1..vN names directly on IR nodes, applies UserDecompileContext
 // variable renames & TIL symbol names without post-hoc text substitution, and deterministically
 // resolves reserved keywords and scope collisions with `_1`, `_2`, ... suffixes.
