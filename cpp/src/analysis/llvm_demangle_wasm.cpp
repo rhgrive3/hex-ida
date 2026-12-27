@@ -717,7 +717,15 @@ class ScopedOverride {
   ScopedOverride(T& Loc_, T NewVal) : Loc(Loc_), Original(Loc_) {
     Loc_ = std::move(NewVal);
     if constexpr (is_same_ty<T, size_t>::value) {
-      if (!hex_demangle_detail::g_print.consume_step()) {
+      // #10201: RustDemangle.cpp increments only SaveRecursionLevel.
+      // SavePosition and SaveBoundLifetimes save the same value. Use the
+      // parser's own scopes so N, M and Y paths unwind at their true end.
+      // One final frame reads the leaf below the allowed prefix depth.
+      auto& budget = hex_demangle_detail::g_print;
+      if (budget.in_rust_v0 && Loc_ > Original &&
+          Original > hex_demangle_detail::kMaxRustV0Depth)
+        budget.budget_exceeded = true;
+      if (!budget.consume_step() || budget.budget_exceeded) {
         Loc_ = static_cast<T>(1000000u);
       }
     }
@@ -758,7 +766,9 @@ const char* parse_discriminator(const char* first, const char* last) {
 }
 }  // namespace llvm::itanium_demangle
 
+#define HEX_RUST_COUNT_PATH_ONCE
 #include "../../third_party/llvm-demangle/RustDemangle.cpp"
+#undef HEX_RUST_COUNT_PATH_ONCE
 
 // ============================================================================
 // 5. Freestanding AST Allocator, Nesting/DoS Guards, Rust Legacy Post-Processor,
@@ -987,23 +997,14 @@ bool is_itanium_nesting_safe(const char* s, uint32_t len) {
   return true;
 }
 
-// Pre-parse nesting/DoS guard for Rust v0 symbols (_R...).
-// Skips length-prefixed identifiers and base-62 disambiguators/backrefs while bounding
-// recursive prefix depth (R/Q/P/S/A/T/F/K/B/M/N/I/X/Y/O/D/G) <= 40.
+// Keep a cheap bound on raw prefix runs (including malformed inputs
+// rejected before parsing a type) and total encoded backrefs. Nested
+// depth is enforced by the parser itself, not estimated across siblings.
 bool is_rust_v0_nesting_safe(const char* s, uint32_t len) {
   if (len < 3u || s[0] != '_' || s[1] != 'R') return false;
-  uint32_t i = 2u;
-  uint32_t nest_depth = 0u;
-  uint32_t prefix_chain = 0u;
-  uint32_t backref_count = 0u;
-  // C3-C04: _RIC1xRThRhEE keeps the outer reference through both
-  // tuple members. See check_part3_demanglers in test_demangler_engine_native.cpp.
-  uint32_t parents[hex_demangle_detail::kMaxRustV0Depth];
-  uint32_t frames = 0u;
-
+  uint32_t i = 2u, prefix_chain = 0u, backref_count = 0u;
   while (i < len) {
     const char c = s[i];
-    // Length-prefixed identifier (optionally preceded by 'u' for punycode) or const literal digits
     if (c >= '0' && c <= '9') {
       uint32_t num = 0u;
       bool overflow = false;
@@ -1026,50 +1027,23 @@ bool is_rust_v0_nesting_safe(const char* s, uint32_t len) {
       prefix_chain = 0u;
       continue;
     }
-    if ((c == 's' || c == 'L') && i + 1u < len) {
-      // Base-62 disambiguators and lifetimes do not end a reference chain.
-      ++i;
-      while (i < len && s[i] != '_') ++i;
-      if (i < len && s[i] == '_') ++i;
-      continue;
-    }
-    if (c == 'B') {
-      // Backref: B<base62>_
-      backref_count += 1u;
-      prefix_chain += 1u;
-      if (backref_count > hex_demangle_detail::kMaxRustV0Depth ||
-          nest_depth + prefix_chain > hex_demangle_detail::kMaxRustV0Depth) {
+    if (c == 's' || c == 'L' || c == 'B') {
+      if (c == 'B' && ++backref_count > hex_demangle_detail::kMaxRustV0Depth)
         return false;
-      }
       ++i;
       while (i < len && s[i] != '_') ++i;
-      if (i < len && s[i] == '_') ++i;
+      if (i < len) ++i;
       continue;
     }
-    if (c == 'N' || c == 'I' || c == 'T' || c == 'F' || c == 'D' || c == 'G') {
-      if (nest_depth + prefix_chain >= hex_demangle_detail::kMaxRustV0Depth) return false;
-      if (c != 'N' && c != 'G') parents[frames++] = nest_depth;
-      nest_depth += prefix_chain + 1u;
-      prefix_chain = 0u;
-      ++i;
-      if (c == 'N' && i < len) ++i;  // skip namespace tag char
-      continue;
-    }
-    if (c == 'E') {
-      if (frames > 0u) nest_depth = parents[--frames];
-      prefix_chain = 0u;
-      ++i;
-      continue;
-    }
-    if (c == 'R' || c == 'Q' || c == 'P' || c == 'O' || c == 'S' || c == 'A' ||
-        c == 'K' || c == 'M' || c == 'X' || c == 'Y') {
-      prefix_chain += 1u;
-      if (nest_depth + prefix_chain > hex_demangle_detail::kMaxRustV0Depth) return false;
-      ++i;
-      continue;
-    }
-    prefix_chain = 0u;
     ++i;
+    if (c == 'R' || c == 'Q' || c == 'P' || c == 'O' || c == 'S' || c == 'A' ||
+        c == 'K' || c == 'M' || c == 'X' || c == 'Y' || c == 'N' || c == 'I' ||
+        c == 'T' || c == 'F' || c == 'D' || c == 'G') {
+      if (++prefix_chain > hex_demangle_detail::kMaxRustV0Depth) return false;
+      if (c == 'N' && i < len) ++i;
+    } else {
+      prefix_chain = 0u;
+    }
   }
   return true;
 }
@@ -1366,7 +1340,12 @@ int32_t hex_demangle_symbol(
       return HEX_ERR_RESOURCE_LIMIT;
     }
     hex_demangle_detail::g_print.in_rust_v0 = true;
-    char* demangled = llvm::rustDemangle(std::string_view(sym, sym_len));
+    // The upstream wrapper frees its output on parse failure. Our buffer
+    // is static even in native tests, so use the parser directly. getBuffer
+    // terminates the result without transferring ownership.
+    Demangler rust;
+    char* demangled = rust.demangle(std::string_view(sym, sym_len))
+        ? rust.Output.getBuffer() : nullptr;
     hex_demangle_detail::g_print.in_rust_v0 = false;
     if (hex_demangle_detail::g_print.budget_exceeded) {
       return HEX_ERR_RESOURCE_LIMIT;

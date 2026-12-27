@@ -104,9 +104,45 @@ void check_part3_demanglers() {
                              out, sizeof(out) - 1, &len) == HEX_ERR_OOM);
   assert(len == 8 && std::memcmp(out, "foo::bar", 9) == 0);
 
+  // #10201: a failed parse must never free the static output buffer.
+  check_symbol({"_RNvC1a", nullptr}, HEX_ERR_INVALID_ARG);
   // C3-C04: prefixes enclosing a tuple remain active for its second element.
   const auto tuple = "_RIC1x" + std::string(20, 'R') + "Th" + std::string(19, 'R') + "hEE";
   check_symbol({tuple.c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
+  for (const char* leaf : {"h", "C1a"}) {
+    const auto allowed = "_RIC1x" + std::string(39, 'R') + leaf + "E";
+    const auto expected_leaf = "x::<" + std::string(39, '&') + (leaf[0] == 'h' ? "u8>" : "a>");
+    check_symbol({allowed.c_str(), expected_leaf.c_str()}, HEX_OK);
+    const auto excessive = "_RIC1x" + std::string(40, 'R') + leaf + "E";
+    check_symbol({excessive.c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
+  }
+  // #10201: references around a named path end before the next tuple member.
+  const auto named = std::string(20, 'R') + "NvC1a1b";
+  const auto pair = "_RIC1xT" + named + named + "EE";
+  const auto member = std::string(20, '&') + "a::b";
+  const auto named_expected = "x::<(" + member + ", " + member + ")>";
+  check_symbol({pair.c_str(), named_expected.c_str()}, HEX_OK);
+  const auto impl = std::string(20, 'R') + "NvMC1ah1b";
+  const auto impl_pair = "_RIC1xT" + impl + impl + "EE";
+  const auto impl_member = std::string(20, '&') + "<u8>::b";
+  const auto impl_expected = "x::<(" + impl_member + ", " + impl_member + ")>";
+  check_symbol({impl_pair.c_str(), impl_expected.c_str()}, HEX_OK);
+  const auto assoc = std::string(41, 'R');
+  const auto dyn = "_RIC1xDC1ap41" + assoc + "hEL_E";
+  const auto dyn_expected = "x::<dyn a<" + assoc + " = u8>>";
+  check_symbol({dyn.c_str(), dyn_expected.c_str()}, HEX_OK);
+  std::string qualified = "_R";
+  for (int i = 0; i < 20; ++i) qualified += "Nv";
+  qualified += "Yh";
+  for (int i = 0; i < 21; ++i) qualified += "Nv";
+  qualified += "C1a";
+  for (int i = 0; i < 41; ++i) qualified += "1b";
+  check_symbol({qualified.c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
+  for (const char* operand : {"YAhj0_", "YAhj2_"}) {
+    auto array_path = qualified;
+    array_path.replace(array_path.find("Yh"), 2, operand);
+    check_symbol({array_path.c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
+  }
   std::string lifetimes = "_RIC1x";
   for (int i = 0; i < 40; ++i) lifetimes += "RL_";
   lifetimes += "hE";
