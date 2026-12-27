@@ -12,9 +12,40 @@ namespace hex_style {
 // Internal Helpers (freestanding, zero libc, zero __builtin_memcmp)
 // ============================================================================
 
-static inline bool span_ok(uint32_t off, uint32_t len, uint32_t total) {
+static constexpr bool span_ok(uint32_t off, uint32_t len, uint32_t total) {
   return off <= total && len <= total - off;
 }
+
+// #10197 C5-CAND-001: a text length of 0x80000000 must fail, not
+// wrap to a 32 KiB allocation. Use the structure adapter's arena limits.
+static bool stage_text_capacity(uint32_t len, uint32_t& cap) {
+  uint32_t twice = 0u;
+  return style_safe_mul(len, 2u, twice) && style_safe_add(twice, 32768u, cap);
+}
+
+// #10197 C5-CAND-001: hex_expr_tidy_function serializes CODE edits
+// contiguously but returns no byte count. Check the entire packed prefix
+// before applying edits, so e.g. a first offset of 1 cannot expose a gap.
+static constexpr bool packed_expr_edits(const HexExprTidyEdit* edits, uint32_t count, uint32_t cap) {
+  uint32_t written = 0u;
+  for (uint32_t i = 0u; i < count; ++i) {
+    const HexExprTidyEdit& e = edits[i];
+    if ((e.edit_flags & HEX_EXPR_EF_CODE) == 0u) continue;
+    if (e.new_code_off != written || !span_ok(written, e.new_code_len, cap)) return false;
+    written += e.new_code_len;
+  }
+  return true;
+}
+
+static_assert([] {
+  HexExprTidyEdit edits[2]{};
+  edits[0].edit_flags = edits[1].edit_flags = HEX_EXPR_EF_CODE;
+  edits[0].new_code_len = edits[1].new_code_len = 2u;
+  edits[1].new_code_off = 2u;
+  if (!packed_expr_edits(edits, 2u, 4u) || packed_expr_edits(edits, 2u, 3u)) return false;
+  edits[1].new_code_off = 3u;
+  return !packed_expr_edits(edits, 2u, 8u);
+}());
 
 static inline bool indent_ok(int32_t ind) {
   return ind >= -1000000 && ind <= 1000000;
@@ -518,7 +549,8 @@ bool call_stage_frame_promote(StyleCtx& ctx, AVec<StyleRec>& body) {
 
   uint32_t edits_cap = body.len + 64u;
   uint32_t decls_cap = body.len + 64u;
-  uint32_t str_cap = text_buf.len * 2u + 32768u;
+  uint32_t str_cap = 0u;
+  if (!stage_text_capacity(text_buf.len, str_cap)) return skip_on_oom();
   HexFrameRecEdit* out_edits = a.alloc_n<HexFrameRecEdit>(edits_cap);
   HexFrameNewDecl* out_decls = a.alloc_n<HexFrameNewDecl>(decls_cap);
   char* out_str_buf = a.alloc_n<char>(str_cap);
@@ -680,7 +712,8 @@ bool call_stage_webs_split(StyleCtx& ctx, AVec<StyleRec>& body, const StrSet& ca
   uint32_t edits_cap = body.len * 2u + 64u;
   uint32_t added_cap = body.len + 64u;
   uint32_t no_entry_cap = body.len + candidates.items.len + 64u;
-  uint32_t str_cap = text_buf.len * 2u + 32768u;
+  uint32_t str_cap = 0u;
+  if (!stage_text_capacity(text_buf.len, str_cap)) { ctx.oom = true; return false; }
   HexWebsRecEdit* out_edits = a.alloc_n<HexWebsRecEdit>(edits_cap);
   HexWebsAddedDecl* out_added = a.alloc_n<HexWebsAddedDecl>(added_cap);
   HexWebsNoEntry* out_ne = a.alloc_n<HexWebsNoEntry>(no_entry_cap);
@@ -846,7 +879,8 @@ bool call_stage_expr_tidy(StyleCtx& ctx, StyleRec& sig_rec, const StyleRec& open
     in_recs[i].lit_reserved = 0u;
   }
 
-  uint32_t out_code_cap = text_buf.len * 2u + 32768u;
+  uint32_t out_code_cap = 0u;
+  if (!stage_text_capacity(text_buf.len, out_code_cap)) return skip_on_oom();
   uint32_t out_edits_cap = body.len * 2u + 64u;
   char* out_code_buf = a.alloc_n<char>(out_code_cap);
   HexExprTidyEdit* out_edits = a.alloc_n<HexExprTidyEdit>(out_edits_cap);
@@ -884,16 +918,16 @@ bool call_stage_expr_tidy(StyleCtx& ctx, StyleRec& sig_rec, const StyleRec& open
     return false;
   }
 
+  if (!packed_expr_edits(out_edits, edit_count, out_code_cap)) return skip_on_oom();
+
   for (uint32_t i = 0u; i < edit_count; ++i) {
     const HexExprTidyEdit& e = out_edits[i];
     if (e.target_kind == HEX_EXPR_EDIT_SIG) {
-      if ((e.edit_flags & HEX_EXPR_EF_CODE) != 0u &&
-          span_ok(e.new_code_off, e.new_code_len, out_code_cap)) {
+      if ((e.edit_flags & HEX_EXPR_EF_CODE) != 0u) {
         sig_rec.code = {out_code_buf + e.new_code_off, e.new_code_len};
       }
     } else if (e.target_idx < body.len) {
-      if ((e.edit_flags & HEX_EXPR_EF_CODE) != 0u &&
-          span_ok(e.new_code_off, e.new_code_len, out_code_cap)) {
+      if ((e.edit_flags & HEX_EXPR_EF_CODE) != 0u) {
         body[e.target_idx].code = {out_code_buf + e.new_code_off, e.new_code_len};
       }
       if ((e.edit_flags & HEX_EXPR_EF_REMOVED) != 0u) {
@@ -970,7 +1004,8 @@ bool call_stage_pointers_rewrite(StyleCtx& ctx, StyleRec& sig_rec, const StyleRe
   if (!pack_rec(full_count - 1u, close_rec, false)) return skip_on_oom();
 
   uint32_t edits_cap = full_count + 16u;
-  uint32_t str_cap = text_buf.len * 2u + 32768u;
+  uint32_t str_cap = 0u;
+  if (!stage_text_capacity(text_buf.len, str_cap)) return skip_on_oom();
   HexPtrRecEdit* out_edits = a.alloc_n<HexPtrRecEdit>(edits_cap);
   char* out_str_buf = a.alloc_n<char>(str_cap);
   if (!out_edits || !out_str_buf) return skip_on_oom();
@@ -1084,7 +1119,8 @@ bool call_stage_layout_polish(StyleCtx& ctx, const StyleRec& sig_rec, const Styl
   if ((ctx.opt_flags & HEX_STYLE_OPT_ALIGN_COMMENTS) != 0u) lflags |= HEX_LAYOUT_OPT_ALIGN_COMMENTS;
 
   uint32_t out_recs_cap = full.len * 2u + 128u;
-  uint32_t out_str_cap = text_buf.len * 2u + 32768u;
+  uint32_t out_str_cap = 0u;
+  if (!stage_text_capacity(text_buf.len, out_str_cap)) { ctx.oom = true; return false; }
   HexLayoutOutRec* out_recs = a.alloc_n<HexLayoutOutRec>(out_recs_cap);
   char* out_str_buf = a.alloc_n<char>(out_str_cap);
   if (!out_recs || !out_str_buf) { ctx.oom = true; return false; }
@@ -1732,8 +1768,10 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
       return -HEX_ERR_OOM;
     }
 
-    // 3. Stage 1: structureStateMachine (!reexecutable only, avoids goto expansion) + structureLoops
-    if (ctx.opt_structure()) {
+    // #10197 C5-004 (tests/decompiler/part3-c5.test.mjs): retain the
+    // switch (__hex_state) dispatcher in reexecutable C to avoid goto
+    // expansion. The independent loop pass is available in both modes.
+    if (!ctx.reexecutable() && ctx.opt_structure()) {
       if (call_stage_structure_sm(ctx, sig, body)) {
         AVec<StyleRec> tmp{};
         if (!expand_one_liners(ctx, body, tmp)) return -HEX_ERR_OOM;

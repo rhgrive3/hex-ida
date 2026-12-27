@@ -1,5 +1,6 @@
 #include "decompiler/ir/ir_objc_swift.hpp"
 #include "decompiler/ir/ir_ssa.hpp"
+#include "../../analysis/objc_selector.hpp"
 
 namespace hex::decompiler::ir {
 
@@ -280,6 +281,31 @@ bool is_swift_mangled_name(const char* name, uint32_t len) {
   return false;
 }
 
+// #10201 (tests/decompiler/decompile-engine-field.test.mjs): preserve the
+// punctuation in imp___stubs___objc_msgSend$foo: through naming so lowering
+// prints [1 foo:3] for X0..X2 = 1,2,3. Only strip the import prefix for this
+// exact stub form. Ordinary imports and versioned names still need sanitizing.
+static hex::StringView raw_stub_selector(hex::StringView name) {
+  constexpr hex::StringView import_prefix("imp___stubs__");
+  constexpr hex::StringView send_prefix("objc_msgSend$");
+  if (name.starts_with(import_prefix)) name = name.substr(import_prefix.size());
+  if (!name.empty() && name[0] == '_') name = name.substr(1u);
+  if (!name.starts_with(send_prefix)) return {};
+  const auto selector = name.substr(send_prefix.size());
+  if (selector.empty() || selector.size() >= kObjcSelectorCap) return {};
+  if (!hex::objc::valid_selector(selector.data(), static_cast<uint32_t>(selector.size()))) return {};
+  return selector;
+}
+
+// The naming and prototype passes accept only printable ASCII labels.
+// Direct lowering can consume the original UTF-8 selector from the TIL.
+hex::StringView objc_msgsend_stub_selector(hex::StringView name) {
+  const auto selector = raw_stub_selector(name);
+  for (size_t i = 0; i < selector.size(); ++i)
+    if (static_cast<unsigned char>(selector[i]) >= 0x80u) return {};
+  return selector;
+}
+
 ObjcSwiftCallKind classify_objc_swift_symbol(
     const char* name,
     uint32_t name_len,
@@ -294,20 +320,19 @@ ObjcSwiftCallKind classify_objc_swift_symbol(
   if (out_stub_sel_len) *out_stub_sel_len = 0u;
   if (!name || name_len == 0u) return CALL_KIND_NORMAL;
 
-  const char* s = name;
-  uint32_t n = name_len;
-  strip_leading_underscore(s, n);
-
-  // Modern Apple arm64 direct-selector stub: objc_msgSend$<selector>
-  if (starts_with_c(s, n, "objc_msgSend$") && n > 13u) {
-    const char* sel_ptr = s + 13u;
-    const uint32_t sel_len = n - 13u;
+  const auto selector = raw_stub_selector({name, name_len});
+  if (!selector.empty()) {
     if (out_stub_sel && out_stub_sel_cap > 0u) {
-      const uint32_t copied = copy_str(out_stub_sel, out_stub_sel_cap, sel_ptr, sel_len);
+      const uint32_t copied = copy_str(out_stub_sel, out_stub_sel_cap, selector.data(),
+                                       static_cast<uint32_t>(selector.size()));
       if (out_stub_sel_len) *out_stub_sel_len = static_cast<uint16_t>(copied);
     }
     return CALL_KIND_OBJC_MSG_SEND_STUB;
   }
+
+  const char* s = name;
+  uint32_t n = name_len;
+  strip_leading_underscore(s, n);
 
   // objc_msgSendSuper / objc_msgSendSuper2 family
   if (str_eq_c(s, n, "objc_msgSendSuper2")) {
@@ -617,13 +642,13 @@ uint32_t format_lowered_objc_call(
   };
 
   if (objc_c_syntax || !info.selector_resolved) {
-    if (info.is_super2) {
-      append_cstr(out_buf, out_cap, pos, "objc_msgSendSuper2(");
-    } else if (info.is_super) {
-      append_cstr(out_buf, out_cap, pos, "objc_msgSendSuper(");
-    } else {
-      append_cstr(out_buf, out_cap, pos, "objc_msgSend(");
-    }
+    // #10201 (test_ir_expr_naming_native.cpp): retain _stret in C
+    // output for objc_msgSendSuper_stret and its sibling entry points.
+    append_cstr(out_buf, out_cap, pos, "objc_msgSend");
+    if (info.is_super2) append_cstr(out_buf, out_cap, pos, "Super2");
+    else if (info.is_super) append_cstr(out_buf, out_cap, pos, "Super");
+    if (info.is_stret) append_cstr(out_buf, out_cap, pos, "_stret");
+    append_char(out_buf, out_cap, pos, '(');
     emit_operand(info.receiver_val, 0u);
     append_cstr(out_buf, out_cap, pos, ", ");
     if (info.selector_resolved) {

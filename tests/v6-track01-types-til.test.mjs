@@ -683,6 +683,50 @@ try {
   assert.equal(dv().getUint8(winSigsAddr + 16 + 1), 0x01, 'Only fixed x0 propagates on variadic call');
   assert.equal(dv().getUint8(winSigsAddr + 16 + 3), 0x01, 'Variadic x1 ptr_mask must be blocked');
   assert.equal(dv().getUint8(winSigsAddr + 16 + 2), 0x00, 'Variadic tail-call FP inheritance must be blocked');
+  // #10201: a class inferred on the first pass is not an input-domain pin.
+  // A calls F and B, B calls I and A. Both unknowns converge to I32,
+  // the canonical join of F32 and I32, regardless of traversal order.
+  const F32 = 7;
+  for (const full of [false, true]) {
+    for (const a of [0, 1]) {
+      const b = 1 - a;
+      const rows = Buffer.alloc(20);
+      [0, 2, 4, 4, 4].forEach((v, i) => rows.writeUInt32LE(v, i * 4));
+      const facts = Buffer.alloc(64);
+      for (const [u, v, fixed] of [[a, b, 2], [b, a, 3]]) {
+        [fixed, v].forEach((target, i) => {
+          const offset = (2 * u + i) * 16;
+          facts.writeUInt32LE(target, offset);
+          facts.writeUInt32LE(0xfffffff0, offset + 4);
+        });
+      }
+      const rp = writeBytesToSlot(8, rows);
+      const fp = writeBytesToSlot(8, facts);
+      for (const seed of [0, F32]) {
+        const sigs = Buffer.alloc(64);
+        writeSigBuf(sigs, a, { gpMask: 1, argClass: seed });
+        writeSigBuf(sigs, b, { gpMask: 1 });
+        writeSigBuf(sigs, 2, { gpMask: 1, argClass: F32 });
+        writeSigBuf(sigs, 3, { gpMask: 1, argClass: HEX_ARG_CLASS_I32 });
+        const sp = writeBytesToSlot(8, sigs);
+        const status = full
+          ? ex.hex_sig_prop_run(4, rp, fp, 4, sp, 0, 0, 0, 4, 0, 0, 0)
+          : ex.hex_propagate_sig_window(2, rp, fp, 4, sp, 4, 0, 0, 0, 4);
+        assert.equal(status, HEX_OK);
+        assert.equal(dv().getUint16(sp + a * 16 + 12, true), seed || HEX_ARG_CLASS_I32);
+        assert.equal(dv().getUint16(sp + b * 16 + 12, true), HEX_ARG_CLASS_I32);
+      }
+    }
+  }
+
+  // Larger windows borrow scratch space without resetting caller-owned data.
+  const wideRows = writeBytesToSlot(8, Buffer.alloc(130 * 4));
+  const widePool = writeBytesToSlot(8, Buffer.alloc(129 * 16));
+  const sentinel = writeBytesToSlot(7, Buffer.from([42]));
+  const mark = ex.hex_type_arena_slot_used(7);
+  assert.equal(ex.hex_propagate_sig_window(129, wideRows, 0, 0, widePool, 129, 0, 0, 0, 4), HEX_OK);
+  assert.equal(ex.hex_type_arena_slot_used(7), mark);
+  assert.equal(dv().getUint8(sentinel), 42);
 
   console.log('[Track 1] PASS: scc_order alignment, sig_window CSR validation, pin_mask, variadic guard, arg_class lattice.');
 

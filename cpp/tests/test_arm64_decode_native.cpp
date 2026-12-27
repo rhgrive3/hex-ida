@@ -874,11 +874,57 @@ static void test_extended_text() {
   assert(hex_arm64_classify_word(0xd4400021) == HEX_ARM64_KIND_OTHER);
 }
 
+// C2-009..011. llvm-mc-18 -triple=aarch64 -mattr=+lse,+pauth,+rcpc,+rcpc-immo
+static void test_scan_register_effects() {
+  using namespace hex::arm64;
+  auto rmw = [](uint32_t between) {
+    // ldr w8,[x0]; sub w8,w8,#1; ...; str w8,[x0]
+    const uint32_t code[] = {0xb9400008u, 0x51000508u, between, 0xb9000008u};
+    return scan_arm64_rmw_core(reinterpret_cast<const uint8_t*>(code), sizeof(code), nullptr, 0, nullptr);
+  };
+  for (uint32_t w : {0xf8200420u, 0xf8a00420u, 0xf8bfc020u, 0xd9408020u, 0x99808020u,
+                     0x9a020020u, 0x7a020020u, 0x18000080u, 0x58000080u, 0x98000080u,
+                     0xf8210040u, 0xf8e10040u}) {
+    assert(gp_write_reg_mask(w) == 1u && decode_reg_usage(w).gp_write == 1u);
+    assert(rmw(w) == 0u);
+    assert(gp_write_reg_mask(w | 31u) == 0u);
+    assert(rmw(w | 31u) == 1u);
+  }
+  assert(gp_write_reg_mask(0xf8201c01u) == 3u); // LDRAA X1,[X0,#8]!
+  assert(rmw(0xf8201c01u) == 0u);
+  for (uint32_t w : {0xd9008020u, 0xd8000080u, 0x5c000080u, 0xfa430820u}) {
+    assert(gp_write_reg_mask(w) == 0u && rmw(w) == 1u); // STLUR, PRFM, LDR D0, CCMP
+  }
+  for (uint32_t w : {0xb3740c40u, 0x33010c40u}) {
+    const auto usage = decode_reg_usage(w);
+    assert(usage.gp_read == 5u && usage.gp_write == 1u); // BFI/BFXIL
+  }
+  assert(decode_reg_usage(0xd3410c40u).gp_read == 4u); // UBFX
+  assert(decode_reg_usage(0xfa430820u).gp_read == 2u);
+  assert(decode_reg_usage(0xfa430020u).gp_read == 10u);
+  for (uint32_t w : {0x18000080u, 0x58000080u, 0x98000080u, 0x1c000080u, 0x5c000080u,
+                     0x9c000080u, 0xf8210040u, 0xf8e10040u}) {
+    assert(classify_insn(w) == InsnClass::LOAD);
+  }
+  assert(decode_reg_usage(0x5c000080u).fp_write == 1u);
+  assert(decode_reg_usage(0x98000080u).ret_write_kind == 2u);
+  assert(decode_reg_usage(0xf8210040u).gp_read == 6u);
+  assert(decode_reg_usage(0xf8210040u).gp_base_read == 4u);
+  assert(classify_insn(0xf821005fu) == InsnClass::STORE); // STADD
+  for (uint32_t w : {0xd8000080u, 0xdc000080u, 0x5ac00c00u, 0xf8219040u}) {
+    assert(classify_insn(w) == InsnClass::OTHER);
+  }
+  for (uint32_t w : {0xdac00c41u, 0x5ac01041u, 0xdac00041u}) {
+    assert(classify_insn(w) == InsnClass::BITWISE);
+  }
+}
+
 int main() {
   test_gp_clobbers();
   test_fp_usage();
   test_atomic_text();
   test_extended_text();
+  test_scan_register_effects();
   test_reserved_encodings_and_registers();
   test_real_elf_binaries_oracle_parity();
   test_capability_table_and_decompiler_gate();

@@ -513,6 +513,10 @@ static void test_declaration_and_selector_names() {
       {"Gallery::frame", "Gallery__frame", false}, {"title2", "title2", false},
       {"objc_msgSend$title", "objc_msgSend_title", true},
       {"_objc_msgSend$setTint:blue_2:", "_objc_msgSend_setTint_blue_2_", true},
+      {"imp___stubs___objc_msgSend$foo:", "imp___stubs___objc_msgSend_foo_", true},
+      {"imp___stubs__objc_msgSend$title", "imp___stubs__objc_msgSend_title", true},
+      {"imp___stubs___objc_msgSend$", "imp___stubs___objc_msgSend_", false},
+      {"imp___stubs___objc_msgSend$foo:bar", "imp___stubs___objc_msgSend_foo_bar", false},
       {"objc_msgSend$", "objc_msgSend_", false},
       {"objc_msgSend$Palette::set<Blue>", "objc_msgSend_Palette__set_Blue_", false},
   };
@@ -836,6 +840,23 @@ static void test_objc_and_swift_lowering() {
     CHECK(std::strcmp(buf, "[super initWithFrame:a2]") == 0);
     format_lowered_objc_call(lowered[1], &ntbl, true, buf, sizeof(buf));
     CHECK(std::strcmp(buf, "objc_msgSendSuper2(a1, \"initWithFrame:\", a2)") == 0);
+
+    // #10201: C formatting must preserve the classified return convention.
+    for (const char* symbol : {"_objc_msgSend_stret", "_objc_msgSendSuper_stret",
+                               "_objc_msgSendSuper2_stret"}) {
+      auto call = lowered[1];
+      bool super2 = false, stret = false;
+      call.kind = classify_objc_swift_symbol(symbol, std::strlen(symbol), &super2, &stret,
+                                              nullptr, 0u, nullptr);
+      CHECK(stret);
+      call.is_super = call.kind == CALL_KIND_OBJC_MSG_SEND_SUPER;
+      call.is_super2 = super2;
+      call.is_stret = stret;
+      format_lowered_objc_call(call, &ntbl, true, buf, sizeof(buf));
+      char expected[128];
+      std::snprintf(expected, sizeof(expected), "%s(a1, \"initWithFrame:\", a2)", symbol + 1);
+      CHECK(std::strcmp(buf, expected) == 0);
+    }
 
     // Call 3 formatting: objc_msgSend$initWithCoder:
     CHECK(lowered[2].inst_idx == c_stub && lowered[2].kind == CALL_KIND_OBJC_MSG_SEND_STUB);
@@ -1339,6 +1360,40 @@ static void test_objc_snapshot_and_delimiters() {
   snap.gp[2] = arg;
   CHECK(lower("_objc_msgSend").msg_arg_count == 2);
   CHECK(lower("_objc_msgSend$one:").msg_arg_count == 1);
+  // #10201: direct TIL lowering applies the same identifier rules as the ABI.
+  // Raw TIL names can contain Unicode, user-provided identifiers cannot.
+  constexpr char unicode_stub[] = "_objc_msgSend$日本語:";
+  const TilAddrSymbol raw{0x1000, unicode_stub, sizeof(unicode_stub) - 1};
+  TilSymbolTable raw_til{&raw, 1, nullptr, 0, nullptr, 0};
+  IrCallSymbolEntry unicode_call{};
+  IrNameTable named{};
+  named.calls = &unicode_call;
+  named.call_cap = 1;
+  assign_ir_names(b.insts, b.count, nullptr, &raw_til, nullptr, &named);
+  CHECK(named.call_count == 1 && unicode_call.from_til);
+  CHECK(std::strcmp(unicode_call.name, "_objc_msgSend___________") == 0);
+  info = lower(unicode_stub);
+  CHECK(info.kind == CALL_KIND_OBJC_MSG_SEND_STUB && info.msg_arg_count == 1);
+  CHECK(std::strcmp(info.selector, "日本語:") == 0);
+  CHECK(lower("_objc_msgSend$日本語。:").kind == CALL_KIND_NORMAL);
+  CHECK(lower("_objc_msgSend$\xed\xa0\x80:").kind == CALL_KIND_NORMAL);
+  // #10201: TIL symbols can reach lowering without the naming pass.
+  info = lower("imp___stubs___objc_msgSend$foo:");
+  CHECK(info.kind == CALL_KIND_OBJC_MSG_SEND_STUB && info.receiver_val == recv);
+  CHECK(info.selector_val == kNoVal && std::strcmp(info.selector, "foo:") == 0);
+  CHECK(info.msg_arg_count == 1 && info.msg_args[0] == arg);
+  CHECK(lower("imp___stubs___objc_msgSend$foo@GLIBC_2.17").kind == CALL_KIND_NORMAL);
+  CHECK(lower("imp___stubs___objc_msgSend$").kind == CALL_KIND_NORMAL);
+  CHECK(lower("imp___stubs___objc_msgSend$foo:bar").kind == CALL_KIND_NORMAL);
+  CHECK(lower("imp___stubs___objc_msgSend$1foo:").kind == CALL_KIND_NORMAL);
+  CHECK(lower("imp___stubs___objc_release_x19").kind == CALL_KIND_NORMAL);
+  constexpr char prefix[] = "imp___stubs___objc_msgSend$";
+  char long_stub[sizeof(prefix) + kObjcSelectorCap]{};
+  std::memcpy(long_stub, prefix, sizeof(prefix) - 1);
+  std::memset(long_stub + sizeof(prefix) - 1, 'a', kObjcSelectorCap);
+  CHECK(lower(long_stub).kind == CALL_KIND_NORMAL);
+  long_stub[sizeof(long_stub) - 2] = '\0';
+  CHECK(lower(long_stub).selector_len == kObjcSelectorCap - 1);
   CHECK(lower("_objc_retain_x0").kind == CALL_KIND_OBJC_ARC_RETAIN);
   info = lower("_objc_release_x19");
   CHECK(info.kind == CALL_KIND_OBJC_ARC_RELEASE && info.receiver_val == helper_arg);

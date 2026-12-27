@@ -25,6 +25,7 @@
 
 import { typeFromAccess, inferTypes, signatureOf } from './types.js';
 import { shortName } from './rtti.js';
+import { objcMessageCallee } from './apple/selector-stubs.js';
 import { buildValues, render as renderExpr, sizeOf as exprSize, blocksWithoutDirectEntry, isUnresolvedIndirectBranch, constOf as exprConst } from './expr.js';
 import { findAccumulators } from './comprehend.js';
 import { analyzeGraph } from './controlflow.js';
@@ -4028,7 +4029,8 @@ function callStatement(insn, ctx, mk) {
   const call = ctx.callOf.get(insn.row);
   const isTail = Boolean(insn.isTailCall || insn.tailCall);
   const target = insn.callTarget;
-  let name = call && call.name ? shortName(call.name) : (target != null ? ctx.symbolFor(target) : null);
+  const symbol = call?.name || (target != null ? ctx.rawSymbolFor(target) : null);
+  let name = symbol ? shortName(symbol) : null;
   const custom = ctx.notes && target != null ? ctx.notes.nameOf(target) : null;
   if (custom) name = custom;
 
@@ -4042,7 +4044,8 @@ function callStatement(insn, ctx, mk) {
     for (let i = 0; i < argc; i++) argv.push(registerValueText(ctx, insn.row, 'x' + (i + 2)));
     const receiverValue = registerValueText(ctx, insn.row, 'x0');
     if (ctx.opts?.objcSyntax === 'c' || malformedSel) {
-      const callee = /objc_msgSendSuper2/.test(name || '') ? 'objc_msgSendSuper2' : 'objc_msgSend';
+      // shortName strips the leading underscores that identify an __imp_ stub.
+      const callee = objcMessageCallee(!custom && symbol?.startsWith('__imp_') ? symbol : name);
       const stripAt = (v) => (typeof v === 'string' && /^@"/.test(v) ? v.slice(1) : v);
       const callArgs = [stripAt(receiverValue), JSON.stringify(sel), ...argv.map(stripAt)];
       const callExpr = callee + '(' + callArgs.join(', ') + ')';

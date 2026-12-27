@@ -102,6 +102,22 @@ inline constexpr bool is_crc32(uint32_t w) {
          (((w >> 10) & 3u) == 3u) == ((w >> 31) != 0u);
 }
 
+// C2-003/009/011 (test_arm64_decode_native.cpp): LDR X0,#16 writes X0,
+// but opc=3 denotes PRFM (V=0) or an unallocated SIMD encoding.
+inline constexpr bool is_ldr_literal(uint32_t w) {
+  return (w & 0x3B000000u) == 0x18000000u && (w >> 30) != 3u;
+}
+
+// C2-011: LDADD X1,X0,[X2] returns memory in X0. Match the LSE RMW/SWP
+// group of arm64_decode.cpp, excluding e.g. LDAPR (opcode 12).
+inline constexpr bool is_lse_rmw(uint32_t w) {
+  return (w & 0x3F200C00u) == 0x38200000u && ((w >> 12) & 15u) <= 8u;
+}
+
+inline constexpr bool is_cond_compare(uint32_t w) {
+  return (w & 0x3FE00410u) == 0x3A400000u;
+}
+
 // PR #10194 DEC-R10-002. DecodeBitMasks requires a size bit and at
 // least one lower zero in imms (0x9200fc00 is reserved). test_arm64_decode_native.cpp
 inline constexpr bool is_logic_imm(uint32_t w) {
@@ -117,6 +133,9 @@ inline constexpr bool is_bitfield(uint32_t w) {
   if ((w & 0x1f800000U) != 0x13000000U || ((w >> 29) & 3U) == 3U) return false;
   const uint32_t sf = w >> 31;
   return sf == ((w >> 22) & 1U) && (sf || !(w & 0x00208000U));
+}
+inline constexpr bool is_bfm(uint32_t w) {
+  return is_bitfield(w) && ((w >> 29) & 3u) == 1u;
 }
 // REG-EXTR: 0x13808001 has imm6[5] set in the W form. It must
 // not invalidate X1 in RMW or ADRP scans (test_arm64_decode_native).
@@ -559,6 +578,12 @@ inline InsnClass classify_insn(uint32_t w) {
   if (is_uncond_branch(w) || is_ret(w)) return InsnClass::UNCOND_BR;
 
   // 3. Load / Store (both integer and FP checked BEFORE FP_SIMD)
+  if (is_ldr_literal(w)) return InsnClass::LOAD;
+  if (is_lse_rmw(w)) {
+    // STADD etc. are the non-acquiring Rt=ZR aliases (not SWP).
+    const bool store_alias = (w & 0x0080801Fu) == 31u;
+    return store_alias ? InsnClass::STORE : InsnClass::LOAD;
+  }
   const MemOp mem = decode_imm_mem(w);
   if (mem.valid) return mem.is_store ? InsnClass::STORE : InsnClass::LOAD;
   {
@@ -635,6 +660,7 @@ inline InsnClass classify_insn(uint32_t w) {
   }
 
   // 7. Bitwise (excluding MOV alias ORR with Rn == 31)
+  if (is_one_source_bit_op(w)) return InsnClass::BITWISE;
   if ((w & 0x1F000000u) == 0x0A000000u) {
     const uint32_t opc = (w >> 29) & 3u;
     const uint32_t N = (w >> 21) & 1u;
@@ -798,7 +824,7 @@ inline RegUsage decode_reg_usage(uint32_t w) {
     }
     return u;
   }
-  if ((w & 0x3f200c00u) == 0x38200000u && ((w >> 12) & 15u) < 9u) {
+  if (is_lse_rmw(w)) {
     add_gp_r((w >> 5) & 31u);
     u.gp_base_read = u.gp_read;
     add_gp_r((w >> 16) & 31u);
@@ -831,7 +857,7 @@ inline RegUsage decode_reg_usage(uint32_t w) {
 
   // DEC-D2-007: LDR Q2,literal writes V2, never X2. Exclude PRFM
   // and reserved V=1,opc=3 (test_arm64_decode_native).
-  if ((w & 0x3b000000u) == 0x18000000u && (w >> 30) != 3u) {
+  if (is_ldr_literal(w)) {
     if (w & 0x04000000u) add_fp_w(w & 31u, (w >> 30) != 0u);
     else add_gp_w(w & 31u, (w >> 30) != 0u);
     return u;
@@ -997,9 +1023,17 @@ inline RegUsage decode_reg_usage(uint32_t w) {
     return u;
   }
 
+  // C2-001 (test_arm64_decode_native.cpp): CCMP X1,#3,#0,eq uses only X1.
+  // Bit 11 selects imm5 instead of Rm, and NZCV is never Rd.
+  if (is_cond_compare(w)) {
+    add_gp_r((w >> 5) & 31u);
+    if ((w & 0x800u) == 0u) add_gp_r((w >> 16) & 31u);
+    return u;
+  }
+
   // Logical imm / Bitfield
   if (is_logic_imm(w) || is_bitfield(w)) {
-    if (is_bitfield(w) && ((w >> 29) & 3u) == 1u) add_gp_r(w & 31u); // BFM preserves Rd
+    if (is_bfm(w)) add_gp_r(w & 31u); // BFM preserves Rd
     const bool is64 = ((w >> 31) & 1u) != 0u;
     add_gp_r(static_cast<uint8_t>((w >> 5) & 31u));
     add_gp_w(static_cast<uint8_t>(w & 31u), is64);

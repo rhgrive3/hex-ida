@@ -134,18 +134,22 @@ constexpr ArgClassMeta kArgClassTable[16] = {
     {0u, ARG_DOM_ANY},    // 15: reserved
 };
 
-inline uint16_t join_arg_class(uint16_t cur, uint16_t inc) {
+inline uint16_t join_arg_class(uint16_t cur, uint16_t inc, uint16_t seed) {
   const ArgClassMeta mc = kArgClassTable[cur & 0xFu];
   const ArgClassMeta mi = kArgClassTable[inc & 0xFu];
   if (mi.rank == 0u) return cur;
   if (mc.rank == 0u) return inc;
   if (cur == inc) return cur;
-  // Never cross FLOAT <-> INT/PTR boundaries
-  if (mc.domain == ARG_DOM_FLOAT || mi.domain == ARG_DOM_FLOAT) {
+  // C2-CAND-003 (tests/decompiler/part3-c2.test.mjs): I32 and U32
+  // arriving in opposite orders must give the same class. Respect the
+  // caller's original domain, not the first edge visited for an unknown slot.
+  const auto original = kArgClassTable[seed & 0xFu];
+  if (original.rank && (original.domain == ARG_DOM_FLOAT) != (mi.domain == ARG_DOM_FLOAT)) {
     return cur;
   }
-  // Safe monotone promotion strictly by Lattice rank
-  return (mi.rank > mc.rank) ? inc : cur;
+  // As with join_til_id, break ties by canonical ID within a rank.
+  if (mi.rank == mc.rank) return inc < cur ? inc : cur;
+  return mi.rank > mc.rank ? inc : cur;
 }
 
 inline uint8_t decayed_confidence(uint8_t callee_conf) {
@@ -158,6 +162,7 @@ inline uint8_t decayed_confidence(uint8_t callee_conf) {
 // Returns true iff any structural field (masks/types/ret_info/this_til) changed.
 bool propagate_single_caller(
     uint32_t caller_idx,
+    uint16_t initial_classes,
     const uint32_t* row_ptr,
     const HexCallsiteFact* facts,
     uint32_t num_edges,
@@ -263,7 +268,8 @@ bool propagate_single_caller(
         const uint16_t c_cls = static_cast<uint16_t>((callee.arg_class_packed >> (k * 4u)) & 0xFu);
         const uint16_t m_cls =
             static_cast<uint16_t>((caller.arg_class_packed >> (src_reg * 4u)) & 0xFu);
-        const uint16_t joined_cls = join_arg_class(m_cls, c_cls);
+        const uint16_t seed = (initial_classes >> (src_reg * 4u)) & 0xFu;
+        const uint16_t joined_cls = join_arg_class(m_cls, c_cls, seed);
         if (joined_cls != m_cls) {
           caller.arg_class_packed = static_cast<uint16_t>(
               (caller.arg_class_packed & ~(0xFu << (src_reg * 4u))) |
@@ -493,7 +499,13 @@ HexStatus hex_analyze_callgraph_scc_order(
   if ((reinterpret_cast<uintptr_t>(scratch_ptr) & 7u) != 0u) {
     return HEX_ERR_INVALID_ARG;
   }
-  if (num_edges > 0u && (edge_src == nullptr || edge_dst == nullptr)) {
+  // C2-CAND-002 (tests/decompiler/part3-c2.test.mjs): reject e.g. out_scc_id+1
+  // byte before any access. WASM permits unaligned loads, C++ uint32_t does not.
+  const auto aligned = [](const uint32_t* p) {
+    return (reinterpret_cast<uintptr_t>(p) & (alignof(uint32_t) - 1u)) == 0u;
+  };
+  if (!aligned(out_scc_id) || !aligned(out_topo_nodes) || !aligned(out_num_sccs) ||
+      (num_edges > 0u && (!edge_src || !edge_dst || !aligned(edge_src) || !aligned(edge_dst)))) {
     return HEX_ERR_INVALID_ARG;
   }
 
@@ -602,17 +614,32 @@ HexStatus hex_propagate_sig_window(
     iters = limits.max_sig_prop_iters;
   }
 
+  // #10201: only input classes constrain the domain on later iterations.
+  // Keep small windows allocation-free and preserve the caller's arena mark.
+  constexpr uint32_t kLocalSeeds = 128u;
+  uint16_t local_seeds[kLocalSeeds];
+  uint16_t* seeds = local_seeds;
+  uint32_t mark = 0u;
+  if (window_callers > kLocalSeeds) {
+    mark = hex_type_arena_slot_used(HEX_ARENA_SLOT_VOLATILE_A);
+    seeds = reinterpret_cast<uint16_t*>(hex_type_arena_bump_alloc(
+        HEX_ARENA_SLOT_VOLATILE_A, window_callers * sizeof(uint16_t), alignof(uint16_t)));
+    if (!seeds) return HEX_ERR_OOM;
+  }
+  for (uint32_t c = 0u; c < window_callers; ++c) seeds[c] = sig_pool[c].arg_class_packed;
+
   for (uint32_t it = 0u; it < iters; ++it) {
     bool any_changed = false;
     for (uint32_t c = 0u; c < window_callers; ++c) {
       if (propagate_single_caller(
-              c, local_row_ptr, local_facts, local_edges, sig_pool, sig_pool_count, pin_mask,
+              c, seeds[c], local_row_ptr, local_facts, local_edges, sig_pool, sig_pool_count, pin_mask,
               ext_sig_pool, ext_sig_count)) {
         any_changed = true;
       }
     }
     if (!any_changed) break;
   }
+  if (seeds != local_seeds) hex_type_arena_rewind_slot(HEX_ARENA_SLOT_VOLATILE_A, mark);
 
   return HEX_OK;
 }
@@ -700,6 +727,11 @@ HexStatus hex_sig_prop_run(
       num_nodes, row_ptr, col_idx, disc, low, tarjan_stack, dfs_node, dfs_edge, on_stack,
       scc_id, topo_nodes, scc_offsets, &num_sccs);
 
+  // Tarjan discovery times are dead after SCC construction. Reuse their
+  // storage for the input classes rather than growing the scratch arena.
+  uint32_t* const seeds = disc;
+  for (uint32_t u = 0u; u < num_nodes; ++u) seeds[u] = sigs[u].arg_class_packed;
+
   // Bottom-up SCC fixed-point propagation (callees processed before callers)
   for (uint32_t s = 0u; s < num_sccs; ++s) {
     const uint32_t begin = scc_offsets[s];
@@ -727,7 +759,7 @@ HexStatus hex_sig_prop_run(
       for (uint32_t k = begin; k < end; ++k) {
         const uint32_t u = topo_nodes[k];
         if (propagate_single_caller(
-                u, row_ptr, facts, num_edges, sigs, num_nodes, pin_mask, ext_sig_pool,
+                u, static_cast<uint16_t>(seeds[u]), row_ptr, facts, num_edges, sigs, num_nodes, pin_mask, ext_sig_pool,
                 ext_sig_count)) {
           changed = true;
         }

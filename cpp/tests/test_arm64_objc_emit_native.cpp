@@ -205,6 +205,37 @@ int main() {
       assert(loss == (flags ? HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS : 0u));
     }
   }
+  // #10201: the bridge sees just the X0 prefix when a stub supplies X1.
+  // A declared one-argument prototype is still incompatible with foo:.
+  {
+    constexpr char imported[] = "imp___stubs___objc_msgSend$foo:";
+    constexpr uint8_t gp = hex_known_sigs::PK_UINT64;
+    constexpr uint32_t kCallerInferred = 2u;
+    const uint32_t w[] = {0xd2800020u, 0xd2800062u, 0x9400003eu, 0xd65f03c0u};
+    hex_engine_user_ctx_reset();
+    assert(hex_engine_user_ctx_add_name(stub_addr, imported, sizeof(imported) - 1u) == HEX_OK);
+    assert(hex_engine_user_ctx_add_call_proto(stub_addr, 1, hex_known_sigs::RET_UINT64,
+                                              kCallerInferred, &gp, 1) == HEX_OK);
+    const std::string c = decompile_ir(w, 4, base, "caller");
+    assert(c.find("[1 foo:3]") != std::string::npos);
+    assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+    assert(hex_engine_user_ctx_add_call_proto(stub_addr, 1, hex_known_sigs::RET_UINT64,
+                                              0, &gp, 1) == HEX_OK);
+    assert(hex_engine_decompile_arm64(w, 4, base, "caller", 6,
+                                     HEX_EMIT_FLAG_NONE) == HEX_ERR_UNSUPPORTED);
+    assert(hex_engine_decompile_get_text_len() == 0u);
+
+    const uint32_t tail[] = {0xd2800062u, 0x1400003fu};  // mov x2,#3; b stub
+    assert(hex_engine_user_ctx_add_call_proto(stub_addr, 0, hex_known_sigs::RET_UINT64,
+                                              kCallerInferred, nullptr, 0) == HEX_OK);
+    assert(decompile_ir(tail, 2, base, "forward").find("[a1 foo:3]") != std::string::npos);
+    assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+    assert(hex_engine_user_ctx_add_call_proto(stub_addr, 0, hex_known_sigs::RET_UINT64,
+                                              0, nullptr, 0) == HEX_OK);
+    assert(hex_engine_decompile_arm64(tail, 2, base, "forward", 7,
+                                     HEX_EMIT_FLAG_NONE) == HEX_ERR_UNSUPPORTED);
+    assert(hex_engine_decompile_get_text_len() == 0u);
+  }
   // x4 cannot be recovered from this call: never publish a pseudo-expression
   // that substitutes a guessed zero and claims complete output.
   {

@@ -105,7 +105,7 @@ static bool parse_local_decl(VolatileArena& arena, Str code,
       while (p < base.n && is_ws(base.p[p])) ++p;
       ++tcnt;
       if (p < base.n) {
-        if (!(tok.eq_c("const") || tok.eq_c("unsigned") || tok.eq_c("signed") ||
+        if (!(tok.eq_c("const") || tok.eq_c("volatile") || tok.eq_c("unsigned") || tok.eq_c("signed") ||
               tok.eq_c("struct") || tok.eq_c("long"))) {
           return false;
         }
@@ -148,38 +148,60 @@ static void record_use(TidyCtx& c, uint32_t vid, uint32_t item_idx,
 }
 
 static void walk_uses(TidyCtx& c, uint32_t nid, uint32_t item_idx, uint8_t part,
-                      uint32_t* pstack, uint32_t depth) {
+                      uint32_t* pstack, uint32_t depth, bool unevaluated = false) {
   if (nid == kNoNode || depth >= kMaxDepth) return;
   pstack[depth] = nid;
   uint32_t plen = depth + 1u;
-  const ExprNode& n = c.pool.nodes[nid];
+  ExprNode& n = c.pool.nodes[nid];
   if (n.kind == NK_ID) {
     int32_t vid = c.find_var(n.text);
-    if (vid >= 0) record_use(c, static_cast<uint32_t>(vid), item_idx, pstack, plen, part);
+    // PR #10201 (test_sizeof_dependencies). sizeof(x + 1) observes the
+    // type of x, without loading it or executing updates in the operand.
+    if (unevaluated) {
+      const int32_t aid = vid < 0 ? c.find_array(n.text) : -1;
+      if (vid >= 0 || aid >= 0) {
+        const uint32_t bit = vid >= 0 ? static_cast<uint32_t>(vid) : c.vars.len + static_cast<uint32_t>(aid);
+        c.opaque.set(bit);
+        c.opaque_ptr.set(bit);
+      }
+      return;
+    }
+    if (vid >= 0 ? c.vars[static_cast<uint32_t>(vid)].is_volatile
+                 : c.find_global_type_str(n.text).has_word(str_c("volatile"))) {
+      c.items[item_idx].touches_volatile = true;
+      n.flags |= ExprNode::kVolatileId;
+    }
+    if (vid >= 0) {
+      record_use(c, static_cast<uint32_t>(vid), item_idx, pstack, plen, part);
+    }
     return;
   }
+  auto visit = [&](uint32_t child) {
+    walk_uses(c, child, item_idx, part, pstack, plen, unevaluated || n.kind == NK_SIZEOF);
+  };
   switch (n.kind) {
+    case NK_SIZEOF:
     case NK_CAST:
     case NK_UN:
     case NK_POST:
     case NK_MEM:
-      walk_uses(c, n.a, item_idx, part, pstack, plen);
+      visit(n.a);
       break;
     case NK_BIN:
     case NK_ASG:
     case NK_IDX:
-      walk_uses(c, n.a, item_idx, part, pstack, plen);
-      walk_uses(c, n.b, item_idx, part, pstack, plen);
+      visit(n.a);
+      visit(n.b);
       break;
     case NK_TERN:
-      walk_uses(c, n.a, item_idx, part, pstack, plen);
-      walk_uses(c, n.b, item_idx, part, pstack, plen);
-      walk_uses(c, n.c, item_idx, part, pstack, plen);
+      visit(n.a);
+      visit(n.b);
+      visit(n.c);
       break;
     case NK_CALL:
-      walk_uses(c, n.a, item_idx, part, pstack, plen);
+      visit(n.a);
       for (uint32_t k = 0u; k < n.c; ++k) {
-        walk_uses(c, c.pool.call_args[n.b + k], item_idx, part, pstack, plen);
+        visit(c.pool.call_args[n.b + k]);
       }
       break;
     default:
@@ -331,6 +353,7 @@ bool TidyCtx::init_and_parse() {
     vi.type = pt;
     vi.live_type = pt;
     vi.param = true;
+    vi.is_volatile = ptype.has_word(str_c("volatile"));
     uint32_t vid = vars.len;
     if (!vars.push(arena, vi) || !param_vids.push(arena, vid)) return false;
   }
@@ -367,6 +390,7 @@ bool TidyCtx::init_and_parse() {
     vi.type = dt;
     vi.live_type = dt;
     vi.param = false;
+    vi.is_volatile = dtype.has_word(str_c("volatile"));
     vi.rec_idx = static_cast<int32_t>(i);
     vi.init_str = dinit;
     vi.has_init = has_init;
@@ -405,6 +429,15 @@ bool TidyCtx::init_and_parse() {
       !global_i32.init(arena, vcap) || !cur_u32.init(arena, vcap) ||
       !cur_i32.init(arena, vcap) || !zero_vars.init(arena, vcap)) {
     return false;
+  }
+
+  // C6-CAND-001 (part3-c5.test.mjs): record volatile int y so (void)y
+  // survives, but never narrow a volatile load or store to a different width.
+  for (uint32_t i = 0u; i < vars.len; ++i) {
+    if (vars[i].is_volatile) {
+      opaque.set(i);
+      opaque_ptr.set(i);
+    }
   }
 
   // 5. Parse all statements & collect opaque / opaquePtr

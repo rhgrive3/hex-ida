@@ -1500,12 +1500,18 @@ uint32_t hex_hexsig_extract_arm64_struct_features_batch(
         }
       }
 
-      // A call preserves the callee-saved page bases, but may replace
-      // X0-X18 and LR. Do not carry evidence across a non-fallthrough edge.
-      const auto usage = hex::arm64::decode_reg_usage(w);
-      const uint32_t killed = usage.is_ret || hex::arm64::is_uncond_branch(w)
-          ? UINT32_MAX : usage.gp_write | (usage.is_call ? 0x4007FFFFu : 0u);
-      if ((killed & (1u << 8)) != 0u) last_x8_imm = -1;
+      // C4-002/C4-C02 (test_hexsig_engine_native): SUB, LDP or BL between
+      // ADRP and ADD (or MOVZ and SVC) can invalidate the tracked value.
+      // ADD x8,x8,#imm still reads the page before overwriting its destination.
+      const uint32_t pages_before = adrp_valid_mask;
+      if (pages_before != 0u || last_x8_imm >= 0) {
+        const auto usage = hex::arm64::decode_reg_usage(w);
+        uint32_t writes = usage.gp_write;
+        if (usage.is_call) writes |= 0x4007FFFFu;  // x0..18 and LR
+        if (usage.is_ret || hex::arm64::is_uncond_branch(w)) writes = UINT32_MAX;
+        adrp_valid_mask &= ~writes;
+        if ((writes & (1u << 8)) != 0u) last_x8_imm = -1;
+      }
 
       // Syscall tracking: mov x8/w8, #imm16 -> svc #0
       if ((w & 0x7FE0001Fu) == 0x52800008u) {
@@ -1523,8 +1529,8 @@ uint32_t hex_hexsig_extract_arm64_struct_features_batch(
         if (!exists && f.syscall_count < 8u) {
           f.syscalls[f.syscall_count++] = nr;
         }
-      } else if (last_x8_age < 0xFFFFFFFFu) {
-        last_x8_age += 1u;
+      } else if (last_x8_imm >= 0 && ++last_x8_age > 10u) {
+        last_x8_imm = -1;
       }
 
       // Distinctive MOVZ / MOVK 16-bit constants
@@ -1562,8 +1568,7 @@ uint32_t hex_hexsig_extract_arm64_struct_features_batch(
       } else if ((w & 0xFF800000u) == 0x91000000u) {
         // 64-bit ADD (immediate): sf=1, op=0, S=0
         const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
-        const uint8_t rd = static_cast<uint8_t>(w & 31u);
-        if (rn < 31u && ((adrp_valid_mask & (1u << rn)) != 0u)) {
+        if (rn < 31u && ((pages_before & (1u << rn)) != 0u)) {
           const uint32_t imm12 = (w >> 10) & 0xFFFu;
           const uint32_t sh = (w >> 22) & 1u;
           const uint64_t add_off = static_cast<uint64_t>(imm12) << (sh != 0u ? 12u : 0u);
@@ -1586,9 +1591,6 @@ uint32_t hex_hexsig_extract_arm64_struct_features_batch(
             }
           }
         }
-        if (rd < 31u) adrp_valid_mask &= ~(1u << rd);
-      } else {
-        adrp_valid_mask &= ~killed;
       }
     }
 

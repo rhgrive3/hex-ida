@@ -1954,7 +1954,8 @@ export function classifySectionWasm(sec, hasElfMeta = false) {
   const machoRoOverride = !hasElfMeta && !isZerofill && (hints & HEX_SEC_HINT_WRITABLE_TRUE) === 0 && (secName === '__cstring' || secName === '__const' || secName === '__ustring' || secName === '__oslog');
   if (!isZerofill && (!isExec || machoRoOverride)) {
     if (hasElfMeta) {
-      const elfAlloc = elfFlags === 0n || (elfFlags & 0x2n) !== 0n;
+      // C2-007: .debug_info lacks SHF_ALLOC (tests/decompiler/part3-c2.test.mjs).
+      const elfAlloc = (elfFlags & 0x2n) !== 0n;
       if ((elfFlags & 0x1n) === 0n && elfAlloc && secName !== '.data' && !secName.startsWith('.data.')) cls |= HEX_SEC_CLASS_RODATA;
     } else if ((hints & HEX_SEC_HINT_WRITABLE_TRUE) === 0 && ((hints & HEX_SEC_HINT_READONLY) !== 0 || nameIsRo)) {
       cls |= HEX_SEC_CLASS_RODATA;
@@ -1989,7 +1990,7 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'asinhf': [3, 0, 1, 8, -1],
   'asinhl': [3, 0, 1, 8, -1],
   'asinl': [3, 0, 1, 8, -1],
-  'asprintf': [2, 2, 0, 9, -1],
+  'asprintf': [2, 2, 0, 11, 1],
   'assert': [1, 0, 0, 16, -1],
   'atan2l': [3, 0, 2, 8, -1],
   'atanhf': [3, 0, 1, 8, -1],
@@ -1998,53 +1999,53 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'atexit': [2, 1, 0, 8, -1],
   'bcmp': [2, 3, 0, 8, -1],
   'cabsl': [3, 0, 2, 8, -1],
-  'cacos': [0, 0, 0, 8, -1],
-  'cacosh': [0, 0, 0, 8, -1],
+  'cacos': [3, 0, 2, 8, -1],
+  'cacosh': [3, 0, 2, 8, -1],
   'cargl': [3, 0, 2, 8, -1],
-  'casin': [0, 0, 0, 8, -1],
-  'casinh': [0, 0, 0, 8, -1],
-  'catan': [0, 0, 0, 8, -1],
-  'catanh': [0, 0, 0, 8, -1],
+  'casin': [3, 0, 2, 8, -1],
+  'casinh': [3, 0, 2, 8, -1],
+  'catan': [3, 0, 2, 8, -1],
+  'catanh': [3, 0, 2, 8, -1],
   'cbrtl': [3, 0, 1, 8, -1],
-  'ccos': [2, 0, 0, 8, -1],
-  'ccosf': [0, 0, 0, 8, -1],
-  'ccosh': [0, 0, 0, 8, -1],
-  'ccosl': [0, 0, 0, 8, -1],
+  'ccos': [3, 0, 2, 8, -1],
+  'ccosf': [3, 0, 2, 8, -1],
+  'ccosh': [3, 0, 2, 8, -1],
+  'ccosl': [3, 0, 2, 8, -1],
   'ceill': [3, 0, 1, 8, -1],
-  'cexp': [2, 0, 0, 8, -1],
-  'cexpf': [0, 0, 0, 8, -1],
-  'cexpl': [0, 0, 0, 8, -1],
+  'cexp': [3, 0, 2, 8, -1],
+  'cexpf': [3, 0, 2, 8, -1],
+  'cexpl': [3, 0, 2, 8, -1],
   'cimagl': [3, 0, 2, 8, -1],
-  'clog': [2, 0, 0, 8, -1],
-  'clogf': [0, 0, 0, 8, -1],
-  'clogl': [0, 0, 0, 8, -1],
+  'clog': [3, 0, 2, 8, -1],
+  'clogf': [3, 0, 2, 8, -1],
+  'clogl': [3, 0, 2, 8, -1],
   'closelog': [1, 0, 0, 16, -1],
-  'conj': [2, 0, 0, 8, -1],
-  'conjf': [2, 0, 0, 8, -1],
-  'conjl': [2, 0, 0, 8, -1],
+  'conj': [3, 0, 2, 8, -1],
+  'conjf': [3, 0, 2, 8, -1],
+  'conjl': [3, 0, 2, 8, -1],
   'connect': [2, 3, 0, 8, -1],
   'copysignl': [3, 0, 2, 8, -1],
   'coshf': [3, 0, 1, 8, -1],
   'coshl': [3, 0, 1, 8, -1],
   'cosl': [3, 0, 1, 8, -1],
-  'cpow': [2, 0, 0, 8, -1],
-  'cpowf': [0, 0, 0, 8, -1],
-  'cpowl': [0, 0, 0, 8, -1],
-  'cproj': [2, 0, 0, 8, -1],
-  'cprojf': [2, 0, 0, 8, -1],
-  'cprojl': [2, 0, 0, 8, -1],
+  'cpow': [3, 0, 4, 8, -1],
+  'cpowf': [3, 0, 4, 8, -1],
+  'cpowl': [3, 0, 4, 8, -1],
+  'cproj': [3, 0, 2, 8, -1],
+  'cprojf': [3, 0, 2, 8, -1],
+  'cprojl': [3, 0, 2, 8, -1],
   'creall': [3, 0, 2, 8, -1],
-  'csin': [2, 0, 0, 8, -1],
-  'csinf': [0, 0, 0, 8, -1],
-  'csinh': [0, 0, 0, 8, -1],
-  'csinl': [0, 0, 0, 8, -1],
-  'csqrt': [2, 0, 0, 8, -1],
-  'csqrtf': [0, 0, 0, 8, -1],
-  'csqrtl': [0, 0, 0, 8, -1],
-  'ctan': [2, 0, 0, 8, -1],
-  'ctanf': [0, 0, 0, 8, -1],
-  'ctanh': [0, 0, 0, 8, -1],
-  'ctanl': [0, 0, 0, 8, -1],
+  'csin': [3, 0, 2, 8, -1],
+  'csinf': [3, 0, 2, 8, -1],
+  'csinh': [3, 0, 2, 8, -1],
+  'csinl': [3, 0, 2, 8, -1],
+  'csqrt': [3, 0, 2, 8, -1],
+  'csqrtf': [3, 0, 2, 8, -1],
+  'csqrtl': [3, 0, 2, 8, -1],
+  'ctan': [3, 0, 2, 8, -1],
+  'ctanf': [3, 0, 2, 8, -1],
+  'ctanh': [3, 0, 2, 8, -1],
+  'ctanl': [3, 0, 2, 8, -1],
   'difftime': [3, 2, 0, 8, -1],
   'div': [2, 2, 0, 8, -1],
   'erfcf': [3, 0, 1, 8, -1],
@@ -2141,7 +2142,7 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'nextafterf': [3, 0, 2, 8, -1],
   'nextafterl': [3, 0, 2, 8, -1],
   'open': [2, 2, 0, 9, -1],
-  'openlog': [1, 0, 0, 16, -1],
+  'openlog': [1, 3, 0, 16, -1],
   'posix_memalign': [2, 3, 0, 8, -1],
   'powl': [3, 0, 2, 8, -1],
   'putc': [2, 2, 0, 8, -1],
@@ -2170,14 +2171,14 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'sinhl': [3, 0, 1, 8, -1],
   'sinl': [3, 0, 1, 8, -1],
   'sqrtl': [3, 0, 1, 8, -1],
-  'srandom': [1, 0, 0, 16, -1],
+  'srandom': [1, 1, 0, 16, -1],
   'stpncpy': [2, 3, 0, 8, -1],
   'strcoll': [2, 2, 0, 8, -1],
   'strerror': [2, 1, 0, 8, -1],
   'strftime': [2, 4, 0, 8, -1],
   'strtold': [3, 2, 0, 8, -1],
   'strxfrm': [2, 3, 0, 8, -1],
-  'syslog': [1, 0, 0, 16, -1],
+  'syslog': [1, 2, 0, 19, 1],
   'system': [2, 1, 0, 8, -1],
   'tanhf': [3, 0, 1, 8, -1],
   'tanhl': [3, 0, 1, 8, -1],
@@ -2201,13 +2202,24 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'wctomb': [2, 2, 0, 8, -1],
 });
 
+// #10201: a keyword selector ends with a colon. The generated ABI table
+// recognizes the prefix alone, so validate its flag before omitting x1.
+const OBJC_MSGSEND_STUB_RE = /^_?objc_msgSend(?:Super2?)?\$(?:[\p{ID_Start}_][\p{ID_Continue}]*|(?:(?:[\p{ID_Start}_][\p{ID_Continue}]*)?:)+)$/u;
+
+export function isObjcMsgSendStubName(name) {
+  return typeof name === 'string' && OBJC_MSGSEND_STUB_RE.test(name.trim().replace(/^imp___stubs__/, ''));
+}
+
 export function lookupCallAbiWasm(rawName) {
   if (typeof rawName !== 'string' || !rawName) return null;
   if (getEngineMode() !== 'js' && isWasmBulkMemorySupported()) {
     const ex = getHexEngineExportsSafe();
     if (ex && typeof ex.hex_lookup_call_abi === 'function') {
       try {
-        const nameBytes = textEncoder.encode(rawName);
+        // #10201 (part3-c2.test.mjs): a nonbreaking space in "fo\u00a0o:"
+        // must reject the selector in both modes. Normalize JS whitespace
+        // for the ASCII tokenizer before the ABI lookup.
+        const nameBytes = textEncoder.encode(rawName.replace(/\s/g, ' '));
         if (nameBytes.length > 0 && nameBytes.length <= 512) {
           resetEngineScratch(ex);
           const namePtr = allocEngineScratch(ex, nameBytes.length);
@@ -2219,6 +2231,7 @@ export function lookupCallAbiWasm(rawName) {
             if (rc !== 1) return null;
             const dv = new DataView(ex.memory.buffer, outPtr, 8);
             const flags = dv.getUint8(6);
+            if ((flags & 64) && !isObjcMsgSendStubName(rawName)) return null;
             return {
               retKind: dv.getUint8(3),
               fixedIntArgs: dv.getUint8(4),
@@ -2241,10 +2254,12 @@ export function lookupCallAbiWasm(rawName) {
   }
   const resolveSymJs = (sym) => {
     if (!sym) return null;
-    if (/^_?objc_msgSend(?:Super2?)?\$/.test(sym)) {
+    // C2-CAND-001: selector stubs supply x1, leaving x0 as the fixed input.
+    // Reject empty and versioned selectors (tests/decompiler/part3-c2.test.mjs).
+    if (OBJC_MSGSEND_STUB_RE.test(sym)) {
       return {
         retKind: 2,
-        fixedIntArgs: 0,
+        fixedIntArgs: 1,
         fixedFpArgs: 0,
         flags: 64,
         formatArgIdx: -1,
@@ -2620,7 +2635,7 @@ function parseFormatSpecifiersJs(fmt, kind, fmtRegIndex) {
     }
   };
   const readPosIdx = (pos) => {
-    if (pos >= fmt.length || fmt[pos] < '1' || fmt[pos] > '9') return null;
+    if (pos >= fmt.length || fmt[pos] < (kind === 'scanf' ? '0' : '1') || fmt[pos] > '9') return null;
     let p = pos;
     let val = 0;
     while (p < fmt.length && fmt[p] >= '0' && fmt[p] <= '9') {
@@ -2637,6 +2652,10 @@ function parseFormatSpecifiersJs(fmt, kind, fmtRegIndex) {
     i += 1;
     if (i >= fmt.length) break;
     if (fmt[i] === '%') { i += 1; continue; }
+    // C2-006: parse %2$ before a scanf width (tests/decompiler/part3-c2.test.mjs).
+    let posArgIdx = 0;
+    const pHead = readPosIdx(i);
+    if (pHead) { posArgIdx = pHead.idx; i = pHead.next; }
     if (kind === 'scanf') {
       let suppressed = false;
       if (fmt[i] === '*') { suppressed = true; i += 1; }
@@ -2651,14 +2670,13 @@ function parseFormatSpecifiersJs(fmt, kind, fmtRegIndex) {
           if (i >= fmt.length) break;
           i += 1;
         }
-        if (!suppressed) seqKinds.push(FMT_PTR_VOID);
+        if (!suppressed) {
+          if (pHead) emitPos(posArgIdx, FMT_PTR_VOID);
+          else seqKinds.push(FMT_PTR_VOID);
+        }
       }
       continue;
     }
-    // printf family with POSIX positional specifiers
-    let posArgIdx = 0;
-    const pHead = readPosIdx(i);
-    if (pHead) { posArgIdx = pHead.idx; i = pHead.next; }
     while (i < fmt.length && "-+ #0'".includes(fmt[i])) i += 1;
     if (i < fmt.length && fmt[i] === '*') {
       i += 1;
@@ -2744,10 +2762,47 @@ function extractInlinePrefixStmts(line, callMarker) {
   if (!callMarker || typeof line !== 'string') return [];
   const pos = line.indexOf(callMarker);
   if (pos <= 0) return [];
-  let prefix = line.slice(0, pos);
-  const bracePos = prefix.lastIndexOf('{');
-  if (bracePos >= 0) prefix = prefix.slice(bracePos + 1);
-  return prefix.split(';').map((s) => s.trim()).filter(Boolean).map((s) => `${s};`);
+  return splitCallerPrefix(line, pos);
+}
+
+function splitCallerPrefix(line, pos) {
+  // C2-008: x0 = "{"; is a single statement, as in the WASM scanner
+  // (tests/decompiler/part3-c2.test.mjs).
+  const stmts = [];
+  let start = 0, quote = '';
+  for (let i = 0; i < pos; i += 1) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === quote) quote = '';
+      else if (ch === '\\') i += 1;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '/' && line[i + 1] === '/') {
+      break;
+    } else if (ch === '/' && line[i + 1] === '*') {
+      const end = line.indexOf('*/', i + 2);
+      if (end < 0 || end + 2 > pos) break;
+      if (!line.slice(start, i).trim()) start = end + 2;
+      i = end + 1;
+    } else if (ch === '{' || ch === '}' ||
+      (ch === ':' && line[i + 1] !== ':' && /^(?:case\b[^:]*|[A-Za-z_]\w*)$/.test(line.slice(start, i).trim()))) {
+      // #10201: match the WASM barrier at control-flow joins, even if
+      // the next write or call follows the label or brace on this line.
+      stmts.length = 0;
+      stmts.push('{');
+      start = i + 1;
+    } else if (ch === ';') {
+      const stmt = line.slice(start, i).trim();
+      if (stmt) stmts.push(stmt + ';');
+      start = i + 1;
+    }
+  }
+  const last = line.slice(start, pos).trim();
+  // #10201: the last fragment in x0 = foo() is not a finished write.
+  // Ignore comments between x0 and '=' too. Keep control barriers
+  // such as if (ready()) before foo() (part3-c2.test.mjs).
+  if (last && !/^[xd][0-7]\s*=(?!=)/.test(maskCCodeForUnkScan(last).trimStart())) stmts.push(last + ';');
+  return stmts;
 }
 
 function resolveFormatStringBeforeLine(lines, lineIdx, fmtRegIndex, binaryCtx, callMarker = null) {
@@ -2789,7 +2844,7 @@ function resolveFormatStringBeforeLine(lines, lineIdx, fmtRegIndex, binaryCtx, c
   return null;
 }
 
-export function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null) {
+export function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null, selector = false) {
   if (Array.isArray(lines) && lineIdx >= 0 && lineIdx < lines.length && getEngineMode() !== 'js' && isWasmBulkMemorySupported()) {
     const ex = getHexEngineExportsSafe();
     if (ex && typeof ex.hex_infer_caller_arg_regs === 'function') {
@@ -2803,37 +2858,243 @@ export function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null) {
         const curLinePrefix = markerPos > 0 ? curLine.slice(0, markerPos) : '';
         const curLinePrefixBytes = textEncoder.encode(curLinePrefix);
         const curLineBytes = textEncoder.encode(curLine);
-        const totalLen = prefixBytes.length + curLineBytes.length;
-        const callOffset = prefixBytes.length + curLinePrefixBytes.length;
+        // #10201: supply bounded lexical context for comments crossing
+        // the 16-line inference window. Never displace a line of evidence.
+        const context = startLine > 0
+          ? textEncoder.encode(lines.slice(Math.max(0, startLine - 16), startLine).join('\n') + '\n')
+          : null;
+        const size = prefixBytes.length + curLineBytes.length;
+        const contextLen = context && context.length + size <= 16384 ? context.length : 0;
+        const totalLen = contextLen + size;
+        const callOffset = contextLen + prefixBytes.length + curLinePrefixBytes.length;
         if (totalLen > 0 && totalLen <= 16384) {
           resetEngineScratch(ex);
           const ptr = allocEngineScratch(ex, totalLen);
           if (ptr) {
             const mem = new Uint8Array(ex.memory.buffer, ptr, totalLen);
-            mem.set(prefixBytes, 0);
-            mem.set(curLineBytes, prefixBytes.length);
+            if (contextLen) mem.set(context, 0);
+            mem.set(prefixBytes, contextLen);
+            mem.set(curLineBytes, contextLen + prefixBytes.length);
             const packed = ex.hex_infer_caller_arg_regs(ptr, totalLen, callOffset) >>> 0;
             recordWasmCall('analysis');
+            // #10201 (wasm-phase1-bridge-parity.test.mjs): old engines
+            // report only counts. An x3-only write on a current engine
+            // explicitly disproves both flags, unlike missing evidence.
+            // Honor positive flags from builds predating the marker too.
+            const evidence = Boolean(packed & (1 << 19));
             return {
               intCount: packed & 0xff,
               fpCount: (packed >>> 8) & 0xff,
               found: ((packed >>> 16) & 1) !== 0,
+              ...(selector && {
+                contiguous: packed & (1 << 17) ? true : evidence ? false : null,
+                receiverWritten: packed & (1 << 18) ? true : evidence ? false : null,
+              }),
             };
           }
         }
       } catch (err) {
         noteWasmFailure('analysis', ex, err);
-        // Fall through to JS fallback
       }
     }
   }
-  return inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker);
+  if (getEngineMode() === 'auto') autoWasmRequired('analysis', 'hex_infer_caller_arg_regs');
+  return inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker, selector);
 }
 
-function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null) {
+// Use the same type heads for casts and sizeof VLA bounds as WASM.
+function isOperandType(head) {
+  return C_TYPE_IDENT_SET.has(head) || C_TYPE_QUALIFIERS.has(head) ||
+    /^(?:_Atomic|typeof|__typeof__|struct|union|enum|Class|BOOL|vector128|_Float16|__fp16|__SIZE_TYPE__|u?int128|(?:__)?u?int128_t|__int(?:8|16|32|64|128)|_(?:BYTE|[DQO]?WORD))$/.test(head);
+}
+
+// Caller text is masked before scanning. Skip one balanced group plus trivia.
+function afterCallerGroup(text, pos) {
+  const open = text[pos++];
+  const close = open === '[' ? ']' : ')';
+  let level = 1;
+  while (level && pos < text.length) {
+    const ch = text[pos++];
+    if (ch === open) ++level;
+    else if (ch === close) --level;
+  }
+  while (/\s/.test(text[pos])) ++pos;
+  return pos;
+}
+
+// #10201 (part3-c2.test.mjs): side = consume() + 1 kills the earlier
+// receiver even when a builtin or arithmetic follows the call. Comments
+// and literals are already masked, and statement expressions are split.
+function hasEvaluatedOperandCall(text, nesting = 0) {
+  if (nesting >= 64) return true; // Match the bounded WASM expression stack.
+  if (!text.includes(')')) return false;
+  // #10201 (part3-c2): sizeof nested(consume()) also hides the arguments.
+  const calls = /(\b(?:sizeof|__alignof__|__alignof)\b|(?:\b[A-Za-z_]\w*|\]|\))(?=\s*\())\s*/g;
+  const unary = /(?:[!*~&+-]\s*)*(?:[A-Za-z_]\w*\s*)?/y;
+  const member = /(?:\.|->)\s*[A-Za-z_]\w*\s*/y;
+  const arrayType = /\s*([A-Za-z_]\w*)\b[\w\s*]*/y;
+  const pointerTail = /(?:\s|\*|(?:const|volatile|restrict|_Atomic|__restrict|__restrict__)\b)*/y;
+  const pointerType = /(?:\(\s*)+\*/y;
+  const dereferencedCast = /\s*\*\s*(?:\(\s*)+/y;
+  for (let match; (match = calls.exec(text));) {
+    const headToken = match[1];
+    // #10201: int (*fp)(char a[f()]) and (int ((*))(int))p are
+    // declarators. Skip the prototype, never its initializer or operand.
+    pointerType.lastIndex = calls.lastIndex;
+    if ((isOperandType(headToken) || /^hex_ret_(?:gp|f32x|f64x|v128x)[234]_t$/.test(headToken)) &&
+        pointerType.test(text)) {
+      let before = match.index;
+      while (before && /\s/.test(text[before - 1])) --before;
+      if (text[before - 1] === '=' || text[before - 1] === '.' || text.slice(before - 2, before) === '->') return true;
+      const params = afterCallerGroup(text, calls.lastIndex);
+      // A pointer to an array has no parameter list to skip. Scan from
+      // the opening group so bounds on either side of ')' are visited.
+      if (text[params] === '[') continue;
+      if (text[params] === '(') {
+        // A bound on the pointer array is evaluated, unlike the prototype.
+        const bound = text.indexOf('[', calls.lastIndex);
+        if (bound >= 0 && bound < params &&
+            hasEvaluatedOperandCall(text.slice(bound, params - 1).trimEnd(), nesting + 1)) return true;
+        const end = afterCallerGroup(text, params);
+        calls.lastIndex = text[end] === ')' ? end + 1 : end;
+        continue;
+      }
+    }
+    // #10201: _Generic does not evaluate the controlling expression.
+    // Calls in a potentially selected association still form barriers.
+    if (headToken === '_Generic') {
+      let pos = calls.lastIndex + 1;
+      while (pos < text.length && text[pos] !== ',' && text[pos] !== ')') {
+        pos = text[pos] === '(' || text[pos] === '[' ? afterCallerGroup(text, pos) : pos + 1;
+      }
+      calls.lastIndex = pos + 1;
+      continue;
+    }
+    if (headToken === ')') {
+      // #10201: as in paren_head, preserve (Status)(a1) immediately
+      // after an assignment, but (cb)() cannot be a cast (part3-c2).
+      let arg = calls.lastIndex + 1;
+      while (/\s/.test(text[arg])) ++arg;
+      if (text[arg] === ')') return true;
+      let before = match.index;
+      let depth = 1;
+      while (before && depth) {
+        const ch = text[--before];
+        if (ch === ')') ++depth;
+        else if (ch === '(') --depth;
+      }
+      if (depth) continue;
+      const name = text.slice(before + 1, match.index).trim();
+      while (before && /\s/.test(text[before - 1])) --before;
+      // A grouped lvalue can immediately follow a control condition.
+      if (/\b(?:if|while|for|switch)$/.test(text.slice(Math.max(0, before - 7), before))) continue;
+      if (text[before - 1] === '=' && /^[A-Za-z_]\w*$/.test(name)) continue;
+      if (/^(?:typeof|__typeof__|_Atomic)\s*\(/.test(name)) continue;
+      // Match the type words used by WASM's paren_head, including
+      // qualifiers, without treating a member access like id -> cb as a type.
+      const head = name.split(/[\s*]/, 1)[0];
+      if (name.endsWith('*') || (/^[\w\s*]+$/.test(name) && isOperandType(head))) continue;
+    }
+    if (headToken.startsWith('__hex_') || /^(?:if|while|for|switch)$/.test(headToken)) continue;
+    const postfix = /^(?:sizeof|__alignof__|__alignof)$/.test(headToken);
+    if (!postfix && !/^(?:_Atomic|alignof|_Alignof|typeof|__typeof__|__builtin_(?:constant_p|types_compatible_p|classify_type|has_attribute))$/.test(headToken)) return true;
+    // #10201: a VLA type needs its bound, but an array element does
+    // not evaluate its index. Keep scanning inside a type for nested sizeof.
+    if (headToken === 'sizeof' && text[calls.lastIndex] === '(') {
+      dereferencedCast.lastIndex = calls.lastIndex + 1;
+      const dereferenced = dereferencedCast.test(text);
+      arrayType.lastIndex = dereferenced ? dereferencedCast.lastIndex : calls.lastIndex + 1;
+      const type = arrayType.exec(text)?.[1];
+      if (type && isOperandType(type)) {
+        let end = arrayType.lastIndex;
+        // #10201: the bound in sizeof(_Atomic(int)[f()]) is evaluated.
+        if (text[end] === '(' && /\b(?:_Atomic|typeof|__typeof__)\s*$/.test(text.slice(calls.lastIndex + 1, end))) {
+          end = afterCallerGroup(text, end);
+          pointerTail.lastIndex = end;
+          pointerTail.test(text);
+          end = pointerTail.lastIndex;
+        }
+        // #10201 (part3-c2): (*[n]) measures an array of pointers.
+        // (*)[n] only needs n if the pointer is dereferenced.
+        if (text[end] === '(') {
+          pointerTail.lastIndex = end + 1;
+          pointerTail.test(text);
+          if (text.slice(end + 1, pointerTail.lastIndex).includes('*')) {
+            if (text[pointerTail.lastIndex] === '[') end = pointerTail.lastIndex;
+            else if (dereferenced && text[pointerTail.lastIndex] === ')') end = afterCallerGroup(text, end);
+          }
+        }
+        if (text[end] === '[') {
+          // #10201: in sizeof(int (*[2])[f()]) only [2] contributes
+          // to the size. Scan just the dimensions before the pointer.
+          const begin = end;
+          while (text[end] === '[') end = afterCallerGroup(text, end);
+          if (hasEvaluatedOperandCall(text.slice(begin, end), nesting + 1)) return true;
+        }
+      }
+    }
+    if (postfix) {
+      // sizeof *pointer() and sizeof (state).items[f()] consume the
+      // full unary operand, stopping before the next binary operator.
+      unary.lastIndex = calls.lastIndex;
+      if (unary.test(text)) calls.lastIndex = unary.lastIndex;
+    }
+    do {
+      if (postfix) {
+        member.lastIndex = calls.lastIndex;
+        while (member.test(text)) calls.lastIndex = member.lastIndex;
+        if (text[calls.lastIndex] !== '[' && text[calls.lastIndex] !== '(') break;
+      }
+      calls.lastIndex = afterCallerGroup(text, calls.lastIndex);
+    } while (postfix);
+  }
+  return false;
+}
+
+// Input is already masked. A comma in a call, subscript, or the middle
+// operand of ?: does not sequence two independent register assignments.
+function callerCommaOperands(text, start, end) {
+  let depth = 0, ternary = 0;
+  const parts = [];
+  for (let i = start; i < end; ++i) {
+    const ch = text[i];
+    if (ch === '(' || ch === '[') ++depth;
+    else if (ch === ')' || ch === ']') {
+      if (!depth) return null;
+      --depth;
+    } else if (!depth && ch === '?') ++ternary;
+    else if (!depth && ch === ':' && ternary) --ternary;
+    else if (!depth && !ternary && ch === ',') {
+      parts.push(text.slice(start, i).trim() + ';');
+      start = i + 1;
+    }
+  }
+  if (!parts.length || depth || ternary) return null;
+  parts.push(text.slice(start, end).trim() + ';');
+  return parts;
+}
+
+// An unbraced control header guards every operand on this line.
+function callerHasGuard(text) {
+  return /^(?:if|while|for|switch|else|do|return|goto)\b/.test(text);
+}
+
+function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null, selector = false) {
+  let intWrites = 2, fpWrites = 0; // x0 and the stub-supplied x1 are outside the method arguments.
   let maxInt = -1;
   let maxFp = -1;
-  const inspectStmt = (trimmed) => {
+  const inspectStmt = (trimmed, inline = false, operand = false) => {
+    if (trimmed.includes('*/')) return true; // unmatched end at the window boundary
+    if (selector && !inline && /[{}:]|;\s*\S/.test(trimmed)) {
+      // #10201: consume(); x0 = a1; restores the receiver but kills
+      // earlier x2. Never treat pieces of a for header as separate writes.
+      if (/\bfor\s*\(/.test(trimmed)) return true;
+      const stmts = splitCallerPrefix(trimmed, trimmed.length);
+      for (let k = stmts.length - 1; k >= 0; --k) {
+        if (inspectStmt(stmts[k], true)) return true;
+      }
+      return false;
+    }
     if (!trimmed) return false;
     if (
       trimmed === '{'
@@ -2845,71 +3106,203 @@ function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null) {
     ) {
       return true;
     }
-    // Stop at a prior call statement (direct or indirect, balanced parens), preserving x0/d0 return
-    const isPriorCall = (() => {
-      if (!trimmed.endsWith(';')) return false;
-      let p = trimmed.length - 1;
-      while (p > 0 && /\s/.test(trimmed[p - 1])) p -= 1;
-      if (p === 0 || trimmed[p - 1] !== ')') return false;
-      p -= 1;
-      let depth = 1;
-      while (p > 0 && depth > 0) {
-        p -= 1;
-        if (trimmed[p] === ';') return false;
-        if (trimmed[p] === ')') depth += 1;
-        else if (trimmed[p] === '(') depth -= 1;
-      }
-      if (depth !== 0) return false;
-      while (p > 0 && /\s/.test(trimmed[p - 1])) p -= 1;
-      if (p === 0) return false;
-      if (trimmed[p - 1] === ')') {
-        let q = p - 1;
-        let pd = 1;
-        let hasFnPtr = false;
-        while (q > 0 && pd > 0) {
-          q -= 1;
-          if (trimmed[q] === ')') pd += 1;
-          else if (trimmed[q] === '(') pd -= 1;
-          if (q + 2 < p && trimmed[q] === '(' && trimmed[q + 1] === '*') hasFnPtr = true;
+    // #10201 (part3-c2.test.mjs): only a completed statement can
+    // establish x0/d0, including when the call starts on the next line.
+    if (!trimmed.endsWith(';')) return false;
+    // #10201: sequence each comma operand independently, including
+    // x2 = consume() + 1, side = 0. Calls only kill earlier writes.
+    if (!operand && trimmed.includes(',') && !callerHasGuard(trimmed)) {
+      let parts = callerCommaOperands(trimmed, 0, trimmed.length - 1);
+      const lhs = !parts && selector && /\)\s*;$/.test(trimmed) && /^([A-Za-z_]\w*)\s*=\s*\(/.exec(trimmed);
+      if (lhs) parts = callerCommaOperands(trimmed, lhs[0].length, trimmed.lastIndexOf(')'));
+      if (parts) {
+        if (lhs) inspectStmt(lhs[1] + ' = ();', true);
+        for (let i = parts.length - 1; i >= 0; --i) {
+          if (inspectStmt(parts[i], true, Boolean(lhs))) return true;
         }
-        return hasFnPtr;
+        return false;
       }
-      if (trimmed.includes('__hex_')) return false;
-      return /[A-Za-z_][A-Za-z0-9_]*$/.test(trimmed.slice(0, p));
-    })();
+    }
+    if (/^extern\b[^=[;]*;$/.test(trimmed)) return false;
+    const isPriorCall = hasEvaluatedOperandCall(trimmed);
     if (isPriorCall) {
-      if (/^x0\s*=(?!=)/.test(trimmed) && maxInt < 0) maxInt = 0;
-      if (/^d0\s*=(?!=)/.test(trimmed) && maxFp < 0) maxFp = 0;
-      return true;
+      // The RHS call clobbers earlier writes, not its own destination.
+      // As in WASM, require a subsequent receiver for non-return registers.
+      if (!operand && !(intWrites & 1) && !/^[xd]0\s*=(?!=)/.test(trimmed)) return true;
     }
     const xm = trimmed.match(/^x([0-7])\s*=(?!=)/);
     if (xm) {
       const k = Number(xm[1]);
+      intWrites |= 1 << k;
       if (k > maxInt) maxInt = k;
-      return false;
+      return isPriorCall;
     }
     const dm = trimmed.match(/^d([0-7])\s*=(?!=)/);
     if (dm) {
       const k = Number(dm[1]);
+      fpWrites |= 1 << k;
       if (k > maxFp) maxFp = k;
     }
-    return false;
+    return isPriorCall;
   };
-  const inlineStmts = extractInlinePrefixStmts(lines[lineIdx], callMarker);
+  // #10201: mask the bounded prefix in source order so a block comment
+  // can span lines. As in WASM, the extra 16 lines only establish lexical
+  // context. Locate the marker before masking its argument comments.
+  const prior = [];
+  for (let i = Math.max(0, lineIdx - 32); i < lineIdx; ++i) prior.push(lines[i]);
+  const pos = callMarker ? lines[lineIdx]?.indexOf(callMarker) : -1;
+  prior.push(pos > 0 ? lines[lineIdx].slice(0, pos) : '');
+  let code = prior.some(line => /["'/]/.test(line))
+    ? maskCCodeForUnkScan(prior.join('\n')).split('\n') : prior;
+  // #10201 (part3-c2.test.mjs): resolve 1 + (Status)(a2) only
+  // after a visible simple typedef. Keep (cb)(a2) as an indirect call.
+  if (code.some(line => line.includes('typedef'))) {
+    const aliases = [];
+    const tokens = /\btypedef\s+[A-Za-z_]\w*\s+([A-Za-z_]\w*)\s*;|\*(?=\s*(?:(?:const|volatile|restrict|_Atomic)\b\s*|\(\s*)*([A-Za-z_]\w*)\s*\))|\(\s*([A-Za-z_]\w*)\s*\)(?=\s*\()|(\b[A-Za-z_]\w*)(?=\s*[=;,])|[{}()]/g;
+    const outerParens = [];
+    let level = 0, parens = 0;
+    const hide = id => {
+      for (const alias of aliases) if (alias.name === id && !alias.hidden) alias.hidden = level + 1;
+    };
+    code = code.join('\n').replace(tokens, (token, name, pointer, cast, declarator, offset, source) => {
+      if (declarator && !parens) {
+        let i = offset - 1;
+        while (i >= 0 && /\s/.test(source[i])) --i;
+        if (source[i] !== '.' && source[i] !== '>') hide(declarator);
+      }
+      if (token === '(') ++parens;
+      if (token === ')' && parens) --parens;
+      if (pointer) {
+        // Ignore grouping around the declarator, but keep prototype scope.
+        let groups = 0;
+        for (let i = offset - 1; i >= 0 && groups < parens; --i) {
+          if (source[i] === '(') ++groups;
+          else if (!/\s/.test(source[i])) break;
+        }
+        if (groups === parens) hide(pointer);
+      }
+      if (name && aliases.length < 32 && !aliases.some(a => a.level === level && a.name === name)) {
+        aliases.push({ name, level, hidden: 0 });
+      }
+      if (token === '{') {
+        outerParens.push(parens);
+        parens = 0;
+        ++level;
+      }
+      if (token === '}') {
+        parens = outerParens.pop() ?? 0;
+        while (aliases.length && aliases[aliases.length - 1].level >= level) aliases.pop();
+        for (const alias of aliases) if (alias.hidden > level) alias.hidden = 0;
+        --level;
+      }
+      // Only the type category matters here. Preserve the line window.
+      return cast && aliases.some(alias => alias.name === cast && !alias.hidden) ? token.replace(cast, 'int') : token;
+    }).split('\n');
+  }
+  if (code.some(line => line.includes('}'))) {
+    let source = code.join('\n');
+    // #10201 (part3-c2.test.mjs): sizeof(({ consume(); 3; })) must
+    // reach neither the brace splitter nor the body scanner. A call in
+    // a size-dependent VLA bound is still an evaluated barrier.
+    const query = /\b(?:sizeof|__alignof__|__alignof|_Alignof|alignof|typeof|__typeof__|__builtin_constant_p)\s*\(/g;
+    let from = 0, masked = '';
+    for (let m; (m = query.exec(source));) {
+      const end = afterCallerGroup(source, query.lastIndex - 1);
+      query.lastIndex = end;
+      const group = source.slice(m.index, end);
+      if (!group.includes('{') || !group.trimEnd().endsWith(')') || hasEvaluatedOperandCall(group)) continue;
+      masked += source.slice(from, m.index) + '0' + group.replace(/[^\n]/g, ' ');
+      from = end;
+    }
+    if (from) source = masked + source.slice(from);
+    // Unwrap innermost unconditional bodies first. The outer assignment
+    // completes after the body. Keep the same nesting bound as WASM.
+    for (let depth = 0; selector && depth < 64; ++depth) {
+      const next = source.replace(
+        /(?:^|(?<=[;{}]))(\s*(?:([A-Za-z_]\w*)\s*=\s*)?\(\s*\{)([^{}]*)\}(\s*\)\s*)[;,]/g,
+        (whole, open, lhs, body, close) => {
+          if (/\bgoto\b/.test(body)) return whole;
+          // Only the final assignment is certain after conditional statements.
+          const inner = /\b(?:if|for|while|switch)\b/.test(body) ? '{}' + body.replace(/[^\n]/g, ' ') : body;
+          return open.replace(/[^\n]/g, ' ') + inner + close.replace(/[^\n]/g, ' ') + (lhs ? lhs + ' = ();' : ';');
+        },
+      );
+      if (source === next) break;
+      source = next;
+    }
+    code = source.split('\n');
+  }
+  // As in WASM, a newline inside parentheses does not complete a
+  // call or a prototype. Keep the original evidence window and do
+  // not join across the boundaries of statement expressions.
+  let openParens = 0;
+  for (let i = Math.max(0, code.length - 17); i < code.length; ++i) {
+    for (const ch of code[i]) {
+      if (ch === '(') ++openParens;
+      else if (ch === ')' && openParens) --openParens;
+      else if (ch === '{' || ch === '}') openParens = 0;
+    }
+    if (openParens && i + 1 < code.length) {
+      code[i + 1] = code[i] + ' ' + code[i + 1];
+      code[i] = '';
+      openParens = 0;
+    }
+  }
+  // #10201: the first assignment after an unbraced guard can be skipped.
+  // Mask only that destination, keeping call barriers and subsequent writes.
+  let atBoundary = true;
+  for (let i = 0; i < code.length; ++i) {
+    const line = code[i].trim();
+    if (!line) continue;
+    // Labels alone preserve the preceding boundary, including when
+    // the guard or label lies just outside the 16 lines of evidence.
+    const labels = /^(?:(?:case\b[^:]*|[A-Za-z_]\w*)\s*:\s*)*/.exec(line)[0];
+    if (labels.length === line.length) continue;
+    // A skipped assignment can also skip the entire comma chain.
+    // Use a non-identifier so the chain cannot supply a result.
+    if (!atBoundary) code[i] = labels + '?' + line.slice(labels.length);
+    // Carry a direct assignment chain across a line-ending comma,
+    // while retaining the guard of a conditional chain.
+    if (line.endsWith(',') && !callerHasGuard(line)) {
+      // An argument separator in f(a1,\n x0 = make()) is not a
+      // sequence point. The outer call can still clobber x0.
+      // A group opened directly after '=' can also sequence operands.
+      // Stop admitting it when that group closes, even if a call follows.
+      let depth = 0;
+      let grouped = /^[A-Za-z_]\w*\s*=\s*\(/.test(line);
+      for (const ch of line) {
+        if (ch === '(' || ch === '[') ++depth;
+        else if (ch === ')' || ch === ']') {
+          if (--depth === 0) grouped = false;
+        }
+      }
+      // Reassemble the RHS once, preserving its destination and the
+      // 16-line evidence window. The operand scan handles both layouts.
+      if ((!depth || (grouped && depth === 1)) && atBoundary && i >= code.length - 17 && i + 1 < code.length) {
+        code[i + 1] = line + code[i + 1];
+        code[i] = '';
+        continue;
+      }
+    }
+    atBoundary = /[;{}]$/.test(line) || /[;{}]\s*(?:case\b[^:]*|[A-Za-z_]\w*)\s*:$/.test(line);
+  }
+  const prefix = code.pop() || '';
+  const inlineStmts = splitCallerPrefix(prefix, prefix.length);
   let stopped = false;
   for (let k = inlineStmts.length - 1; k >= 0; k -= 1) {
-    if (inspectStmt(inlineStmts[k])) { stopped = true; break; }
+    if (inspectStmt(inlineStmts[k], true)) { stopped = true; break; }
   }
   if (!stopped) {
-    const stopLine = Math.max(0, lineIdx - 16);
-    for (let i = lineIdx - 1; i >= stopLine; i -= 1) {
-      if (inspectStmt(lines[i].trim())) break;
+    const stopLine = Math.max(0, code.length - 16);
+    for (let i = code.length - 1; i >= stopLine; i -= 1) {
+      if (inspectStmt(code[i].trim())) break;
     }
   }
   return {
     intCount: maxInt >= 0 ? maxInt + 1 : 0,
     fpCount: maxFp >= 0 ? maxFp + 1 : 0,
     found: maxInt >= 0 || maxFp >= 0,
+    ...(selector && { receiverWritten: Boolean(intWrites & 1), contiguous: !((intWrites | 1) & ((intWrites | 1) + 1)) && !(fpWrites & (fpWrites + 1)) }),
   };
 }
 
@@ -3092,6 +3485,10 @@ function scanArm64EntryArgRegsJs(bytes) {
       if (op23_25 === 6 || op23_25 === 7) {
         // Bitfield / Extract
         markReadInt(rn);
+        // C2-002: BFI/BFXIL merge into Rd (tests/decompiler/part3-c2.test.mjs).
+        const sf = w >>> 31;
+        if ((w & 0x7f800000) === 0x33000000 && sf === ((w >>> 22) & 1)
+            && (sf || !(w & 0x00208000))) markReadInt(rd);
         if (op23_25 === 7) markReadInt(rm);
         markWriteInt(rd);
         decoded += 1;
@@ -3114,6 +3511,33 @@ function scanArm64EntryArgRegsJs(bytes) {
       const isFp = ((w >>> 26) & 1) === 1;
       const op28_29 = (w >>> 28) & 0x03;
       const op23_25 = (w >>> 23) & 0x07;
+      // C2-003: LDR literal writes Rt, PRFM does not. Match arm64_insn_bits.hpp
+      // for LSE and authenticated loads sharing size/opc (tests/decompiler/part3-c2.test.mjs).
+      if ((w & 0x3b000000) === 0x18000000 && (w >>> 30) !== 3) {
+        if (isFp) markWriteFp(rd);
+        else markWriteInt(rd);
+        decoded += 1;
+        continue;
+      }
+      if ((w & 0x3f200c00) === 0x19000000) { // LDAPUR / STLUR
+        const size = w >>> 30, opc = (w >>> 22) & 3;
+        if (!(opc === 2 && size === 3) && !(opc === 3 && size >= 2)) {
+          markReadInt(rn);
+          if (opc === 0) markReadInt(rd);
+          else markWriteInt(rd);
+        }
+        decoded += 1;
+        continue;
+      }
+      const lse = (w & 0x3f200c00) === 0x38200000 && ((w >>> 12) & 15) <= 8;
+      if (lse || ((w & 0xff200400) >>> 0) === 0xf8200400 ||
+          (w & 0x3ffffc00) === 0x38bfc000 || ((w & 0xbffffc00) >>> 0) === 0x99c00800) {
+        markReadInt(rn);
+        if (lse) markReadInt(rm);
+        markWriteInt(rd);
+        decoded += 1;
+        continue;
+      }
       // LDP / STP
       if ((op28_29 === 2) && (op23_25 <= 3 || op23_25 === 5)) {
         const isLoad = ((w >>> 22) & 1) === 1;
@@ -3141,7 +3565,7 @@ function scanArm64EntryArgRegsJs(bytes) {
         if (isStore) {
           if (isFp) markReadFp(rd);
           else markReadInt(rd);
-        } else {
+        } else if (isFp || size !== 3 || opc !== 2) { // exclude PRFM / PRFUM
           if (isFp) markWriteFp(rd);
           else markWriteInt(rd);
         }
@@ -3153,7 +3577,16 @@ function scanArm64EntryArgRegsJs(bytes) {
     if ((op0 & 0x07) === 0x05) {
       const op21_24 = (w >>> 21) & 0x0F;
       const op28 = (w >>> 28) & 1;
-      if (op28 === 1 && (op21_24 & 0x08) === 0x08) {
+      // C2-001: REV and CCMP immediate have no Rm, CCMP sets flags only.
+      // See tests/decompiler/part3-c2.test.mjs.
+      const unaryOp = (w >>> 10) & 63;
+      if ((w & 0x3fe00410) === 0x3a400000) {
+        markReadInt(rn);
+        if (!(w & 0x800)) markReadInt(rm);
+      } else if ((w & 0x7fff0000) === 0x5ac00000 && unaryOp <= 5 && (unaryOp !== 3 || (w >>> 31))) {
+        markReadInt(rn);
+        markWriteInt(rd);
+      } else if (op28 === 1 && (op21_24 & 0x08) === 0x08) {
         // 3-source (MADD/MSUB/SMADDL/UMADDL)
         markReadInt(rn);
         markReadInt(rm);
@@ -4357,10 +4790,10 @@ function replaceVoidTailReturnJs(text, oldCall, newCall, tailRetStmt) {
         src.startsWith('return', i) &&
         isWs(src[i + 6])) {
       let p = i + 6;
-      while (p < src.length && (src[p] === ' ' || src[p] === '\t')) p += 1;
+      while (p < src.length && isWs(src[p])) p += 1;
       if (src.startsWith(cleanOld, p)) {
         let q = p + cleanOld.length;
-        while (q < src.length && (src[q] === ' ' || src[q] === '\t')) q += 1;
+        while (q < src.length && isWs(src[q])) q += 1;
         if (q < src.length && src[q] === ';') {
           let wrap = false;
           if (lineHasCode && lineCodeLo < i) {
@@ -4371,11 +4804,13 @@ function replaceVoidTailReturnJs(text, oldCall, newCall, tailRetStmt) {
           let indentEnd = lineStart;
           while (indentEnd < i && (src[indentEnd] === ' ' || src[indentEnd] === '\t')) indentEnd += 1;
           const indent = src.slice(lineStart, indentEnd);
-          if (wrap) {
-            out += `{\n${indent}  ${cleanNew};\n${indent}  ${cleanRet}\n${indent}}`;
-          } else {
-            out += `${cleanNew};\n${indent}${cleanRet}`;
-          }
+          // C2-CAND-004: no extra indentation after an empty tail
+          // (tests/decompiler/part3-c2.test.mjs).
+          const pad = wrap ? indent + '  ' : indent;
+          if (wrap) out += '{\n' + pad;
+          out += cleanNew + ';';
+          if (cleanRet) out += '\n' + pad + cleanRet;
+          if (wrap) out += '\n' + indent + '}';
           recordCode(q);
           i = q + 1;
           continue;
@@ -6897,6 +7332,8 @@ export function postprocessWasmGeneralC(text, { autoWasm = false, baseAddr = 0n,
       }
 
       const outLines = out.split('\n');
+      let selectorLines;
+      let includedSelectorLocals = false;
       for (const hex of remainingHexes) {
         const callAddr = BigInt(`0x${hex}`);
         const isSelfCall = baseAddr > 0n && callAddr === baseAddr && Boolean(outerName);
@@ -6917,6 +7354,7 @@ export function postprocessWasmGeneralC(text, { autoWasm = false, baseAddr = 0n,
         // Priority 2: Self call, knownCallSignature whitelist, 0-colon objc_msgSend$<sel>, or callee entry scan
         let argSpec = null;
         let resolvedWrapperSym = null;
+        const abi = lookupCallAbiWasm(rawSym);
         if (isSelfCall && outerSigM) {
           const pStr = outerSigM[3].trim();
           const params = (!pStr || pStr === 'void') ? [] : pStr.split(',').map((s) => s.trim());
@@ -6929,7 +7367,6 @@ export function postprocessWasmGeneralC(text, { autoWasm = false, baseAddr = 0n,
           argSpec = { intCount, fpCount, proven: true };
         } else {
           if (typeof rawSym === 'string' && rawSym) {
-            const abi = lookupCallAbiWasm(rawSym);
             if (
               abi
               && !abi.isVariadic
@@ -6938,7 +7375,7 @@ export function postprocessWasmGeneralC(text, { autoWasm = false, baseAddr = 0n,
               && (abi.fixedIntArgs > 0 || abi.isVoidReturn || abi.isInLibcSpecs || abi.isStdDeclared)
             ) {
               argSpec = { intCount: abi.fixedIntArgs, fpCount: 0, proven: true, retVoid: abi.isVoidReturn };
-            } else if (/^_?objc_msgSend\$([A-Za-z_][A-Za-z0-9_]*)$/.test(rawSym.trim())) {
+            } else if (abi?.isObjcMsgSendStub && !rawSym.includes(':')) {
               const bareNeedle = `sub_${hex}(/* arguments unknown */)`;
               let sawX8Write = false;
               for (let li = 0; li < outLines.length; li += 1) {
@@ -6948,14 +7385,10 @@ export function postprocessWasmGeneralC(text, { autoWasm = false, baseAddr = 0n,
                   break;
                 }
               }
-              if (!sawX8Write) {
-                argSpec = { intCount: 1, fpCount: 0, proven: true };
-              } else {
-                hasUnprovenCallArgs = true;
-              }
+              if (sawX8Write) hasUnprovenCallArgs = true;
             }
           }
-          if (!argSpec) {
+          if (!argSpec && !abi?.isObjcMsgSendStub) {
             const argRegCache = getCalleeArgRegCache(fileBytes);
             const argCacheKey = callAddr.toString(16);
             let scanned = argRegCache && argRegCache.has(argCacheKey) ? argRegCache.get(argCacheKey) : undefined;
@@ -6993,25 +7426,60 @@ export function postprocessWasmGeneralC(text, { autoWasm = false, baseAddr = 0n,
           }
         }
 
-        const isObjcMsgSendStub = typeof rawSym === 'string' && /^_?objc_msgSend(?:Super2?)?\$/.test(rawSym);
         const hasProvenTargetSym = Boolean(cName || resolvedWrapperSym);
 
         // Priority 3: Caller-side defined argument registers before call site
+        const selectorArity = abi?.isObjcMsgSendStub ? rawSym.split(':').length - 1 : null;
         if (!argSpec || argSpec.isTailThunk) {
           const bareNeedle = `sub_${hex}(/* arguments unknown */)`;
           let bestInt = argSpec ? argSpec.intCount : 0;
           let bestFp = argSpec ? argSpec.fpCount : 0;
           let foundCaller = false;
+          let ambiguousSelector = false;
+          let missingReceiver = false;
           for (let li = 0; li < outLines.length; li += 1) {
             if (!outLines[li].includes(bareNeedle)) continue;
-            const inferred = inferCallerDefinedArgRegs(outLines, li, bareNeedle);
+            // #10201 (tests/decompiler/part3-c2.test.mjs): uint64 x2 = a3;
+            // forwards x2 to $foo:. Present these parameter copies as writes
+            // to the caller scanner, keeping synthetic zero initializers out.
+            if (abi?.isObjcMsgSendStub) {
+              selectorLines ??= outLines.map(line => line.replace(
+                /^(\s*)uint64(?:_t)?\s+(?=x[0-7]\s*=\s*a[1-8]\s*;)/, '$1'));
+            }
+            const inferred = inferCallerDefinedArgRegs(abi?.isObjcMsgSendStub ? selectorLines : outLines, li, bareNeedle, selectorArity !== null);
+            if (selectorArity !== null) {
+              // #10201 (part3-c2): a later x3 write does not prove x2.
+              // One replacement is shared by every site for this target.
+              // Keep only the receiver if any site lacks compatible evidence.
+              const gp = Math.max(0, inferred.intCount - 2);
+              // #10201: a selector determines the count, not the interleaving
+              // of integer and FP arguments. Do not manufacture a zero receiver.
+              // Legacy counts identify x0 only when it is the highest
+              // written GP register. A higher write never proves x0.
+              const receiver = inferred.receiverWritten ?? (inferred.found && inferred.intCount === 1);
+              const contiguous = inferred.contiguous ?? (gp <= 1 && inferred.fpCount <= 1);
+              if (!receiver) missingReceiver = true;
+              if (selectorArity === 0) { bestInt = 1; foundCaller = true; continue; }
+              if (!contiguous || (gp && inferred.fpCount) || gp + inferred.fpCount !== selectorArity ||
+                  (foundCaller && inferred.fpCount !== bestFp) ||
+                  outLines[li].indexOf(bareNeedle) !== outLines[li].lastIndexOf(bareNeedle)) {
+                ambiguousSelector = true;
+              }
+            }
             if (inferred.found) {
               foundCaller = true;
               if (inferred.intCount > bestInt) bestInt = inferred.intCount;
               if (inferred.fpCount > bestFp) bestFp = inferred.fpCount;
             }
           }
-          if (foundCaller) {
+          if (missingReceiver) {
+            hasUnprovenCallArgs = true;
+            continue;
+          }
+          if (ambiguousSelector) {
+            argSpec = { intCount: 1, fpCount: 0, proven: false };
+            hasUnprovenCallArgs = true;
+          } else if (foundCaller) {
             // Resolved external symbol (.plt / shared lib / 1-2 hop wrapper to __stubs) with concrete caller-set arg regs
             argSpec = { intCount: bestInt, fpCount: bestFp, proven: hasProvenTargetSym };
             if (!hasProvenTargetSym) hasUnprovenCallArgs = true;
@@ -7022,12 +7490,32 @@ export function postprocessWasmGeneralC(text, { autoWasm = false, baseAddr = 0n,
         }
 
         if (!argSpec) continue;
+        // #10201: even without caller evidence the stub takes a receiver.
+        // Do not certify the unknown method arguments (part3-c2.test.mjs).
+        if (abi?.isObjcMsgSendStub) {
+          argSpec.intCount = Math.max(argSpec.intCount, abi.fixedIntArgs);
+          // A zero-argument selector can still follow local register writes.
+          if (!includedSelectorLocals) {
+            // #10201 (part3-c2.test.mjs): injecting uint64 x7 for x7()
+            // shadows the function, even when its prototype is in scope.
+            const code = maskCCodeForUnkScan(out);
+            const callees = new Set();
+            for (const [, name] of code.matchAll(/\b([xd][0-7])\s*\(/g)) callees.add(name);
+            for (const [reg] of code.matchAll(/\b[xd][0-7]\b/g)) {
+              if (!callees.has(reg)) extraRegs.add(reg);
+            }
+            includedSelectorLocals = true;
+          }
+        }
 
         const targetName = cName || `sub_${hex}`;
         const callArgs = [];
         const paramTypes = [];
         for (let k = 0; k < argSpec.intCount; k += 1) {
-          if (isObjcMsgSendStub && k === 1) continue;
+          // #10201 (tests/decompiler/part3-c2.test.mjs): after x2 = x1,
+          // imp___stubs___objc_msgSend$foo: takes (x0, x2). The stub
+          // supplies x1, but the earlier read still needs uint64 x1 = a2.
+          if (abi?.isObjcMsgSendStub && k === 1) continue;
           callArgs.push(`x${k}`);
           paramTypes.push('uint64');
           extraRegs.add(`x${k}`);
@@ -8733,7 +9221,13 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
       }
       const trimmed = typeof rawSym === 'string' ? rawSym.trim() : '';
       if (!trimmed) return '';
-      const baseSym = trimmed.replace(/@[A-Za-z0-9_.-]+$/, '');
+      let baseSym = trimmed.replace(/@[A-Za-z0-9_.-]+$/, '');
+      // #10201 (decompile-engine-field.test.mjs): stripping @GLIBC_2.17
+      // from imp___stubs___objc_msgSend$foo@GLIBC_2.17 would turn an
+      // ordinary call into a selector stub and discard its x1 argument.
+      if (baseSym !== trimmed && isObjcMsgSendStubName(baseSym)) {
+        baseSym = baseSym.replace(/[$:]/g, '_');
+      }
       if (!/^[A-Za-z_$~][A-Za-z0-9_$:<>~]*$/.test(baseSym)) return null;
       return baseSym;
     }

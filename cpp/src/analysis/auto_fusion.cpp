@@ -26,7 +26,8 @@ bool valid(double* p, unsigned bytes) {
 }
 double min(double a, double b) { return a < b ? a : b; }
 double max(double a, double b) { return a > b ? a : b; }
-double unit(double a) { return min(1, max(0, a)); }
+// C9-002 (tests/wasm-auto-fusion.test.mjs): NaN cannot be a probability.
+double unit(double a) { return a >= 0 ? min(1, a) : 0; }
 double count(double a, double fallback) { return __builtin_isfinite(a) && a >= 0 ? a : fallback; }
 bool index_ok(double v, double bound) { return v >= 0 && v < bound && v == __builtin_floor(v); }
 
@@ -40,15 +41,22 @@ void stable_order(unsigned* order, unsigned n, Before before) {
   }
 }
 
-double calibrate(double score, const double* pts, unsigned n) {
-  if (!n) return score;
-  if (score <= pts[0]) return unit(pts[1]);
-  for (unsigned i = 2; i < 2*n; i += 2) {
-    if (score > pts[i]) continue;
-    double t = (score - pts[i-2]) / max(1e-12, pts[i] - pts[i-2]);
-    return unit(pts[i-1] + (pts[i+1] - pts[i-1]) * t);
+// C9-002 (tests/wasm-auto-fusion.test.mjs). Match validCalibrationPoints
+// without sorting the shared curve. A NaN in either coordinate discards
+// that pair. Stable ties use the last lower and first upper observation.
+double calibrate(double score, const double* pts, unsigned n, bool& calibrated) {
+  const double *lo = nullptr, *hi = nullptr;
+  for (unsigned i = 0; i < n; ++i, pts += 2) {
+    if (!__builtin_isfinite(pts[0]) || !__builtin_isfinite(pts[1])) continue;
+    if (pts[0] < score) {
+      if (!lo || pts[0] >= lo[0]) lo = pts;
+    } else if (!hi || pts[0] < hi[0]) hi = pts;
   }
-  return unit(pts[2*n-1]);
+  calibrated = lo || hi;
+  if (!lo) return hi ? unit(hi[1]) : score;
+  if (!hi) return unit(lo[1]);
+  const double t = (score - lo[0]) / max(1e-12, hi[0] - lo[0]);
+  return unit(lo[1] + (hi[1] - lo[1]) * t);
 }
 
 // The compact lane interns source and correlation strings across the packet.
@@ -181,7 +189,8 @@ bool fuse(double* p, unsigned n, unsigned m, unsigned tokens,
     r[MergeFactor] = exp(r[MergeSum]);
   }
   p[3] = 1 / (1 + exp(-p[2]));
-  p[4] = calibrate(p[3], curve ? curve : row(n), m);
+  bool calibrated;
+  p[4] = calibrate(p[3], curve ? curve : row(n), m, calibrated);
   p[5] = verified;
   p[6] = id;
   p[7] = 0.2 + 0.8 * unit(id / log(10));
@@ -192,7 +201,7 @@ bool fuse(double* p, unsigned n, unsigned m, unsigned tokens,
   p[10] = mask;
   // REG-AUTO-FUSION-BATCH. Keep the displayed number of independent
   // groups tied to precisely the same net-positive mask as the verdict.
-  p[51] = 0x100 + __builtin_popcount(mask) + (m ? 8 : 0);
+  p[51] = 0x100 + __builtin_popcount(mask) + (calibrated ? 8 : 0);
   p[11] = __builtin_floor(p[2]*100 + 0.5)/100;
   p[12] = p[4] >= 0.85 ? 4 : p[4] >= 0.5 ? 3 : p[4] >= 0.15 ? 2 : 1;
   p[13] = min(3, p[12]);
@@ -271,16 +280,22 @@ bool compact_fusion(double* p, unsigned words, unsigned count, unsigned input) {
 }
 
 void decide(double* p) {
-  const double margin = p[1] ? p[0] - p[2] : __builtin_inf();
-  const double prob = p[3];
+  // C9-001 (tests/wasm-auto-fusion.test.mjs). NaN bypasses both '<'
+  // gates. Match verdictForFusions: invalid odds give no separation,
+  // while a finite top without a runner-up still has infinite margin.
+  const double margin = !__builtin_isfinite(p[0]) || (p[1] && !__builtin_isfinite(p[2]))
+      ? -__builtin_inf() : p[1] ? p[0] - p[2] : __builtin_inf();
+  const double prob = p[3] >= 0 && p[3] <= 1 ? p[3] : 0;
+  const bool identifying = __builtin_isfinite(p[4]) && p[4] > 0;
+  const bool verified = __builtin_isfinite(p[5]) && p[5] > 0;
   const unsigned mask = unsigned(p[6]), groups = __builtin_popcount(mask);
   const bool trusted = p[7] && mask == ((1u<<metadata) | (1u<<structural)) && !p[10];
-  unsigned missing = (!(p[4] > 0) ? 1 : 0) | (!(p[5] > 0) ? 2 : 0) | (groups < 3 ? 4 : 0)
+  unsigned missing = (!identifying ? 1 : 0) | (!verified ? 2 : 0) | (groups < 3 ? 4 : 0)
     | (prob < 0.99 ? 8 : 0) | (margin < log(20) ? 16 : 0) | (p[8] ? 32 : 0);
   unsigned v = !missing ? 3
     : prob >= 0.85 && margin >= log(4) && (groups >= 3 || trusted) ? 2
     : prob >= 0.35 || (p[1] && margin < log(4) && prob >= 0.05) ? 1 : 0;
-  if (!(p[4] > 0) && v > 1) v = 1;
+  if (!identifying && v > 1) v = 1;
   if (p[9] >= 0 && v) {
     if (p[9] < v) v = unsigned(p[9]);
     missing |= 64;

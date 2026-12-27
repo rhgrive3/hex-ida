@@ -701,18 +701,24 @@ test('W3-L4: MUST NOT fold if/else assignment into ternary when RHS has side eff
 });
 
 test('W3-L4: converts proven do-while (constant bound and guarded) to for loop', () => {
-  const constBound = recsFrom([
+  const constBound = arg => recsFrom([
     '    v1 = 0;',
     '    do {',
-    '        work(v1);',
+    `        work(${arg});`,
     '        ++v1;',
     '    } while (v1 != 10);',
   ]);
-  const out1 = structureLoops(constBound);
+  // #10201: an untyped counter may be volatile. Even testing zero adds a read.
+  assert.equal(structureLoops(constBound('v1')), null);
+  assert.equal(structureLoops(constBound('+v1')), null);
+  const sig = { params: new Map([['v1', 'int32_t']]) };
+  // #10201: work(v1) can declare v1 even when the outer counter is typed.
+  assert.equal(structureLoops(constBound('v1'), { sig }), null);
+  const out1 = structureLoops(constBound('+v1'), { sig });
   assert.ok(out1, 'expected constant-bound do-while -> for');
   assert.equal(formatRecs(out1), [
     '    for (v1 = 0; v1 != 10; ++v1) {',
-    '        work(v1);',
+    '        work(+v1);',
     '    }',
   ].join('\n'));
 
@@ -726,9 +732,108 @@ test('W3-L4: converts proven do-while (constant bound and guarded) to for loop',
     '        ++i;',
     '    } while (i < n);',
   ]);
-  const out2 = structureLoops(guarded);
+  // #10201: an unknown n could be NaN. Then n <= 0 is false and the
+  // original runs once, while the added pre-test 0 < n would skip the body.
+  assert.equal(structureLoops(guarded, { _engine: 'wasm' }), null);
+  assert.equal(structureLoops(guarded, { sig: { params: new Map([['i', 'int32_t']]) } }), null);
+  const out2 = structureLoops(guarded, { sig: { params: new Map([['n', 'int32_t'], ['i', 'int32_t']]) } });
   assert.ok(out2, 'expected guarded do-while -> for');
   assert.match(formatRecs(out2), /for \(i = 0; i < n; \+\+i\) \{/);
+});
+
+test('#10201 public structureLoops preserves the first iteration across case labels', () => {
+  const input = recsFrom([
+    '    switch (x) {',
+    '        case 0:',
+    '            work(7);',
+    '            uint8_t i;',
+    '        case 1:',
+    '            i = 256;',
+    '            do {',
+    '                work(i);',
+    '                ++i;',
+    '            } while (i != 0);',
+    '            break;',
+    '    }',
+    '    return 0;',
+  ]);
+  const sig = { params: new Map([['i', 'uint32_t'], ['x', 'int']]) };
+  for (const opts of [{}, { _engine: 'wasm' }, { _engine: 'js' }]) {
+    assert.equal(structureLoops(input, opts), null);
+    const out = structureLoops(input, { ...opts, sig });
+    assert.equal(formatRecs(out ?? input), formatRecs(input));
+    assert.match(formatRecs(out ?? input), /case 1:\s+i = 256;\s+do \{/);
+  }
+});
+
+test('#10201 public loop proof declines C11 brace digraphs outside the do body', () => {
+  const input = recsFrom([
+    '    if (x) <%',
+    '        uint32_t i;',
+    '    %>',
+    '    i = 256;',
+    '    do {',
+    '        work(+i);',
+    '        ++i;',
+    '    } while (i != 0);',
+  ]);
+  const sig = { params: new Map([['i', 'volatile uint8_t'], ['x', 'int']]) };
+  assert.equal(structureLoops(input, { _engine: 'wasm', sig }), null);
+  assert.equal(structureLoops(input, { sig }), null);
+});
+
+test('#10201 moving a do step must preserve the counter binding and body-local operands', () => {
+  const loop = (decl, step) => recsFrom([
+    '    uint8_t i;',
+    '    i = 1;',
+    '    do {',
+    '        ' + decl,
+    '        work(+i);',
+    '        ' + step,
+    '    } while (i != 0);',
+    '    return i;',
+  ]);
+  for (const opts of [{}, { _engine: 'wasm' }]) {
+    assert.equal(structureLoops(loop('uint8_t i = 2;', '--i;'), opts), null);
+    assert.equal(structureLoops(loop('int delta = 1;', 'i -= delta;'), opts), null);
+  }
+});
+
+test('#10201 a call-shaped declarator can bind the counter inside a do loop', () => {
+  for (const decl of ['counter_t (i);', 'counter_t(i);', 'counter_t ((i));']) {
+    const input = recsFrom([
+      '    int32_t i;',
+      '    int32_t *p;',
+      '    i = 2;',
+      '    do {',
+      '        p = &i;',
+      '        ' + decl,
+      '        i = 7;',
+      '        work(p, i);',
+      '        --i;',
+      '    } while (i != 0);',
+      '    return i;',
+    ]);
+    assert.equal(structureLoops(input), null);
+    assert.equal(structureLoops(input, { _engine: 'wasm' }), null);
+  }
+});
+
+test('#10201 a signed counter plus 1U must keep unsigned arithmetic at INT32_MAX', () => {
+  const input = recsFrom([
+    '    int32_t i;',
+    '    i = 2147483647;',
+    '    do {',
+    '        work(+i);',
+    '        i = i + 1U;',
+    '    } while (i > 0);',
+    '    return i;',
+  ]);
+  for (const opts of [{}, { _engine: 'wasm' }]) {
+    const text = formatRecs(structureLoops(input, opts) ?? input);
+    assert.match(text, /i = i \+ 1U/);
+    assert.doesNotMatch(text, /\+\+i/);
+  }
 });
 
 test('W3-L4: MUST NOT convert unproven do-while or do-while with loop-level continue to for', () => {
@@ -747,11 +852,12 @@ test('W3-L4: MUST NOT convert unproven do-while or do-while with loop-level cont
     '        if (skip(i)) {',
     '            continue;',
     '        }',
-    '        work(i);',
+    '        work(+i);',
     '        ++i;',
     '    } while (i < 10);',
   ]);
   assert.equal(structureLoops(withCont), null);
+  assert.equal(structureLoops(withCont, { sig: { params: new Map([['i', 'int32_t']]) } }), null);
 });
 
 test('W3-L4: converts while (1) with tail/head if-return (no break/continue) into do-while/while + return', () => {
@@ -1095,9 +1201,31 @@ test('W4-L4: converts compound-guarded and phi-copy do-while to for loop, and mo
     '        i = t;',
     '    } while (i < n);',
   ]);
-  const out1 = structureLoops(guardedDo, {
+  // #10201: the callback's n > 0 is false for NaN even though n <= 0
+  // fell through. Keep that input, and exercise the equivalent live guard
+  // with integer evidence on the proof-capable path.
+  const custom = {
     negate: (c) => (c === 'p == 0 || n <= 0' ? 'p != 0 && n > 0' : `!(${c})`),
-  });
+  };
+  assert.equal(structureLoops(guardedDo, custom), null);
+  const typed = recsFrom([
+    '    if (p != 0 && n > 0) {',
+    '        i = 0;',
+    '        do {',
+    '            sum += p[i];',
+    '            t = i + 1;',
+    '            i = t;',
+    '        } while (i < n);',
+    '    }',
+  ]);
+  // #10201: removing the copy also requires a nonvolatile temporary
+  // that cannot truncate the increment (e.g. uint8_t t at i = 255).
+  const params = new Map([['i', 'int32_t'], ['n', 'int32_t']]);
+  assert.equal(structureLoops(typed, { sig: { params } }), null);
+  params.set('t', 'uint8_t');
+  assert.equal(structureLoops(typed, { sig: { params } }), null);
+  params.set('t', 'int32_t');
+  const out1 = structureLoops(typed, { sig: { params } });
   assert.ok(out1);
   assert.match(formatRecs(out1), /for \(i = 0; i < n; \+\+i\) \{/);
 

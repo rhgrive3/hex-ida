@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { buildSemanticModel } from '../../js/blocks.js';
+import { resolveAppleCall } from '../../js/apple/runtime.js';
 import { formatObjcMessage } from '../../js/apple/objc-runtime.js';
 import { decompile, ensureLegacyLabelForTesting, hasBalancedBracesForTesting } from '../../js/decompile-base.js';
 import { decompile as legacyDecompile } from '../../js/decompile-legacy.js';
@@ -127,6 +128,45 @@ test('legacy decompiler clamps argc to 0 on malformed colon-heavy selectors and 
 
   const outC = legacyDecompile(model, { objcSyntax: 'c' });
   assert.equal(outC.objcSyntax, 'c');
+
+  // #10201: shared C rendering must retain Super even with an import prefix.
+  const name = 'imp___stubs___objc_msgSendSuper$foo:';
+  const call = { ...model.calls[0], name, selector: 'foo:' };
+  const legacy = legacyDecompile({ ...model, calls: [call] }, { objcSyntax: 'c' });
+  assert.match(legacy.lines.map(l => l.text).join('\n'), /objc_msgSendSuper\(/);
+  const resolved = resolveAppleCall(null, { name, runtime: 'objc', selector: 'foo:', style: 'c', args: ['3'] });
+  assert.match(resolved.message.text, /^objc_msgSendSuper\(/);
+
+  // #10201: only the entry point determines the C dispatch suffix.
+  for (const entry of ['objc_msgSend', 'objc_msgSendSuper', 'objc_msgSendSuper2']) {
+    const name = '_' + entry + '_stret';
+    const args = { name, runtime: 'objc', receiver: 'obj', selector: 'size', style: 'c' };
+    assert.equal(resolveAppleCall(null, args).message.text, entry + '_stret(obj, "size")');
+    assert.equal(resolveAppleCall(null, { ...args, name: '_' + entry + '$size_stret' }).message.text,
+      entry + '(obj, "size")');
+  }
+
+  const alias = resolveAppleCall({ selectors: { byAddress: new Map() } }, {
+    name: '_objc_msgSend_stret_value', runtime: 'objc', receiver: 'obj', stubAddress: 16, style: 'c',
+  });
+  assert.equal(alias.message.text, 'objc_msgSend(obj, "stret_value")');
+
+  // #10201: shortName strips the leading underscores of the __imp_ prefix.
+  for (const [symbol, dispatcher] of [
+    ['__imp__objc_msgSendSuper2$foo:', 'objc_msgSendSuper2'],
+    ['__imp_objc_msgSendSuper$foo:', 'objc_msgSendSuper'],
+    ['__imp__objc_msgSendSuper2', 'objc_msgSendSuper2'],
+    ['__imp__objc_msgSend$objc_msgSendSuper2:', 'objc_msgSend'],
+  ]) {
+    const imported = { ...call, selector: symbol.split('$')[1] || 'foo:' };
+    for (const name of [symbol, null]) {
+      const result = legacyDecompile({ ...model, calls: [{ ...imported, name }] }, {
+        objcSyntax: 'c', symbolFor: addr => addr === 0x2000n ? symbol : null,
+      });
+      const rendered = result.lines.map(l => l.text).join('\n');
+      assert.equal(/\b(objc_msgSend(?:Super2?)?)\(/.exec(rendered)?.[1], dispatcher, symbol + '\n' + rendered);
+    }
+  }
 
   const emptyOut = legacyDecompile({ instructions: [] }, { objcSyntax: 'c' });
   assert.equal(emptyOut.objcSyntax, 'c');

@@ -57,10 +57,23 @@ static Str str_trim(Str s) {
   return {s.p + b, e - b};
 }
 
+// C7-006 (test_part3_c7_native): the ')' inside !(foo(")")) is data.
+// Return the closing quote or the end for an unterminated literal.
+static uint32_t skip_literal(Str s, uint32_t open) {
+  for (uint32_t i = open + 1u; i < s.n; ++i) {
+    if (s.p[i] == '\\' && i + 1u < s.n) ++i;
+    else if (s.p[i] == s.p[open]) return i;
+  }
+  return s.n;
+}
+
 static int32_t match_paren(Str s, uint32_t open) {
   int32_t depth = 0;
   for (uint32_t i = open; i < s.n; ++i) {
-    if (s.p[i] == '(') ++depth;
+    if (s.p[i] == '"' || s.p[i] == '\'') {
+      i = skip_literal(s, i);
+      if (i == s.n) return -1;
+    } else if (s.p[i] == '(') ++depth;
     else if (s.p[i] == ')') {
       if (--depth == 0) return static_cast<int32_t>(i);
     }
@@ -199,13 +212,8 @@ __attribute__((noinline)) static bool find_top_cmp_impl(Str expr, HexStructTopCm
   for (uint32_t k = 0; k < expr.n; ++k) {
     char c = expr.p[k];
     if (c == '"' || c == '\'') {
-      char q = c;
-      ++k;
-      while (k < expr.n) {
-        if (expr.p[k] == '\\' && k + 1u < expr.n) { k += 2u; continue; }
-        if (expr.p[k] == q) break;
-        ++k;
-      }
+      k = skip_literal(expr, k);
+      if (k == expr.n) return false;
       continue;
     }
     if (c == '(' || c == '[') {

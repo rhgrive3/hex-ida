@@ -11,6 +11,7 @@ import {
   getEngineMode,
   isObjcMethodSymbol,
   isWasmEngineAvailable,
+  isObjcMsgSendStubName,
   recordFallback,
   scopedArm64CxxEvidence,
   wasmDiscoveryDecisions,
@@ -964,14 +965,10 @@ function isArm64Model(model, opts) {
   return arch === 'arm64' || arch === 'arm64e' || arch === 'arm64_32';
 }
 
-function isSelectorStub(name) {
-  return typeof name === 'string' && /^_?objc_msgSend(?:Super2?)?\$[A-Za-z_][A-Za-z0-9_:]*$/.test(name);
-}
-
 // Selector labels/arity are navigation evidence, not a bound method ABI.
 function jsSelectorStubAbiUnproven(model, opts) {
   return isArm64Model(model, opts) && Array.isArray(model?.calls) && model.calls.some((call) =>
-    call?.indirect !== true && toBigIntSafe(call?.target) != null && isSelectorStub(call?.name));
+    call?.indirect !== true && toBigIntSafe(call?.target) != null && isObjcMsgSendStubName(call?.name));
 }
 
 function hasExplicitTailAbi(insn, target, opts) {
@@ -1011,7 +1008,7 @@ function jsLegacyTailAbiUnproven(model, opts) {
       if (effects?.metadata?.targetEncodingVerified !== true ||
           toBigIntSafe(effects.controlEffect?.target?.value) !== target) return true;
     }
-    if (isSelectorStub(call.name)) return false;
+    if (isObjcMsgSendStubName(call.name)) return false;
     const signature = knownCallSignature(call.name);
     if (signature?.retType && !signature.variadic && Array.isArray(signature.paramTypes)) return false;
     return !hasExplicitTailAbi(insn, target, opts);

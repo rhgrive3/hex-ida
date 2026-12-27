@@ -2,6 +2,39 @@
   "owner": "WO-1",
   "tests": [
     {
+      "path": "cpp/tests/test_part3_c7_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": ["clang"]
+    },
+    {
+      "path": "cpp/tests/test_part3_c8_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": ["clang"]
+    },
+    {
+      "path": "cpp/tests/test_part3_c10_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": ["clang"]
+    },
+    {
+      "path": "tests/decompiler/part3-c2.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/part3-c5.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/part3-c6.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "cpp/tests/test_ida_output_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",

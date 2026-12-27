@@ -122,15 +122,45 @@ void operator delete[](void*, size_t) noexcept {}
 
 inline int isdigit(int c) { return (c >= '0' && c <= '9') ? 1 : 0; }
 
-inline int snprintf(char* buf, size_t cap, const char*, double val) {
+// C3-C02: LLVM asks for %a or %af. Emit 1.5 as 0x1.8p+0, not the
+// integer bit pattern (docs/audit/repro-pr-9993-c2-demangle.mjs).
+inline int snprintf(char* buf, size_t cap, const char* fmt, double val) {
   if (cap == 0u) return 0;
   uint64_t bits = 0;
-  hex::mem_copy(&bits, &val, 8u);
+  hex::mem_copy(&bits, &val, sizeof(bits));
   static constexpr char kHex[] = "0123456789abcdef";
   size_t pos = 0;
-  auto put = [&](char c) { if (pos + 1u < cap) buf[pos++] = c; };
-  put('0'); put('x');
-  for (int sh = 60; sh >= 0; sh -= 4) put(kHex[(bits >> sh) & 0xFu]);
+  auto put = [&](char c) {
+    if (pos + 1u < cap) buf[pos++] = c;
+    else hex_demangle_detail::g_print.overflowed = true;
+  };
+  if (bits >> 63u) put('-');
+  const int exponent = static_cast<int>((bits >> 52u) & 0x7ffu);
+  const uint64_t fraction = bits & ((uint64_t{1} << 52u) - 1u);
+  if (exponent == 0x7ff) {
+    const char* special = fraction ? "nan" : "inf";
+    while (*special) put(*special++);
+  } else {
+    put('0'); put('x'); put(exponent ? '1' : '0');
+    if (fraction) {
+      put('.');
+      for (int sh = 48; sh >= 0; sh -= 4) {
+        put(kHex[(fraction >> sh) & 0xfu]);
+        if ((fraction & ((uint64_t{1} << sh) - 1u)) == 0u) break;
+      }
+    }
+    const int power = exponent ? exponent - 1023 : (fraction ? -1022 : 0);
+    put('p'); put(power < 0 ? '-' : '+');
+    int magnitude = power < 0 ? -power : power;
+    char digits[4];
+    unsigned count = 0;
+    do {
+      digits[count++] = static_cast<char>('0' + magnitude % 10);
+      magnitude /= 10;
+    } while (magnitude);
+    while (count) put(digits[--count]);
+  }
+  if (fmt[2] == 'f') put('f');
   buf[pos] = '\0';
   return static_cast<int>(pos);
 }
@@ -141,13 +171,49 @@ inline int snprintf(char* buf, size_t cap, const char*, long double val) {
   hex::mem_copy(raw, &val, sizeof(long double));
   static constexpr char kHex[] = "0123456789abcdef";
   size_t pos = 0;
-  auto put = [&](char c) { if (pos + 1u < cap) buf[pos++] = c; };
+  auto put = [&](char c) {
+    if (pos + 1u < cap) buf[pos++] = c;
+    else hex_demangle_detail::g_print.overflowed = true;
+  };
+#if defined(__wasm__)
+  // #10201 (v6-oss-llvm-demangle.test.mjs): LLVM requests %LaL.
+  // wasm32 binary128 3fff8... is 0x1.8p+0L. Keep all 28 fraction
+  // nibbles in little-endian storage without rounding through double.
+  static_assert(sizeof(long double) == 16 && __LDBL_MANT_DIG__ == 113);
+  if (raw[15] & 0x80u) put('-');
+  const int exponent = ((raw[15] & 0x7f) << 8) | raw[14];
+  auto nibble = [&](int i) { return (raw[i / 2] >> (4 * (i % 2))) & 15; };
+  int low = 0;
+  while (low < 28 && nibble(low) == 0) ++low;
+  if (exponent == 0x7fff) {
+    const char* special = low == 28 ? "inf" : "nan";
+    while (*special) put(*special++);
+  } else {
+    put('0'); put('x'); put(exponent ? '1' : '0');
+    if (low < 28) {
+      put('.');
+      for (int i = 27; i >= low; --i) put(kHex[nibble(i)]);
+    }
+    const int power = exponent ? exponent - 16383 : (low == 28 ? 0 : -16382);
+    put('p'); put(power < 0 ? '-' : '+');
+    int magnitude = power < 0 ? -power : power;
+    char digits[5];
+    unsigned count = 0;
+    do {
+      digits[count++] = static_cast<char>('0' + magnitude % 10);
+      magnitude /= 10;
+    } while (magnitude);
+    while (count) put(digits[--count]);
+  }
+  put('L');
+#else
   put('0'); put('x');
   for (size_t i = sizeof(long double); i > 0u; --i) {
     const uint8_t b = raw[i - 1u];
     put(kHex[(b >> 4u) & 0xFu]);
     put(kHex[b & 0xFu]);
   }
+#endif
   buf[pos] = '\0';
   return static_cast<int>(pos);
 }
@@ -651,7 +717,15 @@ class ScopedOverride {
   ScopedOverride(T& Loc_, T NewVal) : Loc(Loc_), Original(Loc_) {
     Loc_ = std::move(NewVal);
     if constexpr (is_same_ty<T, size_t>::value) {
-      if (!hex_demangle_detail::g_print.consume_step()) {
+      // #10201: RustDemangle.cpp increments only SaveRecursionLevel.
+      // SavePosition and SaveBoundLifetimes save the same value. Use the
+      // parser's own scopes so N, M and Y paths unwind at their true end.
+      // One final frame reads the leaf below the allowed prefix depth.
+      auto& budget = hex_demangle_detail::g_print;
+      if (budget.in_rust_v0 && Loc_ > Original &&
+          Original > hex_demangle_detail::kMaxRustV0Depth)
+        budget.budget_exceeded = true;
+      if (!budget.consume_step() || budget.budget_exceeded) {
         Loc_ = static_cast<T>(1000000u);
       }
     }
@@ -692,7 +766,9 @@ const char* parse_discriminator(const char* first, const char* last) {
 }
 }  // namespace llvm::itanium_demangle
 
+#define HEX_RUST_COUNT_PATH_ONCE
 #include "../../third_party/llvm-demangle/RustDemangle.cpp"
+#undef HEX_RUST_COUNT_PATH_ONCE
 
 // ============================================================================
 // 5. Freestanding AST Allocator, Nesting/DoS Guards, Rust Legacy Post-Processor,
@@ -759,6 +835,18 @@ bool is_rust_legacy_symbol(const uint8_t* p, uint32_t len) {
 bool is_itanium_nesting_safe(const char* s, uint32_t len) {
   uint32_t depth = 0u;
   uint32_t chain = 0u;
+  // C3-001: P...A2_P...i and P...FivE retain their outer modifiers.
+  // Restore the parent on E so adjacent parameters have independent budgets.
+  // See check_part3_demanglers in test_demangler_engine_native.cpp.
+  uint32_t parents[hex_demangle_detail::kMaxItaniumDepth];
+  uint32_t frames = 0u;
+  auto enter = [&]() {
+    if (depth + chain >= hex_demangle_detail::kMaxItaniumDepth) return false;
+    parents[frames++] = depth;
+    depth += chain + 1u;
+    chain = 0u;
+    return true;
+  };
   uint32_t subst_refs = 0u;
   uint32_t expr_ops = 0u;
   bool in_expr = false;
@@ -793,25 +881,20 @@ bool is_itanium_nesting_safe(const char* s, uint32_t len) {
       if (!overflow && num <= len - i && i < len && s[i] != '_' && s[i] != 'E') {
         i += num;
       }
-      chain = 0u;
+      if (i == len || s[i] != 'I') chain = 0u;
       continue;
     }
     if (c == 'A') {
-      depth += 1u;
-      chain = 0u;
-      if (depth > hex_demangle_detail::kMaxItaniumDepth) return false;
+      // An array is a prefix of the element type, with no closing E.
+      if (depth + ++chain > hex_demangle_detail::kMaxItaniumDepth) return false;
       ++i;
-      // Array dimension: A<digits>_<element-type>
-      if (i < len && s[i] >= '0' && s[i] <= '9') {
-        while (i < len && s[i] >= '0' && s[i] <= '9') ++i;
-        if (i < len && s[i] == '_') ++i;
-      }
+      // The dimension is optional in A[<digits>]_<element-type>.
+      while (i < len && s[i] >= '0' && s[i] <= '9') ++i;
+      if (i < len && s[i] == '_') ++i;
       continue;
     }
     if (c == 'L') {
-      depth += 1u;
-      chain = 0u;
-      if (depth > hex_demangle_detail::kMaxItaniumDepth) return false;
+      if (!enter()) return false;
       ++i;
       // Primitive literal: L<builtin-type>[n]<digits/hex>E
       if (i < len && is_itanium_builtin_lit_type(s[i])) {
@@ -826,20 +909,16 @@ bool is_itanium_nesting_safe(const char* s, uint32_t len) {
       continue;
     }
     if (c == 'D' && i + 1u < len && (s[i + 1u] == 'T' || s[i + 1u] == 't')) {
-      depth += 1u;
+      if (!enter()) return false;
       in_expr = true;
-      chain = 0u;
-      if (depth > hex_demangle_detail::kMaxItaniumDepth) return false;
       i += 2u;
       continue;
     }
     if (c == 'N' || c == 'I' || c == 'F' || c == 'X' || c == 'Z') {
-      depth += 1u;
+      if (!enter()) return false;
       if (c == 'X') in_expr = true;
-      chain = 0u;
-      if (depth > hex_demangle_detail::kMaxItaniumDepth) return false;
     } else if (c == 'E') {
-      if (depth > 0u) depth -= 1u;
+      if (frames > 0u) depth = parents[--frames];
       if (depth == 0u) in_expr = false;
       chain = 0u;
     } else if (c == 'U' || c == 'M') {
@@ -884,11 +963,6 @@ bool is_itanium_nesting_safe(const char* s, uint32_t len) {
       ++i;
       if (i < len && s[i] == 'p') {
         ++i;
-      } else if (i < len && (s[i] == 't' || s[i] == 'T')) {
-        depth += 1u;
-        chain = 0u;
-        if (depth > hex_demangle_detail::kMaxItaniumDepth) return false;
-        ++i;
       }
       continue;
     } else if (c == 'P' || c == 'R' || c == 'O' || c == 'K' || c == 'V' || c == 'r' ||
@@ -923,19 +997,14 @@ bool is_itanium_nesting_safe(const char* s, uint32_t len) {
   return true;
 }
 
-// Pre-parse nesting/DoS guard for Rust v0 symbols (_R...).
-// Skips length-prefixed identifiers and base-62 disambiguators/backrefs while bounding
-// recursive prefix depth (R/Q/P/S/A/T/F/K/B/M/N/I/X/Y/O/D/G) <= 40.
+// Keep a cheap bound on raw prefix runs (including malformed inputs
+// rejected before parsing a type) and total encoded backrefs. Nested
+// depth is enforced by the parser itself, not estimated across siblings.
 bool is_rust_v0_nesting_safe(const char* s, uint32_t len) {
   if (len < 3u || s[0] != '_' || s[1] != 'R') return false;
-  uint32_t i = 2u;
-  uint32_t nest_depth = 0u;
-  uint32_t prefix_chain = 0u;
-  uint32_t backref_count = 0u;
-
+  uint32_t i = 2u, prefix_chain = 0u, backref_count = 0u;
   while (i < len) {
     const char c = s[i];
-    // Length-prefixed identifier (optionally preceded by 'u' for punycode) or const literal digits
     if (c >= '0' && c <= '9') {
       uint32_t num = 0u;
       bool overflow = false;
@@ -958,48 +1027,23 @@ bool is_rust_v0_nesting_safe(const char* s, uint32_t len) {
       prefix_chain = 0u;
       continue;
     }
-    if (c == 's' && i + 1u < len) {
-      // Base-62 disambiguator: s<base62>_
-      ++i;
-      while (i < len && s[i] != '_') ++i;
-      if (i < len && s[i] == '_') ++i;
-      continue;
-    }
-    if (c == 'B') {
-      // Backref: B<base62>_
-      backref_count += 1u;
-      prefix_chain += 1u;
-      if (backref_count > hex_demangle_detail::kMaxRustV0Depth ||
-          nest_depth + prefix_chain > hex_demangle_detail::kMaxRustV0Depth) {
+    if (c == 's' || c == 'L' || c == 'B') {
+      if (c == 'B' && ++backref_count > hex_demangle_detail::kMaxRustV0Depth)
         return false;
-      }
       ++i;
       while (i < len && s[i] != '_') ++i;
-      if (i < len && s[i] == '_') ++i;
+      if (i < len) ++i;
       continue;
     }
-    if (c == 'N' || c == 'I' || c == 'T' || c == 'F' || c == 'D' || c == 'G') {
-      nest_depth += 1u;
-      if (nest_depth + prefix_chain > hex_demangle_detail::kMaxRustV0Depth) return false;
-      ++i;
-      if (c == 'N' && i < len) ++i;  // skip namespace tag char
-      continue;
-    }
-    if (c == 'E') {
-      if (nest_depth > 0u) nest_depth -= 1u;
-      prefix_chain = 0u;
-      ++i;
-      continue;
-    }
-    if (c == 'R' || c == 'Q' || c == 'P' || c == 'O' || c == 'S' || c == 'A' ||
-        c == 'K' || c == 'M' || c == 'X' || c == 'Y') {
-      prefix_chain += 1u;
-      if (nest_depth + prefix_chain > hex_demangle_detail::kMaxRustV0Depth) return false;
-      ++i;
-      continue;
-    }
-    prefix_chain = 0u;
     ++i;
+    if (c == 'R' || c == 'Q' || c == 'P' || c == 'O' || c == 'S' || c == 'A' ||
+        c == 'K' || c == 'M' || c == 'X' || c == 'Y' || c == 'N' || c == 'I' ||
+        c == 'T' || c == 'F' || c == 'D' || c == 'G') {
+      if (++prefix_chain > hex_demangle_detail::kMaxRustV0Depth) return false;
+      if (c == 'N' && i < len) ++i;
+    } else {
+      prefix_chain = 0u;
+    }
   }
   return true;
 }
@@ -1021,7 +1065,10 @@ size_t decode_rust_legacy_postprocess(const char* in, size_t in_len, char* out, 
 
   size_t o = 0u;
   auto emit = [&](char ch) {
+    // C3-C03: a final $LT$ beyond capacity must report OOM even if it
+    // was the last token (test_demangler_engine_native.cpp).
     if (o < out_cap) out[o++] = ch;
+    else hex_demangle_detail::g_print.overflowed = true;
   };
 
   size_t i = 0u;
@@ -1196,8 +1243,10 @@ HEX_WASM_EXPORT("hex_demangle_detect_kind")
 uint32_t hex_demangle_detect_kind(const uint8_t* in_ptr, uint32_t in_len) {
   if (in_ptr == nullptr || in_len < 3u) return HEX_DEMANGLE_NONE;
 
-  // Microsoft MSVC C++ (?...)
-  if (in_ptr[0] == '?' && in_len >= 4u) {
+  // C3-002: #?func@@YAHH@Z has one ARM64EC marker ahead of an
+  // ordinary MSVC name (test_demangler_engine_native.cpp).
+  if ((in_ptr[0] == '?' && in_len >= 4u) ||
+      (in_ptr[0] == '#' && in_ptr[1] == '?' && in_len >= 5u)) {
     return HEX_DEMANGLE_MSVC_CPP;
   }
 
@@ -1275,7 +1324,8 @@ int32_t hex_demangle_symbol(
 
 #ifdef HEX_HAS_MSVC_DEMANGLE
   if (kind == HEX_DEMANGLE_MSVC_CPP) {
-    return hex_demangle_msvc_impl(in_ptr, in_len, out_ptr, out_cap, out_len);
+    const uint32_t skip = in_ptr[0] == '#' ? 1u : 0u;
+    return hex_demangle_msvc_impl(in_ptr + skip, in_len - skip, out_ptr, out_cap, out_len);
   }
 #endif
 
@@ -1290,7 +1340,12 @@ int32_t hex_demangle_symbol(
       return HEX_ERR_RESOURCE_LIMIT;
     }
     hex_demangle_detail::g_print.in_rust_v0 = true;
-    char* demangled = llvm::rustDemangle(std::string_view(sym, sym_len));
+    // The upstream wrapper frees its output on parse failure. Our buffer
+    // is static even in native tests, so use the parser directly. getBuffer
+    // terminates the result without transferring ownership.
+    Demangler rust;
+    char* demangled = rust.demangle(std::string_view(sym, sym_len))
+        ? rust.Output.getBuffer() : nullptr;
     hex_demangle_detail::g_print.in_rust_v0 = false;
     if (hex_demangle_detail::g_print.budget_exceeded) {
       return HEX_ERR_RESOURCE_LIMIT;
@@ -1336,14 +1391,12 @@ int32_t hex_demangle_symbol(
   }
 
   if (kind == HEX_DEMANGLE_RUST_LEGACY) {
-    alignas(4) static char g_rust_legacy_tmp[hex_demangle_detail::kOutputBufCap];
     const std::string_view raw = static_cast<std::string_view>(ob);
     const size_t n = decode_rust_legacy_postprocess(
-        raw.data(), raw.size(), g_rust_legacy_tmp, sizeof(g_rust_legacy_tmp) - 1u);
-    g_rust_legacy_tmp[n] = '\0';
-    return copy_result_to_user(
-        g_rust_legacy_tmp, n, ob.isOverflowed() || hex_demangle_detail::g_print.overflowed,
-        out_ptr, out_cap, out_len);
+        raw.data(), raw.size(), reinterpret_cast<char*>(out_ptr), out_cap - 1u);
+    out_ptr[n] = 0u;
+    *out_len = static_cast<uint32_t>(n);
+    return (ob.isOverflowed() || hex_demangle_detail::g_print.overflowed) ? HEX_ERR_OOM : HEX_OK;
   }
 
   const std::string_view res = static_cast<std::string_view>(ob);

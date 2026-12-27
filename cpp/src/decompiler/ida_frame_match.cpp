@@ -958,11 +958,15 @@ bool match_deref_at(Str code, uint32_t pos, Str base, DerefMatch* out) {
               r = c2e;
               while (r < code.n && is_ws(code.p[r])) ++r;
               if (r < code.n && code.p[r] == ')') {
+                // C8-002 (test_part3_c8_native.cpp): neither chain overflows
+                // in ((sp + INT64_MAX) + 1), but their sum is not a slot.
+                int64_t total;
+                if (__builtin_add_overflow(off1, off2, &total)) return false;
                 out->start = pos;
                 out->end = r + 1u;
                 out->has_amp = has_amp;
                 out->type = ty;
-                out->off = off1 + off2;
+                out->off = total;
                 return true;
               }
             }
@@ -1946,11 +1950,15 @@ bool match_nested_base_off(VolatileArena& a, Str code, bool has_x29, Str* out_re
             if (parse_offset_chain_at(code, p, &c2e, &off2)) {
               uint32_t next = c2e;
               while (next < code.n && is_ws(code.p[next])) ++next;
-              if (next < code.n && (code.p[next] == '*' || code.p[next] == '/' || code.p[next] == '%')) {
+              // C8-002 (test_part3_c8_native.cpp): leave (sp - INT64_MAX) - 1
+              // intact. Its magnitude cannot be printed as a signed decimal
+              // literal, and a sum outside int64_t must never wrap.
+              int64_t tot;
+              if (__builtin_add_overflow(off1, off2, &tot) || tot == INT64_MIN ||
+                  (next < code.n && (code.p[next] == '*' || code.p[next] == '/' || code.p[next] == '%'))) {
                 sb.push_ch(a, code.p[i++]);
                 continue;
               }
-              int64_t tot = off1 + off2;
               sb.push_str(a, b);
               if (tot > 0) {
                 sb.push_c(a, " + ");

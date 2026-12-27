@@ -217,7 +217,7 @@ bool stack(Arena&,Row*,U);
 namespace ida_cleanup {
 struct Decl {
   U indent;
-  Str name,value;
+  Str name,value,type;
   bool cast;
 };
 Decl assignment(Str t,bool shadow) {
@@ -232,7 +232,7 @@ Decl assignment(Str t,bool shadow) {
   if (shadow) { c.take("(uint64)"); c.take("(uintptr_t)"); }
   Str value=c.id();
   if (!value.n || !c.take(';') || (c.at() && !(c.space(),c.take("//")))) return {};
-  return {ind,name,value,t.p+pos!=value.p};
+  return {ind,name,value,str_trim(sub(t,ind,U(name.p-t.p))),t.p+pos!=value.p};
 }
 bool contains(Str t,Str word) {
   Cursor c{t};
@@ -285,7 +285,11 @@ bool foldAliases(Arena& a,Row* rows,U n) {
   }
   for (U i=0;i+1<n;++i) {
     const Decl d=decls[i],next=decls[i+1];
+    // C6-001 (tests/decompiler/part3-c6.test.mjs): int32_t a=x; uint64_t b=a;
+    // must sign-extend 0x80000000. Only identical conversions are idempotent.
+    // Also avoid capturing the source in a shadowing declarator (int x=x).
     if (!d.name.n || !next.name.n || d.indent!=next.indent || eq(d.name,d.value) ||
+        !eq(d.type,next.type) || eq(d.value,next.name) ||
         !eq(next.value,d.name) || ends[i]>i+1) continue;
     Str t=rows[i+1].text;
     U pos=U(next.value.p-t.p),start=a.pos;

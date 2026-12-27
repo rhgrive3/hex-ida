@@ -2590,10 +2590,9 @@ static Str fold_arc_passthrough_in_line(Str line, HexCleanViewStats* stats, bool
       if (tmp.oom) { out.oom = true; return cur; }
       if (argc == 1) {
         Str inner_arg = str_trim(args[0]);
-        char prev_ch = '\0';
-        for (uint32_t k = i; k > 0; --k) {
-          if (!is_ws(cur.p[k - 1])) { prev_ch = cur.p[k - 1]; break; }
-        }
+        uint32_t prev = i;
+        while (prev && is_ws(cur.p[prev - 1])) --prev;
+        const char prev_ch = prev ? cur.p[prev - 1] : '\0';
         char next_ch = '\0';
         for (uint32_t k = static_cast<uint32_t>(close_idx) + 1; k < cur.n; ++k) {
           if (!is_ws(cur.p[k])) { next_ch = cur.p[k]; break; }
@@ -2605,13 +2604,17 @@ static Str fold_arc_passthrough_in_line(Str line, HexCleanViewStats* stats, bool
           for (const char* s = set; *s; ++s) if (*s == c) return true;
           return false;
         };
-        bool has_ops = false;
+        // #10197 C5-002 (tests/decompiler/part3-c5.test.mjs): preserve
+        // (a | b) != 0 and ((id)x)[1] when removing objc_retain. Casts
+        // and unary expressions also need grouping before postfix operators.
+        bool atomic = true;
         for (uint32_t k = 0; k < inner_arg.n; ++k) {
-          if (char_in(inner_arg.p[k], "+-*/%&|^<>?:=,")) { has_ops = true; break; }
+          if (!is_ident_dollar(inner_arg.p[k])) { atomic = false; break; }
         }
-        bool tight_prev = char_in(prev_ch, "!~+-*/%&|^<>.)");
-        bool tight_next = char_in(next_ch, "-.([*/%+&|^<>?:");
-        bool needs_wrap = has_ops && !already_wrapped && (tight_prev || tight_next);
+        const bool comparison = prev_ch == '=' && prev >= 2 && char_in(cur.p[prev - 2], "=!<>");
+        const bool tight_prev = comparison || char_in(prev_ch, "!~+-*/%&|^<>.)");
+        const bool tight_next = char_in(next_ch, "-.([*/%+&|^<>?:=!");
+        const bool needs_wrap = !atomic && !already_wrapped && (tight_prev || tight_next);
         uint32_t m = out.mark();
         out.push_str(cur.p, i);
         if (needs_wrap) out.push_str("(", 1);
@@ -3477,10 +3480,14 @@ static bool run_collapse_dup_asm(
           }
           stats->duplicate_asm_collapsed += count - 1;
           uint32_t m = out_buf.mark();
-          out_buf.push_s(raw);
+          // #10197 C5-006 (tests/decompiler/part3-c5.test.mjs): keep
+          // the annotation on the asm line, before any trailing CR/LF.
+          const Str code = str_trim_end(raw);
+          out_buf.push_s(code);
           out_buf.push_str(" /* \xC3\x97", 6);  // UTF-8 '×' = 0xC3 0x97
           out_buf.push_u32(count);
           out_buf.push_str(" */", 3);
+          out_buf.push_str(raw.p + code.n, raw.n - code.n);
           if (out_buf.oom) return false;
           out[olen++] = wl_with_text(lines[i], out_buf.slice_from(m));
           i = j;
