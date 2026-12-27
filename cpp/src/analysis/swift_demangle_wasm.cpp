@@ -1115,7 +1115,6 @@ bool is_swift_nesting_safe(const char* s, uint32_t len) {
   // length-prefixed identifiers from the modern prefix proves the final
   // length is an identifier. A count after an operator may be a repeat.
   uint32_t next_identifier = i;
-  bool terminal_identifier = false;
   while (i < len) {
     const char c = s[i];
     if ((c == 'S' || c == 'A') && i + 1u < len && s[i + 1u] >= '0' && s[i + 1u] <= '9') {
@@ -1138,10 +1137,10 @@ bool is_swift_nesting_safe(const char* s, uint32_t len) {
       }
       if (i == next_identifier && i != 0u && !overflow) {
         next_identifier = j + num;
-        terminal_identifier = num == len - j;
+        // #10201: a proven terminal identifier contains no operators,
+        // including Sg. Ambiguous counts still go through both guards.
+        if (num == len - j) return true;
       }
-      // Keep the C3-004 terminal sugar guard ($s130 + 65 Sg), even
-      // when the exact identifier boundary rules out generic operators.
       i = !overflow && num < len - j ? j + num : j;
       continue;
     }
@@ -1154,7 +1153,7 @@ bool is_swift_nesting_safe(const char* s, uint32_t len) {
         continue;
       }
     }
-    if (c == 'y' && !terminal_identifier && ++generic_count > kMaxSwiftDepth) return false;
+    if (c == 'y' && ++generic_count > kMaxSwiftDepth) return false;
     ++i;
   }
   return true;

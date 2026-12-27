@@ -242,7 +242,14 @@ try {
   // C3-004: tuple work and ambiguous terminal lengths must be bounded before parsing.
   check('swift tuples at limit', () => assert.equal(sym('$s' + 'yt'.repeat(64)).status, OK));
   check('swift tuple limit', () => assert.equal(sym('$s' + 'yt'.repeat(65)).status, LIMIT));
-  check('swift terminal length', () => assert.equal(sym('$s130' + 'Sg'.repeat(65)).status, LIMIT));
+  check('swift terminal sugar', () => {
+    const id = 'Sg'.repeat(65);
+    assert.equal(sym('$s130' + id).text, id);
+    assert.equal(sym('$s4Demo130' + id).text, 'Demo' + id);
+    assert.equal(sym('$s131' + id).status, LIMIT);
+    assert.equal(sym('$sSi' + id).status, LIMIT);
+    assert.equal(sym('$sS130' + id).status, LIMIT);
+  });
   check('swift identifier contents', () => assert.equal(sym('$s4Demo130' + 'Sg'.repeat(65) + 'V').status, OK));
   // #10201: a terminal identifier is data, even when its letters look like operators.
   check('swift terminal identifier', () => {
