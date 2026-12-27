@@ -329,6 +329,18 @@ async function flow(page, main) {
   assert.ok(lines[1].title?.includes(longName));
   assert.equal(lines[2].text, 'bl _greet');
   assert.ok(lines.every(line => line.fits), JSON.stringify(lines));
+  if (page.viewportSize().width === 820) {
+    // PR #10210: tapping a Flow block navigates to Code. A hover title
+    // alone cannot expose the missing suffix of a clipped call on touch.
+    const list = page.locator('.ui-graph-text');
+    await list.locator('summary').tap();
+    const entry = list.locator('.ui-list-row').first();
+    const text = await entry.innerText();
+    assert.ok(text.includes('bl ' + longName), text);
+    assert.ok(!text.includes('bl ' + symbol), 'short calls stay in the graph');
+    assert.ok(await entry.evaluate(el => el.scrollWidth <= el.clientWidth), 'the full call wraps inside its row');
+    await list.locator('summary').tap();
+  }
   await calls.first().click();
   await page.waitForURL(new RegExp('/code/' + main + '$'));
 }

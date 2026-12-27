@@ -32,6 +32,7 @@ import { cStringLiteral } from '../decompiler/string-literals.js';
 import { loadDisplayDataForApp, loadSlotCommentsForApp, nameDataSlots } from '../decompiler/data-slots.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
 import { cfgGraph, cfgInstructionText, callGraph, renderGraph, graphLegend } from '../graphview.js';
+import { MAX_CHARS, MAX_LINES, textUnits } from '../graph-routing.js';
 import { classifyFunction, discoverSubsystems } from '../recognition/classifier.js';
 import { traceAppFunction, runtimeEvidenceForApp } from '../runtime/app-runtime.js';
 import {
@@ -4927,6 +4928,17 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     catch { recordFallback('product-base:instruction-name'); return null; }
   }
 
+  function flowBlockSubtitle(node) {
+    // PR #10210 (tests/ui/workbench-boundaries.browser.mjs): tapping a
+    // clipped “bl _long_function_…” opens Code instead of the SVG title.
+    // Include those full calls in the text list for touch readers.
+    const parts = node.addr != null ? [addressText(node.addr)] : [];
+    for (const line of node.lines.slice(0, MAX_LINES)) {
+      if (/^bl\s/i.test(line) && textUnits(line) > MAX_CHARS) parts.push(line);
+    }
+    return parts.join(' · ');
+  }
+
   const renderFlow = (res) => {
     const map = rowMapper();
     if (!map.supported) {
@@ -4949,7 +4961,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const rows = h('div', 'ui-list');
     graph.nodes.forEach((node, index) => rows.append(listRow({
       title: String(node.label || node.title || node.id || `Block ${index + 1}`),
-      subtitle: node.addr != null ? addressText(node.addr) : '',
+      subtitle: flowBlockSubtitle(node),
       // Same destination as tapping the block in the graph.
       onClick: node.addr != null ? () => { setSyncAddress(app, addr, node.addr); router.navigate('/code/' + BigInt(node.addr).toString()); } : null,
     })));
@@ -5112,7 +5124,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           const rows = h('div', 'ui-list');
           nodes.forEach((node, index) => rows.append(listRow({
             title: String(node.title || node.label || node.id || `Block ${index + 1}`),
-            subtitle: node.addr != null ? addressText(node.addr) : '',
+            subtitle: flowBlockSubtitle(node),
             onClick: node.addr != null ? () => { setSyncAddress(app, addr, node.addr); router.navigate('/code/' + BigInt(node.addr).toString()); } : null,
           })));
           list.append(rows);
