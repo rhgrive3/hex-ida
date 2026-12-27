@@ -9837,7 +9837,7 @@ function queryElfDisplayStrings(file, addresses, size, windows, contexts) {
     const missing = new Map();
     const tables = [];
     const spans = [];
-    new BigUint64Array(ex.memory.buffer, rows, count).set(addresses.slice(0, count));
+    for (let i = 0; i < count; ++i) view.setBigUint64(rows + i * 8, addresses[i], true);
     if (ex.hex_engine_elf_display_strings(image, file.length, rows, count, BigInt(size), ranges,
         uses, uses ? contexts.length : 0) !== HEX_OK) return null;
     recordWasmCall('decompile');
@@ -9877,7 +9877,10 @@ async function filterElfDisplayStrings(file, query, cancelled) {
   if (!tables.length || !result.size) return result;
   const ex = getHexEngineExportsSafe();
   if (!ex?.hex_engine_elf_display_filter) return null;
-  const rows = new BigUint64Array(spans);
+  // Keep the little-endian pairs outside scratch across asynchronous reads.
+  const rows = new Uint8Array(spans.length * 8);
+  const pairsView = new DataView(rows.buffer);
+  for (let i = 0; i < spans.length; ++i) pairsView.setBigUint64(i * 8, spans[i], true);
   for (const { offset, length, kind } of tables) {
     for (let pos = offset; pos < offset + length; pos += 49152) {
       if (cancelled()) return null;
@@ -9890,14 +9893,15 @@ async function filterElfDisplayStrings(file, query, cancelled) {
       const pairs = allocEngineScratch(ex, rows.byteLength);
       if (!data || !pairs) return noteFallback('decompile', 'elf_display_filter_oom');
       new Uint8Array(ex.memory.buffer, data, bytes.length).set(bytes);
-      const view = new BigUint64Array(ex.memory.buffer, pairs, rows.length);
-      view.set(rows);
-      if (ex.hex_engine_elf_display_filter(data, bytes.length, kind, pairs, rows.length / 2) !== HEX_OK) return null;
-      rows.set(view);
+      new Uint8Array(ex.memory.buffer, pairs, rows.byteLength).set(rows);
+      if (ex.hex_engine_elf_display_filter(data, bytes.length, kind, pairs, spans.length / 2) !== HEX_OK) return null;
+      rows.set(new Uint8Array(ex.memory.buffer, pairs, rows.byteLength));
       recordWasmCall('decompile');
     }
   }
-  for (let i = 0; i < rows.length; i += 2) if (!rows[i + 1]) result.delete(rows[i]);
+  for (let i = 0; i < spans.length; i += 2) {
+    if (!pairsView.getBigUint64((i + 1) * 8, true)) result.delete(spans[i]);
+  }
   return result;
 }
 
