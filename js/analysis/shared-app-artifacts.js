@@ -602,6 +602,7 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
     // Changes after this boundary are still rejected below, so a refinement
     // racing the actual program scan cannot publish a projection against stale
     // symbols (#4487).
+    let partialDiscovery = false;
     try {
       await discoveryRequest;
     } catch (error) {
@@ -611,7 +612,9 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
       if (error?.symbolsReplaced && isCurrent()) {
         throw Object.assign(new Error('stale shared program symbols', { cause:error }), { stale:true });
       }
-      throw error;
+      // REG-DISCOVERY-REPLAY: a capped retry preserves manual completeness.
+      if (!initialOptions.autoWasm || error?.code !== 'FUNCTION_DISCOVERY_INCOMPLETE') throw error;
+      partialDiscovery = true;
     } finally { discoveryProgressOpen = false; }
     throwIfAborted(controller.signal);
     if (!isCurrent()) throw Object.assign(new Error('stale shared program'), { stale:true });
@@ -710,7 +713,7 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
       remainingBytes -= size;
     }
     if (backgroundApp) await waitForInteractive(app, controller.signal);
-    if (app.symbols?.functionStartsComplete !== true) failures.push('function-discovery-incomplete');
+    if (partialDiscovery || app.symbols?.functionStartsComplete !== true) failures.push('function-discovery-incomplete');
     throwIfAborted(controller.signal);
     if (!isCurrent()) throw Object.assign(new Error('stale shared program'), { stale:true });
     if (symbolsGeneration !== symbolsGenerationOf(app)) {

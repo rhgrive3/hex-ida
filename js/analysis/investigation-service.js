@@ -907,7 +907,14 @@ export class InvestigationService {
       this.shared.delete(sharedKey);
     }
     return this.#shared(sharedKey, async (signal) => {
-      await this.discoverFunctions({ ...options, signal });
+      // REG-DISCOVERY-REPLAY: a capped retry can still supply a partial graph.
+      let partialDiscovery = null;
+      try {
+        await this.discoverFunctions({ ...options, signal });
+      } catch (error) {
+        if (!autoWasm || error?.code !== 'FUNCTION_DISCOVERY_INCOMPLETE' || !error.discovery) throw error;
+        partialDiscovery = error.discovery;
+      }
       abortIfNeeded(signal);
       const scans = [], failures = [];
       let calls = limits.calls, refs = limits.refs, kinds = limits.kindWords;
@@ -935,12 +942,13 @@ export class InvestigationService {
         }
         remainingBytes -= size;
       }
-      if (app.symbols?.functionStartsComplete !== true) failures.push('function-discovery-incomplete');
+      if (partialDiscovery || app.symbols?.functionStartsComplete !== true) failures.push('function-discovery-incomplete');
       const orderOps = autoWasm ? (await import('./auto-structure-wasm.js')).scanOrderOps : null;
       abortIfNeeded(signal);
       if (epoch !== epochOf(app)) throw Object.assign(new Error('stale investigation program'), { stale:true });
       // A concurrent manual discovery may have replaced the symbols while scanning.
-      if (autoWasm && app.symbols?.functionDiscovery?.autoWasm === false) {
+      if (autoWasm && app.symbols?.functionDiscovery?.autoWasm === false
+          && app.symbols.functionDiscovery !== partialDiscovery) {
         throw Object.assign(new Error('AUTO_WASM_REQUIRED: function_discovery'), { code:'AUTO_WASM_REQUIRED' });
       }
       const merged = mergeProgramScans(scans, { regions, reasons:failures, limits }, orderOps);

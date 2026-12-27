@@ -1791,10 +1791,16 @@ export class App {
     this._programBusyControl=control;
     control.promise=(async()=>{
       throwIfAborted();
-      await this.ensureFunctions(primary,{ autoWasm:options.autoWasm, signal: controller.signal, onProgress: progressFn });
+      const scans=[], failures=[];
+      try {
+        await this.ensureFunctions(primary,{ autoWasm:options.autoWasm, signal: controller.signal, onProgress: progressFn });
+      } catch (error) {
+        // REG-DISCOVERY-REPLAY: a capped retry allows a partial graph.
+        if (!options.autoWasm || error?.code !== 'FUNCTION_DISCOVERY_INCOMPLETE') throw error;
+        failures.push('function-discovery-incomplete');
+      }
       throwIfAborted();
       if(epoch!==this.backend.gen)return null;
-      const scans=[], failures=[];
       let calls=PROGRAM_MERGE_LIMITS.calls, refs=PROGRAM_MERGE_LIMITS.refs, kinds=PROGRAM_MERGE_LIMITS.kindWords;
       let remainingBytes=regions.reduce((n,r)=>n+BigInt(r.size),0n);
       const share=(remaining,size,total)=>remaining>0&&total>0n?Math.max(1,Math.min(remaining,Number((BigInt(remaining)*size+total-1n)/total))):0;

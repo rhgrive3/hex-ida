@@ -628,14 +628,21 @@ function installCancellableFunctionDiscovery(app) {
             const share = remaining > 0 && remainingBytes > 0n
               ? Math.max(1, Math.min(remaining, Number((BigInt(remaining) * size + remainingBytes - 1n) / remainingBytes)))
               : 0;
-            if (share <= 0) {
+            // REG-DISCOVERY-REPLAY (ux-review-51-staged-auto-analysis.test.mjs):
+            // the worker counts old and new starts together. For a strict
+            // retry, allow replay of this region without raising the number
+            // of new starts that can be admitted.
+            const replay = autoWasm && sameArtifact && wasComplete
+              ? symbols.functionCountIn?.(item) ?? 0 : 0;
+            const limit = Math.min(400_000, share + replay);
+            if (limit <= 0) {
               results.push({ regionId:item.id, complete:false, skipped:true });
               reasons.push(`function-global-budget:${item.id}`);
               remainingBytes -= size;
               continue;
             }
             let progressOpen = true, fraction = 0;
-            const request = app.backend.guessFunctions(item.id, share, (progress) => {
+            const request = app.backend.guessFunctions(item.id, limit, (progress) => {
               if (!progressOpen || producerController.signal.aborted) return;
               const { done, all } = progress ?? {};
               if (Number.isFinite(done) && Number.isFinite(all) && all > 0) fraction = Math.max(fraction, Math.min(1, done / all));
@@ -650,17 +657,29 @@ function installCancellableFunctionDiscovery(app) {
               abortIfNeeded(producerController.signal);
               assertCurrent();
               if (completedByPeer()) return symbols;
+              let overBudget = false;
               if (result?.starts?.length) {
                 // REG-MACHO-DISCOVERY-BUDGET (tests/audit-9993-app-state.test.mjs):
                 // Replaying 199,941 already counted LC starts must leave space
                 // for 100 stubs. Keep the worker's partial status intact (#5558).
-                const added = symbols.addFunctions(result.starts, { source:'heuristic', confidence:0.55, confirmed:false });
+                let starts = result.starts;
+                if (replay && starts.length > share) {
+                  const fresh = [];
+                  for (const start of starts) {
+                    if (symbols.functionEvidence?.(start)) continue;
+                    if (fresh.length >= share) { overBudget = true; break; }
+                    fresh.push(start);
+                  }
+                  starts = fresh;
+                }
+                const added = symbols.addFunctions(starts, { source:'heuristic', confidence:0.55, confirmed:false });
                 symbols.guessed = true;
-                remaining = Math.max(0, remaining - (added ?? result.starts.length));
+                remaining = Math.max(0, remaining - (added ?? starts.length));
               }
-              const complete = result?.discoveryComplete === true || result?.completeness?.complete === true || result?.complete === true;
-              results.push({ regionId:item.id, complete, capped:!!result?.capped, discovered:result?.starts?.length || 0 });
-              if (!complete) reasons.push(`${item.id}:${result?.completeness?.reason || result?.truncationReason || 'function-discovery-incomplete'}`);
+              const complete = !overBudget && (result?.discoveryComplete === true || result?.completeness?.complete === true || result?.complete === true);
+              results.push({ regionId:item.id, complete, capped:overBudget || !!result?.capped, discovered:result?.starts?.length || 0 });
+              if (overBudget) reasons.push(`function-global-budget:${item.id}`);
+              else if (!complete) reasons.push(`${item.id}:${result?.completeness?.reason || result?.truncationReason || 'function-discovery-incomplete'}`);
             } finally {
               progressOpen = false;
               producerController.signal.removeEventListener('abort', onAbort);
@@ -705,7 +724,9 @@ function installCancellableFunctionDiscovery(app) {
           if (autoWasm && !complete && symbols.functionDiscovery?.discoveryKey === discoveryKey
             && symbols.functionDiscovery.complete === true) {
             // Neither replace the complete manual result nor label it as automatic.
-            throw Object.assign(new Error('Automatic function discovery incomplete'), { code:'AUTO_WASM_REQUIRED' });
+            throw Object.assign(new Error('Automatic function discovery incomplete'), {
+              code:'FUNCTION_DISCOVERY_INCOMPLETE', discovery:symbols.functionDiscovery, reasons,
+            });
           }
           symbols.functionDiscovery = {
             complete, attempted:true, regionSetKey, discoveryKey, autoWasm, regions:results,
