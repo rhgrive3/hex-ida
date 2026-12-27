@@ -784,3 +784,44 @@ test('Bug 7 [P2]: product-hardened safely handles null, undefined, and non-objec
     }
   });
 });
+
+test('REG-EXPLORER-SIZE: native size column and metadata mark bounded gaps as estimates', async () => {
+  const { installProductUI } = await import('../js/ui/product-base.js');
+  await withDom(async ({doc}) => {
+    const store = createStore({
+      fileInfo: {name:'sizes.bin',arch:'arm64'},
+      regions: [{vmAddr:0x1000n,size:48n,exec:true}, {vmAddr:0x2000n,size:32n,exec:true}],
+    });
+    const funcs = [0x1000n,0x1010n,0x1010n,0x2000n];
+    const symbols = {funcs, addrs:funcs, names:['known','bounded','alias','last'], funcEnds:[0x1008n,null,null,null],
+      nextFunctionStart:addr => funcs[funcs.indexOf(addr)+1],
+      functionAt:addr => ({start:addr, index:funcs.indexOf(addr), end:symbols.funcEnds[funcs.indexOf(addr)]})};
+    doc.createDocumentFragment = () => doc.createElement('fragment');
+    const bookmarks = { list:() => funcs.slice(0,2).map(addr => ({addr})) };
+    const notes = { names:new Map([[0x1000n,'known'], [0x1010n,'bounded']]) };
+    const ui = installProductUI({store, symbols, bookmarks, notes});
+    ui.router.navigate('/explorer/functions');
+    await flushMicrotasks();
+    const host = doc.getElementById('ui-route-host');
+    const rows = host.querySelectorAll('.ui-index-function');
+    assert.equal(rows.length, 4, host.textContent);
+    assert.equal(rows[0].querySelector('.nt-size').textContent, '8 B');
+    assert.equal(rows[0].querySelector('.ui-fn-size').classList.contains('is-gap'), false);
+    assert.equal(rows[1].querySelector('.ui-list-row-meta').textContent, '~32 B');
+    assert.equal(rows[1].querySelector('.nt-size').textContent, '~32 B');
+    assert.ok(rows[1].querySelector('.ui-fn-size').classList.contains('is-gap'));
+    assert.equal(rows[2].querySelector('.nt-size').textContent, '~32 B');
+    assert.equal(rows[3].querySelector('.ui-fn-size'), null);
+    const sort = host.querySelector('.ui-explorer-sort');
+    sort.value = 'size';
+    sort.dispatchEvent({type:'change'});
+    await flushMicrotasks();
+    assert.equal(host.querySelector('.nt-size').textContent, '~32 B');
+    for (const mode of ['saved','edited']) {
+      host.querySelector('.ui-' + mode + '-filter-chip').click();
+      await flushMicrotasks();
+      const labels = host.querySelectorAll('.ui-list-row-meta').map(el => el.textContent);
+      assert.deepEqual(labels, ['~32 B','8 B'], mode);
+    }
+  });
+});

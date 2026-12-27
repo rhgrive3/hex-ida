@@ -1770,12 +1770,7 @@ function sortFunctionItems(items, sortMode, app, editedMap = null) {
     return items;
   }
   if (mode === 'size') {
-    items.sort((a, b) => {
-      const as = a.size != null && Number.isFinite(Number(a.size)) ? Number(a.size) : -1;
-      const bs = b.size != null && Number.isFinite(Number(b.size)) ? Number(b.size) : -1;
-      if (bs !== as) return bs - as;
-      return compareAddr(a, b);
-    });
+    items.sort((a, b) => explorerIndex.compareFunctionSize(a, b) || compareAddr(a, b));
     return items;
   }
   if (mode === 'priority') {
@@ -1787,8 +1782,7 @@ function sortFunctionItems(items, sortMode, app, editedMap = null) {
         if (app?.bookmarks?.has?.(big)) score += 1000;
         if (edited.has(big.toString())) score += 500;
       } catch { recordFallback('product-base:catch_L1347'); }
-      if (item.size != null && Number.isFinite(Number(item.size))) score += Math.min(200, Math.log2(1 + Math.max(0, Number(item.size))) * 10);
-      return score;
+      return score + explorerIndex.functionSizePriority(item);
     };
     items.sort((a, b) => {
       const diff = scoreOf(b) - scoreOf(a);
@@ -2968,12 +2962,16 @@ function renderExplorer(app, router, route, routeContext = {}) {
         const preview = bmNote || cmt;
         return [addressText(addrBig), preview].filter(Boolean).join(' · ');
       };
+      const lookupSize = explorerIndex.functionSizeLookup(app);
       const fnSizeOf = (addrBig) => {
-        try {
-          const fn = app.symbols?.functionAt?.(addrBig);
-          if (fn?.end != null && fn?.start != null && fn.end > fn.start) return Number(fn.end - fn.start);
-        } catch { recordFallback('product-base:catch_L2238'); }
-        return null;
+        try { return lookupSize(addrBig); }
+        catch { recordFallback('product-base:catch_L2238'); }
+        return { size:null };
+      };
+      const sizeLabel = item => {
+        if (item.size != null) return item.size + ' B';
+        if (item.estimatedSize != null) return '~' + item.estimatedSize + ' B';
+        return sortMode === 'size' ? text('サイズ未確定', 'Size unknown') : '';
       };
 
       const makeFnRowAction = (rowAddr, rowName, onToggled) => {
@@ -3015,7 +3013,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           const liveName = isFunctionStart(app, bAddr)
             ? (app.symbols?.nameAt?.(bAddr) || bm.name || functionName(app, bAddr))
             : (bm.name || bookmarkLabel(app, bAddr));
-          return { ...bm, addr: bAddr, name: liveName, size: fnSizeOf(bAddr) };
+          return { ...bm, addr: bAddr, name: liveName, ...fnSizeOf(bAddr) };
         });
         sortFunctionItems(saved, sortMode, app, editedMap);
         showRows(saved, (bm) => {
@@ -3027,7 +3025,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           return listRow({
             title: bName,
             subtitle: buildFnSubtitle(bAddr, bm),
-            meta: tags || (bm.size != null ? String(bm.size) + ' B' : ''),
+            meta: tags || sizeLabel(bm),
             badge: makeEditedBadge(bAddr.toString()),
             action,
             onClick: () => openAddressTarget(app, router, bAddr),
@@ -3047,7 +3045,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
             const hay = [eName, addressText(eAddr), entry.comment, bmEntry?.note].filter(Boolean).join(' ').toLowerCase();
             if (!hay.includes(ql)) continue;
           }
-          editedRows.push({ addr: eAddr, name: eName, size: fnSizeOf(eAddr) });
+          editedRows.push({ addr: eAddr, name: eName, ...fnSizeOf(eAddr) });
         }
         sortFunctionItems(editedRows, sortMode, app, editedMap);
         showRows(editedRows, (item) => {
@@ -3058,7 +3056,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           return listRow({
             title: prettyName(item.name) || item.name,
             subtitle: buildFnSubtitle(itemAddr),
-            meta: item.size != null ? String(item.size) + ' B' : (sortMode === 'size' ? text('サイズ未確定', 'Size unknown') : ''),
+            meta: sizeLabel(item),
             badge: makeEditedBadge(itemAddr.toString()),
             action,
             onClick: () => openAddressTarget(app, router, itemAddr),
@@ -3101,22 +3099,23 @@ function renderExplorer(app, router, route, routeContext = {}) {
           const row = listRow({
             title: prettyName(item.name) || item.name,
             subtitle: [buildFnSubtitle(itemAddr), libraryLabel(itemAddr)].filter(Boolean).join(' · '),
-            meta: item.size != null ? String(item.size) + ' B' : (sortMode === 'size' ? text('サイズ未確定', 'Size unknown') : ''),
+            meta: sizeLabel(item),
             badge: makeEditedBadge(itemAddr.toString()),
             action,
             onClick: () => openAddressTarget(app, router, itemAddr),
           });
           row.classList.add('ui-index-function');
           if (/^(sub_|loc_|fun_)[0-9a-f]+$/i.test(item.name)) row.classList.add('is-unnamed');
-          const size = Number(item.size ?? fnSizeOf(itemAddr));
-          // A following symbol bounds the gap, not the size of this function.
-          const next = size > 0 ? null : app.symbols?.nextFunctionStart?.(itemAddr);
-          const span = next == null ? size : Number(next - itemAddr);
-          if (Number.isFinite(span) && span > 0) {
-            const bar = h('span', next == null ? 'ui-fn-size' : 'ui-fn-size is-gap');
-            bar.title = next == null ? size + ' B' : text('次の関数まで ', 'To next function: ') + span + ' B';
-            bar.style.setProperty('--extent', Math.min(100, Math.log2(span + 1) * 6) + '%');
-            row.querySelector('.ui-list-row-main')?.append(bar, h('span', 'nt-size mono', span.toLocaleString() + ' B'));
+          // REG-EXPLORER-SIZE: the desktop size column and bar must use the
+          // same bounded gap as the sort, including when a region ends first.
+          const span = item.size ?? item.estimatedSize;
+          if (span != null && Number.isFinite(Number(span)) && span > 0) {
+            const estimated = item.size == null;
+            const bar = h('span', estimated ? 'ui-fn-size is-gap' : 'ui-fn-size');
+            bar.title = (estimated ? text('推定サイズ ', 'Estimated size: ') : '') + span + ' B';
+            bar.style.setProperty('--extent', Math.min(100, Math.log2(Number(span) + 1) * 6) + '%');
+            const label = (estimated ? '~' : '') + span.toLocaleString() + ' B';
+            row.querySelector('.ui-list-row-main')?.append(bar, h('span', 'nt-size mono', label));
           }
           return row;
         }, hiddenCount ? text(`ライブラリに ${hiddenCount.toLocaleString()} 件あります。`, `${hiddenCount.toLocaleString()} matches are in libraries.`) : text('関数名がまだ復元されていない可能性があります。', 'Function names may not be recovered yet.'),
