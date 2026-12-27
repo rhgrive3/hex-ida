@@ -2880,14 +2880,14 @@ export function showScript(app) {
       out.append(row);
       out.scrollTop = out.scrollHeight;
     };
-    const start = performance.now();
+    const start = performance.now(); // clock-ok: elapsed time label only, never used to stop the script.
     const elapsed = () => Math.floor((performance.now() - start) / 1000) + pick(' 秒', 's');
     const tick = () => {
       if (isCurrent()) status.textContent = pick('実行中 ', 'Running ') + elapsed();
     };
     cancel.hidden = false;
     tick();
-    const timer = setInterval(tick, 1000);
+    const timer = setInterval(tick, 1000); // clock-ok: refreshes the status label only.
     try {
       const res = await runScript(ta.value, app, write, { signal: localController.signal });
       if (!isCurrent()) return;
