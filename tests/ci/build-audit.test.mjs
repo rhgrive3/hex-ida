@@ -180,6 +180,13 @@ test('#10194 both userscript loaders rewrite expressions only and enforce pack c
   const source = '// import.meta.url\nconst s="import.meta.url", r=/import.meta.url/, t=`import.meta.url ${import.meta.url}`;';
   const input = source + '\nif (active) /import.meta.url/.test(input);'
     + '\nif (check(input)) /import.meta.url/.exec(input);'
+    + '\nif (active) { work(); } /import.meta.url/.test(input);'
+    + '\nif (active) { if (ok) {} } else {} /import.meta.url/.exec(input);'
+    + '\nfor (let i; {} / import.meta.url.length / 2; ) {}'
+    + '\nclass T { #do; f() { return class extends this.#do {} / import.meta.url.length / 2; } }'
+    + '\nconst n = class extends λdo {} / import.meta.url.length / 2;'
+    + '\nconst u = class extends \\u{3bb}do {} / import.meta.url.length / 2;'
+    + '\nconst ratio = {} / import.meta.url.length / 2;'
     + '\nconst q = f(x) / import.meta.url.length / 2;';
   fs.writeFileSync(file, input);
   for (const plugin of [protectedImportMetaPlugin({ rootDir: dir }),
@@ -187,7 +194,7 @@ test('#10194 both userscript loaders rewrite expressions only and enforce pack c
     let load;
     plugin.setup({ onLoad: (_, cb) => { load = cb; } });
     assert.equal((await load({ path: file })).contents, input
-      .replace('/ import.meta.url.length', '/ "https://hex.invalid/entry.js".length')
+      .replaceAll('/ import.meta.url.length', '/ "https://hex.invalid/entry.js".length')
       .replace('${import.meta.url}', '${"https://hex.invalid/entry.js"}'));
   }
   assert.throws(() => readSignaturePack(dir, '../outside.hsig1.gz'), /Invalid/);

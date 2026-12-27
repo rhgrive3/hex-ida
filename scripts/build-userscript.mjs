@@ -331,9 +331,10 @@ function scanSource(source, findModuleUrls = false) {
 
   function scanCode(start, stopAtTemplateBrace = false) {
     let i = start;
-    let braceDepth = 0;
+    const identifier = /(?:[$_\p{ID_Start}]|\\u(?:[\da-fA-F]{4}|\{[\da-fA-F]+\}))(?:[$\u200c\u200d\p{ID_Continue}]|\\u(?:[\da-fA-F]{4}|\{[\da-fA-F]+\}))*/uy;
+    const blockBraces = [];
     const controlParens = [];
-    let lastSignificantCodeChar = '';
+    let lastSignificantCodeChar = stopAtTemplateBrace ? '(' : '';
     let lastWord = '';
     while (i < len) {
       const ch = source[i];
@@ -393,20 +394,20 @@ function scanSource(source, findModuleUrls = false) {
           continue;
         }
       }
-      if (stopAtTemplateBrace) {
-        if (ch === '{') {
-          braceDepth++;
-          lastSignificantCodeChar = ch;
-          i++;
-          continue;
-        }
-        if (ch === '}') {
-          if (braceDepth === 0) return { index: i };
-          braceDepth--;
-          lastSignificantCodeChar = ch;
-          i++;
-          continue;
-        }
+      // #10196: if (ok) {} /import.meta.url/ starts a regex, but
+      // const n = {} / import.meta.url.length is division. Track nested
+      // blocks independently of object literals (tests/ci/build-audit).
+      if (ch === '{') {
+        blockBraces.push(!lastSignificantCodeChar
+          || (lastSignificantCodeChar === ';' && controlParens.at(-1)?.forDepth !== blockBraces.length)
+          || lastSignificantCodeChar === '{'
+          || /^(?:else|do|try|finally)$/.test(lastWord));
+      } else if (ch === '}') {
+        if (!blockBraces.length && stopAtTemplateBrace) return { index: i };
+        lastSignificantCodeChar = blockBraces.pop() ? '' : '}';
+        lastWord = '';
+        i++;
+        continue;
       }
       if (findModuleUrls && source.startsWith('import.meta.url', i)
           && lastSignificantCodeChar !== '.' && !/[\w$]/.test(source[i + 15] || '')) {
@@ -471,10 +472,10 @@ function scanSource(source, findModuleUrls = false) {
           }
         }
       }
-      if (/[A-Za-z_$]/.test(ch)) {
-        let end = i + 1;
-        while (end < len && /[A-Za-z0-9_$]/.test(source[end])) end++;
-        lastWord = lastSignificantCodeChar === '.' ? '' : source.slice(i, end);
+      identifier.lastIndex = i;
+      if (identifier.test(source)) {
+        const end = identifier.lastIndex;
+        lastWord = lastSignificantCodeChar === '.' || lastSignificantCodeChar === '#' ? '' : source.slice(i, end);
         lastSignificantCodeChar = 'word';
         i = end;
         continue;
@@ -482,9 +483,12 @@ function scanSource(source, findModuleUrls = false) {
       // #10194 B-R8-001: after if (active) a slash can start a regex
       // statement, while f(x) / import.meta.url.length is division.
       // Account for nested conditions (tests/ci/build-audit.test.mjs).
-      if (ch === '(') controlParens.push(/^(?:if|while|for|with)$/.test(lastWord));
+      if (ch === '(') controlParens.push({
+        control: /^(?:if|while|for|with)$/.test(lastWord),
+        forDepth: lastWord === 'for' ? blockBraces.length : null,
+      });
       if (!/\s/.test(ch)) {
-        lastSignificantCodeChar = ch === ')' && controlParens.pop() ? '' : ch;
+        lastSignificantCodeChar = ch === ')' && controlParens.pop()?.control ? '' : ch;
         lastWord = '';
       }
       i++;
