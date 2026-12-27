@@ -374,6 +374,17 @@ test('#10196 invalid registry owners fail before selecting a lane', () => {
   }
 });
 
+test('#10196 explicit filters cannot produce an empty successful gate', () => {
+  const run = (...args) => spawnSync(process.execPath, ['tools/validation/run-registry.mjs', ...args],
+    { cwd: ROOT, encoding: 'utf8' });
+  for (const mode of [[], ['--dry-run'], ['--list']]) {
+    assert.equal(run('--lane', 'pr-fast', '--owner', 'independent-verify', ...mode).status, 2);
+    assert.equal(run('--lane=nightly', '--owner=independent-verify', '--shard=2/2', ...mode).status, 2);
+  }
+  assert.equal(run('--list', '--shard').status, 2);
+  assert.equal(run('--list', '--lane=nightly', '--owner=independent-verify', '--shard=1/2').status, 0);
+});
+
 test('the batch summary object is not part of the JSON summary fields', async () => {
   const root = writeFixtureRepo();
   const registries = [{ file: 'r.json', owner: 'FIX', tests: [nt('pass-a.test.mjs'), nt('pass-c.test.mjs')] }];

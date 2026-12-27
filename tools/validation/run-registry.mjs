@@ -674,20 +674,33 @@ const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(pat
 if (isMain) {
   const args = process.argv.slice(2);
   const getArg = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : null; };
-  const lane = getArg('--lane');
   const usageError = flag => { console.error('Invalid or missing value for ' + flag); process.exit(2); };
-  if (args.includes('--lane') && !['pr-fast','pr-full','cpp-native','browser','nightly'].includes(lane)) usageError('--lane');
+  // #10196: validate the actual lane and shard, including --flag=value.
+  function filterValue(flag) {
+    const flags = args.filter(a => a === flag || a.startsWith(flag + '='));
+    if (!flags.length) return null;
+    const value = flags[0] === flag ? getArg(flag) : flags[0].slice(flag.length + 1);
+    if (flags.length !== 1 || !value || value.startsWith('--')) usageError(flag);
+    return value;
+  }
+  const lane = filterValue('--lane');
+  if (lane && !['pr-fast','pr-full','cpp-native','browser','nightly'].includes(lane)) usageError('--lane');
   for (const [flag, min] of [['--jobs',1], ['--timeout-ms',1000]]) {
     const raw = getArg(flag);
     if (args.includes(flag) && (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)) || Number(raw) < min)) usageError(flag);
   }
   // #10196: a misspelled owner must not turn a gate into an empty
   // successful run (tests/validation/run-registry-lpt.test.mjs).
-  const ownerFlags = args.filter(arg => arg === '--owner' || arg.startsWith('--owner='));
-  const owner = ownerFlags[0]?.startsWith('--owner=') ? ownerFlags[0].slice(8) : getArg('--owner');
+  const owner = filterValue('--owner');
   const registries = loadRegistries();
-  if (ownerFlags.length && (ownerFlags.length !== 1 || !registries.some(reg => reg.owner === owner))) usageError('--owner');
-  const shard = getArg('--shard');
+  if (owner && !registries.some(reg => reg.owner === owner)) usageError('--owner');
+  const shard = filterValue('--shard');
+  function requireSelection(count) {
+    if ((owner || shard) && count === 0) {
+      console.error('[run-registry] No tests selected by --owner or --shard in the requested lane');
+      process.exit(2);
+    }
+  }
   const jsonOut = getArg('--json-out');
   const jobsArg = Number.parseInt(getArg('--jobs') || process.env.HEX_REGISTRY_JOBS || '', 10);
   const jobs = Number.isFinite(jobsArg) && jobsArg >= 1 ? jobsArg : Math.max(1, (os.availableParallelism?.() || os.cpus().length || 2));
@@ -699,7 +712,9 @@ if (isMain) {
   const onWarning = (msg) => console.warn(`[run-registry] WARNING: ${msg}`);
 
   if (args.includes('--list')) {
-    for (const e of selectEntries({ registries, lane, owner, shard, shardStrategy, onWarning })) console.log(`${e.lane}\t${e.runner}\t${e.path}${e.knownFailing ? '\t(known-failing)' : ''}`);
+    const entries = selectEntries({ registries, lane, owner, shard, shardStrategy, onWarning });
+    requireSelection(entries.length);
+    for (const e of entries) console.log(`${e.lane}\t${e.runner}\t${e.path}${e.knownFailing ? '\t(known-failing)' : ''}`);
     process.exit(0);
   }
 
@@ -717,6 +732,7 @@ if (isMain) {
     },
   });
 
+  requireSelection(res.selected);
   for (const d of res.details) {
     if (d.status === 'failed') {
       console.error(`FAIL ${d.path}${d.reason ? ` (${d.reason})` : ''}\n${d.tail || ''}\n`);
