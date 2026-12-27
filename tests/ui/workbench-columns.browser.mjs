@@ -425,7 +425,18 @@ async function narrower() {
       assert.equal(await page.locator('.ui-asm-strip').count(), 0, 'the strip only stands in for a closed pane');
       if (!wants.list) assert.equal(await page.locator('.ui-function-list-row').count(), 0, 'no hidden list is built');
       if (!wants.pane) assert.equal(await page.locator('.ui-asm-row').count(), 0, 'no hidden instructions are built');
-      if (wants.row) for (const row of ['.ui-asm-row', '.ui-function-list-row']) assert.ok((await page.locator(row).first().boundingBox()).height >= wants.row, row);
+      if (wants.row) {
+        // #10217: on a 1366×1024 touch screen, a virtual list can recycle
+        // its first row between lookup and boundingBox(). Measure both
+        // live rows in one frame, then check the original 44px minimum.
+        const rows = ['.ui-asm-row', '.ui-function-list-row'];
+        const heights = await page.waitForFunction(selectors => {
+          const values = selectors.map(selector => document.querySelector(selector)?.getBoundingClientRect().height);
+          return values.every(height => height > 0) && values;
+        }, rows);
+        const values = await heights.jsonValue();
+        for (const [index, row] of rows.entries()) assert.ok(values[index] >= wants.row, row);
+      }
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       assert.deepEqual(errors, []);
     });

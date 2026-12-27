@@ -172,6 +172,22 @@ try {
       check(`${name}: REG-LAUNCHER-FOCUS: returning to tablet keeps keyboard focus on the launcher`,
         await launcher.evaluate(button => button.matches(':focus') && !button.closest('[inert]')));
       await page.setViewportSize({ width, height });
+      // #10217: restoring 1440×900 can deliver a virtual-list scroll
+      // after the menu opens. Let resize observers and their scroll events
+      // finish first. Scrolling outside a menu intentionally dismisses it.
+      await page.evaluate(() => new Promise(resolve => {
+        let frame;
+        const settled = () => {
+          document.removeEventListener('scroll', afterScroll, true);
+          resolve();
+        };
+        const afterScroll = () => {
+          cancelAnimationFrame(frame);
+          frame = requestAnimationFrame(() => { frame = requestAnimationFrame(settled); });
+        };
+        document.addEventListener('scroll', afterScroll, true);
+        afterScroll();
+      }));
     }
 
     // Display toggles live in the function "•••" menu under 「表示」 (one menu
