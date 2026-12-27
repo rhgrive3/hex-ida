@@ -749,6 +749,35 @@ async function inspector() {
     await page.evaluate(() => { const v = window.__app.viewer; v.goToRow(0, 'top'); v.invalidate(); });
     await page.waitForFunction(() => !/100000490/.test(document.querySelector('.addr-cur').textContent));
   };
+  await check('REG-LISTING-TARGET: the note shortcut follows the address bar before and after scrolling', async () => {
+    await selectLine();
+    await page.waitForFunction(() => document.querySelector('#addr-cur').textContent === '0x100000490');
+    const checkNote = async (expected) => {
+      assert.equal(await page.locator('#addr-cur').textContent(), expected);
+      await page.keyboard.press(';');
+      const note = page.locator('#overlays .sheet-form:not(.parked)');
+      const target = (await note.locator('.hint').textContent()).split('\n')[0];
+      await note.locator('.sheet-done').click();
+      await note.waitFor({ state: 'detached' });
+      assert.equal(target, expected);
+    };
+    await checkNote('0x100000490');
+    await scrollAway();
+    const top = await page.evaluate(() => {
+      const v = window.__app.viewer;
+      return '0x' + v.topAddress().toString(16).toUpperCase();
+    });
+    assert.notEqual(top, '0x100000490');
+    await checkNote(top);
+    // The previous selection can come back into view without a scroll event.
+    try {
+      await page.setViewportSize({ width: 1440, height: 1100 });
+      await page.waitForFunction(() => document.querySelector('#addr-cur').textContent === '0x100000490');
+      await checkNote('0x100000490');
+    } finally {
+      await page.setViewportSize({ width: 1440, height: 620 });
+    }
+  });
   await check('REG-INSPECTOR-ADDRESS: after scrolling, the pane still acts on the line it explains', async () => {
     await selectLine(); await scrollAway();
     assert.match(await page.locator('.nt-ins-facts dd').first().textContent(), /100000490/);

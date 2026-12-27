@@ -38,6 +38,8 @@ import { showTools, prettyName } from './tools.js';
 import { NavigationHistory } from './navigation.js';
 import { STRING_SCAN_BUDGET, CompactStringTable, computeStringBatchBudget, createStringCursor, isStringCursorStale, scanStringBatch } from './string-budget.js';
 import { productDescriptor } from './platform/product-descriptor.js';
+import { deltaReplacementSummary } from './cache/delta-replacement.js';
+import { stableStringify } from './core/identity/index.js';
 import { ProductWorkspace } from './workspace.js';
 import { isNotesIdbAvailable, NotesIdbBackend } from './platform/notes-idb.js';
 import { formatProjectError } from './project/errors.js';
@@ -3588,7 +3590,7 @@ export class App {
       reason: entry.reason ?? null,
       ...(Array.isArray(entry.lines) ? { lines: entry.lines.map(String) } : {}),
       ...(typeof entry.source === 'string' ? { source: entry.source } : {}),
-      ...(entry.enabled === false ? { enabled: false } : {}),
+      enabled: entry.enabled !== false,
     }));
     const delta = {
       names: hasNotes ? Object.fromEntries(notes.names) : {},
@@ -3638,27 +3640,36 @@ export class App {
       const { delta, resume = {} } = record;
       const notes = this.notes;
       if (notes && notes !== EMPTY_NOTES) {
-        const preNames = mergeExisting ? new Map(notes.names) : null;
-        const preComments = mergeExisting ? new Map(notes.comments) : null;
-        const preVars = mergeExisting ? new Map(notes.vars) : null;
-        const preTypes = mergeExisting ? new Map(notes.types) : null;
-        notes.names.clear();
-        notes.comments.clear();
-        notes.vars.clear();
-        notes.types.clear();
-        for (const [k, v] of Object.entries(delta.names || {})) notes.names.set(k, v);
-        for (const [k, v] of Object.entries(delta.comments || {})) notes.comments.set(k, v);
-        for (const [k, v] of Object.entries(delta.vars || {})) notes.vars.set(k, v);
-        for (const [k, v] of Object.entries(delta.types || {})) notes.types.set(k, v);
-        if (mergeExisting) {
-          for (const [k, v] of preNames) notes.names.set(k, v);
-          for (const [k, v] of preComments) notes.comments.set(k, v);
-          for (const [k, v] of preVars) notes.vars.set(k, v);
-          for (const [k, v] of preTypes) notes.types.set(k, v);
+        // REG-DELTA-REPLACE (tests/ui/project-settings-import.browser.mjs):
+        // only auto-resume merges edits. If explicit replacement cannot be
+        // saved, restore the live maps before touching bookmarks or history.
+        const fields = ['names', 'comments', 'vars', 'types'];
+        const previous = fields.map(field => ({ field, entries: new Map(notes[field]) }));
+        const structs = notes.structs;
+        const dirty = notes.dirty;
+        let rollback = !mergeExisting;
+        try {
+          for (const { field, entries } of previous) {
+            const map = notes[field];
+            map.clear();
+            for (const [key, value] of Object.entries(delta[field] || {})) map.set(key, value);
+            if (mergeExisting) for (const [key, value] of entries) map.set(key, value);
+          }
+          notes.structs = Array.isArray(delta.structs) ? delta.structs.slice() : [];
+          notes.dirty = true;
+          const saved = notes.id && notes.save({ replace: !mergeExisting });
+          if (!saved && !mergeExisting) return false;
+          rollback = false;
+        } finally {
+          if (rollback) {
+            for (const { field, entries } of previous) {
+              notes[field].clear();
+              for (const [key, value] of entries) notes[field].set(key, value);
+            }
+            notes.structs = structs;
+            notes.dirty = dirty;
+          }
         }
-        notes.structs = Array.isArray(delta.structs) ? delta.structs.slice() : [];
-        notes.dirty = true;
-        if (notes.id) notes.save();
       }
 
       if (this.bookmarks) {
@@ -3851,7 +3862,13 @@ export class App {
     const deltaKey = this._currentDeltaKey();
     if (!deltaKey) return false;
     try {
-      return await this.deltaSession.save(deltaKey, this._captureDeltaRecord());
+      const epoch = this.backend.gen;
+      const sliceIndex = this.store.get('sliceIndex');
+      const saved = await this.deltaSession.save(deltaKey, this._captureDeltaRecord());
+      if (!saved && this.deltaSession.lastError && epoch === this.backend.gen && sliceIndex === this.store.get('sliceIndex')) {
+        this._reportSaveError(this.deltaSession.lastError);
+      }
+      return saved;
     } catch (error) {
       this._reportSaveError(error);
       return false;
@@ -3909,7 +3926,7 @@ export class App {
     };
   }
 
-  async importDeltaJson(text, { allowMismatch = false } = {}) {
+  async importDeltaJson(text, { allowMismatch = false, confirmReplace = null } = {}) {
     if (!this.store.get('fileInfo')) throw new Error('open-file-first');
     const expectedSha256 = this._currentDeltaFingerprint()?.sha256 || null;
     const parsed = parseDeltaJson(text, expectedSha256);
@@ -3925,9 +3942,34 @@ export class App {
         savedCount: parsed.record.savedCount,
       };
     }
-    this._deltaReadyEpoch = this.backend.gen;
-    this._deltaReadySlice = this.store.get('sliceIndex');
-    this._applyDeltaRecord(parsed.record, { restoreNavigation: true });
+    // REG-DELTA-REPLACE: the same file hash does not mean the local edits
+    // are disposable. Do not change readiness, history or storage before consent.
+    // See tests/ui/project-settings-import.browser.mjs (cancel + stale preview).
+    const epoch = this.backend.gen;
+    const slice = this.store.get('sliceIndex');
+    const notes = this.notes;
+    if (!notes?.id || notes === EMPTY_NOTES) return { ok: false, error: 'notes-unavailable' };
+    const current = this._captureDeltaRecord().delta;
+    const summary = deltaReplacementSummary(current, parsed.record.delta);
+    if (summary.deleted || summary.overwritten) {
+      if (typeof confirmReplace !== 'function') {
+        return { ok: false, error: 'delta-confirmation-required', summary };
+      }
+      const before = stableStringify(current);
+      if (await confirmReplace(summary) !== true) return { ok: false, cancelled: true };
+      if (epoch !== this.backend.gen || slice !== this.store.get('sliceIndex') || notes !== this.notes
+          || this.store.get('fileLoading') || before !== stableStringify(this._captureDeltaRecord().delta)) {
+        return { ok: false, error: 'delta-preview-changed' };
+      }
+    }
+    if (!this._applyDeltaRecord(parsed.record, { restoreNavigation: true })) {
+      return { ok: false, error: notes.lastSaveError?.code || 'STORAGE_ERROR' };
+    }
+    this._deltaReadyEpoch = epoch;
+    this._deltaReadySlice = slice;
+    // REG-IMPORT-HISTORY: never replay a previous snapshot's edits on the
+    // replacement. Clear before awaiting the save so new edits remain undoable.
+    this.clearUndoHistory();
     await this.flushDeltaSave();
     this.workspace?.autosave?.();
     this.viewer?.setSymbols?.(this.symbols);
@@ -4140,8 +4182,8 @@ export class App {
       // on every cold open merely to learn whether migration data exists.
       const legacyV3=ephemeralMode ? null : findLegacyV3NoteKey(file,info,sliceIndex);
       notes=new NoteStore(id, ephemeralMode ? [] : [legacyV3,legacyV2,legacyNoteKeyForSlice(file,info,sliceIndex)],{
-        ...(ephemeralMode ? { storage: null, enableSync: false } : {}),
-        idb: ephemeralMode ? null : this.notesIdb,
+        memoryOnly: ephemeralMode,
+        idb: this.notesIdb,
         onSaveError: (err) => this._reportSaveError(err),
         onSaveSuccess: () => this._clearSaveError(),
       });
@@ -4790,7 +4832,12 @@ export class App {
   async importProjectFile(file){
     if(!this.store.get('fileInfo'))throw new Error('open-file-first');
     if(!this.workspace.identity)await this.workspace.bind();
-    const project=await this.workspace.importProject(file);this.activeProject=project;this.updateChrome();
+    const project = await this.workspace.importProject(file);
+    // REG-IMPORT-HISTORY (tests/ui/project-settings-import.browser.mjs):
+    // failed imports keep the current undo and redo stacks intact.
+    this.clearUndoHistory();
+    this.activeProject = project;
+    this.updateChrome();
     if (!this._applyingDelta) this.scheduleDeltaSave();
     return project;
   }

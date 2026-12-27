@@ -5,6 +5,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { App } from '../js/app.js';
+import { NoteStore } from '../js/names.js';
+import { PatchSet } from '../js/patch.js';
 import { ProductWorkspace } from '../js/workspace.js';
 import { idaStyleLines } from '../js/decompiler/ida-style.js';
 import { eliminateDeadPreCallStores } from '../js/decompiler/ida-precall-dce.js';
@@ -108,8 +110,22 @@ test('Ephemeral mode blocks all analysisResume, deltaSession, workspace, and Not
 
     const attached = await fakeApp.attachNotes(fakeApp.store.get('file'), fakeApp.store.get('fileInfo'), 0, 7);
     assert.ok(attached, 'attachNotes must still provide an in-memory NoteStore');
-    attached.setName(0x1000n, 'secret_key_fn');
-    attached.setComment(0x1000n, 'confidential');
+    fakeApp.workspace = ws;
+    fakeApp.patches = new PatchSet();
+    await ws.bind();
+    assert.equal(attached.setName(0x1000n, 'secret_key_fn'), true);
+    assert.equal(attached.setComment(0x1000n, 'confidential'), true);
+    assert.equal(attached.dirty, false);
+    assert.equal(attached.lastSaveError, null);
+    assert.equal(attached._channel, null);
+    const file = await ws.exportProject();
+    assert.equal(attached.clear(), true);
+    assert.equal(attached.comment(0x1000n), null);
+    await ws.importProject(file);
+    assert.equal(attached.comment(0x1000n), 'confidential');
+    assert.equal(attached.lastMutationSaved, true);
+    assert.equal(attached.dirty, false);
+    assert.equal(await ws.flushAutosave(), false);
     assert.equal(attached.nameOf(0x1000n), 'secret_key_fn');
     assert.equal(attached._idb, null);
     assert.equal(attached._storage(), null);
@@ -126,6 +142,17 @@ test('Ephemeral mode blocks all analysisResume, deltaSession, workspace, and Not
     if (prevEphemeral === undefined) delete globalThis.__HEX_EPHEMERAL_MODE__;
     else globalThis.__HEX_EPHEMERAL_MODE__ = prevEphemeral;
   }
+});
+
+test('REG-EPHEMERAL-NOTES: missing storage alone must still report save failures', () => {
+  const notes = new NoteStore('unavailable', [], { storage: null, enableSync: false });
+  assert.equal(notes.setComment(0x1000n, 'backup needed'), false);
+  assert.equal(notes.save({ replace: true }), false);
+  assert.equal(notes.lastSaveError.code, 'STORAGE_ERROR');
+  assert.equal(notes.dirty, true);
+  assert.equal(notes.lastMutationSaved, false);
+  assert.equal(notes.clear(), false);
+  notes.dispose();
 });
 
 test('memcpy coalescing rejects reassigned parameter aliasing local array (JS & WASM parity)', () => {

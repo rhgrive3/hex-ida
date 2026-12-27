@@ -10,6 +10,7 @@ import {
   parseHexProject,
   normalizeNavigation,
   projectAnnotationCommitList,
+  projectPatchEnabled,
   ProjectFormatError,
 } from './project/index.js';
 import {
@@ -183,11 +184,26 @@ function noteEntries(map){
   for(const [address,value] of map||[])out.push({address:asBigInt(address),value});
   return out.filter((x)=>x.address!=null);
 }
+function patchMetadata(p){
+  return {
+    addr:p.addr??null,label:p.label??null,reason:p.reason??null,text:p.text??null,
+    ...(Array.isArray(p.lines)?{lines:p.lines.map(String)}:{}),
+    ...(typeof p.source==='string'?{source:p.source}:{}),
+  };
+}
 function patchEntries(patches){
-  return (patches?.list?.()||[]).map((p)=>({
+  return (patches?.listAll?.()??patches?.list?.()??[]).map((p)=>({
     offset:p.offset,before:bytesOf(p.before),after:bytesOf(p.after),
-    addr:p.addr??null,label:p.label??null,reason:p.reason??null,
+    enabled:projectPatchEnabled(p),...patchMetadata(p),
   }));
+}
+// REG-PATCH-SESSION-STATE (tests/project-roundtrip.mjs): restoring a parked
+// +1 via add() activates it or fails on active [0,3). Use the same operation
+// for validation, publication and rollback after a failed notes.save().
+function restorePatch(patches,p){
+  const meta=patchMetadata(p);
+  if(p.enabled===false)patches.addDisabled(p.offset,p.before,p.after,meta);
+  else patches.add(p.offset,p.before,p.after,meta);
 }
 function safeFindings(app){
   const report=app?.autoReport?.report||null;
@@ -323,16 +339,16 @@ export function applyWorkspaceProject(app, project){
         'HEX_PROJECT_PATCH_OUT_OF_RANGE',
       );
     }
-    if(staging.items.has(offset.toString())){
+    if(staging.anyAt(offset)){
       throw new ProjectFormatError(`duplicate patch offset ${offset.toString()}`,'HEX_PROJECT_INVALID_PATCH');
     }
-    const meta={addr:p.addr??null,label:p.label??null,reason:p.reason??null};
+    const entry={offset,before,after,enabled:projectPatchEnabled(p),...patchMetadata(p)};
     try {
-      staging.add(offset,before,after,meta);
+      restorePatch(staging,entry);
     } catch (err) {
       throw new ProjectFormatError(err?.message || 'invalid patch entry','HEX_PROJECT_INVALID_PATCH');
     }
-    stagedPatches.push([offset,before,after,meta]);
+    stagedPatches.push(entry);
   }
   const stagedNames=projectAnnotationCommitList(project.user?.names,'user.names');
   const stagedComments=projectAnnotationCommitList(project.user?.comments,'user.comments');
@@ -473,7 +489,7 @@ export function applyWorkspaceProject(app, project){
       notes.structs=previous.structs;
     }
     notes.dirty=previous.dirty;
-    if(app.patches?.clear){ app.patches.clear(); for(const p of previous.patches) app.patches.add(p.offset,p.before,p.after,{addr:p.addr,label:p.label,reason:p.reason}); }
+    if(app.patches?.clear){ app.patches.clear(); for(const p of previous.patches)restorePatch(app.patches,p); }
     if(app.symbols){
       const restoreTarget=previous.symbolRenames!==null?previous.symbolRenames:previous.names;
       try{
@@ -527,7 +543,7 @@ export function applyWorkspaceProject(app, project){
       notes.dirty=true;
     }
     app.patches.clear();
-    for(const [offset,before,after,meta] of stagedPatches)app.patches.add(offset,before,after,meta);
+    for(const p of stagedPatches)restorePatch(app.patches,p);
     if(app.symbols){syncSymbolRenames(notes.nameEntries().map((entry)=>[entry.addr,entry.name]),previous.names.map(([addr])=>addr));app.viewer?.setSymbols?.(app.symbols);app.syncSymbolsStore?.();}
     const findings=project.findings;
     if(findings&&typeof findings==='object'&&!Array.isArray(findings)

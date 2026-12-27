@@ -3217,7 +3217,12 @@ export class V6Workbench {
     this._binarySha256 = fingerprint.sha256 ? String(fingerprint.sha256) : null;
     const gen = this._autoGen;
     const hexdbGen = ++this._hexdbOpGen;
-    this.sessionPersistence?.attachBinary?.(key);
+    // REG-EPHEMERAL-NOTES (tests/hexdb-session-persistence.test.mjs):
+    // ?ephemeral=1 must neither restore saved notes nor queue a separate
+    // HEX-DB snapshot during editing, switching files or disposing the tab.
+    const persistSession = !this.app?.notes?.memoryOnly && !this.app?._isEphemeralMode?.();
+    if (persistSession) this.sessionPersistence?.attachBinary?.(key);
+    else this.sessionPersistence?.detachBinary?.();
 
     const initialStatus = hasProviders ? AUTO_ANALYSIS_STATUS.IDLE : AUTO_ANALYSIS_STATUS.SKIPPED;
     this._autoAnalysisState = makeInitialAutoAnalysisState(initialStatus, key);
@@ -3231,7 +3236,7 @@ export class V6Workbench {
     this._idleTimer = setTimeout(() => {
       this._idleTimer = null;
       if (this._disposed || gen !== this._autoGen || this._binaryKey !== key) return;
-      void this._enqueueHexdbLifecycle(() => this._activateSession(key, hexdbGen));
+      if (persistSession) void this._enqueueHexdbLifecycle(() => this._activateSession(key, hexdbGen));
       if (hasProviders) {
         void this._runAutoAnalysisPipeline(gen, providers).catch(() => {});
       }

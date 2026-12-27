@@ -93,6 +93,34 @@ const MESSAGES = {
     ja: 'ブラウザのデータベース（IndexedDB）への保存に失敗しました。プライベートブラウジングやストレージ容量不足が原因の可能性があります。現在の作業は画面上に保持されているため、プロジェクトファイル（.hexproj）に書き出してバックアップしてください。',
     en: 'Failed to save to browser IndexedDB. Export a .hexproj file to back up your work.',
   },
+  'delta-preview-changed': {
+    ja: '確認中に作業内容が変わったため、読み込みを中止しました。もう一度内容を確認してください。',
+    en: 'Your work changed during confirmation. Review the changes and try again.',
+  },
+  'delta-confirmation-required': {
+    ja: '変更点の置き換えには確認が必要です。',
+    en: 'Confirm replacement before importing changes.',
+  },
+  DELTA_JSON_TOO_LARGE: {
+    ja: '変更点がファイルの容量上限を超えました。プロジェクト（.hexproj）を書き出してください。',
+    en: 'The changes exceed the delta file size limit. Export a project (.hexproj) instead.',
+  },
+  ENTRY_TOO_LARGE: {
+    ja: '変更点が自動保存の容量上限を超えました。プロジェクト（.hexproj）を書き出してください。',
+    en: 'The changes exceed the autosave size limit. Export a project (.hexproj) instead.',
+  },
+  DELTA_ANNOTATION_TOO_LONG: {
+    ja: '名前・メモ・型のいずれかが文字数上限を超えています。変更点を保存できません。',
+    en: 'A name, note or type exceeds the length limit. Changes could not be saved.',
+  },
+  'delta-json-annotation-too-long': {
+    ja: '変更点に文字数上限を超えた名前・メモ・型があるため、読み込みを中止しました。',
+    en: 'Import cancelled because a name, note or type exceeds the length limit.',
+  },
+  'delta-json-invalid-patch': {
+    ja: '変更点に不正な書き換えが含まれているため、読み込みを中止しました。',
+    en: 'Import cancelled because the changes include an invalid patch.',
+  },
   DELTA_SCAN_INCOMPLETE: {
     ja: '保存領域の一部の読み込みが完了できなかったため、安全のため上書きを停止しました。プロジェクトを書き出してバックアップしてください。',
     en: 'Could not read all saved delta entries; overwriting was paused for safety. Export your project as a backup.',

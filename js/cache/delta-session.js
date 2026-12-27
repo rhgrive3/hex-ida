@@ -8,6 +8,9 @@
  * Never persists raw binary bytes or derived analysis caches.
  */
 
+import {
+  MAX_COMMENT_LENGTH, MAX_NAME_LENGTH, MAX_TYPE_LENGTH, ProjectFormatError, validatePatchEntries,
+} from '../project/index.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 
 export const DELTA_SESSION_FORMAT = 'hex-delta-session';
@@ -163,7 +166,14 @@ function sanitizeJsonValue(value, depth = 0, seen = new WeakSet()) {
   return null;
 }
 
-function normalizeStringMap(input, { addressKeys = false, maxValueLen = 500 } = {}) {
+class DeltaValidationError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+
+function normalizeStringMap(input, { addressKeys = false, maxValueLen }) {
   const out = {};
   if (!input) return out;
   const entries = input instanceof Map
@@ -174,8 +184,14 @@ function normalizeStringMap(input, { addressKeys = false, maxValueLen = 500 } = 
     if (rawVal == null) continue;
     const key = addressKeys ? toAddressDecimalString(rawKey) : String(rawKey).trim();
     if (!key) continue;
-    const val = String(rawVal).slice(0, maxValueLen).trim();
-    if (!val) continue;
+    // REG-DELTA-ANNOTATION-LENGTH (tests/delta-session.mjs): slicing a
+    // 501-unit comment ending in 🙂 at 500 splits the pair. Keep the entire
+    // accepted value or reject the record before writing any storage.
+    const val = String(rawVal);
+    if (val.length > maxValueLen) {
+      throw new DeltaValidationError('DELTA_ANNOTATION_TOO_LONG', `Annotation exceeds ${maxValueLen} characters`);
+    }
+    if (!val.trim()) continue;
     out[key] = val;
   }
   return out;
@@ -208,41 +224,44 @@ function hydrateBookmark(entry) {
 }
 
 function normalizePatchForStorage(entry) {
-  if (!entry || typeof entry !== 'object') return null;
-  const offset = toAddressDecimalString(entry.offset);
-  if (!offset) return null;
-  const before = Array.isArray(entry.before) || ArrayBuffer.isView(entry.before)
-    ? Array.from(entry.before, (b) => Number(b) & 255)
-    : [];
-  const after = Array.isArray(entry.after) || ArrayBuffer.isView(entry.after)
-    ? Array.from(entry.after, (b) => Number(b) & 255)
-    : [];
+  if (!entry || typeof entry !== 'object') throw new DeltaValidationError('DELTA_INVALID_PATCH', 'Invalid patch entry');
+  if (entry.lines != null && (!Array.isArray(entry.lines) || entry.lines.some(line => typeof line !== 'string'))) {
+    throw new DeltaValidationError('DELTA_INVALID_PATCH', 'Patch lines must be strings');
+  }
+  // REG-PATCH-SESSION-STATE (tests/delta-session.mjs): v1/v2 omitted
+  // enabled, so the original state is unknowable. Preserve the legacy
+  // active default only when absent. A string "false" must never activate.
   return {
-    offset,
-    before,
-    after,
+    offset: toAddressDecimalString(entry.offset),
+    before: Array.isArray(entry.before) || entry.before instanceof Uint8Array ? Array.from(entry.before) : [],
+    after: Array.isArray(entry.after) || entry.after instanceof Uint8Array ? Array.from(entry.after) : [],
     addr: toAddressDecimalString(entry.addr),
-    text: stringOrNull(entry.text, 160),
-    label: stringOrNull(entry.label, 120),
-    reason: stringOrNull(entry.reason, 240),
+    enabled: entry.enabled === undefined ? true : entry.enabled,
+    text: typeof entry.text === 'string' ? entry.text : null,
+    label: typeof entry.label === 'string' ? entry.label : null,
+    reason: typeof entry.reason === 'string' ? entry.reason : null,
+    ...(Array.isArray(entry.lines) ? { lines: entry.lines.slice() } : {}),
+    ...(typeof entry.source === 'string' ? { source: entry.source } : {}),
   };
 }
 
+function normalizePatches(entries) {
+  if (entries == null) return [];
+  if (!Array.isArray(entries)) throw new DeltaValidationError('DELTA_INVALID_PATCH', 'Expected a patch list');
+  // The preview and restore must see identical entries. Validate the entire
+  // set before a duplicate offset or an invalid byte like 256 can replace
+  // or silently change a patch (REG-PATCH-SESSION-STATE, tests/delta-session.mjs).
+  try {
+    return validatePatchEntries(entries.map(normalizePatchForStorage), 'delta.patches');
+  } catch (error) {
+    if (!(error instanceof ProjectFormatError)) throw error;
+    throw new DeltaValidationError('DELTA_INVALID_PATCH', error.message);
+  }
+}
+
 function hydratePatch(entry) {
-  if (!entry || typeof entry !== 'object') return null;
-  const offset = toBigIntAddress(entry.offset);
-  if (offset == null) return null;
-  const before = Array.isArray(entry.before) ? entry.before.map((b) => Number(b) & 255) : [];
-  const after = Array.isArray(entry.after) ? entry.after.map((b) => Number(b) & 255) : [];
-  return {
-    offset,
-    before,
-    after,
-    addr: toBigIntAddress(entry.addr),
-    text: stringOrNull(entry.text, 160),
-    label: stringOrNull(entry.label, 120),
-    reason: stringOrNull(entry.reason, 240),
-  };
+  // normalizeDeltaForStorage already copied and allowlisted every field.
+  return { ...entry, offset: toBigIntAddress(entry.offset), addr: toBigIntAddress(entry.addr) };
 }
 
 function normalizeHistoryEntryForStorage(entry) {
@@ -442,13 +461,7 @@ function normalizeDeltaForStorage(input) {
     }
   }
 
-  const patches = [];
-  if (Array.isArray(rawDelta.patches)) {
-    for (const item of rawDelta.patches) {
-      const normalized = normalizePatchForStorage(item);
-      if (normalized) patches.push(normalized);
-    }
-  }
+  const patches = normalizePatches(rawDelta.patches);
 
   const structs = Array.isArray(rawDelta.structs)
     ? rawDelta.structs.map((s) => sanitizeJsonValue(s)).filter((s) => s != null)
@@ -510,10 +523,10 @@ function normalizeDeltaForStorage(input) {
   }
 
   const delta = {
-    names: normalizeStringMap(rawDelta.names ?? rawDelta.renames, { addressKeys: true, maxValueLen: 120 }),
-    comments: normalizeStringMap(rawDelta.comments, { addressKeys: true, maxValueLen: 500 }),
-    vars: normalizeStringMap(rawDelta.vars, { addressKeys: false, maxValueLen: 120 }),
-    types: normalizeStringMap(rawDelta.types, { addressKeys: false, maxValueLen: 80 }),
+    names: normalizeStringMap(rawDelta.names ?? rawDelta.renames, { addressKeys: true, maxValueLen: MAX_NAME_LENGTH }),
+    comments: normalizeStringMap(rawDelta.comments, { addressKeys: true, maxValueLen: MAX_COMMENT_LENGTH }),
+    vars: normalizeStringMap(rawDelta.vars, { addressKeys: false, maxValueLen: MAX_NAME_LENGTH }),
+    types: normalizeStringMap(rawDelta.types, { addressKeys: false, maxValueLen: MAX_TYPE_LENGTH }),
     structs,
     bookmarks,
     patches,
@@ -601,7 +614,7 @@ function hydrateDeltaRecord(stored) {
       types: normalized.delta.types,
       structs: normalized.delta.structs,
       bookmarks: normalized.delta.bookmarks.map(hydrateBookmark).filter(Boolean),
-      patches: normalized.delta.patches.map(hydratePatch).filter(Boolean),
+      patches: normalized.delta.patches.map(hydratePatch),
       projectAnnotations: normalized.delta.projectAnnotations,
       displayHints: normalized.delta.displayHints,
       manualSegments: normalized.delta.manualSegments,
@@ -722,7 +735,14 @@ export function parseDeltaJson(text, expectedSha256 = null) {
     return { ok: false, record: null, hashMismatch: false, error: 'delta-json-invalid-resume' };
   }
 
-  const record = hydrateDeltaRecord(parsed);
+  let record;
+  try {
+    record = hydrateDeltaRecord(parsed);
+  } catch (error) {
+    if (!(error instanceof DeltaValidationError)) throw error;
+    const reason = error.code === 'DELTA_INVALID_PATCH' ? 'delta-json-invalid-patch' : 'delta-json-annotation-too-long';
+    return { ok: false, record: null, hashMismatch: false, error: reason };
+  }
   const normExpected = typeof expectedSha256 === 'string' && expectedSha256.trim()
     ? expectedSha256.trim().toLowerCase()
     : null;
@@ -1195,7 +1215,14 @@ export class DeltaSessionStore {
     }
     const cleanKey = deltaKey.trim();
     const task = async () => {
-      const storageRecord = normalizeDeltaForStorage(payload);
+      let storageRecord;
+      try {
+        storageRecord = normalizeDeltaForStorage(payload);
+      } catch (error) {
+        if (!(error instanceof DeltaValidationError)) throw error;
+        this.lastError = { code: error.code, message: error.message };
+        return false;
+      }
       const json = JSON.stringify(storageRecord);
       const bytes = byteLengthUtf8(json);
       if (bytes > this.maxEntryBytes) {
@@ -1274,8 +1301,14 @@ export class DeltaSessionStore {
             try { this.localStorage.removeItem(lsKey); } catch { recordFallback('delta-session:catch_L1237'); /* ignore */ }
           }
         }
-      } catch {
-        try { this.localStorage.removeItem(lsKey); } catch { recordFallback('delta-session:catch_L1241'); /* ignore */ }
+      } catch (error) {
+        // REG-PATCH-SESSION-STATE (tests/delta-session.mjs): old overlapping
+        // entries without flags are ambiguous. Reject restoration, but keep
+        // the original JSON available instead of deleting it as corrupt syntax.
+        if (error instanceof DeltaValidationError) this._noteStorageFailure(error.code);
+        else {
+          try { this.localStorage.removeItem(lsKey); } catch { recordFallback('delta-session:catch_L1241'); /* ignore */ }
+        }
         lsRecord = null;
       }
     }

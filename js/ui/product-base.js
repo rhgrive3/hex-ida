@@ -881,26 +881,34 @@ function currentAddress(app) {
    screen acts on the function it shows (its route address): following a
    callee link in pseudo-C opens that function without moving the listing's
    selection, so the selected row there may still be the previous function.
-   The listing acts on its selected row. */
+   The listing acts on the address shown in its bar. */
 function routeFunctionAddress(route) {
   if (route?.route?.id !== 'function' || route?.params?.address == null) return null;
   try { return BigInt(route.params.address); } catch { recordFallback('product-base:catch_L6306'); return null; }
 }
 
+// REG-LISTING-TARGET (tests/ui/workbench-columns.browser.mjs): after scrolling
+// 0x100000440 out of view, ";" must follow the bar to the top line (e.g.
+// 0x1000004BC). Read the live viewport since the store updates on the next paint.
+function listingAddress(app) {
+  const viewer = app.viewer;
+  const selected = viewer?.selectedRow ?? app.store.get('selectedRow');
+  const top = viewer?.topRow?.();
+  const visible = viewer?.visibleRows?.();
+  const useSelection = selected != null && selected >= 0 && (top == null || visible == null ||
+    (selected >= top && BigInt(selected) < BigInt(top) + BigInt(visible)));
+  const row = useSelection ? selected : top;
+  return (row != null ? viewer?.rowAddress?.(row) : null) ?? currentAddress(app);
+}
+
 export function commandFunctionTarget(app, route) {
+  if (route?.route?.id === 'code') return resolveFunctionStart(app, listingAddress(app));
   return routeFunctionAddress(route) ?? currentFunctionAddr(app);
 }
 
 export function commandLineTarget(app, route) {
   const routeId = route?.route?.id;
-  if (routeId === 'code') {
-    const row = app.viewer?.selectedRow ?? app.store?.get?.('selectedRow');
-    if (row != null && row >= 0 && app.viewer?.rowAddress) {
-      const rowAddr = app.viewer.rowAddress(row);
-      if (rowAddr != null) return rowAddr;
-    }
-    return currentAddress(app) ?? currentFunctionAddr(app);
-  }
+  if (routeId === 'code') return listingAddress(app);
   if (routeId === 'function') return commandFunctionTarget(app, route) ?? currentAddress(app);
   return currentAddress(app) ?? currentFunctionAddr(app);
 }
@@ -5797,7 +5805,7 @@ function exportReportFromProduct(app, format) {
 async function importProjectFromProduct(app) {
   if (guardFileLoading(app)) return;
   const file=await pickOneFile('.hexproj,application/json'); if(!file)return;
-  try { await app.importProjectFile(file); toast(text('プロジェクトを復元しました。','Project restored.')); }
+  try { await app.importProjectFile(file); toast(app.notes?.memoryOnly ? temporaryImportMessage() : text('プロジェクトを復元しました。','Project restored.')); }
   catch(error){toast(formatProjectError(error, i18nLang()));}
 }
 async function exportDeltaFromProduct(app) {
@@ -5833,14 +5841,43 @@ function confirmActionDialog(title, message, confirmLabel, cancelLabel) {
   });
 }
 
+function temporaryImportMessage() {
+  return text('このタブ内に復元しました。作業内容は端末には保存されません。', 'Restored in this tab only. Your work will not be saved to this device.');
+}
+
+function confirmDeltaReplacement({ added, overwritten, deleted, fields }) {
+  const labels = {
+    names: text('名前', 'Names'), comments: text('メモ', 'Notes'),
+    bookmarks: text('ブックマーク', 'Bookmarks'), patches: text('書き換え', 'Patches'),
+    vars: text('変数名', 'Variables'), types: text('型', 'Types'),
+    structs: text('構造体', 'Structures'), projectAnnotations: text('注釈', 'Annotations'),
+  };
+  const affected = [...new Set(fields.map(field => labels[field] || text('表示・手動解析の設定', 'Display and analysis settings')))];
+  return confirmActionDialog(
+    text('現在の作業を置き換えますか？', 'Replace current work?'),
+    text(`追加 ${added} 件、上書き ${overwritten} 件、削除 ${deleted} 件\n${affected.join('、')}\n\n読み込むと元に戻せません。`,
+      `Add ${added}, overwrite ${overwritten}, delete ${deleted}\n${affected.join(', ')}\n\nThis cannot be undone.`),
+    text('置き換える', 'Replace'), text('キャンセル', 'Cancel'),
+  );
+}
+
 async function importDeltaFromProduct(app, router = null) {
   if (guardFileLoading(app)) return false;
   if (typeof app.importDeltaJson !== 'function') { toast(text('差分セッション機能は利用できません。', 'Delta session import is unavailable.')); return false; }
+  const epoch = app.backend.gen;
+  const slice = app.store.get('sliceIndex');
+  const assertCurrent = () => {
+    if (app.backend.gen !== epoch || app.store.get('sliceIndex') !== slice || app.store.get('fileLoading')) {
+      throw new Error('HEX_WORKSPACE_STALE');
+    }
+  };
   const file = await pickOneFile('.json,application/json');
   if (!file) return false;
   try {
     const raw = await file.text();
-    let res = await app.importDeltaJson(raw);
+    assertCurrent();
+    const options = { confirmReplace: confirmDeltaReplacement };
+    let res = await app.importDeltaJson(raw, options);
     if (res?.hashMismatch) {
       const importedName = String(res?.record?.fingerprint?.name || file.name || text('不明', 'unknown'));
       const importedHash = String(res?.record?.fingerprint?.sha256 || '').slice(0, 12) || '—';
@@ -5860,13 +5897,18 @@ async function importDeltaFromProduct(app, router = null) {
         toast(text('差分の読み込みをキャンセルしました。', 'Delta import cancelled.'));
         return false;
       }
-      res = await app.importDeltaJson(raw, { allowMismatch: true });
+      assertCurrent();
+      res = await app.importDeltaJson(raw, { ...options, allowMismatch: true });
+    }
+    if (res?.cancelled) {
+      toast(text('差分の読み込みをキャンセルしました。', 'Delta import cancelled.'));
+      return false;
     }
     if (!res?.ok) {
       toast(formatProjectError(res?.error || { code: 'HEX_PROJECT_INVALID' }, i18nLang()));
       return false;
     }
-    toast(text('差分を読み込みました。', 'Delta imported.'));
+    toast(app.notes?.memoryOnly ? temporaryImportMessage() : text('差分を読み込みました。', 'Delta imported.'));
     const activeRouter = router || window.__hexUi?.router || null;
     if (activeRouter?.current?.fullPath) {
       if (activeRouter.current.route?.id === 'code') app.viewer?.render?.();
@@ -6088,9 +6130,9 @@ function renderAdvanced(app) {
       { icon: 'export', title: text('プロジェクトを書き出す（.hexproj）', 'Export project (.hexproj)'), onClick: file(() => exportProjectFromProduct(app)) },
       { icon: 'import', title: text('プロジェクトを読み込む', 'Import project'), subtitle: text('同じバイナリを開いている場合のみ復元できます。', 'Restores only onto the same file'), onClick: file(() => importProjectFromProduct(app)) },
     ]],
-    [text('変更差分のみ（名前・メモ・ブックマーク）', 'Changes only (names, notes, bookmarks)'), [
+    [text('変更点（名前・メモ・ブックマーク・書き換えなど）', 'Changes (names, notes, bookmarks, patches and more)'), [
       { icon: 'export', title: text('変更点を書き出す（.json）', 'Export changes (.json)'), onClick: file(() => exportDeltaFromProduct(app)) },
-      { icon: 'import', title: text('変更点を読み込む（.json）', 'Import changes (.json)'), onClick: file(() => importDeltaFromProduct(app)) },
+      { icon: 'import', title: text('変更点を読み込む（.json）', 'Import changes (.json)'), subtitle: text('現在の変更点をファイルの内容で置き換えます。', 'Replaces current changes with those in the file.'), onClick: file(() => importDeltaFromProduct(app)) },
     ]],
   ];
   for (const [title, rows] of groups) {
@@ -6495,17 +6537,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
   const update = () => {
     frame = 0;
     const region = app.store.get('currentRegion');
-    // Describe the focused line: the selected row while it is on screen,
-    // otherwise the top line (what the bar showed before).
-    const viewer = app.viewer;
-    const row = app.store.get('selectedRow');
-    let addr = null;
-    if (row != null && row >= 0 && viewer?.rowAddress && typeof viewer.topRow === 'function') {
-      const top = Number(viewer.topRow());
-      const visible = Number(viewer.visibleRows?.() ?? 0);
-      if (Number(row) >= top && Number(row) < top + visible) addr = viewer.rowAddress(row);
-    }
-    if (addr == null) addr = app.store.get('currentAddress') ?? null;
+    const addr = listingAddress(app);
     curAddr = addr;
     if (addr != null && cur) { const addrText = addrHex(addr); if (cur.textContent !== addrText) cur.textContent = addrText; }
     const sym = app.symbols;
@@ -6531,6 +6563,13 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
     if (!addrbarOverflowTracksContent) syncAddrbarOverflow();
   };
   const scheduleUpdate = () => { if (!frame) frame = requestAnimationFrame(update); };
+  // REG-LISTING-TARGET: expanding the viewport can reveal 0x100000490
+  // without moving the top row. Refresh the bar when that selection returns.
+  if (app.viewer?.vp && typeof ResizeObserver === 'function') {
+    const observer = new ResizeObserver(scheduleUpdate);
+    observer.observe(app.viewer.vp);
+    detachFns.push(() => observer.disconnect());
+  }
   const unsubscribe = app.store.subscribe((_state, patch) => {
     if (patch && ('patches' in patch || 'currentRegion' in patch || 'architecture' in patch || 'fileInfo' in patch)) syncPatchButtons();
     // symbolsGen/symbolsReady: the function name and 疑似C appear for the top
@@ -8387,7 +8426,7 @@ export function installProductUI(app, { beforeStart } = {}) {
           if (lineAddr != null) {
             const regions = app.store?.get?.('regions') || [];
             const region = regionContainingAddress(regions, lineAddr);
-            const fnAtLine = region?.exec ? currentFunctionAddr(app) : null;
+            const fnAtLine = region?.exec ? commandFunctionTarget(app, curRoute) : null;
             if ((region && !region.exec) || fnAtLine == null) {
               showXrefs(app, lineAddr);
               return;
