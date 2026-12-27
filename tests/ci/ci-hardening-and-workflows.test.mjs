@@ -122,7 +122,6 @@ test('HEX-CI-WRITE-ACTION-PINS: audited write jobs use immutable action commits'
   for (const [file, job] of [
     ['phase8-release-validation', 'capture-expanded-baseline'],
     ['pr-fast-gate', 'cross-binary-dispatch'],
-    ['red-main-freeze-release', 'release'],
   ]) {
     const workflow = fs.readFileSync(new URL(`../../.github/workflows/${file}.yml`, import.meta.url), 'utf8');
     const block = workflow.split(new RegExp(`^  ${job}: *$`, 'm'))[1]?.split(/^  \S/m)[0];
@@ -837,7 +836,7 @@ test('R1-J-02 / I-02: sandbox trigger covers its sources and WO-2 shell takes ev
     assert.ok(sandbox.includes(`- '${target}'`), `missing sandbox workflow path: ${target}`);
   }
   const fast = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
-  const scope = fast.split('- name: WO-2 quality gates')[1].split('- name: G-RED-FREEZE')[0];
+  const scope = fast.split('- name: WO-2 quality gates')[1].split('\n  registry-wasm:')[0];
   const [env, commands] = scope.split('run: |');
   assert.match(env, /EVENT_NAME: \$\{\{ github\.event_name \}\}/);
   assert.match(env, /PR_BASE_SHA: \$\{\{ github\.event\.pull_request\.base\.sha \|\| '' \}\}/);

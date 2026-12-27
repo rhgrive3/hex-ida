@@ -157,7 +157,7 @@ jobs:
       # step so we share checkout, clang-18, QEMU/AArch64 GCC, and ccache
       # without paying a second runner allocation. On push to main, the
       # dedicated `cpp-native-tests-sanitize` job below runs separately to
-      # preserve G-RED-FREEZE check names on main.
+      # report sanitizers separately on main.
       - name: Run C++ native test suite with ASan/UBSan (PR consolidated)
         if: ${{ !cancelled() && steps.changes.outputs.run == 'true' && github.event_name == 'pull_request' && (steps.native.outcome == 'success' || steps.native.outcome == 'failure') }}
         env:

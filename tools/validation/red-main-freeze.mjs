@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * WO-2 G-RED-FREEZE Gate (L8).
+ * Standalone history diagnostic for the retired G-RED-FREEZE rule.
  *
  * Two evaluation modes share one verdict contract (red/unknown blocks unless
  * the PR carries `fix-main`):

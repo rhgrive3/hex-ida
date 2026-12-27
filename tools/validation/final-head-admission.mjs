@@ -2,7 +2,7 @@ export const FINAL_HEAD_ADMISSION_CONTEXT = 'hex/final-head-admission';
 export const FINAL_HEAD_ADMISSION_CHECK_NAME = 'exact-head-admission-controller';
 export const FINAL_HEAD_ADMISSION_SWEEP_CHECK_NAME = 'exact-head-admission-sweep';
 // GitHub.com integration ID of GitHub Actions. App slugs and check names are
-// not an authoritative provider identity (same rule as G-RED-FREEZE).
+// not an authoritative provider identity.
 export const GITHUB_ACTIONS_APP_ID = 15368;
 // Ruleset-required check runs on main (rules/branches/main). These must be an
 // exact `success` on the head; skipped/neutral/missing never admit.

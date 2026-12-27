@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * G-RED-FREEZE release (companion of red-main-freeze.mjs).
+ * Legacy recovery CLI for pre-retirement failures. No workflow invokes it.
  *
  * Once the history-mode freeze verdict for main is green, re-run the `fast`
  * job of open PRs whose latest completed pr-fast-gate `fast` job for the
