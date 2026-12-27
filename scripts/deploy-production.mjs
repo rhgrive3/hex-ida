@@ -360,9 +360,10 @@ export function runProductionDeploy({
       const beforeDeploy = Buffer.from(readSnapshotSync(parentStableConfigPath));
       if (!beforeDeploy.equals(approvedBytes)) throw new Error('Production config snapshot changed after validation.');
 
-      // The worker entrypoint is handed to Wrangler through the locked directory
-      // inode, not through the writable workspace pathname that was validated.
-      const stableMainPath = `/proc/self/fd/${inheritedDirectoryFd}/${HANDOFF_ENTRY_NAME}`;
+      // #9356 (Wrangler subprocesses): the launcher uses fd 3 for IPC,
+      // and esbuild does not inherit the launcher's fds. Keep addressing
+      // the locked snapshots held by this process until spawnSync returns.
+      const deployDirectory = `/proc/${process.pid}/fd/${handoffDirectoryFd}`;
 
       const assetsCandidate = resolve(configRoot, approvedAssetsDirectory);
       let assetsEntry;
@@ -504,16 +505,14 @@ export function runProductionDeploy({
         const snapshotAssetsFd = openSync(handoffAssetsPath, assetsFlags);
         let snapshotAssetsPrimaryError = null;
         try {
-          const inheritedAssetsFd = 4;
-          const stableAssetsPath = `/proc/self/fd/${inheritedAssetsFd}`;
           const deploymentArgs = [
             wranglerPath,
             'deploy',
-            stableMainPath,
+            `${deployDirectory}/${HANDOFF_ENTRY_NAME}`,
             '--config',
-            stableConfigPath,
+            `${deployDirectory}/${HANDOFF_CONFIG_NAME}`,
             '--assets',
-            stableAssetsPath,
+            `/proc/${process.pid}/fd/${snapshotAssetsFd}`,
           ];
           const deploymentOptions = {
             ...childOptions,

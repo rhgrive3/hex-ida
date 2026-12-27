@@ -54,11 +54,11 @@ test('canonical production deploy validates the default config before invoking W
   assert.deepEqual(deployment.args, [
     resolve(repoRoot, 'node_modules/wrangler/bin/wrangler.js'),
     'deploy',
-    '/proc/self/fd/3/worker-entry.js',
+    `/proc/${process.pid}/fd/${deployment.options.stdio[3]}/worker-entry.js`,
     '--config',
-    '/proc/self/fd/3/wrangler.jsonc',
+    `/proc/${process.pid}/fd/${deployment.options.stdio[3]}/wrangler.jsonc`,
     '--assets',
-    '/proc/self/fd/4',
+    `/proc/${process.pid}/fd/${deployment.options.stdio[4]}`,
   ]);
   assert.equal(deployment.options.cwd, validator.options.cwd);
   assert.deepEqual(deployment.options.stdio.slice(0, 3), validator.options.stdio.slice(0, 3));
