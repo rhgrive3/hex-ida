@@ -707,6 +707,19 @@ for (const locale of ['ja_JP','en-US']) {
   });
 }
 
+test('REG-SEARCH-FOCUS: delayed sheet startup cannot take focus back from the continuation', async ctx => {
+  ctx.mock.timers.enable({ apis:['setTimeout'] });
+  const {calls, go, more, flush} = openOrchardList(ctx);
+  go.click(); await flush();
+  calls[0].respond(['orchard plum'], 1); await flush();
+  const row = more();
+  row.focus(); row.click(); await flush();
+  assert.equal(calls.length, 2);
+  ctx.mock.timers.tick(100);
+  assert.equal(document.activeElement, row, 'keyboard control stays on the active continuation');
+  calls[1].respond(['orchard pear']); await flush();
+});
+
 for (const locale of ['ja', 'en']) {
   test('#9993: the in-place Stop belongs only to the current continuation (' + locale + ')', async ctx => {
     const previous = lang(); ctx.after(() => setLang(previous)); setLang(locale);

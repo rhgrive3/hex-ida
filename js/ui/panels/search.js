@@ -521,10 +521,11 @@ export function showSearch(app, opts = {}) {
   const runs = createSearchRunLifecycle();
   // #9993: stopping a later page must report the results already retained.
   let currentMatchCount = 0;
-  let focusTimer = null;
+  // REG-SEARCH-FOCUS (audit-9993-search-continuation.test.mjs): Sheet
+  // focuses the input on its first frame. A second focus after 50 ms
+  // can steal keyboard control from an already active Load more row.
   const sheet = new Sheet(t('search.title'), {
     onClose:() => {
-      if (focusTimer != null) { clearTimeout(focusTimer); focusTimer = null; }
       runs.cancel('search-sheet-closed');
     },
   });
@@ -602,7 +603,6 @@ export function showSearch(app, opts = {}) {
   const resultArea = el('div', 'search-results-area');
   resultArea.append(results);
   sheet.body.append(chips, scopeRow, field, bar, status, resultArea); setKind(kind, {initial:true});
-  focusTimer = setTimeout(() => { focusTimer = null; if (sheet.root.isConnected) input.focus(); }, 50); // clock-ok: defers input focus after the search sheet opens (UI only)
   if (opts?.autorun && input.value.trim()) void run();
   input.addEventListener('input', () => {
     // #10214 (audit-9993-search-continuation.test.mjs): clearing "bl"
