@@ -1846,11 +1846,10 @@ export class App {
       if (!scans.length && failures.some(reason => reason.endsWith(':program-scan-failed'))) {
         throw new Error('program-scan-failed');
       }
-      const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS},
+      const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS,autoWasm:options.autoWasm === true},
         options.autoWasm ? scanOrderOps : null);
       throwIfAborted();
       if(epoch!==this.backend.gen)return null;
-      merged.__hexAutoWasm = options.autoWasm === true;
       // REG-AUTO-METADATA (ux-review-51-staged-auto-analysis.test.mjs).
       // A failed native metadata read must not publish a provisional index.
       if (!options.autoWasm) {

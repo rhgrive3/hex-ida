@@ -1316,6 +1316,11 @@ test('REG-10218: a completed delta must not mask a restored legacy graph on reop
 test('REG-RESUME-MODE: automatic graphs rescan unmarked sessions but preserve a known source on rebuild', async t => {
   const { applyAppAnalysisState, captureAppAnalysisState } = await import('../js/cache/analysis-resume.js');
   const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const { mergeProgramScans, ProgramIndex } = await import('../js/program.js');
+  const inherited = mergeProgramScans([], Object.create({ autoWasm:true }));
+  assert.equal(Object.hasOwn(inherited, '__hexAutoWasm'), false);
+  const manualOrder = mergeProgramScans([], { autoWasm:true });
+  assert.equal(new ProgramIndex(manualOrder).__hexAutoWasm, false);
   for (const route of ['app', 'staged', 'shared']) {
     const app = createHarnessApp();
     t.after(() => app.v6.dispose());

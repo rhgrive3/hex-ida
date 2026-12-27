@@ -442,6 +442,10 @@ export function mergeProgramScans(scans = [], options = {}, scanOrderOps = null)
   const complete=!unsupported && uniqueReasons.length===0
     && (!expectedRegionsSpecified || expectedRegions.length===ordered.length);
   return {
+    // REG-10218: serialize the producer mode on the scan, before any index
+    // is constructed. Generic callers that did not provide a mode stay unmarked.
+    ...(Object.hasOwn(options, 'autoWasm') && typeof options.autoWasm === 'boolean'
+      ? { __hexAutoWasm:options.autoWasm && !!scanOrderOps } : {}),
     vmAddr: ordered.length ? BigInt(ordered[0].vmAddr ?? 0) : (expectedRegions[0]?.vmAddr ?? 0n),
     regions: expectedRegions,
     kindRegions,
@@ -502,6 +506,8 @@ function transportCount(value, fallback, field) {
 }
 
 export class ProgramIndex {
+  /** @readonly @type {boolean} */
+  __hexAutoWasm;
   get [Symbol.for('hex.standardRefQueries')]() {
     return this.functionsReferencing === ProgramIndex.prototype.functionsReferencing &&
       this._refToOrder === ProgramIndex.prototype._refToOrder;
@@ -523,6 +529,7 @@ export class ProgramIndex {
     // rebinds. Older sessions have no proof that the WASM producer ran.
     Object.defineProperty(this, '__hexAutoWasm', {
       value: Object.hasOwn(s, '__hexAutoWasm') && s.__hexAutoWasm === true,
+      writable:false, configurable:false, enumerable:false,
     });
     this.region = region || null;
     this.regions = Array.isArray(s.regions) && s.regions.length ? s.regions.map((r)=>({ ...r, vmAddr:BigInt(r.vmAddr ?? 0), size:BigInt(r.size ?? 0) })) : (region ? [region] : []);

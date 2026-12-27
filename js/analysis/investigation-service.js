@@ -951,9 +951,8 @@ export class InvestigationService {
           && app.symbols.functionDiscovery !== partialDiscovery) {
         throw Object.assign(new Error('AUTO_WASM_REQUIRED: function_discovery'), { code:'AUTO_WASM_REQUIRED' });
       }
-      const merged = mergeProgramScans(scans, { regions, reasons:failures, limits }, orderOps);
+      const merged = mergeProgramScans(scans, { regions, reasons:failures, limits, autoWasm }, orderOps);
       const primary = regions.find((r) => r.section === '__text') || regions[0];
-      merged.__hexAutoWasm = autoWasm;
       const program = new ProgramIndex(merged, app.symbols, primary);
       if (reusable()) return app.program;
       const cachedComplete = current() && programIndexComplete(app.program);

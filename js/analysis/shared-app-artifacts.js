@@ -719,9 +719,8 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
     if (symbolsGeneration !== symbolsGenerationOf(app)) {
       throw Object.assign(new Error('stale shared program symbols'), { stale:true });
     }
-    const merged = mergeProgramScans(scans, { regions, reasons:failures, limits:PROGRAM_MERGE_LIMITS },
+    const merged = mergeProgramScans(scans, { regions, reasons:failures, limits:PROGRAM_MERGE_LIMITS, autoWasm:initialOptions.autoWasm === true },
       initialOptions.autoWasm ? scanOrderOps : null);
-    merged.__hexAutoWasm = initialOptions.autoWasm === true;
     const program = new ProgramIndex(merged, app.symbols, primary);
     const stats = statsFor(program, counts, scannedRefs, entry.producerOptions, dataRangeUniverse.complete);
     Object.defineProperty(program, 'globalReferenceStats', { value:stats, enumerable:false, configurable:true });
