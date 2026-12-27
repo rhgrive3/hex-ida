@@ -10,6 +10,7 @@
  *   silent fallbacks).
  */
 import { scanWorkerStrings } from './worker-strings-wasm.js';
+import { autoWasmRequired } from './wasm-auto-batch.js';
 import { isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
 import {
   recordWasmCall,
@@ -2873,20 +2874,28 @@ export function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null, sel
             mem.set(curLineBytes, contextLen + prefixBytes.length);
             const packed = ex.hex_infer_caller_arg_regs(ptr, totalLen, callOffset) >>> 0;
             recordWasmCall('analysis');
+            // #10201 (wasm-phase1-bridge-parity.test.mjs): old engines
+            // report only counts. An x3-only write on a current engine
+            // explicitly disproves both flags, unlike missing evidence.
+            // Honor positive flags from builds predating the marker too.
+            const evidence = Boolean(packed & (1 << 19));
             return {
               intCount: packed & 0xff,
               fpCount: (packed >>> 8) & 0xff,
               found: ((packed >>> 16) & 1) !== 0,
-              ...(selector && { contiguous: Boolean(packed & (1 << 17)), receiverWritten: Boolean(packed & (1 << 18)) }),
+              ...(selector && {
+                contiguous: packed & (1 << 17) ? true : evidence ? false : null,
+                receiverWritten: packed & (1 << 18) ? true : evidence ? false : null,
+              }),
             };
           }
         }
       } catch (err) {
         noteWasmFailure('analysis', ex, err);
-        // Fall through to JS fallback
       }
     }
   }
+  if (getEngineMode() === 'auto') autoWasmRequired('analysis', 'hex_infer_caller_arg_regs');
   return inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker, selector);
 }
 
@@ -3111,6 +3120,7 @@ function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null, selector
         return false;
       }
     }
+    if (/^extern\b[^=[;]*;$/.test(trimmed)) return false;
     const isPriorCall = hasEvaluatedOperandCall(trimmed);
     if (isPriorCall) {
       // The RHS call clobbers earlier writes, not its own destination.
@@ -3141,19 +3151,99 @@ function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null, selector
   prior.push(pos > 0 ? lines[lineIdx].slice(0, pos) : '');
   let code = prior.some(line => /["'/]/.test(line))
     ? maskCCodeForUnkScan(prior.join('\n')).split('\n') : prior;
-  // #10201: scan flat, directly evaluated statement expressions in
-  // execution order. The outer assignment completes after its body.
-  // Preserve line boundaries and leave the delimiter for the next match.
-  if (selector && code.some(line => line.includes('}'))) {
-    code = code.join('\n').replace(
-      /(?:^|(?<=[;{}]))(\s*([A-Za-z_]\w*)\s*=\s*\(\s*\{)([^{}]*)\}(\s*\)\s*)[;,]/g,
-      (whole, open, lhs, body, close) => {
-        if (/\bgoto\b/.test(body)) return whole;
-        // Only the final assignment is certain after conditional statements.
-        const inner = /\b(?:if|for|while|switch)\b/.test(body) ? '{}' + body.replace(/[^\n]/g, ' ') : body;
-        return open.replace(/[^\n]/g, ' ') + inner + close.replace(/[^\n]/g, ' ') + lhs + ' = ();';
-      },
-    ).split('\n');
+  // #10201 (part3-c2.test.mjs): resolve 1 + (Status)(a2) only
+  // after a visible simple typedef. Keep (cb)(a2) as an indirect call.
+  if (code.some(line => line.includes('typedef'))) {
+    const aliases = [];
+    const tokens = /\btypedef\s+[A-Za-z_]\w*\s+([A-Za-z_]\w*)\s*;|\*(?=\s*(?:(?:const|volatile|restrict|_Atomic)\b\s*|\(\s*)*([A-Za-z_]\w*)\s*\))|\(\s*([A-Za-z_]\w*)\s*\)(?=\s*\()|(\b[A-Za-z_]\w*)(?=\s*[=;,])|[{}()]/g;
+    const outerParens = [];
+    let level = 0, parens = 0;
+    const hide = id => {
+      for (const alias of aliases) if (alias.name === id && !alias.hidden) alias.hidden = level + 1;
+    };
+    code = code.join('\n').replace(tokens, (token, name, pointer, cast, declarator, offset, source) => {
+      if (declarator && !parens) {
+        let i = offset - 1;
+        while (i >= 0 && /\s/.test(source[i])) --i;
+        if (source[i] !== '.' && source[i] !== '>') hide(declarator);
+      }
+      if (token === '(') ++parens;
+      if (token === ')' && parens) --parens;
+      if (pointer) {
+        // Ignore grouping around the declarator, but keep prototype scope.
+        let groups = 0;
+        for (let i = offset - 1; i >= 0 && groups < parens; --i) {
+          if (source[i] === '(') ++groups;
+          else if (!/\s/.test(source[i])) break;
+        }
+        if (groups === parens) hide(pointer);
+      }
+      if (name && aliases.length < 32 && !aliases.some(a => a.level === level && a.name === name)) {
+        aliases.push({ name, level, hidden: 0 });
+      }
+      if (token === '{') {
+        outerParens.push(parens);
+        parens = 0;
+        ++level;
+      }
+      if (token === '}') {
+        parens = outerParens.pop() ?? 0;
+        while (aliases.length && aliases[aliases.length - 1].level >= level) aliases.pop();
+        for (const alias of aliases) if (alias.hidden > level) alias.hidden = 0;
+        --level;
+      }
+      // Only the type category matters here. Preserve the line window.
+      return cast && aliases.some(alias => alias.name === cast && !alias.hidden) ? token.replace(cast, 'int') : token;
+    }).split('\n');
+  }
+  if (code.some(line => line.includes('}'))) {
+    let source = code.join('\n');
+    // #10201 (part3-c2.test.mjs): sizeof(({ consume(); 3; })) must
+    // reach neither the brace splitter nor the body scanner. A call in
+    // a size-dependent VLA bound is still an evaluated barrier.
+    const query = /\b(?:sizeof|__alignof__|__alignof|_Alignof|alignof|typeof|__typeof__|__builtin_constant_p)\s*\(/g;
+    let from = 0, masked = '';
+    for (let m; (m = query.exec(source));) {
+      const end = afterCallerGroup(source, query.lastIndex - 1);
+      query.lastIndex = end;
+      const group = source.slice(m.index, end);
+      if (!group.includes('{') || !group.trimEnd().endsWith(')') || hasEvaluatedOperandCall(group)) continue;
+      masked += source.slice(from, m.index) + '0' + group.replace(/[^\n]/g, ' ');
+      from = end;
+    }
+    if (from) source = masked + source.slice(from);
+    // Unwrap innermost unconditional bodies first. The outer assignment
+    // completes after the body. Keep the same nesting bound as WASM.
+    for (let depth = 0; selector && depth < 64; ++depth) {
+      const next = source.replace(
+        /(?:^|(?<=[;{}]))(\s*(?:([A-Za-z_]\w*)\s*=\s*)?\(\s*\{)([^{}]*)\}(\s*\)\s*)[;,]/g,
+        (whole, open, lhs, body, close) => {
+          if (/\bgoto\b/.test(body)) return whole;
+          // Only the final assignment is certain after conditional statements.
+          const inner = /\b(?:if|for|while|switch)\b/.test(body) ? '{}' + body.replace(/[^\n]/g, ' ') : body;
+          return open.replace(/[^\n]/g, ' ') + inner + close.replace(/[^\n]/g, ' ') + (lhs ? lhs + ' = ();' : ';');
+        },
+      );
+      if (source === next) break;
+      source = next;
+    }
+    code = source.split('\n');
+  }
+  // As in WASM, a newline inside parentheses does not complete a
+  // call or a prototype. Keep the original evidence window and do
+  // not join across the boundaries of statement expressions.
+  let openParens = 0;
+  for (let i = Math.max(0, code.length - 17); i < code.length; ++i) {
+    for (const ch of code[i]) {
+      if (ch === '(') ++openParens;
+      else if (ch === ')' && openParens) --openParens;
+      else if (ch === '{' || ch === '}') openParens = 0;
+    }
+    if (openParens && i + 1 < code.length) {
+      code[i + 1] = code[i] + ' ' + code[i + 1];
+      code[i] = '';
+      openParens = 0;
+    }
   }
   // #10201: the first assignment after an unbraced guard can be skipped.
   // Mask only that destination, keeping call barriers and subsequent writes.
@@ -7147,9 +7237,13 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
               const gp = Math.max(0, inferred.intCount - 2);
               // #10201: a selector determines the count, not the interleaving
               // of integer and FP arguments. Do not manufacture a zero receiver.
-              if (!inferred.receiverWritten) missingReceiver = true;
+              // Legacy counts identify x0 only when it is the highest
+              // written GP register. A higher write never proves x0.
+              const receiver = inferred.receiverWritten ?? (inferred.found && inferred.intCount === 1);
+              const contiguous = inferred.contiguous ?? (gp <= 1 && inferred.fpCount <= 1);
+              if (!receiver) missingReceiver = true;
               if (selectorArity === 0) { bestInt = 1; foundCaller = true; continue; }
-              if (!inferred.contiguous || (gp && inferred.fpCount) || gp + inferred.fpCount !== selectorArity ||
+              if (!contiguous || (gp && inferred.fpCount) || gp + inferred.fpCount !== selectorArity ||
                   (foundCaller && inferred.fpCount !== bestFp) ||
                   outLines[li].indexOf(bareNeedle) !== outLines[li].lastIndexOf(bareNeedle)) {
                 ambiguousSelector = true;

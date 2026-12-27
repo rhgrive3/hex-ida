@@ -161,7 +161,78 @@ bool is_pointer_qualifier(const char* s, uint32_t len) noexcept {
          eq_lit(s, len, "__restrict") || eq_lit(s, len, "__restrict__");
 }
 
+// #10201 (part3-c2.test.mjs): 1 + (Status)(a2) is a cast only with
+// evidence such as "typedef uint64 Status;". Track simple aliases in
+// the bounded caller window, never infer them from a name suffix.
+struct CallerTypes {
+  hex_style::Str aliases[32]{};
+  uint32_t levels[32]{}, hidden[32]{};
+  uint32_t count = 0u, level = 0u;
+  void leave_scope() noexcept {
+    while (count && levels[count - 1u] >= level) --count;
+    for (uint32_t j = 0; j < count; ++j) if (hidden[j] > level) hidden[j] = 0u;
+    if (level) --level;
+  }
+  // A local function pointer can hide a file-scope alias, including
+  // Callback Status = cb when Callback itself is a function pointer.
+  void hide(const char* name, uint32_t n) noexcept {
+    for (uint32_t j = 0; j < count; ++j)
+      if (!hidden[j] && eq_bytes(aliases[j].p, aliases[j].n, name, n)) hidden[j] = level + 1u;
+  }
+  void hide_declarator(const char* s, uint32_t len) noexcept {
+    uint32_t n = 1u;
+    while (n < len && is_ident_char(s[n])) ++n;
+    uint32_t i = n;
+    skip_caller_trivia(s, len, i);
+    if (i < len && (s[i] == '=' || s[i] == ';' || s[i] == ',')) hide(s, n);
+  }
+  void hide_pointer(const char* s, uint32_t len) noexcept {
+    uint32_t i = 1u;
+    skip_caller_trivia(s, len, i);
+    // In (*const volatile Status) the name follows the pointer qualifiers.
+    uint32_t name, n;
+    do {
+      while (i < len && s[i] == '(') {
+        ++i;
+        skip_caller_trivia(s, len, i);
+      }
+      name = i;
+      while (i < len && is_ident_char(s[i])) ++i;
+      n = i - name;
+      skip_caller_trivia(s, len, i);
+    } while (n && i < len && (is_ident_start(s[i]) || s[i] == '('));
+    if (!n || i >= len || s[i] != ')') return;
+    hide(s + name, n);
+  }
+  bool contains(hex_style::Str word) const noexcept {
+    for (uint32_t i = 0; i < count; ++i)
+      if (!hidden[i] && eq_bytes(aliases[i].p, aliases[i].n, word.p, word.n)) return true;
+    return false;
+  }
+  void observe(const char* s, uint32_t len) noexcept {
+    if (count == 32u || len <= 7u || !starts_with_lit(s, len, "typedef") || is_ident_char(s[7])) return;
+    uint32_t i = 7u;
+    skip_caller_trivia(s, len, i);
+    if (i == len || !is_ident_start(s[i])) return;
+    while (i < len && is_ident_char(s[i])) ++i;
+    skip_caller_trivia(s, len, i);
+    if (i == len || !is_ident_start(s[i])) return;
+    const uint32_t name = i;
+    while (i < len && is_ident_char(s[i])) ++i;
+    if (i == len) {
+      // A repeated declaration in one scope needs only one slot.
+      for (uint32_t j = count; j && levels[j - 1u] == level; --j)
+        if (eq_bytes(aliases[j - 1u].p, aliases[j - 1u].n, s + name, i - name)) return;
+      hidden[count] = 0u;
+      levels[count] = level;
+      aliases[count++] = {s + name, i - name};
+    }
+  }
+};
+
 struct CallSyntax {
+  const CallerTypes* types = nullptr;
+  bool unevaluated_body = false;
   ParenHead head = ParenHead::Group;
   uint32_t last_semi = 0u;
   uint32_t last_call = 0u;
@@ -184,7 +255,8 @@ bool is_operand_type(hex_style::Str word) noexcept {
 // #10201: sizeof(x8) /* note */; and while (ready) /* spin */; preserve
 // x7. Only a call in an evaluated condition, e.g. while (ready());, kills it.
 // Regression: tests/wasm-phase1-bridge-parity.test.mjs.
-ParenHead paren_head(const char* s, uint32_t end, bool callable, uint32_t first_word, bool assignment_rhs) noexcept {
+ParenHead paren_head(const char* s, uint32_t end, bool callable, uint32_t first_word, bool assignment_rhs,
+                     const CallerTypes* types = nullptr) noexcept {
   if (end == 0u) return ParenHead::Group;
   // #10201: while (callbacks[i]()) and while ((ready)()) stop x7. A
   // parenthesized type, e.g. (unsigned long)(x8), introduces a cast instead.
@@ -198,7 +270,7 @@ ParenHead paren_head(const char* s, uint32_t end, bool callable, uint32_t first_
       // A bare identifier may denote either a typedef or a function. Without
       // declarations, retain the existing assignment interpretation for
       // (Status)(x8). A suffix alone cannot rule out (ready_t)(x8) in a guard.
-      if (assignment_rhs || is_operand_type(word)) return ParenHead::CastOperand;
+      if (assignment_rhs || is_operand_type(word) || (types && types->contains(word))) return ParenHead::CastOperand;
     }
     return ParenHead::Indirect;
   }
@@ -235,7 +307,8 @@ uint32_t find_matching_open_paren(const char* s, uint32_t lo, uint32_t close_idx
 
 // Check for an evaluated call anywhere in the completed statement.
 // When implicit_semi is true, the statement is an inline prefix segment without trailing ';'.
-bool is_prior_call_stmt(const char* s, uint32_t len, bool implicit_semi, uint32_t& grouped_writes) noexcept {
+bool is_prior_call_stmt(const char* s, uint32_t len, bool implicit_semi, uint32_t& grouped_writes,
+                        const CallerTypes& types) noexcept {
   uint32_t p = len;
   if (!implicit_semi) {
     if (len < 4u || s[len - 1u] != ';') return false;
@@ -247,10 +320,17 @@ bool is_prior_call_stmt(const char* s, uint32_t len, bool implicit_semi, uint32_
   uint32_t last_close = p;
   while (last_close && s[last_close - 1u] != ')') --last_close;
   if (!last_close) return false;
+  // An extern prototype declares a name without invoking it. Leave
+  // initializers and variable array bounds to the expression scanner.
+  if (p > 6u && starts_with_lit(s, p, "extern") && !is_ident_char(s[6])) {
+    uint32_t i = 6u;
+    while (i < p && s[i] != '=' && s[i] != '[') ++i;
+    if (i == p) return false;
+  }
   // #10201 / C2-008: bar(")") inline and bar(";") on a preceding line
   // must both stop x7 leaking into foo(). Only unquoted tokens delimit calls.
   // Regression: tests/wasm-phase1-bridge-parity.test.mjs.
-  CallSyntax args;
+  CallSyntax args{&types};
   const uint32_t open = find_matching_open_paren(s, 0u, p - 1u, &args);
   // #10201: x0 = (a1, x2 = 7) commits both register writes.
   // Require a directly evaluated RHS, never a list of call arguments.
@@ -282,7 +362,7 @@ bool process_caller_stmt(
     uint32_t len,
     int32_t& max_int,
     int32_t& max_fp,
-    bool implicit_semi, uint32_t& grouped_writes) noexcept {
+    bool implicit_semi, uint32_t& grouped_writes, const CallerTypes& types) noexcept {
   if (len == 0u) return false;
   // Exact-statement `{` or `}` barrier (matches JS `trimmed === '{' || trimmed === '}'`)
   if (eq_lit(s, len, "{") || eq_lit(s, len, "}")) return true;
@@ -292,7 +372,7 @@ bool process_caller_stmt(
   }
   // The outer scanner already sequences comma operands. A remaining
   // comma can belong to a conditional arm, never a new destination.
-  const bool barrier = is_prior_call_stmt(s, len, implicit_semi, grouped_writes);
+  const bool barrier = is_prior_call_stmt(s, len, implicit_semi, grouped_writes, types);
   if (len >= 3u && (s[0] == 'x' || s[0] == 'd') && s[1] >= '0' && s[1] <= '7') {
     if (has_assignment_after(s, len, 2u)) {
       (s[0] == 'x' ? max_int : max_fp) = static_cast<int32_t>(s[1] - '0');
@@ -324,6 +404,10 @@ uint32_t find_matching_open_paren(const char* s, uint32_t lo, uint32_t close_idx
   uint32_t group_subscripts = 0u, pending_write = 0u;
   uint32_t group_ternary = 0u;
   uint32_t braces = 0u;
+  auto evaluated_here = [&]() {
+    return !sizeof_nesting && (!sp || sp > 64u || (stack[sp - 1u].head != ParenHead::Generic &&
+        (stack[sp - 1u].evaluated || stack[sp - 1u].brackets)));
+  };
   bool in_str = false;
   bool in_chr = false;
   bool in_blk = false;
@@ -362,9 +446,15 @@ uint32_t find_matching_open_paren(const char* s, uint32_t lo, uint32_t close_idx
     if (c == '"') { in_str = true; continue; }
     if (c == '\'') { in_chr = true; continue; }
     if (call) {
-      if (c == '/' && i < close_idx && s[i + 1u] == '/') return UINT32_MAX;
-      if (c == '{') ++braces;
-      else if (c == '}' && braces) --braces;
+      // A line comment in a multiline body ends before a call following }).
+      if (c == '/' && i < close_idx && s[i + 1u] == '/') {
+        while (i < close_idx && s[i + 1u] != '\n') ++i;
+        continue;
+      }
+      if (c == '{') {
+        if (i == close_idx) call->unevaluated_body = !evaluated_here();
+        ++braces;
+      } else if (c == '}' && braces) --braces;
       else if (c == ';' && !braces) call->last_semi = i;
       if (!braces && sp == 1u && stack[0].head == ParenHead::Group) {
         if (c == '[') ++group_subscripts;
@@ -474,7 +564,7 @@ uint32_t find_matching_open_paren(const char* s, uint32_t lo, uint32_t close_idx
     if (c == '(') {
       // #10201: bar /* note */ (")"); must stop x7. Comments and whitespace
       // do not change the previous token (tests/wasm-phase1-bridge-parity.test.mjs).
-      auto head = call ? paren_head(s, preceding_end, callable, callee_word, assignment_rhs) : ParenHead::Group;
+      auto head = call ? paren_head(s, preceding_end, callable, callee_word, assignment_rhs, call->types) : ParenHead::Group;
       // #10201: in int (*fp)(char a[f()]), fp is a declared name.
       // Keep (*fp)(x) callable when there is no preceding type.
       if (head == ParenHead::Direct) {
@@ -499,8 +589,7 @@ uint32_t find_matching_open_paren(const char* s, uint32_t lo, uint32_t close_idx
         after_group_comma = head == ParenHead::Group;
       }
       if (sp < 64u) {
-        const bool live = !sizeof_nesting && (!sp || (stack[sp - 1u].head != ParenHead::Generic &&
-            (stack[sp - 1u].evaluated || stack[sp - 1u].brackets)));
+        const bool live = evaluated_here();
         const bool is_sizeof = head == ParenHead::Unevaluated && preceding_end >= 6u &&
             eq_lit(s + preceding_end - 6u, 6u, "sizeof");
         // sizeof(*(int (*)[n()])p) needs the bound of the pointed-to
@@ -913,15 +1002,27 @@ uint32_t hex_infer_caller_arg_regs(
     uint32_t call_byte_offset) {
   if (!c_text_utf8 || c_text_len == 0u || call_byte_offset > c_text_len) return 0u;
 
+  // #10201 (wasm-phase1-bridge-parity.test.mjs): mark support even
+  // for x3 alone, where both selector flags are false. Legacy readers
+  // continue to use the same counts and found bit.
   struct CallerWrites {
     int32_t max_int = -1, max_fp = -1;
     int32_t result_int = -1, result_fp = -1;
     uint32_t written_int = 0u, written_fp = 0u;
-  } defs, outer_defs;
+  } defs;
+  CallerTypes types;
+  // #10201 (part3-c2.test.mjs): x2 = ({ ({ 3; }); 4; }) still
+  // completes x2. Save each enclosing statement separately. A barrier
+  // invalidates every pending snapshot, including conditional bodies.
+  struct Scope {
+    CallerWrites saved;
+    uint32_t start, depth, brackets, ternary, generation;
+    bool direct;
+  } scopes[64];
+  uint32_t generation = 0u;
   auto reset_defs = [&]() {
-    // A call or control-flow join inside the expression can also
-    // invalidate the saved registers on the path that executes it.
-    defs = outer_defs = {};
+    ++generation;
+    defs = {};
   };
   uint32_t line_start = call_byte_offset;
   while (line_start > 0u && c_text_utf8[line_start - 1u] != '\n') --line_start;
@@ -951,9 +1052,8 @@ uint32_t hex_infer_caller_arg_regs(
   uint32_t brackets = 0u, ternary = 0u;
   uint32_t expression_braces = 0u;
   uint32_t prefix_from = 0u;
-  bool direct_expression = false;
+  uint32_t skipped_braces = 0u;
   bool at_boundary = scan_start == 0u;
-  uint32_t outer_start = call_byte_offset, outer_depth = 0u;
   auto inspect = [&](bool implicit_semi, bool complete) {
     brackets = ternary = 0u;
     if (start >= end) return;
@@ -964,11 +1064,12 @@ uint32_t hex_infer_caller_arg_regs(
     // the evidence, but a trailing call inside it still clobbers registers.
     const bool guaranteed_write = at_boundary && complete && start >= first;
     at_boundary = complete;
-    if (expression_braces && !complete) direct_expression = false;
+    if (expression_braces && !complete) scopes[expression_braces - 1u].direct = false;
     depth = 0u;
     int32_t arg = -1, fp = -1;
     uint32_t grouped_writes = 0u;
-    const bool barrier = process_caller_stmt(c_text_utf8 + start, end - start, arg, fp, implicit_semi, grouped_writes);
+    const bool barrier = process_caller_stmt(c_text_utf8 + start, end - start, arg, fp, implicit_semi, grouped_writes, types);
+    if (complete) types.observe(c_text_utf8 + start, end - start);
     if (barrier) reset_defs();
     // #10201: in x0 = foo(), the write follows foo. Only a consumed
     // top-level semicolon commits a result. Still honor control barriers
@@ -1007,6 +1108,11 @@ uint32_t hex_infer_caller_arg_regs(
   };
 
   bool in_block = false;
+  auto in_typedef = [&]() {
+    return start < end && starts_with_lit(c_text_utf8 + start, end - start, "typedef") &&
+           (end - start == 7u || !is_ident_char(c_text_utf8[start + 7u]));
+  };
+  uint32_t group_opens = 0u;
   char quote = 0;
   for (uint32_t k = scan_start; k < call_byte_offset; ++k) {
     const char ch = c_text_utf8[k];
@@ -1018,12 +1124,13 @@ uint32_t hex_infer_caller_arg_regs(
       if (in_block && start < end &&
           (depth || c_text_utf8[end - 1u] == ')' || c_text_utf8[end - 1u] == ']' ||
            is_ident_char(c_text_utf8[end - 1u]))) continue;
+      // Parenthesized declarators and prototypes can span lines. Keep
+      // their full depth in sync with the uninterrupted opening group.
+      if (depth || in_typedef()) continue;
       // A comma continues the same statement and its guard across
       // lines. Do not treat the next operand as a conditional body.
       if (start < end && c_text_utf8[end - 1u] == ',') continue;
-      // #10201: consume(({ ... })) is still pending across body lines,
-      // even when the body's writes cannot reach the enclosing statement.
-      if (!expression_braces) outer_start = call_byte_offset;
+      if (skipped_braces) continue;
       inspect(false, false);
       quote = 0;
     } else if (in_block) {
@@ -1040,40 +1147,51 @@ uint32_t hex_infer_caller_arg_regs(
     } else if (ch == '/' && next == '*') {
       in_block = true;
       ++k;
+    } else if (skipped_braces) {
+      if (ch == '{') ++skipped_braces;
+      else if (ch == '}') --skipped_braces;
+      else if (ch == '"' || ch == '\'') quote = ch;
+      end = k + 1u;
     } else if (ch == '{' && (depth || expression_braces)) {
-      // Scan the statements in ({ ... }) independently. Preserve its
-      // enclosing assignment through a flat, unconditional body.
-      if (!expression_braces) {
-        // #10201: in a1 && ({ x0 = 7; 1; }) the write can supply a
-        // call inside the expression but not one after it (part3-c2).
-        direct_expression = at_boundary && start < end && direct_statement_expr(c_text_utf8 + start, end - start);
-        // #10201: consume() + ({ 3; }) clobbers x0 before the block.
-        // Check disjoint prefixes even across chains of statement expressions.
-        const uint32_t from = start > prefix_from ? start : prefix_from;
-        if (!direct_expression && from < end) {
-          uint32_t ignored = 0u;
-          if (is_prior_call_stmt(c_text_utf8 + from, end - from, true, ignored)) reset_defs();
+      // #10201 (part3-c2.test.mjs): sizeof(({ consume(); 3; }))
+      // evaluates neither calls nor writes. Reuse the operand parser so
+      // a statement expression in an evaluated VLA bound still runs.
+      const uint32_t from = start > prefix_from ? start : prefix_from;
+      if (depth && from < k) {
+        CallSyntax prefix{&types};
+        find_matching_open_paren(c_text_utf8 + from, 0u, k - from, &prefix);
+        if (prefix.unevaluated_body) {
+          skipped_braces = 1u;
+          continue;
         }
-        outer_defs = defs;
-        // An unbraced guard can skip the outer assignment as well
-        // as its body. Never commit the guarded destination at ');'.
-        outer_start = at_boundary ? start : call_byte_offset;
-        outer_depth = depth;
-      } else {
-        outer_start = call_byte_offset;
-        reset_defs();
+        // Check disjoint prefixes even across chains of statement expressions.
+        if (prefix.last_call > prefix.last_semi) reset_defs();
       }
-      ++expression_braces;
+      if (expression_braces == 64u) return HEX_CALLER_ARG_EVIDENCE_BIT | HEX_CALLER_ARG_CONTIGUOUS_BIT;
+      const bool direct = at_boundary && start < end &&
+          (direct_statement_expr(c_text_utf8 + start, end - start) ||
+           (end == start + 1u && c_text_utf8[start] == '('));
+      // A nested ordinary block is a control-flow join, not an expression.
+      if (!depth) {
+        reset_defs();
+        for (uint32_t n = 0; n < expression_braces; ++n) scopes[n].start = call_byte_offset;
+      }
+      scopes[expression_braces++] = {defs, at_boundary ? start : call_byte_offset,
+          depth, brackets, ternary, generation, direct};
+      ++types.level;
       at_boundary = true;
       start = call_byte_offset;
-      depth = 0u;
+      depth = brackets = ternary = 0u;
     } else if (ch == '}' && expression_braces) {
-      --expression_braces;
+      const auto& outer = scopes[--expression_braces];
+      types.leave_scope();
       prefix_from = k + 1u;
-      if (expression_braces) reset_defs();
-      else if (!direct_expression) defs = outer_defs;
-      start = expression_braces ? call_byte_offset : outer_start;
-      depth = start == call_byte_offset ? 0u : outer_depth;
+      if (!outer.depth) reset_defs();
+      else if (!outer.direct) defs = outer.generation == generation ? outer.saved : CallerWrites{};
+      start = outer.depth ? outer.start : call_byte_offset;
+      depth = start == call_byte_offset ? 0u : outer.depth;
+      brackets = outer.brackets;
+      ternary = outer.ternary;
     } else if (ch == '{' || ch == '}' ||
                (ch == ':' && !depth && next != ':' && start < end &&
                 is_label_name(c_text_utf8 + start, end - start))) {
@@ -1082,6 +1200,8 @@ uint32_t hex_infer_caller_arg_regs(
       // A label inside an unbraced control statement does not make
       // its body unconditional (if (a1) L: x2 = ({ ... });).
       if (ch != ':') at_boundary = true;
+      if (ch == '{') ++types.level;
+      else if (ch == '}') types.leave_scope();
       reset_defs();
       start = call_byte_offset;
       depth = 0u;
@@ -1112,8 +1232,23 @@ uint32_t hex_infer_caller_arg_regs(
       if (expression_braces && ch == 'g' && (!k || !is_ident_char(c_text_utf8[k - 1u])) &&
           starts_with_lit(c_text_utf8 + k, call_byte_offset - k, "goto") &&
           (call_byte_offset - k == 4u || !is_ident_char(c_text_utf8[k + 4u]))) {
-        outer_start = call_byte_offset;
+        for (uint32_t n = 0; n < expression_braces; ++n) scopes[n].start = call_byte_offset;
       }
+      // A pointer name inside a prototype's parameter list goes out
+      // of scope at its closing paren. Only observe local declarators.
+      // Redundant grouping in int ((*const Status))(int) introduces
+      // no parameter scope. A prototype has tokens before its inner group.
+      // Members live in a separate namespace. Use the last code byte
+      // so trivia after a dot or arrow cannot turn a field into a local.
+      // A repeated typedef is still a type, never a value declarator.
+      if (types.count && !depth && !brackets && is_ident_start(ch) &&
+          !in_typedef() &&
+          (!end || (c_text_utf8[end - 1u] != '.' && c_text_utf8[end - 1u] != '>')) &&
+          (!k || !is_ident_char(c_text_utf8[k - 1u])))
+        types.hide_declarator(c_text_utf8 + k, call_byte_offset - k);
+      if (types.count && ch == '*' && depth == group_opens)
+        types.hide_pointer(c_text_utf8 + k, call_byte_offset - k);
+      group_opens = ch == '(' ? group_opens + 1u : 0u;
       if (ch == '(') ++depth;
       else if (ch == ')' && depth) --depth;
       else if (!depth && ch == '[') ++brackets;
@@ -1137,7 +1272,7 @@ uint32_t hex_infer_caller_arg_regs(
   const uint32_t required_fp = (1u << fp_count) - 1u;
   const bool contiguous = (defs.written_int & required_int) == required_int &&
                           (defs.written_fp & required_fp) == required_fp;
-  return (int_count & 0xFFu) | ((fp_count & 0xFFu) << 8) | found |
+  return (int_count & 0xFFu) | ((fp_count & 0xFFu) << 8) | found | HEX_CALLER_ARG_EVIDENCE_BIT |
          (contiguous ? HEX_CALLER_ARG_CONTIGUOUS_BIT : 0u) |
          ((defs.written_int & 1u) ? HEX_CALLER_ARG_RECEIVER_BIT : 0u);
 }

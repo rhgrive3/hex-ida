@@ -35,6 +35,9 @@ uint32_t hex_scan_arm64_entry_arg_regs(const uint8_t* code, uint32_t byte_len);
 //                all x2..x(int_count-1) and d0..d(fp_count-1) are written.
 //                Empty ranges pass. x0 and x1 do not affect this bit.
 //   bit  18    : explicit x0 write since last barrier (receiver evidence)
+//   bit  19    : selector evidence available. Without this bit older engines
+//                may supply counts alone, so unset bits 17 and 18 are unknown.
+static const uint32_t HEX_CALLER_ARG_EVIDENCE_BIT = 1u << 19;
 static const uint32_t HEX_CALLER_ARG_RECEIVER_BIT = 1u << 18;
 static const uint32_t HEX_CALLER_ARG_FOUND_BIT = 1u << 16;
 static const uint32_t HEX_CALLER_ARG_CONTIGUOUS_BIT = 1u << 17;

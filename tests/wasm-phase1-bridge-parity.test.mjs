@@ -245,6 +245,10 @@ test('hex_infer_caller_arg_regs: #10201 bit 17 requires contiguous x2+ and d0+ w
   for (const [prefix, ints, fps, contiguous, receiver = false] of [
     ['', 0, 0, true],
     ['x1=1;', 2, 0, true],
+    ['x3=3;', 4, 0, false],
+    ['x0=a1; x2=7; sizeof(({ consume(); 3; }));', 3, 0, true, true],
+    ['x0=a1; x2=({ ({ 3; }); 4; });', 3, 0, true, true],
+    ['x0=a1; x2=({ ({ consume(); 3; }); 4; });', 3, 0, true],
     ['x2=2; x3=3; d0=0; d1=1;', 4, 2, true],
     ['x0=0; x1=1; x3=3;', 4, 0, false, true],
     ['x0=0; bar(); x2=2;', 3, 0, true],
@@ -265,9 +269,55 @@ test('hex_infer_caller_arg_regs: #10201 bit 17 requires contiguous x2+ and d0+ w
     assert.ok(ptr);
     new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
     const packed = ex.hex_infer_caller_arg_regs(ptr, bytes.length, bytes.length - 6) >>> 0;
-    const expected = ints | (fps << 8) | (ints || fps ? 1 << 16 : 0) | (contiguous ? 1 << 17 : 0) | (receiver ? 1 << 18 : 0);
+    const expected = (1 << 19) | ints | (fps << 8) | (ints || fps ? 1 << 16 : 0) | (contiguous ? 1 << 17 : 0) | (receiver ? 1 << 18 : 0);
     assert.equal(packed, expected, prefix + 'foo();');
   }
+});
+
+test('#10201 count-only WASM has unknown selector evidence, current sparse writes disprove it', async () => {
+  const { registerHooks } = await import('node:module');
+  const loader = new URL('../js/core/hex-engine-wasm.js', import.meta.url);
+  const source = `
+    import * as engine from '${loader.href}';
+    export * from '${loader.href}';
+    export function getHexEngineExports() {
+      const ex = engine.getHexEngineExports();
+      return { ...ex, hex_infer_caller_arg_regs: (...args) => ex.hex_infer_caller_arg_regs(...args) & 0x1ffff };
+    }`;
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      if (context.parentURL?.endsWith('hex-engine-bridge.js?count-only') && specifier === './hex-engine-wasm.js') {
+        return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(source) };
+      }
+      return next(specifier, context);
+    },
+  });
+  try {
+    const legacy = await import('../js/core/hex-engine-bridge.js?count-only');
+    withEngineMode('auto', () => {
+      const lines = ['x3 = 3;', 'foo();'];
+      const counts = { intCount: 4, fpCount: 0, found: true };
+      assert.deepEqual(legacy.inferCallerDefinedArgRegs(lines, 1), counts);
+      assert.deepEqual(legacy.inferCallerDefinedArgRegs(lines, 1, 'foo()', true),
+        { ...counts, receiverWritten: null, contiguous: null });
+      assert.deepEqual(inferCallerDefinedArgRegs(lines, 1, 'foo()', true),
+        { ...counts, receiverWritten: false, contiguous: false });
+      const render = setup => legacy.postprocessWasmGeneralC([
+        'uint64 f(uint64 a1)', '{', setup, 'x0 = sub_10100(/* arguments unknown */);', 'return x0;', '}',
+      ].join('\n'), { symbolFor: () => 'imp___stubs___objc_msgSend$title' });
+      assert.match(render('x0 = a1;').text, /_title\(x0\)/);
+      assert.equal(render('x3 = 3;').hasUnprovenCallArgs, true);
+    });
+  } finally {
+    hook.deregister();
+  }
+});
+
+test('#10201 automatic caller inference fails closed above the WASM input limit', () => {
+  const lines = ['x0 = a1;', ' '.repeat(16384) + 'foo();'];
+  assert.throws(() => withEngineMode('auto', () => inferCallerDefinedArgRegs(lines, 1, 'foo()')),
+    { code: 'AUTO_WASM_REQUIRED', operation: 'hex_infer_caller_arg_regs' });
+  assert.equal(withEngineMode('js', () => inferCallerDefinedArgRegs(lines, 1, 'foo()')).intCount, 1);
 });
 
 test('hex_parse_format_specifiers: 1:1 JS vs WASM parity for printf/scanf/flags/width/scansets/caps/malformed + ObjC %@ & positional', () => {
