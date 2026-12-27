@@ -204,3 +204,43 @@ test('#10170: a neighboring CBZ can test a different register without consuming 
     assert.equal(hideRepeatedCompareComments(lines).length, 2, branch);
   }
 });
+
+test('REG-IDA-CMP-CONSUMER keeps the branch and the intervening copy, with source addresses', () => {
+  const cmp = L(CMP('cmp x8, 7'), 0x100n);
+  const copy = L('x10 = x11;', 0x104n);
+  const label = L('loc_108:', 0x108n);
+  const branch = L('if (7u < x8) goto loc_200;', 0x108n);
+  const out = hideRepeatedCompareComments([cmp, copy, label, branch]);
+  assert.deepEqual(out.slice(0, -1), [copy, label]);
+  assert.deepEqual(out.at(-1).source.addresses, [0x108n, 0x100n]);
+  assert.equal(out.at(-1).text, branch.text);
+  for (const text of ['while (!(x8 <= 7)) {', '} while (7 != x8);', 'for (; x8 < 7; ++x8) {']) {
+    assert.deepEqual(hideRepeatedCompareComments([cmp.text, text]), [text]);
+  }
+  for (const text of ['if (!x8) goto loc_10;', 'while (x8) {']) {
+    assert.deepEqual(hideRepeatedCompareComments([CMP('cmp x8, 0'), text]), [text]);
+  }
+  const copied = ['x10 = x8;', 'x12 = x10;', 'if (x12 == x9) goto loc_10;'];
+  assert.deepEqual(hideRepeatedCompareComments([CMP('cmp x8, x9'), ...copied]), copied);
+});
+
+test('REG-IDA-CMP-CONSUMER preserves lost, clobbered and unrelated comparisons', () => {
+  const cmp = CMP('cmp x8, x9');
+  const branch = 'if (x8 == x9) goto loc_10;';
+  for (const lines of [
+    [cmp, 'loc_10:', 'x1 = x2;'],
+    ...['x8 = x1;', 'w9 = w1;', 'x4 = x1 + x2;', 'x4 = call();', 'nzcv = x1;', 'goto loc_1;', '/* adds x1, x2 */']
+      .map((line) => [cmp, line, branch]),
+    ['goto loc_2;', cmp, 'loc_2:', branch],
+    [cmp, 'x1 = x8;', 'w1 = w2;', 'if (x1 == x9) goto loc_10;'],
+    [cmp, 'x1 = x2;', 'if (x1 == x9) goto loc_10;'],
+    [cmp, 'for (x8 = 0; x8 < x9; ++x8) {'],
+    [cmp, 'if (!x8 == x9) goto loc_10;'],
+    [CMP('cmp x8, 0'), 'if (x8()) goto loc_10;'],
+    [CMP('cmp x8, 0'), 'if ((uint8_t)x8) goto loc_10;'],
+    [cmp, { ...L('loc_1:'), indirectEntry: true }, branch],
+    [cmp, 'if (!(x8 == x9) && x1) goto loc_10;'],
+    [L(cmp, 0x100n), L(branch, 0x108n)],
+    [L(cmp, 0x100n), L('x1 = x2;', 0x104n), L(branch, 0x10cn)],
+  ]) assert.deepEqual(hideRepeatedCompareComments(lines), lines);
+});

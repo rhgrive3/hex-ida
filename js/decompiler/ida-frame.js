@@ -1161,7 +1161,18 @@ export function dropStackProtector(body, opts = null) {
     .map((r) => (dedent.has(r) ? { ...r, indent: Math.max(0, r.indent - 1) } : r));
 }
 
+const FRAME_DECL_RE = /^(?:uint8_t|unsigned\s+__int8|unsigned\s+char)\s+__hex_stack_frame\[(\d+)\]\s*=\s*\{\s*0\s*\};$/;
+
 export function promoteStackSlots(body, bodyIndent, opts = null) {
+  // REG-IDA-DEAD-FRAME (ida-frame.test.mjs): when the SP initializer has
+  // already gone, neither engine can find its base. Only discard the exact
+  // zero-filled declaration if no other record mentions the buffer at all.
+  const frame = body.findIndex(r => !r.blank && !r.removed && r.code.includes('__hex_stack_frame'));
+  if (frame >= 0 && body[frame].indent === bodyIndent && FRAME_DECL_RE.test(body[frame].code)
+      && !body.some((r, i) => i !== frame && !r.blank && !r.removed && r.code.includes('__hex_stack_frame'))) {
+    return body.filter((_, i) => i !== frame);
+  }
+
   const wasmRes = promoteStackSlotsWasm(body, bodyIndent, opts);
   if (wasmRes !== undefined) return wasmRes;
   try {
@@ -2187,8 +2198,40 @@ const SCALED_IDX_RE = new Map([
   [16, /^\(?\s*(?:(?:\([^()]*\)\s*)*[A-Za-z_]\w*\s*<<\s*4[uUlL]*|(?:\([^()]*\)\s*)*[A-Za-z_]\w*\s*\*\s*16[uUlL]*|16[uUlL]*\s*\*\s*(?:\([^()]*\)\s*)*[A-Za-z_]\w*)\s*\)?$/],
 ]);
 
+// REG-IDA-GROUPED-SP (ida-frame.test.mjs): *(uint32_t *)(sp) and
+// *(uint32_t *)((uintptr_t)(sp + 12)) were classified as escaping addresses
+// by the JS fallback. Canonicalize only whole scalar loads/stores in a fixed
+// frame. An outer "+ 1" changes the loaded value, never the slot offset.
+function normalizeGroupedSp(recs, delta, spRe, capacity) {
+  const edits = [];
+  for (const r of recs) {
+    if (!spRe.word.test(r.code)) continue;
+    if (r._frameAdjust) {
+      const adj = spRe.adj.exec(r.code);
+      if (!adj || /^0\d/.test(adj[3]) || Number(adj[3]) > capacity) return false;
+      continue;
+    }
+    const slot = /^([A-Za-z_]\w*\s*=\s*|return\s+)?\*\(\s*(\w+)\s*\*\)\s*([^;=]+?)(\s*=\s*\w+)?;$/.exec(r.code);
+    if (!slot) return false;
+    const [, lhs = '', type, addr, rhs = ''] = slot;
+    if (!!lhs === !!rhs || spRe.word.test(lhs + rhs)) return false;
+    const grouped = /^\(\(uintptr_t\)\s*\(sp(?:\s*\+\s*(0[xX][\da-fA-F]+|0|[1-9]\d*))?\)\)$/.exec(addr);
+    // Already-recognized siblings still need the same bounds check.
+    const ordinary = /^\((?:\(uintptr_t\)\s*)?(?:sp|\(sp\))\s*\+\s*(0[xX][\da-fA-F]+|0|[1-9]\d*)\)$/.exec(addr);
+    if (!grouped && !ordinary && addr !== '(sp)' && addr !== '(uintptr_t)(sp)') return false;
+    const width = TYPE_WIDTH.get(type);
+    const offset = Number(grouped?.[1] ?? ordinary?.[1] ?? 0);
+    const depth = delta.get(r);
+    if (!width || !Number.isSafeInteger(offset) || !Number.isSafeInteger(depth)
+        || offset + width > depth || depth > capacity) return false;
+    if (!ordinary) edits.push([r, `${lhs}*(${type} *)(sp + ${offset})${rhs};`]);
+  }
+  for (const [r, code] of edits) r.code = code;
+  return edits.length > 0;
+}
+
 function run(body, bodyIndent, opts = null) {
-  const frameAt = body.findIndex((r) => !r.blank && /^(?:uint8_t|unsigned\s+__int8|unsigned\s+char)\s+__hex_stack_frame\[\d+\]\s*=\s*\{\s*0\s*\};$/.test(r.code));
+  const frameAt = body.findIndex((r) => !r.blank && !r.removed && FRAME_DECL_RE.test(r.code));
   const spDeclRe = /^(?:uint64|uint64_t|unsigned\s+__int64)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\(uintptr_t\)\(__hex_stack_frame\s*\+\s*(?:sizeof\(__hex_stack_frame\)|\d+)\);$/;
   let spAt = -1;
   let spName = 'sp';
@@ -2359,6 +2402,10 @@ function run(body, bodyIndent, opts = null) {
   /* 2.4. normalize nested constant base offset chains: `(((sp - 64) + 48) - 8)` -> `(sp - 24)` */
   const before = new Map(recs.map((r) => [r, r.code]));
   for (const [r, inl] of inlineSpStrips) r.code = inl.stripped;
+  const frameSize = FRAME_DECL_RE.exec(body[frameAt].code)[1];
+  const groupedSp = spName === 'sp' && !hasUnstructured && !fps.size && !inlineSpStrips.size
+    && body[spAt].code.includes('sizeof(__hex_stack_frame)') && /^[1-9]\d{0,4}$/.test(frameSize)
+    && normalizeGroupedSp(recs, delta, spRe, Number(frameSize));
   const foldedRemoved = new Set();
   const baseNames = [spName, ...fps.keys()];
   const basePat = baseNames.join('|');
@@ -2847,6 +2894,13 @@ function run(body, bodyIndent, opts = null) {
     for (let j = i + 1; j < all.length && all[j].key < all[i].key + all[i].w; j++) { all[i].ok = false; all[j].ok = false; }
     const ts = [...all[i].types];
     if (ts.length > 1 && ts.some((t) => FLOATS.has(t))) all[i].ok = false;
+  }
+
+  // REG-IDA-GROUPED-SP: overlapping uint32 at +0 and uint16 at +2
+  // must keep the original storage. Reuse the slot overlap check above.
+  if (groupedSp && (escapes.length || all.some(s => !s.ok || s.types.size !== 1))) {
+    rollback();
+    return null;
   }
 
   const unboundedEscapes = hasNegPtrDeref ? escapes : escapes.filter((e) => !e.bounded);

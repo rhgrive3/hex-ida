@@ -3,7 +3,7 @@
 import { matchParen } from './ida-style-lex.js';
 import { lineText, mergeSourceObjects } from './ida-style-lines.js';
 
-// Text only, one pass over a handful of comment lines, and it has to run before
+// This text-only filter runs before
 // either style core renames the operands; it stays in JS next to the other
 // line filters of idaStyleLines (pruneDisplaySiblingBreaks) so that both
 // engines receive the same input.
@@ -26,6 +26,9 @@ function testedCondition(text) {
     const close = matchParen(text, head[0].length);
     return close < 0 ? null : text.slice(head[0].length + 1, close);
   }
+  // A nonempty initializer could change an operand before the first test.
+  const loop = /^for\s*\(\s*;([^;]+);/.exec(text);
+  if (loop && matchParen(text, text.indexOf('(')) >= 0) return loop[1];
   const select = /^(?:return\b|[A-Za-z_]\w*\s*=(?!=))\s*([^?]+)\?/.exec(text);
   return select ? select[1] : null;
 }
@@ -42,8 +45,17 @@ function isNextInstruction(prev, next) {
  * a renamed temporary can stand for a register only in the adjacent
  * nonzero immediate comparison. Adjacency alone does not imply flag use.
  */
-function restates(m, cond, adjacent) {
-  const c = normalized(cond);
+function restates(m, cond, adjacent, copies) {
+  let test = cond.trim();
+  // REG-IDA-CMP-CONSUMER (ida-call-conservation.test.mjs): a structured
+  // loop may invert the entire test, but !x8 == x9 negates just the input.
+  const neg = /^!\s*(?=\()/.exec(test);
+  if (neg && matchParen(test, neg[0].length) === test.length - 1) test = test.slice(neg[0].length + 1, -1);
+  // Parentheses in a call are significant. In particular, a test of
+  // x8() does not test the register x8, even if whitespace is removed.
+  if (/\b\w+\s*\(/.test(test) || /\b\w+\s*\(/.test(m[2] ?? m[4]) || /\b\w+\s*\(/.test(m[3] ?? m[5])) return false;
+  let c = normalized(test);
+  if (copies) c = c.replace(/\b[wx]\d+\b/g, reg => copies.get(reg) ?? reg);
   const [a, b] = m[1] ? [normalized(m[2]), normalized(m[3])] : [normalized(m[4]), `~${normalized(m[5])}`];
   const rel = ['==', '!=', '<=', '>=', '<', '>'];
   if (m[1] === 'cmp' || m[1] === 'fcmp' || m[1] === 'fcmpe') {
@@ -51,7 +63,12 @@ function restates(m, cond, adjacent) {
     // independent inputs. Keep CMP visible. ida-call-conservation.test.mjs
     // also covers the pre-existing v1 == 1 nonzero rename case.
     if (rel.some(op => c === a + op + b)) return true;
-    return adjacent && m[1] === 'cmp' && /^[wx]\d+$/.test(a) && /^[1-9]\d*$/.test(b)
+    if (/^[A-Za-z_]\w*$/.test(a) && /^(?:[A-Za-z_]\w*|\d+)$/.test(b)) {
+      if (rel.some(op => c === b + op + a)) return true;
+      if (m[1] === 'cmp' && b === '0' && /^!?\s*[A-Za-z_]\w*$/.test(test)
+          && m[2] === a && (c === a || c === '!' + a)) return true;
+    }
+    return adjacent && !neg && m[1] === 'cmp' && /^[wx]\d+$/.test(a) && /^[1-9]\d*$/.test(b)
       && rel.some(op => /^v\d+$/.test(c.slice(0, -(op + b).length)) && c.endsWith(op + b));
   }
   const joined = m[1] === 'cmn' ? `${a}+${b}` : `${a}&${b}`;
@@ -59,7 +76,7 @@ function restates(m, cond, adjacent) {
 }
 
 /**
- * Hides `/* cmp A, B — 次の分岐のための比較 *\/` when the very next statement is the
+ * Hides `/* cmp A, B — 次の分岐のための比較 *\/` when the next consuming statement is the
  * branch or select that tests A against B.
  *
  * REG-IDA-REPEATED-COMPARE-COMMENT: 0x1012c42e8 of bainary-test showed
@@ -77,14 +94,48 @@ export function hideRepeatedCompareComments(lines) {
   let out = null;
   let comment = null; // index in `lines`
   let match = null;
+  let prev = null;
+  let copies = null;
+  let referenced = null;
   /** @type {Set<number>} */ const hidden = new Set();
   /** @type {Map<number, any>} */ const merged = new Map();
   for (let i = 0; i < lines.length; i++) {
     const text = lineText(lines[i]).trim();
     if (!text) continue;
     if (match && comment !== null) {
-      const cond = testedCondition(text);
-      if (cond !== null && restates(match, cond, isNextInstruction(lines[comment], lines[i]))) {
+      // A referenced label can join paths with different flags. Collect
+      // references lazily, only if a compare actually crosses a label.
+      const label = /^(loc_\w+|L\d+):$/.exec(text);
+      if (label && !lines[i]?.indirectEntry) {
+        if (!referenced) {
+          referenced = new Set();
+          for (const line of lines) {
+            for (const ref of lineText(line).matchAll(/\b(?:loc_\w+|L\d+)\b(?!:)/g)) referenced.add(ref[0]);
+          }
+        }
+        if (!referenced.has(label[1])) continue;
+      }
+      const adjacent = isNextInstruction(prev, lines[i]);
+      // REG-IDA-CMP-CONSUMER: a missing instruction can write NZCV. Only
+      // cross visible same-width register copies, never writes to either
+      // operand (including the W/X alias) or a guessed temporary rename.
+      const contiguous = !lines[i]?.indirectEntry && (adjacent || (prev?.addr == null && lines[i]?.addr == null));
+      const copy = contiguous && match[1] === 'cmp' && /^([wx])(\d+)\s*=\s*(\1\d+);$/.exec(text);
+      if (copy) {
+        const a = match[2], b = match[3];
+        if (/^[wx]\d+$/.test(a) && /^(?:[wx]\d+|0[xX][\dA-Fa-f]+|\d+)$/.test(b)
+            && a.slice(1) !== copy[2] && !(/^[wx]/.test(b) && b.slice(1) === copy[2])) {
+          copies ??= new Map();
+          const source = copies.get(copy[3]) ?? copy[3];
+          copies.delete('w' + copy[2]);
+          copies.delete('x' + copy[2]);
+          if (source === a || source === b) copies.set(copy[1] + copy[2], source);
+          prev = lines[i];
+          continue;
+        }
+      }
+      const cond = contiguous ? testedCondition(text) : null;
+      if (cond !== null && restates(match, cond, adjacent && comment === i - 1, copies)) {
         hidden.add(comment);
         const item = lines[i];
         if (item && typeof item === 'object') merged.set(i, mergeSourceObjects(item, [lines[comment]]));
@@ -92,6 +143,8 @@ export function hideRepeatedCompareComments(lines) {
     }
     match = text.startsWith('/* ') ? COMPARE_COMMENT_RE.exec(text) : null;
     comment = match ? i : null;
+    prev = lines[i];
+    copies = null;
   }
   if (hidden.size) out = lines.map((l, i) => merged.get(i) ?? l).filter((_, i) => !hidden.has(i));
   return out ?? lines;
