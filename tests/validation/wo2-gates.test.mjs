@@ -482,13 +482,19 @@ test('G-RED-FREEZE history: fetch reads job evidence completely and fails closed
   assert.throws(() => fetchMainCheckHistory('rhgrive3/hex-ida', { api: () => { throw new Error('boom'); } }), /boom/);
 });
 
-test('G-RED-FREEZE CLI: history mode is the pr-fast default, exact-sha JSON mode stays fail-closed', () => {
+test('PR fast checks the candidate independently of main history', () => {
   const fast = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
-  assert.match(fast, /- name: G-RED-FREEZE main health\n        if: \$\{\{ !cancelled\(\) && github\.event_name == 'pull_request' \}\}[\s\S]*?run: node tools\/validation\/red-main-freeze\.mjs --mode history/);
+  assert.doesNotMatch(fast, /G-RED-FREEZE|red-main-freeze/);
+  assert.equal(fs.existsSync(new URL('../../.github/workflows/red-main-freeze-release.yml', import.meta.url)), false);
+  assert.match(fast, /node tools\/validation\/phase-order\.mjs --base "\$PR_BASE_SHA"/);
+  assert.match(fast, /node --test tests\/ci\/final-head-admission-controller\.test\.mjs/);
   assert.match(fast, /types: \[[^\]]*\blabeled\b[^\]]*\bunlabeled\b[^\]]*\bedited\b/);
   // Metadata events must not cancel code runs and must not re-run registry shards.
   assert.match(fast, /group: pr-fast-gate-[^\n]*'metadata' \|\| 'code'/);
   assert.match(fast, /registry-pr-fast:\n    name: [^\n]*\n[^\n]*\n    if: \$\{\{ !contains\(fromJSON\('\["labeled","unlabeled","edited"\]'\), github\.event\.action\) \}\}/);
+});
+
+test('Standalone main history diagnostics still distinguish failed runs and invalid input', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'red-freeze-cli-'));
   try {
     const historyFile = path.join(tmp, 'history.json');

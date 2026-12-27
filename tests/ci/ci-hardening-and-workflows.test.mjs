@@ -122,7 +122,6 @@ test('HEX-CI-WRITE-ACTION-PINS: audited write jobs use immutable action commits'
   for (const [file, job] of [
     ['phase8-release-validation', 'capture-expanded-baseline'],
     ['pr-fast-gate', 'cross-binary-dispatch'],
-    ['red-main-freeze-release', 'release'],
   ]) {
     const workflow = fs.readFileSync(new URL(`../../.github/workflows/${file}.yml`, import.meta.url), 'utf8');
     const block = workflow.split(new RegExp(`^  ${job}: *$`, 'm'))[1]?.split(/^  \S/m)[0];
@@ -837,7 +836,8 @@ test('R1-J-02 / I-02: sandbox trigger covers its sources and WO-2 shell takes ev
     assert.ok(sandbox.includes(`- '${target}'`), `missing sandbox workflow path: ${target}`);
   }
   const fast = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
-  const scope = fast.split('- name: WO-2 quality gates')[1].split('- name: G-RED-FREEZE')[0];
+  // #10207: stop at any sibling step or enclosing job, regardless of name.
+  const scope = fast.split(/^      - name: WO-2 quality gates/m)[1].split(/\n {0,6}\S/, 1)[0];
   const [env, commands] = scope.split('run: |');
   assert.match(env, /EVENT_NAME: \$\{\{ github\.event_name \}\}/);
   assert.match(env, /PR_BASE_SHA: \$\{\{ github\.event\.pull_request\.base\.sha \|\| '' \}\}/);
@@ -867,4 +867,12 @@ test('#10174: PR code cannot run with the autofix push credential', () => {
   assert.match(publish, /git update-index --add --cacheinfo/);
   assert.match(publish, /git diff --cached --quiet/);
   assert.match(publish, /github\.event\.workflow_run\.head_branch != 'main'/);
+});
+
+test('#10207: legacy main diagnostics retain registry coverage without a rerun workflow', () => {
+  const registry = JSON.parse(fs.readFileSync(new URL('../registry/wo2.json', import.meta.url), 'utf8'));
+  const entry = registry.tests.find(item => item.path === 'tests/validation/red-main-freeze-release.test.mjs');
+  assert.equal(entry?.lane, 'pr-fast');
+  assert.equal(entry?.runner, 'node-test');
+  assert.equal(fs.existsSync(new URL('../../.github/workflows/red-main-freeze-release.yml', import.meta.url)), false);
 });
