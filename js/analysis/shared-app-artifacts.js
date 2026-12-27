@@ -915,8 +915,12 @@ export function installSharedAppArtifacts(app) {
       || (cachedProgram?.__hexEpoch === epoch && cachedProgram?.__hexArtifact === artifact);
     const programSourceMatches = cachedProgram?.__hexSourceGeneration === sourceGeneration
       || (cachedProgram?.__hexSourceGeneration === undefined && sourceGeneration === 1);
-    if (cachedProgram && (!options.autoWasm || cachedProgram.__hexAutoWasm === true) && app.programKey === key && cachedProgram.gen === app.symbols?.gen && cachedProgram.globalReferenceStats
-      && cachedProgram.completeness?.complete === true && programStampMatches && programSourceMatches) return Promise.resolve(cachedProgram);
+    // REG-SCRIPT-PARTIAL: the scripting preview may use incomplete calls
+    // only under the same source, epoch and symbol binding as a full index.
+    const current = cachedProgram && (!options.autoWasm || cachedProgram.__hexAutoWasm === true)
+      && app.programKey === key && cachedProgram.gen === app.symbols?.gen && programStampMatches && programSourceMatches;
+    if (rawOptions?.cachedOnly === true) return Promise.resolve(current ? cachedProgram : null);
+    if (current && cachedProgram.globalReferenceStats && cachedProgram.completeness?.complete === true) return Promise.resolve(cachedProgram);
     let entry = liveEntry(map, mapKey, map.get(mapKey));
     if (!entry) {
       entry = createProgramEntry(app, key, regions, architecture, options);

@@ -879,6 +879,10 @@ export class InvestigationService {
     const key = regions.map((r) => r.id).join('|');
     const limits = budgetConfig(options, 'program', PROGRAM_MERGE_LIMITS);
     const profile = budgetProfileKey(limits);
+    if (options.cachedOnly === true) {
+      abortIfNeeded(options.signal);
+      return Promise.resolve(app.programKey === key && app.program?.gen === app.symbols?.gen ? app.program ?? null : null);
+    }
     if (app.program && app.programKey === key && app.program.gen === app.symbols?.gen
       && budgetProfileCovers(app.programBudgetProfile, limits) && programIndexComplete(app.program)) {
       return Promise.resolve(app.program);

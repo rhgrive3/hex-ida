@@ -2845,25 +2845,30 @@ export function showScript(app) {
     },
   });
   sheet.body.append(el('div', 'hint',
-    '同じ処理を繰り返し実行するための機能です（IDAPython に相当します）。\n言語は JavaScript で、hex.〜 で解析結果を参照し、print(…) で下部に出力します。'));
+    pick('JavaScript で繰り返し作業を自動化します。hex. で解析結果を参照し、print(…) で下に出力します。',
+      'Automate tasks with JavaScript. Use hex. to read analysis results and print(…) to display them below.')));
 
   const ta = textArea(SAMPLES[0].code, 10);
   sheet.body.append(ta);
 
   const chips = el('div', 'chips');
-  chips.append(button('実行', 'chip strong', run));
-  chips.append(button('消す', 'chip', () => { ta.value = ''; }));
-  chips.append(button('サンプル', 'chip', () => {
+  const cancel = button(pick('キャンセル', 'Cancel'), 'chip', () => runController?.abort('script-cancelled'));
+  cancel.hidden = true;
+  chips.append(button(pick('実行', 'Run'), 'chip strong', run), cancel);
+  chips.append(button(pick('消す', 'Clear'), 'chip', () => { ta.value = ''; }));
+  chips.append(button(pick('サンプル', 'Examples'), 'chip', () => {
     menu(SAMPLES.map((s) => ({
       label: s.title,
       action: () => { ta.value = s.code; toast(s.why); },
     })), window.innerWidth / 2, 160);
   }));
-  chips.append(button('使える命令', 'chip', showScriptHelp));
+  chips.append(button(pick('使える命令', 'API reference'), 'chip', showScriptHelp));
+  const status = el('span', 'mono');
+  chips.append(status);
   sheet.body.append(chips);
 
   const out = el('div', 'codeview small script-result');
-  sheet.body.append(heading('結果'), out);
+  sheet.body.append(heading(pick('結果', 'Output')), out);
 
   async function run() {
     if (sheetController.signal.aborted || !sheet.root.isConnected) return;
@@ -2872,68 +2877,80 @@ export function showScript(app) {
     runController = localController;
     const isCurrent = () => (
       !sheetController.signal.aborted
-      && !localController.signal.aborted
       && runController === localController
       && sheet.root.isConnected
     );
     out.replaceChildren();
     const write = (line) => {
-      if (!isCurrent()) return;
+      if (!isCurrent() || localController.signal.aborted) return;
       const row = el('div', 'cl');
       row.append(el('span', 'cl-text mono', line));
       out.append(row);
       out.scrollTop = out.scrollHeight;
     };
-    write(pick('— 実行しています —', '— Running —'));
+    const start = performance.now();
+    const elapsed = () => Math.floor((performance.now() - start) / 1000) + pick(' 秒', 's');
+    const tick = () => {
+      if (isCurrent()) status.textContent = pick('実行中 ', 'Running ') + elapsed();
+    };
+    cancel.hidden = false;
+    tick();
+    const timer = setInterval(tick, 1000);
     try {
       const res = await runScript(ta.value, app, write, { signal: localController.signal });
       if (!isCurrent()) return;
-      if (res.error) {
+      if (res.aborted) status.textContent = pick('キャンセルしました ', 'Cancelled ') + elapsed();
+      else if (res.timedOut) status.textContent = pick('制限時間の 30 秒を超えたため停止しました。', 'Stopped at the 30-second time limit.');
+      else if (res.error) {
+        status.textContent = pick('エラー ', 'Error ') + elapsed();
         const row = el('div', 'cl warn');
         row.append(el('span', 'cl-text mono', '⚠ ' + res.error));
         out.append(row);
-      } else {
-        write(pick('— 完了 —', '— Done —'));
-      }
+      } else status.textContent = pick('完了 ', 'Done ') + elapsed();
     } finally {
-      if (runController === localController) runController = null;
+      clearInterval(timer);
+      if (runController === localController) {
+        runController = null;
+        cancel.hidden = true;
+      }
     }
   }
 }
 
 function showScriptHelp() {
-  const sheet = new Sheet('スクリプトで使える命令');
-  sheet.body.append(para('よく使うものだけ並べます。すべて hex. から始めます。'));
+  const sheet = new Sheet(pick('スクリプトで使える命令', 'Script API reference'));
+  const entry = (code, ja, en) => code.padEnd(34) + pick(ja, en);
   const groups = [
-    ['調べる', [
-      'hex.functions()            関数の一覧',
-      'hex.name(addr)             名前を引く',
-      'hex.disasm(addr, 20)       逆アセンブル',
-      'await hex.decompile(addr)  逆コンパイル',
-      'await hex.types(addr)      引数と戻り値の推定',
-      'await hex.struct(addr)     構造体の復元',
-      'hex.xrefsTo(addr)          呼んでいる場所',
-      'hex.xrefsFrom(addr)        呼んでいる相手',
-      'hex.mostCalled(20)         よく呼ばれる関数',
+    [pick('調べる', 'Analyze'), [
+      entry('await hex.functions()', '関数の一覧', 'List functions'),
+      entry('await hex.name(addr)', '名前を引く', 'Look up a name'),
+      entry('await hex.disasm(addr, 20)', '逆アセンブル', 'Disassemble instructions'),
+      entry('await hex.decompile(addr)', '逆コンパイル', 'Decompile a function'),
+      entry('await hex.types(addr)', '引数と戻り値の推定', 'Infer argument and return types'),
+      entry('await hex.struct(addr)', '構造体の復元', 'Recover a structure'),
+      entry('await hex.xrefsTo(addr)', '呼んでいる場所', 'Find incoming references'),
+      entry('await hex.xrefsFrom(addr)', '呼んでいる相手', 'Find callees'),
+      entry('await hex.mostCalled(20)', 'よく呼ばれる関数。索引が未完成なら complete は false', 'Most called functions. Check complete for a partial index.'),
     ]],
-    ['読む', [
-      'await hex.bytes(addr, 16)  生バイト',
-      'await hex.string(addr)     文字列として読む',
-      'await hex.loadStrings()    文字列を集める',
-    'await hex.findStrings("error")   文字列を探す',
+    [pick('読む', 'Read'), [
+      entry('await hex.bytes(addr, 16)', '生バイト', 'Read bytes'),
+      entry('await hex.string(addr)', '文字列として読む', 'Read a string'),
+      entry('await hex.loadStrings()', '文字列を集める', 'Collect strings'),
+      entry('await hex.findStrings("error")', '文字列を探す', 'Search strings'),
     ]],
-    ['書く・動かす', [
-      'hex.rename(addr, "名前")   名前を付ける',
-      'hex.comment(addr, "メモ")  メモを書く',
-      'await hex.patch(addr, "nop")  書き換え',
-      'await hex.run(addr, [1, 2])   動かしてみる',
-      'hex.goto(addr) / hex.open(addr)  画面を動かす',
+    [pick('書く・動かす', 'Edit and run'), [
+      entry('await hex.rename(addr, "name")', '名前を付ける', 'Rename a function'),
+      entry('await hex.comment(addr, "memo")', 'メモを書く', 'Add a comment'),
+      entry('await hex.patch(addr, "nop")', '書き換え', 'Stage a patch'),
+      entry('await hex.run(addr, [1, 2])', '動かしてみる', 'Run a function'),
+      entry('await hex.goto(addr)', '移動する', 'Go to an address'),
+      entry('await hex.open(addr)', '関数レポートを開く', 'Open the function report'),
     ]],
-    ['その他', [
-      'hex.file()                 開いているファイルの情報',
-      'hex.classes()              Objective-C のクラス',
-      'hex.hex(v)                 0x… の文字列にする',
-      'print(…)                   結果を下に出す',
+    [pick('その他', 'Other'), [
+      entry('await hex.file()', '開いているファイルの情報', 'Get file details'),
+      entry('await hex.classes()', 'Objective-C のクラス', 'List Objective-C classes'),
+      entry('hex.hex(v)', '0x… の文字列にする', 'Format a hexadecimal value'),
+      entry('print(…)', '結果を下に出す', 'Display output'),
     ]],
   ];
   for (const [title, lines] of groups) {

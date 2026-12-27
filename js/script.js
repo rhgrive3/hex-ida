@@ -23,6 +23,9 @@
  * ファイルの中身も、あなたの端末から出ません。
  */
 
+import { pick } from './i18n.js';
+import { ProgramIndex } from './program.js';
+import { getEngineMode, wasmCreateArm64ProgramScanSession } from './core/hex-engine-bridge.js';
 import { regionContainingAddress } from './binary/region-lookup.js';
 import { decompiledText } from './decompile.js';
 import { decompileOffThread } from './platform/decompile-rpc.js';
@@ -103,6 +106,42 @@ function awaitRequest(request, signal) {
     if (signal.aborted) onAbort();
     Promise.resolve(request).then((value) => finish(resolve, value), (error) => finish(reject, error));
   });
+}
+
+// REG-SCRIPT-PARTIAL (tests/issues-454-455-script-architecture.mjs):
+// bainary-test opens with 153k symbols but no call graph. Read one WASM
+// scan batch without publishing a prefix as the shared whole-file index.
+async function previewScriptCalls(app, signal) {
+  throwIfAborted(signal);
+  const region = app.codeRegion?.();
+  const slice = app.currentSlice?.();
+  const backend = app.backend;
+  if (!region?.exec || BigInt(region.size ?? 0) < 8n * 1024n * 1024n
+      || app.store?.get('architecture') !== 'arm64' || !backend?.readAt || getEngineMode() === 'js'
+      || slice?.info?.filetype === 1 || slice?.info?.dataInCode?.datasize || region.dataInCode?.length) return null;
+  const epoch = backend.gen;
+  const words = 32768;
+  const start = BigInt(region.vmAddr);
+  const read = await awaitRequest(backend.readAt(start, words * 4), signal);
+  throwIfAborted(signal);
+  if (app.backend !== backend || backend.gen !== epoch || app.codeRegion() !== region) {
+    throw new Error(pick('実行中に解析対象が変わりました。', 'The analysis target changed during the run.'));
+  }
+  if (!read?.found || read.bytes?.byteLength !== words * 4) return null;
+  const session = wasmCreateArm64ProgramScanSession({ rangeStart:start, totalWords:words });
+  if (!session) return null; // Preserve the existing worker route if local WASM is unavailable.
+  try {
+    let preview;
+    session.scanChunk(new Uint32Array(read.bytes.buffer, read.bytes.byteOffset, words), words,
+      (_kinds, callFrom, callTo, callCount) => {
+        preview = new ProgramIndex({ callFrom, callTo, callCount,
+          completeness:{ complete:false, reasons:['code-prefix-128KiB'] },
+        }, app.symbols, region);
+      });
+    return preview;
+  } finally {
+    session.dispose();
+  }
 }
 
 /**
@@ -499,19 +538,27 @@ export function createApi(app, out, options = {}) {
       return legacyRows(page);
     },
 
-    /** Global statistic: demand-start the shared Program producer, never read warm-cache presence. */
+    /** Prefer a current shared index, including incomplete call counts. */
     async queryMostCalled(...rawArgs) {
       const { args, context: trailingContext, hasHostContext } = resolveExecution(rawArgs, 1);
       let [limit = 20, userContext = null] = args;
       if (!hasHostContext && !trailingContext && isExecutionContext(limit)) { userContext = limit; limit = 20; }
       const signal = hasHostContext ? (trailingContext.signal ?? (options.signal ?? null)) : signalOf(trailingContext ?? userContext);
       throwIfAborted(signal);
-      const program=await investigationServiceFor(app).buildProgram({signal});
+      const service = investigationServiceFor(app);
+      const preview = rawArgs[1]?.preview === true;
+      const partial = preview ? await service.buildProgram({ signal, cachedOnly:true })
+        ?? await previewScriptCalls(app, signal) : null;
+      const program = partial ?? await service.buildProgram({ signal });
       throwIfAborted(signal);
       if (!program) return {results:[],complete:false,completeness:'unsupported',reason:'program-index-unavailable',page:null};
       const results=Array.from(program.mostCalled(Math.max(1,Math.min(5000,Number(limit)||20))) || []);
-      const complete=program.graphCompleteness?.callsComplete !== false && program.unsupported !== true && program.queryIncompleteReason == null;
-      return {results,complete,completeness:complete?'complete':'partial',reason:complete?null:(program.queryIncompleteReason||program.graphCompleteness?.reasons?.[0]||'program-partial'),page:null};
+      const graph = program.graphCompleteness;
+      const complete = (graph?.callsComplete ?? program.completeness?.complete) === true
+        && !program.callsCapped && !program.unsupported && program.queryIncompleteReason == null;
+      const reason = complete ? null : program.queryIncompleteReason || graph?.reasons?.[0]
+        || program.completeness?.reasons?.[0] || (program.callsCapped ? 'calls-source-capped' : 'program-partial');
+      return { results, complete, completeness:complete ? 'complete' : 'partial', reason, page:null };
     },
 
     async mostCalled(...rawArgs) {
@@ -519,7 +566,12 @@ export function createApi(app, out, options = {}) {
       let [limit = 20, userContext = null] = args;
       if (!hasHostContext && !trailingContext && isExecutionContext(limit)) { userContext = limit; limit = 20; }
       const context = hasHostContext ? trailingContext : (trailingContext ?? userContext);
-      return legacyRows(await api.queryMostCalled(limit,context));
+      const page = await api.queryMostCalled(limit, { preview:rawArgs[1]?.preview === true }, context);
+      // One RPC for the sample instead of a round trip per function.
+      if (args[1]?.includeNames === true) {
+        page.results = page.results.map(row => ({ ...row, name:api.name(row.addr) }));
+      }
+      return legacyRows(page);
     },
 
     /* ── 文字列 ───────────────────────────────────────── */
@@ -997,46 +1049,51 @@ export async function runScript(code, app, out, options = {}) {
 
 export const SAMPLES = [
   {
-    title: 'よく呼ばれている関数を 20 個',
-    why: 'アプリの本筋は、たいてい「たくさん呼ばれている関数」の中にあります。',
-    code: `for (const f of await hex.mostCalled(20)) {
-  print(hex.hex(f.addr), ((await hex.name(f.addr)) || '(名前なし)'), f.count + ' 回');
-}`,
+    get title() { return pick('よく呼ばれている関数を 20 個', '20 most called functions'); },
+    get why() { return pick('アプリの本筋は、たいてい「たくさん呼ばれている関数」の中にあります。', 'Find functions called frequently in the indexed code.'); },
+    get code() { return `const rows = await hex.mostCalled(20, { preview: true, includeNames: true });
+const lines = [];
+for (const f of rows) {
+  lines.push([hex.hex(f.addr), f.name || '${pick('(名前なし)', '(unnamed)')}', f.count + '${pick(' 回', ' calls')}'].join(' '));
+}
+if (!rows.complete) lines.push('${pick('部分結果', 'Partial results')} — ' + (rows.reason === 'code-prefix-128KiB'
+  ? '${pick('コード領域の先頭 128 KiB のみ', 'First 128 KiB of the code region only')}' : rows.reason));
+print(lines.join('\\n'));`; },
   },
   {
-    title: '名前で関数を探す',
-    why: '知りたい言葉（login, damage, purchase…）で関数を絞り込みます。',
-    code: `const word = 'init';
+    get title() { return pick('名前で関数を探す', 'Search functions by name'); },
+    get why() { return pick('知りたい言葉（login, damage, purchase…）で関数を絞り込みます。', 'Filter functions by a word such as login, damage, or purchase.'); },
+    get code() { return `const word = 'init';
 let n = 0;
 for (const f of await hex.functions()) {
   if (f.name && f.name.toLowerCase().includes(word)) { print(hex.hex(f.addr), f.name); if (++n >= 30) break; }
 }
-print('見つかった数:', n);`,
+print('${pick('見つかった数:', 'Matches')}', n);`; },
   },
   {
-    title: '逆コンパイル結果を見る',
-    why: 'アドレスを 1 つ決めて、C 風の書き方で読みます。',
+    get title() { return pick('逆コンパイル結果を見る', 'Decompile a function'); },
+    get why() { return pick('アドレスを 1 つ決めて、C 風の書き方で読みます。', 'Read a function as C-like code.'); },
     code: `const f = (await hex.functions())[0];
 print(hex.hex(f.addr), f.name || '');
 print(await hex.decompile(f.addr));`,
   },
   {
-    title: '動かしてみる（引数を変えて）',
-    why: '同じ関数に違う値を渡して、戻り値がどう変わるかを見ます。',
-    code: `const addr = (await hex.functions())[0].addr;
+    get title() { return pick('動かしてみる（引数を変えて）', 'Run a function with different arguments'); },
+    get why() { return pick('同じ関数に違う値を渡して、戻り値がどう変わるかを見ます。', 'Compare return values for different inputs.'); },
+    get code() { return `const addr = (await hex.functions())[0].addr;
 for (const v of [0, 1, 100]) {
   const r = await hex.run(addr, [v], 5000);
-  print('引数', v, '→ 戻り値', r.x0, '(' + r.steps + ' 命令)');
-}`,
+  print('${pick('引数', 'Input')}', v, '${pick('→ 戻り値', '→ Return value')}', r.x0, '(' + r.steps + '${pick(' 命令)', ' instructions)')}');
+}`; },
   },
   {
-    title: '文字列を使っている関数を数える',
-    why: '「どの画面の文字がどこで使われているか」をたどります。',
-    code: `await hex.loadStrings();
+    get title() { return pick('文字列を使っている関数を数える', 'Count references to strings'); },
+    get why() { return pick('「どの画面の文字がどこで使われているか」をたどります。', 'Find where the code uses each string.'); },
+    get code() { return `await hex.loadStrings();
 const hits = await hex.findStrings('error', 10);
 for (const s of hits) {
   const refs = await hex.xrefsTo(s.addr, 20);
-  print(JSON.stringify(s.text).slice(0, 40), '→ 参照', refs.length, '件');
-}`,
+  print(JSON.stringify(s.text).slice(0, 40), '${pick('→ 参照', '→ References')}', refs.length, '${pick('件', '')}');
+}`; },
   },
 ];
