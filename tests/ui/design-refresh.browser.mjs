@@ -1053,6 +1053,38 @@ if (!pw) {
         assert.equal(await page.locator('[data-screen="diff"] .ui-empty-state .ui-primary-action').count(), 1);
       });
 
+      if (name === 'desktop') await check('REG-DIFF-PAIR: confirm both files before reading a separate baseline', async () => {
+        const current = await page.evaluate(() => {
+          const app = window.__app, workspace = app.workspace;
+          const active = app.store.get('file');
+          const { loadBaseline, diff } = workspace;
+          window.comparisons = [];
+          workspace.loadBaseline = async file => window.comparisons.push([file.name, active === app.store.get('file')]);
+          workspace.diff = async () => window.comparisons.push('diff');
+          window.restoreDiff = () => { Object.assign(workspace, { loadBaseline, diff }); delete window.comparisons; };
+          return app.store.get('fileInfo').name;
+        });
+        try {
+          const dialog = page.getByRole('alertdialog');
+          const pick = async () => {
+            const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.locator('[data-screen="diff"] .ui-primary-action').click()]);
+            assert.equal(await chooser.element().evaluate(input => input === document.getElementById('file-input')), false);
+            await chooser.setFiles({ name: 'older.bin', mimeType: 'application/octet-stream', buffer: Buffer.from('old') });
+            await dialog.waitFor();
+            assert.ok((await dialog.innerText()).includes('旧版: older.bin'));
+            assert.ok((await dialog.innerText()).includes('新版: ' + current));
+            assert.deepEqual(await page.evaluate(() => window.comparisons), []);
+          };
+          await pick();
+          await dialog.getByRole('button', { name: 'キャンセル' }).click();
+          await pick();
+          await dialog.getByRole('button', { name: '比較する' }).click();
+          assert.deepEqual(await page.evaluate(() => window.comparisons), [['older.bin', true], 'diff']);
+        } finally {
+          await page.evaluate(() => { window.restoreDiff(); delete window.restoreDiff; });
+        }
+      });
+
       await check(`${name}: #10172: loading more changes focuses the first new diff button`, async () => {
         await page.evaluate(() => {
           const a = window.__app;

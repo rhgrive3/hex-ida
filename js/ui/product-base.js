@@ -5976,8 +5976,7 @@ function renderDiff(app,router,routeContext = {}) {
     if(!app.store.get('fileInfo')){host.append(noFileState(app));return;}
     const state=app.getBinaryDiff?.(); const baseline=app.workspace?.baseline;
     const controls=h('div','ui-actions');
-    controls.append(uiButton(baseline?text('比較元を変更','Change baseline'):text('前のバージョンを選ぶ','Choose previous version'),{cls:'ui-primary-action',onClick:async()=>{
-      const file=await pickOneFile();if(!file||routeSignal.aborted)return;
+    const compare = async (file) => {
       const signal=compareScope.spawn('diff-baseline-replaced');
       disposeVirtual();
       host.replaceChildren(loadingState(text('比較元を解析しています…','Analysing baseline…')));
@@ -5986,6 +5985,23 @@ function renderDiff(app,router,routeContext = {}) {
         await app.workspace.diff({signal});
         if(!signal.aborted&&!routeSignal.aborted)renderContent();
       } catch(error){if(!signal.aborted&&!routeSignal.aborted)host.replaceChildren(controls,errorState(text('比較できませんでした','Could not compare'),String(error?.message||error),uiButton(text('やり直す','Try again'),{cls:'ui-secondary-action',onClick:renderContent})));}
+    };
+    controls.append(uiButton(baseline?text('比較元を変更','Change baseline'):text('前のバージョンを選ぶ','Choose previous version'),{cls:'ui-primary-action',onClick:async()=>{
+      if (guardFileLoading(app)) return;
+      // REG-DIFF-PAIR (design-refresh.browser.mjs): the picker and confirmation
+      // may outlive the current file. Never compare a pair the user didn't see.
+      const current = app.store.get('fileInfo');
+      const file = await pickOneFile();
+      if (!file || routeSignal.aborted || current !== app.store.get('fileInfo')) return;
+      alertDialog(text('この2つのファイルを比較しますか？', 'Compare these files?'),
+        text(`旧版: ${file.name}\n新版: ${current.name}`, `Previous: ${file.name}\nCurrent: ${current.name}`), {
+          signal: routeSignal,
+          confirmLabel: text('比較する', 'Compare'),
+          cancelLabel: text('キャンセル', 'Cancel'),
+          onConfirm: () => {
+            if (current === app.store.get('fileInfo') && !guardFileLoading(app)) void compare(file);
+          },
+        });
     }}));
     if(baseline)controls.append(uiButton(text('再比較','Compare again'),{cls:'ui-secondary-action',onClick:async()=>{
       const signal=compareScope.spawn('diff-rerun-replaced');
