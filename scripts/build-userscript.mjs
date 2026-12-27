@@ -1,6 +1,7 @@
 import { replaceBuildOutputs } from './build-output.mjs';
 import { build, transform } from 'esbuild';
 import { privilegedIdentity, releaseIdentityFor, assertStandardGraph, assertPrivilegedGraph } from './auth-build-policy.mjs';
+import { execFileSync } from 'node:child_process';
 import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { access, lstat, readFile, mkdir, realpath } from 'node:fs/promises';
@@ -21,6 +22,13 @@ const generated = resolve(root, '.runtime-build');
 const committedTemplate = resolve(root, 'userscript/hex.user.template.js');
 const deploymentIdentityStamp = resolve(root, 'js/userscript/deployment-identity.generated.js');
 const ORIGIN_TOKEN = '__HEX_ORIGIN__';
+// Local production deploys reuse the checked-in engine but must keep the
+// same update sequence as Workers Builds (#10209).
+export function userscriptBuildMode(env) {
+  const rebuildWasm = env.WORKERS_CI === '1' && env.WORKERS_CI_BRANCH === 'main';
+  return { rebuildWasm, versionFromWorker: rebuildWasm || env.HEX_PRODUCTION_DEPLOY === '1' };
+}
+const { rebuildWasm, versionFromWorker } = userscriptBuildMode(process.env);
 const releaseStatePath = resolve(root, 'userscript/release-version.json');
 const MAX_LOADER_BYTES = 64 * 1024;
 export const CLASSIC_ENTRIES = ['js/worker.js', 'js/scan-worker.js', 'js/platform/capstone-probe-worker.js', 'js/platform/capstone-disasm-worker.js'];
@@ -561,7 +569,7 @@ export function readSignaturePack(rootDir, file) {
   return readStableRepositoryFile(file, { rootDir, sourceLabel: 'Signature pack' });
 }
 
-export async function buildUserscript() {
+export async function buildUserscript(publish = buildUserscriptOutputs) {
   // Embedded assets must occupy .runtime-build while esbuild resolves them.
   return replaceBuildOutputs([dist, generated], async () => {
     // #10194 B-R8-009: a missing index.html must restore the deployed
@@ -574,7 +582,7 @@ export async function buildUserscript() {
       return null;
     });
     if (prior && !prior.isFile()) throw new Error('Unexpected deployment identity output');
-    return replaceBuildOutputs([deploymentIdentityStamp], buildUserscriptOutputs);
+    return replaceBuildOutputs([deploymentIdentityStamp], publish);
   });
 }
 
@@ -664,7 +672,13 @@ async function buildUserscriptOutputs() {
   const metadata = userscriptMetadata(LOADER_VERSION);
   const template = metadata + loaderForOrigin(ORIGIN_TOKEN);
   if (Buffer.byteLength(template) > MAX_LOADER_BYTES) throw new Error(`hex.user.js template exceeds ${MAX_LOADER_BYTES} bytes.`);
-  await writeFile(resolve(dist, 'userscript/hex.user.template.js'), template);
+  // Only the userscript manager's update number follows the deployed
+  // Worker version. Keep the embedded runtime and bootstrap pins intact.
+  const servedTemplate = versionFromWorker
+    ? userscriptMetadata('__HEX_UPDATE_VERSION__') + loaderForOrigin(ORIGIN_TOKEN)
+    : template;
+  if (Buffer.byteLength(servedTemplate) > MAX_LOADER_BYTES) throw new Error('Served userscript exceeds 64 KiB.');
+  await writeFile(resolve(dist, 'userscript/hex.user.template.js'), servedTemplate);
 
   const index = standaloneIndex(htmlSource, `/assets/${loaderName}`, `/assets/${cssName}`);
   await writeFile(resolve(dist, 'index.html'), index);
@@ -704,5 +718,9 @@ async function buildUserscriptOutputs() {
 }
 
 if (import.meta.main) {
-  await buildUserscript();
+  // REG-WORKERS-MAIN: both Wrangler and deploy:production invoke this
+  // entrypoint. Compile before collecting the protected runtime assets.
+  await buildUserscript(rebuildWasm ? () => {
+    execFileSync('sh', ['scripts/workers-build-wasm.sh', process.execPath], { cwd: root, stdio: 'inherit' });
+  } : buildUserscriptOutputs);
 }
