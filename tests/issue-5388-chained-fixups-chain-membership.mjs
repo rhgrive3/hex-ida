@@ -223,3 +223,29 @@ test('#5388 a slot beyond the declared page count names nothing', async () => {
 });
 
 console.log('issue #5388 chained fixups chain-membership regression: ok');
+
+// REG-MACHO-DATA-XREF: 0x102304698 is a format-6 rebase to 0x1000772F0,
+// whereas identical unchained values and binds cannot prove a reference.
+test('pointer references require a verified rebase and retain the slot address', async () => {
+  const { openMachOSlots } = await import('../js/chained.js');
+  const target = 0x100000100n;
+  const image = fixture({ pageStarts:[0x300], nodes:{
+    0x300:{ raw:(4n << 51n) | 0x100n }, 0x308:{ raw:0x100n }, 0x310:{raw:0x100n}, 0x318:{ordinal:0},
+  } });
+  const bytes = new Uint8Array(await image.arrayBuffer());
+  const section = 32 + 152 + 72;
+  bytes.set(Buffer.from('__const\0'),section);
+  new DataView(bytes.buffer).setBigUint64(section + 40,32n,true);
+  const slots = await openMachOSlots(new Blob([bytes]));
+  const refs = await slots.dataReferencesTo(target, 10);
+  assert.deepEqual(refs.sites, [slotAddr(0x300), slotAddr(0x310)]);
+  assert.equal(refs.complete, true);
+  const limited = await slots.dataReferencesTo(target, 1);
+  assert.deepEqual(limited.sites, [slotAddr(0x300)]);
+  assert.equal(limited.queryLimited, true);
+  assert.deepEqual((await slots.dataReferencesTo(target + 4n, 10)).sites, []);
+  await assert.rejects(slots.dataReferencesTo(target, 10, AbortSignal.abort()), { name:'AbortError' });
+  new DataView(bytes.buffer).setUint32(section + 48, 0x4308, true);
+  const misaligned = await openMachOSlots(new Blob([bytes]));
+  assert.deepEqual(await misaligned.dataReferencesTo(target, 10), { sites:[], complete:false });
+});

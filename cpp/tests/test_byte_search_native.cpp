@@ -308,7 +308,36 @@ static void test_random_fuzz() {
 
 }  // namespace
 
+// REG-NUMERIC-SEARCH: 9999999 occupies two instructions, not four literal bytes.
+static void test_numeric_search() {
+  const uint32_t words[] = {
+    0x5292cfe3, 0x72a01303, // movz w3, #0x967f; movk w3, #0x98, lsl #16
+    0x5292cfe3, 0x72a01304, // different destination
+    0x5292cfe3, 0xf2a01303, // different width
+    0x5292cfff, 0x72a0131f, // zero register
+    0xd29bde00, 0xf2b35780, 0xf2cacf00, 0xf2e24680,
+    0x92846884, 0xf2bfffc4, 0x1e2e1000, 9999999,
+  };
+  const auto* bytes = reinterpret_cast<const uint8_t*>(words);
+  uint32_t hits[8] = {};
+  auto find = [&](uint32_t lo, uint64_t wide, uint32_t flags, uint32_t cap=8) {
+    return hex_number_search(bytes, sizeof(words), sizeof(words), 0, lo, wide, flags, hits, cap);
+  };
+  assert(find(9999999, 9999999, 13) == 2 && hits[0] == 3 && hits[1] == (60u << 3));
+  assert(find(9999999, 9999999, 1) == 1 && hits[0] == (60u << 3));
+  assert(find(9999999, 9999999, 13, 1) == 1 && hits[0] == 3);
+  assert(find(0, 0x123456789abcdef0ULL, 8) == 1 && hits[0] == ((32u << 3) | 5));
+  assert(find(0, -0x12345ULL, 8) == 1 && hits[0] == ((48u << 3) | 3));
+  assert(find(0x3f800000, 0, 16) == 1 && hits[0] == ((56u << 3) | 6));
+  assert(hex_number_search(bytes, 4, 4, 0, 9999999, 0, 4, hits, 8) == 0);
+  assert(hex_number_search(bytes, 8, 1, 0, 9999999, 0, 4, hits, 8) == 1);
+  assert(hex_number_search(bytes, 8, 8, 1, 9999999, 0, 4, hits, 8) == 0);
+  assert(hex_number_search(bytes, 4, 5, 0, 0, 0, 1, hits, 8) == -1);
+  assert(hex_number_search(nullptr, 4, 4, 0, 0, 0, 1, hits, 8) == -1);
+}
+
 int main() {
+  test_numeric_search();
   test_invalid_args();
   test_boundaries_and_overlaps();
   test_wildcards_and_all_zero_mask();

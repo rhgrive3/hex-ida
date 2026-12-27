@@ -21,6 +21,7 @@ import {
   quickPatchAt,
 } from '../tools.js';
 import { findGlobals, importList } from '../linkage.js';
+import { patchVirtualAddress } from '../patch.js';
 import { inlinePatchAddress } from './inline-patch-entry.js';
 import { findCxxClasses, demangleSwiftObjcBridgeName } from '../rtti.js';
 import { GOAL_BUTTON_LABELS } from '../goals.js';
@@ -3604,6 +3605,33 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   let pendingPseudoState = routeContext?.restoredState || null;
   let activeProvenanceView = null;
   let activeAssemblyPane = null;
+
+  // REG-PATCH-MARKS (tests/ui/workbench-columns.browser.mjs): editing
+  // byte 0x4ad affects the instruction at 0x4ac. Use the same active
+  // virtual ranges as the backend, even for patches saved by offset.
+  const showPatchStatus = tab === 'pseudocode' || tab === 'flow';
+  let patchRanges = [];
+  const syncPatchStatus = () => {
+    const regions = app.store.get('regions');
+    patchRanges = [];
+    for (const item of app.patches?.list?.() || []) {
+      const start = patchVirtualAddress(item, regions);
+      if (start == null || !item.after?.length) continue;
+      const end = start + BigInt(item.after.length);
+      if (end > addr && start < (verifiedRange?.end ?? addr + 1n)) patchRanges.push({ start, end });
+    }
+    const active = tabbar.querySelector?.('.ui-tab.active');
+    active?.querySelector?.('.ui-patch-marker')?.remove();
+    if (!patchRanges.length || !active) return;
+    const badge = h('span', 'ui-patch-marker', text('書き換え済み', 'Patched'));
+    badge.title = patchRanges.map(range => addressText(range.start)).join(', ');
+    active.append(badge);
+  };
+  const isPatched = (address) => {
+    const at = safeNonNegativeBigInt(address);
+    return at != null && patchRanges.some(range => range.start < at + 4n && range.end > at);
+  };
+  if (showPatchStatus) syncPatchStatus();
   const disposeProvenanceView = () => {
     activeAssemblyPane?.destroy();
     activeAssemblyPane = null;
@@ -4169,6 +4197,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       ...imageOptions,
       allowGeneralObjcWasm: true,
       globalDataDisplay: true,
+      originalNameAt: a => app.symbols?.originalExact?.(a)?.name,
       name: app.symbols?.nameAt?.(addr), addr,
       rowOfAddress: map.rowOfAddress, addrOfRow: map.addrOfRow,
       symbolFor,
@@ -4698,6 +4727,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         // `class NSString` for an instruction that loads that class reference.
         let slotComments = new Map();
         const makeAssemblyPane = () => createAssemblyPane({
+          isPatched,
           text,
           load: async () => {
             let model = res.value?.model;
@@ -4804,6 +4834,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         disposeProvenanceView();
         setAssemblyShown(app.prefs?.sideAssembly !== false, { remember: false });
         const provenanceView = createDecompilerProvenanceView(res, {
+          isPatched: patchRanges.length ? isPatched : null,
           onRowsRendered: () => findBarRef?.refresh(),
           prepareLineHighlights,
           text, signal:routeSignal, stringAt, dataSlots,
@@ -4937,6 +4968,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       return;
     }
     const graph = cfgGraph(res.model, {
+      isPatched: patchRanges.length ? isPatched : null,
       rowOfAddress: map.rowOfAddress,
       text: (insn) => insn.mnemonic + ' ' + insn.operands,
       onNode: (_block, target) => { if (target == null) return; setSyncAddress(app, addr, target); router.navigate('/code/' + BigInt(target).toString()); },
@@ -5057,10 +5089,13 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             const id = String(b?.id ?? `b${index}`);
             const nodeAddr = blockAddrOf(b, id);
             const displayTitle = String(b?.title || b?.label || b?.name || (nodeAddr != null ? addressText(nodeAddr) : id));
+            const instructions = b?.insts ?? b?.instructions;
+            const patched = patchRanges.length && (isPatched(nodeAddr) ||
+              (Array.isArray(instructions) && instructions.some(i => isPatched(i?.address ?? originAddr(i?.origin)))));
             const kind = b?.kind || (cfg.entryBlockId != null && id === String(cfg.entryBlockId) ? 'entry' : '');
             return {
               id,
-              title: displayTitle,
+              title: displayTitle + (patched ? text(' · 書き換え済み', ' · Patched') : ''),
               label: displayTitle,
               lines: blockLinesOf(b),
               kind,
@@ -5274,7 +5309,32 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       };
       const callersCard = card(text(`呼び出し元（${callers.length}${callersTruncated ? '+' : ''}）`, `Callers (${callers.length}${callersTruncated ? '+' : ''})`));
       if (!callers.length) {
-        callersCard.body.append(h('p', 'ui-sub', text('呼び出し元は見つかりませんでした。', 'No callers found.')));
+        callersCard.body.append(h('p', 'ui-sub', text('直接の呼び出し元は確認できませんでした。', 'No direct callers confirmed.')));
+        // REG-MACHO-DATA-XREF: keep dispatch-table uses distinct from call
+        // edges (tests/phase7/issue-3882-analysis-query-xrefs-continuation.test.mjs).
+        if (app.analysisQueries?.xrefs) {
+          try {
+            const snapshot = await app.analysisQueries.snapshot({ signal:tabSignal });
+            const refs = await app.analysisQueries.xrefs(snapshot, addr, { offset:0, limit:400 }, { signal:tabSignal });
+            if (!viewCurrent() || tabSignal.aborted) return;
+            const pointers = refs.value.filter(row => row.kind === 'data-pointer');
+            if (pointers.length) {
+              callersCard.body.append(h('p', 'ui-hint', text(
+                'データの表がこの関数を指しています。間接呼び出しに使われる可能性があります。',
+                'A table points to this function. It may be called indirectly.')));
+              for (const { site } of pointers.slice(0, 5)) {
+                callersCard.body.append(listRow({
+                  title:addressText(site), subtitle:text('データ内のポインタ', 'Data pointer'),
+                  onClick:() => openAddressTarget(app, router, site),
+                }));
+              }
+            }
+          } catch (error) {
+            if (!viewCurrent() || tabSignal.aborted) return;
+            recordFallback('product-base:table-xrefs-unavailable');
+            callersCard.body.append(h('p', 'ui-hint', text('データからの参照は確認できませんでした。', 'Data references could not be checked.')));
+          }
+        }
         // REG-CALLS-OBJC-NONE: "no callers" for -[AppController application:…]
         // read as dead code; a message send never appears as a direct call.
         if (/^[-+]\[/.test(functionName(app, fnInfo?.start ?? addr))) {
@@ -5588,6 +5648,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     }
   };
 
+  const unsubPatches = showPatchStatus && app.store?.subscribe?.((_state, change) => {
+    if (disposed || !change || !('patches' in change)) return;
+    syncPatchStatus();
+    refreshActiveTabOnRename();
+  });
+
   (async () => {
     try {
       if (tab === 'calls') {
@@ -5658,6 +5724,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       detachPseudoLongPress();
       document.removeEventListener('hex:symbol-renamed', onSymbolRenamed);
       document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated);
+      if (typeof unsubPatches === 'function') unsubPatches();
       if (typeof unsubBookmarks === 'function') unsubBookmarks();
       if (typeof unsubNotes === 'function') unsubNotes();
       fallbackRouteController?.abort('function-workspace-disposed');
@@ -6164,7 +6231,11 @@ const DECOMPILE_WARNING_TEXT = [
   [/^Semantic IR is unavailable/, () => ['この関数は意味解析が利用できないため、関数全体を簡易版の逆コンパイラで出しています。', 'Semantic IR is unavailable, so the entire function used the fallback decompiler.']],
   // The C++ engine reports codes; they reached the reader untranslated.
   [/^unknown-call-arguments$/, () => ['一部の呼び出しで引数が不明か、レジスタから推定されています。', 'Some call arguments are unknown or inferred from registers.']],
-  [/^unsupported-instruction$/, () => ['エンジンが対応していない命令があり、その動作は疑似Cに出ていません。アセンブリも確認してください。', 'Some instructions are not supported by the engine and their effect is missing here. Check the assembly too.']],
+  [/^unknown-call-arguments:(0x[0-9A-F]+)$/, (m) => [`${m[1]} の呼び出しなどで、引数が不明か、レジスタから推定されています。`, `Some call arguments are unknown or inferred from registers, including at ${m[1]}.`]],
+  [/^ambiguous-return$/, () => ['戻り値が汎用レジスタと浮動小数点レジスタのどちらに入るか判別できません。', 'The return value could be in a general-purpose or floating-point register.']],
+  [/^unresolved-post-call-value$/, () => ['呼び出し後のレジスタの値を特定できません。', 'Some register values after a call are uncertain.']],
+  [/^unresolved-jump-table$/, () => ['ジャンプテーブルの分岐先を特定できません。', 'Jump table targets could not be resolved.']],
+  [/^unsupported-instruction$/, () => ['疑似Cで正確に表せない処理があります。アセンブリも確認してください。', 'Some operations cannot be represented exactly in pseudocode. Check the assembly.']],
   [/^unshown-exception-code:(\d+)$/, (m) => [`例外が起きたときの後片付けのコード（${m[1]} か所、関数の呼び出しを含む）は、疑似Cに出ていません。アセンブリで確認してください。`, `Exception clean-up code (${m[1]} place${m[1] === '1' ? '' : 's'}, with function calls) is not in this pseudocode. See the assembly.`]],
   [/^unresolved-indirect-branch$/, () => ['行き先が分からない間接分岐があり、その先の処理は出ていません。', 'An indirect branch could not be resolved; the code behind it is missing.']],
   [/^unresolved-indirect-call$/, () => ['呼び出し先が分からない間接呼び出しがあります。', 'Some indirect calls have an unknown target.']],
@@ -6554,7 +6625,15 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
     // forced a synchronous layout per frame (32% of scroll CPU on a throttled
     // iPad). The ResizeObserver on the bar and its children already sees a
     // pill that appears, hides or changes width.
-    if (start == null) { fn.hidden = true; pseudo.hidden = true; if (!addrbarOverflowTracksContent) syncAddrbarOverflow(); return; }
+    if (start == null) {
+      // REG-TITLE-FILE (tests/ui/workbench-columns.browser.mjs): opening
+      // second.raw after _apply_damage must also clear the mirrored title.
+      if (fn.textContent) fn.textContent = '';
+      fn.hidden = true;
+      pseudo.hidden = true;
+      if (!addrbarOverflowTracksContent) syncAddrbarOverflow();
+      return;
+    }
     const offset = BigInt(addr) - BigInt(start);
     const fnText = functionName(app, start) + (offset > 0n ? '+0x' + offset.toString(16).toUpperCase() : '');
     if (fn.textContent !== fnText) fn.textContent = fnText;

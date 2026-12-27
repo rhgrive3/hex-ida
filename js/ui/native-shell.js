@@ -304,7 +304,7 @@ export function installNativeShell(app, ui) {
         if (!wide.matches) showFunctionSoon();
       }
     } else {
-      set(name, one('.addr-fn')?.textContent || one('#tb-name')?.textContent || '');
+      set(name, one('.addr-fn:not([hidden])')?.textContent || one('#tb-name')?.textContent || '');
       const mode = one('#mode-switch .seg[aria-selected="true"]')?.textContent.trim() || '';
       set(sub, wide.matches ? (one('.addr-cur')?.textContent || '').replace(/^—$/, '') : mode);
       const cameBack = shell.dataset.at !== 'code';
@@ -317,6 +317,8 @@ export function installNativeShell(app, ui) {
   const observer = new MutationObserver(later);
   const host = document.getElementById('ui-route-host');
   if (host) observer.observe(host, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden'] });
+  const fileTitle = one('#tb-name');
+  if (fileTitle) observer.observe(fileTitle, { childList: true, characterData: true, subtree: true });
   const bar = one('.addrbar');
   if (bar) observer.observe(bar, { childList: true, subtree: true, characterData: true });
   const modeSwitch = document.getElementById('mode-switch');

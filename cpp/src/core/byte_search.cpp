@@ -6,9 +6,65 @@ static inline uint8_t fold_ascii_byte(uint8_t byte) {
   return (byte >= 65u && byte <= 90u) ? static_cast<uint8_t>(byte + 32u) : byte;
 }
 
+static inline uint32_t read_word(const uint8_t* p) {
+  return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+static uint32_t immediate_match(const uint8_t* p, uint32_t left, uint32_t w,
+                                uint32_t narrow, uint64_t wide, uint32_t flags) {
+  const bool dbl = (w & 0x00400000u) != 0;
+  if ((w & 0xffa01fe0u) == 0x1e201000u && (flags & (dbl ? HEX_NUM_D : HEX_NUM_S))) {
+    const uint64_t imm = (w >> 13) & 255u;
+    const uint64_t exponent = (imm & 64u) ? (dbl ? 1020u : 124u) : (dbl ? 1024u : 128u);
+    const uint64_t bits = ((imm >> 7) << (dbl ? 63 : 31)) |
+        (exponent << (dbl ? 52 : 23)) | ((imm & 63u) << (dbl ? 48 : 19));
+    return bits == (dbl ? wide : narrow) ? 6 : 0;
+  }
+  // REG-NUMERIC-SEARCH (test_byte_search_native.cpp): 5292cfe3 72a01303
+  // builds 9999999. Changing the second Rd to w4 or the width to X must
+  // never join two different operands. Exclude WZR/XZR and reserved W shifts.
+  const bool x = w >> 31;
+  if ((w & 0x3f800000u) != 0x12800000u || (w & 31) == 31 ||
+      !(flags & (x ? HEX_NUM_X : HEX_NUM_W)) || (!x && (w & 0x00400000u))) return 0;
+  uint64_t value = uint64_t((w >> 5) & 0xffffu) << (((w >> 21) & 3) * 16);
+  if (!(w & 0x40000000u)) value = ~value;
+  uint32_t count = 1;
+  while (count < 4 && left >= (count + 1) * 4) {
+    const uint32_t k = read_word(p + count * 4);
+    if ((k & 0xff80001fu) != (0x72800000u | (w & 0x8000001fu)) || (!x && (k & 0x00400000u))) break;
+    const uint32_t shift = ((k >> 21) & 3) * 16;
+    value = (value & ~(0xffffULL << shift)) | (uint64_t((k >> 5) & 0xffffu) << shift);
+    ++count;
+  }
+  return (x ? value == wide : uint32_t(value) == narrow) ? count + 1 : 0;
+}
+
 }  // namespace
 
 extern "C" {
+
+HEX_WASM_EXPORT("hex_number_search")
+int32_t hex_number_search(const uint8_t* bytes, uint32_t size, uint32_t starts,
+                          uint32_t address_mod4, uint32_t narrow, uint64_t wide,
+                          uint32_t flags, uint32_t* hits, uint32_t capacity) {
+  if (!bytes || !hits || size > 262144 || starts > size || address_mod4 > 3 ||
+      !flags || flags > 63 || !capacity || capacity > 4096) return -1;
+  uint32_t count = 0;
+  for (uint32_t i = 0; i < starts && i + 4 <= size && count < capacity; ++i) {
+    const uint32_t w = read_word(bytes + i);
+    uint32_t tag = 0;
+    if ((flags & ~3u) && !((i + address_mod4) & 3)) {
+      tag = immediate_match(bytes + i, size - i, w, narrow, wide, flags);
+    }
+    if (!tag) {
+      if ((flags & HEX_NUM_RAW64) && w == uint32_t(wide) && i + 8 <= size &&
+          read_word(bytes + i + 4) == uint32_t(wide >> 32)) tag = 1;
+      else if (!(flags & HEX_NUM_RAW32) || w != narrow) continue;
+    }
+    hits[count++] = (i << 3) | tag;
+  }
+  return static_cast<int32_t>(count);
+}
 
 HEX_WASM_EXPORT("hex_byte_search_find")
 HexStatus hex_byte_search_find(

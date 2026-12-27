@@ -24,7 +24,7 @@ import { autoWasmRequired } from './core/wasm-auto-batch.js';
 import { cleanupBatchWasm, mergeLayoutsWasm, liftHintWasm, unshownWasm } from './decompiler/ida-batch-wasm.js';
 import { liftReexecutableLines } from './decompiler/ida-style.js';
 import { extractInferredParamStructs, mergeInferredStructLayouts } from './decompiler/ida-pointers.js';
-import { applyWasmUserOverlay, hasOverlayWork, nativeOverlayOptions } from './decompiler/wasm-user-overlay.js';
+import { displayAliases, applyWasmUserOverlay, hasOverlayWork, nativeOverlayOptions } from './decompiler/wasm-user-overlay.js';
 import { blocksWithoutDirectEntry } from './expr.js';
 import { knownCallSignature } from './decompiler/call-prototypes.js';
 import { liftArm64ControlEffects } from './targets/architecture/arm64/effects/control.js';
@@ -705,7 +705,8 @@ function tryWasmDecompile(model, opts) {
   const partial = Boolean(wasmRes.partial);
   const completeness = wasmRes.completeness || (partial ? 'partial' : 'complete');
   const lossFlags = wasmRes.lossFlags ?? 0;
-  const warnings = lossReasons.length > 0 ? lossReasons.slice() : [];
+  const warnings = lossReasons.map(reason => reason === 'unknown-call-arguments' && wasmRes.uncertainCallPc != null
+    ? reason + ':0x' + wasmRes.uncertainCallPc.toString(16).toUpperCase() : reason);
   if (skippedStyle) warnings.push('wasm-style-skipped:' + skippedStyle);
   if (isArm64Ilp32 && !warnings.includes('arm64_32_ilp32_pointer_width:4')) {
     warnings.push('arm64_32_ilp32_pointer_width:4');
@@ -1036,6 +1037,13 @@ export function decompile(model, opts = {}) {
  * calls, so splitting them never changes the output.
  */
 export function tryDecompileFastPath(model, opts = {}) {
+  const aliases = displayAliases(opts, model);
+  const fast = decompileFast(model, aliases?.options ?? opts);
+  if (aliases && fast.result) fast.result = aliases.project(fast.result);
+  return fast;
+}
+
+function decompileFast(model, opts) {
   const canonical = canonicalSnapshot(model);
   if (canonical) {
     recordFallback('decompile_result:canonical');
@@ -1058,6 +1066,12 @@ export function tryDecompileFastPath(model, opts = {}) {
 
 /** The second half of `decompile()`: the JS decompiler after the fast path declined. */
 export function decompileJsFallback(model, opts = {}, fallbackReason = null) {
+  const aliases = displayAliases(opts, model);
+  const result = decompileFallback(model, aliases?.options ?? opts, fallbackReason);
+  return aliases ? aliases.project(result) : result;
+}
+
+function decompileFallback(model, opts, fallbackReason) {
   if (opts?.autoWasm) autoWasmRequired('decompile',fallbackReason ?? 'js_fallback');
   recordFallback('decompile_result:js');
   let jsRes;

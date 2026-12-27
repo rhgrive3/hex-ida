@@ -1,4 +1,5 @@
 // @ts-check
+import { networkCallers } from './network-callers.js';
 import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { GOALS, bindAutoGoal, isAutoGoal } from '../goals.js';
 import { sortedWords } from './auto-structure-wasm.js';
@@ -321,6 +322,12 @@ function collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, kind
   }
   if (program && labels.all.length && !referenced) notes.push('strings-unreferenced');
 
+  if (goal.id === 'network') {
+    for (const { caller, detail } of networkCallers(ctx.symbols, program, ctx.regionLo, ctx.regionHi, true)) {
+      const c = machine.candidate(caller, detail.site);
+      events.push({c, input:[c.id, 4], code:'callee-name', detail});
+    }
+  }
   const names = materializeNames(ctx, goal.id, flags, machine);
   if (names.capped) notes.push('name-matches-capped');
   for (const row of names.selected) {

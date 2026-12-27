@@ -36,6 +36,7 @@ function operandsNode(text) {
  *   text: (ja: string, en: string) => string,
  *   load: () => Promise<any[] | null>,
  *   nameAt: (address: bigint) => (string | null),
+ *   isPatched?: (address: bigint) => boolean,
  *   commentAt?: (address: bigint) => string,
  *   onSelect: (address: bigint) => void,
  *   onOpenTarget: (address: bigint) => void,
@@ -43,7 +44,7 @@ function operandsNode(text) {
  *   onClose: () => void,
  * }} options
  */
-export function createAssemblyPane({ text, load, nameAt, commentAt, onSelect, onOpenTarget, onOpenCode, onClose }) {
+export function createAssemblyPane({ text, load, nameAt, isPatched, commentAt, onSelect, onOpenTarget, onOpenCode, onClose }) {
   const root = h('aside', 'ui-asm-pane');
   root.setAttribute('aria-label', text('アセンブリ', 'Assembly'));
   const head = h('div', 'ui-asm-head');
@@ -127,6 +128,11 @@ export function createAssemblyPane({ text, load, nameAt, commentAt, onSelect, on
     const comment = commentAt?.(address);
     if (comment) row.append(h('span', 'asm-cmt', '; ' + comment));
     row.title = `0x${hex(address)}  ${mnemonic} ${operands}`.trim();
+    if (isPatched?.(address)) {
+      row.classList.add('patched');
+      row.title = text('書き換え済み', 'Patched') + ' · ' + row.title;
+      row.setAttribute('aria-label', row.title);
+    }
     const select = () => { mark([address]); onSelect(address); };
     row.addEventListener('click', select);
     row.addEventListener('dblclick', () => onOpenCode(address));

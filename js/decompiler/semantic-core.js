@@ -1661,6 +1661,12 @@ function semanticLocalDeclarations(types, body, ctx) {
   while ((tokMatch = DECL_WORD_TOKEN_RE.exec(text)) !== null) usedTokens.add(tokMatch[0]);
   const out = [];
   const seen = new Set();
+  for (const name of ctx.objcResults?.values() ?? []) {
+    if (!seen.has(name) && usedTokens.has(name) && name.startsWith('objc_result_')) {
+      seen.add(name);
+      out.push(line('decl', 1, `uint64 ${name};`, null));
+    }
+  }
   const locals = types.locals || [];
   let slotByName = null;
   if (locals.length > 0 && Array.isArray(ctx.ir.stackSlots) && ctx.ir.stackSlots.length > 0) {
@@ -3000,7 +3006,7 @@ function callRecord(inst, ctx) {
     const objcCMode = ctx.opts?.objcSyntax === 'c';
     const info = {
       name, target, runtime: origin, args: logicalArgs, arityKnown, variadicPrefixOnly, sourceArgIndices, resolvedArgs,
-      receiver: argText[0] || (ctx.forwardedReceiver === inst ? ctx.opts.notes?.varName?.(ctx.opts.addr, 'a0') || 'a1' : 'receiver'),
+      receiver: ctx.objcReceivers?.get(inst) || argText[0] || (ctx.forwardedReceiver === inst ? ctx.opts.notes?.varName?.(ctx.opts.addr, 'a0') || 'a1' : 'receiver'),
       receiverType, selector,
       callee: objcMessageCallee(name),
       ...(objcCMode ? { style: 'c' } : {}),
@@ -4248,6 +4254,65 @@ function callResultValue(inst, ctx) {
   return candidate && ctx.materialNames.has(candidate.id) ? candidate : null;
 }
 
+// REG-OBJC-RESULT (decompile-engine-field): the ABI-neutral IR may lack an X0
+// result for objc_alloc. Preserve that result in the display when every incoming
+// path carries it to a selector. A folded ARC retain also forwards the same object.
+function connectObjcResults(ctx) {
+  if (!isAArch64Context(ctx.ir, ctx.opts) || !ctx.callByRow.size) return;
+  const results = new Map();
+  const receivers = new Map();
+  const exits = new Map();
+  const x0 = reg => /^(?:x|w)0$/i.test(reg);
+  // IR block indices are not address ordered. Visit forward predecessors
+  // first, leaving loop-carried and otherwise unvisited sources unresolved.
+  for (const block of [...ctx.ir.blocks].sort((a, b) => a.startRow - b.startRow)) {
+    const incoming = ctx.graph.predecessors?.[block.index] ?? [];
+    let producer = exits.get(incoming[0]);
+    if (producer && !incoming.every(i => exits.get(i) === producer)) producer = null;
+    for (const inst of block.insts || []) {
+      if (inst.op !== OP.CALL && !inst.extra?.isTailCall) {
+        if (inst.op === OP.UNKNOWN || x0(inst.dst?.reg) ||
+            (inst.extra?.stateWrite && x0(inst.extra.publicStateIdentity)) ||
+            instDefinesOrClobbersReg(inst, 'x0', true)) producer = null;
+        continue;
+      }
+      const name = !inst.extra?.indirect && (ctx.callByRow.get(inst.row)?.name || inst.extra?.name);
+      const selector = !!name && isObjcMsgSendStubName(name);
+      if (producer && /^_?objc_retainAutoreleasedReturnValue$/.test(name) && !ctx.opts.expert) {
+        const copy = callResultValue(inst, ctx);
+        if (copy && x0(copy.reg)) results.set(producer, ctx.materialNames.get(copy.id));
+        continue;
+      }
+      if (producer && selector) {
+        const dst = callResultValue(producer, ctx);
+        let local = results.get(producer) || ctx.materialNames.get(dst?.id);
+        if (!local) {
+          local = 'objc_result_' + producer.id;
+          while (ctx.reservedGlobalNames.has(local)) local += '_';
+          ctx.reservedGlobalNames.add(local);
+        }
+        results.set(producer, local);
+        receivers.set(inst, local);
+      }
+      producer = null;
+      if (!(selector || /^_?objc_(?:alloc|alloc_init|allocWithZone|opt_new)$/.test(name))) continue;
+      if (isVoidCalleeTailCall(inst, {callByRow:ctx.callByRow})) continue;
+      // REG-OBJC-RESULT: [provider] with a void prototype leaves no object
+      // in X0, even when followed immediately by a second message.
+      let prototype;
+      try { prototype = ctx.opts.callPrototypeFor?.(inst.extra?.target, name, inst); }
+      catch { continue; }
+      prototype ??= inst.callPrototype ?? inst.extra?.callPrototype;
+      const returnType = prototype?.returnType ?? ctx.callByRow.get(inst.row)?.api?.ret;
+      if (prototype?.returnsValue === false || /^(void|double|float)$/i.test(String(returnType).trim())) continue;
+      producer = inst;
+    }
+    exits.set(block.index, producer);
+  }
+  ctx.objcResults = results;
+  ctx.objcReceivers = receivers;
+}
+
 function rmwOperand(rmw, ctx) {
   void ctx;
   const loadValue=rmw.load?.dst;
@@ -4720,7 +4785,7 @@ function emitBlockStatements(block, out, ctx, indent) {
       const call = renderCall(inst, ctx);
       const extra = { source: callSource(inst, c, ctx) };
       const callDst = callResultValue(inst, ctx);
-      const callDstName = callDst ? ctx.materialNames.get(callDst.id) : null;
+      const callDstName = ctx.objcResults?.get(inst) || (callDst ? ctx.materialNames.get(callDst.id) : null);
       const node = callDstName
         ? line('stmt', indent, `${callDstName} = ${call};`, inst.row, inst.address, extra)
         : line('stmt', indent, `${call};`, inst.row, inst.address, extra);
@@ -5717,6 +5782,7 @@ export function decompileSemantic(model, rawOpts = {}) {
   }
   for (const mName of ctx.materialNames.values()) if (mName) ctx.reservedGlobalNames.add(mName);
   for (const pName of ctx.phiVarNames.values()) if (pName) ctx.reservedGlobalNames.add(pName);
+  connectObjcResults(ctx);
   const body = [];
   const state = { visited: new Set(), gotos: 0, activeLoop: null, loopHeader: null, loopExit: null,
     gotoTargets: new Set(), blockAnchors: new Map(),

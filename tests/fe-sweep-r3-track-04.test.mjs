@@ -1,7 +1,7 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { showPatchEditor, showNotes, showComment } from '../js/tools-base.js';
+import { showPatchEditor, showNotes, showComment, showRename } from '../js/tools-base.js';
 import { NoteStore } from '../js/names.js';
 import { closeAllSheets } from '../js/ui.js';
 import { PatchSet } from '../js/patch.js';
@@ -186,6 +186,22 @@ afterEach(() => {
 });
 
 describe('fe-sweep-r3-track-04: tools-base regressions', () => {
+  it('REG-DISPLAY-RENAME: duplicate names require confirmation before saving', () => {
+    env = installMiniDom();
+    const notes = new NoteStore('duplicates', [], { memoryOnly: true });
+    notes.setName(0x2000n, 'ダメージ計算');
+    const app = { notes, symbols: { nameAt: () => null, rename() {} }, viewer: {setSymbols() {}} };
+    showRename(app, 0x1000n);
+    const sheet = env.overlays.querySelector('.sheet');
+    sheet.querySelector('input').value = 'ダメージ計算';
+    sheet.querySelectorAll('button').find(b => b.textContent === '決定').click();
+    assert.equal(notes.nameOf(0x1000n), null);
+    assert.match(env.overlays.textContent, /0x0*2000/);
+    env.overlays.querySelectorAll('button').find(b => b.textContent === '同じ名前を使う').click();
+    assert.equal(notes.nameOf(0x1000n), 'ダメージ計算');
+    notes.dispose();
+  });
+
   it('REG-EPHEMERAL-NOTES: a tab-only comment closes the editor and records undo', async () => {
     env = installMiniDom();
     const undo = [];

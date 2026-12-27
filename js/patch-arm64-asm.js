@@ -10,7 +10,7 @@
  * the `mov` pseudo-instruction for any 32/64-bit constant.
  *
  * Every encoding is checked against llvm-mc vectors in
- * tests/patch-arm64-assembler-coverage.test.mjs. Anything this module cannot
+ * tests/patch-studio-assembler.test.mjs. Anything this module cannot
  * encode exactly fails closed with a message; it never guesses.
  *
  * Contract: encodeArm64Extended(mn, ops, at, ctx) returns
@@ -445,6 +445,74 @@ function loadStorePair(mn, ops) {
   return { word };
 }
 
+/* Scalar floating-point forms in the manual, synchronous patch editor. */
+const SCALAR_FP = ['fmov', 'fadd', 'fmul', 'fcmp', 'scvtf', 'fcvtzs'];
+
+// REG-SCALAR-FP (tests/patch-studio-assembler.test.mjs): #1.0 has imm8
+// 0x70. Match the exact decimal spelling of VFPExpandImm values so e.g.
+// #1.00000000000000001 cannot round to a different, encodable operand.
+function fpImmediate(text) {
+  if (/^#0x[0-9a-f]{1,2}$/.test(text)) return Number(text.slice(1));
+  if (!/^#-?\d+(?:\.\d+)?$/.test(text)) return null;
+  const decimal = text.slice(1).replace(/^(-?)0+(?=\d)/, '$1').replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+  for (let imm = 0; imm < 256; ++imm) {
+    const exponent = ((imm >> 4) & 3) - ((imm & 64) ? 3 : -1);
+    const value = (imm & 128 ? -1 : 1) * (1 + (imm & 15) / 16) * 2 ** exponent;
+    if (String(value) === decimal) return imm;
+  }
+  return null;
+}
+
+function scalarFP(mn, ops, line) {
+  const arithmetic = mn === 'fadd' || mn === 'fmul';
+  const convert = mn === 'scvtf' || mn === 'fcvtzs';
+  const count = arithmetic ? arity(mn, ops, 3) : convert ? arity(mn, ops, 2, 3) : arity(mn, ops, 2);
+  if (count) return count;
+  const [d, n, m] = ops.map(op => {
+    const r = fpr(op);
+    return r && (r.bits === 32 || r.bits === 64) ? r : null;
+  });
+  const invalid = () => fail(`${mn} のレジスタの種類・幅または即値が正しくありません。S または D レジスタを使用してください。`,
+    `${mn}: invalid register type, width or immediate. Use scalar S or D registers.`);
+  if (arithmetic) {
+    if (!sameWidth(d, n, m)) return invalid();
+    return one((mn === 'fadd' ? 0x1e202800 : 0x1e200800) | (sf(d) << 22) | (m.num << 16) | (n.num << 5) | d.num, line);
+  }
+  if (mn === 'fcmp') {
+    const zero = /^#0+\.0+$/.test(ops[1].text);
+    if (!d || (!zero && !sameWidth(d, n))) return invalid();
+    return one(0x1e202000 | (sf(d) << 22) | (zero ? 8 : n.num << 16) | (d.num << 5), line);
+  }
+  if (mn === 'fmov') {
+    if (sameWidth(d, n)) return one(0x1e204000 | (sf(d) << 22) | (n.num << 5) | d.num, line);
+    if (d && ops[1].k === 'imm') {
+      const text = ops[1].text;
+      if (/^#0+(?:\.0+)?$/.test(text)) return one((d.bits === 64 ? 0x9e6703e0 : 0x1e2703e0) | d.num, line);
+      const imm = fpImmediate(text);
+      return imm == null ? invalid() : one(0x1e201000 | (sf(d) << 22) | (imm << 13) | d.num, line);
+    }
+    const gp = regZ(ops[d ? 1 : 0]);
+    if (!sameWidth(d || n, gp)) return invalid();
+    return one((d ? 0x1e270000 : 0x1e260000) | (sf(gp) << 31) | (sf(gp) << 22) | (ops[1].num << 5) | ops[0].num, line);
+  }
+  const toFloat = mn === 'scvtf';
+  const fp = toFloat ? d : n;
+  const gp = regZ(ops[toFloat ? 1 : 0]);
+  if (!fp || (!gp && !sameWidth(d, n))) return invalid();
+  const scaled = ops.length === 3;
+  const scale = scaled ? immValue(ops[2]) : 0n;
+  const width = gp ? gp.bits : fp.bits;
+  if (scaled && (scale == null || scale < 1n || scale > BigInt(width))) return invalid();
+  const regs = (ops[1].num << 5) | ops[0].num;
+  if (!gp) {
+    if (scaled) return one((toFloat ? 0x5f00e400 : 0x5f00fc00) | ((width * 2 - Number(scale)) << 16) | regs, line);
+    return one((toFloat ? 0x5e21d800 : 0x5ea1b800) | (sf(fp) << 22) | regs, line);
+  }
+  const base = toFloat ? 0x1e020000 : 0x1e180000;
+  const fraction = scaled ? ((64 - Number(scale)) << 10) : (1 << 21);
+  return one(base | (sf(gp) << 31) | (sf(fp) << 22) | fraction | regs, line);
+}
+
 /* ── fixed system words ──────────────────────────────────────── */
 
 const FIXED = Object.freeze({
@@ -476,6 +544,7 @@ export function encodeArm64Extended(mnRaw, ops, at, ctx = {}, line = '') {
   const shiftAllowed = ADDSUB[mn] || LOGIC[mn] || mn === 'cmp' || mn === 'cmn' || mn === 'neg' || mn === 'negs' || mn === 'tst' || mn === 'mvn' || mn === 'movk' || LS_MNEMONICS.has(mn);
   if (!shiftAllowed && (e = rejectShift(mn, ...ops))) return e;
 
+  if (SCALAR_FP.includes(mn)) return scalarFP(mn, ops, line);
   if (mn === '.word' || mn === '.inst' || mn === '.long') {
     if ((e = arity(mn, ops, 1))) return e;
     const v = immValue(ops[0], ctx);
@@ -720,6 +789,7 @@ export const ARM64_PATCH_MNEMONICS = Object.freeze([
   'add', 'adds', 'sub', 'subs', 'cmp', 'cmn', 'neg', 'negs', 'and', 'ands', 'orr', 'orn', 'eor', 'eon', 'bic', 'bics', 'tst', 'mvn',
   'lsl', 'lsr', 'asr', 'ror', 'uxtb', 'uxth', 'sxtb', 'sxth', 'sxtw', 'ubfx', 'sbfx', 'bfi', 'bfxil', 'ubfiz', 'sbfiz', 'bfc',
   'csel', 'csinc', 'csinv', 'csneg', 'cset', 'csetm', 'cinc', 'cinv', 'cneg', 'ccmp', 'ccmn',
+  ...SCALAR_FP,
   'mul', 'madd', 'msub', 'mneg', 'smull', 'umull', 'smulh', 'umulh', 'sdiv', 'udiv',
   'ldr', 'str', 'ldrb', 'strb', 'ldrh', 'strh', 'ldrsb', 'ldrsh', 'ldrsw', 'ldur', 'stur', 'ldp', 'stp', 'ldpsw',
   'adr', 'adrp', 'svc', 'udf', 'dmb', 'dsb', 'isb', 'paciasp', 'pacibsp', 'autiasp', 'autibsp', 'retaa', 'retab', '.inst',
@@ -763,6 +833,12 @@ export const ARM64_SYNTAX = Object.freeze({
   csel: [['csel Xd, Xn, Xm, eq', '条件で Xn か Xm を選ぶ', 'select by condition']],
   cset: [['cset Wd, eq', '条件が合えば 1、違えば 0', '1 if condition else 0']],
   cinc: [['cinc Xd, Xn, eq', '条件が合えば +1', 'increment if condition']],
+  fmov: [['fmov Sd, #1.0', '浮動小数点定数を入れる', 'move a floating-point constant'], ['fmov Dd, Dn', '値をコピー', 'copy a floating-point value']],
+  fadd: [['fadd Sd, Sn, Sm', '浮動小数点の足し算', 'floating-point addition']],
+  fmul: [['fmul Dd, Dn, Dm', '浮動小数点の掛け算', 'floating-point multiplication']],
+  fcmp: [['fcmp Sn, Sm', '浮動小数点の比較', 'compare floating-point values'], ['fcmp Dn, #0.0', 'ゼロと比較', 'compare with zero']],
+  scvtf: [['scvtf Sd, Wn', '符号付き整数を浮動小数点に変換', 'convert a signed integer to floating point']],
+  fcvtzs: [['fcvtzs Xd, Dn', '小数部を切り捨て、符号付き整数に変換', 'truncate to a signed integer']],
   mul: [['mul Xd, Xn, Xm', 'かけ算', 'multiply']],
   sdiv: [['sdiv Xd, Xn, Xm', 'わり算（符号あり）', 'signed divide']],
   udiv: [['udiv Xd, Xn, Xm', 'わり算（符号なし）', 'unsigned divide']],

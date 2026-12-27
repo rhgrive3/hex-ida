@@ -693,16 +693,19 @@ export function cfgGraph(model, opts) {
 
   const nodes = blocks.map((b) => {
     const lines = [];
+    let patched = false;
     for (const r of b.rows) {
       const insn = byRow.get(r);
       if (!insn) continue;
+      if (o.isPatched?.(insn.address)) patched = true;
       lines.push(o.text ? o.text(insn) : (insn.mnemonic + ' ' + insn.operands).trim());
     }
     const addr = byRow.get(b.startRow) ? byRow.get(b.startRow).address : null;
     return {
       id: b.index,
       title: (addr != null ? '0x' + addr.toString(16).toUpperCase() : '#' + b.index) +
-        (b.isLoopHeader ? pick('  ↺ ループの先頭', '  ↺ loop start') : ''),
+        (b.isLoopHeader ? pick('  ↺ ループの先頭', '  ↺ loop start') : '') +
+        (patched ? pick(' · 書き換え済み', ' · Patched') : ''),
       lines,
       kind: b.isLoopHeader ? 'loop' : (b.index === 0 ? 'entry' : ''),
       addr,

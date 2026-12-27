@@ -1254,10 +1254,67 @@ function __propagateNativeTails(bridge, region, ev, kept) {
   for (const off of out) kept.add(region.vmAddr+BigInt(off));
 }
 
+// REG-MACHO-DISCOVERY-BOUNDARIES (tests/wasm-function-discovery.test.mjs).
+// On a complete LC_FUNCTION_STARTS stream, a table integer or a local label
+// at 0x10006A5EC must not split 0x10006A590..0x10006CAB4. Reuse the loader's
+// sorted starts for that region without claiming that they prove body ends.
+// Stub sections are separate: dispatch stubs have recovered starts, while
+// their trailing BRK padding (+20 in a 32-byte stub) is not another entry.
+function __loaderRegionStarts(slice, region, limit) {
+  if (!region?.exec || !slice) return null;
+  const cap = Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 400_000) : 400_000;
+  // S_SYMBOL_STUBS defines its own width. For 21,216 bytes at stride
+  // 12, enumerating only branch successors would lose record zero.
+  if (region.section === '__stubs' && slice.info?.isArm64 && region.size > 0n) {
+    for (const seg of slice.info.segments || []) {
+      if (!seg.validMapping || seg.mappingConflict) continue;
+      const sec = seg.sections?.find(s => s.validMapping && s.stubs && s.name === region.section
+        && s.addr === region.vmAddr && s.size === region.size && slice.offset + s.offset === region.fileOffset);
+      const width = sec?.reserved2;
+      if (!Number.isSafeInteger(width) || width < 8 || width % 4 || region.size % BigInt(width)) continue;
+      const count = region.size / BigInt(width);
+      const starts = new BigUint64Array(Math.min(Number(count), cap));
+      for (let i = 0; i < starts.length; i++) starts[i] = region.vmAddr + BigInt(i * width);
+      return __loaderStartsResult(region, starts, cap, count > cap ? 'function-start-cap-reached' : null);
+    }
+  }
+  const objc = region.section === '__objc_stubs';
+  const entries = objc ? slice.objcStubStarts : slice.functionStartsExact ? slice.functionStarts : null;
+  if (!entries?.length) return null;
+  const lowerBound = (address) => {
+    let lo = 0, hi = entries.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (entries[mid] < address) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+  const first = lowerBound(region.vmAddr), end = lowerBound(region.vmAddr + region.size);
+  if (first === end) return null;
+  const starts = new BigUint64Array(entries.slice(first, Math.min(first + cap, end)));
+  const truncationReason = end - first > cap ? 'function-start-cap-reached'
+    : objc && slice.objcStubStartsTruncated ? 'objc-stubs-truncated' : null;
+  return __loaderStartsResult(region, starts, cap, truncationReason);
+}
+
+function __loaderStartsResult(region, starts, cap, truncationReason) {
+  const complete = !truncationReason;
+  return {
+    starts, cancelled:false, cap, capped:!complete, truncated:!complete, complete, truncationReason,
+    completeness: { complete, reason:truncationReason, discovered:starts.length, cap,
+      addressRange:{ regionId:region.id, vmAddr:region.vmAddr, size:region.size, complete } },
+    __transfer:[starts.buffer],
+  };
+}
+
 async function guessFunctionsHardened(args) {
   const region = regions.get(args.regionId);
   const slice = slices.find((s) => (s.regions || []).some((r) => r.id === args.regionId));
   const reqEpoch = args.epoch ?? (typeof currentEpoch !== 'undefined' ? currentEpoch : undefined);
+  const declared = __loaderRegionStarts(slice, region, args.limit);
+  if (declared) return cancelled(args.requestId, reqEpoch)
+    ? { starts:new BigUint64Array(0), cancelled:true } : declared;
   let cacheKey = null;
   let guessKey = null;
   let reqIdKey = null;

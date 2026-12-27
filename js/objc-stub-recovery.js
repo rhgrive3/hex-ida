@@ -167,6 +167,10 @@
           const kind = Words.classifyWord(w);
           if (kind === Words.KIND.BRANCH || kind === Words.KIND.RET) {
             if (start !== null && selref != null) {
+              // REG-MACHO-DISCOVERY-BOUNDARIES (tests/wasm-function-discovery.test.mjs):
+              // a selector load and branch still form a stub when the name
+              // at +8 is unreadable. Preserve that entry independently.
+              if (options.starts && options.starts.length < maxStubs) options.starts.push(start);
               const rawSelref = await slotOf(selref);
               const pointerFormat = options?.pointerFormat ?? slice.info?.pointerFormat ?? null;
               const p = rawSelref == null ? null : sanitizePointer(rawSelref, imageBase, pointerFormat);
@@ -188,7 +192,7 @@
       }
       pages.clear();
     }
-    if (out.length >= maxStubs) {
+    if (out.length >= maxStubs || options.starts?.length >= maxStubs) {
       budget.markTruncated?.('stubs-count-max');
     }
     const truncated = !!budget.truncated || out.length >= maxStubs;

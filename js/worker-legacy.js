@@ -897,8 +897,11 @@ async function analyzeSlice({ sliceIndex, id: requestId, epoch }) {
    * そこは間接シンボル表に載らないので、上の処理だけでは名前が 1 つも付かない。
    * バイナリを読んで自分で名前を作る（詳しくは objcStubNames）。
    */
+  slice.objcStubStarts = [];
+  slice.objcStubStartsTruncated = true;
   try {
     const stubRecovered = await objcStubNames(slice, entries, requestId);
+    slice.objcStubStartsTruncated = stubRecovered.truncated === true;
     for (const s of stubRecovered) {
       entries.push({ addr: s.addr, name: s.name, kind: 1 });
     }
@@ -965,6 +968,7 @@ async function analyzeSlice({ sliceIndex, id: requestId, epoch }) {
   // Exact decoded starts (plus the Mach-O entry seed) are also the hard
   // control-flow roots for ADR/ADRP provenance in the worker scans.
   slice.functionStarts = [];
+  slice.functionStartsExact = false;
 
   // #8838: decode LC_DATA_IN_CODE so a declared data range inside __text can
   // never be promoted to exact function-start authority. A missing or unread
@@ -1020,6 +1024,9 @@ async function analyzeSlice({ sliceIndex, id: requestId, epoch }) {
         const list = MachO.parseFunctionStarts(buf, info.textVM,
           { regions: slice.regions || [], architecture: info.architecture || 'arm64',
             dataInCode: dataInCodeRanges, shouldCancel: () => cancelled(requestId, epoch) });
+        // REG-MACHO-DISCOVERY-BOUNDARIES (tests/wasm-function-discovery.test.mjs):
+        // a zero-only stream plus LC_MAIN is a seed, never a complete list.
+        const hasDeclaredStarts = list.length > 0;
         // Positive ULEB deltas make `list` strictly increasing. Insert the entry
         // seed in place instead of copy + linear membership scan + full re-sort.
         if (info.entry != null) {
@@ -1031,7 +1038,7 @@ async function analyzeSlice({ sliceIndex, id: requestId, epoch }) {
         funcs = new BigUint64Array(list.length);
         for (let i = 0; i < list.length; i++) funcs[i] = list[i];
         functionStartsExact = !clamped && !dataInCodeIncomplete
-          && list.length > 0 && list.complete === true;
+          && hasDeclaredStarts && list.complete === true;
         if (list.truncated) { functionStartsCapped = true; capped = true; }
         if (!functionStartsExact && list.partialReason) functionStartsPartialReason = list.partialReason;
         else if (!functionStartsExact && dataInCodeIncomplete && !functionStartsPartialReason)
@@ -1071,6 +1078,7 @@ async function analyzeSlice({ sliceIndex, id: requestId, epoch }) {
     }
   }
 
+  slice.functionStartsExact = functionStartsExact;
   /* Known noreturn imports make the instruction after a call a strong boundary
      signal. Cache their stub addresses on the slice so guessFunctions can use
      them without rebuilding symbol tables during the code scan. */
@@ -1137,7 +1145,7 @@ const OBJC_STUB_MAX_BYTES = 8 * 1024 * 1024;
 
 async function objcStubNames(slice, known, requestId = null) {
   return globalThis.HexObjCStubRecovery.recover({
-    slice, known, readRange, cancelled, requestId, fileSize, Words,
+    slice, known, readRange, cancelled, requestId, fileSize, Words, starts:slice.objcStubStarts,
     budget:WORKER_BUDGET.createSupplementalBudget(), sanitizePointer:sanitizeStubPointer,
     maxSelector:MAX_SELECTOR, maxStubs:MAX_OBJC_STUBS, maxSectionBytes:OBJC_STUB_MAX_BYTES,
   });
@@ -4059,7 +4067,7 @@ function compileLegacyBytePattern(pattern, mask, foldAscii) {
   };
 }
 
-async function runSearch({ regionId, kind, query, hex, from, requestId, epoch }) {
+async function runSearch({ regionId, kind, query, hex, number, from, requestId, epoch, autoWasm }) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
   const results = [];
@@ -4069,6 +4077,16 @@ async function runSearch({ regionId, kind, query, hex, from, requestId, epoch })
   let scanned = 0;
   let capped = false;
 
+  if (kind === 'num') {
+    const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await Words.initWasmBridge?.();
+    if (!bridge?.searchWorkerNumbers) throw new Error('Number search unavailable');
+    return bridge.searchWorkerNumbers({
+      region, number, autoWasm, from:startByte, cap:SEARCH_LIMIT,
+      read:(off, size) => readRange(region.fileOffset + off, size),
+      cancelled:() => cancelled(requestId, epoch), progress, yieldTask:yieldToQueue,
+      dataInCode:typeof __dicContains === 'function' ? (addr, size) => __dicContains(region, addr, size) : null,
+    });
+  }
   if (kind === 'hex') {
     const pat = hex;
     if (!pat?.bytes?.length) throw new Error('Enter a hex pattern such as “FD 7B” or “D1??00”.');

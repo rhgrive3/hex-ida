@@ -24,6 +24,7 @@ import {
   Sheet, el, button, list, groupRow, kvRow, tapRow, para, heading, noteBox,
   codeBlock, block, disclosure, toast, alertDialog, copyText, menu, userError,
 } from './ui.js';
+import { cleanName } from './names.js';
 import { addrHex } from './format.js';
 import { decompile, decompiledText } from './decompile.js';
 import { decompileOffThread } from './platform/decompile-rpc.js';
@@ -426,6 +427,8 @@ export async function showDecompiler(app, addr) {
 
   const out = await decompileOffThread(res.model, {
     ...imageOptions,
+    globalDataDisplay: true,
+    originalNameAt: a => app.symbols.originalExact?.(a)?.name,
     name: app.symbols.nameAt(addr),
     addr,
     rowOfAddress: map.rowOfAddress,
@@ -1426,11 +1429,24 @@ export function showRename(app, addr) {
     }));
   }
 
-  function apply() {
-    let v = nameIn.value.trim();
-    // The prefilled original name left as is is not a custom name.
-    const keptOriginal = !initialName && v === shownName && v !== '';
-    if (keptOriginal) v = '';
+  function apply(confirmedName = null) {
+    // Keep a prefilled original name intact, even when longer than the user limit.
+    const entered = nameIn.value.trim();
+    const keptOriginal = !initialName && entered === shownName && entered !== '';
+    const v = keptOriginal ? '' : cleanName(entered);
+    // REG-DISPLAY-RENAME (fe-sweep-r3-track-04): aliases can collide in callers.
+    if (v && v !== initialName && v !== shownName && confirmedName !== v) {
+      const duplicate = app.notes.nameEntries?.().find(e => e.name === v && e.addr !== addr);
+      if (duplicate) {
+        alertDialog(pick('同じ名前があります', 'Name already in use'), pick(
+          `「${v}」は ${addrHex(duplicate.addr)} にも付いています。`,
+          `"${v}" is already assigned to ${addrHex(duplicate.addr)}.`), {
+          confirmLabel: pick('同じ名前を使う', 'Use the same name'),
+          onConfirm: () => apply(v),
+        });
+        return;
+      }
+    }
     const savedName = app.notes.setName(addr, v);
     app.symbols.rename(addr, v);
     if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {

@@ -3446,9 +3446,15 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   const IrCValidateResult val = validate_ir_v2_c_output(res, in.output_intent);
   out->validate = val;
   uint32_t loss = HEX_DECOMP_LOSS_NONE;
-  if (fn.ret_abi_ambiguous) {
-    loss |= HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
-  }
+  // REG-RETURN-REASON (decompile-engine-field.test.mjs): the calls in
+  // 0x1000923a0 leave the GP/FP return bank uncertain. Neither is an
+  // unsupported instruction. Preserve independent causes on mixed inputs.
+  if (fn.ret_abi_ambiguous) loss |= HEX_DECOMP_LOSS_AMBIGUOUS_RETURN;
+  if (val.unhandled_op_count) loss |= HEX_DECOMP_LOSS_UNMODELED_OPERATION;
+  if (val.unresolved_post_call_gp || val.unresolved_post_call_fp)
+    loss |= HEX_DECOMP_LOSS_POST_CALL_VALUE;
+  if (val.unresolved_jump_table) loss |= HEX_DECOMP_LOSS_JUMP_TABLE;
+  if (loss) loss |= HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
   // #10016, test_wp4_fp_gap_nonrecursive_and_self_arity_with_callee_in.
   // Even a known self-call can have an unresolved saved input.
   if (res.partial_call_count || res.guessed_call_count || val.annotated_arg_count) {
@@ -3459,10 +3465,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   if (res.printed.truncated) {
     loss |= HEX_DECOMP_LOSS_TRUNCATED;
   }
-  if (val.unhandled_op_count > 0u || val.unresolved_jump_table ||
-      val.unresolved_post_call_gp || val.unresolved_post_call_fp) {
-    loss |= HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
-  }
+  out->uncertain_call_pc = res.uncertain_call_pc;
   out->loss_flags = loss;
   if (!val.ok) {
     // Fail closed: never hand out C that does not match the IR.

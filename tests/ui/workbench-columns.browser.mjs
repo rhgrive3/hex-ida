@@ -815,8 +815,63 @@ async function inspector() {
   await tablet.close();
 }
 
+async function reviewRegressions() {
+  const { page, close } = await open(1440, 840);
+  const start = await address(page, '_apply_damage');
+  await go(page, '/code/' + start);
+  await page.locator('.nt-title-name').filter({hasText: '_apply_damage'}).waitFor();
+  await check('REG-TOOLBAR-GAP: Explain stays clear of Undo and the function title', async () => {
+    for (const width of [1240, 1280, 1300, 1320, 1440]) {
+      await page.setViewportSize({width, height:840});
+      const gaps = await page.evaluate(() => {
+        const rect = s => document.querySelector(s).getBoundingClientRect();
+        const modes = rect('.addr-modes'), undo = rect('.ui-chrome-undo');
+        return [modes.left - rect('.nt-title').right, undo.left - modes.right, undo.width, modes.width];
+      });
+      assert.ok(gaps.every(g => g > 0), width + ' ' + JSON.stringify(gaps));
+    }
+  });
+  await page.setViewportSize({width:1440, height:840});
+  await check('REG-PATCH-MARKS: active byte within an instruction marks its function and only its row', async () => {
+    await page.evaluate(async () => {
+      const a = window.__app, offset = 0x4ad;
+      const [original] = new Uint8Array(await a.store.get('file').slice(offset, offset + 1).arrayBuffer());
+      a.patches.add(BigInt(offset), [original], [original ^ 4]);
+      a.store.set({ patches: a.patches.size });
+    });
+    await pseudocode(page, '_apply_damage');
+    await page.locator('.ui-asm-row').first().waitFor();
+    const badge = page.locator('.ui-workspace-head .ui-patch-marker');
+    assert.equal(await badge.isVisible(), true);
+    assert.deepEqual(await page.locator('.ui-asm-row.patched').evaluateAll(rows => rows.map(row => BigInt(row.dataset.address).toString(16))), ['1000004ac']);
+    assert.ok(await page.locator('.ui-pseudocode-line.patched').count() > 0);
+    await go(page, '/function/' + start + '/flow');
+    await page.locator('.ui-graph-shell').waitFor();
+    assert.equal(await badge.isVisible(), true);
+    assert.equal(await page.locator('.g-title').filter({ hasText:'書き換え済み' }).count(), 1);
+    await page.evaluate(() => {
+      const a = window.__app;
+      a.patches.setEnabled(0x4adn, false);
+      a.store.set({ patches: a.patches.size });
+    });
+    await badge.waitFor({state:'detached'});
+    await pseudocode(page, '_apply_damage');
+    assert.equal(await badge.count(), 0);
+    assert.equal(await page.locator('.ui-asm-row.patched').count(), 0);
+  });
+  await check('REG-TITLE-FILE: fallback to the file when no function owns the new address', async () => {
+    await go(page, '/code/' + start);
+    await page.locator('.nt-title-name').filter({hasText:'_apply_damage'}).waitFor();
+    await page.evaluate(() => window.__app.openFile(new File([new Uint8Array(80)], 'second.raw')));
+    await page.waitForFunction(() => document.querySelector('#tb-name').textContent === 'second.raw' && document.querySelector('.addr-fn').hidden);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.locator('.nt-title-name').textContent(), 'second.raw');
+  });
+  await close();
+}
+
 // The analysis has a wall-clock budget per function: give it the machine alone.
-try { await findings(); await Promise.all([columns(), narrower(), frame()]); await inspector(); await Promise.all([narrowFrame(), controls(), largeList()]); }
+try { await reviewRegressions(); await findings(); await Promise.all([columns(), narrower(), frame()]); await inspector(); await Promise.all([narrowFrame(), controls(), largeList()]); }
 finally { await browser.close(); server.close(); }
 console.log(`${failures} failure(s)`);
 process.exitCode = failures ? 1 : 0;

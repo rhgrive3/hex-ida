@@ -2,6 +2,7 @@ import { scopedAnalysisHost, scopedImmutableSourceIdentity } from './scoped-host
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
 import { buildOverlay } from '../../narrate.js';
 import { decompile, extractArm64Words } from '../../decompile.js';
+import { displayAliases } from '../../decompiler/wasm-user-overlay.js';
 import { signedLowReturnWidth } from '../../decompiler/linked-arm64-display.js';
 import { decompileOffThread, isReducedDecompileResult } from '../../platform/decompile-rpc.js';
 import { irFor } from '../../ir.js';
@@ -1364,6 +1365,25 @@ function pageOf(page = {}) {
   };
 }
 
+// REG-MACHO-DATA-XREF (tests/phase7/issue-3882-analysis-query-xrefs-continuation.test.mjs).
+// Keep pointer slots out of caller counts. Merge before paging so a call at
+// 0x1100 followed by a table slot at 0x4000 exposes both on one-row pages.
+export async function programXrefRows(app, program, address, cap, signal) {
+  const refs = program.refSitesTo?.(address, 1n, cap) || [];
+  const calls = program.callSitesTo?.(address, cap) || [];
+  const pointers = await app.backend?.dataReferencesTo?.(address, app.store?.get?.('sliceIndex'), cap, signal);
+  const rows = [
+    ...Array.from(refs, x => ({ kind:'reference', site:x.site, target:x.target, refKind:x.kind ?? null })),
+    ...Array.from(calls, x => ({ kind:'call', site:x.site, target:address, caller:x.caller ?? null })),
+    ...Array.from(pointers?.sites || [], site => ({ kind:'data-pointer', site, target:address })),
+  ].sort((a,b) => BigInt(a.site) < BigInt(b.site) ? -1 : BigInt(a.site) > BigInt(b.site) ? 1 : 0);
+  const queryLimited = refs.queryLimited === true || calls.queryLimited === true || pointers?.queryLimited === true;
+  const complete = refs.complete !== false && calls.complete !== false && pointers?.complete !== false && !queryLimited;
+  const reason = refs.incompleteReason ?? calls.incompleteReason ?? (queryLimited ? 'query-limit'
+    : pointers?.complete === false ? 'data-references-incomplete' : null);
+  return { rows, queryLimited, complete, reason };
+}
+
 function cumulativePageLimit(offset, limit) {
   return offset > Number.MAX_SAFE_INTEGER - limit ? null : offset + limit;
 }
@@ -2559,16 +2579,9 @@ export function createAppAnalysisQueryAdapter(app) {
       const { offset, limit } = pageOf(page);
       const cap = cumulativePageLimit(offset, limit);
       if (cap == null) return unsupportedPage(id, page, 'page-range-overflow');
-      const refs = program.refSitesTo?.(address, 1n, cap) || [];
-      const calls = program.callSitesTo?.(address, cap) || [];
-      const rows = [
-        ...Array.from(refs).map((x) => ({ kind:'reference', site:x.site, target:x.target, refKind:x.kind ?? null })),
-        ...Array.from(calls).map((x) => ({ kind:'call', site:x.site, target:address, caller:x.caller ?? null })),
-      ].sort((a, b) => BigInt(a.site) < BigInt(b.site) ? -1 : BigInt(a.site) > BigInt(b.site) ? 1 : 0);
-      const queryLimited = refs.queryLimited === true || calls.queryLimited === true;
-      const complete = refs.complete !== false && calls.complete !== false && !queryLimited;
+      const { rows, queryLimited, complete, reason } = await programXrefRows(app, program, address, cap, options.signal);
       const result = paged(rows, page, complete ? 'complete' : 'partial', {
-        reason:refs.incompleteReason ?? calls.incompleteReason ?? (queryLimited ? 'query-limit' : null),
+        reason,
         ...(queryLimited ? { truncationReason:'query-limit' } : {}),
       });
       if (queryLimited && result.page.next == null && rows.length >= result.page.offset) {
@@ -2748,7 +2761,14 @@ export function createAppAnalysisQueryAdapter(app) {
           && result?.status?.producer !== 'canonical-semantic-function'
           && (cachedDecompiler.engine === 'js' || /\bunk_|__hex_unk_/.test(String(cachedDecompiler.pseudocode ?? '')));
         if (!wantsStorageDisplay && !wantsGlobalDisplay && !shouldBypassCachedDecompiler(app, result, address, cachedDecompiler)) {
-          return publish(cachedDecompiler, result.status?.completeness, functionStatus);
+          // REG-DISPLAY-RENAME (decompile-engine-field): restored notes can
+          // rename a callee while its caller still has a cached, exportable body.
+          const aliases = globalDisplay && displayAliases({
+            globalDataDisplay:true, addr:address, name:cachedDecompiler.name, notes:app?.notes,
+            originalNameAt:a => app?.symbols?.originalExact?.(a)?.name,
+          }, result.value.model);
+          return publish(aliases ? aliases.project(cachedDecompiler) : cachedDecompiler,
+            result.status?.completeness, functionStatus);
         }
         const liveEpoch = app?._livePropagationEpoch ?? 0;
         const symGen = app?.symbols?.gen ?? 0;

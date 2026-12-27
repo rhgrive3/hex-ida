@@ -1,6 +1,6 @@
 import { AnalysisQueryAPI } from './query/api.js';
 import { waitForAppDependency } from './producer-wait.js';
-import { createAppAnalysisQueryAdapter as createBaseQueryAdapter } from './query/app-adapter.js';
+import { createAppAnalysisQueryAdapter as createBaseQueryAdapter, programXrefRows } from './query/app-adapter.js';
 import { createBinaryIdFromDigest } from '../core/identity/index.js';
 import { canonicalContentDigest, canonicalSha256DigestOrNull } from './binary-identity-digest.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from '../program.js';
@@ -847,11 +847,9 @@ function installDemandQueryAPI(app, recognitionVersion) {
       if (cap == null) {
         return { value:[], page:{ offset, limit, returned:0, total:0, next:null }, status:{ completeness:'unsupported', reason:'page-range-overflow', paged:true } };
       }
-      const refs = program.refSitesTo?.(address, 1n, cap) || []; const calls = program.callSitesTo?.(address, cap) || [];
-      const rows = [...Array.from(refs).map((x) => ({ kind:'reference', site:x.site, target:x.target, refKind:x.kind ?? null })), ...Array.from(calls).map((x) => ({ kind:'call', site:x.site, target:address, caller:x.caller ?? null }))].sort((a,b) => BigInt(a.site) < BigInt(b.site) ? -1 : BigInt(a.site) > BigInt(b.site) ? 1 : 0);
-      const queryLimited = refs.queryLimited === true || calls.queryLimited === true;
-      const relationReason = refs.incompleteReason ?? calls.incompleteReason ?? (queryLimited ? 'query-limit' : null) ?? reason ?? null;
-      const incomplete = refs.complete === false || calls.complete === false || queryLimited || !!reason;
+      const { rows, queryLimited, complete, reason:refReason } = await programXrefRows(app, program, address, cap, options.signal);
+      const relationReason = refReason ?? reason ?? null;
+      const incomplete = !complete || !!reason;
       const result = paged(rows, page, incomplete ? 'partial' : 'complete', { reason:relationReason, truncationReason:queryLimited ? 'query-limit' : relationReason, scope:'active-neighborhood', scannedRegionIds, unscannedRegionIds });
       if (queryLimited && result.page.next == null && rows.length >= result.page.offset) {
         result.page.next = result.page.offset + (result.page.returned > 0 ? result.page.returned : result.page.limit);

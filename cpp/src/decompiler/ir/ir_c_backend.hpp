@@ -119,6 +119,7 @@ struct IrCBackendResult {
   uint32_t lowered_objc_swift_count = 0u;
   uint32_t partial_call_count = 0u;
   uint32_t guessed_call_count = 0u;
+  uint64_t uncertain_call_pc = UINT64_MAX;
   uint32_t typed_value_count = 0u;
 
   // Fail-closed validation (WO-1 §5.1-2). Any non-zero value in the first four

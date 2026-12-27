@@ -421,7 +421,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     const HexLineMapEntry** out_linemap,
     uint32_t* out_linemap_count,
     bool* out_user_ctx_applied,
-    uint32_t* out_loss_flags) {
+    uint32_t* out_loss_flags, uint64_t* out_uncertain_call_pc = nullptr) {
   if (!words || word_count == 0u || word_count > kMaxWords || !out_text || !out_text_len) {
     return HEX_ERR_UNSUPPORTED;
   }
@@ -576,6 +576,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   if (out_linemap_count) *out_linemap_count = v2_res.linemap_count;
   if (out_user_ctx_applied) *out_user_ctx_applied = v2_res.user_ctx_applied;
   if (out_loss_flags) *out_loss_flags = v2_res.loss_flags;
+  if (out_uncertain_call_pc) *out_uncertain_call_pc = v2_res.uncertain_call_pc;
   return HEX_OK;
 }
 
@@ -762,7 +763,7 @@ HexStatus try_emit_arm64_ir_pipeline_session(
       session.emit_flags, session.uctx, session.til, session.abi, &session.budget, &session.rodata,
       &session.callee_code,
       *session.emit, session.scratch,
-      &txt, &txt_len, &lm, &lm_cnt, &uctx_applied, &loss_flags);
+      &txt, &txt_len, &lm, &lm_cnt, &uctx_applied, &loss_flags, &session.result.uncertain_call_pc);
   if (st == HEX_OK && txt && txt_len > 0u) {
     session.result.text = txt;
     session.result.text_len = txt_len;
