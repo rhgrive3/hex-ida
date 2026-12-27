@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { buildSemanticModel, makeInstruction } from '../../js/blocks.js';
+import { NoteStore } from '../../js/names.js';
 import { decompile } from '../../js/decompile.js';
 import { decompileSemantic } from '../../js/decompiler/semantic-core.js';
 import { analyzeSemanticFunction } from '../../js/analysis/semantic-function.js';
@@ -795,6 +796,328 @@ test('REG-OBJC-RESULT: a selector consumes the preceding allocation, unless X0 w
   }
 });
 
+test('#10201 interactive ARM64 method dispatch keeps results, self and forwarded X2', () => {
+  function emit(funcName, words, selectors, returnType, gpArgs = 0) {
+    const result = wasmDecompileArm64Function({
+      words: Uint32Array.from(words), baseAddr: 0x10000n, funcName,
+      autoWasm: true, allowGeneralObjcWasm: true, globalDataDisplay: true,
+      userOverlayOpts: returnType ? { functionPrototype: { returnType } } : {objcMethod:{gpArgs}},
+      symbolFor: address => {
+        const sel = selectors[Number(address - 0x10100n) / 16];
+        return sel ? '_objc_msgSend$' + sel : null;
+      },
+    });
+    assert.equal(result?.emitterId, 1);
+    assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+    return result.pseudocode;
+  }
+  const tail = [0xf9400400, 0x1400003f];
+  const count = emit('-[Bag count]', tail, ['count']);
+  assert.match(count, /-\[Bag count\]\(.*self\)/);
+  assert.match(count, /return \[\w+ count\];/);
+  assert.match(emit('-[Bag at:]', tail, ['objectAtIndex:'], null, 1), /return \[\w+ objectAtIndex:a3\];/);
+  const last = emit('-[Bag last]', [0xa9bf7bfd, 0xf9400400, 0x9400003e, 0xaa0003e2, 0xa8c17bfd, 0x1400003f],
+    ['lastObject', 'foo:'], 'id');
+  assert.match(last, /id -\[Bag last\]\(/);
+  assert.doesNotMatch(last, /__hex_unknown_post_call_x/);
+  assert.match(last, /return \[\w+ foo:\w+\];/);
+});
+
+test('REG-SELREF legacy msgSend reads exactly one matching selector slot from X1', () => {
+  function emit(insn, refs) {
+    return wasmDecompileArm64Function({
+      words: Uint32Array.of(0x90000008, insn, 0x9400003e, 0xd65f03c0),
+      baseAddr: 0x10000n, funcName: '-[Player count]', autoWasm: true,
+      allowGeneralObjcWasm: true, globalDataDisplay: true,
+      userOverlayOpts: {objcDisplaySlots:refs},
+      symbolFor: a => a === 0x10100n ? '_objc_msgSend' : null,
+    });
+  }
+  const refs = [{address:0x10020n, kind:'selector', name:'count'}];
+  const result = emit(0xf9401101, refs);
+  assert.equal(result?.emitterId, 1);
+  assert.match(result.pseudocode, /\[self count\] \/\* initial selector \*\//);
+  for (const insn of [0x91008101, 0xb9402101, 0xf9401501])
+    assert.match(emit(insn, refs).pseudocode, /_objc_msgSend\(/);
+  assert.match(emit(0xf9401101, [{...refs[0], name:'bad;'}]).pseudocode, /_objc_msgSend\(/);
+  assert.match(emit(0xf9401101, []).pseudocode, /_objc_msgSend\(/);
+});
+
+test('REG-OBJC-DISPATCH verified IMP return and selrefs reach the interactive query together', async () => {
+  const { BASE, buildObjcImage } = await import('../helpers/objc-macho-image.mjs');
+  const {bytes, address} = buildObjcImage({chained:false});
+  const name = '-[Player last]';
+  const symbolFor = a => a === BASE ? name : a === BASE + 0x100n ? '_objc_msgSend' : null;
+  const {model} = makeArm64Fixture([
+    {mn:'adrp', ops:'x8, #0x100004000', word:0x90000028},
+    {mn:'ldr', ops:'x1, [x8, #0x130]', word:0xf9409901},
+    {mn:'mov', ops:'x2, #2', word:0xd2800042},
+    {mn:'mov', ops:'x3, #3', word:0xd2800063},
+    {mn:'bl', ops:'#0x100000100', word:0x9400003c},
+    {mn:'ret', word:0xd65f03c0},
+  ], {baseAddr:BASE, name, symbolFor});
+  model.addressRefs = [{addr:address.sel, load:true, row:1}];
+  const raw = {name, implementationProven:true};
+  const app = {
+    store:{get:k => k === 'architecture' ? 'arm64' : null},
+    symbols:{nameAt:symbolFor, gen:1}, readBytes:()=>null,
+    objcRuntime:{methodsByIMP:new Map([[String(BASE), [{imp:BASE, selector:'last', types:'@16@0:8', raw}]]])},
+    backend:{gen:1, binaryId:'bin_sha256_' + 'b'.repeat(64), formatId:'macho', file:new Blob([bytes]),
+      platformInfo:{capability:{architecture:'arm64'}}},
+    async analyzeFunction() {
+      return {model, startAddress:BASE, completeness:{complete:true},
+        decompiler:{engine:'wasm', pseudocode:'void __Player_last_(void) {}'}};
+    },
+  };
+  const adapter = createAppAnalysisQueryAdapter(app);
+  const opts = {globalDataDisplay:true, autoWasm:true};
+  const shown = await adapter.decompile(null, BASE, opts);
+  assert.match(shown.value.pseudocode, /id -\[Player last\]\(/);
+  assert.match(shown.value.pseudocode, /\[self openURL:2 options:3\]/);
+  raw.implementationProven = false;
+  app.symbols.gen++;
+  assert.doesNotMatch((await adapter.decompile(null, BASE, opts)).value.pseudocode, /id -\[Player last\]/);
+});
+
+test('REG-FOUNDATION-ARITY an inferred GP prefix does not append X3 to the Foundation call', () => {
+  const result = wasmDecompileArm64Function({
+    words: Uint32Array.of(0xd28001a0, 0xd2800021, 0xd2800022, 0xd2800083, 0x9400003c, 0xd65f03c0),
+    baseAddr:0x10000n, funcName:'caller', autoWasm:true, globalDataDisplay:true,
+    symbolFor:a => a === 0x10100n ? '_NSSearchPathForDirectoriesInDomains' : null,
+  });
+  assert.equal(result?.emitterId, 1);
+  assert.match(result.pseudocode, /NSSearchPathForDirectoriesInDomains\(13, 1, 1\);/);
+  assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+});
+
+test('REG-CFSTRING-OPERAND only annotates the matched unshadowed object address', () => {
+  function emit(name, address = 0x10020n) {
+    return wasmDecompileArm64Function({
+      words:Uint32Array.of(0x90000000, 0x91008000, 0x9400003e, 0xd65f03c0),
+      baseAddr:0x10000n, funcName:'entry', autoWasm:true,
+      allowGeneralObjcWasm:true, globalDataDisplay:true,
+      userOverlayOpts:{objcDisplaySlots:[{kind:'cfstring', name, address}]},
+      symbolFor:a => a === 0x10100n ? '_NSLog' : null,
+    }).pseudocode;
+  }
+  assert.match(emit('AppController'), /unk_10020 \/\* @"AppController" \*\//);
+  assert.doesNotMatch(emit('AppController', 0x10028n), /AppController/);
+  assert.doesNotMatch(emit('end*/bad'), /bad/);
+});
+
+// #10212 review. These use physical forwarding, without MOV X2 or MOV X3.
+async function verifiedDispatch(selector, types, target, legacy = false, {
+  unrelated = false, prepareFp = false, notes = null, loadOnly = false, warm = false,
+} = {}) {
+  const { BASE, buildObjcImage } = await import('../helpers/objc-macho-image.mjs');
+  const {bytes, address} = buildObjcImage({chained:false});
+  const name = '-[Bag ' + selector + ']';
+  const symbolFor = a => a === BASE ? name : a === BASE + 0x100n ? target : null;
+  const {model} = makeArm64Fixture(legacy ? [
+    {mn:'stp',ops:'x29, x30, [sp, #-16]!',word:0xa9bf7bfd},
+    {mn:'adrp',ops:'x8, #0x100004000',word:0x90000028},
+    {mn:'ldr',ops:'x1, [x8, #0x130]',word:0xf9409901},
+    {mn:'bl',ops:'#0x100000100',word:0x9400003d},
+    {mn:'ldp',ops:'x29, x30, [sp], #16',word:0xa8c17bfd},
+    {mn:'ret',word:0xd65f03c0},
+  ] : [
+    prepareFp ? {mn:'fmov',ops:'d0, #1.0',word:0x1e6e1000} : {mn:'ldr',ops:'x0, [x0, #8]',word:0xf9400400},
+    loadOnly ? {mn:'ret',word:0xd65f03c0} : {mn:'b',ops:'#0x100000100',word:0x1400003f},
+  ], {baseAddr:BASE, name, symbolFor});
+  if (legacy) model.addressRefs = [{addr:address.sel, load:true, row:2}];
+  const app = {
+    store:{get:k => k === 'architecture' ? 'arm64' : null},
+    symbols:{nameAt:symbolFor, gen:1}, readBytes:()=>null,
+    objcRuntime:{methodsByIMP:new Map([[String(BASE), [{imp:BASE, selector, types,
+      raw:{name, implementationProven:true}}]]])},
+    backend:{gen:1, binaryId:'bin_sha256_' + 'b'.repeat(64), formatId:'macho', file:new Blob([bytes]),
+      platformInfo:{capability:{architecture:'arm64'}}},
+    async analyzeFunction() {
+      return {model, startAddress:BASE, completeness:{complete:true},
+        decompiler:{engine:'wasm', pseudocode:'int64_t stale(void) {}'}};
+    },
+  };
+  const adapter = createAppAnalysisQueryAdapter(app);
+  if (warm) await adapter.decompile(null, BASE, {globalDataDisplay:true});
+  if (notes) app.notes = notes;
+  if (unrelated) app.notes = {vars:new Map([[String(BASE + 0x800n) + ':a3', 'customer']])};
+  const result = await adapter.decompile(null, BASE, {globalDataDisplay:true});
+  return result.value;
+}
+
+test('#10212 a verified void IMP evaluates tail calls without returning X0', async () => {
+  for (const [name, types, target] of [['clear','v16@0:8','removeAllObjects'], ['setValue:','v24@0:8@16','setValue:']]) {
+    const result = await verifiedDispatch(name, types, '_objc_msgSend$' + target);
+    assert.match(result.pseudocode, /void __Bag_/);
+    assert.match(result.pseudocode, / (?:removeAllObjects|setValue:a3)\];/);
+    assert.doesNotMatch(result.pseudocode, /return [^;]|unresolved GP/);
+  }
+});
+
+test('#10212 verified GP forwarding and FP, HFA and unclassified controls', async () => {
+  const gp = await verifiedDispatch('at:', '@24@0:8Q16', '_objc_msgSend$objectAtIndex:');
+  assert.match(gp.pseudocode, /return \[\w+ objectAtIndex:a3\]/);
+  for (const types of ['@24@0:8d16', '@24@0:8{Pair=ff}16', '@24@0:8{Pair=ii}16', '']) {
+    const value = await verifiedDispatch('update:', types, '_objc_msgSend$update:');
+    assert.doesNotMatch(value.pseudocode, /\ba3\b/);
+    assert.ok(value.lossReasons.includes('unknown-call-arguments'));
+  }
+});
+
+test('#10212 selref forwarding preserves id and unresolved native call diagnostics', async () => {
+  const resolved = await verifiedDispatch('openURL:options:', '@32@0:8@16@24', '_objc_msgSend', true);
+  assert.match(resolved.pseudocode, /id -\[Bag openURL:options:\]/);
+  assert.match(resolved.pseudocode, /return .*\[self openURL:a3 options:a4\]/);
+  const unknown = await verifiedDispatch('last', '@16@0:8', '_objc_msgSend', true);
+  assert.match(unknown.pseudocode, /id -\[Bag last\]/);
+  assert.match(unknown.pseudocode, /return .*_objc_msgSend\(/);
+  for (const result of [resolved, unknown]) assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+});
+
+test('#10212 explicit a3 rename wins over the synthesized receiver', () => {
+  const result = wasmDecompileArm64Function({
+    words:Uint32Array.of(0x8b020000, 0xd65f03c0), baseAddr:0x10000n, funcName:'-[Bag update:]',
+    autoWasm:true, globalDataDisplay:true, allowGeneralObjcWasm:true,
+    userOverlayOpts:{notes:{vars:new Map([['0x10000:a3','self']])}},
+  });
+  assert.match(result.pseudocode, /return a1 \+ self;/);
+});
+
+test('#10212 unrelated notes preserve verified IMP returns and forwarding', async () => {
+  for (const [selector, types, target, legacy, body] of [
+    ['clear', 'v16@0:8', '_objc_msgSend$removeAllObjects', false, / removeAllObjects\];/],
+    ['setValue:', 'v24@0:8@16', '_objc_msgSend$setValue:', false, / setValue:a3\];/],
+    ['openURL:options:', '@32@0:8@16@24', '_objc_msgSend', true, /openURL:a3 options:a4/],
+    ['last', '@16@0:8', '_objc_msgSend$lastObject', false, / lastObject\];/],
+  ]) {
+    const result = await verifiedDispatch(selector, types, target, legacy, {unrelated:true});
+    assert.match(result.pseudocode, body);
+    assert.doesNotMatch(result.pseudocode, /customer/);
+    if (types[0] === 'v') {
+      assert.match(result.pseudocode, /void __Bag_/);
+      assert.doesNotMatch(result.pseudocode, /return [^;]|unresolved GP/);
+    } else {
+      assert.match(result.pseudocode, /id -\[Bag /);
+      assert.match(result.pseudocode, /return /);
+    }
+  }
+});
+
+test('#10212 void is independent of FP and HFA argument classification', async () => {
+  for (const types of ['v24@0:8d16','v24@0:8{Pair=ff}16']) {
+    const result = await verifiedDispatch('update:', types, '_objc_msgSend$update:');
+    assert.match(result.pseudocode, /void __Bag_update__/);
+    assert.match(result.pseudocode, /_objc_msgSend\$update:\(a1\[1\]\);/);
+    assert.doesNotMatch(result.pseudocode, /update:a1\[/);
+    assert.doesNotMatch(result.pseudocode, /return [^;]|unresolved GP|\ba3\b/);
+    assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+  }
+});
+
+test('#10212 a prepared D0 never replaces the forwarded receiver', async () => {
+  for (const types of ['@24@0:8d16','v24@0:8d16']) {
+    const result = await verifiedDispatch('update:', types, '_objc_msgSend$update:', false, {prepareFp:true});
+    assert.equal(result.wasmAccelerated, true);
+    assert.match(result.pseudocode, /update:\((?:self|a1), 1\.0\)/);
+    assert.doesNotMatch(result.pseudocode, /update:a1|\ba3\b/);
+    if (types[0] === 'v') assert.doesNotMatch(result.pseudocode, /return [^;]/);
+    assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+  }
+});
+
+// #10212: a variable name changes spelling, never the verified IMP ABI.
+test('#10212 current variable names preserve verified Objective-C arguments and returns', async () => {
+  const {BASE} = await import('../helpers/objc-macho-image.mjs');
+  for (const key of ['store', String(BASE), '0x' + BASE.toString(16)]) {
+    const notes = slot => {
+      if (key !== 'store') return {vars:new Map([[key + ':' + slot, 'customer']])};
+      const store = new NoteStore(null);
+      assert.equal(store.setVarName(BASE, slot, 'customer', {save:false}), true);
+      return store;
+    };
+    const set = await verifiedDispatch('setValue:', 'v24@0:8@16', '_objc_msgSend$setValue:', false, {notes:notes('a3')});
+    assert.match(set.pseudocode, /void __Bag_setValue__/);
+    assert.match(set.pseudocode, / setValue:customer\];/);
+    assert.doesNotMatch(set.pseudocode, /return [^;]|unresolved GP|\ba3\b/);
+    const open = await verifiedDispatch('openURL:options:', '@32@0:8@16@24', '_objc_msgSend', true, {notes:notes('a3')});
+    assert.match(open.pseudocode, /id -\[Bag openURL:options:\]/);
+    assert.match(open.pseudocode, /return .*\[self openURL:customer options:a4\]/);
+    const clear = await verifiedDispatch('clear', 'v16@0:8', '_objc_msgSend$removeAllObjects', false, {notes:notes('self')});
+    assert.match(clear.pseudocode, /void __Bag_clear_/);
+    assert.match(clear.pseudocode, /\[customer\[1\] removeAllObjects\];/);
+    assert.match(clear.pseudocode, / removeAllObjects\];/);
+    assert.doesNotMatch(clear.pseudocode, /return [^;]|unresolved GP/);
+  }
+});
+
+test('#10212 a new decimal Map rename supersedes a cached verified signature', async () => {
+  const {BASE} = await import('../helpers/objc-macho-image.mjs');
+  const notes = {vars:new Map([[BASE + ':self', 'receiver'], [BASE + ':a1', 'customer']])};
+  const value = await verifiedDispatch('clear', 'v16@0:8', '_objc_msgSend$removeAllObjects', false, {notes, warm:true});
+  assert.match(value.pseudocode, /void __Bag_clear_\(uint64_t\*customer\)/);
+  assert.match(value.pseudocode, /\[customer\[1\] removeAllObjects\];/);
+  assert.doesNotMatch(value.pseudocode, /\breceiver\b/);
+});
+
+test('#10212 unrelated variable notes preserve the two-register display load', async () => {
+  const {BASE} = await import('../helpers/objc-macho-image.mjs');
+  const notes = new NoteStore(null);
+  notes.setVarName(BASE + 0x800n, 'a3', 'customer', {save:false});
+  const {model, opts} = makeArm64Fixture([
+    {mn:'ldr',ops:'x0, [x0, #8]',word:0xf9400400},
+    {mn:'ret',word:0xd65f03c0},
+  ], {baseAddr:BASE, name:'-[Bag clear]'});
+  model.objcMethod = {returnType:'void', gpArgs:0};
+  const display = {...opts, objcVoidMethod:true, globalDataDisplay:true, allowGeneralObjcWasm:true};
+  const baseline = decompile(model, display);
+  const result = decompile(model, {...display, notes});
+  assert.equal(result.engine, 'wasm');
+  assert.equal(result.pseudocode, baseline.pseudocode);
+  // #10208 projects the incoming pointer to ((uint64_t*)self)[1].
+  assert.match(result.pseudocode, /(?:self|\(\(uint64_t\s*\*\)self\))\[1\];/);
+  const load = extra => verifiedDispatch('clear', 'v16@0:8', null, false, {loadOnly:true, ...extra});
+  const plain = await load({});
+  const renamed = await load({notes});
+  assert.match(renamed.pseudocode, /void __Bag_clear_/);
+  assert.equal(renamed.pseudocode, plain.pseudocode);
+  assert.match(plain.pseudocode, /\[1\];/);
+  assert.match(renamed.pseudocode, /\[1\];/);
+});
+
+// #10212: preserve the evaluated load even when a local variable note
+// selects the generic user-context path instead of the final projection.
+test('#10212 verified void receiver and selector notes keep one memory read', async () => {
+  const {BASE} = await import('../helpers/objc-macho-image.mjs');
+  const load = (notes, warm) => verifiedDispatch('clear', 'v16@0:8', null, false, {notes, warm, loadOnly:true});
+  for (const warm of [false, true]) {
+    const plain = await load(null, warm);
+    assert.match(plain.pseudocode, /\[1\];/);
+    for (const format of ['store', 'decimal', 'hex', 'object', 'hex-object']) {
+      for (const slot of ['unrelated', 'self', 'a1', 'a3', '_cmd']) {
+        const address = slot === 'unrelated' ? BASE + 0x800n : BASE;
+        const name = slot === 'unrelated' ? 'a3' : slot;
+        const key = (format.startsWith('hex') ? '0x' + address.toString(16) : String(address)) + ':' + name;
+        const notes = format === 'store' ? new NoteStore(null) :
+          {vars:format.endsWith('object') ? {[key]:'customer'} : new Map([[key,'customer']])};
+        if (format === 'store') notes.setVarName(address, name, 'customer', {save:false});
+        const result = await load(notes, warm);
+        const label = [format, slot, warm, result.pseudocode].join(' ');
+        assert.equal(result.wasmAccelerated, true, label);
+        const receiver = slot === 'self' || slot === 'a1' ? 'customer' : 'self';
+        const selector = slot === '_cmd' ? 'customer' : '_cmd';
+        assert.ok(result.pseudocode.includes('void __Bag_clear_(id ' + receiver + ', SEL ' + selector + ')'), label);
+        assert.ok(result.pseudocode.replaceAll(' ', '').includes('((uint64_t*)' + receiver + ')[1];'), label);
+        assert.doesNotMatch(result.pseudocode, /return [^;]|\ba3\b/, label);
+        assert.equal(result.pseudocode.match(/\[1\];/g)?.length, 1, label);
+        if (slot === 'a3' || slot === 'unrelated') {
+          assert.doesNotMatch(result.pseudocode, /customer/, label);
+          if (slot === 'unrelated') assert.equal(result.pseudocode, plain.pseudocode, label);
+        }
+      }
+    }
+  }
+});
+
 test('REG-OBJC-RESULT: only object-producing selectors feed a following message', () => {
   const symbolFor = a => a === 0x11000n ? '_objc_msgSend$provider' : a === 0x12000n ? '_objc_msgSend$notify:' : null;
   const { model, opts } = makeArm64Fixture([
@@ -883,4 +1206,137 @@ test('REG-DISPLAY-RENAME: caller aliases appear on cached display without changi
   const plain = await api.decompile(null, opts.addr, {});
   assert.equal(plain.value.pseudocode, decompiler.pseudocode);
   assert.match(plain.value.pseudocode, /sub_11000\(/);
+});
+
+test('#10212 direct automatic WASM honors verified void receiver and selector aliases', async () => {
+  const {BASE} = await import('../helpers/objc-macho-image.mjs');
+  const {model, opts} = makeArm64Fixture([
+    {mn:'ldr',ops:'x0, [x0, #8]',word:0xf9400400},
+    {mn:'ret',word:0xd65f03c0},
+  ], {baseAddr:BASE, name:'-[Bag clear]'});
+  model.objcMethod = {returnType:'void', gpArgs:0, voidReceiver:true};
+  for (const [names, receiver, selector] of [
+    [{self:'customer'}, 'customer', '_cmd'],
+    [{_cmd:'customer'}, 'self', 'customer'],
+    [{_cmd:'self'}, 'a1', 'self'],
+    [{self:'SEL'}, 'SEL_1', '_cmd'],
+    [{a1:'customer'}, 'customer', null],
+    [{a3:'customer'}, 'self', '_cmd'],
+    [{self:'shadow', a1:'customer'}, 'customer', null],
+    [{a2:'action', _cmd:'shadow'}, 'self', 'action'],
+    [{self:'customer', _cmd:'customer'}, 'customer', 'customer_1'],
+    [{a1:'customer', a2:'action', self:'shadow', _cmd:'other'}, 'customer', 'action'],
+  ]) {
+    for (const format of ['store', 'decimal', 'hex']) {
+      const notes = format === 'store' ? new NoteStore(null) : {vars:new Map()};
+      for (const [slot, value] of Object.entries(names)) {
+        if (format === 'store') notes.setVarName(BASE, slot, value, {save:false});
+        else notes.vars.set((format === 'hex' ? '0x' + BASE.toString(16) : String(BASE)) + ':' + slot, value);
+      }
+      const result = decompile(model, {...opts, notes, autoWasm:true, globalDataDisplay:true, allowGeneralObjcWasm:true});
+      const label = [format, JSON.stringify(names), result.pseudocode].join(' ');
+      assert.equal(result.engine, 'wasm', label);
+      assert.equal(result.nativeWasmUserContext, true, label);
+      const param = names.a1 ? 'uint64_t* ' + receiver : 'id ' + receiver;
+      const read = names.a1 ? receiver : '((uint64_t*)' + receiver + ')';
+      assert.ok(result.pseudocode.includes('void __Bag_clear_(' + param + (selector ? ', SEL ' + selector : '') + ')'), label);
+      assert.ok(result.pseudocode.replaceAll(' ', '').includes(read + '[1];'), label);
+      assert.equal(result.pseudocode.match(/\[1\]/g)?.length, 1, label);
+      assert.doesNotMatch(result.pseudocode, /return [^;]|\bshadow\b|\bother\b/, label);
+    }
+  }
+});
+
+test('#10212 manual non-void IMP display honors physical receiver and selector names', async () => {
+  const {BASE} = await import('../helpers/objc-macho-image.mjs');
+  const notes = new NoteStore(null);
+  notes.setVarName(BASE, 'a1', 'customer', {save:false});
+  const last = await verifiedDispatch('last', '@16@0:8', '_objc_msgSend$lastObject', false, {notes, warm:true});
+  assert.equal(last.wasmAccelerated, true);
+  assert.match(last.pseudocode, /id -\[Bag last\]\([^)]*\bcustomer\b/);
+  assert.match(last.pseudocode, /\b(v\d+) = customer\[1\];\s*return \[\1 lastObject\];/);
+  assert.doesNotMatch(last.pseudocode, /\b(?:self|shadow|other)\b/);
+
+  // ADD uses both hidden arguments, so the native signature includes X1.
+  for (const [slot, value] of [['self','shadow'], ['a2','selName'], ['_cmd','other']]) {
+    notes.setVarName(BASE, slot, value, {save:false});
+  }
+  const {model, opts} = makeArm64Fixture([
+    {mn:'add',ops:'x0, x0, x1',word:0x8b010000},
+    {mn:'ret',word:0xd65f03c0},
+  ], {baseAddr:BASE, name:'-[Bag last]'});
+  model.objcMethod = {returnType:'id', gpArgs:0};
+  const result = decompile(model, {...opts, notes, globalDataDisplay:true, allowGeneralObjcWasm:true});
+  assert.equal(result.engine, 'wasm');
+  assert.match(result.pseudocode, /-\[Bag last\]\([^)]*\bcustomer, [^)]*\bselName\)/);
+  assert.match(result.pseudocode, /customer \+ selName/);
+  assert.doesNotMatch(result.pseudocode, /\b(?:self|_cmd|shadow|other)\b/);
+});
+
+test('#10212 manual IMP display reserves an explicit argument name before assigning hidden aliases', () => {
+  for (const [slot, word, source, fallback] of [
+    ['self', 0x8b020000, 'x0', 'a1'],
+    ['_cmd', 0x8b020020, 'x1', 'a2'],
+  ]) {
+    const {model, opts} = makeArm64Fixture([
+      {mn:'add',ops:'x0, ' + source + ', x2',word},
+      {mn:'ret',word:0xd65f03c0},
+    ], {name:'-[Bag update:]'});
+    const notes = {vars:new Map([['0x10000:a3',slot]])};
+    const result = decompile(model, {...opts, notes, globalDataDisplay:true, allowGeneralObjcWasm:true});
+    assert.equal(result.engine, 'wasm');
+    assert.ok(result.pseudocode.includes('return ' + fallback + ' + ' + slot + ';'), result.pseudocode);
+    assert.ok(!result.pseudocode.includes(slot + ' + ' + slot), result.pseudocode);
+  }
+});
+
+test('#10212 a manual receiver fallback does not take another argument’s explicit name', () => {
+  const {model, opts} = makeArm64Fixture([
+    {mn:'add',ops:'x0, x0, x2',word:0x8b020000},
+    {mn:'add',ops:'x0, x0, x3',word:0x8b030000},
+    {mn:'ret',word:0xd65f03c0},
+  ], {name:'-[Bag update:by:]'});
+  const notes = {vars:new Map([['0x10000:a3','self'], ['0x10000:a4','a1']])};
+  const result = decompile(model, {...opts, notes, globalDataDisplay:true, allowGeneralObjcWasm:true});
+  assert.equal(result.engine, 'wasm');
+  assert.match(result.pseudocode, /\ba1_1 \+ self\b/);
+  assert.match(result.pseudocode, /\+ a1;/);
+});
+
+test('#10212 manual IMP renames keep distinct physical operands', () => {
+  const {model, opts} = makeArm64Fixture([
+    {mn:'add',ops:'x0, x0, x2',word:0x8b020000},
+    {mn:'ret',word:0xd65f03c0},
+  ], {name:'-[Bag update:]'});
+  for (const [names, left, right] of [
+    [{a1:'a3'}, 'a3', 'a3_1'],
+    [{a1:'buyer', self:'shadow', a3:'buyer'}, 'buyer', 'buyer_1'],
+    [{a3:'buyer', self:'shadow', a1:'buyer'}, 'buyer', 'buyer_1'],
+    [{a1:'a3', a3:'self'}, 'a3', 'self'],
+  ]) {
+    const notes = {vars:new Map(Object.entries(names).map(([key, value]) => ['0x10000:' + key, value]))};
+    const result = decompile(model, {...opts, notes, globalDataDisplay:true, allowGeneralObjcWasm:true});
+    assert.equal(result.engine, 'wasm');
+    assert.ok(result.pseudocode.includes('(uint64_t ' + left + ', uint64_t a2, uint64_t ' + right + ')'), result.pseudocode);
+    assert.ok(result.pseudocode.includes('return ' + left + ' + ' + right + ';'), result.pseudocode);
+  }
+});
+
+test('#10212 manual IMP renames leave unary message selectors intact', async () => {
+  const {BASE} = await import('../helpers/objc-macho-image.mjs');
+  const notes = new NoteStore(null);
+  notes.setVarName(BASE, 'a1', 'customer', {save:false});
+  const last = await verifiedDispatch('last', '@16@0:8', '_objc_msgSend$self', false, {notes});
+  assert.equal(last.wasmAccelerated, true);
+  assert.match(last.pseudocode, /\b(v\d+) = customer\[1\];\s*return \[\1 self\];/);
+});
+
+test('#10212 manual IMP renames leave keyword message selectors intact', async () => {
+  const {BASE} = await import('../helpers/objc-macho-image.mjs');
+  const notes = new NoteStore(null);
+  notes.setVarName(BASE, 'a1', 'customer', {save:false});
+  notes.setVarName(BASE, 'a3', 'item', {save:false});
+  const update = await verifiedDispatch('update:', '@24@0:8@16', '_objc_msgSend$self:', false, {notes});
+  assert.equal(update.wasmAccelerated, true);
+  assert.match(update.pseudocode, /\b(v\d+) = customer\[1\];\s*return \[\1 self:item\];/);
 });

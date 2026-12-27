@@ -331,6 +331,7 @@ static const hex_known_sigs::KnownSig* lookup_known_sig_by_name(const LibraryNam
 }
 
 struct UserCtxProtoLookupState {
+  bool display = false;
   const hex::decompiler::UserDecompileContext* uctx = nullptr;
   hex::abi::TypeDesc arg_buf[HEX_USER_CTX_MAX_CALL_PROTO_ARGS];
 };
@@ -394,10 +395,37 @@ static bool resolve_user_ctx_call_proto(
       (pe->arg_count == 0u ||
        (pe->arg_count == 1u && pe->arg_kinds[0] == hex_known_sigs::PK_UINT64)) &&
       pe->ret_kind == hex_known_sigs::RET_UINT64 && sym &&
-      !hex::decompiler::ir::objc_msgsend_stub_selector(sym).empty()) {
+      (!hex::decompiler::ir::objc_msgsend_stub_selector(sym).empty() ||
+       // REG-SELREF: a forwarded X0 makes the scan stop before LDR X1
+       // even for plain objc_msgSend. Let SSA check the actual selector
+       // slot (decompile-engine-field, test_objc_dispatch_display_native).
+       (st->display && st->uctx->selref_count &&
+        (hex::StringView(sym) == "_objc_msgSend" || hex::StringView(sym) == "objc_msgSend")))) {
     return false;
   }
 
+  // #10212 (test_objc_dispatch_display_native): FMOV D0,#1.0
+  // before B objc_msgSend$update: is only a caller observation. The
+  // forwarded X0 receiver must remain available to untyped SSA lowering.
+  if (st->display && sym && pe && pe->proto_flags == kCallProtoInferred && !pe->leaf_evidence &&
+      pe->arg_count == 1u && pe->arg_kinds[0] == hex_known_sigs::PK_DOUBLE &&
+      pe->ret_kind == hex_known_sigs::RET_UINT64) {
+    const auto sel = hex::decompiler::ir::objc_msgsend_stub_selector(sym);
+    if (!sel.empty() && sel.find(':') == sel.size() - 1u) return false;
+  }
+
+  // REG-FOUNDATION-ARITY (test_objc_dispatch_display_native): X3 from
+  // application:didFinishLaunchingWithOptions: is not a fourth argument
+  // to this Foundation API. Only refine the caller's speculative GP prefix.
+  if (st->display && pe && pe->proto_flags == kCallProtoInferred && !pe->leaf_evidence &&
+      pe->arg_count == 4u && sym && (hex::StringView(sym) == "_NSSearchPathForDirectoriesInDomains" ||
+                                    hex::StringView(sym) == "NSSearchPathForDirectoriesInDomains")) {
+    for (unsigned i = 0; i < 4u; ++i)
+      if (pe->arg_kinds[i] != hex_known_sigs::PK_UINT64) return fill_proto_from_entry(st, pe, out);
+    auto hint = *pe;
+    hint.arg_count = 3u;
+    return fill_proto_from_entry(st, &hint, out);
+  }
   // Fallback to caller-inferred prototype (proto_flags bit 1 set).
   if (pe) {
     return fill_proto_from_entry(st, pe, out);
@@ -477,6 +505,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   v2_in.abi_variant = abi_variant;
   v2_in.swift_abi = is_swift;
   UserCtxProtoLookupState proto_state{};
+  proto_state.display = !(emit_flags & HEX_EMIT_FLAG_RECOMPILE_C);
   hex::decompiler::ir::SsaCallProtoLookup proto_lookup{};
   if (uctx_ptr) {
     proto_state.uctx = uctx_ptr;

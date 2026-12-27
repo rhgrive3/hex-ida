@@ -664,6 +664,35 @@ static void test_empty_and_long_label_display() {
   }
 }
 
+// #10212: a later user/TIL name outranks an implicit ObjC alias.
+static void test_objc_alias_priority() {
+  for (const char* alias : {"self", "_cmd"}) for (bool local : {true, false}) for (bool user : {true, false}) {
+    IrBuilder b;
+    const auto x0 = b.param(reg_slot_gp(0), 64u);
+    b.param(reg_slot_gp(1), 64u);
+    b.param(reg_slot_gp(2), 64u);
+    b.add(OP_MEM_LOAD, 64u, x0, kNoVal, kNoVal, 0, 0, kSlotStackBase);
+    UserDecompileContext ctx{};
+    ctx.reset();
+    TilSymbolTable til{};
+    const TilLocalName var{kSlotStackBase, alias, 4};
+    const TilParamName param{3, alias, 4};
+    if (user) CHECK(ctx.add_var_rename(local ? "v1" : "a3", 2, alias, 4) == HEX_OK);
+    else if (local) { til.local_names = &var; til.local_name_count = 1; }
+    else { til.param_names = &param; til.param_name_count = 1; }
+    IrNamingConfig cfg{};
+    cfg.objc_method = true;
+    IrVarNameEntry vars[4]{};
+    IrNameTable table{};
+    table.vars = vars;
+    table.var_cap = 4;
+    assign_ir_names(b.insts, b.count, &ctx, &til, &cfg, &table);
+    CHECK(!std::strcmp(vars[local ? 3 : 2].final_name, alias));
+    CHECK(!std::strcmp(vars[0].final_name, *alias == 's' ? "a1" : "self"));
+    CHECK(!std::strcmp(vars[1].final_name, *alias == 's' ? "_cmd" : "a2"));
+  }
+}
+
 static void test_ida_naming_user_ctx_til_and_collisions() {
   IrBuilder b;
   // Intentionally insert params out of ABI order (x1 before x0) to test deterministic ABI sorting.
@@ -1416,6 +1445,7 @@ int main() {
   test_declaration_and_selector_names();
   test_empty_and_long_label_display();
   test_sanitized_symbol_collisions();
+  test_objc_alias_priority();
   test_ida_naming_user_ctx_til_and_collisions();
   test_objc_and_swift_lowering();
   test_two_run_determinism();

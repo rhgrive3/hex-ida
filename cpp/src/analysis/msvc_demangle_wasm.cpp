@@ -316,6 +316,12 @@ class string {
 
 }  // namespace std
 
+// REG-MSVC-OUTPUT-ABI: an unoptimized native link can select the Itanium
+// OutputBuffer constructor for ?func@@YAHH@Z, overwriting the smaller
+// Microsoft buffer. Isolate the freestanding utility namespace, including
+// vendored forward declarations (test_demangler_engine_native, ASan -O0).
+#define itanium_demangle hex_msvc_utility
+
 // Pre-define LLVM Demangle headers with our freestanding OutputBuffer + StringViewExtras
 #define LLVM_DEMANGLE_DEMANGLECONFIG_H
 #define DEMANGLE_STRINGVIEW_H
@@ -652,6 +658,7 @@ private:
 } // namespace llvm
 
 #include "../../third_party/llvm-demangle/MicrosoftDemangle.cpp"
+#undef itanium_demangle
 
 extern "C" __attribute__((weak)) void hex_demangle_reset_swift_arena(void);
 extern "C" __attribute__((weak)) bool hex_demangle_swift_arena_oom(void);
@@ -682,7 +689,18 @@ static bool is_msvc_nesting_safe(const uint8_t* p, uint32_t len) {
     return j < len && p[j] == '@' ? j : start;
   };
 
+  // REG-MSVC-NAMED-ARG: ?f@@YAXV<160 P's>@@@Z has one class argument.
+  // In a simple global cdecl void function the first tag requires a type
+  // name. Skip just its identifier, keeping later PA chains budgeted.
+  // See check_part3_demanglers in test_demangler_engine_native.cpp.
+  const uint32_t end_name = len && p[0] == '?' ? name_end(1u) : 1u;
+  uint32_t named_arg = 0u;
+  if (end_name > 1u && end_name + 6u < len && p[end_name + 1u] == '@' &&
+      p[end_name + 2u] == 'Y' && p[end_name + 3u] == 'A' && p[end_name + 4u] == 'X' &&
+      (p[end_name + 5u] == 'V' || p[end_name + 5u] == 'U' || p[end_name + 5u] == 'T'))
+    named_arg = end_name + 6u;
   for (uint32_t i = 0u; i < len; ++i) {
+    if (named_arg && i == named_arg) i = name_end(i);
     const uint8_t c = p[i];
     if (c == '?' && i + 1u < len && p[i + 1u] == '$') {
       ++tmpl_depth;

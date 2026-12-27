@@ -711,9 +711,11 @@ export function decodeRegUsage(w) {
     if (rn < 31) {
       u.gpRead = (u.gpRead | (1 << rn)) >>> 0;
       u.gpBaseRead = (u.gpBaseRead | (1 << rn)) >>> 0;
-      if (((w >>> 11) & 1) !== 0) u.gpWrite = (u.gpWrite | (1 << rn)) >>> 0;
+      // REG-AUTH-WB: LDRAA X1,[X0,#8]! writes X0 unless overlapping (part3-c2).
+      if (w & 0x800) addGpW(rn, true);
     }
     addGpW(rt, true);
+    if ((w & 0x800) && rn === 0 && rt === 0) u.retWriteKind = 0;
     return u;
   }
 

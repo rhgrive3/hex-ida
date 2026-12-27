@@ -1188,7 +1188,9 @@ export const STANDARD_C_POSIX_DECLARED = new Set([
   'csqrt', 'csqrtf', 'csqrtl', 'cexp', 'cexpf', 'cexpl',
   'clog', 'clogf', 'clogl', 'cpow', 'cpowf', 'cpowl',
   'csin', 'csinf', 'csinl', 'ccos', 'ccosf', 'ccosl', 'ctan', 'ctanf', 'ctanl',
-  'casin', 'cacos', 'catan', 'csinh', 'ccosh', 'ctanh', 'casinh', 'cacosh', 'catanh',
+  'cacos', 'cacosh', 'casin', 'casinh', 'catan', 'catanh', 'ccosh', 'csinh', 'ctanh',
+  'cacosf', 'cacoshf', 'casinf', 'casinhf', 'catanf', 'catanhf', 'ccoshf', 'csinhf', 'ctanhf',
+  'cacosl', 'cacoshl', 'casinl', 'casinhl', 'catanl', 'catanhl', 'ccoshl', 'csinhl', 'ctanhl',
   // <netdb.h>
   'gethostbyname', 'gethostbyaddr', 'getaddrinfo', 'freeaddrinfo',
   'gai_strerror', 'getservbyname', 'getprotobyname',
@@ -2001,16 +2003,30 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'bcmp': [2, 3, 0, 8, -1],
   'cabsl': [3, 0, 2, 8, -1],
   'cacos': [3, 0, 2, 8, -1],
+  'cacosf': [3, 0, 2, 8, -1],
+  'cacosl': [3, 0, 2, 8, -1],
   'cacosh': [3, 0, 2, 8, -1],
+  'cacoshf': [3, 0, 2, 8, -1],
+  'cacoshl': [3, 0, 2, 8, -1],
   'cargl': [3, 0, 2, 8, -1],
   'casin': [3, 0, 2, 8, -1],
+  'casinf': [3, 0, 2, 8, -1],
+  'casinl': [3, 0, 2, 8, -1],
   'casinh': [3, 0, 2, 8, -1],
+  'casinhf': [3, 0, 2, 8, -1],
+  'casinhl': [3, 0, 2, 8, -1],
   'catan': [3, 0, 2, 8, -1],
+  'catanf': [3, 0, 2, 8, -1],
+  'catanl': [3, 0, 2, 8, -1],
   'catanh': [3, 0, 2, 8, -1],
+  'catanhf': [3, 0, 2, 8, -1],
+  'catanhl': [3, 0, 2, 8, -1],
   'cbrtl': [3, 0, 1, 8, -1],
   'ccos': [3, 0, 2, 8, -1],
   'ccosf': [3, 0, 2, 8, -1],
   'ccosh': [3, 0, 2, 8, -1],
+  'ccoshf': [3, 0, 2, 8, -1],
+  'ccoshl': [3, 0, 2, 8, -1],
   'ccosl': [3, 0, 2, 8, -1],
   'ceill': [3, 0, 1, 8, -1],
   'cexp': [3, 0, 2, 8, -1],
@@ -2039,6 +2055,8 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'csin': [3, 0, 2, 8, -1],
   'csinf': [3, 0, 2, 8, -1],
   'csinh': [3, 0, 2, 8, -1],
+  'csinhf': [3, 0, 2, 8, -1],
+  'csinhl': [3, 0, 2, 8, -1],
   'csinl': [3, 0, 2, 8, -1],
   'csqrt': [3, 0, 2, 8, -1],
   'csqrtf': [3, 0, 2, 8, -1],
@@ -2046,6 +2064,8 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'ctan': [3, 0, 2, 8, -1],
   'ctanf': [3, 0, 2, 8, -1],
   'ctanh': [3, 0, 2, 8, -1],
+  'ctanhf': [3, 0, 2, 8, -1],
+  'ctanhl': [3, 0, 2, 8, -1],
   'ctanl': [3, 0, 2, 8, -1],
   'difftime': [3, 2, 0, 8, -1],
   'div': [2, 2, 0, 8, -1],
@@ -3535,6 +3555,9 @@ function scanArm64EntryArgRegsJs(bytes) {
           (w & 0x3ffffc00) === 0x38bfc000 || ((w & 0xbffffc00) >>> 0) === 0x99c00800) {
         markReadInt(rn);
         if (lse) markReadInt(rm);
+        // REG-AUTH-WB (part3-c2): indexed LDAPR and LDRAA/B update the base.
+        if (((w & 0xbffffc00) >>> 0) === 0x99c00800 ||
+            ((w & 0xff200c00) >>> 0) === 0xf8200c00) markWriteInt(rn);
         markWriteInt(rd);
         decoded += 1;
         continue;
@@ -8606,6 +8629,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain, autoWasm) 
   }
   const hasAnyOpts = Boolean(
     (autoWasm && userOverlayOpts.functionPrototype?.returnType)
+    || userOverlayOpts.objcMethod != null
     || userOverlayOpts.objcSyntax === 'c'
     || userOverlayOpts.beginner === true
     || (userOverlayOpts.cxxEvidence && typeof userOverlayOpts.cxxEvidence === 'object')
@@ -8659,6 +8683,14 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain, autoWasm) 
   if (userOverlayOpts.objcSyntax === 'c') flags |= 1;
   if (userOverlayOpts.beginner === true) flags |= 2;
   const arm64 = domain === 'decompile';
+  // #10212: verified explicit GP arguments occupy X2..X7. Do not use
+  // a selector's colon count for this (decompile-engine-field.test.mjs).
+  const method = arm64 && !userOverlayOpts.functionPrototype ? userOverlayOpts.objcMethod : null;
+  if (Number.isInteger(method?.gpArgs) && method.gpArgs > 0 && method.gpArgs <= 6)
+    flags |= method.gpArgs << 16;
+  // #10212 (decompile-engine-field): a local rename routes v16@0:8
+  // through the generic context. Zero known GP slots alone cannot prove it.
+  if (method?.voidReceiver && method.returnType === 'void' && method.gpArgs === 0) flags |= 1 << 19;
   const evidence = userOverlayOpts.cxxEvidence;
   const receiverIndex = arm64 ? scopedArm64ReceiverIndex(evidence, addrBig) : null;
   const cxx = arm64 ? (receiverIndex == null ? null : evidence)
@@ -8699,7 +8731,9 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain, autoWasm) 
 
   const notes = userOverlayOpts.notes && typeof userOverlayOpts.notes === 'object' ? userOverlayOpts.notes : null;
   let funcNameOverride = '';
-  let retTypeOverride = autoWasm ? sanitizeType(userOverlayOpts.functionPrototype?.returnType) : '';
+  // #10212: a verified v16@0:8 tail must still evaluate the call (decompile-engine-field).
+  let retTypeOverride = (autoWasm && sanitizeType(userOverlayOpts.functionPrototype?.returnType)) ||
+    (method?.returnType === 'id' || method?.returnType === 'void' ? method.returnType : '');
   const typeRows = autoWasm || (!notes && arm64) || supportsTypeBatch(ex) ? [] : null;
   const syncedTypePairs = typeRows ? null : [];
   const explicitlyBoundVars = typeRows ? null : new Set();
@@ -9044,6 +9078,39 @@ function* directArm64Targets(words, base) {
   }
 }
 
+// REG-SELREF: marshal verified selectors and CFStrings as a single bounded
+// batch. Reject truncated names and leave X1 unresolved (decompile-engine-field).
+function installObjcSlots(ex, refs) {
+  if (!Array.isArray(refs) || refs.length > 32 || !refs.length ||
+      typeof ex.hex_engine_user_ctx_set_objc_slots !== 'function') return false;
+  const selectors = refs.filter(s => s?.kind === 'selector');
+  const strings = refs.filter(s => s?.kind === 'cfstring' && typeof s.name === 'string' &&
+    s.name.length < 128 && !/[^ -~]/.test(s.name) && !s.name.includes('*/'));
+  const records = [...selectors, ...strings];
+  if (!records.length) return true;
+  const stride = 136;
+  const size = records.length * stride;
+  const ptr = allocEngineScratch(ex, size);
+  if (!ptr) return false;
+  const view = new DataView(ex.memory.buffer, ptr, size);
+  const bytes = new Uint8Array(ex.memory.buffer, ptr, size);
+  bytes.fill(0);
+  for (let i = 0; i < records.length; i++) {
+    const slot = records[i];
+    if (typeof slot.address !== 'bigint' ||
+        BigInt.asUintN(64, slot.address) !== slot.address || typeof slot.name !== 'string' ||
+        slot.name.length >= 128 || slot.name.includes('\0')) return false;
+    const encoded = textEncoder.encode(slot.name);
+    if (encoded.length >= 128) return false;
+    view.setBigUint64(i * stride, slot.address, true);
+    bytes.set(encoded, i * stride + 8);
+  }
+  // A malformed optional slot invalidates the batch, but the native
+  // engine can still display the unresolved call (REG-SELREF).
+  const status = ex.hex_engine_user_ctx_set_objc_slots(ptr, size, selectors.length);
+  return status === HEX_OK || status === HEX_ERR_INVALID_ARG;
+}
+
 function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence, caller) {
   if (!evidence || words.length > 4096 || !(fileBytes instanceof Uint8Array) || fileBytes.length < 64) return null;
   const segs = parseElf64LoadSegments(fileBytes, true);
@@ -9295,9 +9362,14 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
     let cleanupOk = true;
     try {
       if (!renamed) installRodata();
-      userCtxState = deferUserOverlayToJs
-        ? { active: false, synced: false, dirty: false, namedAddrs: new Set() }
-        : syncUserContextToWasm(ex, userOverlayOpts, baseAddr, 'decompile', autoWasm);
+      // #10212 (decompile-engine-field): a rename on another function
+      // can defer the manual overlay. Sync verified IMP evidence separately
+      // so the native call still sees its return and forwarded registers.
+      const nativeContext = !deferUserOverlayToJs ? userOverlayOpts
+        : displayGlobals && !functionPrototype && !userOverlayOpts.cxxEvidence && userOverlayOpts.objcMethod
+          ? {objcMethod:userOverlayOpts.objcMethod} : null;
+      userCtxState = syncUserContextToWasm(ex, nativeContext, baseAddr, 'decompile', autoWasm);
+      if (deferUserOverlayToJs) userCtxState.synced = false;
       if (autoWasm && !userCtxState.synced) autoWasmRequired('user_context', 'native_overlay');
       // A rejected manual overlay clears all native names. Resolve the
       // skipped addresses only then, before allocating caller memory.
@@ -9450,6 +9522,10 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
             }
           }
         }
+        if (displayGlobals && userCtxState.dirty && !ilp32 && pointerSizeBytes !== 4 &&
+            !isSwiftAbiCall && userOverlayOpts?.objcDisplaySlots?.length &&
+            !installObjcSlots(ex, userOverlayOpts.objcDisplaySlots) && autoWasm)
+          autoWasmRequired('user_context', 'selector_refs');
       }
       // REG-ELF-DISPLAY-STRINGS: the native display pass checks the file
       // mapping, object and relocation evidence. Older engines keep addresses.

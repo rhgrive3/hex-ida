@@ -3,7 +3,7 @@ import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../anal
 import { buildOverlay } from '../../narrate.js';
 import { getEngineMode, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
 import { decompile, extractArm64Words } from '../../decompile.js';
-import { displayAliases } from '../../decompiler/wasm-user-overlay.js';
+import { displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
 import { signedLowReturnWidth } from '../../decompiler/linked-arm64-display.js';
 import { decompileOffThread, isReducedDecompileResult } from '../../platform/decompile-rpc.js';
 import { irFor } from '../../ir.js';
@@ -14,6 +14,7 @@ import { withCxxReturnedMemberPreference } from './cxx-semantic-preference.js';
 import { jevShortlist } from '../../pinpoint.js';
 import { buildCTranslationUnit } from './translation-unit.js';
 import { inferFunctionTypes, objcDeclaration, objcDisplaySignature } from '../../types.js';
+import { loadDataSlots } from '../../decompiler/data-slots.js';
 import { resolveABIPlugin } from '../../targets/abi/index.js';
 import { riscvAbiFromElfFlags } from '../../targets/abi/riscv-lp64.js';
 import { X86_SEMANTIC_FUNCTION_MAX_DECODE_BYTES } from '../../targets/architecture/x86_64/semantic-function-contract.js';
@@ -420,23 +421,6 @@ function linkedDwarfCallEvidence(app, address, insns) {
     if (++count === 32) break;
   }
   return count ? entries : null;
-}
-
-function hasUserFuncNotesOverlay(notes, address) {
-  if (!notes || address == null) return false;
-  let decPrefix = null;
-  try { decPrefix = BigInt(address).toString() + ':'; } catch { decPrefix = null; }
-  if (decPrefix && notes.vars instanceof Map) {
-    for (const k of notes.vars.keys()) {
-      if (typeof k === 'string' && k.startsWith(decPrefix)) return true;
-    }
-  }
-  if (decPrefix && notes.types instanceof Map) {
-    for (const k of notes.types.keys()) {
-      if (typeof k === 'string' && k.startsWith(decPrefix)) return true;
-    }
-  }
-  return false;
 }
 
 function notesOverlayCacheKey(notes) {
@@ -1957,6 +1941,34 @@ function installRoutes(app, directFetch) {
   }
 }
 
+// REG-SELREF (decompile-engine-field): read only complete slot candidates.
+// The IR call snapshot decides whether X1 actually loads a selector.
+async function objcSlotsForDisplay(app, model, signal) {
+  const file = app?.backend?.file ?? storeValue(app, 'file');
+  const slice = Number(storeValue(app, 'sliceIndex') ?? 0);
+  if (typeof file?.slice !== 'function' || !Number.isSafeInteger(slice) || slice < 0 ||
+      !Array.isArray(model?.addressRefs)) return null;
+  if (!model.calls?.length && model.instructions?.at(-1)?.mn !== 'b') return null;
+  const addresses = new Set();
+  for (const ref of model.addressRefs) {
+    if (typeof ref?.addr === 'bigint' && !ref.value?.partial && !ref.value?.page)
+      addresses.add(ref.addr);
+    if (addresses.size >= 32) break;
+  }
+  if (!addresses.size) return null;
+  try {
+    const slots = await loadDataSlots(file, slice, addresses, {signal});
+    throwIfAborted(signal);
+    // Leave oversized and unaligned entries as ordinary memory loads.
+    return [...slots.values()].filter(slot => !(slot.address & 7n) && slot.name.length < 128 &&
+      (slot.kind === 'selector' || slot.kind === 'cfstring'));
+  } catch (error) {
+    throwIfAborted(signal);
+    if (error?.name === 'AbortError') throw error;
+    return null;
+  }
+}
+
 export function createAppAnalysisQueryAdapter(app) {
   const existingFetch = typeof app?._fetchFunctionModel === 'function' ? app._fetchFunctionModel : null;
   const directFetch = existingFetch?.[QUERY_ROUTED_FETCH] ?? (existingFetch ? existingFetch.bind(app) : null);
@@ -2693,7 +2705,7 @@ export function createAppAnalysisQueryAdapter(app) {
       let displayDeclaration = null;
       const publish = (value, completeness = null, status = {}) => {
         const { value:published, withheld, unexpected } = publicDecompilerProjection(
-          displayDeclaration ? objcDisplaySignature(value, displayDeclaration) : value,
+          displayDeclaration?.types ? objcDisplaySignature(value, displayDeclaration) : value,
         );
         const valueCompleteness = completenessOf(value, 'complete');
         const baseCompleteness = completeness != null
@@ -2791,7 +2803,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const fallbackProto = address == null ? null : (app?.symbols?.functionPrototypeAt?.(address) ?? null);
       const functionPrototype = address == null ? null : resolveUserFunctionPrototype(app?.notes?.types, address, fallbackProto);
       if (globalDisplay && !functionPrototype && !startPatchSize && address != null && requestedObjcSyntax !== 'c') {
-        displayDeclaration = objcDeclaration(app, address);
+        displayDeclaration = objcDeclaration(app, address, {allowReturnOnly:true});
       }
       // REG-OBJC-VOID-IMP (global-data-display.test.mjs): a cached integer
       // signature can predate the method index. Only a unique, verified IMP
@@ -2802,8 +2814,19 @@ export function createAppAnalysisQueryAdapter(app) {
         && displayDeclaration.name === app?.symbols?.nameAt?.(address)
         && !hasUserFuncNotesOverlay(app?.notes, address);
       let rebuildCacheMeta = null;
+      // REG-OBJC-DISPATCH: an earlier machine-width projection may
+      // predate the IMP index (decompile-engine-field.test.mjs).
+      // #10212 (decompile-engine-field): renaming a3 on setValue:
+      // changes its spelling only. Keep the verified IMP return and X2
+      // while respecting explicit type overrides.
+      const methodName = globalDisplay && address != null && !startPatchSize && requestedObjcSyntax !== 'c' &&
+        result?.value?.model?.startAddress === address && !hasUserFuncNotesOverlay({types:app?.notes?.types}, address)
+        ? app?.symbols?.nameAt?.(address) : null;
+      const voidTwoRegisterMethod = displayDeclaration?.returnType === 'void' && displayDeclaration.types?.length === 2;
+      const methodDisplay = /^[-+]\[.+ .+\]$/.test(methodName ?? '');
       if (
         cachedDecompiler
+        && !methodDisplay
         && (
           requestedObjcSyntax == null
           || normalizeObjcSyntax(cachedDecompiler.objcSyntax) === requestedObjcSyntax
@@ -2880,7 +2903,11 @@ export function createAppAnalysisQueryAdapter(app) {
       const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
         ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${globalDisplay}|${displayDeclaration?.encoding ?? ''}|${objcVoidMethod}|${postCxxKey}`
         : null;
-      const decCache = app ? (app.__hexDecompileCache ||= new Map()) : null;
+      // #10212 (decompile-engine-field): plain Maps have no revision.
+      // A cached IMP from before a rename must not hide the new spelling.
+      const unversionedNotes = displayDeclaration && app?.notes?._revCounter == null &&
+        hasUserFuncNotesOverlay(app?.notes, address);
+      const decCache = app && !unversionedNotes ? (app.__hexDecompileCache ||= new Map()) : null;
       if (cacheKey && decCache?.has(cacheKey)) {
         const cached = decCache.get(cacheKey);
         decCache.delete(cacheKey);
@@ -2892,7 +2919,20 @@ export function createAppAnalysisQueryAdapter(app) {
         ? linkedDwarfCallEvidence(app, address, result.value.model.instructions) : null;
       const callInputs = storageDisplay && startPatchSize === 0
         ? await linkedCallInputs(result.value.model, options.signal) : null;
-      const projection = await decompileOffThread(result.value.model, {
+      const objcDisplaySlots = globalDisplay && !startPatchSize && !options.fileBytes && !options.ir &&
+          !voidTwoRegisterMethod && requestedObjcSyntax !== 'c' && formatOf(app) === 'macho'
+        ? await objcSlotsForDisplay(app, result.value.model, options.signal) : null;
+      // #10212 (decompile-engine-field): an untouched D0 in update:
+      // is not evidence for X2. Propagate the verified return independently
+      // and only forward arguments for a complete GP declaration.
+      const objcMethod = methodDisplay && displayDeclaration?.name === methodName &&
+          !result.value.model.functionPrototype && !options.ir && !options.fileBytes
+        ? {returnType:displayDeclaration.returnType, gpArgs:displayDeclaration.types ? displayDeclaration.types.length - 2 : 0,
+           voidReceiver:displayDeclaration.encoding === 'v16@0:8'}
+        : null;
+      const displayModel = objcDisplaySlots?.length || objcMethod
+        ? {...result.value.model, objcDisplaySlots, objcMethod} : result.value.model;
+      const projection = await decompileOffThread(displayModel, {
         ...(callInputs ? { linkedCallInputs:callInputs } : {}),
         ...imageOptions,
         ...archOptions,

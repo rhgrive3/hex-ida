@@ -2110,7 +2110,7 @@ static bool scan_line_code_state(
     uint8_t* mask_out,
     OutBuf* code_buf,
     Str* code_only_out,
-    bool* next_block_out) {
+    bool* next_block_out, bool* open_quote = nullptr) {
   uint32_t m = code_buf ? code_buf->mark() : 0;
   bool in_block = init_block;
   char in_quote = 0;
@@ -2159,6 +2159,7 @@ static bool scan_line_code_state(
   if (code_buf && code_buf->oom) return false;
   if (code_only_out && code_buf) *code_only_out = code_buf->slice_from(m);
   if (next_block_out) *next_block_out = in_block;
+  if (open_quote) *open_quote = in_quote != 0;
   return true;
 }
 
@@ -3365,6 +3366,89 @@ static bool run_apple_swift_pass(
     prev_bc = match_braceless_ctrl(trimmed_code);
     prev_label = match_apple_label_line(trimmed_code);
     out_lines[olen++] = wl_with_text(lines[i], cur);
+  }
+
+  // REG-ARC-EXTERN: sub_10056AB04 loses _objc_release(v1) during ARC
+  // folding. Remove only standalone ARC declarations in a complete batch.
+  // Any other mention (even an address use) keeps the declaration.
+  // See clean-view.test.mjs and test_demangler_engine_native.cpp.
+  // Clean View passes the whole function even with APPLE_LINE_BY_LINE.
+  // A stream fragment without its closing brace cannot prove non-use.
+  uint32_t end = olen;
+  while (end && !str_trim(wl_str(out_lines[end - 1u])).n) --end;
+  // #10212 (clean-view, test_demangler_engine_native): a final inner
+  // brace is not a function boundary. Recognize just the generated
+  // preamble and one balanced body. Token pasting or line splicing
+  // can refer to an extern without spelling its name on any one row.
+  uint32_t preamble_end = 0;
+  auto complete_function = [&]() {
+    bool block = false;
+    uint32_t depth = 0;
+    bool signature = false;
+    auto* mask = reinterpret_cast<uint8_t*>(tmp_mem);
+    for (uint32_t j = 0; j < end; ++j) {
+      const Str line = str_trim(wl_str(out_lines[j]));
+      if (!line.n) continue;
+      if (line.n > tmp_cap || line.p[line.n - 1u] == '\\' ||
+          str_find_c(line, "\n") >= 0 || str_find_c(line, "\r") >= 0) return false;
+      if (!signature && str_eq_c(line, "#include <stdint.h>")) continue;
+      // #10212 (test_demangler_engine_native): trigraph splicing,
+      // digraph braces and raw strings can hide a reference or the end
+      // of the body from this line lexer. Keep the extern in those cases.
+      if (str_find_c(line, "#") >= 0 || str_find_c(line, "%:") >= 0 ||
+          str_find_c(line, "??") >= 0 || str_find_c(line, "<%") >= 0 ||
+          str_find_c(line, "%>") >= 0 || str_find_c(line, "R\"") >= 0) return false;
+      if (!signature) {
+        if (str_find_c(line, "/*") >= 0 || str_find_c(line, "//") >= 0) return false;
+        if (str_starts(line, "extern ") && str_ends(line, ";") &&
+            str_find_c(line, "{") < 0 && str_find_c(line, "}") < 0) continue;
+        Str header = line;
+        if (str_ends(header, "{")) header = str_trim({header.p, header.n - 1u});
+        if (!str_ends(header, ")") || str_find_c(header, "(") <= 0 ||
+            str_find_c(header, " ") < 0 || match_braceless_ctrl(header)) return false;
+        preamble_end = j;
+        signature = true;
+      } else if (!depth && line.p[0] != '{') return false;
+      bool quote = false;
+      if (!scan_line_code_state(line, block, mask, nullptr, nullptr, &block, &quote) || quote) return false;
+      for (uint32_t k = 0; k < line.n; ++k) {
+        if (!mask[k]) continue;
+        if (line.p[k] == '{') ++depth;
+        if (line.p[k] == '}') {
+          if (!depth) return false;
+          if (!--depth) return j + 1u == end && k + 1u == line.n && !block;
+        }
+      }
+    }
+    return false;
+  };
+  if (fold_arc && stats->arc_lines_removed && end && !state.in_block_comment && !in_block &&
+      str_eq_c(str_trim(wl_str(out_lines[end - 1u])), "}") && complete_function()) {
+    static constexpr const char* names[] = {
+      "objc_release", "_objc_release", "objc_destroyWeak", "_objc_destroyWeak",
+      "swift_release", "_swift_release", "swift_bridgeObjectRelease", "_swift_bridgeObjectRelease",
+      "swift_unknownObjectRelease", "_swift_unknownObjectRelease", "swift_errorRelease", "_swift_errorRelease",
+    };
+    for (const char* name : names) {
+      uint32_t name_len = 0;
+      while (name[name_len]) ++name_len;
+      uint32_t decl = olen;
+      for (uint32_t j = 0; j < olen; ++j) {
+        Str line = str_trim(wl_str(out_lines[j]));
+        if (!str_contains_word(line, name)) continue;
+        if (j >= preamble_end || decl != olen || line.n != name_len + 15u || str_find_c(line, "extern void ") != 0 ||
+            str_find_c(line, name) != 12 || str_find_c(line, "();") != static_cast<int32_t>(line.n - 3u)) {
+          decl = olen;
+          break;
+        }
+        decl = j;
+      }
+      if (decl < olen) {
+        for (uint32_t j = decl + 1; j < olen; ++j) out_lines[j - 1] = out_lines[j];
+        --olen;
+        --preamble_end;
+      }
+    }
   }
 
   if (fold_arc && !(flags & HEX_CV_FLAG_APPLE_NO_SUMMARY) && stats->arc_lines_removed > 0) {

@@ -1079,3 +1079,59 @@ test('#10200 ARM64 struct lookup requires a single pointer even with an explicit
   assert.match(renderArm64Alias(0, '', notes, 'a1'), /return this->score;/);
   assert.match(renderArm64Alias(4, '', { ...notes, types: { x4: 'Other *' } }), /return x4->score;/);
 });
+
+test('#10212 manual IMP renames distinguish _cmd and self selectors from operands', () => {
+  const pseudocode = [
+    'id -[Bag last](id self, SEL _cmd, id a3)',
+    '{',
+    '    [self _cmd];',
+    '    [[self self] self:_cmd _cmd:self];',
+    '    [a3 self:self ? _cmd : a3 /* gap */ _cmd:a3[self]];',
+    '    return [self /* alias */ self];',
+    '}',
+  ].join('\n');
+  const notes = {vars:new Map([['a1','customer'], ['a2','selName'], ['a3','items']])};
+  const result = applyWasmUserOverlay({pseudocode}, {arch:'arm64', notes});
+  assert.equal(result.pseudocode, [
+    'id -[Bag last](id customer, SEL selName, id items)',
+    '{',
+    '    [customer _cmd];',
+    '    [[customer self] self:selName _cmd:customer];',
+    '    [items self:customer ? selName : items /* gap */ _cmd:items[customer]];',
+    '    return [customer /* alias */ self];',
+    '}',
+  ].join('\n'));
+});
+
+test('#10212 manual IMP renames reserve locals and requested suffixes', () => {
+  const pseudocode = [
+    'id -[Bag last](id self, SEL _cmd, id a3)',
+    '{',
+    '    id v2 = self;',
+    '    return [v2 self:_cmd other:a3];',
+    '}',
+  ].join('\n');
+  const notes = {vars:new Map([['a1','v2'], ['a2','v2'], ['a3','v2_1']])};
+  const result = applyWasmUserOverlay({pseudocode}, {arch:'arm64', notes});
+  assert.equal(result.pseudocode, [
+    'id -[Bag last](id v2_2, SEL v2_3, id v2_1)',
+    '{',
+    '    id v2 = v2_2;',
+    '    return [v2 self:v2_3 other:v2_1];',
+    '}',
+  ].join('\n'));
+});
+
+test('#10212 manual IMP renames also disambiguate methods with no live hidden parameters', () => {
+  const pseudocode = 'id -[Bag pair:with:](id a3, id a4)\n{\n    return [a3 pair:a4];\n}';
+  const notes = {vars:new Map([['a3','a4']])};
+  const result = applyWasmUserOverlay({pseudocode}, {arch:'arm64', notes});
+  assert.equal(result.pseudocode, 'id -[Bag pair:with:](id a4, id a4_1)\n{\n    return [a4 pair:a4_1];\n}');
+});
+
+test('#10212 a generated operand suffix is independent of a commented selector', () => {
+  const pseudocode = 'id -[Bag last](id self, SEL _cmd)\n{\n    return [self /* key_1 */ key_1:_cmd];\n}';
+  const notes = {vars:new Map([['a1','key'], ['a2','key']])};
+  const result = applyWasmUserOverlay({pseudocode}, {arch:'arm64', notes});
+  assert.equal(result.pseudocode, 'id -[Bag last](id key, SEL key_1)\n{\n    return [key /* key_1 */ key_1:key_1];\n}');
+});

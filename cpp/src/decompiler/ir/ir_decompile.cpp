@@ -1263,6 +1263,8 @@ namespace {
 
 static inline bool post_call_dce_has_side_effect(const IrInst& ins) {
   switch (ins.op) {
+    case OP_MEM_LOAD:
+      return (ins.call_arg_flags & IR_MEM_DISPLAY_EVAL) != 0u;
     case OP_ATOMIC_LOAD:
       return ins.imm == 0ULL;
     case OP_EXCLUSIVE_CLEAR:
@@ -1553,6 +1555,9 @@ static bool every_ret_forwards_void_call(const SsaFunction& fn, const SsaCallAbi
 }
 
 struct CallArgRootCtx {
+  const IrV2Inputs* display = nullptr;
+  const SsaFunction* fn = nullptr;
+  const ObjcSelectorTable* slots = nullptr;
   hex::abi::Arm64AbiVariant abi_variant;
   const SsaCallProtoLookup* protos;
 };
@@ -1590,6 +1595,37 @@ static bool resolve_call_arg_roots_v2(void* user,
 
   hex::abi::CallPrototype proto{};
   if (!ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto)) {
+    // #10201, test_objc_dispatch_display_native: the stub supplies X1.
+    const auto* in = ctx->display;
+    if (in && in->user_ctx && target && target != in->base_addr) {
+      const char* name = in->user_ctx->lookup_name(target);
+      const auto sel = name ? objc_msgsend_stub_selector(name) : hex::StringView{};
+      if (!sel.empty()) {
+        out->selector_stub = true;
+        out->nullary_stub = sel.find(':') == hex::StringView::npos;
+      }
+      // #10212 (test_objc_dispatch_display_native): a double in D0
+      // can pass through unchanged. Extend only a verified all-GP IMP
+      // with one dispatch and matching selector arity. Never bind a
+      // callee prototype from this caller-side evidence.
+      out->msgsend_slots = ctx->slots && name &&
+          (hex::StringView(name) == "_objc_msgSend" || hex::StringView(name) == "objc_msgSend");
+      const auto* fn = ctx->fn;
+      const unsigned gp = (in->user_ctx->flags >> 16u) & 7u;
+      if (gp && gp <= 6u && in->fold_global_addresses && !in->swift_abi &&
+          fn && fn->num_call_snaps == 1u && fn->call_snaps && fn->call_snaps[0].call_inst == call_inst_id) {
+        auto arity = [](hex::StringView s) {
+          unsigned n = 0;
+          for (size_t i = 0; i < s.size(); ++i) n += s[i] == ':';
+          return n;
+        };
+        const auto method = objc_method_selector({in->raw_name, in->raw_name_len});
+        if (arity(method) == gp && (arity(sel) == gp ||
+            (out->msgsend_slots &&
+             objc_slot_arity(fn->insts, fn->num_insts, fn->call_snaps[0].gp[1], ctx->slots) == gp)))
+          out->forwarded_gp_end = static_cast<uint8_t>(gp + 2u);
+      }
+    }
     return true;
   }
 
@@ -2077,6 +2113,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
 
   // (1) Build & optimize ARM64 SSA IR with W3a call_arg_roots callback.
   CallArgRootCtx root_ctx{};
+  if (in.output_intent == IrV2OutputIntent::Display) root_ctx.display = &in;
   root_ctx.abi_variant = in.abi_variant;
   root_ctx.protos = in.protos;
 
@@ -2092,6 +2129,12 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   ssa_opts.mark_unmodeled_insns = in.output_intent == IrV2OutputIntent::Display;
   ssa_opts.check_executable_return_abi = in.output_intent == IrV2OutputIntent::Recompile;
   ssa_opts.explicit_ret_bank = user_explicit_ret_bank(in.user_ctx, in.abi_variant);
+  // #10212 (test_objc_dispatch_display_native): v16@0:8 rules out
+  // returning X0, not evaluating the LDR that populated it.
+  ssa_opts.preserve_discarded_loads = in.output_intent == IrV2OutputIntent::Display &&
+      in.fold_global_addresses && in.raw_name && in.user_ctx && !in.user_ctx->objc_c_syntax &&
+      ssa_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::VOID &&
+      !objc_method_selector({in.raw_name, in.raw_name_len}).empty();
   // An unresolved user spelling gives no evidence for or against Q0.
   ssa_opts.infer_vec128_return = !in.user_ctx || !in.user_ctx->has_ret_type() ||
                                  user_declares_vec128_return(in.user_ctx);
@@ -2186,7 +2229,19 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     ssa_opts.direct_return_bank_user = const_cast<IrV2Inputs*>(&in);
   }
 
+  ObjcSelectorEntry selectors[HEX_MAX_OBJC_SLOTS];
+  ObjcSelectorTable slots{};
+  if (in.output_intent == IrV2OutputIntent::Display && in.fold_global_addresses &&
+      in.user_ctx && in.user_ctx->selref_count && in.user_ctx->selref_count <= HEX_MAX_OBJC_SLOTS) {
+    for (uint32_t i = 0; i < in.user_ctx->selref_count; ++i) {
+      const auto& ref = in.user_ctx->objc_slots[i];
+      selectors[i] = {ref.address, ref.name, ref.len};
+    }
+    slots = {selectors, in.user_ctx->selref_count, true};
+    root_ctx.slots = &slots;
+  }
   SsaFunction fn{};
+  root_ctx.fn = &fn;
   const HexStatus ssa_st = build_and_optimize_arm64_ssa(
       scratch_arena, in.words, in.word_count, in.base_addr, &ssa_opts, &fn);
   if (ssa_st != HEX_OK) {
@@ -3181,6 +3236,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_in.code_begin = fn.base_addr;
   const uint64_t code_bytes = static_cast<uint64_t>(fn.word_count) * 4ULL;
   backend_in.code_end = fn.base_addr <= UINT64_MAX - code_bytes ? fn.base_addr + code_bytes : 0ULL;
+  backend_in.sel_table = root_ctx.slots;
   backend_in.user_ctx = in.user_ctx;
   backend_in.til_view = env->til_view;
   backend_in.til_syms = effective_til;
@@ -3388,6 +3444,30 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       !unproven_tail_return && inferred_tail_type.is_known()) {
     backend_cfg.ret_type = inferred_tail_type;
   }
+  // #10201 (test_objc_dispatch_display_native): LDR X0,[X0,#8]; B
+  // objc_msgSend$count has no local RET. Display the forwarded expression
+  // without claiming to know the return bank. Never override a declaration
+  // or turn an untyped tail into a proven return for recompilation.
+  const bool display_tail = in.output_intent == IrV2OutputIntent::Display &&
+      !projects_void_imp(in) && !explicit_return && !has_local_return && unproven_tail_return &&
+      table.count == 1u && !table.sites[0].has_proto && !table.sites[0].ret_only_bound &&
+      !table.sites[0].ret_declared && callee_names[0] &&
+      !objc_msgsend_stub_selector({callee_names[0], callee_name_lens[0]}).empty();
+  if (display_tail) backend_cfg.ret_type = CType::i(64u);
+  // #10212 (test_objc_dispatch_display_native): BL removeAllObjects
+  // leaves incidental X0 at RET. A verified void IMP must not infer a
+  // result even if the optional final AST projection declines the body.
+  // Only discard a call result. Leave loads and other expressions
+  // for the final projection, which preserves their evaluation.
+  bool void_dispatch = projects_void_imp(in) && in.fold_global_addresses &&
+      in.output_intent == IrV2OutputIntent::Display && !explicit_return &&
+      !(in.user_ctx && in.user_ctx->objc_c_syntax) && (has_local_return || has_reachable_tailcall);
+  for (uint32_t b = 0; void_dispatch && b < fn.num_blocks; ++b) {
+    if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
+    const auto v = fn.terms[b].val;
+    void_dispatch = v < fn.num_insts && (fn.insts[v].op == OP_CALL || fn.insts[v].op == OP_ICALL);
+  }
+  if (void_dispatch) backend_cfg.ret_type = CType::void_t();
   backend_cfg.printer.indent_spaces = 4u;
   backend_cfg.printer.emit_stdint_header = in.emit_stdint_header;
   backend_cfg.printer.emit_unk_extern_decls = in.emit_unk_extern_decls;
@@ -3402,6 +3482,12 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_cfg.printer.forward_opaque_result = opaque_result && (!joined_result || table.resume_stack_receiver);
   backend_cfg.printer.forward_joined_result = joined_result && !table.resume_stack_receiver;
   backend_cfg.printer.forward_joined_result_keep_s0 = keep_s0;
+  backend_cfg.printer.group_scalar_locals = backend_cfg.display_abi_gaps && in.fold_global_addresses;
+  if (display_tail) backend_cfg.printer.ambiguous_return = true;
+  if (void_dispatch) backend_cfg.printer.ambiguous_return = false;
+  if (backend_cfg.display_abi_gaps && in.fold_global_addresses && in.user_ctx &&
+      !in.user_ctx->objc_c_syntax && in.user_ctx->objc_slot_count > in.user_ctx->selref_count)
+    backend_cfg.printer.objc_slots = in.user_ctx;
   backend_cfg.printer.joined_tagged_x0 = joined_result && joined_writes.tagged_x0;
   backend_cfg.printer.joined_gp_tags = gp_literals ? &gp_tags : nullptr;
   backend_cfg.printer.restore_entry_x1_site = restore_entry_x1;

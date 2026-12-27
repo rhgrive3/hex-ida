@@ -18,6 +18,8 @@ static const uint32_t HEX_USER_CTX_FLAG_BEGINNER_MODE = 1u << 1;
 // #10090: bits 8..12 carry the ARM64 C++ receiver X register number.
 // Zero retains the default x0. The class is required for this to take effect.
 static const uint32_t HEX_USER_CTX_FLAG_ARM64_RECEIVER = 1u << 2;
+// #10212: bridge-verified v16@0:8, independent of GP forwarding in bits 16..18.
+static const uint32_t HEX_USER_CTX_FLAG_OBJC_VOID_RECEIVER = 1u << 19;
 static const uint32_t HEX_USER_CTX_RECEIVER_SHIFT = 8u;
 
 // Capacity limits (bounded fixed storage, zero heap allocation).
@@ -39,6 +41,12 @@ static const uint32_t HEX_USER_CTX_SYMBOL_CAP = 128u;
 static const uint32_t HEX_USER_CTX_CALL_SYMBOL_CAP = 512u;
 static const uint32_t HEX_USER_CTX_TYPE_CAP = 96u;
 static const uint32_t HEX_USER_CTX_COMMENT_CAP = 192u;
+
+// Display-only evidence, packed in batches of (little-endian VA, NUL-terminated text).
+// Selector slots precede CFString addresses so the two cannot be confused.
+static const uint32_t HEX_MAX_OBJC_SLOTS = 32u;
+HEX_WASM_EXPORT("hex_engine_user_ctx_set_objc_slots")
+HexStatus hex_engine_user_ctx_set_objc_slots(const uint8_t* records, uint32_t bytes, uint32_t selectors);
 
 HEX_WASM_EXPORT("hex_engine_user_ctx_reset")
 void hex_engine_user_ctx_reset(void);
@@ -180,6 +188,11 @@ struct CallProtoEntry {
 // Defaults to bounded static storage when `arena_ == nullptr`; when initialized with
 // `init_with_arena(&arena)`, override tables grow dynamically inside that `hex::Arena`.
 struct UserDecompileContext {
+  struct ObjcDisplaySlot { uint64_t address; uint32_t len; char name[128]; };
+  ObjcDisplaySlot objc_slots[HEX_MAX_OBJC_SLOTS];
+  uint32_t selref_count;
+  uint32_t objc_slot_count;
+
   // Function-level overrides.
   uint16_t func_name_len;
   uint16_t ret_type_len;

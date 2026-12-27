@@ -586,7 +586,9 @@ function tryWasmDecompile(model, opts) {
     opts = { ...opts, cxxEvidence: null };
   }
   const overlay = nativeOverlayOptions(opts,baseAddr);
-  const overlayActive = hasOverlayWork(overlay);
+  // #10212 (decompile-engine-field): a variable on a different IMP
+  // must not disable the two-register projection that evaluates the load.
+  const overlayActive = hasOverlayWork(overlay, opts?.objcVoidMethod ? baseAddr : null);
   const pointerSizeBytes = isArm64Ilp32 ? 4 : 8;
   const wasmArgs = {
     autoWasm: !!opts?.autoWasm,
@@ -608,7 +610,13 @@ function tryWasmDecompile(model, opts) {
     objcVoidMethod: opts?.objcVoidMethod === true,
     dwarfLinkedGpCalls: opts?.allowLinkedStorageDisplay === true ? opts?.dwarfLinkedGpCalls ?? null : null,
     dwarfGlobals: opts?.dwarfGlobals ?? model?.dwarfGlobals ?? null,
-    userOverlayOpts: overlayActive ? overlay : null,
+    // #10212 (decompile-engine-field): #10208's two-register flag
+    // requires an empty overlay. Otherwise carry the verified IMP through
+    // the native context even if a rename belongs to another function.
+    userOverlayOpts: (model?.objcDisplaySlots?.length || model?.objcMethod) && opts?.globalDataDisplay &&
+        (!opts?.objcVoidMethod || overlayActive)
+      ? { ...(overlayActive ? overlay : {}), objcDisplaySlots:model.objcDisplaySlots, objcMethod:model.objcMethod }
+      : overlayActive ? overlay : null,
     // REG-AUTO-OBJC-C (issue-bainary-L6-decompiler.test.mjs): -[Foo count]
     // produces valid native C without an id typedef. Opt into that output
     // only for complete method names when automatic mode has no override.
@@ -732,7 +740,9 @@ function tryWasmDecompile(model, opts) {
   if (overlayActive && !wasmRes.userContextApplied) {
     if (opts?.autoWasm) autoWasmRequired('user_context','native_overlay');
     return {
-      result: applyWasmUserOverlay(baseOut, { ...opts, arch, addr: baseAddr, name: funcName }),
+      result: applyWasmUserOverlay(baseOut, {
+        ...opts, arch, addr: baseAddr, name: funcName, objcMethod:wasmArgs.userOverlayOpts?.objcMethod,
+      }),
       fallbackReason: null,
     };
   }

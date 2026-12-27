@@ -916,9 +916,12 @@ inline RegUsage decode_reg_usage(uint32_t w) {
     if (rn < 31u) {
       u.gp_read |= (1u << rn);
       u.gp_base_read |= (1u << rn);
-      if (((w >> 11) & 1u) != 0u) u.gp_write |= (1u << rn);
+      // REG-AUTH-WB: LDRAA X1,[X0,#8]! updates X0 as a 64-bit base.
+      // Rt == Rn constrains writeback (test_scan_register_effects).
+      if (w & 0x800u) add_gp_w(rn, true);
     }
     add_gp_w(rt, true);
+    if ((w & 0x800u) && rn == 0u && rt == 0u) u.ret_write_kind = 0u;
     return u;
   }
 

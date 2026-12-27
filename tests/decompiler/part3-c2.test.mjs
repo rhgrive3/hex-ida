@@ -132,6 +132,15 @@ test('#10201 LDR literal and LSE decode agree with both ARM64 entry scanners', (
   }
 });
 
+test('REG-AUTH-WB LDRAA/B pre-index and LDAPR post-index update the X0 base', () => {
+  for (const w of [0xf8201c01, 0xf8a01c01, 0xd9c00801, 0x99c00801]) {
+    assert.equal(decodeRegUsage(w).retWriteKind, 2);
+    assert.equal(decodeRegUsage(w & ~1).retWriteKind, 0);
+    scan([w], 1);
+  }
+  assert.equal(decodeRegUsage(0xf8201401).retWriteKind, 0);
+});
+
 function abi(name, expected) {
   const result = both(() => lookupCallAbiWasm(name));
   assert.deepEqual(result && [result.retKind, result.fixedIntArgs, result.fixedFpArgs,
@@ -143,6 +152,10 @@ test('C2-004 AAPCS64 complex HFA arguments and first FP return register', () => 
     for (const suffix of ['', 'f', 'l']) abi(base + suffix, [3, 0, base === 'cpow' ? 4 : 2, 8, -1]);
   }
   for (const name of ['cacos', 'cacosh', 'casin', 'casinh', 'catan', 'catanh', 'ccosh', 'csinh', 'ctanh']) {
+    for (const suffix of ['f', 'l']) {
+      abi(name + suffix, [3, 0, 2, 8, -1]);
+      abi('_' + name + suffix, [3, 0, 2, 8, -1]);
+    }
     abi(name, [3, 0, 2, 8, -1]);
   }
   abi('calloc', [2, 2, 0, 40, -1]);
@@ -818,4 +831,19 @@ test('#10201 selector stubs retain forwarded parameter copies and never infer ze
     if (previous === undefined) delete globalThis.HEX_ENGINE;
     else globalThis.HEX_ENGINE = previous;
   }
+});
+
+test('REG-MSVC-NAMED-ARG the unified engine distinguishes class names from type depth', () => {
+  const decode = sym => {
+    const bytes = new TextEncoder().encode(sym);
+    const input = ex.hex_demangle_in_buf_ptr(), output = ex.hex_demangle_out_buf_ptr();
+    const length = ex.hex_demangle_out_len_ptr();
+    new Uint8Array(ex.memory.buffer, input, bytes.length).set(bytes);
+    const status = ex.hex_demangle_symbol(input, bytes.length, output, ex.hex_demangle_out_buf_cap(), length);
+    const size = new DataView(ex.memory.buffer).getUint32(length, true);
+    return { status, text: new TextDecoder().decode(new Uint8Array(ex.memory.buffer, output, size)) };
+  };
+  const name = 'P'.repeat(160);
+  assert.deepEqual(decode('?f@@YAXV' + name + '@@@Z'), {status:0, text:'void __cdecl f(class ' + name + ')'});
+  assert.equal(decode('?f@@YAXU' + name + '@@' + 'PA'.repeat(33) + 'H@Z').status, 3); // HEX_ERR_RESOURCE_LIMIT
 });
