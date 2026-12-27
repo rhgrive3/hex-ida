@@ -725,6 +725,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
 
   const signal = signalOf(meta);
   let disposed = false;
+  let selectedFinding = null;
   const disposables = [];
   (async () => {
     try {
@@ -868,6 +869,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       };
       // Wide windows show the chosen finding beside the list.
       const findingDetail = (claim, site) => {
+        selectedFinding = { claimId:claim.claimId, snapshotId:claim.snapshotId };
         const pane = h('div', 'nt-detail');
         const head = h('div', 'nt-detail-head');
         head.append(h('h2', 'nt-detail-title', claimTitle(claim)), evidenceBadge(verdictBadge(claim.verdict)));
@@ -924,8 +926,15 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
               if (!entry?.nativeDetail || !event.target.closest('.ui-list-row')) return;
               event.preventDefault(); event.stopPropagation();
               choose(entry);
+              router.capture();
             }, true);
-            choose(rows.firstElementChild);
+            // REG-FINDING-HISTORY (tests/ui/workbench-columns.browser.mjs):
+            // HP and Damage both open 0x1000004AC. Back must restore the
+            // chosen claim, and another file can reuse the same claim ID.
+            const saved = meta?.restoredState?.selectedFinding;
+            const index = items.findIndex(claim => claim.snapshotId && claim.snapshotId === saved?.snapshotId &&
+              claim.claimId === saved.claimId);
+            choose(rows.children[index] || rows.firstElementChild);
             split.append(rows, pane);
             parent.append(split);
             return;
@@ -960,7 +969,11 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       }
     }
   })();
-  return { root:s.root, dispose:() => { disposed = true; for (const entry of disposables) entry.dispose?.(); } };
+  return {
+    root:s.root,
+    getState:() => ({ selectedFinding }),
+    dispose:() => { disposed = true; for (const entry of disposables) entry.dispose?.(); },
+  };
 }
 
 function signalOf(meta) {

@@ -125,6 +125,38 @@ async function findings() {
       await button.click();
       await atUpdate();
     });
+    if (width >= 900) await check('REG-FINDING-HISTORY: Back restores the chosen finding even when two lead to the same instruction', async () => {
+      await go(page, '/results');
+      const rows = page.locator('.ui-findings button.ui-list-row');
+      const detail = page.locator('.nt-detail');
+      const damage = rows.filter({ hasText: 'ダメージ計算' });
+      await damage.click();
+      assert.equal(await detail.locator('.nt-detail-title').innerText(), 'ダメージ計算');
+      await detail.getByRole('button', { name: 'コードを開く', exact: true }).click();
+      await page.waitForURL(/\/function\/\d+\/pseudocode\?addr=4294968492/);
+      const code = page.url();
+      await page.goBack();
+      await damage.waitFor();
+      assert.equal(await detail.locator('.nt-detail-title').innerText(), 'ダメージ計算');
+      assert.equal(await damage.getAttribute('aria-pressed'), 'true');
+      assert.equal(await rows.first().getAttribute('aria-pressed'), 'false');
+
+      // A different file can reuse the same claim ID. Old history must
+      // fall back to the first live finding when the snapshot differs.
+      await page.evaluate(() => {
+        const state = history.state;
+        state.viewState.selectedFinding.snapshotId = 'other-file';
+        history.replaceState(state, '');
+      });
+      await page.goForward();
+      await page.waitForURL(code);
+      await page.goBack();
+      await damage.waitFor();
+      assert.equal(await detail.locator('.nt-detail-title').innerText(), 'HP・体力');
+      assert.equal(await rows.first().getAttribute('aria-pressed'), 'true');
+      await page.goForward();
+      await page.waitForURL(code);
+    });
     await check(`${name}: REG-FINDING-TO-CODE: a field whose code was not read yet leads to its uses`, async () => {
       await page.evaluate(() => {
         const top = window.__app.autoReport.report.pinned.find((p) => p.goal?.id === 'hp').top;
@@ -973,6 +1005,78 @@ async function largeList() {
   await close();
 }
 
+// #10214: the last function has no following start. The sample's final
+// NOP belongs to the analysis window, but lies outside the proven body.
+async function lastFunctionInspector(page) {
+  await page.setViewportSize({ width: 768, height: 1024 });
+  await pseudocode(page, '_main');
+  await page.locator('#ui-function-panel-assembly-tab').tap();
+  const main = await address(page, '_main');
+  const site = 0x1000004fcn;
+  const tap = async suffix => {
+    await page.locator('#rows .c-addr').filter({ hasText: '100000' + suffix }).tap();
+    await page.locator('.nt-ins-facts dd').first().filter({ hasText: '100000' + suffix }).waitFor();
+  };
+  const pseudo = page.locator('.nt-ins-action[data-action="pseudo"]');
+  await tap('4D0');
+  await tap('4FC');
+  assert.equal(new URL(page.url()).hash, '#/code/' + main);
+  assert.equal(await page.evaluate(addr => window.__app.symbols.functionStartAt(addr), site), null);
+  await pseudo.tap();
+  await page.waitForURL(url => url.hash === `#/function/${main}/pseudocode?addr=${site}`);
+  await page.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
+
+  // Keep the entire sample visible for the padding control, independent
+  // of how a partly visible final listing row is clipped (#10210).
+  await page.setViewportSize({ width: 768, height: 1900 });
+  await go(page, '/code/' + main);
+  await tap('538');
+  const refused = page.locator('.toast').filter({ hasText: '関数を特定できません' });
+  await pseudo.tap();
+  await refused.waitFor();
+  assert.equal(new URL(page.url()).hash, '#/code/' + main);
+  await refused.waitFor({ state: 'detached' });
+  await tap('4FC');
+  await page.evaluate(() => {
+    const api = window.__app.analysisQueries;
+    const original = api.function.bind(api);
+    api.function = async (...args) => {
+      const result = await original(...args);
+      if (!window.holdProof) return { ...result, completeness: 'partial' };
+      return new Promise(resolve => {
+        window.releaseProof = () => resolve(result);
+      });
+    };
+  });
+  await pseudo.tap();
+  await refused.waitFor();
+  assert.equal(new URL(page.url()).hash, '#/code/' + main);
+  await page.evaluate(() => { window.holdProof = true; });
+  await pseudo.tap();
+  await page.waitForFunction(() => !!window.releaseProof);
+  await tap('4D0');
+  await page.evaluate(() => { window.releaseProof(); });
+  assert.equal(new URL(page.url()).hash, '#/code/' + main, 'late proof cannot change the selection');
+
+  // Discovery can split the open function while the proof is pending,
+  // without changing the binary, selected row or snapshot identity.
+  await page.evaluate(() => { window.releaseProof = null; });
+  await tap('4FC');
+  await pseudo.tap();
+  await page.waitForFunction(() => !!window.releaseProof);
+  const owner = await page.evaluate(addr => {
+    const app = window.__app;
+    app.symbols.addFunctions([addr]);
+    app.syncSymbolsStore();
+    window.releaseProof();
+    return app.symbols.functionStartAt(addr);
+  }, site);
+  assert.equal(owner, site);
+  assert.equal(new URL(page.url()).hash, '#/code/' + main, 'the old proof cannot cross a newly discovered function start');
+  await pseudo.tap();
+  await page.waitForURL(url => url.hash === `#/function/${site}/pseudocode`);
+}
+
 // The pane below the code explains one line and acts on that line.
 async function inspector() {
   const { page, close } = await open(1440, 620);
@@ -1047,6 +1151,7 @@ async function inspector() {
     await tablet.page.locator('.nt-column[data-column="priority"][aria-pressed="true"]').waitFor();
     assert.equal(await tablet.page.locator('.ui-explorer-sort').evaluate((node) => node.value), 'priority');
   });
+  await check('tablet: #10214: the inspector needs a proven instruction in the open function', () => lastFunctionInspector(tablet.page));
   await tablet.close();
 }
 

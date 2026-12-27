@@ -6671,7 +6671,7 @@ function setAttrIfChanged(node, name, value) {
   if (node.getAttribute?.(name) !== value) node.setAttribute(name, value);
 }
 
-function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
+function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveModalOverlay } = {}) {
   if (!addrbar) return { refreshLanguage() {}, destroy() {} };
   const ac = typeof AbortController === 'function' ? new AbortController() : null;
   const sigOpts = ac ? { signal: ac.signal } : undefined;
@@ -6759,6 +6759,55 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
     ariaLabel: text('現在の関数を疑似Cで開く', 'Open current function as pseudocode'),
     onClick: () => requireFile(app, () => openPseudocode(fnStart ?? currentFunctionAddr(app), curAddr)),
   });
+  // #10214 (tests/ui/workbench-columns.browser.mjs): Code opened at
+  // _main (0x1000004E0) has no next function. Its analysis window also
+  // includes the trailing NOP at 0x100000538. Only a complete CFG proof
+  // for that exact route can admit the call at 0x1000004FC (#2409).
+  let pendingProof = null;
+  const openProvenInstruction = async address => {
+    const route = router.current;
+    const start = route?.route?.id === 'code' ? safeBigInt(route.params?.address) : null;
+    const range = start == null ? null : app.validatedFunctionRange?.(start);
+    const api = app.analysisQueries;
+    if (!api?.function || !range?.ok || range.start !== start || range.reason !== 'function-end-unproven'
+        || address <= start || address >= range.end) {
+      openPseudocode(null, address);
+      return;
+    }
+    const scope = createChildTaskScope(router.routeController?.signal);
+    pendingProof = scope;
+    const signal = scope.spawn();
+    const epoch = app.backend.gen, slice = app.store.get('sliceIndex');
+    const current = () => !signal.aborted && router.current === route && app.analysisQueries === api
+      && app.backend.gen === epoch && app.store.get('sliceIndex') === slice && !isFileLoading(app)
+      && app.viewer.selectedRow >= 0 && app.viewer.rowAddress(app.viewer.selectedRow) === address
+      && !hasActiveModalOverlay();
+    try {
+      const snapshot = await api.snapshot({ signal });
+      if (!current()) return;
+      const result = await api.function(snapshot, start, { signal, texts: false });
+      if (!current()) return;
+      const value = result.value;
+      const proof = value?.completeness;
+      // #10214 (workbench-columns.browser.mjs): discovery can make
+      // 0x1000004FC a new function start without changing the snapshot.
+      // A late proof for _main must still fit its current analysis window.
+      const live = app.validatedFunctionRange(start);
+      if (!live?.ok || live.start !== start || live.region.id !== range.region.id || address >= live.end) return;
+      const verified = result.snapshotId === snapshot.snapshotId && result.completeness === 'complete'
+        && value?.startAddress === start && proof?.complete === true && proof.regionId === range.region.id
+        && address < proof.provenEnd && proof.provenEnd <= range.end && proof.provenEnd <= live.end
+        && value.model?.instructions?.some(ins => ins.address === address);
+      openPseudocode(verified ? start : null, address);
+    } catch (error) {
+      if (!current() || error?.name === 'AnalysisSnapshotStaleError') return;
+      recordFallback('product-base:inspector-proof');
+      openPseudocode(null, address);
+    } finally {
+      scope.abort();
+      if (pendingProof === scope) pendingProof = null;
+    }
+  };
   // REG-INSPECTOR-ADDRESS (#10182): the pane below the code keeps explaining
   // the selected line after it has scrolled away, while this bar moves on to
   // the top line. Its buttons name their own address: with 0x490 explained
@@ -6766,6 +6815,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
   const onLineAction = (event) => {
     const { action, address } = event.detail || {};
     if (typeof address !== 'bigint') return;
+    pendingProof?.abort();
     requireFile(app, () => {
       if (action === 'xrefs') showXrefs(app, address);
       else if (action === 'patch') inlinePatchAddress(app, address);
@@ -6774,7 +6824,11 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
         if (start == null) openPseudocode(null, address);
         else router.navigate(functionTabPath(BigInt(start), action.slice(5)));
       } else if (action === 'flow') onLineAction({ detail: { action: 'view:flow', address } });
-      else if (action === 'pseudo') openPseudocode(app.symbols?.functionAt?.(address)?.start ?? app.symbols?.functionStartAt?.(address) ?? null, address);
+      else if (action === 'pseudo') {
+        const start = app.symbols?.functionAt?.(address)?.start ?? app.symbols?.functionStartAt?.(address);
+        if (start != null) openPseudocode(start, address);
+        else void openProvenInstruction(address);
+      }
     });
   };
   addrbar.addEventListener('hex:line-action', onLineAction, sigOpts);
@@ -6926,6 +6980,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
     detachFns.push(() => observer.disconnect());
   }
   const unsubscribe = app.store.subscribe((_state, patch) => {
+    if (pendingProof && patch && ('selectedRow' in patch || 'currentRegion' in patch || 'fileInfo' in patch || 'sliceIndex' in patch)) pendingProof.abort();
     if (patch && ('patches' in patch || 'currentRegion' in patch || 'architecture' in patch || 'fileInfo' in patch)) syncPatchButtons();
     // symbolsGen/symbolsReady: the function name and 疑似C appear for the top
     // line as soon as functions are known, not only after the next click.
@@ -6981,6 +7036,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
   document.addEventListener('hex:notes-attached', onAddrNotesAttached);
   update();
   const destroy = () => {
+    pendingProof?.abort();
     ac?.abort();
     for (const off of detachFns) off();
     unsubscribe();
@@ -8590,6 +8646,7 @@ export function installProductUI(app, { beforeStart } = {}) {
 
   const cleanupViewport = installViewportBridge();
   const addressBar = installAddressBar(app, router, appRoot.querySelector('.addrbar'), {
+    hasActiveModalOverlay,
     // The bar and the function list always name the same function.
     onFunction: (start) => { listedFunction = safeBigInt(start); functionSidebar.markCurrent(); fileMap.markCurrent(); },
   });
