@@ -94,4 +94,4 @@ async function main() {
   console.log(selected ? 'Reusing exact-tree PR accuracy run ' + selected : 'No reusable proof; measure normally');
   appendFileSync(output, 'run-id=' + (selected ?? '') + '\n');
 }
-if (process.argv[1]?.endsWith('/accuracy-reuse.mjs') || process.argv[1] === 'scripts/accuracy-reuse.mjs') await main();
+if (import.meta.main) await main();

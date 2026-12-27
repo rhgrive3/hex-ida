@@ -15,7 +15,7 @@ function regexFor(glob) {
     if (ch === '*') { out += '[^/]*'; continue; }
     out += ch.replace(/[|\\{}()[\]^$+?.]/g, '\\$&');
   }
-  return new RegExp(out + '$');
+  return new RegExp(out + '$', 's');
 }
 function matches(file, patterns) { return patterns.some((pattern) => regexFor(pattern).test(file)); }
 
@@ -64,8 +64,8 @@ if (filesArg) changed = filesArg.split(',').map((x) => x.trim()).filter(Boolean)
 else {
   const base = arg('base', process.env.PHASE4_BASE || 'origin/main');
   try {
-    changed = execFileSync('git', ['diff', '--name-only', `${base}...HEAD`], { cwd:ROOT, encoding:'utf8' })
-      .split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+    changed = execFileSync('git', ['diff', '--name-only', '--no-renames', '-z', `${base}...HEAD`, '--'], { cwd:ROOT, encoding:'utf8' })
+      .split('\0').filter(Boolean);
   } catch (error) {
     console.error(`phase4 ownership: unable to diff base ${base}: ${error.message}`);
     process.exit(2);

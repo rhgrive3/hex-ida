@@ -92,6 +92,7 @@ function outputOf(child) {
 export async function runPhase12Tests(argv = [], { root = ROOT, cwd = REPOSITORY_ROOT, spawn = spawnSync } = {}) {
   if (argv.length) throw new TypeError(`phase12: unknown test argument: ${argv[0]}`);
   const testFiles = findTests(root);
+  if (!testFiles.length) throw new Error('phase12: no tests discovered');
   console.log(`Phase 12 tests: discovered ${testFiles.length} files`);
   const concurrency = spawn === spawnSync
     ? Math.min(testFiles.length, Math.max(1, Math.min(4, os.availableParallelism())))

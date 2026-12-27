@@ -1,3 +1,4 @@
+import { fstatSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
@@ -98,6 +99,16 @@ export async function assertPublicationDirectoryIdentity(snapshot, { io = fs } =
   return true;
 }
 
+// B-R2-001/002 (issue-9327 test): recover identity from the still-open
+// descriptor after a failed stat. Never claim a replacement path.
+async function recoverIdentity(handle) {
+  try {
+    return entryIdentity(Number.isInteger(handle.fd) ? fstatSync(handle.fd) : await handle.stat());
+  } catch {
+    return null; // Without proof of ownership retain the recovery artifact.
+  }
+}
+
 async function stageFile(file, content, io, guard = async () => {}) {
   const temporary = `${file}.${randomUUID()}.stage`;
   const bytes = Buffer.isBuffer(content) ? content : Buffer.from(content);
@@ -125,6 +136,7 @@ async function stageFile(file, content, io, guard = async () => {}) {
     await guard();
     return { path:temporary, identity:temporaryIdentity, snapshot, bytes };
   } catch (error) {
+    if (handle && !temporaryIdentity) temporaryIdentity = await recoverIdentity(handle);
     if (handle) await handle.close().catch(() => {});
     if (temporaryIdentity) await unlinkIfSame(temporary, temporaryIdentity, io).catch(() => {});
     throw error;
@@ -299,6 +311,7 @@ export async function publishUserscriptFiles(entries, { io = fs, containmentRoot
     };
 
     if (lock) {
+      lockIdentity ??= await recoverIdentity(lock);
       const lockClosed = await cleanup(() => lock.close());
       if (!lockClosed) retainRecovery = true;
     }

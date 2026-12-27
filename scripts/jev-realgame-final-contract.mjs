@@ -10,23 +10,38 @@ export const PICK_INSTRUCTION = 'Pick the existing field most likely to be the r
 export const UNIQUE_INSTRUCTION = 'Does the user phrase uniquely identify one of these candidates without additional context?';
 export const evidenceJSON = value => JSON.stringify(value, (_key, item) => typeof item === 'bigint' ? String(item) : item, 2);
 
-function persistentPrefix() {
-  if (process.env.HEX_PERSISTENT_ROOT) return `${path.resolve(process.env.HEX_PERSISTENT_ROOT)}/`;
-  if (fs.existsSync('/mnt/workspace')) return '/mnt/workspace/';
-  return `${fs.realpathSync(process.cwd())}/`;
-}
-
 export function persistentWrite(file, value) {
-  const prefix = persistentPrefix();
-  const dir = path.dirname(path.resolve(file));
+  // #10194 CLI-R5-002 (tests/deep-audit-r4-group-c.test.mjs): root/file
+  // is valid. Compare path components so root-other and escaping symlinks fail.
+  const root = fs.realpathSync(process.env.HEX_PERSISTENT_ROOT ||
+    (fs.existsSync('/mnt/workspace') ? '/mnt/workspace' : process.cwd()));
+  const check = directory => {
+    const rel = path.relative(root, fs.realpathSync(directory));
+    if (path.isAbsolute(rel) || rel === '..' || rel.startsWith('..' + path.sep)) {
+      throw new Error('persistent storage required');
+    }
+  };
+  const target = path.resolve(file);
+  const dir = path.dirname(target);
   let ancestor = dir;
   while (!fs.existsSync(ancestor)) ancestor = path.dirname(ancestor);
-  if (!fs.realpathSync(ancestor).startsWith(prefix)) throw new Error('persistent storage required');
-  fs.mkdirSync(dir, { recursive: true });
-  if (!fs.realpathSync(dir).startsWith(prefix)) throw new Error('persistent storage required');
-  const pending = `${file}.pending-${process.pid}`;
-  fs.writeFileSync(pending, typeof value === 'string' ? value : `${evidenceJSON(value)}\n`, { flag: 'wx' });
-  fs.renameSync(pending, file);
+  check(ancestor);
+  fs.mkdirSync(dir, { recursive:true });
+  check(dir);
+  const pending = `${target}.pending-${process.pid}`;
+  // A failed rename onto a directory must release only our own file.
+  const fd = fs.openSync(pending, 'wx');
+  try {
+    try {
+      fs.writeFileSync(fd, typeof value === 'string' ? value : `${evidenceJSON(value)}\n`);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(pending, target);
+  } catch (error) {
+    fs.rmSync(pending, { force:true });
+    throw error;
+  }
 }
 
 export function verifyCases(bytes) {

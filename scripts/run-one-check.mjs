@@ -10,7 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runQuietCommand } from './run-quiet-command.mjs';
+import { runCommandLine } from './run-quiet-command.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -40,11 +40,10 @@ if (isMain) {
     usage();
   }
 
-  const result = await runQuietCommand({
+  await runCommandLine(run => run({
     label: first,
     command: 'npm',
     args: buildNpmRunArgs(first, rest),
     cwd: root,
-  });
-  if (!result.ok) process.exitCode = result.status || 1;
+  }));
 }

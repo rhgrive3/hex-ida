@@ -203,7 +203,11 @@ export const JevPrunePlugin = async () => {
             if (!ref || ref.kind !== "tool") continue;
             const item = plannedById.get(decision.id) || items.find((candidate) => candidate.id === decision.id);
             if (!item || !ref.part.state) continue;
-            ref.part.state.output = tombstone({ ...item, tokens: decision.tokens ?? item.tokens ?? 0 }, plan);
+            // #10194 CLI-R3-003 (tests/audit-track-r2-06-jev-context.test.mjs):
+            // the error variant renders state.error. Do not add a second
+            // field that leaves the original text in the outgoing request.
+            const field = ref.part.state.status === "error" ? "error" : "output";
+            ref.part.state[field] = tombstone({ ...item, tokens: decision.tokens ?? item.tokens ?? 0 }, plan);
           }
         } else {
           const droppedParts = new Set(

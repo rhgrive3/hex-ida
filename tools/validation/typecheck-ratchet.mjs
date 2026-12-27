@@ -234,8 +234,9 @@ export function evaluateTypecheckRatchet({
   targetFiles,
   baseline,
   errorCounts,
-  globalErrors = [],
+  globalErrors: diagnostics = [],
 }) {
+  const globalErrors = [...diagnostics];
   const baselineFiles = baseline && typeof baseline.files === "object" && baseline.files !== null
     ? baseline.files
     : {};
@@ -483,7 +484,12 @@ async function main() {
   const excludePatterns = loadTsconfigExcludes(opts.tsconfigPath);
   const excludeMatchers = compileExcludeMatchers(excludePatterns);
   const targetFiles = collectTargetFiles(opts.repoRoot, excludeMatchers, DEFAULT_TARGET_DIR);
-  const { counts, globalErrors } = parseTscOutput(tscOutput, opts.repoRoot, excludeMatchers);
+  const { counts, globalErrors, excludedCounts } = parseTscOutput(tscOutput, opts.repoRoot, excludeMatchers);
+  // TEST-R9-001: stdin has no exit status to distinguish a clean tsc from a broken pipe.
+  if (!opts.run && !counts.size && !excludedCounts.size && !globalErrors.length) {
+    console.error("[typecheck-ratchet] FAIL: no TypeScript diagnostics on stdin. Use --run to verify a clean build.");
+    process.exit(1);
+  }
   if (opts.run && (tscSignal || (tscStatus !== 0 && counts.size === 0 && globalErrors.length === 0))) {
     console.error(
       `[typecheck-ratchet] FAIL: tsc exited abnormally (status=${tscStatus}, signal=${tscSignal || "none"}) without TypeScript diagnostics.`
@@ -505,6 +511,12 @@ async function main() {
       errorCounts: counts,
       typescriptVersion: detectTypeScriptVersion(opts.repoRoot),
     });
+    // TEST-R9-002: a fresh baseline must still reject suppressed and out-of-scope errors.
+    const checked = evaluateTypecheckRatchet({repoRoot:opts.repoRoot, targetFiles, baseline, errorCounts:counts});
+    if (!checked.ok) {
+      console.error("[typecheck-ratchet] FAIL: refusing invalid baseline", checked.globalErrors, checked.unexpectedErrors);
+      process.exit(1);
+    }
     fs.mkdirSync(path.dirname(opts.baselinePath), { recursive: true });
     fs.writeFileSync(opts.baselinePath, serializeBaseline(baseline), "utf8");
     console.log(
