@@ -3230,3 +3230,34 @@ test('REG-INDEX-RESTORE: failed legacy open releases its pause before reporting 
   await probe;
   assert.ok((await coverage()).spans.length > 0);
 });
+
+test('#10217: interactive metadata-aware scans preserve a parked WASM cursor and suppress non-code calls', async () => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  const worker = createClassicLegacyWorker();
+  worker.sandbox.__HEX_ENGINE_BRIDGE__ = bridge;
+  const code = new Uint32Array([0x94000000, 0x94000002, 0x94000001, RET]);
+  const file = makeFileFromBytes('objects.bin', new Uint8Array(code.buffer));
+  const region = { id:'text', section:'__text', segment:'__TEXT', fileOffset:0n,
+    vmAddr:0x1000n, size:BigInt(file.size), exec:true, zerofill:false,
+    dataInCode:[{ address:0x1004n, length:4 }] };
+  await setupWorkerWithRegions(worker, { file, regions:[region] });
+  worker.evalInContext(`slices[0].info = { filetype:1, isArm64:true, relocations:[
+    { type:2, pcrel:true, length:2, section:'__text', segment:'__TEXT', address:0x1000n }
+  ] };`);
+  const request = { regionId:region.id, autoWasm:true, analysisPriority:'interactive' };
+  const meta = await worker.call('getScanMeta', { regionId:region.id });
+  assert.ok(meta.hasDataInCode && meta.hasObjectBranchRelocations);
+  const expected = await worker.call('scanProgram', request);
+  assert.deepEqual([...expected.callFrom], [0x1008n]);
+  const options = { rangeStart:0x4000n, totalWords:2 };
+  const parked = bridge.wasmCreateArm64ProgramScanSession(options);
+  assert.ok(parked);
+  try {
+    parked.scanChunk(new Uint32Array([NOP]), 1, () => {});
+    for (let i = 0; i < 2; ++i) assert.deepEqual(await worker.call('scanProgram', request), expected);
+    assert.equal(bridge.wasmCreateArm64ProgramScanSession(options), null);
+    const from = [];
+    parked.scanChunk(new Uint32Array([0x94000000]), 1, (_, sites, to, count) => from.push(...sites.slice(0, count)));
+    assert.deepEqual(from, [0x4004n]);
+  } finally { parked.dispose(); }
+});

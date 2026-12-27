@@ -115,7 +115,7 @@ let degradedNotified = false;
 // The loader registered its observer first, so its status is already current.
 // Test: tests/wasm-trap-recovery.test.mjs.
 registerWasmTrapObserver(() => {
-  activeProgramScanGeneration = 0;
+  sharedProgramScan.generation = foregroundProgramScan.generation = 0;
   const status = getHexEngineStatus();
   if (status?.failed) notifyHexEngineDegraded(status, null, 'trap_recovery_exhausted');
 });
@@ -182,7 +182,7 @@ export function getHexEngineStatus() {
 }
 
 export function resetHexEngineForTest() {
-  activeProgramScanGeneration = 0;
+  sharedProgramScan.generation = foregroundProgramScan.generation = 0;
   degradedNotified = false;
   if (wasmModuleApi && typeof wasmModuleApi.resetHexEngineForTest === 'function') {
     wasmModuleApi.resetHexEngineForTest();
@@ -11454,7 +11454,8 @@ export function wasmExtractElfSymbols(
 // ---------------------------------------------------------------------------
 // ARM64 Stateful Single-Pass ProgramScan API
 // ---------------------------------------------------------------------------
-let activeProgramScanGeneration = 0;
+const sharedProgramScan = { generation: 0 };
+const foregroundProgramScan = { generation: 0 };
 let nextProgramScanGeneration = 1;
 
 // Sparse function-boundary records. Always detach the output from scratch
@@ -11749,8 +11750,24 @@ export function wasmScanArm64LoopKills(words, base, offset, marks, state, header
 
 export function wasmCreateArm64ProgramScanSession(opts = {}) {
   if (getEngineMode(opts) === 'js') return noteFallback('program_scan', 'wasm_disabled');
-  if (activeProgramScanGeneration !== 0) return noteFallback('program_scan', 'session_busy');
-  const ex = getHexEngineExportsSafe(opts);
+  // #10217 (scan-parallel-equivalence.test.mjs): the classic worker
+  // must retain relocation and data-in-code filters while indexing is
+  // parked. Reuse the compiled module, never the parked scan's memory.
+  // Allow at most one additional session, only on explicit foreground use.
+  const isolate = sharedProgramScan.generation !== 0 && opts.isolateIfBusy === true;
+  const slot = isolate ? foregroundProgramScan : sharedProgramScan;
+  if (slot.generation !== 0) return noteFallback('program_scan', 'session_busy');
+  let ex = getHexEngineExportsSafe(opts);
+  if (isolate && ex) {
+    try {
+      const module = wasmModuleApi.getHexEngineWasmModule();
+      if (!module) return noteFallback('program_scan', 'module_unavailable');
+      ex = new WebAssembly.Instance(module).exports;
+      if (ex.hex_engine_init() !== HEX_OK) return noteFallback('program_scan', 'instance_init_failed');
+    } catch (error) {
+      return noteWasmFailure('program_scan', ex, error);
+    }
+  }
   if (
     !isWasmBulkMemorySupported()
     || !ex
@@ -11867,13 +11884,13 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
     // 32768 words/sub-chunk: 128K(words) + 32K(kinds) + 512K(calls) + 512K(refs) + 32K(refKind) + 16B = 1216 KiB < 1536 KiB
     const SUB_CHUNK_WORDS = 32768;
     const sessionGen = nextProgramScanGeneration++;
-    activeProgramScanGeneration = sessionGen;
+    slot.generation = sessionGen;
     let disposed = false;
     const dispose = () => {
       if (disposed) return;
       disposed = true;
-      if (activeProgramScanGeneration === sessionGen) {
-        activeProgramScanGeneration = 0;
+      if (slot.generation === sessionGen) {
+        slot.generation = 0;
       }
     };
 
@@ -11885,7 +11902,7 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
         if (inScanChunk) {
           throw new Error('program_scan:reentrant_scan_chunk');
         }
-        if (disposed || activeProgramScanGeneration !== sessionGen) {
+        if (disposed || slot.generation !== sessionGen) {
           throw new Error('program_scan:session_disposed');
         }
         if (!wordsU32 || typeof wordsU32.length !== 'number' || !wordsU32.buffer) {
@@ -11901,7 +11918,7 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
           let pos = 0;
           while (pos < total) {
             // REG-WASM-CLEANUP: user callbacks between chunks can retire this instance.
-            if (disposed || activeProgramScanGeneration !== sessionGen)
+            if (disposed || slot.generation !== sessionGen)
               throw new Error('program_scan:session_disposed');
             const n = Math.min(SUB_CHUNK_WORDS, total - pos);
             let kindsCopy;

@@ -2562,6 +2562,7 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
       wasmBridgeRef = bridge || null;
       if (bridge && typeof bridge.wasmCreateArm64ProgramScanSession === 'function') {
         wasmSession = bridge.wasmCreateArm64ProgramScanSession({
+          isolateIfBusy: autoWasm && !background,
           rangeStart: region.vmAddr,
           totalWords: words,
           functionStarts: fnStarts,
