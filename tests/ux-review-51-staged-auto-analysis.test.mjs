@@ -1230,3 +1230,36 @@ test('REG-SCAN-ORDER: both automatic program producers check calls and reference
     assert.deepEqual([...program.callTo],[12n,16n]);
   }
 });
+
+test('REG-RESUME-MODE: automatic graphs rescan unmarked sessions but preserve a known source on rebuild', async t => {
+  const { applyAppAnalysisState, captureAppAnalysisState } = await import('../js/cache/analysis-resume.js');
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  for (const route of ['app', 'staged', 'shared']) {
+    const app = createHarnessApp();
+    t.after(() => app.v6.dispose());
+    const scans = [];
+    app.symbols.functionStartsComplete = true;
+    app.ensureFunctions = async () => app.symbols;
+    app.recoverRangeAppleMetadata = async () => {};
+    app.backend.scanProgram = async (regionId, observer, options) => {
+      scans.push(options.autoWasm === true);
+      return { regionId, callCount:1, callFrom:BigUint64Array.of(0x1004n), callTo:BigUint64Array.of(0x1200n) };
+    };
+    await app.ensureProgram();
+    const session = structuredClone(captureAppAnalysisState(app, ['programScan','programKey']));
+    assert.equal(applyAppAnalysisState(app,session), true);
+    assert.notEqual(app.program.__hexAutoWasm, true);
+    if (route === 'shared') installSharedAppArtifacts(app);
+    if (route === 'app') await app.ensureProgram({autoWasm:true});
+    else await app._buildV6AutoProviders(1,0).indexCallGraph();
+    assert.deepEqual(scans,[false,true],route);
+    assert.equal(app.program.__hexAutoWasm,true,route);
+    if (route === 'app') {
+      app.symbols.addFunctions([0x1600n]);
+      await app.ensureProgram();
+      assert.equal(app.program.__hexAutoWasm,true,'the rescanned graph is still automatic');
+      await app.ensureProgram({autoWasm:true});
+      assert.deepEqual(scans,[false,true]);
+    }
+  }
+});

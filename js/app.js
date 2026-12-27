@@ -315,6 +315,16 @@ function rowStatusText(app, row, total) {
   return total ? t('status.rowOf', { cur: current.toLocaleString(), total: lines.toLocaleString() }) : '';
 }
 
+// REG-RESUME-MODE (ux-review-51-staged-auto-analysis.test.mjs):
+// only an in-memory scan with proven automatic origin can confer the
+// same mode on another projection. Legacy checkpoints have no proof.
+const automaticProgramScans = new WeakSet();
+function projectAppProgram(scan, symbols, primary) {
+  const index = new ProgramIndex(scan, symbols, primary);
+  Object.defineProperty(index, '__hexAutoWasm', { value:automaticProgramScans.has(scan) });
+  return index;
+}
+
 export class App {
   get analysisEpoch() { return this.backend ? this.backend.analysisEpoch : -1; }
 
@@ -1736,8 +1746,8 @@ export class App {
     if(!regions.length)return null;
     const key=regions.map((r)=>r.id).join('|');
     const primary=this.codeRegion()||regions[0];
-    if((!options.autoWasm || this.program?.__hexAutoWasm !== false) && this.program&&this.programKey===key&&this.program.gen===this.symbols.gen&&!noProgramRegionsRead(this.program))return this.program;
-    if(!options.autoWasm && this.programScan&&this.programKey===key&&!noProgramRegionsRead(this.programScan)){this.program=new ProgramIndex(this.programScan,this.symbols,primary);this.viewer?.setProgram?.(this.program);return this.program;}
+    if((!options.autoWasm || this.program?.__hexAutoWasm === true) && this.program&&this.programKey===key&&this.program.gen===this.symbols.gen&&!noProgramRegionsRead(this.program))return this.program;
+    if(!options.autoWasm && this.programScan&&this.programKey===key&&!noProgramRegionsRead(this.programScan)){this.program=projectAppProgram(this.programScan,this.symbols,primary);this.viewer?.setProgram?.(this.program);return this.program;}
     if (this.programBusy && this.programBusyEpoch === epoch) {
       if (options.autoWasm && !this._programBusyControl?.autoWasm) {
         await waitForAppDependency(this.programBusy, signal);
@@ -1844,8 +1854,7 @@ export class App {
       if (!options.autoWasm) {
         this.programScan=merged;
         this.programKey=key;
-        this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
-        Object.defineProperty(this.program,'__hexAutoWasm',{value:false});
+        this.program=projectAppProgram(merged,this.symbols,this.codeRegion()||primary);
         this.viewer?.setProgram?.(this.program);
       }
       await this.recoverRangeAppleMetadata({ signal: controller.signal, autoWasm:options.autoWasm });
@@ -1853,8 +1862,8 @@ export class App {
       if (epoch !== this.backend.gen) return null;
       this.programScan=merged;
       this.programKey=key;
-      this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
-      Object.defineProperty(this.program,'__hexAutoWasm',{value:options.autoWasm === true});
+      if (options.autoWasm === true) automaticProgramScans.add(merged);
+      this.program = projectAppProgram(merged, this.symbols, this.codeRegion() || primary);
       this.viewer?.setProgram?.(this.program);
       if(this.symbols?.funcs?.length>0 && !controller.signal.aborted){
         const fmt=String(this.store.get('fileInfo')?.formatId||this.store.get('fileInfo')?.format||'').toLowerCase();
@@ -1876,7 +1885,7 @@ export class App {
               if (controller.signal.aborted || epoch !== this.backend.gen) return null;
               await runLocalHexSigScan(this);
               if (!controller.signal.aborted && epoch === this.backend.gen) {
-                this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
+                this.program=projectAppProgram(merged,this.symbols,this.codeRegion()||primary);
                 this.viewer?.setProgram?.(this.program);
               }
             }catch{ recordFallback('app:catch_L1608');/* optional signature pack */}
@@ -3130,7 +3139,7 @@ export class App {
         const hasCustomProgram = Object.prototype.hasOwnProperty.call(this, 'ensureProgram');
         // The installed browser producer returns a retryable placeholder
         // for failed reads. Go back through the producer on the next attempt.
-        let program = this.program?.__hexAutoWasm === false || noProgramRegionsRead(this.program) ? null : this.program || null;
+        let program = this.program?.__hexAutoWasm !== true || noProgramRegionsRead(this.program) ? null : this.program || null;
         if (!program && (regions.length > 0 || hasCustomProgram) && typeof this.ensureProgram === 'function') {
           try {
             // REG-10194-GRAPH (ux-review-51): names may arrive mid-scan.
