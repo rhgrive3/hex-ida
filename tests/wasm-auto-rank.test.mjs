@@ -1575,3 +1575,54 @@ test('REG-RTTI-FREE: context-sensitive casing and custom scorers cannot change s
       {code:'AUTO_WASM_REQUIRED'}));
   }
 });
+
+// #10195: direct queries must keep the caller's terms and optional scorers.
+function directPresetSeeds(goal, names, hooks, prepared = false) {
+  const cxxRtti = {classes:names.map((className,i)=>({className,methods:[1024n+BigInt(i)*256n]}))};
+  const opts = {cxxRtti,program:{functionRange:start=>({start,end:start+256n})},...hooks};
+  const expected = mode('js',()=>collectCxxRttiGoalSeeds(goal,opts));
+  const actual = mode('auto',()=>{
+    const rttiGoals = prepared ? prepareRttiGoals(cxxRtti,GOALS,null,null,matchText,{autoWasm:true}) : null;
+    return collectCxxRttiGoalSeeds(goal,{...opts,autoWasm:true,rttiGoals});
+  });
+  assert.deepEqual(actual,expected);
+  return actual;
+}
+
+test('#10195 RTTI preset keeps typed, raw and expanded terms alongside stock patterns',()=>{
+  const goal = {...parseGoal('money Flamingo'),raw:'Pelican',words:['Oriole'],terms:['Finch']};
+  assert.equal(goal.id,'money');
+  const names = ['Flamingo','Pelican','Oriole','Finch','Diamond','Wallet'];
+  for (const prepared of [false,true]) {
+    const seeds = directPresetSeeds(goal,names,{matchText,vendorOf,vendorConflicts},prepared);
+    assert.equal(seeds.length,names.length);
+  }
+});
+
+test('#10195 RTTI preset separates detection of vendors from conflict penalties',()=>{
+  for (const hooks of [{},{vendorConflicts},{vendorOf},{vendorOf,vendorConflicts}]) {
+    const seeds = directPresetSeeds(goalFromPreset('money'),['FirebaseMoney'],hooks);
+    assert.equal(seeds.length,1);
+  }
+});
+
+test('#10195 RTTI preset skips pattern-only hits when matchText is absent',()=>{
+  const money = goalFromPreset('money');
+  const names = ['Diamond','Money'];
+  assert.equal(directPresetSeeds(money,names,{}).length,1);
+  assert.equal(directPresetSeeds(money,names,{matchText}).length,2);
+});
+
+test('#10195 RTTI extra terms respect the preset exclusion spans',()=>{
+  const seeds = directPresetSeeds(parseGoal('health Flamingo'),['healthcheck','healthkit','healthcare'],{matchText});
+  assert.deepEqual(seeds.map(s=>s.className),['healthcare']);
+});
+
+test('#10195 prepared stock RTTI keeps implicit vendor and text policies',()=>mode('auto',()=>{
+  const cxxRtti = {classes:['FirebaseMoney','Diamond'].map((className,i)=>({className,methods:[1024n+256n*BigInt(i)]}))};
+  const goal = goalFromPreset('money');
+  const rttiGoals = prepareRttiGoals(cxxRtti,GOALS,null,null,null,{autoWasm:true});
+  const expected = collectCxxRttiGoalSeeds(goal,{cxxRtti,matchText,vendorOf,vendorConflicts});
+  assert.equal(expected.length,2);
+  assert.deepEqual(collectCxxRttiGoalSeeds(goal,{cxxRtti,rttiGoals}),expected);
+}));

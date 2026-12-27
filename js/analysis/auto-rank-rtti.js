@@ -12,19 +12,22 @@ import { hasAutoRttiMethods, visitAutoRttiMethods } from './cxx/stripped-rtti-re
 // REG-RTTI-FREE (wasm-auto-rank.test.mjs). Mode 22 tokenizes both
 // primary and secondary terms. Kind 16 checks weighted text matches
 // only when the token score is absent and matchText was requested.
-function addFreeQuery(rules, {goal, matchText, vendorOf, vendorConflicts}) {
+function addQuery(rules, {goal, matchText, vendorOf, vendorConflicts}) {
   if ((typeof matchText === 'function' && matchText !== stockMatchText) ||
       (typeof vendorOf === 'function' && vendorOf !== stockVendorOf) ||
       (typeof vendorConflicts === 'function' && vendorConflicts !== stockVendorConflicts)) {
     autoWasmRequired('auto_rank_rtti', 'custom_scorer');
   }
-  if (typeof goal.text !== 'string' || goal.literalLabel ||
-      goal.strong?.length || goal.weak?.length || goal.avoid?.length) {
+  const free = goal.id === 'free';
+  const id = free ? GOALS.length : GOALS.findIndex(g => g.id === goal.id);
+  if (id < 0 || (free && typeof goal.text !== 'string') || goal.literalLabel ||
+      (free && (goal.strong?.length || goal.weak?.length || goal.avoid?.length))) {
     autoWasmRequired('auto_rank_rtti', 'hex_auto_rank_text');
   }
-  const id = GOALS.length;
-  rules.push([0, id, ''], [14, id, goal.text]);
-  if (goal.raw) rules.push([14, id, goal.raw]);
+  if (free) rules.push([0, id, '']);
+  if (typeof goal.text === 'string') rules.push([14, id, goal.text]);
+  if (typeof goal.raw === 'string' && goal.raw) rules.push([14, id, goal.raw]);
+  if (!free) rules.push([15, id, goal.id]);
   for (const list of [goal.words, goal.terms, goal.extraTerms]) {
     if (!Array.isArray(list)) continue;
     for (const term of list) {
@@ -38,6 +41,8 @@ function addFreeQuery(rules, {goal, matchText, vendorOf, vendorConflicts}) {
       }
     }
   }
+  // DirectRtti (23) keeps preset patterns, TokenRtti (24) omits them.
+  return {columnId:free ? 0 : id, mode:free ? 22 : typeof matchText === 'function' ? 23 : 24};
 }
 
 function hitColumn(columns, id) {
@@ -46,12 +51,12 @@ function hitColumn(columns, id) {
   return column;
 }
 
-export function prepareAutoRtti(cxx, checks, free = null) {
+export function prepareAutoRtti(cxx, checks, query = null) {
   const rules = checks.slice(0, 3).map((re,i) => [9, i, re]);
   const columns = new Map();
-  if (free) {
-    addFreeQuery(rules, free);
-    columns.set('free', {matches:new Map(), owners:new Map()});
+  const {mode, columnId} = query ? addQuery(rules, query) : {mode:12, columnId:0};
+  if (query) {
+    columns.set(query.goal.id, {matches:new Map(), owners:new Map()});
   } else {
     GOALS.forEach((g, i) => {
       rules.push([14, i, goalFromPreset(g.id).text], [15, i, g.id]);
@@ -74,8 +79,7 @@ export function prepareAutoRtti(cxx, checks, free = null) {
     if (name.length > 65535 && !(Array.isArray(c.methods) && c.methods.length)) return '';
     return name;
   });
-  const mode = free ? 22 : 12;
-  const hits = scanLexicon(dict, names, mode);
+  const hits = scanLexicon(dict, names, mode, columnId);
   const byClass = new Map();
   let previous=-1, populated=false;
   for (const row of hits) {
@@ -89,20 +93,22 @@ export function prepareAutoRtti(cxx, checks, free = null) {
     column.owners.set(names[row.index], row.flags);
     byClass.set(row.index,0);
   }
-  if (!free || typeof free.vendorOf === 'function') {
+  if (!query || typeof query.vendorOf === 'function') {
     const vendors = autoVendorBatch(Array.from(byClass.keys(),i=>names[i]), null);
     let vendor=0;
     for (const id of byClass.keys()) byClass.set(id,encodeVendor(vendors[vendor++]));
   }
   const displayRules = encodeLexicon(checks.slice(3).map((re,i) => [7, i, re]));
-  return { autoWasm:true, columns, names, dict, mode, byClass, displayRules };
+  return { autoWasm:true, columns, names, dict, mode, columnId, byClass, displayRules };
 }
 
 function selectClasses(batch, column, goal, opts) {
   const rows = Array.from(column.matches);
   const n = rows.length, bytes = n * 24;
   if (!n) return [];
-  const noConflicts = goal.id === 'free' && typeof opts.vendorConflicts !== 'function';
+  // #10195: mode 12 is the shared stock index. Direct queries encode
+  // zero when vendorOf was omitted and opt into conflicts independently.
+  const noConflicts = batch.mode !== 12 && typeof opts.vendorConflicts !== 'function';
   const flags = goalFlags(goal, null, presetScopeLexicon.values.has(goal.id)) | (noConflicts ? 256 : 0);
   return requireAutoBatch('auto_rank_classes', 'hex_auto_rank_classes', bytes, (run, buffer, ptr) => {
     const data = new Float64Array(buffer, ptr, n * 2);
@@ -145,7 +151,7 @@ export function collectAutoRtti(batch, goal, cxx, opts, toAddress) {
   if (extra.size) {
     const names = Array.from(extra);
     for (const name of names) column.owners.set(name, 0);
-    for (const hit of scanLexicon(batch.dict, names, batch.mode)) {
+    for (const hit of scanLexicon(batch.dict, names, batch.mode, batch.columnId)) {
       hitColumn(batch.columns, hit.id).owners.set(names[hit.index], hit.flags);
     }
   }
