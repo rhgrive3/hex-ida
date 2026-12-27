@@ -415,6 +415,8 @@ test('REG-CALLS-END: use a proven last function end for both Calls views without
       assert.match(content.textContent, /Indexing is in progress/);
       let full = index();
       if (scenario === 'partial-before' || scenario === 'stale-during') {
+        // The preview renders before the VM resumes from the async snapshot.
+        await tick();
         assert.equal(requests, 1);
         if (scenario === 'partial-before') {
           proof.resolve({ snapshotId:'current', completeness:'partial' });
