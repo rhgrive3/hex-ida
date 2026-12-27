@@ -442,6 +442,86 @@ test('a class reference reads as the class and opens its slot', () => {
   } finally { restore(); }
 });
 
+test('#10201 folds only a contiguous run of ten or more top-of-body declarations', async () => {
+  const restore = installFakeDom();
+  try {
+    const { codeElementHasIdentifier } = await import('../../js/ui/decompiler-provenance.js');
+    const header = { kind: 'sig', text: 'int f(void)' };
+    const brace = { kind: 'ctrl', text: '{' };
+    const locals = Array.from({ length: 10 }, (_, i) => ({ kind: 'decl', indent: 1, text: `int local_${i};` }));
+    const stmt = { kind: 'stmt', text: 'work();' };
+    const render = lines => createDecompilerProvenanceView({ value: { lines } }, {
+      cleanView: false, idaStyle: false, lineNotes: false,
+      userVarNames: () => new Map([['local_1', 'renamed'], ['local_2', 'local_9']]),
+    });
+    for (const lines of [
+      [...locals, header, brace, stmt],
+      [header, brace, ...locals.slice(1), stmt, ...locals],
+      [header, brace, stmt, brace, ...locals],
+      [header, ...locals],
+    ]) {
+      const view = render(lines);
+      assert.equal(view.code.querySelector('.ui-decl-fold'), null);
+      assert.equal(view.code.querySelectorAll('.is-decl').length, lines.filter(l => l.kind === 'decl').length);
+      view.destroy();
+    }
+    for (const head of [[header, brace], [{ ...header, text: 'int f(void) {' }]]) {
+      const view = render([...head, ...locals, stmt, { kind: 'decl', text: 'int later;' }]);
+      const group = view.code.querySelector('.ui-local-decls');
+      const toggle = view.code.querySelector('.ui-decl-fold');
+      assert.equal(group.hidden, true);
+      assert.equal(group.children.length, 10);
+      assert.equal(view.code.querySelectorAll('.is-decl').length, 11);
+      assert.equal(toggle.getAttribute('aria-controls'), group.id);
+      assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+      assert.equal(codeElementHasIdentifier(view.code, 'renamed'), true);
+      assert.equal(codeElementHasIdentifier(view.code, 'local_1'), false);
+      assert.equal(codeElementHasIdentifier(view.code, 'local_2'), true, 'rename to an existing local was rejected');
+      assert.equal(codeElementHasIdentifier(view.code, 'local_9'), true);
+      assert.equal(view.code.textContent, view.getCompilableText());
+      toggle.click();
+      assert.equal(group.hidden, false);
+      assert.equal(view.code.textContent, view.getCompilableText());
+      view.destroy();
+    }
+  } finally { restore(); }
+});
+
+test('#10201 a goal jump opens a declaration in a later render chunk without losing its row', async () => {
+  const restore = installFakeDom();
+  try {
+    const lines = [
+      { kind: 'decl', text: '/* unresolved GP/FP return */ int sub_10056AB64(void)' },
+      { kind: 'sig', text: '{' },
+      ...Array.from({ length: 180 }, (_, i) => ({ kind: 'decl', indent: 1, text: `int phi_${i};` })),
+      { kind: 'stmt', text: 'return 1;' },
+    ];
+    lines[170] = { kind: 'decl', indent: 1, text: 'int phi_168 = read();', source: { addresses: [0x1234n] } };
+    let jump, scrolled;
+    const view = createDecompilerProvenanceView({ value: { lines } }, {
+      cleanView: false, idaStyle: false, lineNotes: false,
+      prepareLineHighlights(_lines, jumpToFirst) {
+        jump = jumpToFirst;
+        return { indices: [181], apply(row) { row.scrollIntoView = () => { scrolled = row; }; } };
+      },
+    });
+    assert.equal(view.code.querySelectorAll('.is-sig').length, 1);
+    assert.match(view.code.querySelector('.is-sig').textContent, /sub_10056AB64/);
+    assert.equal(view.code.querySelector('.ui-local-decls').hidden, true);
+    jump();
+    await settle(() => scrolled);
+    assert.match(scrolled.textContent, /phi_179/);
+    assert.equal(view.code.querySelector('.ui-local-decls').hidden, false);
+    assert.equal(view.code.querySelector('.ui-decl-fold').getAttribute('aria-expanded'), 'true');
+    view.code.querySelector('.ui-decl-fold').click();
+    assert.equal(view.lookupAddress(0x1234n), true);
+    assert.equal(view.code.querySelector('.ui-local-decls').hidden, false);
+    assert.match(view.code.querySelector('.selected').textContent, /phi_168/);
+    assert.equal(view.code.textContent, view.getCompilableText());
+    view.destroy();
+  } finally { restore(); }
+});
+
 test('reading syntax keeps width, signedness, evaluation order and ambiguous C expressions', async () => {
   const { readingLine } = await import('../../js/decompiler/reading-view.js');
   assert.equal(readingLine('void reset(void)', true), 'function reset(): void');

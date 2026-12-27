@@ -23,6 +23,8 @@ function safeBigInt(value) {
   return null;
 }
 
+import { createDeclarationFold } from './pseudocode-decl-fold.js';
+
 /*
  * Display-only C highlighting. Each token is a child span of its line, so the
  * line's text (what Copy and the provenance map see) stays byte-identical.
@@ -896,7 +898,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
   let selectedOrigIndices = null;
   let ensureRenderedThrough = null;
   let nextScroll = 'center';
+  const declarations = createDeclarationFold(codeId, text);
   const scrollRowIntoView = (row) => {
+    declarations.reveal(row);
     const block = nextScroll;
     nextScroll = 'center';
     if (!row || typeof row.scrollIntoView !== 'function') return;
@@ -1650,7 +1654,15 @@ export function createDecompilerProvenanceView(query, options = {}) {
       const activeLines = cleanViewOn ? cleanLines : indexedRaw;
       shownLines = activeLines;
       const activePrelude = preludeLength(activeLines);
-      const signature = reading.enabled ? findSignatureLineIndex(activeLines) : -1;
+      // #10201, sub_10056AB64 (tests/ui/pseudocode-first-view.browser.mjs):
+      // the bridge tags /* unresolved GP/FP return */ ... as decl and the
+      // following brace as sig. Check the first non-prelude header in both
+      // views, including Objective-C methods without an explicit sig tag.
+      const header = scanBracesOutsideStrings(lineTextOf(activeLines[activePrelude]), false).code;
+      const hasBody = header.endsWith('{') || lineTextOf(activeLines[activePrelude + 1]).trim() === '{';
+      const signature = hasBody && /\(|^[+-]\s*\[/.test(header) && !/^(?:if|while|for|switch)\b/.test(header)
+        ? activePrelude : activeLines.findIndex(line => line.kind === 'sig' && line.text.trim() !== '{');
+      const appendFolded = declarations.prepare(activeLines, signature);
       syncPreludeUi(activePrelude);
       const renderEpoch = ++renderSeq;
       const origIndicesOf = (lineObj) => {
@@ -1763,7 +1775,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         const content = line.kind === 'blank' ? '' : '    '.repeat(Math.max(0, line.indent || 0)) + lineStr;
         const rowClasses = ['ui-pseudocode-line'];
         if (index < activePrelude) rowClasses.push('prelude');
-        const isSig = line.kind === 'sig';
+        const isSig = index === signature || (line.kind === 'sig' && lineStr.trim() !== '{');
         if (isSig) {
           rowClasses.push('is-sig');
           if (fnComment && !commentInserted) {
@@ -1771,7 +1783,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
             commentInserted = true;
           }
         }
-        if (line.kind === 'decl') {
+        if (!isSig && line.kind === 'decl') {
           rowClasses.push('is-decl');
           if (activeLines[index + 1]?.kind !== 'decl') rowClasses.push('is-decl-last');
         }
@@ -1789,7 +1801,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
           if (plain) row.append(plain);
           plainPrelude.push({ row, content, startsInComment, hasTail });
         } else {
-          highlightOpts.isSig = isSig || index === signature;
+          highlightOpts.isSig = isSig;
           highlightOpts.reading = reading.enabled && index >= activePrelude;
           appendHighlighted(row, content, highlightOpts);
           if (notesOn && index >= activePrelude) {
@@ -1862,7 +1874,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
             }
           }
         }
-        container.append(row);
+        if (appendFolded) appendFolded(container, index, row);
+        else container.append(row);
       }
         if (frag) {
           if (late && preludeAnchor) code.insertBefore(frag, preludeAnchor);
