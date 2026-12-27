@@ -158,6 +158,31 @@ async function resizeListing(page, height) {
   await page.waitForFunction(() => window.__app._resizeTimer === null && !window.__app.viewer.frame);
 }
 
+// PR #10210: the debounced measurement must not snap a partial top
+// row into place after ResizeObserver has revealed the selected last row.
+async function resizeSelection(page) {
+  const viewport = page.locator('#viewport.mode-asm');
+  await viewport.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await settle(page);
+  const last = await lastRow(viewport);
+  await page.mouse.click(last.x, last.y);
+  assert.equal(await page.evaluate(() => window.__app.viewer.selectedRow), last.row);
+  await resizeListing(page, 899);
+  const resized = await lastRow(viewport);
+  assert.equal(resized.hit, last.row, JSON.stringify(resized));
+  assert.equal(await page.evaluate(() => window.__app.viewer.selectedRow), last.row);
+
+  // Scrolling the selection out of sight must leave the reader's place
+  // alone, including the partial row at the top.
+  await viewport.evaluate(el => { el.scrollTop = 13; });
+  await settle(page);
+  await resizeListing(page, 898);
+  assert.equal(await viewport.evaluate(el => el.scrollTop), 13);
+  assert.equal(await page.evaluate(() => window.__app.viewer.selectedRow), last.row);
+  await page.evaluate(() => window.__app.viewer.deselect());
+  await resizeListing(page, 900);
+}
+
 async function fractionalListing(page) {
   const viewport = page.locator('#viewport.mode-asm');
   for (const zoom of [0.9, 1.1, 1.25, 1.5, 1.75]) {
@@ -341,6 +366,7 @@ try {
         await omnibox(page);
         await listing(page);
         if (locale === 'ja-JP' && width === 1440) {
+          await resizeSelection(page);
           await cachedShortListing(page);
           await fractionalListing(page);
           await roundedViewportFit(page);

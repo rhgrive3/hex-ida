@@ -284,8 +284,12 @@ export class CodeViewer {
   }
   measure() {
     const oldTop = this.mode === 'hex' && this.totalRows ? this.topRow() : null;
-    this._applyRowHeight();
-    this._recomputeWindow(oldTop == null);
+    const heightChanged = this._applyRowHeight();
+    // PR #10210 (tests/ui/workbench-boundaries.browser.mjs): after a
+    // 900 → 899px resize, snapping 703px to row 31 (682px) hides the
+    // selected final instruction. Preserve the exact offset when the
+    // assembly rows have not changed size, even after manual scrolling.
+    this._recomputeWindow(oldTop == null && heightChanged);
     if (oldTop != null) this.goToRow(oldTop, 'top');
   }
   _recomputeWindow(keepPosition) {
