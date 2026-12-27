@@ -985,20 +985,31 @@ test('REG-LIGHTNINGCSS-STYLE: bound optional lift work before rewrites, retain t
   assert.equal(liftHintWasm([body.repeat(1024)], false, {}), 'work-budget');
 });
 
-test('REG-LIGHTNINGCSS-STYLE: automatic WASM preserves all statements and addresses on a 450-diamond CFG', async () => {
-  const addr = 0x4000n;
-  const words = [];
-  for (let i = 0; i < 450; ++i) words.push(0xb4000040, 0x91000421 + (i << 10));
-  words.push(0xaa0103e0, 0xd65f03c0);
-  const model = { architecture:'arm64', instructions:words.map((word, row) => ({ word, row, address:addr + BigInt(4 * row) })) };
-  const options = { addr, name:'many_diamonds', autoWasm:true, globalDataDisplay:true };
-  const original = decompile(model, { ...options, preserveRegisterLevel:true });
-  assert.equal(original.engine, 'wasm');
-  assert.ok(original.lines.length > 2500);
-  const result = decompile(model, options);
-  assert.equal(result.engine, 'wasm');
-  assert.ok(result.warnings.includes('wasm-style-skipped:work-budget'));
-  assert.equal(result.pseudocode, original.pseudocode);
-  assert.deepEqual(result.lines, original.lines);
-  assert.deepEqual(result.sourceMap, original.sourceMap);
-});
+// #10211 / #10212: grouping five declarations per row shortens the 450
+// diamonds from 2707 to 2347 rows. Keep the original ungrouped stress case
+// and exceed 2500 physical rows in grouped display as well.
+for (const [diamonds, globalDataDisplay] of [[450, false], [450, true], [500, true]]) {
+  test(`REG-LIGHTNINGCSS-STYLE: automatic WASM preserves all statements and addresses on a ${diamonds}-diamond CFG (display=${globalDataDisplay})`, () => {
+    const addr = 0x4000n;
+    const words = [];
+    for (let i = 0; i < diamonds; ++i) words.push(0xb4000040, 0x91000421 + (i << 10));
+    words.push(0xaa0103e0, 0xd65f03c0);
+    const model = { architecture:'arm64', instructions:words.map((word, row) => ({ word, row, address:addr + BigInt(4 * row) })) };
+    const options = { addr, name:'many_diamonds', autoWasm:true, globalDataDisplay };
+    const original = decompile(model, { ...options, preserveRegisterLevel:true });
+    assert.equal(original.engine, 'wasm');
+    const declarations = [...original.pseudocode.matchAll(/^ +uint64_t (v\d+(?:, v\d+)*);$/gm)];
+    const locals = declarations.flatMap(match => match[1].split(', '));
+    assert.deepEqual(locals, Array.from({ length:diamonds }, (_, i) => 'v' + (i + 1)));
+    assert.equal(declarations.length, globalDataDisplay ? diamonds / 5 : diamonds);
+    assert.equal(original.pseudocode.match(/\bif *\(/g)?.length, diamonds);
+    assert.ok(original.lines.length + locals.length - declarations.length > 2500);
+    if (!globalDataDisplay || diamonds === 500) assert.ok(original.lines.length > 2500);
+    const result = decompile(model, options);
+    assert.equal(result.engine, 'wasm');
+    assert.ok(result.warnings.includes('wasm-style-skipped:work-budget'));
+    assert.equal(result.pseudocode, original.pseudocode);
+    assert.deepEqual(result.lines, original.lines);
+    assert.deepEqual(result.sourceMap, original.sourceMap);
+  });
+}
