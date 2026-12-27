@@ -2516,6 +2516,89 @@ test('REG-AUTO-FIELD native worker selects pair widths, signed offsets and per-s
   assert.equal(batches,3);
 });
 
+test('REG-FIELD-STREAM: automatic verification streams beyond the reusable prefix and keeps bounded scans hot', async () => {
+  const bridge = await import('../js/core/scan-worker-bridge.js');
+  const worker = createClassicLegacyWorker();
+  const mb = 1024 * 1024;
+  const words = new Uint32Array(6 * mb / 4 + 1).fill(NOP);
+  const rows = [0, 4 * mb / 4 - 1, 4 * mb / 4, words.length - 1];
+  for (const i of rows) words[i] = encLdrUoff32(0, 2, 12);
+  const file = makeFileFromBytes('stream', new Uint8Array(words.buffer));
+  const reads = [];
+  const slice = file.slice;
+  file.slice = (a, b) => { reads.push([a, b]); return slice(a, b); };
+  const region = { id:1, vmAddr:0x1000n, fileOffset:0n, size:BigInt(file.size), section:'__text' };
+  await setupWorkerWithRegions(worker, { file, regions:[region] });
+  worker.sandbox.Words.setWasmBridge(bridge);
+  const query = { regionId:1, offset:12n, size:4, autoWasm:true };
+  if (bridge.getEngineMode() === 'js') {
+    await assert.rejects(worker.call('fieldAccess', query), /AUTO_WASM_REQUIRED/);
+  } else {
+    const full = await worker.call('fieldAccess', query);
+    assert.equal(full.complete, true);
+    assert.deepEqual(Array.from(full.results, hit => hit.row), rows);
+    assert.deepEqual(reads.filter(([a]) => a >= 4 * mb),
+      [[4 * mb, 5 * mb], [5 * mb, 6 * mb], [6 * mb, file.size]]);
+    reads.length = 0;
+    // Advance both readers together, with each physical read pending
+    // until the next turn. Identical in-flight reads must still coalesce.
+    worker.sandbox.yieldToQueue = async () => {};
+    file.slice = (a, b) => ({
+      async arrayBuffer() {
+        reads.push([a, b]);
+        await new Promise(setImmediate);
+        return slice(a, b).arrayBuffer();
+      },
+    });
+    const [again, concurrent] = await Promise.all([worker.call('fieldAccess', query), worker.call('fieldAccess', query)]);
+    assert.deepEqual(again, full);
+    assert.deepEqual(concurrent, full);
+    assert.deepEqual(reads, [[4 * mb, 5 * mb], [5 * mb, 6 * mb], [6 * mb, file.size]]);
+    reads.length = 0;
+    const capped = await worker.call('fieldAccess', { ...query, limit:2 });
+    assert.equal(capped.capped, true);
+    assert.deepEqual(Array.from(capped.results, hit => hit.row), rows.slice(0, 2));
+    assert.deepEqual(reads, []);
+    assert.deepEqual(await worker.call('fieldAccess', { ...query, autoWasm:false }), full);
+    assert.ok(reads.length && reads.every(([a, b]) => b - a <= mb / 4));
+
+    // A virtual source can differ from the open file even beyond the cache.
+    worker.sandbox.readRange = async (_offset, length) => new Uint8Array(length);
+    const virtual = await worker.call('fieldAccess', query);
+    assert.equal(virtual.complete, true);
+    assert.equal(virtual.results.length, 0);
+  }
+});
+
+test('REG-FIELD-STREAM: cancellation during the final automatic read discards that window', async () => {
+  const bridge = await import('../js/core/scan-worker-bridge.js');
+  const worker = createClassicLegacyWorker({standalone:true});
+  const tail = 4 * 1024 * 1024;
+  const words = new Uint32Array(tail / 4 + 1).fill(NOP);
+  words[words.length - 1] = encLdrUoff32(0, 2, 12);
+  const file = makeFileFromBytes('cancel', new Uint8Array(words.buffer));
+  const region = { id:1, vmAddr:0x1000n, fileOffset:0n, size:BigInt(file.size), section:'__text' };
+  await setupWorkerWithRegions(worker, { file, regions:[region] });
+  worker.sandbox.Words.setWasmBridge(bridge);
+  const slice = file.slice;
+  file.slice = (a, b) => ({
+    async arrayBuffer() {
+      if (a === tail) await worker.sandbox.onmessage({data:{t:'cancel',epoch:1}});
+      return slice(a, b).arrayBuffer();
+    },
+  });
+  const result = worker.call('fieldAccess', { requestId:3, regionId:1, offset:12n, size:4, autoWasm:true, fieldPacket:1 });
+  if (bridge.getEngineMode() === 'js') {
+    await assert.rejects(result, /AUTO_WASM_REQUIRED/);
+  } else {
+    const packet = await result;
+    assert.equal(packet.cancelled, true);
+    assert.equal(packet.complete, false);
+    assert.equal(packet.capped, false);
+    assert.equal(packet.pages.length, 0);
+  }
+});
+
 test('REG-FIELD-PACKET: automatic field pages carry native group positions across RMW and block boundaries', async () => {
   const release = await import('../js/core/scan-worker-bridge.js');
   const { Backend } = await import('../js/backend.js');

@@ -44,17 +44,17 @@ class LazyFolderMap extends Map {
       this._isBigIntKeyed = true;
     }
   }
-  _readAuto(keys, normalize, unified, snapshot) {
+  _readAuto(keys, normalize, unified, snapshot, lookup = null) {
     const values = [];
     for (let base = 0; base < keys.length; base += 8192) {
       const end = Math.min(keys.length, base + 8192);
-      const cached = this._lazySource && this._lazySource === unified && snapshot;
+      const cached = this._lazySource && this._lazySource === unified && (snapshot || lookup);
       const refs = !cached && this._lazySource?._readAuto?.(keys.slice(base, end), normalize);
       for (let i = base; i < end; ++i) {
         const key = keys[i];
         if ((!refs && !cached) || super.has(key) || this._deleted?.has(key)) values.push(this.get(key));
         else {
-          const ref = cached ? cached.get(key) : refs[i - base];
+          const ref = cached ? (lookup ? lookup(i, key) : cached.get(key)) : refs[i - base];
           const id = ref && this._lazyResolver(ref);
           values.push(id ?? (this._unclassifiedAddrs && binarySearchBigInt(this._unclassifiedAddrs, key)
             ? this._unclassifiedId : undefined));
@@ -243,6 +243,9 @@ class LazyFolderMap extends Map {
     }
   }
 }
+// REG-TREE-QUEUE-METADATA. Only this built-in reader understands
+// ordinal lookups. A replaced method still receives its regular Map.
+export const readAutoFolders = LazyFolderMap.prototype._readAuto;
 
 const ROOT_ID = 'root';
 const UNCLASSIFIED_ID = 'Unclassified';

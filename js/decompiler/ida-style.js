@@ -17337,15 +17337,20 @@ export function idaStyleLines(lines, options = {}) {
     // A translation unit may hold helper functions before the one asked for:
     // each function is rewritten on its own, never as one body.
     // standard POSIX calls get their real argument count first (`fork(x0, x1)` -> `fork()`)
-    if (options.reexecutable !== true) lines = hideRepeatedCompareComments(lines);
-    const usesObj = lines.some((x) => x !== null && typeof x === 'object');
-    const indentUnitAll = usesObj ? 4 : detectIndentUnit(lines);
-    const recsAll = recordsFromLines(lines, indentUnitAll, options);
-    if (options.reexecutable !== true && fixPosixArity(recsAll)) {
-      lines = recsAll.map((r, i) => (r.blank ? lines[i] : recToLine(r, usesObj)));
+    const reexecutable = options.reexecutable === true;
+    if (!reexecutable) lines = hideRepeatedCompareComments(lines);
+    let unit = reexecutable ? unitPlanWasm(null, lines, options) : null;
+    if (!unit && reexecutable && options.autoWasm) autoWasmRequired('ida_unit','hex_ida_cleanup');
+    let recsAll;
+    if (!unit) {
+      const usesObj = lines.some((x) => x !== null && typeof x === 'object');
+      recsAll = recordsFromLines(lines, usesObj ? 4 : detectIndentUnit(lines), options);
+      if (!reexecutable && fixPosixArity(recsAll)) {
+        lines = recsAll.map((r, i) => (r.blank ? lines[i] : recToLine(r, usesObj)));
+      }
+      if (options.reexecutable || options.autoWasm) unit = unitPlanWasm(recsAll, lines, options);
+      if (!unit && options.autoWasm) autoWasmRequired('ida_unit','hex_ida_cleanup');
     }
-    const unit=options.reexecutable || options.autoWasm ? unitPlanWasm(recsAll,lines,options) : null;
-    if (!unit && options.autoWasm) autoWasmRequired('ida_unit','hex_ida_cleanup');
     const { chunks, tail } = unit ?? functionChunks(recsAll);
     if (unit) lines=unit.lines;
     if (!chunks.length) return { lines: lines.slice(), applied: false };
@@ -17372,11 +17377,11 @@ export function idaStyleLines(lines, options = {}) {
       const sigAt = findSignature(recsAll, from, to);
       return sigAt < 0 ? null : recsAll[sigAt];
     };
-    const sigs = unit ? unit.plans.map(({sig},i)=>recsAll[chunks[i][0]+sig]) : chunks.map(chunkSig);
+    const sigs = !unit ? chunks.map(chunkSig) : reexecutable ? []
+      : unit.plans.map(({sig},i)=>recsAll[chunks[i][0]+sig]);
     // the function being read comes last; everything before it is a helper
     let target = -1;
     for (let c = 0; c < sigs.length; c++) if (sigs[c]) target = c;
-    const reexecutable = options.reexecutable === true;
     const foldHelpers = !reexecutable && options.hideHelpers !== false && chunks.length > 1 && target > 0;
     const repaired = !unit && repairClobberedHelperSignatures(lines, chunks, sigs, recsAll, target);
     if (repaired) {

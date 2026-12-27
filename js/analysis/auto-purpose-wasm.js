@@ -13,7 +13,7 @@ function batch(cmd, n, count, data) {
     const view=new Uint32Array(buffer,ptr,data.length);
     view.set(data);
     if (scan(ptr,bytes,cmd,n,count)) return null;
-    data.set(view);
+    data.set(cmd ? view.subarray(0,H) : view);
     return true;
   });
   return data;
@@ -23,8 +23,7 @@ function put64(data,i,v) {
   data[i]=Number(bits&0xffffffffn);
   data[i+1]=Number((bits>>32n)&0xffffffffn);
 }
-function interner() {
-  const ids=new Map();
+function interner(ids=new Map()) {
   return key=>{
     if (key==null) return 0;
     if (!ids.has(key)) ids.set(key,ids.size+1);
@@ -35,22 +34,24 @@ function interner() {
 function referenceTexts(refs, textAt) {
   if (!refs.length) return { texts:[], formatTexts:[], formats:0 };
   const strings=refs.map(s=>({ text:s.text || (s.addr==null ? null : textAt?.(s.addr)?.text) || '', addr:s.addr, row:s.row }));
-  let p=H+4*refs.length, size=p;
-  for (const s of strings) {
-    if (s.text.length>65535) autoWasmRequired(DOMAIN,ENTRY);
-    size+=(s.text.length+1)>>>1;
+  const dictionary=new Map(), intern=interner(dictionary), keys=[];
+  let limit=H+4*refs.length, size=H+refs.length;
+  for (const {text} of strings) {
+    const words=(text.length+1)>>>1;
+    if (text.length>65535 || (limit+=words)>2*1024*1024) autoWasmRequired(DOMAIN,ENTRY);
+    const before=dictionary.size;
+    keys.push(intern(text));
+    if (dictionary.size!==before) size+=1+words;
   }
-  if (size>2*1024*1024) autoWasmRequired(DOMAIN,ENTRY);
-  const data=new Uint32Array(size), chars=new Uint16Array(data.buffer), seen=new Set();
-  for (let i=0;i<refs.length;++i) {
-    const text=strings[i].text;
-    data[H+4*i]=text.length;
-    data[H+4*i+1]=Number(seen.has(text));
-    seen.add(text);
+  const data=new Uint32Array(size), chars=new Uint16Array(data.buffer);
+  data.set(keys,H);
+  let p=H+keys.length+dictionary.size;
+  for (const [text,id] of dictionary) {
+    data[H+keys.length+id-1]=text.length;
     for (let j=0;j<text.length;++j) chars[2*p+j]=text.charCodeAt(j);
     p+=(text.length+1)>>>1;
   }
-  batch(2,refs.length,0,data);
+  batch(4,keys.length,dictionary.size,data);
   const collect=(start,n)=>Array.from(data.subarray(start,start+n),i=>strings[i]);
   return { texts:collect(3,data[1]), formatTexts:collect(9,data[2]), formats:data[0] };
 }

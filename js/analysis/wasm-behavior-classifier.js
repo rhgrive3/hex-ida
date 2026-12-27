@@ -149,22 +149,25 @@ function runWasmClassifier(ex, u8, truncated) {
     if (ok !== 1) return null;
 
     const dv = new DataView(ex.memory.buffer, outPtr, OUT_STRUCT_BYTES);
-    const result = {
-      valid: true,
-      drainScore: dv.getUint32(0, true),
-      accumScore: dv.getUint32(4, true),
-      ratioScore: dv.getUint32(8, true),
-      cryptoScore: dv.getUint32(12, true),
-      accessorScore: dv.getUint32(16, true),
-      topCategory: dv.getUint32(20, true),
-      insnCount: dv.getUint32(24, true),
-      flags: dv.getUint32(28, true),
-      engine: 'wasm',
-      truncated,
-      unsupportedArch: false,
-    };
-    return result;
+    return decodeArm64Behavior(dv, truncated);
   });
+}
+
+export function decodeArm64Behavior(dv, truncated) {
+  return {
+    valid: true,
+    drainScore: dv.getUint32(0, true),
+    accumScore: dv.getUint32(4, true),
+    ratioScore: dv.getUint32(8, true),
+    cryptoScore: dv.getUint32(12, true),
+    accessorScore: dv.getUint32(16, true),
+    topCategory: dv.getUint32(20, true),
+    insnCount: dv.getUint32(24, true),
+    flags: dv.getUint32(28, true),
+    engine: 'wasm',
+    truncated,
+    unsupportedArch: false,
+  };
 }
 
 function satMul1000(count, weight) {

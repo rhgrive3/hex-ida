@@ -175,46 +175,33 @@ function rankIndividual(row, context) {
   return row;
 }
 
-function recognitionEvidence(classification, flags, runtimeImport) {
-  const evidence = [];
-  if (classification === 'GENERATED') evidence.push('compiler-generated-name');
-  else if (classification === 'RUNTIME') evidence.push('runtime-symbol-name');
-  else if (classification === 'APPLICATION' || classification === 'UNKNOWN') {
-    if (flags & 1) evidence.push('custom-objc-type');
-    if (flags & 2) evidence.push('custom-swift-type');
-    if (flags & 4) evidence.push('state-writes');
-    if (flags & 16) evidence.push('application-entry-path');
-    if (flags & 32) evidence.push('not-known-vendor');
-    if (runtimeImport) evidence.push('uses-runtime-api');
-  } else return null;
-  return evidence;
+// REG-RECOGNITION-EVIDENCE. Native masks already encode precedence
+// and suppression. Only the resolver's ordered public labels are shared.
+const evidenceLabels = ['custom-objc-type','custom-swift-type','state-writes','application-entry-path',
+  'not-known-vendor','uses-runtime-api','compiler-generated-name','runtime-symbol-name'];
+function recognitionEvidence(mask) {
+  return evidenceLabels.filter((_,i) => mask & (1<<i));
 }
 
 function rankFingerprintBatch(batch, bytes, strict) {
   const result = runAutoBatch('auto_recognition', 'hex_auto_recognition', bytes, (recognize, buffer, ptr) => {
-    const data = new DataView(buffer, ptr, bytes);
-    let cursor = batch.length * RECOGNITION_ROW_BYTES;
-    for (let i = 0; i < batch.length; ++i) {
-      const at = i * RECOGNITION_ROW_BYTES;
+    const n = batch.length;
+    const words = new Uint32Array(buffer,ptr,6*n), numbers = new Float64Array(buffer,ptr,3*n);
+    const text = new Uint16Array(buffer,ptr+24*n,(bytes-24*n)/2);
+    let pos = 0;
+    for (let i = 0; i < n; ++i) {
       const { name, flags } = batch[i];
-      data.setUint32(at, flags, true);
-      data.setUint32(at + 4, name.length, true);
-      for (let j = 0; j < name.length; ++j) {
-        data.setUint16(cursor, name.charCodeAt(j), true);
-        cursor += 2;
-      }
+      words[6*i] = flags;
+      words[6*i+1] = name.length;
+      for (let j = 0; j < name.length; ++j) text[pos++] = name.charCodeAt(j);
     }
-    if (recognize(ptr, bytes, batch.length) !== 0) return null;
-    for (let i = 0; i < batch.length; ++i) {
-      const at = i * RECOGNITION_ROW_BYTES;
-      const { row, flags, runtimeImport } = batch[i];
-      const classification = FUNCTION_CLASSES[data.getUint32(at, true)];
-      const confidence = data.getFloat64(at + 8, true);
-      const score = data.getFloat64(at + 16, true);
-      if (!(confidence >= 0 && confidence <= 1 && score >= 0 && score <= 1)) return null;
-      const evidence = recognitionEvidence(classification, flags, runtimeImport);
-      if (!evidence) return null;
-      row.classification = { classification, confidence, evidence, hardSuppress:classification === 'GENERATED' || classification === 'RUNTIME' };
+    if (recognize(ptr, bytes, n | 0x80000000) !== 0) return null;
+    for (let i = 0; i < n; ++i) {
+      const { row } = batch[i];
+      const id = words[6*i], classification = FUNCTION_CLASSES[id], mask = words[6*i+1];
+      const confidence = numbers[3*i+1], score = numbers[3*i+2];
+      if (![0,2,5,6].includes(id) || mask > 255 || !(confidence >= 0 && confidence <= 1 && score >= 0 && score <= 1)) return null;
+      row.classification = { classification, confidence, evidence:recognitionEvidence(mask), hardSuppress:!!(mask & 192) };
       row.score = score;
     }
     return true;
@@ -265,7 +252,7 @@ export function rankApplicationFunctions(functions = [], contextFor = () => ({})
       batch.length = 0;
       bytes = 0;
     }
-    batch.push({ row, name, flags, runtimeImport });
+    batch.push({ row, name, flags:flags | (runtimeImport ? 64 : 0) });
     bytes += size;
     return row;
   });
@@ -321,19 +308,29 @@ export function classificationMetrics(results = []) {
 // previously allocated mutable arrays for every unused fingerprint. Keep
 // only captured scalar inputs and the native digest until a consumer asks
 // for the public record. Neither symbol lookups nor analysis run on access.
-const symbolSnapshots = new WeakMap();
-const fingerprintProperty = {
-  enumerable:true, configurable:true,
-  get() {
-    const snapshot = symbolSnapshots.get(this);
-    if (!Object.hasOwn(snapshot, 'value')) snapshot.value = projectSymbolFingerprint(snapshot, snapshot.hash);
-    return snapshot.value;
-  },
-  set(value) {
+// REG-SYMBOL-DIGEST. Store the snapshot on the existing plain object, preserving
+// Object.prototype, its enumerable accessor, and Object.freeze semantics.
+// This avoids a separate WeakMap entry per symbol and retains no page data.
+class SymbolSnapshot extends class { constructor(record) { return record; } } {
+  #snapshot;
+  constructor(record, snapshot) { super(record); this.#snapshot = snapshot; }
+
+  get fingerprint() {
+    const s = this.#snapshot;
+    if (!Object.hasOwn(s, 'value')) {
+      const hash = typeof s.hash === 'bigint' ? s.hash.toString(16).padStart(16,'0') : s.hash;
+      s.value = projectSymbolFingerprint(s,hash);
+    }
+    return s.value;
+  }
+  set fingerprint(value) {
     if (Object.isFrozen(this)) throw new TypeError('read-only fingerprint');
-    symbolSnapshots.set(this, { value });
-  },
-};
+    if (#snapshot in this) this.#snapshot = {value};
+    else new SymbolSnapshot(this,{value});
+  }
+}
+const fingerprintProperty = Object.getOwnPropertyDescriptor(SymbolSnapshot.prototype,'fingerprint');
+fingerprintProperty.enumerable = true;
 
 export function autoSymbolWindows(rows) {
   symbolBatches(rows, false, () => true);
@@ -349,13 +346,6 @@ export function recognizeSymbols(rows, isCurrent) {
   return result;
 }
 
-// Native evidence IDs. Copy the selected list for each public record.
-const symbolEvidence = [
-  ['not-known-vendor'], ['custom-objc-type','not-known-vendor'],
-  ['custom-swift-type','not-known-vendor'], ['custom-objc-type','custom-swift-type','not-known-vendor'],
-  ['compiler-generated-name'], ['runtime-symbol-name'],
-];
-
 function symbolBatches(rows, classify, isCurrent, scores) {
   const domain = classify ? 'auto_recognize_symbols' : 'auto_symbol_windows';
   const operation = 'hex_' + domain;
@@ -365,7 +355,7 @@ function symbolBatches(rows, classify, isCurrent, scores) {
     // Snapshot provider properties before borrowing shared memory. Names
     // are immutable, so write their UTF-16 units directly into the lease.
     const inputs = [];
-    let bytes = paletteSize;
+    let bytes = paletteSize, ownerBytes = 0;
     while (start + inputs.length < rows.length && inputs.length < 8192) {
       const row = rows[start + inputs.length];
       const name = row.name || null;
@@ -382,11 +372,19 @@ function symbolBatches(rows, classify, isCurrent, scores) {
           !Number.isInteger(owners) || owners < 0 || owners > 0xffffffff) autoWasmRequired(domain,operation);
       // REG-WINDOW-COLUMNS (wasm-auto-recognition.test.mjs). The owner
       // can be edited after ranking. Capture the class used by the digest.
-      inputs.push({address,end,name,owners,className:classify ? row.objc?.class : null});
+      const className = classify ? row.objc?.class : null;
+      // REG-SYMBOL-DIGEST. Keep the original page boundary and getter
+      // order even for very long names and classes with custom toJSON.
+      // Such pages still use the native JSON scalar batch after the lease.
+      if (className) ownerBytes += typeof className === 'string' && className.length <= 4095
+        ? 2*className.length : Infinity;
+      inputs.push({address,end,name,owners,className});
       bytes += width;
     }
     const n = inputs.length;
     if (!n) autoWasmRequired(domain,operation);
+    const fused = classify && bytes + ownerBytes <= 2097152;
+    if (fused) bytes += ownerBytes;
     const metadata = [], palette = Object.create(null);
     requireAutoBatch(domain,operation,bytes,(run,buffer,ptr) => {
       const header = new BigUint64Array(buffer,ptr,3*n);
@@ -395,42 +393,44 @@ function symbolBatches(rows, classify, isCurrent, scores) {
       const text = new Uint16Array(buffer,ptr+textStart,(bytes-textStart)/2);
       let pos = 0;
       for (let i=0; i<n; ++i) {
-        const {address,end,name,owners} = inputs[i];
+        const {address,end,name,owners,className} = inputs[i];
         header[3*i] = address;
         header[3*i+1] = end;
         // REG-SYMBOL-EXCLUSIVE. The bounded UTF-16 length leaves bit
         // 31 available for the exclusive upper-address carry.
-        words[6*i+4] = (name?.length ?? 0) | (end === 1n<<64n ? 0x80000000 : 0);
+        const owner = fused && className ? className.length : 0;
+        words[6*i+4] = (name?.length ?? 0) | (owner<<19) | (end === 1n<<64n ? 0x80000000 : 0);
         words[6*i+5] = owners;
         if (name) for (let j=0; j<name.length; ++j) text[pos++] = name.charCodeAt(j);
+        for (let j=0; j<owner; ++j) text[pos++] = className.charCodeAt(j);
       }
-      if (run(ptr,bytes,classify ? n | 0xc0000000 : n) !== 0) return null;
-      const numbers = new Float64Array(buffer,ptr+24*n,paletteSize/8);
+      if (run(ptr,bytes,n | (fused ? 0xe0000000 : classify ? 0xf0000000 : 0)) !== 0) return null;
+      const numbers = new Float64Array(buffer,ptr,3*n+paletteSize/8);
       for (let i=0; i<n; ++i) {
         const {address,name,className} = inputs[i];
-        const size = Number(header[3*i]);
+        const size = classify ? numbers[3*i] : Number(header[3*i]);
         const length = words[6*i+2];
         const swift = length ? {typeDescriptor:name.slice(0,length)} : null;
         if (!classify) {
           inputs[i] = {size,swift,unique:!!header[3*i+2]};
           continue;
         }
-        const index = words[6*i+4];
-        if (index >= 28) return null;
+        const slot = words[6*i+3], index = slot & 31;
+        if (slot >= 64 || index >= 28 || !(size >= 0 && size <= 2**64)) return null;
         if (!palette[index]) {
-          const classification = FUNCTION_CLASSES[words[6*(n+index)]], reasons = symbolEvidence[words[6*(n+index)+1]];
-          const confidence = numbers[3*index+1], score = numbers[3*index+2];
-          if (!classification || !reasons || !(confidence >= 0 && confidence <= 1 && score >= 0 && score <= 1)) return null;
-          palette[index] = {classification,reasons,confidence,score};
+          const classification = FUNCTION_CLASSES[words[6*(n+index)]], mask = words[6*(n+index)+1];
+          const confidence = numbers[3*(n+index)+1], score = numbers[3*(n+index)+2];
+          if (!classification || mask > 255 || !(confidence >= 0 && confidence <= 1 && score >= 0 && score <= 1)) return null;
+          palette[index] = {classification,reasons:recognitionEvidence(mask),confidence,score};
         }
         const {classification,reasons,confidence,score} = palette[index];
         scores[start+i] = score;
-        const objc = words[6*i+5] ? {class:className} : null;
-        const snapshot = {address,name,size,objc,swift,hash:null};
-        const slot = words[6*i+3];
-        if (slot) metadata[slot-1] = snapshot;
+        const objc = (index & 1) ? {class:className} : null;
+        const hash = fused && (slot & 32) ? header[3*i+2] : null;
+        const snapshot = {address,name,size,objc,swift,hash};
+        if (!fused && (slot & 32)) metadata.push(snapshot);
         const record = {address,name,originalName:name,score,classification,confidence,evidence:reasons.slice()};
-        symbolSnapshots.set(record,snapshot);
+        new SymbolSnapshot(record,snapshot);
         Object.defineProperty(record,'fingerprint',fingerprintProperty);
         record.knowledge = null;
         record.knowledgeConfidence = 0;
@@ -439,8 +439,7 @@ function symbolBatches(rows, classify, isCurrent, scores) {
       }
       return true;
     });
-    const hashes = symbolHashes(metadata);
-    for (let i=0; i<metadata.length; ++i) metadata[i].hash = hashes[i];
+    if (metadata.length) symbolHashes(metadata).forEach((hash,i) => { metadata[i].hash = hash; });
     for (let i=0; i<n; ++i) {
       if (classify) rows[start+i] = inputs[i];
       else {

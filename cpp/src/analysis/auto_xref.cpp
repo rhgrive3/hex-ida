@@ -118,6 +118,27 @@ bool tables(U* p,U words,U n,bool indexed=false) {
 // records retain their original multiplicity, even at the same address.
 struct Link { U owner,key,tags,seen,type,kind,bases; };
 static_assert(sizeof(Link)==28);
+void applyLink(U* p,Link& r,U& state,bool duplicate) {
+  auto tag=[](U& state,U id) {
+    const U bit=1u<<(20+id);
+    if (!(state&bit)) state=(state&0x0fe00000u)|bit|((state<<3)&0x001fffffu)|id;
+  };
+  r.seen=1;
+  if (!r.type) {
+    ++p[0];
+    tag(state,1);
+  } else if (r.type<=2) {
+    ++p[1];
+    tag(state,r.type);
+    tag(state,3);
+    r.bases=(r.bases&1)?0:(r.bases&2)?1:(r.bases&4)?2:3;
+  } else if (duplicate) r.seen=0;
+  else {
+    ++p[2];
+    if (r.kind>=1 && r.kind<=3) tag(state,3+r.kind);
+  }
+  r.tags=state;
+}
 bool link(U* p,U words,U n) {
   if (4ull+9ull*n!=words) return false;
   auto* rows=reinterpret_cast<Link*>(p+4);
@@ -129,29 +150,11 @@ bool link(U* p,U words,U n) {
     tags[r.owner]=r.tags;
     seen[r.key]=r.seen;
   }
-  auto tag=[](U& state,U id) {
-    const U bit=1u<<(20+id);
-    if (!(state&bit)) state=(state&0x0fe00000u)|bit|((state<<3)&0x001fffffu)|id;
-  };
   for (U i=0;i<n;++i) {
     auto& r=rows[i];
     U& state=tags[r.owner];
-    r.seen=1;
-    if (!r.type) {
-      ++p[0];
-      tag(state,1);
-    } else if (r.type<=2) {
-      ++p[1];
-      tag(state,r.type);
-      tag(state,3);
-      r.bases=(r.bases&1)?0:(r.bases&2)?1:(r.bases&4)?2:3;
-    } else if (seen[r.key]) r.seen=0;
-    else {
-      ++p[2];
-      seen[r.key]=1;
-      if (r.kind>=1 && r.kind<=3) tag(state,3+r.kind);
-    }
-    r.tags=state;
+    applyLink(p,r,state,seen[r.key]!=0);
+    if (r.type==3) seen[r.key]=1;
   }
   return true;
 }
@@ -290,6 +293,70 @@ bool merge_hits(U* p,U words,U n,U mode,U width,bool streaming=false) {
   p[0]=complete;
   return true;
 }
+
+// REG-X86-RMW-MERGE (tests/wasm-auto-links.test.mjs). Relative offsets
+// are local to this packet. A later overlapping chunk can replace a hit
+// at the same (load, store) with a larger flags byte. For example 6 then
+// 1 keeps 6 on x86, whereas the ARM clamp rule would choose 1.
+bool x86_rmw(U* p,U words,U n,U groups) {
+  if (!n || n>65536 || !groups || groups>n || words!=3+3*groups+11*n) return false;
+  const U limit=p[0],cut=p[2];
+  if (limit>262144 || p[1]>1) return false;
+  U truncated=p[1];
+  const U* src=p+3;
+  auto* rows=reinterpret_cast<Hit*>(p+3+3*groups+5*n);
+  U remaining=n,used=0;
+  for (U g=0;g<groups;++g) {
+    const U start=src[0],count=src[1],guard=src[2]&255,cap=src[2]>>8;
+    if (!count || count>remaining || guard>16 || start>0x7fffffffu || start>=cut) return false;
+    // A saturated leaf may have omitted hits, even if all returned rows
+    // were duplicates. The carry is not a scan and has no scanner cap.
+    if (!cap) {
+      if (g || start || guard) return false;
+    } else {
+      if (cap>16384 || count>cap) return false;
+      if (count==cap) truncated=1;
+    }
+    remaining-=count;
+    src+=3;
+    for (U i=0;i<count;++i,src+=5) {
+      // Every scanner hit has load <= arithmetic <= store. Check before
+      // rebasing so a bad carry cannot wrap into an unrelated low offset.
+      if (src[0]>src[4] || src[4]>src[1] || src[1]>=960*1024) return false;
+      if (src[0]<guard) continue;
+      // Mode 9 orders the load/store pair by input ordinal on a tie.
+      // The remaining words carry the packed attributes, disp and arithmetic offset.
+      rows[used]={start+src[0],start+src[1],src[3],src[2],start+src[4],used};
+      ++used;
+    }
+  }
+  if (remaining) return false;
+  sort_hits(rows,used,9);
+  U done=0,kept=0;
+  for (U i=0;i<used;) {
+    auto best=rows[i++];
+    while (i<used && rows[i].start==best.start && rows[i].len==best.len) {
+      if (((rows[i].flags>>16)&255)>((best.flags>>16)&255)) best=rows[i];
+      ++i;
+    }
+    // Once the sorted prefix fills the budget, later rows cannot enter
+    // it. A duplicate can still improve a retained row in the next page.
+    if (kept==limit) { truncated=1; break; }
+    const U delta=best.start<cut ? 0 : cut;
+    if (best.start<cut) ++done;
+    auto* out=p+3+5*kept++;
+    out[0]=best.start-delta;
+    out[1]=best.len-delta;
+    out[2]=best.stride;
+    out[3]=best.flags;
+    out[4]=best.elem-delta;
+  }
+  p[0]=done;
+  p[1]=truncated;
+  p[2]=kept-done;
+  return true;
+}
+
 // One request spans multiple input blocks. Return only selected hits, and
 // carry independent per-offset limits through the caller-owned state.
 // [limit:f64, found, emitted, full, capped][queries][words][events][hits][hash]
@@ -415,6 +482,55 @@ bool compactLinks(U* p,U words,U n,U tables) {
   return true;
 }
 
+// REG-XREF-RESIDENT (tests/wasm-auto-links.test.mjs). The range
+// snapshot, tags and table cursors share a private instance. Resolve
+// every site before projecting only admitted events; four output words
+// cannot overtake an unread four-word site, including across gaps.
+bool resolveLinks(U* p,U words,U n,U ranges) {
+  if (!n || n>16384 || !ranges || ranges>196608 || words<5ull*ranges+1) return false;
+  auto* tags=p+4*ranges;
+  auto* cursor=tags+ranges;
+  const U tables=*cursor++;
+  if (tables>65536 || words!=5ull*ranges+1+tables+4+4*n) return false;
+  auto* header=cursor+tables;
+  auto* events=header+4;
+  const auto* keys=reinterpret_cast<const V*>(p);
+  // The export also accepts direct packets. Validate before writing
+  // any counters or cursors, even when no event visits the bad span.
+  for (U i=0;i<ranges;++i) {
+    const V start=keys[2*i],end=keys[2*i+1];
+    if ((i && start<keys[2*i-2]) || (end && end<=start)) return false;
+  }
+  U used=0;
+  for (U i=0;i<n;++i) {
+    const auto* row=events+4*i;
+    const V va=V(row[0])|(V(row[1])<<32);
+    const U type=row[2]&3, payload=row[2]>>2;
+    if (type==3 ? payload>=tables : payload>7) return false;
+    U lo=0,hi=ranges;
+    while (lo<hi) {
+      const U mid=(lo+hi)/2;
+      if (keys[2*mid]<=va) lo=mid+1; else hi=mid;
+    }
+    if (!lo || (keys[2*lo-1] && va>=keys[2*lo-1])) continue;
+    const U owner=lo-1;
+    if (type==3) {
+      if (cursor[payload]>lo) return false;
+      if (cursor[payload]==lo) continue;
+      cursor[payload]=lo;
+    }
+    Link event{owner,0,0,0,type,row[3],type==3?0:payload};
+    applyLink(header,event,tags[owner],false);
+    auto* out=events+4*used++;
+    out[0]=i;
+    out[1]=owner;
+    out[2]=event.tags;
+    out[3]=event.bases;
+  }
+  header[3]=used;
+  return true;
+}
+
 // REG-XREF-EVENTS (tests/wasm-auto-links.test.mjs). The wire supplies
 // four words per hit. Expand backwards into scratch so owner 7's second
 // table reference can be rejected without overwriting its prior tags.
@@ -506,6 +622,8 @@ HexStatus hex_auto_xref(uint32_t* p,uint32_t bytes,uint32_t cmd,uint32_t n,uint3
     case 20: ok=!flags && tables(p,words,n,true); break;
     case 17: ok=symbolNames(p,words,n,flags); break;
     case 18: ok=compactLinks(p,words,n,flags); break;
+    case 23: ok=x86_rmw(p,words,n,flags); break;
+    case 22: ok=resolveLinks(p,words,n,flags); break;
     case 21: ok=eventLinks(p,words,n,flags); break;
     case 10: {
       if (bytes<20 || n>bytes-20) break;

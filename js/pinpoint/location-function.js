@@ -9,6 +9,10 @@
  */
 import { autoVerificationAllowed } from '../analysis/auto-control-wasm.js';
 import { wasmVerifyCandidate } from '../analysis/auto-verify-wasm.js';
+import { decodeArm64Behavior } from '../analysis/wasm-behavior-classifier.js';
+import { decodeArm64AbiV2Buffer } from '../analysis/wasm-abi-scanner.js';
+import { decodeArm64Fingerprint } from '../analysis/wasm-func-fingerprint.js';
+import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { analyzeCryptoInsnDensity } from '../analysis/crypto-entropy.js';
 import { scanArm64RmwFields, classifyArm64Behavior, inferArm64Abi, fingerprintArm64Func } from '../analysis/wasm-suite.js';
 import {
@@ -664,7 +668,7 @@ export async function pinpointFunction(opts) {
     : o.autoWasm ? null : getCachedStringsByFunction(o.program, o.strings);
   const rttiSeeds = cxxRtti
     ? collectCxxRttiGoalSeeds(goal, {
-      cxxRtti, rttiGoals: o.rttiGoals,
+      cxxRtti, rttiGoals: o.rttiGoals, autoWasm: o.autoWasm,
       wasmAnalysis: o.wasmAnalysis,
       program: o.program,
       matchText,
@@ -950,6 +954,33 @@ export async function pinpointFunction(opts) {
   let aborted = false;
   if (o.analyze) {
     const seen = new Set();
+    async function verifyTargets(targets, phase) {
+      const dirty = [];
+      for (const c of targets) {
+        if (cancelled() || spent(o)) break;
+        seen.add(c.key);
+        progress({ phase: 'verify-fn', done: checked, all: checked + targets.length });
+        charge(o);
+        const beforeLen = c.evidence.length;
+        try { await verifyFunctionCandidate(c, goal, o); } catch (err) {
+          if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
+          if (isCancellationError(err)) {
+            aborted = true;
+            diagnostics.push({ phase, key: c.key, cancelled: true, message: String(err?.message || err) });
+            break;
+          }
+          diagnostics.push({ phase, key: c.key, message: String(err?.message || err) });
+        }
+        if (c.evidence.length !== beforeLen) dirty.push(c);
+        checked++;
+      }
+      if (dirty.length) {
+        if (o.autoWasm) o.autoEvidence.fuseBatch(dirty, { candidates: universe });
+        else for (const c of dirty) c.fusion = fuse(c.evidence, { candidates: universe });
+        order(candidates);
+        result = decide(candidates);
+      }
+    }
     for (let round = 0; round < MAX_ROUNDS; round++) {
       if (aborted || cancelled() || spent(o)) break;
       let targets;
@@ -962,59 +993,11 @@ export async function pinpointFunction(opts) {
         targets = candidates.filter((c) => !seen.has(c.key)).slice(0, VERIFY_ROUND);
       }
       if (!targets.length) break;
-      const dirty = [];
-      for (const c of targets) {
-        if (cancelled() || spent(o)) break;
-        seen.add(c.key);
-        progress({ phase: 'verify-fn', done: checked, all: checked + targets.length });
-        charge(o);
-        const beforeLen = c.evidence.length;
-        try { await verifyFunctionCandidate(c, goal, o); } catch (err) {
-          if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
-          if (isCancellationError(err)) {
-            aborted = true;
-            diagnostics.push({ phase: 'verify-fn', key: c.key, cancelled: true, message: String(err?.message || err) });
-            break;
-          }
-          diagnostics.push({ phase: 'verify-fn', key: c.key, message: String(err?.message || err) });
-        }
-        if (c.evidence.length !== beforeLen) dirty.push(c);
-        checked++;
-      }
-      if (dirty.length) {
-        if (o.autoWasm) o.autoEvidence.fuseBatch(dirty, { candidates: universe });
-        else for (const c of dirty) c.fusion = fuse(c.evidence, { candidates: universe });
-        order(candidates);
-        result = decide(candidates);
-      }
+      await verifyTargets(targets, 'verify-fn');
     }
     if (!aborted && expandedCallers.length && result.verdict !== VERDICT.CONFIRMED && !cancelled() && !spent(o)) {
       const pendingCallers = native ? native.verify(expandedCallers, seen, false, Infinity) : expandedCallers.filter((c) => !seen.has(c.key));
-      const dirty = [];
-      for (const c of pendingCallers) {
-        if (cancelled() || spent(o)) break;
-        seen.add(c.key);
-        progress({ phase: 'verify-fn', done: checked, all: checked + pendingCallers.length });
-        charge(o);
-        const beforeLen = c.evidence.length;
-        try { await verifyFunctionCandidate(c, goal, o); } catch (err) {
-          if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
-          if (isCancellationError(err)) {
-            aborted = true;
-            diagnostics.push({ phase: 'verify-fn-caller', key: c.key, cancelled: true, message: String(err?.message || err) });
-            break;
-          }
-          diagnostics.push({ phase: 'verify-fn-caller', key: c.key, message: String(err?.message || err) });
-        }
-        if (c.evidence.length !== beforeLen) dirty.push(c);
-        checked++;
-      }
-      if (dirty.length) {
-        if (o.autoWasm) o.autoEvidence.fuseBatch(dirty, { candidates: universe });
-        else for (const c of dirty) c.fusion = fuse(c.evidence, { candidates: universe });
-        order(candidates);
-        result = decide(candidates);
-      }
+      await verifyTargets(pendingCallers, 'verify-fn-caller');
     }
   }
 
@@ -1840,7 +1823,7 @@ async function verifyFunctionCandidate(c, goal, o) {
 
   const field = o.field || null;
   const auto = o.autoWasm || model._precomputedEngine === 'wasm-arm64'
-    ? wasmVerifyCandidate(model, c, goal, o) : null;
+    ? wasmVerifyCandidate(model, c, goal, o, true) : null;
   const ownerMismatch = !auto && !!(
     field && c.owner && c.owner.className && field.className &&
     c.owner.className !== field.className &&
@@ -1862,11 +1845,15 @@ async function verifyFunctionCandidate(c, goal, o) {
     for (const [code, strength, detail] of auto.items) c.evidence.push(evidence(code, strength, detail));
     c.verifications.push(...auto.proofs, { what:'instructions', instructions:c.instructions });
     if (auto.verified) c.verified = true;
-    if (!model.rawBytes.length) return;
-    const opts = { arch:'arm64', autoWasm:true };
-    c.wasmBehavior = classifyArm64Behavior(model.rawBytes, opts);
-    c.wasmAbi = inferArm64Abi(model.rawBytes, opts);
-    c.wasmFingerprint = fingerprintArm64Func(model.rawBytes, opts);
+    if (!auto.scans) return;
+    const { buffer, simhashVersion } = auto.scans;
+    const abi = decodeArm64AbiV2Buffer(buffer,32,{ maxBytes:56 });
+    if (!abi) autoWasmRequired('abi_scanner','hex_auto_verify_candidate');
+    // The 6000-word verifier cap is below both public byte limits.
+    // The ABI scanner reports its independent 4096-word cap in its header.
+    c.wasmBehavior = decodeArm64Behavior(new DataView(buffer,0,32),false);
+    c.wasmAbi = abi;
+    c.wasmFingerprint = decodeArm64Fingerprint(new DataView(buffer,88,64),false,simhashVersion);
     return;
   }
 

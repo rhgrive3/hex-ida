@@ -79,9 +79,10 @@ export function resolveHelperNames(names, length, dictionary, resolve, autoWasm 
   if (!snapshot) return cached.ids;
   const hits = sparse ? [] : null;
   const ids = hits ?? new Uint32Array(length);
-  const words = new Uint32Array(34 * (4096 + dictionary.length));
+  const capacity = Math.min(length, 4096);
+  const words = new Uint32Array(34 * (capacity + dictionary.length));
   const bytes = new Uint8Array(words.buffer);
-  const offsets = sparse ? null : new Uint32Array(4096);
+  const offsets = sparse ? null : new Uint32Array(capacity);
   let pos = 0;
   function write(text, id) {
     const n = text.length;
