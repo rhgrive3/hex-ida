@@ -390,17 +390,19 @@ test('REG-CALLS-END: use a proven last function end for both Calls views without
   try {
     const addr = 0x4000n, end = addr + 16n;
     const region = { id:'text', vmAddr:addr, size:32n, exec:true };
-    for (const scenario of ['early', 'late', 'partial', 'stale', 'other', 'outside', 'region', 'aborted', 'failed', 'new-start']) {
+    for (const scenario of ['early', 'late', 'partial', 'stale', 'other', 'outside', 'region', 'aborted', 'failed', 'new-start', 'partial-before', 'stale-during']) {
       const symbols = new SymbolIndex({ funcs:[addr], regions:[region] });
       const index = () => new ProgramIndex({
         callFrom:new BigUint64Array([addr + 4n, end]), callTo:new BigUint64Array([0x2000n, 0x3000n]),
       }, symbols, region);
       const publication = Promise.withResolvers(), proof = Promise.withResolvers();
+      const retry = Promise.withResolvers();
+      let requests = 0;
       const tab = new AbortController(), content = new MockElement(), graphs = [];
       const app = { symbols, programBusy:publication.promise, localCallGraph:async () => ({ program:index() }),
         validatedFunctionRange:() => ({ ok:true, start:addr, end:scenario === 'outside' ? addr + 8n : symbols.functionWindowBound(addr),
           region, reason:'function-end-unproven' }),
-        analysisQueries:{ snapshot:async () => ({ snapshotId:'current' }), function:() => proof.promise } };
+        analysisQueries:{ snapshot:async () => ({ snapshotId:'current' }), function:() => ++requests === 1 ? proof.promise : retry.promise } };
       const render = runInNewContext(body + '\nrenderCalls', {
         ...priority, app, content, addr, text:(_ja,en) => en, h, card, uiButton, loadingState, listRow, callGraph,
         tabRenderScope:{ spawn:() => tab.signal }, viewCurrent:() => true, routeSignal:tab.signal,
@@ -412,6 +414,30 @@ test('REG-CALLS-END: use a proven last function end for both Calls views without
       await render();
       assert.match(content.textContent, /Indexing is in progress/);
       let full = index();
+      if (scenario === 'partial-before' || scenario === 'stale-during') {
+        assert.equal(requests, 1);
+        if (scenario === 'partial-before') {
+          proof.resolve({ snapshotId:'current', completeness:'partial' });
+          await tick();
+          assert.equal(requests, 1, 'no busy retry before full publication');
+          publication.resolve(full);
+        } else {
+          publication.resolve(full);
+          await tick();
+          assert.equal(requests, 1, 'the preview proof is still running');
+          proof.reject(Object.assign(new Error('stale'), { name:'AnalysisSnapshotStaleError' }));
+        }
+        await tick();
+        assert.equal(requests, 2, 'one fresh proof on the published index');
+        retry.resolve({ snapshotId:'current', completeness:'complete',
+          value:{ startAddress:addr, endAddress:end, completeness:{ complete:true, provenEnd:end, regionId:region.id } } });
+        await tick();
+        assert.deepEqual(graphs.at(-1), ['8192']);
+        assert.match(content.textContent, /Callees \(1\)/);
+        assert.doesNotMatch(content.textContent, /function end|12288/i);
+        assert.equal(requests, 2, 'success does not launch another query');
+        continue;
+      }
       if (scenario !== 'early' && scenario !== 'new-start') { publication.resolve(full); await tick(); }
       if (scenario === 'aborted') tab.abort();
       if (scenario === 'failed') proof.reject(new Error('unavailable'));

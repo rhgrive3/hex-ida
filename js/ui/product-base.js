@@ -5274,7 +5274,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const tabSignal = tabRenderScope.spawn('render-calls');
     let displayed = null;
     let provenRange = null;
-    let proofRequested = false;
+    let proofPending = false;
     const loading = loadingState(text('呼び出し関係を集めています…', 'Mapping calls…'));
     content.replaceChildren(loading);
     try {
@@ -5376,8 +5376,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     // may have no end. Keep preview and full publication independent of
     // the query, and only redraw the most recently committed graph.
     async function resolveRootEnd() {
+      if (proofPending || provenRange || !displayed?.openEnd) return;
       const api = app.analysisQueries;
       if (!api?.function || !api.snapshot) return;
+      const startedLocal = displayed.localOnly;
+      proofPending = true;
       try {
         const range = app.validatedFunctionRange?.(addr);
         if (!range?.ok || range.start !== addr || range.reason !== 'function-end-unproven') return;
@@ -5394,6 +5397,13 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         drawCalls(displayed.program, displayed.previewHint, displayed.localOnly);
       } catch (error) {
         if (viewCurrent() && !tabSignal.aborted) recordFallback('product-base:calls-end', error);
+      } finally {
+        // #10211 (REG-CALLS-END): a stale or partial preview must not
+        // suppress a fresh proof. Publication may already have drawn the
+        // full index while this request was pending. Catch up once.
+        proofPending = false;
+        if (startedLocal && displayed && !displayed.localOnly && !provenRange
+            && viewCurrent() && !tabSignal.aborted) void resolveRootEnd();
       }
     }
 
@@ -5646,11 +5656,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
       disposeGraphWraps();
       trackGraphWrap(graphWrap);
-      displayed = { program, previewHint, localOnly };
-      if (openEnd && !proofRequested) {
-        proofRequested = true;
-        void resolveRootEnd();
-      }
+      displayed = { program, previewHint, localOnly, openEnd };
+      void resolveRootEnd();
       // #10211 / #10214: publish the graph synchronously and never append
       // table references to a preview replaced during the lookup.
       // REG-CALLS-TABLE: a partial index cannot rule out callers, but
