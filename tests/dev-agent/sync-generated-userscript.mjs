@@ -44,7 +44,7 @@ assert.match(mainSyncWorkflow, /npm run userscript:build/);
 assert.match(mainSyncWorkflow, /^\s+npm ci --ignore-scripts --no-audit --no-fund$/m);
 assert.match(mainSyncWorkflow, /group: generated-userscript-main-sync-\$\{\{ \(github\.event_name == 'pull_request' && github\.event\.pull_request\.number\) \|\| \(github\.ref == 'refs\/heads\/main' && github\.event_name != 'push' && format\('\{0\}-publish', github\.ref\)\) \|\| \(github\.ref == 'refs\/heads\/main' && github\.ref\) \|\| format\('ineligible-\{0\}', github\.run_id\) \}\}/);
 assert.match(mainSyncWorkflow, /generated-train\.mjs plan/);
-// CI-TRAIN-DAILY: main pushes keep the `sync` evidence that G-RED-FREEZE needs,
+// CI-TRAIN-DAILY: main pushes verify the `sync` job,
 // but only a scheduled or manual run may open a generated PR.
 assert.match(mainSyncWorkflow, /^  push:\n    branches: \[main\]\n  schedule:\n    - cron: '\d+ \d+ \* \* \*'/m);
 assert.match(mainSyncWorkflow, /^  workflow_dispatch:$/m);

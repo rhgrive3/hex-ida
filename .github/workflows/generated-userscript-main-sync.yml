@@ -1,8 +1,7 @@
 name: Generated userscript main sync
 
 on:
-  # CI-TRAIN-DAILY: a push only proves that main still builds (the `sync` check
-  # that G-RED-FREEZE reads from push runs). It opens no PR: 11 of the 32 trains
+  # CI-TRAIN-DAILY: a push only proves that main still builds. It opens no PR: 11 of the 32 trains
   # opened 2026-12-17..23 were superseded unmerged, and every merged one put all
   # open PRs behind main again. Publish daily, or by hand before a deploy.
   push:
@@ -131,7 +130,7 @@ jobs:
           overwrite: true # a full rerun replaces only this run’s same-SHA artifact
           retention-days: 7
 
-  # G-RED-FREEZE watches the sync job, not publishing credentials or API health.
+  # Keep publication failures separate from build verification.
   publish:
     needs: sync
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && github.event_name != 'push' && needs.sync.outputs.changed == 'true'
