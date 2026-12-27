@@ -103,6 +103,19 @@ test('#10201 a postfix volatile qualifier shadows the outer cast type', () => {
   }
 });
 
+test('#10201 compound specifiers and qualified pointers hide the outer cast type', () => {
+  for (const type of [
+    'unsigned long long volatile', 'long unsigned int', 'unsigned volatile long long int',
+    'uint64_t * volatile', 'uint64_t *const restrict', 'uint64_t ** volatile', 'int *const *restrict',
+  ]) {
+    const input = rows('uint32_t f(uint32_t x)', [
+      '{', '    ' + type + ' x = ' + (type.includes('*') ? '0' : '0x100000001ULL') + ';',
+      '    use((uint32_t)x);', '}', 'return x;',
+    ]);
+    assert.deepEqual(clean(5, input), input, type);
+  }
+});
+
 test('C6-003 propagated integers retain the declared type before arithmetic', () => {
   const sig = 'uint64_t f(int x)';
   for (const mode of [true, false]) {

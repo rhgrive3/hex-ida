@@ -33,29 +33,53 @@ void declareType(Table& table,Str t,bool nested=false) {
   auto qualifiers=[&]() {
     while (true) {
       if (c.one("const")) constant=true;
-      else if (c.one("volatile")) observable=true;
+      else if (c.one("volatile restrict _Atomic __restrict __restrict__")) observable=true;
       else break;
       c.space();
     }
   };
   qualifiers();
-  const bool uns=c.one("unsigned");
-  if (uns || c.one("signed")) c.space();
-  Str type=c.id();
+  // #10201: type specifiers can be interleaved with qualifiers.
+  // Only assign a width to spellings the cleanup pass recognizes.
+  Str type{};
+  bool uns=false,compound=false;
+  while (true) {
+    U start=c.i;
+    Str word=c.id();
+    if (!any(word,"signed unsigned short long int char float double")) {
+      if (type.n) c.i=start;
+      else type=word;
+      break;
+    }
+    if (eq(word,"unsigned")) uns=true;
+    if (type.n && !any(type,"signed unsigned")) compound=true;
+    type=word;
+    c.space();
+    qualifiers();
+  }
   if (!type.n || badType(type)) return;
   const bool aggregate=any(type,"struct union");
   if (aggregate) {
     if (!c.space() || !c.id().n) return;
   }
-  if (!c.space() && c.at()!='*') return;
+  c.space();
   // #10201 (part3-c6.test.mjs): uint64_t volatile x shadows a uint32_t
   // parameter. Missing that binding can turn use((uint32_t)x) into use(x).
   qualifiers();
   U base=c.i;
   split(sub(t,c.i,t.n),[&](Str segment) {
     Cursor item{segment};
-    bool ptr=item.take('*'); item.space();
-    if (ptr && item.one("const")) item.space();
+    bool ptr=false,uncertain=compound;
+    while (item.take('*')) {
+      if (ptr) uncertain=true;
+      ptr=true;
+      item.space();
+      while (true) {
+        if (item.one("volatile restrict _Atomic __restrict __restrict__")) uncertain=true;
+        else if (!item.one("const")) break;
+        item.space();
+      }
+    }
     Str id=item.id(); item.space();
     bool array=item.at()=='[';
     if (!id.n || (item.at() && !array && item.at()!='=' && item.at()!=';')) return;
@@ -64,7 +88,7 @@ void declareType(Table& table,Str t,bool nested=false) {
     // C6-002 (tests/decompiler/part3-c6.test.mjs): a nested uint32_t x
     // cannot justify stripping (uint32_t)x from a uint64_t parameter.
     // This table spans the whole function. Never combine separate bindings.
-    if (nested || s->value.n || observable) { s->bits=Ambiguous; s->value=type; return; }
+    if (nested || s->value.n || observable || uncertain) { s->bits=Ambiguous; s->value=type; return; }
     U flags=constant?U(Const):0u;
     if (ptr || array) {
       flags|=PtrType;
