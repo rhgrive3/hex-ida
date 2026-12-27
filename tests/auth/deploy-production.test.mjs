@@ -3,9 +3,32 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { main, runProductionDeploy } from '../../scripts/deploy-production.mjs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { userscriptBuildMode } from '../../scripts/build-userscript.mjs';
+import { main, runPrebuild, runProductionDeploy } from '../../scripts/deploy-production.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+
+test('#10209 local production keeps the Workers update sequence without recompiling WASM', t => {
+  const root = mkdtempSync(resolve(tmpdir(), 'production-version-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const normal = { rebuildWasm: false, versionFromWorker: false };
+  assert.deepEqual(userscriptBuildMode({}), normal);
+  assert.deepEqual(userscriptBuildMode({ WORKERS_CI: '1', WORKERS_CI_BRANCH: 'preview' }), normal);
+  assert.deepEqual(userscriptBuildMode({ WORKERS_CI: '1', WORKERS_CI_BRANCH: 'main' }),
+    { rebuildWasm: true, versionFromWorker: true });
+  let checked = false;
+  assert.equal(runPrebuild((_node, [script], { env }) => {
+    if (script.endsWith('build-userscript.mjs')) {
+      assert.deepEqual(userscriptBuildMode({ ...env, WORKERS_CI: undefined }),
+        { rebuildWasm: false, versionFromWorker: true });
+      checked = true;
+    }
+    return { status: 0 };
+  }, root), 0);
+  assert.equal(checked, true);
+});
 
 test('canonical production deploy validates the default config before invoking Wrangler', async () => {
   const packageJson = JSON.parse(await readFile(resolve(repoRoot, 'package.json'), 'utf8'));

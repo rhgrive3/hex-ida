@@ -139,7 +139,7 @@ export function runPrebuild(run, root = repoRoot) {
   fs.mkdirSync(lock, { mode: 0o700 });
   try {
     fs.writeFileSync(resolve(lock, `parent-${process.pid}`), '', { flag: 'wx' });
-    const env = { ...process.env, HEX_PREBUILD_LOCK: lock };
+    const env = { ...process.env, HEX_PREBUILD_LOCK: lock, HEX_PRODUCTION_DEPLOY: '1' };
     return withOutputRollback(root, 'production', outputs.map(file => resolve(root, file)), () => {
       for (const [script, label] of [[userscriptBuilderPath, 'userscript'], [deploymentIdentityPath, 'deployment identity']]) {
         const result = run(process.execPath, [script], { cwd: root, stdio: 'inherit', env });

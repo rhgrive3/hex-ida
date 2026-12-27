@@ -90,6 +90,9 @@ Workers Builds publish a fresh version. Verify `/hex.meta.js` and
 
 The daily generated train still maintains tracked release artifacts for
 other consumers. Local builds and preview branches use the checked-in WASM.
+Local `npm run deploy:production` uses the same Worker timestamp for updates
+as Workers Builds. A standalone `npm run userscript:build` keeps the local
+release number. Always use the production wrapper for a manual deployment.
 
 Before deploying locally from a clean checkout of the current `main`, run `node tools/validation/generated-train.mjs plan`. A result of `true` means the committed projection is missing or stale; dispatch the main-sync workflow (or wait for its daily run), let the matching generated-train PR merge and recheck. The one exception is a provenance-only rebuild: if the main-sync run of that exact main SHA succeeded and its stage step logged `Rebuilt artifacts equal HEAD`, the committed artifacts are current and no PR will follow. `npm run deploy:production` builds the browser bundle from the checkout's existing WASM, not from C++ source. After publication, verify the active deployment identity.
 

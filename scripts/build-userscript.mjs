@@ -22,7 +22,13 @@ const generated = resolve(root, '.runtime-build');
 const committedTemplate = resolve(root, 'userscript/hex.user.template.js');
 const deploymentIdentityStamp = resolve(root, 'js/userscript/deployment-identity.generated.js');
 const ORIGIN_TOKEN = '__HEX_ORIGIN__';
-const workersProduction = process.env.WORKERS_CI === '1' && process.env.WORKERS_CI_BRANCH === 'main';
+// Local production deploys reuse the checked-in engine but must keep the
+// same update sequence as Workers Builds (#10209).
+export function userscriptBuildMode(env) {
+  const rebuildWasm = env.WORKERS_CI === '1' && env.WORKERS_CI_BRANCH === 'main';
+  return { rebuildWasm, versionFromWorker: rebuildWasm || env.HEX_PRODUCTION_DEPLOY === '1' };
+}
+const { rebuildWasm, versionFromWorker } = userscriptBuildMode(process.env);
 const releaseStatePath = resolve(root, 'userscript/release-version.json');
 const MAX_LOADER_BYTES = 64 * 1024;
 export const CLASSIC_ENTRIES = ['js/worker.js', 'js/scan-worker.js', 'js/platform/capstone-probe-worker.js', 'js/platform/capstone-disasm-worker.js'];
@@ -668,7 +674,7 @@ async function buildUserscriptOutputs() {
   if (Buffer.byteLength(template) > MAX_LOADER_BYTES) throw new Error(`hex.user.js template exceeds ${MAX_LOADER_BYTES} bytes.`);
   // Only the userscript manager's update number follows the deployed
   // Worker version. Keep the embedded runtime and bootstrap pins intact.
-  const servedTemplate = workersProduction
+  const servedTemplate = versionFromWorker
     ? userscriptMetadata('__HEX_UPDATE_VERSION__') + loaderForOrigin(ORIGIN_TOKEN)
     : template;
   if (Buffer.byteLength(servedTemplate) > MAX_LOADER_BYTES) throw new Error('Served userscript exceeds 64 KiB.');
@@ -714,7 +720,7 @@ async function buildUserscriptOutputs() {
 if (import.meta.main) {
   // REG-WORKERS-MAIN: both Wrangler and deploy:production invoke this
   // entrypoint. Compile before collecting the protected runtime assets.
-  await buildUserscript(workersProduction ? () => {
+  await buildUserscript(rebuildWasm ? () => {
     execFileSync('sh', ['scripts/workers-build-wasm.sh', process.execPath], { cwd: root, stdio: 'inherit' });
   } : buildUserscriptOutputs);
 }
