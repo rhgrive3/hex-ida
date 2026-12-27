@@ -5552,7 +5552,7 @@ function runtimeFromOpts(opts) {
 /** Main IR-first entry point. */
 export function decompileSemantic(model, rawOpts = {}) {
   // #10201: an explicit signature prevents implicit receiver forwarding.
-  /** @type {ReturnType<typeof applyDecompilerProfile> & { prototype?: unknown, argTypes?: unknown, paramTypes?: unknown }} */
+  /** @type {ReturnType<typeof applyDecompilerProfile> & { prototype?: { params?: unknown }, functionPrototype?: { params?: unknown }, argTypes?: unknown, paramTypes?: unknown }} */
   const opts = applyDecompilerProfile(rawOpts);
   // Internal re-render inputs (REG-NAMED-GLOBAL-STORAGE); not part of the public options shape.
   /** @type {{ _forceUnnamedGlobals?: unknown, _forceUnnamedValueGlobals?: unknown, _mixedWidthNamedGlobals?: unknown }} */
@@ -5570,7 +5570,7 @@ export function decompileSemantic(model, rawOpts = {}) {
   const forwardedReceiver = tail?.extra?.isTailCall && isObjcMsgSendStubName(tail.extra.name)
     && isAArch64Context(ir, opts) && tail.block === (ir.entry || 0)
     && (!types.args.length || types.args[0].reg === 'x0')
-    && !opts.prototype && !opts.argTypes && !opts.paramTypes && !ir.signature?.params
+    && !opts.prototype?.params && !opts.functionPrototype?.params && !opts.argTypes && !opts.paramTypes && !ir.signature?.params
     && !ir.instructions.some(i => i.op === OP.CALL || i.op === OP.UNKNOWN || /^(?:x|w)0$/.test(i.dst?.reg))
     && !reachingRegisterValue(ir, tail, 'x0', true);
   if (forwardedReceiver && !types.args.length) {

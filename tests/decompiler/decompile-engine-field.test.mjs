@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import { buildSemanticModel, makeInstruction } from '../../js/blocks.js';
 import { decompile } from '../../js/decompile.js';
+import { decompileSemantic } from '../../js/decompiler/semantic-core.js';
 import { analyzeSemanticFunction } from '../../js/analysis/semantic-function.js';
 import { createAppAnalysisQueryAdapter } from '../../js/analysis/query/app-adapter.js';
 import { buildCTranslationUnit } from '../../js/analysis/query/translation-unit.js';
@@ -717,6 +718,18 @@ test('#10201 manual selector tail uses its incoming receiver in C mode', () => {
   const result = decompile(model, { ...opts, _engine: 'js', objcSyntax: 'c' });
   assert.match(result.pseudocode, /caller\(uint64 a1\)/);
   assert.match(result.pseudocode, /objc_msgSend\(a1, "foo:", 3\)/);
+});
+
+test('#10201 an explicit empty functionPrototype suppresses tail receiver inference', () => {
+  const { model, opts } = makeArm64Fixture([
+    { mn: 'mov', ops: 'x2, #3', word: 0xd2800062 },
+    { mn: 'b', ops: '#0x10100', word: 0x1400003f },
+  ], { name: 'caller', symbolFor: a => a === 0x10100n ? 'imp___stubs___objc_msgSend$foo:' : null });
+  const result = decompileSemantic(model, {
+    ...opts, _engine: 'js', objcSyntax: 'c', functionPrototype: { returnType: 'uint64', params: [] },
+  });
+  assert.deepEqual(result.types.args, []);
+  assert.doesNotMatch(result.pseudocode, /objc_msgSend\(a1,/);
 });
 
 test('#10201 manual selector tail reuses the receiver when a2 is forwarded', () => {

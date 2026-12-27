@@ -1360,6 +1360,23 @@ static void test_objc_snapshot_and_delimiters() {
   snap.gp[2] = arg;
   CHECK(lower("_objc_msgSend").msg_arg_count == 2);
   CHECK(lower("_objc_msgSend$one:").msg_arg_count == 1);
+  // #10201: direct TIL lowering applies the same identifier rules as the ABI.
+  // Raw TIL names can contain Unicode, user-provided identifiers cannot.
+  constexpr char unicode_stub[] = "_objc_msgSend$日本語:";
+  const TilAddrSymbol raw{0x1000, unicode_stub, sizeof(unicode_stub) - 1};
+  TilSymbolTable raw_til{&raw, 1, nullptr, 0, nullptr, 0};
+  IrCallSymbolEntry unicode_call{};
+  IrNameTable named{};
+  named.calls = &unicode_call;
+  named.call_cap = 1;
+  assign_ir_names(b.insts, b.count, nullptr, &raw_til, nullptr, &named);
+  CHECK(named.call_count == 1 && unicode_call.from_til);
+  CHECK(std::strcmp(unicode_call.name, "_objc_msgSend___________") == 0);
+  info = lower(unicode_stub);
+  CHECK(info.kind == CALL_KIND_OBJC_MSG_SEND_STUB && info.msg_arg_count == 1);
+  CHECK(std::strcmp(info.selector, "日本語:") == 0);
+  CHECK(lower("_objc_msgSend$日本語。:").kind == CALL_KIND_NORMAL);
+  CHECK(lower("_objc_msgSend$\xed\xa0\x80:").kind == CALL_KIND_NORMAL);
   // #10201: TIL symbols can reach lowering without the naming pass.
   info = lower("imp___stubs___objc_msgSend$foo:");
   CHECK(info.kind == CALL_KIND_OBJC_MSG_SEND_STUB && info.receiver_val == recv);
