@@ -726,10 +726,10 @@ export function showStrings(app) {
 
   /* 文字列は __cstring などにまとまっている。なければ今のセクションを見る。 */
   const regions = app.store.get('regions') || [];
-  const candidates = regions.filter((r) => r.size > 0n &&
+  const candidates = regions.filter((r) => r.size > 0n && !r.stringMetadata &&
     (r.cstrings || /string|cstring|objc_method|objc_class|__const/i.test(r.section || '')));
   const current = app.store.get('currentRegion');
-  const targets = candidates.length ? candidates : (current ? [current] : []);
+  const targets = candidates.length ? candidates : (current && !current.stringMetadata ? [current] : []);
 
   const chips = el('div', 'chips');
   const status = el('div', 'hint', t('strings.hint'));

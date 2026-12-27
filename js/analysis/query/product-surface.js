@@ -1,4 +1,4 @@
-import { isUnmappedFileRegion } from '../../binary/region-lookup.js';
+import { isStringCandidate, isUnmappedFileRegion } from '../../binary/region-lookup.js';
 import { classifyFunction, discoverSubsystems } from '../../recognition/classifier.js';
 import { recognitionVendorContext } from '../library-code.js';
 import { assertAnalysisSnapshot } from './snapshot.js';
@@ -173,10 +173,10 @@ function canonicalSliceStateDimension(app, snapshot = null) {
 function newStringState(app, snapshot, { epochReset, autoWasm }) {
   const regions = app.store?.get?.('regions') || [];
   const targets = regions.filter((region) => region?.size > 0n &&
-    (region.cstrings || /string|cstring|objc_methname|objc_method|objc_classname|objc_class|oslogstring|const|ustring|swift5_reflstr/i.test(region.section || '')))
+    isStringCandidate(region))
     .sort((a, b) => stringPriority(a) - stringPriority(b));
   const current = app.store?.get?.('currentRegion') || null;
-  if (!targets.length && current?.size > 0n) targets.push(current);
+  if (!targets.length && current?.size > 0n && !current.stringMetadata) targets.push(current);
   const totalInputBytes = targets.reduce((sum, r) => sum + Number(r?.size || 0), 0);
   const batchConfig = computeStringBatchBudget(totalInputBytes, STRING_SCAN_BUDGET);
   const epoch = Number(app?.backend?.gen ?? snapshot?.analysisEpoch ?? 0);

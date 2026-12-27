@@ -1,3 +1,4 @@
+import { isELFStringMetadata } from '../binary/region-lookup.js';
 import { architectureCapability } from '../architecture/index.js';
 import { sectionHasMappedAddress } from '../binary/audit.js';
 import { DEPLOYED_CAPSTONE_SUPPORT } from './capstone-capability.js';
@@ -14,9 +15,16 @@ function displayFormat(image) {
   return String(image.format || 'Raw binary');
 }
 
-function regionFrom(item, id, kind) {
+function regionFrom(item, id, kind, image = null) {
+  const stringMetadata = kind === 'section' && isELFStringMetadata(image, item);
+  const stringFlag = !stringMetadata && image?.format === 'elf' && (BigInt(item.flags ?? 0) & 0x20n) !== 0n; // SHF_STRINGS
   const fileSize = BigInt(item.fileSize ?? item.size ?? 0);
   const declaredSize = BigInt(item.size ?? fileSize);
+  const fileOffset = BigInt(item.fileOffset ?? 0);
+  // REG-ELF-PROGRAM-STRINGS: PT_INTERP may occupy only part of .rodata.
+  // Keep the section navigable and pass its overlapping ranges to the scan.
+  const ranges = image?.metadata?.elfStringMetadataRanges;
+  const hasLoaderBytes = ranges?.some(r => r.start < fileOffset + fileSize && r.end > fileOffset);
   const section = kind === 'section' ? item.name || '' : null;
   return {
     id,
@@ -24,7 +32,7 @@ function regionFrom(item, id, kind) {
     name: item.name || (kind === 'segment' ? `Segment ${id}` : `Section ${id}`),
     segment: item.segment || (kind === 'segment' ? item.name || null : null),
     section,
-    fileOffset: BigInt(item.fileOffset ?? 0),
+    fileOffset,
     vmAddr: BigInt(item.address ?? 0),
     size: fileSize,
     declaredSize,
@@ -33,7 +41,9 @@ function regionFrom(item, id, kind) {
     read: !!item.perms?.read,
     zerofill: fileSize === 0n && declaredSize > 0n,
     truncated: false,
-    cstrings: /cstring|string|strtab|rdata|rodata/i.test(item.name || ''),
+    ...(stringMetadata ? { stringMetadata: true } : {}),
+    ...(hasLoaderBytes ? { stringMetadataRanges: ranges } : {}),
+    cstrings: !stringMetadata && (stringFlag || /cstring|string|strtab|rdata|rodata/i.test(item.name || '')),
   };
 }
 
@@ -43,10 +53,14 @@ export function regionsForImage(image, prefix = 'p0_') {
   const segments = image.segments || [];
 
   if (!usefulSections.length) {
-    return segments.map((item, index) => regionFrom(item, `${prefix}s${index}`, 'segment'));
+    const stringRanges = image.metadata?.elfStringMetadataRanges;
+    return segments.map((item, index) => {
+      const region = regionFrom(item, `${prefix}s${index}`, 'segment');
+      return stringRanges ? { ...region, stringMetadataRanges: stringRanges } : region;
+    });
   }
 
-  const regions = usefulSections.map((item, index) => regionFrom(item, `${prefix}s${index}`, 'section'));
+  const regions = usefulSections.map((item, index) => regionFrom(item, `${prefix}s${index}`, 'section', image));
   const mappedExecSections = usefulSections.filter((s) => sectionHasMappedAddress(s));
 
   let extraIndex = usefulSections.length;
@@ -115,7 +129,7 @@ export function regionsForImage(image, prefix = 'p0_') {
         fileSize,
         perms: seg.perms,
       };
-      regions.push(regionFrom(spanItem, `${prefix}s${extraIndex++}`, 'segment'));
+      regions.push(regionFrom(spanItem, `${prefix}s${extraIndex++}`, 'segment', image));
     }
   }
 

@@ -1,3 +1,4 @@
+import { isStringCandidate } from '../binary/region-lookup.js';
 import { globalReferenceBatches, referenceWindow } from './auto-structure-wasm.js';
 import { STRING_SCAN_BUDGET, StringCollectionBudget, canReplayStringCursor, resumeRequestedStrings, CompactStringTable, computeStringBatchBudget, createStringCursor, scanStringBatch } from '../string-budget.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from '../program.js';
@@ -246,7 +247,7 @@ function stringTargets(app) {
   return (storeValue(app, 'regions') || []).filter((region) => {
     try {
       return BigInt(region?.size ?? 0) > 0n &&
-        (region.cstrings || /string|cstring|objc_methname|objc_method|objc_classname|objc_class|oslogstring|const|ustring|swift5_reflstr/i.test(region.section || ''));
+        isStringCandidate(region);
     } catch { return false; }
   }).sort((a, b) => stringPriority(a) - stringPriority(b));
 }
@@ -437,7 +438,7 @@ function createStringEntry(app, key, initialOptions = {}, previous = null) {
     // separately so an aborted scan cannot mutate a published snapshot.
     const targets = previous?.resume.targets ?? stringTargets(app);
     const current = storeValue(app, 'currentRegion');
-    if (!targets.length && current && current.size > 0n) targets.push(current);
+    if (!targets.length && current && !current.stringMetadata && current.size > 0n) targets.push(current);
     const totalInputBytes = targets.reduce((sum, r) => sum + Number(r?.size || 0), 0);
     const batchConfig = computeStringBatchBudget(totalInputBytes, STRING_SCAN_BUDGET);
     const sliceIndex = Number(storeValue(app, 'sliceIndex') ?? -1);

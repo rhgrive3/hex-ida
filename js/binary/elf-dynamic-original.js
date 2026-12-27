@@ -22,6 +22,13 @@ const DT_SYMENT = 11n;
 const DT_INIT = 12n;
 const DT_FINI = 13n;
 const DT_SONAME = 14n;
+const DT_RPATH = 15n;
+const DT_RUNPATH = 29n;
+const DT_CONFIG = 0x6ffffefan;
+const DT_DEPAUDIT = 0x6ffffefbn;
+const DT_AUDIT = 0x6ffffefcn;
+const DT_AUXILIARY = 0x7ffffffdn;
+const DT_FILTER = 0x7fffffffn;
 const DT_SYMTAB_SHNDX = 34n;
 const DT_SYMTABSZ = 39n;
 const SHN_UNDEF = 0;
@@ -56,7 +63,7 @@ const AARCH64_ADD_X_IMM = 0x91000000;
 const AARCH64_BR_MASK = 0xfffffc1f;
 const AARCH64_BR = 0xd61f0000;
 
-export function parseProgramDynamic(r, programHeaders, image, bits, opts = {}) {
+export function parseProgramDynamic(r, programHeaders, image, bits, opts = {}, dynamicStrings = new Map()) {
   // parseELF's public cancellation contract must reach the PT_DYNAMIC path:
   // an aborted caller must not start (or keep funding) large dynamic decode
   // work (#5584). The check runs before the header lookup because program-header
@@ -132,7 +139,6 @@ export function parseProgramDynamic(r, programHeaders, image, bits, opts = {}) {
   // each distinct offset once — caching the invalid/unterminated results too —
   // and charge the decoded text against the caller's dynamic budget *before* the
   // string is retained, so repeated aliases cannot multiply heap (#8821).
-  const dynamicStrings = new Map();
   const stringAt = (offset, options = {}) => {
     if (strOff == null || strSize == null || !strSpan) return '';
     const budget = options.budget || null;
@@ -263,6 +269,19 @@ export function parseProgramDynamic(r, programHeaders, image, bits, opts = {}) {
   if (soname != null) {
     const name = boundedStringAt(soname);
     if (name) image.metadata.soname = name;
+  }
+
+  // REG-ELF-LOAD-STRINGS: resolve loader paths through the same bounded
+  // cache as dependency names. Numeric tags are not string references.
+  if (image.metadata.elfSectionTableAuthority?.declared === false) {
+    for (const tag of [DT_RPATH, DT_RUNPATH, DT_CONFIG, DT_DEPAUDIT, DT_AUDIT, DT_AUXILIARY, DT_FILTER]) {
+      const refs = tags.get(tag);
+      if (!refs || (tag !== DT_AUXILIARY && refs.length !== 1)) continue;
+      for (const offset of refs) {
+        if (cancelled() || dynamicStringBudgetHit) break;
+        boundedStringAt(offset);
+      }
+    }
   }
 
   const recordLoaderEntry = (tag, tagName, source) => {

@@ -5,7 +5,7 @@
  * store・worker・ビューアと、画面の枠（タイトルバー、ツールバー、状態表示）、
  * それに panels.js のシート群をつなぐ。
  */
-import { fileBackedRegionForAddress, isUnmappedFileRegion, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
+import { fileBackedRegionForAddress, isStringCandidate, isUnmappedFileRegion, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
 import { Store, loadPrefs, savePrefs } from './state.js';
 import { initHexEngineWasmAsync, getHexEngineStatus } from './core/hex-engine-bridge.js';
 void initHexEngineWasmAsync();
@@ -2029,10 +2029,10 @@ export class App {
       return 2; // general __const comes last
     };
     const targets = regions.filter((r) => r.size > 0n &&
-      (r.cstrings || /string|cstring|objc_methname|objc_method|objc_classname|objc_class|oslogstring|const|ustring|swift5_reflstr/i.test(r.section || '')))
+      isStringCandidate(r))
       .sort((a, b) => priority(a) - priority(b));
     const current = this.store.get('currentRegion');
-    if (!targets.length && current && current.size > 0n) targets.push(current);
+    if (!targets.length && current && !current.stringMetadata && current.size > 0n) targets.push(current);
     return targets;
   }
 

@@ -1,3 +1,4 @@
+import { isStringCandidate } from '../binary/region-lookup.js';
 import { recordPinpointEvidence } from './pinpoint-evidence-store.js';
 import { STRING_SCAN_BUDGET, CompactStringTable, computeStringBatchBudget, createStringCursor, isStringCursorStale, scanStringBatch } from '../string-budget.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from '../program.js';
@@ -245,7 +246,7 @@ function stringTargets(app) {
     return 2;
   };
   return regions.filter((r) => BigInt(r?.size ?? 0) > 0n &&
-    (r.cstrings || /string|cstring|objc_methname|objc_method|objc_classname|objc_class|oslogstring|const|ustring|swift5_reflstr/i.test(r.section || '')))
+    isStringCandidate(r))
     .sort((a, b) => priority(a) - priority(b));
 }
 
@@ -712,10 +713,10 @@ export class InvestigationService {
     const profile = budgetProfileKey(config);
     return this.#shared(`strings:${epoch}:${profile}`, async (signal) => {
       // Section names are prioritization hints, not proof that other
-      // regions contain no strings. Scan every positive-size region so a
+      // regions contain no strings. Scan every positive-size payload region so a
       // complete result and its global cache cover the whole binary (#5801).
       const targets = stringTargets(this.app);
-      const regions = (storeValue(this.app, 'regions') || []).filter((r) => BigInt(r?.size ?? 0) > 0n);
+      const regions = (storeValue(this.app, 'regions') || []).filter((r) => !r?.stringMetadata && BigInt(r?.size ?? 0) > 0n);
       const hinted = new Set(targets);
       const ordered = [...targets, ...regions.filter((region) => !hinted.has(region))];
       const totalInputBytes = ordered.reduce((sum, r) => sum + Number(r?.size || 0), 0);

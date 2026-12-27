@@ -8,6 +8,33 @@
 // `.text`. Navigation must prefer a mapped region and fall back to an unmapped
 // one only when no mapped region covers the address.
 
+// REG-ELF-PROGRAM-STRINGS (tests/reg-ui-unmapped-strings.test.mjs):
+// .shstrtab names and even a loaded SHT_STRTAB called ".strings" describe
+// the file, not program literals. Keep these sections browsable in raw scans, but
+// out of the program index, even when selected as the current region.
+export function isELFStringMetadata(image, section) {
+  if (image?.format !== 'elf') return false;
+  if (section.source === 'unmapped-section') return true;
+  const flags = parseBigIntField(section.flags);
+  if (section.flags != null && (flags === null || flags < 0n || !(flags & 2n))) return true; // no SHF_ALLOC, including ET_REL debug data
+  // Standard section types other than SHT_PROGBITS encode structures or
+  // lack a file payload. Leave unfamiliar vendor data sections eligible.
+  const type = section.type;
+  if (type != null && type >= 0 && type <= 19 && type !== 1) return true;
+  if (type === 0x6ffffff6 || (type >= 0x6ffffffd && type <= 0x6fffffff)) return true; // GNU hash and versions
+  // The section name is freely editable. An allocated SHT_PROGBITS is
+  // loader metadata only when the loader accounts for its entire span.
+  const start = parseBigIntField(section.fileOffset);
+  const size = parseBigIntField(section.fileSize ?? section.size);
+  return start != null && size > 0n && !!image.metadata?.elfStringMetadataRanges?.some(
+    range => range.start <= start && start + size <= range.end);
+}
+
+export function isStringCandidate(region) {
+  return !region.stringMetadata && (region.cstrings || region.stringMetadataRanges?.length > 0 ||
+    /string|cstring|objc_methname|objc_method|objc_classname|objc_class|oslogstring|const|ustring|swift5_reflstr/i.test(region.section || ''));
+}
+
 function parseBigIntField(value) {
   if (typeof value === 'bigint') return value;
   if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
