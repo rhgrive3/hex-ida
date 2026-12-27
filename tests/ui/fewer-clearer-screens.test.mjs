@@ -224,6 +224,53 @@ test('the 呼び出し tab shows the callers and callees lists before the graph'
   assert.doesNotMatch(body, /すべての参照元 \(Xrefs\)|どこから来る？/);
 });
 
+test('REG-CALLS-TABLE: a pending table lookup never blocks the graph or changes the caller count', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const { setImmediate:tick } = await import('node:timers/promises');
+  const { findEntryPaths } = await import('../../js/analysis/entry-paths.js');
+  const { callGraph } = await import('../../js/graphview-base.js');
+  const { h, card, uiButton, loadingState, listRow } = await import('../../js/ui/primitives.js');
+  const base = read('js/ui/product-base.js');
+  const body = base.slice(base.indexOf('let callDepth = 1;'), base.indexOf('const renderEvidence = (res) => {'));
+  const dom = setupMockDom();
+  try {
+    const addr = 0x4000n;
+    const program = {
+      functionRange:start => ({ start, end:start + 16n }),
+      callersOf:() => [], calleesOf:() => [{ addr:0x5000n, count:1 }],
+    };
+    for (const scenario of ['pointer', 'aborted', 'failed']) {
+      const tab = new AbortController(), content = new MockElement(), pending = Promise.withResolvers();
+      const app = { program, ensureProgram:async () => program,
+        analysisQueries:{ snapshot:async () => ({}), xrefs:() => pending.promise } };
+      const render = runInNewContext(body + '\nrenderCalls', {
+        app, content, addr, text:(_ja,en) => en, h, card, uiButton, loadingState, listRow, callGraph,
+        tabRenderScope:{ spawn:() => tab.signal }, viewCurrent:() => true, routeSignal:tab.signal,
+        findEntryPaths, ja:() => false, functionName:(_app, a) => String(a),
+        safeBigInt:BigInt, addressText:String, disposeGraphWraps() {}, trackGraphWrap:node => node,
+        graphViewKey:() => 'calls', graphLegend:() => new MockElement(), recordFallback() {},
+        programAutoWasm:() => false, renderGraph:(_nodes, edges) => h('div', 'graph', 'edges=' + edges.length),
+      });
+      const ready = render();
+      await tick();
+      assert.match(content.textContent, /Callees \(1\)/);
+      assert.match(content.textContent, /edges=1/);
+      assert.match(content.textContent, /No direct callers confirmed/);
+      const before = content.textContent;
+      if (scenario === 'aborted') tab.abort();
+      if (scenario === 'failed') pending.reject(new Error('table unavailable'));
+      else pending.resolve({ value:[{ kind:'reference', site:7n }, { kind:'data-pointer', site:0x6000n }] });
+      await ready;
+      await tick();
+      assert.match(content.textContent, /Callers \(0\)/);
+      assert.match(content.textContent, /edges=1/);
+      if (scenario === 'pointer') assert.match(content.textContent, /A table points.*24576/);
+      if (scenario === 'aborted') assert.equal(content.textContent, before);
+      if (scenario === 'failed') assert.match(content.textContent, /Data references could not be checked/);
+    }
+  } finally { dom.restore(); }
+});
+
 test('参照元 rows name the caller as function+offset even when the function end is not proven', async () => {
   const dom = setupMockDom();
   try {

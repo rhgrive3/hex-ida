@@ -5296,6 +5296,34 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         : [];
       const calleesTruncated = rawCallees.length > calleesLimit;
       const callees = calleesTruncated ? rawCallees.slice(0, calleesLimit) : rawCallees;
+      // REG-CALLS-TABLE (tests/ui/fewer-clearer-screens.test.mjs):
+      // with zero callers, a slow table scan used to hide even known
+      // callees. Only supplement the card that requested the lookup.
+      async function appendTableReferences(body) {
+        const current = () => viewCurrent() && !tabSignal.aborted && body.isConnected;
+        try {
+          const snapshot = await app.analysisQueries.snapshot({ signal:tabSignal });
+          if (!current()) return;
+          const refs = await app.analysisQueries.xrefs(snapshot, addr, { offset:0, limit:400 }, { signal:tabSignal });
+          if (!current()) return;
+          const pointers = refs.value.filter(row => row.kind === 'data-pointer');
+          if (pointers.length) {
+            body.append(h('p', 'ui-hint', text(
+              'データの表がこの関数を指しています。間接呼び出しに使われる可能性があります。',
+              'A table points to this function. It may be called indirectly.')));
+            for (const { site } of pointers.slice(0, 5)) {
+              body.append(listRow({
+                title:addressText(site), subtitle:text('データ内のポインタ', 'Data pointer'),
+                onClick:() => openAddressTarget(app, router, site),
+              }));
+            }
+          }
+        } catch (error) {
+          if (!current()) return;
+          recordFallback('product-base:table-xrefs-unavailable');
+          body.append(h('p', 'ui-hint', text('データからの参照は確認できませんでした。', 'Data references could not be checked.')));
+        }
+      }
       const appendCalls = (body, list) => {
         body.append(list);
         const remaining = list.children.length - 4;
@@ -5314,31 +5342,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       const callersCard = card(text(`呼び出し元（${callers.length}${callersTruncated ? '+' : ''}）`, `Callers (${callers.length}${callersTruncated ? '+' : ''})`));
       if (!callers.length) {
         callersCard.body.append(h('p', 'ui-sub', text('直接の呼び出し元は確認できませんでした。', 'No direct callers confirmed.')));
-        // REG-MACHO-DATA-XREF: keep dispatch-table uses distinct from call
-        // edges (tests/phase7/issue-3882-analysis-query-xrefs-continuation.test.mjs).
-        if (app.analysisQueries?.xrefs) {
-          try {
-            const snapshot = await app.analysisQueries.snapshot({ signal:tabSignal });
-            const refs = await app.analysisQueries.xrefs(snapshot, addr, { offset:0, limit:400 }, { signal:tabSignal });
-            if (!viewCurrent() || tabSignal.aborted) return;
-            const pointers = refs.value.filter(row => row.kind === 'data-pointer');
-            if (pointers.length) {
-              callersCard.body.append(h('p', 'ui-hint', text(
-                'データの表がこの関数を指しています。間接呼び出しに使われる可能性があります。',
-                'A table points to this function. It may be called indirectly.')));
-              for (const { site } of pointers.slice(0, 5)) {
-                callersCard.body.append(listRow({
-                  title:addressText(site), subtitle:text('データ内のポインタ', 'Data pointer'),
-                  onClick:() => openAddressTarget(app, router, site),
-                }));
-              }
-            }
-          } catch (error) {
-            if (!viewCurrent() || tabSignal.aborted) return;
-            recordFallback('product-base:table-xrefs-unavailable');
-            callersCard.body.append(h('p', 'ui-hint', text('データからの参照は確認できませんでした。', 'Data references could not be checked.')));
-          }
-        }
+        if (app.analysisQueries?.xrefs) void appendTableReferences(callersCard.body);
         // REG-CALLS-OBJC-NONE: "no callers" for -[AppController application:…]
         // read as dead code; a message send never appears as a direct call.
         if (/^[-+]\[/.test(functionName(app, fnInfo?.start ?? addr))) {
