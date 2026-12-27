@@ -30,7 +30,7 @@ import { readableName } from './rtti.js';
 import { inferFunctionTypes, recoverStruct } from './types.js';
 import { parseHexBytes, isHexBytes, validatePatchRange, decodeArm64PatchWord } from './patch.js';
 import { architectureAdapter, unsupportedArchitectureResult, UnsupportedArchitectureError } from './architecture/index.js';
-import { Emulator } from './emu.js';
+import { Emulator, emulatorImage } from './emu.js';
 
 export { UnsupportedArchitectureError } from './architecture/index.js';
 import { runInSandbox, SANDBOX_EXECUTION_CONTEXT } from './sandbox.js';
@@ -834,7 +834,7 @@ function patchVirtualAddress(item, regions) {
 }
 
 /** ステージング中のパッチをメモリ読み取りバイト列へ重ねる。 */
-export function overlayStagedPatches(patches, regions, addr, bytes) {
+export function overlayStagedPatches(patches, regions, addr, bytes, mask = null) {
   if (!bytes || !bytes.length || !patches || typeof patches.list !== 'function' || !(patches.size > 0)) return bytes;
   const start = BigInt(addr);
   const end = start + BigInt(bytes.length);
@@ -849,7 +849,11 @@ export function overlayStagedPatches(patches, regions, addr, bytes) {
     const lo = patchStart > start ? patchStart : start;
     const hi = patchEnd < end ? patchEnd : end;
     for (let cur = lo; cur < hi; cur++) {
-      out[Number(cur - start)] = item.after[Number(cur - patchStart)];
+      const offset = Number(cur - start);
+      out[offset] = item.after[Number(cur - patchStart)];
+      // REG-EMU-OVERLAY (patch-emulate-ux.test.mjs): an explicit patch
+      // supplies even unchanged bytes of a bind, never a mapping for a gap.
+      if (mask?.[offset] === 2) mask[offset] = 1;
     }
   }
   return out || bytes;
@@ -937,6 +941,8 @@ export function makeEmulator(app, options = {}) {
       return overlayStagedPatches(app.patches, allRegions, BigInt(addr), r.bytes);
     }).catch(() => null);
   return new Emulator({
+    image: emulatorImage(app, undefined, applyPatches
+      ? (addr, bytes, mask) => overlayStagedPatches(app.patches, allRegions, addr, bytes, mask) : null),
     read: readMemory,
     fetch: async (addr) => {
       const r = regionAt(addr);
