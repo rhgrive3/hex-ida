@@ -175,6 +175,7 @@ jobs:
           const suites = [
             ['pseudocode-layout', 'node tests/ui/pseudocode-layout.browser.mjs'],
             ['browser', 'node tests/ui/browser.mjs'],
+            ['inline-patch-wheel', 'node tests/ui/inline-patch-wheel.browser.mjs'],
             ['mobile-state', 'node tests/ui/mobile-state.mjs'],
           ];
           const failures = [];

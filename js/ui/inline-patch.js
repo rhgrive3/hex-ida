@@ -124,12 +124,13 @@ export async function openInlinePatch(app, row, hooks = {}) {
     if (active && active.close === close) active = null;
     if (refocus) { try { viewer.vp?.focus?.({ preventScroll: true }); } catch { /* best effort */ } }
   };
-  // PR #10210 (tests/ui/workbench-boundaries.browser.mjs): focus/select
-  // can queue a scroll at fractional zoom. Record the settled position
-  // after focus so even a one-pixel user scroll still dismisses the edit.
-  let origin;
+  // PR #10210 (tests/ui/inline-patch-wheel.browser.mjs): at 150% zoom
+  // WebKit can move the editor one pixel while scrollTop stays at 930.
+  // Dismiss it before the clipped input can accept invisible edits.
   const onScroll = () => {
-    if (viewer.vp.scrollTop !== origin.top || viewer.vp.scrollLeft !== origin.left) close(false);
+    if (viewer.vp.scrollTop !== origin.top || viewer.vp.scrollLeft !== origin.left) return close(false);
+    const rect = box.getBoundingClientRect();
+    if (rect.top !== origin.rect.top || rect.left !== origin.rect.left) close(false);
   };
   active = { close, row };
 
@@ -280,7 +281,9 @@ export async function openInlinePatch(app, row, hooks = {}) {
   render();
   input.focus({ preventScroll: true });
   try { input.select(); } catch { /* best effort */ }
-  origin = { top: viewer.vp?.scrollTop, left: viewer.vp?.scrollLeft };
+  // Snapshot after focus/select so their queued scroll event is harmless
+  // (tests/ui/workbench-boundaries.browser.mjs).
+  const origin = { top: viewer.vp?.scrollTop, left: viewer.vp?.scrollLeft, rect: box.getBoundingClientRect() };
   viewer.vp?.addEventListener?.('scroll', onScroll, { passive: true });
   return true;
 }

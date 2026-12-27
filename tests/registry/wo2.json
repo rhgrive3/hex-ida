@@ -903,6 +903,14 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/inline-patch-wheel.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
       "path": "tests/ui/project-settings-import.browser.mjs",
       "runner": "node-script",
       "lane": "browser",
