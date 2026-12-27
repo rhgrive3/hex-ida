@@ -60,10 +60,17 @@ async function editRow(page, { x, y, row }) {
     const vp = el.closest('#viewport').getBoundingClientRect();
     return hint.height > 0 && hint.top >= vp.top && hint.bottom <= vp.bottom;
   }), 'Patch hint fits inside the listing');
+  assert.ok(await input.evaluate(el => document.activeElement === el), 'Patch receives focus');
+  await input.fill('invalid_instruction');
+  await page.keyboard.press('Enter');
+  await settle(page);
+  assert.ok(await input.evaluate(el => document.activeElement === el), 'invalid Patch retains focus');
+  assert.equal(await page.locator('#rows .inline-patch-status.bad').textContent(), '✗');
   await input.fill('nop');
   assert.equal(await input.inputValue(), 'nop');
   await page.keyboard.press('Escape');
   await input.waitFor({ state: 'detached' });
+  assert.ok(await page.locator('#viewport').evaluate(el => document.activeElement === el), 'Escape restores focus');
 }
 
 async function listing(page) {
@@ -102,11 +109,46 @@ async function listing(page) {
   }
 }
 
-// PR #10210: rounding at the physical scroll limit used to hide row 62.
-// Check its actual identity, including after revealRow scrolls it into view.
+// PR #10210: measure the browser's clamped scrollTop, then move back
+// exactly one rendered pixel. Integer scrollHeight - clientHeight can be
+// either side of the real maximum, even for two adjacent viewport heights.
+async function checkScrollLimit(page, scale) {
+  const viewport = page.locator('#viewport.mode-asm');
+  const lastRow = () => viewport.evaluate(el => {
+    const viewer = window.__app.viewer;
+    const row = viewer.totalRows - 1;
+    const box = viewer.pool.find(node => node._row === row).getBoundingClientRect();
+    const x = box.left + box.width / 2, y = box.top + box.height / 2;
+    const hit = document.elementFromPoint(x, y)?.closest('#rows > .row')?._row;
+    return { row, x, y, hit, top: el.scrollTop, remaining: el.scrollHeight - el.clientHeight - el.scrollTop };
+  });
+  await viewport.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await settle(page);
+  const end = await lastRow();
+  const label = `${page.viewportSize().height}px @ ${scale}: ${JSON.stringify(end)}`;
+  assert.ok(Math.abs(end.remaining) <= 1, label);
+  assert.equal(end.hit, end.row, 'last row ' + label);
+  await viewport.evaluate((el, top) => { el.scrollTop = top; }, end.top - 1 / scale);
+  await settle(page);
+  const before = await lastRow();
+  assert.ok(Math.abs((end.top - before.top) * scale - 1) < 0.001, label);
+  assert.equal(before.hit, undefined, 'partial final row ' + label);
+  await page.evaluate(row => {
+    const viewer = window.__app.viewer;
+    viewer.select(row);
+    viewer.revealRow(row);
+  }, end.row);
+  await settle(page);
+  const revealed = await lastRow();
+  assert.equal(revealed.top, end.top, 'reveal reaches the physical end ' + label);
+  assert.equal(revealed.hit, end.row, 'revealed last row ' + label);
+  await page.evaluate(() => window.__app.viewer.deselect());
+  await editRow(page, revealed);
+}
+
 async function fractionalListing(page) {
   const viewport = page.locator('#viewport.mode-asm');
-  for (const zoom of [0.9, 1.25, 1.5]) {
+  for (const zoom of [0.9, 1.1, 1.25, 1.5, 1.75]) {
     // Zoom the whole app at 90%. Above 100%, magnify the listing within
     // the shell so the inspector stays inside the browser viewport.
     const target = zoom < 1 ? page.locator('html') : viewport;
@@ -123,29 +165,21 @@ async function fractionalListing(page) {
       return partial && rowAt(partial.top - 2) && !rowAt((partial.top + r.bottom) / 2);
     }), `no partial row before the end at zoom ${zoom}`);
 
-    await viewport.evaluate(el => { el.scrollTop = el.scrollHeight; });
-    await settle(page);
-    const lastRow = () => viewport.evaluate(el => {
-      const viewer = window.__app.viewer;
-      const row = viewer.totalRows - 1;
-      const box = viewer.pool.find(node => node._row === row).getBoundingClientRect();
-      const x = box.left + box.width / 2, y = box.top + box.height / 2;
-      const hit = document.elementFromPoint(x, y)?.closest('#rows > .row')?._row;
-      return { row, x, y, hit, remaining: el.scrollHeight - el.clientHeight - el.scrollTop };
-    });
-    const end = await lastRow();
-    assert.ok(Math.abs(end.remaining) <= 1, JSON.stringify(end));
-    assert.equal(end.hit, end.row, `last row at zoom ${zoom}: ${JSON.stringify(end)}`);
-    await page.evaluate(row => {
-      const viewer = window.__app.viewer;
-      viewer.select(row);
-      viewer.revealRow(row);
-    }, end.row);
-    await settle(page);
-    const revealed = await lastRow();
-    assert.equal(revealed.hit, end.row, `revealed last row at zoom ${zoom}`);
-    await page.evaluate(() => window.__app.viewer.deselect());
-    await editRow(page, revealed);
+    await checkScrollLimit(page, zoom);
+    if (zoom === 1.1) {
+      // The editor must still close on a real one-device-pixel scroll.
+      await page.locator('.nt-ins-action[data-action="patch"]').click();
+      const input = page.locator('#rows .inline-patch-input');
+      await input.waitFor();
+      await viewport.evaluate((el, scale) => { el.scrollTop -= 1 / scale; }, zoom);
+      await input.waitFor({ state: 'detached' });
+    }
+    if (zoom === 0.9) {
+      await page.setViewportSize({ width: 1440, height: 901 });
+      await settle(page);
+      await checkScrollLimit(page, zoom);
+      await page.setViewportSize({ width: 1440, height: 900 });
+    }
     await target.evaluate(el => { el.style.zoom = ''; });
     await settle(page);
   }
@@ -182,28 +216,36 @@ async function flow(page, main) {
   await page.waitForURL(new RegExp('/code/' + main + '$'));
 }
 
+async function samplePage(browser, server, locale, width, height, check) {
+  const page = await browser.newPage({ viewport: { width, height }, locale, hasTouch: width < 900 });
+  const errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+  page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
+  try {
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    await page.waitForFunction(() => !!window.__hexUi);
+    const main = await page.evaluate(async () => {
+      const app = window.__app;
+      await app.openSample();
+      await app.symbolsReady;
+      await app.ensureFunctions(app.codeRegion());
+      const addr = app.symbols.functionList(app.codeRegion(), 50).find(f => f.name === '_main').addr.toString();
+      window.__hexUi.router.navigate('/code/' + addr);
+      return addr;
+    });
+    await page.locator('#viewport.mode-asm').waitFor();
+    await check(page, main);
+    assert.deepEqual(errors, []);
+    console.log(`ok  ${locale} ${width}×${height} workbench boundaries`);
+  } finally { await page.close(); }
+}
+
 const browser = await chromium.launch();
 const server = await serve();
 try {
   for (const locale of ['ja-JP', 'en']) {
     for (const [width, height] of [[1440, 900], [820, 1180]]) {
-      const page = await browser.newPage({ viewport: { width, height }, locale, hasTouch: width < 900 });
-      const errors = [];
-      page.on('pageerror', err => errors.push(err.message));
-      page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
-      try {
-        await page.goto(`http://127.0.0.1:${server.address().port}/`);
-        await page.waitForFunction(() => !!window.__hexUi);
-        const main = await page.evaluate(async () => {
-          const app = window.__app;
-          await app.openSample();
-          await app.symbolsReady;
-          await app.ensureFunctions(app.codeRegion());
-          const addr = app.symbols.functionList(app.codeRegion(), 50).find(f => f.name === '_main').addr.toString();
-          window.__hexUi.router.navigate('/code/' + addr);
-          return addr;
-        });
-        await page.locator('#viewport.mode-asm').waitFor();
+      await samplePage(browser, server, locale, width, height, async (page, main) => {
         await omnibox(page);
         await listing(page);
         if (locale === 'ja-JP' && width === 1440) await fractionalListing(page);
@@ -212,9 +254,11 @@ try {
           await page.setViewportSize({ width: 393, height: 852 });
           await omnibox(page);
         }
-        assert.deepEqual(errors, []);
-        console.log(`ok  ${locale} ${width}×${height} workbench boundaries`);
-      } finally { await page.close(); }
+      });
     }
   }
+  const scaled = await chromium.launch({ args: ['--force-device-scale-factor=0.9'] });
+  try {
+    await samplePage(scaled, server, 'ja-JP', 1440, 901, page => checkScrollLimit(page, 0.9));
+  } finally { await scaled.close(); }
 } finally { await browser.close(); server.close(); }

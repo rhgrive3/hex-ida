@@ -124,7 +124,13 @@ export async function openInlinePatch(app, row, hooks = {}) {
     if (active && active.close === close) active = null;
     if (refocus) { try { viewer.vp?.focus?.({ preventScroll: true }); } catch { /* best effort */ } }
   };
-  const onScroll = () => close(false);
+  // PR #10210 (tests/ui/workbench-boundaries.browser.mjs): focus/select
+  // can queue a scroll at fractional zoom. Record the settled position
+  // after focus so even a one-pixel user scroll still dismisses the edit.
+  let origin;
+  const onScroll = () => {
+    if (viewer.vp.scrollTop !== origin.top || viewer.vp.scrollLeft !== origin.left) close(false);
+  };
   active = { close, row };
 
   let symbolMap = null;
@@ -205,7 +211,7 @@ export async function openInlinePatch(app, row, hooks = {}) {
     const v = input.value;
     const head = v.replace(/[^\s;]*$/, '');
     input.value = head + word + ' ';
-    input.focus();
+    input.focus({ preventScroll: true });
     render();
   };
 
@@ -227,7 +233,7 @@ export async function openInlinePatch(app, row, hooks = {}) {
     if (text === seed && !data.patched) { moveTo(1); return; }
     if (text === seed && data.patched) { moveTo(Math.max(1, Math.ceil((patchHere?.after?.length || 4) / 4))); return; }
     const built = render();
-    if (!built.ok) { input.focus(); return; }
+    if (!built.ok) { input.focus({ preventScroll: true }); return; }
     busy = true;
     try {
       const res = await (hooks.stage ? hooks.stage(app, addr, text) : Promise.resolve({ ok: false, error: 'no stage hook' }));
@@ -237,7 +243,7 @@ export async function openInlinePatch(app, row, hooks = {}) {
         status.className = 'inline-patch-status bad';
         status.textContent = '✗';
         hint.prepend(el('div', 'inline-patch-error', res?.error || pick('登録できませんでした。', 'Could not stage the patch.')));
-        input.focus();
+        input.focus({ preventScroll: true });
         return;
       }
       moveTo(Math.max(1, Math.ceil((res.bytes?.length || 4) / 4)));
@@ -271,9 +277,10 @@ export async function openInlinePatch(app, row, hooks = {}) {
   input.addEventListener('blur', () => {
     setTimeout(() => { if (!closed && typeof document !== 'undefined' && document.activeElement !== input && !busy) close(false); }, 180);
   });
-  viewer.vp?.addEventListener?.('scroll', onScroll, { passive: true });
   render();
-  input.focus();
+  input.focus({ preventScroll: true });
   try { input.select(); } catch { /* best effort */ }
+  origin = { top: viewer.vp?.scrollTop, left: viewer.vp?.scrollLeft };
+  viewer.vp?.addEventListener?.('scroll', onScroll, { passive: true });
   return true;
 }

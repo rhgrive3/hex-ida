@@ -857,7 +857,16 @@ export class CodeViewer {
       this.baseRow = Math.max(0, Math.min(this.maxBase, desiredBase));
     } else this.baseRow = 0;
     const local = row - row % (this.wordsPerLine || 1) - this.baseRow;
-    this.vp.scrollTop = Math.max(0, Math.min(Math.max(0, windowPx - vpH), local * this.rowH - lead));
+    this._scrollToLocal(local * this.rowH - lead, windowPx, vpH);
+  }
+
+  _scrollToLocal(offset, windowPx, vpH) {
+    // PR #10210 (tests/ui/workbench-boundaries.browser.mjs): at 110% and
+    // 175% zoom the integer clientHeight clamp moved revealRow one device
+    // pixel back from the end. Let the scroller clamp end requests itself.
+    const limit = Math.max(0, windowPx - vpH);
+    this.vp.scrollTop = this.mode === 'asm' && offset >= limit && this.vp.scrollHeight
+      ? this.vp.scrollHeight : Math.max(0, Math.min(limit, offset));
     this._settledScrollTop = this.vp.scrollTop;
     this.invalidate();
   }
@@ -880,9 +889,7 @@ export class CodeViewer {
     this.baseRow = 0;
     const local = Number(target - target % BigInt(this.wordsPerLine || 1) - base);
     const windowPx = this.windowRows * this.rowH;
-    this.vp.scrollTop = Math.max(0, Math.min(Math.max(0, windowPx - vpH), local * this.rowH - lead));
-    this._settledScrollTop = this.vp.scrollTop;
-    this.invalidate();
+    this._scrollToLocal(local * this.rowH - lead, windowPx, vpH);
   }
 
   _goToKnownVariableAddress(address, where = 'third') {
@@ -1273,6 +1280,26 @@ export class CodeViewer {
     if (detail.hidden) detail.hidden = false;
   }
 
+  _atScrollEnd() {
+    // PR #10210 (tests/ui/workbench-boundaries.browser.mjs): at 90% the
+    // physical limit can be 1 CSS px short, while at 150% a 0.67px gap
+    // still leaves one real scroll step. Ask the browser for scroll progress.
+    if (Number.isFinite(this.vp.scrollTopMax)) return this.vp.scrollTop >= this.vp.scrollTopMax;
+    if (typeof ScrollTimeline === 'function' && this.vp.nodeType === 1) {
+      this._scrollTimeline ??= new ScrollTimeline({ source: this.vp, axis: 'y' });
+      const percent = this._scrollTimeline.currentTime?.value;
+      // Converting the timeline to percent can yield 99.99999999999997.
+      if (Number.isFinite(percent)) return percent >= 100 - 2 * Number.EPSILON * 100;
+    }
+    // Older engines without scroll progress expose the painted edges.
+    const dpr = globalThis.devicePixelRatio || 1;
+    const rows = this.rowsEl.getBoundingClientRect?.();
+    const viewport = this.vp.getBoundingClientRect?.();
+    return rows && viewport
+      ? Math.round(rows.bottom * dpr) <= Math.round(viewport.bottom * dpr)
+      : this.vp.scrollTop + this.vp.clientHeight >= this.windowRows * this.rowH;
+  }
+
   _render() {
     this.frame=0;
     // Read all layout metrics BEFORE any DOM writes to avoid layout thrash.
@@ -1291,14 +1318,14 @@ export class CodeViewer {
     // painted listing at a row boundary even after a partial wheel scroll.
     // Keep the viewport, scroll range and overscan pool at their real sizes.
     const bottom = scrollTop + vpH;
-    const edge = Math.floor(bottom / rowH) * rowH;
-    // PR #10210 (tests/ui/workbench-boundaries.browser.mjs): at 90% zoom
-    // scrollTop + clientHeight stops at 1385.11px for a 1386px listing.
-    // Allow subpixel rounding only at the window end so row 62 remains
-    // editable without rounding up partial rows elsewhere.
-    const atWindowEnd = this.windowRows * rowH - bottom < 1;
-    const clip = this.mode === 'asm' && vpH >= rowH && !atWindowEnd && edge < bottom
-      ? `inset(0 0 calc(100% - ${edge}px) 0)` : '';
+    const finalTop = (this.windowRows - 1) * rowH;
+    let clip = '';
+    if (this.mode === 'asm' && vpH >= rowH && this.windowRows > 0) {
+      const edge = Math.min(finalTop, Math.floor(bottom / rowH) * rowH);
+      if (edge < bottom && (bottom <= finalTop || !this._atScrollEnd())) {
+        clip = `inset(0 0 calc(100% - ${edge}px) 0)`;
+      }
+    }
     if (this.rowsEl.style.clipPath !== clip) this.rowsEl.style.clipPath = clip;
 
     if(!this.region||!this.totalRows){
