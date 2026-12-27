@@ -158,7 +158,7 @@ test('WASM lifter preserves exact bit patterns for f32.const and f64.const', () 
   for (const tc of f32Cases) {
     const imm = new Uint8Array(4);
     new DataView(imm.buffer).setUint32(0, tc.bits, true);
-    const lifted = liftWasmFunctionCore(0, wasmModuleWith([0x43, ...imm, 0x0b]));
+    const lifted = liftWasmFunctionCore(0, wasmModuleWith([0x43, ...imm, 0x1a, 0x0b]));
     assert.equal(lifted.aggregateCompleteness, 'partial');
     assert.equal(lifted.bundles.length, 1);
     assert.equal(lifted.bundles[0].mnemonic, 'f32.const');
@@ -174,7 +174,7 @@ test('WASM lifter preserves exact bit patterns for f32.const and f64.const', () 
   for (const tc of f64Cases) {
     const imm = new Uint8Array(8);
     new DataView(imm.buffer).setBigUint64(0, tc.bits, true);
-    const lifted = liftWasmFunctionCore(0, wasmModuleWith([0x44, ...imm, 0x0b]));
+    const lifted = liftWasmFunctionCore(0, wasmModuleWith([0x44, ...imm, 0x1a, 0x0b]));
     assert.equal(lifted.aggregateCompleteness, 'partial');
     assert.equal(lifted.bundles.length, 1);
     assert.equal(lifted.bundles[0].mnemonic, 'f64.const');
@@ -215,6 +215,7 @@ test('WASM lifter downgrades br_table with unresolved target to partial on early
     0x41, 0x00,                         // i32.const 0
     0x0e, 0x01, 0x00, 0x00,             // br_table len=1, case0=0, default=0
     0x43, 0x00, 0x00, 0x80, 0x3f,       // f32.const 1.0
+    0x1a,                               // drop the float for the void block
     0x0b,                               // end block
     0x0b,                               // end func
   ]));
@@ -377,7 +378,7 @@ test('Sandbox WORKER_PRELUDE reports top-level rejection even when Promise.proto
 });
 
 test('REG-WASM-EARLY-STOP-BRANCH: br, br_if, if and dropped trampolines are partial after an early stop', () => {
-  const stop = [0x43, 0x00, 0x00, 0x80, 0x3f, 0x0b, 0x0b]; // f32.const; end; end
+  const stop = [0x43, 0x00, 0x00, 0x80, 0x3f, 0x1a, 0x0b, 0x0b]; // f32.const; drop; end; end
   const cases = {
     br: [0x02, 0x40, 0x0c, 0x00, ...stop],
     br_if: [0x02, 0x40, 0x41, 0x00, 0x0d, 0x00, ...stop],

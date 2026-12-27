@@ -178,4 +178,29 @@ assert.throws(
   'cancellation still prevents validation/lifting from publishing a result',
 );
 
+// REG-WASM-NARROW-STORE. The narrow i64 stores share the same memory
+// descriptor, index and alignment rules as their full-width counterpart.
+for (const [op, align] of [[0x3c, 0], [0x3d, 1], [0x3e, 2]]) {
+  const store = (exponent, address = 0x41, value = 0x42, index = 0, memories = twoMemories) =>
+    liftWasmFunction(0, moduleWith([address, 0, value, 0, op, 0x40 | exponent, index, 0, 0x0b], { memories }));
+  assert.equal(store(align).metadata.wasmSpecValidation, 'valid');
+  assert.equal(store(0, 0x41, 0x42, 1).metadata.wasmSpecValidation, 'valid');
+  assert.throws(() => store(align + 1), /wasm-invalid-memory-alignment/);
+  assert.throws(() => store(align, 0x41, 0x42, 2), /wasm-invalid-memory-index/);
+  assert.throws(() => store(align, 0x42), /wasm-stack-type-mismatch/);
+  assert.throws(() => store(align, 0x41, 0x41), /wasm-stack-type-mismatch/);
+  assert.throws(() => store(align, 0x42, 0x42, 0, [{ addressType: 'i64', flags: 4 }]), /wasm-unsupported-memory-address-type/);
+  assert.throws(() => store(align, 0x41, 0x42, 0, [memory32({ addressType: 'i32', indexType: 'i64' })]), /wasm-conflicting-memory-address-type/);
+}
+
+// Atomic instructions require exact alignment even during partial validation.
+for (const [op, align] of [[0, 2], [1, 2], [2, 3], [0x10, 2], [0x11, 3], [0x12, 0], [0x19, 0], [0x21, 1], [0x4e, 2]]) {
+  const atomic = (exp) => liftWasmFunction(0, moduleWith([0x00, 0xfe, op, exp, 0, 0x00, 0x0b], {
+    memories: [memory32({ shared: true, flags: 3, max: 1 })],
+  }));
+  assert.equal(atomic(align).metadata.wasmSpecValidation, 'partial');
+  if (align) assert.throws(() => atomic(align - 1), /wasm-invalid-memory-alignment/);
+  assert.throws(() => atomic(align + 1), /wasm-invalid-memory-alignment/);
+}
+
 console.log('  ok WASM memory instruction validation regression passed');
