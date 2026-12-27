@@ -109,6 +109,17 @@ function isRawFile(info) {
   return info?.format === 'Raw binary' && info.raw?.id === 'raw' && !info.slices?.length && !info.truncated;
 }
 
+// REG-10218: a completed delta would skip the graph provider altogether.
+// Keep independent stages and summary-only sessions without a loaded index.
+function stagedCacheForProgram(cache, program) {
+  if (!cache || !program || program.__hexAutoWasm === true) return cache;
+  return {
+    ...cache,
+    stages: { ...cache.stages, callgraph: { completed:false }, goals: { completed:false } },
+    goalCandidatesSummary: [],
+  };
+}
+
 // Recognition coverage budgets are analysis authority (#5447): only a
 // primitive finite number may set them. Structured/junk values fall back to
 // the supplied default instead of being coerced through Number().
@@ -313,16 +324,6 @@ function rowStatusText(app, row, total) {
   const words = app.viewer.wordsPerLine || 1;
   const current = typeof row === 'bigint' ? row / BigInt(words) + 1n : Math.floor(row / words) + 1;
   return total ? t('status.rowOf', { cur: current.toLocaleString(), total: lines.toLocaleString() }) : '';
-}
-
-// REG-RESUME-MODE (ux-review-51-staged-auto-analysis.test.mjs):
-// only an in-memory scan with proven automatic origin can confer the
-// same mode on another projection. Legacy checkpoints have no proof.
-const automaticProgramScans = new WeakSet();
-function projectAppProgram(scan, symbols, primary) {
-  const index = new ProgramIndex(scan, symbols, primary);
-  Object.defineProperty(index, '__hexAutoWasm', { value:automaticProgramScans.has(scan) });
-  return index;
 }
 
 export class App {
@@ -1747,7 +1748,7 @@ export class App {
     const key=regions.map((r)=>r.id).join('|');
     const primary=this.codeRegion()||regions[0];
     if((!options.autoWasm || this.program?.__hexAutoWasm === true) && this.program&&this.programKey===key&&this.program.gen===this.symbols.gen&&!noProgramRegionsRead(this.program))return this.program;
-    if(!options.autoWasm && this.programScan&&this.programKey===key&&!noProgramRegionsRead(this.programScan)){this.program=projectAppProgram(this.programScan,this.symbols,primary);this.viewer?.setProgram?.(this.program);return this.program;}
+    if(!options.autoWasm && this.programScan&&this.programKey===key&&!noProgramRegionsRead(this.programScan)){this.program=new ProgramIndex(this.programScan,this.symbols,primary);this.viewer?.setProgram?.(this.program);return this.program;}
     if (this.programBusy && this.programBusyEpoch === epoch) {
       if (options.autoWasm && !this._programBusyControl?.autoWasm) {
         await waitForAppDependency(this.programBusy, signal);
@@ -1849,12 +1850,13 @@ export class App {
         options.autoWasm ? scanOrderOps : null);
       throwIfAborted();
       if(epoch!==this.backend.gen)return null;
+      merged.__hexAutoWasm = options.autoWasm === true;
       // REG-AUTO-METADATA (ux-review-51-staged-auto-analysis.test.mjs).
       // A failed native metadata read must not publish a provisional index.
       if (!options.autoWasm) {
         this.programScan=merged;
         this.programKey=key;
-        this.program=projectAppProgram(merged,this.symbols,this.codeRegion()||primary);
+        this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
         this.viewer?.setProgram?.(this.program);
       }
       await this.recoverRangeAppleMetadata({ signal: controller.signal, autoWasm:options.autoWasm });
@@ -1862,8 +1864,7 @@ export class App {
       if (epoch !== this.backend.gen) return null;
       this.programScan=merged;
       this.programKey=key;
-      if (options.autoWasm === true) automaticProgramScans.add(merged);
-      this.program = projectAppProgram(merged, this.symbols, this.codeRegion() || primary);
+      this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
       this.viewer?.setProgram?.(this.program);
       if(this.symbols?.funcs?.length>0 && !controller.signal.aborted){
         const fmt=String(this.store.get('fileInfo')?.formatId||this.store.get('fileInfo')?.format||'').toLowerCase();
@@ -1885,7 +1886,7 @@ export class App {
               if (controller.signal.aborted || epoch !== this.backend.gen) return null;
               await runLocalHexSigScan(this);
               if (!controller.signal.aborted && epoch === this.backend.gen) {
-                this.program=projectAppProgram(merged,this.symbols,this.codeRegion()||primary);
+                this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
                 this.viewer?.setProgram?.(this.program);
               }
             }catch{ recordFallback('app:catch_L1608');/* optional signature pack */}
@@ -2779,9 +2780,11 @@ export class App {
       && (!openedFileInfo || this.store?.get?.('fileInfo') === openedFileInfo)
     );
     const cfg = this.v6Workbench?._autoAnalysisConfig || {};
-    const cachedStagedAnalysis = this.lastDeltaRestore?.record?.resume?.stagedAutoAnalysis
-      ?? this.v6Workbench?.exportStagedAutoAnalysisCache?.()
-      ?? null;
+    const cachedStagedAnalysis = stagedCacheForProgram(
+      this.lastDeltaRestore?.record?.resume?.stagedAutoAnalysis
+        ?? this.v6Workbench?.exportStagedAutoAnalysisCache?.() ?? null,
+      this.program,
+    );
     const recentBytesCache = new Map();
     const cacheFunctionBytes = (vaBig, bytes) => {
       if (!(bytes instanceof Uint8Array) || bytes.length === 0) return;
@@ -3139,7 +3142,7 @@ export class App {
         const hasCustomProgram = Object.prototype.hasOwnProperty.call(this, 'ensureProgram');
         // The installed browser producer returns a retryable placeholder
         // for failed reads. Go back through the producer on the next attempt.
-        let program = this.program?.__hexAutoWasm !== true || noProgramRegionsRead(this.program) ? null : this.program || null;
+        let program = this.program?.__hexAutoWasm === true && !noProgramRegionsRead(this.program) ? this.program : null;
         if (!program && (regions.length > 0 || hasCustomProgram) && typeof this.ensureProgram === 'function') {
           try {
             // REG-10194-GRAPH (ux-review-51): names may arrive mid-scan.
@@ -3963,7 +3966,7 @@ export class App {
     if (!deltaKey) return null;
     let saveRawChoice = false;
     try {
-      const record = await this.deltaSession.load(deltaKey);
+      const saved = await this.deltaSession.load(deltaKey);
       if (epoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex || this._isDeltaReady()) return null;
       // Before applying the saved view, only a manual choice can have set
       // this capability. Its initial save was deferred until the load ended.
@@ -3973,7 +3976,10 @@ export class App {
       // legacy patch set can coexist with a usable fallback. Finish loading
       // once, but warn before editing and keep pagehide from overwriting it.
       if (this.deltaSession.isSaveBlocked?.(deltaKey)) this._reportRestoreError({ code: 'DELTA_RESTORE_BLOCKED' });
-      if (!record) return null;
+      if (!saved) return null;
+      const stagedAutoAnalysis = stagedCacheForProgram(saved.resume?.stagedAutoAnalysis, this.program);
+      const record = stagedAutoAnalysis === saved.resume?.stagedAutoAnalysis
+        ? saved : { ...saved, resume: { ...saved.resume, stagedAutoAnalysis } };
       this._applyDeltaRecord(record, { restoreNavigation: true, mergeExisting: true });
       const restoreInfo = {
         deltaKey,

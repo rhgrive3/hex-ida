@@ -721,11 +721,11 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
     }
     const merged = mergeProgramScans(scans, { regions, reasons:failures, limits:PROGRAM_MERGE_LIMITS },
       initialOptions.autoWasm ? scanOrderOps : null);
+    merged.__hexAutoWasm = initialOptions.autoWasm === true;
     const program = new ProgramIndex(merged, app.symbols, primary);
     const stats = statsFor(program, counts, scannedRefs, entry.producerOptions, dataRangeUniverse.complete);
     Object.defineProperty(program, 'globalReferenceStats', { value:stats, enumerable:false, configurable:true });
     Object.defineProperties(program, {
-      __hexAutoWasm: { value: initialOptions.autoWasm === true, enumerable:false },
       __hexEpoch: { value: epoch, enumerable: false, configurable: true },
       __hexArtifact: { value: artifact, enumerable: false, configurable: true },
       __hexSourceGeneration: { value: sourceGeneration, enumerable: false, configurable: true },

@@ -953,8 +953,8 @@ export class InvestigationService {
       }
       const merged = mergeProgramScans(scans, { regions, reasons:failures, limits }, orderOps);
       const primary = regions.find((r) => r.section === '__text') || regions[0];
+      merged.__hexAutoWasm = autoWasm;
       const program = new ProgramIndex(merged, app.symbols, primary);
-      Object.defineProperty(program, '__hexAutoWasm', { value:autoWasm });
       if (reusable()) return app.program;
       const cachedComplete = current() && programIndexComplete(app.program);
       if (!cachedComplete || (programIndexComplete(program)
