@@ -1,3 +1,4 @@
+// #10201: Run node scripts/build-wasm.mjs before local tests. The bundled WASM may lag this source revision.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';

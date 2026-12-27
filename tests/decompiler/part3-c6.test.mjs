@@ -1,3 +1,4 @@
+// #10201: Run node scripts/build-wasm.mjs before local tests. The bundled WASM may lag this source revision.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { cleanupBatchWasm } from '../../js/decompiler/ida-batch-wasm.js';
