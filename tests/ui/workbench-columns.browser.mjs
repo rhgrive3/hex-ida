@@ -625,12 +625,36 @@ async function narrowFrame() {
     });
     if (width > height) await check('REG-SOURCE-LIST-TAP: landscape filter and first function receive taps', async () => {
       await openSourceList(page);
+      // REG-SOURCE-LIST-LABEL: icon-only routes still need their localized names.
+      const navigation = page.locator('.ui-bottom-nav');
+      const titlebar = page.locator('.titlebar');
+      const openLabel = await titlebar.locator('[data-i18n="btn.open"]').textContent();
+      assert.ok(openLabel.trim());
+      assert.equal(await titlebar.getByRole('button', { name: openLabel, exact: true }).count(), 1);
+      const labels = await navigation.locator('.ui-nav-label').allTextContents();
+      assert.equal(labels.length, 4);
+      for (const label of labels) {
+        assert.ok(label.trim());
+        assert.equal(await navigation.getByRole('button', { name: label, exact: true }).count(), 1, label);
+      }
       const filter = page.locator('.ui-function-filter');
       // Empty rows in the landscape grid intercepted taps below the icons.
-      const nav = await page.locator('.ui-bottom-nav').boundingBox();
+      const nav = await navigation.boundingBox();
       assert.ok(nav.y + nav.height <= (await filter.boundingBox()).y, 'navigation overlaps filter');
       await filter.tap();
       assert.ok(await filter.evaluate(node => node === document.activeElement));
+      // REG-SOURCE-LIST-KEYBOARD: model the same keyboard inset as browser.mjs.
+      const keyboard = await navigation.evaluate(node => {
+        const root = document.documentElement;
+        root.classList.add('ui-keyboard-open');
+        try {
+          const box = node.getBoundingClientRect();
+          return { top: box.top, taps: getComputedStyle(node).pointerEvents };
+        } finally {
+          root.classList.remove('ui-keyboard-open');
+        }
+      });
+      assert.deepEqual(keyboard, { top: nav.y, taps: 'auto' });
       await filter.fill('_add');
       await page.locator('.ui-function-list-body[data-query="_add"] .ui-function-list-row').filter({ hasText: /^_add$/ }).tap();
       await page.locator('#app.nt-side-open').waitFor({ state: 'detached' });
