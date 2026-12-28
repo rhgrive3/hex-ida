@@ -115,6 +115,13 @@ test('REG-QUERY-STRICT: the text between ELF loader tables is read, the tables a
   const ascii = rows.filter(row => /^[\x20-\x7e]+$/.test(row.text));
   assert.deepEqual(ascii.map(row => [row.text, row.addr]).sort(), [['medal_count', 0x501en], ['medal_total', 0x5001n]]);
   assert.deepEqual(rows.queryCoverage.uncoveredIntervals, []);
+  // The index stopped at +6, inside the first text. Its clipped row goes.
+  const clipped = Object.assign([{ addr:0x5001n, text:'medal', region }], { complete:false });
+  const resumed = await searchInvestigationStrings({ goal:compileGoal('medal').goal, rows:clipped, regions:[region], covered:new Map([[region, 6n]]),
+    read:async (address, length) => ({ bytes:file.slice(Number(address - 0x5000n), Number(address - 0x5000n) + length), fileOffset:0x100n + address - 0x5000n }),
+    checkCurrent() {}, scoreTexts:texts => texts.map(() => 1) });
+  assert.deepEqual(resumed.filter(row => /^[\x20-\x7e]+$/.test(row.text)).map(row => [row.text, row.addr]).sort(),
+    [['medal_count', 0x501en], ['medal_total', 0x5001n]]);
 });
 
 test('REG-QUERY-STRICT: a failed step is named and asked again, not remembered as "nothing found"', async () => {

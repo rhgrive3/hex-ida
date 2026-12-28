@@ -538,7 +538,8 @@ export async function runDecompileSample({ page, baseUrl, binaryPath, seed, time
   const fallbackFunctions = [];
   // Functions that the engine rejected, whatever the screen then shows.
   const rejectedFunctions = [];
-  const rejections = () => page.evaluate(() => window.__hexUxProbe?.fallbacks?.()['decompile:wasm_status_4'] || 0);
+  const rejections = () => page.evaluate(() => Object.entries(window.__hexUxProbe?.fallbacks?.() || {})
+    .reduce((sum, [key, count]) => sum + (key.startsWith('decompile:') ? count : 0), 0));
   let rejectedBefore = await rejections();
 
   for (const fn of sample) {

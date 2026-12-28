@@ -3078,7 +3078,9 @@ export function createAppAnalysisQueryAdapter(app) {
         ...(functionDwarfTypes ? { functionDwarfTypes } : {}),
         ...(dwarfGlobals ? { dwarfGlobals } : {}),
         ...(returnsValue ? { returnsValue } : {}),
-        ...(cxxEvidence && projectionIr ? { ir:projectionIr } : {}),
+        // REG-ARM64-ENGINE-ONLY: `ir` asks for the JavaScript renderer. The engine
+        // lifts the function itself and takes the receiver from the evidence.
+        ...(cxxEvidence && projectionIr && !engineOnly ? { ir:projectionIr } : {}),
         ...(cxxEvidence ? { cxxEvidence } : {}),
       }, {
         signal:options.signal ?? null,
@@ -3091,7 +3093,7 @@ export function createAppAnalysisQueryAdapter(app) {
       });
       } catch (error) {
         if (!engineOnly || options.autoWasm || error?.code !== 'AUTO_WASM_REQUIRED') throw error;
-        return unsupported(id, 'arm64-display-rejected');
+        return unsupported(id, error.operation === 'wasm_rejected' ? 'arm64-display-rejected' : 'arm64-engine-failed');
       }
       const patchChangedDuringAwait = (app?.patches?.version ?? 0) !== startPatchVersion || (app?.patches?.size ?? 0) !== startPatchSize;
       if (patchChangedDuringAwait && !options._patchRetry && !options.fileBytes && !options.ir && !options.cxxEvidence) {
@@ -3250,7 +3252,9 @@ export function createAppAnalysisQueryAdapter(app) {
           const functionDwarfTypes = address == null ? null : (app?.symbols?.functionDwarfTypesAt?.(address) ?? null);
           const dwarfGlobals = app?.symbols?.dwarfGlobals?.size ? app.symbols.allDwarfGlobals() : null;
           const symbolBounds = symbolBoundsForDecompile(app?.symbols);
-          producer = await decompileOffThread(result.value.model, {
+          const engineOnly = engineRequired(app);
+          try {
+            producer = await decompileOffThread(result.value.model, {
             ...imageOptions,
             ...archOptions,
             ...decompilerOptionsFromQuery(options),
@@ -3265,9 +3269,13 @@ export function createAppAnalysisQueryAdapter(app) {
             ...(functionDwarfTypes ? { functionDwarfTypes } : {}),
             ...(dwarfGlobals ? { dwarfGlobals } : {}),
             ...(returnsValue ? { returnsValue } : {}),
-            ...(projectionIr ? { ir:projectionIr } : {}),
+            ...(engineOnly ? { engineOnly } : projectionIr ? { ir:projectionIr } : {}),
             ...(cxxEvidence ? { cxxEvidence } : {}),
           });
+          } catch (error) {
+            if (!engineOnly || options.autoWasm || error?.code !== 'AUTO_WASM_REQUIRED') throw error;
+            return unsupported(id, error.operation === 'wasm_rejected' ? 'arm64-display-rejected' : 'arm64-engine-failed');
+          }
           if (cachedDecompiler && tuRebuildCacheMeta) {
             rebuiltDecompilerByCached.set(cachedDecompiler, { ...tuRebuildCacheMeta, projection: producer });
           }

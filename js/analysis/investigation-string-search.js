@@ -82,9 +82,18 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
       // The engine has no filter for the rows of an ELF loader table. Leave the
       // table's own bytes out and read what lies between them.
       if (scoreTexts && region.stringMetadataRanges) {
-        for (const [from, to] of withoutRanges(pos, size, offset, region.stringMetadataRanges)) {
+        // The part before the cursor is needed as well: the index can have
+        // stopped inside a text, and its row is replaced by the whole one.
+        const back = pos > BigInt(OVERLAP) ? pos - BigInt(OVERLAP) : 0n;
+        for (const [from, to] of withoutRanges(back, size, offset, region.stringMetadataRanges)) {
+          if (to <= pos) continue;
+          if (from < pos) {
+            targets.push({ region, start:start + from, offset:offset + from, size:to - from, pos:pos - from, shift:from,
+              initialPos:pos - from, resumed:true });
+            continue;
+          }
           targets.push({ region, start:start + from, offset:offset + from, size:to - from, pos:0n, shift:from,
-            initialPos: from === pos && pos > 0n ? 0n : null, resumed:false });
+            initialPos:null, resumed:false });
         }
         continue;
       }

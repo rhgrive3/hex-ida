@@ -641,6 +641,8 @@ function contextNames(view) {
   return (i) => {
     if (i < 8) return false;
     const flags = view.getUint32(i - 8, true);
+    // A module has no parent. Without that, any zero word would do.
+    if (flags === 0 && view.getUint32(i - 4, true) !== 0) return false;
     return (flags & 0xff00) === 0 && [0, 3, 16, 17, 18].includes(flags & 31) && (flags & 0x20) === 0;
   };
 }
@@ -807,7 +809,12 @@ export async function openMachOSlots(file, sliceIndex = 0) {
                 field = whole && RELATIVE_TABLES[table.section](new DataView(whole.buffer, whole.byteOffset, whole.byteLength));
                 if (!field) { complete = false; field = () => false; }
               }
-              if (!field(Number(site - table.addr))) continue;
+              if (!field(Number(site - table.addr))) {
+                // Only names are recognized there. A distance that fits by
+                // chance is rare, so this one may be a field of another kind.
+                if (RELATIVE_TABLES[table.section] === contextNames) complete = false;
+                continue;
+              }
             }
             const slot = relative ? { kind:'rebase', target } : await this.readSlot(site);
             if (work.exhausted || readLeft < 64 * 1024) return answer({ complete:false });

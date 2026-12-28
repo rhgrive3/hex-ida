@@ -10,9 +10,10 @@
 | R2 | A crash inside the engine does not spoil later results | After any trap, stack exhaustion included, the instance is retired and the next call gets a fresh one |
 | R3 | Opening a 44 MB app stays responsive | Pointer resolution crosses the worker boundary per block, not per word. One abort listener per signal |
 | R4 | A typed or preset question on ARM64 is answered by the engine | With each engine export broken in turn, the question ends in `AUTO_WASM_REQUIRED`. With a healthy engine no fallback is counted |
-| R5 | Strings, functions, references and the program index of an ARM64 file come from the engine | Same as R4, for the screens |
+| R5 | Strings, functions, references and the program index of an ARM64 file come from the engine | `AUTO_WASM_REQUIRED`, or an incomplete answer with a named reason; never a JavaScript producer |
 | R6 | An answer names the value and the instruction that writes it | `answer.offset` together with a write site wherever the analysis proves one |
 | R7 | References find the users of a text that is only reached through data | Class names, selectors, `@"text"`, type strings and Swift names lead to their slots, and to the code where one proven pointer is enough |
+| R8 | Pseudo-C of an ARM64 function comes from the engine | A function that it rejects shows `arm64-display-rejected` and Assembly. The JavaScript renderer needs a press of its own button |
 
 ## Edge cases that must hold
 

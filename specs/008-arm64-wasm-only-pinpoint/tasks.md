@@ -11,6 +11,7 @@
 - [x] T9 Verifier: shrink-wrapped prologue, register-offset write sites
 - [x] T10 References to unaligned texts through data tables
 - [x] T11 Repair the probe, add `--no-js-fallback`, count fallbacks in workers
+- [x] T16 Pseudo-C: retry without guessed prototypes, long names, named rejection
 - [ ] T12 Measure before and after with the repaired probe
 - [ ] T13 Ground-truth evaluation without a regression
 - [ ] T14 Independent review: memory safety, boundary, fallback residue, overfitting

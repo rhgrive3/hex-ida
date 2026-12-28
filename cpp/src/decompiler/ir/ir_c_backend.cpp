@@ -2842,6 +2842,14 @@ struct LoweringCtx {
     return call;
   }
 
+  // An argument that exists, but whose value nothing in the function proves.
+  CExpr* unknown_gp_operand(const IrInst& ins) const {
+    unknown_gp_arg = true;
+    if (unknown_arg_count) ++*unknown_arg_count;
+    if (annotated_arg_count) count_uncertain_call(annotated_arg_count, ins.pc);
+    return builder->make_var(hex::StringView("__unknown_gp"), CType::u(64u), ins.pc, ins.block);
+  }
+
   CExpr* lower_call(uint32_t idx, uint32_t depth, const SsaCallSite* site,
                     bool objc_args_unknown,
                     bool* out_narrowed_wide_simd = nullptr) const {
@@ -2879,7 +2887,7 @@ struct LoweringCtx {
          lc->kind == CALL_KIND_OBJC_MSG_SEND_SUPER ||
          lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB) &&
         !objc_args_unknown) {
-      auto unknown_objc_call = [&]() {
+      auto unknown_objc_call = [&]() -> CExpr* {
         // #10212 (test_objc_dispatch_display_native): optional slot
         // metadata must not reject a usable native call. Retry once with
         // ordinary lowering, keeping the original ABI diagnostics.
@@ -2889,15 +2897,31 @@ struct LoweringCtx {
           // #10212 (fp_receiver): a lone D0 is not the receiver. Retry
           // only with the original X0 in front of the other candidates.
           // REG-GUESSED-PROTO-RETRY (contradicted_guesses): setX:y:z: with
-          // D0 and D1, or a selector whose X3 nobody wrote, is shown as the
-          // plain call with the registers that were written. One missing
-          // operand no longer rejects every other line of the function.
+          // D0 and D1 is shown as the plain call with the registers that
+          // were written. One missing operand no longer rejects every other
+          // line of the function, but it stays visible.
           const auto off = ins.call_arg_off;
           if (!ins.call_arg_cnt ||
               (call_args && off <= call_arg_count && ins.call_arg_cnt <= call_arg_count - off &&
                lc->receiver_val < inst_count && follow_copies(insts, inst_count, call_args[off]) ==
-                   follow_copies(insts, inst_count, lc->receiver_val)))
-            return lower_call(idx, depth, site, true, out_narrowed_wide_simd);
+                   follow_copies(insts, inst_count, lc->receiver_val))) {
+            uint32_t gp = 0u;
+            while (gp < ins.call_arg_cnt && call_args[off + gp] < inst_count &&
+                   insts[call_args[off + gp]].reg_class != REG_CLASS_VEC) ++gp;
+            const uint32_t implicit = gp > 1u ? 2u : 1u;  // X0, and X1 when a later register shows it.
+            CExpr* call = lower_call(idx, depth, site, true, out_narrowed_wide_simd);
+            if (!call || call->kind != CEXPR_CALL || call->arg_count < implicit ||
+                call->arg_count - implicit >= lc->expected_arg_count || lc->expected_arg_count > kMaxObjcMsgArgs)
+              return call;
+            const uint32_t total = implicit + lc->expected_arg_count;
+            auto** args = builder->alloc_zero<CExpr*>(total);
+            if (!args) return nullptr;
+            for (uint32_t a = 0u; a < total; ++a)
+              args[a] = a < call->arg_count ? call->args[a] : unknown_gp_operand(ins);
+            call->args = args;
+            call->arg_count = total;
+            return call;
+          }
         }
         if (unknown_arg_count) ++*unknown_arg_count;
         return builder->make_var(hex::StringView("?", 1u), ret_ty, ins.pc, ins.block);
@@ -2926,17 +2950,34 @@ struct LoweringCtx {
                                       site->abi.fp_arg_mask != 0u)))) {
         return unknown_objc_call();
       }
-      // #10201, test_selector_dispatch_does_not_share_return_bank:
-      // D0 can be live across the setup of objc_msgSend$foo. A selector
+      // REG-OBJC-LEFTOVER-VECTOR (contradicted_guesses): MOVI V0, STR Q0
+      // clears a frame before [bag objectForKey:a3]. A message takes no wide
+      // vector, and once X2 and up are set for every colon a D0 is left over
+      // too. Without that, D0 can be the operand: keep the ordinary call.
+      const bool display_stub = display_abi_gaps && lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB && !has_objc_args;
+      uint32_t gp_candidates = ins.call_arg_cnt;
+      bool only_gp_candidates = display_stub && ins.call_arg_cnt == 0u;
+      if (display_stub && call_args && ins.call_arg_off <= call_arg_count &&
+          ins.call_arg_cnt <= call_arg_count - ins.call_arg_off) {
+        uint32_t gp = 0u, scalar_fp = 0u;
+        for (uint32_t a = 0u; a < ins.call_arg_cnt; ++a) {
+          const uint32_t id = follow_copies(insts, inst_count, call_args[ins.call_arg_off + a]);
+          if (id >= inst_count || insts[id].reg_class != REG_CLASS_VEC) ++gp;
+          else if (!(vec128_wide && vec128_wide[id] != 0u) && insts[id].width != 128u) ++scalar_fp;
+        }
+        if (!scalar_fp || lc->expected_arg_count == 0u || gp >= 2u + lc->expected_arg_count) {
+          gp_candidates = gp;
+          only_gp_candidates = true;
+        }
+      }
+      // #10201, test_selector_dispatch_does_not_share_return_bank: a selector
       // without a colon has no explicit arguments. Display the validated
       // receiver and retain the guessed-call diagnostic below.
-      // REG-GUESSED-PROTO-RETRY (contradicted_guesses): a zeroed Q0 left
-      // over from clearing the frame is no operand of [keys allKeys] either.
-      const bool display_nullary_stub = display_abi_gaps &&
-          lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB && lc->expected_arg_count == 0u;
+      const bool display_nullary_stub = display_stub && lc->expected_arg_count == 0u;
+      const bool only_gp = display_stub && gp_candidates != ins.call_arg_cnt;
       if (!has_objc_args && !display_nullary_stub &&
-          ((ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u ||
-           ins.call_arg_cnt > 2u + lc->expected_arg_count)) {
+          ((!only_gp && (ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u) ||
+           gp_candidates > 2u + lc->expected_arg_count)) {
         // Extra or wide speculative register pieces are not a proven
         // non-variadic Objective-C signature.
         return unknown_objc_call();
@@ -2959,8 +3000,12 @@ struct LoweringCtx {
       const uint32_t operand_count = 1u + lc->msg_arg_count;
       for (uint32_t a = 0u; a < operand_count; ++a) {
         const uint32_t val = follow_copies(insts, inst_count, vals[a]);
+        // Without an FP candidate the missing operand is certainly a GP one.
+        const bool may_be_unknown = a != 0u && display_stub && only_gp_candidates;
         if (val >= inst_count || insts[val].dead || (insts[val].op == OP_CALL_CLOBBER && !is_resolved_clobber(val))) {
-          return unknown_objc_call();
+          if (!may_be_unknown) return unknown_objc_call();
+          operands[a] = unknown_gp_operand(ins);
+          continue;
         }
         const uint32_t r = a == 0u ? 0u : a + 1u;  // Skip the selector register.
         if (has_objc_args && follow_copies(insts, inst_count, site->arg_value_ids[r]) != val) {
@@ -2968,11 +3013,8 @@ struct LoweringCtx {
         }
         // The candidates can start with that leftover Q0 when X0 is still the
         // caller's own argument. X0 at the call is the receiver either way.
-        const bool only_vec = display_nullary_stub && call_args && ins.call_arg_cnt != 0u &&
-            ins.call_arg_off < call_arg_count && call_args[ins.call_arg_off] < inst_count &&
-            insts[call_args[ins.call_arg_off]].reg_class == REG_CLASS_VEC;
-        if (!has_objc_args && call_args && ins.call_arg_cnt != 0u && !only_vec) {
-          if (r >= ins.call_arg_cnt || ins.call_arg_off > call_arg_count ||
+        if (!has_objc_args && call_args && gp_candidates != 0u) {
+          if (r >= gp_candidates || ins.call_arg_off > call_arg_count ||
               ins.call_arg_cnt > call_arg_count - ins.call_arg_off ||
               follow_copies(insts, inst_count, call_args[ins.call_arg_off + r]) != val) {
             return unknown_objc_call();

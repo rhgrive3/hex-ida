@@ -9186,8 +9186,13 @@ function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence, caller
   return byTarget.size ? byTarget : null;
 }
 
+let arm64DecompileRejected = false;
+/** Whether the last ARM64 decompile ended because the engine ran and declined the function. */
+export function wasArm64DecompileRejected() { return arm64DecompileRejected; }
+
 export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false, allowLinkedStorageDisplay = false, globalDataDisplay = false, objcVoidMethod = false, objcDisplaySlots = userOverlayOpts?.objcDisplaySlots, dwarfGlobals = null, dwarfLinkedGpCalls = null } = {}) {
   autoWasm ||= !!userOverlayOpts?.autoWasm;
+  arm64DecompileRejected = false;
   if (getEngineMode() === 'js') return noteFallback('decompile', 'wasm_disabled');
   const ex = getHexEngineExportsSafe();
   const hasTextPtr = Boolean(
@@ -9600,6 +9605,7 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
       }
     }
     if (status !== HEX_OK) {
+      arm64DecompileRejected = true;
       return noteFallback('decompile', `wasm_status_${status}`);
     }
     if (!cleanupOk) return null; // The cleanup failure is recorded above.

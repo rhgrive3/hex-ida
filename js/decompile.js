@@ -15,6 +15,7 @@ import {
   recordFallback,
   scopedArm64CxxEvidence,
   wasmDiscoveryDecisions,
+  wasArm64DecompileRejected,
   wasmDecompileArm64Function,
   wasmDecompileX86_64Function,
 } from './core/hex-engine-bridge.js';
@@ -640,7 +641,7 @@ function tryWasmDecompile(model, opts) {
     if (!wasmRes.userContextApplied) autoWasmRequired('user_context', 'native_overlay');
   }
   if (!wasmRes?.userContextApplied) wasmRes = wasmDecompileArm64Function(wasmArgs);
-  if (!wasmRes) return { result: null, fallbackReason: 'wasm_rejected' };
+  if (!wasmRes) return { result: null, fallbackReason: wasArm64DecompileRejected() ? 'wasm_rejected' : 'wasm_failed' };
   if (checkAbort()) {
     return {
       result: {

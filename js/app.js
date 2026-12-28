@@ -2120,7 +2120,7 @@ export class App {
       })();
       this._autoCrypto = entry;
       const drop = () => { if (this._autoCrypto === entry) this._autoCrypto = null; };
-      entry.promise.then(result => { if (!result) drop(); }, drop);
+      entry.promise.then(result => { if (!result || result.readFailed) drop(); }, drop);
       return entry.promise;
     }
     if (this.cryptoScan) return this.cryptoScan;

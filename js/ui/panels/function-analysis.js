@@ -87,7 +87,7 @@ export async function analysisBundle(app, functionId, options = {}) {
         decompiled = decompileModel(value.model, { name: value.name ?? null, addr:target, ...(engineOnly ? { engineOnly } : {}) });
       } catch (error) {
         // REG-ARM64-ENGINE-ONLY: the panel has a place for "no pseudo-C".
-        if (!engineOnly || error?.code !== 'AUTO_WASM_REQUIRED') throw error;
+        if (!engineOnly || error?.code !== 'AUTO_WASM_REQUIRED' || error.operation !== 'wasm_rejected') throw error;
       }
     }
     const cfgValue = value.pipeline?.cfg ?? value.semanticAnalysis?.pipeline?.cfg ?? value.cfg ?? null;

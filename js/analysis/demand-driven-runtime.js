@@ -466,6 +466,8 @@ function installMultiRegionShapes(app) {
     const onProgress = optionalCallback(typeof progressOrOptions === 'function' ? progressOrOptions : progressOrOptions?.onProgress);
     const signal = typeof progressOrOptions === 'object' ? progressOrOptions?.signal ?? null : null;
     abortIfNeeded(signal);
+    // REG-ARM64-ENGINE-ONLY (tests/arm64-engine-policy.test.mjs)
+    if (requestUsesEngine(app, null) && typeof app.ensureAutoShapes === 'function') return app.ensureAutoShapes(onProgress, signal);
     const epoch = demandAnalysisEpoch(app); const regions = executableRegions(app);
     if (!regions.length) return null;
     const artifact = demandArtifactIdentity(app);

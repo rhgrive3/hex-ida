@@ -138,6 +138,10 @@ const REASONS = {
     'この関数は、疑似Cに正しく直せない命令や値の受け渡しを含むため、表示を止めました。アセンブリで確認できます。',
     'This function has an instruction or a value transfer that could not be turned into correct pseudo-C. You can read it in Assembly.',
   ],
+  'arm64-engine-failed': [
+    '解析エンジンを実行できず、疑似Cを作れませんでした。もう一度開くか、ページを再読み込みしてください。',
+    'The analysis engine could not run, so there is no pseudo-C. Open the function again or reload the page.',
+  ],
   'macho-object-relocations-unapplied': [
     'この Mach-O オブジェクトの関数にはリンク前のリロケーションがあります。アセンブリで確認するか、リンク済みのバイナリを開いてください。',
     'This Mach-O object function has unapplied relocations. Inspect it in Assembly or open the linked binary.',

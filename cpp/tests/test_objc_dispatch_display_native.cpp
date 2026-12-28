@@ -108,19 +108,36 @@ void contradicted_guesses() {
   assert(hex_engine_user_ctx_add_name(0x4100, "_objc_msgSend$setX:y:z:", 23) == HEX_OK);
   assert(hex_engine_user_ctx_add_call_proto(0x4100, 2, RET_UINT64, 2, kinds, 2) == HEX_OK);
   const auto c = emit("-[Bag reset]", {0xa9bf7bfd, 0x1e6e1000, 0x1e6e1001, 0x9400003d, 0xa8c17bfd, 0xd65f03c0});
-  assert(c.find("setX:y:z:(self, 1.0, 1.0)") != std::string::npos);
+  assert(c.find("setX:y:z:(self, 1.0, 1.0, __unknown_gp)") != std::string::npos);
   assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
   // mov x2,#7: X3 of the second value was never written.
   hex_engine_user_ctx_reset();
   bind(0x4100, "_objc_msgSend$load:error:", 1);
   const auto partial = emit("sub_4000", {0xa9bf7bfd, 0x94000100, 0xd28000e2, 0x9400003d, 0xa8c17bfd, 0xd65f03c0});
-  assert(partial.find("load:error:") != std::string::npos && partial.find('?') == std::string::npos);
+  assert(partial.find("load:7 error:__unknown_gp]") != std::string::npos);
   assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
   // movi v0.2d,#0; str q0,[sp,#16]: the zeros belong to the frame.
   hex_engine_user_ctx_reset();
   bind(0x4100, "_objc_msgSend$allKeys", 0);
   const auto keys = emit("-[Bag keys]", {0xa9be7bfd, 0x6f00e400, 0x3d8007e0, 0x9400003d, 0xa8c27bfd, 0xd65f03c0});
   assert(keys.find("[self allKeys]") != std::string::npos);
+  // The same leftover Q0 is not the key, and the unproven key stays visible.
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend$objectForKey:", 0);
+  assert(hex_engine_user_ctx_set_flags(1u << 16, nullptr, 0) == HEX_OK);
+  const auto key = emit("-[Bag at:]", {0xa9be7bfd, 0x6f00e400, 0x3d8007e0, 0x9400003d, 0xa8c27bfd, 0xd65f03c0});
+  assert(key.find("[self objectForKey:__unknown_gp]") != std::string::npos);
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend$objectForKey:", 0);
+  const auto seven = emit("-[Bag seven]", {0xa9be7bfd, 0x6f00e400, 0x3d8007e0, 0xd28000e2, 0x9400003c, 0xa8c27bfd, 0xd65f03c0});
+  assert(seven.find("[self objectForKey:7]") != std::string::npos);
+  // fmov d0,#1.0 before load:error: may be an operand. The other one shows.
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend$load:error:", 0);
+  assert(hex_engine_user_ctx_set_flags(2u << 16, nullptr, 0) == HEX_OK);
+  const auto mixed = emit("-[Bag load:error:]", {0xa9bf7bfd, 0x1e6e1000, 0x9400003e, 0xa8c17bfd, 0xd65f03c0});
+  assert(mixed.find("load:error:(self, 1.0, __unknown_gp)") != std::string::npos);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
 }
 
 // REG-LONG-FUNCTION-NAME: such a name used to reject the whole function.

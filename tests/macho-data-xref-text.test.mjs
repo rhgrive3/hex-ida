@@ -127,7 +127,11 @@ test('REG-DATA-XREF-TEXT: the name field of a Swift context descriptor counts, t
       words:{ 0x2000:flags, 0x2008:0x1017 - 0x2008 } });
     await inBothModes(async mode => {
       assert.deepEqual((await (await openMachOSlots(file(0x80000050 | 0))).dataReferencesTo(at(0x1017), 10)).sites, [at(0x2008)], mode);
-      assert.deepEqual((await (await openMachOSlots(file(0x12345))).dataReferencesTo(at(0x1017), 10)).sites, [], mode);
+      // Such a word may be another field, so the search is not complete.
+      assert.deepEqual(await (await openMachOSlots(file(0x12345))).dataReferencesTo(at(0x1017), 10), { sites:[], complete:false }, mode);
+      // { 0, 77, distance } is no module: a module has no parent.
+      const plain = image({ sections:[{ segment:'__TEXT', name, start:0x2000, size:16 }], words:{ 0x2004:77, 0x2008:0x1017 - 0x2008 } });
+      assert.deepEqual((await (await openMachOSlots(plain)).dataReferencesTo(at(0x1017), 10)).sites, [], mode);
     });
   }
 });

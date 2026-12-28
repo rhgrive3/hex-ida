@@ -607,7 +607,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
           *output, *scratch_arena, v2_in, &v2_res);
       return v2_st != HEX_ERR_UNSUPPORTED;
     };
-    // REG-GUESSED-PROTO-RETRY (test_guessed_proto_retry_native): the bridge
+    // REG-GUESSED-PROTO-RETRY (test_objc_dispatch_display_native): the bridge
     // guesses the arguments of a named call from the registers written just
     // before it, and always one X0 result. When a caller reads D0 or X1 of
     // that call, or the selector needs more operands, the guess contradicts

@@ -117,3 +117,49 @@ test('REG-ARM64-ENGINE-ONLY: a function that the engine rejects is named, and sh
   assert.equal(js(), before + 1);
   assert.ok((await show(false)).value?.pseudocode, 'an embedder without the flag keeps the renderer');
 });
+
+test('REG-CRYPTO-SHARED: a scan that could not read is asked again', async () => {
+  let fail = true;
+  const bytes = new Uint8Array(4096);
+  bytes.set([0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76], 256); // AES S-box
+  const regions = [{ id:'c', vmAddr:0n, fileOffset:0n, size:4096n }];
+  const file = { size:4096, slice(a, b) { if (fail) throw new Error('read'); return new Blob([bytes.subarray(a, b)]); } };
+  const state = { backend:{ gen:1, file }, store:{ get:key => key === 'regions' ? regions : null } };
+  const scan = () => App.prototype.ensureCryptoScan.call(state, true);
+  assert.equal((await scan()).constants.length, 0);
+  fail = false;
+  assert.equal((await scan()).constants.length, 1);
+});
+
+test('REG-ARM64-ENGINE-ONLY: the old shape screen uses the engine scan', async () => {
+  const app = { ...app0('arm64'), backend:{ gen:1, valueShapes() { throw new Error('manual scan'); } }, symbols:{ gen:1 },
+    ensureAutoShapes:async () => 'engine' };
+  installDemandDrivenAnalysis(app);
+  assert.equal(await app.ensureShapes(), 'engine');
+});
+
+test('REG-ARM64-ENGINE-ONLY: C++ receiver evidence does not select the JavaScript renderer', async () => {
+  const { createAppAnalysisQueryAdapter } = await import('../js/analysis/query/app-adapter.js');
+  const { getFallbackCounts } = await import('../js/core/wasm-telemetry.js');
+  const { buildSemanticModel } = await import('../js/blocks.js');
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const { AnalysisQueryAPI } = await import('../js/analysis/query/api.js');
+  const base = 0x10000n, name = '_ZNK6Player5getHPEv', words = [0xb9400800, 0xd65f03c0]; // ldr w0,[x0,#8]; ret
+  const raw = words.map((word, row) => ({ row, address:base + BigInt(row * 4), mn:row ? 'ret' : 'ldr', ops:row ? '' : 'w0, [x0, #8]', word }));
+  const model = Object.assign(buildSemanticModel(raw, { startRow:0, endRow:1, addr:base, arch:'arm64', name,
+    rowOfAddress:a => raw.find(r => r.address === BigInt(a))?.row ?? null, addrOfRow:row => raw[row]?.address ?? null, symbolFor:() => null }), { arch:'arm64', name });
+  raw.forEach((r, i) => { model.instructions[i].word = r.word; });
+  const api = new AnalysisQueryAPI(createAppAnalysisQueryAdapter({ engineOnly:true,
+    store:{ get:key => key === 'architecture' ? 'arm64' : key === 'regions' ? [] : null },
+    symbols:new SymbolIndex({ addrs:BigUint64Array.of(base), names:[name] }),
+    backend:{ gen:1, file:{ size:0 }, readAt:async () => null, binaryId:`bin_sha256_${'b'.repeat(64)}`, formatId:'macho',
+      platformInfo:{ capability:{ architecture:'arm64' } } },
+    analyzeFunction:async () => ({ model, startAddress:base, completeness:{ complete:true } }) }));
+  const before = getFallbackCounts()['decompile_result:js'] || 0;
+  const shown = await api.decompile(await api.snapshot(), base, { globalDataDisplay:true });
+  assert.match(shown.value.pseudocode, /return this\[2\]|return \*/);
+  assert.equal(getFallbackCounts()['decompile_result:js'] || 0, before);
+  const unit = await api.translationUnit(await api.snapshot(), [base], {});
+  assert.match(unit.value.source, /return/);
+  assert.equal(getFallbackCounts()['decompile_result:js'] || 0, before);
+});
