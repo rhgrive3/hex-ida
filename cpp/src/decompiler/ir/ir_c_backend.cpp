@@ -647,7 +647,13 @@ static CExpr* format_objc_message_expr(CAstBuilder& builder, const LoweredCallIn
   const uint32_t len = format_lowered_objc_call(lc, nullptr, false, fmt_buf, sizeof(fmt_buf),
                                                  operand_text);
   if (len == 0u || len >= sizeof(fmt_buf) - 1u) return nullptr;
-  return builder.make_var(hex::StringView(fmt_buf, len), ret_ty, ins.pc, ins.block);
+  auto* message = builder.make_var(hex::StringView(fmt_buf, len), ret_ty, ins.pc, ins.block);
+  // REG-VOID-SUPER-SELREF (test_objc_dispatch_display_native): only
+  // [super open] has a fixed receiver and no explicit parameter text.
+  // [a1 open] and [super set:a1] still require the original bindings.
+  if (message && lc.is_super && !lc.expected_arg_count && operand_count == 1u)
+    message->flags |= kCExprFlagNullarySuper;
+  return message;
 }
 
 enum CallReturnPlanKind : uint8_t {
@@ -735,7 +741,19 @@ static constexpr uint32_t kLocalClobber = 1u;
 static constexpr uint32_t kScalarSnapshot = 2u;
 static constexpr uint32_t kMaxStackMirrorBytes = 4096u;
 
+// REG-OBJC-FRAME-ARG (test_objc_dispatch_display_native): keep operands
+// visible to the frame pass. A preformatted [obj ...] would otherwise
+// refer to the old stack_frame byte array after its replacement by frame.
+struct DisplayMessage {
+  CExpr* call;
+  const LoweredCallInfo* info;
+  const IrInst* ins;
+  DisplayMessage* next;
+};
+
 struct LoweringCtx {
+  mutable DisplayMessage* messages = nullptr;
+  mutable DisplayMessage* message_tail = nullptr;
   CAstBuilder* builder = nullptr;
   const IrInst* insts = nullptr;
   uint32_t inst_count = 0u;
@@ -2970,7 +2988,7 @@ struct LoweringCtx {
       if ((!has_objc_args || inferred_objc_proto || lc->is_super || objc_c_syntax) && guessed_call_count) {
         count_uncertain_call(guessed_call_count, ins.pc);
       }
-      if (!objc_c_syntax) {
+      if (!objc_c_syntax && !display_abi_gaps) {
         CExpr* rendered = format_objc_message_expr(*builder, *lc, operands, operand_count, ret_ty, ins);
         return rendered ? rendered : unknown_objc_call();
       }
@@ -2981,8 +2999,17 @@ struct LoweringCtx {
       arg_buf[0] = operands[0];
       arg_buf[1] = builder->make_const_str(hex::StringView(lc->selector, lc->selector_len), ins.pc, ins.block);
       for (uint32_t a = 0u; a < lc->msg_arg_count; ++a) arg_buf[2u + a] = operands[1u + a];
-      return builder->make_call(hex::StringView(callee, cstr_len_bounded(callee, 32u)),
-                                arg_buf, operand_count + 1u, ret_ty, ins.pc, ins.block);
+      auto* call = builder->make_call(hex::StringView(callee, cstr_len_bounded(callee, 32u)),
+                                      arg_buf, operand_count + 1u, ret_ty, ins.pc, ins.block);
+      if (!objc_c_syntax && call) {
+        auto* pending = builder->alloc_zero<DisplayMessage>(1u);
+        if (!pending) return nullptr;
+        *pending = {call, lc, &ins, nullptr};
+        if (message_tail) message_tail->next = pending;
+        else messages = pending;
+        message_tail = pending;
+      }
+      return call;
     }
 
     // The enclosing function fixes the register order of a recursive call.
@@ -13848,12 +13875,30 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   if (config.display_abi_gaps && !entry_frame && !lctx.private_stack_bytes && !resume_frame &&
       !func_ast.arm64_bridge_overrides && !func_ast.arm64_frame_vecs && (frame_size != 0u || promote_sp))
     name_frame_objects(scratch_arena, out_arena, &func_ast, frame_size);
+  // Restore messages in operand-first order. If a rewritten argument
+  // exceeds the formatting limit, keep the structured dispatch call.
+  DisplayFolder::MessageUses* message_uses = nullptr;
+  for (auto* m = lctx.messages; m; m = m->next) {
+    CExpr* call = m->call;
+    CExpr* operands[1u + kMaxObjcMsgArgs] = {call->args[0]};
+    for (uint32_t a = 0; a < m->info->msg_arg_count; ++a) operands[a + 1u] = call->args[a + 2u];
+    if (CExpr* expr = format_objc_message_expr(builder, *m->info, operands, 1u + m->info->msg_arg_count,
+                                              call->type, *m->ins)) {
+      // Keep the original operand trees for use-counting, even after
+      // they disappear into the opaque Objective-C spelling.
+      auto* uses = builder.alloc_zero<DisplayFolder::MessageUses>(1u);
+      if (!uses) return res;
+      *uses = {call->args, call->arg_count, message_uses};
+      message_uses = uses;
+      *call = *expr;
+    }
+  }
   if (config.fold_global_addresses && config.display_abi_gaps)
     fold_global_addresses(scratch_arena, &func_ast, input.insts, inst_count, &name_table);
 
   // REG-DISPLAY-FOLD (corpus v1 #3181). Recompile text is not touched.
   if (config.display_abi_gaps)
-    DisplayFolder(func_ast, builder, scratch_arena).run(name_table, input.insts, inst_count);
+    DisplayFolder(func_ast, builder, scratch_arena).run(name_table, input.insts, inst_count, message_uses);
 
   // REG-ELF-DISPLAY-STRINGS: inserting a long printf format before
   // DisplayFolder's text budget creates four extra argument temporaries.

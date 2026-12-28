@@ -751,3 +751,20 @@ test('missing required shapes/metadata and supplemental I/O gaps stay distinct',
   }), goal:{ id:'overview' } }).lanes,
     [{ lane:'string-reads', reasons:['strings-read-failed'] }]);
 });
+
+test('REG-OVERVIEW-STRING-WINDOW: explicit whole-file requests drain the shared scan, respecting caller budgets', async () => {
+  const { service } = fixture();
+  const requests = [];
+  service.collectStrings = async options => {
+    requests.push(options);
+    return Object.assign([], { complete:true });
+  };
+  const signal = new AbortController().signal;
+  const overview = { id:'overview', expects:{} };
+  const options = { signal, completeScan:true, includeCxxRtti:false };
+  await service.prepareGoal(overview, options);
+  await service.prepareGoal(overview, { ...options, budget:{ strings:{ inputBytes:128 } } });
+  await service.prepareGoal(overview, { ...options, completeScan:false });
+  assert.deepEqual(requests.map(r => r.completeScan), [true, false, false]);
+  assert.ok(requests.every(r => r.signal === signal));
+});
