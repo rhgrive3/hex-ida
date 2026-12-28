@@ -13,6 +13,7 @@ import { stripHeavyIrRefs } from './dataflow.js';
 import { pinpointField, pinpointFunction, pinpointLocation, pinpointWorkerStartup } from './pinpoint.js';
 import { VERDICT } from './evidence.js';
 import { wasmStructuralSteps } from './analysis/wasm-suite.js';
+import { scanDepthStateWasm } from './analysis/auto-depth-state-wasm.js';
 
 const SIGNALS = [
   { id: 'endpoint', level: 'high', re: /^https?:\/\/[^\s"']{4,}/i, max: 12 },
@@ -22,6 +23,7 @@ const SIGNALS = [
   { id: 'purchase', level: 'high', re: /storekit|skpayment|receipt|verifyreceipt|subscription|in_?app_?purchase/i, max: 6 },
   { id: 'debuglog', level: 'low', re: /\bdebug\b|verbose|assert|FIXME/i, caseRe: /\bTODO\b/, max: 4 },
   { id: 'path', level: 'low', re: /^\/(Users|var|private|tmp|Applications)\/[^\s"']{4,}/, max: 6 },
+  { id: 'depth_state', level: 'normal', re: /(?:\b(?:glDepthFunc|glDepthMask|DepthEnable|DepthFunc|DepthWriteMask|OMSetDepthStencilState|CreateDepthStencilState|vkCmdSetDepth(?:TestEnable|WriteEnable|CompareOp)|depthTestEnable|depthWriteEnable|depthCompareOp|depthCompareFunction|isDepthWriteEnabled|MTLDepthStencilDescriptor|VkPipelineDepthStencilStateCreateInfo)\b|setDepth(?:CompareFunction|WriteEnabled|StencilState):?)/, max: 12 },
 ];
 const ALL_SIGNALS_RE = new RegExp(
   SIGNALS.flatMap((sig) => (sig.caseRe ? [`(?:${sig.re.source})`, `(?:${sig.caseRe.source})`] : [`(?:${sig.re.source})`])).join('|'),
@@ -377,6 +379,7 @@ export async function autoAnalyze(opts) {
       capped: !!(program && (program.callsCapped || program.refsCapped)),
     },
     wasmAnalysis: null,
+    depthState: null,
     notes: [],
   };
 
@@ -402,6 +405,7 @@ export async function autoAnalyze(opts) {
   progress({ phase: 'map', done: 0, all: 1 });
   const fields = o.fields || null;
   report.map = autoMap({ fields, program, symbols, strings, region });
+  report.depthState = scanDepthStateWasm(symbols, program, strings);
   report.stats.classes = fields ? fields.classCount : 0;
   report.stats.fields = fields ? fields.fieldCount : 0;
   await tick();
