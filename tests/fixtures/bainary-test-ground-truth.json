@@ -1,0 +1,60 @@
+{
+  "schema": "hex-ida.bainary-test.ground-truth.v1",
+  "binary": "bainary-test",
+  "releaseTag": "fixtures-bainary-test",
+  "format": "mach-o-64",
+  "arch": "arm64",
+  "textSegmentVmBase": "0x100000000",
+  "textSegmentFileOffset": "0x0",
+  "notes": [
+    "Offsets are Mach-O file offsets inside __TEXT (fileoff=0x0, vmaddr=0x100000000), so vmAddress = textSegmentVmBase + fileOffset.",
+    "Entries are user-verified instruction/target sites (not necessarily function entry points); resolve the enclosing function dynamically from the binary function table.",
+    "Evaluate pinpoint accuracy and ranking generically across queries without hardcoding binary-specific addresses, class names, or strings in production code."
+  ],
+  "targets": [
+    {
+      "id": "coin",
+      "label": "コイン",
+      "fileOffset": "0x1A5AD4",
+      "vmAddress": "0x1001A5AD4",
+      "firstInsnWordHex": "0x0b090101"
+    },
+    {
+      "id": "medal",
+      "label": "メダル",
+      "fileOffset": "0x4A2FAC",
+      "vmAddress": "0x1004A2FAC",
+      "firstInsnWordHex": "0xaa0003e1"
+    },
+    {
+      "id": "player_rank_exp",
+      "label": "プレイヤーランクEXP",
+      "fileOffset": "0x9CCE0C",
+      "vmAddress": "0x1009CCE0C",
+      "firstInsnWordHex": "0xaa1403e1"
+    },
+    {
+      "id": "score",
+      "label": "スコア",
+      "fileOffset": "0x9CC350",
+      "vmAddress": "0x1009CC350",
+      "firstInsnWordHex": "0xaa0003e1"
+    },
+    {
+      "id": "instant_finish",
+      "label": "即終了",
+      "fileOffset": "0x9B84C4",
+      "vmAddress": "0x1009B84C4",
+      "firstInsnWordHex": "0x1e293800",
+      "sharedSiteWith": ["time_stop"]
+    },
+    {
+      "id": "time_stop",
+      "label": "時間停止",
+      "fileOffset": "0x9B84C4",
+      "vmAddress": "0x1009B84C4",
+      "firstInsnWordHex": "0x1e293800",
+      "sharedSiteWith": ["instant_finish"]
+    }
+  ]
+}
