@@ -54,6 +54,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ida-style-unicode-names.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/indirect-callers.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast"
