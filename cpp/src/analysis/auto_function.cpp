@@ -314,8 +314,8 @@ int32_t hex_auto_function(uint8_t* block,U bytes,U stage,U count,U tail) {
     double group=-1;
     for(U i=0;i<count;++i) {
       auto& r=data[i];
-      if(!valid_count(r[0],13)) return -1;
-      constexpr U evidence[]={0,1,2,3,4,3,4,5,6,7,8,10,11,12};
+      if(!valid_count(r[0],14)) return -1;
+      constexpr U evidence[]={0,1,2,3,4,3,4,5,6,7,8,10,11,12,13};
       if(h[2] && group!=r[4]) { group=r[4]; numeric=false; }
       U code=evidence[static_cast<U>(r[0])];
       if(!code || (code==5 && numeric)) continue;

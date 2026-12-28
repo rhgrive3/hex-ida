@@ -281,15 +281,15 @@ test('the engine rejects malformed requests', () => {
       words.fill(0); fill(words);
       return [run(ptr + shift, bytes, operation)];
     });
-  // One function of two words: str w1, [x0, #0x30]; ret. One output row.
+  // One function of two words: str w1, [x0, #0x30]; ret. Two output rows, the write and its form.
   const one = extra => w => {
-    w.set([2, 0, 1, 0, 0, 1]);
+    w.set([2, 0, 1, 0, 0, 2]);
     w.set([0, 2, 0x1000, 1, op.strw(1, 0, 0x30), op.ret], 16);
     extra?.(w);
   };
   assert.deepEqual(call(0, 0, () => {}), [0]);
   assert.deepEqual(call(1, 0, () => {}), [0]);
-  assert.deepEqual(call(0, 24 + 48, one()), [1]);
+  assert.deepEqual(call(0, 24 + 96, one()), [2]);
   assert.deepEqual(call(2, 0, () => {}), [-1], 'unknown operation');
   assert.deepEqual(call(1, 0, () => {}, { bytes:56 }), [-1], 'no room for the header');
   assert.deepEqual(call(1, 0, () => {}, { bytes:HEAD + WORK - 8 }), [-1], 'workspace too small');
@@ -298,10 +298,11 @@ test('the engine rejects malformed requests', () => {
     assert.deepEqual(call(0, 0, w => { w[cell] = 1; }), [-1], `${what} beyond the buffer`);
     assert.deepEqual(call(0, 0, w => { w[cell] = 0x80000000; }), [-1], `${what} size wraps in 32 bits`);
   }
-  assert.deepEqual(call(0, 24 + 48, one(w => { w[17] = 3; })), [-1], 'function beyond the code');
-  assert.deepEqual(call(0, 24 + 48, one(w => { w[16] = 2; })), [-1], 'empty function');
-  assert.deepEqual(call(0, 24 + 48, one(w => { w[18] = 0x1002; })), [-1], 'unaligned function');
+  assert.deepEqual(call(0, 24 + 96, one(w => { w[17] = 3; })), [-1], 'function beyond the code');
+  assert.deepEqual(call(0, 24 + 96, one(w => { w[16] = 2; })), [-1], 'empty function');
+  assert.deepEqual(call(0, 24 + 96, one(w => { w[18] = 0x1002; })), [-1], 'unaligned function');
   assert.deepEqual(call(0, 24, one(w => { w[5] = 0; })), [-2], 'the first function does not fit');
+  assert.deepEqual(call(0, 24 + 48, one(w => { w[5] = 1; })), [-2], 'only a part of its rows fits');
   const two = (first, last) => w => { w.set([2, 0, 2]); w.set([0, 2, 0, 0, first, last, 0, 0], 16); };
   assert.deepEqual(call(0, 40, two(1, 2)), [-1], 'overlapping functions');
   const texts = (a, b) => w => { w[3] = 2; w[16] = a; w[22] = b; };

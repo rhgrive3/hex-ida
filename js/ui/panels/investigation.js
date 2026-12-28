@@ -8,6 +8,7 @@ import { VERDICT } from '../../evidence.js';
 import { investigationServiceFor } from '../../analysis/investigation-service.js';
 import { pick } from '../../i18n.js';
 import { reasonText, statusNotice } from '../primitives.js';
+import { valueForm } from '../../narrate.js';
 import { showField } from './field-access.js';
 import { appendJevAlternativeAction } from '../jev-advisory.js';
 import { showPatchEditor } from '../../tools.js';
@@ -45,6 +46,7 @@ const REASON_LABELS = {
   popular:['よく呼ばれる', 'Widely called'],
   'state-key':['保存時の名前が一致する値を扱う', 'Handles a value saved under a matching key'],
   'field-label':['名前の付いた項目を書き換える', 'Changes a field shown under a matching label'],
+  'value-form':['受け取った量で値を書き換える形（何の値かは不明）', 'Changes a stored value by a given amount (which value is unknown)'],
   countdown:['残り時間を減らして0と比べる', 'Counts a stored time down to zero'],
 };
 function clipDetail(value, max = 36) {
@@ -132,6 +134,8 @@ export function formatCandidateReason(reason) {
       return d.keyed ? pick(`「${label}」という名前の値を計算して保存`, `Computes and stores the value named “${label}”`)
         : pick(`「${label}」の隣で使われる項目を書き換える（推定）`, `Changes the field used next to “${label}” (inferred)`);
     }
+    case 'value-form':
+      return valueForm(d);
     case 'countdown':
       return d.shared ? pick('全体で共有する残り時間を減らして0と比べる（用途は未確認）',
         'Counts a program-wide time down to zero (purpose unverified)') : reasonLabel(code);

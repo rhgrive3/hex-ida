@@ -14,6 +14,7 @@ import { QUANTITIES } from './quantity-words.js';
 const HEADER = 64, WORKSPACE = 1024 * 1024; // kWorkspace in member_scan.cpp
 const OFFSETS = 16384; // kOffsets
 const ROW = 48, BIND = 32, WRITE = 32, TEXT = 24, HIT = 16, RESULT = 24;
+const SHAPE = 16, LEAD = 16, MAX_SHAPES = 400000, MAX_LEADS = 64;
 const PASS = 16, PASS_BATCH = 65536, PARAMETERS = 4, ROWS = 32768, BINDS = 16384;
 const WINDOW = 2 * 1024 * 1024, MAX_WORDS = 16384;
 const MAX_FUNCTIONS = 32768, MAX_WRITES = 120000, MAX_REFS = 1 << 20, MAX_PASSES = 200000, MAX_TOTAL_BINDS = 16384;
@@ -22,7 +23,7 @@ const TEXT_BATCH = 16384, TEXT_BYTES = 1 << 20;
 const NO_LABEL = 0xffffffff;
 // Unlike a saved field, an object is often reached through a pointer slot.
 const OBJECT_SECTION = /^(?:__data|__bss|__common|__const|__got|__auth_got|\.data|\.data\.rel\.ro|\.got|\.bss)$/;
-const Tag = { write:1, text:2, inline:3, object:4, argument:5, passed:6 };
+const Tag = { write:1, text:2, inline:3, object:4, argument:5, passed:6, shape:7 };
 
 const encoder = new TextEncoder(), decoder = new TextDecoder();
 
@@ -46,6 +47,8 @@ export class MemberLabelIndex extends StateKeyScan {
     this.writes = new Rows(WRITE);
     this.counts = new Uint32Array(OFFSETS);
     this.writers = 0;
+    /** Functions with the form of a value update, best first. No text is involved. */
+    this.shapes = Object.freeze([]);
     // Global pointer held by each argument, as an index; 0 unset, 1 several.
     this.roots = new Uint32Array(0);
     /** @type {Map<number, number>} function -> row of `roots`, only where an object is passed */
@@ -143,6 +146,7 @@ export class MemberLabelIndex extends StateKeyScan {
   async build() {
     const passes = new Rows(PASS), indexOf = new Map(), rootIds = new Map();
     this.starts.forEach((start, i) => indexOf.set(start, i));
+    const forms = new Rows(SHAPE);
     const textVa = Number(this.textVa), literals = new Map(), objects = new Map(), arguments_ = [];
     for (const s of this.strings || []) if (s?.addr != null && typeof s.text === 'string' && s.text.length >= 2) literals.set(Number(s.addr), s.text);
     let lastWriter = -1;
@@ -160,6 +164,16 @@ export class MemberLabelIndex extends StateKeyScan {
         out.setUint32(to + 20, view.getUint32(at + 4, true), true);
         out.setUint32(to + 24, length, true);
         out.setUint32(to + 28, view.getUint8(at + 9) | view.getUint8(at + 10) << 8 | view.getUint8(at + 11) << 16 | view.getUint8(at + 32) << 24, true);
+        return;
+      }
+      if (tag === Tag.shape) {
+        if (forms.count >= MAX_SHAPES) { this.complete = false; return; }
+        const to = forms.push(), out = forms.view;
+        out.setUint32(to, fn, true);
+        out.setUint32(to + 4, view.getUint32(at + 4, true), true);
+        out.setUint32(to + 8, view.getUint32(at + 24, true), true);
+        // How the value changes, and whether an argument is stored as it is.
+        out.setUint32(to + 12, view.getUint8(at + 10) | (length ? 256 : 0), true);
         return;
       }
       if (tag === Tag.passed) {
@@ -197,7 +211,30 @@ export class MemberLabelIndex extends StateKeyScan {
     }
     for (const ref of arguments_) if (this.addresses.has(ref.address)) this.refs.push(ref);
     this.refs.sort((a, b) => a.function - b.function || a.address - b.address);
-    return this.resolve(passes) && this.match();
+    return this.lead(forms) && this.resolve(passes) && this.match();
+  }
+
+  lead(forms) {
+    const bytes = 32 + forms.count * SHAPE + MAX_LEADS * LEAD, outAt = bytes - MAX_LEADS * LEAD;
+    const rows = this.batch('member_rank', 'hex_member_rank', bytes, (run, buffer, ptr) => {
+      const data = new Uint32Array(buffer, ptr, 8);
+      data.fill(0);
+      data.set([forms.count, MAX_LEADS]);
+      new Uint8Array(buffer, ptr + 32, outAt - 32).set(forms.bytes());
+      const count = run(ptr, bytes, 3);
+      if (count < 0 || count > MAX_LEADS || data[4] !== count) return null;
+      return new DataView(buffer.slice(ptr + outAt, ptr + outAt + count * LEAD));
+    });
+    if (!rows) return false;
+    const out = [];
+    for (let i = 0; i < rows.byteLength; i += LEAD) {
+      const at = rows.getUint32(i + 8, true) * SHAPE, start = this.starts[forms.view.getUint32(at, true)], how = forms.view.getUint32(at + 12, true);
+      const site = this.address(start + forms.view.getUint32(at + 4, true) * 4);
+      out.push(Object.freeze({ addr:this.address(start), site, points:rows.getFloat64(i, true),
+        detail:Object.freeze({ site, adds:!!(how & 1), subtracts:!!(how & 2), assigns:!!(how & 256) }) }));
+    }
+    this.shapes = Object.freeze(out);
+    return true;
   }
 
   // Follow global pointers into the functions that receive them.

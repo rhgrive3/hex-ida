@@ -1358,6 +1358,7 @@ const REASON_TO_EVIDENCE = {
   'crypto-const': 'fn-crypto-const',
   'state-key': 'fn-state-key',
   'field-label': 'fn-field-label',
+  'value-form': 'fn-value-form',
   countdown: 'fn-countdown',
 };
 

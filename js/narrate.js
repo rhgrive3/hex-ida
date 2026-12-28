@@ -955,6 +955,14 @@ export function starsText(n) {
   return '★'.repeat(k) + '☆'.repeat(5 - k);
 }
 
+/** A function found by the form of its code alone. It never names the value. */
+export function valueForm(d) {
+  const how = d?.adds && d?.subtracts ? pick('増減している', 'adds to or subtracts from')
+    : d?.adds ? pick('増やしている', 'adds to') : d?.subtracts ? pick('減らしている', 'subtracts from') : null;
+  return how ? pick('受け取った量だけ保存された値を' + how + '（何の値かは不明）', 'it ' + how + ' a stored value by a given amount (which value is unknown)')
+    : pick('保存された値を書き換えている（何の値かは不明）', 'it changes a stored value (which value is unknown)');
+}
+
 /**
  * 候補の点数の内訳 1 行ぶん。
  * 「+20 「ダメージ」という文字列を参照している」のように、点と理由を並べて出す。
@@ -996,6 +1004,8 @@ export function reasonText(r) {
           'it computes and stores the value named “' + trim(d.label, 28) + '”')
         : pick('「' + trim(d.label, 28) + '」の表示や保存で使われる項目を書き換えている（同じ項目かは推定）',
           'it changes the field used next to “' + trim(d.label, 28) + '” (the same field by inference)');
+    case 'value-form':
+      return valueForm(d);
     case 'countdown':
       return pick('保存された時間を減らして0と比べている（何の時間かは未確認）',
         'it counts a stored time down and compares it with zero (which time is unverified)');
@@ -2137,6 +2147,8 @@ export function proofText(item) {
           'it uses the value saved or sent as “' + trim(d.key, 28) + '”');
     case 'fn-field-label':
       return reasonText({ code:'field-label', detail:d });
+    case 'fn-value-form':
+      return valueForm(d);
     case 'fn-countdown':
       return pick('保存された時間を減らして0と比べている（何の時間かは未確認）',
         'it counts a stored time down and compares it with zero (which time is unverified)');

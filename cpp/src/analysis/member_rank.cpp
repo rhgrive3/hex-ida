@@ -198,6 +198,7 @@ enum RowFlag : uint8_t { Vector = 1, Global = 2 };
 constexpr U kOffsets = 16384;
 constexpr U kLabels = 64;
 constexpr double kPoints = 55, kClear = .2;
+constexpr double kLead = 45, kLeadHalf = 10;            // best form without a label, places until half
 
 template <class Less> void sort_rows(U* order, U n, Less less) {
   // Heap sort: no scratch, no recursion, order fixed by the comparison.
@@ -218,7 +219,7 @@ template <class Less> void sort_rows(U* order, U n, Less less) {
 double power(double x, U n) { double y = 1; for (; n; n >>= 1, x *= x) if (n & 1) y *= x; return y; }
 double log2_of(U n) {                    // linear between powers of two
   U e = 0;
-  while (n >> (e + 1)) ++e;
+  while (V(n) >> (e + 1)) ++e;           // 64 bits: a count of 2^31 must end the loop too
   return e + (double(n) / double(V(1) << e) - 1);
 }
 
@@ -380,12 +381,44 @@ int32_t rank(U* data, U size) {
   data[4] = count;
   return int32_t(count);
 }
+
+struct Shape { U function, site; float score; U flags; };
+struct Lead { double points; U row, order; };
+static_assert(sizeof(Shape) == 16 && sizeof(Lead) == 16);
+
+// REG-MEMBER-LEADS (tests/member-shape.test.mjs): thousands of functions of a
+// large program change some field. Only the clearest forms may enter a list,
+// and always below a saved key or a label, which say what the field means.
+// header: [0] shapes, [1] result capacity.
+int32_t leads(U* data, U size) {
+  const U count = data[0], capacity = data[1];
+  if (32 + V(count) * sizeof(Shape) + V(capacity) * sizeof(Lead) != size) return -1;
+  const auto* s = reinterpret_cast<const Shape*>(data + 8);
+  auto* out = reinterpret_cast<Lead*>(const_cast<Shape*>(s + count));
+  const auto before = [&](U a, U b) {
+    return s[a].score != s[b].score ? s[a].score > s[b].score : s[a].function < s[b].function;
+  };
+  U used = 0;
+  for (U i = 0; i < count; ++i) {
+    if (used == capacity && (!used || !before(i, out[used - 1].row))) continue;
+    U at = used < capacity ? used++ : used - 1;
+    for (; at && before(i, out[at - 1].row); --at) out[at] = out[at - 1];
+    out[at] = {0, i, 0};
+  }
+  for (U i = 0; i < used; ++i) {
+    // Equal forms are equally likely: they share the place of the first one.
+    out[i].order = i && s[out[i].row].score == s[out[i - 1].row].score ? out[i - 1].order : i;
+    out[i].points = kLead / (1 + out[i].order / kLeadHalf);
+  }
+  data[4] = used;
+  return int32_t(used);
+}
 }  // namespace
 
 extern "C" {
 HEX_WASM_EXPORT("hex_member_rank")
 int32_t hex_member_rank(uint32_t* data, uint32_t size, uint32_t op) {
   if (!data || (reinterpret_cast<uintptr_t>(data) & 7) || size < 32) return -1;
-  return op == 0 ? match(data, size) : op == 1 ? rank(data, size) : op == 2 ? resolve(data, size) : -1;
+  return op == 0 ? match(data, size) : op == 1 ? rank(data, size) : op == 2 ? resolve(data, size) : op == 3 ? leads(data, size) : -1;
 }
 }

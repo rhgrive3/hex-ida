@@ -38,7 +38,9 @@ constexpr U kMaxBinds = 2048;           // one function
 enum RangeKind : V { StringRange = 1, StateRange = 2 };
 // How a stored value was derived from the loaded one.
 enum Mod : uint8_t { Add = 1, Subtract = 2, AddConst = 4, Other = 8, FromArg = 16, Unrelated = 32, Derived = 64, Literal = 128 };
-enum Tag : uint8_t { WriteRow = 1, TextRef = 2, InlineText = 3, TextObject = 4, ObjectArg = 5, Passed = 6 };
+// Which amount a loaded value was changed by.
+enum How : uint8_t { PlusArg = 1, MinusArg = 2, MinusOne = 4, ByFirst = 8, BySecond = 16 };
+enum Tag : uint8_t { WriteRow = 1, TextRef = 2, InlineText = 3, TextObject = 4, ObjectArg = 5, Passed = 6, ShapeRow = 7 };
 enum RowFlag : uint8_t { Vector = 1, Global = 2 };
 
 struct Range { V kind, lo, hi; };
@@ -48,7 +50,7 @@ struct Row {
   uint8_t tag, width, mod, flags;
   U length;                             // text bytes, or the writer's breadth
   V place;                              // offset, address or string VA
-  uint8_t text[24];                     // text, or one u64: root, string VA; [8]: argument
+  uint8_t text[24];                     // text, or one u64: root, string VA; [8]: argument; shape: f32 score
 };
 struct Text { V address; U label; float weight; int8_t item, integer, real; uint8_t key; U pad; };
 struct Inline { U function, site, label; float weight; };
@@ -60,10 +62,16 @@ static_assert(sizeof(Range) == 24 && sizeof(Function) == 16 && sizeof(Row) == 48
 static_assert(sizeof(Text) == 24 && sizeof(Inline) == 16 && sizeof(Bind) == 32);
 constexpr U kNoLabel = 0xffffffffu;
 
+// Points of shape(), one row per "fact > over". Generated from open source
+// games by scripts/fit-member-shape.py; do not edit by hand.
+constexpr U kFacts = 18;
+struct Step { uint8_t fact; U over; float weight; };
+#include "member_shape_table.hpp"
+
 enum Kind : uint8_t { None = 0, Const = 1, Field = 2, Stack = 3, Copy = 4 };
 // Const: number or address v. Field: value of node, displaced by v. Stack:
 // entry SP+v. Copy: bytes loaded from the string at v.
-struct Value { V v = 0; U node = 0; uint8_t kind = None, mod = 0, address = 0, pad = 0; };
+struct Value { V v = 0; U node = 0; uint8_t kind = None, mod = 0, address = 0, how = 0; };
 inline bool same(const Value& a, const Value& b) {
   return a.kind == b.kind && a.node == b.node && a.v == b.v && a.mod == b.mod && a.address == b.address;
 }
@@ -77,6 +85,8 @@ struct Node { U parent, next; V off; uint8_t kind; };
 enum NodeKind : uint8_t { GlobalSpace, ArgumentNode, ResultNode, LoadNode };
 struct Write { V place; U node, site; uint8_t width, vector, mod; };
 struct Edge { V target, from; U own, function; };
+// One field in one function, for shape(). Indexed like nodes.
+struct Use { uint8_t loads, stores, zeros, arguments, mod, how, width, vector; U site; };
 struct Piece { V at, value; U space, site; uint8_t width, used; };
 
 struct Work {
@@ -89,6 +99,7 @@ struct Work {
   Value slots[kSlots];
   U slot_epoch[kSlots], epoch;
   Node nodes[kMaxNodes];
+  Use uses[kMaxNodes];
   U heads[kNodeHeads], node_count;
   Write writes[kMaxWrites];
   U write_count;
@@ -170,6 +181,7 @@ struct Scanner {
   U function, first, last;
   V va;
   bool dead = false;
+  U calls = 0;
 
   Scanner(const Input& i, Work& w, Output& o, U f) : in(i), work(w), out(o), function(f),
     first(i.functions[f].first), last(i.functions[f].last), va(i.functions[f].va) {}
@@ -192,6 +204,7 @@ struct Scanner {
     if (s.node_count == kMaxNodes) return 0;
     const U id = s.node_count++;
     s.nodes[id] = {parent, s.heads[h], off, kind};
+    s.uses[id] = {};
     s.heads[h] = id;
     return id;
   }
@@ -299,7 +312,7 @@ struct Scanner {
   // update, so keep the changed value; otherwise every capped counter is lost.
   static void meet(Value& a, const Value& b) {
     if (same(a, b)) return;
-    if (a.kind == Field && b.kind == Field && a.node == b.node && a.v == b.v) { a.mod |= b.mod; return; }
+    if (a.kind == Field && b.kind == Field && a.node == b.node && a.v == b.v) { a.mod |= b.mod; a.how |= b.how; return; }
     if (a.kind == Field && a.mod && b.kind != Field) { a.mod |= Other; return; }
     if (b.kind == Field && b.mod && a.kind != Field) { a = b; a.mod |= Other; return; }
     a = {};
@@ -350,6 +363,21 @@ struct Scanner {
     if (in.op == 0) { if (in_range(in, address, StringRange)) row(site, TextRef, address); return; }
     if (const Text* t = find_text(in, address))
       if (auto* e = event(site, Str)) { e->label = t->label; e->off = address; }
+  }
+  void use(U id, const Value* stored, U site, U width, bool vector) {
+    if (in.op || !id) return;
+    auto& u = work.uses[id];
+    auto count = [](uint8_t& n) { if (n < 255) ++n; };
+    u.width = uint8_t(width); u.vector = vector;
+    if (!stored) { count(u.loads); return; }
+    if (!u.stores) u.site = site;
+    count(u.stores);
+    if (stored->kind == Field && stored->node == id) {
+      if ((stored->mod || stored->v) && !(u.mod & 15)) u.site = site;
+      u.mod |= stored->mod & 15; u.how |= stored->how;
+      if (stored->v) { u.mod |= AddConst; if (stored->v == ~V(0)) u.how |= MinusOne; }
+    } else if (stored->kind == Const) { if (!stored->v) count(u.zeros); }
+    else if (from(*stored, ArgumentNode)) count(u.arguments);
   }
   void touch(U n, V off) {
     if (in.op || !n || off >= kOffsets || work.touched[off] == function + 1) return;
@@ -486,6 +514,7 @@ struct Scanner {
   }
   void call(U site, V target, bool tail) {
     auto& s = work;
+    ++calls;
     if (in.op == 0) {
       passed(site, target);
       const auto& a = s.regs.r[0]; const auto& b = s.regs.r[1];
@@ -519,10 +548,26 @@ struct Scanner {
     if (target) s.regs.v[0] = s.regs.r[0];
     forget_stack();
   }
-  static Value combine(const Value& a, const Value& b, uint8_t op) {
+  bool from(const Value& v, NodeKind kind) const { return v.kind == Field && work.nodes[v.node].kind == kind; }
+  uint8_t amount(const Value& v, How how) const {
+    if (!from(v, ArgumentNode)) return 0;
+    const V k = work.nodes[v.node].off & 15;
+    return uint8_t(how | (k == 0 ? ByFirst : k == 1 ? BySecond : 0));
+  }
+  Value combine(const Value& a, const Value& b, uint8_t op) const {
     Value v;
-    if (a.kind == Field) { v = a; v.mod |= b.kind == Const ? uint8_t(AddConst) : op; }
-    else if (b.kind == Field) { v = b; v.mod |= op == Subtract ? uint8_t(Other) : uint8_t(Add); }
+    // REG-MEMBER-COMMUTE (tests/member-shape.test.mjs): "amount + gold"
+    // changes gold as much as "gold + amount"; follow the loaded side.
+    const bool swap = op == Add && !from(a, LoadNode) && from(b, LoadNode);
+    if (a.kind == Field && !swap) {
+      v = a;
+      v.mod |= b.kind == Const ? uint8_t(AddConst) : op;
+      v.how |= amount(b, op == Subtract ? MinusArg : PlusArg);
+    } else if (b.kind == Field) {
+      v = b;
+      v.mod |= op == Subtract ? uint8_t(Other) : a.kind == Const ? uint8_t(AddConst) : uint8_t(Add);
+      v.how |= amount(a, PlusArg);
+    }
     return v;
   }
   static Value either(const Value& a, const Value& b) {
@@ -576,6 +621,7 @@ struct Scanner {
         const U r = i ? m.reg2 : m.reg;
         if (m.load && !m.store) {
           loaded[i] = value_of(node(LoadNode, n, off));
+          use(loaded[i].node, nullptr, site, each, m.vector);
           access(site, false, n, off, each, m.vector, 0);
         } else if (m.store) {
           const Value v = m.vector ? s.regs.v[r] : reg(r);
@@ -586,6 +632,9 @@ struct Scanner {
           else if (v.kind == Field && v.mod) mod = Derived;
           else if (v.kind == Const) mod = Literal;
           else if (v.kind == Field && work.nodes[v.node].kind == ArgumentNode) mod = FromArg;
+          Value stored = v;
+          if (m.rmw) { stored = value_of(self); stored.mod = Add; }
+          use(self, &stored, site, each, m.vector);
           access(site, true, n, off, each, m.vector, mod);
         }
       }
@@ -661,6 +710,7 @@ struct Scanner {
       if (w >> 30 & 1) imm = -imm;
       if (!(w >> 23 & 1)) v = s.regs.r[n];
       if (v.kind == Copy) v = {};
+      if (v.kind == Field && imm == -1) v.how |= MinusOne;
       if (v.kind == Field && !wide) v.mod |= AddConst;
       else if (v.kind != None) v.v += V(imm);
       if (v.kind == Const) {
@@ -722,7 +772,7 @@ struct Scanner {
       if (hex_arm64_memory_access(w, &m)) memory(at, m);
       else compute(at, w);
     }
-    if (in.op == 0) { texts(); writes(); } else { inline_labels(); binds(); }
+    if (in.op == 0) { texts(); writes(); shape(); } else { inline_labels(); binds(); }
   }
   void writes() {
     const auto& s = work;
@@ -738,6 +788,54 @@ struct Scanner {
       r->width = w.width; r->mod = w.mod; r->length = breadth;
       r->flags = uint8_t((w.vector ? Vector : 0) | (w.node ? 0 : Global));
     }
+  }
+
+  // ---- a value changed, without any text ----
+  // Facts about one field in one function, in the order of kShape.
+  void facts(U id, U stores, U updates, U* out) const {
+    const auto& u = work.uses[id];
+    const auto& n = work.nodes[id];
+    const bool global = !n.parent;
+    const U row[] = {stores, updates, last - first, calls, u.width, global ? 0u : U(n.off), (u.mod & 15) != 0,
+      (u.how & PlusArg) != 0, (u.how & MinusArg) != 0, (u.how & MinusOne) != 0, u.arguments,
+      (u.how & ByFirst) != 0, (u.how & BySecond) != 0, u.loads, u.stores, u.zeros, global,
+      work.nodes[n.parent].kind == ArgumentNode && work.nodes[n.parent].off};
+    static_assert(sizeof(row) == kFacts * sizeof(U));
+    __builtin_memcpy(out, row, sizeof(row));
+  }
+  template <class Visit> void fields(Visit visit) const {
+    const auto& s = work;
+    U stores = 0, updates = 0;
+    for (U i = 1; i < s.node_count; ++i) { stores += s.uses[i].stores != 0; updates += (s.uses[i].mod & 15) != 0; }
+    for (U i = 1; i < s.node_count; ++i) if (s.uses[i].stores) {
+      U x[kFacts];
+      facts(i, stores, updates, x);
+      visit(i, x);
+    }
+  }
+  // REG-MEMBER-SHAPE (tests/member-shape.test.mjs): HP_LOSE(player, n) in a
+  // binary without a single useful string. Every program that keeps score has
+  // small functions that add or subtract an argument in one 32-bit field.
+  // kShape scores that form; it cannot tell which quantity the field is.
+  void shape() {
+#ifdef HEX_SHAPE_FACTS
+    fields([&](U i, const U* x) { HEX_SHAPE_FACTS(function, i, x); });
+#else
+    float best = kShapeLeast;
+    U chosen = 0;
+    fields([&](U i, const U* x) {
+      float score = 0;
+      for (const auto& step : kShape) if (x[step.fact] > step.over) score += step.weight;
+      if (score > best) { best = score; chosen = i; }
+    });
+    if (!chosen) return;
+    const auto& u = work.uses[chosen];
+    Row* r = row(u.site, ShapeRow, work.nodes[chosen].off);
+    if (!r) return;
+    r->width = u.width; r->mod = u.how; r->length = u.arguments;
+    r->flags = uint8_t((u.vector ? Vector : 0) | (work.nodes[chosen].parent ? 0 : Global));
+    __builtin_memcpy(r->text, &best, 4);
+#endif
   }
 
   // ---- labels next to fields ----

@@ -270,7 +270,7 @@ struct State {
 struct Event { double x[12]; };
 static_assert(sizeof(State)==64 && sizeof(Event)==96);
 enum Stage : U { Evidence,Classify,Seeds,Expand,Scan,Body,Final,Ties,Reasons };
-enum EvidenceKind : U { Constant,Reference,NameHit,OwnerMatch,NetworkCall,StateKey };
+enum EvidenceKind : U { Constant,Reference,NameHit,OwnerMatch,NetworkCall,StateKey,ValueForm };
 U unique(U (&seen)[3],U id) {
   if(!id) return 3;
   for(U i=0;i<3;++i) {
@@ -311,6 +311,15 @@ double vote(State& c,double* x) {
     c.base=points;
     x[7]=points;
     return add(c,gain);
+  }
+  // REG-MEMBER-FORM-AUTO (tests/member-shape.test.mjs): without text the same
+  // functions change "a value" for every purpose. Naming them under coins, HP
+  // and level alike would be wrong at least twice, so the unasked overview
+  // only strengthens functions which something else ties to the purpose.
+  if(kind==ValueForm) {
+    if(!(c.flag&Active)) return 0;
+    x[7]=x[4];
+    return add(c,x[4]);
   }
   if(kind==Constant) {
     U nth=unique(c.constants,x[2]);

@@ -11,7 +11,7 @@ import { stringLookup } from '../role.js';
 import { makePinpointAnalyzer } from '../ui/pinpoint-runtime.js';
 import { autoAnalyze } from '../auto.js';
 import { GOALS } from '../goals.js';
-import { quantitiesOf } from './quantity-words.js';
+import { asksForAmount, quantitiesOf } from './quantity-words.js';
 import { cxxMemberIndexForApp } from './query/app-adapter.js';
 import { buildWasmAnalysisInputs } from './wasm-input-builder.js';
 import { collectInvestigationRtti } from './investigation-rtti.js';
@@ -23,6 +23,7 @@ import { takeRegionFieldRows } from '../backend.js';
 
 const SERVICES = new WeakMap();
 const THRESHOLD_LEAD_LIMIT = 2;
+const FORM_LEAD_LIMIT = 8; // shown in the overview; a question lists all of them
 // Same ranking weight as a body computation, distinct from semantic proof.
 const CONDITIONED_CHECK_PRIORITY = 12;
 
@@ -106,11 +107,17 @@ async function numericObservations(input, program, signal, includeSources, autoW
 // REG-AUTO-STRUCTURE (tests/threshold-coefficient.test.mjs): the overview
 // missed anonymous numeric relationships until a specific preset was run.
 // Scan once and publish independently of all goal rankings and pin evidence.
-async function overviewStructuralLeads(input, program, signal) {
+async function overviewStructuralLeads(input, program, signal, forms = []) {
   const observations = await numericObservations(input, program, signal, true, true);
-  if (!observations) return [];
-  const { numericLeadRows } = await import('./auto-control-wasm.js');
-  return numericLeadRows(observations);
+  const rows = observations ? (await import('./auto-control-wasm.js')).numericLeadRows(observations) : [];
+  // REG-MEMBER-FORM-AUTO (tests/member-shape.test.mjs): which value a form
+  // changes is unknown, so it is listed once here and not under each purpose.
+  for (const { addr, site, detail } of forms.slice(0, FORM_LEAD_LIMIT)) {
+    const reason = { code:'value-form', detail, points:0 }, known = rows.find(row => row.addr === addr);
+    if (known) known.reasons.push(reason);
+    else rows.push({ addr, site, name:null, score:0, stars:0, confidence:0, reasons:[reason], structuralOnly:true });
+  }
+  return rows;
 }
 
 const SCHEDULER_PRIORITIES = new Set(['user-blocking', 'user-visible', 'background']);
@@ -1359,7 +1366,7 @@ export class InvestigationService {
       this.#syncEpoch();
       assertAnalysisBinding(this.app, context.binding);
     }
-    let stateKeys = null, countdowns = null, fieldLabels = null, stateFailed = false, stateComplete = true;
+    let stateKeys = null, countdowns = null, fieldLabels = null, valueForms = null, stateFailed = false, stateComplete = true;
     // A restore query needs input provenance, which a field write is not.
     // REG-STATE-KEY-COLD-READ (tests/investigation-metadata-readiness.test.mjs):
     // an image without a data or bss section must not cost a read of its code.
@@ -1368,9 +1375,10 @@ export class InvestigationService {
         const input = await this.#fileBackedCodeInput(options.signal, goal.id === 'level' || goal.id === 'score');
         stateKeys = await this.#stateEvidence(context, options, 'keys', input);
         const quantities = quantitiesOf(goal);
-        if (quantities.length) {
+        if (quantities.length || asksForAmount(goal)) {
           const index = await this.#stateEvidence(context, options, 'labels', input);
-          fieldLabels = await index?.rank(quantities) ?? null;
+          if (quantities.length) fieldLabels = await index?.rank(quantities) ?? null;
+          valueForms = index?.shapes ?? null;
           if (index?.complete === false) stateComplete = false;
         }
         if (goal.expects?.countdown) countdowns = await this.#stateEvidence(context, options, 'countdowns', input);
@@ -1400,6 +1408,7 @@ export class InvestigationService {
       stateKeys,
       countdowns,
       fieldLabels,
+      valueForms,
     });
     if (stateFailed) ranked.notes.push('state-keys-failed');
     else if (!stateComplete || stateKeys?.complete === false || countdowns?.complete === false) ranked.notes.push('state-keys-partial');
@@ -1588,7 +1597,8 @@ export class InvestigationService {
     assertAnalysisBinding(this.app, context.binding, wasmInputs);
     let stateKeys = null;
     /** @type {Map<string, any[]>} */
-    const fieldLabels = new Map();
+    const fieldLabels = new Map(), valueForms = new Map();
+    let forms = [];
     const stateNotes = [];
     if (context.program) {
       try {
@@ -1600,8 +1610,11 @@ export class InvestigationService {
         const index = await this.#stateEvidence({ ...context, symbols }, options, 'labels', input, true);
         if (index) for (const goal of GOALS) {
           const quantities = quantitiesOf(goal);
-          if (quantities.length) fieldLabels.set(goal.id, await index.rank(quantities));
+          if (!quantities.length) continue;
+          fieldLabels.set(goal.id, await index.rank(quantities));
+          valueForms.set(goal.id, index.shapes);
         }
+        forms = index?.shapes ?? [];
         if (stateKeys?.complete === false || index?.complete === false) stateNotes.push('state-keys-partial');
       } catch (error) {
         abortIfNeeded(options.signal);
@@ -1624,6 +1637,7 @@ export class InvestigationService {
         shapes:context.shapes,
         stateKeys,
         fieldLabels,
+        valueForms,
         cryptoScan:context.cryptoScan || null,
         recognition,
         image:wasmInputs.image ?? this.app.image ?? this.app.backend?.image ?? null,
@@ -1658,7 +1672,7 @@ export class InvestigationService {
           key:fileKey, input:wasmInputs.fileProjection,
         });
         assertAnalysisBinding(this.app, context.binding, input);
-        report.structuralLeads = await overviewStructuralLeads(input, program, options.signal);
+        report.structuralLeads = await overviewStructuralLeads(input, program, options.signal, forms);
       } catch (error) {
         abortIfNeeded(options.signal);
         if (error?.code === 'ANALYSIS_SNAPSHOT_STALE' || error?.code === 'AUTO_WASM_REQUIRED') throw error;

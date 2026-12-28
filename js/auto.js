@@ -493,7 +493,7 @@ export async function autoAnalyze(opts) {
   progress({ phase: 'goals', done: 0, all });
   let sharedRankCtx = prepareRankContext({
     strings, symbols, region, vendors, classOwners, program, fields, cxxFields: o.cxxFields,
-    stateKeys: o.stateKeys ?? null, fieldLabels: o.fieldLabels ?? null, autoWasm: true,
+    stateKeys: o.stateKeys ?? null, fieldLabels: o.fieldLabels ?? null, valueForms: o.valueForms ?? null, autoWasm: true,
   });
   for (let i = 0; i < GOALS.length; i++) {
     if (i > 0 && cancelled()) { sharedRankCtx = null; report.notes.push('cancelled'); return report; }
