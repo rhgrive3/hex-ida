@@ -526,6 +526,9 @@ export async function autoAnalyze(opts) {
     await tick();
   }
   sharedRankCtx = null;
+  // #10223: the last rank used to leave progress at 19/20. Report the
+  // boundary before the first pinpoint cancellation check (issue-5109).
+  progress({ phase: 'goals', done: all, all });
   const { ordered, enabled } = control.order(Array.from(rankedByGoal.values()), report);
 
   const budgetExceeded = new Set();
