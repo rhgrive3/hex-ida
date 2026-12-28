@@ -3755,7 +3755,7 @@ export class App {
       }
     }
     if (changed) {
-      this._emitUiResumeChanged();
+      this._emitUiResumeChanged?.();
       if (!this._applyingDelta) {
         this.scheduleDeltaSave();
       }
@@ -4007,7 +4007,7 @@ export class App {
           ? resume.lastFunctionTab
           : null,
       };
-      this._emitUiResumeChanged();
+      this._emitUiResumeChanged?.();
 
       if (restoreNavigation && this.navigation && Array.isArray(resume.history) && resume.history.length) {
         const limit = this.navigation.limit > 0 ? this.navigation.limit : 40;
@@ -4357,7 +4357,7 @@ export class App {
       this.lastDeltaRestore = null;
       this.restoredRoutePath = null;
       this.uiResume = { explorerFilter: 'all', explorerSort: 'address', explorerHideLibrary: true, lastFunctionTab: null };
-      this._emitUiResumeChanged();
+      this._emitUiResumeChanged?.();
       this.store.set({ deltaRestored: null });
       this.updateChrome?.();
     } finally {
@@ -4434,7 +4434,7 @@ export class App {
       this.lastDeltaRestore=null;
       this.restoredRoutePath=null;
       this.uiResume = { explorerFilter: 'all', explorerSort: 'address', explorerHideLibrary: true, lastFunctionTab: null };
-      this._emitUiResumeChanged();
+      this._emitUiResumeChanged?.();
       this.store.set({ deltaRestored: null });
       this.patches=this._createPatchSet();
       this.store.set({patches:0});
@@ -5127,7 +5127,7 @@ export class App {
     this.lastDeltaRestore=null;
     this.restoredRoutePath=null;
     this.uiResume = { explorerFilter: 'all', explorerSort: 'address', explorerHideLibrary: true, lastFunctionTab: null };
-      this._emitUiResumeChanged();
+      this._emitUiResumeChanged?.();
     this.store.set({ deltaRestored: null });
     this.patches = new PatchSet();
     this._createPatchSet(this.patches);
