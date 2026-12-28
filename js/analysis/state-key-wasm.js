@@ -262,7 +262,7 @@ export class StateKeyScan {
  * Goal independent: build once per binary and match `items[].key` per goal.
  *
  * @returns {Promise<{items:Array<{key:string, uses:Array<{addr:bigint, site:bigint, points:number,
- *   writers:number, writes:boolean, updates:boolean, serializer:boolean, named:number}>,
+ *   at:number, width:number|null, writers:number, writes:boolean, updates:boolean, serializer:boolean, named:number}>,
  *   place:{base:bigint, offset:number, size:number, indirect:boolean}}>, complete:boolean}|null>}
  *   null when the input has no code to scan or the (manual) engine is unavailable.
  */
@@ -280,6 +280,7 @@ export async function collectStateKeys(input) {
     const fn = first + view.getUint32(at, true);
     if (uses.length >= MAX_BINDS) { scan.complete = false; return; }
     uses.push({ function:fn, site:base + view.getUint32(at + 4, true) * 4, cell:view.getUint32(at + 8, true),
+      at:view.getUint32(at + 16, true), width:view.getUint32(at + 20, true),
       flags:view.getUint32(at + 12, true) | (serializers.has(fn) ? 32 : 0) });
   });
   if (!done || !scan.weigh(uses, cells.length)) return null;
@@ -287,6 +288,7 @@ export async function collectStateKeys(input) {
   for (const use of uses) if (use.points > 0) byCell[use.cell].push(Object.freeze({
     addr:scan.address(scan.starts[use.function]), site:scan.address(use.site), points:use.points,
     writes:!!(use.flags & 2), updates:!!(use.flags & 16), serializer:!!(use.flags & 32), named:use.named, writers:use.writers,
+    at:use.at, width:use.width || null,
   }));
   return { items:items.map(({ key, cell }) => ({ key, uses:byCell[cell], place:Object.freeze({
     base:cells[cell].base, offset:cells[cell].off, size:cells[cell].span, indirect:cells[cell].kind === POINTEE }) })).filter(item => item.uses.length), complete:scan.complete };
@@ -307,7 +309,7 @@ export async function collectCountdowns(input) {
     seen.add(fn * 2 + +shared);
     rows.push({ addr:scan.address(scan.starts[fn]), site:scan.address(base + view.getUint32(at + 4, true) * 4), shared,
       writes:!!(view.getUint32(at + 24, true) & 1), place:Object.freeze({
-        base:view.getBigUint64(at + 8, true), offset:view.getInt32(at + 16, true), size:4, indirect:view.getUint32(at + 20, true) === POINTEE }) });
+        base:view.getBigUint64(at + 8, true), offset:view.getInt32(at + 16, true), size:view.getUint32(at + 28, true) || null, indirect:view.getUint32(at + 20, true) === POINTEE }) });
   });
   return done ? { rows, complete:scan.complete } : null;
 }

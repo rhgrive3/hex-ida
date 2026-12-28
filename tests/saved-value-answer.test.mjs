@@ -3,6 +3,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { VERDICT } from '../js/evidence.js';
 import { preferSavedValue } from '../js/analysis/saved-value-answer.js';
+import { collectCountdowns, collectStateKeys } from '../js/analysis/state-key-wasm.js';
+import { compileGoal } from '../js/goalc.js';
+import { rankCandidates } from '../js/rank.js';
+import { findingCodeSite } from '../js/ui/finding-site.js';
+import { Program, helper, op, FILLER, STATE, inlineKey } from './helpers/state-key-program.mjs';
 import { buildGoalCandidateSummary, findGoalHighlightLines } from '../js/ui/function-analysis-presentation.js';
 import { collectReport, reportHtml, reportMarkdown } from '../js/ui/investigation-report.js';
 import { savedPlace } from '../js/ui/auto-report-view.js';
@@ -63,4 +68,58 @@ test('the exported report lists the place, its function and the write', () => {
   assert.equal(model.findings.length, 1);
   assert.match(reportMarkdown(model, { ja:true }), /0x9000 \+ 0x18 \(`0x100`\).*「coin」として保存される値 \/ 書き込む命令: 0x140/);
   assert.match(reportHtml(model, { ja:false }), /0x9000 \+ 0x18[^]*Saved as (?:"|&quot;)coin(?:"|&quot;)[^]*Writing instruction: 0x140/);
+});
+
+test('the engine names the bytes that the instruction writes, not the whole cell', async () => {
+  // A value at +0x180 is saved with its mask at +0x184. One function writes only the mask.
+  const p = new Program();
+  helper(p);
+  p.fn('save', op.subSp(0x40), [...FILLER, ['coin', 0x180]].map(([k, o]) => [op.adrp(8, STATE), op.ldrw(9, 8, o), op.ldrw(12, 8, o + 4), inlineKey(k), op.bl('helper')]), op.addSp(0x40), op.ret);
+  p.bump('reseed', 0x184);
+  const input = p.build(), stateKeys = await collectStateKeys(input);
+  const coin = stateKeys.items.find(row => row.key === 'coin'), write = coin.uses.find(row => row.writes);
+  assert.deepEqual([coin.place.size, write.at, write.width], [8, 4, 4]);
+  const { top } = prefer(null, [{ addr:write.addr, score:60, reasons:[{ code:'state-key', points:56, detail:{ key:'coin', site:write.site, writes:true } }] }], { stateKeys });
+  assert.equal(BigInt(top.base) + top.offset, coin.place.base + BigInt(coin.place.offset) + 4n);
+  assert.equal(top.size, 4);
+  assert.ok(await collectCountdowns(input));
+});
+
+test('an address below its base is folded, a pointed-to one keeps its sign', () => {
+  const at = more => savedPlace(prefer(null, [row(0x100n, 60, 'coin')], { stateKeys:{ items:[item('coin', -8, [use(0x100n)], more)] } }).top).label;
+  assert.equal(at(), '0x8FF8 + 0x0');
+  assert.equal(at({ indirect:true }), '*(0x9000) - 0x8');
+});
+
+test('a question that asks for more than the saved value, or a weak vote, stays undecided', () => {
+  const verdict = (text, key = 'coin') => {
+    const asked = compileGoal(text).goal, stateKeys = { items:[item(key, 24, [use(0x100n)])] };
+    return preferSavedValue(null, asked, [row(0x100n, 60, key)], { stateKeys }).verdict;
+  };
+  for (const [text, key] of [['コインが増える場所'], ['コインを増やしたい'], ['コインの数'], ['where coins increase'], ['add coin'], ['コイン'], ['スコアが加算される', 'score'],
+    ['経験値が増える処理', 'exp'], ['メダルを獲得する処理', 'medal'], ['HP', 'hp']]) assert.equal(verdict(text, key), VERDICT.LIKELY, text);
+  for (const [text, key] of [['敵のHP', 'hp'], ['enemy hp', 'hp'], ['ボスの体力', 'hp'], ['コインの最大値'], ['max coin'], ['coin cost']]) assert.equal(verdict(text, key), VERDICT.AMBIGUOUS, text);
+  const weak = [{ ...row(0x100n, 50, 'coin') }];
+  weak[0].reasons[0].points = 4;
+  assert.equal(prefer(null, weak).verdict, VERDICT.AMBIGUOUS);
+});
+
+test('one function that writes two matching values is as undecided as two functions', () => {
+  const at = i => 0x100000000n + BigInt(i * 64), addrs = [at(0), at(1)];
+  const program = { statsComplete:true, functionsReferencing:() => [], functionRange:a => ({ start:a, end:a + 64n }), calleesOf:() => [], callersOf:() => [], callsOf:() => [], stringsOf:() => [],
+    callCountOf:() => 0, statsOf:() => ({ total:16, numeric:1, cmp:0, store:1, covered:true }) };
+  const symbols = { addrs, names:['sub_0', 'sub_1'], symbolCount:2, functionCount:2, funcs:BigUint64Array.from(addrs), gen:1, nameAt:() => null, functionStartAt:a => addrs.findLast(x => x <= a) ?? null };
+  const ranked = keys => {
+    const stateKeys = { complete:true, items:keys.map(([key, offset]) => ({ key, uses:[use(at(0), { points:56, updates:true, named:1, writers:1 })], place:{ base:0x9000n, offset, size:4, indirect:false } })) };
+    const asked = compileGoal('コイン').goal, out = rankCandidates({ goal:asked, strings:[], symbols, program, stateKeys, autoWasm:true });
+    return preferSavedValue(null, asked, out.semanticCandidates ?? out.candidates, { stateKeys });
+  };
+  assert.equal(ranked([['coin', 24]]).verdict, VERDICT.LIKELY);
+  assert.equal(ranked([['coin', 24], ['gem', 32]]).verdict, VERDICT.AMBIGUOUS);
+  assert.equal(ranked([['coin', 24], ['gold', 24]]).verdict, VERDICT.LIKELY, 'two names of one place agree');
+});
+
+test('open code on the results page goes to the write', () => {
+  const { top } = prefer(null, [row(0x100n, 60, 'coin')]);
+  assert.deepEqual(findingCodeSite({ address:null, source:{ top } }, { ownerStart:addr => addr < 0x200n ? 0x100n : null }), { address:0x140n, functionStart:0x100n });
 });

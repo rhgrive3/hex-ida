@@ -232,10 +232,10 @@ export function describeStrongestAnswer(app, goal, pin, rankedCandidates = []) {
   );
   const topField = rawAddr == null ? fieldOf(pin?.top) : null;
   if (topField || isAddresslessLocationOrField) {
-    const locationOffset = !topField && pin?.top?.offset != null ? (pin.top.fromSave ? `0x${BigInt(pin.top.offset).toString(16).toUpperCase()}` : safeAddrHex(pin.top.offset)) : '';
+    const locationOffset = !topField && pin?.top?.offset != null ? safeAddrHex(pin.top.offset) : '';
     // className/identity can describe the accessor method, not the object being accessed.
     const locationBase = pin?.top?.base ?? (pin?.top?.fromShape && pin.top.shape?.identityKnown ? pin.top.shape.identity : null);
-    const locationName = locationOffset ? [locationBase, locationOffset].filter(Boolean).join(' + ') : '';
+    const locationName = savedPlace(pin?.top)?.label || (locationOffset ? [locationBase, locationOffset].filter(Boolean).join(' + ') : '');
     const title = pin?.top?.name
       || (topField ? fieldLabel(topField) : null)
       || locationName

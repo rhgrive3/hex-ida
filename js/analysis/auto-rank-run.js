@@ -353,12 +353,16 @@ function collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, kind
   }
   // Kept apart: a later key can only replace the function's earlier vote.
   const stateRows = new Map();
+  // REG-SAVED-VALUE-RIVAL (tests/saved-value-answer.test.mjs): one function that
+  // writes both "coin" and "gem" is as undecided as two functions that do.
+  const written = new Map();
   for (const [i,m] of ctx.stateHits?.get(goal.id) || []) {
     const {key, uses} = ctx.stateItems[i];
     for (const use of uses) {
       if (ctx.regionLo != null && (use.addr < ctx.regionLo || use.addr >= ctx.regionHi)) continue;
       const c = machine.candidate(use.addr, use.site);
-      events.push({c, input:[c.id, 5, +!!m.exact, m.score, use.points], code:'state-key',
+      if (m.exact && use.writes && !use.serializer) written.set(c, [...(written.get(c) || []), { key, place:ctx.stateItems[i].place, points:use.points }]);
+      events.push({c, input:[c.id, 5, +!!m.exact, m.score, use.points], code:'state-key', use, place:ctx.stateItems[i].place,
         detail:{key, term:m.term, site:use.site, writes:use.writes, updates:use.updates,
           serializer:use.serializer, named:use.named, writers:use.writers}});
     }
@@ -382,6 +386,11 @@ function collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, kind
       continue;
     }
     addReason(e.c, e.code, e.out[0], e.detail, kind, e.out[1]);
+  }
+  for (const [c,e] of stateRows) if (e.code === 'state-key') {
+    const others = (written.get(c) || []).filter(row => row.points >= 0.85 * e.use.points && row.place && e.place
+      && (row.place.base !== e.place.base || row.place.offset !== e.place.offset || row.place.indirect !== e.place.indirect));
+    if (others.length) e.detail = { ...e.detail, others:others.map(row => row.key) };
   }
   for (const [c,e] of stateRows) addReason(c, e.code, Math.round(e.out[2]), e.detail, kind);
   return labels;

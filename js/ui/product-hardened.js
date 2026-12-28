@@ -1131,6 +1131,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
     return row;
   };
 
+  let partialRow = null;
   const run = async (continueFrom = null, quiet = false) => {
     if (disposed || signalOf(meta)?.aborted) return;
     queryController?.abort('query-replaced');
@@ -1163,7 +1164,13 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       const epochNote = epochReset
         ? text('解析結果が更新されたため、前回の走査位置を破棄して先頭から再走査しました。', 'Analysis generation changed; the previous scan cursor was discarded. ')
         : '';
+      // REG-STRINGS-OPEN (tests/fe-sweep-r1-track-03.test.mjs): the list of a
+      // 44 MB app stopped at 1/15 regions until a press, and the engine needs
+      // one second for the rest. Show the first rows, then finish behind them.
+      const goesOn = !continueFrom && result.completeness !== 'complete' && result.status?.canContinue !== false && engineRequired(app);
       const buildPartialNotice = () => {
+        // A press would abort the scan it asks for.
+        if (goesOn) return scanStatus(loadingState(text(`残りを調べています…（${scanned}/${total} 領域）`, `Scanning the rest… (${scanned}/${total} regions)`)));
         const lead = epochNote + text(
           `一部の結果です（${scanned}/${total} 領域を走査済み）。未走査の領域に該当項目が存在しないとは限りません。`,
           `Partial result: scanned ${scanned}/${total} regions; unscanned regions are not treated as negative evidence.`,
@@ -1186,6 +1193,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
         })));
       };
       if (!items.length) {
+        if (goesOn) { void run(result.status, true); return; } // still searching: the loading row stays
         if (result.completeness === 'complete') {
           host.replaceChildren(emptyState(text('見つかりません', 'Nothing found'), text('完全走査済みです。', 'The relevant scope was completely scanned.')));
         } else {
@@ -1240,7 +1248,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       virtual = new VirtualList({ items, rowHeight:indexRowHeight(), dense:indexRowHeight() < 44, ariaLabel:text('文字列検索結果', 'String search results'), renderRow });
       const nodes = [];
       if (result.completeness !== 'complete' && !result.displayLimited) {
-        nodes.push(buildPartialNotice());
+        nodes.push(partialRow = buildPartialNotice());
       } else if (total > 0) {
         // A finished scan is not a warning: muted hint, not the amber partial note.
         const doneNote = buildCanonicalStringsCompleteNote(total, epochNote);
@@ -1253,14 +1261,18 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       nodes.push(indexColumns('strings'), virtual.root);
       host.replaceChildren(...nodes);
       if (pendingVirtualState) { virtual.restoreState(pendingVirtualState); pendingVirtualState = null; }
-      // REG-STRINGS-OPEN (tests/fe-sweep-r1-track-03.test.mjs): the list of a
-      // 44 MB app stopped at 1/15 regions until a press, and the engine needs
-      // one second for the rest. Show the first rows, then finish behind them.
-      if (!continueFrom && result.completeness !== 'complete' && result.status?.canContinue !== false && engineRequired(app)) {
-        void run(result.status, true);
-      }
+      if (goesOn) void run(result.status, true);
     } catch (error) {
-      if (!signal.aborted && !disposed && !(quiet && virtual)) {
+      if (signal.aborted || disposed) return;
+      if (quiet && virtual) {
+        // The rows found so far stay. Say why the rest is missing, with a way on.
+        const failed = statusNotice(continueFrom?.reason || 'partial-strings', /** @type {any} */ ({
+          lead:text('残りの領域を調べられませんでした: ', 'Could not scan the remaining regions: ') + String(error?.message || error),
+          actionLabel:text('続きを調べる', 'Continue scanning'),
+          onAction:() => { if (!disposed) { pendingVirtualState = null; void run(continueFrom); } },
+        }));
+        if (partialRow?.parentElement === host) partialRow.replaceChildren(failed); else host.prepend(partialRow = scanStatus(failed));
+      } else {
         if (isBinaryUnboundError(error) || !app.store?.get?.('fileInfo')) host.replaceChildren(renderBinaryUnboundCard(app));
         else host.replaceChildren(errorState(text('文字列を検索できませんでした', 'Could not search strings'), String(error?.message || error)));
       }

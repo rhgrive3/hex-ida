@@ -664,14 +664,39 @@ test('REG-STRINGS-OPEN: with the engine the first rows show at once and the rest
       return { complete:true, scannedBytes:maxBytes, results:[{ addr:BigInt((Number(regionId) + 1) * MiB), text:'row-' + regionId }] };
     }, '', null, { engineOnly:true, fixture:{ architecture:'arm64e' } });
     try {
-      await waitFor(() => host.querySelector('.ui-status-action'), 'the first rows wait for the whole file');
-      assert.match(host.textContent, /row-0/);
+      await waitFor(() => /row-0/.test(host.textContent), 'the first rows wait for the whole file');
+      assert.match(host.querySelector('.ui-strings-status').textContent, /4\/15/);
+      assert.equal(host.querySelector('.ui-status-action'), null, 'a press would abort the scan that it asks for');
       assert.equal(host.querySelector('.ui-complete-note'), null);
       release();
       await waitFor(() => host.querySelector('.ui-complete-note'), 'the scan still needs a press');
       assert.match(host.textContent, /row-14/);
       assert.equal(signals.size, 2, 'one initial query and one continuation');
     } finally { release(); view.dispose(); }
+  });
+});
+
+test('REG-STRINGS-OPEN: empty first regions go on by themselves, and a failed rest can be continued', async () => {
+  let broken = false;
+  const open = (doc, first) => openStrings(doc, Array(15).fill(MiB), async ({ regionId, maxBytes }) => {
+    const id = Number(regionId);
+    if (id >= 4 && broken) throw new Error('read failed');
+    return { complete:true, scannedBytes:maxBytes, results:id < first ? [] : [{ addr:BigInt((id + 1) * MiB), text:'row-' + id }] };
+  }, '', null, { engineOnly:true, fixture:{ architecture:'arm64e' } });
+  await withFakeEnv(async ({ doc }) => {
+    const { host, view } = open(doc, 4);
+    try { await waitFor(() => /row-14/.test(host.textContent), 'four empty regions stopped the scan'); } finally { view.dispose(); }
+  });
+  await withFakeEnv(async ({ doc }) => {
+    broken = true;
+    const { host, view } = open(doc, 0);
+    try {
+      const button = await waitFor(() => host.querySelector('.ui-status-action'), 'a failed continuation left no way on');
+      assert.match(host.textContent, /row-0/);
+      broken = false;
+      button.click();
+      await waitFor(() => /row-14/.test(host.textContent), 'the button did nothing');
+    } finally { view.dispose(); }
   });
 });
 

@@ -1,5 +1,6 @@
 // @ts-check
 import { VERDICT, verdictRank } from '../evidence.js';
+import { presetLabelId } from '../goals.js';
 
 /* REG-SAVED-VALUE-ANSWER (tests/saved-value-answer.test.mjs).
  *
@@ -14,6 +15,23 @@ import { VERDICT, verdictRank } from '../evidence.js';
  * nothing longer (REG-STATE-KEY-SUBJECT in auto_rank_score.cpp). It is a name that
  * the program gave the value, not proof of what the value means on screen, so the verdict never says "confirmed". */
 const RIVAL = 0.85;
+// Points of a plain reset in state_key_rank.cpp. A place that dozens of
+// functions write gets less, because it singles out nobody.
+const TELLING = 18;
+const REQUEST = /増(?:える|えた|やす|やし|や|加)|減(?:る|った|らす|らし|ら|少)|加算|減算|獲得|取得|入手|上が[るり]|上昇|変わ[るり]|変化|変更|更新|変え[るた]?|保存|書き?換え[るた]?|場所|処理|関数|メソッド|命令|コード|アドレス|メモリ|変数|フィールド|所持|残高|金額|現在|自分|数値|数|値|量|所|どこ|探す|する|される|され|した|して|いる|たい|こと|とき|時|の|が|を|は|に|へ|で|と|も|や|な|[\s・、。?？!！]+/gu;
+const REQUEST_WORDS = new Set(('a an the is are was be of for in at to by on and or my me i where which what when how does do find show get gets set sets add adds added '
+  + 'increase increases increased decrease decreases gain gains gained earn earns earned change changes changed update updates save saved store stored write writes '
+  + 'value values amount balance number count counter total place location function method code address memory field variable current player user').split(' '));
+
+/** Whether the question names more than the goal, like the enemy's HP or a maximum. A key such as "hp" does not answer that part. */
+function asksForMore(goal) {
+  const text = String(goal?.text ?? '');
+  if (!text || presetLabelId(text)) return false;
+  let rest = text.normalize('NFKC');
+  for (const re of goal.strong || []) rest = rest.replace(new RegExp(re.source, re.flags.replace(/[gy]/g, '') + 'g'), ' ');
+  rest = rest.replace(REQUEST, ' ');
+  return (rest.match(/[a-z]{2,}|[^\s\x00-\x7f]/giu) || []).some(word => !REQUEST_WORDS.has(word.toLowerCase()) && word !== 's');
+}
 const hex = value => `0x${value.toString(16).toUpperCase()}`;
 
 function savedPlace(candidate, items, timers) {
@@ -37,22 +55,27 @@ function savedValueAnswer(goal, ranked, { stateKeys = null, countdowns = null } 
   if (goal?.expects?.call) return null;
   const items = stateKeys?.items || [], timers = countdowns?.rows || [], best = savedPlace(ranked?.[0], items, timers);
   if (!best) return null;
-  const { place, uses } = best.item, key = `${place.indirect ? '*' : ''}${place.base}:${place.offset}`;
+  const { uses } = best.item, cell = best.item.place, key = `${cell.indirect ? '*' : ''}${cell.base}:${cell.offset}`;
   const rival = ranked.slice(1).some(candidate => {
     const other = candidate.score >= RIVAL * ranked[0].score ? savedPlace(candidate, items, timers)?.item.place : null;
-    return other && (other.base !== place.base || other.offset !== place.offset || other.indirect !== place.indirect);
-  });
+    return other && (other.base !== cell.base || other.offset !== cell.offset || other.indirect !== cell.indirect);
+  }) || !!best.reason.detail?.others?.length;
   // The best function first, then every other writer of the same place.
   const writers = uses.filter(use => use.writes).sort((a, b) =>
     Number(b.addr === ranked[0].addr) - Number(a.addr === ranked[0].addr) || Number(a.serializer) - Number(b.serializer) || b.points - a.points);
   const sites = writers.map(use => ({ addr:use.addr, first:use.site, firstStore:use.site, addrs:[use.site], loads:0, stores:1,
     name:symbols?.nameAt?.(use.addr) ?? null }));
+  // The instruction's own bytes: a value and its mask are one saved cell. An
+  // address below its base is one address, so only an indirect one keeps a sign.
+  const at = BigInt(cell.offset) + BigInt(writers[0].at ?? 0), fold = !cell.indirect && at < 0n;
+  const place = { base:fold ? cell.base + at : cell.base, offset:fold ? 0n : at };
+  const telling = best.reason.points == null || best.reason.points >= TELLING;
   const top = {
-    key, kind:'location', name:null, base:place.indirect ? `*(${hex(place.base)})` : hex(place.base), offset:BigInt(place.offset), size:place.size,
+    key, kind:'location', name:null, base:cell.indirect ? `*(${hex(place.base)})` : hex(place.base), offset:place.offset, size:writers[0].width === undefined ? cell.size : writers[0].width,
     fromSave:true, savedAs:best.item.key, functions:sites.slice(0, 12).map(({ addr, name }) => ({ addr, name })), sites, siteCount:sites.length,
     updates:[], evidence:[], verifications:[], reasons:[best.reason],
   };
-  return { goal, kind:'location', verdict:best.item.key != null && !rival ? VERDICT.LIKELY : VERDICT.AMBIGUOUS, top, runnerUp:null, missing:[],
+  return { goal, kind:'location', verdict:best.item.key != null && !rival && telling && !asksForMore(goal) ? VERDICT.LIKELY : VERDICT.AMBIGUOUS, top, runnerUp:null, missing:[],
     candidates:[top], universe:1, checked:0, changeSites:sites.slice(0, 40) };
 }
 
