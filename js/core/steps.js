@@ -1,4 +1,6 @@
 // @ts-check
+import { recordFallback } from './wasm-telemetry.js';
+
 // Long analysis passes are written once as generators. Each `yield` marks a
 // point where no scratch memory is borrowed and no shared state is half
 // written, so the same pass can run to completion (runSteps) or hand the
@@ -55,7 +57,13 @@ export async function nextTurn() {
 export async function paceSteps(steps, { isCancelled = () => false, budgetMs = 12 } = {}) {
   const turns = createTurnQueue();
   const cancelSteps = () => {
-    try { steps.return(/** @type {any} */ (undefined)); } catch { /* ignore cleanup error on cancel */ }
+    try {
+      steps.return(/** @type {any} */ (undefined));
+    } catch (error) {
+      // #10223: a throwing generator finally must leave cancellation intact
+      // and report the cleanup failure once (wasm-suite-integration.test.mjs).
+      recordFallback('paceSteps:cancel_cleanup_failed', error);
+    }
     return { cancelled:true, value:null };
   };
   try {

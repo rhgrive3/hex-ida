@@ -17,7 +17,7 @@ import { wasmStructuralSteps } from '../js/analysis/wasm-suite.js';
 import { prepareRankContext, prepareRankContextSteps } from '../js/rank.js';
 import { nextTurn, paceSteps, runSteps } from '../js/core/steps.js';
 import { runAutoBatch } from '../js/core/wasm-auto-batch.js';
-import { getWasmCallCount } from '../js/core/wasm-telemetry.js';
+import { getFallbackCount, getWasmCallCount } from '../js/core/wasm-telemetry.js';
 import { autoStructure } from '../js/analysis/auto-structure-wasm.js';
 import { autoTree } from '../js/analysis/auto-tree-wasm.js';
 import { autoXref } from '../js/analysis/auto-xref-wasm.js';
@@ -665,6 +665,8 @@ test('REG-OVERVIEW-PACE: a paced pass lets other tasks in, stops on cancel and p
 });
 
 test('paceSteps returns cancelled without executing steps when already cancelled', async () => {
+  const cleanupFailures = () => getFallbackCount('paceSteps:cancel_cleanup_failed');
+  const before = cleanupFailures();
   let ran = 0;
   function* shortWork() {
     ran += 1;
@@ -688,6 +690,7 @@ test('paceSteps returns cancelled without executing steps when already cancelled
     { cancelled: true, value: null },
   );
 
+  assert.equal(cleanupFailures(), before);
   let cancelCleanup = false;
   function* throwingCleanup() {
     try { yield 1; yield 2; }
@@ -700,4 +703,5 @@ test('paceSteps returns cancelled without executing steps when already cancelled
     }),
     { cancelled: true, value: null },
   );
+  assert.equal(cleanupFailures(), before + 1);
 });
