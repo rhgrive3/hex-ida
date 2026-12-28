@@ -158,6 +158,10 @@ struct SsaBuildOptions {
     bool proto_known = false;
     bool ret_proto_known = false;
     bool is_variadic = false;
+    bool selector_stub = false; // X1 is supplied by the linker stub.
+    bool nullary_stub = false;
+    bool msgsend_slots = false;
+    uint8_t forwarded_gp_end = 0u; // exclusive end of verified GP inputs from X2
     uint64_t reg_mask = 0ULL;
     uint64_t ret_reg_mask = 0ULL;
     uint8_t ret_fp_bits = 0u;
@@ -190,6 +194,7 @@ struct SsaBuildOptions {
   // False when the user declared a result that is not a known 128-bit vector.
   bool infer_vec128_return = true;
   bool preserve_display_returns = false;
+  bool preserve_discarded_loads = false;  // Display only. No effect on return inference.
   // Display only. A reachable word that the decoder does not know ends its path
   // with a TRAP_UNDECODED marker, and SVC becomes an opaque call. The backend
   // prints both as unresolved helpers and reports the loss. When false (the

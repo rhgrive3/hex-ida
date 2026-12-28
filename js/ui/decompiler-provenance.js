@@ -10,6 +10,7 @@ import { debugLayoutsWasm } from '../decompiler/ida-batch-wasm.js';
 import { cStringLiteral } from '../decompiler/string-literals.js';
 import { nameDataSlots } from '../decompiler/data-slots.js';
 import { h, uiButton, plainTextInput } from './primitives.js';
+import { createDeclarationFold } from './pseudocode-decl-fold.js';
 import { WIDE_WINDOW } from './window-size.js';
 
 const EMPTY = Object.freeze([]);
@@ -524,6 +525,41 @@ export function findSignatureLineIndex(rawLines) {
   return -1;
 }
 
+function displaySignatureIndex(lines, firstVisible) {
+  const tagged = lines.findIndex(line => line.kind === 'sig');
+  if (tagged >= 0 && lineTextOf(lines[tagged]).trim() !== '{') return tagged;
+
+  // #10201, sub_10056AB64 (tests/ui/pseudocode-first-view.browser.mjs):
+  // the bridge tags the brace after a comment-prefixed header.
+  const candidate = tagged >= 0 ? tagged - 1 : firstVisible;
+  if (candidate < firstVisible) return -1;
+
+  // #10215 (tests/ui/pseudocode-light-view.test.mjs): an untagged static
+  // sub_710 can stand alone or precede int target(void) or an ObjC method.
+  // Keep it as a fallback until another top-level definition appears.
+  let fallback = -1;
+  let depth = 0;
+  let inComment = false;
+  for (let i = candidate; i < lines.length; i++) {
+    const scanned = scanBracesOutsideStrings(lineTextOf(lines[i]), inComment);
+    inComment = scanned.inBlockComment;
+    const topLevel = depth === 0;
+    depth = Math.max(0, depth + scanned.delta);
+    if (!topLevel) continue;
+
+    const header = withoutLeadingAttrs(scanned.code);
+    const isStatic = /^static\b/.test(header);
+    const hasBody = header.endsWith('{') || lineTextOf(lines[i + 1]).trim() === '{';
+    const isHeader = hasBody && /\(|^[+-]\s*\[/.test(header)
+      && !/^(?:#|(?:if|while|for|switch)\b)/.test(header) && !header.includes('=');
+    if (i === candidate && (tagged >= 0 || !isStatic)) return isHeader ? i : -1;
+    if (!isHeader) continue;
+    if (!isStatic) return i;
+    fallback = i;
+  }
+  return fallback;
+}
+
 export function preludeLength(lines) {
   if (!Array.isArray(lines) || !lines.length) return 0;
   let firstSig = lines.findIndex((line) => typeof line === 'object' && line?.kind === 'sig');
@@ -900,6 +936,12 @@ export function createDecompilerProvenanceView(query, options = {}) {
   plainTextInput(input, { enterKeyHint: 'go' });
   const rows = [];
   const rowsByOrig = new Map();
+  const patchTitles = new Map();
+  const markPatched = row => {
+    if (!patchTitles.has(row)) patchTitles.set(row, row.title);
+    row.classList.add('patched');
+    row.title = text('書き換えた命令を含む行', 'Line includes a patched instruction');
+  };
   let action = 0;
   let renderSeq = 0;
   let activeOrigIndices = null;
@@ -907,7 +949,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
   let selectedOrigIndices = null;
   let ensureRenderedThrough = null;
   let nextScroll = 'center';
+  const declarations = createDeclarationFold(codeId, text);
   const scrollRowIntoView = (row) => {
+    declarations.reveal(row);
     const block = nextScroll;
     nextScroll = 'center';
     if (!row || typeof row.scrollIntoView !== 'function') return;
@@ -1664,11 +1708,13 @@ export function createDecompilerProvenanceView(query, options = {}) {
       code.replaceChildren();
       rows.length = 0;
       rowsByOrig.clear();
+      patchTitles.clear();
       selectedOrigIndices = null;
       const activeLines = cleanViewOn ? cleanLines : indexedRaw;
       shownLines = activeLines;
       const activePrelude = preludeLength(activeLines);
-      const signature = reading.enabled ? findSignatureLineIndex(activeLines) : -1;
+      const signature = displaySignatureIndex(activeLines, activePrelude);
+      const appendFolded = declarations.prepare(activeLines, signature);
       syncPreludeUi(activePrelude);
       const renderEpoch = ++renderSeq;
       const origIndicesOf = (lineObj) => {
@@ -1781,7 +1827,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         const content = line.kind === 'blank' ? '' : '    '.repeat(Math.max(0, line.indent || 0)) + lineStr;
         const rowClasses = ['ui-pseudocode-line'];
         if (index < activePrelude) rowClasses.push('prelude');
-        const isSig = line.kind === 'sig';
+        const isSig = index === signature || (line.kind === 'sig' && lineStr.trim() !== '{');
         if (isSig) {
           rowClasses.push('is-sig');
           if (fnComment && !commentInserted) {
@@ -1789,7 +1835,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
             commentInserted = true;
           }
         }
-        if (line.kind === 'decl') {
+        if (!isSig && line.kind === 'decl') {
           rowClasses.push('is-decl');
           if (activeLines[index + 1]?.kind !== 'decl') rowClasses.push('is-decl-last');
         }
@@ -1807,7 +1853,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
           if (plain) row.append(plain);
           plainPrelude.push({ row, content, startsInComment, hasTail });
         } else {
-          highlightOpts.isSig = isSig || index === signature;
+          highlightOpts.isSig = isSig;
           highlightOpts.reading = reading.enabled && index >= activePrelude;
           appendHighlighted(row, content, highlightOpts);
           if (notesOn && index >= activePrelude) {
@@ -1819,6 +1865,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
         const mergedOrigIdxs = origIndicesOf(line);
         if (mergedOrigIdxs.length > 0) {
           const primaryOrigIdx = origIdx >= 0 ? origIdx : mergedOrigIdxs[0];
+          if (options.isPatched && sourceAddrsOf(primaryOrigIdx, mergedOrigIdxs).some(options.isPatched)) {
+            markPatched(row);
+          }
           const semanticIdxs = navigation.available
             ? mergedOrigIdxs.filter((oi) => {
               const rawK = sourceLines?.[oi]?.kind ?? line.kind ?? null;
@@ -1880,7 +1929,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
             }
           }
         }
-        container.append(row);
+        if (appendFolded) appendFolded(container, index, row);
+        else container.append(row);
       }
         if (frag) {
           if (late && preludeAnchor) code.insertBefore(frag, preludeAnchor);
@@ -2039,6 +2089,22 @@ export function createDecompilerProvenanceView(query, options = {}) {
     code,
     foldBar,
     navigation,
+    // PR #10217 (pseudocode-light-view.test.mjs): restore the original
+    // C tooltip when a patch goes away. Clear before reapplying so any
+    // contributing address can mark a merged row, regardless of order.
+    refreshPatchMarks: () => {
+      if (destroyed || !options.isPatched) return;
+      for (const [row, title] of patchTitles) {
+        row.classList.remove('patched');
+        row.title = title;
+      }
+      patchTitles.clear();
+      for (const [idx, group] of rowsByOrig) {
+        if (sourceAddrsOf(idx).some(options.isPatched)) {
+          for (const row of group) markPatched(row);
+        }
+      }
+    },
     getCompilableText: () => compilableText,
     setStringAt: (fn, slots) => { if (setStringAtImpl) setStringAtImpl(fn, slots); },
     get tokenHighlight() { return tokenHighlight; },

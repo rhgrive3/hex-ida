@@ -29,12 +29,26 @@ function makeDisposedError() {
   return error;
 }
 
-function makeWorkerFailedError(event, fallback = 'Scan worker failed.') {
-  const message = (event && (event.message || (event.error && event.error.message))) || fallback;
-  const error = event && event.error instanceof Error ? event.error : new Error(message);
-  if (!error.code) error.code = 'WORKER_FAILED';
-  error.workerName = 'scan';
-  return error;
+// REG-POOL-THROWN (interactive-graph.test.mjs): thrown values may
+// lack a prototype or have throwing getters. A second throw here would
+// strand every queued job before the rejection or survivor drain.
+function workerFailureDetails(event) {
+  let cause;
+  try {
+    cause = event?.error;
+    const message = String(cause?.message ?? event?.message ?? cause ?? 'Scan worker failed.');
+    const name = cause?.name;
+    return { cause, message, name:typeof name === 'string' && name ? name : 'Error' };
+  } catch {
+    return { cause, message:'Scan worker failed.', name:'Error' };
+  }
+}
+
+function makeWorkerFailedError(event) {
+  // REG-POOL-DOM (interactive-graph.test.mjs): UnknownError has a
+  // read-only code. Set worker metadata only on an owned Error.
+  const { cause, message, name } = workerFailureDetails(event);
+  return Object.assign(new Error(message, { cause }), { name, code:'WORKER_FAILED', workerName:'scan' });
 }
 
 function requestKey(epoch, requestId) {
@@ -300,16 +314,43 @@ export class ScanWorkerPool {
     return this.maxWorkers;
   }
 
+  _pauseIndexJob(entry, paused) {
+    const job = entry.currentJob;
+    if (!job?.payload.background || job.settled || job.paused === paused) return;
+    job.paused = paused;
+    try { entry.worker.postMessage({ t:'indexPriority', id:job.id, paused }); }
+    catch (error) { this._onWorkerError(entry, { error }); }
+  }
+
+  setIndexPriority(paused) {
+    if (!!this.indexPaused === paused) return;
+    this.indexPaused = paused;
+    for (const entry of [...this._workers]) this._pauseIndexJob(entry, paused);
+    this._pump();
+  }
+
   _pump() {
     if (this.disposed) return;
     const cap = this._effectiveWorkerCap();
 
     while (this._queue.length > 0) {
+      if (this.indexPaused && this._queue[0].payload.background) break;
       let entry = this._findIdleWorker();
       if (!entry) {
-        if (this._workers.size >= cap) break;
-        entry = this._spawnWorker();
-        if (!entry) break;
+        if (this._workers.size < cap) entry = this._spawnWorker();
+        if (!entry) {
+          // REG-POOL-SPAWN (interactive-graph.test.mjs): at capacity or
+          // after a failed spawn, an xref can be waiting on a pool of
+          // parked workers. Drain one chunk to free a slot for that xref.
+          // REG-POOL-MIXED (interactive-graph.test.mjs): a busy foreground
+          // worker can itself be waiting on I/O. Drain at most one index
+          // chunk even if several foreground tasks queue before it finishes.
+          if (this.indexPaused) {
+            const indexing = [...this._workers].filter(w => w.currentJob?.payload.background && !w.currentJob.settled);
+            if (indexing.length && indexing.every(w => w.currentJob.paused)) this._pauseIndexJob(indexing[0], false);
+          }
+          break;
+        }
       }
 
       const job = this._queue.shift();
@@ -343,8 +384,7 @@ export class ScanWorkerPool {
     try {
       worker = this._workerFactory();
     } catch (error) {
-      const failErr = error instanceof Error ? error : new Error(String(error));
-      if (!failErr.code) failErr.code = 'WORKER_FAILED';
+      const failErr = makeWorkerFailedError({ error });
       const hasLiveWorker = [...this._workers].some((entry) => !entry.terminated);
       if (!hasLiveWorker) {
         const queued = this._queue.splice(0, this._queue.length);
@@ -398,8 +438,7 @@ export class ScanWorkerPool {
       entry.busy = false;
       job.workerEntry = null;
       this._terminateWorker(entry);
-      const failErr = error instanceof Error ? error : new Error(String(error));
-      if (!failErr.code) failErr.code = 'WORKER_FAILED';
+      const failErr = makeWorkerFailedError({ error });
       this._settleJobReject(job, failErr);
       this._pump();
     }

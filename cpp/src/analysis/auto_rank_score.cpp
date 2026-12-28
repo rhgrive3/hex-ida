@@ -270,7 +270,7 @@ struct State {
 struct Event { double x[12]; };
 static_assert(sizeof(State)==64 && sizeof(Event)==96);
 enum Stage : U { Evidence,Classify,Seeds,Expand,Scan,Body,Final,Ties,Reasons };
-enum EvidenceKind : U { Constant,Reference,NameHit,OwnerMatch };
+enum EvidenceKind : U { Constant,Reference,NameHit,OwnerMatch,NetworkCall };
 U unique(U (&seen)[3],U id) {
   if(!id) return 3;
   for(U i=0;i<3;++i) {
@@ -288,6 +288,9 @@ double add(State& c,double points) {
 }
 double vote(State& c,double* x) {
   const U kind=x[1];
+  // REG-NETWORK-CALL (tests/wasm-auto-rank.test.mjs): a verified edge
+  // to _send should outrank the 25-point CDBufferLoadRequest name.
+  if(kind==NetworkCall) return add(c,40);
   if(kind==Constant) {
     U nth=unique(c.constants,x[2]);
     return add(c,nth==0?32:nth==1?16:nth==2?8:0);

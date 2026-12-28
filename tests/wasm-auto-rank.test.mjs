@@ -1750,3 +1750,25 @@ test('#10195 prepared stock RTTI keeps implicit vendor and text policies',()=>mo
   assert.equal(expected.length,2);
   assert.deepEqual(collectCxxRttiGoalSeeds(goal,{cxxRtti,rttiGoals}),expected);
 }));
+
+test('REG-NETWORK-CALL: direct API callers beat request labels even when the stub lies outside __text', () => {
+  const names = ['CDBufferLoadRequest', '_send', 'resend', '_objc_msgSend$dataTaskWithRequest:completionHandler:', 'helper'];
+  const addrs = [16n, 4096n, 4100n, 4104n, 4108n];
+  const symbols = { addrs, names, symbolCount:names.length, nameAt:a => names[addrs.indexOf(a)],
+    renames:new Map([[4108n, '_connect']]) };
+  const program = {
+    functionRange:a => ({start:a,end:a+8n}),
+    callersOf:target => target === 4096n ? [{addr:32n,site:36n},{addr:32n,site:32n},{addr:512n,site:516n}]
+      : target === 4104n ? [{addr:48n,site:52n}]
+      : target >= 4100n ? [{addr:64n,site:68n}] : [],
+    calleesOf:() => [], callCountOf:() => 0, statsOf:() => ({total:2,covered:true}),
+  };
+  const input = {strings:[], symbols, program, region:{vmAddr:16n,size:64n}, goal:goalFromPreset('network')};
+  const manual = mode('js', () => rankCandidates(input));
+  assert.deepEqual(manual.candidates.map(c => c.addr), [32n,48n,16n]);
+  assert.equal(manual.candidates[0].reasons.length, 1);
+  assert.deepEqual(manual.candidates[0].reasons[0].detail, { name:'_send', addr:4096n, site:36n });
+  assert.deepEqual(mode('auto', () => rankCandidates({...input, autoWasm:true})), manual);
+  assert.deepEqual(mode('auto', () => rankCandidates(input)), manual);
+  assert.equal(rankCandidates({...input,goal:goalFromPreset('save')}).candidates.length, 0);
+});

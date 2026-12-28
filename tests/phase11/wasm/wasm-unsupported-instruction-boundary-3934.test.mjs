@@ -44,7 +44,7 @@ function moduleWith(bytecode, bodyOffset = 100) {
   const lifted = liftWasmFunctionCore(0, moduleWith([
     0x44,
     0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // f64 immediate
-    0x01, 0x0b,
+    0x01, 0x1a, 0x0b, // nop, drop the float for the void function, end
   ], 200));
 
   assert.equal(lifted.bundles.length, 1);
@@ -53,9 +53,10 @@ function moduleWith(bytecode, bodyOffset = 100) {
 }
 
 {
-  const lifted = liftWasmFunctionCore(0, moduleWith([
-    0x43, 0x01, 0x00, // truncated f32.const immediate
-  ], 300));
+  const truncated = moduleWith([0x43, 0x01, 0x00], 300);
+  assert.throws(() => liftWasmFunctionCore(0, truncated), /wasm-truncated-f32-immediate/);
+  // Also exercise the raw boundary decoder independently of validation.
+  const lifted = liftWasmFunctionCore(0, truncated, { selectTypes: new Map() });
 
   assert.equal(lifted.aggregateCompleteness, 'partial');
   assert.equal(lifted.bundles.length, 1);

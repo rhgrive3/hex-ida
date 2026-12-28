@@ -938,6 +938,146 @@ for (const complete of [false, true]) {
   });
 }
 
+test('REG-INVESTIGATION-MODE: cold and manually warmed discovery both require WASM for automatic scans', async t => {
+  const { InvestigationService } = await import('../js/analysis/investigation-service.js');
+  const { installDemandDrivenAnalysis } = await import('../js/analysis/demand-driven-runtime.js');
+  for (const warm of [false, true]) {
+    const app = createHarnessApp();
+    t.after(() => app.v6.dispose());
+    app.symbols.functionStartsComplete = false;
+    app.symbols.functionDiscovery = null;
+    const modes = [];
+    const unavailable = Object.assign(new Error('discovery unavailable'), { code:'AUTO_WASM_REQUIRED' });
+    app.backend.guessFunctions = async (_id, _limit, _progress, options) => {
+      modes.push(options.autoWasm);
+      if (options.autoWasm) throw unavailable;
+      return { starts:[], complete:true };
+    };
+    let scans = 0;
+    app.backend.scanProgram = async regionId => { scans++; return { regionId }; };
+    installDemandDrivenAnalysis(app);
+    if (warm) await app.ensureFunctions();
+    const manual = app.symbols.functionDiscovery;
+    const service = new InvestigationService(app);
+    await assert.rejects(service.buildProgram({ autoWasm:true }), error => error === unavailable);
+    assert.deepEqual(modes, warm ? [false, true] : [true]);
+    assert.equal(scans, 0);
+    assert.equal(await service.buildProgram({ autoWasm:true, cachedOnly:true }), null);
+    if (warm) {
+      assert.equal(app.symbols.functionDiscovery, manual);
+      assert.equal((await app.ensureFunctions()).functionStartsComplete, true);
+      assert.equal(manual.complete, true);
+      assert.deepEqual(modes, [false, true]);
+    }
+  }
+});
+
+test('REG-INVESTIGATION-MODE: aborting an automatic retry preserves the completed manual discovery', async t => {
+  const { installDemandDrivenAnalysis } = await import('../js/analysis/demand-driven-runtime.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  const started = Promise.withResolvers(), pending = Promise.withResolvers();
+  const controller = new AbortController();
+  let calls = 0;
+  app.backend.guessFunctions = async (_id, _limit, _progress, options) => {
+    calls++;
+    if (!options.autoWasm) return { starts:[], complete:true };
+    started.resolve();
+    return pending.promise;
+  };
+  installDemandDrivenAnalysis(app);
+  await app.ensureFunctions();
+  const manual = app.symbols.functionDiscovery;
+  const retry = app.ensureFunctions(null, { autoWasm:true, signal:controller.signal });
+  await started.promise;
+  assert.equal(app.symbols.functionStartsComplete, true);
+  assert.equal(app.symbols.functionDiscovery, manual);
+  controller.abort();
+  await assert.rejects(retry, { name:'AbortError' });
+  pending.resolve({ starts:[0x1550n], complete:true });
+  await waitTick(0);
+  assert.equal((await app.ensureFunctions()).functionDiscovery, manual);
+  assert.equal(manual.complete, true);
+  assert.equal(app.symbols.functionCount, 4);
+  assert.equal(calls, 2);
+  app.backend.guessFunctions = async () => ({ starts:[], complete:false });
+  await assert.rejects(app.ensureFunctions(null, { autoWasm:true }), { code:'FUNCTION_DISCOVERY_INCOMPLETE' });
+  assert.equal(app.symbols.functionDiscovery, manual);
+  assert.equal(app.symbols.functionStartsComplete, true);
+  app.backend.guessFunctions = async () => ({ starts:[], complete:true });
+  await app.ensureFunctions(null, { autoWasm:true });
+  assert.equal(app.symbols.functionDiscovery.autoWasm, true);
+  assert.equal(app.symbols.functionDiscovery.complete, true);
+});
+
+test('REG-DISCOVERY-REPLAY: count known starts once and still scan on a real cap', async t => {
+  const { InvestigationService } = await import('../js/analysis/investigation-service.js');
+  const { installDemandDrivenAnalysis } = await import('../js/analysis/demand-driven-runtime.js');
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  for (const route of ['investigation', 'shared', 'app']) {
+    const app = createHarnessApp();
+    t.after(() => app.v6.dispose());
+    app.recoverRangeAppleMetadata = async () => {};
+    const limits = [];
+    let scans = 0;
+    app.backend.guessFunctions = async (_id, limit, _progress, options) => {
+      limits.push(limit);
+      return options.autoWasm
+        ? { starts:app.symbols.funcs, capped:true, complete:false, truncationReason:'function-start-cap-reached' }
+        : { starts:[], complete:true };
+    };
+    app.backend.scanProgram = async regionId => { scans++; return { regionId }; };
+    installDemandDrivenAnalysis(app);
+    if (route === 'shared') installSharedAppArtifacts(app);
+    await app.ensureFunctions();
+    const manual = app.symbols.functionDiscovery;
+    const program = route === 'investigation'
+      ? await new InvestigationService(app).buildProgram({ autoWasm:true })
+      : await app.ensureProgram({ autoWasm:true });
+    assert.deepEqual(limits, [399996, 400000], route);
+    assert.equal(scans, 1, route);
+    assert.equal(program.completeness.complete, false, route);
+    assert.ok(program.completeness.reasons.includes('function-discovery-incomplete'), route);
+    assert.equal(app.symbols.functionDiscovery, manual, route);
+    assert.equal(app.symbols.functionStartsComplete, true, route);
+  }
+});
+
+test('REG-DISCOVERY-REPLAY: replay allowance cannot admit excess new starts', async t => {
+  const { installDemandDrivenAnalysis } = await import('../js/analysis/demand-driven-runtime.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  // Model a nearly full multi-section file with four known starts in this region.
+  Object.defineProperty(app.symbols, 'functionCount', { value:399999 });
+  const limits = [];
+  app.backend.guessFunctions = async (_id, limit, _progress, options) => {
+    limits.push(limit);
+    return { starts:options.autoWasm ? [0x1000n, 0x1100n, 0x1400n, 0x1500n] : [], complete:true };
+  };
+  installDemandDrivenAnalysis(app);
+  await app.ensureFunctions();
+  await assert.rejects(app.ensureFunctions(null, { autoWasm:true }), {
+    code:'FUNCTION_DISCOVERY_INCOMPLETE', reasons:['function-global-budget:text'],
+  });
+  assert.deepEqual(limits, [1, 5]);
+  assert.deepEqual([...app.symbols.funcs], [0x1000n, 0x1100n, 0x1200n, 0x1300n, 0x1400n]);
+});
+
+test('REG-INVESTIGATION-MODE: manual discovery during a scan cannot certify an automatic index', async t => {
+  const { InvestigationService } = await import('../js/analysis/investigation-service.js');
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  app.symbols.functionStartsComplete = true;
+  app.symbols.functionDiscovery = { complete:true, autoWasm:true };
+  app.backend.scanProgram = async regionId => {
+    app.symbols.functionDiscovery = { complete:true, autoWasm:false };
+    return { regionId };
+  };
+  const service = new InvestigationService(app);
+  await assert.rejects(service.buildProgram({ autoWasm:true }), { code:'AUTO_WASM_REQUIRED' });
+  assert.equal(await service.buildProgram({ autoWasm:true, cachedOnly:true }), null);
+});
+
 test('REG-INVESTIGATION-MODE: a warm manual program cannot satisfy automatic indexing', async t => {
   const { InvestigationService } = await import('../js/analysis/investigation-service.js');
   const app = createHarnessApp();
@@ -1022,6 +1162,49 @@ test('REG-10194-GRAPH: a symbol refinement during automatic indexing retries onl
     assert.equal(stages.callgraph.status, persistent ? 'error' : 'done');
     assert.equal(attempts, persistent ? 4 : 2);
     if (!persistent) assert.equal(stages.callgraph.callCount, 17);
+  }
+});
+
+test('REG-DISCOVERY-OWNER: staged graph retries discovery on the replacement index only for the same artifact', async t => {
+  const { installDemandDrivenAnalysis } = await import('../js/analysis/demand-driven-runtime.js');
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  for (const change of ['symbols', 'slice', 'file', 'abort']) {
+    const app = createHarnessApp();
+    t.after(() => app.v6.dispose());
+    app.recoverRangeAppleMetadata = async () => {};
+    const old = app.symbols, pending = Promise.withResolvers(), started = Promise.withResolvers();
+    let discoveries = 0, scans = 0;
+    app.backend.guessFunctions = async (_id, _limit, _progress, options) => {
+      assert.equal(options.autoWasm, true);
+      if (++discoveries > 1) return { starts:[0x1500n], complete:true };
+      started.resolve();
+      return pending.promise;
+    };
+    app.backend.scanProgram = async regionId => { scans++; return { regionId }; };
+    installDemandDrivenAnalysis(app);
+    installSharedAppArtifacts(app);
+    const controller = new AbortController();
+    const full = app._buildV6AutoProviders(1, 0).indexCallGraph({ signal:controller.signal });
+    await started.promise;
+    app.symbols = new SymbolIndex({ funcs:[0x1000n], regions:app.store.get('regions') });
+    if (change === 'slice') app.store.set({ sliceIndex:1 });
+    if (change === 'file') app.store.set({ file:{ name:'replacement' } });
+    if (change === 'abort') controller.abort();
+    pending.resolve({ starts:[0x1400n], complete:true });
+    const result = change === 'file' ? await assert.rejects(full, /stale function discovery/) : await full;
+    assert.equal(old.functionCount, 4);
+    if (change === 'symbols') {
+      assert.equal(discoveries, 2);
+      assert.equal(scans, 1);
+      assert.equal(result.functionCount, 2);
+      assert.equal(app.program.symbols, app.symbols);
+      assert.deepEqual(Array.from(app.symbols.funcs), [0x1000n, 0x1500n]);
+    } else {
+      assert.equal(discoveries, 1);
+      assert.equal(scans, 0);
+      if (change !== 'file') assert.equal(result, null);
+      assert.ok(!app.program);
+    }
   }
 });
 
@@ -1172,6 +1355,9 @@ test('REG-10218: a summary without a program needs proof of an automatic scan', 
 test('REG-10218: importing an old delta preserves verified live goals on save and reopen', async t => {
   const sha256 = 'a'.repeat(64);
   const app = createHarnessApp({ sha256 });
+  app.notes = new NoteStore('import-summary', [], { memoryOnly:true });
+  app._undoStack = [];
+  app._redoStack = [];
   t.after(() => app.v6.dispose());
   app.ensureStrings = async () => [];
   app.ensureProgram = async () => ({ __hexAutoWasm:true, callCount:3, refCount:0 });
@@ -1196,4 +1382,42 @@ test('REG-10218: importing an old delta preserves verified live goals on save an
   assert.equal(restored.stages.goals.count, 1);
   assert.deepEqual(restored.goalCandidatesSummary.map(c => c.name), ['live']);
   assert.deepEqual(reopened.stagedGoalCandidates.map(c => c.name), ['live']);
+});
+
+test('REG-RESUME-MODE: automatic graphs rescan unmarked sessions but preserve a known source on rebuild', async t => {
+  const { applyAppAnalysisState, captureAppAnalysisState } = await import('../js/cache/analysis-resume.js');
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const { mergeProgramScans, ProgramIndex } = await import('../js/program.js');
+  const inherited = mergeProgramScans([], Object.create({ autoWasm:true }));
+  assert.equal(Object.hasOwn(inherited, '__hexAutoWasm'), false);
+  const manualOrder = mergeProgramScans([], { autoWasm:true });
+  assert.equal(new ProgramIndex(manualOrder).__hexAutoWasm, false);
+  for (const route of ['app', 'staged', 'shared']) {
+    const app = createHarnessApp();
+    t.after(() => app.v6.dispose());
+    const scans = [];
+    app.symbols.functionStartsComplete = true;
+    app.ensureFunctions = async () => app.symbols;
+    app.recoverRangeAppleMetadata = async () => {};
+    app.backend.scanProgram = async (regionId, observer, options) => {
+      scans.push(options.autoWasm === true);
+      return { regionId, callCount:1, callFrom:BigUint64Array.of(0x1004n), callTo:BigUint64Array.of(0x1200n) };
+    };
+    await app.ensureProgram();
+    const session = structuredClone(captureAppAnalysisState(app, ['programScan','programKey']));
+    assert.equal(applyAppAnalysisState(app,session), true);
+    assert.notEqual(app.program.__hexAutoWasm, true);
+    if (route === 'shared') installSharedAppArtifacts(app);
+    if (route === 'app') await app.ensureProgram({autoWasm:true});
+    else await app._buildV6AutoProviders(1,0).indexCallGraph();
+    assert.deepEqual(scans,[false,true],route);
+    assert.equal(app.program.__hexAutoWasm,true,route);
+    if (route === 'app') {
+      app.symbols.addFunctions([0x1600n]);
+      await app.ensureProgram();
+      assert.equal(app.program.__hexAutoWasm,true,'the rescanned graph is still automatic');
+      await app.ensureProgram({autoWasm:true});
+      assert.deepEqual(scans,[false,true]);
+    }
+  }
 });

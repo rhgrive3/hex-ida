@@ -229,3 +229,21 @@ test('REG-STAGE1-LIVE: page-local headers never cross the bridge, repeated remot
   assert.equal(invalid([1,0,0,8,0,4,8,0]),null); // source outside page
   assert.deepEqual(state,new Uint32Array(100));
 });
+
+test('REG-INTERACTIVE-GRAPH: a paused scan worker wakes on cancellation and ignores obsolete control messages', async () => {
+  for (const cancel of [true, false]) {
+    const { context, reply, progress } = worker('scan-worker.js');
+    const send = data => context.onmessage({ data });
+    send({ t:'scanStage1', id:7, requestId:42, epoch:1, autoWasm:true, background:true, ...fixture() });
+    send({ t:'indexPriority', id:7, paused:true });
+    send({ t:'indexPriority', id:6, paused:false });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(progress, []);
+    if (cancel) send({ t:'cancel', id:7, epoch:1, requestId:42 });
+    else send({ t:'indexPriority', id:7, paused:false });
+    const result = await reply;
+    assert.equal(result.cancelled, cancel);
+    if (cancel) assert.deepEqual(progress, []);
+    else assert.deepEqual([...result.loopKillAddrs], [base + 4n, base + 28n]);
+  }
+});

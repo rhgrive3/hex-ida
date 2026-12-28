@@ -2462,25 +2462,55 @@ function splitExprCommentAffixes(raw) {
   };
 }
 
+// #10216 (c-output-closure-review-fixes.test.mjs): scanning each pair
+// separately is quadratic and 128 pairs around (d & 1) used up the
+// rewrite depth before the required __hex_f64_to_u64 conversion.
+// Only the minimum depth across the interior encloses the whole expression:
+// ((a) | (b)) has one enclosing pair, despite two opens and closes.
+function enclosingParenBounds(s) {
+  // Preserve the exact spacing on each side, including asymmetric padding.
+  let start = 0;
+  let end = s.length;
+  let pairs = 0;
+  while (start < end) {
+    while (start < end && /\s/.test(s[start])) start++;
+    while (start < end && /\s/.test(s[end - 1])) end--;
+    if (s[start] !== '(' || s[end - 1] !== ')') break;
+    start++;
+    end--;
+    pairs++;
+  }
+  if (!pairs) return null;
+  let depth = pairs;
+  let enclosing = pairs;
+  for (let i = start; i < end; i++) {
+    const ch = s[i];
+    if (ch === '"' || ch === "'") { i = skipQuoted(s, i); continue; }
+    if (ch === '/' && s[i + 1] === '*') { i = skipBlockComment(s, i); continue; }
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (!depth) return null;
+      enclosing = Math.min(enclosing, depth);
+    }
+  }
+  if (depth !== pairs) return null;
+  // Back up over any sibling operands mistaken for wrappers at the edges.
+  while (pairs > enclosing) {
+    start = s.lastIndexOf('(', start - 1);
+    end = s.indexOf(')', end) + 1;
+    pairs--;
+  }
+  return { start, end };
+}
+
 function stripOuterParens(text) {
   let s = splitExprCommentAffixes(text).core;
-  while (s.startsWith('(') && s.endsWith(')')) {
-    let depth = 0;
-    let wrapsAll = true;
-    for (let i = 0; i < s.length; i++) {
-      const ch = s[i];
-      if (ch === '"' || ch === "'") { i = skipQuoted(s, i); continue; }
-      if (ch === '/' && s[i + 1] === '*') { i = skipBlockComment(s, i); continue; }
-      if (ch === '(') depth++;
-      else if (ch === ')') {
-        depth--;
-        if (depth === 0 && i < s.length - 1) { wrapsAll = false; break; }
-      }
-    }
-    if (!wrapsAll) break;
-    s = splitExprCommentAffixes(s.slice(1, -1)).core;
+  for (;;) {
+    const bounds = enclosingParenBounds(s);
+    if (!bounds) return s;
+    s = splitExprCommentAffixes(s.slice(bounds.start, bounds.end)).core;
   }
-  return s;
 }
 
 function findTopLevelTernary(expr) {
@@ -3135,12 +3165,15 @@ function rewriteParenthesizedSubexprs(text, transform) {
     if (ch === '(') {
       const closeIdx = findMatchingDelimRaw(text, i, '(', ')');
       if (closeIdx > i) {
-        const inner = text.slice(i + 1, closeIdx);
+        const bounds = enclosingParenBounds(text.slice(i + 1, closeIdx));
+        const start = bounds ? i + 1 + bounds.start : i + 1;
+        const end = bounds ? i + 1 + bounds.end : closeIdx;
+        const inner = text.slice(start, end);
         const parts = splitCallArgs(inner);
         const rewritten = parts.length > 1
           ? parts.map((p) => transform(p)).join(',')
           : transform(inner);
-        out += `(${rewritten})`;
+        out += text.slice(i, start) + rewritten + text.slice(end, closeIdx + 1);
         i = closeIdx + 1;
         prevNonWs = ')';
         continue;

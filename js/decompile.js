@@ -24,7 +24,7 @@ import { autoWasmRequired } from './core/wasm-auto-batch.js';
 import { cleanupBatchWasm, mergeLayoutsWasm, liftHintWasm, unshownWasm } from './decompiler/ida-batch-wasm.js';
 import { liftReexecutableLines } from './decompiler/ida-style.js';
 import { extractInferredParamStructs, mergeInferredStructLayouts } from './decompiler/ida-pointers.js';
-import { applyWasmUserOverlay, hasOverlayWork, nativeOverlayOptions } from './decompiler/wasm-user-overlay.js';
+import { displayAliases, applyWasmUserOverlay, hasOverlayWork, nativeOverlayOptions } from './decompiler/wasm-user-overlay.js';
 import { blocksWithoutDirectEntry } from './expr.js';
 import { knownCallSignature } from './decompiler/call-prototypes.js';
 import { liftArm64ControlEffects } from './targets/architecture/arm64/effects/control.js';
@@ -416,7 +416,7 @@ export function normalizeStackSlotAliases(inputLines, options = {}) {
 
 // REG-IDA-LIFT-DECISION: use the same bounded scanner for automatic output
 // and the stack-frame compatibility route. Forced JS remains a parity oracle.
-function shouldLift(text,options) {
+function liftDecision(text,options) {
   const native=liftHintWasm([text],false,options);
   if (native!=null) return native;
   if (options?.autoWasm) autoWasmRequired('ida_lift','hex_ida_cleanup');
@@ -586,7 +586,9 @@ function tryWasmDecompile(model, opts) {
     opts = { ...opts, cxxEvidence: null };
   }
   const overlay = nativeOverlayOptions(opts,baseAddr);
-  const overlayActive = hasOverlayWork(overlay);
+  // #10212 (decompile-engine-field): a variable on a different IMP
+  // must not disable the two-register projection that evaluates the load.
+  const overlayActive = hasOverlayWork(overlay, opts?.objcVoidMethod ? baseAddr : null);
   const pointerSizeBytes = isArm64Ilp32 ? 4 : 8;
   const wasmArgs = {
     autoWasm: !!opts?.autoWasm,
@@ -608,7 +610,13 @@ function tryWasmDecompile(model, opts) {
     objcVoidMethod: opts?.objcVoidMethod === true,
     dwarfLinkedGpCalls: opts?.allowLinkedStorageDisplay === true ? opts?.dwarfLinkedGpCalls ?? null : null,
     dwarfGlobals: opts?.dwarfGlobals ?? model?.dwarfGlobals ?? null,
-    userOverlayOpts: overlayActive ? overlay : null,
+    // #10212 (decompile-engine-field): #10208's two-register flag
+    // requires an empty overlay. Otherwise carry the verified IMP through
+    // the native context even if a rename belongs to another function.
+    userOverlayOpts: (model?.objcDisplaySlots?.length || model?.objcMethod) && opts?.globalDataDisplay &&
+        (!opts?.objcVoidMethod || overlayActive)
+      ? { ...(overlayActive ? overlay : {}), objcDisplaySlots:model.objcDisplaySlots, objcMethod:model.objcMethod }
+      : overlayActive ? overlay : null,
     // REG-AUTO-OBJC-C (issue-bainary-L6-decompiler.test.mjs): -[Foo count]
     // produces valid native C without an id typedef. Opt into that output
     // only for complete method names when automatic mode has no override.
@@ -650,11 +658,11 @@ function tryWasmDecompile(model, opts) {
   let finalPseudocode = wasmRes.pseudocode;
   let finalLines = wasmRes.lines;
   let finalSourceMap = wasmRes.sourceMap;
-  if (
-    opts?.preserveRegisterLevel !== true
+  const lift = opts?.preserveRegisterLevel !== true
     && typeof wasmRes.pseudocode === 'string'
-    && shouldLift(wasmRes.pseudocode,opts)
-  ) {
+    && liftDecision(wasmRes.pseudocode,opts);
+  if (lift === 'work-budget') skippedStyle = lift;
+  if (lift === true) {
     try {
       const inputLines = Array.isArray(wasmRes.lines) && wasmRes.lines.length > 0
         ? wasmRes.lines
@@ -706,7 +714,8 @@ function tryWasmDecompile(model, opts) {
   const partial = Boolean(wasmRes.partial);
   const completeness = wasmRes.completeness || (partial ? 'partial' : 'complete');
   const lossFlags = wasmRes.lossFlags ?? 0;
-  const warnings = lossReasons.length > 0 ? lossReasons.slice() : [];
+  const warnings = lossReasons.map(reason => reason === 'unknown-call-arguments' && wasmRes.uncertainCallPc != null
+    ? reason + ':0x' + wasmRes.uncertainCallPc.toString(16).toUpperCase() : reason);
   if (skippedStyle) warnings.push('wasm-style-skipped:' + skippedStyle);
   if (isArm64Ilp32 && !warnings.includes('arm64_32_ilp32_pointer_width:4')) {
     warnings.push('arm64_32_ilp32_pointer_width:4');
@@ -731,7 +740,9 @@ function tryWasmDecompile(model, opts) {
   if (overlayActive && !wasmRes.userContextApplied) {
     if (opts?.autoWasm) autoWasmRequired('user_context','native_overlay');
     return {
-      result: applyWasmUserOverlay(baseOut, { ...opts, arch, addr: baseAddr, name: funcName }),
+      result: applyWasmUserOverlay(baseOut, {
+        ...opts, arch, addr: baseAddr, name: funcName, objcMethod:wasmArgs.userOverlayOpts?.objcMethod,
+      }),
       fallbackReason: null,
     };
   }
@@ -1037,6 +1048,13 @@ export function decompile(model, opts = {}) {
  * calls, so splitting them never changes the output.
  */
 export function tryDecompileFastPath(model, opts = {}) {
+  const aliases = displayAliases(opts, model);
+  const fast = decompileFast(model, aliases?.options ?? opts);
+  if (aliases && fast.result) fast.result = aliases.project(fast.result);
+  return fast;
+}
+
+function decompileFast(model, opts) {
   const canonical = canonicalSnapshot(model);
   if (canonical) {
     recordFallback('decompile_result:canonical');
@@ -1059,6 +1077,12 @@ export function tryDecompileFastPath(model, opts = {}) {
 
 /** The second half of `decompile()`: the JS decompiler after the fast path declined. */
 export function decompileJsFallback(model, opts = {}, fallbackReason = null) {
+  const aliases = displayAliases(opts, model);
+  const result = decompileFallback(model, aliases?.options ?? opts, fallbackReason);
+  return aliases ? aliases.project(result) : result;
+}
+
+function decompileFallback(model, opts, fallbackReason) {
   if (opts?.autoWasm) autoWasmRequired('decompile',fallbackReason ?? 'js_fallback');
   recordFallback('decompile_result:js');
   let jsRes;

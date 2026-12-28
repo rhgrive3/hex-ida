@@ -3,6 +3,7 @@ import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../anal
 import { buildOverlay } from '../../narrate.js';
 import { getEngineMode, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
 import { decompile, extractArm64Words } from '../../decompile.js';
+import { displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
 import { signedLowReturnWidth } from '../../decompiler/linked-arm64-display.js';
 import { decompileOffThread, isReducedDecompileResult } from '../../platform/decompile-rpc.js';
 import { irFor } from '../../ir.js';
@@ -13,6 +14,7 @@ import { withCxxReturnedMemberPreference } from './cxx-semantic-preference.js';
 import { jevShortlist } from '../../pinpoint.js';
 import { buildCTranslationUnit } from './translation-unit.js';
 import { inferFunctionTypes, objcDeclaration, objcDisplaySignature } from '../../types.js';
+import { loadDataSlots } from '../../decompiler/data-slots.js';
 import { resolveABIPlugin } from '../../targets/abi/index.js';
 import { riscvAbiFromElfFlags } from '../../targets/abi/riscv-lp64.js';
 import { X86_SEMANTIC_FUNCTION_MAX_DECODE_BYTES } from '../../targets/architecture/x86_64/semantic-function-contract.js';
@@ -419,23 +421,6 @@ function linkedDwarfCallEvidence(app, address, insns) {
     if (++count === 32) break;
   }
   return count ? entries : null;
-}
-
-function hasUserFuncNotesOverlay(notes, address) {
-  if (!notes || address == null) return false;
-  let decPrefix = null;
-  try { decPrefix = BigInt(address).toString() + ':'; } catch { decPrefix = null; }
-  if (decPrefix && notes.vars instanceof Map) {
-    for (const k of notes.vars.keys()) {
-      if (typeof k === 'string' && k.startsWith(decPrefix)) return true;
-    }
-  }
-  if (decPrefix && notes.types instanceof Map) {
-    for (const k of notes.types.keys()) {
-      if (typeof k === 'string' && k.startsWith(decPrefix)) return true;
-    }
-  }
-  return false;
 }
 
 function notesOverlayCacheKey(notes) {
@@ -1365,6 +1350,47 @@ function pageOf(page = {}) {
   };
 }
 
+// REG-MACHO-DATA-XREF (tests/phase7/issue-3882-analysis-query-xrefs-continuation.test.mjs).
+// Keep pointer slots out of caller counts. Merge before paging so a call at
+// 0x1100 followed by a table slot at 0x4000 exposes both on one-row pages.
+export async function programXrefRows(app, program, address, cap, signal, autoWasm = false) {
+  const refs = program.refSitesTo?.(address, 1n, cap) || [];
+  const calls = program.callSitesTo?.(address, cap) || [];
+  // #10217 (issue-3882-analysis-query-xrefs-continuation.test.mjs): keep
+  // known code sites on optional lookup failure. An explicit automatic
+  // request must still receive the original AUTO_WASM_REQUIRED error.
+  let pointers = null;
+  let pointerScanFailed = false;
+  try {
+    pointers = await app.backend?.dataReferencesTo?.(address, app.store?.get?.('sliceIndex'), cap, signal);
+  } catch (error) {
+    throwIfAborted(signal);
+    if (error?.name === 'AbortError' || error?.stale || error?.name === 'AnalysisSnapshotStaleError' ||
+        error?.code === 'analysis-snapshot-stale' || error?.code === 'ANALYSIS_SNAPSHOT_STALE') throw error;
+    if (autoWasm === true) {
+      if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
+      // #10217: the platform worker sends only the message (for example
+      // AUTO_WASM_REQUIRED: function_metadata). Restore its error code.
+      if (/^AUTO_WASM_REQUIRED(?::|$)/.test(error?.message)) {
+        throw Object.assign(new Error(error.message, { cause:error }), { code:'AUTO_WASM_REQUIRED' });
+      }
+    }
+    pointerScanFailed = true;
+    recordFallback('app-adapter:data-references-unavailable');
+  }
+  const rows = [
+    ...Array.from(refs, x => ({ kind:'reference', site:x.site, target:x.target, refKind:x.kind ?? null })),
+    ...Array.from(calls, x => ({ kind:'call', site:x.site, target:address, caller:x.caller ?? null })),
+    ...Array.from(pointers?.sites || [], site => ({ kind:'data-pointer', site, target:address })),
+  ].sort((a,b) => BigInt(a.site) < BigInt(b.site) ? -1 : BigInt(a.site) > BigInt(b.site) ? 1 : 0);
+  const queryLimited = refs.queryLimited === true || calls.queryLimited === true || pointers?.queryLimited === true;
+  const complete = !pointerScanFailed && refs.complete !== false && calls.complete !== false && pointers?.complete !== false && !queryLimited;
+  const reason = refs.incompleteReason ?? calls.incompleteReason ?? (queryLimited ? 'query-limit'
+    : pointerScanFailed ? 'data-references-unavailable'
+    : pointers?.complete === false ? 'data-references-incomplete' : null);
+  return { rows, queryLimited, complete, reason, pointersAvailable:pointers != null, pointerScanFailed };
+}
+
 function cumulativePageLimit(offset, limit) {
   return offset > Number.MAX_SAFE_INTEGER - limit ? null : offset + limit;
 }
@@ -1934,6 +1960,34 @@ function installRoutes(app, directFetch) {
     if (typeof app._reinstallPresentationWrapper === 'function') {
       app._reinstallPresentationWrapper();
     }
+  }
+}
+
+// REG-SELREF (decompile-engine-field): read only complete slot candidates.
+// The IR call snapshot decides whether X1 actually loads a selector.
+async function objcSlotsForDisplay(app, model, signal) {
+  const file = app?.backend?.file ?? storeValue(app, 'file');
+  const slice = Number(storeValue(app, 'sliceIndex') ?? 0);
+  if (typeof file?.slice !== 'function' || !Number.isSafeInteger(slice) || slice < 0 ||
+      !Array.isArray(model?.addressRefs)) return null;
+  if (!model.calls?.length && model.instructions?.at(-1)?.mn !== 'b') return null;
+  const addresses = new Set();
+  for (const ref of model.addressRefs) {
+    if (typeof ref?.addr === 'bigint' && !ref.value?.partial && !ref.value?.page)
+      addresses.add(ref.addr);
+    if (addresses.size >= 32) break;
+  }
+  if (!addresses.size) return null;
+  try {
+    const slots = await loadDataSlots(file, slice, addresses, {signal});
+    throwIfAborted(signal);
+    // Leave oversized and unaligned entries as ordinary memory loads.
+    return [...slots.values()].filter(slot => !(slot.address & 7n) && slot.name.length < 128 &&
+      (slot.kind === 'selector' || slot.kind === 'cfstring'));
+  } catch (error) {
+    throwIfAborted(signal);
+    if (error?.name === 'AbortError') throw error;
+    return null;
   }
 }
 
@@ -2548,28 +2602,39 @@ export function createAppAnalysisQueryAdapter(app) {
 
     async xrefs(_snapshot, id, page = {}, options = {}) {
       const address = addressOf(id);
-      if (address == null || typeof app?.ensureProgram !== 'function') return unsupported(id, 'program-index-unavailable');
-      const program = await app.ensureProgram({ signal:options.signal ?? null, onProgress:options.onProgress, priority:options.priority, budget:options.budget });
-      if (!program) return unsupported(id, 'program-index-unavailable');
-      if (program.graphCompleteness && (!program.graphCompleteness.supported || program.graphCompleteness.unsupported)) {
-        return unsupported(id, program.graphCompleteness.reasons?.[0] || program.queryIncompleteReason || 'unsupported-program-analysis');
-      }
-      if (program.unsupported) {
-        return unsupported(id, program.queryIncompleteReason || 'unsupported-program-analysis');
+      if (address == null) return unsupported(id, 'program-index-unavailable');
+      // REG-CALLS-TABLE (issue-3882-analysis-query-xrefs-continuation.test.mjs):
+      // keep table slots visible even behind a full page of code sites, without
+      // starting another code scan when the published call index is partial.
+      const tablesOnly = page?.dataPointersOnly === true;
+      let program;
+      if (tablesOnly) {
+        if (typeof app?.backend?.dataReferencesTo !== 'function') return unsupportedPage(id, page, 'data-references-unavailable');
+        program = {};
+      } else {
+        if (typeof app?.ensureProgram !== 'function') return unsupported(id, 'program-index-unavailable');
+        program = await app.ensureProgram({ signal:options.signal ?? null, onProgress:options.onProgress, priority:options.priority, budget:options.budget });
+        if (!program) return unsupported(id, 'program-index-unavailable');
+        if (program.graphCompleteness && (!program.graphCompleteness.supported || program.graphCompleteness.unsupported)) {
+          return unsupported(id, program.graphCompleteness.reasons?.[0] || program.queryIncompleteReason || 'unsupported-program-analysis');
+        }
+        if (program.unsupported) {
+          return unsupported(id, program.queryIncompleteReason || 'unsupported-program-analysis');
+        }
       }
       const { offset, limit } = pageOf(page);
       const cap = cumulativePageLimit(offset, limit);
       if (cap == null) return unsupportedPage(id, page, 'page-range-overflow');
-      const refs = program.refSitesTo?.(address, 1n, cap) || [];
-      const calls = program.callSitesTo?.(address, cap) || [];
-      const rows = [
-        ...Array.from(refs).map((x) => ({ kind:'reference', site:x.site, target:x.target, refKind:x.kind ?? null })),
-        ...Array.from(calls).map((x) => ({ kind:'call', site:x.site, target:address, caller:x.caller ?? null })),
-      ].sort((a, b) => BigInt(a.site) < BigInt(b.site) ? -1 : BigInt(a.site) > BigInt(b.site) ? 1 : 0);
-      const queryLimited = refs.queryLimited === true || calls.queryLimited === true;
-      const complete = refs.complete !== false && calls.complete !== false && !queryLimited;
+      const { rows, queryLimited, complete, reason, pointersAvailable, pointerScanFailed } =
+        await programXrefRows(app, program, address, cap, options.signal, options.autoWasm);
+      // REG-CALLS-TABLE (#10217): warn about a failed lookup in the Calls
+      // card, but stay quiet when this file has no data-reference provider.
+      if (tablesOnly && !pointersAvailable) {
+        return unsupportedPage(id, page, pointerScanFailed ? 'data-references-failed' : 'data-references-unavailable');
+      }
       const result = paged(rows, page, complete ? 'complete' : 'partial', {
-        reason:refs.incompleteReason ?? calls.incompleteReason ?? (queryLimited ? 'query-limit' : null),
+        reason,
+        ...(tablesOnly ? { scope:'data-pointers' } : {}),
         ...(queryLimited ? { truncationReason:'query-limit' } : {}),
       });
       if (queryLimited && result.page.next == null && rows.length >= result.page.offset) {
@@ -2680,7 +2745,7 @@ export function createAppAnalysisQueryAdapter(app) {
       let displayDeclaration = null;
       const publish = (value, completeness = null, status = {}) => {
         const { value:published, withheld, unexpected } = publicDecompilerProjection(
-          displayDeclaration ? objcDisplaySignature(value, displayDeclaration) : value,
+          displayDeclaration?.types ? objcDisplaySignature(value, displayDeclaration) : value,
         );
         const valueCompleteness = completenessOf(value, 'complete');
         const baseCompleteness = completeness != null
@@ -2778,7 +2843,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const fallbackProto = address == null ? null : (app?.symbols?.functionPrototypeAt?.(address) ?? null);
       const functionPrototype = address == null ? null : resolveUserFunctionPrototype(app?.notes?.types, address, fallbackProto);
       if (globalDisplay && !functionPrototype && !startPatchSize && address != null && requestedObjcSyntax !== 'c') {
-        displayDeclaration = objcDeclaration(app, address);
+        displayDeclaration = objcDeclaration(app, address, {allowReturnOnly:true});
       }
       // REG-OBJC-VOID-IMP (global-data-display.test.mjs): a cached integer
       // signature can predate the method index. Only a unique, verified IMP
@@ -2789,8 +2854,19 @@ export function createAppAnalysisQueryAdapter(app) {
         && displayDeclaration.name === app?.symbols?.nameAt?.(address)
         && !hasUserFuncNotesOverlay(app?.notes, address);
       let rebuildCacheMeta = null;
+      // REG-OBJC-DISPATCH: an earlier machine-width projection may
+      // predate the IMP index (decompile-engine-field.test.mjs).
+      // #10212 (decompile-engine-field): renaming a3 on setValue:
+      // changes its spelling only. Keep the verified IMP return and X2
+      // while respecting explicit type overrides.
+      const methodName = globalDisplay && address != null && !startPatchSize && requestedObjcSyntax !== 'c' &&
+        result?.value?.model?.startAddress === address && !hasUserFuncNotesOverlay({types:app?.notes?.types}, address)
+        ? app?.symbols?.nameAt?.(address) : null;
+      const voidTwoRegisterMethod = displayDeclaration?.returnType === 'void' && displayDeclaration.types?.length === 2;
+      const methodDisplay = /^[-+]\[.+ .+\]$/.test(methodName ?? '');
       if (
         cachedDecompiler
+        && !methodDisplay
         && (
           requestedObjcSyntax == null
           || normalizeObjcSyntax(cachedDecompiler.objcSyntax) === requestedObjcSyntax
@@ -2805,7 +2881,14 @@ export function createAppAnalysisQueryAdapter(app) {
           && result?.status?.producer !== 'canonical-semantic-function'
           && (cachedDecompiler.engine === 'js' || /\bunk_|__hex_unk_/.test(String(cachedDecompiler.pseudocode ?? '')));
         if (!objcVoidMethod && !wantsStorageDisplay && !wantsGlobalDisplay && !shouldBypassCachedDecompiler(app, result, address, cachedDecompiler)) {
-          return publish(cachedDecompiler, result.status?.completeness, functionStatus);
+          // REG-DISPLAY-RENAME (decompile-engine-field): restored notes can
+          // rename a callee while its caller still has a cached, exportable body.
+          const aliases = globalDisplay && displayAliases({
+            globalDataDisplay:true, addr:address, name:cachedDecompiler.name, notes:app?.notes,
+            originalNameAt:a => app?.symbols?.originalExact?.(a)?.name,
+          }, result.value.model);
+          return publish(aliases ? aliases.project(cachedDecompiler) : cachedDecompiler,
+            result.status?.completeness, functionStatus);
         }
         const liveEpoch = app?._livePropagationEpoch ?? 0;
         const symGen = app?.symbols?.gen ?? 0;
@@ -2860,7 +2943,11 @@ export function createAppAnalysisQueryAdapter(app) {
       const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
         ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${globalDisplay}|${displayDeclaration?.encoding ?? ''}|${objcVoidMethod}|${postCxxKey}`
         : null;
-      const decCache = app ? (app.__hexDecompileCache ||= new Map()) : null;
+      // #10212 (decompile-engine-field): plain Maps have no revision.
+      // A cached IMP from before a rename must not hide the new spelling.
+      const unversionedNotes = displayDeclaration && app?.notes?._revCounter == null &&
+        hasUserFuncNotesOverlay(app?.notes, address);
+      const decCache = app && !unversionedNotes ? (app.__hexDecompileCache ||= new Map()) : null;
       if (cacheKey && decCache?.has(cacheKey)) {
         const cached = decCache.get(cacheKey);
         decCache.delete(cacheKey);
@@ -2872,7 +2959,20 @@ export function createAppAnalysisQueryAdapter(app) {
         ? linkedDwarfCallEvidence(app, address, result.value.model.instructions) : null;
       const callInputs = storageDisplay && startPatchSize === 0
         ? await linkedCallInputs(result.value.model, options.signal) : null;
-      const projection = await decompileOffThread(result.value.model, {
+      const objcDisplaySlots = globalDisplay && !startPatchSize && !options.fileBytes && !options.ir &&
+          !voidTwoRegisterMethod && requestedObjcSyntax !== 'c' && formatOf(app) === 'macho'
+        ? await objcSlotsForDisplay(app, result.value.model, options.signal) : null;
+      // #10212 (decompile-engine-field): an untouched D0 in update:
+      // is not evidence for X2. Propagate the verified return independently
+      // and only forward arguments for a complete GP declaration.
+      const objcMethod = methodDisplay && displayDeclaration?.name === methodName &&
+          !result.value.model.functionPrototype && !options.ir && !options.fileBytes
+        ? {returnType:displayDeclaration.returnType, gpArgs:displayDeclaration.types ? displayDeclaration.types.length - 2 : 0,
+           voidReceiver:displayDeclaration.encoding === 'v16@0:8'}
+        : null;
+      const displayModel = objcDisplaySlots?.length || objcMethod
+        ? {...result.value.model, objcDisplaySlots, objcMethod} : result.value.model;
+      const projection = await decompileOffThread(displayModel, {
         ...(callInputs ? { linkedCallInputs:callInputs } : {}),
         ...imageOptions,
         ...archOptions,

@@ -1076,6 +1076,16 @@ static int32_t drop_redundant_parens_impl(Str code, char* out_buf, uint32_t out_
       char prev = before.n > 0 ? before.p[before.n - 1] : '\0';
       Str after = str_trim_start({s.p + close + 1, s.n - static_cast<uint32_t>(close + 1)});
 
+      // #10212 (test_wasm_batch_native, decompile-engine-field): in
+      // _objc_msgSend$update:(a1[1]) the colon ends a selector. Its
+      // argument list is mandatory even for a single postfix operand.
+      if (prev == ':') {
+        uint32_t start = before.n;
+        while (start && (is_word(before.p[start - 1u]) || before.p[start - 1u] == ':' ||
+                         before.p[start - 1u] == '$')) --start;
+        if (str_find_c({before.p + start, before.n - start}, "objc_msgSend$") >= 0) continue;
+      }
+
       // Across comments the apparent neighbour can be part of a call or a postfix.
       if ((after.n > 0 && after.p[0] == '/' && literal_or_comment_end(after, 0u) > 0u) ||
           has_line_comment(inner)) continue;

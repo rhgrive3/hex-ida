@@ -48,6 +48,27 @@ test('localDeclarationTypeFor and inferPointerTypedLocals are both exported and 
   assert.ok(ptrs.has('p'));
 });
 
+// #10216: time the first closure on the executing thread. Four registry
+// workers can deschedule it during lazy compilation. Check the cold CPU
+// cost here and keep the wall-clock checks below for steady-state work.
+test('#10216 redundant parentheses do not exhaust the expression rewrite depth', () => {
+  const wrap = (expr) => '('.repeat(128) + expr + ')'.repeat(128);
+  const result = makeResult([
+    { kind: 'sig', indent: 0, text: 'uint64 wrapped(double d, int c, const char *p)' },
+    { kind: 'ctrl', indent: 0, text: '{' },
+    { kind: 'stmt', indent: 1, text: `uint64 a = ${wrap('(d & 1) | (c ^ 3)')};` },
+    { kind: 'ctrl', indent: 1, text: `return a + ${wrap("c ? p : ')' /* ( */")};` },
+    { kind: 'ctrl', indent: 0, text: '}' },
+  ]);
+  const cpuUsage = process.threadCpuUsage ?? process.cpuUsage;
+  const start = cpuUsage();
+  closeFunctionOutput(result);
+  const { user, system } = cpuUsage(start);
+  assert.ok(user + system < 50_000, `Cold closure used ${(user + system) / 1000} ms CPU`);
+  assert.ok(result.pseudocode.includes(wrap('(__hex_f64_to_u64(d) & 1) | (c ^ 3)')), result.pseudocode);
+  assert.ok(result.pseudocode.includes(wrap("c ? (uintptr_t)(p) : ')' /* ( */")), result.pseudocode);
+});
+
 test('deeply nested parenthesized bitwise and ternary expressions complete in O(N) (< 50ms)', () => {
   const depth = 32;
   const open = '('.repeat(depth);
@@ -85,6 +106,20 @@ test('deeply nested parenthesized bitwise and ternary expressions complete in O(
   const t1 = performance.now();
   closeFunctionOutput(noFloat);
   assert.ok(performance.now() - t1 < 50);
+});
+
+test('#10216 spaced wrappers preserve casts, whitespace and sibling expressions', () => {
+  const wrap = (expr) => '(  '.repeat(128) + expr + '\t)'.repeat(128);
+  const result = makeResult([
+    { kind: 'sig', indent: 0, text: 'uint64 spaced(double d, int c, const char *p)' },
+    { kind: 'ctrl', indent: 0, text: '{' },
+    { kind: 'stmt', indent: 1, text: `uint64 a = ${wrap('(d & 1) | (c ^ 3)')};` },
+    { kind: 'ctrl', indent: 1, text: `return a + ${wrap("c ? p : ')' /* ( */")};` },
+    { kind: 'ctrl', indent: 0, text: '}' },
+  ]);
+  closeFunctionOutput(result);
+  assert.ok(result.pseudocode.includes(wrap('(__hex_f64_to_u64(d) & 1) | (c ^ 3)')), result.pseudocode);
+  assert.ok(result.pseudocode.includes(wrap("c ? (uintptr_t)(p) : ')' /* ( */")), result.pseudocode);
 });
 
 test('scalar arrow rewrite does not misparse -> as minus and recursively rewrites nested arrows', () => {

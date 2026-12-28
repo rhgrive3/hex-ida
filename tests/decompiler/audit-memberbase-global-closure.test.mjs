@@ -187,12 +187,17 @@ test('buildCTranslationUnit deduplicates and merges hex_struct_* typedefs across
 
   assert.equal(unit.functions[0].syntaxOnly, false, JSON.stringify(unit.unresolved));
   assert.equal(unit.functions[1].syntaxOnly, false, JSON.stringify(unit.unresolved));
+  // A09-10 (tests/audit-fix-lane04.test.mjs) orders struct definitions by
+  // dependency. Both functions must share one forward typedef and one body.
+  assert.equal(unit.source.split('typedef uint64_t uint64;').length - 1, 1);
   assert.equal(unit.source.split('hex_struct_a1;').length - 1, 1);
-  assert.match(unit.source, /typedef struct \{ uint64 field_0; uint64 field_8; \} hex_struct_a1;/);
+  assert.match(unit.source, /^typedef struct hex_struct_a1 hex_struct_a1;\nstruct hex_struct_a1 \{ uint64 field_0; uint64 field_8; \};$/m);
+  assert.equal(unit.source.split('struct hex_struct_a1 {').length - 1, 1);
   assert.ok(
     unit.source.indexOf('typedef uint64_t uint64;')
-      < unit.source.indexOf('typedef struct { uint64 field_0; uint64 field_8; } hex_struct_a1;'),
+      < unit.source.indexOf('typedef struct hex_struct_a1 hex_struct_a1;'),
   );
+  assert.ok(unit.source.indexOf('struct hex_struct_a1 {') < unit.source.indexOf('uint64 f1(void)'));
 
   const chk = cSyntaxOk(unit.source);
   assert.equal(chk.ok, true, `Multi-function TU failed GCC:\n${unit.source}\n${chk.stderr}`);

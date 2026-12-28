@@ -707,6 +707,19 @@ for (const locale of ['ja_JP','en-US']) {
   });
 }
 
+test('REG-SEARCH-FOCUS: delayed sheet startup cannot take focus back from the continuation', async ctx => {
+  ctx.mock.timers.enable({ apis:['setTimeout'] });
+  const {calls, go, more, flush} = openOrchardList(ctx);
+  go.click(); await flush();
+  calls[0].respond(['orchard plum'], 1); await flush();
+  const row = more();
+  row.focus(); row.click(); await flush();
+  assert.equal(calls.length, 2);
+  ctx.mock.timers.tick(100);
+  assert.equal(document.activeElement, row, 'keyboard control stays on the active continuation');
+  calls[1].respond(['orchard pear']); await flush();
+});
+
 for (const locale of ['ja', 'en']) {
   test('#9993: the in-place Stop belongs only to the current continuation (' + locale + ')', async ctx => {
     const previous = lang(); ctx.after(() => setLang(previous)); setLang(locale);
@@ -758,3 +771,80 @@ for (const locale of ['ja', 'en']) {
     assert.equal(body.textContent.includes('orchard stale'), false);
   });
 }
+
+test('REG-NUMERIC-SEARCH: a malformed input retires the previous hits and shows a persistent error', async ctx => {
+  const {body, calls, go, status, flush} = openOrchardList(ctx, false, undefined, {
+    searchKind:'num', searchQuery:'9999999', architecture:'arm64',
+  });
+  go.click(); await flush();
+  calls[0].respond(['old result']); await flush();
+  assert.match(body.textContent, /old result/);
+  body.querySelector('input').value = '1.2.3';
+  go.click(); await flush();
+  assert.equal(status(), t('search.badNum'));
+  assert.doesNotMatch(body.textContent, /old result/);
+  assert.equal(calls.length, 1);
+  body.querySelector('input').value = '-1.5';
+  go.click(); await flush();
+  assert.equal(calls.length, 2);
+  calls[1].respond(['float result']); await flush();
+  assert.match(body.textContent, /float result/);
+  go.click(); await flush();
+  const input = body.querySelector('input');
+  input.value = 'bad number';
+  input.dispatchEvent({ type:'input' });
+  assert.equal(calls[2].signal.aborted, true);
+  go.click(); calls[2].respond(['late result']); await flush();
+  assert.doesNotMatch(body.textContent, /late result/);
+  assert.equal(status(), t('search.badNum'));
+});
+
+test('#10214: editing a text query retires its rows and an in-flight next page', async ctx => {
+  const { body, calls, go, more, status, flush } = openOrchardList(ctx);
+  const input = body.querySelector('input');
+  const help = status();
+  go.click(); await flush();
+  calls[0].respond(['orchard first'], 1); await flush();
+  const oldPage = more();
+  oldPage.click(); await flush();
+  input.value = 'garden';
+  input.dispatchEvent({ type:'input' });
+  assert.equal(calls[1].signal.aborted, true);
+  assert.equal(go.textContent, t('btn.find'));
+  assert.equal(oldPage.isConnected, false);
+  assert.equal(status(), help);
+  assert.doesNotMatch(body.textContent, /orchard first/);
+  go.click(); await flush();
+  calls[2].respond(['garden result']); await flush();
+  calls[1].respond(['orchard late']); await flush();
+  assert.match(body.textContent, /garden result/);
+  assert.doesNotMatch(body.textContent, /orchard late/);
+  input.value = '';
+  input.dispatchEvent({ type:'input' });
+  assert.doesNotMatch(body.textContent, /garden result/);
+  assert.equal(status(), help);
+});
+
+test('#10214: clearing the navigation search drops late instruction matches', async ctx => {
+  const { showSearch: openNavigationSearch } = await import('../js/ui/panels/navigation.js');
+  closeAllSheets();
+  const { body } = installFakeDom();
+  ctx.after(() => closeAllSheets());
+  const state = { currentRegion:{id:'code', name:'Code'}, searchKind:'asm', searchQuery:'mov' };
+  let finish, cancelled;
+  const request = new Promise(resolve => { finish = resolve; });
+  openNavigationSearch({
+    store:{get:k => state[k], set:p => Object.assign(state, p)},
+    backend:{search:() => request, cancelSearch:job => { cancelled = job; }},
+  });
+  const field = body.querySelector('.field');
+  field.querySelector('button').click();
+  const input = field.querySelector('input');
+  input.value = '';
+  input.dispatchEvent({type:'input'});
+  assert.equal(cancelled, request);
+  finish({results:[{addr:4n,text:'mov old'}]});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.doesNotMatch(body.textContent, /mov old/);
+  assert.equal(field.querySelector('button').textContent, t('btn.find'));
+});

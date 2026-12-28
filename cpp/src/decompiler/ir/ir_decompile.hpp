@@ -72,6 +72,7 @@ struct IrV2Result {
   uint32_t linemap_count = 0u;
   uint32_t partial_call_count = 0u;
   uint32_t guessed_call_count = 0u;
+  uint64_t uncertain_call_pc = UINT64_MAX;
   uint32_t unknown_type_count = 0u;
   uint32_t goto_count = 0u;
   uint32_t cast_count = 0u;

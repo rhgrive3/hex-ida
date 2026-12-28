@@ -3,6 +3,7 @@
 #include <cstring>
 #include <cstdio>
 #include "targets/arm64_decode.hpp"
+#include "hex_ida_passes.hpp"
 
 extern "C" int32_t hex_worker_strings(uint32_t*, uint32_t, uint32_t);
 extern "C" int32_t hex_ida_mask_lines(uint32_t*, uint32_t, uint32_t, uint32_t);
@@ -54,6 +55,23 @@ static void check_branch_runs() {
 
 int main() {
   check_branch_runs();
+  // #10212: the final selector colon belongs to the direct stub name.
+  // Preserve its argument list but still simplify a ternary operand.
+  {
+    auto check = [](const char* code, const char* expected) {
+      char out[256]{};
+      uint32_t n = 0;
+      const auto rc = hex_ida_drop_redundant_parens(code, std::strlen(code), out, sizeof(out), &n);
+      assert(rc >= 0);
+      if (rc) assert(n == std::strlen(expected) && !std::memcmp(out, expected, n));
+      else assert(!std::strcmp(code, expected));
+    };
+    check("_objc_msgSend$update:(a1[1]);", "_objc_msgSend$update:(a1[1]);");
+    check("return objc_msgSend$update:(*a1);", "return objc_msgSend$update:(*a1);");
+    check("imp___stubs___objc_msgSend$openURL:options:((a1));",
+          "imp___stubs___objc_msgSend$openURL:options:(a1);");
+    check("return flag ? first : (second);", "return flag ? first : second;");
+  }
   {
     // REG-STAGE1-OWNERS: the first backedge crosses the boundary at
     // byte five. The second stays in the aligned [8,20) range.
@@ -113,6 +131,17 @@ int main() {
     const char hint[]="uint64 x0 = 9;";
     assert(records(17,hint,1,sizeof(hint))==1);
     assert(records(18,hint,1,sizeof(hint))==0);
+    // REG-LIGHTNINGCSS-STYLE: the lift probe must decline excessive
+    // row-by-byte work without changing the separate stack probe.
+    char large[65537];
+    std::memset(large,' ',sizeof(large));
+    std::memcpy(large,"goto exit;",10);
+    large[65536]=0;
+    for (unsigned i=1;i<1024;++i) large[64*i]='\n';
+    assert(records(17,large,1,sizeof(large))==1);
+    large[65535]='\n';
+    assert(records(17,large,1,sizeof(large))==2);
+    assert(records(18,large,1,sizeof(large))==0);
     const char loop[]="  do {";
     assert(records(19,loop,1,sizeof(loop))==1);
     assert(records(7,loop,1,sizeof(loop))==0 && wire[2]==8);

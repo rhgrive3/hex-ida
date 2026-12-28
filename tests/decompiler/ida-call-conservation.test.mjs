@@ -204,3 +204,110 @@ test('#10170: a neighboring CBZ can test a different register without consuming 
     assert.equal(hideRepeatedCompareComments(lines).length, 2, branch);
   }
 });
+
+test('REG-IDA-CMP-CONSUMER keeps the branch and the intervening copy, with source addresses', () => {
+  const cmp = L(CMP('cmp x8, 7'), 0x100n);
+  const copy = L('x10 = x11;', 0x104n);
+  const label = L('loc_108:', 0x108n);
+  const branch = L('if (7u < x8) goto loc_200;', 0x108n);
+  const out = hideRepeatedCompareComments([cmp, copy, label, branch]);
+  assert.deepEqual(out.slice(0, -1), [copy, label]);
+  assert.deepEqual(out.at(-1).source.addresses, [0x108n, 0x100n]);
+  assert.equal(out.at(-1).text, branch.text);
+  for (const text of ['while (!(x8 <= 7)) {', '} while (7 != x8);', 'for (; x8 < 7; ++x8) {']) {
+    assert.deepEqual(hideRepeatedCompareComments([cmp.text, text]), [text]);
+  }
+  for (const text of ['if (!x8) goto loc_10;', 'while (x8) {']) {
+    assert.deepEqual(hideRepeatedCompareComments([CMP('cmp x8, 0'), text]), [text]);
+  }
+  const copied = ['x10 = x8;', 'x12 = x10;', 'if (x12 == x9) goto loc_10;'];
+  assert.deepEqual(hideRepeatedCompareComments([CMP('cmp x8, x9'), ...copied]), copied);
+});
+
+test('REG-IDA-CMP-CONSUMER preserves lost, clobbered and unrelated comparisons', () => {
+  const cmp = CMP('cmp x8, x9');
+  const branch = 'if (x8 == x9) goto loc_10;';
+  for (const lines of [
+    [cmp, 'loc_10:', 'x1 = x2;'],
+    ...['x8 = x1;', 'w9 = w1;', 'x4 = x1 + x2;', 'x4 = call();', 'nzcv = x1;', 'goto loc_1;', '/* adds x1, x2 */']
+      .map((line) => [cmp, line, branch]),
+    ['goto loc_2;', cmp, 'loc_2:', branch],
+    [cmp, 'x1 = x8;', 'w1 = w2;', 'if (x1 == x9) goto loc_10;'],
+    [cmp, 'x1 = x2;', 'if (x1 == x9) goto loc_10;'],
+    [cmp, 'for (x8 = 0; x8 < x9; ++x8) {'],
+    [cmp, 'if (!x8 == x9) goto loc_10;'],
+    [CMP('cmp x8, 0'), 'if (x8()) goto loc_10;'],
+    [CMP('cmp x8, 0'), 'if ((uint8_t)x8) goto loc_10;'],
+    [cmp, { ...L('loc_1:'), indirectEntry: true }, branch],
+    [cmp, 'if (!(x8 == x9) && x1) goto loc_10;'],
+    [L(cmp, 0x100n), L(branch, 0x108n)],
+    [L(cmp, 0x100n), L('x1 = x2;', 0x104n), L(branch, 0x10cn)],
+  ]) assert.deepEqual(hideRepeatedCompareComments(lines), lines);
+});
+
+test('#10216: a W-register zero test cannot replace a full X-register compare', () => {
+  const cmp = L(CMP('cmp x8, 0'), 0x100n);
+  const copy = L('x10 = x8;', 0x104n);
+  for (const condition of ['(int32)x10 == 0', '0 != (uint32_t)(x10)', '!((int32)(uint64)x10 == 0)']) {
+    const lines = [cmp, copy, L(`if (${condition}) goto loc_200;`, 0x108n)];
+    assert.deepEqual(hideRepeatedCompareComments(lines), lines);
+  }
+  const direct = [cmp, L('if ((int32)x8 == 0) goto loc_200;', 0x104n)];
+  assert.deepEqual(hideRepeatedCompareComments(direct), direct);
+  const same = L('if ((uint64_t)x10 == 0) goto loc_200;', 0x108n);
+  const out = hideRepeatedCompareComments([cmp, copy, same]);
+  assert.equal(out.length, 2);
+  assert.deepEqual(out[1].source.addresses, [0x108n, 0x100n]);
+});
+
+for (const [name, setup, condition] of [
+  ['copied uint32', ['x10 = x8;'], '(uint32_t)x10 == 0'],
+  ['copied legacy int32', ['x10 = x8;'], '(int32)x10 == 0'],
+  ['reversed byte', [], '0 == (uint8_t)x8'],
+  ['reversed copied halfword', ['x10 = x8;'], '0 == (unsigned __int16)x10'],
+  ['nested conversion', ['x10 = x8;'], '(uint64_t)(uint32_t)x10 == 0'],
+  ['direct legacy int32', [], '(int32)x8 == 0'],
+]) {
+  test(`#10216 CMP x8 survives a narrower test (${name})`, () => {
+    const lines = [CMP('cmp x8, 0'), ...setup, `if (${condition}) goto loc_10;`];
+    assert.deepEqual(hideRepeatedCompareComments(lines), lines);
+  });
+}
+
+test('#10216 matching widths still hide copied and reversed comparisons', () => {
+  for (const [compare, ...body] of [
+    ['cmp x8, 0', 'x10 = x8;', 'if ((uint64_t)x10 == 0) goto loc_10;'],
+    ['cmp x8, 0', 'if (0 == (unsigned __int64)x8) goto loc_10;'],
+    ['cmp w8, 0', 'w10 = w8;', 'if ((int32)w10 == 0) goto loc_10;'],
+    ['cmp (int32)x8, 0', 'if (0 == (int32)x8) goto loc_10;'],
+  ]) assert.deepEqual(hideRepeatedCompareComments([CMP(compare), ...body]), body);
+  for (const lines of [
+    [CMP('cmp (int32)x8, 0'), 'if (0 == x8) goto loc_10;'],
+    [CMP('cmp w8, 0'), 'w10 = w8;', 'if ((uint64)w10 == 0) goto loc_10;'],
+    [CMP('cmp x8, x9'), 'x10 = x9;', 'if (x8 == (int32)x10) goto loc_10;'],
+  ]) assert.deepEqual(hideRepeatedCompareComments(lines), lines);
+});
+
+for (const [form, branch] of [
+  ['if', (condition) => `if (${condition}) goto loc_10;`],
+  ['negated while', (condition) => `while (!(${condition})) {`],
+]) {
+  test(`#10216 CMP operand width for the ${form} zero test`, () => {
+    const narrow = CMP('cmp (int32)x8, 0');
+    const wide = CMP('cmp x8, 0');
+    const wTest = branch('(int32)x8 == 0');
+    const xTest = branch('x8 == 0');
+    assert.deepEqual(hideRepeatedCompareComments([narrow, xTest]), [narrow, xTest]);
+    assert.deepEqual(hideRepeatedCompareComments([wide, wTest]), [wide, wTest]);
+    assert.deepEqual(hideRepeatedCompareComments([narrow, wTest]), [wTest]);
+    assert.deepEqual(hideRepeatedCompareComments([wide, xTest]), [xTest]);
+  });
+
+  test(`#10216 a result cast leaves the ${form} zero test full-width`, () => {
+    const cmp = CMP('cmp (int32)x8, 0');
+    const full = branch('(int32)(x8 == 0)');
+    assert.deepEqual(hideRepeatedCompareComments([cmp, full]), [cmp, full]);
+    const grouped = branch('((int32)(x8) == 0)');
+    assert.deepEqual(hideRepeatedCompareComments([cmp, grouped]), [grouped]);
+  });
+}

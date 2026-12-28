@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 
 import { Store } from '../js/state.js';
 import { SymbolIndex } from '../js/symbols.js';
@@ -515,20 +516,14 @@ test('Track 2: app-adapter.js preserves function-symbol-missing on decompile()',
 test('Track 2: renderPseudocodeTab awaits analysisBaseSymbolsReady, cleans up abort listener, and renders localized emptyState without raw reason code', async () => {
   const { installProductUI } = await import('../js/ui/product-base.js');
 
-  // Track AbortSignal listener add/remove counts to verify zero listener leaks.
+  // REG-EXPLORER-DISPOSE: the previous route installs a once-only abort
+  // listener. EventTarget removes it internally, without calling the JS
+  // removeEventListener override. Inspect the actual remaining listeners.
   const origAdd = AbortSignal.prototype.addEventListener;
-  const origRemove = AbortSignal.prototype.removeEventListener;
-  const trackedSignals = new Map();
+  const trackedSignals = new Set();
   AbortSignal.prototype.addEventListener = function (type, fn, opts) {
-    if (type === 'abort') {
-      if (!trackedSignals.has(this)) trackedSignals.set(this, new Set());
-      trackedSignals.get(this).add(fn);
-    }
+    if (type === 'abort') trackedSignals.add(this);
     return origAdd.call(this, type, fn, opts);
-  };
-  AbortSignal.prototype.removeEventListener = function (type, fn, opts) {
-    if (type === 'abort') trackedSignals.get(this)?.delete(fn);
-    return origRemove.call(this, type, fn, opts);
   };
 
   try {
@@ -606,6 +601,9 @@ test('Track 2: renderPseudocodeTab awaits analysisBaseSymbolsReady, cleans up ab
       assert.equal(navigated.includes('/code/4096'), true, 'Open in Assembly must navigate to /code/<addr>');
       browseBtn.click();
       assert.equal(navigated.includes('/explorer/functions'), true, 'Browse Functions must navigate to /explorer/functions');
+      // REG-EXPLORER-DISPOSE: Browse starts an asynchronous list refresh.
+      // Cancel it before withDom removes document, as a real route exit does.
+      installed.destroy();
     });
 
     // Case B: User cancels while waiting on analysisBaseSymbolsReady -> abort listener removed cleanly
@@ -645,12 +643,14 @@ test('Track 2: renderPseudocodeTab awaits analysisBaseSymbolsReady, cleans up ab
       const host = dom.doc.getElementById('ui-route-host');
       const cancelBtn = host.querySelectorAll('button').find((b) => /Cancel|キャンセル/.test(b.textContent));
       assert.ok(cancelBtn, 'must render Cancel button while waiting for symbol recovery');
+      assert.ok([...trackedSignals].some(signal => getEventListeners(signal, 'abort').length > 0),
+        'the pending wait must install an abort handler');
       cancelBtn.click();
       await flushMicrotasks();
 
       assert.equal(decompileCalled, false, 'cancelled wait must not start decompile');
-      for (const listeners of trackedSignals.values()) {
-        assert.equal(listeners.size, 0, 'abort listeners on localSignal must be removed in finally block');
+      for (const signal of trackedSignals) {
+        assert.equal(getEventListeners(signal, 'abort').length, 0, 'no abort listeners may remain after cancellation');
       }
     });
 
@@ -733,7 +733,6 @@ test('Track 2: renderPseudocodeTab awaits analysisBaseSymbolsReady, cleans up ab
     });
   } finally {
     AbortSignal.prototype.addEventListener = origAdd;
-    AbortSignal.prototype.removeEventListener = origRemove;
   }
 });
 

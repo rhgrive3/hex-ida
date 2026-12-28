@@ -780,7 +780,35 @@
 }
 .product-ui-ready .ui-pseudocode .tok-str-link:hover,
 .product-ui-ready .ui-pseudocode .tok-str-link:focus-visible { text-decoration-style: solid; }
-.product-ui-ready .ui-pseudocode-line.is-sig { font-weight: 700; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* #10201, sub_10056AB64: wrap against the pane and keep the header in
+   view when a long body line scrolls sideways (pseudocode-first-view.browser). */
+.product-ui-ready .ui-pseudocode-line.is-sig {
+  position: sticky;
+  left: 0;
+  box-sizing: border-box;
+  max-width: 100%;
+  font-weight: 700;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.product-ui-ready .ui-pseudocode .ui-decl-fold {
+  display: block;
+  max-width: 100%;
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-md);
+  background: var(--ui-surface);
+  color: var(--ui-text);
+  font: inherit;
+  text-align: left;
+  white-space: normal;
+  cursor: pointer;
+}
+.product-ui-ready .ui-decl-fold::before { content: attr(aria-label); }
+.product-ui-ready .ui-pseudocode .ui-decl-fold:hover { background: var(--ui-surface-2); }
+.product-ui-ready .ui-decl-fold:focus-visible { outline: 2px solid var(--ui-accent); }
+.product-ui-ready .ui-local-decls:not([hidden]) { display: contents; }
 .product-ui-ready .ui-pseudocode-line.is-decl { opacity: 0.92; }
 
 .product-ui-ready .ui-pseudocode-line.is-case { color: var(--syntax-num); }

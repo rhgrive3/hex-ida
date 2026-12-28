@@ -1,4 +1,5 @@
 #include "decompiler/ir/c_printer.hpp"
+#include "decompiler/user_context.hpp"
 
 namespace hex::decompiler::ir {
 
@@ -2245,6 +2246,38 @@ class CPrinter {
         // initialized param and resumes jump past them.
         const bool defer_init = func.resume_sites && func.resume_x8_general;
         for (uint32_t i = 0u; i < func.local_count; ++i) {
+          // REG-SSA-LOCALS (test_c_printer_native): group e.g. phi_1,
+          // phi_2 in large lists. Each source PC still maps to the row.
+          // Pointers, arrays and initialized declarations need own declarators.
+          if (opts_.group_scalar_locals && func.local_count >= 12u && !defer_init) {
+            const auto& first = func.locals[i];
+            uint32_t end = i;
+            size_t width = 0;
+            while (end < func.local_count && end - i < 5u) {
+              const auto& d = func.locals[end];
+              const auto& t = d.type;
+              if (d.init || !d.comment.empty() || t.is_const || !t.custom_name.empty() ||
+                  t.ptr_depth || t.kind != first.type.kind || t.width_bits != first.type.width_bits ||
+                  (t.kind != CTYPE_INT && t.kind != CTYPE_UINT && t.kind != CTYPE_FLOAT) ||
+                  width + d.name.size() > 64u) break;
+              width += d.name.size() + 2u;
+              ++end;
+            }
+            if (end - i > 1u) {
+              emit_indent(body_indent);
+              emit_type(first.type);
+              emit_ch(' ');
+              for (uint32_t j = i; j < end; ++j) {
+                record_line(func.locals[j].source_addr, func.locals[j].source_block);
+                if (j != i) emit_c(", ");
+                emit_sv(func.locals[j].name);
+              }
+              emit_c(";\n");
+              i = end - 1u;
+              any = true;
+              continue;
+            }
+          }
           if (defer_init && func.locals[i].init) {
             CDecl d = func.locals[i];
             d.init = nullptr;
@@ -7823,6 +7856,26 @@ typedef struct {
           emit_sv(renamed_main_);
         } else {
           emit_sv(e->text);
+          // REG-CFSTRING-OPERAND: sub_10056AB04 passes (void*)unk_102762110.
+          // Preserve the address and annotate only its exact CFString object,
+          // never a shadowing variable (test_objc_dispatch_display_native).
+          const auto* slots = opts_.objc_slots;
+          uint64_t addr = 0;
+          if (slots && cur_func_ && slots->objc_slot_count <= HEX_MAX_OBJC_SLOTS &&
+              parse_prefixed_hex_ident(e->text, "unk_", 4u, &addr) &&
+              !func_declares_name(*cur_func_, e->text)) {
+            for (uint32_t i = slots->selref_count; i < slots->objc_slot_count; ++i) {
+              const auto& obj = slots->objc_slots[i];
+              if (obj.address != addr || obj.len >= sizeof(obj.name)) continue;
+              emit_c(" /* @\"");
+              for (uint32_t j = 0; j < obj.len; ++j) {
+                if (obj.name[j] == '"' || obj.name[j] == '\\') emit_ch('\\');
+                emit_ch(obj.name[j]);
+              }
+              emit_c("\" */");
+              break;
+            }
+          }
         }
         break;
 

@@ -1,7 +1,8 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { showPatchEditor, showNotes } from '../js/tools-base.js';
+import { showPatchEditor, showNotes, showComment, showRename } from '../js/tools-base.js';
+import { NoteStore } from '../js/names.js';
 import { closeAllSheets } from '../js/ui.js';
 import { PatchSet } from '../js/patch.js';
 
@@ -185,6 +186,43 @@ afterEach(() => {
 });
 
 describe('fe-sweep-r3-track-04: tools-base regressions', () => {
+  it('REG-DISPLAY-RENAME: duplicate names require confirmation before saving', () => {
+    env = installMiniDom();
+    const notes = new NoteStore('duplicates', [], { memoryOnly: true });
+    notes.setName(0x2000n, 'ダメージ計算');
+    const app = { notes, symbols: { nameAt: () => null, rename() {} }, viewer: {setSymbols() {}} };
+    showRename(app, 0x1000n);
+    const sheet = env.overlays.querySelector('.sheet');
+    sheet.querySelector('input').value = 'ダメージ計算';
+    sheet.querySelectorAll('button').find(b => b.textContent === '決定').click();
+    assert.equal(notes.nameOf(0x1000n), null);
+    assert.match(env.overlays.textContent, /0x0*2000/);
+    env.overlays.querySelectorAll('button').find(b => b.textContent === '同じ名前を使う').click();
+    assert.equal(notes.nameOf(0x1000n), 'ダメージ計算');
+    notes.dispose();
+  });
+
+  it('REG-EPHEMERAL-NOTES: a tab-only comment closes the editor and records undo', async () => {
+    env = installMiniDom();
+    const undo = [];
+    const notes = new NoteStore('ephemeral', [], { memoryOnly: true });
+    const app = { notes, recordUndo: (entry) => undo.push(entry) };
+    showComment(app, 0x1000n);
+    const sheet = env.overlays.querySelector('.sheet');
+    assert.match(sheet.textContent, /このタブのみ/);
+    sheet.querySelector('textarea').value = '一時メモ';
+    sheet.querySelectorAll('button').find((b) => b.textContent === '保存').click();
+    assert.deepEqual(undo, [{ type: 'comment', addr: 0x1000n, before: '', after: '一時メモ' }]);
+    assert.equal(notes.comment(0x1000n), '一時メモ');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(env.overlays.querySelector('.sheet'), null);
+    showNotes(app);
+    const summary = env.overlays.querySelector('.sheet').textContent;
+    assert.match(summary, /このタブのみ/);
+    assert.doesNotMatch(summary, /このブラウザ内（ローカル）に保存|保存を再試行/);
+    notes.dispose();
+  });
+
   it('R3-T4-01: showPatchEditor normalizes string/number addr to BigInt without BigInt-mix TypeError or malformed addrHex', async () => {
     env = installMiniDom();
     const region = { id: 0, vmAddr: 0x100004000n, size: 0x100n, fileOffset: 0x4000n, exec: true };

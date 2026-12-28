@@ -581,6 +581,10 @@ export async function autoAnalyze(opts) {
         } catch (error) {
           diagnose(`pinpoint-${mode}:${goal.id}`, error);
         }
+        // REG-AUTO-TIMEOUT (tests/deep-audit-track-04.test.mjs): a late
+        // check can expire in pinpoint even when the analyzer resolves.
+        // Keep the partial status even if another mode wins this goal.
+        if (pin?.budgetExceeded?.length) report.truncated = true;
         task = next(pin, budget.left);
       }
       if (task.best) {
@@ -637,6 +641,9 @@ export async function autoAnalyze(opts) {
     report.deep = control.deepOrder(report.deep);
   }
 
+  // REG-AUTO-TIMEOUT: a worker timeout memoized as null can leave all
+  // goals visited but the instruction checks incomplete (N4-11).
+  if (budgetExceeded.size) report.truncated = true;
   progress({ phase: 'done', done: 1, all: 1 });
   return report;
 }

@@ -671,7 +671,7 @@ test('N4-10: portSymbolsDelta computes bounded Jaccard bonus even with duplicate
 // ---------------------------------------------------------------------------
 // N4-11: auto.js budgetExceeded tracks per-function timeouts even with { signal, perFunctionBudgetMs }
 // ---------------------------------------------------------------------------
-test('N4-11: autoAnalyze records budgetExceeded when pinpoint calls analyze with { signal, perFunctionBudgetMs }', async () => {
+test('N4-11: autoAnalyze records budgetExceeded when pinpoint calls analyze with { signal, perFunctionBudgetMs }', async (t) => {
   let analyzeCalls = 0;
   const targetAddr = 0x1000n;
   const symbols = {
@@ -684,6 +684,7 @@ test('N4-11: autoAnalyze records budgetExceeded when pinpoint calls analyze with
     functionStartAt: (a) => (a === targetAddr ? targetAddr : null),
   };
   const program = {
+    statsComplete: true,
     functionRange: (a) => (a === targetAddr ? { start: targetAddr, end: 0x1040n } : null),
     calleesOf: () => [],
     callersOf: () => [],
@@ -700,7 +701,7 @@ test('N4-11: autoAnalyze records budgetExceeded when pinpoint calls analyze with
     assert.ok(opts && typeof opts === 'object', 'pinpoint passes options object');
     throw err;
   };
-  await autoAnalyze({
+  const input = {
     goals: [
       { id: 'hp', title: 'HP', strong: [/hp/i], weak: [], expects: { store: true } },
       { id: 'damage', title: 'Damage', strong: [/damage/i], weak: [], expects: { store: true } },
@@ -711,8 +712,32 @@ test('N4-11: autoAnalyze records budgetExceeded when pinpoint calls analyze with
     analyze,
     deep: true,
     perFunctionBudgetMs: 25,
-  });
+  };
+  const rejected = await autoAnalyze(input);
   assert.equal(analyzeCalls, 1, 'timed-out function must not be re-analyzed across goals or deep phase');
+
+  // REG-AUTO-TIMEOUT: Results must distinguish missing evidence from a
+  // completed check with no match, even when every goal was visited.
+  const { createAnalysisSnapshot } = await import('../js/analysis/query/snapshot.js');
+  const { createProductSurfaceQueries } = await import('../js/analysis/query/product-surface.js');
+  const { loadCanonicalClaims } = await import('../js/ui/product-hardened.js');
+  const snapshot = createAnalysisSnapshot({ binaryId:'timeout', analysisEpoch:1 });
+  const status = async (report) => {
+    assert.equal(report.unexamined.length, 0);
+    const app = { autoReport:{ report }, analysisQueries:{ snapshot:async () => snapshot } };
+    return (await loadCanonicalClaims(createProductSurfaceQueries(app), snapshot)).completeness;
+  };
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const late = await autoAnalyze({ ...input, analyze:async (_addr, _end, opts) => {
+    // A synchronous check can outlast the watchdog before its timer fires.
+    if (opts) now += opts.perFunctionBudgetMs + 1;
+    return null;
+  } });
+  const empty = await autoAnalyze({ ...input, analyze:async () => null });
+  assert.equal(await status(empty), 'complete');
+  assert.equal(await status(rejected), 'partial');
+  assert.equal(await status(late), 'partial');
 });
 
 // ---------------------------------------------------------------------------

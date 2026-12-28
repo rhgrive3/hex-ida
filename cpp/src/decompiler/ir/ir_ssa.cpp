@@ -638,6 +638,8 @@ static bool try_recover_pic_jump_table(hex::Arena& arena,
 
 static inline bool ir_op_has_side_effect(const IrInst& ins) {
   switch (ins.op) {
+    case OP_MEM_LOAD:
+      return (ins.call_arg_flags & IR_MEM_DISPLAY_EVAL) != 0u;
     case OP_ATOMIC_LOAD:
       return ins.imm == 0ULL;  // a pair result projection is not another access
     case OP_EXCLUSIVE_CLEAR:
@@ -3093,6 +3095,11 @@ HexStatus build_arm64_ssa(
   uint8_t* term_mask = hex::arena_alloc_zeroed<uint8_t>(arena, nb);
   if (!out->succ_off || !out->succ_dst || !term_mask) return HEX_ERR_OOM;
 
+  // REG-SWITCH-FANOUT (test_arm64_ir_ssa_native): 8192 cases, 256
+  // destinations. Keep first-occurrence order without rescanning the growing
+  // successor list. tmp_start is dead after the copy to blk_start above.
+  uint32_t* switch_seen = tmp_start;
+  for (uint32_t b = 0; b < real_nb; ++b) switch_seen[b] = UINT32_MAX;
   uint32_t edge_cnt = 0u;
   out->succ_off[0] = 0u;
   for (uint32_t b = 0u; b < nb; ++b) {
@@ -3133,7 +3140,10 @@ HexStatus build_arm64_ssa(
       if (sh && sh->target_idxs && sh->target_count > 0u) {
         for (uint32_t k = 0u; k < sh->target_count; ++k) {
           if (sh->target_idxs[k] < word_count) {
-            push_unique_succ(static_cast<int32_t>(out->insn_to_blk[sh->target_idxs[k]]));
+            const uint32_t dst = out->insn_to_blk[sh->target_idxs[k]];
+            if (switch_seen[dst] == b) continue;
+            switch_seen[dst] = b;
+            out->succ_dst[edge_cnt++] = static_cast<int32_t>(dst);
           }
         }
       }
@@ -6380,6 +6390,16 @@ HexStatus build_arm64_ssa(
       out->has_ret_val = false;
       out->ret_is_fp = false;
       out->ret_width = 0u;
+      // #10212 (test_objc_dispatch_display_native): X0 and V0 have
+      // no return use. Root the reads themselves through both DCE passes
+      // so an intervening ADD or store cannot move them to the RET.
+      if (eff_opts.preserve_discarded_loads) {
+        for (uint32_t i = 0; i < out->num_insts; ++i) {
+          auto& ins = out->insts[i];
+          if (ins.op == OP_MEM_LOAD && !(ins.mem_flags & (IR_MEM_CALLEE_SPILL | IR_MEM_FRAME_RECORD)))
+            ins.call_arg_flags |= IR_MEM_DISPLAY_EVAL;
+        }
+      }
     } else {
     out->has_ret_val = any_x0_written;
     // Without signature metadata, recover a scalar FP return only when
@@ -10327,6 +10347,30 @@ static bool unproto_arg_source_fails(const SsaFunction& fn, uint32_t root, bool 
   return false;
 }
 
+// #10212 (test_objc_dispatch_display_native): keep the same input
+// positions before DCE and in the final argument list. A clobber, mixed
+// bank, or missing register cannot establish a forwarded GP prefix.
+static uint32_t forwarded_gp_end(const SsaFunction& fn, const SsaCallRegSnapshot& sn,
+                                 const SsaBuildOptions::SsaCallArgRootInfo& info,
+                                 uint32_t fp_count) {
+  // #10212 (test_objc_dispatch_display_native): a prepared D0 does
+  // not replace a forwarded receiver. Keep X0 alone without inferring
+  // any GP method arguments from a mixed register bank.
+  if (fp_count && info.selector_stub && !info.nullary_stub) {
+    const uint32_t v = sn.gp[0];
+    if (v < fn.num_insts && !fn.insts[v].dead && fn.insts[v].op == OP_PARAM &&
+        fn.insts[v].slot == kSlotX0) return 1u;
+  }
+  const uint32_t end = info.forwarded_gp_end;
+  if (fp_count || end > 8u || end > kCallSnapGpRegs) return 0;
+  for (uint32_t r = 2; r < end; ++r) {
+    const uint32_t v = sn.gp[r];
+    if (v >= fn.num_insts || fn.insts[v].dead || fn.insts[v].op != OP_PARAM ||
+        fn.insts[v].slot != kSlotX0 + r) return 0;
+  }
+  return end;
+}
+
 HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
   const uint32_t ni = fn.num_insts;
   const uint32_t nb = fn.num_blocks;
@@ -10893,8 +10937,24 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
             if (!cut && unproto_arg_source_fails(fn, *inline_srcs[s], false, ms_arg)) cut = true;
             if (cut) *inline_srcs[s] = kNoVal;
           }
+          // #10201 (test_objc_dispatch_display_native): X1 after BL is
+          // genuinely unknown, but B objc_msgSend$foo: overwrites it. Drop
+          // only this use. Other instructions may still consume the value.
+          if (info.selector_stub) {
+            ci.src1 = kNoVal;
+            if (info.nullary_stub) ci.src2 = kNoVal;
+          }
+          const auto end = forwarded_gp_end(fn, sn, info, fp_count);
+          if (end > gp_count) gp_count = end;
+          // #10212: LDR X1 alone does not supply X2. Avoid rooting an
+          // unused incoming a3 through the legacy inline operand when
+          // retaining an unresolved send (slot_forwarding).
+          if (info.msgsend_slots && gp_count == 2u && ci.src2 < ni &&
+              fn.insts[ci.src2].op == OP_PARAM && fn.insts[ci.src2].slot == kSlotX0 + 2u)
+            ci.src2 = kNoVal;
           // Include unchanged forwarded values in the inferred prefix.
-          for (uint32_t r = 0u; r < gp_count; ++r) mark_live(sn.gp[r]);
+          for (uint32_t r = 0u; r < gp_count; ++r)
+            if (!info.selector_stub || r != 1u) mark_live(sn.gp[r]);
           for (uint32_t v = 0u; v < fp_count; ++v) mark_live(sn.vec[v]);
         }
       }
@@ -11322,6 +11382,8 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           --gp_count;
         }
       }
+      const auto end = forwarded_gp_end(fn, sn, info, fp_count);
+      if (end > gp_count) gp_count = end;
       // Preserve positional holes and all later register candidates. A wide
       // SIMD argument has no proven C type without a prototype: retain the SSA
       // value for analysis and flag the call rather than shortening its list.
@@ -11335,7 +11397,9 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
                 : id;
       };
       for (uint32_t r = 0u; r < gp_count; ++r) {
-        append(sn.gp[r], !self_call && (r + 1u < gp_count));
+        // Preserve X2's index even when the stub replaces X1.
+        if (info.selector_stub && r == 1u) uargs[ucnt++] = kNoVal;
+        else append(sn.gp[r], !self_call && (r + 1u < gp_count));
       }
       // When FP arguments follow, trim trailing GP kNoVal holes so a trailing
       // GP hole is not misclassified as an FP-bank placeholder slot.

@@ -756,6 +756,14 @@ struct LoweringCtx {
   const SsaCallAbiTable* call_abi = nullptr;
   uint32_t* partial_call_count = nullptr;
   uint32_t* guessed_call_count = nullptr;
+  uint64_t* uncertain_call_pc = nullptr;
+
+  // REG-RETURN-REASON: record an actual affected instruction even when
+  // multiple calls fold onto one line. Do not guess from the C text.
+  void count_uncertain_call(uint32_t* counter, uint64_t pc) const {
+    ++*counter;
+    if (uncertain_call_pc && pc < *uncertain_call_pc) *uncertain_call_pc = pc;
+  }
   const uint32_t* value_uses = nullptr;
   mutable bool forward_entry_vectors = false;
   bool has_pass_entry_vectors = false;
@@ -782,6 +790,8 @@ struct LoweringCtx {
   static constexpr hex::StringView entry_vectors[2] = {
       hex::StringView("in_q0_q3", 8u), hex::StringView("in_q4_q7", 8u)};
   bool display_abi_gaps = false;
+  uint32_t void_receiver = kNoVal;
+  hex::StringView void_selector{};
   bool writes_fpcr = false;  // REG-DISPLAY-FPCR-ROUNDING
   bool swift_abi = false;
   // Fail-closed validation counters (see IrCBackendResult validate counters).
@@ -986,7 +996,12 @@ struct LoweringCtx {
                       !(insts[idx].op == OP_PHI && insts[idx].reg_class == REG_CLASS_SP && has_sp_off && has_sp_off[idx] != 0u));
         }
         if (!declared && undeclared_ref_count) ++*undeclared_ref_count;
-        return builder->make_var(hex::StringView(ve->final_name, ve->final_name_len), ty, addr, blk);
+        const hex::StringView name(ve->final_name, ve->final_name_len);
+        if (idx == void_receiver && !ve->renamed_by_user) {
+          auto* self = builder->make_var(name, CType::custom("id", 64u), addr, blk);
+          return required_cast(ty, self, addr, blk);
+        }
+        return builder->make_var(name, ty, addr, blk);
       }
     }
     if (callee_in_used && insts[idx].op == OP_CALLEE_SAVED && insts[idx].slot < kSlotV0 + 32u) {
@@ -2517,7 +2532,7 @@ struct LoweringCtx {
       if (unknown_arg_count) ++*unknown_arg_count;
       if (call && call->kind == CEXPR_CALL) {
         call->flags |= flag;
-        if (display_abi_gaps && annotated_arg_count) ++*annotated_arg_count;
+        if (display_abi_gaps && annotated_arg_count) count_uncertain_call(annotated_arg_count, insts[idx].pc);
       }
     };
     // #10016 test_unprototyped_indirect_result. Bind the output pointer
@@ -2824,12 +2839,36 @@ struct LoweringCtx {
     // Do not emit fixed-arity ObjC sugar when arguments are unresolved;
     // fall through to the normal call path so guessed_call_count and
     // HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS are recorded.
+    // #10217 (test_objc_dispatch_display_native::selrefs): X1 loaded
+    // from a mutable slot may differ from its initial spelling. Use the
+    // ordinary ABI call in C mode so the runtime operand survives.
     if (!self_call && lc && lc->selector_resolved != 0u &&
+        !(objc_c_syntax && lc->initial_selector) &&
         (lc->kind == CALL_KIND_OBJC_MSG_SEND ||
          lc->kind == CALL_KIND_OBJC_MSG_SEND_SUPER ||
          lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB) &&
         !objc_args_unknown) {
       auto unknown_objc_call = [&]() {
+        // #10212 (test_objc_dispatch_display_native): optional slot
+        // metadata must not reject a usable native call. Retry once with
+        // ordinary lowering, keeping the original ABI diagnostics.
+        if (lc->initial_selector)
+          return lower_call(idx, depth, site, true, out_narrowed_wide_simd);
+        if (display_abi_gaps && lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB &&
+            (!site || !site->has_arg_proto()) && lc->expected_arg_count == 1u &&
+            lc->msg_args[0] == kNoVal && ins.call_arg_cnt <= 2u) {
+          // #10212 (fp_receiver): a lone D0 is not the receiver. Retry
+          // only with the original X0 and, if present, its FP candidate.
+          const auto off = ins.call_arg_off;
+          if (!ins.call_arg_cnt)
+            return lower_call(idx, depth, site, true, out_narrowed_wide_simd);
+          if (call_args && off <= call_arg_count && ins.call_arg_cnt <= call_arg_count - off &&
+              lc->receiver_val < inst_count && follow_copies(insts, inst_count, call_args[off]) ==
+                  follow_copies(insts, inst_count, lc->receiver_val) &&
+              (ins.call_arg_cnt == 1u || (call_args[off + 1u] < inst_count &&
+                 insts[call_args[off + 1u]].reg_class == REG_CLASS_VEC)))
+            return lower_call(idx, depth, site, true, out_narrowed_wide_simd);
+        }
         if (unknown_arg_count) ++*unknown_arg_count;
         return builder->make_var(hex::StringView("?", 1u), ret_ty, ins.pc, ins.block);
       };
@@ -2916,7 +2955,7 @@ struct LoweringCtx {
           ? user_ctx->lookup_call_proto(site->target) : nullptr;
       const bool inferred_objc_proto = context_proto && (context_proto->proto_flags & kCallerInferred) != 0u;
       if ((!has_objc_args || inferred_objc_proto || lc->is_super || objc_c_syntax) && guessed_call_count) {
-        ++*guessed_call_count;
+        count_uncertain_call(guessed_call_count, ins.pc);
       }
       if (!objc_c_syntax) {
         CExpr* rendered = format_objc_message_expr(*builder, *lc, operands, operand_count, ret_ty, ins);
@@ -3108,14 +3147,14 @@ struct LoweringCtx {
         }
       }
       if (saw_partial && partial_call_count) {
-        ++(*partial_call_count);
+        count_uncertain_call(partial_call_count, ins.pc);
       }
-      if ((site->proto_inferred || site->callee_inferred) && guessed_call_count) ++(*guessed_call_count);
+      if ((site->proto_inferred || site->callee_inferred) && guessed_call_count) count_uncertain_call(guessed_call_count, ins.pc);
     } else {
       bool counted_guessed = false;
       if ((!site || !site->has_arg_proto() || site->unprototyped_stack_args_unknown) &&
           guessed_call_count) {
-        ++(*guessed_call_count);
+        count_uncertain_call(guessed_call_count, ins.pc);
         counted_guessed = true;
       }
       auto guessed_arg = [&](uint32_t id) {
@@ -3210,7 +3249,7 @@ struct LoweringCtx {
                 insts[aid].reg_class == REG_CLASS_GP) {
               // Trailing GP missing slot followed only by FP args: drop without shifting FP bank.
               if (!counted_guessed && guessed_call_count) {
-                ++(*guessed_call_count);
+                count_uncertain_call(guessed_call_count, ins.pc);
                 counted_guessed = true;
               }
               continue;
@@ -3241,9 +3280,9 @@ struct LoweringCtx {
             }
             arg_buf[argc++] = builder->make_var(label, hole_type, ins.pc, ins.block);
             if (unknown_arg_count) ++*unknown_arg_count;
-            if (display_abi_gaps && annotated_arg_count) ++*annotated_arg_count;
+            if (display_abi_gaps && annotated_arg_count) count_uncertain_call(annotated_arg_count, insts[idx].pc);
             if (!counted_guessed && guessed_call_count) {
-              ++(*guessed_call_count);
+              count_uncertain_call(guessed_call_count, ins.pc);
               counted_guessed = true;
             }
             continue;
@@ -6417,6 +6456,20 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       is_swift_mangled_name(objc_cfg.func_name, objc_cfg.func_name_len)) {
     naming_cfg.is_swift_abi = true;
   }
+
+  // REG-OBJC-DISPATCH: only interactive pseudo-C may use a raw method
+  // name. Preserve C syntax, explicit overrides and C++ receiver evidence.
+  // See test_objc_dispatch_display_native.cpp.
+  const hex::StringView method(objc_cfg.func_name, objc_cfg.func_name_len);
+  naming_cfg.objc_method = config.display_abi_gaps && config.fold_global_addresses &&
+      !projects_void_imp(config) && !function_returns_void(input, config) && !naming_cfg.is_swift_abi && !config.objc_c_syntax &&
+      // An anonymous BL can leave an incidental X0 in a void IMP.
+      // Require a declaration or a named call before changing that signature.
+      (!input.call_abi || !input.call_abi->count ||
+       (input.user_ctx && (input.user_ctx->has_ret_type() || input.user_ctx->name_count))) &&
+      !(input.user_ctx && (input.user_ctx->objc_c_syntax || input.user_ctx->has_cxx_this_class() ||
+                           input.user_ctx->has_func_name())) &&
+      !objc_method_selector(method).empty();
 
   IrNameTable name_table{};
   name_table.vars = var_entries;
@@ -10826,9 +10879,44 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.call_abi = input.call_abi;
   lctx.partial_call_count = &res.partial_call_count;
   lctx.guessed_call_count = &res.guessed_call_count;
+  lctx.uncertain_call_pc = &res.uncertain_call_pc;
   res.ambiguous_return = config.printer.ambiguous_return;
   lctx.value_uses = use_counts;
   lctx.display_abi_gaps = config.display_abi_gaps;
+  // #10212 (test_objc_dispatch_display_native): on the generic v16@0:8
+  // path a discarded read can be the only use of X0. For a leaf with
+  // just the receiver live, expose both proven parameters. Cast each use
+  // back to its machine type so self[1] still reads at byte offset eight.
+  if (config.display_abi_gaps && config.fold_global_addresses && !config.objc_c_syntax &&
+      input.user_ctx && (input.user_ctx->flags & HEX_USER_CTX_FLAG_OBJC_VOID_RECEIVER) &&
+      user_declares_void_return(input.user_ctx) && !input.user_ctx->objc_c_syntax &&
+      !input.user_ctx->has_cxx_this_class() && !input.user_ctx->has_func_name() &&
+      !input.user_ctx->var_type_count && !name_table.til_name_count && !naming_cfg.is_swift_abi &&
+      name_table.param_count == 1u && (!input.call_abi || !input.call_abi->count) &&
+      !objc_method_selector(method).empty() && method.find(':') == hex::StringView::npos) {
+    bool discarded_read = false;
+    for (uint32_t i = 0; i < inst_count && !discarded_read; ++i) {
+      const auto& ins = input.insts[i];
+      discarded_read = !ins.dead && ins.op == OP_MEM_LOAD && !use_counts[i] &&
+                       (ins.call_arg_flags & IR_MEM_DISPLAY_EVAL);
+    }
+    for (uint32_t v = 0; discarded_read && v < name_table.var_count; ++v) {
+      auto& param = name_table.vars[v];
+      // #10212 (void_aliases): a1, v1 and v2 can all be renamed to
+      // "while". Keep the local-only exclusions, but an X0 rename or
+      // resolved collision stays valid regardless of how many locals share it.
+      if (param.kind != IR_VAR_PARAM || param.slot != kSlotX0 || param.inst_idx >= inst_count ||
+          (name_table.user_rename_count != 0u) != (param.renamed_by_user != 0u) ||
+          (name_table.collision_count != 0u) != (param.collision_resolved != 0u)) continue;
+      char selector[kIrNameCap];
+      const auto len = resolve_void_imp_names(name_table, param, *input.user_ctx, selector);
+      if (len) {
+        lctx.void_receiver = param.inst_idx;
+        lctx.void_selector = builder.clone_str(hex::StringView(selector, len));
+        break;
+      }
+    }
+  }
   // `dead` is not consulted: an FPCR write is an effect, and an extra match only
   // selects the more exact name.
   for (uint32_t i = 0u; config.display_abi_gaps && i < inst_count; ++i)
@@ -11231,6 +11319,13 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       CExpr* expr = builder.make_call(hex::StringView("__hex_clrex", 11u),
                                      args, config.display_abi_gaps ? 0u : 2u, CType::void_t(), ins.pc, b);
       stmt = builder.make_expr_stmt(expr, ins.pc, b);
+    } else if (ins.op == OP_MEM_LOAD && (ins.call_arg_flags & IR_MEM_DISPLAY_EVAL) &&
+               !use_counts[i]) {
+      // #10212 (test_objc_dispatch_display_native): LDR X0,[X0,#8]; RET
+      // still reads memory in a void method. A consumed load already
+      // belongs to its user or materialized assignment, so emit it once.
+      materialized[i] = 0u;
+      stmt = builder.make_expr_stmt(lctx.build_inst_rhs(i, 0u), ins.pc, b);
     } else if (ins.op == OP_ATOMIC_STORE || ins.op == OP_ATOMIC_LOAD) {
       // Emit the transaction exactly once even when its result is discarded.
       // A pair's unused second value has no additional side effect.
@@ -12658,6 +12753,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
            input.insts[ve.inst_idx].reg_class == REG_CLASS_GP && input.insts[ve.inst_idx].imm == 8u;
   };
   uint32_t param_count = lctx.forward_entry_vectors ? 2u : 0u;
+  if (lctx.void_receiver != kNoVal) ++param_count;
   uint32_t extra_saved_locals = 0u;
   for (uint32_t sl = 0u; sl < kSlotV0 + 32u; ++sl) {
     if (lctx.entry_value_used[sl]) ++extra_saved_locals;
@@ -12820,6 +12916,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       params[pi++] = builder.make_decl(gname, CType::u(64u), nullptr, {}, pc, blk, true);
       CExpr* narrowed = lctx.required_cast(ty, builder.make_var(gname, CType::u(64u), pc, blk), pc, blk);
       locals[li++] = builder.make_decl(nm, ty, narrowed, {}, pc, blk, false);
+    } else if (lctx.void_receiver != kNoVal && idx == lctx.void_receiver) {
+      const auto receiver_type = ve.renamed_by_user ? ty : CType::custom("id", 64u);
+      params[pi++] = builder.make_decl(nm, receiver_type, nullptr, {}, pc, blk, true);
+      params[pi++] = builder.make_decl(lctx.void_selector, CType::custom("SEL", 64u), nullptr, {}, pc, blk, true);
     } else if (ve.kind == IR_VAR_PARAM || ve.kind == IR_VAR_SWIFT_SPECIAL) {
       params[pi++] = builder.make_decl(nm, ty, nullptr, {}, pc, blk, true);
     } else if (ve.kind == IR_VAR_LOCAL && idx < inst_count &&
@@ -13593,7 +13693,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     func_ast.arm64_vec128_typedef =
         need_vec128 || (ret_typedef_mask & (kRetTypedefV128x2 | kRetTypedefV128x3 | kRetTypedefV128x4)) != 0u;
   }
-  func_ast.name = builder.clone_str(hex::StringView(name_table.func_name, name_table.func_name_len));
+  func_ast.name = builder.clone_str(naming_cfg.objc_method && !name_table.func_named_by_til &&
+      !name_table.func_renamed_by_user && !self_call_count ? method :
+      hex::StringView(name_table.func_name, name_table.func_name_len));
   if (ret_is_void) {
     func_ast.ret_type = CType::void_t();
   } else if (input.user_ctx && input.user_ctx->has_ret_type()) {

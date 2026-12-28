@@ -331,6 +331,7 @@ static const hex_known_sigs::KnownSig* lookup_known_sig_by_name(const LibraryNam
 }
 
 struct UserCtxProtoLookupState {
+  bool display = false;
   const hex::decompiler::UserDecompileContext* uctx = nullptr;
   hex::abi::TypeDesc arg_buf[HEX_USER_CTX_MAX_CALL_PROTO_ARGS];
 };
@@ -394,10 +395,37 @@ static bool resolve_user_ctx_call_proto(
       (pe->arg_count == 0u ||
        (pe->arg_count == 1u && pe->arg_kinds[0] == hex_known_sigs::PK_UINT64)) &&
       pe->ret_kind == hex_known_sigs::RET_UINT64 && sym &&
-      !hex::decompiler::ir::objc_msgsend_stub_selector(sym).empty()) {
+      (!hex::decompiler::ir::objc_msgsend_stub_selector(sym).empty() ||
+       // REG-SELREF: a forwarded X0 makes the scan stop before LDR X1
+       // even for plain objc_msgSend. Let SSA check the actual selector
+       // slot (decompile-engine-field, test_objc_dispatch_display_native).
+       (st->display && st->uctx->selref_count &&
+        (hex::StringView(sym) == "_objc_msgSend" || hex::StringView(sym) == "objc_msgSend")))) {
     return false;
   }
 
+  // #10212 (test_objc_dispatch_display_native): FMOV D0,#1.0
+  // before B objc_msgSend$update: is only a caller observation. The
+  // forwarded X0 receiver must remain available to untyped SSA lowering.
+  if (st->display && sym && pe && pe->proto_flags == kCallProtoInferred && !pe->leaf_evidence &&
+      pe->arg_count == 1u && pe->arg_kinds[0] == hex_known_sigs::PK_DOUBLE &&
+      pe->ret_kind == hex_known_sigs::RET_UINT64) {
+    const auto sel = hex::decompiler::ir::objc_msgsend_stub_selector(sym);
+    if (!sel.empty() && sel.find(':') == sel.size() - 1u) return false;
+  }
+
+  // REG-FOUNDATION-ARITY (test_objc_dispatch_display_native): X3 from
+  // application:didFinishLaunchingWithOptions: is not a fourth argument
+  // to this Foundation API. Only refine the caller's speculative GP prefix.
+  if (st->display && pe && pe->proto_flags == kCallProtoInferred && !pe->leaf_evidence &&
+      pe->arg_count == 4u && sym && (hex::StringView(sym) == "_NSSearchPathForDirectoriesInDomains" ||
+                                    hex::StringView(sym) == "NSSearchPathForDirectoriesInDomains")) {
+    for (unsigned i = 0; i < 4u; ++i)
+      if (pe->arg_kinds[i] != hex_known_sigs::PK_UINT64) return fill_proto_from_entry(st, pe, out);
+    auto hint = *pe;
+    hint.arg_count = 3u;
+    return fill_proto_from_entry(st, &hint, out);
+  }
   // Fallback to caller-inferred prototype (proto_flags bit 1 set).
   if (pe) {
     return fill_proto_from_entry(st, pe, out);
@@ -426,7 +454,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     const HexLineMapEntry** out_linemap,
     uint32_t* out_linemap_count,
     bool* out_user_ctx_applied,
-    uint32_t* out_loss_flags) {
+    uint32_t* out_loss_flags, uint64_t* out_uncertain_call_pc = nullptr) {
   if (!words || word_count == 0u || word_count > kMaxWords || !out_text || !out_text_len) {
     return HEX_ERR_UNSUPPORTED;
   }
@@ -477,6 +505,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   v2_in.abi_variant = abi_variant;
   v2_in.swift_abi = is_swift;
   UserCtxProtoLookupState proto_state{};
+  proto_state.display = !(emit_flags & HEX_EMIT_FLAG_RECOMPILE_C);
   hex::decompiler::ir::SsaCallProtoLookup proto_lookup{};
   if (uctx_ptr) {
     proto_state.uctx = uctx_ptr;
@@ -583,6 +612,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   if (out_linemap_count) *out_linemap_count = v2_res.linemap_count;
   if (out_user_ctx_applied) *out_user_ctx_applied = v2_res.user_ctx_applied;
   if (out_loss_flags) *out_loss_flags = v2_res.loss_flags;
+  if (out_uncertain_call_pc) *out_uncertain_call_pc = v2_res.uncertain_call_pc;
   return HEX_OK;
 }
 
@@ -862,7 +892,7 @@ HexStatus try_emit_arm64_ir_pipeline_session(
       session.emit_flags, session.uctx, session.til, session.abi, &session.budget, &session.rodata,
       &session.callee_code, session.display_elf,
       *session.emit, session.scratch,
-      &txt, &txt_len, &lm, &lm_cnt, &uctx_applied, &loss_flags);
+      &txt, &txt_len, &lm, &lm_cnt, &uctx_applied, &loss_flags, &session.result.uncertain_call_pc);
   if (st == HEX_OK && txt && txt_len > 0u) {
     session.result.text = txt;
     session.result.text_len = txt_len;

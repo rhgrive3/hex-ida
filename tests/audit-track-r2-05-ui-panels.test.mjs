@@ -545,6 +545,37 @@ test('Bug 4 [P2]: armMenuDismiss ignores non-Node targets without throwing TypeE
   }
 });
 
+test('#10217: a sidebar refresh must not dismiss the function menu in a separate pane', t => {
+  const { doc, body, visualViewport } = installFakeDom();
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  const sidebar = doc.createElement('div');
+  const pane = doc.createElement('section');
+  const trigger = doc.createElement('button');
+  pane.append(trigger);
+  body.append(sidebar, pane);
+  const open = anchor => {
+    menu([{ label: 'Wrap', action() {} }], 40, 40, anchor);
+    now += 100;
+    return body.querySelector('.menu');
+  };
+  try {
+    const panel = open(trigger);
+    doc.dispatchEvent({ type: 'scroll', target: sidebar });
+    assert.ok(panel.isConnected, 'a sibling list can restore its own scroll offset');
+    doc.dispatchEvent({ type: 'scroll', target: pane });
+    assert.equal(panel.isConnected, false, 'the pane containing the trigger moved');
+    const viewportPanel = open(trigger);
+    visualViewport.dispatchEvent({ type: 'scroll', target: visualViewport });
+    assert.equal(viewportPanel.isConnected, false, 'viewport movement still dismisses');
+    const unanchored = open(null);
+    doc.dispatchEvent({ type: 'scroll', target: sidebar });
+    assert.equal(unanchored.isConnected, false, 'ordinary context menus keep their dismissal rule');
+  } finally {
+    closeMenu();
+  }
+});
+
 // ── Bug 5 [P2]: panels-base.js app.codeRegion() === null crash ──
 test('Bug 5 [P2]: showCandidates handles null app.codeRegion() in error fallback without crashing', async () => {
   const { body } = installFakeDom();

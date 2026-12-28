@@ -191,6 +191,121 @@ async function run() {
     assert.equal(result.invalid.withNotes, false);
     assert.equal(result.invalid.sizeXl, true);
 
+    // REG-DELTA-REPLACE: an older file for the same binary used to silently
+    // discard new work. Exercise the actual file picker and both dialog actions.
+    const deltaJson = await page.evaluate(async () => {
+      const app = window.__app;
+      await app.analysisResumeReady;
+      const addr = app.symbols.funcs[0];
+      app.notes.setComment(addr, 'saved');
+      app.notes.setName(addr, 'savedName');
+      const { json } = await app.exportDeltaJson();
+      app.notes.setName(addr, '');
+      app.notes.setComment(addr, 'local');
+      app.recordUndo({ type: 'comment', addr, before: 'old', after: 'local' });
+      app.bookmarks.toggle(addr);
+      app.patches.addDisabled(0n, [1], [1]);
+      window.__hexUi.router.navigate('/advanced');
+      return json;
+    });
+    const readEdits = () => page.evaluate(() => {
+      const app = window.__app;
+      const addr = app.symbols.funcs[0];
+      return [app.notes.comment(addr), app.notes.nameOf(addr), app.bookmarks.has(addr),
+        app.patches.totalSize, app.canUndoEdit(), app.canRedoEdit()];
+    });
+    const localEdits = ['local', null, true, 1, true, false];
+    assert.deepEqual(await readEdits(), localEdits);
+    // #10214: when removing a protected legacy session fails, the reset
+    // must preserve live work and history, and must not claim success.
+    await page.evaluate(() => {
+      const app = window.__app;
+      if (!app._currentDeltaKey()) throw new Error('missing delta key');
+      app.deltaSession.remove = async () => false;
+    });
+    try {
+      await page.locator('.ui-reset-file').click({ timeout: 5000 });
+      await page.getByRole('alertdialog').getByRole('button', { name: 'Reset', exact: true }).click({ timeout: 4000 });
+      await page.locator('.toast').filter({ hasText: /delta session/i }).waitFor({ timeout: 3000 });
+      assert.deepEqual(await readEdits(), localEdits);
+      assert.match(await page.locator('.toast').innerText(), /could not reset the delta session/i);
+    } finally {
+      await page.evaluate(() => { delete window.__app.deltaSession.remove; });
+    }
+    const chooseDelta = async () => {
+      const chooser = page.waitForEvent('filechooser', { timeout: 5000 });
+      await page.getByText('Import changes (.json)', { exact: true }).click({ timeout: 5000 });
+      await (await chooser).setFiles({ name: 'backup.hexdelta.json', mimeType: 'application/json', buffer: Buffer.from(deltaJson) });
+      const dialog = page.getByRole('alertdialog');
+      await dialog.waitFor({ timeout: 4000 });
+      return dialog;
+    };
+    const preview = await chooseDelta();
+    const message = await preview.innerText();
+    assert.match(message, /Add 1.*overwrite 1.*delete 2/i);
+    assert.match(message, /bookmarks/i);
+    assert.match(message, /patches/i);
+    await preview.getByRole('button', { name: 'Cancel' }).click();
+    assert.deepEqual(await readEdits(), localEdits);
+    const guard = await page.evaluate(async json => {
+      const app = window.__app;
+      const refused = await app.importDeltaJson(json);
+      const stale = await app.importDeltaJson(json, {
+        confirmReplace() {
+          app.notes.setComment(app.symbols.funcs[0], 'more recent');
+          return true;
+        },
+      });
+      return [refused.error, stale.error];
+    }, deltaJson);
+    assert.deepEqual(guard, ['delta-confirmation-required', 'delta-preview-changed']);
+    assert.deepEqual(await readEdits(), ['more recent', null, true, 1, true, false]);
+    // A synchronous refusal to save must not consume history or discard
+    // the other categories that the user just reviewed.
+    const saveFailure = await page.evaluate(async json => {
+      const app = window.__app;
+      const save = app.notes.save;
+      try {
+        app.notes.save = () => false;
+        return (await app.importDeltaJson(json, { confirmReplace: () => true })).ok;
+      } finally {
+        app.notes.save = save;
+      }
+    }, deltaJson);
+    assert.equal(saveFailure, false);
+    assert.deepEqual(await readEdits(), ['more recent', null, true, 1, true, false]);
+    const retry = await chooseDelta();
+    await retry.getByRole('button', { name: 'Replace', exact: true }).click();
+    await page.waitForFunction(() => !window.__app.canUndoEdit(), null, { timeout: 4000 });
+    assert.deepEqual(await readEdits(), ['saved', 'savedName', false, 0, false, false]);
+
+    // REG-IMPORT-HISTORY: editing A to B to C and reloading A must never
+    // allow the old B/C to be replayed by either keyboard shortcut.
+    const history = await page.evaluate(async () => {
+      const app = window.__app;
+      const addr = app.symbols.funcs[0];
+      const file = await app.exportProjectFile();
+      const edit = (after) => {
+        const before = app.notes.comment(addr);
+        app.notes.setComment(addr, after);
+        app.recordUndo({ type: 'comment', addr, before, after });
+      };
+      edit('B');
+      edit('C');
+      app.undoEdit();
+      const state = () => [app.notes.comment(addr), app.canUndoEdit(), app.canRedoEdit()];
+      const badDelta = await app.importDeltaJson('{broken');
+      let rejected = false;
+      try { await app.importProjectFile(new Blob(['{broken'])); } catch { rejected = true; }
+      const failed = state();
+      await app.importProjectFile(file);
+      return { rejected, bad: badDelta.ok, failed, restored: state(), undo: app.undoEdit(), redo: app.redoEdit() };
+    });
+    assert.deepEqual(history, {
+      rejected: true, bad: false, failed: ['B', true, true],
+      restored: ['saved', false, false], undo: false, redo: false,
+    });
+
     console.log(`project settings browser: PASS (${JSON.stringify(result.valid)})`);
   } finally {
     await context.close();

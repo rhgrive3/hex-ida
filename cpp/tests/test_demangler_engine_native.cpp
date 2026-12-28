@@ -1,3 +1,6 @@
+#include "engine_runtime.hpp"
+#include "hex_bridge_phase1.hpp"
+#include "hex_clean_view.hpp"
 #include "hex_demangle.hpp"
 #include "hex_hexsig.hpp"
 
@@ -44,6 +47,57 @@ void check_symbol(const DemangleCase& demo, int32_t status) {
   }
 }
 
+void check_apple_display_and_call_abi() {
+  for (const char* name : {"cacosf", "_casinl", "imp___stubs___ctanhf"}) {
+    HexCallAbiSpec spec{};
+    assert(hex_lookup_call_abi(name, std::strlen(name), &spec) == 1);
+    assert(spec.ret_kind == HEX_CALL_RET_D0 && spec.fixed_int_args == 0 && spec.fixed_fp_args == 2);
+  }
+  HexCallAbiSpec bad{};
+  assert(hex_lookup_call_abi("cacosff", 7, &bad) == 0);
+
+  assert(hex_engine_init() == HEX_OK);
+  for (const bool used : {false, true}) {
+    hex_engine_scratch_reset();
+    // #10212: an inner brace, a macro, a continuation or commented
+    // declaration must not be treated as proof that the extern is dead.
+    for (unsigned shape = 0; shape < 9; ++shape) {
+      const char* rows[] = {"extern void _objc_release();", "void f(void) {", "_objc_release(v);",
+                            used ? "use(&_objc_release);" : "return;", "}"};
+      if (shape == 1) rows[3] = "if (v) {";
+      if (shape == 2) rows[3] = "#define CAT(x,y) x##y";
+      if (shape == 3) rows[3] = "use(&_objc_\\";
+      if (shape == 4) {
+        rows[0] = "/*";
+        rows[1] = "extern void _objc_release();";
+        rows[2] = "*/ void f(void) {";
+        rows[3] = "_objc_release(v);";
+      }
+      // #10212: the scanner does not lex trigraphs, digraphs or raw strings.
+      if (shape == 5) rows[3] = "use(&_objc_?" "?/";
+      if (shape == 6) rows[3] = "if (v) <%";
+      if (shape == 7) rows[3] = "puts(R\"tag(hello)tag\");";
+      if (shape == 8) rows[3] = "if (v) %>";
+      std::string text;
+      HexCleanViewInLine in[5]{};
+      for (unsigned i = 0; i < 5; ++i) {
+        in[i].text_off = text.size();
+        in[i].text_len = std::strlen(rows[i]);
+        text += rows[i];
+      }
+      HexCleanViewOutLine out[5]{};
+      char buf[1024]{};
+      HexCleanViewStats stats{};
+      HexCleanViewIo io{text.data(), static_cast<uint32_t>(text.size()), in, 5, buf, sizeof(buf),
+                        0, out, 5, 0, HEX_CV_FLAG_REFINE_APPLE_SWIFT | HEX_CV_FLAG_APPLE_FOLD_ARC |
+                        HEX_CV_FLAG_APPLE_LINE_BY_LINE | HEX_CV_FLAG_APPLE_NO_SUMMARY, {}, &stats};
+      assert(hex_clean_view_run(&io) == HEX_OK);
+      assert(stats.arc_lines_removed == 1 && io.out_line_count == (used || shape ? 4u : 3u));
+      assert(out[0].orig_idx == (used || shape ? 0 : 1));
+    }
+  }
+}
+
 void check_part3_demanglers() {
   // C3-001: the array dimension does not finish its enclosing pointer type.
   const std::string prefix = "_Z1f" + std::string(16, 'P') + "A2_";
@@ -81,6 +135,9 @@ void check_part3_demanglers() {
   // Type prefixes following the identifier must still consume the budget.
   for (const char letter : std::string("PQRSAB")) {
     const std::string id(160, letter);
+    check_symbol({("?f@@YAXV" + id + "@@@Z").c_str(),
+                  ("void __cdecl f(class " + id + ")").c_str()}, HEX_OK);
+    check_symbol({("?f@@YAXU" + id + "@@" + pointers.substr(7)).c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
     check_symbol({("??$" + id + "@H@@YAXH@Z").c_str(),
                   ("void __cdecl " + id + "<int>(int)").c_str()}, HEX_OK);
     check_symbol({("?f@@YAXV?$" + id + "@H@@@Z").c_str(),
@@ -239,6 +296,7 @@ int main() {
   assert(hex_msvc_demangle_check_string_bound_for_test());
   std::puts("MSVC/Itanium/Rust: 199 valid symbols + 12 injected OOM + 12 recovery; exact string boundary and reject-one-over pass.");
   check_part3_demanglers();
+  check_apple_display_and_call_abi();
   check_lsda_zero_va();
   std::puts("LSDA: signed VA zero, missing LP, and positive control pass.");
 }

@@ -303,22 +303,16 @@ export function validateWasmFunctionTypes(funcIndex, wasmModule, options = {}) {
         stack.push(t);
         break;
       }
-      case 0x36: case 0x37: case 0x38: case 0x39: case 0x3a: case 0x3b: {
-        const memarg = decodeWasmMemarg(bytecode, pos); pos = memarg.nextOffset;
-        const memory = validateWasmMemoryInstruction(memoryContext, opcode, memarg.align, memarg.memoryIndex);
-        const valueType = opcode === 0x37 ? I64 : opcode === 0x38 ? F32 : opcode === 0x39 ? F64 : I32;
-        pop(valueType, 'wasm-stack-underflow-store');
-        pop(memory.addressType, 'wasm-stack-underflow-store');
-        break;
-      }
+      // REG-WASM-NARROW-STORE (issue-3939-wasm-memory-validation.test.mjs):
+      // i64.store8/16/32 used to accept memory64 with a memory32 offset.
+      // Only the stored width changes. The operand is still an i64.
+      case 0x36: case 0x37: case 0x38: case 0x39: case 0x3a: case 0x3b:
       case 0x3c: case 0x3d: case 0x3e: {
         const memarg = decodeWasmMemarg(bytecode, pos); pos = memarg.nextOffset;
-        const naturalAlign = opcode === 0x3c ? 0 : opcode === 0x3d ? 1 : 2;
-        const mem = memoryContext?.memories?.[memarg.memoryIndex];
-        if (!mem) fail('wasm-invalid-memory-index');
-        if (!Number.isSafeInteger(memarg.align) || memarg.align < 0 || memarg.align > naturalAlign) fail('wasm-invalid-memory-alignment');
-        pop(I64, 'wasm-stack-underflow-store');
-        pop(mem.addressType === 'i64' || mem.addressType === I64 ? I64 : I32, 'wasm-stack-underflow-store');
+        const memory = validateWasmMemoryInstruction(memoryContext, opcode, memarg.align, memarg.memoryIndex);
+        const valueType = opcode === 0x37 || opcode >= 0x3c ? I64 : opcode === 0x38 ? F32 : opcode === 0x39 ? F64 : I32;
+        pop(valueType, 'wasm-stack-underflow-store');
+        pop(memory.addressType, 'wasm-stack-underflow-store');
         break;
       }
       case 0x3f: case 0x40: {
@@ -330,32 +324,44 @@ export function validateWasmFunctionTypes(funcIndex, wasmModule, options = {}) {
         stack.push(addrType);
         break;
       }
-      case 0x3c: case 0x3d: case 0x3e: {
-        const memarg = decodeWasmMemarg(bytecode, pos); pos = memarg.nextOffset;
-        const naturalAlign = opcode === 0x3c ? 0 : opcode === 0x3d ? 1 : 2;
-        const mem = memoryContext?.memories?.[memarg.memoryIndex];
-        if (!mem) fail('wasm-invalid-memory-index');
-        if (!Number.isSafeInteger(memarg.align) || memarg.align < 0 || memarg.align > naturalAlign) fail('wasm-invalid-memory-alignment');
-        pop(I64, 'wasm-stack-underflow-store');
-        pop(mem.addressType === 'i64' || mem.addressType === I64 ? I64 : I32, 'wasm-stack-underflow-store');
-        break;
-      }
       case 0x41: {
         const value = decodeSleb128(bytecode, pos); pos = value.nextOffset; stack.push(I32); break;
       }
       case 0x42: {
         const value = decodeSleb128_64(bytecode, pos); pos = value.nextOffset; stack.push(I64); break;
       }
+      // REG-WASM-SCALAR-STACK (issue-3884-wasm-typed-stack.test.mjs):
+      // f32.const followed by i32.eqz is invalid. Falling through to the
+      // unsupported path would discard the stack and accept either type.
+      case 0x43: case 0x44: {
+        const width = opcode === 0x43 ? 4 : 8;
+        if (pos + width > bytecode.length) fail(opcode === 0x43 ? 'wasm-truncated-f32-immediate' : 'wasm-truncated-f64-immediate');
+        pos += width;
+        stack.push(opcode === 0x43 ? F32 : F64);
+        break;
+      }
       case 0x45:
         pop(I32); stack.push(I32); break;
       case 0x50:
         pop(I64); stack.push(I32); break;
-      case 0x46: case 0x47: case 0x48: case 0x49: case 0x4a: case 0x4b: case 0x4c: case 0x4d:
+      // Scalar comparisons always return i32, including i64 and float tests.
+      case 0x46: case 0x47: case 0x48: case 0x49: case 0x4a: case 0x4b: case 0x4c: case 0x4d: case 0x4e: case 0x4f:
+      case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57: case 0x58: case 0x59: case 0x5a:
+      case 0x5b: case 0x5c: case 0x5d: case 0x5e: case 0x5f: case 0x60:
+      case 0x61: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66: {
+        const type = opcode <= 0x4f ? I32 : opcode <= 0x5a ? I64 : opcode <= 0x60 ? F32 : F64;
+        pop(type); pop(type); stack.push(I32); break;
+      }
+      case 0x6a: case 0x6b: case 0x6c: case 0x6d: case 0x6e: case 0x6f: case 0x70: case 0x71:
+      case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x77: case 0x78:
         pop(I32); pop(I32); stack.push(I32); break;
-      case 0x6a: case 0x6b: case 0x6c: case 0x6d: case 0x6e: case 0x6f: case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76:
-        pop(I32); pop(I32); stack.push(I32); break;
-      case 0x7c: case 0x7d: case 0x7e:
+      case 0x7c: case 0x7d: case 0x7e: case 0x7f: case 0x80: case 0x81: case 0x82: case 0x83:
+      case 0x84: case 0x85: case 0x86: case 0x87: case 0x88: case 0x89: case 0x8a:
         pop(I64); pop(I64); stack.push(I64); break;
+      case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97: case 0x98:
+        pop(F32); pop(F32); stack.push(F32); break;
+      case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4: case 0xa5: case 0xa6:
+        pop(F64); pop(F64); stack.push(F64); break;
       default: {
         complete = false;
         // Skip unsupported opcode immediate and continue validating subsequent instructions
@@ -364,9 +370,7 @@ export function validateWasmFunctionTypes(funcIndex, wasmModule, options = {}) {
         const dataCount = wasmModule.dataCount ?? (wasmModule.dataSegments || []).length;
         const memCount = (memoryContext.memories || []).length;
         const tableCount = tables.length;
-        if (opcode === 0x43) { if (pos + 4 > bytecode.length) return Object.freeze({ complete: false, selectTypes }); pos += 4; }
-        else if (opcode === 0x44) { if (pos + 8 > bytecode.length) return Object.freeze({ complete: false, selectTypes }); pos += 8; }
-        else if (opcode === 0x25 || opcode === 0x26) {
+        if (opcode === 0x25 || opcode === 0x26) {
           const ti = decodeUleb128(bytecode, pos); pos = ti.nextOffset;
           if (ti.value >= tableCount) fail('wasm-invalid-table-index');
         } else if (opcode === 0xd0) {
@@ -438,10 +442,12 @@ export function validateWasmFunctionTypes(funcIndex, wasmModule, options = {}) {
           if (sub.value <= 2 || (sub.value >= 0x10 && sub.value <= 0x4e)) {
             const ma = decodeWasmMemarg(bytecode, pos); pos = ma.nextOffset;
             if (ma.memoryIndex >= memCount) fail('wasm-invalid-memory-index');
-            const maxAlign = (sub.value === 0x12 || sub.value === 0x14 || sub.value === 0x19 || sub.value === 0x1b || sub.value === 0x20 || sub.value === 0x22 || sub.value === 0x27 || sub.value === 0x29 || sub.value === 0x2e || sub.value === 0x30 || sub.value === 0x35 || sub.value === 0x37 || sub.value === 0x3c || sub.value === 0x3e || sub.value === 0x43 || sub.value === 0x45 || sub.value === 0x4a || sub.value === 0x4c) ? 0
-              : (sub.value === 0x13 || sub.value === 0x15 || sub.value === 0x1a || sub.value === 0x1c || sub.value === 0x21 || sub.value === 0x23 || sub.value === 0x28 || sub.value === 0x2a || sub.value === 0x2f || sub.value === 0x31 || sub.value === 0x36 || sub.value === 0x38 || sub.value === 0x3d || sub.value === 0x3f || sub.value === 0x44 || sub.value === 0x46 || sub.value === 0x4b || sub.value === 0x4d) ? 1
-              : (sub.value === 0x02 || sub.value === 0x11 || sub.value === 0x18 || sub.value === 0x1f || sub.value === 0x26 || sub.value === 0x2d || sub.value === 0x34 || sub.value === 0x3b || sub.value === 0x42 || sub.value === 0x49) ? 3 : 2;
-            if (ma.align > maxAlign) fail('wasm-invalid-memory-alignment');
+            // REG-WASM-ATOMIC-ALIGN (issue-3939-wasm-memory-validation.test.mjs):
+            // i32.atomic.load align=1 is invalid even though i32.load allows it.
+            // Each load, store and RMW family repeats the same seven widths.
+            const required = sub.value <= 2 ? (sub.value === 2 ? 3 : 2)
+              : [2, 3, 0, 1, 0, 1, 2][(sub.value - 0x10) % 7];
+            if (ma.align !== required) fail('wasm-invalid-memory-alignment');
           } else if (sub.value === 3) {
             if (pos >= bytecode.length || bytecode[pos] !== 0) fail('wasm-invalid-atomic-fence-immediate');
             pos += 1;

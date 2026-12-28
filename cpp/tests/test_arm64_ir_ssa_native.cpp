@@ -586,6 +586,23 @@ static void test_simd_pac_atomic_sys_trap_switch() {
   assert(sw_fn.terms[0].op == TERM_SWITCH);
   assert(sw_fn.insts[sw_fn.terms[0].val].op == OP_SWITCH);
   assert(sw_fn.succ_off[1] - sw_fn.succ_off[0] == 3u);
+
+  // REG-SWITCH-FANOUT: thousands of cases sharing destinations retain
+  // the first edge order and every individual case in the terminator.
+  constexpr uint32_t destinations = 256, cases = 8192;
+  static uint32_t dense[destinations + 1], targets[cases];
+  dense[0] = enc_br(8u);
+  for (uint32_t i = 1; i <= destinations; ++i) dense[i] = enc_ret();
+  for (uint32_t i = 0; i < cases; ++i) targets[i] = destinations - i % destinations;
+  const SsaSwitchHint hint{0u, targets, cases};
+  sw_opts.switch_hints = &hint;
+  const auto fan = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2),
+                                            dense, destinations + 1, &sw_opts);
+  assert(fan.num_edges == destinations);
+  for (uint32_t i = 0; i < destinations; ++i)
+    assert(fan.succ_dst[i] == static_cast<int32_t>(targets[i]));
+  assert(fan.terms[0].op == TERM_SWITCH);
+  assert(fan.switch_target_counts[0] == cases);
   ++g_checks;
 }
 

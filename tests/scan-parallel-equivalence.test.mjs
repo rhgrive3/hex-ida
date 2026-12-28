@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import { setImmediate as tick } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { interactiveQuery, waitForInteractive } from '../js/analysis/interactive-priority.js';
 
 import {
   planProgramChunks,
@@ -2640,4 +2642,622 @@ test('REG-FIELD-PACKET: automatic field pages carry native group positions acros
   packet.pages[1].hits[0] &= 65535;
   backend.call = async () => structuredClone(packet);
   await assert.rejects(backend.fieldAccessMany(1,offsets,true), {code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-INTERACTIVE-GRAPH: the classic worker services reads before resuming the same WASM scan', async () => {
+  const worker = createClassicLegacyWorker();
+  worker.sandbox.__HEX_ENGINE_BRIDGE__ = await import('../js/core/hex-engine-bridge.js');
+  const code = new Uint32Array(3 * 65536).fill(0xd503201f);
+  for (let i = 0; i < code.length; i += 32) code.set([0x94000002, 0x10000001], i);
+  const file = makeFileFromBytes('preempt.bin', new Uint8Array(code.buffer));
+  const region = {
+    id:'text', section:'__text', segment:'__TEXT', fileOffset:0n,
+    vmAddr:0x1000n, size:BigInt(file.size), exec:true, zerofill:false,
+  };
+  await setupWorkerWithRegions(worker, { file, regions:[region] });
+  const request = { regionId:region.id, autoWasm:true };
+  const expected = await worker.call('scanProgram', request);
+  const signal = (paused, epoch = 1) => worker.sandbox.onmessage({ data:{ t:'indexPriority', paused, epoch } });
+  const ready = Promise.withResolvers(), progress = [];
+  const post = worker.sandbox.postMessage;
+  worker.sandbox.postMessage = msg => {
+    if (msg.t === 'scanProgress') {
+      progress.push(msg.done);
+      if (progress.length === 1) { signal(true); ready.resolve(); }
+    }
+    post(msg);
+  };
+  const indexing = worker.call('scanProgram', { ...request, analysisPriority:'background' });
+  await Promise.race([ready.promise, indexing.then(() => assert.fail('scan never yielded'))]);
+  try {
+    await signal(false, 0); // a delayed resume for the previous file
+    const read = await worker.call('readAt', { addr:region.vmAddr, len:8 });
+    assert.deepEqual([...read.bytes], [...new Uint8Array(code.buffer, 0, 8)]);
+    assert.deepEqual(progress, [256 * 1024]);
+  } finally {
+    await signal(false);
+  }
+  const resumed = await indexing;
+  assert.deepEqual(progress, [256 * 1024, 512 * 1024, file.size]);
+  assert.deepEqual(resumed, expected);
+  assert.equal(resumed.callCount, code.length / 32);
+  assert.equal(resumed.refCount, code.length / 32);
+});
+
+test('REG-INTERACTIVE-GRAPH: small interactive scans avoid a parked legacy WASM session', async t => {
+  const { Backend } = await import('../js/backend.js');
+  const bridge = await import('../js/core/scan-worker-bridge.js');
+  const words = new Uint32Array([0x94000002, 0x10000001, RET]);
+  const file = makeFileFromBytes('small.bin', new Uint8Array(words.buffer));
+  const region = { id:'text', section:'__text', vmAddr:0x1000n, fileOffset:0n, size:BigInt(file.size), exec:true };
+  const backend = new Backend({ scanWorkerFactory:() => {
+    const worker = createVmScanWorker();
+    worker.ctx.Words.setWasmBridge(bridge);
+    return worker;
+  } });
+  t.after(() => backend.dispose());
+  const started = Promise.withResolvers();
+  backend.file = file;
+  backend.formatId = 'macho';
+  backend._activeMachArchitecture = 'arm64';
+  backend.legacyWorker = {
+    terminate() {},
+    postMessage(msg) {
+      const reply = result => this.onmessage({ data:{ t:'ok', id:msg.id, epoch:msg.epoch, result } });
+      if (msg.t === 'getScanMeta') reply({ region, functionStarts:[region.vmAddr], stringRanges:[] });
+      if (msg.t === 'scanProgram') {
+        if (msg.analysisPriority === 'background') started.resolve(reply);
+        else throw new Error('the paused session still owns this worker');
+      }
+    },
+  };
+  const background = backend.scanProgram(region.id, null, { analysisPriority:'background', autoWasm:true });
+  const finish = await started.promise;
+  backend.setIndexPriority(true);
+  try {
+    for (const analysisPriority of ['interactive', 'user-visible', undefined]) {
+      const result = await backend.scanProgram(region.id, null, { analysisPriority, autoWasm:true });
+      assert.equal(result.callCount, 1);
+      assert.equal(result.callTo[0], 0x1008n);
+      assert.equal(result.refCount, 1);
+      assert.equal(result.refTo[0], 0x1004n);
+    }
+  } finally {
+    backend.setIndexPriority(false);
+    finish({ ok:true });
+    assert.deepEqual(await background, { ok:true });
+  }
+});
+
+async function localGraphWorker(bridge, guessFunctions) {
+  const { installDemandDrivenAnalysis } = await import('../js/analysis/demand-driven-runtime.js');
+  const worker = createClassicLegacyWorker();
+  worker.sandbox.__HEX_ENGINE_BRIDGE__ = bridge;
+  worker.sandbox.Words.setWasmBridge(bridge);
+  const words = new Uint32Array(2 * 65536).fill(NOP);
+  words.set([NOP, 0x97ffffff, RET]);
+  const file = makeFileFromBytes('local.bin', new Uint8Array(words.buffer));
+  const target = 0x1000n;
+  const region = { id:'text', section:'__text', vmAddr:target, fileOffset:0n, size:BigInt(file.size), exec:true };
+  await setupWorkerWithRegions(worker, { file, regions:[region], functionStarts:[target] });
+  const requests = [];
+  const app = {
+    backend:{
+      gen:1, binaryId:'local', guessFunctions,
+      setIndexPriority:paused => worker.sandbox.onmessage({ data:{ t:'indexPriority', paused, epoch:1 } }),
+      scanProgram(regionId, _report, limits) {
+        requests.push(limits);
+        return worker.call('scanProgram', { regionId, ...limits });
+      },
+    },
+    store:new Map([['architecture','arm64'], ['regions',[region]], ['currentRegion',region]]),
+    programRegions:() => [region], codeRegion:() => region, executableRegionFor:() => region,
+    symbols:{ gen:0, funcs:[target], functionCount:1, functionAt:() => ({ start:target, end:target + 12n }) },
+  };
+  const api = installDemandDrivenAnalysis(app);
+  return { app, api, worker, target, requests, snapshot:await api.snapshot() };
+}
+
+test('REG-LOCAL-PRIORITY: Calls never waits for the same-region classic scan it paused', async () => {
+  const { app, api, worker, target, requests, snapshot } = await localGraphWorker(await import('../js/core/hex-engine-bridge.js'));
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const read = worker.sandbox.readScanBlock;
+  worker.sandbox.readScanBlock = async (...args) => {
+    worker.sandbox.readScanBlock = read;
+    started.resolve();
+    await release.promise;
+    return read(...args);
+  };
+  const refs = api.xrefs(snapshot, target, {}, { priority:'background', autoWasm:true });
+  await Promise.race([started.promise, refs.then(() => assert.fail('expected a background read'))]);
+  const local = app.localCallGraph(target, { autoWasm:true });
+  assert.deepEqual(requests.map(request => request.analysisPriority), ['background', 'interactive']);
+  release.resolve();
+  const [calls, xrefs] = await Promise.all([local, refs]);
+  assert.equal(calls.program.callCount, 1);
+  assert.deepEqual(xrefs.value.map(row => row.site), [target + 4n]);
+});
+
+test('REG-LOCAL-WASM: automatic Calls and xrefs cannot reuse manual region or graph caches', async () => {
+  const { app, api, target, requests, snapshot } = await localGraphWorker({});
+  const strict = { autoWasm:true };
+  await assert.rejects(app.localCallGraph(target, strict), /AUTO_WASM_REQUIRED: branches/);
+  const manual = await app.localCallGraph(target, { autoWasm:false });
+  assert.equal(manual.program.callCount, 1);
+  await assert.rejects(app.localCallGraph(target, strict), /AUTO_WASM_REQUIRED: branches/);
+  await assert.rejects(api.xrefs(snapshot, target, {}, strict), /AUTO_WASM_REQUIRED: branches/);
+  assert.equal(await app.localCallGraph(target, { autoWasm:false }), manual);
+  assert.deepEqual(requests.map(request => !!request.autoWasm), [true, false, true, true]);
+});
+
+// Run the actual Calls tab against the installed producers and classic worker.
+// Stub only the surrounding workspace and DOM, observing both graph renders.
+async function renderClassicCalls(app, addr) {
+  const priority = await import('../js/analysis/interactive-priority.js');
+  const src = fs.readFileSync(path.join(JS_DIR, 'ui/product-base.js'), 'utf8');
+  const body = src.slice(src.indexOf('let callDepth = 1;'), src.indexOf('const renderEvidence = (res) => {'));
+  const signal = new AbortController().signal, rendered = [], hints = [];
+  const h = (_tag, cls, textContent) => {
+    const node = { dataset:{}, children:[], textContent, classList:{ add() {} },
+      append(...items) { this.children.push(...items); }, prepend() {}, setAttribute() {} };
+    if (cls === 'ui-hint') hints.push(node);
+    return node;
+  };
+  const render = vm.runInNewContext(body + '\nrenderCalls', {
+    ...priority, app, addr, content:{ replaceChildren() {} }, text:(_ja,en) => en,
+    tabRenderScope:{ spawn:() => signal }, viewCurrent:() => true, routeSignal:signal,
+    h, card:() => ({ root:h(), body:h() }), uiButton:h, loadingState:h, listRow:h,
+    callGraph:program => { rendered.push(program); return { nodes:[], edges:[] }; },
+    findEntryPaths:() => ({ paths:[], complete:true }), functionName:() => 'main',
+    safeBigInt:BigInt, addressText:String, disposeGraphWraps() {}, trackGraphWrap:node => node,
+    graphViewKey:() => 'calls', renderGraph:h, graphLegend:h,
+  });
+  await render();
+  assert.equal(rendered.length, 1);
+  assert.equal(rendered[0].callCount, 1);
+  const hint = hints.find(node => node.textContent?.includes('Indexing is in progress'));
+  assert.ok(hint);
+  return { rendered, hint };
+}
+
+test('REG-CALLS-MODE: manual classic indexing previews and refreshes in explicit JS mode', async t => {
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const previous = globalThis.HEX_ENGINE;
+  t.after(() => {
+    if (previous === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = previous;
+  });
+  globalThis.HEX_ENGINE = 'js';
+  const discovery = Promise.withResolvers();
+  const { app, worker, target, requests } = await localGraphWorker({}, () => discovery.promise);
+  worker.sandbox.HEX_ENGINE = 'js';
+  installSharedAppArtifacts(app);
+  const indexing = app.ensureProgram({ autoWasm:false });
+  assert.ok(app.programBusy);
+  const { rendered } = await renderClassicCalls(app, target);
+  discovery.resolve({ starts:[], complete:true });
+  const full = await indexing;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(full.__hexAutoWasm, false);
+  assert.deepEqual(requests.map(request => !!request.autoWasm), [false, false]);
+  assert.equal(rendered.length, 2);
+  assert.equal(rendered[1], full);
+});
+
+async function assertCallsRetry(priority) {
+  const { installSharedAppArtifacts, ensureCurrentProgram } = await import('../js/analysis/shared-app-artifacts.js');
+  const { app, target, requests } = await localGraphWorker(await import('../js/core/hex-engine-bridge.js'),
+    async () => ({ starts:[], complete:true }));
+  installSharedAppArtifacts(app);
+  const scan = app.backend.scanProgram;
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  let attempts = 0;
+  app.backend.scanProgram = async (...args) => {
+    if (args[2].analysisPriority === (priority ?? 'user-visible') && ++attempts === 1) {
+      started.resolve();
+      await release.promise;
+    }
+    return scan(...args);
+  };
+  const options = priority ? { autoWasm:true, priority } : {};
+  const first = ensureCurrentProgram(app, options);
+  await started.promise;
+  const controller = new AbortController();
+  const second = ensureCurrentProgram(app, { ...options, signal:controller.signal });
+  const { rendered, hint } = await renderClassicCalls(app, target);
+  controller.abort();
+  await assert.rejects(second, { name:'AbortError' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(hint.textContent, /Indexing is in progress/);
+  app.symbols.gen++;
+  release.resolve();
+  const full = await first;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(attempts, 2);
+  if (priority) assert.deepEqual(requests.map(request => request.autoWasm), [true, true, true]);
+  else assert.deepEqual(requests.map(request => [request.analysisPriority, request.autoWasm]), [
+    ['interactive', false], ['user-visible', undefined], ['user-visible', undefined],
+  ]);
+  assert.equal(rendered.length, 2);
+  assert.equal(rendered[1], full);
+  assert.equal(full.gen, app.symbols.gen);
+}
+
+test('REG-CALLS-JOIN: aborting the second waiter leaves Calls subscribed to the first waiter’s retry',
+  () => assertCallsRetry('background'));
+test('REG-CALLS-JOIN: manual requests without priority retain their originating retry',
+  () => assertCallsRetry());
+
+test('REG-CALLS-OVERLAP: a successful manual preview refresh never joins newer unavailable automatic work', async () => {
+  const { installSharedAppArtifacts, ensureCurrentProgram } = await import('../js/analysis/shared-app-artifacts.js');
+  const manual = Promise.withResolvers(), automatic = Promise.withResolvers();
+  const { app, target, requests } = await localGraphWorker({}, (_id, _limit, _progress, options) =>
+    options.autoWasm ? automatic.promise : manual.promise);
+  const { Backend } = await import('../js/backend.js');
+  app.backend._scanProgram = app.backend.scanProgram;
+  app.backend.scanProgram = Backend.prototype.scanProgram;
+  installSharedAppArtifacts(app);
+  const first = app.ensureProgram({ autoWasm:false });
+  const { rendered } = await renderClassicCalls(app, target);
+  const next = ensureCurrentProgram(app, { autoWasm:true, priority:'background' });
+  const newer = app.programBusy;
+  manual.resolve({ starts:[], complete:true });
+  const full = await first;
+  assert.equal(app.programBusy, newer);
+  assert.equal(full.__hexAutoWasm, false);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(rendered.length, 2);
+  assert.equal(rendered[1], full);
+  automatic.resolve({ starts:[], complete:true });
+  await assert.rejects(next, error => {
+    assert.equal(error.code, 'AUTO_WASM_REQUIRED');
+    assert.match(error.cause.message, /AUTO_WASM_REQUIRED: branches/);
+    return true;
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests.map(request => !!request.autoWasm), [false, false, true]);
+  assert.equal(rendered.length, 2);
+});
+
+for (const cancelled of [0, 1]) {
+  test(`REG-CALLS-OVERLAP: automatic retry retains its own preview when waiter ${cancelled + 1} cancels behind a manual scan`, async () => {
+    const { installSharedAppArtifacts, ensureCurrentProgram } = await import('../js/analysis/shared-app-artifacts.js');
+    const { app, target } = await localGraphWorker(await import('../js/core/hex-engine-bridge.js'),
+      async () => ({ starts:[], complete:true }));
+    installSharedAppArtifacts(app);
+    const scan = app.backend.scanProgram;
+    const started = Promise.withResolvers(), release = Promise.withResolvers();
+    const manualStarted = Promise.withResolvers(), manualRelease = Promise.withResolvers();
+    let attempts = 0;
+    app.backend.scanProgram = async (...args) => {
+      const limits = args[2];
+      if (!limits.autoWasm) {
+        manualStarted.resolve();
+        await manualRelease.promise;
+      } else if (limits.analysisPriority === 'background' && ++attempts === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      return scan(...args);
+    };
+    const controllers = [new AbortController(), new AbortController()];
+    const start = index => ensureCurrentProgram(app, {
+      autoWasm:true, priority:'background', signal:controllers[index].signal,
+    });
+    const first = start(0);
+    await started.promise;
+    const { rendered, hint } = await renderClassicCalls(app, target);
+    const manual = app.ensureProgram({ autoWasm:false });
+    await manualStarted.promise;
+    const manualProducer = app.programBusy;
+    const waiters = [first, start(1)];
+    assert.equal(app.programBusy, manualProducer);
+    controllers[cancelled].abort();
+    await assert.rejects(waiters[cancelled], { name:'AbortError' });
+    app.symbols.gen++;
+    release.resolve();
+    const full = await waiters[1 - cancelled];
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(attempts, 2);
+    assert.equal(full.__hexAutoWasm, true);
+    assert.equal(full.gen, app.symbols.gen);
+    assert.doesNotMatch(hint.textContent, /unavailable/);
+    assert.equal(rendered.length, 2);
+    assert.equal(rendered[1], full);
+    manualRelease.resolve();
+    await assert.rejects(manual, /stale shared program symbols/);
+    assert.equal(app.program, full);
+  });
+}
+
+test('REG-INDEX-EARLY: pre-cancelled scan tasks release the pause and active job id', async () => {
+  const worker = createVmScanWorker();
+  const { ctx, HexScanCore:core } = worker;
+  const resets = [];
+  ctx.HexScanCore = { ...core, setIndexPaused(value) { resets.push(value); core.setIndexPaused(value); } };
+  ctx.onmessage({ data:{ t:'cancel', requestId:9, epoch:1 } });
+  await ctx.handleTask({ t:'scanProgram', background:true, id:41, requestId:9, epoch:1 });
+  assert.deepEqual(resets, [false]);
+  assert.equal(vm.runInContext('activeJobsById.size', ctx), 0);
+});
+
+test('REG-INDEX-OWNER: cancelling the last parked legacy request frees the next scan without releasing a peer',
+  () => cancelParkedScans(false));
+test('REG-INDEX-LEASE: cancelling both parked scans preserves the backend pause until resume',
+  () => cancelParkedScans(true));
+
+async function cancelParkedScans(leased) {
+  const { worker } = await localGraphWorker(await import('../js/core/hex-engine-bridge.js'));
+  const core = worker.sandbox.HexScanCore;
+  const post = data => worker.sandbox.onmessage({ data:{ epoch:1, ...data } });
+  const entered = Promise.withResolvers();
+  let checkpoints = 0;
+  worker.sandbox.HexScanCore = { ...core, scanStage1Chunk(options) {
+    if (++checkpoints === 2) entered.resolve();
+    return core.scanStage1Chunk(options);
+  } };
+  if (leased) await post({ t:'indexPriority', paused:true });
+  else core.setIndexPaused(true);
+  const scan = id => post({ t:'scanProgram', regionId:'text', analysisPriority:'background', id, requestId:id });
+  const a = scan(51), b = scan(52);
+  await entered.promise;
+  await post({ t:'cancel', requestId:51 });
+  await a;
+  let released = false;
+  const probe = core.indexCheckpoint().then(() => { released = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(released, false);
+  await post({ t:'cancel', requestId:52 });
+  await b;
+  if (leased) {
+    await tick();
+    assert.equal(released, false);
+    await post({ t:'indexPriority', paused:false });
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  try { assert.equal(released, true); }
+  finally { core.setIndexPaused(false); await probe; }
+  const result = await worker.call('scanProgram', { regionId:'text', analysisPriority:'background' });
+  assert.equal(result.callCount, 1);
+}
+
+test('REG-INDEX-COVERAGE: foreground classification ignores the index pause and reads full blocks', async () => {
+  const { worker, target } = await localGraphWorker(await import('../js/core/hex-engine-bridge.js'));
+  const { sandbox } = worker;
+  const reads = [], read = sandbox.readScanBlock;
+  let checks = 0;
+  sandbox.HexScanCore = { ...sandbox.HexScanCore, async indexCheckpoint() { checks++; } };
+  sandbox.readScanBlock = (offset, length) => { reads.push(length); return read(offset, length); };
+  const request = { regionIds:['text'], gaps:[{ start:target, end:target + 524288n }] };
+  const fast = await worker.call('classifyExecutableCoverage', request);
+  assert.equal(checks, 0);
+  assert.deepEqual(reads.splice(0), [524288]);
+  const staged = await worker.call('classifyExecutableCoverage', { ...request, analysisPriority:'background' });
+  assert.deepEqual(staged, fast);
+  assert.equal(checks, 2);
+  assert.deepEqual(reads, [262144, 262144]);
+});
+
+async function discoveryWorker() {
+  const worker = createClassicLegacyWorker();
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  worker.sandbox.__HEX_ENGINE_BRIDGE__ = bridge;
+  worker.sandbox.Words.setWasmBridge(bridge);
+  const file = makeFileFromBytes('discovery.bin', wordsToBytes([0x94000002, RET, 0xa9bf7bfd, 0x910003fd, RET, NOP]));
+  const region = { id:'text', section:'__text', vmAddr:0x1000n, fileOffset:0n, size:BigInt(file.size), exec:true };
+  await setupWorkerWithRegions(worker, { file, regions:[region], functionStarts:[region.vmAddr] });
+  return { worker, file, region };
+}
+
+test('REG-INDEX-EVIDENCE: automatic foreground discovery bypasses both legacy and evidence checkpoints', async () => {
+  const { worker } = await discoveryWorker();
+  let checks = 0;
+  const { sandbox } = worker;
+  sandbox.HexScanCore = { ...sandbox.HexScanCore, async indexCheckpoint() { checks++; } };
+  const req = { regionId:'text', autoWasm:true, limit:50 };
+  const foreground = await worker.call('guessFunctions', req);
+  assert.equal(checks, 0);
+  const background = await worker.call('guessFunctions', { ...req, analysisPriority:'background' });
+  assert.ok(checks >= 3, 'block, discovery batch and evidence page all cooperated');
+  assert.deepEqual(background, foreground);
+});
+
+test('REG-INDEX-OWNER: final progress can park a completing scan, discovery or coverage request', async () => {
+  const { worker, target } = await localGraphWorker(await import('../js/core/hex-engine-bridge.js'));
+  const { sandbox } = worker;
+  const core = sandbox.HexScanCore, post = sandbox.postMessage;
+  sandbox.postMessage = msg => {
+    if (msg.t === 'ok') core.setIndexPaused(true);
+    post(msg);
+  };
+  for (const t of ['scanProgram', 'guessFunctions', 'classifyExecutableCoverage']) {
+    await worker.call(t, { regionId:'text', gaps:[{ start:target, end:target + 8n }], analysisPriority:'background' });
+    let released = false;
+    const probe = core.indexCheckpoint().then(() => { released = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    try { assert.equal(released, true, t); }
+    finally { core.setIndexPaused(false); await probe; }
+  }
+});
+
+async function legacyIndexBackend(t) {
+  const { Backend } = await import('../js/backend.js');
+  const { worker, file, region } = await discoveryWorker();
+  const { sandbox } = worker;
+  const backend = new Backend();
+  backend.transportEpoch = 1;
+  backend.file = file;
+  backend.formatId = 'macho';
+  const sent = [], tasks = new Map();
+  backend.legacyWorker = {
+    postMessage(data) {
+      sent.push(data);
+      const task = sandbox.onmessage({ data });
+      if (data.id != null) tasks.set(data.id, task);
+    },
+    terminate() {},
+  };
+  sandbox.postMessage = data => backend.legacyWorker.onmessage({ data });
+  t.after(() => backend.dispose());
+  const coverage = () => backend.classifyExecutableCoverage({
+    architecture:'arm64', analysisPriority:'background', regionIds:[region.id],
+    gaps:[{ start:region.vmAddr, end:region.vmAddr + 8n }],
+  });
+  return { worker, region, sandbox, backend, sent, tasks, coverage };
+}
+
+for (const outcome of ['complete', 'cancel']) {
+  test(`REG-INDEX-LEASE: ${outcome} the last read while a foreground lease owns the next pause`, async t => {
+    const { sandbox, backend, tasks, coverage } = await legacyIndexBackend(t);
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    const read = sandbox.readScanBlock;
+    let reads = 0;
+    sandbox.readScanBlock = async (...args) => {
+      if (++reads === 1) {
+        entered.resolve();
+        await release.promise;
+      }
+      return read(...args);
+    };
+    const first = coverage();
+    await entered.promise;
+    const gate = Promise.withResolvers();
+    const lease = interactiveQuery({ backend }, {}, () => gate.promise);
+    let resumed = false;
+    const resume = waitForInteractive({ backend }).then(() => { resumed = true; });
+    if (outcome === 'cancel') {
+      first.cancel();
+      await assert.rejects(first, { name:'AbortError' });
+    }
+    release.resolve();
+    if (outcome === 'complete') await first;
+    await tasks.get(first.requestId);
+    const second = coverage();
+    await tick();
+    try {
+      assert.equal(backend._indexPaused, true);
+      assert.equal(resumed, false);
+      assert.equal(reads, 1, 'second request must stay at its checkpoint');
+    } finally {
+      gate.resolve();
+      await Promise.all([lease, resume, second]);
+    }
+    assert.equal(reads, 2);
+  });
+}
+
+for (const stage of ['guessFunctions', 'classifyExecutableCoverage']) {
+  test(`REG-DISCOVERY-LEASE: foreground automatic discovery bypasses ${stage} parked on the same region`,
+    t => discoverDuringPause(t, stage));
+}
+
+async function discoverDuringPause(t, stage) {
+  const { backend, sandbox, region, sent } = await legacyIndexBackend(t);
+  const { installDemandDrivenAnalysis } = await import('../js/analysis/demand-driven-runtime.js');
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const app = {
+    backend, symbols:new SymbolIndex(), programRegions:() => [region],
+    store:new Map([['regions',[region]], ['architecture','arm64'], ['currentRegion',region]]),
+  };
+  installDemandDrivenAnalysis(app);
+  const parked = Promise.withResolvers(), gate = Promise.withResolvers();
+  const core = sandbox.HexScanCore;
+  const pause = () => interactiveQuery(app, {}, () => gate.promise);
+  let lease = stage === 'guessFunctions' ? pause() : null;
+  sandbox.HexScanCore = { ...core, indexCheckpoint(cancelled) {
+    if (sent.at(-1).t === stage) {
+      lease ??= pause();
+      parked.resolve();
+    }
+    return core.indexCheckpoint(cancelled);
+  } };
+  const background = app.ensureFunctions(region, { priority:'background', autoWasm:true });
+  await parked.promise;
+  const options = { priority:'user-visible', autoWasm:true };
+  const controller = new AbortController();
+  const leaving = app.ensureFunctions(region, { ...options, signal:controller.signal });
+  const visible = app.ensureFunctions(region, options);
+  controller.abort();
+  await assert.rejects(leaving, { name:'AbortError' });
+  let published;
+  try {
+    assert.equal(sent.filter(msg => msg.t === 'guessFunctions').length, 2);
+    assert.equal(await visible, app.symbols);
+    assert.equal(backend._indexPaused, true);
+    published = app.symbols.functionDiscovery;
+    assert.equal(published.complete, true);
+    assert.equal(published.autoWasm, true);
+  } finally {
+    gate.resolve();
+    await Promise.all([lease, background, visible]);
+  }
+  assert.equal(app.symbols.functionDiscovery, published, 'late background work must preserve the completed discovery');
+}
+
+test('REG-INDEX-RESTORE: failed legacy open releases its pause before reporting and resyncs the restored epoch', async t => {
+  const { worker, sandbox, backend, sent, coverage } = await legacyIndexBackend(t);
+  backend.platformWorker = {
+    postMessage({ t, id, epoch }) {
+      if (t === 'open') this.onmessage({ data:{ t:'ok', id, epoch, result:{ formatId:'macho' } } });
+    },
+    terminate() {},
+  };
+  const entered = Promise.withResolvers(), read = Promise.withResolvers(), failed = Promise.withResolvers();
+  const post = sandbox.postMessage;
+  sandbox.postMessage = data => {
+    if (data.t === 'err' && data.epoch === 2) failed.resolve(data);
+    else post(data);
+  };
+  const opening = backend.open({ name:'broken.bin', size:1, slice() {
+    return { arrayBuffer() { entered.resolve(); return read.promise; } };
+  } });
+  await entered.promise;
+  backend.setIndexPriority(true);
+  read.reject(new Error('failed read'));
+  const error = await failed.promise;
+  assert.equal(worker.evalInContext('currentEpoch'), 1);
+  backend.setIndexPriority(false); // still addressed to epoch 2
+  let restored = false;
+  const probe = sandbox.HexScanCore.indexCheckpoint().then(() => { restored = true; });
+  await tick();
+  const releasedBeforeError = restored;
+  post(error);
+  await assert.rejects(opening, /failed read/);
+  assert.equal(backend.transportEpoch, 1);
+  assert.equal(backend._indexPaused, false);
+  assert.equal(releasedBeforeError, true);
+  assert.deepEqual(sent.filter(msg => msg.t === 'indexPriority').at(-1), { t:'indexPriority', epoch:1, paused:false });
+  await probe;
+  assert.ok((await coverage()).spans.length > 0);
+});
+
+test('#10217: interactive metadata-aware scans preserve a parked WASM cursor and suppress non-code calls', async () => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  const worker = createClassicLegacyWorker();
+  worker.sandbox.__HEX_ENGINE_BRIDGE__ = bridge;
+  const code = new Uint32Array([0x94000000, 0x94000002, 0x94000001, RET]);
+  const file = makeFileFromBytes('objects.bin', new Uint8Array(code.buffer));
+  const region = { id:'text', section:'__text', segment:'__TEXT', fileOffset:0n,
+    vmAddr:0x1000n, size:BigInt(file.size), exec:true, zerofill:false,
+    dataInCode:[{ address:0x1004n, length:4 }] };
+  await setupWorkerWithRegions(worker, { file, regions:[region] });
+  worker.evalInContext(`slices[0].info = { filetype:1, isArm64:true, relocations:[
+    { type:2, pcrel:true, length:2, section:'__text', segment:'__TEXT', address:0x1000n }
+  ] };`);
+  const request = { regionId:region.id, autoWasm:true, analysisPriority:'interactive' };
+  const meta = await worker.call('getScanMeta', { regionId:region.id });
+  assert.ok(meta.hasDataInCode && meta.hasObjectBranchRelocations);
+  const expected = await worker.call('scanProgram', request);
+  assert.deepEqual([...expected.callFrom], [0x1008n]);
+  const options = { rangeStart:0x4000n, totalWords:2 };
+  const parked = bridge.wasmCreateArm64ProgramScanSession(options);
+  assert.ok(parked);
+  try {
+    parked.scanChunk(new Uint32Array([NOP]), 1, () => {});
+    for (let i = 0; i < 2; ++i) assert.deepEqual(await worker.call('scanProgram', request), expected);
+    assert.equal(bridge.wasmCreateArm64ProgramScanSession(options), null);
+    const from = [];
+    parked.scanChunk(new Uint32Array([0x94000000]), 1, (_, sites, to, count) => from.push(...sites.slice(0, count)));
+    assert.deepEqual(from, [0x4004n]);
+  } finally { parked.dispose(); }
 });

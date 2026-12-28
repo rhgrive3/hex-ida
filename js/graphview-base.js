@@ -21,7 +21,7 @@ function svgEl(tag, attrs) {
 /**
  * @param {Array} nodes [{id, title, lines:[string], kind, onTap}]
  * @param {Array} edges [{from, to, kind:'true'|'false'|'jump'|'back'|'call', label}]
- * @param {object} opts {height, onNode}
+ * @param {{ instructions?: boolean, viewKey?: string | null, onNode?: (node: object) => void }} [opts]
  * @returns {HTMLElement} スクロール・拡大縮小できる入れ物
  */
 export function renderGraph(nodes, edges, opts) {
@@ -688,7 +688,12 @@ export function graphLegend(kind) {
 /**
  * 関数 1 つの制御フローグラフ。
  * @param {object} model  Semantic Model
- * @param {object} opts {rowOfAddress, addrOfRow, brief(insn) → 1 行の説明, onNode}
+ * @param {{
+ *   rowOfAddress?: (address: bigint) => number | null,
+ *   isPatched?: ((address: bigint) => boolean) | null,
+ *   text?: (instruction: object) => string,
+ *   onNode?: (block: object, address: bigint) => void
+ * }} [opts]
  */
 export function cfgGraph(model, opts) {
   const o = opts || {};
@@ -721,16 +726,19 @@ export function cfgGraph(model, opts) {
 
   const nodes = blocks.map((b) => {
     const lines = [];
+    let patched = false;
     for (const r of b.rows) {
       const insn = byRow.get(r);
       if (!insn) continue;
+      if (o.isPatched?.(insn.address)) patched = true;
       lines.push(o.text ? o.text(insn) : (insn.mnemonic + ' ' + insn.operands).trim());
     }
     const addr = byRow.get(b.startRow) ? byRow.get(b.startRow).address : null;
     return {
       id: b.index,
       title: (addr != null ? '0x' + addr.toString(16).toUpperCase() : '#' + b.index) +
-        (b.isLoopHeader ? pick('  ↺ ループの先頭', '  ↺ loop start') : ''),
+        (b.isLoopHeader ? pick('  ↺ ループの先頭', '  ↺ loop start') : '') +
+        (patched ? pick(' · 書き換え済み', ' · Patched') : ''),
       lines,
       kind: b.isLoopHeader ? 'loop' : (b.index === 0 ? 'entry' : ''),
       addr,
@@ -779,7 +787,13 @@ export function cfgGraph(model, opts) {
  * @param {object} program ProgramIndex
  * @param {object} symbols SymbolIndex
  * @param {BigInt} addr 中心の関数
- * @param {{depth?: (number|string), label?: ((addr: any) => any), limit?: number, onNode?: ((addr: any) => void)}} opts {depth, limit, label(addr), onNode}
+ * @param {{
+ *   depth?: number | string, limit?: number,
+ *   label?: (addr: bigint) => string,
+ *   siteLabel?: (addr: bigint) => string,
+ *   rootRange?: {start: bigint, end: bigint} | null,
+ *   onNode?: (addr: bigint) => void
+ * }} opts
  */
 export function callGraph(program, symbols, addr, opts) {
   const o = opts || {};
@@ -849,7 +863,9 @@ export function callGraph(program, symbols, addr, opts) {
   for (let d = 0; d < depth; d++) {
     const next = [];
     for (const a of frontier) {
-      const range = program ? program.functionRange(a) : null;
+      // A verified end for this view is local to the root, never its neighbours.
+      const range = a === addr && o.rootRange?.start === addr
+        ? o.rootRange : program ? program.functionRange(a) : null;
       if (!range) continue;
       const callees = program.calleesOf(range.start, range.end, limit) || [];
       for (const c of callees) {

@@ -1,6 +1,7 @@
 import { X86_64_DECOMPILE_MAX_BYTES } from '../core/hex-engine-bridge.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { regionContainingAddress, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from '../binary/region-lookup.js';
+import { programAutoWasm, programPublication } from '../analysis/interactive-priority.js';
 import { ProductRouter, createChildTaskScope } from './router.js';
 import { isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import {
@@ -22,6 +23,7 @@ import {
   quickPatchAt,
 } from '../tools.js';
 import { findGlobals, importList } from '../linkage.js';
+import { patchVirtualAddress } from '../patch.js';
 import { inlinePatchAddress } from './inline-patch-entry.js';
 import { findCxxClasses, demangleSwiftObjcBridgeName } from '../rtti.js';
 import { GOAL_BUTTON_LABELS } from '../goals.js';
@@ -900,26 +902,34 @@ function currentAddress(app) {
    screen acts on the function it shows (its route address): following a
    callee link in pseudo-C opens that function without moving the listing's
    selection, so the selected row there may still be the previous function.
-   The listing acts on its selected row. */
+   The listing acts on the address shown in its bar. */
 function routeFunctionAddress(route) {
   if (route?.route?.id !== 'function' || route?.params?.address == null) return null;
   try { return BigInt(route.params.address); } catch { recordFallback('product-base:catch_L6306'); return null; }
 }
 
+// REG-LISTING-TARGET (tests/ui/workbench-columns.browser.mjs): after scrolling
+// 0x100000440 out of view, ";" must follow the bar to the top line (e.g.
+// 0x1000004BC). Read the live viewport since the store updates on the next paint.
+function listingAddress(app) {
+  const viewer = app.viewer;
+  const selected = viewer?.selectedRow ?? app.store.get('selectedRow');
+  const top = viewer?.topRow?.();
+  const visible = viewer?.visibleRows?.();
+  const useSelection = selected != null && selected >= 0 && (top == null || visible == null ||
+    (selected >= top && BigInt(selected) < BigInt(top) + BigInt(visible)));
+  const row = useSelection ? selected : top;
+  return (row != null ? viewer?.rowAddress?.(row) : null) ?? currentAddress(app);
+}
+
 export function commandFunctionTarget(app, route) {
+  if (route?.route?.id === 'code') return resolveFunctionStart(app, listingAddress(app));
   return routeFunctionAddress(route) ?? currentFunctionAddr(app);
 }
 
 export function commandLineTarget(app, route) {
   const routeId = route?.route?.id;
-  if (routeId === 'code') {
-    const row = app.viewer?.selectedRow ?? app.store?.get?.('selectedRow');
-    if (row != null && row >= 0 && app.viewer?.rowAddress) {
-      const rowAddr = app.viewer.rowAddress(row);
-      if (rowAddr != null) return rowAddr;
-    }
-    return currentAddress(app) ?? currentFunctionAddr(app);
-  }
+  if (routeId === 'code') return listingAddress(app);
   if (routeId === 'function') return commandFunctionTarget(app, route) ?? currentAddress(app);
   return currentAddress(app) ?? currentFunctionAddr(app);
 }
@@ -3628,7 +3638,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const pseudoView = activeProvenanceView?.root?.isConnected ? activeProvenanceView : null;
     let viewItems = [];
     try { viewItems = pseudoView?.viewMenuItems?.() || []; } catch { viewItems = []; }
-    menu(functionActionMenuItems(app, addr, { assistant, anchor: { x: r.left + r.width / 2, y: r.bottom + 4 }, viewItems }), r.left + r.width / 2, r.bottom + 4);
+    menu(functionActionMenuItems(app, addr, { assistant, anchor: { x: r.left + r.width / 2, y: r.bottom + 4 }, viewItems }), r.left + r.width / 2, r.bottom + 4, e.currentTarget);
   } }));
   const s = screen(functionName(app, addr), { id: 'function', subtitle: addressText(addr), actions });
   s.heading.title = app.symbols?.nameAt?.(addr) || s.heading.textContent;
@@ -3659,6 +3669,34 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   let pendingPseudoState = routeContext?.restoredState || null;
   let activeProvenanceView = null;
   let activeAssemblyPane = null;
+
+  // REG-PATCH-MARKS (tests/ui/workbench-columns.browser.mjs): editing
+  // byte 0x4ad affects the instruction at 0x4ac. Use the same active
+  // virtual ranges as the backend, even for patches saved by offset.
+  const showPatchStatus = tab === 'pseudocode' || tab === 'flow';
+  let patchRanges = [];
+  const syncPatchStatus = () => {
+    const regions = app.store.get('regions');
+    patchRanges = [];
+    for (const item of app.patches?.list?.() || []) {
+      const start = patchVirtualAddress(item, regions);
+      if (start == null || !item.after?.length) continue;
+      const end = start + BigInt(item.after.length);
+      if (end > addr && start < (verifiedRange?.end ?? addr + 1n)) patchRanges.push({ start, end });
+    }
+    const active = tabbar.querySelector?.('.ui-tab.active');
+    active?.querySelector?.('.ui-patch-marker')?.remove();
+    if (!patchRanges.length || !active) return;
+    const badge = h('span', 'ui-patch-marker', text('書き換え済み', 'Patched'));
+    badge.title = patchRanges.map(range => addressText(range.start)).join(', ');
+    active.append(badge);
+  };
+  const overlapsPatch = (address, width) => {
+    const at = safeNonNegativeBigInt(address);
+    return at != null && patchRanges.some(range => range.start < at + width && range.end > at);
+  };
+  const isPatched = address => overlapsPatch(address, 4n);
+  if (showPatchStatus) syncPatchStatus();
   const disposeProvenanceView = () => {
     activeAssemblyPane?.destroy();
     activeAssemblyPane = null;
@@ -3740,6 +3778,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const affected = Boolean(detail.bulk)
       || (Array.isArray(detail.affectedAddrs) && detail.affectedAddrs.some((a) => normalizeNodeAddr(a) === addr));
     if (!affected) return;
+    // REG-PATCH-MARKS (tests/ui/workbench-columns.browser.mjs): extending
+    // +0x4ad to four bytes changes two rows but not the active count. Use
+    // the patch set's coalesced invalidation before rendering the tab.
+    if (showPatchStatus && detail.bulk) syncPatchStatus();
     syncLiveName(true, { skipScopedInvalidation: true });
   };
   document.addEventListener('hex:notes-attached', onNotesAttached);
@@ -4225,6 +4267,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       ...imageOptions,
       allowGeneralObjcWasm: true,
       globalDataDisplay: true,
+      originalNameAt: a => app.symbols?.originalExact?.(a)?.name,
       name: app.symbols?.nameAt?.(addr), addr,
       rowOfAddress: map.rowOfAddress, addrOfRow: map.addrOfRow,
       symbolFor,
@@ -4269,7 +4312,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         };
       }
       let active = structuredRawLines;
-      if (cleanViewOn) {
+      if (cleanViewOn && !out.warnings?.includes('wasm-style-skipped:work-budget')) {
         try {
           const cleaned = formatCleanViewLines(structuredRawLines, {
             hideTypedefPrelude: false,
@@ -4747,6 +4790,39 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
            (css/theme.css decides). Put away, it leaves a narrow strip that
            brings it back; the toolbar and the tabs keep one 'Assembly' only. */
         let assemblyPane = null;
+        // REG-X86-PATCH-MARKS (tests/ui/workbench-columns.browser.mjs):
+        // +3 belongs to the second two-byte instruction. Share the decoded
+        // widths between the two views, including when the pane is closed.
+        let loadPatchedRows = null;
+        let isInstructionPatched = isPatched;
+        if (currentArch === 'x86_64' && patchRanges.length) {
+          // REG-X86-PATCH-MARKS (#10217): the lookup can outlive first paint,
+          // when the decompile signal detaches. Cancel it with this tab.
+          const widthSignal = tabRenderScope.spawn('patch-widths');
+          const widths = new Map();
+          isInstructionPatched = address => overlapsPatch(address, BigInt(widths.get(address) || 1));
+          let pending = null;
+          loadPatchedRows = () => {
+            if (pending) return pending;
+            if (widthSignal.aborted || !viewCurrent()) return null;
+            pending = loadX86Assembly(app.analysisQueries, addr, widthSignal).then(rows => {
+              if (!rows?.length || !viewCurrent() || widthSignal.aborted ||
+                  activeProvenanceView !== provenanceViewRef) return null;
+              for (const row of rows) widths.set(row.address, row.size || row.raw?.rawBytes?.length);
+              provenanceViewRef?.refreshPatchMarks();
+              return rows;
+            }).catch(() => {
+              if (!widthSignal.aborted) recordFallback('product-base:x86-patch-widths');
+              return null;
+            }).then(rows => {
+              // Keep successful rows shared. Reopening after an incomplete
+              // or rejected load must ask again instead of replaying null.
+              if (!rows) pending = null;
+              return rows;
+            });
+            return pending;
+          };
+        }
         // The instruction the reader pressed in the pane; its line answers it.
         let askedFromAssembly = null;
         const assemblyStrip = uiButton(text('アセンブリ', 'Assembly'), { cls: 'ui-asm-strip', ariaLabel: text('アセンブリを横に表示', 'Assembly beside the code'), onClick: () => setAssemblyShown(true) });
@@ -4755,8 +4831,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         // `class NSString` for an instruction that loads that class reference.
         let slotComments = new Map();
         const makeAssemblyPane = () => createAssemblyPane({
+          isPatched: isInstructionPatched,
           text,
           load: async () => {
+            if (loadPatchedRows) return loadPatchedRows();
             if (currentArch === 'x86_64') {
               return loadX86Assembly(app.analysisQueries, addr, localSignal);
             }
@@ -4865,6 +4943,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         setAssemblyShown(app.prefs?.sideAssembly !== false, { remember: false });
         const provenanceView = createDecompilerProvenanceView(res, {
           dwarf: dwarfDisplayOptions(app, addr),
+          isPatched: patchRanges.length ? isInstructionPatched : null,
           onRowsRendered: () => findBarRef?.refresh(),
           prepareLineHighlights,
           text, signal:routeSignal, stringAt, dataSlots,
@@ -4891,6 +4970,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           },
           extraToolbarActions,
           hostViewMenu: true,
+          // REG-LIGHTNINGCSS-STYLE (pseudocode-offthread-decompile.test):
+          // do not repeat the declined whole-body pass on each string refresh.
+          idaStyle: !res.value.warnings?.includes('wasm-style-skipped:work-budget'),
           wrapFile: app.store.get('fileInfo'),
           functionComment,
           initialAddr,
@@ -4924,6 +5006,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         provenanceViewRef = provenanceView;
         for (const type of ['pointerdown', 'keydown']) provenanceView.root.addEventListener?.(type, () => { askedFromAssembly = null; }, true);
         activeProvenanceView = provenanceView;
+        // Start only after the cancellable display-data wait. A cancelled
+        // view must never start a second request behind the loading screen.
+        void loadPatchedRows?.();
         if (pendingStringLoad && typeof provenanceView?.setStringAt === 'function') {
           const loadRef = pendingStringLoad;
           pendingStringLoad = null;
@@ -5014,6 +5099,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       return;
     }
     const graph = cfgGraph(res.model, {
+      isPatched: patchRanges.length ? isPatched : null,
       rowOfAddress: map.rowOfAddress,
       nameAt: instructionNameAt,
       onNode: (_block, target) => { if (target == null) return; setSyncAddress(app, addr, target); router.navigate('/code/' + BigInt(target).toString()); },
@@ -5132,10 +5218,13 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             const id = String(b?.id ?? `b${index}`);
             const nodeAddr = blockAddrOf(b, id);
             const displayTitle = String(b?.title || b?.label || b?.name || (nodeAddr != null ? addressText(nodeAddr) : id));
+            const instructions = b?.insts ?? b?.instructions;
+            const patched = patchRanges.length && (isPatched(nodeAddr) ||
+              (Array.isArray(instructions) && instructions.some(i => isPatched(i?.address ?? originAddr(i?.origin)))));
             const kind = b?.kind || (cfg.entryBlockId != null && id === String(cfg.entryBlockId) ? 'entry' : '');
             return {
               id,
-              title: displayTitle,
+              title: displayTitle + (patched ? text(' · 書き換え済み', ' · Patched') : ''),
               label: displayTitle,
               lines: blockLinesOf(b),
               kind,
@@ -5221,18 +5310,165 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   let calleesLimit = 50;
   const renderCalls = async () => {
     const tabSignal = tabRenderScope.spawn('render-calls');
-    content.replaceChildren(loadingState(text('呼び出し関係を集めています…', 'Mapping calls…')));
+    let displayed = null;
+    let provenRange = null;
+    let proofPending = false;
+    const loading = loadingState(text('呼び出し関係を集めています…', 'Mapping calls…'));
+    content.replaceChildren(loading);
     try {
-      await app.ensureProgram();
+      // REG-CALLS-RETRY (fewer-clearer-screens.test.mjs): keep the local
+      // preview through stale-symbol retries. Stay strict on automatic
+      // preview and refresh, while retaining explicit manual graphs.
+      const indexing = app.programBusy;
+      const autoWasm = programAutoWasm(app);
+      // REG-CALLS-OVERLAP (scan-parallel-equivalence.test.mjs): capture
+      // the outcome before awaiting local edges. A later automatic scan
+      // must never replace the manual graph or redirect its refresh.
+      const publication = indexing && !app.program && app.localCallGraph
+        ? programPublication(indexing).then(full => full, () => null) : null;
+      // REG-CALLS-UNION (fewer-clearer-screens.test.mjs): a failed
+      // local scan must not abandon the independent publication or launch
+      // another producer. Treat it like a missing local region.
+      let preview = null;
+      if (publication) {
+        try {
+          preview = await app.localCallGraph(addr, { signal:tabSignal, autoWasm }) ?? { program:null };
+        } catch (error) {
+          if (!viewCurrent() || tabSignal.aborted) return;
+          recordFallback('product-base:calls-preview', error);
+          preview = { program:null };
+        }
+      }
+      const program = preview ? preview.program : await app.ensureProgram({ signal:tabSignal, autoWasm });
       if (!viewCurrent() || tabSignal.aborted) return;
-      if (!app.program || app.program.unsupported || (app.program.graphCompleteness && !app.program.graphCompleteness.supported)) {
+      if (!publication) {
+        drawCalls(program, null);
+        return;
+      }
+      const local = supportedCalls(program) ? program : null;
+      const hint = local ? h('p', 'ui-hint', text('索引作成中です。現在の領域の結果を表示しています。', 'Indexing is in progress. Showing local results.')) : loading;
+      if (local) drawCalls(local, hint, true);
+      publication.then(full => {
+        if (!viewCurrent() || tabSignal.aborted) return;
+        if (!full) {
+          hint.textContent = local
+            ? text('全体の索引を取得できません。現在の領域の結果のみ表示しています。', 'The full index is unavailable. Showing local results only.')
+            : text('全体の索引を取得できません。', 'The full index is unavailable.');
+        } else if (local && !supportedCalls(full)) {
+          hint.textContent = text('呼び出し索引が未完成です。現在の領域の結果のみ表示しています。', 'The call index is incomplete. Showing local results only.');
+        } else {
+          drawCalls(local && incompleteCalls(full) ? combinedCalls(local, full) : full, null);
+        }
+      }).catch(error => {
+        if (!viewCurrent() || tabSignal.aborted) return;
+        recordFallback('product-base:calls-draw', error);
+        hint.textContent = local
+          ? text('全体の呼び出しグラフを描画できません。現在の領域の結果のみ表示しています。', 'Could not draw the full call graph. Showing local results only.')
+          : text('呼び出しグラフを描画できません。', 'Could not draw the full call graph.');
+      });
+    } catch (err) {
+      if (tabSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
+      throw err;
+    }
+
+    function supportedCalls(program) {
+      return program && !program.unsupported && program.graphCompleteness?.supported !== false;
+    }
+
+    // REG-CALLS-PARTIAL (fewer-clearer-screens.test.mjs): even a fresh
+    // tab can receive zero edges after a region failure. Prefer the explicit
+    // call coverage and qualify older indexes using their scan flags.
+    function incompleteCalls(program) {
+      const complete = program.graphCompleteness?.callsComplete;
+      if (complete != null) return complete === false;
+      return program.callsCapped || program.completeness?.complete === false;
+    }
+
+    // REG-CALLS-UNION (fewer-clearer-screens.test.mjs): a failed text scan
+    // can lose local edges while other regions add proven callers. Merge the
+    // bounded queries at every hop, without modifying either ProgramIndex.
+    function combinedCalls(local, full) {
+      function mergeRows(first, second, limit) {
+        const rows = new Map();
+        for (const source of [first, second]) {
+          for (const row of source || []) {
+            if (row.candidate || row.confidence === 'candidate') continue;
+            // Match ProgramIndex grouping. Overlapping scans may count the
+            // same sites, so retain the larger proven count rather than sum.
+            const key = `${row.addr ?? 's' + row.site}:${row.edgeKind ?? row.kind ?? 'direct'}`;
+            const prior = rows.get(key);
+            if (!prior || row.count > prior.count) rows.set(key, row);
+          }
+        }
+        return Object.assign([...rows.values()].slice(0, limit), { complete:false });
+      }
+      return {
+        graphCompleteness:{ supported:true, callsComplete:false },
+        functionRange:addr => full.functionRange?.(addr) ?? local.functionRange?.(addr),
+        callersOf:(addr, limit) => mergeRows(local.callersOf?.(addr, limit), full.callersOf?.(addr, limit), limit),
+        calleesOf:(start, end, limit) => mergeRows(local.calleesOf?.(start, end, limit), full.calleesOf?.(start, end, limit), limit),
+      };
+    }
+
+    // REG-CALLS-END (fewer-clearer-screens.test.mjs): the last symbol
+    // may have no end. Keep preview and full publication independent of
+    // the query, and only redraw the most recently committed graph.
+    async function resolveRootEnd() {
+      if (proofPending || provenRange || !displayed?.openEnd) return;
+      const api = app.analysisQueries;
+      if (!api?.function || !api.snapshot) return;
+      const startedLocal = displayed.localOnly;
+      proofPending = true;
+      try {
+        const range = app.validatedFunctionRange?.(addr);
+        if (!range?.ok || range.start !== addr || range.reason !== 'function-end-unproven') return;
+        const snapshot = await api.snapshot({ signal:tabSignal });
+        if (!viewCurrent() || tabSignal.aborted) return;
+        const result = await api.function(snapshot, addr, { signal:tabSignal, texts:false });
+        if (!viewCurrent() || tabSignal.aborted || api !== app.analysisQueries || !displayed) return;
+        const value = result?.value, proof = value?.completeness;
+        const end = proof?.provenEnd;
+        if (!snapshot.snapshotId || result?.snapshotId !== snapshot.snapshotId || result.completeness !== 'complete'
+          || value?.startAddress !== addr || proof?.complete !== true || typeof end !== 'bigint'
+          || end <= addr || end !== value.endAddress || end > range.end || proof.regionId !== range.region.id) return;
+        provenRange = { start:addr, end, regionId:proof.regionId };
+        drawCalls(displayed.program, displayed.previewHint, displayed.localOnly);
+      } catch (error) {
+        if (viewCurrent() && !tabSignal.aborted) recordFallback('product-base:calls-end', error);
+      } finally {
+        // #10211 (REG-CALLS-END): a stale or partial preview must not
+        // suppress a fresh proof. Publication may already have drawn the
+        // full index while this request was pending. Catch up once.
+        proofPending = false;
+        if (startedLocal && displayed && !displayed.localOnly && !provenRange
+            && viewCurrent() && !tabSignal.aborted) void resolveRootEnd();
+      }
+    }
+
+    function drawCalls(program, previewHint, localOnly = false) {
+      if (!viewCurrent() || tabSignal.aborted) return;
+      if (!supportedCalls(program)) {
         content.replaceChildren(emptyState(
           text('呼び出し関係を構築できません', 'Call graph unsupported'),
           text('このアーキテクチャまたはフォーマットではプログラム全体の呼び出し索引に対応していません。', 'Whole-program call index is not supported for this architecture or format.'),
         ));
         return;
       }
-      const graph = callGraph(app.program, app.symbols, addr, {
+      if (!previewHint && incompleteCalls(program)) {
+        previewHint = h('p', 'ui-hint', text('呼び出し索引が未完成です。一部の呼び出しが表示されない場合があります。', 'The call index is incomplete. Some calls may be missing.'));
+      }
+      const fnInfo = app.symbols?.functionAt?.(addr) || null;
+      const openEnd = fnInfo?.start === addr && fnInfo.end == null;
+      // REG-CALLS-END: discovery can put a new start at 0x4004 inside
+      // the preview's [0x4000, 0x4010) while the symbol end stays null.
+      if (provenRange) {
+        const current = openEnd && app.validatedFunctionRange(addr);
+        if (!current?.ok || current.start !== addr || current.region.id !== provenRange.regionId
+          || current.end < provenRange.end) provenRange = null;
+      }
+      const rootRange = provenRange;
+      const graph = callGraph(program, app.symbols, addr, {
+        rootRange,
         depth: callDepth, limit: 8, label: (a) => functionName(app, a),
         // A caller whose function start is unknown is drawn at its call site.
         // Name it like the Callers list does, never as a made-up sub_ function.
@@ -5260,7 +5496,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           onClick: () => {
             if (callDepth === d) return;
             callDepth = d;
-            void renderCalls();
+            drawCalls(program, previewHint, localOnly);
           },
         });
         dBtn.dataset.depth = String(d);
@@ -5298,8 +5534,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         } catch { recordFallback('product-base:catch_L4106'); }
         return null;
       };
-      const { paths, complete } = findEntryPaths(app.program, nameOf, addr);
-      if (!paths.length) {
+      // REG-CALLS-ENTRY (#10211, fewer-clearer-screens.test.mjs): a local
+      // preview can be complete within its region and still miss _main.
+      const { paths, complete } = findEntryPaths(program, nameOf, addr, { callsComplete:!previewHint });
+      if (!paths.length && complete && !previewHint) {
         origin.body.append(h('p', 'ui-sub', text('入口までの道は見つかりませんでした。', 'No path from a known entry point.')));
       } else {
         for (const path of paths) {
@@ -5320,18 +5558,54 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         }
       }
       if (!complete) origin.body.append(h('p', 'ui-hint', text('一部のみ探索', 'Partial search')));
-      disposeGraphWraps();
 
       const listsGrid = h('div', 'ui-card-grid ui-call-summary');
-      const rawCallers = typeof app.program.callersOf === 'function' ? (app.program.callersOf(addr, callersLimit + 1) || []) : [];
+      const rawCallers = typeof program.callersOf === 'function' ? (program.callersOf(addr, callersLimit + 1) || []) : [];
       const callersTruncated = rawCallers.length > callersLimit;
       const callers = callersTruncated ? rawCallers.slice(0, callersLimit) : rawCallers;
-      const fnInfo = app.symbols?.functionAt?.(addr) || null;
-      const rawCallees = typeof app.program.calleesOf === 'function'
-        ? (app.program.calleesOf(fnInfo?.start ?? addr, fnInfo?.end ?? null, calleesLimit + 1) || [])
+      const rawCallees = typeof program.calleesOf === 'function'
+        ? (program.calleesOf(fnInfo?.start ?? addr, fnInfo?.end ?? rootRange?.end ?? null, calleesLimit + 1) || [])
         : [];
       const calleesTruncated = rawCallees.length > calleesLimit;
       const callees = calleesTruncated ? rawCallees.slice(0, calleesLimit) : rawCallees;
+      // REG-MACHO-DATA-XREF: keep dispatch-table uses distinct from call
+      // edges (tests/phase7/issue-3882-analysis-query-xrefs-continuation.test.mjs).
+      // REG-CALLS-TABLE (tests/ui/fewer-clearer-screens.test.mjs):
+      // with zero callers, a slow table scan used to hide even known
+      // callees. Only supplement the card that requested the lookup.
+      async function appendTableReferences(body) {
+        const current = () => viewCurrent() && !tabSignal.aborted && shell.parentNode === content && body.isConnected;
+        const showFailure = () => body.append(h('p', 'ui-hint', text('データからの参照は確認できませんでした。', 'Data references could not be checked.')));
+        try {
+          const snapshot = await app.analysisQueries.snapshot({ signal:tabSignal });
+          if (!current()) return;
+          const refs = await app.analysisQueries.xrefs(snapshot, addr, { offset:0, limit:5, dataPointersOnly:true }, { signal:tabSignal });
+          if (!current()) return;
+          // REG-CALLS-TABLE (#10217, fewer-clearer-screens.test.mjs): a
+          // failed provider can resolve with a status instead of rejecting.
+          // Unsupported formats have no provider and need no warning.
+          if (refs.status?.reason === 'data-references-failed') {
+            showFailure();
+            return;
+          }
+          const pointers = refs.value.filter(row => row.kind === 'data-pointer');
+          if (pointers.length) {
+            body.append(h('p', 'ui-hint', text(
+              'データの表がこの関数を指しています。間接呼び出しに使われる可能性があります。',
+              'A table points to this function. It may be called indirectly.')));
+            for (const { site } of pointers.slice(0, 5)) {
+              body.append(listRow({
+                title:addressText(site), subtitle:text('データ内のポインタ', 'Data pointer'),
+                onClick:() => openAddressTarget(app, router, site),
+              }));
+            }
+          }
+        } catch (error) {
+          if (!current()) return;
+          recordFallback('product-base:table-xrefs-unavailable');
+          showFailure();
+        }
+      }
       const appendCalls = (body, list) => {
         body.append(list);
         const remaining = list.children.length - 4;
@@ -5348,8 +5622,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         body.append(expand);
       };
       const callersCard = card(text(`呼び出し元（${callers.length}${callersTruncated ? '+' : ''}）`, `Callers (${callers.length}${callersTruncated ? '+' : ''})`));
-      if (!callers.length) {
-        callersCard.body.append(h('p', 'ui-sub', text('呼び出し元は見つかりませんでした。', 'No callers found.')));
+      if (!callers.length && !previewHint && rawCallers.complete !== false) {
+        callersCard.body.append(h('p', 'ui-sub', text('直接の呼び出し元は確認できませんでした。', 'No direct callers confirmed.')));
         // REG-CALLS-OBJC-NONE: "no callers" for -[AppController application:…]
         // read as dead code; a message send never appears as a direct call.
         if (/^[-+]\[/.test(functionName(app, fnInfo?.start ?? addr))) {
@@ -5374,12 +5648,15 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         if (callersTruncated) {
           callersCard.body.append(uiButton(text('さらに読み込む（+50）', 'Load more (+50)'), {
             cls: 'ui-secondary-action',
-            onClick: () => { callersLimit += 50; void renderCalls(); },
+            onClick: () => { callersLimit += 50; drawCalls(program, previewHint, localOnly); },
           }));
         }
       }
       const calleesCard = card(text(`呼び出し先（${callees.length}${calleesTruncated ? '+' : ''}）`, `Callees (${callees.length}${calleesTruncated ? '+' : ''})`));
-      if (!callees.length) {
+      if (openEnd && !rootRange) {
+        calleesCard.body.append(h('p', 'ui-hint', text('関数の終端が未確定のため、呼び出し先が一部表示されない場合があります。', 'The function end is unknown. Some callees may be missing.')));
+      }
+      if (!callees.length && (!openEnd || rootRange) && !previewHint && rawCallees.complete !== false) {
         calleesCard.body.append(h('p', 'ui-sub', text('呼び出し先は見つかりませんでした。', 'No callees found.')));
       } else {
         if (calleesTruncated) {
@@ -5400,7 +5677,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         if (calleesTruncated) {
           calleesCard.body.append(uiButton(text('さらに読み込む（+50）', 'Load more (+50)'), {
             cls: 'ui-secondary-action',
-            onClick: () => { calleesLimit += 50; void renderCalls(); },
+            onClick: () => { calleesLimit += 50; drawCalls(program, previewHint, localOnly); },
           }));
         }
       }
@@ -5408,11 +5685,32 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       listsGrid.append(callersCard.root, calleesCard.root);
       // REG-UI-CALLS-VIEW: repeated entry steps left no graph visible on phones.
       shell.classList.add('ui-calls');
-      shell.append(listsGrid, origin.root, callsActions, trackGraphWrap(renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('calls') })), graphLegend('call'));
-      content.replaceChildren(shell);
-    } catch (err) {
-      if (tabSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
-      throw err;
+      // REG-CALLS-RETRY (fewer-clearer-screens.test.mjs): renderGraph may
+      // throw after the lists are built. Keep the visible preview's pan,
+      // zoom and click handlers alive until the new shell is ready.
+      const legend = graphLegend('call');
+      const graphWrap = renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('calls') });
+      try {
+        shell.append(listsGrid, origin.root, callsActions, graphWrap, legend);
+        if (previewHint) shell.prepend(previewHint);
+        // REG-CALLS-RETRY (fewer-clearer-screens.test.mjs): even the DOM
+        // swap can fail. Keep the previous wrappers tracked until it commits.
+        content.replaceChildren(shell);
+      } catch (error) {
+        if ('dispose' in graphWrap && typeof graphWrap.dispose === 'function') graphWrap.dispose();
+        throw error;
+      }
+      disposeGraphWraps();
+      trackGraphWrap(graphWrap);
+      displayed = { program, previewHint, localOnly, openEnd };
+      void resolveRootEnd();
+      // #10211 / #10214: publish the graph synchronously and never append
+      // table references to a preview replaced during the lookup.
+      // REG-CALLS-TABLE: a partial index cannot rule out callers, but
+      // an independently confirmed data pointer still belongs on the card.
+      if (!localOnly && !callers.length && app.analysisQueries?.xrefs) {
+        void appendTableReferences(callersCard.body);
+      }
     }
   };
 
@@ -5881,7 +6179,7 @@ async function exportReportFromProduct(app, format) {
 async function importProjectFromProduct(app) {
   if (guardFileLoading(app)) return;
   const file=await pickOneFile('.hexproj,application/json'); if(!file)return;
-  try { await app.importProjectFile(file); toast(text('プロジェクトを復元しました。','Project restored.')); }
+  try { await app.importProjectFile(file); toast(app.notes?.memoryOnly ? temporaryImportMessage() : text('プロジェクトを復元しました。','Project restored.')); }
   catch(error){toast(formatProjectError(error, i18nLang()));}
 }
 async function exportDeltaFromProduct(app) {
@@ -5917,14 +6215,43 @@ function confirmActionDialog(title, message, confirmLabel, cancelLabel) {
   });
 }
 
+function temporaryImportMessage() {
+  return text('このタブ内に復元しました。作業内容は端末には保存されません。', 'Restored in this tab only. Your work will not be saved to this device.');
+}
+
+function confirmDeltaReplacement({ added, overwritten, deleted, fields }) {
+  const labels = {
+    names: text('名前', 'Names'), comments: text('メモ', 'Notes'),
+    bookmarks: text('ブックマーク', 'Bookmarks'), patches: text('書き換え', 'Patches'),
+    vars: text('変数名', 'Variables'), types: text('型', 'Types'),
+    structs: text('構造体', 'Structures'), projectAnnotations: text('注釈', 'Annotations'),
+  };
+  const affected = [...new Set(fields.map(field => labels[field] || text('表示・手動解析の設定', 'Display and analysis settings')))];
+  return confirmActionDialog(
+    text('現在の作業を置き換えますか？', 'Replace current work?'),
+    text(`追加 ${added} 件、上書き ${overwritten} 件、削除 ${deleted} 件\n${affected.join('、')}\n\n読み込むと元に戻せません。`,
+      `Add ${added}, overwrite ${overwritten}, delete ${deleted}\n${affected.join(', ')}\n\nThis cannot be undone.`),
+    text('置き換える', 'Replace'), text('キャンセル', 'Cancel'),
+  );
+}
+
 async function importDeltaFromProduct(app, router = null) {
   if (guardFileLoading(app)) return false;
   if (typeof app.importDeltaJson !== 'function') { toast(text('差分セッション機能は利用できません。', 'Delta session import is unavailable.')); return false; }
+  const epoch = app.backend.gen;
+  const slice = app.store.get('sliceIndex');
+  const assertCurrent = () => {
+    if (app.backend.gen !== epoch || app.store.get('sliceIndex') !== slice || app.store.get('fileLoading')) {
+      throw new Error('HEX_WORKSPACE_STALE');
+    }
+  };
   const file = await pickOneFile('.json,application/json');
   if (!file) return false;
   try {
     const raw = await file.text();
-    let res = await app.importDeltaJson(raw);
+    assertCurrent();
+    const options = { confirmReplace: confirmDeltaReplacement };
+    let res = await app.importDeltaJson(raw, options);
     if (res?.hashMismatch) {
       const importedName = String(res?.record?.fingerprint?.name || file.name || text('不明', 'unknown'));
       const importedHash = String(res?.record?.fingerprint?.sha256 || '').slice(0, 12) || '—';
@@ -5944,13 +6271,18 @@ async function importDeltaFromProduct(app, router = null) {
         toast(text('差分の読み込みをキャンセルしました。', 'Delta import cancelled.'));
         return false;
       }
-      res = await app.importDeltaJson(raw, { allowMismatch: true });
+      assertCurrent();
+      res = await app.importDeltaJson(raw, { ...options, allowMismatch: true });
+    }
+    if (res?.cancelled) {
+      toast(text('差分の読み込みをキャンセルしました。', 'Delta import cancelled.'));
+      return false;
     }
     if (!res?.ok) {
       toast(formatProjectError(res?.error || { code: 'HEX_PROJECT_INVALID' }, i18nLang()));
       return false;
     }
-    toast(text('差分を読み込みました。', 'Delta imported.'));
+    toast(app.notes?.memoryOnly ? temporaryImportMessage() : text('差分を読み込みました。', 'Delta imported.'));
     const activeRouter = router || window.__hexUi?.router || null;
     if (activeRouter?.current?.fullPath) {
       if (activeRouter.current.route?.id === 'code') app.viewer?.render?.();
@@ -5976,7 +6308,11 @@ async function resetDeltaFromProduct(app) {
     return false;
   }
   try {
-    await app.resetDeltaSession();
+    if (!await app.resetDeltaSession()) {
+      toast(text('差分セッションをリセットできませんでした。現在の編集内容は保持されています。',
+        'Could not reset the delta session. Your current edits were kept.'));
+      return false;
+    }
     toast(text('差分セッションをリセットしました。', 'Delta session reset.'));
     return true;
   } catch (error) {
@@ -6188,9 +6524,9 @@ function renderAdvanced(app) {
       { icon: 'export', title: text('プロジェクトを書き出す（.hexproj）', 'Export project (.hexproj)'), onClick: file(() => exportProjectFromProduct(app)) },
       { icon: 'import', title: text('プロジェクトを読み込む', 'Import project'), subtitle: text('同じバイナリを開いている場合のみ復元できます。', 'Restores only onto the same file'), onClick: file(() => importProjectFromProduct(app)) },
     ]],
-    [text('変更差分のみ（名前・メモ・ブックマーク）', 'Changes only (names, notes, bookmarks)'), [
+    [text('変更点（名前・メモ・ブックマーク・書き換えなど）', 'Changes (names, notes, bookmarks, patches and more)'), [
       { icon: 'export', title: text('変更点を書き出す（.json）', 'Export changes (.json)'), onClick: file(() => exportDeltaFromProduct(app)) },
-      { icon: 'import', title: text('変更点を読み込む（.json）', 'Import changes (.json)'), onClick: file(() => importDeltaFromProduct(app)) },
+      { icon: 'import', title: text('変更点を読み込む（.json）', 'Import changes (.json)'), subtitle: text('現在の変更点をファイルの内容で置き換えます。', 'Replaces current changes with those in the file.'), onClick: file(() => importDeltaFromProduct(app)) },
     ]],
   ];
   for (const [title, rows] of groups) {
@@ -6222,7 +6558,11 @@ const DECOMPILE_WARNING_TEXT = [
   [/^Semantic IR is unavailable/, () => ['この関数は意味解析が利用できないため、関数全体を簡易版の逆コンパイラで出しています。', 'Semantic IR is unavailable, so the entire function used the fallback decompiler.']],
   // The C++ engine reports codes; they reached the reader untranslated.
   [/^unknown-call-arguments$/, () => ['一部の呼び出しで引数が不明か、レジスタから推定されています。', 'Some call arguments are unknown or inferred from registers.']],
-  [/^unsupported-instruction$/, () => ['エンジンが対応していない命令があり、その動作は疑似Cに出ていません。アセンブリも確認してください。', 'Some instructions are not supported by the engine and their effect is missing here. Check the assembly too.']],
+  [/^unknown-call-arguments:(0x[0-9A-F]+)$/, (m) => [`${m[1]} の呼び出しなどで、引数が不明か、レジスタから推定されています。`, `Some call arguments are unknown or inferred from registers, including at ${m[1]}.`]],
+  [/^ambiguous-return$/, () => ['戻り値が汎用レジスタと浮動小数点レジスタのどちらに入るか判別できません。', 'The return value could be in a general-purpose or floating-point register.']],
+  [/^unresolved-post-call-value$/, () => ['呼び出し後のレジスタの値を特定できません。', 'Some register values after a call are uncertain.']],
+  [/^unresolved-jump-table$/, () => ['ジャンプテーブルの分岐先を特定できません。', 'Jump table targets could not be resolved.']],
+  [/^unsupported-instruction$/, () => ['疑似Cで正確に表せない処理があります。アセンブリも確認してください。', 'Some operations cannot be represented exactly in pseudocode. Check the assembly.']],
   [/^unshown-exception-code:(\d+)$/, (m) => [`例外が起きたときの後片付けのコード（${m[1]} か所、関数の呼び出しを含む）は、疑似Cに出ていません。アセンブリで確認してください。`, `Exception clean-up code (${m[1]} place${m[1] === '1' ? '' : 's'}, with function calls) is not in this pseudocode. See the assembly.`]],
   [/^unresolved-indirect-branch$/, () => ['行き先が分からない間接分岐があり、その先の処理は出ていません。', 'An indirect branch could not be resolved; the code behind it is missing.']],
   [/^unresolved-indirect-call$/, () => ['呼び出し先が分からない間接呼び出しがあります。', 'Some indirect calls have an unknown target.']],
@@ -6230,6 +6570,7 @@ const DECOMPILE_WARNING_TEXT = [
   // as a call. The IR flag records an unproven forwarded return.
   [/^dropped-tail-call$/, () => ['末尾の呼び出しで、戻り値がどう引き継がれるか確認できません。', 'How the tail call forwards its return value is uncertain.']],
   [/^cfg-incomplete$/, () => ['関数の流れを最後まで追えず、出ていない処理があります。', 'The control flow is incomplete; some code is missing.']],
+  [/^wasm-style-skipped:work-budget$/, () => ['整形の処理上限に達したため、エンジンの出力をそのまま表示しています。', 'Formatting exceeded its work budget. Showing the original engine output.']],
   [/^output-truncated$/, () => ['長すぎるため、途中までの表示です。', 'The output was cut off because it is too long.']],
 ];
 
@@ -6388,7 +6729,7 @@ function setAttrIfChanged(node, name, value) {
   if (node.getAttribute?.(name) !== value) node.setAttribute(name, value);
 }
 
-function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
+function installAddressBar(app, router, addrbar, { onFunction = null, hasActiveModalOverlay }) {
   if (!addrbar) return { refreshLanguage() {}, destroy() {} };
   const ac = typeof AbortController === 'function' ? new AbortController() : null;
   const sigOpts = ac ? { signal: ac.signal } : undefined;
@@ -6476,6 +6817,55 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
     ariaLabel: text('現在の関数を疑似Cで開く', 'Open current function as pseudocode'),
     onClick: () => requireFile(app, () => openPseudocode(fnStart ?? currentFunctionAddr(app), curAddr)),
   });
+  // #10214 (tests/ui/workbench-columns.browser.mjs): Code opened at
+  // _main (0x1000004E0) has no next function. Its analysis window also
+  // includes the trailing NOP at 0x100000538. Only a complete CFG proof
+  // for that exact route can admit the call at 0x1000004FC (#2409).
+  let pendingProof = null;
+  const openProvenInstruction = async address => {
+    const route = router.current;
+    const start = route?.route?.id === 'code' ? safeBigInt(route.params?.address) : null;
+    const range = start == null ? null : app.validatedFunctionRange?.(start);
+    const api = app.analysisQueries;
+    if (!api?.function || !range?.ok || range.start !== start || range.reason !== 'function-end-unproven'
+        || address <= start || address >= range.end) {
+      openPseudocode(null, address);
+      return;
+    }
+    const scope = createChildTaskScope(router.routeController?.signal);
+    pendingProof = scope;
+    const signal = scope.spawn();
+    const epoch = app.backend.gen, slice = app.store.get('sliceIndex');
+    const current = () => !signal.aborted && router.current === route && app.analysisQueries === api
+      && app.backend.gen === epoch && app.store.get('sliceIndex') === slice && !isFileLoading(app)
+      && app.viewer.selectedRow >= 0 && app.viewer.rowAddress(app.viewer.selectedRow) === address
+      && !hasActiveModalOverlay();
+    try {
+      const snapshot = await api.snapshot({ signal });
+      if (!current()) return;
+      const result = await api.function(snapshot, start, { signal, texts: false });
+      if (!current()) return;
+      const value = result.value;
+      const proof = value?.completeness;
+      // #10214 (workbench-columns.browser.mjs): discovery can make
+      // 0x1000004FC a new function start without changing the snapshot.
+      // A late proof for _main must still fit its current analysis window.
+      const live = app.validatedFunctionRange(start);
+      if (!live?.ok || live.start !== start || live.region.id !== range.region.id || address >= live.end) return;
+      const verified = result.snapshotId === snapshot.snapshotId && result.completeness === 'complete'
+        && value?.startAddress === start && proof?.complete === true && proof.regionId === range.region.id
+        && address < proof.provenEnd && proof.provenEnd <= range.end && proof.provenEnd <= live.end
+        && value.model?.instructions?.some(ins => ins.address === address);
+      openPseudocode(verified ? start : null, address);
+    } catch (error) {
+      if (!current() || error?.name === 'AnalysisSnapshotStaleError') return;
+      recordFallback('product-base:inspector-proof');
+      openPseudocode(null, address);
+    } finally {
+      scope.abort();
+      if (pendingProof === scope) pendingProof = null;
+    }
+  };
   // REG-INSPECTOR-ADDRESS (#10182): the pane below the code keeps explaining
   // the selected line after it has scrolled away, while this bar moves on to
   // the top line. Its buttons name their own address: with 0x490 explained
@@ -6483,6 +6873,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
   const onLineAction = (event) => {
     const { action, address } = event.detail || {};
     if (typeof address !== 'bigint') return;
+    pendingProof?.abort();
     requireFile(app, () => {
       if (action === 'xrefs') showXrefs(app, address);
       else if (action === 'patch') inlinePatchAddress(app, address);
@@ -6491,7 +6882,11 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
         if (start == null) openPseudocode(null, address);
         else router.navigate(functionTabPath(BigInt(start), action.slice(5)));
       } else if (action === 'flow') onLineAction({ detail: { action: 'view:flow', address } });
-      else if (action === 'pseudo') openPseudocode(app.symbols?.functionAt?.(address)?.start ?? app.symbols?.functionStartAt?.(address) ?? null, address);
+      else if (action === 'pseudo') {
+        const start = app.symbols?.functionAt?.(address)?.start ?? app.symbols?.functionStartAt?.(address);
+        if (start != null) openPseudocode(start, address);
+        else void openProvenInstruction(address);
+      }
     });
   };
   addrbar.addEventListener('hex:line-action', onLineAction, sigOpts);
@@ -6601,17 +6996,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
   const update = () => {
     frame = 0;
     const region = app.store.get('currentRegion');
-    // Describe the focused line: the selected row while it is on screen,
-    // otherwise the top line (what the bar showed before).
-    const viewer = app.viewer;
-    const row = app.store.get('selectedRow');
-    let addr = null;
-    if (row != null && row >= 0 && viewer?.rowAddress && typeof viewer.topRow === 'function') {
-      const top = Number(viewer.topRow());
-      const visible = Number(viewer.visibleRows?.() ?? 0);
-      if (Number(row) >= top && Number(row) < top + visible) addr = viewer.rowAddress(row);
-    }
-    if (addr == null) addr = app.store.get('currentAddress') ?? null;
+    const addr = listingAddress(app);
     curAddr = addr;
     if (addr != null && cur) { const addrText = addrHex(addr); if (cur.textContent !== addrText) cur.textContent = addrText; }
     const sym = app.symbols;
@@ -6628,7 +7013,15 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
     // forced a synchronous layout per frame (32% of scroll CPU on a throttled
     // iPad). The ResizeObserver on the bar and its children already sees a
     // pill that appears, hides or changes width.
-    if (start == null) { fn.hidden = true; pseudo.hidden = true; if (!addrbarOverflowTracksContent) syncAddrbarOverflow(); return; }
+    if (start == null) {
+      // REG-TITLE-FILE (tests/ui/workbench-columns.browser.mjs): opening
+      // second.raw after _apply_damage must also clear the mirrored title.
+      if (fn.textContent) fn.textContent = '';
+      fn.hidden = true;
+      pseudo.hidden = true;
+      if (!addrbarOverflowTracksContent) syncAddrbarOverflow();
+      return;
+    }
     const offset = BigInt(addr) - BigInt(start);
     const fnText = functionName(app, start) + (offset > 0n ? '+0x' + offset.toString(16).toUpperCase() : '');
     if (fn.textContent !== fnText) fn.textContent = fnText;
@@ -6637,7 +7030,15 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
     if (!addrbarOverflowTracksContent) syncAddrbarOverflow();
   };
   const scheduleUpdate = () => { if (!frame) frame = requestAnimationFrame(update); };
+  // REG-LISTING-TARGET: expanding the viewport can reveal 0x100000490
+  // without moving the top row. Refresh the bar when that selection returns.
+  if (app.viewer?.vp && typeof ResizeObserver === 'function') {
+    const observer = new ResizeObserver(scheduleUpdate);
+    observer.observe(app.viewer.vp);
+    detachFns.push(() => observer.disconnect());
+  }
   const unsubscribe = app.store.subscribe((_state, patch) => {
+    if (pendingProof && patch && ('selectedRow' in patch || 'currentRegion' in patch || 'fileInfo' in patch || 'sliceIndex' in patch)) pendingProof.abort();
     if (patch && ('patches' in patch || 'currentRegion' in patch || 'architecture' in patch || 'fileInfo' in patch)) syncPatchButtons();
     // symbolsGen/symbolsReady: the function name and 疑似C appear for the top
     // line as soon as functions are known, not only after the next click.
@@ -6693,6 +7094,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
   document.addEventListener('hex:notes-attached', onAddrNotesAttached);
   update();
   const destroy = () => {
+    pendingProof?.abort();
     ac?.abort();
     for (const off of detachFns) off();
     unsubscribe();
@@ -8302,6 +8704,7 @@ export function installProductUI(app, { beforeStart } = {}) {
 
   const cleanupViewport = installViewportBridge();
   const addressBar = installAddressBar(app, router, appRoot.querySelector('.addrbar'), {
+    hasActiveModalOverlay,
     // The bar and the function list always name the same function.
     onFunction: (start) => { listedFunction = safeBigInt(start); functionSidebar.markCurrent(); fileMap.markCurrent(); },
   });
@@ -8515,7 +8918,7 @@ export function installProductUI(app, { beforeStart } = {}) {
           if (lineAddr != null) {
             const regions = app.store?.get?.('regions') || [];
             const region = regionContainingAddress(regions, lineAddr);
-            const fnAtLine = region?.exec ? currentFunctionAddr(app) : null;
+            const fnAtLine = region?.exec ? commandFunctionTarget(app, curRoute) : null;
             if ((region && !region.exec) || fnAtLine == null) {
               showXrefs(app, lineAddr);
               return;

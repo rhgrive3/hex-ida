@@ -350,3 +350,26 @@ test('browser producers: optional symbol restore failure still allows discovery;
   assert.equal(getEventListeners(b.signal, 'abort').length, 0);
   assert.deepEqual(log, [['functions', 'one'], ['functions', 'two']]);
 });
+
+// REG-MACHO-DISCOVERY-BUDGET (#5558): replaying 199,941 LC seeds
+// once left only 59 slots for 100 stubs. Test both producer entry points
+// with one known seed and one actual addition, preserving truncation.
+for (const make of [fixture, installedFixture]) {
+  test(`discovery only spends the global budget on new starts (${make.name})`, async () => {
+    const { app } = await make();
+    app.symbols.addFunctions([4n]);
+    const shares = [];
+    app.backend.guessFunctions = (id, limit) => {
+      shares.push([id, limit]);
+      return id === 'one'
+        ? { starts:new BigUint64Array([4n, 8n]), complete:false, capped:true, truncationReason:'function-start-cap-reached' }
+        : { starts:new BigUint64Array([64n]), complete:true };
+    };
+    const symbols = await app.ensureFunctions();
+    assert.deepEqual(shares, [['one', 200000], ['two', 399998]]);
+    assert.deepEqual([...symbols.funcs], [4n, 8n, 64n]);
+    assert.equal(symbols.functionDiscovery.complete, false);
+    assert.equal(symbols.functionDiscovery.capped, true);
+    assert.deepEqual(symbols.functionDiscovery.reasons, ['one:function-start-cap-reached']);
+  });
+}

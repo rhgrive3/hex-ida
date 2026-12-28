@@ -1291,6 +1291,14 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/pseudocode-first-view.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
       "path": "tests/ui/pseudocode-light-view.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -17439,6 +17447,11 @@
     },
     {
       "path": "tests/scale-partial-reduction.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/interactive-graph.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },

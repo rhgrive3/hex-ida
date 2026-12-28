@@ -891,6 +891,11 @@ static void test_scan_register_effects() {
     assert(rmw(w | 31u) == 1u);
   }
   assert(gp_write_reg_mask(0xf8201c01u) == 3u); // LDRAA X1,[X0,#8]!
+  for (uint32_t w : {0xf8201c01u, 0xf8a01c01u, 0xd9c00801u, 0x99c00801u}) {
+    assert(decode_reg_usage(w).ret_write_kind == 2u); // X0 base updated
+    assert(decode_reg_usage(w & ~1u).ret_write_kind == 0u); // constrained overlap
+  }
+  assert(decode_reg_usage(0xf8201401u).ret_write_kind == 0u); // no writeback
   assert(rmw(0xf8201c01u) == 0u);
   for (uint32_t w : {0xd9008020u, 0xd8000080u, 0x5c000080u, 0xfa430820u}) {
     assert(gp_write_reg_mask(w) == 0u && rmw(w) == 1u); // STLUR, PRFM, LDR D0, CCMP
