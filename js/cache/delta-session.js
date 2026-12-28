@@ -348,6 +348,7 @@ export function normalizeStagedAutoAnalysis(raw) {
     },
     callgraph: {
       completed: current && normCallgraph.completed === true,
+      autoWasm: current && normCallgraph.autoWasm === true,
       functionCount: toSafeNonNegInt(normCallgraph.functionCount, 0),
       callCount: toSafeNonNegInt(normCallgraph.callCount, 0),
       refCount: toSafeNonNegInt(normCallgraph.refCount, 0),

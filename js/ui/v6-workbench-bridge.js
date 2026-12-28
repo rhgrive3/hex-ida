@@ -2985,6 +2985,7 @@ export class V6Workbench {
         status: AUTO_ANALYSIS_STATUS.DONE,
         completed: cs.callgraph.functionCount,
         total: cs.callgraph.functionCount,
+        autoWasm: cs.callgraph.autoWasm,
         functionCount: cs.callgraph.functionCount,
         callCount: cs.callgraph.callCount,
         refCount: cs.callgraph.refCount,
@@ -3050,6 +3051,7 @@ export class V6Workbench {
         },
         callgraph: {
           completed: finished(staged.stages.callgraph),
+          autoWasm: staged.stages.callgraph.autoWasm === true,
           functionCount: staged.stages.callgraph.functionCount,
           callCount: staged.stages.callgraph.callCount,
           refCount: staged.stages.callgraph.refCount,
@@ -3771,6 +3773,7 @@ export class V6Workbench {
             staged.stages.callgraph.completed = staged.stages.callgraph.functionCount;
             staged.stages.callgraph.total = staged.stages.callgraph.functionCount;
           }
+          staged.stages.callgraph.autoWasm = cgRes?.autoWasm === true;
           staged.stages.callgraph.partial = cgRes?.partial === true;
           staged.stages.callgraph.status = AUTO_ANALYSIS_STATUS.DONE;
           staged.stages.callgraph.completedAt = Date.now();

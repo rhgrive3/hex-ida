@@ -422,9 +422,10 @@ test('Review 5.1: persists staged results alongside delta session and skips comp
     run1Stages.push('strings');
     return [{ addr: 0x4000n, text: 'damage_multiplier' }];
   };
-  app1.ensureProgram = async () => {
+  app1.ensureProgram = async options => {
     run1Stages.push('callgraph');
-    return { callCount: 14, refCount: 9 };
+    assert.equal(options.autoWasm, true);
+    return { __hexAutoWasm:true, callCount: 14, refCount: 9 };
   };
 
   const finished1 = waitForIndexes(app1.v6);
@@ -1107,7 +1108,7 @@ test('REG-10218: a completed delta must not mask a restored legacy graph on reop
   const stagedAutoAnalysis = normalizeStagedAutoAnalysis({
     version:2, stages:{
       names:{completed:true}, strings:{completed:true},
-      callgraph:{completed:true, callCount:42}, goals:{completed:true, count:1},
+      callgraph:{completed:true, autoWasm:true, callCount:42}, goals:{completed:true, count:1},
     },
     goalCandidatesSummary:[{vaHex:'0x1000', name:'stale', score:90}],
   });
@@ -1128,4 +1129,71 @@ test('REG-10218: a completed delta must not mask a restored legacy graph on reop
   assert.equal(stages.goals.restoredFromCache, false);
   assert.deepEqual(app.stagedGoalCandidates, []);
   assert.equal(stagedAutoAnalysis.stages.callgraph.completed, true);
+});
+
+test('REG-10218: a summary without a program needs proof of an automatic scan', async t => {
+  const app = createHarnessApp();
+  t.after(() => app.v6.dispose());
+  const cache = {
+    version:2, stages:{
+      names:{completed:true}, strings:{completed:true},
+      callgraph:{completed:true, callCount:42}, goals:{completed:true, count:1},
+    },
+    goalCandidatesSummary:[{vaHex:'0x1000', name:'stale', score:90}],
+  };
+  app.deltaSession.load = async () => ({ delta:{}, resume:{stagedAutoAnalysis:cache} });
+  app._deltaReadyEpoch = -1;
+  assert.equal(app.program ?? null, null);
+  assert.ok(await app.restoreDeltaSession(1, 0));
+  assert.deepEqual(app.stagedGoalCandidates, []);
+  const scans = [];
+  app.ensureProgram = async options => {
+    scans.push(options.autoWasm);
+    return { __hexAutoWasm:true, callCount:3, refCount:0 };
+  };
+  app.getBeginnerAutoGuide = () => ({ starterFunctions:[] });
+  const finished = waitForIndexes(app.v6);
+  app._startV6AutoAnalysis(1, 0);
+  const { stages } = await finished;
+  assert.deepEqual(scans, [true]);
+  assert.equal(stages.names.restoredFromCache, true);
+  assert.equal(stages.strings.restoredFromCache, true);
+  assert.equal(stages.callgraph.callCount, 3);
+  assert.equal(stages.goals.restoredFromCache, false);
+  const fresh = normalizeStagedAutoAnalysis(app.v6.exportStagedAutoAnalysisCache());
+  assert.equal(fresh.stages.callgraph.autoWasm, true);
+  app.lastDeltaRestore = null;
+  const exported = app._buildV6AutoProviders(1, 0).cachedStagedAnalysis;
+  assert.equal(exported.stages.callgraph.completed, true);
+  assert.equal(exported.stages.goals.completed, true);
+  assert.equal(cache.stages.callgraph.callCount, 42);
+});
+
+test('REG-10218: importing an old delta preserves verified live goals on save and reopen', async t => {
+  const sha256 = 'a'.repeat(64);
+  const app = createHarnessApp({ sha256 });
+  t.after(() => app.v6.dispose());
+  app.ensureStrings = async () => [];
+  app.ensureProgram = async () => ({ __hexAutoWasm:true, callCount:3, refCount:0 });
+  app.getBeginnerAutoGuide = () => ({ starterFunctions:[{ vaHex:'0x1000', name:'live', score:90 }] });
+  const finished = waitForIndexes(app.v6);
+  app._startV6AutoAnalysis(1, 0);
+  await finished;
+  const legacy = JSON.parse(app.exportDeltaJson().json);
+  const cache = legacy.resume.stagedAutoAnalysis;
+  assert.equal(cache.stages.callgraph.autoWasm, true);
+  delete cache.stages.callgraph.autoWasm;
+  cache.stages.callgraph.callCount = 42;
+  cache.goalCandidatesSummary[0].name = 'stale';
+  assert.ok((await app.importDeltaJson(JSON.stringify(legacy))).ok);
+  assert.deepEqual(app.stagedGoalCandidates.map(c => c.name), ['live']);
+  const reopened = createHarnessApp({ sha256, deltaStore:app.deltaSession });
+  t.after(() => reopened.v6.dispose());
+  reopened._deltaReadyEpoch = -1;
+  assert.ok(await reopened.restoreDeltaSession(1, 0));
+  const restored = reopened.v6.exportStagedAutoAnalysisCache();
+  assert.equal(restored.stages.callgraph.callCount, 3);
+  assert.equal(restored.stages.goals.count, 1);
+  assert.deepEqual(restored.goalCandidatesSummary.map(c => c.name), ['live']);
+  assert.deepEqual(reopened.stagedGoalCandidates.map(c => c.name), ['live']);
 });
