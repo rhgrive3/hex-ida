@@ -783,3 +783,20 @@ test('C9-006 negative field limits fail before reporting full queries in either 
     }
   } finally { ex.hex_engine_scratch_reset(); }
 });
+
+test('REG-CALL-NODE-LIMIT: the last admitted function does not own the calls of those left out', () => {
+  const limit = 262144, count = limit + 70000;
+  const funcs = BigUint64Array.from({ length:count }, (_, i) => 0x100000000n + BigInt(i * 8));
+  const region = { vmAddr:funcs[0], size:BigInt(count * 8) };
+  const symbols = { funcs, functionCount:count };
+  const program = {
+    symbols, region, calleesOf:() => [], functionRange:start => ({ start, end:null, region }),
+    _regionBounds:[{ vmAddr:region.vmAddr, vmEnd:region.vmAddr + region.size }],
+    callFrom:funcs.slice(), callTo:funcs.slice().fill(funcs[1]), callKind:null,
+  };
+  program.callTo.fill(funcs[2], limit);
+  const graph = extractCallGraphFromProgram(program, symbols, { autoWasm:true });
+  assert.equal(graph.numNodes, limit);
+  assert.equal(graph.edgeSrc.length, limit);
+  assert.deepEqual([graph.edgeSrc.at(-1), graph.edgeDst.at(-1)], [limit - 1, 1]);
+});
