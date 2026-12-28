@@ -1,4 +1,5 @@
 // @ts-check
+import { decodeEntitlements } from './entitlements.js';
 import { deepFreeze } from '../core/identity/index.js';
 
 export const APPLE_CODE_SIGNATURE_SCHEMA = 'hex-apple-code-signature/v1';
@@ -329,8 +330,10 @@ export function parseAppleCodeSignature(input, options = {}) {
     });
   }
   if (hasUnsupportedBlobMagic) return signatureResult('unsupported', { complete: false, reasons: ['unsupported-blob-magic'], magic, length, count, blobs, codeDirectories, provenance });
-  if (!codeDirectories.length) return signatureResult('unsupported', { complete: false, reasons: ['code-directory-missing'], magic, length, count, blobs, codeDirectories, provenance });
-  return signatureResult('structurally-valid', { magic, length, count, blobs, codeDirectories, provenance });
+  const entitlements = decodeEntitlements(bytes, blobs);
+  const structure = { magic, length, count, blobs, codeDirectories, provenance, entitlements };
+  if (!codeDirectories.length) return signatureResult('unsupported', { complete: false, reasons: ['code-directory-missing'], ...structure });
+  return signatureResult('structurally-valid', structure);
 }
 
 /**

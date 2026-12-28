@@ -327,14 +327,82 @@ class LazySemanticNameMap extends Map {
   }
 }
 
+// Keep the owner subject outside the serializable naming contract. Both
+// the WASM and manual paths reuse a frozen naming object across an owner.
+const namingSubjects = new WeakMap();
+function rememberSubject(naming, subject, generic) {
+  namingSubjects.set(naming, { ja: subject.ja, en: subject.en, generic });
+  return naming;
+}
+function genericNaming(subject, confidence, reasons) {
+  const naming = { labelJa: `${subject.ja}の処理`, nameEn: `process${subject.en}`, confidence, reasons };
+  return rememberSubject(naming, subject, true);
+}
+
+// REG-BODY-ACTION (tests/wasm-auto-tree.test.mjs). A load from a Coin
+// object establishes a field read, not which field represents the balance.
+const BODY_LABELS = new Map([
+  ['condition-check', ['check', 'Conditions', '複数条件の確認']],
+  ['getter', ['get', 'Field', 'フィールド取得', 'フィールドを読み出して返す']],
+  ['setter', ['set', 'Field', 'フィールド設定', 'フィールドに書き込む']],
+  ['field-add', ['addTo', 'Field', 'フィールド加算', '同じフィールドに引数を加算して書き戻す']],
+  ['field-sub', ['subtractFrom', 'Field', 'フィールド減算', '同じフィールドから引数を減算して書き戻す']],
+  ['ret-only', ['returnImmediately', null, '即時リターン', 'リターンのみ']],
+  ['const-ret', ['returnConstant', null, '定数返却', '定数を返す']],
+]);
+
+// REG-RTTI-SLOT-NAME (tests/wasm-auto-tree.test.mjs). The generic
+// processCoin label used to collapse every slot on Coin::Abstruct.
+// Format the resolved slot on the individual card, never on the shared
+// owner template. Preserve direct action evidence and confidence.
+function displayVirtualName(naming, owner, slot, summary) {
+  if (!Number.isSafeInteger(slot) || slot < 0) return naming;
+  const subject = namingSubjects.get(naming);
+  const body = BODY_LABELS.get(summary?.kind);
+  if (!subject || (!body && !subject.generic)) return naming;
+  if (subject.owner !== owner) {
+    const parts = splitTopLevelNamespace(owner).slice(-2).map(stripTemplateArgs);
+    subject.owner = owner;
+    subject.id = parts.length && parts.every(part => /^[A-Za-z_][A-Za-z_0-9]*$/.test(part))
+      ? parts.join('_') : null;
+    // Keep the concrete RTTI spelling when the dictionary groups classes
+    // (e.g. Wallet and Cash both map to Currency).
+    const index = parts.indexOf(subject.en);
+    const target = index < 0 ? parts.length - 1 : index;
+    subject.target = parts[target];
+    subject.qualifier = parts.filter((_, i) => i !== target).join('_');
+    subject.label = parts.includes(subject.ja) ? parts.join('::') : `${subject.ja}（${parts.join('::')}）`;
+  }
+  if (!subject.id) return naming;
+  if (body) {
+    const [verb, noun, action, description] = body;
+    const reason = description ?? `${summary.predicates}個の判定関数の戻り値で分岐し、${summary.sites}か所で同じ関数の呼び出しを制御`;
+    const qualifier = subject.qualifier ? `_${subject.qualifier}` : '';
+    const stem = noun === null ? `${verb}_${subject.id}` : `${verb}${subject.target}${noun}${qualifier}`;
+    return {
+      labelJa: `${subject.label}の${action} #${slot}`,
+      nameEn: `${stem}_v${slot}`,
+      confidence: naming.confidence,
+      reasons: [...naming.reasons, `関数本体: ${reason}（vtable スロット #${slot}）`],
+    };
+  }
+  return {
+    labelJa: `${subject.label}の仮想関数 #${slot}`,
+    nameEn: `${subject.id}_vfunc_${slot}`,
+    confidence: naming.confidence,
+    reasons: [...naming.reasons, `vtable スロット #${slot}（処理内容は未確定）`],
+  };
+}
+
 class SemanticCard {
-  constructor(addr, ownerClass, folderPath, slotIndex, evidence, naming) {
+  constructor(addr, ownerClass, folderPath, slotIndex, evidence, naming, slotOwner = null, bodies = null) {
     this.addr = addr;
     this.ownerClass = ownerClass;
     this.folderPath = folderPath;
     this.slotIndex = slotIndex;
     this.evidence = evidence;
-    this.naming = naming;
+    this.naming = ownerClass && ownerClass === slotOwner
+      ? displayVirtualName(naming, ownerClass, slotIndex, bodies?.get(addr)) : naming;
   }
 }
 
@@ -1332,41 +1400,30 @@ function formatNaming(
     };
   }
 
-  if (actions.length >= 2) {
-    const a1 = actions[0];
-    const a2 = actions[1];
-    const labelJa = `${subject.ja}の${a1.ja}と${a2.ja}`;
-    const enSecond = a2.enVerb[0].toUpperCase() + a2.enVerb.slice(1);
-    const nameEn = `${a1.enVerb}And${enSecond}${subject.en}`;
-    return { labelJa, nameEn, confidence, reasons };
-  }
-
-  if (actions.length === 1) {
-    const a1 = actions[0];
-    const labelJa = `${subject.ja}の${a1.ja}`;
-    const nameEn = `${a1.enVerb}${subject.en}`;
-    return { labelJa, nameEn, confidence, reasons };
+  if (actions.length) {
+    const [first, second] = actions;
+    const labelJa = `${subject.ja}の${first.ja}` + (second ? `と${second.ja}` : '');
+    const suffix = second ? `And${second.enVerb[0].toUpperCase()}${second.enVerb.slice(1)}` : '';
+    const nameEn = `${first.enVerb}${suffix}${subject.en}`;
+    const naming = { labelJa, nameEn, confidence, reasons };
+    // REG-BODY-ACTION: sibling strings and broad mutation tags can suggest
+    // "save" for a getter. Keep direct string/API actions authoritative.
+    return ownerClass && !ownStrings.length && !apiCalls.length
+      ? rememberSubject(naming, subject, false) : naming;
   }
 
   // No concrete action verb detected, but confidence is high/medium (e.g. Tier 1 owner or Tier 2 role).
-  const labelJa = `${subject.ja}の処理`;
-  const nameEn = `process${subject.en}`;
-  return { labelJa, nameEn, confidence, reasons };
+  return genericNaming(subject, confidence, reasons);
 }
 
 // Top-level factory so V8 shared closure Context does not retain build-time temporaries.
-function createLazyTier1CardBuilder(isUnified, ownerMediumNamingCache, fnToFolderId, treeNodes, emptyEvidence, fallbackRttiByFunc) {
+function createLazyTier1CardBuilder(isUnified, ownerMediumNamingCache, fnToFolderId, treeNodes, emptyEvidence, fallbackRttiByFunc, bodies) {
   return function buildLazyTier1Card(va, ref) {
     const ownerClass = isUnified ? ref.className : ref.primaryOwner;
     let cachedNaming = ownerMediumNamingCache.get(ownerClass);
     if (!cachedNaming) {
       const subject = extractSubject(ownerClass, null, [], []);
-      cachedNaming = Object.freeze({
-        labelJa: `${subject.ja}の処理`,
-        nameEn: `process${subject.en}`,
-        confidence: 'medium',
-        reasons: Object.freeze([`所属クラス: ${ownerClass}`]),
-      });
+      cachedNaming = Object.freeze(genericNaming(subject, 'medium', Object.freeze([`所属クラス: ${ownerClass}`])));
       ownerMediumNamingCache.set(ownerClass, cachedNaming);
     }
     const fid = fnToFolderId.get(va) ?? null;
@@ -1374,13 +1431,15 @@ function createLazyTier1CardBuilder(isUnified, ownerMediumNamingCache, fnToFolde
     let slotIndex = (typeof ref.slotIndex === 'number' && Number.isInteger(ref.slotIndex))
       ? ref.slotIndex
       : null;
+    let slotOwner = ref.isShared === false ? ownerClass : null;
     if (slotIndex === null && fallbackRttiByFunc !== null) {
       const rRef = fallbackRttiByFunc.get(va);
       if (typeof rRef?.slotIndex === 'number' && Number.isInteger(rRef.slotIndex)) {
         slotIndex = rRef.slotIndex;
+        slotOwner = rRef.isShared === false ? rRef.primaryOwner : null;
       }
     }
-    return new SemanticCard(va, ownerClass, folderPath, slotIndex, emptyEvidence, cachedNaming);
+    return new SemanticCard(va, ownerClass, folderPath, slotIndex, emptyEvidence, cachedNaming, slotOwner, bodies);
   };
 }
 
@@ -1431,6 +1490,11 @@ export function* buildSemanticNamesSteps(opts = {}) {
   const o = opts && typeof opts === 'object' ? opts : {};
 
   const virtualTree = o.virtualTree && typeof o.virtualTree === 'object' ? o.virtualTree : null;
+  const tiny = o.tinyFunctions?.byAddress ?? virtualTree?.tinyFunctions?.byAddress;
+  const shortBodies = tiny instanceof Map ? tiny : null;
+  const flows = o.conditionFlows;
+  const bodies = flows instanceof Map && flows.size
+    ? { get: va => shortBodies?.get(va) ?? flows.get(va) } : shortBodies;
   const unifiedMetadata = o.unifiedMetadata && typeof o.unifiedMetadata === 'object' ? o.unifiedMetadata : null;
   const cxxRtti = o.cxxRtti && typeof o.cxxRtti === 'object' ? o.cxxRtti : null;
   const xrefLinks = o.xrefLinks && typeof o.xrefLinks === 'object' ? o.xrefLinks : null;
@@ -1489,7 +1553,7 @@ export function* buildSemanticNamesSteps(opts = {}) {
   if (native) {
     yield;
     return yield* native.semanticSteps(o, {
-      started, unified: unifiedMethods, rtti: rttiByFunc, folders: fnToFolderId, nodes: treeNodes,
+      started, bodies, unified: unifiedMethods, rtti: rttiByFunc, folders: fnToFolderId, nodes: treeNodes,
       locality: vaLocalityByAddr, strings: stringsMap, apis: apisMap, hints: cryptoHintMap, intervals,
       xrefs: normalizeFuncMap(xrefLinks?.byFunction, null), hasRmwInput,
       dict: {
@@ -1601,12 +1665,7 @@ export function* buildSemanticNamesSteps(opts = {}) {
     let cachedNaming = ownerMediumNamingCache.get(ownerClass);
     if (!cachedNaming) {
       const subject = getOwnerSubject(ownerClass);
-      cachedNaming = Object.freeze({
-        labelJa: `${subject.ja}の処理`,
-        nameEn: `process${subject.en}`,
-        confidence: 'medium',
-        reasons: Object.freeze([`所属クラス: ${ownerClass}`]),
-      });
+      cachedNaming = Object.freeze(genericNaming(subject, 'medium', Object.freeze([`所属クラス: ${ownerClass}`])));
       ownerMediumNamingCache.set(ownerClass, cachedNaming);
     }
     return cachedNaming;
@@ -1684,13 +1743,18 @@ export function* buildSemanticNamesSteps(opts = {}) {
       return;
     }
 
-    let slotIndex = null;
+    // REG-RTTI-SLOT-NAME: unified ownership can disagree with a fallback
+    // RTTI link. Only use a slot label from its own explicitly unshared row.
+    let slotIndex = null, slotOwner = null;
     if (typeof uRef?.slotIndex === 'number' && Number.isInteger(uRef.slotIndex)) {
       slotIndex = uRef.slotIndex;
+      if (uRef.isShared === false) slotOwner = uRef.className;
     } else if (typeof rRef?.slotIndex === 'number' && Number.isInteger(rRef.slotIndex)) {
       slotIndex = rRef.slotIndex;
+      if (rRef.isShared === false) slotOwner = rRef.primaryOwner;
     } else if (typeof xCxx?.slotIndex === 'number' && Number.isInteger(xCxx.slotIndex)) {
       slotIndex = xCxx.slotIndex;
+      if (xCxx.isShared === false) slotOwner = xCxx.primaryOwner;
     }
 
     // Fast path for Tier 1 class-owned methods with no direct strings/APIs/RMW/callers/hints.
@@ -1710,7 +1774,7 @@ export function* buildSemanticNamesSteps(opts = {}) {
           mediumCount += 1;
           byFunction._superSet(
             va,
-            new SemanticCard(va, ownerClass, folderPath, slotIndex, EMPTY_EVIDENCE, getOwnerMediumNaming(ownerClass)),
+            new SemanticCard(va, ownerClass, folderPath, slotIndex, EMPTY_EVIDENCE, getOwnerMediumNaming(ownerClass), slotOwner, bodies),
           );
           return;
         }
@@ -1766,7 +1830,7 @@ export function* buildSemanticNamesSteps(opts = {}) {
         else mediumCount += 1;
         byFunction._superSet(
           va,
-          new SemanticCard(va, ownerClass, folderPath, slotIndex, pool.siblingEvidence, pool.siblingNaming),
+          new SemanticCard(va, ownerClass, folderPath, slotIndex, pool.siblingEvidence, pool.siblingNaming, slotOwner, bodies),
         );
         return;
       }
@@ -1958,7 +2022,7 @@ export function* buildSemanticNamesSteps(opts = {}) {
           callerOwners,
         };
 
-    byFunction._superSet(va, new SemanticCard(va, ownerClass, folderPath, slotIndex, evidence, naming));
+    byFunction._superSet(va, new SemanticCard(va, ownerClass, folderPath, slotIndex, evidence, naming, slotOwner, bodies));
   };
 
   // --- Layer 1 (eager super Map): Direct evidence & non-trivial Tier 2/3 nodes ---
@@ -2068,6 +2132,7 @@ export function* buildSemanticNamesSteps(opts = {}) {
         treeNodes,
         EMPTY_EVIDENCE,
         (hasUnifiedMethods && hasRttiByFunc) ? rttiByFunc : null,
+        bodies,
       );
       byFunction._attachLazyTier1(tier1Source, cardBuilder, lazyTier1Count);
     }

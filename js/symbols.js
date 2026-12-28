@@ -69,7 +69,7 @@ function canonicalMetadataAddress(value) {
 const nativeIndex = Symbol.for('hex.autoIndex');
 export class SymbolIndex {
   get [Symbol.for('hex.standardExact')]() {
-    return this.exact === SymbolIndex.prototype.exact && !this.renames.size;
+    return this.exact === SymbolIndex.prototype.exact && !this.renames.size && !this.recoveredNames.size;
   }
   get [Symbol.for('hex.standardStarts')]() {
     return this.isFunctionStart === SymbolIndex.prototype.isFunctionStart;
@@ -160,6 +160,7 @@ export class SymbolIndex {
     /* 自分で付け直した名前。元の名前より優先される（IDA の Rename と同じ）。
        アドレス（10 進の文字列）→ 名前。names.js の NoteStore が中身の持ち主。 */
     this.renames = new Map();
+    this.recoveredNames = new Map();
     /* Rename は元の symbol table に存在しない stripped function にも付く。
        nearest() を描画ごと O(rename count) にしないため、変更時だけ sorted index を再構築する。 */
     this._renameAddrs = [];
@@ -199,6 +200,7 @@ export class SymbolIndex {
         }
       }
     }
+    this.engineDwarfTypes = r.engineDwarfTypes instanceof Map ? r.engineDwarfTypes : this.dwarfTypes;
     this.functionDwarfTypes = new Map();
     if (r.functionDwarfTypes instanceof Map) {
       for (const [k, info] of r.functionDwarfTypes.entries()) {
@@ -342,6 +344,12 @@ export class SymbolIndex {
   renamedAt(addr) {
     const k = canonicalAddressKey(addr);
     return k == null ? null : (this.renames.get(k) || null);
+  }
+
+  hasSharedSymbolAddressAt(i) {
+    // Read only the candidate row. Avoid materializing the entire map.
+    const p = this._rawNameProvenance?.[i] ?? this._nameProvenanceMap?.get(this.addrs[i].toString());
+    return p?.sharedAddress === true;
   }
 
   _materializeNameProvenance() {
@@ -537,11 +545,20 @@ export class SymbolIndex {
     return lo;
   }
 
+  // Display only. Retain the original ABI spelling for analysis and exports.
+  setRecoveredFunctionNames(names) {
+    if (!names.size && !this.recoveredNames.size) return;
+    this.recoveredNames = new Map(names);
+    this.gen = ++SymbolIndex.gen;
+  }
+
   /** ちょうどそのアドレスに付いた名前。なければ null。 */
   exact(addr) {
     if (!isCanonicalAddress(addr)) return null;
     const mine = this.renames.size ? this.renames.get(addr.toString()) : null;
     if (mine) return { name: mine, addr, kind: SYM_DEFINED, mine: true };
+    const recovered = this.recoveredNames.get(addr);
+    if (recovered) return { name: recovered, addr, kind: SYM_DEFINED };
     return this.originalExact(addr);
   }
 
@@ -581,7 +598,7 @@ export class SymbolIndex {
       mine = !!name;
     } else if (symbolAddr != null) {
       base = symbolAddr;
-      name = this.names[symbolIndex];
+      name = this.recoveredNames.get(base) ?? this.names[symbolIndex];
       kind = this.kinds[symbolIndex];
     }
 
@@ -910,7 +927,7 @@ export class SymbolIndex {
       if (!name) {
         while (symIdx < addrsLen && addrs[symIdx] < a) symIdx++;
         while (symIdx + 1 < addrsLen && addrs[symIdx + 1] === a) symIdx++;
-        if (symIdx < addrsLen && addrs[symIdx] === a) name = this.names[symIdx];
+        if (symIdx < addrsLen && addrs[symIdx] === a) name = this.recoveredNames.get(a) ?? this.names[symIdx];
       }
       out.push({
         addr: a,
