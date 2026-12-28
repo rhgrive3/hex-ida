@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* Pinpoint ranks over the public-app corpus, one line per question.
  *
- *   node scripts/eval-pinpoint-corpus.mjs --corpus <dir> [--set development|holdout|all] \
+ *   node scripts/eval-pinpoint-corpus.mjs --corpus <dir> [--set development|training2|holdout|holdout2|all] \
  *        [--only app,app] [--root <checkout to measure>] [--jobs 3] [--timeout 400] \
  *        [--out <json>] [--compare <earlier --out json>]
  *
@@ -31,11 +31,12 @@ const fail = message => { console.error(message); process.exit(2); };
 const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 
 const corpus = option('--corpus');
+const SETS = ['development', 'training2', 'holdout', 'holdout2'];
 const set = option('--set', 'development');
 const jobs = Number(option('--jobs', '3'));
 const timeout = Number(option('--timeout', '400')) * 1000;
-if (!corpus || !['development', 'holdout', 'all'].includes(set) || !(jobs >= 1) || !(timeout > 0)) {
-  fail('usage: eval-pinpoint-corpus.mjs --corpus <dir> [--set development|holdout|all] [--only app,app] [--root <checkout>] [--jobs 3] [--timeout 400] [--out <json>] [--compare <json>]');
+if (!corpus || ![...SETS, 'all'].includes(set) || !(jobs >= 1) || !(timeout > 0)) {
+  fail('usage: eval-pinpoint-corpus.mjs --corpus <dir> [--set development|training2|holdout|holdout2|all] [--only app,app] [--root <checkout>] [--jobs 3] [--timeout 400] [--out <json>] [--compare <json>]');
 }
 const root = path.resolve(option('--root', path.join(SCRIPTS, '..')));
 const fixture = readJson(option('--fixture', path.join(SCRIPTS, '../tests/fixtures/pinpoint-public-apps.json')));
@@ -125,7 +126,7 @@ const line = (name, t) => console.log(`${name.padEnd(18)} ${t.questions} questio
 
 const engine = [...engines].sort().join('+') || null;
 console.log(`root ${root}  engine ${engine ?? '-'}  set ${set}  apps ${apps.length}/${inSet.length}${before ? `  compared with ${before.root} engine ${before.engine}` : ''}`);
-if (set !== 'development') console.log('holdout: do not use these results for tuning');
+if (set.startsWith('holdout') || set === 'all') console.log('holdout: do not use these results for tuning');
 for (const r of questions) {
   console.log(`${`${r.app} ${r.question}`.padEnd(26)} manual ${show(r, 'manual').padEnd(7)} auto ${show(r, 'automatic').padEnd(7)} ${r.label}  ${r.best ?? ''}`);
 }

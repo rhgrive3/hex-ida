@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rebuild the public-app corpus for eval-pinpoint-corpus.mjs.
 
-  python3 -I scripts/build-pinpoint-corpus.py --out <dir> [--set development|holdout|all] \\
+  python3 -I scripts/build-pinpoint-corpus.py --out <dir> [--set development|training2|holdout|holdout2|all] \\
           [--only app,app] [--cache <dir>] [--fixture <json>]
 
 Reads tests/fixtures/pinpoint-public-apps.json, downloads the pinned archives,
@@ -18,6 +18,7 @@ import argparse, hashlib, io, json, os, re, shutil, struct, subprocess, sys, tar
 from pathlib import Path
 
 MEMBER_LIMIT, UNPACKED_LIMIT = 512 << 20, 8 << 30
+SETS = 'development', 'training2', 'holdout', 'holdout2'
 
 
 def tool(name, *args, **kw):
@@ -117,6 +118,50 @@ def scrub_macho(z):
         o += size
 
 
+def macho_strings(z):
+    """Load command lookup, plus (nlist offset, raw name, name offset, defined) for each symbol."""
+    commands, o, rows = {}, 32, []
+    for _ in range(struct.unpack_from('<I', z, 16)[0]):
+        cmd, size = struct.unpack_from('<II', z, o)
+        commands[cmd] = o
+        o += size
+    at, n, text, _ = struct.unpack_from('<IIII', z, commands[2] + 8)  # LC_SYMTAB
+    for o in range(at, at + n * 16, 16):
+        name, kind = struct.unpack_from('<IB', z, o)
+        if name and not kind & 0xe0:
+            rows.append((o, bytes(z[text + name:z.index(0, text + name)]), text + name, bool(kind & 0x0e)))
+    return commands, rows
+
+
+def scrub_macho_defined(z, source):
+    """Clears names of defined symbols that llvm-strip keeps for weak binding: symbol table, chained fixups, bind opcodes."""
+    names = {r[1] for r in macho_strings(source)[1] if r[3] and not r[1].startswith(b'__mh_')}
+    commands, rows = macho_strings(z)
+    keep = {i for r in rows if r[1] not in names for i in range(r[2], r[2] + len(r[1]))}
+    for o, name, at, _ in rows:
+        if name in names:
+            struct.pack_into('<I', z, o, 0)
+            for i in range(at, at + len(name)):
+                if i not in keep:
+                    z[i] = 0
+    if o := commands.get(0x80000034):  # LC_DYLD_CHAINED_FIXUPS
+        at, size = struct.unpack_from('<II', z, o + 8)
+        _, _, imports, text, n, form, _ = struct.unpack_from('<7I', z, at)
+        step = {1: 4, 2: 8, 3: 16}[form]
+        for i in range(n):
+            entry = struct.unpack_from('<Q' if form == 3 else '<I', z, at + imports + i * step)[0]
+            start = at + text + (entry >> 32 if form == 3 else entry >> 9)
+            end = z.index(0, start)
+            if bytes(z[start:end]) in names:
+                z[start:end] = b'_' * (end - start)
+    for cmd in (0x22, 0x80000022):  # LC_DYLD_INFO(_ONLY): bind, weak bind, lazy bind
+        for field in (16, 24, 32) if cmd in commands else ():
+            at, size = struct.unpack_from('<II', z, commands[cmd] + field)
+            for m in re.finditer(rb'[\x40-\x4f]([!-~]+)\0', bytes(z[at:at + size])):
+                if m[1] in names:
+                    z[at + m.start(1):at + m.end(1)] = b'_' * len(m[1])
+
+
 def scrub_elf(z):
     """Clears the names of defined dynamic symbols. Imports, needed libraries and versions stay."""
     base, (entry, count) = struct.unpack_from('<Q', z, 40)[0], struct.unpack_from('<HH', z, 58)
@@ -158,7 +203,7 @@ def scrub_elf(z):
 
 def build(app, out, cache):
     name, elf = app['name'], app['format'] == 'ELF'
-    if not re.fullmatch(r'\w[\w.+-]*', name) or app['set'] not in ('development', 'holdout'):
+    if not re.fullmatch(r'\w[\w.+-]*', name) or app['set'] not in SETS:
         raise ValueError('bad name or set')
     folder = out / app['set']
     folder.mkdir(parents=True, exist_ok=True)
@@ -181,6 +226,8 @@ def build(app, out, cache):
             tool('llvm-strip', '-o', final, source)
         z = bytearray(final.read_bytes())
         (scrub_elf if elf else scrub_macho)(z)
+        if app.get('scrubDefined'):
+            scrub_macho_defined(z, source.read_bytes())
         final.write_bytes(z)
         if (got := sha256(final)) != app['sha256']:
             raise ValueError(f'final sha256 {got}, expected {app["sha256"]} (LLVM version?)')
@@ -194,7 +241,7 @@ def build(app, out, cache):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--out', type=Path, required=True)
-    p.add_argument('--set', choices=('development', 'holdout', 'all'), default='development')
+    p.add_argument('--set', choices=(*SETS, 'all'), default='development')
     p.add_argument('--only', help='comma separated app names')
     p.add_argument('--cache', type=Path)
     p.add_argument('--fixture', type=Path, default=Path(__file__).resolve().parent.parent / 'tests/fixtures/pinpoint-public-apps.json')
