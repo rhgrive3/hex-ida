@@ -1275,6 +1275,7 @@ export function verdictForFusions(topFusion, runnerFusion, opts) {
  * @param {any} [opts]
  *   maxVerdict  これより上には行かせない。名前が読めない相手（クラス表のない
  *               バイナリの「+0x20 の値」など）を「確定」と呼ばないために使う。
+ *   objectUnknown  1 位が「持ち主の分からないずらし幅」だけの場所（REG-LOCATION-OBJECT）。
  *   allowTrustedTwoGroup  P4 の 2 系統（metadata+structural）例外を許す。
  *               field 経路だけ true を渡す（location / function には渡さない）。
  * @returns {{verdict, top, runnerUp, margin, marginRatio, independentGroups,
@@ -1305,7 +1306,35 @@ export function decide(ranked, opts) {
     if (!missing.includes('no-name')) missing.push('no-name');
   }
 
+  if (opts && opts.objectUnknown === true && verdict !== VERDICT.NONE) {
+    if (verdictRank(verdict) > verdictRank(VERDICT.AMBIGUOUS)) verdict = VERDICT.AMBIGUOUS;
+    missing.push('need-object-identity');
+  }
+
   return { verdict, top, runnerUp, margin, marginRatio, independentGroups: independent, missing };
+}
+
+/*
+ * REG-LOCATION-OBJECT (tests/pinpoint-location-object.test.mjs)
+ *
+ * 「+0x28 の値」は、どの構造体の +0x28 かが分からなければ 1 つの場所ではない。
+ * 目的の文言を持つ関数が 2 つとも +0x28 を触っていても、別々の物かもしれない。
+ * 公開ゲーム flare では std::map の要素数 (+0x28) が、攻撃・ダメージ・アイテム・
+ * 待ち時間の 4 つで「有力」になっていた。構造体の定義と照合できた ELF 17 本の
+ * 有力 32 件のうち、14 件はその位置に目的らしい名前の値がどの構造体にも無かった。
+ * だから持ち主が分かるまでは有力と言わず、候補として残す。「書き換わる」(loc-rmw)
+ * だけでは足りない。減らす量や上限の組まで命令で読めた場所 (loc-drain-verified など、
+ * 目的に結びつく確認) は、その 1 か所を開いて見せられるので対象にしない。
+ */
+export function objectUnknown(place, identity) {
+  return identity == null && !(place?.evidence || []).some((e) =>
+    Object.hasOwn(EVIDENCE, e.code) && EVIDENCE[e.code].kind === 'verified' && EVIDENCE[e.code].id === true);
+}
+
+/** 決着が同じ候補を比べるときの強さ。C++ 側は auto_control.cpp の strength()。 */
+export function pinStrength(pin) {
+  const p = Number(pin?.top?.fusion?.probability || 0);
+  return pin?.top?.objectUnknown === true ? Math.min(p, 0.35) : p;
 }
 
 /** 確率 → ★ の数。決着の言葉と食い違わないように、ここで一本化する。 */

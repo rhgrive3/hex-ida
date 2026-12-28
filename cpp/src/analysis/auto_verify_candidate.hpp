@@ -47,6 +47,62 @@ struct Formula {
     }
     return nullptr;
   }
+  static bool conversion(Text t, uint32_t last) {
+    const auto end=t[last];
+    if (end!='d' && end!='i' && end!='u' && end!='o' && preset::fold(end)!='x' &&
+        preset::fold(end)!='f' && preset::fold(end)!='e' && preset::fold(end)!='g') return false;
+    for (uint32_t k=1;k<=9 && k<=last;++k) {
+      const auto c=t[last-k];
+      if (c=='%') return true;
+      if (c!='-' && c!='+' && c!='0' && c!=' ' && c!='#' && !preset::digit(c) && c!='.' && c!='*' &&
+          c!='h' && c!='l' && c!='L' && c!='z' && c!='j' && c!='t') return false;
+    }
+    return false;
+  }
+  static bool call(Text t, uint32_t open) {
+    constexpr Text names[]={lit(u"min"),lit(u"max"),lit(u"clamp"),lit(u"floor"),lit(u"ceil"),lit(u"round"),lit(u"mod")};
+    while (open && preset::space(t[open-1])) --open;
+    uint32_t start=open;
+    while (start && preset::word(t[start-1])) --start;
+    for (const auto& name : names) {
+      if (open-start!=name.n) continue;
+      uint32_t k=0;
+      while (k<name.n && preset::fold(t[start+k])==name[k]) ++k;
+      if (k==name.n) return true;
+    }
+    return false;
+  }
+  // REG-FORMULA-OPERAND (tests/formula-operand.test.mjs). A constant must be
+  // an operand of the text's formula. "AI movement speed: 0 - 10" let the
+  // newline character (10) confirm fheroes2's settings writer as the code
+  // that handles speed. Two literals joined by - or / are a range or a date,
+  // and a bare % or = marks a share or a setting. Same rule as the manual
+  // query, isFormulaOperand in location-function.js.
+  static bool operand(Text t, uint32_t start, uint32_t end) {
+    uint32_t l=start;
+    while (l && preset::space(t[l-1])) --l;
+    while (preset::space(t[end])) ++end;
+    const auto infix=[](char16_t c){ return c==u'×' || c==u'÷' || c=='*' || c==u'≥' || c==u'≤'; };
+    const auto relation=[](char16_t c){ return c=='<' || c=='>' || c=='=' || c=='!'; };
+    const char16_t a=l ? t[l-1] : u'\0', b=l>1 ? t[l-2] : u'\0', c=t[end], d=t[end+1];
+    if (infix(a) || a=='<' || a=='>' || (a=='=' && relation(b)) || (a=='+' && b!='+') ||
+        infix(c) || (relation(c) && d=='=') || (c=='+' && d!='+')) return true;
+    if (a=='-' || a=='/') {
+      uint32_t p=l-1;
+      while (p && preset::space(t[p-1])) --p;
+      if (p && (t[p-1]==')' || t[p-1]==']' || t[p-1]=='}' || t[p-1]>=128 || conversion(t,p-1))) return true;
+    }
+    if (c=='-' || c=='/') {
+      do ++end; while (preset::space(t[end]));
+      if (t[end]=='(' || t[end]=='[' || t[end]=='%') return true;
+    }
+    uint32_t depth=0;
+    for (uint32_t i=start;i--;) {
+      if (t[i]==')') ++depth;
+      else if (t[i]=='(' && !depth--) return call(t,i);
+    }
+    return false;
+  }
   bool add(Text text, uint32_t id) {
     const auto t=preset::trim(text);
     if (!t.n) return true;
@@ -58,13 +114,15 @@ struct Formula {
     for (uint32_t p=0;p<t.n;) {
       if (!preset::digit(t[p])) { ++p; continue; }
       const auto left=t[p-1];
+      const uint32_t start=p;
       uint64_t v=0;
       do {
         if (v<=9007199254740991ull) v=10*v+(t[p]-'0');
         ++p;
       } while (preset::digit(t[p]));
       if (preset::word(left) || left=='.' || preset::word(t[p]) ||
-          (t[p]=='.' && preset::digit(t[p+1])) || v<10 || v>9007199254740991ull) continue;
+          (t[p]=='.' && preset::digit(t[p+1])) || v<10 || v>9007199254740991ull ||
+          !operand(t,start,p)) continue;
       auto* e=lookup(v);
       if (!e) return false;
       if (!e->value) *e={v,id,0};

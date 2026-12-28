@@ -20,7 +20,7 @@ import {
   extractCallableLeaf, numericSymbolRole, dedupeFunctionCandidates,
 } from '../goals.js';
 import { extractCandidateReasons, recordPinpointEvidence } from '../analysis/pinpoint-evidence-store.js';
-import { evidence, exclusiveLR, rarityLR, EXCLUSIVE_MAX_STRINGS, manualEvidence, VERDICT } from '../evidence.js';
+import { evidence, exclusiveLR, rarityLR, EXCLUSIVE_MAX_STRINGS, manualEvidence, objectUnknown, VERDICT } from '../evidence.js';
 import { verifyFunctionHandlesField, selfRegisters } from '../verify.js';
 import { findValueUpdates, constantComparisons, stripHeavyIrRefs } from '../dataflow.js';
 import { composePinpointFields } from '../pinpoint-fields.js';
@@ -492,7 +492,8 @@ export async function pinpointLocation(opts) {
    * 名前が読めない以上、「確定」とは呼ばない。
    * 位置と形は確かめられても、それが HP であることの裏付けにはならないため。
    */
-  const result = decide(list, { maxVerdict: VERDICT.LIKELY });
+  for (const e of list) e.objectUnknown = objectUnknown(e, locationIdentityOf(e));
+  const result = decide(list, { maxVerdict: VERDICT.LIKELY, objectUnknown: list[0]?.objectUnknown });
   for (const e of list) {
     e.probability = e.fusion.probability;
     e.stars = stars(e.fusion, e === result.top ? result.verdict : null);
@@ -1480,6 +1481,30 @@ function isFormulaString(text) {
   return FORMULA_SYNTAX_RE.test(s);
 }
 
+/*
+ * REG-FORMULA-OPERAND (tests/formula-operand.test.mjs)
+ *
+ * 文言が式に見えても、中の数字が計算に使われるとは限らない。fheroes2 の設定
+ * 「# AI movement speed: 0 - 10」の 10 が改行文字 (10) と一致し、設定を書き出す
+ * だけの関数が「移動速度の処理」として確定になっていた。演算子の相手か
+ * min/max などの引数だけを数える。「0 - 10」「1/40」のように数字どうしを - と /
+ * で結んだものは範囲や日付で、%・= だけが隣にある数字は割合や設定値とみなす。
+ * C++ 側は auto_verify_candidate.hpp の operand()。
+ */
+const FORMULA_CALL_RE = /(?:^|[^A-Za-z0-9_])(?:min|max|clamp|floor|ceil|round|mod)\s*$/i;
+const FORMULA_LEFT_RE = /(?:[)\]}\u0080-\uffff]|%[-+0 #\d.*hlLzjt]{0,8}[diuoxXfFeEgG])\s*[-/]\s*$/;
+export function isFormulaOperand(text, start, end) {
+  const left = text.slice(0, start), right = text.slice(end);
+  if (/(?:[×÷*≥≤]|[<>=!]=|(?:^|[^+])\+|[<>])\s*$/.test(left) || /^\s*(?:[×÷*≥≤]|[<>=!]=|\+(?!\+))/.test(right)) return true;
+  if (FORMULA_LEFT_RE.test(left) || /^\s*[-/]\s*[(\[%]/.test(right)) return true;
+  let depth = 0;
+  for (let i = start - 1; i >= 0; i--) {
+    if (text[i] === ')') depth++;
+    else if (text[i] === '(' && depth-- === 0) return FORMULA_CALL_RE.test(left.slice(0, i));
+  }
+  return false;
+}
+
 function regIdentity(op) {
   if (!op) return null;
   if (typeof op === 'string') {
@@ -1736,6 +1761,7 @@ function verifyFormula(c, insns, goal) {
     for (const m of String(s.text).matchAll(/(?<![A-Za-z0-9_.])(\d+)(?![A-Za-z0-9_]|\.\d)/g)) {
       const v = Number(m[1]);
       if (!(v >= FORMULA_MIN_CONST) || !Number.isSafeInteger(v)) continue;
+      if (!isFormulaOperand(String(s.text), m.index, m.index + m[1].length)) continue;
       if (!wanted.has(v)) wanted.set(v, s.text);
     }
   }

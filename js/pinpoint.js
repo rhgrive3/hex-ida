@@ -40,7 +40,15 @@ const DEFAULT_PINPOINT_ANALYSIS_TIMEOUT_MS = DEFAULT_PER_FUNCTION_BUDGET_MS;
 const MAX_PINPOINT_ANALYSIS_TIMEOUT_MS = 120_000;
 const DEFAULT_ACCESS_SCAN_TIMEOUT_MS = 45_000;
 const MAX_ACCESS_SCAN_TIMEOUT_MS = 120_000;
-const DEFAULT_AUTO_UNIQUE_ANALYSES = 48;
+/* REG-VERIFY-TIME-SHARE (tests/pinpoint-check-allowance.test.mjs)
+ * All goals of one automatic run share this allowance. It used to be 48
+ * functions, however fast they were. The Battle Cats spent them on the first
+ * goals, so the function that applies damage (0x100036588) was never opened,
+ * although a check takes 6 ms there. Now a check costs one unit, plus one for
+ * each full 187 ms, so 480 quick checks fit. A stuck analyzer uses 9 units per
+ * 1.5 s timeout: it stops after 54 functions, or 80 s (72 s before). */
+const AUTO_ANALYSIS_UNITS = 480;
+const ANALYSIS_UNIT_MS = 187;
 const MAX_AUTO_UNIQUE_ANALYSES = 256;
 const ANALYZE_CACHE_MAX_ENTRIES = 512;
 const ANALYZE_CACHE_ALLOWED_OPT_KEYS = new Set(['signal', 'perFunctionBudgetMs']);
@@ -283,7 +291,7 @@ function uniqueAnalysisLimit(opts) {
   // historical unlimited unique-function envelope.
   if (opts?.shapes == null) return Infinity;
   const requested = Number(opts?.maxPinpointAnalyses);
-  if (!Number.isFinite(requested) || requested < 1) return DEFAULT_AUTO_UNIQUE_ANALYSES;
+  if (!Number.isFinite(requested) || requested < 1) return AUTO_ANALYSIS_UNITS;
   return Math.max(1, Math.min(MAX_AUTO_UNIQUE_ANALYSES, Math.floor(requested)));
 }
 
@@ -486,12 +494,13 @@ function guardedAnalyze(analyze, opts, budgetTracker = null) {
   if (typeof analyze !== 'function') return analyze;
   const burstScoped = isObjectKey(opts?.shapes);
   const state = burstScopedState(ANALYZE_GUARDS, analyze, opts,
-    () => (burstScoped ? { uniqueKeys: new Set(), resultCache: new Map() } : { uniqueKeys: new Set() }));
+    () => ({ uniqueKeys: new Set(), slowUnits: 0, ...(burstScoped ? { resultCache: new Map() } : {}) }));
   const resultCache = burstScoped
     ? (state.resultCache || (state.resultCache = new Map()))
     : new Map();
   const ms = timeoutMs(opts);
   const uniqueLimit = uniqueAnalysisLimit(opts);
+  const timedShare = uniqueLimit === AUTO_ANALYSIS_UNITS;
   let callCount = 0;
   let lastYieldAt = Date.now();
   return async (...args) => {
@@ -513,7 +522,7 @@ function guardedAnalyze(analyze, opts, budgetTracker = null) {
     callCount++;
     const key = analysisKey(args);
     if (!state.uniqueKeys.has(key)) {
-      if (state.uniqueKeys.size >= uniqueLimit) throw analysisBudgetError(uniqueLimit);
+      if (state.uniqueKeys.size + state.slowUnits >= uniqueLimit) throw analysisBudgetError(uniqueLimit);
       state.uniqueKeys.add(key);
     }
     // Start only on a real cache miss that has passed the function budget.
@@ -569,6 +578,7 @@ function guardedAnalyze(analyze, opts, budgetTracker = null) {
       throw error;
     } finally {
       if (timer != null) clearTimeout(timer);
+      if (timedShare) state.slowUnits += Math.floor((Date.now() - startedAt) / ANALYSIS_UNIT_MS);
       if (onControllerAbort) controller.signal.removeEventListener('abort', onControllerAbort);
       unlinkArg();
       unlinkParent();

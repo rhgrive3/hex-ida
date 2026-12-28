@@ -8,7 +8,7 @@ const families = Object.values(FAMILY);
 const groups = [null, ...Object.values(GROUP)];
 const verdicts = ['none', 'ambiguous', 'likely', 'confirmed'];
 const missing = ['need-name-evidence', 'need-verification', 'need-independent-evidence',
-  'need-more-evidence', 'need-separation', 'unverified-rival', 'no-name', 'verification-budget', 'unverified-contender', 'no-physical-offset', 'scope-unverified', 'no-candidate'];
+  'need-more-evidence', 'need-separation', 'unverified-rival', 'no-name', 'verification-budget', 'unverified-contender', 'no-physical-offset', 'scope-unverified', 'no-candidate', 'need-object-identity'];
 // Dictionary order is the stable wire ID for a code, including when
 // different factories share the same observation.
 const codes = new Map([...Object.keys(EVIDENCE), ...Object.keys(ADAPTER_EVIDENCE)].sort().map((key,i) => [key,i]));
@@ -142,6 +142,7 @@ function decide(list, opts = {}) {
   const f = top?.fusion, details = meta.get(f);
   const d = new Float64Array(H);
   d[16] = Number(!top);
+  d[17] = Number(opts.objectUnknown === true);
   if (top) d.set([f.logOdds, Number(!!runnerUp), runnerUp?.fusion.logOdds ?? 0, f.probability, f.identifying,
     f.verified, details.mask, Number(opts.allowTrustedTwoGroup === true), Number(opts.hasUnverifiedNameRival === true),
     verdicts.indexOf(opts.maxVerdict), details.unknown]);

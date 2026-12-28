@@ -634,7 +634,15 @@ HexStatus hex_auto_fusion(double* p, uint32_t bytes, uint32_t cmd, uint32_t n, u
   if ((cmd == 1 || cmd == 6) && bytes == H*8 && index_ok(p[6], 256) && (p[9] == -1 || index_ok(p[9], 4))) {
     if (p[16]) {
       p[0]=0; p[1]=0; p[2]=1; p[3]=0; p[4]=2048; // no candidate
-    } else if (cmd == 6) field_decision(p); else decide(p);
+    } else if (cmd == 6) field_decision(p);
+    else {
+      // REG-LOCATION-OBJECT (tests/pinpoint-location-object.test.mjs). An
+      // offset in an unidentified object is not one place: flare's +0x28 at
+      // 0.98 was "likely" for attack, damage, item and cooldown at once, and
+      // is the size of a std::map. Keep it as an ambiguous candidate.
+      decide(p);
+      if (p[17] && p[0]) { p[0] = min(p[0],1); p[4] += 4096; }
+    }
     return HEX_OK;
   }
   return HEX_ERR_INVALID_ARG;

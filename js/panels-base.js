@@ -68,7 +68,7 @@ import { plainFieldName, ivarDisplayName } from './fields.js';
 import { findCxxClasses, shortName, readableName, demangleSwiftObjcBridgeName, cxxAbiFunctionIdentity } from './rtti.js';
 import { pinpointField, pinpointLocation, pinpointFunction, pinpointWorkerStartup } from './pinpoint.js';
 import { columnToOffset } from './schema.js';
-import { VERDICT, verdictRank } from './evidence.js';
+import { VERDICT, pinStrength, verdictRank } from './evidence.js';
 import { roleFromReport, sketchRole, changesValue, stringLookup } from './role.js';
 import { describePurpose } from './purpose.js';
 import {
@@ -2244,9 +2244,7 @@ function beats(next, cur) {
   if (!cur || !cur.top) return true;
   const rank = verdictRank(next.verdict) - verdictRank(cur.verdict);
   if (rank !== 0) return rank > 0;
-  const pn = next.top.fusion ? next.top.fusion.probability : 0;
-  const pc = cur.top.fusion ? cur.top.fusion.probability : 0;
-  return pn > pc;
+  return pinStrength(next) > pinStrength(cur);
 }
 
 /*

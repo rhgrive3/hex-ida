@@ -1228,6 +1228,21 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/formula-operand.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/pinpoint-location-object.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/pinpoint-check-allowance.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/wasm-auto-tree.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
