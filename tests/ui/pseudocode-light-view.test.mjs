@@ -630,6 +630,7 @@ test('REG-MULTI-BLOCK-DECL-FOLD: folds stmt-tagged and blank-separated top-of-bo
       { kind: 'stmt', indent: 1, text: 'hex_vec128_t v90;' },
       { kind: 'stmt', indent: 1, text: 'uint8_t __hex_stack_frame[128] = {0};' },
       { kind: 'stmt', indent: 1, text: 'uint64_t sp = (uintptr_t)&__hex_stack_frame[128];' },
+      { kind: 'stmt', indent: 1, text: 'uint8_t *framePtr = (uint8_t *)&__hex_stack_frame[0];' },
       { kind: 'stmt', indent: 1, text: 'uint64_t v91, v92; // [sp+0x20]' },
       { kind: 'stmt', indent: 1, text: 'unsigned v93 = 0, v94 = 0;' },
       { kind: 'stmt', indent: 1, text: '_Alignas(16) uint8_t buf[32];' },
@@ -666,15 +667,26 @@ test('REG-MULTI-BLOCK-DECL-FOLD: folds stmt-tagged and blank-separated top-of-bo
     assert.equal(view.code.textContent, view.getCompilableText());
     view.destroy();
 
-    // Negative controls: executable initializers, binary multiplication, forward tags,
-    // leading warning comments, and <10 declarations + blank lines must not be folded.
+    // Negative controls: bare assignments, executable initializers, memory
+    // subscripts, cast/operator dereferences, binary multiplication, forward
+    // tags, leading warning comments, and <10 declarations + blank lines or
+    // post-bridge executable decls must not fold.
     const nineDecls = Array.from({ length: 9 }, (_, i) => ({ kind: 'decl', indent: 1, text: `uint64_t a_${i};` }));
     for (const nonDecl of [
+      { kind: 'stmt', indent: 1, text: 'v1 = v2;' },
+      { kind: 'stmt', indent: 1, text: 'result = temp;' },
+      { kind: 'stmt', indent: 1, text: 'v1 = v2, v3 = v4;' },
       { kind: 'stmt', indent: 1, text: 'uint64_t x = [a4 absoluteString];' },
       { kind: 'stmt', indent: 1, text: 'id x = (id)[a4 absoluteString];' },
       { kind: 'stmt', indent: 1, text: 'uint64_t x = helper(a3);' },
       { kind: 'stmt', indent: 1, text: 'uint64_t x = *a3;' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = (uint32_t)*a3;' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = (const uint32_t *)*pp;' },
       { kind: 'stmt', indent: 1, text: 'uint64_t x = *(uint64_t *)(a3 + 8);' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = 1 - *a3;' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = a * *a3;' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = a3[0];' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = (&__hex_stack_frame[0])[1];' },
       { kind: 'stmt', indent: 1, text: 'a * b;' },
       { kind: 'stmt', indent: 1, text: 'struct Foo;' },
       { kind: 'blank', indent: 0, text: '' },
@@ -684,6 +696,48 @@ test('REG-MULTI-BLOCK-DECL-FOLD: folds stmt-tagged and blank-separated top-of-bo
       }, { cleanView: false, idaStyle: false, lineNotes: false });
       assert.equal(neg.code.querySelector('.ui-decl-fold'), null, `must not fold across ${JSON.stringify(nonDecl.text)}`);
       neg.destroy();
+    }
+
+    // After crossing a blank line or stmt-tagged decl, an executable kind==='decl'
+    // initializer (e.g. `int phi_168 = read();`) must stop the extended fold.
+    for (const [prefixCount, bridge] of [
+      [9, [{ kind: 'blank', indent: 0, text: '' }]],
+      [8, [{ kind: 'stmt', indent: 1, text: 'void* v86;' }]],
+    ]) {
+      const postBridgeThreshold = createDecompilerProvenanceView({
+        value: {
+          lines: [
+            header, brace, ...nineDecls.slice(0, prefixCount),
+            ...bridge,
+            { kind: 'decl', indent: 1, text: 'int phi_168 = read();' },
+            { kind: 'stmt', indent: 1, text: 'return phi_168;' },
+            { kind: 'ctrl', text: '}' },
+          ],
+        },
+      }, { cleanView: false, idaStyle: false, lineNotes: false });
+      assert.equal(postBridgeThreshold.code.querySelector('.ui-decl-fold'), null, 'must not fold executable decl after bridge');
+      postBridgeThreshold.destroy();
+
+      const tenDecls = Array.from({ length: 10 }, (_, i) => ({ kind: 'decl', indent: 1, text: `uint64_t b_${i};` }));
+      const postBridgeCutoff = createDecompilerProvenanceView({
+        value: {
+          lines: [
+            header, brace, ...tenDecls,
+            ...bridge,
+            { kind: 'decl', indent: 1, text: 'int phi_168 = read();' },
+            { kind: 'stmt', indent: 1, text: 'return phi_168;' },
+            { kind: 'ctrl', text: '}' },
+          ],
+        },
+      }, { cleanView: false, idaStyle: false, lineNotes: false });
+      const cutoffGroup = postBridgeCutoff.code.querySelector('.ui-local-decls');
+      assert.ok(cutoffGroup);
+      assert.equal(cutoffGroup.children.length, bridge[0].kind === 'blank' ? 10 : 11);
+      const visible = postBridgeCutoff.code.children
+        .filter((el) => el !== cutoffGroup && !el.classList.contains('ui-decl-fold'))
+        .map((el) => el.textContent.trim());
+      assert.ok(visible.includes('int phi_168 = read();'), 'executable decl after bridge must stay visible');
+      postBridgeCutoff.destroy();
     }
 
     // A leading warning comment before declarations must not be hidden inside the fold.

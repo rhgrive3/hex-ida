@@ -4,7 +4,7 @@ import { h } from './primitives.js';
 const NON_DECL_KEYWORDS = new Set([
   'return', 'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'default',
   'break', 'continue', 'goto', 'typedef', 'sizeof', 'typeof', 'delete',
-  'asm', '__asm__',
+  'throw', 'co_return', 'co_await', 'co_yield', 'asm', '__asm__',
 ]);
 
 const DECL_SPECIFIERS = new Set([
@@ -98,17 +98,55 @@ function splitTopLevel(s, sep) {
   return parts;
 }
 
+const CAST_DEREF_RE = /\(\s*(?:(?:const|volatile|restrict|__restrict|__restrict__|unsigned|signed|long|short|struct|union|enum)\s+)*[A-Za-z_]\w*(?:\s+(?:const|volatile|restrict|__restrict|__restrict__|int|long|short|char|double))*\s*(?:\*\s*(?:(?:const|volatile|restrict|__restrict|__restrict__)\s*)*)*\)\s*\*/;
+const STACK_ADDR_ELEM_RE = /&[A-Za-z_]\w*\[\s*(?:0x[0-9a-fA-F]+|\d+)\s*\]/g;
+
 /** @param {string} initText */
 function isSafeFoldInitializer(initText) {
   const rhs = initText.trim();
   if (!rhs) return false;
   if (/^\{\s*0\s*\}$/.test(rhs)) return true;
   if (rhs.includes('{') || rhs.includes('}')) return false;
-  // Never fold executable calls, ObjC message sends, pointer dereferences, or mutations.
+  // Never fold executable calls, ObjC message sends, memory subscripts/loads,
+  // pointer dereferences (including cast-prefixed dereferences such as
+  // `(uint32_t)*a3`), or mutations. Only constant `&ident[const]` stack-slot
+  // address expressions are allowed to contain `[`.
   if (/\b[A-Za-z_]\w*\s*\(/.test(rhs)) return false;
-  if (/(?:^|[^\w\]])\[/.test(rhs)) return false;
-  if (/(?:^|[(,?:=+-])\s*\*/.test(rhs) || rhs.includes('->')) return false;
+  if (rhs.replace(STACK_ADDR_ELEM_RE, '').includes('[')) return false;
+  if (/(?:^|[(,?:=+~!&|^<>/%-])\s*\*/.test(rhs) || CAST_DEREF_RE.test(rhs) || /\*\s+\*\s*[A-Za-z_(]/.test(rhs) || rhs.includes('->')) return false;
   if (/(\+\+|--|=(?!=)|\+=|-=|\*=|\/=|%=|&=|\|=|\^=|<<=|>>=)/.test(rhs)) return false;
+  return true;
+}
+
+/** @param {string} part */
+function findTopLevelEquals(part) {
+  let depth = 0;
+  let quote = '';
+  for (let i = 0; i < part.length; i++) {
+    const ch = part[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < part.length) i++;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+    else if (ch === '=' && depth === 0 && part[i + 1] !== '=' && !/[!<>+\-*/%&|^]/.test(part[i - 1] || '')) return i;
+  }
+  return -1;
+}
+
+/** @param {string} rawText */
+function declInitializersAreSafe(rawText) {
+  const stripped = stripSingleLineComments(rawText);
+  if (!stripped) return false;
+  const body = stripped.endsWith(';') ? stripped.slice(0, -1).trim() : stripped;
+  for (const rawDecl of splitTopLevel(body, ',')) {
+    const part = rawDecl.trim();
+    const eqIdx = findTopLevelEquals(part);
+    if (eqIdx >= 0 && !isSafeFoldInitializer(part.slice(eqIdx + 1))) return false;
+  }
   return true;
 }
 
@@ -156,7 +194,7 @@ function looksLikeLocalDeclLine(rawText) {
   if (typeName && !sawSpecifier && !hadDeclPrefix && BINARY_MUL_STMT_RE.test(stripped) && !KNOWN_LOCAL_TYPE_RE.test(typeName)) {
     return false;
   }
-  if (typeName && !/^(?:\s|\*)/.test(rest)) return false;
+  if (typeName && (!/^(?:\s|\*)/.test(rest) || /^\s*=/.test(rest))) return false;
   rest = rest.replace(/^\s+(?:(?:const|volatile|restrict|__restrict|__restrict__)\b\s*)+(?=[*\w])/, ' ');
   const body = rest.slice(0, -1).trim(); // drop trailing ';'
   if (!body) return false;
@@ -164,14 +202,7 @@ function looksLikeLocalDeclLine(rawText) {
   for (const rawDecl of declarators) {
     let part = rawDecl.trim();
     if (!part) return false;
-    let eqIdx = -1;
-    let depth = 0;
-    for (let i = 0; i < part.length; i++) {
-      const ch = part[i];
-      if (ch === '(' || ch === '[' || ch === '{') depth++;
-      else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
-      else if (ch === '=' && depth === 0 && part[i + 1] !== '=') { eqIdx = i; break; }
-    }
+    const eqIdx = findTopLevelEquals(part);
     const lhs = (eqIdx >= 0 ? part.slice(0, eqIdx) : part).trim();
     const rhs = eqIdx >= 0 ? part.slice(eqIdx + 1) : null;
     if (rhs !== null && !isSafeFoldInitializer(rhs)) return false;
@@ -196,7 +227,8 @@ function isBlankOrCommentLine(line) {
 // `void* v86;`, `bool v87;`, `uint8_t __hex_stack_frame[N] = {0};`, or
 // commented declarations tagged as `stmt`, or separate declaration runs with a
 // blank/comment line; bridge those until real code begins without absorbing a
-// trailing blank line or later in-body declarations.
+// trailing blank line, executable extended-block initializers, or later in-body
+// declarations.
 function localDeclarationRun(lines, signature) {
   if (signature < 0) return null;
   let start = signature + 1;
@@ -207,16 +239,23 @@ function localDeclarationRun(lines, signature) {
   while (lines[start]?.kind === 'blank') start++;
   let lastDeclEnd = start;
   let declCount = 0;
+  let extended = false;
   for (let i = start; i < lines.length; i++) {
     const line = lines[i];
     if (!line) break;
+    const text = typeof line.text === 'string' ? line.text : '';
     if (line.kind === 'decl') {
+      if (extended && !declInitializersAreSafe(text)) break;
       declCount++;
       lastDeclEnd = i + 1;
       continue;
     }
-    if (declCount > 0 && isBlankOrCommentLine(line)) continue;
-    if (looksLikeLocalDeclLine(typeof line.text === 'string' ? line.text : '')) {
+    if (declCount > 0 && isBlankOrCommentLine(line)) {
+      extended = true;
+      continue;
+    }
+    if (looksLikeLocalDeclLine(text)) {
+      extended = true;
       declCount++;
       lastDeclEnd = i + 1;
       continue;
