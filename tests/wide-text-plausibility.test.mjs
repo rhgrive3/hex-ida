@@ -44,6 +44,29 @@ test('text in one script, with borrowed letters, signs and emoji, is kept', asyn
   assert.deepEqual(await scan(wide('コイン🎉★'), '__ustring'), ['コイン🎉★']);
 });
 
+// Language pickers, brackets of other scripts, icons, and scripts that are easy to forget.
+const mixed = ['【공지】 코인 지급', '코인이 부족합니다！', '日本語・한국어・中文', 'Язык: Français', 'ภาษาไทย / Français', 'Ωmega Café',
+  'مرحبا Café', 'שלום Café', 'Sign in with \uf8ff Apple', '\ue001 設定を開く', 'မြန်မာစာ', 'አማርኛ ቋንቋ', 'བོད་སྐད་ཡིག',
+  '\u{1d400}\u{1d401}\u{1d402}\u{1d403} bold'];
+test('text in several scripts is kept, short words and emoji in __ustring too', async () => {
+  for (const text of mixed) {
+    assert.deepEqual(await scan(wide(text)), [text]);
+    assert.deepEqual(await scan(wide(text), '__ustring'), [text]);
+  }
+  for (const text of ['한中文ñ', '大韓民國 (대한민국)', '\ue001\ue002\ue003\ue004', '\u{1f3f4}\u{e0067}\u{e0062}\u{e007f} OK'])
+    assert.deepEqual(await scan(wide(text), '__ustring'), [text]);
+});
+
+test('REG-USTRING: a literal across two blocks stays whole and aligned', async () => {
+  // The last byte of the first MiB is 0xD5, which starts a UTF-8 character.
+  const row = wide('핕핕핕핕핕'), rows = Math.ceil((1 << 20) / row.length) + 3;
+  const bytes = new Uint8Array(rows * row.length);
+  for (let i = 0; i < rows; ++i) bytes.set(row, i * row.length);
+  const texts = await scan(bytes, '__ustring');
+  assert.equal(texts.length, rows);
+  assert.deepEqual([...new Set(texts)], ['핕핕핕핕핕']);
+});
+
 test('pointers and distances that happen to be printable are not', async () => {
   const records = [
     [0xc792, 0x9dcd, 0x0100, 0x8000],           // Hangul, Han, Latin

@@ -45,15 +45,16 @@ static inline uint32_t utf8_at_packed(const uint8_t* bytes, uint32_t p, uint32_t
 
 // REG-WIDE-POINTER-TEXT (tests/wide-text-plausibility.test.mjs): a table of
 // pointers in __const reads as UTF-16 such as U+C792 U+9DCD U+0100. Each code
-// unit is printable, but no text mixes those scripts. Returns one bit per
-// script, 0 for signs that any text uses, and bit 31 for a code point that text
-// does not hold. worker-legacy.js mirrors this for the manual mode.
+// unit is printable, but the scripts change with every letter. Returns one bit
+// per script, 0 for signs that any text uses, and bit 31 for a code point that
+// text rarely holds. worker-legacy.js mirrors this for the manual mode.
 static inline uint32_t wide_script(uint32_t c) {
-  constexpr uint32_t bad = 1u << 31u;
+  constexpr uint32_t rare = 1u << 31u;
   if (c < 0xc0u) return 0u;
+  if ((c & 0xfffeu) == 0xfffeu) return 3u << 30u;  // never a character: the -1 of a table
   if (c < 0x200u || (c >= 0x218u && c < 0x250u) || (c >= 0x1e00u && c < 0x1f00u)) return 1u;
-  if (c < 0x250u) return bad;  // U+0200..0217 mark tones in Slavic studies only
-  if (c < 0x370u) return 0u;   // phonetic letters and combining marks
+  if (c < 0x250u) return rare;  // U+0200..0217 mark tones in Slavic studies only
+  if (c < 0x370u) return 0u;    // phonetic letters and combining marks
   if (c < 0x400u || (c >= 0x1f00u && c < 0x2000u)) return 2u;
   if (c < 0x530u) return 4u;
   if (c < 0x590u) return 8u;
@@ -61,24 +62,38 @@ static inline uint32_t wide_script(uint32_t c) {
   if (c < 0x700u || (c >= 0x750u && c < 0x780u) || (c >= 0xfb50u && c < 0xfe00u) || (c >= 0xfe70u && c < 0xfeffu)) return 32u;
   if (c >= 0x900u && c < 0xe00u) return 64u;
   if (c >= 0xe00u && c < 0xf00u) return 128u;
+  if (c >= 0xf00u && c < 0x1000u) return 4096u;
+  if (c >= 0x1000u && c < 0x10a0u) return 8192u;
   if (c >= 0x10a0u && c < 0x1100u) return 256u;
+  if (c >= 0x1200u && c < 0x13a0u) return 16384u;
   if (c >= 0x1780u && c < 0x1800u) return 512u;
   if (c >= 0x2000u && c < 0x2c00u) return 0u;
+  if (c >= 0x3000u && c < 0x3040u && c != 0x3005u) return 0u;  // brackets of Chinese, Japanese and Korean
+  if (c >= 0xff00u && c < 0xff66u) return 0u;                  // full-width letters and signs
   if ((c >= 0x1100u && c < 0x1200u) || (c >= 0x3130u && c < 0x3190u) || (c >= 0xac00u && c < 0xd7a4u) ||
       (c >= 0xffa0u && c < 0xffddu)) return 1024u;
-  if ((c >= 0x2e80u && c < 0xa000u) || (c >= 0xf900u && c < 0xfb00u) || (c >= 0xff00u && c < 0xffa0u) ||
+  if ((c >= 0x2e80u && c < 0xa000u) || (c >= 0xf900u && c < 0xfb00u) || (c >= 0xff66u && c < 0xffa0u) ||
       (c >= 0x20000u && c < 0x32000u)) return 2048u;
   if ((c >= 0xfe00u && c < 0xfe70u) || c == 0xfeffu || (c >= 0xffe0u && c < 0xffe7u) || c == 0xfffdu ||
-      (c >= 0x1f000u && c < 0x1fb00u) || (c >= 0xe0100u && c < 0xe01f0u)) return 0u;
-  return bad;
+      (c >= 0x1d400u && c < 0x1d800u) || (c >= 0x1f000u && c < 0x1fb00u) || (c >= 0xe0000u && c < 0xe01f0u)) return 0u;
+  return rare;
 }
 
-static inline bool plausible_scripts(uint32_t scripts) {
-  if (scripts >> 31u) return false;
-  // Japanese and Chinese text borrows Latin, Greek and Cyrillic letters.
-  if (scripts & 2048u) return !(scripts & ~(2048u | 1u | 2u | 4u));
-  return !(scripts & (scripts - 1u));
-}
+struct WideScripts {
+  uint32_t last = 0u, changes = 0u, rare = 0u;
+  void add(uint32_t c) {
+    const uint32_t script = wide_script(c);
+    if (!script) return;
+    rare += (script >> 31u) + 400u * ((script >> 30u) & 1u);
+    // Japanese and Chinese text borrows Latin, Greek and Cyrillic letters.
+    const uint32_t both = script | last;
+    if (last && last != script && !((both & 2048u) && !(both & ~(2048u | 1u | 2u | 4u)))) ++changes;
+    last = script;
+  }
+  // A list of languages changes the script once per word, a pointer table once
+  // per letter. An icon of a private font stands beside other text.
+  bool plausible(uint32_t chars) const { return 5u * changes <= chars && 3u * rare <= chars; }
+};
 
 // Returns ((cp << 3) | byte_len) on valid UTF-16 code point (2 or 4 bytes), or 0 on invalid/truncated.
 static inline uint32_t utf16_at_packed(const uint8_t* bytes, uint32_t p, uint32_t end, bool be) {
@@ -299,7 +314,7 @@ void sift(Candidate* heap, uint32_t i, uint32_t n) {
 // UTF-8 prefix is owned by the caller, never by global or borrowed memory.
 extern "C" HEX_WASM_EXPORT("hex_worker_strings")
 int32_t hex_worker_strings(uint32_t* h, uint32_t bytes, uint32_t phase) {
-  constexpr uint32_t header = 64, maxBlock = 1048576 + 3;
+  constexpr uint32_t header = 64, maxBlock = 1048576 + 1024;
   if (!h || (reinterpret_cast<uintptr_t>(h) & 7) || bytes < header || bytes > 8*1024*1024 || phase > 1) return -1;
 #if defined(HEX_UNIFIED_WASM)
   const auto* arena = hex::runtime::shared_scratch_arena();
@@ -319,12 +334,23 @@ int32_t hex_worker_strings(uint32_t* h, uint32_t bytes, uint32_t phase) {
     const bool platform = flags & 1, last = flags & 2;
     auto* spans = reinterpret_cast<StreamSpan*>(work);
     for (uint32_t j=0; j<n; ++j) claims[j]=0;
+    if (flags & 32u) {
+      // REG-USTRING: __ustring holds UTF-16 only. The bytes of some kana are
+      // printable ASCII, and claimed the text as "_W0~0W0_0". End the block
+      // after a terminator, or in whole units when none is near.
+      uint32_t end=n;
+      if (!last) {
+        end &= ~1u;
+        for (uint32_t q=end; q>=2u && end-q<=804u; q-=2u) {
+          if (!data[q-1u] && !data[q-2u]) { end=q; break; }
+        }
+      }
+      h[7]=h[8]=end; h[9]=h[10]=h[11]=0;
+      return 0;
+    }
     uint32_t p=0, start=0, saved=h[4], chars=h[5];
     bool dropped = h[6]!=0;
     auto finish = [&](bool pending) {
-      // REG-USTRING: __ustring holds UTF-16 only. The bytes of some kana are
-      // printable ASCII, and claimed the text as "_W0~0W0_0".
-      if (flags & 32u) return true;
       // #5698: exclude by stored bytes in the classic worker, code points
       // in the platform worker. Neither is the escaped JS string length.
       if ((platform ? chars : saved) >= min)
@@ -374,12 +400,13 @@ int32_t hex_worker_strings(uint32_t* h, uint32_t bytes, uint32_t phase) {
         for (uint32_t parity=0; parity<((flags & 32u) ? 1u : 2u); ++parity) {
           for (uint32_t p=begin+((begin^parity)&1); p+1<stop;) {
             if (claims[p] || claims[p+1]) { p+=2; continue; }
-            uint32_t q=p, chars=0, ascii=0, wrong=0, scripts=0;
+            uint32_t q=p, chars=0, ascii=0, wrong=0;
+            WideScripts scripts;
             while (q+1<stop && chars<400) {
               const auto x=utf16_at_packed(data,q,stop,be!=0);
               const auto cp=x>>3;
               if (!x || !printable_code_point(cp)) break;
-              scripts|=wide_script(cp);
+              scripts.add(cp);
               if (cp<256) ++ascii;
               else if (!(cp&255) && (cp>>8)>=32 && (cp>>8)<=126) ++wrong;
               q+=x&7; ++chars;
@@ -387,8 +414,9 @@ int32_t hex_worker_strings(uint32_t* h, uint32_t bytes, uint32_t phase) {
             const bool term=q+1<stop && !data[q] && !data[q+1];
             // U+4E00 ("one") alone looks like a swapped "N". Swapped text has
             // such units all over (tests/wide-text-plausibility.test.mjs).
-            if (chars>=min && (wrong<=ascii || (!(flags&1u) && 2*wrong<chars)) && (ascii>=2 || (term && chars>=3)) &&
-                ((flags & 1u) || plausible_scripts(scripts))) {
+            if (chars>=min && ((flags & 32u) ||
+                ((wrong<=ascii || (!(flags&1u) && 2*wrong<chars)) && (ascii>=2 || (term && chars>=3)) &&
+                 ((flags & 1u) || scripts.plausible(chars))))) {
               uint32_t j=p;
               while (j<q && !claims[j]) ++j;
               if (j==q) {

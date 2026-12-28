@@ -3518,24 +3518,20 @@ function u16InsertRange(ranges, s, e) {
   }
   ranges.splice(lo, 0, [s, e]);
 }
-// REG-WIDE-POINTER-TEXT: mirrors wide_script() and plausible_scripts() in
+// REG-WIDE-POINTER-TEXT: mirrors wide_script() and WideScripts in
 // cpp/src/binary/string_scanner.cpp for the manual mode.
-const U16_SCRIPTS = [[0xc0, 0], [0x200, 1], [0x218, -1], [0x250, 1], [0x370, 0], [0x400, 2], [0x530, 4], [0x590, 8], [0x600, 16],
-  [0x700, 32], [0x750, -1], [0x780, 32], [0x900, -1], [0xe00, 64], [0xf00, 128], [0x10a0, -1], [0x1100, 256], [0x1200, 1024],
-  [0x1780, -1], [0x1800, 512], [0x1e00, -1], [0x1f00, 1], [0x2000, 2], [0x2c00, 0], [0x2e80, -1], [0x3130, 2048], [0x3190, 1024],
-  [0xa000, 2048], [0xac00, -1], [0xd7a4, 1024], [0xf900, -1], [0xfb00, 2048], [0xfb50, -1], [0xfe00, 32], [0xfe70, 0], [0xfeff, 32],
-  [0xff00, 0], [0xffa0, 2048], [0xffdd, 1024], [0xffe0, -1], [0xffe7, 0], [0xfffd, -1], [0xfffe, 0], [0x1f000, -1], [0x1fb00, 0],
-  [0x20000, -1], [0x32000, 2048], [0xe0100, -1], [0xe01f0, 0], [0x110000, -1]];
+const U16_SCRIPTS = [[0xc0, 0], [0x200, 1], [0x218, -1], [0x250, 1], [0x370, 0], [0x400, 2], [0x530, 4], [0x590, 8], [0x600, 16], [0x700, 32], [0x750,
+  -1], [0x780, 32], [0x900, -1], [0xe00, 64], [0xf00, 128], [0x1000, 4096], [0x10a0, 8192], [0x1100, 256], [0x1200, 1024], [0x13a0, 16384], [0x1780,
+  -1], [0x1800, 512], [0x1e00, -1], [0x1f00, 1], [0x2000, 2], [0x2c00, 0], [0x2e80, -1], [0x3000, 2048], [0x3005, 0], [0x3006, 2048], [0x3040, 0],
+  [0x3130, 2048], [0x3190, 1024], [0xa000, 2048], [0xac00, -1], [0xd7a4, 1024], [0xf900, -1], [0xfb00, 2048], [0xfb50, -1], [0xfe00, 32], [0xfe70, 0],
+  [0xfeff, 32], [0xff66, 0], [0xffa0, 2048], [0xffdd, 1024], [0xffe0, -1], [0xffe7, 0], [0xfffd, -1], [0xfffe, 0], [0x1d400, -1], [0x1d800, 0],
+  [0x1f000, -1], [0x1fb00, 0], [0x20000, -1], [0x32000, 2048], [0xe0000, -1], [0xe01f0, 0], [0x110000, -1]];
 function u16Script(cp) {
   let lo = 0, hi = U16_SCRIPTS.length - 1;
   while (lo < hi) { const mid = (lo + hi) >>> 1; if (cp < U16_SCRIPTS[mid][0]) hi = mid; else lo = mid + 1; }
   return U16_SCRIPTS[lo][1];
 }
-function u16PlausibleScripts(scripts) {
-  if (scripts < 0) return false;
-  if (scripts & 2048) return !(scripts & ~(2048 | 1 | 2 | 4));
-  return !(scripts & (scripts - 1));
-}
+const u16Borrowed = both => (both & 2048) !== 0 && !(both & ~(2048 | 1 | 2 | 4));
 /** @param {any} bytes @param {any} [opts] */
 function scanUtf16Block(bytes, { minLength = 4, maxLength = MAX_STRING_CHARS, limit = STRINGS_LIMIT, utf16 = 'both', excludeRanges = null, interpreter = null, base = 0n } = {}) {
   if (!(bytes instanceof Uint8Array) || bytes.length < 4 || utf16 === false) return [];
@@ -3562,20 +3558,26 @@ function scanUtf16Block(bytes, { minLength = 4, maxLength = MAX_STRING_CHARS, li
         const first = u16AtPacked(bytes, p, end, be);
         if (first < 0 || !u16PrintableCp(first >>> 3)) { p += 2; continue; }
         const s = p;
-        let q = p, chars = 0, asciiCount = 0, wrongEndianCount = 0, scripts = 0;
+        let q = p, chars = 0, asciiCount = 0, wrongEndianCount = 0, lastScript = 0, changes = 0, rare = 0;
         while (q + 1 < end && chars < maxLength) {
           const x = u16AtPacked(bytes, q, end, be);
           if (x < 0 || !u16PrintableCp(x >>> 3)) break;
           const cp = x >>> 3;
-          scripts |= u16Script(cp);
+          const script = u16Script(cp);
+          if (script) {
+            if (script < 0) rare += (cp & 0xfffe) === 0xfffe ? 400 : 1;
+            if (lastScript && lastScript !== script && !u16Borrowed(lastScript | script)) changes++;
+            lastScript = script;
+          }
           if (cp < 0x100) asciiCount++;
           else if ((cp & 0xff) === 0 && (cp >>> 8) >= 0x20 && (cp >>> 8) <= 0x7e) wrongEndianCount++;
           q += x & 7;
           chars++;
         }
         const nullTerm = q + 1 < end && bytes[q] === 0 && bytes[q + 1] === 0;
-        const plausible = (wrongEndianCount <= asciiCount || 2 * wrongEndianCount < chars) && (asciiCount >= Math.min(chars, 2) || (nullTerm && chars >= Math.max(3, minLength)));
-        if (chars >= minLength && plausible && u16PlausibleScripts(scripts) && (!excl || !u16Overlaps(excl, s, q))) {
+        const plausible = utf16 === 'only' || (wrongEndianCount <= asciiCount || 2 * wrongEndianCount < chars) && (asciiCount >= Math.min(chars, 2) || (nullTerm && chars >= Math.max(3, minLength)))
+          && 5 * changes <= chars && 3 * rare <= chars;
+        if (chars >= minLength && plausible && (!excl || !u16Overlaps(excl, s, q))) {
           const score = asciiCount * 2 >= chars ? 2 : 1;
           candidates.push({ s, q, encoding, score });
         }
@@ -3658,7 +3660,7 @@ async function scanStringRegion({
   let runDropped = 0;          // 表示budgetで保存できなかった run の残り bytes (#5381)
 
   const flush = () => {
-    if (utf16 !== 'only' && runStart >= 0 && runBytes.length) {
+    if (runStart >= 0 && runBytes.length) {
       // Keep the raw run's byte extent: the display text is a decoded,
       // control-escaped string whose .length is not an address span (#5698).
       const byteLength = runBytes.length + runDropped;
@@ -3701,7 +3703,11 @@ async function scanStringRegion({
     const utf8Ranges = [];
     let blockRunStart = runStart >= 0 ? Math.max(0, runStart - baseOff) : -1;
     let i = 0;
-    for (; i < buf.length; i++) {
+    if (utf16 === 'only') {
+      // REG-USTRING: end after a terminator, or in whole units when none is near.
+      i = last ? buf.length : buf.length & ~1;
+      for (let q = i; !last && q >= 2 && i - q <= 804; q -= 2) if (!buf[q - 1] && !buf[q - 2]) { i = q; break; }
+    } else for (; i < buf.length; i++) {
       const n = utf8Len(buf, i);
       if (n === -1 && !last) break;                      // 途中で切れた。次の塊と合わせる
       if (n <= 0) {
