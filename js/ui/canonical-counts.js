@@ -23,11 +23,25 @@ export function onFunctionIndexChange(app, update) {
     previous = status;
     update();
   });
+  // REG-SIDEBAR-LATE-CLASSES (#10223): after a reopen the class owners arrive
+  // when every stage is already done. They fold more library functions, so a
+  // list that is not redrawn keeps a larger count than the function index.
+  let fields = app.fields;
   // Manual discovery publishes symbols before clearing its busy promise.
   const unsubscribeDiscovery = app.store?.subscribe?.((_state, patch) => {
-    if (patch && Object.hasOwn(patch, 'functionDiscoveryBusy')) update();
+    if (!patch) return;
+    const ownersChanged = Object.hasOwn(patch, 'symbolsGen') && app.fields !== fields;
+    fields = app.fields;
+    if (ownersChanged || Object.hasOwn(patch, 'functionDiscoveryBusy')) update();
   });
-  return () => { unsubscribe?.(); unsubscribeDiscovery?.(); };
+  const doc = typeof document === 'undefined' ? null : document;
+  const onClasses = () => update();
+  doc?.addEventListener?.('hex:wasm-analysis-updated', onClasses);
+  return () => {
+    unsubscribe?.();
+    unsubscribeDiscovery?.();
+    doc?.removeEventListener?.('hex:wasm-analysis-updated', onClasses);
+  };
 }
 
 function toNonNegInt(value) {

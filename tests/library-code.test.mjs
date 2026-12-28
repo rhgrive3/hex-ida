@@ -305,3 +305,32 @@ test('abort only detaches that caller and a short scan can restore a previous ke
   assert.equal((await libraryIndexFor(app)).foldedCount, 1);
   assert.equal(calls, 3);
 });
+
+test('REG-ENRICHMENT-RMW-SCAN: classifying a whole file never scans the read-modify-write hits per function', async () => {
+  const { V6Workbench } = await import('../js/ui/v6-workbench-bridge.js');
+  const names = {};
+  for (let i = 0; i < 400; i++) names[`0x${(0x10000 + i * 0x40).toString(16)}`] = `sub_${i}`;
+  const app = fakeApp({ names });
+  const bridge = new V6Workbench(app);
+  let reads = 0;
+  const hits = Array.from({ length: 1000 }, (_, i) => ({ get va() { reads++; return 0x10000 + i * 16 + (i % 3) * 4; } }));
+  bridge.ingestWasmAnalysis({
+    rmw: { hits, textVa: 0x10000 },
+    // Known ends, as the real cross-reference pass reports them.
+    xrefLinks: { byFunction: new Map(Object.keys(names).map((va) => [va, { start: va, end: Number(va) + 0x40 }])) },
+    cxxRtti: { byFunction: new Map([['0x10040', { primaryOwner: 'GADBannerView' }]]) },
+  });
+  app.v6Workbench = bridge;
+  reads = 0;
+  const index = await libraryIndexFor(app);
+  assert.equal(index.foldedCount, 1);
+  assert.equal(reads, 0, 'the class of a function does not need its hits');
+  // The detail panel still gets the exact number for one function at a time.
+  const expected = (start, end) => Array.from({ length: 1000 }, (_, i) => 0x10000 + i * 16 + (i % 3) * 4)
+    .filter((va) => va >= start && va < end).length;
+  for (const start of [0x10000, 0x10040, 0x13e80, 0x20000]) {
+    const { wasmHints } = bridge.getFunctionEnrichment(BigInt(start), { funcEnd: start + 0x40 });
+    assert.equal(wasmHints.rmwHitCount, expected(start, start + 0x40));
+  }
+  assert.ok(reads <= 3000, `${reads} reads: the hits are sorted once, not per function`);
+});

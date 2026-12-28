@@ -218,7 +218,15 @@ async function main(tilDir, sigDir) {
 
     const packGz = fs.readFileSync(path.join(sigDir, selected[0].file));
     const loaded = await loadHexSigPack(selected[0], { gzBytes: new Uint8Array(packGz), verifySha256: true });
-    assert.equal(loaded.decoded.entryCount, 1500);
+    // REG-IOS-PACK-ANDROID-NAMES (#10223): the pack holds the Mach-O functions only.
+    // Android NDK entries named iOS app functions extent_recycle, __strtodg, ...
+    const machoNames = new Set(['ios_arm64_crypto.o', 'ios_arm64e_pac_crypto.o'].flatMap((file) =>
+      extractFunctionsFromMachO64(fs.readFileSync(path.join(ROOT, 'third_party/ios-arm64-macho', file)),
+        { tag: file.includes('arm64e') ? '__arm64e' : '' }).map((fn) => fn.name)));
+    const packNames = loaded.decoded.entries.map((entry) => entry.symbolName);
+    assert.ok(packNames.length >= 24);
+    assert.deepEqual(packNames.filter((name) => !machoNames.has(name)), []);
+    assert.equal(selected[0].license, 'All-Rights-Reserved');
 
     const wasmMatcher = mountHexSigPackToWasm(loaded.rawBytes, loaded.decoded);
     assert.ok(wasmMatcher, 'ios-arm64-macho must mount cleanly in WASM Slot 4');

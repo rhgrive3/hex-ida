@@ -1600,30 +1600,57 @@ export class V6Workbench {
   _countRmwInRange(vaHex, startBig, endBig, textVaBig) {
     const idx = this._wasmIndex;
     if (!idx) return 0;
-    let count = idx.rmwCountByFunc.get(vaHex) || 0;
+    const count = idx.rmwCountByFunc.get(vaHex) || 0;
     if (startBig == null || endBig == null || endBig <= startBig) return count;
+    const vas = this._sortedRmwVas(idx, textVaBig);
+    // First position whose address is >= va.
+    const lowerBound = (va) => {
+      let lo = 0;
+      let hi = vas.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (vas[mid] < va) lo = mid + 1; else hi = mid;
+      }
+      return lo;
+    };
+    return count + lowerBound(endBig) - lowerBound(startBig);
+  }
 
-    const countHits = (hits) => {
-      let n = 0;
-      for (let i = 0; i < hits.length; i++) {
-        const h = hits[i];
-        if (!h || typeof h !== 'object') continue;
-        if (h.funcVa != null || h.fnVa != null) continue;
+  // REG-ENRICHMENT-RMW-SCAN (#10223): addresses of the hits that name no owner
+  // function, sorted once per index. Scanning every hit for each of 174,698
+  // functions froze the page for 21 s after the automatic overview.
+  _sortedRmwVas(idx, textVaBig) {
+    const cached = this._rmwVas;
+    if (cached?.idx === idx && cached.textVa === textVaBig
+        && cached.length === idx.rmwHits.length + idx.x86RmwHits.length) return cached.vas;
+    const vas = [];
+    for (const hits of [idx.rmwHits, idx.x86RmwHits]) {
+      for (const h of hits) {
+        if (!h || typeof h !== 'object' || h.funcVa != null || h.fnVa != null) continue;
         let hitVa = toBigIntVa(h.va ?? h.insnVa ?? h.loadVa ?? h.storeVa);
         if (hitVa == null && textVaBig != null) {
           const off = h.loadOff ?? h.storeOff ?? h.off;
-          if (typeof off === 'number' && Number.isFinite(off) && off >= 0) {
-            hitVa = textVaBig + BigInt(Math.trunc(off));
-          }
+          if (typeof off === 'number' && Number.isFinite(off) && off >= 0) hitVa = textVaBig + BigInt(Math.trunc(off));
         }
-        if (hitVa != null && hitVa >= startBig && hitVa < endBig) n++;
+        if (hitVa != null) vas.push(hitVa);
       }
-      return n;
-    };
+    }
+    vas.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    this._rmwVas = { idx, textVa: textVaBig, length: idx.rmwHits.length + idx.x86RmwHits.length, vas };
+    return vas;
+  }
 
-    count += countHits(idx.rmwHits);
-    count += countHits(idx.x86RmwHits);
-    return count;
+  /** The C++ class of one function, without the names, types and counts of
+   * getFunctionEnrichment(). Classifying a whole file asks for every function. */
+  getFunctionCxxClass(funcVa) {
+    const vaHex = normalizeVaHex(funcVa);
+    const vaBig = toBigIntVa(funcVa);
+    const idx = this._wasmIndex;
+    const raw = idx?.cxxRtti?.byFunction instanceof Map ? idx.cxxRtti.byFunction : null;
+    const xrefClass = vaHex ? idx?.xrefByFunc?.get(vaHex)?.cxxClass : null;
+    return (vaHex && idx?.cxxClassByFunc?.get(vaHex))
+      || (raw && ((vaBig != null ? raw.get(vaBig) : null) || (vaHex ? raw.get(vaHex) : null)))
+      || (xrefClass && typeof xrefClass === 'object' ? xrefClass : null);
   }
 
   /**
@@ -1698,10 +1725,7 @@ export class V6Workbench {
       stl = this._stlByFunc.get(vaHex) || null;
     }
 
-    const rawCxxMap = idx?.cxxRtti?.byFunction instanceof Map ? idx.cxxRtti.byFunction : null;
-    const cxxClass = (vaHex && idx?.cxxClassByFunc?.get(vaHex))
-      || (rawCxxMap && ((vaBig != null ? rawCxxMap.get(vaBig) : null) || (vaHex ? rawCxxMap.get(vaHex) : null)))
-      || (xref?.cxxClass && typeof xref.cxxClass === 'object' ? xref.cxxClass : null);
+    const cxxClass = this.getFunctionCxxClass(funcVa);
     const rawSemMap = idx?.semanticNames?.byFunction instanceof Map ? idx.semanticNames.byFunction : null;
     const semanticName = (vaHex && idx?.semanticNameByFunc?.get(vaHex))
       || (rawSemMap && ((vaBig != null ? rawSemMap.get(vaBig) : null) || (vaHex ? rawSemMap.get(vaHex) : null)))

@@ -103,7 +103,10 @@ function classifyAt(app, addr, learned) {
     return first;
   }
   try {
-    const cxxOwner = app?.v6Workbench?.getFunctionEnrichment?.(addr)?.cxxClass?.primaryOwner;
+    const bridge = app?.v6Workbench;
+    const cxxClass = typeof bridge?.getFunctionCxxClass === 'function'
+      ? bridge.getFunctionCxxClass(addr) : bridge?.getFunctionEnrichment?.(addr)?.cxxClass;
+    const cxxOwner = cxxClass?.primaryOwner;
     if (typeof cxxOwner === 'string' && cxxOwner) {
       const hit = classifyClassName(app, cxxOwner, learned);
       if (hit) return { ...hit, via: 'cxx-rtti' };

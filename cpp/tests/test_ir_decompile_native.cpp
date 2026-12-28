@@ -835,6 +835,13 @@ static void test_explicit_direct_tail_return_only() {
       {"uint64_t", "double", 64u, 8u, nullptr, M::ReturnOnly, true, true, "double"},
       {"double", "uint64_t", 64u, 8u, nullptr, M::Full, true, true, "uint64_t"},
       {"double", "void", 0u, 0u, nullptr, M::ReturnOnly, true, true, nullptr},
+      // Narrow integer wrappers read W0 too: D0 never becomes their result.
+      {"uint16_t", "double", 64u, 8u, nullptr, M::Full, true, true, "double"},
+      {"int16_t", "double", 64u, 8u, nullptr, M::ReturnOnly, true, true, "double"},
+      {"uint8_t", "float", 32u, 4u, nullptr, M::Full, true, true, "float"},
+      {"int8_t", "float", 32u, 4u, nullptr, M::ReturnOnly, true, true, "float"},
+      {"uint16_t", "uint16_t", 16u, 2u, nullptr, M::Full, false, false, "uint16_t"},
+      {"uint16_t", "int32_t", 32u, 4u, nullptr, M::Full, true, false, "int32_t"},
       // Review negatives: width/bank must come from the declared scalar,
       // never from an inconsistent or guessed representation alone.
       {"double", "float", 64u, 8u, nullptr, M::ReturnOnly, true, false, "uint64_t"},

@@ -560,17 +560,22 @@ function normalizeSignatureFormat(value) {
   return id;
 }
 
+// The Mach-O parser says "iOS Simulator", the catalogs say "ios-simulator".
+function normalizeSignaturePlatform(value) {
+  return String(value || '').trim().toLowerCase().replace(/[\s_]+/g, '-');
+}
+
 // Returns -1 for an inadmissible auto match. A manually imported legacy
 // index may not carry target metadata: the caller explicitly chose it, and
 // existing no-metadata imports retain their semantics.
 export function hexSigTargetScore(pack, target, { explicitImport = false } = {}) {
   const normFmt = normalizeSignatureFormat(target?.format);
-  const normPlat = String(target?.platform || '').trim().toLowerCase();
+  const normPlat = normalizeSignaturePlatform(target?.platform);
   const legacy = LEGACY_CATALOG_TARGETS.get(pack?.sourceSig) || LEGACY_CATALOG_TARGETS.get(pack?.packId);
   const pFmt = normalizeSignatureFormat(pack?.format || legacy?.format);
   if (normFmt && pFmt !== normFmt && !(explicitImport && !pFmt)) return -1;
   const pPlats = Array.isArray(pack?.platforms)
-    ? pack.platforms.map((x) => String(x).trim().toLowerCase())
+    ? pack.platforms.map(normalizeSignaturePlatform)
     : (legacy?.platforms || []);
   // apple and sysv are generic labels emitted by Mach-O and ELF parsers;
   // neither proves a specific OS. Format filtering still applies.

@@ -282,6 +282,24 @@
   html.product-ui-ready:not(:has(.selbar:not([hidden]))):has(.toast) .ui-delta-strip:not([hidden]) {
     max-width: min(520px, calc((100vw - var(--nt-side)) * 3 / 5 - 24px));
   }
+  /* REG-RESTORE-NOTICE-ACTIONS (#10223): in Code the lower dock ends with the
+     references / edit / pseudocode buttons. The notice stands at the other end
+     and stops before them; a passing toast, which takes no clicks, changes side. */
+  .nt-ins-actions { anchor-name: --ins-actions; }
+  html.product-ui-ready:has(.app.ui-code-route) .ui-delta-strip:not([hidden]) {
+    left: calc(var(--nt-side) + 12px);
+    width: fit-content;
+    right: 256px;
+    position-anchor: --ins-actions;
+    right: calc(anchor(left, 244px) + 12px);
+  }
+  html.product-ui-ready:has(.app.ui-code-route):not(:has(.selbar:not([hidden]))):has(.ui-delta-strip:not([hidden])) .toast {
+    left: calc(var(--nt-side) + (100% - var(--nt-side)) * 4 / 5);
+  }
+  @media (max-width: 819.98px) {
+    /* No room for a second row of buttons beside them: as on a phone. */
+    html.product-ui-ready:has(.app.ui-code-route) .ui-delta-strip .ui-delta-btn:not(.ui-delta-dismiss) { display: none; }
+  }
   .ui-command-center .ui-command-go { display: none; }
 
   /* toolbar */

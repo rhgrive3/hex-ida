@@ -21,6 +21,11 @@ function ids(format, platform) {
 }
 test('format and OS compatibility, before ranking and pack limit', () => {
   for (const fmt of ['macho','Mach-O', 'Mach-O 64-bit', 'mach_o']) assert.deepEqual(ids(fmt,'iOS'), ['apple']);
+  // js/macho.js PLATFORMS[7] is "iOS Simulator"; devices and simulators stay distinct.
+  assert.deepEqual(ids('macho','iOS Simulator'), ['apple']);
+  assert.deepEqual(ids('macho','tvOS Simulator'), []);
+  assert.deepEqual(select({packs:[{packId:'ios-arm64-macho', arch:'arm64'}, {packId:'device', arch:'arm64', format:'macho', platforms:['ios']}]},
+    {arch:'arm64', format:'macho', platform:'iOS Simulator'}).map(p => p.packId), ['ios-arm64-macho']);
   assert.deepEqual(ids('macho','apple'), ['apple','mac']);
   assert.deepEqual(ids('elf','android'), ['legacy-android','pretends-to-be-apple','elf-generic']);
   assert.deepEqual(ids('elf','FreeBSD'), ['freebsd','elf-generic']);

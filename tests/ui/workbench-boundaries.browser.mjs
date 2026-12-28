@@ -405,6 +405,11 @@ async function toastClearance(page, main) {
     const dismissRect = dismiss.getBoundingClientRect();
     const dismissHit = document.elementFromPoint((dismissRect.left + dismissRect.right) / 2,
       (dismissRect.top + dismissRect.bottom) / 2);
+    // REG-RESTORE-NOTICE-ACTIONS: the notice must not cover the row's buttons.
+    const actions = [...document.querySelectorAll('.nt-inspector .nt-ins-action')].map(node => node.getBoundingClientRect())
+      .filter(rect => rect.width > 0);
+    const actionsCovered = actions.filter(rect => rect.left < stripRect.right && stripRect.left < rect.right &&
+      rect.top < stripRect.bottom && stripRect.top < rect.bottom).length;
     const noticesOverlap = toastRect.left < stripRect.right && stripRect.left < toastRect.right &&
       toastRect.top < stripRect.bottom && stripRect.top < toastRect.bottom;
     dismiss.click();
@@ -418,7 +423,9 @@ async function toastClearance(page, main) {
       stripDismissUsable: dismissHit === dismiss || dismiss.contains(dismissHit),
       focusRetained,
       noticesOverlap,
-      aloneMovedToCenter: aloneRect.left > toastRect.left && strip.hidden,
+      actionsShown: actions.length,
+      actionsCovered,
+      aloneMovedToCenter: aloneRect.left < toastRect.left && strip.hidden,
       stripInDock: stripRect.top >= vpRect.bottom - 1,
       vpBottom: vpRect.bottom,
       toastTop: toastRect.top,
@@ -430,6 +437,7 @@ async function toastClearance(page, main) {
   assert.ok(metrics.toastLeft >= metrics.hudRight - 1, `toast overlapped sidebar auto-hud: ${JSON.stringify(metrics)}`);
   assert.ok(metrics.stripVisible && metrics.stripDismissUsable && metrics.focusRetained, JSON.stringify(metrics));
   assert.equal(metrics.noticesOverlap, false, JSON.stringify(metrics));
+  assert.equal(metrics.actionsCovered, 0, JSON.stringify(metrics));
   assert.ok(metrics.aloneMovedToCenter && metrics.stripInDock, JSON.stringify(metrics));
 }
 
