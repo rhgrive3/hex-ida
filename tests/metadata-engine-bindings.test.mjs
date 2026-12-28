@@ -162,6 +162,7 @@ test('COCOS-RTTI corroborates the official version and follows the nearest SDK b
   assert.equal(inferCocos2d(classes, ['cocos2d-x 2.2.6', 'cocos2d-x 3.17']).version, null);
   assert.equal(inferCocos2d([], ['N7cocos2d5CCNodeE', 'cocos2d-x 2.2.6', 'cocos2d']).detected, false);
   assert.equal(inferCocos2d([], ['N7cocos2d6CCNodeE', 'N7cocos2d7CCLayerE']).detected, true);
+  assert.equal(inferCocos2d([], [], ['__ZTVN7cocos2d4NodeE', '_ZTIN7cocos2d5SceneE']).detected, true);
   const { symbols } = unreal(['fn']);
   const methods = [{ fnVa: 16n, slotIndex: 4, vtableVa: 256n }, { fnVa: 17n }, { fnVa: 16n, isPureVirtualBind: true }];
   assert.deepEqual(cocosVirtualTargets({ methods }, symbols), [{ addr: 16n, slot: 4, table: 256n, name: 'fn' }]);

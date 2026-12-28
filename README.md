@@ -42,7 +42,9 @@
   - **4-ABI ネイティブ WASM デマングラ**: LLVM Itanium C++ / Rust、Apple Swift 5、LLVM Microsoft MSVC デマングラを `wasm/hex_engine.wasm` に統合。
   - **TIL (Type Information Library) & HEX-SIG**: Ghidra GDT（macOS / Win32 13,176 定義等）および iOS フレームワーク TIL、`HSIG1` パック（`js/analysis/signature/packs/manifest.json`: `glibc-arm64` 2,242 件 + `glibc-arm64-part2` 1,996 件 = 計 4,238 シグネチャ、および `glibc-arm64-struct.json.gz`）と Rizin sigdb / iOS Mach-O HEX-SIG による高速なライブラリ関数・型・セレクタ解決。
   - **Entitlements 抽出**（「ファイル情報」→「Entitlements 抽出」）— 選択した Mach-O スライスのコード署名から XML・DER の権限宣言を個別に読み取り、JSON としてコピーできます。署名の有効性や実際の権限は検証しません。画面からの読み取り上限は署名 16 MiB、各権限データ 1 MiB です。
-  - **Unreal メタデータ復元**（「ファイル情報」→「Unreal メタデータ復元」）— Mach-O / ELF / PE の Unreal Header Tool 登録シンボルと `/Script/` 文字列から、モジュール・型・関数・プロパティの名前候補を検索できます。アドレスは出典の位置を示します。名前が削除された型や実行時のメモリ配置は復元対象外です。
+  - **Unreal メタデータ復元**（「ファイル情報」）— 登録名やスクリプトパスを検索し、本体を特定できた関数は一覧と逆アセンブルに名前を反映します。「本体」から実装に移動できます。
+  - **Cocos2d-x の検出とクラス推定**（「ファイル情報」）— バージョンの根拠と継承関係を表示します。役割で検索して仮想関数の参照先に移動できます。
+  - **[フィールド・型レイアウト](docs/ENGINE_METADATA.md)** — Unity、Unreal、Cocos2d-x の各画面で宣言やネイティブの配置を確認できます。PE では対応する PDB も読み込めます。
   - **Unity (IL2CPP) / Go / Rust / Stripped C++ RTTI & Virtual Tree**: `global-metadata.dat` 復元、stripped C++ RTTI リゾルバ・vtable 抽出・Virtual Class Tree（`__FILE__` モジュール分類 & `Roles/Security` 分類）、Go / Rust メタデータプロバイダ。
 - **洗練されたデコンパイラ & 対話型 UX**
   - **Clean View & IDA-Style View**: `js/decompiler/clean-view.js`（callee-saved 退避/復元畳み込み、連続重複 `semantic-v2` `__asm` 集約、不要スタックスピル除去）と `js/decompiler/ida-style.js`（ポインタ型復元・定数除算復元・call arity・switch 化・NZCV フラグ比較化・one-function view・32-bit ローカル変数）、`js/decompiler/line-notes.js`（日英の行単位自然言語注釈）、`js/decompiler/string-literals.js`（rodata からの実文字列リテラル復元）を統合。

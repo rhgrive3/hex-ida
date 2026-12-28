@@ -30,7 +30,7 @@ export function cocosRow(app, slice) {
           rtti = result.rtti;
           partial = result.truncated || result.unavailable;
         }
-        const report = inferCocos2d(rtti?.classes, strings);
+        const report = inferCocos2d(rtti?.classes, strings, symbols?.names);
         if (partial || report.limited) sheet.body.append(noteBox(pick('解析範囲は一部です。', 'Partial scan.')));
         if (!report.detected) {
           status.textContent = pick('Cocos2d-x と判断できる型やバージョン情報が足りません。', 'Insufficient Cocos2d-x type or version evidence.');
@@ -54,6 +54,7 @@ export function cocosRow(app, slice) {
         function render(start = 0) {
           const query = input.value.trim().toLowerCase();
           const hits = report.rows.filter(row => [row.name, row.root, row.role].some(s => s?.toLowerCase().includes(query)));
+          if (query) hits.sort((a, b) => Number(b.name.toLowerCase() === query) - Number(a.name.toLowerCase() === query));
           rows.replaceChildren(el('li', 'sub', pick(`クラス ${hits.length} 件`, `${hits.length} classes`)));
           if (start) rows.append(tapRow(pick('前のページ', 'Previous page'), { onTap: () => render(start - 100) }));
           for (const { name, root, role, cls } of hits.slice(start, start + 100)) {

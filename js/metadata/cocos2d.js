@@ -12,10 +12,18 @@ roots.set('cocos2d::CCLabelBMFont', 'Label');
 roots.set('cocos2d::CCObject', 'Object');
 roots.set('cocos2d::Ref', 'Object');
 
-export function inferCocos2d(classes = [], strings = []) {
+/** @param {any[]} classes @param {any[] & {truncated?: boolean}} strings @param {string[]} symbols */
+export function inferCocos2d(classes = [], strings = [], symbols = []) {
   const versions = new Set(), paths = new Set(), evidence = new Set();
-  let limited = classes.length > 16384 || strings.length > 500000 || !!strings.truncated;
+  let limited = symbols.length > 500000 || classes.length > 16384 || strings.length > 500000 || !!strings.truncated;
   let bytes = 32 * 1024 * 1024;
+  const observeTypeName = raw => {
+    const rtti = /^(?:_?_ZT[ISV])?N7cocos2d(\d+)([A-Za-z_]\w*)E$/.exec(raw);
+    if (rtti && +rtti[1] === rtti[2].length && roots.has('cocos2d::' + rtti[2])) evidence.add('cocos2d::' + rtti[2]);
+  };
+  for (let i = 0; i < Math.min(symbols.length, 500000); i++) {
+    if (symbols[i]?.length <= 1024) observeTypeName(symbols[i]);
+  }
   for (const item of strings.slice(0, 500000)) {
     const text = typeof item === 'string' ? item : item?.text;
     if (!text || typeof text !== 'string') continue;
@@ -28,8 +36,7 @@ export function inferCocos2d(classes = [], strings = []) {
     if (version) versions.add(version[1]);
     const path = /(?:^|[\\/])cocos2d-x-(\d+\.\d+(?:\.\d+)?)[\\/](?:cocos2dx|cocos)[\\/]/.exec(text);
     if (path) paths.add(path[1]);
-    const rtti = /^N7cocos2d(\d+)([A-Za-z_]\w*)E$/.exec(text);
-    if (rtti && +rtti[1] === rtti[2].length && roots.has('cocos2d::' + rtti[2])) evidence.add('cocos2d::' + rtti[2]);
+    observeTypeName(text);
   }
   const unique = new Map(), children = new Map();
   for (const cls of classes.slice(0, 16384)) {
