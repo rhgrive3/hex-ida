@@ -20,12 +20,13 @@ uint8_t out_buf[1024 * 1024];
 uint8_t scratch_buf[2 * 1024 * 1024];
 
 template<size_t N>
-std::string decompile(const uint32_t (&words)[N], const char* name) {
+std::string decompile(const uint32_t (&words)[N], const char* name, IrV2OutputIntent intent = IrV2OutputIntent::Display) {
   hex::Arena out;
   hex::Arena scratch;
   out.init_fixed(out_buf, sizeof(out_buf));
   scratch.init_fixed(scratch_buf, sizeof(scratch_buf));
   IrV2Inputs in{};
+  in.output_intent = intent;
   in.words = words;
   in.word_count = N;
   in.base_addr = kBase;
@@ -85,6 +86,45 @@ void check_c(bool emit) {
     assert(c.find("fa1 - fa2") == std::string::npos);
     assert(c.find("return 1;") != std::string::npos);
     assert(c.find("return 2;") != std::string::npos);
+    static const char* const predicates[] = {
+        "fa1 == fa2", "fa1 != fa2", "!(fa1 < fa2)", "fa1 < fa2", "fa1 < fa2", "!(fa1 < fa2)",
+        nullptr, nullptr, "!(fa1 <= fa2)", "fa1 <= fa2", "fa1 >= fa2", "!(fa1 >= fa2)",
+        "fa1 > fa2", "!(fa1 > fa2)",
+    };
+    // Same fixture for FCMP S0,S1: no numeric conversion of register bits.
+    char single_name[32];
+    std::snprintf(single_name, sizeof(single_name), "fp_s_cmp_%u", cond);
+    const uint32_t singles[] = {0x1e212000u, words[1], words[2], words[3], words[4], words[5]};
+    const auto single = decompile(singles, single_name);
+    assert(single.find("float fa1, float fa2") != std::string::npos);
+    output(single);
+    if (predicates[cond]) {
+      const std::string branch = std::string("if (") + predicates[cond] + ")";
+      assert(c.find(branch) != std::string::npos && single.find(branch) != std::string::npos);
+      assert(c.find(" >> ") == std::string::npos);
+      assert(c.find(" ? 6 : ") == std::string::npos);
+    }
+    // REG-FCMP-VALUE-PREDICATE (#10223): FCMP; CSET W0,cond; RET uses the
+    // flags as a value. It kept the packed `3084 >> ...` lookup that the branch
+    // form no longer has. A negated test swaps its arms, because a >= b is not
+    // the same as !(a < b) when either operand is NaN.
+    char value_name[32];
+    std::snprintf(value_name, sizeof(value_name), "fp_value_%u", cond);
+    const uint32_t values[] = {kFcmpD0D1, 0x1a9f07e0u | ((cond ^ 1u) << 12u), kRet};
+    const auto value = decompile(values, value_name);
+    output(value);
+    if (predicates[cond]) {
+      std::string expected = predicates[cond];
+      if (expected[0] == '!') expected = expected.substr(2u, expected.size() - 3u) + " ? 0 : 1";
+      expected = "return " + expected + ";";
+      if (value.find(expected) == std::string::npos) std::fprintf(stderr, "%s", value.c_str());
+      assert(value.find(expected) != std::string::npos);
+      assert(value.find(" >> ") == std::string::npos);
+    }
+    if (cond == 12u) {
+      const auto strict = decompile(words, "strict_fp_gt", IrV2OutputIntent::Recompile);
+      assert(strict.find(" >> ") != std::string::npos); // exact strict pipeline unchanged.
+    }
     output(c);
   }
 

@@ -330,7 +330,70 @@ static void sm(bool nested) {
   assert(emitted.find(nested ? "(x = y) && z" : "(a ? b : c)") !=
          std::string::npos);
 }
+// The comparison pretty-printer may rewrite true integers, not the
+// mantissa prefix of a C99 hexadecimal floating literal.
+static void test_comparison_hex_float_radix() {
+  using namespace hex_style;
+  VolatileArena arena;
+  StyleCtx ctx(arena, 0u, 10000u, 0u, 32u, 1);
+  const SimplifyEnv env{nullptr, str_c("int"), true, nullptr};
+  for (const auto* literal : {"0x1.25p+2f", "0X1.8P-2F", "0x1p+2", "0X1P-2",
+                              "3.125f", "1.25e+2", "0x1.p+2", "0xabc.defp+13",
+                              "0x.4p-2f", "0x2.0p0L"}) {
+    const std::string clause = std::string("if (a1 < ") + literal + ") return 1;";
+    const auto got = str(simplify_expr(ctx, str_c(clause.c_str()), env));
+    assert(got.find(literal) != std::string::npos);
+  }
+  const auto integer = str(simplify_expr(ctx, str_c("if (a1 < 0x22) return 1;"), env));
+  assert(integer.find("a1 < 34") != std::string::npos);
+  HexExprToken tokens[8]{};
+  for (const auto* literal : {"0x1.p+2", "0xabc.defp+13", "0x.4p-2f", "0X1P-2"}) {
+    const Str x = str_c(literal);
+    assert(hex_expr_tokenize(x.p, x.n, tokens, 8u) == 1);
+    assert(tokens[0].kind == HEX_EXPR_TOK_FNUM && tokens[0].len == x.n);
+  }
+  const Str malformed = str_c("0x1.2p+");
+  assert(hex_expr_tokenize(malformed.p, malformed.n, tokens, 8u) == HEX_EXPR_ERR_PARSE);
+  assert(!ctx.oom);
+}
+// An unordered FP comparison cannot be inverted even when the qualifier
+// appears on the pointer, or between the base-type words.
+static void test_qualified_fp_predicates() {
+  using namespace hex_style;
+  VolatileArena arena;
+  StyleCtx ctx(arena, 0u, 10000u, 0u, 32u, 1);
+  const Str expr = str_c("return !(a1[1] > a1[0]);");
+  for (auto type : {"volatile float *", "float * const", "long double *",
+                    "const volatile double * restrict", "long const double *",
+                    "double const * volatile", "float * __restrict__"}) {
+    StrMap types{};
+    assert(types.set(arena, str_c("a1"), str_c(type)));
+    const SimplifyEnv env{&types, str_c("int"), false, nullptr};
+    assert(str(simplify_expr(ctx, expr, env)).find("a1[1] > a1[0]") != std::string::npos);
+  }
+  for (auto other : {"int *", "floatish *", "struct float_like *",
+                     "unsigned long", "long float"}) {
+    assert(!is_fp_operand_type(str_c(other)));
+  }
+  for (auto fp_type : {"float[4]", "double[]", "float (*)[4]", "double (*)(int)", "float (*[2])(int)"}) {
+    assert(is_fp_operand_type(str_c(fp_type)));
+  }
+  for (auto decl : {"double (*row)[4];", "float (*fp)(void);", "float (*fns[2])(int);"}) {
+    std::vector<std::string> seen;
+    assert(visit_fp_declarators(str_c(decl), [&](Str x) { seen.push_back(str(x)); return true; }));
+    assert(seen.size() == 1u);
+  }
+  for (auto decl : {"double const * volatile a1, *const a2;",
+                    "volatile long double *a1, *restrict a2;"}) {
+    std::vector<std::string> seen;
+    assert(visit_fp_declarators(str_c(decl), [&](Str x) { seen.push_back(str(x)); return true; }));
+    assert((seen == std::vector<std::string>{"a1", "a2"}));
+  }
+  assert(!ctx.check_oom());
+}
+
 int main() {
+  test_qualified_fp_predicates();
   test_message_send_depth();
   using hex_style::is_stack_buf_store_only;
   assert(!is_stack_buf_store_only(str_c("*(T *)&local_ptr->field = 99;")));
@@ -340,6 +403,7 @@ int main() {
   assert(is_stack_buf_store_only(str_c("stack_buf[10] = 99;")));
   assert(is_stack_buf_store_only(str_c("local_sp_1a = 99;")));
   assert(hex_type_arena_init() == HEX_OK);
+  test_comparison_hex_float_radix();
   test_sizeof_dependencies();
   test_volatile_reads();
   ptrs();

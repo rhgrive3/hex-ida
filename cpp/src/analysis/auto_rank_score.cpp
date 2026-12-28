@@ -83,6 +83,8 @@ bool conflicts(U goal,U v) {
   return v==Advertising || v==OtherConflict;
 }
 double decay(U n) { return n==0?1:n==1?0.6:n==2?0.35:0; }
+// The points of a field label: the most that text and a form may give together.
+constexpr double kLabelPoints=55;
 double rounded(double x) { return __builtin_floor(x+0.5); }
 template<class Less>
 void sort_indices(U* order,U* tmp,U n,Less less) {
@@ -296,16 +298,18 @@ double vote(State& c,double* x) {
   // add up past the function that computes the score, so keep the maximum.
   // `base` holds these points until Seeds assigns it.
   // REG-STATE-KEY-SUBJECT (tests/state-key-rank.test.mjs): x[2] says that the
-  // whole key is the goal's term. "invocation_level" is not the hero's level:
-  // half a match moved NetHack's goto_level above pluslvl and losexp.
+  // whole key is the goal's term. "bonus_level" is not the hero's level:
+  // half a match moved a map loader above the functions that raise and drain
+  // the level.
   // REG-MEMBER-ONCE (tests/member-label-rank.test.mjs): x[5] says that the
-  // function reads the label itself. The screen that draws "win_score" and
+  // function reads the label itself. The screen that draws "score %d now" and
   // stores a field already has points for the text; paying for it again put it
   // (50+39) above the function that saves "score" (56). Pay the difference.
   // `reduction` is half of the text points at this stage, and all that is left
   // of them once a name match has halved the text.
+  const double text=(c.flag&Half?1.0:2.0)*c.reduction;
   if(kind==StateKey) {
-    const double again=x[5]?(c.flag&Half?1.0:2.0)*c.reduction:0;
+    const double again=x[5]?text:0;
     const double points=(x[2]?(x[3]<1?x[3]:1)*x[4]:0)-again, gain=points-c.base;
     if(!(gain>0)) return 0;
     c.base=points;
@@ -315,11 +319,18 @@ double vote(State& c,double* x) {
   // REG-MEMBER-FORM-AUTO (tests/member-shape.test.mjs): without text the same
   // functions change "a value" for every purpose. Naming them under coins, HP
   // and level alike would be wrong at least twice, so the unasked overview
-  // only strengthens functions which something else ties to the purpose.
+  // only strengthens functions which something else ties to the purpose. x[2]:
+  // the form is called by code that names the purpose, which is such a tie.
   if(kind==ValueForm) {
-    if(!(c.flag&Active)) return 0;
-    x[7]=x[4];
-    return add(c,x[4]);
+    if(!(c.flag&Active) && !x[2]) return 0;
+    // REG-MEMBER-FORM-TEXT (tests/member-shape.test.mjs): the word "score" in a
+    // function also chose its place among the forms. A result screen got 32 for
+    // the text and 47 for the form, and passed the function that saves "score"
+    // (56). A form with a text cannot say more than a label.
+    const double room=kLabelPoints-text, points=x[4]<room?x[4]:room;
+    if(!(points>0)) return 0;
+    x[7]=points;
+    return add(c,points);
   }
   if(kind==Constant) {
     U nth=unique(c.constants,x[2]);
@@ -460,8 +471,8 @@ int32_t hex_auto_rank_score(uint8_t* block,U bytes,U n,U count,U stage,U goal,U 
       if(stage==Seeds) {
         // REG-STATE-KEY-SEEDS (tests/state-key-rank.test.mjs): the 40 seeds
         // share their score with callers and callees. State-key points must
-        // not push a function with matching text out of them; in NetHack
-        // that took the calls-match points from pluslvl.
+        // not push a function with matching text out of them; in an
+        // open source game that took the calls-match points from the right one.
         const double state=c.base;
         c.base=c.score-state;
         if(state>0 && c.base<=1e-9) continue;

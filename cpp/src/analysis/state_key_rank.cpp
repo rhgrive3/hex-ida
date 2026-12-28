@@ -14,13 +14,14 @@ using V = uint64_t;
 constexpr U kMinCells = 3;            // as in REG-STATE-KEY-PAIR
 constexpr U kMaxItems = 4096;
 constexpr U kMaxCells = 4096;
+constexpr U kDropped = 0xffffffffu;    // the item table was full
 
 enum AccessFlag : U { Read = 1, Write = 2, Escapes = 4, Reset = 8, Update = 16, Serializer = 32 };
 
 struct Bind {
   V base;
   int32_t off;
-  U span, kind, function, length, item;   // item: out, one-based; 0 rejected
+  U span, kind, function, length, item;   // item: out, one-based; 0 rejected, or kDropped
   uint8_t text[40];
 };
 struct Item { U row, cell; };
@@ -51,7 +52,14 @@ bool identifier(const Bind& b) {
 // attaches "left","right" to one field, or "id" to every field of a record,
 // does not say which value is which. Drop the cell or the key, not the table.
 int32_t select(Bind* rows, U n, Item* items) {
-  for (U i = 0; i < n; ++i) rows[i].item = 0;
+  // REG-STATE-KEY-WIDE (tests/state-key-scan.test.mjs): 32 functions with 2,048
+  // keys of 40 letters took eight seconds, comparing every pair of texts. Bit 0
+  // of `item` says that a row is kept, the rest is 0 or a hash of its text.
+  for (U i = 0; i < n; ++i) {
+    U hash = 2166136261u;
+    for (U j = 0; j < rows[i].length && j < sizeof(rows[i].text); ++j) hash = (hash ^ rows[i].text[j]) * 16777619u;
+    rows[i].item = identifier(rows[i]) ? (hash | 2) & ~1u : 0;
+  }
   U count = 0, cells = 0;
   for (U first = 0; first < n;) {
     U last = first;
@@ -60,19 +68,20 @@ int32_t select(Bind* rows, U n, Item* items) {
     U kept = 0;
     for (U i = first; i < last; ++i) {
       const auto& a = rows[i];
-      if (!identifier(a)) continue;
+      if (!a.item) continue;
       U places = 1;
       bool valid = true;
       for (U j = first; j < last && valid; ++j) {
         const auto& b = rows[j];
-        if (j == i || !identifier(b)) continue;
-        const bool cell = same_cell(a, b), text = same_text(a, b);
+        if (j == i || !b.item) continue;
+        const bool cell = same_cell(a, b), text = !((a.item ^ b.item) & ~1u) && same_text(a, b);
         if (cell && !text) valid = false;
         if (cell && text && j < i) valid = false;            // repeated pair
         if (text && !cell && ++places > 2) valid = false;
       }
-      if (valid) { rows[i].item = 1; ++kept; }
+      if (valid) { rows[i].item |= 1; ++kept; }
     }
+    for (U i = first; i < last; ++i) rows[i].item &= 1;
     if (kept < kMinCells) for (U i = first; i < last; ++i) rows[i].item = 0;
     for (U i = first; i < last; ++i) if (rows[i].item) {
       rows[i].item = 0;
@@ -82,7 +91,9 @@ int32_t select(Bind* rows, U n, Item* items) {
         if (same_text(rows[items[k].row], rows[i])) { at = k; break; }
       }
       if (at == count) {
-        if (count == kMaxItems) continue;
+        // REG-STATE-KEY-PARTIAL (tests/state-key-scan.test.mjs): the row of the
+        // 4097th key looked like a row without a key, and nobody was told.
+        if (count == kMaxItems) { rows[i].item = kDropped; continue; }
         if (cell == 0xffffffffu) cell = cells++;
         items[count++] = {i, cell};
       } else if (rows[items[at].row].span < rows[i].span) rows[items[at].row].span = rows[i].span;
@@ -140,7 +151,8 @@ int32_t weigh(Row* rows, U n, U* seen, U* total, U cells) {
 
 extern "C" {
 // op 0 chooses unambiguous keys: n Bind rows grouped by ascending function,
-// then room for n Items. Returns the accepted unique key/cell items.
+// then room for n Items. Returns the accepted unique key/cell items. A valid
+// row beyond the 4096 items it can hold is marked, so the host can say so.
 // op 1 weighs accesses: n Rows grouped by ascending function, then two words
 // per cell. Fills points, the number of named cells the function stores to and
 // the number of functions writing the cell.

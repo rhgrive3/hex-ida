@@ -459,6 +459,31 @@ test('Bug 1 [P1]: renderFlowTab renders canonical CFG blocks, edges from success
   });
 });
 
+test('REG-STATE-KEY-NOTE: Results says that the stored-value hints of the overview were cut', async () => {
+  const { installHardenedProductUI } = await import('../js/ui/product-hardened.js');
+  const { createAnalysisSnapshot } = await import('../js/analysis/query/snapshot.js');
+  const snapshot = createAnalysisSnapshot({ binaryId:'a' });
+  const show = async (notes, rest = {}) => {
+    let shown = '';
+    await withDom(async (dom) => {
+      const app = {
+        store:createStore({ fileInfo:{ name:'a.bin' }, regions:[] }), openSample:() => {},
+        autoReport:{ report:{ goals:[], notes, ...rest } },
+        analysisQueries:{ snapshot:async () => snapshot },
+      };
+      installHardenedProductUI(app).router.navigate('/results');
+      for (let i = 0; i < 10; ++i) await flushMicrotasks();
+      shown = dom.doc.getElementById('ui-route-host').textContent;
+    });
+    return shown;
+  };
+  const note = /保存値からの手がかりは一部のみ|Stored-value hints are partial/;
+  assert.match(await show(['state-keys-partial']), note);
+  assert.match(await show(['state-keys-partial'], { truncated:true }), note, 'no result and a partial report');
+  assert.match(await show(['state-keys-partial'], { findings:[{ id:'a', title:'A', addr:16n, verdict:'supported' }] }), note, 'beside results');
+  assert.doesNotMatch(await show([]), note);
+});
+
 // ---------------------------------------------------------------------------
 // Bug 2 [P2]: product-base.js & product-hardened.js noFileActions unregistered file.open
 // ---------------------------------------------------------------------------
@@ -817,6 +842,8 @@ test('REG-EXPLORER-SIZE: native size column and metadata mark bounded gaps as es
     sort.dispatchEvent({type:'change'});
     await flushMicrotasks();
     assert.equal(host.querySelector('.nt-size').textContent, '~32 B');
+    const sizeCells = host.querySelectorAll('.ui-index-function .nt-size').map(el => el.textContent);
+    assert.ok(sizeCells.some(label => /サイズ未確定|Size unknown/.test(label)), 'size-unknown row keeps a cell in column 3: ' + JSON.stringify(sizeCells));
     for (const mode of ['saved','edited']) {
       host.querySelector('.ui-' + mode + '-filter-chip').click();
       await flushMicrotasks();
@@ -824,4 +851,12 @@ test('REG-EXPLORER-SIZE: native size column and metadata mark bounded gaps as es
       assert.deepEqual(labels, ['~32 B','8 B'], mode);
     }
   });
+});
+
+test('REG-EXPLORER-SIZE-DEDUPE & REG-DESKTOP-TOAST-HUD: native.css hides duplicate function meta and keeps wide toast in dock', async () => {
+  const fs = await import('node:fs');
+  const css = fs.readFileSync(new URL('../css/native.css', import.meta.url), 'utf8');
+  assert.match(css, /\.ui-index-function\s+\.ui-fn-size,\s*\.ui-index-function\s+\.ui-list-row-meta\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(css, /\.app\s+\.ui-screen\[data-scope\]:not\(\[data-scope="functions"\]\)\s+\.ui-explorer-content\s+\.ui-virtual-row\s+\.ui-list-row-tail\s*>\s*\.ui-list-row-meta\b/);
+  assert.match(css, /REG-DESKTOP-TOAST-HUD[\s\S]*?\.toast\s*\{[^}]*bottom:\s*calc\(28px \+ var\(--ui-safe-bottom\)\)/);
 });

@@ -114,3 +114,50 @@ test('scripts/build-userscript.mjs emits bundled CSS asset and links it in dist/
   assert.match(buildSrc, /standaloneIndex\(htmlSource, `\/assets\/\$\{loaderName\}`, `\/assets\/\$\{cssName\}`\)/);
   assert.match(buildSrc, /<link rel="stylesheet" href="\$\{cssPath\}">/);
 });
+
+async function assertBundledFrameMatches(bytes, html) {
+  const { buildFrameSrcdoc: buildReleaseFrame } = await import('data:text/javascript;base64,' + bytes.toString('base64'));
+  const csp = extractCspDirectives(html).get('script-src');
+  for (const [nonce, origin] of [['', ''], ['', 'https://example.test'], ['dGVzdG5vbmNl', 'https://example.test']]) {
+    const released = buildReleaseFrame(nonce, origin);
+    // Includes workerProgram and its referenced declarations inside srcdoc.
+    assert.equal(released, buildFrameSrcdoc(nonce, origin));
+    const [, script] = released.match(/<script\b[^>]*>([\s\S]*?)<\/script>/);
+    const digest = crypto.createHash('sha256').update(script, 'utf8').digest('base64');
+    assert.ok(csp.includes(`'sha256-${digest}'`), 'the committed strict CSP permits these exact bytes');
+  }
+}
+
+test('minified release runtime preserves the CSP-pinned iframe and worker bootstrap bytes', async () => {
+  const { bundle } = await import('../scripts/build-userscript.mjs');
+  const bytes = await bundle('js/sandbox.js', {
+    graph: 'standard', format: 'esm', rewriteImportMeta: true, stripInlineHexEngineWasm: true,
+  });
+  await assertBundledFrameMatches(bytes, indexHtml);
+});
+
+test('both web build modes preserve the CSP-pinned iframe and worker bootstrap bytes', async () => {
+  const { buildWebBundle } = await import('../scripts/build-web.mjs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const tmp = fs.mkdtempSync(join(tmpdir(), 'hex-script-web-csp-'));
+  try {
+    const crlfRoot = join(tmp, 'crlf');
+    fs.mkdirSync(join(crlfRoot, 'js'), { recursive: true });
+    fs.writeFileSync(join(crlfRoot, 'index.html'), indexHtml);
+    const sandbox = fs.readFileSync(new URL('../js/sandbox.js', import.meta.url), 'utf8');
+    fs.writeFileSync(join(crlfRoot, 'js/sandbox.js'), sandbox.replace(/\r?\n/g, '\r\n'));
+    for (const minify of [false, true]) {
+      const options = { entryPoints: ['js/sandbox.js'], minify };
+      const { outDir, indexPath, manifest } = await buildWebBundle({
+        ...options, outDir: join(tmp, String(minify)),
+      });
+      const expected = fs.readFileSync(join(outDir, 'sandbox.js'));
+      await assertBundledFrameMatches(expected, fs.readFileSync(indexPath, 'utf8'));
+
+      const fromCrlf = await buildWebBundle({ ...options, rootDir: crlfRoot, outDir: join(tmp, `crlf-${minify}`) });
+      assert.deepEqual(fromCrlf.manifest, manifest);
+      assert.deepEqual(fs.readFileSync(join(fromCrlf.outDir, 'sandbox.js')), expected);
+    }
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});

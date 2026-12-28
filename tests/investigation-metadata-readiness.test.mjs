@@ -5,6 +5,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { InvestigationService, compiledPinGoalDigest, __investigationInternalsForTests } from '../js/analysis/investigation-service.js';
 import { compileGoal } from '../js/goalc.js';
+import { mergeProgramScans, ProgramIndex } from '../js/program.js';
+import { investigationNoticeCoverage } from '../js/ui/panels/investigation.js';
 
 const textVa = 0x100010000n;
 const nameVa = 0x100020000n;
@@ -84,6 +86,7 @@ test('cold goal ranks with recovered synthetic RTTI and reuses it for the same s
   const rtti = result.context.cxxRtti;
   assert.equal(rtti.byFunction.get(textVa)?.primaryOwner, 'Widget');
   assert.ok(result.candidates.some(c => c.addr === textVa && c.classOwner === 'Widget'));
+  // REG-STATE-KEY-COLD-READ: this image has no data or bss section.
   assert.ok(reads.length > 0 && reads.every(([start]) => start >= SECTION_OFFSET), 'no executable content read');
   const readCount = reads.length;
   const repeat = await service.prepareGoal(goal);
@@ -709,4 +712,42 @@ test('supplemental window read errors record telemetry while aborts propagate wi
   const abort=Object.assign(new Error('cancelled'),{name:'AbortError'});
   await assert.rejects(searchInvestigationStrings({...args,read:async()=>{throw abort;}}),error=>error===abort);
   assert.equal(getFallbackCount(reason),base+2);
+});
+
+test('15/15 completed strings cannot conceal a real independent regional program cap', () => {
+  const { completenessFor } = __investigationInternalsForTests;
+  const strings = Object.assign([], { complete:true, scannedRegions:15, totalRegions:15, scannedBytes:868 });
+  const section = { id:'text', vmAddr:0x2000n, size:4n };
+  for (const capped of [false, true]) {
+    for (const staleDiscovery of [false, true]) {
+      const scan = { regionId:section.id, vmAddr:section.vmAddr, words:1,
+        kinds:Uint8Array.of(0), kindsCovered:1,
+        completeness: { complete:!capped, reasons:capped ? ['result-limit'] : [] } };
+      const merged = mergeProgramScans([scan], { regions:[section],
+        reasons:staleDiscovery ? ['function-discovery-incomplete'] : [] });
+      const program = new ProgramIndex(merged, null, section);
+      const completeness = completenessFor({ strings, program, goal:{ id:'overview' } });
+      assert.equal(completeness.complete, !capped && !staleDiscovery);
+      const visible = investigationNoticeCoverage({ context:{ strings }, completeness, ranked:{ candidates:[] } },
+        { discoveryDone:true });
+      assert.deepEqual(visible, capped ? [{ lane:'program', reasons:['text:result-limit'] }] : []);
+      if (capped && staleDiscovery) {
+        assert.equal(program.queryIncompleteReason, 'function-discovery-incomplete');
+        assert.deepEqual(completeness.reasons, ['function-discovery-incomplete', 'text:result-limit']);
+      }
+    }
+  }
+});
+
+test('missing required shapes/metadata and supplemental I/O gaps stay distinct', () => {
+  const { completenessFor } = __investigationInternalsForTests;
+  const strings = Object.assign([], { complete:true });
+  const base = { strings, program:{}, shapes:null, metadata:null };
+  assert.equal(completenessFor({ ...base, goal:{ id:'overview' } }).complete, true);
+  assert.deepEqual(completenessFor({ ...base, goal:{ id:'hp' } }).lanes,
+    [{ lane:'shapes', reasons:['shapes-unavailable'] }, { lane:'metadata', reasons:['metadata-unavailable'] }]);
+  assert.deepEqual(completenessFor({ ...base, strings:Object.assign([], {
+    complete:true, queryCoverage:{ uncoveredIntervals:[{ begin:0n, end:4n }] },
+  }), goal:{ id:'overview' } }).lanes,
+    [{ lane:'string-reads', reasons:['strings-read-failed'] }]);
 });

@@ -1,5 +1,6 @@
 import { networkCallers } from './analysis/network-callers.js';
-import { prepareAutoRank, rankAutoGoal, autoClassOwners } from './analysis/auto-rank-run.js';
+import { runSteps } from './core/steps.js';
+import { prepareAutoRankSteps, rankAutoGoalSteps, autoClassOwners } from './analysis/auto-rank-run.js';
 import { presetDictionary, matchPresets } from './analysis/auto-rank-presets.js';
 import { compilePresetRules, scanPresetRules, rankNameBatch, rankCandidateBatch } from './analysis/rank-wasm.js';
 import { restoreEvidenceWeight } from './analysis/persistence-intent.js';
@@ -525,12 +526,16 @@ function fairPrefix(values, max) {
  * Precompute shared ranking structures once before running the preset goals.
  * Callers should drop the returned reference after the goal loop completes.
  */
-export function prepareRankContext({ strings = null, symbols = null, region = null, vendors = null, classOwners = null, program = null, stateKeys = null, fieldLabels = null, valueForms = null, autoWasm = false } = {}) {
+export function prepareRankContext(options = {}) {
+  return runSteps(prepareRankContextSteps(options));
+}
+
+export function* prepareRankContextSteps({ strings = null, symbols = null, region = null, vendors = null, classOwners = null, program = null, stateKeys = null, fieldLabels = null, valueForms = null, autoWasm = false } = {}) {
   const { lo: regionLo, hi: regionHi } = computeRegionBounds(region);
   const normalizedClassOwners = autoWasm ? autoClassOwners(classOwners,parseClassOwnerAddr) : normalizeClassOwners(classOwners);
   const normalizedRenames = buildNormalizedRenames(symbols);
 
-  if (autoWasm) return prepareAutoRank({
+  if (autoWasm) return yield* prepareAutoRankSteps({
     dictionary:rankDictionary(), safeAddress:safeBigInt, strings, symbols, program, regionLo, regionHi, normalizedClassOwners,
     normalizedRenames, vendors, stateKeys, fieldLabels, valueForms,
   });
@@ -723,12 +728,17 @@ export function prepareBoundedIndexedBodyWindows(program, symbols, {maxBytes = B
   };
 }
 
+// The automatic report ranks many goals against one prepared context.
+export function rankAutoCandidatesSteps({ goal, sharedContext, limit = 40, cryptoConstants = null }) {
+  return rankAutoGoalSteps(sharedContext, goal, limit, cryptoConstants, reasonKind);
+}
+
 export function rankCandidates({ goal, strings, program, symbols, region, limit = 40, vendors = null, cryptoConstants = null, classOwners = null, sharedContext = null, shapes = null, operationCode = null, stateKeys = null, countdowns = null, fieldLabels = null, valueForms = null, autoWasm = false }) {
   if (autoWasm || sharedContext?.autoWasm) {
     const ctx = sharedContext?.autoWasm ? sharedContext : prepareRankContext({
       strings, symbols, program, region, vendors, classOwners, stateKeys, fieldLabels, valueForms, autoWasm:true,
     });
-    return rankAutoGoal(ctx, goal, limit, cryptoConstants, reasonKind);
+    return runSteps(rankAutoGoalSteps(ctx, goal, limit, cryptoConstants, reasonKind));
   }
   const notes = [], byAddr = new Map();
   if (!goal) return { candidates: [], matchedStrings: [], notes: ['no-goal'] };
@@ -1801,9 +1811,14 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   };
 }
 
+const LABEL_POINTS = 55; // kPoints in member_rank.cpp
+
 // Evidence from fields and timers, for functions without any name or text.
-// Weights come from the engine (state_key_rank.cpp); only the goal match is
-// applied here, exactly as the automatic path does in auto_rank_score.cpp.
+// The engine weighs keys, labels and forms (state_key_rank.cpp, member_rank.cpp).
+// Matching them to the goal, and the points for timers, are applied here: this
+// is the manual search only, where the goal is free text and the region is
+// chosen by the user. Each is one step per row that the engine returned. The
+// automatic path does its matching in auto_rank_score.cpp and takes no timers.
 function addStateEvidence({ goal, stateKeys, countdowns, fieldLabels, valueForms, region, candidate, byAddr, addReason }) {
   const inside = (addr) => region.lo == null || (addr >= region.lo && addr < region.hi);
   const best = new Map();
@@ -1818,11 +1833,12 @@ function addStateEvidence({ goal, stateKeys, countdowns, fieldLabels, valueForms
         writes:use.writes, updates:use.updates, serializer:use.serializer, named:use.named, writers:use.writers } });
     }
   }
+  const textPoints = (addr) => (byAddr.get(addr.toString())?.reasons ?? [])
+    .reduce((sum, r) => sum + (r.code === REASON.STRING_REF ? r.points : 0), 0);
   // A saved key and a label describe the same field: keep the stronger hint.
   for (const row of fieldLabels || []) {
     // REG-MEMBER-ONCE: a label the function reads itself was paid as its text.
-    const paid = row.reader !== row.addr ? 0 : (byAddr.get(row.addr.toString())?.reasons ?? [])
-      .reduce((sum, r) => sum + (r.code === REASON.STRING_REF ? r.points : 0), 0);
+    const paid = row.reader !== row.addr ? 0 : textPoints(row.addr);
     if (!inside(row.addr) || row.points - paid <= (best.get(row.addr)?.points ?? 0)) continue;
     best.set(row.addr, { points:row.points - paid, code:REASON.FIELD_LABEL,
       detail:{ label:row.label, site:row.site, keyed:row.keyed, reader:row.reader, delegated:row.delegated } });
@@ -1833,7 +1849,9 @@ function addStateEvidence({ goal, stateKeys, countdowns, fieldLabels, valueForms
   // The form of a value update, which needs no text at all. It cannot say which
   // value, so it ranks below a matching key or label (member_rank.cpp).
   for (const row of valueForms || []) {
-    if (inside(row.addr)) addReason(candidate(row.addr, row.site), REASON.VALUE_FORM, row.points, row.detail);
+    // REG-MEMBER-FORM-TEXT: with its text it says no more than a label (auto_rank_score.cpp).
+    const points = Math.min(row.points, LABEL_POINTS - textPoints(row.addr));
+    if (inside(row.addr) && points > 0) addReason(candidate(row.addr, row.site), REASON.VALUE_FORM, points, row.detail);
   }
   if (!goal.expects?.countdown || !countdowns) return;
   // REG-COUNTDOWN-SHARED (tests/state-key-rank.test.mjs): every animation

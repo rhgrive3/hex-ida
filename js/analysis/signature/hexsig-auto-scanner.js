@@ -27,7 +27,7 @@ import {
   computeStringHash64,
 } from './hex-sig-extractor.js';
 import { HEXSIG_VERDICT, HEXSIG_THRESHOLDS } from './hex-sig-index.js';
-import { selectHexSigPacksForBinary } from './hexsig-hub-loader.js';
+import { hexSigTargetScore, selectHexSigPacksForBinary } from './hexsig-hub-loader.js';
 
 export { isStrippedFunctionName };
 
@@ -909,8 +909,18 @@ export function createHexSigAutoScanner({
               };
             }
 
+            // A catalog hit must keep its target metadata at publication time,
+            // including when another scan reuses the same index for a new input.
+            const meta = loaded?.meta ?? pack;
+            const entries = loaded?.decoded?.entries;
+            if (meta.packId !== pack.packId || hexSigTargetScore(meta, binaryMeta) < 0
+                || (entries?.length && (!Number.isSafeInteger(meta.libId) || meta.libId < 0
+                  || meta.libId >= 0xffff || entries.some(entry => entry.libId !== meta.libId)))) {
+              errors.push({packId:pack.packId, reason:'incompatible_catalog_metadata'});
+              continue;
+            }
             if (typeof mountPack === 'function') {
-              const mRes = await mountPack(loaded);
+              const mRes = await mountPack(loaded?.meta ? loaded : { ...loaded, meta });
               if (signal?.aborted) {
                 safeInvokeCallback(onProgress, {
                   phase: 'hexsig',
@@ -936,7 +946,6 @@ export function createHexSigAutoScanner({
                 mountedSet.add(pack.packId);
               }
             } else {
-              const meta = loaded?.meta || pack;
               const decoded = loaded?.decoded;
               if (
                 meta
@@ -951,6 +960,8 @@ export function createHexSigAutoScanner({
                   vendor: meta.vendor,
                   kind: meta.libKind,
                   libName: meta.libName,
+                  format: meta.format, platforms: meta.platforms, sourceSig: meta.sourceSig,
+                  autoMounted: true,
                 };
               }
               if (decoded && Array.isArray(decoded.entries) && typeof hexSigIndex.addEntry === 'function') {
@@ -983,6 +994,15 @@ export function createHexSigAutoScanner({
             }
           }
         }
+      }
+
+      // Defend the publication boundary as well as the loader. Refinement and
+      // explicitly imported indexes can already contain packs from other OSes.
+      const excludedLibIds = new Set();
+      if (Array.isArray(hexSigIndex.libs)) {
+        hexSigIndex.libs.forEach((lib, id) => {
+          if (lib && hexSigTargetScore(lib, binaryMeta, { explicitImport:lib.autoMounted !== true }) < 0) excludedLibIds.add(id);
+        });
       }
 
       // Phase 2: Guard against empty index or missing reader.
@@ -1312,6 +1332,7 @@ export function createHexSigAutoScanner({
                         && res.matched === true
                         && res.verdict === HEXSIG_VERDICT.AUTO_NAME
                         && Boolean(res.symbolName)
+                        && !excludedLibIds.has(res.libId)
                       ) {
                         const libObj = res.lib
                           ?? (typeof hexSigIndex.getLib === 'function' ? hexSigIndex.getLib(res.libId) : null);

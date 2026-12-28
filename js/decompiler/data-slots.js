@@ -41,11 +41,25 @@ const CFSTRING_CLASS = '___CFConstantStringClassReference';
 const CFSTRING_ASCII = 0x7c8n;
 const CFSTRING_UTF16 = 0x7d0n;
 const RO_META = 1;
+// Mach-O <mach-o/loader.h>: SG_READ_ONLY segments (e.g. __DATA_CONST) are
+// mprotect'd read-only by dyld after fixups, before user code runs.
+const SG_READ_ONLY = 0x10;
+const VM_PROT_WRITE = 2;
 
 const GLOBAL_RE = /\b(?:global|unk)_([0-9A-Fa-f]{3,16})\b/g;
 const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const IDENT_SCAN_RE = /\b[A-Za-z_][A-Za-z0-9_]*\b/g;
+const UNK_TOKEN_RE = /\bunk_([0-9A-Fa-f]{3,16})\b/g;
 const SELECTOR_RE = /^[A-Za-z_$][\w$]*$|^[A-Za-z_$][\w$:]*:$/;
 const CLASS_IMPORT_RE = /^_OBJC_(META)?CLASS_\$_(.+)$/;
+
+function isImmutableSection(section) {
+  if (!section) return false;
+  if (((section.segFlags ?? 0) & SG_READ_ONLY) !== 0) return true;
+  return section.initprot != null && section.maxprot != null
+    && (section.initprot & VM_PROT_WRITE) === 0
+    && (section.maxprot & VM_PROT_WRITE) === 0;
+}
 
 /**
  * @typedef {{ kind: 'class' | 'metaclass' | 'selector' | 'cfstring', name: string, address: bigint, initialOnly?: boolean }} DataSlot
@@ -137,17 +151,19 @@ async function resolveSlot(image, address) {
     return text == null ? null : { kind: 'cfstring', name: text, address };
   }
   if (offset % 8n !== 0n) return null;
+  const initialOnly = !isImmutableSection(section);
   if (section.section === '__objc_classrefs' || section.section === '__objc_superrefs') {
     const held = await image.readSlot(address);
     const cls = held && await classOf(image, held);
     return cls && IDENT_RE.test(cls.name)
-      ? { kind: /** @type {'class' | 'metaclass'} */ (cls.kind), name: cls.name, address } : null;
+      ? { kind: /** @type {'class' | 'metaclass'} */ (cls.kind), name: cls.name, address, ...(initialOnly ? { initialOnly: true } : {}) } : null;
   }
   if (section.section === '__objc_selrefs') {
     const held = await image.readSlot(address);
     if (held?.kind !== 'rebase' || image.sectionAt(held.target)?.section !== '__objc_methname') return null;
     const name = await readName(image, held.target);
-    return name && SELECTOR_RE.test(name) ? { kind: 'selector', name, address } : null;
+    return name && SELECTOR_RE.test(name)
+      ? { kind: 'selector', name, address, ...(initialOnly ? { initialOnly: true } : {}) } : null;
   }
   return null;
 }
@@ -181,9 +197,10 @@ export async function loadDataSlots(file, sliceIndex, addresses, { signal } = /*
   for (const address of addresses) {
     if (signal?.aborted) break;
     const slot = await resolveSlot(image, address);
-    // REG-OBJC-SLOT-WRITE: a file fixup supplies no lifetime or alias
-    // guarantee for a class or selector. See objc-data-slots.test.mjs.
-    if (slot) slots.set(address, slot.kind === 'cfstring' ? slot : { ...slot, initialOnly: true });
+    // REG-OBJC-SLOT-WRITE: a writable __DATA fixup supplies no lifetime or
+    // alias guarantee for a class or selector; only SG_READ_ONLY / non-writable
+    // segments (e.g. __DATA_CONST) are provably immutable after dyld fixups.
+    if (slot) slots.set(address, slot);
   }
   return slots;
 }
@@ -221,7 +238,7 @@ export async function globalSlotLabels(app, rows, signal) {
       if (held?.kind === 'import' && held.name.length <= MAX_NAME_BYTES && !/[\x00-\x1f\x7f]/.test(held.name)) {
         labels.set(address, held.name);
       }
-    } else if (/^__(?:cfstring|objc_(?:classrefs|superrefs))$/.test(section.section)) {
+    } else if (/^__(?:cfstring|objc_(?:classrefs|superrefs|selrefs))$/.test(section.section)) {
       const slot = await resolveSlot(image, address);
       if (slot) labels.set(address, slot.kind === 'cfstring'
         ? '@' + cStringLiteral(slot.name) : slot.kind + ' ' + slot.name);
@@ -323,6 +340,21 @@ function mapCode(text, state, edit, protect = (part) => part) {
   return out;
 }
 
+function selectorRefBaseName(selector) {
+  const sanitized = 'selRef_' + String(selector || '').replace(/[^A-Za-z0-9_]/g, '_');
+  return IDENT_RE.test(sanitized) ? sanitized : null;
+}
+
+function collectCodeIdentifiersForRename(lines, textOf) {
+  const used = new Set();
+  const state = { comment: false };
+  for (let i = 0; i < lines.length; ++i) {
+    const code = mapCode(textOf(lines[i]), state, (part) => part, () => ' ');
+    for (const match of code.matchAll(IDENT_SCAN_RE)) used.add(match[0]);
+  }
+  return used;
+}
+
 // REG-OBJC-IR-SLOT: the IR and IDA spelling of the same read must use
 // the same proven slot. Batch the displayed code for the pointer scanner.
 // Mask comments and literals without moving the offsets (UTF-16 to ASCII).
@@ -354,7 +386,7 @@ function irSlotLoads(lines, textOf) {
     batch.push(code.replace(/[^\x00-\x7f]/g, '?'));
     size += code.length + 1;
   }
-  if (!batch.length) return loads;
+  if (!batch.length) return { loads, shadowed };
   // A non-whitespace separator prevents one line supplying another's context.
   const spans = ptrScanSpansWasm(batch.join('#'), (type) => type);
   if (!spans) return null;
@@ -367,9 +399,9 @@ function irSlotLoads(lines, textOf) {
     const start = span.start - line.start, end = span.end - line.start;
     if (textOf(lines[line.index]).slice(start, end) !== batch[row].slice(start, end)) continue;
     if (!loads.has(line.index)) loads.set(line.index, []);
-    loads.get(line.index).push({ end, token: span.operand, address: BigInt('0x' + span.operand.slice(4)) });
+    loads.get(line.index).push({ start, end, token: span.operand, address: BigInt('0x' + span.operand.slice(4)) });
   }
-  return loads;
+  return { loads, shadowed };
 }
 
 // The definitions the C output puts before the function for one global: its
@@ -398,12 +430,112 @@ export function nameDataSlots(lines, slots) {
   const textOf = (line) => (typeof line === 'string' ? line : String(line?.text ?? ''));
   const signature = lines.findIndex((line) => line?.kind === 'sig');
   const definitions = new Map();
-  const loads = irSlotLoads(lines, textOf);
-  const partial = loads === null;
+  const irDefinitions = new Map();
+  const scanned = irSlotLoads(lines, textOf);
+  const partial = scanned === null;
+  const loads = scanned?.loads ?? null;
+  const shadowed = scanned?.shadowed ?? null;
+
+  // REG-SELREF-DISPLAY (tests/decompiler/objc-data-slots.test.mjs):
+  // - Read-only __objc_selrefs (!slot.initialOnly, e.g. __DATA_CONST with SG_READ_ONLY)
+  //   directly spell full-width pointer loads as `@selector(name)`.
+  // - Writable __objc_selrefs (slot.initialOnly) alpha-rename the slot symbol
+  //   `unk_HEX` -> `selRef_<sanitized>` across its declaration, loads, and any
+  //   stores so memory-write semantics (REG-OBJC-SLOT-WRITE) remain exact without
+  //   leaving selectors as `unk_` relying on comments.
+  /** @type {Map<bigint, { symbol: string, slot: DataSlot }>} */
+  const selectorRenames = new Map();
+  if (!partial && loads) {
+    /** @type {Array<{ address: bigint, token: string, slot: DataSlot }>} */
+    const writableSelectors = [];
+    const seenSelAddr = new Set();
+    for (const rowLoads of loads.values()) {
+      for (const entry of rowLoads) {
+        if (seenSelAddr.has(entry.address)) continue;
+        const slot = slots.get(entry.address);
+        if (slot?.kind === 'selector' && slot.initialOnly) {
+          seenSelAddr.add(entry.address);
+          writableSelectors.push({ address: entry.address, token: entry.token, slot });
+        }
+      }
+    }
+    if (writableSelectors.length) {
+      const used = collectCodeIdentifiersForRename(lines, textOf);
+      for (const { address, token, slot } of writableSelectors) {
+        if (shadowed?.has(token)) continue;
+        const base = selectorRefBaseName(slot.name);
+        if (!base) continue;
+        const hexSuffix = address.toString(16).toUpperCase();
+        let candidate = base;
+        if (used.has(candidate)) candidate = `${base}_${hexSuffix}`;
+        if (used.has(candidate)) continue;
+        used.add(candidate);
+        selectorRenames.set(address, { symbol: candidate, slot });
+      }
+    }
+  }
+
   const state = { comment: false };
+  let afterMemberOp = false;
+  let pendingAggregate = 0;
+  let aggregateDepth = 0;
+  const trackAggregate = (chunk) => {
+    for (let i = 0; i < chunk.length; i++) {
+      const ch = chunk[i];
+      if (ch === '"' || ch === "'") {
+        pendingAggregate = 0;
+        const quote = ch;
+        i++;
+        while (i < chunk.length && chunk[i] !== quote) {
+          if (chunk[i] === '\\') i++;
+          i++;
+        }
+      } else if (ch === '{') {
+        if (aggregateDepth > 0 || pendingAggregate > 0) {
+          aggregateDepth += 1;
+          pendingAggregate = 0;
+        }
+      } else if (ch === '}') {
+        if (aggregateDepth > 0) aggregateDepth -= 1;
+        pendingAggregate = 0;
+      } else if (/\s/.test(ch)) {
+        continue;
+      } else if (/[A-Za-z_]/.test(ch)) {
+        const start = i;
+        while (i + 1 < chunk.length && /[A-Za-z0-9_]/.test(chunk[i + 1])) i++;
+        const word = chunk.slice(start, i + 1);
+        if (word === 'struct' || word === 'union') {
+          pendingAggregate = 1;
+        } else if (pendingAggregate > 0 && (word === '__attribute__' || word === '_Alignas' || word === '__declspec')) {
+          let j = i + 1;
+          while (j < chunk.length && /\s/.test(chunk[j])) j++;
+          if (chunk[j] === '(') {
+            let depth = 0;
+            for (; j < chunk.length; j++) {
+              if (chunk[j] === '(') depth++;
+              else if (chunk[j] === ')' && --depth === 0) break;
+            }
+            i = j;
+          }
+        } else if (pendingAggregate === 1) {
+          pendingAggregate = 2;
+        } else {
+          pendingAggregate = 0;
+        }
+      } else {
+        pendingAggregate = 0;
+      }
+    }
+  };
   const named = lines.map((line, index) => {
     const text = textOf(line);
-    if (!state.comment && !text.includes('global_') && !text.includes('unk_') && !text.includes('/*')) return line;
+    if (!state.comment && !text.includes('global_') && !text.includes('unk_') && !text.includes('/*')) {
+      const quickCode = text.replace(/\/\/.*$/, '');
+      trackAggregate(quickCode);
+      const trimmedQuick = quickCode.trimEnd();
+      if (trimmedQuick) afterMemberOp = /(?:\.|->)$/.test(trimmedQuick);
+      return line;
+    }
     const definition = index < signature && !state.comment ? DEFINITION_RE.exec(text) : null;
     if (definition) {
       const address = BigInt('0x' + (definition[1] ?? definition[2]));
@@ -412,10 +544,43 @@ export function nameDataSlots(lines, slots) {
         return line;
       }
     }
+    const irDef = !partial && index < signature && !state.comment ? IR_DEFINITION_RE.exec(text) : null;
+    if (irDef) {
+      const address = BigInt('0x' + irDef[1]);
+      const slot = slots.get(address);
+      if (slot?.kind === 'selector') {
+        const renamed = selectorRenames.get(address);
+        if (renamed) {
+          tokens.set(renamed.symbol, address);
+          const declText = `extern unsigned char ${renamed.symbol}[]; // initial selector ${slot.name} at 0x${address.toString(16).toUpperCase()}`;
+          return typeof line === 'string' ? declText : { ...line, text: declText };
+        }
+        if (!slot.initialOnly) {
+          irDefinitions.set(index, address);
+          return line;
+        }
+      }
+    }
     let from = 0, prefix = '';
-    for (const { end, token, address } of loads?.get(index) ?? []) {
+    for (const { start, end, token, address } of loads?.get(index) ?? []) {
       const slot = slots.get(address);
       if (!slot || slot.kind === 'cfstring') continue;
+      if (slot.kind === 'selector') {
+        if (!slot.initialOnly) {
+          // Provably read-only selector slot: replace the verified full-width
+          // pointer dereference `*(_QWORD *)unk_HEX` directly with `@selector(...)`.
+          prefix += text.slice(from, start) + `@selector(${slot.name})`;
+          from = end;
+          continue;
+        }
+        if (selectorRenames.has(address)) {
+          // Writable selector slot: keep the full dereference; alpha-renaming below
+          // rewrites `unk_HEX` -> `selRef_<selector>` uniformly across loads and stores.
+          prefix += text.slice(from, end);
+          from = end;
+          continue;
+        }
+      }
       // REG-OBJC-SLOT-WRITE: str x0,[x8,#0x108] followed by ldr x0
       // reads x0, even if the image initially held AppDelegate. Keep the
       // dereference and its exact navigation target, including after aliases.
@@ -426,37 +591,79 @@ export function nameDataSlots(lines, slots) {
       tokens.set(token, address);
       from = end;
     }
-    const next = mapCode(prefix + text.slice(from), state, (code) => code.replace(/(&?)\bglobal_([0-9A-Fa-f]{3,16})\b/g, (whole, amp, hex, at) => {
-      const slot = slots.get(BigInt('0x' + hex));
-      const named = slot && spelling(slot, amp === '&', code.slice(0, at), code.slice(at + whole.length), whole);
-      if (!named) return whole;
-      if (named.token) {
-        // #10170: a second class/super reference can spell the same
-        // token. Keep its global_<address> clickable at the correct slot.
-        // See objc-data-slots.test.mjs (duplicate class references).
-        if (tokens.has(named.token) && tokens.get(named.token) !== slot.address) return whole;
-        tokens.set(named.token, slot.address);
-      } else if (slot.kind === 'cfstring') {
-        const literal = named.text.slice(1);
-        literals.set(literal, literals.has(literal) && literals.get(literal) !== slot.address ? null : slot.address);
+    let next = mapCode(prefix + text.slice(from), state, (code) => {
+      let updated = code;
+      if (selectorRenames.size && updated.includes('unk_')) {
+        let prevAt = 0;
+        updated = updated.replace(UNK_TOKEN_RE, (whole, hex, at) => {
+          trackAggregate(code.slice(prevAt, at));
+          prevAt = at + whole.length;
+          if (shadowed?.has(whole)) return whole;
+          const before = code.slice(0, at);
+          const isMember = before.trim().length > 0 ? /(?:\.|->)\s*$/.test(before) : afterMemberOp;
+          if (isMember) return whole;
+          if (aggregateDepth > 0) return whole;
+          const address = BigInt('0x' + hex);
+          const renamed = selectorRenames.get(address);
+          if (!renamed) return whole;
+          tokens.set(renamed.symbol, address);
+          return renamed.symbol;
+        });
+        trackAggregate(code.slice(prevAt));
+      } else {
+        trackAggregate(code);
       }
-      return named.text;
-    }));
+      const trimmedCode = code.trimEnd();
+      if (trimmedCode.length > 0) afterMemberOp = /(?:\.|->)$/.test(trimmedCode);
+      if (!updated.includes('global_')) return updated;
+      return updated.replace(/(&?)\bglobal_([0-9A-Fa-f]{3,16})\b/g, (whole, amp, hex, at) => {
+        const slot = slots.get(BigInt('0x' + hex));
+        const namedSlot = slot && spelling(slot, amp === '&', updated.slice(0, at), updated.slice(at + whole.length), whole);
+        if (!namedSlot) return whole;
+        if (namedSlot.token) {
+          // #10170: a second class/super reference can spell the same
+          // token. Keep its global_<address> clickable at the correct slot.
+          // See objc-data-slots.test.mjs (duplicate class references).
+          if (tokens.has(namedSlot.token) && tokens.get(namedSlot.token) !== slot.address) return whole;
+          tokens.set(namedSlot.token, slot.address);
+        } else if (slot.kind === 'cfstring') {
+          const literal = namedSlot.text.slice(1);
+          literals.set(literal, literals.has(literal) && literals.get(literal) !== slot.address ? null : slot.address);
+        }
+        return namedSlot.text;
+      });
+    }, (part) => {
+      if (part.startsWith('"') || part.startsWith("'")) afterMemberOp = false;
+      return part;
+    });
     return next === text ? line : typeof line === 'string' ? next : { ...line, text: next };
   });
-  if (!definitions.size) return { lines: named, tokens, literals, partial };
+  if (!definitions.size && !irDefinitions.size) return { lines: named, tokens, literals, partial };
 
   const stillUsed = new Set();
+  const stillUsedUnk = new Set();
   named.forEach((line, index) => {
     const own = definitions.get(index);
-    for (const match of textOf(line).matchAll(GLOBAL_USE_RE)) {
-      const address = BigInt('0x' + match[1]);
-      if (address !== own) stillUsed.add(address);
+    const ownIr = irDefinitions.get(index);
+    const lineText = textOf(line);
+    if (definitions.size && lineText.includes('global_')) {
+      for (const match of lineText.matchAll(GLOBAL_USE_RE)) {
+        const address = BigInt('0x' + match[1]);
+        if (address !== own) stillUsed.add(address);
+      }
+    }
+    if (irDefinitions.size && lineText.includes('unk_')) {
+      for (const match of lineText.matchAll(UNK_TOKEN_RE)) {
+        const address = BigInt('0x' + match[1]);
+        if (address !== ownIr) stillUsedUnk.add(address);
+      }
     }
   });
   const declared = new Set();
   const out = [];
   named.forEach((line, index) => {
+    const irAddr = irDefinitions.get(index);
+    if (irAddr != null && !stillUsedUnk.has(irAddr)) return;
     const address = definitions.get(index);
     if (address == null || stillUsed.has(address)) { out.push(line); return; }
     const slot = slots.get(address);

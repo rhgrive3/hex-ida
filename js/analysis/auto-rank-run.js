@@ -8,7 +8,7 @@ import { automaticLookups } from './auto-rank-lookup.js';
 import { autoVendorBatch } from '../vendors.js';
 import { presetScopeLexicon } from '../purpose-scope.js';
 import { scanLexicon } from './auto-rank-text.js';
-import { matchPresets } from './auto-rank-presets.js';
+import { matchPresetsSteps } from './auto-rank-presets.js';
 import { goalFlags, identitySlots, makePick, pick, rankLinks, scoreMachine, stage, sortReasons } from './auto-rank-score.js';
 
 const VENDOR_KIND = new Map([
@@ -177,11 +177,11 @@ function rankRegion(rows, lo, hi, parse) {
 
 // These lookups supply immutable input columns. Callers may mutate or retire
 // the ProgramIndex after an investigation, so caches never cross a run.
-export function prepareAutoRank(opts) {
+export function* prepareAutoRankSteps(opts) {
   const {dictionary, strings, symbols, vendors, normalizedClassOwners, normalizedRenames,
     regionLo, regionHi, program} = opts;
   const labels = Array.from(strings || []).filter(s => typeof s?.text === 'string');
-  const labelHits = matchPresets(dictionary, labels.map(s => s.text));
+  const labelHits = yield* matchPresetsSteps(dictionary, labels.map(s => s.text));
   const symbolRows = [];
   const seen = new Set();
   function append(addr, name) {
@@ -197,7 +197,7 @@ export function prepareAutoRank(opts) {
     for (const [addr, row] of normalizedRenames || []) if (!seen.has(addr)) append(addr, row.name);
   }
   const names=rankRegion(symbolRows,regionLo,regionHi,opts.safeAddress);
-  const nameHits = matchPresets(dictionary, names.map(s => s.name), 1);
+  const nameHits = yield* matchPresetsSteps(dictionary, names.map(s => s.name), 1);
   const ownerIds = new Map(), entries = [], tokens = [], shared = [];
   function ownerEntry(name, entry, isShared) {
     if (!ownerIds.has(name)) ownerIds.set(name,ownerIds.size);
@@ -212,9 +212,9 @@ export function prepareAutoRank(opts) {
   }
   const ownerNames=Array.from(ownerIds.keys());
   const owners={...rankLinks(tokens,ownerNames.length),entries,shared};
-  const ownerHits = matchPresets(dictionary, ownerNames, 10);
+  const ownerHits = yield* matchPresetsSteps(dictionary, ownerNames, 10);
   const stateItems = opts.stateKeys?.items || [];
-  const stateHits = stateItems.length ? matchPresets(dictionary, stateItems.map(item => item.key), 11) : null;
+  const stateHits = stateItems.length ? yield* matchPresetsSteps(dictionary, stateItems.map(item => item.key), 11) : null;
   const vendor = vendorLookup(vendors, 7), textVendor = vendorLookup(null, 6);
   const matchedNames = [];
   for (const hits of nameHits.values()) for (const i of hits.keys()) matchedNames.push(names[i].name);
@@ -223,7 +223,11 @@ export function prepareAutoRank(opts) {
     matchedNames.push(name);
     for (let k=owners.heads[i];k;k=owners.next[k-1]) matchedNames.push(entries[k-1].primaryOwner);
   }
-  vendor.load(matchedNames);
+  for (let i = 0; i < matchedNames.length; i += 2048) {
+    yield;
+    vendor.load(matchedNames.slice(i, i + 2048));
+  }
+  yield;
   return {
     ...opts, windows:automaticWindows(program, symbols), lookups:automaticLookups(dictionary), autoWasm:true, labels, labelHits, names, nameHits, owners, ownerNames, ownerHits, stateItems, stateHits, vendor, textVendor,
     nameAt:memo(a => normalizedRenames?.get(a)?.name || symbols?.nameAt?.(a) || null),
@@ -364,11 +368,12 @@ function collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, kind
     events.push({c, input:[c.id, 5, 1, 1, row.points, +(row.reader === row.addr)], code:'field-label',
       detail:{label:row.label, site:row.site, keyed:row.keyed, reader:row.reader, delegated:row.delegated}});
   }
-  // Last: the engine adds these only to functions that already have a vote.
+  // Last: the engine adds these only to functions that already have a vote or
+  // are called by code that names the purpose.
   for (const row of ctx.valueForms?.get(goal.id) || []) {
     if (ctx.regionLo != null && (row.addr < ctx.regionLo || row.addr >= ctx.regionHi)) continue;
     const c = machine.candidate(row.addr, row.site);
-    events.push({c, input:[c.id, 6, 0, 0, row.points], code:'value-form', detail:row.detail});
+    events.push({c, input:[c.id, 6, +(row.detail?.where === 'caller'), 0, row.points], code:'value-form', detail:row.detail});
   }
   for (const e of machine.execute(stage.evidence, events).emitted) {
     if (e.code === 'state-key' || e.code === 'field-label') {
@@ -538,18 +543,22 @@ function finalize(ctx, machine, limit) {
   return {candidates, semanticCandidates, total};
 }
 
-export function rankAutoGoal(ctx, goal, limit, cryptoConstants, reasonKind) {
+export function* rankAutoGoalSteps(ctx, goal, limit, cryptoConstants, reasonKind) {
   if (isAutoGoal(goal)) bindAutoGoal(goal, ctx.lookups.forGoal(goal));
   const notes = [];
   if (!ctx.program) notes.push('no-program-index');
   const flags = goalFlags(goal, ctx.program, presetScopeLexicon.values.has(goal.id));
   const machine = scoreMachine(flags, limit);
   const labels = collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, reasonKind);
+  yield;
   const resolve = resolver(ctx, goal.id, machine, reasonKind);
   resolve.classify(machine.rows);
+  yield;
   if (ctx.program) {
     resolve.graph(notes);
+    yield;
     body(ctx, machine, reasonKind);
+    yield;
   }
   return {
     ...finalize(ctx, machine, limit), matchedStrings:labels.all.map(r => r.item),

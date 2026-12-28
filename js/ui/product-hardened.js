@@ -1,6 +1,6 @@
 import { prettyName } from '../rtti.js';
 import { findingCodeSite } from './finding-site.js';
-import { groupReportRows, reportPreset, reportSections, structuralReason } from './auto-report-view.js';
+import { groupReportRows, reportPreset, reportSections, storedValueNote, structuralReason } from './auto-report-view.js';
 import { missingText, proofText, reasonText as candidateReason } from '../narrate.js';
 import { regionContainingAddress } from '../binary/region-lookup.js';
 import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget, openAddressInPseudocode, requiresAssemblyView } from './product.js';
@@ -109,7 +109,9 @@ export async function loadCanonicalClaims(queries, snapshot, detailId = null, op
     }
     const next = page.next;
     if (next === null) {
-      return { value, completeness, hasReport:result.status?.hasReport === true, unexamined:result.status?.unexamined ?? 0 };
+      const notes = result.status?.notes;
+      return { value, completeness, hasReport:result.status?.hasReport === true, unexamined:result.status?.unexamined ?? 0,
+        ...(notes?.length ? { notes } : null) };
     }
     const expectedNext = offset + rows.length;
     if (!Number.isSafeInteger(next) || next <= offset || next !== expectedNext) {
@@ -593,10 +595,16 @@ function indexSummary(app) {
       let meta = progress[stage.status] || text('待機中', 'Waiting');
       if (stage.status === 'done' && Number.isFinite(count)) {
         meta = count.toLocaleString();
-        if (id === 'names' && stage.total) meta += ' / ' + stage.total.toLocaleString();
+        if (id === 'names' && stage.total) {
+          const pct = Math.round((count / stage.total) * 100);
+          meta += ` / ${stage.total.toLocaleString()} (${pct}%)`;
+        }
         if (stage.partial) meta += text('（一部）', ' (partial)');
       }
       rows.push({ title, meta });
+    }
+    if (staged.overviewRunning) {
+      rows.push({ title: text('自動解析', 'Automatic analysis'), meta: text('実行中…', 'Running…') });
     }
     const file = app.store?.get?.('fileInfo');
     const architecture = app.store?.get?.('architecture');
@@ -728,11 +736,45 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
   const signal = signalOf(meta);
   let disposed = false;
   let selectedFinding = null;
+  let loadSerial = 0;
+  let lastHasReport = false;
   const disposables = [];
-  (async () => {
+  const clearDisposables = () => {
+    while (disposables.length) {
+      const entry = disposables.pop();
+      entry?.dispose?.();
+    }
+  };
+  const starterFunctionsCard = () => {
+    const staged = app.getAutoAnalysisState?.()?.staged;
+    const raw = Array.isArray(staged?.goalCandidatesSummary) && staged.goalCandidatesSummary.length
+      ? staged.goalCandidatesSummary
+      : (Array.isArray(app.stagedGoalCandidates) ? app.stagedGoalCandidates : []);
+    if (!raw.length) return null;
+    const c = card(text('読み始める関数', 'Starting functions'), {
+      subtitle: text('索引から選んだ候補', 'Candidates selected from the index'),
+    });
+    for (const item of raw.slice(0, 8)) {
+      const addr = safeNonNegativeBigInt(item?.vaHex ?? item?.va ?? item?.addr);
+      if (addr == null) continue;
+      const title = item?.name ? String(item.name) : currentFunctionName(app, addr);
+      const subtitle = [addressText(addr), item?.reason ? String(item.reason) : ''].filter(Boolean).join(' · ');
+      c.body.append(listRow({
+        title,
+        subtitle,
+        onClick: () => router.navigate(functionTabPath(addr, 'pseudocode')),
+      }));
+    }
+    return c.body.childElementCount ? c.root : null;
+  };
+  const load = async () => {
+    const mySerial = ++loadSerial;
+    const isCurrentLoad = () => !disposed && !signal?.aborted && mySerial === loadSerial;
     try {
       const result = await withCurrentSnapshot(queries, signal, (snapshot) => loadCanonicalClaims(queries, snapshot, detailId, { signal }));
-      if (disposed || signal?.aborted) return;
+      if (!isCurrentLoad()) return;
+      clearDisposables();
+      lastHasReport = Boolean(result.hasReport);
       const claims = result.value || [];
       if (detailId) {
         const claim = claims[0];
@@ -788,7 +830,9 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           });
           actions.append(investigate);
         }
-        s.head.append(uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action', onClick:() => router.navigate('/results') }));
+        if (!s.head.querySelector('.ui-back-results-btn')) {
+          s.head.append(uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action ui-back-results-btn', onClick:() => router.navigate('/results') }));
+        }
         const excerpt = findingExcerpt(app, site, 3);
         if (excerpt) c.body.append(excerpt);
         c.body.append(actions);
@@ -817,24 +861,34 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       const partialNote = result.unexamined > 0
         ? text(`未調査の項目が${result.unexamined}件あります。`, `${result.unexamined} goals were not examined.`)
         : text('解析結果は一部のみです。', 'These results are partial.');
+      // REG-STATE-KEY-NOTE: a finished overview closes its sheet, so say it here.
+      const stored = storedValueNote(result.notes);
       if (!claims.length) {
+        // Inside the empty state: beside it, a third child breaks the two-column grid.
+        const withStored = (state) => { if (stored) state.append(h('p', 'ui-hint', stored)); return state; };
         const run = uiButton(result.hasReport ? text('再解析', 'Run again') : text('自動解析を実行する', 'Run automatic analysis'),
           { cls:'ui-primary-action', onClick:() => runAutomaticAnalysis(app, router) });
         const index = indexSummary(app);
         disposables.push(index);
+        const starters = !result.hasReport ? starterFunctionsCard() : null;
         if (result.completeness !== 'complete') {
-          host.replaceChildren(index.root, emptyState(text('結果を確認できませんでした', 'No results available'),
-            partialNote, run));
+          host.replaceChildren(index.root, withStored(emptyState(text('結果を確認できませんでした', 'No results available'),
+            partialNote, run)));
         } else if (result.hasReport) {
-          host.replaceChildren(emptyState(text('該当する結果はありません', 'No matches'),
+          host.replaceChildren(withStored(emptyState(text('該当する結果はありません', 'No matches'),
             text('別の名前や数値を検索できます。', 'Try a different name or value.'),
-            uiButton(text('調べる', 'Investigate'), { cls:'ui-primary-action', onClick:() => router.navigate('/investigate') })), index.root);
+            uiButton(text('調べる', 'Investigate'), { cls:'ui-primary-action', onClick:() => router.navigate('/investigate') }))), index.root);
         } else {
-          host.replaceChildren(emptyState(
-            text('目的別の解析', 'Goal analysis'),
-            text('HPや攻撃力などを調べます。', 'Look for goals such as HP and attack.'),
-            run, { icon:'investigate' },
-          ), index.root);
+          const children = [
+            emptyState(
+              text('目的別の解析', 'Goal analysis'),
+              text('HPや攻撃力などを調べます。', 'Look for goals such as HP and attack.'),
+              run, { icon:'investigate' },
+            ),
+            index.root,
+          ];
+          if (starters) children.push(starters);
+          host.replaceChildren(...children);
         }
         return;
       }
@@ -962,6 +1016,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         }));
         host.append(notice);
       }
+      if (stored) host.append(h('p', 'ui-partial-note', stored));
       for (const [key, label] of reportSections(text)) {
         const items = groups[key];
         if (!items.length) continue;
@@ -974,16 +1029,35 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       }
       host.append(index.root);
     } catch (error) {
-      if (!disposed && !signal?.aborted) {
+      if (isCurrentLoad()) {
         if (isBinaryUnboundError(error) || !app.store?.get?.('fileInfo')) host.replaceChildren(renderBinaryUnboundCard(app));
         else host.replaceChildren(errorState(text('結果を表示できませんでした', 'Could not show results'), String(error?.message || error)));
       }
     }
-  })();
+  };
+  const onReportUpdated = () => {
+    if (!disposed && !signal?.aborted) void load();
+  };
+  const onStageComplete = (event) => {
+    if (disposed || signal?.aborted || detailId || lastHasReport) return;
+    if (event?.detail?.stage === 'goals') void load();
+  };
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('hex:auto-report-updated', onReportUpdated);
+    document.addEventListener('hex:auto-analysis-stage', onStageComplete);
+  }
+  void load();
   return {
     root:s.root,
     getState:() => ({ selectedFinding }),
-    dispose:() => { disposed = true; for (const entry of disposables) entry.dispose?.(); },
+    dispose:() => {
+      disposed = true;
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('hex:auto-report-updated', onReportUpdated);
+        document.removeEventListener('hex:auto-analysis-stage', onStageComplete);
+      }
+      clearDisposables();
+    },
   };
 }
 

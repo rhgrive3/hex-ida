@@ -814,7 +814,18 @@ static void test_recursive_void_gp_use() {
 // another lane is tested or stored. One FCMP expands to several
 // comparisons, all of which must read the very same snapshot.
 static void test_display_post_call_scalar() {
-  const uint32_t cmp[] = {enc_bl(16), 0x1e202008u, 0x9a9f0000u, enc_ret()}; // fcmp s0,#0; csel x0,x0,xzr,eq
+  // REG-FCMP-VALUE-PREDICATE (#10223): EQ is one C comparison, so the lane is
+  // read once in place. VS keeps the explicit four-way test and its snapshot.
+  const uint32_t equal[] = {enc_bl(16), 0x1e202008u, 0x9a9f0000u, enc_ret()}; // fcmp s0,#0; csel x0,x0,xzr,eq
+  const auto e = decompile_words(equal, 4u, "fp_equal");
+  CHECK(e.validate.ok && e.validate.unresolved_post_call_fp && (e.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN));
+  CHECK(std::strstr(e.text, "extern float __hex_unknown_post_call_s("));
+  const auto* e_call = std::strstr(e.text, "= sub_100040(");
+  const auto* e_read = e_call ? std::strstr(e_call, "__hex_unknown_post_call_s(0x100000, 0) == 0.0f") : nullptr;
+  CHECK(e_read && !std::strstr(e_read + 4, "__hex_unknown_post_call_s("));
+  CHECK(!std::strstr(e_call + 3, "sub_100040("));
+  decompile_words(equal, 4u, "fp_equal", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
+  const uint32_t cmp[] = {enc_bl(16), 0x1e202008u, 0x9a9f6000u, enc_ret()}; // fcmp s0,#0; csel x0,x0,xzr,vs
   const auto f = decompile_words(cmp, 4u, "fp_compare");
   CHECK(f.validate.ok && f.validate.unresolved_post_call_fp && (f.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN));
   CHECK(std::strstr(f.text, "extern float __hex_unknown_post_call_s("));

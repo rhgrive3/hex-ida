@@ -410,6 +410,19 @@ const CANON_ELEM_TYPE = new Map([
   ['__int16', 's16'], ['int16_t', 's16'], ['short', 's16'],
 ]);
 
+// `((T *)p)[i]` whose cast folds to the plain name `p` is `p[i]`, not `(p)[i]`.
+function indexBaseEdit(code, edit) {
+  if (!/^\w+$/.test(edit.text)) return edit;
+  const before = /\(\s*$/.exec(code.slice(0, edit.start));
+  const after = /^\s*\)(?=\[)/.exec(code.slice(edit.end));
+  if (!before || !after) return edit;
+  // Only known expression boundaries prove this isn't a call delimiter. C
+  // permits whitespace, comments and even a line break before that delimiter.
+  const prefix = code.slice(0, before.index).trimStart();
+  if (!/^return\s+$/.test(prefix) && !/^(?!operator\b)[A-Za-z_]\w*\s*=\s*$/.test(prefix)) return edit;
+  return { start: before.index, end: edit.end + after[0].length, text: edit.text };
+}
+
 function sameElemType(a, b) {
   const ea = elemType(a);
   const eb = elemType(b);
@@ -6262,7 +6275,7 @@ function rewriteDerefsAndCastsInLine(code, promoted, varTypes) {
       }
 
       if (replacement !== null && replacement !== cur.slice(sp.start, sp.end)) {
-        edits.push({ start: sp.start, end: sp.end, text: replacement });
+        edits.push(indexBaseEdit(cur, { start: sp.start, end: sp.end, text: replacement }));
       }
     }
 
@@ -6502,6 +6515,14 @@ function foldCastSubscriptExistingRw(code, existingPtrs, reexecutable) {
   const edits = [];
   for (let i = 0; i + 8 < code.length; i++) {
     if (code[i] !== '(' || code[i + 1] !== '(') continue;
+    // A cast inside a call is not the base of the following subscript.
+    // Whitespace and raw/masked comments may separate a callee and its '('.
+    const prefix = code.slice(0, i).trimEnd();
+    // A non-ASCII tail may end a user identifier, not an operator.
+    if (!prefix || /(?:\*\/|[)\]])$/.test(prefix) || prefix.charCodeAt(prefix.length - 1) >= 0x80) continue;
+    // The closing token of an explicit C++ template callee is also '>'.
+    if (prefix.endsWith('>') && !/^\s*return\s+(?!operator\b)[A-Za-z_]\w*\s*>$/.test(prefix)) continue;
+    if (/\w$/.test(prefix) && !(/^\s*return$/.test(prefix) && /\s/.test(code[i - 1]))) continue;
     const ocl = matchParen(code, i);
     if (ocl < 6) continue;
     let q = ocl + 1;
@@ -6605,7 +6626,7 @@ function rewriteExistingPtrDerefsInLine(code, existingPtrs, varTypes, reexecutab
       replacement = matchedE;
     }
     if (replacement !== null && replacement !== code.slice(sp.start, sp.end)) {
-      edits.push({ start: sp.start, end: sp.end, text: replacement });
+      edits.push(indexBaseEdit(code, { start: sp.start, end: sp.end, text: replacement }));
     }
   }
   if (edits.length === 0) return code;

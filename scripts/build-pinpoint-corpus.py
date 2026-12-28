@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rebuild the public-app corpus for eval-pinpoint-corpus.mjs.
 
-  python3 -I scripts/build-pinpoint-corpus.py --out <dir> [--set development|training2|training3d|holdout|holdout2|holdout3d|all] \\
+  python3 -I scripts/build-pinpoint-corpus.py --out <dir> [--set development|training2|training3d|holdout|holdout2|holdout3|holdout4|holdout3d|all] \\
           [--only app,app] [--cache <dir>] [--fixture <json>]
 
 Reads pinpoint-3d-apps.json for 3D sets or pinpoint-public-apps.json otherwise.
@@ -21,7 +21,7 @@ import argparse, hashlib, io, json, os, re, shutil, struct, subprocess, sys, tar
 from pathlib import Path
 
 MEMBER_LIMIT, UNPACKED_LIMIT = 512 << 20, 8 << 30
-SETS = 'development', 'training2', 'training3d', 'holdout', 'holdout2', 'holdout3d'
+SETS = 'development', 'training2', 'training3d', 'holdout', 'holdout2', 'holdout3', 'holdout4', 'holdout3d'
 
 
 def tool(name, *args, **kw):

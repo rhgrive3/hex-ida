@@ -19,7 +19,7 @@ struct Buffer {
   uint8_t* bytes() { return reinterpret_cast<uint8_t*>(words.data()); }
 };
 
-U modification(std::initializer_list<U> code) {
+U modification(std::initializer_list<U> code, U mask = 3) {
   const U out = 80 + ((code.size() * 4 + 7) & ~7u);
   Buffer b(out + 16 * 48 + 16384 * 4 + 1024 * 1024);
   U* d = b.data();
@@ -30,12 +30,38 @@ U modification(std::initializer_list<U> code) {
   assert(n >= 0 && d[10] == 1 && !d[11]);
   for (int i = 0; i < n; ++i) {
     const auto* row = b.bytes() + out + i * 48;
-    if (row[8] == 1 && row[16] == 48) return row[10] & 3;
+    if (row[8] == 1 && row[16] == 48) return row[10] & mask;
   }
   return 0;
 }
 
+// REG-MEMBER-ELEMENT (#10227 + #10229): an unknown index can
+// suggest a shape while unchanged. It never becomes a labeled field.
+void unknown_index() {
+  for (U extra : {0xd503201fu, 0x1e380141u}) { // NOP or FCVTZS W1,S10
+    const U code[] = {0x1e380121, 0xb8617808, 0x0b020108, extra, 0xb8217808, 0xd65f03c0};
+    constexpr U out = 80 + sizeof(code);
+    Buffer b(out + 16 * 48 + 16384 * 4 + 1024 * 1024);
+    U* d = b.data();
+    d[0] = d[17] = 6; d[2] = 1; d[5] = 16;
+    std::memcpy(d + 20, code, sizeof(code));
+    const int n = hex_member_scan(d, b.size, 0);
+    assert(n >= 0 && d[10] == 1 && !d[11]);
+    bool adds = false;
+    for (int i = 0; i < n; ++i) {
+      const auto* row = b.bytes() + out + i * 48;
+      assert(row[8] != 1);
+      if (row[8] == 7) adds |= (row[10] & 1) != 0;
+    }
+    assert(adds == (extra == 0xd503201fu));
+  }
+}
+
 void scanner() {
+  // REG-FLOAT-CONVERT (#10227): keep the arithmetic classification
+  // through SCVTF, FADD and FCVTZS without reusing the old index bits.
+  assert(modification({0xb9403008, 0x1e220101, 0x1e202821, 0x1e380028, 0xb9003008}, 15) == 1);
+  assert(modification({0xbd403001, 0x5e21d821, 0x1e202821, 0x1e380028, 0xb9003008}, 15) == 1);
   // T1-B1: plain, shifted and extended 64-bit additions at [x0,#48].
   for (U add : {0x8b010108u, 0x8b010908u, 0x8b21c108u})
     assert(modification({0xf9401808, add, 0xf9001808}) == 1);
@@ -157,6 +183,23 @@ void texts() {
   assert(hex_member_scan(d, b.size, 1) == -1);
 }
 
+// #10227 and #10229 both used header word 2. An own-text hint and
+// a caller of the same writer must coexist, with separate source sites.
+void context_and_caller() {
+  Buffer leads(32 + 16 + 16 + 2 * 16 + 16 + 2 * 8);
+  U* l = leads.data();
+  l[0] = l[2] = l[3] = 1; l[1] = 2;
+  l[8] = 1; l[9] = 3; l[10] = 0x3f800000; l[11] = 1;
+  l[12] = 1; l[13] = 0x3f800000;
+  l[24] = 2; l[25] = 1; l[27] = 0x03000007;
+  assert(hex_member_rank(l, leads.size, 3) == 2);
+  assert(l[10] == 0x40400000 && l[19] == 1 && l[23] == 0);
+  assert(l[28] == 1 && l[29] == 3 && l[30] == 2 && l[31] == 7);
+  assert(hex_member_rank(l, leads.size - 8, 3) == -1);
+  l[14] = 2;
+  assert(hex_member_rank(l, leads.size, 3) == -1);
+}
+
 void ranking() {
   // T1-B5: label 48, writer 48 + 16*i, tail callers selecting 0 and 1.
   constexpr U out = 32 + 32 + 32 + 8, edges = out + 3 * 24 + 16384 * 4 + 8;
@@ -180,7 +223,7 @@ void ranking() {
     assert(hex_member_rank(d, b.size, 1) == (site < 16384 ? 2 : -1));
     Buffer leads(32 + 16 + 2 * 16 + 16 + 2 * 8);
     U* l = leads.data();
-    l[0] = l[2] = l[8] = l[11] = 1; l[1] = 2; l[10] = 0x3f800000;
+    l[0] = l[3] = l[8] = l[11] = 1; l[1] = 2; l[10] = 0x3f800000;
     l[20] = 2; l[21] = 1; l[23] = 0x03000000 | site;
     assert(hex_member_rank(l, leads.size, 3) == (site < 16384 ? 2 : -1));
     if (site < 16384) assert(l[26] == 2 && l[27] == site);
@@ -225,8 +268,10 @@ void ranking() {
 
 int main() {
   scanner();
+  unknown_index();
   forwarding();
   texts();
+  context_and_caller();
   ranking();
   return 0;
 }

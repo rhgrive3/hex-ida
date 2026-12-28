@@ -620,6 +620,7 @@ export function createProductSurfaceQueries(app) {
       await assertCurrentSnapshot(app, snapshot, options);
       return queryEnvelope(snapshot, value, incomplete ? 'partial' : 'complete', {
         hasReport:true, unexamined,
+        ...(Array.isArray(report.notes) && report.notes.length ? { notes:report.notes.filter(n => typeof n === 'string') } : null),
         reason:reportIncomplete ? 'auto-report-incomplete' : sourceInvalid ? 'claim-source-invalid' : null,
         producer:'canonical-claim-adapter/v1',
       }, { offset, limit, returned:value.length, total:incomplete ? null : rows.length, next:offset + value.length < rows.length ? offset + value.length : null });

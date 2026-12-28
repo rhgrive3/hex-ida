@@ -336,6 +336,8 @@ test('REG-REQUESTED-INDEX: HP resumes the warm cursor and retains unrelated part
   const warm = await app.ensureStrings(opts);
   const bounded = await service.prepareGoal({id:'hp'}, {...opts,budget:{strings:{inputBytes:1}}});
   assert.equal(bounded.strings, warm);
+  assert.ok(bounded.completeness.lanes.some(({ lane }) => lane === 'strings'),
+    'an incomplete warm prefix is still partial before the requested scan resumes');
   assert.equal((await service.prepareGoal({id:'overview'},opts)).strings, warm);
   assert.equal(calls.length, 1);
   const [a,b] = await Promise.all([service.prepareGoal({id:'hp'},{includeCxxRtti:false}), service.prepareGoal({id:'custom'},opts)]);
@@ -344,7 +346,16 @@ test('REG-REQUESTED-INDEX: HP resumes the warm cursor and retains unrelated part
   assert.equal(a.strings, app.stringIndex);
   assert.deepEqual(a.strings.map(row=>row.text), ['item0','item1','item2']);
   assert.deepEqual(calls, [[0,true],[1,true],[2,true]]);
-  assert.deepEqual(a.completeness, {complete:false,reasons:['program-partial']});
+  // A completed string scan clears only its own reason. HP still needs
+  // the absent program and value-shape outputs; the custom request does not.
+  const program = {lane:'program', reasons:['program-unavailable']};
+  const shapes = {lane:'shapes', reasons:['shapes-unavailable']};
+  assert.deepEqual(a.completeness, {
+    complete:false, reasons:['program-unavailable', 'shapes-unavailable'], lanes:[program, shapes],
+  });
+  assert.deepEqual(b.completeness, {
+    complete:false, reasons:['program-unavailable'], lanes:[program],
+  });
   assert.equal(warm.complete, false);
   assert.equal(warm.length, 1);
 });

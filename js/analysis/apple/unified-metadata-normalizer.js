@@ -841,6 +841,13 @@ Object.defineProperty(LazyUnifiedClassRecord.prototype, '_methodCount', {
  * @property {Array<string>} [sharedOwners]
  */
 export function normalizeUnifiedMetadata(opts = {}) {
+  const steps = normalizeUnifiedMetadataSteps(opts);
+  let step = steps.next();
+  while (!step.done) step = steps.next();
+  return step.value;
+}
+
+export function* normalizeUnifiedMetadataSteps(opts = {}) {
   /** @type {Record<string, unknown>} */
   const o = opts && typeof opts === 'object' ? opts : {};
   if (o.autoWasm && !o.autoTree?.unified)
@@ -1113,6 +1120,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
         return false;
       };
       if (native) {
+        yield;
         const result = native.backing(cxxRtti.byFunction, (name) => {
           if (!cxxRecByName.has(name)) cxxRecByName.set(name, getOrCreateClass('cpp', name));
           return cxxRecByName.get(name);
@@ -1233,6 +1241,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
   // -------------------------------------------------------------------------
   // 2. Resolved Objective-C model (objcModel)
   // -------------------------------------------------------------------------
+  yield;
   let objcResolvedClasses = 0;
   let objcResolvedMethods = 0;
   if (objcModel) {
@@ -1315,6 +1324,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
       }
     }
 
+    yield;
     if (objcModel.methodsByIMP instanceof Map) {
       let lastClassName = null;
       let lastRec = null;
@@ -1406,6 +1416,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
   // -------------------------------------------------------------------------
   // 3. Resolved Swift model (swiftModel)
   // -------------------------------------------------------------------------
+  yield;
   let swiftResolvedTypes = 0;
   let swiftResolvedMethods = 0;
   if (swiftModel) {
@@ -1740,6 +1751,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
         scanned++;
       }
     }
+    yield;
     if (native) native.symbols(requests, (va, language, className, method) => {
       const rec = getOrCreateClass(language, className, null, null, null, 'medium');
       registerMethodDirect(rec, va, method, null, false, EMPTY_STRINGS, true, true);
@@ -1749,7 +1761,9 @@ export function normalizeUnifiedMetadata(opts = {}) {
   // -------------------------------------------------------------------------
   // 6. Finalize deterministic output arrays and statistics
   // -------------------------------------------------------------------------
+  yield;
   native?.flush();
+  yield;
   const classes = new Array(classMap.size);
   let cppClasses = 0;
   let objcClasses = 0;

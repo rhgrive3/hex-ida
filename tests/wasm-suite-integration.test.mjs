@@ -13,6 +13,15 @@ import { ProgramIndex } from '../js/program.js';
 import { classifyArm64Behavior, inferArm64Abi } from '../js/analysis/wasm-suite.js';
 import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
 import { goalFromPreset } from '../js/goals.js';
+import { wasmStructuralSteps } from '../js/analysis/wasm-suite.js';
+import { prepareRankContext, prepareRankContextSteps } from '../js/rank.js';
+import { nextTurn, paceSteps, runSteps } from '../js/core/steps.js';
+import { runAutoBatch } from '../js/core/wasm-auto-batch.js';
+import { getFallbackCount, getWasmCallCount } from '../js/core/wasm-telemetry.js';
+import { autoStructure } from '../js/analysis/auto-structure-wasm.js';
+import { autoTree } from '../js/analysis/auto-tree-wasm.js';
+import { autoXref } from '../js/analysis/auto-xref-wasm.js';
+import { autoObjc } from '../js/analysis/auto-objc-wasm.js';
 import { foldShapes, SHAPE, AMOUNT } from '../js/shapes.js';
 
 function packInsns(words) {
@@ -539,4 +548,160 @@ test('autoAnalyze extracts ObjC/Swift metadata via WASM without altering constTa
   assert.ok(fnEntry, 'function 0x100004000 must be linked in xrefLinks');
   assert.ok(fnEntry.tags.includes('vtable_member'));
   assert.ok(fnEntry.tags.includes('const_f32_ref'));
+});
+
+// REG-OVERVIEW-PACE. The automatic overview held the main thread for 6 to 7
+// seconds on a 46 MB binary: the report was one synchronous call.
+function denseBinary(count) {
+  const base = 0x100000n, code = new Uint8Array(count * 16);
+  const words = new Uint32Array(code.buffer);
+  for (let i = 0; i < count; ++i) {
+    words.set([0xb9402008, 0x6b010108, 0xb9002008, 0xd65f03c0], i * 4);
+  }
+  const funcs = BigUint64Array.from({ length:count }, (_, i) => base + BigInt(i * 16));
+  const region = { id:'text', section:'__text', exec:true, vmAddr:base, size:BigInt(code.length) };
+  const symbols = new SymbolIndex({ addrs:funcs, kinds:new Uint8Array(count),
+    names:Array.from(funcs, (_, i) => i % 3 ? `Player${i}_saveCoin` : `net_login_${i}`),
+    flags:new Uint8Array(count), funcs, regions:[region] });
+  const program = new ProgramIndex({ regions:[region], vmAddr:base,
+    callFrom:funcs.slice(0, count - 1), callTo:funcs.slice(1), callCount:count - 1,
+    refFrom:new BigUint64Array(0), refTo:new BigUint64Array(0), refKind:new Uint8Array(0), refCount:0,
+    kinds:new Uint8Array(0), kindsCovered:0, words:0 }, symbols, region);
+  const strings = Array.from({ length:count }, (_, i) => ({ addr:0x900000n + BigInt(i * 32), text:`coin balance ${i} AES key` }));
+  const stringsByFunc = new Map(Array.from(funcs, (va, i) => [va, [strings[i].text]]));
+  return { base, code, region, symbols, program, strings, stringsByFunc };
+}
+function untimed(value) {
+  if (!value || typeof value !== 'object') return;
+  if (value.stats) delete value.stats.elapsedMs;
+  delete value.elapsedMs;
+}
+// Another view may use the engine between steps. Fill what it would leave.
+function dirtyScratch() {
+  assert.ok(runAutoBatch('pace.test', 'hex_auto_tree', 8388608, (_, memory, ptr) => {
+    new Uint8Array(memory, ptr, 8388608).fill(0xa5);
+    return true;
+  }));
+}
+
+test('REG-OVERVIEW-PACE: structural analysis yields inside each long pass and keeps its result', () => {
+  const count = 5000, d = denseBinary(count);
+  const input = () => ({ autoWasm:true, autoStructure, autoTree, autoXref, autoObjc, codeBytes:d.code,
+    textVa:d.base, textLo:d.base, textHi:d.base + BigInt(d.code.length), arch:'arm64',
+    program:d.program, symbols:d.symbols, stringsByFunc:d.stringsByFunc });
+  const whole = runWasmStructuralAnalysis(input());
+  const steps = wasmStructuralSteps(input());
+  let turns = 0, cards = 0, most = 0, step;
+  do {
+    const before = getWasmCallCount('auto_tree.41');
+    step = steps.next();
+    const used = getWasmCallCount('auto_tree.41') - before;
+    cards += used;
+    most = Math.max(most, used);
+    ++turns;
+    if (!step.done) dirtyScratch();
+  } while (!step.done);
+  assert.equal(whole.semanticNames.byFunction.size, count);
+  assert.ok(turns > 30, `only ${turns} steps`);
+  assert.ok(cards >= 5 && most === 1, `${most} of ${cards} card batches in one step`);
+  for (const r of [whole, step.value]) for (const key of Object.keys(r)) untimed(r[key]);
+  for (const r of [whole, step.value]) untimed(r.virtualTree.tinyFunctions);
+  for (const key of Object.keys(whole)) {
+    if (key !== 'virtualTree') assert.deepEqual(step.value[key], whole[key], key);
+  }
+  assert.deepEqual(step.value.virtualTree.nodes, whole.virtualTree.nodes);
+  assert.deepEqual(Array.from(step.value.virtualTree.functionToFolderId), Array.from(whole.virtualTree.functionToFolderId));
+});
+
+test('REG-OVERVIEW-PACE: rank preparation scans one bounded text window per step', () => {
+  const d = denseBinary(20000);
+  const input = { strings:d.strings, symbols:d.symbols, program:d.program, autoWasm:true };
+  const whole = prepareRankContext(input);
+  const steps = prepareRankContextSteps(input);
+  let windows = 0, most = 0, step;
+  do {
+    const before = getWasmCallCount('auto_rank_text');
+    step = steps.next();
+    const used = getWasmCallCount('auto_rank_text') - before;
+    windows += used;
+    most = Math.max(most, used);
+    if (!step.done) dirtyScratch();
+  } while (!step.done);
+  assert.ok(windows >= 20, `only ${windows} windows`);
+  assert.equal(most, 1);
+  assert.ok(Array.from(whole.labelHits.values()).some(hits => hits.has(19999)));
+  for (const key of ['labels', 'labelHits', 'names', 'nameHits']) assert.deepEqual(step.value[key], whole[key], key);
+});
+
+test('REG-OVERVIEW-PACE: a paced pass lets other tasks in, stops on cancel and passes errors on', async () => {
+  let done = 0, open = true, closed = 0;
+  function* work() {
+    try { for (let i = 0; i < 50; ++i) { ++done; yield; } } finally { ++closed; }
+    return 'all';
+  }
+  assert.equal(runSteps(work()), 'all');
+  assert.deepEqual(await paceSteps(work(), { budgetMs:0 }), { cancelled:false, value:'all' });
+  assert.equal(done, 100);
+  // Another task runs after every step, not after the whole pass.
+  done = 0;
+  const seen = [];
+  const watch = (async () => { while (open) { seen.push(done); await nextTurn(); } })();
+  await paceSteps(work(), { budgetMs:0 });
+  open = false;
+  await watch;
+  assert.ok(new Set(seen).size > 10, `other tasks saw ${new Set(seen).size} stages`);
+  done = 0;
+  assert.deepEqual(await paceSteps(work(), { budgetMs:0, isCancelled:() => done >= 3 }), { cancelled:true, value:null });
+  assert.equal(done, 3);
+  assert.equal(closed, 4);
+  // Browsers have no setImmediate. The message task must behave the same.
+  const immediate = globalThis.setImmediate;
+  try {
+    globalThis.setImmediate = undefined;
+    assert.deepEqual(await paceSteps(work(), { budgetMs:0 }), { cancelled:false, value:'all' });
+  } finally { globalThis.setImmediate = immediate; }
+  function* broken() { yield; throw Object.assign(new Error('no engine'), { code:'AUTO_WASM_REQUIRED' }); }
+  await assert.rejects(paceSteps(broken()), { code:'AUTO_WASM_REQUIRED' });
+});
+
+test('paceSteps returns cancelled without executing steps when already cancelled', async () => {
+  const cleanupFailures = () => getFallbackCount('paceSteps:cancel_cleanup_failed');
+  const before = cleanupFailures();
+  let ran = 0;
+  function* shortWork() {
+    ran += 1;
+    yield;
+    ran += 1;
+    return 'done';
+  }
+  assert.deepEqual(
+    await paceSteps(shortWork(), { isCancelled: () => true, budgetMs: 12 }),
+    { cancelled: true, value: null },
+  );
+  assert.equal(ran, 0);
+
+  let cancelFinal = false;
+  function* cancelOnFinalStep() {
+    cancelFinal = true;
+    return 'final-value';
+  }
+  assert.deepEqual(
+    await paceSteps(cancelOnFinalStep(), { isCancelled: () => cancelFinal, budgetMs: 12 }),
+    { cancelled: true, value: null },
+  );
+
+  assert.equal(cleanupFailures(), before);
+  let cancelCleanup = false;
+  function* throwingCleanup() {
+    try { yield 1; yield 2; }
+    finally { throw new Error('cleanup-boom'); }
+  }
+  assert.deepEqual(
+    await paceSteps(throwingCleanup(), {
+      isCancelled: () => { const c = cancelCleanup; cancelCleanup = true; return c; },
+      budgetMs: 0,
+    }),
+    { cancelled: true, value: null },
+  );
+  assert.equal(cleanupFailures(), before + 1);
 });

@@ -229,8 +229,8 @@ function toBigIntAddr(addr) {
   return null;
 }
 export const PROGRAM_MERGE_LIMITS = Object.freeze({
-  calls: 2_000_000,
-  refs: 2_000_000,
+  calls: 8_000_000,
+  refs: 8_000_000,
   kindWords: 16 * 1024 * 1024,
 });
 

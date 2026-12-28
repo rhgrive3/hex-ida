@@ -448,3 +448,406 @@ test('syntax help: completions (common first), forms, hex detection and Japanese
   assert.match(explainPatchLine('cset w0, eq'), /等しいとき/);
   assert.equal(explainPatchLine('.inst 0x1'), '');
 });
+
+// Synthetic LLVM 19.1 AArch64 MC oracle (AArch64, +neon,+fullfp16), no executable input.
+// Each row is the exact little-endian .text from the independent integrated assembler.
+test('arithmetic form matrix: LLVM bytes and shipped Capstone textual round trip', async () => {
+  const rows = `
+e92be41e  fadd h9, h31, h4
+e92b241e  fadd s9, s31, s4
+e92b641e  fadd d9, d31, d4
+e93be41e  fsub h9, h31, h4
+e93b241e  fsub s9, s31, s4
+e93b641e  fsub d9, d31, d4
+e90be41e  fmul h9, h31, h4
+e90b241e  fmul s9, s31, s4
+e90b641e  fmul d9, d31, d4
+e91be41e  fdiv h9, h31, h4
+e91b241e  fdiv s9, s31, s4
+e91b641e  fdiv d9, d31, d4
+e94be41e  fmax h9, h31, h4
+e94b241e  fmax s9, s31, s4
+e94b641e  fmax d9, d31, d4
+e95be41e  fmin h9, h31, h4
+e95b241e  fmin s9, s31, s4
+e95b641e  fmin d9, d31, d4
+e96be41e  fmaxnm h9, h31, h4
+e96b241e  fmaxnm s9, s31, s4
+e96b641e  fmaxnm d9, d31, d4
+e97be41e  fminnm h9, h31, h4
+e97b241e  fminnm s9, s31, s4
+e97b641e  fminnm d9, d31, d4
+e98be41e  fnmul h9, h31, h4
+e98b241e  fnmul s9, s31, s4
+e98b641e  fnmul d9, d31, d4
+1fc1e01e  fabs h31, h8
+1fc1201e  fabs s31, s8
+1fc1601e  fabs d31, d8
+1f41e11e  fneg h31, h8
+1f41211e  fneg s31, s8
+1f41611e  fneg d31, d8
+1fc1e11e  fsqrt h31, h8
+1fc1211e  fsqrt s31, s8
+1fc1611e  fsqrt d31, d8
+1f41e41e  frintn h31, h8
+1f41241e  frintn s31, s8
+1f41641e  frintn d31, d8
+1fc1e41e  frintp h31, h8
+1fc1241e  frintp s31, s8
+1fc1641e  frintp d31, d8
+1f41e51e  frintm h31, h8
+1f41251e  frintm s31, s8
+1f41651e  frintm d31, d8
+1fc1e51e  frintz h31, h8
+1fc1251e  frintz s31, s8
+1fc1651e  frintz d31, d8
+1f41e61e  frinta h31, h8
+1f41261e  frinta s31, s8
+1f41661e  frinta d31, d8
+1f41e71e  frintx h31, h8
+1f41271e  frintx s31, s8
+1f41671e  frintx d31, d8
+1fc1e71e  frinti h31, h8
+1fc1271e  frinti s31, s8
+1fc1671e  frinti d31, d8
+cc44dd1f  fmadd h12, h6, h29, h17
+cc441d1f  fmadd s12, s6, s29, s17
+cc445d1f  fmadd d12, d6, d29, d17
+ccc4dd1f  fmsub h12, h6, h29, h17
+ccc41d1f  fmsub s12, s6, s29, s17
+ccc45d1f  fmsub d12, d6, d29, d17
+cc44fd1f  fnmadd h12, h6, h29, h17
+cc443d1f  fnmadd s12, s6, s29, s17
+cc447d1f  fnmadd d12, d6, d29, d17
+ccc4fd1f  fnmsub h12, h6, h29, h17
+ccc43d1f  fnmsub s12, s6, s29, s17
+ccc47d1f  fnmsub d12, d6, d29, d17
+770cf31e  fcsel h23, h3, h19, eq
+770c331e  fcsel s23, s3, s19, eq
+770c731e  fcsel d23, d3, d19, eq
+771cf31e  fcsel h23, h3, h19, ne
+771c331e  fcsel s23, s3, s19, ne
+771c731e  fcsel d23, d3, d19, ne
+772cf31e  fcsel h23, h3, h19, cs
+772c331e  fcsel s23, s3, s19, cs
+772c731e  fcsel d23, d3, d19, cs
+773cf31e  fcsel h23, h3, h19, cc
+773c331e  fcsel s23, s3, s19, cc
+773c731e  fcsel d23, d3, d19, cc
+774cf31e  fcsel h23, h3, h19, mi
+774c331e  fcsel s23, s3, s19, mi
+774c731e  fcsel d23, d3, d19, mi
+775cf31e  fcsel h23, h3, h19, pl
+775c331e  fcsel s23, s3, s19, pl
+775c731e  fcsel d23, d3, d19, pl
+776cf31e  fcsel h23, h3, h19, vs
+776c331e  fcsel s23, s3, s19, vs
+776c731e  fcsel d23, d3, d19, vs
+777cf31e  fcsel h23, h3, h19, vc
+777c331e  fcsel s23, s3, s19, vc
+777c731e  fcsel d23, d3, d19, vc
+778cf31e  fcsel h23, h3, h19, hi
+778c331e  fcsel s23, s3, s19, hi
+778c731e  fcsel d23, d3, d19, hi
+779cf31e  fcsel h23, h3, h19, ls
+779c331e  fcsel s23, s3, s19, ls
+779c731e  fcsel d23, d3, d19, ls
+77acf31e  fcsel h23, h3, h19, ge
+77ac331e  fcsel s23, s3, s19, ge
+77ac731e  fcsel d23, d3, d19, ge
+77bcf31e  fcsel h23, h3, h19, lt
+77bc331e  fcsel s23, s3, s19, lt
+77bc731e  fcsel d23, d3, d19, lt
+77ccf31e  fcsel h23, h3, h19, gt
+77cc331e  fcsel s23, s3, s19, gt
+77cc731e  fcsel d23, d3, d19, gt
+77dcf31e  fcsel h23, h3, h19, le
+77dc331e  fcsel s23, s3, s19, le
+77dc731e  fcsel d23, d3, d19, le
+77ecf31e  fcsel h23, h3, h19, al
+77ec331e  fcsel s23, s3, s19, al
+77ec731e  fcsel d23, d3, d19, al
+77fcf31e  fcsel h23, h3, h19, nv
+77fc331e  fcsel s23, s3, s19, nv
+77fc731e  fcsel d23, d3, d19, nv
+772cf31e  fcsel h23, h3, h19, hs
+772c331e  fcsel s23, s3, s19, hs
+772c731e  fcsel d23, d3, d19, hs
+773cf31e  fcsel h23, h3, h19, lo
+773c331e  fcsel s23, s3, s19, lo
+773c731e  fcsel d23, d3, d19, lo
+b8c0231e  fcvt h24, s5
+b8c0631e  fcvt h24, d5
+b840e21e  fcvt s24, h5
+b840621e  fcvt s24, d5
+b8c0e21e  fcvt d24, h5
+b8c0221e  fcvt d24, s5
+860bc05a  rev w6, w28
+860fc0da  rev x6, x28
+8607c05a  rev16 w6, w28
+8607c0da  rev16 x6, x28
+8603c05a  rbit w6, w28
+8603c0da  rbit x6, x28
+8613c05a  clz w6, w28
+8613c0da  clz x6, x28
+8617c05a  cls w6, w28
+8617c0da  cls x6, x28
+860bc0da  rev32 x6, x28
+6e1c5e2e  fmul v14.4h, v3.4h, v30.4h
+6e145e0e  fadd v14.4h, v3.4h, v30.4h
+6e3c5e2e  fdiv v14.4h, v3.4h, v30.4h
+6e14de0e  fsub v14.4h, v3.4h, v30.4h
+6e345e0e  fmax v14.4h, v3.4h, v30.4h
+6e34de0e  fmin v14.4h, v3.4h, v30.4h
+6e045e0e  fmaxnm v14.4h, v3.4h, v30.4h
+6e04de0e  fminnm v14.4h, v3.4h, v30.4h
+6e0c5e0e  fmla v14.4h, v3.4h, v30.4h
+6e0cde0e  fmls v14.4h, v3.4h, v30.4h
+e2faf80e  fabs v2.4h, v23.4h
+e2faf82e  fneg v2.4h, v23.4h
+e2faf92e  fsqrt v2.4h, v23.4h
+6e1c5e6e  fmul v14.8h, v3.8h, v30.8h
+6e145e4e  fadd v14.8h, v3.8h, v30.8h
+6e3c5e6e  fdiv v14.8h, v3.8h, v30.8h
+6e14de4e  fsub v14.8h, v3.8h, v30.8h
+6e345e4e  fmax v14.8h, v3.8h, v30.8h
+6e34de4e  fmin v14.8h, v3.8h, v30.8h
+6e045e4e  fmaxnm v14.8h, v3.8h, v30.8h
+6e04de4e  fminnm v14.8h, v3.8h, v30.8h
+6e0c5e4e  fmla v14.8h, v3.8h, v30.8h
+6e0cde4e  fmls v14.8h, v3.8h, v30.8h
+e2faf84e  fabs v2.8h, v23.8h
+e2faf86e  fneg v2.8h, v23.8h
+e2faf96e  fsqrt v2.8h, v23.8h
+6edc3e2e  fmul v14.2s, v3.2s, v30.2s
+6ed43e0e  fadd v14.2s, v3.2s, v30.2s
+6efc3e2e  fdiv v14.2s, v3.2s, v30.2s
+6ed4be0e  fsub v14.2s, v3.2s, v30.2s
+6ef43e0e  fmax v14.2s, v3.2s, v30.2s
+6ef4be0e  fmin v14.2s, v3.2s, v30.2s
+6ec43e0e  fmaxnm v14.2s, v3.2s, v30.2s
+6ec4be0e  fminnm v14.2s, v3.2s, v30.2s
+6ecc3e0e  fmla v14.2s, v3.2s, v30.2s
+6eccbe0e  fmls v14.2s, v3.2s, v30.2s
+e2faa00e  fabs v2.2s, v23.2s
+e2faa02e  fneg v2.2s, v23.2s
+e2faa12e  fsqrt v2.2s, v23.2s
+6edc3e6e  fmul v14.4s, v3.4s, v30.4s
+6ed43e4e  fadd v14.4s, v3.4s, v30.4s
+6efc3e6e  fdiv v14.4s, v3.4s, v30.4s
+6ed4be4e  fsub v14.4s, v3.4s, v30.4s
+6ef43e4e  fmax v14.4s, v3.4s, v30.4s
+6ef4be4e  fmin v14.4s, v3.4s, v30.4s
+6ec43e4e  fmaxnm v14.4s, v3.4s, v30.4s
+6ec4be4e  fminnm v14.4s, v3.4s, v30.4s
+6ecc3e4e  fmla v14.4s, v3.4s, v30.4s
+6eccbe4e  fmls v14.4s, v3.4s, v30.4s
+e2faa04e  fabs v2.4s, v23.4s
+e2faa06e  fneg v2.4s, v23.4s
+e2faa16e  fsqrt v2.4s, v23.4s
+6edc7e6e  fmul v14.2d, v3.2d, v30.2d
+6ed47e4e  fadd v14.2d, v3.2d, v30.2d
+6efc7e6e  fdiv v14.2d, v3.2d, v30.2d
+6ed4fe4e  fsub v14.2d, v3.2d, v30.2d
+6ef47e4e  fmax v14.2d, v3.2d, v30.2d
+6ef4fe4e  fmin v14.2d, v3.2d, v30.2d
+6ec47e4e  fmaxnm v14.2d, v3.2d, v30.2d
+6ec4fe4e  fminnm v14.2d, v3.2d, v30.2d
+6ecc7e4e  fmla v14.2d, v3.2d, v30.2d
+6eccfe4e  fmls v14.2d, v3.2d, v30.2d
+e2fae04e  fabs v2.2d, v23.2d
+e2fae06e  fneg v2.2d, v23.2d
+e2fae16e  fsqrt v2.2d, v23.2d
+b600e01e  fcvtns w22, h5
+b600201e  fcvtns w22, s5
+b600601e  fcvtns w22, d5
+b600e09e  fcvtns x22, h5
+b600209e  fcvtns x22, s5
+b600609e  fcvtns x22, d5
+b600e11e  fcvtnu w22, h5
+b600211e  fcvtnu w22, s5
+b600611e  fcvtnu w22, d5
+b600e19e  fcvtnu x22, h5
+b600219e  fcvtnu x22, s5
+b600619e  fcvtnu x22, d5
+b600e41e  fcvtas w22, h5
+b600241e  fcvtas w22, s5
+b600641e  fcvtas w22, d5
+b600e49e  fcvtas x22, h5
+b600249e  fcvtas x22, s5
+b600649e  fcvtas x22, d5
+b600e51e  fcvtau w22, h5
+b600251e  fcvtau w22, s5
+b600651e  fcvtau w22, d5
+b600e59e  fcvtau x22, h5
+b600259e  fcvtau x22, s5
+b600659e  fcvtau x22, d5
+b600e81e  fcvtps w22, h5
+b600281e  fcvtps w22, s5
+b600681e  fcvtps w22, d5
+b600e89e  fcvtps x22, h5
+b600289e  fcvtps x22, s5
+b600689e  fcvtps x22, d5
+b600e91e  fcvtpu w22, h5
+b600291e  fcvtpu w22, s5
+b600691e  fcvtpu w22, d5
+b600e99e  fcvtpu x22, h5
+b600299e  fcvtpu x22, s5
+b600699e  fcvtpu x22, d5
+b600f01e  fcvtms w22, h5
+b600301e  fcvtms w22, s5
+b600701e  fcvtms w22, d5
+b600f09e  fcvtms x22, h5
+b600309e  fcvtms x22, s5
+b600709e  fcvtms x22, d5
+b600f11e  fcvtmu w22, h5
+b600311e  fcvtmu w22, s5
+b600711e  fcvtmu w22, d5
+b600f19e  fcvtmu x22, h5
+b600319e  fcvtmu x22, s5
+b600719e  fcvtmu x22, d5
+6500231e  ucvtf s5, w3
+a801391e  fcvtzu w8, s13
+65fc031e  ucvtf s5, w3, #1
+a8fd191e  fcvtzu w8, s13, #1
+6580031e  ucvtf s5, w3, #32
+a881191e  fcvtzu w8, s13, #32
+6500239e  ucvtf s5, x3
+a801399e  fcvtzu x8, s13
+65fc039e  ucvtf s5, x3, #1
+a8fd199e  fcvtzu x8, s13, #1
+6500039e  ucvtf s5, x3, #64
+a801199e  fcvtzu x8, s13, #64
+e0db217e  ucvtf s0, s31
+1fb8a17e  fcvtzu s31, s0
+e0e73f7f  ucvtf s0, s31, #1
+1ffc3f7f  fcvtzu s31, s0, #1
+e0e7207f  ucvtf s0, s31, #32
+1ffc207f  fcvtzu s31, s0, #32
+6500631e  ucvtf d5, w3
+a801791e  fcvtzu w8, d13
+65fc431e  ucvtf d5, w3, #1
+a8fd591e  fcvtzu w8, d13, #1
+6580431e  ucvtf d5, w3, #32
+a881591e  fcvtzu w8, d13, #32
+6500639e  ucvtf d5, x3
+a801799e  fcvtzu x8, d13
+65fc439e  ucvtf d5, x3, #1
+a8fd599e  fcvtzu x8, d13, #1
+6500439e  ucvtf d5, x3, #64
+a801599e  fcvtzu x8, d13, #64
+e0db617e  ucvtf d0, d31
+1fb8e17e  fcvtzu d31, d0
+e0e77f7f  ucvtf d0, d31, #1
+1ffc7f7f  fcvtzu d31, d0, #1
+e0e7407f  ucvtf d0, d31, #64
+1ffc407f  fcvtzu d31, d0, #64
+81e6010f  movi v1.8b, #0x34
+e1e7070f  movi v1.8b, #0xff
+01e4000f  movi v1.8b, #0
+81e6014f  movi v1.16b, #0x34
+e1e7074f  movi v1.16b, #0xff
+01e4004f  movi v1.16b, #0
+8186010f  movi v1.4h, #0x34
+8186010f  movi v1.4h, #0x34, lsl #0
+81a6010f  movi v1.4h, #0x34, lsl #8
+e187070f  movi v1.4h, #0xff
+e187070f  movi v1.4h, #0xff, lsl #0
+e1a7070f  movi v1.4h, #0xff, lsl #8
+0184000f  movi v1.4h, #0
+0184000f  movi v1.4h, #0, lsl #0
+01a4000f  movi v1.4h, #0, lsl #8
+8186014f  movi v1.8h, #0x34
+8186014f  movi v1.8h, #0x34, lsl #0
+81a6014f  movi v1.8h, #0x34, lsl #8
+e187074f  movi v1.8h, #0xff
+e187074f  movi v1.8h, #0xff, lsl #0
+e1a7074f  movi v1.8h, #0xff, lsl #8
+0184004f  movi v1.8h, #0
+0184004f  movi v1.8h, #0, lsl #0
+01a4004f  movi v1.8h, #0, lsl #8
+8106010f  movi v1.2s, #0x34
+8106010f  movi v1.2s, #0x34, lsl #0
+8126010f  movi v1.2s, #0x34, lsl #8
+8146010f  movi v1.2s, #0x34, lsl #16
+8166010f  movi v1.2s, #0x34, lsl #24
+81c6010f  movi v1.2s, #0x34, msl #8
+81d6010f  movi v1.2s, #0x34, msl #16
+e107070f  movi v1.2s, #0xff
+e107070f  movi v1.2s, #0xff, lsl #0
+e127070f  movi v1.2s, #0xff, lsl #8
+e147070f  movi v1.2s, #0xff, lsl #16
+e167070f  movi v1.2s, #0xff, lsl #24
+e1c7070f  movi v1.2s, #0xff, msl #8
+e1d7070f  movi v1.2s, #0xff, msl #16
+0104000f  movi v1.2s, #0
+0104000f  movi v1.2s, #0, lsl #0
+0124000f  movi v1.2s, #0, lsl #8
+0144000f  movi v1.2s, #0, lsl #16
+0164000f  movi v1.2s, #0, lsl #24
+01c4000f  movi v1.2s, #0, msl #8
+01d4000f  movi v1.2s, #0, msl #16
+8106014f  movi v1.4s, #0x34
+8106014f  movi v1.4s, #0x34, lsl #0
+8126014f  movi v1.4s, #0x34, lsl #8
+8146014f  movi v1.4s, #0x34, lsl #16
+8166014f  movi v1.4s, #0x34, lsl #24
+81c6014f  movi v1.4s, #0x34, msl #8
+81d6014f  movi v1.4s, #0x34, msl #16
+e107074f  movi v1.4s, #0xff
+e107074f  movi v1.4s, #0xff, lsl #0
+e127074f  movi v1.4s, #0xff, lsl #8
+e147074f  movi v1.4s, #0xff, lsl #16
+e167074f  movi v1.4s, #0xff, lsl #24
+e1c7074f  movi v1.4s, #0xff, msl #8
+e1d7074f  movi v1.4s, #0xff, msl #16
+0104004f  movi v1.4s, #0
+0104004f  movi v1.4s, #0, lsl #0
+0124004f  movi v1.4s, #0, lsl #8
+0144004f  movi v1.4s, #0, lsl #16
+0164004f  movi v1.4s, #0, lsl #24
+01c4004f  movi v1.4s, #0, msl #8
+01d4004f  movi v1.4s, #0, msl #16
+09e4002f  movi d9, #0
+29e4002f  movi d9, #0xff
+49e6052f  movi d9, #0xff00ffff0000ff00
+e9e7072f  movi d9, #0xffffffffffffffff
+09e4006f  movi v9.2d, #0
+29e4006f  movi v9.2d, #0xff
+49e6056f  movi v9.2d, #0xff00ffff0000ff00
+e9e7076f  movi v9.2d, #0xffffffffffffffff
+3021281e  fcmpe s9, s8
+f823601e  fcmpe d31, #0.0
+2018201e  fdiv s0, s1, s0
+`.trim().split('\n');
+  const { createCapstoneArm64Session } = await import('./machine-effects/helpers/arm64-capstone-session.mjs');
+  const cs = await createCapstoneArm64Session();
+  try {
+    for (const row of rows) {
+      const [expected, asm] = row.split('  ');
+      const got = assemble(asm, 0n);
+      assert.equal(got.error, undefined, asm + ': ' + got.error);
+      assert.equal(Buffer.from(got.bytes).toString('hex'), expected, asm);
+      const [decoded] = cs.decode(got.bytes, 0n);
+      assert.ok(decoded, asm);
+      const text = decoded.mnemonic + ' ' + decoded.opStr;
+      const again = assemble(text, 0n);
+      assert.equal(again.error, undefined, text + ': ' + again.error);
+      assert.deepEqual(again.bytes, got.bytes, asm + ' -> ' + text);
+    }
+  } finally { cs.close(); }
+});
+
+test('arithmetical forms fail closed rather than changing operands', () => {
+  for (const op of [
+    'fdiv d1, s2, d3', 'fcvt h2,h2', 'fcvt q1,d3', 'fcsel s1,s2,s3,no',
+    'fcsel s1,s2,s3,eq,lsl #0', 'fmsub s1,s2,s3,d4', 'fmsub s1,s2,s3',
+    'fneg v2.2s,v3.4s', 'fmla v1.4s,v2.4s,v3.s[1]', 'fnmul v1.2s,v2.2s,v3.2s',
+    'rev32 w1,w2', 'rev sp,x7', 'clz x1,w1', 'rbit w1,w2,lsl #1',
+    'fcvtms sp,s4', 'fcvtau w2,q2', 'ucvtf d1,w2,#33', 'fcvtzu d0,d1,#0',
+    'movi v0.2s,#256', 'movi v0.2s,#1,msl #24', 'movi v0.8h,#1,lsl #16',
+    'movi v0.2s,#1,lsl', 'movi v0.16b,#1,lsl #0', 'movi v0.1d,#0xff',
+    'movi v0.2d,#0xfe', 'movi d0,#0x10000000000000000', 'movi d0,lsl #1,#1',
+    'movi q2,#1', 'movi v3.2s,#3.5', 'movi v1.4s,#1,lsl #8,lsl #8',
+  ]) assert.ok(assemble(op, 0n).error, op);
+});

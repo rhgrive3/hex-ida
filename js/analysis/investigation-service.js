@@ -19,6 +19,7 @@ import { findThresholdCoefficients } from './threshold-coefficient.js';
 import { traceThresholdSources } from './threshold-source.js';
 import { searchInvestigationStrings } from './investigation-string-search.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
+import { nextTurn } from '../core/steps.js';
 import { takeRegionFieldRows } from '../backend.js';
 
 const SERVICES = new WeakMap();
@@ -273,13 +274,6 @@ function splitLimit(remaining, size, remainingBytes) {
   return Math.max(1, Math.min(remaining, Number((BigInt(remaining) * size + remainingBytes - 1n) / remainingBytes)));
 }
 
-function programComplete(program) {
-  if (!program) return false;
-  const graph = program.graphCompleteness;
-  if (graph && graph.complete === false) return false;
-  if (program.callsCapped || program.refsCapped || program.statsComplete === false) return false;
-  return true;
-}
 function programIndexComplete(program) {
   return program?.completeness?.complete === true;
 }
@@ -287,17 +281,42 @@ function stringBackendFailureReason(res) {
   return res.backendMalformed ? 'backend-malformed' : res.backendIncomplete ? 'backend-partial' : null;
 }
 
-function completenessFor({ strings, program, shapes, metadata, cxxEvidence, goal }) {
-  const reasons = [];
-  if (strings?.complete !== true) reasons.push(strings?.truncationReason || 'strings-partial');
-  if (Reflect.get(strings ?? [], 'queryCoverage')?.uncoveredIntervals?.length) reasons.push('strings-read-failed');
-  if (!programComplete(program)) reasons.push(program?.queryIncompleteReason || 'program-partial');
-  if (shapes && shapes.complete !== true) reasons.push(shapes.incompleteReason || 'shapes-partial');
-  if (metadata && metadata.complete === false && needsShapeEvidence(goal)) {
-    reasons.push(...(metadata.reasons?.length ? metadata.reasons : ['metadata-partial']));
+export function investigationCoverageLanes({ strings, program, shapes, metadata, cxxEvidence, goal }) {
+  const lanes = [];
+  const add = (lane, reasons, fallback) => {
+    const clean = [...new Set(reasons.filter(reason => typeof reason === 'string' && reason.trim()))];
+    lanes.push({ lane, reasons: clean.length ? clean : [fallback] });
+  };
+  if (strings?.complete !== true) add('strings', [strings?.truncationReason], 'strings-partial');
+  if (strings?.queryCoverage?.uncoveredIntervals?.length) add('string-reads', ['strings-read-failed']);
+  const graph = program?.graphCompleteness;
+  const graphReasons = [
+    ...(Array.isArray(graph?.reasons) ? graph.reasons : []),
+    ...(Array.isArray(program?.completeness?.reasons) ? program.completeness.reasons : []),
+    program?.queryIncompleteReason,
+  ];
+  if (!program || graph?.complete === false || graph?.callsComplete === false ||
+      graph?.refsComplete === false || graph?.statsComplete === false ||
+      program.completeness?.complete === false || program.unsupported ||
+      program.callsCapped || program.refsCapped || program.statsComplete === false) {
+    // Keep independent regional caps even when function discovery later
+    // completes. A legacy first-reason string is not the full graph status.
+    if (program?.callsCapped) graphReasons.push('calls-source-capped');
+    if (program?.refsCapped) graphReasons.push('refs-source-capped');
+    add('program', graphReasons, program ? 'program-partial' : 'program-unavailable');
   }
-  if (cxxEvidence?.reason) reasons.push(cxxEvidence.reason);
-  return { complete:reasons.length === 0, reasons:[...new Set(reasons.filter(Boolean))] };
+  if (shapes && shapes.complete !== true) add('shapes', [shapes.incompleteReason], 'shapes-partial');
+  else if (!shapes && needsShapeEvidence(goal)) add('shapes', [], 'shapes-unavailable');
+  if (needsShapeEvidence(goal)) {
+    if (!metadata) add('metadata', [], 'metadata-unavailable');
+    else if (metadata.complete === false) add('metadata', Array.isArray(metadata.reasons) ? metadata.reasons : [], 'metadata-partial');
+  }
+  if (cxxEvidence?.reason) add('cxx', [cxxEvidence.reason]);
+  return lanes;
+}
+function completenessFor(context) {
+  const lanes = investigationCoverageLanes(context);
+  return { complete: lanes.length === 0, reasons: [...new Set(lanes.flatMap(row => row.reasons))], lanes };
 }
 function needsShapeEvidence(goal) {
   const expects = goal?.expects || {};
@@ -692,11 +711,10 @@ export class InvestigationService {
     const regions = storeValue(this.app, 'regions');
     // Not `input`: a code-only and a full projection hold the same code.
     const facts = [...Object.values(fileBackedInputKey(this.app)), input.textVa, input.codeBytes.length, symbols.funcs, symbols.gen, kind === 'countdowns' ? null : strings];
-    // T1-M1 (tests/state-key-rank.test.mjs): manual indices may return
-    // null without WASM. An overview must retain its mandatory batch runner.
-    const modeKey = `${kind}:${automatic ? 'auto' : 'manual'}`;
-    const cached = this.stateEvidence[modeKey];
-    if (cached && facts.every((value, i) => value === cached.facts[i])) return cached.value;
+    const cached = this.stateEvidence[kind];
+    // T1-M1, REG-STATE-KEY-AUTOMATIC (tests/state-key-rank.test.mjs): an index built for
+    // a manual question tolerates a missing engine. The overview must not.
+    if (cached && (cached.automatic || !automatic) && facts.every((value, i) => value === cached.facts[i])) return cached.value;
     // REG-STATE-KEY-CACHE (tests/state-key-rank.test.mjs): renaming or a new
     // function list replaces symbols without a new epoch. Keep object identity
     // in the key so an old extent table cannot answer for the new one.
@@ -713,7 +731,7 @@ export class InvestigationService {
       return collect({ codeBytes:input.codeBytes, textVa:input.textVa, regions, symbols, strings, signal, automatic });
     }, options);
     this.shared.delete(key);
-    if (value) this.stateEvidence[modeKey] = { facts, value };
+    if (value) this.stateEvidence[kind] = { facts, value, automatic };
     return value;
   }
 
@@ -1380,9 +1398,11 @@ export class InvestigationService {
         const quantities = quantitiesOf(goal);
         if (quantities.length || asksForAmount(goal)) {
           const index = await this.#stateEvidence(context, options, 'labels', input);
-          if (quantities.length) fieldLabels = await index?.rank(quantities) ?? null;
-          valueForms = index?.shapes ?? null;
-          if (index?.complete === false) stateComplete = false;
+          const cut = { any:false };
+          if (quantities.length) fieldLabels = await index?.rank(quantities, options.signal, cut) ?? null;
+          valueForms = await index?.leads(quantities, options.signal, cut) ?? null;
+          // REG-MEMBER-ADDRESS: keys without an index of the labels are half the evidence.
+          if (index ? cut.any || !index.complete : stateKeys) stateComplete = false;
         }
         if (goal.expects?.countdown) countdowns = await this.#stateEvidence(context, options, 'countdowns', input);
       } catch (error) {
@@ -1585,6 +1605,8 @@ export class InvestigationService {
         knowledgeLimit:512,
       });
     } catch (error) { if (options.signal?.aborted || error?.code === 'AUTO_WASM_REQUIRED') throw error; }
+    await nextTurn();
+    abortIfNeeded(options.signal);
     this.#syncPinSnapshot(context.snapshotId);
     const sliceInfo = this.app.currentSlice?.()?.info || null;
     const fileKey = fileBackedInputKey(this.app);
@@ -1611,14 +1633,15 @@ export class InvestigationService {
         assertAnalysisBinding(this.app, context.binding, input);
         stateKeys = await this.#stateEvidence({ ...context, symbols }, options, 'keys', input, true);
         const index = await this.#stateEvidence({ ...context, symbols }, options, 'labels', input, true);
+        const cut = { any:false };
         if (index) for (const goal of GOALS) {
           const quantities = quantitiesOf(goal);
           if (!quantities.length) continue;
-          fieldLabels.set(goal.id, await index.rank(quantities));
-          valueForms.set(goal.id, index.shapes);
+          fieldLabels.set(goal.id, await index.rank(quantities, options.signal, cut));
+          valueForms.set(goal.id, await index.leads(quantities, options.signal, cut));
         }
         forms = index?.shapes ?? [];
-        if (stateKeys?.complete === false || index?.complete === false) stateNotes.push('state-keys-partial');
+        if (stateKeys?.complete === false || (index ? cut.any || !index.complete : stateKeys)) stateNotes.push('state-keys-partial');
       } catch (error) {
         abortIfNeeded(options.signal);
         if (error?.code === 'ANALYSIS_SNAPSHOT_STALE' || error?.code === 'AUTO_WASM_REQUIRED') throw error;

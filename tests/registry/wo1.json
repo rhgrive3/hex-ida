@@ -1127,6 +1127,16 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/decompiler/arm64-scalar-entry-bits.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/arm64-signed-lanes-execution.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/decompiler/call-materialization-and-labels.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

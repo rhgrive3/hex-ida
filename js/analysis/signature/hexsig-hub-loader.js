@@ -506,6 +506,8 @@ export function createHexSigHubLoader({ manifest, baseUrl = '', fetchBytes = nul
             vendor: meta.vendor,
             kind: meta.libKind,
             libName: meta.libName,
+            format: meta.format, platforms: meta.platforms, sourceSig: meta.sourceSig,
+            autoMounted: packIds == null,
           };
           for (const e of decoded.entries) {
             entries.push(e);
@@ -533,10 +535,62 @@ export function createHexSigHubLoader({ manifest, baseUrl = '', fetchBytes = nul
 }
 
 
+// Compatibility with catalogs published before target metadata was explicit.
+// Exact source identifiers, not substring matches against user-supplied titles.
+const LEGACY_CATALOG = [
+  ['elf_arm_64_android-ndk.sig', 'android-ndk-arm64', 'elf', ['android']],
+  ['elf_x86_64_android-ndk.sig', 'android-ndk-x64', 'elf', ['android']],
+  ['elf_x86_64_ubuntu-openssl.sig', 'ubuntu-openssl-x64', 'elf', ['linux']],
+  ['elf_x86_64_ubuntu-libc++-15.sig', 'ubuntu-libcxx15-x64', 'elf', ['linux']],
+  ['elf_x86_64_fedora-zlib.sig', 'fedora-zlib-x64', 'elf', ['linux']],
+  ['elf_x86_64_ubuntu-libgcc-12.sig', 'ubuntu-libgcc12-x64', 'elf', ['linux']],
+  [null, 'ios-arm64-macho', 'macho', ['ios', 'ios-simulator', 'macos']],
+];
+const LEGACY_CATALOG_TARGETS = new Map();
+for (const [source, id, format, platforms] of LEGACY_CATALOG) {
+  const target = { format, platforms };
+  if (source) LEGACY_CATALOG_TARGETS.set(source, target);
+  LEGACY_CATALOG_TARGETS.set(id, target); // older mounted-index records retain only the canonical id
+}
+
+function normalizeSignatureFormat(value) {
+  const id = String(value || '').trim().toLowerCase();
+  if (/^mach[-_ ]?o(?:$|[ (])/.test(id)) return 'macho';
+  if (/^elf(?:$|[ (]|32|64)/.test(id)) return 'elf';
+  if (/^pe(?:$|[ (]|32\+?$|64$)/.test(id)) return 'pe';
+  return id;
+}
+
+// The Mach-O parser says "iOS Simulator", the catalogs say "ios-simulator".
+function normalizeSignaturePlatform(value) {
+  return String(value || '').trim().toLowerCase().replace(/[\s_]+/g, '-');
+}
+
+// Returns -1 for an inadmissible auto match. A manually imported legacy
+// index may not carry target metadata: the caller explicitly chose it, and
+// existing no-metadata imports retain their semantics.
+export function hexSigTargetScore(pack, target, { explicitImport = false } = {}) {
+  const normFmt = normalizeSignatureFormat(target?.format);
+  const normPlat = normalizeSignaturePlatform(target?.platform);
+  const legacy = LEGACY_CATALOG_TARGETS.get(pack?.sourceSig) || LEGACY_CATALOG_TARGETS.get(pack?.packId);
+  const pFmt = normalizeSignatureFormat(pack?.format || legacy?.format);
+  if (!explicitImport && !normFmt) return -1;
+  if (normFmt && pFmt !== normFmt && !(explicitImport && !pFmt)) return -1;
+  const pPlats = Array.isArray(pack?.platforms)
+    ? pack.platforms.map(normalizeSignaturePlatform)
+    : (legacy?.platforms || []);
+  // apple and sysv are generic labels emitted by Mach-O and ELF parsers;
+  // neither proves a specific OS. Format filtering still applies.
+  const genericPlatform = ['apple', 'darwin', 'sysv', 'unknown'].includes(normPlat);
+  if (normPlat && !genericPlatform && (!explicitImport || pPlats.length) && !pPlats.includes(normPlat)) return -1;
+  return 100 + (normFmt && pFmt === normFmt ? 200 : 0)
+    + (normPlat && pPlats.includes(normPlat) ? 150 : 0);
+}
+
 /**
  * Select and rank HEX-SIG packs from a validated manifest for a target binary.
- * Prioritizes exact format/platform match (e.g. Mach-O iOS -> ios-arm64-macho first),
- * then matching architecture packs.
+ * Automatically mounted packs must be compatible, not merely lower ranked.
+ * Explicit/manual imports bypass this selector.
  */
 export function selectHexSigPacksForBinary(manifest, {
   arch = 'arm64',
@@ -553,21 +607,12 @@ export function selectHexSigPacksForBinary(manifest, {
     return a;
   };
   const normArch = normalizePackArch(arch);
-  const normFmt = String(format || '').toLowerCase();
-  const normPlat = String(platform || '').toLowerCase();
-
   const scored = [];
   for (const p of packs) {
     const pArch = normalizePackArch(p.arch);
     if (normArch && pArch && pArch !== normArch) continue;
-    let score = 100;
-    const pFmt = String(p.format || 'elf').toLowerCase();
-    if (normFmt && pFmt === normFmt) score += 200;
-    const pPlats = Array.isArray(p.platforms) ? p.platforms.map((x) => String(x).toLowerCase()) : [];
-    if (normPlat && pPlats.includes(normPlat)) score += 150;
-    if ((normFmt === 'macho' || normPlat.includes('ios') || normPlat.includes('mac')) && p.packId === 'ios-arm64-macho') {
-      score += 300;
-    }
+    const score = hexSigTargetScore(p, { format, platform });
+    if (score < 0) continue;
     scored.push({ pack: p, score });
   }
   scored.sort((a, b) => (b.score - a.score) || (() => { const sa = String(a.pack.packId); const sb = String(b.pack.packId); return sa < sb ? -1 : sa > sb ? 1 : 0; })());

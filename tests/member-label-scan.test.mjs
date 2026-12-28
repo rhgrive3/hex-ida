@@ -282,6 +282,12 @@ test('an oversized function is skipped and reported, and the rest is still scann
   assert.deepEqual(await names('money'), ['earn']);
 });
 
+test('REG-STATE-KEY-PARTIAL: a function that changes more fields than the table is reported', async () => {
+  const complete = async n => (await scan(p => p.fn('wide', Array.from({ length:n }, (_, i) => gain(4 * i)), op.ret))).index.complete;
+  assert.equal(await complete(1024), true);
+  assert.equal(await complete(1025), false);
+});
+
 test('the engine rejects malformed requests', () => {
   const HEAD = 64, WORK = 1024 * 1024, COUNTS = 16384 * 4;
   const call = (operation, tables, fill, { bytes = HEAD + tables + (operation === 0 ? COUNTS : 0) + WORK, shift = 0 } = {}) =>
@@ -299,7 +305,12 @@ test('the engine rejects malformed requests', () => {
   assert.deepEqual(call(0, 0, () => {}), [0]);
   assert.deepEqual(call(1, 0, () => {}), [0]);
   assert.deepEqual(call(0, 24 + 96, one()), [2]);
-  assert.deepEqual(call(2, 0, () => {}), [-1], 'unknown operation');
+  assert.deepEqual(call(2, 0, () => {}), [0]);
+  // A function calling the word after itself: one row, and no room for it.
+  const caller = capacity => w => { w.set([2, 0, 1, 0, 0, capacity]); w.set([0, 2, 0x1000, 1, op.ret, 0x94000001], 16); };
+  assert.deepEqual(call(2, 24 + 16, caller(1)), [1]);
+  assert.deepEqual(call(2, 24, caller(0)), [-2], 'the calls of the first function do not fit');
+  assert.deepEqual(call(3, 0, () => {}), [-1], 'unknown operation');
   assert.deepEqual(call(1, 0, () => {}, { bytes:56 }), [-1], 'no room for the header');
   assert.deepEqual(call(1, 0, () => {}, { bytes:HEAD + WORK - 8 }), [-1], 'workspace too small');
   assert.deepEqual(call(1, 0, () => {}, { shift:4 }), [-1], 'unaligned buffer');

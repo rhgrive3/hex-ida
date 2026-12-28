@@ -197,8 +197,12 @@ export function installNativeShell(app, ui) {
       for (const tab of all('.ui-workspace-head .ui-tab')) entries.push({ label: tab.textContent.trim(), checked: tab.classList.contains('active'), action: () => tab.click() });
       entries.push('-');
       if (activeTab() === 'pseudocode') {
-        const find = toolbarButton(1);
-        if (find) entries.push({ label: pick('関数内を検索', 'Find in function'), action: () => find.click() });
+        // The toolbar Find button is hidden on compact screens. Return focus
+        // to the title that opened this menu, not to the removed menu item.
+        const reader = /** @type {(HTMLElement & {_openPseudocodeFind?: (origin: HTMLElement) => void}) | null} */ (one('[data-screen="function"]'));
+        if (toolbarButton(1) && reader?._openPseudocodeFind) entries.push({
+          label: pick('関数内を検索', 'Find in function'), action: () => reader._openPseudocodeFind(title),
+        });
         const wrap = one('.ui-code-toolbar > .ui-quick-wrap');
         if (wrap) entries.push({ label: pick('折り返し', 'Wrap lines'), checked: wrap.getAttribute('aria-pressed') === 'true', action: () => wrap.click() });
         const fold = one('.ui-code-toolbar > .ui-prelude-fold-bar:not([hidden])');

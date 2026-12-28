@@ -191,8 +191,8 @@
 .colhead { border: 0; background: var(--nt-window); }
 
 @media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
-  :root { --line-h: 22px; --row-h: 22px; --code-size: 14px; --list-row-h: 26px; --index-row-h: 24px; --nt-side: 244px; --nt-dock: 104px; }
-  :root.size-m { --line-h: 22px; --code-size: 14px; }
+  :root { --row-h: var(--line-h); --list-row-h: 26px; --index-row-h: 24px; --nt-side: 244px; --nt-dock: 104px; }
+  :root:not(.size-s):not(.size-l):not(.size-xl) { --line-h: 22px; --code-size: 14px; }
   .product-ui-ready .app {
     display: grid; padding: 0; gap: 0; background: var(--nt-window);
     grid-template-columns: var(--nt-side) minmax(0, 1fr);
@@ -268,6 +268,38 @@
   .auto-hud .st-auto-cancel { position: static; flex: none; min-height: 22px; padding: 0 8px; border: 0; border-radius: 5px; background: var(--nt-fill-2); color: var(--nt-label); font-size: 11px; font-weight: 400; }
   .auto-hud, .product-ui-ready:has(.ui-code-route) .auto-hud { width: var(--nt-side); padding-right: 12px; min-width: 0; max-width: none; animation: none; }
   .auto-hud .auto-hud-main { flex: 1; min-width: 0; } .auto-hud .st-auto-text { display: block; min-width: 0; }
+  /* REG-DESKTOP-TOAST-HUD (tests/ui/workbench-boundaries.browser.mjs): .auto-hud
+     sits in the left sidebar on wide/tablet layouts, so keep .toast in the lower
+     dock instead of lifting it onto the bottom assembly rows. */
+  html.product-ui-ready:not(:has(.selbar:not([hidden]))):is(:root, :has(.auto-hud:not([hidden]))) .toast { left: calc(var(--nt-side) + (100% - var(--nt-side)) / 2); bottom: calc(28px + var(--ui-safe-bottom)); max-width: min(420px, 100vw - var(--nt-side) - 24px); }
+  /* The actionable session restore notice can coexist with a recovery toast.
+     Split the dock in that case, without changing either notice on its own. */
+  html.product-ui-ready:not(:has(.selbar:not([hidden]))):has(.ui-delta-strip:not([hidden])) .toast {
+    left: calc(var(--nt-side) + (100% - var(--nt-side)) / 5);
+    max-width: min(420px, calc((100vw - var(--nt-side)) * 2 / 5 - 24px));
+    overflow-wrap: anywhere;
+  }
+  html.product-ui-ready:not(:has(.selbar:not([hidden]))):has(.toast) .ui-delta-strip:not([hidden]) {
+    max-width: min(520px, calc((100vw - var(--nt-side)) * 3 / 5 - 24px));
+  }
+  /* REG-RESTORE-NOTICE-ACTIONS (#10223): in Code the lower dock ends with the
+     references / edit / pseudocode buttons. The notice stands at the other end
+     and stops before them; a passing toast, which takes no clicks, changes side. */
+  .nt-ins-actions { anchor-name: --ins-actions; }
+  html.product-ui-ready:has(.app.ui-code-route) .ui-delta-strip:not([hidden]) {
+    left: calc(var(--nt-side) + 12px);
+    width: fit-content;
+    right: 256px;
+    position-anchor: --ins-actions;
+    right: calc(anchor(left, 244px) + 12px);
+  }
+  html.product-ui-ready:has(.app.ui-code-route):not(:has(.selbar:not([hidden]))):has(.ui-delta-strip:not([hidden])) .toast {
+    left: calc(var(--nt-side) + (100% - var(--nt-side)) * 4 / 5);
+  }
+  @media (max-width: 819.98px) {
+    /* No room for a second row of buttons beside them: as on a phone. */
+    html.product-ui-ready:has(.app.ui-code-route) .ui-delta-strip .ui-delta-btn:not(.ui-delta-dismiss) { display: none; }
+  }
   .ui-command-center .ui-command-go { display: none; }
 
   /* toolbar */
@@ -310,7 +342,7 @@
   .app > .ui-file-map:not([hidden]) { grid-area: 7 / 2 / 8 / 3; height: 8px; border: 0; background: transparent; }
   .app:has(.ui-screen[data-screen="function"]) > .ui-file-map:not([hidden]) { height: 8px; }
   .ui-file-map[data-location]::after { top: auto; bottom: 14px; background: var(--nt-control); color: var(--nt-label); }
-  .app > .ui-delta-strip { grid-area: 2 / 2 / 3 / -1; } .app > .integrity-banner { grid-area: 3 / 2 / 4 / -1; } .app > .ui-quickstart-host { grid-row: 5; }
+  .app > .integrity-banner { grid-area: 3 / 2 / 4 / -1; } .app > .ui-quickstart-host { grid-row: 5; }
   .app > .selbar { grid-row: 8; } .app > .statusbar { grid-area: 9 / 2 / 10 / 3; }
   .app > #instruction-detail:not([hidden]) { display: none; }
   .statusbar { height: 24px; min-height: 0; padding: 0 14px; border: 0; border-top: 1px solid var(--nt-hair); background: var(--nt-window); font-size: 11px; color: var(--nt-label-2); }
@@ -339,8 +371,8 @@
 }
 @media (min-width: 1000px) and (max-width: 1239px), (min-width: 744px) and (max-width: 1239px) and (min-height: 500px) { :root { --nt-side: 216px; } .app[data-at] .ui-product-chrome .ui-command-center { flex-basis: 150px; } .ui-chrome-undo, .ui-chrome-redo { display: none !important; } .ui-command-center { margin-left: auto; } }
 @media (min-width: 1000px) and (pointer: coarse), (min-width: 744px) and (min-height: 500px) and (pointer: coarse) {
-  :root { --line-h: 28px; --row-h: 28px; --code-size: 13px; --list-row-h: 44px; --index-row-h: 44px; }
-  :root.size-m { --line-h: 28px; --code-size: 13px; }
+  :root { --row-h: var(--line-h); --list-row-h: 44px; --index-row-h: 44px; }
+  :root:not(.size-s):not(.size-l):not(.size-xl) { --line-h: 28px; --code-size: 13px; }
   .app .ui-nav-item { min-height: 40px; height: 40px; font-size: 15px; } .app .ui-nav-item .ui-nav-label { font-size: 15px; }
   .app > .ui-function-list { margin-top: 178px; }
   .ui-function-list .ui-function-list-row { height: 44px; font-size: 13px; }
@@ -397,7 +429,11 @@
   .ui-index-function .ui-list-row-title { order: -1; grid-area: 1 / 1; padding: 0 8px; font: 400 12px var(--ui-mono); color: var(--nt-label); }
   .ui-index-function.is-unnamed .ui-list-row-title { color: var(--nt-label-2); }
   .ui-index-function .ui-list-row-subtitle { grid-area: 1 / 2; padding: 0 8px; font: 400 12px var(--ui-mono); color: var(--nt-label-2); }
-  .ui-index-function .ui-fn-size { display: none; } .ui-index-function .nt-size { display: block; grid-area: 1 / 3; text-align: right; padding: 0 8px; font-size: 12px; color: var(--nt-label-2); }
+  /* REG-EXPLORER-SIZE-DEDUPE (tests/ui/workbench-boundaries.browser.mjs):
+     .nt-size already renders the function size in column 3 on wide/tablet
+     layouts. Keep .ui-list-row-meta hidden in the narrow star column so
+     estimated sizes do not duplicate as "~108 B  ~...". */
+  .ui-index-function .ui-fn-size, .ui-index-function .ui-list-row-meta { display: none; } .ui-index-function .nt-size { display: block; grid-area: 1 / 3; text-align: right; padding: 0 8px; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--nt-label-2); }
   .ui-index-function .ui-list-row-tail { justify-content: flex-end; } .ui-index-function .ui-chevron { display: none; }
   .ui-index-function .ui-row-star { min-width: 0; min-height: 0; width: 28px; height: 22px; opacity: 0; } .ui-index-function:is(:hover, :focus-within) .ui-row-star, .ui-row-star[aria-pressed="true"] { opacity: 1; }
   .ui-explorer-content .ui-virtual-row > .ui-list-row:is(:hover) { background: var(--nt-fill-2); }
@@ -407,6 +443,7 @@
   .app .ui-route-host > .ui-screen[data-screen="results"] { padding: 0; min-height: 100%; }
   .ui-screen[data-screen="results"] .ui-stack { gap: 0; }
   .ui-screen[data-screen="results"] .ui-stack:not(:has(> .nt-split)) { padding: 24px; }
+  .app .ui-screen[data-screen="results"] .ui-stack:has(> .nt-split) > .ui-partial-note { padding-inline: 24px; }
   .nt-split { display: grid; grid-template-columns: 300px minmax(0, 1fr); min-height: calc(var(--ui-visual-height) - 90px); }
   .nt-split > .ui-list { margin: 0; padding: 8px; border: 0; border-right: 1px solid var(--nt-line); border-radius: 0; background: var(--nt-window); display: block; }
   .nt-split .ui-finding-row { display: block; border: 0; border-radius: 7px; margin: 0 0 1px; padding: 0; background: transparent; position: relative; animation: none; }
@@ -765,7 +802,7 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-screen[data-scope]:not([data-scope="functions"]) .ui-virtual-row .ui-list-row-main > * { grid-row: 1; grid-column: auto; min-width: 0; padding: 0 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; font: 400 12px var(--ui-mono); color: var(--nt-label-2); }
   .app .ui-screen[data-scope]:not([data-scope="functions"]) .ui-virtual-row .ui-list-row-main > .ui-list-row-title { color: var(--nt-label); }
   .app .ui-screen[data-scope]:not([data-scope="functions"]) .ui-virtual-row .ui-list-row-tail { display: flex; align-items: center; justify-content: flex-start; gap: 0; }
-  .app .ui-explorer-content .ui-virtual-row .ui-list-row-tail > .ui-list-row-meta { display: block; flex: 1; min-width: 0; padding: 0 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 400 12px var(--ui-mono); color: var(--nt-label-2); }
+  .app .ui-screen[data-scope]:not([data-scope="functions"]) .ui-explorer-content .ui-virtual-row .ui-list-row-tail > .ui-list-row-meta { display: block; flex: 1; min-width: 0; padding: 0 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 400 12px var(--ui-mono); color: var(--nt-label-2); }
   .app .ui-explorer-content .ui-virtual-row .ui-row-actions { display: flex; align-items: center; gap: 0; }
   .app .ui-explorer-content .ui-virtual-row .ui-row-actions > button:is(.ui-row-xrefs, .ui-star-btn) { min-width: 0; min-height: 0; height: 22px; padding: 0 8px; border: 0; border-radius: 5px; background: transparent; box-shadow: none; color: var(--nt-label-2); font: 400 12px var(--ui-sans); opacity: 1; }
   .app .ui-explorer-content .ui-virtual-row .ui-row-xrefs { width: 72px; text-align: left; justify-content: flex-start; } .app .ui-explorer-content .ui-row-xrefs:hover { background: var(--nt-fill-2) !important; color: var(--nt-label) !important; }
@@ -1190,6 +1227,7 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-screen-body :is(.ui-section-heading, .ui-card-title, .ui-quickstart-heading):is(.ui-section-heading, .ui-card-title, .ui-quickstart-heading) { padding-inline: 16px; }
   .app .ui-section-heading h2, .app .ui-screen-body .ui-card-title.ui-card-title, .app .ui-mission .ui-quickstart-heading.ui-quickstart-heading { font-size: 12px; font-weight: 600; color: var(--nt-label-2); }
   .app .ui-screen-body .ui-list, .app .ui-goal-suggestions { border-radius: 0; box-shadow: none; }
+  .app .ui-screen[data-screen="results"] .ui-stack > .ui-partial-note { padding-inline: 16px; }
   .app .ui-screen-body .ui-list > .ui-list-row, .app .ui-goal-suggestions > .ui-suggestion, .app .ui-setting-row, .app .ui-mission-step, .app .ui-faq-item > summary { padding-inline: 16px; }
   .app .ui-screen-body .ui-list-row .ui-list-row-title, .app .ui-setting-row .ui-setting-label, .app .ui-faq-item > summary, .app .ui-goal-suggestions > .ui-suggestion, .app .ui-mission-label { font-size: 14px; }
   .app .ui-screen .ui-investigate-hero .ui-goal-form.ui-goal-form { box-sizing: border-box; width: 100%; margin: 0; padding: 10px 16px 6px; } .app .ui-goal-form.ui-goal-form > .ui-icon { left: 26px; } .app .ui-goal-form :is(.ui-command-input, .ui-primary-action) { height: 36px; min-height: 36px; font-size: 14px; } .app .ui-goal-form .ui-command-input.ui-command-input { font-size: 16px; padding-left: 34px; }
@@ -1424,3 +1462,8 @@ html.ai-docked .nt-ins-facts { display: none; }
 }
 .ui-asm-row.patched, .ui-pseudocode-line.patched { box-shadow: inset 3px 0 var(--ui-warning); }
 .ui-asm-row.patched .asm-addr { text-decoration: underline 2px var(--ui-warning); }
+
+/* A zero-fill section occupies VM space but no bytes in the file. */
+.app .ui-screen[data-scope="sections"] .ui-virtual-row .ui-section-size-pair.ui-list-row-meta {
+  display: flex; flex-direction: column; justify-content: center; line-height: 1; font-size: 10px;
+}

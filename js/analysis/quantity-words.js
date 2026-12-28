@@ -10,8 +10,8 @@
 export const QUANTITIES = Object.freeze([
   { id:'exp', asks:/経験値|\bxp\b|\bexp\b|experience/i, words:['exp', 'xp', 'experience', '経験'], goal:'level' },
   { id:'level', asks:/レベル|\blevel\b|\blv\b/i, words:['level', 'lv', 'lvl', 'levels', 'レベル'], goal:'level' },
-  { id:'hp', asks:/体力|\bhp\b|ヒットポイント|health|ライフ(?!サイクル)/i, words:['hp', 'health', 'life', 'hitpoints', 'hit point', 'hit points', 'hits', 'hull', '体力', 'ライフ', 'ヒットポイント'], goal:'hp' },
-  { id:'mp', asks:/\bmp\b|マナ(?!ー)|魔力|\bmana\b|マジックポイント/i, words:['mp', 'mana', 'magic', 'magic point', 'magic points', 'spell point', 'spell points', '魔力', 'マナ'] },
+  { id:'hp', asks:/体力|\bhp\b|ヒットポイント|health|ライフ|\bhit\s*points?\b/i, words:['hp', 'health', 'life', 'hitpoints', 'hit point', 'hit points', 'hits', 'hull', '体力', 'ライフ', 'ヒットポイント'], goal:'hp' },
+  { id:'mp', asks:/\bmp\b|マナ|魔力|\bmana\b|マジックポイント|\b(?:magic|spell)\s*points?\b/i, words:['mp', 'mana', 'magic', 'magic point', 'magic points', 'spell point', 'spell points', '魔力', 'マナ'] },
   { id:'money', asks:/所持金|お金|資金|通貨|コイン|ゴールド|\bcoins?\b|money|gold|wallet|cash|credits?/i, words:['money', 'gold', 'coin', 'coins', 'cash', 'credit', 'credits', 'fund', 'funds', 'currency', 'wallet', 'balance', '所持金', 'お金', '資金', 'コイン', 'ゴールド', '通貨'], goal:'money' },
   { id:'food', asks:/食料|食糧|満腹度|空腹|\bfood\b|\bhunger\b/i, words:['food', 'foods', 'ration', 'rations', 'hunger', 'satiety', '食料', '食糧', '満腹度', '空腹'] },
   { id:'reputation', asks:/評判|名声|reputation|\bfame\b/i, words:['reputation', 'fame', 'renown', '評判', '名声'] },
@@ -21,8 +21,8 @@ export const QUANTITIES = Object.freeze([
   { id:'shield', asks:/シールド|\bshields?\b/i, words:['shield', 'shields', 'シールド'] },
   { id:'stamina', asks:/スタミナ|行動力|エネルギー|\bstamina\b|\benergy\b/i, words:['stamina', 'energy', 'fatigue', 'スタミナ', '行動力', 'エネルギー'], goal:'stamina' },
   { id:'score', asks:/スコア|得点|\bscore\b/i, words:['score', 'scores', 'スコア', '得点'], goal:'score' },
-  { id:'medal', asks:/メダル|\bmedals?\b/i, words:['medal', 'medals', 'メダル'] },
-  { id:'gem', asks:/ジェム|ダイヤ(?!ル)|\bgems?\b|\bdiamonds?\b|\bjewels?\b/i, words:['gem', 'gems', 'diamond', 'diamonds', 'jewel', 'jewels', 'crystal', 'crystals', 'ジェム', 'ダイヤ'] },
+  { id:'medal', asks:/メダル|\bmedals?\b/i, words:['medal', 'medals', 'メダル'], goal:'medal' },
+  { id:'gem', asks:/ジェム|ダイヤ|\bgems?\b|\bdiamonds?\b|\bjewels?\b/i, words:['gem', 'gems', 'diamond', 'diamonds', 'jewel', 'jewels', 'crystal', 'crystals', 'ジェム', 'ダイヤ'] },
   { id:'fuel', asks:/燃料|\bfuel\b/i, words:['fuel', '燃料'] },
   // "resource" alone nearly always names files in a program, so only the Japanese word is a label.
   { id:'resource', asks:/資源|\bresources?\b/i, words:['資源'] },
@@ -33,16 +33,26 @@ export const QUANTITIES = Object.freeze([
   { id:'time', asks:/残り時間|制限時間|\btime\s*(?:left|limit|remaining)\b/i, words:['time', 'timer', 'time left', 'remaining', 'seconds', '残り時間', '制限時間', '時間', 'タイム'] },
 ]);
 
+/* REG-MEMBER-COMPOUND (tests/member-label-rank.test.mjs): 日本語は単語の間に空白がなく、
+ * 「ライフルの残弾」は「ライフ」（体力）に、「マナーモード」は「マナ」（魔力）に当たっていた。
+ * 数量の語を含むだけの別の言葉。質問とプログラム内の文言の両方で、先に取り除く。
+ * 語の途中で切らない：「ドライフ」は「ハードライフ」の体力まで消していた。 */
+export const UNRELATED = Object.freeze(['ライフル', 'ライフサイクル', 'ライフライン', 'ライフスタイル', 'ライフセーバー', 'ドライフルーツ', 'ドライフラワー', 'ドライフード',
+  'マナー', 'マナティ', 'ダイヤル', 'ダイヤグラム', 'ログレベル', 'トップレベル', '経験則',
+  'エンドポイント', 'チェックポイント', 'ブレークポイント', 'ブレイクポイント', 'ウェイポイント', 'アクセスポイント', 'マウントポイント', 'エントリポイント', 'エントリーポイント',
+  'タイムライン', 'タイムスタンプ', 'タイムゾーン', 'タイムアウト', 'ランタイム', 'リアルタイム']);
+const UNRELATED_RE = new RegExp(UNRELATED.join('|'), 'g');
+
 /** Ids of the quantity a question names; a purpose button may cover several. */
 export function quantitiesOf(goal) {
   if (!goal || goal.literalLabel || goal.scopedTerms) return [];
   if (goal.isPreset !== false && !goal.query) return QUANTITIES.filter((q) => q.goal === goal.id).map((q) => q.id);
   // `coinCount` or `healthCheck` is the name of one thing, not a quantity.
-  const text = (goal.text ?? '').trim();
+  const text = (goal.text ?? '').replace(UNRELATED_RE, ' ').replace(/\s+/g, ' ').trim();
   if (/^\S*(?:[_.:/-]|[a-z0-9][A-Z])\S*$/.test(text)) return [];
   // REG-QUANTITY-HEAD (tests/member-label-rank.test.mjs): "logger level reader"
   // asks for a reader. In an English phrase the last noun is the subject.
-  const words = /^[\x20-\x7e]+$/.test(text) ? text.replace(/\s+(?:amount|count|total|value|points?|balance)$/i, '').split(/\s+/) : [];
+  const words = /^[\x20-\x7e]+$/.test(text) ? text.replace(/(?:\s+(?:amount|count|total|value|balance)|(?<!\b(?:hit|magic|spell))\s+points?)$/i, '').split(/\s+/) : [];
   const subject = words.length > 1 ? words.slice(-2).join(' ') : text;
   const asked = QUANTITIES.find((q) => (words.length < 2 ? q.asks : new RegExp(`(?:${q.asks.source})$`, 'i')).test(subject));
   return asked ? [asked.id] : [];

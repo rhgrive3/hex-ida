@@ -50,6 +50,7 @@ const PACK_CATALOG = [
   {
     packId: 'android-ndk-arm64',
     file: 'elf_arm_64_android-ndk.sig',
+    platform: 'android',
     arch: HEXSIG_ARCH_ARM64,
     archName: 'arm64',
     libKind: 'runtime',
@@ -61,6 +62,7 @@ const PACK_CATALOG = [
   {
     packId: 'android-ndk-x64',
     file: 'elf_x86_64_android-ndk.sig',
+    platform: 'android',
     arch: HEXSIG_ARCH_X86_64,
     archName: 'x86_64',
     libKind: 'runtime',
@@ -72,6 +74,7 @@ const PACK_CATALOG = [
   {
     packId: 'ubuntu-openssl-x64',
     file: 'elf_x86_64_ubuntu-openssl.sig',
+    platform: 'linux',
     arch: HEXSIG_ARCH_X86_64,
     archName: 'x86_64',
     libKind: 'crypto',
@@ -83,6 +86,7 @@ const PACK_CATALOG = [
   {
     packId: 'ubuntu-libcxx15-x64',
     file: 'elf_x86_64_ubuntu-libc++-15.sig',
+    platform: 'linux',
     arch: HEXSIG_ARCH_X86_64,
     archName: 'x86_64',
     libKind: 'runtime',
@@ -94,6 +98,7 @@ const PACK_CATALOG = [
   {
     packId: 'fedora-zlib-x64',
     file: 'elf_x86_64_fedora-zlib.sig',
+    platform: 'linux',
     arch: HEXSIG_ARCH_X86_64,
     archName: 'x86_64',
     libKind: 'library',
@@ -105,6 +110,7 @@ const PACK_CATALOG = [
   {
     packId: 'ubuntu-libgcc12-x64',
     file: 'elf_x86_64_ubuntu-libgcc-12.sig',
+    platform: 'linux',
     arch: HEXSIG_ARCH_X86_64,
     archName: 'x86_64',
     libKind: 'runtime',
@@ -778,6 +784,8 @@ function compilePackFromSig(spec, sigPath, outDir) {
     license: 'LGPL-3.0',
     licenseNotice: 'Derived from third_party/rizin-sigdb (LGPL-3.0); separate opt-in signature pack — do not bundle into proprietary builds without LGPL-3.0 compliance.',
     sourceSig: spec.file,
+    format: 'elf',
+    platforms: [spec.platform],
     libName: parsed.libName,
     vendor: spec.vendor,
     libKind: spec.libKind,
@@ -907,7 +915,7 @@ export function extractFunctionsFromMachO64(buf, { tag = '' } = {}) {
   return out;
 }
 
-function compileIosArm64MachoPack({ sigDir, iosObjDir, outDir }) {
+function compileIosArm64MachoPack({ iosObjDir, outDir }) {
   const candidates = [];
   const seenKeys = new Set();
 
@@ -955,51 +963,9 @@ function compileIosArm64MachoPack({ sigDir, iosObjDir, outDir }) {
     }
   }
 
-  // 2. Cross-OS AArch64 compiler-rt / libm / math / runtime routines (identical AArch64 ISA after PC-rel masking)
-  const arm64SigPath = path.join(sigDir, 'elf_arm_64_android-ndk.sig');
-  let sigExtracted = 0;
-  if (fs.existsSync(arm64SigPath)) {
-    const parsed = parseFlirtSig(fs.readFileSync(arm64SigPath));
-    sigExtracted = parsed.functions.length;
-    for (const fn of parsed.functions) {
-      const symbolName = String(fn.name || '').trim();
-      if (!symbolName || symbolName.length < 3 || symbolName.length > 96 || /^sub_|^loc_|^\.L/.test(symbolName)) continue;
-      if (!symbolName) continue;
-      // Keep only portable AArch64 runtime/math/compiler-rt/string/crypto routines (skip Android/bionic-only names)
-      if (/android|bionic|__system_property|dl_|pthread_internal/i.test(symbolName)) continue;
-      const aligned = alignArm64Pattern(fn.pattern.subarray(0, fn.patternLen), fn.mask.subarray(0, fn.patternLen));
-      if (aligned.prologueLen < 8) continue;
-      let fixedBits = 0;
-      for (let i = 0; i < aligned.prologueLen; i++) fixedBits += popcount8(aligned.msk[i]);
-      if (fixedBits < 24) continue;
-      const dedupeKey = `${symbolName}|${Buffer.from(aligned.pat.subarray(0, aligned.prologueLen)).toString('hex')}`;
-      if (seenKeys.has(dedupeKey)) continue;
-      seenKeys.add(dedupeKey);
-      const density = fixedBits / (aligned.prologueLen * 8);
-      const priority = scoreSymbolPriority(symbolName, 'runtime');
-      const rankScore = Math.round(density * 500) + aligned.prologueLen * 4 + priority - (fn.isCollision ? 120 : 0);
-      const hasWildcard = fixedBits < aligned.prologueLen * 8;
-      let flags = HEXSIG_ENTRY_FLAGS.VENDOR_LIB;
-      if (hasWildcard) flags |= HEXSIG_ENTRY_FLAGS.HAS_WILDCARDS;
-      candidates.push({
-        rankScore,
-        symbolName,
-        arch: HEXSIG_ARCH_ARM64,
-        prologueLen: aligned.prologueLen,
-        minFuncLen: aligned.prologueLen,
-        libId: 7,
-        flags,
-        baseConfidence: Math.min(960, Math.max(760, Math.round(740 + density * 200))),
-        prologueHash64: fnv1a64(aligned.pat.subarray(0, aligned.prologueLen)),
-        pattern: aligned.pat,
-        wildcardMask: aligned.msk,
-        tailLen: 0,
-        tailOffset: 0,
-        tailCrc16: 0,
-        fixedBits,
-      });
-    }
-  }
+  // REG-IOS-PACK-ANDROID-NAMES (#10223): only Mach-O objects feed this pack. It used
+  // to be filled up with android-ndk ELF signatures, so app functions of an iOS
+  // binary were renamed to bionic internals such as extent_recycle or __strtodg.
 
   candidates.sort((a, b) => (b.rankScore - a.rankScore) || (a.symbolName < b.symbolName ? -1 : a.symbolName > b.symbolName ? 1 : 0));
 
@@ -1023,16 +989,12 @@ function compileIosArm64MachoPack({ sigDir, iosObjDir, outDir }) {
   const outFile = 'ios-arm64-macho.hsig1.gz';
   fs.writeFileSync(path.join(outDir, outFile), gzBlob);
 
-  const includesRizinSigdb = sigExtracted > 0;
   return {
     packId: 'ios-arm64-macho',
     file: outFile,
-    license: includesRizinSigdb ? 'LGPL-3.0' : 'All-Rights-Reserved',
-    ...(includesRizinSigdb ? {
-      licenseNotice: 'Includes signatures derived from third_party/rizin-sigdb (LGPL-3.0); separate opt-in signature pack — do not bundle into proprietary builds without LGPL-3.0 compliance.',
-    } : {}),
-    sourceSig: 'ios_arm64_crypto.o + ios_arm64e_pac_crypto.o + aarch64-compiler-rt',
-    libName: 'iOS ARM64 / ARM64e Mach-O Crypto & Runtime',
+    license: 'All-Rights-Reserved',
+    sourceSig: 'ios_arm64_crypto.o + ios_arm64e_pac_crypto.o',
+    libName: 'iOS ARM64 / ARM64e Mach-O Crypto',
     vendor: 'apple-ios-macho',
     libKind: 'crypto-runtime',
     libId: 7,
@@ -1040,7 +1002,7 @@ function compileIosArm64MachoPack({ sigDir, iosObjDir, outDir }) {
     archMask: HEXSIG_ARCH_ARM64,
     format: 'macho',
     platforms: ['ios', 'ios-simulator', 'macos'],
-    extractedCount: machoExtracted + sigExtracted,
+    extractedCount: machoExtracted,
     uniqueCandidateCount: candidates.length,
     entryCount: selected.length,
     rawBytes: hsigBlob.length,
@@ -1102,7 +1064,7 @@ function compilePacks(sigDir, iosObjDir, outDir, quiet) {
 
   // Build dedicated iOS ARM64 / ARM64e Mach-O pack when Mach-O objects are present
   if (fs.existsSync(iosObjDir)) {
-    const iosMeta = compileIosArm64MachoPack({ sigDir, iosObjDir, outDir });
+    const iosMeta = compileIosArm64MachoPack({ iosObjDir, outDir });
     packs.push(iosMeta);
     totalExtracted += iosMeta.extractedCount;
     totalEntries += iosMeta.entryCount;

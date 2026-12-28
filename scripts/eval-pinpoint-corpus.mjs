@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* Pinpoint ranks over the public-app corpus, one line per question.
  *
- *   node scripts/eval-pinpoint-corpus.mjs --corpus <dir> [--set development|training2|training3d|holdout|holdout2|holdout3d|all] \
+ *   node scripts/eval-pinpoint-corpus.mjs --corpus <dir> [--set development|training2|training3d|holdout|holdout2|holdout3|holdout4|holdout3d|all] \
  *        [--only app,app] [--root <checkout to measure>] [--jobs 3] [--timeout 400] \
  *        [--out <json>] [--compare <earlier --out json>] [--blind-summary]
  *
@@ -31,12 +31,12 @@ const fail = message => { console.error(message); process.exit(2); };
 const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 
 const corpus = option('--corpus');
-const SETS = ['development', 'training2', 'training3d', 'holdout', 'holdout2', 'holdout3d'];
+const SETS = ['development', 'training2', 'training3d', 'holdout', 'holdout2', 'holdout3', 'holdout4', 'holdout3d'];
 const set = option('--set', 'development');
 const jobs = Number(option('--jobs', '3'));
 const timeout = Number(option('--timeout', '400')) * 1000;
 if (!corpus || ![...SETS, 'all'].includes(set) || !(jobs >= 1) || !(timeout > 0)) {
-  fail('usage: eval-pinpoint-corpus.mjs --corpus <dir> [--set development|training2|training3d|holdout|holdout2|holdout3d|all] [--only app,app] [--root <checkout>] [--jobs 3] [--timeout 400] [--out <json>] [--compare <json>] [--blind-summary]');
+  fail('usage: eval-pinpoint-corpus.mjs --corpus <dir> [--set development|training2|training3d|holdout|holdout2|holdout3|holdout4|holdout3d|all] [--only app,app] [--root <checkout>] [--jobs 3] [--timeout 400] [--out <json>] [--compare <json>] [--blind-summary]');
 }
 // REG-MEMBER-CORPUS (tests/pinpoint-3d-generic.test.mjs): blind output
 // must omit identifying rows in logs, failures and the saved report alike.

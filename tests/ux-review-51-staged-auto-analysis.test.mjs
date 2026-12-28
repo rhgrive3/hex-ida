@@ -1485,3 +1485,194 @@ test('REG-10218: importing a legacy summary after goal failure keeps the verifie
   assert.equal(cache.stages.callgraph.callCount, 3);
   assert.equal(cache.stages.goals.completed, false);
 });
+
+test('REG-RESULTS-COMPLETENESS: indexStrings drains partial cache via completeScan, merge limits match 8M scanners, and Stage 3 syncs names + triggers background overview', async t => {
+  const { PROGRAM_MERGE_LIMITS } = await import('../js/program.js');
+  const { STRING_SCAN_BUDGET } = await import('../js/string-budget.js');
+  assert.equal(PROGRAM_MERGE_LIMITS.calls, 8_000_000);
+  assert.equal(PROGRAM_MERGE_LIMITS.refs, 8_000_000);
+  assert.ok(STRING_SCAN_BUDGET.resultLimit >= 250_000);
+  assert.ok(STRING_SCAN_BUDGET.estimatedHeapBytes >= 48 * 1024 * 1024);
+
+  const app = createHarnessApp({ sha256: 'd'.repeat(64) });
+  t.after(() => app.v6.dispose());
+  // Seed a partial stringIndex from a prior single batch; indexStrings must re-run with completeScan:true.
+  const partialStrings = Object.assign([{ addr: 0x2000n, text: 'hello' }], { complete: false, truncated: true });
+  Object.defineProperty(partialStrings, '__hexAutoWasm', { value: true, configurable: true });
+  app.stringIndex = partialStrings;
+  const ensureStringsCalls = [];
+  app.ensureStrings = async (opts) => {
+    ensureStringsCalls.push(opts);
+    const full = Object.assign([{ addr: 0x2000n, text: 'hello' }, { addr: 0x2010n, text: 'world' }], { complete: true, truncated: false });
+    Object.defineProperty(full, '__hexAutoWasm', { value: true, configurable: true });
+    app.stringIndex = full;
+    return full;
+  };
+  // Track objc-metadata provenance and late name recovery during callgraph stage.
+  const names = new Map([[0x1000n, '-[App start]']]);
+  const provenance = new Map([['4096', { source: 'objc-metadata' }]]);
+  app.symbols = {
+    funcs: [0x1000n, 0x1040n],
+    functionCount: 2,
+    nameAt: (va) => names.get(va) ?? null,
+    nameProvenance: provenance,
+  };
+  app.ensureProgram = async () => {
+    names.set(0x1040n, '-[App finish]');
+    provenance.set(String(0x1040n), { source: 'objc-metadata' });
+    const prog = { callCount: 5, refCount: 3, completeness: { complete: true }, statsComplete: true };
+    Object.defineProperty(prog, '__hexAutoWasm', { value: true, configurable: true });
+    app.program = prog;
+    return prog;
+  };
+  app.getBeginnerAutoGuide = () => ({
+    starterFunctions: [{ vaHex: '0x1000', name: '-[App start]', score: 10, reasons: ['entry'] }],
+  });
+
+  // Verify _countRecoveredNamesSummary counts objc-metadata.
+  const beforeSummary = app._countRecoveredNamesSummary();
+  assert.equal(beforeSummary.named, 1);
+  assert.equal(beforeSummary.objcCount, 1);
+
+  const providers = app._buildV6AutoProviders(1, 0);
+  let overviewCalls = 0;
+  let observedOverviewRunning = false;
+  providers.runAutoOverview = async () => {
+    overviewCalls += 1;
+    observedOverviewRunning = app.v6.getAutoAnalysisState().staged.overviewRunning === true;
+    return { ready: true };
+  };
+
+  const finished = waitForIndexes(app.v6);
+  app.v6.onBinaryReady(app._currentDeltaFingerprint(), providers);
+  const finalStaged = await finished;
+
+  assert.equal(ensureStringsCalls.length, 1);
+  assert.equal(ensureStringsCalls[0]?.completeScan, true);
+  assert.equal(finalStaged.stages.strings.partial, false);
+  assert.equal(finalStaged.stages.strings.count, 2);
+  assert.equal(finalStaged.stages.callgraph.partial, false);
+  assert.equal(finalStaged.stages.names.completed, 2);
+  assert.equal(finalStaged.recoveredNamesSummary.named, 2);
+  assert.equal(finalStaged.recoveredNamesSummary.objc, 2);
+  assert.equal(overviewCalls, 1);
+  assert.equal(observedOverviewRunning, true);
+  assert.equal(finalStaged.overviewRunning, false);
+
+  // Sample sessions must keep overview manual (sampleOpen === true).
+  app.sampleOpen = true;
+  app.autoReport = null;
+  const sampleProviders = app._buildV6AutoProviders(1, 0);
+  assert.equal(await sampleProviders.runAutoOverview({}), null);
+});
+
+test('REG-RESULTS-COMPLETENESS: indexStrings drains multi-window canContinue via continueStrings and recoverNames propagates AUTO_WASM_REQUIRED', async t => {
+  const app = createHarnessApp({ sha256: 'e'.repeat(64) });
+  t.after(() => app.v6.dispose());
+  app.store.set({ regions: [{ id: 'r1', vmAddr: 0x1000n, size: 0x1000n, read: true, exec: true }] });
+
+  // Multi-window string continuation: ensureStrings stops with canContinue=true after first 64 MiB window,
+  // continueStrings finishes the remaining window.
+  let continueCalls = 0;
+  app.ensureStrings = async () => {
+    const first = Object.assign([{ addr: 0x2000n, text: 'a' }], {
+      complete: false,
+      canContinue: true,
+      truncated: false,
+      scannedBytes: 8 * 1024 * 1024,
+      scannedRegions: 1,
+      cursor: { regionIndex: 0, byteOffset: 8 * 1024 * 1024, acceptedInRegion: 1 },
+    });
+    Object.defineProperty(first, '__hexAutoWasm', { value: true, configurable: true });
+    return first;
+  };
+  app.continueStrings = async () => {
+    continueCalls += 1;
+    const second = Object.assign([{ addr: 0x2000n, text: 'a' }, { addr: 0x3000n, text: 'b' }], {
+      complete: true,
+      canContinue: false,
+      truncated: false,
+      scannedBytes: 16 * 1024 * 1024,
+      scannedRegions: 2,
+      cursor: { regionIndex: 2, byteOffset: 0, acceptedInRegion: 0 },
+    });
+    Object.defineProperty(second, '__hexAutoWasm', { value: true, configurable: true });
+    return second;
+  };
+  const providers = app._buildV6AutoProviders(1, 0);
+  const strRes = await providers.indexStrings({});
+  assert.equal(continueCalls, 1);
+  assert.equal(strRes.count, 2);
+  assert.equal(strRes.partial, false);
+
+  // AUTO_WASM_REQUIRED from recoverRangeAppleMetadata must propagate to fail the names stage.
+  app.ensureObjcIndex = async () => {};
+  app.ensureSwift = async () => {};
+  app.recoverRangeAppleMetadata = async () => {
+    throw Object.assign(new Error('WASM required'), { code: 'AUTO_WASM_REQUIRED' });
+  };
+  await assert.rejects(
+    () => providers.recoverNames({}),
+    (err) => err?.code === 'AUTO_WASM_REQUIRED',
+  );
+
+  // Without a live scanProgram backend, runAutoOverview returns null cleanly;
+  // with a live backend and file it proceeds even when app.program is null (restored summary only).
+  app.program = null;
+  app.autoReport = null;
+  app.sampleOpen = false;
+  assert.equal(await providers.runAutoOverview({}), null);
+
+  app.backend.file = new Blob([new Uint8Array(64)]);
+  const programStop = Object.assign(new Error('fixture stopped at the program scan'), { code: 'AUTO_WASM_REQUIRED' });
+  let scannedProgram = 0;
+  app.ensureFunctions = async () => app.symbols;
+  app.backend.valueShapes = async () => null;
+  app.backend.strings = async () => [];
+  app.backend.scanProgram = async (regionId, _progress, options) => {
+    assert.equal(regionId, 'r1');
+    assert.equal(options?.autoWasm, true);
+    scannedProgram++;
+    throw programStop;
+  };
+  await assert.rejects(() => providers.runAutoOverview({}), (err) => err === programStop);
+  assert.equal(scannedProgram, 1);
+});
+
+test('background Results overview never overwrites a manual report that completed during its wait', async () => {
+  const { investigationServiceFor } = await import('../js/analysis/investigation-service.js');
+  let currentSlice = 0;
+  const fileInfo = { name: 'authored.bin' };
+  const fake = {
+    backend: { gen: 1, file: { size: 64 }, scanProgram() {} },
+    store: { get: (k) => ({ fileInfo, sliceIndex: currentSlice, regions: [{ size: 64n }] })[k] },
+    symbols: { gen: 1 },
+  };
+  let writes = 0;
+  fake.persistAnalysisSession = () => { writes++; };
+  const service = investigationServiceFor(fake);
+  const background = { report: { kind: 'background' }, context: { region: { id: 'text' } }, snapshotId: 'background' };
+  const manual = { report: { kind: 'manual' }, snapshotId: 'manual' };
+  for (const replaced of ['manual', 'slice', 'no-change']) {
+    currentSlice = 0;
+    fake.autoReport = null;
+    let enter, complete;
+    const entered = new Promise(resolve => { enter = resolve; });
+    service.overview = () => new Promise(resolve => { complete = resolve; enter(); });
+    const pending = App.prototype._buildV6AutoProviders.call(fake, 1, 0).runAutoOverview({});
+    await entered;
+    if (replaced === 'manual') fake.autoReport = manual;
+    if (replaced === 'slice') currentSlice = 1;
+    complete(background);
+    const actual = await pending;
+    if (replaced === 'no-change') {
+      assert.equal(actual?.ready, true);
+      assert.strictEqual(fake.autoReport?.report, background.report);
+      assert.equal(writes, 1);
+    } else {
+      assert.equal(actual, null);
+      assert.strictEqual(fake.autoReport, replaced === 'manual' ? manual : null);
+      assert.equal(writes, 0);
+    }
+  }
+});

@@ -133,6 +133,11 @@ async function run() {
       app.setLanguage('ja');
       app.setExplain(true);
       app.setTextSize('m');
+      const scale = () => {
+        const css = getComputedStyle(document.documentElement);
+        return { code: parseFloat(css.getPropertyValue('--code-size')), line: parseFloat(css.getPropertyValue('--line-h')) };
+      };
+      const medium = scale();
       const initialOpenLabel = document.querySelector('#btn-open-2')?.textContent || '';
 
       const exported = await app.exportProjectFile();
@@ -152,7 +157,7 @@ async function run() {
         activeLanguage: i18n.lang(),
         openLabel: document.querySelector('#btn-open-2')?.textContent || '',
         expectedOpenLabel: i18n.t('btn.open'),
-        initialOpenLabel,
+        initialOpenLabel, medium, xl: scale(),
         explainAria: document.querySelector('#btn-explain')?.getAttribute('aria-pressed'),
         viewerShowNotes: app.viewer.showNotes,
         withNotes: root.classList.contains('with-notes'),
@@ -182,6 +187,8 @@ async function run() {
     assert.equal(result.valid.withNotes, false);
     assert.equal(result.valid.sizeXl, true);
     assert.deepEqual(result.valid.otherSizes, []);
+    assert.ok(result.valid.xl.code > result.valid.medium.code, 'XL must increase actual code font size');
+    assert.ok(result.valid.xl.line > result.valid.medium.line, 'XL must increase actual disassembly line height');
 
     assert.deepEqual(result.invalid.prefs, { language: 'en', explain: false, textSize: 'xl' });
     assert.equal(result.invalid.activeLanguage, 'en');

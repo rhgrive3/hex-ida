@@ -635,6 +635,9 @@ function projectArm64FpBitcopy(node, context, inst, setBasic, primaryOutput, inp
     inst.extra.compatSource = 'exact-arm64-fp-bitcopy-mov';
   } else {
     inst.extra.bitcopy = true;
+    if (srcIsFp !== dstIsFp && (widthBits === 32 || widthBits === 64)) {
+      inst.extra.scalarFpBitcopy = srcIsFp ? 'toInteger' : 'toFloat';
+    }
     inst.extra.compatSource = 'exact-arm64-fp-bitcopy-transfer';
   }
   return true;
@@ -718,6 +721,22 @@ function deterministicIntrinsicProjection(node, context, inst, setBasic, primary
       inst.extra.compatSource = 'exact-machine-bitfield-metadata';
       return true;
     }
+  }
+  if (op === 'a64-bfm' && inputValues.length === 2) {
+    const { alias, immr, imms, wmask } = operationMetadata(node);
+    const bits = primaryOutput?.bits;
+    if (alias !== 'bfi' || (bits !== 32 && bits !== 64) ||
+        !inputValues.every(v => v.bits === bits) ||
+        !Number.isSafeInteger(immr) || !Number.isSafeInteger(imms) ||
+        immr <= 0 || immr >= bits || imms < 0 || imms >= immr) return false;
+    const lsb = bits - immr, width = imms + 1;
+    if (safeBigInt(wmask) !== ((1n << BigInt(width)) - 1n) << BigInt(lsb)) return false;
+    setBasic(V1_OP.BFI, 'insert');
+    inst.extra.lsb = lsb;
+    inst.extra.width = width;
+    inst.extra.bitfieldKind = alias;
+    inst.extra.compatSource = 'exact-machine-bitfield-metadata';
+    return true;
   }
   if (op === 'insert-bits' && inputValues.length >= 2) {
     setBasic(V1_OP.BFI, 'insert');
@@ -834,6 +853,46 @@ function projectVectorBits(node, context, inst, setBasic, inputValues, outputVal
   inst.extra.intrinsic = intrinsic;
   inst.extra.compatSource = 'vector-bits';
   for (const state of intrinsic.stateWrites || []) clearPhysicalState(state, context);
+  return true;
+}
+
+// Ordinary AdvSIMD signed lane extraction has already selected the lane in
+// the machine IR. Reapply neither the lane index nor the physical register.
+function projectIntegerLaneArithmetic(node, context, inst, setBasic, inputs, outputs) {
+  const operation = context.architectureHints?.integerLaneOp;
+  const signedMove = operation === 'signed-move';
+  const plainMove = operation === 'plain-move';
+  if (!signedMove && !plainMove && operation !== 'negate') return false;
+  const fx = node.intrinsic, meta = operationMetadata(node);
+  if (fx?.determinism !== 'deterministic' ||
+      fx.memoryRead?.scope !== 'none' || fx.memoryWrite?.scope !== 'none' || fx.controlEffects?.length !== 0 ||
+      inputs.length !== 1 || outputs.length !== 1 || node.inputs.length !== 1 || node.outputs.length !== 1 ||
+      fx.inputs?.length !== 1 || fx.outputs?.length !== 1 || fx.inputs[0] !== node.inputs[0] ||
+      fx.outputs[0] !== node.outputs[0]) return false;
+  const src = inputs[0], dst = outputs[0], lane = meta.laneWidthBits, width = dst.bits;
+  if (signedMove || plainMove) {
+    if (src.bits !== lane || meta.destinationWidthBits !== width ||
+        src.machineType?.kind !== 'bitvector' || dst.machineType?.kind !== 'bitvector' ||
+        !Number.isInteger(meta.sourceLane) || meta.sourceLane < 0 || meta.sourceLane >= 128 / lane) return false;
+    if (signedMove) {
+      if (meta.extension !== 'sign' ||
+          !(width === 64 && [8,16,32].includes(lane) || width === 32 && [8,16].includes(lane))) return false;
+      setBasic(V1_OP.UN, `__hex_smov_${lane}_${width}`);
+    } else {
+      if (meta.extension !== 'zero-or-bitcopy' ||
+          !(width === 64 && lane === 64 || width === 32 && [8,16,32].includes(lane))) return false;
+      setBasic(V1_OP.UN, `__hex_umov_${lane}_${width}`);
+    }
+  } else {
+    if (![64,128].includes(width) || src.bits !== width || ![8,16,32,64].includes(lane) ||
+        meta.laneCount !== width / lane || meta.sourceElementKind !== 'bitvector' ||
+        meta.resultElementKind !== 'bitvector' || meta.destinationSemantics !== 'replace' ||
+        meta.saturation !== false || meta.floating !== false || meta.laneSemantics !== 'fixed-width') return false;
+    setBasic(V1_OP.UN, `__hex_neg_lanes_${width}_${lane}`);
+  }
+  inst.extra.compatSource = 'signed-vector-lanes';
+  inst.extra.intrinsic = fx;
+  for (const state of fx.stateWrites || []) clearPhysicalState(state,context);
   return true;
 }
 
@@ -1223,6 +1282,15 @@ export function projectNode(node, context) {
       break;
     }
     case 'zext': {
+      // AArch64 W-write is a hardware boundary, not a type hint. Legacy MOV
+      // elision otherwise loses the modulo-32 result when the next X use is
+      // inlined (e.g. add w0,...; add x0,...).
+      if (context.laneGpMove && context.architectureHints?.registerView === 'zero-extend-32-to-64' &&
+          node.inputs.length === 1 && node.outputs.length === 1 &&
+          inputValues[0]?.bits === 32 && primaryOutput?.bits === 64) {
+        setBasic(V1_OP.UN, '__hex_arm64_w_to_x');
+        break;
+      }
       setBasic(V1_OP.MOV, 'zext');
       inst.extra.castKind = 'zext';
       inst.extra.sourceBits = Number(attrs.fromBits ?? opMeta.fromBits ?? inputValues[0]?.bits ?? 0) || null;
@@ -1230,6 +1298,14 @@ export function projectNode(node, context) {
       break;
     }
     case 'trunc': {
+      // A W consumer reads only the low half of a prior X result. Truncating
+      // after its operation instead is wrong for right shifts and compares.
+      if (context.laneGpMove && context.architectureHints?.registerView === 'low-32-of-64' &&
+          node.inputs.length === 1 && node.outputs.length === 1 &&
+          inputValues[0]?.bits === 64 && primaryOutput?.bits === 32) {
+        setBasic(V1_OP.UN, '__hex_arm64_x_to_w');
+        break;
+      }
       setBasic(V1_OP.MOV, 'trunc');
       inst.extra.castKind = 'trunc';
       inst.extra.sourceBits = Number(attrs.fromBits ?? opMeta.fromBits ?? inputValues[0]?.bits ?? 0) || null;
@@ -1242,12 +1318,21 @@ export function projectNode(node, context) {
       inst.extra.sourceBits = Number(attrs.fromBits ?? opMeta.fromBits ?? inputValues[0]?.bits ?? 0) || null;
       inst.extra.targetBits = Number(attrs.toBits ?? opMeta.toBits ?? primaryOutput?.bits ?? 0) || null;
       break;
-    case 'extract':
+    case 'extract': {
+      // A packed lane is not bit zero. The legacy bit_extract helper accepts
+      // only uint64, so a verified high lane needs the full vector input.
+      const lane = context.architectureHints?.packedLane;
+      if (lane && inputValues.length === 1 && inputValues[0].bits === lane.sourceWidth &&
+          primaryOutput?.machineType?.kind === 'bitvector' && primaryOutput?.bits === lane.width) {
+        setBasic(V1_OP.UN, `__hex_lane_${lane.width}_${lane.index}`);
+        break;
+      }
       setBasic(V1_OP.BFX, 'extract');
       inst.extra.lsb = attrs.lsb ?? attrs.offset ?? opMeta.lsb ?? opMeta.bit ?? null;
       inst.extra.width = attrs.width ?? attrs.fieldWidth ?? opMeta.width ?? opMeta.fieldWidth ?? primaryOutput?.bits ?? null;
       inst.extra.signed = attrs.signed === true || opMeta.signed === true;
       break;
+    }
     case 'insert':
       setBasic(V1_OP.BFI, 'insert');
       inst.extra.lsb = attrs.lsb ?? attrs.offset ?? opMeta.lsb ?? null;
@@ -1663,6 +1748,7 @@ export function projectNode(node, context) {
       } else if (undefinedResult != null
           || (!deterministicIntrinsicProjection(node, context, inst, setBasic, primaryOutput, inputValues)
               && !projectVectorBits(node, context, inst, setBasic, inputValues, outputValues, prefixInstructions)
+              && !projectIntegerLaneArithmetic(node, context, inst, setBasic, inputValues, outputValues)
               && !scalarFpIntrinsicProjection(node, context, inst, setBasic, inputValues, outputValues, representedExtraValueIds))) {
         setBasic(V1_OP.CLOBBER, null);
         inst.extra.intrinsic = node.intrinsic;

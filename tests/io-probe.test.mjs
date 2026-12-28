@@ -7,7 +7,10 @@ import { wasmDecodeArm64Batch } from '../js/core/hex-engine-bridge.js';
 import { lang, setLang } from '../js/i18n.js';
 import { resetAppRuntime, traceAppFunction } from '../js/runtime/app-runtime.js';
 import { buildSampleBinary } from '../js/sample.js';
-import { probeFunction, summarize, arityFromPseudocode, asReturnInt, inputVectors } from '../js/analysis/io-probe.js';
+import {
+  probeFunction, summarize, arityFromPseudocode, asReturnInt, inputVectors,
+  parseRuntimeInputs, observedRuntimeInputs, runtimeStopInfo, formatRuntimeWord,
+} from '../js/analysis/io-probe.js';
 
 const traceOf = (fn, extra = {}) => async (_app, _addr, { args }) => {
   if (extra.throwOn && extra.throwOn(args)) throw Object.assign(new Error('boom'), { code: 'emulator-fault' });
@@ -58,6 +61,27 @@ test('REG-RUNTIME-STOP-CODE: Test inputs runs the bundled Mach-O _add in either 
       assert.deepEqual(rows[1].args, [1n, 2n]);
       assert.deepEqual(rows.map(r => r.out), [0n, 3n, 7n, 13n, 4n, 107n], language);
       assert.ok(rows.every(r => r.stop === 'return'));
+      const defaults = await traceAppFunction(app, address);
+      const actual = observedRuntimeInputs(defaults);
+      assert.equal(actual.syntheticArg0, true);
+      assert.deepEqual(actual.args, [0x600000001000n]);
+      assert.equal(formatRuntimeWord(defaults.observation.returnValue), '0x1000');
+      const { rows:custom } = await probeFunction(app, address, {
+        ...options, customInputs: parseRuntimeInputs('0x22, -3\n0 0\n18446744073709551615 3\n-9223372036854775808 2'),
+      });
+      assert.deepEqual(custom.map(r => r.actual.args), [
+        [34n, 0xFFFFFFFFFFFFFFFDn], [0n, 0n], [0xFFFFFFFFFFFFFFFFn, 3n], [0x8000000000000000n, 2n],
+      ]);
+      assert.deepEqual(custom.map(r => formatRuntimeWord(r.rawOut)), ['0x1f', '0x0', '0x2', '0x2']);
+      assert.equal(custom[0].actual.syntheticArg0, false);
+      const { rows:single } = await probeFunction(app, address, { ...options, arity:1 });
+      const negative = single.find(row => row.args[0] === -1n);
+      assert.equal(formatRuntimeWord(negative.rawOut), '0xffffffff');
+      assert.equal(negative.out, -1n, 'signed interpretation is different from the x0 witness');
+      const { rows:[zeroArity] } = await probeFunction(app, address, { ...options, arity:0 });
+      assert.deepEqual(zeroArity.args, []);
+      assert.deepEqual(zeroArity.actual, { args:[0x600000001000n], syntheticArg0:true });
+      assert.equal(formatRuntimeWord(zeroArity.rawOut), '0x1000');
       const limited = await probeFunction(app, address, { ...options, maxSteps: 1 });
       assert.equal(limited.rows.length, rows.length);
       assert.ok(limited.rows.every(r => r.stop === 'timeout' && r.out === null), language);
@@ -123,4 +147,60 @@ test('renderRuntimeTab isolates ioRun task scope and guards against fileLoading'
   const productBase = fs.readFileSync(new URL('../js/ui/product-base.js', import.meta.url), 'utf8');
   assert.match(productBase, /const runScope = createChildTaskScope\(routeSignal\);\s*\n\s*const ioScope = createChildTaskScope\(routeSignal\);/);
   assert.match(productBase, /ioRun\.addEventListener\('click',\s*async\s*\(\)\s*=>\s*\{\s*\n\s*if\s*\(guardFileLoading\(app\)\)\s*return;\s*\n\s*ioRun\.disabled = true;\s*\n\s*const ioSignal = ioScope\.spawn\('io-probe-replaced'\);/);
+});
+
+test('custom runtime integers keep their requested precision and reject ambiguous input', () => {
+  assert.deepEqual(parseRuntimeInputs(''), []);
+  assert.deepEqual(parseRuntimeInputs('0x22, -3\n+0xFF -0x8000000000000000\n18446744073709551615'),
+    [[34n, -3n], [255n, -9223372036854775808n], [18446744073709551615n]]);
+  for (const value of ['1,,,2', '1,', '1+2', '1e3', 'NaN', '3.14', '0x',
+    '-9223372036854775809', '18446744073709551616', '1 2 3 4 5',
+    '1\n2\n3\n4\n5', '0'.repeat(385), null, {}, 1]) {
+    assert.equal(parseRuntimeInputs(value), null, JSON.stringify(value));
+  }
+  assert.equal(formatRuntimeWord(-1n), '0xffffffffffffffff');
+  assert.equal(formatRuntimeWord('not evidence'), '—');
+  assert.equal(formatRuntimeWord(''), '—');
+  assert.equal(formatRuntimeWord('-0x1'), '—');
+  assert.equal(observedRuntimeInputs({ evidence: [{ input: { args: [0n] } }] }), null);
+  assert.deepEqual(runtimeStopInfo({ stop: { kind:'exception', code:'memory-fault', message:'Not mapped' } }),
+    { kind:'exception', code:'memory-fault', detail:'Not mapped' });
+});
+
+test('custom probe does not publish a bogus return value on a stopped observation', async () => {
+  const inputs = parseRuntimeInputs('13');
+  const { rows } = await probeFunction({}, 0n, { customInputs:inputs,
+    trace: async (_app, _addr, opts) => {
+      assert.deepEqual(opts.args, [13n]);
+      assert.equal(opts.objectAsArg0, false);
+      return { observation: { returnValue:99n, stop:{ kind:'exception', code:'cpu-fault', message:'Stopped' } } };
+    },
+  });
+  assert.equal(rows[0].rawOut, null);
+  assert.equal(rows[0].out, null);
+  assert.equal(rows[0].actual, null);
+  assert.equal(rows[0].code, 'cpu-fault');
+  assert.equal(rows[0].detail, 'Stopped');
+});
+
+test('aborting a custom input sequence never runs the next row', async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const { rows } = await probeFunction({}, 0n, {
+    signal: controller.signal, customInputs: parseRuntimeInputs('1\n2\n3'),
+    trace: async () => {
+      calls++;
+      controller.abort();
+      throw new DOMException('cancelled', 'AbortError');
+    },
+  });
+  assert.equal(calls, 1);
+  assert.deepEqual(rows, []);
+});
+
+test('probe table uses raw x0 and canonical defaults as well as custom values', () => {
+  const productBase = fs.readFileSync(new URL('../js/ui/product-base.js', import.meta.url), 'utf8');
+  assert.match(productBase, /const output = h\('td', 'mono', formatRuntimeWord\(r.rawOut\)\)/);
+  assert.match(productBase, /if \(r.actual\) \{\s+const synthetic = !customInputs && r.args.length === 0 && r.actual.syntheticArg0/);
+  assert.match(productBase, /!customInputs && r.out != null.*[\s\S]+?Signed view:/);
 });

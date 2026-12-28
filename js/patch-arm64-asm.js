@@ -19,6 +19,8 @@
  *   { words: number[], lines: string[] } — one 32-bit word per line
  */
 
+import { moviImmediate } from './ui/explain/arm64-operands.js';
+
 export const CONDS = Object.freeze(['eq', 'ne', 'cs', 'cc', 'mi', 'pl', 'vs', 'vc', 'hi', 'ls', 'ge', 'lt', 'gt', 'le', 'al', 'nv']);
 const COND_ALIASES = Object.freeze({ hs: 'cs', lo: 'cc' });
 
@@ -446,7 +448,21 @@ function loadStorePair(mn, ops) {
 }
 
 /* Scalar floating-point forms in the manual, synchronous patch editor. */
-const SCALAR_FP = ['fmov', 'fadd', 'fmul', 'fcmp', 'scvtf', 'fcvtzs'];
+const FP_BIN = Object.freeze({ fmul: 0, fdiv: 1, fadd: 2, fsub: 3, fmax: 4, fmin: 5, fmaxnm: 6, fminnm: 7, fnmul: 8 });
+const FP_UNARY = Object.freeze({ fabs: 1, fneg: 2, fsqrt: 3, frintn: 8, frintp: 9, frintm: 10, frintz: 11, frinta: 12, frintx: 14, frinti: 15 });
+const FP_FUSED = Object.freeze({ fmadd: 0, fmsub: 0x8000, fnmadd: 0x200000, fnmsub: 0x208000 });
+// Ordinary whole-register AdvSIMD forms. The second base is the optional FP16 encoding;
+// indexed lanes use different opcodes and must not silently take this path.
+const VEC_FP = Object.freeze({
+  fmul:[0x2e20dc00,0x2e401c00], fadd:[0x0e20d400,0x0e401400], fdiv:[0x2e20fc00,0x2e403c00],
+  fsub:[0x0ea0d400,0x0ec01400], fmax:[0x0e20f400,0x0e403400], fmin:[0x0ea0f400,0x0ec03400],
+  fmaxnm:[0x0e20c400,0x0e400400], fminnm:[0x0ea0c400,0x0ec00400],
+  fmla:[0x0e20cc00,0x0e400c00], fmls:[0x0ea0cc00,0x0ec00c00],
+  fabs:[0x0ea0f800,0x0ef8f800], fneg:[0x2ea0f800,0x2ef8f800], fsqrt:[0x2ea1f800,0x2ef9f800],
+});
+const GP_ROUNDED = Object.freeze({ fcvtns:0, fcvtnu:1, fcvtas:4, fcvtau:5, fcvtps:8, fcvtpu:9, fcvtms:16, fcvtmu:17 });
+const GPR_UNARY = Object.freeze({ rbit: 0, rev16: 1, rev32: 2, rev: 2, clz: 4, cls: 5 });
+const SCALAR_FP = ['fmov', 'fcmp', 'fcmpe', 'scvtf', 'ucvtf', 'fcvtzs', 'fcvtzu', 'fcsel', 'fcvt', ...Object.keys(FP_BIN), ...Object.keys(FP_FUSED), ...Object.keys(FP_UNARY)];
 
 // REG-SCALAR-FP (tests/patch-studio-assembler.test.mjs): #1.0 has imm8
 // 0x70. Match the exact decimal spelling of VFPExpandImm values so e.g.
@@ -464,24 +480,36 @@ function fpImmediate(text) {
 }
 
 function scalarFP(mn, ops, line) {
-  const arithmetic = mn === 'fadd' || mn === 'fmul';
-  const convert = mn === 'scvtf' || mn === 'fcvtzs';
-  const count = arithmetic ? arity(mn, ops, 3) : convert ? arity(mn, ops, 2, 3) : arity(mn, ops, 2);
+  const binary = Object.hasOwn(FP_BIN, mn);
+  const unary = Object.hasOwn(FP_UNARY, mn);
+  const fused = Object.hasOwn(FP_FUSED, mn);
+  const convert = ['scvtf','ucvtf','fcvtzs','fcvtzu'].includes(mn);
+  const count = fused || mn === 'fcsel' ? arity(mn, ops, 4) : binary ? arity(mn, ops, 3) : convert ? arity(mn, ops, 2, 3) : arity(mn, ops, 2);
   if (count) return count;
-  const [d, n, m] = ops.map(op => {
+  const [d, n, m, a] = ops.map(op => {
     const r = fpr(op);
-    return r && (r.bits === 32 || r.bits === 64) ? r : null;
+    return r && (r.bits === 32 || r.bits === 64 || (r.bits === 16 && (binary || unary || fused || mn === 'fcsel' || mn === 'fcvt'))) ? r : null;
   });
-  const invalid = () => fail(`${mn} のレジスタの種類・幅または即値が正しくありません。S または D レジスタを使用してください。`,
-    `${mn}: invalid register type, width or immediate. Use scalar S or D registers.`);
-  if (arithmetic) {
-    if (!sameWidth(d, n, m)) return invalid();
-    return one((mn === 'fadd' ? 0x1e202800 : 0x1e200800) | (sf(d) << 22) | (m.num << 16) | (n.num << 5) | d.num, line);
+  const invalid = () => fail(mn + ' のレジスタの種類・幅または即値が正しくありません。',
+    mn + ': invalid register type, width, condition or immediate.');
+  const type = r => r.bits === 16 ? 3 : sf(r);
+  if (binary || unary || fused || mn === 'fcsel') {
+    if (!(unary ? sameWidth(d, n) : fused ? sameWidth(d, n, m, a) : sameWidth(d, n, m))) return invalid();
+    const regs = (type(d) << 22) | (n.num << 5) | d.num;
+    if (unary) return one(0x1e204000 | (FP_UNARY[mn] << 15) | regs, line);
+    if (binary) return one(0x1e200800 | (FP_BIN[mn] << 12) | (m.num << 16) | regs, line);
+    if (fused) return one(0x1f000000 | FP_FUSED[mn] | (m.num << 16) | (a.num << 10) | regs, line);
+    const cond = condIndex(ops[3].text);
+    return cond < 0 ? invalid() : one(0x1e200c00 | (m.num << 16) | (cond << 12) | regs, line);
   }
-  if (mn === 'fcmp') {
+  if (mn === 'fcvt') {
+    if (!d || !n || d.bits === n.bits) return invalid();
+    return one(0x1e224000 | (type(n) << 22) | (type(d) << 15) | (n.num << 5) | d.num, line);
+  }
+  if (mn === 'fcmp' || mn === 'fcmpe') {
     const zero = /^#0+\.0+$/.test(ops[1].text);
     if (!d || (!zero && !sameWidth(d, n))) return invalid();
-    return one(0x1e202000 | (sf(d) << 22) | (zero ? 8 : n.num << 16) | (d.num << 5), line);
+    return one(0x1e202000 | (mn === 'fcmpe' ? 16 : 0) | (sf(d) << 22) | (zero ? 8 : n.num << 16) | (d.num << 5), line);
   }
   if (mn === 'fmov') {
     if (sameWidth(d, n)) return one(0x1e204000 | (sf(d) << 22) | (n.num << 5) | d.num, line);
@@ -495,7 +523,8 @@ function scalarFP(mn, ops, line) {
     if (!sameWidth(d || n, gp)) return invalid();
     return one((d ? 0x1e270000 : 0x1e260000) | (sf(gp) << 31) | (sf(gp) << 22) | (ops[1].num << 5) | ops[0].num, line);
   }
-  const toFloat = mn === 'scvtf';
+  const toFloat = mn === 'scvtf' || mn === 'ucvtf';
+  const unsigned = mn === 'ucvtf' || mn === 'fcvtzu';
   const fp = toFloat ? d : n;
   const gp = regZ(ops[toFloat ? 1 : 0]);
   if (!fp || (!gp && !sameWidth(d, n))) return invalid();
@@ -505,12 +534,13 @@ function scalarFP(mn, ops, line) {
   if (scaled && (scale == null || scale < 1n || scale > BigInt(width))) return invalid();
   const regs = (ops[1].num << 5) | ops[0].num;
   if (!gp) {
-    if (scaled) return one((toFloat ? 0x5f00e400 : 0x5f00fc00) | ((width * 2 - Number(scale)) << 16) | regs, line);
-    return one((toFloat ? 0x5e21d800 : 0x5ea1b800) | (sf(fp) << 22) | regs, line);
+    const u = unsigned ? 0x20000000 : 0;
+    if (scaled) return one((toFloat ? 0x5f00e400 : 0x5f00fc00) | u | ((width * 2 - Number(scale)) << 16) | regs, line);
+    return one((toFloat ? 0x5e21d800 : 0x5ea1b800) | u | (sf(fp) << 22) | regs, line);
   }
   const base = toFloat ? 0x1e020000 : 0x1e180000;
   const fraction = scaled ? ((64 - Number(scale)) << 10) : (1 << 21);
-  return one(base | (sf(gp) << 31) | (sf(fp) << 22) | fraction | regs, line);
+  return one(base | (unsigned ? 1 << 16 : 0) | (sf(gp) << 31) | (sf(fp) << 22) | fraction | regs, line);
 }
 
 /* ── fixed system words ──────────────────────────────────────── */
@@ -541,9 +571,39 @@ export function encodeArm64Extended(mnRaw, ops, at, ctx = {}, line = '') {
   const mn = String(mnRaw || '').toLowerCase();
   const pc = BigInt.asUintN(64, BigInt(at ?? 0n));
   let e;
+  if (mn === 'movi') {
+    if ((e = arity(mn, ops, 2))) return e;
+    const info = moviImmediate(ops[0], ops[1]);
+    if (!info) return fail('movi のレーン幅・即値・シフトが正しくありません。', 'movi: invalid arrangement, immediate or shift.');
+    return one(0x0f000400 | (info.q << 30) | (info.op << 29) | (info.cmode << 12) |
+      ((info.imm8 >> 5) << 16) | ((info.imm8 & 31) << 5) | ops[0].num, line);
+  }
   const shiftAllowed = ADDSUB[mn] || LOGIC[mn] || mn === 'cmp' || mn === 'cmn' || mn === 'neg' || mn === 'negs' || mn === 'tst' || mn === 'mvn' || mn === 'movk' || LS_MNEMONICS.has(mn);
   if (!shiftAllowed && (e = rejectShift(mn, ...ops))) return e;
 
+  if (Object.hasOwn(GPR_UNARY, mn)) {
+    if ((e = arity(mn, ops, 2))) return e;
+    const d = regZ(ops[0]), n = regZ(ops[1]);
+    if (!sameWidth(d, n) || (mn === 'rev32' && d.bits !== 64)) return widthMismatch(mn);
+    const opc = mn === 'rev' && d.bits === 64 ? 3 : GPR_UNARY[mn];
+    return one(0x5ac00000 | (sf(d) << 31) | (opc << 10) | (n.num << 5) | d.num, line);
+  }
+  if (Object.hasOwn(VEC_FP, mn) && (ops[0]?.cls === 'vec' || mn === 'fmla' || mn === 'fmls')) {
+    const unary = Object.hasOwn(FP_UNARY, mn);
+    if ((e = arity(mn, ops, unary ? 2 : 3))) return e;
+    const [d,n,m] = ops, arr = d.arr;
+    if (!['4h','8h','2s','4s','2d'].includes(arr) || !ops.every(r => r.cls === 'vec' && r.arr === arr))
+      return fail('同じ要素構成のベクトルを指定してください。', 'Use vectors with the same floating-point arrangement.');
+    const base = VEC_FP[mn][arr.endsWith('h') ? 1 : 0];
+    return one(base | (['8h','4s','2d'].includes(arr) ? 1 << 30 : 0) | (arr === '2d' ? 1 << 22 : 0)
+      | (unary ? 0 : m.num << 16) | (n.num << 5) | d.num, line);
+  }
+  if (Object.hasOwn(GP_ROUNDED, mn)) {
+    if ((e = arity(mn, ops, 2))) return e;
+    const d = regZ(ops[0]), n = fpr(ops[1]);
+    if (!d || !n || ![16,32,64].includes(n.bits)) return fail('整数と小数レジスタを指定してください。', 'Expected an integer destination and floating-point source.');
+    return one(0x1e200000 | (GP_ROUNDED[mn] << 16) | (sf(d) << 31) | ((n.bits === 16 ? 3 : sf(n)) << 22) | (n.num << 5) | d.num, line);
+  }
   if (SCALAR_FP.includes(mn)) return scalarFP(mn, ops, line);
   if (mn === '.word' || mn === '.inst' || mn === '.long') {
     if ((e = arity(mn, ops, 1))) return e;
@@ -789,7 +849,7 @@ export const ARM64_PATCH_MNEMONICS = Object.freeze([
   'add', 'adds', 'sub', 'subs', 'cmp', 'cmn', 'neg', 'negs', 'and', 'ands', 'orr', 'orn', 'eor', 'eon', 'bic', 'bics', 'tst', 'mvn',
   'lsl', 'lsr', 'asr', 'ror', 'uxtb', 'uxth', 'sxtb', 'sxth', 'sxtw', 'ubfx', 'sbfx', 'bfi', 'bfxil', 'ubfiz', 'sbfiz', 'bfc',
   'csel', 'csinc', 'csinv', 'csneg', 'cset', 'csetm', 'cinc', 'cinv', 'cneg', 'ccmp', 'ccmn',
-  ...SCALAR_FP,
+  ...SCALAR_FP, ...Object.keys(GP_ROUNDED), 'fmla', 'fmls', ...Object.keys(GPR_UNARY), 'movi',
   'mul', 'madd', 'msub', 'mneg', 'smull', 'umull', 'smulh', 'umulh', 'sdiv', 'udiv',
   'ldr', 'str', 'ldrb', 'strb', 'ldrh', 'strh', 'ldrsb', 'ldrsh', 'ldrsw', 'ldur', 'stur', 'ldp', 'stp', 'ldpsw',
   'adr', 'adrp', 'svc', 'udf', 'dmb', 'dsb', 'isb', 'paciasp', 'pacibsp', 'autiasp', 'autibsp', 'retaa', 'retab', '.inst',

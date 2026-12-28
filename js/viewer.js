@@ -154,6 +154,8 @@ export class CodeViewer {
     this.windowRows = 0;
     this.baseRow = 0;
     this._settledScrollTop = 0;
+    this._observedViewportHeight = 0;
+    this._observedLineHeight = 0;
     this.rowH = 24;
     this.pool = [];
     this.selAnchor = -1;
@@ -190,17 +192,22 @@ export class CodeViewer {
     this._bindPointer();
     this.measure();
     if (typeof ResizeObserver === 'function' && this.vp.nodeType === 1) {
-      let previousHeight = 0;
       this.sizeObserver = new ResizeObserver(() => {
         if (this.disposed) return;
         const height = this.vp.clientHeight;
-        const oldHeight = previousHeight;
-        previousHeight = height;
+        const oldHeight = this._observedViewportHeight;
+        const oldLineHeight = this._observedLineHeight;
+        this._observedViewportHeight = height;
         if (!height) return;
+        const lineHeight = this._observedLineHeight = this._styleLineHeight();
         if (this.mode === 'hex' && this._wordCount() !== this.wordsPerLine) this.measure();
         // Docking the assistant can add a toolbar above the listing. Preserve
-        // a visible selection, without following an off-screen selection.
-        if (this.mode === 'asm' && height < oldHeight && this.selectedRow >= 0) {
+        // a visible selection on ordinary shrinks, but not during a change
+        // in ASM row geometry: measure() owns the viewport anchor then.
+        // Compare CSS, applied metrics, and the prior observed metrics so
+        // neither callback ordering scrolls using mixed row geometries.
+        if (this.mode === 'asm' && height < oldHeight && this.selectedRow >= 0
+          && lineHeight === this.rowH && lineHeight === oldLineHeight) {
           const offset = Number(toRowBig(this.selectedRow) - toRowBig(this.topRow()));
           if (offset >= this.visibleRows() && offset < Math.ceil(oldHeight / this.rowH)) this.revealRow(this.selectedRow);
         }
@@ -263,15 +270,23 @@ export class CodeViewer {
     if (this.isVariableAsm()) return this.architectureId() === 'x86_64';
     return !!this.fixedInstructionSize() && supportsBeginnerInstructionNotes(this.architectureId());
   }
+  _styleLineHeight(root = uiRoot()) {
+    const cs = root && typeof getComputedStyle === 'function' ? getComputedStyle(root) : null;
+    return parseFloat(cs?.getPropertyValue('--line-h')) || 24;
+  }
   _applyRowHeight() {
     const root = uiRoot();
     this._notesLayout = this._notesLayoutFor();
     root?.classList?.toggle?.('with-notes', this._notesLayout);
-    const cs = root && typeof getComputedStyle === 'function' ? getComputedStyle(root) : null;
-    const line = parseFloat(cs?.getPropertyValue('--line-h')) || 24;
     // Explanations sit beside the instruction or in the selection panel.
     // Row geometry must already be correct before the shell is mounted.
-    const h = line;
+    const h = this._styleLineHeight(root);
+    // A font, mode, or region change can update CSS row metrics without a
+    // ResizeObserver delivery. Refresh the observed metric only at the same
+    // viewport height, and store the visual line height (not a Hex word).
+    if (h !== this._observedLineHeight && this._observedViewportHeight === this.vp.clientHeight) {
+      this._observedLineHeight = h;
+    }
     root?.style?.setProperty?.('--row-h', h + 'px');
     const words = this._wordCount();
     if (this.wordsPerLine !== words) this.lastTopRow = -1;
@@ -286,29 +301,35 @@ export class CodeViewer {
     return changed;
   }
   measure() {
-    const oldTop = this.mode === 'hex' && this.totalRows ? this.topRow() : null;
-    const heightChanged = this._applyRowHeight();
-    // PR #10210 (tests/ui/workbench-boundaries.browser.mjs): after a
-    // 900 → 899px resize, snapping 703px to row 31 (682px) hides the
-    // selected final instruction. Preserve the exact offset when the
-    // assembly rows have not changed size, even after manual scrolling.
-    this._recomputeWindow(oldTop == null && heightChanged);
-    if (oldTop != null) this.goToRow(oldTop, 'top');
+    // Capture logical position in the OLD geometry. A 22 -> 24px
+    // breakpoint otherwise reinterprets the same scrollTop as an earlier VA.
+    const oldTop = this.totalRows ? this.topRow() : null;
+    const oldOffset = Math.max(0, Number(this.vp.scrollTop) || 0) % this.rowH;
+    const changed = this._applyRowHeight();
+    this._recomputeWindow();
+    if (oldTop != null && (changed || this.mode === 'hex')) {
+      // Hex preserves its historical group realignment. Unchanged ASM height
+      // must not snap a freely scrolled listing to a row edge (#10210).
+      const offset = this.mode === 'hex' ? 0 : (oldOffset < this.rowH ? oldOffset : Math.max(0, this.rowH - 1));
+      this.goToRow(oldTop, 'top', offset);
+    }
   }
-  _recomputeWindow(keepPosition) {
+  _recomputeWindow() {
     const maxWindowRows = Math.max(1, Math.floor(WINDOW_PX / this.rowH));
-    const anchorAddress = keepPosition ? this.topAddress() : null;
-    const anchorRow = keepPosition && !this.isVariableAsm() ? this.topRow() : 0;
     const big = this._bigRows();
     this.windowRows = big ? maxWindowRows : Math.min(this.totalRows, maxWindowRows);
     this.maxBase = big ? Math.max(0, maxWindowRows - this.visibleRows()) : Math.max(0, this.totalRows - this.windowRows);
     this.baseRow = Math.min(this.baseRow, this.maxBase);
     const words = this.wordsPerLine || 1;
     this.rowsEl.style.height = (Math.ceil(this.windowRows / words) * words * this.rowH) + 'px';
-    if (keepPosition && this.totalRows) {
-      if (this.isVariableAsm() && anchorAddress != null) this._goToKnownVariableAddress(anchorAddress, 'top');
-      else this.goToRow(anchorRow, 'top');
-    } else this.invalidate();
+    // CSS breakpoints can expand the viewport before the debounced measure.
+    // Keep the old ASM anchor physically reachable using the larger of the
+    // old pixel extent and the new CSS line extent until measure remaps it.
+    // Do not anticipate row grouping in Hex, which is decided by JS.
+    this.rowsEl.style.minHeight = this.mode === 'asm' && this.windowRows > 0
+      ? 'min(' + WINDOW_PX + 'px, calc(' + this.windowRows + ' * var(--line-h, ' + this.rowH + 'px)))'
+      : '';
+    this.invalidate();
   }
 
   visibleRows() { return Math.max(1, Math.floor(this.vp.clientHeight / this.rowH)); }
@@ -410,7 +431,7 @@ export class CodeViewer {
       this._applyRowHeight();
       for (const el of this.pool) { el._note = null; el._fn = null; el._cls = null; }
     }
-    this._recomputeWindow(false);
+    this._recomputeWindow();
     this.invalidate();
     this.onRangeChange();
     if (region && this.mode === 'asm' && this.fixedInstructionSize() == null && region.disasm !== false) {
@@ -463,7 +484,7 @@ export class CodeViewer {
       if (mode === 'hex') {
         this._setTotalRows((this.region.size + 3n) / 4n);
         this.baseRow = 0;
-        this._recomputeWindow(false);
+        this._recomputeWindow();
         if (anchor != null) {
           const rel = BigInt(anchor) - this.region.vmAddr;
           if (rel >= 0n && rel < this.region.size) {
@@ -478,7 +499,7 @@ export class CodeViewer {
         const width = this.fixedInstructionSize();
         this._setTotalRows((this.region.size + BigInt(width - 1)) / BigInt(width));
         this.baseRow = 0;
-        this._recomputeWindow(false);
+        this._recomputeWindow();
         if (anchor != null) {
           const targetRow = this.rowOfAddress(anchor);
           if (targetRow != null) {
@@ -495,7 +516,7 @@ export class CodeViewer {
         this.totalRowsBig = BigInt(this.totalRows);
         this.pageRow = 0n;
         this.baseRow = 0;
-        this._recomputeWindow(false);
+        this._recomputeWindow();
         if (anchor != null) this._navigateVariable(anchor, { trusted:this.variableIndex.knownEntry(anchor) != null, where:'top' });
         else this._navigateVariable(this.region.vmAddr, { trusted:true, where:'top' });
       }
@@ -848,11 +869,11 @@ export class CodeViewer {
     return Number(bigMax(0n, bigMin(BigInt(this.totalRows - 1), parsed)));
   }
 
-  goToRow(row, where = 'third') {
+  goToRow(row, where = 'third', inset = 0) {
     if (!this.totalRows) return;
     const parsed = tryRowBig(row);
     if (parsed == null) return;
-    if (this._bigRows()) { this._goToRowPaged(parsed, where); return; }
+    if (this._bigRows()) { this._goToRowPaged(parsed, where, inset); return; }
     row = this.clampRow(parsed);
     const vpH = this.vp.clientHeight;
     let lead = 0;
@@ -865,7 +886,7 @@ export class CodeViewer {
       this.baseRow = Math.max(0, Math.min(this.maxBase, desiredBase));
     } else this.baseRow = 0;
     const local = row - row % (this.wordsPerLine || 1) - this.baseRow;
-    this._scrollToLocal(local * this.rowH - lead, windowPx, vpH);
+    this._scrollToLocal(local * this.rowH - lead + inset, windowPx, vpH);
   }
 
   _scrollToLocal(offset, windowPx, vpH) {
@@ -881,7 +902,7 @@ export class CodeViewer {
     this.invalidate();
   }
 
-  _goToRowPaged(row, where) {
+  _goToRowPaged(row, where, inset = 0) {
     const parsed = tryRowBig(row);
     if (parsed == null) return;
     const target = bigMax(0n, bigMin(this.totalRowsBig - 1n, parsed));
@@ -899,7 +920,7 @@ export class CodeViewer {
     this.baseRow = 0;
     const local = Number(target - target % BigInt(this.wordsPerLine || 1) - base);
     const windowPx = this.windowRows * this.rowH;
-    this._scrollToLocal(local * this.rowH - lead, windowPx, vpH);
+    this._scrollToLocal(local * this.rowH - lead + inset, windowPx, vpH);
   }
 
   _goToKnownVariableAddress(address, where = 'third') {
@@ -1029,7 +1050,7 @@ export class CodeViewer {
       const nextMarked = findVariableRow(this.variableRows, oldMarkedAddr);
       this.markedRow = nextMarked >= 0 ? nextMarked : -1;
     }
-    this._recomputeWindow(false);
+    this._recomputeWindow();
     if (oldAddress != null) this._goToKnownVariableAddress(oldAddress, 'top');
     this.invalidate();
   }

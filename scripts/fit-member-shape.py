@@ -33,7 +33,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 TABLE = ROOT / 'cpp/src/analysis/member_shape_table.hpp'
 FACTS = ('stores updates words calls width offset changed plusArg minusArg minusOne arguments '
-         'byFirst bySecond loads writes zeros global objectArg').split()
+         'byFirst bySecond loads writes zeros global objectArg element').split()
 FOLDS, NEGATIVES, LEAST = 6, 2000, .08
 TREE = dict(objective='binary', num_leaves=2, learning_rate=.07, n_estimators=300, min_child_samples=8, colsample_bytree=.6,
             subsample=.8, subsample_freq=1, reg_lambda=5, max_bin=24, verbosity=-1, n_jobs=1)

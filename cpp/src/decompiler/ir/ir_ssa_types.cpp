@@ -638,8 +638,10 @@ struct SsaSolverCtx {
       // ARM64-ABI-R2-C01: a 64-bit copy of x1 can itself be returned.
       // A STRB must not reduce that copy from 0x1234 to 0x34
       // (test_ir_ssa_types_native.cpp, test_narrow_store_of_copy).
+      // REG-NARROW-STORE-COMPUTED (#10223): the same holds for a computed value.
+      // `sub w9,w1,#255; strh w9,[x0]; lsr w10,w9,#16` printed a uint16_t whose
+      // high half was then always 0 (test_narrow_store_of_computed_value).
       if (is_store && is_scalar_int(access_ty) && access_ty.bit_width < source.width &&
-          (source.op == OP_PARAM || source.op == OP_CALLEE_SAVED || source.op == OP_COPY) &&
           source.reg_class == REG_CLASS_GP &&
           (value_read_wider(val, access_ty.bit_width) || value_in_call_snap(val))) {
         return;

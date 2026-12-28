@@ -25,6 +25,7 @@ constexpr U kMaxTokens = 48;
 constexpr U kMaxFormats = 12;
 
 struct Term { const uint8_t* text; U length, quantity; };
+constexpr U kUnrelated = 0xffffffffu;    // quantity of a word that only contains a label word
 struct Hit { U text, quantity; float weight; int8_t item, integer, real; uint8_t key; };
 static_assert(sizeof(Hit) == 16);
 struct Token { U at, length; bool ascii; };
@@ -85,14 +86,12 @@ struct Label {
     }
     split();
     // Prose mentions a quantity in passing; a caption or key names it.
+    // REG-MEMBER-CAMEL (tests/member-label-rank.test.mjs): "btnClearUpperLevel"
+    // counted as one word and was as clear a label as "Level", although
+    // "btn_clear_upper_level" was not. Count the words that split() found.
     U words = 0, wide = 0;
-    for (U i = 0; i < n;) {
-      if (text[i] >= 0x80) { ++wide; ++i; continue; }
-      U j = i;
-      while (j < n && letter(text[j])) ++j;
-      words += j - i >= 2;
-      i = j > i ? j : i + 1;
-    }
+    for (U i = 0; i < n; ++i) wide += text[i] >= 0x80;
+    for (U i = 0; i < token_count; ++i) words += tokens[i].ascii && tokens[i].length >= 2 && letter(text[tokens[i].at]);
     words += wide / 12;
     clarity = words <= 2 ? 1.f : words <= 3 ? .8f : words <= 6 ? .45f : .25f;
     return true;
@@ -116,6 +115,13 @@ struct Label {
       else ++j;
       i = j;
     }
+  }
+  // REG-MEMBER-COMPOUND (tests/member-label-rank.test.mjs): Japanese is written
+  // without spaces, so the bytes of "life" also occur in "rifle" and those of
+  // "mana" in "manners". Blank such words before looking for a quantity.
+  void hide(const Term& t) {
+    if (t.text[0] < 0x80) return;
+    for (U at; (at = find_bytes(text, length, t.text, t.length)) < length;) for (U k = 0; k < t.length; ++k) text[at + k] = ' ';
   }
   bool token_is(U i, const uint8_t* word, U n) const {
     return tokens[i].ascii && tokens[i].length == n && equal_fold(text + tokens[i].at, word, n);
@@ -171,7 +177,9 @@ int32_t match(U* data, U size) {
     Label label;
     if (!label.load(blob + text_rows[2*i], text_rows[2*i+1])) continue;
     const U first = count;
+    for (U t = 0; t < terms; ++t) if (term_rows[3*t+2] == kUnrelated) label.hide({blob + term_rows[3*t], term_rows[3*t+1], kUnrelated});
     for (U t = 0; t < terms; ++t) {
+      if (term_rows[3*t+2] == kUnrelated) continue;
       const Term term{blob + term_rows[3*t], term_rows[3*t+1], term_rows[3*t+2]};
       const U at = label.find(term);
       if (at == label.length) continue;
@@ -200,7 +208,7 @@ enum RowFlag : uint8_t { Vector = 1, Global = 2, Indexed = 4 };
 constexpr U kOffsets = 16384;
 constexpr U kLabels = 64;
 constexpr double kPoints = 55, kClear = .2;
-constexpr double kLead = 45, kLeadHalf = 10;            // best form without a label, places until half
+constexpr double kLead = 50, kLeadHalf = 15;            // best form without a label, places until half
 
 template <class Less> void sort_rows(U* order, U n, Less less) {
   // Heap sort: no scratch, no recursion, order fixed by the comparison.
@@ -220,8 +228,7 @@ template <class Less> void sort_rows(U* order, U n, Less less) {
 
 double power(double x, U n) { double y = 1; for (; n; n >>= 1, x *= x) if (n & 1) y *= x; return y; }
 double log2_of(U n) {                    // linear between powers of two
-  U e = 0;
-  while (V(n) >> (e + 1)) ++e;           // 64 bits: a count of 2^31 must end the loop too
+  const U e = 31 - U(__builtin_clz(n | 1));
   return e + (double(n) / double(V(1) << e) - 1);
 }
 
@@ -247,8 +254,8 @@ double affinity(const Bind& b, const Write& w, const U* counts) {
 double change(const Write& w) {
   double g = w.mod & 3 ? 1 : w.mod & 4 ? .6 : w.mod & 24 ? .4 : .25;
   if (w.width == 8 && !(w.flags & Vector) && (w.mod & 7) == 4) g *= .3;     // pointer++
-  // REG-MEMBER-FOCUS (tests/member-label-rank.test.mjs): add_exp changes one
-  // counter, new_level changes thirty. Both write the field; the first is it.
+  // REG-MEMBER-FOCUS (tests/member-label-rank.test.mjs): one function
+  // changes one counter, another resets thirty fields. Both write the field; the first is it.
   return g * (.3 + .7 / (1 + log2_of(w.breadth ? w.breadth : 1)));
 }
 bool same_field(const Bind& b, const Write& w) {
@@ -292,7 +299,7 @@ struct Pass { U caller, callee, root; uint8_t to, own; uint16_t pad; };
 static_assert(sizeof(Pass) == 16);
 
 // REG-MEMBER-PASSED (tests/member-label-rank.test.mjs): the status line reads
-// player->exp through a global pointer, player_exp_gain(p, n) through x0. All
+// player->gold through a global pointer, earn(p, n) through x0. All
 // callers pass the same pointer, so both are one object. An argument that
 // receives two different objects stays unknown.
 // header: [0] edges, [1] functions. Then edges and one cell per argument, kept
@@ -529,35 +536,62 @@ int32_t rank(U* data, U size) {
 }
 
 struct Shape { U function, site; float score; U flags; };
-struct Lead { double points; U row, order; };
 struct Caller { U function, site; };
-static_assert(sizeof(Shape) == 16 && sizeof(Lead) == 16);
+struct Hint { U function; float weight; U kind, text; };       // the function has a text, or is called by one that has
+struct Lead { double points; U row, hint; };
+static_assert(sizeof(Shape) == 16 && sizeof(Hint) == 16 && sizeof(Lead) == 16 && sizeof(Caller) == 8);
+enum HintKind : U { OwnText, CallerText };
+
+// REG-MEMBER-CONTEXT (tests/member-shape.test.mjs): the form says that a value
+// changes, not which. pickup() prints "+%d gold" and calls give(n);
+// give() itself has no text. A quantity named in the function or in a direct
+// caller tells money from hit points. Both count alike, in the units of kShape.
+constexpr float kContext = 2;
+float context(U function, const Hint* h, U hints, U& strongest) {
+  U lo = 0, hi = hints;
+  while (lo < hi) { const U mid = (lo + hi) / 2; if (h[mid].function < function) lo = mid + 1; else hi = mid; }
+  float best[2] = {};
+  U source[2] = {};
+  for (; lo < hints && h[lo].function == function; ++lo) if (h[lo].weight > best[h[lo].kind]) {
+    best[h[lo].kind] = h[lo].weight;
+    source[h[lo].kind] = lo + 1;
+  }
+  strongest = source[OwnText] ? source[OwnText] : source[CallerText];
+  return kContext * (best[OwnText] + best[CallerText]);
+}
 
 // REG-MEMBER-LEADS (tests/member-shape.test.mjs): thousands of functions of a
 // large program change some field. Only the clearest forms may enter a list,
 // and always below a saved key or a label, which say what the field means.
-// header: [0] shapes, [1] result capacity.
+// #10227 + #10229 (test_member_analysis_native::context_and_caller):
+// [0] shapes, [1] capacity, [2] hints, [3] edges. Shapes and hints ascend
+// by function. Shape scores are updated in place. After the leads, optional
+// edges and caller records keep the writer's hint separate from a relay.
 int32_t leads(U* data, U size) {
-  const U count = data[0], capacity = data[1];
-  const U edge_count = data[2];
+  const U count = data[0], capacity = data[1], hints = data[2];
+  const U edge_count = data[3];
   const V extra = edge_count ? V(edge_count) * sizeof(Edge) + V(capacity) * sizeof(Caller) : 0;
-  if (32 + extra + V(count) * sizeof(Shape) + V(capacity) * sizeof(Lead) != size) return -1;
-  const auto* s = reinterpret_cast<const Shape*>(data + 8);
-  auto* out = reinterpret_cast<Lead*>(const_cast<Shape*>(s + count));
+  if (32 + extra + V(count) * sizeof(Shape) + V(hints) * sizeof(Hint) + V(capacity) * sizeof(Lead) != size) return -1;
+  auto* s = reinterpret_cast<Shape*>(data + 8);
+  const auto* h = reinterpret_cast<const Hint*>(s + count);
+  auto* out = reinterpret_cast<Lead*>(const_cast<Hint*>(h + hints));
+  for (U i = 0; i < hints; ++i) if (h[i].kind > CallerText || !(h[i].weight >= 0 && h[i].weight <= 1) || (i && h[i].function < h[i - 1].function)) return -1;
   const auto before = [&](U a, U b) {
     return s[a].score != s[b].score ? s[a].score > s[b].score : s[a].function < s[b].function;
   };
   U used = 0;
   for (U i = 0; i < count; ++i) {
+    U hint = 0;
+    if (hints) s[i].score += context(s[i].function, h, hints, hint);
     if (used == capacity && (!used || !before(i, out[used - 1].row))) continue;
     U at = used < capacity ? used++ : used - 1;
     for (; at && before(i, out[at - 1].row); --at) out[at] = out[at - 1];
-    out[at] = {0, i, 0};
+    out[at] = {0, i, hint};
   }
-  for (U i = 0; i < used; ++i) {
+  for (U i = 0, place = 0; i < used; ++i) {
     // Equal forms are equally likely: they share the place of the first one.
-    out[i].order = i && s[out[i].row].score == s[out[i - 1].row].score ? out[i - 1].order : i;
-    out[i].points = kLead / (1 + out[i].order / kLeadHalf);
+    if (i && s[out[i].row].score != s[out[i - 1].row].score) place = i;
+    out[i].points = kLead / (1 + place / kLeadHalf);
   }
   if (edge_count) {
     const auto* edges = reinterpret_cast<const Edge*>(out + capacity);

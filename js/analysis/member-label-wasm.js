@@ -1,31 +1,35 @@
 // @ts-check
 import { StateKeyScan, rangesOf } from './state-key-wasm.js';
-import { QUANTITIES } from './quantity-words.js';
+import { QUANTITIES, UNRELATED } from './quantity-words.js';
 
 /* Rank hints from labels shown, saved or loaded next to a field of an object.
  *
  * state-key-wasm.js covers fields at a known global address. This module covers
  * values inside objects: the engine records which offsets stand next to which
  * text and which functions change them (cpp/src/analysis/member_scan.cpp), and
- * joins the two per quantity (member_rank.cpp). JavaScript only schedules
- * whole functions, resolves addresses to text and copies results.
+ * joins the two per quantity (member_rank.cpp). JavaScript schedules whole
+ * functions, resolves addresses to text through the string and section indexes
+ * (which live here, so the engine cannot), and copies results. Around those
+ * lookups it only collects: an object with two texts is dropped, and a function
+ * keeps its strongest hint. Points and order are the engine's.
  * A row is a reason to look, not proof of what the field means. */
 
 const HEADER = 64, WORKSPACE = 1024 * 1024; // kWorkspace in member_scan.cpp
 const OFFSETS = 16384; // kOffsets
 const ROW = 48, BIND = 32, WRITE = 32, TEXT = 24, HIT = 16, RESULT = 24;
-const SHAPE = 16, LEAD = 16, MAX_SHAPES = 400000, MAX_LEADS = 64;
+const SHAPE = 16, LEAD = 16, HINT = 16, CALL = 16, CALLS = 65536, MAX_SHAPES = 400000, MAX_LEADS = 64;
 const EDGE = 16, MAX_EDGES = 100000, CALLER = 8;
 const PASS = 16, PASS_BATCH = 65536, PARAMETERS = 4, ROWS = 32768, BINDS = 16384;
 const WINDOW = 2 * 1024 * 1024, MAX_WORDS = 16384;
 const MAX_FUNCTIONS = 32768, MAX_WRITES = 120000, MAX_REFS = 1 << 20, MAX_PASSES = 200000, MAX_TOTAL_BINDS = 16384;
 const MAX_LABEL_FUNCTIONS = 4096;
-const TEXT_BATCH = 16384, TEXT_BYTES = 1 << 20;
-const NO_LABEL = 0xffffffff;
+const TEXT_BATCH = 8192, TEXT_BYTES = 1 << 20;
+const NO_LABEL = 0xffffffff, NO_QUANTITY = 0xffffffff;
 // Unlike a saved field, an object is often reached through a pointer slot.
 const OBJECT_SECTION = /^(?:__data|__bss|__common|__const|__got|__auth_got|\.data|\.data\.rel\.ro|\.got|\.bss)$/;
 const Tag = { write:1, text:2, inline:3, object:4, argument:5, passed:6, shape:7, edge:8 };
 
+const pause = () => new Promise(resolve => setTimeout(resolve, 0)); // clock-ok: cooperative yield for cancellation
 const encoder = new TextEncoder(), decoder = new TextDecoder();
 
 class Rows {
@@ -51,6 +55,9 @@ export class MemberLabelIndex extends StateKeyScan {
     this.writers = 0;
     /** Functions with the form of a value update, best first. No text is involved. */
     this.shapes = Object.freeze([]);
+    this.forms = new Rows(SHAPE);
+    /** @type {Map<number, number>} text offset of a function -> its index */
+    this.indexOf = new Map();
     // Global pointer held by each argument, as an index; 0 unset, 1 several.
     this.roots = new Uint32Array(0);
     /** @type {Map<number, number>} function -> row of `roots`, only where an object is passed */
@@ -67,17 +74,23 @@ export class MemberLabelIndex extends StateKeyScan {
     /** @type {Map<string, {text:number, weight:number, item:number, integer:number, real:number, key:number}[]>} */
     this.labels = new Map();
   }
+  // REG-MEMBER-ADDRESS (tests/member-label-rank.test.mjs): addresses are map
+  // keys here, and at 0xfffffff007004000 two of them can become one number.
+  // The callers report the evidence as partial then.
+  get usable() {
+    return super.usable && this.ranges.every(v => v <= Number.MAX_SAFE_INTEGER) && this.address(this.size) <= Number.MAX_SAFE_INTEGER;
+  }
   textId(text) {
     let id = this.textIds.get(text);
     if (id === undefined) { id = this.texts.length; this.texts.push(text); this.textIds.set(text, id); }
     return id;
   }
   // Every function in `list`, packed into engine batches of whole functions.
-  async scan(op, list, tables, visit) {
+  async scan(op, list, tables, visit, signal = this.signal) {
     const { starts } = this;
     for (let from = 0; from < list.length;) {
-      if (from) await new Promise(resolve => setTimeout(resolve, 0)); // clock-ok: cooperative yield for cancellation
-      this.signal?.throwIfAborted();
+      if (from) await pause();
+      signal?.throwIfAborted();
       const batch = [];
       let words = 0, at = from;
       for (; at < list.length && batch.length < MAX_FUNCTIONS; ++at) {
@@ -96,7 +109,7 @@ export class MemberLabelIndex extends StateKeyScan {
   }
   engine(op, batch, words, { texts = [], inlines = [] }, visit) {
     const { starts, ranges, counts } = this;
-    const capacity = op ? BINDS : ROWS, record = op ? BIND : ROW;
+    const capacity = [ROWS, BINDS, CALLS][op], record = [ROW, BIND, CALL][op];
     const functions = HEADER + ranges.byteLength, textAt = functions + batch.length * 16;
     const inlineAt = textAt + texts.length * TEXT, codeAt = inlineAt + inlines.length * 16;
     const outAt = codeAt + ((words * 4 + 7) & ~7), countAt = outAt + capacity * record;
@@ -135,23 +148,22 @@ export class MemberLabelIndex extends StateKeyScan {
       });
       const count = run(ptr, bytes, op);
       if (count < 0 || count > capacity || data[8] !== count || !data[10] || data[10] > batch.length) return null;
-      if (data[11]) this.complete = false;
       if (!op) {
         const used = new Uint32Array(buffer, ptr + countAt, OFFSETS);
         for (let i = 0; i < OFFSETS; ++i) counts[i] += used[i];
       }
-      return { rows:new DataView(buffer.slice(ptr + outAt, ptr + outAt + count * record)), count, next:data[10] };
+      return { rows:new DataView(buffer.slice(ptr + outAt, ptr + outAt + count * record)), count, next:data[10], partial:data[11] };
     });
     if (!result) return null;
+    if (result.partial) this.complete = false;
     for (let i = 0; i < result.count; ++i) visit(result.rows, i * record, batch);
     return result.next;
   }
 
   /** One pass over the program, independent of the question. */
   async build() {
-    const passes = new Rows(PASS), indexOf = new Map(), rootIds = new Map();
+    const passes = new Rows(PASS), rootIds = new Map(), { indexOf, forms } = this;
     this.starts.forEach((start, i) => indexOf.set(start, i));
-    const forms = new Rows(SHAPE);
     const textVa = Number(this.textVa), literals = new Map(), objects = new Map(), arguments_ = [];
     for (const s of this.strings || []) if (s?.addr != null && typeof s.text === 'string' && s.text.length >= 2) literals.set(Number(s.addr), s.text);
     const pointers = new Map();
@@ -234,19 +246,36 @@ export class MemberLabelIndex extends StateKeyScan {
     for (const [place, text] of pointers) if (text !== null) this.pointees.set(place, this.textId(text));
     for (const ref of arguments_) if ((ref.indirect ? this.pointees : this.addresses).has(ref.address)) this.refs.push(ref);
     this.refs.sort((a, b) => a.function - b.function || a.address - b.address);
-    return this.lead(forms) && this.resolve(passes) && this.match();
+    const shapes = this.lead([]);
+    if (!shapes) return false;
+    this.shapes = shapes;
+    return await this.resolve(passes) && await this.match();
   }
 
-  lead(forms) {
-    const outAt = 32 + forms.count * SHAPE, edgeAt = outAt + MAX_LEADS * LEAD;
-    const callerAt = edgeAt + this.edges.count * EDGE;
-    const bytes = callerAt + (this.edges.count ? MAX_LEADS * CALLER : 0);
+  /** Rank the update forms with both text hints and delegated writes. */
+  lead(hints, cut = { any:false }) {
+    const { forms, edges } = this;
+    const hintAt = 32 + forms.count * SHAPE;
+    // #10229 / REG-MEMBER-CONTEXT (tests/member-shape.test.mjs): at
+    // 400,000 forms and 100,000 edges, a further 25,000 hints overflow
+    // the 8 MiB batch. Keep the forms and edges, limiting just this query.
+    const tail = MAX_LEADS * LEAD + edges.count * EDGE + (edges.count ? MAX_LEADS * CALLER : 0);
+    const room = Math.floor(((8 << 20) - hintAt - tail) / HINT);
+    if (hints.length > room) { cut.any = true; hints = hints.slice(0, room); }
+    const outAt = hintAt + hints.length * HINT, edgeAt = outAt + MAX_LEADS * LEAD;
+    const callerAt = edgeAt + edges.count * EDGE, bytes = outAt + tail;
     const rows = this.batch('member_rank', 'hex_member_rank', bytes, (run, buffer, ptr) => {
-      const data = new Uint32Array(buffer, ptr, 8);
+      const data = new Uint32Array(buffer, ptr, 8), view = new DataView(buffer, ptr + hintAt, outAt - hintAt);
       data.fill(0);
-      data.set([forms.count, MAX_LEADS, this.edges.count]);
-      new Uint8Array(buffer, ptr + edgeAt, callerAt - edgeAt).set(this.edges.bytes());
-      new Uint8Array(buffer, ptr + 32, outAt - 32).set(forms.bytes());
+      data.set([forms.count, MAX_LEADS, hints.length, edges.count]);
+      new Uint8Array(buffer, ptr + 32, hintAt - 32).set(forms.bytes());
+      hints.forEach((h, i) => {
+        view.setUint32(i * HINT, h.function, true);
+        view.setFloat32(i * HINT + 4, h.weight, true);
+        view.setUint32(i * HINT + 8, h.called ? 1 : 0, true);
+        view.setUint32(i * HINT + 12, h.text, true);
+      });
+      new Uint8Array(buffer, ptr + edgeAt, callerAt - edgeAt).set(edges.bytes());
       const count = run(ptr, bytes, 3);
       if (count < 0 || count > MAX_LEADS || data[4] !== count) return null;
       return {
@@ -254,7 +283,7 @@ export class MemberLabelIndex extends StateKeyScan {
         callers:this.edges.count ? new DataView(buffer.slice(ptr + callerAt, ptr + callerAt + count * CALLER)) : null,
       };
     });
-    if (!rows) return false;
+    if (!rows) return null;
     const out = [];
     const { leads, callers } = rows;
     for (let i = 0; i < leads.byteLength; i += LEAD) {
@@ -262,22 +291,50 @@ export class MemberLabelIndex extends StateKeyScan {
       const fn = callers?.getUint32(i / LEAD * CALLER, true) ?? writer;
       const word = callers?.getUint32(i / LEAD * CALLER + 4, true) ?? forms.view.getUint32(at + 4, true);
       const start = this.starts[fn], site = this.address(start + word * 4);
+      const hint = hints[leads.getUint32(i + 12, true) - 1];
       out.push(Object.freeze({ addr:this.address(start), site, points:leads.getFloat64(i, true),
         detail:Object.freeze({ site, adds:!!(how & 1), subtracts:!!(how & 2), assigns:!!(how & 256),
+          ...(hint ? { text:this.texts[hint.text], where:hint.called ? 'caller' : 'own' } : null),
           ...(fn === writer ? {} : { delegated:true, writer:this.address(this.starts[writer]) }) }) }));
     }
-    this.shapes = Object.freeze(out);
-    return true;
+    return Object.freeze(out);
+  }
+
+  /**
+   * Functions with the form of a value update for one question. Those that
+   * name the quantity or are called by code that does come first; without any
+   * such text this is the same list for every quantity.
+   */
+  async leads(quantities, signal = this.signal, cut = { any:false }) {
+    const { functions, labels, label } = this.named(quantities, cut);
+    if (!functions.length || !this.forms.count) return this.shapes;
+    /** @type {Map<number, {function:number, called:boolean, weight:number, text:number}>} */
+    const own = new Map(), called = new Map();
+    const note = (map, fn, weight, text) => {
+      if (!(map.get(fn)?.weight >= weight)) map.set(fn, { function:fn, called:map === called, weight, text });
+    };
+    for (const ref of this.refs) { const l = label(ref); if (l) note(own, ref.function, l.weight, l.text); }
+    for (const t of this.inlines) { const l = labels.get(t.text); if (l) note(own, t.function, l.weight, l.text); }
+    const textVa = Number(this.textVa);
+    const done = await this.scan(2, functions, () => ({}), (view, at, batch) => {
+      const fn = batch[view.getUint32(at, true)].function, callee = this.indexOf.get(Number(view.getBigUint64(at + 8, true)) - textVa);
+      const from = own.get(fn);
+      if (from && callee !== undefined && callee !== fn) note(called, callee, from.weight, from.text);
+    }, signal);
+    if (!done) return null;
+    return this.lead([...own.values(), ...called.values()].sort((a, b) => a.function - b.function || Number(a.called) - Number(b.called)), cut);
   }
 
   // Follow global pointers into the functions that receive them.
-  resolve(passes) {
+  async resolve(passes) {
     const functions = this.rootRows.size, cells = this.roots = new Uint32Array(functions * PARAMETERS);
     // A cell changes at most twice (unset, one object, several), so this ends.
     // Stopping early kept PLAYER for a function that ENEMY reaches in 7 steps.
     for (let changed = 1; changed;) {
       changed = 0;
       for (let from = 0; from < passes.count; from += PASS_BATCH) {
+        await pause();
+        this.signal?.throwIfAborted();
         const count = Math.min(PASS_BATCH, passes.count - from);
         const cellAt = 32 + count * PASS, bytes = cellAt + cells.byteLength;
         const done = this.batch('member_rank', 'hex_member_rank', bytes, (run, buffer, ptr) => {
@@ -315,8 +372,9 @@ export class MemberLabelIndex extends StateKeyScan {
   }
 
   // Which texts name which quantity.
-  match() {
-    const terms = QUANTITIES.flatMap((q, i) => q.words.map(word => ({ quantity:i, bytes:encoder.encode(word) })));
+  async match() {
+    const terms = QUANTITIES.flatMap((q, i) => q.words.map(word => ({ quantity:i, bytes:encoder.encode(word) })))
+      .concat(UNRELATED.map(word => ({ quantity:NO_QUANTITY, bytes:encoder.encode(word) })));
     for (const q of QUANTITIES) this.labels.set(q.id, []);
     for (let from = 0; from < this.texts.length;) {
       const rows = [];
@@ -330,7 +388,12 @@ export class MemberLabelIndex extends StateKeyScan {
       }
       from = at;
       if (!rows.length) continue;
-      const capacity = rows.length * 4, blobAt = 32 + terms.length * 12 + rows.length * 8;
+      await pause();
+      this.signal?.throwIfAborted();
+      // REG-MEMBER-MANY (tests/member-label-rank.test.mjs): one status line,
+      // "HP:%d MP:%d EXP:%d Gold:%d Food:%d", names five quantities. Room for
+      // four stopped the whole overview.
+      const capacity = rows.length * QUANTITIES.length, blobAt = 32 + terms.length * 12 + rows.length * 8;
       // The rows of 12 bytes need padding only through the blob, never inside.
       const outAt = blobAt + ((size + 7) & ~7), total = outAt + capacity * HIT;
       const hits = this.batch('member_rank', 'hex_member_rank', total, (run, buffer, ptr) => {
@@ -353,19 +416,31 @@ export class MemberLabelIndex extends StateKeyScan {
     return true;
   }
 
-  /** Functions that change a field standing next to a label of the quantity. */
-  async rank(quantities) {
-    const labels = new Map();
+  /**
+   * The texts that name a quantity and the functions that use them.
+   * REG-MEMBER-CUT (tests/member-label-rank.test.mjs): 4,097 functions show
+   * "gold". Marking the shared index for it made the next question, about hit
+   * points, partial too. `cut.any` belongs to one question, `complete` to all.
+   */
+  named(quantities, cut) {
+    const labels = new Map(), chosen = new Set();
     for (const id of quantities) for (const label of this.labels.get(id) ?? []) {
       if (!labels.has(label.text)) labels.set(label.text, label);
     }
-    if (!labels.size) return [];
-    const chosen = new Set();
     const label = ({ address, indirect }) => labels.get((indirect ? this.pointees : this.addresses).get(address) ?? -1);
-    for (const ref of this.refs) if (label(ref)) chosen.add(ref.function);
-    for (const t of this.inlines) if (labels.has(t.text)) chosen.add(t.function);
-    let list = [...chosen].sort((a, b) => a - b);
-    if (list.length > MAX_LABEL_FUNCTIONS) { this.complete = false; list = list.slice(0, MAX_LABEL_FUNCTIONS); }
+    if (labels.size) {
+      for (const ref of this.refs) if (label(ref)) chosen.add(ref.function);
+      for (const t of this.inlines) if (labels.has(t.text)) chosen.add(t.function);
+    }
+    let functions = [...chosen].sort((a, b) => a - b);
+    if (functions.length > MAX_LABEL_FUNCTIONS) { cut.any = true; functions = functions.slice(0, MAX_LABEL_FUNCTIONS); }
+    return { functions, labels, label };
+  }
+
+  /** Functions that change a field standing next to a label of the quantity. */
+  async rank(quantities, signal = this.signal, cut = { any:false }) {
+    const { functions:list, labels, label } = this.named(quantities, cut);
+    if (!list.length) return [];
     const refsOf = new Map(list.map(fn => [fn, /** @type {{addresses:{address:number, indirect:boolean}[], inlines:any[]}} */ ({ addresses:[], inlines:[] })]));
     for (const ref of this.refs) refsOf.get(ref.function)?.addresses.push(ref);
     for (const t of this.inlines) refsOf.get(t.function)?.inlines.push(t);
@@ -384,14 +459,14 @@ export class MemberLabelIndex extends StateKeyScan {
       texts.sort((a, b) => a.address - b.address || Number(a.indirect) - Number(b.indirect));
       return { texts, inlines };
     }, (view, at, batch) => {
-      if (binds.count >= MAX_TOTAL_BINDS) { this.complete = false; return; }
+      if (binds.count >= MAX_TOTAL_BINDS) { cut.any = true; return; }
       const to = binds.push();
       binds.data.set(new Uint8Array(view.buffer, at, BIND), to);
       const fn = batch[view.getUint32(at, true)].function, parameter = view.getUint8(at + 15);
       binds.view.setUint32(to, fn, true);
       if (!view.getUint8(at + 14) && parameter && !view.getBigUint64(at + 24, true))
         binds.view.setBigUint64(to + 24, this.rootOf(fn, parameter), true);
-    });
+    }, signal);
     if (!done) return null;
     if (!binds.count) return [];
     const { writes, counts, edges } = this;
@@ -401,7 +476,7 @@ export class MemberLabelIndex extends StateKeyScan {
     const base = outAt + direct * RESULT + OFFSETS * 4 + binds.count * 8;
     const room = Math.max(0, (8 << 20) - base - writes.count * 4);
     const edgeCount = Math.min(edges.count, Math.floor(room / (EDGE + RESULT)));
-    if (edgeCount < edges.count) this.complete = false;
+    if (edgeCount < edges.count) cut.any = true;
     const capacity = direct + Math.min(4096, edgeCount);
     const edgeAt = base + (capacity - direct) * RESULT;
     const bytes = edgeAt + edgeCount * EDGE + (edgeCount ? writes.count * 4 : 0);
@@ -415,7 +490,7 @@ export class MemberLabelIndex extends StateKeyScan {
       new Uint32Array(buffer, ptr + outAt + capacity * RESULT, OFFSETS).set(counts);
       const count = run(ptr, bytes, 1);
       if (count < 0 || count > capacity || data[4] !== count) return null;
-      if (data[5]) this.complete = false;
+      if (data[5]) cut.any = true;
       return new DataView(buffer.slice(ptr + outAt, ptr + outAt + count * RESULT));
     });
     if (!rows) return null;

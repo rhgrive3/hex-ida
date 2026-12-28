@@ -223,6 +223,7 @@ function makeInitialStagedState(initialStatus = AUTO_ANALYSIS_STATUS.IDLE) {
     status: initialStatus,
     activeStage: null,
     restoredFromCache: false,
+    overviewRunning: false,
     stages: {
       names: {
         status: initialStatus,
@@ -283,6 +284,7 @@ function cloneStagedState(staged) {
     status: staged.status,
     activeStage: staged.activeStage ?? null,
     restoredFromCache: Boolean(staged.restoredFromCache),
+    overviewRunning: Boolean(staged.overviewRunning),
     stages: {
       names: { ...staged.stages.names },
       strings: { ...staged.stages.strings },
@@ -1001,7 +1003,7 @@ export class V6Workbench {
     return loader;
   }
 
-  mountHexSigPack(packBytes, meta = {}) {
+  mountHexSigPack(packBytes, meta = {}, { autoMounted = false } = {}) {
     const inputBytes = toUint8Array(packBytes);
     if (!inputBytes || inputBytes.length === 0) {
       return { ok: false, reason: 'invalid_pack_bytes', entryCount: 0, wasmMounted: false };
@@ -1044,6 +1046,7 @@ export class V6Workbench {
         vendor: meta.vendor || '',
         kind: meta.libKind ?? meta.kind ?? 0,
         libName: meta.libName || packId,
+        format: meta.format, platforms: meta.platforms, sourceSig: meta.sourceSig, autoMounted,
       };
     }
 
@@ -1422,6 +1425,7 @@ export class V6Workbench {
       xrefByFunc,
       vtablesByFunc,
       rmwCountByFunc,
+      sortedRmwVas: null,
       jumpTablesByFunc,
       callgraphByFunc,
       cxxClassByFunc,
@@ -1597,30 +1601,58 @@ export class V6Workbench {
   _countRmwInRange(vaHex, startBig, endBig, textVaBig) {
     const idx = this._wasmIndex;
     if (!idx) return 0;
-    let count = idx.rmwCountByFunc.get(vaHex) || 0;
+    const count = idx.rmwCountByFunc.get(vaHex) || 0;
     if (startBig == null || endBig == null || endBig <= startBig) return count;
+    const vas = this._sortedRmwVas(idx, textVaBig);
+    // First position whose address is >= va.
+    const lowerBound = (va) => {
+      let lo = 0;
+      let hi = vas.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (vas[mid] < va) lo = mid + 1; else hi = mid;
+      }
+      return lo;
+    };
+    return count + lowerBound(endBig) - lowerBound(startBig);
+  }
 
-    const countHits = (hits) => {
-      let n = 0;
-      for (let i = 0; i < hits.length; i++) {
-        const h = hits[i];
-        if (!h || typeof h !== 'object') continue;
-        if (h.funcVa != null || h.fnVa != null) continue;
+  // REG-ENRICHMENT-RMW-SCAN (#10223): addresses of the hits that name no owner
+  // function, sorted once per index. Scanning every hit for each of 174,698
+  // functions froze the page for 21 s after the automatic overview.
+  _sortedRmwVas(idx, textVaBig) {
+    const cached = idx.sortedRmwVas;
+    if (cached?.textVa === textVaBig
+        && cached.length === idx.rmwHits.length + idx.x86RmwHits.length) return cached.vas;
+    const vas = [];
+    for (const hits of [idx.rmwHits, idx.x86RmwHits]) {
+      for (const h of hits) {
+        if (!h || typeof h !== 'object' || h.funcVa != null || h.fnVa != null) continue;
         let hitVa = toBigIntVa(h.va ?? h.insnVa ?? h.loadVa ?? h.storeVa);
         if (hitVa == null && textVaBig != null) {
           const off = h.loadOff ?? h.storeOff ?? h.off;
-          if (typeof off === 'number' && Number.isFinite(off) && off >= 0) {
-            hitVa = textVaBig + BigInt(Math.trunc(off));
-          }
+          if (typeof off === 'number' && Number.isFinite(off) && off >= 0) hitVa = textVaBig + BigInt(Math.trunc(off));
         }
-        if (hitVa != null && hitVa >= startBig && hitVa < endBig) n++;
+        if (hitVa != null) vas.push(hitVa);
       }
-      return n;
-    };
+    }
+    vas.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    // Keep the cache on its owner so clearing or replacing the index also drops it.
+    idx.sortedRmwVas = { textVa: textVaBig, length: idx.rmwHits.length + idx.x86RmwHits.length, vas };
+    return vas;
+  }
 
-    count += countHits(idx.rmwHits);
-    count += countHits(idx.x86RmwHits);
-    return count;
+  /** The C++ class of one function, without the names, types and counts of
+   * getFunctionEnrichment(). Classifying a whole file asks for every function. */
+  getFunctionCxxClass(funcVa) {
+    const vaHex = normalizeVaHex(funcVa);
+    const vaBig = toBigIntVa(funcVa);
+    const idx = this._wasmIndex;
+    const raw = idx?.cxxRtti?.byFunction instanceof Map ? idx.cxxRtti.byFunction : null;
+    const xrefClass = vaHex ? idx?.xrefByFunc?.get(vaHex)?.cxxClass : null;
+    return (vaHex && idx?.cxxClassByFunc?.get(vaHex))
+      || (raw && ((vaBig != null ? raw.get(vaBig) : null) || (vaHex ? raw.get(vaHex) : null)))
+      || (xrefClass && typeof xrefClass === 'object' ? xrefClass : null);
   }
 
   /**
@@ -1695,10 +1727,7 @@ export class V6Workbench {
       stl = this._stlByFunc.get(vaHex) || null;
     }
 
-    const rawCxxMap = idx?.cxxRtti?.byFunction instanceof Map ? idx.cxxRtti.byFunction : null;
-    const cxxClass = (vaHex && idx?.cxxClassByFunc?.get(vaHex))
-      || (rawCxxMap && ((vaBig != null ? rawCxxMap.get(vaBig) : null) || (vaHex ? rawCxxMap.get(vaHex) : null)))
-      || (xref?.cxxClass && typeof xref.cxxClass === 'object' ? xref.cxxClass : null);
+    const cxxClass = this.getFunctionCxxClass(funcVa);
     const rawSemMap = idx?.semanticNames?.byFunction instanceof Map ? idx.semanticNames.byFunction : null;
     const semanticName = (vaHex && idx?.semanticNameByFunc?.get(vaHex))
       || (rawSemMap && ((vaBig != null ? rawSemMap.get(vaBig) : null) || (vaHex ? rawSemMap.get(vaHex) : null)))
@@ -3392,6 +3421,42 @@ export class V6Workbench {
       staged.recoveredNamesSummary.entries = existingEntries;
       return hexsigDelta;
     };
+    const syncRecoveredNamesFromProvider = () => {
+      if (typeof providers.getRecoveredNamesSummary !== 'function') return;
+      let summary = null;
+      try {
+        summary = providers.getRecoveredNamesSummary();
+      } catch {
+        recordFallback('v6-workbench:sync_names_error');
+        return;
+      }
+      if (!summary || typeof summary !== 'object') return;
+      const named = Number.isFinite(summary.named) ? Math.max(0, Math.trunc(summary.named)) : null;
+      const total = Number.isFinite(summary.total) ? Math.max(0, Math.trunc(summary.total)) : null;
+      if (named !== null) {
+        staged.stages.names.completed = Math.max(staged.stages.names.completed || 0, named);
+        staged.recoveredNamesSummary.named = Math.max(staged.recoveredNamesSummary.named || 0, named);
+      }
+      if (total !== null) {
+        staged.stages.names.total = Math.max(staged.stages.names.total || 0, total, staged.stages.names.completed || 0);
+        staged.recoveredNamesSummary.total = Math.max(staged.recoveredNamesSummary.total || 0, staged.stages.names.total);
+      }
+      if (Number.isFinite(summary.objcCount)) {
+        const objc = Math.max(0, Math.trunc(summary.objcCount));
+        staged.stages.names.objcCount = Math.max(staged.stages.names.objcCount || 0, objc);
+        staged.recoveredNamesSummary.objc = Math.max(staged.recoveredNamesSummary.objc || 0, objc);
+      }
+      if (Number.isFinite(summary.swiftCount)) {
+        const swift = Math.max(0, Math.trunc(summary.swiftCount));
+        staged.stages.names.swiftCount = Math.max(staged.stages.names.swiftCount || 0, swift);
+        staged.recoveredNamesSummary.swift = Math.max(staged.recoveredNamesSummary.swift || 0, swift);
+      }
+      if (Number.isFinite(summary.hexsigCount)) {
+        const hexsig = Math.max(0, Math.trunc(summary.hexsigCount));
+        staged.stages.names.hexsigCount = Math.max(staged.stages.names.hexsigCount || 0, hexsig);
+        staged.recoveredNamesSummary.hexsig = Math.max(staged.recoveredNamesSummary.hexsig || 0, hexsig);
+      }
+    };
 
     try {
       const [
@@ -3684,7 +3749,7 @@ export class V6Workbench {
         const scanner = createHexSigAutoScanner({
           hexSigIndex: this.hexsigIndex,
           hubLoader,
-          mountPack: (loaded) => this.mountHexSigPack(loaded.rawBytes, loaded.meta),
+          mountPack: (loaded) => this.mountHexSigPack(loaded.rawBytes, loaded.meta, { autoMounted:true }),
           isPackMounted: (packId) => this._mountedHexSigPacks.has(packId),
           extractQuery: cfg.hexsigExtractQuery || null,
           getFunctionAnchors,
@@ -3828,6 +3893,7 @@ export class V6Workbench {
           staged.stages.callgraph.partial = cgRes?.partial === true;
           staged.stages.callgraph.status = AUTO_ANALYSIS_STATUS.DONE;
           staged.stages.callgraph.completedAt = Date.now();
+          syncRecoveredNamesFromProvider();
           this._emitAutoAnalysisUpdate();
           safeInvokeCallback(providers.onStageComplete, 'callgraph', { ...staged.stages.callgraph });
         } catch (err) {
@@ -3919,6 +3985,7 @@ export class V6Workbench {
           if (newlyNamed > 0) {
             syncHexSigToStagedNames();
           }
+          syncRecoveredNamesFromProvider();
           this._emitAutoAnalysisUpdate();
         }
       } catch {
@@ -4077,8 +4144,29 @@ export class V6Workbench {
         staged.stages.goals.status = AUTO_ANALYSIS_STATUS.SKIPPED;
       }
     }
+    // ── Background Overview Pass (populates Results automatically) ─────────
+    if (
+      isStillCurrent()
+      && hasStagedHooks
+      && staged.stages.goals.status === AUTO_ANALYSIS_STATUS.DONE
+      && typeof providers.runAutoOverview === 'function'
+    ) {
+      staged.overviewRunning = true;
+      this._emitAutoAnalysisUpdate();
+      try {
+        await providers.runAutoOverview({ signal });
+      } catch {
+        recordFallback('v6-workbench:auto_overview_error');
+      } finally {
+        if (gen === this._autoGen) {
+          staged.overviewRunning = false;
+          this._emitAutoAnalysisUpdate();
+        }
+      }
+    }
     } finally {
       if (gen === this._autoGen) {
+        staged.overviewRunning = false;
         if (this._autoAbortController === ctrl) {
           this._autoAbortController = null;
         }
