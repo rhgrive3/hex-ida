@@ -1367,7 +1367,14 @@ export async function programXrefRows(app, program, address, cap, signal, autoWa
     throwIfAborted(signal);
     if (error?.name === 'AbortError' || error?.stale || error?.name === 'AnalysisSnapshotStaleError' ||
         error?.code === 'analysis-snapshot-stale' || error?.code === 'ANALYSIS_SNAPSHOT_STALE') throw error;
-    if (autoWasm === true && error?.code === 'AUTO_WASM_REQUIRED') throw error;
+    if (autoWasm === true) {
+      if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
+      // #10217: the platform worker sends only the message (for example
+      // AUTO_WASM_REQUIRED: function_metadata). Restore its error code.
+      if (/^AUTO_WASM_REQUIRED(?::|$)/.test(error?.message)) {
+        throw Object.assign(new Error(error.message, { cause:error }), { code:'AUTO_WASM_REQUIRED' });
+      }
+    }
     pointerScanFailed = true;
     recordFallback('app-adapter:data-references-unavailable');
   }

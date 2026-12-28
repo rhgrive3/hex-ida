@@ -326,11 +326,15 @@ test('only explicit automatic xrefs propagate a required-engine failure from the
     const app = appForScan(scan, false);
     app.ensureProgram = async () => baseProgram(scan, false);
     const error = Object.assign(new Error('Engine unavailable'), { code:'AUTO_WASM_REQUIRED' });
-    app.backend.dataReferencesTo = async () => { throw error; };
     const api = demand ? installDemandDrivenAnalysis(app) : new AnalysisQueryAPI(createAppAnalysisQueryAdapter(app));
     const snapshot = await api.snapshot();
+    const workerError = new Error('AUTO_WASM_REQUIRED: function_metadata');
     for (const dataPointersOnly of [true, false]) {
       const page = { dataPointersOnly };
+      app.backend.dataReferencesTo = async () => { throw workerError; };
+      await assert.rejects(api.xrefs(snapshot, TARGET, page, { autoWasm:true }),
+        e => e.code === 'AUTO_WASM_REQUIRED' && e.cause === workerError);
+      app.backend.dataReferencesTo = async () => { throw error; };
       await assert.rejects(api.xrefs(snapshot, TARGET, page, { autoWasm:true }), e => e === error);
       for (const options of [{}, { autoWasm:false }]) {
         const result = await api.xrefs(snapshot, TARGET, page, options);

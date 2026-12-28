@@ -4822,7 +4822,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             });
             return pending;
           };
-          void loadPatchedRows();
         }
         // The instruction the reader pressed in the pane; its line answers it.
         let askedFromAssembly = null;
@@ -5007,6 +5006,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         provenanceViewRef = provenanceView;
         for (const type of ['pointerdown', 'keydown']) provenanceView.root.addEventListener?.(type, () => { askedFromAssembly = null; }, true);
         activeProvenanceView = provenanceView;
+        // Start only after the cancellable display-data wait. A cancelled
+        // view must never start a second request behind the loading screen.
+        void loadPatchedRows?.();
         if (pendingStringLoad && typeof provenanceView?.setStringAt === 'function') {
           const loadRef = pendingStringLoad;
           pendingStringLoad = null;
