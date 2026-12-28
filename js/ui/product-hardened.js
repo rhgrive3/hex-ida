@@ -901,11 +901,17 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           const clue = claimReasons(claim)[0];
           if (excerpt) main?.append(excerpt);
           else if (clue && !claim.source?.structuralOnly) main?.append(h('span', 'ui-finding-clue', clue));
+        } else if (featured === 'lead') {
+          // REG-LEAD-CLUE (tests/ui/workbench-columns.browser.mjs): a bare
+          // address gives no reason to open it. BattleCats defense is the
+          // function that prints 「波動耐性:%d %d%%」.
+          const clue = claimReasons(claim)[0];
+          if (clue) row.querySelector('.ui-list-row-main')?.append(h('span', 'ui-finding-clue', clue));
         }
         const wrap = h('div', 'ui-finding-row');
         wrap.nativeDetail = () => findingDetail(claim, site);
         if (!site) {
-          if (!featured || !globalThis.matchMedia?.(WIDE_WINDOW)?.matches) return row;
+          if (featured !== true || !globalThis.matchMedia?.(WIDE_WINDOW)?.matches) return row;
           wrap.append(row);
           return wrap;
         }
@@ -957,13 +963,13 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           disposables.push(list);
           parent.append(list.root);
         } else {
-          const rows = h('div', featured ? 'ui-list ui-findings' : 'ui-list');
+          const rows = h('div', featured === true ? 'ui-list ui-findings' : 'ui-list');
           items.forEach((claim, i) => {
             const entry = renderRow(claim, featured);
-            if (featured && i < 4) entry.style.setProperty('--delay', (i * 45) + 'ms');
+            if (featured === true && i < 4) entry.style.setProperty('--delay', (i * 45) + 'ms');
             rows.append(entry);
           });
-          if (featured && globalThis.matchMedia?.(WIDE_WINDOW)?.matches && rows.firstElementChild?.nativeDetail) {
+          if (featured === true && globalThis.matchMedia?.(WIDE_WINDOW)?.matches && rows.firstElementChild?.nativeDetail) {
             const split = h('div', 'nt-split');
             const pane = h('div', 'nt-split-detail');
             const choose = (entry) => {
@@ -1016,7 +1022,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         more.append(summary);
         const open = () => {
           more.open = true;
-          if (more.childElementCount === 1) appendRows(more, items);
+          if (more.childElementCount === 1) appendRows(more, items, key === 'candidates' && 'lead');
         };
         more.addEventListener('toggle', () => { if (!disposed && more.open) open(); });
         return { key, label, count:items.length, more, summary, open };
