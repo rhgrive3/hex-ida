@@ -153,7 +153,7 @@ export function floatDeclaratorNames(code) {
   if (c0 !== 102 && c0 !== 100 && c0 !== 108 && c0 !== 99 && c0 !== 118 && c0 !== 115 && c0 !== 114 && c0 !== 95 && c0 !== 97 && c0 !== 101) return [];
   if (!code.includes('float') && !code.includes('double')) return [];
   const decl = code.replace(FP_QUALIFIERS, ' ').trimStart();
-  const m = /^(?:(?:static|register|auto|extern)\s+)*(?:long\s+double|double\s+long|double|float)(?=[\s*])([^;]*)/.exec(decl);
+  const m = /^(?:(?:static|register|auto|extern)\s+)*(?:long\s+double|double\s+long|double|float)(?=[\s*(])([^;]*)/.exec(decl);
   if (!m) return [];
   const names = [];
   for (const part of splitTop(m[1], ',')) {

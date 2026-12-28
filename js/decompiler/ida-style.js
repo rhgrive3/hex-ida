@@ -833,7 +833,18 @@ function parseSignature(code) {
         params.set(pm[2], normType(pm[1]));
       } else {
         const wm = WRAPPED_PARAM_RE.exec(pt);
-        if (wm) params.set(wm[2], normType(wm[1]));
+        if (wm) {
+          params.set(wm[2], normType(wm[1]));
+        } else {
+          // #10223: float (*fp)(int) and double (*row)[4] end in a
+          // suffix. Keep their type so !(fp(i) > 0) stays true for NaN
+          // (tests/decompiler/ida-style.test.mjs, negated FP pointers).
+          const [id] = floatDeclaratorNames(pt);
+          if (id) {
+            const type = normType(pt.replace(new RegExp(`\\b${id}\\b`), ''));
+            if (isFloatOperandType(type)) params.set(id, type);
+          }
+        }
       }
     }
   }

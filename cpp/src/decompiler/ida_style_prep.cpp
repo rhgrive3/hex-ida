@@ -1726,6 +1726,25 @@ SigInfo parse_signature(VolatileArena& a, Str code) {
         if (a.oom || !out.params.set(a, pt.slice(k, pt.n), ptype)) return out;
         continue;
       }
+      // #10223 (ida-style.test.mjs): keep the declarator suffix of
+      // float (*fp)(int) and double (*row)[4]. Dropping their names
+      // would turn !(fp(i) > 0) into <= 0, which differs for NaN.
+      if (pt.p[pt.n - 1u] == ')' || pt.p[pt.n - 1u] == ']') {
+        Str id{};
+        if (!visit_fp_declarators(pt, [&](Str name) { id = name; return true; })) return out;
+        if (id.n) {
+          const auto offset = static_cast<uint32_t>(id.p - pt.p);
+          StrBuf type{};
+          if (!type.push_str(a, pt.slice(0u, offset)) ||
+              !type.push_str(a, pt.slice(offset + id.n, pt.n))) return out;
+          const Str ptype = norm_type_str(a, type.view());
+          if (a.oom) return out;
+          if (is_fp_operand_type(ptype)) {
+            if (!out.params.set(a, id, ptype)) return out;
+            continue;
+          }
+        }
+      }
       // WRAPPED_PARAM_RE: /^(.*?[\s*])\(\(\s*(?:uint64|uint64_t|unsigned __int64)\s*\)\s*\(\s*uintptr_t\s*\)\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)$/
       if (pt.p[pt.n - 1u] == ')') {
         int32_t wopen = match_paren_backward(pt, pt.n - 1u);

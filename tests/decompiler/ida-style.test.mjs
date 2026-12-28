@@ -1701,3 +1701,33 @@ test('REG-FP-ARRAY-FNPTR-AND-LDOUBLE: preserves NaN compares through array/fn-pt
     assert.equal(recs[0].code, `return (double)${lit} == ${lit};`, `cast stripped for ${lit}`);
   }
 });
+
+test('#10223: negated FP pointer comparisons with integer bounds preserve unordered results', () => {
+  // NaN makes !(x > 0) true but x <= 0 false. No other float operand
+  // should be necessary for the parameter to protect the comparison.
+  const previous = globalThis.HEX_ENGINE;
+  try {
+    for (const engine of ['js', 'wasm']) {
+      globalThis.HEX_ENGINE = engine;
+      for (const type of ['double', 'int']) {
+        const styled = idaStyleText([
+          `int f(${type} (*row)[4], ${type}(* const fp)(int), ${type} (*fns[2])(int), ${type} values[], int i) {`,
+          '  if (!(row[0][1] > 0)) return 1;',
+          '  if (!(fp(i) > 0)) return 2;',
+          '  if (!(fns[i](i) > 0)) return 3;',
+          '  if (!(values[i] > 0)) return 4;',
+          '  return 0;',
+          '}',
+        ].join('\n'), { _engine: engine });
+        assert.equal(styled.applied, true);
+        const compact = styled.code.replace(/\s/g, '');
+        for (const operand of ['row[0][1]', 'fp(i)', 'fns[i](i)', 'values[i]']) {
+          const expected = type === 'int' ? `${operand}<=0` : `!(${operand}>0)`;
+          assert.ok(compact.includes(expected), `${engine}: ${styled.code}`);
+        }
+      }
+    }
+  } finally {
+    if (previous === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = previous;
+  }
+});
