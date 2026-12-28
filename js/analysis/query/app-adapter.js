@@ -1965,7 +1965,12 @@ function installRoutes(app, directFetch) {
 
 // REG-SELREF (decompile-engine-field): read only complete slot candidates.
 // The IR call snapshot decides whether X1 actually loads a selector.
-async function objcSlotsForDisplay(app, model, signal) {
+// REG-SELREF-BATCH: functions with >32 addressRefs (strings, globals, classrefs,
+// selrefs) used to stop at the first 32 refs before checking section kinds,
+// dropping later __objc_selrefs and leaving calls as unk_... in pseudo-C.
+const MAX_OBJC_SLOT_CANDIDATES = 512;
+const MAX_WASM_OBJC_SLOTS = 32;
+export async function objcSlotsForDisplay(app, model, signal) {
   const file = app?.backend?.file ?? storeValue(app, 'file');
   const slice = Number(storeValue(app, 'sliceIndex') ?? 0);
   if (typeof file?.slice !== 'function' || !Number.isSafeInteger(slice) || slice < 0 ||
@@ -1975,15 +1980,22 @@ async function objcSlotsForDisplay(app, model, signal) {
   for (const ref of model.addressRefs) {
     if (typeof ref?.addr === 'bigint' && !ref.value?.partial && !ref.value?.page)
       addresses.add(ref.addr);
-    if (addresses.size >= 32) break;
+    if (addresses.size >= MAX_OBJC_SLOT_CANDIDATES) break;
   }
   if (!addresses.size) return null;
   try {
     const slots = await loadDataSlots(file, slice, addresses, {signal});
     throwIfAborted(signal);
     // Leave oversized and unaligned entries as ordinary memory loads.
-    return [...slots.values()].filter(slot => !(slot.address & 7n) && slot.name.length < 128 &&
-      (slot.kind === 'selector' || slot.kind === 'cfstring'));
+    // Prioritize selector slots ahead of CFStrings within the 32-slot WASM cap.
+    const selectors = [];
+    const cfstrings = [];
+    for (const slot of slots.values()) {
+      if ((slot.address & 7n) || slot.name.length >= 128) continue;
+      if (slot.kind === 'selector') selectors.push(slot);
+      else if (slot.kind === 'cfstring') cfstrings.push(slot);
+    }
+    return [...selectors, ...cfstrings].slice(0, MAX_WASM_OBJC_SLOTS);
   } catch (error) {
     throwIfAborted(signal);
     if (error?.name === 'AbortError') throw error;

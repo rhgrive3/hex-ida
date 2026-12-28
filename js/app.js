@@ -411,7 +411,7 @@ export class App {
     this.lastDeltaRestore = null;
     this.onDeltaRestored = null;
     this.restoredRoutePath = null;
-    this.uiResume = { explorerFilter: 'all', explorerSort: 'address', lastFunctionTab: null };
+    this.uiResume = { explorerFilter: 'all', explorerSort: 'address', explorerHideLibrary: true, lastFunctionTab: null };
     this._deltaReadyEpoch = -1;
     this._deltaReadySlice = -1;
     this._undoStack = [];
@@ -2091,10 +2091,28 @@ export class App {
       ? onProgress
       : (typeof onProgress === 'object' && typeof onProgress?.onProgress === 'function' ? onProgress.onProgress : null);
     const strict = onProgress?.autoWasm === true;
-    if (this.stringIndex && (!strict || this.stringIndex.__hexAutoWasm !== false)) return this.stringIndex;
+    const completeScan = onProgress?.completeScan === true;
+    if (this.stringIndex && (!strict || this.stringIndex.__hexAutoWasm !== false)) {
+      if (!completeScan || this.stringIndex.complete !== false) return this.stringIndex;
+      let rows = this.stringIndex;
+      while (rows && rows.complete === false && !onProgress?.signal?.aborted) {
+        const prevLen = rows.length;
+        const prevBytes = rows.scannedBytes ?? 0;
+        const prevRegions = rows.scannedRegions ?? 0;
+        const next = await this.continueStrings({ autoWasm: strict, signal: onProgress?.signal, onProgress: progressFn });
+        if (!next) return null;
+        rows = next;
+        if (rows.length === prevLen && (rows.scannedBytes ?? 0) === prevBytes && (rows.scannedRegions ?? 0) === prevRegions) break;
+      }
+      return rows;
+    }
     const epoch = this.backend.gen;
     if (this.stringsBusy && this.stringsBusyEpoch === epoch) {
-      if (!strict || this._stringsAutoWasm) return this.stringsBusy;
+      if (!strict || this._stringsAutoWasm) {
+        const first = await this.stringsBusy;
+        if (!completeScan || !first || first.complete !== false || onProgress?.signal?.aborted || epoch !== this.backend.gen) return first;
+        return this.ensureStrings(onProgress);
+      }
       await waitForAppDependency(this.stringsBusy, onProgress?.signal);
       return this.ensureStrings(onProgress);
     }
@@ -2158,7 +2176,19 @@ export class App {
       void this.persistAnalysisSession(['strings']);
       return out;
     })();
-    return this.stringsBusy;
+    const first = await this.stringsBusy;
+    if (!completeScan || !first || first.complete !== false || onProgress?.signal?.aborted || epoch !== this.backend.gen) return first;
+    let rows = first;
+    while (rows && rows.complete === false && !onProgress?.signal?.aborted && epoch === this.backend.gen) {
+      const prevLen = rows.length;
+      const prevBytes = rows.scannedBytes ?? 0;
+      const prevRegions = rows.scannedRegions ?? 0;
+      const next = await this.continueStrings({ autoWasm: strict, signal: onProgress?.signal, onProgress: progressFn });
+      if (!next) return null;
+      rows = next;
+      if (rows.length === prevLen && (rows.scannedBytes ?? 0) === prevBytes && (rows.scannedRegions ?? 0) === prevRegions) break;
+    }
+    return rows;
   }
 
   async continueStrings(onProgress) {
@@ -2674,10 +2704,10 @@ export class App {
       named += 1;
       const prov = sym.nameProvenance?.get?.(vaBig.toString()) || null;
       const source = prov?.source || 'symbol';
-      if (source === 'objc-runtime') objcCount += 1;
+      if (source === 'objc-runtime' || source === 'objc-metadata') objcCount += 1;
       else if (source === 'swift-metadata') swiftCount += 1;
       else if (source === 'hexsig') hexsigCount += 1;
-      if (entries.length < 256 && (source === 'objc-runtime' || source === 'swift-metadata' || source === 'hexsig')) {
+      if (entries.length < 256 && (source === 'objc-runtime' || source === 'objc-metadata' || source === 'swift-metadata' || source === 'hexsig')) {
         entries.push({ va: `0x${vaBig.toString(16)}`, name, source });
       }
     }
@@ -3109,11 +3139,23 @@ export class App {
         }
         if (!isCurrent() || signal?.aborted) return null;
 
+        if (regions.length > 0 && typeof this.recoverRangeAppleMetadata === 'function' && !signal?.aborted && isCurrent()) {
+          try {
+            await this.recoverRangeAppleMetadata({ autoWasm: true, signal, priority: 'background' });
+          } catch (error) {
+            if (signal?.aborted || !isCurrent()) return null;
+            if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
+            recordFallback('app:catch_recover_apple_meta');
+          }
+        }
+        if (!isCurrent() || signal?.aborted) return null;
+
         try { this.viewer?.setSymbols?.(this.symbols); } catch { recordFallback('app:catch_L2721'); /* non-fatal */ }
         try { this.syncSymbolsStore?.(true); } catch { recordFallback('app:catch_L2722'); /* non-fatal */ }
         try { this.updateChrome?.(); } catch { recordFallback('app:catch_L2723'); /* non-fatal */ }
         return reportProgress();
       },
+      getRecoveredNamesSummary: () => (isCurrent() ? this._countRecoveredNamesSummary() : null),
       // REG-AUTO-OUTCOME (tests/ux-review-51-staged-auto-analysis.test.mjs):
       // a read failure must reach the stage handler. Returning [] here used
       // to persist a completed empty index and skip the next attempt.
@@ -3121,16 +3163,51 @@ export class App {
         if (!isCurrent() || signal?.aborted) return null;
         const regions = this.store?.get?.('regions') || [];
         const hasCustomStrings = Object.prototype.hasOwnProperty.call(this, 'ensureStrings');
-        let strings = this.stringIndex?.__hexAutoWasm === false ? null : this.stringIndex || null;
+        const reportStringsProgress = (p) => {
+          if (signal?.aborted || !isCurrent()) return;
+          onProgress?.({ completed: p?.done ?? 0, total: p?.all ?? 0 });
+        };
+        let strings = (this.stringIndex?.__hexAutoWasm === false
+          || (this.stringIndex?.complete === false && this.stringIndex?.canContinue !== false))
+          ? null
+          : (this.stringIndex || null);
         if (!strings && (regions.length > 0 || hasCustomStrings) && typeof this.ensureStrings === 'function') {
           try {
-            strings = await this.ensureStrings({ autoWasm:true, signal, onProgress:(p) => {
-              if (signal?.aborted || !isCurrent()) return;
-              onProgress?.({ completed: p?.done ?? 0, total: p?.all ?? 0 });
-            }});
+            strings = await this.ensureStrings({ autoWasm:true, completeScan:true, signal, onProgress:reportStringsProgress });
           } catch (error) {
             if (signal?.aborted || !isCurrent()) return null;
             throw error;
+          }
+        }
+        // REG-RESULTS-COMPLETENESS: shared-app-artifacts caps a single ensureStrings
+        // call at one 64 MiB input window. Drain remaining continuable windows via
+        // continueStrings while respecting retention caps, progress, and cancellation.
+        if (Array.isArray(strings) && strings.complete === false && strings.canContinue === true && typeof this.continueStrings === 'function') {
+          for (let pass = 0; pass < 64 && strings && strings.complete === false && strings.canContinue === true && !signal?.aborted && isCurrent(); pass++) {
+            const prevLen = strings.length;
+            const prevBytes = strings.scannedBytes ?? 0;
+            const prevRegions = strings.scannedRegions ?? 0;
+            const prevCursor = strings.cursor;
+            try {
+              strings = await this.continueStrings({ autoWasm:true, signal, onProgress:reportStringsProgress });
+            } catch (error) {
+              if (signal?.aborted || !isCurrent()) return null;
+              throw error;
+            }
+            if (!Array.isArray(strings)) break;
+            const cur = strings.cursor;
+            const cursorMoved = Boolean(
+              cur && prevCursor && (
+                cur.regionIndex > prevCursor.regionIndex
+                || (cur.regionIndex === prevCursor.regionIndex
+                  && (cur.byteOffset > prevCursor.byteOffset || cur.acceptedInRegion > prevCursor.acceptedInRegion))
+              ),
+            );
+            if (!cursorMoved && strings.length === prevLen
+                && (strings.scannedBytes ?? 0) === prevBytes
+                && (strings.scannedRegions ?? 0) === prevRegions) {
+              break;
+            }
           }
         }
         if (!isCurrent() || signal?.aborted) return null;
@@ -3194,6 +3271,43 @@ export class App {
         try { this.store?.set?.({ goalCandidates: candidates }); } catch { recordFallback('app:catch_L2791'); /* non-fatal */ }
         try { this.updateChrome?.(); } catch { recordFallback('app:catch_L2792'); /* non-fatal */ }
         return { count: candidates.length, candidates };
+      },
+      runAutoOverview: async ({ signal } = {}) => {
+        // REG-RESULTS-AUTO-OVERVIEW: populate Results automatically in the background
+        // for real binaries once staged indexing finishes, without opening a modal sheet.
+        // Keep built-in sample sessions manual so sample UX/browser tests can drive
+        // the explicit "Run automatic analysis" button cleanly.
+        if (!isCurrent() || signal?.aborted || this.sampleOpen || this.autoReport) return null;
+        const regions = this.store?.get?.('regions') || [];
+        const file = this.backend?.file ?? this.store?.get?.('file') ?? null;
+        if (!regions.length || !this.store?.get?.('fileInfo') || !file || typeof this.backend?.scanProgram !== 'function') return null;
+        const { investigationServiceFor } = await import('./analysis/investigation-service.js');
+        if (!isCurrent() || signal?.aborted || this.autoReport) return null;
+        const result = await investigationServiceFor(this).overview({
+          signal,
+          autoWasm: true,
+          priority: 'background',
+        });
+        // A manually requested report may have completed while the background
+        // overview awaited its artifacts. Do not replace or re-persist it.
+        if (!isCurrent() || signal?.aborted || this.autoReport || !result?.report) return null;
+        this.autoReport = {
+          report: result.report,
+          key: result.context?.region?.id ?? null,
+          gen: this.symbols?.gen,
+          snapshotId: result.snapshotId,
+        };
+        try { this._syncAutoReportWasmAnalysis?.(result.report); } catch { recordFallback('app:catch_auto_overview_sync'); }
+        try { void this.persistAnalysisSession?.(['autoReport', 'lastGoal']); } catch { recordFallback('app:catch_auto_overview_persist'); }
+        try { this.updateChrome?.(); } catch { recordFallback('app:catch_auto_overview_chrome'); }
+        if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
+          try {
+            document.dispatchEvent(new CustomEvent('hex:auto-report-updated', {
+              detail: { snapshotId: result.snapshotId ?? null, automatic: true },
+            }));
+          } catch { recordFallback('app:catch_auto_overview_event'); }
+        }
+        return { ready: true, snapshotId: result.snapshotId ?? null };
       },
       onStageComplete: (stageId, result) => {
         if (!isCurrent()) return;
@@ -3628,6 +3742,13 @@ export class App {
         changed = true;
       }
     }
+    if ('explorerHideLibrary' in patch) {
+      const val = Boolean(patch.explorerHideLibrary);
+      if (this.uiResume.explorerHideLibrary !== val) {
+        this.uiResume.explorerHideLibrary = val;
+        changed = true;
+      }
+    }
     if ('lastFunctionTab' in patch) {
       const val = patch.lastFunctionTab;
       const normalized = val === null ? null : (typeof val === 'string' && VALID_FUNCTION_TABS.has(val) ? val : undefined);
@@ -3636,10 +3757,23 @@ export class App {
         changed = true;
       }
     }
-    if (changed && !this._applyingDelta) {
-      this.scheduleDeltaSave();
+    if (changed) {
+      this._emitUiResumeChanged?.();
+      if (!this._applyingDelta) {
+        this.scheduleDeltaSave();
+      }
     }
     return changed;
+  }
+
+  _emitUiResumeChanged() {
+    if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
+      try {
+        document.dispatchEvent(new CustomEvent('hex:ui-resume-changed', {
+          detail: { ...this.uiResume },
+        }));
+      } catch { recordFallback('app:catch_ui_resume_event'); }
+    }
   }
 
   _currentDeltaKey() {
@@ -3695,6 +3829,7 @@ export class App {
       lastGoal: this.lastGoal?.text ? { text: String(this.lastGoal.text) } : null,
       explorerFilter: this.uiResume?.explorerFilter || 'all',
       explorerSort: this.uiResume?.explorerSort || 'address',
+      explorerHideLibrary: this.uiResume?.explorerHideLibrary !== false,
       lastFunctionTab: this.uiResume?.lastFunctionTab ?? null,
       stagedAutoAnalysis: this.v6?.exportStagedAutoAnalysisCache?.() ?? null,
     };
@@ -3870,10 +4005,12 @@ export class App {
         explorerSort: typeof resume.explorerSort === 'string' && VALID_EXPLORER_SORTS.has(resume.explorerSort)
           ? resume.explorerSort
           : 'address',
+        explorerHideLibrary: resume.explorerHideLibrary !== false,
         lastFunctionTab: typeof resume.lastFunctionTab === 'string' && VALID_FUNCTION_TABS.has(resume.lastFunctionTab)
           ? resume.lastFunctionTab
           : null,
       };
+      this._emitUiResumeChanged?.();
 
       if (restoreNavigation && this.navigation && Array.isArray(resume.history) && resume.history.length) {
         const limit = this.navigation.limit > 0 ? this.navigation.limit : 40;
@@ -4241,7 +4378,8 @@ export class App {
       this.navigation?.reset?.(region ? this.navigationEntry(region.vmAddr, pick('解析の開始', 'Analysis start')) : null);
       this.lastDeltaRestore = null;
       this.restoredRoutePath = null;
-      this.uiResume = { explorerFilter: 'all', explorerSort: 'address', lastFunctionTab: null };
+      this.uiResume = { explorerFilter: 'all', explorerSort: 'address', explorerHideLibrary: true, lastFunctionTab: null };
+      this._emitUiResumeChanged?.();
       this.store.set({ deltaRestored: null });
       this.updateChrome?.();
       // Ordinary note/bookmark listeners suppress autosave while applying a
@@ -4328,7 +4466,8 @@ export class App {
       this.bookmarks?.clear?.({ silent: true });
       this.lastDeltaRestore=null;
       this.restoredRoutePath=null;
-      this.uiResume = { explorerFilter: 'all', explorerSort: 'address', lastFunctionTab: null };
+      this.uiResume = { explorerFilter: 'all', explorerSort: 'address', explorerHideLibrary: true, lastFunctionTab: null };
+      this._emitUiResumeChanged?.();
       this.store.set({ deltaRestored: null });
       this.patches=this._createPatchSet();
       this.store.set({patches:0});
@@ -5020,7 +5159,8 @@ export class App {
     this.bookmarks?.clear?.({ silent: true });
     this.lastDeltaRestore=null;
     this.restoredRoutePath=null;
-    this.uiResume = { explorerFilter: 'all', explorerSort: 'address', lastFunctionTab: null };
+    this.uiResume = { explorerFilter: 'all', explorerSort: 'address', explorerHideLibrary: true, lastFunctionTab: null };
+      this._emitUiResumeChanged?.();
     this.store.set({ deltaRestored: null });
     this.patches = new PatchSet();
     this._createPatchSet(this.patches);

@@ -817,6 +817,8 @@ test('REG-EXPLORER-SIZE: native size column and metadata mark bounded gaps as es
     sort.dispatchEvent({type:'change'});
     await flushMicrotasks();
     assert.equal(host.querySelector('.nt-size').textContent, '~32 B');
+    const sizeCells = host.querySelectorAll('.ui-index-function .nt-size').map(el => el.textContent);
+    assert.ok(sizeCells.some(label => /サイズ未確定|Size unknown/.test(label)), 'size-unknown row keeps a cell in column 3: ' + JSON.stringify(sizeCells));
     for (const mode of ['saved','edited']) {
       host.querySelector('.ui-' + mode + '-filter-chip').click();
       await flushMicrotasks();
@@ -824,4 +826,12 @@ test('REG-EXPLORER-SIZE: native size column and metadata mark bounded gaps as es
       assert.deepEqual(labels, ['~32 B','8 B'], mode);
     }
   });
+});
+
+test('REG-EXPLORER-SIZE-DEDUPE & REG-DESKTOP-TOAST-HUD: native.css hides duplicate function meta and keeps wide toast in dock', async () => {
+  const fs = await import('node:fs');
+  const css = fs.readFileSync(new URL('../css/native.css', import.meta.url), 'utf8');
+  assert.match(css, /\.ui-index-function\s+\.ui-fn-size,\s*\.ui-index-function\s+\.ui-list-row-meta\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(css, /\.app\s+\.ui-screen\[data-scope\]:not\(\[data-scope="functions"\]\)\s+\.ui-explorer-content\s+\.ui-virtual-row\s+\.ui-list-row-tail\s*>\s*\.ui-list-row-meta\b/);
+  assert.match(css, /REG-DESKTOP-TOAST-HUD[\s\S]*?\.toast\s*\{[^}]*bottom:\s*calc\(28px \+ var\(--ui-safe-bottom\)\)/);
 });

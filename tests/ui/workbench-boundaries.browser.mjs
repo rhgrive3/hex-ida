@@ -345,6 +345,94 @@ async function flow(page, main) {
   await page.waitForURL(new RegExp('/code/' + main + '$'));
 }
 
+// REG-EXPLORER-SIZE-DEDUPE: .nt-size renders column 3 in Explorer -> Functions
+// on desktop/iPad; .ui-list-row-meta in the narrow star column must stay hidden
+// so estimated sizes never duplicate as "~108 B  ~...".
+async function explorerSizes(page) {
+  await page.evaluate(() => window.__hexUi.router.navigate('/explorer/functions'));
+  const rows = page.locator('.ui-explorer-content .ui-index-function');
+  await rows.first().waitFor();
+  await settle(page);
+  const report = await rows.evaluateAll(nodes => nodes.slice(0, 8).map(row => {
+    const size = row.querySelector('.nt-size');
+    const meta = row.querySelector('.ui-list-row-meta');
+    const sizeRect = size?.getBoundingClientRect();
+    const metaRect = meta?.getBoundingClientRect();
+    return {
+      sizeText: size?.textContent?.trim() ?? '',
+      sizeVisible: Boolean(sizeRect && sizeRect.width > 0 && sizeRect.height > 0),
+      sizeFits: Boolean(size && size.scrollWidth <= size.clientWidth + 1),
+      metaDisplay: meta ? getComputedStyle(meta).display : 'none',
+      metaWidth: metaRect ? metaRect.width : 0,
+    };
+  }));
+  assert.ok(report.length > 0 && report.some(r => r.sizeVisible), JSON.stringify(report));
+  for (const r of report) {
+    if (r.sizeText) {
+      assert.ok(r.sizeVisible && r.sizeFits, JSON.stringify(r));
+    }
+    assert.equal(r.metaDisplay, 'none', JSON.stringify(r));
+    assert.equal(r.metaWidth, 0, JSON.stringify(r));
+  }
+}
+
+// REG-DESKTOP-TOAST-HUD: on wide/tablet layouts .auto-hud sits in the sidebar,
+// so a recovery toast while .auto-hud is visible must stay in the lower dock
+// below #viewport.mode-asm rather than overlapping the bottom assembly rows.
+async function toastClearance(page, main) {
+  await page.evaluate(addr => window.__hexUi.router.navigate('/code/' + addr), main);
+  await page.locator('#viewport.mode-asm').waitFor();
+  await settle(page);
+  const metrics = await page.evaluate(async () => {
+    const hud = document.querySelector('.auto-hud');
+    const wasHidden = hud ? hud.hidden : true;
+    if (hud) hud.hidden = false;
+    const { toast } = await import('/js/ui.js');
+    const { store } = window.__app;
+    const beforeRestore = store.get('deltaRestored');
+    store.set({ deltaRestored: { deltaKey: 'browser-toast-test', savedCount: 32, updatedAt: 123 } });
+    const strip = document.querySelector('.ui-delta-strip');
+    const dismiss = strip.querySelector('.ui-delta-dismiss');
+    dismiss.focus({ preventScroll: true });
+    toast('3230 個のクラスから、関数名 120 件とフィールド名 40 件を復元しました。');
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const toastEl = document.querySelector('#overlays .toast');
+    const vpRect = document.querySelector('#viewport.mode-asm').getBoundingClientRect();
+    const toastRect = toastEl.getBoundingClientRect();
+    const hudRect = hud ? hud.getBoundingClientRect() : null;
+    const stripRect = strip.getBoundingClientRect();
+    const focusRetained = document.activeElement === dismiss;
+    const dismissRect = dismiss.getBoundingClientRect();
+    const dismissHit = document.elementFromPoint((dismissRect.left + dismissRect.right) / 2,
+      (dismissRect.top + dismissRect.bottom) / 2);
+    const noticesOverlap = toastRect.left < stripRect.right && stripRect.left < toastRect.right &&
+      toastRect.top < stripRect.bottom && stripRect.top < toastRect.bottom;
+    dismiss.click();
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    const aloneRect = toastEl.getBoundingClientRect();
+    toastEl.remove();
+    store.set({ deltaRestored: beforeRestore });
+    if (hud) hud.hidden = wasHidden;
+    return {
+      stripVisible: stripRect.width > 0 && stripRect.height > 0,
+      stripDismissUsable: dismissHit === dismiss || dismiss.contains(dismissHit),
+      focusRetained,
+      noticesOverlap,
+      aloneMovedToCenter: aloneRect.left > toastRect.left && strip.hidden,
+      stripInDock: stripRect.top >= vpRect.bottom - 1,
+      vpBottom: vpRect.bottom,
+      toastTop: toastRect.top,
+      toastLeft: toastRect.left,
+      hudRight: hudRect ? hudRect.right : 0,
+    };
+  });
+  assert.ok(metrics.toastTop >= metrics.vpBottom - 1, `toast overlapped assembly bottom: ${JSON.stringify(metrics)}`);
+  assert.ok(metrics.toastLeft >= metrics.hudRight - 1, `toast overlapped sidebar auto-hud: ${JSON.stringify(metrics)}`);
+  assert.ok(metrics.stripVisible && metrics.stripDismissUsable && metrics.focusRetained, JSON.stringify(metrics));
+  assert.equal(metrics.noticesOverlap, false, JSON.stringify(metrics));
+  assert.ok(metrics.aloneMovedToCenter && metrics.stripInDock, JSON.stringify(metrics));
+}
+
 async function samplePage(browser, server, locale, width, height, check) {
   const page = await browser.newPage({ viewport: { width, height }, locale, hasTouch: width < 900 });
   const errors = [];
@@ -384,6 +472,8 @@ try {
           await roundedViewportFit(page);
         }
         await flow(page, main);
+        await toastClearance(page, main);
+        await explorerSizes(page);
         if (width === 820) {
           await page.setViewportSize({ width: 393, height: 852 });
           await omnibox(page);

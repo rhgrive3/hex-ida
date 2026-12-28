@@ -188,3 +188,120 @@ test('a mid-scan symbol replacement cancels instead of returning a different fil
   setTimeout(()=>{app.symbols={funcs:[24n],gen:1,nameAt:()=>null};},0);
   await assert.rejects(libraryIndexFor(app),{name:'AbortError'});
 });
+
+test('REG-EXPLORER-COUNT-STABILITY: concurrent libraryIndexFor deduplicates, isolates caller aborts, and invalidates on rename', async () => {
+  const names = {};
+  const owners = {};
+  for (let i = 0; i < 4200; i++) {
+    const addr = `0x${(0x10000 + i * 4).toString(16)}`;
+    names[addr] = i % 2 === 0 ? '-[GADBannerView loadRequest:]' : `app_fn_${i}`;
+    if (i % 2 === 0) owners[addr] = ['GADBannerView'];
+  }
+  const app = fakeApp({
+    names,
+    owners,
+    classes: ['GADBannerView', 'GADRequest', 'GADAdLoader'],
+  });
+  const ctrlA = new AbortController();
+  const ctrlB = new AbortController();
+  const pA = libraryIndexFor(app, { signal: ctrlA.signal });
+  const pB = libraryIndexFor(app, { signal: ctrlB.signal });
+  ctrlA.abort('explorer-closed');
+  await assert.rejects(pA, (err) => err?.name === 'AbortError');
+  const idxB = await pB;
+  assert.equal(idxB.foldedCount, 2100);
+  // Second open gets identical cached index without count drift.
+  const idxC = await libraryIndexFor(app);
+  assert.strictEqual(idxC, idxB);
+  assert.equal(idxC.foldedCount, 2100);
+  // User rename invalidates cache even without bumping symbols.gen.
+  app.symbols.renames.set(String(0x10000), 'myCustomBanner');
+  const idxAfterRename = await libraryIndexFor(app);
+  assert.equal(idxAfterRename.foldedCount, 2099);
+});
+
+test('REG-EXPLORER-COUNT-STABILITY: explorerHideLibrary persists through App.setUiResume and delta-session round-trip', async () => {
+  const { App } = await import('../js/app.js');
+  const { serializeDeltaJson, parseDeltaJson } = await import('../js/cache/delta-session.js');
+  const fake = Object.create(App.prototype);
+  fake.uiResume = { explorerFilter: 'all', explorerSort: 'address', explorerHideLibrary: true, lastFunctionTab: null };
+  fake._applyingDelta = false;
+  let deltaSaveCalls = 0;
+  fake.scheduleDeltaSave = () => { deltaSaveCalls += 1; };
+
+  assert.equal(fake.setUiResume({ explorerHideLibrary: false }), true);
+  assert.equal(fake.uiResume.explorerHideLibrary, false);
+  assert.equal(deltaSaveCalls, 1);
+  // Calling again with same value is a no-op.
+  assert.equal(fake.setUiResume({ explorerHideLibrary: false }), false);
+  assert.equal(deltaSaveCalls, 1);
+
+  const fp = { sha256: 'a'.repeat(64), name: 'app.bin', size: 1024, sliceIndex: 0 };
+  const serialized = serializeDeltaJson({
+    fingerprint: fp,
+    delta: {},
+    resume: { explorerFilter: 'all', explorerSort: 'address', explorerHideLibrary: false, lastFunctionTab: null },
+  });
+  const parsed = parseDeltaJson(serialized);
+  assert.equal(parsed?.ok, true);
+  assert.equal(parsed?.record?.resume?.explorerHideLibrary, false);
+
+  const serializedDefault = serializeDeltaJson({
+    fingerprint: fp,
+    delta: {},
+    resume: { explorerFilter: 'all', explorerSort: 'address', lastFunctionTab: null },
+  });
+  const parsedDefault = parseDeltaJson(serializedDefault);
+  assert.equal(parsedDefault?.ok, true);
+  assert.equal(parsedDefault?.record?.resume?.explorerHideLibrary, true);
+
+  // Restoring a delta record must notify existing sidebar/Explorer listeners without scheduling a redundant save.
+  let emitted = null;
+  fake._emitUiResumeChanged = () => { emitted = { ...fake.uiResume }; };
+  fake.notes = null;
+  fake.bookmarks = null;
+  fake.patches = null;
+  fake.store = { get: () => null, set: () => {} };
+  fake.backend = { gen: 1 };
+  fake.navigation = null;
+  fake.v6 = null;
+  fake.updateChrome = () => {};
+  const saveCallsBeforeApply = deltaSaveCalls;
+  fake._applyDeltaRecord(parsed.record, { restoreNavigation: false });
+  assert.equal(fake.uiResume.explorerHideLibrary, false);
+  assert.equal(emitted?.explorerHideLibrary, false);
+  assert.equal(deltaSaveCalls, saveCallsBeforeApply);
+});
+
+
+test('same-length replacement of the function list does not reuse the earlier count', async () => {
+  const app = fakeApp({ names: {'0x1000':'sqlite3_open', '0x1010':'player_fn'} });
+  app.symbols.funcs = [0x1000n];
+  assert.equal((await libraryIndexFor(app)).foldedCount, 1);
+  app.symbols.funcs = [0x1010n];
+  const fresh = await libraryIndexFor(app);
+  assert.equal(fresh.total, 1);
+  assert.equal(fresh.foldedCount, 0);
+  assert.equal(await libraryIndexFor(app), fresh);
+});
+
+test('abort only detaches that caller and a short scan can restore a previous key', async () => {
+  const app = fakeApp({ names: {'0x1000':'sqlite3_open', '0x1010':'player_fn'} });
+  let calls = 0;
+  const original = app.symbols.nameAt;
+  app.symbols.nameAt = (addr) => { calls++; return original(addr); };
+  const oldFuncs = [0x1000n];
+  app.symbols.funcs = oldFuncs;
+  const abort = new AbortController();
+  const stopped = libraryIndexFor(app, {signal:abort.signal});
+  const same = libraryIndexFor(app);
+  abort.abort();
+  await assert.rejects(stopped, {name:'AbortError'});
+  assert.equal((await same).foldedCount, 1);
+  assert.equal(calls, 1, 'only one producer ran');
+  app.symbols.funcs = [0x1010n];
+  assert.equal((await libraryIndexFor(app)).foldedCount, 0);
+  app.symbols.funcs = oldFuncs;
+  assert.equal((await libraryIndexFor(app)).foldedCount, 1);
+  assert.equal(calls, 3);
+});

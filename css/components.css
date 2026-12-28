@@ -823,21 +823,28 @@
 .product-ui-ready .rows .row .tok-label { color: var(--syntax-flow); text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); }
 
 .product-ui-ready .ui-delta-strip {
+  position: fixed;
+  right: max(var(--ui-space-3), var(--ui-safe-right));
+  bottom: max(36px, calc(var(--ui-safe-bottom) + 12px));
+  z-index: var(--ui-z-popover, 60);
+  max-width: min(calc(100vw - 24px), 520px);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--ui-space-2);
-  padding: 6px max(var(--ui-space-3), var(--ui-safe-right)) 6px max(var(--ui-space-3), var(--ui-safe-left));
-  border-bottom: 1px solid var(--ui-border);
+  padding: 8px 12px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-md, 10px);
   background: color-mix(in srgb, var(--ui-accent) 10%, var(--ui-surface));
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.24);
   font-size: var(--ui-font-sm);
 }
 .product-ui-ready .ui-delta-strip[hidden] { display: none; }
 .product-ui-ready .ui-delta-strip-text { font-weight: 600; color: var(--ui-text); }
 .product-ui-ready .ui-delta-strip-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ui-space-2); }
-.product-ui-ready .ui-delta-btn { min-height: 30px; padding: 4px 10px; font-size: var(--ui-font-xs); }
-.product-ui-ready .ui-delta-dismiss { min-width: 30px; min-height: 30px; padding: 2px 8px; }
+.product-ui-ready .ui-delta-btn { min-height: 28px; padding: 4px 10px; font-size: var(--ui-font-xs); }
+.product-ui-ready .ui-delta-dismiss { min-width: 28px; min-height: 28px; padding: 2px 8px; }
 
 /* Wave 33 Track D: Interactive Pseudocode Tokens, Address Links & Explorer Filter/Sort */
 .product-ui-ready .ui-pseudocode [data-tok]:not(.tok-fn-link):not(.tok-addr-link) {

@@ -564,6 +564,7 @@ function normalizeDeltaForStorage(input) {
   const explorerSort = typeof rawResume.explorerSort === 'string' && VALID_EXPLORER_SORTS.has(rawResume.explorerSort)
     ? rawResume.explorerSort
     : 'address';
+  const explorerHideLibrary = rawResume.explorerHideLibrary !== false;
   const lastFunctionTab = typeof rawResume.lastFunctionTab === 'string' && VALID_FUNCTION_TABS.has(rawResume.lastFunctionTab)
     ? rawResume.lastFunctionTab
     : null;
@@ -583,6 +584,7 @@ function normalizeDeltaForStorage(input) {
     lastGoal: normalizeLastGoal(rawResume.lastGoal),
     explorerFilter,
     explorerSort,
+    explorerHideLibrary,
     lastFunctionTab,
     stagedAutoAnalysis: normalizeStagedAutoAnalysis(rawResume.stagedAutoAnalysis),
   };
@@ -639,6 +641,7 @@ function hydrateDeltaRecord(stored) {
       lastGoal: normalized.resume.lastGoal,
       explorerFilter: normalized.resume.explorerFilter,
       explorerSort: normalized.resume.explorerSort,
+      explorerHideLibrary: normalized.resume.explorerHideLibrary !== false,
       lastFunctionTab: normalized.resume.lastFunctionTab,
       stagedAutoAnalysis: normalized.resume.stagedAutoAnalysis,
     },
