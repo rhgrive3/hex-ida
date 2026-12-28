@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* Pinpoint ranks over the public-app corpus, one line per question.
  *
- *   node scripts/eval-pinpoint-corpus.mjs --corpus <dir> [--set development|training2|holdout|holdout2|holdout3|all] \
+ *   node scripts/eval-pinpoint-corpus.mjs --corpus <dir> [--set development|training2|holdout|holdout2|holdout3|holdout4|all] \
  *        [--only app,app] [--root <checkout to measure>] [--jobs 3] [--timeout 400] \
  *        [--out <json>] [--compare <earlier --out json>]
  *
@@ -31,12 +31,12 @@ const fail = message => { console.error(message); process.exit(2); };
 const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 
 const corpus = option('--corpus');
-const SETS = ['development', 'training2', 'holdout', 'holdout2', 'holdout3'];
+const SETS = ['development', 'training2', 'holdout', 'holdout2', 'holdout3', 'holdout4'];
 const set = option('--set', 'development');
 const jobs = Number(option('--jobs', '3'));
 const timeout = Number(option('--timeout', '400')) * 1000;
 if (!corpus || ![...SETS, 'all'].includes(set) || !(jobs >= 1) || !(timeout > 0)) {
-  fail('usage: eval-pinpoint-corpus.mjs --corpus <dir> [--set development|training2|holdout|holdout2|holdout3|all] [--only app,app] [--root <checkout>] [--jobs 3] [--timeout 400] [--out <json>] [--compare <json>]');
+  fail('usage: eval-pinpoint-corpus.mjs --corpus <dir> [--set development|training2|holdout|holdout2|holdout3|holdout4|all] [--only app,app] [--root <checkout>] [--jobs 3] [--timeout 400] [--out <json>] [--compare <json>]');
 }
 const root = path.resolve(option('--root', path.join(SCRIPTS, '..')));
 const fixture = readJson(option('--fixture', path.join(SCRIPTS, '../tests/fixtures/pinpoint-public-apps.json')));

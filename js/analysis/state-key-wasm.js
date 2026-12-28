@@ -44,6 +44,17 @@ export function hasSharedState(regions) {
   return false;
 }
 
+/** End of the smallest executable region that holds the text. */
+function textEnd(regions, textVa) {
+  let end = 0n;
+  for (const r of regions || []) {
+    const lo = big(r?.vmAddr ?? r?.address), size = big(r?.size);
+    if (r?.exec !== true || lo == null || size == null || textVa < lo || textVa >= lo + size) continue;
+    if (!end || lo + size < end) end = lo + size;
+  }
+  return end;
+}
+
 /** Function extents inside the code window, as ascending [start, end) words. */
 function extentsOf(symbols, textVa, bytes) {
   const starts = [], end = textVa + BigInt(bytes);
@@ -72,6 +83,13 @@ export class StateKeyScan {
     this.starts = this.textVa == null || (this.textVa & 3n) ? null : extentsOf(symbols, this.textVa, this.size);
     this.summaries = [];
     this.complete = (this.code?.length ?? 0) <= MAX_CODE_BYTES;
+    // REG-STATE-KEY-CUT (tests/state-key-scan.test.mjs): the input builder
+    // already cuts the code at 32 MiB, so its length alone looks complete.
+    if (this.starts && this.complete) {
+      const from = this.textVa + BigInt(this.size), to = textEnd(regions, this.textVa);
+      const beyond = raw => { const va = big(raw); return va != null && va >= from && va < to; };
+      if (from < to && Array.prototype.some.call(symbols.funcs, beyond)) this.complete = false;
+    }
   }
   get usable() { return !!(this.starts?.length && this.shared); }
   address(offset) { return this.textVa + BigInt(offset); }
@@ -134,7 +152,7 @@ export class StateKeyScan {
       const count = scan(ptr, bytes, op);
       if (count < 0 || count > capacity || data[8] !== count || !data[10] || data[10] > n) return null;
       const from = ptr + tail + codeBytes;
-      return { rows:new DataView(buffer.slice(from, from + count * RECORD[op])), count, next:first + data[10], skipped:data[9] };
+      return { rows:new DataView(buffer.slice(from, from + count * RECORD[op])), count, next:first + data[10], skipped:data[9] + data[11] };
     });
     if (!result) return null;
     if (result.skipped) this.complete = false;
@@ -200,9 +218,11 @@ export class StateKeyScan {
         if (row >= n || cell > i) return null;
         out.push({ row, cell, span:view.getUint32(row * 72 + 12, true) });
       }
-      return { out, bound:rows.filter((_, i) => view.getUint32(i * 72 + 28, true)).map(row => row.function) };
+      const kept = rows.map((_, i) => view.getUint32(i * 72 + 28, true));
+      return { out, bound:rows.filter((_, i) => kept[i]).map(row => row.function), dropped:kept.includes(0xffffffff) };
     });
     if (!picked) return null;
+    if (picked.dropped) this.complete = false;
     const cells = [], items = [];
     for (const { row, cell, span } of picked.out) {
       const { base, off, kind, text } = rows[row];

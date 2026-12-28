@@ -14,13 +14,14 @@ using V = uint64_t;
 constexpr U kMinCells = 3;            // as in REG-STATE-KEY-PAIR
 constexpr U kMaxItems = 4096;
 constexpr U kMaxCells = 4096;
+constexpr U kDropped = 0xffffffffu;    // the item table was full
 
 enum AccessFlag : U { Read = 1, Write = 2, Escapes = 4, Reset = 8, Update = 16, Serializer = 32 };
 
 struct Bind {
   V base;
   int32_t off;
-  U span, kind, function, length, item;   // item: out, one-based; 0 rejected
+  U span, kind, function, length, item;   // item: out, one-based; 0 rejected, or kDropped
   uint8_t text[40];
 };
 struct Item { U row, cell; };
@@ -82,7 +83,7 @@ int32_t select(Bind* rows, U n, Item* items) {
         if (same_text(rows[items[k].row], rows[i])) { at = k; break; }
       }
       if (at == count) {
-        if (count == kMaxItems) continue;
+        if (count == kMaxItems) { rows[i].item = kDropped; continue; }
         if (cell == 0xffffffffu) cell = cells++;
         items[count++] = {i, cell};
       } else if (rows[items[at].row].span < rows[i].span) rows[items[at].row].span = rows[i].span;
@@ -140,7 +141,8 @@ int32_t weigh(Row* rows, U n, U* seen, U* total, U cells) {
 
 extern "C" {
 // op 0 chooses unambiguous keys: n Bind rows grouped by ascending function,
-// then room for n Items. Returns the accepted unique key/cell items.
+// then room for n Items. Returns the accepted unique key/cell items. A valid
+// row beyond the 4096 items it can hold is marked, so the host can say so.
 // op 1 weighs accesses: n Rows grouped by ascending function, then two words
 // per cell. Fills points, the number of named cells the function stores to and
 // the number of functions writing the cell.

@@ -111,6 +111,7 @@ struct Work {
   U bind_nodes[kMaxBinds], bind_count;
   U touched[kOffsets];
   Edge passed[kPassed];
+  U dropped;                             // a table was full, the function is known in part
 };
 // Lent by the caller behind the output, so a scan owns no global state.
 // MEMBER_WORKSPACE in member-label-wasm.js has the same size.
@@ -154,14 +155,32 @@ inline bool branch_target(U w, I& delta) {
   else return false;
   return true;
 }
+// FCMP, FCMPE and FCCMP set flags only. Bit 4 selects FCMPE; the low bits of
+// FCCMP are flag values, not a register.
+inline bool float_compare(U w) {
+  return (w & 0xff20fc07u) == 0x1e202000u || (w & 0xff200c00u) == 0x1e200400u;
+}
 // GP destination of a non-memory instruction; 32 for none.
 inline U destination(U w) {
   if ((w & 0x0e000000u) == 0x0e000000u) {
-    if ((w & 0x5f20fc00u) == 0x1e200000u || (w & 0x5f200000u) == 0x1e000000u) return w & 31;
+    // REG-FLOAT-CONVERT (tests/float-convert-scan.test.mjs): SCVTF S0,W8,
+    // UCVTF and FMOV S0,W8 write a vector register. Taking them for a write of
+    // X0 lost the receiver and left the old value in S0.
+    if ((w & 0x5f20fc00u) == 0x1e200000u || (w & 0x5f200000u) == 0x1e000000u) {
+      const U op = w >> 16 & 7;
+      return op == 2 || op == 3 || op == 7 ? 32 : w & 31;
+    }
     if ((w & 0xbfe0e400u) == 0x0e002400u) return w & 31;
     return 32;
   }
+  // REG-SYSTEM-READ (tests/float-convert-scan.test.mjs): MRS Xt and SYSL Xt
+  // write a register although they are encoded among the hints. X8 kept a
+  // field address after "mrs x8, tpidr_el0" and named the wrong field.
+  if ((w & 0xfff00000u) == 0xd5300000u || (w & 0xfff80000u) == 0xd5280000u) return (w & 31) == 31 ? 32 : w & 31;
   if ((w & 0x1c000000u) == 0x14000000u) return 32;
+  // REG-STACK-MOVE (tests/float-convert-scan.test.mjs): "sub sp, sp, x9, uxtx"
+  // and "and sp, x9, #-32" move the stack. Slots of the old frame are gone.
+  if ((w & 31) == 31 && ((w & 0x3fe00000u) == 0x0b200000u || ((w & 0x1f800000u) == 0x12000000u && (w >> 29 & 3) != 3))) return 31;
   if ((w & 0x1f000000u) == 0x11000000u) return (w & 31) == 31 && (w & 0x20000000u) ? 32 : w & 31;
   return (w & 31) == 31 ? 32 : w & 31;
 }
@@ -215,7 +234,7 @@ struct Scanner {
       const auto& n = s.nodes[i];
       if (n.kind == kind && n.parent == parent && n.off == off) return i;
     }
-    if (s.node_count == kMaxNodes) return 0;
+    if (s.node_count == kMaxNodes) { s.dropped = 1; return 0; }
     const U id = s.node_count++;
     s.nodes[id] = {parent, s.heads[h], off, kind};
     s.uses[id] = {};
@@ -227,7 +246,7 @@ struct Scanner {
     return x.kind == ArgumentNode && x.off < kParameters ? U(x.off) + 1 : 0;
   }
   // The callee's argument k holds this object. member_rank.cpp carries the
-  // global pointer over these edges: player_exp_gain(player, n) uses [x0,#0x38].
+  // global pointer over these edges: earn(player, n) uses [x0,#0x38].
   void passed(U site, V target) {
     if (!target) return;
     for (U k = 0; k < kParameters; ++k) {
@@ -268,7 +287,7 @@ struct Scanner {
       s.regs.v[r] = value_of(node(ArgumentNode, 0, 16 + r));
     }
     s.regs.r[31].kind = Stack;
-    s.pending_count = s.write_count = s.piece_count = s.event_count = s.bind_count = 0;
+    s.pending_count = s.write_count = s.piece_count = s.event_count = s.bind_count = s.dropped = 0;
     forget_stack();
     for (U i = 0; i < n; ++i) {
       const U w = in.code[first + i];
@@ -289,7 +308,7 @@ struct Scanner {
         if (m.mode == HEX_ARM64_MEM_MODE_PRE || m.mode == HEX_ARM64_MEM_MODE_POST) count_write(m.base);
       } else {
         count_write(destination(w));
-        if ((w & 0x0e000000u) == 0x0e000000u) count_float(w & 31);
+        if ((w & 0x0e000000u) == 0x0e000000u && !float_compare(w) && destination(w) == 32) count_float(w & 31);
       }
     }
   }
@@ -367,7 +386,8 @@ struct Scanner {
   }
   Event* event(U site, EventKind kind) {
     auto& s = work;
-    if (in.op != 1 || s.event_count == kMaxEvents) return nullptr;
+    if (in.op != 1) return nullptr;
+    if (s.event_count == kMaxEvents) { s.dropped = 1; return nullptr; }
     auto& e = s.events[s.event_count++];
     e = {};
     e.site = site; e.kind = kind; e.label = kNoLabel;
@@ -417,7 +437,8 @@ struct Scanner {
         return;
       }
     }
-    if (s.write_count < kMaxWrites) s.writes[s.write_count++] = {off, n, site, uint8_t(width), uint8_t(vector), mod};
+    if (s.write_count == kMaxWrites) s.dropped = 1;
+    else s.writes[s.write_count++] = {off, n, site, uint8_t(width), uint8_t(vector), mod};
   }
   bool place(const Value& p, I disp, U& n, V& off) const {
     if (p.kind == Const) {
@@ -431,7 +452,7 @@ struct Scanner {
     return true;
   }
 
-  // REG-MEMBER-ELEMENT (tests/member-shape.test.mjs): Add_Ammo(who, kind, n) is
+  // REG-MEMBER-ELEMENT (tests/member-shape.test.mjs): give(who, kind, n) is
   // who->ammo[kind] += n. The index is unknown, but a load and a store through
   // the same unchanged registers reach the same element. For shape() only: an
   // element has no fixed offset that a label elsewhere could be compared with.
@@ -463,7 +484,8 @@ struct Scanner {
   void immediate(U site, const Value& base, U reg, I disp, U width, V value) {
     auto& s = work;
     if (width < 8) value &= (V(1) << (8 * width)) - 1;
-    if (!printable(value, width) || s.piece_count == kMaxPieces) return;
+    if (!printable(value, width)) return;
+    if (s.piece_count == kMaxPieces) { s.dropped = 1; return; }
     U space = 0x80000000u | reg; V at = V(disp);
     if (base.kind == Stack) { space = 0; at += base.v; }
     else if (base.kind == Field) { space = base.node + 1; at += base.v; }
@@ -620,6 +642,20 @@ struct Scanner {
     return zero;
   }
 
+  // REG-ATOMIC-EXCHANGE (tests/float-convert-scan.test.mjs): only LDADD adds.
+  // SWP and CAS store the register they are given: "flag.exchange(1)" was
+  // listed as an addition to the flag. Other operations change the value in a
+  // way that is not followed.
+  Value atomic(U self, const HexArm64MemAccess& m) const {
+    Value old = value_of(self);
+    const Value given = m.value_reg < 32 ? reg(m.value_reg) : Value{};
+    if (m.atomic_op == HEX_ARM64_ATOMIC_SWP || m.atomic_op == HEX_ARM64_ATOMIC_CAS) return given;
+    if (m.atomic_op != HEX_ARM64_ATOMIC_LDADD) return derived(old);
+    if (given.kind != Const) return combine(old, given, Add);
+    old.v += m.size == 8 ? given.v : V(sext(given.v & 0xffffffffu, 32));
+    return old;
+  }
+
   void memory(U site, const HexArm64MemAccess& m) {
     auto& s = work;
     Value base;
@@ -628,6 +664,11 @@ struct Scanner {
     const bool post = m.mode == HEX_ARM64_MEM_MODE_POST, fixed = m.has_disp && !m.indexed && !m.prefetch;
     const I disp = fixed && !post ? m.disp : 0;
     const U each = m.pair ? m.element_size : m.size, parts = m.pair ? 2 : 1;
+    // REG-MEMBER-ATOMIC (tests/member-shape.test.mjs): the compiler's helper
+    // for "ldadd w0, w0, [x1]" has the exact form of value += amount and is
+    // called from everywhere; the other atomic updates count references. They
+    // say nothing by their form. A label next to the field still counts.
+    const bool form = !m.rmw && !(m.atomic_op >= HEX_ARM64_ATOMIC_EXCL_LOAD && m.atomic_op <= HEX_ARM64_ATOMIC_EXCL_STORE_PAIR);
     Value loaded[2];
     if (fixed && m.store && !m.load && !m.vector) for (U i = 0; i < parts; ++i) {
       const U r = i ? m.reg2 : m.reg;
@@ -654,29 +695,25 @@ struct Scanner {
         const U r = i ? m.reg2 : m.reg;
         if (m.load && !m.store) {
           loaded[i] = value_of(node(LoadNode, n, off));
-          use(loaded[i].node, nullptr, site, each, m.vector);
+          if (form) use(loaded[i].node, nullptr, site, each, m.vector);
           access(site, false, n, off, each, m.vector, 0);
         } else if (m.store) {
-          const Value v = m.vector ? s.regs.v[r] : reg(r);
           const U self = node(LoadNode, n, off);
+          const Value v = m.rmw ? atomic(self, m) : m.vector ? s.regs.v[r] : reg(r);
           uint8_t mod = Unrelated;
-          if (m.rmw) mod = Add;
-          else if (v.kind == Field && self && v.node == self) mod = v.v ? uint8_t(v.mod | AddConst) : v.mod;
+          if (v.kind == Field && self && v.node == self) mod = v.v ? uint8_t(v.mod | AddConst) : v.mod;
           else if (v.kind == Field && v.mod) mod = Derived;
           else if (v.kind == Const) mod = Literal;
           else if (v.kind == Field && work.nodes[v.node].kind == ArgumentNode) mod = FromArg;
-          Value stored = v;
-          if (m.rmw) { stored = value_of(self); stored.mod = Add; }
-          use(self, &stored, site, each, m.vector);
+          if (form) use(self, &v, site, each, m.vector);
           access(site, true, n, off, each, m.vector, mod);
         }
       }
-    } else if (!m.prefetch && !m.pair && base.kind != Stack) {
+    } else if (form && !m.prefetch && !m.pair && base.kind != Stack) {
       const U self = element(base, m, disp);
       if (self && m.load && !m.store) { loaded[0] = value_of(self); use(self, nullptr, site, each, m.vector); }
       else if (self && m.store) {
-        Value v = m.vector ? s.regs.v[m.reg] : reg(m.reg);
-        if (m.rmw) { v = value_of(self); v.mod = Add; }
+        const Value v = m.vector ? s.regs.v[m.reg] : reg(m.reg);
         use(self, &v, site, each, m.vector);
       }
     }
@@ -721,7 +758,7 @@ struct Scanner {
       assign(d, {});
       return;
     } else if ((w & 0xbfbffc00u) == 0x0e21d800u) v = a;                                    // vector SCVTF
-    else if ((w & 0xffa0fc17u) == 0x1e202000u) return;                                     // FCMP
+    else if (float_compare(w)) return;
     const U rd = destination(w);
     if (rd < 31) { assign(rd, {}); return; }
     assign_float(d, v);
@@ -854,7 +891,7 @@ struct Scanner {
       visit(i, x);
     }
   }
-  // REG-MEMBER-SHAPE (tests/member-shape.test.mjs): HP_LOSE(player, n) in a
+  // REG-MEMBER-SHAPE (tests/member-shape.test.mjs): lose(player, n) in a
   // binary without a single useful string. Every program that keeps score has
   // small functions that add or subtract an argument in one 32-bit field.
   // kShape scores that form; it cannot tell which quantity the field is.
@@ -912,7 +949,7 @@ struct Scanner {
         return;
       }
     }
-    if (s.bind_count == kMaxBinds) return;
+    if (s.bind_count == kMaxBinds) { s.dropped = 1; return; }
     s.bind_nodes[s.bind_count] = e.node;
     s.binds[s.bind_count++] = {function, label, weight, width,
       uint8_t((e.vector ? Vector : 0) | (e.node ? 0 : Global)), 0, uint8_t(parameter(e.node)), e.off, root(e.node)};
@@ -984,7 +1021,8 @@ struct Scanner {
         if (match) bind_argument(j, e.label, weight);
       } else bind_argument(j, e.label, values == 1 ? weight : weight * 0.7f);
     }
-    if (!text.key || s.events[from].kind != Call || s.bind_count == kMaxBinds) return;
+    if (!text.key || s.events[from].kind != Call) return;
+    if (s.bind_count == kMaxBinds) { s.dropped = 1; return; }
     s.bind_nodes[s.bind_count] = kNoLabel;
     s.binds[s.bind_count++] = {function, e.label, weight, 0, 0, 1, uint8_t(computed), e.site, s.events[from].off};
   }
@@ -994,7 +1032,7 @@ struct Scanner {
 extern "C" {
 // header: [0] code words, [1] ranges, [2] functions, [3] texts, [4] inlines,
 // [5] output capacity. Output: [8] records, [9] skipped oversized functions,
-// [10] first function not scanned.
+// [10] first function not scanned, [11] functions known in part (full table).
 // Tables follow in that order, then code, output, [op 0: offset counts], Work.
 // op 0: Row per write, string reference and text object. op 1: Bind per label
 // and field near it. op 2: CallRow per direct call. Functions are contiguous slices of the packed code.
@@ -1031,17 +1069,18 @@ int32_t hex_member_scan(uint32_t* data, uint32_t size, uint32_t op) {
   __builtin_memset(work.touched, 0, sizeof(work.touched));
   __builtin_memset(work.passed, 0, sizeof(work.passed));
   work.epoch = 0;
-  U skipped = 0, next = 0;
+  U skipped = 0, next = 0, partial = 0;
   for (; next < in.function_count; ++next) {
     const auto& f = in.functions[next];
     if (f.last - f.first > kMaxWords) { ++skipped; continue; }
     const U before = out.count;
     if (op == 2) calls_of(in, out, next);
-    else Scanner(in, work, out, next).run();
+    else { Scanner(in, work, out, next).run(); partial += work.dropped; }
     if (out.full) {
       out.count = before;
       // The rows are dropped, so the offsets must not count twice either.
       if (!op) for (U i = 0; i < kOffsets; ++i) if (work.touched[i] == next + 1) --in.counts[i];
+      if (op != 2) partial -= work.dropped;
       break;
     }
   }
@@ -1049,6 +1088,7 @@ int32_t hex_member_scan(uint32_t* data, uint32_t size, uint32_t op) {
   data[8] = out.count;
   data[9] = skipped;
   data[10] = next;
+  data[11] = partial;
   return static_cast<int32_t>(out.count);
 }
 }

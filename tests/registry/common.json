@@ -1153,6 +1153,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/float-convert-scan.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/member-label-rank.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

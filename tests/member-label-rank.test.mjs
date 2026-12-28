@@ -233,6 +233,49 @@ test('REG-QUANTITY-WORDS: a question in Japanese finds the English name', () => 
   assert.ok(!found('mp3 player', 'mana'));
 });
 
+test('REG-MEMBER-COMPOUND: a word that only contains a quantity is another word', async () => {
+  const ids = q => quantitiesOf(compileGoal(q).goal);
+  for (const [q, want] of [['ライフルの残弾', ['ammo']], ['ドライフルーツ', []], ['ライフサイクル', []], ['マナーモード', []], ['ダイヤル', []],
+    ['エンドポイント', []], ['チェックポイント', []], ['hit points', ['hp']], ['magic points', ['mp']], ['spell points', ['mp']],
+    // Controls: the plain words, alone and inside a phrase.
+    ['ライフ', ['hp']], ['ライフを増やす', ['hp']], ['マナ', ['mp']], ['ダイヤ', ['gem']], ['ポイント', ['points']],
+    ['ライフルとライフ', ['hp']], ['skill points', ['points']], ['player hit points', ['hp']], ['mana points', ['mp']]]) assert.deepEqual(ids(q), want, q);
+  const labels = async (quantity, texts) => {
+    const p = new Objects();
+    texts.forEach((text, i) => p.show(`show${i}`, text, 0x20 + 4 * i));
+    const { index } = await rankProgram(p, quantity);
+    return index.labels.get(quantity).map(l => index.texts[l.text]).sort();
+  };
+  assert.deepEqual(await labels('hp', ['ライフル', 'ライフサイクル開始', 'ライフ', 'ライフルのライフ']), ['ライフ', 'ライフルのライフ']);
+  assert.deepEqual(await labels('mp', ['マナーモード', 'マナ']), ['マナ']);
+  assert.deepEqual(await labels('gem', ['ダイヤル', 'ダイヤ']), ['ダイヤ']);
+  assert.deepEqual(await labels('time', ['タイムライン', '残り時間']), ['残り時間']);
+  assert.deepEqual(await labels('points', ['エンドポイント', 'ポイント']), ['ポイント']);
+});
+
+test('REG-MEMBER-MANY: one text that names many quantities does not stop the overview', async () => {
+  const text = 'HP:%d MP:%d EXP:%d Gold:%d Food:%d Ammo:%d';
+  for (const automatic of [false, true]) {
+    const input = new Objects().show('status', text, 0x20).gain('earn', 0x20).fn('draw', op.nop, op.ret).build();
+    const index = await collectFieldLabels({ ...input, automatic });
+    for (const id of ['hp', 'mp', 'exp', 'money', 'food', 'ammo']) assert.equal(index.labels.get(id).length, 1, id);
+    assert.deepEqual((await index.rank(['hp'])).map(r => input.name(r.addr)), ['earn']);
+  }
+});
+
+test('a medal label belongs to the medal button', () => {
+  assert.deepEqual(quantitiesOf(goalFromPreset('medal')), ['medal']);
+});
+
+test('one question can be cancelled without spoiling the index for the next', async () => {
+  const { index, input } = await rankProgram(new Objects().show('status', 'Gold', 0x20).gain('earn', 0x20), 'money');
+  const stop = new AbortController();
+  stop.abort();
+  await assert.rejects(index.rank(['money'], stop.signal), { name:'AbortError' });
+  await assert.rejects(index.leads(['money'], stop.signal), { name:'AbortError' });
+  assert.deepEqual((await index.rank(['money'], new AbortController().signal)).map(r => input.name(r.addr)), ['earn']);
+});
+
 const LABEL_ROW = { code:'field-label', points:40, detail:{ label:'karma', site:4n, keyed:false, reader:8n } };
 test('a field label is an inference that cannot name the value', async () => {
   const code = 'fn-field-label';

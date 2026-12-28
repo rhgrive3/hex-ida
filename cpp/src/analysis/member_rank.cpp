@@ -23,6 +23,7 @@ constexpr U kMaxTokens = 48;
 constexpr U kMaxFormats = 12;
 
 struct Term { const uint8_t* text; U length, quantity; };
+constexpr U kUnrelated = 0xffffffffu;    // quantity of a word that only contains a label word
 struct Hit { U text, quantity; float weight; int8_t item, integer, real; uint8_t key; };
 static_assert(sizeof(Hit) == 16);
 struct Token { U at, length; bool ascii; };
@@ -115,6 +116,13 @@ struct Label {
       i = j;
     }
   }
+  // REG-MEMBER-COMPOUND (tests/member-label-rank.test.mjs): Japanese is written
+  // without spaces, so the bytes of "life" also occur in "rifle" and those of
+  // "mana" in "manners". Blank such words before looking for a quantity.
+  void hide(const Term& t) {
+    if (t.text[0] < 0x80) return;
+    for (U at; (at = find_bytes(text, length, t.text, t.length)) < length;) for (U k = 0; k < t.length; ++k) text[at + k] = ' ';
+  }
   bool token_is(U i, const uint8_t* word, U n) const {
     return tokens[i].ascii && tokens[i].length == n && equal_fold(text + tokens[i].at, word, n);
   }
@@ -169,7 +177,9 @@ int32_t match(U* data, U size) {
     Label label;
     if (!label.load(blob + text_rows[2*i], text_rows[2*i+1])) continue;
     const U first = count;
+    for (U t = 0; t < terms; ++t) if (term_rows[3*t+2] == kUnrelated) label.hide({blob + term_rows[3*t], term_rows[3*t+1], kUnrelated});
     for (U t = 0; t < terms; ++t) {
+      if (term_rows[3*t+2] == kUnrelated) continue;
       const Term term{blob + term_rows[3*t], term_rows[3*t+1], term_rows[3*t+2]};
       const U at = label.find(term);
       if (at == label.length) continue;
@@ -284,7 +294,7 @@ struct Pass { U caller, callee, root; uint8_t to, own; uint16_t pad; };
 static_assert(sizeof(Pass) == 16);
 
 // REG-MEMBER-PASSED (tests/member-label-rank.test.mjs): the status line reads
-// player->exp through a global pointer, player_exp_gain(p, n) through x0. All
+// player->gold through a global pointer, earn(p, n) through x0. All
 // callers pass the same pointer, so both are one object. An argument that
 // receives two different objects stays unknown.
 // header: [0] edges, [1] functions. Then edges and one cell per argument, kept

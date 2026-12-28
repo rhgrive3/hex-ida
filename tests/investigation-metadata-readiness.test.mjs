@@ -84,6 +84,7 @@ test('cold goal ranks with recovered synthetic RTTI and reuses it for the same s
   const rtti = result.context.cxxRtti;
   assert.equal(rtti.byFunction.get(textVa)?.primaryOwner, 'Widget');
   assert.ok(result.candidates.some(c => c.addr === textVa && c.classOwner === 'Widget'));
+  // REG-STATE-KEY-COLD-READ: this image has no data or bss section.
   assert.ok(reads.length > 0 && reads.every(([start]) => start >= SECTION_OFFSET), 'no executable content read');
   const readCount = reads.length;
   const repeat = await service.prepareGoal(goal);

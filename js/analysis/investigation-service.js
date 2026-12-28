@@ -693,7 +693,9 @@ export class InvestigationService {
     // Not `input`: a code-only and a full projection hold the same code.
     const facts = [...Object.values(fileBackedInputKey(this.app)), input.textVa, input.codeBytes.length, symbols.funcs, symbols.gen, kind === 'countdowns' ? null : strings];
     const cached = this.stateEvidence[kind];
-    if (cached && facts.every((value, i) => value === cached.facts[i])) return cached.value;
+    // REG-STATE-KEY-AUTOMATIC (tests/state-key-rank.test.mjs): an index built for
+    // a manual question tolerates a missing engine. The overview must not.
+    if (cached && (cached.automatic || !automatic) && facts.every((value, i) => value === cached.facts[i])) return cached.value;
     // REG-STATE-KEY-CACHE (tests/state-key-rank.test.mjs): renaming or a new
     // function list replaces symbols without a new epoch. Keep object identity
     // in the key so an old extent table cannot answer for the new one.
@@ -710,7 +712,7 @@ export class InvestigationService {
       return collect({ codeBytes:input.codeBytes, textVa:input.textVa, regions, symbols, strings, signal, automatic });
     }, options);
     this.shared.delete(key);
-    if (value) this.stateEvidence[kind] = { facts, value };
+    if (value) this.stateEvidence[kind] = { facts, value, automatic };
     return value;
   }
 
@@ -1377,8 +1379,8 @@ export class InvestigationService {
         const quantities = quantitiesOf(goal);
         if (quantities.length || asksForAmount(goal)) {
           const index = await this.#stateEvidence(context, options, 'labels', input);
-          if (quantities.length) fieldLabels = await index?.rank(quantities) ?? null;
-          valueForms = await index?.leads(quantities) ?? null;
+          if (quantities.length) fieldLabels = await index?.rank(quantities, options.signal) ?? null;
+          valueForms = await index?.leads(quantities, options.signal) ?? null;
           if (index?.complete === false) stateComplete = false;
         }
         if (goal.expects?.countdown) countdowns = await this.#stateEvidence(context, options, 'countdowns', input);
@@ -1611,8 +1613,8 @@ export class InvestigationService {
         if (index) for (const goal of GOALS) {
           const quantities = quantitiesOf(goal);
           if (!quantities.length) continue;
-          fieldLabels.set(goal.id, await index.rank(quantities));
-          valueForms.set(goal.id, await index.leads(quantities));
+          fieldLabels.set(goal.id, await index.rank(quantities, options.signal));
+          valueForms.set(goal.id, await index.leads(quantities, options.signal));
         }
         forms = index?.shapes ?? [];
         if (stateKeys?.complete === false || index?.complete === false) stateNotes.push('state-keys-partial');

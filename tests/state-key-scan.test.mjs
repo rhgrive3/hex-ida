@@ -151,6 +151,65 @@ test('a full record table resumes at the function that did not fit', async () =>
   assert.equal(Object.keys(uses('keya')).filter(name => /^r\d/.test(name)).length, count);
 });
 
+test('REG-STATE-KEY-CELLS: thousands of saved fields are matched without comparing all pairs', async () => {
+  // Overlapping, adjacent and unordered cells; the expected uses come from a plain search.
+  const count = 1200, key = i => `k${String.fromCharCode(97 + i % 26, 97 + (i / 26 | 0) % 26, 97 + (i / 676 | 0))}`;
+  const place = i => 0x100 + 8 * ((i * 7) % count);
+  const { uses, result } = await scan(p => {
+    for (let from = 0; from < count; from += 40) p.saver(`save${from}`, Array.from({ length:40 }, (_, i) => [key(from + i), place(from + i)]));
+    for (let i = 0; i < count; i += 97) p.bump(`earn${i}`, place(i));
+    p.bump('beside', place(0) + 4);
+  });
+  assert.equal(result.complete, true);
+  for (let i = 0; i < count; i += 97) assert.deepEqual(Object.keys(uses(key(i))).filter(n => n.startsWith('earn')), [`earn${i}`]);
+  assert.equal(uses(key(0)).beside, undefined);
+});
+
+test('REG-STATE-KEY-PARTIAL: a function with more fields than the table is reported', async () => {
+  const touch = n => Array.from({ length:n }, (_, i) => [op.ldrw(9, 8, 0x100 + 4 * i)]);
+  const complete = async n => (await scan(p => p.saver('save', FILLER).bump('earn', 0x100)
+    .fn('wide', op.adrp(8, STATE), touch(n), op.ret))).result.complete;
+  assert.equal(await complete(512), true);
+  assert.equal(await complete(513), false);
+});
+
+test('REG-STATE-KEY-PARTIAL: more than eight private timers in one function are reported', async () => {
+  const run = async n => (await collectCountdowns(program(p => p.fn('tick', Array.from({ length:n }, (_, i) => [
+    op.ldrs(1, 19, 4 * i), op.fsub(1, 1, 0), op.strs(1, 19, 4 * i), op.fcmp0(1)]).flatMap(x => [op.adrp(19, STATE), x]), op.ret)))).complete;
+  assert.equal(await run(8), true);
+  assert.equal(await run(9), false);
+});
+
+test('REG-STATE-KEY-PARTIAL: more keys than the item table are reported', () => {
+  const n = 4097, bytes = n * 80;
+  const dropped = runAutoBatch('state_key_rank', 'hex_state_key_rank', bytes, (rank, buffer, ptr) => {
+    const view = new DataView(buffer, ptr, bytes);
+    new Uint8Array(buffer, ptr, bytes).fill(0);
+    for (let i = 0; i < n; ++i) {
+      view.setBigUint64(i * 72, STATE, true); view.setInt32(i * 72 + 8, i * 8, true);
+      view.setUint32(i * 72 + 12, 4, true); view.setUint32(i * 72 + 16, 1, true); view.setUint32(i * 72 + 20, i / 100 | 0, true);
+      const text = new TextEncoder().encode(`k${i}`);
+      view.setUint32(i * 72 + 24, text.length, true); new Uint8Array(buffer, ptr + i * 72 + 32, text.length).set(text);
+    }
+    assert.equal(rank(ptr, bytes, 0, n, 0), 4096);
+    return Array.from({ length:n }, (_, i) => view.getUint32(i * 72 + 28, true)).filter(item => item === 0xffffffff);
+  });
+  assert.equal(dropped.length, 1);
+});
+
+test('REG-STATE-KEY-CUT: functions behind the 32 MiB window make the result partial', async () => {
+  const input = program(p => p.saver('save', FILLER).bump('earn', 0x100));
+  const all = await collectStateKeys(input);
+  assert.equal(all.complete, true);
+  // The reader stops before the last function, which the region still holds.
+  const last = Number(input.symbols.funcs[input.symbols.funcs.length - 1] - input.textVa);
+  const cut = await collectStateKeys({ ...input, codeBytes:input.codeBytes.subarray(0, last) });
+  assert.equal(cut.complete, false);
+  // A function of another section is not missing code.
+  const text = REGIONS.map(r => r.id === 'text' ? { ...r, size:BigInt(last) } : r);
+  assert.equal((await collectStateKeys({ ...input, codeBytes:input.codeBytes.subarray(0, last), regions:text })).complete, true);
+});
+
 test('REG-STATE-KEY-BATCH: a text made of tiny functions stays inside the scratch limit', async () => {
   const count = 400000, code = new Uint32Array(count).fill(op.ret);
   const funcs = BigUint64Array.from({ length:count }, (_, i) => 0x100000000n + BigInt(4 * i));

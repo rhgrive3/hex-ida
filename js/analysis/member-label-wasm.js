@@ -1,6 +1,6 @@
 // @ts-check
 import { StateKeyScan, rangesOf } from './state-key-wasm.js';
-import { QUANTITIES } from './quantity-words.js';
+import { QUANTITIES, UNRELATED } from './quantity-words.js';
 
 /* Rank hints from labels shown, saved or loaded next to a field of an object.
  *
@@ -19,12 +19,13 @@ const PASS = 16, PASS_BATCH = 65536, PARAMETERS = 4, ROWS = 32768, BINDS = 16384
 const WINDOW = 2 * 1024 * 1024, MAX_WORDS = 16384;
 const MAX_FUNCTIONS = 32768, MAX_WRITES = 120000, MAX_REFS = 1 << 20, MAX_PASSES = 200000, MAX_TOTAL_BINDS = 16384;
 const MAX_LABEL_FUNCTIONS = 4096;
-const TEXT_BATCH = 16384, TEXT_BYTES = 1 << 20;
-const NO_LABEL = 0xffffffff;
+const TEXT_BATCH = 8192, TEXT_BYTES = 1 << 20;
+const NO_LABEL = 0xffffffff, NO_QUANTITY = 0xffffffff;
 // Unlike a saved field, an object is often reached through a pointer slot.
 const OBJECT_SECTION = /^(?:__data|__bss|__common|__const|__got|__auth_got|\.data|\.data\.rel\.ro|\.got|\.bss)$/;
 const Tag = { write:1, text:2, inline:3, object:4, argument:5, passed:6, shape:7 };
 
+const pause = () => new Promise(resolve => setTimeout(resolve, 0)); // clock-ok: cooperative yield for cancellation
 const encoder = new TextEncoder(), decoder = new TextDecoder();
 
 class Rows {
@@ -66,17 +67,21 @@ export class MemberLabelIndex extends StateKeyScan {
     /** @type {Map<string, {text:number, weight:number, item:number, integer:number, real:number, key:number}[]>} */
     this.labels = new Map();
   }
+  // Addresses are map keys here. Above 2^53 two of them can become one number.
+  get usable() {
+    return super.usable && this.ranges.every(v => v <= Number.MAX_SAFE_INTEGER) && this.address(this.size) <= Number.MAX_SAFE_INTEGER;
+  }
   textId(text) {
     let id = this.textIds.get(text);
     if (id === undefined) { id = this.texts.length; this.texts.push(text); this.textIds.set(text, id); }
     return id;
   }
   // Every function in `list`, packed into engine batches of whole functions.
-  async scan(op, list, tables, visit) {
+  async scan(op, list, tables, visit, signal = this.signal) {
     const { starts } = this;
     for (let from = 0; from < list.length;) {
-      if (from) await new Promise(resolve => setTimeout(resolve, 0)); // clock-ok: cooperative yield for cancellation
-      this.signal?.throwIfAborted();
+      if (from) await pause();
+      signal?.throwIfAborted();
       const batch = [];
       let words = 0, at = from;
       for (; at < list.length && batch.length < MAX_FUNCTIONS; ++at) {
@@ -138,9 +143,10 @@ export class MemberLabelIndex extends StateKeyScan {
         const used = new Uint32Array(buffer, ptr + countAt, OFFSETS);
         for (let i = 0; i < OFFSETS; ++i) counts[i] += used[i];
       }
-      return { rows:new DataView(buffer.slice(ptr + outAt, ptr + outAt + count * record)), count, next:data[10] };
+      return { rows:new DataView(buffer.slice(ptr + outAt, ptr + outAt + count * record)), count, next:data[10], partial:data[11] };
     });
     if (!result) return null;
+    if (result.partial) this.complete = false;
     for (let i = 0; i < result.count; ++i) visit(result.rows, i * record, batch);
     return result.next;
   }
@@ -216,7 +222,7 @@ export class MemberLabelIndex extends StateKeyScan {
     const shapes = this.lead([]);
     if (!shapes) return false;
     this.shapes = shapes;
-    return this.resolve(passes) && this.match();
+    return await this.resolve(passes) && await this.match();
   }
 
   /** The clearest forms, given the functions that name a quantity or are called by one that does. */
@@ -254,7 +260,7 @@ export class MemberLabelIndex extends StateKeyScan {
    * name the quantity or are called by code that does come first; without any
    * such text this is the same list for every quantity.
    */
-  async leads(quantities) {
+  async leads(quantities, signal = this.signal) {
     const { functions, labels } = this.named(quantities);
     if (!functions.length || !this.forms.count) return this.shapes;
     /** @type {Map<number, {function:number, called:boolean, weight:number, text:number}>} */
@@ -269,19 +275,21 @@ export class MemberLabelIndex extends StateKeyScan {
       const fn = batch[view.getUint32(at, true)].function, callee = this.indexOf.get(Number(view.getBigUint64(at + 8, true)) - textVa);
       const from = own.get(fn);
       if (from && callee !== undefined && callee !== fn) note(called, callee, from.weight, from.text);
-    });
+    }, signal);
     if (!done) return null;
     return this.lead([...own.values(), ...called.values()].sort((a, b) => a.function - b.function || Number(a.called) - Number(b.called)));
   }
 
   // Follow global pointers into the functions that receive them.
-  resolve(passes) {
+  async resolve(passes) {
     const functions = this.rootRows.size, cells = this.roots = new Uint32Array(functions * PARAMETERS);
     // A cell changes at most twice (unset, one object, several), so this ends.
     // Stopping early kept PLAYER for a function that ENEMY reaches in 7 steps.
     for (let changed = 1; changed;) {
       changed = 0;
       for (let from = 0; from < passes.count; from += PASS_BATCH) {
+        await pause();
+        this.signal?.throwIfAborted();
         const count = Math.min(PASS_BATCH, passes.count - from);
         const cellAt = 32 + count * PASS, bytes = cellAt + cells.byteLength;
         const done = this.batch('member_rank', 'hex_member_rank', bytes, (run, buffer, ptr) => {
@@ -319,8 +327,9 @@ export class MemberLabelIndex extends StateKeyScan {
   }
 
   // Which texts name which quantity.
-  match() {
-    const terms = QUANTITIES.flatMap((q, i) => q.words.map(word => ({ quantity:i, bytes:encoder.encode(word) })));
+  async match() {
+    const terms = QUANTITIES.flatMap((q, i) => q.words.map(word => ({ quantity:i, bytes:encoder.encode(word) })))
+      .concat(UNRELATED.map(word => ({ quantity:NO_QUANTITY, bytes:encoder.encode(word) })));
     for (const q of QUANTITIES) this.labels.set(q.id, []);
     for (let from = 0; from < this.texts.length;) {
       const rows = [];
@@ -334,7 +343,12 @@ export class MemberLabelIndex extends StateKeyScan {
       }
       from = at;
       if (!rows.length) continue;
-      const capacity = rows.length * 4, blobAt = 32 + terms.length * 12 + rows.length * 8;
+      await pause();
+      this.signal?.throwIfAborted();
+      // REG-MEMBER-MANY (tests/member-label-rank.test.mjs): one status line,
+      // "HP:%d MP:%d EXP:%d Gold:%d Food:%d", names five quantities. Room for
+      // four stopped the whole overview.
+      const capacity = rows.length * QUANTITIES.length, blobAt = 32 + terms.length * 12 + rows.length * 8;
       // The rows of 12 bytes need padding only through the blob, never inside.
       const outAt = blobAt + ((size + 7) & ~7), total = outAt + capacity * HIT;
       const hits = this.batch('member_rank', 'hex_member_rank', total, (run, buffer, ptr) => {
@@ -373,7 +387,7 @@ export class MemberLabelIndex extends StateKeyScan {
   }
 
   /** Functions that change a field standing next to a label of the quantity. */
-  async rank(quantities) {
+  async rank(quantities, signal = this.signal) {
     const { functions:list, labels } = this.named(quantities);
     if (!list.length) return [];
     const label = address => labels.get(this.addresses.get(address) ?? -1);
@@ -397,7 +411,7 @@ export class MemberLabelIndex extends StateKeyScan {
       binds.view.setUint32(to, fn, true);
       if (!view.getUint8(at + 14) && parameter && !view.getBigUint64(at + 24, true))
         binds.view.setBigUint64(to + 24, this.rootOf(fn, parameter), true);
-    });
+    }, signal);
     if (!done) return null;
     if (!binds.count) return [];
     const { writes, counts } = this, capacity = this.writers + list.length;

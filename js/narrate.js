@@ -2147,7 +2147,7 @@ export function proofText(item) {
         ? pick('「' + trim(d.key, 28) + '」という名前で保存・送信される値を書き換えている' +
           (d.writers ? '（書き換える処理は ' + d.writers + ' 個）' : ''),
         'it writes the value saved or sent as “' + trim(d.key, 28) + '”' +
-          (d.writers ? ' (' + d.writers + ' writers)' : ''))
+          (d.writers ? ' (' + d.writers + (d.writers === 1 ? ' function writes it)' : ' functions write it)') : ''))
         : pick('「' + trim(d.key, 28) + '」という名前で保存・送信される値を扱っている',
           'it uses the value saved or sent as “' + trim(d.key, 28) + '”');
     case 'fn-field-label':

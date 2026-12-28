@@ -299,7 +299,8 @@ double vote(State& c,double* x) {
   // `base` holds these points until Seeds assigns it.
   // REG-STATE-KEY-SUBJECT (tests/state-key-rank.test.mjs): x[2] says that the
   // whole key is the goal's term. "invocation_level" is not the hero's level:
-  // half a match moved NetHack's goto_level above pluslvl and losexp.
+  // half a match moved a map loader above the functions that raise and drain
+  // the level.
   // REG-MEMBER-ONCE (tests/member-label-rank.test.mjs): x[5] says that the
   // function reads the label itself. The screen that draws "win_score" and
   // stores a field already has points for the text; paying for it again put it
@@ -470,8 +471,8 @@ int32_t hex_auto_rank_score(uint8_t* block,U bytes,U n,U count,U stage,U goal,U 
       if(stage==Seeds) {
         // REG-STATE-KEY-SEEDS (tests/state-key-rank.test.mjs): the 40 seeds
         // share their score with callers and callees. State-key points must
-        // not push a function with matching text out of them; in NetHack
-        // that took the calls-match points from pluslvl.
+        // not push a function with matching text out of them; in an
+        // open source game that took the calls-match points from the right one.
         const double state=c.base;
         c.base=c.score-state;
         if(state>0 && c.base<=1e-9) continue;

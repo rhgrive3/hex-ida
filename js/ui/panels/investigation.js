@@ -1,5 +1,5 @@
 import { prettyName } from '../../rtti.js';
-import { groupReportRows, reportPreset, reportSections, structuralReason } from '../auto-report-view.js';
+import { groupReportRows, reportPreset, reportSections, storedValueNote, structuralReason } from '../auto-report-view.js';
 import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
 import { addrHex } from '../../format.js';
 import { goalLabel } from '../../goals.js';
@@ -610,6 +610,8 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     if (ranked.notes?.some(n => n === 'name-matches-capped' || n === 'class-owner-matches-capped')) {
       totals.push(pick('名前の一致は上限あり', 'Name matches limited'));
     }
+    const stored = storedValueNote(ranked.notes);
+    if (stored) totals.push(stored);
   }
   let filtered = null;
   const updateCount = () => {
@@ -934,6 +936,8 @@ export function showOverview(app, options = {}, previousCount = null) {
     summary.append(tapRow(pick('文字列', 'Strings'), { right:Number(report?.stats?.strings ?? 0).toLocaleString(), disabled:true }));
     summary.append(tapRow(pick('呼び出し', 'Calls'), { right:Number(report?.stats?.calls ?? 0).toLocaleString(), disabled:true }));
     summary.append(tapRow(pick('参照', 'References'), { right:Number(report?.stats?.refs ?? 0).toLocaleString(), disabled:true }));
+    const stored = storedValueNote(report?.notes);
+    if (stored) summary.append(tapRow(stored, { disabled:true }));
     if (report.unexamined?.length) {
       summary.append(tapRow(pick('未調査の項目', 'Goals not examined'), { right:String(report.unexamined.length), disabled:true }));
     }

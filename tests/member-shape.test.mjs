@@ -76,6 +76,16 @@ test('REG-MEMBER-ELEMENT: an element of an array is a value like a field', async
   for (const name of ['copy', 'moved', 'unknown']) assert.ok(!by[name]?.detail.adds, name);
 });
 
+test('REG-MEMBER-ATOMIC: an atomic addition has the form of an update but is not listed for it', async () => {
+  const ldadd = 0xb8e00020 >>> 0;                                   // ldaddal w0, w0, [x1]
+  const ldaxr = 0x885ffc30 >>> 0, stlxr = 0x880ffc31 >>> 0;          // ldaxr w16, [x1]; stlxr w15, w17, [x1]
+  const rows = await forms(p => p
+    .fn('helper', ldadd, op.ret)
+    .fn('older', ldaxr, addw(17, 16, 0), stlxr, op.mov(0, 16), op.ret)
+    .fn('gain', gain(0x130), op.ret));
+  assert.deepEqual(rows.map(r => r.name), ['gain']);
+});
+
 test('REG-MEMBER-COMMUTE: amount + value is the same update as value + amount', async () => {
   const rows = await forms(p => p.fn('left', gain(0x130), op.ret)
     .fn('right', change(0x130, addw(8, 1, 8)), op.ret)

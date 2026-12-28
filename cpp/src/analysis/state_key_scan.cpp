@@ -47,6 +47,7 @@ struct Pair {
   V key_address;
   uint8_t key[24];
 };
+constexpr U kMaxCells = 4096;         // as in state_key_rank.cpp
 struct Access { U function, site, cell, flags, breadth, reads; };
 struct Countdown { U function, site; V base; int32_t off; U kind, flags, pad; };
 static_assert(sizeof(Range) == 24 && sizeof(Function) == 8 && sizeof(Summary) == 24);
@@ -87,6 +88,9 @@ struct Work {
   U event_count;
   Field fields[kMaxFields];
   U field_flags[kMaxFields], field_sites[kMaxFields], field_count;
+  U dropped;                          // a table was full, the function is known in part
+  uint16_t order[kMaxCells], touched[kMaxCells];
+  U cell_flags[kMaxCells], cell_sites[kMaxCells];
 };
 // The caller lends this block at the end of the batch, so a scan owns no
 // global state. STATE_KEY_WORKSPACE in state-key-wasm.js has the same size.
@@ -147,15 +151,33 @@ inline bool branch_target(U w, int64_t& delta) {
 }
 
 // GP destinations of the non-memory instructions. Anything unlisted that
+// FCMP, FCMPE and FCCMP set flags only. Bit 4 selects FCMPE; the low bits of
+// FCCMP are flag values, not a register.
+inline bool float_compare(U w) {
+  return (w & 0xff20fc07u) == 0x1e202000u || (w & 0xff200c00u) == 0x1e200400u;
+}
 // can write Rd is treated as a write, so a stale value is never kept.
 inline U destination(U w) {
   if ((w & 0x0e000000u) == 0x0e000000u) {
     // FP/SIMD data processing. FMOV/FCVT to GP and UMOV/SMOV write Rd.
-    if ((w & 0x5f20fc00u) == 0x1e200000u || (w & 0x5f200000u) == 0x1e000000u) return w & 31;
+    // REG-FLOAT-CONVERT (tests/float-convert-scan.test.mjs): SCVTF S0,W8,
+    // UCVTF and FMOV S0,W8 write a vector register. Taking them for a write of
+    // X0 lost the receiver and left the old value in S0.
+    if ((w & 0x5f20fc00u) == 0x1e200000u || (w & 0x5f200000u) == 0x1e000000u) {
+      const U op = w >> 16 & 7;
+      return op == 2 || op == 3 || op == 7 ? 32 : w & 31;
+    }
     if ((w & 0xbfe0e400u) == 0x0e002400u) return w & 31;
     return 32;
   }
+  // REG-SYSTEM-READ (tests/float-convert-scan.test.mjs): MRS Xt and SYSL Xt
+  // write a register although they are encoded among the hints. X8 kept a
+  // field address after "mrs x8, tpidr_el0" and named the wrong field.
+  if ((w & 0xfff00000u) == 0xd5300000u || (w & 0xfff80000u) == 0xd5280000u) return (w & 31) == 31 ? 32 : w & 31;
   if ((w & 0x1c000000u) == 0x14000000u) return 32;                 // branches, system
+  // REG-STACK-MOVE (tests/float-convert-scan.test.mjs): "sub sp, sp, x9, uxtx"
+  // and "and sp, x9, #-32" move the stack. Slots of the old frame are gone.
+  if ((w & 31) == 31 && ((w & 0x3fe00000u) == 0x0b200000u || ((w & 0x1f800000u) == 0x12000000u && (w >> 29 & 3) != 3))) return 31;
   if ((w & 0x1f000000u) == 0x11000000u) {
     // ADD/SUB immediate: Rd==31 is SP without S, ZR with S.
     return (w & 31) == 31 && (w & 0x20000000u) ? 32 : w & 31;
@@ -194,7 +216,7 @@ struct Scanner {
     s.timer_count = 0;
     s.regs.r[31].kind = Stack;
     s.regs.r[0].kind = Arg;
-    s.pending_count = s.event_count = s.field_count = 0;
+    s.pending_count = s.event_count = s.field_count = s.dropped = 0;
     if (++s.epoch == 0) { __builtin_memset(s.frame_epoch, 0, sizeof(s.frame_epoch)); s.epoch = 1; }
     for (U i = 0; i < n; ++i) {
       const U w = in.code[first + i];
@@ -220,7 +242,7 @@ struct Scanner {
         if (m.mode == HEX_ARM64_MEM_MODE_PRE || m.mode == HEX_ARM64_MEM_MODE_POST) count_write(m.base);
       } else {
         count_write(destination(w));
-        if ((w & 0x0e000000u) == 0x0e000000u) count_float(w & 31);
+        if ((w & 0x0e000000u) == 0x0e000000u && !float_compare(w) && destination(w) == 32) count_float(w & 31);
         // An escaped slot can be rewritten by a callee.
         if ((w & 0xffc003e0u) == 0x910003e0u && (w >> 10 & 4095) / 8 < kSpills && (w & 31) != 31)
           s.spill_writes[(w >> 10 & 4095) / 8] = 2;
@@ -341,8 +363,9 @@ struct Scanner {
         s.fields[s.field_count] = f;
         s.field_flags[s.field_count] = flags;
         s.field_sites[s.field_count++] = site;
-      }
-    } else if (in.op == 1 && s.event_count < kMaxEvents) {
+      } else s.dropped = 1;
+    } else if (in.op == 1) {
+      if (s.event_count == kMaxEvents) { s.dropped = 1; return; }
       auto& e = s.events[s.event_count++];
       e = {};
       e.site = site; e.flags = uint8_t(flags); e.kind = f.kind; e.shared = f.shared; e.off = f.off; e.base = f.base;
@@ -359,7 +382,7 @@ struct Scanner {
       if (p.is_key && p.base == address && p.length == length &&
           (!length || same_bytes(p.key, text, length))) return;
     }
-    if (s.event_count == kMaxEvents) return;
+    if (s.event_count == kMaxEvents) { s.dropped = 1; return; }
     auto& e = s.events[s.event_count++];
     e = {};
     e.site = site; e.is_key = 1; e.base = address; e.length = length;
@@ -457,6 +480,7 @@ struct Scanner {
       }
     }
     if (s.timer_count < 8) s.timers[s.timer_count++] = {function, site, state.v, state.off, state.kind, flags, 0};
+    else s.dropped = 1;
   }
   void scalar(U site, U w) {
     auto& s = work;
@@ -471,11 +495,13 @@ struct Scanner {
     } else if ((w & 0xffa08000u) == 0x1f008000u) {                   // FMSUB: Ra-Rn*Rm
       const auto& a = s.regs.v[w >> 10 & 31];
       if (a.kind == Stored && (s.regs.v[n].kind == Elapsed || s.regs.v[m].kind == Elapsed)) { v = a; v.kind = Reduced; }
-    } else if ((w & 0xffa0fc17u) == 0x1e202000u) {                   // FCMP(E)
-      const U zero = w & 8;
+    } else if (float_compare(w)) {
+      // REG-COUNTDOWN-COMPARE (tests/float-convert-scan.test.mjs): a signaling
+      // compare (FCMPE) is what "timer <= 0" compiles to.
+      const bool zero = (w & 0x0c08u) == 8;
       if (zero && (s.regs.v[n].kind == Stored || s.regs.v[n].kind == Reduced)) countdown(site, s.regs.v[n].from, 2);
       return;
-    } else if ((w & 0x5f20fc00u) == 0x1e200000u) return;             // FP to GP and back
+    } else if (destination(w) != 32) return;                         // a general register
     assign_float(d, v);
   }
 
@@ -509,9 +535,11 @@ struct Scanner {
         Field f;
         if (state_field(base, disp, f)) {
           U flags = (m.load ? U(Read) : 0u) | (m.store ? U(Write) : 0u);
-          if (m.store && !m.load && !m.vector) {
-            const bool zero = m.reg == 31;
-            if (zero || (s.regs.r[m.reg].kind == Const && !s.regs.r[m.reg].shared)) flags |= Reset;
+          // An atomic exchange stores its operand as a plain store does.
+          const bool exchange = m.atomic_op == HEX_ARM64_ATOMIC_SWP || m.atomic_op == HEX_ARM64_ATOMIC_CAS;
+          const U r = exchange ? m.value_reg : m.reg;
+          if (m.store && (!m.load || exchange) && !m.vector) {
+            if (r == 31 || (r < 31 && s.regs.r[r].kind == Const && !s.regs.r[r].shared)) flags |= Reset;
           }
           f.span = m.pair ? m.element_size * 2u : m.size;
           field(site, f, flags);
@@ -699,7 +727,7 @@ inline bool same_group(const Event& a, const Event& b) {
 // fields a,b the off-by-one pairing A-b also looks plausible. Compare both
 // directions over the whole function and require three distinct pairs.
 struct Binder {
-  const Work& work;
+  Work& work;
   U function;
   Pair* out;
   U capacity, count = 0;
@@ -749,14 +777,15 @@ struct Binder {
     return total;
   }
   void run() {
-    const auto& s = work;
+    auto& s = work;
     U best = 0, best_group = 0; bool best_before = true;
     U seen[16], seen_count = 0;
-    for (U i = 0; i < s.event_count && seen_count < 16; ++i) {
+    for (U i = 0; i < s.event_count; ++i) {
       if (s.events[i].is_key) continue;
       bool known = false;
       for (U j = 0; j < seen_count; ++j) known |= same_group(s.events[seen[j]], s.events[i]);
       if (known) continue;
+      if (seen_count == 16) { s.dropped = 1; break; }
       seen[seen_count++] = i;
       U writes = 0, reads = 0;
       for (U j = i; j < s.event_count; ++j) if (!s.events[j].is_key && same_group(s.events[j], s.events[i])) {
@@ -772,20 +801,57 @@ struct Binder {
   }
 };
 
-bool cell_matches(const Cell& c, const Field& f) {
-  if (c.kind != f.kind) return false;
-  if (c.kind == Const) {
-    const V a = f.base + V(int64_t(f.off)), lo = c.base + V(int64_t(c.off));
-    return a >= lo && a < lo + c.span;
-  }
-  return f.base == c.base && f.off >= c.off && int64_t(f.off) < int64_t(c.off) + c.span;
+// REG-STATE-KEY-CELLS (tests/state-key-scan.test.mjs): comparing each of 4,000
+// saved fields with each access took 17 s. Cells are sorted once per batch by
+// object and position, so an access only meets the cells that can hold it.
+struct Place { U kind; V base, at; };
+inline Place place(U kind, V base, int32_t off) {
+  if (kind == Const) return {kind, 0, base + V(int64_t(off))};
+  return {kind, base, V(int64_t(off)) ^ V(1) << 63};
 }
+inline bool before(const Place& a, const Place& b) {
+  return a.kind != b.kind ? a.kind < b.kind : a.base != b.base ? a.base < b.base : a.at < b.at;
+}
+struct CellIndex {
+  const Input& in;
+  Work& work;
+  V widest = 0;
+
+  Place of(U i) const { const auto& c = in.cells[work.order[i]]; return place(c.kind, c.base, c.off); }
+  CellIndex(const Input& i, Work& w) : in(i), work(w) {
+    const U n = in.cell_count;
+    for (U k = 0; k < n; ++k) {
+      work.order[k] = uint16_t(k);
+      work.cell_flags[k] = 0;
+      if (in.cells[k].span > widest) widest = in.cells[k].span;
+    }
+    for (U gap = n / 2; gap; gap = gap == 2 ? 1 : gap * 5 / 11) for (U k = gap; k < n; ++k) {
+      const uint16_t moved = work.order[k];
+      const auto& c = in.cells[moved];
+      const Place key = place(c.kind, c.base, c.off);
+      U to = k;
+      for (; to >= gap && before(key, of(to - gap)); to -= gap) work.order[to] = work.order[to - gap];
+      work.order[to] = moved;
+    }
+  }
+  template <class F> void holding(const Field& f, F visit) const {
+    const Place p = place(f.kind, f.base, f.off);
+    U lo = 0, hi = in.cell_count;
+    while (lo < hi) { const U mid = (lo + hi) / 2; if (before(p, of(mid))) hi = mid; else lo = mid + 1; }
+    while (lo--) {
+      const Place c = of(lo);
+      if (c.kind != p.kind || c.base != p.base || p.at - c.at >= widest) break;
+      if (p.at - c.at < in.cells[work.order[lo]].span) visit(U(work.order[lo]));
+    }
+  }
+};
 }  // namespace
 
 extern "C" {
 // header: [0,1] chunk VA, [2] code words, [3] ranges, [4] functions,
 // [5] summaries, [6] cells, [7] output capacity. Output: [8] records,
-// [9] skipped oversized functions, [10] first function not scanned.
+// [9] skipped oversized functions, [10] first function not scanned,
+// [11] functions whose facts did not all fit a table.
 // op: 0 summaries, 1 pairs, 2 accesses, 3 countdowns.
 HEX_WASM_EXPORT("hex_state_key_scan")
 int32_t hex_state_key_scan(uint32_t* data, uint32_t size, uint32_t op) {
@@ -800,7 +866,7 @@ int32_t hex_state_key_scan(uint32_t* data, uint32_t size, uint32_t op) {
   const V code_bytes = (V(in.word_count) * 4 + 7) & ~V(7);
   const V need = kHeader * 4ull + V(in.range_count) * sizeof(Range) + V(in.function_count) * sizeof(Function) +
       V(in.summary_count) * sizeof(Summary) + V(in.cell_count) * sizeof(Cell) + code_bytes + V(capacity) * record;
-  if (need + kWorkspace > size || (in.base & 3) || in.range_count > 64) return -1;
+  if (need + kWorkspace > size || (in.base & 3) || in.range_count > 64 || in.cell_count > kMaxCells) return -1;
   auto* p = reinterpret_cast<uint8_t*>(data) + kHeader * 4;
   in.ranges = reinterpret_cast<const Range*>(p); p += in.range_count * sizeof(Range);
   in.functions = reinterpret_cast<const Function*>(p); p += in.function_count * sizeof(Function);
@@ -814,8 +880,9 @@ int32_t hex_state_key_scan(uint32_t* data, uint32_t size, uint32_t op) {
 
   // A record table that fills up ends the batch before the function that did
   // not fit. The host resumes there, so no function is reported in part.
-  U count = 0, skipped = 0, next = 0;
+  U count = 0, skipped = 0, next = 0, partial = 0;
   bool full = false;
+  const CellIndex cells(in, s);
   for (; next < in.function_count; ++next) {
     const U i = next, before = count;
     const auto& f = in.functions[i];
@@ -844,27 +911,32 @@ int32_t hex_state_key_scan(uint32_t* data, uint32_t size, uint32_t op) {
         if (s.field_flags[j] & Write) ++breadth;
         if (s.field_flags[j] & Read) ++reads;
       }
-      for (U c = 0; c < in.cell_count && !full; ++c) {
-        U flags = 0, site = 0;
-        for (U j = 0; j < s.field_count; ++j) if (cell_matches(in.cells[c], s.fields[j])) {
-          if (!flags || ((s.field_flags[j] & Write) && !(flags & Write))) site = s.field_sites[j];
-          // Reset describes every write. One computed store clears it.
-          const U all = flags | s.field_flags[j];
-          const bool computed = ((flags & Write) && !(flags & Reset)) ||
-              ((s.field_flags[j] & Write) && !(s.field_flags[j] & Reset));
-          flags = computed ? all & ~U(Reset) : all;
-        }
-        if (!flags) continue;
-        if (count == capacity) full = true;
-        else reinterpret_cast<Access*>(p)[count++] = {i, site, c, flags, breadth, reads};
+      U touched = 0;
+      for (U j = 0; j < s.field_count; ++j) cells.holding(s.fields[j], [&](U c) {
+        U& flags = s.cell_flags[c];
+        if (!flags) s.touched[touched++] = uint16_t(c);
+        if (!flags || ((s.field_flags[j] & Write) && !(flags & Write))) s.cell_sites[c] = s.field_sites[j];
+        // Reset describes every write. One computed store clears it.
+        const U all = flags | s.field_flags[j];
+        const bool computed = ((flags & Write) && !(flags & Reset)) ||
+            ((s.field_flags[j] & Write) && !(s.field_flags[j] & Reset));
+        flags = computed ? all & ~U(Reset) : all;
+      });
+      full = touched > capacity - count;
+      for (U j = 0; j < touched; ++j) {
+        const U c = s.touched[j];
+        if (!full) reinterpret_cast<Access*>(p)[count++] = {i, s.cell_sites[c], c, s.cell_flags[c], breadth, reads};
+        s.cell_flags[c] = 0;
       }
     }
     if (full) { count = before; break; }
+    partial += s.dropped;
   }
   if (full && !next) return -2;
   data[8] = count;
   data[9] = skipped;
   data[10] = next;
+  data[11] = partial;
   return static_cast<int32_t>(count);
 }
 }

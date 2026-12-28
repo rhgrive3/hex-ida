@@ -8,6 +8,8 @@ import { pinpointFunction } from '../js/pinpoint.js';
 import { proofText, reasonText } from '../js/narrate.js';
 import { formatCandidateReason } from '../js/ui/panels/investigation.js';
 import { createAutoControl } from '../js/analysis/auto-control-wasm.js';
+import { storedValueNote } from '../js/ui/auto-report-view.js';
+import { lang, setLang } from '../js/i18n.js';
 import { InvestigationService } from '../js/analysis/investigation-service.js';
 import { getWasmCallCount } from '../js/core/wasm-telemetry.js';
 import { FILLER, Program, helper } from './helpers/state-key-program.mjs';
@@ -104,7 +106,9 @@ test('REG-TIME-SUBJECT: only a question about time itself expects a countdown', 
   for (const q of ['コイン', 'スコア', 'アプリ終了', '体力', 'finish', 'timeline', 'setTimeZone:', '"time limit"',
     // Another subject that merely has a time or a timer.
     'injection time', 'current time', 'event time', 'dispatch timer', 'user engagement timer', 'timeout callback',
-    'time to live millis', 'force close timeout', '更新時間', 'ログイン時間', 'force end session']) assert.ok(!counts(q), q);
+    'time to live millis', 'force close timeout', '更新時間', 'ログイン時間', 'force end session',
+    // REG-TIME-ELAPSED: a time that was spent, not one that runs out.
+    '処理時間', 'プレイ時間', 'プレイ時間を増やす', 'play time', 'playtime']) assert.ok(!counts(q), q);
 });
 
 test('REG-QUALIFIER-OWNER: the owner in a query stays weaker than the value it asks for', () => {
@@ -192,6 +196,40 @@ test('REG-STATE-KEY-CACHE: one scan serves every goal, and a new function list i
   const again = await svc.investigate(goal, options);
   assert.ok(scans() > before, 'extents may have moved');
   assert.equal(again.candidates[0].addr, input.at.get('earn'));
+});
+
+test('REG-STATE-KEY-AUTOMATIC: the overview does not reuse an index that tolerates a missing engine', async () => {
+  const { svc } = service();
+  await svc.investigate(goalFromPreset('medal'), { budget:{ pinpoint:0 } });
+  const manual = svc.stateEvidence.labels;
+  assert.equal(manual.automatic, false);
+  await svc.overview();
+  const automatic = svc.stateEvidence.labels;
+  assert.notEqual(automatic.value, manual.value);
+  const previous = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    await assert.rejects(automatic.value.leads(['medal']), { code:'AUTO_WASM_REQUIRED' });
+  } finally {
+    if (previous === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = previous;
+  }
+  // The other way round costs nothing: a strict index answers a question too.
+  await svc.investigate(goalFromPreset('medal'), { budget:{ pinpoint:0 } });
+  assert.equal(svc.stateEvidence.labels, automatic);
+});
+
+test('REG-STATE-KEY-NOTE: partial and missing evidence is worded for both screens', () => {
+  const previous = lang();
+  try {
+    for (const [language, own] of [['ja', /[ぁ-ん]/], ['en', /^[^ぁ-んァ-ヶ一-龥]+$/]]) {
+      setLang(language);
+      const partial = storedValueNote(['x', 'state-keys-partial']), failed = storedValueNote(['state-keys-failed']);
+      assert.match(partial, own); assert.match(failed, own);
+      assert.notEqual(partial, failed);
+      assert.equal(storedValueNote(['name-matches-capped']), '');
+      assert.equal(storedValueNote(undefined), '');
+    }
+  } finally { setLang(previous); }
 });
 
 test('manual search in JavaScript mode still answers, without this evidence', async () => {
