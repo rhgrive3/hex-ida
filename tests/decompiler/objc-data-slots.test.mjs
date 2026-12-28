@@ -2,7 +2,7 @@
 // and `NSLog(&global_1027620F0)` for `[NSString …]` and `NSLog(@"…")`.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { loadDataSlots, loadDisplayDataForApp, loadSlotCommentsForApp, nameDataSlots } from '../../js/decompiler/data-slots.js';
+import { globalSlotLabels, loadDataSlots, loadDisplayDataForApp, loadSlotCommentsForApp, nameDataSlots } from '../../js/decompiler/data-slots.js';
 import { wasmDecompileArm64Function } from '../../js/core/hex-engine-bridge.js';
 import { formatCleanViewLines } from '../../js/decompiler/clean-view.js';
 import { idaStyleLines } from '../../js/decompiler/ida-style.js';
@@ -186,10 +186,14 @@ test('IR global display names full-width class and selector reads with the same 
     const named = nameDataSlots(lines, slots);
     const body = named.lines.slice(named.lines.findIndex((l) => l.kind === 'sig')).map((l) => l.text).join('\n');
     assert.match(body, /unk_100004108 \/\* initial class AppDelegate \*\//);
-    assert.match(body, /unk_100004130 \/\* initial selector openURL:options: \*\//);
+    assert.match(body, /\*\([^)]+\)selRef_openURL_options_\b/);
+    assert.doesNotMatch(body, /\bunk_100004130\b/);
     assert.equal(named.tokens.get('unk_100004108'), address.local);
-    assert.equal(named.tokens.get('unk_100004130'), address.sel);
-    assert.deepEqual(named.lines.map((l) => l.text.replace(/ \/\* initial (?:class|selector) [\w:]+ \*\//g, '')),
+    assert.equal(named.tokens.get('selRef_openURL_options_'), address.sel);
+    assert.deepEqual(named.lines.map((l) => l.text
+      .replace(/ \/\* initial (?:class|selector) [\w:]+ \*\//g, '')
+      .replace(/ \/\/ initial selector [\w:]+ at 0x[0-9A-F]+/g, '')
+      .replace(/\bselRef_openURL_options_\b/g, 'unk_100004130')),
       lines.map((l) => l.text));
     assert.deepEqual(nameDataSlots(lines, slots), named);
   }
@@ -202,7 +206,7 @@ test('IR slot display retains addresses for unsafe uses and preserves source met
   const cls = `*(_QWORD *)unk_${hex(N)}`, sel = `*(uint64_t*)unk_${hex(Q)}`;
   const line = { kind: 'stmt', row: 7, addr: 0x1234n, text: `f("日本語", ${cls}, ${sel} /* unresolved stack arguments */);` };
   assert.deepEqual(nameDataSlots([line], SLOTS).lines, [
-    { ...line, text: `f("日本語", ${cls} /* initial class NSString */, ${sel} /* initial selector init */ /* unresolved stack arguments */);` },
+    { ...line, text: `f("日本語", ${cls} /* initial class NSString */, @selector(init) /* unresolved stack arguments */);` },
   ]);
   const other = [
     `v = unk_${hex(N)};`, `v = &${cls};`, `${cls} = v;`, `${cls} += 8;`, `++${cls};`,
@@ -269,4 +273,92 @@ test('writable class slot preserves the ARM64 store and later load, including a 
     assert.deepEqual(nameDataSlots(legacy, slots).lines,
       [legacy[0], 'return global_100004108 /* initial class AppDelegate */;']);
   }
+});
+
+// REG-SELREF-DISPLAY: read-only __DATA_CONST (SG_READ_ONLY) selector loads spell
+// `@selector(...)` directly and drop unused extern declarations, whereas writable
+// __DATA selector slots alpha-rename `unk_HEX` -> `selRef_<selector>` across
+// declaration, store, and load without dropping memory-write semantics.
+test('REG-SELREF-DISPLAY: read-only __DATA_CONST selector spells @selector directly and writable __DATA preserves store+load', async () => {
+  const roImage = buildObjcImage({ dataSegment: '__DATA_CONST', dataFlags: 0x10 });
+  const roApp = { backend: { file: new Blob([roImage.bytes]) } };
+  const roOut = wasmDecompileArm64Function({
+    words: new Uint32Array([0x90000028, 0xf9409900, 0xd65f03c0]), // adrp x8, DATA; ldr x0,[x8,#0x130]; ret
+    baseAddr: BASE + 0x800n, arch: 'arm64', funcName: 'f', globalDataDisplay: true,
+  });
+  const { slots: roSlots } = await loadDisplayDataForApp(roApp, roOut.lines);
+  assert.equal(roSlots.get(roImage.address.sel)?.name, 'openURL:options:');
+  assert.equal(Boolean(roSlots.get(roImage.address.sel)?.initialOnly), false);
+  const roNamed = nameDataSlots(roOut.lines, roSlots);
+  const roText = roNamed.lines.map((l) => l.text).join('\n');
+  assert.match(roText, /return @selector\(openURL:options:\);/);
+  assert.doesNotMatch(roText, /extern unsigned char unk_100004130/);
+  assert.doesNotMatch(roText, /\bunk_100004130\b/);
+
+  // Writable __DATA selector with store + load must preserve BOTH store and load
+  // under the alpha-renamed `selRef_openURL_options_` symbol (REG-OBJC-SLOT-WRITE).
+  const rwImage = buildObjcImage();
+  const rwApp = { backend: { file: new Blob([rwImage.bytes]) } };
+  const rwOut = wasmDecompileArm64Function({
+    words: new Uint32Array([0x90000028, 0xf9009900, 0xf9409900, 0xd65f03c0]), // str x0,[x8,#0x130]; ldr x0,[x8,#0x130]; ret
+    baseAddr: BASE + 0x800n, arch: 'arm64', funcName: 'f', globalDataDisplay: true,
+  });
+  const { slots: rwSlots } = await loadDisplayDataForApp(rwApp, rwOut.lines);
+  assert.equal(rwSlots.get(rwImage.address.sel)?.initialOnly, true);
+  const rwNamed = nameDataSlots(rwOut.lines, rwSlots);
+  const rwText = rwNamed.lines.map((l) => l.text).join('\n');
+  assert.match(rwText, /extern unsigned char selRef_openURL_options_\[\]; \/\/ initial selector openURL:options: at 0x100004130/);
+  assert.match(rwText, /\*\([^)]+\)selRef_openURL_options_ = a1;/);
+  assert.match(rwText, /return \*\([^)]+\)selRef_openURL_options_;/);
+  assert.doesNotMatch(rwText, /\bunk_100004130\b/);
+  assert.equal(rwNamed.tokens.get('selRef_openURL_options_'), rwImage.address.sel);
+
+  // Duplicate writable selector slots with identical selector names get distinct
+  // symbols and distinct click navigation targets (#10170), and member access is untouched.
+  const dupSelSlots = new Map([
+    [Q, { kind: 'selector', name: 'init', address: Q, initialOnly: true }],
+    [F, { kind: 'selector', name: 'init', address: F, initialOnly: true }],
+  ]);
+  const dupLines = [
+    { kind: 'decl', text: `extern unsigned char unk_${hex(Q)}[];` },
+    { kind: 'decl', text: `extern unsigned char unk_${hex(F)}[];` },
+    { kind: 'sig', text: 'void f(void *obj)' },
+    { kind: 'stmt', text: `a = *(_QWORD *)unk_${hex(Q)}; b = *(_QWORD *)unk_${hex(F)}; c = obj->unk_${hex(Q)};` },
+  ];
+  const dupNamed = nameDataSlots(dupLines, dupSelSlots);
+  assert.equal(dupNamed.lines[3].text, `a = *(_QWORD *)selRef_init; b = *(_QWORD *)selRef_init_${hex(F)}; c = obj->unk_${hex(Q)};`);
+  assert.equal(dupNamed.tokens.get('selRef_init'), Q);
+  assert.equal(dupNamed.tokens.get(`selRef_init_${hex(F)}`), F);
+
+  // globalSlotLabels also names __objc_selrefs slots in Explorer Data view.
+  const labels = await globalSlotLabels(rwApp, [{ addr: rwImage.address.sel, named: false }]);
+  assert.equal(labels.get(rwImage.address.sel), 'selector openURL:options:');
+});
+
+// REG-SELREF-BATCH: functions with >32 addressRefs before a __objc_selrefs load
+// must still discover and prioritize selector slots within the 32-slot WASM cap.
+test('REG-SELREF-BATCH: objcSlotsForDisplay finds selector slots after >32 non-selector addressRefs', async () => {
+  const { objcSlotsForDisplay } = await import('../../js/analysis/query/app-adapter.js');
+  const { bytes, address } = buildObjcImage();
+  const app = { backend: { file: new Blob([bytes]) } };
+  const fillerRefs = Array.from({ length: 48 }, (_, i) => ({
+    row: i,
+    addr: BASE + 0x1000n + BigInt(i * 8),
+    load: true,
+    value: { kind: 'address' },
+  }));
+  const model = {
+    calls: [{ addr: BASE + 0x900n }],
+    addressRefs: [
+      ...fillerRefs,
+      { row: 48, addr: address.cfAscii, load: false, value: { kind: 'address' } },
+      { row: 49, addr: address.sel, load: true, value: { kind: 'address' } },
+    ],
+  };
+  const resolved = await objcSlotsForDisplay(app, model, null);
+  assert.ok(Array.isArray(resolved));
+  assert.equal(resolved[0]?.kind, 'selector');
+  assert.equal(resolved[0]?.address, address.sel);
+  assert.equal(resolved[0]?.name, 'openURL:options:');
+  assert.ok(resolved.some((slot) => slot.kind === 'cfstring' && slot.address === address.cfAscii));
 });

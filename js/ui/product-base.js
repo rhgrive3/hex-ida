@@ -3329,12 +3329,42 @@ function renderExplorer(app, router, route, routeContext = {}) {
     if (scope === 'classes' || scope === 'functions') void update();
   };
   document.addEventListener('hex:wasm-analysis-updated', onWasmAnalysisUpdated);
+  const onAutoAnalysisStage = (event) => {
+    if (disposed) return;
+    const stage = event?.detail?.stage;
+    if (stage === 'names') {
+      invalidateClassEntitiesCache();
+      if (scope === 'functions' || scope === 'classes') void update();
+    } else if (stage === 'strings' && scope === 'strings') {
+      void update();
+    } else if (stage === 'callgraph' && (scope === 'functions' || scope === 'data' || scope === 'external')) {
+      void update();
+    }
+  };
+  document.addEventListener('hex:auto-analysis-stage', onAutoAnalysisStage);
+  const onUiResumeChanged = () => {
+    if (disposed || scope !== 'functions') return;
+    const nextHide = app.uiResume?.explorerHideLibrary !== false;
+    if (nextHide === hideLibrary) return;
+    hideLibrary = nextHide;
+    syncFilterChips();
+    void update();
+  };
+  document.addEventListener('hex:ui-resume-changed', onUiResumeChanged);
   const unsubIndex = scope === 'functions' ? onFunctionIndexChange(app, () => { if (!disposed) void update(); }) : null;
-  const isSymbolReactiveScope = scope === 'functions' || scope === 'classes' || scope === 'data' || scope === 'external';
+  const isSymbolReactiveScope = scope === 'functions' || scope === 'classes' || scope === 'data' || scope === 'external' || scope === 'strings';
   const unsubStore = isSymbolReactiveScope ? (app.store?.subscribe?.((_state, patch) => {
     if (disposed || !patch) return;
+    if (scope === 'strings') {
+      if ('stringsReady' in patch || 'stringsCount' in patch || 'fileLoading' in patch) void update();
+      return;
+    }
     if ('symbolsGen' in patch || 'symbolsReady' in patch || 'fileLoading' in patch) {
       if (scope === 'functions') syncFilterChips();
+      void update();
+      return;
+    }
+    if ((scope === 'data' || scope === 'external') && 'programReady' in patch) {
       void update();
       return;
     }
@@ -3356,6 +3386,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
       disposed = true;
       document.removeEventListener('hex:notes-attached', onNotesAttached);
       document.removeEventListener('hex:wasm-analysis-updated', onWasmAnalysisUpdated);
+      document.removeEventListener('hex:auto-analysis-stage', onAutoAnalysisStage);
+      document.removeEventListener('hex:ui-resume-changed', onUiResumeChanged);
       if (typeof unsubBookmarks === 'function') unsubBookmarks();
       if (typeof unsubNotes === 'function') unsubNotes();
       unsubIndex?.();
@@ -8319,15 +8351,47 @@ export function installProductUI(app, { beforeStart } = {}) {
       : text('次の画面へ進む（Alt+→）', 'Go forward (Alt+Right)');
   };
 
+  const DELTA_STRIP_AUTO_DISMISS_MS = 6000;
   const deltaStrip = h('div', 'ui-delta-strip');
   deltaStrip.setAttribute('role', 'status');
+  deltaStrip.setAttribute('aria-live', 'polite');
   deltaStrip.hidden = true;
   const deltaText = h('span', 'ui-delta-strip-text');
   const deltaActions = h('div', 'ui-delta-strip-actions');
+  let deltaDismissed = false;
+  let deltaDismissTimer = 0;
+  let deltaStripHovered = false;
+  let deltaStripFocused = false;
+  let lastDeltaToken = null;
+  let appliedDeltaRouteToken = null;
+  const clearDeltaDismissTimer = () => {
+    if (deltaDismissTimer) {
+      clearTimeout(deltaDismissTimer);
+      deltaDismissTimer = 0;
+    }
+  };
+  const dismissDeltaStrip = () => {
+    clearDeltaDismissTimer();
+    deltaDismissed = true;
+    deltaStrip.hidden = true;
+  };
+  const scheduleDeltaAutoDismiss = () => {
+    clearDeltaDismissTimer();
+    if (deltaDismissed || deltaStrip.hidden || deltaStripHovered || deltaStripFocused) return;
+    deltaDismissTimer = setTimeout(() => { // clock-ok: auto-dismisses non-blocking session restore toast (UI only)
+      deltaDismissTimer = 0;
+      dismissDeltaStrip();
+    }, DELTA_STRIP_AUTO_DISMISS_MS);
+    deltaDismissTimer?.unref?.();
+  };
+  deltaStrip.addEventListener('pointerenter', () => { deltaStripHovered = true; clearDeltaDismissTimer(); });
+  deltaStrip.addEventListener('pointerleave', () => { deltaStripHovered = false; scheduleDeltaAutoDismiss(); });
+  deltaStrip.addEventListener('focusin', () => { deltaStripFocused = true; clearDeltaDismissTimer(); });
+  deltaStrip.addEventListener('focusout', () => { deltaStripFocused = false; scheduleDeltaAutoDismiss(); });
   const deltaExportBtn = uiButton(text('書き出す', 'Export'), { cls: 'ui-secondary-action ui-delta-btn', onClick: () => requireFile(app, () => exportDeltaFromProduct(app)) });
   const deltaImportBtn = uiButton(text('読み込む', 'Import'), { cls: 'ui-secondary-action ui-delta-btn', onClick: () => requireFile(app, () => importDeltaFromProduct(app, router)) });
-  const deltaResetBtn = uiButton(text('リセット', 'Reset'), { cls: 'ui-secondary-action ui-delta-btn', onClick: async () => { const ok = await resetDeltaFromProduct(app); if (ok) { deltaDismissed = true; deltaStrip.hidden = true; } } });
-  const deltaDismissBtn = uiButton('×', { icon: 'close', iconOnly: true, cls: 'ui-icon-action ui-delta-dismiss', ariaLabel: text('閉じる', 'Dismiss'), onClick: () => { deltaDismissed = true; deltaStrip.hidden = true; } });
+  const deltaResetBtn = uiButton(text('リセット', 'Reset'), { cls: 'ui-secondary-action ui-delta-btn', onClick: async () => { const ok = await resetDeltaFromProduct(app); if (ok) dismissDeltaStrip(); } });
+  const deltaDismissBtn = uiButton('×', { icon: 'close', iconOnly: true, cls: 'ui-icon-action ui-delta-dismiss', ariaLabel: text('閉じる', 'Dismiss'), onClick: () => dismissDeltaStrip() });
   deltaActions.append(deltaExportBtn, deltaImportBtn, deltaResetBtn, deltaDismissBtn);
   deltaStrip.append(deltaText, deltaActions);
   chrome.after(deltaStrip);
@@ -8335,9 +8399,6 @@ export function installProductUI(app, { beforeStart } = {}) {
   landingHost.hidden = true;
   deltaStrip.after(landingHost);
   let landingDismissed = false;
-  let deltaDismissed = false;
-  let lastDeltaToken = null;
-  let appliedDeltaRouteToken = null;
   let userNavigatedSinceFileOpen = false;
   let lastFocusBeforeOverlay = null;
   const overlaysRoot = () => document.getElementById('overlays');
@@ -8448,23 +8509,41 @@ export function installProductUI(app, { beforeStart } = {}) {
     }
     return path;
   };
+  const deltaTokenOf = (info, count) => {
+    if (!info || typeof info !== 'object') return null;
+    const gen = app.backend?.gen ?? '';
+    const key = info.deltaKey ?? info.key ?? info.fingerprint?.sha256 ?? '';
+    const stamp = info.updatedAt ?? info.restoredAt ?? '';
+    return `${String(gen)}:${String(key)}:${String(stamp)}:${String(count)}`;
+  };
   const syncDeltaStrip = () => {
     const info = app.lastDeltaRestore ?? app.store?.get?.('deltaRestored') ?? null;
-    if (!info) { deltaStrip.hidden = true; return; }
-    if (info !== lastDeltaToken) { lastDeltaToken = info; deltaDismissed = false; }
-    if (info.restoredRoutePath && info !== appliedDeltaRouteToken && !userNavigatedSinceFileOpen && router?.started) {
-      appliedDeltaRouteToken = info;
+    if (!info) {
+      clearDeltaDismissTimer();
+      lastDeltaToken = null;
+      appliedDeltaRouteToken = null;
+      deltaDismissed = false;
+      deltaStrip.hidden = true;
+      return;
+    }
+    const count = deltaCountOf(info);
+    // REG-DELTA-TOAST-DEDUPE: key dismissal by stable restore token instead of
+    // object identity so repeated chrome/store updates never resurrect the toast.
+    const token = deltaTokenOf(info, count);
+    if (token !== lastDeltaToken) { lastDeltaToken = token; deltaDismissed = false; }
+    if (info.restoredRoutePath && token !== appliedDeltaRouteToken && !userNavigatedSinceFileOpen && router?.started) {
+      appliedDeltaRouteToken = token;
       const targetPath = resolveRestoredRoutePath(info.restoredRoutePath);
       if (targetPath && router.current?.fullPath !== targetPath) {
         router.navigate(targetPath, { replace: true });
       }
     }
     syncNavButtons();
-    if (deltaDismissed) { deltaStrip.hidden = true; return; }
-    const count = deltaCountOf(info);
-    if (count <= 0) { deltaStrip.hidden = true; return; }
+    if (deltaDismissed) { clearDeltaDismissTimer(); deltaStrip.hidden = true; return; }
+    if (count <= 0) { clearDeltaDismissTimer(); deltaStrip.hidden = true; return; }
     deltaText.textContent = text(`復元しました（変更${count}件）`, `Restored previous session (${count} changes)`);
     deltaStrip.hidden = false;
+    scheduleDeltaAutoDismiss();
   };
 
   let lastRouteId = null;
@@ -8495,6 +8574,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     onRoute: (route, routeContext = {}) => {
       if (!routeContext.replace && !routeContext.historyNavigation && route.fullPath !== '/code') {
         userNavigatedSinceFileOpen = true;
+        if (!deltaStrip.hidden) dismissDeltaStrip();
       }
       appRoot.classList.toggle('ui-code-route', route.route.id === 'code');
       appRoot.classList.toggle('ui-screen-route', route.route.id !== 'code');
@@ -9131,6 +9211,7 @@ export function installProductUI(app, { beforeStart } = {}) {
   actions.register('ai.ask', (question, options) => assistantReady.then((ai) => ai?.ask(question, options)));
 
   const destroy = () => {
+    clearDeltaDismissTimer();
     overlayObserver?.disconnect?.();
     overlayObserver = null;
     historyMenuAc?.abort?.(); router.stop(); cleanupViewport(); addressBar.destroy(); commandCenter.destroy();

@@ -310,7 +310,7 @@
   .app > .ui-file-map:not([hidden]) { grid-area: 7 / 2 / 8 / 3; height: 8px; border: 0; background: transparent; }
   .app:has(.ui-screen[data-screen="function"]) > .ui-file-map:not([hidden]) { height: 8px; }
   .ui-file-map[data-location]::after { top: auto; bottom: 14px; background: var(--nt-control); color: var(--nt-label); }
-  .app > .ui-delta-strip { grid-area: 2 / 2 / 3 / -1; } .app > .integrity-banner { grid-area: 3 / 2 / 4 / -1; } .app > .ui-quickstart-host { grid-row: 5; }
+  .app > .integrity-banner { grid-area: 3 / 2 / 4 / -1; } .app > .ui-quickstart-host { grid-row: 5; }
   .app > .selbar { grid-row: 8; } .app > .statusbar { grid-area: 9 / 2 / 10 / 3; }
   .app > #instruction-detail:not([hidden]) { display: none; }
   .statusbar { height: 24px; min-height: 0; padding: 0 14px; border: 0; border-top: 1px solid var(--nt-hair); background: var(--nt-window); font-size: 11px; color: var(--nt-label-2); }

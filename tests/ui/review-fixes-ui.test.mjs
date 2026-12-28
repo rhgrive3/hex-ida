@@ -575,3 +575,40 @@ test('15. a variable name the pseudo-C cannot show is refused before it is saved
     dom.restore();
   }
 });
+
+test('16. session restore banner floats as an auto-dismissing overlay toast without reserving layout grid rows', () => {
+  const componentsCss = read('css/components.css');
+  const themeCss = read('css/theme.css');
+  const nativeCss = read('css/native.css');
+  const mobileCss = read('css/mobile.css');
+
+  // Floating overlay styling takes zero layout grid height.
+  assert.match(componentsCss, /\.product-ui-ready \.ui-delta-strip\s*\{[\s\S]*?position:\s*fixed;/);
+  assert.doesNotMatch(themeCss, /\.app\s*>\s*\.ui-delta-strip\s*\{\s*grid-area:/);
+  assert.doesNotMatch(nativeCss, /\.app\s*>\s*\.ui-delta-strip\s*\{\s*grid-area:/);
+  assert.match(mobileCss, /\.product-ui-ready \.ui-delta-strip\s*\{[^}]*bottom:\s*calc\(64px/);
+
+  // Stable restore token dedupe, 6s auto-dismiss, hover/focus pause, navigation dismiss, and cleanup on destroy.
+  assert.match(productBase, /const DELTA_STRIP_AUTO_DISMISS_MS = 6000;/);
+  assert.match(productBase, /const deltaTokenOf = \(info, count\) =>/);
+  assert.match(productBase, /deltaStrip\.addEventListener\('pointerenter'/);
+  assert.match(productBase, /deltaStrip\.addEventListener\('focusin'/);
+  assert.match(productBase, /if \(!deltaStrip\.hidden\) dismissDeltaStrip\(\);/);
+  assert.match(productBase, /const destroy = \(\) => \{\s*\n\s*clearDeltaDismissTimer\(\);/);
+});
+
+test('17. Explorer and Results subscribe to auto-analysis stage/report updates and sync library filter state', () => {
+  const productHardened = read('js/ui/product-hardened.js');
+  const sidebar = read('js/ui/function-sidebar.js');
+
+  assert.match(productBase, /document\.addEventListener\('hex:auto-analysis-stage', onAutoAnalysisStage\)/);
+  assert.match(productBase, /document\.addEventListener\('hex:ui-resume-changed', onUiResumeChanged\)/);
+  assert.match(productBase, /document\.removeEventListener\('hex:auto-analysis-stage', onAutoAnalysisStage\)/);
+  assert.match(productBase, /document\.removeEventListener\('hex:ui-resume-changed', onUiResumeChanged\)/);
+  assert.match(sidebar, /app\.uiResume\?\.explorerHideLibrary === false/);
+  assert.match(sidebar, /document\.addEventListener\('hex:ui-resume-changed', onUiResumeChanged\)/);
+  assert.match(productHardened, /document\.addEventListener\('hex:auto-report-updated', onReportUpdated\)/);
+  assert.match(productHardened, /document\.removeEventListener\('hex:auto-report-updated', onReportUpdated\)/);
+  assert.match(productHardened, /staged\.overviewRunning/);
+});
+

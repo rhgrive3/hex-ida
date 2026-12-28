@@ -101,3 +101,71 @@ test('renderExplorer hides and disables libraryChip when filterMode is saved or 
   );
   assert.match(productBase, /const setHideLibrary = \(next\) => \{\s*\n\s*if \(filterMode !== 'all'\) return;/);
 });
+
+test('REG-EXPLORER-COUNT-STABILITY: concurrent libraryIndexFor deduplicates, isolates caller aborts, and invalidates on rename', async () => {
+  const names = {};
+  const owners = {};
+  for (let i = 0; i < 4200; i++) {
+    const addr = `0x${(0x10000 + i * 4).toString(16)}`;
+    names[addr] = i % 2 === 0 ? '-[GADBannerView loadRequest:]' : `app_fn_${i}`;
+    if (i % 2 === 0) owners[addr] = ['GADBannerView'];
+  }
+  const app = fakeApp({
+    names,
+    owners,
+    classes: ['GADBannerView', 'GADRequest', 'GADAdLoader'],
+  });
+  const ctrlA = new AbortController();
+  const ctrlB = new AbortController();
+  const pA = libraryIndexFor(app, { signal: ctrlA.signal });
+  const pB = libraryIndexFor(app, { signal: ctrlB.signal });
+  ctrlA.abort('explorer-closed');
+  await assert.rejects(pA, (err) => err?.name === 'AbortError');
+  const idxB = await pB;
+  assert.equal(idxB.foldedCount, 2100);
+  // Second open gets identical cached index without count drift.
+  const idxC = await libraryIndexFor(app);
+  assert.strictEqual(idxC, idxB);
+  assert.equal(idxC.foldedCount, 2100);
+  // User rename invalidates cache even without bumping symbols.gen.
+  app.symbols.renames.set(String(0x10000), 'myCustomBanner');
+  const idxAfterRename = await libraryIndexFor(app);
+  assert.equal(idxAfterRename.foldedCount, 2099);
+});
+
+test('REG-EXPLORER-COUNT-STABILITY: explorerHideLibrary persists through App.setUiResume and delta-session round-trip', async () => {
+  const { App } = await import('../js/app.js');
+  const { serializeDeltaJson, parseDeltaJson } = await import('../js/cache/delta-session.js');
+  const fake = Object.create(App.prototype);
+  fake.uiResume = { explorerFilter: 'all', explorerSort: 'address', explorerHideLibrary: true, lastFunctionTab: null };
+  fake._applyingDelta = false;
+  let deltaSaveCalls = 0;
+  fake.scheduleDeltaSave = () => { deltaSaveCalls += 1; };
+
+  assert.equal(fake.setUiResume({ explorerHideLibrary: false }), true);
+  assert.equal(fake.uiResume.explorerHideLibrary, false);
+  assert.equal(deltaSaveCalls, 1);
+  // Calling again with same value is a no-op.
+  assert.equal(fake.setUiResume({ explorerHideLibrary: false }), false);
+  assert.equal(deltaSaveCalls, 1);
+
+  const fp = { sha256: 'a'.repeat(64), name: 'app.bin', size: 1024, sliceIndex: 0 };
+  const serialized = serializeDeltaJson({
+    fingerprint: fp,
+    delta: {},
+    resume: { explorerFilter: 'all', explorerSort: 'address', explorerHideLibrary: false, lastFunctionTab: null },
+  });
+  const parsed = parseDeltaJson(serialized);
+  assert.equal(parsed?.ok, true);
+  assert.equal(parsed?.record?.resume?.explorerHideLibrary, false);
+
+  const serializedDefault = serializeDeltaJson({
+    fingerprint: fp,
+    delta: {},
+    resume: { explorerFilter: 'all', explorerSort: 'address', lastFunctionTab: null },
+  });
+  const parsedDefault = parseDeltaJson(serializedDefault);
+  assert.equal(parsedDefault?.ok, true);
+  assert.equal(parsedDefault?.record?.resume?.explorerHideLibrary, true);
+});
+

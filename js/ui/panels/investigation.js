@@ -894,6 +894,11 @@ export function showOverview(app, options = {}, previousCount = null) {
     app.autoReport = { report:result.report, key:result.context.region?.id ?? null, gen:app.symbols?.gen, snapshotId:result.snapshotId };
     app._syncAutoReportWasmAnalysis?.(result.report);
     void app.persistAnalysisSession?.(['autoReport', 'lastGoal']);
+    if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
+      document.dispatchEvent(new CustomEvent('hex:auto-report-updated', {
+        detail: { snapshotId: result.snapshotId ?? null, automatic: false },
+      }));
+    }
     // REG-FINDING-TO-CODE: only a successful current run owns navigation.
     // A partial result must keep the continuation and its cancellation signal.
     if (partial) partialReport = app.autoReport;

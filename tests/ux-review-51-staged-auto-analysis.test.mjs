@@ -1485,3 +1485,84 @@ test('REG-10218: importing a legacy summary after goal failure keeps the verifie
   assert.equal(cache.stages.callgraph.callCount, 3);
   assert.equal(cache.stages.goals.completed, false);
 });
+
+test('REG-RESULTS-COMPLETENESS: indexStrings drains partial cache via completeScan, merge limits match 8M scanners, and Stage 3 syncs names + triggers background overview', async t => {
+  const { PROGRAM_MERGE_LIMITS } = await import('../js/program.js');
+  const { STRING_SCAN_BUDGET } = await import('../js/string-budget.js');
+  assert.equal(PROGRAM_MERGE_LIMITS.calls, 8_000_000);
+  assert.equal(PROGRAM_MERGE_LIMITS.refs, 8_000_000);
+  assert.ok(STRING_SCAN_BUDGET.resultLimit >= 250_000);
+  assert.ok(STRING_SCAN_BUDGET.estimatedHeapBytes >= 48 * 1024 * 1024);
+
+  const app = createHarnessApp({ sha256: 'd'.repeat(64) });
+  t.after(() => app.v6.dispose());
+  // Seed a partial stringIndex from a prior single batch; indexStrings must re-run with completeScan:true.
+  const partialStrings = Object.assign([{ addr: 0x2000n, text: 'hello' }], { complete: false, truncated: true });
+  Object.defineProperty(partialStrings, '__hexAutoWasm', { value: true, configurable: true });
+  app.stringIndex = partialStrings;
+  const ensureStringsCalls = [];
+  app.ensureStrings = async (opts) => {
+    ensureStringsCalls.push(opts);
+    const full = Object.assign([{ addr: 0x2000n, text: 'hello' }, { addr: 0x2010n, text: 'world' }], { complete: true, truncated: false });
+    Object.defineProperty(full, '__hexAutoWasm', { value: true, configurable: true });
+    app.stringIndex = full;
+    return full;
+  };
+  // Track objc-metadata provenance and late name recovery during callgraph stage.
+  const names = new Map([[0x1000n, '-[App start]']]);
+  const provenance = new Map([['4096', { source: 'objc-metadata' }]]);
+  app.symbols = {
+    funcs: [0x1000n, 0x1040n],
+    functionCount: 2,
+    nameAt: (va) => names.get(va) ?? null,
+    nameProvenance: provenance,
+  };
+  app.ensureProgram = async () => {
+    names.set(0x1040n, '-[App finish]');
+    provenance.set(String(0x1040n), { source: 'objc-metadata' });
+    const prog = { callCount: 5, refCount: 3, completeness: { complete: true }, statsComplete: true };
+    Object.defineProperty(prog, '__hexAutoWasm', { value: true, configurable: true });
+    app.program = prog;
+    return prog;
+  };
+  app.getBeginnerAutoGuide = () => ({
+    starterFunctions: [{ vaHex: '0x1000', name: '-[App start]', score: 10, reasons: ['entry'] }],
+  });
+
+  // Verify _countRecoveredNamesSummary counts objc-metadata.
+  const beforeSummary = app._countRecoveredNamesSummary();
+  assert.equal(beforeSummary.named, 1);
+  assert.equal(beforeSummary.objcCount, 1);
+
+  const providers = app._buildV6AutoProviders(1, 0);
+  let overviewCalls = 0;
+  let observedOverviewRunning = false;
+  providers.runAutoOverview = async () => {
+    overviewCalls += 1;
+    observedOverviewRunning = app.v6.getAutoAnalysisState().staged.overviewRunning === true;
+    return { ready: true };
+  };
+
+  const finished = waitForIndexes(app.v6);
+  app.v6.onBinaryReady(app._currentDeltaFingerprint(), providers);
+  const finalStaged = await finished;
+
+  assert.equal(ensureStringsCalls.length, 1);
+  assert.equal(ensureStringsCalls[0]?.completeScan, true);
+  assert.equal(finalStaged.stages.strings.partial, false);
+  assert.equal(finalStaged.stages.strings.count, 2);
+  assert.equal(finalStaged.stages.callgraph.partial, false);
+  assert.equal(finalStaged.stages.names.completed, 2);
+  assert.equal(finalStaged.recoveredNamesSummary.named, 2);
+  assert.equal(finalStaged.recoveredNamesSummary.objc, 2);
+  assert.equal(overviewCalls, 1);
+  assert.equal(observedOverviewRunning, true);
+  assert.equal(finalStaged.overviewRunning, false);
+
+  // Sample sessions must keep overview manual (sampleOpen === true).
+  app.sampleOpen = true;
+  app.autoReport = null;
+  const sampleProviders = app._buildV6AutoProviders(1, 0);
+  assert.equal(await sampleProviders.runAutoOverview({}), null);
+});
+

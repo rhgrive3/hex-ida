@@ -223,6 +223,7 @@ function makeInitialStagedState(initialStatus = AUTO_ANALYSIS_STATUS.IDLE) {
     status: initialStatus,
     activeStage: null,
     restoredFromCache: false,
+    overviewRunning: false,
     stages: {
       names: {
         status: initialStatus,
@@ -283,6 +284,7 @@ function cloneStagedState(staged) {
     status: staged.status,
     activeStage: staged.activeStage ?? null,
     restoredFromCache: Boolean(staged.restoredFromCache),
+    overviewRunning: Boolean(staged.overviewRunning),
     stages: {
       names: { ...staged.stages.names },
       strings: { ...staged.stages.strings },
@@ -3392,6 +3394,42 @@ export class V6Workbench {
       staged.recoveredNamesSummary.entries = existingEntries;
       return hexsigDelta;
     };
+    const syncRecoveredNamesFromProvider = () => {
+      if (typeof providers.getRecoveredNamesSummary !== 'function') return;
+      let summary = null;
+      try {
+        summary = providers.getRecoveredNamesSummary();
+      } catch {
+        recordFallback('v6-workbench:sync_names_error');
+        return;
+      }
+      if (!summary || typeof summary !== 'object') return;
+      const named = Number.isFinite(summary.named) ? Math.max(0, Math.trunc(summary.named)) : null;
+      const total = Number.isFinite(summary.total) ? Math.max(0, Math.trunc(summary.total)) : null;
+      if (named !== null) {
+        staged.stages.names.completed = Math.max(staged.stages.names.completed || 0, named);
+        staged.recoveredNamesSummary.named = Math.max(staged.recoveredNamesSummary.named || 0, named);
+      }
+      if (total !== null) {
+        staged.stages.names.total = Math.max(staged.stages.names.total || 0, total, staged.stages.names.completed || 0);
+        staged.recoveredNamesSummary.total = Math.max(staged.recoveredNamesSummary.total || 0, staged.stages.names.total);
+      }
+      if (Number.isFinite(summary.objcCount)) {
+        const objc = Math.max(0, Math.trunc(summary.objcCount));
+        staged.stages.names.objcCount = Math.max(staged.stages.names.objcCount || 0, objc);
+        staged.recoveredNamesSummary.objc = Math.max(staged.recoveredNamesSummary.objc || 0, objc);
+      }
+      if (Number.isFinite(summary.swiftCount)) {
+        const swift = Math.max(0, Math.trunc(summary.swiftCount));
+        staged.stages.names.swiftCount = Math.max(staged.stages.names.swiftCount || 0, swift);
+        staged.recoveredNamesSummary.swift = Math.max(staged.recoveredNamesSummary.swift || 0, swift);
+      }
+      if (Number.isFinite(summary.hexsigCount)) {
+        const hexsig = Math.max(0, Math.trunc(summary.hexsigCount));
+        staged.stages.names.hexsigCount = Math.max(staged.stages.names.hexsigCount || 0, hexsig);
+        staged.recoveredNamesSummary.hexsig = Math.max(staged.recoveredNamesSummary.hexsig || 0, hexsig);
+      }
+    };
 
     try {
       const [
@@ -3828,6 +3866,7 @@ export class V6Workbench {
           staged.stages.callgraph.partial = cgRes?.partial === true;
           staged.stages.callgraph.status = AUTO_ANALYSIS_STATUS.DONE;
           staged.stages.callgraph.completedAt = Date.now();
+          syncRecoveredNamesFromProvider();
           this._emitAutoAnalysisUpdate();
           safeInvokeCallback(providers.onStageComplete, 'callgraph', { ...staged.stages.callgraph });
         } catch (err) {
@@ -3919,6 +3958,7 @@ export class V6Workbench {
           if (newlyNamed > 0) {
             syncHexSigToStagedNames();
           }
+          syncRecoveredNamesFromProvider();
           this._emitAutoAnalysisUpdate();
         }
       } catch {
@@ -4077,8 +4117,29 @@ export class V6Workbench {
         staged.stages.goals.status = AUTO_ANALYSIS_STATUS.SKIPPED;
       }
     }
+    // ── Background Overview Pass (populates Results automatically) ─────────
+    if (
+      isStillCurrent()
+      && hasStagedHooks
+      && staged.stages.goals.status === AUTO_ANALYSIS_STATUS.DONE
+      && typeof providers.runAutoOverview === 'function'
+    ) {
+      staged.overviewRunning = true;
+      this._emitAutoAnalysisUpdate();
+      try {
+        await providers.runAutoOverview({ signal });
+      } catch {
+        recordFallback('v6-workbench:auto_overview_error');
+      } finally {
+        if (gen === this._autoGen) {
+          staged.overviewRunning = false;
+          this._emitAutoAnalysisUpdate();
+        }
+      }
+    }
     } finally {
       if (gen === this._autoGen) {
+        staged.overviewRunning = false;
         if (this._autoAbortController === ctrl) {
           this._autoAbortController = null;
         }

@@ -54,7 +54,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
   let collapsed = app.prefs?.functionList === false;
   let list = null;
   let rows = [];
-  let showLibraries = false;
+  let showLibraries = app.uiResume?.explorerHideLibrary === false;
   let displayed = false;
   let stale = true;
   let timer = 0;
@@ -136,7 +136,11 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
         ? text('ライブラリを隠す', 'Hide libraries')
         : text(`＋ライブラリ ${hidden.toLocaleString()}`, `+ ${hidden.toLocaleString()} in libraries`), {
         cls: 'ui-function-list-libraries', pressed: showLibraries,
-        onClick: () => { showLibraries = !showLibraries; void refresh(); },
+        onClick: () => {
+          showLibraries = !showLibraries;
+          app.setUiResume?.({ explorerHideLibrary: !showLibraries });
+          void refresh();
+        },
       });
       if (label && !showLibraries) libraries.setAttribute('aria-description', label);
       foot.append(libraries);
@@ -289,6 +293,17 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
   }) : null;
   observer?.observe(root);
 
+  const onUiResumeChanged = () => {
+    if (destroyed) return;
+    const next = app.uiResume?.explorerHideLibrary === false;
+    if (next === showLibraries) return;
+    showLibraries = next;
+    invalidate();
+  };
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('hex:ui-resume-changed', onUiResumeChanged);
+  }
+
   return {
     root,
     /** Show the list on screens that show code; `visible` is about the route, CSS decides about room. */
@@ -320,7 +335,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       landing = null;
       scrollTop = 0;
       search.value = '';
-      showLibraries = false;
+      showLibraries = app.uiResume?.explorerHideLibrary === false;
       delete body.dataset.query;
       body.replaceChildren();
       foot.replaceChildren();
@@ -335,6 +350,9 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       destroyed = true;
       clearTimeout(timer);
       controller?.abort('function-list-destroyed');
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('hex:ui-resume-changed', onUiResumeChanged);
+      }
       unsubscribeIndex?.();
       observer?.disconnect();
       list?.dispose();

@@ -127,8 +127,23 @@ function abortError() {
   return error;
 }
 
+const inFlight = new WeakMap();
+
+function raceWithSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(abortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
+      (err) => { signal.removeEventListener('abort', onAbort); reject(err); },
+    );
+  });
+}
+
 /**
- * Classify every function once per (symbols generation, fields).
+ * Classify every function once per (symbols generation, fields, cxxRtti, renameCount).
  * Result: { folded:Set<string>, byAddr:Map<string,info>, vendors:Map<string,number>, total, foldedCount }
  */
 export async function libraryIndexFor(app, { signal = null } = {}) {
@@ -139,38 +154,65 @@ export async function libraryIndexFor(app, { signal = null } = {}) {
   const gen = symbols.gen ?? 0;
   const fields = app.fields || null;
   const cxxRtti = app?.v6Workbench?.getCxxRtti?.() || null;
+  const renameCount = symbols.renames instanceof Map ? symbols.renames.size : 0;
+  const matchesKey = (entry) => Boolean(
+    entry
+    && entry.gen === gen
+    && entry.fields === fields
+    && entry.cxxRtti === cxxRtti
+    && entry.renameCount === renameCount
+    && entry.length === funcs.length,
+  );
+  const cached = cache.get(symbols);
+  if (matchesKey(cached)) return cached.index;
+
+  // REG-EXPLORER-COUNT-STABILITY: Explorer and the function sidebar both request
+  // libraryIndexFor on open. Deduplicate identical in-flight scans so one caller's
+  // abort/re-render never interrupts or diverges from the shared classification pass.
+  const active = inFlight.get(symbols);
+  if (matchesKey(active)) return raceWithSignal(active.promise, signal);
+
+  const activeLength = funcs.length;
   const isStale = () => (symbols.gen ?? 0) !== gen
     || (app.fields || null) !== fields
-    || (app?.v6Workbench?.getCxxRtti?.() || null) !== cxxRtti;
-  const cached = cache.get(symbols);
-  if (cached && cached.gen === gen && cached.fields === fields && cached.cxxRtti === cxxRtti) return cached.index;
-  const learned = learnedOf(app);
-  const folded = new Set();
-  const byAddr = new Map();
-  const vendors = new Map();
-  for (let i = 0; i < funcs.length; i++) {
-    if ((i % YIELD_EVERY) === 0 && i) {
-      if (signal?.aborted) throw abortError();
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      if (signal?.aborted) throw abortError();
-      if (isStale()) return libraryIndexFor(app, { signal });
+    || (app?.v6Workbench?.getCxxRtti?.() || null) !== cxxRtti
+    || (symbols.renames instanceof Map ? symbols.renames.size : 0) !== renameCount
+    || symbols.funcs !== funcs
+    || funcs.length !== activeLength;
+
+  const entry = { gen, fields, cxxRtti, renameCount, length: activeLength, promise: null };
+  entry.promise = (async () => {
+    try {
+      const learned = learnedOf(app);
+      const folded = new Set();
+      const byAddr = new Map();
+      const vendors = new Map();
+      for (let i = 0; i < activeLength; i++) {
+        if ((i % YIELD_EVERY) === 0 && i) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          if (isStale()) return libraryIndexFor(app);
+        }
+        const addr = toBig(funcs[i]);
+        if (addr == null) continue;
+        const info = classifyAt(app, addr, learned);
+        if (!info) continue;
+        const key = addr.toString();
+        byAddr.set(key, info);
+        if (isFoldable(info)) {
+          folded.add(key);
+          vendors.set(info.vendor, (vendors.get(info.vendor) || 0) + 1);
+        }
+      }
+      if (isStale()) return libraryIndexFor(app);
+      const index = { folded, byAddr, vendors, total: activeLength, foldedCount: folded.size };
+      cache.set(symbols, { gen, fields, cxxRtti, renameCount, length: activeLength, index });
+      return index;
+    } finally {
+      if (inFlight.get(symbols) === entry) inFlight.delete(symbols);
     }
-    const addr = toBig(funcs[i]);
-    if (addr == null) continue;
-    const info = classifyAt(app, addr, learned);
-    if (!info) continue;
-    const key = addr.toString();
-    byAddr.set(key, info);
-    if (isFoldable(info)) {
-      folded.add(key);
-      vendors.set(info.vendor, (vendors.get(info.vendor) || 0) + 1);
-    }
-  }
-  if (signal?.aborted) throw abortError();
-  if (isStale()) return libraryIndexFor(app, { signal });
-  const index = { folded, byAddr, vendors, total: funcs.length, foldedCount: folded.size };
-  cache.set(symbols, { gen, fields, cxxRtti, index });
-  return index;
+  })();
+  inFlight.set(symbols, entry);
+  return raceWithSignal(entry.promise, signal);
 }
 
 function emptyIndex() {

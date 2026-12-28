@@ -1,7 +1,7 @@
 export const STRING_SCAN_BUDGET = Object.freeze({
   inputBytes: 64 * 1024 * 1024,
-  resultLimit: 60_000,
-  estimatedHeapBytes: 32 * 1024 * 1024,
+  resultLimit: 250_000,
+  estimatedHeapBytes: 48 * 1024 * 1024,
 });
 
 const COMPACT_ENTRY_OVERHEAD_BYTES = 26;
