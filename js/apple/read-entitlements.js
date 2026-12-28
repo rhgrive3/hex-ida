@@ -1,3 +1,4 @@
+// @ts-check
 import { RangeReader, normalizeSafeOffset } from '../bytesource/range-reader.js';
 import { SparseByteBuffer } from '../binary/source-reader.js';
 import { recordFallback } from '../core/wasm-telemetry.js';

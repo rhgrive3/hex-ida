@@ -1,3 +1,4 @@
+// @ts-check
 import {
   LanguageMetadataProvider, createLanguageMetadataRecord, createLanguageMetadataPage,
   createLanguageMetadataResult, METADATA_DEFAULT_PAGE_SIZE, METADATA_DEFAULT_BUDGET,

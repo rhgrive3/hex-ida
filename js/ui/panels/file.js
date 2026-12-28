@@ -4,6 +4,7 @@ import { t, isJa, pick } from "../../i18n.js";
 import { productDescriptor } from "../../platform/product-descriptor.js";
 import { functionCountLabel, getCanonicalCounts } from "../canonical-counts.js";
 import { metadataRow } from "./file-metadata.js";
+import { cocosRow } from "./cocos2d.js";
 
 export function showFileInfo(app) {
   const info = app.store.get("fileInfo");
@@ -96,7 +97,7 @@ export function showFileInfo(app) {
       ul.append(li);
     }
 
-    if (["macho", "elf", "pe"].includes(descriptor.formatId)) ul.append(metadataRow(app, slice, "unreal"));
+    if (["macho", "elf", "pe"].includes(descriptor.formatId)) ul.append(metadataRow(app, slice, "unreal"), cocosRow(app, slice));
 
     /* リンクしているライブラリ */
     if (descriptor.dependencies.length) {

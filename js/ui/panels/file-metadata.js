@@ -1,3 +1,6 @@
+// @ts-check
+import { bindUnrealMethods } from '../../metadata/unreal-bindings.js';
+import { layoutButton } from './engine-layouts.js';
 import { Sheet, el, list, tapRow, noteBox, para, codeBlock, button, copyText } from '../../ui.js';
 import { pick } from '../../i18n.js';
 import { addrHex, sizeText } from '../../format.js';
@@ -38,7 +41,7 @@ export function metadataRow(app, slice, kind) {
             symbolsCapped: app.symbols?.capped || app.store.get('symbolsReady') === false,
             strings,
           });
-          renderUnreal(sheet, provider);
+          renderUnreal(sheet, provider, app, stale);
         }
       } catch (error) {
         if (!stale()) status.textContent = pick('読み取れませんでした。', 'Could not read metadata. ') + error.message;
@@ -64,21 +67,29 @@ function renderEntitlements(sheet, entries) {
   }
 }
 
-function renderUnreal(sheet, provider) {
-  const { counts, completeness } = provider.probe();
+function renderUnreal(sheet, provider, app, stale) {
+  const symbols = app.symbols;
+  const { records, names, limited } = bindUnrealMethods(provider, symbols);
+  if (names.size) {
+    app.viewer?.setSymbols(symbols);
+    app.syncSymbolsStore?.();
+  }
+  const { counts: initial, completeness } = provider.probe();
   sheet.body.replaceChildren(noteBox(pick(
-    '名前から復元した候補です。アドレスは根拠となったシンボルや文字列の位置です。',
-    'Candidates inferred from names. Addresses locate the source symbols or strings.')));
-  if (completeness.capped || completeness.reasons.includes('input-incomplete')) {
+    '「本体」をタップすると関数へ移動します。出典の位置は登録名や文字列のアドレスです。',
+    'Tap a body to go to the function. Source addresses locate registration names or strings.')));
+  if (limited || completeness.capped || completeness.reasons.includes('input-incomplete')) {
     sheet.body.append(noteBox(pick('一部の項目だけを解析しました。', 'Only part of the input was scanned.')));
   }
   if (!completeness.present) {
     sheet.body.append(para(pick('Unreal の登録名やスクリプトパスが見つかりませんでした。', 'No Unreal registration names or script paths found.')));
     return;
   }
+  const counts = { ...initial, method: initial.method + records.length - provider.records.length };
   sheet.body.append(para(pick(
     `モジュール ${counts.module} · 型 ${counts.type} · 関数 ${counts.method} · プロパティ ${counts.field}`,
     `Modules ${counts.module} · Types ${counts.type} · Functions ${counts.method} · Properties ${counts.field}`)));
+  sheet.body.append(para(pick(`本体へのリンク ${names.size} 件`, `${names.size} linked bodies`)), layoutButton(app, { records }));
   const field = el('div', 'field');
   const input = el('input');
   input.type = 'search';
@@ -87,12 +98,23 @@ function renderUnreal(sheet, provider) {
   field.append(input);
   const rows = list();
   const pageSize = 100;
-  let matches = provider.records;
+  let matches = records;
   function render(start) {
     rows.replaceChildren();
     if (start > 0) rows.append(tapRow(pick('前のページ', 'Previous page'), { onTap: () => render(start - pageSize) }));
     if (!matches.length) rows.append(el('li', 'sub', pick('一致なし', 'No matches')));
-    for (const { name, descriptor } of matches.slice(start, start + pageSize)) {
+    for (const { name, descriptor, body } of matches.slice(start, start + pageSize)) {
+      if (body != null) {
+        rows.append(tapRow(name, {
+          sub: [pick('本体 ', 'Body ') + addrHex(body), descriptor.sourceAddress && pick('出典 ', 'Source ') + descriptor.sourceAddress, descriptor.raw].filter(Boolean).join(' · '),
+          onTap: () => {
+            if (stale() || app.symbols !== symbols || !symbols.isFunctionStart(body)) return;
+            sheet.close();
+            app.goToAddress(body, { announce: true });
+          },
+        }));
+        continue;
+      }
       const row = el('li'), main = el('div');
       main.style.minWidth = '0';
       main.style.overflowWrap = 'anywhere';
@@ -106,7 +128,7 @@ function renderUnreal(sheet, provider) {
   }
   input.addEventListener('input', () => {
     const query = input.value.trim().toLowerCase();
-    matches = provider.records.filter(({ name, descriptor: d }) =>
+    matches = records.filter(({ name, descriptor: d }) =>
       [name, d.category, d.raw, d.sourceAddress].some(s => s?.toLowerCase().includes(query)));
     render(0);
   });

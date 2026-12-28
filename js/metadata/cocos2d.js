@@ -1,0 +1,98 @@
+// @ts-check
+// COCOS-RTTI (tests/metadata-engine-bindings.test.mjs). The SDK namespace
+// matters. A game's unqualified Scene or Sprite is not an engine base.
+// Public SDK classes and source revision are listed in docs/ENGINE_METADATA.md.
+const roots = new Map();
+for (const role of ['Scene', 'Layer', 'Sprite', 'Menu', 'MenuItem', 'Label', 'Director',
+  'Action', 'Node', 'Texture2D', 'Application', 'Scheduler', 'ActionManager', 'FileUtils']) {
+  for (const prefix of ['CC', '']) roots.set('cocos2d::' + prefix + role, role);
+}
+roots.set('cocos2d::CCLabelTTF', 'Label');
+roots.set('cocos2d::CCLabelBMFont', 'Label');
+roots.set('cocos2d::CCObject', 'Object');
+roots.set('cocos2d::Ref', 'Object');
+
+export function inferCocos2d(classes = [], strings = []) {
+  const versions = new Set(), paths = new Set(), evidence = new Set();
+  let limited = classes.length > 16384 || strings.length > 500000 || !!strings.truncated;
+  let bytes = 32 * 1024 * 1024;
+  for (const item of strings.slice(0, 500000)) {
+    const text = typeof item === 'string' ? item : item?.text;
+    if (!text || typeof text !== 'string') continue;
+    bytes -= text.length * 2;
+    if (bytes < 0) { limited = true; break; }
+    if (text.length > 1024) continue;
+    // The 2.2.6 fixture also contains "cocos2d-x5.0.2". The SDK version
+    // function uses a space. Never silently pick between conflicting builds.
+    const version = /^cocos2d-x (\d+\.\d+(?:\.\d+)?)$/.exec(text);
+    if (version) versions.add(version[1]);
+    const path = /(?:^|[\\/])cocos2d-x-(\d+\.\d+(?:\.\d+)?)[\\/](?:cocos2dx|cocos)[\\/]/.exec(text);
+    if (path) paths.add(path[1]);
+    const rtti = /^N7cocos2d(\d+)([A-Za-z_]\w*)E$/.exec(text);
+    if (rtti && +rtti[1] === rtti[2].length && roots.has('cocos2d::' + rtti[2])) evidence.add('cocos2d::' + rtti[2]);
+  }
+  const unique = new Map(), children = new Map();
+  for (const cls of classes.slice(0, 16384)) {
+    const name = cls?.className;
+    if (!name || typeof name !== 'string') continue;
+    if (roots.has(name)) evidence.add(name);
+    unique.set(name, unique.has(name) ? null : cls);
+  }
+  // Breadth-first propagation prefers the nearest SDK base and terminates
+  // even if a corrupt inheritance graph contains a cycle.
+  const queue = [], inferred = new Map();
+  const seed = name => {
+    if (roots.has(name) && !inferred.has(name)) {
+      evidence.add(name);
+      inferred.set(name, { root: name, distance: 0 });
+      queue.push(name);
+    }
+  };
+  for (const [name, cls] of unique) {
+    if (!cls) continue;
+    seed(name);
+    const parents = cls.baseClassNames ?? [];
+    if (parents.length > 64) { limited = true; continue; }
+    for (const parent of parents) {
+      if (unique.get(parent) === null) continue;
+      seed(parent);
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent).push(name);
+    }
+  }
+  for (const parent of queue) {
+    const parentInfo = inferred.get(parent);
+    for (const child of children.get(parent) ?? []) {
+      const prev = inferred.get(child);
+      const distance = parentInfo.distance + 1;
+      if (!prev) {
+        inferred.set(child, { root: parentInfo.root, distance });
+        queue.push(child);
+      } else if (prev.distance === distance && prev.root !== parentInfo.root) prev.root = null;
+    }
+  }
+  const versionsSeen = new Set([...versions, ...paths]);
+  const detected = evidence.size >= 2 || (evidence.size > 0 && versionsSeen.size > 0) ||
+    [...versions].some(v => paths.has(v));
+  const rows = [];
+  if (detected) {
+    for (const [name, cls] of unique) {
+      if (!cls) continue;
+      const root = inferred.get(name)?.root;
+      if (root || name.startsWith('cocos2d::')) rows.push({ name, cls, root, role: roots.get(root) });
+    }
+  }
+  return { detected, evidence: [...evidence], versions: [...versions], paths: [...paths], limited, rows,
+    version: detected && versionsSeen.size === 1 ? [...versionsSeen][0] : null };
+}
+
+export function cocosVirtualTargets(cls, symbols) {
+  const targets = [];
+  for (const method of cls.methods ?? []) {
+    const addr = method.fnVa;
+    if (typeof addr !== 'bigint' || method.isPureVirtualBind || !symbols.isFunctionStart(addr) ||
+        !symbols._functionRegion(addr)) continue;
+    targets.push({ addr, slot: method.slotIndex, table: method.vtableVa, name: symbols.nameAt(addr) });
+  }
+  return targets;
+}

@@ -1,3 +1,4 @@
+// @ts-check
 // The code-signing parser has already validated SuperBlob extents and overlaps.
 // Decode only the plist subset used in entitlement dictionaries. No DOM or DTD
 // processing, so the same parser works in workers and on the main thread.
