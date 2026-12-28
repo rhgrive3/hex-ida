@@ -512,6 +512,7 @@ async function decompileFallbackInWorker(model, opts, fallbackReason, rpcOpts, s
               names: symbols.names,
               kinds: symbols.kinds,
               renames: symbols.renames,
+              recoveredNames: symbols.recoveredNames,
             } : null,
           },
         };
@@ -583,6 +584,10 @@ function rebuildSymbolIndex(data) {
   index.names = data.names;
   index.kinds = data.kinds;
   index.renames = data.renames instanceof Map ? data.renames : new Map();
+  // REG-MACHO-OBJECT-BRANCH26 (reg-macho-object-branch26.test.mjs):
+  // exact() must work on the constructor-free worker mirror, even for
+  // _greet's tail call to _puts in a binary with no Unreal metadata.
+  index.recoveredNames = data.recoveredNames instanceof Map ? data.recoveredNames : new Map();
   return index;
 }
 

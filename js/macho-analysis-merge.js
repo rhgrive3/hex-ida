@@ -81,10 +81,14 @@ export function mergeMachOAnalysisResults(legacy, normalized) {
       };
       const current = entries.get(key);
       if (!current) { entries.set(key, next); continue; }
+      // PR10226: retain alias evidence across both symbol providers.
+      const sharedAddress = current.provenance?.sharedAddress || next.provenance?.sharedAddress ||
+        (current.kind === 0 && next.kind === 0 && current.name && name && current.name !== name);
       current.flag = (current.flag || 0) | (next.flag || 0);
       if (authoritative && next.name && (next.kind === 2 || !current.name || current.kind === 0)) {
         current.name = next.name; current.kind = next.kind; current.provenance = next.provenance;
       }
+      if (sharedAddress) current.provenance = { ...current.provenance, sharedAddress:true };
     }
   };
   if (hasLegacyAddrs) ingest(legacy, false);
@@ -93,6 +97,7 @@ export function mergeMachOAnalysisResults(legacy, normalized) {
   const addrs = new BigUint64Array(sorted.length), kinds = new Uint8Array(sorted.length), flags = new Uint8Array(sorted.length);
   for (let i = 0; i < sorted.length; i++) { addrs[i] = sorted[i].addr; kinds[i] = sorted[i].kind; flags[i] = sorted[i].flag; }
   const dwarfExtra = {};
+  if (normalized?.engineDwarfTypes instanceof Map) dwarfExtra.engineDwarfTypes = normalized.engineDwarfTypes;
   if (normalized?.dwarfTypes != null) dwarfExtra.dwarfTypes = normalized.dwarfTypes;
   else if (legacy?.dwarfTypes != null) dwarfExtra.dwarfTypes = legacy.dwarfTypes;
   if (normalized?.functionDwarfTypes != null) dwarfExtra.functionDwarfTypes = normalized.functionDwarfTypes;

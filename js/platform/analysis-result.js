@@ -327,6 +327,7 @@ const DWARF_TAG = Object.freeze({
   base_type: 0x24,
   const_type: 0x26,
   subprogram: 0x2e,
+  namespace: 0x39,
   variable: 0x34,
   volatile_type: 0x35,
 });
@@ -431,6 +432,26 @@ function dwarfCBaseType(name, size, encoding) {
   return n || 'uint64_t';
 }
 
+// PR10226 (metadata-engine-bindings.test.mjs): preserve the scope of
+// cocos2d::CCLayer before the C identifier index merges short names.
+// Never invent an owner for local, anonymous or cyclic parent chains.
+function scopedLayoutName(die, name, dies) {
+  let parent = die.parent;
+  for (let depth = 0; parent != null; depth++) {
+    if (depth >= 32) return null;
+    const owner = dies.get(parent);
+    if (!owner) return null;
+    if (owner.tag === DWARF_TAG.compile_unit || owner.tag === DWARF_TAG.partial_unit) break;
+    if (owner.tag !== DWARF_TAG.namespace && owner.tag !== DWARF_TAG.class_type &&
+        owner.tag !== DWARF_TAG.structure_type && owner.tag !== DWARF_TAG.union_type) return null;
+    const part = dwarfAttr(owner, DWARF_AT.name);
+    if (typeof part !== 'string' || part.length + name.length > 4094 || !DWARF_IDENT_RE.test(part)) return null;
+    name = part + '::' + name;
+    parent = owner.parent;
+  }
+  return name;
+}
+
 export function extractDwarfStructTypesAndFunctions(parsed) {
   const dwarfTypes = {};
   const functionDwarfTypes = {};
@@ -477,6 +498,7 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
   // Assign a canonical identifier name to each complete struct/union/class DIE.
   const structNameByOffset = new Map();
   const structDieByName = new Map();
+  const engineDieByName = new Map();
   for (const die of dies.values()) {
     if (die.tag !== DWARF_TAG.structure_type && die.tag !== DWARF_TAG.union_type && die.tag !== DWARF_TAG.class_type) continue;
     const isDecl = Boolean(dwarfAttr(die, DWARF_AT.declaration));
@@ -489,6 +511,8 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
       ? rawName
       : (tdNames[0] || null);
     if (!canonical) continue;
+    const scoped = scopedLayoutName(die, canonical, dies);
+    if (scoped && !engineDieByName.has(scoped)) engineDieByName.set(scoped, die);
     structNameByOffset.set(die.offset, canonical);
     if (!structDieByName.has(canonical)) structDieByName.set(canonical, die);
     for (const alias of tdNames) {
@@ -619,12 +643,10 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
     return { type: 'uint64_t', size: 0 };
   };
 
-  for (const [name, die] of structDieByName.entries()) {
+  const layouts = new Map();
+  function layoutFor(die) {
+    if (layouts.has(die)) return layouts.get(die);
     const canonical = structNameByOffset.get(die.offset);
-    if (canonical && canonical !== name && dwarfTypes[canonical]) {
-      dwarfTypes[name] = dwarfTypes[canonical];
-      continue;
-    }
     const kind = die.tag === DWARF_TAG.union_type ? 'union' : 'struct';
     const byteSize = dwarfNumeric(dwarfAttr(die, DWARF_AT.byte_size)) ?? 0;
     const rawMembers = membersByParent.get(die.offset) || [];
@@ -662,11 +684,20 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
         } : {}),
       });
     }
-    if (fields.length > 0) {
-      const def = { name: canonical || name, kind, byteSize, fields };
-      dwarfTypes[canonical || name] = def;
-      if (name !== (canonical || name)) dwarfTypes[name] = def;
-    }
+    const def = fields.length ? { name:canonical, kind, byteSize, fields } : null;
+    layouts.set(die, def);
+    return def;
+  }
+  for (const [name, die] of structDieByName) {
+    const canonical = structNameByOffset.get(die.offset);
+    const def = Object.hasOwn(dwarfTypes, canonical) ? dwarfTypes[canonical] : layoutFor(die);
+    if (def) dwarfTypes[name] = def;
+  }
+  // Separate display keys keep C declarations and member access unchanged.
+  const engineDwarfTypes = new Map();
+  for (const [name, die] of engineDieByName) {
+    const def = layoutFor(die);
+    if (def) engineDwarfTypes.set(name, name === def.name ? def : { ...def, name });
   }
 
   const resolveStructPointerBinding = (typeDie) => {
@@ -911,7 +942,7 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
     }
   }
 
-  return { dwarfTypes, functionDwarfTypes, dwarfGlobals };
+  return { dwarfTypes, functionDwarfTypes, dwarfGlobals, engineDwarfTypes };
 }
 
 function extractDwarfInfoForImage(image, dwarfSections) {
@@ -921,8 +952,7 @@ function extractDwarfInfoForImage(image, dwarfSections) {
     const endian = resolveDwarfEndian(image);
     const parsed = parseDebugInfo(sections, DEBUG_DEFAULT_BUDGET, { endian });
     const funcPrototypes = extractFunctionPrototypes(parsed);
-    const { dwarfTypes, functionDwarfTypes, dwarfGlobals } = extractDwarfStructTypesAndFunctions(parsed);
-    return { funcPrototypes, dwarfTypes, functionDwarfTypes, dwarfGlobals };
+    return { funcPrototypes, ...extractDwarfStructTypesAndFunctions(parsed) };
   } catch {
     return { funcPrototypes: {}, dwarfTypes: {}, functionDwarfTypes: {}, dwarfGlobals: new Map() };
   }
@@ -980,6 +1010,9 @@ export function analysisFromBinaryImage(image, { dwarfSections = null } = {}) {
     const next = { address: addr, name, kind, exported: !!exported, provenance: prov, priority, record };
     const current = entries.get(key);
     if (!current) { entries.set(key, next); return; }
+    // PR10226 (metadata-engine-bindings.test.mjs): the canonical winner
+    // alone cannot prove AHero::Jump has a distinct implementation.
+    if (kind === 0 && current.kind === 0 && current.name !== name) current.sharedAddress = true;
     current.exported ||= next.exported;
     if (canonicalNameIsStronger(next, current)) {
       current.name = next.name; current.kind = next.kind; current.provenance = next.provenance;
@@ -1184,7 +1217,8 @@ export function analysisFromBinaryImage(image, { dwarfSections = null } = {}) {
     if (seed.analysisWindow) provenance.analysisWindow = { ...seed.analysisWindow };
     return provenance;
   });
-  const nameProvenance = sorted.map((entry) => entry.provenance);
+  const nameProvenance = sorted.map((entry) => entry.sharedAddress
+    ? { ...entry.provenance, sharedAddress:true } : entry.provenance);
   // This describes every raw provider seed. A heuristic duplicate must keep
   // the aggregate non-exact even when exact evidence wins deduplication.
   const allSeedsExact = functions.length > 0 && seedSnapshots.every((seed) => seed.isExact);

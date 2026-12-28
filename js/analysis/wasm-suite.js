@@ -33,6 +33,7 @@ import { normalizeUnifiedMetadata, normalizeUnifiedMetadataSteps } from './apple
 import { buildVirtualFolderTree, buildVirtualFolderTreeSteps } from './virtual-tree.js';
 import { buildSemanticNames, buildSemanticNamesSteps } from './semantic-namer.js';
 import { aggregateClassFields } from './cxx/class-field-aggregator.js';
+import { conditionFlowSteps } from './condition-flow-wasm.js';
 import { classifyTinyFunctions } from './tiny-func-classifier.js';
 import { runSteps } from '../core/steps.js';
 import { getHexEngineExports, invalidateHexEngineInstanceOnTrap, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
@@ -1575,9 +1576,13 @@ export function* wasmStructuralSteps(opts = {}) {
   if (hasSemanticInputs) {
     try {
       yield;
+      const conditionFlows = o.autoWasm && out.cxxRtti?.byFunction?.size
+        ? yield* conditionFlowSteps(normalizedFns, o.codeBytes, xrefTextVa, arch, objcSwiftImg?.sections) : null;
       const names = yield* buildSemanticNamesSteps({
+        conditionFlows,
         autoWasm: o.autoWasm, autoTree: o.autoTree,
         virtualTree: out.virtualTree,
+        tinyFunctions: out.tinyFunctions,
         unifiedMetadata: out.unifiedMetadata,
         cxxRtti: out.cxxRtti,
         xrefLinks: out.xrefLinks,

@@ -114,7 +114,7 @@ function cstringWithNext(bytes, offset, limit = bytes.length) {
   };
 }
 
-function createPdbByteBudget(maxBytesScanned) {
+export function createPdbByteBudget(maxBytesScanned) {
   let remaining = maxBytesScanned;
   let exhausted = false;
   let stopContext = null;
@@ -269,7 +269,7 @@ export function parseMsf(bytes, byteBudget = null) {
   return { streams, blockSize, diagnostics: [], complete: true };
 }
 
-function guidString(bytes, offset) {
+export function guidString(bytes, offset) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const d1 = view.getUint32(offset, true);
   const d2 = view.getUint16(offset + 4, true);
@@ -802,9 +802,23 @@ function parseFieldList(view, bytes, start, end, unmodelled) {
       if (!nameEntry) { complete = false; break; }
       enumerators.push({ name: nameEntry.value, value: numeric.value, attributes });
     } else {
+      // PDB-CLASS (tests/metadata-engine-bindings.test.mjs): USerialCom
+      // starts with LF_BCLASS, then methods before its LF_MEMBER entries.
+      // Keep the list incomplete for authority, only expose observed fields.
       unmodelled.add(leaf);
       complete = false;
-      break;
+      if (offset + 8 > end) break;
+      if (leaf === 0x1400) { // LF_BCLASS
+        const base = readNumeric(view, bytes, offset + 8, end);
+        if (!base || base.value < 0) break;
+        nameEntry = { next: base.next };
+      } else if ([0x150e, 0x150f, 0x1510, 0x1511].includes(leaf)) {
+        // LF_STMEMBER, LF_METHOD, LF_NESTTYPE, LF_ONEMETHOD.
+        const property = (view.getUint16(offset + 2, true) >> 2) & 7;
+        const introducing = leaf === 0x1511 && (property === 4 || property === 6);
+        nameEntry = cstringWithNext(bytes, offset + (introducing ? 12 : 8), end);
+        if (!nameEntry) break;
+      } else break;
     }
     // Records are padded to a 4-byte boundary with 0xf1..0xf3 filler.
     // A 0xf1..0xff byte at an already 4-byte aligned position is invalid (#HEX-381).
