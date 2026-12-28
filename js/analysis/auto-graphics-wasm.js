@@ -6,6 +6,7 @@ import { getHexEngineExports } from '../core/hex-engine-wasm.js';
 import { getEngineMode } from '../core/hex-engine-bridge.js';
 import { requireAutoBatch, autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { runSteps } from '../core/steps.js';
+import { prioritizeFindings, scanSummaryText, summaryAddress } from './auto-summary-wasm.js';
 
 const encoder = new TextEncoder();
 const MAX_BYTES = 8 * 1024 * 1024;
@@ -54,16 +55,16 @@ function* pages(symbols, strings, maxItems) {
   if (items.length) yield { items, size:align(used) };
 }
 
-function lookup(item, symbols, program, spanOf) {
+function lookup(item, symbols, program, span) {
   const empty = { callers:[], complete:false };
   if (item.addr == null || !program) return empty;
   try {
     let found;
     if (item.source === 'string') {
       // A data reference is not a call to the string's address (#5698).
-      const span = spanOf?.(item.row);
-      if (!span || typeof program.functionsReferencing !== 'function') return empty;
-      found = program.functionsReferencing(item.addr, BigInt(Math.min(span, 256)), 8);
+      const address = summaryAddress(item.addr);
+      if (address == null || !span || typeof program.functionsReferencing !== 'function') return empty;
+      found = program.functionsReferencing(address, BigInt(span), 8);
     } else {
       if (typeof program.callersOf !== 'function') return empty;
       found = program.callersOf(item.addr);
@@ -103,32 +104,58 @@ const counts = values => Object.fromEntries(values.slice(1).map(v => [v, 0]));
 export function* graphicsSteps(specs, symbols, program, strings, options = {}) {
   const maxItems = Number.isSafeInteger(options.maxItems) && options.maxItems > 0 ? options.maxItems : Infinity;
   const limit = Number.isSafeInteger(options.maxMatches) && options.maxMatches > 0 ? options.maxMatches : 64;
-  const groups = specs.map(spec => ({
-    spec, seen:new Set(), result:{total:0, [spec.countKey]:counts(spec.names), byKind:counts(spec.kinds), matches:[]},
-  }));
+  const groups = specs.map(spec => ({spec, kept:new Map()}));
   for (const page of pages(symbols, strings, maxItems)) {
-    for (const {spec, seen, result} of groups) {
-      if (result.total === limit) continue;
+    for (const group of groups) {
+      const {spec} = group;
       const pairs = classify(spec, page);
-      for (let i = 0; i < page.items.length && result.total < limit; ++i) {
+      const pending = new Map();
+      // PR #10225: discovery order is not rank. A referenced string can
+      // follow 64 unused imports, even on another page. Let the native
+      // summary order both the current batch and the bounded prior winners.
+      function flush() {
+        if (!pending.size) return;
+        const rows = Array.from(pending.values());
+        const spans = new Uint32Array(rows.length);
+        if (rows.some(r => r.item.source === 'string')) {
+          scanSummaryText(rows.map(r => r.item.row), 3, (i, out, pos) => { spans[i] = out[pos + 5]; });
+        }
+        let i = 0;
+        for (const [key, {item, family, kind}] of pending) {
+          const {name, source, addr} = item;
+          const {callers, complete} = lookup(item, symbols, program, spans[i++]);
+          const hit = {[spec.label]:family, kind, name, source, addr, callers, xrefsComplete:complete};
+          group.kept.set(key, {key, hit, actionable:callers.length > 0, level:'normal'});
+        }
+        pending.clear();
+        const ranked = prioritizeFindings(Array.from(group.kept.values()));
+        group.kept = new Map(ranked.slice(0, limit).map(row => [row.key, row]));
+      }
+      for (let i = 0; i < page.items.length; ++i) {
         const family = spec.names[pairs[2*i]], kind = spec.kinds[pairs[2*i+1]];
         if (!family || !kind) continue;
         const item = page.items[i];
-        const {name, source, addr} = item;
-        const key = JSON.stringify([source, family, kind, name, addr?.toString()]);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const {callers, complete} = lookup(item, symbols, program, options.spanOf);
-        result[spec.countKey][family]++;
-        result.byKind[kind]++;
-        result.matches.push({[spec.label]:family, kind, name, source, addr, callers, xrefsComplete:complete});
-        result.total++;
+        const key = JSON.stringify([item.source, family, kind, item.name, item.addr?.toString()]);
+        if (group.kept.has(key) || pending.has(key)) continue;
+        pending.set(key, {item, family, kind});
+        if (pending.size === 256) {
+          flush();
+          yield;
+        }
       }
+      flush();
       yield;
     }
-    if (groups.every(g => g.result.total === limit)) break;
   }
-  return groups.map(group => group.result);
+  return groups.map(({spec, kept}) => {
+    const matches = Array.from(kept.values(), row => row.hit);
+    const byFamily = counts(spec.names), byKind = counts(spec.kinds);
+    for (const match of matches) {
+      byFamily[match[spec.label]]++;
+      byKind[match.kind]++;
+    }
+    return {total:matches.length, [spec.countKey]:byFamily, byKind, matches};
+  });
 }
 
 export function graphicsClassifier(domain, names, kinds, label = 'engine') {

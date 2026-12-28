@@ -151,21 +151,13 @@ Match classify_bone_name(const B* s, U len) {
   if (has_tok(s, len, "GetBoneMatrix") || has_tok(s, len, "GetRefPoseMatrix")) {
     return {is_unreal ? kEngineUnreal : kEngineGeneric, kKindBoneMatrix};
   }
-  if (has_tok(s, len, "USkinnedMeshComponent") || has_tok(s, len, "USkeletalMeshComponent") ||
-      has_tok(s, len, "FBoneContainer")) {
-    return {kEngineUnreal, kKindSkeletonRef};
-  }
   if (has_tok(s, len, "GetBoneIndex") || has_tok(s, len, "GetBoneName")) {
     return {is_unreal ? kEngineUnreal : kEngineGeneric, kKindSkeletonRef};
   }
 
   // Unity (IL2CPP / Animator / SkinnedMeshRenderer / Mesh)
   if (has_tok(s, len, "GetBoneTransform")) {
-    return {is_unity ? kEngineUnity : kEngineGeneric, kKindBoneTransform};
-  }
-  if (has_tok(s, len, "HumanBodyBones") || has_tok(s, len, "SkinnedMeshRenderer") ||
-      has_tok(s, len, "get_rootBone") || has_tok(s, len, "get_bones")) {
-    return {kEngineUnity, kKindSkeletonRef};
+    return {is_unreal ? kEngineUnreal : is_unity ? kEngineUnity : kEngineGeneric, kKindBoneTransform};
   }
   if (has_tok(s, len, "get_bindposes")) {
     return {kEngineUnity, kKindBoneMatrix};
@@ -213,6 +205,16 @@ Match classify_bone_name(const B* s, U len) {
     return {kEngineGeneric, kKindSkinning};
   }
 
+  // PR #10225: owner tokens alone are fallback evidence. Do not hide
+  // SkinnedMeshRenderer::BakeMesh (test_auto_bone_coords_native.cpp).
+  if (has_tok(s, len, "USkinnedMeshComponent") || has_tok(s, len, "USkeletalMeshComponent") ||
+      has_tok(s, len, "FBoneContainer")) {
+    return {kEngineUnreal, kKindSkeletonRef};
+  }
+  if (has_tok(s, len, "HumanBodyBones") || has_tok(s, len, "SkinnedMeshRenderer") ||
+      has_tok(s, len, "get_rootBone") || has_tok(s, len, "get_bones")) {
+    return {kEngineUnity, kKindSkeletonRef};
+  }
   return {kEngineNone, kKindNone};
 }
 

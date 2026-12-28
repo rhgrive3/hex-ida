@@ -429,14 +429,14 @@ export async function autoAnalyze(opts) {
     ['viewProj', 'view_proj_matrix'],
     ['aimAssist', 'aim_assist'],
   ];
-  const batches = await paceSteps(graphicsSteps(graphics.map(m => m.spec), symbols, program, strings,
-    { spanOf:stringByteSpan }), { isCancelled:cancelled });
+  const batches = await paceSteps(graphicsSteps(graphics.map(m => m.spec), symbols, program, strings), { isCancelled:cancelled });
   if (batches.cancelled) {
     report.notes.push('cancelled');
     return report;
   }
   for (const [index, [field, id]] of fieldsAndSignals.entries()) {
     report[field] = batches.value[index];
+    // Native priority has already been applied before both caps (#10225).
     for (const hit of report[field].matches.slice(0, 12)) {
       const actionable = hit.callers.length > 0;
       report.findings.push({

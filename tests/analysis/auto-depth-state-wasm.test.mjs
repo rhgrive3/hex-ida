@@ -84,3 +84,32 @@ test('PR #10225: a required engine error during caller lookup cannot be hidden',
   const program = { callersOf() { throw Object.assign(new Error('required'), {code:'AUTO_WASM_REQUIRED'}); } };
   assert.throws(() => scanDepthStateWasm([{addr:1n, name:'glDepthFunc'}], program), {code:'AUTO_WASM_REQUIRED'});
 });
+
+test('PR #10225: a later referenced string precedes both graphics caps, with native span validation', async () => {
+  const { autoAnalyze } = await import('../../js/auto.js');
+  const symbols = {
+    addrs: BigUint64Array.from({length:70}, (_, i) => BigInt(i + 1)),
+    names: Array(70).fill('glDepthMask'), nameAt: () => 'render', functions: () => [],
+  };
+  const probes = [];
+  const program = {
+    functionsReferencing(addr, size) {
+      if (addr === 0x5000n || addr === 0x6000n) probes.push([addr,size]);
+      return addr === 0x6000n && size === 11n ? [{addr:0x4000n, site:0x4010n}] : [];
+    },
+    callersOf: () => [], calleesOf: () => [], functionRange: () => null,
+  };
+  const strings = [{text:'glDepthFunc', addr:0x5000n, byteLength:80}, {text:'glDepthFunc', addr:0x6000n, byteLength:11}];
+  const direct = scanDepthStateWasm(symbols, program, strings, {maxMatches:1});
+  assert.deepEqual(probes, [[0x6000n, 11n]]);
+  assert.equal(direct.matches[0].addr, 0x6000n);
+  const report = await autoAnalyze({strings, symbols, program, deepLimit:0, goals:[]});
+  assert.equal(report.depthState.total, 64);
+  assert.equal(report.depthState.byKind.depthFunc, 1);
+  assert.equal(report.depthState.byKind.depthWrite, 63);
+  assert.equal(report.depthState.matches[0].addr, 0x6000n);
+  const hits = report.findings.filter(f => f.id === 'depth_state');
+  assert.equal(hits.length, 12);
+  assert.equal(hits[0].status, 'referenced');
+  assert.equal(hits[0].addr, 0x6000n);
+});

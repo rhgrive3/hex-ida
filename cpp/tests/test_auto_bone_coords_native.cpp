@@ -56,6 +56,15 @@ std::vector<Pair> run_batch(const std::vector<std::string>& names) {
 }  // namespace
 
 int main() {
+  // PR #10225. A qualified owner does not erase the specific operation.
+  const auto methods = run_batch({"USkinnedMeshComponent::GetBoneTransform",
+                                  "SkinnedMeshRenderer::BakeMesh",
+                                  "SkinnedMeshRenderer::get_bindposes",
+                                  "GetBoneTransform"});
+  assert(methods[0].engine == 2 && methods[0].kind == 1);
+  assert(methods[1].engine == 1 && methods[1].kind == 4);
+  assert(methods[2].engine == 1 && methods[2].kind == 2);
+  assert(methods[3].engine == 4 && methods[3].kind == 1);
   const std::vector<std::string> names = {
       // Unreal
       "USkinnedMeshComponent::GetBoneLocation",
