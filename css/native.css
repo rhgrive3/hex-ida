@@ -963,7 +963,10 @@ html.ai-docked .nt-ins-facts { display: none; }
   .product-ui-ready .app { padding-right: var(--ui-safe-right); }
   .app.ui-code-route > .colhead { display: none; }
   .nt-side-open > .titlebar { height: 48px; padding-top: 2px; }
-  .nt-side-open > .ui-bottom-nav { top: calc(var(--ui-safe-top, 0px) + 50px); display: grid; grid-template-columns: repeat(5, 1fr); padding: 0 8px; } .app > .ui-bottom-nav :is(.ui-nav-item, .ai-launcher.is-docked) { justify-content: center; padding: 0; } .nt-side-open .ui-nav-label, .nt-side-open .ai-launcher::before { display: none !important; }
+  /* REG-SOURCE-LIST-TAP (tests/ui/workbench-columns.browser.mjs): at 844×390
+     mobile.css left three empty grid rows over the filter and first function.
+     The five buttons occupy just one row in this drawer. */
+  .nt-side-open > .ui-bottom-nav { top: calc(var(--ui-safe-top, 0px) + 50px); display: grid; grid-template: auto / repeat(5, 1fr); padding: 0 8px; } .app > .ui-bottom-nav :is(.ui-nav-item, .ai-launcher.is-docked) { justify-content: center; padding: 0; } .nt-side-open .ui-nav-label, .nt-side-open .ai-launcher::before { display: none !important; }
   .nt-side-open .ai-launcher[data-state="running"]::after { left: calc(50% - 18px); }
   .nt-side-open > .ui-function-list { top: calc(var(--ui-safe-top, 0px) + 102px); }
   @media (min-width: 520px) {

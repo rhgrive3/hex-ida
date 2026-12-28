@@ -9,7 +9,7 @@
  * - One row of frame above the workbench, and nothing floating over it.
  */
 import assert from 'node:assert/strict';
-import { openTitleMenu, titleItem } from './phone-shell.mjs';
+import { openSourceList, openTitleMenu, titleItem } from './phone-shell.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -622,6 +622,19 @@ async function narrowFrame() {
         assert.ok(!hit(boxes.hud, boxes.nav), `${state}: over the navigation ${JSON.stringify(boxes)}`);
         assert.ok(boxes.code.bottom - boxes.code.top >= 90, `${state}: the code keeps its room ${JSON.stringify(boxes)}`);
       }
+    });
+    if (width > height) await check('REG-SOURCE-LIST-TAP: landscape filter and first function receive taps', async () => {
+      await openSourceList(page);
+      const filter = page.locator('.ui-function-filter');
+      // Empty rows in the landscape grid intercepted taps below the icons.
+      const nav = await page.locator('.ui-bottom-nav').boundingBox();
+      assert.ok(nav.y + nav.height <= (await filter.boundingBox()).y, 'navigation overlaps filter');
+      await filter.tap();
+      assert.ok(await filter.evaluate(node => node === document.activeElement));
+      await filter.fill('_add');
+      await page.locator('.ui-function-list-body[data-query="_add"] .ui-function-list-row').filter({ hasText: /^_add$/ }).tap();
+      await page.locator('#app.nt-side-open').waitFor({ state: 'detached' });
+      await page.locator('.nt-title-name').filter({ hasText: '_add' }).waitFor();
     });
     await close();
   }
