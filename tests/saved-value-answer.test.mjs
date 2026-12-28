@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { VERDICT } from '../js/evidence.js';
 import { preferSavedValue } from '../js/analysis/saved-value-answer.js';
+import { buildGoalCandidateSummary, findGoalHighlightLines } from '../js/ui/function-analysis-presentation.js';
 import { describeStrongestAnswer } from '../js/ui/panels/investigation.js';
 
 const goal = { id:'money', expects:{ numeric:true, store:true } };
@@ -41,4 +42,12 @@ test('what is proven or named stays, and a routine is not answered with a value'
   assert.equal(prefer(null, [row(0x200n, 60, 'coin', { serializer:true })]), null);
   assert.equal(prefer(null, [row(0x400n, 60, 'coin', { writes:false })]), null);
   assert.equal(prefer(null, [{ addr:0x900n, score:80, reasons:[] }, ...ranked]), null);
+});
+
+test('the function view calls it a write and marks the write, not the first line', () => {
+  const pinpoint = prefer(null, [row(0x100n, 60, 'coin')]);
+  const context = { goal, pinpoint, functionAddr:0x100n };
+  assert.match(buildGoalCandidateSummary(context).fieldOperations[0].text, /\[0x9000\+0x18\] (?:へ 4 バイト書き込む)|^Writes 4 bytes to \[0x9000\+0x18\]/);
+  const lines = ['void sub_100(void* a1)  // 0x100', '{', '    v1 = sub_80(a1);', '    v2 = sub_90(v1 + 24, 1);', '}'];
+  assert.deepEqual(findGoalHighlightLines(lines, context), [3]);
 });
