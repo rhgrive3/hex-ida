@@ -1,5 +1,5 @@
 import { prettyName } from '../../rtti.js';
-import { groupReportRows, reportPreset, reportSections, storedValueNote, structuralReason } from '../auto-report-view.js';
+import { groupReportRows, reportPreset, reportSections, savedPlace, storedValueNote, structuralReason } from '../auto-report-view.js';
 import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
 import { addrHex } from '../../format.js';
 import { goalLabel } from '../../goals.js';
@@ -1030,7 +1030,9 @@ export function showOverview(app, options = {}, previousCount = null) {
         const preset = address == null ? reportPreset(item) : null;
         if (preset) {
           rows.append(tapRow(label, {
-            sub:verdictLabel(verdict), right:pick('個別に調べる', 'Investigate goal'),
+            // REG-SAVED-VALUE-ANSWER: the report knows the place already, so it says so.
+            sub:[savedPlace(top)?.label, verdictLabel(verdict)].filter(Boolean).join(' · '),
+            right:pick('個別に調べる', 'Investigate goal'),
             onTap:() => {
               if (!controller.signal.aborted && isCurrentBinary()) showCandidates(app, preset);
             },

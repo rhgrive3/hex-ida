@@ -64,6 +64,17 @@ export function groupReportRows(rows, sourceOf = row => row) {
   return { main, candidates, references, secondary };
 }
 
+// REG-SAVED-VALUE-ANSWER (tests/saved-value-answer.test.mjs): the place that a
+// saved value has, the instruction that writes it and the function around it.
+// The exported report left these answers out, and the result page said that no
+// explanation was recorded, because neither has an address of its own.
+export function savedPlace(top) {
+  if (top?.kind !== 'location' || !top.fromSave || top.base == null || top.offset == null) return null;
+  const site = top.sites?.[0], hex = value => typeof value === 'bigint' && value >= 0n ? `0x${value.toString(16).toUpperCase()}` : null;
+  const offset = hex(top.offset);
+  return offset && { label:`${top.base} + ${offset}`, write:hex(site?.firstStore), addr:hex(site?.addr) && site.addr };
+}
+
 export function reportSections(t) {
   return [
     ['candidates', t('未確認の候補', 'Unverified candidates')],

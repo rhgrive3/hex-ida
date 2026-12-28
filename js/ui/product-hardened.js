@@ -1,6 +1,6 @@
 import { prettyName } from '../rtti.js';
 import { findingCodeSite } from './finding-site.js';
-import { groupReportRows, reportPreset, reportSections, storedValueNote, structuralReason } from './auto-report-view.js';
+import { groupReportRows, reportPreset, reportSections, savedPlace, storedValueNote, structuralReason } from './auto-report-view.js';
 import { missingText, proofText, reasonText as candidateReason } from '../narrate.js';
 import { regionContainingAddress } from '../binary/region-lookup.js';
 import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget, openAddressInPseudocode, requiresAssemblyView } from './product.js';
@@ -634,6 +634,12 @@ function claimReasons(claim) {
   }
   const top = item?.top;
   if (top?.className && top.field?.name) reasons.add(top.className + '.' + top.field.name);
+  const place = savedPlace(top);
+  if (place) {
+    reasons.add(text('場所: ', 'Place: ') + place.label);
+    if (place.write) reasons.add(text('書き込む命令: ', 'Writing instruction: ') + place.write);
+    for (const entry of top.reasons || []) reasons.add(candidateReason(entry));
+  }
   const why = top?.why?.length ? top.why : top?.evidence;
   if (Array.isArray(why)) {
     for (const entry of why) reasons.add(proofText(entry));

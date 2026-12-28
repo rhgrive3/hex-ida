@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { VERDICT } from '../js/evidence.js';
 import { preferSavedValue } from '../js/analysis/saved-value-answer.js';
 import { buildGoalCandidateSummary, findGoalHighlightLines } from '../js/ui/function-analysis-presentation.js';
+import { collectReport, reportHtml, reportMarkdown } from '../js/ui/investigation-report.js';
+import { savedPlace } from '../js/ui/auto-report-view.js';
 import { describeStrongestAnswer } from '../js/ui/panels/investigation.js';
 
 const goal = { id:'money', expects:{ numeric:true, store:true } };
@@ -50,4 +52,15 @@ test('the function view calls it a write and marks the write, not the first line
   assert.match(buildGoalCandidateSummary(context).fieldOperations[0].text, /\[0x9000\+0x18\] (?:へ 4 バイト書き込む)|^Writes 4 bytes to \[0x9000\+0x18\]/);
   const lines = ['void sub_100(void* a1)  // 0x100', '{', '    v1 = sub_80(a1);', '    v2 = sub_90(v1 + 24, 1);', '}'];
   assert.deepEqual(findGoalHighlightLines(lines, context), [3]);
+});
+
+test('the exported report lists the place, its function and the write', () => {
+  const pinpoint = prefer(null, [row(0x100n, 60, 'coin')]);
+  assert.deepEqual(savedPlace(pinpoint.top), { label:'0x9000 + 0x18', write:'0x140', addr:0x100n });
+  assert.equal(savedPlace({ kind:'location', base:'x19', offset:8n }), null);
+  const app = { store:{ get:() => null }, symbols:{ nameAt:() => 'addCoin' }, lastGoalContext:{ goal, pinpoint } };
+  const model = collectReport(app);
+  assert.equal(model.findings.length, 1);
+  assert.match(reportMarkdown(model, { ja:true }), /0x9000 \+ 0x18 \(`0x100`\).*「coin」として保存される値 \/ 書き込む命令: 0x140/);
+  assert.match(reportHtml(model, { ja:false }), /0x9000 \+ 0x18[^]*Saved as (?:"|&quot;)coin(?:"|&quot;)[^]*Writing instruction: 0x140/);
 });
