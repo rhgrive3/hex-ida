@@ -17,6 +17,7 @@ import { hasDepthStateWasm, scanDepthStateWasm } from './analysis/auto-depth-sta
 import { hasBoneCoordsWasm, scanBoneCoordsWasm } from './analysis/auto-bone-coords-wasm.js';
 import { hasVisibilityWasm, scanVisibilityWasm } from './analysis/auto-visibility-wasm.js';
 import { hasViewProjWasm, scanViewProjWasm } from './analysis/auto-view-proj-wasm.js';
+import { hasAimAssistWasm, scanAimAssistWasm } from './analysis/auto-aim-assist-wasm.js';
 
 const SIGNALS = [
   { id: 'endpoint', level: 'high', re: /^https?:\/\/[^\s"']{4,}/i, max: 12 },
@@ -30,6 +31,7 @@ const SIGNALS = [
   { id: 'bone_coords', level: 'normal', re: /(?:\b(?:GetBoneMatrix|GetBoneLocation|GetBoneQuaternion|GetBoneTransform|GetBoneWorldPosition|GetBonePosition|GetSocketTransform|GetSocketLocation|BoneSpaceTransforms|CachedComponentSpaceTransforms|ComponentToWorld|FBoneContainer|HumanBodyBones|SkinnedMeshRenderer|USkinnedMeshComponent|USkeletalMeshComponent|UpdateModelAnimationBones|UpdateModelAnimation|LoadModelAnimations|LoadBoneInfoGLTF|BuildPoseFromParentJoints|boneNormalMatrices|vertexBoneWeights|boneMatrices|BoneMatrices|jointMatrices|JointMatrices|skinMatrices|SkinningMatrices|inverseBindMatrices|boneTransforms|BoneTransforms|get_bindposes|get_boneWeights|get_rootBone|get_bones)\b)/, max: 12 },
   { id: 'visibility_occlusion', level: 'normal', re: /(?:\b(?:GL_ANY_SAMPLES_PASSED|GL_SAMPLES_PASSED|GLAD_GL_ARB_occlusion_query2?|GL_ARB_occlusion_query|MTLVisibilityResultMode|visibilityResultBuffer|D3D11_QUERY_OCCLUSION|D3D12_QUERY_TYPE_OCCLUSION|D3D12_QUERY_TYPE_BINARY_OCCLUSION|VK_QUERY_TYPE_OCCLUSION|LineOfSightTo|LineTraceSingleByChannel|LineTraceSingleByObjectType|LineTraceSingleByProfile|WasRecentlyRendered|bHiddenInGame|SetActorHiddenInGame|HZBOcclusion|TestPlanesAABB|CalculateFrustumPlanes|OnBecameVisible|OnBecameInvisible|GetRayCollision(?:Mesh|Box|Sphere|Triangle|Quad)|OcclusionQuery|OcclusionCulling|IsOccluded|FrustumCull|IsInFrustum|ViewFrustum|CheckLineOfSight|HasLineOfSight)\b|setVisibilityResultMode:?)/, max: 12 },
   { id: 'view_proj_matrix', level: 'normal', re: /(?:\b(?:ProjectWorldLocationToScreen|ProjectWorldToScreen|DeprojectScreenPositionToWorld|FViewMatrices|FSceneView|WorldToScreenPoint|WorldToViewportPoint|ScreenToWorldPoint|get_worldToCameraMatrix|set_worldToCameraMatrix|get_projectionMatrix|set_projectionMatrix|GetGPUProjectionMatrix|GetWorldToScreen|GetWorldToScreenEx|GetCameraMatrix|MatrixLookAt|MatrixPerspective|MatrixOrtho|MatrixFrustum|rlFrustum|rl(?:Get|Set)Matrix(?:Modelview|Projection(?:Stereo)?)|XMMatrixLookAt(?:LH|RH)|XMMatrixLookTo(?:LH|RH)|XMMatrixPerspectiveFov(?:LH|RH)|XMMatrixOrthographic(?:LH|RH)|WorldToScreen|ScreenToWorld|ViewProjectionMatrix|viewProjectionMatrix|ViewProjection|MVPMatrix|ModelViewProjection|mvpMatrix|matMVP|ViewMatrix|viewMatrix|matView|ProjectionMatrix|projectionMatrix|matProj|GetViewProjectionMatrix|GetViewMatrix|GetProjectionMatrix)\b)/, max: 12 },
+  { id: 'aim_assist', level: 'normal', re: /(?:\b(?:AimAssist(?:Enabled|Settings|Config|Strength|Weight|Scale|Factor|Sensitivity|Range|MaxRange|Distance|Angle|FOV|Fov|Cone|Radius|Magnetism|Friction|Slowdown|Damping|Pull|Snap|Adhesion)?|aimAssist|bEnableAimAssist|enableAimAssist|(?:Set|Is)AimAssistEnabled|(?:Update|Apply|Calc|Compute|Process)AimAssist|UAimAssistTargetManagerComponent|UAimAssistInputModifier|FAimAssist(?:Settings|Filter|TargetOptions)|ULyraAimAssistTargetComponent|AimMagnetism|Magnetism(?:Strength|Range|Radius|Angle)|StickyAim(?:Strength)?|AutoAim(?:Strength)?|AimLock|LockOnAssist|TrackingAssist|SnapAim|ReticleAdhesion|TargetAdhesion|AimFriction|ReticleFriction(?:Range)?|AimSlowdown|(?:Inner|Outer)AimAssistRadius|aim_assist(?:_strength|_range|_fov|_angle)?|aim_magnetism|sticky_aim|auto_aim|aim_friction|aim_slowdown)\b)/, max: 12 },
 ];
 const ALL_SIGNALS_RE = new RegExp(
   SIGNALS.flatMap((sig) => (sig.caseRe ? [`(?:${sig.re.source})`, `(?:${sig.caseRe.source})`] : [`(?:${sig.re.source})`])).join('|'),
@@ -389,6 +391,7 @@ export async function autoAnalyze(opts) {
     boneCoords: null,
     visibility: null,
     viewProj: null,
+    aimAssist: null,
     notes: [],
   };
 
@@ -433,6 +436,11 @@ export async function autoAnalyze(opts) {
     report.viewProj = scanViewProjWasm(symbols, program, strings);
   } else {
     report.notes.push('view-proj-wasm-pending');
+  }
+  if (o.includeAimAssist === true || hasAimAssistWasm()) {
+    report.aimAssist = scanAimAssistWasm(symbols, program, strings);
+  } else {
+    report.notes.push('aim-assist-wasm-pending');
   }
   report.stats.classes = fields ? fields.classCount : 0;
   report.stats.fields = fields ? fields.fieldCount : 0;
