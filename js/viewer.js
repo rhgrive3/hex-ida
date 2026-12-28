@@ -287,8 +287,12 @@ export class CodeViewer {
   }
   measure() {
     const oldTop = this.mode === 'hex' && this.totalRows ? this.topRow() : null;
-    this._applyRowHeight();
-    this._recomputeWindow(oldTop == null);
+    const heightChanged = this._applyRowHeight();
+    // PR #10210 (tests/ui/workbench-boundaries.browser.mjs): after a
+    // 900 → 899px resize, snapping 703px to row 31 (682px) hides the
+    // selected final instruction. Preserve the exact offset when the
+    // assembly rows have not changed size, even after manual scrolling.
+    this._recomputeWindow(oldTop == null && heightChanged);
     if (oldTop != null) this.goToRow(oldTop, 'top');
   }
   _recomputeWindow(keepPosition) {
@@ -861,7 +865,18 @@ export class CodeViewer {
       this.baseRow = Math.max(0, Math.min(this.maxBase, desiredBase));
     } else this.baseRow = 0;
     const local = row - row % (this.wordsPerLine || 1) - this.baseRow;
-    this.vp.scrollTop = Math.max(0, Math.min(Math.max(0, windowPx - vpH), local * this.rowH - lead));
+    this._scrollToLocal(local * this.rowH - lead, windowPx, vpH);
+  }
+
+  _scrollToLocal(offset, windowPx, vpH) {
+    // PR #10210 (tests/ui/workbench-boundaries.browser.mjs): at 110% and
+    // 175% zoom the integer clientHeight clamp moved revealRow one device
+    // pixel back from the end. Let the scroller clamp end requests itself.
+    // Home must stay at zero when the rounded limit is zero but the
+    // listing still overflows by one physical pixel (roundedViewportFit).
+    const limit = Math.max(0, windowPx - vpH);
+    this.vp.scrollTop = this.mode === 'asm' && offset > 0 && offset >= limit && this.vp.scrollHeight
+      ? this.vp.scrollHeight : Math.max(0, Math.min(limit, offset));
     this._settledScrollTop = this.vp.scrollTop;
     this.invalidate();
   }
@@ -884,9 +899,7 @@ export class CodeViewer {
     this.baseRow = 0;
     const local = Number(target - target % BigInt(this.wordsPerLine || 1) - base);
     const windowPx = this.windowRows * this.rowH;
-    this.vp.scrollTop = Math.max(0, Math.min(Math.max(0, windowPx - vpH), local * this.rowH - lead));
-    this._settledScrollTop = this.vp.scrollTop;
-    this.invalidate();
+    this._scrollToLocal(local * this.rowH - lead, windowPx, vpH);
   }
 
   _goToKnownVariableAddress(address, where = 'third') {
@@ -1319,9 +1332,38 @@ export class CodeViewer {
     if (detail.hidden) detail.hidden = false;
   }
 
+  _atScrollEnd() {
+    // PR #10210 (tests/ui/workbench-boundaries.browser.mjs): at 90% the
+    // physical limit can be 1 CSS px short, while at 150% a 0.67px gap
+    // still leaves one real scroll step. Ask the browser for scroll progress.
+    // Read after pool cleanup to flush layout. A cached timeline can still
+    // report the previous listing's 0% until the next frame. At the origin
+    // a fresh timeline distinguishes an inactive (fitting) scroller from
+    // one with a single physical step left.
+    const scrollTop = this.vp.scrollTop;
+    if (Number.isFinite(this.vp.scrollTopMax)) return scrollTop >= this.vp.scrollTopMax;
+    if (typeof ScrollTimeline === 'function' && this.vp.nodeType === 1) {
+      if (!this._scrollTimeline || scrollTop === 0) {
+        this._scrollTimeline = new ScrollTimeline({ source: this.vp, axis: 'y' });
+      }
+      const time = this._scrollTimeline.currentTime;
+      if (time === null) return true;
+      const percent = time?.value;
+      // Converting the timeline to percent can yield 99.99999999999997.
+      if (Number.isFinite(percent)) return percent >= 100 - 2 * Number.EPSILON * 100;
+    }
+    // Older engines without scroll progress expose the painted edges.
+    const dpr = globalThis.devicePixelRatio || 1;
+    const rows = this.rowsEl.getBoundingClientRect?.();
+    const viewport = this.vp.getBoundingClientRect?.();
+    return rows && viewport
+      ? Math.round(rows.bottom * dpr) <= Math.round(viewport.bottom * dpr)
+      : scrollTop + this.vp.clientHeight >= this.windowRows * this.rowH;
+  }
+
   _render() {
     this.frame=0;
-    // Read all layout metrics BEFORE any DOM writes to avoid layout thrash.
+    // Read the viewport dimensions together before updating the row pool.
     const rowH=Number.isFinite(this.rowH)&&this.rowH>0?this.rowH:24;
     const rawVpH=Number(this.vp.clientHeight);
     const canvasWidth=this.vp.clientWidth;
@@ -1333,6 +1375,7 @@ export class CodeViewer {
     const visible=Math.max(1,Math.floor(vpH/rowH));
 
     if(!this.region||!this.totalRows){
+      if (this.rowsEl.style.clipPath) this.rowsEl.style.clipPath = '';
       if(this.branches) this._drawBranches(0, null);
       this._showInstruction(null);
       if(this.region&&this.isVariableAsm()&&this.variablePending){
@@ -1386,6 +1429,26 @@ export class CodeViewer {
       this._showInstruction(inWindow ? this.pool[Number(toRowBig(selected) - toRowBig(startRow))] : null, this._notesInRow);
     }
     for(let i=rowCount;i<this.pool.length;i++) if(this.pool[i].style.display!=='none')this.pool[i].style.display='none';
+
+    // REG-ASM-EDGE (tests/ui/workbench-boundaries.browser.mjs): a 684px
+    // viewport shows 31 × 22px instructions and 2px of the next. Clip the
+    // painted listing at a row boundary even after a partial wheel scroll.
+    // Keep the viewport, scroll range and overscan pool at their real sizes.
+    const bottom = scrollTop + vpH;
+    const finalTop = (windowRows - 1) * rowH;
+    let clip = '';
+    // PR #10210: read physical scroll progress only after recycling and
+    // hiding old rows. On cached switches they can extend the scroll range.
+    // Equal integer clientHeight and listing height can still leave one
+    // physical pixel of overflow at fractional zoom.
+    if (this.mode === 'asm' && vpH >= rowH && windowRows > 0) {
+      const edge = Math.min(finalTop, Math.floor(bottom / rowH) * rowH);
+      if (edge < bottom && (bottom <= finalTop || !this._atScrollEnd())) {
+        clip = `inset(0 0 calc(100% - ${edge}px) 0)`;
+      }
+    }
+    if (this.rowsEl.style.clipPath !== clip) this.rowsEl.style.clipPath = clip;
+
     const localTop=Math.max(0,this.baseRow+Math.floor(scrollTop/rowH));
     const top=this._bigRows()
       ? rowIdentity(bigMax(0n,bigMin(this.totalRowsBig-1n,this.pageRow+BigInt(localTop))))

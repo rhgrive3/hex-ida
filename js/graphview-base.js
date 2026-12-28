@@ -1,7 +1,7 @@
 /* Graph rendering and CFG/Call Graph adapters. Routing lives in graph-routing.js. */
 
 import {
-  MAX_LINES, MAX_CHARS,
+  MAX_LINES, MAX_CHARS, textUnits,
   layoutNodes, routeEdges, roundedOrthogonalPath, graphRoutingDiagnostics,
 } from './graph-routing.js';
 import { mnemonicClass } from './format.js';
@@ -21,7 +21,7 @@ function svgEl(tag, attrs) {
 /**
  * @param {Array} nodes [{id, title, lines:[string], kind, onTap}]
  * @param {Array} edges [{from, to, kind:'true'|'false'|'jump'|'back'|'call', label}]
- * @param {object} opts {height, onNode}
+ * @param {{instructions?: boolean, viewKey?: string, onNode?: (node: object) => void}} [opts]
  * @returns {HTMLElement} スクロール・拡大縮小できる入れ物
  */
 export function renderGraph(nodes, edges, opts) {
@@ -148,10 +148,18 @@ export function renderGraph(nodes, edges, opts) {
         y: start + i * lineHeight, class: 'g-line',
       });
       const s = String(text ?? '');
-      if (s.length > MAX_CHARS) {
-        let end = MAX_CHARS - 1;
-        if (end > 0) { const c = s.charCodeAt(end - 1); if (c >= 0xd800 && c <= 0xdbff) end--; }
-        t.textContent = s.slice(0, end) + '…';
+      // REG-FLOW-CALL (tests/ui/workbench-boundaries.browser.mjs): a
+      // Japanese rename can exceed the box before reaching 46 characters.
+      // Count the same columns as layout and keep complete code points.
+      const clipped = textUnits(s) > MAX_CHARS;
+      if (clipped) {
+        let prefix = '', remaining = MAX_CHARS - 1;
+        for (const ch of s) {
+          remaining -= textUnits(ch);
+          if (remaining < 0) break;
+          prefix += ch;
+        }
+        t.textContent = prefix + '…';
       } else {
         t.textContent = s;
       }
@@ -172,6 +180,13 @@ export function renderGraph(nodes, edges, opts) {
             t.append(span);
           });
         }
+      }
+      // PR #10210 (tests/graph-routing.mjs): clipped Call Graph names
+      // also need their full text, even without instruction formatting.
+      if (clipped || (o.instructions && /^bl\s/i.test(s))) {
+        const title = svgEl('title');
+        title.textContent = s;
+        t.append(title);
       }
       g.append(t);
     });
@@ -673,7 +688,12 @@ export function graphLegend(kind) {
 /**
  * 関数 1 つの制御フローグラフ。
  * @param {object} model  Semantic Model
- * @param {object} opts {rowOfAddress, addrOfRow, brief(insn) → 1 行の説明, onNode}
+ * @param {{
+ *   rowOfAddress?: (address: bigint) => number | null,
+ *   text?: (instruction: object) => string,
+ *   isPatched?: (address: bigint) => boolean,
+ *   onNode?: (block: object, address: bigint) => void
+ * }} [opts]
  */
 export function cfgGraph(model, opts) {
   const o = opts || {};

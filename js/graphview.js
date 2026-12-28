@@ -44,8 +44,16 @@ function instructionAddress(inst) {
   return bigint(inst?.address) ?? originAddress(inst?.origin) ?? originAddress(inst?.extra?.origin);
 }
 
-function compactSemanticLine(inst) {
+export function cfgInstructionText(inst, nameAt) {
   const mnemonic = String(inst?.mnemonic ?? '').trim();
+  // REG-FLOW-CALL (tests/graph-routing.mjs and tests/ui/workbench-boundaries.browser.mjs):
+  // bl #0x100000440 must follow the assembly symbol/rename. Resolve only
+  // decoded direct calls, never infer an address from operand text.
+  if (nameAt && /^bl$/i.test(mnemonic)) {
+    const target = bigint(inst.callTarget);
+    const name = target == null ? null : nameAt(target);
+    if (name) return mnemonic + ' ' + name;
+  }
   const operands = String(inst?.operands ?? '').trim();
   if (mnemonic) return `${mnemonic}${operands ? ` ${operands}` : ''}`;
   const op = String(inst?.op ?? inst?.kind ?? 'semantic').trim();
@@ -79,7 +87,7 @@ function canonicalCfgGraph(model, cfg, opts = {}) {
     const addr = instructionAddress(insts[0])
       ?? originAddress(compat?.origin)
       ?? (String(block.id) === String(cfg.entryBlockId) ? bigint(model?.startAddress) : null);
-    const lines = insts.slice(0, 24).map(compactSemanticLine).filter(Boolean);
+    const lines = insts.slice(0, 24).map(inst => cfgInstructionText(inst, opts.nameAt)).filter(Boolean);
     if (!lines.length && Array.isArray(compat?.semanticNodeIds)) {
       lines.push(`${compat.semanticNodeIds.length} semantic node${compat.semanticNodeIds.length === 1 ? '' : 's'}`);
     }
@@ -121,6 +129,9 @@ function canonicalCfgGraph(model, cfg, opts = {}) {
 
 export function cfgGraph(model, opts) {
   const cfg = model?.__canonicalCfg ?? null;
-  if (!cfg || !Array.isArray(cfg.blocks)) return legacyCfgGraph(model, opts);
+  if (!cfg || !Array.isArray(cfg.blocks)) {
+    if (!opts?.nameAt || opts.text) return legacyCfgGraph(model, opts);
+    return legacyCfgGraph(model, { ...opts, text: inst => cfgInstructionText(inst, opts.nameAt) });
+  }
   return canonicalCfgGraph(model, cfg, opts || {});
 }

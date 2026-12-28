@@ -141,6 +141,10 @@
 .product-ui-ready .ui-command-center > .ui-icon { flex: none; width: 17px; height: 17px; margin-left: 11px; color: var(--ui-text-muted); }
 .product-ui-ready .ui-command-center > .ui-global-command,
 .product-ui-ready .ui-command-center > .ui-global-command:focus-visible { flex: 1 1 auto; width: auto; padding-inline: 9px; border: 0; outline: 0; background: transparent; box-shadow: none; }
+/* REG-OMNIBOX-CLEAR (tests/ui/workbench-boundaries.browser.mjs):
+   UIApplicationMain ended 1px from ×. The native button lives inside the
+   input, so outer padding moves both the editor and the button together. */
+.product-ui-ready .ui-global-command::-webkit-search-cancel-button { margin-inline-start: 8px; flex: none; cursor: pointer; }
 .product-ui-ready .ui-command-hint:not(:empty) { padding-right: 10px; }
 .product-ui-ready .ui-command-go { flex: none; border: 0; border-left: 1px solid var(--control-line); border-radius: 0; background: transparent; font-weight: 600; cursor: pointer; }
 .product-ui-ready .ui-command-go:hover { background: var(--hex-ink-3); }
