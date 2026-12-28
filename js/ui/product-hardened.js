@@ -627,7 +627,9 @@ function claimReasons(claim) {
   const item = claim.source;
   const reasons = new Set();
   if (item?.structuralOnly && Array.isArray(item.reasons)) {
-    for (const reason of item.reasons) reasons.add(structuralReason(reason?.code, text));
+    for (const reason of item.reasons) {
+      reasons.add(reason?.detail?.delegated ? candidateReason(reason) : structuralReason(reason?.code, text));
+    }
   }
   const top = item?.top;
   if (top?.className && top.field?.name) reasons.add(top.className + '.' + top.field.name);

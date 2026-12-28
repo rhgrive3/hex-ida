@@ -1861,7 +1861,7 @@ function addStateEvidence({ goal, stateKeys, countdowns, fieldLabels, valueForms
     const paid = row.reader !== row.addr ? 0 : textPoints(row.addr);
     if (!inside(row.addr) || row.points - paid <= (best.get(row.addr)?.points ?? 0)) continue;
     best.set(row.addr, { points:row.points - paid, code:REASON.FIELD_LABEL,
-      detail:{ label:row.label, site:row.site, keyed:row.keyed, reader:row.reader } });
+      detail:{ label:row.label, site:row.site, keyed:row.keyed, reader:row.reader, delegated:row.delegated } });
   }
   for (const [addr, { points, code, detail }] of best) {
     addReason(candidate(addr, detail.site), code, points, detail);

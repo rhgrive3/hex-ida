@@ -766,5 +766,8 @@ test('REG-OVERVIEW-STRING-WINDOW: explicit whole-file requests drain the shared 
   await service.prepareGoal(overview, { ...options, budget:{ strings:{ inputBytes:128 } } });
   await service.prepareGoal(overview, { ...options, completeScan:false });
   assert.deepEqual(requests.map(r => r.completeScan), [true, false, false]);
+  // #10227: with no explicit policy only a small overview drains the scan.
+  await service.prepareGoal(overview, { signal, includeCxxRtti:false });
+  assert.equal(requests[3].completeScan, true);
   assert.ok(requests.every(r => r.signal === signal));
 });

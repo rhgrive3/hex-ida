@@ -8,7 +8,7 @@ import { VERDICT } from '../../evidence.js';
 import { investigationServiceFor } from '../../analysis/investigation-service.js';
 import { pick } from '../../i18n.js';
 import { reasonText, statusNotice, statusCodeDetails } from '../primitives.js';
-import { valueForm } from '../../narrate.js';
+import { reasonText as candidateReason, valueForm } from '../../narrate.js';
 import { showField } from './field-access.js';
 import { appendJevAlternativeAction } from '../jev-advisory.js';
 import { showPatchEditor } from '../../tools.js';
@@ -129,6 +129,9 @@ export function formatCandidateReason(reason) {
         : pick(`「${key}」として保存される値を参照`, `Uses the value saved as “${key}”`);
     }
     case 'field-label': {
+      // REG-MEMBER-DELEGATE (pinpoint-3d-generic.test.mjs): the call
+      // site is in this function, the inferred store is in its callee.
+      if (d.delegated) return candidateReason(reason);
       const label = clipDetail(d.label);
       if (!label) return reasonLabel(code);
       return d.keyed ? pick(`「${label}」という名前の値を計算して保存`, `Computes and stores the value named “${label}”`)

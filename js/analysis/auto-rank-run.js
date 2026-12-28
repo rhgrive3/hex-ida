@@ -367,7 +367,7 @@ function collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, kind
     if (ctx.regionLo != null && (row.addr < ctx.regionLo || row.addr >= ctx.regionHi)) continue;
     const c = machine.candidate(row.addr, row.site);
     events.push({c, input:[c.id, 5, 1, 1, row.points, +(row.reader === row.addr)], code:'field-label',
-      detail:{label:row.label, site:row.site, keyed:row.keyed, reader:row.reader}});
+      detail:{label:row.label, site:row.site, keyed:row.keyed, reader:row.reader, delegated:row.delegated}});
   }
   // Last: the engine adds these only to functions that already have a vote or
   // are called by code that names the purpose.

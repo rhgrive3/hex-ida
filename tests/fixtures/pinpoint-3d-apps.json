@@ -1,0 +1,1016 @@
+{
+  "schema": "hex-pinpoint-public-apps/v1",
+  "note": "Open-source arm64 3D games and game engines. Split by name before analysis. Targets selected only from demangled function names. ScummVM entries are separate game-specific Mach-O plugins in the same MacPorts archive; shared ScummVM framework code crosses splits, so package-level independence across those four plugins is limited. Debian binaries use matching build-ID debug files. During review, 0ad was removed from training3d because its gameplay value logic runs in SpiderMonkey JS scripts and CNetServerTurnManager::SetTurnLength is multiplayer network command-batch configuration; freescape's label was corrected from HP to シールド to match Freescape::k8bitVariableShield; astromenace's SetEarthSpaceFighterArmour sets resistance coefficients/armor preset and textures rather than decrementing a live armor counter. Frozen holdout3d was left completely unchanged. Stock scripts/build-pinpoint-corpus.py only accepts the original 2D corpus split names; use an allowlist wrapper (such as the Phase 1 validator) to rebuild training3d/holdout3d. No game data is distributed.",
+  "llvm": "18.1.3",
+  "splitRule": "int(sha256(name), 16) % 100 < 45 => holdout3d, else training3d",
+  "holdout3dSha256": "0664002379f86109242ed1c7ebe83bdf2e2142626c3d9572eaf9003ed989a469",
+  "apps": [
+    {
+      "name": "alien-arena",
+      "set": "holdout3d",
+      "package": "alien-arena",
+      "version": "7.71.7+dfsg-1",
+      "platform": "Debian trixie arm64",
+      "format": "ELF",
+      "archives": [
+        {
+          "url": "https://deb.debian.org/debian/pool/contrib/a/alien-arena/alien-arena_7.71.7+dfsg-1_arm64.deb",
+          "sha256": "2186e8c5b5ed34ca07d16977b5c1be9e5d390ffd24c550507edce41de55b4afd",
+          "size": 817128
+        },
+        {
+          "url": "https://deb.debian.org/debian-debug/pool/contrib/a/alien-arena/alien-arena-dbgsym_7.71.7+dfsg-1_arm64.deb",
+          "sha256": "2d15c879751887ddba244f0a0736fd3917c6b287f838349ba350e31000acc45e",
+          "size": 2730648
+        }
+      ],
+      "genre": "FPS",
+      "engine": "CRX",
+      "member": "usr/lib/games/alien-arena/alienarena",
+      "symbols": "usr/lib/debug/.build-id/0a/7f2f8fd688aa10d80cf63d18c74dcb634e1828.debug",
+      "questions": [
+        {
+          "label": "HP",
+          "functions": [
+            "Pickup_Health",
+            "T_Damage",
+            "T_RadiusDamage"
+          ],
+          "addresses": [
+            "0x172790",
+            "0x16a700",
+            "0x16b1e0"
+          ]
+        },
+        {
+          "label": "弾薬",
+          "functions": [
+            "Add_Ammo",
+            "Pickup_Ammo",
+            "take_ammo"
+          ],
+          "addresses": [
+            "0x172bc8",
+            "0x172ec8",
+            "0x159d80"
+          ]
+        },
+        {
+          "label": "アーマー",
+          "functions": [
+            "Pickup_Armor"
+          ],
+          "addresses": [
+            "0x17316c"
+          ]
+        }
+      ],
+      "size": 2109752,
+      "sha256": "4e31c90b89a2d330734b0bcc97eaeb3c764f7dec18b2e0f3a99703045bede422"
+    },
+    {
+      "name": "arx-libertatis",
+      "package": "arx-libertatis",
+      "set": "holdout3d",
+      "format": "Mach-O",
+      "version": "1.2.1_1",
+      "platform": "Homebrew arm64_tahoe",
+      "archives": [
+        {
+          "url": "https://ghcr.io/v2/homebrew/core/arx-libertatis/blobs/sha256:75fff5f90379f2579818f529144c817b0a07de9f4e3937fc4046287271042b14",
+          "sha256": "75fff5f90379f2579818f529144c817b0a07de9f4e3937fc4046287271042b14",
+          "size": 1467781
+        }
+      ],
+      "scrubDefined": true,
+      "genre": "Action RPG",
+      "engine": "Arx Libertatis",
+      "member": "arx-libertatis/1.2.1_1/bin/arx",
+      "questions": [
+        {
+          "label": "HP",
+          "functions": [
+            "ARX_DAMAGES_DamagePlayer(float, Flags<DamageTypeFlag>, HandleType<EntityHandleTag, long, -1l>)",
+            "ARX_DAMAGES_HealInter(Entity*, float)",
+            "ARX_DAMAGES_DamageNPC(Entity*, float, HandleType<EntityHandleTag, long, -1l>, bool, glm::vec<3, float, (glm::qualifier)0> const*)"
+          ],
+          "addresses": [
+            "0x10007bccc",
+            "0x10007c46c",
+            "0x100008b54"
+          ]
+        },
+        {
+          "label": "所持金",
+          "functions": [
+            "ARX_PLAYER_AddGold(Entity*)"
+          ],
+          "addresses": [
+            "0x100090928"
+          ]
+        },
+        {
+          "label": "MP",
+          "functions": [
+            "ARX_DAMAGES_DrainMana(Entity*, float)"
+          ],
+          "addresses": [
+            "0x10007d8c0"
+          ]
+        }
+      ],
+      "size": 1770896,
+      "sha256": "9a4512d95cb58851c0fa05537d70cf147c3e9c17101c0ccd73ae413aa5dd72fb"
+    },
+    {
+      "name": "astromenace",
+      "set": "training3d",
+      "package": "astromenace",
+      "version": "1.3.2+repack-7",
+      "platform": "Debian trixie arm64",
+      "format": "ELF",
+      "archives": [
+        {
+          "url": "https://deb.debian.org/debian/pool/contrib/a/astromenace/astromenace_1.3.2+repack-7_arm64.deb",
+          "sha256": "4b7c0470de56434fc8676d876e10e048fbd0329b9eab2aea8abdae72f9f02193",
+          "size": 318444
+        },
+        {
+          "url": "https://deb.debian.org/debian-debug/pool/contrib/a/astromenace/astromenace-dbgsym_1.3.2+repack-7_arm64.deb",
+          "sha256": "b1ccea4210a9ca38ad01d49dfe4432474cf42065af1c22ea007daaff30516380",
+          "size": 894064
+        }
+      ],
+      "genre": "Space shooter",
+      "engine": "AstroMenace",
+      "member": "usr/games/AstroMenace",
+      "symbols": "usr/lib/debug/.build-id/0d/6b4b79baadfdf63aace52a48b92760c176c9e4.debug",
+      "questions": [
+        {
+          "label": "アーマー",
+          "functions": [
+            "SetEarthSpaceFighterArmour(CEarthSpaceFighter*, int)"
+          ],
+          "addresses": [
+            "0x9a758"
+          ]
+        },
+        {
+          "label": "スコア",
+          "functions": [
+            "AddTopScores(int, char*, bool)"
+          ],
+          "addresses": [
+            "0x68578"
+          ]
+        }
+      ],
+      "size": 1454720,
+      "sha256": "843c4cfac6f6e294c29f2bbafdc7d94d35c25abb3cd787a9ffaa9401c776e9ef"
+    },
+    {
+      "name": "bladerunner",
+      "package": "scummvm",
+      "set": "training3d",
+      "format": "Mach-O",
+      "version": "2.9.0_2",
+      "platform": "MacPorts darwin_25.arm64",
+      "archives": [
+        {
+          "url": "https://nue.de.packages.macports.org/scummvm/scummvm-2.9.0_2.darwin_25.arm64.tbz2",
+          "sha256": "5f1dec44c48bbbe495343ca7213519955a77dce02a1dda072175a6fe3fbbf289",
+          "size": 112224285
+        }
+      ],
+      "scrubDefined": true,
+      "genre": "3D voxel adventure",
+      "engine": "ScummVM Blade Runner",
+      "member": "opt/local/lib/scummvm/bladerunner.plugin",
+      "questions": [
+        {
+          "label": "HP",
+          "functions": [
+            "BladeRunner::Actor::setCurrentHP(int)",
+            "BladeRunner::Actor::setHealth(int, int)",
+            "BladeRunner::ScriptBase::Actor_Set_Health(int, int, int)"
+          ],
+          "addresses": [
+            "0x4bf8",
+            "0x4c24",
+            "0x3e840"
+          ]
+        },
+        {
+          "label": "弾薬",
+          "functions": [
+            "BladeRunner::Settings::addAmmo(int, int)",
+            "BladeRunner::Settings::decreaseAmmo()",
+            "BladeRunner::ScriptBase::Give_McCoy_Ammo(int, int)"
+          ],
+          "addresses": [
+            "0x107b28",
+            "0x107b58",
+            "0x43478"
+          ]
+        },
+        {
+          "label": "スコア",
+          "functions": [
+            "BladeRunner::ScriptBase::Set_Score(int, int)",
+            "BladeRunner::ScriptBase::Police_Maze_Set_Score(int)",
+            "BladeRunner::ScriptBase::Police_Maze_Increment_Score(int)",
+            "BladeRunner::ScriptBase::Police_Maze_Decrement_Score(int)"
+          ],
+          "addresses": [
+            "0x43420",
+            "0x42cf0",
+            "0x40920",
+            "0x409b0"
+          ]
+        }
+      ],
+      "size": 1569520,
+      "sha256": "a46bed18c0f3056d5e094d5c62835882cc9961f9d6348f72e61ba4e75b18abb1"
+    },
+    {
+      "name": "blockout2",
+      "set": "holdout3d",
+      "package": "blockout2",
+      "version": "2.5+dfsg1-2",
+      "platform": "Debian trixie arm64",
+      "format": "ELF",
+      "archives": [
+        {
+          "url": "https://deb.debian.org/debian/pool/main/b/blockout2/blockout2_2.5+dfsg1-2_arm64.deb",
+          "sha256": "66cc69a40e2f964eba586a6da18a3ed0c9e1dc04e8418df1e620b1173784653b",
+          "size": 4219572
+        },
+        {
+          "url": "https://deb.debian.org/debian-debug/pool/main/b/blockout2/blockout2-dbgsym_2.5+dfsg1-2_arm64.deb",
+          "sha256": "f05dd693ecdbac6f2c4d75cd87391d8aae8b9e76117afd6ef7df1695c3279bba",
+          "size": 264108
+        }
+      ],
+      "genre": "3D puzzle",
+      "engine": "BlockOut II",
+      "member": "usr/games/blockout2",
+      "symbols": "usr/lib/debug/.build-id/1e/07933a11ccd3cd7da19a61263740014adca0eb.debug",
+      "questions": [
+        {
+          "label": "レベル",
+          "functions": [
+            "SetupManager::SetStartingLevel(int)"
+          ],
+          "addresses": [
+            "0x2388c"
+          ]
+        }
+      ],
+      "size": 264544,
+      "sha256": "38831cdf8a5f4c80e1c9c6f60e78c63d5ab43a9eb3e05bc6a429106a1413a524"
+    },
+    {
+      "name": "briquolo",
+      "set": "training3d",
+      "package": "briquolo",
+      "version": "0.5.7-11+b2",
+      "platform": "Debian trixie arm64",
+      "format": "ELF",
+      "archives": [
+        {
+          "url": "https://deb.debian.org/debian/pool/main/b/briquolo/briquolo_0.5.7-11+b2_arm64.deb",
+          "sha256": "52c8a76b246010e771ee4c7df2a14ff0103bdb9deae1ab974c2c4325c8db5095",
+          "size": 156388
+        },
+        {
+          "url": "https://deb.debian.org/debian-debug/pool/main/b/briquolo/briquolo-dbgsym_0.5.7-11+b2_arm64.deb",
+          "sha256": "8171cdbb72e4bed0ddc581d01118194969f484a1b683cac2784fea4c293da4a9",
+          "size": 2949388
+        }
+      ],
+      "genre": "3D arcade",
+      "engine": "Briquolo / MOGL",
+      "member": "usr/games/briquolo",
+      "symbols": "usr/lib/debug/.build-id/0c/29631eed5b3c98c6a491029a0e7de4275ddd3e.debug",
+      "questions": [
+        {
+          "label": "残機",
+          "functions": [
+            "TableauJeu::SetNombreVie(int)"
+          ],
+          "addresses": [
+            "0x3bf0c"
+          ]
+        }
+      ],
+      "size": 526520,
+      "sha256": "3332d01a145c32b16ea70e15fc3d526eaef5b10c47d1dc39fcbf75398d94a820"
+    },
+    {
+      "name": "crrcsim",
+      "set": "holdout3d",
+      "package": "crrcsim",
+      "version": "0.9.13-3.2+b2",
+      "platform": "Debian trixie arm64",
+      "format": "ELF",
+      "archives": [
+        {
+          "url": "https://deb.debian.org/debian/pool/main/c/crrcsim/crrcsim_0.9.13-3.2+b2_arm64.deb",
+          "sha256": "5f8cb70b87b5066712f4ccca94b9f060605a29df484124955836901dbbed047b",
+          "size": 526124
+        },
+        {
+          "url": "https://deb.debian.org/debian-debug/pool/main/c/crrcsim/crrcsim-dbgsym_0.9.13-3.2+b2_arm64.deb",
+          "sha256": "9db3a5433c1e67c6e26c3d3adb27bdef1ac5624e09a308ff67f395db07d9eeaa",
+          "size": 10930676
+        }
+      ],
+      "genre": "RC flight sim",
+      "engine": "CRRCSim",
+      "member": "usr/games/crrcsim",
+      "symbols": "usr/lib/debug/.build-id/3d/6d5dfc89891dd8339fe37937d4fbc3b0530226.debug",
+      "questions": [
+        {
+          "label": "タイム",
+          "functions": [
+            "HandlerF3F::update_time()",
+            "HandlerF3F::update_turntime()"
+          ],
+          "addresses": [
+            "0x315ac",
+            "0x31bf0"
+          ]
+        }
+      ],
+      "size": 1716224,
+      "sha256": "df91126132ae0cfcfccb1f68f31971034b9a6e79f25703f0ee7dd1a26b21f571"
+    },
+    {
+      "name": "csmash",
+      "set": "holdout3d",
+      "package": "csmash",
+      "version": "0.6.6-6.9",
+      "platform": "Debian bookworm arm64",
+      "format": "ELF",
+      "archives": [
+        {
+          "url": "https://deb.debian.org/debian/pool/main/c/csmash/csmash_0.6.6-6.9_arm64.deb",
+          "sha256": "110f576fb807e8fedc491583371bbbd99655d61791524ce2772ff057d90a728e",
+          "size": 127692
+        },
+        {
+          "url": "https://deb.debian.org/debian-debug/pool/main/c/csmash/csmash-dbgsym_0.6.6-6.9_arm64.deb",
+          "sha256": "9806d9b9da3ec6b7c7162beb8c6d184ebd4d6d7995bf783f2021fd6cf33dad53",
+          "size": 35632
+        }
+      ],
+      "genre": "Table tennis",
+      "engine": "Cannon Smash",
+      "member": "usr/games/csmash",
+      "symbols": "usr/lib/debug/.build-id/cc/80a687df4b61edb725745b58e599dfc7aa7c88.debug",
+      "questions": [
+        {
+          "label": "スコア",
+          "functions": [
+            "PlayGame::ChangeScore(long, long)"
+          ],
+          "addresses": [
+            "0x4eee0"
+          ]
+        }
+      ],
+      "size": 617784,
+      "sha256": "4857fb18090f3e70234d1890f62e84b0c145ed6e01e720af200bc3013b67ab7f"
+    },
+    {
+      "name": "cytadela",
+      "set": "holdout3d",
+      "package": "cytadela",
+      "version": "1.1.0-5",
+      "platform": "Debian trixie arm64",
+      "format": "ELF",
+      "archives": [
+        {
+          "url": "https://deb.debian.org/debian/pool/contrib/c/cytadela/cytadela_1.1.0-5_arm64.deb",
+          "sha256": "7cab5fedfb780d445e3de3a516bf8e0189eac958becff764876f0e965ab4ca5c",
+          "size": 116168
+        },
+        {
+          "url": "https://deb.debian.org/debian-debug/pool/contrib/c/cytadela/cytadela-dbgsym_1.1.0-5_arm64.deb",
+          "sha256": "1c3aa5cd64919cf13eba8a2583d9b7246120f87fc1af048a0191415d62ccf404",
+          "size": 800268
+        }
+      ],
+      "genre": "FPS",
+      "engine": "Cytadela",
+      "member": "usr/games/cytadela",
+      "symbols": "usr/lib/debug/.build-id/7e/441bba065b1d20242c67af8652487c06a55998.debug",
+      "questions": [
+        {
+          "label": "エネルギー",
+          "functions": [
+            "CCytadelaGame::decEnergy(unsigned short)"
+          ],
+          "addresses": [
+            "0x124cc"
+          ]
+        },
+        {
+          "label": "弾薬",
+          "functions": [
+            "CCytadelaGame::takeAmmo(Ammo*)",
+            "Ammo::setAmount(unsigned int)",
+            "Ammo::take()"
+          ],
+          "addresses": [
+            "0x121a0",
+            "0x2ef20",
+            "0x2ef40"
+          ]
+        }
+      ],
+      "size": 269408,
+      "sha256": "103c11248919fdacd13ab42c78f87a46234e08fc0bd930b01d1cf2198ee70bcb"
+    },
+    {
+      "name": "descent3",
+      "set": "training3d",
+      "package": "descent3",
+      "version": "1.5.0+ds-1",
+      "platform": "Debian trixie arm64",
+      "format": "ELF",
+      "archives": [
+        {
+          "url": "https://deb.debian.org/debian/pool/contrib/d/descent3/descent3_1.5.0+ds-1_arm64.deb",
+          "sha256": "6b09418e2c89e08d361776c736ba496fe664b1343a1b1471a63dd5ab79a2839e",
+          "size": 2486504
+        },
+        {
+          "url": "https://deb.debian.org/debian-debug/pool/contrib/d/descent3/descent3-dbgsym_1.5.0+ds-1_arm64.deb",
+          "sha256": "4824cb34bb57c37009d5e1315b64b03bb15083dc056612c71a78b84ce7721bab",
+          "size": 8417012
+        }
+      ],
+      "genre": "6DOF shooter",
+      "engine": "Fusion",
+      "member": "usr/lib/descent3/Descent3",
+      "symbols": "usr/lib/debug/.build-id/4b/919801dddcb9aef8dbfd93cefd20756d40fe5e.debug",
+      "questions": [
+        {
+          "label": "シールド",
+          "functions": [
+            "DecreasePlayerShields(int, float)"
+          ],
+          "addresses": [
+            "0x54024"
+          ]
+        },
+        {
+          "label": "エネルギー",
+          "functions": [
+            "AddPowerupEnergyToPlayer(int)",
+            "DecreasePlayerEnergy(int, float)"
+          ],
+          "addresses": [
+            "0xc9ea0",
+            "0x54a80"
+          ]
+        },
+        {
+          "label": "弾薬",
+          "functions": [
+            "AddWeaponAmmo(int, int, int)"
+          ],
+          "addresses": [
+            "0xc9d44"
+          ]
+        },
+        {
+          "label": "スコア",
+          "functions": [
+            "IncTeamScore(int, int)"
+          ],
+          "addresses": [
+            "0x11dee0"
+          ]
+        }
+      ],
+      "size": 2575384,
+      "sha256": "71bad1704d12c1baed683bd43b4f2e362e88125b5fb0e0a87d4c0ac6d50c0ada"
+    },
+    {
+      "name": "dhewm3-doom3",
+      "set": "training3d",
+      "package": "dhewm3-doom3",
+      "version": "1.5.4+dfsg-1",
+      "platform": "Debian trixie arm64",
+      "format": "ELF",
+      "archives": [
+        {
+          "url": "https://deb.debian.org/debian/pool/contrib/d/dhewm3/dhewm3-doom3_1.5.4+dfsg-1_arm64.deb",
+          "sha256": "3778ae0112ce75b41214df8b3edca35ec3881e6b4a1361914afa03812ce1531a",
+          "size": 1052400
+        },
+        {
+          "url": "https://deb.debian.org/debian-debug/pool/contrib/d/dhewm3/dhewm3-doom3-dbgsym_1.5.4+dfsg-1_arm64.deb",
+          "sha256": "9adf3efe0298c5ae8e59669dc89272329118aa36625e3e960a805058ac7f87e6",
+          "size": 7907908
+        }
+      ],
+      "genre": "FPS",
+      "engine": "dhewm3 / id Tech 4",
+      "member": "usr/lib/aarch64-linux-gnu/dhewm3/base.so",
+      "symbols": "usr/lib/debug/.build-id/fb/4e9db7f5eaee40e041140c2ddffc80c477b001.debug",
+      "questions": [
+        {
+          "label": "HP",
+          "functions": [
+            "idPlayer::GiveHealthPool(float)",
+            "idPlayer::Damage(idEntity*, idEntity*, idVec3 const&, char const*, float, int)",
+            "idActor::Damage(idEntity*, idEntity*, idVec3 const&, char const*, float, int)"
+          ],
+          "addresses": [
+            "0xeb760",
+            "0xf4cac",
+            "0x70b84"
+          ]
+        },
+        {
+          "label": "アーマー",
+          "functions": [
+            "idInventory::UpdateArmor()"
+          ],
+          "addresses": [
+            "0xe88c0"
+          ]
+        },
+        {
+          "label": "弾薬",
+          "functions": [
+            "idWeapon::ResetAmmoClip()"
+          ],
+          "addresses": [
+            "0x12c7ec"
+          ]
+        }
+      ],
+      "size": 3299872,
+      "sha256": "a8477ac748112eba477f7ba47db83405a3b2d12a32be7db8321e8daa4748620e"
+    },
+    {
+      "name": "extremetuxracer",
+      "set": "training3d",
+      "package": "extremetuxracer",
+      "version": "0.8.4-1",
+      "platform": "Debian trixie arm64",
+      "format": "ELF",
+      "archives": [
+        {
+          "url": "https://deb.debian.org/debian/pool/main/e/extremetuxracer/extremetuxracer_0.8.4-1_arm64.deb",
+          "sha256": "71c2f23dacfb0419134d61ffa49353e1f2e1d30ba55e6c1c6defe96e1d66d6ad",
+          "size": 210812
+        },
+        {
+          "url": "https://deb.debian.org/debian-debug/pool/main/e/extremetuxracer/extremetuxracer-dbgsym_0.8.4-1_arm64.deb",
+          "sha256": "52587910bcb756940a9fde216594203388bc93d2459fce2a0fcc9a8c70081bc8",
+          "size": 3692340
+        }
+      ],
+      "genre": "Downhill racing",
+      "engine": "Extreme Tux Racer",
+      "member": "usr/games/etr",
+      "symbols": "usr/lib/debug/.build-id/2d/776452db852a6960baa9640445a81b4b702719.debug",
+      "questions": [
+        {
+          "label": "スコア",
+          "functions": [
+            "CScore::AddScore(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char>> const&, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char>> const&, TScore&&)"
+          ],
+          "addresses": [
+            "0x52480"
+          ]
+        }
+      ],
+      "size": 592400,
+      "sha256": "a9ccf853719bc23664857781fe8937914605e76fdc1b9a69f671e00f8023aca4"
+    },
+    {
+      "name": "flightgear",
+      "set": "training3d",
+      "package": "flightgear",
+      "version": "1:2020.3.19+dfsg-1",
+      "platform": "Debian trixie arm64",
+      "format": "ELF",
+      "archives": [
+        {
+          "url": "https://deb.debian.org/debian/pool/main/f/flightgear/flightgear_2020.3.19+dfsg-1_arm64.deb",
+          "sha256": "c9fa0b4df2b9648b93a38ba885064f3a3e71ef12d87fca649027a661782a91a3",
+          "size": 10081808
+        },
+        {
+          "url": "https://deb.debian.org/debian-debug/pool/main/f/flightgear/flightgear-dbgsym_2020.3.19+dfsg-1_arm64.deb",
+          "sha256": "438cbf706381d1efe034d7b9d8a2e3e34bf58a08d0d06b34a510945ab8a636df",
+          "size": 92238744
+        }
+      ],
+      "genre": "Flight sim",
+      "engine": "FlightGear / JSBSim",
+      "member": "usr/games/fgfs",
+      "symbols": "usr/lib/debug/.build-id/1e/3c986cdd5b74c63631e4fb228dbf16845c8b5b.debug",
+      "questions": [
+        {
+          "label": "燃料",
+          "functions": [
+            "JSBSim::FGPropulsion::ConsumeFuel(JSBSim::FGEngine*)"
+          ],
+          "addresses": [
+            "0xd3f4b0"
+          ]
+        }
+      ],
+      "size": 24361888,
+      "sha256": "827b06818421ace780455aa10db0837918144d03bb60e448c5c3a56d8ad854aa"
+    },
+    {
+      "name": "freescape",
+      "package": "scummvm",
+      "set": "training3d",
+      "format": "Mach-O",
+      "version": "2.9.0_2",
+      "platform": "MacPorts darwin_25.arm64",
+      "archives": [
+        {
+          "url": "https://nue.de.packages.macports.org/scummvm/scummvm-2.9.0_2.darwin_25.arm64.tbz2",
+          "sha256": "5f1dec44c48bbbe495343ca7213519955a77dce02a1dda072175a6fe3fbbf289",
+          "size": 112224285
+        }
+      ],
+      "scrubDefined": true,
+      "genre": "First-person puzzle",
+      "engine": "ScummVM Freescape",
+      "member": "opt/local/lib/scummvm/freescape.plugin",
+      "questions": [
+        {
+          "label": "シールド",
+          "functions": [
+            "Freescape::FreescapeEngine::takeDamageFromSensor()"
+          ],
+          "addresses": [
+            "0xaa50"
+          ]
+        }
+      ],
+      "size": 541232,
+      "sha256": "67b4b474eb02b891efd5c1ccfb1dbd83d7de58fea7a16c0540bf00f996df09bf"
+    },
+    {
+      "name": "gltron",
+      "set": "training3d",
+      "package": "gltron",
+      "version": "0.70final-14",
+      "platform": "Debian trixie arm64",
+      "format": "ELF",
+      "archives": [
+        {
+          "url": "https://deb.debian.org/debian/pool/main/g/gltron/gltron_0.70final-14_arm64.deb",
+          "sha256": "5c3891fb0fb9c63c44b5267fdfc420ff4c73ed4584423b4cd840c795f0f0ae23",
+          "size": 1838216
+        },
+        {
+          "url": "https://deb.debian.org/debian-debug/pool/main/g/gltron/gltron-dbgsym_0.70final-14_arm64.deb",
+          "sha256": "0c20a5e1b27eb630ad7d30f19888fc457622aa8af7e1a2f5e8b1343e1b272e88",
+          "size": 346588
+        }
+      ],
+      "genre": "Light cycle racing",
+      "engine": "GLtron",
+      "member": "usr/games/gltron",
+      "symbols": "usr/lib/debug/.build-id/f1/1554169746554f821979a423167c1677637c2f.debug",
+      "questions": [
+        {
+          "label": "スコア",
+          "functions": [
+            "resetScores"
+          ],
+          "addresses": [
+            "0x99c0"
+          ]
+        }
+      ],
+      "size": 335192,
+      "sha256": "f1ce8ca91096a2f44594617a6aa576daf959cb69bdcfd473f2dc24254006cb54"
+    },
+    {
+      "name": "neverball",
+      "set": "training3d",
+      "package": "neverball",
+      "version": "1.6.0+git20180603-3+b2",
+      "platform": "Debian trixie arm64",
+      "format": "ELF",
+      "archives": [
+        {
+          "url": "https://deb.debian.org/debian/pool/main/n/neverball/neverball_1.6.0+git20180603-3+b2_arm64.deb",
+          "sha256": "b3edb5ef862803994484ae0358366bf79110c3e5119c0d015aa7c1cac1cf95b8",
+          "size": 162420
+        },
+        {
+          "url": "https://deb.debian.org/debian-debug/pool/main/n/neverball/neverball-dbgsym_1.6.0+git20180603-3+b2_arm64.deb",
+          "sha256": "7df5887b12d8998ab6d7c75bf57f907dce914f7ba4e58ebcda90014a4b1d9935",
+          "size": 452752
+        }
+      ],
+      "genre": "3D ball puzzle",
+      "engine": "Neverball",
+      "member": "usr/games/neverball",
+      "symbols": "usr/lib/debug/.build-id/d8/cc98d56ef87f61c88c7d962fcae406811435c1.debug",
+      "questions": [
+        {
+          "label": "スコア",
+          "functions": [
+            "level_score_update",
+            "set_score_update"
+          ],
+          "addresses": [
+            "0x27680",
+            "0x29460"
+          ]
+        }
+      ],
+      "size": 337912,
+      "sha256": "05a7fb2d1bf35905fda5dc5931f6538a061bf4ffc4a6cfe778a808add0b10426"
+    },
+    {
+      "name": "pong2",
+      "set": "training3d",
+      "package": "pong2",
+      "version": "0.1.3-4",
+      "platform": "Debian trixie arm64",
+      "format": "ELF",
+      "archives": [
+        {
+          "url": "https://deb.debian.org/debian/pool/main/p/pong2/pong2_0.1.3-4_arm64.deb",
+          "sha256": "a05bc51c1f0c5cce8d6a64b1e3aace692878bbbb98af325da9883fda400a15b3",
+          "size": 963252
+        },
+        {
+          "url": "https://deb.debian.org/debian-debug/pool/main/p/pong2/pong2-dbgsym_0.1.3-4_arm64.deb",
+          "sha256": "98cd9bc439d84c1e8977486d831f4926e20ce53b16218e90eaa6384cfd890050",
+          "size": 495092
+        }
+      ],
+      "genre": "3D paddle sports",
+      "engine": "Pong2",
+      "member": "usr/games/pong2",
+      "symbols": "usr/lib/debug/.build-id/db/742099a1162f0dfc1e8de66eac34fc40922361.debug",
+      "questions": [
+        {
+          "label": "スコア",
+          "functions": [
+            "Server::resetScore()"
+          ],
+          "addresses": [
+            "0x70e8"
+          ]
+        }
+      ],
+      "size": 198856,
+      "sha256": "6539ec6f363604a3865bc7bb62df3645e057273574692a7bd2b8a776d6b397fc"
+    },
+    {
+      "name": "serious-sam-tfe",
+      "set": "training3d",
+      "package": "serious-sam-tfe",
+      "version": "0~git20250217+dfsg-2",
+      "platform": "Debian trixie arm64",
+      "format": "ELF",
+      "archives": [
+        {
+          "url": "https://deb.debian.org/debian/pool/contrib/s/serious-engine/serious-sam-tfe_0~git20250217+dfsg-2_arm64.deb",
+          "sha256": "a1855181b89fcee2b14b3856f5cac49bb4aac4815693a40f009b624a9eb01f63",
+          "size": 1656968
+        },
+        {
+          "url": "https://deb.debian.org/debian-debug/pool/contrib/s/serious-engine/serious-sam-tfe-dbgsym_0~git20250217+dfsg-2_arm64.deb",
+          "sha256": "84d15fa0f51833d1dcfb6a06f44713ce3515a122f5745c4fb2231d5da23bb0d3",
+          "size": 11450824
+        }
+      ],
+      "genre": "FPS",
+      "engine": "Serious Engine",
+      "member": "usr/lib/serious-engine/tfe/Bin/libEntities.so",
+      "symbols": "usr/lib/debug/.build-id/c5/8b310ea985429c2652af93770c60e84a8efae6.debug",
+      "questions": [
+        {
+          "label": "MP",
+          "functions": [
+            "CPlayerWeapons::AddManaToPlayer(int)"
+          ],
+          "addresses": [
+            "0x1dc570"
+          ]
+        }
+      ],
+      "size": 2915624,
+      "sha256": "748a89b21b120ed7ce32ab2a77e64e6f80b5b3e8526b6982fa3029f7e8ab13ea"
+    },
+    {
+      "name": "tetraedge",
+      "package": "scummvm",
+      "set": "holdout3d",
+      "format": "Mach-O",
+      "version": "2.9.0_2",
+      "platform": "MacPorts darwin_25.arm64",
+      "archives": [
+        {
+          "url": "https://nue.de.packages.macports.org/scummvm/scummvm-2.9.0_2.darwin_25.arm64.tbz2",
+          "sha256": "5f1dec44c48bbbe495343ca7213519955a77dce02a1dda072175a6fe3fbbf289",
+          "size": 112224285
+        }
+      ],
+      "scrubDefined": true,
+      "genre": "3D character adventure",
+      "engine": "ScummVM Tetraedge / Syberia",
+      "member": "opt/local/lib/scummvm/tetraedge.plugin",
+      "questions": [
+        {
+          "label": "スコア",
+          "functions": [
+            "Tetraedge::SyberiaGame::addToScore(int)"
+          ],
+          "addresses": [
+            "0x65174"
+          ]
+        }
+      ],
+      "size": 1101584,
+      "sha256": "f4d140f9ca6645d7df60b49a907f752fa2fe907b35df38157219f1f7a0269c79"
+    },
+    {
+      "name": "tomatoes",
+      "set": "holdout3d",
+      "package": "tomatoes",
+      "version": "1.55-10+b1",
+      "platform": "Debian trixie arm64",
+      "format": "ELF",
+      "archives": [
+        {
+          "url": "https://deb.debian.org/debian/pool/main/t/tomatoes/tomatoes_1.55-10+b1_arm64.deb",
+          "sha256": "ac5c457d154ad8821152fc2917ec0a6ffa6cdd8ab05648e2102774c12f999251",
+          "size": 73040
+        },
+        {
+          "url": "https://deb.debian.org/debian-debug/pool/main/t/tomatoes/tomatoes-dbgsym_1.55-10+b1_arm64.deb",
+          "sha256": "f2558d78bc52f670d18d9a064e6cb037ca79c1a7fa3d8c3cfa8f28784a089a09",
+          "size": 378552
+        }
+      ],
+      "genre": "Isometric 3D arcade",
+      "engine": "I Have No Tomatoes",
+      "member": "usr/games/tomatoes",
+      "symbols": "usr/lib/debug/.build-id/94/d6e274b46d59687d0a0d12542f4b89b07b3300.debug",
+      "questions": [
+        {
+          "label": "レベル",
+          "functions": [
+            "change_level()"
+          ],
+          "addresses": [
+            "0x119e4"
+          ]
+        }
+      ],
+      "size": 199256,
+      "sha256": "5b993722ca3628a1862c4715277c80a10f40d3cde26e1914c39257634e287abc"
+    },
+    {
+      "name": "torcs",
+      "set": "training3d",
+      "package": "torcs",
+      "version": "1.3.7+dfsg-5+b4",
+      "platform": "Debian trixie arm64",
+      "format": "ELF",
+      "archives": [
+        {
+          "url": "https://deb.debian.org/debian/pool/main/t/torcs/torcs_1.3.7+dfsg-5+b4_arm64.deb",
+          "sha256": "f2eb04ed98494ec8a8d6a180452f29aec784b45d69c3651a76881d42957e6b61",
+          "size": 530956
+        },
+        {
+          "url": "https://deb.debian.org/debian-debug/pool/main/t/torcs/torcs-dbgsym_1.3.7+dfsg-5+b4_arm64.deb",
+          "sha256": "1da3ee6d43b89abd704d3973d6a6595d06e7a681045ee15e23d75745bce070b8",
+          "size": 2533048
+        }
+      ],
+      "genre": "Car racing sim",
+      "engine": "TORCS",
+      "member": "usr/lib/aarch64-linux-gnu/torcs/lib/libraceengine.so",
+      "symbols": "usr/lib/debug/.build-id/ae/49fd8280fa54b96506d40c80ed6792ab76e755.debug",
+      "questions": [
+        {
+          "label": "ピット時間",
+          "functions": [
+            "ReUpdtPitTime(CarElt*)"
+          ],
+          "addresses": [
+            "0x8e44"
+          ]
+        }
+      ],
+      "size": 67848,
+      "sha256": "39b2b009152001b2195ab90275e2e3b0311a3b233250c4335745cbd3e89cd9b4"
+    },
+    {
+      "name": "twine",
+      "package": "scummvm",
+      "set": "holdout3d",
+      "format": "Mach-O",
+      "version": "2.9.0_2",
+      "platform": "MacPorts darwin_25.arm64",
+      "archives": [
+        {
+          "url": "https://nue.de.packages.macports.org/scummvm/scummvm-2.9.0_2.darwin_25.arm64.tbz2",
+          "sha256": "5f1dec44c48bbbe495343ca7213519955a77dce02a1dda072175a6fe3fbbf289",
+          "size": 112224285
+        }
+      ],
+      "scrubDefined": true,
+      "genre": "Isometric 3D action RPG",
+      "engine": "ScummVM TwinE / Little Big Adventure",
+      "member": "opt/local/lib/scummvm/twine.plugin",
+      "questions": [
+        {
+          "label": "MP",
+          "functions": [
+            "TwinE::GameState::addMagicPoints(short)",
+            "TwinE::GameState::setMagicPoints(short)"
+          ],
+          "addresses": [
+            "0x28684",
+            "0x26ec8"
+          ]
+        },
+        {
+          "label": "燃料",
+          "functions": [
+            "TwinE::GameState::addGas(short)",
+            "TwinE::GameState::setGas(short)"
+          ],
+          "addresses": [
+            "0x282fc",
+            "0x26f9c"
+          ]
+        },
+        {
+          "label": "所持金",
+          "functions": [
+            "TwinE::GameState::addKashes(short)",
+            "TwinE::GameState::setKashes(short)"
+          ],
+          "addresses": [
+            "0x285d8",
+            "0x26e20"
+          ]
+        }
+      ],
+      "size": 462944,
+      "sha256": "b9f0e8cb13feb08e7614fa159f8bcb767beb6ecb2f02e0c7d5aa8009e27fdd51"
+    },
+    {
+      "name": "xinv3d",
+      "set": "holdout3d",
+      "package": "xinv3d",
+      "version": "1.31-1",
+      "platform": "Debian trixie arm64",
+      "format": "ELF",
+      "archives": [
+        {
+          "url": "https://deb.debian.org/debian/pool/main/x/xinv3d/xinv3d_1.31-1_arm64.deb",
+          "sha256": "4f32ef697a00478b258c3c339a134ceb6106bd7ccfda6f92b9c31cce586dbd7d",
+          "size": 19780
+        },
+        {
+          "url": "https://deb.debian.org/debian-debug/pool/main/x/xinv3d/xinv3d-dbgsym_1.31-1_arm64.deb",
+          "sha256": "e3e1b78a5cf23f98dc50d53ae23e88ede0630ec6ac79b8c5abefb3e393a7891e",
+          "size": 5540
+        }
+      ],
+      "genre": "3D vector arcade",
+      "engine": "XInvaders 3D",
+      "member": "usr/games/xinv3d",
+      "symbols": "usr/lib/debug/.build-id/75/03fcb0db130dfbe95a4b992d34143d8c52aa34.debug",
+      "questions": [
+        {
+          "label": "残機",
+          "functions": [
+            "One_up_add"
+          ],
+          "addresses": [
+            "0x80bc"
+          ]
+        }
+      ],
+      "size": 73968,
+      "sha256": "aaa28b8490e0e480cb12a427cf321c1f75e4474ddc1ffbf5218b8521d88bd11b"
+    }
+  ]
+}

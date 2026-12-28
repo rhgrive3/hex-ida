@@ -53,7 +53,7 @@ export const GOALS = [
   },
   {
     id: 'defense', ja: '防御力', en: 'Defence', icon: '🛡️',
-    strong: [/defen[cs]e/i, /\bdef\b/i, /armor|armour/i, /resist/i, /防御/, /ぼうぎょ/, /耐性/],
+    strong: [/defen[cs]e/i, /\bdef\b/i, /armor|armour/i, /resist/i, /アーマー/, /防御/, /ぼうぎょ/, /耐性/],
     weak: [/\bguard\b/i, /\bshield\b/i, /盾/],
     avoid: [
       /(?:scope|raii|unlock|lock)[\s_-]*guard/i,
@@ -455,7 +455,7 @@ const FIELD_VOCAB = {
   },
   defense: {
     strong: [/\bdefen[cs]e\b/, /\bdef\b/, /\barmou?r\b/, /\bresist(ance)?\b/, /\bguard\b/,
-      /防御/, /耐性/],
+      /防御/, /アーマー/, /耐性/],
     weak: [/\bshield\b/, /\bblock\b/],
     type: 'number', prefer: ['plain', 'current'],
   },
