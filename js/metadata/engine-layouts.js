@@ -18,7 +18,10 @@ export function engineTypes({ meta, records, nativeNames }, debugTypes) {
     for (const name of nativeNames) types.set(name, declaration(name));
   } else {
     for (const { name, kind, descriptor } of records) {
-      if (descriptor.origin !== 'uht-symbol') continue;
+      // PR10226: package registrations and unresolved owner boundaries
+      // provide no type identity (metadata-engine-bindings.test.mjs).
+      if (descriptor.origin !== 'uht-symbol' || kind === 'module') continue;
+      if ((kind === 'field' || kind === 'method') && !name.includes('::')) continue;
       const [owner, member] = name.split('::');
       if (!types.has(owner)) types.set(owner, declaration(owner));
       if (kind === 'field') types.get(owner).fields.push({ name: member });

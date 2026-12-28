@@ -200,6 +200,7 @@ export class SymbolIndex {
         }
       }
     }
+    this.engineDwarfTypes = r.engineDwarfTypes instanceof Map ? r.engineDwarfTypes : this.dwarfTypes;
     this.functionDwarfTypes = new Map();
     if (r.functionDwarfTypes instanceof Map) {
       for (const [k, info] of r.functionDwarfTypes.entries()) {
@@ -343,6 +344,12 @@ export class SymbolIndex {
   renamedAt(addr) {
     const k = canonicalAddressKey(addr);
     return k == null ? null : (this.renames.get(k) || null);
+  }
+
+  hasSharedSymbolAddressAt(i) {
+    // Read only the candidate row. Avoid materializing the entire map.
+    const p = this._rawNameProvenance?.[i] ?? this._nameProvenanceMap?.get(this.addrs[i].toString());
+    return p?.sharedAddress === true;
   }
 
   _materializeNameProvenance() {

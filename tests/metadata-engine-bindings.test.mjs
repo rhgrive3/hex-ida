@@ -7,6 +7,9 @@ import { engineTypes, unityRegistration, unityLayout } from '../js/metadata/engi
 import { parseMetadataAuto, parseMetadataAutoAsync } from '../js/il2cpp.js';
 import { parseTpiStream } from '../js/analysis/debug/pdb.js';
 
+import { analysisFromBinaryImage, extractDwarfStructTypesAndFunctions } from '../js/platform/analysis-result.js';
+import { mergeMachOAnalysisResults } from '../js/macho-analysis-merge.js';
+
 function unreal(names, options = {}) {
   const addrs = BigUint64Array.from(names.map((_, i) => 16n + 16n * BigInt(i)));
   const symbols = new SymbolIndex({ names, addrs, funcs: addrs,
@@ -166,4 +169,54 @@ test('COCOS-RTTI corroborates the official version and follows the nearest SDK b
   const { symbols } = unreal(['fn']);
   const methods = [{ fnVa: 16n, slotIndex: 4, vtableVa: 256n }, { fnVa: 17n }, { fnVa: 16n, isPureVirtualBind: true }];
   assert.deepEqual(cocosVirtualTargets({ methods }, symbols), [{ addr: 16n, slot: 4, table: 256n, name: 'fn' }]);
+});
+
+test('PR10226 shared method addresses survive canonical naming and Mach-O merging', () => {
+  for (const alias of ['AHero::Other()', 'AHero::Jump()']) {
+    const result = analysisFromBinaryImage({
+      symbols: [{ name: registration, address:16n, defined:true }, { name:'AHero::Jump()', address:32n, defined:true }],
+      exports: [{ name:alias, address:32n }, { name:'AHero::Jump()', address:32n }],
+    });
+    for (const table of [result, mergeMachOAnalysisResults({ addrs:[], names:[] }, result)]) {
+      const symbols = new SymbolIndex({ ...table, funcs:[16n,32n], regions:[{ vmAddr:16n, size:64n, exec:true }] });
+      const provider = new UnrealMetadataProvider({ symbols:symbols.names, symbolAddresses:symbols.addrs });
+      assert.equal(symbols.names[1], 'AHero::Jump()');
+      assert.equal(bindUnrealMethods(provider, symbols).names.has(32n), alias === 'AHero::Jump()');
+      void symbols.nameProvenance;
+      assert.equal(bindUnrealMethods(provider, symbols).names.has(32n), alias === 'AHero::Jump()');
+    }
+  }
+});
+
+test('PR10226 UHT owners use unambiguous class evidence even after the method registration', () => {
+  const method = 'Z_Construct_UFunction_U_Serial_Read';
+  const cls = 'Z_Construct_UClass_U_Serial';
+  assert.equal(unreal([method, cls]).records[0].name, 'U_Serial::Read');
+  assert.equal(unreal([method]).records[0].name, 'U_Serial_Read');
+  assert.equal(unreal([method, cls, 'Z_Construct_UClass_U']).records[0].name, 'U_Serial_Read');
+  assert.equal(unreal(['Z_Construct_UFunction_U_Read_Data', 'Z_Construct_UClass_U']).records[0].name, 'U::Read_Data');
+});
+
+test('PR10226 a package or unsplit UHT candidate cannot create a type', () => {
+  const { records } = unreal(['Z_Construct_UPackage__Script_Game', 'Z_Construct_UFunction_U_Serial_Read']);
+  assert.deepEqual(engineTypes({ records }), []);
+});
+
+test('PR10226 Cocos layouts match full DWARF scopes, including colliding short names', () => {
+  const dies = new Map();
+  function die(offset, tag, parent, name, attrs = []) {
+    const attributes = new Map([[3, { value:name }], ...attrs.map(([k, value]) => [k, { value }])]);
+    dies.set(offset, { offset, tag, parent, attributes });
+  }
+  die(0, 0x11, null, 'game.cpp');
+  for (const [i, name] of [[1,'other'], [5,'cocos2d']]) {
+    die(i, 0x39, 0, name);
+    die(i+1, 2, i, 'CCLayer', [[11, 16+i]]);
+    die(i+2, 13, i+1, 'field' + i, [[0x38, i]]);
+  }
+  const symbols = new SymbolIndex(structuredClone(extractDwarfStructTypesAndFunctions({ dies })));
+  const layouts = engineTypes({ nativeNames:['cocos2d::CCLayer', 'other::CCLayer', 'CCLayer', 'third::CCLayer'] },
+    symbols.engineDwarfTypes ?? symbols.dwarfTypes);
+  assert.deepEqual(layouts.map(t => t.layouts.map(v => [v.byteSize, v.fields[0].offset])), [[[21, 5]], [[17, 1]], [], []]);
+  assert.equal(symbols.dwarfTypes.get('CCLayer').name, 'CCLayer');
 });

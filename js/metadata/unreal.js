@@ -44,7 +44,7 @@ function registration(raw) {
   if (split <= 0 || split === id.length - 1) return null;
   const owner = id.slice(0, split), name = id.slice(split + 1);
   return tag === 'UEnum' ? candidate('type', 'enum', owner + '.' + name, owner)
-    : candidate('method', 'function', owner + '::' + name);
+    : candidate('method', 'function', name.includes('_') ? id : owner + '::' + name);
 }
 
 function scriptPath(raw) {
@@ -124,7 +124,25 @@ export class UnrealMetadataProvider extends LanguageMetadataProvider {
       reasons.push(capped ? 'scan-budget' : 'name-size-limit');
     }
     if (strings?.truncated || strings?.complete === false || this.context.symbolsCapped) reasons.push('input-incomplete');
-    this.records = Object.freeze(records);
+    // PR10226 (metadata-engine-bindings.test.mjs): U_Serial_Read can
+    // mean U_Serial::Read or U::Serial_Read. Use the entire bounded scan,
+    // including classes registered later. A unique native body may resolve
+    // a remaining unsplit name in bindUnrealMethods.
+    const classes = new Set(records.filter(r => r.descriptor.origin === 'uht-symbol'
+      && r.descriptor.category === 'class').map(r => r.name));
+    this.records = Object.freeze(records.map(record => {
+      const id = record.name;
+      if (record.kind !== 'method' || record.descriptor.origin !== 'uht-symbol' || id.includes('::')) return record;
+      let split = -1;
+      for (let i = 1; i < id.length - 1; ++i) {
+        if (id[i] !== '_' || !classes.has(id.slice(0, i))) continue;
+        if (split >= 0) return record;
+        split = i;
+      }
+      if (split < 0) return record;
+      const name = id.slice(0, split) + '::' + id.slice(split + 1);
+      return createLanguageMetadataRecord({ ...record, name, entityId:'unreal:method:' + name });
+    }));
     this.result = createLanguageMetadataResult({
       identity: { ...source, verdict: 'identity-unavailable', method: 'unreal-reflection', binaryIdentity, architecture, platform },
       counts,

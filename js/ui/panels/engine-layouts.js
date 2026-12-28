@@ -16,7 +16,7 @@ export function layoutButton(app, source) {
     const active = () => current() && !controller.signal.aborted;
     const symbols = app.symbols;
     const tables = source.meta && slice.info?.endian !== 'big' && slice.info?.is64 !== false && unityRegistration(symbols);
-    let types = engineTypes(source, symbols.dwarfTypes);
+    let types = engineTypes(source, source.nativeNames ? symbols.engineDwarfTypes ?? symbols.dwarfTypes : symbols.dwarfTypes);
     const input = el('input'), field = el('div', 'field'), rows = list(), status = para('');
     input.type = 'search';
     input.placeholder = pick('型名・フィールド名で検索', 'Search types or fields');

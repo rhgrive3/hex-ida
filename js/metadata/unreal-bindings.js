@@ -49,7 +49,8 @@ export function bindUnrealMethods(provider, symbols) {
     }
     const name = methodName(raw);
     if (!name) continue;
-    unique(addresses, addr, name);
+    // PR10226: aliases removed upstream must still veto both bodies and wrappers.
+    unique(addresses, addr, symbols.hasSharedSymbolAddressAt?.(i) ? null : name);
     unique(methods, name, addr);
     unique(byRegistration, name.replace('::', '_'), name);
     rawNames.set(name, raw);
