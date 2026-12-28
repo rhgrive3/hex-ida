@@ -152,6 +152,8 @@ const OPTIONAL_TARGET_SRCS = [
   'cpp/src/analysis/auto_tiny.cpp',
   'cpp/src/analysis/auto_depth_state.cpp',
   'cpp/src/analysis/auto_bone_coords.cpp',
+  'cpp/src/analysis/auto_visibility.cpp',
+  'cpp/src/analysis/auto_view_proj.cpp',
   'cpp/src/analysis/auto_structure.cpp',
   'cpp/src/analysis/auto_tree.cpp',
   'cpp/src/analysis/auto_xref.cpp',

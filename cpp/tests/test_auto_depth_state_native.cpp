@@ -56,7 +56,7 @@ std::vector<Pair> run_batch(const std::vector<std::string>& names) {
 }  // namespace
 
 int main() {
-  // 1. All 4 graphics APIs + glad_ / raylib depth-specific wrappers + negative controls
+  // 1. All 4 graphics APIs + glad_ / raylib depth-test & shader z-buffer tokens + negative controls
   const std::vector<std::string> names = {
       "GL_DEPTH_TEST",
       "glad_glDepthFunc",
@@ -65,23 +65,35 @@ int main() {
       "rlDisableDepthTest",
       "rlEnableDepthMask",
       "rlDisableDepthMask",
+      "glClearDepth",
+      "glad_glClearDepthf",
+      "glDepthRangef",
       "setDepthCompareFunction:",
       "isDepthWriteEnabled",
       "setDepthStencilState:",
+      "MTLDepthStencilState",
       "DepthEnable",
       "DepthWriteMask",
       "DepthFunc",
       "OMSetDepthStencilState",
+      "OMSetDepthBounds",
+      "DepthTest",
+      "ZTest",
+      "ZWrite",
       "vkCmdSetDepthTestEnable",
       "vkCmdSetDepthWriteEnable",
       "vkCmdSetDepthCompareOp",
       "VkPipelineDepthStencilStateCreateInfo",
+      "vkCmdSetDepthBoundsTestEnable",
+      "vkCmdSetDepthBounds",
+      "vkCmdSetDepthBias",
       // Negative controls (PR #10225 review guard: generic glEnable/glDisable must not match)
       "glEnable",
       "glDisable",
       "printf",
       "my_glDepthFunc_helper",
       "resetDepthWriteEnabled",
+      "myZTestFlag",
       "",
   };
 
@@ -94,27 +106,39 @@ int main() {
   assert(res[4].api == 2 && res[4].kind == 1);   // rlDisableDepthTest
   assert(res[5].api == 2 && res[5].kind == 2);   // rlEnableDepthMask
   assert(res[6].api == 2 && res[6].kind == 2);   // rlDisableDepthMask
+  assert(res[7].api == 2 && res[7].kind == 2);   // glClearDepth
+  assert(res[8].api == 2 && res[8].kind == 2);   // glad_glClearDepthf
+  assert(res[9].api == 2 && res[9].kind == 2);   // glDepthRangef
   // Metal
-  assert(res[7].api == 3 && res[7].kind == 3);   // setDepthCompareFunction:
-  assert(res[8].api == 3 && res[8].kind == 2);   // isDepthWriteEnabled
-  assert(res[9].api == 3 && res[9].kind == 4);   // setDepthStencilState:
-  // Direct3D
-  assert(res[10].api == 1 && res[10].kind == 1); // DepthEnable
-  assert(res[11].api == 1 && res[11].kind == 2); // DepthWriteMask
-  assert(res[12].api == 1 && res[12].kind == 3); // DepthFunc
-  assert(res[13].api == 1 && res[13].kind == 4); // OMSetDepthStencilState
+  assert(res[10].api == 3 && res[10].kind == 3); // setDepthCompareFunction:
+  assert(res[11].api == 3 && res[11].kind == 2); // isDepthWriteEnabled
+  assert(res[12].api == 3 && res[12].kind == 4); // setDepthStencilState:
+  assert(res[13].api == 3 && res[13].kind == 4); // MTLDepthStencilState
+  // Direct3D & shader depth-test tokens
+  assert(res[14].api == 1 && res[14].kind == 1); // DepthEnable
+  assert(res[15].api == 1 && res[15].kind == 2); // DepthWriteMask
+  assert(res[16].api == 1 && res[16].kind == 3); // DepthFunc
+  assert(res[17].api == 1 && res[17].kind == 4); // OMSetDepthStencilState
+  assert(res[18].api == 1 && res[18].kind == 4); // OMSetDepthBounds
+  assert(res[19].api == 1 && res[19].kind == 1); // DepthTest
+  assert(res[20].api == 1 && res[20].kind == 1); // ZTest
+  assert(res[21].api == 1 && res[21].kind == 2); // ZWrite
   // Vulkan
-  assert(res[14].api == 4 && res[14].kind == 1); // vkCmdSetDepthTestEnable
-  assert(res[15].api == 4 && res[15].kind == 2); // vkCmdSetDepthWriteEnable
-  assert(res[16].api == 4 && res[16].kind == 3); // vkCmdSetDepthCompareOp
-  assert(res[17].api == 4 && res[17].kind == 4); // VkPipelineDepthStencilStateCreateInfo
+  assert(res[22].api == 4 && res[22].kind == 1); // vkCmdSetDepthTestEnable
+  assert(res[23].api == 4 && res[23].kind == 2); // vkCmdSetDepthWriteEnable
+  assert(res[24].api == 4 && res[24].kind == 3); // vkCmdSetDepthCompareOp
+  assert(res[25].api == 4 && res[25].kind == 4); // VkPipelineDepthStencilStateCreateInfo
+  assert(res[26].api == 4 && res[26].kind == 1); // vkCmdSetDepthBoundsTestEnable
+  assert(res[27].api == 4 && res[27].kind == 2); // vkCmdSetDepthBounds
+  assert(res[28].api == 4 && res[28].kind == 2); // vkCmdSetDepthBias
   // Negatives
-  assert(res[18].api == 0 && res[18].kind == 0); // glEnable
-  assert(res[19].api == 0 && res[19].kind == 0); // glDisable
-  assert(res[20].api == 0 && res[20].kind == 0); // printf
-  assert(res[21].api == 0 && res[21].kind == 0); // my_glDepthFunc_helper
-  assert(res[22].api == 0 && res[22].kind == 0); // resetDepthWriteEnabled
-  assert(res[23].api == 0 && res[23].kind == 0); // empty
+  assert(res[29].api == 0 && res[29].kind == 0); // glEnable
+  assert(res[30].api == 0 && res[30].kind == 0); // glDisable
+  assert(res[31].api == 0 && res[31].kind == 0); // printf
+  assert(res[32].api == 0 && res[32].kind == 0); // my_glDepthFunc_helper
+  assert(res[33].api == 0 && res[33].kind == 0); // resetDepthWriteEnabled
+  assert(res[34].api == 0 && res[34].kind == 0); // myZTestFlag
+  assert(res[35].api == 0 && res[35].kind == 0); // empty
 
   // 2. Boundary / invalid argument rejections
   alignas(8) uint8_t tiny[32] = {};

@@ -12,6 +12,11 @@ const EXTRA_API_TABLE = [
   // Graphics depth-stencil state APIs with stable cross-API argument names.
   { id:'gl_depth_func', re:/^_?(?:glad_)?glDepthFunc$/, cat:'ui', args:['func'], ret:'void', effect:'ui' },
   { id:'gl_depth_mask', re:/^_?(?:glad_)?glDepthMask$/, cat:'ui', args:['flag'], ret:'void', effect:'ui' },
+  { id:'gl_clear_depth', re:/^_?(?:glad_)?glClearDepthf?$/, cat:'ui', args:['depth'], ret:'void', effect:'ui' },
+  { id:'gl_depth_range', re:/^_?(?:glad_)?glDepthRangef?$/, cat:'ui', args:['nearVal','farVal'], ret:'void', effect:'ui' },
+  { id:'gl_begin_query', re:/^_?(?:glad_)?glBeginQuery$/, cat:'ui', args:['target','id'], ret:'void', effect:'ui' },
+  { id:'gl_end_query', re:/^_?(?:glad_)?glEndQuery$/, cat:'ui', args:['target'], ret:'void', effect:'ui' },
+  { id:'gl_get_query_object', re:/^_?(?:glad_)?glGetQueryObjectuiv$/, cat:'ui', args:['id','pname','params'], ret:'void', effect:'read' },
   { id:'vk_depth_test_enable', re:/^_?vkCmdSetDepthTestEnable$/, cat:'ui', args:['commandBuffer','depthTestEnable'], ret:'void', effect:'ui' },
   { id:'vk_depth_write_enable', re:/^_?vkCmdSetDepthWriteEnable$/, cat:'ui', args:['commandBuffer','depthWriteEnable'], ret:'void', effect:'ui' },
   { id:'vk_depth_compare_op', re:/^_?vkCmdSetDepthCompareOp$/, cat:'ui', args:['commandBuffer','depthCompareOp'], ret:'void', effect:'ui' },

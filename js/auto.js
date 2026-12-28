@@ -15,6 +15,8 @@ import { VERDICT } from './evidence.js';
 import { wasmStructuralSteps } from './analysis/wasm-suite.js';
 import { hasDepthStateWasm, scanDepthStateWasm } from './analysis/auto-depth-state-wasm.js';
 import { hasBoneCoordsWasm, scanBoneCoordsWasm } from './analysis/auto-bone-coords-wasm.js';
+import { hasVisibilityWasm, scanVisibilityWasm } from './analysis/auto-visibility-wasm.js';
+import { hasViewProjWasm, scanViewProjWasm } from './analysis/auto-view-proj-wasm.js';
 
 const SIGNALS = [
   { id: 'endpoint', level: 'high', re: /^https?:\/\/[^\s"']{4,}/i, max: 12 },
@@ -24,8 +26,10 @@ const SIGNALS = [
   { id: 'purchase', level: 'high', re: /storekit|skpayment|receipt|verifyreceipt|subscription|in_?app_?purchase/i, max: 6 },
   { id: 'debuglog', level: 'low', re: /\bdebug\b|verbose|assert|FIXME/i, caseRe: /\bTODO\b/, max: 4 },
   { id: 'path', level: 'low', re: /^\/(Users|var|private|tmp|Applications)\/[^\s"']{4,}/, max: 6 },
-  { id: 'depth_state', level: 'normal', re: /(?:\b(?:glDepthFunc|glDepthMask|DepthEnable|DepthFunc|DepthWriteMask|OMSetDepthStencilState|CreateDepthStencilState|vkCmdSetDepth(?:TestEnable|WriteEnable|CompareOp)|depthTestEnable|depthWriteEnable|depthCompareOp|depthCompareFunction|isDepthWriteEnabled|MTLDepthStencilDescriptor|VkPipelineDepthStencilStateCreateInfo)\b|setDepth(?:CompareFunction|WriteEnabled|StencilState):?)/, max: 12 },
+  { id: 'depth_state', level: 'normal', re: /(?:\b(?:glDepthFunc|glDepthMask|glClearDepthf?|glDepthRangef?|GL_DEPTH_TEST|rl(?:Enable|Disable)Depth(?:Test|Mask)|DepthEnable|DepthTest|ZTest|ZWrite|DepthFunc|DepthWriteMask|OMSetDepthStencilState|OMSetDepthBounds|CreateDepthStencilState|vkCmdSetDepth(?:TestEnable|WriteEnable|CompareOp|BoundsTestEnable|Bounds|Bias)|depthTestEnable|depthWriteEnable|depthCompareOp|depthCompareFunction|isDepthWriteEnabled|MTLDepthStencilDescriptor|MTLDepthStencilState|VkPipelineDepthStencilStateCreateInfo)\b|setDepth(?:CompareFunction|WriteEnabled|StencilState):?)/, max: 12 },
   { id: 'bone_coords', level: 'normal', re: /(?:\b(?:GetBoneMatrix|GetBoneLocation|GetBoneQuaternion|GetBoneTransform|GetBoneWorldPosition|GetBonePosition|GetSocketTransform|GetSocketLocation|BoneSpaceTransforms|CachedComponentSpaceTransforms|ComponentToWorld|FBoneContainer|HumanBodyBones|SkinnedMeshRenderer|USkinnedMeshComponent|USkeletalMeshComponent|UpdateModelAnimationBones|UpdateModelAnimation|LoadModelAnimations|boneMatrices|BoneMatrices|jointMatrices|JointMatrices|skinMatrices|SkinningMatrices|inverseBindMatrices|boneTransforms|BoneTransforms|get_bindposes|get_boneWeights|get_rootBone|get_bones)\b)/, max: 12 },
+  { id: 'visibility_occlusion', level: 'normal', re: /(?:\b(?:GL_ANY_SAMPLES_PASSED|GL_SAMPLES_PASSED|MTLVisibilityResultMode|visibilityResultBuffer|D3D11_QUERY_OCCLUSION|D3D12_QUERY_TYPE_OCCLUSION|D3D12_QUERY_TYPE_BINARY_OCCLUSION|VK_QUERY_TYPE_OCCLUSION|LineOfSightTo|LineTraceSingleByChannel|LineTraceSingleByObjectType|LineTraceSingleByProfile|WasRecentlyRendered|bHiddenInGame|SetActorHiddenInGame|HZBOcclusion|TestPlanesAABB|CalculateFrustumPlanes|OnBecameVisible|OnBecameInvisible|GetRayCollision(?:Mesh|Box|Sphere|Triangle|Quad)|OcclusionQuery|OcclusionCulling|IsOccluded|FrustumCull|IsInFrustum|ViewFrustum|CheckLineOfSight|HasLineOfSight)\b|setVisibilityResultMode:?)/, max: 12 },
+  { id: 'view_proj_matrix', level: 'normal', re: /(?:\b(?:ProjectWorldLocationToScreen|ProjectWorldToScreen|DeprojectScreenPositionToWorld|FViewMatrices|FSceneView|WorldToScreenPoint|WorldToViewportPoint|ScreenToWorldPoint|get_worldToCameraMatrix|set_worldToCameraMatrix|get_projectionMatrix|set_projectionMatrix|GetGPUProjectionMatrix|GetWorldToScreen|GetWorldToScreenEx|GetCameraMatrix|MatrixLookAt|MatrixPerspective|MatrixOrtho|XMMatrixLookAt(?:LH|RH)|XMMatrixLookTo(?:LH|RH)|XMMatrixPerspectiveFov(?:LH|RH)|XMMatrixOrthographic(?:LH|RH)|WorldToScreen|ScreenToWorld|ViewProjectionMatrix|viewProjectionMatrix|ViewProjection|MVPMatrix|ModelViewProjection|mvpMatrix|matMVP|ViewMatrix|viewMatrix|matView|ProjectionMatrix|projectionMatrix|matProj|GetViewProjectionMatrix|GetViewMatrix|GetProjectionMatrix)\b)/, max: 12 },
 ];
 const ALL_SIGNALS_RE = new RegExp(
   SIGNALS.flatMap((sig) => (sig.caseRe ? [`(?:${sig.re.source})`, `(?:${sig.caseRe.source})`] : [`(?:${sig.re.source})`])).join('|'),
@@ -383,6 +387,8 @@ export async function autoAnalyze(opts) {
     wasmAnalysis: null,
     depthState: null,
     boneCoords: null,
+    visibility: null,
+    viewProj: null,
     notes: [],
   };
 
@@ -417,6 +423,16 @@ export async function autoAnalyze(opts) {
     report.boneCoords = scanBoneCoordsWasm(symbols, program, strings);
   } else {
     report.notes.push('bone-coords-wasm-pending');
+  }
+  if (o.includeVisibility === true || hasVisibilityWasm()) {
+    report.visibility = scanVisibilityWasm(symbols, program, strings);
+  } else {
+    report.notes.push('visibility-wasm-pending');
+  }
+  if (o.includeViewProj === true || hasViewProjWasm()) {
+    report.viewProj = scanViewProjWasm(symbols, program, strings);
+  } else {
+    report.notes.push('view-proj-wasm-pending');
   }
   report.stats.classes = fields ? fields.classCount : 0;
   report.stats.fields = fields ? fields.fieldCount : 0;

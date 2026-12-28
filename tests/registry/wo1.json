@@ -1913,6 +1913,38 @@
       "needs": [
         "node"
       ]
+    },
+    {
+      "path": "cpp/tests/test_auto_visibility_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_auto_view_proj_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "tests/analysis/auto-visibility-wasm.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": [
+        "node"
+      ]
+    },
+    {
+      "path": "tests/analysis/auto-view-proj-wasm.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": [
+        "node"
+      ]
     }
   ]
 }

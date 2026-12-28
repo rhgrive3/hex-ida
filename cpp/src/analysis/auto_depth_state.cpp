@@ -52,7 +52,7 @@ inline bool is_ident_char(B c) {
 
 bool contains_exact_token(const B* s, U len, const char* needle, size_t nlen) {
   if (nlen == 0 || nlen > len) return false;
-  for (U i = 0; i + nlen <= len; ++i) {
+  for (U i = 0; i <= len - nlen; ++i) {
     if (std::memcmp(s + i, needle, nlen) != 0) continue;
     const bool left_ok = (i == 0) || !is_ident_char(s[i - 1]);
     const bool right_ok = (i + nlen == len) || !is_ident_char(s[i + nlen]);
@@ -68,7 +68,7 @@ inline bool has_tok(const B* s, U len, const char (&needle)[N]) {
 
 bool match_gl_api(const B* s, U len, const char* base, size_t blen) {
   if (blen > len) return false;
-  for (U i = 0; i + blen <= len; ++i) {
+  for (U i = 0; i <= len - blen; ++i) {
     if (std::memcmp(s + i, base, blen) != 0) continue;
     const bool right_ok = (i + blen == len) || !is_ident_char(s[i + blen]);
     if (!right_ok) continue;
@@ -89,14 +89,21 @@ struct Match {
 
 // Note: Generic `glEnable` / `glDisable` are intentionally NOT matched by name alone
 // because they also toggle non-depth capabilities such as GL_BLEND / GL_CULL_FACE
-// (PR #10225 review guard). Depth-specific GL symbols (`GL_DEPTH_TEST`, `glDepthFunc`,
-// `glDepthMask`, `rlEnableDepthTest`/`rlDisableDepthTest`) are matched instead.
+// (PR #10225 review guard). Depth-specific symbols (`GL_DEPTH_TEST`, `glDepthFunc`,
+// `glDepthMask`, `glClearDepth*`, `glDepthRange*`, `rlEnableDepthTest`/`rlDisableDepthTest`,
+// `DepthTest`, `ZTest`, `ZWrite`, etc.) are matched instead.
 Match classify_depth_name(const B* s, U len) {
   if (!s || len == 0) return {kApiNone, kKindNone};
 
   // OpenGL / OpenGL ES (+ glad_ / raylib depth-specific wrappers)
   if (match_gl_api(s, len, "glDepthFunc", 11)) return {kApiGl, kKindDepthFunc};
-  if (match_gl_api(s, len, "glDepthMask", 11)) return {kApiGl, kKindDepthWrite};
+  if (match_gl_api(s, len, "glDepthMask", 11) ||
+      match_gl_api(s, len, "glClearDepth", 12) ||
+      match_gl_api(s, len, "glClearDepthf", 13) ||
+      match_gl_api(s, len, "glDepthRange", 12) ||
+      match_gl_api(s, len, "glDepthRangef", 13)) {
+    return {kApiGl, kKindDepthWrite};
+  }
   if (has_tok(s, len, "GL_DEPTH_TEST") ||
       has_tok(s, len, "rlEnableDepthTest") || has_tok(s, len, "rlDisableDepthTest")) {
     return {kApiGl, kKindDepthEnable};
@@ -114,24 +121,31 @@ Match classify_depth_name(const B* s, U len) {
     return {kApiMetal, kKindDepthWrite};
   }
   if (has_tok(s, len, "setDepthStencilState") || has_tok(s, len, "MTLDepthStencilDescriptor") ||
-      has_tok(s, len, "newDepthStencilStateWithDescriptor")) {
+      has_tok(s, len, "MTLDepthStencilState") || has_tok(s, len, "newDepthStencilStateWithDescriptor")) {
     return {kApiMetal, kKindDepthStateBind};
   }
 
-  // Direct3D 11 / 12
+  // Direct3D 11 / 12 & shader depth-test / z-buffer state tokens
   if (has_tok(s, len, "OMSetDepthStencilState") || has_tok(s, len, "CreateDepthStencilState") ||
-      has_tok(s, len, "D3D11_DEPTH_STENCIL_DESC") || has_tok(s, len, "D3D12_DEPTH_STENCIL_DESC")) {
+      has_tok(s, len, "D3D11_DEPTH_STENCIL_DESC") || has_tok(s, len, "D3D12_DEPTH_STENCIL_DESC") ||
+      has_tok(s, len, "OMSetDepthBounds")) {
     return {kApiD3d, kKindDepthStateBind};
   }
-  if (has_tok(s, len, "DepthEnable")) return {kApiD3d, kKindDepthEnable};
-  if (has_tok(s, len, "DepthWriteMask")) return {kApiD3d, kKindDepthWrite};
+  if (has_tok(s, len, "DepthEnable") || has_tok(s, len, "DepthTest") || has_tok(s, len, "ZTest")) {
+    return {kApiD3d, kKindDepthEnable};
+  }
+  if (has_tok(s, len, "DepthWriteMask") || has_tok(s, len, "ZWrite")) {
+    return {kApiD3d, kKindDepthWrite};
+  }
   if (has_tok(s, len, "DepthFunc")) return {kApiD3d, kKindDepthFunc};
 
   // Vulkan
-  if (has_tok(s, len, "vkCmdSetDepthTestEnable") || has_tok(s, len, "depthTestEnable")) {
+  if (has_tok(s, len, "vkCmdSetDepthTestEnable") || has_tok(s, len, "depthTestEnable") ||
+      has_tok(s, len, "vkCmdSetDepthBoundsTestEnable") || has_tok(s, len, "depthBoundsTestEnable")) {
     return {kApiVulkan, kKindDepthEnable};
   }
-  if (has_tok(s, len, "vkCmdSetDepthWriteEnable") || has_tok(s, len, "depthWriteEnable")) {
+  if (has_tok(s, len, "vkCmdSetDepthWriteEnable") || has_tok(s, len, "depthWriteEnable") ||
+      has_tok(s, len, "vkCmdSetDepthBounds") || has_tok(s, len, "vkCmdSetDepthBias")) {
     return {kApiVulkan, kKindDepthWrite};
   }
   if (has_tok(s, len, "vkCmdSetDepthCompareOp") || has_tok(s, len, "depthCompareOp")) {
@@ -147,7 +161,7 @@ Match classify_depth_name(const B* s, U len) {
 }  // namespace
 
 /**
- * Batch classifier for graphics depth-state symbols/imports/strings.
+ * Batch classifier for graphics depth-state & depth-test symbols/imports/strings.
  *
  * Buffer layout (base 8-byte aligned, offsets/total 4-byte aligned):
  *   [0 .. entries_offset)        : concatenated UTF-8 name bytes
