@@ -712,7 +712,7 @@ export class InvestigationService {
     // Not `input`: a code-only and a full projection hold the same code.
     const facts = [...Object.values(fileBackedInputKey(this.app)), input.textVa, input.codeBytes.length, symbols.funcs, symbols.gen, kind === 'countdowns' ? null : strings];
     const cached = this.stateEvidence[kind];
-    // REG-STATE-KEY-AUTOMATIC (tests/state-key-rank.test.mjs): an index built for
+    // T1-M1, REG-STATE-KEY-AUTOMATIC (tests/state-key-rank.test.mjs): an index built for
     // a manual question tolerates a missing engine. The overview must not.
     if (cached && (cached.automatic || !automatic) && facts.every((value, i) => value === cached.facts[i])) return cached.value;
     // REG-STATE-KEY-CACHE (tests/state-key-rank.test.mjs): renaming or a new

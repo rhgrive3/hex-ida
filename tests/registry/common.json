@@ -19768,6 +19768,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/pinpoint-3d-generic.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/pinpoint-purpose-scope.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

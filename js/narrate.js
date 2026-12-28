@@ -957,6 +957,8 @@ export function starsText(n) {
 
 /** A function found by the form of its code alone. It never names the value. */
 export function valueForm(d) {
+  if (d?.delegated) return pick('呼び出し先で保存された値を変更している可能性がある（何の値かは不明）',
+    'a function it calls may change a stored value (which value is unknown)');
   const how = d?.adds && d?.subtracts ? pick('増減している', 'adds to or subtracts from')
     : d?.adds ? pick('増やしている', 'adds to') : d?.subtracts ? pick('減らしている', 'subtracts from') : null;
   const what = how ? pick('受け取った量だけ保存された値を' + how + '（何の値かは不明）', 'it ' + how + ' a stored value by a given amount (which value is unknown)')
@@ -1004,6 +1006,8 @@ export function reasonText(r) {
         : pick('「' + trim(d.key, 28) + '」という名前で保存・送信される値を扱っている',
           'it uses the value that the program saves or sends as “' + trim(d.key, 28) + '”');
     case 'field-label':
+      if (d.delegated) return pick('呼び出し先が「' + trim(d.label, 28) + '」に関連する項目を変更している可能性がある（推定）',
+        'a function it calls may change a field associated with “' + trim(d.label, 28) + '” (inferred)');
       return d.keyed
         ? pick('「' + trim(d.label, 28) + '」という名前の値を計算して書き戻している',
           'it computes and stores the value named “' + trim(d.label, 28) + '”')

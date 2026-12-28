@@ -14,7 +14,7 @@ import { formatCandidateReason } from '../js/ui/panels/investigation.js';
 import { runAutoBatch } from '../js/core/wasm-auto-batch.js';
 import { autoFunctions } from '../js/analysis/auto-function-wasm.js';
 import { investigationServiceFor } from '../js/analysis/investigation-service.js';
-import { collectFieldLabels } from '../js/analysis/member-label-wasm.js';
+import { collectFieldLabels, MemberLabelIndex } from '../js/analysis/member-label-wasm.js';
 import { asksForAmount, quantitiesOf } from '../js/analysis/quantity-words.js';
 import { installSharedAppArtifacts } from '../js/analysis/shared-app-artifacts.js';
 import { Program, op } from './helpers/state-key-program.mjs';
@@ -153,6 +153,35 @@ test('REG-MEMBER-CONTEXT: a text in the function or its caller tells equal forms
   // The answer for one question must not leak into the next one.
   assert.deepEqual(order(await list()), order(equal));
   assert.deepEqual(order(await list('money')), order(money));
+});
+
+test('#10229 REG-MEMBER-CONTEXT: combined hints and edges fit scratch and mark only the affected question', () => {
+  // Each table fits on its own. The three together would request 8,401,568 bytes.
+  const index = new MemberLabelIndex({ ...program(p => p.fn('first', op.ret)), automatic:true });
+  index.starts = Array.from({ length:400000 }, (_, i) => i * 16);
+  for (let i = 0; i < index.starts.length; ++i) {
+    const at = index.forms.push();
+    index.forms.view.setUint32(at, i, true);
+    if (i >= 100000) continue;
+    const edge = index.edges.push();
+    index.edges.view.setUint32(edge, i, true);
+    index.edges.view.setUint32(edge + 4, i, true);
+    index.edges.view.setUint8(edge + 15, 2); // one recursive call
+  }
+  index.texts.push('Score');
+  const hints = Array.from({ length:25000 }, (_, i) => ({ function:i + 1, weight:1, called:true, text:0 }));
+  const cut = { any:false };
+  const list = index.lead(hints, cut);
+  assert.equal(list.length, LEADS);
+  assert.equal(list[0].addr, index.address(16));
+  assert.equal(list[0].detail.text, 'Score');
+  assert.equal(cut.any, true);
+  const next = { any:false };
+  const plain = index.lead([], next);
+  assert.equal(plain[0].addr, index.address(0));
+  assert.equal(plain[0].detail.text, undefined);
+  assert.equal(next.any, false);
+  assert.equal(index.complete, true);
 });
 
 test('hex_member_rank op 3 rejects a malformed block', () => {
