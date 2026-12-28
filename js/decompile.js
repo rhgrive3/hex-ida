@@ -641,7 +641,7 @@ function tryWasmDecompile(model, opts) {
     if (!wasmRes.userContextApplied) autoWasmRequired('user_context', 'native_overlay');
   }
   if (!wasmRes?.userContextApplied) wasmRes = wasmDecompileArm64Function(wasmArgs);
-  if (!wasmRes) return { result: null, fallbackReason: wasArm64DecompileRejected() ? 'wasm_rejected' : 'wasm_failed' };
+  if (!wasmRes) return { result: null, fallbackReason: 'wasm_rejected' };
   if (checkAbort()) {
     return {
       result: {
@@ -1080,7 +1080,9 @@ function decompileFast(model, opts) {
   // REG-ARM64-ENGINE-ONLY (tests/arm64-engine-policy.test.mjs): the product
   // app names the rejection and offers Assembly. The JavaScript renderer runs
   // on ARM64 only when somebody asks for it.
-  if (opts?.autoWasm || opts?.engineOnly) autoWasmRequired('decompile', fallbackReason);
+  if (opts?.autoWasm) autoWasmRequired('decompile', fallbackReason);
+  // An engine that trapped or never loaded says nothing about the function.
+  if (opts?.engineOnly) autoWasmRequired('decompile', fallbackReason === 'wasm_rejected' && !wasArm64DecompileRejected() ? 'wasm_failed' : fallbackReason);
   return { result: null, fallbackReason };
 }
 

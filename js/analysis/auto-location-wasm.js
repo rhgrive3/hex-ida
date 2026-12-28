@@ -209,10 +209,17 @@ function groupSites(send,sites,program,fields,className) {
   const keys=packed?.keys ?? siteKeys(send,sites,functions,shortlist), owners=[];
   const groups=shortlist ? keys : rankByOwner(send,keys,functions,fields,className,owners);
   const selected=shortlist ? ownersFor(send,fields,groups.map(g=>({addr:functions[g.idx]}))) : null;
+  // The counts say that a group writes. This is the first instruction that does.
+  // One address can appear as a load and again as a store.
+  const groupAt=new Map(), firstStore=new Array(groups.length).fill(null);
+  groups.forEach(({ids},i)=>{ for (const id of ids) groupAt.set(sites[id].addr,i); });
+  for (const {kind,addr} of sites) {
+    const i=kind==='load' ? undefined : groupAt.get(addr);
+    if (i!==undefined) firstStore[i]??=addr;
+  }
   return groups.map(({idx,ids,verdict,sameClass,subclass,stores,loads},i)=>({
     addr:functions[idx],owner:selected ? selected[i] : readOwner(owners[idx],verdict),first:sites[idx].addr,
-    // The group counts say that it writes; this is the instruction that does.
-    firstStore:sites[ids.find(id=>sites[id].kind!=='load')]?.addr ?? null,
+    firstStore:firstStore[i],
     addrs:ids.map(id=>sites[id].addr),sameClass,subclass,stores,loads,
   }));
 }
