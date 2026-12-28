@@ -1111,6 +1111,11 @@
       ]
     },
     {
+      "path": "tests/perf/fallback-guard.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/perf/large-binary-wo5.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

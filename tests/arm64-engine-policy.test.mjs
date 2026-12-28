@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { App } from '../js/app.js';
 import { installDemandDrivenAnalysis } from '../js/analysis/demand-driven-runtime.js';
+import { fieldAccessAcrossExecutableRegions } from '../js/analysis/field-access-artifact.js';
 import { engineRequired, requestUsesEngine } from '../js/core/hex-engine-bridge.js';
 
 const app0 = architecture => ({ engineOnly:true, store:{ get:key => key === 'architecture' ? architecture : null } });
@@ -162,4 +163,16 @@ test('REG-ARM64-ENGINE-ONLY: C++ receiver evidence does not select the JavaScrip
   const unit = await api.translationUnit(await api.snapshot(), [base], {});
   assert.match(unit.value.source, /return/);
   assert.equal(getFallbackCounts()['decompile_result:js'] || 0, before);
+});
+
+test('REG-ARM64-ENGINE-ONLY: the field screen asks the engine, and never reuses rows of the manual mode', async () => {
+  const seen = [];
+  const backend = { analysisEpoch:1, fieldAccess:params => { seen.push(params.autoWasm === true); return Promise.resolve({ results:[], complete:true }); } };
+  const region = { id:'c', exec:true, size:8n }, state = name => ({ ...app0(name), backend, codeRegion:() => region });
+  const open = (app, regions = [region]) => fieldAccessAcrossExecutableRegions({ ...app,
+    store:{ get:key => key === 'regions' ? regions : app.store.get(key) } }, 32, 4);
+  await open(state('x86_64'));
+  await open(state('arm64e'));
+  await open(state('arm64e'));
+  assert.deepEqual(seen, [false, true]);
 });

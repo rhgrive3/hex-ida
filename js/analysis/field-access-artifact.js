@@ -1,3 +1,5 @@
+import { engineRequired } from '../core/hex-engine-bridge.js';
+
 const CACHE = new WeakMap();
 
 function abortError(signal, fallback = 'Field-access search aborted') {
@@ -90,9 +92,9 @@ function validBackendResult(result) {
   return true;
 }
 
-function entryFor(backend, requestParams) {
+function entryFor(backend, requestParams, autoWasm) {
   const map = cacheFor(backend);
-  const key = artifactKey(requestParams);
+  const key = artifactKey(requestParams) + (autoWasm ? ':engine' : '');
   let entry = map.get(key);
   if (entry?.retired === true) {
     if (map.get(key) === entry) map.delete(key);
@@ -100,7 +102,7 @@ function entryFor(backend, requestParams) {
   }
   if (entry) return entry;
 
-  const request = backend.fieldAccess(requestParams);
+  const request = backend.fieldAccess(autoWasm ? { ...requestParams, autoWasm } : requestParams);
   entry = { request, waiters:0, result:null, promise:null, retired:false, retire:null };
   entry.retire = () => {
     if (entry.retired) return;
@@ -136,11 +138,11 @@ function entryFor(backend, requestParams) {
   return entry;
 }
 
-export function fieldAccessRegion(backend, region, offset, size, { signal } = {}) {
+export function fieldAccessRegion(backend, region, offset, size, { signal, autoWasm = false } = {}) {
   if (!backend || region?.id == null || region.id === '') return Promise.resolve({ regionId:region?.id || null, results:[], complete:false, reason:'field-access-unavailable' });
   if (signal?.aborted) return Promise.reject(abortError(signal));
   const requestParams = canonicalRequest(region, offset, size);
-  const entry = entryFor(backend, requestParams);
+  const entry = entryFor(backend, requestParams, autoWasm);
   if (entry.result) return Promise.resolve(entry.result);
   entry.waiters++;
 
@@ -210,6 +212,7 @@ export async function fieldAccessAcrossExecutableRegions(app, offset, size, {
   const currentId = app?.codeRegion?.()?.id;
   regions.sort((a, b) => Number(b.id === currentId) - Number(a.id === currentId));
 
+  const autoWasm = engineRequired(app);
   const parts = new Map();
   const completedIds = new Set();
   const publish = () => {
@@ -217,7 +220,7 @@ export async function fieldAccessAcrossExecutableRegions(app, offset, size, {
   };
   const runOne = async (region) => {
     if (signal?.aborted) throw abortError(signal);
-    const part = await fieldAccessRegion(app.backend, region, offset, size, { signal });
+    const part = await fieldAccessRegion(app.backend, region, offset, size, { signal, autoWasm });
     parts.set(region.id, part);
     completedIds.add(region.id);
     publish();

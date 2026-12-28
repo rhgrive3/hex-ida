@@ -1828,7 +1828,10 @@ export class Backend {
     });
   }
 
-  fieldAccess(params, onProgress) { return this.call('fieldAccess', params, null, onProgress); }
+  fieldAccess(params, onProgress) {
+    const request = this.call('fieldAccess', params, null, onProgress);
+    return params?.autoWasm ? restoreAutoWasmError(request, request, 'fieldAccess', 'フィールド参照解析用 WASM モジュールを実行できませんでした。ページを再読み込みして再試行してください。') : request;
+  }
 
   valueShapes(regionId, onProgress, autoWasm = false) {
     if (this.disposed) return rejectedDisposedRequest();
