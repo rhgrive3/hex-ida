@@ -289,3 +289,29 @@ test('table-only xrefs page independently of the code index in both runtimes', a
     assert.equal(scans, 1);
   }
 });
+
+// PR #10217: the optional Mach-O pointer scan can fail after code sites were read.
+test('a failed pointer scan preserves partial code xrefs without hiding cancellation or stale snapshots', async () => {
+  for (const demand of [false, true]) {
+    const scan = scanFor({ calls:[0x1100n], refs:[0x1110n] });
+    const app = appForScan(scan, false);
+    app.ensureProgram = async () => baseProgram(scan, false);
+    app.backend.dataReferencesTo = async () => { throw new Error('AUTO_WASM_REQUIRED'); };
+    const api = demand ? installDemandDrivenAnalysis(app) : new AnalysisQueryAPI(createAppAnalysisQueryAdapter(app));
+    const snapshot = await api.snapshot();
+    const mixed = await api.xrefs(snapshot, TARGET);
+    assert.deepEqual(mixed.value.map(row => row.site), [0x1100n, 0x1110n]);
+    assert.equal(mixed.completeness, 'partial');
+    assert.equal(mixed.status.reason, 'data-references-unavailable');
+    const tables = await api.xrefs(snapshot, TARGET, { dataPointersOnly:true });
+    assert.equal(tables.completeness, 'unsupported');
+    assert.deepEqual(tables.value, []);
+    for (const name of ['AbortError', 'AnalysisSnapshotStaleError']) {
+      const error = Object.assign(new Error(name), { name });
+      app.backend.dataReferencesTo = async () => { throw error; };
+      for (const dataPointersOnly of [true, false]) {
+        await assert.rejects(api.xrefs(snapshot, TARGET, { dataPointersOnly }, { retryOnStale:false }), error);
+      }
+    }
+  }
+});

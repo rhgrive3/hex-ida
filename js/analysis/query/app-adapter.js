@@ -1356,15 +1356,28 @@ function pageOf(page = {}) {
 export async function programXrefRows(app, program, address, cap, signal) {
   const refs = program.refSitesTo?.(address, 1n, cap) || [];
   const calls = program.callSitesTo?.(address, cap) || [];
-  const pointers = await app.backend?.dataReferencesTo?.(address, app.store?.get?.('sliceIndex'), cap, signal);
+  // PR #10217: a failed Mach-O pointer scan (e.g. AUTO_WASM_REQUIRED)
+  // must leave existing code references visible, explicitly incomplete.
+  let pointers = null;
+  let pointerScanFailed = false;
+  try {
+    pointers = await app.backend?.dataReferencesTo?.(address, app.store?.get?.('sliceIndex'), cap, signal);
+  } catch (error) {
+    throwIfAborted(signal);
+    if (error?.name === 'AbortError' || error?.stale || error?.name === 'AnalysisSnapshotStaleError' ||
+        error?.code === 'analysis-snapshot-stale' || error?.code === 'ANALYSIS_SNAPSHOT_STALE') throw error;
+    pointerScanFailed = true;
+    recordFallback('app-adapter:data-references-unavailable');
+  }
   const rows = [
     ...Array.from(refs, x => ({ kind:'reference', site:x.site, target:x.target, refKind:x.kind ?? null })),
     ...Array.from(calls, x => ({ kind:'call', site:x.site, target:address, caller:x.caller ?? null })),
     ...Array.from(pointers?.sites || [], site => ({ kind:'data-pointer', site, target:address })),
   ].sort((a,b) => BigInt(a.site) < BigInt(b.site) ? -1 : BigInt(a.site) > BigInt(b.site) ? 1 : 0);
   const queryLimited = refs.queryLimited === true || calls.queryLimited === true || pointers?.queryLimited === true;
-  const complete = refs.complete !== false && calls.complete !== false && pointers?.complete !== false && !queryLimited;
+  const complete = !pointerScanFailed && refs.complete !== false && calls.complete !== false && pointers?.complete !== false && !queryLimited;
   const reason = refs.incompleteReason ?? calls.incompleteReason ?? (queryLimited ? 'query-limit'
+    : pointerScanFailed ? 'data-references-unavailable'
     : pointers?.complete === false ? 'data-references-incomplete' : null);
   return { rows, queryLimited, complete, reason, pointersAvailable:pointers != null };
 }
