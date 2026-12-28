@@ -603,6 +603,8 @@ function indexSummary(app) {
     }
     if (staged.overviewRunning) {
       rows.push({ title: text('自動解析', 'Automatic analysis'), meta: text('実行中…', 'Running…') });
+    } else if (staged.overviewFailed && !app.autoReport) {
+      rows.push({ title: text('自動解析', 'Automatic analysis'), meta: text('失敗（再実行できます）', 'Failed (you can run it again)') });
     }
     const file = app.store?.get?.('fileInfo');
     const architecture = app.store?.get?.('architecture');
@@ -997,7 +999,6 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       const n = groups.main.length;
       if (n) s.heading.replaceChildren(text('解析結果', 'Findings') + ' ', h('span', 'ui-result-count', text(n + '件', String(n))));
       else s.heading.textContent = text('未確認の候補', 'Unverified leads');
-      if (n) appendRows(host, groups.main, n <= 12);
       // REG-AUTO-TIMEOUT (workbench-columns.browser.mjs): a partial
       // report can still contain usable rows. Keep them and offer the
       // same retry as an empty partial report.
@@ -1008,17 +1009,39 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         }));
         host.append(notice);
       }
-      for (const [key, label] of reportSections(text)) {
+      const sections = reportSections(text).filter(([key]) => groups[key].length).map(([key, label]) => {
         const items = groups[key];
-        if (!items.length) continue;
         const more = h('details', 'auto-secondary');
-        more.append(h('summary', '', label + ' (' + items.length + ')'));
-        more.addEventListener('toggle', () => {
-          if (!disposed && more.open && more.childElementCount === 1) appendRows(more, items);
-        });
-        host.append(more);
+        const summary = h('summary', '', label + ' (' + items.length + ')');
+        more.append(summary);
+        const open = () => {
+          more.open = true;
+          if (more.childElementCount === 1) appendRows(more, items);
+        };
+        more.addEventListener('toggle', () => { if (!disposed && more.open) open(); });
+        return { key, label, count:items.length, more, summary, open };
+      });
+      // REG-RESULT-SECTIONS (tests/ui/workbench-columns.browser.mjs): one
+      // BattleCats finding fills a wide window, so its 19 other goals sat
+      // below the fold with nothing on screen pointing at them. YWP has no
+      // finding, and its page was only a list of closed sections.
+      if (n && sections.length) {
+        const jump = h('div', 'ui-result-jump');
+        for (const part of sections) {
+          jump.append(uiButton(part.label + ' ' + part.count, {
+            cls:'ui-secondary-action',
+            onClick:() => {
+              part.open();
+              part.summary.focus({ preventScroll:true });
+              part.more.scrollIntoView({ block:'start' });
+            },
+          }));
+        }
+        host.append(jump);
       }
-      host.append(index.root);
+      if (n) appendRows(host, groups.main, n <= 12);
+      host.append(...sections.map(part => part.more), index.root);
+      if (!n && sections[0]?.key === 'candidates') sections[0].open();
     } catch (error) {
       if (isCurrentLoad()) {
         if (isBinaryUnboundError(error) || !app.store?.get?.('fileInfo')) host.replaceChildren(renderBinaryUnboundCard(app));

@@ -170,6 +170,36 @@ async function findings() {
       await page.goForward();
       await page.waitForURL(code);
     });
+    await check(`${name}: REG-RESULT-SECTIONS: folded leads are named on the first screen and open from there`, async () => {
+      await go(page, '/results?sections');
+      const results = page.locator('[data-screen="results"]');
+      const jump = results.locator('.ui-result-jump button').filter({ hasText: '参照元が未確認の手がかり 1' });
+      await jump.waitFor();
+      const box = await jump.boundingBox();
+      assert.ok(box.y >= 0 && box.y + box.height <= height, JSON.stringify(box));
+      const section = results.locator('details.auto-secondary');
+      assert.equal(await section.evaluate((el) => el.open), false);
+      await jump.click();
+      const row = section.locator('button.ui-list-row');
+      await row.waitFor();
+      assert.equal(await row.count(), 1);
+      const at = await row.boundingBox();
+      assert.ok(at.y >= 0 && at.y + at.height <= height, JSON.stringify(at));
+      // Without a supported finding the candidates are the result.
+      await page.evaluate(() => {
+        const app = window.__app;
+        window.__savedReport = app.autoReport;
+        const { goals, strings } = app.autoReport.report;
+        const lead = (p) => ({ goal: p.goal, kind: p.kind, top: null, verdict: 'ambiguous', candidates: [] });
+        app.autoReport = { ...app.autoReport, report: { ...app.autoReport.report, strings,
+          goals: goals.map(lead), pinned: [], confirmed: [] } };
+      });
+      await go(page, '/results?leads');
+      await results.locator('details.auto-secondary[open] button.ui-list-row').first().waitFor();
+      assert.equal(await results.locator('.ui-result-jump').count(), 0);
+      assert.equal(await results.locator('details.auto-secondary[open]').count(), 1);
+      await page.evaluate(() => { window.__app.autoReport = window.__savedReport; });
+    });
     await check(`${name}: REG-FINDING-TO-CODE: a field whose code was not read yet leads to its uses`, async () => {
       await page.evaluate(() => {
         const top = window.__app.autoReport.report.pinned.find((p) => p.goal?.id === 'hp').top;

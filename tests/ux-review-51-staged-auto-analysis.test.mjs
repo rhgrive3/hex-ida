@@ -1559,6 +1559,24 @@ test('REG-RESULTS-COMPLETENESS: indexStrings drains partial cache via completeSc
   assert.equal(observedOverviewRunning, true);
   assert.equal(finalStaged.overviewRunning, false);
 
+  assert.equal(finalStaged.overviewFailed, false);
+
+  // REG-OVERVIEW-FAILURE: a failed overview keeps every index and is
+  // visible. A rerun clears it, and a stop for another file is no failure.
+  const rerun = async run => {
+    const retry = app._buildV6AutoProviders(1, 0);
+    retry.runAutoOverview = run;
+    retry.cachedStagedAnalysis = null;
+    app.v6.onBinaryReady(app._currentDeltaFingerprint(), retry);
+    return waitForIndexes(app.v6);
+  };
+  const failed = await rerun(async () => { throw Object.assign(new Error('auto_merge_calls'), { code: 'AUTO_WASM_REQUIRED' }); });
+  assert.equal(failed.overviewFailed, true);
+  assert.equal(failed.overviewRunning, false);
+  assert.equal(failed.status, 'done');
+  assert.equal(failed.recoveredNamesSummary.named, 2);
+  assert.equal((await rerun(async () => ({ ready: true }))).overviewFailed, false);
+
   // Sample sessions must keep overview manual (sampleOpen === true).
   app.sampleOpen = true;
   app.autoReport = null;
