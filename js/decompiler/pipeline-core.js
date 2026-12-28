@@ -44,7 +44,7 @@ import { readSemanticStoreLineHistory, readSemanticStoreRenderHistory,
   readSemanticConditionalRegions, readSemanticLocalDeclaration,
   readSemanticOrderedMaterializations, readSemanticStoreCompoundAdmission, readSemanticPhiNames,
   readUnresolvedPhiDisposition, opaquePhiPlaceholder,
-  buildCallResultMap, isSameCallReturnFamily, isCallClobberedValue, memoryElementType } from './semantic-core.js';
+  buildCallResultMap, isSameCallReturnFamily, isCallClobberedValue, memoryElementType, floatOfNormalBits } from './semantic-core.js';
 import { buildNZCVConditionExpression } from './flag-semantics.js';
 import { readProjectedMemoryOperandTransition, projectedMemoryOperandTransitionExpected,
   projectedConstantTransitionCandidate, projectedConstantTransitionExpected,
@@ -2239,7 +2239,9 @@ function buildValueRaw(v, state, flags = {}) {
     || (typeof v.float === 'number' && v.const == null)
     || (d?.op === 'const' && (d.extra?.constKind === 'float' || d.extra?.floatConst != null || typeof d.extra?.float === 'number' || d.extra?.float === true));
   if (d?.extra?.scalarFpKnownBits && [32, 64].includes(v.bits) && typeof v.const === 'bigint') {
-    out = expr.intrinsic(`__hex_u${v.bits}_to_f${v.bits}`, [constNode(v)], v.bits, null, origin(d, v), { floating:true });
+    const n = floatOfNormalBits(v.const, v.bits);
+    out = n != null ? expr.floatConstant(n, v.bits, origin(d, v))
+      : expr.intrinsic(`__hex_u${v.bits}_to_f${v.bits}`, [constNode(v)], v.bits, null, origin(d, v), { floating:true });
   }
   if (!out && isFloatConst && valFloatConst != null) {
     const selected = constantValueSelection(v, state);

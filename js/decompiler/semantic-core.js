@@ -1323,6 +1323,15 @@ function formatFloatConst(v, bits = 64) {
   return Number(bits || 64) <= 32 ? text + 'f' : text;
 }
 
+// The number a scalar FP register holds, when a short literal has exactly these
+// bits: 0x42c80000 is 100.0f. Null for NaN, infinity and subnormals (often raw data).
+export function floatOfNormalBits(raw, bits) {
+  const view = new DataView(new ArrayBuffer(8));
+  view.setBigUint64(0, BigInt.asUintN(bits, raw) << BigInt(64 - bits));
+  const n = bits === 32 ? view.getFloat32(0) : view.getFloat64(0);
+  return n === 0 || (Number.isFinite(n) && Math.abs(n) >= (bits === 32 ? 2 ** -126 : 2 ** -1022)) ? n : null;
+}
+
 function floatConstValueOf(value) {
   if (!value) return null;
   if (value.floatConst != null) return value.floatConst;
@@ -3262,7 +3271,9 @@ function renderValueText(value, ctx, flags) {
   if (flags.asBase && isReceiverAlias(value, cxxRec, ctx)) out = initialValueForm(ctx, 'cxx-this-receiver', 'this');
   if (!out && value.def?.extra?.scalarFpKnownBits && [32, 64].includes(value.bits) && typeof value.const === 'bigint') {
     const bits = value.bits;
-    out = initialValueForm(ctx, 'scalar-fp-bitcopy-constant', `__hex_u${bits}_to_f${bits}(${formatConst(value.const, bits, false)})`);
+    const n = floatOfNormalBits(value.const, bits);
+    out = initialValueForm(ctx, 'scalar-fp-bitcopy-constant', n != null ? formatFloatConst(n, bits)
+      : `__hex_u${bits}_to_f${bits}(${formatConst(value.const, bits, false)})`);
   }
   const floatConstVal = floatConstValueOf(value);
   if (!out && floatConstVal != null) {
@@ -3292,8 +3303,11 @@ function renderValueText(value, ctx, flags) {
         : formatConst(value.const ?? d.extra?.value ?? 0n, value.bits, value.signed ?? null));
     } else if (d.op === OP.MOV) {
       const operand = renderValue(valueOf(d.args?.[0]), ctx, flags.suppressRodataString ? { suppressRodataString: true } : {});
-      const scalarView = d.extra?.scalarVectorView && d.extra.scalarFpBitcopy === 'toFloat' && [32, 64].includes(d.bits);
-      out = initialValueForm(ctx, 'mov-operand', scalarView ? `__hex_u${d.bits}_to_f${d.bits}(${operand})` : operand);
+      // REG-FMOV-BITS (#10223): FMOV between Wn/Xn and Sn/Dn keeps the bits. Printing
+      // only the operand turned `(x | 0x3f800000) - 1.0f` into an integer conversion.
+      const [from, to] = d.extra?.scalarFpBitcopy === 'toFloat' ? ['u', 'f'] : ['f', 'u'];
+      const bitcopy = d.extra?.scalarFpBitcopy && [32, 64].includes(d.bits);
+      out = initialValueForm(ctx, 'mov-operand', bitcopy ? `__hex_${from}${d.bits}_to_${to}${d.bits}(${operand})` : operand);
     }
     else if (d.op === OP.BIN) {
       let foldedText = null;

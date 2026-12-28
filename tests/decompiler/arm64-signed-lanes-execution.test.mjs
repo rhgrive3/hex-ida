@@ -307,6 +307,8 @@ for (const optimized of [false,true]) test('constant scalar FMOVs preserve their
     ['d_convert','mov x3,#17\nscvtf d7,x3\nstr d7,[x0]',0x4031000000000000n],
     ['d_raw_copy','mov x3,#17\nfmov d7,x3\nfmov x4,d7\nstr x4,[x0]',17n],
     ['d_compare','movz x3,#0x8000,lsl #48\nfmov d7,x3\nfcmp d7,#0.0\ncset w4,eq\nstr w4,[x0]',sentinel|1n],
+    // x = bits of 1.5f: (1.5 - 1) * 100. The FP reads sit in a condition too.
+    ['s_runtime','mov w3,#0x400000\nstr w3,[x0]\nldr w4,[x0]\norr w4,w4,#0x3f800000\nfmov s7,w4\nfmov s6,#-1.0\nfadd s7,s7,s6\nmovz w5,#0x42c8,lsl #16\nfmov s6,w5\nfmul s7,s7,s6\nfmov s5,#30.0\nfcmp s7,s5\ncset w4,gt\nstr w4,[x0]\nstr s7,[x0,#4]',0x4248000000000001n],
     ['d_add','movz x3,#0x3ff8,lsl #48\nfmov d7,x3\nfadd d5,d7,d7\nstr d5,[x0]',0x4008000000000000n],
   ];
   const functions=[],checks=[];
