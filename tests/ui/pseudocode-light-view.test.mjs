@@ -614,6 +614,87 @@ test('#10201 a goal jump opens a declaration in a later render chunk without los
   } finally { restore(); }
 });
 
+test('REG-MULTI-BLOCK-DECL-FOLD: folds stmt-tagged and blank-separated top-of-body declarations while leaving executable code visible', () => {
+  const restore = installFakeDom();
+  try {
+    const header = { kind: 'sig', text: 'uint64_t -[AppController application:didFinishLaunchingWithOptions:](uint64_t self, uint64_t _cmd, uint64_t a3, uint64_t a4)' };
+    const brace = { kind: 'ctrl', text: '{' };
+    const firstBlock = Array.from({ length: 18 }, (_, i) => ({
+      kind: 'decl', indent: 1, text: `uint64_t v${i * 5 + 1}, v${i * 5 + 2}, v${i * 5 + 3}, v${i * 5 + 4}, v${i * 5 + 5};`,
+    }));
+    const stmtDecls = [
+      { kind: 'stmt', indent: 1, text: 'void* v86;' },
+      { kind: 'stmt', indent: 1, text: 'void *v87;' },
+      { kind: 'stmt', indent: 1, text: 'bool v88;' },
+      { kind: 'stmt', indent: 1, text: 'unsigned __int128 v89;' },
+      { kind: 'stmt', indent: 1, text: 'hex_vec128_t v90;' },
+      { kind: 'stmt', indent: 1, text: 'uint8_t __hex_stack_frame[128] = {0};' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t sp = (uintptr_t)&__hex_stack_frame[128];' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t v91, v92; // [sp+0x20]' },
+      { kind: 'stmt', indent: 1, text: 'unsigned v93 = 0, v94 = 0;' },
+      { kind: 'stmt', indent: 1, text: '_Alignas(16) uint8_t buf[32];' },
+      { kind: 'stmt', indent: 1, text: 'const uint64_t * const v95 = 0;' },
+      { kind: 'stmt', indent: 1, text: 'struct Foo v96;' },
+    ];
+    const separator = [
+      { kind: 'blank', indent: 0, text: '' },
+      { kind: 'comment', indent: 1, text: '// spilled locals' },
+    ];
+    const secondBlock = Array.from({ length: 12 }, (_, i) => ({
+      kind: 'decl', indent: 1, text: `uint32_t v${100 + i * 2}, v${101 + i * 2};`,
+    }));
+    const trailingBlank = { kind: 'blank', indent: 0, text: '' };
+    const firstExec = { kind: 'stmt', indent: 1, text: 'uint64_t s = [a4 absoluteString];' };
+    const rest = [
+      { kind: 'stmt', indent: 1, text: 'return s;' },
+      { kind: 'ctrl', indent: 0, text: '}' },
+    ];
+    const expectedFolded = firstBlock.length + stmtDecls.length + separator.length + secondBlock.length;
+    const view = createDecompilerProvenanceView({
+      value: { lines: [header, brace, ...firstBlock, ...stmtDecls, ...separator, ...secondBlock, trailingBlank, firstExec, ...rest] },
+    }, { cleanView: false, idaStyle: false, lineNotes: false });
+    const group = view.code.querySelector('.ui-local-decls');
+    const toggle = view.code.querySelector('.ui-decl-fold');
+    assert.ok(group && toggle);
+    assert.equal(group.hidden, true);
+    assert.equal(group.children.length, expectedFolded);
+    assert.equal(toggle.style.counterIncrement, `hex-line ${expectedFolded}`);
+    // Trailing blank line and first executable ObjC send stay outside the fold.
+    const outsideTexts = view.code.children.filter((el) => el !== toggle && el !== group).map((el) => el.textContent.trim());
+    assert.ok(outsideTexts.includes(firstExec.text), 'ObjC call initializer must remain visible');
+    assert.equal(outsideTexts.some((t) => t.includes('v86') || t.includes('v100')), false, 'all declaration blocks must be folded');
+    assert.equal(view.code.textContent, view.getCompilableText());
+    view.destroy();
+
+    // Negative controls: executable initializers, binary multiplication, forward tags,
+    // leading warning comments, and <10 declarations + blank lines must not be folded.
+    const nineDecls = Array.from({ length: 9 }, (_, i) => ({ kind: 'decl', indent: 1, text: `uint64_t a_${i};` }));
+    for (const nonDecl of [
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = [a4 absoluteString];' },
+      { kind: 'stmt', indent: 1, text: 'id x = (id)[a4 absoluteString];' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = helper(a3);' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = *a3;' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = *(uint64_t *)(a3 + 8);' },
+      { kind: 'stmt', indent: 1, text: 'a * b;' },
+      { kind: 'stmt', indent: 1, text: 'struct Foo;' },
+      { kind: 'blank', indent: 0, text: '' },
+    ]) {
+      const neg = createDecompilerProvenanceView({
+        value: { lines: [header, brace, ...nineDecls, nonDecl, { kind: 'stmt', indent: 1, text: 'return 0;' }, { kind: 'ctrl', text: '}' }] },
+      }, { cleanView: false, idaStyle: false, lineNotes: false });
+      assert.equal(neg.code.querySelector('.ui-decl-fold'), null, `must not fold across ${JSON.stringify(nonDecl.text)}`);
+      neg.destroy();
+    }
+
+    // A leading warning comment before declarations must not be hidden inside the fold.
+    const warn = createDecompilerProvenanceView({
+      value: { lines: [header, brace, { kind: 'comment', indent: 1, text: '/* unresolved SIMD argument */' }, ...firstBlock, firstExec, ...rest] },
+    }, { cleanView: false, idaStyle: false, lineNotes: false });
+    assert.equal(warn.code.querySelector('.ui-decl-fold'), null, 'leading body comment before decls stays visible');
+    warn.destroy();
+  } finally { restore(); }
+});
+
 test('reading syntax keeps width, signedness, evaluation order and ambiguous C expressions', async () => {
   const { readingLine } = await import('../../js/decompiler/reading-view.js');
   assert.equal(readingLine('void reset(void)', true), 'function reset(): void');

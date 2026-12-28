@@ -3132,6 +3132,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
             bar.style.setProperty('--extent', Math.min(100, Math.log2(Number(span) + 1) * 6) + '%');
             const label = (estimated ? '~' : '') + span.toLocaleString() + ' B';
             row.querySelector('.ui-list-row-main')?.append(bar, h('span', 'nt-size mono', label));
+          } else if (sortMode === 'size') {
+            row.querySelector('.ui-list-row-main')?.append(h('span', 'nt-size', text('サイズ未確定', 'Size unknown')));
           }
           return row;
         }, hiddenCount ? text(`ライブラリに ${hiddenCount.toLocaleString()} 件あります。`, `${hiddenCount.toLocaleString()} matches are in libraries.`) : text('関数名がまだ復元されていない可能性があります。', 'Function names may not be recovered yet.'),
