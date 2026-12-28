@@ -1,6 +1,6 @@
 // @ts-check
 import { requireAutoBatch, autoWasmRequired } from '../core/wasm-auto-batch.js';
-import { GOALS, lookupForAutoGoal } from '../goals.js';
+import { lookupForAutoGoal } from '../goals.js';
 import { rankDictionary } from '../rank.js';
 import { evidence } from '../evidence.js';
 import { WorkBudget } from '../platform/work-budget.js';
@@ -316,8 +316,9 @@ function mergeFunctions(api,o,goal,shapes,rtti,stringsByFunc,candidates,byKey) {
   attachOwners(pending);
 }
 export function autoFunctions(o, goal, ranked) {
-  const dict = rankDictionary(), column = GOALS.findIndex(g => g.id === goal.id);
-  const lookup = lookupForAutoGoal(goal) || automaticLookups(dict).forGoal(goal);
+  // A bound goal brings its own dictionary, with the typed words of a request.
+  const lookup = lookupForAutoGoal(goal) || automaticLookups(rankDictionary()).forGoal(goal);
+  const dict = lookup.dictionary, column = lookup.column-1;
   const flags = goalFlags(goal,o.program,presetScopeLexicon.values.has(goal.id));
   const rawTotal = Number(o.functionCount || o.symbols?.functionCount || 2000);
   const names = new Map([[null,{flags:1,length:0}]]);

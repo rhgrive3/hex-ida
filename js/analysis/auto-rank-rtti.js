@@ -1,5 +1,5 @@
 // @ts-check
-import { GOALS, goalFromPreset, matchText as stockMatchText } from '../goals.js';
+import { GOALS, goalFromPreset, lookupForAutoGoal, matchText as stockMatchText } from '../goals.js';
 import { autoVendorBatch, vendorOf as stockVendorOf, vendorConflicts as stockVendorConflicts } from '../vendors.js';
 import { presetScopeLexicon } from '../purpose-scope.js';
 import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
@@ -17,6 +17,18 @@ function addQuery(rules, {goal, matchText, vendorOf, vendorConflicts}) {
       (typeof vendorOf === 'function' && vendorOf !== stockVendorOf) ||
       (typeof vendorConflicts === 'function' && vendorConflicts !== stockVendorConflicts)) {
     autoWasmRequired('auto_rank_rtti', 'custom_scorer');
+  }
+  // REG-QUERY-RTTI (tests/wasm-query-field.test.mjs). A bound request already
+  // holds its words, quoted labels and exclusions in its own dictionary.
+  const bound = typeof matchText === 'function' ? lookupForAutoGoal(goal)?.dictionary : null;
+  if (bound) {
+    for (const text of [goal.text, goal.raw]) if (typeof text === 'string' && text) rules.push([14, 0, text]);
+    if (typeof goal.id === 'string' && goal.id !== 'free') rules.push([15, 0, goal.id]);
+    for (const term of [goal.words, goal.terms, goal.extraTerms].flatMap(list => Array.isArray(list) ? list : [])) {
+      const word = typeof term === 'string' ? term : term?.word;
+      if (typeof word === 'string' && word) rules.push([15, 0, word]);
+    }
+    return {base:bound, columnId:0, mode:23};
   }
   const free = goal.id === 'free';
   const id = free ? GOALS.length : GOALS.findIndex(g => g.id === goal.id);
@@ -46,6 +58,7 @@ function addQuery(rules, {goal, matchText, vendorOf, vendorConflicts}) {
 }
 
 function hitColumn(columns, id) {
+  if (columns.size === 1) return columns.values().next().value;
   const column = columns.get(id === GOALS.length ? 'free' : GOALS[id]?.id);
   if (!column) autoWasmRequired('auto_rank_rtti', 'hex_auto_rank_text');
   return column;
@@ -54,7 +67,7 @@ function hitColumn(columns, id) {
 export function prepareAutoRtti(cxx, checks, query = null) {
   const rules = checks.slice(0, 3).map((re,i) => [9, i, re]);
   const columns = new Map();
-  const {mode, columnId} = query ? addQuery(rules, query) : {mode:12, columnId:0};
+  const {mode, columnId, base = rankDictionary()} = query ? addQuery(rules, query) : {mode:12, columnId:0};
   if (query) {
     columns.set(query.goal.id, {matches:new Map(), owners:new Map()});
   } else {
@@ -63,7 +76,7 @@ export function prepareAutoRtti(cxx, checks, query = null) {
       columns.set(g.id, {matches:new Map(), owners:new Map()});
     });
   }
-  const base = rankDictionary(), extras = encodeLexicon(rules);
+  const extras = encodeLexicon(rules);
   const dict = new Uint16Array(base.length + extras.length);
   dict.set(base);
   dict.set(extras, base.length);

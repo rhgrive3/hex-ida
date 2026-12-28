@@ -286,7 +286,7 @@ export function scoreMachine(flags, limit) {
     const data = new DataView(state.buffer, row.id * 64, 64);
     return {score:data.getFloat64(8, true), confidence:data.getFloat64(16, true),
       flags:data.getUint32(24, true), stars:data.getUint32(32, true), group:data.getUint32(36, true),
-      orderOnly:data.getUint32(56, true)};
+      orderOnly:data.getUint16(56, true)};
   }
   return {rows, byAddr, candidate, execute, read};
 }

@@ -11,11 +11,11 @@ const MAX_SLOTS_PER_VTABLE = 256;
 // whole overview or read executable bytes to discover these data pointers.
 /**
  * @param {any} app
- * @param {{signal?: AbortSignal, symbols?: object}} [options]
+ * @param {{signal?: AbortSignal, symbols?: object, autoWasm?: boolean}} [options]
  */
-export async function collectInvestigationRtti(app, { signal, symbols } = {}) {
+export async function collectInvestigationRtti(app, { signal, symbols, autoWasm = false } = {}) {
   signal?.throwIfAborted();
-  const input = await buildWasmAnalysisInputs(app, { rttiOnly:true, signal });
+  const input = await buildWasmAnalysisInputs(app, { rttiOnly:true, signal, autoWasm });
   signal?.throwIfAborted();
   const sections = input.dataSections ?? [
     { name:'data', bytes:app.dataBytes, va:app.dataVa, scanVtables:true },
@@ -41,7 +41,7 @@ export async function collectInvestigationRtti(app, { signal, symbols } = {}) {
       const va = section.va == null ? null : BigInt(section.va);
       const result = scanVtables(bytes, {
         textLo, textHi, ptrSize, imageBase:input.imageBase, dataVa:va,
-        maxOut:MAX_VTABLES - vtables.length,
+        maxOut:MAX_VTABLES - vtables.length, autoWasm,
       });
       truncated ||= result.truncated;
       scannedSections.push({ ...section, bytes, va });
@@ -57,7 +57,7 @@ export async function collectInvestigationRtti(app, { signal, symbols } = {}) {
   const rtti = vtables.length ? /** @type {any} */ (resolveStrippedCxxRtti({
     vtables, image:/** @type {{rttiImage?: object|null}} */ (input).rttiImage ?? input.image, sections:scannedSections, symbols,
     imageBase:input.imageBase, pointerFormat:input.pointerFormat, textLo, textHi, ptrSize,
-    maxClasses:MAX_CLASSES, maxSlotsPerVtable:MAX_SLOTS_PER_VTABLE,
+    maxClasses:MAX_CLASSES, maxSlotsPerVtable:MAX_SLOTS_PER_VTABLE, autoWasm,
   })) : null;
   signal?.throwIfAborted();
   return { rtti, unavailable:scannedSections.length === 0, truncated:truncated || rtti?.truncated === true };

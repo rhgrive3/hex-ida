@@ -1,3 +1,4 @@
+import { requestUsesEngine } from '../core/hex-engine-bridge.js';
 import { AnalysisQueryAPI } from './query/api.js';
 import { interactiveQuery } from './interactive-priority.js';
 import { waitForAppDependency } from './producer-wait.js';
@@ -548,7 +549,7 @@ function installCancellableFunctionDiscovery(app) {
       if (!unique.length) return symbols;
       const regionSetKey = unique.map((item) => item.id).join('|');
       const discoveryKey = `${epoch}:${artifact}:${regionSetKey}`;
-      const autoWasm = options.autoWasm === true;
+      const autoWasm = requestUsesEngine(app, options);
       // REG-DISCOVERY-PRIORITY (#10211, interactive-graph.test.mjs):
       // automatic foreground discovery also uses WASM. Only a background
       // producer should park its discovery and coverage pages.
@@ -785,7 +786,7 @@ function installDemandQueryAPI(app, recognitionVersion) {
     // Calls must not join the background scan it just paused. Automatic
     // queries also cannot reuse a manual producer that may have run in JS.
     const background = options.priority === 'background';
-    const autoWasm = options.autoWasm === true;
+    const autoWasm = requestUsesEngine(app, options);
     const key = JSON.stringify([epoch, demandArtifactIdentity(app), region.id, architecture, profile, background, autoWasm]);
     let entry = regionScans.get(key);
     if (entry?.cancelled) entry = null;
@@ -829,7 +830,7 @@ function installDemandQueryAPI(app, recognitionVersion) {
     const primaryRegion = target ?? local[0];
     const scannedRegionIds = local.map((r) => r.id);
     const unscannedRegionIds = unscanned.map((r) => r.id);
-    const cacheKey = JSON.stringify([epoch, artifact, symbolGen, symbolsRef, architecture, kind, primaryRegion.id, scannedRegionIds, unscannedRegionIds, options.autoWasm === true]);
+    const cacheKey = JSON.stringify([epoch, artifact, symbolGen, symbolsRef, architecture, kind, primaryRegion.id, scannedRegionIds, unscannedRegionIds, requestUsesEngine(app, options)]);
     const cached = localProgramCache.get(cacheKey);
     if (cached) {
       localProgramCache.delete(cacheKey);
@@ -926,7 +927,7 @@ function installDemandQueryAPI(app, recognitionVersion) {
       // or waiting for a whole-file scan. Keep local scanning during indexing.
       const graph = app.__sharedAppArtifactsVersion && app.program?.graphCompleteness;
       const current = graph?.callsComplete && graph.refsComplete
-        ? await app.ensureProgram({ cachedOnly:true, signal:options.signal, autoWasm:options.autoWasm })
+        ? await app.ensureProgram({ cachedOnly:true, signal:options.signal, autoWasm:requestUsesEngine(app, options) })
         : null;
       const useCurrent = current != null && current === app.program;
       const { program, reason, scannedRegionIds, unscannedRegionIds } = useCurrent

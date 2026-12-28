@@ -2,6 +2,11 @@
   "owner": "WO-5",
   "tests": [
     {
+      "path": "tests/arm64-engine-policy.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/audit-track-r2-08-metadata-symbols.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -66,6 +71,11 @@
     },
     {
       "path": "tests/bytesource/abort-hub.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/location-write-site.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -2716,6 +2726,21 @@
     },
     {
       "path": "tests/wasm-objc-swift-scanner.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-query-field.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-query-rank.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-query-service.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },

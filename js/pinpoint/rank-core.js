@@ -909,7 +909,7 @@ export async function runFieldPinpointCore(opts = {}) {
     calibration: o.calibration, evidenceTable: o.evidenceTable, maxCandidates: o.maxCandidates,
   };
   let initial;
-  if (o.autoWasm) {
+  if (o.autoWasm && goal.isPreset) {
     // Automatic presets have no free-query rescue lane. Use the whole
     // universe for the prior, then project only the native shortlist.
     const prior = o.autoEvidence.fieldPrior(collected.raw, collected.universe, true);
@@ -923,9 +923,11 @@ export async function runFieldPinpointCore(opts = {}) {
     });
     initial = o.autoEvidence.fieldResult(candidates, prior, decisionOptions);
   } else {
-    const built = collected.raw.map(r => materialize(r, buildFieldEvidence(r, goal, evidenceOptions)));
+    const evidenceRows = o.autoWasm ? o.autoEvidence.fieldEvidence(collected.raw, goal, evidenceOptions)
+      : collected.raw.map(r => buildFieldEvidence(r, goal, evidenceOptions));
+    const built = collected.raw.map((r, i) => materialize(r, evidenceRows[i]));
     const narrowed = narrowFieldCandidates(built, collected.universe, {
-      maxLexicalRescue: o.maxLexicalRescue,
+      maxLexicalRescue: o.maxLexicalRescue, autoWasm: o.autoWasm, autoEvidence: o.autoEvidence,
     });
     initial = rankAndDecideFieldCandidates(narrowed.candidates, collected.universe, decisionOptions);
   }

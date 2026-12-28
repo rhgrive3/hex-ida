@@ -1,7 +1,7 @@
 /** REG-ABORT-LISTENER-CHURN: one native listener per signal, not one per read. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { onSignalAbort } from '../../js/core/abort-hub.js';
+import { onSignalAbort } from '../../js/analysis/producer-wait.js';
 import { RangeReader } from '../../js/bytesource/range-reader.js';
 
 function counted(controller = new AbortController()) {

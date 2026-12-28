@@ -270,8 +270,10 @@ struct State {
   U flag,vendor;
   U labels[3],constants[3];
   // Half of the text points until Seeds. Then the points which only order the
-  // list and must not count as confidence.
-  U reduction,hits;
+  // list and must not count as confidence. `text` holds all of them: three
+  // labels of 9, 5 and 1 points halve to 4, 2 and 0, which do not double back.
+  uint16_t reduction,text;
+  U hits;
 };
 struct Event { double x[12]; };
 static_assert(sizeof(State)==64 && sizeof(Event)==96);
@@ -310,9 +312,7 @@ double vote(State& c,double* x,U goal) {
   // function reads the label itself. The screen that draws "score %d now" and
   // stores a field already has points for the text; paying for it again put it
   // (50+39) above the function that saves "score" (56). Pay the difference.
-  // `reduction` is half of the text points at this stage, and all that is left
-  // of them once a name match has halved the text.
-  const double text=(c.flag&Half?1.0:2.0)*c.reduction;
+  const double text=c.text-(c.flag&Half?c.reduction:0);
   if(kind==StateKey) {
     const double again=x[5]?text:0;
     const double points=(x[2]?(x[3]<1?x[3]:1)*x[4]:0)-again, gain=points-c.base;
@@ -336,6 +336,10 @@ double vote(State& c,double* x,U goal) {
     const double room=kLabelPoints-text, points=x[4]<room?x[4]:room;
     if(!(points>0)) return 0;
     x[7]=points;
+    // REG-VALUE-FORM-SEEDS (tests/wasm-query-rank.test.mjs): like a saved key, a
+    // form says nothing about the callers. 47-point forms without a text took
+    // the 40 seeds from functions that show the words of the request.
+    c.base+=points;
     return add(c,points);
   }
   if(kind==Constant) {
@@ -349,6 +353,7 @@ double vote(State& c,double* x,U goal) {
     double shown=add(c,points);
     x[6]=rounded(shown*0.5);
     c.reduction+=static_cast<U>(shown-x[6]);
+    c.text+=static_cast<U>(shown);
     x[7]=points!=0;
     return shown;
   }
@@ -505,7 +510,7 @@ int32_t hex_auto_rank_score(uint8_t* block,U bytes,U n,U count,U stage,U goal,U 
         // not push a function with matching text out of them; in an
         // open source game that took the calls-match points from the right one.
         const double state=c.base;
-        c.reduction=0;
+        c.reduction=c.text=0;
         c.base=c.score-state;
         if(state>0 && c.base<=1e-9) continue;
         c.labels[0]=c.labels[1]=0;

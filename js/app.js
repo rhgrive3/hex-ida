@@ -7,7 +7,7 @@
  */
 import { fileBackedRegionForAddress, isStringCandidate, isUnmappedFileRegion, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
 import { Store, loadPrefs, savePrefs } from './state.js';
-import { initHexEngineWasmAsync, getHexEngineStatus } from './core/hex-engine-bridge.js';
+import { initHexEngineWasmAsync, getHexEngineStatus, requestUsesEngine } from './core/hex-engine-bridge.js';
 void initHexEngineWasmAsync();
 import { Backend } from './backend.js';
 import { CodeViewer } from './viewer.js';
@@ -44,7 +44,7 @@ import { isNotesIdbAvailable, NotesIdbBackend } from './platform/notes-idb.js';
 import { formatProjectError } from './project/errors.js';
 import { createLazyAppAnalysisQueryAPI } from './analysis/query/lazy-app-adapter.js';
 import { createPinpointEvidenceStore } from './analysis/pinpoint-evidence-store.js';
-import { appProducerAbortError, waitForAppDependency, waitForAppProducer } from './analysis/producer-wait.js';
+import { appProducerAbortError, onSignalAbort, waitForAppDependency, waitForAppProducer } from './analysis/producer-wait.js';
 import { clearSchemaRecoveryTasks } from './analysis/schema-recovery-task.js';
 import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, noProgramRegionsRead } from './cache/analysis-resume.js';
 import {
@@ -63,7 +63,6 @@ import { attachV6Workbench, formatStagedAutoAnalysisStatus } from './ui/v6-workb
 import { installFunctionAnalysisPresentation } from './ui/function-analysis-presentation.js';
 import { isStrippedFunctionName, normalizeVaHex } from './analysis/common/v6-auto-contracts.js';
 import { recordFallback } from './core/wasm-telemetry.js';
-import { onSignalAbort } from './core/abort-hub.js';
 
 
 let _panelsModulePromise = null;
@@ -1690,7 +1689,7 @@ export class App {
     if(epoch!==this.backend.gen)return null;
     if(this.symbols===EMPTY_INDEX){this.symbols = new SymbolIndex({ regions: this.store.get('regions') || [] });this.viewer.setSymbols(this.symbols);this.syncSymbolsStore();}
     const sym=this.symbols;
-    const strict = onProgress?.autoWasm === true;
+    const strict = requestUsesEngine(this, onProgress);
     if(!sym || ((!strict || sym.functionDiscovery?.autoWasm !== false) &&
       (sym.functionStartsComplete===true || sym.functionDiscovery?.complete===true)))return sym;
     if(this.functionsBusy && this.functionsBusyEpoch===epoch){
@@ -1738,7 +1737,7 @@ export class App {
         if(share<=0){reasons.push(`function-global-budget:${r.id}`);results.push({regionId:r.id,complete:false,skipped:true});remainingBytes-=size;continue;}
         try{
           let regionProgress=0;
-          const guessReq = this.backend.guessFunctions(r.id,share,progressFn&&((p)=>{ if(fnController.signal.aborted) return; const ratio=Number.isFinite(p?.done)&&Number.isFinite(p?.all)&&p.all>0?Math.max(0,Math.min(1,p.done/p.all)):0; regionProgress=Math.max(regionProgress,ratio); progressFn({phase:'functions',done:i+regionProgress,all:targets.length,region:r.id}); }), { autoWasm:onProgress?.autoWasm === true });
+          const guessReq = this.backend.guessFunctions(r.id,share,progressFn&&((p)=>{ if(fnController.signal.aborted) return; const ratio=Number.isFinite(p?.done)&&Number.isFinite(p?.all)&&p.all>0?Math.max(0,Math.min(1,p.done/p.all)):0; regionProgress=Math.max(regionProgress,ratio); progressFn({phase:'functions',done:i+regionProgress,all:targets.length,region:r.id}); }), { autoWasm:strict });
           const res = await new Promise((resolve, reject) => {
             if (fnController.signal.aborted) { try { /** @type {any} */ (guessReq)?.cancel?.(); } catch { recordFallback('app:guess_functions_cancel'); } reject(appProducerAbortError(fnController.signal)); return; }
             let settled = false;
@@ -1801,7 +1800,8 @@ export class App {
 
   /** Build one global ProgramIndex from every executable region. */
   async ensureProgram(onProgress) {
-    const options = (onProgress && typeof onProgress === 'object') ? onProgress : {};
+    const requested = (onProgress && typeof onProgress === 'object') ? onProgress : {};
+    const options = requestUsesEngine(this, requested) ? { ...requested, autoWasm:true } : requested;
     const progressFn = typeof onProgress === 'function' ? onProgress : (typeof options.onProgress === 'function' ? options.onProgress : null);
     const signal = options.signal || null;
     const makeAbortError = (sig) => {
@@ -2160,7 +2160,7 @@ export class App {
     const progressFn = typeof onProgress === 'function'
       ? onProgress
       : (typeof onProgress === 'object' && typeof onProgress?.onProgress === 'function' ? onProgress.onProgress : null);
-    const strict = onProgress?.autoWasm === true;
+    const strict = requestUsesEngine(this, onProgress);
     const completeScan = onProgress?.completeScan === true;
     if (this.stringIndex && (!strict || this.stringIndex.__hexAutoWasm !== false)) {
       if (!completeScan || this.stringIndex.complete !== false) return this.stringIndex;
@@ -2199,7 +2199,7 @@ export class App {
       try {
         res = await scanStringBatch({
           backend: this.backend,
-          autoWasm:onProgress?.autoWasm === true,
+          autoWasm:strict,
           targets,
           table,
           cursor,
@@ -2272,7 +2272,7 @@ export class App {
     // REG-AUTO-CONTINUE (wasm-worker-strings): resuming a 4 MiB manual
     // prefix in automatic mode must restart at zero. An automatic prefix
     // stays automatic even when the next button supplies just a callback.
-    const strict = onProgress?.autoWasm === true || state?.autoWasm === true;
+    const strict = requestUsesEngine(this, onProgress) || state?.autoWasm === true;
     if (!state || (strict && !state.autoWasm) || isStringCursorStale(state.cursor, epoch, sliceIndex)) {
       const hadPrevious = Boolean(state || this.stringIndex);
       this.stringIndex = null;
@@ -5711,5 +5711,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   });
 
   const app = new App();
+  app.engineOnly = true; // REG-ARM64-ENGINE-ONLY
   window.__app = app;   // Safari の Web インスペクタ用。UI からは使っていない。
 }

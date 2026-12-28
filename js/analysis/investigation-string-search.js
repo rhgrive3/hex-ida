@@ -3,6 +3,7 @@ import { recordFallback } from '../core/wasm-telemetry.js';
 import { interpreterFilter, programStringWindow, scanStrings } from '../binary/strings.js';
 import { restoreEvidenceWeight } from './persistence-intent.js';
 import { matchText, normalizeIdentifierBoundaries } from '../goals.js';
+import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 
 const WINDOW = 64 * 1024;
 const MAX_BYTES = 4 * 1024 * 1024;
@@ -41,12 +42,23 @@ function scanOrder(region) {
   return 2;
 }
 
+function manualScores(goal, texts) {
+  return texts.map(text => {
+    const match = matchText(goal, text);
+    return match && match.score * (goal.persistenceDirection === 'input'
+      ? restoreEvidenceWeight(goal, normalizeIdentifierBoundaries(text)) : 1);
+  });
+}
+
+// `scoreTexts` is the engine's matcher for an automatic request. Then the
+// decoder has to be the engine's as well (REG-QUERY-STRICT).
 // This is a query-local supplement, not a new canonical strings index. Existing
 // strings coverage and the resumable UI cursor must not be changed by this scan.
-export async function searchInvestigationStrings({ goal, rows, regions, read, checkCurrent, endian = 'little', covered = new Map(), yieldTask = yieldToTask }) {
+export async function searchInvestigationStrings({ goal, rows, regions, read, checkCurrent, endian = 'little', covered = new Map(), yieldTask = yieldToTask, scoreTexts = null }) {
   if (!Array.isArray(rows) || Reflect.get(rows, 'complete') === true || typeof read !== 'function') return rows;
   const decodePrefix = bytes => scanStrings({ bytes, endian, offsetToAddress: off => off },
     { _engine: 'js', utf16: false, minLength: MIN_TEXT, maxLength: bytes.length, limit: bytes.length });
+  const uncoveredIntervals = [];
   const targets = [];
   for (const region of regions ?? []) {
     if (!region || region.stringMetadata || region.exec || region.zerofill || region.nonAllocable || region.perms?.execute) continue;
@@ -55,6 +67,12 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
     const size = toInteger(region.size);
     const pos = toInteger(covered.get(region)) ?? 0n;
     if (start != null && offset != null && size != null && size > pos) {
+      // The engine cannot leave out an ELF interpreter's own rows. Report that
+      // section as unread instead of decoding it in JavaScript.
+      if (scoreTexts && region.stringMetadataRanges) {
+        uncoveredIntervals.push(Object.freeze({ region, vmAddr:start + pos, fileOffset:offset + pos, begin:pos, end:size }));
+        continue;
+      }
       targets.push({ region, start, offset, size, pos, initialPos: pos > 0n ? pos : null, resumed: pos > 0n });
     }
   }
@@ -68,7 +86,6 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
   let examinedBytes = 0;
   let hitsCapped = false;
   let readFailures = 0;
-  const uncoveredIntervals = [];
   const recordFailedWindow = (target, begin, end) => {
     uncoveredIntervals.push(Object.freeze({
       region: target.region,
@@ -182,7 +199,8 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
     // Other literals in this window retain the supplemental decoder's rules.
     const interpreter = filter && left < filter.end && right > filter.start ? filter : null;
     const decoded = scanStrings({ bytes, endian, offsetToAddress: off => start + off },
-      { _engine:'js', minLength:MIN_TEXT, maxLength:MAX_TEXT+1, limit:length, interpreter, base:left });
+      { _engine:scoreTexts ? 'wasm' : 'js', autoWasm:!!scoreTexts, minLength:MIN_TEXT, maxLength:MAX_TEXT+1, limit:length, interpreter, base:left });
+    const entries = [];
     for (const entry of decoded) {
       const off = left + entry.fileOffset;
       if (off < windowStart || off >= end || entry.text.length > MAX_TEXT) continue;
@@ -193,10 +211,12 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
       if (filter?.exclude(off, entry.byteLength, entry.encoding !== 'utf8')) continue;
       const key = `${entry.address}:${entry.text}`;
       if (recorded.has(key)) continue;
-      const match = matchText(goal, entry.text);
-      if (!match) continue;
-      const score = match.score * (goal.persistenceDirection === 'input'
-        ? restoreEvidenceWeight(goal, normalizeIdentifierBoundaries(entry.text)) : 1);
+      entries.push({ entry, off });
+    }
+    const scores = scoreTexts ? scoreTexts(entries.map(({ entry }) => entry.text)) : manualScores(goal, entries.map(({ entry }) => entry.text));
+    for (const [i, { entry, off }] of entries.entries()) {
+      const score = scores[i];
+      if (score == null) continue;
       const clippedByBoundary = target.initialPos != null
         && off < target.initialPos
         && off + BigInt(entry.byteLength) > target.initialPos;

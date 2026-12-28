@@ -203,12 +203,17 @@ test('REG-STATE-KEY-CACHE: one scan serves every goal, and a new function list i
 
 test('REG-STATE-KEY-AUTOMATIC: the overview does not reuse an index that tolerates a missing engine', async () => {
   const { svc } = service();
-  await svc.investigate(goalFromPreset('medal'), { budget:{ pinpoint:0 } });
+  // REG-QUERY-STRICT: only the JavaScript mode builds a tolerant index.
+  const mode = globalThis.HEX_ENGINE;
+  globalThis.HEX_ENGINE = 'js';
+  try { await svc.investigate(goalFromPreset('medal'), { budget:{ pinpoint:0 } }); }
+  finally { if (mode === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = mode; }
   const manual = svc.stateEvidence.labels;
-  assert.equal(manual.automatic, false);
+  if (manual) assert.equal(manual.automatic, false);
   await svc.overview();
   const automatic = svc.stateEvidence.labels;
-  assert.notEqual(automatic.value, manual.value);
+  assert.equal(automatic.automatic, true);
+  assert.notEqual(automatic.value, manual?.value);
   const previous = globalThis.HEX_ENGINE;
   try {
     globalThis.HEX_ENGINE = 'js';

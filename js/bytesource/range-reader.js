@@ -21,7 +21,7 @@
 
 import { ByteSource, ByteSourceError, ByteSourceRangeError } from '../binary/source.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
-import { onSignalAbort } from '../core/abort-hub.js';
+import { onSignalAbort } from '../analysis/producer-wait.js';
 
 export const DEFAULT_PAGE_SIZE = 64 * 1024;             // 64 KiB
 export const MAX_CONTIGUOUS_PAGE_SIZE = 2 * 1024 * 1024; // 2 MiB

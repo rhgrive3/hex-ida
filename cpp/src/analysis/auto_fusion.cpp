@@ -455,19 +455,33 @@ void select_proof(double* r) {
 double pointer_width(double w) {
   return index_ok(w, 9007199254740992.0) && w > 0 ? w : 8;
 }
+// REG-QUERY-FIELD (tests/wasm-query-field.test.mjs). A typed name such as
+// maxHp can equal the property while the member behind it is only related.
+// Slot 57 carries how the member (bits 0 to 4) and its property (5 to 9) met
+// the typed words. A preset leaves the slot at zero and keeps its own rules.
+enum Asked { Literal_ = 1, Sequence_ = 2, Words_ = 4, Spelling_ = 8, Plural_ = 16, Typed_ = 1024 };
 bool preset_field(const double* p, double* r) {
   const double width = p[0];
   if (r[7]==-1) r[7]=0;
-  if (!index_ok(r[7],15)) return false;
+  if (!index_ok(r[7],15) || !index_ok(r[57],2048)) return false;
+  const unsigned mask=unsigned(r[57]);
+  const bool typed=mask & Typed_;
   const bool name=r[0], prop=r[3], primary=name || prop;
-  const double value=name ? r[1] : r[4];
+  const unsigned na=name && typed ? mask&31 : 0, pa=prop && typed ? (mask>>5)&31 : 0;
+  const bool name_asked=(na & Literal_) && r[2], prop_asked=(pa & Literal_) && r[5];
+  const bool beats=prop_asked && (!name_asked || ((pa & Spelling_) && !(na & Spelling_)));
+  const bool own=name && !beats;
+  const double value=own ? r[1] : r[4];
+  const unsigned met=own ? na : pa;
   const unsigned kind=unsigned(r[7]);
   const unsigned type=kind==1 ? 1 : kind>=2 && kind<=6 ? 2 : kind>=7 && kind<=11 ? 3 : kind ? 4 : 0;
   const bool intent=primary || r[9] || r[10];
   r[26]=type;
-  r[27]=primary ? (name ? r[2] : r[5]) ? 1 : value>=0.6 ? 2 : 3 : 0;
-  r[28]=r[27]==3 ? max(0.3,value) : value;
-  r[29]=prop ? name ? min(0.2,r[4]) : r[4] : 0;
+  const bool exact=own ? r[2] : r[5], literal=met & Literal_;
+  r[27]=!primary ? 0 : literal && exact ? (met & Spelling_ ? 4 : 5) : literal && (met & Sequence_) ? 6 :
+      literal && (met & Words_) ? 7 : exact && (!typed || value>=0.85) ? 1 : value>=0.6 ? 2 : 3;
+  r[28]=r[27]>=4 ? 1 : r[27]==3 ? max(0.3,value) : value;
+  r[29]=prop ? own ? min(0.2,r[4]) : r[4] : 0;
   r[30]=r[6]==1 ? 1 : !primary && r[6]==-1 ? -1 : 0;
   r[31]=r[8];
   const bool storage=r[8]!=-1 && index_ok(r[16],9007199254740992.0) && r[16]>0 && r[16]<=width;
@@ -475,17 +489,120 @@ bool preset_field(const double* p, double* r) {
   r[33]=r[9]; r[34]=r[10] ? r[11] : 0;
   r[35]=r[12]>=2 ? min(1,r[12]/4) : 0;
   r[36]=min(1,r[13]/3); r[37]=min(1,r[14]/3);
-  r[38]=!r[15] ? 0 : r[56] ? 2 : 1;
+  r[38]=!r[15] || name_asked || prop_asked ? 0 : r[56] ? 2 : 1;
   r[39]=r[17] && r[18] ? 1 : r[17] || r[18] ? 0.7 : 0;
+  const auto plural=[](unsigned hit,double score,double least) { return (hit & Plural_) && score>=least; };
+  r[58]=(name_asked || prop_asked) | ((na & Literal_ && na & Sequence_) || (pa & Literal_ && pa & Sequence_))<<1 |
+      ((na & Literal_ && na & Words_) || (pa & Literal_ && pa & Words_))<<2 |
+      (plural(na,r[1],0.7) || plural(pa,r[4],0.7))<<3 | (plural(na,r[1],0.89) || plural(pa,r[4],0.89))<<4;
   select_proof(r);
   const bool eligible=intent && !r[19] && !r[20];
   r[42]=!eligible ? 0 : p[2] ? (r[25] ? 2 : 0) : r[55]!=0;
-  r[43]=prop && (!name || r[0]==2);
+  r[43]=prop && (!own || r[0]==2);
   return true;
 }
 bool preset_fields(double* p, unsigned n) {
   p[0]=pointer_width(p[0]);
   for (unsigned i=0;i<n;++i) if (!preset_field(p,p+H+FieldRow*i)) return false;
+  return true;
+}
+
+// REG-QUERY-LANES (tests/wasm-query-field.test.mjs). A typed name keeps its
+// exact owners in front. Weaker spellings stay visible in a separate lane
+// unless the exact ones carry more evidence against them. Rows are followed
+// by all likelihood ratios and the UTF-16 keys that settle equal matches.
+constexpr unsigned LaneRow=7;
+enum LaneFlag { AskedName=1, AskedSpelling=2, OwnSpelling=4, AskedSequence=8, AskedWords=16,
+                AskedPlural=32, PluralSequence=64, CxxMember=128 };
+bool narrow_fields(double* p,unsigned words,unsigned n,unsigned ratios) {
+  if (!index_ok(p[0],4097) || !index_ok(p[1],9007199254740992.0) || words<H+n*LaneRow+ratios) return false;
+  const unsigned rescue=unsigned(p[0]), chars=words-H-n*LaneRow-ratios;
+  double* const rows=p+H;
+  const double* lr=rows+n*LaneRow;
+  const double* const keys=lr+ratios;
+  const auto row=[rows](unsigned i) { return rows+i*LaneRow; };
+  unsigned left=ratios;
+  for (unsigned i=0;i<n;++i) {
+    double* r=row(i);
+    if (!index_ok(r[0],256) || !index_ok(r[1],chars+1.0) || !index_ok(r[2],chars+1.0) ||
+        r[1]+r[2]>chars || !index_ok(r[3],left+1.0)) return false;
+    double product=1;
+    for (unsigned k=0;k<unsigned(r[3]);++k) if (lr[k]>0 && lr[k]<1) product*=lr[k];
+    lr+=unsigned(r[3]);
+    left-=unsigned(r[3]);
+    r[3]=product;
+    r[4]=r[5]=0;
+  }
+  if (left) return false;
+  const auto flags=[&](unsigned i) { return unsigned(row(i)[0]); };
+  const auto demote=[&](unsigned pool,unsigned strong) {
+    double best=0;
+    for (unsigned i=0;i<n;++i) if ((flags(i)&pool) && (flags(i)&strong)) best=max(best,row(i)[3]);
+    if (!best) return;
+    for (unsigned i=0;i<n;++i)
+      if ((flags(i)&pool) && !(flags(i)&strong) && best>=row(i)[3]) row(i)[4]=1;
+  };
+  unsigned exact=0, spelled=0, asked=0, out=0;
+  const auto append=[&](unsigned pool) {
+    for (unsigned i=0;i<n;++i) if (flags(i)&pool) { row(out++)[6]=i; row(i)[5]=1; }
+  };
+  for (unsigned i=0;i<n;++i) if (flags(i)&AskedName) { ++exact; spelled+=(flags(i)&AskedSpelling)!=0; }
+  unsigned rescued=0;
+  if (exact) {
+    demote(AskedName,AskedSpelling);
+    demote(AskedName,OwnSpelling);
+    append(AskedName);
+    // A key names one candidate; a second row with an exact key is the same member.
+    const auto compare=[&](unsigned i,unsigned j) {
+      const double *a=row(i), *b=row(j);
+      for (unsigned k=0;k<a[2] && k<b[2];++k) {
+        const double x=keys[unsigned(a[1])+k], y=keys[unsigned(b[1])+k];
+        if (x!=y) return x<y ? -1 : 1;
+      }
+      return a[2]<b[2] ? -1 : a[2]>b[2];
+    };
+    for (unsigned i=0;i<n;++i) {
+      if (row(i)[5] || !(flags(i)&(AskedSequence | AskedWords))) continue;
+      bool same=false;
+      for (unsigned j=0;j<exact && !same;++j) same=!compare(i,unsigned(row(j)[6]));
+      if (same) { row(i)[5]=1; continue; }
+      unsigned at=exact+rescued;
+      const auto before=[&](unsigned j) {
+        const bool x=flags(i)&AskedSequence, y=flags(j)&AskedSequence;
+        return x!=y ? x : compare(i,j)<0;
+      };
+      while (at>exact && before(unsigned(row(at-1)[6]))) --at;
+      if (at>=exact+rescue) continue;
+      if (rescued<rescue) ++rescued;
+      for (unsigned j=exact+rescued-1;j>at;--j) row(j)[6]=row(j-1)[6];
+      row(at)[6]=i;
+    }
+    for (unsigned j=exact;j<exact+rescued;++j) {
+      double* r=row(unsigned(row(j)[6]));
+      r[4]=r[5]=1;
+    }
+    out=exact+rescued;
+  } else {
+    append(AskedSequence | AskedWords);
+    if (out) demote(AskedSequence | AskedWords,AskedSequence);
+    else {
+      append(AskedPlural);
+      if (out) demote(AskedPlural,PluralSequence);
+    }
+  }
+  asked=out;
+  unsigned structural=0;
+  if (asked) {
+    for (unsigned i=0;i<n;++i) if ((flags(i)&CxxMember) && !row(i)[5]) {
+      row(i)[4]=1;
+      row(out++)[6]=i;
+      ++structural;
+    }
+  } else for (;out<n;++out) row(out)[6]=out;
+  const double universe=p[1];
+  const bool narrowed=asked && (asked<n || asked<universe);
+  p[0]=out; p[1]=exact; p[2]=spelled; p[3]=asked; p[4]=rescued; p[5]=structural; p[6]=narrowed;
+  p[7]=narrowed ? (exact ? exact : asked) : universe;
   return true;
 }
 
@@ -595,6 +712,8 @@ HexStatus hex_auto_fusion(double* p, uint32_t bytes, uint32_t cmd, uint32_t n, u
     return field_result<false>(p,n) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 24 || cmd == 25)
     return score_fields(p,bytes/8,n,m,cmd==24) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  if (cmd == 40 && n<=140000 && m<=1048576)
+    return narrow_fields(p,bytes/8,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 21) return compact_fusion(p,bytes/8,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 16 && !m) return fuse_batch(p,bytes/8,n) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd >= 9) return location::dispatch(p,bytes,cmd,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;

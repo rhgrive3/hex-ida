@@ -93,6 +93,21 @@ test('REG-QUERY-RANK: a request without any preset word is ranked in the engine,
   assert.ok(!ranked.candidates.some(c => c.reasons.some(r => r.code === 'countdown')));
 });
 
+test('REG-VALUE-FORM-SEEDS: 60 value forms without a text leave the callers of a matching text their evidence', () => {
+  const count = 63, functions = Array.from({ length:count }, (_, i) => ({ addr:at + BigInt(i * 0x40), name:null }));
+  const [caller, texted, bare] = functions.map(f => f.addr);
+  functions[1].reads = 0x9000n;
+  const input = { goal:compileGoal('スコア').goal, strings:[{ addr:0x9000n, text:'score' }],
+    program:{ ...program(functions), callersOf:a => a === texted || a === bare ? [{ addr:caller, site:caller + 4n }] : [] },
+    symbols:{ symbolCount:0, functionCount:count, addrs:[], names:[], nameAt:() => null, isFunctionStart:() => true },
+    valueForms:functions.slice(3).map(f => ({ addr:f.addr, site:f.addr + 4n, points:47, detail:{ form:'clamped' } })) };
+  const manual = rankCandidates({ ...input, limit:count }), { ranked } = runSteps(rankRequestSteps({ ...input, limit:count }));
+  const called = list => list.candidates.find(c => c.addr === caller)?.reasons.map(r => r.code);
+  assert.ok(called(manual)?.includes('calls-match'));
+  assert.deepEqual(called(ranked), called(manual));
+  assert.deepEqual(summary(ranked.candidates), summary(manual.candidates));
+});
+
 test('REG-QUERY-RANK: without the engine a request fails with a reason instead of being ranked in JavaScript', () => {
   const before = globalThis.HEX_ENGINE;
   globalThis.HEX_ENGINE = 'js';

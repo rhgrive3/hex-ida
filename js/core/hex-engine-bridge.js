@@ -201,6 +201,25 @@ export function getEngineMode(opts = null) {
   return 'auto';
 }
 
+/**
+ * REG-ARM64-ENGINE-ONLY (tests/arm64-engine-policy.test.mjs).
+ * Opening Strings or References on an arm64e file used to start its own
+ * producer that could finish in JavaScript, beside the engine's producer for
+ * the same bytes. The product app sets `engineOnly`: on ARM64 the engine
+ * answers, or the request ends in AUTO_WASM_REQUIRED. HEX_ENGINE=js keeps the
+ * manual tools, and embedders with their own producers keep their choice.
+ */
+export function engineRequired(app) {
+  if (app?.engineOnly !== true || getEngineMode() === 'js') return false;
+  const architecture = app.store?.get?.('architecture');
+  return typeof architecture === 'string' && /^arm64(?:e)?$/i.test(architecture.trim());
+}
+
+/** `autoWasm:false` cannot opt an ARM64 request of the product app out of the engine. */
+export function requestUsesEngine(app, options) {
+  return options?.autoWasm === true || engineRequired(app);
+}
+
 export function isWasmEngineAvailable() {
   return getEngineMode() !== 'js'
     && isWasmBulkMemorySupported()

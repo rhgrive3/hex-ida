@@ -73,3 +73,11 @@ export function resetAllTelemetry() {
 export function resetWasmCallCounts() {
   resetAllTelemetry();
 }
+
+/** An automatic step that the engine could not run. It has no JavaScript twin.
+ * @returns {never} */
+export function autoWasmRequired(domain, operation) {
+  throw Object.assign(new Error(`自動解析用の WASM 処理を実行できませんでした（${domain}）。ページを再読み込みして再試行してください。`), {
+    code: 'AUTO_WASM_REQUIRED', domain, operation,
+  });
+}

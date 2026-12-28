@@ -106,7 +106,8 @@ export function automaticLookups(dictionary, ids = PRESET_IDS) {
         if (!masks.has(text)) preloadSelectors([text]);
         return hasName(text);
       },
-      investigation, column:i+1,
+      // REG-QUERY-RANK. Later stages keep scanning the same rules.
+      dictionary, investigation, column:i+1,
       fieldMasks:text => tables.get(14)?.get(text)?.[31],
       classMask:text => tables.get(2)?.get(text)?.mask || 0,
       selectorMask:text => masks.get(text) || 0,

@@ -67,6 +67,14 @@ export function* matchGoalsSteps(dictionary, texts, mode = 0, ids = PRESET_IDS) 
   return groupGoals(yield* scanLexiconSteps(dictionary, texts, mode), mode, ids);
 }
 
+// A label's score under one typed request, with the same log-line and restore
+// factors as the ranking itself. Null where the request does not match.
+export function goalLabelledTexts(dictionary, texts) {
+  const scores = new Array(texts.length).fill(null);
+  for (const row of scanLexicon(dictionary, texts, 0)) scores[row.index] = row.score * row.diagFactor;
+  return scores;
+}
+
 export function matchPresets(dictionary, texts, mode = 0) {
   return groupGoals(scanLexicon(dictionary, texts, mode), mode, PRESET_IDS);
 }

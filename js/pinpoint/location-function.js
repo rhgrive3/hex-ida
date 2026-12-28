@@ -186,6 +186,22 @@ export function groupSites(list, program, fields, className) {
   return out.slice(0, 40);
 }
 
+/*
+ * REG-LOCATION-WRITE-SITE (tests/location-write-site.test.mjs).
+ * STR w8,[x0,x9] with x9=25756 is a proven write to x0@25756, but the
+ * displacement scan only sees immediate offsets. Its verified update still
+ * names the instruction, so add that writer to the sites it was missing from.
+ */
+export function writeSites(top, program, fields) {
+  const sites = top?.sites || [];
+  const known = new Set(sites.flatMap((s) => (s.stores ? (s.addrs?.length ? s.addrs : [s.first]) : [])));
+  const missing = (top?.updates || []).map((u) => u.store?.address)
+    .filter((addr) => typeof addr === 'bigint' && !known.has(addr));
+  if (!missing.length) return sites;
+  const list = [...new Set(missing)].map((addr) => ({ addr, kind: 'store' }));
+  return groupSites(list, program, fields, top.className).concat(sites).slice(0, 40);
+}
+
 /** 親子関係にあるクラスか（親の値を子のメソッドが触るのは普通のこと）。 */
 function isRelated(fields, a, b) {
   if (!fields || !a || !b) return false;
@@ -510,7 +526,7 @@ export async function pinpointLocation(opts) {
     candidates: list.slice(0, resultLimit(o.limit, 10)),
     universe: list.length,
     checked,
-    changeSites: result.top ? (result.top.sites || []) : [],
+    changeSites: writeSites(result.top, program, o.fields),
     ...(diagnostics.length ? { diagnostics } : {}),
   };
 }

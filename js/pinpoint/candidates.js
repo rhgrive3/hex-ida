@@ -972,7 +972,7 @@ export function collectFieldCandidates(goal, opts) {
  *
  * @param {any[]} candidates
  * @param {number} universe
- * @param {{ maxLexicalRescue?: number, autoWasm?: boolean }} [opts]
+ * @param {{ maxLexicalRescue?: number, autoWasm?: boolean, autoEvidence?: any }} [opts]
  * @returns {{
  *   candidates: Array<any>,
  *   byNameCount: number,
@@ -986,15 +986,10 @@ export function collectFieldCandidates(goal, opts) {
  */
 export function narrowFieldCandidates(candidates, universe, opts = {}) {
   const list = Array.isArray(candidates) ? candidates : [];
-  // Automatic presets contain vocabulary hits only. Typed-spelling and
-  // free-query rescue lanes do not apply to a preset's native selection.
-  if (opts.autoWasm) return {
-    candidates:list.slice(), byNameCount:0, bySpellingCount:0, askedCount:0,
-    lexicalRescueCount:0, structuralCount:0, narrowed:false, priorCount:universe,
-  };
   const maxLexicalRescue = Number.isSafeInteger(opts.maxLexicalRescue) && opts.maxLexicalRescue >= 0
     ? opts.maxLexicalRescue
     : MAX_LEXICAL_RESCUE;
+  if (opts.autoWasm) return opts.autoEvidence.narrowFields(list, universe, maxLexicalRescue);
 
   const byName = list.filter((c) => c.askedByName);
   const bySpellingCount = byName.filter((c) => c.askedBySpelling).length;
