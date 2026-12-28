@@ -2,6 +2,14 @@
   "owner": "WO-3",
   "tests": [
     {
+      "path": "cpp/tests/test_member_analysis_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "tests/accuracy-merge.mjs",
       "runner": "node-script",
       "lane": "pr-full",

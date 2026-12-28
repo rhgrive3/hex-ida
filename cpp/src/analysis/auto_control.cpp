@@ -156,7 +156,21 @@ HexStatus hex_auto_control(double* s, uint32_t bytes, uint32_t cmd, uint32_t n) 
     s[Function] = budget(s[Function], 12);
     const double d = budget(s[DeepLimit], 12);
     s[DeepLimit] = d <= 9007199254740991. && __builtin_floor(d) == d ? d : 12;
-  } else if (cmd == Order && slots == 3*n) {
+  } else if (cmd == Order && slots >= 3*n && (n ? (slots - 3*n) % (2*n) == 0 : !slots)) {
+    // REG-STATE-KEY-PRIORITY (tests/state-key-rank.test.mjs). Goals spend one
+    // shared verification allowance in this order. Goal A scores 25+56, B 50,
+    // and the 56 come from a state key: B still goes first, because static
+    // key evidence needs no verification and must not take B's checks away.
+    const unsigned width = n ? (slots - 3*n) / (2*n) : 0;
+    for (unsigned i = 0; i < n && width; ++i) {
+      double top = 0;
+      const double* rows = data + 3*n + 2*width*i;
+      for (unsigned j = 0; j < width; ++j) {
+        const double own = rows[2*j] - rows[2*j+1];
+        if (own > top) top = own;
+      }
+      data[2*i] = top;
+    }
     order(data + 2*n, n, [data](unsigned i, unsigned j) { return data[2*i] > data[2*j]; });
     s[Next] = s[Enabled] || s[Classes];
     for (unsigned i = 0; i < n; ++i) data[2*i+1] = data[2*i+1] > 0;

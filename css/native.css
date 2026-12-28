@@ -445,6 +445,7 @@
   .app .ui-route-host > .ui-screen[data-screen="results"] { padding: 0; min-height: 100%; }
   .ui-screen[data-screen="results"] .ui-stack { gap: 0; }
   .ui-screen[data-screen="results"] .ui-stack:not(:has(> .nt-split)) { padding: 24px; }
+  .app .ui-screen[data-screen="results"] .ui-stack:has(> .nt-split) > .ui-partial-note { padding-inline: 24px; }
   .nt-split { display: grid; grid-template-columns: 300px minmax(0, 1fr); min-height: calc(var(--ui-visual-height) - 90px); }
   .nt-split > .ui-list { margin: 0; padding: 8px; border: 0; border-right: 1px solid var(--nt-line); border-radius: 0; background: var(--nt-window); display: block; }
   .nt-split .ui-finding-row { display: block; border: 0; border-radius: 7px; margin: 0 0 1px; padding: 0; background: transparent; position: relative; animation: none; }
@@ -1231,6 +1232,7 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-screen-body :is(.ui-section-heading, .ui-card-title, .ui-quickstart-heading):is(.ui-section-heading, .ui-card-title, .ui-quickstart-heading) { padding-inline: 16px; }
   .app .ui-section-heading h2, .app .ui-screen-body .ui-card-title.ui-card-title, .app .ui-mission .ui-quickstart-heading.ui-quickstart-heading { font-size: 12px; font-weight: 600; color: var(--nt-label-2); }
   .app .ui-screen-body .ui-list, .app .ui-goal-suggestions { border-radius: 0; box-shadow: none; }
+  .app .ui-screen[data-screen="results"] .ui-stack > .ui-partial-note { padding-inline: 16px; }
   .app .ui-screen-body .ui-list > .ui-list-row, .app .ui-goal-suggestions > .ui-suggestion, .app .ui-setting-row, .app .ui-mission-step, .app .ui-faq-item > summary { padding-inline: 16px; }
   .app .ui-screen-body .ui-list-row .ui-list-row-title, .app .ui-setting-row .ui-setting-label, .app .ui-faq-item > summary, .app .ui-goal-suggestions > .ui-suggestion, .app .ui-mission-label { font-size: 14px; }
   .app .ui-screen .ui-investigate-hero .ui-goal-form.ui-goal-form { box-sizing: border-box; width: 100%; margin: 0; padding: 10px 16px 6px; } .app .ui-goal-form.ui-goal-form > .ui-icon { left: 26px; } .app .ui-goal-form :is(.ui-command-input, .ui-primary-action) { height: 36px; min-height: 36px; font-size: 14px; } .app .ui-goal-form .ui-command-input.ui-command-input { font-size: 16px; padding-left: 34px; }

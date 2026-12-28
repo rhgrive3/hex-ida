@@ -330,7 +330,7 @@ struct StringRow { uint32_t start, length, carried, features, signals, bytes, hi
 
 inline bool scan(uint32_t* buf, unsigned size, unsigned count, unsigned first, unsigned mode) {
   const unsigned header = mode == 0 ? sizeof(Features) / 4 : 0;
-  if (size < header || count > (size - header) / 8 || mode > 2) return false;
+  if (size < header || count > (size - header) / 8 || mode > 3) return false;
   auto* state = reinterpret_cast<Features*>(buf);
   if (!mode) for (auto n : state->count) if (n > 200) return false;
   auto* rows = reinterpret_cast<StringRow*>(buf + header);
@@ -340,6 +340,14 @@ inline bool scan(uint32_t* buf, unsigned size, unsigned count, unsigned first, u
     auto& r = rows[k];
     if (r.start > units || r.length > units - r.start) return false;
     const Text s{text + r.start,r.length};
+    // PR #10225: graphics matches have their own dictionary. Apply the
+    // same raw-byte authority as signals, even for a non-signal string.
+    // See tests/analysis/auto-depth-state-wasm.test.mjs (forged length).
+    if (mode == 3) {
+      const unsigned extent = span(s, r.carried);
+      r.bytes = extent > 256 ? 256 : extent;
+      continue;
+    }
     const auto hits = dictionary.match(s);
     r.features = hits & 0x3ffff;
     r.signals = hits >> 22;
