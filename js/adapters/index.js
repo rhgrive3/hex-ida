@@ -64,7 +64,7 @@ function registerDelta(before, after) {
 // Structured EmulatorFault/memory-access codes (js/emu.js, js/runtime/memory.js)
 // whose identity must decide the stop taxonomy instead of the human-readable
 // message (issue #5838).
-const FAULT_CODES = new Set(['unmapped-memory', 'memory-read-failed', 'oob', 'permission', 'mmio-unknown']);
+const FAULT_CODES = new Set(['unmapped-memory', 'unresolved-fixup', 'memory-read-failed', 'oob', 'permission', 'mmio-unknown']);
 const RESUMABLE_STOP_CODES = new Set(['max-steps', 'paused', 'cancelled']);
 function clearResumableStop(emulator) {
   if (emulator.stopCode != null) {
@@ -76,18 +76,22 @@ function clearResumableStop(emulator) {
   }
   if (emulator.stopped === 'paused' || emulator.stopped === 'cancelled') emulator.stopped = null;
 }
-function classifyStop(result) {
+function classifyStop(result, stopCode) {
   const code = result && (result.faultCode != null ? result.faultCode : result.code);
   const structured = code != null ? String(code) : null;
-  if (structured && FAULT_CODES.has(structured)) return { kind:'fault', code:structured, message:String(result.stopped || '') };
-  const reason = String(result && result.stopped || '');
+  const reason = String(result?.stopped ?? result?.reason ?? '');
+  if (structured && FAULT_CODES.has(structured)) return { kind:'fault', code:structured, message:reason };
+  // REG-RUNTIME-STOP-CODE (tests/io-probe.test.mjs): English _add(1, 2)
+  // returns 3. Only a top-level return may publish x0, regardless of the
+  // translated message. A thrown error can also supply its own code.
+  if (code == null && stopCode === 'program-return') return { kind:'return', message:reason };
+  if (stopCode === 'max-steps' || stopCode === 'timeout') return { kind:'timeout', message:reason };
   if (!reason) return { kind:'paused', message:null };
-  if (/命令ぶん進んだ|timeout/i.test(reason)) return { kind:'timeout', message:reason };
+  if (/timeout/i.test(reason)) return { kind:'timeout', message:reason };
   if (/unsupported|未対応|対応していない|実行できません|まだ実行できません/i.test(reason)) return { kind:'unsupported', message:reason };
   if (/paused/i.test(reason)) return { kind:'paused', message:reason };
   if (/cancelled|stale-request/i.test(reason)) return { kind:'cancelled', message:reason };
   if (/oob|unmapped|permission|fault|MMIO/i.test(reason)) return { kind:'fault', message:reason };
-  if (/最初の呼び出し元まで戻ってきました/.test(reason)) return { kind:'return', message:reason };
   return { kind:'exception', message:reason };
 }
 function cancelledRunResult(emulator) {
@@ -319,7 +323,10 @@ export class LocalFunctionSandboxAdapter extends DebugAdapter {
     const heapSize = boundedInteger(spec.heapSize, RUNTIME_HEAP_SIZE, 0x1000, 16 * 1024 * 1024, 'heapSize');
     const memoryMap = spec.memoryMap instanceof RuntimeMemoryMap ? spec.memoryMap : createSandboxMemoryMap({
       objectBase, objectSize:boundedInteger(spec.maxObjectSize, 0x10000, 0x100, 16 * 1024 * 1024, 'maxObjectSize'),
-      stackTop:STACK_TOP, heapBase, heapSize, globals:spec.globals ?? [], mappings:spec.memoryMappings ?? [], signal
+      stackTop:STACK_TOP, heapBase, heapSize, globals:spec.globals ?? [], signal,
+      // REG-EMU-IMAGE-PAGE (runtime-app-io-alignment-4592.test.mjs):
+      // default launches can read the image. Explicit layouts stay authoritative.
+      mappings:spec.memoryMappings ?? (spec.globals == null ? this.io.image?.mappings : null) ?? []
     });
     const launchGeneration = ++this.launchGeneration;
     const sandbox = createFunctionSandbox(this.io, { objectBase, maxObjectSize:spec.maxObjectSize });
@@ -539,7 +546,7 @@ export class LocalFunctionSandboxAdapter extends DebugAdapter {
       else for (const call of callsFromTrace([event])) this.traceBuffer.push(call);
       for (const ret of returnsFromTrace([event])) this.traceBuffer.push(ret);
       this.traceCursor = (sandbox.emulator.trace || []).length;
-      return { ...raw, state:sandbox.state(), registerDelta:registerDelta(before,after), stop:classifyStop(raw) };
+      return { ...raw, state:sandbox.state(), registerDelta:registerDelta(before,after), stop:classifyStop(raw, sandbox.emulator.stopCode) };
     } finally {
       if (this.activeRun === run) {
         this.activeRun = null;
@@ -683,7 +690,7 @@ export class LocalFunctionSandboxAdapter extends DebugAdapter {
     }
     for (const e of branches) this.traceBuffer.push({ type:'branch', ...e });
     const calls = callsFromTrace(trace), returns = returnsFromTrace(trace);
-    const stop = classifyStop(result);
+    const stop = classifyStop(result, this.sandbox.emulator.stopCode);
     if (stop.kind === 'return' && returns.length) returns[returns.length - 1].value = result.returnValue;
     for (const e of calls) this.traceBuffer.push(e);
     for (const e of returns) this.traceBuffer.push(e);

@@ -435,3 +435,106 @@ test('x86_64 WASM parity & determinism: repeated decompile() calls are byte-iden
     'general x86_64 path currently ignores emit_flags and produces identical output for 0 and HEX_EMIT_FLAG_JS_PARITY',
   );
 });
+
+// REG-X86-DISPLAY: the interactive query needs the native byte emitter.
+// A legacy fixed-width model would start on the wrong instruction at 0x112e.
+test('interactive x86_64 query sends the exact variable-width function to WASM', async () => {
+  const { AnalysisQueryAPI, createAppAnalysisQueryAdapter } = await import('../../js/analysis/query/index.js');
+  const start = 0x1129n;
+  const region = { id:'text', vmAddr:0x1000n, size:0x1000n, exec:true };
+  // GCC -O0 -fno-plt, int add(int a, int b) { return a + b; }
+  const { instructions } = makeX86Model([
+    [0xf3, 0x0f, 0x1e, 0xfa], [0x55], [0x48, 0x89, 0xe5], [0x89, 0x7d, 0xfc],
+    [0x89, 0x75, 0xf8], [0x8b, 0x55, 0xfc], [0x8b, 0x45, 0xf8], [0x01, 0xd0], [0x5d], [0xc3],
+  ], start);
+  const fn = { start, end:0x1141n };
+  const metadata = { bits:64, platform:'sysv', type:3 };
+  const state = { architecture:'x86_64', regions:[region], sliceIndex:0, canDisassemble:true };
+  let read = { supported:true, found:true, readComplete:true, instructions };
+  let decodes = 0;
+  const app = {
+    store:{ get:key => state[key] },
+    symbols:{ functionAt:() => fn, nameAt:() => 'add' },
+    backend:{
+      gen:1, binaryId:'bin-x86-display', formatId:'elf',
+      platformInfo:{ productDescriptor:{ formatMetadata:metadata } },
+      async disassembleAt(address, options) {
+        assert.equal(address, start);
+        assert.equal(options.architecture, 'x86_64');
+        assert.equal(options.length, 24);
+        decodes++;
+        return read;
+      },
+    },
+  };
+  const api = new AnalysisQueryAPI(createAppAnalysisQueryAdapter(app));
+  const snapshot = await api.snapshot();
+  const show = (signal) => api.decompile(snapshot, start, { globalDataDisplay:true, signal });
+  const shown = await show();
+  assert.equal(shown.value?.wasmAccelerated, true, JSON.stringify(shown.status));
+  assert.equal(shown.completeness, 'partial');
+  assert.equal(shown.status.reason, 'x86-display-experimental');
+  assert.match(shown.value.pseudocode, /int32 add\(uint64 a1, uint64 a2\)/);
+  assert.match(shown.value.pseudocode, /return a2 \+ a1;/);
+  assert.ok(shown.value.lines.some(line => line.addr === start));
+  assert.equal(decodes, 1);
+  // Display never becomes a semantic IR or export producer.
+  assert.equal((await api.decompile(snapshot, start)).completeness, 'unsupported');
+  for (const bad of [
+    { readComplete:false }, { instructions:instructions.slice(1) },
+    { instructions:instructions.slice(0, -1) }, { instructions:instructions.filter((_, i) => i !== 3) },
+  ]) {
+    read = { supported:true, found:true, readComplete:true, instructions, ...bad };
+    const declined = await show();
+    assert.equal(declined.completeness, 'unsupported');
+    assert.equal(declined.value, null);
+  }
+  read = { supported:true, found:true, readComplete:true, instructions };
+  await assert.rejects(api.decompile(snapshot, start, { globalDataDisplay:true, autoWasm:true, _engine:'js' }),
+    { code:'AUTO_WASM_REQUIRED' });
+  const prior = decodes;
+  await assert.rejects(show(AbortSignal.abort()), { name:'AbortError' });
+  metadata.bits = 32;
+  assert.equal((await show()).completeness, 'unsupported');
+  metadata.bits = 64;
+  metadata.type = 1;
+  assert.equal((await show()).completeness, 'unsupported');
+  metadata.type = 3;
+  fn.end = start + 32769n;
+  assert.equal((await show()).completeness, 'unsupported');
+  assert.equal(decodes, prior);
+});
+
+test('REG-X86-UD2: engine worker and direct display both offer Assembly for rejected bytes', async () => {
+  const { AnalysisQueryAPI, createAppAnalysisQueryAdapter } = await import('../../js/analysis/query/index.js');
+  const { setMainThreadWasmGuard, isMainThreadWasmGuardEnabled, disposeSharedEngineClient } =
+    await import('../../js/platform/engine-worker-client.js');
+  const start = 0x401000n;
+  const { instructions } = makeX86Model([[0x0f, 0x0b]], start); // ud2
+  const state = { architecture:'x86_64', regions:[{ id:'text', vmAddr:start, size:2n, exec:true }] };
+  const api = new AnalysisQueryAPI(createAppAnalysisQueryAdapter({
+    store:{ get:key => state[key] },
+    symbols:{ functionAt:() => ({ start, end:start + 2n }) },
+    backend:{
+      gen:1, binaryId:'bin-x86-ud2', formatId:'elf',
+      platformInfo:{ productDescriptor:{ formatMetadata:{ bits:64, platform:'sysv', type:3 } } },
+      disassembleAt:async () => ({ supported:true, found:true, readComplete:true, instructions }),
+    },
+  }));
+  const snapshot = await api.snapshot();
+  const previous = isMainThreadWasmGuardEnabled();
+  try {
+    for (const worker of [false, true]) {
+      setMainThreadWasmGuard(worker);
+      const result = await api.decompile(snapshot, start, { globalDataDisplay:true });
+      assert.equal(result.completeness, 'unsupported');
+      assert.equal(result.status.reason, 'x86-display-decode');
+      assert.equal(result.value, null);
+      await assert.rejects(api.decompile(snapshot, start, { globalDataDisplay:true, autoWasm:true }),
+        { code:'AUTO_WASM_REQUIRED' });
+    }
+  } finally {
+    setMainThreadWasmGuard(previous);
+    await disposeSharedEngineClient();
+  }
+});

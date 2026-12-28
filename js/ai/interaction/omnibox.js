@@ -16,15 +16,16 @@
  * Pure module — no DOM. Tested by tests/ai-ui-mode.mjs and
  * tests/ux-review-55-search-relevance.test.mjs.
  */
-import { parseGoal, goalLabel } from '../../goals.js';
+import { parseGoal } from '../../goals.js';
+import { isJa, pick } from '../../i18n.js';
 
 export const KINDS = Object.freeze(['empty', 'address', 'file-offset', 'invalid-address', 'symbol', 'string', 'command', 'ai', 'search']);
 
 export const SEARCH_CATEGORIES = Object.freeze({
-  function: '関数',
-  string: '文字列',
-  class: 'クラス',
-  field: 'フィールド',
+  get function() { return pick('関数', 'Function'); },
+  get string() { return pick('文字列', 'String'); },
+  get class() { return pick('クラス', 'Class'); },
+  get field() { return pick('フィールド', 'Field'); },
 });
 
 export const COMMANDS = Object.freeze([
@@ -208,19 +209,20 @@ export function rankSearchResults(items, query, getName = (item) => String(item?
  * Returns a goal-bridge action descriptor or null when no preset goal matches.
  *
  * @param {string} query
+ * @param {boolean} [ja]
  * @returns {{ goal: object, id: string, label: string, actionLabel: string } | null}
  */
-export function matchGoalForQuery(query) {
+export function matchGoalForQuery(query, ja = isJa()) {
   const raw = String(query ?? '').trim();
   if (!raw) return null;
   const goal = parseGoal(raw);
   if (!goal || goal.free || goal.id === 'free') return null;
-  const label = goalLabel(goal);
+  const label = ja ? goal.ja : goal.en;
   return {
     goal,
     id: goal.id,
     label,
-    actionLabel: `目的として調べる: ${label}`,
+    actionLabel: ja ? `目的として調べる: ${label}` : `Investigate ${label}`,
   };
 }
 
@@ -262,7 +264,7 @@ export function buildOmniboxSearchItems(query, candidates = []) {
     {
       kind: 'goal',
       category: 'goal',
-      badge: '目的',
+      badge: pick('目的', 'Goal'),
       name: goalMatch.actionLabel,
       label: goalMatch.actionLabel,
       goal: goalMatch.goal,

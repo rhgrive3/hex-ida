@@ -651,20 +651,22 @@ export function closeMenu() {
 /* ── Dialog ─────────────────────────────────────────────────── */
 
 const openDialogs = [];
+const dialogOpeners = new WeakMap();
 
 /**
  * @param {string} title
  * @param {string} message
- * @param {{ confirmLabel?: string, cancelLabel?: string, onConfirm?: (() => void) | null, onCancel?: (() => void) | null }} [opts]
+ * @param {{ confirmLabel?: string, cancelLabel?: string, onConfirm?: (() => void) | null, onCancel?: (() => void) | null, signal?: AbortSignal }} [opts]
  */
-export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancelLabel = t('btn.cancel'), onConfirm, onCancel } = {}) {
+export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancelLabel = t('btn.cancel'), onConfirm, onCancel, signal } = {}) {
+  if (signal?.aborted) return;
   const dialogKey = `${title ?? ''}\0${message ?? ''}`;
   const existing = openDialogs.find((node) => node.isConnected !== false && node._dialogKey === dialogKey);
   if (existing) return existing;
   closeMenu();
-  const returnFocus = document.activeElement;
   const backdrop = el('div', 'backdrop');
   const d = el('div', 'dialog');
+  dialogOpeners.set(d, document.activeElement);
   d._dialogKey = dialogKey;
   d.setAttribute('role', 'alertdialog');
   d.setAttribute('aria-modal', 'true');
@@ -675,12 +677,23 @@ export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancel
   const cleanup = () => {
     if (closed) return false;
     closed = true;
+    signal?.removeEventListener('abort', cleanup);
     const idx = openDialogs.indexOf(d);
+    const returnFocus = dialogOpeners.get(d);
+    // A newer confirmation can outlive this alert. Transfer its path
+    // back to the original opener before detaching the focused subtree.
+    for (const next of openDialogs.slice(idx + 1)) {
+      const opener = dialogOpeners.get(next);
+      if (opener && d.contains(opener)) dialogOpeners.set(next, returnFocus);
+    }
+    dialogOpeners.delete(d);
     if (idx >= 0) openDialogs.splice(idx, 1);
     document.removeEventListener('keydown', key, true);
     backdrop.remove(); d.remove();
-    if (returnFocus && returnFocus.isConnected && typeof /** @type {{ focus?: unknown }} */ (returnFocus).focus === 'function') {
-      try { returnFocus.focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L603'); }
+    const remaining = openDialogs.at(-1);
+    const target = returnFocus?.isConnected && (!remaining || remaining.contains(returnFocus)) ? returnFocus : remaining;
+    if (idx === openDialogs.length && typeof target?.focus === 'function') {
+      try { target.focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L603'); }
     }
     return true;
   };
@@ -723,6 +736,9 @@ export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancel
   d.append(actions);
   openDialogs.push(d);
   overlays().append(backdrop, d);
+  // REG-OPEN-FEEDBACK (project-settings-import.browser.mjs): an expired
+  // notice releases its backdrop and key handler without answering a dialog.
+  signal?.addEventListener('abort', cleanup, { once: true });
   backdrop.addEventListener('click', cancel);
   document.addEventListener('keydown', key, true);
   requestAnimationFrame(() => { if (!closed) ok.focus({ preventScroll: true }); });

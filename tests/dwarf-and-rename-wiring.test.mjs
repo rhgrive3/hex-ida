@@ -65,8 +65,13 @@ function withMockDocument(fn) {
       for (const ch of this.children) ch._setConnected(flag);
     }
     append(...nodes) {
-      for (const n of nodes) {
+      for (let n of nodes) {
         if (!n) continue;
+        if (typeof n === 'string') {
+          const span = new MockElement('span');
+          span.textContent = n;
+          n = span;
+        }
         if (typeof n === 'string') {
           this.textContent += n;
           continue;
@@ -686,5 +691,239 @@ test('RET X30 DWARF witness restores raw native C in the product query only when
   } finally {
     await mcp.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// REG-DEVICE-DWARF: AArch64 GCC -O0 -g -nostdlib -static -Wl,--build-id=none,-e,main.
+// typedef struct Player { int hp, level; const char *name; } Player;
+// int clamp_hp(int hp) { return hp < 0 ? 0 : (hp > 100 ? 100 : hp); }
+// int apply_damage(Player *p,int damage) { p->hp=clamp_hp(p->hp-damage); return p->hp; }
+// int main(void) { Player player={100,3,"Hero"}; return apply_damage(&player,20); }
+test('REG-DEVICE-DWARF: ELF worker, Types / Classes, resume and WASM reading view agree', async () => {
+  const { openProduct } = await import('../tools/validation/public-benchmark/product-host.mjs');
+  const { classItems, dwarfDisplayOptions } = await import('../js/ui/product-base.js');
+  const { showClass } = await import('../js/panels.js');
+  const { closeAllSheets } = await import('../js/ui.js');
+  const { formatCleanViewLines } = await import('../js/decompiler/clean-view.js');
+  const { idaStyleLines } = await import('../js/decompiler/ida-style.js');
+  const { debugLayoutsWasm } = await import('../js/decompiler/ida-batch-wasm.js');
+  const { createDecompilerProvenanceView } = await import('../js/ui/decompiler-provenance.js');
+  const { gunzipSync } = await import('node:zlib');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const bytes = gunzipSync(Buffer.from(
+    'H4sIAAAAAAAAA61WTWwbVRCet+tNnGxsJzFqkqbBaylAUurNn1uSEIqjCEraKDSBinLJZm1vYoO9dux1SNqouJw4gNSIAxICxBFuERfkC4o4cQSp4gZykCpVICpxrFBk5u2+jTfbrMKBJ+3Oe9/MNzP7Zt6z339l4VWOELAHB98BXQ2RhLlOMHzff2SC2CTaJSAIAdNWAOdIHJP3mev7RyGsydIDI90C/310MtmYg5/rIajVQ4laBGDjT4A3f8f5AT7Vjuqyco9sSD9Vz3IATwFUl9F+d59Xfjm8/f03hzzsIvfxQY/Jf0wgUav3JGoSwLU/Go1PD3g4b+GWHr+hdnj7h6+dfBqjHobaKvquox9M6R5UBdNvHWPd5arLD9CXzXtNKxWc+ZNby+Dbepr0d0RogtCLz4VGozFJlbPBzoUgwDmcjuKzgHjCwqUvfF/yi7/9GqRLqr+OT67JM/ULTH9lbm5aGrqRrOhGRRqbkCfk0dilirkcvzMel0fj8vgwU8AFs+h0WBXeY4Xb8yjEOUILTkxjoQNfA3TW5sE0S9xJSOcKytZMEQgZWDH34TN8RenUR1rxHdfMDPw+IasbwG1Qn8RfRtH+Dr5Ek0NmZBT8h5RFqXaTTtqb+/m3+O64S6e+nk36ZbtF4D+mJGr/kGWYOLJ/RF2hydlHpvFW4BMK89KKucREqJPgFgU5YcXxkc2QPvwqrtsi7CAQAD44HSUvRsmUOB+exMy5EIhR/3wYs5DJy32WWpyKCs/1zYe7SHdronenj6DaJwDvt5RI5bA3hC7yTDAs8pH+CDXs7MEtDRM+KIrTIrWirNYAZYkWicbzD4IoXhZ5rFEbm2JftD8LNAXxDM2PWeNmxR1LGjEguIAgy9mEmhnf6sMvvkObAMt23qwj+SeIFwIxbxNCy0UihDYGRyJciGs2hXAG2jh7I8PCsAycj7TM3ETBScJsiyQMjQhTV4URWTBVV4VFKmThDVkIjQg9snDREBZnOA5DXM+p21oJdDWvwZXFG9Lc2Auss6VYPpc1jJwW0/R0VtVxrSazL+WKl+JSbF2KvY4Wa2p5W09lSgW9UCnHKvp7WT0dM9RkTiujsmyoqXdjqZxazsSKpYKhpYxsQYdURi0BovmigqUvWgnk1awOarGY21bSal5d1yCnbWo5ppZTIHucJ8fgcdf2jprTiXOwSk7CeciciPs8/Ase+Mk3MQ+tHrjfA2/zwNufwGiP+ODvhhtvZ1r3PgTM95P7EGARdlz4RaB3Lg8PG7PHcHoPd6N/91Uw4GH/PLN3n/u4h33CA19gftxX1pKH/dse+KoH3my0wS0YTB9vRUVJlssKtnPJUJRm61owng4EHSZWLyu2Qkurhgp0BSCXt/N4PFAaJUtm7JmhbRkglwqmtaxllLUSPZNyqpDPa3ily2ktWVlX1JKqr2tle5nV1wpHqmSypG3aq1xW1+w5xnDC5vp/Gv1g9aJ9Atw/Yu6fQffJijK+fb3Z/bnK/u+4T5z75Ay7+PZ5zjB+7hT+BOOPunD7/1bMhROXnHHMj9mxhNx+3bbXPPhjjC+5lG7btzz4S7wl/zolvubBv8wK9cEp/A04ef/2Gf8rD74tdzz4q6zw4il8Z+2do8j4N5mS/tMKQbP+vUzSG5c/gf8ju7o1j/j26PLgx1igj07h/wsThq/yQAwAAA==', 'base64'), { maxOutputLength: 3136 });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-player-'));
+  let product;
+  try {
+    const file = path.join(dir, 'player.elf');
+    fs.writeFileSync(file, bytes);
+    product = await openProduct(file);
+    const { app, query } = product;
+    const addr = Array.from(app.symbols.funcs).find(a => app.symbols.nameAt(a) === 'apply_damage');
+    assert.ok(addr);
+    assert.deepEqual(app.symbols.dwarfTypeByName('Player').fields.map(f => [f.name, f.offset]),
+      [['hp', 0], ['level', 4], ['name', 8]]);
+    assert.deepEqual(classItems(app, 'level').map(item => [item.name, item.kind, item.ivars]), [['Player', 'dwarf', 3]]);
+    const copy = { viewer: { setSymbols() {} }, store: { set() {} } };
+    assert.ok(applyAppAnalysisState(copy, structuredClone(captureAppAnalysisState(app, ['symbols']))));
+    assert.deepEqual(classItems(copy, 'Player'), classItems(app, 'Player'));
+    assert.deepEqual(copy.symbols.functionDwarfTypesAt(addr), app.symbols.functionDwarfTypesAt(addr));
+    withMockDocument(({ overlays }) => {
+      try {
+        showClass(copy, 'Player', 'dwarf');
+        assert.deepEqual(overlays.querySelectorAll('.k').slice(0, 3).map(el => el.textContent), ['hp','level','name']);
+        assert.ok(overlays.querySelectorAll('.sub').some(el => el.textContent.includes('0x8')));
+        assert.ok(overlays.querySelectorAll('.v').some(el => el.textContent.includes('player')));
+      } finally { closeAllSheets(); }
+    });
+    const result = await query.decompile(await query.snapshot(), addr, { globalDataDisplay: true });
+    assert.equal(result.value.wasmAccelerated, true);
+    const raw = result.value.pseudocode;
+    const cleaned = formatCleanViewLines(result.value.lines, { hideTypedefPrelude:false, elideDeadSpills:true, refineAppleSwift:true });
+    const lines = idaStyleLines(cleaned.lines, { hideCompilePrelude:false }).lines;
+    const dwarf = dwarfDisplayOptions(app, addr);
+    const shown = debugLayoutsWasm(lines, dwarf);
+    const code = shown.map(line => line.text).join('\n');
+    assert.match(code, /apply_damage\(struct Player \*p, unsigned int damage\)/);
+    assert.match(code, /\(\*\(unsigned int \*\)&sv_8->hp\) = clamp_hp\(.+ - damage/);
+    assert.match(code, /return \(\*\(unsigned int \*\)&sv_8->hp\);/);
+    assert.deepEqual(shown.map(line => line.addr), lines.map(line => line.addr));
+    withMockDocument(() => {
+      let visible;
+      const view = createDecompilerProvenanceView(result, {
+        dwarf, prepareLineHighlights(texts) { visible = texts.join('\n'); },
+      });
+      assert.match(visible, /struct Player \*p, unsigned int damage/);
+      assert.match(visible, /->hp/);
+      assert.equal(view.getCompilableText(), raw);
+      view.destroy?.();
+    });
+    assert.equal(result.value.pseudocode, raw);
+    assert.equal(dwarfDisplayOptions({ symbols: new SymbolIndex() }, addr), null);
+    assert.equal(dwarfDisplayOptions({ ...app, notes: { vars: new Map([[addr+':a2', 'chosen']]) } }, addr), null);
+    assert.equal(dwarfDisplayOptions({ ...app, notes: { types: new Map([[addr+':arg0', 'char *']]) } }, addr), null);
+    assert.equal(dwarfDisplayOptions({ ...app, patches: { size: 1 } }, addr), null);
+  } finally {
+    await product?.close();
+    fs.rmSync(dir, { recursive:true, force:true });
+  }
+});
+
+test('REG-DEVICE-DWARF: a pointer spill must have a single unambiguous target and matching layout', async () => {
+  const { debugLayoutsWasm } = await import('../js/decompiler/ida-batch-wasm.js');
+  const field = { name:'hp', type:'int32_t', offset:0, size:4 };
+  const options = {
+    autoWasm:true, displayDwarf:true,
+    dwarfTypes:{ Player:{ kind:'struct', byteSize:4, fields:[field] } },
+    functionPrototype:{ name:'read', params:[{ name:'p', type:'Player *' }] },
+    functionDwarfTypes:{ params:{ p:{ name:'p', structName:'Player', paramIndex:0, regIdx:0, isPointer:true } } },
+  };
+  const lines = ['int read(unsigned int *p)', '{', 'unsigned int *sv_8 = p;', 'return *sv_8;', '}'];
+  assert.equal(debugLayoutsWasm(lines, options)[3], 'return (*(unsigned int *)&sv_8->hp);');
+  for (const stmt of ['sv_8 = other;', '++sv_8;', 'if (++sv_8 == 0) return 0;', 'save(&sv_8);', 'return sv_8[i];',
+    'if (x) { int *sv_8 = other; }', 'return sv_8[1];', 'p = other;']) {
+    const unsafe = [...lines.slice(0,3), stmt, ...lines.slice(3)];
+    assert.deepEqual(debugLayoutsWasm(unsafe, options), unsafe, stmt);
+  }
+  for (const change of [{ size:8 }, { offset:1 }, { isBitfield:true }, { type:'float' }, { name:'hp;call()' }]) {
+    const def = { ...options.dwarfTypes.Player, fields:[{ ...field, ...change }] };
+    assert.deepEqual(debugLayoutsWasm(lines, { ...options, dwarfTypes:{ Player:def } }), lines);
+  }
+  const mixed = ['int read(unsigned int *p, unsigned int a2)', ...lines.slice(1)];
+  const proto = { name:'read', params:[...options.functionPrototype.params, { name:'damage', type:'float' }] };
+  assert.deepEqual(debugLayoutsWasm(mixed, { ...options, functionPrototype:proto }), mixed);
+  assert.deepEqual(debugLayoutsWasm(lines, { ...options, reexecutable:true }), lines);
+  assert.equal(debugLayoutsWasm(lines, { ...options, _engine:'js' }), null);
+});
+
+test('REG-DEVICE-DWARF-SIGN: a signed DWARF field cannot change unsigned comparisons or updates', async () => {
+  const { debugLayoutsWasm } = await import('../js/decompiler/ida-batch-wasm.js');
+  const options = {
+    autoWasm:true, displayDwarf:true,
+    dwarfTypes:{ Player:{ kind:'struct', byteSize:4, fields:[{ name:'hp', type:'int32_t', offset:0, size:4 }] } },
+    functionPrototype:{ name:'alive', params:[{ name:'p', type:'Player *' }] },
+    functionDwarfTypes:{ params:{ p:{ name:'p', structName:'Player', paramIndex:0, regIdx:0, isPointer:true } } },
+  };
+  // For 0x80000000 the unsigned comparison is true, while a direct
+  // sv_8->hp > 0 is false. The field must also remain an unsigned lvalue.
+  const input = ['int alive(unsigned int *p)', '{', 'unsigned int *sv_8 = p;', 'return *sv_8 > 0;', '}'];
+  assert.equal(debugLayoutsWasm(input, options)[3], 'return (*(unsigned int *)&sv_8->hp) > 0;');
+  const update = [input[0], '{', 'p[0] >>= 1;', 'return *p > 0;', '}'];
+  assert.deepEqual(debugLayoutsWasm(update, options).slice(2,4), [
+    '(*(unsigned int *)&p->hp) >>= 1;', 'return (*(unsigned int *)&p->hp) > 0;',
+  ]);
+  const same = input.map(line => line.replace('unsigned int', 'int32_t'));
+  assert.equal(debugLayoutsWasm(same, options)[3], 'return sv_8->hp > 0;');
+});
+
+test('REG-DEVICE-DWARF-ADDRESS: taking the address of *p must not dereference null', async () => {
+  const { debugLayoutsWasm } = await import('../js/decompiler/ida-batch-wasm.js');
+  const options = {
+    autoWasm:true, displayDwarf:true,
+    dwarfTypes:{ Player:{ kind:'struct', byteSize:4, fields:[{ name:'hp', type:'int32_t', offset:0, size:4 }] } },
+    functionPrototype:{ name:'address', params:[{ name:'p', type:'Player *' }] },
+    functionDwarfTypes:{ params:{ p:{ name:'p', structName:'Player', paramIndex:0, regIdx:0, isPointer:true } } },
+  };
+  const header = 'unsigned int *address(unsigned int *p)';
+  // &*p cancels the indirection, even for null. Substituting &p->hp
+  // would require a valid Player. Preserve the signature and all uses.
+  for (const body of [
+    ['return &*p;'], ['return &(*p);'], ['return &( ( *p ) );'], ['return &((p[0]));'],
+    ['return & /* keep */ (((*p)));'], ['return & // continued', '(', '(*p));'],
+    ['unsigned int *sv_8 = p;', 'return &(*sv_8);'],
+    ['if (flag) return &*p;', '*p = 1;', 'return 0;'], ['return (unsigned int *)&*p;'],
+    ['if (flag) &*p;', 'return 0;'], ['return flag ? &*p : 0;'],
+    ['if (mask_fn() | 1u) &*p;', 'return 0;'], ['while (flag && mask_fn()) &*p;', 'return 0;'],
+    ['return (Alias)&*p;'], ['return (struct Other *)&*p;'], ['return (void (*)(int))&*p;'],
+    ['return (unsigned int (*)[1 + 2])&*p;'], ['return (typeof(mask | 1u))&*p;'],
+    ['unsigned int local = 1;', 'return (struct local *)&*p;'],
+    ['unsigned int local = 1;', 'return (const struct /* tag */ local *)&*p;'],
+    ['unsigned int local = 1;', 'return (unsigned int (*)[local])&*p;'],
+    ['unsigned int local = 1;', 'return (typeof(local) *)&*p;'],
+    ['unsigned int local = 1;', 'if (local * local) &*p;', 'return 0;'],
+    ['return (Alias)&*p;', 'unsigned int Alias = 1;'],
+  ]) {
+    const input = [header, '{', ...body, '}'];
+    assert.deepEqual(debugLayoutsWasm(input, options), input, body.join(' '));
+  }
+  const load = ['int address(unsigned int *p)', '{', 'return flag && (*p > 0);', '}'];
+  assert.equal(debugLayoutsWasm(load, options)[2], 'return flag && ((*(unsigned int *)&p->hp) > 0);');
+});
+
+test('REG-DEVICE-DWARF-POSTFIX: a comment or row break can hide a pointer update', async () => {
+  const { debugLayoutsWasm } = await import('../js/decompiler/ida-batch-wasm.js');
+  const options = {
+    autoWasm:true, displayDwarf:true,
+    dwarfTypes:{ Player:{ kind:'struct', byteSize:4, fields:[{ name:'hp', type:'uint32_t', offset:0, size:4 }] } },
+    functionPrototype:{ name:'next', params:[{ name:'p', type:'Player *' }] },
+    functionDwarfTypes:{ params:{ p:{ name:'p', structName:'Player', paramIndex:0, regIdx:0, isPointer:true } } },
+  };
+  const header = 'uint32_t next(uint32_t *p)';
+  // For {7, 41}, *p++ advances to 41. Rewriting the prefix to p->hp
+  // would increment 7 instead and return 8. Decline the whole binding.
+  const cases = [
+    ['*p /* keep */ ++;'], ['*p', '++;'], ['*p // keep', '--;'], ['*p  ', '/* next */', '--;'],
+    ['*p /* unknown */ ;'], ['*p'], ['*p++;'], ['*p--;'], ['*p[0];'], ['*p<:0:>;'], ['*p();'], ['*p->hp;'],
+    ['*p /* keep */ [1];'], ['*p', '(x);'], ['*p', '->member;'], ['p[0] /* keep */ ++;'],
+  ].map(body => [header, '{', ...body, 'return *p;', '}']);
+  assert.deepEqual(cases.map(lines => debugLayoutsWasm(lines, options)), cases);
+  const spill = [header, '{', 'uint32_t *sv_8 = p;', '*sv_8 /* keep */ ++;', 'return *sv_8;', '}'];
+  assert.deepEqual(debugLayoutsWasm(spill, options), spill);
+  const ordinary = [header, '{', '*p += 3;', 'return *p / 2;', '}'];
+  assert.deepEqual(debugLayoutsWasm(ordinary, options).slice(2,4), ['p->hp += 3;', 'return p->hp / 2;']);
+});
+
+test('REG-DEVICE-DWARF-OPERATORS: indexed updates and bitwise AND retain field names', async () => {
+  const { idaStyleLines } = await import('../js/decompiler/ida-style.js');
+  const options = {
+    autoWasm:true,
+    dwarfTypes:{ Player:{ kind:'struct', byteSize:8, fields:[
+      { name:'hp', type:'unsigned int', offset:0, size:4 },
+      { name:'level', type:'unsigned int', offset:4, size:4 },
+    ] } },
+    functionPrototype:{ name:'next', params:[{ name:'p', type:'Player *' }, { name:'mask', type:'unsigned int' }] },
+    functionDwarfTypes:{ params:{ p:{ name:'p', structName:'Player', paramIndex:0, regIdx:0, isPointer:true } } },
+  };
+  const cases = [
+    ['p[0]++', 'p->hp++'], ['p[1]--', 'p->level--'], ['mask & *p', 'mask & p->hp'],
+    ['mask & p[0]', 'mask & p->hp'], ['p[1] & *p', 'p->level & p->hp'],
+    ['*p++', '*p++'], ['*p--', '*p--'], ['&*p == 0', '&*p == 0'],
+  ];
+  for (const displayDwarf of [false, true]) {
+    const render = ([input]) => {
+      const lines = ['unsigned int next(unsigned int *p, unsigned int mask)', '{', '    return '+input+';', '}'];
+      return idaStyleLines(lines, { ...options, displayDwarf }).lines[2].trim();
+    };
+    assert.deepEqual(cases.map(render), cases.map(([,expected]) => 'return '+expected+';'));
+    // An unrecognized second use would also drop the proven level access.
+    const operands = [
+      'mask_fn()', '(mask | 1u)', 'mask_fn(other(mask), 0)', '((mask | 1u) << 1)',
+      '(mask + 1)', '(mask * 3)', '(mask ? 1u : 2u)', 'masks[mask]', 'masks[mask_fn()]',
+      '(mask_fn() | 1u)', '(mask_fn(mask) ^ mask)', '(other_mask / 2)', "mask_fn(')')",
+    ];
+    const renderPair = lhs => {
+      const lines = ['unsigned int next(unsigned int *p, unsigned int mask)', '{',
+        '    mask += p[1];', '    return '+lhs+' & *p;', '}'];
+      return idaStyleLines(lines, { ...options, displayDwarf }).lines.slice(2,4);
+    };
+    assert.deepEqual(operands.map(renderPair), operands.map(lhs => [
+      '    mask += p->level;', '    return '+lhs+' & p->hp;',
+    ]));
+    // REG-DEVICE-DWARF-PRODUCT: '*' may be a pointer declarator. A
+    // visible local or parameter on either side proves multiplication.
+    const products = ['local * mask', 'mask * local', 'local * local', 'other * local',
+      'local * other', 'fn(mask) * local', 'local * (mask | 1u)'];
+    const renderProduct = expr => {
+      const lines = ['unsigned int next(unsigned int *p, unsigned int mask)', '{',
+        '    unsigned int local = p[1];', '    return ('+expr+') & *p;', '}'];
+      return idaStyleLines(lines, { ...options, displayDwarf }).lines.slice(2,-1).filter(Boolean);
+    };
+    assert.deepEqual(products.map(renderProduct), products.map(expr => [
+      '    unsigned int local = p->level;', '    return ('+expr+') & p->hp;',
+    ]));
+    assert.deepEqual(renderPair('(other * mask)'), [
+      '    mask += p->level;', '    return (other * mask) & p->hp;',
+    ]);
   }
 });

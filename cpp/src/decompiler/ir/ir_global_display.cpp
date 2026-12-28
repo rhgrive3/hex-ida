@@ -1,4 +1,5 @@
 #include "decompiler/ir/ir_global_display.hpp"
+#include "decompiler/ir/elf_display_strings.hpp"
 
 namespace hex::decompiler::ir {
 
@@ -15,8 +16,9 @@ bool is_address(const CType& t) { return is_u64(t) || (t.ptr_depth != 0u && !t.a
 
 class GlobalFolder {
  public:
-  GlobalFolder(hex::Arena& arena, CFuncAst& f, const IrInst* insts, uint32_t inst_count, const IrNameTable* names)
-      : b_(&arena), f_(f), insts_(insts), inst_count_(inst_count), names_(names) {}
+  GlobalFolder(hex::Arena& arena, CFuncAst& f, const IrInst* insts, uint32_t inst_count, const IrNameTable* names,
+               ElfDisplayStrings* strings = nullptr)
+      : strings_(strings), b_(&arena), f_(f), insts_(insts), inst_count_(inst_count), names_(names) {}
 
   void run() {
     for (uint32_t i = 0u; f_.locals && i < f_.local_count; ++i) expr(f_.locals[i].init, 0u);
@@ -89,12 +91,111 @@ class GlobalFolder {
     return b_.make_var(hex::StringView(buf, n), CType::ptr_to(CType::void_t()), at->source_addr, at->source_block);
   }
 
+  // REG-ELF-DISPLAY-STRINGS (test_ir_global_display_native). Replace
+  // only a complete pointer operand. A cast that narrowed the address,
+  // a computed offset, an integer comparison or a dereference stays intact.
+  hex::StringView literal_at(const CExpr* e) {
+    // ADR can materialize the address directly without a cast.
+    if (!e || e->type.ptr_depth != 1u) return {};
+    // Folding the two ACCESS message assignments adds a second pointer
+    // conversion. Follow only full-width address conversions to the global.
+    for (unsigned i = 0; i < 4u && e && e->kind == CEXPR_CAST && is_address(e->type); ++i)
+      e = e->lhs;
+    uint64_t addr = 0;
+    if (!e || !e->text.starts_with("unk_") || !address(e, &addr)) return {};
+    return strings_->at(addr);
+  }
+
+  // A const char* alone does not rule out observing the pointer value.
+  // Only fixed, string-consuming slots of verified library calls may lose
+  // the address. In particular, a variadic printf %p must keep its value.
+  static bool consumes_string(const CExpr* call, uint32_t i) {
+    const auto name = call->text;
+    if (!call->call_sig || !call->call_sig->param_types || i >= call->call_sig->param_count) return false;
+    const auto& t = call->call_sig->param_types[i];
+    if (t.ptr_depth != 1u || !t.is_const || t.custom_name != "char") return false;
+    return (i == 0u && (name == "puts" || name == "printf" || name == "strlen")) ||
+           (i < 2u && (name == "strcmp" || name == "strncmp")) ||
+           (i == 1u && (name == "strcpy" || name == "strncpy"));
+  }
+
+  // Location hints go inside block comments. Reject comment delimiters
+  // and escape C spelling, including newlines in format strings.
+  hex::StringView hint(hex::StringView text) {
+    if (text.empty() || text.size() > 255u || text.find("*/") != hex::StringView::npos ||
+        text.find("/*") != hex::StringView::npos) return {};
+    char msg[512];
+    size_t n = 0;
+    msg[n++] = '"';
+    for (size_t i = 0; i < text.size(); ++i) {
+      const char c = text[i];
+      if (c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t') msg[n++] = '\\';
+      msg[n++] = c == '\n' ? 'n' : c == '\r' ? 'r' : c == '\t' ? 't' : c;
+    }
+    msg[n++] = '"';
+    return b_.clone_str({msg, n});
+  }
+
+  void pointer_literal(CExpr*& e, bool consume) {
+    if (!e || (e->type.kind != CTYPE_VOID && !is_byte_ptr(e->type))) return;
+    const auto text = literal_at(e);
+    if (text.empty()) return;
+    if (consume) {
+      auto* lit = b_.make_const_str(text, e->source_addr, e->source_block);
+      if (lit && !lit->text.empty()) e = lit;
+    } else {
+      const auto note = hint(text);
+      if (note.empty()) return;
+      // Keep the address, including its original conversions. Clone the
+      // outer cast so a shared address can still have unrelated uses.
+      auto* cast = b_.make_cast(e->type, e, e->source_addr, e->source_block);
+      if (!cast) return;
+      if (e->kind == CEXPR_CAST) *cast = *e;
+      cast->text = note;
+      e = cast;
+    }
+  }
+
+  void display_strings(CExpr* e) {
+    if (e->kind == CEXPR_CALL && !e->text.empty() && e->args) {
+      // A missing prototype cannot turn a byte-counted copy into a
+      // C-string operation. Keep its operands even when the bytes print.
+      if (e->text.starts_with("__hex_") || e->text == "memcpy" || e->text == "memmove" || e->text == "memcmp") return;
+      for (uint32_t i = 0; i < e->arg_count; ++i) {
+        const bool consume = consumes_string(e, i);
+        CExpr*& arg = e->args[i];
+        if (arg && arg->kind == CEXPR_TERNARY && arg->lhs) {
+          // A conditional select can feed puts directly. Preserve the
+          // condition and keep a shared select unchanged at its other uses.
+          CExpr* yes = arg->rhs;
+          CExpr* no = arg->third;
+          pointer_literal(yes, consume);
+          pointer_literal(no, consume);
+          if (yes != arg->rhs && no != arg->third) {
+            auto* select = b_.make_ternary(arg->lhs, yes, no, arg->type, arg->source_addr, arg->source_block);
+            if (select) arg = select;
+          }
+        } else {
+          pointer_literal(arg, consume);
+        }
+      }
+    }
+    // A load of the first eight bytes of "attack at dawn" still reads
+    // exactly eight bytes. Show the source at that address as a hint only.
+    if (e->kind == CEXPR_DEREF && e->text.empty() && is_u64(e->type)) {
+      const auto text = literal_at(e->lhs);
+      if (text.size() >= 8u) e->text = hint(text);
+    }
+  }
+
   void expr(CExpr* e, uint32_t depth) {
     if (!e || depth > kMaxDepth || ++nodes_ > kMaxNodes) return;
     expr(e->lhs, depth + 1u);
     expr(e->rhs, depth + 1u);
     expr(e->third, depth + 1u);
     for (uint32_t i = 0u; e->args && i < e->arg_count; ++i) expr(e->args[i], depth + 1u);
+
+    if (strings_) return display_strings(e);
 
     if (e->kind == CEXPR_BINARY && e->op == CBIN_ADD && e->lhs && e->rhs) {
       const bool swap = e->lhs->kind == CEXPR_CONST_INT;
@@ -132,12 +233,16 @@ class GlobalFolder {
     expr(s->cond, 0u);
     expr(s->expr, 0u);
     expr(s->rhs, 0u);
-    for (uint32_t i = 0u; s->stmts && i < s->stmt_count; ++i) stmt(s->stmts[i], depth + 1u);
+    if (strings_ && s->kind == CSTMT_ASSIGN && s->assign_op == CASSIGN_EQ &&
+        s->expr && s->expr->kind == CEXPR_VAR && s->expr->type.ptr_depth == 1u)
+      pointer_literal(s->rhs, false);
+    for (uint32_t i = 0u; s->kind == CSTMT_BLOCK && s->stmts && i < s->stmt_count; ++i) stmt(s->stmts[i], depth + 1u);
     stmt(s->body, depth + 1u);
     stmt(s->else_body, depth + 1u);
     for (uint32_t i = 0u; s->cases && i < s->case_count; ++i) stmt(s->cases[i].body, depth + 1u);
   }
 
+  ElfDisplayStrings* strings_;
   CAstBuilder b_;
   CFuncAst& f_;
   const IrInst* insts_;
@@ -151,6 +256,12 @@ class GlobalFolder {
 void fold_global_addresses(hex::Arena& arena, CFuncAst* func, const IrInst* insts, uint32_t inst_count,
                            const IrNameTable* names) {
   if (func) GlobalFolder(arena, *func, insts, inst_count, names).run();
+}
+
+void display_elf_strings(hex::Arena& arena, CFuncAst* func, const IrInst* insts, uint32_t inst_count,
+                         const IrNameTable* names, hex::Span<const uint8_t> display_elf) {
+  ElfDisplayStrings strings(display_elf);
+  if (func && strings.valid()) GlobalFolder(arena, *func, insts, inst_count, names, &strings).run();
 }
 
 }  // namespace hex::decompiler::ir

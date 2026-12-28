@@ -1,3 +1,4 @@
+import { X86_64_DECOMPILE_MAX_BYTES } from '../core/hex-engine-bridge.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { regionContainingAddress, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from '../binary/region-lookup.js';
 import { ProductRouter, createChildTaskScope } from './router.js';
@@ -28,6 +29,7 @@ import { compileGoal } from '../goalc.js';
 import { decompile, decompiledText } from '../decompile.js';
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
+import { debugLayoutsWasm } from '../decompiler/ida-batch-wasm.js';
 import { cStringLiteral } from '../decompiler/string-literals.js';
 import { loadDisplayDataForApp, loadSlotCommentsForApp, nameDataSlots } from '../decompiler/data-slots.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
@@ -50,10 +52,10 @@ import { machOObjectDecompileRequiresLink, resolveUserFunctionPrototype } from '
 import { askAiMenuItem, functionAiItems } from '../ai/interaction/contextual.js';
 import { productDescriptor } from '../platform/product-descriptor.js';
 import * as explorerIndex from './explorer-index.js';
-import { reportFile } from './investigation-report.js';
+import { reportFile, waitForReportStrings } from './investigation-report.js';
 import { setSyncAddress, syncAddressFor, highlightGraphNode } from './view-sync.js';
 import { findEntryPaths } from '../analysis/entry-paths.js';
-import { getCanonicalCounts } from './canonical-counts.js';
+import { functionCountLabel, getCanonicalCounts, onFunctionIndexChange } from './canonical-counts.js';
 import { markMission, missionSteps, missionFunction, notifyMission } from './mission.js';
 import { probeFunction, summarize as summarizeProbe, arityFromPseudocode, formatArgs, formatValue } from '../analysis/io-probe.js';
 import { libraryIndexFor, libraryInfoAt, isFoldable, libraryKindLabel, classifyClassName, recognitionVendorContext } from '../analysis/library-code.js';
@@ -624,6 +626,22 @@ export function functionVarNames(app, funcAddr) {
     if (typeof k === 'string' && k.startsWith(prefix) && v) out.set(k.slice(prefix.length), String(v));
   }
   return out;
+}
+
+// REG-DEVICE-DWARF (dwarf-and-rename-wiring): pass only the current
+// function's records to the reading view. User edits take precedence.
+export function dwarfDisplayOptions(app, addr) {
+  const info = app.symbols?.functionDwarfTypesAt?.(addr);
+  const proto = app.symbols?.functionPrototypeAt?.(addr);
+  if (!info || !proto || app.patches?.size || functionVarNames(app, addr).size ||
+      resolveUserFunctionPrototype(app.notes?.types, addr, proto) !== proto) return null;
+  const dwarfTypes = new Map();
+  for (const binding of Object.values(info.params || {})) {
+    const name = binding?.structName;
+    const def = name && app.symbols.dwarfTypeByName?.(name);
+    if (def) dwarfTypes.set(name, def);
+  }
+  return { autoWasm: true, displayDwarf: true, functionPrototype: proto, functionDwarfTypes: info, dwarfTypes };
 }
 
 export function resolvePseudocodeTokenTarget(app, funcAddr, explicitEl = null) {
@@ -1210,7 +1228,8 @@ export function buildInitialLandingCard(app, router, { onDismiss = null } = {}) 
   const fileName = String(fileInfo.name || fileInfo.fileName || text('開いたバイナリ', 'Opened binary'));
   const counts = getCanonicalCounts(app);
   const fnCount = counts.functions.discovered;
-  const inProgressSuffix = counts.functions.inProgress ? t('l5.counts.inProgressSuffix') : '';
+  const stateLabel = functionCountLabel(counts.functions.countState, text);
+  const inProgressSuffix = counts.functions.inProgress ? t('l5.counts.inProgressSuffix') : stateLabel ? ` · ${stateLabel}` : '';
   const subtitleParts = [
     fnCount > 0
       ? text(
@@ -1526,7 +1545,11 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
   // The examples belong to the empty field: a phone shows them while it is in
   // use, and a moment longer so that a tap on one still lands.
   let leaving = 0;
-  hero.root.addEventListener('focusin', () => { clearTimeout(leaving); hero.root.classList.add('is-asking'); });
+  hero.root.addEventListener('focusin', (event) => {
+    // Keep an open list in place during Tab or a tap, but never open it over a preset.
+    clearTimeout(leaving);
+    if (event.target === input) hero.root.classList.add('is-asking');
+  });
   hero.root.addEventListener('focusout', () => { clearTimeout(leaving); leaving = setTimeout(() => hero.root.classList.remove('is-asking'), 250); }); // clock-ok: lets a tap land (UI only)
   if (isTruncatedWithoutFunctions(app)) hero.body.append(buildTruncatedGoalWarning());
   hero.body.append(suggestions, sectionTitle(text('よく使う調査', 'Common searches')), commonGoals);
@@ -1753,12 +1776,7 @@ function sortFunctionItems(items, sortMode, app, editedMap = null) {
     return items;
   }
   if (mode === 'size') {
-    items.sort((a, b) => {
-      const as = a.size != null && Number.isFinite(Number(a.size)) ? Number(a.size) : -1;
-      const bs = b.size != null && Number.isFinite(Number(b.size)) ? Number(b.size) : -1;
-      if (bs !== as) return bs - as;
-      return compareAddr(a, b);
-    });
+    items.sort((a, b) => explorerIndex.compareFunctionSize(a, b) || compareAddr(a, b));
     return items;
   }
   if (mode === 'priority') {
@@ -1770,8 +1788,7 @@ function sortFunctionItems(items, sortMode, app, editedMap = null) {
         if (app?.bookmarks?.has?.(big)) score += 1000;
         if (edited.has(big.toString())) score += 500;
       } catch { recordFallback('product-base:catch_L1347'); }
-      if (item.size != null && Number.isFinite(Number(item.size))) score += Math.min(200, Math.log2(1 + Math.max(0, Number(item.size))) * 10);
-      return score;
+      return score + explorerIndex.functionSizePriority(item);
     };
     items.sort((a, b) => {
       const diff = scoreOf(b) - scoreOf(a);
@@ -2222,6 +2239,19 @@ function getClassEntities(app) {
         methods: info.count,
         meta: metaParts.join(' · '),
         addr: info.addr,
+      });
+    }
+  }
+
+  if (symbols?.dwarfTypes instanceof Map) {
+    for (const [name, def] of symbols.dwarfTypes) {
+      if (!name || !Array.isArray(def?.fields) || !def.fields.length) continue;
+      const label = def.kind === 'union' ? text('共用体', 'Union') : text('構造体', 'Struct');
+      const count = def.fields.length;
+      items.push({
+        name, kind: 'dwarf', ivars: count, methods: 0, addr: null,
+        normalizedName: [name, ...def.fields.map(f => f.name)].join(' ').toLowerCase(),
+        meta: ['DWARF ' + label, sizeText(def.byteSize), text(`${count} フィールド`, `${count} field${count === 1 ? '' : 's'}`)].join(' · '),
       });
     }
   }
@@ -2740,10 +2770,10 @@ function renderExplorer(app, router, route, routeContext = {}) {
       const total = Number.isSafeInteger(page.total) && page.total >= 0 ? page.total : null;
       const continuation = Number.isSafeInteger(page.next) && page.next > page.offset;
       const counts = scope === 'functions' ? getCanonicalCounts(app) : null;
-      const countSuffix = scope === 'functions'
-        ? (counts?.functions?.inProgress ? ` · ${text('検出中', 'still detecting')}` : '')
-        : '';
-      status.textContent = !items.length ? text('0 件', '0 results') : total != null
+      const label = counts ? functionCountLabel(counts.functions.countState, text, items.completeness === 'partial') : '';
+      const countSuffix = label ? ` · ${label}` : '';
+      if (label) status.dataset.countState = label;
+      status.textContent = !items.length ? text('0 件', '0 results') + countSuffix : total != null
         ? text(`${start.toLocaleString()}–${end.toLocaleString()} / ${total.toLocaleString()} 件${countSuffix}`, `${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()} results${countSuffix}`)
         : text(`${start.toLocaleString()}–${end.toLocaleString()} 件${continuation ? '（続きがあります）' : ''}${countSuffix}`, `${start.toLocaleString()}–${end.toLocaleString()} results${continuation ? ' (more available)' : ''}${countSuffix}`);
       content.append(status);
@@ -2938,12 +2968,16 @@ function renderExplorer(app, router, route, routeContext = {}) {
         const preview = bmNote || cmt;
         return [addressText(addrBig), preview].filter(Boolean).join(' · ');
       };
+      const lookupSize = explorerIndex.functionSizeLookup(app);
       const fnSizeOf = (addrBig) => {
-        try {
-          const fn = app.symbols?.functionAt?.(addrBig);
-          if (fn?.end != null && fn?.start != null && fn.end > fn.start) return Number(fn.end - fn.start);
-        } catch { recordFallback('product-base:catch_L2238'); }
-        return null;
+        try { return lookupSize(addrBig); }
+        catch { recordFallback('product-base:catch_L2238'); }
+        return { size:null };
+      };
+      const sizeLabel = item => {
+        if (item.size != null) return item.size + ' B';
+        if (item.estimatedSize != null) return '~' + item.estimatedSize + ' B';
+        return sortMode === 'size' ? text('サイズ未確定', 'Size unknown') : '';
       };
 
       const makeFnRowAction = (rowAddr, rowName, onToggled) => {
@@ -2985,7 +3019,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           const liveName = isFunctionStart(app, bAddr)
             ? (app.symbols?.nameAt?.(bAddr) || bm.name || functionName(app, bAddr))
             : (bm.name || bookmarkLabel(app, bAddr));
-          return { ...bm, addr: bAddr, name: liveName, size: fnSizeOf(bAddr) };
+          return { ...bm, addr: bAddr, name: liveName, ...fnSizeOf(bAddr) };
         });
         sortFunctionItems(saved, sortMode, app, editedMap);
         showRows(saved, (bm) => {
@@ -2997,7 +3031,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           return listRow({
             title: bName,
             subtitle: buildFnSubtitle(bAddr, bm),
-            meta: tags || (bm.size != null ? String(bm.size) + ' B' : ''),
+            meta: tags || sizeLabel(bm),
             badge: makeEditedBadge(bAddr.toString()),
             action,
             onClick: () => openAddressTarget(app, router, bAddr),
@@ -3017,7 +3051,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
             const hay = [eName, addressText(eAddr), entry.comment, bmEntry?.note].filter(Boolean).join(' ').toLowerCase();
             if (!hay.includes(ql)) continue;
           }
-          editedRows.push({ addr: eAddr, name: eName, size: fnSizeOf(eAddr) });
+          editedRows.push({ addr: eAddr, name: eName, ...fnSizeOf(eAddr) });
         }
         sortFunctionItems(editedRows, sortMode, app, editedMap);
         showRows(editedRows, (item) => {
@@ -3028,7 +3062,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           return listRow({
             title: prettyName(item.name) || item.name,
             subtitle: buildFnSubtitle(itemAddr),
-            meta: item.size != null ? String(item.size) + ' B' : (sortMode === 'size' ? text('サイズ未確定', 'Size unknown') : ''),
+            meta: sizeLabel(item),
             badge: makeEditedBadge(itemAddr.toString()),
             action,
             onClick: () => openAddressTarget(app, router, itemAddr),
@@ -3071,22 +3105,23 @@ function renderExplorer(app, router, route, routeContext = {}) {
           const row = listRow({
             title: prettyName(item.name) || item.name,
             subtitle: [buildFnSubtitle(itemAddr), libraryLabel(itemAddr)].filter(Boolean).join(' · '),
-            meta: item.size != null ? String(item.size) + ' B' : (sortMode === 'size' ? text('サイズ未確定', 'Size unknown') : ''),
+            meta: sizeLabel(item),
             badge: makeEditedBadge(itemAddr.toString()),
             action,
             onClick: () => openAddressTarget(app, router, itemAddr),
           });
           row.classList.add('ui-index-function');
           if (/^(sub_|loc_|fun_)[0-9a-f]+$/i.test(item.name)) row.classList.add('is-unnamed');
-          const size = Number(item.size ?? fnSizeOf(itemAddr));
-          // A following symbol bounds the gap, not the size of this function.
-          const next = size > 0 ? null : app.symbols?.nextFunctionStart?.(itemAddr);
-          const span = next == null ? size : Number(next - itemAddr);
-          if (Number.isFinite(span) && span > 0) {
-            const bar = h('span', next == null ? 'ui-fn-size' : 'ui-fn-size is-gap');
-            bar.title = next == null ? size + ' B' : text('次の関数まで ', 'To next function: ') + span + ' B';
-            bar.style.setProperty('--extent', Math.min(100, Math.log2(span + 1) * 6) + '%');
-            row.querySelector('.ui-list-row-main')?.append(bar, h('span', 'nt-size mono', span.toLocaleString() + ' B'));
+          // REG-EXPLORER-SIZE: the desktop size column and bar must use the
+          // same bounded gap as the sort, including when a region ends first.
+          const span = item.size ?? item.estimatedSize;
+          if (span != null && Number.isFinite(Number(span)) && span > 0) {
+            const estimated = item.size == null;
+            const bar = h('span', estimated ? 'ui-fn-size is-gap' : 'ui-fn-size');
+            bar.title = (estimated ? text('推定サイズ ', 'Estimated size: ') : '') + span + ' B';
+            bar.style.setProperty('--extent', Math.min(100, Math.log2(Number(span) + 1) * 6) + '%');
+            const label = (estimated ? '~' : '') + span.toLocaleString() + ' B';
+            row.querySelector('.ui-list-row-main')?.append(bar, h('span', 'nt-size mono', label));
           }
           return row;
         }, hiddenCount ? text(`ライブラリに ${hiddenCount.toLocaleString()} 件あります。`, `${hiddenCount.toLocaleString()} matches are in libraries.`) : text('関数名がまだ復元されていない可能性があります。', 'Function names may not be recovered yet.'),
@@ -3097,6 +3132,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
         if (hiddenCount && items?.length) {
           const note = h('p', 'ui-hint ui-library-hidden-note');
           note.append(text(`ライブラリ ${hiddenCount.toLocaleString()} 件を非表示 `, `${hiddenCount.toLocaleString()} library functions hidden `));
+          const label = content.querySelector('[role="status"]')?.dataset.countState;
+          if (label) note.append(`(${label}) `);
           note.append(uiButton(text('表示', 'Show'), { cls: 'ui-secondary-action', onClick: () => setHideLibrary(false) }));
           const status = content.querySelector('[role="status"]');
           if (status) status.after(note); else content.prepend(note);
@@ -3201,7 +3238,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       showRows(items, (item) => listRow({
         title: item.name,
         subtitle: item.meta,
-        onClick: () => requireFile(app, () => showClass(app, item.name)),
+        onClick: () => requireFile(app, () => showClass(app, item.name, item.kind)),
       }), text('クラス情報がありません。', 'No class information is available.'));
       // The namespace / class folder tree used to be reachable only from a chip
       // inside the search sheet. It belongs with the classes it organises.
@@ -3282,6 +3319,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
     if (scope === 'classes' || scope === 'functions') void update();
   };
   document.addEventListener('hex:wasm-analysis-updated', onWasmAnalysisUpdated);
+  const unsubIndex = scope === 'functions' ? onFunctionIndexChange(app, () => { if (!disposed) void update(); }) : null;
   const isSymbolReactiveScope = scope === 'functions' || scope === 'classes' || scope === 'data' || scope === 'external';
   const unsubStore = isSymbolReactiveScope ? (app.store?.subscribe?.((_state, patch) => {
     if (disposed || !patch) return;
@@ -3310,6 +3348,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       document.removeEventListener('hex:wasm-analysis-updated', onWasmAnalysisUpdated);
       if (typeof unsubBookmarks === 'function') unsubBookmarks();
       if (typeof unsubNotes === 'function') unsubNotes();
+      unsubIndex?.();
       if (typeof unsubStore === 'function') unsubStore();
       queryScope.abort('explorer-disposed');
       fallbackRouteController?.abort('explorer-disposed');
@@ -3434,6 +3473,30 @@ function evidenceSubtitle(item) {
   return bits.join(' · ');
 }
 
+// REG-X86-DISPLAY: the interactive query has its own variable-width path.
+// Other architectures must still stop before the fixed-width ARM64 route.
+export function requiresAssemblyView(currentArch) {
+  return !!currentArch && currentArch !== 'arm64' && currentArch !== 'aarch64' && currentArch !== 'x86_64';
+}
+
+// REG-X86-ASSEMBLY-PAGES (tests/ui/pseudocode-offthread-decompile.test.mjs):
+// A complete function can span several query pages even within the byte cap.
+export async function loadX86Assembly(analysisQueries, addr, signal) {
+  const snapshot = await analysisQueries.snapshot({ signal });
+  const rows = [];
+  while (!signal?.aborted) {
+    const offset = rows.length;
+    const { completeness, value, page } = await analysisQueries.instructions(
+      snapshot, { functionId:addr }, { offset, limit:5000 }, { signal });
+    if (signal?.aborted || completeness !== 'complete' || !Array.isArray(value)) return null;
+    if (page?.offset !== offset || offset + value.length > X86_64_DECOMPILE_MAX_BYTES) return null;
+    rows.push(...value);
+    if (page.next == null) return rows.length === page.total ? rows : null;
+    if (!value.length || page.next !== rows.length) return null;
+  }
+  return null;
+}
+
 function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   const rawAddrParam = route.params?.address;
   let addr = safeNonNegativeBigInt(rawAddrParam);
@@ -3443,11 +3506,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     return { root: s.root };
   }
   if (addr == null) addr = currentFunctionAddr(app);
-  // Pseudo-C is ARM64 only. The message alone left a beginner with nothing to
-  // press on an x86 file; offer the assembly of the same function.
+  // Keep the same function accessible even without a pseudocode producer.
   const unsupportedPseudocodeState = () => emptyState(
     text('このアーキテクチャの疑似Cは未対応です', 'Pseudocode is unavailable for this architecture'),
-    text('疑似Cへの変換は、いまは ARM64 だけに対応しています。ほかの CPU の命令を ARM64 として読み違えないよう、表示を止めています。', 'The Semantic Decompiler currently targets ARM64; Hex will not reinterpret another CPU as ARM64.'),
+    text('疑似Cは ARM64 と一部の x86_64 関数で表示できます。この関数はアセンブリで確認できます。', 'Pseudo-C is available for ARM64 and selected x86_64 functions. You can read this function in Assembly.'),
     uiButton(text('アセンブリで読む', 'Read the assembly'), {
       cls: 'ui-secondary-action',
       onClick: () => { if (addr != null) router.navigate('/code/' + addr.toString()); },
@@ -4158,6 +4220,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     };
     const fallbackProto = app.symbols?.functionPrototypeAt?.(addr) ?? null;
     const functionPrototype = resolveUserFunctionPrototype(app.notes?.types, addr, fallbackProto);
+    const dwarf = dwarfDisplayOptions(app, addr);
     const out = decompile(res.model, {
       ...imageOptions,
       allowGeneralObjcWasm: true,
@@ -4219,7 +4282,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             stringAt,
             symbolFor,
           });
-          active = nameDataSlots(Array.isArray(styled?.lines) ? styled.lines : baseClean, activeDataSlots).lines;
+          const lines = Array.isArray(styled?.lines) ? styled.lines : baseClean;
+          active = nameDataSlots(dwarf ? debugLayoutsWasm(lines, dwarf) ?? lines : lines, activeDataSlots).lines;
         } catch {
           active = structuredRawLines;
         }
@@ -4594,7 +4658,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
 
     try {
       const currentArch = String(app.store?.get?.('architecture') || app.store?.get?.('capability')?.architecture || '').toLowerCase();
-      if (currentArch && currentArch !== 'arm64' && currentArch !== 'aarch64') {
+      if (requiresAssemblyView(currentArch)) {
         content.replaceChildren(unsupportedPseudocodeState());
         return;
       }
@@ -4693,6 +4757,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         const makeAssemblyPane = () => createAssemblyPane({
           text,
           load: async () => {
+            if (currentArch === 'x86_64') {
+              return loadX86Assembly(app.analysisQueries, addr, localSignal);
+            }
             let model = res.value?.model;
             if (!model?.instructions?.length) model = (await app.analyzeFunctionAt?.(addr))?.model;
             slotComments = await loadSlotCommentsForApp(app, model, { signal: localSignal });
@@ -4797,6 +4864,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         disposeProvenanceView();
         setAssemblyShown(app.prefs?.sideAssembly !== false, { remember: false });
         const provenanceView = createDecompilerProvenanceView(res, {
+          dwarf: dwarfDisplayOptions(app, addr),
           onRowsRendered: () => findBarRef?.refresh(),
           prepareLineHighlights,
           text, signal:routeSignal, stringAt, dataSlots,
@@ -5804,8 +5872,9 @@ async function exportProjectFromProduct(app) {
   try { const blob=await app.exportProjectFile(); downloadBlob(blob,(app.store.get('fileInfo')?.name||'analysis')+'.hexproj'); toast(text('プロジェクトを書き出しました。','Project exported.')); }
   catch(error){toast(formatProjectError(error, i18nLang()));}
 }
-function exportReportFromProduct(app, format) {
+async function exportReportFromProduct(app, format) {
   if (guardFileLoading(app)) return;
+  if (!app.stringIndex && app.stringsBusy && !(await waitForReportStrings(app))) return;
   try { const { blob, name } = reportFile(app, format, { ja: ja() }); downloadBlob(blob, name); markMission(app, 'report'); toast(text('レポートを書き出しました。', 'Report exported.')); }
   catch (error) { toast(text('レポートを書き出せませんでした。', 'Could not export the report.')); console.error(error); }
 }
@@ -5930,8 +5999,7 @@ function renderDiff(app,router,routeContext = {}) {
     if(!app.store.get('fileInfo')){host.append(noFileState(app));return;}
     const state=app.getBinaryDiff?.(); const baseline=app.workspace?.baseline;
     const controls=h('div','ui-actions');
-    controls.append(uiButton(baseline?text('比較元を変更','Change baseline'):text('前のバージョンを選ぶ','Choose previous version'),{cls:'ui-primary-action',onClick:async()=>{
-      const file=await pickOneFile();if(!file||routeSignal.aborted)return;
+    const compare = async (file) => {
       const signal=compareScope.spawn('diff-baseline-replaced');
       disposeVirtual();
       host.replaceChildren(loadingState(text('比較元を解析しています…','Analysing baseline…')));
@@ -5940,6 +6008,23 @@ function renderDiff(app,router,routeContext = {}) {
         await app.workspace.diff({signal});
         if(!signal.aborted&&!routeSignal.aborted)renderContent();
       } catch(error){if(!signal.aborted&&!routeSignal.aborted)host.replaceChildren(controls,errorState(text('比較できませんでした','Could not compare'),String(error?.message||error),uiButton(text('やり直す','Try again'),{cls:'ui-secondary-action',onClick:renderContent})));}
+    };
+    controls.append(uiButton(baseline?text('比較元を変更','Change baseline'):text('前のバージョンを選ぶ','Choose previous version'),{cls:'ui-primary-action',onClick:async()=>{
+      if (guardFileLoading(app)) return;
+      // REG-DIFF-PAIR (design-refresh.browser.mjs): the picker and confirmation
+      // may outlive the current file. Never compare a pair the user didn't see.
+      const current = app.store.get('fileInfo');
+      const file = await pickOneFile();
+      if (!file || routeSignal.aborted || current !== app.store.get('fileInfo')) return;
+      alertDialog(text('この2つのファイルを比較しますか？', 'Compare these files?'),
+        text(`旧版: ${file.name}\n新版: ${current.name}`, `Previous: ${file.name}\nCurrent: ${current.name}`), {
+          signal: routeSignal,
+          confirmLabel: text('比較する', 'Compare'),
+          cancelLabel: text('キャンセル', 'Cancel'),
+          onConfirm: () => {
+            if (current === app.store.get('fileInfo') && !guardFileLoading(app)) void compare(file);
+          },
+        });
     }}));
     if(baseline)controls.append(uiButton(text('再比較','Compare again'),{cls:'ui-secondary-action',onClick:async()=>{
       const signal=compareScope.spawn('diff-rerun-replaced');
@@ -6276,6 +6361,10 @@ function dockLauncherOnTouch(nav) {
   if (!launcherEl || !mq) return () => {};
   const home = launcherEl.parentNode;
   const sync = () => {
+    // REG-DEVICE-LAUNCHER (tests/ui/pseudocode-layout.browser.mjs): once
+    // the native shell owns the sidebar, its own breakpoint places the
+    // launcher. A mouse resize through 899px otherwise covers Functions.
+    if (nav.parentNode === document.getElementById('app')) return;
     if (mq.matches) {
       if (launcherEl.parentNode !== nav) nav.append(launcherEl);
       launcherEl.classList.add('is-docked');
@@ -6502,6 +6591,8 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
     search.setAttribute('aria-label', searchTitle);
     search.title = searchTitle;
     patchHere.textContent = text('書き換え', 'Patch');
+    patchHere.title = text('この行をその場で書き換える（A）', 'Patch this line in place (A)');
+    patchHere.setAttribute('aria-label', patchHere.title);
     syncPatchButtons();
     syncAddrbarOverflow();
   };
@@ -7164,7 +7255,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     refreshHint();
   };
   const openDropdownItem = (item, { toCode = false } = {}) => {
-    if (!item) return;
+    if (!item || app.store?.get?.('fileLoading')) return;
     hideResults();
     input.blur();
     clearAfterDispatch(item, dispatchOmniboxItem(item, { ...dispatchCtx, toCode }));
@@ -7297,6 +7388,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   });
 
   const refreshDropdown = async () => {
+    if (app.store?.get?.('fileLoading')) { hideResults(); return; }
     const serial = ++dropdownSerial;
     dropdownController?.abort?.('dropdown-superseded');
     dropdownController = null;
@@ -7354,7 +7446,17 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   });
   // REG-10194-LIVE-SEARCH: a query typed while the binary opens can
   // initially match just strings. Refresh when the method names arrive.
-  const unsubscribeSymbols = app.store?.subscribe?.((_state, patch) => {
+  const unsubscribeSearch = app.store?.subscribe?.((_state, patch) => {
+    // REG-OMNIBOX-LOADING / SWITCH (issue-bainary-L3-omnibox.test.mjs):
+    // the old string scan can finish while backend.open is pending.
+    if (patch && (patch.fileLoading === true || 'file' in patch)) {
+      cancelPendingSubmit();
+      hideResults();
+      if (!('file' in patch)) return; // keep the query if opening fails
+      input.value = '';
+      refreshHint();
+      return;
+    }
     if (document.activeElement !== input || !input.value.trim() || results.hidden || activeIndex > 0) return;
     if (patch && ('symbolsGen' in patch || 'symbolsReady' in patch)) scheduleDropdown();
   });
@@ -7398,6 +7500,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     cancelPendingSubmit();
+    if (app.store?.get?.('fileLoading')) { hideResults(); return; }
     const mySerial = submitSerial;
     const rawValue = input.value;
     const rawTrimmed = rawValue.trim();
@@ -7415,7 +7518,13 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     }
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     submitController = controller;
-    const res = await buildOmniboxCandidates(app, rawValue, { ...candidateDeps(), ...(controller ? { signal: controller.signal } : {}) });
+    let res;
+    try {
+      res = await buildOmniboxCandidates(app, rawValue, candidateDeps(controller?.signal));
+    } catch (error) {
+      if (controller?.signal.aborted) return;
+      throw error;
+    }
     if (mySerial !== submitSerial || controller?.signal?.aborted) return;
     submitController = null;
     const top = res?.items?.[0];
@@ -7429,10 +7538,11 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     input.setAttribute('aria-label', text('検索と移動', 'Search and navigate'));
     results.setAttribute('aria-label', text('クイックジャンプ候補', 'Instant jump results'));
     refreshHint(); // also sets the button label for the current input
+    if (!results.hidden) void refreshDropdown();
   };
   const destroy = () => {
     cancelPendingSubmit();
-    unsubscribeSymbols?.();
+    unsubscribeSearch?.();
     hideResults();
     document.removeEventListener('pointerdown', onDocPointerDown);
     window.removeEventListener('resize', onViewportOmniboxSync);
@@ -7584,7 +7694,7 @@ export function installProductUI(app, { beforeStart } = {}) {
   const unsubFunctionSidebar = app.store?.subscribe?.((_state, patch) => {
     if (!patch) return;
     if ('fileInfo' in patch) syncFunctionSidebar();
-    if ('symbolsGen' in patch || 'symbolsReady' in patch) onFunctionsChanged();
+    if ('symbolsGen' in patch || 'symbolsReady' in patch || 'fileLoading' in patch) onFunctionsChanged();
   });
   /*
    * The destinations live in the chrome row, not in a rail down the left edge.
@@ -8013,16 +8123,17 @@ export function installProductUI(app, { beforeStart } = {}) {
                instead of disassembling it into meaningless instructions. */
             if (region && !region.exec) {
               if (app.store.get('currentRegion')?.id !== region.id) app.selectRegion(region, { silent: true });
-              if (app.store.get('displayMode') !== 'hex') { app.setMode?.('hex'); autoHexForData = true; }
+              if (app.store.get('displayMode') !== 'hex') { app.setMode?.('hex', { remember: false }); autoHexForData = true; }
               app.goToAddress(target, { announce: true, history: false });
             } else {
               // Leaving data we switched to Hex for: back to assembly for code.
-              if (autoHexForData && region?.exec) { app.setMode?.('asm'); autoHexForData = false; }
+              if (autoHexForData && region?.exec) { app.setMode?.('asm', { remember: false }); autoHexForData = false; }
               if (app.goToAddress(target, { announce: false, history: false })) {
                 // Select the requested line so the address bar and the next
                 // action refer to it, not to whatever is at the top.
-                const row = app.viewer?.rowOfAddress?.(target);
-                if (row != null) { app.viewer.select(row, false); app.store.set({ selectedRow: row }); }
+                app.viewer?.selectAddressWhenReady?.(target, {
+                  onApplied: (row) => app.store.set({ selectedRow: row }),
+                });
               }
             }
           } catch { recordFallback('product-base:catch_L6042'); } finally { routingCodeAddress = false; }
@@ -8282,6 +8393,8 @@ export function installProductUI(app, { beforeStart } = {}) {
       /^(BUTTON|A|SUMMARY)$/.test(tag)
       || (target.closest?.('button, a, summary, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="option"], [role="listbox"]')
         && !target.closest?.('.ui-pseudocode-line'))
+      // REG-DEVICE-WARNING: Space scrolls focused diagnostics, even on a code route.
+      || target.closest?.('.integrity-banner-body')
       || target.closest?.('.tok-fn-link, .tok-addr-link')
     ));
     if (key === 'y' && !event.shiftKey && target?.closest?.('.tok-fn-link, .tok-addr-link, [data-entity-kind]') && app?.v6) {
@@ -8493,22 +8606,26 @@ export function installProductUI(app, { beforeStart } = {}) {
     pendingLanding = null;
     const target = pickLandingFunction(app, { sample: pending.sample });
     if (target == null) return;
+    // REG-DEVICE-LANDING (workbench-columns.browser): a mode change, a
+    // restored position or an explicit jump wins over delayed symbols.
+    if (userNavigatedSinceFileOpen || router.current?.fullPath !== '/code') return;
+    if (app.lastDeltaRestore || app.store.get('deltaRestored')) return;
+    if (app.store.get('displayMode') !== pending.mode || app.store.get('currentRegion') !== pending.region) return;
+    const selected = app.store.get('selectedRow');
+    if (selected != null && selected >= 0) return;
+    const top = safeBigInt(app.store.get('currentAddress'));
+    if (top != null && pending.region?.vmAddr != null && top !== BigInt(pending.region.vmAddr)) return;
     if (pending.sample) {
-      if (userNavigatedSinceFileOpen || router.current?.route?.id !== 'code') return;
+      functionSidebar.setLanding(target);
       router.navigate('/function/' + target.toString() + '/pseudocode', { replace: true });
       return;
     }
-    if (userNavigatedSinceFileOpen || router.current?.fullPath !== '/code') return;
-    if (app.lastDeltaRestore?.restoredRoutePath || app.store.get('deltaRestored')?.restoredRoutePath) return;
-    // Still where the file opened (top of the default section, nothing selected)?
-    const sel = app.store.get('selectedRow');
-    if (sel != null && sel >= 0) return;
-    const region = app.store.get('currentRegion');
-    const top = safeBigInt(app.store.get('currentAddress'));
-    if (top != null && region?.vmAddr != null && top !== BigInt(region.vmAddr)) return;
     if (!originalGoToAddress?.call(app, target, { history: false })) return;
-    const row = app.viewer?.rowOfAddress?.(target);
-    if (row != null) { app.viewer.select(row, false); app.store.set({ selectedRow: row, currentAddress: target }); }
+    functionSidebar.setLanding(target);
+    // Variable-width rows may arrive after the navigation request.
+    app.viewer?.selectAddressWhenReady?.(target, {
+      onApplied: (row) => app.store.set({ selectedRow: row, currentAddress: target }),
+    });
     const entry = app.navigationEntry?.(target, functionName(app, target));
     if (entry) app.navigation?.reset?.(entry);
   };
@@ -8517,6 +8634,8 @@ export function installProductUI(app, { beforeStart } = {}) {
   }) || null;
   const onFileOpened = (event) => {
     closeAllSheets();
+    autoHexForData = false;
+    listedFunction = null;
     functionSidebar.reset();
     fileMap.invalidate();
     app._pseudocodeCache?.clear?.();
@@ -8524,7 +8643,10 @@ export function installProductUI(app, { beforeStart } = {}) {
     landingDismissed = false;
     appliedDeltaRouteToken = null;
     router.navigate('/code');
-    pendingLanding = { epoch: app.backend?.gen, sample: Boolean(event?.detail?.sample) };
+    pendingLanding = {
+      epoch: app.backend?.gen, sample: Boolean(event?.detail?.sample),
+      mode: app.store.get('displayMode'), region: app.store.get('currentRegion'),
+    };
     tryLandOnFirstFunction();
     syncLandingCard();
     assistant?.refresh();

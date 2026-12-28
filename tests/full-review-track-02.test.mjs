@@ -321,6 +321,29 @@ test('T2-H1: CodeViewer _paintBase applies .hit / .sel-first / .sel-last when ro
   }
 });
 
+test('REG-SELECTION-GESTURE: a late click must not reselect a register after a newer selection', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const vp = { addEventListener(type, fn) { this[type] = fn; } };
+  const selected = [];
+  const viewer = Object.assign(Object.create(CodeViewer.prototype), {
+    vp, totalRows: 10, select(row) { selected.push(row); },
+    setHighlightedReg(reg) { this.highlightedReg = reg; },
+  });
+  viewer._bindPointer();
+  const target = { dataset: { reg: 'x29' }, closest: s => s === '.row' ? { _row: 3 } : target };
+  const event = { target, pointerType: 'touch', pointerId: 1, detail: 1 };
+  vp.pointerdown(event);
+  vp.pointerup(event);
+  viewer.select(4);
+  t.mock.timers.tick(606);
+  vp.click(event);
+  assert.deepEqual(selected, [3, 4]);
+  assert.equal(viewer.highlightedReg, 'x29');
+  vp.click({ target, detail: 0 });
+  assert.deepEqual(selected, [3, 4, 3]);
+  assert.equal(viewer.highlightedReg, null);
+});
+
 /* ── T2-H2: Variable-length goToFunction triggers analyzeFunctionAt + deferred selection ── */
 test('T2-H2: CodeViewer.selectAddressWhenReady defers selection until variable rows arrive and app.js goToFunction runs analyzeFunctionAt', () => {
   const prevDoc = globalThis.document;
@@ -352,6 +375,18 @@ test('T2-H2: CodeViewer.selectAddressWhenReady defers selection until variable r
     viewer.totalRows = 1;
     viewer.totalRowsBig = 1n;
     assert.equal(viewer._applyPendingAddressTarget(), true);
+    assert.deepEqual(applied, [0]);
+    assert.equal(viewer.selectedRow, 0);
+    assert.equal(viewer.markedRow, 0);
+
+    // REG-SELECTION-GENERATION: a tap before the next decode completes
+    // supersedes the delayed jump, even when the user reselects row 0.
+    assert.equal(viewer.selectAddressWhenReady(0x401003n, { mark: true, onApplied: r => applied.push(r) }), false);
+    viewer.select(0);
+    viewer.variableRows = Object.freeze([...viewer.variableRows, { address: 0x401003n, length: 1 }]);
+    viewer.totalRows = 2;
+    viewer.totalRowsBig = 2n;
+    assert.equal(viewer._applyPendingAddressTarget(), false);
     assert.deepEqual(applied, [0]);
     assert.equal(viewer.selectedRow, 0);
     assert.equal(viewer.markedRow, 0);

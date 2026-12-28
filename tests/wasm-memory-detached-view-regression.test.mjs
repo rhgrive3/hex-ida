@@ -180,3 +180,25 @@ test('leaf lookahead preserves a WASM-backed caller and respects name-only overr
     assert.equal(result.lossFlags & 2, 2);
   }
 });
+
+// REG-ARM64-SPILL-ARGS. The -O0 ELF main copied bytes through X2 before
+// setting W1/W0. The callee's private spill slots only consume W0 and W1.
+test('a framed word leaf excludes stale X2 and keeps forwarded W1 in display', () => {
+  resetHexEngineForTest();
+  const body = new Uint8Array(new Uint32Array([
+    0xd10043ff, 0xb9000fe0, 0xb9000be1, 0xb9400fe1,
+    0xb9400be0, 0x0b000020, 0x910043ff, 0xd65f03c0,
+  ]).buffer);
+  const run = (second, size = body.length) => wasmDecompileArm64Function({
+    words: [0xa9bf7bfd, 0x52800122, second, 0x52800060, 0x9400003c, 0xa8c17bfd, 0xd65f03c0],
+    baseAddr: 0x4000n, funcName: 'entry', globalDataDisplay: true,
+    symbolFor: addr => addr === 0x4100n ? 'combine' : null,
+    readBytes: addr => addr === 0x4100n ? body.subarray(0, size) : null,
+  });
+  const known = run(0x52800081);
+  assert.match(known.pseudocode, /combine\(3, 4\)/);
+  assert.match(known.pseudocode, /entry\(void\)/);
+  assert.equal(known.lossFlags & 2, 2, 'argument evidence is not a declaration');
+  assert.match(run(0xd503201f).pseudocode, /combine\(3, a2\)/);
+  assert.doesNotMatch(run(0x52800081, body.length - 4).pseudocode, /combine\(3, 4\)/);
+});

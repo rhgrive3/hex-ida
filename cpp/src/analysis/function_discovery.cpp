@@ -295,6 +295,81 @@ struct DiscoveryCursor {
     return encoding;
   }
 };
+
+// REG-ELF-A64-STARTUP (tests/binary/aarch64-plt-thunk-symbols.test.mjs).
+// A stripped glibc PIE can have an FDE for main but none for call_weak_fn.
+// Only request the two indirect reads identified by the actual entry and
+// DT_INIT. Recheck the code and both addresses on the second, stateless call.
+// Layout (bytes): entry[52], init[24], fini[20], then on reply helper[20],
+// padding[4] and the loader's u64 fields from elf-aarch64-startup.js.
+int32_t elf_startup(const uint8_t* b, uint32_t n, uint64_t entry, uint64_t init,
+                    uint64_t fini, uint64_t helper, uint64_t* out, uint32_t cap) {
+  if ((n != 96 && n != 200) || cap < 5) return -1;
+  auto word = [b](uint32_t p) {
+    return uint32_t(b[p]) | (uint32_t(b[p+1]) << 8) |
+           (uint32_t(b[p+2]) << 16) | (uint32_t(b[p+3]) << 24);
+  };
+  auto data = [&](uint32_t p) { return word(p) | (uint64_t(word(p+4)) << 32); };
+  auto code = [](uint64_t pc, uint32_t len) {
+    return pc && !(pc & 3) && pc <= UINT64_MAX - len;
+  };
+  auto branch = [](uint32_t w, uint64_t pc, bool link) -> uint64_t {
+    uint64_t target;
+    if (bool(w >> 31) != link || !hex_arm64_branch_imm26(w, pc, &target) ||
+        ((w & (1u << 25)) ? target > pc : target < pc)) return 0;
+    return target;
+  };
+  // ADRP X0; LDR X0,[X0,#imm]. A W load, another base or a wrapped
+  // displacement cannot identify the pointer passed in X0.
+  auto slot = [](uint32_t adrp, uint32_t ldr, uint64_t pc) -> uint64_t {
+    HexArm64PcRel page{};
+    if (!hex_arm64_pc_rel_target(adrp, pc, &page) || !page.page || page.reg ||
+        ((adrp & (1u << 23)) ? page.value > pc : page.value < (pc & ~4095ULL)) ||
+        (ldr & 0xffc003ffu) != 0xf9400000u) return 0;
+    const uint64_t offset = ((ldr >> 10) & 4095u) * 8u;
+    return page.value <= UINT64_MAX - offset ? page.value + offset : 0;
+  };
+  auto landing = [](uint32_t w) { return w == 0xd503201f || w == 0xd503245f; };
+  auto frame = [&](uint32_t p, uint32_t end) {
+    return landing(word(p)) && word(p+4) == 0xa9bf7bfd && word(p+8) == 0x910003fd &&
+           word(end-8) == 0xa8c17bfd && word(end-4) == 0xd65f03c0;
+  };
+  // REG-ELF-A64-STARTUP: an arbitrary ADRP/LDR or an intervening write
+  // to X0 before BL must not rename the address held in the GOT.
+  const bool start = code(entry,52) && landing(word(0)) &&
+      word(4) == 0xd280001d && word(8) == 0xd280001e && word(12) == 0xaa0003e5 &&
+      word(16) == 0xf94003e1 && word(20) == 0x910023e2 && word(24) == 0x910003e6 &&
+      word(36) == 0xd2800003 && word(40) == 0xd2800004;
+  const uint64_t got = start ? slot(word(28),word(32),entry+28) : 0;
+  const uint64_t callee = code(init,24) && frame(52,76) ? branch(word(64),init+12,true) : 0;
+  if (n == 96) {
+    out[0] = got;
+    out[1] = callee;
+    return 2;
+  }
+
+  const uint64_t libc = data(120), abort_plt = data(128), gmon = data(136);
+  const uint64_t main = data(168);
+  const bool startup = got && libc && abort_plt && libc != abort_plt &&
+      branch(word(44),entry+44,true) == libc && branch(word(48),entry+48,true) == abort_plt;
+  // A symbol-bearing or duplicate relocation, a non-RELATIVE entry, or
+  // an addend in the middle of a function provides no main identity.
+  const bool have_main = startup && data(144) == got && data(152) == 1027 &&
+      !data(160) && code(main,4) && main == data(176) && main != entry &&
+      main != init && main != fini && main != callee;
+  // The conditional must skip the tail B to the RET. The weak GLOB_DAT
+  // and the PLT JUMP_SLOT must both refer to the same __gmon_start__.
+  const bool weak = code(helper,20) && helper == callee && helper != init &&
+      gmon && data(184) && data(192) == 1025 &&
+      slot(word(96),word(100),helper) == data(184) && word(104) == 0xb4000040 &&
+      branch(word(108),helper+12,false) == gmon && word(112) == 0xd65f03c0;
+  out[0] = startup ? entry : 0;
+  out[1] = have_main ? main : 0;
+  out[2] = weak ? init : 0;
+  out[3] = weak ? helper : 0;
+  out[4] = weak && code(fini,20) && frame(76,96) ? fini : 0;
+  return 5;
+}
 }  // namespace
 
 // REG-DISCOVERY-RECORDS (tests/wasm-function-discovery.test.mjs). These
@@ -322,6 +397,7 @@ int32_t hex_discovery_records(uint32_t* h, uint32_t bytes, uint32_t op,
     addr=field+p+static_cast<uint64_t>(delta);
     return delta<0 ? addr<=field+p : addr>=field+p;
   };
+  if (op==11) return elf_startup(b,n,field,image,lo,hi,out,cap);
   if (op==0) {
     if (lo>=hi || arg>n) return -1;
     uint32_t p=0;

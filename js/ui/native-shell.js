@@ -18,6 +18,7 @@ import { h } from './primitives.js';
 import { icon } from './icons.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { menu } from '../ui.js';
+import { functionCountLabel, getCanonicalCounts, onFunctionIndexChange } from './canonical-counts.js';
 
 
 export function installNativeShell(app, ui) {
@@ -111,9 +112,19 @@ export function installNativeShell(app, ui) {
     showSelected();
   };
   app.viewer.onInstruction = (row) => {
-    // Scrolled out of the window or still loading: keep what was explained.
-    if (!row || !row._mn || row._mn === '…') return;
+    // REG-SELECTION-GENERATION (design-refresh.browser.mjs): scrolling
+    // may hide the selected row. Only keep its actions for that same address.
+    if (!row || !row._mn || row._mn === '…') {
+      if (!selected) return;
+      const viewer = app.viewer;
+      if (viewer.mode === 'asm' && viewer.region === selected.region && viewer.selectedRow >= 0 &&
+          viewer.rowAddress(viewer.selectedRow) === BigInt('0x' + selected.addr)) return;
+      selected = null;
+      showSelected();
+      return;
+    }
     const next = {
+      region: app.viewer.region,
       addr: row.querySelector('.c-addr')?.textContent || '',
       bytes: row.querySelector('.c-hex')?.textContent || '',
       mnemonic: row._mn,
@@ -255,13 +266,19 @@ export function installNativeShell(app, ui) {
   /* ── arrangement ────────────────────────────────────────────────────── */
   const place = () => {
     const launcher = document.getElementById('ai-launcher');
+    // REG-LAUNCHER-FOCUS (pseudocode-layout.browser): moving the focused
+    // button from the open phone list to the iPad toolbar loses focus on
+    // append. Restore it after clearing the toolbar's inert state.
+    const focused = launcher?.matches(':focus');
     if (wide.matches) {
       if (nav.parentNode !== shell) shell.append(nav);
       if (launcher && launcher.parentNode !== chrome) { launcher.classList.add('is-docked'); chrome.append(launcher); }
       setSide(false, { focus: false });
+      if (focused) launcher.focus({ preventScroll: true });
     } else {
       if (nav.parentNode !== shell) shell.append(nav);
       if (launcher && launcher.parentNode !== nav) { launcher.classList.add('is-docked'); nav.append(launcher); }
+      if (focused && !sideOpen) sideButton.focus({ preventScroll: true });
     }
     for (const [key, value] of [['role', 'button'], ['tabindex', '0'], ['aria-haspopup', 'menu']]) {
       if (wide.matches) title.removeAttribute(key); else title.setAttribute(key, value);
@@ -281,12 +298,32 @@ export function installNativeShell(app, ui) {
     showFunction();
   };
   const set = (node, value) => { if (node.textContent !== value) node.textContent = value; };
+  // The status bar reports all starts. The sidebar reports the current
+  // filter and its hidden libraries, so the two totals can differ.
+  const functions = h('span', 'nt-function-count');
+  one('#st-left')?.after(functions);
+  const countFunctions = () => {
+    functions.hidden = !app.store.get('fileInfo') || !app.store.get('canDisassemble');
+    if (functions.hidden) return;
+    const { discovered, countState } = getCanonicalCounts(app).functions;
+    const total = discovered.toLocaleString();
+    const label = functionCountLabel(countState, pick);
+    set(functions, [discovered || countState !== 'indexing' ? pick(`関数 ${total} 件`, `${total} functions`) : '', label].filter(Boolean).join(' · '));
+  };
+  const unsubscribeIndex = onFunctionIndexChange(app, countFunctions);
+  const unsubscribeCounts = app.store.subscribe((_state, patch) => {
+    if (patch && ['symbolsGen', 'symbolsReady', 'fileInfo', 'fileLoading', 'canDisassemble'].some(key => key in patch)) countFunctions();
+  });
+  document.addEventListener('hex:language-changed', countFunctions, { signal });
+  countFunctions();
   // A page range means little on a phone, where the list simply goes on.
   const totalOf = (screen) => {
-    const line = screen.querySelector('.ui-explorer-content > [role="status"]')?.textContent || '';
+    const status = screen.querySelector('.ui-explorer-content > [role="status"]');
+    const line = status?.textContent || '';
     const total = /([\d,]+\+?)\s*件/.exec(line)?.[1] || /of\s+([\d,]+\+?)/.exec(line)?.[1];
     const scope = screen.querySelector('.ui-tab.active')?.textContent.trim() || '';
-    return total ? `${scope} ${pick(`${total} 件`, `(${total})`)}` : scope;
+    const summary = total ? `${scope} ${pick(`${total} 件`, `(${total})`)}` : scope;
+    return [status?.dataset.countState, summary].filter(Boolean).join(' · ');
   };
   const sync = () => {
     const screen = one('.ui-route-host:not([hidden]) > .ui-screen');
@@ -336,6 +373,9 @@ export function installNativeShell(app, ui) {
   const destroy = ui.destroy;
   ui.destroy = (...args) => {
     observer.disconnect();
+    unsubscribeIndex?.();
+    unsubscribeCounts();
+    functions.remove();
     paneSize?.disconnect();
     root.style.removeProperty('--nt-pane-h');
     abort.abort();

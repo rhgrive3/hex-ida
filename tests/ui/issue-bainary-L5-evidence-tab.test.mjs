@@ -265,3 +265,53 @@ test('Evidence tab renders standard empty state when both engine evidence and pi
   assert.equal(view.root.querySelector('.ui-pinpoint-evidence-section'), null);
   view.dispose();
 });
+
+// REG-DEVICE-EVIDENCE-11: opening main directly on arm64.elf returns
+// evidence-store-unavailable. The route must explain how a goal gets linked
+// to this function, even when there are some independent evidence rows.
+for (const [lang, reason, rows] of [
+  ['en', 'evidence-store-unavailable', []],
+  ['ja', 'invalid-function-range', []],
+  ['en', null, [{ title: 'Function boundary', verdict: 'unverified' }]],
+]) {
+  test(`Standalone Evidence explains goal search and links to Investigate (${lang}, ${reason || 'rows'})`, async () => {
+    setupDom(lang);
+    const navigated = [];
+    const app = {
+      store: { get: k => k === 'fileInfo' ? { name: 'arm64.elf' } : null },
+      analysisQueries: {
+        snapshot: async () => ({ analysisEpoch: 1 }),
+        evidence: async (_, query) => {
+          assert.equal(query.functionId, 4096n);
+          return { value: rows, completeness: 'partial', status: { reason }, page: { next: null } };
+        },
+      },
+    };
+    const router = { current: null, onRoute: () => null, navigate: path => navigated.push(path) };
+    installCanonicalProductEvidence(app, { router, actions: null });
+    const view = router.onRoute({
+      route: { id: 'function' }, params: { address: '4096', tab: 'evidence' },
+      fullPath: '/function/4096/evidence',
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    const panel = view.root.querySelector('.ui-workspace-content');
+    assert.match(panel.textContent, lang === 'ja' ? /目的.*候補.*根拠/ : /goal.*candidate.*Evidence/i);
+    assert.equal(panel.querySelector('.ui-pinpoint-evidence-section'), null);
+    if (rows.length) {
+      assert.match(panel.textContent, /Function boundary/);
+      assert.ok(panel.querySelector('.ui-partial-note'));
+    } else {
+      assert.ok(panel.querySelector('.ui-empty-state'));
+      assert.equal(panel.querySelector('.evidence-badge'), null);
+    }
+    const investigate = panel.querySelector('.ui-evidence-investigate');
+    assert.ok(investigate);
+    investigate.click();
+    assert.equal(navigated.at(-1), '/investigate');
+    if (reason === 'invalid-function-range') {
+      panel.querySelector('.ui-evidence-code').click();
+      assert.equal(navigated.at(-1), '/code/4096');
+    }
+    view.dispose();
+  });
+}

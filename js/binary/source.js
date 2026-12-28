@@ -10,12 +10,13 @@ export class ByteSourceError extends Error {
 }
 
 export class ByteSourceRangeError extends ByteSourceError {
-  constructor(message, { offset = null, length = null, size = null } = {}) {
+  constructor(message, { offset = null, length = null, size = null, shortRead = false } = {}) {
     super(message, 'BYTE_SOURCE_RANGE_ERROR');
     this.name = 'ByteSourceRangeError';
     this.offset = offset;
     this.length = length;
     this.size = size;
+    if (shortRead) this.shortRead = true;
   }
 }
 
@@ -103,7 +104,7 @@ export class ByteSource {
     throwIfAborted(options.signal);
     if (bytes.byteLength !== range.length) {
       throw new ByteSourceRangeError(`truncated read: expected ${range.length} bytes, received ${bytes.byteLength}`, {
-        offset: range.offset, length: BigInt(range.length), size: this.size,
+        offset: range.offset, length: BigInt(range.length), size: this.size, shortRead: bytes.byteLength < range.length,
       });
     }
     return bytes;
@@ -182,7 +183,7 @@ class DelegatingByteSource extends ByteSource {
     throwIfAborted(options.signal);
     if (bytes.byteLength !== range.length) {
       throw new ByteSourceRangeError(`truncated read: expected ${range.length} bytes, received ${bytes.byteLength}`, {
-        offset: range.offset, length: BigInt(range.length), size: this.size,
+        offset: range.offset, length: BigInt(range.length), size: this.size, shortRead: bytes.byteLength < range.length,
       });
     }
     return bytes;

@@ -185,4 +185,25 @@ test('#5009 analysisFromBinaryImage only adopts symbols with known-defined ident
   assert.ok(!unknownNull.names.includes('unknownNullAddr'), 'defined:null with null address never adopted');
 });
 
+test('REG-ELF-STT-FILE keeps filenames out of the address map without losing real VA zero', () => {
+  const image = parseELF(buildElf([
+    { name: 'binary-test.c', info: 4, shndx: 0xfff1 },
+    { name: 'bad.c', info: 0x14, shndx: 1, value: 0x400000 },
+    { name: 'undef.c', info: 0x14, shndx: SHN_UNDEF },
+    { name: 'realZero', info: 1, shndx: 1, value: 0 },
+  ]));
+  for (const name of ['binary-test.c', 'bad.c', 'undef.c']) {
+    const file = symbolNamed(image, name);
+    assert.equal(file.kind, 'file');
+    assert.equal(file.address, null);
+    assert.equal(file.addressDomain, 'file');
+  }
+  assert.equal(symbolNamed(image, 'bad.c').originalValue, 0x400000n);
+  assert.equal(image.imports.length, 0);
+  assert.equal(image.exports.length, 0);
+  const analysis = analysisFromBinaryImage(image);
+  assert.deepEqual(analysis.names.filter((_, i) => analysis.addrs[i] === 0n), ['realZero']);
+  assert.ok(!analysis.names.includes('bad.c'));
+});
+
 console.log('issue-5009 ELF unknown-symbol address: ok');

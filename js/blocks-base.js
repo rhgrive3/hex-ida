@@ -1069,6 +1069,9 @@ export function analyzeDataFlow(insns, opts) {
     /* ── メモリ ── */
     if (insn.memory) {
       const m = insn.memory;
+      // REG-STRUCT-PCREL (review-923-shard-02): capture before a load
+      // overwrites its base. ADRP offsets describe a page, not object fields.
+      m.pcRelativeBase = get(m.base)?.kind === 'address';
       /*
        * 添字レジスタが「どこから読まれた値か」を残す。
        * `ldr x0, [x0, x8]` の x8 が _OBJC_IVAR_$_Class._field から来ていれば、
@@ -1136,7 +1139,8 @@ export function analyzeDataFlow(insns, opts) {
             v = value('loaded', { at: { base: m.base, disp: dDisp }, addr, size: m.size },
               SCORE.high, [ev('load', insn.row, { base: m.base, disp: dDisp, addr })], insn.row);
             flow('mem->reg', insn.row, m.base, dst, v);
-            if (addr != null) addressRefs.push({ row: insn.row, addr, value: v, load: true });
+            if (addr != null) addressRefs.push({ row: insn.row, addr, value: v, load: true,
+              accessStart: isPair ? addr - stride * BigInt(di - 1) : addr });
           }
           set(dst, v);
         }
@@ -1374,7 +1378,7 @@ export function buildBasicBlocks(insns, opts) {
   for (let i = 0; i < succ.length; i++) {
     for (const j of succ[i]) if (j >= 0 && j < preds.length && !preds[j].includes(i)) preds[j].push(i);
   }
-  return { blocks, joinRows, backEdges, preds };
+  return { blocks, joinRows, backEdges, preds, succ };
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -1718,6 +1722,7 @@ export function buildSemanticModel(raw, opts) {
     diagnostics,
     instructions: insns,
     basicBlocks: bbInfo.blocks,
+    blockSuccessors: bbInfo.succ,
     backEdges: bbInfo.backEdges,
     flows: flow.flows,
     flowByRow: flow.byRow,

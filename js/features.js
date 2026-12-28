@@ -36,7 +36,8 @@ const FEATURES = [
   },
   {
     id: 'gacha', ja: 'ガチャ・抽選・報酬', en: 'Gacha and rewards',
-    re: /gacha|lottery|draw(?!er|able|ing|call|rect)|reward|bonus|present(?!er|ation|view|controller|modal|sheet|dialog)|gift|login_?bonus|ガチャ|抽選|報酬|ボーナス|プレゼント|received|受け取|排出|確率|レア/i,
+    // REG-FEATURE-SOURCES: match resource-key words, not GADRewardedAd.
+    re: /(?<![a-z0-9])(?:gacha|lottery|draw|reward|bonus|present|gift|loginbonus|received)(?![a-z0-9])|ガチャ|抽選|報酬|ボーナス|プレゼント|受け取|排出|確率|レア/i,
   },
   {
     id: 'save', ja: 'セーブ・データ保存', en: 'Save data',
@@ -312,7 +313,7 @@ function insertSorted(list, addr, text, score, limit) {
   }
 }
 
-function classifyAndInsert(addr, text, buckets, limit) {
+function classifyAndInsert(addr, text, buckets, limit, counts = null) {
   const s = text.trim();
   const len = s.length;
   if (len < 2) return;
@@ -333,6 +334,7 @@ function classifyAndInsert(addr, text, buckets, limit) {
       if (strongScore < 0) strongScore = strength(text, false, !nonAscii);
       score = strongScore;
     }
+    if (counts) counts[i]++;
     insertSorted(buckets[i], addr, text, score, limit);
   }
 }
@@ -383,16 +385,37 @@ export async function classifyFeaturesAndEngineAsync(strings, options = {}) {
   let detectedEngine = null;
   let detectedEngineRank = ENGINES.length;
 
+  const metadata = [
+    { id: '__objc_classname', label: pick('Objective-C クラス名', 'Objective-C class names'), items: [], matched: 0 },
+    { id: '__objc_methname', label: pick('Objective-C メソッド名', 'Objective-C method names'), items: [], matched: 0 },
+  ];
+  const counts = FEATURES.map(() => 0);
+  const scanner = options.scanner;
   const total = strings?.length || 0;
+  let count = 0;
+  let batch = [];
   for (let i = 0; i < total; i++) {
     if (signal?.aborted) break;
     if (i > 0 && i % chunkSize === 0) {
+      if (scanner) scanner.append(batch, i - batch.length, counts);
+      batch = [];
       if (typeof options.onProgress === 'function') options.onProgress(i, total);
       await new Promise((r) => setTimeout(r, 0));
       if (signal?.aborted) break;
     }
     const s = strings[i];
+    // Preserve original row numbers for the engine's retained indices.
+    if (scanner) batch.push(null);
     if (typeof s?.text !== 'string') continue;
+    const section = s.region?.section ?? s.section;
+    const group = section === metadata[0].id ? metadata[0] : section === metadata[1].id ? metadata[1] : null;
+    if (group) {
+      group.matched++;
+      if (group.items.length < limit) group.items.push({ text: s.text, addr: s.addr });
+      continue;
+    }
+    count++;
+    if (scanner) { batch[batch.length - 1] = s; continue; }
     if (detectedEngineRank > 0 && ALL_ENGINES_RE.test(s.text)) {
       for (let ei = 0; ei < detectedEngineRank; ei++) {
         const e = ENGINES[ei];
@@ -404,18 +427,22 @@ export async function classifyFeaturesAndEngineAsync(strings, options = {}) {
       }
     }
     if (limit <= 0) continue;
-    classifyAndInsert(s.addr, s.text, buckets, limit);
+    classifyAndInsert(s.addr, s.text, buckets, limit, counts);
   }
 
-  const out = [];
-  for (let i = 0; i < FEATURES.length; i++) {
-    const list = buckets[i];
-    if (!list.length) continue;
-    const f = FEATURES[i];
-    out.push({ id: f.id, label: pick(f.ja, f.en), items: list });
+  if (scanner && batch.length && !signal?.aborted) scanner.append(batch, total - batch.length, counts);
+  const result = scanner ? scanner.finish(strings) : {
+    engine: detectedEngine,
+    features: FEATURES.map((f, i) => ({ id: f.id, label: pick(f.ja, f.en), items: buckets[i] }))
+      .filter(f => f.items.length),
+  };
+  if (scanner && limit < 200) {
+    for (const f of result.features) f.items.length = Math.min(f.items.length, limit);
+    result.features = result.features.filter(f => f.items.length);
   }
-  out.sort((a, b) => b.items.length - a.items.length);
-  return { features: out, engine: detectedEngine, count: total };
+  for (const f of result.features) f.matched = counts[FEATURES.findIndex(x => x.id === f.id)];
+  result.features.sort((a, b) => b.matched - a.matched);
+  return { ...result, count, metadata: metadata.filter(f => f.items.length) };
 }
 
 // Presentation only. WASM returns feature ordinals and a one-based engine.

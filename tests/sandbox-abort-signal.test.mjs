@@ -137,3 +137,27 @@ test('already-aborted valid signal preserves immediate cancellation', async () =
     harness.restore();
   }
 });
+
+test('REG-SCRIPT-PARTIAL: the 30 second script deadline reports timeout and tears down the worker', async () => {
+  const harness = installSandboxDom();
+  let deadline, expire;
+  const restore = setGlobal('setTimeout', (callback, delay) => {
+    deadline = delay;
+    expire = callback;
+    return 1;
+  });
+  try {
+    const pending = runInSandbox({ source: 'await new Promise(() => {})', api: {}, out() {} });
+    assert.equal(deadline, 30_000);
+    expire();
+    const result = await pending;
+    assert.equal(result.timedOut, true);
+    assert.ok(result.error);
+    assert.equal(harness.state.terminateMessages, 1);
+    assert.equal(harness.state.portClosed, 1);
+    assert.equal(harness.state.frameRemoved, 1);
+  } finally {
+    restore();
+    harness.restore();
+  }
+});

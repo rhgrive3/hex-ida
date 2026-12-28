@@ -1,8 +1,8 @@
-import { isUnmappedFileRegion } from '../../binary/region-lookup.js';
+import { isStringCandidate, isUnmappedFileRegion } from '../../binary/region-lookup.js';
 import { classifyFunction, discoverSubsystems } from '../../recognition/classifier.js';
 import { recognitionVendorContext } from '../library-code.js';
 import { assertAnalysisSnapshot } from './snapshot.js';
-import { STRING_SCAN_BUDGET, CompactStringTable, computeStringBatchBudget, createStringCursor, scanStringBatch } from '../../string-budget.js';
+import { STRING_SCAN_BUDGET, canReplayStringCursor, resumeRequestedStrings, CompactStringTable, computeStringBatchBudget, createStringCursor, scanStringBatch } from '../../string-budget.js';
 import { jsonSafe, stableDigest } from '../../core/identity/index.js';
 
 const REPORT_BINDINGS = new WeakMap();
@@ -170,13 +170,13 @@ function canonicalSliceStateDimension(app, snapshot = null) {
   return `${backendId}|${binaryId}|${gen}|${slice}`;
 }
 
-function newStringState(app, snapshot = null, { epochReset = false } = {}) {
+function newStringState(app, snapshot, { epochReset, autoWasm }) {
   const regions = app.store?.get?.('regions') || [];
   const targets = regions.filter((region) => region?.size > 0n &&
-    (region.cstrings || /string|cstring|objc_methname|objc_method|objc_classname|objc_class|oslogstring|const|ustring|swift5_reflstr/i.test(region.section || '')))
+    isStringCandidate(region))
     .sort((a, b) => stringPriority(a) - stringPriority(b));
   const current = app.store?.get?.('currentRegion') || null;
-  if (!targets.length && current?.size > 0n) targets.push(current);
+  if (!targets.length && current?.size > 0n && !current.stringMetadata) targets.push(current);
   const totalInputBytes = targets.reduce((sum, r) => sum + Number(r?.size || 0), 0);
   const batchConfig = computeStringBatchBudget(totalInputBytes, STRING_SCAN_BUDGET);
   const epoch = Number(app?.backend?.gen ?? snapshot?.analysisEpoch ?? 0);
@@ -186,36 +186,52 @@ function newStringState(app, snapshot = null, { epochReset = false } = {}) {
     backendId: backendInstanceId(app?.backend),
     binaryId: canonicalDimensionToken(snapshot?.binaryId ?? app?.backend?.binaryId ?? null, 'unbound'),
     batchConfig,
+    autoWasm,
+    requestedBytes:0,
     targets,
     totalRegions: targets.length,
     cursor: createStringCursor({ regionIndex: 0, byteOffset: 0, acceptedInRegion: 0, epoch, sliceIndex }),
     table: new CompactStringTable(),
     scannedBytes: 0,
-    backendIncomplete: false,
+    gaps: new Map(),
     batchExhausted: false,
+    canContinue: targets.length > 0,
     complete: targets.length === 0,
     truncationReason: null,
     epochReset,
+    recentMatches: [],
     inFlight: null,
   };
 }
 
-function stringState(app, snapshot = null) {
+function stringState(app, snapshot, autoWasm) {
   const key = canonicalSliceStateDimension(app, snapshot);
   let state = STRING_STATES.get(app);
-  if (!state || state.key !== key) {
+  // REG-INDEX-STRICT: neither a manual prefix nor its pending producer
+  // can supply strict evidence, even when the binary and slice match.
+  if (!state || state.key !== key || state.autoWasm !== autoWasm) {
     const nextBackendId = backendInstanceId(app?.backend);
     const nextBinaryId = canonicalDimensionToken(snapshot?.binaryId ?? app?.backend?.binaryId ?? null, 'unbound');
     const epochReset = Boolean(
-      state &&
+      state && state.key !== key &&
       state.backendId === nextBackendId &&
       state.binaryId === nextBinaryId &&
       (state.table.length > 0 || state.cursor.regionIndex > 0 || state.cursor.byteOffset > 0),
     );
-    state = newStringState(app, snapshot, { epochReset });
+    state = newStringState(app, snapshot, { epochReset, autoWasm });
     STRING_STATES.set(app, state);
   }
   return state;
+}
+
+// REG-DEVICE-REPORT-12 (tests/investigation-report.test.mjs): Explorer
+// may have rows before app.stringIndex exists. A synchronous export must
+// neither scan nor borrow a previous binary, generation or slice's table.
+export function cachedProductStrings(app, limit, matchesOnly = false) {
+  const state = STRING_STATES.get(app);
+  if (!state || state.key !== canonicalSliceStateDimension(app)) return null;
+  const rows = matchesOnly ? [] : state.table.sliceRows(0, pageOf({ limit }).limit);
+  return { rows, total: state.table.length, complete: state.complete, matches: state.recentMatches };
 }
 
 function waitForShared(entry, signal) {
@@ -258,13 +274,15 @@ function waitForShared(entry, signal) {
   });
 }
 
-async function scanNextStringBatch(app, state, options = {}) {
-  if (state.complete || state.cursor.regionIndex >= state.targets.length || state.batchExhausted) {
-    state.complete = state.cursor.regionIndex >= state.targets.length && !state.backendIncomplete;
-    return false;
-  }
+async function scanNextStringBatch(app, state, options = {}, maxWorkBytes = STRING_SCAN_BUDGET.inputBytes) {
+  if (!state.canContinue || state.batchExhausted) return false;
   if (!state.inFlight) {
     const controller = new AbortController();
+    // REG-INDEX-ROLLBACK: B may be malformed when C is cancelled. Publish
+    // neither its skipped cursor nor any rows from this batch on abort.
+    const before = state.cursor;
+    const cursor = createStringCursor(before);
+    const table = state.table.forkForAppend();
     const entry = { waiters:0, retired:false, settled:false, cancel:null, promise:null };
     entry.cancel = () => {
       if (entry.retired) return;
@@ -275,9 +293,13 @@ async function scanNextStringBatch(app, state, options = {}) {
     entry.promise = scanStringBatch({
       backend: app.backend,
       targets: state.targets,
-      table: state.table,
-      cursor: state.cursor,
+      table,
+      cursor,
+      priorGaps:state.gaps,
+      autoWasm:state.autoWasm,
+      maxWorkBytes:options.completeScan ? maxWorkBytes : Infinity,
       batchConfig: state.batchConfig,
+      tableHeapLimit: STRING_SCAN_BUDGET.estimatedHeapBytes,
       signal: controller.signal,
       epoch: state.cursor.epoch,
       // Only a real function observes progress. A truthy non-function would
@@ -286,9 +308,15 @@ async function scanNextStringBatch(app, state, options = {}) {
       onProgress: typeof options.onProgress === 'function' ? options.onProgress : null,
     }).then((res) => {
       if (entry.retired) return;
+      state.cursor = cursor;
+      state.table = table;
+      state.requestedBytes = res.requestedBytes;
       state.scannedBytes += res.scannedBytes;
-      if (res.backendIncomplete) state.backendIncomplete = true;
+      state.gaps = res.gaps;
       state.complete = res.complete;
+      const advanced = state.cursor.regionIndex > before.regionIndex || state.cursor.byteOffset > before.byteOffset
+        || state.cursor.acceptedInRegion > before.acceptedInRegion;
+      state.canContinue = advanced && !res.retentionLimited && !res.stalled && state.cursor.regionIndex < state.targets.length;
       state.truncationReason = res.truncationReason;
       state.batchExhausted = !res.complete;
     }).finally(() => {
@@ -340,6 +368,22 @@ function canonicalClaimEvidenceIds(value) {
   return ids;
 }
 
+// REG-DEVICE-REPORT-12B: Results and downloaded reports must agree on
+// invalid confidence, claim IDs and evidence IDs, and on coverage gaps.
+export function canonicalClaimFields(item, index = 0) {
+  const claimId = canonicalClaimId(item, index);
+  const confidence = canonicalClaimConfidence(item?.confidence);
+  const evidenceIds = canonicalClaimEvidenceIds(item?.evidenceIds);
+  if (claimId == null || confidence === undefined || evidenceIds == null) return null;
+  return { claimId, confidence, evidenceIds };
+}
+
+export function reportHasGaps(report) {
+  return report?.truncated === true || report?.completeness?.complete === false
+    || report?.stats?.capped === true || report?.stats?.statsComplete === false
+    || (Array.isArray(report?.unexamined) && report.unexamined.length > 0);
+}
+
 function claimRows(report, snapshot) {
   const structured = [
     ...(Array.isArray(report?.confirmed) ? report.confirmed : []),
@@ -363,13 +407,13 @@ function claimRows(report, snapshot) {
     // assessment object, not an address. Keep legacy scalar addresses.
     const raw = item?.top?.addr ?? item?.addr ?? item?.address ?? item?.functionAddr ?? item?.function;
     const address = ['string', 'number', 'bigint'].includes(typeof raw) ? raw : null;
-    let claimId = canonicalClaimId(item, index);
-    const confidence = canonicalClaimConfidence(item?.confidence);
-    const evidenceIds = canonicalClaimEvidenceIds(item?.evidenceIds);
-    if (claimId == null || confidence === undefined || evidenceIds == null) {
+    const fields = canonicalClaimFields(item, index);
+    if (!fields) {
       invalidCount++;
       continue;
     }
+    const { confidence, evidenceIds } = fields;
+    let { claimId } = fields;
     if (seen.has(claimId) && item?.claimId == null && item?.id && Array.isArray(item.users)) {
       let suffix = index;
       const category = claimId;
@@ -467,20 +511,17 @@ export function createProductSurfaceQueries(app) {
 
     async strings(snapshot, query = {}, page = {}, options = {}) {
       await assertCurrentSnapshot(app, snapshot, options);
-      const state = stringState(app, snapshot);
+      const state = stringState(app, snapshot, options.autoWasm === true);
+      const initialCursor = state.cursor;
       const needle = queryText(query.text ?? query.query ?? '');
       const { offset, limit } = pageOf(page);
       const wantContinue = options?.continueScan === true || query?.continueScan === true;
-      if (wantContinue && !state.complete) {
-        const startCount = state.table.length;
-        const startRegions = state.cursor.regionIndex;
-        while (!state.complete) {
-          abortIfNeeded(options.signal);
-          state.batchExhausted = false;
-          const progressed = await scanNextStringBatch(app, state, options);
-          if (progressed === false) break;
-          if (state.table.length > startCount || state.cursor.regionIndex > startRegions) break;
-        }
+      if (wantContinue && state.canContinue) {
+        // A sparse page still advances coverage. Do not replay larger
+        // prefixes in this same action just because it yielded no rows.
+        abortIfNeeded(options.signal);
+        state.batchExhausted = false;
+        await scanNextStringBatch(app, state, options);
       } else {
         while (true) {
           abortIfNeeded(options.signal);
@@ -493,14 +534,40 @@ export function createProductSurfaceQueries(app) {
           if (progressed === false || (state.table.length === prevCount && state.cursor.regionIndex === prevRegion && state.cursor.byteOffset === prevByte)) break;
         }
       }
+      // REG-REQUESTED-INDEX (issue-bainary-L2-strings-continuation): a
+      // filtered search should not inherit the first browse page as its scope.
+      if (needle && !offset && !options.budget && !wantContinue && options.completeScan === true) {
+        await resumeRequestedStrings(state, async remaining => {
+          await assertCurrentSnapshot(app, snapshot, options);
+          // REG-INDEX-RACE: snapshot validation can also yield. Keep the
+          // newer page and its continuation status when replay cannot fit.
+          if (!state.canContinue || !canReplayStringCursor(state.cursor, remaining)) return state;
+          state.batchExhausted = false;
+          await scanNextStringBatch(app, state, options, remaining);
+          return state;
+        }, options.signal, initialCursor === state.cursor);
+      }
       const { rows: value, totalMatches } = state.table.search(needle, offset, limit);
       const globallyComplete = state.complete === true;
       const next = offset + value.length < totalMatches || (!globallyComplete && value.length === limit) ? offset + value.length : null;
       await assertCurrentSnapshot(app, snapshot, options);
-      const scannedRegions = Math.min(state.cursor.regionIndex, state.totalRegions);
-      const partiallyScanned = state.cursor.byteOffset > 0 && state.cursor.regionIndex < state.targets.length
-        ? [state.targets[state.cursor.regionIndex].id]
-        : [];
+      // REG-DEVICE-REPORT-12B (tests/investigation-report.test.mjs): the first
+      // hit for a query can be far beyond the export sample. Keep only its
+      // bounded first page with this validated slice, without a second search.
+      if (needle && offset === 0) {
+        state.recentMatches = value.slice(0, 256).map(({ addr, text, region }) =>
+          ({ addr, text: text.slice(0, 257), region }));
+      }
+      const partiallyScanned = [];
+      const unscanned = [];
+      for (const [index, gap] of state.gaps) {
+        if (index < state.cursor.regionIndex) (gap.partial ? partiallyScanned : unscanned).push(state.targets[index].id);
+      }
+      for (let i = state.cursor.regionIndex; i < state.targets.length; i++) {
+        const partial = i === state.cursor.regionIndex && state.cursor.byteOffset > 0;
+        (partial ? partiallyScanned : unscanned).push(state.targets[i].id);
+      }
+      const scannedRegions = state.totalRegions - partiallyScanned.length - unscanned.length;
       const epochReset = state.epochReset;
       if (epochReset) state.epochReset = false;
       return queryEnvelope(snapshot, value, globallyComplete ? 'complete' : 'partial', {
@@ -510,11 +577,12 @@ export function createProductSurfaceQueries(app) {
         totalRegions:state.totalRegions,
         scannedBytes:state.scannedBytes,
         scannedCount:state.table.length,
+        canContinue:state.canContinue,
         estimatedHeapBytes:state.table.estimatedHeapBytes,
         cursor:{ ...state.cursor },
         epochReset,
         partiallyScannedRegions:partiallyScanned,
-        unscannedRegions:state.targets.slice(state.cursor.regionIndex + (partiallyScanned.length > 0 ? 1 : 0)).map((region) => region.id),
+        unscannedRegions:unscanned,
       }, { offset, limit, returned:value.length, total:globallyComplete ? totalMatches : null, next });
     },
 
@@ -547,8 +615,7 @@ export function createProductSurfaceQueries(app) {
       const value = rows.slice(offset, offset + limit);
       const sourceInvalid = projected.invalidCount > 0;
       const unexamined = Array.isArray(report.unexamined) ? report.unexamined.length : 0;
-      const reportIncomplete = report?.truncated === true || report.completeness?.complete === false
-        || report.stats?.capped === true || report.stats?.statsComplete === false || unexamined > 0;
+      const reportIncomplete = reportHasGaps(report);
       const incomplete = sourceInvalid || reportIncomplete;
       await assertCurrentSnapshot(app, snapshot, options);
       return queryEnvelope(snapshot, value, incomplete ? 'partial' : 'complete', {

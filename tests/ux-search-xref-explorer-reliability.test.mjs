@@ -56,6 +56,17 @@ test('Goal 3: queryFunctionsFast chunks index build, sorts size without BigInt c
     funcEnds,
   };
   const excludeSet = new Set([0x1300n]);
+  // REG-EXPLORER-SIZE: the old "unknown" fixture actually has a bounded
+  // 256-byte gap. It sorts above 128 B, but has no recorded extent.
+  const bounded = await queryFunctionsFast({ symbols }, '', { sort: 'size', excludeSet });
+  assert.deepEqual(bounded.items.map(x => [x.name, x.size, x.estimatedSize]), [
+    ['fn_unknown', null, 256n], ['fn_large', 128n, undefined], ['fn_small', 64n, undefined],
+  ]);
+  // Retain the unknown-last case with a gap beyond the 1 MiB estimate limit.
+  symbols.funcs = symbols.addrs = [0x1000n, 0x1100n, 0x101200n, 0x101300n];
+  symbols.funcEnds = [0x1040n, null, 0x101280n, 0x101310n];
+  symbols.gen++;
+  excludeSet.add(0x101300n);
   const res = await queryFunctionsFast({ symbols }, '', {
     offset: 0,
     limit: 10,
@@ -66,6 +77,7 @@ test('Goal 3: queryFunctionsFast chunks index build, sorts size without BigInt c
   assert.equal(res.total, 3);
   assert.deepEqual(res.items.map((x) => x.name), ['fn_large', 'fn_small', 'fn_unknown']);
   assert.equal(res.items[2].size, null);
+  assert.equal(res.items[2].estimatedSize, undefined);
 });
 
 test('Goal 4: CodeViewer._rebase maps large scrollbar jumps across the full binary range', () => {

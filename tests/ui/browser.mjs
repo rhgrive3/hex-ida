@@ -723,7 +723,12 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
           await openFunctionMenu(page);
           const wrap = page.getByRole('menuitemcheckbox', { name: /^(折り返し|Wrap)$/ });
           await wrap.waitFor();
-          check(`${browserName}/${viewportName}: wrap starts unchecked`, await wrap.getAttribute('aria-checked') === 'false');
+          if (phone) {
+            check(`${browserName}/${viewportName}: wrap starts checked on phones`, await wrap.getAttribute('aria-checked') === 'true');
+            await wrap.click();
+            await openFunctionMenu(page);
+          }
+          check(`${browserName}/${viewportName}: wrap can be unchecked`, await wrap.getAttribute('aria-checked') === 'false');
           await wrap.click();
           await openFunctionMenu(page);
           check(`${browserName}/${viewportName}: wrap reports its activated state`, await wrap.getAttribute('aria-checked') === 'true');

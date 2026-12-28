@@ -631,3 +631,36 @@ test('T5-15: a capped structural-lead sample is disclosed without a resume actio
   assert.equal(partial.body.querySelectorAll('.ui-status-action').length, 1);
   assert.equal(partial.body.querySelectorAll('.ui-status-notice').length, 2);
 });
+
+test('REG-GLOBAL-SLOTS: Globals resolves exact initial values without reordering or changing reference coverage', async () => {
+  const { buildObjcImage } = await import('./helpers/objc-macho-image.mjs');
+  const { bytes, address } = buildObjcImage({ mutate(fixups, _, slot) {
+    fixups.set(slot.superLocal, { bind: 3 });
+    fixups.set(slot.superMeta, { bind: 3, addend: 1 });
+  } });
+  // Repurpose the fixture's two superrefs as a GOT with a direct import
+  // followed by a bind with an addend, which must stay unnamed.
+  const at = Buffer.from(bytes).indexOf('__objc_superrefs');
+  assert.ok(at > 0);
+  bytes.fill(0, at, at + 16);
+  bytes.set(new TextEncoder().encode('__got'), at);
+  const file = new Blob([bytes]);
+  const addresses = [address.cfUtf16, address.nsString, address.superLocal, address.superMeta];
+  const counts = new Map(addresses.map((addr, i) => [String(addr), { addr, refs: 20 - i, region: 'data' }]));
+  const app = {
+    backend: { gen: 1, file },
+    store: new Map([['sliceIndex', 0], ['regions', []]]),
+    ensureProgram: async () => ({ globalReferenceStats: { counts, complete: false, reason: 'partial-test' } }),
+  };
+  closeAllSheets();
+  const sheet = showGlobals(app);
+  try {
+    for (let i = 0; i < 100 && !sheet.body.textContent.includes('_NSNotAClass'); i++) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    const text = sheet.body.textContent;
+    assert.match(text, /設定😀[\s\S]*NSString[\s\S]*_NSNotAClass[\s\S]*off_100004128/);
+    assert.match(text, /partial-test/);
+    assert.equal(counts.get(String(address.cfUtf16)).refs, 20);
+  } finally { closeAllSheets(); }
+});

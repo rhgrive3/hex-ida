@@ -39,20 +39,20 @@
   <div class="integrity-banner" id="integrity-banner" role="alert" hidden></div>
 
   <!-- ── 解析の現在位置 ───────────────────────────────────── -->
-  <nav class="nav-history" id="nav-history" aria-label="解析の履歴" hidden>
-    <button class="nav-history-btn" id="nav-back" type="button" aria-label="前の場所へ戻る" disabled>← <span>戻る</span></button>
-    <button class="nav-history-btn" id="nav-forward" type="button" aria-label="次の場所へ進む" disabled>→ <span>進む</span></button>
-    <div class="nav-crumbs" id="nav-crumbs" aria-label="現在位置"></div>
+  <nav class="nav-history" id="nav-history" data-i18n-aria="nav.history" aria-label="解析の履歴" hidden>
+    <button class="nav-history-btn" id="nav-back" type="button" data-i18n-aria="nav.back" aria-label="前の場所へ戻る" disabled>← <span data-i18n="btn.back">戻る</span></button>
+    <button class="nav-history-btn" id="nav-forward" type="button" data-i18n-aria="nav.forward" aria-label="次の場所へ進む" disabled>→ <span data-i18n="btn.forward">進む</span></button>
+    <div class="nav-crumbs" id="nav-crumbs" data-i18n-aria="nav.location" aria-label="現在位置"></div>
   </nav>
 
   <!-- ── ツールバー ────────────────────────────────────────── -->
   <div class="toolbar">
-    <div class="workspace-nav" role="tablist" aria-label="解析の入口">
+    <div class="workspace-nav" role="tablist" data-i18n-aria="nav.workspace" aria-label="解析の入口">
       <button class="tb-btn strong nav-primary" id="btn-investigate" type="button" disabled data-i18n="btn.investigate">調べる</button>
       <button class="tb-btn nav-item" id="btn-tools" type="button" disabled data-i18n="btn.tools">解析</button>
       <button class="tb-btn nav-item" id="btn-functions" type="button" disabled data-i18n="btn.functions">関数</button>
     </div>
-    <div class="segmented" id="mode-switch" role="tablist" aria-label="表示の切り替え">
+    <div class="segmented" id="mode-switch" role="tablist" data-i18n-aria="nav.mode" aria-label="表示の切り替え">
       <button class="seg" data-mode="asm" role="tab" aria-selected="true" type="button"
               data-i18n="mode.asm">アセンブリ</button>
       <button class="seg" data-mode="hex" role="tab" aria-selected="false" type="button"
@@ -81,7 +81,7 @@
   </div>
 
   <!-- ── 現在位置 ──────────────────────────────────────────── -->
-  <div class="addrbar" role="region" aria-label="現在位置と操作">
+  <div class="addrbar" role="region" data-i18n-aria="nav.actions" aria-label="現在位置と操作">
     <span class="addr-cur mono" id="addr-cur">—</span>
     <span class="addr-region" id="addr-region"></span>
     <span class="addr-range mono" id="addr-range"></span>

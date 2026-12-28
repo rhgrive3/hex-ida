@@ -36,6 +36,7 @@ const HEX_ERR_OOM = 2;
 export const HEX_EMIT_FLAG_JS_PARITY = 1;
 export const HEX_EMIT_FLAG_SWIFT_ABI = 16;
 export const HEX_EMIT_FLAG_FOLD_GLOBALS = 1 << 10;
+const HEX_EMIT_FLAG_OBJC_VOID_METHOD = 1 << 11;
 
 const FNV64_OFFSET_BASIS = 0xcbf29ce484222325n;
 const SIZEOF_HEX_IMAGE_INFO = 72;
@@ -9097,7 +9098,7 @@ function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence, caller
   return byTarget.size ? byTarget : null;
 }
 
-export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false, allowLinkedStorageDisplay = false, globalDataDisplay = false, dwarfGlobals = null, dwarfLinkedGpCalls = null } = {}) {
+export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false, allowLinkedStorageDisplay = false, globalDataDisplay = false, objcVoidMethod = false, dwarfGlobals = null, dwarfLinkedGpCalls = null } = {}) {
   autoWasm ||= !!userOverlayOpts?.autoWasm;
   if (getEngineMode() === 'js') return noteFallback('decompile', 'wasm_disabled');
   const ex = getHexEngineExportsSafe();
@@ -9285,7 +9286,9 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
     // (its ADRP holds 0), so it keeps the materializer's checks.
     const displayGlobals = globalDataDisplay === true && !isElfRelocatableObject(fileBytes);
     const emitFlags = (allowGeneralObjcWasm ? 0 : HEX_EMIT_FLAG_JS_PARITY) | (isSwiftAbiCall ? HEX_EMIT_FLAG_SWIFT_ABI : 0)
-      | (displayGlobals ? HEX_EMIT_FLAG_FOLD_GLOBALS : 0);
+      | (displayGlobals ? HEX_EMIT_FLAG_FOLD_GLOBALS : 0)
+      | (displayGlobals && objcVoidMethod === true && !ilp32 && !functionPrototype && !userOverlayOpts
+        ? HEX_EMIT_FLAG_OBJC_VOID_METHOD : 0);
     let userCtxState = { active: false, synced: true, dirty: false, namedAddrs: new Set() };
     let status;
     let userContextApplied = false;
@@ -9448,14 +9451,18 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
           }
         }
       }
-      status = ex.hex_engine_decompile_arm64(
-        wordsPtr,
-        count,
-        BigInt(baseAddr),
-        name.ptr,
-        name.len,
-        emitFlags,
-      );
+      // REG-ELF-DISPLAY-STRINGS: the native display pass checks the file
+      // mapping, object and relocation evidence. Older engines keep addresses.
+      let imagePtr = 0;
+      if (displayGlobals && typeof ex.hex_engine_decompile_arm64_elf_display === 'function'
+          && fileBytes instanceof Uint8Array && fileBytes.length <= MAX_DISPLAY_ELF_BYTES
+          && fileBytes[0] === 0x7f && fileBytes[1] === 0x45 && fileBytes[2] === 0x4c && fileBytes[3] === 0x46) {
+        imagePtr = allocEngineScratch(ex, fileBytes.length);
+        if (imagePtr) new Uint8Array(ex.memory.buffer, imagePtr, fileBytes.length).set(fileBytes);
+      }
+      status = imagePtr
+        ? ex.hex_engine_decompile_arm64_elf_display(wordsPtr, count, BigInt(baseAddr), name.ptr, name.len, emitFlags, imagePtr, fileBytes.length)
+        : ex.hex_engine_decompile_arm64(wordsPtr, count, BigInt(baseAddr), name.ptr, name.len, emitFlags);
       // REG-AUTO-OBJC-C (issue-bainary-L6-decompiler.test.mjs): 8193 words
       // exceed the engine limit. Preserve its failure without trying a JS alias.
       if (status !== HEX_OK && !autoWasm && allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+['))) {
@@ -9794,6 +9801,154 @@ function resetEngineScratch(ex) {
   else resetScratch(ex);
 }
 
+export const MAX_DISPLAY_ELF_BYTES = 1024 * 1024;
+
+// REG-ELF-DISPLAY-STRINGS: ask the AST display resolver for both legacy
+// global_ operands and line notes. Never guess a string on a failed lookup.
+const DISPLAY_BATCH = 512;
+const DISPLAY_RANGES = 1024;
+
+function queryElfDisplayStrings(file, addresses, size, windows, contexts) {
+  const ex = getHexEngineExportsSafe();
+  if (!ex?.hex_engine_elf_display_strings) return noteFallback('decompile', 'elf_display_unavailable');
+  if (!(file instanceof Uint8Array) || !file.length || file.length > MAX_DISPLAY_ELF_BYTES ||
+      !Array.isArray(addresses) || !addresses.length) return null;
+  try {
+    resetEngineScratch(ex);
+    const image = allocEngineScratch(ex, file.length);
+    const count = Math.min(addresses.length, DISPLAY_BATCH);
+    const rows = allocEngineScratch(ex, count * 8);
+    const ranges = windows ? allocEngineScratch(ex, 8 + DISPLAY_RANGES * 16) : 0;
+    const uses = contexts?.length ? allocEngineScratch(ex, contexts.length) : 0;
+    if (uses) new Uint8Array(ex.memory.buffer, uses, contexts.length).set(contexts);
+    if (!image || !rows || (windows && !ranges)) return noteFallback('decompile', 'elf_display_oom');
+    new Uint8Array(ex.memory.buffer, image, file.length).set(file);
+    const view = new DataView(ex.memory.buffer);
+    if (windows) {
+      view.setUint32(ranges, windows.length, true);
+      for (const [i, { offset, length, packed }] of windows.entries()) {
+        const at = ranges + 8 + i * 16;
+        view.setBigUint64(at, BigInt(offset), true);
+        view.setUint32(at + 8, length, true);
+        view.setUint32(at + 12, packed, true);
+      }
+    }
+    const result = new Map();
+    const missing = new Map();
+    const tables = [];
+    const spans = [];
+    for (let i = 0; i < count; ++i) view.setBigUint64(rows + i * 8, addresses[i], true);
+    if (ex.hex_engine_elf_display_strings(image, file.length, rows, count, BigInt(size), ranges,
+        uses, uses ? contexts.length : 0) !== HEX_OK) return null;
+    recordWasmCall('decompile');
+    if (windows) {
+      const want = view.getUint32(ranges + 4, true);
+      if (want > DISPLAY_RANGES) return null;
+      for (let i = windows.length; i < want; ++i) {
+        const at = ranges + 8 + i * 16;
+        const offset = Number(view.getBigUint64(at, true));
+        const length = view.getUint32(at + 8, true);
+        if (!Number.isSafeInteger(offset) || !length || offset > size - length) return null;
+        const kind = view.getUint32(at + 12, true);
+        if (!kind) missing.set(offset, Math.max(missing.get(offset) ?? 0, length));
+        else tables.push({ offset, length, kind });
+      }
+    }
+    if (missing.size) return { result, missing, tables, spans };
+    for (let i = 0; i < count; ++i) {
+      const offset = view.getUint32(rows + i * 8, true);
+      const length = view.getUint32(rows + i * 8 + 4, true);
+      if (length && offset + length <= file.length) {
+        result.set(addresses[i], textDecoder.decode(file.subarray(offset, offset + length)));
+        if (windows) spans.push(addresses[i], BigInt(length + 1));
+      }
+    }
+    return { result, missing, tables, spans };
+  } catch (err) {
+    return noteWasmFailure('decompile', ex, err);
+  }
+}
+
+// 48 KiB is divisible by both ELF64 record sizes (16 and 24).
+// The native plan caps all tables together at 262144 records. Copy
+// each filtered result back before another asynchronous read.
+async function filterElfDisplayStrings(file, query, cancelled) {
+  const { result, tables, spans } = query;
+  if (!tables.length || !result.size) return result;
+  const ex = getHexEngineExportsSafe();
+  if (!ex?.hex_engine_elf_display_filter) return null;
+  // Keep the little-endian pairs outside scratch across asynchronous reads.
+  const rows = new Uint8Array(spans.length * 8);
+  const pairsView = new DataView(rows.buffer);
+  for (let i = 0; i < spans.length; ++i) pairsView.setBigUint64(i * 8, spans[i], true);
+  for (const { offset, length, kind } of tables) {
+    for (let pos = offset; pos < offset + length; pos += 49152) {
+      if (cancelled()) return null;
+      const end = Math.min(pos + 49152, offset + length);
+      const bytes = file instanceof Uint8Array ? file.subarray(pos, end)
+        : new Uint8Array(await file.slice(pos, end).arrayBuffer());
+      if (cancelled() || bytes.length !== end - pos) return null;
+      resetEngineScratch(ex);
+      const data = allocEngineScratch(ex, bytes.length);
+      const pairs = allocEngineScratch(ex, rows.byteLength);
+      if (!data || !pairs) return noteFallback('decompile', 'elf_display_filter_oom');
+      new Uint8Array(ex.memory.buffer, data, bytes.length).set(bytes);
+      new Uint8Array(ex.memory.buffer, pairs, rows.byteLength).set(rows);
+      if (ex.hex_engine_elf_display_filter(data, bytes.length, kind, pairs, spans.length / 2) !== HEX_OK) return null;
+      rows.set(new Uint8Array(ex.memory.buffer, pairs, rows.byteLength));
+      recordWasmCall('decompile');
+    }
+  }
+  for (let i = 0; i < spans.length; i += 2) {
+    if (!pairsView.getBigUint64((i + 1) * 8, true)) result.delete(spans[i]);
+  }
+  return result;
+}
+
+export function wasmElfDisplayStrings(file, addresses) {
+  return queryElfDisplayStrings(file, addresses, file?.length, null)?.result ?? null;
+}
+
+// A large File never crosses the bridge in full. The engine requests
+// metadata and string spans by file offset. Copy out each plan before
+// awaiting I/O since the shared scratch arena can be reused in between.
+export async function wasmReadElfDisplayStrings(file, addresses, cancelled, uses = null) {
+  const buffer = file instanceof Uint8Array;
+  const size = buffer ? file.length : file.size;
+  if (!Number.isSafeInteger(size) || size < 64 || !addresses.length || cancelled()) return null;
+  const encoded = uses?.size ? textEncoder.encode(addresses.map(addr => {
+    const sites = uses.get(addr);
+    return sites && sites.size <= 64 && !sites.has('') ? [...sites].join('\x02') : '';
+  }).join('\0') + '\0') : null;
+  const contexts = encoded?.length <= 131072 ? encoded : null;
+  if (size <= MAX_DISPLAY_ELF_BYTES) {
+    const bytes = buffer ? file : new Uint8Array(await file.slice(0, size).arrayBuffer());
+    if (cancelled() || bytes.length !== size) return null;
+    return queryElfDisplayStrings(bytes, addresses, size, null, contexts)?.result ?? null;
+  }
+  const packed = new Uint8Array(MAX_DISPLAY_ELF_BYTES);
+  const windows = [];
+  let used = 0;
+  let requests = new Map([[0, 64]]);
+  // Header, program/section tables, names, dynamic segment, then text.
+  for (let round = 0; round < 5; ++round) {
+    for (const [offset, length] of requests) {
+      if (cancelled() || length > packed.length - used || windows.length >= DISPLAY_RANGES) return null;
+      const bytes = buffer ? file.subarray(offset, offset + length)
+        : new Uint8Array(await file.slice(offset, offset + length).arrayBuffer());
+      if (cancelled() || bytes.length !== length) return null;
+      windows.push({ offset, length, packed: used });
+      packed.set(bytes, used);
+      used += length;
+    }
+    const query = queryElfDisplayStrings(packed.subarray(0, used), addresses, size, windows, contexts);
+    if (!query) return null;
+    if (!query.missing.size) return filterElfDisplayStrings(file, query, cancelled);
+    requests = query.missing;
+  }
+  return null;
+}
+
 function normalizeDecompileSymbolName(funcName, domain) {
   const rawName = typeof funcName === 'string' ? funcName : '';
   if (rawName.startsWith('-[') || rawName.startsWith('+[')) {
@@ -9938,7 +10093,7 @@ function resolveX86_64AbiId(abiId, abi) {
   return fromAbi != null ? fromAbi : 0;
 }
 
-const X86_64_DECOMPILE_MAX_BYTES = 32768;
+export const X86_64_DECOMPILE_MAX_BYTES = 32768;
 
 export function wasmDecompileX86_64Function({
   bytes,

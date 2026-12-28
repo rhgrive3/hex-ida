@@ -13,7 +13,7 @@ import { addrText, bytesHex, bytesAscii, mnemonicClass } from './format.js';
 import { EMPTY_INDEX } from './symbols.js';
 import { lang } from './i18n.js';
 import { uiRoot } from './ui-root.js';
-import { instructionCategory, instructionNote, isImmediateBranchInstruction, supportsBeginnerInstructionNotes } from './viewer/architecture-presentation.js';
+import { instructionCategory, instructionNote, variableInstructionNote, isImmediateBranchInstruction, supportsBeginnerInstructionNotes } from './viewer/architecture-presentation.js';
 import { VariableInstructionIndex } from './viewer/variable-instruction-index.js';
 
 const WINDOW_PX = 6_000_000;
@@ -173,6 +173,7 @@ export class CodeViewer {
     this.variablePending = false;
     this.variablePendingAddress = null;
     this._variableNavController = null;
+    this._selectionGeneration = 0;
     this._pendingAddressTarget = null;
     this.variableIndex = new VariableInstructionIndex({
       disassembleAt:(address, options) => this.backend.disassembleAt(address, options),
@@ -258,7 +259,9 @@ export class CodeViewer {
   }
 
   _notesLayoutFor() {
-    return !!(this.showNotes && this.fixedInstructionSize() && supportsBeginnerInstructionNotes(this.architectureId()));
+    if (!this.showNotes) return false;
+    if (this.isVariableAsm()) return this.architectureId() === 'x86_64';
+    return !!this.fixedInstructionSize() && supportsBeginnerInstructionNotes(this.architectureId());
   }
   _applyRowHeight() {
     const root = uiRoot();
@@ -373,6 +376,7 @@ export class CodeViewer {
     this._pendingAddressTarget = null;
     this.variableIndex.configureRegion(region, { architecture });
     this.region = region;
+    this._paintedRegion = null;
     this.modeAddressAnchor = null;
     this.variableRows = Object.freeze([]);
     this.variableError = null;
@@ -914,7 +918,13 @@ export class CodeViewer {
     const rel = target - this.region.vmAddr;
     if (rel < 0n || rel >= this.region.size) return false;
     if (this.isVariableAsm()) {
-      if (this._goToKnownVariableAddress(target, 'third')) return true;
+      // REG-DEVICE-LANDING-RACE (workbench-columns.browser): a newer jump
+      // supersedes the queued selection even if both addresses decode together.
+      if (this._pendingAddressTarget?.address !== target) this._pendingAddressTarget = null;
+      if (this._goToKnownVariableAddress(target, 'third')) {
+        if (this.variablePending) this._abortVariableNavigation();
+        return true;
+      }
       this._navigateVariable(target, { trusted:this.symbols?.isFunctionStart?.(target) === true, where:'third' });
       return true;
     }
@@ -982,7 +992,9 @@ export class CodeViewer {
 
   _variablePublished() {
     if (!this.region || this.mode !== 'asm' || this.fixedInstructionSize() != null) return;
-    this._syncVariableRows(this.variableIndex.currentAddress ?? this.region.vmAddr);
+    // REG-X86-DISJOINT (viewer-variable.test.mjs): another consumer may
+    // still publish an abandoned jump's page. Only navigation moves the view.
+    this._syncVariableRows(this.topAddress() ?? this.variableIndex.currentAddress ?? this.region.vmAddr);
   }
 
   _syncVariableRows(anchor) {
@@ -1041,13 +1053,19 @@ export class CodeViewer {
       if (typeof onApplied === 'function') onApplied(row);
       return true;
     }
-    this._pendingAddressTarget = { address: target, select: Boolean(select), mark: Boolean(mark), onApplied };
+    this._pendingAddressTarget = { address: target, select: Boolean(select), mark: Boolean(mark), onApplied, generation: this._selectionGeneration };
     return false;
   }
 
   _applyPendingAddressTarget() {
     const pending = this._pendingAddressTarget;
     if (!pending) return false;
+    // REG-SELECTION-GENERATION (full-review-track-02.test.mjs): a tap
+    // during x86 decode supersedes the queued jump, including its callback.
+    if (pending.select && pending.generation !== this._selectionGeneration) {
+      this._pendingAddressTarget = null;
+      return false;
+    }
     const row = this.rowOfAddress(pending.address);
     if (row == null) return false;
     this._pendingAddressTarget = null;
@@ -1136,26 +1154,54 @@ export class CodeViewer {
     return out;
   }
   get selectedRow() { return this.selAnchor >= 0 && sameRow(this.selAnchor, this.selFocus) ? this.selAnchor : -1; }
+  _setSelection(anchor, focus, range) {
+    this._selectionGeneration++;
+    // REG-X86-DISJOINT (viewer-variable.test.mjs): cancel before decode
+    // replaces the rows, not just before applying the deferred selection.
+    // Reverse boundary requests also own a controller, without a pending address.
+    if (this.variablePending || this._variableNavController) {
+      this._abortVariableNavigation('selection-changed');
+      this._pendingAddressTarget = null;
+    }
+    const wasRange = this.rangeMode;
+    this.rangeMode = range;
+    if (!sameRow(anchor, this.selAnchor) || !sameRow(focus, this.selFocus)) {
+      this.selAnchor = anchor;
+      this.selFocus = focus;
+      // REG-SELECTION-GENERATION (design-refresh.browser.mjs): publish
+      // the painted instruction before notifying listeners. After a remap
+      // the same row may hold another address, so clear until the next paint.
+      let line = null;
+      if (this.mode === 'asm' && this.selectedRow >= 0 && this._paintedRegion === this.region) {
+        const address = addrText(this.rowAddress(anchor), 1);
+        line = this.pool.find(el => sameRow(el._row, anchor) && el._addr === address && el.style.display !== 'none');
+      }
+      this._showInstruction(line, this._notesInRow);
+      this.invalidate();
+    }
+    if (range || wasRange) this.onRangeChange();
+  }
   select(row, notify = true) {
     if (!this.totalRows) return;
     row = this.clampRow(row);
-    const wasRange = this.rangeMode; this.rangeMode = false;
-    if (!sameRow(row, this.selAnchor) || !sameRow(row, this.selFocus)) { this.selAnchor = row; this.selFocus = row; this.invalidate(); }
-    if (wasRange) this.onRangeChange();
+    this._setSelection(row, row, false);
     if (notify) this.onSelect(row);
   }
-  deselect() {
-    const wasRange = this.rangeMode;
-    if (this.selAnchor < 0 && !wasRange) return;
-    this.selAnchor = -1; this.selFocus = -1; this.rangeMode = false; this.invalidate();
-    if (wasRange) this.onRangeChange();
+  deselect() { this._setSelection(-1, -1, false); }
+  beginRange(row) {
+    if (!this.totalRows) return;
+    row = this.clampRow(row);
+    this._setSelection(row, row, true);
   }
-  beginRange(row) { if (!this.totalRows) return; row=this.clampRow(row); this.selAnchor=row; this.selFocus=row; this.rangeMode=true; this.invalidate(); this.onRangeChange(); }
-  extendTo(row) { if (!this.totalRows) return; row=this.clampRow(row); if (this.selAnchor<0) this.selAnchor=row; this.selFocus=row; this.rangeMode=true; this.invalidate(); this.onRangeChange(); }
+  extendTo(row) {
+    if (!this.totalRows) return;
+    row = this.clampRow(row);
+    this._setSelection(this.selAnchor < 0 ? row : this.selAnchor, row, true);
+  }
   extendByRows(n) { if (!this.totalRows) return; const from=this.selFocus>=0?this.selFocus:this.topRow(); const row=this.clampRow(this._rowPlus(from,n)); this.extendTo(row); this.revealRow(row); }
   extendByPages(n) { this.extendByRows(n * Math.max(1, this.visibleRows() - 2)); }
   extendToRow(row) { this.extendTo(row); this.revealRow(this.selFocus); }
-  selectAllRows() { if (!this.totalRows || this.isVariableAsm()) return; this.selAnchor=0; this.selFocus=this._bigRows()?this.totalRowsBig-1n:this.totalRows-1; this.rangeMode=true; this.invalidate(); this.onRangeChange(); }
+  selectAllRows() { if (!this.totalRows || this.isVariableAsm()) return; this._setSelection(0, this._bigRows() ? this.totalRowsBig - 1n : this.totalRows - 1, true); }
   clearRange() { this.deselect(); }
 
   _rowInBounds(row) {
@@ -1378,8 +1424,9 @@ export class CodeViewer {
       const inWindow = this.mode === 'asm' && selected >= startRow && selected < endRow;
       // From 890px (see code-canvas in theme.css) the selected row itself shows
       // its whole explanation, so a second copy below would only repeat it.
-      this._showInstruction(inWindow ? this.pool[Number(toRowBig(selected) - toRowBig(startRow))] : null,
-        this._notesLayout && canvasWidth >= 890);
+      this._paintedRegion = this.region;
+      this._notesInRow = this._notesLayout && canvasWidth >= 890;
+      this._showInstruction(inWindow ? this.pool[Number(toRowBig(selected) - toRowBig(startRow))] : null, this._notesInRow);
     }
     for(let i=rowCount;i<this.pool.length;i++) if(this.pool[i].style.display!=='none')this.pool[i].style.display='none';
 
@@ -1489,7 +1536,12 @@ export class CodeViewer {
     if(this._notesLayout&&this.mode==='asm'){
       const fnName=isFnStart?(prettyName(this.symbols.nameAt(address))||''):'';if(el._fn!==fnName){el._f.textContent=fnName?fnName:'';el._fn=fnName;}
       const blkName=blk?.title||'';if(el._sblkName!==blkName){el._bt.textContent=blkName?blkName:'';el._sblkName=blkName;}
-      let note=userComment;if(!note&&mn&&mn!=='…'&&mn!=='???'&&fixedCtx)note=this._cachedNoteFor(row,arch,address,mn,ops,fixedCtx);if(el._note!==note){el._nt.nodeValue=note;el._note=note;}
+      let note = userComment;
+      if (!note && !patch && mn && mn !== '…' && mn !== '???') {
+        if (fixedCtx) note = this._cachedNoteFor(row, arch, address, mn, ops, fixedCtx);
+        else if (isVarAsm) note = variableInstructionNote(arch, this.variableRows[row]?.decoded);
+      }
+      if (el._note !== note) { el._nt.nodeValue = note; el._note = note; }
     }else if((userComment||inlineFn)&&this.mode==='asm'){
       if(el._fn!==inlineFn){el._f.textContent=inlineFn?inlineFn:'';el._fn=inlineFn;}
       if(el._sblkName!==''){el._bt.textContent='';el._sblkName='';}
@@ -1587,6 +1639,11 @@ export class CodeViewer {
       return;
     }
     el._ops=str;el._opsTarget=isTargetMn;el._opsLabels=labels;el._opsHlReg=this.highlightedReg;const target=el._o;if(!str){target.textContent='';return;}
+    // REG-X86-GOT-LABEL (tests/issue-4183-viewer-hex-navigation.test.mjs):
+    // In call [rip + 0x2f1b] the displacement must remain literal. Only
+    // link a whole final operand, also excluding the bit index in TBZ.
+    const lastOperand = isTargetMn ? str.lastIndexOf(',') + 1 : -1;
+    const targetOperand = isTargetMn ? str.slice(lastOperand).trim() : '';
     OPS_TOK_RE.lastIndex=0;let m=OPS_TOK_RE.exec(str);if(!m){target.textContent=str;return;}
     const container=typeof document.createDocumentFragment==='function'?document.createDocumentFragment():target;
     if(container===target)target.textContent='';
@@ -1596,7 +1653,7 @@ export class CodeViewer {
       if(idx>last)container.appendChild(document.createTextNode(str.slice(last,idx)));
       const s=document.createElement('span');
       if(m[1]){
-        const isTarget=isTargetMn&&HEX_TARGET_RE.test(m[1]);
+        const isTarget=idx>=lastOperand&&m[1]===targetOperand&&HEX_TARGET_RE.test(m[1]);
         s.className=isTarget?'tok-imm tok-target':'tok-imm';
         if(isTarget){
           const rawAddr=m[1].startsWith('#')?m[1].slice(1):m[1];
@@ -1661,7 +1718,7 @@ export class CodeViewer {
     let suppressTargetJumpUntil = 0;
     let swallowTrailingClick = false;
     let lastTargetJump = 0;
-    let lastRegToggle = 0;
+    let registerPointerUp = false;
     let lastShiftPointerUp = 0;
 
     const rowFrom = (target) => {
@@ -1699,7 +1756,6 @@ export class CodeViewer {
       }
     };
     const toggleRegister = (row, reg) => {
-      lastRegToggle = Date.now();
       // #10172: tapping mov's register after stp used to leave patch and
       // bookmark actions on stp. Publish the selection without reopening
       // the detail sheet on the second tap (REG-UI-READ-SELECTION).
@@ -1731,6 +1787,7 @@ export class CodeViewer {
     }
 
     this.vp.addEventListener('pointerdown', (e) => {
+      registerPointerUp = false;
       if (e.pointerType === 'mouse' && e.button !== 0) return;
       if (e.isPrimary === false) {
         if (gesture) {
@@ -1799,6 +1856,7 @@ export class CodeViewer {
         }
         const regEl = e.target?.closest ? e.target.closest('.tok-reg') : null;
         if (!this.rangeMode && regEl?.dataset?.reg) {
+          registerPointerUp = true;
           toggleRegister(row, regEl.dataset.reg);
           return;
         }
@@ -1833,7 +1891,10 @@ export class CodeViewer {
       if (now < suppressTargetJumpUntil) return;
       const regEl = e.target?.closest ? e.target.closest('.tok-reg') : null;
       if (regEl?.dataset?.reg) {
-        if (now - lastRegToggle < 300) return;
+        // REG-SELECTION-GESTURE (full-review-track-02.test.mjs): a
+        // busy phone delivered click 606 ms after pointerup. Consume the
+        // duplicate gesture without blocking keyboard activation.
+        if (registerPointerUp && e.detail) { registerPointerUp = false; return; }
         toggleRegister(rowFrom(regEl), regEl.dataset.reg);
         return;
       }

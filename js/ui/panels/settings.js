@@ -1,5 +1,6 @@
 import { Sheet, el, button, list, groupRow, tapRow } from "../../ui.js";
 import { t, lang } from "../../i18n.js";
+import { plainInstructionStyleHint } from "../../viewer/architecture-presentation.js";
 import { showWelcome } from "../../panels-base.js";
 
 export function showSettings(app) {
@@ -13,13 +14,14 @@ export function showSettings(app) {
     sheet.setTitle(t("settings.title"));
     const ul = list();
 
+    const styleHint = plainInstructionStyleHint(app.store.get("architecture") || app.store.get("capability")?.architecture);
     ul.append(groupRow(t("settings.group.explain")));
     ul.append(tapRow(t("settings.explainOn"), {
-      sub: t("settings.explainOnSub"),
+      sub: app.prefs.explain && styleHint ? styleHint : t("settings.explainOnSub"),
       right: app.prefs.explain ? "✓" : "",
       onTap: () => { app.setExplain(!app.prefs.explain); render(); },
     }));
-    if (app.prefs.explain) {
+    if (app.prefs.explain && !styleHint) {
       for (const [key, label, sub] of [
         ["ja", t("settings.note.ja"), t("settings.note.jaSub")],
         ["pseudo", t("settings.note.pseudo"), t("settings.note.pseudoSub")],
