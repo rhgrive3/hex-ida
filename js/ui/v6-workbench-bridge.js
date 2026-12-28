@@ -409,6 +409,23 @@ function makeInitialAutoAnalysisState(initialStatus = AUTO_ANALYSIS_STATUS.IDLE,
   };
 }
 
+// REG-EDIT-SOURCE-SIGNATURE (tests/v6-wiring-integration.test.mjs):
+// 4096:a1 and imported 0x1000:a1 override the same slot. Bare a1
+// applies everywhere, but a bare address like 0x2000 is a saved type
+// for that address alone, not an unscoped slot.
+function hasSignatureEdits(notes, vaHex) {
+  for (const entries of [notes?.vars, notes?.types]) {
+    if (!entries) continue;
+    for (const key of entries instanceof Map ? entries.keys() : Object.keys(entries)) {
+      const text = String(key);
+      const colon = text.indexOf(':');
+      const scope = normalizeVaHex(colon < 0 ? text : text.slice(0, colon));
+      if (scope === vaHex || (colon < 0 && scope === null)) return true;
+    }
+  }
+  return false;
+}
+
 function toBigIntVa(va) {
   if (va == null) return null;
   if (typeof va === 'bigint') return va >= 0n ? va : null;
@@ -1889,19 +1906,41 @@ export class V6Workbench {
     }
   }
 
-  _extractSigFromPseudocodeText(text) {
+  _extractSigFromPseudocodeText(text, matchesTarget) {
     if (typeof text !== 'string' || !text.trim()) return null;
     for (const rawLine of text.split('\n')) {
       let line = rawLine.trim();
       if (!line || line.startsWith('//') || line.startsWith('/*') || line.startsWith('*') || line.startsWith('#') || line.startsWith('typedef ') || line === '{' || line === '}') continue;
       line = line.replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, '').replace(/\s*\{\s*$/, '').trim();
       if (!line || !line.includes('(') || !line.endsWith(')')) continue;
-      if (validateCTypeSyntax(line, 'function').valid) return line;
+      const checked = validateCTypeSyntax(line, 'function');
+      if (checked.valid && matchesTarget(checked.parsed?.name)) return line;
     }
     return null;
   }
 
-  _resolveInferredFunctionSignature(vaHex, vaBig, name) {
+  _resolveInferredFunctionSignature(vaHex, vaBig, name, userName) {
+    // REG-EDIT-SOURCE-SIGNATURE (tests/v6-wiring-integration.test.mjs):
+    // Y on const_param showed uint32_t* a1 or a preceding helper instead
+    // of const int * p. Seed only the draft from a matching declaration,
+    // and keep the displayed edits authoritative after a rename or patch.
+    const proto = vaBig != null && !userName && !this.app?.patches?.size
+      ? this.app?.symbols?.functionPrototypeAt?.(vaBig) : null;
+    const expected = name || proto?.name;
+    // The Mach-O sample displays _sum_to as sum_to. Keep the prefix for
+    // user labels and other formats. Only generated addresses ignore case.
+    const rawName = !userName && vaBig != null && this.app?.backend?.formatId === 'macho'
+      ? this.app?.symbols?.nameAt?.(vaBig) : null;
+    const cName = rawName === expected && rawName?.startsWith('_') ? rawName.slice(1) : null;
+    const matchesTarget = candidate => Boolean(candidate) && (expected
+      ? candidate === expected || candidate === cName
+      : vaHex && candidate.toLowerCase() === `sub_${vaHex.slice(2)}`);
+    const usePrototype = proto && typeof proto === 'object' && (!proto.name || matchesTarget(proto.name))
+      && !hasSignatureEdits(this.app?.notes, vaHex);
+    if (usePrototype && typeof proto.signature === 'string') {
+      const checked = validateCTypeSyntax(proto.signature, 'function');
+      if (checked.valid && matchesTarget(checked.parsed?.name)) return proto.signature.trim();
+    }
     if (typeof document !== 'undefined' && vaBig != null) {
       const fbCode = document.getElementById?.(`ui-pseudocode-fb-${vaBig.toString(16)}`);
       const sigEl = fbCode?.querySelector?.('.ui-pseudocode-line.is-sig')
@@ -1913,30 +1952,24 @@ export class V6Workbench {
           try { matchesActive = BigInt(curFn) === vaBig; } catch { matchesActive = false; }
         }
         if (matchesActive) {
-          const fromDom = this._extractSigFromPseudocodeText(sigEl.textContent || '');
+          const fromDom = this._extractSigFromPseudocodeText(sigEl.textContent || '', matchesTarget);
           if (fromDom) return fromDom;
         }
       }
     }
     if (vaHex && typeof this.app?._pseudocodeCache?.get === 'function') {
       const cached = this.app._pseudocodeCache.get(vaHex);
-      const fromCache = this._extractSigFromPseudocodeText(cached);
+      const fromCache = this._extractSigFromPseudocodeText(cached, matchesTarget);
       if (fromCache) return fromCache;
     }
-    if (vaBig != null && typeof this.app?.symbols?.functionPrototypeAt === 'function') {
-      const proto = this.app.symbols.functionPrototypeAt(vaBig);
-      if (proto && typeof proto === 'object') {
-        if (typeof proto.signature === 'string' && validateCTypeSyntax(proto.signature, 'function').valid) {
-          return proto.signature.trim();
-        }
-        const ret = proto.returnType || 'int64_t';
-        const params = Array.isArray(proto.params) ? proto.params : (Array.isArray(proto.parameters) ? proto.parameters : []);
-        const paramsText = params.length > 0
-          ? params.map((p, idx) => `${p?.type || 'int64_t'} ${p?.name || `a${idx + 1}`}`).join(', ')
-          : 'void';
-        const candidate = `${ret} ${name}(${paramsText})`;
-        if (validateCTypeSyntax(candidate, 'function').valid) return candidate;
-      }
+    if (usePrototype && !proto.signature && expected) {
+      const ret = proto.returnType || 'int64_t';
+      const params = Array.isArray(proto.params) ? proto.params : (Array.isArray(proto.parameters) ? proto.parameters : []);
+      const paramsText = params.length > 0
+        ? params.map((p, idx) => `${p?.type || 'int64_t'} ${p?.name || `a${idx + 1}`}`).join(', ')
+        : 'void';
+      const candidate = `${ret} ${expected}(${paramsText})`;
+      if (validateCTypeSyntax(candidate, 'function').valid) return candidate;
     }
     return null;
   }
@@ -1979,9 +2012,10 @@ export class V6Workbench {
     const vaBig = toBigIntVa(vaHex);
     const kind = target.kind || 'function';
     const isVarTarget = (kind === 'local' || kind === 'param') && Boolean(target.varKey);
-    const name = target.name
-      || (vaBig != null ? (this.app?.notes?.nameOf?.(vaBig) || this.app?.symbols?.nameAt?.(vaBig)) : null)
-      || (vaHex ? `sub_${vaHex.slice(2)}` : 'fn');
+    const userName = vaBig != null ? this.app?.notes?.nameOf?.(vaBig) : null;
+    const targetName = (kind === 'function' && userName) || target.name || userName
+      || (vaBig != null ? this.app?.symbols?.nameAt?.(vaBig) : null);
+    const name = targetName || (vaHex ? `sub_${vaHex.slice(2)}` : 'fn');
     const notesKey = target.notesKey
       ? String(target.notesKey)
       : (isVarTarget && vaBig != null ? `${vaBig.toString()}:${target.varKey}` : (vaHex || '0x0'));
@@ -2001,7 +2035,7 @@ export class V6Workbench {
     let inferredType = null;
     if (!target.currentType && !savedType) {
       inferredType = kind === 'function'
-        ? this._resolveInferredFunctionSignature(vaHex, vaBig, name)
+        ? this._resolveInferredFunctionSignature(vaHex, vaBig, targetName, userName)
         : (isVarTarget ? (target.inferredType || this._resolveInferredVarType(vaHex, target.varKey, name)) : null);
     }
     const persistedType = savedType != null && savedType !== ''

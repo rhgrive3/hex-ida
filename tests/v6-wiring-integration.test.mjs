@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { attachV6Workbench } from '../js/ui/v6-workbench-bridge.js';
+import { SymbolIndex } from '../js/symbols.js';
 import { PRIMARY_NAV } from '../js/ui/registry.js';
 import { encodeHsig1Pack } from '../js/analysis/signature/hex-sig-pack.js';
 import { HEXSIG_ARCH_ARM64, fnv1a64 } from '../js/analysis/signature/hex-sig-extractor.js';
@@ -119,6 +120,142 @@ test('Invariants & app.js minimal wiring hooks remain intact', () => {
   );
   assert.ok(appSrc.includes('demangleSymbolName('), 'js/app.js must expose demangleSymbolName delegation');
   assert.ok(appSrc.includes('getFunctionEnrichment('), 'js/app.js must expose getFunctionEnrichment delegation');
+});
+
+// REG-EDIT-SOURCE-SIGNATURE: Y on const_param used the inferred uint32_t*
+// parameter from the reading view even though its source declaration was known.
+const sourceSignature = 'int const_param(const int * p)';
+const inferredSignature = 'int const_param(uint32_t* a1)';
+
+function signatureEditor(t) {
+  const symbols = new SymbolIndex({
+    funcs: [0x1000n, 0x2000n], addrs: [0x1000n, 0x2000n], names: ['const_param', 'helper'],
+    funcPrototypes: { 4096: {
+      name: 'const_param', signature: sourceSignature, returnType: 'int',
+      params: [{ name: 'p', type: 'const int *' }],
+    } },
+  });
+  const names = new Map();
+  const notes = { types: new Map(), vars: new Map(), names, nameOf: va => names.get(va) };
+  const cache = new Map([['0x1000', inferredSignature + '\n{\n    return *a1 + 10;\n}']]);
+  const app = {
+    symbols, notes, patches: new Map(), _pseudocodeCache: cache,
+    router: { current: { params: { address: '0x1000' } } },
+  };
+  const wb = attachV6Workbench(app);
+  t.after(() => wb.dispose());
+  function open(target = {}) {
+    wb.openTypeEditPopover({ va: 0x1000n, ...target });
+    return wb.typeEditController.getState();
+  }
+  return { open, app, cache, notes, symbols };
+}
+
+test('REG-EDIT-SOURCE-SIGNATURE prefers the exact declaration without saving an inferred type', t => {
+  const { open, notes } = signatureEditor(t);
+  notes.types.set('0x2000', 'int helper(void)');
+  notes.types.set('8192:arg0', 'short');
+  notes.vars.set('8192:a1', 'other');
+  const state = open();
+  assert.equal(state.draftText, sourceSignature);
+  assert.equal(state.validation.valid, true);
+  assert.equal(state.target.persistedType, null);
+  assert.equal(notes.types.has('0x1000'), false);
+});
+
+test('REG-EDIT-SOURCE-SIGNATURE respects explicit types, parameter edits and patches', t => {
+  const { open, app, notes, cache } = signatureEditor(t);
+  const saved = 'void const_param(unsigned int * value)';
+  notes.types.set('0x1000', saved);
+  const state = open();
+  assert.equal(state.draftText, saved);
+  assert.equal(state.target.persistedType, saved);
+  assert.equal(open({ currentType: 'int const_param(void)' }).draftText, 'int const_param(void)');
+  notes.types.clear();
+  for (const [store, key, value, signature] of [
+    [notes.vars, '4096:a1', 'value', 'int const_param(uint32_t* value)'],
+    [notes.vars, '0x1000:a1', 'imported', 'int const_param(uint32_t* imported)'],
+    [notes.vars, 'a1', 'shared', 'int const_param(uint32_t* shared)'],
+    [notes.types, '4096:arg0', 'short *', 'int const_param(short * value)'],
+    [notes.types, '4096:ret', 'long', 'long const_param(uint32_t* a1)'],
+    [notes.names, 0x1000n, 'renamed', 'int renamed(uint32_t* a1)'],
+    [app.patches, 0x1000n, true, inferredSignature],
+  ]) {
+    store.set(key, value);
+    cache.set('0x1000', signature);
+    assert.equal(open().draftText, signature, String(key));
+    store.delete(key);
+  }
+});
+
+test('REG-EDIT-SOURCE-SIGNATURE rejects mismatched and invalid source declarations', t => {
+  const { open, symbols, cache } = signatureEditor(t);
+  const proto = symbols.functionPrototypeAt(0x1000n);
+  for (const change of [
+    { name: 'helper' }, { signature: 'int helper(void)' }, { signature: 'int const_param(' },
+  ]) {
+    symbols.funcPrototypes.set('4096', { ...proto, ...change });
+    assert.equal(open().draftText, inferredSignature);
+  }
+  symbols.funcPrototypes.delete('4096');
+  symbols.funcPrototypes.set('8192', proto);
+  assert.equal(open().draftText, inferredSignature);
+  cache.clear();
+  symbols.funcPrototypes.set('4096', { ...proto, signature: 'int helper(void)' });
+  assert.equal(open().draftText, 'int64_t const_param(int64_t a1)');
+});
+
+test('REG-EDIT-SOURCE-SIGNATURE skips unrelated cached helpers without a prototype', t => {
+  const { open, symbols, cache } = signatureEditor(t);
+  symbols.funcPrototypes.clear();
+  cache.set('0x1000', 'int helper(void) {\n    return 0;\n}\n' + cache.get('0x1000'));
+  assert.equal(open().draftText, inferredSignature);
+});
+
+test('REG-EDIT-SOURCE-SIGNATURE recognizes a single Mach-O C prefix only for unedited symbols', t => {
+  const { open, app, cache, notes } = signatureEditor(t);
+  app.symbols = new SymbolIndex({ funcs: [0x1000n], addrs: [0x1000n], names: ['_sum_to'] });
+  const rendered = 'unsigned int sum_to(int a1)';
+  cache.set('0x1000', 'int helper(void) {\n}\n' + rendered + '\n{\n}');
+  app.backend = { formatId: 'macho' };
+  assert.equal(open().draftText, rendered);
+  notes.names.set(0x1000n, '_sum_to');
+  assert.equal(open().draftText, 'int64_t _sum_to(int64_t a1)');
+  notes.names.clear();
+  // The clicked token already omits the raw symbol's first underscore.
+  app.symbols = new SymbolIndex({ funcs: [0x1000n], addrs: [0x1000n], names: ['__sum_to'] });
+  cache.set('0x1000', rendered + ' {\n}\nint _sum_to(int x) {');
+  assert.equal(open({ name: '_sum_to' }).draftText, 'int _sum_to(int x)');
+  app.symbols = new SymbolIndex({ funcs: [0x1000n], addrs: [0x1000n], names: ['_sum_to'] });
+  cache.set('0x1000', rendered);
+  app.backend.formatId = 'elf';
+  assert.equal(open().draftText, 'int64_t _sum_to(int64_t a1)');
+});
+
+test('REG-EDIT-SOURCE-SIGNATURE matches an unnamed target by address, never the first helper', t => {
+  const { open, app, cache } = signatureEditor(t);
+  app.symbols = new SymbolIndex({ funcs: [0x1abcn] });
+  const helper = 'int helper(void) {\n    return 0;\n}\n';
+  cache.set('0x1abc', helper + 'int sub_1ABC(unsigned x) {\n    return x;\n}');
+  assert.equal(open({ va: 0x1abcn }).draftText, 'int sub_1ABC(unsigned x)');
+  cache.set('0x1abc', helper + 'int sub_1ABD(unsigned x) {');
+  assert.equal(open({ va: 0x1abcn }).draftText, 'int64_t sub_1abc(int64_t a1)');
+});
+
+test('REG-EDIT-SOURCE-SIGNATURE ignores a helper signature in the visible function', t => {
+  const { open, symbols } = signatureEditor(t);
+  const previous = globalThis.document;
+  t.after(() => {
+    if (previous === undefined) delete globalThis.document;
+    else globalThis.document = previous;
+  });
+  globalThis.document = {
+    getElementById: id => id === 'ui-pseudocode-fb-1000'
+      ? { querySelector: () => ({ textContent: 'int helper(void)' }) } : null,
+  };
+  assert.equal(open().draftText, sourceSignature);
+  symbols.funcPrototypes.clear();
+  assert.equal(open().draftText, inferredSignature);
 });
 
 test('1. symbol-demangler wiring: C++, Rust v0/Legacy, Swift, and plain symbol passthrough', () => {
