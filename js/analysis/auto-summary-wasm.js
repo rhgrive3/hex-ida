@@ -1,5 +1,6 @@
 // @ts-check
 import { readKindCounts } from './auto-structure-wasm.js';
+import { runSteps } from '../core/steps.js';
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { engineLabelAt, featureIdAt, featureLabelOf } from '../features.js';
 
@@ -60,6 +61,10 @@ const SIGNALS = [
 // Mode 0 retains the engine and ranked features across batches, mode 1
 // supplies string-map lookups, mode 2 additionally emits class name hints.
 export function scanSummaryText(source, mode, consume, previous = null, offset = 0) {
+  return runSteps(scanSummarySteps(source, mode, consume, previous, offset));
+}
+
+function* scanSummarySteps(source, mode, consume, previous = null, offset = 0) {
   const header = mode ? 0 : FEATURES;
   let state = previous ?? new Uint32Array(header);
   for (let first = 0; first < source.length;) {
@@ -90,6 +95,7 @@ export function scanSummaryText(source, mode, consume, previous = null, offset =
     state = output.subarray(0, header);
     for (let i = 0; i < rows.length; ++i) consume(first + i, output, header + i * ROW);
     first += rows.length;
+    yield;
   }
   return state;
 }
@@ -263,9 +269,13 @@ function attachCrypto(results, program, symbols, constants, highEntropy) {
 }
 
 export function autoStringSummary(strings, program, symbols, o = {}) {
+  return runSteps(autoStringSummarySteps(strings, program, symbols, o));
+}
+
+export function* autoStringSummarySteps(strings, program, symbols, o = {}) {
   const source = Array.isArray(strings) ? strings : Array.from(strings || []);
   const stream = findingStream(source, program, symbols);
-  const features = scanSummaryText(source, 0, stream.accept);
+  const features = yield* scanSummarySteps(source, 0, stream.accept);
   const constants = Array.isArray(o.cryptoConstants) ? o.cryptoConstants
     : Array.isArray(o.cryptoScan?.constants) ? o.cryptoScan.constants : [];
   const highEntropy = Array.isArray(o.highEntropyWindows) ? o.highEntropyWindows

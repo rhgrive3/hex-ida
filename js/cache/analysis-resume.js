@@ -110,6 +110,11 @@ export function noProgramRegionsRead(scan) {
   return coverage?.regionCount === 0 && coverage.expectedRegionCount > 0;
 }
 
+function hasLiveTree(autoReport) {
+  const tree = autoReport?.report?.wasmAnalysis?.virtualTree;
+  return !!tree && typeof tree === 'object' && Object.values(tree).some(value => typeof value === 'function');
+}
+
 export function captureAppAnalysisState(app, fields = null) {
   const wanted = fields == null ? null : new Set(fields);
   const has = (name) => wanted == null || wanted.has(name);
@@ -123,7 +128,11 @@ export function captureAppAnalysisState(app, fields = null) {
   }
   if (has('shapes')) out.shapes = captureShapes(app?.shapes);
   if (has('schemas')) out.schemas = app?.schemas ?? null;
-  if (has('autoReport')) out.autoReport = app?.autoReport ?? null;
+  // REG-RESUME-LIVE-REPORT (analysis-resume-persistence.test.mjs). A report
+  // with a folder tree carries functions, which storage rejects only after
+  // copying everything before them: seconds on a 46 MB binary, and then the
+  // whole checkpoint is lost. Leave the field out and save the rest.
+  if (has('autoReport') && !hasLiveTree(app?.autoReport)) out.autoReport = app?.autoReport ?? null;
   if (has('lastGoal')) out.lastGoal = app?.lastGoal ?? null;
   return out;
 }

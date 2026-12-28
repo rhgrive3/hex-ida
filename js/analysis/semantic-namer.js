@@ -1419,6 +1419,13 @@ function createLazyTier1CardBuilder(isUnified, ownerMediumNamingCache, fnToFolde
  * }}
  */
 export function buildSemanticNames(opts = {}) {
+  const steps = buildSemanticNamesSteps(opts);
+  let step = steps.next();
+  while (!step.done) step = steps.next();
+  return step.value;
+}
+
+export function* buildSemanticNamesSteps(opts = {}) {
   const started = nowMs();
   const o = opts && typeof opts === 'object' ? opts : {};
 
@@ -1455,7 +1462,7 @@ export function buildSemanticNames(opts = {}) {
     || (Array.isArray(o.x86Rmw?.hits) && o.x86Rmw.hits.length > 0),
   );
   const native = o.autoWasm ? o.autoTree : null;
-  if (o.autoWasm && (!native?.semantic || !native.evidenceLists))
+  if (o.autoWasm && (!native?.semanticSteps || !native.evidenceLists))
     throw Object.assign(new Error('自動解析に必要な WASM 処理がありません（semantic names）'), { code: 'AUTO_WASM_REQUIRED' });
   const intervals = !hasRmwInput ? [] : native && o.functions?.[Symbol.for('hex.normalizedFunctions')]
     ? o.functions : normalizeFunctionsToIntervals(o.functions, native);
@@ -1479,7 +1486,8 @@ export function buildSemanticNames(opts = {}) {
     reasons: Object.freeze(['直接的なクラス・文字列・API の根拠が不足しているため推定を保留']),
   });
   if (native) {
-    return native.semantic(o, {
+    yield;
+    return yield* native.semanticSteps(o, {
       started, unified: unifiedMethods, rtti: rttiByFunc, folders: fnToFolderId, nodes: treeNodes,
       locality: vaLocalityByAddr, strings: stringsMap, apis: apisMap, hints: cryptoHintMap, intervals,
       xrefs: normalizeFuncMap(xrefLinks?.byFunction, null), hasRmwInput,

@@ -41,6 +41,28 @@ export function scanLexicon(dictionary, texts, mode, column = 0) {
   return out;
 }
 
+// REG-OVERVIEW-PACE. One short native window per step, with the scratch block
+// released in between. Rows keep the indices and order of scanLexicon().
+export function* scanLexiconSteps(dictionary, texts, mode, column = 0) {
+  const out = [];
+  for (let first = 0; first < texts.length;) {
+    const page = [];
+    for (let chars = 0; first + page.length < texts.length && page.length < PACED_ROWS && chars < WINDOW_CHARS;) {
+      const text = texts[first + page.length];
+      page.push(text);
+      chars += text?.length ?? 0;
+    }
+    const known = out.length;
+    scanBatches(dictionary, page, mode, column, out, null);
+    for (let i = known; i < out.length; ++i) out[i].index += first;
+    first += page.length;
+    yield;
+  }
+  return out;
+}
+
+const WINDOW_ROWS = 8192, PACED_ROWS = 2048, WINDOW_CHARS = 250000;
+
 /**
  * @param {Uint16Array} dictionary
  * @param {string[]} texts
@@ -99,7 +121,7 @@ function scanBatches(dictionary, texts, mode, column, out, masks) {
     }
     for (let first = 0; first < input.length;) {
       let end = first, chars = 0;
-      while (end < input.length && end - first < 8192 && chars < 250000) {
+      while (end < input.length && end - first < WINDOW_ROWS && chars < WINDOW_CHARS) {
         const s = input[end++];
         if (typeof s !== 'string' || s.length > 65535) return null;
         chars += s.length;

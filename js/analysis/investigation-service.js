@@ -17,6 +17,7 @@ import { findThresholdCoefficients } from './threshold-coefficient.js';
 import { traceThresholdSources } from './threshold-source.js';
 import { searchInvestigationStrings } from './investigation-string-search.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
+import { nextTurn } from '../core/steps.js';
 import { takeRegionFieldRows } from '../backend.js';
 
 const SERVICES = new WeakMap();
@@ -1505,6 +1506,8 @@ export class InvestigationService {
         knowledgeLimit:512,
       });
     } catch (error) { if (options.signal?.aborted || error?.code === 'AUTO_WASM_REQUIRED') throw error; }
+    await nextTurn();
+    abortIfNeeded(options.signal);
     this.#syncPinSnapshot(context.snapshotId);
     const sliceInfo = this.app.currentSlice?.()?.info || null;
     const fileKey = fileBackedInputKey(this.app);

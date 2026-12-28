@@ -87,6 +87,22 @@ test('field-scoped checkpoints only replace completed analysis phases', () => {
   assert.equal(Object.hasOwn(checkpoint, 'programScan'), false);
 });
 
+test('REG-RESUME-LIVE-REPORT: a report holding functions does not cost the rest of the checkpoint', () => {
+  const app = sourceApp();
+  const tree = { nodes:new Map(), getChildren:() => [] };
+  app.autoReport = { report:{ stats:{ functions:2 }, wasmAnalysis:{ virtualTree:tree } }, key:'text' };
+  assert.throws(() => structuredClone(app.autoReport), { name:'DataCloneError' });
+  const checkpoint = structuredClone(captureAppAnalysisState(app, ['autoReport', 'lastGoal']));
+  assert.equal(Object.hasOwn(checkpoint, 'autoReport'), false);
+  assert.equal(checkpoint.lastGoal.id, 'save-data');
+  assert.equal(structuredClone(captureAppAnalysisState(app)).symbols.funcs[1], 0x1040n);
+  // Plain data stays, and an explicit clear still reaches the store.
+  app.autoReport.report.wasmAnalysis.virtualTree = null;
+  assert.equal(structuredClone(captureAppAnalysisState(app, ['autoReport'])).autoReport.report.stats.functions, 2);
+  app.autoReport = null;
+  assert.equal(captureAppAnalysisState(app, ['autoReport']).autoReport, null);
+});
+
 test('resume store fails soft when IndexedDB is unavailable and app hooks checkpoint each expensive phase', async () => {
   const store = new AnalysisResumeStore({ indexedDB:null });
   assert.equal(await store.load('bin', 0), null);

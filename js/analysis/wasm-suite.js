@@ -29,11 +29,12 @@ import { linkWasmStructuralHints as linkStructuralHints, normalizeFunctions, set
 import { resolveStrippedCxxRtti } from './cxx/stripped-rtti-resolver.js';
 import { resolveVtableRefOwners } from './cxx/vtable-ref-resolver.js';
 import { resolveStrippedObjcMethods } from './apple/objc-method-resolver.js';
-import { normalizeUnifiedMetadata } from './apple/unified-metadata-normalizer.js';
-import { buildVirtualFolderTree } from './virtual-tree.js';
-import { buildSemanticNames } from './semantic-namer.js';
+import { normalizeUnifiedMetadata, normalizeUnifiedMetadataSteps } from './apple/unified-metadata-normalizer.js';
+import { buildVirtualFolderTree, buildVirtualFolderTreeSteps } from './virtual-tree.js';
+import { buildSemanticNames, buildSemanticNamesSteps } from './semantic-namer.js';
 import { aggregateClassFields } from './cxx/class-field-aggregator.js';
 import { classifyTinyFunctions } from './tiny-func-classifier.js';
+import { runSteps } from '../core/steps.js';
 import { getHexEngineExports, invalidateHexEngineInstanceOnTrap, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import { discoverCocitationHubClusters } from './cocitation-clusters.js';
@@ -1075,6 +1076,12 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
  * @returns {any}
  */
 export function runWasmStructuralAnalysis(opts = {}) {
+  return runSteps(wasmStructuralSteps(opts));
+}
+
+// REG-OVERVIEW-PACE. The automatic overview shares the thread with the
+// open view. On a 46 MB binary these stages take seconds in one piece.
+export function* wasmStructuralSteps(opts = {}) {
   assertNotMainThreadWasm('runWasmStructuralAnalysis');
   const o = opts?.autoWasm ? { ...opts, ...autoIndices(opts.program,opts.symbols) } : opts || {};
   if (o.budget && typeof o.budget.throwIfAborted === 'function') o.budget.throwIfAborted();
@@ -1116,6 +1123,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
     if (o.codeBytes.length >= 4) {
       out.rmw = scanArm64RmwFields(o.codeBytes, { ...common, arch, maxOut: o.rmwMaxOut });
       const textVa = toBigIntOrNull(o.textVa) ?? toBigIntOrNull(o.baseVa) ?? 0n;
+      yield;
       out.jumpTables = scanArm64JumpTables(o.codeBytes, {
         ...common,
         arch,
@@ -1132,6 +1140,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
     }
   }
 
+  yield;
   const textLo = toBigIntOrNull(o.textLo);
   const textHi = toBigIntOrNull(o.textHi);
   const imageBase = toBigIntOrNull(o.imageBase);
@@ -1223,6 +1232,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
           truncated: Boolean(ct.truncated),
         });
         aggConstTables = appendConstTables(aggConstTables, ct.tables, secName, secVa);
+        yield;
       }
 
       if (sec.scanVtables !== false && canScanVtables) {
@@ -1245,6 +1255,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
           truncated: Boolean(vt.truncated),
         });
         aggVtables = appendVtables(aggVtables, vt.vtables, secName, secVa);
+        yield;
       }
     }
 
@@ -1288,6 +1299,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
     };
   } else if (o.program) {
     const cg = extractCallGraphFromProgram(o.program, o.symbols, common);
+    yield;
     if (cg && cg.numNodes > 0) {
       const metrics = analyzeCallGraphMetrics(cg.numNodes, cg.edgeSrc, cg.edgeDst, common);
       const summary = o.autoWasm ? autoRoleCounts(metrics.role) : summarizeCallGraphRoles(metrics.role);
@@ -1308,6 +1320,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
     }
   }
 
+  yield;
   const objcSwiftImg = o.image || o.objcSwiftImage || null;
   if (objcSwiftImg && Array.isArray(objcSwiftImg.sections) && objcSwiftImg.bytes instanceof Uint8Array) {
     const meta = scanObjcSwiftMetadataFromImage(objcSwiftImg, {
@@ -1322,6 +1335,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
 
   if (out.vtables && Array.isArray(out.vtables.vtables) && out.vtables.vtables.length > 0) {
     try {
+      yield;
       const rtti = resolveStrippedCxxRtti({
         ...common,
         vtables: out.vtables,
@@ -1361,6 +1375,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
   if (o.autoWasm && fnSource && typeof o.autoXref?.normalize !== 'function') {
     autoWasmRequired('auto_xref', 'hex_auto_xref');
   }
+  yield;
   const normalizedFns = !fnSource ? [] : o.autoWasm
     ? o.autoXref.normalize(fnSource, derivedTextHi)
     : normalizeFunctions(fnSource, derivedTextHi);
@@ -1373,6 +1388,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
     && (o.codeBytes instanceof Uint8Array || objcSwiftImg)
   ) {
     try {
+      yield;
       const vtRef = resolveVtableRefOwners({
         ...common,
         cxxRtti: out.cxxRtti,
@@ -1402,6 +1418,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
   let effectiveObjcModel = objcModel;
   if (!effectiveObjcModel && objcSwiftImg && Array.isArray(objcSwiftImg.sections) && objcSwiftImg.bytes instanceof Uint8Array) {
     try {
+      yield;
       const objcRes = resolveStrippedObjcMethods({
         ...common, autoObjc: o.autoObjc,
         image: objcSwiftImg,
@@ -1425,7 +1442,8 @@ export function runWasmStructuralAnalysis(opts = {}) {
 
   if (out.cxxRtti || out.objcSwift || effectiveObjcModel || swiftModel) {
     try {
-      const unified = normalizeUnifiedMetadata({
+      yield;
+      const unified = yield* normalizeUnifiedMetadataSteps({
         ...common, autoTree: o.autoTree,
         cxxRtti: out.cxxRtti,
         objcSwift: out.objcSwift,
@@ -1445,6 +1463,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
 
   if (fnSource && (out.vtables || out.constTables || out.cxxRtti)) {
     try {
+      yield;
       const links = linkWasmStructuralHints({
         ...common, autoXref: o.autoXref,
         codeBytes: o.codeBytes instanceof Uint8Array ? o.codeBytes : null,
@@ -1469,6 +1488,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
 
   if (normalizedFns.length > 0 && o.codeBytes instanceof Uint8Array && xrefTextVa != null) {
     try {
+      yield;
       const tiny = classifyTinyFunctions({
         autoWasm: o.autoWasm, autoStructure: o.autoStructure,
         functions: normalizedFns,
@@ -1488,6 +1508,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
 
   if (o.program && out.cxxRtti) {
     try {
+      yield;
       const cc = discoverCocitationHubClusters({ autoWasm: o.autoWasm, autoStructure: o.autoStructure, program: o.program, cxxRtti: out.cxxRtti });
       if (cc && cc.clusters.length > 0) {
         out.cocitationClusters = cc;
@@ -1509,7 +1530,8 @@ export function runWasmStructuralAnalysis(opts = {}) {
   );
   if (hasTreeInputs) {
     try {
-      const tree = buildVirtualFolderTree({
+      yield;
+      const tree = yield* buildVirtualFolderTreeSteps({
         autoWasm: o.autoWasm, autoTree: o.autoTree,
         unifiedMetadata: out.unifiedMetadata,
         cxxRtti: out.cxxRtti,
@@ -1545,7 +1567,8 @@ export function runWasmStructuralAnalysis(opts = {}) {
   );
   if (hasSemanticInputs) {
     try {
-      const names = buildSemanticNames({
+      yield;
+      const names = yield* buildSemanticNamesSteps({
         autoWasm: o.autoWasm, autoTree: o.autoTree,
         virtualTree: out.virtualTree,
         unifiedMetadata: out.unifiedMetadata,
@@ -1577,6 +1600,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
   );
   if (hasFieldInputs) {
     try {
+      yield;
       const fields = aggregateClassFields({
         autoWasm: o.autoWasm, autoStructure: o.autoStructure,
         cxxRtti: out.cxxRtti,

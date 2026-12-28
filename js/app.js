@@ -166,6 +166,7 @@ export async function buildRecognitionState({
   const native = autoWasm ? await import('./knowledge/auto-knowledge.js').catch(cause => {
     throw Object.assign(new Error('認識処理用の WASM モジュールを読み込めませんでした。ページを再読み込みしてください。'), {code:'AUTO_WASM_REQUIRED',cause});
   }) : null;
+  const { nextTurn } = native ? await import('./core/steps.js') : { nextTurn:null };
   if (native) {
     if (!isCurrent()) return null;
     sym = autoIndices(null,sym).symbols;
@@ -212,8 +213,11 @@ export async function buildRecognitionState({
         strings: empty, calls: empty, imports: empty, semantic: emptySemantic, fieldAccessShape: empty,
       };
     }
-    if ((i & 8191) === 8191) await Promise.resolve();
+    // REG-OVERVIEW-PACE. A microtask never lets a click or a repaint in.
+    if ((i & 8191) === 8191) await (nextTurn ? nextTurn() : Promise.resolve());
   }
+  if (nextTurn) await nextTurn();
+  if (!isCurrent()) return null;
   const records = autoWasm ? recognizeSymbols(functions,isCurrent)
     : rankApplicationFunctions(fingerprintFunctions(functions), () => ({ notKnownVendor:true })).map(x => ({
       address:x.function.address, name:x.function.name || null, originalName:x.function.name || null,
