@@ -73,10 +73,14 @@ test('REG-COUNTDOWN-SHARED: private timers never introduce a row and a common sh
   assert.equal(countdown([row(3, true)], compileGoal('コイン').goal).size, 0, 'not a question about time');
 });
 
-test('questions about time expect a countdown, other endings do not', () => {
+test('REG-TIME-SUBJECT: only a question about time itself expects a countdown', () => {
   const counts = q => compileGoal(q).goal.expects?.countdown === true;
-  for (const q of ['時間停止', '即終了', '残り時間', 'タイマー', '強制終了', 'instant finish', 'time limit', 'force end']) assert.ok(counts(q), q);
-  for (const q of ['コイン', 'スコア', 'アプリ終了', '体力', 'finish', 'timeline', 'setTimeZone:', '"time limit"']) assert.ok(!counts(q), q);
+  for (const q of ['時間停止', '即終了', '残り時間', '制限時間を延長する', 'タイマー', '強制終了', 'バトルを即終了', 'instant finish', 'time limit',
+    'stop the timer', 'remaining time', 'force end']) assert.ok(counts(q), q);
+  for (const q of ['コイン', 'スコア', 'アプリ終了', '体力', 'finish', 'timeline', 'setTimeZone:', '"time limit"',
+    // Another subject that merely has a time or a timer.
+    'injection time', 'current time', 'event time', 'dispatch timer', 'user engagement timer', 'timeout callback',
+    'time to live millis', 'force close timeout', '更新時間', 'ログイン時間', 'force end session']) assert.ok(!counts(q), q);
 });
 
 test('REG-QUALIFIER-OWNER: the owner in a query stays weaker than the value it asks for', () => {

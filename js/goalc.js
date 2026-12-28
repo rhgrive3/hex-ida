@@ -117,8 +117,16 @@ const OWNER_WEIGHT = 0.4;
  * その形を探してよい問いかどうかだけをここで決める。
  * 単なる「アプリ終了」や、別の対象が分かっている問いには使わない。
  */
-const TIME_STATE_RE = /時間|タイマー|カウントダウン|\b(?:time|timer|countdown|time[\s_-]*(?:limit|left|up|over|out))\b/i;
+const TIME_WORDS = String.raw`時間|タイマー|カウントダウン|\b(?:time|timer|countdown)(?:\b|(?=[\s_-]*(?:limit|left|up|over|out)\b))`;
+const TIME_STATE_RE = new RegExp(TIME_WORDS, 'i');
 const EARLY_END_RE = /(?:即|すぐに?|強制|今すぐ)\s*(?:に)?\s*(?:終了|終わ|クリア|勝利|決着)|\b(?:instant(?:ly)?|immediate(?:ly)?|force)[\s_-]*(?:finish|end|win|clear|over)\b/i;
+/* REG-TIME-SUBJECT (tests/state-key-rank.test.mjs): `injection time` や
+ * `dispatch timer` は時刻や別の部品の名前を尋ねている。時間の語があるだけで
+ * 残り時間とみなすと、共有タイマーの関数が無関係な問いの 1 位に割り込んだ。
+ * 時間への操作と場面を表す語を除いて、何も残らない問いだけを対象にする。 */
+const TIME_CONTEXT_RE = new RegExp(TIME_WORDS + String.raw`|残り|制限|停止|止め[るて]?|止ま[るっ]て?|延長|延ば[すし]|増や[すし]|増加|減ら[すし]|減[るり]|減少|無限|固定|切れ` +
+  String.raw`|ゲーム|プレイ|バトル|戦闘|ステージ|試合|ラウンド|する|処理|関数|場所|[のをがはにで]` +
+  String.raw`|\b(?:remaining|limit|left|up|over|out|stop|freeze|pause|extend|add|infinite|unlimited|game|play|battle|stage|match|round|the|of|is|in|a|to)\b|[\s_\-・、。?？!！]+`, 'gi');
 const EARLY_END_TERMS = ['finish', 'timeUp', 'timeOver', 'gameOver'];
 
 /* ── 期待するデータフローの形 ───────────────────────────────── */
@@ -260,8 +268,10 @@ export function compileGoal(text, { presetId } = {}) {
   }
   const timeState = !preset && !literal && !entityGoal && !event && !restoresState &&
     (/\s/.test(raw) || !isIdentifierLikeQuery(raw));
-  const earlyEnd = timeState && EARLY_END_RE.test(searchPhrase);
-  const countsDown = earlyEnd || (timeState && TIME_STATE_RE.test(searchPhrase));
+  const endless = searchPhrase.replace(EARLY_END_RE, ' ');
+  const aboutTime = timeState && !endless.replace(TIME_CONTEXT_RE, '');
+  const earlyEnd = aboutTime && EARLY_END_RE.test(searchPhrase);
+  const countsDown = earlyEnd || (aboutTime && TIME_STATE_RE.test(searchPhrase));
   if (earlyEnd) for (const t of EARLY_END_TERMS) pushTerm(t);
   if (!entityTerms.length || earlyEnd) {
     for (const t of expanded) {
