@@ -11,7 +11,7 @@ const text = result => result.lines.map(line => line.text ?? line).join('\n');
 test('Japanese, Korean and accented names style like an ASCII name', () => {
   const plain = idaStyleLines(source('addCoin', 'showCoin'));
   assert.match(text(plain), /__int64|unsigned int/);
-  for (const [name, callee] of [['コイン加算', '表示する'], ['코인_추가', 'añadir'], ['コイン', 'コイン加算2'], ['コイン・追加', 'Ⅷ章'], ['a·b名', '名‿前']]) {
+  for (const [name, callee] of [['コイン加算', '表示する'], ['코인_추가', 'añadir'], ['コイン', 'コイン加算2'], ['コイン・追加', 'Ⅷ章'], ['a·b名', '名‿前'], ['コイン①', 'x²']]) {
     const styled = idaStyleLines(source(name, callee));
     assert.equal(styled.applied, plain.applied);
     assert.equal(text(styled), text(plain).replace('addCoin(', name + '(').replace('showCoin(', callee + '('));
