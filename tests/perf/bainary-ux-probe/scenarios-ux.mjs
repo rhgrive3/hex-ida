@@ -211,7 +211,9 @@ export async function runPinpoint({ page, baseUrl, binaryPath, timeoutMs }) {
     const hex = (addr) => (addr != null ? '0x' + BigInt(addr).toString(16) : null);
     // Evidence that a write was seen: a pinpoint proof or a ranking reason. Both
     // name their rule in `code`; older results had free text in kind and text.
-    const WRITE = /rmw|store|write|drain|setter|update|state-key|countdown|value-form|書き換|書込|ストア/i;
+    // A saved key, a timer or a value form only suggests one, so it is counted apart.
+    const WRITE = /rmw|store|write|drain-verified|setter-verified|virtual-update|書き換|書込|ストア/i;
+    const HINT = /state-key|countdown|value-form/i;
     const evidenceOf = (c) => [...(c?.evidence || []), ...(c?.reasons || [])];
     const label = (r) => (typeof r === 'string' ? r : [r?.code, r?.kind, r?.text].filter(Boolean).join(' '));
     const hopOf = (c) => Math.max(0, Number(c?.hop) || 0,
@@ -235,6 +237,7 @@ export async function runPinpoint({ page, baseUrl, binaryPath, timeoutMs }) {
       const seenAddrs = new Set();
       let duplicateAddresses = 0;
       let writeEvidenceCount = 0;
+      let writeHintCount = 0;
       let maxHop = 0;
       const top10 = candidates.slice(0, 10).map((c) => {
         const address = hex(c?.addr);
@@ -244,6 +247,7 @@ export async function runPinpoint({ page, baseUrl, binaryPath, timeoutMs }) {
         }
         const rows = evidenceOf(c).map(label);
         if (rows.some((row) => WRITE.test(row))) writeEvidenceCount += 1;
+        else if (rows.some((row) => HINT.test(row))) writeHintCount += 1;
         maxHop = Math.max(maxHop, hopOf(c));
         return { address, name: c?.name || c?.key || (address ? `sub_${address.slice(2)}` : ''),
           offset: c?.offset != null ? String(c.offset) : null, reasons: [...new Set(rows)].slice(0, 8) };
@@ -258,13 +262,14 @@ export async function runPinpoint({ page, baseUrl, binaryPath, timeoutMs }) {
         answer: pin?.top ? {
           kind: pin.kind, verdict: pin.verdict, className: pin.top.className ?? null, name: pin.top.name ?? pin.top.key ?? null,
           address: hex(pin.top.addr), offset: pin.top.offset != null ? String(pin.top.offset) : null,
-          writeSites: writes.length, firstWrite: hex(writes[0]?.first), firstWriteFunction: hex(writes[0]?.addr),
+          writeSites: writes.length, firstWrite: hex(writes[0]?.firstStore ?? (writes[0]?.loads === 0 ? writes[0].first : null)), firstWriteFunction: hex(writes[0]?.addr),
         } : null,
         ranked: (res?.ranked?.candidates || []).slice(0, 10).map((c) => hex(c?.addr)),
         top10,
         duplicateAddresses,
         distinctFunctions: seenAddrs.size,
         writeEvidenceCount,
+        writeHintCount,
         maxHop,
       });
     }
@@ -273,7 +278,7 @@ export async function runPinpoint({ page, baseUrl, binaryPath, timeoutMs }) {
       goals: goalResults,
       duplicateCategoryLabels,
       // A value (class or object, offset) together with a write instruction.
-      goalsWithWriteSite: goalResults.filter((g) => g.answer?.offset != null && g.answer.firstWrite).length,
+      goalsWithWriteSite: goalResults.filter((g) => g.answer?.offset != null && g.answer.writeSites > 0).length,
       goalsFailed: goalResults.filter((g) => g.error).map((g) => `${g.goalId}: ${g.error}`),
     };
   });
@@ -530,6 +535,7 @@ export async function runDecompileSample({ page, baseUrl, binaryPath, seed, time
   let preludeVisibleByDefault = 0;
   let timedOut = 0;
   const functionsByCode = Object.create(null);
+  const fallbackFunctions = [];
 
   for (const fn of sample) {
     await page.evaluate((addr) => {
@@ -570,6 +576,7 @@ export async function runDecompileSample({ page, baseUrl, binaryPath, seed, time
     for (const code of info.codes) functionsByCode[code] = (functionsByCode[code] || 0) + 1;
     if (info.fallback) {
       fallbackCount += 1;
+      fallbackFunctions.push({ address: '0x' + BigInt(fn.addr).toString(16), codes: info.codes });
       const rKey = info.reason || 'unknown';
       fallbackByReason[rKey] = (fallbackByReason[rKey] || 0) + 1;
       if (fn.name.includes('+[')) objcClassMethodFallbackCount += 1;
@@ -582,6 +589,7 @@ export async function runDecompileSample({ page, baseUrl, binaryPath, seed, time
     fallbackCount,
     fallbackByReason,
     functionsByCode,
+    fallbackFunctions,
     timedOut,
     objcClassMethodFallbackCount,
     preludeVisibleByDefault,

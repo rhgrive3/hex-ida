@@ -169,20 +169,18 @@ export function groupSites(list, program, fields, className) {
     if (!byFunc.has(key)) {
       const owner = fn != null && fields ? fields.ownerOf(fn) : null;
       byFunc.set(key, {
-        addr: fn, owner, first: s.addr, addrs: [], loads: 0, stores: 0,
+        addr: fn, owner, first: s.addr, firstStore: null, addrs: [], loads: 0, stores: 0,
         sameClass: !!(owner && className && owner.className === className),
         subclass: !!(owner && className && isRelated(fields, owner.className, className)),
       });
     }
     const e = byFunc.get(key);
     if (s.addr != null && !e.addrs.includes(s.addr)) e.addrs.push(s.addr);
-    if (s.kind === 'load') e.loads++; else e.stores++;
+    if (s.kind === 'load') e.loads++; else { e.stores++; e.firstStore ??= s.addr; }
   }
 
   const out = Array.from(byFunc.values());
-  // 同じクラスの中で、書き込んでいるものが最優先。そこが「変える場所」。
-  out.sort((a, b) => (b.sameClass - a.sameClass) || (b.subclass - a.subclass) ||
-    (b.stores - a.stores) || (b.loads - a.loads));
+  out.sort(bySiteRelevance);
   return out.slice(0, 40);
 }
 
@@ -195,11 +193,22 @@ export function groupSites(list, program, fields, className) {
 export function writeSites(top, program, fields) {
   const sites = top?.sites || [];
   const known = new Set(sites.flatMap((s) => (s.stores ? (s.addrs?.length ? s.addrs : [s.first]) : [])));
-  const missing = (top?.updates || []).map((u) => u.store?.address)
-    .filter((addr) => typeof addr === 'bigint' && !known.has(addr));
+  const missing = [...new Set((top?.updates || []).map((u) => u.store?.address)
+    .filter((addr) => typeof addr === 'bigint' && !known.has(addr)))];
   if (!missing.length) return sites;
-  const list = [...new Set(missing)].map((addr) => ({ addr, kind: 'store' }));
-  return groupSites(list, program, fields, top.className).concat(sites).slice(0, 40);
+  const merged = new Map(sites.map((s) => [s.addr ?? s.first, s]));
+  for (const group of groupSites(missing.map((addr) => ({ addr, kind: 'store' })), program, fields, top.className)) {
+    const key = group.addr ?? group.first, listed = merged.get(key);
+    // The function may be listed for its other accesses. It stays one row.
+    merged.set(key, listed ? { ...listed, stores: listed.stores + group.stores,
+      firstStore: listed.firstStore ?? group.firstStore, addrs: [...(listed.addrs || [listed.first]), ...group.addrs] } : group);
+  }
+  return [...merged.values()].sort(bySiteRelevance).slice(0, 40);
+}
+
+/** 同じクラスの中で、書き込んでいるものが最優先。そこが「変える場所」。 */
+function bySiteRelevance(a, b) {
+  return (b.sameClass - a.sameClass) || (b.subclass - a.subclass) || (b.stores - a.stores) || (b.loads - a.loads);
 }
 
 /** 親子関係にあるクラスか（親の値を子のメソッドが触るのは普通のこと）。 */

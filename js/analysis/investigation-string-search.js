@@ -3,7 +3,6 @@ import { recordFallback } from '../core/wasm-telemetry.js';
 import { interpreterFilter, programStringWindow, scanStrings } from '../binary/strings.js';
 import { restoreEvidenceWeight } from './persistence-intent.js';
 import { matchText, normalizeIdentifierBoundaries } from '../goals.js';
-import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 
 const WINDOW = 64 * 1024;
 const MAX_BYTES = 4 * 1024 * 1024;
@@ -50,6 +49,19 @@ function manualScores(goal, texts) {
   });
 }
 
+/** The parts of [from, to) of a region at file offset `base` that no metadata range covers. */
+function withoutRanges(from, to, base, ranges) {
+  const parts = [];
+  for (const { start, end } of [...ranges].sort((a, b) => (a.start < b.start ? -1 : 1))) {
+    const a = start - base, b = end - base;
+    if (b <= from || a >= to) continue;
+    if (a > from) parts.push([from, a]);
+    from = b;
+  }
+  if (from < to) parts.push([from, to]);
+  return parts;
+}
+
 // `scoreTexts` is the engine's matcher for an automatic request. Then the
 // decoder has to be the engine's as well (REG-QUERY-STRICT).
 // This is a query-local supplement, not a new canonical strings index. Existing
@@ -67,13 +79,16 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
     const size = toInteger(region.size);
     const pos = toInteger(covered.get(region)) ?? 0n;
     if (start != null && offset != null && size != null && size > pos) {
-      // The engine cannot leave out an ELF interpreter's own rows. Report that
-      // section as unread instead of decoding it in JavaScript.
+      // The engine has no filter for the rows of an ELF loader table. Leave the
+      // table's own bytes out and read what lies between them.
       if (scoreTexts && region.stringMetadataRanges) {
-        uncoveredIntervals.push(Object.freeze({ region, vmAddr:start + pos, fileOffset:offset + pos, begin:pos, end:size }));
+        for (const [from, to] of withoutRanges(pos, size, offset, region.stringMetadataRanges)) {
+          targets.push({ region, start:start + from, offset:offset + from, size:to - from, pos:0n, shift:from,
+            initialPos: from === pos && pos > 0n ? 0n : null, resumed:false });
+        }
         continue;
       }
-      targets.push({ region, start, offset, size, pos, initialPos: pos > 0n ? pos : null, resumed: pos > 0n });
+      targets.push({ region, shift:0n, start, offset, size, pos, initialPos: pos > 0n ? pos : null, resumed: pos > 0n });
     }
   }
   targets.sort((a, b) => scanOrder(a.region) - scanOrder(b.region));
@@ -91,8 +106,8 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
       region: target.region,
       vmAddr: target.start + begin,
       fileOffset: target.offset + begin,
-      begin,
-      end,
+      begin: begin + target.shift,
+      end: end + target.shift,
     }));
     target.pos = end;
     target.resumed = false;
@@ -159,7 +174,7 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
       target.windowFailures = 0;
       target.failedWindow = null;
       examinedBytes += length;
-      if (target.region.stringMetadataRanges && target.filter === undefined) {
+      if (!scoreTexts && target.region.stringMetadataRanges && target.filter === undefined) {
         target.filter = await interpreterFilter(target.region, decodePrefix);
         checkCurrent();
       }

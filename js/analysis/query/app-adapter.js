@@ -1362,7 +1362,9 @@ export async function programXrefRows(app, program, address, cap, signal, autoWa
   let pointers = null;
   let pointerScanFailed = false;
   try {
-    pointers = await app.backend?.dataReferencesTo?.(address, app.store?.get?.('sliceIndex'), cap, signal);
+    // Page two must continue page one. Slots in address order lead to code in
+    // any order, so every page starts from the same complete set of slots.
+    pointers = await app.backend?.dataReferencesTo?.(address, app.store?.get?.('sliceIndex'), Math.max(cap, OBJECT_REFERENCE_LIMIT), signal);
   } catch (error) {
     throwIfAborted(signal);
     if (error?.name === 'AbortError' || error?.stale || error?.name === 'AnalysisSnapshotStaleError' ||
@@ -1396,7 +1398,7 @@ export async function programXrefRows(app, program, address, cap, signal, autoWa
       methodRows.push({ kind:'objc-method', site, target:address, name:method.raw.name });
     }
   }
-  const through = objectReferences(app, program, pointers?.objects, cap);
+  const through = objectReferences(app, program, pointers?.objects);
   const rows = [
     ...methodRows,
     ...through.rows,
@@ -1420,7 +1422,9 @@ export async function programXrefRows(app, program, address, cap, signal, autoWa
  * or its stub. Asking who uses the text itself found nobody. Follow exactly
  * that one proven pointer, and one linker stub, to the instruction.
  */
-function objectReferences(app, program, objects, cap) {
+const OBJECT_REFERENCE_LIMIT = 5000;
+function objectReferences(app, program, objects) {
+  const cap = OBJECT_REFERENCE_LIMIT;
   const rows = [], seen = new Set();
   let queryLimited = false;
   const add = (kind, item, object) => {
@@ -1429,10 +1433,14 @@ function objectReferences(app, program, objects, cap) {
     rows.push({ kind, site:item.site, target:object.address, ...(kind === 'call' ? { caller:item.caller ?? null } : { refKind:item.kind ?? null }), via:object.role });
   };
   const stubs = app.store?.get?.('regions')?.find?.(region => region?.section === '__objc_stubs');
+  const inStubs = va => stubs && va >= BigInt(stubs.vmAddr) && va < BigInt(stubs.vmAddr) + BigInt(stubs.size);
+  // A stub has 32 bytes, or 12 with -objc_stubs_small. Only a start that is
+  // known, with the load in its first two instructions, names the stub.
   const stubOf = site => {
-    if (!stubs) return null;
-    const start = BigInt(stubs.vmAddr), at = BigInt(site) - start;
-    return at >= 0n && at < BigInt(stubs.size) ? start + at / 32n * 32n : null;
+    const at = BigInt(site);
+    if (!inStubs(at)) return null;
+    const start = app.symbols?.functionStartAt?.(at) ?? program.functionStartOf?.(at) ?? null;
+    return typeof start === 'bigint' && inStubs(start) && start <= at && at - start <= 4n ? start : null;
   };
   for (const object of objects || []) {
     const refs = program.refSitesTo?.(object.address, 1n, cap) || [];

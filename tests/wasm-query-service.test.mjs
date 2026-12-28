@@ -13,6 +13,7 @@ import { searchInvestigationStrings } from '../js/analysis/investigation-string-
 import { scanStrings } from '../js/binary/strings.js';
 import { getFallbackCounts, resetAllTelemetry } from '../js/core/wasm-telemetry.js';
 import { resetHexEngineForTest } from '../js/core/hex-engine-bridge.js';
+import { storedValueNote } from '../js/ui/auto-report-view.js';
 import { FILLER, Program, helper } from './helpers/state-key-program.mjs';
 
 let used = new Set(), broken = null;
@@ -102,4 +103,34 @@ test('REG-QUERY-STRICT: literals that the index has not reached are decoded by t
     // The manual tool still reads the same bytes in the explicit JavaScript mode.
     assert.equal(scanStrings(image, { _engine:'js' })[0].text, 'medal_total');
   } finally { broken = null; }
+});
+
+test('REG-QUERY-STRICT: the text between ELF loader tables is read, the tables are not', async () => {
+  const file = new TextEncoder().encode('\0medal_total\0/lib/ld-medal.so\0medal_count\0');
+  const table = { start:0x10dn, end:0x11dn, interpreter:true };
+  const region = { id:'load', vmAddr:0x5000n, fileOffset:0x100n, size:BigInt(file.length), stringMetadataRanges:[table] };
+  const rows = await searchInvestigationStrings({ goal:compileGoal('medal').goal, rows:[], regions:[region],
+    read:async (address, length) => ({ bytes:file.slice(Number(address - 0x5000n), Number(address - 0x5000n) + length), fileOffset:0x100n + address - 0x5000n }),
+    checkCurrent() {}, scoreTexts:texts => texts.map(() => 1) });
+  const ascii = rows.filter(row => /^[\x20-\x7e]+$/.test(row.text));
+  assert.deepEqual(ascii.map(row => [row.text, row.addr]).sort(), [['medal_count', 0x501en], ['medal_total', 0x5001n]]);
+  assert.deepEqual(rows.queryCoverage.uncoveredIntervals, []);
+});
+
+test('REG-QUERY-STRICT: a failed step is named and asked again, not remembered as "nothing found"', async () => {
+  const { svc } = service(), goal = compileGoal(REQUESTS[0]).goal, callersOf = svc.app.program.callersOf;
+  let broken = true;
+  // Fails in the value search only, as a module does that cannot be loaded.
+  svc.app.program.callersOf = (...args) => {
+    if (broken && /auto-function-wasm/.test(new Error().stack)) throw new TypeError('broken step');
+    return callersOf(...args);
+  };
+  const failed = await svc.investigate(goal, { budget:{ pinpoint:4 } });
+  assert.ok(failed.ranked.notes.includes('pinpoint-failed'), failed.ranked.notes.join());
+  assert.equal(svc.pinCache.size, 0);
+  assert.match(storedValueNote(failed.ranked.notes), /失敗|failed/);
+  broken = false;
+  const again = await svc.investigate(goal, { budget:{ pinpoint:4 } });
+  assert.ok(!again.ranked.notes.includes('pinpoint-failed'));
+  assert.ok(again.pin?.candidates?.length);
 });

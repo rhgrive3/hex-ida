@@ -14,6 +14,10 @@ test('REG-LOCATION-WRITE-SITE scanned writers are kept and never repeated', () =
   const sites = [{ addr: 0x1000n, first: 0x100cn, addrs: [0x100cn, 0x1010n], loads: 1, stores: 1 }];
   assert.equal(writeSites({ sites, updates: [{ store: { address: 0x1010n } }] }, program, null), sites);
   assert.deepEqual(writeSites({ sites, updates: [{ store: { address: 0x2010n } }] }, program, null).map((s) => s.addr),
-    [0x2000n, 0x1000n]);
+    [0x1000n, 0x2000n]);
+  // The function reads the value elsewhere: it stays one row and now writes.
+  const reader = { addr: 0x1000n, first: 0x100cn, addrs: [0x100cn], loads: 1, stores: 0 };
+  const [only, ...rest] = writeSites({ sites: [reader], updates: [{ store: { address: 0x1010n } }] }, program, null);
+  assert.deepEqual([only.stores, only.loads, only.firstStore, rest.length], [1, 1, 0x1010n, 0]);
   assert.deepEqual(writeSites(null, program, null), []);
 });

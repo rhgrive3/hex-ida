@@ -35,6 +35,16 @@ export function presetDictionary(rankChecks) {
   return encodeLexicon(shared(rules, rankChecks));
 }
 
+// REG-QUERY-TERMS-LIMIT (tests/wasm-query-rank.test.mjs). A pasted description
+// of 1,700 characters gave 193 words and ended in "reload the page". The engine
+// holds 192, so the weakest ones are left out and the ranking says so.
+export const QUERY_TERM_LIMIT = 192;
+function strongestTerms(terms) {
+  if (terms.length <= QUERY_TERM_LIMIT) return terms;
+  const kept = new Set([...terms].sort((a, b) => (b.weight || 1) - (a.weight || 1)).slice(0, QUERY_TERM_LIMIT));
+  return terms.filter(term => kept.has(term));
+}
+
 // REG-QUERY-DICTIONARY (tests/wasm-query-rank.test.mjs). Everything that a
 // typed request adds to a preset, as kinds 17 to 21 of auto_rank_text.cpp.
 // The option bits are those of `Request` there.
@@ -48,7 +58,7 @@ export function queryDictionary(goal, rankChecks, operationCheck = null) {
     +restores << 7 | +battle << 8 | +!!operationCheck << 9 | +!!(goal.literalLabel && isSegmentedLabel(goal.literalLabel)) << 10;
   rules.push([18, 0, text, options]);
   if (goal.literalLabel) rules.push([20, 0, goal.literalLabel]);
-  for (const { word, weight } of goal.extraTerms || []) {
+  for (const { word, weight } of strongestTerms(goal.extraTerms || [])) {
     if (typeof word !== 'string' || !word) continue;
     const thousandths = Math.round((weight || 1) * 1000);
     if (Math.abs(thousandths - (weight || 1) * 1000) > 1e-6) autoWasmRequired('auto_rank_text', 'term_weight');

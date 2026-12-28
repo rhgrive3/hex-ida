@@ -82,6 +82,8 @@ const STRUCTURAL_REASONS = {
 // evidence from stored values was cut or missing, and no screen said so.
 /** What the notes of a ranking say about stored-value evidence, or ''. */
 export function storedValueNote(notes) {
+  if (notes?.includes('pinpoint-failed')) return pick('値の特定に失敗した手順あり（もう一度お試しください）', 'A step of the value search failed (try again)');
+  if (notes?.includes('threshold-shape-failed')) return pick('数値の表からの手がかりは取得できず', 'Hints from number tables unavailable');
   return notes?.includes('state-keys-failed') ? pick('保存値からの手がかりは取得できず', 'Stored-value hints unavailable')
     : notes?.includes('state-keys-partial') ? pick('保存値からの手がかりは一部のみ', 'Stored-value hints are partial') : '';
 }

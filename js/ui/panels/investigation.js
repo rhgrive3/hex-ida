@@ -648,6 +648,7 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     if (ranked.notes?.some(n => n === 'name-matches-capped' || n === 'class-owner-matches-capped')) {
       totals.push(pick('名前の一致は上限あり', 'Name matches limited'));
     }
+    if (ranked.notes?.includes('query-terms-capped')) totals.push(pick('長い質問のため主な語だけで検索', 'Only the main words of this long question were used'));
     const stored = storedValueNote(ranked.notes);
     if (stored) totals.push(stored);
   }

@@ -93,6 +93,34 @@ test('REG-QUERY-RANK: a request without any preset word is ranked in the engine,
   assert.ok(!ranked.candidates.some(c => c.reasons.some(r => r.code === 'countdown')));
 });
 
+test('REG-QUERY-LABEL-LIFE: the matched label is the label, in names with other letters too', () => {
+  const names = ['Player::現在のスコア', 'Café::ScoreManager::load', 'Äpfel::ScoreManager', 'ScoreManager::load'];
+  for (const [text, label] of [['「スコア」', 'スコア'], ['"ScoreManager"', 'ScoreManager']]) {
+    const dictionary = rankQueryDictionary(compileGoal(text).goal);
+    for (const mode of [1, 3, 4, 10, 15]) {
+      const hits = [...scanLexicon(dictionary, names, mode)].filter(hit => hit.term);
+      for (const { term } of hits) assert.equal(term.toLowerCase().replace(/[^\p{L}]/gu, ''), label.toLowerCase(), `${text} in mode ${mode}`);
+    }
+  }
+});
+
+test('REG-QUERY-TERMS-LIMIT: a long description is answered with its strongest words, and says so', () => {
+  const words = Array.from({ length:260 }, (_, i) => 'q' + String.fromCharCode(97 + i % 26, 97 + (i / 26 | 0), 122) + 'word');
+  const { goal } = compileGoal(words.join(' '));
+  assert.ok(goal.extraTerms.length > 192, String(goal.extraTerms.length));
+  const kept = goal.extraTerms.reduce((a, b) => (b.weight || 1) > (a.weight || 1) ? b : a).word;
+  const { ranked } = runSteps(rankRequestSteps({ goal, strings:[], program:program([{ addr:at, name:kept }]),
+    symbols:{ symbolCount:1, functionCount:1, addrs:[at], names:[kept], nameAt:va => va === at ? kept : null, isFunctionStart:() => true } }));
+  assert.equal(ranked.candidates[0]?.addr, at);
+  assert.ok(ranked.notes.includes('query-terms-capped'));
+});
+
+test('REG-QUERY-RANK: many growing fields stay one optional supplement', () => {
+  const shapes = new Map(Array.from({ length:60000 }, (_, i) => [i, { key:i, size:4, increases:1, identityKnown:true, offset:i * 4,
+    increaseSites:[{ addr:at + BigInt(i % 0x100 * 4) }] }]));
+  assert.ok(increaseLeads(shapes, program([{ addr:at, name:null }])).limited);
+});
+
 test('REG-VALUE-FORM-SEEDS: 60 value forms without a text leave the callers of a matching text their evidence', () => {
   const count = 63, functions = Array.from({ length:count }, (_, i) => ({ addr:at + BigInt(i * 0x40), name:null }));
   const [caller, texted, bare] = functions.map(f => f.addr);

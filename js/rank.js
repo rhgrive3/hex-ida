@@ -1,7 +1,7 @@
 import { networkCallers } from './analysis/network-callers.js';
 import { runSteps } from './core/steps.js';
 import { prepareAutoRankSteps, rankAutoGoalSteps, autoClassOwners } from './analysis/auto-rank-run.js';
-import { presetDictionary, queryDictionary, matchPresets } from './analysis/auto-rank-presets.js';
+import { QUERY_TERM_LIMIT, presetDictionary, queryDictionary, matchPresets } from './analysis/auto-rank-presets.js';
 import { compilePresetRules, scanPresetRules, rankNameBatch, rankCandidateBatch } from './analysis/rank-wasm.js';
 import { restoreEvidenceWeight } from './analysis/persistence-intent.js';
 import { GOALS, autoQueryGoal, matchField, matchText, matchName, numericSymbolRole, isDiagnosticString, isExcludedText, normalizeCallableName, normalizeIdentifierBoundaries, symbolMutationKind } from './goals.js';
@@ -749,6 +749,7 @@ export function* rankRequestSteps({ goal, limit = 40, cryptoConstants = null, sh
     operation:useOperationEvidence(bound) ? bound.query : null,
   }, fieldLabels:new Map([[bound.id, fieldLabels ?? []]]), valueForms:new Map([[bound.id, valueForms ?? []]]) });
   const ranked = yield* rankAutoGoalSteps(context, bound, limit, cryptoConstants, reasonKind);
+  if ((bound.extraTerms?.length || 0) > QUERY_TERM_LIMIT) ranked.notes.push('query-terms-capped');
   return { goal:bound, ranked };
 }
 

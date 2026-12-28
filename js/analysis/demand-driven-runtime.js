@@ -396,7 +396,7 @@ function installDemandRecognition(app) {
   const originalApplySlice = typeof app.applySlice === 'function' ? app.applySlice.bind(app) : null;
   const originalObjc = typeof app.ensureObjc === 'function' ? app.ensureObjc.bind(app) : null;
   const originalSwift = typeof app.ensureSwift === 'function' ? app.ensureSwift.bind(app) : null;
-  const bootstrapEpochs = new Map(); let acceptedKey = null;
+  const bootstrapEpochs = new Map(); let acceptedKey = null, acceptedStrict = false;
   const beginBootstrap = (epoch) => bootstrapEpochs.set(epoch, (bootstrapEpochs.get(epoch) ?? 0) + 1);
   const endBootstrap = (epoch) => { const owners = bootstrapEpochs.get(epoch) ?? 0; if (owners <= 1) bootstrapEpochs.delete(epoch); else bootstrapEpochs.set(epoch, owners - 1); };
   const invalidate = (before) => {
@@ -410,6 +410,9 @@ function installDemandRecognition(app) {
   if (originalSwift) app.ensureSwift = async function (...args) { const before = recognitionInputKey(app); try { return await originalSwift(...args); } finally { invalidate(before); } };
   app.ensureRecognition = async function demandRecognition(options = {}) {
   const epoch = demandAnalysisEpoch(app);
+  // REG-RECOGNITION-MODE (tests/arm64-engine-policy.test.mjs): opening one
+  // function published a manual result, and the automatic report reused it.
+  const strict = requestUsesEngine(app, options);
   if (bootstrapEpochs.has(epoch) && options.force !== true) return app.recognition ?? null;
   for (let attempt = 0; attempt < 2; attempt++) {
     abortIfNeeded(options.signal);
@@ -421,16 +424,17 @@ function installDemandRecognition(app) {
     if (metadata.length) await settleMetadataWithinCancellation(metadata, options.signal);
     abortIfNeeded(options.signal);
     const key = recognitionInputKey(app);
-    if (app.recognition && acceptedKey === key) return app.recognition;
+    if (app.recognition && acceptedKey === key && (acceptedStrict || !strict)) return app.recognition;
     if (app.recognition) app.recognition = null;
     acceptedKey = null;
-    const value = await originalRecognition(options);
+    const value = await originalRecognition(strict ? { ...options, autoWasm:true } : options);
     abortIfNeeded(options.signal);
     let after;
     try { after = recognitionInputKey(app); }
     catch (error) { app.recognition = null; acceptedKey = null; throw error; }
     if (value && after === key) {
       acceptedKey = key;
+      acceptedStrict = strict;
       return value;
     }
     app.recognition = null;

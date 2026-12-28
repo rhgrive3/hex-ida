@@ -14,6 +14,7 @@ const SESSION_SCHEMA = 2;
 // region. Version the entire field so even a same-build older tab merging
 // its own stringIndex cannot inherit a current tag. Keep other phases.
 const STRING_INDEX_KEY = 'stringIndexV2';
+const STRING_ENGINE_KEY = 'stringIndexEngine';
 const LAST_FILE_SCHEMA = 1;
 const DEVELOPMENT_IDENTITY = 'hex-analysis-resume-development-v2';
 
@@ -120,7 +121,12 @@ export function captureAppAnalysisState(app, fields = null) {
   const has = (name) => wanted == null || wanted.has(name);
   const out = { schemaVersion:SESSION_SCHEMA, savedAt:Date.now() };
   if (has('symbols')) out.symbols = captureSymbols(app);
-  if (has('strings')) out[STRING_INDEX_KEY] = app?.stringIndex ?? null;
+  if (has('strings')) {
+    out[STRING_INDEX_KEY] = app?.stringIndex ?? null;
+    // The tag on the rows is not enumerable. Without it a restored index of the
+    // engine was scanned again when Strings was opened.
+    out[STRING_ENGINE_KEY] = app?.stringIndex?.__hexAutoWasm === true;
+  }
   if (has('programScan') || has('programKey')) {
     const unread = noProgramRegionsRead(app?.programScan);
     if (has('programScan')) out.programScan = unread ? null : app?.programScan ?? null;
@@ -161,6 +167,7 @@ function prepareAnalysisState(app, snapshot) {
 
   if (Object.prototype.hasOwnProperty.call(snapshot, STRING_INDEX_KEY) && snapshot[STRING_INDEX_KEY] != null) {
     prepared.stringIndex = snapshot[STRING_INDEX_KEY];
+    prepared.stringIndexEngine = snapshot[STRING_ENGINE_KEY] === true;
   }
 
   // REG-AUTO-RETRY (tests/analysis-resume-persistence.test.mjs): older
@@ -199,7 +206,11 @@ export function applyAppAnalysisState(app, snapshot) {
     else app.store?.set?.({ symbolsGen: prepared.symbols?.gen ?? 0, symbolsReady: true });
     restored = true;
   }
-  if (Object.prototype.hasOwnProperty.call(prepared, 'stringIndex')) { app.stringIndex = prepared.stringIndex; restored = true; }
+  if (Object.prototype.hasOwnProperty.call(prepared, 'stringIndex')) {
+    app.stringIndex = prepared.stringIndex;
+    if (Array.isArray(app.stringIndex)) Object.defineProperty(app.stringIndex, '__hexAutoWasm', { value:prepared.stringIndexEngine === true, configurable:true });
+    restored = true;
+  }
   if (Object.prototype.hasOwnProperty.call(prepared, 'programScan')) {
     app.programScan = prepared.programScan;
     app.programKey = prepared.programKey;

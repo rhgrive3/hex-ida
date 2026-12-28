@@ -11,11 +11,12 @@ const TELEMETRY = 'js/core/wasm-telemetry.js';
 const HEAD = 'export function recordFallback(reasonCode, errOrOpts = undefined) {';
 export const FALLBACK_CHANNEL = 'hex-probe-fallbacks';
 
-/* `recordFallback` also counts swallowed UI and storage errors. Those carry a
- * place such as `app:catch_L1770`; an engine event is `domain:reason`, where
- * the reason says why the engine did not answer. */
-export const ENGINE_REASON = /(?:^|:)(?:wasm_\w+|wasm|unavailable|not_available|init_exception|exception|throw|error|oom|alloc\w*|scratch\w*|invalid_\w+|status_\w+|status|failed|trap\w*|unsupported|capacity\w*|limit\w*|overflow|too_large)(?::|$)|_WASM_/i;
-export const isEngineFallback = (key) => ENGINE_REASON.test(key) && !/catch_L\d+$/.test(key);
+/* `recordFallback` also counts swallowed errors of the screen and of storage.
+ * They carry a place, such as `app:catch_L1770`, or belong to one of these
+ * parts, none of which computes an analysis (`ir-core` does, in JavaScript). Every other key is an engine
+ * event: an unknown reason must fail the run instead of passing unseen. */
+export const NOT_ENGINE = /^(?!ir-core|ir_core|dataflow|decompile|semantics?|binary|analysis|chained|macho).*catch_L\d+$|^(?:ui|app|router|session|session-persistence|workspace|notes-idb|product-base|navigation|export-interop):/i;
+export const isEngineFallback = (key) => !NOT_ENGINE.test(key);
 
 export function forbidEngineFallbacks(forbid) {
   return (rel, file) => {
@@ -25,10 +26,10 @@ export function forbidEngineFallbacks(forbid) {
     return source.replace(HEAD, `${HEAD}
   __probeFallback(String(reasonCode || 'UNKNOWN'));`) + `
 const __probeChannel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('${FALLBACK_CHANNEL}') : null;
-const __probeEngine = ${ENGINE_REASON};
+const __probeOther = ${NOT_ENGINE};
 function __probeFallback(key) {
   __probeChannel?.postMessage(key);
-  if (${forbid} && __probeEngine.test(key) && !/catch_L\\d+$/.test(key)) {
+  if (${forbid} && !__probeOther.test(key)) {
     throw Object.assign(new Error('JS_FALLBACK_FORBIDDEN: ' + key), { code: 'JS_FALLBACK_FORBIDDEN' });
   }
 }

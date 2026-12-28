@@ -1071,7 +1071,7 @@ export class InvestigationService {
     }
     if (options.autoWasm) {
       if (!this.app.ensureAutoShapes) return Promise.resolve(null);
-      return this.#shared(sharedKey, () => this.app.ensureAutoShapes(p => progress(options, p)), options);
+      return this.#shared(sharedKey, signal => this.app.ensureAutoShapes(p => progress(options, p), signal), options);
     }
     return this.#shared(sharedKey, (signal) => {
       const optionsObj = {
@@ -1490,6 +1490,7 @@ export class InvestigationService {
         abortIfNeeded(options.signal);
         if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR' || error?.code === 'AUTO_WASM_REQUIRED') throw error;
         recordFallback('investigation:threshold-shape-failed');
+        ranked.notes.push('threshold-shape-failed');
       }
       this.#syncEpoch();
       assertAnalysisBinding(this.app, context.binding);
@@ -1557,11 +1558,14 @@ export class InvestigationService {
       // A dense field pass exhausted all 48 checks. With ranked functions,
       // save up to one four-candidate round for each remaining phase.
       const share = Math.min(4, semanticCandidates.length, Math.floor(common.budget.left / 3));
+      // A step that failed is not a value that was looked for and not found. Say
+      // so, and look again next time instead of keeping the empty answer.
+      let pinFailed = false;
       const attempt = async (fn, reserve = 0) => {
         abortIfNeeded(options.signal);
         common.budget.left -= reserve;
         try { return await fn(); }
-        catch (error) { if (options.signal?.aborted || error?.code === 'AUTO_WASM_REQUIRED') throw error; return null; }
+        catch (error) { if (options.signal?.aborted || error?.code === 'AUTO_WASM_REQUIRED') throw error; pinFailed = true; recordFallback('investigation:pinpoint-failed'); return null; }
         finally { common.budget.left += reserve; }
       };
       try {
@@ -1583,7 +1587,8 @@ export class InvestigationService {
       }
       // A cached answer must not keep the engine's name tables alive.
       pin = candidate && { ...candidate, goal };
-      if (!options.signal?.aborted) {
+      if (pinFailed) ranked.notes.push('pinpoint-failed');
+      if (!options.signal?.aborted && !pinFailed) {
         this.#assertPinMutationCurrent(context, epoch, generation);
         if (this.pinCache.size >= 128) {
           const oldestKey = this.pinCache.keys().next().value;

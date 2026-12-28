@@ -270,7 +270,7 @@ export async function ensureRecognitionState(app, options = {}) {
   // knowledge mutation must invalidate cached and in-flight recognition (#5723).
   const knowledgeRev = Number(app.knowledge?.revision ?? 0);
   const knowledgeIsCurrent = () => Number(app.knowledge?.revision ?? 0) === knowledgeRev;
-  const strict = options.autoWasm === true;
+  const strict = requestUsesEngine(app, options);
   if ((!strict || nativeRecognition.has(app.recognition)) && app.recognition && app.recognition.gen === sym.gen && app.recognitionKnowledgeRev === knowledgeRev) return app.recognition;
   const busy = app.recognitionBusy;
   if (busy && (!strict || busy.autoWasm) && busy.controller && app.recognitionBusyKnowledgeRev === knowledgeRev && !busy.controller.signal.aborted) {
@@ -1988,15 +1988,21 @@ export class App {
    * ための土台。セクションを 1 回舐めるだけなので、18 MB でも 1 秒かからない。
    * ファイル単位でキャッシュする。
    */
-  async ensureAutoShapes(onProgress) {
+  async ensureAutoShapes(onProgress, signal = null) {
     const region = this.codeRegion();
     if (!region) return null;
     const epoch = this.backend.gen;
+    if (signal?.aborted) throw appProducerAbortError(signal);
     const { foldAutoShapes, isAutoShapes } = await import('./analysis/auto-shapes-wasm.js');
     if (epoch !== this.backend.gen) return null;
     if (isAutoShapes(this.shapes) && this.shapes.complete) return this.shapes;
-    const scan = await this.backend.valueShapes(region.id,
+    // REG-SHAPES-CANCEL (tests/arm64-engine-policy.test.mjs): three cancelled
+    // questions left three whole-section scans on the one legacy worker.
+    const request = this.backend.valueShapes(region.id,
       p => onProgress?.({ phase: 'shapes', done: p.done, all: p.all }), true);
+    const release = signal ? onSignalAbort(signal, () => /** @type {any} */ (request)?.cancel?.()) : null;
+    let scan;
+    try { scan = await waitForAppDependency(request, signal); } finally { release?.(); }
     if (epoch !== this.backend.gen || !scan || scan.cancelled) return null;
     this.shapes = foldAutoShapes(scan);
     return this.shapes;
@@ -2100,11 +2106,22 @@ export class App {
    */
   async ensureCryptoScan(autoWasm = false) {
     if (autoWasm === true) {
-      const epoch = this.backend?.gen ?? 0;
-      const { scanBinaryRegionsCrypto } = await import('./analysis/crypto-entropy.js');
-      if (epoch !== (this.backend?.gen ?? 0)) return null;
-      const result = await scanBinaryRegionsCrypto(this.backend?.file, this.store.get('regions') || [], { autoWasm:true });
-      return epoch === (this.backend?.gen ?? 0) ? result : null;
+      // REG-CRYPTO-SHARED (tests/arm64-engine-policy.test.mjs): every typed
+      // question read and scanned the same 16 MiB again.
+      const epoch = this.backend?.gen ?? 0, regions = this.store.get('regions') || [];
+      const known = this._autoCrypto;
+      if (known?.epoch === epoch && known.regions === regions) return known.promise;
+      const entry = { epoch, regions, promise:null };
+      entry.promise = (async () => {
+        const { scanBinaryRegionsCrypto } = await import('./analysis/crypto-entropy.js');
+        if (epoch !== (this.backend?.gen ?? 0)) return null;
+        const result = await scanBinaryRegionsCrypto(this.backend?.file, regions, { autoWasm:true });
+        return epoch === (this.backend?.gen ?? 0) ? result : null;
+      })();
+      this._autoCrypto = entry;
+      const drop = () => { if (this._autoCrypto === entry) this._autoCrypto = null; };
+      entry.promise.then(result => { if (!result) drop(); }, drop);
+      return entry.promise;
     }
     if (this.cryptoScan) return this.cryptoScan;
     const epoch = this.backend?.gen ?? 0;

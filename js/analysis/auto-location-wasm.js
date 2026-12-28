@@ -211,6 +211,8 @@ function groupSites(send,sites,program,fields,className) {
   const selected=shortlist ? ownersFor(send,fields,groups.map(g=>({addr:functions[g.idx]}))) : null;
   return groups.map(({idx,ids,verdict,sameClass,subclass,stores,loads},i)=>({
     addr:functions[idx],owner:selected ? selected[i] : readOwner(owners[idx],verdict),first:sites[idx].addr,
+    // The group counts say that it writes; this is the instruction that does.
+    firstStore:sites[ids.find(id=>sites[id].kind!=='load')]?.addr ?? null,
     addrs:ids.map(id=>sites[id].addr),sameClass,subclass,stores,loads,
   }));
 }

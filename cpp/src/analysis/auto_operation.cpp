@@ -409,7 +409,7 @@ struct Body { U offset,count; };
 extern "C" HEX_WASM_EXPORT("hex_auto_operation")
 int32_t hex_auto_operation(uint8_t* block,U bytes,U mode,U n,U extra) {
   const auto addr=reinterpret_cast<uintptr_t>(block);
-  if(!block || (addr&7) || (bytes&7) || bytes>4u*1024u*1024u || mode>Increases || !n || n>200000) return -1;
+  if(!block || (addr&7) || (bytes&7) || bytes>18u*1024u*1024u || mode>Increases || !n || n>200000) return -1;
 #if defined(HEX_UNIFIED_WASM)
   auto* arena=hex::runtime::shared_scratch_arena();
   const auto base=reinterpret_cast<uintptr_t>(arena->base());

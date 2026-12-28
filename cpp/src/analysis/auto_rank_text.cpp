@@ -108,7 +108,7 @@ struct Hits {
   FirstHit first[31];
 };
 struct Subject {
-  Text raw,norm;
+  Text raw,norm,label;
   U* map;
   Hits direct,normalized;
   double quality;
@@ -516,6 +516,10 @@ struct Dictionary {
     if(asks(BattleFunds) && test(Account,norm.n?norm:s) && !test(Encounter,norm.n?norm:s)) return {};
     for(U i=0;i<s.n;++i) if(map[i]==none) map[i]=i?map[i-1]:0;
     sub.raw=s; sub.norm=norm; sub.map=map;
+    // REG-QUERY-LABEL-LIFE (tests/wasm-query-rank.test.mjs): the matched label
+    // is a slice of this text. In a scratch copy that the caller never saw,
+    // "ScoreManager" in "Café::ScoreManager" was reported as "ager loadger".
+    if(request.active && request.label.n) sub.label=unicode::normalize(s,mem,vm.failed,nullptr);
     return sub;
   }
   void block(const Goal& g,Text s,uint8_t* avoid,U* map=nullptr,U limit=0) {
@@ -719,8 +723,7 @@ struct Dictionary {
     const auto& g=goals[0];
     Answer best{};
     if(request.label.n) {
-      const Text nfc=unicode::normalize(sub.raw,mem,vm.failed,nullptr);
-      Text hit=find_label(nfc);
+      Text hit=find_label(sub.label);
       if(!hit.n && sub.norm.n) hit=find_label(sub.norm);
       if(hit.n) best={hit,1};
     } else {
