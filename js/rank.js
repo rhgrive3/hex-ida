@@ -3,7 +3,7 @@ import { prepareAutoRank, rankAutoGoal, autoClassOwners } from './analysis/auto-
 import { presetDictionary, matchPresets } from './analysis/auto-rank-presets.js';
 import { compilePresetRules, scanPresetRules, rankNameBatch, rankCandidateBatch } from './analysis/rank-wasm.js';
 import { restoreEvidenceWeight } from './analysis/persistence-intent.js';
-import { GOALS, matchText, matchName, numericSymbolRole, isDiagnosticString, isExcludedText, normalizeCallableName, normalizeIdentifierBoundaries, symbolMutationKind } from './goals.js';
+import { GOALS, matchField, matchText, matchName, numericSymbolRole, isDiagnosticString, isExcludedText, normalizeCallableName, normalizeIdentifierBoundaries, symbolMutationKind } from './goals.js';
 import { createContextOnlyOwnerCheck, createPeripheralOwnerCheck } from './purpose-scope.js';
 import { vendorOf, vendorInText, vendorConflicts, classFromSymbol } from './vendors.js';
 import { boundedVirtualUpdate } from './analysis/bounded-virtual-update.js';
@@ -12,7 +12,7 @@ import { collectIncreaseCandidates, MAX_FIELDS as INCREASE_LEAD_FIELDS, MAX_SITE
 export const REASON = {
   STRING_REF: 'string-ref', NAME: 'name-match', CLASS_OWNER: 'class-owner', CALLEE_NAME: 'callee-name', CALLER_NAME: 'caller-name',
   CALLS_MATCH: 'calls-match', CALLED_BY_MATCH: 'called-by-match', NUMERIC: 'numeric', PARTIAL_NUMERIC: 'partial-numeric', VIRTUAL_UPDATE: 'virtual-update', STORE: 'store',
-  COMPARE: 'compare', POPULAR: 'popular', SIZE_PENALTY: 'size-penalty', VENDOR: 'vendor', CRYPTO_CONST: 'crypto-const', NO_EVIDENCE: 'no-evidence',
+  COMPARE: 'compare', POPULAR: 'popular', SIZE_PENALTY: 'size-penalty', VENDOR: 'vendor', CRYPTO_CONST: 'crypto-const', STATE_KEY: 'state-key', COUNTDOWN: 'countdown', NO_EVIDENCE: 'no-evidence',
 };
 const POINTS = {
   [REASON.STRING_REF]: 20, [REASON.NAME]: 25, [REASON.CLASS_OWNER]: 18, [REASON.CALLEE_NAME]: 12, [REASON.CALLER_NAME]: 10,
@@ -23,6 +23,7 @@ const KIND_OF = {
   [REASON.STRING_REF]: 'fact', [REASON.NAME]: 'fact', [REASON.CLASS_OWNER]: 'fact', [REASON.CALLEE_NAME]: 'fact', [REASON.CALLER_NAME]: 'fact',
   [REASON.CALLS_MATCH]: 'inference', [REASON.CALLED_BY_MATCH]: 'inference', [REASON.NUMERIC]: 'fact', [REASON.PARTIAL_NUMERIC]: 'inference', [REASON.VIRTUAL_UPDATE]: 'inference', [REASON.STORE]: 'fact',
   [REASON.COMPARE]: 'fact', [REASON.POPULAR]: 'fact', [REASON.SIZE_PENALTY]: 'inference', [REASON.VENDOR]: 'fact', [REASON.CRYPTO_CONST]: 'fact',
+  [REASON.STATE_KEY]: 'inference', [REASON.COUNTDOWN]: 'inference',
 };
 const UTF8_ENCODER = typeof TextEncoder === 'function' ? new TextEncoder() : null;
 const EMPTY_ARRAY = Object.freeze([]);
@@ -524,14 +525,14 @@ function fairPrefix(values, max) {
  * Precompute shared ranking structures once before running the preset goals.
  * Callers should drop the returned reference after the goal loop completes.
  */
-export function prepareRankContext({ strings = null, symbols = null, region = null, vendors = null, classOwners = null, program = null, autoWasm = false } = {}) {
+export function prepareRankContext({ strings = null, symbols = null, region = null, vendors = null, classOwners = null, program = null, stateKeys = null, autoWasm = false } = {}) {
   const { lo: regionLo, hi: regionHi } = computeRegionBounds(region);
   const normalizedClassOwners = autoWasm ? autoClassOwners(classOwners,parseClassOwnerAddr) : normalizeClassOwners(classOwners);
   const normalizedRenames = buildNormalizedRenames(symbols);
 
   if (autoWasm) return prepareAutoRank({
     dictionary:rankDictionary(), safeAddress:safeBigInt, strings, symbols, program, regionLo, regionHi, normalizedClassOwners,
-    normalizedRenames, vendors,
+    normalizedRenames, vendors, stateKeys,
   });
 
   // Scan each owner once. Allocate entry lists only for owners that hit.
@@ -722,10 +723,10 @@ export function prepareBoundedIndexedBodyWindows(program, symbols, {maxBytes = B
   };
 }
 
-export function rankCandidates({ goal, strings, program, symbols, region, limit = 40, vendors = null, cryptoConstants = null, classOwners = null, sharedContext = null, shapes = null, operationCode = null, autoWasm = false }) {
+export function rankCandidates({ goal, strings, program, symbols, region, limit = 40, vendors = null, cryptoConstants = null, classOwners = null, sharedContext = null, shapes = null, operationCode = null, stateKeys = null, countdowns = null, autoWasm = false }) {
   if (autoWasm || sharedContext?.autoWasm) {
     const ctx = sharedContext?.autoWasm ? sharedContext : prepareRankContext({
-      strings, symbols, program, region, vendors, classOwners, autoWasm:true,
+      strings, symbols, program, region, vendors, classOwners, stateKeys, autoWasm:true,
     });
     return rankAutoGoal(ctx, goal, limit, cryptoConstants, reasonKind);
   }
@@ -1553,6 +1554,8 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     }
   }
 
+  addStateEvidence({ goal, stateKeys, countdowns, region: { lo, hi }, candidate, byAddr, addReason });
+
   const vendorChecked = new Set();
   const applyVendorPenalty = (c) => {
     const key = c.addr.toString();
@@ -1796,6 +1799,42 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     semanticCandidates, leadSampling,
     matchedStringsComplete: selectedStrings.complete,
   };
+}
+
+// Evidence from fields and timers, for functions without any name or text.
+// Weights come from the engine (state_key_rank.cpp); only the goal match is
+// applied here, exactly as the automatic path does in auto_rank_score.cpp.
+function addStateEvidence({ goal, stateKeys, countdowns, region, candidate, byAddr, addReason }) {
+  const inside = (addr) => region.lo == null || (addr >= region.lo && addr < region.hi);
+  const best = new Map();
+  for (const item of stateKeys?.items || []) {
+    const m = matchField(goal, item.key);
+    if (!m) continue;
+    for (const use of item.uses) {
+      const points = use.points * Math.min(1, m.score);
+      if (!inside(use.addr) || points <= (best.get(use.addr)?.points ?? 0)) continue;
+      best.set(use.addr, { points, detail:{ key:item.key, term:m.term, site:use.site,
+        writes:use.writes, updates:use.updates, serializer:use.serializer, named:use.named, writers:use.writers,
+        // A partial name match cannot carry the exclusivity ratio of an exact one.
+        lr:m.score >= 0.9 ? use.lr : 0 } });
+    }
+  }
+  for (const [addr, { points, detail }] of best) {
+    addReason(candidate(addr, detail.site), REASON.STATE_KEY, points, detail);
+  }
+  if (!goal.expects?.countdown || !countdowns) return;
+  // REG-COUNTDOWN-SHARED (tests/state-key-rank.test.mjs): every animation
+  // owns a private timer, but few functions run down one the whole program
+  // shares. Only the latter may introduce a row, and less so when common.
+  const shared = countdowns.rows.filter((row) => row.shared && inside(row.addr));
+  const points = Math.max(12, 48 / Math.max(1, shared.length));
+  for (const { addr, site } of shared) {
+    addReason(candidate(addr, site), REASON.COUNTDOWN, points, { site, shared:true, total:shared.length });
+  }
+  for (const { addr, site, shared:global } of countdowns.rows) {
+    const c = global ? null : byAddr.get(addr.toString());
+    if (c) addReason(c, REASON.COUNTDOWN, 8, { site, shared:false });
+  }
 }
 
 export function breakdown(candidate) {

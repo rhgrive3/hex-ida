@@ -270,7 +270,7 @@ struct State {
 struct Event { double x[12]; };
 static_assert(sizeof(State)==64 && sizeof(Event)==96);
 enum Stage : U { Evidence,Classify,Seeds,Expand,Scan,Body,Final,Ties,Reasons };
-enum EvidenceKind : U { Constant,Reference,NameHit,OwnerMatch,NetworkCall };
+enum EvidenceKind : U { Constant,Reference,NameHit,OwnerMatch,NetworkCall,StateKey };
 U unique(U (&seen)[3],U id) {
   if(!id) return 3;
   for(U i=0;i<3;++i) {
@@ -291,6 +291,18 @@ double vote(State& c,double* x) {
   // REG-NETWORK-CALL (tests/wasm-auto-rank.test.mjs): a verified edge
   // to _send should outrank the 25-point CDBufferLoadRequest name.
   if(kind==NetworkCall) return add(c,40);
+  // REG-STATE-KEY-BEST (tests/state-key-rank.test.mjs): a saver bound to
+  // "score", "best_score" and "score_max" has one role. Three keys must not
+  // add up past the function that computes the score, so keep the maximum.
+  // `base` is free until Seeds assigns it.
+  if(kind==StateKey) {
+    const double match=x[3]<1?x[3]:1, points=match*x[4], gain=points-c.base;
+    if(!(gain>0)) return 0;
+    c.base=points;
+    x[6]=match>=0.9;                    // evidence.js EXCLUSIVE_MIN_SCORE
+    x[7]=points;
+    return add(c,gain);
+  }
   if(kind==Constant) {
     U nth=unique(c.constants,x[2]);
     return add(c,nth==0?32:nth==1?16:nth==2?8:0);

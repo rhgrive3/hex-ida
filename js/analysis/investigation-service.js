@@ -599,6 +599,11 @@ export class InvestigationService {
     this.cxxInputKey = null;
     this.cxxInputRevision = 0;
     this.fileBackedInput = null;
+    /** @type {Record<string, {facts:any[], value:any}|undefined>} */
+    this.stateEvidence = {};
+    /** @type {WeakMap<object, number>} */
+    this.stateFactIds = new WeakMap();
+    this.stateFactCount = 0;
   }
 
   #invalidateCaches(reason) {
@@ -615,6 +620,7 @@ export class InvestigationService {
     this.cxxInputKey = null;
     this.cxxInputRevision = 0;
     this.fileBackedInput = null;
+    this.stateEvidence = {};
     if (this._stringScanState != null) this._stringScanEpochResetPending = true;
     this._stringScanState = null;
     this.cacheGeneration++;
@@ -648,6 +654,45 @@ export class InvestigationService {
       }
     }
     return input;
+  }
+
+  async #hasSharedState() {
+    if (!/^arm64(?:e)?$/i.test(storeValue(this.app, 'architecture') ?? 'arm64')) return false;
+    const { hasSharedState } = await import('./state-key-wasm.js');
+    return hasSharedState(storeValue(this.app, 'regions'));
+  }
+
+  /**
+   * Fields named by the program's own save/load code, and shared countdowns.
+   * Independent of the goal, so one scan serves every query on this binary.
+   * The manual path continues without this evidence if the engine is absent;
+   * the automatic path never falls back (AUTO_WASM_REQUIRED).
+   */
+  async #stateEvidence(context, options, kind, input, automatic = false) {
+    const { symbols, strings } = context;
+    if (!/^arm64(?:e)?$/i.test(input?.architecture ?? '') || !input.codeBytes || input.textVa == null || !symbols?.functionCount) return null;
+    const regions = storeValue(this.app, 'regions');
+    // Not `input`: a code-only and a full projection hold the same code.
+    const facts = [...Object.values(fileBackedInputKey(this.app)), input.textVa, input.codeBytes.length, symbols.funcs, symbols.gen, kind === 'keys' ? strings : null];
+    const cached = this.stateEvidence[kind];
+    if (cached && facts.every((value, i) => value === cached.facts[i])) return cached.value;
+    // REG-STATE-KEY-CACHE (tests/state-key-rank.test.mjs): renaming or a new
+    // function list replaces symbols without a new epoch. Keep object identity
+    // in the key so an old extent table cannot answer for the new one.
+    const revision = facts.map((value) => {
+      if (value === null || typeof value !== 'object') return String(value);
+      if (!this.stateFactIds.has(value)) this.stateFactIds.set(value, ++this.stateFactCount);
+      return this.stateFactIds.get(value);
+    }).join('.');
+    const key = `state-${kind}:${revision}:${automatic}`;
+    const value = await this.#shared(key, async (signal) => {
+      const { collectStateKeys, collectCountdowns } = await import('./state-key-wasm.js');
+      const collect = kind === 'keys' ? collectStateKeys : collectCountdowns;
+      return collect({ codeBytes:input.codeBytes, textVa:input.textVa, regions, symbols, strings, signal, automatic });
+    }, options);
+    this.shared.delete(key);
+    if (value) this.stateEvidence[kind] = { facts, value };
+    return value;
   }
 
   #syncPinSnapshot(snapshotId) {
@@ -1302,6 +1347,24 @@ export class InvestigationService {
       this.#syncEpoch();
       assertAnalysisBinding(this.app, context.binding);
     }
+    let stateKeys = null, countdowns = null, stateFailed = false;
+    // A restore query needs input provenance, which a field write is not.
+    // REG-STATE-KEY-COLD-READ (tests/investigation-metadata-readiness.test.mjs):
+    // an image without a data or bss section must not cost a read of its code.
+    if (context.program && goal.persistenceDirection !== 'input' && await this.#hasSharedState()) {
+      try {
+        const input = await this.#fileBackedCodeInput(options.signal, goal.id === 'level' || goal.id === 'score');
+        stateKeys = await this.#stateEvidence(context, options, 'keys', input);
+        if (goal.expects?.countdown) countdowns = await this.#stateEvidence(context, options, 'countdowns', input);
+      } catch (error) {
+        abortIfNeeded(options.signal);
+        if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw error;
+        recordFallback('investigation:state-keys');
+        stateFailed = true;
+      }
+      this.#syncEpoch();
+      assertAnalysisBinding(this.app, context.binding);
+    }
     /** @type {{candidates:any[], matchedStrings:any[], notes:string[], total?:number,
      *   semanticCandidates?:any[], leadSampling?:object, matchedStringsComplete?:boolean}} */
     let ranked = rankCandidates({
@@ -1316,7 +1379,11 @@ export class InvestigationService {
       classOwners:context.cxxRtti?.byFunction ?? null,
       shapes:context.shapes,
       operationCode,
+      stateKeys,
+      countdowns,
     });
+    if (stateFailed) ranked.notes.push('state-keys-failed');
+    else if (stateKeys?.complete === false || countdowns?.complete === false) ranked.notes.push('state-keys-partial');
     if (context.program && (goal?.id === 'level' || goal?.id === 'score')) {
       try {
         const input = await this.#fileBackedCodeInput(options.signal);
@@ -1500,6 +1567,24 @@ export class InvestigationService {
     });
     abortIfNeeded(options.signal);
     assertAnalysisBinding(this.app, context.binding, wasmInputs);
+    let stateKeys = null;
+    const stateNotes = [];
+    if (context.program) {
+      try {
+        const input = await this.#fileBackedCodeInput(options.signal, true, true, {
+          key:fileKey, input:wasmInputs.fileProjection,
+        });
+        assertAnalysisBinding(this.app, context.binding, input);
+        stateKeys = await this.#stateEvidence({ ...context, symbols }, options, 'keys', input, true);
+        if (stateKeys?.complete === false) stateNotes.push('state-keys-partial');
+      } catch (error) {
+        abortIfNeeded(options.signal);
+        if (error?.code === 'ANALYSIS_SNAPSHOT_STALE' || error?.code === 'AUTO_WASM_REQUIRED') throw error;
+        if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw error;
+        recordFallback('investigation:state-keys');
+        stateNotes.push('state-keys-failed');
+      }
+    }
     const overviewAnalyzer = this.#addressAwareAnalyzer(options.signal || null, new Map(), true);
     let report;
     try {
@@ -1511,6 +1596,7 @@ export class InvestigationService {
         fields:context.fields,
         cxxFields:context.cxxFields,
         shapes:context.shapes,
+        stateKeys,
         cryptoScan:context.cryptoScan || null,
         recognition,
         image:wasmInputs.image ?? this.app.image ?? this.app.backend?.image ?? null,
@@ -1538,6 +1624,7 @@ export class InvestigationService {
       overviewAnalyzer.dispose?.();
     }
     abortIfNeeded(options.signal);
+    report.notes.push(...stateNotes);
     if (context.program && /^arm64(?:e)?$/i.test(wasmInputs.architecture ?? '')) {
       try {
         const input = await this.#fileBackedCodeInput(options.signal, true, true, {

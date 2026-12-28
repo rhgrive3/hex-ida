@@ -984,6 +984,15 @@ export function reasonText(r) {
     case 'called-by-match':
       return pick('有力候補' + (d.fromName ? '「' + trim(shortName(d.fromName), 24) + '」' : '') + 'から呼ばれている',
         'it is called by another strong candidate');
+    case 'state-key':
+      return d.writes
+        ? pick('「' + trim(d.key, 28) + '」という名前で保存・送信される値を書き換えている',
+          'it writes the value that the program saves or sends as “' + trim(d.key, 28) + '”')
+        : pick('「' + trim(d.key, 28) + '」という名前で保存・送信される値を扱っている',
+          'it uses the value that the program saves or sends as “' + trim(d.key, 28) + '”');
+    case 'countdown':
+      return pick('保存された時間を減らして0と比べている（何の時間かは未確認）',
+        'it counts a stored time down and compares it with zero (which time is unverified)');
     case 'partial-numeric':
       return pick('開始位置からの限られた範囲で数値計算を観測（用途未確認）',
         'arithmetic observed in a bounded window (purpose unverified)');
@@ -2112,6 +2121,17 @@ export function proofText(item) {
     case 'fn-string-ref':
       return pick('目的に関係する文言を、この処理が実際に参照している',
         'this function really references matching text');
+    case 'fn-state-key':
+      return d.writes
+        ? pick('「' + trim(d.key, 28) + '」という名前で保存・送信される値を書き換えている' +
+          (d.writers ? '（書き換える処理は ' + d.writers + ' 個）' : ''),
+        'it writes the value saved or sent as “' + trim(d.key, 28) + '”' +
+          (d.writers ? ' (' + d.writers + ' writers)' : ''))
+        : pick('「' + trim(d.key, 28) + '」という名前で保存・送信される値を扱っている',
+          'it uses the value saved or sent as “' + trim(d.key, 28) + '”');
+    case 'fn-countdown':
+      return pick('保存された時間を減らして0と比べている（何の時間かは未確認）',
+        'it counts a stored time down and compares it with zero (which time is unverified)');
     case 'fn-string-exclusive':
       return pick('「' + trim(d.text, 30) + '」を参照しているのは、' +
         (d.of ? d.of.toLocaleString() + ' 個の処理のうち' : '') +

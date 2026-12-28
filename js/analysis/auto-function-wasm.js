@@ -11,9 +11,9 @@ import { goalFlags } from './auto-rank-score.js';
 import { scanLexicon } from './auto-rank-text.js';
 
 const reasonCodes = ['', 'string-ref', 'name-match', 'callee-name', 'caller-name', 'calls-match',
-  'called-by-match', 'numeric', 'popular', 'size-penalty', 'vendor', 'crypto-const'];
+  'called-by-match', 'numeric', 'popular', 'size-penalty', 'vendor', 'crypto-const', 'state-key'];
 const outputs = ['', 'fn-string-ref', 'fn-name-match', 'fn-callee-match', 'fn-caller-match',
-  'fn-numeric', 'fn-called-often', 'fn-too-large', 'third-party-class', 'library-prefix-class', 'fn-crypto-const'];
+  'fn-numeric', 'fn-called-often', 'fn-too-large', 'third-party-class', 'library-prefix-class', 'fn-crypto-const', 'fn-state-key'];
 const structure = ['fn-writes-field', 'fn-field-rmw-clamped', 'fn-field-rmw', 'fn-store-observed',
   'fn-formula-verified', 'fn-name-exact', 'fn-selector', 'fn-string-ref', 'fn-string-exclusive',
   'fn-string-relay', 'fn-caller-write-target', 'fn-name-match', 'fn-owner-class'];
@@ -336,7 +336,7 @@ export function autoFunctions(o, goal, ranked) {
       for (const {r} of batch(mode.reasons,rows,[rawTotal,0,1]).selected) {
         const detail=sources[r[4]][r[6]].detail;
         const value=r[2]===1 && detail?.text ? {...detail,sourceKey:'string:'+detail.text} : detail;
-        reasons[r[4]].push(evidence(outputs[r[2]],r[3],value));
+        reasons[r[4]].push(evidence(outputs[r[2]],r[3],value,r[2]===11 && detail?.lr>1 ? detail.lr : undefined));
       }
       rows=[];
     }

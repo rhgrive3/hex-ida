@@ -213,6 +213,8 @@ export function prepareAutoRank(opts) {
   const ownerNames=Array.from(ownerIds.keys());
   const owners={...rankLinks(tokens,ownerNames.length),entries,shared};
   const ownerHits = matchPresets(dictionary, ownerNames, 10);
+  const stateItems = opts.stateKeys?.items || [];
+  const stateHits = stateItems.length ? matchPresets(dictionary, stateItems.map(item => item.key), 11) : null;
   const vendor = vendorLookup(vendors, 7), textVendor = vendorLookup(null, 6);
   const matchedNames = [];
   for (const hits of nameHits.values()) for (const i of hits.keys()) matchedNames.push(names[i].name);
@@ -223,7 +225,7 @@ export function prepareAutoRank(opts) {
   }
   vendor.load(matchedNames);
   return {
-    ...opts, windows:automaticWindows(program, symbols), lookups:automaticLookups(dictionary), autoWasm:true, labels, labelHits, names, nameHits, owners, ownerNames, ownerHits, vendor, textVendor,
+    ...opts, windows:automaticWindows(program, symbols), lookups:automaticLookups(dictionary), autoWasm:true, labels, labelHits, names, nameHits, owners, ownerNames, ownerHits, stateItems, stateHits, vendor, textVendor,
     nameAt:memo(a => normalizedRenames?.get(a)?.name || symbols?.nameAt?.(a) || null),
     functionAt:memo(a => symbols?.functionCount ? symbols.functionStartAt?.(a) ?? a : a),
     range:memo(a => program.functionRange(a) || null),
@@ -344,8 +346,28 @@ function collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, kind
       detail:{owner:name, name, primaryOwner:entry.primaryOwner, sharedOwners:entry.sharedOwners,
         slotIndex:entry.slotIndex, isShared:entry.isShared, term:match.term, matchKind:shared?'shared':'primary'}});
   }
+  // Kept apart: a later key can only replace the function's earlier vote.
+  const stateRows = new Map();
+  for (const [i,m] of ctx.stateHits?.get(goal.id) || []) {
+    const {key, uses} = ctx.stateItems[i];
+    for (const use of uses) {
+      if (ctx.regionLo != null && (use.addr < ctx.regionLo || use.addr >= ctx.regionHi)) continue;
+      const c = machine.candidate(use.addr, use.site);
+      events.push({c, input:[c.id, 5, 0, m.score, use.points], code:'state-key',
+        detail:{key, term:m.term, site:use.site, writes:use.writes, updates:use.updates,
+          serializer:use.serializer, named:use.named, writers:use.writers, lr:use.lr}});
+    }
+  }
   for (const e of machine.execute(stage.evidence, events).emitted) {
+    if (e.code === 'state-key') {
+      if (e.out[2]) stateRows.set(e.c, e);
+      continue;
+    }
     addReason(e.c, e.code, e.out[0], e.detail, kind, e.out[1]);
+  }
+  for (const [c,e] of stateRows) {
+    // A partial name match cannot carry the exclusivity ratio of an exact one.
+    addReason(c, e.code, Math.round(e.out[2]), e.out[1] ? e.detail : {...e.detail, lr:0}, kind);
   }
   return labels;
 }

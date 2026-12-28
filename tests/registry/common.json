@@ -1153,6 +1153,16 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/state-key-rank.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/state-key-scan.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/wasm-auto-phi.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

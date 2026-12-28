@@ -43,6 +43,8 @@ const REASON_LABELS = {
   store:['メモリへ書き込む', 'Memory writes'],
   compare:['値を比べる', 'Comparisons'],
   popular:['よく呼ばれる', 'Widely called'],
+  'state-key':['保存時の名前が一致する値を扱う', 'Handles a value saved under a matching key'],
+  countdown:['残り時間を減らして0と比べる', 'Counts a stored time down to zero'],
 };
 function clipDetail(value, max = 36) {
   const s = String(value ?? '').replace(/\s+/g, ' ').trim();
@@ -115,6 +117,17 @@ export function formatCandidateReason(reason) {
         ? pick(`値を比較（${n} か所）`, `Comparisons (${n})`)
         : reasonLabel(code);
     }
+    case 'state-key': {
+      const key = clipDetail(d.key);
+      if (!key) return reasonLabel(code);
+      if (d.serializer) return pick(`「${key}」という名前で値を保存・送信・復元`, `Saves, sends or restores a value as “${key}”`);
+      if (d.updates) return pick(`「${key}」として保存される値を計算して更新`, `Computes and updates the value saved as “${key}”`);
+      return d.writes ? pick(`「${key}」として保存される値へ書き込む`, `Writes the value saved as “${key}”`)
+        : pick(`「${key}」として保存される値を参照`, `Uses the value saved as “${key}”`);
+    }
+    case 'countdown':
+      return d.shared ? pick('全体で共有する残り時間を減らして0と比べる（用途は未確認）',
+        'Counts a program-wide time down to zero (purpose unverified)') : reasonLabel(code);
     case 'conditioned-state-check':
       return pick('設定と対応する読み出しが分岐に使われる候補（用途未確認）',
         'Candidate branch consumes a related state read (purpose unverified)');
