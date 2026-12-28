@@ -1216,15 +1216,19 @@ function* metadata(unified, rtti, raw, tags) {
   };
   // REG-TREE-META-SPARSE. Capture a reused link's slot and three-name
   // preview before the next lookup. Send only field bits and tag handles.
-  const names = [], slots = [], lists = [];
+  const names = [], slots = [], lists = [], slotOwners = [];
   function fields(p, ref, name) {
     if (!ref) return 0;
     names[p] = name;
     slots[p] = ref.slotIndex;
+    // REG-RTTI-SLOT-NAME (tests/wasm-auto-tree.test.mjs). Preserve the
+    // display owner of the native slot handle separately from the card owner.
+    const shared = ref.isShared;
+    slotOwners[p] = shared === false ? name : null;
     const owners = ref.sharedOwners;
     lists[p] = Array.isArray(owners) && owners.length ? Array.prototype.slice.call(owners, 0, 3) : null;
     return Number(typeof name === 'string' && !!name) | (Number(Number.isInteger(slots[p])) << 1) |
-      (Number(Array.isArray(owners)) << 2) | (Number(!!ref.isShared) << 3);
+      (Number(Array.isArray(owners)) << 2) | (Number(!!shared) << 3);
   }
   for (let base = 0; base < addresses.length;) {
     const limit = Math.min(addresses.length - base, 8192);
@@ -1262,6 +1266,7 @@ function* metadata(unified, rtti, raw, tags) {
         if (ref !== undefined) --missingRefs;
         rows.push({ va, ref,
           owner: names[p + ((hit >>> 24) & 3)], slot: slots[p + ((hit >>> 26) & 3)],
+          slotOwner: slotOwners[p + ((hit >>> 26) & 3)],
           flags: hit & 0xff0000, sharedOwners: lists[p + (hit >>> 28)],
         });
         if (hit & (1 << 20)) xrefs.push(va);
@@ -1818,7 +1823,7 @@ function* semanticSteps(o, env) {
         if (mode === 2) classes[ownerId].naming = naming;
       }
       const slot = decision & (1 << 21) ? null : rec?.slot ?? null;
-      byFunction._superSet(va, new view.Card(va, owner, path, slot, details, naming));
+      byFunction._superSet(va, new view.Card(va, owner, path, slot, details, naming, rec?.slotOwner, env.bodies));
     }
     yield;
   }

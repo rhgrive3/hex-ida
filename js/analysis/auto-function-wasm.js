@@ -11,9 +11,9 @@ import { goalFlags } from './auto-rank-score.js';
 import { scanLexicon } from './auto-rank-text.js';
 
 const reasonCodes = ['', 'string-ref', 'name-match', 'callee-name', 'caller-name', 'calls-match',
-  'called-by-match', 'numeric', 'popular', 'size-penalty', 'vendor', 'crypto-const'];
+  'called-by-match', 'numeric', 'popular', 'size-penalty', 'vendor', 'crypto-const', 'state-key', 'field-label', 'value-form'];
 const outputs = ['', 'fn-string-ref', 'fn-name-match', 'fn-callee-match', 'fn-caller-match',
-  'fn-numeric', 'fn-called-often', 'fn-too-large', 'third-party-class', 'library-prefix-class', 'fn-crypto-const'];
+  'fn-numeric', 'fn-called-often', 'fn-too-large', 'third-party-class', 'library-prefix-class', 'fn-crypto-const', 'fn-state-key', 'fn-field-label', 'fn-value-form'];
 const structure = ['fn-writes-field', 'fn-field-rmw-clamped', 'fn-field-rmw', 'fn-store-observed',
   'fn-formula-verified', 'fn-name-exact', 'fn-selector', 'fn-string-ref', 'fn-string-exclusive',
   'fn-string-relay', 'fn-caller-write-target', 'fn-name-match', 'fn-owner-class'];

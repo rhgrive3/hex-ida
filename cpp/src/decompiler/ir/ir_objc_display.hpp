@@ -48,6 +48,9 @@ inline void display_objc_void_method(CFuncAst& f, CAstBuilder& builder, const Ir
     // __hex_save_entry_registers as a variable, e.g. "x20 x19 x29 x30".
     if (e->kind == CEXPR_VAR && e->text.size() >= 2u && e->text[0] == '"' &&
         e->text.find('"', 1u) == e->text.size() - 1u) return true;
+    // REG-VOID-SUPER-SELREF: the checked lowerer emitted this literal
+    // message with no variable uses. Never infer that from a name/string.
+    if (!target && e->kind == CEXPR_VAR && (e->flags & kCExprFlagNullarySuper)) return true;
     if (e->kind == CEXPR_VAR || e->kind == CEXPR_CALL) {
       if (reserved(e->text)) return false;
       for (size_t i = 0; i < e->text.size(); ++i) {

@@ -33,6 +33,7 @@ import { normalizeUnifiedMetadata, normalizeUnifiedMetadataSteps } from './apple
 import { buildVirtualFolderTree, buildVirtualFolderTreeSteps } from './virtual-tree.js';
 import { buildSemanticNames, buildSemanticNamesSteps } from './semantic-namer.js';
 import { aggregateClassFields } from './cxx/class-field-aggregator.js';
+import { conditionFlowSteps } from './condition-flow-wasm.js';
 import { classifyTinyFunctions } from './tiny-func-classifier.js';
 import { runSteps } from '../core/steps.js';
 import { getHexEngineExports, invalidateHexEngineInstanceOnTrap, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
@@ -462,7 +463,11 @@ export function linkWasmStructuralHints(opts = {}) {
 const CALL_ADDRESS_LIMIT = 1n << 64n;
 // The shared scratch arena. CALL_GRAPH_NODE_LIMIT leaves room for a window.
 const CALL_LEASE_BYTES = 8388608;
-function automaticEnds(nodes, program, successor) {
+// REG-CALL-NODE-LIMIT (tests/wasm-auto-links.test.mjs): of 332,144 functions
+// only 262,144 became nodes. Without `successor`, the last node took every
+// remaining call as its own, and more than 65,536 of them stopped the overview
+// with AUTO_WASM_REQUIRED. It ends where the first function left out begins.
+function automaticEnds(nodes, program, successor = 0n) {
   const ends = new BigUint64Array(nodes.length);
   const top = new Uint8Array(nodes.length);
   function uint(v) {
@@ -498,7 +503,7 @@ function automaticEnds(nodes, program, successor) {
       const rows = new BigUint64Array(memory, ptr, 2*count + 1 + regions.length);
       const high = new Uint8Array(memory, ptr + size - count, count);
       rows.set(nodes.subarray(first, first + count));
-      rows[count] = nodes[first + count] ?? successor ?? 0n;
+      rows[count] = nodes[first + count] ?? successor;
       rows.set(page?.ends ?? local, count + 1);
       rows.set(regions, 2*count + 1);
       if (codes) new Uint32Array(memory, ptr + rows.byteLength, count).set(codes);
@@ -923,7 +928,7 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
         Number.isSafeInteger(callLen) && callLen > 0 &&
         (callKind == null || (callKind instanceof Uint8Array && callKind.length >= callLen)) &&
         (autoWasm || isSortedU32(new Uint32Array(callFrom.buffer, callFrom.byteOffset, 2 * callLen), callLen, false))) {
-      cachedEnds = autoWasm ? automaticEnds(nodes, progSym ? program : null, successor) : new Array(numNodes);
+      cachedEnds = autoWasm ? automaticEnds(nodes, progSym ? program : null, successor ?? 0n) : new Array(numNodes);
       if (!autoWasm) for (let i = 0; i < numNodes; i++) cachedEnds[i] = resolveEnd(i);
       const merged = mergeTypedCalls(nodes, cachedEnds, callFrom, callTo, callKind, callLen, autoWasm ? requireAutoBatch : runAutoBatch, allIndexedCallees);
       if (merged) return {numNodes, nodes, ...merged};
@@ -1034,7 +1039,7 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
   const srcList = [];
   const dstList = [];
   const nativeEdges = autoWasm ? graphTargetWriter(nodes, srcList, dstList) : null;
-  const resolved = autoWasm ? automaticEnds(nodes, program, successor) : null;
+  const resolved = autoWasm ? automaticEnds(nodes, program, successor ?? 0n) : null;
   for (let u = 0; u < numNodes; u++) {
     let end;
     if (resolved) end = resolved.top[u] ? CALL_ADDRESS_LIMIT : resolved.values[u];
@@ -1579,9 +1584,13 @@ export function* wasmStructuralSteps(opts = {}) {
   if (hasSemanticInputs) {
     try {
       yield;
+      const conditionFlows = o.autoWasm && out.cxxRtti?.byFunction?.size
+        ? yield* conditionFlowSteps(normalizedFns, o.codeBytes, xrefTextVa, arch, objcSwiftImg?.sections) : null;
       const names = yield* buildSemanticNamesSteps({
+        conditionFlows,
         autoWasm: o.autoWasm, autoTree: o.autoTree,
         virtualTree: out.virtualTree,
+        tinyFunctions: out.tinyFunctions,
         unifiedMetadata: out.unifiedMetadata,
         cxxRtti: out.cxxRtti,
         xrefLinks: out.xrefLinks,

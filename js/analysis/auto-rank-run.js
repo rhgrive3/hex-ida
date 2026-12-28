@@ -213,6 +213,8 @@ export function* prepareAutoRankSteps(opts) {
   const ownerNames=Array.from(ownerIds.keys());
   const owners={...rankLinks(tokens,ownerNames.length),entries,shared};
   const ownerHits = yield* matchPresetsSteps(dictionary, ownerNames, 10);
+  const stateItems = opts.stateKeys?.items || [];
+  const stateHits = stateItems.length ? yield* matchPresetsSteps(dictionary, stateItems.map(item => item.key), 11) : null;
   const vendor = vendorLookup(vendors, 7), textVendor = vendorLookup(null, 6);
   const matchedNames = [];
   for (const hits of nameHits.values()) for (const i of hits.keys()) matchedNames.push(names[i].name);
@@ -227,7 +229,7 @@ export function* prepareAutoRankSteps(opts) {
   }
   yield;
   return {
-    ...opts, windows:automaticWindows(program, symbols), lookups:automaticLookups(dictionary), autoWasm:true, labels, labelHits, names, nameHits, owners, ownerNames, ownerHits, vendor, textVendor,
+    ...opts, windows:automaticWindows(program, symbols), lookups:automaticLookups(dictionary), autoWasm:true, labels, labelHits, names, nameHits, owners, ownerNames, ownerHits, stateItems, stateHits, vendor, textVendor,
     nameAt:memo(a => normalizedRenames?.get(a)?.name || symbols?.nameAt?.(a) || null),
     functionAt:memo(a => symbols?.functionCount ? symbols.functionStartAt?.(a) ?? a : a),
     range:memo(a => program.functionRange(a) || null),
@@ -348,9 +350,39 @@ function collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, kind
       detail:{owner:name, name, primaryOwner:entry.primaryOwner, sharedOwners:entry.sharedOwners,
         slotIndex:entry.slotIndex, isShared:entry.isShared, term:match.term, matchKind:shared?'shared':'primary'}});
   }
+  // Kept apart: a later key can only replace the function's earlier vote.
+  const stateRows = new Map();
+  for (const [i,m] of ctx.stateHits?.get(goal.id) || []) {
+    const {key, uses} = ctx.stateItems[i];
+    for (const use of uses) {
+      if (ctx.regionLo != null && (use.addr < ctx.regionLo || use.addr >= ctx.regionHi)) continue;
+      const c = machine.candidate(use.addr, use.site);
+      events.push({c, input:[c.id, 5, +!!m.exact, m.score, use.points], code:'state-key',
+        detail:{key, term:m.term, site:use.site, writes:use.writes, updates:use.updates,
+          serializer:use.serializer, named:use.named, writers:use.writers}});
+    }
+  }
+  for (const row of ctx.fieldLabels?.get(goal.id) || []) {
+    if (ctx.regionLo != null && (row.addr < ctx.regionLo || row.addr >= ctx.regionHi)) continue;
+    const c = machine.candidate(row.addr, row.site);
+    events.push({c, input:[c.id, 5, 1, 1, row.points, +(row.reader === row.addr)], code:'field-label',
+      detail:{label:row.label, site:row.site, keyed:row.keyed, reader:row.reader, delegated:row.delegated}});
+  }
+  // Last: the engine adds these only to functions that already have a vote or
+  // are called by code that names the purpose.
+  for (const row of ctx.valueForms?.get(goal.id) || []) {
+    if (ctx.regionLo != null && (row.addr < ctx.regionLo || row.addr >= ctx.regionHi)) continue;
+    const c = machine.candidate(row.addr, row.site);
+    events.push({c, input:[c.id, 6, +(row.detail?.where === 'caller'), 0, row.points], code:'value-form', detail:row.detail});
+  }
   for (const e of machine.execute(stage.evidence, events).emitted) {
+    if (e.code === 'state-key' || e.code === 'field-label') {
+      if (e.out[2]) stateRows.set(e.c, e);
+      continue;
+    }
     addReason(e.c, e.code, e.out[0], e.detail, kind, e.out[1]);
   }
+  for (const [c,e] of stateRows) addReason(c, e.code, Math.round(e.out[2]), e.detail, kind);
   return labels;
 }
 

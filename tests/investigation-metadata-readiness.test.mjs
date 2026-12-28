@@ -86,6 +86,7 @@ test('cold goal ranks with recovered synthetic RTTI and reuses it for the same s
   const rtti = result.context.cxxRtti;
   assert.equal(rtti.byFunction.get(textVa)?.primaryOwner, 'Widget');
   assert.ok(result.candidates.some(c => c.addr === textVa && c.classOwner === 'Widget'));
+  // REG-STATE-KEY-COLD-READ: this image has no data or bss section.
   assert.ok(reads.length > 0 && reads.every(([start]) => start >= SECTION_OFFSET), 'no executable content read');
   const readCount = reads.length;
   const repeat = await service.prepareGoal(goal);
@@ -749,4 +750,24 @@ test('missing required shapes/metadata and supplemental I/O gaps stay distinct',
     complete:true, queryCoverage:{ uncoveredIntervals:[{ begin:0n, end:4n }] },
   }), goal:{ id:'overview' } }).lanes,
     [{ lane:'string-reads', reasons:['strings-read-failed'] }]);
+});
+
+test('REG-OVERVIEW-STRING-WINDOW: explicit whole-file requests drain the shared scan, respecting caller budgets', async () => {
+  const { service } = fixture();
+  const requests = [];
+  service.collectStrings = async options => {
+    requests.push(options);
+    return Object.assign([], { complete:true });
+  };
+  const signal = new AbortController().signal;
+  const overview = { id:'overview', expects:{} };
+  const options = { signal, completeScan:true, includeCxxRtti:false };
+  await service.prepareGoal(overview, options);
+  await service.prepareGoal(overview, { ...options, budget:{ strings:{ inputBytes:128 } } });
+  await service.prepareGoal(overview, { ...options, completeScan:false });
+  assert.deepEqual(requests.map(r => r.completeScan), [true, false, false]);
+  // #10227: with no explicit policy only a small overview drains the scan.
+  await service.prepareGoal(overview, { signal, includeCxxRtti:false });
+  assert.equal(requests[3].completeScan, true);
+  assert.ok(requests.every(r => r.signal === signal));
 });

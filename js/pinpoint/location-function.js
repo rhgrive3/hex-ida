@@ -1356,6 +1356,10 @@ const REASON_TO_EVIDENCE = {
   'size-penalty': 'fn-too-large',
   vendor: 'third-party-class',
   'crypto-const': 'fn-crypto-const',
+  'state-key': 'fn-state-key',
+  'field-label': 'fn-field-label',
+  'value-form': 'fn-value-form',
+  countdown: 'fn-countdown',
 };
 
 function buildFunctionCandidate(c, goal, o) {

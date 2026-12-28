@@ -9080,10 +9080,11 @@ function* directArm64Targets(words, base) {
 
 // REG-SELREF: marshal verified selectors and CFStrings as a single bounded
 // batch. Reject truncated names and leave X1 unresolved (decompile-engine-field).
-function installObjcSlots(ex, refs) {
+function installObjcSlots(ex, refs, nullaryOnly = false) {
   if (!Array.isArray(refs) || refs.length > 32 || !refs.length ||
       typeof ex.hex_engine_user_ctx_set_objc_slots !== 'function') return false;
-  const selectors = refs.filter(s => s?.kind === 'selector');
+  const selectors = refs.filter(s => s?.kind === 'selector' &&
+    (!nullaryOnly || typeof s.name !== 'string' || !s.name.includes(':')));
   const strings = refs.filter(s => s?.kind === 'cfstring' && typeof s.name === 'string' &&
     s.name.length < 128 && !/[^ -~]/.test(s.name) && !s.name.includes('*/'));
   const records = [...selectors, ...strings];
@@ -9165,7 +9166,7 @@ function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence, caller
   return byTarget.size ? byTarget : null;
 }
 
-export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false, allowLinkedStorageDisplay = false, globalDataDisplay = false, objcVoidMethod = false, dwarfGlobals = null, dwarfLinkedGpCalls = null } = {}) {
+export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false, allowLinkedStorageDisplay = false, globalDataDisplay = false, objcVoidMethod = false, objcDisplaySlots = userOverlayOpts?.objcDisplaySlots, dwarfGlobals = null, dwarfLinkedGpCalls = null } = {}) {
   autoWasm ||= !!userOverlayOpts?.autoWasm;
   if (getEngineMode() === 'js') return noteFallback('decompile', 'wasm_disabled');
   const ex = getHexEngineExportsSafe();
@@ -9523,9 +9524,16 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
           }
         }
         if (displayGlobals && userCtxState.dirty && !ilp32 && pointerSizeBytes !== 4 &&
-            !isSwiftAbiCall && userOverlayOpts?.objcDisplaySlots?.length &&
-            !installObjcSlots(ex, userOverlayOpts.objcDisplaySlots) && autoWasm)
-          autoWasmRequired('user_context', 'selector_refs');
+            !isSwiftAbiCall && objcDisplaySlots?.length) {
+          // REG-VOID-SUPER-SELREF: only a nullary super message retains
+          // the checked two-register declaration after native lowering.
+          // Keep named operands in ordinary dispatches visible to that pass.
+          const calls = objcVoidMethod ? [...directCalls.values()] : null;
+          const eligible = !calls || (calls.some(c => /^_?objc_msgSendSuper2?$/.test(c.baseSym)) &&
+            !calls.some(c => /^_?objc_msgSend(?:_fpret|_fp2ret)?$/.test(c.baseSym)));
+          if (eligible && !installObjcSlots(ex, objcDisplaySlots, objcVoidMethod) && autoWasm)
+            autoWasmRequired('user_context', 'selector_refs');
+        }
       }
       // REG-ELF-DISPLAY-STRINGS: the native display pass checks the file
       // mapping, object and relocation evidence. Older engines keep addresses.

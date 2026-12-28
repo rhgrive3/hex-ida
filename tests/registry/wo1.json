@@ -1881,6 +1881,86 @@
       "needs": [
         "clang"
       ]
+    },
+    {
+      "path": "cpp/tests/test_auto_depth_state_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_auto_bone_coords_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "tests/analysis/auto-depth-state-wasm.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": [
+        "node"
+      ]
+    },
+    {
+      "path": "tests/analysis/auto-bone-coords-wasm.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": [
+        "node"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_auto_visibility_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_auto_view_proj_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "tests/analysis/auto-visibility-wasm.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": [
+        "node"
+      ]
+    },
+    {
+      "path": "tests/analysis/auto-view-proj-wasm.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": [
+        "node"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_auto_aim_assist_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "tests/analysis/auto-aim-assist-wasm.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": [
+        "node"
+      ]
     }
   ]
 }

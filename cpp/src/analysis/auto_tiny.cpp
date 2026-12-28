@@ -1,6 +1,7 @@
 #include "hex_abi.hpp"
 #include "arm64_insn_bits.hpp"
 #include "analysis/auto_rank_pattern.hpp"
+#include "analysis/auto_condition_flow.hpp"
 
 #if defined(HEX_UNIFIED_WASM)
 namespace hex::runtime { Arena* shared_scratch_arena(); }
@@ -9,7 +10,7 @@ namespace hex::runtime { Arena* shared_scratch_arena(); }
 namespace {
 using U=uint32_t;
 using B=uint8_t;
-enum Kind : U { Skip, Return, Thunk, Getter, Setter, Constant, Other };
+enum Kind : U { Skip, Return, Thunk, Getter, Setter, Constant, Other, FieldAdd, FieldSub };
 enum Family : U { Unknown, A64, X86 };
 
 bool valid(const void* block, U bytes) {
@@ -60,6 +61,19 @@ Kind arm(const B* p, U n) {
   if (!is_ret(last)) return Other;
   if (n==4) return Return;
   const U first=read_u32_le(p,0);
+  // REG-BODY-ACTION (tests/tiny-func-classifier.test.mjs). Only accept
+  // this->field +/- arg1 written back to that same nonzero displacement.
+  // Reject reverse subtraction, shifted operands and cross-field copies.
+  if (n==16 && last==0xd65f03c0u && (first&0xbfc003e0u)==0xb9400000u && (first&0x003ffc00u)) {
+    const U op=read_u32_le(p,4), store=read_u32_le(p,8);
+    const U tmp=first&31, dst=store&31;
+    if (tmp>=8 && tmp<=17 && dst>=8 && dst<=17 && (store&0xffffffe0u)==(first&0xffbfffe0u)) {
+      const U add=((first>>30)==3 ? 0x8b000000u : 0x0b000000u) | dst;
+      const U ordered=add | (1u<<16) | (tmp<<5);
+      if (op==ordered || op==(add | (tmp<<16) | (1u<<5))) return FieldAdd;
+      if (op==(ordered|0x40000000u)) return FieldSub;
+    }
+  }
   const auto a=decode_imm_mem(first);
   if (n==8 && a.valid && !a.writeback && !a.rn) {
     if (a.is_store) return Setter;
@@ -134,6 +148,10 @@ uint64_t wide(const U* p) { return p[0] | (uint64_t(p[1])<<32); }
 // JS gathers those bytes only. Pass 1 classifies and increments the counters.
 extern "C" HEX_WASM_EXPORT("hex_auto_tiny")
 HexStatus hex_auto_tiny(U* buf,U bytes,U n,U limit,U length,uint64_t base,U pass) {
+  if (pass == 5 || pass == 6) {
+    if (!valid(buf,bytes)) return HEX_ERR_INVALID_ARG;
+    return hex::condition_flow::batch(buf,bytes,n,limit,length,pass);
+  }
   // REG-TINY-FAMILY (tiny-func-classifier.test.mjs). Trim before
   // measuring an architecture such as "  X86_64  ". An embedded NUL
   // must not turn a longer unknown identifier into a known family.
@@ -201,7 +219,8 @@ HexStatus hex_auto_tiny(U* buf,U bytes,U n,U limit,U length,uint64_t base,U pass
       }
       p[5]=kind;
       ++buf[0];
-      ++buf[kind];
+      // Preserve the seven aggregate counters. Word 7 holds the compact row count.
+      ++buf[kind>Other ? Other : kind];
     }
   }
   if (compact) {

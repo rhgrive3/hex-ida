@@ -742,6 +742,12 @@ async function controls() {
     if (name === 'phone') await check('REG-10194-WRAP: returning to C preserves the wrap choice for this file', async () => {
       await pseudocode(page, '_apply_damage');
       const button = page.locator('.ui-code-toolbar .ui-quick-wrap');
+      const shortcut = page.locator('.ui-product-chrome > .nt-wrap-toggle');
+      await shortcut.tap();
+      assert.equal(await button.getAttribute('aria-pressed'), 'false');
+      assert.equal(await page.locator('.ui-pseudocode').first().evaluate(el => el.classList.contains('wrap')), false);
+      await shortcut.tap();
+      assert.equal(await button.getAttribute('aria-pressed'), 'true');
       await openTitleMenu(page);
       const wrap = titleItem(page, '折り返し');
       assert.equal(await wrap.getAttribute('aria-checked'), 'true');
@@ -1134,7 +1140,9 @@ async function lastFunctionInspector(page) {
   const pseudo = page.locator('.nt-ins-action[data-action="pseudo"]');
   await tap('4D0');
   await tap('4FC');
-  assert.equal(new URL(page.url()).hash, '#/code/' + main);
+  // #10214 enters via the assembly tab, which pins mode=asm (498764c3c,
+  // fewer-clearer-screens.test.mjs). A row tap must keep that exact route.
+  assert.equal(new URL(page.url()).hash, '#/code/' + main + '?mode=asm');
   assert.equal(await page.evaluate(addr => window.__app.symbols.functionStartAt(addr), site), null);
   await pseudo.tap();
   await page.waitForURL(url => url.hash === `#/function/${main}/pseudocode?addr=${site}`);
@@ -1270,6 +1278,30 @@ async function inspector() {
 }
 
 async function reviewRegressions() {
+  await check('REG-DEBUG-NULL-BASE: the suggested buffer fixes the argument that supplied the faulting base', async () => {
+    const { page, close } = await open(390, 844);
+    try {
+      await page.evaluate(async () => {
+        const { showDebugger } = await import('/js/tools-base.js');
+        const app = window.__app;
+        const insns = [{ mn:'mov', ops:'x19, x2' },
+          ...Array.from({ length:36 }, () => ({ mn:'nop', ops:'' })),
+          { mn:'ldr', ops:'x0, [x19, #0x18]' }, { mn:'ret', ops:'' }];
+        const backend = Object.create(app.backend);
+        backend.fetchChunk = async () => ({ mn: insns.map(i => i.mn), ops: insns.map(i => i.ops) });
+        showDebugger(Object.assign(Object.create(app), { backend }), app.codeRegion().vmAddr);
+      });
+      const sheet = page.locator('.sheet-debugger');
+      const run = sheet.getByRole('button', { name:'最後まで実行', exact:true });
+      await run.click();
+      await sheet.getByText(/NULL .+0x18/).waitFor();
+      await sheet.getByRole('button', { name:'ダミー領域を引数にセット (x2)', exact:true }).click();
+      assert.equal(await sheet.getByLabel('x0', { exact:true }).inputValue(), '0');
+      assert.match(await sheet.getByLabel('x2', { exact:true }).inputValue(), /^0x[1-9a-f]/);
+      await run.click();
+      await sheet.getByText(/関数が正常に終了/).waitFor();
+    } finally { await close(); }
+  });
   const { page, close } = await open(1440, 840);
   const start = await address(page, '_apply_damage');
   await go(page, '/code/' + start);

@@ -543,6 +543,7 @@ export class App {
       onVariableBoundaryNotice: ({ status }) => toast(pick(`前の命令境界を確定できませんでした（${status}）。表示位置がずれる場合があります。`, `Could not determine previous instruction boundary (${status})`)),
     });
     this.viewer.setBookmarks?.(this.bookmarks);
+    this.viewer.slotCommentsFor = (start, end) => this._listingSlotComments(start, end);
     this.viewer.setCommentProvider?.((addr) => this.notes?.comment?.(addr) || null);
     this.viewer.setPatchProvider?.((addr) => patchedInstructionDisplay(this.patches, addr));
     this.viewer.attachScrubber(this.dom.scrubber, this.dom.thumb);
@@ -847,6 +848,8 @@ export class App {
     this.dom?.app?.removeAttribute?.('aria-busy');
     if (typeof document !== 'undefined') document.body?.classList?.remove?.('is-file-loading');
     this.setBusy?.(false);
+    this._listingWindow?.controller.abort();
+    clearTimeout(this._integrityHideTimer);
     clearTimeout(this._welcomeTimer);
     this._welcomeTimer = null;
     clearTimeout(this._resizeTimer);
@@ -1133,6 +1136,7 @@ export class App {
   _renderIntegrityBanner(info, slice = null) {
     const banner = this.dom?.integrityBanner || (typeof document !== 'undefined' ? document.getElementById?.('integrity-banner') : null);
     if (!banner) return;
+    clearTimeout(this._integrityHideTimer);
     const truncated = Boolean(info?.truncated || slice?.info?.truncated || slice?.truncated);
     const warnings = [];
     const seen = new Set();
@@ -1218,6 +1222,19 @@ export class App {
         else banner.hidden = true;
       });
       if (!dismissed && (truncated || warnings.length)) banner.append(disclosure, closeBtn);
+      // REG-ASM-LIMITS (ui-objc-references.test.mjs): the partial signature
+      // and capped fixup walk took up a row indefinitely on a phone. Only
+      // retire these routine limits, also listed in File Info, after reading.
+      if (!raw && !truncated && !slice?.error && warnings.length && warnings.every(w =>
+        info.warnings?.includes(w) && (/^code signature structure is partial; validity remains unknown$/.test(w)
+          || /^chained-fixups: segment [0-9]+ chained page coverage exceeded the shared metadata budget$/.test(w)))) {
+        this._integrityHideTimer = setTimeout(() => { // clock-ok: dismiss routine banner only, without changing analysis or file warnings
+          if (!disclosure.open && !banner.matches(':focus-within') && banner.contains(disclosure)) {
+            banner.hidden = true;
+            this._dismissedIntegrity = { info, slice, hash: this.backend?.contentHash, key };
+          }
+        }, 9000);
+      }
     } else {
       banner.textContent = `${bannerTitle} — ${detail}`;
     }
@@ -1475,7 +1492,55 @@ export class App {
     }
   }
 
+  // REG-ASM-SLOT (tests/ui-objc-references.test.mjs): the standalone
+  // disassembly formerly showed only user notes. Read the same verified
+  // slots as the side pane, once per window of the published program index.
+  _listingSlotComments(start, end) {
+    const program = this.program;
+    const file = this.backend?.file;
+    const gen = this.backend?.gen;
+    const slice = this.store.get('sliceIndex');
+    if (!program?.refsFrom || !file?.slice || this.patches?.size || start == null || end == null) return null;
+    const previous = this._listingWindow;
+    if (previous && previous.program === program && previous.file === file && previous.gen === gen &&
+        previous.slice === slice && previous.lo <= start && previous.hi >= end) return previous.comments;
+    previous?.controller.abort();
+    const lo = start > 128n ? start - 128n : 0n;
+    const hi = end + 128n;
+    const controller = new AbortController();
+    const state = this._listingWindow = { program, file, gen, slice, lo, hi, controller, comments:null };
+    // ProgramIndex kind 1 is a load. Neither a store nor taking the slot
+    // address is evidence that the instruction reads the referenced class.
+    let loads;
+    try { loads = program.refsFrom(lo, hi, 512).filter(ref => ref.kind === 1); }
+    catch {
+      // The listing is still usable if its optional reference index is offline.
+      recordFallback('app:listing-slot-index');
+      return null;
+    }
+    if (loads.length) {
+      const model = {
+        addressRefs:loads.map(({site,target}) => ({row:site, addr:target, load:true})),
+        instructions:loads.map(({site}) => ({row:site, address:site})),
+      };
+      // #2622 / #8712: pulling in data-slots at startup loaded 210 modules.
+      // Delay the decoder until a visible window actually contains loads.
+      state.ready = import('./decompiler/data-slots.js').then(({ loadSlotCommentsForApp }) => {
+        if (controller.signal.aborted) return null;
+        return loadSlotCommentsForApp(this, model, {signal:controller.signal});
+      }).then(comments => {
+        if (controller.signal.aborted || !comments?.size || this.backend.gen !== gen || this.program !== program ||
+            this.backend.file !== file || this.store.get('sliceIndex') !== slice) return;
+        state.comments = comments;
+        this.viewer.invalidate();
+      }).catch(() => recordFallback('app:listing-slot-comments'));
+    }
+    return null;
+  }
+
   forgetSemantics(dropCache) {
+    this._listingWindow?.controller.abort();
+    this._listingWindow = null;
     this.semantic = null;
     if (dropCache) {
       this._clearV6AutoDeferTimer();
@@ -3252,6 +3317,7 @@ export class App {
         const functionCount = this.symbols?.functionCount ?? 0;
         const callCount = program?.callCount ?? this.programScan?.callCount ?? 0;
         const refCount = program?.refCount ?? this.programScan?.refCount ?? 0;
+        this.viewer?.invalidate?.();
         try { this.store?.set?.({ programReady: Boolean(program) }); } catch { recordFallback('app:catch_L2769'); /* non-fatal */ }
         try { this.updateChrome?.(); } catch { recordFallback('app:catch_L2770'); /* non-fatal */ }
         const graph = program.graphCompleteness;

@@ -632,6 +632,28 @@ test('T5-15: a capped structural-lead sample is disclosed without a resume actio
   assert.equal(partial.body.querySelectorAll('.ui-status-notice').length, 2);
 });
 
+test('REG-STATE-KEY-NOTE: a search says that its stored-value hints were cut, with and without candidates', async (t) => {
+  closeAllSheets();
+  t.after(closeAllSheets);
+  const app = { backend: { gen: 1 }, symbols: { nameAt: () => null }, goToFunction: () => {} };
+  const show = async (candidates, notes) => {
+    closeAllSheets();
+    investigationServiceFor(app).investigate = async () => ({
+      completeness: { complete: true, reasons: [] }, ranked: { candidates, notes, total: candidates.length },
+    });
+    const sheet = showCandidates(app, { en: 'Score', ja: 'スコア', text: 'score' });
+    await flushMicrotasks(8);
+    return sheet.body.textContent;
+  };
+  const partial = /保存値からの手がかりは一部のみ|Stored-value hints are partial/;
+  const failed = /保存値からの手がかりは取得できず|Stored-value hints unavailable/;
+  for (const candidates of [[], [{ addr: 0x4000n, reasons: [] }]]) {
+    assert.match(await show(candidates, ['state-keys-partial']), partial);
+    assert.match(await show(candidates, ['state-keys-failed']), failed);
+    assert.doesNotMatch(await show(candidates, []), /保存値|Stored-value/);
+  }
+});
+
 test('REG-GLOBAL-SLOTS: Globals resolves exact initial values without reordering or changing reference coverage', async () => {
   const { buildObjcImage } = await import('./helpers/objc-macho-image.mjs');
   const { bytes, address } = buildObjcImage({ mutate(fixups, _, slot) {

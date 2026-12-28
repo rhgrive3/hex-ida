@@ -1,5 +1,5 @@
 import { prettyName } from '../../rtti.js';
-import { groupReportRows, reportPreset, reportSections, structuralReason } from '../auto-report-view.js';
+import { groupReportRows, reportPreset, reportSections, storedValueNote, structuralReason } from '../auto-report-view.js';
 import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
 import { addrHex } from '../../format.js';
 import { goalLabel } from '../../goals.js';
@@ -8,6 +8,7 @@ import { VERDICT } from '../../evidence.js';
 import { investigationServiceFor } from '../../analysis/investigation-service.js';
 import { pick } from '../../i18n.js';
 import { reasonText, statusNotice, statusCodeDetails } from '../primitives.js';
+import { reasonText as candidateReason, valueForm } from '../../narrate.js';
 import { showField } from './field-access.js';
 import { appendJevAlternativeAction } from '../jev-advisory.js';
 import { showPatchEditor } from '../../tools.js';
@@ -15,11 +16,11 @@ import { notifyMission } from '../mission.js';
 import { pinpointMatchesAddress, validatedLocationSiteAddresses, verdictDisplayLabel } from '../function-analysis-presentation.js';
 
 function isAbort(error) { return error?.name === 'AbortError' || error?.code === 'ABORT_ERR'; }
-function functionLabel(app, address) {
+function functionLabel(app, address, fallback = null) {
   if (address == null) return pick('不明な関数', 'Unknown function');
   try {
     const big = typeof address === 'bigint' ? address : BigInt(address);
-    return prettyName(app.symbols?.nameAt?.(big)) || `sub_${big.toString(16).toUpperCase()}`;
+    return prettyName(app.symbols?.nameAt?.(big) || fallback) || `sub_${big.toString(16).toUpperCase()}`;
   } catch {
     return prettyName(app.symbols?.nameAt?.(address)) || String(address);
   }
@@ -43,6 +44,10 @@ const REASON_LABELS = {
   store:['メモリへ書き込む', 'Memory writes'],
   compare:['値を比べる', 'Comparisons'],
   popular:['よく呼ばれる', 'Widely called'],
+  'state-key':['保存時の名前が一致する値を扱う', 'Handles a value saved under a matching key'],
+  'field-label':['名前の付いた項目を書き換える', 'Changes a field shown under a matching label'],
+  'value-form':['受け取った量で値を書き換える形（何の値かは不明）', 'Changes a stored value by a given amount (which value is unknown)'],
+  countdown:['残り時間を減らして0と比べる', 'Counts a stored time down to zero'],
 };
 function clipDetail(value, max = 36) {
   const s = String(value ?? '').replace(/\s+/g, ' ').trim();
@@ -115,6 +120,29 @@ export function formatCandidateReason(reason) {
         ? pick(`値を比較（${n} か所）`, `Comparisons (${n})`)
         : reasonLabel(code);
     }
+    case 'state-key': {
+      const key = clipDetail(d.key);
+      if (!key) return reasonLabel(code);
+      if (d.serializer) return pick(`「${key}」という名前で値を保存・送信・復元`, `Saves, sends or restores a value as “${key}”`);
+      if (d.updates) return pick(`「${key}」として保存される値を計算して更新`, `Computes and updates the value saved as “${key}”`);
+      return d.writes ? pick(`「${key}」として保存される値へ書き込む`, `Writes the value saved as “${key}”`)
+        : pick(`「${key}」として保存される値を参照`, `Uses the value saved as “${key}”`);
+    }
+    case 'field-label': {
+      // REG-MEMBER-DELEGATE (pinpoint-3d-generic.test.mjs): the call
+      // site is in this function, the inferred store is in its callee.
+      if (d.delegated) return candidateReason(reason);
+      const label = clipDetail(d.label);
+      if (!label) return reasonLabel(code);
+      return d.keyed ? pick(`「${label}」という名前の値を計算して保存`, `Computes and stores the value named “${label}”`)
+        : pick(`「${label}」の隣で使われる項目を書き換える（推定）`, `Changes the field used next to “${label}” (inferred)`);
+    }
+    case 'value-form':
+      // The shared sentence continues "because …"; a list entry starts one.
+      return valueForm(d).replace(/^it ([a-z])/, (_, c) => c.toUpperCase());
+    case 'countdown':
+      return d.shared ? pick('全体で共有する残り時間を減らして0と比べる（用途は未確認）',
+        'Counts a program-wide time down to zero (purpose unverified)') : reasonLabel(code);
     case 'conditioned-state-check':
       return pick('設定と対応する読み出しが分岐に使われる候補（用途未確認）',
         'Candidate branch consumes a related state read (purpose unverified)');
@@ -236,10 +264,9 @@ export function describeStrongestAnswer(app, goal, pin, rankedCandidates = []) {
   }
   const address = rawAddr ?? matchedCandidate?.addr ?? null;
   const answerField = address == null ? fieldOf(pin?.top) : null;
-  const title = pin?.top?.name
-    || (address != null ? functionLabel(app, address) : (answerField ? fieldLabel(answerField) : pin?.top?.field?.name))
-    || matchedCandidate?.name
-    || goalLabel(goal);
+  const title = address != null
+    ? functionLabel(app, address, pin?.top?.name || matchedCandidate?.name)
+    : pin?.top?.name || (answerField ? fieldLabel(answerField) : pin?.top?.field?.name) || goalLabel(goal);
   const addrText = address != null ? safeAddrHex(address) : '';
   const reasonsSource = pin?.top?.reasons?.length
     ? pin.top.reasons
@@ -560,16 +587,21 @@ function staticEvidence(candidates, top) {
 // REG-LEAD-PREVIEW (tests/ui/investigation-candidate-presentation.test.mjs):
 // A sheet with only weak matches used to show no functions. Preview one per
 // kind without giving it a rank or changing the underlying evidence.
-function appendCandidateList(host, app, candidates, open, { showStructure = false, explicitLabel = false, ranked = null } = {}) {
+function appendCandidateList(host, app, candidates, open, { showStructure = false, explicitLabel = false, ranked = null, answer = null } = {}) {
   const groups = { main:[], names:[], structure:[], references:[], callees:[] };
   const entries = candidates.map(candidate => {
-    const group = candidateGroup(candidate, explicitLabel);
-    const rank = groups.main.length + 1;
-    const tag = candidate.structuralOnly ? pick('構造候補', 'Structural lead')
-      : group !== 'main' ? pick('未確認', 'Unverified') : rank <= 3 ? `#${rank}` : '';
+    // REG-ANSWER-LABEL (tests/ui/investigation-candidate-presentation.test.mjs):
+    // a name-only lead may now be the direct answer. Use its resolved
+    // verdict instead of "Unverified", never an accessor's field verdict.
     const address = navigableAddress(candidate.addr);
+    const matches = answer && address === answer.address && !candidate.structuralOnly;
+    const group = matches ? 'main' : candidateGroup(candidate, explicitLabel);
+    const rank = groups.main.length + 1;
+    const tag = matches ? verdictLabel(answer.verdict)
+      : candidate.structuralOnly ? pick('構造候補', 'Structural lead')
+      : group !== 'main' ? pick('未確認', 'Unverified') : rank <= 3 ? `#${rank}` : '';
     const symbol = address == null ? null : app.symbols?.nameAt?.(address);
-    const name = prettyName(symbol) || functionLabel(app, candidate.addr);
+    const name = matches ? answer.title : prettyName(symbol) || functionLabel(app, candidate.addr);
     const reasons = formatCandidateReasons(candidate.reasons, 2).join(' · ');
     const hint = candidate.bodyHint === 'numeric-store'
       ? pick('計算と書き込みを観測（範囲は推定）', 'Arithmetic and writes in an estimated range') : '';
@@ -619,6 +651,8 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     if (ranked.notes?.some(n => n === 'name-matches-capped' || n === 'class-owner-matches-capped')) {
       totals.push(pick('名前の一致は上限あり', 'Name matches limited'));
     }
+    const stored = storedValueNote(ranked.notes);
+    if (stored) totals.push(stored);
   }
   let filtered = null;
   const updateCount = () => {
@@ -874,11 +908,16 @@ export function showCandidates(app, goal, previousCount = null) {
           ? pick('関数候補一覧は 0 件です。フィールドへのアクセス箇所は上の項目から確認できます。', 'There are no ranked function candidates. Use the field action above to inspect its accesses.')
           : pick('開ける関数候補はまだありません。別の言い方や英単語で試してください。', 'No navigable function candidates yet. Try different keywords.')));
       }
+      const stored = storedValueNote(result.ranked?.notes);
+      if (stored) host.append(el('p', 'hint', stored));
       return;
     }
     host.append(el('div', 'sec-title', pick('関数候補一覧', 'Ranked function candidates')));
     appendCandidateList(host, app, functionCandidates, openCandidateFunction, {
       explicitLabel:!!goal.literalLabel, ranked:result.ranked,
+      answer:strongest && directAddress != null && !isLocation && !answerField
+        && pin.kind !== 'field' && top.kind !== 'field'
+        ? {address:directAddress, verdict:pin.verdict, title:strongest.title} : null,
     });
   }).catch((error) => {
     progress.done();
@@ -916,6 +955,7 @@ export function showOverview(app, options = {}, previousCount = null) {
   }, true);
 
   investigationServiceFor(app).overview({
+    completeScan:true,
     signal:controller.signal,
     onProgress:(value) => { if (isCurrentBinary()) progress.update(value); },
   }).then((result) => {
@@ -948,6 +988,8 @@ export function showOverview(app, options = {}, previousCount = null) {
     summary.append(tapRow(pick('文字列', 'Strings'), { right:Number(report?.stats?.strings ?? 0).toLocaleString(), disabled:true }));
     summary.append(tapRow(pick('呼び出し', 'Calls'), { right:Number(report?.stats?.calls ?? 0).toLocaleString(), disabled:true }));
     summary.append(tapRow(pick('参照', 'References'), { right:Number(report?.stats?.refs ?? 0).toLocaleString(), disabled:true }));
+    const stored = storedValueNote(report?.notes);
+    if (stored) summary.append(tapRow(stored, { disabled:true }));
     if (report.unexamined?.length) {
       summary.append(tapRow(pick('未調査の項目', 'Goals not examined'), { right:String(report.unexamined.length), disabled:true }));
     }

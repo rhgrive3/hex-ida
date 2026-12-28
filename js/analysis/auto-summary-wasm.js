@@ -259,6 +259,10 @@ function attachCrypto(results, program, symbols, constants, highEntropy) {
       actionable: false, status: 'unreferenced', xrefsComplete: true, users: [],
     });
   }
+  return prioritizeFindings(results);
+}
+
+export function prioritizeFindings(results) {
   if (!results.length) return results;
   const order = new Uint32Array(results.length * 3);
   results.forEach((r, i) => {

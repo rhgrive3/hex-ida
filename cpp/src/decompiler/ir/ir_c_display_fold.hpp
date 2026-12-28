@@ -41,9 +41,16 @@ class DisplayFolder {
   DisplayFolder(CFuncAst& f, CAstBuilder& builder, hex::Arena& scratch)
       : f_(f), builder_(builder), scratch_(scratch) {}
 
+  struct MessageUses {
+    CExpr* const* args;
+    uint32_t count;
+    MessageUses* next;
+  };
+
   // Only generated names of plain values may disappear. User and TIL names,
   // and volatile or atomic accesses, always keep their own statement.
-  uint32_t run(const IrNameTable& names, const IrInst* insts, uint32_t inst_count) {
+  uint32_t run(const IrNameTable& names, const IrInst* insts, uint32_t inst_count,
+               const MessageUses* messages = nullptr) {
     if (!f_.body || f_.resume_sites || f_.arm64_frame_bytes || f_.arm64_guard_frame_bytes ||
         f_.arm64_bridge_overrides || f_.arm64_frame_steps || !index_names()) return 0u;
     for (uint32_t k = 0u; k < names.var_count; ++k) {
@@ -61,6 +68,11 @@ class DisplayFolder {
     const uint32_t frame = find(kFrameObject);
     if (frame < f_.local_count) infos_[frame].address = true;
     for (uint32_t i = 0u; i < f_.local_count; ++i) count_expr(f_.locals[i].init, 0u, false);
+    // REG-OBJC-DUAL-USE (test_objc_dispatch_display_native): v297 was
+    // folded into a store while [v297 setView:v291] still needed it.
+    // Rendered messages cannot receive an inlined expression.
+    for (auto* m = messages; m; m = m->next)
+      for (uint32_t i = 0; i < m->count; ++i) count_expr(m->args[i], 0u, false, true);
     flatten(f_.body, 0u);
     count_stmt(f_.body, 0u);
     if (over_) return 0u;
@@ -156,13 +168,14 @@ class DisplayFolder {
 
   // ---- whole-body counts -------------------------------------------------
   // A node shared by two statements is evaluated twice, so walk every path.
-  void count_expr(const CExpr* e, uint32_t depth, bool addressed) {
+  void count_expr(const CExpr* e, uint32_t depth, bool addressed, bool in_message = false) {
     if (!e) return;
     if (depth > kMaxDepth || ++walked_ > kMaxWalk) { over_ = true; return; }
     if (e->kind == CEXPR_VAR) {
       const uint32_t i = find(e->text);
       if (i == kNoVal) return;
       ++infos_[i].reads;
+      if (in_message) infos_[i].foldable = false;
       if (addressed) infos_[i].address = true;
       return;
     }
@@ -176,10 +189,10 @@ class DisplayFolder {
     }
     const bool lvalue = e->kind == CEXPR_ADDR_OF ||
         (addressed && (e->kind == CEXPR_FIELD || e->kind == CEXPR_INDEX || e->kind == CEXPR_CAST));
-    count_expr(e->lhs, depth + 1u, lvalue);
-    count_expr(e->rhs, depth + 1u, false);
-    count_expr(e->third, depth + 1u, false);
-    for (uint32_t i = 0u; e->args && i < e->arg_count; ++i) count_expr(e->args[i], depth + 1u, false);
+    count_expr(e->lhs, depth + 1u, lvalue, in_message);
+    count_expr(e->rhs, depth + 1u, false, in_message);
+    count_expr(e->third, depth + 1u, false, in_message);
+    for (uint32_t i = 0u; e->args && i < e->arg_count; ++i) count_expr(e->args[i], depth + 1u, false, in_message);
   }
   void count_stmt(const CStmt* s, uint32_t depth) {
     if (!s) return;
