@@ -242,7 +242,7 @@ test('REG-CALLS-TABLE: a pending table lookup never blocks the graph or changes 
       functionRange:start => ({ start, end:start + 16n }),
       callersOf:() => [], calleesOf:() => [{ addr:0x5000n, count:1 }],
     };
-    for (const scenario of ['pointer', 'aborted', 'failed', 'partial', 'partial-empty']) {
+    for (const scenario of ['pointer', 'aborted', 'failed', 'provider-error', 'unsupported', 'partial', 'partial-empty']) {
       const partial = scenario.startsWith('partial');
       const empty = scenario === 'partial-empty';
       program.graphCompleteness = { supported:true, callsComplete:!partial };
@@ -271,6 +271,10 @@ test('REG-CALLS-TABLE: a pending table lookup never blocks the graph or changes 
       const before = content.textContent;
       if (scenario === 'aborted') tab.abort();
       if (scenario === 'failed') pending.reject(new Error('table unavailable'));
+      else if (scenario === 'provider-error' || scenario === 'unsupported') {
+        pending.resolve({ value:[], status:{ completeness:'unsupported',
+          reason:scenario === 'provider-error' ? 'data-references-failed' : 'data-references-unavailable' } });
+      }
       else pending.resolve({ value:[{ kind:'reference', site:7n }, { kind:'data-pointer', site:0x6000n }] });
       await ready;
       await tick();
@@ -281,7 +285,8 @@ test('REG-CALLS-TABLE: a pending table lookup never blocks the graph or changes 
         assert.equal(content.textContent.split('24576').length - 1, 1);
       }
       if (scenario === 'aborted') assert.equal(content.textContent, before);
-      if (scenario === 'failed') assert.match(content.textContent, /Data references could not be checked/);
+      if (scenario === 'failed' || scenario === 'provider-error') assert.match(content.textContent, /Data references could not be checked/);
+      if (scenario === 'unsupported') assert.equal(content.textContent, before);
     }
   } finally { dom.restore(); }
 });

@@ -285,6 +285,7 @@ test('table-only xrefs page independently of the code index in both runtimes', a
     app.backend.dataReferencesTo = () => null;
     const unavailable = await api.xrefs(snapshot, TARGET, { dataPointersOnly:true, limit:5 });
     assert.equal(unavailable.completeness, 'unsupported');
+    assert.equal(unavailable.status.reason, 'data-references-unavailable');
     assert.deepEqual(unavailable.value, []);
     assert.equal(scans, 1);
   }
@@ -305,12 +306,37 @@ test('a failed pointer scan preserves partial code xrefs without hiding cancella
     assert.equal(mixed.status.reason, 'data-references-unavailable');
     const tables = await api.xrefs(snapshot, TARGET, { dataPointersOnly:true });
     assert.equal(tables.completeness, 'unsupported');
+    assert.equal(tables.status.reason, 'data-references-failed');
     assert.deepEqual(tables.value, []);
     for (const name of ['AbortError', 'AnalysisSnapshotStaleError']) {
       const error = Object.assign(new Error(name), { name });
       app.backend.dataReferencesTo = async () => { throw error; };
       for (const dataPointersOnly of [true, false]) {
         await assert.rejects(api.xrefs(snapshot, TARGET, { dataPointersOnly }, { retryOnStale:false }), error);
+      }
+    }
+  }
+});
+
+// #10217: the Calls card can display a partial result, but a request that
+// explicitly requires WASM must receive the original structured engine error.
+test('only explicit automatic xrefs propagate a required-engine failure from the optional provider', async () => {
+  for (const demand of [false, true]) {
+    const scan = scanFor({ calls:[0x1100n] });
+    const app = appForScan(scan, false);
+    app.ensureProgram = async () => baseProgram(scan, false);
+    const error = Object.assign(new Error('Engine unavailable'), { code:'AUTO_WASM_REQUIRED' });
+    app.backend.dataReferencesTo = async () => { throw error; };
+    const api = demand ? installDemandDrivenAnalysis(app) : new AnalysisQueryAPI(createAppAnalysisQueryAdapter(app));
+    const snapshot = await api.snapshot();
+    for (const dataPointersOnly of [true, false]) {
+      const page = { dataPointersOnly };
+      await assert.rejects(api.xrefs(snapshot, TARGET, page, { autoWasm:true }), e => e === error);
+      for (const options of [{}, { autoWasm:false }]) {
+        const result = await api.xrefs(snapshot, TARGET, page, options);
+        assert.equal(result.completeness, dataPointersOnly ? 'unsupported' : 'partial');
+        assert.equal(result.status.reason, dataPointersOnly ? 'data-references-failed' : 'data-references-unavailable');
+        assert.deepEqual(result.value.map(row => row.site), dataPointersOnly ? [] : [0x1100n]);
       }
     }
   }

@@ -927,7 +927,7 @@ function installDemandQueryAPI(app, recognitionVersion) {
       if (cap == null) {
         return { value:[], page:{ offset, limit, returned:0, total:0, next:null }, status:{ completeness:'unsupported', reason:'page-range-overflow', paged:true } };
       }
-      const { rows, queryLimited, complete, reason:refReason } = await programXrefRows(app, program, address, cap, options.signal);
+      const { rows, queryLimited, complete, reason:refReason } = await programXrefRows(app, program, address, cap, options.signal, options.autoWasm);
       const relationReason = refReason ?? reason ?? null;
       const incomplete = !complete || !!reason;
       const result = paged(rows, page, incomplete ? 'partial' : 'complete', { reason:relationReason, truncationReason:queryLimited ? 'query-limit' : relationReason, scope:'active-neighborhood', scannedRegionIds, unscannedRegionIds });

@@ -5573,11 +5573,19 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       // callees. Only supplement the card that requested the lookup.
       async function appendTableReferences(body) {
         const current = () => viewCurrent() && !tabSignal.aborted && shell.parentNode === content && body.isConnected;
+        const showFailure = () => body.append(h('p', 'ui-hint', text('データからの参照は確認できませんでした。', 'Data references could not be checked.')));
         try {
           const snapshot = await app.analysisQueries.snapshot({ signal:tabSignal });
           if (!current()) return;
           const refs = await app.analysisQueries.xrefs(snapshot, addr, { offset:0, limit:5, dataPointersOnly:true }, { signal:tabSignal });
           if (!current()) return;
+          // REG-CALLS-TABLE (#10217, fewer-clearer-screens.test.mjs): a
+          // failed provider can resolve with a status instead of rejecting.
+          // Unsupported formats have no provider and need no warning.
+          if (refs.status?.reason === 'data-references-failed') {
+            showFailure();
+            return;
+          }
           const pointers = refs.value.filter(row => row.kind === 'data-pointer');
           if (pointers.length) {
             body.append(h('p', 'ui-hint', text(
@@ -5593,7 +5601,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         } catch (error) {
           if (!current()) return;
           recordFallback('product-base:table-xrefs-unavailable');
-          body.append(h('p', 'ui-hint', text('データからの参照は確認できませんでした。', 'Data references could not be checked.')));
+          showFailure();
         }
       }
       const appendCalls = (body, list) => {

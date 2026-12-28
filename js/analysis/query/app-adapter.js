@@ -1353,11 +1353,12 @@ function pageOf(page = {}) {
 // REG-MACHO-DATA-XREF (tests/phase7/issue-3882-analysis-query-xrefs-continuation.test.mjs).
 // Keep pointer slots out of caller counts. Merge before paging so a call at
 // 0x1100 followed by a table slot at 0x4000 exposes both on one-row pages.
-export async function programXrefRows(app, program, address, cap, signal) {
+export async function programXrefRows(app, program, address, cap, signal, autoWasm = false) {
   const refs = program.refSitesTo?.(address, 1n, cap) || [];
   const calls = program.callSitesTo?.(address, cap) || [];
-  // PR #10217: a failed Mach-O pointer scan (e.g. AUTO_WASM_REQUIRED)
-  // must leave existing code references visible, explicitly incomplete.
+  // #10217 (issue-3882-analysis-query-xrefs-continuation.test.mjs): keep
+  // known code sites on optional lookup failure. An explicit automatic
+  // request must still receive the original AUTO_WASM_REQUIRED error.
   let pointers = null;
   let pointerScanFailed = false;
   try {
@@ -1366,6 +1367,7 @@ export async function programXrefRows(app, program, address, cap, signal) {
     throwIfAborted(signal);
     if (error?.name === 'AbortError' || error?.stale || error?.name === 'AnalysisSnapshotStaleError' ||
         error?.code === 'analysis-snapshot-stale' || error?.code === 'ANALYSIS_SNAPSHOT_STALE') throw error;
+    if (autoWasm === true && error?.code === 'AUTO_WASM_REQUIRED') throw error;
     pointerScanFailed = true;
     recordFallback('app-adapter:data-references-unavailable');
   }
@@ -1379,7 +1381,7 @@ export async function programXrefRows(app, program, address, cap, signal) {
   const reason = refs.incompleteReason ?? calls.incompleteReason ?? (queryLimited ? 'query-limit'
     : pointerScanFailed ? 'data-references-unavailable'
     : pointers?.complete === false ? 'data-references-incomplete' : null);
-  return { rows, queryLimited, complete, reason, pointersAvailable:pointers != null };
+  return { rows, queryLimited, complete, reason, pointersAvailable:pointers != null, pointerScanFailed };
 }
 
 function cumulativePageLimit(offset, limit) {
@@ -2616,8 +2618,13 @@ export function createAppAnalysisQueryAdapter(app) {
       const { offset, limit } = pageOf(page);
       const cap = cumulativePageLimit(offset, limit);
       if (cap == null) return unsupportedPage(id, page, 'page-range-overflow');
-      const { rows, queryLimited, complete, reason, pointersAvailable } = await programXrefRows(app, program, address, cap, options.signal);
-      if (tablesOnly && !pointersAvailable) return unsupportedPage(id, page, 'data-references-unavailable');
+      const { rows, queryLimited, complete, reason, pointersAvailable, pointerScanFailed } =
+        await programXrefRows(app, program, address, cap, options.signal, options.autoWasm);
+      // REG-CALLS-TABLE (#10217): warn about a failed lookup in the Calls
+      // card, but stay quiet when this file has no data-reference provider.
+      if (tablesOnly && !pointersAvailable) {
+        return unsupportedPage(id, page, pointerScanFailed ? 'data-references-failed' : 'data-references-unavailable');
+      }
       const result = paged(rows, page, complete ? 'complete' : 'partial', {
         reason,
         ...(tablesOnly ? { scope:'data-pointers' } : {}),
