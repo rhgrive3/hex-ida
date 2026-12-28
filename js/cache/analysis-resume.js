@@ -110,6 +110,11 @@ export function noProgramRegionsRead(scan) {
   return coverage?.regionCount === 0 && coverage.expectedRegionCount > 0;
 }
 
+function hasLiveTree(autoReport) {
+  const tree = autoReport?.report?.wasmAnalysis?.virtualTree;
+  return !!tree && typeof tree === 'object' && Object.values(tree).some(value => typeof value === 'function');
+}
+
 export function captureAppAnalysisState(app, fields = null) {
   const wanted = fields == null ? null : new Set(fields);
   const has = (name) => wanted == null || wanted.has(name);
@@ -123,7 +128,12 @@ export function captureAppAnalysisState(app, fields = null) {
   }
   if (has('shapes')) out.shapes = captureShapes(app?.shapes);
   if (has('schemas')) out.schemas = app?.schemas ?? null;
-  if (has('autoReport')) out.autoReport = app?.autoReport ?? null;
+  // REG-RESUME-LIVE-REPORT (analysis-resume-persistence.test.mjs). A report
+  // with a folder tree carries functions, which storage rejects only after
+  // copying everything before them: seconds on a 46 MB binary, and then the
+  // whole checkpoint is lost. Clear it explicitly so a newer save does not
+  // leave a previous report paired with a newer lastGoal.
+  if (has('autoReport')) out.autoReport = hasLiveTree(app?.autoReport) ? null : (app?.autoReport ?? null);
   if (has('lastGoal')) out.lastGoal = app?.lastGoal ?? null;
   return out;
 }
@@ -134,7 +144,11 @@ function prepareAnalysisState(app, snapshot) {
   let symbols = app.symbols;
 
   if (snapshot.symbols) {
+    /** @type {SymbolIndex & {restoredWithoutObjcOwners?: boolean}} */
     const sym = new SymbolIndex(snapshot.symbols);
+    // Symbol checkpoints do not serialize the ObjC IMP owner graph. The
+    // Explorer can request it lazily before classifying this restored index.
+    sym.restoredWithoutObjcOwners = true;
     sym.guessed = !!snapshot.symbols.guessed;
     sym.functionTopologyRevision = Number(snapshot.symbols.functionTopologyRevision || 0);
     sym.functionTopologyEnds = new Map(snapshot.symbols.functionTopologyEnds || []);

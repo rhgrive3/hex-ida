@@ -280,12 +280,36 @@ __attribute__((noinline)) static int32_t tokenize_impl(
     uint32_t kind = 0u;
     char c = s[at];
 
-    // 1. Hex integer literal: 0[xX][0-9A-Fa-f]+[uUlL]*
-    if (c == '0' && at + 2u < len && (s[at + 1u] == 'x' || s[at + 1u] == 'X') && is_hex(s[at + 2u])) {
-      at += 3u;
+    // Preserve a whole C99 hex FLOAT token, including p/P and the sign.
+    // Treating it as a hex integer plus member name lets the printer insert
+    // spaces inside literals such as 0x1.p+2 and 0xabc.defp-3.
+    if (c == '0' && at + 1u < len && (s[at + 1u] == 'x' || s[at + 1u] == 'X')) {
+      at += 2u;
+      const uint32_t mantissa_start = at;
       while (at < len && is_hex(s[at])) ++at;
-      while (at < len && is_int_suf(s[at])) ++at;
-      kind = HEX_EXPR_TOK_NUM;
+      bool has_digits = at > mantissa_start;
+      const bool has_point = at < len && s[at] == '.';
+      if (has_point) {
+        ++at;
+        const uint32_t fractional_start = at;
+        while (at < len && is_hex(s[at])) ++at;
+        has_digits = has_digits || at > fractional_start;
+      }
+      if (!has_digits) return HEX_EXPR_ERR_PARSE;
+      if (at < len && (s[at] == 'p' || s[at] == 'P')) {
+        ++at;
+        if (at < len && (s[at] == '+' || s[at] == '-')) ++at;
+        const uint32_t exponent_start = at;
+        while (at < len && is_digit(s[at])) ++at;
+        if (at == exponent_start) return HEX_EXPR_ERR_PARSE;
+        if (at < len && (s[at] == 'f' || s[at] == 'F' || s[at] == 'l' || s[at] == 'L')) ++at;
+        kind = HEX_EXPR_TOK_FNUM;
+      } else {
+        if (has_point) return HEX_EXPR_ERR_PARSE;
+        while (at < len && is_int_suf(s[at])) ++at;
+        kind = HEX_EXPR_TOK_NUM;
+      }
+      if (at < len && (s[at] == '.' || is_word(s[at]))) return HEX_EXPR_ERR_PARSE;
     } else if (is_digit(c)) {
       // Try decimal int first: \d+[uUlL]*(?![.eE\w])
       uint32_t p = at + 1u;

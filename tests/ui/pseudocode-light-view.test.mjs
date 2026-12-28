@@ -588,7 +588,7 @@ test('#10201 a goal jump opens a declaration in a later render chunk without los
       ...Array.from({ length: 180 }, (_, i) => ({ kind: 'decl', indent: 1, text: `int phi_${i};` })),
       { kind: 'stmt', text: 'return 1;' },
     ];
-    lines[170] = { kind: 'decl', indent: 1, text: 'int phi_168 = read();', source: { addresses: [0x1234n] } };
+    lines[170] = { kind: 'decl', indent: 1, text: 'int phi_168 = 1;', source: { addresses: [0x1234n] } };
     let jump, scrolled;
     const view = createDecompilerProvenanceView({ value: { lines } }, {
       cleanView: false, idaStyle: false, lineNotes: false,
@@ -611,6 +611,260 @@ test('#10201 a goal jump opens a declaration in a later render chunk without los
     assert.match(view.code.querySelector('.selected').textContent, /phi_168/);
     assert.equal(view.code.textContent, view.getCompilableText());
     view.destroy();
+  } finally { restore(); }
+});
+
+test('REG-MULTI-BLOCK-DECL-FOLD: folds stmt-tagged and blank-separated top-of-body declarations while leaving executable code visible', () => {
+  const restore = installFakeDom();
+  try {
+    const header = { kind: 'sig', text: 'uint64_t -[AppController application:didFinishLaunchingWithOptions:](uint64_t self, uint64_t _cmd, uint64_t a3, uint64_t a4)' };
+    const brace = { kind: 'ctrl', text: '{' };
+    const firstBlock = Array.from({ length: 18 }, (_, i) => ({
+      kind: 'decl', indent: 1, text: `uint64_t v${i * 5 + 1}, v${i * 5 + 2}, v${i * 5 + 3}, v${i * 5 + 4}, v${i * 5 + 5};`,
+    }));
+    const stmtDecls = [
+      { kind: 'stmt', indent: 1, text: 'void* v86;' },
+      { kind: 'stmt', indent: 1, text: 'void *v87;' },
+      { kind: 'stmt', indent: 1, text: 'bool v88;' },
+      { kind: 'stmt', indent: 1, text: 'unsigned __int128 v89;' },
+      { kind: 'stmt', indent: 1, text: 'hex_vec128_t v90;' },
+      { kind: 'stmt', indent: 1, text: 'uint8_t __hex_stack_frame[128] = {0};' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t sp = (uintptr_t)&__hex_stack_frame[128];' },
+      { kind: 'stmt', indent: 1, text: 'uint8_t *framePtr = (uint8_t *)&__hex_stack_frame[0];' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t v91, v92; // [sp+0x20]' },
+      { kind: 'stmt', indent: 1, text: 'unsigned v93 = 0, v94 = 0;' },
+      { kind: 'stmt', indent: 1, text: '_Alignas(16) uint8_t buf[32];' },
+      { kind: 'stmt', indent: 1, text: 'const uint64_t * const v95 = 0;' },
+      { kind: 'stmt', indent: 1, text: 'struct Foo v96;' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t v97 = (uint64_t)(v89);' },
+      { kind: 'decl', indent: 1, text: 'id v98 = (id)((v86));' },
+      { kind: 'decl', indent: 1, text: 'const char *v99 = "@[(read)()]";' },
+      { kind: 'decl', indent: 1, text: 'NSView *v105;' },
+      { kind: 'stmt', indent: 1, text: 'struct Foo *v106 = (struct Foo *)(v86);' },
+    ];
+    const separator = [
+      { kind: 'blank', indent: 0, text: '' },
+      { kind: 'comment', indent: 1, text: '// spilled locals' },
+    ];
+    const secondBlock = Array.from({ length: 12 }, (_, i) => ({
+      kind: 'decl', indent: 1, text: `uint32_t v${100 + i * 2}, v${101 + i * 2};`,
+    }));
+    const trailingBlank = { kind: 'blank', indent: 0, text: '' };
+    const firstExec = { kind: 'stmt', indent: 1, text: 'uint64_t s = [a4 absoluteString];' };
+    const rest = [
+      { kind: 'stmt', indent: 1, text: 'return s;' },
+      { kind: 'ctrl', indent: 0, text: '}' },
+    ];
+    const expectedFolded = firstBlock.length + stmtDecls.length + separator.length + secondBlock.length;
+    const view = createDecompilerProvenanceView({
+      value: { lines: [header, brace, ...firstBlock, ...stmtDecls, ...separator, ...secondBlock, trailingBlank, firstExec, ...rest] },
+    }, { cleanView: false, idaStyle: false, lineNotes: false });
+    const group = view.code.querySelector('.ui-local-decls');
+    const toggle = view.code.querySelector('.ui-decl-fold');
+    assert.ok(group && toggle);
+    assert.equal(group.hidden, true);
+    assert.equal(group.children.length, expectedFolded);
+    assert.equal(toggle.style.counterIncrement, `hex-line ${expectedFolded}`);
+    // Trailing blank line and first executable ObjC send stay outside the fold.
+    const outsideTexts = view.code.children.filter((el) => el !== toggle && el !== group).map((el) => el.textContent.trim());
+    assert.ok(outsideTexts.includes(firstExec.text), 'ObjC call initializer must remain visible');
+    assert.equal(outsideTexts.some((t) => t.includes('v86') || t.includes('v100')), false, 'all declaration blocks must be folded');
+    assert.equal(view.code.textContent, view.getCompilableText());
+    view.destroy();
+
+    // Negative controls: bare assignments, executable initializers, memory
+    // subscripts, cast/operator dereferences, binary multiplication, forward
+    // tags, and <10 declarations + blank lines or
+    // post-bridge executable decls must not fold.
+    const nineDecls = Array.from({ length: 9 }, (_, i) => ({ kind: 'decl', indent: 1, text: `uint64_t a_${i};` }));
+    for (const nonDecl of [
+      { kind: 'stmt', indent: 1, text: 'v1 = v2;' },
+      { kind: 'stmt', indent: 1, text: 'result = temp;' },
+      { kind: 'stmt', indent: 1, text: 'v1 = v2, v3 = v4;' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = [a4 absoluteString];' },
+      { kind: 'stmt', indent: 1, text: 'id x = (id)[a4 absoluteString];' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = helper(a3);' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = *a3;' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = (uint32_t)*a3;' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = (const uint32_t *)*pp;' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = *(uint64_t *)(a3 + 8);' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = 1 - *a3;' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = a * *a3;' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = a3[0];' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = mask&a3[0];' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = flag&&a3[0];' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = (mask)&a3[0];' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = (a * b)&a3[0];' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = (&__hex_stack_frame[0])[1];' },
+      { kind: 'stmt', indent: 1, text: 'a * b;' },
+      { kind: 'stmt', indent: 1, text: 'struct Foo;' },
+      { kind: 'blank', indent: 0, text: '' },
+    ]) {
+      const neg = createDecompilerProvenanceView({
+        value: { lines: [header, brace, ...nineDecls, nonDecl, { kind: 'stmt', indent: 1, text: 'return 0;' }, { kind: 'ctrl', text: '}' }] },
+      }, { cleanView: false, idaStyle: false, lineNotes: false });
+      assert.equal(neg.code.querySelector('.ui-decl-fold'), null, `must not fold across ${JSON.stringify(nonDecl.text)}`);
+      neg.destroy();
+    }
+
+    // If a leading <10 `decl` block contains an executable initializer, later
+    // bridged declarations must not lift it over the 10-line fold threshold.
+    for (const laterDecl of [
+      [{ kind: 'blank', indent: 0, text: '' }, { kind: 'decl', indent: 1, text: 'uint64_t v_after;' }],
+      [{ kind: 'stmt', indent: 1, text: 'void* v86;' }],
+    ]) {
+      const preBridgeExec = createDecompilerProvenanceView({
+        value: {
+          lines: [
+            header, brace, ...nineDecls.slice(0, 8),
+            { kind: 'decl', indent: 1, text: 'int phi_168 = read();' },
+            ...laterDecl,
+            { kind: 'stmt', indent: 1, text: 'return phi_168;' },
+            { kind: 'ctrl', text: '}' },
+          ],
+        },
+      }, { cleanView: false, idaStyle: false, lineNotes: false });
+      assert.equal(preBridgeExec.code.querySelector('.ui-decl-fold'), null, 'must not extend across pre-bridge executable decl');
+      preBridgeExec.destroy();
+    }
+
+    // After crossing a blank line or stmt-tagged decl, an executable kind==='decl'
+    // initializer (e.g. `int phi_168 = read();`) must stop the extended fold.
+    for (const [prefixCount, bridge] of [
+      [9, [{ kind: 'blank', indent: 0, text: '' }]],
+      [8, [{ kind: 'stmt', indent: 1, text: 'void* v86;' }]],
+    ]) {
+      const postBridgeThreshold = createDecompilerProvenanceView({
+        value: {
+          lines: [
+            header, brace, ...nineDecls.slice(0, prefixCount),
+            ...bridge,
+            { kind: 'decl', indent: 1, text: 'int phi_168 = read();' },
+            { kind: 'stmt', indent: 1, text: 'return phi_168;' },
+            { kind: 'ctrl', text: '}' },
+          ],
+        },
+      }, { cleanView: false, idaStyle: false, lineNotes: false });
+      assert.equal(postBridgeThreshold.code.querySelector('.ui-decl-fold'), null, 'must not fold executable decl after bridge');
+      postBridgeThreshold.destroy();
+
+      const tenDecls = Array.from({ length: 10 }, (_, i) => ({ kind: 'decl', indent: 1, text: `uint64_t b_${i};` }));
+      const postBridgeCutoff = createDecompilerProvenanceView({
+        value: {
+          lines: [
+            header, brace, ...tenDecls,
+            ...bridge,
+            { kind: 'decl', indent: 1, text: 'int phi_168 = read();' },
+            { kind: 'stmt', indent: 1, text: 'return phi_168;' },
+            { kind: 'ctrl', text: '}' },
+          ],
+        },
+      }, { cleanView: false, idaStyle: false, lineNotes: false });
+      const cutoffGroup = postBridgeCutoff.code.querySelector('.ui-local-decls');
+      assert.ok(cutoffGroup);
+      assert.equal(cutoffGroup.children.length, bridge[0].kind === 'blank' ? 10 : 11);
+      const visible = postBridgeCutoff.code.children
+        .filter((el) => el !== cutoffGroup && !el.classList.contains('ui-decl-fold'))
+        .map((el) => el.textContent.trim());
+      assert.ok(visible.includes('int phi_168 = read();'), 'executable decl after bridge must stay visible');
+      postBridgeCutoff.destroy();
+    }
+
+    // A leading warning comment must remain visible above the folded declarations.
+    const leading = [
+      { kind: 'comment', indent: 1, text: '/* unresolved SIMD argument */' },
+      { kind: 'blank', indent: 0, text: '' },
+      { kind: 'stmt', indent: 1, text: '// Uncertain input type' },
+    ];
+    const withOrigin = [
+      { ...firstBlock[0], text: 'uint64_t v1 = 5;', source: { addresses: [0x1234n] } },
+      ...firstBlock.slice(1),
+    ];
+    const warn = createDecompilerProvenanceView({
+      value: { lines: [header, brace, ...leading, ...withOrigin, firstExec, ...rest] },
+    }, { cleanView: false, idaStyle: false, lineNotes: false });
+    const sideEffect = createDecompilerProvenanceView({
+      value: { lines: [
+        header, brace, ...leading, { kind: 'stmt', indent: 1, text: '/* note */ work();' },
+        ...withOrigin, firstExec, ...rest,
+      ] },
+    }, { cleanView: false, idaStyle: false, lineNotes: false });
+    assert.equal(sideEffect.code.querySelector('.ui-decl-fold'), null, 'do not skip real code beside a comment');
+    sideEffect.destroy();
+    const warnToggle = warn.code.querySelector('.ui-decl-fold');
+    const warnGroup = warn.code.querySelector('.ui-local-decls');
+    assert.ok(warnToggle && warnGroup, 'a body comment must not disable folding');
+    assert.equal(warnGroup.hidden, true);
+    assert.equal(warnGroup.children.length, firstBlock.length);
+    assert.equal(warnToggle.style.counterIncrement, `hex-line ${firstBlock.length}`);
+    const warnTexts = warn.code.children.slice(2, 5).map(el => el.textContent.trim());
+    assert.deepEqual(warnTexts, leading.map(line => line.text));
+    assert.equal(warn.code.children[5], warnToggle);
+    assert.equal(warn.code.textContent, warn.getCompilableText());
+    warnToggle.click();
+    assert.equal(warnGroup.hidden, false);
+    assert.equal(warnToggle.style.counterIncrement, '');
+    assert.equal(warn.code.textContent, warn.getCompilableText());
+    warnToggle.click();
+    assert.equal(warnGroup.hidden, true);
+    assert.equal(warn.lookupAddress(0x1234n), true);
+    assert.equal(warnGroup.hidden, false, 'address navigation reveals the same folded row');
+    assert.match(warn.code.querySelector('.selected').textContent, /v1 = 5/);
+    assert.equal(warn.code.textContent, warn.getCompilableText());
+    warn.destroy();
+  } finally { restore(); }
+});
+
+test('declaration fold leaves ambiguous pointers, VLA effects and executable tagged statements visible', () => {
+  const restore = installFakeDom();
+  try {
+    const header = [
+      { kind: 'sig', text: 'void runTest(int (*NSRead)(int), int (*NSZero)(void), int NSTally, volatile int *p)' },
+      { kind: 'ctrl', text: '{' },
+    ];
+    const end = [{ kind: 'stmt', text: 'return;' }, { kind: 'ctrl', text: '}' }];
+    const late = { kind: 'decl', indent: 1, text: 'unsigned later;' };
+    const cases = [
+      ['stmt', 'a*b;'], ['stmt', 'a *b;'], ['stmt', 'a* b;'], ['stmt', 'a * *b;'],
+      ['stmt', 'a**b;'], ['stmt', 'a/*x*/ *b;'],
+      ['stmt', 'NSTally * *p;'], ['stmt', 'NSTally**p;'],
+      ['stmt', 'id result = @(n);'],
+      ['stmt', 'uint64_t arr[size()];'], ['stmt', 'uint64_t arr[++n];'],
+      ['stmt', 'uint64_t arr[*p];'], ['stmt', 'uint64_t arr[n];'],
+      ['decl', 'uint64_t arr[size()];'], ['decl', 'uint64_t arr[3][++n];'],
+      ['decl', 'uint64_t arr[n];'], ['decl', 'uint64_t tracked = read();'],
+      ['decl', 'id result = @(n);'],
+      ['decl', 'int value __attribute__((cleanup(drop)));'],
+      ['decl', 'int value __attribute__((__cleanup__(drop)));'],
+      ['stmt', '__attribute__((cleanup(drop))) int value;'],
+      ['stmt', '__attribute__((__cleanup__(drop))) int value;'],
+      ...['(read)()', '((read))()', '(read) (n)', '(cond ? read1 : read2)()', '(uint64_t)((read)())', 'x**p',
+        '(NSRead)(5)', '(NSZero)()', '(dispatch_cb)(5)', '(uint64_t)()'].flatMap(
+        expr => [['stmt', 'uint64_t value = ' + expr + ';'], ['decl', 'uint64_t value = ' + expr + ';']],
+      ),
+    ];
+    for (const count of [9, 10]) {
+      const locals = Array.from({ length: count }, (_, i) => ({ kind: 'decl', indent: 1, text: `int local_${i};` }));
+      for (const [kind, text] of cases) {
+        for (const gap of [[], [{ kind: 'blank', text: '' }]]) {
+          const view = createDecompilerProvenanceView({
+            value: { lines: [...header, ...locals, ...gap, {kind, text, indent: 1}, late, ...end] },
+          }, { cleanView: false, idaStyle: false, lineNotes: false });
+          const label = `${count} declarations; ${kind}; ${text}; gap=${gap.length}`;
+          const group = view.code.querySelector('.ui-local-decls');
+          if (count === 9) assert.equal(Boolean(group), false, label);
+          else {
+            assert.ok(group, label);
+            assert.equal(group.hidden, true, label);
+            assert.deepEqual(group.children.map(el => el.textContent.trim()), locals.map(line => line.text), label);
+          }
+          const visible = view.code.children.filter(el => el !== group).map(el => el.textContent.trim());
+          assert.ok(visible.includes(text) && visible.includes(late.text), label);
+          assert.equal(view.code.textContent, view.getCompilableText(), label);
+          view.destroy();
+        }
+      }
+    }
   } finally { restore(); }
 });
 

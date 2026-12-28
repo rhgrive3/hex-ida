@@ -15,6 +15,7 @@ import {
 import { isCanonicalMemorySsaProducerArtifact } from '../memoryssa/build.js';
 import { isCanonicalSemanticSsaProducerArtifact } from '../ssa/build.js';
 import { createProjectionIrObserver, PROJECTION_LIMITS } from '../../core/identity/live-data.js';
+import { architectureCompatibilityHints } from '../../targets/architecture/legacy-compatibility.js';
 import { observedRangeAnnotationsMatch } from './legacy-value-ranges.js';
 
 const memoryOperandTransitions = new WeakMap();
@@ -851,22 +852,85 @@ function addComparisonCarriers(ir, values, valuesById) {
   return byNodeId;
 }
 
+// A proved constant for an S/D view is the register's bit pattern. Keep the
+// integer fact intact and materialize an FP bitcast only for scalar consumers.
+function markKnownScalarFpBitcopies(instructions) {
+  const metadata = d => d?.extra?.attributes?.machineEffects?.operationMetadata;
+  const sources = new Map();
+  function transferredBits(value) {
+    const seen = new Set();
+    let bits = null;
+    while (value && !seen.has(value)) {
+      if (sources.has(value)) { bits = sources.get(value); break; }
+      const d = value.def, input = d?.args?.[0]?.value;
+      if (d?.op !== V1_OP.MOV || d.args.length !== 1 || !input) break;
+      const meta = metadata(d);
+      const width = value.bits;
+      seen.add(value);
+      if (d.extra?.compatSource === 'exact-arm64-fp-bitcopy-transfer' && d.extra.scalarFpBitcopy === 'toFloat') {
+        if ([32, 64].includes(width) && input.bits === width && typeof input.const === 'bigint' &&
+            value.const === input.const) bits = input.const;
+        break;
+      }
+      const identity = input.bits === width && (d.sub == null || d.sub === 'fmov' &&
+        d.extra?.compatSource === 'exact-arm64-fp-bitcopy-mov');
+      const zext = d.sub === 'zext' && width === 128 && [32, 64].includes(input.bits) &&
+        meta?.writePolicy === 'zero-upper-vector-bits' && meta.fromBits === input.bits && meta.toBits === width;
+      const scalarView = d.sub === 'trunc' && d.extra?.compatSource === 'exact-truncation' &&
+        input.bits === 128 && [32, 64].includes(width) && meta?.fromBits === 128 && meta.toBits === width &&
+        (meta.purpose === 'arm64-fp-register-view' || meta.reason === 'a64-scalar-vector-view-of-physical-v');
+      if (!identity && !zext && !scalarView) break;
+      value = input;
+    }
+    // Cache only the originating pattern; each endpoint still checks its own width.
+    for (const v of seen) sources.set(v, bits);
+    return bits;
+  }
+  for (const inst of instructions) {
+    let v;
+    if (metadata(inst)?.purpose === 'arm64-fp-register-view-type' && inst.dst?.machineType?.kind === 'float') {
+      v = inst.dst;
+    } else if (inst.op === V1_OP.STORE && inst.extra?.float && inst.args.length === 1) {
+      v = inst.args[0].value;
+      if (metadata(v?.def)?.reason !== 'a64-scalar-vector-view-of-physical-v' || inst.extra.size * 8 !== v.bits) continue;
+    }
+    if (typeof v?.const !== 'bigint' || ![32, 64].includes(v.bits) || v.def?.op !== V1_OP.MOV) continue;
+    const bits = transferredBits(v);
+    if (bits != null && v.const === BigInt.asUintN(v.bits, bits)) v.def.extra.scalarFpKnownBits = true;
+  }
+}
+
 // REG-ARM64-EOR3 (#10106, expr-magic-division-evicted.test.mjs).
 // LDR S/D -> EOR3 -> STR S/D transports raw low bits. A numeric float
 // conversion on either side changes e.g. 0x00000001 into 0x3f800000.
 // Follow only explicit bit views. Arithmetic and FP conversions stop the walk.
 function markVectorBitMemory(instructions) {
+  const roots = new Map();
+  let hasMovedVector = false;
   function producer(value) {
+    if (roots.has(value)) return roots.get(value);
     const seen = new Set();
-    while (value?.def?.op === V1_OP.MOV && !seen.has(value) &&
-        [null, 'trunc', 'zext'].includes(value.def.sub) && value.def.args.length === 1) {
+    while (value?.def?.op === V1_OP.MOV && !roots.has(value) && !seen.has(value) &&
+        !value.def.extra?.scalarFpBitcopy && value.def.args.length === 1) {
+      const d = value.def;
+      const alias = d.extra?.compatSource === 'exact-arm64-fp-bitcopy-mov' &&
+        [32, 64].includes(d.bits) && d.args[0].value?.bits === d.bits;
+      if (![null, 'trunc', 'zext'].includes(d.sub) && !alias) break;
       seen.add(value);
-      value = value.def.args[0]?.value;
+      value = d.args[0]?.value;
     }
-    return value?.def;
+    const root = roots.has(value) ? roots.get(value) : value?.def;
+    for (const v of seen) roots.set(v, root);
+    return root;
+  }
+  // REG-ARM64-LANE-BITS (#10223): lane reads and lane-wise NEG are integer views
+  // of the register. "__hex_lane_32_0(*(double *)p)" converted the loaded number
+  // instead of taking its bits, so every lane of an LDR D came out wrong.
+  function laneOperation(inst) {
+    return inst?.op === V1_OP.UN && /^__hex_(?:lane|neg_lanes|smov|umov)_/.test(inst.sub);
   }
   function vectorOperation(inst) {
-    return inst?.extra?.compatSource === 'vector-bits' ||
+    return inst?.extra?.compatSource === 'vector-bits' || laneOperation(inst) ||
       (inst?.op === V1_OP.BIN && inst.sub === 'xor' && inst.dst?.bits === 128 &&
         inst.extra?.attributes?.machineEffects?.operationMetadata?.vectorBitOp === 'xor3');
   }
@@ -875,24 +939,34 @@ function markVectorBitMemory(instructions) {
     inst.extra.float = false;
     inst.extra.vectorBits = true;
   }
+  // An FMOV from a general register carries bits, exactly like an FP load.
+  const isFpSource = def => def?.op === V1_OP.LOAD && def.extra?.float || def?.extra?.scalarFpBitcopy === 'toFloat';
   // #10106: a single load can also supply a floating-point operation.
   // Preserve its FP binding and reinterpret the bits at vector uses only.
-  const fpLoads = new Set();
+  const fpSources = new Set();
   for (const inst of instructions) {
     if (!inst.extra?.float || inst.op === V1_OP.LOAD || inst.op === V1_OP.STORE || vectorOperation(inst)) continue;
     for (const arg of inst.args) {
-      const load = producer(arg.value);
-      if (load?.op === V1_OP.LOAD && load.extra?.float) fpLoads.add(load);
+      const source = producer(arg.value);
+      if (isFpSource(source)) fpSources.add(source);
     }
   }
   for (const inst of instructions) {
     if (vectorOperation(inst)) {
       for (const [index, arg] of inst.args.entries()) {
-        const load = producer(arg.value);
-        if (load?.op !== V1_OP.LOAD || load.dst?.machineType?.kind !== 'bitvector') continue;
-        if (fpLoads.has(load) && [32, 64].includes(load.dst.bits)) {
-          (inst.extra.vectorFloatInputs ??= [0, 0])[index] = load.dst.bits;
-        } else mark(load);
+        const source = producer(arg.value);
+        // #10223: NEG lanes after FMOV Dn,#1.5 consumes IEEE bits, not integer 1.
+        // The typed finite constant was issued by the exact scalar bitcopy producer.
+        const literal = source?.op === V1_OP.CONST && source.extra?.compatSource === 'exact-arm64-fp-bitcopy-const'
+          && source.extra.constKind === 'float' && Number.isFinite(source.extra.float);
+        const scalar = source?.extra?.scalarFpBitcopy === 'toFloat' || literal;
+        if (!scalar && (source?.op !== V1_OP.LOAD || source.dst?.machineType?.kind !== 'bitvector')) continue;
+        // Keep the original FMOV value for scalar stores, returns and all other
+        // users. Only this vector operand needs its integer representation.
+        if ((scalar || fpSources.has(source)) && [32, 64].includes(source.dst.bits)) {
+          if (scalar) { source.extra.scalarVectorView = true; hasMovedVector = true; }
+          (inst.extra.vectorFloatInputs ??= [0, 0])[index] = source.dst.bits;
+        } else if (!scalar) mark(source);
       }
     }
   }
@@ -901,7 +975,21 @@ function markVectorBitMemory(instructions) {
   for (const inst of instructions) {
     if (inst.op !== V1_OP.STORE || inst.args.length !== 1) continue;
     const source = producer(inst.args[0].value);
-    if (vectorOperation(source) || (source?.op === V1_OP.LOAD && source.extra?.vectorBits)) mark(inst);
+    if (source?.extra?.scalarVectorView && inst.extra?.float && inst.extra.size * 8 !== source.dst.bits &&
+        [1, 2, 4, 8].includes(inst.extra.size)) {
+      // STR S of a D source takes the low bits, it is not a double -> float conversion.
+      mark(inst);
+      inst.extra.vectorStoreFloatBits = source.dst.bits;
+    } else if (vectorOperation(source) || (source?.op === V1_OP.LOAD && source.extra?.vectorBits)) mark(inst);
+  }
+  // REG-ARM64-LANE-BITS (#10223): FMOV Xd, Dn from integer vector bits is a plain
+  // copy. __hex_f64_to_u64() on a uint64 value would convert it to double first.
+  for (const inst of instructions) {
+    if (hasMovedVector && inst.op === V1_OP.MOV && inst.dst && !inst.extra?.scalarFpBitcopy &&
+        producer(inst.dst)?.extra?.scalarVectorView) inst.extra.scalarVectorView = true;
+    if (inst.extra?.scalarFpBitcopy !== 'toInteger') continue;
+    const source = producer(inst.args[0]?.value);
+    if (vectorOperation(source) || (source?.op === V1_OP.LOAD && source.extra?.vectorBits)) delete inst.extra.scalarFpBitcopy;
   }
 }
 
@@ -946,14 +1034,9 @@ export function projectSemanticIrV2ToLegacyV1(input, options = {}) {
   if (ssa && ssa.functionId !== ir.functionId) throw new TypeError('semantic-v2-v1-compat-ssa-function-mismatch');
   if (memorySsa && memorySsa.functionId !== ir.functionId) throw new TypeError('semantic-v2-v1-compat-memoryssa-function-mismatch');
 
-  // REG-ARM64-EOR3 (#10106): older functions may still rely on opaque
-  // vector intrinsics. Only opt in for the newly supported reduction.
-  // Its accumulator and tail can be on distinct control-flow paths.
-  const vectorXor = ir.nodes.some(n => {
-    const meta = n.attributes?.machineEffects?.operationMetadata;
-    return n.kind === 'binary' && n.operator === 'xor' &&
-      meta?.vectorBitOp === 'xor3' && meta.vectorResult === true;
-  });
+  let laneGpMove = false;
+  let vectorXor = false;
+  let architectureHintsByNodeId = null;
   const nodeById = new Map(ir.nodes.map((node) => [node.id, node]));
   const semanticValueById = new Map(ir.values.map((value) => [value.id, value]));
   const producerByValueId = new Map();
@@ -962,6 +1045,17 @@ export function projectSemanticIrV2ToLegacyV1(input, options = {}) {
   const multiConsumerNodeValueIds = new Set();
   const consumersByValueId = new Map();
   for (const node of ir.nodes) {
+    const hints = architectureCompatibilityHints(node);
+    if (hints) {
+      (architectureHintsByNodeId ??= new Map()).set(node.id, hints);
+      if (hints.integerLaneOp === 'signed-move' || hints.integerLaneOp === 'plain-move') laneGpMove = true;
+    }
+    // REG-ARM64-EOR3 (#10106): opt in only for the exact reduction; its
+    // accumulator and tail can be on different control-flow paths.
+    if (!vectorXor && node.kind === 'binary' && node.operator === 'xor') {
+      const meta = node.attributes?.machineEffects?.operationMetadata;
+      vectorXor = meta?.vectorBitOp === 'xor3' && meta.vectorResult === true;
+    }
     for (const valueId of node.outputs || []) producerByValueId.set(valueId, node);
     if (node.kind === 'state-write' && node.variable?.physicalIdentity?.kind === 'register' && node.inputs?.[0] != null) {
       registerStateWriteValueIds.add(node.inputs[0]);
@@ -1103,7 +1197,8 @@ export function projectSemanticIrV2ToLegacyV1(input, options = {}) {
       if (!node) continue;
       const row = rowForNode(node, fallbackRow++, options);
       const instructions = projectNode(node, {
-        vectorXor,
+        vectorXor, laneGpMove,
+        architectureHints: architectureHintsByNodeId?.get(nodeId),
         blockIndex: block.index,
         row,
         values,
@@ -1165,7 +1260,9 @@ export function projectSemanticIrV2ToLegacyV1(input, options = {}) {
   }
   attachAbiProjectedArguments(projected, ir, valuesById, blockIndexById, options);
   finalizeLegacyProjection(projected, constantObserver, stateObserver);
-  if (vectorXor) markVectorBitMemory(projected.instructions);
+  if (vectorXor || projected.instructions.some(inst => inst.op === V1_OP.UN && String(inst.sub).startsWith('__hex_')))
+    markVectorBitMemory(projected.instructions);
+  if (projectedArch === 'arm64') markKnownScalarFpBitcopies(projected.instructions);
   populateLegacyArguments(projected);
   projected.memorySafety = memorySafetySummary(projected);
   // `defUse` is deliberately not attached: the def-use index is the projected

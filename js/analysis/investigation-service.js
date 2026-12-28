@@ -19,6 +19,7 @@ import { findThresholdCoefficients } from './threshold-coefficient.js';
 import { traceThresholdSources } from './threshold-source.js';
 import { searchInvestigationStrings } from './investigation-string-search.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
+import { nextTurn } from '../core/steps.js';
 import { takeRegionFieldRows } from '../backend.js';
 
 const SERVICES = new WeakMap();
@@ -273,13 +274,6 @@ function splitLimit(remaining, size, remainingBytes) {
   return Math.max(1, Math.min(remaining, Number((BigInt(remaining) * size + remainingBytes - 1n) / remainingBytes)));
 }
 
-function programComplete(program) {
-  if (!program) return false;
-  const graph = program.graphCompleteness;
-  if (graph && graph.complete === false) return false;
-  if (program.callsCapped || program.refsCapped || program.statsComplete === false) return false;
-  return true;
-}
 function programIndexComplete(program) {
   return program?.completeness?.complete === true;
 }
@@ -287,17 +281,42 @@ function stringBackendFailureReason(res) {
   return res.backendMalformed ? 'backend-malformed' : res.backendIncomplete ? 'backend-partial' : null;
 }
 
-function completenessFor({ strings, program, shapes, metadata, cxxEvidence, goal }) {
-  const reasons = [];
-  if (strings?.complete !== true) reasons.push(strings?.truncationReason || 'strings-partial');
-  if (Reflect.get(strings ?? [], 'queryCoverage')?.uncoveredIntervals?.length) reasons.push('strings-read-failed');
-  if (!programComplete(program)) reasons.push(program?.queryIncompleteReason || 'program-partial');
-  if (shapes && shapes.complete !== true) reasons.push(shapes.incompleteReason || 'shapes-partial');
-  if (metadata && metadata.complete === false && needsShapeEvidence(goal)) {
-    reasons.push(...(metadata.reasons?.length ? metadata.reasons : ['metadata-partial']));
+export function investigationCoverageLanes({ strings, program, shapes, metadata, cxxEvidence, goal }) {
+  const lanes = [];
+  const add = (lane, reasons, fallback) => {
+    const clean = [...new Set(reasons.filter(reason => typeof reason === 'string' && reason.trim()))];
+    lanes.push({ lane, reasons: clean.length ? clean : [fallback] });
+  };
+  if (strings?.complete !== true) add('strings', [strings?.truncationReason], 'strings-partial');
+  if (strings?.queryCoverage?.uncoveredIntervals?.length) add('string-reads', ['strings-read-failed']);
+  const graph = program?.graphCompleteness;
+  const graphReasons = [
+    ...(Array.isArray(graph?.reasons) ? graph.reasons : []),
+    ...(Array.isArray(program?.completeness?.reasons) ? program.completeness.reasons : []),
+    program?.queryIncompleteReason,
+  ];
+  if (!program || graph?.complete === false || graph?.callsComplete === false ||
+      graph?.refsComplete === false || graph?.statsComplete === false ||
+      program.completeness?.complete === false || program.unsupported ||
+      program.callsCapped || program.refsCapped || program.statsComplete === false) {
+    // Keep independent regional caps even when function discovery later
+    // completes. A legacy first-reason string is not the full graph status.
+    if (program?.callsCapped) graphReasons.push('calls-source-capped');
+    if (program?.refsCapped) graphReasons.push('refs-source-capped');
+    add('program', graphReasons, program ? 'program-partial' : 'program-unavailable');
   }
-  if (cxxEvidence?.reason) reasons.push(cxxEvidence.reason);
-  return { complete:reasons.length === 0, reasons:[...new Set(reasons.filter(Boolean))] };
+  if (shapes && shapes.complete !== true) add('shapes', [shapes.incompleteReason], 'shapes-partial');
+  else if (!shapes && needsShapeEvidence(goal)) add('shapes', [], 'shapes-unavailable');
+  if (needsShapeEvidence(goal)) {
+    if (!metadata) add('metadata', [], 'metadata-unavailable');
+    else if (metadata.complete === false) add('metadata', Array.isArray(metadata.reasons) ? metadata.reasons : [], 'metadata-partial');
+  }
+  if (cxxEvidence?.reason) add('cxx', [cxxEvidence.reason]);
+  return lanes;
+}
+function completenessFor(context) {
+  const lanes = investigationCoverageLanes(context);
+  return { complete: lanes.length === 0, reasons: [...new Set(lanes.flatMap(row => row.reasons))], lanes };
 }
 function needsShapeEvidence(goal) {
   const expects = goal?.expects || {};
@@ -1586,6 +1605,8 @@ export class InvestigationService {
         knowledgeLimit:512,
       });
     } catch (error) { if (options.signal?.aborted || error?.code === 'AUTO_WASM_REQUIRED') throw error; }
+    await nextTurn();
+    abortIfNeeded(options.signal);
     this.#syncPinSnapshot(context.snapshotId);
     const sliceInfo = this.app.currentSlice?.()?.info || null;
     const fileKey = fileBackedInputKey(this.app);

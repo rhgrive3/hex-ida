@@ -306,3 +306,33 @@ test('REG-INDEX-COUNTS: partial filtered results also mark the hidden library co
     else globalThis.ResizeObserver = originalObserver;
   }
 });
+
+test('REG-SIDEBAR-LATE-CLASSES: function lists redraw when class owners arrive after the analysis is done', async () => {
+  const { onFunctionIndexChange } = await import('../js/ui/canonical-counts.js');
+  const previous = globalThis.document;
+  const listeners = new Map();
+  globalThis.document = {
+    addEventListener: (name, fn) => listeners.set(name, fn),
+    removeEventListener: (name, fn) => { if (listeners.get(name) === fn) listeners.delete(name); },
+  };
+  try {
+    let notify = null;
+    let updates = 0;
+    const app = { fields: {}, store: { subscribe(fn) { notify = fn; return () => { notify = null; }; } } };
+    const stop = onFunctionIndexChange(app, () => { updates++; });
+    notify({}, { symbolsGen: 2 });
+    assert.equal(updates, 0, 'progress of a large scan does not redraw the lists');
+    app.fields = { classes: new Map() };
+    notify({}, { symbolsGen: 3 });
+    assert.equal(updates, 1, 'Objective-C owners changed');
+    notify({}, { symbolsGen: 4 });
+    assert.equal(updates, 1);
+    listeners.get('hex:wasm-analysis-updated')();
+    assert.equal(updates, 2, 'C++ classes changed');
+    stop();
+    assert.equal(listeners.size, 0);
+    assert.equal(notify, null);
+  } finally {
+    if (previous === undefined) delete globalThis.document; else globalThis.document = previous;
+  }
+});

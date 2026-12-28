@@ -92,29 +92,14 @@ static void collect_body_float_names(VolatileArena& a, const AVec<StyleRec>& bod
                                      const SigInfo* sig, StrSet& out) {
   if (sig && sig->valid) {
     for (uint32_t i = 0u; i < sig->params.items.len; ++i) {
-      if (is_float_type(sig->params.items[i].val)) {
+      if (is_fp_operand_type(sig->params.items[i].val)) {
         out.add(a, sig->params.items[i].key);
       }
     }
   }
   for (uint32_t i = 0u; i < body.len; ++i) {
     if (body[i].removed() || body[i].blank()) continue;
-    Str c = body[i].code;
-    uint32_t p = 0u;
-    if (c.starts_with_c("float") && c.n > 5u && is_ws(c.p[5])) {
-      p = 5u;
-    } else if (c.starts_with_c("double") && c.n > 6u && is_ws(c.p[6])) {
-      p = 6u;
-    } else {
-      continue;
-    }
-    while (p < c.n && is_ws(c.p[p])) ++p;
-    if (p < c.n && is_ident_start(c.p[p])) {
-      uint32_t s = p;
-      ++p;
-      while (p < c.n && is_word(c.p[p])) ++p;
-      out.add(a, c.slice(s, p));
-    }
+    if (!visit_fp_declarators(body[i].code, [&](Str name) { return out.add(a, name); })) return;
   }
 }
 

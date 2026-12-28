@@ -9,6 +9,7 @@ import { dirname, extname, isAbsolute, posix, relative, resolve, sep } from 'nod
 import { fileURLToPath } from 'node:url';
 import { resolveUserscriptReleaseVersion } from './userscript-release-version.mjs';
 import { buildTilHub } from './build-til-hub.mjs';
+import { pinSandboxTemplateSources } from './sandbox-template-source.mjs';
 import { runImportRizinSigdb } from './import-rizin-sigdb.mjs';
 import { parseImportScriptsArguments } from './userscript-classic-imports.mjs';
 import { assertSafePublicationDirectory } from './userscript-publication.mjs';
@@ -97,8 +98,9 @@ export function boundGraphSourcePlugin({ rootDir = root, rewriteImportMeta = fal
         }
         const loader = graphLoaderForPath(absolute);
         let contents = sourceBytes;
-        if (loader === 'js' && (rewriteImportMeta || (stripInlineHexEngineWasm && logical === 'js/core/hex-engine-wasm.js'))) {
+        if (loader === 'js' && (logical === 'js/sandbox.js' || rewriteImportMeta || (stripInlineHexEngineWasm && logical === 'js/core/hex-engine-wasm.js'))) {
           let text = sourceBytes.toString('utf8');
+          if (logical === 'js/sandbox.js') text = pinSandboxTemplateSources(text);
           if (rewriteImportMeta && text.includes('import.meta.url')) {
             text = rewriteModuleUrl(text, logical);
           }

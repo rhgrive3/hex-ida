@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 
 import { idaStyleLines, idaStyleText, liftReexecutableLines, liftReexecutableText } from '../../js/decompiler/ida-style.js';
 import { formatCleanViewLines } from '../../js/decompiler/clean-view.js';
+import { rewritePointers } from '../../js/decompiler/ida-pointers.js';
 
 const body = (text) => idaStyleText(text).code;
 
@@ -1331,5 +1332,402 @@ test('REG-IDA-FNPTR-CAST-PARENS: a function pointer cast to an unknown return ty
       const call = code.split('\n').find((line) => line.includes('__ret_1 ='));
       assert.ok(call.replaceAll(' ', '').includes(`((${type})`.replaceAll(' ', '')), `${_engine}: ${call}`);
     }
+  }
+});
+
+test('readable comparison rewrites never turn a hex floating literal into decimal', () => {
+  // Authored comparison table. Values hit radix, signed exponent, no-dot,
+  // and length variants as well as normal decimal/hex-integer controls.
+  const input = [
+    'int comparison_fixture(float a1, double a2, unsigned a3)',
+    '{',
+    '    if (a1 < 0x1.25p+2f) return 1;',
+    '    if (a1 >= 0X1.8P-2F) return 2;',
+    '    if (a2 != 0x1p+2) return 3;',
+    '    if (a2 <= 0X1P-2) return 4;',
+    '    if (a1 == 3.125f) return 5;',
+    '    if (a2 > 1.25e+2) return 6;',
+    '    if (a2 < 0x1.p+2) return 7;',
+    '    if (a2 > 0xabc.defp+13) return 8;',
+    '    if (a1 == 0x.4p-2f) return 9;',
+    '    if (a2 == 0x2.0p0L) return 10;',
+    '    return a3 < 0x22;',
+    '}',
+  ].join('\n');
+  // Force nested tokenizer and formatting adapters off as well: this
+  // test must exercise JS even before the generated WASM is rebuilt.
+  const previous = globalThis.HEX_ENGINE;
+  globalThis.HEX_ENGINE = 'js';
+  let transformed, twice;
+  try {
+    transformed = liftReexecutableText(input, { _engine:'js' });
+    twice = liftReexecutableText(transformed.code, { _engine:'js' });
+  } finally {
+    if (previous === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = previous;
+  }
+  assert.equal(transformed.applied, true);
+  assert.equal(twice.code, transformed.code);
+  for (const literal of ['0x1.25p+2f', '0X1.8P-2F', '0x1p+2', '0X1P-2', '3.125f', '1.25e+2',
+    '0x1.p+2', '0xabc.defp+13', '0x.4p-2f', '0x2.0p0L']) {
+    assert.ok(transformed.code.includes(literal), 'the original full token should be preserved: ' + literal);
+  }
+  assert.match(transformed.code, /a3 < 34\b/);
+  const cc = ['clang','gcc'].find(bin => spawnSync(bin, ['--version'], { timeout:3000 }).status === 0);
+  assert.ok(cc, 'a local C compiler is required to validate emitted syntax');
+  const result = spawnSync(cc, ['-std=c11','-pedantic-errors','-fsyntax-only','-x','c','-'],
+    { input:transformed.code + '\n', encoding:'utf8', timeout:5000 });
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('REG-FP-DECL-LIST: a relational float test keeps its result for NaN whatever declares the operand', () => {
+  // !(b > a) and b <= a differ when either is NaN. The operand is typed by the
+  // second name of a declaration list, by an indexed initializer (what a second
+  // pass over styled output sees), by a float * element, or by a plain local.
+  const bodies = {
+    list: ['float v54, v55;', 'v54 = a1[5];', 'v55 = a1[6];', 'note(v54); note(v54); note(v55); note(v55);', 'if ( !(v55 > v54) ) {', 'note(1.0f);', '}'],
+    indexed: ['float v1 = a1[5], v2 = a1[6];', 'note(v1); note(v1); note(v2); note(v2);', 'if ( !(v2 > v1) ) {', 'note(1.0f);', '}'],
+    element: ['if ( !(a1[6] > a1[5]) ) {', 'note(1.0f);', '}'],
+    pointee: ['if ( !(*a2 >= a2[1]) ) {', 'note(1.0f);', '}'],
+    looped: ['float v1, v2;', 'int n;', 'n = 0;', 'while ( 1 ) {', 'v1 = a1[n];', 'v2 = a1[n + 1];', 'if ( !(v2 > v1) ) {', 'break;', '}', 'n = n + 1;', '}', 'note((float)n);'],
+  };
+  const cc = ['clang','gcc'].find(bin => spawnSync(bin, ['--version'], { timeout:3000 }).status === 0);
+  assert.ok(cc, 'a local C compiler is required to run the emitted comparisons');
+  const sources = [], calls = [];
+  const previous = globalThis.HEX_ENGINE;
+  try {
+    for (const engine of ['js', previous]) {
+      if (engine === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = engine;
+      for (const [name, lines] of Object.entries(bodies)) {
+        const text = `void fixture(float *a1, double *a2)\n{\n${lines.map((x) => '    ' + x).join('\n')}\n}`;
+        const styled = idaStyleText(text, engine === 'js' ? { _engine:'js' } : {});
+        assert.equal(styled.applied, true, name);
+        const id = `${name}_${engine === 'js' ? 'js' : 'auto'}`;
+        sources.push(text.replace('fixture', `raw_${id}`), styled.code.replace('fixture', `styled_${id}`));
+        calls.push(`check(raw_${id}, styled_${id})`);
+      }
+    }
+  } finally {
+    if (previous === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = previous;
+  }
+  const program = `#include <math.h>
+#include <string.h>
+static float seen[2][32]; static int count, side;
+static void note(float v) { if (count < 32) seen[side][count++] = v; }
+${sources.join('\n')}
+static int check(void (*raw)(float *, double *), void (*styled)(float *, double *)) {
+  static const float v[4] = { 0.0f, 1.0f, -1.0f, NAN };
+  for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) {
+    float a[8] = { 0, 1, 2, 3, 4, v[i], v[j], NAN }; double b[2] = { v[i], v[j] };
+    memset(seen, 0, sizeof seen);
+    side = 0; count = 0; raw(a, b); int n = count;
+    side = 1; count = 0; styled(a, b);
+    if (n != count || memcmp(seen[0], seen[1], sizeof seen[0])) return 1;
+  }
+  return 0;
+}
+int main(void) { return ${calls.map((c, i) => `(${c} ? ${i + 1} : 0)`).reduce((l, r) => `(${l} ?: ${r})`)}; }
+`;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-style-nan-'));
+  try {
+    const exe = path.join(dir, 'check');
+    const built = spawnSync(cc, ['-std=gnu11', '-w', '-O1', '-x', 'c', '-o', exe, '-', '-lm'], { input:program, encoding:'utf8' });
+    assert.equal(built.status, 0, built.stderr + program);
+    const ran = spawnSync(exe, [], { timeout:5000 });
+    assert.equal(ran.status, 0, `${calls[ran.status - 1]}\n${program}`);
+  } finally { fs.rmSync(dir, { recursive:true, force:true }); }
+});
+
+test('folding a braced false arm keeps an interior jump target even on a multi-statement line', () => {
+  const original = [
+    'int check(int x)', '{', '    if (x) goto target;', '    x += 1;',
+    '    if (1 == 0)', '    {', '        x += 4;', '        x += 3; target: return 8;', '    }',
+    '    else', '    {', '        x += 10;', '        x += 20;', '    }', '    return x;', '}',
+  ].join('\n');
+  const styled = idaStyleText(original, { _engine: 'js' }).code;
+  assert.match(styled, /\btarget\s*:/, 'a taken goto still owns this target');
+  const cc = ['cc', 'clang', 'gcc'].find(bin => spawnSync(bin, ['--version']).status === 0);
+  assert.ok(cc);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-layout-label-'));
+  try {
+    const exe = path.join(dir, 'check');
+    const program = styled + '\nint main(void){return check(0) != 31 || check(1) != 8;}\n';
+    const built = spawnSync(cc, ['-std=c11', '-x', 'c', '-', '-o', exe], { input: program, encoding:'utf8' });
+    assert.equal(built.status, 0, built.stderr);
+    assert.equal(spawnSync(exe, [], { timeout:3000 }).status, 0);
+  } finally { fs.rmSync(dir, { recursive:true, force:true }); }
+});
+
+test('JS styling preserves unordered compares through qualified and long double pointers', () => {
+  const previous = globalThis.HEX_ENGINE;
+  const variants = [
+    ['volatile float *', 'float'], ['float *const', 'float'], ['long double *', 'long double'],
+    ['float const *restrict', 'float'], ['const volatile long double *', 'long double'],
+    ['double volatile *const', 'double'], ['float *', 'float'], ['double long *', 'long double'],
+  ];
+  const functions = [], calls = [];
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    for (const [i, [param, scalar]] of variants.entries()) {
+      const name = 'case' + i;
+      const src = 'int ' + name + '(' + param + ' a1)\n{\n    if (!(a1[1] > a1[0])) return 2;\n    return 3;\n}';
+      const native = name + '_raw';
+      const r = idaStyleText(src, { _engine:'js' });
+      assert.ok(r.applied, param);
+      functions.push(src.replace(name, native), r.code);
+      calls.push('{ ' + scalar + ' a[3] = {NAN, 1, 2}; if (' + native + '(a) != ' + name + '(a) || '
+        + native + '(a+1) != ' + name + '(a+1)) return ' + (i+1) + '; }');
+    }
+  } finally {
+    if (previous === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = previous;
+  }
+  const cc = ['cc', 'clang', 'gcc'].find(bin => spawnSync(bin, ['--version']).status === 0);
+  assert.ok(cc);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-fp-qual-'));
+  try {
+    const exe = path.join(dir, 'check');
+    const program = '#include <math.h>\n' + functions.join('\n') + '\nint main(void){\n' + calls.join('\n') + '\nreturn 0;}\n';
+    const built = spawnSync(cc, ['-std=c11', '-O1', '-x', 'c', '-', '-o', exe], { input:program, encoding:'utf8' });
+    assert.equal(built.status, 0, built.stderr);
+    assert.equal(spawnSync(exe, [], { timeout:3000 }).status, 0);
+  } finally { fs.rmSync(dir, { recursive:true, force:true }); }
+});
+
+test('a braced false condition cannot widen the live scope or erase inline annotations', () => {
+  const src = [
+    'int local_scope(int x)', '{', '    if (1 == 0)', '    {',
+    '        x++; /* keep inline note */ x++;', '        x += 3;', '    }',
+    '    else', '    {', '        x++; int x = 8;', '        x++;', '    }', '    return x;', '}',
+  ].join('\n');
+  const result = idaStyleText(src, { _engine:'js' });
+  assert.ok(result.applied);
+  assert.match(result.code, /\/\* keep inline note \*\//);
+  const cc = ['cc', 'clang', 'gcc'].find(bin => spawnSync(bin, ['--version']).status === 0);
+  assert.ok(cc);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-layout-scope-'));
+  try {
+    const exe = path.join(dir, 'check');
+    const program = result.code + '\nint main(void){return local_scope(5) != 6 || local_scope(-1) != 0;}\n';
+    const built = spawnSync(cc, ['-std=c11', '-x','c','-', '-o',exe], { input:program, encoding:'utf8' });
+    assert.equal(built.status, 0, built.stderr);
+    assert.equal(spawnSync(exe, [], { timeout:3000 }).status, 0);
+  } finally { fs.rmSync(dir, { recursive:true, force:true }); }
+});
+
+test('splitting and reordering declarations does not give two registers to the wrong variable', () => {
+  const text = [
+    'int f(int val, int a)', '{', '    int p = val, base = a; // x0, x21',
+    '    base = g(3);', '    return base + p;', '}',
+  ].join('\n');
+  for (const options of [{}, { _engine:'js' }]) {
+    const out = idaStyleText(text, options);
+    assert.ok(out.applied);
+    // Keep the annotation only if the original owner/order still exists in one record.
+    const annotations = out.code.split('\n').filter(line => /\/\/\s*x0,\s*x21/.test(line));
+    assert.ok(annotations.every(line => /\bp\s*=\s*val\s*,\s*base\s*=\s*a\s*;/.test(line)), out.code);
+    assert.match(out.code, /return\b/);
+  }
+});
+
+test('folding a cast under a subscript leaves no parentheses around the pointer', () => {
+  const text = `void f(unsigned __int64 a1, unsigned __int64 t2)
+{
+    unsigned __int64 i, sum;
+    float t5, t7;
+    sum = t2;
+    i = 0;
+    t7 = 0.0f;
+loc_1:
+    t5 = ((float *)sum)[3];
+    if ( g(t5, t5) < 7 )
+    {
+        ++i;
+        sum = sum + 8;
+        t7 = t7 + t5;
+        goto loc_1;
+    }
+    ((float *)a1)[94] = *(float *)sum + t7;
+}`;
+  for (const options of [{}, { _engine:'js' }]) {
+    const code = idaStyleText(text, options).code;
+    assert.match(code, /float \*sum/);
+    assert.match(code, /t5 = sum\[3\]/);
+  }
+});
+
+test('subscript cast folding retains the call before a bracketed result', () => {
+  const variants = [
+    ['choose ((float *)sum)[3]', 9],
+    ['choose /* keep call annotation */ ((float *)sum)[3]', 9],
+    ['(*fp) ((float *)sum)[3]', 9],
+    ['table[0] ((float *)sum)[3]', 9],
+    ['((float *)sum)[3]', 4],
+  ];
+  const functions = [], calls = [];
+  for (const [i, [expr, expected]] of variants.entries()) {
+    const name = 'indexed_call_' + i;
+    const raw = ['void ' + name + '(unsigned __int64 a1, unsigned __int64 t2)', '{',
+      '    unsigned __int64 i, sum;', '    float t5, t7;',
+      '    sum = t2;', '    i = 0;', '    t7 = 0.0f;', 'loc_1:', '    t5 = ' + expr + ';',
+      '    if ( observe(t5, t5) < 7 )', '    {', '        ++i;',
+      '        sum = sum + 8;', '        t7 = t7 + t5;', '        goto loc_1;', '    }',
+      '    ((float *)a1)[94] = *(float *)sum + t7;', '}'].join('\n');
+    const recs = raw.split('\n').map(line => ({
+      code: line.trim(), indent: (line.length - line.trimStart().length) / 4, cmt:'', lits:[],
+    }));
+    const standalone = rewritePointers(recs, { _engine:'js' }) ?? recs;
+    const styled = idaStyleText(raw, { _engine:'js' });
+    assert.ok(styled.applied);
+    const paths = [standalone.map(r => r.code).join('\n'), styled.code];
+    for (const [k, code] of paths.entries()) {
+      if (i < variants.length-1) {
+        assert.match(code, /(?:choose|\(\*fp\)|table\[0\])(?:\s|\/\*[^*]*\*\/)*\(\s*sum\s*\)\s*\[3\]/, code);
+      } else {
+        assert.match(code, /t5\s*=\s*sum\[3\]/, code);
+      }
+      if (i === 1) assert.match(code, /\/\* keep call annotation \*\//);
+      const variant = name + '_' + k;
+      functions.push(code.replace(name, variant));
+      calls.push('observed = 0; ' + variant + '(out, in); if (observed != ' + expected + ') return ' + (i+1) + ';');
+    }
+  }
+  const cc = ['cc','clang','gcc'].find(bin => spawnSync(bin, ['--version']).status === 0);
+  assert.ok(cc);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-indexed-call-'));
+  try {
+    const exe = path.join(dir, 'check');
+    const program = '#include <stdint.h>\n#define __int64 long long\nstatic float observed, picked[]={6,7,8,9};\n'
+      + 'static float *choose(float *p) { (void)p; return picked; }\n'
+      + 'static float *(*fp)(float *) = choose, *(*table[])(float *) = {choose};\n'
+      + 'static int observe(float a, float b) { (void)b; observed=a; return 7; }\n'
+      + functions.join('\n') + '\nint main(void){float in[]={1,2,3,4},out[95]={0};\n' + calls.join('\n') + '\nreturn 0;}\n';
+    const built = spawnSync(cc, ['-std=gnu11','-O2','-x','c','-','-o',exe], { input:program, encoding:'utf8' });
+    assert.equal(built.status, 0, built.stderr);
+    assert.equal(spawnSync(exe, [], { timeout:3000 }).status, 0);
+  } finally { fs.rmSync(dir, { recursive:true, force:true }); }
+});
+
+
+test('typed subscript casts preserve direct and indirect call boundaries through comments', () => {
+  const variants = [
+    ['return ((float *)p)[3];', 4],
+    ['return((float *)p)[3];', 4],
+    ['return choose((float *)p)[3];', 9],
+    ['return choose ((float *)p)[3];', 9],
+    ['return choose /* note */ ((float *)p)[3];', 9],
+    ['return choose/**/((float *)p)[3];', 9],
+    ['return (*choose) ((float *)p)[3];', 9],
+    ['return (*choose) /* note */ ((float *)p)[3];', 9],
+    ['return choices[0] ((float *)p)[3];', 9],
+    ['return 0 || ((float *)p)[3];', 1],
+    ['return ((float *)p)[0] < ((float *)p)[1];', 1],
+    ['return n > ((float *)p)[1];', 1],
+    ['return (int)(*p) /* keep postfix */ ++;', 1, 2],
+    ['return café((float *)p)[3];', 9],
+    ['return 描画 ((float *)p)[3];', 9],
+  ];
+  const functions = [], checks = [];
+  for (const [i, [expr, expected, after = 1]] of variants.entries()) {
+    const name = 'typed_index_' + i;
+    const raw = ['float ' + name + '(float *p, int n)', '{', '    ' + expr, '}'].join('\n');
+    const recs = raw.split('\n').map(line => ({
+      code: line.trim(), indent: line.startsWith(' ') ? 1 : 0, cmt:'', lits:[],
+    }));
+    const standalone = rewritePointers(recs, { _engine:'js' }) ?? recs;
+    const previous = globalThis.HEX_ENGINE;
+    let styled;
+    try {
+      globalThis.HEX_ENGINE = 'js';
+      styled = idaStyleText(raw, { _engine:'js' });
+    } finally {
+      if (previous === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = previous;
+    }
+    assert.ok(styled.applied);
+    const paths = [standalone.map(r => r.code).join('\n'), styled.code];
+    for (const [k, code] of paths.entries()) {
+      if (i === 0 || i === 10) assert.match(code, /return p\[/, code);
+      if (i === 11) assert.match(code, /n\s*>\s*p\[1\]/, code);
+      if (expr.includes('/*')) assert.ok(code.includes(expr.match(/\/\*.*?\*\//)[0]), code);
+      const variant = name + '_' + k;
+      functions.push(code.replace(name, variant));
+      checks.push('p[0] = 1; if (' + variant + '(p, 4) != ' + expected + ' || p[0] != ' + after + ') return ' + (i+1) + ';');
+    }
+  }
+  const cc = ['cc','clang','gcc'].find(bin => spawnSync(bin, ['--version']).status === 0);
+  assert.ok(cc);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-typed-indexed-call-'));
+  try {
+    const exe = path.join(dir, 'check');
+    const program = 'static float locations[] = {6,7,8,9};\n'
+      + 'static float *target(float *p) { (void)p; return locations; }\n'
+      + 'static float *café(float *p) { return target(p); }\n'
+      + 'static float *描画(float *p) { return target(p); }\n'
+      + 'static float *(*choose)(float *) = target, *(*choices[])(float *) = {target};\n'
+      + functions.join('\n') + '\nint main(void){float p[]={1,2,3,4};\n' + checks.join('\n') + '\nreturn 0;}\n';
+    for (const level of ['-O0','-O2']) {
+      const built = spawnSync(cc, ['-std=c11',level,'-Werror=int-conversion','-x','c','-','-o',exe], { input:program, encoding:'utf8' });
+      assert.equal(built.status, 0, built.stderr);
+      assert.equal(spawnSync(exe, [], { timeout:3000 }).status, 0);
+    }
+  } finally { fs.rmSync(dir, { recursive:true, force:true }); }
+});
+
+test('REG-FP-ARRAY-FNPTR-AND-LDOUBLE: preserves NaN compares through array/fn-ptr and explicit casts on decimal long double', async () => {
+  const { isFloatOperandType, floatDeclaratorNames } = await import('../../js/decompiler/ida-structure.js');
+  const { tidyExpressions } = await import('../../js/decompiler/ida-expr.js');
+  for (const t of ['float[4]', 'double[]', 'float (*)[4]', 'float (*)(int)', 'double (*[2])(void)']) {
+    assert.equal(isFloatOperandType(t), true, `expected float operand type: ${t}`);
+  }
+  assert.deepEqual(floatDeclaratorNames('double (*row)[4];'), ['row']);
+  assert.deepEqual(floatDeclaratorNames('float (*fp)(void);'), ['fp']);
+  assert.deepEqual(floatDeclaratorNames('float (*fns[2])(int);'), ['fns']);
+  assert.deepEqual(floatDeclaratorNames('const double (* const p)(float);'), ['p']);
+
+  const styled = idaStyleText([
+    'int f(double (*row)[4], float (*fp)(int), float (*fns[2])(int), int i, float x) {',
+    '  if (!(row[0][1] > (double)x)) return 1;',
+    '  if (!(fp(i) > 0.0f)) return 2;',
+    '  if (!(fns[i](i) <= x)) return 3;',
+    '  return 0;',
+    '}',
+  ].join('\n'), { useWasm: false });
+  assert.match(styled.code, /!\s*\(\s*row\[0\]\[1\]\s*>\s*\(double\)x\s*\)/);
+  assert.match(styled.code, /!\s*\(\s*fp\(i\)\s*>\s*0\.0f\s*\)/);
+  assert.match(styled.code, /!\s*\(\s*fns\[i\]\(i\)\s*<=\s*x\s*\)/);
+
+  for (const lit of ['1.0L', '1.1L', '0.1l', '1e5L']) {
+    const recs = [{ kind: 'stmt', code: `return (double)${lit} == ${lit};`, removed: false, blank: false }];
+    tidyExpressions({ recs, declRecs: [], params: new Map(), ret: 'int', sigRec: { code: 'int f(void)' }, useWasm: false });
+    assert.equal(recs[0].code, `return (double)${lit} == ${lit};`, `cast stripped for ${lit}`);
+  }
+});
+
+test('#10223: negated FP pointer comparisons with integer bounds preserve unordered results', () => {
+  // NaN makes !(x > 0) true but x <= 0 false. No other float operand
+  // should be necessary for the parameter to protect the comparison.
+  const previous = globalThis.HEX_ENGINE;
+  try {
+    for (const engine of ['js', 'wasm']) {
+      globalThis.HEX_ENGINE = engine;
+      for (const type of ['double', 'int']) {
+        const styled = idaStyleText([
+          `int f(${type} (*row)[4], ${type}(* const fp)(int), ${type} (*fns[2])(int), ${type} values[], int i) {`,
+          '  if (!(row[0][1] > 0)) return 1;',
+          '  if (!(fp(i) > 0)) return 2;',
+          '  if (!(fns[i](i) > 0)) return 3;',
+          '  if (!(values[i] > 0)) return 4;',
+          '  return 0;',
+          '}',
+        ].join('\n'), { _engine: engine });
+        assert.equal(styled.applied, true);
+        const compact = styled.code.replace(/\s/g, '');
+        for (const operand of ['row[0][1]', 'fp(i)', 'fns[i](i)', 'values[i]']) {
+          const expected = type === 'int' ? `${operand}<=0` : `!(${operand}>0)`;
+          assert.ok(compact.includes(expected), `${engine}: ${styled.code}`);
+        }
+      }
+    }
+  } finally {
+    if (previous === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = previous;
   }
 });

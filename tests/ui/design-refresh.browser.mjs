@@ -1161,11 +1161,16 @@ if (!pw) {
         await page.evaluate(() => {
           const a = window.__app;
           a.savedDiff = a.getBinaryDiff;
-          const side = (address, name) => ({ address, name });
+          const side = (address, name, hash) => hash ? {
+            address:BigInt(address), name, size:77, architecture:'x86_64', schema:'hex.function-fingerprint',
+            version:4, evidenceProfile:'canonical-code-evidence/v4', evidenceCompleteness:'complete', exactBytesHash:hash,
+          } : { address, name };
           a.getBinaryDiff = () => ({ completeness:{ complete:false }, changes:[
             { changeType:'unresolved', before:side(10, 'add3') }, { changeType:'unresolved', after:side(20, 'add3') },
             { changeType:'unresolved', before:side(30, 'same') }, { changeType:'unresolved', after:side(40, 'same') },
             { changeType:'unresolved', after:side(50, 'same') },
+            { changeType:'unresolved', before:side(0x401000, 'seed', '686f5e08a3608187') },
+            { changeType:'unresolved', after:side(0x401000, 'seed', '13eb38e8d187aefe') },
             { changeType:'moved', before:side(60, 'sum'), after:side(70, 'sum'), confidence:1 },
           ] });
         });
@@ -1178,14 +1183,20 @@ if (!pw) {
           const summary = page.locator('.ui-diff-unresolved summary');
           assert.equal(await summary.evaluate(n => getComputedStyle(n).listStyleType), 'none');
           await summary.click();
-          await rows.nth(4).waitFor();
-          assert.match(await page.locator('.ui-diff-unresolved .ui-sub').first().innerText(), /5件を4行/);
-          assert.equal(await rows.count(), 5);
+          await rows.nth(5).waitFor();
+          assert.match(await page.locator('.ui-diff-unresolved .ui-sub').first().innerText(), /7件を5行/);
+          assert.equal(await rows.count(), 6);
           const pair = rows.filter({ hasText:'add3' });
           assert.match(await pair.innerText(), /0x0*A → 0x0*14/i);
           await pair.click();
           await page.locator('.ui-diff-pair').waitFor();
           assert.equal(await page.locator('.ui-diff-pair > div').count(), 2);
+          await page.locator('.sheet:not(.parked) .sheet-done').click();
+          const seed = rows.filter({ hasText:'seed' });
+          assert.match(await seed.innerText(), /同じ範囲のバイト列に差あり/);
+          assert.equal(await rows.filter({ hasText:'同じ範囲のバイト列に差あり' }).count(), 1);
+          await seed.click();
+          await page.getByText('このアドレス範囲のバイト列は異なります。同じ関数かどうかは未確定です。', {exact:true}).waitFor();
           await page.locator('.sheet:not(.parked) .sheet-done').click();
         } finally {
           await page.evaluate(() => { const a = window.__app; a.getBinaryDiff = a.savedDiff; delete a.savedDiff; });

@@ -185,11 +185,14 @@ async function parseImage(file, sliceIndex) {
       const vmsize = dv.getBigUint64(p + 32, true);
       const fileoff = dv.getBigUint64(p + 40, true);
       const filesize = dv.getBigUint64(p + 48, true);
+      const maxprot = dv.getUint32(p + 56, true);
+      const initprot = dv.getUint32(p + 60, true);
       const nsects = dv.getUint32(p + 64, true);
+      const segFlags = dv.getUint32(p + 68, true);
       const segIndex = segments.length;
       const validFileRange = fileoff <= sliceSize && filesize <= sliceSize - fileoff;
       const validVmRange = validMachOVmRange(vmaddr, vmsize);
-      segments.push({ name, vmaddr, vmsize, fileoff, filesize, validFileRange, validVmRange });
+      segments.push({ name, vmaddr, vmsize, fileoff, filesize, maxprot, initprot, flags: segFlags, validFileRange, validVmRange });
       let q = p + 72;
       for (let si = 0; si < nsects && q + 80 <= p + size; si++, q += 80) {
         const section = ascii(raw, q, 16);
@@ -200,7 +203,7 @@ async function parseImage(file, sliceIndex) {
         const reserved2 = dv.getUint32(q + 72, true);
         const stubSize = BigInt(reserved2);
         const segment = segments[segIndex];
-        sections.push({ segment: name, section, addr, size: secSize, segIndex, offset });
+        sections.push({ segment: name, section, addr, size: secSize, segIndex, offset, segFlags, initprot, maxprot });
         if ((flags & 0xff) === S_SYMBOL_STUBS && secSize > 0n &&
             reserved2 >= 8 && reserved2 % 4 === 0 &&
             stubSize <= secSize && secSize % stubSize === 0n &&

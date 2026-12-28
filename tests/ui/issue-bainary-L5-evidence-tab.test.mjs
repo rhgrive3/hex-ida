@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { installCanonicalProductEvidence } from '../../js/ui/product-evidence-hardened.js';
+import { AnalysisQueryAPI, createAppAnalysisQueryAdapter } from '../../js/analysis/query/index.js';
+import { SymbolIndex } from '../../js/symbols.js';
 
 class MiniClassList {
   constructor(el) { this.el = el; this.set = new Set(); }
@@ -315,3 +317,115 @@ for (const [lang, reason, rows] of [
     view.dispose();
   });
 }
+
+const fixtureAddress = 0x1000n;
+const inferenceTitle = 'Function name inferred by signature matching';
+
+function mountNameEvidence(symbols, getEvidence) {
+  setupDom('en');
+  const store = { get: k => k === 'fileInfo' ? { binaryId:'fixture-signature-evidence' } : null };
+  const analysisQueries = new AnalysisQueryAPI(createAppAnalysisQueryAdapter({ store, symbols, getEvidence }));
+  const app = {
+    store,
+    analysisQueries,
+    symbols: {
+      nameAt: address => symbols.nameAt(address), // shared navigation label, not evidence
+      nameEvidence() { assert.fail('Evidence rendering must not read live symbol provenance'); },
+    },
+  };
+  const router = { onRoute:() => ({}), navigate:() => true };
+  installCanonicalProductEvidence(app, { router, actions:null });
+  const view = router.onRoute({
+    route:{ id:'function' }, params:{ address:'4096', tab:'evidence' }, fullPath:'/function/4096/evidence',
+  }, {});
+  return { analysisQueries, view };
+}
+
+for (const [source, libraryName, upstream] of [
+  ['hexsig', 'Fixture Library', null],
+  ['hexsig-masked', 'Masked Fixture Library', [{ id:'fixture-call', detail:'Reference from caller', verdict:'confirmed' }]],
+  ['hexsig-struct', null, []],
+]) {
+  test('snapshot Evidence renders one unverified signature suggestion: ' + source, async () => {
+    const symbols = new SymbolIndex();
+    assert.equal(symbols.addNames([{ addr:fixtureAddress, name:'fixture_symbol' }], {
+      source, confirmed:false, confidence:1, libName:libraryName,
+      // Conflicting metadata must not promote an inferred name to verified.
+      verdict:'confirmed',
+    }), 1);
+    const { analysisQueries, view } = mountNameEvidence(symbols, async () => upstream);
+    const snapshot = await analysisQueries.snapshot();
+    const result = await analysisQueries.evidence(snapshot, { functionId:fixtureAddress }, { offset:0, limit:1 });
+    const [name] = result.value;
+    assert.deepEqual(name.nameInference, { method:'signature-match', libraryName });
+    assert.equal(name.kind, 'function-name');
+    assert.equal(name.verdict, 'unverified');
+    assert.equal(name.detail, 'fixture_symbol');
+    assert.ok(Object.isFrozen(name.nameInference));
+
+    await new Promise(resolve => setImmediate(resolve));
+    const panel = view.root.querySelector('.ui-workspace-content');
+    assert.equal(panel.textContent.split(inferenceTitle).length, 2);
+    assert.match(panel.textContent, /fixture_symbol/);
+    assert.equal(panel.querySelector('.ui-empty-state'), null);
+    if (libraryName) assert.ok(panel.textContent.includes(libraryName));
+    assert.equal(panel.querySelector('.evidence-badge').dataset.evidence, 'unverified');
+    if (upstream?.length) assert.match(panel.textContent, /Reference from caller/);
+    view.dispose();
+  });
+}
+
+test('snapshot Evidence does not attribute a separate engine row or user rename to a signature match', async () => {
+  const symbols = new SymbolIndex();
+  symbols.addNames([{ addr:fixtureAddress, name:'replaced_guess' }], {
+    source:'hexsig', confirmed:false, libName:'Old Guess Library',
+  });
+  symbols.rename(fixtureAddress, 'user_fixture_name');
+  const { analysisQueries, view } = mountNameEvidence(symbols, async () => [
+    { id:'metadata-lookalike', kind:'function-name', source:'hexsig', detail:'Independent evidence', verdict:'confirmed',
+      nameInference:{ method:'signature-match', libraryName:'Untrusted provider field' } },
+  ]);
+  const snapshot = await analysisQueries.snapshot();
+  const result = await analysisQueries.evidence(snapshot, { functionId:fixtureAddress });
+  assert.ok(result.value.every(row => row.nameInference == null));
+  assert.equal(result.value[0].source, 'user');
+  assert.equal(result.value[1].verdict, 'confirmed');
+
+  await new Promise(resolve => setImmediate(resolve));
+  const panel = view.root.querySelector('.ui-workspace-content');
+  assert.match(panel.textContent, /user_fixture_name/);
+  assert.match(panel.textContent, /Independent evidence/);
+  assert.ok(!panel.textContent.includes(inferenceTitle));
+  assert.ok(!panel.textContent.includes('Old Guess Library'));
+  assert.ok(!panel.textContent.includes('Untrusted provider field'));
+  view.dispose();
+});
+
+test('Evidence retries a stale snapshot and displays newly arrived name and analysis evidence together', async () => {
+  const symbols = new SymbolIndex();
+  let signalStarted, releaseOld;
+  const started = new Promise(resolve => { signalStarted = resolve; });
+  const firstResult = new Promise(resolve => { releaseOld = resolve; });
+  let calls = 0;
+  const { view } = mountNameEvidence(symbols, async () => {
+    if (++calls === 1) {
+      signalStarted();
+      await firstResult;
+      return [{ id:'obsolete', detail:'Obsolete result' }];
+    }
+    return [{ id:'fresh', detail:'New call evidence', verdict:'supported' }];
+  });
+  await started;
+  symbols.addNames([{ addr:fixtureAddress, name:'arrived_guess' }], {
+    source:'hexsig', confirmed:false, libName:'New Fixture Library',
+  });
+  releaseOld();
+  await new Promise(resolve => setImmediate(resolve));
+  const panel = view.root.querySelector('.ui-workspace-content');
+  assert.equal(calls, 2, 'one stale query and one fresh query');
+  assert.equal(panel.textContent.split(inferenceTitle).length, 2);
+  assert.match(panel.textContent, /New Fixture Library/);
+  assert.match(panel.textContent, /New call evidence/);
+  assert.doesNotMatch(panel.textContent, /Obsolete result/);
+  view.dispose();
+});

@@ -1,3 +1,4 @@
+import { decompileSemantic } from '../../../js/decompiler/semantic-core.js';
 import { enhanceSemanticDecompilation } from '../../../js/decompiler/pipeline.js';
 import { enhanceSemanticDecompilation as enhanceCore } from '../../../js/decompiler/pipeline-core.js';
 import { expr, sourceOf } from '../../../js/decompiler/ast/nodes.js';
@@ -73,6 +74,7 @@ export function consumerFixture({ load = false, branch = false, bindingBudget = 
   if (branch) {
     ret.block = 1; elseRet.block = 2;
     condition.target = elseRet.address;
+    condition.extra.targetBlock = 2;
     blocks[0] = { index:0, startRow:0, endRow:condition.row, succ:[1, 2], insts:instructions.slice(0, condition.row + 1) };
     blocks.push({ index:1, startRow:ret.row, endRow:ret.row, pred:[0], succ:[], insts:[ret] },
       { index:2, startRow:elseRet.row, endRow:elseRet.row, pred:[0], succ:[], insts:[elseRet] });
@@ -83,11 +85,13 @@ export function consumerFixture({ load = false, branch = false, bindingBudget = 
     lines:[store, unrelated, condition, ret, elseRet].filter(Boolean).map(inst => ({ kind:inst.op === 'cbr' ? 'ctrl' : 'stmt', indent:1,
       text:inst.op === 'ret' ? 'return old;' : inst.op === 'cbr' ? 'if (old) goto loc_taken;' : 'old = value;', row:inst.row, addr:inst.address })),
     warnings:[], evidence:[], coverage:{ mode:'structured' }, summary:'' };
-  const enhanced = enhanceSemanticDecompilation(result, { calls:[] }, { deterministicTransforms:true,
-    renderProvenanceBindingBudget:bindingBudget,
-    ...(locationText == null ? {} : { symbolFor:address => address === 0x2000n ? locationText : null }) });
+  const model = { name:'expression_consumers', instructions, calls:[] };
+  const options = { ir, deterministicTransforms:true, renderProvenanceBindingBudget:bindingBudget,
+    ...(locationText == null ? {} : { symbolFor:address => address === 0x2000n ? locationText : null }) };
+  // A real branch cannot inherit authority from a handwritten C statement.
+  const enhanced = enhanceSemanticDecompilation(branch ? decompileSemantic(model, options) : result, model, options);
   if (!enhanced.rewriteProof.some(record => record.rule === 'add-zero-right')) throw new Error('fixture did not exercise the actual RewriteEngine');
-  return { enhanced, ir, input, zero, sum, add, store, unrelated, ret };
+  return { enhanced, ir, input, zero, sum, add, store, unrelated, ret, condition, elseRet };
 }
 
 export function proofOnlySpillFixture({ committed = true, duplicate = false } = {}) {

@@ -1281,6 +1281,13 @@ function finalizeTreeNodes(allNodes, allParents, preSortedUnclassNode) {
 }
 
 export function buildVirtualFolderTree(opts = {}) {
+  const steps = buildVirtualFolderTreeSteps(opts);
+  let step = steps.next();
+  while (!step.done) step = steps.next();
+  return step.value;
+}
+
+export function* buildVirtualFolderTreeSteps(opts = {}) {
   const t0 = typeof performance !== 'undefined' && typeof performance.now === 'function'
     ? performance.now()
     : Date.now();
@@ -1777,6 +1784,7 @@ export function buildVirtualFolderTree(opts = {}) {
     };
 
     let autoResolver;
+    yield;
     if (auto) {
       autoResolver = auto.bindFolders(methodsByFn, hierarchy,
         (fnVa, id, shared) => {
@@ -1874,6 +1882,7 @@ export function buildVirtualFolderTree(opts = {}) {
       }
     }
 
+    yield;
     if (auto) auto.bindClasses(um.classes, 0, methodsByFn.size, hierarchy, publishClass);
     else if (Array.isArray(um.classes)) {
       const skipClassMethods = methodsByFn.size >= 64;
@@ -1992,6 +2001,7 @@ export function buildVirtualFolderTree(opts = {}) {
         }
       }
 
+      yield;
       if (auto) auto.bindClasses(rtti.classes, 1, byFn.size, hierarchy, publishClass, 'cpp');
       else if (Array.isArray(rtti.classes)) {
         const hasByFn = byFn.size > 0;
@@ -2078,9 +2088,10 @@ export function buildVirtualFolderTree(opts = {}) {
   }
 
   let preSortedUnclassNode = null;
+  yield;
   if (auto) {
     const events = [], counts = new Uint32Array(6);
-    const ordered = auto.place({
+    const ordered = yield* auto.placeSteps({
       addrSet: pending, stringsMap, apisMap, graph: o.callgraph, callers: callersByCallee, hasCallgraphEdges,
       patterns: ROLE_PATTERNS, directories: SOURCE_PATH_GENERIC_DIRS, read: extractTextList,
       folders: functionToFolderId, state: treeState, hierarchy, events, counts,
@@ -2628,6 +2639,7 @@ export function buildVirtualFolderTree(opts = {}) {
   // Because parents are always created before children in allNodes, iterating backwards
   // sorts functionAddrs & childFolderIds (skipping already-sorted arrays) and rolls up
   // recursive functionCount in O(N) with zero auxiliary DFS structures.
+  yield;
   if (auto) auto.finish(allNodes, allParents, preSortedUnclassNode);
   else finalizeTreeNodes(allNodes, allParents, preSortedUnclassNode);
 

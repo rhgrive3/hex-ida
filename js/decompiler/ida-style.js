@@ -74,7 +74,7 @@ import { knownCallSignature } from './call-prototypes.js';
 // Integration import slots (1 line per lane):
 import * as idaPointersMod from './ida-pointers.js';
 const { rewritePointers } = idaPointersMod;
-import { structureLoops } from './ida-structure.js';
+import { floatDeclaratorNames, isFloatOperandType, structureLoops } from './ida-structure.js';
 import { annotateNames } from './ida-names.js';
 import { polishLayout, looksLikeDeclarationStmt } from './ida-layout.js';
 import { idaStyleCoreWasm, NativeStyleDeclined } from './ida-style-wasm-bridge.js';
@@ -397,6 +397,8 @@ function dropRedundantParens(code) {
       const before = s.slice(0, i).replace(/\s+$/, '');
       const prev = before.slice(-1);
       const afterText = s.slice(close + 1).replace(/^\s+/, '');
+      // A raw or masked inline comment can be followed by any postfix token.
+      const postfixOrOpaque = /^(?:[([.]|->|\+\+|--|\/[/*]|__hexlit\d+__)/.test(afterText);
       // GNU `__attribute__((...))` / `__attribute((...))` requires double parens.
       if (prev === '(' && /(?:^|[^A-Za-z0-9_])__attribute__?$/.test(before.slice(0, -1).replace(/\s+$/, ''))) continue;
       // `f(a, (e), b)` / `if ((e))`: a group delimited by `(`/`,` and `,`/`)` never needs parens
@@ -428,7 +430,7 @@ function dropRedundantParens(code) {
         return open >= 0 && isTypeName(before.slice(open + 1, -1)) && matchParen(before, open) === before.length - 1;
       })();
       // `(T)((U)e)` -> `(T)(U)e`: a cast operand may itself be any unary expression
-      if (castPrev && isUnaryExpr(inner) && !/^[-+]/.test(inner) && !/^(?:[([.]|->|\+\+|--)/.test(afterText)) {
+      if (castPrev && isUnaryExpr(inner) && !/^[-+]/.test(inner) && !postfixOrOpaque) {
         s = s.slice(0, i) + inner + s.slice(close + 1);
         changed = true;
         break;
@@ -438,7 +440,7 @@ function dropRedundantParens(code) {
       if (unaryInner) {
         const prevOk = !prev || (/[=,(!~*+\-/%&|^<>?:\[]/.test(prev) && !(/[-+]/.test(prev) && /^[-+]/.test(inner)) && !(prev === '&' && !/&&$/.test(before)))
           || /(?:^|[^A-Za-z0-9_])return$/.test(before);
-        const afterOk = !/^(?:[([.]|->|\+\+|--)/.test(afterText);
+        const afterOk = !postfixOrOpaque;
         if (prevOk && afterOk) {
           s = s.slice(0, i) + inner + s.slice(close + 1);
           changed = true;
@@ -831,7 +833,18 @@ function parseSignature(code) {
         params.set(pm[2], normType(pm[1]));
       } else {
         const wm = WRAPPED_PARAM_RE.exec(pt);
-        if (wm) params.set(wm[2], normType(wm[1]));
+        if (wm) {
+          params.set(wm[2], normType(wm[1]));
+        } else {
+          // #10223: float (*fp)(int) and double (*row)[4] end in a
+          // suffix. Keep their type so !(fp(i) > 0) stays true for NaN
+          // (tests/decompiler/ida-style.test.mjs, negated FP pointers).
+          const [id] = floatDeclaratorNames(pt);
+          if (id) {
+            const type = normType(pt.replace(new RegExp(`\\b${id}\\b`), ''));
+            if (isFloatOperandType(type)) params.set(id, type);
+          }
+        }
       }
     }
   }
@@ -941,14 +954,21 @@ function expandOneLiners(body) {
 }
 
 /** Splits `T a = 0, b = 0;` declarations into one record each. */
-function splitDeclarations(body, isDeclRec) {
+function splitDeclarations(body, isDeclRec, bodyIndent) {
   const out = [];
   for (const r of body) {
-    if (!isDeclRec(r)) { out.push(r); continue; }
+    if (r.blank || r.removed || r.indent !== bodyIndent) { out.push(r); continue; }
     const m = /^((?:(?:const|unsigned|signed|struct|union|enum)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+(?:int|long|char|short|__int\d+))*)\s+([^;]+);$/.exec(r.code);
-    if (!m || /[[{]/.test(m[2])) { out.push(r); continue; }
+    // REG-SPLIT-INDEXED-INIT (#10223): indexed initializers split as well; array
+    // declarators fail the per-part name check below.
+    if (!m || m[2].includes('{')) { out.push(r); continue; }
+    // REG-SPLIT-UNTAGGED-DECL (#10223): plain-text input has no decl kind and
+    // parseDecl accepts a single declarator, so go by the leading type name.
+    if (!isDeclRec(r) && !isTypeName(m[1])) { out.push(r); continue; }
     const parts = splitTop(m[2], ',').map((p) => p.trim());
     if (parts.length < 2 || !parts.every((p) => /^(?:\*+\s*)?[A-Za-z_][A-Za-z0-9_]*(?:\s*=\s*[^\r\n]+)?$/.test(p))) { out.push(r); continue; }
+    // The line's location list does not carry per-declarator provenance.
+    // Attaching it to any one split row can mislabel registers after regrouping.
     for (const p of parts) out.push(makeRec(r.src, r.indent, `${m[1]} ${p};`, r.lits, '', { kind: 'decl' }));
   }
   return out;
@@ -1044,6 +1064,15 @@ function innerHasFloatLiteralOrType(inner) {
   }
   return false;
 }
+// REG-FP-ELEMENT-NEGATION (#10223): parameters and locals whose value, element or
+// pointee is float / double. A relational test on one may be false for NaN both ways.
+function floatOperandNames(sig, recs) {
+  const names = new Set();
+  for (const [name, type] of sig?.params ?? []) if (isFloatOperandType(type)) names.add(name);
+  for (const r of recs) if (!r.blank && !r.removed) for (const name of floatDeclaratorNames(r.code)) names.add(name);
+  return names;
+}
+
 /** `!(a >= b)` -> `a < b` for integer comparisons (parity with ida_passes_wasm.cpp:1137-1235). */
 function simplifyNegations(code, isFloatName) {
   if (!code.includes('!(')) return code;
@@ -1121,7 +1150,9 @@ function simplifyNegations(code, isFloatName) {
         }
       }
       if (lowerPrec || opCount !== 1 || !invOp) continue;
-      if (identsOf(inner).some(isFloatName) || innerHasFloatLiteralOrType(inner)) continue;
+      // == and != stay exact complements for NaN; only < <= > >= do not.
+      if (invOp !== '==' && invOp !== '!=' &&
+          (identsOf(inner).some(isFloatName) || innerHasFloatLiteralOrType(inner))) continue;
       const lhs = inner.slice(0, opK).trim();
       const rhs = inner.slice(opK + opLen).trim();
       if (!lhs || !rhs) continue;
@@ -1279,7 +1310,8 @@ function simplifyExpr(code, ctx) {
     }
     // small hex constants in comparisons read better in decimal
     if (s.includes(' 0x') || s.includes(' 0X')) {
-      s = s.replace(/([<>]=?|[=!]=) 0[xX]([0-9A-Fa-f]{1,2})\b(?![uUlL])/g, (all, op, hex) => `${op} ${parseInt(hex, 16)}`);
+      // The radix point can continue a C99 hex float (0x1.25p+2f).
+      s = s.replace(/([<>]=?|[=!]=) 0[xX]([0-9A-Fa-f]{1,2})\b(?![.uUlL])/g, (all, op, hex) => `${op} ${parseInt(hex, 16)}`);
     }
     // (A)(B)x with width(A) <= width(B) -> (A)x
     if (hasParen && s.includes(')')) {
@@ -1363,7 +1395,7 @@ function simplifyExpr(code, ctx) {
     s = s.replace(RE_SIGNBIT_64,
       (all, a, op) => (ctx.widthOf(a) === 64 ? `(int64_t)${a} ${op === '!=' ? '<' : '>='} 0` : all));
   }
-  s = simplifyNegations(s, ctx.isFloatName);
+  s = simplifyNegations(s, ctx.isFloatOperand ?? ctx.isFloatName);
   return s;
 }
 
@@ -4457,7 +4489,7 @@ function idaStyleCore(lines, options, plan = null) {
   // 2. one-liners, declarations and NEON loops
   body = expandOneLiners(expandOneLiners(body));
   const isDeclRec = (r) => !r.blank && r.indent === bodyIndent && (r.kind === 'decl' || parseDecl(r.code) != null) && !/^return\b/.test(r.code);
-  body = splitDeclarations(body, isDeclRec);
+  body = splitDeclarations(body, isDeclRec, bodyIndent);
   body = demoteAliasedStackSlots(body, bodyIndent);
   if (!reexecutable) {
     const expanded = [];
@@ -4471,9 +4503,10 @@ function idaStyleCore(lines, options, plan = null) {
 
   // the decompiler's state-machine fallback back to if / while / do
   if (options.structure !== false) {
+    const floatsSm = floatOperandNames(sig, body);
     const structured = structureStateMachine(body, bodyIndent, {
       makeRec,
-      negate: tagStdSimplifyNegate((cond) => simplifyNegations(`!(${cond})`, (n) => FLOAT_TYPES.has(sig.params.get(n) ?? '') || /^[dsqhb]\d+$/.test(n))),
+      negate: tagStdSimplifyNegate((cond) => simplifyNegations(`!(${cond})`, (n) => floatsSm.has(n) || /^[dsqhb]\d+$/.test(n))),
       sig,
       isVoid: sig.ret === 'void',
       _engine: options._engine,
@@ -4482,14 +4515,7 @@ function idaStyleCore(lines, options, plan = null) {
   }
   // §3 Stage 1 (L1 -> L4): loop structuring hook (bails cleanly on null)
   if (options.structure !== false && !overBudget()) {
-    const floatsL4 = new Set();
-    if (sig?.params) {
-      for (const [pn, pt] of sig.params) if (FLOAT_TYPES.has(pt)) floatsL4.add(pn);
-    }
-    for (const r of body) {
-      const fm = /^(?:float|double)\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(r.code);
-      if (fm) floatsL4.add(fm[1]);
-    }
+    const floatsL4 = floatOperandNames(sig, body);
     const looped = runStageHook(options, 'structureLoops', {
       body,
       recs: body,
@@ -4513,14 +4539,7 @@ function idaStyleCore(lines, options, plan = null) {
     if (unguarded) {
       body = unguarded;
       if (options.structure !== false && body.length <= 2000 && !overBudget()) {
-        const floatsPostDrop = new Set();
-        if (sig?.params) {
-          for (const [pn, pt] of sig.params) if (FLOAT_TYPES.has(pt)) floatsPostDrop.add(pn);
-        }
-        for (const r of body) {
-          const fm = /^(?:float|double)\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(r.code);
-          if (fm) floatsPostDrop.add(fm[1]);
-        }
+        const floatsPostDrop = floatOperandNames(sig, body);
         const loopedPostDrop = runStageHook(options, 'structureLoops', {
           body,
           recs: body,
@@ -4567,14 +4586,7 @@ function idaStyleCore(lines, options, plan = null) {
           if (hasGotoRem && hasLabelRem) break;
         }
         if (hasGotoRem && hasLabelRem) {
-          const floatsPostPromote = new Set();
-          if (sig?.params) {
-            for (const [pn, pt] of sig.params) if (FLOAT_TYPES.has(pt)) floatsPostPromote.add(pn);
-          }
-          for (const r of body) {
-            const fm = /^(?:float|double)\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(r.code);
-            if (fm) floatsPostPromote.add(fm[1]);
-          }
+          const floatsPostPromote = floatOperandNames(sig, body);
           const loopedPostPromote = runStageHook(options, 'structureLoops', {
             body,
             recs: body,
@@ -4655,6 +4667,7 @@ function idaStyleCore(lines, options, plan = null) {
     ret: sig.ret,
     reexecutable,
     isFloatName,
+    isFloatOperand: (n) => !shadowedDeclNames.has(n) && isFloatOperandType(types.get(n)),
     isIntegerAtom: (a) => LITERAL_RE.test(a) || (!shadowedDeclNames.has(a) && intInfo(types.get(a)) != null),
     widthOf: (a) => (shadowedDeclNames.has(a) ? null : (intInfo(types.get(a))?.w ?? null)),
   };
@@ -6020,6 +6033,7 @@ function idaStyleCore(lines, options, plan = null) {
         ? new Map([...now.params].filter(([k]) => !shadowedDeclNames.has(k)))
         : now.params;
       tidyExpressions({
+        useWasm: options.useWasm !== false,
         globalTypes: options.globalTypes ?? null,
         recs: live(),
         declRecs: [...decls.values()].filter((d) => !d.removed).map((d) => d.rec),
@@ -6042,14 +6056,7 @@ function idaStyleCore(lines, options, plan = null) {
       if (hasGotoPostTidy && hasLabelPostTidy) break;
     }
     if (hasGotoPostTidy && hasLabelPostTidy && !overBudget()) {
-      const floatsPostTidy = new Set();
-      if (sig?.params) {
-        for (const [pn, pt] of sig.params) if (FLOAT_TYPES.has(pt)) floatsPostTidy.add(pn);
-      }
-      for (const r of body) {
-        const fm = /^(?:float|double)\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(r.code);
-        if (fm) floatsPostTidy.add(fm[1]);
-      }
+      const floatsPostTidy = floatOperandNames(sig, body);
       const loopedPostTidy = runStageHook(options, 'structureLoops', {
         body,
         recs: body,
@@ -6309,6 +6316,7 @@ function idaStyleCore(lines, options, plan = null) {
       types: postTypes,
       ret: postSig?.ret ?? sig.ret,
       isFloatName: (n) => !shadowedDeclNames.has(n) && FLOAT_TYPES.has(postTypes.get(n) ?? ''),
+      isFloatOperand: (n) => !shadowedDeclNames.has(n) && isFloatOperandType(postTypes.get(n)),
       isIntegerAtom: (a) => LITERAL_RE.test(a) || (!shadowedDeclNames.has(a) && intInfo(postTypes.get(a)) != null),
       widthOf: (a) => (shadowedDeclNames.has(a) ? null : (intInfo(postTypes.get(a))?.w ?? null)),
     };
@@ -16707,17 +16715,7 @@ function idaStyleCore(lines, options, plan = null) {
 
   // `while (1) { if (c) break; ... }` -> `while (!c) { ... }`; a test at the end -> `do ... while`
   {
-    const floats = new Set();
-    const curSigForFloats = parseSignature(sigRec.code) ?? sig;
-    if (curSigForFloats?.params) {
-      for (const [pn, pt] of curSigForFloats.params) {
-        if (FLOAT_TYPES.has(pt)) floats.add(pn);
-      }
-    }
-    for (const r of live()) {
-      const m = /^(?:float|double)\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(r.code);
-      if (m) floats.add(m[1]);
-    }
+    const floats = floatOperandNames(parseSignature(sigRec.code) ?? sig, live());
     const neg = (c) => simplifyNegations(`!(${c})`, (n) => floats.has(n));
     let rs = live();
     for (let i = 0; i < rs.length; i++) {

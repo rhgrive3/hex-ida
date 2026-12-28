@@ -1010,6 +1010,10 @@ static bool has_ternary_unsafe_char(Str inner) {
 
 static bool is_postfix_after(Str after) {
   if (after.n == 0) return false;
+  // An inline raw or masked comment can precede a call, subscript, or
+  // another postfix token. Leave the group intact when its suffix is opaque.
+  if (after.n >= 2u && after.p[0] == '/' && (after.p[1] == '*' || after.p[1] == '/')) return true;
+  if (after.n >= 11u && str_find_c({after.p, 8u}, "__hexlit") == 0 && is_digit(after.p[8])) return true;
   char c = after.p[0];
   if (c == '(' || c == '[' || c == '.') return true;
   if (after.n >= 2 && ((c == '-' && after.p[1] == '>') || (c == '+' && after.p[1] == '+') || (c == '-' && after.p[1] == '-'))) return true;

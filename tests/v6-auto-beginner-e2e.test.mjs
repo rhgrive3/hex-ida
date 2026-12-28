@@ -291,7 +291,7 @@ test('_fetchBoundedBytes handles arrayBuffer() fallback, reader.cancel() on over
     schema: HEXSIG_HUB_SCHEMA,
     format: 'HSIG1',
     packs: [{
-      packId: 'ios-arm64-lazy',
+      packId: 'ios-arm64-lazy', format: 'macho', platforms: ['ios'],
       file: 'ios-arm64-lazy.hsig1.gz',
       libName: 'LazyLib',
       libId: 1,
@@ -350,7 +350,7 @@ test('_fetchBoundedBytes handles arrayBuffer() fallback, reader.cancel() on over
     // 1. arrayBuffer() fallback works end-to-end via providers.hexsigManifestUrl
     wb.onBinaryReady({ sha256: 'lazy1', sliceIndex: 0 }, {
       hexsigManifestUrl: 'https://example.com/hexsig-hub/manifest.json',
-      getBinaryMeta: () => ({ platform: 'ios', arch: 'arm64' }),
+      getBinaryMeta: () => ({ format: 'macho', platform: 'ios', arch: 'arm64' }),
       getFunctions: () => [{ va: 0x1000n, name: 'sub_1000', size: fnBytes.length }],
       readFunctionBytes: async () => fnBytes,
       getDeobfCandidates: () => [],
@@ -358,12 +358,13 @@ test('_fetchBoundedBytes handles arrayBuffer() fallback, reader.cancel() on over
     await waitTick(80);
     assert.equal(wb.getAutoAnalysisState().hexsig.status, AUTO_ANALYSIS_STATUS.DONE);
     assert.equal(wb._autoNamedFunctions.get('0x1000')?.newName, 'lazy_hexsig_fn');
+    assert.equal(wb.hexsigIndex.libs[1]?.autoMounted, true);
 
     // 2. Streaming overflow triggers reader.cancel() and falls back to OFFLINE on empty index
     mode = 'overflowStream';
     wb.onBinaryReady({ sha256: 'lazy2', sliceIndex: 0 }, {
       hexsigManifestUrl: 'https://example.com/hexsig-hub/manifest.json',
-      getBinaryMeta: () => ({ platform: 'ios', arch: 'arm64' }),
+      getBinaryMeta: () => ({ format: 'macho', platform: 'ios', arch: 'arm64' }),
       getFunctions: () => [{ va: 0x1000n, name: 'sub_1000', size: fnBytes.length }],
       readFunctionBytes: async () => fnBytes,
       getDeobfCandidates: () => [],
@@ -376,7 +377,7 @@ test('_fetchBoundedBytes handles arrayBuffer() fallback, reader.cancel() on over
     mode = 'offline';
     wb.onBinaryReady({ sha256: 'lazy3', sliceIndex: 0 }, {
       hexsigManifestUrl: 'https://example.com/hexsig-hub/manifest.json',
-      getBinaryMeta: () => ({ platform: 'ios', arch: 'arm64' }),
+      getBinaryMeta: () => ({ format: 'macho', platform: 'ios', arch: 'arm64' }),
       getFunctions: () => [{ va: 0x1000n, name: 'sub_1000', size: fnBytes.length }],
       readFunctionBytes: async () => fnBytes,
       getDeobfCandidates: () => [],
@@ -505,7 +506,7 @@ test('continuous binary switches & detach() reset hexsigIndex cleanly without en
     schema: HEXSIG_HUB_SCHEMA,
     format: 'HSIG1',
     packs: [{
-      packId: 'ios-arm64-demo',
+      packId: 'ios-arm64-demo', format: 'macho', platforms: ['ios'],
       file: 'ios-arm64-demo.hsig1.gz',
       libName: 'DemoLib',
       libId: 1,
@@ -540,7 +541,7 @@ test('continuous binary switches & detach() reset hexsigIndex cleanly without en
     wb.app = fakeApp;
 
     wb.onBinaryReady({ sha256: sha, sliceIndex: 0 }, {
-      getBinaryMeta: () => ({ platform: 'ios', arch: 'arm64' }),
+      getBinaryMeta: () => ({ format: 'macho', platform: 'ios', arch: 'arm64' }),
       getFunctions: () => [
         { va: 0x1000n, name: 'sub_1000', size: fnBytes.length },
         { va: 0x2000n, name: 'sub_2000', size: fnBytes.length },

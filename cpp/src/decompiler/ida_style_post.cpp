@@ -14609,23 +14609,14 @@ void run_post_tidy_polish(
     SigInfo cur_sig = parse_signature(a, sig_rec.code);
     const SigInfo& sf = cur_sig.valid ? cur_sig : sig;
     for (uint32_t i = 0u; i < sf.params.items.len; ++i) {
-      if (is_float_type(sf.params.items[i].val)) {
+      if (is_fp_operand_type(sf.params.items[i].val)) {
         if (!floats.add(a, sf.params.items[i].key)) { ctx.oom = true; return; }
       }
     }
     for (uint32_t i = 0u; i < body.len; ++i) {
       if (body[i].removed() || body[i].blank()) continue;
-      Str c = body[i].code;
-      uint32_t p = 0u;
-      if (c.starts_with_c("float") && c.n > 6u && is_ws(c.p[5])) p = 5u;
-      else if (c.starts_with_c("double") && c.n > 7u && is_ws(c.p[6])) p = 6u;
-      if (p > 0u) {
-        while (p < c.n && is_ws(c.p[p])) ++p;
-        if (p < c.n && is_ident_start(c.p[p])) {
-          uint32_t ns = p;
-          while (p < c.n && is_word(c.p[p])) ++p;
-          if (!floats.add(a, c.slice(ns, p))) { ctx.oom = true; return; }
-        }
+      if (!visit_fp_declarators(body[i].code, [&](Str name) { return floats.add(a, name); })) {
+        ctx.oom = true; return;
       }
     }
 

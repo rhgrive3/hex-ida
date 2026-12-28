@@ -636,22 +636,42 @@ test('C4-03 validator rejects a bound record whose actual consumer back-referenc
   assert.equal(validateRenderProvenance(map).state, 'incomplete');
 });
 
+function branchConsumerRef(result, instruction, kind) {
+  const indexes = result.cAst.body.flatMap((node, index) => node.kind === kind &&
+    (node.semantic?.ir === instruction.id || (kind === 'stmt' && node.source.ir.includes(instruction.id))) ? [index] : []);
+  assert.equal(indexes.length, 1, instruction.id + ':' + result.pseudocode);
+  return 'L' + indexes[0] + ':' + kind;
+}
+function branchConsumerRefs(result, fixture) {
+  return [
+    branchConsumerRef(result, fixture.store, 'stmt'),
+    branchConsumerRef(result, fixture.condition, 'ctrl'),
+    branchConsumerRef(result, fixture.ret, 'stmt'),
+  ].sort((left, right) => Number(left.match(/^L(\d+)/)[1]) - Number(right.match(/^L(\d+)/)[1]));
+}
+
 test('C4-03 direct-value branch conditions carry the actual nested expression consumer', () => {
   const f = fixture({ branch:true });
-  const map = applyPhase8Projection(f.enhanced, analysis()).renderProvenance;
-  assert.deepEqual(identityRecord(map).producedRefs, ['L0:stmt', 'L2:ctrl', 'L3:stmt']);
-  assert.deepEqual(map.entities['L4:stmt'].recordRefs, [], 'the other branch returns the shared input without consuming the add');
+  const result = applyPhase8Projection(f.enhanced, analysis());
+  const map = result.renderProvenance;
+  assert.deepEqual(identityRecord(map).producedRefs, branchConsumerRefs(result, f));
+  assert.ok(!identityRecord(map).producedRefs.includes(branchConsumerRef(result, f.elseRet, 'stmt')),
+    'the other branch returns the shared input without consuming the add');
 });
 
-test('C4-03 already-correct condition text binds, but malformed or ambiguous replacements do not', () => {
+test('C4-03 already-projected condition text binds on replay, but malformed or ambiguous replacements do not', () => {
   for (const mode of ['same-text', 'malformed', 'ambiguous']) {
     const f = fixture({ branch:true });
+    const control = branchConsumerRef(f.enhanced, f.condition, 'ctrl');
+    const index = Number(control.match(/^L(\d+)/)[1]);
+    let input = f.enhanced;
     if (mode === 'same-text') {
-      f.enhanced.cAst.body[2].text = `if (${f.enhanced.semanticAst.conditions[0].text}) goto loc_taken;`;
-    } else if (mode === 'malformed') f.enhanced.cAst.body[2].text = 'if (missing closing parenthesis';
-    else f.enhanced.semanticAst.conditions.push({ ...f.enhanced.semanticAst.conditions[0] });
-    const map = applyPhase8Projection(f.enhanced, analysis()).renderProvenance;
-    assert.equal(identityRecord(map).producedRefs.includes('L2:ctrl'), mode === 'same-text', mode);
+      input = applyPhase8Projection(input, analysis());
+      assert.ok(identityRecord(input.renderProvenance).producedRefs.includes(control));
+    } else if (mode === 'malformed') input.cAst.body[index].text = 'if (missing closing parenthesis';
+    else input.semanticAst.conditions.push({ ...input.semanticAst.conditions[0] });
+    const map = applyPhase8Projection(input, analysis()).renderProvenance;
+    assert.equal(identityRecord(map).producedRefs.includes(control), mode === 'same-text', mode);
   }
 });
 
@@ -692,7 +712,7 @@ test('C4-03 successive owned projections retain store, return and branch history
     result = applyPhase8Projection(result, analysis());
     assert.equal(result.phase8Projection.history.completeness, 'complete');
     assert.equal(result.renderProvenance.completeness, 'complete');
-    assert.deepEqual(identityRecord(result.renderProvenance).producedRefs, ['L0:stmt', 'L2:ctrl', 'L3:stmt']);
+    assert.deepEqual(identityRecord(result.renderProvenance).producedRefs, branchConsumerRefs(result, f));
     originalText ??= result.pseudocode;
     originalCount ??= result.renderProvenance.ledger.length;
     assert.equal(result.pseudocode, originalText);
@@ -718,17 +738,21 @@ test('C4-03 no-op re-projection retains actual earlier view transforms and their
 });
 
 test('C4-03 ordinary result envelopes preserve the exact owned AST transition', () => {
-  let result = applyPhase8Projection(fixture({ branch:true }).enhanced, analysis());
+  const f = fixture({ branch:true });
+  let result = applyPhase8Projection(f.enhanced, analysis());
   result = applyPhase8Projection({ ...result, ctx:{ ...result.ctx, wrapper:'phase-envelope' } }, analysis());
   assert.equal(result.phase8Projection.history.completeness, 'complete');
-  assert.deepEqual(identityRecord(result.renderProvenance).producedRefs, ['L0:stmt', 'L2:ctrl', 'L3:stmt']);
+  assert.deepEqual(identityRecord(result.renderProvenance).producedRefs, branchConsumerRefs(result, f));
 });
 
 test('C4-03 re-projection refuses altered or copied transition data, even when expressions look equal', () => {
   for (const mutate of [
     result => { result.cAst = { ...result.cAst }; },
     result => { result.cAst.body = [...result.cAst.body]; },
-    result => { result.cAst.body[0].semantic.expression = { ...result.cAst.body[0].semantic.expression }; },
+    result => {
+      const store = result.cAst.body.find(node => node.semantic?.op === 'store');
+      store.semantic.expression = { ...store.semantic.expression };
+    },
     result => { result.semanticAst.conditions[0].row++; },
     result => { result.rewriteProof = result.rewriteProof.map(record => ({ ...record })); },
     result => { result.phase8Projection = { ...result.phase8Projection }; },
@@ -758,7 +782,7 @@ test('C4-03 projection retention caps and cancellation cannot become complete on
 
 test('C4-03 repeated projection leaves the original surviving load and canonical IR unchanged', () => {
   const f = fixture({ load:true, branch:true });
-  const original = f.enhanced.cAst.body[0].semantic.expression;
+  const original = f.enhanced.cAst.body.find(node => node.semantic?.ir === f.store.id).semantic.expression;
   const key = structuralKey(original), originalSource = structuredClone(original.source);
   let result = f.enhanced;
   for (let generation = 0; generation < 6; generation++) result = applyPhase8Projection(result, analysis());

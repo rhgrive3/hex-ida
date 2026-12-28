@@ -6,12 +6,13 @@ import { stableDigest, jsonSafe } from './core/identity/index.js';
  */
 import { GOALS, goalFromPreset } from './goals.js';
 import { automaticRttiGoals } from './analysis/cxx/rtti-goal-seeder.js';
-import { rankCandidates, prepareRankContext } from './rank.js';
+import { prepareRankContextSteps, rankAutoCandidatesSteps } from './rank.js';
+import { nextTurn, paceSteps } from './core/steps.js';
 import { vendorsOf } from './vendors.js';
 import { stripHeavyIrRefs } from './dataflow.js';
 import { pinpointField, pinpointFunction, pinpointLocation, pinpointWorkerStartup } from './pinpoint.js';
 import { VERDICT } from './evidence.js';
-import { runWasmStructuralAnalysis } from './analysis/wasm-suite.js';
+import { wasmStructuralSteps } from './analysis/wasm-suite.js';
 
 const SIGNALS = [
   { id: 'endpoint', level: 'high', re: /^https?:\/\/[^\s"']{4,}/i, max: 12 },
@@ -355,7 +356,7 @@ export async function autoAnalyze(opts) {
   const cancelled = typeof o.isCancelled === 'function' ? o.isCancelled : () => false;
   const { createAutoControl } = await import('./analysis/auto-control-wasm.js');
   const control = createAutoControl(o, GOALS.length);
-  const [{ autoStringSummary, autoNotable, autoStringsByFunction, autoMutationSites, autoDeepUpdates }, { autoMap }, { autoEvidence }, { autoShapeIndex }, { ensureAutoModel }, { inferRoleWasm }, { autoStructure, autoIndices }, { autoTree }, { autoXref }, { autoObjc }] = await Promise.all([
+  const [{ autoStringSummarySteps, autoNotable, autoStringsByFunction, autoMutationSites, autoDeepUpdates }, { autoMap }, { autoEvidence }, { autoShapeIndex }, { ensureAutoModel }, { inferRoleWasm }, { autoStructure, autoIndices }, { autoTree }, { autoXref }, { autoObjc }] = await Promise.all([
     import('./analysis/auto-summary-wasm.js'), import('./analysis/auto-map-wasm.js'),
     import('./analysis/auto-fusion-wasm.js'), import('./analysis/auto-shapes-wasm.js'),
     import('./analysis/auto-verify-wasm.js'), import('./analysis/auto-role-wasm.js'),
@@ -388,7 +389,14 @@ export async function autoAnalyze(opts) {
   };
 
   progress({ phase: 'features', done: 0, all: 1 });
-  Object.assign(report, autoStringSummary(strings, program, symbols, o));
+  await tick();
+  const summary = await paceSteps(autoStringSummarySteps(strings, program, symbols, o), { isCancelled: cancelled });
+  if (summary.cancelled) {
+    report.notes.push('cancelled');
+    return report;
+  }
+  Object.assign(report, summary.value);
+  await tick();
   const cryptoConstants = report.crypto.constants;
 
   progress({ phase: 'map', done: 0, all: 1 });
@@ -447,7 +455,7 @@ export async function autoAnalyze(opts) {
         ? BigInt(o.region.vmAddr) + BigInt(o.region.size)
         : imgTextHi);
       stringsByFunc ??= autoStringsByFunction(program,strings);
-      const wa = runWasmStructuralAnalysis({
+      const paced = await paceSteps(wasmStructuralSteps({
         autoWasm: true, autoStructure, autoTree, autoXref, autoObjc, codeBytes,
         dataBytes,
         dataSections,
@@ -472,7 +480,12 @@ export async function autoAnalyze(opts) {
         accessesByFunc: o.accessesByFunc ?? null,
         program,
         symbols,
-      });
+      }), { isCancelled: cancelled });
+      if (paced.cancelled) {
+        report.notes.push('cancelled');
+        return report;
+      }
+      const wa = paced.value;
       if (
         wa.rmw || wa.x86Rmw || wa.vtables || wa.jumpTables || wa.constTables
         || wa.callgraph || wa.objcSwift || wa.xrefLinks
@@ -491,25 +504,32 @@ export async function autoAnalyze(opts) {
   const classOwners = report.wasmAnalysis?.cxxRtti?.byFunction ?? null;
   if (cancelled()) { report.notes.push('cancelled'); return report; }
   progress({ phase: 'goals', done: 0, all });
-  let sharedRankCtx = prepareRankContext({
-    strings, symbols, region, vendors, classOwners, program, fields, cxxFields: o.cxxFields,
+  await tick();
+  const prepared = await paceSteps(prepareRankContextSteps({
+    strings, symbols, region, vendors, classOwners, program,
     stateKeys: o.stateKeys ?? null, fieldLabels: o.fieldLabels ?? null, valueForms: o.valueForms ?? null, autoWasm: true,
-  });
+  }), { isCancelled: cancelled });
+  if (prepared.cancelled) { report.notes.push('cancelled'); return report; }
+  let sharedRankCtx = prepared.value;
   for (let i = 0; i < GOALS.length; i++) {
-    if (i > 0 && cancelled()) { sharedRankCtx = null; report.notes.push('cancelled'); return report; }
+    if (cancelled()) { sharedRankCtx = null; report.notes.push('cancelled'); return report; }
     if (i > 0) progress({ phase: 'goals', done: i, all });
     const goal = goalFromPreset(GOALS[i].id, { autoWasm: true });
-    const ranked = rankCandidates({
-      goal, strings, program, symbols, region, limit: 12, vendors, cryptoConstants, classOwners,
-      sharedContext: sharedRankCtx, autoWasm: true,
-    });
-    rankedByGoal.set(goal.id, { goal, ranked });
-
-    if ((i + 1) % 4 === 0) {
-      await tick();
+    const pacedRank = await paceSteps(rankAutoCandidatesSteps({
+      goal, limit: 12, cryptoConstants, sharedContext: sharedRankCtx,
+    }), { isCancelled: cancelled });
+    if (pacedRank.cancelled) {
+      sharedRankCtx = null;
+      report.notes.push('cancelled');
+      return report;
     }
+    rankedByGoal.set(goal.id, { goal, ranked: pacedRank.value });
+    await tick();
   }
   sharedRankCtx = null;
+  // #10223: the last rank used to leave progress at 19/20. Report the
+  // boundary before the first pinpoint cancellation check (issue-5109).
+  progress({ phase: 'goals', done: all, all });
   const { ordered, enabled } = control.order(Array.from(rankedByGoal.values()), report);
 
   const budgetExceeded = new Set();
@@ -673,7 +693,7 @@ export function autoNextSteps(report) {
 }
 
 // clock-ok: cooperative event-loop yield (never alters analysis results)
-function tick() { return new Promise((resolve) => setTimeout(resolve, 0)); }
+function tick() { return nextTurn(); }
 
 /*
  * Cache only successful, non-null analysis. Rejections/nulls are retryable.

@@ -59,7 +59,7 @@ test('P8-I refuses nested truncation when the width relation is not a proof', ()
 test('P8-I names only a temporary backed by a proved natural-loop induction fact', () => {
   const temporary = expr.variable('v12', 64, false, source(12, 3));
   const condition = expr.compare('ne', temporary, expr.constant(0, 64, false, source(13, 3)), false, source(14, 3));
-  const returned = expr.constant(0, 64, false, source(99, 4));
+  const returned = temporary;
   const induction = {
     completeness:'complete',
     loops:[{
@@ -75,9 +75,13 @@ test('P8-I names only a temporary backed by a proved natural-loop induction fact
   };
   const result = applyPhase8Projection(resultWith(returned, { condition }), analysis(induction));
 
-  assert.match(result.pseudocode, /if \(induction_0 != 0\) goto loc_2000;/);
-  assert.doesNotMatch(result.pseudocode, /\bv12\b/);
-  assert.equal(result.metrics.temporaries, 0);
+  assert.match(result.pseudocode, /return induction_0;/);
+  assert.equal(result.semanticAst.conditions[0].text, 'induction_0 != 0');
+  // This hand-written line has source rows but no branch-emitter authority.
+  assert.match(result.pseudocode, /if \(v12 != 0\) goto loc_2000;/);
+  assert.doesNotMatch(result.pseudocode, /if \(induction_0 != 0\)/);
+  assert.ok(!result.rewriteProof?.some(record => record.rule === 'replace-initial-control-condition'));
+  assert.equal(result.metrics.temporaries, 1);
   assert.ok(result.phase8Projection.transforms.some((entry) => entry.kind === 'induction-variable' && entry.valueId === 12));
 });
 

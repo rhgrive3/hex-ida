@@ -7,7 +7,7 @@ import { recordPinpointEvidence } from '../../analysis/pinpoint-evidence-store.j
 import { VERDICT } from '../../evidence.js';
 import { investigationServiceFor } from '../../analysis/investigation-service.js';
 import { pick } from '../../i18n.js';
-import { reasonText, statusNotice } from '../primitives.js';
+import { reasonText, statusNotice, statusCodeDetails } from '../primitives.js';
 import { valueForm } from '../../narrate.js';
 import { showField } from './field-access.js';
 import { appendJevAlternativeAction } from '../jev-advisory.js';
@@ -396,47 +396,78 @@ function isAutoDiscoveryComplete(app) {
   return false;
 }
 
+const COVERAGE_LABELS = {
+  strings: ['文字列走査', 'String scanning'],
+  'string-reads': ['文字列の追加読み取り', 'Supplemental string reads'],
+  program: ['呼び出し・参照の解析', 'Call and reference analysis'],
+  shapes: ['値の使われ方の解析', 'Value-shape analysis'],
+  metadata: ['型・クラス情報', 'Type and class metadata'],
+  cxx: ['C++のクラス情報', 'C++ class metadata'],
+};
+
+function coverageReason(reason) {
+  if (reason === 'result-limit' || reason.endsWith(':result-limit')) {
+    return pick('走査の件数上限に達しました。', 'This scan reached its result limit.');
+  }
+  if (reason.endsWith('-unavailable')) return pick('結果を取得できませんでした。', 'No result was available.');
+  if (reason.endsWith('-source-capped')) return pick('解析に取り込む件数の上限に達しました。', 'The analysis reached its input limit.');
+  return reasonText(reason) || pick('まだ確認できていない範囲があります。', 'Some coverage is still missing.');
+}
+
+export function investigationNoticeCoverage(result, { discoveryDone = false } = {}) {
+  const strings = result?.context?.strings;
+  const lanes = result?.completeness?.lanes;
+  const staleDiscovery = reason => discoveryDone &&
+    (reason === 'function-discovery-incomplete' || reason === 'functions-partial');
+  if (Array.isArray(lanes)) {
+    return lanes.map(row => ({
+      lane: row.lane,
+      reasons: row.reasons.filter(reason => !(row.lane === 'program' && staleDiscovery(reason))),
+    })).filter(row => row.reasons.length);
+  }
+  const candidateCount = Array.isArray(result?.ranked?.candidates) ? result.ranked.candidates.length : null;
+  const reasons = (result?.completeness?.reasons || [])
+    .map(reason => String(reason || '').trim()).filter(Boolean)
+    .map(reason => reason === 'result-limit' && strings?.complete === false && strings.truncationReason === reason
+      ? 'result-budget' : reason)
+    .filter(reason => !staleDiscovery(reason) && !(candidateCount === 0 && reason === 'result-limit'));
+  return reasons.length ? [{ lane: null, reasons }] : [];
+}
+
 export function appendCompleteness(body, result, { onContinue = null, app = null, previousCount = null } = {}) {
   if (result?.completeness?.complete) return null;
-  // REG-GOAL-SCAN-STOP: the 1/15 canonical scan reports result-limit
-  // even with zero candidates. Only suppress a display limit below.
   const strings = result?.context?.strings;
-  const initialReasons = (result?.completeness?.reasons || []).map((r) => String(r || '').trim()).filter(Boolean)
-    .map(r => r === 'result-limit' && strings?.complete === false && strings.truncationReason === r ? 'result-budget' : r);
-  const discoveryDone = isAutoDiscoveryComplete(app);
-  const candidateCount = Array.isArray(result?.ranked?.candidates) ? result.ranked.candidates.length : null;
-  const rawReasons = initialReasons.filter((r) => {
-    if (discoveryDone && (r.includes('function-discovery-incomplete') || r === 'functions-partial')) return false;
-    if (candidateCount === 0 && (r === 'result-limit' || r.endsWith(':result-limit'))) return false;
-    return true;
-  });
-  if (initialReasons.length > 0 && rawReasons.length === 0) return null;
+  const lanes = investigationNoticeCoverage(result, { discoveryDone: isAutoDiscoveryComplete(app) });
+  const rawReasons = lanes.flatMap(row => row.reasons);
+  if ((result?.completeness?.reasons || []).length && !rawReasons.length) return null;
+  const typedLanes = lanes.filter(row => row.lane !== null);
   // Both consumers resume only the string cursor, not RTTI or other evidence.
-  // A completed string scan (including recorded unreadable intervals) cannot advance.
   const canContinueStrings = strings != null
     ? strings.complete !== true && strings.canContinue !== false
-    : rawReasons.some(r => r === 'strings-partial' || r === 'input-budget');
-  const canonicalStatus = strings?.complete === false && typeof strings.canContinue === 'boolean'
-    ? (strings.canContinue
-      ? pick('文字列の走査はここで一時停止しています。', 'String scanning is paused.')
-      : pick('この画面では文字列の走査を再開できません。', 'String scanning cannot be resumed from this view.'))
-    : '';
-  // REG-10194-PROGRESS (ux-review-53-56-57): a batch can advance inside
-  // one region, even if no new strings or findings were found.
+    : rawReasons.some(reason => reason === 'strings-partial' || reason === 'input-budget');
   const coverage = [];
-  if (canonicalStatus) coverage.push(canonicalStatus);
+  if (strings?.complete === false && typeof strings.canContinue === 'boolean') {
+    coverage.push(strings.canContinue
+      ? pick('文字列の走査はここで一時停止しています。', 'String scanning is paused.')
+      : pick('この画面では文字列の走査を再開できません。', 'String scanning cannot be resumed from this view.'));
+  }
   if (strings?.totalRegions > 0 && Number.isFinite(strings.scannedRegions) && Number.isFinite(strings.scannedBytes)) {
     const regions = `${strings.scannedRegions} / ${strings.totalRegions}`;
     const bytes = strings.scannedBytes.toLocaleString('en-US');
     coverage.push(pick(`文字列の走査済み領域 ${regions}（${bytes} バイト）`, `String regions scanned ${regions} (${bytes} bytes).`));
+    if (strings.complete === true) coverage.push(pick('文字列走査は完了しました。', 'String scanning is complete.'));
   }
   if (previousCount != null && strings?.length >= previousCount) {
     const added = (strings.length - previousCount).toLocaleString();
     coverage.push(pick(`新たに見つかった文字列は ${added} 件です。`, `New strings found: ${added}.`));
   }
+  for (const row of typedLanes) {
+    const title = Object.hasOwn(COVERAGE_LABELS, row.lane) ? pick(...COVERAGE_LABELS[row.lane]) : pick('解析', 'Analysis');
+    coverage.push(`${title}: ${[...new Set(row.reasons.map(coverageReason))].join(' ')}`);
+  }
   if (!rawReasons.length && !coverage.length) coverage.push(pick('一部のみ確認済みです。未走査の範囲にも候補がある可能性があります。', 'Partial scan. Unscanned areas may still contain matches.'));
   const label = pick('続きを調べる', 'Continue scanning');
-  const notice = statusNotice(rawReasons, {
+  const notice = statusNotice(typedLanes.length ? [] : rawReasons, {
     lead: coverage.join(' '),
     actionLabel: label,
     onAction: typeof onContinue === 'function' && canContinueStrings ? async () => {
@@ -448,6 +479,8 @@ export function appendCompleteness(body, result, { onContinue = null, app = null
       finally { button.disabled = false; button.textContent = label; }
     } : null,
   });
+  const details = typedLanes.length ? statusCodeDetails(rawReasons) : null;
+  if (details) notice.append(details);
   body.append(notice);
   return notice;
 }
@@ -923,6 +956,11 @@ export function showOverview(app, options = {}, previousCount = null) {
     app.autoReport = { report:result.report, key:result.context.region?.id ?? null, gen:app.symbols?.gen, snapshotId:result.snapshotId };
     app._syncAutoReportWasmAnalysis?.(result.report);
     void app.persistAnalysisSession?.(['autoReport', 'lastGoal']);
+    if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
+      document.dispatchEvent(new CustomEvent('hex:auto-report-updated', {
+        detail: { snapshotId: result.snapshotId ?? null, automatic: false },
+      }));
+    }
     // REG-FINDING-TO-CODE: only a successful current run owns navigation.
     // A partial result must keep the continuation and its cancellation signal.
     if (partial) partialReport = app.autoReport;

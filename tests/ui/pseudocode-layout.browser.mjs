@@ -242,6 +242,22 @@ try {
     await page.waitForTimeout(200);
     check(`${name}: Find accepts an instruction address`, await page.locator('.ui-pseudocode-line.selected').count() >= 1, target);
 
+    const findOpener = phone ? page.locator('.nt-title') : page.getByRole('button', { name: /^(検索|Find)$/ });
+    await input.press('Escape');
+    check(`${name}: Escape restores the visible Find opener`, await findOpener.evaluate(el => el === document.activeElement));
+    if (phone) { await openTitleMenu(page); await titleItem(page, /^(関数内を検索|Find in function)$/).click(); }
+    else await findOpener.click();
+    await page.locator('.ui-find-close').click();
+    check(`${name}: closing Find by pointer restores the opener`, await findOpener.evaluate(el => el === document.activeElement));
+    const reader = page.locator('.ui-pseudocode').first();
+    await reader.focus();
+    await page.keyboard.press('Control+f');
+    await input.waitFor();
+    await input.dispatchEvent('keydown', { key: 'Escape', isComposing: true });
+    check(`${name}: IME Escape leaves Find open`, await input.isVisible());
+    await input.press('Escape');
+    check(`${name}: Ctrl+F restores keyboard focus to the reader`, await reader.evaluate(el => el === document.activeElement));
+
     await page.mouse.move(width / 2, height * 0.7);
     await page.mouse.wheel(0, 600);
     await page.waitForTimeout(250);
@@ -265,6 +281,36 @@ try {
           return tabs.at(-1)?.textContent.trim() === 'Runtime' && el.scrollWidth <= el.clientWidth + 1
             && tabs.every(t => t.clientWidth > 0 && t.scrollWidth <= t.clientWidth + 1);
         }));
+      // In the built-in practice binary, generic navigation keeps a user's Hex
+      // choice; an explicit Assembly action selects instructions for this visit.
+      const sampleAddr = await page.evaluate(() => window.__hexUi.router.current.params.address);
+      await page.evaluate(addr => {
+        window.__hexUi.router.navigate('/code/' + addr);
+        window.__app.setMode('hex');
+        window.__hexUi.router.navigate('/function/' + addr + '/overview');
+        window.__hexUi.router.navigate('/code/' + addr);
+      }, sampleAddr);
+      check(`${name}: normal code return keeps Hex`, await page.evaluate(() => window.__app.store.get('displayMode') === 'hex'));
+      await page.evaluate(addr => window.__hexUi.router.navigate('/function/' + addr + '/overview'), sampleAddr);
+      await page.getByRole('tab', { name: 'Assembly', exact: true }).click();
+      await page.waitForFunction(() => window.__hexUi.router.current.route.id === 'code');
+      check(`${name}: Assembly opens the requested function without changing the global Hex preference`,
+        await page.evaluate(addr => window.__app.store.get('displayMode') === 'asm' && window.__app.preferredMode === 'hex'
+          && window.__hexUi.router.current.params.address === addr, sampleAddr));
+      await page.evaluate(addr => window.__hexUi.router.navigate('/function/' + addr + '/pseudocode'), sampleAddr);
+      await page.evaluate(() => window.__hexUi.router.back());
+      await page.waitForFunction(() => window.__hexUi.router.current.route.id === 'code' && !window.__hexUi.router._pendingRestore);
+      check(`${name}: history restores Assembly but keeps the global Hex preference`,
+        await page.evaluate(() => window.__app.store.get('displayMode') === 'asm' && window.__app.preferredMode === 'hex'));
+      await page.evaluate(() => window.__hexUi.router.forward());
+      await page.locator('.ui-pseudocode-line').first().waitFor();
+      await page.evaluate(() => window.__app.setMode('hex'));
+      await page.locator('.ui-pseudocode').first().focus();
+      await page.keyboard.press('Space');
+      await page.waitForFunction(() => window.__hexUi.router.current.route.id === 'code');
+      check(`${name}: the Space instruction toggle switches Hex to Assembly`,
+        await page.evaluate(() => window.__app.store.get('displayMode') === 'asm' && window.__app.preferredMode === 'hex'));
+      await page.evaluate(addr => window.__hexUi.router.navigate('/function/' + addr + '/pseudocode'), sampleAddr);
       await guide.click();
       await page.locator('.sheet .sample-guide').waitFor();
       check(`${name}: Practice opens from the header`, await page.locator('.sheet .sample-guide').isVisible());

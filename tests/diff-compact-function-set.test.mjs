@@ -61,3 +61,40 @@ test('low-information symmetric profile never turns unmatched functions into def
   assert.equal(result.unresolved.length,2);
   assert.ok(result.unresolved.every((row)=>row.changeType==='unresolved'&&row.confidence===0));
 });
+
+// REG-DIFF-RANGE-EVIDENCE: reproduce the ordinary one-immediate ELF edit
+// from the product audit, through the same range reader / matcher / demotion.
+test('one changed byte in an unresolved same-range pair is observable without claiming function identity', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { createSymmetricCodeFunctionSet } = await import('../js/diff/symmetric-function-set.js');
+  const { diffFunctions } = await import('../js/diff/index.js');
+  const { __symmetricWorkspaceInternalsForTests: { demoteIncompleteAbsenceClaims } } = await import('../js/diff/symmetric-workspace-runtime.js');
+  const { observedRangeBytesDiffer } = await import('../js/ui/diff-evidence.js');
+  const elf = await readFile(new URL('./phase5/corpus/fixtures/vertical-sysv-amd64.elf', import.meta.url));
+  const bytes = elf.subarray(0x1000,0x104d);
+  // Buffer.slice aliases storage; make a detached copy before changing it.
+  const edited = Uint8Array.from(bytes);
+  assert.equal(edited[0x3e],1); edited[0x3e]=2;
+  const start=0x401000n, name='p5_vertical_seed';
+  const set = (b) => createSymmetricCodeFunctionSet({
+    backend:{ readAt:(address,n)=>({found:true,bytes:b.subarray(Number(address-start),Number(address-start)+n)}) },
+    symbols:{funcs:[start],funcEnds:[start+77n],nameAt:()=>name,functionStartsComplete:false},
+    regions:[{exec:true,vmAddr:start,size:77}], architecture:'x86_64',
+  });
+  const before=await set(bytes), after=await set(edited);
+  const run=(right)=>demoteIncompleteAbsenceClaims(diffFunctions(before,right,{mode:'full',threshold:0.62}), 'incomplete-symmetric-code-evidence');
+  assert.deepEqual(run(before).changes.map(c=>c.changeType),['same']);
+  const result=run(after);
+  assert.deepEqual(result.changes.map(c=>c.changeType),['unresolved','unresolved']);
+  assert.ok(result.changes.every(c=>!observedRangeBytesDiffer(c))); // individual, unpaired rows
+  const pair={...result.unresolved.find(c=>c.before), after:result.unresolved.find(c=>c.after).after};
+  assert.equal(observedRangeBytesDiffer(pair),true);
+  for (const override of [
+    {name:'not-this-function'}, {address:start+1n}, {architecture:'arm64'}, {architecture:'unknown'},
+    {size:76}, {exactBytesHash:null}, {evidenceCompleteness:'partial'},
+    {exactBytesHash:pair.before.exactBytesHash}, {evidenceProfile:'symmetric-symbol-fast/v1'},
+    {exactBytesHash:'malformed'}, {version:pair.before.version+1},
+  ]) assert.equal(observedRangeBytesDiffer({...pair,after:{...pair.after,...override}}),false);
+  assert.equal(observedRangeBytesDiffer({...pair,changeType:'same'}),false);
+  assert.equal(result.matches.length,0);
+});

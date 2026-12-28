@@ -332,7 +332,7 @@ test('REG-OWNER-TIE: display hints cannot displace a deep analysis target', asyn
   // and the two-entry analysis budget all run through production code.
   const loader = registerHooks({resolve(specifier,context,next) {
     if (specifier === './analysis/wasm-suite.js' && context.parentURL?.endsWith('/auto.js?owner-tie')) {
-      const source = "export function runWasmStructuralAnalysis(){return {cxxRtti:{byFunction:new Map([256n,288n,320n].map(a=>[a,'InventoryLedger']))}}}";
+      const source = "export function* wasmStructuralSteps(){return {cxxRtti:{byFunction:new Map([256n,288n,320n].map(a=>[a,'InventoryLedger']))}}}";
       return {shortCircuit:true,url:'data:text/javascript,'+encodeURIComponent(source)};
     }
     return next(specifier,context);

@@ -1,5 +1,6 @@
 import { networkCallers } from './analysis/network-callers.js';
-import { prepareAutoRank, rankAutoGoal, autoClassOwners } from './analysis/auto-rank-run.js';
+import { runSteps } from './core/steps.js';
+import { prepareAutoRankSteps, rankAutoGoalSteps, autoClassOwners } from './analysis/auto-rank-run.js';
 import { presetDictionary, matchPresets } from './analysis/auto-rank-presets.js';
 import { compilePresetRules, scanPresetRules, rankNameBatch, rankCandidateBatch } from './analysis/rank-wasm.js';
 import { restoreEvidenceWeight } from './analysis/persistence-intent.js';
@@ -525,12 +526,16 @@ function fairPrefix(values, max) {
  * Precompute shared ranking structures once before running the preset goals.
  * Callers should drop the returned reference after the goal loop completes.
  */
-export function prepareRankContext({ strings = null, symbols = null, region = null, vendors = null, classOwners = null, program = null, stateKeys = null, fieldLabels = null, valueForms = null, autoWasm = false } = {}) {
+export function prepareRankContext(options = {}) {
+  return runSteps(prepareRankContextSteps(options));
+}
+
+export function* prepareRankContextSteps({ strings = null, symbols = null, region = null, vendors = null, classOwners = null, program = null, stateKeys = null, fieldLabels = null, valueForms = null, autoWasm = false } = {}) {
   const { lo: regionLo, hi: regionHi } = computeRegionBounds(region);
   const normalizedClassOwners = autoWasm ? autoClassOwners(classOwners,parseClassOwnerAddr) : normalizeClassOwners(classOwners);
   const normalizedRenames = buildNormalizedRenames(symbols);
 
-  if (autoWasm) return prepareAutoRank({
+  if (autoWasm) return yield* prepareAutoRankSteps({
     dictionary:rankDictionary(), safeAddress:safeBigInt, strings, symbols, program, regionLo, regionHi, normalizedClassOwners,
     normalizedRenames, vendors, stateKeys, fieldLabels, valueForms,
   });
@@ -723,12 +728,17 @@ export function prepareBoundedIndexedBodyWindows(program, symbols, {maxBytes = B
   };
 }
 
+// The automatic report ranks many goals against one prepared context.
+export function rankAutoCandidatesSteps({ goal, sharedContext, limit = 40, cryptoConstants = null }) {
+  return rankAutoGoalSteps(sharedContext, goal, limit, cryptoConstants, reasonKind);
+}
+
 export function rankCandidates({ goal, strings, program, symbols, region, limit = 40, vendors = null, cryptoConstants = null, classOwners = null, sharedContext = null, shapes = null, operationCode = null, stateKeys = null, countdowns = null, fieldLabels = null, valueForms = null, autoWasm = false }) {
   if (autoWasm || sharedContext?.autoWasm) {
     const ctx = sharedContext?.autoWasm ? sharedContext : prepareRankContext({
       strings, symbols, program, region, vendors, classOwners, stateKeys, fieldLabels, valueForms, autoWasm:true,
     });
-    return rankAutoGoal(ctx, goal, limit, cryptoConstants, reasonKind);
+    return runSteps(rankAutoGoalSteps(ctx, goal, limit, cryptoConstants, reasonKind));
   }
   const notes = [], byAddr = new Map();
   if (!goal) return { candidates: [], matchedStrings: [], notes: ['no-goal'] };

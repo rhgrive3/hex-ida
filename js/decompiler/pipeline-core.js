@@ -42,8 +42,9 @@ import { readSemanticStoreLineHistory, readSemanticStoreRenderHistory,
   readSemanticStatementLineHistory, readSemanticStatementRenderHistory,
   readSemanticControlLineHistory, readSemanticControlRenderHistory,
   readSemanticConditionalRegions, readSemanticLocalDeclaration,
-  readSemanticOrderedMaterializations, readSemanticStoreCompoundAdmission,
-  buildCallResultMap, isSameCallReturnFamily, isCallClobberedValue, memoryElementType } from './semantic-core.js';
+  readSemanticOrderedMaterializations, readSemanticStoreCompoundAdmission, readSemanticPhiNames,
+  readUnresolvedPhiDisposition, opaquePhiPlaceholder,
+  buildCallResultMap, isSameCallReturnFamily, isCallClobberedValue, memoryElementType, floatOfNormalBits } from './semantic-core.js';
 import { buildNZCVConditionExpression } from './flag-semantics.js';
 import { readProjectedMemoryOperandTransition, projectedMemoryOperandTransitionExpected,
   projectedConstantTransitionCandidate, projectedConstantTransitionExpected,
@@ -768,6 +769,35 @@ function isFloatingAstNode(node) {
     || node?.kind === 'float'
     || node?.type === 'float'
     || node?.type === 'double';
+}
+
+// The semantic emitter declares an observed scalar vector reduction as an
+// unsigned 64-bit temporary, even though the machine view is an FP register.
+// Use that binding, not a register name or an unknown SSA type, to avoid first
+// converting the integer numerically to double when an FMOV reads its bits.
+function isMaterializedVectorBits(node, width, state) {
+  if (node?.bits !== width || isFloatingAstNode(node)) return false;
+  // The low 32 bits may already be an explicit unsigned view of the same
+  // 64-bit binding. Keep that truncation rather than converting it to float.
+  const carrier = width === 32 && node.kind === 'unary' && node.op === 'trunc'
+    && node.fromBits === 64 && node.signed === false ? node.arg : node;
+  if (carrier?.kind !== 'var' || carrier.bits !== 64 || isFloatingAstNode(carrier)) return false;
+  const observed = state.orderedMaterializations?.get(carrier.ssaId);
+  return !!observed && observed.name === carrier.name && observed.value?.bits === 64 &&
+    observed.value.def === observed.definition && observed.definition?.dst === observed.value &&
+    observed.definition.op === 'bin' && observed.definition.sub === 'xor' &&
+    observed.definition.extra?.compatSource === 'vector-bits';
+}
+
+// A float view used as vector bits is a reinterpretation, not a conversion.
+function vectorBitsOperand(node, width, source) {
+  if (width !== 32 && width !== 64) return node;
+  // Exact inverse pair: keep the FMOV itself intact for its scalar consumers.
+  if (node.kind === 'intrinsic' && node.name === `__hex_u${width}_to_f${width}` &&
+      node.bits === width && node.args?.length === 1 && node.args[0].bits === width) {
+    return { ...node.args[0], source:mergeSource(node.args[0].source, node.source, source) };
+  }
+  return expr.intrinsic(`__hex_f${width}_to_u${width}`, [node], width, false, source);
 }
 
 function canonicalPipelineRegister(reg, isAArch64 = false) {
@@ -2162,11 +2192,16 @@ function buildCanonicalExpressions(state) {
 function canonicalPhiName(v, state) {
   const inductionName = v?.id != null ? state.inductionNames?.get?.(v.id) : null;
   if (inductionName) return inductionName;
+  const allocated = state.phiNames?.get(v.id);
+  if (allocated) return allocated;
   return state.opts?.phase8Optimize === true ? `local_phi_${v.id}` : `phi_${v.id}`;
 }
 
 function buildValueRaw(v, state, flags = {}) {
   if (!v) return expr.variable('unknown', 64, null);
+  const marker = state.opaquePhiDisposition && !state.phiNames?.has(v.id) ? opaquePhiPlaceholder(v) : null;
+  if (marker) return expr.intrinsic(marker, [expr.constant(v.id, 32, false)], v.bits, signedFor(state, v),
+    origin(v.def, v), { unresolvedMerge:true });
   const ordered = state.orderedMaterializations?.get(v.id);
   if (ordered && ordered.value === v && ordered.definition === v.def) {
     return expr.variable(ordered.name, v.bits || 64, signedFor(state, v), origin(v.def, v),
@@ -2203,12 +2238,18 @@ function buildValueRaw(v, state, flags = {}) {
     || v.floatConst != null
     || (typeof v.float === 'number' && v.const == null)
     || (d?.op === 'const' && (d.extra?.constKind === 'float' || d.extra?.floatConst != null || typeof d.extra?.float === 'number' || d.extra?.float === true));
-  if (isFloatConst && valFloatConst != null) {
+  if (d?.extra?.scalarFpKnownBits && [32, 64].includes(v.bits) && typeof v.const === 'bigint') {
+    const n = floatOfNormalBits(v.const, v.bits);
+    out = n != null ? expr.floatConstant(n, v.bits, origin(d, v))
+      : expr.intrinsic(`__hex_u${v.bits}_to_f${v.bits}`, [constNode(v)], v.bits, null, origin(d, v), { floating:true });
+  }
+  if (!out && isFloatConst && valFloatConst != null) {
     const selected = constantValueSelection(v, state);
     out = expr.floatConstant(valFloatConst, v.bits || 64, origin(d, v));
     recordConstantValueSelection(v, out, selected, state);
   }
-  const foldedConst = v.const ?? (d?.op === 'const' ? d.extra?.value ?? null : null);
+  // Integer propagation knows the bits, not the floating value of an FMOV.
+  const foldedConst = d?.extra?.scalarVectorView ? null : v.const ?? (d?.op === 'const' ? d.extra?.value ?? null : null);
   if (!out && foldedConst != null && d?.op !== 'addr') {
     const selected = constantValueSelection(v, state);
     const addressDerived = isAddressDerivedConstant(v, state);
@@ -2246,9 +2287,21 @@ function buildValueRaw(v, state, flags = {}) {
       // A width-changing MOV must retain its own observed endpoint in proof
       // preparation. Reusing the operand root loses the target width and can
       // alias unrelated consumers. Ordinary legacy rendering stays unchanged.
-      const cast = (state.proofOnlyRewrites && !isFloatingMov) ? renderBitvectorCast(out,d.sub,v.bits) : null;
-      if (cast) out = {...cast,source:mergeSource(cast.source,origin(d,v))};
-      recordMovSelection(v, d, out, selection, state, flags, cast ? d.sub : null, cast ? operandBits : null);
+      const bitcopy = d.extra?.scalarFpBitcopy;
+      if ((d.bits === 32 || d.bits === 64) && (bitcopy === 'toFloat' || bitcopy === 'toInteger')) {
+        const width = d.bits;
+        if (bitcopy === 'toInteger' && isMaterializedVectorBits(out, width, state)) {
+          out = { ...out, source:mergeSource(out.source,origin(d,v)) };
+        } else {
+          const helper = bitcopy === 'toFloat' ? `__hex_u${width}_to_f${width}` : `__hex_f${width}_to_u${width}`;
+          out = expr.intrinsic(helper, [out], width, bitcopy === 'toFloat' ? null : false, origin(d,v),
+            { floating:bitcopy === 'toFloat' });
+        }
+      } else {
+        const cast = (state.proofOnlyRewrites && !isFloatingMov) ? renderBitvectorCast(out,d.sub,v.bits) : null;
+        if (cast) out = {...cast,source:mergeSource(cast.source,origin(d,v))};
+        recordMovSelection(v, d, out, selection, state, flags, cast ? d.sub : null, cast ? operandBits : null);
+      }
     }
     else if (d.op === 'bin') {
       if ((d.sub === 'add' || d.sub === 'sub') && isAddressDerivedConstant(v, state)) {
@@ -2272,6 +2325,10 @@ function buildValueRaw(v, state, flags = {}) {
       }
       if (!out) {
       let a = buildArg(d.args?.[0], state), b = d.args?.[1] ? buildArg(d.args[1], state) : expr.constant(0, v.bits || 64);
+      if (d.extra?.vectorFloatInputs) {
+        a = vectorBitsOperand(a, d.extra.vectorFloatInputs[0], origin(d, v));
+        b = vectorBitsOperand(b, d.extra.vectorFloatInputs[1], origin(d, v));
+      }
       if (d.sub === 'add' || d.sub === 'sub') {
         const wrapGlobalPtr = (node) => (node?.kind === 'var' && typeof node.name === 'string' && node.name.startsWith('&global_'))
           ? expr.variable(`(uintptr_t)(${node.name})`, 64, false, node.source, { address: node.address })
@@ -2289,8 +2346,10 @@ function buildValueRaw(v, state, flags = {}) {
       if (d.extra?.negate) out = expr.unary('neg', out, v.bits || 64, signedFor(state, v), origin(d, v));
       }
     } else if (d.op === 'un') {
-      const a = buildArg(d.args?.[0], state);
+      let a = buildArg(d.args?.[0], state);
       const sub = String(d.sub || '');
+      const bitView = d.extra?.vectorFloatInputs?.[0];
+      if (bitView) a = vectorBitsOperand(a, bitView, origin(d, v));
       const subLower = sub.toLowerCase();
       const extWidthMap = { b: 8, h: 16, w: 32, '8': 8, '16': 16, '32': 32 };
       if (subLower === 'is-zero' || subLower === 'is_zero') {
@@ -2309,7 +2368,14 @@ function buildValueRaw(v, state, flags = {}) {
         const dstBits = v.bits || 64;
         const narrowed = fromBits < (a.bits || 64) ? expr.unary('trunc', a, fromBits, false, origin(d, v)) : a;
         out = expr.unary('zext', narrowed, dstBits, false, origin(d, v), { fromBits });
-      } else {
+      } else if (sub === '__hex_arm64_x_to_w') {
+        // REG-ARM64-WX-CAST (#10223): W reads and writes are plain unsigned
+        // casts; opaque helper calls around every W operation hid the code.
+        out = expr.unary('trunc', a, 32, false, origin(d, v), { fromBits: 64 });
+      } else if (sub === '__hex_arm64_w_to_x') {
+        const low = a.bits === 32 && a.signed === false ? a : expr.unary('trunc', a, 32, false, origin(d, v), { fromBits: 32 });
+        out = expr.unary('zext', low, 64, false, origin(d, v), { fromBits: 32 });
+} else {
         const srcBits = d.args?.[0]?.bits ?? valueOf(d.args?.[0])?.bits;
         const extra = srcBits != null ? { fromBits: Number(srcBits) } : {};
         out = expr.unary(sub, a, v.bits || d.bits || 64, signedFor(state, v), origin(d, v), extra);
@@ -2342,6 +2408,13 @@ function buildValueRaw(v, state, flags = {}) {
         const extracted=expr.binary('and', expr.binary('lshr', src, expr.constant(lsb,bits,false), bits, false), expr.constant(maskValue,bits,false), bits, false);
         const cleared=expr.binary('and', old, expr.constant(BigInt.asUintN(bits, ~maskValue),bits,false), bits, false);
         out=expr.binary('or', cleared, extracted, bits, signedFor(state,v), origin(d,v));
+      } else if (d.extra?.bitfieldKind === 'bfi' && (bits === 32 || bits === 64)
+          && Number.isSafeInteger(lsb) && Number.isSafeInteger(width) && lsb >= 0 && width > 0 && lsb + width <= bits) {
+        const mask=(1n << BigInt(width)) - 1n;
+        const field=expr.binary('and', src, expr.constant(mask,bits,false), bits, false);
+        const inserted=lsb ? expr.binary('shl', field, expr.constant(lsb,bits,false), bits, false) : field;
+        const kept=expr.binary('and', old, expr.constant(BigInt.asUintN(bits, ~(mask << BigInt(lsb))),bits,false), bits, false);
+        out=expr.binary('or', kept, inserted, bits, false, origin(d,v));
       } else out=expr.intrinsic('bit_insert', [old,src,expr.constant(lsb,64),expr.constant(width,64)], bits, signedFor(state,v), origin(d,v));
     } else if (d.op === 'sel') out = selectExpression(d, state);
     else if (d.op === 'addr') {
@@ -2966,7 +3039,9 @@ function semanticFacts(state, result) {
   }
   for (const inst of state.ir.instructions || []) {
     if (inst.op === 'store') {
-      const location = memoryLocation(inst, state), value = valueOf(inst.args?.[0]), expression = expressionFor(value, state);
+      const location = memoryLocation(inst, state), value = valueOf(inst.args?.[0]);
+      const raw = expressionFor(value, state);
+      const expression = inst.extra?.vectorStoreFloatBits ? vectorBitsOperand(raw, inst.extra.vectorStoreFloatBits, origin(inst, value)) : raw;
       const store = { location, lhsText: location.text, expression, source: origin(inst, inst.dst, 'Memory SSA store') };
       const clampSub = expression?.kind === 'intrinsic' && expression.name === 'max' && expression.args?.[1]?.kind === 'const' && expression.args[1].value === 0n && expression.args[0]?.kind === 'binary' && expression.args[0].op === 'sub' ? expression.args[0] : null;
       const clampOperand = clampSub && readsSameLocation(clampSub.left, location) ? clampSub.right : null;
@@ -3256,7 +3331,9 @@ function knownStatementForLine(line, state, lineIndex, initialStore = null, init
         source:sourceOf({ ir:store.id, value:valueOf(store.args?.[0]), reason:'memoryssa-return-spill' }),
       };
     }
-    const location = memoryLocation(store, state), value = valueOf(store.args?.[0]), e = expressionFor(value, state);
+    const location = memoryLocation(store, state), value = valueOf(store.args?.[0]);
+    const raw = expressionFor(value, state);
+    const e = store.extra?.vectorStoreFloatBits ? vectorBitsOperand(raw, store.extra.vectorStoreFloatBits, origin(store, value)) : raw;
     const declaredMixedSz = store.loc?.kind === 'global' ? (state.mixedWidthNamedGlobals?.get?.(location.name) ?? null) : null;
     const storeSz = Number(store.loc?.size ?? store.size ?? 0);
     // REG-NAMED-GLOBAL-STORAGE / U26 / U28: narrow stores to a widened global
@@ -3648,6 +3725,8 @@ export function enhanceSemanticDecompilation(result, model, rawOpts = {}) {
     ir: result.ir, model, opts, types: result.types || null,
     preservePhase8Unknown,
     inductionNames,
+    phiNames: readSemanticPhiNames(result, result.ir),
+    opaquePhiDisposition: readUnresolvedPhiDisposition(result, result.ir),
     orderedMaterializations,
     localDeclarations,
     declPointerVarNames: extractDeclaredPointerVarNames(result.lines),

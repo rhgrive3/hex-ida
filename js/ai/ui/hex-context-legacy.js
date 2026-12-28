@@ -13,8 +13,7 @@ import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../anal
 import { decompile, decompiledText } from '../../decompile.js';
 import * as appRuntime from '../../runtime/app-runtime.js';
 const { runtimeEvidenceForApp, runtimePlatformForApp, verifyAppHypothesis } = appRuntime;
-import { functionNameOf, selectionOf } from './workbench.js';
-import { currentFunctionAddr } from '../../tools.js';
+import { assistantFunctionAddress, functionNameOf, selectionOf } from './workbench.js';
 import { resolveObjcDispatch } from '../../objc.js';
 
 const MAX_SELECTION_ROWS = 80;
@@ -101,9 +100,9 @@ export async function analyzeModelAt(app, address, end = null, options = {}) {
   }
 }
 
-function selectionContext(app) {
+function selectionContext(app, route) {
   const viewer = app.viewer;
-  const selection = selectionOf(app);
+  const selection = selectionOf(app, route);
   if (!selection || !viewer) return null;
   const rows = [];
   if (selection.kind === 'range') {
@@ -133,7 +132,7 @@ function selectionContext(app) {
   return { start: rows[0].address, end: rows[rows.length - 1].address, instructions: rows };
 }
 
-export function createHexAIContext(app) {
+export function createHexAIContext(app, getRoute = () => null) {
   const nameOf = (addr) => functionNameOf(app, addr);
   const context = {
     get binaryId() {
@@ -146,21 +145,23 @@ export function createHexAIContext(app) {
     get functions() { return (app.recognition?.records || []).map((item)=>item.fingerprint).filter(Boolean).slice(0,5000); },
     get strings() { return app.stringIndex || []; },
     get candidateFunctions() {
+      const route = getRoute();
+      const addr = assistantFunctionAddress(app, route);
+      if (route?.route?.id === 'function' && addr == null) return [];
       const ranked=app.recognition?.records;
       if (Array.isArray(ranked) && ranked.length) return ranked.slice(0,5000).map((item)=>item.address);
-      const addr = safeCurrentFunction(app);
       return addr == null ? [] : [addr];
     },
     get currentAddress() {
-      const addr = safeCurrentFunction(app);
+      const addr = assistantFunctionAddress(app, getRoute());
       return addr == null ? null : addr;
     },
     get activeFunction() {
-      const addr = safeCurrentFunction(app);
+      const addr = assistantFunctionAddress(app, getRoute());
       if (addr == null) return null;
       return { address: addr, name: nameOf(addr) };
     },
-    get selection() { return selectionContext(app); },
+    get selection() { return selectionContext(app, getRoute()); },
     get project() {
       return app.workspace?.project || app.activeProject || {
         binary:null,user:{names:app.notes?app.notes.nameEntries().slice(0,400):[]},navigation:{lastQuery:app.lastGoal?.text||null},
@@ -293,10 +294,6 @@ export function createHexAIContext(app) {
     },
   };
   return context;
-}
-
-function safeCurrentFunction(app) {
-  try { return currentFunctionAddr(app); } catch { return null; }
 }
 
 function pseudocode(app, model, addr, nameOf) {

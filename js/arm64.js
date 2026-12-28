@@ -16,7 +16,7 @@ import { isJa, pick } from './i18n.js';
 // でした。呼び出しは残っていたので、メモリ系や即値系の説明はすべて例外で
 // 落ち、空の説明として表示されていました。ここで正規の 1 つの実装を
 // 取り込みます（別実装を作り直すと 2 つの真実ができてしまいます）。
-import { parseOperands, immText, immShort, absHex, memExpr, opShort, condInfo } from './ui/explain/arm64-operands.js';
+import { parseOperands, moviImmediate, immText, immShort, absHex, memExpr, opShort, condInfo } from './ui/explain/arm64-operands.js';
 import { registerRole } from './abi/aapcs64/presentation.js';
 
 export { parseOperands, immText, opShort, condInfo, registerRole };
@@ -218,7 +218,7 @@ cat('str strb strh stur sturb sturh stp stnp sttr sttrb sttrh stxr stlxr stxrb s
 cat('b bl br blr ret cbz cbnz tbz tbnz braa brab braaz brabz blraa blrab blraaz blrabz retaa retab retaasppc retabsppc retaasppcr retabsppcr', 'flow');
 cat('adr adrp', 'address');
 cat('nop hint bti svc hvc smc brk hlt dmb dsb isb yield wfe wfi sev sevl mrs msr sys eret eretaa eretab clrex paciasp pacibsp paciasppc pacibsppc pacia pacib pacda pacdb paciza pacizb pacdza pacdzb paciaz pacibz pacia1716 pacib1716 autiasp autibsp autia autib autda autdb autiza autizb autdza autdzb autiaz autibz autia1716 autib1716 xpaci xpacd xpaclri pacga dc ic tlbi', 'system');
-cat('fadd fsub fmul fdiv fneg fabs fsqrt fmadd fmsub fnmadd fcvt fcvtzs fcvtzu fcvtas fcvtau fcvtms fcvtmu fcvtns fcvtnu fcvtps fcvtpu scvtf ucvtf frinta frintm frintn frintp frintz fmax fmin fmaxnm fminnm', 'float');
+cat('fadd fsub fmul fdiv fneg fabs fsqrt fmadd fmsub fnmadd fnmsub fnmul fcsel fcvt fcvtzs fcvtzu fcvtas fcvtau fcvtms fcvtmu fcvtns fcvtnu fcvtps fcvtpu scvtf ucvtf frinta frintm frintn frintp frintz fmax fmin fmaxnm fminnm', 'float');
 cat('movi mvni orr_v addv uaddlv tbl tbx zip1 zip2 uzp1 uzp2 trn1 trn2 ext rev64_v cmeq cmgt xtn sqxtn', 'simd');
 cat('casal cas casa casl swp swpa swpl swpal ldadd ldadda ldaddl ldaddal ldset ldclr ldeor', 'atomic');
 cat('udf .byte', 'data');
@@ -2260,7 +2260,7 @@ function fbin(sym, ja, en) {
     o.pseudo = opShort(d) + ' = ' + opShort(n) + ' ' + sym + ' ' + opShort(m);
     o.summary = J(
       opShort(n) + ' と ' + opShort(m) + ' を浮動小数点数として' + ja + '、' + opShort(d) + ' に格納します。',
-      en + ' as floating point.');
+      'Store ' + opShort(n) + ' ' + sym + ' ' + opShort(m) + ' in ' + opShort(d) + ' as a floating-point value.');
     o.terms = ['float'];
   };
 }
@@ -2268,6 +2268,46 @@ HANDLERS.fadd = fbin('+', '足し算', 'Float add');
 HANDLERS.fsub = fbin('−', '引き算', 'Float subtract');
 HANDLERS.fmul = fbin('×', '掛け算', 'Float multiply');
 HANDLERS.fdiv = fbin('÷', '割り算', 'Float divide');
+HANDLERS.fcsel = (o, ops) => {
+  const [d,n,m,c] = ops.map(opShort);
+  o.title = J('条件で小数を選ぶ', 'Select a floating-point value');
+  o.pseudo = d + ' = ' + c + ' ? ' + n + ' : ' + m;
+  o.summary = J('NZCV が条件 ' + c + ' を満たせば ' + n + '、それ以外は ' + m + ' を ' + d + ' にコピーします。',
+    'Copy ' + n + ' to ' + d + ' if the NZCV flags satisfy ' + c + '; otherwise copy ' + m + '.');
+  o.terms = ['float','flags'];
+};
+for (const [mn, formula] of Object.entries({
+  fmadd: (n,m,a) => a + ' + ' + n + ' × ' + m,
+  fmsub: (n,m,a) => a + ' − ' + n + ' × ' + m,
+  fnmadd: (n,m,a) => '−' + a + ' − ' + n + ' × ' + m,
+  fnmsub: (n,m,a) => n + ' × ' + m + ' − ' + a,
+})) {
+  HANDLERS[mn] = (o, ops) => {
+    const [d,n,m,a] = ops.map(opShort), expr = formula(n,m,a);
+    o.title = J('小数の融合積和演算', 'Fused floating-point multiply-add/subtract');
+    o.pseudo = d + ' = ' + expr;
+    o.summary = J(expr + ' を途中で丸めずに計算し、最後に一度だけ丸めて ' + d + ' に格納します。',
+      'Compute ' + expr + ' with one final rounding and store it in ' + d + '.');
+    o.terms = ['float'];
+  };
+}
+HANDLERS.fnmul = (o, ops) => {
+  const [d,n,m] = ops.map(opShort);
+  o.title = J('小数の積の符号を反転', 'Negated floating-point product');
+  o.pseudo = d + ' = −(' + n + ' × ' + m + ')';
+  o.summary = J(n + ' と ' + m + ' の浮動小数点積の符号を反転し、' + d + ' に格納します。',
+    'Store the negated floating-point product of ' + n + ' and ' + m + ' in ' + d + '.');
+  o.terms = ['float'];
+};
+for (const mn of ['smulh','umulh']) {
+  HANDLERS[mn] = (o, ops) => {
+    const [d,n,m] = ops.map(opShort), signed = mn === 'smulh';
+    o.title = J('積の上位 64 ビット', 'High 64 bits of the product');
+    o.pseudo = d + ' = high64(' + (signed ? 'signed' : 'unsigned') + '_product(' + n + ', ' + m + '))';
+    o.summary = J(n + ' と ' + m + ' を符号' + (signed ? '付き' : 'なし') + 'で乗算し、128 ビット積の上位 64 ビットを ' + d + ' に格納します。',
+      'Multiply ' + n + ' by ' + m + ' as ' + (signed ? 'signed' : 'unsigned') + ' integers and store the high 64 bits of the 128-bit product in ' + d + '.');
+  };
+}
 HANDLERS.fcmp = (o, ops) => {
   const [n, m] = ops;
   o.title = J('小数を比べる', 'Float compare');
@@ -2597,14 +2637,21 @@ HANDLERS.fcvt = (o, ops) => {
 /* SIMD ------------------------------------------------------- */
 
 HANDLERS.movi = (o, ops) => {
-  o.title = J('まとめて同じ値を入れる', 'Fill a vector');
-  o.pseudo = opShort(ops[0]) + ' = { ' + immShort(ops[1]) + ', … }';
-  o.summary = J(
-    'ベクタレジスタ ' + opShort(ops[0]) + ' の全要素に ' + immText(ops[1]) + ' を格納します。',
-    'Set every lane of ' + opShort(ops[0]) + ' to ' + immText(ops[1]) + '.');
-  o.detail.push(J(
-    'v0〜v31 は 16 バイトを一度に扱えるレジスタです。memset や画像処理でまとめて処理するのに使われます。',
-    'v0–v31 hold 16 bytes at once; used for memset, image and audio work.'));
+  const [d,imm] = ops;
+  const info = ops.length === 2 ? moviImmediate(d, imm) : null;
+  const dst = opShort(d), scalar = d?.cls === 'fp';
+  o.title = scalar ? J('即値を格納', 'Move immediate') : J('まとめて同じ値を入れる', 'Fill a vector');
+  if (info) {
+    const value = '0x' + info.value.toString(16).toUpperCase();
+    o.pseudo = dst + ' = ' + (scalar ? value : '{ ' + value + ', … }');
+    o.summary = scalar ? J(value + ' を ' + dst + ' に格納します。', 'Store ' + value + ' in ' + dst + '.')
+      : J(dst + ' の各要素に ' + value + ' を格納します。', 'Set every lane of ' + dst + ' to ' + value + '.');
+    if (imm.shift?.op === 'msl') o.detail.push(J('左にずらして空いた下位ビットを 1 にします。',
+      'Shift left and fill the vacated low bits with ones.'));
+  } else {
+    o.pseudo = 'movi ' + o.operands;
+    o.summary = J('レーンの配置または即値を判定できません。', 'The lane arrangement or immediate is not recognized.');
+  }
   o.terms = ['simd'];
 };
 HANDLERS.dup = (o, ops) => {

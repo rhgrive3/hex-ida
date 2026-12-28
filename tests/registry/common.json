@@ -1735,6 +1735,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/hexsig-platform-selection.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/html-report-exporter.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -15682,6 +15687,11 @@
     },
     {
       "path": "tests/phase8/loops/loop-goto-structuring-campaign.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase8/loops/optimized-phi-execution.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },

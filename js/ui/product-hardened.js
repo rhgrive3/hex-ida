@@ -595,10 +595,16 @@ function indexSummary(app) {
       let meta = progress[stage.status] || text('待機中', 'Waiting');
       if (stage.status === 'done' && Number.isFinite(count)) {
         meta = count.toLocaleString();
-        if (id === 'names' && stage.total) meta += ' / ' + stage.total.toLocaleString();
+        if (id === 'names' && stage.total) {
+          const pct = Math.round((count / stage.total) * 100);
+          meta += ` / ${stage.total.toLocaleString()} (${pct}%)`;
+        }
         if (stage.partial) meta += text('（一部）', ' (partial)');
       }
       rows.push({ title, meta });
+    }
+    if (staged.overviewRunning) {
+      rows.push({ title: text('自動解析', 'Automatic analysis'), meta: text('実行中…', 'Running…') });
     }
     const file = app.store?.get?.('fileInfo');
     const architecture = app.store?.get?.('architecture');
@@ -728,11 +734,45 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
   const signal = signalOf(meta);
   let disposed = false;
   let selectedFinding = null;
+  let loadSerial = 0;
+  let lastHasReport = false;
   const disposables = [];
-  (async () => {
+  const clearDisposables = () => {
+    while (disposables.length) {
+      const entry = disposables.pop();
+      entry?.dispose?.();
+    }
+  };
+  const starterFunctionsCard = () => {
+    const staged = app.getAutoAnalysisState?.()?.staged;
+    const raw = Array.isArray(staged?.goalCandidatesSummary) && staged.goalCandidatesSummary.length
+      ? staged.goalCandidatesSummary
+      : (Array.isArray(app.stagedGoalCandidates) ? app.stagedGoalCandidates : []);
+    if (!raw.length) return null;
+    const c = card(text('読み始める関数', 'Starting functions'), {
+      subtitle: text('索引から選んだ候補', 'Candidates selected from the index'),
+    });
+    for (const item of raw.slice(0, 8)) {
+      const addr = safeNonNegativeBigInt(item?.vaHex ?? item?.va ?? item?.addr);
+      if (addr == null) continue;
+      const title = item?.name ? String(item.name) : currentFunctionName(app, addr);
+      const subtitle = [addressText(addr), item?.reason ? String(item.reason) : ''].filter(Boolean).join(' · ');
+      c.body.append(listRow({
+        title,
+        subtitle,
+        onClick: () => router.navigate(functionTabPath(addr, 'pseudocode')),
+      }));
+    }
+    return c.body.childElementCount ? c.root : null;
+  };
+  const load = async () => {
+    const mySerial = ++loadSerial;
+    const isCurrentLoad = () => !disposed && !signal?.aborted && mySerial === loadSerial;
     try {
       const result = await withCurrentSnapshot(queries, signal, (snapshot) => loadCanonicalClaims(queries, snapshot, detailId, { signal }));
-      if (disposed || signal?.aborted) return;
+      if (!isCurrentLoad()) return;
+      clearDisposables();
+      lastHasReport = Boolean(result.hasReport);
       const claims = result.value || [];
       if (detailId) {
         const claim = claims[0];
@@ -788,7 +828,9 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           });
           actions.append(investigate);
         }
-        s.head.append(uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action', onClick:() => router.navigate('/results') }));
+        if (!s.head.querySelector('.ui-back-results-btn')) {
+          s.head.append(uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action ui-back-results-btn', onClick:() => router.navigate('/results') }));
+        }
         const excerpt = findingExcerpt(app, site, 3);
         if (excerpt) c.body.append(excerpt);
         c.body.append(actions);
@@ -826,6 +868,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           { cls:'ui-primary-action', onClick:() => runAutomaticAnalysis(app, router) });
         const index = indexSummary(app);
         disposables.push(index);
+        const starters = !result.hasReport ? starterFunctionsCard() : null;
         if (result.completeness !== 'complete') {
           host.replaceChildren(index.root, withStored(emptyState(text('結果を確認できませんでした', 'No results available'),
             partialNote, run)));
@@ -834,11 +877,16 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
             text('別の名前や数値を検索できます。', 'Try a different name or value.'),
             uiButton(text('調べる', 'Investigate'), { cls:'ui-primary-action', onClick:() => router.navigate('/investigate') }))), index.root);
         } else {
-          host.replaceChildren(emptyState(
-            text('目的別の解析', 'Goal analysis'),
-            text('HPや攻撃力などを調べます。', 'Look for goals such as HP and attack.'),
-            run, { icon:'investigate' },
-          ), index.root);
+          const children = [
+            emptyState(
+              text('目的別の解析', 'Goal analysis'),
+              text('HPや攻撃力などを調べます。', 'Look for goals such as HP and attack.'),
+              run, { icon:'investigate' },
+            ),
+            index.root,
+          ];
+          if (starters) children.push(starters);
+          host.replaceChildren(...children);
         }
         return;
       }
@@ -979,16 +1027,35 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       }
       host.append(index.root);
     } catch (error) {
-      if (!disposed && !signal?.aborted) {
+      if (isCurrentLoad()) {
         if (isBinaryUnboundError(error) || !app.store?.get?.('fileInfo')) host.replaceChildren(renderBinaryUnboundCard(app));
         else host.replaceChildren(errorState(text('結果を表示できませんでした', 'Could not show results'), String(error?.message || error)));
       }
     }
-  })();
+  };
+  const onReportUpdated = () => {
+    if (!disposed && !signal?.aborted) void load();
+  };
+  const onStageComplete = (event) => {
+    if (disposed || signal?.aborted || detailId || lastHasReport) return;
+    if (event?.detail?.stage === 'goals') void load();
+  };
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('hex:auto-report-updated', onReportUpdated);
+    document.addEventListener('hex:auto-analysis-stage', onStageComplete);
+  }
+  void load();
   return {
     root:s.root,
     getState:() => ({ selectedFinding }),
-    dispose:() => { disposed = true; for (const entry of disposables) entry.dispose?.(); },
+    dispose:() => {
+      disposed = true;
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('hex:auto-report-updated', onReportUpdated);
+        document.removeEventListener('hex:auto-analysis-stage', onStageComplete);
+      }
+      clearDisposables();
+    },
   };
 }
 

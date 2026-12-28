@@ -2,9 +2,10 @@ import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { showPinned, showAccuracyNotes, showFunctionReport } from '../js/panels-base.js';
-import { showGlobals } from '../js/tools-base.js';
+import { showGlobals, showLinkage, showIl2cpp, showTypes as showArmTypes } from '../js/tools-base.js';
 import { showTools, showTypes, showStructRecover, parseDebuggerArgument } from '../js/tools.js';
 import { closeAllSheets } from '../js/ui.js';
+import { sectionIndexRow } from '../js/ui/product-base.js';
 import { setLang } from '../js/i18n.js';
 
 function installMiniDom(lang = 'ja') {
@@ -420,5 +421,53 @@ describe('fe-sweep-r4-track-04: Track 4 regression tests', () => {
     const structText = env.overlays.textContent;
     assert.ok(structText.includes('Recover struct layout'), 'showStructRecover title should be English');
     assert.ok(!/[\u3040-\u30ff\u4e00-\u9faf]/.test(structText), `English showStructRecover must not contain Japanese text: ${structText}`);
+  });
+});
+
+describe('Selected language in Advanced tool sheets', () => {
+  for (const locale of ['en', 'ja']) it(locale + ': Linkage tabs, ARM types, and Unity metadata chooser', async () => {
+    env = installMiniDom(locale);
+    const en = locale === 'en';
+    const app = {
+      currentSlice: () => null,
+      store: { get: key => key === 'currentRegion' ? 'text' : key === 'architecture' ? 'arm64' : null },
+      notes: { typeOf: () => '' },
+      analyzeFunctionAt: async () => ({ model: { instructions: [], argRegs: [0] } }),
+    };
+    const expect = label => {
+      const visible = env.overlays.textContent;
+      assert.ok(visible.includes(label), visible);
+      if (en) assert.doesNotMatch(visible, /[\u3040-\u30ff\u4e00-\u9faf]/);
+    };
+    await showLinkage(app);
+    expect(en ? 'Imports' : '外部API');
+    const tabs = env.overlays.querySelectorAll('.chip');
+    tabs[1].click(); expect(en ? 'exported symbols' : '外部公開シンボル');
+    tabs[2].click(); expect(en ? 'file header' : 'ファイルヘッダ');
+    closeAllSheets();
+    await showArmTypes(app, 0x1000n);
+    expect(en ? 'Stack variables' : 'スタック上の変数');
+    closeAllSheets();
+    showIl2cpp(app);
+    expect(en ? 'Load global-metadata.dat' : 'global-metadata.dat を読み込む');
+  });
+});
+
+describe('Explorer section sizes', () => {
+  it('separates VM and file bytes for zero-fill without changing navigation, truncated or unknown sizes', () => {
+    env = installMiniDom('en');
+    const item = { name:'__common', addr:0x1000n, size:0n, region:{ zerofill:true, declaredSize:481512n } };
+    let clicks = 0;
+    const row = sectionIndexRow(item, () => { clicks++; });
+    const pair = row.querySelector('.ui-section-size-pair');
+    assert.deepEqual(pair.children.map(node => node.textContent), ['File: 0 B', 'VM: 481512 B']);
+    row.click(); assert.equal(clicks, 1);
+    for (const region of [{ zerofill:false, declaredSize:481512n }, { zerofill:true }]) {
+      const other = sectionIndexRow({ ...item, region }, () => {});
+      assert.equal(other.querySelector('.ui-section-size-pair'), null);
+      assert.equal(other.querySelector('.ui-list-row-meta').textContent, '0 bytes');
+    }
+    const huge = sectionIndexRow({ ...item, region:{ zerofill:true, declaredSize:9007199254740993n } }, () => {});
+    assert.match(huge.querySelector('.ui-section-size-pair').title, /9007199254740993 B/);
   });
 });

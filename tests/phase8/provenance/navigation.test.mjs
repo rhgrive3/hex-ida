@@ -428,13 +428,25 @@ test('C4-03 history paging retains records after the first sixteen without chang
   }
 });
 
+test('an optional instruction opener does not make null view options invalid', async () => {
+  const previous = globalThis.document;
+  globalThis.document = { createElement:tag => new Element(tag) };
+  try {
+    const f = await queryFixture();
+    assert.ok(createDecompilerProvenanceView(f.query, null).code);
+  } finally {
+    if (previous === undefined) delete globalThis.document; else globalThis.document = previous;
+  }
+});
+
 test('C4-03 product view preserves copied text and connects address lookup, line origins and assembly navigation', async () => {
   const previous = globalThis.document;
   globalThis.document = { createElement:tag => new Element(tag) };
   try {
     const f = await queryFixture();
     const opened = [];
-    const view = createDecompilerProvenanceView(f.query, { ...f.options, onNavigate:address => opened.push(address) });
+    const view = createDecompilerProvenanceView(f.query, { ...f.options, onOpenInstruction:address => opened.push(address),
+      onNavigate:() => assert.fail('a mapped instruction is not a generic address') });
     const [controls, code, status, details] = viewParts(view.root);
     assert.equal(view.code, code);
     assert.equal(code.textContent, f.query.value.lines.map(line => '    '.repeat(line.indent) + line.text).join('\n'));

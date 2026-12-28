@@ -191,37 +191,10 @@ void StructCtx::collect_float_names(const WorkRec* recs, uint32_t count) {
   // Scan recs for float/double/long double declarations
   for (uint32_t i = 0u; i < count; ++i) {
     if (recs[i].blank || recs[i].removed) continue;
-    Str c = recs[i].code;
-    if (c.n < 7u) continue;
-    char c0 = c.p[0];
-    if (c0 != 'f' && c0 != 'd' && c0 != 'l' && c0 != 'c' && c0 != 'v' && c0 != 's') continue;
-    uint32_t p = 0u;
-    uint32_t ws = p;
-    while (p < c.n && is_word(c.p[p])) ++p;
-    Str w = c.slice(ws, p);
-    if (w.eq_c("const") || w.eq_c("volatile") || w.eq_c("static")) {
-      while (p < c.n && is_ws(c.p[p])) ++p;
-      ws = p;
-      while (p < c.n && is_word(c.p[p])) ++p;
-      w = c.slice(ws, p);
-    }
-    bool is_flt = false;
-    if (w.eq_c("float") || w.eq_c("double")) {
-      is_flt = true;
-    } else if (w.eq_c("long")) {
-      while (p < c.n && is_ws(c.p[p])) ++p;
-      uint32_t w2s = p;
-      while (p < c.n && is_word(c.p[p])) ++p;
-      if (c.slice(w2s, p).eq_c("double")) is_flt = true;
-    }
-    if (!is_flt) continue;
-    uint32_t sp = p;
-    while (p < c.n && is_ws(c.p[p])) ++p;
-    if (p == sp || p >= c.n || !is_ident_start(c.p[p])) continue;
-    uint32_t ns = p;
-    while (p < c.n && is_word(c.p[p])) ++p;
-    Str name = c.slice(ns, p);
-    if (!is_float_name(name)) float_names.push(arena, name);
+    (void)visit_fp_declarators(recs[i].code, [&](Str name) {
+      if (!is_float_name(name)) float_names.push(arena, name);
+      return true;
+    });
   }
   // Build NUL-separated float_blob
   StrBuf fb;

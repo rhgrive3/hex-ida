@@ -1,20 +1,20 @@
 {
   "schemaVersion": 1,
   "wasm": {
-    "rawBytes": 4286177,
-    "gzip9Bytes": 1668614,
+    "rawBytes": 4421046,
+    "gzip9Bytes": 1734744,
     "gzipVarianceNote": "±0.5% across zlib versions",
-    "exports": 396,
+    "exports": 402,
     "imports": 0
   },
   "testRegistry": {
-    "totalRegistered": 5167,
+    "totalRegistered": 5171,
     "unregisteredBaseline": 0,
     "knownFailing": 97,
     "byOwner": {
-      "COMMON": 3859,
+      "COMMON": 3861,
       "independent-verify": 1,
-      "WO-1": 294,
+      "WO-1": 296,
       "WO-2": 212,
       "WO-3": 61,
       "WO-4": 203,
