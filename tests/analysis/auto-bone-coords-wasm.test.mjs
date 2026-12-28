@@ -50,3 +50,23 @@ test('auto.js findings() surfaces bone_coords signal', () => {
   assert.equal(boneHits[0].status, 'referenced');
   assert.equal(boneHits[0].users[0].name, 'update_skeleton');
 });
+
+test('PR #10225: operation and engine are independent for qualified bone labels', () => {
+  const result = scanBoneCoordsWasm([
+    'SkinnedMeshRenderer: boneWeights',
+    'USkeletalMeshComponent: BoneTransforms',
+    'UnityEngine::GetBoneWorldPosition',
+    'USkinnedMeshComponent::GetBoneTransform',
+    'SkinnedMeshRenderer::GetBoneMatrix',
+    'Mesh: boneWeights',
+    'CustomSkeleton::GetBoneMatrix',
+    'SkinnedMeshRenderer USkeletalMeshComponent boneWeights',
+  ]);
+  assert.deepEqual(result.matches.map(m => [m.engine, m.kind]), [
+    ['unity', 'skinning'], ['unreal', 'boneMatrix'], ['unity', 'boneTransform'],
+    ['unreal', 'boneTransform'], ['unity', 'boneMatrix'], ['generic', 'skinning'],
+    ['generic', 'boneMatrix'], ['generic', 'skinning'],
+  ]);
+  assert.deepEqual(result.byEngine, { unity:3, unreal:2, raylib:0, generic:3 });
+  assert.deepEqual(result.byKind, { boneTransform:2, boneMatrix:3, skeletonRef:0, skinning:3 });
+});

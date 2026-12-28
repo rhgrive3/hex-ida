@@ -116,9 +116,8 @@ inline bool has_unreal_context(const B* s, U len) {
 
 inline bool has_unity_context(const B* s, U len) {
   return has_tok(s, len, "UnityEngine") ||
-         has_tok(s, len, "Animator") ||
          has_tok(s, len, "SkinnedMeshRenderer") ||
-         has_tok(s, len, "Mesh");
+         has_tok(s, len, "HumanBodyBones");
 }
 
 struct Match {
@@ -136,6 +135,11 @@ Match classify_bone_name(const B* s, U len) {
 
   const bool is_unreal = has_unreal_context(s, len);
   const bool is_unity = has_unity_context(s, len);
+  // #10225/5078673006: SkinnedMeshRenderer: boneWeights is Unity skinning,
+  // not generic skinning or a bare skeleton. Keep unclear or conflicting
+  // owners generic (test_auto_bone_coords_native.cpp, auto-bone-coords-wasm.test.mjs).
+  const BoneEngine owner = is_unreal == is_unity ? kEngineGeneric
+      : is_unreal ? kEngineUnreal : kEngineUnity;
 
   // Unreal-specific structs / fields
   if (has_tok(s, len, "BoneSpaceTransforms") || has_tok(s, len, "CachedComponentSpaceTransforms")) {
@@ -146,18 +150,22 @@ Match classify_bone_name(const B* s, U len) {
   }
   if (has_tok(s, len, "GetBoneLocation") || has_tok(s, len, "GetBoneQuaternion") ||
       has_tok(s, len, "GetSocketTransform") || has_tok(s, len, "GetSocketLocation")) {
-    return {is_unreal ? kEngineUnreal : kEngineGeneric, kKindBoneTransform};
+    return {owner, kKindBoneTransform};
   }
   if (has_tok(s, len, "GetBoneMatrix") || has_tok(s, len, "GetRefPoseMatrix")) {
-    return {is_unreal ? kEngineUnreal : kEngineGeneric, kKindBoneMatrix};
+    return {owner, kKindBoneMatrix};
   }
   if (has_tok(s, len, "GetBoneIndex") || has_tok(s, len, "GetBoneName")) {
-    return {is_unreal ? kEngineUnreal : kEngineGeneric, kKindSkeletonRef};
+    return {owner, kKindSkeletonRef};
   }
 
   // Unity (IL2CPP / Animator / SkinnedMeshRenderer / Mesh)
   if (has_tok(s, len, "GetBoneTransform")) {
-    return {is_unreal ? kEngineUnreal : is_unity ? kEngineUnity : kEngineGeneric, kKindBoneTransform};
+    // Animator.GetBoneTransform and Mesh.GetBoneTransform are recognized
+    // method pairs. The words Animator or Mesh alone are not engine evidence.
+    if (!is_unreal && !is_unity && (has_tok(s, len, "Animator") || has_tok(s, len, "Mesh")))
+      return {kEngineUnity, kKindBoneTransform};
+    return {owner, kKindBoneTransform};
   }
   if (has_tok(s, len, "get_bindposes")) {
     return {kEngineUnity, kKindBoneMatrix};
@@ -190,7 +198,7 @@ Match classify_bone_name(const B* s, U len) {
   // Generic 3D engines / glTF / Assimp / shader skinning uniforms
   if (has_tok(s, len, "GetBonePosition") || has_tok(s, len, "GetBoneWorldPosition") ||
       has_tok(s, len, "bonePoses") || has_tok(s, len, "skeletonPose")) {
-    return {kEngineGeneric, kKindBoneTransform};
+    return {owner, kKindBoneTransform};
   }
   if (has_tok(s, len, "boneMatrices") || has_tok(s, len, "BoneMatrices") ||
       has_tok(s, len, "jointMatrices") || has_tok(s, len, "JointMatrices") ||
@@ -198,11 +206,11 @@ Match classify_bone_name(const B* s, U len) {
       has_tok(s, len, "inverseBindMatrices") || has_tok(s, len, "boneTransforms") ||
       has_tok(s, len, "BoneTransforms") || has_tok(s, len, "CalcBoneMatrix") ||
       has_tok(s, len, "ComputeSkinningMatrix")) {
-    return {kEngineGeneric, kKindBoneMatrix};
+    return {owner, kKindBoneMatrix};
   }
   if (has_tok(s, len, "boneCount") || has_tok(s, len, "boneWeights") ||
       has_tok(s, len, "vertexBoneWeights") || has_tok(s, len, "boneIndices")) {
-    return {kEngineGeneric, kKindSkinning};
+    return {owner, kKindSkinning};
   }
 
   // PR #10225: owner tokens alone are fallback evidence. Do not hide

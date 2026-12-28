@@ -65,6 +65,18 @@ int main() {
   assert(methods[1].engine == 1 && methods[1].kind == 4);
   assert(methods[2].engine == 1 && methods[2].kind == 2);
   assert(methods[3].engine == 4 && methods[3].kind == 1);
+  // #10225/5078673006: preserve unambiguous class evidence for generic operations.
+  const auto owners = run_batch({"SkinnedMeshRenderer: boneWeights",
+                                 "USkeletalMeshComponent: BoneTransforms",
+                                 "UnityEngine::GetBonePosition",
+                                 "Mesh: boneIndices",
+                                 "USkeletalMeshComponent SkinnedMeshRenderer boneMatrices"});
+  assert(owners[0].engine == 1 && owners[0].kind == 4);
+  assert(owners[1].engine == 2 && owners[1].kind == 2);
+  assert(owners[2].engine == 1 && owners[2].kind == 1);
+  assert(owners[3].engine == 4 && owners[3].kind == 4);
+  assert(owners[4].engine == 4 && owners[4].kind == 2);
+
   const std::vector<std::string> names = {
       // Unreal
       "USkinnedMeshComponent::GetBoneLocation",
