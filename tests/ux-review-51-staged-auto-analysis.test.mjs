@@ -1165,6 +1165,38 @@ test('REG-10194-GRAPH: a symbol refinement during automatic indexing retries onl
   }
 });
 
+test('REG-IMPORT-DURING-INDEX: bytes that change during indexing are read again, another file is not', async () => {
+  for (const change of ['once', 'always', 'file']) {
+    const app = createHarnessApp(), attempts = { strings:0, program:0 };
+    const scan = (kind, value) => async () => {
+      if (++attempts[kind] === 1 || change === 'always') {
+        if (change === 'file') app.store.set({ sliceIndex:1 });
+        throw Object.assign(new Error(`stale shared ${kind}`), { stale:true });
+      }
+      return value;
+    };
+    app.ensureStrings = scan('strings', Object.assign([{ text:'coin' }], { complete:true }));
+    app.ensureProgram = scan('program', { callCount:17, refCount:2 });
+    const providers = app._buildV6AutoProviders(1, 0);
+    if (change === 'always') {
+      await assert.rejects(providers.indexStrings(), /stale shared strings/);
+      await assert.rejects(providers.indexCallGraph(), /stale shared program/);
+      assert.deepEqual(attempts, { strings:4, program:4 });
+    } else {
+      const strings = await providers.indexStrings();
+      if (change === 'file') {
+        assert.equal(strings, null);
+        assert.equal(attempts.strings, 1);
+      } else {
+        assert.equal(strings.count, 1);
+        assert.equal((await providers.indexCallGraph()).callCount, 17);
+        assert.deepEqual(attempts, { strings:2, program:2 });
+      }
+    }
+    app.v6.dispose();
+  }
+});
+
 test('REG-DISCOVERY-OWNER: staged graph retries discovery on the replacement index only for the same artifact', async t => {
   const { installDemandDrivenAnalysis } = await import('../js/analysis/demand-driven-runtime.js');
   const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');

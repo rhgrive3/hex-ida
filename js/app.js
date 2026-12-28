@@ -3111,6 +3111,19 @@ export class App {
     const hubPrefix = isEmbedRoute ? '/' : (isDevRoot ? 'dist/' : '');
     const disableOptionalHubs = Boolean(this._isEphemeralMode?.())
       || (isDevRoot && !(typeof globalThis !== 'undefined' && globalThis.__HEX_ENABLE_DEV_HUBS__ === true));
+    // REG-IMPORT-DURING-INDEX (tests/ux-review-51-staged-auto-analysis.test.mjs):
+    // importing a project or patching a byte 3 s after opening made the scan in
+    // flight stale, and the file kept "Some indexing steps failed" for good. The
+    // same file and slice are still open, so read the new bytes. Symbol changes
+    // have their own retry in ensureCurrentProgram.
+    const onCurrentBytes = async (scan, signal) => {
+      for (let retry = 0; ; retry++) {
+        try { return await scan(); }
+        catch (error) {
+          if (retry === 3 || signal?.aborted || !isCurrent() || !error?.stale || !/^stale shared (?:strings|program)$/.test(error.message)) throw error;
+        }
+      }
+    };
     return {
       isCurrent,
       cachedStagedAnalysis,
@@ -3268,7 +3281,7 @@ export class App {
           : (this.stringIndex || null);
         if (!strings && (regions.length > 0 || hasCustomStrings) && typeof this.ensureStrings === 'function') {
           try {
-            strings = await this.ensureStrings({ autoWasm:true, completeScan:true, signal, onProgress:reportStringsProgress });
+            strings = await onCurrentBytes(() => this.ensureStrings({ autoWasm:true, completeScan:true, signal, onProgress:reportStringsProgress }), signal);
           } catch (error) {
             if (signal?.aborted || !isCurrent()) return null;
             throw error;
@@ -3284,7 +3297,7 @@ export class App {
             const prevRegions = strings.scannedRegions ?? 0;
             const prevCursor = strings.cursor;
             try {
-              strings = await this.continueStrings({ autoWasm:true, signal, onProgress:reportStringsProgress });
+              strings = await onCurrentBytes(() => this.continueStrings({ autoWasm:true, signal, onProgress:reportStringsProgress }), signal);
             } catch (error) {
               if (signal?.aborted || !isCurrent()) return null;
               throw error;
@@ -3324,13 +3337,13 @@ export class App {
             // REG-10194-GRAPH (ux-review-51): names may arrive mid-scan.
             // Retry stale symbols only while the same file and slice are open.
             const { ensureCurrentProgram } = await import('./analysis/shared-app-artifacts.js');
-            program = await ensureCurrentProgram(this, {
+            program = await onCurrentBytes(() => ensureCurrentProgram(this, {
               autoWasm:true, signal, priority:'background',
               onProgress: (p) => {
                 if (signal?.aborted || !isCurrent()) return;
                 onProgress?.({ completed: p?.done ?? 0, total: p?.all ?? 0 });
               },
-            }, isCurrent);
+            }, isCurrent), signal);
           } catch (error) {
             if (signal?.aborted || !isCurrent()) return null;
             throw error;
