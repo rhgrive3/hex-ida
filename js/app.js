@@ -110,9 +110,13 @@ function isRawFile(info) {
 }
 
 // REG-10218: a completed delta would skip the graph provider altogether.
-// Keep independent stages and summary-only sessions without a loaded index.
+// A summary can outlive its index. Require proof from the graph stage itself
+// and never let a verified summary hide a loaded manual index.
 function stagedCacheForProgram(cache, program) {
-  if (!cache || !program || program.__hexAutoWasm === true) return cache;
+  if (!cache) return cache;
+  const graph = cache.stages?.callgraph;
+  if (graph?.completed === true && graph.autoWasm === true &&
+      (!program || program.__hexAutoWasm === true)) return cache;
   return {
     ...cache,
     stages: { ...cache.stages, callgraph: { completed:false }, goals: { completed:false } },
@@ -3171,7 +3175,7 @@ export class App {
         const partial = program.completeness?.complete === false || program.statsComplete === false
           || graph?.callsComplete === false || graph?.refsComplete === false
           || Boolean(program.callsCapped || program.refsCapped);
-        return { functionCount, callCount, refCount, partial };
+        return { functionCount, callCount, refCount, partial, autoWasm:program.__hexAutoWasm === true };
       },
       rankGoalCandidates: async ({ signal } = {}) => {
         if (!isCurrent() || signal?.aborted) return null;
@@ -3789,13 +3793,29 @@ export class App {
       if (resume.lastGoal?.text) {
         this.lastGoal = { text: resume.lastGoal.text };
       }
-      if (resume.stagedAutoAnalysis) {
-        this.v6?.restoreStagedAutoAnalysis?.(resume.stagedAutoAnalysis);
-        this.stagedGoalCandidates = Array.isArray(resume.stagedAutoAnalysis.goalCandidatesSummary)
-          ? resume.stagedAutoAnalysis.goalCandidatesSummary.slice()
+      let staged = stagedCacheForProgram(resume.stagedAutoAnalysis, this.program);
+      // A manual index invalidates prior completions even for imports without
+      // a summary. An incomplete import alone cannot invalidate a live WASM graph.
+      const invalidateGraph = Boolean(this.program && this.program.__hexAutoWasm !== true);
+      if (staged || invalidateGraph) {
+        // An explicit import can arrive after analysis. Keep verified live
+        // results together instead of replacing only the candidate list.
+        if (!mergeExisting && !invalidateGraph && !staged.stages?.goals?.completed) {
+          const live = stagedCacheForProgram(this.v6?.exportStagedAutoAnalysisCache?.(), this.program);
+          if (live?.stages?.goals?.completed) {
+            staged = {
+              ...staged,
+              stages: { ...staged.stages, callgraph:live.stages.callgraph, goals:live.stages.goals },
+              goalCandidatesSummary: live.goalCandidatesSummary,
+            };
+          }
+        }
+        this.v6?.restoreStagedAutoAnalysis?.(staged, { invalidateGraph });
+        this.stagedGoalCandidates = Array.isArray(staged?.goalCandidatesSummary)
+          ? staged.goalCandidatesSummary.slice()
           : [];
         try { this.store?.set?.({ goalCandidates: this.stagedGoalCandidates }); } catch { recordFallback('app:catch_L3381'); /* non-fatal */ }
-        const cachedEntries = resume.stagedAutoAnalysis.recoveredNamesSummary?.entries;
+        const cachedEntries = staged?.recoveredNamesSummary?.entries;
         if (Array.isArray(cachedEntries) && cachedEntries.length > 0 && this.symbols && this.symbols !== EMPTY_INDEX && typeof this.symbols.addNames === 'function') {
           const toAdd = [];
           for (const entry of cachedEntries) {

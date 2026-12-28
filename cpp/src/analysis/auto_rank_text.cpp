@@ -129,6 +129,7 @@ struct Dictionary {
   Goal goals[31];
   U size,columns,extra_begin;
   struct Link { U rule; uint16_t next; uint8_t slot,third; };
+  static_assert(Candidates::limit <= 256, "Candidate IDs must fit in Link::slot");
   U singles[1024],pairs[4096],links;
   Candidates always;
   Link heads[1536];

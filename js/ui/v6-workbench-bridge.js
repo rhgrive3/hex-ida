@@ -2980,8 +2980,20 @@ export class V6Workbench {
     }
   }
 
-  restoreStagedAutoAnalysis(rawCached, { emit = true } = {}) {
+  restoreStagedAutoAnalysis(rawCached, { emit = true, invalidateGraph = false } = {}) {
     const cached = normalizeStagedAutoAnalysis(rawCached);
+    // REG-10218: a manual index invalidates both graph and goals on import.
+    // Clear old completions even if normalization drops the last saved stage.
+    const prior = this._autoAnalysisState.staged;
+    if (invalidateGraph && prior?.stages) {
+      const empty = makeInitialStagedState();
+      for (const id of ['callgraph', 'goals']) {
+        if (prior.stages[id].status === AUTO_ANALYSIS_STATUS.DONE) prior.stages[id] = empty.stages[id];
+      }
+      prior.goalCandidatesSummary = [];
+      if (prior.status === AUTO_ANALYSIS_STATUS.DONE) prior.status = AUTO_ANALYSIS_STATUS.IDLE;
+      if (!cached && emit) this._emitAutoAnalysisUpdate();
+    }
     if (!cached) return false;
     if (!this._autoAnalysisState.staged) {
       this._autoAnalysisState.staged = makeInitialStagedState(AUTO_ANALYSIS_STATUS.IDLE);
@@ -3019,6 +3031,7 @@ export class V6Workbench {
         status: AUTO_ANALYSIS_STATUS.DONE,
         completed: cs.callgraph.functionCount,
         total: cs.callgraph.functionCount,
+        autoWasm: cs.callgraph.autoWasm,
         functionCount: cs.callgraph.functionCount,
         callCount: cs.callgraph.callCount,
         refCount: cs.callgraph.refCount,
@@ -3084,6 +3097,7 @@ export class V6Workbench {
         },
         callgraph: {
           completed: finished(staged.stages.callgraph),
+          autoWasm: staged.stages.callgraph.autoWasm === true,
           functionCount: staged.stages.callgraph.functionCount,
           callCount: staged.stages.callgraph.callCount,
           refCount: staged.stages.callgraph.refCount,
@@ -3810,6 +3824,7 @@ export class V6Workbench {
             staged.stages.callgraph.completed = staged.stages.callgraph.functionCount;
             staged.stages.callgraph.total = staged.stages.callgraph.functionCount;
           }
+          staged.stages.callgraph.autoWasm = cgRes?.autoWasm === true;
           staged.stages.callgraph.partial = cgRes?.partial === true;
           staged.stages.callgraph.status = AUTO_ANALYSIS_STATUS.DONE;
           staged.stages.callgraph.completedAt = Date.now();
