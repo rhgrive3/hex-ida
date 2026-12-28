@@ -22,6 +22,11 @@ const SIGNALS = [
   { id: 'purchase', level: 'high', re: /storekit|skpayment|receipt|verifyreceipt|subscription|in_?app_?purchase/i, max: 6 },
   { id: 'debuglog', level: 'low', re: /\bdebug\b|verbose|assert|FIXME/i, caseRe: /\bTODO\b/, max: 4 },
   { id: 'path', level: 'low', re: /^\/(Users|var|private|tmp|Applications)\/[^\s"']{4,}/, max: 6 },
+  { id: 'depth_state', level: 'normal', re: /(?:\b(?:glDepthFunc|glDepthMask|glClearDepthf?|glDepthRangef?|GL_DEPTH_TEST|rl(?:Enable|Disable)Depth(?:Test|Mask)|DepthEnable|DepthTest|ZTest|ZWrite|DepthFunc|DepthWriteMask|OMSetDepthStencilState|OMSetDepthBounds|CreateDepthStencilState|vkCmdSetDepth(?:TestEnable|WriteEnable|CompareOp|BoundsTestEnable|Bounds|Bias)|depthTestEnable|depthWriteEnable|depthCompareOp|depthCompareFunction|isDepthWriteEnabled|MTLDepthStencilDescriptor|MTLDepthStencilState|VkPipelineDepthStencilStateCreateInfo)\b|setDepth(?:CompareFunction|WriteEnabled|StencilState):?)/, max: 12 },
+  { id: 'bone_coords', level: 'normal', re: /(?:\b(?:GetBoneMatrix|GetBoneLocation|GetBoneQuaternion|GetBoneTransform|GetBoneWorldPosition|GetBonePosition|GetSocketTransform|GetSocketLocation|BoneSpaceTransforms|CachedComponentSpaceTransforms|ComponentToWorld|FBoneContainer|HumanBodyBones|SkinnedMeshRenderer|USkinnedMeshComponent|USkeletalMeshComponent|UpdateModelAnimationBones|UpdateModelAnimation|LoadModelAnimations|LoadBoneInfoGLTF|BuildPoseFromParentJoints|boneNormalMatrices|vertexBoneWeights|boneMatrices|BoneMatrices|jointMatrices|JointMatrices|skinMatrices|SkinningMatrices|inverseBindMatrices|boneTransforms|BoneTransforms|get_bindposes|get_boneWeights|get_rootBone|get_bones)\b)/, max: 12 },
+  { id: 'visibility_occlusion', level: 'normal', re: /(?:\b(?:GL_ANY_SAMPLES_PASSED|GL_SAMPLES_PASSED|GLAD_GL_ARB_occlusion_query2?|GL_ARB_occlusion_query|MTLVisibilityResultMode|visibilityResultBuffer|D3D11_QUERY_OCCLUSION|D3D12_QUERY_TYPE_OCCLUSION|D3D12_QUERY_TYPE_BINARY_OCCLUSION|VK_QUERY_TYPE_OCCLUSION|LineOfSightTo|LineTraceSingleByChannel|LineTraceSingleByObjectType|LineTraceSingleByProfile|WasRecentlyRendered|bHiddenInGame|SetActorHiddenInGame|HZBOcclusion|TestPlanesAABB|CalculateFrustumPlanes|OnBecameVisible|OnBecameInvisible|GetRayCollision(?:Mesh|Box|Sphere|Triangle|Quad)|OcclusionQuery|OcclusionCulling|IsOccluded|FrustumCull|IsInFrustum|ViewFrustum|CheckLineOfSight|HasLineOfSight)\b|setVisibilityResultMode:?)/, max: 12 },
+  { id: 'view_proj_matrix', level: 'normal', re: /(?:\b(?:ProjectWorldLocationToScreen|ProjectWorldToScreen|DeprojectScreenPositionToWorld|FViewMatrices|FSceneView|WorldToScreenPoint|WorldToViewportPoint|ScreenToWorldPoint|get_worldToCameraMatrix|set_worldToCameraMatrix|get_projectionMatrix|set_projectionMatrix|GetGPUProjectionMatrix|GetWorldToScreen|GetWorldToScreenEx|GetCameraMatrix|MatrixLookAt|MatrixPerspective|MatrixOrtho|MatrixFrustum|rlFrustum|rl(?:Get|Set)Matrix(?:Modelview|Projection(?:Stereo)?)|XMMatrixLookAt(?:LH|RH)|XMMatrixLookTo(?:LH|RH)|XMMatrixPerspectiveFov(?:LH|RH)|XMMatrixOrthographic(?:LH|RH)|WorldToScreen|ScreenToWorld|ViewProjectionMatrix|viewProjectionMatrix|ViewProjection|MVPMatrix|ModelViewProjection|mvpMatrix|matMVP|ViewMatrix|viewMatrix|matView|ProjectionMatrix|projectionMatrix|matProj|GetViewProjectionMatrix|GetViewMatrix|GetProjectionMatrix)\b)/, max: 12 },
+  { id: 'aim_assist', level: 'normal', re: /(?:\b(?:AimAssist(?:Enabled|Settings|Config|Strength|Weight|Scale|Factor|Sensitivity|Range|MaxRange|Distance|Angle|FOV|Fov|Cone|Radius|Magnetism|Friction|Slowdown|Damping|Pull|Snap|Adhesion)?|aimAssist|bEnableAimAssist|enableAimAssist|(?:Set|Is)AimAssistEnabled|(?:Update|Apply|Calc|Compute|Process)AimAssist|UAimAssistTargetManagerComponent|UAimAssistInputModifier|FAimAssist(?:Settings|Filter|TargetOptions)|ULyraAimAssistTargetComponent|AimMagnetism|Magnetism(?:Strength|Range|Radius|Angle)|StickyAim(?:Strength)?|AutoAim(?:Strength)?|AimLock|LockOnAssist|TrackingAssist|SnapAim|ReticleAdhesion|TargetAdhesion|AimFriction|ReticleFriction(?:Range)?|AimSlowdown|(?:Inner|Outer)AimAssistRadius|aim_assist(?:_strength|_range|_fov|_angle)?|aim_magnetism|sticky_aim|auto_aim|aim_friction|aim_slowdown)\b)/, max: 12 },
 ];
 const ALL_SIGNALS_RE = new RegExp(
   SIGNALS.flatMap((sig) => (sig.caseRe ? [`(?:${sig.re.source})`, `(?:${sig.caseRe.source})`] : [`(?:${sig.re.source})`])).join('|'),
@@ -377,6 +382,11 @@ export async function autoAnalyze(opts) {
       capped: !!(program && (program.callsCapped || program.refsCapped)),
     },
     wasmAnalysis: null,
+    depthState: null,
+    boneCoords: null,
+    visibility: null,
+    viewProj: null,
+    aimAssist: null,
     notes: [],
   };
 
@@ -402,6 +412,44 @@ export async function autoAnalyze(opts) {
   progress({ phase: 'map', done: 0, all: 1 });
   const fields = o.fields || null;
   report.map = autoMap({ fields, program, symbols, strings, region });
+  // PR #10225: use the engine matches for the automatic report. The manual
+  // findings() regexes are not a fallback for a missing native operation.
+  const [{ graphicsSteps }, ...graphics] = await Promise.all([
+    import('./analysis/auto-graphics-wasm.js'),
+    import('./analysis/auto-depth-state-wasm.js'),
+    import('./analysis/auto-bone-coords-wasm.js'),
+    import('./analysis/auto-visibility-wasm.js'),
+    import('./analysis/auto-view-proj-wasm.js'),
+    import('./analysis/auto-aim-assist-wasm.js'),
+  ]);
+  const fieldsAndSignals = [
+    ['depthState', 'depth_state'],
+    ['boneCoords', 'bone_coords'],
+    ['visibility', 'visibility_occlusion'],
+    ['viewProj', 'view_proj_matrix'],
+    ['aimAssist', 'aim_assist'],
+  ];
+  const batches = await paceSteps(graphicsSteps(graphics.map(m => m.spec), symbols, program, strings), { isCancelled:cancelled });
+  if (batches.cancelled) {
+    report.notes.push('cancelled');
+    return report;
+  }
+  for (const [index, [field, id]] of fieldsAndSignals.entries()) {
+    report[field] = batches.value[index];
+    // Native priority has already been applied before both caps (#10225).
+    for (const hit of report[field].matches.slice(0, 12)) {
+      const actionable = hit.callers.length > 0;
+      report.findings.push({
+        id, level:'normal', text:hit.name, addr:hit.addr, actionable,
+        status:actionable ? 'referenced' : 'unreferenced',
+        xrefsComplete:hit.xrefsComplete, users:hit.callers,
+      });
+    }
+  }
+  if (batches.value.some(group => group.total)) {
+    const { prioritizeFindings } = await import('./analysis/auto-summary-wasm.js');
+    report.findings = prioritizeFindings(report.findings);
+  }
   report.stats.classes = fields ? fields.classCount : 0;
   report.stats.fields = fields ? fields.fieldCount : 0;
   await tick();
