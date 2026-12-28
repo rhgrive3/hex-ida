@@ -106,8 +106,8 @@ test('a question that asks for more than the saved value, or a weak vote, stays 
   for (const [text, key] of [['コインが増える場所'], ['コインを増やしたい'], ['コインの数'], ['where coins increase'], ['add coin'], ['コイン'], ['スコアが加算される', 'score'],
     ['経験値が増える処理', 'exp'], ['メダルを獲得する処理', 'medal'], ['HP', 'hp'],
     ['コインを増やしてください'], ['コインを増やす方法'], ['コインを増やす関数はどこですか？'], ['コインを使う処理'], ['所持金を変更したい'], ['スコアを上げたい', 'score'], ['HPを回復する処理', 'hp'],
-    ['レベルアップ処理', 'level'], ['スタミナを消費する処理', 'stamina'], ['how to get more coins'], ['where is the score updated', 'score'], ['spend stamina', 'stamina'], ['level up', 'level']]) assert.equal(verdict(text, key), VERDICT.LIKELY, text);
-  for (const [text, key] of [['敵のHP', 'hp'], ['enemy hp', 'hp'], ['ボスの体力', 'hp'], ['コインの最大値'], ['max coin'], ['coin cost'], ['2PのHP', 'hp'], ['player 2 hp', 'hp'], ['レベルアップに必要な経験値', 'exp']]) assert.equal(verdict(text, key), VERDICT.AMBIGUOUS, text);
+    ['レベルアップ処理', 'level'], ['スタミナを消費する処理', 'stamina'], ['how to get more coins'], ['where is the score updated', 'score'], ['spend stamina', 'stamina'], ['level up', 'level'], ["where a player gets coins"], ['player1', 'player1']]) assert.equal(verdict(text, key), VERDICT.LIKELY, text);
+  for (const [text, key] of [['敵のHP', 'hp'], ['enemy hp', 'hp'], ['ボスの体力', 'hp'], ['コインの最大値'], ['max coin'], ['coin cost'], ['2PのHP', 'hp'], ['プレイヤー2のHP', 'hp'], ['フレンドのスコア', 'score'], ['next level', 'level'], ['player 2 hp', 'hp'], ['レベルアップに必要な経験値', 'exp']]) assert.equal(verdict(text, key), VERDICT.AMBIGUOUS, text);
   const weak = [{ ...row(0x100n, 50, 'coin') }];
   weak[0].reasons[0].points = 4;
   assert.equal(prefer(null, weak).verdict, VERDICT.AMBIGUOUS);

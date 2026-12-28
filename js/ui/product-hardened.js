@@ -1264,7 +1264,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       if (goesOn) void run(result.status, true);
     } catch (error) {
       if (signal.aborted || disposed) return;
-      if (quiet) {
+      if (quiet && !isBinaryUnboundError(error)) {
         // The rows found so far stay. Say why the rest is missing, with a way on.
         let pressed = false;
         const failed = statusNotice(continueFrom?.reason || 'partial-strings', /** @type {any} */ ({

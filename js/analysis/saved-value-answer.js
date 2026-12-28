@@ -21,14 +21,16 @@ const TELLING = 18;
 const hex = value => `0x${value.toString(16).toUpperCase()}`;
 
 // Whose value, which bound of it, or a value about it. A key such as "hp" does not say that it is the enemy's.
-const OWNER = /敵|相手|味方|仲間|ボス|モンスター|\bcpu\b|\b(?:enem(?:y|ies)|boss(?:es)?|opponents?|rivals?|all(?:y|ies)|monsters?|npcs?|teammates?)\b/iu;
-const BOUND = /最大|最小|最高|最低|上限|下限|ハイスコア|ベスト|前回|累計|\b(?:max(?:imum)?|min(?:imum)?|limit|cap|high(?:est)?|low(?:est)?|best|previous|last)\b/iu;
-const ABOUT = /価格|値段|費用|コスト|必要|倍率|確率|割合|報酬|単価|ランキング|\b(?:costs?|prices?|required|needed|multiplier|rate|ratio|chance|rewards?|ranking)\b/iu;
-const NUMBERED = /(?<![a-z_])(?:[a-z]\s*player|player\s*[a-z0-9]|[0-9]+\s*[pP]|[pP]\s*[0-9]+)(?![a-z])|(?:level|lv\.?|レベル)\s*[0-9]+/iu;
+const OWNER = /敵|相手|味方|仲間|ボス|モンスター|フレンド|友達|他の|\bcpu\b|\b(?:enem(?:y|ies)|boss(?:es)?|opponents?|rivals?|all(?:y|ies)|monsters?|npcs?|teammates?|friends?|other)\b/iu;
+const BOUND = /最大|最小|最高|最低|上限|下限|ハイスコア|ベスト|前回|累計|トップ|合計|次の|\b(?:max(?:imum)?|min(?:imum)?|limit|cap|high(?:est)?|low(?:est)?|best|previous|last|top|next|record)\b/iu;
+const ABOUT = /価格|値段|費用|コスト|必要|倍率|確率|割合|報酬|単価|ボーナス|\b(?:costs?|prices?|required|needed|multiplier|rate|ratio|chance|rewards?|bonus)\b/iu;
+const NUMBERED = /(?<![a-z_])(?:[b-z]\s*player|player(?:\s*[0-9]+|\s+[a-z])|[0-9]+\s*[pP]|[pP]\s*[0-9]+)(?![a-z])|プレイヤー\s*[a-z0-9]|[0-9]\s*人目|(?:level|lv\.?|レベル)\s*[0-9]+/iu;
 /** Whether the question names more than the saved value. */
-function asksForMore(goal) {
-  const text = String(goal?.text ?? '').normalize('NFKC');
-  return text !== '' && !presetLabelId(text) && [OWNER, BOUND, ABOUT, NUMBERED].some(re => re.test(text));
+function asksForMore(goal, key) {
+  let text = String(goal?.text ?? '').normalize('NFKC');
+  // "player1" names the key itself, not somebody's value.
+  if (key) text = text.split(new RegExp(`(?<![a-z0-9])${key.replace(/[^\p{L}\p{N}]/gu, '\\$&')}(?![a-z0-9])`, 'iu')).join(' ');
+  return text.trim() !== '' && !presetLabelId(text) && [OWNER, BOUND, ABOUT, NUMBERED].some(re => re.test(text));
 }
 
 function savedPlace(candidate, items, timers) {
@@ -72,7 +74,7 @@ function savedValueAnswer(goal, ranked, { stateKeys = null, countdowns = null } 
     fromSave:true, savedAs:best.item.key, functions:sites.slice(0, 12).map(({ addr, name }) => ({ addr, name })), sites, siteCount:sites.length,
     updates:[], evidence:[], verifications:[], reasons:[best.reason],
   };
-  return { goal, kind:'location', verdict:best.item.key != null && !rival && telling && !asksForMore(goal) ? VERDICT.LIKELY : VERDICT.AMBIGUOUS, top, runnerUp:null, missing:[],
+  return { goal, kind:'location', verdict:best.item.key != null && !rival && telling && !asksForMore(goal, best.item.key) ? VERDICT.LIKELY : VERDICT.AMBIGUOUS, top, runnerUp:null, missing:[],
     candidates:[top], universe:1, checked:0, changeSites:sites.slice(0, 40) };
 }
 
