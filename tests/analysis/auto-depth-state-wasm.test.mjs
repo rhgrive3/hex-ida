@@ -11,9 +11,13 @@ test('scanDepthStateWasm returns empty result without requiring WASM when input 
   assert.deepEqual(res.matches, []);
 });
 
-test('scanDepthStateWasm fails closed with AUTO_WASM_REQUIRED when WASM export is unavailable', () => {
+test('scanDepthStateWasm enumerates real SymbolIndex addrs/names and fails closed with AUTO_WASM_REQUIRED', () => {
+  const symbolIndexLike = {
+    addrs: new BigUint64Array([0x1000n, 0x1004n]),
+    names: ['glDepthFunc', 'glDepthMask'],
+  };
   assert.throws(
-    () => scanDepthStateWasm([{ addr: 0x1000n, name: 'glDepthFunc' }], null, []),
+    () => scanDepthStateWasm(symbolIndexLike, null, []),
     (err) => err?.code === 'AUTO_WASM_REQUIRED',
   );
 });
@@ -37,10 +41,12 @@ test('auto.js findings() surfaces depth_state signal', () => {
   assert.equal(depthHits[0].users[0].name, 'render_pass');
 });
 
-test('extraApiInfo exposes precise depth-state entries ahead of generic opengl_es', () => {
+test('extraApiInfo exposes precise depth-state entries without misclassifying generic glEnable/glDisable', () => {
   assert.equal(extraApiInfo('glDepthFunc')?.id, 'gl_depth_func');
   assert.equal(extraApiInfo('glad_glDepthMask')?.id, 'gl_depth_mask');
   assert.equal(extraApiInfo('vkCmdSetDepthCompareOp')?.id, 'vk_depth_compare_op');
   assert.equal(extraApiInfo('OMSetDepthStencilState')?.id, 'd3d_om_set_depth_stencil_state');
+  assert.equal(extraApiInfo('glEnable')?.id, 'opengl_es');
+  assert.equal(extraApiInfo('glDisable')?.id, 'opengl_es');
   assert.equal(extraApiInfo('glDrawArrays')?.id, 'opengl_es');
 });

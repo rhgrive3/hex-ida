@@ -33,7 +33,7 @@ constexpr U kMaxItems = 131072u;
 
 bool valid_block(const void* block, U bytes) {
   const auto addr = reinterpret_cast<uintptr_t>(block);
-  if (!block || (addr & 3u) != 0 || bytes > kMaxBatchBytes) return false;
+  if (!block || (addr & 7u) != 0 || (bytes & 3u) != 0 || bytes > kMaxBatchBytes) return false;
 #if defined(HEX_UNIFIED_WASM)
   const auto* a = hex::runtime::shared_scratch_arena();
   if (!a) return false;
@@ -61,22 +61,9 @@ bool contains_exact_token(const B* s, U len, const char* needle, size_t nlen) {
   return false;
 }
 
-bool contains_substr(const B* s, U len, const char* needle, size_t nlen) {
-  if (nlen == 0 || nlen > len) return false;
-  for (U i = 0; i + nlen <= len; ++i) {
-    if (std::memcmp(s + i, needle, nlen) == 0) return true;
-  }
-  return false;
-}
-
 template <size_t N>
 inline bool has_tok(const B* s, U len, const char (&needle)[N]) {
   return contains_exact_token(s, len, needle, N - 1);
-}
-
-template <size_t N>
-inline bool has_sub(const B* s, U len, const char (&needle)[N]) {
-  return contains_substr(s, len, needle, N - 1);
 }
 
 bool match_gl_api(const B* s, U len, const char* base, size_t blen) {
@@ -100,32 +87,34 @@ struct Match {
   U kind;
 };
 
+// Note: Generic `glEnable` / `glDisable` are intentionally NOT matched by name alone
+// because they also toggle non-depth capabilities such as GL_BLEND / GL_CULL_FACE
+// (PR #10225 review guard). Depth-specific GL symbols (`GL_DEPTH_TEST`, `glDepthFunc`,
+// `glDepthMask`, `rlEnableDepthTest`/`rlDisableDepthTest`) are matched instead.
 Match classify_depth_name(const B* s, U len) {
   if (!s || len == 0) return {kApiNone, kKindNone};
 
-  // OpenGL / OpenGL ES (+ glad_ / raylib wrappers)
+  // OpenGL / OpenGL ES (+ glad_ / raylib depth-specific wrappers)
   if (match_gl_api(s, len, "glDepthFunc", 11)) return {kApiGl, kKindDepthFunc};
   if (match_gl_api(s, len, "glDepthMask", 11)) return {kApiGl, kKindDepthWrite};
-  if (match_gl_api(s, len, "glEnable", 8) || match_gl_api(s, len, "glDisable", 9)) {
-    return {kApiGl, kKindDepthEnable};
-  }
-  if (has_tok(s, len, "rlEnableDepthTest") || has_tok(s, len, "rlDisableDepthTest")) {
+  if (has_tok(s, len, "GL_DEPTH_TEST") ||
+      has_tok(s, len, "rlEnableDepthTest") || has_tok(s, len, "rlDisableDepthTest")) {
     return {kApiGl, kKindDepthEnable};
   }
   if (has_tok(s, len, "rlEnableDepthMask") || has_tok(s, len, "rlDisableDepthMask")) {
     return {kApiGl, kKindDepthWrite};
   }
 
-  // Metal (Objective-C / Swift selectors & descriptor properties)
-  if (has_sub(s, len, "setDepthCompareFunction") || has_sub(s, len, "depthCompareFunction")) {
+  // Metal (Objective-C / Swift selectors & descriptor properties — exact token boundaries)
+  if (has_tok(s, len, "setDepthCompareFunction") || has_tok(s, len, "depthCompareFunction")) {
     return {kApiMetal, kKindDepthFunc};
   }
-  if (has_sub(s, len, "setDepthWriteEnabled") || has_sub(s, len, "isDepthWriteEnabled") ||
-      has_sub(s, len, "depthWriteEnabled")) {
+  if (has_tok(s, len, "setDepthWriteEnabled") || has_tok(s, len, "isDepthWriteEnabled") ||
+      has_tok(s, len, "depthWriteEnabled")) {
     return {kApiMetal, kKindDepthWrite};
   }
-  if (has_sub(s, len, "setDepthStencilState") || has_sub(s, len, "MTLDepthStencilDescriptor") ||
-      has_sub(s, len, "newDepthStencilStateWithDescriptor")) {
+  if (has_tok(s, len, "setDepthStencilState") || has_tok(s, len, "MTLDepthStencilDescriptor") ||
+      has_tok(s, len, "newDepthStencilStateWithDescriptor")) {
     return {kApiMetal, kKindDepthStateBind};
   }
 
@@ -160,7 +149,7 @@ Match classify_depth_name(const B* s, U len) {
 /**
  * Batch classifier for graphics depth-state symbols/imports/strings.
  *
- * Buffer layout (all offsets 4-byte aligned, single contiguous scratch block):
+ * Buffer layout (base 8-byte aligned, offsets/total 4-byte aligned):
  *   [0 .. entries_offset)        : concatenated UTF-8 name bytes
  *   [entries_offset .. out_off)  : uint32_t[item_count * 2] = { byte_offset, byte_len }
  *   [out_off .. total_bytes)     : uint32_t[item_count * 2] = { api_id, kind_id }
@@ -187,12 +176,18 @@ HexStatus hex_auto_depth_state(
   const U* entries = reinterpret_cast<const U*>(buf + entries_offset);
   U* out = reinterpret_cast<U*>(buf + out_offset);
 
+  // Pre-validate all entry spans before writing `out` (no partial writes on error).
   for (U i = 0; i < item_count; ++i) {
     const U off = entries[i * 2];
     const U len = entries[i * 2 + 1];
     if (uint64_t(off) + uint64_t(len) > uint64_t(entries_offset)) {
       return HEX_ERR_INVALID_ARG;
     }
+  }
+
+  for (U i = 0; i < item_count; ++i) {
+    const U off = entries[i * 2];
+    const U len = entries[i * 2 + 1];
     const Match m = classify_depth_name(buf + off, len);
     out[i * 2] = m.api;
     out[i * 2 + 1] = m.kind;

@@ -10,7 +10,6 @@
 
 const EXTRA_API_TABLE = [
   // Graphics depth-stencil state APIs with stable cross-API argument names.
-  { id:'gl_depth_enable', re:/^_?(?:glad_)?gl(?:Enable|Disable)$/, cat:'ui', args:['cap'], ret:'void', effect:'ui' },
   { id:'gl_depth_func', re:/^_?(?:glad_)?glDepthFunc$/, cat:'ui', args:['func'], ret:'void', effect:'ui' },
   { id:'gl_depth_mask', re:/^_?(?:glad_)?glDepthMask$/, cat:'ui', args:['flag'], ret:'void', effect:'ui' },
   { id:'vk_depth_test_enable', re:/^_?vkCmdSetDepthTestEnable$/, cat:'ui', args:['commandBuffer','depthTestEnable'], ret:'void', effect:'ui' },

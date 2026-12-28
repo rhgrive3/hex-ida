@@ -56,10 +56,9 @@ std::vector<Pair> run_batch(const std::vector<std::string>& names) {
 }  // namespace
 
 int main() {
-  // 1. All 4 graphics APIs + glad_ / raylib wrappers + negative controls
+  // 1. All 4 graphics APIs + glad_ / raylib depth-specific wrappers + negative controls
   const std::vector<std::string> names = {
-      "glEnable",
-      "glDisable",
+      "GL_DEPTH_TEST",
       "glad_glDepthFunc",
       "_glDepthMask",
       "rlEnableDepthTest",
@@ -77,47 +76,52 @@ int main() {
       "vkCmdSetDepthWriteEnable",
       "vkCmdSetDepthCompareOp",
       "VkPipelineDepthStencilStateCreateInfo",
+      // Negative controls (PR #10225 review guard: generic glEnable/glDisable must not match)
+      "glEnable",
+      "glDisable",
       "printf",
       "my_glDepthFunc_helper",
+      "resetDepthWriteEnabled",
       "",
   };
 
   const auto res = run_batch(names);
   // OpenGL / raylib
-  assert(res[0].api == 2 && res[0].kind == 1);   // glEnable
-  assert(res[1].api == 2 && res[1].kind == 1);   // glDisable
-  assert(res[2].api == 2 && res[2].kind == 3);   // glad_glDepthFunc
-  assert(res[3].api == 2 && res[3].kind == 2);   // _glDepthMask
-  assert(res[4].api == 2 && res[4].kind == 1);   // rlEnableDepthTest
-  assert(res[5].api == 2 && res[5].kind == 1);   // rlDisableDepthTest
-  assert(res[6].api == 2 && res[6].kind == 2);   // rlEnableDepthMask
-  assert(res[7].api == 2 && res[7].kind == 2);   // rlDisableDepthMask
+  assert(res[0].api == 2 && res[0].kind == 1);   // GL_DEPTH_TEST
+  assert(res[1].api == 2 && res[1].kind == 3);   // glad_glDepthFunc
+  assert(res[2].api == 2 && res[2].kind == 2);   // _glDepthMask
+  assert(res[3].api == 2 && res[3].kind == 1);   // rlEnableDepthTest
+  assert(res[4].api == 2 && res[4].kind == 1);   // rlDisableDepthTest
+  assert(res[5].api == 2 && res[5].kind == 2);   // rlEnableDepthMask
+  assert(res[6].api == 2 && res[6].kind == 2);   // rlDisableDepthMask
   // Metal
-  assert(res[8].api == 3 && res[8].kind == 3);   // setDepthCompareFunction:
-  assert(res[9].api == 3 && res[9].kind == 2);   // isDepthWriteEnabled
-  assert(res[10].api == 3 && res[10].kind == 4); // setDepthStencilState:
+  assert(res[7].api == 3 && res[7].kind == 3);   // setDepthCompareFunction:
+  assert(res[8].api == 3 && res[8].kind == 2);   // isDepthWriteEnabled
+  assert(res[9].api == 3 && res[9].kind == 4);   // setDepthStencilState:
   // Direct3D
-  assert(res[11].api == 1 && res[11].kind == 1); // DepthEnable
-  assert(res[12].api == 1 && res[12].kind == 2); // DepthWriteMask
-  assert(res[13].api == 1 && res[13].kind == 3); // DepthFunc
-  assert(res[14].api == 1 && res[14].kind == 4); // OMSetDepthStencilState
+  assert(res[10].api == 1 && res[10].kind == 1); // DepthEnable
+  assert(res[11].api == 1 && res[11].kind == 2); // DepthWriteMask
+  assert(res[12].api == 1 && res[12].kind == 3); // DepthFunc
+  assert(res[13].api == 1 && res[13].kind == 4); // OMSetDepthStencilState
   // Vulkan
-  assert(res[15].api == 4 && res[15].kind == 1); // vkCmdSetDepthTestEnable
-  assert(res[16].api == 4 && res[16].kind == 2); // vkCmdSetDepthWriteEnable
-  assert(res[17].api == 4 && res[17].kind == 3); // vkCmdSetDepthCompareOp
-  assert(res[18].api == 4 && res[18].kind == 4); // VkPipelineDepthStencilStateCreateInfo
+  assert(res[14].api == 4 && res[14].kind == 1); // vkCmdSetDepthTestEnable
+  assert(res[15].api == 4 && res[15].kind == 2); // vkCmdSetDepthWriteEnable
+  assert(res[16].api == 4 && res[16].kind == 3); // vkCmdSetDepthCompareOp
+  assert(res[17].api == 4 && res[17].kind == 4); // VkPipelineDepthStencilStateCreateInfo
   // Negatives
-  assert(res[19].api == 0 && res[19].kind == 0); // printf
-  assert(res[20].api == 0 && res[20].kind == 0); // my_glDepthFunc_helper
-  assert(res[21].api == 0 && res[21].kind == 0); // empty
+  assert(res[18].api == 0 && res[18].kind == 0); // glEnable
+  assert(res[19].api == 0 && res[19].kind == 0); // glDisable
+  assert(res[20].api == 0 && res[20].kind == 0); // printf
+  assert(res[21].api == 0 && res[21].kind == 0); // my_glDepthFunc_helper
+  assert(res[22].api == 0 && res[22].kind == 0); // resetDepthWriteEnabled
+  assert(res[23].api == 0 && res[23].kind == 0); // empty
 
   // 2. Boundary / invalid argument rejections
-  uint8_t tiny[32] = {};
+  alignas(8) uint8_t tiny[32] = {};
   assert(hex_auto_depth_state(nullptr, 32, 0, 16, 1) == HEX_ERR_INVALID_ARG);
-  assert(hex_auto_depth_state(tiny, 32, 1, 16, 1) == HEX_ERR_INVALID_ARG);  // unaligned
-  assert(hex_auto_depth_state(tiny, 32, 20, 16, 1) == HEX_ERR_INVALID_ARG); // entries > out
-  assert(hex_auto_depth_state(tiny, 16, 0, 8, 2) == HEX_ERR_INVALID_ARG);   // overflow table
-  // Name entry pointing past entries_offset
+  assert(hex_auto_depth_state(tiny, 32, 1, 16, 1) == HEX_ERR_INVALID_ARG);
+  assert(hex_auto_depth_state(tiny, 32, 20, 16, 1) == HEX_ERR_INVALID_ARG);
+  assert(hex_auto_depth_state(tiny, 16, 0, 8, 2) == HEX_ERR_INVALID_ARG);
   auto* e = reinterpret_cast<uint32_t*>(tiny + 8);
   e[0] = 4;
   e[1] = 8;

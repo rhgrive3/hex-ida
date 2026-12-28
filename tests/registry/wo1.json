@@ -1881,6 +1881,38 @@
       "needs": [
         "clang"
       ]
+    },
+    {
+      "path": "cpp/tests/test_auto_depth_state_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_auto_bone_coords_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "tests/analysis/auto-depth-state-wasm.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": [
+        "node"
+      ]
+    },
+    {
+      "path": "tests/analysis/auto-bone-coords-wasm.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": [
+        "node"
+      ]
     }
   ]
 }

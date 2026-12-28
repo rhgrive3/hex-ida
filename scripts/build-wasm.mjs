@@ -150,6 +150,8 @@ const OPTIONAL_TARGET_SRCS = [
   'cpp/src/analysis/auto_threshold_sources.cpp',
   'cpp/src/analysis/auto_role.cpp',
   'cpp/src/analysis/auto_tiny.cpp',
+  'cpp/src/analysis/auto_depth_state.cpp',
+  'cpp/src/analysis/auto_bone_coords.cpp',
   'cpp/src/analysis/auto_structure.cpp',
   'cpp/src/analysis/auto_tree.cpp',
   'cpp/src/analysis/auto_xref.cpp',

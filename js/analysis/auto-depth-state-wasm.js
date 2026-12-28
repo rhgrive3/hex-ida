@@ -4,6 +4,8 @@
 // Classification runs exclusively in the shared C++20/WASM engine
 // (`hex_auto_depth_state`). Automatic analysis fails closed with
 // `AUTO_WASM_REQUIRED` when the engine operation is unavailable.
+import { getHexEngineExports } from '../core/hex-engine-wasm.js';
+import { getEngineMode } from '../core/hex-engine-bridge.js';
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 
 const API_NAMES = Object.freeze([null, 'd3d', 'gl', 'metal', 'vulkan']);
@@ -12,6 +14,17 @@ const MAX_ITEMS = 131072;
 const MAX_BYTES = 8 * 1024 * 1024;
 const ENCODER = new TextEncoder();
 
+
+export function hasDepthStateWasm() {
+  if (getEngineMode() === 'js') return false;
+  try {
+    const ex = getHexEngineExports();
+    return Boolean(ex && typeof ex.hex_auto_depth_state === 'function');
+  } catch {
+    return false;
+  }
+}
+
 function align4(n) {
   return (n + 3) & ~3;
 }
@@ -19,6 +32,17 @@ function align4(n) {
 function collectSymbolEntries(symbols) {
   if (!symbols) return [];
   const entries = [];
+  // Authoritative SymbolIndex layout (js/symbols.js): parallel `addrs` and `names`.
+  if (symbols.addrs && Array.isArray(symbols.names)) {
+    const count = Math.min(symbols.addrs.length, symbols.names.length);
+    for (let i = 0; i < count; i += 1) {
+      const name = symbols.names[i];
+      if (typeof name === 'string' && name.length > 0) {
+        entries.push({ addr: symbols.addrs[i], name });
+      }
+    }
+    return entries;
+  }
   if (typeof symbols.all === 'function') {
     for (const item of symbols.all() || []) entries.push(item);
   } else if (Array.isArray(symbols)) {
@@ -132,13 +156,17 @@ export function scanDepthStateWasm(symbols, program = null, strings = [], option
     let callers = [];
     if (program && item.addr != null && typeof program.callersOf === 'function') {
       try {
-        callers = (program.callersOf(item.addr) || []).slice(0, 8).map((c) => ({
-          addr: c?.addr ?? c,
-          name: (c?.addr != null && symbols && typeof symbols.nameAt === 'function')
-            ? symbols.nameAt(c.addr)
-            : null,
-        }));
-      } catch {
+        callers = (program.callersOf(item.addr) || []).slice(0, 8).map((c) => {
+          const callerAddr = c?.addr ?? c;
+          return {
+            addr: callerAddr,
+            name: (callerAddr != null && symbols && typeof symbols.nameAt === 'function')
+              ? symbols.nameAt(callerAddr)
+              : null,
+          };
+        });
+      } catch (error) {
+        if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
         callers = [];
       }
     }

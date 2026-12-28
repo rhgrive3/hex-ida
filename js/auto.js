@@ -13,7 +13,8 @@ import { stripHeavyIrRefs } from './dataflow.js';
 import { pinpointField, pinpointFunction, pinpointLocation, pinpointWorkerStartup } from './pinpoint.js';
 import { VERDICT } from './evidence.js';
 import { wasmStructuralSteps } from './analysis/wasm-suite.js';
-import { scanDepthStateWasm } from './analysis/auto-depth-state-wasm.js';
+import { hasDepthStateWasm, scanDepthStateWasm } from './analysis/auto-depth-state-wasm.js';
+import { hasBoneCoordsWasm, scanBoneCoordsWasm } from './analysis/auto-bone-coords-wasm.js';
 
 const SIGNALS = [
   { id: 'endpoint', level: 'high', re: /^https?:\/\/[^\s"']{4,}/i, max: 12 },
@@ -24,6 +25,7 @@ const SIGNALS = [
   { id: 'debuglog', level: 'low', re: /\bdebug\b|verbose|assert|FIXME/i, caseRe: /\bTODO\b/, max: 4 },
   { id: 'path', level: 'low', re: /^\/(Users|var|private|tmp|Applications)\/[^\s"']{4,}/, max: 6 },
   { id: 'depth_state', level: 'normal', re: /(?:\b(?:glDepthFunc|glDepthMask|DepthEnable|DepthFunc|DepthWriteMask|OMSetDepthStencilState|CreateDepthStencilState|vkCmdSetDepth(?:TestEnable|WriteEnable|CompareOp)|depthTestEnable|depthWriteEnable|depthCompareOp|depthCompareFunction|isDepthWriteEnabled|MTLDepthStencilDescriptor|VkPipelineDepthStencilStateCreateInfo)\b|setDepth(?:CompareFunction|WriteEnabled|StencilState):?)/, max: 12 },
+  { id: 'bone_coords', level: 'normal', re: /(?:\b(?:GetBoneMatrix|GetBoneLocation|GetBoneQuaternion|GetBoneTransform|GetBoneWorldPosition|GetBonePosition|GetSocketTransform|GetSocketLocation|BoneSpaceTransforms|CachedComponentSpaceTransforms|ComponentToWorld|FBoneContainer|HumanBodyBones|SkinnedMeshRenderer|USkinnedMeshComponent|USkeletalMeshComponent|UpdateModelAnimationBones|UpdateModelAnimation|LoadModelAnimations|boneMatrices|BoneMatrices|jointMatrices|JointMatrices|skinMatrices|SkinningMatrices|inverseBindMatrices|boneTransforms|BoneTransforms|get_bindposes|get_boneWeights|get_rootBone|get_bones)\b)/, max: 12 },
 ];
 const ALL_SIGNALS_RE = new RegExp(
   SIGNALS.flatMap((sig) => (sig.caseRe ? [`(?:${sig.re.source})`, `(?:${sig.caseRe.source})`] : [`(?:${sig.re.source})`])).join('|'),
@@ -380,6 +382,7 @@ export async function autoAnalyze(opts) {
     },
     wasmAnalysis: null,
     depthState: null,
+    boneCoords: null,
     notes: [],
   };
 
@@ -405,7 +408,16 @@ export async function autoAnalyze(opts) {
   progress({ phase: 'map', done: 0, all: 1 });
   const fields = o.fields || null;
   report.map = autoMap({ fields, program, symbols, strings, region });
-  report.depthState = scanDepthStateWasm(symbols, program, strings);
+  if (o.includeDepthState === true || hasDepthStateWasm()) {
+    report.depthState = scanDepthStateWasm(symbols, program, strings);
+  } else {
+    report.notes.push('depth-state-wasm-pending');
+  }
+  if (o.includeBoneCoords === true || hasBoneCoordsWasm()) {
+    report.boneCoords = scanBoneCoordsWasm(symbols, program, strings);
+  } else {
+    report.notes.push('bone-coords-wasm-pending');
+  }
   report.stats.classes = fields ? fields.classCount : 0;
   report.stats.fields = fields ? fields.fieldCount : 0;
   await tick();
