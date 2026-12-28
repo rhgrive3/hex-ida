@@ -137,15 +137,23 @@ function identsOf(s) {
 // inverted to b <= x (false for NaN). Pointers and arrays count too, because the
 // compared operand is then an element such as p[1]. Mirrors visit_fp_declarators
 // and is_fp_operand_type in cpp/src/decompiler/decomp_arena.hpp.
+const FP_QUALIFIERS = /\b(?:const|volatile|restrict|__restrict|__restrict__|_Atomic)\b/g;
 export function isFloatOperandType(type) {
-  return /^(?:const\s+)*(?:float|double)[\s*]*$/.test(String(type ?? '').trim());
+  if (!type) return false;
+  if (type === 'float' || type === 'double') return true;
+  const spelling = String(type);
+  if (!spelling.includes('float') && !spelling.includes('double')) return false;
+  const simple = spelling.replace(FP_QUALIFIERS, ' ').trim();
+  return /^(?:float|double|long\s+double|double\s+long)(?:\s*\*)*$/.test(simple);
 }
 
 export function floatDeclaratorNames(code) {
   const c0 = code.charCodeAt(0);
-  // Fast reject: must start with f/d/l/c/v/s/r (float, double, long, const, volatile, static, register)
-  if (c0 !== 102 && c0 !== 100 && c0 !== 108 && c0 !== 99 && c0 !== 118 && c0 !== 115 && c0 !== 114) return [];
-  const m = /^(?:(?:const|volatile|static|register)\s+)*(?:long\s+double|double|float)(?=[\s*])([^;]*)/.exec(code);
+  // Fast reject before splitting a declaration or stripping type qualifiers.
+  if (c0 !== 102 && c0 !== 100 && c0 !== 108 && c0 !== 99 && c0 !== 118 && c0 !== 115 && c0 !== 114 && c0 !== 95 && c0 !== 97 && c0 !== 101) return [];
+  if (!code.includes('float') && !code.includes('double')) return [];
+  const decl = code.replace(FP_QUALIFIERS, ' ').trimStart();
+  const m = /^(?:(?:static|register|auto|extern)\s+)*(?:long\s+double|double\s+long|double|float)(?=[\s*])([^;]*)/.exec(decl);
   if (!m) return [];
   const names = [];
   for (const part of splitTop(m[1], ',')) {

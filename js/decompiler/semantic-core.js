@@ -3264,7 +3264,7 @@ function renderValueText(value, ctx, flags) {
   if (!out && floatConstVal != null) {
     out = initialValueForm(ctx, 'precomputed-float', formatFloatConst(floatConstVal, value.bits ?? value.def?.bits ?? 64));
   }
-  if (!out && value.const != null && value.def?.op !== OP.ADDR) {
+  if (!out && value.const != null && value.def?.op !== OP.ADDR && !value.def?.extra?.scalarVectorView) {
     const resolvedAddr = !flags.suppressRodataString ? resolveAddressConstForValue(value, ctx) : null;
     if (resolvedAddr?.kind === 'string') {
       out = initialValueForm(ctx, 'precomputed-integer-or-literal', resolvedAddr.text);
@@ -3286,7 +3286,11 @@ function renderValueText(value, ctx, flags) {
       else out = initialValueForm(ctx, 'constant-definition', isFloatConst
         ? formatFloatConst(constFloat, value.bits ?? d.bits ?? 64)
         : formatConst(value.const ?? d.extra?.value ?? 0n, value.bits, value.signed ?? null));
-    } else if (d.op === OP.MOV) out = initialValueForm(ctx, 'mov-operand', renderValue(valueOf(d.args?.[0]), ctx, flags.suppressRodataString ? { suppressRodataString: true } : {}));
+    } else if (d.op === OP.MOV) {
+      const operand = renderValue(valueOf(d.args?.[0]), ctx, flags.suppressRodataString ? { suppressRodataString: true } : {});
+      const scalarView = d.extra?.scalarVectorView && d.extra.scalarFpBitcopy === 'toFloat' && [32, 64].includes(d.bits);
+      out = initialValueForm(ctx, 'mov-operand', scalarView ? `__hex_u${d.bits}_to_f${d.bits}(${operand})` : operand);
+    }
     else if (d.op === OP.BIN) {
       let foldedText = null;
       if ((d.sub === 'add' || d.sub === 'sub') && isAddressDerivedValue(value)) {
@@ -4443,7 +4447,9 @@ function statementForStore(inst, ctx) {
       if (op) return { text:`${lhs} ${op} ${rhs};`, form:`${upd.op}-assignment`, history };
     }
   }
-  const rhs = renderValue(valueOf(inst.args?.[0]), ctx, { noMemoryFold: true });
+  let rhs = renderValue(valueOf(inst.args?.[0]), ctx, { noMemoryFold: true });
+  const bits = inst.extra?.vectorStoreFloatBits;
+  if (bits === 32 || bits === 64) rhs = `__hex_f${bits}_to_u${bits}(${rhs})`;
   return { text:`${lhs} = ${rhs};` };
 }
 

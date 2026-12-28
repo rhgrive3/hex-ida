@@ -1436,3 +1436,79 @@ int main(void) { return ${calls.map((c, i) => `(${c} ? ${i + 1} : 0)`).reduce((l
     assert.equal(ran.status, 0, `${calls[ran.status - 1]}\n${program}`);
   } finally { fs.rmSync(dir, { recursive:true, force:true }); }
 });
+
+test('folding a braced false arm keeps an interior jump target even on a multi-statement line', () => {
+  const original = [
+    'int check(int x)', '{', '    if (x) goto target;', '    x += 1;',
+    '    if (1 == 0)', '    {', '        x += 4;', '        x += 3; target: return 8;', '    }',
+    '    else', '    {', '        x += 10;', '        x += 20;', '    }', '    return x;', '}',
+  ].join('\n');
+  const styled = idaStyleText(original, { _engine: 'js' }).code;
+  assert.match(styled, /\btarget\s*:/, 'a taken goto still owns this target');
+  const cc = ['cc', 'clang', 'gcc'].find(bin => spawnSync(bin, ['--version']).status === 0);
+  assert.ok(cc);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-layout-label-'));
+  try {
+    const exe = path.join(dir, 'check');
+    const program = styled + '\nint main(void){return check(0) != 31 || check(1) != 8;}\n';
+    const built = spawnSync(cc, ['-std=c11', '-x', 'c', '-', '-o', exe], { input: program, encoding:'utf8' });
+    assert.equal(built.status, 0, built.stderr);
+    assert.equal(spawnSync(exe, [], { timeout:3000 }).status, 0);
+  } finally { fs.rmSync(dir, { recursive:true, force:true }); }
+});
+
+test('JS styling preserves unordered compares through qualified and long double pointers', () => {
+  const previous = globalThis.HEX_ENGINE;
+  const variants = [
+    ['volatile float *', 'float'], ['float *const', 'float'], ['long double *', 'long double'],
+    ['float const *restrict', 'float'], ['const volatile long double *', 'long double'],
+    ['double volatile *const', 'double'], ['float *', 'float'], ['double long *', 'long double'],
+  ];
+  const functions = [], calls = [];
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    for (const [i, [param, scalar]] of variants.entries()) {
+      const name = 'case' + i;
+      const src = 'int ' + name + '(' + param + ' a1)\n{\n    if (!(a1[1] > a1[0])) return 2;\n    return 3;\n}';
+      const native = name + '_raw';
+      const r = idaStyleText(src, { _engine:'js' });
+      assert.ok(r.applied, param);
+      functions.push(src.replace(name, native), r.code);
+      calls.push('{ ' + scalar + ' a[3] = {NAN, 1, 2}; if (' + native + '(a) != ' + name + '(a) || '
+        + native + '(a+1) != ' + name + '(a+1)) return ' + (i+1) + '; }');
+    }
+  } finally {
+    if (previous === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = previous;
+  }
+  const cc = ['cc', 'clang', 'gcc'].find(bin => spawnSync(bin, ['--version']).status === 0);
+  assert.ok(cc);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-fp-qual-'));
+  try {
+    const exe = path.join(dir, 'check');
+    const program = '#include <math.h>\n' + functions.join('\n') + '\nint main(void){\n' + calls.join('\n') + '\nreturn 0;}\n';
+    const built = spawnSync(cc, ['-std=c11', '-O1', '-x', 'c', '-', '-o', exe], { input:program, encoding:'utf8' });
+    assert.equal(built.status, 0, built.stderr);
+    assert.equal(spawnSync(exe, [], { timeout:3000 }).status, 0);
+  } finally { fs.rmSync(dir, { recursive:true, force:true }); }
+});
+
+test('a braced false condition cannot widen the live scope or erase inline annotations', () => {
+  const src = [
+    'int local_scope(int x)', '{', '    if (1 == 0)', '    {',
+    '        x++; /* keep inline note */ x++;', '        x += 3;', '    }',
+    '    else', '    {', '        x++; int x = 8;', '        x++;', '    }', '    return x;', '}',
+  ].join('\n');
+  const result = idaStyleText(src, { _engine:'js' });
+  assert.ok(result.applied);
+  assert.match(result.code, /\/\* keep inline note \*\//);
+  const cc = ['cc', 'clang', 'gcc'].find(bin => spawnSync(bin, ['--version']).status === 0);
+  assert.ok(cc);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-layout-scope-'));
+  try {
+    const exe = path.join(dir, 'check');
+    const program = result.code + '\nint main(void){return local_scope(5) != 6 || local_scope(-1) != 0;}\n';
+    const built = spawnSync(cc, ['-std=c11', '-x','c','-', '-o',exe], { input:program, encoding:'utf8' });
+    assert.equal(built.status, 0, built.stderr);
+    assert.equal(spawnSync(exe, [], { timeout:3000 }).status, 0);
+  } finally { fs.rmSync(dir, { recursive:true, force:true }); }
+});

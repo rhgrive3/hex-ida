@@ -641,48 +641,6 @@ function recordsEqual(a, b) {
   return true;
 }
 
-// REG-IMPOSSIBLE-BLOCK (#10223): "if (1 == 0) { A } else { B }" is B. Returns the
-// end index and the kept rows, or null when a jump could enter A, a comment,
-// directive or declaration would move, or the lines do not stand alone.
-function impossibleBlock(src, at) {
-  const r = src[at], codeOf = (row) => row?.code?.trim() ?? '';
-  const prev = src[at - 1], prevCode = codeOf(prev);
-  if (!prevCode.endsWith('{') && !(prev?.indent === r.indent && (prevCode === '}' || isSimpleSingleStmt(prev)))) return null;
-  const skipBlank = (k) => { while (k < src.length && (src[k].blank || !codeOf(src[k]))) ++k; return k; };
-  // Index of the closing brace of the block that starts on or after row k.
-  const closeOf = (k) => {
-    if (!codeOf(src[k]).endsWith('{')) {
-      k += 1;
-      if (codeOf(src[k]) !== '{' || src[k].indent !== r.indent) return -1;
-    }
-    for (k += 1; k < src.length; ++k) {
-      if (src[k].blank || !codeOf(src[k])) continue;
-      if (src[k].indent <= r.indent) return src[k].indent === r.indent && codeOf(src[k]).startsWith('}') ? k : -1;
-    }
-    return -1;
-  };
-  const close = closeOf(at);
-  if (close < 0) return null;
-  // A label, case or default can be reached from outside the block.
-  for (let k = at + 1; k < close; ++k) {
-    if (src[k].cmt?.trim() || /^[#/]/.test(codeOf(src[k])) || /^(?:[A-Za-z_]\w*|case\b.*|default)\s*:(?!:)/.test(codeOf(src[k]))) return null;
-  }
-  const joined = codeOf(src[close]) !== '}';
-  const other = joined ? close : skipBlank(close + 1);
-  const head = codeOf(src[other]).replace(/^\}\s*/, '');
-  if (!/^else\b/.test(head)) return joined ? null : { end: close + 1, kept: [] };
-  if (!/^else(?:\s*\{)?$/.test(head) || src[other].indent !== r.indent || src[other].cmt?.trim()) return null;
-  const leaf = src[other + 1];
-  if (head === 'else' && codeOf(leaf) !== '{') {
-    return leaf?.indent === r.indent + 1 && isSimpleSingleStmt(leaf) ? { end: other + 2, kept: [{ ...leaf, indent: r.indent }] } : null;
-  }
-  const end = closeOf(other);
-  if (end < 0 || codeOf(src[end]) !== '}') return null;
-  const kept = src.slice(other + (head === 'else' ? 2 : 1), end);
-  if (kept.some((row) => /^\s*#/.test(row.code ?? '') || (row.indent === r.indent + 1 && looksLikeDeclarationStmt(row.code ?? '')))) return null;
-  return { end: end + 1, kept: kept.map((row) => ({ ...row, indent: Math.max(0, row.indent - 1) })) };
-}
-
 // The layout engines can both elide an empty compound into "if (c);".
 // Normalize only closed leaf statements, after either engine, without
 // deleting a label, changing evaluation count, or stealing an outer else.
@@ -723,12 +681,6 @@ function cleanLeafConditionals(rows, result, elide) {
       if (/^(?:else\b|#|\/\*|\/\/)/.test(src[next]?.code?.trim() ?? '')) continue;
       replace(i, i + 2, null);
       ++i;
-    } else if (/^if\s*\(\s*1\s*==\s*0\s*\)\s*\{?$/.test(code)) {
-      const block = impossibleBlock(src, i);
-      if (!block) continue;
-      replace(i, block.end, null);
-      dst.push(...block.kept);
-      i = block.end - 1;
     }
   }
   if (!dst) return result;

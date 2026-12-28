@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
 import {
   HEX_OK,
@@ -431,6 +434,14 @@ test('A64W-R3-003: displayed FCMP/CSET preserves every NZCV outcome including un
     '<': (a, b) => a < b, '>': (a, b) => a > b,
     '<=': (a, b) => a <= b, '>=': (a, b) => a >= b,
   };
+  const functions = [];
+  const checks = [];
+  // Test actual C, not just the printed spelling. A negated ordered predicate
+  // and an NZCV-mask lookup can both implement an unordered-inclusive result.
+  const extra = [
+    ['-0.0', '+0.0', 6], ['-INFINITY', 'INFINITY', 8], ['INFINITY', '-INFINITY', 2],
+    ['INFINITY', 'INFINITY', 6], ['1.0', 'NAN', 3], ['NAN', 'NAN', 3],
+  ];
   for (const fcmp of [0x1e212000, 0x1e612000]) {
     for (let cc = 0; cc < 14; cc++) {
       const cset = 0x1a9f07e0 | ((cc ^ 1) << 12);
@@ -438,19 +449,38 @@ test('A64W-R3-003: displayed FCMP/CSET preserves every NZCV outcome including un
       assert.equal(ex.hex_engine_decompile_arm64(p, 3, 0x1000n, 0, 0, 0), HEX_OK);
       const text = Buffer.from(ex.memory.buffer, ex.hex_engine_decompile_get_text_ptr(),
         ex.hex_engine_decompile_get_text_len()).toString();
-      const expected = outcomes.map(([, , nzcv]) => {
+      const conditionHolds = nzcv => {
         const [n, z, c, v] = [8, 4, 2, 1].map(bit => Boolean(nzcv & bit));
         const positive = [z, c, n, v, c && !z, n === v, !z && n === v][cc >> 1];
         return positive !== Boolean(cc & 1);
-      });
+      };
+      const expected = outcomes.map(([, , nzcv]) => conditionHolds(nzcv));
       const op = Object.keys(operators).find(key =>
         outcomes.every(([a, b], i) => operators[key](a, b) === expected[i]));
       if (op) {
         assert.ok(text.includes(`fa1 ${op} fa2`), text);
         assert.doesNotMatch(text, />>|\?/);
-      } else {
-        assert.match(text, />>/);
+      }
+      const name = `fcmp_${fcmp.toString(16)}_${cc}`;
+      assert.match(text, /\bsub_1000\(/);
+      functions.push(text.replace(/\bsub_1000\(/, `${name}(`));
+      for (const [a, b, flags] of [...outcomes, ...extra]) {
+        const cLiteral = value => Number.isNaN(value) ? 'NAN' : String(value);
+        checks.push(`if (${name}(${cLiteral(a)}, ${cLiteral(b)}) != ${+conditionHolds(flags)}u) return __LINE__;`);
       }
     }
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-fcmp-cset-'));
+  try {
+    const exe = path.join(dir, 'fcmp-cset');
+    const source = ['#include <math.h>', '#include <stdio.h>', ...functions, 'static int check(void) {',
+      ...checks, 'return 0; }', 'int main(void) { int line = check(); if (line) fprintf(stderr, "failed source line %d\\n", line); return line != 0; }'].join('\n');
+    const build = spawnSync('cc', ['-std=c11', '-O2', '-fno-fast-math', '-x', 'c', '-', '-o', exe],
+      { input:source, encoding:'utf8', timeout:30000 });
+    assert.equal(build.status, 0, build.error?.message || build.stderr);
+    const run = spawnSync(exe, [], { encoding:'utf8', timeout:3000 });
+    assert.equal(run.status, 0, run.error?.message || run.stderr);
+  } finally {
+    fs.rmSync(dir, {recursive:true, force:true});
   }
 });

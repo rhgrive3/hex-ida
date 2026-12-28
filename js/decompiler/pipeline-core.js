@@ -789,6 +789,17 @@ function isMaterializedVectorBits(node, width, state) {
     observed.definition.extra?.compatSource === 'vector-bits';
 }
 
+// A float view used as vector bits is a reinterpretation, not a conversion.
+function vectorBitsOperand(node, width, source) {
+  if (width !== 32 && width !== 64) return node;
+  // Exact inverse pair: keep the FMOV itself intact for its scalar consumers.
+  if (node.kind === 'intrinsic' && node.name === `__hex_u${width}_to_f${width}` &&
+      node.bits === width && node.args?.length === 1 && node.args[0].bits === width) {
+    return { ...node.args[0], source:mergeSource(node.args[0].source, node.source, source) };
+  }
+  return expr.intrinsic(`__hex_f${width}_to_u${width}`, [node], width, false, source);
+}
+
 function canonicalPipelineRegister(reg, isAArch64 = false) {
   const text = String(reg || '').toLowerCase();
   const gp = /^[wx](\d+)$/.exec(text);
@@ -2232,7 +2243,8 @@ function buildValueRaw(v, state, flags = {}) {
     out = expr.floatConstant(valFloatConst, v.bits || 64, origin(d, v));
     recordConstantValueSelection(v, out, selected, state);
   }
-  const foldedConst = v.const ?? (d?.op === 'const' ? d.extra?.value ?? null : null);
+  // Integer propagation knows the bits, not the floating value of an FMOV.
+  const foldedConst = d?.extra?.scalarVectorView ? null : v.const ?? (d?.op === 'const' ? d.extra?.value ?? null : null);
   if (!out && foldedConst != null && d?.op !== 'addr') {
     const selected = constantValueSelection(v, state);
     const addressDerived = isAddressDerivedConstant(v, state);
@@ -2308,6 +2320,10 @@ function buildValueRaw(v, state, flags = {}) {
       }
       if (!out) {
       let a = buildArg(d.args?.[0], state), b = d.args?.[1] ? buildArg(d.args[1], state) : expr.constant(0, v.bits || 64);
+      if (d.extra?.vectorFloatInputs) {
+        a = vectorBitsOperand(a, d.extra.vectorFloatInputs[0], origin(d, v));
+        b = vectorBitsOperand(b, d.extra.vectorFloatInputs[1], origin(d, v));
+      }
       if (d.sub === 'add' || d.sub === 'sub') {
         const wrapGlobalPtr = (node) => (node?.kind === 'var' && typeof node.name === 'string' && node.name.startsWith('&global_'))
           ? expr.variable(`(uintptr_t)(${node.name})`, 64, false, node.source, { address: node.address })
@@ -2328,7 +2344,7 @@ function buildValueRaw(v, state, flags = {}) {
       let a = buildArg(d.args?.[0], state);
       const sub = String(d.sub || '');
       const bitView = d.extra?.vectorFloatInputs?.[0];
-      if (bitView) a = expr.intrinsic(`__hex_f${bitView}_to_u${bitView}`, [a], bitView, false, origin(d, v));
+      if (bitView) a = vectorBitsOperand(a, bitView, origin(d, v));
       const subLower = sub.toLowerCase();
       const extWidthMap = { b: 8, h: 16, w: 32, '8': 8, '16': 16, '32': 32 };
       if (subLower === 'is-zero' || subLower === 'is_zero') {
@@ -3018,7 +3034,9 @@ function semanticFacts(state, result) {
   }
   for (const inst of state.ir.instructions || []) {
     if (inst.op === 'store') {
-      const location = memoryLocation(inst, state), value = valueOf(inst.args?.[0]), expression = expressionFor(value, state);
+      const location = memoryLocation(inst, state), value = valueOf(inst.args?.[0]);
+      const raw = expressionFor(value, state);
+      const expression = inst.extra?.vectorStoreFloatBits ? vectorBitsOperand(raw, inst.extra.vectorStoreFloatBits, origin(inst, value)) : raw;
       const store = { location, lhsText: location.text, expression, source: origin(inst, inst.dst, 'Memory SSA store') };
       const clampSub = expression?.kind === 'intrinsic' && expression.name === 'max' && expression.args?.[1]?.kind === 'const' && expression.args[1].value === 0n && expression.args[0]?.kind === 'binary' && expression.args[0].op === 'sub' ? expression.args[0] : null;
       const clampOperand = clampSub && readsSameLocation(clampSub.left, location) ? clampSub.right : null;
@@ -3308,7 +3326,9 @@ function knownStatementForLine(line, state, lineIndex, initialStore = null, init
         source:sourceOf({ ir:store.id, value:valueOf(store.args?.[0]), reason:'memoryssa-return-spill' }),
       };
     }
-    const location = memoryLocation(store, state), value = valueOf(store.args?.[0]), e = expressionFor(value, state);
+    const location = memoryLocation(store, state), value = valueOf(store.args?.[0]);
+    const raw = expressionFor(value, state);
+    const e = store.extra?.vectorStoreFloatBits ? vectorBitsOperand(raw, store.extra.vectorStoreFloatBits, origin(store, value)) : raw;
     const declaredMixedSz = store.loc?.kind === 'global' ? (state.mixedWidthNamedGlobals?.get?.(location.name) ?? null) : null;
     const storeSz = Number(store.loc?.size ?? store.size ?? 0);
     // REG-NAMED-GLOBAL-STORAGE / U26 / U28: narrow stores to a widened global

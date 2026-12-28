@@ -356,7 +356,36 @@ static void test_comparison_hex_float_radix() {
   assert(hex_expr_tokenize(malformed.p, malformed.n, tokens, 8u) == HEX_EXPR_ERR_PARSE);
   assert(!ctx.oom);
 }
+// An unordered FP comparison cannot be inverted even when the qualifier
+// appears on the pointer, or between the base-type words.
+static void test_qualified_fp_predicates() {
+  using namespace hex_style;
+  VolatileArena arena;
+  StyleCtx ctx(arena, 0u, 10000u, 0u, 32u, 1);
+  const Str expr = str_c("return !(a1[1] > a1[0]);");
+  for (auto type : {"volatile float *", "float * const", "long double *",
+                    "const volatile double * restrict", "long const double *",
+                    "double const * volatile", "float * __restrict__"}) {
+    StrMap types{};
+    assert(types.set(arena, str_c("a1"), str_c(type)));
+    const SimplifyEnv env{&types, str_c("int"), false, nullptr};
+    assert(str(simplify_expr(ctx, expr, env)).find("a1[1] > a1[0]") != std::string::npos);
+  }
+  for (auto other : {"int *", "floatish *", "struct float_like *",
+                     "double (*)(int)", "unsigned long", "long float"}) {
+    assert(!is_fp_operand_type(str_c(other)));
+  }
+  for (auto decl : {"double const * volatile a1, *const a2;",
+                    "volatile long double *a1, *restrict a2;"}) {
+    std::vector<std::string> seen;
+    assert(visit_fp_declarators(str_c(decl), [&](Str x) { seen.push_back(str(x)); return true; }));
+    assert((seen == std::vector<std::string>{"a1", "a2"}));
+  }
+  assert(!ctx.check_oom());
+}
+
 int main() {
+  test_qualified_fp_predicates();
   test_message_send_depth();
   using hex_style::is_stack_buf_store_only;
   assert(!is_stack_buf_store_only(str_c("*(T *)&local_ptr->field = 99;")));

@@ -459,7 +459,7 @@ test('empty then and constant-false leaf: preserve side effects, labels and dang
   }
 });
 
-test('REG-IMPOSSIBLE-BLOCK: a braced arm that can never run is dropped, its else is kept', () => {
+test('REG-IMPOSSIBLE-BLOCK: leave compound scopes intact when a literal-false if has not been analyzed structurally', () => {
   const rec = (code, indent) => ({ code, indent, cmt:'', kind:'stmt' });
   const open = [rec('int f(int a1)', 0), rec('{', 0)], close = [rec('return a1;', 1), rec('}', 0)];
   // null: nothing to change
@@ -469,8 +469,16 @@ test('REG-IMPOSSIBLE-BLOCK: a braced arm that can never run is dropped, its else
   const dead = [rec('if ( 1 == 0 )', 1), rec('{', 1), rec('g(1);', 2), rec('if ( a1 )', 2), rec('{', 2), rec('g(2);', 3), rec('g(3);', 3), rec('}', 2), rec('}', 1)];
   const live = [rec('else', 1), rec('{', 1), rec('g(4);', 2), rec('while ( a1 )', 2), rec('{', 2), rec('--a1;', 3), rec('g(5);', 3), rec('}', 2), rec('}', 1)];
   const before = rec('g(0);', 1);
-  assert.deepEqual(show([before, ...dead]), ['int f(int a1)', '{', '  g(0);', '  return a1;', '}']);
-  assert.deepEqual(show([before, ...dead, ...live]), ['int f(int a1)', '{', '  g(0);', '  g(4);', '  while ( a1 )', '  {', '    --a1;', '    g(5);', '  }', '  return a1;', '}']);
+  const noElse = show([before, ...dead]);
+  assert.ok(noElse.some(line => line.includes('1 == 0')));
+  assert.deepEqual(noElse.filter(line => /g\(\d+\);/.test(line)).map(line => line.trim()),
+    ['g(0);', 'g(1);', 'g(2);', 'g(3);']);
+  const withElse = show([before, ...dead, ...live]);
+  assert.ok(withElse.some(line => line.includes('1 == 0')));
+  assert.ok(withElse.some(line => /^\s*else\b/.test(line)));
+  assert.ok(withElse.some(line => line.includes('while ( a1 )')));
+  assert.deepEqual(withElse.filter(line => /g\(\d+\);/.test(line)).map(line => line.trim()),
+    ['g(0);', 'g(1);', 'g(2);', 'g(3);', 'g(4);', 'g(5);']);
   // Kept as they are: a jump target inside, a directive, an outer brace-less
   // head that would lose its body, and an else whose declaration needs a scope.
   const label = dead.slice(); label.splice(2, 0, rec('LABEL_3:', 1));
@@ -478,5 +486,18 @@ test('REG-IMPOSSIBLE-BLOCK: a braced arm that can never run is dropped, its else
   const scoped = live.slice(); scoped.splice(2, 0, rec('int v9;', 2));
   for (const rows of [[before, ...label], [before, ...directive], [rec('if ( a1 )', 1), ...dead.map((r) => ({ ...r, indent:r.indent + 1 }))], [before, ...dead, ...scoped]]) {
     assert.ok(show(rows).some((line) => line.includes('1 == 0')), show(rows).join('\n'));
+  }
+});
+
+test('false-block layout preserves annotation records on every boundary', () => {
+  const rec = (code, indent, cmt = '') => ({ code, indent, cmt, kind:'stmt' });
+  const annotated = '// keep this annotation';
+  const rows = [rec('int f(int a1)',0),rec('{',0),rec('if (1 == 0)',1),rec('{',1),rec('a();',2),rec('b();',2),rec('}',1),
+    rec('else',1),rec('{',1),rec('c();',2),rec('d();',2),rec('}',1),rec('return a1;',1),rec('}',0)];
+  for (const index of [3, 6, 7, 8, 11, 'gap']) {
+    const input = rows.map(row => ({ ...row }));
+    if (index === 'gap') input.splice(7, 0, rec('',1,annotated)); else input[index].cmt = annotated;
+    const output = assertParity('false arm annotation ' + index, input, { elideBraces:true }) ?? input;
+    assert.equal(output.filter(row => row.cmt === annotated).length, 1, String(index));
   }
 });

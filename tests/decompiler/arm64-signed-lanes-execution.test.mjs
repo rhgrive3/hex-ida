@@ -203,3 +203,55 @@ for (const phase8Optimize of [false,true]) test('lane operations on a loaded D r
     }
   } finally{fs.rmSync(dir,{force:true,recursive:true});}
 });
+
+// FMOV has one physical bit pattern, even if the lane operation and an
+// independent scalar store both read it. Do not numerically convert either.
+for (const optimized of [false, true]) test('scalar FMOV bits shared by a vector and a store, optimize='+optimized, () => {
+  const sources = [], checks = [];
+  const literal = x => '0x'+BigInt.asUintN(64,x).toString(16)+'ULL';
+  const sentinel = 0xdeadbeef00000000n;
+  for (const srcWidth of [32,64]) for (const dstWidth of [32,64]) for (const scalarFirst of [false,true]) {
+    const name = 'shared_'+srcWidth+'_'+dstWidth+'_'+Number(scalarFirst);
+    const mov = srcWidth===64 ? 'fmov d0,x0' : 'fmov s0,w0';
+    const store = 'str '+(dstWidth===64?'d0':'s0')+',[x1,#8]';
+    const vector = 'neg v1.2s,v0.2s\nstr d1,[x1]';
+    const asm = [mov, ...(scalarFirst?[store,vector]:[vector,store]), 'mov w0,#9','ret'].join('\n');
+    sources.push(render(name,asm,optimized).replace(/\bhex_struct_a2\b/g,name+'_out'));
+    for (const raw of [0n,1n,0x8000000000000000n,0x0000000180000000n,
+      0x3ff0000000000000n,0x7ff812347fc12345n,0xfffffffefedcba98n]) {
+      const src=BigInt.asUintN(srcWidth,raw);
+      const lane=BigInt.asUintN(32,-src) | (BigInt.asUintN(32,-(src>>32n))<<32n);
+      const expected=dstWidth===64 ? src : sentinel | BigInt.asUintN(32,src);
+      checks.push('{ uint64_t out[2]={0,'+literal(sentinel)+'}; if ('+name+'('+literal(raw)+',(uintptr_t)out)!=9'
+        +' || out[0]!='+literal(lane)+' || out[1]!='+literal(expected)+') return 1; }');
+    }
+  }
+  const mixed='shared_arithmetic';
+  sources.push(render(mixed,'fmov d0,x0\nneg v1.2s,v0.2s\nstr d1,[x1]\nstr d0,[x1,#8]\n'
+    +'fadd d2,d0,d0\nstr d2,[x1,#16]\nmov w0,#9\nret',optimized).replace(/\bhex_struct_a2\b/g,mixed+'_out'));
+  checks.push('{ uint64_t out[3]={0}; uint64_t raw=0x3ff8000000000000ULL; if ('+mixed+'(raw,(uintptr_t)out)!=9'
+    +' || out[0]!=0xc008000000000000ULL || out[1]!=raw || out[2]!=0x4008000000000000ULL) return 2; }');
+  // A propagated integer constant is still a bit pattern at the scalar use.
+  sources.push(render('shared_constant','mov x3,#17\nfmov d7,x3\nneg v5.2s,v7.2s\n'
+    +'str d5,[x1,#24]\nstr d7,[x1,#16]\nmov w0,#9\nret',optimized).replace(/\bhex_struct_a2\b/g,'shared_constant_out'));
+  checks.push('{ uint64_t out[4]={0}; if (shared_constant(0,(uintptr_t)out)!=9'
+    +' || out[2]!=17 || out[3]!=0xffffffefULL) return 3; }');
+  // Scalar same-width aliases denote the same bits; FCMP still consumes an FP value.
+  sources.push(render('shared_alias','fmov d0,x0\nfmov d4,d0\nneg v1.2s,v4.2s\nstr d1,[x1]\n'
+    +'str d0,[x1,#8]\nfcmp d4,#0.0\ncset x0,gt\nret',optimized).replace(/\bhex_struct_a2\b/g,'shared_alias_out'));
+  for (const [bits,gt] of [[1n,1],[0xbff0000000000000n,0],[0x7ff8000000001234n,0]]) {
+    const neg=BigInt.asUintN(32,-bits)|(BigInt.asUintN(32,-(bits>>32n))<<32n);
+    checks.push('{ uint64_t out[2]={0}; if (shared_alias('+literal(bits)+',(uintptr_t)out)!='+gt
+      +' || out[0]!='+literal(neg)+' || out[1]!='+literal(bits)+') return 4; }');
+  }
+  assert.ok(cc,'A C compiler is required to compare emitted memory contents');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hex-mixed-fmov-'));
+  try{
+    const exe=path.join(dir,'check'), program=sources.join('\n')+'\nint main(void){\n'+checks.join('\n')+'\nreturn 0;}\n';
+    for(const level of ['-O0','-O2']){
+      const build=spawnSync(cc,['-std=gnu11',level,'-fno-strict-aliasing','-Werror=implicit-function-declaration','-x','c','-o',exe,'-'],{input:program,encoding:'utf8'});
+      assert.equal(build.status,0,build.stderr);
+      assert.equal(spawnSync(exe,[],{timeout:3000}).status,0);
+    }
+  }finally{fs.rmSync(dir,{force:true,recursive:true});}
+});

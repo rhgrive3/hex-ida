@@ -857,14 +857,23 @@ function addComparisonCarriers(ir, values, valuesById) {
 // conversion on either side changes e.g. 0x00000001 into 0x3f800000.
 // Follow only explicit bit views. Arithmetic and FP conversions stop the walk.
 function markVectorBitMemory(instructions) {
+  const roots = new Map();
+  let hasMovedVector = false;
   function producer(value) {
+    if (roots.has(value)) return roots.get(value);
     const seen = new Set();
-    while (value?.def?.op === V1_OP.MOV && !seen.has(value) && !value.def.extra?.scalarFpBitcopy &&
-        [null, 'trunc', 'zext'].includes(value.def.sub) && value.def.args.length === 1) {
+    while (value?.def?.op === V1_OP.MOV && !roots.has(value) && !seen.has(value) &&
+        !value.def.extra?.scalarFpBitcopy && value.def.args.length === 1) {
+      const d = value.def;
+      const alias = d.extra?.compatSource === 'exact-arm64-fp-bitcopy-mov' &&
+        [32, 64].includes(d.bits) && d.args[0].value?.bits === d.bits;
+      if (![null, 'trunc', 'zext'].includes(d.sub) && !alias) break;
       seen.add(value);
-      value = value.def.args[0]?.value;
+      value = d.args[0]?.value;
     }
-    return value?.def;
+    const root = roots.has(value) ? roots.get(value) : value?.def;
+    for (const v of seen) roots.set(v, root);
+    return root;
   }
   // REG-ARM64-LANE-BITS (#10223): lane reads and lane-wise NEG are integer views
   // of the register. "__hex_lane_32_0(*(double *)p)" converted the loaded number
@@ -900,10 +909,12 @@ function markVectorBitMemory(instructions) {
         const source = producer(arg.value);
         const moved = source?.extra?.scalarFpBitcopy === 'toFloat';
         if (!moved && (source?.op !== V1_OP.LOAD || source.dst?.machineType?.kind !== 'bitvector')) continue;
-        if (fpSources.has(source) && [32, 64].includes(source.dst.bits)) {
+        // Keep the original FMOV value for scalar stores, returns and all other
+        // users. Only this vector operand needs its integer representation.
+        if ((moved || fpSources.has(source)) && [32, 64].includes(source.dst.bits)) {
+          if (moved) { source.extra.scalarVectorView = true; hasMovedVector = true; }
           (inst.extra.vectorFloatInputs ??= [0, 0])[index] = source.dst.bits;
-        } else if (moved) delete source.extra.scalarFpBitcopy;
-        else mark(source);
+        } else if (!moved) mark(source);
       }
     }
   }
@@ -912,11 +923,18 @@ function markVectorBitMemory(instructions) {
   for (const inst of instructions) {
     if (inst.op !== V1_OP.STORE || inst.args.length !== 1) continue;
     const source = producer(inst.args[0].value);
-    if (vectorOperation(source) || (source?.op === V1_OP.LOAD && source.extra?.vectorBits)) mark(inst);
+    if (source?.extra?.scalarVectorView && inst.extra?.float && inst.extra.size * 8 !== source.dst.bits &&
+        [1, 2, 4, 8].includes(inst.extra.size)) {
+      // STR S of a D source takes the low bits, it is not a double -> float conversion.
+      mark(inst);
+      inst.extra.vectorStoreFloatBits = source.dst.bits;
+    } else if (vectorOperation(source) || (source?.op === V1_OP.LOAD && source.extra?.vectorBits)) mark(inst);
   }
   // REG-ARM64-LANE-BITS (#10223): FMOV Xd, Dn from integer vector bits is a plain
   // copy. __hex_f64_to_u64() on a uint64 value would convert it to double first.
   for (const inst of instructions) {
+    if (hasMovedVector && inst.op === V1_OP.MOV && inst.dst && !inst.extra?.scalarFpBitcopy &&
+        producer(inst.dst)?.extra?.scalarVectorView) inst.extra.scalarVectorView = true;
     if (inst.extra?.scalarFpBitcopy !== 'toInteger') continue;
     const source = producer(inst.args[0]?.value);
     if (vectorOperation(source) || (source?.op === V1_OP.LOAD && source.extra?.vectorBits)) delete inst.extra.scalarFpBitcopy;
