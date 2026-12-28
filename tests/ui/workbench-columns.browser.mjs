@@ -1102,7 +1102,9 @@ async function lastFunctionInspector(page) {
   const pseudo = page.locator('.nt-ins-action[data-action="pseudo"]');
   await tap('4D0');
   await tap('4FC');
-  assert.equal(new URL(page.url()).hash, '#/code/' + main);
+  // #10214 enters via the assembly tab, which pins mode=asm (498764c3c,
+  // fewer-clearer-screens.test.mjs). A row tap must keep that exact route.
+  assert.equal(new URL(page.url()).hash, '#/code/' + main + '?mode=asm');
   assert.equal(await page.evaluate(addr => window.__app.symbols.functionStartAt(addr), site), null);
   await pseudo.tap();
   await page.waitForURL(url => url.hash === `#/function/${main}/pseudocode?addr=${site}`);
