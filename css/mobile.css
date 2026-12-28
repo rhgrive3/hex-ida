@@ -744,10 +744,8 @@
   .product-ui-ready .app > .ui-product-chrome { margin-left: var(--file-column); }
 }
 @media (max-width: 899px) {
-  .product-ui-ready .integrity-banner-body { white-space: normal; }
-  .product-ui-ready .integrity-banner:not(.expanded) .integrity-banner-body {
-    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3;
-  }
+  .product-ui-ready .integrity-banner { padding-left: 10px; }
+  .product-ui-ready .integrity-banner-body > summary { font-size: 12px; font-weight: 500; }
   .product-ui-ready .integrity-banner-close { border: 0; border-radius: 50%; font-size: 20px; }
 }
 @media (max-width: 500px) {

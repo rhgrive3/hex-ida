@@ -98,6 +98,7 @@ uint32_t hex_frame_slot_ref_matches(
 static const uint8_t HEX_PTR_SPAN_DEREF  = 1u << 0;
 static const uint8_t HEX_PTR_SPAN_CONST  = 1u << 1;
 static const uint8_t HEX_PTR_SPAN_PARENS = 1u << 2;
+static const uint8_t HEX_PTR_SPAN_SLOT_LOAD = 1u << 3; // full-width rvalue, still requires file evidence
 
 struct alignas(4) HexPtrSpan {
   uint32_t start;      // +0x00: index of '*' (deref) or '(' (cast)

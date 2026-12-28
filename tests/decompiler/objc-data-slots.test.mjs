@@ -2,8 +2,11 @@
 // and `NSLog(&global_1027620F0)` for `[NSString …]` and `NSLog(@"…")`.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { loadDataSlots, loadSlotCommentsForApp, nameDataSlots } from '../../js/decompiler/data-slots.js';
-import { buildObjcImage } from '../helpers/objc-macho-image.mjs';
+import { loadDataSlots, loadDisplayDataForApp, loadSlotCommentsForApp, nameDataSlots } from '../../js/decompiler/data-slots.js';
+import { wasmDecompileArm64Function } from '../../js/core/hex-engine-bridge.js';
+import { formatCleanViewLines } from '../../js/decompiler/clean-view.js';
+import { idaStyleLines } from '../../js/decompiler/ida-style.js';
+import { BASE, buildObjcImage } from '../helpers/objc-macho-image.mjs';
 
 const hex = (a) => a.toString(16).toUpperCase();
 async function slotsOf(image) {
@@ -152,5 +155,118 @@ test('#10170: duplicate class and super references cannot redirect clicks to a d
     assert.equal(out.lines[0], out.lines[2]);
     assert.notEqual(out.lines[0], lines[0]);
     assert.deepEqual([...out.tokens.values()], [N]);
+  }
+});
+
+// REG-OBJC-IR-SLOT: -[RootViewController viewDidLoad] at 0x1005B1C70
+// showed *(_QWORD *)unk_102924708 despite the assembly resolving the slot.
+// Use an equivalent pair of reads against the small, redistributable image.
+test('IR global display names full-width class and selector reads with the same evidence as assembly', async () => {
+  const { bytes, address } = buildObjcImage();
+  const app = { backend: { file: new Blob([bytes]) } };
+  const words = new Uint32Array([
+    0xa9bf7bfd, 0x910003fd, // save x29/x30
+    0x90000028, 0xf9408500, 0xf9409901, // adrp x8, DATA; ldr x0,[x8,#0x108]; ldr x1,[x8,#0x130]
+    0x94000040, 0xa8c17bfd, 0xd65f03c0,
+  ]);
+  const out = wasmDecompileArm64Function({
+    words, baseAddr: BASE + 0x800n, arch: 'arm64', funcName: 'f', globalDataDisplay: true,
+  });
+  const raw = structuredClone(out.lines);
+  const { slots, stringAt } = await loadDisplayDataForApp(app, out.lines);
+  const comments = await loadSlotCommentsForApp(app, {
+    instructions: [2, 3].map((row) => ({ row, address: BASE + BigInt(row * 4) })),
+    addressRefs: [address.local, address.sel].map((addr, i) => ({ row: i + 2, addr, load: true })),
+  });
+  assert.deepEqual([...comments.values()], ['class AppDelegate', 'selector openURL:options:']);
+  assert.deepEqual([...slots.values()].map((s) => s.kind + ' ' + s.name).sort(), [...comments.values()]);
+  const clean = formatCleanViewLines(out.lines, { hideTypedefPrelude: false, refineAppleSwift: true });
+  const styled = idaStyleLines(clean.lines, { hideCompilePrelude: false, stringAt });
+  for (const lines of [clean.lines, styled.lines]) {
+    const named = nameDataSlots(lines, slots);
+    const body = named.lines.slice(named.lines.findIndex((l) => l.kind === 'sig')).map((l) => l.text).join('\n');
+    assert.match(body, /unk_100004108 \/\* initial class AppDelegate \*\//);
+    assert.match(body, /unk_100004130 \/\* initial selector openURL:options: \*\//);
+    assert.equal(named.tokens.get('unk_100004108'), address.local);
+    assert.equal(named.tokens.get('unk_100004130'), address.sel);
+    assert.deepEqual(named.lines.map((l) => l.text.replace(/ \/\* initial (?:class|selector) [\w:]+ \*\//g, '')),
+      lines.map((l) => l.text));
+    assert.deepEqual(nameDataSlots(lines, slots), named);
+  }
+  assert.deepEqual(out.lines, raw);
+  const aborted = AbortSignal.abort();
+  assert.equal((await loadDisplayDataForApp(app, raw, { signal: aborted })).slots.size, 0);
+});
+
+test('IR slot display retains addresses for unsafe uses and preserves source metadata and comments', () => {
+  const cls = `*(_QWORD *)unk_${hex(N)}`, sel = `*(uint64_t*)unk_${hex(Q)}`;
+  const line = { kind: 'stmt', row: 7, addr: 0x1234n, text: `f("日本語", ${cls}, ${sel} /* unresolved stack arguments */);` };
+  assert.deepEqual(nameDataSlots([line], SLOTS).lines, [
+    { ...line, text: `f("日本語", ${cls} /* initial class NSString */, ${sel} /* initial selector init */ /* unresolved stack arguments */);` },
+  ]);
+  const other = [
+    `v = unk_${hex(N)};`, `v = &${cls};`, `${cls} = v;`, `${cls} += 8;`, `++${cls};`,
+    `v = *(uint32_t *)unk_${hex(N)};`, `v = *(double *)unk_${hex(N)};`,
+    `v = *(uint64_t *)(unk_${hex(N)} + 8);`, `v = ${cls}[1];`, `v = ${cls} + 8;`,
+    `v = *(uint64_t *)unk_${hex(S)};`, `v = *(uint64_t *)unk_1234;`,
+    `puts("v = ${cls};"); // f(${sel})`, '/*', `v = ${cls};`, '*/',
+  ];
+  assert.deepEqual(nameDataSlots(other, SLOTS).lines, other);
+  const dup = new Map([[N, SLOTS.get(N)], [F, { ...SLOTS.get(N), address: F }]]);
+  const second = `v = *(_QWORD *)unk_${hex(F)};`;
+  const named = nameDataSlots([`v = ${cls};`, second], dup);
+  assert.deepEqual(named.lines, [`v = ${cls} /* initial class NSString */;`, second.replace(';', ' /* initial class NSString */;')]);
+  assert.deepEqual([...named.tokens], [[`unk_${hex(N)}`, N], [`unk_${hex(F)}`, F]]);
+});
+
+test('IR slot names require an unshadowed address and a complete WASM scan', () => {
+  const name = `unk_${hex(N)}`;
+  const read = `v = *(_QWORD *)${name};`;
+  for (const shadow of [{ kind: 'sig', text: `void f(void *${name})` }, { kind: 'decl', text: `void *${name};` }]) {
+    assert.deepEqual(nameDataSlots([shadow, read], SLOTS).lines, [shadow, read]);
+  }
+  const init = { kind: 'decl', text: `unsigned __int64 ${read}` };
+  assert.equal(nameDataSlots([init], SLOTS).lines[0].text, init.text.replace(';', ' /* initial class NSString */;'));
+  const withNote = `v = *(_QWORD *) /* address */ ${name};`;
+  assert.equal(one(withNote), withNote);
+  const oversize = [read, ' '.repeat(128 * 1024) + read];
+  const partial = nameDataSlots(oversize, SLOTS);
+  assert.equal(partial.partial, true);
+  assert.deepEqual(partial.lines, oversize);
+  const old = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    const unavailable = nameDataSlots([read], SLOTS);
+    assert.equal(unavailable.partial, true);
+    assert.deepEqual(unavailable.lines, [read]);
+  } finally {
+    if (old === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = old;
+  }
+});
+
+// REG-OBJC-SLOT-WRITE: the fixup describes initial contents. A direct
+// store, a pointer alias or a call can change them before the load.
+test('writable class slot preserves the ARM64 store and later load, including a possible alias', async () => {
+  const { bytes } = buildObjcImage();
+  const app = { backend: { file: new Blob([bytes]) } };
+  for (const store of [0xf9008500, 0xf9000020]) { // str x0,[x8,#0x108] or str x0,[x1]
+    const out = wasmDecompileArm64Function({
+      words: new Uint32Array([0x90000028, store, 0xf9408500, 0xd65f03c0]),
+      baseAddr: BASE + 0x800n, arch: 'arm64', funcName: 'f', globalDataDisplay: true,
+    });
+    const { slots } = await loadDisplayDataForApp(app, out.lines);
+    const styled = idaStyleLines(out.lines, { hideCompilePrelude: false });
+    for (const lines of [out.lines, styled.lines]) {
+      const before = lines.map((line) => line.text);
+      const after = nameDataSlots(lines, slots).lines.map((line) => line.text);
+      assert.ok(before.some((line) => line.endsWith(' = a1;')));
+      assert.ok(before.some((line) => /^return \*\(.+\)unk_100004108;$/.test(line)));
+      assert.deepEqual(after, before.map((line) => line.startsWith('return ')
+        ? line.replace('unk_100004108;', 'unk_100004108 /* initial class AppDelegate */;') : line));
+    }
+    const legacy = ['global_100004108 = a1;', 'return global_100004108;'];
+    assert.deepEqual(nameDataSlots(legacy, slots).lines,
+      [legacy[0], 'return global_100004108 /* initial class AppDelegate */;']);
   }
 });

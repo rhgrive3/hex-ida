@@ -1,3 +1,4 @@
+import { emulatorImage } from '../emu.js';
 import { regionContainingAddress } from '../binary/region-lookup.js';
 import { RuntimeAnalysisPlatform } from './index.js';
 import { RuntimeProviderPlatform } from './provider-platform.js';
@@ -269,6 +270,7 @@ export function createAppRuntimeIO(app, source = null) {
   const regionAt = (addr) => regionContainingAddress(regions, addr);
   const isCurrent = () => sourceBindingIsCurrent(app, binding);
   return {
+    image: emulatorImage(app, isCurrent),
     read: async (addr, len) => {
       if (!isCurrent() || typeof backend?.readAt !== 'function') return null;
       try {

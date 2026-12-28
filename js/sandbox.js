@@ -1092,7 +1092,7 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
     }
 
     timer = setTimeout(
-      () => finish({ error: '実行時間が上限を超えたため、安全に停止しました。スクリプトの処理量を見直してください。' }),
+      () => finish({ timedOut: true, error: '実行時間が上限を超えたため、安全に停止しました。スクリプトの処理量を見直してください。' }),
       safeTimeout
     );
 

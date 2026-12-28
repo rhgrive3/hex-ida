@@ -573,6 +573,95 @@ test('P1-6: a large graph opens at a readable zoom on its entry block, not at an
   });
 });
 
+test('REG-UI-GRAPH-AUTOFIT: a tall Flow never rounds to an invisible SVG or zero percent', () => {
+  withGraphDom((flush) => {
+    const nodes = Array.from({ length: 1800 }, (_, id) => ({ ...bigNodes[0], id }));
+    const wrap = renderGraph(nodes, nodes.slice(1).map(({ id }) => ({ from: id - 1, to: id, kind: 'jump' })), {});
+    wrap.closest = selector => selector === '.ui-graph-shell' ? {} : null;
+    wrap.clientWidth = 320;
+    wrap.clientHeight = 340;
+    const [svg, tools] = wrap.children;
+    tools.offsetHeight = 38;
+    flush();
+    assert.ok(+svg.getAttribute('width') >= 1);
+    assert.ok(+svg.getAttribute('height') > 0 && +svg.getAttribute('height') < 340);
+    assert.equal(tools.children[1].textContent, '<1%');
+    wrap.dispose();
+  });
+});
+
+test('REG-UI-GRAPH-AUTOFIT: Flow and Calls fit the panel, including below 20%, until manually zoomed', () => {
+  withGraphDom((flush) => {
+    const previous = globalThis.ResizeObserver;
+    let resize;
+    globalThis.ResizeObserver = class {
+      constructor(callback) { resize = callback; }
+      observe() {}
+      disconnect() {}
+    };
+    try {
+      for (const kind of ['flow', 'calls']) {
+        const edges = kind === 'flow' ? bigEdges : bigNodes.slice(1).map(n => ({ from: 0, to: n.id, kind: 'call' }));
+        const open = (width, height) => {
+          const wrap = renderGraph(bigNodes, edges, { viewKey: kind + ':autofit:4096' });
+          wrap.closest = selector => selector === '.ui-graph-shell' ? {} : null;
+          const [svg, tools] = wrap.children;
+          tools.offsetHeight = 38;
+          wrap.clientWidth = width;
+          wrap.clientHeight = height;
+          flush();
+          return { wrap, svg, tools };
+        };
+        const large = open(1100, 800);
+        large.wrap.dispose();
+        const { wrap, svg, tools } = open(320, 330);
+        const [, , w, h] = svg.getAttribute('viewBox').split(' ').map(Number);
+        const checkFit = () => {
+          const scale = Math.min(1, (wrap.clientWidth - 24) / w, (wrap.clientHeight - tools.offsetHeight - 24) / h);
+          assert.equal(+svg.getAttribute('width'), Math.round(w * scale), kind);
+          assert.equal(+svg.getAttribute('height'), Math.round(h * scale), kind);
+          assert.equal(wrap.scrollLeft, 0);
+          assert.equal(wrap.scrollTop, 0);
+          assert.ok(wrap.classList.contains('graph-fits-y'));
+          return scale;
+        };
+        assert.ok(checkFit() < 0.2, kind + ' exercises the old zoom floor');
+        tools.children[0].dispatch('click');
+        checkFit();
+        tools.children[2].dispatch('click');
+        tools.children[0].dispatch('click');
+        const manualWidth = +svg.getAttribute('width');
+        wrap.clientWidth = 768;
+        wrap.clientHeight = 1024;
+        resize();
+        assert.equal(+svg.getAttribute('width'), manualWidth, 'manual zoom survives a larger viewport');
+        tools.children[0].dispatch('click');
+        assert.ok(+svg.getAttribute('width') <= manualWidth, 'zoom out cannot enlarge the resized graph');
+        const resizeCurrent = resize;
+        const restored = open(768, 1024);
+        assert.equal(+restored.svg.getAttribute('width'), manualWidth, 'reopen preserves manual zoom below 20%');
+        restored.wrap.dispose();
+        resize = resizeCurrent;
+        tools.children[3].dispatch('click');
+        checkFit();
+        wrap.clientWidth = 580;
+        wrap.clientHeight = 520;
+        resize();
+        checkFit();
+        tools.children[1].dispatch('click');
+        assert.equal(+svg.getAttribute('width'), w, 'reset to readable size');
+        wrap.clientWidth = 390;
+        wrap.clientHeight = 420;
+        resize();
+        assert.equal(+svg.getAttribute('width'), w, 'manual view survives a resize');
+        tools.children[3].dispatch('click');
+        checkFit();
+        wrap.dispose();
+      }
+    } finally { globalThis.ResizeObserver = previous; }
+  });
+});
+
 test('P1-6: a graph that fits vertically lets vertical swipes and wheel reach the page', () => {
   withGraphDom((flush) => {
     const nodes = [{ id: 0, title: '0x1000', kind: 'entry', lines: ['ret'] }];

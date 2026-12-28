@@ -36,3 +36,69 @@ test('the pseudocode tab re-reads a snapshot that went stale during a long decom
   assert.match(body, /AnalysisSnapshotStaleError[\s\S]*?if \(!stale \|\| attempt >= 3 \|\| localSignal\.aborted\) throw err;/,
     'bounded retry, only for a stale snapshot, never after Cancel');
 });
+
+test('REG-X86-DISPLAY: the workspace admits x86_64 only through the query path', async () => {
+  const { requiresAssemblyView } = await import('../../js/ui/product-base.js');
+  assert.equal(requiresAssemblyView('x86_64'), false);
+  assert.equal(requiresAssemblyView('arm64'), false);
+  assert.equal(requiresAssemblyView('x86'), true);
+  assert.equal(requiresAssemblyView('riscv64'), true);
+  assert.equal(requiresAssemblyView('unknown'), true);
+  const body = renderPseudocodeTabSource();
+  assert.match(body, /if \(requiresAssemblyView\(currentArch\)\)/);
+  assert.match(body, /if \(currentArch === 'x86_64'\)\s*\{\s*return loadX86Assembly\(app\.analysisQueries, addr, localSignal\)/);
+});
+
+test('REG-X86-ASSEMBLY-PAGES: 6000 nops and a ret load with one snapshot and signal', async () => {
+  const { loadX86Assembly } = await import('../../js/ui/product-base.js');
+  const addr = 0x400000n;
+  const rows = Array.from({ length:6001 }, (_, i) => ({
+    address:addr + BigInt(i), size:1, mnemonic:i === 6000 ? 'ret' : 'nop',
+  }));
+  const snapshot = {};
+  const { signal } = new AbortController();
+  const offsets = [];
+  let snapshots = 0;
+  const result = await loadX86Assembly({
+    async snapshot(options) {
+      snapshots++;
+      assert.equal(options.signal, signal);
+      return snapshot;
+    },
+    async instructions(view, range, { offset = 0, limit }, options) {
+      assert.equal(view, snapshot);
+      assert.equal(options.signal, signal);
+      assert.deepEqual(range, { functionId:addr });
+      offsets.push(offset);
+      const value = Object.freeze(rows.slice(offset, offset + limit));
+      const next = offset + value.length < rows.length ? offset + value.length : null;
+      return { completeness:'complete', value, page:{ offset, next, total:rows.length } };
+    },
+  }, addr, signal);
+  assert.equal(result?.length, 6001);
+  assert.deepEqual(result, rows);
+  assert.deepEqual(offsets, [0, 5000]);
+  assert.equal(snapshots, 1);
+});
+
+test('REG-X86-ASSEMBLY-PAGES: cancellation, stalled cursors and partial reads discard the listing', async () => {
+  const { loadX86Assembly } = await import('../../js/ui/product-base.js');
+  for (const fault of ['cancel', 'stalled', 'partial']) {
+    const controller = new AbortController();
+    let calls = 0;
+    const result = await loadX86Assembly({
+      async snapshot() { return {}; },
+      async instructions() {
+        assert.ok(++calls <= 2);
+        if (calls === 1) {
+          if (fault === 'cancel') controller.abort();
+          return { completeness:'complete', value:[{}], page:{ offset:0, next:1, total:3 } };
+        }
+        return { completeness:fault === 'partial' ? 'partial' : 'complete',
+          value:[{}, {}], page:{ offset:1, next:fault === 'stalled' ? 1 : null, total:3 } };
+      },
+    }, 0x400000n, controller.signal);
+    assert.equal(result, null, fault);
+    assert.equal(calls, fault === 'cancel' ? 1 : 2);
+  }
+});

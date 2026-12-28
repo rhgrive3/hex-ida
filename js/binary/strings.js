@@ -1,4 +1,7 @@
 import * as hexEngineBridge from '../core/hex-engine-bridge.js';
+import './elf-string-window.js';
+
+export const { programStringWindow, interpreterFilter } = globalThis.HexElfStringWindows;
 
 function printableCodePoint(cp) {
   if (cp === 9) return true;
@@ -216,6 +219,7 @@ export function scanStrings(image, opts = {}) {
   for(const range of ranges){
     if(out.length>=limit) break;
     const start=Math.max(0,range.start), end=Math.min(bytes.length,start+Math.max(0,range.size));
+    const claims = opts.interpreter ? [] : null;
     for(let p=start;p<end&&out.length<limit;){
       const b0=bytes[p];
       if(b0<0x80){ if(b0!==9&&(b0<0x20||b0>0x7e)){p++;continue;} }
@@ -226,13 +230,18 @@ export function scanStrings(image, opts = {}) {
         if(b<0x80){ if(b!==9&&(b<0x20||b>0x7e)) break; q++; chars++; }
         else { const x=utf8AtPacked(bytes,q,end); if(x<0||!printableCodePoint(x>>>3)) break; q+=x&7; chars++; }
       }
-      if(chars>=min) emit(image,out,seen,s,q-s,'utf8',range.section);
+      if(chars>=min) {
+        emit(image,out,seen,s,q-s,'utf8',range.section);
+        if (claims) claims.push([s, q]);
+      }
       p=Math.max(chars>=max?q:q+(q<end?1:0),p+1);
     }
+    const windows = opts.interpreter?.wideWindows(opts.base, start, end,
+      i => overlapsSortedRanges(claims, i, i + 1)) ?? [[start, end]];
     for(const encoding of utf16Encodings){
       if(out.length>=limit) break;
       const be=encoding==='utf16be';
-      for(let parity=0;parity<2&&out.length<limit;parity++){
+      for(let parity=0;parity<2&&out.length<limit;parity++) for(const [start,end] of windows){
         let p=start + ((parity - (start & 1) + 2) & 1);
         while(p+1<end&&out.length<limit){
           const first=utf16AtPacked(bytes,p,end,be); if(first<0||!printableCodePoint(first>>>3)){p+=2;continue;}
@@ -322,12 +331,13 @@ export function scanUtf16Buffer(bytes, opts = {}) {
   const excludeRanges = Array.isArray(opts.excludeRanges) && opts.excludeRanges.length
     ? [...opts.excludeRanges].sort((a, b) => a[0] - b[0] || a[1] - b[1])
     : null;
-  const end = bytes.length;
+  const windows = opts.interpreter?.wideWindows(opts.base, 0, bytes.length, i => overlapsSortedRanges(excludeRanges, i, i + 1))
+    ?? [[0, bytes.length]];
   const candidates = [];
   for (const encoding of encodings) {
     const be = encoding === 'utf16be';
-    for (let parity = 0; parity < 2; parity++) {
-      let p = parity;
+    for (let parity = 0; parity < 2; parity++) for (const [start, end] of windows) {
+      let p = start + ((parity - start) & 1);
       while (p + 1 < end) {
         if (excludeRanges) {
           const hitExcl = overlapsSortedRanges(excludeRanges, p, p + 2);
@@ -370,6 +380,9 @@ export function scanUtf16Buffer(bytes, opts = {}) {
     let text;
     try { text = getFatalDecoder(c.encoding).decode(raw); } catch { continue; }
     insertSortedRange(claimed, c.s, c.q);
+    // REG-ELF-LOAD-STRINGS: loader-only candidates retain their claim
+    // but never spend a ranked slot before the final address sort.
+    if (opts.interpreter?.exclude(opts.base + BigInt(c.s), c.q - c.s, true)) continue;
     out.push({ offset: c.s, byteLength: c.q - c.s, text, encoding: c.encoding });
   }
   out.sort((a, b) => a.offset - b.offset);

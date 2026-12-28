@@ -414,10 +414,13 @@ test('identifier and address inputs turn off iOS capitalisation and autocorrect'
 
 test('解説 keeps one-line rows where the architecture has no notes', () => {
   const layout = (arch, size) => CodeViewer.prototype._notesLayoutFor.call({
-    showNotes: true, fixedInstructionSize: () => size, architectureId: () => arch,
+    showNotes: true, region: {}, mode: 'asm', isVariableAsm: CodeViewer.prototype.isVariableAsm,
+    fixedInstructionSize: () => size, architectureId: () => arch,
   });
   assert.equal(layout('arm64', 4), true);
-  assert.equal(layout('x86_64', null), false);
+  assert.equal(layout('x86_64', null), true);
+  assert.equal(layout('unknown', null), false);
+  assert.equal(layout('riscv64', null), false);
   // A viewer built before the file opened still assumes 4-byte rows; the
   // architecture alone must keep x86-64 compact.
   assert.equal(layout('x86_64', 4), false);
@@ -441,4 +444,38 @@ test('function "•••" menu carries the display toggles; touch CSS gives 44p
   assert.match(coarse, /\.ui-addr-lookup-go \{ white-space: nowrap;/);
   assert.match(coarse, /\.ai-launcher\.is-docked \{[\s\S]*?position: static;/);
   assert.match(coarse, /\.toolbar\.ui-modes-moved \{ display: none !important; \}/);
+});
+
+test('REG-PREAMBLE-LINES: toolbar counts folded lines, including multi-line declarations', () => {
+  const dom = installFakeDom();
+  try {
+    const lines = [
+      { kind: 'decl', indent: 0, text: 'typedef struct {' },
+      { kind: 'decl', indent: 1, text: 'int value;' },
+      { kind: 'decl', indent: 0, text: '} Value;' },
+      { kind: 'sig', indent: 0, text: 'int f(void)' },
+      { kind: 'ctrl', indent: 0, text: '{' },
+      { kind: 'stmt', indent: 1, text: 'return 0;' },
+      { kind: 'ctrl', indent: 0, text: '}' },
+    ];
+    for (const [preamble, label] of [[lines.slice(0, 3), '3 lines'], [[{ kind: 'decl', indent: 0, text: '#define FOO 1' }], '1 line']]) {
+      const view = createDecompilerProvenanceView({ value: { lines: [...preamble, ...lines.slice(3)] } },
+        { text: (_, en) => en, hostViewMenu: true, cleanView: false });
+      assert.equal(view.foldBar.textContent.trim(), 'Preamble · ' + label);
+      // At <=480px components.css hides .ui-fold-long. With the arrow hidden
+      // from accessibility, the remaining visible text is also the button name.
+      const compact = view.foldBar.childNodes
+        .filter(n => !n.classList?.contains('ui-fold-long') && n.getAttribute?.('aria-hidden') !== 'true')
+        .map(n => n.textContent).join('').trim();
+      assert.equal(compact, 'Preamble · ' + label);
+      assert.equal(view.foldBar.getAttribute('aria-label'), null);
+      assert.ok(view.foldBar.title.includes('(' + label + ')'));
+      view.foldBar.click();
+      assert.ok(view.foldBar.title.includes('Hide preamble definitions'));
+      assert.ok(view.getCompilableText().includes(preamble[0].text));
+      view.destroy();
+    }
+  } finally {
+    dom.restore();
+  }
 });

@@ -176,3 +176,46 @@ test('P1-S08-022: words.js PRFM not classified as LOAD and CMN negates immediate
   assert.equal(Words.compareImmediate(0xf100041f), 1n);
   assert.equal(Words.compareImmediate(0xb100041f), -1n);
 });
+
+test('REG-STRUCT-PCREL: page loads and stores are not fields, even on a reused argument register', async () => {
+  const { buildSemanticModel } = await import('../js/blocks.js');
+  const model = buildSemanticModel([
+    ['adrp', 'x8, #0x1028f1000'], ['ldr', 'x1, [x8, #0xf58]'],
+    ['add', 'x9, x8, #0x100'], ['str', 'x1, [x9, #0x38]'],
+    ['ldr', 'x2, [x8, #0xef0]'], ['mov', 'x8, x0'], ['ldr', 'w3, [x8, #0x10]'],
+    ['adrp', 'x0, #0x102924000'], ['ldr', 'x0, [x0, #0x708]'], ['ret', ''],
+  ].map(([mn, ops], row) => ({ mn, ops, row, address: 0x1000n + 4n * BigInt(row) })));
+  const rec = recoverStruct(model, null);
+  assert.equal(rec.base, 'x8');
+  assert.equal(rec.size, 20);
+  assert.deepEqual(rec.members.map(m => m.offset), [16]);
+  assert.equal(recoverStruct(model, 'x9'), null);
+  assert.equal(recoverStruct(model, 'x0'), null);
+  assert.equal(recoverStruct({ instructions: model.instructions.slice(0, 5) }, null), null);
+});
+
+test('REG-STRUCT-PCREL: an unreachable page definition cannot erase an entry field', async () => {
+  const { buildSemanticModel } = await import('../js/blocks.js');
+  const model = buildSemanticModel([
+    ['b', '#0x1008'], ['adrp', 'x0, #0x4000'], ['ldr', 'w3, [x0, #0x10]'], ['ret', ''],
+  ].map(([mn, ops], row) => ({ mn, ops, row, address: 0x1000n + 4n * BigInt(row) })),
+  { rowOfAddress: a => Number((a - 0x1000n) / 4n) });
+  assert.deepEqual(recoverStruct(model, 'x0')?.members.map(m => m.offset), [16]);
+});
+
+test('REG-STRUCT-PCREL: repeated adds and unchanged branch joins do not restore page fields', async () => {
+  const { buildSemanticModel } = await import('../js/blocks.js');
+  for (const middle of [
+    [['add', 'x8, x8, #0x100'], ['add', 'x8, x8, #0x20']],
+    [['cbz', 'x2, #0x100c'], ['nop', '']],
+  ]) {
+    const model = buildSemanticModel([
+      ['adrp', 'x8, #0x4000'], ...middle, ['ldr', 'x1, [x8, #0x28]'],
+      ['ldr', 'x2, [x8, #0x30]'], ['ldr', 'w3, [x0, #0x10]'], ['ret', ''],
+    ].map(([mn, ops], row) => ({ mn, ops, row, address: 0x1000n + 4n * BigInt(row) })),
+    { rowOfAddress: a => Number((a - 0x1000n) / 4n) });
+    const rec = recoverStruct(model, null);
+    assert.equal(rec.base, 'x0');
+    assert.deepEqual(rec.members.map(m => m.offset), [16]);
+  }
+});

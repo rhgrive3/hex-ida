@@ -1,6 +1,27 @@
 import assert from 'node:assert/strict';
 import { graphRoutingDiagnostics, layoutNodes } from '../js/graph-routing.js';
-import { renderGraph } from '../js/graphview-base.js';
+import { callGraph, renderGraph } from '../js/graphview-base.js';
+import { cfgGraph } from '../js/graphview.js';
+
+// REG-FLOW-CALL: the canonical projection and the row-based CFG share
+// exact target resolution. Text alone and indirect calls are not proof.
+const target = 0x101ac1ca8n;
+const direct = { mnemonic: 'bl', operands: '#0x101ac1ca8', callTarget: target };
+const instructions = [
+  direct,
+  { ...direct, callTarget: null },
+  { ...direct, callTarget: target + 4n, operands: '#0x101ac1cac' },
+  { mnemonic: 'blr', operands: 'x0', callTarget: target },
+].map((inst, row) => ({ ...inst, row }));
+for (const model of [
+  { instructions, basicBlocks: [{ index: 0, rows: [0, 1, 2, 3], startRow: 0, endRow: 3 }] },
+  { __canonicalCfg: { blocks: [{ id: 'entry' }] }, blocks: [{ semanticBlockId: 'entry', insts: instructions }] },
+]) {
+  const graph = cfgGraph(model, { nameAt: addr => addr === target ? '_NSSearchPathForDirectoriesInDomains' : null });
+  assert.deepEqual(graph.nodes[0].lines, [
+    'bl _NSSearchPathForDirectoriesInDomains', 'bl #0x101ac1ca8', 'bl #0x101ac1cac', 'blr x0',
+  ]);
+}
 
 const emptyLayout = layoutNodes([], [], new Map());
 assert.equal(emptyLayout.width, 252);
@@ -40,6 +61,21 @@ try {
   assert.ok(svg, 'empty graph rendering must create an SVG');
   assert.equal(svg.getAttribute('height'), String(emptyLayout.height));
   assert.match(svg.getAttribute('viewBox'), /^0 0 \d+ [1-9]\d*$/);
+
+  // PR #10210: a wide Call Graph name needs its full label even though
+  // this graph does not tokenize instructions.
+  const name = '呼び出し先の関数名'.repeat(3);
+  const calls = callGraph({
+    callersOf: () => [{ addr: 1n }],
+    functionRange: () => null,
+  }, null, 2n, { label: addr => addr === 2n ? name : 'bl caller' });
+  const rendered = renderGraph(calls.nodes, calls.edges);
+  const graph = rendered.children.find(node => node.tag === 'svg');
+  const line = id => graph.children.find(node => node.getAttribute('data-node-id') === id)
+    .children.find(node => node.getAttribute('class') === 'g-line');
+  assert.match(line('2').textContent, /…$/);
+  assert.equal(line('2').children.find(node => node.tag === 'title')?.textContent, name);
+  assert.equal(line('1').children.some(node => node.tag === 'title'), false);
 } finally {
   if (previousDocument === undefined) delete globalThis.document;
   else globalThis.document = previousDocument;

@@ -307,3 +307,268 @@ test('REG-10194-PAGES: platform pages keep the merged order across a split UTF-8
   }
   assert.deepEqual(rows,expected.results);
 });
+
+function requestedIndexApp(strings) {
+  const regions = [{id:'r', section:'__cstring', vmAddr:0x1000n, size:9n * 1048576n}];
+  const app = {
+    symbols:null, fields:null, program:null, backend:{gen:1, strings},
+    store:{get:key=>({regions, sliceIndex:0, architecture:'arm64'})[key]},
+    analysisQueries:{snapshot:async()=>({snapshotId:'test'})},
+  };
+  installSharedAppArtifacts(app);
+  return app;
+}
+
+test('REG-REQUESTED-INDEX: HP resumes the warm cursor and retains unrelated partial reasons', async () => {
+  const { investigationServiceFor } = await import('../js/analysis/investigation-service.js');
+  const calls = [];
+  const app = requestedIndexApp(async opts => {
+    calls.push([opts.pageStart, !!opts.autoWasm]);
+    const offset = opts.startOffset || 0;
+    return {complete:opts.maxBytes === 9*1048576, scannedBytes:opts.maxBytes,
+      pageStart:opts.pageStart, results:[{addr:0x1000n+BigInt(offset), offset, text:'item'+opts.pageStart}]};
+  });
+  const service = investigationServiceFor(app);
+  service.buildProgram = async()=>null;
+  service.collectShapes = async()=>null;
+  service.ensureMetadata = async()=>({complete:true});
+  const opts = {includeCxxRtti:false, autoWasm:true};
+  const warm = await app.ensureStrings(opts);
+  const bounded = await service.prepareGoal({id:'hp'}, {...opts,budget:{strings:{inputBytes:1}}});
+  assert.equal(bounded.strings, warm);
+  assert.equal((await service.prepareGoal({id:'overview'},opts)).strings, warm);
+  assert.equal(calls.length, 1);
+  const [a,b] = await Promise.all([service.prepareGoal({id:'hp'},{includeCxxRtti:false}), service.prepareGoal({id:'custom'},opts)]);
+  assert.equal(a.strings.complete, true);
+  assert.equal(a.strings, b.strings);
+  assert.equal(a.strings, app.stringIndex);
+  assert.deepEqual(a.strings.map(row=>row.text), ['item0','item1','item2']);
+  assert.deepEqual(calls, [[0,true],[1,true],[2,true]]);
+  assert.deepEqual(a.completeness, {complete:false,reasons:['program-partial']});
+  assert.equal(warm.complete, false);
+  assert.equal(warm.length, 1);
+});
+
+test('REG-REQUESTED-INDEX: cancelling an active resume preserves the prefix and retries that page', async () => {
+  let start, cancelled = 0;
+  const entered = new Promise(resolve => { start = resolve; });
+  const calls = [];
+  const app = requestedIndexApp(opts => {
+    calls.push(opts.pageStart);
+    if (calls.length === 2) {
+      start();
+      return Object.assign(new Promise(()=>{}), {cancel(){cancelled++;}});
+    }
+    return Promise.resolve({complete:true, scannedBytes:opts.maxBytes, pageStart:opts.pageStart,
+      results:[{addr:0x1000n+BigInt(opts.startOffset || 0),text:'item'+opts.pageStart}]});
+  });
+  const controller = new AbortController();
+  const request = app.ensureStrings({completeScan:true,signal:controller.signal});
+  await entered;
+  controller.abort();
+  await assert.rejects(request,{name:'AbortError'});
+  assert.equal(cancelled,1);
+  assert.equal(app.stringIndex.length,1);
+  const rows = await app.ensureStrings({completeScan:true});
+  assert.equal(rows.complete,true);
+  assert.deepEqual(calls,[0,1,1,2]);
+});
+
+test('REG-REQUESTED-INDEX: a stalled worker or a full retained index never proves a suffix', async () => {
+  const { CompactStringTable, createStringCursor, scanStringBatch, StringCollectionBudget } = await import('../js/string-budget.js');
+  let calls = 0;
+  const app = requestedIndexApp(async opts => {
+    calls++;
+    return {capped:true,complete:false,scannedBytes:opts.maxBytes,pageStart:opts.pageStart,results:[]};
+  });
+  const rows = await app.ensureStrings({completeScan:true});
+  assert.equal(rows.complete,false);
+  assert.equal(rows.canContinue,false);
+  assert.equal(calls,1);
+
+  const region = {id:'r',size:1024n,vmAddr:0x1000n};
+  const table = new CompactStringTable({initialCapacity:16,initialPoolBytes:256});
+  const heap = table.estimatedHeapBytes;
+  for (const limits of [{tableHeapLimit:heap}, {retainedBudget:new StringCollectionBudget({estimatedHeapBytes:128,resultLimit:10})}]) {
+    const result = await scanStringBatch({...limits,targets:[region],cursor:createStringCursor(),table,
+      backend:{strings:async()=>({complete:true,scannedBytes:1024,results:[{addr:region.vmAddr,text:'A'.repeat(300)}]})}});
+    assert.equal(result.complete,false);
+    assert.equal(result.truncationReason,'heap-budget');
+    assert.equal(result.retentionLimited,true);
+    assert.equal(table.length,0);
+    assert.equal(table.estimatedHeapBytes,heap);
+  }
+});
+
+test('REG-REQUESTED-INDEX: dense pages stop at the request budget with a usable cursor', async () => {
+  const app = requestedIndexApp(async opts => ({
+    capped:true, complete:false, scannedBytes:opts.maxBytes, pageStart:opts.pageStart,
+    results:[{addr:0x1000n+BigInt(opts.pageStart*8),text:'item'}],
+  }));
+  const rows = await app.ensureStrings({completeScan:true});
+  assert.equal(rows.complete,false);
+  assert.equal(rows.canContinue,true);
+  assert.equal(rows.cursor.acceptedInRegion,16);
+  assert.equal((await app.continueStrings()).cursor.acceptedInRegion,17);
+});
+
+test('REG-INDEX-REPLAY: repeated goals pay for the WASM prefix, with no charge for cached work', async () => {
+  const size = 64*1024*1024;
+  const reads = [];
+  const app = requestedIndexApp(async ({maxBytes}) => {
+    reads.push(maxBytes);
+    return {results:[],scannedBytes:maxBytes,complete:maxBytes===size};
+  });
+  app.store.get('regions')[0].size = BigInt(size);
+  const opts = {completeScan:true,autoWasm:true};
+  const partial = await app.ensureStrings(opts);
+  assert.equal(partial.complete,false);
+  assert.equal(partial.canContinue,true);
+  assert.deepEqual(reads,[size/4,size/2]);
+  assert.equal((await app.ensureStrings(opts)).scannedBytes,3*size/4);
+  assert.equal((await app.ensureStrings(opts)).complete,true);
+  assert.deepEqual(reads,[size/4,size/2,3*size/4,size]);
+});
+
+test('REG-INDEX-REPLAY: clip the final WASM prefix when only part of the next window fits', async () => {
+  const mib = 1024*1024;
+  const reads = [];
+  const app = requestedIndexApp(async ({maxBytes}) => {
+    reads.push(maxBytes/mib);
+    return {results:[],scannedBytes:maxBytes,complete:false};
+  });
+  app.store.get('regions')[0].size = BigInt(48*mib);
+  const rows = await app.ensureStrings({completeScan:true,autoWasm:true});
+  assert.deepEqual(reads,[12,24,28]);
+  assert.equal(rows.scannedBytes,28*mib);
+  assert.equal(rows.canContinue,true);
+});
+
+for (const platform of [false,true]) {
+  test(`REG-INDEX-SHORT-PREFIX: ${platform ? 'platform' : 'classic'} block rounding keeps a healthy suffix reachable`, async t => {
+    const { createStringCursor, CompactStringTable, scanStringBatch } = await import('../js/string-budget.js');
+    const block = platform ? 262144 : 1048576;
+    const input = new Uint8Array(block+128);
+    input.set(encode('HP_suffix\0'),block+64);
+    const ctx = worker(engine);
+    const client = platform ? await workerClient(new URL('../js/platform/worker.js?short-prefix',import.meta.url)) : null;
+    if (client) {
+      t.after(()=>client.close());
+      await client.open(machoBytes(input));
+    }
+    const backend = {strings:opts=>client ? client.request({t:'strings',...opts}) : classic(ctx,input,opts)};
+    const cursor = createStringCursor(), table = new CompactStringTable();
+    const targets = [{id:platform ? 'raw' : 'r',vmAddr:0n,size:BigInt(input.length)}];
+    const scan = () => scanStringBatch({backend,cursor,table,targets,autoWasm:true,
+      batchConfig:{inputBytes:block+32,resultLimit:100,estimatedHeapBytes:65536}});
+    const first = await scan();
+    assert.equal(first.scannedBytes,block);
+    assert.equal(first.backendIncomplete,false);
+    assert.equal(cursor.regionIndex,0);
+    const second = await scan();
+    assert.equal(second.complete,true);
+    assert.equal(first.scannedBytes+second.scannedBytes,input.length);
+    assert.ok(table.toArray().some(row=>row.text === 'HP_suffix'));
+  });
+}
+
+async function shortReadPlatform(t, { prefix = 0 } = {}) {
+  const client = await workerClient(new URL(`../js/platform/worker.js?short-read-${prefix}-${t.name}`,import.meta.url));
+  t.after(()=>client.close());
+  const page = 65536, start = 2*1024*1024, gap = start+prefix;
+  const bytes = machoBytes(new Uint8Array(gap+3*page));
+  bytes.set(encode('HEALTHY_SUFFIX\0'),gap+page);
+  if (prefix) {
+    bytes.set(encode('CONFIRMED\0'),start);
+    bytes.set(encode('DANGLING'),gap-8);
+  }
+  const reads = [];
+  let fault = null;
+  await client.request({t:'open',file:{size:bytes.length,async read(offset,length) {
+    const at = Number(offset);
+    if (fault && at === gap) {
+      reads.push(length);
+      if (fault === 'cancel') await self.onmessage({data:{t:'cancel',epoch:1}});
+      if (fault === 'error') throw new Error('unexpected source failure');
+      return bytes.subarray(at,at+(fault === 'overlong' ? length+1 : 100));
+    }
+    return bytes.subarray(at,at+length);
+  }}});
+  const targets = [
+    {id:'A',fileOffset:start,vmAddr:0x100000n,size:prefix+page},
+    {id:'C',fileOffset:gap+page,vmAddr:0x600000n,size:page},
+  ];
+  await client.request({t:'setRegions',regions:targets});
+  const backend = {strings:opts=>client.request({t:'strings',...opts})};
+  return {backend,targets,reads,setFault:value=>{ fault=value; }};
+}
+
+for (const autoWasm of [true,false]) {
+  test(`REG-INDEX-PAGE-IO: platform ${autoWasm ? 'WASM' : 'manual'} skips a rejected page and reaches C`, async t => {
+    const { createStringCursor, CompactStringTable, scanStringBatch } = await import('../js/string-budget.js');
+    const {backend,targets,reads,setFault} = await shortReadPlatform(t);
+    setFault('short');
+    const cursor = createStringCursor(), table = new CompactStringTable();
+    const previous = globalThis.HEX_ENGINE;
+    if (!autoWasm) globalThis.HEX_ENGINE='js';
+    try {
+      const result = await scanStringBatch({backend,targets,cursor,table,autoWasm});
+      assert.deepEqual(reads,[65536]);
+      assert.equal(result.complete,false);
+      assert.equal(result.truncationReason,'backend-partial');
+      assert.equal(cursor.regionIndex,2);
+      assert.equal(result.scannedRegions,1);
+      assert.deepEqual(result.skippedRegions.map(r=>r.id),['A']);
+      assert.equal(result.scannedBytes,65536,'a rejected page contributed no verified bytes');
+      assert.deepEqual(table.toArray().map(r=>r.text),['HEALTHY_SUFFIX']);
+    } finally {
+      if (previous === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE=previous;
+    }
+  });
+}
+
+test('REG-INDEX-PAGE-IO: a failed second window keeps only confirmed prefix strings', async t => {
+  const prefix = 262144;
+  const {backend,setFault} = await shortReadPlatform(t,{prefix});
+  setFault('short');
+  const result = await backend.strings({regionId:'A',autoWasm:true,min:4});
+  assert.equal(result.complete,false);
+  assert.equal(result.truncationReason,'backend-partial');
+  assert.equal(result.scannedBytes,prefix);
+  assert.deepEqual(result.results.map(row=>row.text),['CONFIRMED']);
+});
+
+test('REG-INDEX-PAGE-IO: platform cancellation, strict mode and unrelated failures still reject', async t => {
+  const {backend,setFault} = await shortReadPlatform(t);
+  const run = () => backend.strings({regionId:'A',autoWasm:true,min:4});
+  const previous = globalThis.HEX_ENGINE;
+  globalThis.HEX_ENGINE='js';
+  try { await assert.rejects(run(),/AUTO_WASM_REQUIRED/); }
+  finally { if (previous === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE=previous; }
+  setFault('error');
+  await assert.rejects(run(),/unexpected source failure/);
+  setFault('overlong');
+  await assert.rejects(run(),/received 65537/);
+  setFault('cancel');
+  await assert.rejects(run(),/abort|cancel/i);
+});
+
+test('REG-INDEX-PAGE-IO: classic short reads retain terminated rows without completing a broken run', async () => {
+  const bytes = new Uint8Array(100);
+  bytes.set(encode('CONFIRMED\0'));
+  bytes.set(encode('DANGLING'),92);
+  for (const autoWasm of [true,false]) {
+    const ctx = worker(autoWasm ? engine : {});
+    ctx.input = bytes;
+    ctx.strict = autoWasm;
+    const result = await vm.runInContext(`(async () => {
+      file=new Blob([input]);
+      fileSize=BigInt(input.length);
+      regions=new Map([['A',{id:'A',vmAddr:0x100000n,fileOffset:0n,size:65536n}]]);
+      return scanStrings({regionId:'A',autoWasm:strict,min:4});
+    })()`,ctx);
+    assert.equal(result.complete,false);
+    assert.equal(result.scannedBytes,100);
+    assert.deepEqual(Array.from(result.results,row=>row.text),['CONFIRMED']);
+  }
+});

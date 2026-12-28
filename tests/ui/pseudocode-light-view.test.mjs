@@ -584,3 +584,37 @@ test('only reader-generated tokens lose navigation on a reformatted line', async
     assert.deepEqual(calls, ['read', 'function']);
   } finally { restore(); }
 });
+
+test('REG-X86-NOTE-STYLE: x86_64 shows a plain-only notice and keeps the saved ARM64 choice', async () => {
+  const { renderSecondaryRoute } = await import('../../js/ui/secondary.js');
+  const { lang, setLang } = await import('../../js/i18n.js');
+  const restore = installFakeDom();
+  const previous = lang();
+  try {
+    const state = { architecture:'x86_64' };
+    const app = {
+      store:{ get:key => state[key] }, prefs:{ explain:true, noteStyle:'both' },
+      setExplain(on) { this.prefs.explain = on; },
+    };
+    const settings = () => renderSecondaryRoute(app, {}, { route:{ id:'settings' } }).root;
+    const styles = root => root.querySelectorAll('.ui-segment').find(group => group.dataset.settingGroup === 'note-style');
+    setLang('en');
+    const root = settings();
+    assert.equal(styles(root), undefined);
+    assert.match(root.textContent, /x86_64.*plain language/i);
+    root.querySelector('.ui-choice-row.toggle').click();
+    assert.doesNotMatch(root.textContent, /x86_64/);
+    root.querySelector('.ui-choice-row.toggle').click();
+    assert.equal(styles(root), undefined);
+    assert.equal(app.prefs.noteStyle, 'both');
+    setLang('ja');
+    assert.match(settings().textContent, /x86_64.*文章/);
+    state.architecture = 'arm64';
+    const group = styles(settings());
+    assert.equal(group.children.length, 3);
+    assert.equal(group.children[2].getAttribute('aria-checked'), 'true');
+  } finally {
+    setLang(previous);
+    restore();
+  }
+});

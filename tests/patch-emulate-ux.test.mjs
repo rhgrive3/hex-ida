@@ -315,3 +315,130 @@ test('Review Finding 12: suggestPatches does not capture hex bit index as tbz/tb
   assert.equal(recipes.some((r) => r.id === 'invert'), false);
   assert.equal(recipes.some((r) => r.id === 'always'), false);
 });
+
+async function debuggerImage(extraFixup) {
+  const { BASE, buildObjcImage } = await import('./helpers/objc-macho-image.mjs');
+  const { bytes, address } = buildObjcImage({ mutate(fixups, words, slot) {
+    fixups.delete(slot.superMeta);
+    words.set(slot.superMeta, 0n);
+    if (extraFixup) fixups.set(0x4ffc, extraFixup);
+  } });
+  const file = new Blob([bytes]);
+  const regions = [
+    ['__cfstring', 0x4000, 160], ['__objc_classrefs', 0x4100, 32], ['__objc_superrefs', 0x4120, 16], ['__objc_data', 0x4200, 80],
+  ].map(([section, offset, size]) => ({ segment: '__DATA', section, vmAddr: BASE + BigInt(offset), size: BigInt(size), fileOffset: BigInt(offset) }));
+  const app = makeMockApp();
+  app.store = new Map([['architecture', 'arm64'], ['file', file], ['sliceIndex', 0], ['regions', regions],
+    ['fileInfo', { slices: [{ info: { commands: [{ cmd: 0x80000034 }] } }] }]]);
+  app.backend.readAt = async (a, n) => {
+    const region = regions.find(r => a >= r.vmAddr && a < r.vmAddr + r.size);
+    if (!region) return { found: false };
+    const offset = Number(a - BASE);
+    return { found: true, bytes: bytes.slice(offset, Math.min(offset + n, Number(region.vmAddr + region.size - BASE))) };
+  };
+  return { app, bytes, address, BASE };
+}
+
+test('REG-EMU-FIXUP: the debugger reads proven rebases, stopping on unresolved slots only', async () => {
+  const { app, bytes, address, BASE } = await debuggerImage();
+  const emu = makeEmulator(app);
+  assert.equal(await emu.load(address.superLocal, 8), address.classObject);
+  assert.equal(await emu.load(address.cfAscii + 24n, 8), 9n);
+  assert.equal(await emu.load(address.cfAscii + 16n, 8) > BASE, true);
+  for (const slot of [address.nsString, address.superMeta, address.cfAscii]) {
+    await assert.rejects(emu.load(slot, 8), { code: 'unresolved-fixup', message: /unresolved.*fixup/i });
+    await assert.rejects(emu.dump(slot + 1n, 2), { code: 'unresolved-fixup' });
+  }
+  await emu.store(address.superLocal, 8, 33n);
+  assert.equal(await emu.load(address.superLocal, 8), 33n, 'guest writes override the image');
+  emu.reset();
+  assert.equal(await emu.load(address.superLocal, 8), address.classObject);
+  bytes.fill(0, 0x8000);
+  app.store.set('file', new Blob([bytes]));
+  await assert.rejects(makeEmulator(app).load(address.superLocal, 8), { code: 'unresolved-fixup' });
+});
+
+test('#10208: a 16 KiB chain can cross two emulator pages in mixed data', async () => {
+  for (const fixup of [{ target: 0x4300 }, { bind: 0, addend: 1 }]) {
+    const { app, BASE, address } = await debuggerImage(fixup);
+    const slot = BASE + 0x4ffcn;
+    app.store.get('regions').push({ segment: '__DATA', section: '__data',
+      vmAddr: slot - 8n, size: 24n, fileOffset: 0x4ff4n });
+    const emu = makeEmulator(app);
+    if (fixup.target) {
+      assert.equal(await emu.load(slot + 4n, 4), address.ro >> 32n);
+      assert.equal(await emu.load(slot, 8), address.ro);
+    } else {
+      for (const [addr, size] of [[slot + 4n, 4], [slot, 4], [slot, 8]]) {
+        await assert.rejects(emu.load(addr, size), { code: 'unresolved-fixup' });
+      }
+    }
+    assert.equal(await emu.load(slot - 8n, 8), 0n);
+    assert.equal(await emu.load(slot + 8n, 8), 0n);
+  }
+});
+
+test('#10208: a malformed sibling chain cannot obscure a proven mixed-data rebase', async () => {
+  const { app, bytes, address } = await debuggerImage();
+  const view = new DataView(bytes.buffer);
+  const seg = 0x8000 + 32 + 16;
+  view.setUint32(seg, 28, true);
+  view.setUint16(seg + 22, 0x8001, true); // MULTI, two starts
+  view.setUint16(seg + 24, 0x3ffc, true); // past the last full slot
+  view.setUint16(seg + 26, 0x8000, true); // original chain, LAST
+  app.store.set('file', new Blob([bytes]));
+  const emu = makeEmulator(app);
+  assert.equal(await emu.load(address.classObject + 32n, 8), address.ro);
+  await assert.rejects(emu.load(address.classObject + 28n, 4), { code: 'unresolved-fixup' });
+});
+
+test('#10208: unavailable chain metadata cannot turn a bind into a scalar', async () => {
+  for (const limit of ['payload', 'imports']) {
+    const { app, bytes, address } = await debuggerImage();
+    const view = new DataView(bytes.buffer);
+    view.setBigUint64(0x4220, (1n << 63n) | (1n << 24n), true);
+    if (limit === 'payload') {
+      const lastCommand = 32 + view.getUint32(20, true) - 16;
+      assert.equal(view.getUint32(lastCommand, true), 0x80000034);
+      view.setUint32(lastCommand + 12, 16 * 1024 * 1024 + 1, true);
+    } else {
+      view.setUint32(0x8000 + 16, 250001, true);
+    }
+    app.store.set('file', new Blob([bytes]));
+    await assert.rejects(makeEmulator(app).load(address.classObject + 32n, 8), { code: 'unresolved-fixup' });
+  }
+});
+
+test('REG-EMU-REBASE: the debugger resolves the Class data pointer in __objc_data', async () => {
+  const { app, address } = await debuggerImage();
+  assert.equal(await makeEmulator(app).load(address.classObject + 32n, 8), address.ro);
+});
+
+test('REG-EMU-MIXED: __TEXT bytes remain readable on the same page as __DATA', async () => {
+  const app = makeMockApp();
+  const regions = [
+    { segment: '__TEXT', section: '__const', vmAddr: 0x3000n, size: 8n },
+    { segment: '__DATA', section: '__data', vmAddr: 0x3040n, size: 8n },
+  ];
+  app.store = new Map([['regions', regions], ['architecture', 'arm64']]);
+  app.backend.readAt = async a => ({ found: true, bytes: new Uint8Array(8).fill(a === 0x3000n ? 10 : 20) });
+  const emu = makeEmulator(app);
+  assert.equal(await emu.load(0x3000n, 1), 10n);
+  assert.equal(await emu.load(0x3040n, 1), 20n);
+  await assert.rejects(emu.load(0x3008n, 1), { code: 'unmapped-memory' });
+});
+
+test('REG-EMU-OVERLAY: only explicitly patched bytes become known at an unresolved bind', async () => {
+  const { app, bytes, address, BASE } = await debuggerImage();
+  const slot = address.cfAscii;
+  app.patches.add(0x4000n, bytes.slice(0x4000, 0x4004), Uint8Array.of(66, 0, 0, 0), { addr: slot });
+  const partial = makeEmulator(app);
+  assert.equal(await partial.load(slot, 4), 66n);
+  await assert.rejects(partial.load(slot, 8), { code: 'unresolved-fixup' });
+  app.patches.add(0x4004n, bytes.slice(0x4004, 0x4008), new Uint8Array(4), { addr: slot + 4n });
+  app.patches.add(0x40a0n, new Uint8Array(1), Uint8Array.of(99), { addr: slot + 160n });
+  const full = makeEmulator(app);
+  assert.equal(await full.load(slot, 8), 66n);
+  await assert.rejects(full.load(slot + 160n, 1), { code: 'unmapped-memory' });
+  await assert.rejects(makeEmulator(app, { applyPatches: false }).load(slot, 8), { code: 'unresolved-fixup' });
+});

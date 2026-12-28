@@ -3,7 +3,7 @@ import { findingCodeSite } from './finding-site.js';
 import { groupReportRows, reportPreset, reportSections, structuralReason } from './auto-report-view.js';
 import { missingText, proofText, reasonText as candidateReason } from '../narrate.js';
 import { regionContainingAddress } from '../binary/region-lookup.js';
-import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget, openAddressInPseudocode } from './product.js';
+import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget, openAddressInPseudocode, requiresAssemblyView } from './product.js';
 import { createProductSurfaceQueries, isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner, functionTabPath } from './registry.js';
 import { h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, tabRail, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText } from './primitives.js';
@@ -119,7 +119,7 @@ export async function loadCanonicalClaims(queries, snapshot, detailId = null, op
   }
 }
 
-export async function loadCanonicalStrings(queries, snapshot, filter = {}, options = {}) {
+export async function loadCanonicalStrings(queries, snapshot, filter = {}, options = {}, resumeCursor = null) {
   const value = [];
   let offset = 0;
   let pages = 0;
@@ -127,18 +127,36 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
   let status = null;
   while (true) {
     if (pages >= MAX_CANONICAL_PAGES || value.length >= MAX_CANONICAL_ITEMS) {
-      return { value: value.slice(0, MAX_CANONICAL_ITEMS), completeness: 'partial', status };
+      return { value: value.slice(0, MAX_CANONICAL_ITEMS), completeness: 'partial', status, displayLimited:completeness === 'complete' };
     }
-    pages += 1;
     const pageOptions = options?.continueScan === true
       ? (offset === 0 ? options : { ...options, continueScan:false })
       : options;
-    const result = await queries.strings(snapshot, filter, { offset, limit:STRING_PAGE_SIZE }, pageOptions);
+    const requested = offset === 0 && typeof filter?.text === 'string' && filter.text.trim() && !options.continueScan;
+    const pageRequest = { offset, limit:STRING_PAGE_SIZE };
+    let result;
+    try {
+      result = await queries.strings(snapshot, filter, pageRequest,
+        requested ? { ...pageOptions, completeScan:true } : pageOptions);
+    } catch (error) {
+      // #10201: discovery can update symbols while a scan commits its next
+      // batch. Read back the committed cursor once before requesting more.
+      // Later pages must restart together to avoid mixing snapshots.
+      if (!staleSnapshot(error) || offset || !options.continueScan || !resumeCursor ||
+          options.signal?.aborted || typeof queries.snapshot !== 'function') throw error;
+      snapshot = await queries.snapshot({ signal:options.signal });
+      result = await queries.strings(snapshot, filter, pageRequest, { ...pageOptions, continueScan:false });
+      const cursor = result?.status?.cursor;
+      // If validation failed before the batch ran, let the bounded outer
+      // retry deliver the original click. Never resume across a reset.
+      if (result?.status?.canContinue && !result.status.epochReset && cursor &&
+          cursor.regionIndex === resumeCursor.regionIndex && cursor.byteOffset === resumeCursor.byteOffset &&
+          cursor.acceptedInRegion === resumeCursor.acceptedInRegion) throw error;
+    }
     const rows = Array.isArray(result?.value) ? result.value : null;
     if (!rows) return { value, completeness:'partial', status:result?.status || status };
     value.push(...rows);
     status = result?.status || status;
-    if (result?.completeness !== 'complete') completeness = 'partial';
     if (options.signal?.aborted) return { value, completeness:'partial', status };
     const page = result?.page;
     if (!page || !Object.hasOwn(page, 'next')) {
@@ -152,14 +170,33 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
     }
     const next = page.next;
     if (next === null) {
-      if (result?.completeness === 'complete' && total !== null && total !== expectedNext) {
+      if (result.completeness === 'complete' && total !== null && total !== expectedNext) {
         return { value, completeness:'partial', status };
       }
-      return { value, completeness, status };
-    }
-    if (!Number.isSafeInteger(next) || next <= offset || next !== expectedNext || (total !== null && next >= total)) {
+    } else if (!Number.isSafeInteger(next) || next <= offset || next !== expectedNext || (total !== null && next >= total)) {
       return { value, completeness:'partial', status };
     }
+
+    // REG-STRINGS-DRAIN (tests/fe-sweep-r1-track-03.test.mjs): one click
+    // stopped at 3/15. Even a zero-hit 64 MiB region advances by prefix.
+    // Refresh only page zero until the cursor stops, then page the final
+    // table once. Scan batches must not consume the display page budget.
+    if (offset === 0 && options.continueScan && resumeCursor && result.completeness === 'partial') {
+      const cursor = status?.cursor;
+      const advanced = cursor && (cursor.regionIndex > resumeCursor.regionIndex
+        || (cursor.regionIndex === resumeCursor.regionIndex && (cursor.byteOffset > resumeCursor.byteOffset
+          || cursor.acceptedInRegion > resumeCursor.acceptedInRegion)));
+      if (advanced && status.canContinue === true && !status.epochReset) {
+        resumeCursor = cursor;
+        await new Promise(resolve => setTimeout(resolve, 0)); // clock-ok: yield to cancellation and rendering
+        if (options.signal?.aborted) return { value, completeness:'partial', status };
+        value.length = 0;
+        continue;
+      }
+    }
+    pages += 1;
+    if (result.completeness !== 'complete') completeness = 'partial';
+    if (next === null) return { value, completeness, status };
     offset = next;
   }
 }
@@ -248,7 +285,7 @@ export function formatAnalysisStatus(completeness, classification = null) {
   if (key === 'complete') {
     if (clsKey === 'UNKNOWN') {
       badgeKey = 'unverified';
-      label = text('解析完了（役割は未分類）', 'Analysis complete (role unclassified)');
+      label = text('解析完了・コードの出所は不明です', 'Analysis complete. Code origin unknown.');
     } else {
       badgeKey = 'confirmed';
       label = text('確認済み', 'Confirmed');
@@ -256,7 +293,7 @@ export function formatAnalysisStatus(completeness, classification = null) {
   } else if (key === 'partial') {
     badgeKey = 'likely';
     label = clsKey === 'UNKNOWN'
-      ? text('一部のみ解析（役割は未分類）', 'Partially analyzed (role unclassified)')
+      ? text('一部を解析・コードの出所は不明です', 'Partial analysis. Code origin unknown.')
       : text('一部のみ確認（可能性が高い）', 'Partially verified (likely)');
   } else if (key === 'unsupported') {
     badgeKey = 'unverified';
@@ -618,8 +655,7 @@ function claimCodeSite(app, claim) {
 
 function openClaimCode(app, router, site) {
   const architecture = String(app.store?.get?.('architecture') || '').toLowerCase();
-  // Pseudo-C is ARM64 only; elsewhere the instruction itself is the code.
-  if (architecture && architecture !== 'arm64' && architecture !== 'aarch64') return router.navigate(`/code/${site.address.toString()}`);
+  if (requiresAssemblyView(architecture)) return router.navigate(`/code/${site.address.toString()}`);
   if (site.address === site.functionStart) return router.navigate(functionTabPath(site.functionStart, 'pseudocode'));
   return openAddressInPseudocode(app, router, site.address, { functionStart:site.functionStart });
 }
@@ -981,7 +1017,17 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
   let queryController = null;
   let virtual = null;
 
-  const run = async ({ continueScan = false } = {}) => {
+  // REG-STRINGS-DRAIN (tests/fe-sweep-r1-track-03.test.mjs): at 390 px
+  // native.css hides direct status children as redundant table counts.
+  // Keep scan progress, actions and failures in their own visible row.
+  const scanStatus = (notice) => {
+    const row = h('div', 'ui-strings-status');
+    row.append(notice);
+    return row;
+  };
+
+  const run = async (continueFrom = null) => {
+    if (disposed || signalOf(meta)?.aborted) return;
     queryController?.abort('query-replaced');
     if (!app.store?.get?.('fileInfo')) {
       virtual?.dispose(); virtual = null;
@@ -999,10 +1045,10 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
     // T3-17: a failed/slow replacement must not leave a detached results list
     // observing the old DOM. See tests/fe-sweep-r1-track-03.test.mjs.
     virtual?.dispose(); virtual = null;
-    host.replaceChildren(loadingState(text('文字列を検索しています…', 'Searching string artifact…')));
+    host.replaceChildren(scanStatus(loadingState(text('文字列を検索しています…', 'Searching string artifact…'))));
     try {
-      const loadOpts = continueScan ? { signal, continueScan:true } : { signal };
-      const result = await withCurrentSnapshot(queries, signal, (snapshot) => loadCanonicalStrings(queries, snapshot, filter, loadOpts));
+      const loadOpts = continueFrom ? { signal, continueScan:true } : { signal };
+      const result = await withCurrentSnapshot(queries, signal, (snapshot) => loadCanonicalStrings(queries, snapshot, filter, loadOpts, continueFrom?.cursor));
       if (disposed || signal.aborted) return;
       const items = result.value || [];
       const scanned = Number(result.status?.scannedRegions || 0);
@@ -1019,13 +1065,19 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
         const hasMoreRegions = scanned < total
           || (Array.isArray(result.status?.unscannedRegions) && result.status.unscannedRegions.length > 0)
           || (Array.isArray(result.status?.partiallyScannedRegions) && result.status.partiallyScannedRegions.length > 0);
-        return statusNotice(result.status?.reason || 'partial-strings', /** @type {any} */ ({
+        return scanStatus(statusNotice(result.status?.reason || 'partial-strings', /** @type {any} */ ({
           lead,
-          ...(hasMoreRegions ? {
+          ...(hasMoreRegions && result.status?.canContinue !== false ? {
             actionLabel: text('続きを調べる', 'Continue scanning'),
-            onAction: () => { pendingVirtualState = null; void run({ continueScan:true }); },
+            // REG-STRINGS-DRAIN: starting a run synchronously aborts the
+            // previous notice's signal, including queued double-clicks.
+            onAction: () => {
+              if (signal.aborted || disposed) return;
+              pendingVirtualState = null;
+              void run(result.status);
+            },
           } : {}),
-        }));
+        })));
       };
       if (!items.length) {
         if (result.completeness === 'complete') {
@@ -1035,7 +1087,9 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
             buildPartialNotice(),
             emptyState(
               text('見つかりません', 'Nothing found'),
-              text(`未走査の領域が残っています（${scanned}/${total} 領域を走査済み）。「続きを調べる」で残りを走査できます。`, `There are still unscanned regions (${scanned}/${total} scanned). Use Continue scanning to search remaining regions.`),
+              result.status?.canContinue === false
+                ? text('確認できた範囲に一致する文字列はありません。', 'No matches in the regions checked.')
+                : text(`未走査の領域が残っています（${scanned}/${total} 領域を走査済み）。「続きを調べる」で残りを走査できます。`, `There are still unscanned regions (${scanned}/${total} scanned). Use Continue scanning to search remaining regions.`),
             ),
           );
         }
@@ -1079,12 +1133,16 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       };
       virtual = new VirtualList({ items, rowHeight:indexRowHeight(), dense:indexRowHeight() < 44, ariaLabel:text('文字列検索結果', 'String search results'), renderRow });
       const nodes = [];
-      if (result.completeness !== 'complete') {
+      if (result.completeness !== 'complete' && !result.displayLimited) {
         nodes.push(buildPartialNotice());
       } else if (total > 0) {
         // A finished scan is not a warning: muted hint, not the amber partial note.
         const doneNote = buildCanonicalStringsCompleteNote(total, epochNote);
-        nodes.push(h('p', doneNote.className, doneNote.text));
+        // REG-STRINGS-DRAIN: 15/15 can be covered even when the list is capped.
+        const limitNote = result.displayLimited
+          ? text(` 最初の ${items.length} 件のみ表示しています。`, ` Showing only the first ${items.length} matches.`)
+          : '';
+        nodes.push(h('p', doneNote.className, doneNote.text + limitNote));
       }
       nodes.push(indexColumns('strings'), virtual.root);
       host.replaceChildren(...nodes);
@@ -1097,10 +1155,15 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
     }
   };
 
-  const { cancel: cancelSearch } = bindIndexSearch(search, () => {
+  const indexSearch = bindIndexSearch(search, () => {
     pendingVirtualState = null;
     void run();
   }, 120);
+  // REG-STRINGS-DRAIN: IME candidates do not schedule a replacement.
+  // Cancelling during composition left the user on a loading screen.
+  search.addEventListener('input', event => {
+    if (!indexSearch.composing && !event.isComposing) queryController?.abort('query-replaced');
+  });
   run();
   return {
     root:s.root,
@@ -1109,7 +1172,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       if (virtual) virtual.restoreState(state?.virtual);
       else pendingVirtualState = state?.virtual ?? null;
     },
-    dispose:() => { disposed = true; cancelSearch(); queryController?.abort('strings-view-disposed'); virtual?.dispose(); scopes.disposeScrollStrip?.(); },
+    dispose:() => { disposed = true; indexSearch.cancel(); queryController?.abort('strings-view-disposed'); virtual?.dispose(); scopes.disposeScrollStrip?.(); },
   };
 }
 

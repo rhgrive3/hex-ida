@@ -1946,10 +1946,10 @@ body.is-file-loading #overlays {
 .integrity-banner {
   flex: 0 0 auto;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
-  padding: 8px 14px;
+  gap: 6px;
+  padding: 0 14px;
   background: #fff4e5;
   color: #663c00;
   border-bottom: 1px solid #f0c36d;
@@ -1959,8 +1959,6 @@ body.is-file-loading #overlays {
 .integrity-banner[hidden] {
   display: none;
 }
-.integrity-banner { padding-block: 4px; }
-.integrity-banner.expanded .integrity-banner-body { white-space: normal; }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .integrity-banner {
     background: #3b2806;
@@ -2000,11 +1998,37 @@ body.is-file-loading #overlays {
 .integrity-banner-body {
   flex: 1 1 auto;
   min-width: 0;
+  overflow-wrap: anywhere;
+}
+.integrity-banner-body > summary {
   cursor: pointer;
+  font-weight: 600;
+  padding-block: 12px;
+  line-height: 20px;
+  list-style-position: inside;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  overflow-wrap: anywhere;
+}
+/* REG-DEVICE-WARNING: signature, imports and fixups must all be visible
+   when the reader reports them together on a 320px screen. */
+.integrity-banner-body > summary.integrity-limits {
+  white-space: normal;
+  min-height: 44px;
+  padding-block: 4px;
+  line-height: 1.4;
+  align-content: center;
+}
+/* A short landscape viewport has room for one summary line. Keep every
+   category in the expanded disclosure, including at larger text sizes. */
+@media (orientation: landscape) and (max-height: 499.98px) {
+  .integrity-banner-body:not([open]) > summary.integrity-limits { white-space: nowrap; }
+}
+.integrity-banner-detail {
+  max-height: min(12em, 30vh);
+  overflow: auto;
+  padding-bottom: 8px;
+  user-select: text;
 }
 .integrity-banner-close {
   flex: 0 0 auto;

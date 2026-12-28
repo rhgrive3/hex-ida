@@ -1,11 +1,12 @@
 // @ts-check
 import { recordFallback } from '../core/wasm-telemetry.js';
-import { scanStrings } from '../binary/strings.js';
+import { interpreterFilter, programStringWindow, scanStrings } from '../binary/strings.js';
 import { restoreEvidenceWeight } from './persistence-intent.js';
 import { matchText, normalizeIdentifierBoundaries } from '../goals.js';
 
 const WINDOW = 64 * 1024;
 const MAX_BYTES = 4 * 1024 * 1024;
+const MIN_TEXT = 4;
 const MAX_TEXT = 512;
 const OVERLAP = MAX_TEXT * 4 + 4;
 const MAX_HITS = 384;
@@ -44,9 +45,11 @@ function scanOrder(region) {
 // strings coverage and the resumable UI cursor must not be changed by this scan.
 export async function searchInvestigationStrings({ goal, rows, regions, read, checkCurrent, endian = 'little', covered = new Map(), yieldTask = yieldToTask }) {
   if (!Array.isArray(rows) || Reflect.get(rows, 'complete') === true || typeof read !== 'function') return rows;
+  const decodePrefix = bytes => scanStrings({ bytes, endian, offsetToAddress: off => off },
+    { _engine: 'js', utf16: false, minLength: MIN_TEXT, maxLength: bytes.length, limit: bytes.length });
   const targets = [];
   for (const region of regions ?? []) {
-    if (!region || region.exec || region.zerofill || region.nonAllocable || region.perms?.execute) continue;
+    if (!region || region.stringMetadata || region.exec || region.zerofill || region.nonAllocable || region.perms?.execute) continue;
     const start = toInteger(region.vmAddr);
     const offset = toInteger(region.fileOffset ?? region.foff);
     const size = toInteger(region.size);
@@ -139,7 +142,12 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
       target.windowFailures = 0;
       target.failedWindow = null;
       examinedBytes += length;
-      windows.push({ target, left, end, right, length, windowStart, bytes:bytes.slice() });
+      if (target.region.stringMetadataRanges && target.filter === undefined) {
+        target.filter = await interpreterFilter(target.region, decodePrefix);
+        checkCurrent();
+      }
+      const window = programStringWindow(target.region, target.offset + left, bytes);
+      windows.push({ target, left, end, right, length, windowStart, bytes:window === bytes ? bytes.slice() : window });
     }
     if (!advanced) break;
   }
@@ -169,13 +177,20 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
     const start = target.start + left;
     // The decoder uses the existing UTF-8/UTF-16 literal rules. The bound on
     // this temporary result allows every possible 4+-character run here.
+    const filter = target.filter;
+    // Only narrow runs overlapping the interpreter claim bytes here.
+    // Other literals in this window retain the supplemental decoder's rules.
+    const interpreter = filter && left < filter.end && right > filter.start ? filter : null;
     const decoded = scanStrings({ bytes, endian, offsetToAddress: off => start + off },
-      { _engine:'js', minLength:4, maxLength:MAX_TEXT+1, limit:length });
+      { _engine:'js', minLength:MIN_TEXT, maxLength:MAX_TEXT+1, limit:length, interpreter, base:left });
     for (const entry of decoded) {
       const off = left + entry.fileOffset;
       if (off < windowStart || off >= end || entry.text.length > MAX_TEXT) continue;
       if ((left > 0n && entry.fileOffset < 4n) || (right < target.size
         && entry.fileOffset + BigInt(entry.byteLength + 3) >= BigInt(length))) continue;
+      // REG-ELF-LOAD-STRINGS: 512- and 513-character splits can leave
+      // an isolated interpreter suffix. Keep wide rows crossing either edge.
+      if (filter?.exclude(off, entry.byteLength, entry.encoding !== 'utf8')) continue;
       const key = `${entry.address}:${entry.text}`;
       if (recorded.has(key)) continue;
       const match = matchText(goal, entry.text);

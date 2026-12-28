@@ -1,5 +1,6 @@
+import { isStringCandidate } from '../binary/region-lookup.js';
 import { globalReferenceBatches, referenceWindow } from './auto-structure-wasm.js';
-import { STRING_SCAN_BUDGET, CompactStringTable, computeStringBatchBudget, createStringCursor, scanStringBatch } from '../string-budget.js';
+import { STRING_SCAN_BUDGET, StringCollectionBudget, canReplayStringCursor, resumeRequestedStrings, CompactStringTable, computeStringBatchBudget, createStringCursor, scanStringBatch } from '../string-budget.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from '../program.js';
 import { investigationServiceFor } from './investigation-service.js';
 import { buildNoreturnContinuationProposal } from './discovery/noreturn-refinement.js';
@@ -246,7 +247,7 @@ function stringTargets(app) {
   return (storeValue(app, 'regions') || []).filter((region) => {
     try {
       return BigInt(region?.size ?? 0) > 0n &&
-        (region.cstrings || /string|cstring|objc_methname|objc_method|objc_classname|objc_class|oslogstring|const|ustring|swift5_reflstr/i.test(region.section || ''));
+        isStringCandidate(region);
     } catch { return false; }
   }).sort((a, b) => stringPriority(a) - stringPriority(b));
 }
@@ -268,6 +269,8 @@ function standardDataSection(section) {
   // pointer/TLS data families. ELF/PE use dot-prefixed section names; anchor
   // those families so e.g. `.metadata` cannot match merely because it contains
   // the word `data` (#4311).
+  // REG-GLOBAL-SLOTS: read-only Objective-C reference tables also contribute counts.
+  if (section === '__objc_classrefs' || section === '__objc_superrefs') return true;
   if (/^(?:__data(?:$|_)|__bss(?:$|_)|__common(?:$|_)|__const(?:$|_)|__cfstring(?:$|_)|__objc_(?:ivar|const|data)(?:$|_)|__got(?:$|_)|__la_symbol_ptr(?:$|_)|__nl_symbol_ptr(?:$|_)|__mod_(?:init|term)_func(?:$|_)|__thread_(?:data|bss|vars)(?:$|_))/.test(section)) return true;
   return /^\.(?:data(?:[.$]|$)|bss(?:\.|$)|rodata(?:\.|$)|rdata(?:[.$]|$)|sdata(?:\.|$)|sbss(?:\.|$)|tdata(?:\.|$)|tbss(?:\.|$)|got(?:\.|$)|init_array(?:\.|$)|fini_array(?:\.|$)|ctors(?:\.|$)|dtors(?:\.|$))/.test(section);
 }
@@ -437,11 +440,13 @@ function createStringEntry(app, key, initialOptions = {}, previous = null) {
     // separately so an aborted scan cannot mutate a published snapshot.
     const targets = previous?.resume.targets ?? stringTargets(app);
     const current = storeValue(app, 'currentRegion');
-    if (!targets.length && current && current.size > 0n) targets.push(current);
+    if (!targets.length && current && !current.stringMetadata && current.size > 0n) targets.push(current);
     const totalInputBytes = targets.reduce((sum, r) => sum + Number(r?.size || 0), 0);
     const batchConfig = computeStringBatchBudget(totalInputBytes, STRING_SCAN_BUDGET);
     const sliceIndex = Number(storeValue(app, 'sliceIndex') ?? -1);
     const table = new CompactStringTable();
+    const retainedBudget = new StringCollectionBudget();
+    retainedBudget.estimatedHeap = previous?.result.estimatedHeapBytes ?? 0;
     const cursor = createStringCursor(previous?.resume.cursor ?? { epoch, sliceIndex });
     let res;
     try {
@@ -453,8 +458,12 @@ function createStringEntry(app, key, initialOptions = {}, previous = null) {
         batchConfig,
         signal: controller.signal,
         epoch,
+        priorGaps:previous?.resume.gaps,
         autoWasm:initialOptions.autoWasm,
         validateRow: canonicalStringResultRow,
+        retainedBudget,
+        maxWorkBytes:initialOptions.maxWorkBytes,
+        yieldTask:yieldMainRealm,
         analysisPriority: String(entry.producerOptions.priority || 'user-visible'),
         awaitRequest: requestWithSignal,
         isStale: () => !isCurrent(),
@@ -470,12 +479,18 @@ function createStringEntry(app, key, initialOptions = {}, previous = null) {
     throwIfAborted(controller.signal);
     if (!isCurrent()) throw Object.assign(new Error('stale shared strings'), { stale:true });
     const prefix = previous?.result;
-    const rows = prefix ? prefix.concat(table.toArray()) : table.toArray();
+    const rows = prefix ? prefix.slice() : [];
+    for (let i = 0; i < table.length; i += 2048) {
+      if (i) await yieldMainRealm(controller.signal);
+      rows.push(...table.sliceRows(i, i + 2048));
+    }
+    throwIfAborted(controller.signal);
+    if (!isCurrent()) throw Object.assign(new Error('stale shared strings'), { stale:true });
     const advanced = !previous || cursor.regionIndex > previous.resume.cursor.regionIndex
       || cursor.byteOffset > previous.resume.cursor.byteOffset
       || cursor.acceptedInRegion > previous.resume.cursor.acceptedInRegion;
-    const canContinue = advanced && !res.backendIncomplete && cursor.regionIndex < targets.length;
-    if (canContinue) entry.resume = { targets, cursor };
+    const canContinue = advanced && !res.retentionLimited && !res.stalled && cursor.regionIndex < targets.length;
+    if (canContinue) entry.resume = { targets, cursor, gaps:res.gaps };
     const skippedIds = [...new Set(res.skippedRegions.map((region) => region.id))];
     Object.assign(rows, {
       complete:res.complete, canContinue,
@@ -485,7 +500,8 @@ function createStringEntry(app, key, initialOptions = {}, previous = null) {
       scannedRegions:res.scannedRegions,
       totalRegions:res.totalRegions,
       cursor:res.cursor,
-      estimatedHeapBytes:(prefix?.estimatedHeapBytes ?? 0) + res.estimatedHeapBytes,
+      estimatedHeapBytes:retainedBudget.estimatedHeap,
+      requestedBytes:res.requestedBytes,
       skippedRegions:skippedIds,
       unscannedRegions:skippedIds,
       producer:'shared-string-artifact/v1',
@@ -807,8 +823,8 @@ async function runNoreturnRefinement(app) {
 export function installSharedAppArtifacts(app) {
   if (!app || app.__sharedAppArtifactsVersion === INSTALL_VERSION) return app;
 
-  function sharedStrings(rawOptions = {}, resume = false) {
-    const options = normalizeOptions(rawOptions);
+  function sharedStrings(rawOptions = {}, resume = false, maxWorkBytes = Infinity) {
+    const options = { ...normalizeOptions(rawOptions), maxWorkBytes };
     if (resume && rawOptions?.autoWasm == null && app.stringIndex?.__hexAutoWasm) options.autoWasm = true;
     if (options.signal?.aborted) return Promise.reject(abortError(options.signal));
     const epoch = epochOf(app);
@@ -825,8 +841,17 @@ export function installSharedAppArtifacts(app) {
     const stringsSourceMatches = cachedStrings?.__hexSourceGeneration === sourceGeneration
       || (cachedStrings?.__hexSourceGeneration === undefined && sourceGeneration === 1);
     if ((!options.autoWasm || cachedStrings?.__hexAutoWasm === true) && cachedStrings?.complete === true && stringsStampMatches && stringsSourceMatches) return Promise.resolve(cachedStrings);
-    let entry = liveEntry(map, key, map.get(key));
+    // REG-INDEX-GAP: explicit continuation must reach C even when A
+    // failed. Ordinary requests still retry transient failures (#5337).
+    const current = map.get(key);
+    const continuing = resume || (rawOptions?.completeScan && !options.budget && current?.resume);
+    let entry = continuing && current?.settled ? current : liveEntry(map, key, current);
     const previous = resume && entry?.settled && entry.resume ? entry : null;
+    // REG-INDEX-RACE: a caller's work stop must not replace a newer,
+    // resumable snapshot with the result of a zero-read batch.
+    if (previous && !canReplayStringCursor(previous.resume.cursor, maxWorkBytes)) {
+      return Promise.resolve(previous.result);
+    }
     if (!entry || previous) {
       entry = createStringEntry(app, key, options, previous);
       if (previous) {
@@ -852,7 +877,25 @@ export function installSharedAppArtifacts(app) {
     }
     return attach(entry, options);
   }
-  app.ensureStrings = (options) => sharedStrings(options);
+  app.ensureStrings = (options) => {
+    if (!options?.completeScan || options.budget) return sharedStrings(options);
+    // Keep a warm automatic cursor on its WASM producer unless the caller
+    // explicitly requested manual mode. A manual prefix cannot satisfy strict mode.
+    const request = { ...options, autoWasm:options.autoWasm ?? (app.stringIndex?.__hexAutoWasm === true) };
+    const source = artifactSourceGeneration(app);
+    const epoch = epochOf(app);
+    const artifact = artifactIdentityOf(app);
+    const cached = app.stringIndex;
+    const resume = remaining => {
+      if (source !== artifactSourceGeneration(app) || epoch !== epochOf(app)
+        || !sameArtifactOrSettled(artifact, artifactIdentityOf(app))) {
+        throw Object.assign(new Error('stale shared strings'), { stale:true });
+      }
+      return sharedStrings(request, true, remaining);
+    };
+    return sharedStrings(request, false, STRING_SCAN_BUDGET.inputBytes)
+      .then(rows => resumeRequestedStrings(rows, resume, request.signal, rows === cached));
+  };
   app.continueStrings = (options) => sharedStrings(options, true);
 
   app.ensureProgram = function sharedProgram(rawOptions = {}) {
@@ -872,8 +915,12 @@ export function installSharedAppArtifacts(app) {
       || (cachedProgram?.__hexEpoch === epoch && cachedProgram?.__hexArtifact === artifact);
     const programSourceMatches = cachedProgram?.__hexSourceGeneration === sourceGeneration
       || (cachedProgram?.__hexSourceGeneration === undefined && sourceGeneration === 1);
-    if (cachedProgram && (!options.autoWasm || cachedProgram.__hexAutoWasm === true) && app.programKey === key && cachedProgram.gen === app.symbols?.gen && cachedProgram.globalReferenceStats
-      && cachedProgram.completeness?.complete === true && programStampMatches && programSourceMatches) return Promise.resolve(cachedProgram);
+    // REG-SCRIPT-PARTIAL: the scripting preview may use incomplete calls
+    // only under the same source, epoch and symbol binding as a full index.
+    const current = cachedProgram && (!options.autoWasm || cachedProgram.__hexAutoWasm === true)
+      && app.programKey === key && cachedProgram.gen === app.symbols?.gen && programStampMatches && programSourceMatches;
+    if (rawOptions?.cachedOnly === true) return Promise.resolve(current ? cachedProgram : null);
+    if (current && cachedProgram.globalReferenceStats && cachedProgram.completeness?.complete === true) return Promise.resolve(cachedProgram);
     let entry = liveEntry(map, mapKey, map.get(mapKey));
     if (!entry) {
       entry = createProgramEntry(app, key, regions, architecture, options);

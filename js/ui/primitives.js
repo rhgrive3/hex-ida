@@ -118,6 +118,22 @@ const REASONS = {
     'ファイルが開かれていないため、解析結果を表示できません。前回のファイルを開くか、新しくバイナリを選択してください。',
     'No binary is currently loaded, so analysis results cannot be shown. Open your previous file or choose a binary.',
   ],
+  'x86-display-experimental': [
+    'x86_64 の疑似Cは試験対応です。レジスタやスタック操作が残る場合があります。型や呼び出しの引数はアセンブリで確認してください。',
+    'Experimental x86_64 output can show registers and stack operations. Check types and call arguments against the assembly.',
+  ],
+  'x86-display-limit': [
+    'x86_64 の疑似Cは 32 KiB までの関数に対応しています。',
+    'The x86_64 decompiler accepts functions up to 32 KiB.',
+  ],
+  'x86-display-image': [
+    'x86_64 の疑似Cにはリンク済みの 64 ビットバイナリと対応する呼び出し規約が必要です。',
+    'The x86_64 decompiler needs a linked 64-bit image with a supported calling convention.',
+  ],
+  'x86-display-decode': [
+    'この関数を最後まで疑似Cに変換できませんでした。アセンブリで確認してください。',
+    'The x86_64 engine could not decompile the whole function. You can read it in Assembly.',
+  ],
   'macho-object-relocations-unapplied': [
     'この Mach-O オブジェクトの関数にはリンク前のリロケーションがあります。アセンブリで確認するか、リンク済みのバイナリを開いてください。',
     'This Mach-O object function has unapplied relocations. Inspect it in Assembly or open the linked binary.',

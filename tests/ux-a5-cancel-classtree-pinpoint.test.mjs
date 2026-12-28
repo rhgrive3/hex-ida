@@ -586,3 +586,96 @@ test('#9993: failed string continuation retains investigation results and report
     });
   }
 });
+
+test('REG-GOAL-SCAN-STOP: only a matching, resumable string stop offers continuation after rejection', async () => {
+  setLang('en');
+  for (const mode of ['overview', 'candidates']) {
+    for (const [code, resumable, recover] of [
+      ['input-budget', true, true], ['strings-partial', true, true],
+      ['input-budget', false, false], ['WORKER_FAILED', true, false],
+      ['AUTO_WASM_REQUIRED', true, true], ['AUTO_WASM_REQUIRED', false, false],
+    ]) await withMockDom(async () => {
+      const app = makeFakeApp();
+      app.backend = {gen:1};
+      app.stringIndex = Object.assign([], {complete:false, canContinue:resumable, truncationReason:'input-budget',
+        scannedRegions:1, totalRegions:15, scannedBytes:4000, __hexEpoch:1, __hexAutoWasm:mode === 'overview'});
+      const service = investigationServiceFor(app);
+      let runs = 0, resumed = 0, published = 0;
+      service.overview = service.investigate = async () => {
+        runs++;
+        throw Object.assign(new Error('input-budget'), {code, domain:'valueShapes'});
+      };
+      service.continueStrings = async options => {
+        assert.equal(options.autoWasm, mode === 'overview');
+        resumed++;
+      };
+      const sheet = mode === 'overview' ? showOverview(app, {onReport:() => published++})
+        : showCandidates(app, {id:'hp', en:'HP'});
+      try {
+        await new Promise(resolve => setTimeout(resolve, 0));
+        const action = sheet.body.querySelector('.ui-status-action');
+        const retry = sheet.body.querySelectorAll('button').some(b => b.textContent === 'Retry');
+        assert.equal(!!action, recover, mode + ' ' + code);
+        if (recover) {
+          assert.equal(retry, false);
+          assert.match(sheet.body.querySelector('.ui-status-message').textContent, /1 \/ 15/);
+          assert.match(sheet.body.querySelector('p').textContent, code === 'AUTO_WASM_REQUIRED' ? /WASM.*value/i : /goal matches/i);
+          action.click();
+          action.click();
+          app.backend.gen++;
+          await new Promise(resolve => setTimeout(resolve, 0));
+          assert.equal(resumed, 1);
+        } else if (code === 'AUTO_WASM_REQUIRED') {
+          assert.match(sheet.body.querySelector('p').textContent, /WASM.*value/i);
+          assert.equal(retry, false);
+        } else {
+          assert.ok(retry);
+        }
+        assert.equal(runs, 1);
+        assert.equal(published, 0);
+        assert.ok(!app.autoReport);
+      } finally { sheet.destroy(); }
+    });
+  }
+});
+
+test('REG-GOAL-SCAN-STOP: a late prefix can resume only on its own failed sheet', async () => {
+  setLang('en');
+  for (const stale of [false, true]) await withMockDom(async () => {
+    const app = makeFakeApp();
+    app.backend = {gen:1};
+    app.stringsBusyEpoch = 1;
+    let release;
+    app.stringsBusy = new Promise(resolve => { release = resolve; });
+    investigationServiceFor(app).overview = async () => {
+      throw Object.assign(new Error('wasm'), {code:'AUTO_WASM_REQUIRED', domain:'valueShapes'});
+    };
+    const sheet = showOverview(app);
+    try {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      assert.match(sheet.body.querySelector('p').textContent, /WASM.*value/i);
+      assert.ok(!sheet.body.querySelector('.ui-status-action'));
+      if (stale) app.backend.gen++;
+      app.stringIndex = Object.assign([], {complete:false, canContinue:true, scannedRegions:1,
+        totalRegions:15, scannedBytes:4000, __hexEpoch:1, __hexAutoWasm:true});
+      release(app.stringIndex);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      assert.equal(!!sheet.body.querySelector('.ui-status-action'), !stale);
+      assert.match(sheet.body.querySelector('p').textContent, /WASM.*value/i);
+    } finally { sheet.destroy(); }
+  });
+});
+
+test('REG-GOAL-SCAN-STOP: an empty list must not hide the canonical string result limit', async () => {
+  setLang('en');
+  await withMockDom(({body}) => {
+    const strings = Object.assign([], {complete:false, canContinue:true, truncationReason:'result-limit',
+      scannedBytes:4096, scannedRegions:1, totalRegions:15});
+    const notice = appendCompleteness(body, {ranked:{candidates:[]}, context:{strings},
+      completeness:{complete:false, reasons:['result-limit']}}, {onContinue() {}});
+    assert.ok(notice);
+    assert.match(notice.querySelector('.ui-status-message').textContent, /1 \/ 15/);
+    assert.doesNotMatch(notice.querySelector('.ui-status-message').textContent, /display limit/);
+    assert.equal(notice.querySelector('.ui-status-action').textContent, 'Continue scanning');
+  });
+});

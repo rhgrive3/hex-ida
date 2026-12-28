@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { createApi, makeEmulator, UnsupportedArchitectureError } from '../js/script.js';
+import { createApi, makeEmulator, SAMPLES, UnsupportedArchitectureError } from '../js/script.js';
+import { installSharedAppArtifacts } from '../js/analysis/shared-app-artifacts.js';
 import { architectureAdapter } from '../js/architecture/index.js';
 import './architecture-abi.mjs';
 
@@ -188,6 +189,76 @@ function fakeApp(architecture, overrides = {}) {
   const most = await api.mostCalled(10);
   assert.equal(most.length, 1);
   assert.equal(most.completeness, 'complete');
+}
+
+// REG-SCRIPT-PARTIAL: an incomplete discovery on bainary-test already has
+// useful call counts. Rebuilding the entire graph can outlast the script.
+{
+  let scans = 0;
+  const app = installSharedAppArtifacts(fakeApp('arm64', {
+    backend: { async scanProgram() {
+      ++scans;
+      return {
+        regionId:region.id, vmAddr:BASE, words:1024, kinds:new Uint8Array(1024),
+        callFrom:BigUint64Array.of(BASE, BASE + 4n, BASE + 8n),
+        callTo:BigUint64Array.of(BASE + 16n, BASE + 32n, BASE + 16n),
+        callCount:3,
+      };
+    } },
+  }));
+  app.symbols.gen = 1;
+  const program = await app.ensureProgram();
+  assert.equal(program.completeness.complete, false);
+  const { api } = createApi(app, () => {});
+  const rows = structuredClone(await api.mostCalled(1, { preview:true }));
+  assert.equal(scans, 1, 'use the current partial index without starting another scan');
+  assert.deepEqual([...rows], [{ addr:BASE + 16n, count:2 }]);
+  assert.equal(rows.complete, false);
+  assert.equal(rows.completeness, 'partial');
+  assert.equal(rows.reason, 'function-discovery-incomplete');
+  app.symbols.functionStartsComplete = true;
+  assert.equal((await api.mostCalled(1)).complete, true, 'ordinary consumers still retry partial graphs');
+  assert.notEqual(await app.ensureProgram(), program);
+  assert.equal(scans, 2);
+  assert.equal((await api.queryMostCalled(1)).complete, true);
+  assert.equal(scans, 2);
+  app.symbols.gen++;
+  await api.mostCalled();
+  assert.equal(scans, 3, 'a new symbol generation invalidates the cached graph');
+}
+
+// REG-SCRIPT-PARTIAL: symbols are available before the first graph on a
+// large input. The bounded scan includes BL calls, excluding a plain branch.
+{
+  const text = { ...region, size:28_030_100n };
+  const app = fakeApp('arm64', { codeRegion:() => text });
+  let reads = 0;
+  app.backend.readAt = async (start, size) => {
+    assert.equal(start, BASE);
+    assert.equal(size, 128 * 1024);
+    ++reads;
+    const words = new Uint32Array(size / 4);
+    words.set([0x94000004, 0x94000003, 0x14000002]);
+    return { found:true, bytes:new Uint8Array(words.buffer) };
+  };
+  app.symbols.nameAt = addr => addr === BASE + 16n ? 'target' : null;
+  const { api } = createApi(app, () => {});
+  const rows = await api.mostCalled(20, { preview:true, includeNames:true });
+  assert.equal(reads, 1);
+  assert.equal(rows.complete, false);
+  assert.equal(rows.reason, 'code-prefix-128KiB');
+  assert.deepEqual([...rows], [{ addr:BASE + 16n, count:2, name:'target' }]);
+  assert.equal(app.program, undefined, 'a preview never replaces the shared graph');
+  assert.match(SAMPLES[0].code, /preview: true/);
+  assert.match(SAMPLES[0].code, /!rows.complete/);
+  const controller = new AbortController();
+  let cancelled = false;
+  app.backend.readAt = () => {
+    queueMicrotask(() => controller.abort('cancel-preview'));
+    return Object.assign(new Promise(() => {}), { cancel() { cancelled = true; } });
+  };
+  await assert.rejects(api.mostCalled(1, { preview:true, signal:controller.signal }), /cancel-preview/);
+  assert.equal(cancelled, true);
 }
 
 console.log('issues #454/#455 script architecture regressions passed');

@@ -218,7 +218,7 @@ export function describeStrongestAnswer(app, goal, pin, rankedCandidates = []) {
       ? pin.top.reasons
       : (pin?.reasons?.length ? pin.reasons : []);
     const strongestReason = formatCandidateReasons(reasonsSource, 1)[0]
-      || (topField ? pick(`${fieldLabel(topField)} のフィールド参照`, `Field access on ${fieldLabel(topField)}`) : '');
+      || (topField ? pick(`フィールド候補 ${fieldLabel(topField)}`, `Field candidate ${fieldLabel(topField)}`) : '');
     return { address: null, title: prettyName(String(title)), addrText: '', strongestReason, answerField: topField };
   }
   let matchedCandidate = null;
@@ -373,7 +373,11 @@ function isAutoDiscoveryComplete(app) {
 
 export function appendCompleteness(body, result, { onContinue = null, app = null, previousCount = null } = {}) {
   if (result?.completeness?.complete) return null;
-  const initialReasons = (result?.completeness?.reasons || []).map((r) => String(r || '').trim()).filter(Boolean);
+  // REG-GOAL-SCAN-STOP: the 1/15 canonical scan reports result-limit
+  // even with zero candidates. Only suppress a display limit below.
+  const strings = result?.context?.strings;
+  const initialReasons = (result?.completeness?.reasons || []).map((r) => String(r || '').trim()).filter(Boolean)
+    .map(r => r === 'result-limit' && strings?.complete === false && strings.truncationReason === r ? 'result-budget' : r);
   const discoveryDone = isAutoDiscoveryComplete(app);
   const candidateCount = Array.isArray(result?.ranked?.candidates) ? result.ranked.candidates.length : null;
   const rawReasons = initialReasons.filter((r) => {
@@ -384,7 +388,6 @@ export function appendCompleteness(body, result, { onContinue = null, app = null
   if (initialReasons.length > 0 && rawReasons.length === 0) return null;
   // Both consumers resume only the string cursor, not RTTI or other evidence.
   // A completed string scan (including recorded unreadable intervals) cannot advance.
-  const strings = result?.context?.strings;
   const canContinueStrings = strings != null
     ? strings.complete !== true && strings.canContinue !== false
     : rawReasons.some(r => r === 'strings-partial' || r === 'input-budget');
@@ -487,6 +490,11 @@ function candidateGroup(candidate, explicitLabel) {
   if (candidate.structuralOnly) return 'structure';
   if (!Array.isArray(candidate.reasons)) return 'main';
   const codes = candidate.reasons.map(reason => typeof reason === 'string' ? reason : reason?.code);
+  // REG-GOAL-CALLEES (investigation-candidate-presentation.test.mjs):
+  // keep call neighbours searchable without ranking every helper of main
+  // alongside the functions with goal-specific evidence.
+  if (codes.includes('called-by-match') && codes.every(code =>
+    ['called-by-match', 'popular', 'size-penalty', 'vendor', 'numeric', 'store', 'compare'].includes(code))) return 'callees';
   // REG-DISTINCT-LABELS (tests/ui/investigation-candidate-presentation.test.mjs):
   // a dozen references to the same label must not crowd out mixed evidence.
   // For a quoted label the references themselves are what was requested.
@@ -497,11 +505,30 @@ function candidateGroup(candidate, explicitLabel) {
     ? 'names' : 'main';
 }
 
+// REG-GOAL-COUNTS (tests/ui/investigation-candidate-presentation.test.mjs):
+// Summarize recorded evidence only. Neither a field name nor a generic
+// store instruction establishes a field access or verifies the goal.
+function staticEvidence(candidates, top) {
+  const codes = new Set();
+  for (const row of candidates) {
+    for (const reason of Array.isArray(row.reasons) ? row.reasons : []) codes.add(reason?.code ?? reason);
+  }
+  for (const evidence of Array.isArray(top?.evidence) ? top.evidence : []) codes.add(evidence?.code);
+  const callers = candidates.some(row => Number.isSafeInteger(row.calledCount) && row.calledCount > 0) || codes.has('caller-name')
+    || codes.has('called-by-match') || codes.has('fn-caller-match');
+  const references = candidates.some(row => Array.isArray(row.strings) && row.strings.length)
+    || codes.has('string-ref') || codes.has('fn-string-ref') || codes.has('fn-string-exclusive');
+  const access = codes.has('access-proven') || codes.has('access-verified');
+  const status = found => found ? pick('あり', 'found') : pick('未確認', 'unknown');
+  return pick(`結果全体の静的な証拠 · 呼び出し元 ${status(callers)} · 文字列参照 ${status(references)} · フィールドアクセス ${status(access)}`,
+    `Static evidence across results · Callers ${status(callers)} · String references ${status(references)} · Field access ${status(access)}`);
+}
+
 // REG-LEAD-PREVIEW (tests/ui/investigation-candidate-presentation.test.mjs):
 // A sheet with only weak matches used to show no functions. Preview one per
 // kind without giving it a rank or changing the underlying evidence.
-function appendCandidateList(host, app, candidates, open, { showStructure = false, explicitLabel = false } = {}) {
-  const groups = { main:[], names:[], structure:[], references:[] };
+function appendCandidateList(host, app, candidates, open, { showStructure = false, explicitLabel = false, ranked = null } = {}) {
+  const groups = { main:[], names:[], structure:[], references:[], callees:[] };
   const entries = candidates.map(candidate => {
     const group = candidateGroup(candidate, explicitLabel);
     const rank = groups.main.length + 1;
@@ -539,20 +566,56 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     if (index < 0 && groups.main.length) return [];
     return items.splice(Math.max(0, index), 1);
   };
-  const visible = [...groups.main.slice(0, 3), ...preview(groups.names), ...groups.references.splice(0, 1),
+  const namePreview = preview(groups.names);
+  const visible = [...groups.main.slice(0, 3), ...namePreview, ...groups.references.splice(0, 1),
     ...(showStructure ? groups.structure.splice(0) : preview(groups.structure)), ...groups.main.slice(3)];
+  if (!visible.length && groups.callees.length) visible.push(groups.callees.shift());
+  // REG-GOAL-COUNTS: 40 ranked names yield one preview and 39 folded
+  // rows. The pre-cutoff total is for all groups, excluding extra leads.
+  const count = el('div', 'hint inv-candidate-count');
+  const folded = new Map();
+  const totals = [];
+  if (ranked && Number.isSafeInteger(ranked.total) && ranked.total >= 0) {
+    const total = ranked.total.toLocaleString('en-US');
+    totals.push(pick(`順位付け対象 ${total} 件`, `${total} ranked`));
+    const names = candidates.filter(c => c.reasons?.some(reason =>
+      ['name-match', 'class-owner'].includes(typeof reason === 'string' ? reason : reason?.code))).length;
+    if (names) totals.push(pick(`一覧内の名前一致 ${names} 件`, `${names} name matches in list`));
+    const extra = ranked.numericLeadCount;
+    if (extra > 0) totals.push(pick(`構造候補を ${extra} 件追加`, `${extra} additional structural leads`));
+    if (ranked.notes?.some(n => n === 'name-matches-capped' || n === 'class-owner-matches-capped')) {
+      totals.push(pick('名前の一致は上限あり', 'Name matches limited'));
+    }
+  }
+  let filtered = null;
+  const updateCount = () => {
+    let shown = visible.length;
+    for (const [details, size] of folded) if (details.open) shown += size;
+    shown = filtered ?? shown;
+    count.textContent = [pick(`${shown} 件表示 / 一覧 ${entries.length} 件`, `${shown} shown / ${entries.length} listed`), ...totals].join(' · ');
+  };
   if (visible.length) original.append(rows(visible));
   for (const [items, label] of [
     [groups.names, pick('名前の一致', 'Name matches')],
     [groups.references, pick('文字列の参照のみ', 'Text references only')],
     [groups.structure, pick('構造からの候補', 'Structural leads')],
+    [groups.callees, pick('候補から呼ばれる関数', 'Called by a match')],
   ]) {
     if (!items.length) continue;
     const more = el('details', 'auto-secondary');
-    more.append(el('summary', null, `${label} (${items.length})`), rows(items));
+    const summary = el('summary');
+    summary.append(el('span', null, `${label} (${items.length})`));
+    if (items === groups.names && namePreview.length) summary.append(pick(' ＋ 上に1件', ' + 1 above'));
+    more.append(summary, rows(items));
+    folded.set(more, items.length);
+    more.addEventListener('toggle', updateCount);
     original.append(more);
   }
-  if (entries.length <= 8) {
+  if (ranked) {
+    updateCount();
+    host.append(count);
+  }
+  if (entries.length <= 8 && !groups.callees.length) {
     host.append(original);
     return;
   }
@@ -567,13 +630,79 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
   results.append(original);
   input.addEventListener('input', () => {
     const query = input.value.trim().normalize('NFC').toLowerCase();
-    if (!query) { results.replaceChildren(original); return; }
+    if (!query) { filtered = null; updateCount(); results.replaceChildren(original); return; }
     const hits = entries.filter(entry => entry.text.includes(query));
+    filtered = hits.length;
+    updateCount();
     results.replaceChildren(hits.length ? rows(hits)
       : para(pick('一致する候補はありません', 'No matching candidates')));
   });
   field.append(input);
   host.append(field, results);
+}
+
+// #9993: a continuation belongs to this sheet and binary, even after an await.
+function scanActions(app, host, sheet, signal, isCurrentBinary, reopen, overview = false) {
+  const current = () => !signal.aborted && sheet.root.isConnected && isCurrentBinary();
+  const resume = strings => async () => {
+    if (!current()) return;
+    const count = strings?.length;
+    try {
+      // REG-GOAL-CURSOR (investigation-candidate-presentation.test.mjs):
+      // manual goals may be displaying a shared automatic WASM prefix.
+      await investigationServiceFor(app).continueStrings({ signal, autoWasm:overview || strings?.__hexAutoWasm === true });
+    } catch (error) {
+      if (current() && !isAbort(error)) toast(pick('文字列の続きの解析に失敗しました。', 'Continuing the string scan failed.'));
+      return;
+    }
+    if (current()) reopen(count);
+  };
+  const failed = error => {
+    if (!current() || isAbort(error)) return;
+    // REG-GOAL-SCAN-STOP (tests/ux-a5-cancel-classtree-pinpoint.test.mjs):
+    // A paused 1/15 scan can coexist with a failed valueShapes worker.
+    // Only an explicit stop on this cursor is resumable. Never publish a
+    // synthetic report or downgrade AUTO_WASM_REQUIRED to a string limit.
+    const code = error?.code ?? error?.reason ?? error?.message;
+    const strings = app.stringIndex;
+    const canResume = index => !error?.stale && index?.complete === false && index.canContinue === true
+        && Number.isSafeInteger(index.__hexEpoch) && index.__hexEpoch === app.backend?.gen
+        && (!overview || index.__hexAutoWasm === true);
+    const resumable = canResume(strings);
+    if (resumable && (code === 'strings-partial' || (['input-budget', 'result-budget', 'result-limit', 'heap-budget'].includes(code)
+          && code === strings.truncationReason))) {
+      sheet.setTitle(pick('解析結果は一部のみです', 'Partial results'));
+      host.replaceChildren(para(pick('文字列の走査が未完了のため、目的別の候補はまだ表示できません。',
+        'Goal matches are unavailable while the string scan is incomplete.')));
+      appendCompleteness(host, { completeness:{complete:false, reasons:[code]}, context:{strings} },
+        {app, onContinue:resume(strings)});
+      return;
+    }
+    if (overview) sheet.setTitle(pick('解析を完了できませんでした', 'Analysis failed'));
+    if (code === 'AUTO_WASM_REQUIRED') {
+      host.replaceChildren(para(error.domain === 'valueShapes'
+        ? pick('WASM で値の変化を解析できませんでした。ページを再読み込みしてください。', 'WASM could not analyse value changes. Reload the page and try again.')
+        : pick('必要な WASM 処理を実行できませんでした。ページを再読み込みしてください。', 'A required WASM operation failed. Reload the page and try again.')));
+      // The independent valueShapes request may reject before the scan publishes.
+      const offerContinuation = () => {
+        const index = app.stringIndex;
+        if (current() && canResume(index)) appendCompleteness(host,
+          { completeness:{complete:false, reasons:['strings-partial']}, context:{strings:index} },
+          {app, onContinue:resume(index)});
+      };
+      if (resumable) offerContinuation();
+      else if (app.stringsBusy && app.stringsBusyEpoch === app.backend?.gen) {
+        void app.stringsBusy.then(offerContinuation, () => {}); // Keep the original WASM error on scan failure.
+      }
+      return;
+    }
+    const retryBtn = el('button', 'ui-primary-action', pick('再試行', 'Retry'));
+    retryBtn.type = 'button';
+    retryBtn.addEventListener('click', () => { if (current()) reopen(); });
+    const reason = error?.stale ? error.message : code;
+    host.replaceChildren(reasonText(reason) ? statusNotice(reason) : para(pick('コードと関数は閲覧できます。目的別の候補は取得できませんでした。', 'Code and functions are available. Goal matches could not be loaded.')), retryBtn);
+  };
+  return {resume, failed};
 }
 
 export function showCandidates(app, goal, previousCount = null) {
@@ -588,6 +717,10 @@ export function showCandidates(app, goal, previousCount = null) {
   const sheet = new Sheet(goalLabel(goal), { onClose:() => controller.abort('candidate-sheet-closed') });
   const progress = progressView(sheet.body, () => { controller.abort('user-cancelled'); sheet.close(); });
   const host = el('div'); sheet.body.append(host);
+  const actions = scanActions(app, host, sheet, controller.signal, isCurrentBinary, count => {
+    sheet.destroy();
+    showCandidates(app, goal, count);
+  });
 
   const run = () => investigationServiceFor(app).investigate(goal, {
     signal:controller.signal,
@@ -598,25 +731,7 @@ export function showCandidates(app, goal, previousCount = null) {
     const candidates = result.ranked?.candidates || [];
     const functionCandidates = candidates.filter((candidate) => navigableAddress(candidate?.addr) != null);
     const supportedCandidates = functionCandidates.filter((candidate) => !candidate.structuralOnly);
-    const stringCount = result.context?.strings?.length;
-    appendCompleteness(host, result, {
-      app, previousCount,
-      onContinue: async () => {
-        // #9993: a completed continuation must not reopen a stale/closed sheet.
-        if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
-        try {
-          await investigationServiceFor(app).continueStrings?.({ signal:controller.signal, autoWasm:false });
-        } catch (error) {
-          if (controller.signal.aborted || isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
-          // #9993: retain the existing results and report a failed continuation.
-          toast(pick('文字列の続きの解析に失敗しました。', 'Continuing the string scan failed.'));
-          return;
-        }
-        if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
-        sheet.destroy();
-        showCandidates(app, goal, stringCount);
-      },
-    });
+    appendCompleteness(host, result, { app, previousCount, onContinue:actions.resume(result.context?.strings) });
     appendLeadSampling(host, result);
     const pin = result.pin;
     recordPinpointEvidence(app?.pinpointEvidence, { goal, query: goal?.text || goalLabel(goal) || '', epoch: initialGen ?? app?.backend?.gen ?? 0, candidates:supportedCandidates, pinpointResult: pin });
@@ -656,7 +771,12 @@ export function showCandidates(app, goal, previousCount = null) {
     const jumpAddress = strongest && !answerField
       ? (directAddress ?? locationAccess ?? navigableAddress(top.representativeAddr) ?? navigableAddress(top.examples?.[0]?.fnVa))
       : null;
-    if (answerField || jumpAddress != null) {
+    const hasAnswer = answerField || jumpAddress != null;
+    if ((hasAnswer || functionCandidates.length) && pin?.verdict !== VERDICT.CONFIRMED
+        && !functionCandidates.some(row => row.verdict === VERDICT.CONFIRMED)) {
+      host.append(el('div', 'hint', staticEvidence(functionCandidates, hasAnswer ? top : null)));
+    }
+    if (hasAnswer) {
       const answer = el('section', 'answer-summary');
       answer.append(el('h3', null, answerField
         ? pick('見つかったフィールド', 'Field result')
@@ -708,7 +828,9 @@ export function showCandidates(app, goal, previousCount = null) {
       // REG-FREE-TERM (tests/ui/investigation-candidate-presentation.test.mjs):
       // An unrecognized phrase can be just one text term, not a behavior.
       // Report a miss only for the current scan, not the entire file.
-      if (!answerField && jumpAddress == null && goal.free && goal.query?.userPhrase &&
+      if (!answerField && jumpAddress == null && result.context?.strings?.complete === false) {
+        host.append(para(pick('走査済みの範囲に開ける関数候補はありません。', 'No navigable function candidates in the scanned data.')));
+      } else if (!answerField && jumpAddress == null && goal.free && goal.query?.userPhrase &&
           !goal.query.action && !goal.query.event && goal.extraTerms?.length === 1 &&
           result.ranked?.matchedStrings?.length === 0) {
         const term = clipDetail(goal.extraTerms[0].word);
@@ -723,16 +845,11 @@ export function showCandidates(app, goal, previousCount = null) {
     }
     host.append(el('div', 'sec-title', pick('関数候補一覧', 'Ranked function candidates')));
     appendCandidateList(host, app, functionCandidates, openCandidateFunction, {
-      explicitLabel:!!goal.literalLabel,
+      explicitLabel:!!goal.literalLabel, ranked:result.ranked,
     });
   }).catch((error) => {
     progress.done();
-    if (isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
-    const retryBtn = el('button', 'ui-primary-action', pick('再試行', 'Retry'));
-    retryBtn.type = 'button';
-    retryBtn.addEventListener('click', () => { sheet.destroy(); showCandidates(app, goal); });
-    const rawMsg = String(error?.message || error);
-    host.replaceChildren(reasonText(rawMsg) ? statusNotice(rawMsg) : para(pick('コードと関数は閲覧できます。目的別の候補は取得できませんでした。', 'Code and functions are available. Goal matches could not be loaded.')), retryBtn);
+    actions.failed(error);
   });
   run();
   return sheet;
@@ -759,6 +876,11 @@ export function showOverview(app, options = {}, previousCount = null) {
     ),
   });
   const host = el('div'); sheet.body.append(host);
+  const actions = scanActions(app, host, sheet, controller.signal, isCurrentBinary, count => {
+    partialReport = null;
+    sheet.destroy();
+    showOverview(app, options, count);
+  }, true);
 
   investigationServiceFor(app).overview({
     signal:controller.signal,
@@ -780,26 +902,7 @@ export function showOverview(app, options = {}, previousCount = null) {
       onReport();
       return;
     }
-    const stringCount = result.context?.strings?.length;
-    appendCompleteness(host, result, {
-      app, previousCount,
-      onContinue: async () => {
-        // #9993: a completed continuation must not reopen a stale/closed sheet.
-        if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
-        try {
-          await investigationServiceFor(app).continueStrings?.({ signal:controller.signal, autoWasm:true });
-        } catch (error) {
-          if (controller.signal.aborted || isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
-          // #9993: retain the existing results and report a failed continuation.
-          toast(pick('文字列の続きの解析に失敗しました。', 'Continuing the string scan failed.'));
-          return;
-        }
-        if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
-        partialReport = null;
-        sheet.destroy();
-        showOverview(app, options, stringCount);
-      },
-    });
+    appendCompleteness(host, result, { app, previousCount, onContinue:actions.resume(result.context?.strings) });
     const report = result.report;
     const summary = list();
     const functionTotal = Number(app?.symbols?.functionCount ?? report?.stats?.functions ?? 0);
@@ -901,13 +1004,7 @@ export function showOverview(app, options = {}, previousCount = null) {
     }
   }).catch((error) => {
     progress.done();
-    if (isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
-    const retryBtn = el('button', 'ui-primary-action', pick('再試行', 'Retry'));
-    retryBtn.type = 'button';
-    sheet.setTitle(pick('解析を完了できませんでした', 'Analysis failed'));
-    retryBtn.addEventListener('click', () => { sheet.destroy(); showOverview(app, options); });
-    const rawMsg = String(error?.message || error);
-    host.replaceChildren(reasonText(rawMsg) ? statusNotice(rawMsg) : para(pick('コードと関数は閲覧できます。目的別の候補は取得できませんでした。', 'Code and functions are available. Goal matches could not be loaded.')), retryBtn);
+    actions.failed(error);
   });
   return sheet;
 }

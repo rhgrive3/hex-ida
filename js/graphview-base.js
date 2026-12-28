@@ -1,7 +1,7 @@
 /* Graph rendering and CFG/Call Graph adapters. Routing lives in graph-routing.js. */
 
 import {
-  MAX_LINES, MAX_CHARS,
+  MAX_LINES, MAX_CHARS, textUnits,
   layoutNodes, routeEdges, roundedOrthogonalPath, graphRoutingDiagnostics,
 } from './graph-routing.js';
 import { mnemonicClass } from './format.js';
@@ -148,10 +148,18 @@ export function renderGraph(nodes, edges, opts) {
         y: start + i * lineHeight, class: 'g-line',
       });
       const s = String(text ?? '');
-      if (s.length > MAX_CHARS) {
-        let end = MAX_CHARS - 1;
-        if (end > 0) { const c = s.charCodeAt(end - 1); if (c >= 0xd800 && c <= 0xdbff) end--; }
-        t.textContent = s.slice(0, end) + '…';
+      // REG-FLOW-CALL (tests/ui/workbench-boundaries.browser.mjs): a
+      // Japanese rename can exceed the box before reaching 46 characters.
+      // Count the same columns as layout and keep complete code points.
+      const clipped = textUnits(s) > MAX_CHARS;
+      if (clipped) {
+        let prefix = '', remaining = MAX_CHARS - 1;
+        for (const ch of s) {
+          remaining -= textUnits(ch);
+          if (remaining < 0) break;
+          prefix += ch;
+        }
+        t.textContent = prefix + '…';
       } else {
         t.textContent = s;
       }
@@ -172,6 +180,13 @@ export function renderGraph(nodes, edges, opts) {
             t.append(span);
           });
         }
+      }
+      // PR #10210 (tests/graph-routing.mjs): clipped Call Graph names
+      // also need their full text, even without instruction formatting.
+      if (clipped || (o.instructions && /^bl\s/i.test(s))) {
+        const title = svgEl('title');
+        title.textContent = s;
+        t.append(title);
       }
       g.append(t);
     });
@@ -257,9 +272,7 @@ function saveGraphView(key, view) {
 }
 
 /*
- * Smallest zoom the graph opens at. Fitting a large graph into a phone or a
- * portrait iPad made block text 2.6–7.5px tall (21% / 60%); below this the
- * graph opens at this zoom on its entry block instead, and 全体 still fits all.
+ * Readable entry view for standalone graphs and the workspace's 100% button.
  */
 // REG-UI-FLOW-READ: 75% reduced 12.5px instructions to 9.4px.
 export const GRAPH_READABLE_SCALE = 1;
@@ -272,6 +285,8 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null } = {}
      after writing the svg size. */
   let viewW = 0;
   let viewH = 0;
+  let workspace = false;
+  let autoFit = false;
   let scrollLeft = 0;
   let scrollTop = 0;
   const readView = () => {
@@ -288,7 +303,8 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null } = {}
       }
     }
     // The function workspace reserves a separate grid row for zoom controls.
-    if (wrap.closest?.('.ui-graph-shell')) viewH = Math.max(0, viewH - bar.offsetHeight);
+    workspace = !!wrap.closest?.('.ui-graph-shell');
+    if (workspace) viewH = Math.max(0, viewH - bar.offsetHeight);
     // REG-10194-GRAPH-SHEET: account for the sticky overlay and bottom
     // inset when fitting a call graph, without removing pinch or pan.
     else if (wrap.closest?.('.call-graph-body')) viewH = Math.max(0, viewH - bar.offsetHeight - 10);
@@ -303,7 +319,7 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null } = {}
   };
   const remember = () => {
     drawPosition();
-    if (viewKey) saveGraphView(viewKey, { w: layout.width, h: layout.height, scale, left: scrollLeft, top: scrollTop });
+    if (viewKey && !autoFit) saveGraphView(viewKey, { w: layout.width, h: layout.height, scale, left: scrollLeft, top: scrollTop });
   };
   const setScroll = (left, top) => {
     if (Number.isFinite(left)) { wrap.scrollLeft = left; scrollLeft = Math.max(0, left); }
@@ -312,9 +328,9 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null } = {}
   };
 
   const apply = () => {
-    svg.setAttribute('width', Math.round(layout.width * scale));
-    svg.setAttribute('height', Math.round(layout.height * scale));
-    if (pctBtn) pctBtn.textContent = Math.round(scale * 100) + '%';
+    svg.setAttribute('width', Math.max(1, Math.round(layout.width * scale)));
+    svg.setAttribute('height', Math.max(1, Math.round(layout.height * scale)));
+    if (pctBtn) pctBtn.textContent = scale < 0.01 ? '<1%' : Math.round(scale * 100) + '%';
     syncFits();
     remember();
   };
@@ -325,9 +341,14 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null } = {}
   let pendingPanY = 0;
   let pendingZoom = null;
 
+  // REG-UI-GRAPH-AUTOFIT (tests/ui/ui-light-p1-scroll-omnibox-graph.test.mjs):
+  // Flow at 320px cropped a 518×1822 graph at 100%. A taller graph can
+  // need less than 20%, so zooming out from Fit must never enlarge it.
+  const fitScale = (w, h) => Math.min(1, Math.max(1, w - 24) / layout.width, Math.max(1, h - 24) / layout.height);
+  const clampZoom = next => Math.max(workspace ? Math.min(MIN, scale, fitScale(viewW, viewH)) : MIN, Math.min(MAX, next));
   const zoomTo = (next, cx, cy) => {
     pendingZoom = null;
-    if (!Number.isFinite(next)) return;
+    if (!Number.isFinite(next) || clampZoom(next) === scale) return;
     const box = wrap.getBoundingClientRect();
     const safeCx = Number.isFinite(cx) ? cx : null;
     const safeCy = Number.isFinite(cy) ? cy : null;
@@ -336,7 +357,8 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null } = {}
     if (!Number.isFinite(px) || !Number.isFinite(py)) return;
     const gx = (wrap.scrollLeft + px) / scale;
     const gy = (wrap.scrollTop + py) / scale;
-    scale = Math.max(MIN, Math.min(MAX, next));
+    autoFit = false;
+    scale = clampZoom(next);
     apply();
     setScroll(gx * scale - px, gy * scale - py);
   };
@@ -363,7 +385,7 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null } = {}
 
   const queueZoom = (factor, cx, cy) => {
     const base = pendingZoom ? pendingZoom.nextScale : scale;
-    pendingZoom = { nextScale: Math.max(MIN, Math.min(MAX, base * factor)), cx, cy };
+    pendingZoom = { nextScale: clampZoom(base * factor), cx, cy };
     scheduleFrame();
   };
 
@@ -373,7 +395,6 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null } = {}
     scheduleFrame();
   };
 
-  const fitScale = (w, h) => Math.max(MIN, Math.min(1, Math.min((w - 24) / layout.width, (h - 24) / layout.height)));
   const fit = () => {
     pendingZoom = null;
     pendingPanX = 0;
@@ -381,33 +402,39 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null } = {}
     if (!viewW || !viewH) readView();
     const w = viewW || 320;
     const h = viewH || 320;
-    scale = fitScale(w, h);
+    // Recompute a fitted view when the panel changes size or is reopened.
+    // Only explicit zoom/pan positions should be restored as fixed pixels.
+    autoFit = workspace;
+    if (autoFit && viewKey) savedGraphViews.delete(viewKey);
+    scale = workspace ? fitScale(w, h) : Math.max(MIN, fitScale(w, h));
     apply();
     setScroll(Math.max(0, (layout.width * scale - w) / 2), 0);
   };
-  /* First view: fit when that stays readable, else open at the readable zoom
-     on the anchor (entry) block; or the view this graph was left in. */
-  const initialView = () => {
-    pendingZoom = null;
-    pendingPanX = 0;
-    pendingPanY = 0;
-    readView();
-    const saved = viewKey ? savedGraphViews.get(viewKey) : null;
-    if (saved && saved.w === layout.width && saved.h === layout.height && Number.isFinite(saved.scale)) {
-      scale = Math.max(MIN, Math.min(MAX, saved.scale));
-      apply();
-      setScroll(saved.left, saved.top);
-      return;
-    }
+  const showEntry = () => {
+    autoFit = false;
     const w = viewW || 320;
     const h = viewH || 320;
-    if (!anchor || fitScale(w, h) >= GRAPH_READABLE_SCALE) { fit(); return; }
     scale = GRAPH_READABLE_SCALE;
     apply();
     setScroll(
       Math.max(0, Math.min((anchor.x + anchor.w / 2) * scale - w / 2, layout.width * scale - w)),
       Math.max(0, Math.min(anchor.y * scale - 12, layout.height * scale - h)),
     );
+  };
+  const initialView = () => {
+    pendingZoom = null;
+    pendingPanX = 0;
+    pendingPanY = 0;
+    readView();
+    const saved = viewKey ? savedGraphViews.get(viewKey) : null;
+    if (saved && saved.w === layout.width && saved.h === layout.height && Number.isFinite(saved.scale) && saved.scale > 0) {
+      scale = Math.min(MAX, saved.scale);
+      apply();
+      setScroll(saved.left, saved.top);
+      return;
+    }
+    if (workspace || !anchor || fitScale(viewW || 320, viewH || 320) >= GRAPH_READABLE_SCALE) fit();
+    else showEntry();
   };
 
   const ac = typeof AbortController === 'function' ? new AbortController() : null;
@@ -427,7 +454,7 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null } = {}
     b.addEventListener('click', fn, sigOpts);
     return b;
   };
-  const pctBtn = mk('100%', pick('等倍に戻す', 'Reset zoom to 100%'), () => zoomTo(1));
+  const pctBtn = mk('100%', pick('等倍に戻す', 'Reset zoom to 100%'), () => autoFit && anchor ? showEntry() : zoomTo(1));
   bar.append(
     mk('－', pick('縮小', 'Zoom out'), () => zoomTo(scale - 0.2)),
     pctBtn,
@@ -578,12 +605,13 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null } = {}
   if (typeof ResizeObserver === 'function') {
     resizeObserver = new ResizeObserver(() => {
       if (!wrap.isConnected) return;
-      const wasHidden = viewW === 0;
+      const oldW = viewW, oldH = viewH;
       readView();
       if (!viewW) return; // hidden (e.g. its route is hidden): keep the last view
+      if (autoFit && (oldW !== viewW || oldH !== viewH)) { fit(); return; }
       syncFits();
       /* Shown again after being hidden: a hidden scroller forgets its offset. */
-      if (wasHidden && (scrollLeft || scrollTop)) {
+      if (!oldW && (scrollLeft || scrollTop)) {
         wrap.scrollLeft = scrollLeft;
         wrap.scrollTop = scrollTop;
       }

@@ -63,3 +63,94 @@ console.log('ok — explorer paging, bounded stale recovery and source completen
   assert.deepEqual(found, [names[2], names[0], names[1]]);
   assert.equal((await queryFunctionsFast(wordApp, 'AppController nothing')).items.length, 0);
 }
+
+// REG-EXPLORER-SIZE: the full list supplies the next start, even when its
+// row is hidden, on another page, or excluded by the user's search.
+{
+  const base = 0x20000000000001n;
+  const starts = [base + 80n, base, base + 8n, base + 40n, base + 88n];
+  const symbols = { gen:1, funcs:starts, addrs:starts, names:['small', 'first', 'gap', 'exact', 'tail'],
+    funcEnds:[null, null, null, base + 72n, null] };
+  const regions = [{vmAddr:base, size:'0x60', exec:true}];
+  const view = { symbols, store:{get:key => key === 'regions' ? regions : null} };
+  const rows = async (options, q = '') => (await queryFunctionsFast(view, q, options)).items;
+  assert.deepEqual((await rows({sort:'size'})).map(r=>[r.name, r.size, r.estimatedSize]), [
+    ['exact',32n,undefined], ['gap',null,32n], ['first',null,8n], ['small',null,8n], ['tail',null,undefined],
+  ]);
+  assert.deepEqual((await rows({})).map(r=>r.addr), [base,base+8n,base+40n,base+80n,base+88n]);
+  assert.equal((await rows({sort:'size', excludeSet:new Set([base + 40n]), limit:1}))[0].estimatedSize, 32n);
+  assert.equal((await rows({sort:'size'},'gap'))[0].estimatedSize, 32n);
+  assert.deepEqual((await rows({sort:'priority', savedSet:new Set([base + 88n]), editedSet:new Set([base])})).map(r=>r.name),
+    ['tail','first','gap','exact','small']);
+  regions[0].size = 20n;
+  assert.equal((await rows({},'gap'))[0].estimatedSize, 12n, 'in-place region change clamps a cached gap');
+  regions[0] = {vmAddr:base.toString(), size:16, exec:true};
+  assert.equal((await rows({},'gap'))[0].estimatedSize, 8n);
+  assert.equal((await rows({},'small'))[0].estimatedSize, undefined, 'unmapped start');
+  symbols.gen++;
+  symbols.funcEnds[2] = base + 12n;
+  assert.deepEqual((await rows({},'gap'))[0], {addr:base+8n, name:'gap', size:4n});
+}
+{
+  const symbols = { funcs:[0x100000n, 0n, 0x100100n, 0x100201n, 0x100302n, 0x200303n] };
+  const priority = await queryFunctionsFast({symbols}, '', {sort:'priority'});
+  assert.deepEqual(priority.items.map(r=>r.estimatedSize), [1048576n,257n,257n,256n,undefined,undefined]);
+  assert.equal(priority.items[0].addr, 0n);
+  assert.equal(priority.items[1].addr, 0x100100n, 'fractional priority distinguishes 257 B from 256 B');
+  const nested = { symbols:{funcs:[0n,8n,8n,24n,64n],functionRegions:[{start:8n,end:16n},{start:0n,end:48n}]} };
+  assert.deepEqual((await queryFunctionsFast(nested, '')).items.map(r=>r.estimatedSize),
+    [8n,8n,8n,24n,undefined], 'duplicate starts share the next distinct bound and nested regions expire');
+  nested.symbols.funcs = [0n,4n,12n];
+  assert.deepEqual((await queryFunctionsFast(nested, '')).items.map(r=>r.estimatedSize), [4n,8n,undefined]);
+  assert.deepEqual((await queryFunctionsFast({symbols:{funcs:[0n,1n],funcEnds:[2n**60n,2n**60n+2n]}}, '', {sort:'size'})).items.map(r=>r.addr),
+    [1n,0n], 'exact spans above Number.MAX_SAFE_INTEGER remain distinguishable');
+}
+{
+  const canonical = {analysisQueries:{
+    async snapshot() { return {}; },
+    async functions(_, filter) {
+      const value = [{address:12n,name:'hit2'}, {address:4n,name:'hit1'}, {address:5n,name:'other'}];
+      return {value:filter.text ? value.filter(r=>r.name.includes(filter.text)) : value, completeness:'complete'};
+    },
+  }};
+  for (const sort of ['size', 'priority']) {
+    const page = await queryFunctionsFast(canonical, '', {sort,limit:1});
+    assert.deepEqual(page.items, [{addr:5n,name:'other',size:null,estimatedSize:7n}]);
+    assert.equal((await queryFunctionsFast(canonical, 'hit', {sort})).items[0].estimatedSize, undefined,
+      'filtered canonical rows cannot establish adjacency');
+  }
+}
+
+// REG-EXPLORER-SIZE: page tails and duplicate labels must agree with the
+// full sort. The lookahead is evidence only, never another result row.
+{
+  const starts = [0x1000n, 0x1000n, 0x1008n, 0x1010n];
+  let generation = 0;
+  let stale = true;
+  const canonical = {analysisQueries:{
+    async snapshot() { return {generation:++generation}; },
+    async functions(snapshot, filter, {offset,limit}) {
+      assert.equal(snapshot.generation, generation);
+      if (offset === 1 && stale) {
+        stale = false;
+        throw Object.assign(new Error('stale lookahead'), {code:'analysis-snapshot-stale'});
+      }
+      const value = starts.slice(offset, offset + limit).map(address => ({address}));
+      const end = offset + value.length;
+      return { value, completeness:'complete', page:{offset,limit,returned:value.length,
+        total:starts.length,next:end < starts.length ? end : null} };
+    },
+  }};
+  const first = await queryFunctions(canonical, '', {limit:1});
+  assert.equal(generation, 2, 'stale lookahead retries the whole snapshot');
+  assert.deepEqual(first.queryPage, {offset:0,limit:1,returned:1,total:4,next:1});
+  assert.equal(first.length, 1);
+  assert.equal(first[0].estimatedSize, 8n);
+  const full = await queryFunctionsFast(canonical, '', {sort:'size'});
+  assert.deepEqual(full.items.map(r=>r.estimatedSize), [8n,8n,8n,undefined]);
+  for (const offset of [0,1,2,3]) {
+    const page = await queryFunctionsFast(canonical, '', {offset,limit:1});
+    assert.equal(page.total, starts.length);
+    assert.deepEqual(page.items, full.items.slice(offset,offset+1));
+  }
+}

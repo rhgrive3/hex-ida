@@ -1,3 +1,4 @@
+import { isStringCandidate } from '../../binary/region-lookup.js';
 import { prettyName } from '../../rtti.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
 import { Sheet, el, button, list, groupRow, tapRow, toast, alertDialog, userError } from "../../ui.js";
@@ -432,9 +433,9 @@ export function showStrings(app) {
   });
   const regions = app.store.get('regions') || [];
   const candidates = regions.filter((r) => r.size > 0n &&
-    (r.cstrings || /string|cstring|objc_methname|objc_method|objc_classname|objc_class|oslogstring|const|ustring|swift5_reflstr/i.test(r.section || '')));
+    isStringCandidate(r));
   const currentRegion = app.store.get('currentRegion');
-  const targets = candidates.length ? candidates : (currentRegion ? [currentRegion] : []);
+  const targets = candidates.length ? candidates : (currentRegion && !currentRegion.stringMetadata ? [currentRegion] : []);
   let active = targets[0] || null;
   let collection = null;
   const rowsByRegion = new Map();

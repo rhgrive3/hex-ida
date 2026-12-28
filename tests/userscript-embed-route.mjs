@@ -96,11 +96,21 @@ try {
 }
 
 async function waitForServer() {
+  // #10210 (run 52138664881): the custom build alone took 44s locally.
+  // Require this process to finish a fresh bundle before probing its server.
+  // A previous dist/ or another process on the port cannot prove build success.
+  const buildDeadline = Date.now() + 120000;
+  while (!/built dist\/ with [a-f0-9]{64}\b/.test(output)) {
+    if (child.exitCode != null || child.signalCode != null || Date.now() >= buildDeadline) {
+      throw new Error(`wrangler did not finish the userscript build:\n${output}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
   const deadline = Date.now() + 30000;
   while (Date.now() < deadline) {
     if (child.exitCode != null) throw new Error(`wrangler exited before ready:\n${output}`);
     try {
-      const response = await fetch(base + '/embed/chatgpt');
+      const response = await fetch(base + '/embed/chatgpt', { signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())) });
       if (response.status === 200) { await response.body?.cancel(); return; }
     } catch {}
     await new Promise((resolve) => setTimeout(resolve, 150));

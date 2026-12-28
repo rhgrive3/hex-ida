@@ -30,19 +30,22 @@ import { decompileOffThread } from './platform/decompile-rpc.js';
 import { formatCleanViewLines } from './decompiler/clean-view.js';
 import { explainDecompiledLine } from './decompiler/line-notes.js';
 import { idaStyleLines } from './decompiler/ida-style.js';
-import { loadDisplayDataForApp, nameDataSlots } from './decompiler/data-slots.js';
+import { loadDisplayDataForApp, nameDataSlots, globalSlotLabels } from './decompiler/data-slots.js';
 import { indexDecompilerInstructions, formatDecompilerSource, fullDecompilerSourceText, hasSingleDecompilerInstruction, primaryDecompilerAddress } from './decompiler/provenance.js';
 import { showDecompilerProvenanceSheet } from './ui/decompiler-provenance-sheet.js';
 import { cfgGraph, callGraph, renderGraph, graphLegend } from './graphview.js';
 import { inferFunctionTypes, recoverStruct, TypeStore, structToC, BASIC_TYPES, typeJa } from './types.js';
-import { prettyName, readableName, shortName, isMangled, findCxxClasses, readVtable, rttiPointerContextForSlice } from './rtti.js';
+import { demangleSymbol } from './analysis/types/core/symbol-demangler.js';
+import { prettyName, readableName, shortName, isMangled, cxxAbiFunctionIdentity, findCxxClasses, readVtable, rttiPointerContextForSlice } from './rtti.js';
+import { splitCppClassPath } from './analysis/cxx/stripped-rtti-resolver.js';
+import { collectInvestigationRtti } from './analysis/investigation-rtti.js';
 import { importList, importsByFramework, exportList, findGlobals } from './linkage.js';
 import { assemble, parseHexBytes, isHexBytes, hexOf, validatePatchRange, validateMultiInstructionPatchRange, instructionPatchArchitectureSupported } from './patch.js';
 import { ARM64_PATCH_MNEMONICS, arm64SyntaxHelp } from './patch-arm64-asm.js';
 import { serializePatchFile, parsePatchFile, formatPatchList } from './patch-files.js';
 import { patchQuickActions, buildPatchInput, editorSeedText, planPatchPreview, looksLikeHexInput } from './ui/patch-studio-model.js';
 import { runScript, SAMPLES, makeEmulator } from './script.js';
-import { EXAMPLE_PLUGIN, MAX_PLUGIN_SOURCE_BYTES } from './plugins.js';
+import { examplePluginSource, MAX_PLUGIN_SOURCE_BYTES } from './plugins.js';
 import { parseMetadataAuto, looksLikeUnity, bindMethodAddresses, MAX_IL2CPP_METADATA_BYTES } from './il2cpp.js';
 import { parseMetadataFileInWorker } from './il2cpp-runtime.js';
 import { brief } from './arm64.js';
@@ -751,7 +754,7 @@ export async function showCfg(app, addr) {
   const map = rowMapper(app);
   const { nodes, edges } = cfgGraph(res.model, {
     rowOfAddress: map.rowOfAddress,
-    text: (insn) => insn.mnemonic + ' ' + insn.operands,
+    nameAt: target => prettyName(app.symbols?.nameAt?.(target)),
     onNode: (b, a) => { sheet.close(); app.goToAddress(a, { announce: true }); },
   });
   if (!nodes.length) { sheet.body.append(el('div', 'hint', '図にできる情報がありませんでした。')); return; }
@@ -761,7 +764,7 @@ export async function showCfg(app, addr) {
     nodes.length + ' ブロック · ' + edges.length + ' エッジ · ノードを押すと該当箇所へ移動します'));
   head.append(button('この図の読み方', 'chip', () => showGraphHelp('cfg')));
   sheet.body.classList.add('nogrow');
-  currentGraph = renderGraph(nodes, edges, {});
+  currentGraph = renderGraph(nodes, edges, { instructions: true });
   sheet.body.append(head, currentGraph, graphLegend('cfg'));
 }
 
@@ -969,21 +972,46 @@ export async function showStructRecover(app, addr) {
   if (!res || !res.model) { status.textContent = pick('解析できませんでした。', 'Could not analyse.'); return; }
   status.remove();
 
+  // REG-STRUCT-PCREL: only label complete, resolved loads inside an
+  // actual reference table. A page alone does not establish the section.
+  const tables = (app.store.get('regions') || []).filter(r =>
+    r.section === '__objc_selrefs' || r.section === '__objc_classrefs' || r.section === '__objc_superrefs');
+  const examples = new Map();
+  for (const ref of res.model.addressRefs || []) {
+    if (!ref.load || typeof ref.addr !== 'bigint' || ref.value?.partial || ref.value?.page) continue;
+    // An eight-byte LDUR at 0x403C straddles a table ending at 0x4040.
+    // Regression: tests/pass3-track-f-ui-platform.test.mjs.
+    const width = ref.value?.size;
+    if (!Number.isSafeInteger(width) || width <= 0) continue;
+    const start = ref.accessStart ?? ref.addr;
+    const end = start + BigInt(width);
+    const table = tables.find(r => r.vmAddr <= start && end <= r.vmAddr + r.size);
+    if (table && !examples.has(table.section)) examples.set(table.section, addrHex(ref.addr));
+    if (examples.size === tables.length) break;
+  }
+  for (const [section, address] of examples) {
+    sheet.body.append(el('div', 'hint', pick(
+      address + ' は ' + section + ' の参照なので、構造体の推定から除外しました。',
+      address + ' is in the ' + section + ' table and was excluded from the layout.')));
+  }
   const rec = recoverStruct(res.model, null);
   if (!rec) {
-    sheet.body.append(noteBox('この関数では、構造体として扱える連続アクセスは見つかりませんでした。'));
+    sheet.body.append(noteBox(pick('この関数では、構造体として扱える連続アクセスは見つかりませんでした。', 'No accesses suitable for a struct layout were found in this function.')));
     return;
   }
 
   const head = block(pick(rec.base + ' が指す構造体', 'Structure at ' + rec.base));
-  head.append(el('div', 'hint', '全体で ' + rec.size + ' バイト、' + rec.members.length + ' フィールドを使用しています。'));
+  head.append(el('div', 'hint', pick(
+    '推定範囲 ' + rec.size + ' バイト、' + rec.members.length + ' フィールドを使用しています。',
+    'Estimated span ' + rec.size + ' bytes  ·  ' + rec.members.length + ' fields')));
   sheet.body.append(head);
 
   const members = list();
   for (const m of rec.members) {
     members.append(tapRow('+0x' + m.offset.toString(16).toUpperCase() + '  ' + m.type + ' ' + m.name, {
-      sub: m.size + ' バイト  ·  読み ' + m.reads + ' 回 / 書き ' + m.writes + ' 回',
-      onTap: () => toast(typeJa(m.type)),
+      sub: pick(m.size + ' バイト  ·  読み ' + m.reads + ' 回 / 書き ' + m.writes + ' 回',
+        m.size + ' bytes  ·  ' + m.reads + ' reads / ' + m.writes + ' writes'),
+      onTap: () => toast(pick(typeJa(m.type), m.type)),
     }));
   }
   sheet.body.append(members);
@@ -991,18 +1019,18 @@ export async function showStructRecover(app, addr) {
   sheet.body.append(codeBlock(structToC(rec)));
 
   const actions = el('div', 'chips');
-  actions.append(button('この形を保存する', 'chip', () => {
+  actions.append(button(pick('この形を保存する', 'Save layout'), 'chip', () => {
     const store = new TypeStore(app.notes);
     const name = 'struct_' + addr.toString(16).toUpperCase();
     try {
       store.adopt(rec, name);
-      toast(name + ' として保存しました');
+      toast(name + pick(' として保存しました', ' saved'));
     } catch (error) {
       if (error?.name !== 'PersistenceError') throw error;
-      notePersistenceFailure(app, '構造体');
+      notePersistenceFailure(app, pick('構造体', 'Struct'));
     }
   }));
-  actions.append(button('C としてコピー', 'chip', () => copyText(structToC(rec), '構造体')));
+  actions.append(button(pick('C としてコピー', 'Copy as C'), 'chip', () => copyText(structToC(rec), pick('構造体', 'Struct'))));
   sheet.body.append(actions, el('div', 'hint', pick(
     '同じレジスタを基準にした読み書きから配置を推定しています。',
     'Layout inferred from accesses relative to the same register.',
@@ -1022,19 +1050,19 @@ function visitSavedMembers(members, visit) {
 }
 
 export function showStructs(app) {
-  const sheet = new Sheet('構造体', { size: 'inspector' });
+  const sheet = new Sheet(pick('構造体', 'Struct'), { size: 'inspector' });
   sheet.body.append(el('div', 'hint',
-    'ユーザー定義の型一覧です。関数画面の「構造体を推定」から作成できます。'));
+    pick('ユーザー定義の型一覧です。関数画面の「構造体を推定」から作成できます。', 'Create a custom type with Recover Struct in the function view.')));
 
   const render = () => {
     const store = new TypeStore(app.notes);
     body.replaceChildren();
     const l = list();
-    if (!store.list().length) l.append(tapRow('まだ 1 つもありません', { disabled: true }));
+    if (!store.list().length) l.append(tapRow(pick('まだ 1 つもありません', 'No saved structs yet'), { disabled: true }));
     for (const s of store.list()) {
       const members = store.membersOf(s);
       l.append(tapRow(s.name, {
-        sub: members.length + ' 項目  ·  ' + (s.size ?? visitSavedMembers(members)) + ' バイト',
+        sub: members.length + pick(' 項目  ·  ', ' fields  ·  ') + (s.size ?? visitSavedMembers(members)) + pick(' バイト', ' bytes'),
         onTap: () => showStructDetail(app, s, render),
       }));
     }
@@ -1062,12 +1090,12 @@ function showStructDetail(app, s, onChange) {
       // A preview position is not an identity for edits or mirrored fields.
       const inferred = !Number.isFinite(m.offset);
       l.append(tapRow(label + '  ' + m.type + ' ' + m.name, {
-        sub: (m.size || 8) + ' バイト' + (inferred ? '  ·  ' + pick('推定位置（表示のみ）', 'Inferred offset (read-only)') : ''),
+        sub: (m.size || 8) + pick(' バイト', ' bytes') + (inferred ? '  ·  ' + pick('推定位置（表示のみ）', 'Inferred offset (read-only)') : ''),
         disabled: inferred,
         onTap: () => {
-          const nameIn = input('項目の名前', m.name);
+          const nameIn = input(pick('項目の名前', 'Field name'), m.name);
           const d = el('div');
-          d.append(para('この項目に名前を付けます。'), field(nameIn, '決定', () => {
+          d.append(para(pick('この項目に名前を付けます。', 'Name this field.')), field(nameIn, pick('決定', 'Save'), () => {
             try {
               if (!currentStore().renameMember(s, m, nameIn.value.trim() || m.name)) {
                 closeChildSheet(sh);
@@ -1076,33 +1104,33 @@ function showStructDetail(app, s, onChange) {
               }
             } catch (error) {
               if (error?.name !== 'PersistenceError') throw error;
-              onChange(); notePersistenceFailure(app, '構造体'); return;
+              onChange(); notePersistenceFailure(app, pick('構造体', 'Struct')); return;
             }
             closeChildSheet(sh);
             render();
             onChange();
-            toast('名前を付けました');
+            toast(pick('名前を付けました', 'Field renamed'));
           }));
-          const sh = new Sheet('項目の名前');
+          const sh = new Sheet(pick('項目の名前', 'Field name'));
           sh.body.append(d);
         },
       }));
     });
     sheet.body.append(l);
     const chips = el('div', 'chips');
-    chips.append(button('C としてコピー', 'chip', () => {
+    chips.append(button(pick('C としてコピー', 'Copy as C'), 'chip', () => {
       if (!currentStore().hasRecord(s)) { backToList(); return; }
-      copyText(structToC(s), '構造体');
+      copyText(structToC(s), pick('構造体', 'Struct'));
     }));
-    chips.append(button('削除', 'chip danger', () => {
+    chips.append(button(pick('削除', 'Delete'), 'chip danger', () => {
       try {
         if (!currentStore().removeRecord(s)) { backToList(); return; }
       } catch (error) {
         if (error?.name !== 'PersistenceError') throw error;
-        onChange(); notePersistenceFailure(app, '構造体の削除'); return;
+        onChange(); notePersistenceFailure(app, pick('構造体の削除', 'Delete struct')); return;
       }
       backToList();
-      toast('削除しました');
+      toast(pick('削除しました', 'Struct deleted'));
     }));
     sheet.body.append(chips);
   };
@@ -1113,14 +1141,128 @@ function showStructDetail(app, s, onChange) {
    C++ のクラス（RTTI / vtable）
    ══════════════════════════════════════════════════════════ */
 
-export function showCxxClasses(app) {
-  const sheet = new Sheet('C++ のクラス', { size: 'inspector' });
-  const classes = findCxxClasses(app.symbols);
-  if (!classes.length) {
-    sheet.body.append(noteBox(
-      'このファイルには C++ のクラス情報が見つかりませんでした。\nObjective-C や Swift 製であるか、情報が削除（strip）されている可能性があります。\nObjective-C のクラスは「構造」画面で確認できます。'));
+// REG-CXX-SCOPES (metadata-extractors-hygiene.test.mjs): a nested
+// function name proves a scope, not a class or a virtual table. Keep
+// candidates local to the view, never feed them back into findCxxClasses.
+export function cxxScopeTree(symbols, classes = []) {
+  const root = { children: new Map(), path: '' };
+  const nodes = [];
+  let partial = false;
+  function insert(path) {
+    let parent = root;
+    for (const part of splitCppClassPath(path)) {
+      if (!parent.children.has(part)) {
+        if (nodes.length >= 32768) { partial = true; return null; }
+        const node = { label: part, path: parent === root ? part : parent.path + '::' + part,
+          children: new Map(), symbols: 0, addr: null, rtti: null };
+        parent.children.set(part, node);
+        nodes.push(node);
+      }
+      parent = parent.children.get(part);
+    }
+    return parent === root ? null : parent;
+  }
+  const names = symbols?.names || [];
+  let budget = 1 << 20;
+  for (let i = 0; i < names.length; i++) {
+    if (i >= 200000 || partial) { partial = true; break; }
+    const name = names[i];
+    if (typeof name !== 'string' || !/^(_?_ZN|\?)/.test(name)) continue;
+    budget -= name.length;
+    if (budget < 0) { partial = true; break; }
+    let owner = cxxAbiFunctionIdentity(name)?.owner;
+    if (name.startsWith('?')) {
+      const readable = demangleSymbol(name);
+      if (readable && readable !== name) {
+        owner = /(?:^|\s)([\w$]+(?:::[\w$]+)*)::~?[\w$]+\(/.exec(readable)?.[1];
+      }
+    }
+    if (!owner) continue;
+    const node = insert(owner);
+    if (!node) continue;
+    node.symbols++;
+    const addr = symbols.addrs?.[i];
+    if (typeof addr === 'bigint' && addr > 0n) node.addr ??= addr;
+  }
+  for (const cls of classes) {
+    if (typeof cls?.className !== 'string' || !cls.className || typeof cls.rttiVa !== 'bigint' || cls.rttiVa <= 0n) continue;
+    const node = insert(cls.className);
+    if (!node) break;
+    node.rtti ??= cls.rttiVa;
+  }
+  return { root, nodes, partial };
+}
+
+async function showCxxScopes(app, sheet, signal) {
+  const snap = captureAppEpoch(app);
+  const status = el('div', 'hint', pick('名前空間を確認中…', 'Looking for C++ scopes…'));
+  sheet.body.append(status);
+  let rtti = app.v6Workbench?.getCxxRtti?.() ?? app.autoReport?.report?.wasmAnalysis?.cxxRtti;
+  let incomplete = rtti?.truncated || rtti?.completeness === 'partial';
+  if (!rtti?.classes?.length && app.backend?.readAt) {
+    try {
+      const result = await collectInvestigationRtti(app, { symbols: app.symbols, signal });
+      rtti = result.rtti;
+      incomplete = result.truncated || result.unavailable;
+    } catch (error) {
+      if (signal.aborted) return;
+      recordFallback('tools:cxx-scopes:rtti', error);
+      incomplete = true;
+    }
+  }
+  if (signal.aborted || !isAppEpochCurrent(app, snap, sheet)) return;
+  const { root, nodes, partial } = cxxScopeTree(app.symbols, rtti?.classes);
+  status.textContent = pick(
+    'シンボルと型情報から得た名前空間の候補です。クラスとは限りません。',
+    'Scopes from demangled symbols and recovered type information. A scope may be a namespace or a class.');
+  if (incomplete || partial) status.textContent += pick(' 一部のみ確認済みです。', ' Partial results.');
+  if (!nodes.length) {
+    sheet.body.append(noteBox(pick('C++ の名前空間や型情報が見つかりませんでした。', 'No C++ scopes or type information found.')));
     return;
   }
+  const search = input(pick('名前空間を検索', 'Search C++ scopes'));
+  const rows = list();
+  const stack = [root];
+  const render = () => {
+    const q = search.value.trim().toLowerCase();
+    const parent = stack.at(-1);
+    const hits = q ? nodes.filter(n => n.path.toLowerCase().includes(q)) : [...parent.children.values()];
+    rows.replaceChildren();
+    if (!q && parent !== root) rows.append(tapRow('‹ ' + parent.path, { onTap: () => { stack.pop(); render(); } }));
+    const addTarget = n => {
+      const addr = n.rtti ?? n.addr;
+      if (addr == null) return;
+      const label = n.rtti != null ? 'RTTI' : pick('シンボル', 'Symbol');
+      rows.append(tapRow(label + '  ' + addrHex(addr), {
+        sub: n.path, onTap: () => { sheet.close(); app.goToAddress(addr, { announce: true }); },
+      }));
+    };
+    if (!q) addTarget(parent);
+    const more = button(pick('続きを表示', 'Show more'), 'chip', () => appendPage());
+    let offset = 0;
+    function appendPage() {
+      more.remove();
+      for (const n of hits.slice(offset, offset + 100)) {
+        rows.append(tapRow(q ? n.path : n.label, {
+          right: '›', sub: [n.rtti != null && 'RTTI', n.symbols && pick(n.symbols + ' シンボル', n.symbols + ' symbols')].filter(Boolean).join(' · '),
+          onTap: () => { stack.push(n); search.value = ''; render(); },
+        }));
+      }
+      offset += 100;
+      if (offset < hits.length) rows.append(more);
+    }
+    appendPage();
+  };
+  sheet.body.append(field(search, pick('探す', 'Search'), render), rows);
+  search.addEventListener('keydown', e => { if (!e.isComposing && e.keyCode !== 229 && e.key === 'Enter') render(); });
+  render();
+}
+
+export function showCxxClasses(app) {
+  const controller = new AbortController();
+  const sheet = new Sheet(pick('C++ のクラス', 'C++ classes'), { size: 'inspector', onClose: () => controller.abort() });
+  const classes = findCxxClasses(app.symbols);
+  if (!classes.length) return showCxxScopes(app, sheet, controller.signal);
 
   const search = input('クラス名で絞り込む');
   sheet.body.append(field(search, '探す', () => render()));
@@ -1301,13 +1443,19 @@ export async function showLinkage(app) {
 
 export async function showGlobals(app) {
   const snap = captureAppEpoch(app);
-  const sheet = new Sheet(pick('グローバル変数', 'Global Variables'), { size: 'inspector' });
+  const controller = new AbortController();
+  const sheet = new Sheet(pick('グローバル変数', 'Global Variables'), { size: 'inspector', onClose: () => controller.abort() });
   const status = el('div', 'hint', pick('参照関係を調べています…', 'Scanning references…'));
   sheet.body.append(status);
   await app.ensureProgram().catch(() => null);
   if (!isAppEpochCurrent(app, snap, sheet)) return;
 
   const globals = findGlobals(app.symbols, app.program, app.store.get('regions') || [], { limit: 400 });
+  const labels = await globalSlotLabels(app, globals, controller.signal).catch(error => {
+    recordFallback('globals:slot-read', error);
+    return null;
+  });
+  if (controller.signal.aborted || !isAppEpochCurrent(app, snap, sheet)) return;
   status.remove();
   sheet.body.append(el('div', 'hint', pick(
     'プログラム全体から参照される領域です。所持金・ログイン状態・設定値などが配置されることが多く、参照頻度の高い順に表示されます。',
@@ -1328,9 +1476,10 @@ export async function showGlobals(app) {
     const refText = g.refs != null
       ? pick(g.refs + ' か所から参照', g.refs + ' references')
       : pick('参照数不明', 'references unknown');
-    l.append(tapRow(g.readable, {
+    const initial = labels?.get(g.addr);
+    l.append(tapRow(initial || g.readable, {
       sub: addrHex(g.addr) + '  ·  ' + g.region + '  ·  ' + refText +
-        (g.named ? '' : '\n' + pick('（シンボル名は残っていません。参照頻度から検出しました）', '(No symbol name — found by reference count)')),
+        (initial ? pick('  ·  初期値', '  ·  initial value') : g.named ? '' : '\n' + pick('（シンボル名は残っていません。参照頻度から検出しました）', '(No symbol name — found by reference count)')),
       onTap: () => { sheet.close(); app.goToAddress(g.addr, { announce: true }); },
     }));
   }
@@ -1633,14 +1782,9 @@ function patchRegionForAddress(app, addr) {
 }
 
 export function showPatches(app, targetAddr = null) {
-  const sheet = new Sheet(pick('パッチ', 'Patches'), { size: 'wide' });
+  const sheet = new Sheet(t('patches.title'), { size: 'wide' });
   sheet.root.classList.add('patch-manager');
-  sheet.body.append(el('div', 'hint', pick(
-    '命令を書き換えて「こうしたらどうなるか」を試す道具です。元のファイルには書き込みません。\n' +
-    'スイッチで一時的にオフにでき、オフのものは保存にもエミュレータにも入りません。',
-    'Rewrite instructions to test what-if changes. The original file is never modified.\n' +
-    'Use the switch to park a patch: parked patches are left out of export and emulation.'
-  )));
+  sheet.body.append(el('div', 'hint', t('patches.hint')));
 
   const body = el('div');
   const render = () => {
@@ -1660,18 +1804,18 @@ export function showPatches(app, targetAddr = null) {
     else if (app?.store?.get?.('file') || (app?.store?.get?.('regions')?.length > 0)) patchEntryAvailable = true;
     if (patchEntryAvailable) {
       if (targetAddr != null) {
-        chips.append(button(pick(`この箇所を書き換える（${addrHex(targetAddr)}）`, `Patch here (${addrHex(targetAddr)})`), 'chip strong', () => {
+        chips.append(button(t('patches.here', { addr: addrHex(targetAddr) }), 'chip strong', () => {
           showPatchEditor(app, targetAddr, null, { onChange: render });
         }));
       }
-      chips.append(button(pick('アドレスを指定して書き換える', 'Patch by address'), 'chip', () => {
-        const sh = new Sheet(pick('場所を指定', 'Choose address'));
+      chips.append(button(t('patches.byAddress'), 'chip', () => {
+        const sh = new Sheet(t('patches.chooseAddress'));
         const a = input('0x100004000', targetAddr != null ? addrHex(targetAddr) : undefined);
         const goAddr = () => {
           let addr;
           const raw = a.value.trim();
-          if (!raw) { toast(pick('アドレスの形が違います', 'Invalid address format')); return; }
-          try { addr = BigInt(raw); } catch { toast(pick('アドレスの形が違います', 'Invalid address format')); return; }
+          if (!raw) { toast(t('patches.invalidAddress')); return; }
+          try { addr = BigInt(raw); } catch { toast(t('patches.invalidAddress')); return; }
           closeChildSheet(sh);
           showPatchEditor(app, addr, null, { onChange: render });
         };
@@ -1679,35 +1823,35 @@ export function showPatches(app, targetAddr = null) {
           if (e.isComposing || e.keyCode === 229) return;
           if (e.key === 'Enter') { e.preventDefault(); goAddr(); }
         });
-        sh.body.append(para(pick('書き換えたい命令のアドレスを入れてください。', 'Enter the address of the instruction to patch.')), field(a, pick('進む', 'Next'), goAddr));
+        sh.body.append(para(t('patches.addressHint')), field(a, t('btn.next'), goAddr));
         setTimeout(() => { a.focus(); a.select?.(); }, 50) // clock-ok: UI focus timer;
       }));
     } else {
       body.append(noteBox(capability.reason));
     }
-    if (activeCount) chips.append(button(pick(`書き換えたファイルを保存（${activeCount} 件）`, `Export patched file (${activeCount})`), 'chip strong', () => savePatched(app)));
+    if (activeCount) chips.append(button(t('patches.export', { activeCount }), 'chip strong', () => savePatched(app)));
     body.append(chips);
 
     const l = list();
-    l.append(groupRow(pick(`書き換えの一覧（${all.length} 件・有効 ${activeCount}）`, `Patches (${all.length}, ${activeCount} enabled)`)));
-    if (!all.length) l.append(tapRow(pick('まだありません', 'None yet'), { disabled: true, sub: pick('命令を長押し（右クリック）して「書き換える」から作成できます。', 'Long-press (or right-click) an instruction and choose Patch.') }));
+    l.append(groupRow(t('patches.count', { total: all.length, activeCount })));
+    if (!all.length) l.append(tapRow(t('patches.empty'), { disabled: true, sub: t('patches.emptyHint') }));
     for (const it of all) {
       const where = it.addr != null ? addrHex(it.addr) : '+0x' + it.offset.toString(16);
       const fn = it.addr != null ? (app.symbols?.label?.(BigInt(it.addr)) || '') : '';
       const row = tapRow(where + '  ' + (it.text || hexOf(it.after)), {
         mono: true,
         sub: (fn ? fn + '\n' : '') + hexOf(it.before) + '  →  ' + hexOf(it.after),
-        tag: it.enabled ? pick('有効', 'On') : pick('オフ', 'Off'),
+        tag: it.enabled ? t('patches.on') : t('patches.off'),
         tagClass: it.enabled ? 'patch-on' : 'patch-off',
         onTap: () => {
           const rect = row.getBoundingClientRect?.();
           const mx = rect ? Math.round(rect.left + rect.width / 2) : window.innerWidth / 2;
           const my = rect ? Math.round(rect.bottom + 4) : 200;
           menu([
-            { label: it.enabled ? pick('一時的にオフにする', 'Disable (keep it)') : pick('有効に戻す', 'Enable'), action: () => toggle(it) },
-            { label: pick('この場所へ移動', 'Jump to location'), disabled: it.addr == null, action: () => { sheet.close(); if (it.addr != null) app.goToAddress(it.addr, { announce: true }); } },
-            { label: pick('書き換え直す', 'Edit patch'), disabled: it.addr == null || !it.enabled, action: () => { if (it.addr != null) showPatchEditor(app, BigInt(it.addr), null, { onChange: render }); } },
-            { label: pick('この書き換えを取り消す', 'Undo this patch'), action: () => { app.patches.remove(it.offset); app.recordUndo?.({ type: 'patch', action: 'remove', offset: it.offset, before: it, after: null, meta: { addr: it.addr, text: it.text } }); app.store?.set?.({ patches: app.patches.size }); render(); toast(pick('取り消しました', 'Undone')); } },
+            { label: it.enabled ? t('patches.disable') : t('patches.enable'), action: () => toggle(it) },
+            { label: t('patches.jump'), disabled: it.addr == null, action: () => { sheet.close(); if (it.addr != null) app.goToAddress(it.addr, { announce: true }); } },
+            { label: t('patches.edit'), disabled: it.addr == null || !it.enabled, action: () => { if (it.addr != null) showPatchEditor(app, BigInt(it.addr), null, { onChange: render }); } },
+            { label: t('patches.undo'), action: () => { app.patches.remove(it.offset); app.recordUndo?.({ type: 'patch', action: 'remove', offset: it.offset, before: it, after: null, meta: { addr: it.addr, text: it.text } }); app.store?.set?.({ patches: app.patches.size }); render(); toast(t('patches.undone')); } },
           ], mx, my);
         },
       });
@@ -1720,7 +1864,7 @@ export function showPatches(app, targetAddr = null) {
     if (all.length) {
       const anyOff = all.some((it) => !it.enabled);
       if (typeof app.patches.setEnabled === 'function') {
-        more.append(button(anyOff ? pick('全部有効にする', 'Enable all') : pick('すべてオフにする（元の動作で試す）', 'Disable all (test original)'), 'chip', () => {
+        more.append(button(anyOff ? t('patches.enableAll') : t('patches.disableAll'), 'chip', () => {
           let failed = 0;
           const changes = [];
           for (const it of all) {
@@ -1737,26 +1881,26 @@ export function showPatches(app, targetAddr = null) {
           }
           app.store?.set?.({ patches: app.patches.size });
           render();
-          if (failed) toast(pick(`${failed} 件は他のパッチと重なるため有効にできませんでした`, `${failed} patch(es) overlap another patch and stayed off`));
+          if (failed) toast(t('patches.overlaps', { failed }));
         }));
       }
-      more.append(button(pick('パッチファイルとして保存', 'Save patch file'), 'chip', () => savePatchFile(app, all)));
-      more.append(button(pick('オフセット一覧をコピー', 'Copy offset list'), 'chip', () => copyText(formatPatchList(all, { imageBase: patchImageBase(app) }), pick('オフセット一覧', 'Offset list'))));
+      more.append(button(t('patches.save'), 'chip', () => savePatchFile(app, all)));
+      more.append(button(t('patches.copyOffsets'), 'chip', () => copyText(formatPatchList(all, { imageBase: patchImageBase(app) }), t('patches.offsets'))));
     }
-    more.append(button(pick('パッチファイルを読み込む', 'Load patch file'), 'chip', () => loadPatchFile(app, render)));
+    more.append(button(t('patches.load'), 'chip', () => loadPatchFile(app, render)));
     if (all.length) {
-      more.append(button(pick('全部取り消す', 'Clear all'), 'chip danger', () => {
+      more.append(button(t('patches.clear'), 'chip danger', () => {
         alertDialog(
-          pick('すべてのパッチを取り消しますか？', 'Clear all patches?'),
-          pick(`${all.length} 件の書き換えをすべて取り消します。元に戻せません。`, `Remove all ${all.length} patches? This cannot be undone.`),
+          t('patches.confirmClear'),
+          t('patches.clearWarning', { total: all.length }),
           {
-            confirmLabel: pick('全部取り消す', 'Clear all'),
+            confirmLabel: t('patches.clear'),
             onConfirm: () => {
               app.patches.clear();
               app.clearUndoHistory?.();
               app.store?.set?.({ patches: app.patches.size });
               render();
-              toast(pick('すべてのパッチを取り消しました', 'All patches cleared'));
+              toast(t('patches.cleared'));
             },
           },
         );
@@ -1773,10 +1917,7 @@ export function showPatches(app, targetAddr = null) {
       || ''
     ).toLowerCase();
     if (fmt === 'macho') {
-      body.append(noteBox(pick(
-        '書き換えた実行ファイルは元のバックアップを残したうえで扱ってください。iOS の実行ファイルは署名されているため、書き換えたものを実機で動かすには再署名が必要です（他のプラットフォームでも整合性チェックや署名の更新が必要な場合があります）。\n（このツールは解析と実験のためのものです。）',
-        'iOS executables are code-signed; a patched binary must be re-signed before it can run on a device.\n(This tool is intended for analysis and experimentation.)'
-      )));
+      body.append(noteBox(t('patches.signing')));
     }
   };
 
@@ -1786,7 +1927,7 @@ export function showPatches(app, targetAddr = null) {
     try {
       app.patches.setEnabled(it.offset, afterEnabled);
     } catch (err) {
-      alertDialog(pick('有効にできません', 'Cannot enable'), userError(err, pick('有効な別のパッチと重なっています。', 'It overlaps another enabled patch.')));
+      alertDialog(t('patches.cannotEnable'), userError(err, t('patches.overlap')));
       return;
     }
     app.recordUndo?.({
@@ -1796,7 +1937,7 @@ export function showPatches(app, targetAddr = null) {
     });
     app.store?.set?.({ patches: app.patches.size });
     render();
-    toast(beforeEnabled ? pick('オフにしました（一覧には保持されます）', 'Disabled (kept in the list)') : pick('有効にしました', 'Enabled'));
+    toast(beforeEnabled ? t('patches.disabled') : t('patches.enabled'));
   }
 
   sheet.body.append(body);
@@ -2696,25 +2837,30 @@ export function showScript(app) {
     },
   });
   sheet.body.append(el('div', 'hint',
-    '同じ処理を繰り返し実行するための機能です（IDAPython に相当します）。\n言語は JavaScript で、hex.〜 で解析結果を参照し、print(…) で下部に出力します。'));
+    pick('JavaScript で繰り返し作業を自動化します。hex. で解析結果を参照し、print(…) で下に出力します。',
+      'Automate tasks with JavaScript. Use hex. to read analysis results and print(…) to display them below.')));
 
   const ta = textArea(SAMPLES[0].code, 10);
   sheet.body.append(ta);
 
   const chips = el('div', 'chips');
-  chips.append(button('実行', 'chip strong', run));
-  chips.append(button('消す', 'chip', () => { ta.value = ''; }));
-  chips.append(button('サンプル', 'chip', () => {
+  const cancel = button(pick('キャンセル', 'Cancel'), 'chip', () => runController?.abort('script-cancelled'));
+  cancel.hidden = true;
+  chips.append(button(pick('実行', 'Run'), 'chip strong', run), cancel);
+  chips.append(button(pick('消す', 'Clear'), 'chip', () => { ta.value = ''; }));
+  chips.append(button(pick('サンプル', 'Examples'), 'chip', () => {
     menu(SAMPLES.map((s) => ({
       label: s.title,
       action: () => { ta.value = s.code; toast(s.why); },
     })), window.innerWidth / 2, 160);
   }));
-  chips.append(button('使える命令', 'chip', showScriptHelp));
+  chips.append(button(pick('使える命令', 'API reference'), 'chip', showScriptHelp));
+  const status = el('span', 'mono');
+  chips.append(status);
   sheet.body.append(chips);
 
   const out = el('div', 'codeview small script-result');
-  sheet.body.append(heading('結果'), out);
+  sheet.body.append(heading(pick('結果', 'Output')), out);
 
   async function run() {
     if (sheetController.signal.aborted || !sheet.root.isConnected) return;
@@ -2723,68 +2869,80 @@ export function showScript(app) {
     runController = localController;
     const isCurrent = () => (
       !sheetController.signal.aborted
-      && !localController.signal.aborted
       && runController === localController
       && sheet.root.isConnected
     );
     out.replaceChildren();
     const write = (line) => {
-      if (!isCurrent()) return;
+      if (!isCurrent() || localController.signal.aborted) return;
       const row = el('div', 'cl');
       row.append(el('span', 'cl-text mono', line));
       out.append(row);
       out.scrollTop = out.scrollHeight;
     };
-    write(pick('— 実行しています —', '— Running —'));
+    const start = performance.now(); // clock-ok: elapsed time label only, never used to stop the script.
+    const elapsed = () => Math.floor((performance.now() - start) / 1000) + pick(' 秒', 's');
+    const tick = () => {
+      if (isCurrent()) status.textContent = pick('実行中 ', 'Running ') + elapsed();
+    };
+    cancel.hidden = false;
+    tick();
+    const timer = setInterval(tick, 1000); // clock-ok: refreshes the status label only.
     try {
       const res = await runScript(ta.value, app, write, { signal: localController.signal });
       if (!isCurrent()) return;
-      if (res.error) {
+      if (res.aborted) status.textContent = pick('キャンセルしました ', 'Cancelled ') + elapsed();
+      else if (res.timedOut) status.textContent = pick('制限時間の 30 秒を超えたため停止しました。', 'Stopped at the 30-second time limit.');
+      else if (res.error) {
+        status.textContent = pick('エラー ', 'Error ') + elapsed();
         const row = el('div', 'cl warn');
         row.append(el('span', 'cl-text mono', '⚠ ' + res.error));
         out.append(row);
-      } else {
-        write(pick('— 完了 —', '— Done —'));
-      }
+      } else status.textContent = pick('完了 ', 'Done ') + elapsed();
     } finally {
-      if (runController === localController) runController = null;
+      clearInterval(timer);
+      if (runController === localController) {
+        runController = null;
+        cancel.hidden = true;
+      }
     }
   }
 }
 
 function showScriptHelp() {
-  const sheet = new Sheet('スクリプトで使える命令');
-  sheet.body.append(para('よく使うものだけ並べます。すべて hex. から始めます。'));
+  const sheet = new Sheet(pick('スクリプトで使える命令', 'Script API reference'));
+  const entry = (code, ja, en) => code.padEnd(34) + pick(ja, en);
   const groups = [
-    ['調べる', [
-      'hex.functions()            関数の一覧',
-      'hex.name(addr)             名前を引く',
-      'hex.disasm(addr, 20)       逆アセンブル',
-      'await hex.decompile(addr)  逆コンパイル',
-      'await hex.types(addr)      引数と戻り値の推定',
-      'await hex.struct(addr)     構造体の復元',
-      'hex.xrefsTo(addr)          呼んでいる場所',
-      'hex.xrefsFrom(addr)        呼んでいる相手',
-      'hex.mostCalled(20)         よく呼ばれる関数',
+    [pick('調べる', 'Analyze'), [
+      entry('await hex.functions()', '関数の一覧', 'List functions'),
+      entry('await hex.name(addr)', '名前を引く', 'Look up a name'),
+      entry('await hex.disasm(addr, 20)', '逆アセンブル', 'Disassemble instructions'),
+      entry('await hex.decompile(addr)', '逆コンパイル', 'Decompile a function'),
+      entry('await hex.types(addr)', '引数と戻り値の推定', 'Infer argument and return types'),
+      entry('await hex.struct(addr)', '構造体の復元', 'Recover a structure'),
+      entry('await hex.xrefsTo(addr)', '呼んでいる場所', 'Find incoming references'),
+      entry('await hex.xrefsFrom(addr)', '呼んでいる相手', 'Find callees'),
+      entry('await hex.mostCalled(20)', 'よく呼ばれる関数。索引が未完成なら complete は false', 'Most called functions. Check complete for a partial index.'),
     ]],
-    ['読む', [
-      'await hex.bytes(addr, 16)  生バイト',
-      'await hex.string(addr)     文字列として読む',
-      'await hex.loadStrings()    文字列を集める',
-    'await hex.findStrings("error")   文字列を探す',
+    [pick('読む', 'Read'), [
+      entry('await hex.bytes(addr, 16)', '生バイト', 'Read bytes'),
+      entry('await hex.string(addr)', '文字列として読む', 'Read a string'),
+      entry('await hex.loadStrings()', '文字列を集める', 'Collect strings'),
+      entry('await hex.findStrings("error")', '文字列を探す', 'Search strings'),
     ]],
-    ['書く・動かす', [
-      'hex.rename(addr, "名前")   名前を付ける',
-      'hex.comment(addr, "メモ")  メモを書く',
-      'await hex.patch(addr, "nop")  書き換え',
-      'await hex.run(addr, [1, 2])   動かしてみる',
-      'hex.goto(addr) / hex.open(addr)  画面を動かす',
+    [pick('書く・動かす', 'Edit and run'), [
+      entry('await hex.rename(addr, "name")', '名前を付ける', 'Rename a function'),
+      entry('await hex.comment(addr, "memo")', 'メモを書く', 'Add a comment'),
+      entry('await hex.patch(addr, "nop")', '書き換え', 'Stage a patch'),
+      entry('await hex.run(addr, [1, 2])', '動かしてみる', 'Run a function'),
+      entry('await hex.goto(addr)', '移動する', 'Go to an address'),
+      entry('await hex.open(addr)', '関数レポートを開く', 'Open the function report'),
     ]],
-    ['その他', [
-      'hex.file()                 開いているファイルの情報',
-      'hex.classes()              Objective-C のクラス',
-      'hex.hex(v)                 0x… の文字列にする',
-      'print(…)                   結果を下に出す',
+    [pick('その他', 'Other'), [
+      entry('await hex.file()', '開いているファイルの情報', 'Get file details'),
+      entry('await hex.classes()', 'Objective-C のクラス', 'List Objective-C classes'),
+      entry('hex.hex(v)', '0x… の文字列にする', 'Format a hexadecimal value'),
+      entry('print(…)', '結果を下に出す', 'Display output'),
     ]],
   ];
   for (const [title, lines] of groups) {
@@ -2799,28 +2957,26 @@ function showScriptHelp() {
 
 export function showPlugins(app) {
   let runController = null;
-  const sheet = new Sheet('プラグイン', {
+  const sheet = new Sheet(t('plugins.title'), {
     onClose: () => runController?.abort('plugin-sheet-closed'),
   });
-  sheet.body.append(el('div', 'hint',
-    'JavaScript ファイルを追加して、独自の解析処理を実行できます。読み込んだプラグインはこの画面から実行できます。'));
-  sheet.body.append(noteBox(
-    '読み込んで実行するプラグインは、内容を事前に確認してください。\nプラグインにはネットワーク通信用の API を公開していないため、解析中のファイルがプラグイン経由で外部へ送信されることはありません。'));
+  sheet.body.append(el('div', 'hint', t('plugins.hint')));
+  sheet.body.append(noteBox(t('plugins.review')));
 
   const render = () => {
     body.replaceChildren();
     const l = list();
-    l.append(groupRow('登録済みプラグイン（' + app.plugins.plugins.length + '）'));
-    if (!app.plugins.plugins.length) l.append(tapRow('まだありません', { disabled: true }));
+    l.append(groupRow(t('plugins.count', { n: app.plugins.plugins.length })));
+    if (!app.plugins.plugins.length) l.append(tapRow(t('plugins.empty'), { disabled: true }));
     for (const p of app.plugins.plugins) {
       const pluginRow = tapRow(p.name, {
-        sub: (p.description || '') + '\n取得元: ' + p.origin,
+        sub: (p.description || '') + '\n' + t('plugins.origin', { origin: p.origin }),
         onTap: () => {
           const rect = pluginRow.getBoundingClientRect();
           menu([
-            { label: '実行する', action: () => runPlugin(p) },
-            { label: '中身を見る', action: () => { const s = new Sheet(p.name); s.body.append(codeBlock(p.source)); } },
-            { label: '削除', action: () => { app.plugins.remove(p.id); render(); toast('削除しました'); } },
+            { label: t('plugins.run'), action: () => runPlugin(p) },
+            { label: t('plugins.view'), action: () => { const s = new Sheet(p.name); s.body.append(codeBlock(p.source)); } },
+            { label: t('plugins.remove'), action: () => { app.plugins.remove(p.id); render(); toast(t('plugins.removed')); } },
           ], rect.left + 12, rect.bottom);
         },
       });
@@ -2830,7 +2986,7 @@ export function showPlugins(app) {
     body.append(l);
 
     const chips = el('div', 'chips');
-    chips.append(button('ファイルから読み込む', 'chip', () => {
+    chips.append(button(t('plugins.file'), 'chip', () => {
       const picker = document.createElement('input');
       picker.type = 'file';
       picker.accept = '.js,text/javascript';
@@ -2838,7 +2994,7 @@ export function showPlugins(app) {
         const f = picker.files && picker.files[0];
         if (!f) return;
         if (f.size > MAX_PLUGIN_SOURCE_BYTES) {
-          toast('プラグインが大きすぎます（512 KB まで）。');
+          toast(t('plugins.tooLarge'));
           return;
         }
         try {
@@ -2846,48 +3002,49 @@ export function showPlugins(app) {
           if (!sheet.root.isConnected) return;
           confirmInstall(text, f.name);
         } catch (err) {
-          if (sheet.root.isConnected) alertDialog('読み込めません', userError(err, 'ファイルを読み込めませんでした。'));
+          if (sheet.root.isConnected) alertDialog(t('plugins.loadError'), userError(err, t('plugins.fileError')));
         }
       });
       picker.click();
     }));
-    chips.append(button('URL から読み込む', 'chip', () => {
-      const sh = new Sheet('URL から読み込む');
+    chips.append(button(t('plugins.url'), 'chip', () => {
+      const sh = new Sheet(t('plugins.url'));
       const u = input('https://…');
       let fetching = false;
-      sh.body.append(para('プラグインの JavaScript ファイルの URL（https://）を入力してください。'), field(u, '取得', async () => {
+      sh.body.append(para(t('plugins.urlHint')), field(u, t('plugins.fetch'), async () => {
         if (fetching) return;
         fetching = true;
-        toast('取得中…');
+        toast(t('plugins.fetching'));
         try {
           const res = await app.plugins.installFromUrl(u.value.trim());
           if (!sh.root.isConnected || !sheet.root.isConnected) return;
-          if (res?.error) { alertDialog('読み込めません', res.error); return; }
+          if (res?.error) { alertDialog(t('plugins.loadError'), res.error); return; }
           closeChildSheet(sh);
           confirmInstall(res.source, res.origin);
         } catch (err) {
-          if (sh.root.isConnected) alertDialog('読み込めません', userError(err, 'URL から読み込めませんでした。URL と接続状況を確認してください。'));
+          if (sh.root.isConnected) alertDialog(t('plugins.loadError'), userError(err, t('plugins.urlError')));
         } finally {
           fetching = false;
         }
       }));
     }));
-    chips.append(button('サンプルを見る', 'chip', () => {
-      const s = new Sheet('プラグインの書き方');
-      s.body.append(para('この形式で .js ファイルを作成し、「ファイルから読み込む」から登録してください。'));
-      s.body.append(codeBlock(EXAMPLE_PLUGIN));
-      const installExampleBtn = button('このサンプルを登録', 'tb-btn strong', async () => {
+    chips.append(button(t('plugins.example'), 'chip', () => {
+      const s = new Sheet(t('plugins.exampleTitle'));
+      s.body.append(para(t('plugins.exampleHint')));
+      const example = examplePluginSource();
+      s.body.append(codeBlock(example));
+      const installExampleBtn = button(t('plugins.installExample'), 'tb-btn strong', async () => {
         if (installExampleBtn.disabled) return;
         installExampleBtn.disabled = true;
         try {
-          const res = await app.plugins.install(EXAMPLE_PLUGIN, 'サンプル');
+          const res = await app.plugins.install(example, t('plugins.exampleOrigin'));
           if (!s.root.isConnected) return;
-          if (res?.error) { alertDialog('登録できません', res.error); return; }
+          if (res?.error) { alertDialog(t('plugins.installError'), res.error); return; }
           closeChildSheet(s);
           render();
-          toast('登録しました');
+          toast(t('plugins.installed'));
         } catch (err) {
-          if (s.root.isConnected) alertDialog('登録できません', userError(err, 'プラグインを登録できませんでした。'));
+          if (s.root.isConnected) alertDialog(t('plugins.installError'), userError(err, t('plugins.installFailed')));
         } finally {
           installExampleBtn.disabled = false;
         }
@@ -2898,22 +3055,21 @@ export function showPlugins(app) {
   };
 
   function confirmInstall(text, origin) {
-    const s = new Sheet('中身を確かめる');
-    s.body.append(para('登録前に内容を確認してください。'));
-    s.body.append(para('全文（' + text.length.toLocaleString() + ' 文字）を表示しています。登録前に内容を確認してください。'));
+    const s = new Sheet(t('plugins.confirm'));
+    s.body.append(para(t('plugins.reviewSource', { n: text.length.toLocaleString(lang()) })));
     s.body.append(codeBlock(text));
-    const confirmBtn = button('全文を確認して登録', 'tb-btn strong', async () => {
+    const confirmBtn = button(t('plugins.install'), 'tb-btn strong', async () => {
       if (confirmBtn.disabled) return;
       confirmBtn.disabled = true;
       try {
         const res = await app.plugins.install(text, origin);
         if (!s.root.isConnected) return;
-        if (res?.error) { alertDialog('登録できません', res.error); return; }
+        if (res?.error) { alertDialog(t('plugins.installError'), res.error); return; }
         closeChildSheet(s);
         render();
-        toast(res.added.length + ' 件を登録しました');
+        toast(t('plugins.added', { n: res.added.length }));
       } catch (err) {
-        if (s.root.isConnected) alertDialog('登録できません', userError(err, 'プラグインを登録できませんでした。'));
+        if (s.root.isConnected) alertDialog(t('plugins.installError'), userError(err, t('plugins.installFailed')));
       } finally {
         confirmBtn.disabled = false;
       }
@@ -2930,7 +3086,7 @@ export function showPlugins(app) {
         if (runController === controller) runController = null;
       },
     });
-    const status = el('div', 'hint', pick('実行しています…', 'Running…'));
+    const status = el('div', 'hint', t('plugins.running'));
     const out = el('div', 'codeview small');
     s.body.append(status, out);
     const isCurrent = () => (
@@ -2948,16 +3104,16 @@ export function showPlugins(app) {
     app.plugins.run(p.id, write, { signal:controller.signal }).then((res) => {
       if (!isCurrent()) return;
       if (res?.error) {
-        status.textContent = pick('実行中にエラーが発生しました。内容を確認してください。', 'Error occurred.');
-        write('⚠ ' + res.error);
+        status.textContent = t('plugins.error');
+        write('⚠ ' + (res.timedOut ? t('plugins.runTimeout') : res.error));
       } else {
-        status.textContent = pick('完了しました。', 'Finished.');
-        write(pick('— 完了 —', '— Done —'));
+        status.textContent = t('plugins.finished');
+        write(t('plugins.done'));
       }
     }).catch((err) => {
       if (!isCurrent()) return;
-      status.textContent = pick('実行中にエラーが発生しました。内容を確認してください。', 'Error occurred.');
-      write('⚠ ' + userError(err, pick('プラグインの実行に失敗しました。', 'Plugin execution failed.')));
+      status.textContent = t('plugins.error');
+      write('⚠ ' + userError(err, t('plugins.runFailed')));
     }).finally(() => {
       if (runController === controller) runController = null;
     });

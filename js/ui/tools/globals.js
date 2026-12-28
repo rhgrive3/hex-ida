@@ -1,6 +1,8 @@
 import { Sheet, el, list, tapRow, noteBox } from '../../ui.js';
 import { pick } from '../../i18n.js';
 import { addrHex } from '../../format.js';
+import { globalSlotLabels } from '../../decompiler/data-slots.js';
+import { recordFallback } from '../../core/wasm-telemetry.js';
 import { findGlobals } from '../../linkage.js';
 import { globalReferenceStats } from '../../analysis/global-ref-stats.js';
 
@@ -106,7 +108,7 @@ export function mergeGlobals(named, stats, limit = 400) {
     .sort((a, b) => b.refs - a.refs || (a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0));
 }
 
-function renderRows(app, sheet, host, rows, { pending = false, complete = true, reason = null } = {}) {
+function renderRows(app, sheet, host, rows, { pending = false, complete = true, reason = null, labels = null } = {}) {
   host.replaceChildren();
   host.append(el('div', 'hint', pending
     ? pick(
@@ -134,9 +136,11 @@ function renderRows(app, sheet, host, rows, { pending = false, complete = true, 
 
   const rowsList = list();
   for (const global of rows.slice(0, 300)) {
-    rowsList.append(tapRow(global.readable || global.name || ('off_' + global.addr.toString(16).toUpperCase()), {
+    const initial = labels?.get(global.addr);
+    rowsList.append(tapRow(initial || global.readable || global.name || ('off_' + global.addr.toString(16).toUpperCase()), {
       mono:true,
       sub:addrHex(global.addr) + '  ·  ' + (global.region || '')
+        + (initial ? pick('  ·  初期値', '  ·  initial value') : '')
         + (pending
           ? pick('  ·  参照数を集計中', '  ·  counting references')
           : (global.refs != null
@@ -161,7 +165,9 @@ export function showGlobals(app) {
 
   const initialGen = app?.backend?.gen;
   const initialFile = app?.store?.get?.('fileInfo');
-  const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile;
+  const slice = app.store.get('sliceIndex');
+  const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile
+    && app.store.get('sliceIndex') === slice;
   (async () => {
     try {
       const program = await app.ensureProgram?.({ signal:controller.signal, priority:'user-visible' });
@@ -172,7 +178,13 @@ export function showGlobals(app) {
       }
       const stats = await globalReferenceStats(program, regions, { signal:controller.signal });
       if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
-      renderRows(app, sheet, host, mergeGlobals(named, stats), { complete:stats.complete, reason:stats.reason });
+      const rows = mergeGlobals(named, stats);
+      const labels = await globalSlotLabels(app, rows, controller.signal).catch(error => {
+        recordFallback('globals:slot-read', error);
+        return null;
+      });
+      if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
+      renderRows(app, sheet, host, rows, { complete:stats.complete, reason:stats.reason, labels });
     } catch (error) {
       if (error?.name === 'AbortError' || controller.signal.aborted || !isCurrentBinary()) return;
       if (sheet.root.isConnected) renderRows(app, sheet, host, named, { complete:false, reason:error?.message || pick('参照集計に失敗', 'Reference aggregation failed') });
