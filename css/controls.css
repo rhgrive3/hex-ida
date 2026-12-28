@@ -936,6 +936,8 @@
 .product-ui-ready .ui-screen[data-screen="results"] .ui-empty-state { justify-items: start; align-items: flex-start; text-align: start; padding: 8px 0 16px; border: 0; background: none; }
 .product-ui-ready .ui-screen[data-screen="results"] .ui-empty-state .ui-actions { justify-content: flex-start; margin-top: 12px; }
 .product-ui-ready .ui-screen[data-screen="results"] .auto-secondary { border: 0; background: none; }
+.ui-result-jump { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 0 10px; }
+.ui-stack:has(> .nt-split) > :is(.ui-result-jump, .ui-partial-note) { padding: 8px 16px; }
 .product-ui-ready .ui-finding-detail .ui-reason-list { padding-left: 1.3em; display: grid; gap: 10px; }
 .product-ui-ready .ui-finding-detail .ui-reason-list li { font-size: 15px; line-height: 1.7; }
 @media (prefers-reduced-motion: no-preference) {
