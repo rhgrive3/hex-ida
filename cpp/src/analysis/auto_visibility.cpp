@@ -1,7 +1,5 @@
 #include "hex_abi.hpp"
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
+#include "auto_graphics_text.hpp"
 
 #if defined(HEX_UNIFIED_WASM)
 namespace hex::runtime { Arena* shared_scratch_arena(); }
@@ -57,7 +55,7 @@ inline bool is_ident_char(B c) {
 bool contains_exact_token(const B* s, U len, const char* needle, size_t nlen) {
   if (nlen == 0 || nlen > len) return false;
   for (U i = 0; i <= len - nlen; ++i) {
-    if (std::memcmp(s + i, needle, nlen) != 0) continue;
+    if (!hex::graphics::equal_bytes(s + i, needle, nlen)) continue;
     const bool left_ok = (i == 0) || !is_ident_char(s[i - 1]);
     const bool right_ok = (i + nlen == len) || !is_ident_char(s[i + nlen]);
     if (left_ok && right_ok) return true;
@@ -94,7 +92,7 @@ bool itanium_mangled_has_token(const B* s, U len, const char* needle, size_t nle
         ++j;
       }
       if (val > 0 && j <= len && val <= len - j) {
-        if (val == nlen && std::memcmp(s + j, needle, nlen) == 0) {
+        if (val == nlen && hex::graphics::equal_bytes(s + j, needle, nlen)) {
           return true;
         }
         i = j + val;
@@ -131,10 +129,10 @@ bool itanium_mangled_match_gl_api(const B* s, U len, const char* base, size_t bl
         ++j;
       }
       if (val > 0 && j <= len && val <= len - j) {
-        if (val == blen && std::memcmp(s + j, base, blen) == 0) return true;
-        if (val == blen + 1 && s[j] == '_' && std::memcmp(s + j + 1, base, blen) == 0) return true;
-        if (val == blen + 5 && std::memcmp(s + j, "glad_", 5) == 0 && std::memcmp(s + j + 5, base, blen) == 0) return true;
-        if (val == blen + 6 && std::memcmp(s + j, "_glad_", 6) == 0 && std::memcmp(s + j + 6, base, blen) == 0) return true;
+        if (val == blen && hex::graphics::equal_bytes(s + j, base, blen)) return true;
+        if (val == blen + 1 && s[j] == '_' && hex::graphics::equal_bytes(s + j + 1, base, blen)) return true;
+        if (val == blen + 5 && hex::graphics::equal_bytes(s + j, "glad_", 5) && hex::graphics::equal_bytes(s + j + 5, base, blen)) return true;
+        if (val == blen + 6 && hex::graphics::equal_bytes(s + j, "_glad_", 6) && hex::graphics::equal_bytes(s + j + 6, base, blen)) return true;
         i = j + val;
         continue;
       }
@@ -154,12 +152,12 @@ bool match_gl_api(const B* s, U len, const char* base, size_t blen) {
   if (blen > len) return false;
   if (itanium_mangled_match_gl_api(s, len, base, blen)) return true;
   for (U i = 0; i <= len - blen; ++i) {
-    if (std::memcmp(s + i, base, blen) != 0) continue;
+    if (!hex::graphics::equal_bytes(s + i, base, blen)) continue;
     const bool right_ok = (i + blen == len) || !is_ident_char(s[i + blen]);
     if (!right_ok) continue;
     if (i == 0 || !is_ident_char(s[i - 1])) return true;
     if (i >= 1 && s[i - 1] == '_' && (i == 1 || !is_ident_char(s[i - 2]))) return true;
-    if (i >= 5 && std::memcmp(s + i - 5, "glad_", 5) == 0) {
+    if (i >= 5 && hex::graphics::equal_bytes(s + i - 5, "glad_", 5)) {
       if (i == 5 || !is_ident_char(s[i - 6])) return true;
       if (i >= 6 && s[i - 6] == '_' && (i == 6 || !is_ident_char(s[i - 7]))) return true;
     }

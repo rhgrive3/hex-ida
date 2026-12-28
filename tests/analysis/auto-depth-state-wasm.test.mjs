@@ -16,10 +16,21 @@ test('scanDepthStateWasm enumerates real SymbolIndex addrs/names and fails close
     addrs: new BigUint64Array([0x1000n, 0x1004n]),
     names: ['glDepthFunc', 'glDepthMask'],
   };
-  assert.throws(
-    () => scanDepthStateWasm(symbolIndexLike, null, []),
-    (err) => err?.code === 'AUTO_WASM_REQUIRED',
-  );
+  // PR #10225: test both the freshly built export and explicit unavailability.
+  const result = scanDepthStateWasm(symbolIndexLike, null, []);
+  assert.equal(result.matches[0]?.name, symbolIndexLike.names[0]);
+  assert.equal(result.matches[0]?.addr, symbolIndexLike.addrs[0]);
+  const old = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    assert.throws(
+      () => scanDepthStateWasm(symbolIndexLike, null, []),
+      (err) => err?.code === 'AUTO_WASM_REQUIRED',
+    );
+  } finally {
+    if (old === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = old;
+  }
 });
 
 test('auto.js findings() surfaces depth_state signal', () => {
@@ -49,4 +60,27 @@ test('extraApiInfo exposes precise depth-state entries without misclassifying ge
   assert.equal(extraApiInfo('glEnable')?.id, 'opengl_es');
   assert.equal(extraApiInfo('glDisable')?.id, 'opengl_es');
   assert.equal(extraApiInfo('glDrawArrays')?.id, 'opengl_es');
+});
+
+test('PR #10225: automatic findings use string xrefs even after a full page of symbols', async () => {
+  const { autoAnalyze } = await import('../../js/auto.js');
+  const symbols = { addrs: new BigUint64Array(131072), names: Array(131072).fill('x'), nameAt: () => 'renderer', functions: () => [] };
+  const program = {
+    functionsReferencing: (addr, size) => addr === 0x6000n && size === 11n ? [{addr:0x4000n, site:0x4010n}] : [],
+    callersOf: () => [], calleesOf: () => [], functionRange: () => null,
+  };
+  const report = await autoAnalyze({
+    strings: [{text:'glDepthFunc', addr:0x6000n, byteLength:11}, {text:'glEnable', addr:0x6100n}],
+    symbols, program, deepLimit:0, goals:[],
+  });
+  assert.equal(report.depthState.total, 1);
+  const findings = report.findings.filter(item => item.id === 'depth_state');
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].status, 'referenced');
+  assert.equal(findings[0].users[0].name, 'renderer');
+});
+
+test('PR #10225: a required engine error during caller lookup cannot be hidden', () => {
+  const program = { callersOf() { throw Object.assign(new Error('required'), {code:'AUTO_WASM_REQUIRED'}); } };
+  assert.throws(() => scanDepthStateWasm([{addr:1n, name:'glDepthFunc'}], program), {code:'AUTO_WASM_REQUIRED'});
 });

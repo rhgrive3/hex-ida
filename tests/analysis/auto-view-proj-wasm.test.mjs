@@ -15,10 +15,21 @@ test('scanViewProjWasm enumerates real SymbolIndex addrs/names and fails closed 
     addrs: new BigUint64Array([0x4000n, 0x4004n]),
     names: ['GetWorldToScreen', 'MatrixPerspective'],
   };
-  assert.throws(
-    () => scanViewProjWasm(symbolIndexLike, null, []),
-    (err) => err?.code === 'AUTO_WASM_REQUIRED',
-  );
+  // PR #10225: test both the freshly built export and explicit unavailability.
+  const result = scanViewProjWasm(symbolIndexLike, null, []);
+  assert.equal(result.matches[0]?.name, symbolIndexLike.names[0]);
+  assert.equal(result.matches[0]?.addr, symbolIndexLike.addrs[0]);
+  const old = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    assert.throws(
+      () => scanViewProjWasm(symbolIndexLike, null, []),
+      (err) => err?.code === 'AUTO_WASM_REQUIRED',
+    );
+  } finally {
+    if (old === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = old;
+  }
 });
 
 test('auto.js findings() surfaces view_proj_matrix signal', () => {

@@ -15,10 +15,21 @@ test('scanBoneCoordsWasm enumerates real SymbolIndex addrs/names and fails close
     addrs: new BigUint64Array([0x2000n, 0x2004n]),
     names: ['UpdateModelAnimationBones', 'USkinnedMeshComponent::GetBoneMatrix'],
   };
-  assert.throws(
-    () => scanBoneCoordsWasm(symbolIndexLike, null, []),
-    (err) => err?.code === 'AUTO_WASM_REQUIRED',
-  );
+  // PR #10225: test both the freshly built export and explicit unavailability.
+  const result = scanBoneCoordsWasm(symbolIndexLike, null, []);
+  assert.equal(result.matches[0]?.name, symbolIndexLike.names[0]);
+  assert.equal(result.matches[0]?.addr, symbolIndexLike.addrs[0]);
+  const old = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    assert.throws(
+      () => scanBoneCoordsWasm(symbolIndexLike, null, []),
+      (err) => err?.code === 'AUTO_WASM_REQUIRED',
+    );
+  } finally {
+    if (old === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = old;
+  }
 });
 
 test('auto.js findings() surfaces bone_coords signal', () => {

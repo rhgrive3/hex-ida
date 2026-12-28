@@ -13,11 +13,6 @@ import { stripHeavyIrRefs } from './dataflow.js';
 import { pinpointField, pinpointFunction, pinpointLocation, pinpointWorkerStartup } from './pinpoint.js';
 import { VERDICT } from './evidence.js';
 import { wasmStructuralSteps } from './analysis/wasm-suite.js';
-import { hasDepthStateWasm, scanDepthStateWasm } from './analysis/auto-depth-state-wasm.js';
-import { hasBoneCoordsWasm, scanBoneCoordsWasm } from './analysis/auto-bone-coords-wasm.js';
-import { hasVisibilityWasm, scanVisibilityWasm } from './analysis/auto-visibility-wasm.js';
-import { hasViewProjWasm, scanViewProjWasm } from './analysis/auto-view-proj-wasm.js';
-import { hasAimAssistWasm, scanAimAssistWasm } from './analysis/auto-aim-assist-wasm.js';
 
 const SIGNALS = [
   { id: 'endpoint', level: 'high', re: /^https?:\/\/[^\s"']{4,}/i, max: 12 },
@@ -417,30 +412,43 @@ export async function autoAnalyze(opts) {
   progress({ phase: 'map', done: 0, all: 1 });
   const fields = o.fields || null;
   report.map = autoMap({ fields, program, symbols, strings, region });
-  if (o.includeDepthState === true || hasDepthStateWasm()) {
-    report.depthState = scanDepthStateWasm(symbols, program, strings);
-  } else {
-    report.notes.push('depth-state-wasm-pending');
+  // PR #10225: use the engine matches for the automatic report. The manual
+  // findings() regexes are not a fallback for a missing native operation.
+  const [{ graphicsSteps }, ...graphics] = await Promise.all([
+    import('./analysis/auto-graphics-wasm.js'),
+    import('./analysis/auto-depth-state-wasm.js'),
+    import('./analysis/auto-bone-coords-wasm.js'),
+    import('./analysis/auto-visibility-wasm.js'),
+    import('./analysis/auto-view-proj-wasm.js'),
+    import('./analysis/auto-aim-assist-wasm.js'),
+  ]);
+  const fieldsAndSignals = [
+    ['depthState', 'depth_state'],
+    ['boneCoords', 'bone_coords'],
+    ['visibility', 'visibility_occlusion'],
+    ['viewProj', 'view_proj_matrix'],
+    ['aimAssist', 'aim_assist'],
+  ];
+  const batches = await paceSteps(graphicsSteps(graphics.map(m => m.spec), symbols, program, strings,
+    { spanOf:stringByteSpan }), { isCancelled:cancelled });
+  if (batches.cancelled) {
+    report.notes.push('cancelled');
+    return report;
   }
-  if (o.includeBoneCoords === true || hasBoneCoordsWasm()) {
-    report.boneCoords = scanBoneCoordsWasm(symbols, program, strings);
-  } else {
-    report.notes.push('bone-coords-wasm-pending');
+  for (const [index, [field, id]] of fieldsAndSignals.entries()) {
+    report[field] = batches.value[index];
+    for (const hit of report[field].matches.slice(0, 12)) {
+      const actionable = hit.callers.length > 0;
+      report.findings.push({
+        id, level:'normal', text:hit.name, addr:hit.addr, actionable,
+        status:actionable ? 'referenced' : 'unreferenced',
+        xrefsComplete:hit.xrefsComplete, users:hit.callers,
+      });
+    }
   }
-  if (o.includeVisibility === true || hasVisibilityWasm()) {
-    report.visibility = scanVisibilityWasm(symbols, program, strings);
-  } else {
-    report.notes.push('visibility-wasm-pending');
-  }
-  if (o.includeViewProj === true || hasViewProjWasm()) {
-    report.viewProj = scanViewProjWasm(symbols, program, strings);
-  } else {
-    report.notes.push('view-proj-wasm-pending');
-  }
-  if (o.includeAimAssist === true || hasAimAssistWasm()) {
-    report.aimAssist = scanAimAssistWasm(symbols, program, strings);
-  } else {
-    report.notes.push('aim-assist-wasm-pending');
+  if (batches.value.some(group => group.total)) {
+    const { prioritizeFindings } = await import('./analysis/auto-summary-wasm.js');
+    report.findings = prioritizeFindings(report.findings);
   }
   report.stats.classes = fields ? fields.classCount : 0;
   report.stats.fields = fields ? fields.fieldCount : 0;

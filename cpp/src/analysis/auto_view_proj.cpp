@@ -1,7 +1,5 @@
 #include "hex_abi.hpp"
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
+#include "auto_graphics_text.hpp"
 
 #if defined(HEX_UNIFIED_WASM)
 namespace hex::runtime { Arena* shared_scratch_arena(); }
@@ -55,7 +53,7 @@ inline bool is_ident_char(B c) {
 bool contains_exact_token(const B* s, U len, const char* needle, size_t nlen) {
   if (nlen == 0 || nlen > len) return false;
   for (U i = 0; i <= len - nlen; ++i) {
-    if (std::memcmp(s + i, needle, nlen) != 0) continue;
+    if (!hex::graphics::equal_bytes(s + i, needle, nlen)) continue;
     const bool left_ok = (i == 0) || !is_ident_char(s[i - 1]);
     const bool right_ok = (i + nlen == len) || !is_ident_char(s[i + nlen]);
     if (left_ok && right_ok) return true;
@@ -92,7 +90,7 @@ bool itanium_mangled_has_token(const B* s, U len, const char* needle, size_t nle
         ++j;
       }
       if (val > 0 && j <= len && val <= len - j) {
-        if (val == nlen && std::memcmp(s + j, needle, nlen) == 0) {
+        if (val == nlen && hex::graphics::equal_bytes(s + j, needle, nlen)) {
           return true;
         }
         i = j + val;
