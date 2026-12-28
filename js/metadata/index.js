@@ -1,7 +1,7 @@
 /**
  * HEX-C3-03 — Unified Language & Runtime Metadata Module.
  *
- * Central registry, dispatch, and aggregation for Go, Rust, Swift, and Objective-C
+ * Central registry, dispatch, and aggregation for Go, Rust, Swift, Objective-C and Unreal
  * metadata providers.
  */
 
@@ -21,6 +21,7 @@ import {
   languageMetadataFunctionEvidence,
 } from './provider.js';
 
+import { UnrealMetadataProvider, UNREAL_PROVIDER_ID, UNREAL_PROVIDER_VERSION } from './unreal.js';
 import { GoMetadataProvider, GO_PROVIDER_ID, GO_PCLNTAB_MAGICS } from './go.js';
 import { RustMetadataProvider, RUST_PROVIDER_ID, demangleRustSymbol, isRustLayoutStable, stripLegacyRustPrefix, isRustCandidateSymbol } from './rust.js';
 import { SwiftMetadataProvider, SWIFT_PROVIDER_ID } from './swift.js';
@@ -40,6 +41,9 @@ export {
   isLanguageRecordAuthoritative,
   applyLanguageMetadataTypesToGraph,
   languageMetadataFunctionEvidence,
+  UnrealMetadataProvider,
+  UNREAL_PROVIDER_ID,
+  UNREAL_PROVIDER_VERSION,
   GoMetadataProvider,
   GO_PROVIDER_ID,
   GO_PCLNTAB_MAGICS,
@@ -172,10 +176,18 @@ export async function parseUnifiedLanguageMetadata(context = {}, options = {}) {
     }));
   }
 
+  if (symbols.length || (Array.isArray(context.strings) && context.strings.length)) {
+    providers.push(new UnrealMetadataProvider({
+      symbols, strings: context.strings, binaryIdentity: context.binaryIdentity,
+      architecture: context.architecture, platform: context.platform, options,
+    }));
+  }
+
   const results = [];
   for (const provider of providers) {
     try {
       const probeResult = await provider.probe();
+      if (provider.id === UNREAL_PROVIDER_ID && !probeResult.completeness.present) continue;
       results.push({
         ecosystem: provider.ecosystem,
         provider,

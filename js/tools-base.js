@@ -47,6 +47,7 @@ import { serializePatchFile, parsePatchFile, formatPatchList } from './patch-fil
 import { patchQuickActions, buildPatchInput, editorSeedText, planPatchPreview, looksLikeHexInput } from './ui/patch-studio-model.js';
 import { runScript, SAMPLES, makeEmulator } from './script.js';
 import { examplePluginSource, MAX_PLUGIN_SOURCE_BYTES } from './plugins.js';
+import { layoutButton } from './ui/panels/engine-layouts.js';
 import { parseMetadataAuto, looksLikeUnity, bindMethodAddresses, MAX_IL2CPP_METADATA_BYTES } from './il2cpp.js';
 import { parseMetadataFileInWorker } from './il2cpp-runtime.js';
 import { brief } from './arm64.js';
@@ -3305,6 +3306,7 @@ export function showIl2cpp(app) {
       ? pick(meta.methodBinding.bound + ' 個のメソッドを、検証済みの CodeRegistration 表から機械語アドレスへ対応付けました。', `Mapped ${meta.methodBinding.bound} methods to addresses using a verified CodeRegistration table.`)
       : pick('メソッド→アドレス表を検証できなかったため、名前のみ表示します（推測によるアドレス割り当ては行いません）。', 'The method-address table could not be verified. Only names are shown; no addresses were guessed.')));
 
+    body.append(layoutButton(app, { meta }));
     const search = input(pick('クラス名・メソッド名で絞り込む', 'Filter by class or method name'));
     const results = list();
     body.append(field(search, pick('探す', 'Find'), run), results);

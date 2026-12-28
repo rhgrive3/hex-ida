@@ -17,10 +17,12 @@ const LABELS = Object.freeze({
   setter: 'setter',
   'const-ret': 'const',
   tiny: 'tiny',
+  'field-add': 'field += arg',
+  'field-sub': 'field -= arg',
 });
 
 /**
- * @typedef {'ret-only' | 'thunk' | 'getter' | 'setter' | 'const-ret' | 'tiny'} TinyFuncKind
+ * @typedef {'ret-only' | 'thunk' | 'getter' | 'setter' | 'const-ret' | 'tiny' | 'field-add' | 'field-sub'} TinyFuncKind
  */
 
 /**
@@ -245,6 +247,20 @@ function classifyArm64(u8, offset, size) {
   // Remaining patterns terminate with `ret`
   if (!isArm64Ret(last)) {
     return makeResult('tiny', size);
+  }
+
+  // REG-BODY-ACTION (tests/tiny-func-classifier.test.mjs). Mirror auto_tiny.cpp
+  // in explicit JS mode. A load and a store to different fields are not +=.
+  if (insnCount === 4 && last === 0xd65f03c0 && ((w0 & 0xbfc003e0) >>> 0) === 0xb9400000 && (w0 & 0x003ffc00)) {
+    const op = readU32LE(u8, baseOff + 4);
+    const store = readU32LE(u8, baseOff + 8);
+    const tmp = w0 & 31, dst = store & 31;
+    if (tmp >= 8 && tmp <= 17 && dst >= 8 && dst <= 17 && (store & 0xffffffe0) === (w0 & 0xffbfffe0)) {
+      const add = (w0 >>> 30 === 3 ? 0x8b000000 : 0x0b000000) + dst;
+      const ordered = add + (1 << 16) + (tmp << 5);
+      if (op === ordered || op === add + (tmp << 16) + (1 << 5)) return makeResult('field-add', size);
+      if (op === ordered + 0x40000000) return makeResult('field-sub', size);
+    }
   }
 
   // 3. 2-instruction `op; ret` patterns
@@ -560,7 +576,7 @@ function extractFunctionBounds(fn, fallbackAddr = null) {
 
 // Descriptors and code may be far apart (e.g. sparse Mach-O ranges). Pass
 // offsets first and copy only the spans selected by the native size check.
-const TINY_KINDS = ['', 'ret-only', 'thunk', 'getter', 'setter', 'const-ret', 'tiny'];
+const TINY_KINDS = ['', 'ret-only', 'thunk', 'getter', 'setter', 'const-ret', 'tiny', 'field-add', 'field-sub'];
 function batchTinyWasm(functions, code, base, arch, maxBytes, byAddress, counts) {
   if (typeof functions[Symbol.iterator] !== 'function') return;
   const name = String(arch ?? '');

@@ -43,6 +43,7 @@ export const MODULE_WORKER_ENTRIES = [
   'js/analysis/pinpoint-worker.js',
   'js/diff/worker.js',
   'js/il2cpp-worker.js',
+  'js/metadata/engine-pdb-worker.js',
   'js/ui/dyld-runtime-worker.js',
 ];
 
