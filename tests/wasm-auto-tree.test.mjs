@@ -1945,3 +1945,58 @@ test('REG-TREE-KEYS-ONLY: private folder keys need neither a group packet nor ro
   assert.ok(getWasmCallCount('auto_structure.28') > before);
   assert.deepEqual([...sorted], [0n, 1n, base, base]);
 });
+
+test('REG-RTTI-SLOT-NAME: distinguish virtual slots in JS and WASM without borrowing another owner’s slot', () => {
+  const owner = 'Game::System::Coin::Abstruct';
+  const ref = (slotIndex, extra = {}) => ({ primaryOwner: owner, slotIndex, isShared: false, ...extra });
+  const byFunction = new Map([
+    [base, ref(9)], [base + 1n, ref(0)], [base + 2n, ref(9, { primaryOwner: 'Game::System::Coin::Default' })],
+    [base + 3n, ref(9, { isShared: true })], [base + 4n, ref(-1)], [base + 5n, ref(Number.MAX_SAFE_INTEGER + 1)],
+    [base + 6n, ref(9, { isShared: undefined })],
+  ]);
+  const input = { cxxRtti: { byFunction } };
+  const names = checkNames(input).byFunction;
+  assert.equal(names.get(base).naming.nameEn, 'Coin_Abstruct_vfunc_9');
+  assert.equal(names.get(base).naming.labelJa, 'コイン（Coin::Abstruct）の仮想関数 #9');
+  assert.equal(names.get(base).naming.confidence, 'medium');
+  assert.ok(names.get(base).naming.reasons.some(r => r.includes('vtable') && r.includes('9')));
+  assert.equal(names.get(base + 1n).naming.nameEn, 'Coin_Abstruct_vfunc_0');
+  assert.equal(names.get(base + 2n).naming.nameEn, 'Coin_Default_vfunc_9');
+  for (let i = 3n; i <= 6n; i++) assert.equal(names.get(base + i).naming.nameEn, 'processCoin');
+
+  const methodsByFn = new Map([[base, { className: 'Other::Owner', language: 'cpp', isShared: false }]]);
+  const mixed = checkNames({ ...input, unifiedMetadata: { methodsByFn } });
+  assert.equal(mixed.byFunction.get(base).naming.nameEn, 'processOwner');
+  const direct = checkNames({ ...input, stringsByFunc: new Map([[base, ['verify', 'save']]]) });
+  assert.equal(direct.byFunction.get(base).naming.nameEn, 'verifyAndSaveCoin');
+});
+
+test('REG-BODY-ACTION: name complete virtual method bodies without guessing the field identity', async () => {
+  const { classifyTinyFunctions } = await import('../js/analysis/tiny-func-classifier.js');
+  // clang++ 18 -target aarch64-linux-gnu -O2, virtual methods on two
+  // unrelated classes with one unsigned / unsigned long member, respectively.
+  const codeBytes = Uint8Array.from(Buffer.from(
+    '080840b90801010b080800b9c0035fd6' + // Score::add(x)     { points += x; }
+    '000840b9c0035fd6' +                 // Score::get()      { return points; }
+    '010800b9c0035fd6' +                 // Score::set(x)     { points = x; }
+    '080440f9080101cb080400f9c0035fd6' + // Inventory::remove { units -= x; }
+    '080440f9280008cb080400f9c0035fd6',  // Inventory::replace{ units = x - units; }
+    'hex'));
+  const functions = [0, 16, 24, 32, 48].map((off, i) => ({ addr: base + BigInt(off), size: i === 1 || i === 2 ? 8 : 16 }));
+  const byFunction = new Map(functions.map(({ addr }, i) => [addr, {
+    primaryOwner: i < 3 ? 'Score' : 'Inventory', slotIndex: i % 3, isShared: false,
+  }]));
+  const tinyFunctions = classifyTinyFunctions({ ...wasm, functions, codeBytes, textVa: base, arch: 'arm64' });
+  const input = { cxxRtti: { byFunction }, tinyFunctions };
+  const names = checkNames(input).byFunction;
+  const expected = ['addToScoreField_v0', 'getScoreField_v1', 'setScoreField_v2',
+    'subtractFromInventoryField_v0', 'Inventory_vfunc_1'];
+  assert.deepEqual(functions.map(f => names.get(f.addr).naming.nameEn), expected);
+  assert.ok(names.get(base).naming.reasons.some(r => r.includes('引数を加算')));
+  const stringsByFunc = new Map([[base, ['verify', 'save']]]);
+  const siblings = checkNames({ ...input, stringsByFunc }).byFunction;
+  assert.equal(siblings.get(base).naming.nameEn, 'verifyAndSaveScore');
+  assert.equal(siblings.get(base + 16n).naming.nameEn, expected[1]);
+  byFunction.get(base).isShared = true;
+  assert.notEqual(checkNames(input).byFunction.get(base).naming.nameEn, expected[0]);
+});

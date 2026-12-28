@@ -90,6 +90,7 @@ function layoutCandidates(version) {
     {type:100,method:52,label:'24.2/24.3'},
     {type:96,method:52,label:'24.4'},
     {type:92,method:40,tokenAt:20,label:'24.5'},
+    {type:92,method:32,tokenAt:20,label:'24-92/32'},
   ];
   return [{type:100,method:56,label:'legacy'}];
 }
@@ -316,11 +317,55 @@ async function chooseLayoutAsync(ctx,candidates,budget,options={}){
   return parseLayoutAsync(ctx,best.layout,budget,options);
 }
 
+// IL2CPP-FIELDS (tests/metadata-engine-bindings.test.mjs). A corrupt second
+// fieldStart must not silently assign another class's fields to the first.
+// Publish only after validating the entire partition and all FieldDef tokens.
+function attachFields(ctx, res, budget) {
+  res.fields = [];
+  const table = ctx.pair('fields');
+  if (!table.size) return;
+  const supported = (ctx.version === 24 && res.typeSize === 92) ||
+    ([27, 29, 31].includes(ctx.version) && res.typeSize === 88);
+  const count = recordCount(table, 12);
+  if (!supported || count == null || res.classes.length !== res._counts.typeCount) {
+    res.warnings.push('フィールド定義の形式を確認できませんでした。');
+    return;
+  }
+  const { dv } = ctx, types = ctx.pair('typeDefinitions');
+  const stringAt = makeStringAt(ctx, budget);
+  const fields = [], byValue = new Map();
+  const invalid = () => res.warnings.push('フィールド定義と型の対応が不正です。');
+  budget.check(0, count, count * 192);
+  for (const cls of res.classes) {
+    budget.check(1);
+    const base = types.offset + cls.index * res.typeSize;
+    const type = dv.getInt32(base + 8, true);
+    if (type >= 0) byValue.set(type, byValue.has(type) ? null : cls.full);
+    const start = dv.getInt32(base + res.typeSize - 56, true);
+    const length = dv.getUint16(base + res.typeSize - 20, true);
+    if (!length) continue;
+    if (start !== fields.length || start + length > count) return void invalid();
+    for (let index = start; index < start + length; index++) {
+      budget.check(1);
+      const pos = table.offset + index * 12;
+      const name = stringAt(dv.getInt32(pos, true));
+      const typeIndex = dv.getInt32(pos + 4, true);
+      const token = dv.getUint32(pos + 8, true);
+      if (!name || typeIndex < 0 || (token >>> 24) !== 4 || !(token & 0xffffff)) return void invalid();
+      fields.push({ index, classIndex: cls.index, name, typeIndex, token });
+    }
+  }
+  if (fields.length !== count) return void invalid();
+  for (const field of fields) field.type = byValue.get(field.typeIndex) ?? null;
+  res.fields = fields;
+}
+
 function parseMetadataCommon(buffer,candidates,options={}){
   const byteLength=buffer?.byteLength ?? buffer?.length ?? 0;
   const budget=metadataBudget(options,byteLength);
   const ctx=headerContext(buffer),res=chooseLayout(ctx,candidates,budget);
   if(!res)throw new Error('メタデータのレコード構造を安全に判定できませんでした。');
+  attachFields(ctx, res, budget);
   res.parseBudget=budget.snapshot();
   delete res._layoutScore;delete res._counts;
   return {ctx,res};
@@ -331,6 +376,7 @@ async function parseMetadataCommonAsync(buffer,candidates,options={}){
   const budget=metadataBudget(options,byteLength);
   const ctx=headerContext(buffer),res=await chooseLayoutAsync(ctx,candidates,budget,options);
   if(!res)throw new Error('メタデータのレコード構造を安全に判定できませんでした。');
+  attachFields(ctx, res, budget);
   res.parseBudget=budget.snapshot();
   delete res._layoutScore;delete res._counts;
   return {ctx,res};
