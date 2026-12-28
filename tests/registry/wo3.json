@@ -323,6 +323,11 @@
       "path": "tests/wo3-structural-remediation.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wide-text-plausibility.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     }
   ]
 }

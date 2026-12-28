@@ -3518,10 +3518,28 @@ function u16InsertRange(ranges, s, e) {
   }
   ranges.splice(lo, 0, [s, e]);
 }
+// REG-WIDE-POINTER-TEXT: mirrors wide_script() and plausible_scripts() in
+// cpp/src/binary/string_scanner.cpp for the manual mode.
+const U16_SCRIPTS = [[0xc0, 0], [0x200, 1], [0x218, -1], [0x250, 1], [0x370, 0], [0x400, 2], [0x530, 4], [0x590, 8], [0x600, 16],
+  [0x700, 32], [0x750, -1], [0x780, 32], [0x900, -1], [0xe00, 64], [0xf00, 128], [0x10a0, -1], [0x1100, 256], [0x1200, 1024],
+  [0x1780, -1], [0x1800, 512], [0x1e00, -1], [0x1f00, 1], [0x2000, 2], [0x2c00, 0], [0x2e80, -1], [0x3130, 2048], [0x3190, 1024],
+  [0xa000, 2048], [0xac00, -1], [0xd7a4, 1024], [0xf900, -1], [0xfb00, 2048], [0xfb50, -1], [0xfe00, 32], [0xfe70, 0], [0xfeff, 32],
+  [0xff00, 0], [0xffa0, 2048], [0xffdd, 1024], [0xffe0, -1], [0xffe7, 0], [0xfffd, -1], [0xfffe, 0], [0x1f000, -1], [0x1fb00, 0],
+  [0x20000, -1], [0x32000, 2048], [0xe0100, -1], [0xe01f0, 0], [0x110000, -1]];
+function u16Script(cp) {
+  let lo = 0, hi = U16_SCRIPTS.length - 1;
+  while (lo < hi) { const mid = (lo + hi) >>> 1; if (cp < U16_SCRIPTS[mid][0]) hi = mid; else lo = mid + 1; }
+  return U16_SCRIPTS[lo][1];
+}
+function u16PlausibleScripts(scripts) {
+  if (scripts < 0) return false;
+  if (scripts & 2048) return !(scripts & ~(2048 | 1 | 2 | 4));
+  return !(scripts & (scripts - 1));
+}
 /** @param {any} bytes @param {any} [opts] */
 function scanUtf16Block(bytes, { minLength = 4, maxLength = MAX_STRING_CHARS, limit = STRINGS_LIMIT, utf16 = 'both', excludeRanges = null, interpreter = null, base = 0n } = {}) {
   if (!(bytes instanceof Uint8Array) || bytes.length < 4 || utf16 === false) return [];
-  const encodings = utf16 === 'le' || utf16 === 'utf16le' ? ['utf16le']
+  const encodings = utf16 === 'only' || utf16 === 'le' || utf16 === 'utf16le' ? ['utf16le']
     : (utf16 === 'be' || utf16 === 'utf16be' ? ['utf16be'] : ['utf16le', 'utf16be']);
   const excl = Array.isArray(excludeRanges) && excludeRanges.length
     ? [...excludeRanges].sort((a, b) => a[0] - b[0] || a[1] - b[1])
@@ -3531,7 +3549,7 @@ function scanUtf16Block(bytes, { minLength = 4, maxLength = MAX_STRING_CHARS, li
   const candidates = [];
   for (const encoding of encodings) {
     const be = encoding === 'utf16be';
-    for (let parity = 0; parity < 2; parity++) for (const [start, end] of windows) {
+    for (let parity = 0; parity < (utf16 === 'only' ? 1 : 2); parity++) for (const [start, end] of windows) {
       let p = start + ((parity - start) & 1);
       while (p + 1 < end) {
         if (excl) {
@@ -3544,20 +3562,21 @@ function scanUtf16Block(bytes, { minLength = 4, maxLength = MAX_STRING_CHARS, li
         const first = u16AtPacked(bytes, p, end, be);
         if (first < 0 || !u16PrintableCp(first >>> 3)) { p += 2; continue; }
         const s = p;
-        let q = p, chars = 0, asciiCount = 0, wrongEndianCount = 0;
+        let q = p, chars = 0, asciiCount = 0, wrongEndianCount = 0, scripts = 0;
         while (q + 1 < end && chars < maxLength) {
           const x = u16AtPacked(bytes, q, end, be);
           if (x < 0 || !u16PrintableCp(x >>> 3)) break;
           const cp = x >>> 3;
+          scripts |= u16Script(cp);
           if (cp < 0x100) asciiCount++;
           else if ((cp & 0xff) === 0 && (cp >>> 8) >= 0x20 && (cp >>> 8) <= 0x7e) wrongEndianCount++;
           q += x & 7;
           chars++;
         }
         const nullTerm = q + 1 < end && bytes[q] === 0 && bytes[q + 1] === 0;
-        const plausible = wrongEndianCount <= asciiCount && (asciiCount >= Math.min(chars, 2) || (nullTerm && chars >= Math.max(3, minLength)));
-        if (chars >= minLength && plausible && (!excl || !u16Overlaps(excl, s, q))) {
-          const score = wrongEndianCount > asciiCount ? 0 : (asciiCount * 2 >= chars ? 2 : 1);
+        const plausible = (wrongEndianCount <= asciiCount || 2 * wrongEndianCount < chars) && (asciiCount >= Math.min(chars, 2) || (nullTerm && chars >= Math.max(3, minLength)));
+        if (chars >= minLength && plausible && u16PlausibleScripts(scripts) && (!excl || !u16Overlaps(excl, s, q))) {
+          const score = asciiCount * 2 >= chars ? 2 : 1;
           candidates.push({ s, q, encoding, score });
         }
         p = Math.max(chars >= maxLength ? q : q + (q < end ? 2 : 0), p + 2);
@@ -3602,7 +3621,9 @@ async function scanStrings(msg) {
       ? globalThis.HexElfStringWindows.programStringWindow(region, offset, bytes)
       : bytes;
   };
-  return scanStringRegion(msg, region, read, scanProgress, filter);
+  // REG-USTRING (tests/wide-text-plausibility.test.mjs): `only` reads UTF-16LE alone.
+  const only = region.section === '__ustring' && msg.utf16 == null;
+  return scanStringRegion(only ? { ...msg, utf16:'only' } : msg, region, read, scanProgress, filter);
 }
 
 async function scanStringRegion({
@@ -3637,7 +3658,7 @@ async function scanStringRegion({
   let runDropped = 0;          // 表示budgetで保存できなかった run の残り bytes (#5381)
 
   const flush = () => {
-    if (runStart >= 0 && runBytes.length) {
+    if (utf16 !== 'only' && runStart >= 0 && runBytes.length) {
       // Keep the raw run's byte extent: the display text is a decoded,
       // control-escaped string whose .length is not an address span (#5698).
       const byteLength = runBytes.length + runDropped;
@@ -3701,7 +3722,7 @@ async function scanStringRegion({
       const active = filter && baseOff < filter.end && baseOff + i > filter.start ? filter : null;
       const u16 = scanUtf16Block(buf.subarray(0, i), {
         minLength: minLen, maxLength: MAX_STRING_CHARS, limit: cap - out.length,
-        utf16: utf16 ?? 'both', excludeRanges: utf8Ranges, interpreter: active, base: BigInt(baseOff),
+        utf16: utf16 ?? 'both', excludeRanges: utf16 === 'only' ? null : utf8Ranges, interpreter: active, base: BigInt(baseOff),
       });
       for (const hit of u16) {
         if (out.length >= cap) break;
