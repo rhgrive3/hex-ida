@@ -1425,6 +1425,7 @@ export class V6Workbench {
       xrefByFunc,
       vtablesByFunc,
       rmwCountByFunc,
+      sortedRmwVas: null,
       jumpTablesByFunc,
       callgraphByFunc,
       cxxClassByFunc,
@@ -1620,8 +1621,8 @@ export class V6Workbench {
   // function, sorted once per index. Scanning every hit for each of 174,698
   // functions froze the page for 21 s after the automatic overview.
   _sortedRmwVas(idx, textVaBig) {
-    const cached = this._rmwVas;
-    if (cached?.idx === idx && cached.textVa === textVaBig
+    const cached = idx.sortedRmwVas;
+    if (cached?.textVa === textVaBig
         && cached.length === idx.rmwHits.length + idx.x86RmwHits.length) return cached.vas;
     const vas = [];
     for (const hits of [idx.rmwHits, idx.x86RmwHits]) {
@@ -1636,7 +1637,8 @@ export class V6Workbench {
       }
     }
     vas.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    this._rmwVas = { idx, textVa: textVaBig, length: idx.rmwHits.length + idx.x86RmwHits.length, vas };
+    // Keep the cache on its owner so clearing or replacing the index also drops it.
+    idx.sortedRmwVas = { textVa: textVaBig, length: idx.rmwHits.length + idx.x86RmwHits.length, vas };
     return vas;
   }
 

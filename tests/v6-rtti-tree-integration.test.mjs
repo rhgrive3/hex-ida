@@ -436,3 +436,45 @@ describe('Track T6: V6Workbench, Search, Enrichment Narrator & Panels Index Inte
     assert.equal('showClassTree' in panelFacade, false, 'js/panels.js must not re-export showClassTree');
   });
 });
+
+it('RMW range cache is reused within one index and released on reset or replacement', () => {
+  const wb = new V6Workbench(null);
+  const start = 0x1000n;
+  const countAt = (textVa = start) => wb.getFunctionEnrichment(start, {
+    funcEnd: start + 8n, textVa,
+  }).wasmHints.rmwHitCount;
+  const prime = () => {
+    wb.ingestWasmAnalysis({ rmw: [{ off: 4 }], x86Rmw: [{ fnVa: start }] });
+    assert.equal(countAt(), 2);
+    return wb._wasmIndex;
+  };
+  const ownsCacheOnlyThroughIndex = () => assert.equal(wb._rmwVas, undefined,
+    'a binary-scoped index must not be retained by a second long-lived workbench field');
+
+  const first = prime();
+  ownsCacheOnlyThroughIndex();
+  const cached = first.sortedRmwVas;
+  assert.equal(countAt(), 2);
+  assert.strictEqual(first.sortedRmwVas, cached, 'same index/lookups do not sort a second time');
+  assert.equal(countAt(start + 8n), 1, 'offset hits are rebased when the text start changes');
+  assert.notStrictEqual(first.sortedRmwVas, cached);
+  wb.cancelAutoAnalysis({ resetState: false });
+  assert.strictEqual(wb._wasmIndex, first);
+  assert.equal(countAt(), 2);
+
+  wb.ingestWasmAnalysis({ rmw: [{ off: 24 }], x86Rmw: [{ fnVa: start }] });
+  ownsCacheOnlyThroughIndex();
+  assert.notStrictEqual(wb._wasmIndex, first);
+  assert.equal(wb._wasmIndex.sortedRmwVas, null);
+  assert.equal(countAt(), 1, 'same-size replacement must not reuse the old addresses');
+
+  wb.ingestWasmAnalysis(null);
+  assert.equal(wb._wasmIndex, null);
+  ownsCacheOnlyThroughIndex();
+  assert.equal(countAt(), 0);
+  prime();
+  wb.cancelAutoAnalysis({ resetState: true });
+  assert.equal(wb._wasmIndex, null);
+  ownsCacheOnlyThroughIndex();
+  assert.equal(countAt(), 0);
+});
