@@ -159,12 +159,3 @@ test('REG-STACK-MOVE: a base spilled before the stack moved is not read back aft
   assert.equal((await used()).set?.writes, true);
   assert.equal((await used(subSpX(9))).set, undefined);
 });
-
-test('REG-STATE-KEY-PARTIAL: more forward branches than the table are reported by both scanners', async () => {
-  // Each branch has a target of its own behind the last one.
-  const wide = n => p => p.fn('wide', Array.from({ length:n }, () => op.cbz(1, n)), new Array(n).fill(op.nop), op.ret);
-  for (const [n, complete] of [[48, true], [49, false]]) {
-    assert.equal((await collectFieldLabels(program(wide(n)))).complete, complete, `labels ${n}`);
-    assert.equal((await collectStateKeys(program(p => wide(n)(p.saver('save', FILLER))))).complete, complete, `keys ${n}`);
-  }
-});

@@ -463,13 +463,13 @@ test('REG-STATE-KEY-NOTE: Results says that the stored-value hints of the overvi
   const { installHardenedProductUI } = await import('../js/ui/product-hardened.js');
   const { createAnalysisSnapshot } = await import('../js/analysis/query/snapshot.js');
   const snapshot = createAnalysisSnapshot({ binaryId:'a' });
-  const show = async (notes) => {
+  const show = async (notes, rest = {}) => {
     let shown = '';
     await withDom(async (dom) => {
-      const empty = async () => ({ completeness:'complete', value:[], page:{ next:null }, status:{ hasReport:true, notes } });
       const app = {
         store:createStore({ fileInfo:{ name:'a.bin' }, regions:[] }), openSample:() => {},
-        analysisQueries:{ snapshot:async () => snapshot, claims:empty, strings:empty },
+        autoReport:{ report:{ goals:[], notes, ...rest } },
+        analysisQueries:{ snapshot:async () => snapshot },
       };
       installHardenedProductUI(app).router.navigate('/results');
       for (let i = 0; i < 10; ++i) await flushMicrotasks();
@@ -479,6 +479,8 @@ test('REG-STATE-KEY-NOTE: Results says that the stored-value hints of the overvi
   };
   const note = /保存値からの手がかりは一部のみ|Stored-value hints are partial/;
   assert.match(await show(['state-keys-partial']), note);
+  assert.match(await show(['state-keys-partial'], { truncated:true }), note, 'no result and a partial report');
+  assert.match(await show(['state-keys-partial'], { findings:[{ id:'a', title:'A', addr:16n, verdict:'supported' }] }), note, 'beside results');
   assert.doesNotMatch(await show([]), note);
 });
 

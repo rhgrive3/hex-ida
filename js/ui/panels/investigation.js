@@ -135,7 +135,8 @@ export function formatCandidateReason(reason) {
         : pick(`「${label}」の隣で使われる項目を書き換える（推定）`, `Changes the field used next to “${label}” (inferred)`);
     }
     case 'value-form':
-      return valueForm(d);
+      // The shared sentence continues "because …"; a list entry starts one.
+      return valueForm(d).replace(/^it ([a-z])/, (_, c) => c.toUpperCase());
     case 'countdown':
       return d.shared ? pick('全体で共有する残り時間を減らして0と比べる（用途は未確認）',
         'Counts a program-wide time down to zero (purpose unverified)') : reasonLabel(code);
@@ -868,7 +869,7 @@ export function showCandidates(app, goal, previousCount = null) {
           : pick('開ける関数候補はまだありません。別の言い方や英単語で試してください。', 'No navigable function candidates yet. Try different keywords.')));
       }
       const stored = storedValueNote(result.ranked?.notes);
-      if (stored) host.append(para(stored));
+      if (stored) host.append(el('p', 'hint', stored));
       return;
     }
     host.append(el('div', 'sec-title', pick('関数候補一覧', 'Ranked function candidates')));

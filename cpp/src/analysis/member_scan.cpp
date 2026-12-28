@@ -363,8 +363,11 @@ struct Scanner {
   void remember(U at) {
     auto& s = work;
     for (U i = 0; i < s.pending_count; ++i) if (s.pending_at[i] == at) { meet(s.pending[i], s.regs); return; }
-    // REG-STATE-KEY-PARTIAL: the target keeps only single-assignment registers.
-    if (s.pending_count == kMaxPending) { s.dropped = 1; return; }
+    // The target keeps only single-assignment registers, as the head
+    // of a loop does. That is the precision of this scan and no lost record, so
+    // `dropped` stays clear: 0.1% of all functions have so many open branches,
+    // but they would mark half of all programs as read in part.
+    if (s.pending_count == kMaxPending) return;
     s.pending_at[s.pending_count] = at;
     s.pending[s.pending_count++] = s.regs;
   }

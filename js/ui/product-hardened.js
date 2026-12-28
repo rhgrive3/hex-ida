@@ -819,19 +819,20 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         : text('解析結果は一部のみです。', 'These results are partial.');
       // REG-STATE-KEY-NOTE: a finished overview closes its sheet, so say it here.
       const stored = storedValueNote(result.notes);
-      const storedNote = stored ? h('p', 'ui-partial-note', stored) : null;
       if (!claims.length) {
+        // Inside the empty state: beside it, a third child breaks the two-column grid.
+        const withStored = (state) => { if (stored) state.append(h('p', 'ui-hint', stored)); return state; };
         const run = uiButton(result.hasReport ? text('再解析', 'Run again') : text('自動解析を実行する', 'Run automatic analysis'),
           { cls:'ui-primary-action', onClick:() => runAutomaticAnalysis(app, router) });
         const index = indexSummary(app);
         disposables.push(index);
         if (result.completeness !== 'complete') {
-          host.replaceChildren(index.root, emptyState(text('結果を確認できませんでした', 'No results available'),
-            partialNote, run));
+          host.replaceChildren(index.root, withStored(emptyState(text('結果を確認できませんでした', 'No results available'),
+            partialNote, run)));
         } else if (result.hasReport) {
-          host.replaceChildren(emptyState(text('該当する結果はありません', 'No matches'),
+          host.replaceChildren(withStored(emptyState(text('該当する結果はありません', 'No matches'),
             text('別の名前や数値を検索できます。', 'Try a different name or value.'),
-            uiButton(text('調べる', 'Investigate'), { cls:'ui-primary-action', onClick:() => router.navigate('/investigate') })), ...(storedNote ? [storedNote] : []), index.root);
+            uiButton(text('調べる', 'Investigate'), { cls:'ui-primary-action', onClick:() => router.navigate('/investigate') }))), index.root);
         } else {
           host.replaceChildren(emptyState(
             text('目的別の解析', 'Goal analysis'),
@@ -965,6 +966,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         }));
         host.append(notice);
       }
+      if (stored) host.append(h('p', 'ui-partial-note', stored));
       for (const [key, label] of reportSections(text)) {
         const items = groups[key];
         if (!items.length) continue;
@@ -975,7 +977,6 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         });
         host.append(more);
       }
-      if (storedNote) host.append(storedNote);
       host.append(index.root);
     } catch (error) {
       if (!disposed && !signal?.aborted) {
