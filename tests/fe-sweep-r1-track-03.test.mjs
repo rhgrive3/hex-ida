@@ -557,7 +557,7 @@ const waitFor = async (get, message) => {
 
 const MiB = 1024 * 1024;
 
-function openStrings(doc, sizes, strings, q = '', currentSnapshot = null) {
+function openStrings(doc, sizes, strings, q = '', currentSnapshot = null, extra = {}) {
   const appEl = doc.createElement('div');
   appEl.id = 'app';
   const host = doc.createElement('main');
@@ -572,7 +572,8 @@ function openStrings(doc, sizes, strings, q = '', currentSnapshot = null) {
   const route = new AbortController();
   const signals = new Set();
   const app = {
-    store:{ get:key => fixture[key] },
+    ...extra,
+    store:{ get:key => fixture[key] ?? extra.fixture?.[key] },
     backend:{ gen:1, strings },
     analysisQueries:{ async snapshot({ signal }) { signals.add(signal); return currentSnapshot?.() ?? snapshot; } },
   };
@@ -651,6 +652,26 @@ test('REG-STRINGS-DRAIN: one click covers 15 regions and repeated clicks cannot 
       assert.match(host.textContent, /region-14/);
       assert.equal(host.querySelector('.ui-status-action'), null);
     } finally { view.dispose(); }
+  });
+});
+
+test('REG-STRINGS-OPEN: with the engine the first rows show at once and the rest follows without a press', async () => {
+  await withFakeEnv(async ({ doc }) => {
+    let release;
+    const rest = new Promise(resolve => { release = resolve; });
+    const { host, view, signals } = openStrings(doc, Array(15).fill(MiB), async ({ regionId, maxBytes }) => {
+      if (Number(regionId) >= 4) await rest;
+      return { complete:true, scannedBytes:maxBytes, results:[{ addr:BigInt((Number(regionId) + 1) * MiB), text:'row-' + regionId }] };
+    }, '', null, { engineOnly:true, fixture:{ architecture:'arm64e' } });
+    try {
+      await waitFor(() => host.querySelector('.ui-status-action'), 'the first rows wait for the whole file');
+      assert.match(host.textContent, /row-0/);
+      assert.equal(host.querySelector('.ui-complete-note'), null);
+      release();
+      await waitFor(() => host.querySelector('.ui-complete-note'), 'the scan still needs a press');
+      assert.match(host.textContent, /row-14/);
+      assert.equal(signals.size, 2, 'one initial query and one continuation');
+    } finally { release(); view.dispose(); }
   });
 });
 

@@ -8,6 +8,7 @@ import { createProductSurfaceQueries, isUnmappedFileRegion, unmappedStringFileOf
 import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner, functionTabPath } from './registry.js';
 import { h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, tabRail, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText } from './primitives.js';
 import { addrHex } from '../format.js';
+import { engineRequired } from '../core/hex-engine-bridge.js';
 import { menu, toast } from '../ui.js';
 
 import { indexRowHeight } from './dense-rows.js';
@@ -1124,7 +1125,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
     return row;
   };
 
-  const run = async (continueFrom = null) => {
+  const run = async (continueFrom = null, quiet = false) => {
     if (disposed || signalOf(meta)?.aborted) return;
     queryController?.abort('query-replaced');
     if (!app.store?.get?.('fileInfo')) {
@@ -1142,12 +1143,13 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
     const filter = { text:search.value.trim() };
     // T3-17: a failed/slow replacement must not leave a detached results list
     // observing the old DOM. See tests/fe-sweep-r1-track-03.test.mjs.
-    virtual?.dispose(); virtual = null;
-    host.replaceChildren(scanStatus(loadingState(text('文字列を検索しています…', 'Searching string artifact…'))));
+    if (!quiet) { virtual?.dispose(); virtual = null; }
+    if (!quiet) host.replaceChildren(scanStatus(loadingState(text('文字列を検索しています…', 'Searching string artifact…'))));
     try {
       const loadOpts = continueFrom ? { signal, continueScan:true } : { signal };
       const result = await withCurrentSnapshot(queries, signal, (snapshot) => loadCanonicalStrings(queries, snapshot, filter, loadOpts, continueFrom?.cursor));
       if (disposed || signal.aborted) return;
+      if (quiet) { pendingVirtualState ??= virtual?.getState?.() ?? null; virtual?.dispose(); virtual = null; }
       const items = result.value || [];
       const scanned = Number(result.status?.scannedRegions || 0);
       const total = Number(result.status?.totalRegions || 0);
@@ -1245,8 +1247,14 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       nodes.push(indexColumns('strings'), virtual.root);
       host.replaceChildren(...nodes);
       if (pendingVirtualState) { virtual.restoreState(pendingVirtualState); pendingVirtualState = null; }
+      // REG-STRINGS-OPEN (tests/fe-sweep-r1-track-03.test.mjs): the list of a
+      // 44 MB app stopped at 1/15 regions until a press, and the engine needs
+      // one second for the rest. Show the first rows, then finish behind them.
+      if (!continueFrom && result.completeness !== 'complete' && result.status?.canContinue !== false && engineRequired(app)) {
+        void run(result.status, true);
+      }
     } catch (error) {
-      if (!signal.aborted && !disposed) {
+      if (!signal.aborted && !disposed && !(quiet && virtual)) {
         if (isBinaryUnboundError(error) || !app.store?.get?.('fileInfo')) host.replaceChildren(renderBinaryUnboundCard(app));
         else host.replaceChildren(errorState(text('文字列を検索できませんでした', 'Could not search strings'), String(error?.message || error)));
       }
