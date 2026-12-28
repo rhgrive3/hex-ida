@@ -596,3 +596,30 @@ it('REG-TINY-SPANS: coalesce adjacent selected bytes while preserving gaps, over
   assert.deepEqual([...result.byAddress],[...reference.byAddress]);
   assert.deepEqual(result.counts,reference.counts);
 });
+
+it('REG-BODY-ACTION: require same-field, same-width ARM64 argument updates in both engines', () => {
+  const ret = 0xd65f03c0;
+  const cases = [
+    ['field-add', 0xb9400808, 0x0b010108, 0xb9000808, ret],
+    ['field-add', 0xf9400408, 0x8b080029, 0xf9000409, ret], // arg + field, distinct destination
+    ['field-sub', 0xf9400408, 0xcb010108, 0xf9000408, ret],
+    ['tiny', 0xf9400408, 0xcb080028, 0xf9000408, ret], // arg - field
+    ['tiny', 0xb9400808, 0x0b010108, 0xb9000c08, ret], // other displacement
+    ['tiny', 0xb9400808, 0x0b010108, 0xb9000848, ret], // other base
+    ['tiny', 0xb9400808, 0x0b010108, 0xb9000809, ret], // unrelated stored register
+    ['tiny', 0xb9400808, 0x0b010128, 0xb9000808, ret], // unrelated input
+    ['tiny', 0xb9400808, 0x0b010508, 0xb9000808, ret], // shifted operand
+    ['tiny', 0xb9400808, 0x8b010108, 0xb9000808, ret], // mixed arithmetic width
+    ['tiny', 0xb9400808, 0x0b010108, 0xf9000808, ret], // mixed store width
+    ['tiny', 0xb9400008, 0x0b010108, 0xb9000008, ret], // vptr position
+    ['tiny', 0xb9400808, 0x0b010108, 0xb9000808, 0xd65f0200], // ret x16
+  ];
+  const codeBytes = arm64Bytes(cases.flatMap(row => row.slice(1)));
+  const functions = cases.map((_, i) => ({ addr: BigInt(i * 16), size: 16 }));
+  for (const autoWasm of [false, true]) {
+    const { byAddress, counts } = classifyTinyFunctions({ functions, codeBytes, textVa: 0n, arch: 'arm64', autoWasm });
+    assert.deepEqual([...byAddress.values()].map(row => row.kind), cases.map(row => row[0]));
+    assert.equal(counts.total, cases.length);
+    assert.equal(counts.otherTiny, cases.length);
+  }
+});

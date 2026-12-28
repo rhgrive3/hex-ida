@@ -120,6 +120,42 @@ if (process.argv[3]) {
   assert.equal(new Set(coinNames.values()).size, coinNames.size);
   console.log('bainary-test Coin', coinNames.size, 'distinct virtual function labels');
 
+  // REG-BODY-ACTION. Derive ranges from all starts, including non-virtual
+  // methods, so a missing boundary cannot borrow the next method's body.
+  const { normalizeFunctions } = await import('../js/analysis/wasm-xref-linker.js');
+  const { classifyTinyFunctions } = await import('../js/analysis/tiny-func-classifier.js');
+  const { autoTree } = await import('../js/analysis/auto-tree-wasm.js');
+  const text = image.sections.find(s => s.name === '__text');
+  const functions = normalizeFunctions(symbols, text.address + text.fileSize);
+  const codeBytes = bytes.subarray(Number(text.fileOffset), Number(text.fileOffset + text.fileSize));
+  const expected = new Map([
+    ['Coin_Abstruct_vfunc_11', 'getCoinField_Abstruct_v11'],
+    ['Coin_CountOnly_vfunc_9', 'returnImmediately_Coin_CountOnly_v9'],
+  ]);
+  for (const autoWasm of process.env.HEX_ENGINE === 'js' ? [false] : [false, true]) {
+    const tinyFunctions = classifyTinyFunctions({ autoWasm, functions, codeBytes, textVa: text.address, arch: image.arch });
+    const inferred = buildSemanticNames({ autoWasm, autoTree, cxxRtti: rtti, tinyFunctions }).byFunction;
+    const changed = new Map();
+    const labels = new Set();
+    for (const [va, before] of coinNames) {
+      const after = inferred.get(va).naming.nameEn;
+      labels.add(after);
+      if (before !== after) changed.set(before, after);
+    }
+    assert.deepEqual(changed, expected);
+    assert.equal(labels.size, coinNames.size);
+    const counts = new Map();
+    for (const [va, card] of inferred) {
+      if (cards.get(va)?.naming.nameEn === card.naming.nameEn) continue;
+      const kind = tinyFunctions.byAddress.get(va)?.kind;
+      assert.ok(kind && card.naming.reasons.some(reason => reason.startsWith('関数本体')));
+      counts.set(kind, (counts.get(kind) ?? 0) + 1);
+    }
+    assert.deepEqual(Object.fromEntries(counts), { getter: 1736, setter: 970, 'const-ret': 908, 'ret-only': 4396 });
+    console.log('bainary-test Coin body labels', autoWasm ? 'WASM' : 'JS', [...changed.values()]);
+    console.log('bainary-test body labels across all recovered classes', Object.fromEntries(counts));
+  }
+
   const report = inferCocos2d(rtti.classes, strings);
   assert.equal(report.version, '2.2.6');
   assert.deepEqual(report.paths, ['2.2.6']);

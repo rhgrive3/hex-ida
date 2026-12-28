@@ -1819,7 +1819,7 @@ function* semanticSteps(o, env) {
         if (mode === 2) classes[ownerId].naming = naming;
       }
       const slot = decision & (1 << 21) ? null : rec?.slot ?? null;
-      byFunction._superSet(va, new view.Card(va, owner, path, slot, details, naming, rec?.slotOwner));
+      byFunction._superSet(va, new view.Card(va, owner, path, slot, details, naming, rec?.slotOwner, env.bodies));
     }
     yield;
   }

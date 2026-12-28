@@ -480,3 +480,25 @@ test('REG-VTABLE-RESIDENT: scan cursor owns split offsets and validates every sp
     assert.equal(run(1),-1);
   } finally { ex.hex_engine_scratch_reset(); }
 });
+
+test('REG-BODY-ACTION: structural analysis connects a bounded method to the RTTI card', async () => {
+  const { autoStructure } = await import('../js/analysis/auto-structure-wasm.js');
+  const { autoTree } = await import('../js/analysis/auto-tree-wasm.js');
+  const { autoXref } = await import('../js/analysis/auto-xref-wasm.js');
+  const { autoObjc } = await import('../js/analysis/auto-objc-wasm.js');
+  const syn = buildSyntheticCppImage();
+  const { fn2 } = syn.addrs;
+  const body = new DataView(syn.codeBytes.buffer, syn.codeBytes.byteOffset + Number(fn2 - syn.textVa), 16);
+  body.setUint32(4, 0x0b010129, true); // add w9, w9, w1
+  const opts = {
+    ...syn, arch: 'arm64', autoWasm: true, autoTree, autoStructure, autoXref, autoObjc,
+    dataSections: [{ name: '__DATA_CONST.__const', bytes: syn.dataBytes, va: syn.dataVa }],
+  };
+  // A matching prefix within a larger range is insufficient.
+  const before = runWasmStructuralAnalysis(opts);
+  assert.notEqual(before.semanticNames.byFunction.get(fn2).naming.nameEn, 'addToWalletField_Coin_v2');
+  const functions = syn.functions.map(f => f.start === fn2 ? { ...f, end: fn2 + 16n } : f);
+  const after = runWasmStructuralAnalysis({ ...opts, functions });
+  assert.equal(after.tinyFunctions.byAddress.get(fn2).kind, 'field-add');
+  assert.equal(after.semanticNames.byFunction.get(fn2).naming.nameEn, 'addToWalletField_Coin_v2');
+});

@@ -1571,6 +1571,7 @@ export function* wasmStructuralSteps(opts = {}) {
       const names = yield* buildSemanticNamesSteps({
         autoWasm: o.autoWasm, autoTree: o.autoTree,
         virtualTree: out.virtualTree,
+        tinyFunctions: out.tinyFunctions,
         unifiedMetadata: out.unifiedMetadata,
         cxxRtti: out.cxxRtti,
         xrefLinks: out.xrefLinks,
