@@ -35,6 +35,7 @@ export const op = {
   fsub:(d, n, m) => (0x1e203800 | m << 16 | n << 5 | d) >>> 0,
   fcmp0:(n) => (0x1e202008 | n << 5) >>> 0,
   bl:(name) => (at, address) => (0x94000000 | Number((address(name) - at) >> 2n) & 0x03ffffff) >>> 0,
+  cbz:(t, words) => (0xb4000000 | words << 5 | t) >>> 0,
   ret:0xd65f03c0, nop:0xd503201f,
 };
 

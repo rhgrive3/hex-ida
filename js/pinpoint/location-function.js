@@ -1378,7 +1378,7 @@ function buildFunctionCandidate(c, goal, o) {
     // 元の配点を 0..1 の濃さに直す（配点の最大で割る）
     const strength = Math.max(0.2, Math.min(1, Math.abs(r.points) / 25));
     const detailObj = code === 'fn-string-ref' && r.detail?.text ? { ...r.detail, sourceKey: `string:${r.detail.text}` } : r.detail;
-    ev.push(evidence(code, strength, detailObj, code === 'fn-state-key' && r.detail?.lr > 1 ? r.detail.lr : undefined));
+    ev.push(evidence(code, strength, detailObj));
   }
 
   /*

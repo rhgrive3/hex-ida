@@ -56,6 +56,10 @@ async function measure({ targets, limit, overview }) {
     const i = (list || []).findIndex(c => c.addr != null && BigInt(c.addr) === addr);
     return i < 0 ? null : i + 1;
   };
+  // The overview runs first, as it does for a user who just opened the file.
+  const overviewStarted = performance.now();
+  const report = overview ? (await attempt(() => service.overview({}))).report : null;
+  const overviewMs = Math.round(performance.now() - overviewStarted);
   const rows = [];
   for (const target of targets) {
     const fn = app.symbols.functionStartAt(BigInt(target.vmAddress));
@@ -71,15 +75,13 @@ async function measure({ targets, limit, overview }) {
     });
   }
   let automatic = null;
-  if (overview) {
-    const started = performance.now();
-    const { report } = await attempt(() => service.overview({}));
+  if (report) {
     const best = new Map();
     for (const row of rows) for (const g of report.goals) {
       const rank = position(g.candidates, BigInt(row.function));
       if (rank && (!best.has(row.id) || rank < best.get(row.id).rank || g.goal.id === row.goal)) best.set(row.id, { goal:g.goal.id, rank });
     }
-    automatic = { ms:Math.round(performance.now() - started), rows:rows.map(row => ({ id:row.id, ...(best.get(row.id) || { goal:null, rank:null }) })),
+    automatic = { ms:overviewMs, rows:rows.map(row => ({ id:row.id, ...(best.get(row.id) || { goal:null, rank:null }) })),
       pinned:report.pinned.map(p => ({ goal:p.goal?.id ?? null, kind:p.kind, verdict:p.verdict, top:hex(p.top?.addr) })) };
   }
   return { rows, automatic };

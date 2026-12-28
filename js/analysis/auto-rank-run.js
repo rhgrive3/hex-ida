@@ -355,7 +355,7 @@ function collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, kind
       const c = machine.candidate(use.addr, use.site);
       events.push({c, input:[c.id, 5, 0, m.score, use.points], code:'state-key',
         detail:{key, term:m.term, site:use.site, writes:use.writes, updates:use.updates,
-          serializer:use.serializer, named:use.named, writers:use.writers, lr:use.lr}});
+          serializer:use.serializer, named:use.named, writers:use.writers}});
     }
   }
   for (const e of machine.execute(stage.evidence, events).emitted) {
@@ -365,10 +365,7 @@ function collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, kind
     }
     addReason(e.c, e.code, e.out[0], e.detail, kind, e.out[1]);
   }
-  for (const [c,e] of stateRows) {
-    // A partial name match cannot carry the exclusivity ratio of an exact one.
-    addReason(c, e.code, Math.round(e.out[2]), e.out[1] ? e.detail : {...e.detail, lr:0}, kind);
-  }
+  for (const [c,e] of stateRows) addReason(c, e.code, Math.round(e.out[2]), e.detail, kind);
   return labels;
 }
 

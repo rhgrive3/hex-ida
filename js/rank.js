@@ -1814,9 +1814,7 @@ function addStateEvidence({ goal, stateKeys, countdowns, region, candidate, byAd
       const points = use.points * Math.min(1, m.score);
       if (!inside(use.addr) || points <= (best.get(use.addr)?.points ?? 0)) continue;
       best.set(use.addr, { points, detail:{ key:item.key, term:m.term, site:use.site,
-        writes:use.writes, updates:use.updates, serializer:use.serializer, named:use.named, writers:use.writers,
-        // A partial name match cannot carry the exclusivity ratio of an exact one.
-        lr:m.score >= 0.9 ? use.lr : 0 } });
+        writes:use.writes, updates:use.updates, serializer:use.serializer, named:use.named, writers:use.writers } });
     }
   }
   for (const [addr, { points, detail }] of best) {

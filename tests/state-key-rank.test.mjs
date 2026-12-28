@@ -1,10 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { autoAnalyze } from '../js/auto.js';
 import { compileGoal } from '../js/goalc.js';
 import { goalFromPreset } from '../js/goals.js';
 import { rankCandidates } from '../js/rank.js';
-import { VERDICT, decide, evidence, fuse } from '../js/evidence.js';
+import { VERDICT, evidence, fuse } from '../js/evidence.js';
 import { pinpointFunction } from '../js/pinpoint.js';
 import { proofText, reasonText } from '../js/narrate.js';
 import { formatCandidateReason } from '../js/ui/panels/investigation.js';
@@ -15,7 +14,7 @@ import { FILLER, Program, helper } from './helpers/state-key-program.mjs';
 
 const base = 0x100000000n, at = i => base + BigInt(i * 64);
 const use = (i, points, extra = {}) => ({ addr:at(i), site:at(i) + 4n, points, writes:points > 10, updates:points > 50,
-  serializer:points === 8, named:points > 10 ? 1 : 0, writers:1, lr:points > 40 ? 500 : 0, ...extra });
+  serializer:points === 8, named:points > 10 ? 1 : 0, writers:1, ...extra });
 function world(names) {
   const addrs = names.map((_, i) => at(i));
   const index = a => addrs.indexOf(a);
@@ -105,55 +104,19 @@ test('REG-STATE-KEY-PRIORITY: static key evidence does not take the shared check
   assert.deepEqual(order([entry('a', [10, 0]), entry('b', [20, 0])]), ['b', 'a']);
 });
 
-test('state keys reach the pinpoint verdict but never settle it on their own', async () => {
+test('state keys reach the pinpoint evidence as an inference that cannot name the value', async () => {
   const w = world(['sub_0', 'sub_40', 'sub_80']), goal = goalFromPreset('score');
-  const stateKeys = { complete:true, items:[{ key:'score', uses:[use(1, 56, { lr:5e4 }), use(2, 6)] }] };
+  const stateKeys = { complete:true, items:[{ key:'score', uses:[use(1, 56), use(2, 6)] }] };
   const ranked = rank(goal, w, { stateKeys }).candidates;
-  const pin = await pinpointFunction({ goal, ranked, ...w, functionCount:200000 });
+  const pin = await pinpointFunction({ goal, ranked, ...w, functionCount:3 });
   assert.equal(pin.candidates[0].addr, at(1));
-  assert.ok(pin.candidates[0].evidence.some(e => e.code === 'fn-state-key' && e.lr === 5e4));
-  assert.ok(![VERDICT.LIKELY, VERDICT.CONFIRMED].includes(pin.verdict), pin.verdict);
-  // Even in a small program with every other hint, one source is not proof.
-  const fusion = fuse([evidence('fn-state-key', 1, null, 1e5), evidence('fn-store-observed'), evidence('fn-numeric'),
-    evidence('fn-field-rmw-clamped')], { candidates:20 });
-  assert.ok(![VERDICT.LIKELY, VERDICT.CONFIRMED].includes(decide([{ fusion }]).verdict));
-  // A countdown says how, not what.
-  assert.equal(fuse([evidence('fn-countdown')], { candidates:20 }).identifying, 0);
-});
-
-test('REG-STATE-KEY-LR: a partial key match cannot claim the exclusivity of an exact one', () => {
-  const w = world(['sub_0', 'sub_40']);
-  const reason = (key, autoWasm) => {
-    const stateKeys = { complete:true, items:[{ key, uses:[use(1, 56)] }] };
-    return rank(goalFromPreset('level'), w, { stateKeys, autoWasm }).candidates[0].reasons.find(r => r.code === 'state-key');
-  };
-  for (const autoWasm of [false, true]) {
-    assert.equal(reason('exp', autoWasm).detail.lr, 500);
-    const partial = reason('rank', autoWasm);
-    assert.ok(partial.points < 56, String(partial.points));
-    assert.equal(partial.detail.lr, 0);
+  assert.ok(pin.candidates[0].evidence.some(e => e.code === 'fn-state-key'));
+  // However small the program, the key alone settles nothing.
+  assert.equal(pin.verdict, VERDICT.NONE);
+  for (const code of ['fn-state-key', 'fn-countdown']) {
+    assert.equal(evidence(code).kind, 'inference');
+    assert.equal(fuse([evidence(code)], { candidates:20 }).identifying, 0);
   }
-});
-
-test('REG-STATE-KEY-VERIFY: the writer is opened even after other goals spent the shared checks', async () => {
-  const words = ['network request', 'crypto key', 'item', 'save data', 'attack', 'damage', 'speed', 'purchase', 'login'];
-  const names = words.flatMap(word => Array.from({ length:14 }, (_, i) => `${word.replace(/ (.)/, (_, c) => c.toUpperCase())}${i}`));
-  names.push('sub_writer');
-  const w = world(names), writer = at(names.length - 1);
-  const stateKeys = { complete:true, items:[{ key:'medal', uses:[use(names.length - 1, 56, { lr:5e4 })] }] };
-  const run = async keys => {
-    const opened = new Set();
-    const report = await autoAnalyze({ ...w, stateKeys:keys, shapes:new Map(), deepLimit:0,
-      analyze:async a => { opened.add(a); return null; } });
-    return { opened, report };
-  };
-  const { opened, report } = await run(stateKeys);
-  assert.ok(opened.has(writer));
-  assert.equal(report.goals.find(g => g.goal.id === 'medal').best.addr, writer);
-  const plain = await run(null);
-  assert.ok(plain.opened.size >= 48, `the other goals exhaust the shared limit (${plain.opened.size})`);
-  assert.ok(opened.size <= plain.opened.size + 4, `${opened.size} <= ${plain.opened.size} + 4`);
-  for (const a of plain.opened) assert.ok(opened.has(a), 'no other check is lost');
 });
 
 test('the reasons are described without claiming a verified meaning', () => {

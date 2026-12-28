@@ -24,8 +24,8 @@ struct Bind {
   uint8_t text[40];
 };
 struct Item { U row, cell; };
-struct Row { U function, site, cell, flags; double points; U named, writers; double lr; };
-static_assert(sizeof(Bind) == 72 && sizeof(Item) == 8 && sizeof(Row) == 40);
+struct Row { U function, site, cell, flags; double points; U named, writers; };
+static_assert(sizeof(Bind) == 72 && sizeof(Item) == 8 && sizeof(Row) == 32);
 
 inline bool same_text(const Bind& a, const Bind& b) {
   if (a.length != b.length) return false;
@@ -93,8 +93,6 @@ int32_t select(Bind* rows, U n, Item* items) {
   return static_cast<int32_t>(count);
 }
 
-constexpr double kNamesTheGoal = 0.25;  // evidence.js NAMES_THE_GOAL
-
 // The function that changes a named value is a better answer than the code
 // that prints or saves it. A reader-writer has to stay ahead of a screen that
 // merely shows two matching labels in a matching class (20+12+18+5 points).
@@ -106,11 +104,8 @@ constexpr double kNamesTheGoal = 0.25;  // evidence.js NAMES_THE_GOAL
 //   they are not state and give no evidence at all.
 // REG-STATE-KEY-COMMON: "count" next to one scratch global written by 39
 //   functions does not single out any of them. Divide by the writers.
-inline bool dedicated(const Row& r) {
-  return (r.flags & (Write | Serializer | Reset)) == Write && r.named <= 3;
-}
-// `seen` and `writers` are caller-owned scratch, one entry per cell.
-int32_t weigh(Row* rows, U n, U* seen, U* total, U cells, U functions) {
+// `seen` and `total` (writers) are caller-owned scratch, one entry per cell.
+int32_t weigh(Row* rows, U n, U* seen, U* total, U cells) {
   for (U i = 0; i < cells; ++i) seen[i] = total[i] = 0;
   for (U i = 0; i < n; ++i) {
     const auto& r = rows[i];
@@ -127,8 +122,6 @@ int32_t weigh(Row* rows, U n, U* seen, U* total, U cells, U functions) {
     }
     for (; first < last; ++first) rows[first].named = named;
   }
-  for (U i = 0; i < cells; ++i) seen[i] = 0;                  // now: dedicated writers
-  for (U i = 0; i < n; ++i) if (dedicated(rows[i])) ++seen[rows[i].cell];
   for (U i = 0; i < n; ++i) {
     auto& r = rows[i];
     const U writers = total[r.cell], named = r.named;
@@ -140,28 +133,19 @@ int32_t weigh(Row* rows, U n, U* seen, U* total, U cells, U functions) {
     else if (r.flags & Serializer) r.points = 8;
     else if (r.flags & Write) r.points = share * (updates ? 56 : r.flags & Reset ? 18 : 44);
     else r.points = writers > 3 ? 0 : r.flags & Escapes ? 10 : 6;
-    // Likelihood ratio for the pinpoint fusion, on the scale the exclusive
-    // labels use there: narrowing N functions to k, discounted for the
-    // chance that the key names something else. Only a store identifies.
-    r.lr = 0;
-    if (dedicated(r) && writers <= 3) {
-      const double lr = kNamesTheGoal * functions / seen[r.cell];
-      r.lr = lr < 1 ? 1 : lr > 1e5 ? 1e5 : lr;
-    }
   }
   return static_cast<int32_t>(n);
 }
 }  // namespace
 
 extern "C" {
-// op 0: n Bind rows grouped by ascending function, then room for n Items.
-// Returns accepted unique key/cell items. op 1: n Row, `cells` distinct cells;
-// op 0 chooses unambiguous keys, op 1 weighs accesses. `functions` is the
-// program's function count. Op 1 fills points, lr, the number of named cells
-// the function stores to and the number of functions writing the cell.
+// op 0 chooses unambiguous keys: n Bind rows grouped by ascending function,
+// then room for n Items. Returns the accepted unique key/cell items.
+// op 1 weighs accesses: n Rows grouped by ascending function, then two words
+// per cell. Fills points, the number of named cells the function stores to and
+// the number of functions writing the cell.
 HEX_WASM_EXPORT("hex_state_key_rank")
-int32_t hex_state_key_rank(uint8_t* data, uint32_t size, uint32_t op, uint32_t n, uint32_t cells,
-                           uint32_t functions) {
+int32_t hex_state_key_rank(uint8_t* data, uint32_t size, uint32_t op, uint32_t n, uint32_t cells) {
   if (!data || (reinterpret_cast<uintptr_t>(data) & 7) || !n || n > 65536) return -1;
   if (op == 0) {
     if (size != n * (sizeof(Bind) + sizeof(Item))) return -1;
@@ -169,6 +153,6 @@ int32_t hex_state_key_rank(uint8_t* data, uint32_t size, uint32_t op, uint32_t n
   }
   if (op != 1 || cells > kMaxCells || size != n * sizeof(Row) + cells * 8) return -1;
   auto* scratch = reinterpret_cast<U*>(data + n * sizeof(Row));
-  return weigh(reinterpret_cast<Row*>(data), n, scratch, scratch + cells, cells, functions);
+  return weigh(reinterpret_cast<Row*>(data), n, scratch, scratch + cells, cells);
 }
 }

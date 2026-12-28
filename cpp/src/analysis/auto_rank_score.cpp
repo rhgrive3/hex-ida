@@ -296,10 +296,9 @@ double vote(State& c,double* x) {
   // add up past the function that computes the score, so keep the maximum.
   // `base` is free until Seeds assigns it.
   if(kind==StateKey) {
-    const double match=x[3]<1?x[3]:1, points=match*x[4], gain=points-c.base;
+    const double points=(x[3]<1?x[3]:1)*x[4], gain=points-c.base;
     if(!(gain>0)) return 0;
     c.base=points;
-    x[6]=match>=0.9;                    // evidence.js EXCLUSIVE_MIN_SCORE
     x[7]=points;
     return add(c,gain);
   }

@@ -336,7 +336,7 @@ export function autoFunctions(o, goal, ranked) {
       for (const {r} of batch(mode.reasons,rows,[rawTotal,0,1]).selected) {
         const detail=sources[r[4]][r[6]].detail;
         const value=r[2]===1 && detail?.text ? {...detail,sourceKey:'string:'+detail.text} : detail;
-        reasons[r[4]].push(evidence(outputs[r[2]],r[3],value,r[2]===11 && detail?.lr>1 ? detail.lr : undefined));
+        reasons[r[4]].push(evidence(outputs[r[2]],r[3],value));
       }
       rows=[];
     }

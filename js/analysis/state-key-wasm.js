@@ -192,7 +192,7 @@ export class StateKeyScan {
         view.setUint32(at + 24, row.text.length, true);
         new Uint8Array(buffer, ptr + at + 32, MAX_KEY).set(row.text);
       });
-      const count = rank(ptr, n * 80, 0, n, 0, 0);
+      const count = rank(ptr, n * 80, 0, n, 0);
       if (count < 0 || count > n) return null;
       const out = [];
       for (let i = 0; i < count; ++i) {
@@ -216,21 +216,20 @@ export class StateKeyScan {
   // One batch: writer counts need every access of a cell at once.
   weigh(rows, cells) {
     if (!rows.length) return true;
-    const bytes = rows.length * 40 + cells * 8;
+    const bytes = rows.length * 32 + cells * 8;
     return this.batch('state_key_rank', 'hex_state_key_rank', bytes, (rank, buffer, ptr) => {
       const view = new DataView(buffer, ptr, bytes);
       rows.forEach((row, i) => {
-        view.setUint32(i * 40, row.function, true);
-        view.setUint32(i * 40 + 4, row.site, true);
-        view.setUint32(i * 40 + 8, row.cell, true);
-        view.setUint32(i * 40 + 12, row.flags, true);
+        view.setUint32(i * 32, row.function, true);
+        view.setUint32(i * 32 + 4, row.site, true);
+        view.setUint32(i * 32 + 8, row.cell, true);
+        view.setUint32(i * 32 + 12, row.flags, true);
       });
-      if (rank(ptr, bytes, 1, rows.length, cells, this.starts.length) !== rows.length) return null;
+      if (rank(ptr, bytes, 1, rows.length, cells) !== rows.length) return null;
       rows.forEach((row, i) => {
-        row.points = view.getFloat64(i * 40 + 16, true);
-        row.named = view.getUint32(i * 40 + 24, true);
-        row.writers = view.getUint32(i * 40 + 28, true);
-        row.lr = view.getFloat64(i * 40 + 32, true);
+        row.points = view.getFloat64(i * 32 + 16, true);
+        row.named = view.getUint32(i * 32 + 24, true);
+        row.writers = view.getUint32(i * 32 + 28, true);
       });
       return true;
     });
@@ -241,7 +240,7 @@ export class StateKeyScan {
  * Keys paired with fields of shared state, and the functions touching them.
  * Goal independent: build once per binary and match `items[].key` per goal.
  *
- * @returns {Promise<{items:Array<{key:string, uses:Array<{addr:bigint, site:bigint, points:number, lr:number,
+ * @returns {Promise<{items:Array<{key:string, uses:Array<{addr:bigint, site:bigint, points:number,
  *   writers:number, writes:boolean, updates:boolean, serializer:boolean, named:number}>}>, complete:boolean}|null>}
  *   null when the input has no code to scan or the (manual) engine is unavailable.
  */
@@ -265,7 +264,7 @@ export async function collectStateKeys(input) {
   const byCell = cells.map(() => /** @type {any[]} */ ([]));
   for (const use of uses) if (use.points > 0) byCell[use.cell].push(Object.freeze({
     addr:scan.address(scan.starts[use.function]), site:scan.address(use.site), points:use.points,
-    writes:!!(use.flags & 2), updates:!!(use.flags & 16), serializer:!!(use.flags & 32), named:use.named, writers:use.writers, lr:use.lr,
+    writes:!!(use.flags & 2), updates:!!(use.flags & 16), serializer:!!(use.flags & 32), named:use.named, writers:use.writers,
   }));
   return { items:items.map(({ key, cell }) => ({ key, uses:byCell[cell] })).filter(item => item.uses.length), complete:scan.complete };
 }

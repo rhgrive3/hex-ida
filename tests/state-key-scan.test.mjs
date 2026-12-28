@@ -32,8 +32,7 @@ test('REG-STATE-KEY-INLINE: a key built in registers names the field that anothe
   assert.equal(karma.save.points, 8);
   assert.equal(karma.save.serializer, true);
   assert.equal(karma.show.points, 6);
-  assert.ok(karma.earn.lr >= 1);
-  for (const name of ['reset', 'save', 'show']) assert.equal(karma[name].lr, 0, `${name} does not identify the value`);
+  assert.equal(karma.earn.writers, 2);
 });
 
 test('a literal key gives the same result as an inline one, and a plain store is weaker than an update', async () => {
@@ -72,11 +71,12 @@ test('REG-STATE-KEY-SPILL: a base kept in a stack slot across calls still names 
   assert.equal(uses('karma').earn?.points, 56);
 });
 
-test('REG-STATE-KEY-SPILL: a slot written twice is not trusted', async () => {
+test('REG-STATE-KEY-SPILL: a slot that a branch may replace is not trusted', async () => {
   const { keys } = await scan(p => p.fn('save', op.subSp(0x60),
-    op.adrp(21, STATE), op.str(21, 31, 0x48), op.str(1, 31, 0x48),
+    op.adrp(21, STATE), op.str(21, 31, 0x48),
+    op.cbz(1, 3), op.adrp(22, STATE + 0x1000n), op.str(22, 31, 0x48),
     FILLER.map(([key, o]) => [op.ldr(9, 31, 0x48), op.ldrw(9, 9, o), p.literalKey(key), op.bl('helper')]),
-    op.addSp(0x60), op.ret).bump('earn', 0x100));
+    op.addSp(0x60), op.ret).bump('earn', 0x100, 0x120, 0x140).bump('late', 0x1100, 0x1120, 0x1140));
   assert.deepEqual(keys, []);
 });
 
@@ -100,7 +100,6 @@ test('REG-STATE-KEY-SWEEP: touching every named field is housekeeping, not the p
   assert.equal(earn.points, 56);
   assert.equal(refresh.points, 14);
   assert.equal(refresh.named, 8);
-  assert.equal(refresh.lr, 0);
 });
 
 test('REG-STATE-KEY-CONSTANT: fields that nobody else writes are a constant table', async () => {
@@ -116,7 +115,6 @@ test('REG-STATE-KEY-COMMON: a field written from everywhere does not single out 
   });
   const alpha = uses('alpha');
   assert.ok(alpha.w0.points < 8, String(alpha.w0.points));
-  assert.equal(alpha.w0.lr, 0);
   assert.equal(alpha.show, undefined);
 });
 
@@ -179,10 +177,10 @@ test('the engine rejects malformed requests without touching the output', () => 
     new Uint8Array(buffer, ptr, bytes).fill(0);
     return [run(ptr, bytes, ...args)];
   });
-  assert.deepEqual(rank(48, 1, 1, 1, 1), [1]);
-  assert.deepEqual(rank(48, 1, 2, 1, 1), [-1], 'row count beyond the buffer');
-  assert.deepEqual(rank(40, 1, 1, 0, 1), [-1], 'cell beyond the table');
-  assert.deepEqual(rank(48, 2, 1, 1, 1), [-1], 'unknown operation');
+  assert.deepEqual(rank(40, 1, 1, 1), [1]);
+  assert.deepEqual(rank(40, 1, 2, 1), [-1], 'row count beyond the buffer');
+  assert.deepEqual(rank(32, 1, 1, 0), [-1], 'cell beyond the table');
+  assert.deepEqual(rank(40, 2, 1, 1), [-1], 'unknown operation');
 });
 
 test('no shared state, no text, cancellation and an absent engine', async () => {

@@ -371,10 +371,10 @@ export const EVIDENCE = deepFreeze({
   'fn-crypto-const':      { lr: 5.5, family: FAMILY.USAGE,   kind: 'fact', id: true },
   /*
    * 目的の名前で保存・送信される値を、この関数が書き換えている（state_key_scan.cpp）。
-   * 名前は開発者が付けたもの、書き込みは命令の事実。ただし名前と場所の対応は
-   * 前後関係からの推定なので 'verified' にはしない。尤度比は書き手の少なさで渡す。
+   * 名前と場所の対応は命令の並びからの推定なので、これ単独では名指しにしない
+   * （推論に id を付けない規則。tests/wo3-stage-b-contracts.test.mjs）。
    */
-  'fn-state-key':         { lr: 6,   family: FAMILY.NAMING,  kind: 'inference', id: true },
+  'fn-state-key':         { lr: 6,   family: FAMILY.NAMING,  kind: 'inference' },
   // 残り時間を減らす形。どの時間かは言っていないので名指しにはならない
   'fn-countdown':         { lr: 8,   family: FAMILY.USAGE,   kind: 'inference' },
   'fn-shape-site':        { lr: 5.5, family: FAMILY.USAGE,   kind: 'fact', id: true },

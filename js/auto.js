@@ -9,7 +9,7 @@ import { automaticRttiGoals } from './analysis/cxx/rtti-goal-seeder.js';
 import { rankCandidates, prepareRankContext } from './rank.js';
 import { vendorsOf } from './vendors.js';
 import { stripHeavyIrRefs } from './dataflow.js';
-import { DEFAULT_AUTO_UNIQUE_ANALYSES, pinpointField, pinpointFunction, pinpointLocation, pinpointWorkerStartup } from './pinpoint.js';
+import { pinpointField, pinpointFunction, pinpointLocation, pinpointWorkerStartup } from './pinpoint.js';
 import { VERDICT } from './evidence.js';
 import { runWasmStructuralAnalysis } from './analysis/wasm-suite.js';
 
@@ -546,7 +546,7 @@ export async function autoAnalyze(opts) {
   }
   if (enabled) {
     const shapeIndex = autoShapeIndex(o.shapes);
-    let rttiGoals, keyedGoals = 0;
+    let rttiGoals;
     for (const [i, { goal, ranked: entry, row }] of ordered.entries()) {
       const stop = cancelled();
       if (stop) report.notes.push('pin-cancelled');
@@ -576,14 +576,7 @@ export async function autoAnalyze(opts) {
           if (mode === 'location') pin = await pinpointLocation({ ...common, ranked, budget });
           if (mode === 'function') {
             if (common.cxxRtti) rttiGoals ??= automaticRttiGoals(common.cxxRtti);
-            // REG-STATE-KEY-VERIFY (tests/state-key-rank.test.mjs): earlier
-            // goals spend all 48 shared checks, so the one function that
-            // writes the named field was never opened. Reserve one round of
-            // four for such a goal; the limit of every other goal stays 48.
-            const keyed = ranked.some(c => c.reasons?.some(r => r.code === 'state-key' && r.detail?.lr > 1));
-            if (keyed) keyedGoals++;
             pin = await pinpointFunction({ ...common, rttiGoals, ranked, budget,
-              ...(keyed ? { maxPinpointAnalyses:DEFAULT_AUTO_UNIQUE_ANALYSES + 4 * keyedGoals } : null),
               functionCount: symbols ? symbols.functionCount : 0, field });
           }
         } catch (error) {
