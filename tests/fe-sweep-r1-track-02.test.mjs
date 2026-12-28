@@ -8,7 +8,9 @@ import {
   binaryIdentity,
 } from '../js/workspace.js';
 import { createHexProject } from '../js/project/index.js';
+import { formatProjectError } from '../js/project/errors.js';
 import { PatchSet } from '../js/patch.js';
+import { DeltaSessionStore } from '../js/cache/delta-session.js';
 import { t, setLang, lang } from '../js/i18n.js';
 
 function makeClassList() {
@@ -557,7 +559,7 @@ test('reset confirmation stays pinned to the same file, generation, slice and no
   const src=readFileSync(new URL('../js/ui/product-base.js',import.meta.url),'utf8');
   const start=src.indexOf('async function resetDeltaFromProduct(');
   const body=src.slice(start,src.indexOf('\nfunction renderDiff(',start));
-  for(const change of ['cancel','file','epoch','slice','notes','loading','unchanged']){
+  for(const change of ['cancel','file','epoch','slice','notes','loading','workspace','workspace-revision','workspace-sequence','unchanged']){
     const app=resetHarness();
     let go,calls=0;
     app.resetDeltaSession=async()=>{calls++;return true;};
@@ -569,6 +571,9 @@ test('reset confirmation stays pinned to the same file, generation, slice and no
     if(change==='slice')app.store.set({sliceIndex:2});
     if(change==='notes')app.notes={};
     if(change==='loading')app.store.set({fileLoading:true});
+    if(change==='workspace')app.workspace={};
+    if(change==='workspace-revision')app.workspace.bindingRevision++;
+    if(change==='workspace-sequence')app.workspace.bindSequence++;
     go(change!=='cancel');
     assert.equal(await pending,change==='unchanged',change);
     assert.equal(calls,Number(change==='unchanged'),change);
@@ -678,4 +683,246 @@ test('fresh edits after live reset can save before a delayed receipt',async()=>{
   assert.equal(await app.flushDeltaSave(),true);
   assert.deepEqual(payload,{noteCount:1});
   release();assert.equal(await reset,true);
+});
+
+function pendingEditableReset() {
+  const app = resetHarness();
+  const rows = new Map();
+  const storage = {
+    get length() { return rows.size; },
+    key: (i) => [...rows.keys()][i] ?? null,
+    getItem: (k) => rows.get(k) ?? null,
+    setItem: (k, v) => rows.set(k, v),
+    removeItem: (k) => rows.delete(k),
+  };
+  const saved = new DeltaSessionStore({ indexedDB: null, localStorage: storage });
+  app.deltaSession = saved;
+  app._currentDeltaKey = () => 'qa-' + app.backend.contentHash[0];
+  app._deltaReadyEpoch = app.backend.gen;
+  app._deltaReadySlice = -1;
+  return { app, saved, storage };
+}
+function resetSignal() {
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  return { pending, release };
+}
+async function resetProbe(action, { stage = 'opening', fault = false } = {}) {
+  const { app, saved, storage } = pendingEditableReset();
+  await app.workspace.bind();
+  app.notes.setComment(16n, 'old');
+  app._undoStack.push({type:'comment'});
+  assert.equal(await app.flushDeltaSave(), true);
+  const blocked = resetSignal(), entered = resetSignal();
+  if (stage === 'opening') {
+    const open = saved._openDb.bind(saved);
+    let hold = true;
+    saved._openDb = async () => {
+      if (hold) {
+        hold = false;
+        entered.release();
+        await blocked.pending;
+      }
+      return open();
+    };
+  } else {
+    // Simulate a committed deletion whose acknowledgement is delayed past
+    // the user edit. The subsequent real store write must repair the copy.
+    const remove = saved.remove.bind(saved);
+    saved.remove = async (...args) => {
+      const success = await remove(...args);
+      entered.release();
+      await blocked.pending;
+      return success;
+    };
+  }
+  const result = app.resetDeltaSession().then(value => ({ value }), error => ({ error:error.code }));
+  await entered.pending;
+  if (fault) storage.setItem = () => { throw Error('fixture: storage read-only'); };
+  const outgoing = await action({ app, saved });
+  blocked.release();
+  return { app, saved, result: await result, outgoing };
+}
+
+for (const [label, action, verify] of [
+  ['new comment', app => app.notes.setComment(17n, 'new'), r => r.delta.comments[17] === 'new'],
+  ['same-address replacement', app => app.notes.setComment(16n, 'updated'), r => r.delta.comments[16] === 'updated'],
+  ['ordinary patch', app => app.patches.add(4, new Uint8Array([1]), new Uint8Array([2])), r => r.delta.patches[0].offset === 4n],
+  ['project annotation', app => app.projectAnnotations = [{ id:'new', address:'16', text:'new' }], r => r.delta.projectAnnotations[0]?.text === 'new'],
+]) test('reset never clears a pending ' + label, async () => {
+  const { app, saved, result } = await resetProbe(({app}) => {action(app);});
+  assert.deepEqual(result, {error:'HEX_RESET_NEW_EDITS_SAVED'});
+  assert.equal(app._undoStack.length, 1);
+  const persisted = await saved.load('qa-a');
+  assert.ok(verify(persisted));
+});
+test('reset repairs an already committed delete from the intact current edits', async () => {
+  const { app, saved, result } = await resetProbe(({app}) => {
+    app.notes.setComment(17n, 'after durable delete');
+  }, {stage:'committed'});
+  assert.deepEqual(result, {error:'HEX_RESET_NEW_EDITS_SAVED'});
+  assert.equal(app.notes.comment(16n), 'old');
+  assert.equal((await saved.load('qa-a')).delta.comments[17], 'after durable delete');
+});
+test('reset reports export required when the repair write cannot persist', async () => {
+  const { app, saved, result } = await resetProbe(({app}) => {
+    app.notes.setComment(17n, 'unsaved but exportable');
+  }, {stage:'committed', fault:true});
+  assert.deepEqual(result, {error:'HEX_RESET_NEW_EDITS_UNSAVED'});
+  assert.equal((await saved.load('qa-a')), null);
+  assert.equal(JSON.parse(app.exportDeltaJson().json).delta.comments[17], 'unsaved but exportable');
+  assert.equal(app._undoStack.length, 1);
+});
+for (const rebound of ['other-key', 'same-key']) test('pending reset keeps outgoing edits on source only: ' + rebound, async () => {
+  let outgoing;
+  const { app, saved, result } = await resetProbe(async ({app}) => {
+    const oldNotes = app.notes;
+    oldNotes.setComment(17n, 'A only');
+    outgoing = app.flushDeltaSave(); // same source capture as openFile/selectSlice
+    app.workspace.autosave({immediate:true});
+    const hash = (rebound === 'other-key' ? 'b' : 'a').repeat(64);
+    app.backend = {gen:2, contentHash:hash};
+    app.store.set({fileInfo:{name:'rebound.bin',size:100},sliceIndex:-1});
+    oldNotes.dispose();
+    app.notes = new NoteStore('rebound',[],{memoryOnly:true});
+    await app.workspace.bind();
+    app.notes.setComment(18n, 'rebinding note');
+    app._deltaReadyEpoch = 2;
+  });
+  assert.deepEqual(result, {value:false});
+  assert.equal(await outgoing, true);
+  const record = await saved.load('qa-a');
+  assert.equal(record.delta.comments[17], 'A only');
+  assert.equal(record.delta.comments[18], undefined);
+  assert.equal(app.notes.comment(18n), 'rebinding note');
+  if (rebound === 'other-key') {
+    assert.equal(app.notes.comment(17n), null);
+    assert.equal(await app.flushDeltaSave(), true);
+    assert.equal((await saved.load('qa-b')).delta.comments[18], 'rebinding note');
+    assert.equal((await saved.load('qa-b')).delta.comments[17], undefined);
+  }
+});
+test('navigation-only changes still permit the confirmed reset', async () => {
+  const { app, saved, result } = await resetProbe(({app}) => {
+    app.store.set({ currentAddress: 24n, routePath: '/strings' });
+  });
+  assert.deepEqual(result, {value:true});
+  assert.equal(app.notes.count, 0);
+  assert.equal(app._undoStack.length, 0);
+  assert.equal(await saved.load('qa-a'), null);
+});
+
+test('a successful repair receipt cannot certify newer edits made during the write', async () => {
+  const { app, saved } = pendingEditableReset();
+  await app.workspace.bind();
+  app.notes.setComment(16n, 'old');
+  assert.equal(await app.flushDeltaSave(), true);
+  const removeReceipt = resetSignal(), removed = resetSignal();
+  const repairReceipt = resetSignal(), repairing = resetSignal();
+  const realRemove = saved.remove.bind(saved), realSave = saved.save.bind(saved);
+  saved.remove = async (...args) => {
+    const result = await realRemove(...args);
+    removed.release();
+    await removeReceipt.pending;
+    return result;
+  };
+  saved.save = async (...args) => {
+    repairing.release();
+    await repairReceipt.pending;
+    return realSave(...args);
+  };
+  const result = app.resetDeltaSession().then(value => ({value}), error => ({error:error.code}));
+  await removed.pending;
+  app.notes.setComment(17n, 'repair snapshot');
+  removeReceipt.release();
+  await repairing.pending;
+  app.notes.setComment(18n, 'entered while repair was pending');
+  repairReceipt.release();
+  assert.deepEqual(await result, {error:'HEX_RESET_NEW_EDITS_UNSAVED'});
+  const first = await saved.load('qa-a');
+  assert.equal(first.delta.comments[17], 'repair snapshot');
+  assert.equal(first.delta.comments[18], undefined);
+  assert.equal(app.notes.comment(18n), 'entered while repair was pending');
+  assert.equal(await app.flushDeltaSave(), true);
+  assert.equal((await saved.load('qa-a')).delta.comments[18], 'entered while repair was pending');
+});
+
+test('a failed outgoing repair is reported without retargeting the newly bound file', async () => {
+  let outgoing;
+  const { app, saved, result } = await resetProbe(async ({app}) => {
+    app.notes.setComment(17n, 'old-file draft');
+    outgoing = app.flushDeltaSave();
+    app.backend = {gen:2, contentHash:'b'.repeat(64)};
+    app.store.set({fileInfo:{name:'b.bin',size:100},sliceIndex:-1});
+    app.notes = new NoteStore('b',[],{memoryOnly:true});
+    await app.workspace.bind();
+    app.notes.setComment(18n, 'B only');
+  }, {stage:'committed', fault:true});
+  assert.deepEqual(result, {error:'HEX_RESET_SOURCE_SAVE_ATTEMPT_FAILED'});
+  assert.equal(await outgoing, false);
+  assert.equal(await saved.load('qa-a'), null);
+  assert.equal(await saved.load('qa-b'), null);
+  assert.equal(app.notes.comment(18n), 'B only');
+});
+
+for (const scenario of ['equal-stamp', 'new-stamp', 'earlier-copy-removed']) {
+  test('failed outgoing retry reports the request, not assumed data loss: ' + scenario, async () => {
+    let saves = 0, outgoing;
+    const { app, saved, result } = await resetProbe(async ({app, saved}) => {
+      const providerSave = saved.save.bind(saved);
+      saved.save = (...args) => ++saves === 1 ? providerSave(...args) : Promise.resolve(false);
+      app.notes.setComment(17n, 'first saved edit');
+      assert.equal(await app.flushDeltaSave(), true);
+      if (scenario === 'new-stamp') app.notes.setComment(17n, 'different latest edit');
+      if (scenario === 'earlier-copy-removed') {
+        const anotherTab = new DeltaSessionStore({ indexedDB: null, localStorage: saved.localStorage });
+        assert.equal(await anotherTab.remove('qa-a'), true);
+      }
+      assert.equal(await app.flushDeltaSave(), false);
+      outgoing = app.flushDeltaSave();
+      app.backend = {gen:2, contentHash:'b'.repeat(64)};
+      app.store.set({fileInfo:{name:'b.bin',size:100},sliceIndex:-1});
+      app.notes = new NoteStore('b',[],{memoryOnly:true});
+      await app.workspace.bind();
+      app.notes.setComment(18n, 'B only');
+    }, {stage:'committed'});
+    assert.equal(await outgoing, false);
+    assert.equal(saves, 3);
+    assert.deepEqual(result, {error:'HEX_RESET_SOURCE_SAVE_ATTEMPT_FAILED'});
+    assert.match(formatProjectError(result.error, 'en'), /latest autosave request.*earlier saved copy may still be available/i);
+    const source = await saved.load('qa-a');
+    assert.equal(source?.delta.comments[17], scenario === 'earlier-copy-removed' ? undefined : 'first saved edit');
+    assert.equal(await saved.load('qa-b'), null);
+    assert.equal(app.notes.comment(18n), 'B only');
+  });
+}
+
+test('a superseded outgoing request cannot be reported as the latest failure', async () => {
+  const { app, saved } = pendingEditableReset();
+  await app.workspace.bind();
+  app.notes.setComment(16n, 'old');
+  assert.equal(await app.flushDeltaSave(), true);
+  const deleted = resetSignal(), releaseDelete = resetSignal(), releaseFailedSave = resetSignal();
+  const realRemove = saved.remove.bind(saved), realSave = saved.save.bind(saved);
+  let calls = 0;
+  saved.remove = async (...args) => {
+    const result = await realRemove(...args);
+    deleted.release();
+    await releaseDelete.pending;
+    return result;
+  };
+  saved.save = (...args) => ++calls === 1 ? releaseFailedSave.pending : realSave(...args);
+  const result = app.resetDeltaSession().then(value => ({ value }), error => ({ error:error.code }));
+  await deleted.pending;
+  app.notes.setComment(17n, 'retained');
+  const outgoing = app.flushDeltaSave();
+  app.store.set({ fileLoading:true }); // Same old scope, failed attempts to open another file can return here.
+  releaseDelete.release();
+  await new Promise(setImmediate);
+  app.store.set({ fileLoading:false });
+  assert.equal(await app.flushDeltaSave(), true);
+  releaseFailedSave.release(false);
+  assert.equal(await outgoing, false);
+  assert.deepEqual(await result, { value:false });
+  assert.equal((await saved.load('qa-a')).delta.comments[17], 'retained');
 });

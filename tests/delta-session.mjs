@@ -1053,3 +1053,28 @@ for (const concurrent of ['same-key', 'full-recents', 'unrelated']) {
   if (concurrent === 'full-recents') assert.equal((await local.load('A'))?.delta.comments[16], 'A');
   if (concurrent === 'unrelated') assert.equal(await local.load('A'), null);
 }
+
+// A reset whose source was rebound or edited while the provider was busy
+// cannot start a destructive transaction or remove the surviving fallback.
+for (const stage of ['before-transaction', 'during-transaction']) {
+  const localStorage = createMemoryLocalStorage();
+  const local = new DeltaSessionStore({ indexedDB: null, localStorage });
+  const dual = new DeltaSessionStore({ indexedDB: null, localStorage });
+  assert.equal(await local.save('source', { delta: { comments: {16:'keep'} } }), true);
+  let entered, release, deletes = 0, current = true;
+  const waiting = new Promise((resolve) => { entered = resolve; });
+  const tx = { objectStore() { return { delete() { deletes++; } }; } };
+  const db = { transaction() { if (stage === 'during-transaction') entered(); return tx; } };
+  dual._openDb = () => stage === 'during-transaction'
+    ? Promise.resolve(db)
+    : new Promise((resolve) => { release = () => resolve(db); entered(); });
+  const pending = dual.remove('source', { canRemove: () => current });
+  await waiting;
+  current = false;
+  if (stage === 'before-transaction') release();
+  else tx.oncomplete();
+  assert.equal(await pending, false);
+  assert.equal(deletes, stage === 'during-transaction' ? 2 : 0);
+  assert.deepEqual((await local.listRecent()).map((r) => r.deltaKey), ['source']);
+  assert.equal((await local.load('source')).delta.comments[16], 'keep');
+}

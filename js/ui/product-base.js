@@ -6419,6 +6419,8 @@ async function resetDeltaFromProduct(app) {
   if (typeof app.resetDeltaSession !== 'function') { toast(text('差分セッション機能は利用できません。', 'Delta session reset is unavailable.')); return false; }
   const targetInfo = app.store.get('fileInfo'), targetNotes = app.notes;
   const targetEpoch = app.backend?.gen, targetSlice = app.store.get('sliceIndex');
+  const targetWorkspace = app.workspace;
+  const targetRevision = targetWorkspace?.bindingRevision, targetSequence = targetWorkspace?.bindSequence;
   const confirmed = await confirmActionDialog(
     text('差分セッションをリセットしますか？', 'Reset delta session?'),
     text('このバイナリに自動保存されたブックマーク・名前・メモ・パッチの差分を削除します。この操作は元に戻せません。', 'This permanently deletes auto-saved bookmarks, renames, comments, and patch deltas for this binary. This cannot be undone.'),
@@ -6431,7 +6433,9 @@ async function resetDeltaFromProduct(app) {
   }
   try {
     if (app.store.get('fileLoading') || app.store.get('fileInfo') !== targetInfo || app.notes !== targetNotes
-        || app.backend?.gen !== targetEpoch || app.store.get('sliceIndex') !== targetSlice) {
+        || app.backend?.gen !== targetEpoch || app.store.get('sliceIndex') !== targetSlice
+        || app.workspace !== targetWorkspace || targetWorkspace?.bindingRevision !== targetRevision
+        || targetWorkspace?.bindSequence !== targetSequence) {
       throw new Error('HEX_WORKSPACE_STALE');
     }
     if (!await app.resetDeltaSession()) {

@@ -3785,13 +3785,9 @@ export class App {
     return fp ? makeDeltaKey(fp) : null;
   }
 
-  _captureDeltaRecord() {
-    const fingerprint = this._currentDeltaFingerprint();
+  _captureDeltaEdits() {
     const notes = this.notes;
     const hasNotes = Boolean(notes && notes !== EMPTY_NOTES);
-    const currentRegion = this.store.get('currentRegion') || null;
-    const currentAddress = this.store.get('currentAddress') ?? null;
-    const currentFn = currentAddress != null ? (this.symbols?.functionAt?.(currentAddress)?.start ?? null) : null;
     const patchRows = typeof this.patches?.listAll === 'function'
       ? this.patches.listAll()
       : (this.patches?.list?.() || []);
@@ -3808,15 +3804,24 @@ export class App {
       enabled: entry.enabled !== false,
     }));
     const delta = {
-      names: hasNotes ? Object.fromEntries(notes.names) : {},
-      comments: hasNotes ? Object.fromEntries(notes.comments) : {},
-      vars: hasNotes ? Object.fromEntries(notes.vars) : {},
-      types: hasNotes ? Object.fromEntries(notes.types) : {},
+      names: hasNotes ? Object.fromEntries(notes.names || []) : {},
+      comments: hasNotes ? Object.fromEntries(notes.comments || []) : {},
+      vars: hasNotes ? Object.fromEntries(notes.vars || []) : {},
+      types: hasNotes ? Object.fromEntries(notes.types || []) : {},
       structs: hasNotes && Array.isArray(notes.structs) ? notes.structs.slice() : [],
       bookmarks: this.bookmarks?.list?.() || [],
       patches,
       projectAnnotations: Array.isArray(this.projectAnnotations) ? this.projectAnnotations.slice() : [],
     };
+    return Object.assign(delta, this.v6?.exportV2DeltaFields?.() || {});
+  }
+
+  _captureDeltaRecord() {
+    const fingerprint = this._currentDeltaFingerprint();
+    const currentRegion = this.store.get('currentRegion') || null;
+    const currentAddress = this.store.get('currentAddress') ?? null;
+    const currentFn = currentAddress != null ? (this.symbols?.functionAt?.(currentAddress)?.start ?? null) : null;
+    const delta = this._captureDeltaEdits();
     const routePath = this.store.get('routePath')
       || this.router?.currentPath
       || (typeof window !== 'undefined' && window.location?.hash ? window.location.hash.replace(/^#/, '') : null)
@@ -3837,8 +3842,6 @@ export class App {
       lastFunctionTab: this.uiResume?.lastFunctionTab ?? null,
       stagedAutoAnalysis: this.v6?.exportStagedAutoAnalysisCache?.() ?? null,
     };
-    const v6Delta = this.v6?.exportV2DeltaFields?.() || {};
-    Object.assign(delta, v6Delta);
     return {
       format: 'hex-delta-session',
       version: DELTA_SESSION_VERSION,
@@ -4086,9 +4089,20 @@ export class App {
     }
   }
 
+  _resetBlocksDeltaSave(deltaKey) {
+    const reset = this._deltaReset;
+    if (!reset?.blockWrites || reset.key !== deltaKey) return false;
+    if (reset.isCurrent && !reset.isCurrent()) return false;
+    // A newer edit invalidates the destructive intent. Let outgoing saves
+    // capture the old binding before switching away. DeltaSessionStore
+    // queues this write behind the pending removal under the original key.
+    return !reset.hasNewEdits?.();
+  }
+
   scheduleDeltaSave() {
     if (Boolean(this._isEphemeralMode?.()) || this.sampleOpen || !this.store.get('fileInfo') || !this._isDeltaReady()) return false;
-    if ((this._deltaReset?.blockWrites && this._deltaReset.key === this._currentDeltaKey()) || this.deltaSession?.isSaveBlocked?.(this._currentDeltaKey())) return false;
+    const deltaKey = this._currentDeltaKey();
+    if (this._resetBlocksDeltaSave(deltaKey) || this.deltaSession?.isSaveBlocked?.(deltaKey)) return false;
     if (this._deltaSaveTimer != null) clearTimeout(this._deltaSaveTimer);
     this._deltaSaveTimer = setTimeout(() => {
       this._deltaSaveTimer = null;
@@ -4097,24 +4111,33 @@ export class App {
     return true;
   }
 
-  async flushDeltaSave() {
+  async flushDeltaSave({ onCaptured } = {}) {
     if (this._deltaSaveTimer != null) {
       clearTimeout(this._deltaSaveTimer);
       this._deltaSaveTimer = null;
     }
-    if (Boolean(this._isEphemeralMode?.()) || this.sampleOpen || !this.store.get('fileInfo') || !this._isDeltaReady()) return false;
+    if (Boolean(this._isEphemeralMode?.()) || this.sampleOpen || !this.store.get('fileInfo')) return false;
     const deltaKey = this._currentDeltaKey();
-    if (!deltaKey || (this._deltaReset?.blockWrites && this._deltaReset.key === deltaKey) || this.deltaSession?.isSaveBlocked?.(deltaKey)) return false;
+    const reset = this._deltaReset;
+    const sourceEdits = reset && reset.key === deltaKey && reset.isCurrent?.() && reset.hasNewEdits?.();
+    if (sourceEdits) reset.latestSourceSaveRequest = Promise.resolve(false);
+    if (!deltaKey || !this._isDeltaReady() || this._resetBlocksDeltaSave(deltaKey)
+        || this.deltaSession?.isSaveBlocked?.(deltaKey)) return false;
+    const epoch = this.backend.gen;
+    const sliceIndex = this.store.get('sliceIndex');
+    const info = this.store.get('fileInfo'), notes = this.notes;
+    const isCurrent = () => epoch === this.backend.gen && sliceIndex === this.store.get('sliceIndex')
+      && this.store.get('fileInfo') === info && this.notes === notes;
     try {
-      const epoch = this.backend.gen;
-      const sliceIndex = this.store.get('sliceIndex');
-      const saved = await this.deltaSession.save(deltaKey, this._captureDeltaRecord());
-      if (!saved && this.deltaSession.lastError && epoch === this.backend.gen && sliceIndex === this.store.get('sliceIndex')) {
-        this._reportSaveError(this.deltaSession.lastError);
-      }
+      const record = this._captureDeltaRecord();
+      onCaptured?.(record);
+      const pending = this.deltaSession.save(deltaKey, record);
+      if (sourceEdits) reset.latestSourceSaveRequest = Promise.resolve(pending).then(Boolean, () => false);
+      const saved = await pending;
+      if (!saved && this.deltaSession.lastError && isCurrent()) this._reportSaveError(this.deltaSession.lastError);
       return saved;
     } catch (error) {
-      this._reportSaveError(error);
+      if (isCurrent()) this._reportSaveError(error);
       return false;
     }
   }
@@ -4343,19 +4366,55 @@ export class App {
     const sliceIndex = this.store.get('sliceIndex');
     const info = this.store.get('fileInfo'), notes = this.notes;
     const revision = mirror?.bindingRevision, bindSequence = mirror?.bindSequence;
+    const reset = this._deltaReset;
+    const isCurrent = () => epoch === this.backend.gen && sliceIndex === this.store.get('sliceIndex')
+      && !this.store.get('fileLoading') && this.store.get('fileInfo') === info && this.notes === notes
+      && deltaKey === this._currentDeltaKey()
+      && (!mirror || (this.workspace === mirror && mirror.isBoundForReset()
+        && revision === mirror.bindingRevision && bindSequence === mirror.bindSequence));
+    const reportOutgoingSave = async () => {
+      const request = reset.latestSourceSaveRequest;
+      if (!request || await request || request !== reset.latestSourceSaveRequest) return false;
+      // A request failure is not proof of lost edits; an earlier attempt
+      // may have saved the same draft, or another tab may have changed it.
+      const code = 'HEX_RESET_SOURCE_SAVE_ATTEMPT_FAILED';
+      throw Object.assign(new Error(code), { code });
+    };
+    reset.isCurrent = isCurrent;
     if (deltaKey) {
+      // The confirmation applies to the captured edits, not to any new
+      // annotations, notes or patch changes entered while storage is busy.
+      const requested = stableStringify(this._captureDeltaEdits());
+      const hasNewEdits = () => requested !== stableStringify(this._captureDeltaEdits());
+      reset.hasNewEdits = hasNewEdits;
+      let removed = false;
       // PR #10214 (tests/ui/project-settings-import.browser.mjs): a failed
       // deletion of a protected session must leave live edits and undo intact.
       try {
-        if (!await this.deltaSession.remove(deltaKey)) return false;
+        removed = await this.deltaSession.remove(deltaKey, {
+          canRemove: () => isCurrent() && !hasNewEdits(),
+        });
       } catch {
         recordFallback('app:catch_L3624');
-        return false;
       }
+      if (!isCurrent()) return reportOutgoingSave();
+      if (hasNewEdits()) {
+        // The delete can already have crossed a durable commit boundary.
+        // Repair from the intact live state through the usual guarded writer.
+        reset.blockWrites = false;
+        let repairing = null;
+        const saved = await this.flushDeltaSave({
+          onCaptured: (record) => { repairing = stableStringify(record.delta); },
+        });
+        if (!isCurrent()) return reportOutgoingSave();
+        const stillSameEdits = repairing === stableStringify(this._captureDeltaEdits());
+        const code = saved && stillSameEdits ? 'HEX_RESET_NEW_EDITS_SAVED' : 'HEX_RESET_NEW_EDITS_UNSAVED';
+        throw Object.assign(new Error(code), { code });
+      }
+      if (!removed) return false;
+      reset.hasNewEdits = null;
     }
-    if (epoch !== this.backend.gen || sliceIndex !== this.store.get('sliceIndex')
-        || this.store.get('fileLoading') || this.store.get('fileInfo') !== info || this.notes !== notes
-        || (mirror && (!mirror.isBoundForReset() || revision !== mirror.bindingRevision || bindSequence !== mirror.bindSequence))) return false;
+    if (!isCurrent()) return false;
     this._deltaReadyEpoch = epoch;
     this._deltaReadySlice = sliceIndex;
     let noteReceipt = true, mirrorReceipt = true;

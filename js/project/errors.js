@@ -85,6 +85,18 @@ const MESSAGES = {
     ja: 'ブラウザの保存容量が上限に達しました。現在の作業はメモリ上に保持されているため、プロジェクトファイル（.hexproj）に書き出して保存してください。',
     en: 'Browser storage quota is full. Your current work is still in memory—export a .hexproj file to save it safely.',
   },
+  HEX_RESET_NEW_EDITS_SAVED: {
+    ja: 'リセットの処理中に編集が追加されたため、中止しました。現在の差分は保存済みです。リセットするにはもう一度確認してください。',
+    en: 'Reset was cancelled because you made new edits while it was pending. The current delta was saved. Confirm again if you still want to reset.',
+  },
+  HEX_RESET_NEW_EDITS_UNSAVED: {
+    ja: 'リセットの処理中に編集が追加されたため、中止しました。現在の編集は画面に残っていますが、最新の差分の保存は確認できていません。ファイルを切り替えたり再読込したりする前に、作業を書き出してください。',
+    en: 'Reset was cancelled because you made new edits while it was pending. Your edits are still open, but the latest delta is not confirmed saved. Export your work before switching files or reloading.',
+  },
+  HEX_RESET_SOURCE_SAVE_ATTEMPT_FAILED: {
+    ja: '切り替え前のファイルへの最後の自動保存が失敗しました。それより前に保存した差分が残っているかは未確認です。中止したリセットは新しいファイルには書き込んでいません。',
+    en: 'The latest autosave request for the previous file did not succeed. An earlier saved copy may still be available. The cancelled reset did not write to the newly opened file.',
+  },
   HEX_RESET_PERSISTENCE: {
     ja: 'リセット内容をすべての保存先に書き込めませんでした。再読込後に以前の編集が戻る可能性があります。',
     en: 'The reset could not be saved to all stores. Earlier edits may return after reloading.',

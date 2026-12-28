@@ -1370,13 +1370,13 @@ export class DeltaSessionStore {
     return idbRecord || lsRecord || null;
   }
 
-  async remove(deltaKey) {
+  async remove(deltaKey, { canRemove = () => true } = {}) {
     if (typeof deltaKey !== 'string' || !deltaKey.trim()) return false;
     const cleanKey = deltaKey.trim();
     const task = async () => {
       let removed = false;
       const db = await this._openDb();
-      if (!db && typeof this.indexedDB?.open === 'function') return false;
+      if (!canRemove() || (!db && typeof this.indexedDB?.open === 'function')) return false;
       let lsRecents = null;
       let localBefore = null;
       let changedIndex = false;
@@ -1413,6 +1413,10 @@ export class DeltaSessionStore {
           restoreLocalRecent();
           return false;
         }
+      }
+      if (db && !canRemove()) {
+        restoreLocalRecent();
+        return false;
       }
       if (this.localStorage) {
         try {
