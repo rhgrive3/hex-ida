@@ -842,6 +842,12 @@ static void test_explicit_direct_tail_return_only() {
       {"int8_t", "float", 32u, 4u, nullptr, M::ReturnOnly, true, true, "float"},
       {"uint16_t", "uint16_t", 16u, 2u, nullptr, M::Full, false, false, "uint16_t"},
       {"uint16_t", "int32_t", 32u, 4u, nullptr, M::Full, true, false, "int32_t"},
+      // W0 = 0x1234 on return is 0x1234 to the caller, not a C extension of 0x34.
+      {"uint16_t", "uint8_t", 8u, 1u, nullptr, M::Full, true, true, "uint8_t"},
+      {"int16_t", "int8_t", 8u, 1u, nullptr, M::Full, true, true, "int8_t"},
+      {"int16_t", "int8_t", 8u, 1u, nullptr, M::ReturnOnly, true, false, "uint64_t"},
+      {"uint8_t", "uint16_t", 16u, 2u, nullptr, M::Full, true, false, "uint16_t"},
+      {"int8_t", "int8_t", 8u, 1u, nullptr, M::Full, false, false, "int8_t"},
       // Review negatives: width/bank must come from the declared scalar,
       // never from an inconsistent or guessed representation alone.
       {"double", "float", 64u, 8u, nullptr, M::ReturnOnly, true, false, "uint64_t"},

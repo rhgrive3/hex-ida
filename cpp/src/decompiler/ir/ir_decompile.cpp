@@ -1945,15 +1945,18 @@ static bool explicit_tail_return_matches(
   }
 }
 
-// int8_t..uint16_t wrappers. The caller reads only those low bits of W0, so an
-// integer result of another width is not a conflict for them; an FP one is.
-static bool narrow_int_wrapper_return(const IrV2Inputs& in) {
-  if (!in.user_ctx || !in.user_ctx->has_ret_type()) return false;
+// Width of an int8_t..uint16_t wrapper, else 0. The caller reads only those low
+// bits of W0, so a wider integer result is not a conflict for them. An FP one is,
+// and so is a narrower one: AAPCS64 leaves the bits above it unspecified, while
+// a C return would extend them.
+static uint32_t narrow_int_wrapper_width(const IrV2Inputs& in) {
+  if (!in.user_ctx || !in.user_ctx->has_ret_type()) return 0u;
   const IrType type = parse_c_type(in.user_ctx->ret_type, in.user_ctx->ret_type_len,
                                    arm64_long_double_bits(in.abi_variant));
-  return !type.is_unknown() && type.ptr_depth == 0u &&
+  const bool narrow = !type.is_unknown() && type.ptr_depth == 0u &&
       (type.bit_width == 8u || type.bit_width == 16u) &&
       (type.kind == TypeKind::INT_N || type.kind == TypeKind::UINT_N);
+  return narrow ? type.bit_width : 0u;
 }
 
 static bool known_scalar_wrapper_return(const IrV2Inputs& in) {
@@ -3517,9 +3520,9 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   }
   bool unproven_tail_return = false;
   CType inferred_tail_type = CType::unknown();
-  const bool narrow_wrapper = has_reachable_tailcall && explicit_return && narrow_int_wrapper_return(in);
+  const uint32_t narrow_width = has_reachable_tailcall && explicit_return ? narrow_int_wrapper_width(in) : 0u;
   const bool known_wrapper = has_reachable_tailcall && explicit_return &&
-      (narrow_wrapper || known_scalar_wrapper_return(in));
+      (narrow_width != 0u || known_scalar_wrapper_return(in));
   for (uint32_t i = 0u; i < table.count; ++i) {
     SsaCallSite& site = table.sites[i];
     const IrInst& call = fn.insts[site.call_inst_id];
@@ -3532,7 +3535,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       const bool scalar = type.ptr_depth == 0u &&
           (type.kind == CTYPE_FLOAT || type.kind == CTYPE_INT ||
            type.kind == CTYPE_UINT || type.kind == CTYPE_VOID) &&
-          (!narrow_wrapper || type.kind == CTYPE_FLOAT || type.kind == CTYPE_VOID);
+          (narrow_width == 0u || type.kind == CTYPE_FLOAT || type.kind == CTYPE_VOID ||
+           type.width_bits < narrow_width);
       if (in.output_intent == IrV2OutputIntent::Recompile && scalar &&
           !site.proto_inferred && !site.callee_inferred &&
           !explicit_tail_return_matches(in.user_ctx, type, in.abi_variant)) {
