@@ -150,6 +150,11 @@ void contradicted_guesses() {
     assert(fp.find(shown) != std::string::npos && fp.find(":7]") == std::string::npos);
     assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
   }
+  // ldr q0,[x0,#16]; str q0,[x0,#32]: the vector is saved and passed on.
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend$setPosition:", 0);
+  const auto saved = emit("-[View show]", {0xa9bf7bfd, 0x3dc00400, 0x3d800800, 0xd28000e2, 0x9400003c, 0xa8c17bfd, 0xd65f03c0});
+  assert(saved.find("[self setPosition:__unknown_gp]") != std::string::npos);
   // fmov d0,#1.0 before load:error: may be an operand. The other one shows.
   hex_engine_user_ctx_reset();
   bind(0x4100, "_objc_msgSend$load:error:", 0);

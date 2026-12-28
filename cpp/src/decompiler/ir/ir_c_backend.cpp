@@ -2843,10 +2843,11 @@ struct LoweringCtx {
     return call;
   }
 
-  // An argument that exists, but whose value nothing in the function proves.
-  // Whether anything before the call reads the value. The search is bounded.
-  bool has_other_reader(uint32_t id, uint32_t call) const {
+  // Whether the value is the zero that a frame is cleared with: MOVI V0, STR Q0.
+  // Any other vector can be stored and passed on. The search is bounded.
+  bool is_stored_zero(uint32_t id, uint32_t call) const {
     if (id >= call || call >= inst_count || call - id > 4096u) return false;
+    if (insts[id].op != OP_NEON_INTRINSIC || insts[id].subop != IR_NEON_MOVI || insts[id].imm != 0u) return false;
     for (uint32_t i = id + 1u; i < call; ++i) {
       const auto& ins = insts[i];
       if (ins.op == OP_CALL) continue;
@@ -2856,6 +2857,7 @@ struct LoweringCtx {
     }
     return false;
   }
+  // An argument that exists, but whose value nothing in the function proves.
   CExpr* unknown_gp_operand(const IrInst& ins) const {
     unknown_gp_arg = true;
     if (unknown_arg_count) ++*unknown_arg_count;
@@ -2979,9 +2981,9 @@ struct LoweringCtx {
         return unknown_objc_call();
       }
       // REG-OBJC-LEFTOVER-VECTOR (contradicted_guesses): MOVI V0, STR Q0
-      // clears a frame before [bag objectForKey:a3]. A Q0 with another reader is
+      // clears a frame before [bag objectForKey:a3]. That zero is
       // left over. FMOV D0,#1.0 with a stale X2 is setAlpha:1.0 all the same, so
-      // the ordinary call shows both, and an unread Q0 leaves the operand open.
+      // the ordinary call shows both, and any other Q0 leaves the operand open.
       const bool display_stub = sole_renderer && lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB && !has_objc_args;
       uint32_t gp_candidates = ins.call_arg_cnt;
       bool open_operands = false;       // simd_float4 in Q0: X2 may be stale.
@@ -2993,7 +2995,7 @@ struct LoweringCtx {
           const uint32_t id = follow_copies(insts, inst_count, call_args[ins.call_arg_off + a]);
           if (id >= inst_count || insts[id].reg_class != REG_CLASS_VEC) ++gp;
           else if (!(vec128_wide && vec128_wide[id] != 0u) && insts[id].width != 128u) ++scalar_fp;
-          else if (!has_other_reader(id, idx)) open_operands = true;
+          else if (!is_stored_zero(id, idx)) open_operands = true;
         }
         if (!scalar_fp || lc->expected_arg_count == 0u) {
           gp_candidates = gp;
