@@ -15,6 +15,7 @@ import {
 import { isCanonicalMemorySsaProducerArtifact } from '../memoryssa/build.js';
 import { isCanonicalSemanticSsaProducerArtifact } from '../ssa/build.js';
 import { createProjectionIrObserver, PROJECTION_LIMITS } from '../../core/identity/live-data.js';
+import { architectureCompatibilityHints } from '../../targets/architecture/legacy-compatibility.js';
 import { observedRangeAnnotationsMatch } from './legacy-value-ranges.js';
 
 const memoryOperandTransitions = new WeakMap();
@@ -946,16 +947,9 @@ export function projectSemanticIrV2ToLegacyV1(input, options = {}) {
   if (ssa && ssa.functionId !== ir.functionId) throw new TypeError('semantic-v2-v1-compat-ssa-function-mismatch');
   if (memorySsa && memorySsa.functionId !== ir.functionId) throw new TypeError('semantic-v2-v1-compat-memoryssa-function-mismatch');
 
-  // REG-ARM64-EOR3 (#10106): older functions may still rely on opaque
-  // vector intrinsics. Only opt in for the newly supported reduction.
-  // Its accumulator and tail can be on distinct control-flow paths.
-  const laneGpMove = ir.nodes.some(n => n.kind === 'intrinsic' &&
-    ['arm64.simd.smov.lane-extract','arm64.simd.umov.lane-extract','arm64.simd.mov.lane-extract'].includes(n.operator));
-  const vectorXor = ir.nodes.some(n => {
-    const meta = n.attributes?.machineEffects?.operationMetadata;
-    return n.kind === 'binary' && n.operator === 'xor' &&
-      meta?.vectorBitOp === 'xor3' && meta.vectorResult === true;
-  });
+  let laneGpMove = false;
+  let vectorXor = false;
+  let architectureHintsByNodeId = null;
   const nodeById = new Map(ir.nodes.map((node) => [node.id, node]));
   const semanticValueById = new Map(ir.values.map((value) => [value.id, value]));
   const producerByValueId = new Map();
@@ -964,6 +958,17 @@ export function projectSemanticIrV2ToLegacyV1(input, options = {}) {
   const multiConsumerNodeValueIds = new Set();
   const consumersByValueId = new Map();
   for (const node of ir.nodes) {
+    const hints = architectureCompatibilityHints(node);
+    if (hints) {
+      (architectureHintsByNodeId ??= new Map()).set(node.id, hints);
+      if (hints.integerLaneOp === 'signed-move' || hints.integerLaneOp === 'plain-move') laneGpMove = true;
+    }
+    // REG-ARM64-EOR3 (#10106): opt in only for the exact reduction; its
+    // accumulator and tail can be on different control-flow paths.
+    if (!vectorXor && node.kind === 'binary' && node.operator === 'xor') {
+      const meta = node.attributes?.machineEffects?.operationMetadata;
+      vectorXor = meta?.vectorBitOp === 'xor3' && meta.vectorResult === true;
+    }
     for (const valueId of node.outputs || []) producerByValueId.set(valueId, node);
     if (node.kind === 'state-write' && node.variable?.physicalIdentity?.kind === 'register' && node.inputs?.[0] != null) {
       registerStateWriteValueIds.add(node.inputs[0]);
@@ -1106,6 +1111,7 @@ export function projectSemanticIrV2ToLegacyV1(input, options = {}) {
       const row = rowForNode(node, fallbackRow++, options);
       const instructions = projectNode(node, {
         vectorXor, laneGpMove,
+        architectureHints: architectureHintsByNodeId?.get(nodeId),
         blockIndex: block.index,
         row,
         values,

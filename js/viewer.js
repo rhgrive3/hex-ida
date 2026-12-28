@@ -154,6 +154,8 @@ export class CodeViewer {
     this.windowRows = 0;
     this.baseRow = 0;
     this._settledScrollTop = 0;
+    this._observedViewportHeight = 0;
+    this._observedLineHeight = 0;
     this.rowH = 24;
     this.pool = [];
     this.selAnchor = -1;
@@ -190,17 +192,22 @@ export class CodeViewer {
     this._bindPointer();
     this.measure();
     if (typeof ResizeObserver === 'function' && this.vp.nodeType === 1) {
-      let previousHeight = 0;
       this.sizeObserver = new ResizeObserver(() => {
         if (this.disposed) return;
         const height = this.vp.clientHeight;
-        const oldHeight = previousHeight;
-        previousHeight = height;
+        const oldHeight = this._observedViewportHeight;
+        const oldLineHeight = this._observedLineHeight;
+        this._observedViewportHeight = height;
         if (!height) return;
+        const lineHeight = this._observedLineHeight = this._styleLineHeight();
         if (this.mode === 'hex' && this._wordCount() !== this.wordsPerLine) this.measure();
         // Docking the assistant can add a toolbar above the listing. Preserve
-        // a visible selection, without following an off-screen selection.
-        if (this.mode === 'asm' && height < oldHeight && this.selectedRow >= 0) {
+        // a visible selection on ordinary shrinks, but not during a change
+        // in ASM row geometry: measure() owns the viewport anchor then.
+        // Compare CSS, applied metrics, and the prior observed metrics so
+        // neither callback ordering scrolls using mixed row geometries.
+        if (this.mode === 'asm' && height < oldHeight && this.selectedRow >= 0
+          && lineHeight === this.rowH && lineHeight === oldLineHeight) {
           const offset = Number(toRowBig(this.selectedRow) - toRowBig(this.topRow()));
           if (offset >= this.visibleRows() && offset < Math.ceil(oldHeight / this.rowH)) this.revealRow(this.selectedRow);
         }
@@ -263,15 +270,23 @@ export class CodeViewer {
     if (this.isVariableAsm()) return this.architectureId() === 'x86_64';
     return !!this.fixedInstructionSize() && supportsBeginnerInstructionNotes(this.architectureId());
   }
+  _styleLineHeight(root = uiRoot()) {
+    const cs = root && typeof getComputedStyle === 'function' ? getComputedStyle(root) : null;
+    return parseFloat(cs?.getPropertyValue('--line-h')) || 24;
+  }
   _applyRowHeight() {
     const root = uiRoot();
     this._notesLayout = this._notesLayoutFor();
     root?.classList?.toggle?.('with-notes', this._notesLayout);
-    const cs = root && typeof getComputedStyle === 'function' ? getComputedStyle(root) : null;
-    const line = parseFloat(cs?.getPropertyValue('--line-h')) || 24;
     // Explanations sit beside the instruction or in the selection panel.
     // Row geometry must already be correct before the shell is mounted.
-    const h = line;
+    const h = this._styleLineHeight(root);
+    // A font, mode, or region change can update CSS row metrics without a
+    // ResizeObserver delivery. Refresh the observed metric only at the same
+    // viewport height, and store the visual line height (not a Hex word).
+    if (h !== this._observedLineHeight && this._observedViewportHeight === this.vp.clientHeight) {
+      this._observedLineHeight = h;
+    }
     root?.style?.setProperty?.('--row-h', h + 'px');
     const words = this._wordCount();
     if (this.wordsPerLine !== words) this.lastTopRow = -1;
@@ -307,6 +322,13 @@ export class CodeViewer {
     this.baseRow = Math.min(this.baseRow, this.maxBase);
     const words = this.wordsPerLine || 1;
     this.rowsEl.style.height = (Math.ceil(this.windowRows / words) * words * this.rowH) + 'px';
+    // CSS breakpoints can expand the viewport before the debounced measure.
+    // Keep the old ASM anchor physically reachable using the larger of the
+    // old pixel extent and the new CSS line extent until measure remaps it.
+    // Do not anticipate row grouping in Hex, which is decided by JS.
+    this.rowsEl.style.minHeight = this.mode === 'asm' && this.windowRows > 0
+      ? 'min(' + WINDOW_PX + 'px, calc(' + this.windowRows + ' * var(--line-h, ' + this.rowH + 'px)))'
+      : '';
     this.invalidate();
   }
 

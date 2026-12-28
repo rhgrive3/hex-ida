@@ -5,7 +5,10 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import test from 'node:test';
 import {closeFunctionOutput} from '../../js/decompiler/c-output-closure.js';
-import {decompileEntry} from '../../tools/validation/phase8/decompile-corpus.mjs';
+import {architectureCompatibilityHints} from '../../js/targets/architecture/legacy-compatibility.js';
+import {analyzeDecodedSemanticFunction} from '../../js/analysis/semantic-function.js';
+import {projectSemanticIrV2ToLegacyV1} from '../../js/semantics/compat/semantic-ir-v2-to-v1.js';
+import {decompileEntry,modelFromAssembly} from '../../tools/validation/phase8/decompile-corpus.mjs';
 
 const cc = ['cc','gcc','clang'].find(c => spawnSync(c,['--version']).status === 0);
 const vectors = [0n, 1n, -1n, 0x80000000800000808000800080808080n,
@@ -77,4 +80,78 @@ for (const phase8Optimize of [false,true]) test('lane NEG/SMOV computed from act
       assert.equal(spawnSync(exe,[],{timeout:3000}).status,0);
     }
   } finally{fs.rmSync(dir,{force:true,recursive:true});}
+});
+
+test('legacy compatibility hints require the owning target and exact register / lane facts', () => {
+  const hints = (kind, metadata, overrides = {}) => architectureCompatibilityHints({
+    kind, operator: overrides.operator ?? overrides.opcode ?? kind,
+    attributes: {
+      machineValueOpcode: overrides.opcode ?? kind,
+      machineIntrinsicId: overrides.intrinsicId,
+      machineEffects: { architectureId: overrides.architectureId ?? 'arm64',
+        operationKind: overrides.operationKind ?? 'value', operationMetadata: metadata },
+    },
+  });
+  const widened = { writePolicy: 'zero-extend-w-write', fromBits: 32, toBits: 64 };
+  const narrowed = { reason: 'a64-w-register-read-is-low-32-of-physical-x', fromBits: 64, toBits: 32 };
+  const packed = { sourceWidthBits: 128, laneWidthBits: 16, laneIndex: 7 };
+  const move = { operator: 'arm64.simd.smov.lane-extract', intrinsicId: 'arm64.simd.smov.lane-extract',
+    operationKind: 'intrinsic' };
+  assert.deepEqual(hints('zext', widened), { registerView: 'zero-extend-32-to-64' });
+  assert.deepEqual(hints('trunc', narrowed), { registerView: 'low-32-of-64' });
+  assert.deepEqual(hints('extract', packed, { opcode: 'extract-lane' }),
+    { packedLane: { index: 7, width: 16, sourceWidth: 128 } });
+  assert.deepEqual(hints('intrinsic', {}, move), { integerLaneOp: 'signed-move' });
+  for (const architectureId of ['riscv64', 'x86_64', 'unknown']) {
+    assert.equal(hints('zext', widened, { architectureId }), null);
+    assert.equal(hints('trunc', narrowed, { architectureId }), null);
+    assert.equal(hints('extract', packed, { architectureId, opcode: 'extract-lane' }), null);
+    assert.equal(hints('intrinsic', {}, { ...move, architectureId }), null);
+  }
+  assert.equal(hints('zext', { ...widened, fromBits: 8 }), null);
+  assert.equal(hints('trunc', { ...narrowed, reason: 'unverified' }), null);
+  assert.equal(hints('extract', { ...packed, laneIndex: 8 }, { opcode: 'extract-lane' }), null);
+  assert.equal(hints('extract', packed, { opcode: 'extract-bits' }), null);
+  assert.equal(hints('intrinsic', {}, { ...move, intrinsicId: 'other' }), null);
+});
+
+test('serialized compatibility rejects forged machine operation kinds at full projection', () => {
+  const name = 'arm64_value_kind';
+  const assembly = 'ldr q0,[x0]\nsmov w1,v0.h[7]\nlsr w1,w1,#1\nadd x0,x1,#1\nret';
+  const model = modelFromAssembly(assembly, name);
+  assert.ok(model);
+  const instructions = model.instructions.map((inst, index) => ({
+    ...inst, mode: 'a64', instructionId: `instruction_authored_neon_${index}`, size: 4, length: 4,
+  }));
+  const { pipeline } = analyzeDecodedSemanticFunction({
+    architecture: 'arm64', platform: 'linux', decoderSemanticVersion: 'authored-assembly-v1',
+    mode: 'a64', binaryId: 'authored-arm64-compat', sliceId: 'authored-a64', instructions, name,
+  });
+  const ir = structuredClone(pipeline.semanticIr);
+  const helpers = new Map([
+    ['__hex_arm64_w_to_x', 'mov'], ['__hex_arm64_x_to_w', 'mov'], ['__hex_lane_16_7', 'bfx'],
+  ]);
+  const verified = projectSemanticIrV2ToLegacyV1(ir).instructions.filter(inst => helpers.has(inst.sub));
+  assert.deepEqual(new Set(verified.map(inst => inst.sub)), new Set(helpers.keys()));
+  const operations = new Map(verified.map(inst => [inst.semanticNodeId, inst.sub]));
+  for (const fault of ['register-read', 'missing', 'wrong-opcode', 'wrong-architecture']) {
+    const forged = structuredClone(ir);
+    for (const node of forged.nodes) {
+      if (!operations.has(node.id)) continue;
+      const attrs = node.attributes, machine = attrs.machineEffects;
+      assert.equal(machine.operationKind, 'value');
+      if (fault === 'register-read') machine.operationKind = 'register-read';
+      if (fault === 'missing') delete machine.operationKind;
+      if (fault === 'wrong-opcode') attrs.machineValueOpcode = 'add';
+      if (fault === 'wrong-architecture') machine.architectureId = 'riscv64';
+    }
+    const projected = projectSemanticIrV2ToLegacyV1(forged);
+    for (const [id, sub] of operations) {
+      const inst = projected.instructions.find(item => item.semanticNodeId === id);
+      assert.equal(inst?.op, helpers.get(sub), `${fault}: ${sub} stays on the conservative legacy path`);
+      assert.notEqual(inst?.sub, sub);
+    }
+    assert.ok(projected.instructions.some(inst => inst.sub === '__hex_smov_16_32'),
+      'the unrelated genuine lane move must still be active');
+  }
 });

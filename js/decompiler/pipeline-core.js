@@ -771,6 +771,24 @@ function isFloatingAstNode(node) {
     || node?.type === 'double';
 }
 
+// The semantic emitter declares an observed scalar vector reduction as an
+// unsigned 64-bit temporary, even though the machine view is an FP register.
+// Use that binding, not a register name or an unknown SSA type, to avoid first
+// converting the integer numerically to double when an FMOV reads its bits.
+function isMaterializedVectorBits(node, width, state) {
+  if (node?.bits !== width || isFloatingAstNode(node)) return false;
+  // The low 32 bits may already be an explicit unsigned view of the same
+  // 64-bit binding. Keep that truncation rather than converting it to float.
+  const carrier = width === 32 && node.kind === 'unary' && node.op === 'trunc'
+    && node.fromBits === 64 && node.signed === false ? node.arg : node;
+  if (carrier?.kind !== 'var' || carrier.bits !== 64 || isFloatingAstNode(carrier)) return false;
+  const observed = state.orderedMaterializations?.get(carrier.ssaId);
+  return !!observed && observed.name === carrier.name && observed.value?.bits === 64 &&
+    observed.value.def === observed.definition && observed.definition?.dst === observed.value &&
+    observed.definition.op === 'bin' && observed.definition.sub === 'xor' &&
+    observed.definition.extra?.compatSource === 'vector-bits';
+}
+
 function canonicalPipelineRegister(reg, isAArch64 = false) {
   const text = String(reg || '').toLowerCase();
   const gp = /^[wx](\d+)$/.exec(text);
@@ -2255,9 +2273,13 @@ function buildValueRaw(v, state, flags = {}) {
       const bitcopy = d.extra?.scalarFpBitcopy;
       if ((d.bits === 32 || d.bits === 64) && (bitcopy === 'toFloat' || bitcopy === 'toInteger')) {
         const width = d.bits;
-        const helper = bitcopy === 'toFloat' ? `__hex_u${width}_to_f${width}` : `__hex_f${width}_to_u${width}`;
-        out = expr.intrinsic(helper, [out], width, bitcopy === 'toFloat' ? null : false, origin(d,v),
-          { floating:bitcopy === 'toFloat' });
+        if (bitcopy === 'toInteger' && isMaterializedVectorBits(out, width, state)) {
+          out = { ...out, source:mergeSource(out.source,origin(d,v)) };
+        } else {
+          const helper = bitcopy === 'toFloat' ? `__hex_u${width}_to_f${width}` : `__hex_f${width}_to_u${width}`;
+          out = expr.intrinsic(helper, [out], width, bitcopy === 'toFloat' ? null : false, origin(d,v),
+            { floating:bitcopy === 'toFloat' });
+        }
       } else {
         const cast = (state.proofOnlyRewrites && !isFloatingMov) ? renderBitvectorCast(out,d.sub,v.bits) : null;
         if (cast) out = {...cast,source:mergeSource(cast.source,origin(d,v))};

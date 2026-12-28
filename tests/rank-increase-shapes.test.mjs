@@ -71,33 +71,79 @@ test('directional supplement does not enlarge the display limit and reports a ca
   assert.equal(rank({base:0x35000n, count:3, hasIdentity:false}).leadSampling, null);
 });
 
+async function investigateCappedLeads(id, { swiftResult, omitMetadata = false }) {
+  const { InvestigationService } = await import('../js/analysis/investigation-service.js');
+  const evidence = fixture({base:0x35000n, count:15, hasIdentity:false});
+  // An applicable Swift metadata producer must finish independently of the
+  // already-complete string/program/shape evidence. Do not fabricate the
+  // aggregate completeness in a prepareGoal stub (#10223).
+  const swiftRegion = { id:'swift-types', section:'__swift5_types', vmAddr:0x39000n, size:4n };
+  const options = { budget:{ pinpoint:0 } };
+  let producerCalls = 0;
+  const app = {
+    backend:{ gen:1 }, symbols:evidence.symbols, program:evidence.program, shapes:evidence.shapes,
+    stringIndex:Object.assign([], { complete:true }),
+    store:{ get:key => key === 'regions' ? [swiftRegion] : null },
+    codeRegion:() => evidence.region,
+    async ensureSwift(producerOptions) {
+      producerCalls++;
+      assert.equal(producerOptions.budget, options.budget);
+      this.swiftModel = swiftResult;
+      return swiftResult;
+    },
+    analysisQueries:{ snapshot:async () => ({ snapshotId:'capped' }), binaryInfo:async () => ({}) },
+  };
+  const service = new InvestigationService(app);
+  service.buildProgram = async () => evidence.program;
+  // Isolate the unavailable-collector boundary in a separate negative
+  // control. All other cases exercise the real metadata collector.
+  if (omitMetadata) service.ensureMetadata = async () => null;
+  const result = await service.investigate(goalFor(id), options);
+  assert.equal(producerCalls, omitMetadata ? 0 : 1, id);
+  return result;
+}
+
+function assertCappedResult(result, id) {
+  assert.deepEqual(result.leadSampling, CAPPED_SAMPLE, id);
+  assert.deepEqual(result.ranked.leadSampling, CAPPED_SAMPLE, id);
+  const leads = result.candidates.filter(c => c.structuralOnly);
+  assert.ok(leads.length > 0 && leads.length <= 8, id);
+}
+
 test('a capped lead sample leaves the confirmed-match scan complete and consistent', async () => {
-  const { InvestigationService, __investigationInternalsForTests:internals } = await import('../js/analysis/investigation-service.js');
   for (const id of ['score', 'custom']) {
-    const evidence = fixture({base:0x35000n, count:15, hasIdentity:false});
-    const strings = Object.assign([], { complete:true });
-    const app = {
-      backend:{ gen:1 }, symbols:evidence.symbols, program:evidence.program, shapes:evidence.shapes,
-      store:{ get:() => null }, codeRegion:() => evidence.region,
-      analysisQueries:{ binaryInfo:async () => ({}) },
-    };
-    const service = new InvestigationService(app);
-    const goal = goalFor(id);
-    service.prepareGoal = async () => {
-      const context = { snapshotId:'capped', snapshot:{ snapshotId:'capped' }, strings, ...evidence, fields:null,
-        goal, binding:internals.captureAnalysisBinding(app, evidence) };
-      context.completeness = internals.completenessFor(context);
-      return Object.freeze(context);
-    };
-    const result = await service.investigate(goal, { budget:{ pinpoint:0 } });
-    assert.deepEqual(result.completeness, { complete:true, reasons:[] }, id);
-    assert.deepEqual(result.leadSampling, CAPPED_SAMPLE, id);
-    assert.deepEqual(result.ranked.leadSampling, CAPPED_SAMPLE, id);
-    const leads = result.candidates.filter(c => c.structuralOnly);
-    assert.ok(leads.length > 0 && leads.length <= 8, id);
+    const swiftResult = Object.freeze({ complete:true, types:[] });
+    const result = await investigateCappedLeads(id, { swiftResult });
+    assert.equal(result.context.metadata.complete, true, id);
+    assert.strictEqual(result.context.metadata.swift, swiftResult, id);
+    assert.deepEqual(result.completeness, { complete:true, reasons:[], lanes:[] }, id);
+    assertCappedResult(result, id);
     for (const c of result.candidates) {
       assert.equal(c.completeness, 'complete', id);
       assert.deepEqual(c.missing, [], id);
+    }
+  }
+});
+
+test('capped leads stay available but cannot hide missing or incomplete required metadata', async () => {
+  for (const id of ['score', 'custom']) {
+    for (const [input, reason] of [
+      [{ omitMetadata:true }, 'metadata-unavailable'],
+      [{ swiftResult:null }, 'swift-metadata-unavailable'],
+      [{ swiftResult:{ complete:false } }, 'swift-metadata-incomplete'],
+    ]) {
+      const label = id + ':' + reason;
+      const result = await investigateCappedLeads(id, input);
+      assert.deepEqual(result.completeness, {
+        complete:false,
+        reasons:[reason],
+        lanes:[{ lane:'metadata', reasons:[reason] }],
+      }, label);
+      assertCappedResult(result, label);
+      for (const c of result.candidates) {
+        assert.equal(c.completeness, 'partial', label);
+        assert.deepEqual(c.missing, [reason], label);
+      }
     }
   }
 });

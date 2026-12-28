@@ -424,8 +424,48 @@ test('解説 keeps one-line rows where the architecture has no notes', () => {
   // A viewer built before the file opened still assumes 4-byte rows; the
   // architecture alone must keep x86-64 compact.
   assert.equal(layout('x86_64', 4), false);
-  const src = fs.readFileSync(new URL('../../js/viewer.js', import.meta.url), 'utf8');
-  assert.match(src, /setRegion\(region\)[\s\S]*?if \(!!this\._notesLayout !== this\._notesLayoutFor\(\)\)[\s\S]*?this\._applyRowHeight\(\);[\s\S]*?this\._recomputeWindow\(false\);/);
+  // Opening a real region must re-evaluate the notes layout before sizing
+  // and resetting the viewport. Exercise public behavior rather than
+  // an obsolete internal calling convention.
+  const dom = installFakeDom({ hoverNone: true });
+  const savedStyle = globalThis.getComputedStyle;
+  try {
+    const root = document.documentElement;
+    // Distinct metrics make stale notes geometry observable in the fixture.
+    globalThis.getComputedStyle = () => ({
+      getPropertyValue: key => key === '--line-h' ? (root.classList.contains('with-notes') ? '42px' : '28px') : '',
+    });
+    const viewport = new FakeElement('div');
+    viewport.clientWidth = 820;
+    viewport.clientHeight = 140;
+    viewport.scrollTop = 0;
+    const rows = new FakeElement('div');
+    const viewer = new CodeViewer({ viewport, rows, backend: {} });
+    try {
+      viewer.setNotes(true);
+      for (const [arch, notes, line, va] of [
+        ['arm64', true, 42, 0x1000n],
+        ['riscv64', false, 28, 0x2000n],
+        ['x86_64', false, 28, 0x3000n],
+        ['arm64', true, 42, 0x4000n],
+      ]) {
+        viewer.setRegion({ id: arch, vmAddr: va, size: 40n, disasm: true,
+          capability: { architecture: arch, fixedInstructionSize: 4 } });
+        assert.equal(root.classList.contains('with-notes'), notes, arch);
+        assert.equal(viewer.rowH, line, arch);
+        assert.equal(rows.style.height, String(line * 10) + 'px', arch);
+        assert.equal(viewer.topAddress(), va, arch);
+        assert.equal(viewer.rowAddress(1), va + 4n, arch);
+        assert.equal(viewport.scrollTop, 0, arch);
+        viewer.goToRow(2, 'top', 1);
+        assert.ok(viewport.scrollTop > 0, arch);
+      }
+    } finally { viewer.dispose(); }
+  } finally {
+    if (savedStyle === undefined) delete globalThis.getComputedStyle;
+    else globalThis.getComputedStyle = savedStyle;
+    dom.restore();
+  }
 });
 
 test('function "•••" menu carries the display toggles; touch CSS gives 44px targets and docks the AI button', () => {

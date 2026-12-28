@@ -859,13 +859,12 @@ function projectVectorBits(node, context, inst, setBasic, inputValues, outputVal
 // Ordinary AdvSIMD signed lane extraction has already selected the lane in
 // the machine IR. Reapply neither the lane index nor the physical register.
 function projectIntegerLaneArithmetic(node, context, inst, setBasic, inputs, outputs) {
-  const id = node.operator;
-  const signedMove = id === 'arm64.simd.smov.lane-extract';
-  const plainMove = id === 'arm64.simd.mov.lane-extract' || id === 'arm64.simd.umov.lane-extract';
-  if (!signedMove && !plainMove && id !== 'arm64.simd.neg') return false;
-  const fx = node.intrinsic, meta = operationMetadata(node), machine = node.attributes?.machineEffects;
-  if (machine?.architectureId !== 'arm64' || machine.operationKind !== 'intrinsic' ||
-      node.attributes.machineIntrinsicId !== id || fx?.determinism !== 'deterministic' ||
+  const operation = context.architectureHints?.integerLaneOp;
+  const signedMove = operation === 'signed-move';
+  const plainMove = operation === 'plain-move';
+  if (!signedMove && !plainMove && operation !== 'negate') return false;
+  const fx = node.intrinsic, meta = operationMetadata(node);
+  if (fx?.determinism !== 'deterministic' ||
       fx.memoryRead?.scope !== 'none' || fx.memoryWrite?.scope !== 'none' || fx.controlEffects?.length !== 0 ||
       inputs.length !== 1 || outputs.length !== 1 || node.inputs.length !== 1 || node.outputs.length !== 1 ||
       fx.inputs?.length !== 1 || fx.outputs?.length !== 1 || fx.inputs[0] !== node.inputs[0] ||
@@ -1286,10 +1285,9 @@ export function projectNode(node, context) {
       // AArch64 W-write is a hardware boundary, not a type hint. Legacy MOV
       // elision otherwise loses the modulo-32 result when the next X use is
       // inlined (e.g. add w0,...; add x0,...).
-      if (context.laneGpMove && attrs.machineEffects?.architectureId === 'arm64' &&
-          (opMeta.writePolicy === 'zero-extend-w-write' || opMeta.reason === 'a64-w-register-write-zeroes-upper-32') &&
+      if (context.laneGpMove && context.architectureHints?.registerView === 'zero-extend-32-to-64' &&
           node.inputs.length === 1 && node.outputs.length === 1 &&
-          opMeta.fromBits === 32 && opMeta.toBits === 64 && inputValues[0]?.bits === 32 && primaryOutput?.bits === 64) {
+          inputValues[0]?.bits === 32 && primaryOutput?.bits === 64) {
         setBasic(V1_OP.UN, '__hex_arm64_w_to_x');
         break;
       }
@@ -1302,10 +1300,9 @@ export function projectNode(node, context) {
     case 'trunc': {
       // A W consumer reads only the low half of a prior X result. Truncating
       // after its operation instead is wrong for right shifts and compares.
-      if (context.laneGpMove && attrs.machineEffects?.architectureId === 'arm64' &&
-          opMeta.reason === 'a64-w-register-read-is-low-32-of-physical-x' &&
+      if (context.laneGpMove && context.architectureHints?.registerView === 'low-32-of-64' &&
           node.inputs.length === 1 && node.outputs.length === 1 &&
-          opMeta.fromBits === 64 && opMeta.toBits === 32 && inputValues[0]?.bits === 64 && primaryOutput?.bits === 32) {
+          inputValues[0]?.bits === 64 && primaryOutput?.bits === 32) {
         setBasic(V1_OP.UN, '__hex_arm64_x_to_w');
         break;
       }
@@ -1321,16 +1318,13 @@ export function projectNode(node, context) {
       inst.extra.sourceBits = Number(attrs.fromBits ?? opMeta.fromBits ?? inputValues[0]?.bits ?? 0) || null;
       inst.extra.targetBits = Number(attrs.toBits ?? opMeta.toBits ?? primaryOutput?.bits ?? 0) || null;
       break;
-    case 'extract':
-      // AdvSIMD extracts index * laneWidth, not bit zero. The legacy
-      // bit_extract helper accepts only uint64: a high lane needs the full
-      // vector. Retain arbitrary-width extracts on the old path.
-      if (attrs.machineValueOpcode === 'extract-lane' && attrs.machineEffects?.architectureId === 'arm64' &&
-          inputValues.length === 1 && inputValues[0].bits === 128 && opMeta.sourceWidthBits === 128 &&
-          primaryOutput?.machineType?.kind === 'bitvector' &&
-          [8,16,32,64].includes(opMeta.laneWidthBits) && primaryOutput?.bits === opMeta.laneWidthBits &&
-          Number.isInteger(opMeta.laneIndex) && opMeta.laneIndex >= 0 && opMeta.laneIndex < 128 / opMeta.laneWidthBits) {
-        setBasic(V1_OP.UN, `__hex_lane_${opMeta.laneWidthBits}_${opMeta.laneIndex}`);
+    case 'extract': {
+      // A packed lane is not bit zero. The legacy bit_extract helper accepts
+      // only uint64, so a verified high lane needs the full vector input.
+      const lane = context.architectureHints?.packedLane;
+      if (lane && inputValues.length === 1 && inputValues[0].bits === lane.sourceWidth &&
+          primaryOutput?.machineType?.kind === 'bitvector' && primaryOutput?.bits === lane.width) {
+        setBasic(V1_OP.UN, `__hex_lane_${lane.width}_${lane.index}`);
         break;
       }
       setBasic(V1_OP.BFX, 'extract');
@@ -1338,6 +1332,7 @@ export function projectNode(node, context) {
       inst.extra.width = attrs.width ?? attrs.fieldWidth ?? opMeta.width ?? opMeta.fieldWidth ?? primaryOutput?.bits ?? null;
       inst.extra.signed = attrs.signed === true || opMeta.signed === true;
       break;
+    }
     case 'insert':
       setBasic(V1_OP.BFI, 'insert');
       inst.extra.lsb = attrs.lsb ?? attrs.offset ?? opMeta.lsb ?? null;

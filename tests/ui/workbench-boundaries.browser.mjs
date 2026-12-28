@@ -520,6 +520,7 @@ try {
       await page.setViewportSize({width, height:494});
       await page.waitForFunction(h => window.__app.viewer.rowH === h, expectedHeight);
       await settle(page);
+      await page.waitForFunction(() => window.__app._resizeTimer === null && !window.__app.viewer.frame);
     };
     const position = () => page.evaluate(() => {
       const v = window.__app.viewer;
@@ -527,18 +528,66 @@ try {
     });
     for (const [wide, narrow] of [[1024,507],[1366,678]]) {
       await changeWidth(wide, 22);
-      await page.evaluate(() => {
-        const v = window.__app.viewer;
-        v.goToRow(26,'top');
-        v.vp.scrollTop += 11;
-      });
+      for (const [row, inset] of [[0,0],[7,13],[19,5],[26,11],[45,10]]) {
+        await page.evaluate(([row, inset]) => {
+          const v = window.__app.viewer;
+          v.goToRow(row,'top',inset);
+        }, [row,inset]);
+        await settle(page);
+        const before = await position();
+        assert.equal(before[1], inset);
+        await changeWidth(narrow, 24);
+        assert.deepEqual(await position(), before);
+        await changeWidth(wide, 22);
+        assert.deepEqual(await position(), before);
+      }
+    }
+
+    // Near the end, the narrow viewport can fit the old logical row even
+    // though its old pixel offset exceeded the old-height canvas's limit.
+    // At row 46 this may also hit the genuine new-height canvas limit:
+    // only that final physical clamp is allowed.
+    await page.evaluate(() => window.__app.viewer.goToRow(46, 'top', 10));
+    await changeWidth(678, 24);
+    const [actualNearEnd, expectedNearEnd] = await page.evaluate(() => {
+      const v = window.__app.viewer;
+      return [v.vp.scrollTop, Math.min(46 * v.rowH + 10, v.vp.scrollHeight - v.vp.clientHeight)];
+    });
+    assert.equal(actualNearEnd, expectedNearEnd);
+    await changeWidth(1366, 22);
+
+    // At the physical end the same logical top may not fit in the next
+    // viewport. Let the scroller clamp it, without changing selected VA.
+    await page.evaluate(() => {
+      const v = window.__app.viewer;
+      v.goToRow(v.totalRows - 1, 'top');
+    });
+    const selectedAtEnd = (await position())[2];
+    await changeWidth(678, 24);
+    assert.equal(await page.evaluate(() => {
+      const { vp } = window.__app.viewer;
+      return Math.abs(vp.scrollHeight - vp.clientHeight - vp.scrollTop) <= 1;
+    }), true);
+    assert.equal((await position())[2],selectedAtEnd);
+  });
+  await samplePage(browser, server, 'ja-JP', 820, 1180, async page => {
+    await page.evaluate(() => {
+      const v = window.__app.viewer;
+      v.select(4);
+      v.goToRow(2, 'top', 3);
+    });
+    const position = () => page.evaluate(() => {
+      const v = window.__app.viewer;
+      return [v.topAddress().toString(), v.vp.scrollTop % v.rowH, v.rowAddress(v.selectedRow).toString()];
+    });
+    const initial = await position();
+    assert.equal(initial[1],3);
+    for (const [width,height] of [[1180,820],[390,844],[820,1180]]) {
+      await page.setViewportSize({width,height});
+      await page.evaluate(() => window.dispatchEvent(new Event('orientationchange')));
       await settle(page);
-      const before = await position();
-      assert.equal(before[1], 11);
-      await changeWidth(narrow, 24);
-      assert.deepEqual(await position(), before);
-      await changeWidth(wide, 22);
-      assert.deepEqual(await position(), before);
+      await page.waitForFunction(() => window.__app._resizeTimer === null && !window.__app.viewer.frame);
+      assert.deepEqual(await position(),initial);
     }
   });
   const scaled = await chromium.launch({ args: ['--force-device-scale-factor=0.9'] });

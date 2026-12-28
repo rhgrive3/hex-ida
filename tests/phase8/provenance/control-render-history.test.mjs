@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { expr, sourceOf } from '../../../js/decompiler/ast/nodes.js';
 import { fixture as irFixture } from '../helpers/ir-fixtures.mjs';
 import { decompileSemantic, readSemanticControlRenderHistory, readSemanticControlLineHistory, INITIAL_CONTROL_RENDER_FORMS } from '../../../js/decompiler/semantic-core.js';
 import { buildIR } from '../../../js/ir-core.js';
@@ -16,8 +17,17 @@ import { BRANCH, validateRoadmapInventory } from '../../../tools/validation/anal
 
 const rules = map => map.ledger.filter(record => record.proof === 'observed-control-render-not-cfg-equivalence');
 function fixture(kind, options = {}) {
+  const owned = kind.startsWith('owned-');
+  if (owned) kind = kind.slice(6);
   const f = irFixture('control_' + kind); f.block(0);
-  const condition = f.opaque(1); condition.reg = 'x0';
+  let condition;
+  if (owned) {
+    const input = f.opaque(32); input.reg = 'x0';
+    condition = f.binary('sub', input, f.constant(9n, 32), 1);
+    condition.def.op = 'cmp'; condition.def.bits = 32;
+  } else {
+    condition = f.opaque(1); condition.reg = 'x0';
+  }
   if (kind === 'one-sided') {
     f.conditionalBranch(condition, 1, 2); f.block(1); f.branch(2); f.block(2); f.ret();
   } else if (kind === 'if-else') {
@@ -66,6 +76,7 @@ function fixture(kind, options = {}) {
     inst.id = 800 + index; inst.row = index; inst.address = 0x8000n + BigInt(index * 4);
     if (inst.op === 'unknown') inst.text = 'local_ab';
     if (inst.op === 'cbr' && kind !== 'faithful') inst.extra = { ...inst.extra, targetBlock:ir.blocks[inst.block].succ[0] };
+    if (inst.op === 'cbr' && owned) inst.cond = 'eq';
   });
   for (const block of ir.blocks) { block.startRow=block.insts[0].row; block.endRow=block.insts.at(-1).row; }
   const model = { name:'control_' + kind, instructions:ir.instructions, calls:[] };
@@ -109,7 +120,7 @@ test('loop, residual, switch and faithful forms retain their actual distinct emi
 
 test('core/public consumers and actual condition replacement retain initial history across replay', () => {
   let replacements = 0;
-  for (const enhance of [enhanceCore, enhancePublic]) for (const kind of ['one-sided', 'if-else', 'loop', 'faithful', 'unsupported']) {
+  for (const enhance of [enhanceCore, enhancePublic]) for (const kind of ['one-sided', 'if-else', 'loop', 'faithful', 'unsupported', 'owned-inverted-loop']) {
     const f = fixture(kind), enhanced = enhance(f.seed, f.model, f.opts);
     let result = applyPhase8Projection(enhanced, analysis());
     assert.equal(result.renderProvenance.completeness, 'complete', JSON.stringify({kind,reasons:result.renderProvenance.reasons,binding:enhanced.expressionHistoryBinding}));
@@ -136,7 +147,7 @@ test('render-only projection preserves structured conditions rather than substit
 });
 
 test('ordinary projection preserves an inverted loop predicate selected by the actual emitter', () => {
-  const f = fixture('inverted-loop'), canonical = structuredClone(f.ir);
+  const f = fixture('owned-inverted-loop'), canonical = structuredClone(f.ir);
   const initial = f.seed.lines.find(line => line.text.startsWith('while ('));
   assert.ok(initial);
   assert.equal(readSemanticControlLineHistory(initial,f.ir).selection.invert,true);
@@ -152,6 +163,25 @@ test('ordinary projection preserves an inverted loop predicate selected by the a
   assert.equal(replay.pseudocode,output.pseudocode);
   initial.text += ' changed';
   assert.equal(applyPhase8Projection(output,analysis()).renderProvenance.completeness,'incomplete');
+});
+
+test('actual branch text never consumes a foreign condition presented at the same row', () => {
+  const f = fixture('owned-inverted-loop');
+  const real = enhanceCore(f.seed, f.model, f.opts);
+  const old = real.cAst.body.find(node => node.text.startsWith('while (')).text;
+  const positive = fixture('owned-inverted-loop');
+  const checked = applyPhase8Projection(enhanceCore(positive.seed, positive.model, positive.opts), analysis());
+  assert.ok(checked.rewriteProof.some(record => record.rule === 'replace-initial-control-condition'));
+  const foreign = {
+    ...real.semanticAst.conditions[0],
+    expression:expr.constant(0, 1, false, sourceOf({ address:0xface0n, row:999 })),
+  };
+  real.semanticAst.conditions[0] = foreign;
+  const result = applyPhase8Projection(real, analysis());
+  assert.equal(result.cAst.body.find(node => node.text.startsWith('while (')).text, old);
+  assert.ok(!result.rewriteProof.some(record => record.rule === 'replace-initial-control-condition'));
+  assert.ok(result.sourceMap.every(mapping => !mapping.source.addresses.includes(0xface0n)),
+    'an unowned proposal must not create reverse-navigation origins');
 });
 
 test('nested natural loops retain each header, back edge and exit in the actual emitter', () => {
@@ -223,8 +253,8 @@ test('copied result metadata cannot issue initial control history', () => {
 });
 
 test('the owned condition handoff rejects any extra callback write beside its exact text replacement', () => {
-  const f=fixture('one-sided'),enhanced=enhanceCore(f.seed,f.model,f.opts);
-  const node=enhanced.cAst.body.find(node=>node.semantic?.op==='control-render'),before=node.text;
+  const f=fixture('owned-inverted-loop'),enhanced=enhanceCore(f.seed,f.model,f.opts);
+  const node=enhanced.cAst.body.find(node=>node.text.startsWith('while (')),before=node.text;
   let changed=false;
   const result=applyPhase8Projection(enhanced,analysis(),{shouldAbort(){
     if(!changed&&node.text!==before){node.indent++;changed=true;}return false;
@@ -232,6 +262,37 @@ test('the owned condition handoff rejects any extra callback write beside its ex
   assert.equal(changed,true,'callback must run after the actual owned text write');
   assert.equal(result.renderProvenance.completeness,'incomplete');
   assert.ok(result.phase8Projection.history.reasons.includes('initial-control-handoff-unavailable'));
+});
+
+test('a stale or cancelled live condition handoff restores its exact source text before publication', () => {
+  for (const mode of ['expression', 'slot', 'machine-input', 'late-finalization', 'late-real-row', 'cancel']) {
+    const f = fixture('owned-inverted-loop');
+    const result = enhanceCore(f.seed,f.model,f.opts);
+    const node = result.cAst.body.find(node => node.text.startsWith('while (')), old = node.text;
+    const proposal = result.semanticAst.conditions[0];
+    const foreign = expr.constant(1, 1, false, sourceOf({ address:0xface0n, row:999 }));
+    const other = fixture('owned-inverted-loop');
+    const alternate = enhanceCore(other.seed,other.model,other.opts).semanticAst.conditions[0];
+    let reached = false;
+    const output = applyPhase8Projection(result, analysis(), { shouldAbort() {
+      if (reached) return mode === 'cancel';
+      if (node.text === old || ((mode === 'late-finalization' || mode === 'late-real-row') &&
+          !new Error().stack?.includes('runFinalize'))) return false;
+      reached = true;
+      if (mode === 'expression' || mode === 'late-finalization') proposal.expression = foreign;
+      else if (mode === 'slot') result.semanticAst.conditions[0] = { ...proposal, expression:foreign };
+      else if (mode === 'late-real-row') result.semanticAst.conditions[0] = alternate;
+      else if (mode === 'machine-input') f.ir.instructions.find(inst => inst.op === 'cmp').sub = 'and';
+      return mode === 'cancel';
+    }});
+    assert.ok(reached, mode);
+    assert.equal(node.text, old, mode + ' caller-owned control row');
+    assert.equal(output.cAst.body.find(node => node.text.startsWith('while (')).text, old, mode);
+    assert.ok(!output.rewriteProof?.some(record => record.rule === 'replace-initial-control-condition'), mode);
+    assert.ok(!output.sourceMap?.some(entry => entry.source.addresses.includes(0xface0n)), mode);
+    if (mode === 'expression' || mode === 'late-finalization') assert.equal(proposal.expression, foreign, mode);
+    if (mode === 'late-real-row') assert.equal(result.semanticAst.conditions[0], alternate, mode);
+  }
 });
 
 test('later replay cannot forget a mutation to the original emitter line or structural inputs', () => {

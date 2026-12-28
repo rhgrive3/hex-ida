@@ -5,6 +5,7 @@ import { weakestCompleteness } from '../status.js';
 const CANONICAL_VERDICTS = new Set([
   'confirmed', 'supported', 'likely', 'unverified', 'contradicted', 'unknown', 'inconclusive',
 ]);
+const SIGNATURE_NAME_SOURCES = new Set(['hexsig', 'hexsig-masked', 'hexsig-struct']);
 const MAX_EVIDENCE_ROWS = 5_000;
 const MAX_UPSTREAM_TOTAL_CACHE = 64;
 
@@ -72,6 +73,24 @@ function projectEvidence(kind, value, extra = {}, fallbackVerdict = 'unverified'
   const rawEvidenceId = extra.evidenceId ?? value?.evidenceId ?? value?.id ?? evidence?.evidenceId ?? evidence?.id ?? null;
   const evidenceId = canonicalEvidenceId(rawEvidenceId);
   return { ...extra, evidenceId, kind: typeof value?.kind === 'string' && value.kind.trim() ? value.kind : kind, verdict: canonicalVerdict(value, fallbackVerdict), source, detail, evidence };
+}
+
+function functionNameRow(address, name, origin) {
+  const row = projectEvidence('function-name', origin ?? {}, {
+    title: 'Function name', address, detail: typeof name === 'string' ? name : null,
+  });
+  if (!SIGNATURE_NAME_SOURCES.has(origin?.source) || origin?.confirmed === true || origin?.manual === true) return row;
+  // A match suggests a name; it does not prove one. Keep this snapshot-owned
+  // even when the independent analysis evidence store has no rows.
+  return {
+    ...row,
+    kind: 'function-name',
+    verdict: row.verdict === 'contradicted' ? 'contradicted' : 'unverified',
+    nameInference: {
+      method: 'signature-match',
+      libraryName: typeof origin.libName === 'string' ? origin.libName.trim() || null : null,
+    },
+  };
 }
 
 function combinedCompleteness(base, functionResult, baseHasNext) {
@@ -157,7 +176,7 @@ export function createAppAnalysisQueryAdapter(app) {
         const boundaryEvidence = app?.symbols?.functionEvidence?.(address) ?? null;
         const name = app?.symbols?.nameAt?.(address) ?? null;
         const nameEvidence = app?.symbols?.nameEvidence?.(address) ?? null;
-        if (name != null || nameEvidence) prefix.push(projectEvidence('function-name', nameEvidence ?? {}, { title: 'Function name', address, detail: typeof name === 'string' ? name : null }));
+        if (name != null || nameEvidence) prefix.push(functionNameRow(address, name, nameEvidence));
         if (boundaryEvidence) prefix.push(projectEvidence('function-boundary', boundaryEvidence, { title: 'Function boundary', address }));
       }
 
