@@ -53,7 +53,7 @@ export const GOALS = [
   },
   {
     id: 'defense', ja: '防御力', en: 'Defence', icon: '🛡️',
-    strong: [/defen[cs]e/i, /\bdef\b/i, /armor|armour/i, /resist/i, /防御/, /ぼうぎょ/, /耐性/],
+    strong: [/defen[cs]e/i, /\bdef\b/i, /armor|armour/i, /resist/i, /アーマー/, /防御/, /ぼうぎょ/, /耐性/],
     weak: [/\bguard\b/i, /\bshield\b/i, /盾/],
     avoid: [
       /(?:scope|raii|unlock|lock)[\s_-]*guard/i,
@@ -455,7 +455,7 @@ const FIELD_VOCAB = {
   },
   defense: {
     strong: [/\bdefen[cs]e\b/, /\bdef\b/, /\barmou?r\b/, /\bresist(ance)?\b/, /\bguard\b/,
-      /防御/, /耐性/],
+      /防御/, /アーマー/, /耐性/],
     weak: [/\bshield\b/, /\bblock\b/],
     type: 'number', prefer: ['plain', 'current'],
   },
@@ -839,6 +839,14 @@ const SYNONYMS = [
   [/アイテム|item|装備/i, ['item', 'inventory', 'equip', 'アイテム']],
   [/敵|enemy|モンスター|monster/i, ['enemy', 'monster', 'mob', '敵']],
   [/味方|player|プレイヤー|自分/i, ['player', 'user', 'hero', 'プレイヤー']],
+  // REG-QUANTITY-WORDS (tests/member-label-rank.test.mjs): 「弾薬」だけでは
+  // "ammo" と書かれたプログラムから候補が 1 件も出なかった。
+  [/弾薬|弾数|残弾|\bammo\b/i, ['ammo', 'ammunition', '弾薬']],
+  [/残機/i, ['lives', '残機']],
+  [/食料|食糧/i, ['food', '食料']],
+  [/評判|名声|\breputation\b/i, ['reputation', 'fame', '評判']],
+  [/^\s*mp\s*$|マナ(?!ー)|魔力|\bmana\b/i, ['mana', 'mp', '魔力']],
+  [/シールド|\bshields?\b/i, ['shield', 'シールド']],
   [/時間|time|タイマー|timer/i, ['time', 'timer', 'duration']],
   [/回数|\bcounts?\b|カウント/i, ['count', 'num', 'times']],
   [/移動速度|速度|素早さ|\bspeed\b|スピード|velocity/i, ['speed', 'moveSpeed', 'velocity', '速度', 'スピード']],

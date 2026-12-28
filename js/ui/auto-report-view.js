@@ -1,5 +1,6 @@
 // @ts-check
 import { goalFromPreset } from '../goals.js';
+import { pick } from '../i18n.js';
 import { canonicalClaimVerdict } from '../analysis/query/product-surface.js';
 
 // REG-RESULT-INVESTIGATION (tests/ui/browser.mjs and
@@ -72,9 +73,18 @@ export function reportSections(t) {
 }
 
 const STRUCTURAL_REASONS = {
+  'value-form':['受け取った量で値を書き換える形（何の値かは不明）', 'Changes a stored value by a given amount (which value is unknown)'],
   'threshold-coefficient':['閾値表の係数から整数を計算（用途は未確認）', 'Computes an integer using a threshold-table coefficient (purpose unverified)'],
   'threshold-input-return':['呼び出し後の結果レジスタが閾値表の検索キーになる（用途は未確認）', 'Result register after call feeds a threshold-table lookup (purpose unverified)'],
 };
+
+// REG-STATE-KEY-NOTE (tests/state-key-rank.test.mjs): the service noted that the
+// evidence from stored values was cut or missing, and no screen said so.
+/** What the notes of a ranking say about stored-value evidence, or ''. */
+export function storedValueNote(notes) {
+  return notes?.includes('state-keys-failed') ? pick('保存値からの手がかりは取得できず', 'Stored-value hints unavailable')
+    : notes?.includes('state-keys-partial') ? pick('保存値からの手がかりは一部のみ', 'Stored-value hints are partial') : '';
+}
 
 export function structuralReason(code, t) {
   return Object.hasOwn(STRUCTURAL_REASONS, code) ? t(...STRUCTURAL_REASONS[code]) : '';

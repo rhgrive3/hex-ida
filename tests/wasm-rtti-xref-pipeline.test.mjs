@@ -427,6 +427,27 @@ test('REG-RTTI-RANGE-PLAN: nested ranges respect both scan limits and retain sor
   assert.deepEqual([...result.addedByFunction.keys()], [textVa, textVa + 4096n, textVa + 8192n]);
 });
 
+test('REG-VTABLE-PAGES: more than 262,144 functions are scanned in pages with one owner each', async () => {
+  const { resolveVtableRefOwners } = await import('../js/analysis/cxx/vtable-ref-resolver.js');
+  const textVa = 0x100000000n, count = 262144 + 5000, last = count - 1, length = count * 8;
+  const functions = Array.from({ length:count }, (_, i) => ({ start:textVa + BigInt(i * 8) }));
+  // A second record at the page cut must not split the group of equal starts.
+  functions[262143] = { start:functions[262142].start };
+  const codeBytes = new Uint8Array(length), dv = new DataView(codeBytes.buffer);
+  const table = textVa + 0x2000n, users = [262141, 262142, 262144, last];
+  for (const i of users) {
+    const pages = Number((table >> 12n) - ((textVa + BigInt(i * 8)) >> 12n)), imm = pages & 0x1fffff;
+    dv.setUint32(i * 8, (0x90000008 | (imm & 3) << 29 | (imm >> 2) << 5) >>> 0, true);
+    dv.setUint32(i * 8 + 4, 0x91000109, true);
+  }
+  const cxxRtti = { classes:[{ className:'Box', vtableVas:[table] }], byFunction:new Map() };
+  const run = list => resolveVtableRefOwners({ autoWasm:true, textVa, codeBytes, functions:list, cxxRtti });
+  const result = run(functions);
+  assert.deepEqual([...result.addedByFunction.keys()], users.map(i => functions[i].start));
+  assert.equal(result.stats.scannedFunctions, count - 1);
+  assert.throws(() => run([functions[1], functions[0], ...functions.slice(2)]), { code:'AUTO_WASM_REQUIRED' });
+});
+
 test('REG-VTABLE-PACKED: size hints, known starts and duplicate boundaries survive packed planning', async () => {
   const { getHexEngineExports } = await import('../js/core/hex-engine-wasm.js');
   const engine = getHexEngineExports(), size = 32*5;

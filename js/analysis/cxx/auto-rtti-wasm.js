@@ -55,7 +55,7 @@ export function nativeOwners(bases, mode, emit) {
 // address pairs and one byte of flags per function. Even a known
 // function may terminate its predecessor, so filtering stays native.
 function referenceInputs(source,opts,parse) {
-  const cap=262144;
+  const cap=1<<22;
   let n=0, input=new Float64Array(2*Math.min(cap,source.length || 0));
   let flags=new Uint8Array(input.length/2);
   const rows=typeof source[Symbol.iterator]==='function' ? source : Array.from(source);
@@ -77,8 +77,27 @@ function referenceInputs(source,opts,parse) {
   return {input,flags,n};
 }
 
+// REG-VTABLE-PAGES (tests/wasm-rtti-xref-pipeline.test.mjs): an app with more
+// than 262,144 functions lost its whole overview to AUTO_WASM_REQUIRED. Scan
+// sorted functions in pages. The row after a page is passed as a known
+// function, so it still ends its predecessor but is not scanned twice.
+const RANGE_PAGE=262144;
+function rangePages(input,n) {
+  if (n<=RANGE_PAGE) return [[0,n,n]];
+  for (let i=1;i<n;++i) if (!(input[2*i]>=input[2*i-2])) autoWasmRequired('auto_vtable_ranges','range_limit');
+  const pages=[];
+  for (let from=0;from<n;) {
+    let to=Math.min(n,from+RANGE_PAGE-1);
+    while (to<n && to>from && input[2*to]===input[2*to-2]) --to;
+    if (to===from) autoWasmRequired('auto_vtable_ranges','range_limit');
+    pages.push([from,to,Math.min(n,to+1)]);
+    from=to;
+  }
+  return pages;
+}
+
 export function automaticReferences(opts,classes,tableMap,codeBytes,textVa,parse) {
-  const {n,input,flags}=referenceInputs(opts.functions || [],opts,parse);
+  const {n:rows,input,flags}=referenceInputs(opts.functions || [],opts,parse);
   if (tableMap.size>262144) autoWasmRequired('auto_vtable_ranges','range_limit');
   const addresses=BigUint64Array.from(tableMap.keys(),BigInt);
   const tableClasses=Array.from(tableMap.values(),group=>Array.isArray(group) ? Array.from(group) : group);
@@ -94,15 +113,18 @@ export function automaticReferences(opts,classes,tableMap,codeBytes,textVa,parse
       slotIndex:null,isShared:!!shared,sharedOwners:shared?sortedWords(Array.from(shared,i=>classes[i].className)):[],isVtableRef:true});
   });
   const v=addresses.length, limit=256*1024;
-  const bytes=Math.max(32*n,8*(n+36)+12*v+3*limit);
   const code=new Uint8Array(codeBytes.buffer,codeBytes.byteOffset,codeBytes.length);
   const byFunction=new Map();
   let pages=0;
   // REG-VTABLE-RESIDENT. Only native byte requests cross the boundary.
   // A provider or an owner callback must never run during this lease.
-  const scannedFunctions=!n ? 0 : requireAutoBatch('auto_vtable_ranges','hex_auto_vtable_refs',bytes,(run,buffer,ptr)=>{
-    new Float64Array(buffer,ptr,2*n).set(input.subarray(0,2*n));
-    new Uint8Array(buffer,ptr+16*n,n).set(flags.subarray(0,n));
+  const scan=(from,to,last)=>{
+  const n=last-from, bytes=Math.max(32*n,8*(n+36)+12*v+3*limit);
+  return requireAutoBatch('auto_vtable_ranges','hex_auto_vtable_refs',bytes,(run,buffer,ptr)=>{
+    new Float64Array(buffer,ptr,2*n).set(input.subarray(2*from,2*last));
+    const known=new Uint8Array(buffer,ptr+16*n,n);
+    known.set(flags.subarray(from,last));
+    if (last>to) known[n-1]|=1;
     if (run(ptr,bytes,textVa,n,v,0x80000000,code.length)!==0) return null;
     const page=new Uint32Array(buffer,ptr+8*n,5);
     new BigUint64Array(buffer,ptr+8*(n+36),v).set(addresses);
@@ -127,6 +149,9 @@ export function automaticReferences(opts,classes,tableMap,codeBytes,textVa,parse
     }
     return page[0];
   });
+  };
+  let scannedFunctions=0;
+  if (rows) for (const [from,to,last] of rangePages(input,rows)) scannedFunctions+=scan(from,to,last);
   for (let i=0;i<pages;++i) recordWasmCall('auto_vtable_refs');
   for (const [fn,ids] of byFunction) owners.add(fn,ids.length,put => {
     for (const id of ids) put(id,0,0);

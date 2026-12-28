@@ -554,7 +554,8 @@ export async function autoAnalyze(opts) {
   progress({ phase: 'goals', done: 0, all });
   await tick();
   const prepared = await paceSteps(prepareRankContextSteps({
-    strings, symbols, region, vendors, classOwners, program, autoWasm: true,
+    strings, symbols, region, vendors, classOwners, program,
+    stateKeys: o.stateKeys ?? null, fieldLabels: o.fieldLabels ?? null, valueForms: o.valueForms ?? null, autoWasm: true,
   }), { isCancelled: cancelled });
   if (prepared.cancelled) { report.notes.push('cancelled'); return report; }
   let sharedRankCtx = prepared.value;
