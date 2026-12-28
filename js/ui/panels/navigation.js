@@ -629,6 +629,7 @@ const XREF_KIND_TEXT = Object.freeze({
   write: ['書き込み', 'write'],
   data: ['データ参照', 'data'],
   'data-pointer': ['データ内のポインタ', 'data pointer'],
+  'objc-method': ['Objective-C メソッド表（実装アドレス）', 'Objective-C method table (implementation entry)'],
   'address-taken': ['アドレス取得', 'address taken'],
   'indirect-resolved': ['間接呼び出し（解決済み）', 'indirect call (resolved)'],
 });
@@ -741,7 +742,8 @@ export function showXrefs(app, target) {
       // without it most rows were bare addresses.
       // REG-MACHO-DATA-XREF (tests/ui/issue-bainary-L3-show-xrefs.test.mjs):
       // a table slot at 0x102304698 has no containing caller.
-      const pointer = row.kind === 'data-pointer';
+      const method = row.kind === 'objc-method';
+      const pointer = row.kind === 'data-pointer' || method;
       let callerStart = pointer ? null : app.symbols?.functionAt?.(site)?.start ?? null;
       if (!pointer && callerStart == null) {
         try { callerStart = app.symbols?.functionStartAt?.(site) ?? null; } catch { callerStart = null; }
@@ -760,9 +762,9 @@ export function showXrefs(app, target) {
       const owner = callerStart != null && site > callerStart
         ? `${ownerName}+0x${(site - callerStart).toString(16).toUpperCase()}`
         : ownerName;
-      frag.append(tapRow(prettyName(owner), {
+      frag.append(tapRow(prettyName(method && row.name ? row.name : owner), {
         mono:true,
-        sub:pointer ? xrefKindLabel(row.kind) : `${addrHex(site)} · ${xrefKindLabel(row.kind || row.refKind || 'reference')}`,
+        sub:pointer && !method ? xrefKindLabel(row.kind) : `${addrHex(site)} · ${xrefKindLabel(row.kind || row.refKind || 'reference')}`,
         onTap:() => {
           sheet.close();
           const router = typeof window !== 'undefined' ? window.__hexUi?.router : null;

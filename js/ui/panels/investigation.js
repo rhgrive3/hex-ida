@@ -16,11 +16,11 @@ import { notifyMission } from '../mission.js';
 import { pinpointMatchesAddress, validatedLocationSiteAddresses, verdictDisplayLabel } from '../function-analysis-presentation.js';
 
 function isAbort(error) { return error?.name === 'AbortError' || error?.code === 'ABORT_ERR'; }
-function functionLabel(app, address) {
+function functionLabel(app, address, fallback = null) {
   if (address == null) return pick('不明な関数', 'Unknown function');
   try {
     const big = typeof address === 'bigint' ? address : BigInt(address);
-    return prettyName(app.symbols?.nameAt?.(big)) || `sub_${big.toString(16).toUpperCase()}`;
+    return prettyName(app.symbols?.nameAt?.(big) || fallback) || `sub_${big.toString(16).toUpperCase()}`;
   } catch {
     return prettyName(app.symbols?.nameAt?.(address)) || String(address);
   }
@@ -261,10 +261,9 @@ export function describeStrongestAnswer(app, goal, pin, rankedCandidates = []) {
   }
   const address = rawAddr ?? matchedCandidate?.addr ?? null;
   const answerField = address == null ? fieldOf(pin?.top) : null;
-  const title = pin?.top?.name
-    || (address != null ? functionLabel(app, address) : (answerField ? fieldLabel(answerField) : pin?.top?.field?.name))
-    || matchedCandidate?.name
-    || goalLabel(goal);
+  const title = address != null
+    ? functionLabel(app, address, pin?.top?.name || matchedCandidate?.name)
+    : pin?.top?.name || (answerField ? fieldLabel(answerField) : pin?.top?.field?.name) || goalLabel(goal);
   const addrText = address != null ? safeAddrHex(address) : '';
   const reasonsSource = pin?.top?.reasons?.length
     ? pin.top.reasons
@@ -585,16 +584,21 @@ function staticEvidence(candidates, top) {
 // REG-LEAD-PREVIEW (tests/ui/investigation-candidate-presentation.test.mjs):
 // A sheet with only weak matches used to show no functions. Preview one per
 // kind without giving it a rank or changing the underlying evidence.
-function appendCandidateList(host, app, candidates, open, { showStructure = false, explicitLabel = false, ranked = null } = {}) {
+function appendCandidateList(host, app, candidates, open, { showStructure = false, explicitLabel = false, ranked = null, answer = null } = {}) {
   const groups = { main:[], names:[], structure:[], references:[], callees:[] };
   const entries = candidates.map(candidate => {
-    const group = candidateGroup(candidate, explicitLabel);
-    const rank = groups.main.length + 1;
-    const tag = candidate.structuralOnly ? pick('構造候補', 'Structural lead')
-      : group !== 'main' ? pick('未確認', 'Unverified') : rank <= 3 ? `#${rank}` : '';
+    // REG-ANSWER-LABEL (tests/ui/investigation-candidate-presentation.test.mjs):
+    // a name-only lead may now be the direct answer. Use its resolved
+    // verdict instead of "Unverified", never an accessor's field verdict.
     const address = navigableAddress(candidate.addr);
+    const matches = answer && address === answer.address && !candidate.structuralOnly;
+    const group = matches ? 'main' : candidateGroup(candidate, explicitLabel);
+    const rank = groups.main.length + 1;
+    const tag = matches ? verdictLabel(answer.verdict)
+      : candidate.structuralOnly ? pick('構造候補', 'Structural lead')
+      : group !== 'main' ? pick('未確認', 'Unverified') : rank <= 3 ? `#${rank}` : '';
     const symbol = address == null ? null : app.symbols?.nameAt?.(address);
-    const name = prettyName(symbol) || functionLabel(app, candidate.addr);
+    const name = matches ? answer.title : prettyName(symbol) || functionLabel(app, candidate.addr);
     const reasons = formatCandidateReasons(candidate.reasons, 2).join(' · ');
     const hint = candidate.bodyHint === 'numeric-store'
       ? pick('計算と書き込みを観測（範囲は推定）', 'Arithmetic and writes in an estimated range') : '';
@@ -908,6 +912,9 @@ export function showCandidates(app, goal, previousCount = null) {
     host.append(el('div', 'sec-title', pick('関数候補一覧', 'Ranked function candidates')));
     appendCandidateList(host, app, functionCandidates, openCandidateFunction, {
       explicitLabel:!!goal.literalLabel, ranked:result.ranked,
+      answer:strongest && directAddress != null && !isLocation && !answerField
+        && pin.kind !== 'field' && top.kind !== 'field'
+        ? {address:directAddress, verdict:pin.verdict, title:strongest.title} : null,
     });
   }).catch((error) => {
     progress.done();
@@ -945,6 +952,7 @@ export function showOverview(app, options = {}, previousCount = null) {
   }, true);
 
   investigationServiceFor(app).overview({
+    completeScan:true,
     signal:controller.signal,
     onProgress:(value) => { if (isCurrentBinary()) progress.update(value); },
   }).then((result) => {

@@ -174,7 +174,14 @@ export function parseDebuggerArgument(value) {
   } catch { return { ok: false, value: null, error: pick('整数として読み取れません。', 'Could not parse as an integer.') }; }
 }
 
-export function explainEmulatorFault(code, message) {
+function suggestedArgument(emu) {
+  const i = emu?.faultBase?.argument;
+  const address = emu?.faultDetails?.accessStart;
+  return emu?.faultCode === 'unmapped-memory' && address != null && address < 0x1000n
+    && Number.isInteger(i) && i >= 0 && i < 4 ? i : null;
+}
+
+export function explainEmulatorFault(code, message, emu = null) {
   const c = String(code || '').toLowerCase();
   const msg = String(message || '');
   const low = msg.toLowerCase();
@@ -187,21 +194,41 @@ export function explainEmulatorFault(code, message) {
       'Stopped after reaching the instruction step limit (possible infinite loop or long execution).\nHint: Check the trace below for repeating addresses, or patch a branch instruction to test.',
     );
   }
+  if (c === 'unresolved-fixup') {
+    return pick(`外部参照などのポインタを解決できず停止しました（${msg}）。引数の変更ではこのポインタを補えません。`,
+      `Stopped at an unresolved image pointer (${msg}). Changing an argument cannot supply the missing pointer.`);
+  }
   if (c === 'unmapped-memory' || c === 'memory-read-failed'
       || low.includes('no backing memory') || low.includes('outside backed memory')
       || low.includes('outside synthetic mapping') || low.includes('backing memory is unavailable')
       || low.includes('write offset is outside page')) {
     const addrMatch = /0x([0-9a-f]+)/i.exec(msg);
-    const faultAddr = addrMatch ? BigInt('0x' + addrMatch[1]) : null;
+    const faultAddr = emu?.faultDetails?.accessStart ?? (addrMatch ? BigInt('0x' + addrMatch[1]) : null);
+    if (emu && faultAddr != null) {
+      // REG-DEBUG-NULL-BASE (tests/patch-emulate-ux.test.mjs): a NULL
+      // loaded from a dummy buffer is not the original argument.
+      const base = emu.faultBase;
+      const where = '0x' + emu.pc.toString(16) + (base ? ` (${base.register} = 0x${base.value.toString(16)})` : '');
+      const address = (base?.value === 0n && faultAddr < 0x1000n ? 'NULL + ' : '') + '0x' + faultAddr.toString(16);
+      const write = emu.faultDetails?.access === 'write';
+      const reason = pick(`${where} で ${address} への${write ? '書き込み' : '読み取り'}に失敗しました。`,
+        `${where} could not ${write ? 'write to' : 'read from'} ${address}.`);
+      const target = suggestedArgument(emu);
+      return reason + '\n' + (target != null
+        ? pick(`引数 x${target} が 0 です。「ダミー領域を引数にセット」で x${target} に仮の領域を割り当ててから、再実行できます。`,
+          `Argument x${target} is zero. Use “Set dummy buffer as arg” for x${target}, then rerun.`)
+        : pick('引数との対応は確認できません。通った命令とメモで、ポインタの読み出し元や外部関数の戻り値を確認してください。',
+          'No input argument could be identified. Check the trace and notes for a loaded pointer or external return value.'));
+    }
     if (faultAddr != null && faultAddr < 0x1000n) {
       return pick(
-        `NULL（0）付近のアドレス（0x${faultAddr.toString(16)}）を読み書きしようとして停止しました。ポインタ（アドレス）を引数に取る関数かもしれません。\nヒント: 「ダミー領域を引数にセット」を押して x0 などに仮のメモリアドレスを入れてから、もう一度お試しください。`,
-        `Stopped on a memory access near NULL (0x${faultAddr.toString(16)}). This function may expect a pointer argument.\nHint: Use "Set dummy buffer as arg" to place a temporary address into x0 (or another register) and try again.`,
+        `NULL（0）付近のアドレス（0x${faultAddr.toString(16)}）を読み書きしようとして停止しました。引数との対応は不明です。\nポインタ引数が原因と確認できた場合に限り、その欄を選んで「ダミー領域を引数にセット」を使えます。`,
+        `Stopped on a memory access near NULL (0x${faultAddr.toString(16)}). The source is unknown.\nIf you can trace it to a pointer argument, select that field and use "Set dummy buffer as arg".`,
       );
     }
     return pick(
-      `割り当てられていないメモリ領域${faultAddr != null ? `（0x${faultAddr.toString(16)}）` : ''}への読み書きが起きたため停止しました。\nヒント: 引数に不正なアドレスが入っていないか確認し、ポインタ引数には「ダミー領域を引数にセット」を試してください。`,
-      `Stopped on an access to unmapped memory${faultAddr != null ? ` (0x${faultAddr.toString(16)})` : ''}.\nHint: Check whether an argument holds an invalid address, or try "Set dummy buffer as arg" for pointer arguments.`,
+      `割り当てられていないメモリ領域${faultAddr != null ? `（0x${faultAddr.toString(16)}）` : ''}への読み書きが起きたため停止しました。\nヒント: 通った命令とメモで、アドレスの取得元を確認してください。`,
+      `Stopped on an access to unmapped memory${faultAddr != null ? ` (0x${faultAddr.toString(16)})` : ''}.\nHint: Use the trace and notes to check where the address came from.`,
     );
   }
   if (c === 'unsupported-instruction' || c === 'pointer-authentication-unsupported'
@@ -2566,6 +2593,7 @@ export function showDebugger(app, addr) {
   let args = [0n, 0n, 0n, 0n];
   let lastArgsKey = '';
   let focusedArgIndex = 0;
+  const dummyArguments = new Set();
 
   sheet.body.append(el('div', 'hint',
     fnName(app, addr) + '\n' +
@@ -2584,18 +2612,33 @@ export function showDebugger(app, addr) {
   for (let i = 0; i < 4; i++) {
     const n = input('x' + i, '0');
     n.style.maxWidth = '120px';
-    n.addEventListener('focus', () => { focusedArgIndex = i; });
+    n.setAttribute('aria-label', 'x' + i);
+    n.addEventListener('input', () => dummyArguments.delete(i));
+    n.addEventListener('focus', () => { focusedArgIndex = i; updatePreset(); });
     argInputs.push(n);
-    argWrap.append(n);
+    const field = el('label', 'debugger-argument', 'x' + i);
+    field.append(n);
+    argWrap.append(field);
   }
   const argPresetBar = el('div', 'chips');
-  argPresetBar.append(button(pick('ダミー領域を引数にセット', 'Set dummy buffer as arg'), 'chip', () => {
-    const targetIdx = focusedArgIndex >= 0 && focusedArgIndex < argInputs.length ? focusedArgIndex : 0;
-    const dummyAddr = '0x' + emu.heapBase.toString(16);
+  // Separate zeroed pages outside the bump allocator, recreated on reset.
+  const bufferAt = i => emu.heapBase + emu.heapSize + BigInt(i) * 4096n;
+  const preset = button('', 'chip', () => {
+    const targetIdx = focusedArgIndex;
+    if (targetIdx == null) return;
+    const dummyAddr = '0x' + bufferAt(targetIdx).toString(16);
+    dummyArguments.add(targetIdx);
     argInputs[targetIdx].value = dummyAddr;
-    start();
+    if (!start()) return;
     toast(pick(`x${targetIdx} にダミー領域（${dummyAddr}）をセットしました`, `Set x${targetIdx} to dummy buffer (${dummyAddr})`));
-  }));
+  });
+  function updatePreset() {
+    preset.disabled = focusedArgIndex == null;
+    preset.textContent = preset.disabled
+      ? pick('引数の欄を選択してダミー領域をセット', 'Select an argument to set a dummy buffer')
+      : pick('ダミー領域を引数にセット', 'Set dummy buffer as arg') + ' (x' + focusedArgIndex + ')';
+  }
+  argPresetBar.append(preset);
   sheet.body.append(heading(pick('引数（x0〜x3）', 'Arguments (x0–x3)')), argWrap, argPresetBar);
 
   if (stagedPatchCount() > 0) {
@@ -2656,7 +2699,10 @@ export function showDebugger(app, addr) {
     const keep = new Set(emu.breakpoints);   // 置いた目印は、やり直しても残す
     emu.reset();
     emu.breakpoints = keep;
-    emu.setup(addr, args);
+    for (const i of dummyArguments) {
+      if (args[i] === bufferAt(i)) emu.mapZero(args[i], 4096, 'argument');
+    }
+    emu.setup(addr, args, { trackArguments:true });
     status.textContent = pick('準備が完了しました。「1 命令進む」または「最後まで実行」を押してください。', 'Ready. Choose "Step 1" or "Run to end".');
     render();
     return true;
@@ -2683,7 +2729,7 @@ export function showDebugger(app, addr) {
       if (controller.signal.aborted || activeRun !== controller || !sheet.root.isConnected) return;
       status.textContent = r.text ? (pick('実行: ', 'Executed: ') + r.text) : '';
       if (r.reason || emu.stopped) {
-        const explained = explainEmulatorFault(r.code || emu.faultCode || emu.stopCode, r.reason || emu.stopped);
+        const explained = explainEmulatorFault(r.code || emu.faultCode || emu.stopCode, r.reason || emu.stopped, emu);
         status.textContent = status.textContent ? (status.textContent + '\n' + explained) : explained;
       }
       render();
@@ -2707,7 +2753,7 @@ export function showDebugger(app, addr) {
       }
       if (controller.signal.aborted || activeRun !== controller || !sheet.root.isConnected) return;
       status.textContent = emu.stopped
-        ? explainEmulatorFault(emu.faultCode || emu.stopCode, emu.stopped)
+        ? explainEmulatorFault(emu.faultCode || emu.stopCode, emu.stopped, emu)
         : pick(emu.steps + ' 命令まで進みました。', 'Stepped to ' + emu.steps + ' instructions.');
       render();
     } catch (error) {
@@ -2730,7 +2776,7 @@ export function showDebugger(app, addr) {
       }, { signal:controller.signal });
       if (controller.signal.aborted || activeRun !== controller || !sheet.root.isConnected) return;
       const summary = emu.stopped
-        ? explainEmulatorFault(emu.faultCode || emu.stopCode, emu.stopped)
+        ? explainEmulatorFault(emu.faultCode || emu.stopCode, emu.stopped, emu)
         : pick('ブレークポイントで止まりました。', 'Stopped at a breakpoint.');
       status.textContent = summary +
         pick(
@@ -2818,6 +2864,8 @@ export function showDebugger(app, addr) {
   memWrap.append(memOut);
 
   function render() {
+    if (emu.faultCode) focusedArgIndex = suggestedArgument(emu);
+    updatePreset();
     regTable.replaceChildren();
     const regs = emu.registerList();
     for (const r of regs) {

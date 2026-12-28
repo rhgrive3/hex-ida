@@ -442,3 +442,46 @@ test('REG-EMU-OVERLAY: only explicitly patched bytes become known at an unresolv
   await assert.rejects(full.load(slot + 160n, 1), { code: 'unmapped-memory' });
   await assert.rejects(makeEmulator(app, { applyPatches: false }).load(slot, 8), { code: 'unresolved-fixup' });
 });
+
+test('REG-DEBUG-NULL-BASE: 38th instruction reads [x19,#0x18] copied from x2, not x0', async () => {
+  const emu = makeEmulator(makeMockApp({ insns: [
+    { mn:'mov', ops:'x19, x2' },
+    ...Array.from({ length:36 }, () => ({ mn:'nop', ops:'' })),
+    { mn:'ldr', ops:'x0, [x19, #0x18]' },
+    { mn:'ret', ops:'' },
+  ] }));
+  const retry = async args => {
+    emu.reset();
+    emu.setup(0x1000n, args, { trackArguments:true });
+    await emu.run(50);
+    return explainEmulatorFault(emu.faultCode, emu.stopped, emu);
+  };
+  const message = await retry([0n, 0n, 0n, 0n]);
+  assert.equal(emu.steps, 38);
+  assert.equal(emu.faultDetails.accessStart, 0x18n);
+  assert.match(message, /x19 = 0x0[\s\S]*引数 x2/);
+  assert.equal(emu.faultBase.argument, 2);
+  await retry([emu.heapBase, 0n, 0n, 0n]);
+  assert.equal(emu.faultDetails.accessStart, 0x18n);
+  await retry([0n, 0n, emu.heapBase, 0n]);
+  assert.equal(emu.stopCode, 'program-return');
+  assert.equal(emu.faultBase, null);
+});
+
+test('REG-DEBUG-NULL-BASE: overwritten registers, indirect NULL and external returns are not input pointers', async () => {
+  for (const insn of [
+    { mn:'mov', ops:'w0, #0' },
+    { mn:'ldr', ops:'x0, [x0]' },
+    { mn:'bl', ops:'#0x9000' },
+  ]) {
+    const emu = makeEmulator(makeMockApp({ insns:[insn, { mn:'str', ops:'x1, [x0, #24]' }] }));
+    emu.setup(0x1000n, [emu.heapBase, 0n], { trackArguments:true });
+    await emu.run(10);
+    assert.equal(emu.faultDetails.accessStart, 0x18n);
+    assert.equal(emu.faultBase.argument, null);
+    const message = explainEmulatorFault(emu.faultCode, emu.stopped, emu);
+    assert.match(message, /0x18/);
+    assert.match(message, /x0/);
+    assert.doesNotMatch(message, /ダミー領域を引数にセット/);
+  }
+});

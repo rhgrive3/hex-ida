@@ -608,14 +608,16 @@ function tryWasmDecompile(model, opts) {
     allowLinkedStorageDisplay: opts?.allowLinkedStorageDisplay === true,
     globalDataDisplay: opts?.globalDataDisplay === true,
     objcVoidMethod: opts?.objcVoidMethod === true,
+    // REG-VOID-SUPER-SELREF (decompile-engine-field): the verified v16@0:8
+    // signature requires no user overrides. Slot evidence is independent.
+    objcDisplaySlots: opts?.globalDataDisplay ? model?.objcDisplaySlots : null,
     dwarfLinkedGpCalls: opts?.allowLinkedStorageDisplay === true ? opts?.dwarfLinkedGpCalls ?? null : null,
     dwarfGlobals: opts?.dwarfGlobals ?? model?.dwarfGlobals ?? null,
     // #10212 (decompile-engine-field): #10208's two-register flag
     // requires an empty overlay. Otherwise carry the verified IMP through
     // the native context even if a rename belongs to another function.
-    userOverlayOpts: (model?.objcDisplaySlots?.length || model?.objcMethod) && opts?.globalDataDisplay &&
-        (!opts?.objcVoidMethod || overlayActive)
-      ? { ...(overlayActive ? overlay : {}), objcDisplaySlots:model.objcDisplaySlots, objcMethod:model.objcMethod }
+    userOverlayOpts: model?.objcMethod && opts?.globalDataDisplay && (!opts?.objcVoidMethod || overlayActive)
+      ? { ...(overlayActive ? overlay : {}), objcMethod:model.objcMethod }
       : overlayActive ? overlay : null,
     // REG-AUTO-OBJC-C (issue-bainary-L6-decompiler.test.mjs): -[Foo count]
     // produces valid native C without an id typedef. Opt into that output
@@ -658,7 +660,10 @@ function tryWasmDecompile(model, opts) {
   let finalPseudocode = wasmRes.pseudocode;
   let finalLines = wasmRes.lines;
   let finalSourceMap = wasmRes.sourceMap;
-  const lift = opts?.preserveRegisterLevel !== true
+  // REG-VOID-SUPER-SELREF: the legacy lift drops the live selector
+  // read which accompanies [super open] in the native display AST.
+  const lift = !(wasmArgs.objcVoidMethod && wasmArgs.objcDisplaySlots?.length)
+    && opts?.preserveRegisterLevel !== true
     && typeof wasmRes.pseudocode === 'string'
     && liftDecision(wasmRes.pseudocode,opts);
   if (lift === 'work-budget') skippedStyle = lift;
