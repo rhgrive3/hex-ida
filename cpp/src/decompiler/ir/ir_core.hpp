@@ -333,11 +333,12 @@ enum IrCallArgFlags : uint16_t {
   IR_CALL_SAVED_RECEIVER = 1u << 7u,  // Matched X20 writeback pair, pass the loaded receiver separately.
 };
 
-// Store-specific extended flags share IrInst::call_arg_flags storage.
+// Memory-specific extended flags share IrInst::call_arg_flags storage.
 // Keep bit values distinct from IrCallArgFlags; mem_flags is already full.
 enum IrExtendedMemFlags : uint16_t {
   IR_MEM_PROLOGUE_CALLEE_SAVE = 1u << 2u,         // Proven ABI prologue callee-save (Call-ABI only; not C-elidable)
   IR_MEM_PRE_ESCAPE_SAVE = 1u << 5u,  // ABI-only bound at IR_CALL_BEFORE_DYNAMIC_ESCAPE calls
+  IR_MEM_DISPLAY_EVAL = 1u << 8u,  // Display an unused read at its original PC in a void IMP.
   // Bit 3 reserved: a forward-only escape bound is not a C-elision proof.
 };
 

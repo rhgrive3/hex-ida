@@ -223,3 +223,75 @@ test('#5388 a slot beyond the declared page count names nothing', async () => {
 });
 
 console.log('issue #5388 chained fixups chain-membership regression: ok');
+
+// REG-MACHO-DATA-XREF: 0x102304698 is a format-6 rebase to 0x1000772F0,
+// whereas identical unchained values and binds cannot prove a reference.
+test('pointer references require a verified rebase and retain the slot address', async () => {
+  const { openMachOSlots } = await import('../js/chained.js');
+  const target = 0x100000100n;
+  const image = fixture({ pageStarts:[0x300], nodes:{
+    0x300:{ raw:(4n << 51n) | 0x100n }, 0x308:{ raw:0x100n }, 0x310:{raw:0x100n}, 0x318:{ordinal:0},
+  } });
+  const bytes = new Uint8Array(await image.arrayBuffer());
+  const section = 32 + 152 + 72;
+  bytes.set(Buffer.from('__const\0'),section);
+  new DataView(bytes.buffer).setBigUint64(section + 40,32n,true);
+  const slots = await openMachOSlots(new Blob([bytes]));
+  const refs = await slots.dataReferencesTo(target, 10);
+  assert.deepEqual(refs.sites, [slotAddr(0x300), slotAddr(0x310)]);
+  assert.equal(refs.complete, true);
+  const limited = await slots.dataReferencesTo(target, 1);
+  assert.deepEqual(limited.sites, [slotAddr(0x300)]);
+  assert.equal(limited.queryLimited, true);
+  assert.deepEqual((await slots.dataReferencesTo(target + 4n, 10)).sites, []);
+  await assert.rejects(slots.dataReferencesTo(target, 10, AbortSignal.abort()), { name:'AbortError' });
+  new DataView(bytes.buffer).setUint32(section + 48, 0x4308, true);
+  const misaligned = await openMachOSlots(new Blob([bytes]));
+  assert.deepEqual(await misaligned.dataReferencesTo(target, 10), { sites:[], complete:false });
+});
+
+// REG-MACHO-XREF-STRIDE: format 6 stores 8 bytes at a 4-byte stride.
+// The slot at +0x304 and one spanning two scan blocks must both appear.
+test('data xrefs preserve 4-byte chain stride, order and block crossings', async (t) => {
+  const { openMachOSlots } = await import('../js/chained.js');
+  const { DISCOVERY_SCAN_WORDS } = await import('../js/core/hex-engine-bridge.js');
+  const previous = globalThis.HEX_ENGINE;
+  t.after(() => { if (previous === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = previous; });
+  const block = DISCOVERY_SCAN_WORDS * 4;
+  const first = 0x304, last = block + 0x300 - 4;
+  const template = fixture({pageStarts:[first], nodes:{
+    [first]:{raw:(3n << 51n) | 0x100n}, 0x310:{raw:0x100n}, 0x31c:{raw:0x100n}, // off-chain
+  }});
+  // Grow the data segment and move the fixups payload after it.
+  const original = new Uint8Array(await template.arrayBuffer());
+  const bytes = new Uint8Array(original.length + block);
+  const dv = new DataView(bytes.buffer);
+  const segment = 32 + 152, section = segment + 72, fix = 0x8000 + block;
+  bytes.set(original.subarray(0,0x8000));
+  bytes.set(original.subarray(0x8000,0x8000+74),fix);
+  for (const field of [32,48]) dv.setBigUint64(segment+field,BigInt(0x4000+block),LE);
+  bytes.set(Buffer.from('__const\0'),section);
+  dv.setBigUint64(section+40,BigInt(block+4),LE);
+  dv.setUint32(segment+152+8,fix,LE);
+  dv.setUint32(fix+8,120,LE);
+  dv.setUint32(fix+12,120,LE);
+  dv.setUint32(fix+16,0,LE);
+  const pages = block / 0x4000 + 1;
+  dv.setUint32(fix+52,22+2*pages,LE);
+  dv.setUint16(fix+56,0x4000,LE);
+  dv.setUint16(fix+72,pages,LE);
+  for (let i=0;i<pages;i++) dv.setUint16(fix+74+i*2,i===0 ? first : i===pages-1 ? last % 0x4000 : 0xffff,LE);
+  dv.setBigUint64(0x4000+last,0x100n,LE);
+  const target = 0x100000100n;
+  for (const mode of ['auto','js']) {
+    globalThis.HEX_ENGINE = mode;
+    const slots = await openMachOSlots(new Blob([bytes]));
+    assert.deepEqual(await slots.readSlot(slotAddr(last)),{kind:'rebase',target});
+    assert.deepEqual(await slots.dataReferencesTo(target,10),{
+      sites:[first,0x310,last].map(slotAddr), complete:true,
+    });
+    assert.deepEqual(await slots.dataReferencesTo(target,1),{
+      sites:[slotAddr(first)], complete:false, queryLimited:true,
+    });
+  }
+});

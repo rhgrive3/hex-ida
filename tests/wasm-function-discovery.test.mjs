@@ -447,3 +447,108 @@ test('REG-DISCOVERY-CHAIN: solve adjacent branch runs once and keep the pass-ord
   assert.equal(engine.wasmDiscoveryDecisions(new Uint32Array(5),22,2,7,1),null);
   assert.equal(engine.wasmDiscoveryDecisions(new Uint32Array(6),22,2,7,1),null);
 });
+
+// REG-MACHO-DISCOVERY-BOUNDARIES: later scans once split 0x10006A590 at
+// +0x5c and counted padding after each Objective-C stub as another function.
+test('complete LC starts survive discovery, partial LC permits guesses and stub padding is not an entry', async () => {
+  for (const autoWasm of [false, true]) {
+    const w = loadWorker(autoWasm ? engine : {});
+    const words = new Uint32Array(64).fill(NOP);
+    words.set([RET, LOAD, RET], 22);
+    // Two compact dispatch stubs, each followed by three BRK words.
+    const stub = [0xb0000001, 0xf9400021, 0xf0004070, 0xf943d610, 0xd61f0200, 0xd4200020, 0xd4200020, 0xd4200020];
+    const anonymous = stub.slice();
+    anonymous[1] = 0xf9400421; // Reads an unmapped selector slot at +8.
+    const binary = new Blob([words, new Uint32Array([...stub, ...anonymous]),
+      new BigUint64Array([base + 0x3000n]), new Uint8Array([97,98,99,0]),
+      new Uint8Array([0x80, 2, 0xc0, 1, 0])]);
+    Object.assign(w, { binary, autoWasm });
+    const data = await vm.runInContext(`(async()=>{
+      file=binary; fileSize=BigInt(file.size);
+      const base=0x100000000n;
+      const regs=[
+        {id:'t', section:'__text', vmAddr:base+256n, fileOffset:0n, size:256n, exec:true},
+        {id:'s', section:'__objc_stubs', vmAddr:base+4096n, fileOffset:256n, size:64n, exec:true},
+        {id:'r', section:'__objc_selrefs', vmAddr:base+8192n, fileOffset:320n, size:8n},
+        {id:'n', section:'__objc_methname', vmAddr:base+12288n, fileOffset:328n, size:4n},
+      ];
+      const info={architecture:'arm64', is64:true, textVM:base, functionStarts:{dataoff:332,datasize:5}};
+      slices=[{regions:regs, info, offset:0n,size:fileSize}]; registerRegions(regs);
+      const scan=(regionId,limit=100)=>handle({t:'guessFunctions',autoWasm,regionId,limit,requestId:2,epoch:0});
+      const before=await analyzeSlice({sliceIndex:0,id:1,epoch:0});
+      const text=await scan('t'), stubs=await scan('s'), limited=await scan('s',1);
+      info.functionStarts.datasize=3;
+      const partial=await analyzeSlice({sliceIndex:0,id:3,epoch:0});
+      const guessed=await scan('t');
+      info.functionStarts={dataoff:336,datasize:1};
+      info.entry=base+256n;
+      const empty=await analyzeSlice({sliceIndex:0,id:4,epoch:0});
+      return {before,text,stubs,limited,partial,guessed,empty,fromEmpty:await scan('t')};
+    })()`,w);
+    assert.equal(data.before.functionStartsExact, true);
+    assert.deepEqual([...data.before.funcs], [base + 256n, base + 448n]);
+    assert.equal(data.partial.functionStartsExact, false);
+    assert.equal(data.before.names.length, 1);
+    assert.equal(data.empty.functionStartsExact, false);
+    assert.ok(data.fromEmpty.starts.includes(base + 348n));
+    assert.ok(data.guessed.starts.includes(base + 348n));
+    assert.deepEqual([...data.text.starts], [...data.before.funcs]);
+    assert.deepEqual([...data.stubs.starts], [base + 4096n, base + 4128n]);
+    assert.equal(data.limited.starts.length, 1);
+    assert.equal(data.limited.complete, false);
+  }
+});
+
+// REG-MACHO-DISCOVERY-BOUNDARIES: a 21,216-byte S_SYMBOL_STUBS
+// with reserved2=12 includes the first of 1,768 records too.
+test('fixed-width symbol stubs use validated loader records including the first', async () => {
+  const w = loadWorker(engine);
+  w.binary = new Blob([new Uint32Array([ADRP, LOAD, BR, ADRP, LOAD, BR])]);
+  const data = await vm.runInContext(`(async()=>{
+    file=binary; fileSize=BigInt(file.size);
+    const r={id:'s',section:'__stubs',vmAddr:0x100000000n,fileOffset:0n,size:fileSize,exec:true};
+    const sec={name:r.section,addr:r.vmAddr,offset:r.fileOffset,size:r.size,stubs:true,reserved2:12,validMapping:true};
+    const info={isArm64:true,segments:[{validMapping:true,sections:[sec]}]};
+    const slice={regions:[r],info,offset:0n,size:fileSize};
+    slices=[slice]; registerRegions(slice.regions);
+    const result=await handle({t:'guessFunctions',autoWasm:true,regionId:'s',limit:100,requestId:2,epoch:0});
+    sec.reserved2=16;
+    const unaligned=__loaderRegionStarts(slice,r,100);
+    sec.reserved2=12; sec.stubs=false;
+    return {result,unaligned,notStubs:__loaderRegionStarts(slice,r,100)};
+  })()`, w);
+  assert.deepEqual([...data.result.starts], [base, base+12n]);
+  assert.equal(data.result.complete, true);
+  assert.equal(data.unaligned, null);
+  assert.equal(data.notStubs, null);
+});
+
+// REG-NUMERIC-MACHO-DICE: classic Mach-O regions do not come from
+// platform/describe. Lookup LC_DATA_IN_CODE before and after analysis.
+test('classic worker number search preserves literals and excludes Mach-O data words', async () => {
+  for (const outOfSlice of [false, true]) {
+    const w = loadWorker(engine);
+    // The second word would extend MOVZ into MOVZ + MOVK. Even one
+    // declared data byte inside it must exclude the entire instruction.
+    w.binary = new Blob([new Uint32Array([0, 0x52800000, 0x72aa5000, 5, 0x10001])]);
+    w.outOfSlice = outOfSlice;
+    w.__HEX_ENGINE_BRIDGE__ = engine;
+    const scans = await vm.runInContext(`(async()=>{
+      file=binary; fileSize=BigInt(file.size);
+      const base=0x100000000n;
+      const regs=[{id:'s',section:'__text',vmAddr:base,fileOffset:4n,size:8n,exec:true}];
+      const info={architecture:'arm64',isArm64:true,is64:true,textVM:base,dataInCode:{dataoff:8,datasize:8},
+        segments:[{vmaddr:base,fileoff:0n,filesize:8n,validMapping:true}]};
+      slices=[{regions:regs,info,offset:4n,size:outOfSlice?8n:16n}]; registerRegions(regs);
+      const scan=number=>handle({t:'search',regionId:'s',kind:'num',requestId:2,epoch:0,autoWasm:true,
+        number:{narrow:number,wide:BigInt(number),float:false,arm64:true}});
+      const first=await scan(0x52800000);
+      await analyzeSlice({sliceIndex:0,id:1,epoch:0});
+      return [first,await scan(0x52800000),await scan(0)];
+    })()`,w);
+    for (const scan of scans.slice(0,2)) {
+      assert.equal(scan.results[0].text, outOfSlice ? 'MOVZ + MOVK' : '00 00 80 52');
+    }
+    assert.equal(scans[2].results.some(h => h.text === 'MOVZ'), !outOfSlice);
+  }
+});

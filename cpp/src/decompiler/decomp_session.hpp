@@ -75,6 +75,7 @@ struct DecompResult {
   const HexLineMapEntry* linemap = nullptr;
   uint32_t linemap_count = 0u;
   uint32_t loss_flags = HEX_DECOMP_LOSS_NONE;
+  uint64_t uncertain_call_pc = UINT64_MAX;
   bool user_ctx_applied = false;
   int32_t last_tier = -1;  // HEX_DECOMP_TIER_NONE
 
@@ -84,6 +85,7 @@ struct DecompResult {
     linemap = nullptr;
     linemap_count = 0u;
     loss_flags = HEX_DECOMP_LOSS_NONE;
+    uncertain_call_pc = UINT64_MAX;
     user_ctx_applied = false;
     last_tier = -1;
   }

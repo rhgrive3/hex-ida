@@ -886,6 +886,9 @@ uint32_t hex_scan_arm64_entry_arg_regs(const uint8_t* code, uint32_t byte_len) {
         else mark_write_int(rd); // LDAPUR
       } else if (hex::arm64::is_ldraa_ldrab_insn(w) || hex::arm64::is_ldapr_insn(w)) {
         mark_read_int(rn);
+        // REG-AUTH-WB: pre/post-index updates follow the incoming base read (part3-c2).
+        if (hex::arm64::is_ldapr_post_index(w) ||
+            (hex::arm64::is_ldraa_ldrab_insn(w) && (w & 0x800u))) mark_write_int(rn);
         mark_write_int(rd);
       } else if (op28_29 == 2u && (op23_25 <= 3u || op23_25 == 5u)) {
         const uint32_t is_load = (w >> 22) & 1u;

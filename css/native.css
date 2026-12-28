@@ -280,7 +280,9 @@
   .app[data-at="code"] .nt-title-name { font-family: var(--ui-sans); }
   .ui-chrome-undo { order: 3; margin-left: auto; }
   .ui-chrome-redo { order: 3; }
-  .ui-command-center { order: 4; flex: 0 1 248px; margin-left: 6px; height: 28px; min-height: 0; border: 0; border-radius: 6px; background: var(--nt-fill); }
+  /* REG-TOOLBAR-GAP (tests/ui/workbench-columns.browser.mjs): at 1240px
+     Explain covered Undo by 36px. Keep the right tools in their half. */
+  .ui-command-center { order: 4; flex: 0 1 clamp(150px, 50vw - 440px, 248px); margin-left: 6px; height: 28px; min-height: 0; border: 0; border-radius: 6px; background: var(--nt-fill); }
   .ui-command-center:focus-within { background: var(--nt-window); box-shadow: 0 0 0 3px color-mix(in srgb, var(--nt-tint) 55%, transparent); }
   .ui-command-center .ui-global-command { min-height: 0; height: 28px; border: 0; background: transparent; font-size: 13px; outline: 0; }
   .ui-command-center .ui-command-key { display: none; }
@@ -495,7 +497,14 @@
   .titlebar .tb-title { order: -1; flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 0; line-height: 1.35; }
   .titlebar .tb-name { max-width: 100%; font: 600 15px var(--ui-sans); } .titlebar .tb-sub { display: block; max-width: 100%; font-size: 12px; color: var(--nt-label-2); }
   .titlebar :is(#btn-open, #btn-open-2) { width: 44px; min-width: 44px; height: 44px; padding: 0; border: 0; background: transparent; color: var(--nt-label-2); }
-  .titlebar :is(#btn-open, #btn-open-2) span { display: none; } .titlebar #btn-open svg { width: 21px; height: 21px; }
+  /* REG-SOURCE-LIST-LABEL (workbench-columns.browser.mjs): display:none
+     removed the localized name from the icon-only Open button. */
+  .titlebar :is(#btn-open, #btn-open-2) span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .titlebar #btn-open svg { width: 21px; height: 21px; }
+  /* REG-SOURCE-LIST-KEYBOARD (workbench-columns.browser.mjs): at 844×390,
+     the bottom-bar keyboard rule slid the drawer icons across the filter
+     and disabled their taps. In the open drawer they belong above it. */
+  .product-ui-ready.ui-keyboard-open .nt-side-open > .ui-bottom-nav { transform: none; pointer-events: auto; }
   .nt-side-open > .ui-bottom-nav { display: flex; flex-direction: column; inset: calc(var(--ui-safe-top, 0px) + 64px) auto auto 0; height: auto; padding: 0 10px; gap: 1px; background: transparent; -webkit-backdrop-filter: none; backdrop-filter: none; }
   .app > .ui-bottom-nav :is(.ui-nav-item, .ai-launcher.is-docked) { position: relative; inset: auto; display: flex; flex-direction: row; justify-content: flex-start; align-items: center; gap: 12px; width: 100%; min-width: 0; height: 44px; min-height: 0; margin: 0; padding: 0 10px; border: 0; border-radius: 7px; background: transparent; color: var(--nt-label); box-shadow: none; font: 400 15px var(--ui-sans); }
   .ui-bottom-nav .ui-nav-item::after, .ui-bottom-nav .ui-nav-item::before { content: none; }
@@ -961,7 +970,13 @@ html.ai-docked .nt-ins-facts { display: none; }
   .product-ui-ready .app { padding-right: var(--ui-safe-right); }
   .app.ui-code-route > .colhead { display: none; }
   .nt-side-open > .titlebar { height: 48px; padding-top: 2px; }
-  .nt-side-open > .ui-bottom-nav { top: calc(var(--ui-safe-top, 0px) + 50px); display: grid; grid-template-columns: repeat(5, 1fr); padding: 0 8px; } .app > .ui-bottom-nav :is(.ui-nav-item, .ai-launcher.is-docked) { justify-content: center; padding: 0; } .nt-side-open .ui-nav-label, .nt-side-open .ai-launcher::before { display: none !important; }
+  /* REG-SOURCE-LIST-TAP (tests/ui/workbench-columns.browser.mjs): at 844×390
+     mobile.css left three empty grid rows over the filter and first function.
+     The five buttons occupy just one row in this drawer. */
+  .nt-side-open > .ui-bottom-nav { top: calc(var(--ui-safe-top, 0px) + 50px); display: grid; grid-template: auto / repeat(5, 1fr); padding: 0 8px; } .app > .ui-bottom-nav :is(.ui-nav-item, .ai-launcher.is-docked) { justify-content: center; padding: 0; }
+  /* REG-SOURCE-LIST-LABEL: keep the four icon buttons named for assistive technology. */
+  .nt-side-open .ui-nav-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .nt-side-open .ai-launcher::before { display: none !important; }
   .nt-side-open .ai-launcher[data-state="running"]::after { left: calc(50% - 18px); }
   .nt-side-open > .ui-function-list { top: calc(var(--ui-safe-top, 0px) + 102px); }
   @media (min-width: 520px) {
@@ -1398,3 +1413,14 @@ html.ai-docked .nt-ins-facts { display: none; }
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
   html.product-ui-ready:is(:root, :has(.auto-hud)) .toast.toast { bottom: calc(var(--nt-pane-h, 0px) + var(--nt-foot, 0px) + 10px); }
 }
+
+.ui-tab .ui-patch-marker {
+  margin-inline-start: 6px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font: 600 11px/1.4 var(--ui-sans);
+  background: color-mix(in srgb, var(--ui-warning) 20%, transparent);
+  color: var(--nt-label);
+}
+.ui-asm-row.patched, .ui-pseudocode-line.patched { box-shadow: inset 3px 0 var(--ui-warning); }
+.ui-asm-row.patched .asm-addr { text-decoration: underline 2px var(--ui-warning); }

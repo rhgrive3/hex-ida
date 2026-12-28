@@ -23,7 +23,7 @@ import { buildOverlay } from './narrate.js';
 import { buildObjcRuntimeModel, buildObjcRuntimeIndex, filterSharedImpNames } from './objc.js';
 import { buildSwiftMetadataModel, buildSwiftRuntimeIndex, resolveSwiftDispatch } from './swift.js';
 import { fingerprintFunctions } from './fingerprint/index.js';
-import { autoIndices, symbolWindowEnds } from './analysis/auto-structure-wasm.js';
+import { autoIndices, scanOrderOps, symbolWindowEnds } from './analysis/auto-structure-wasm.js';
 import { recognizeSymbols, rankApplicationFunctions } from './recognition/classifier.js';
 import { KnowledgeDB } from './knowledge/index.js';
 import { FieldIndex, EMPTY_FIELDS } from './fields.js';
@@ -38,6 +38,7 @@ import { showTools, prettyName } from './tools.js';
 import { NavigationHistory } from './navigation.js';
 import { STRING_SCAN_BUDGET, CompactStringTable, computeStringBatchBudget, createStringCursor, isStringCursorStale, scanStringBatch } from './string-budget.js';
 import { productDescriptor } from './platform/product-descriptor.js';
+import { stableStringify } from './core/identity/index.js';
 import { ProductWorkspace } from './workspace.js';
 import { isNotesIdbAvailable, NotesIdbBackend } from './platform/notes-idb.js';
 import { formatProjectError } from './project/errors.js';
@@ -106,6 +107,17 @@ const APP_NOTE_STYLES = ['ja', 'pseudo', 'both'];
 const RAW_ARCHITECTURES = new Map([['arm64', 'ARM64'], ['x86_64', 'x86-64'], ['riscv64', 'RISC-V 64']]);
 function isRawFile(info) {
   return info?.format === 'Raw binary' && info.raw?.id === 'raw' && !info.slices?.length && !info.truncated;
+}
+
+// REG-10218: a completed delta would skip the graph provider altogether.
+// Keep independent stages and summary-only sessions without a loaded index.
+function stagedCacheForProgram(cache, program) {
+  if (!cache || !program || program.__hexAutoWasm === true) return cache;
+  return {
+    ...cache,
+    stages: { ...cache.stages, callgraph: { completed:false }, goals: { completed:false } },
+    goalCandidatesSummary: [],
+  };
 }
 
 // Recognition coverage budgets are analysis authority (#5447): only a
@@ -1670,7 +1682,14 @@ export class App {
           });
           if(fnController.signal.aborted) throw appProducerAbortError(fnController.signal);
           if(epoch!==this.backend.gen)return null;
-          if(res?.starts?.length){sym.addFunctions(res.starts,{source:'heuristic',confidence:0.55,confirmed:false});sym.guessed=true;remaining=Math.max(0,remaining-res.starts.length);}
+          if (res?.starts?.length) {
+            // REG-MACHO-DISCOVERY-BUDGET (tests/audit-9993-app-state.test.mjs):
+            // A replay of 199,941 LC seeds must leave room for all 100 stubs.
+            // They were already charged in sym.functionCount above (#5558).
+            const added = sym.addFunctions(res.starts, { source:'heuristic', confidence:0.55, confirmed:false });
+            sym.guessed = true;
+            remaining = Math.max(0, remaining - (added ?? res.starts.length));
+          }
           const complete=res?.discoveryComplete===true || res?.completeness?.complete===true || res?.complete===true;
           results.push({regionId:r.id,complete,capped:!!res?.capped,discovered:res?.starts?.length||0});
           if(!complete)reasons.push(`${r.id}:${res?.completeness?.reason||res?.truncationReason||'function-discovery-incomplete'}`);
@@ -1728,7 +1747,7 @@ export class App {
     if(!regions.length)return null;
     const key=regions.map((r)=>r.id).join('|');
     const primary=this.codeRegion()||regions[0];
-    if((!options.autoWasm || this.program?.__hexAutoWasm !== false) && this.program&&this.programKey===key&&this.program.gen===this.symbols.gen&&!noProgramRegionsRead(this.program))return this.program;
+    if((!options.autoWasm || this.program?.__hexAutoWasm === true) && this.program&&this.programKey===key&&this.program.gen===this.symbols.gen&&!noProgramRegionsRead(this.program))return this.program;
     if(!options.autoWasm && this.programScan&&this.programKey===key&&!noProgramRegionsRead(this.programScan)){this.program=new ProgramIndex(this.programScan,this.symbols,primary);this.viewer?.setProgram?.(this.program);return this.program;}
     if (this.programBusy && this.programBusyEpoch === epoch) {
       if (options.autoWasm && !this._programBusyControl?.autoWasm) {
@@ -1783,10 +1802,16 @@ export class App {
     this._programBusyControl=control;
     control.promise=(async()=>{
       throwIfAborted();
-      await this.ensureFunctions(primary,{ autoWasm:options.autoWasm, signal: controller.signal, onProgress: progressFn });
+      const scans=[], failures=[];
+      try {
+        await this.ensureFunctions(primary,{ autoWasm:options.autoWasm, signal: controller.signal, onProgress: progressFn });
+      } catch (error) {
+        // REG-DISCOVERY-REPLAY: a capped retry allows a partial graph.
+        if (!options.autoWasm || error?.code !== 'FUNCTION_DISCOVERY_INCOMPLETE') throw error;
+        failures.push('function-discovery-incomplete');
+      }
       throwIfAborted();
       if(epoch!==this.backend.gen)return null;
-      const scans=[], failures=[];
       let calls=PROGRAM_MERGE_LIMITS.calls, refs=PROGRAM_MERGE_LIMITS.refs, kinds=PROGRAM_MERGE_LIMITS.kindWords;
       let remainingBytes=regions.reduce((n,r)=>n+BigInt(r.size),0n);
       const share=(remaining,size,total)=>remaining>0&&total>0n?Math.max(1,Math.min(remaining,Number((BigInt(remaining)*size+total-1n)/total))):0;
@@ -1821,7 +1846,8 @@ export class App {
       if (!scans.length && failures.some(reason => reason.endsWith(':program-scan-failed'))) {
         throw new Error('program-scan-failed');
       }
-      const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS});
+      const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS,autoWasm:options.autoWasm === true},
+        options.autoWasm ? scanOrderOps : null);
       throwIfAborted();
       if(epoch!==this.backend.gen)return null;
       // REG-AUTO-METADATA (ux-review-51-staged-auto-analysis.test.mjs).
@@ -1830,7 +1856,6 @@ export class App {
         this.programScan=merged;
         this.programKey=key;
         this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
-        Object.defineProperty(this.program,'__hexAutoWasm',{value:false});
         this.viewer?.setProgram?.(this.program);
       }
       await this.recoverRangeAppleMetadata({ signal: controller.signal, autoWasm:options.autoWasm });
@@ -1839,7 +1864,6 @@ export class App {
       this.programScan=merged;
       this.programKey=key;
       this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
-      Object.defineProperty(this.program,'__hexAutoWasm',{value:options.autoWasm === true});
       this.viewer?.setProgram?.(this.program);
       if(this.symbols?.funcs?.length>0 && !controller.signal.aborted){
         const fmt=String(this.store.get('fileInfo')?.formatId||this.store.get('fileInfo')?.format||'').toLowerCase();
@@ -2755,9 +2779,11 @@ export class App {
       && (!openedFileInfo || this.store?.get?.('fileInfo') === openedFileInfo)
     );
     const cfg = this.v6Workbench?._autoAnalysisConfig || {};
-    const cachedStagedAnalysis = this.lastDeltaRestore?.record?.resume?.stagedAutoAnalysis
-      ?? this.v6Workbench?.exportStagedAutoAnalysisCache?.()
-      ?? null;
+    const cachedStagedAnalysis = stagedCacheForProgram(
+      this.lastDeltaRestore?.record?.resume?.stagedAutoAnalysis
+        ?? this.v6Workbench?.exportStagedAutoAnalysisCache?.() ?? null,
+      this.program,
+    );
     const recentBytesCache = new Map();
     const cacheFunctionBytes = (vaBig, bytes) => {
       if (!(bytes instanceof Uint8Array) || bytes.length === 0) return;
@@ -3115,14 +3141,14 @@ export class App {
         const hasCustomProgram = Object.prototype.hasOwnProperty.call(this, 'ensureProgram');
         // The installed browser producer returns a retryable placeholder
         // for failed reads. Go back through the producer on the next attempt.
-        let program = this.program?.__hexAutoWasm === false || noProgramRegionsRead(this.program) ? null : this.program || null;
+        let program = this.program?.__hexAutoWasm === true && !noProgramRegionsRead(this.program) ? this.program : null;
         if (!program && (regions.length > 0 || hasCustomProgram) && typeof this.ensureProgram === 'function') {
           try {
             // REG-10194-GRAPH (ux-review-51): names may arrive mid-scan.
             // Retry stale symbols only while the same file and slice are open.
             const { ensureCurrentProgram } = await import('./analysis/shared-app-artifacts.js');
             program = await ensureCurrentProgram(this, {
-              autoWasm:true, signal,
+              autoWasm:true, signal, priority:'background',
               onProgress: (p) => {
                 if (signal?.aborted || !isCurrent()) return;
                 onProgress?.({ completed: p?.done ?? 0, total: p?.all ?? 0 });
@@ -3636,7 +3662,7 @@ export class App {
       reason: entry.reason ?? null,
       ...(Array.isArray(entry.lines) ? { lines: entry.lines.map(String) } : {}),
       ...(typeof entry.source === 'string' ? { source: entry.source } : {}),
-      ...(entry.enabled === false ? { enabled: false } : {}),
+      enabled: entry.enabled !== false,
     }));
     const delta = {
       names: hasNotes ? Object.fromEntries(notes.names) : {},
@@ -3680,34 +3706,43 @@ export class App {
     };
   }
 
-  _applyDeltaRecord(record, { restoreNavigation = true, mergeExisting = false, replaceRawChoice = false } = {}) {
+  _applyDeltaRecord(record, { restoreNavigation = true, mergeExisting = false, replaceRawChoice = false, notesPersisted = false } = {}) {
     if (!record || typeof record !== 'object' || !record.delta) return false;
     this._applyingDelta = true;
     try {
       const { delta, resume = {} } = record;
       const notes = this.notes;
       if (notes && notes !== EMPTY_NOTES) {
-        const preNames = mergeExisting ? new Map(notes.names) : null;
-        const preComments = mergeExisting ? new Map(notes.comments) : null;
-        const preVars = mergeExisting ? new Map(notes.vars) : null;
-        const preTypes = mergeExisting ? new Map(notes.types) : null;
-        notes.names.clear();
-        notes.comments.clear();
-        notes.vars.clear();
-        notes.types.clear();
-        for (const [k, v] of Object.entries(delta.names || {})) notes.names.set(k, v);
-        for (const [k, v] of Object.entries(delta.comments || {})) notes.comments.set(k, v);
-        for (const [k, v] of Object.entries(delta.vars || {})) notes.vars.set(k, v);
-        for (const [k, v] of Object.entries(delta.types || {})) notes.types.set(k, v);
-        if (mergeExisting) {
-          for (const [k, v] of preNames) notes.names.set(k, v);
-          for (const [k, v] of preComments) notes.comments.set(k, v);
-          for (const [k, v] of preVars) notes.vars.set(k, v);
-          for (const [k, v] of preTypes) notes.types.set(k, v);
+        // REG-DELTA-REPLACE (tests/ui/project-settings-import.browser.mjs):
+        // only auto-resume merges edits. If explicit replacement cannot be
+        // saved, restore the live maps before touching bookmarks or history.
+        const fields = ['names', 'comments', 'vars', 'types'];
+        const previous = fields.map(field => ({ field, entries: new Map(notes[field]) }));
+        const structs = notes.structs;
+        const dirty = notes.dirty;
+        let rollback = !mergeExisting;
+        try {
+          for (const { field, entries } of previous) {
+            const map = notes[field];
+            map.clear();
+            for (const [key, value] of Object.entries(delta[field] || {})) map.set(key, value);
+            if (mergeExisting) for (const [key, value] of entries) map.set(key, value);
+          }
+          notes.structs = Array.isArray(delta.structs) ? delta.structs.slice() : [];
+          notes.dirty = !notesPersisted;
+          const saved = notesPersisted || (notes.id && notes.save({ replace: !mergeExisting }));
+          if (!saved && !mergeExisting) return false;
+          rollback = false;
+        } finally {
+          if (rollback) {
+            for (const { field, entries } of previous) {
+              notes[field].clear();
+              for (const [key, value] of entries) notes[field].set(key, value);
+            }
+            notes.structs = structs;
+            notes.dirty = dirty;
+          }
         }
-        notes.structs = Array.isArray(delta.structs) ? delta.structs.slice() : [];
-        notes.dirty = true;
-        if (notes.id) notes.save();
       }
 
       if (this.bookmarks) {
@@ -3891,6 +3926,7 @@ export class App {
 
   scheduleDeltaSave() {
     if (Boolean(this._isEphemeralMode?.()) || this.sampleOpen || !this.store.get('fileInfo') || !this._isDeltaReady()) return false;
+    if (this.deltaSession?.isSaveBlocked?.(this._currentDeltaKey())) return false;
     if (this._deltaSaveTimer != null) clearTimeout(this._deltaSaveTimer);
     this._deltaSaveTimer = setTimeout(() => {
       this._deltaSaveTimer = null;
@@ -3906,9 +3942,15 @@ export class App {
     }
     if (Boolean(this._isEphemeralMode?.()) || this.sampleOpen || !this.store.get('fileInfo') || !this._isDeltaReady()) return false;
     const deltaKey = this._currentDeltaKey();
-    if (!deltaKey) return false;
+    if (!deltaKey || this.deltaSession?.isSaveBlocked?.(deltaKey)) return false;
     try {
-      return await this.deltaSession.save(deltaKey, this._captureDeltaRecord());
+      const epoch = this.backend.gen;
+      const sliceIndex = this.store.get('sliceIndex');
+      const saved = await this.deltaSession.save(deltaKey, this._captureDeltaRecord());
+      if (!saved && this.deltaSession.lastError && epoch === this.backend.gen && sliceIndex === this.store.get('sliceIndex')) {
+        this._reportSaveError(this.deltaSession.lastError);
+      }
+      return saved;
     } catch (error) {
       this._reportSaveError(error);
       return false;
@@ -3923,13 +3965,20 @@ export class App {
     if (!deltaKey) return null;
     let saveRawChoice = false;
     try {
-      const record = await this.deltaSession.load(deltaKey);
+      const saved = await this.deltaSession.load(deltaKey);
       if (epoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex || this._isDeltaReady()) return null;
       // Before applying the saved view, only a manual choice can have set
       // this capability. Its initial save was deferred until the load ended.
       const info = this.store.get('fileInfo');
       saveRawChoice = isRawFile(info) && info.raw.capability != null;
-      if (!record) return null;
+      // PR #10214 (tests/audit-review-bugfixes.test.mjs): an ambiguous
+      // legacy patch set can coexist with a usable fallback. Finish loading
+      // once, but warn before editing and keep pagehide from overwriting it.
+      if (this.deltaSession.isSaveBlocked?.(deltaKey)) this._reportRestoreError({ code: 'DELTA_RESTORE_BLOCKED' });
+      if (!saved) return null;
+      const stagedAutoAnalysis = stagedCacheForProgram(saved.resume?.stagedAutoAnalysis, this.program);
+      const record = stagedAutoAnalysis === saved.resume?.stagedAutoAnalysis
+        ? saved : { ...saved, resume: { ...saved.resume, stagedAutoAnalysis } };
       this._applyDeltaRecord(record, { restoreNavigation: true, mergeExisting: true });
       const restoreInfo = {
         deltaKey,
@@ -4003,7 +4052,7 @@ export class App {
     };
   }
 
-  async importDeltaJson(text, { allowMismatch = false } = {}) {
+  async importDeltaJson(text, { allowMismatch = false, confirmReplace = null } = {}) {
     const info = this.store.get('fileInfo');
     if (!info) throw new Error('open-file-first');
     let expectedSha256 = this._currentDeltaFingerprint()?.sha256 || null;
@@ -4032,26 +4081,82 @@ export class App {
         savedCount: parsed.record.savedCount,
       };
     }
-    this._deltaReadyEpoch = this.backend.gen;
-    this._deltaReadySlice = this.store.get('sliceIndex');
-    this._applyDeltaRecord(parsed.record, {
-      restoreNavigation: true,
-      // REG-DEVICE-RAW-IMPORT (workbench-columns.browser): only an explicit
-      // import for these bytes may override a choice made while loading.
-      replaceRawChoice: Boolean(expectedSha256 && parsed.record.fingerprint?.sha256 === expectedSha256),
-    });
-    await this.flushDeltaSave();
-    this.workspace?.autosave?.();
-    this.viewer?.setSymbols?.(this.symbols);
-    this.syncSymbolsStore();
-    this.updateChrome?.();
-    return {
+    // REG-DELTA-REPLACE: the same file hash does not mean the local edits
+    // are disposable. Do not change readiness, history or storage before consent.
+    // See tests/ui/project-settings-import.browser.mjs (cancel + stale preview).
+    const epoch = this.backend.gen;
+    const slice = this.store.get('sliceIndex');
+    const notes = this.notes;
+    // REG-DEVICE-RAW-IMPORT (workbench-columns.browser): only an explicit
+    // import for these bytes may override a choice made while loading.
+    const replaceRawChoice = Boolean(expectedSha256 && parsed.record.fingerprint?.sha256 === expectedSha256);
+    const imported = {
       ok: true,
       hashMismatch: parsed.hashMismatch,
       error: null,
       record: parsed.record,
       savedCount: parsed.record.savedCount,
     };
+    if (!notes?.id || notes === EMPTY_NOTES) {
+      // REG-DEVICE-RAW-IDENTITY (tests/wave5-app-panels-provenance.test.mjs):
+      // a decoder-only export can be opened before notes attach. Change
+      // only the view, leaving pending edits, readiness and history intact.
+      const resume = parsed.record.resume;
+      if (!isRawFile(info) || !resume.rawArchitecture || parsed.record.savedCount !== 0) {
+        return { ok: false, error: 'notes-unavailable' };
+      }
+      if (replaceRawChoice) this.setRawArchitecture(resume.rawArchitecture, { mode: resume.displayMode });
+      return imported;
+    }
+    // #2622 (tests/issue-2622-startup-module-graph.mjs): load the preview
+    // only on import. A file switch while loading must invalidate the request.
+    const { deltaReplacementSummary } = await import('./cache/delta-replacement.js');
+    if (epoch !== this.backend.gen || slice !== this.store.get('sliceIndex') || notes !== this.notes || this.store.get('fileLoading')) {
+      return { ok: false, error: 'delta-preview-changed' };
+    }
+    const current = this._captureDeltaRecord().delta;
+    const summary = deltaReplacementSummary(current, parsed.record.delta);
+    if (summary.deleted || summary.overwritten) {
+      if (typeof confirmReplace !== 'function') {
+        return { ok: false, error: 'delta-confirmation-required', summary };
+      }
+      const before = stableStringify(current);
+      if (await confirmReplace(summary) !== true) return { ok: false, cancelled: true };
+      if (epoch !== this.backend.gen || slice !== this.store.get('sliceIndex') || notes !== this.notes
+          || this.store.get('fileLoading') || before !== stableStringify(this._captureDeltaRecord().delta)) {
+        return { ok: false, error: 'delta-preview-changed' };
+      }
+    }
+    const publish = (notesPersisted) => {
+      if (!this._applyDeltaRecord(parsed.record, {
+        restoreNavigation: true, notesPersisted, replaceRawChoice,
+      })) return false;
+      this._deltaReadyEpoch = epoch;
+      this._deltaReadySlice = slice;
+      // REG-IMPORT-HISTORY: clear at publication, before any further await.
+      this.clearUndoHistory();
+      return true;
+    };
+    // #10217 (wave5-app-panels-provenance.test.mjs): a queued write can
+    // still fail. Keep the current maps, bookmarks and history live while
+    // the detached replacement is pending, even on a same-file import.
+    if (notes._useIdb) {
+      const reviewed = stableStringify(current);
+      const architecture = this.store.get('architecture');
+      const isCurrent = () => epoch === this.backend.gen && slice === this.store.get('sliceIndex')
+        && notes === this.notes && !this.store.get('fileLoading')
+        && architecture === this.store.get('architecture') && reviewed === stableStringify(this._captureDeltaRecord().delta);
+      const saved = await notes.saveAsync({ replace:true, pendingImport:{ delta:parsed.record.delta, isCurrent, publish } });
+      if (!saved) return { ok:false, error:isCurrent() ? notes.lastSaveError?.code || 'STORAGE_ERROR' : 'delta-preview-changed' };
+    } else if (!publish(false)) {
+      return { ok: false, error: notes.lastSaveError?.code || 'STORAGE_ERROR' };
+    }
+    await this.flushDeltaSave();
+    this.workspace?.autosave?.();
+    this.viewer?.setSymbols?.(this.symbols);
+    this.syncSymbolsStore();
+    this.updateChrome?.();
+    return imported;
   }
 
   async resetDeltaSession() {
@@ -4061,13 +4166,20 @@ export class App {
     }
     const epoch = this.backend.gen;
     const sliceIndex = this.store.get('sliceIndex');
-    this._deltaReadyEpoch = epoch;
-    this._deltaReadySlice = sliceIndex;
     const deltaKey = this._currentDeltaKey();
     if (deltaKey) {
-      try { await this.deltaSession.remove(deltaKey); } catch { recordFallback('app:catch_L3624'); /* best effort */ }
+      // PR #10214 (tests/ui/project-settings-import.browser.mjs): a failed
+      // deletion of a protected session must leave live edits and undo intact.
+      try {
+        if (!await this.deltaSession.remove(deltaKey)) return false;
+      } catch {
+        recordFallback('app:catch_L3624');
+        return false;
+      }
     }
     if (epoch !== this.backend.gen || sliceIndex !== this.store.get('sliceIndex')) return false;
+    this._deltaReadyEpoch = epoch;
+    this._deltaReadySlice = sliceIndex;
     this._applyingDelta = true;
     try {
       if (this.notes && this.notes !== EMPTY_NOTES) this.notes.clear();
@@ -4257,8 +4369,8 @@ export class App {
       // on every cold open merely to learn whether migration data exists.
       const legacyV3=ephemeralMode ? null : findLegacyV3NoteKey(file,info,sliceIndex);
       notes=new NoteStore(id, ephemeralMode ? [] : [legacyV3,legacyV2,legacyNoteKeyForSlice(file,info,sliceIndex)],{
-        ...(ephemeralMode ? { storage: null, enableSync: false } : {}),
-        idb: ephemeralMode ? null : this.notesIdb,
+        memoryOnly: ephemeralMode,
+        idb: this.notesIdb,
         onSaveError: (err) => this._reportSaveError(err),
         onSaveSuccess: () => this._clearSaveError(),
       });
@@ -4912,7 +5024,12 @@ export class App {
   async importProjectFile(file){
     if(!this.store.get('fileInfo'))throw new Error('open-file-first');
     if(!this.workspace.identity)await this.workspace.bind();
-    const project=await this.workspace.importProject(file);this.activeProject=project;this.updateChrome();
+    const project = await this.workspace.importProject(file);
+    // REG-IMPORT-HISTORY (tests/ui/project-settings-import.browser.mjs):
+    // failed imports keep the current undo and redo stacks intact.
+    this.clearUndoHistory();
+    this.activeProject = project;
+    this.updateChrome();
     if (!this._applyingDelta) this.scheduleDeltaSave();
     return project;
   }

@@ -1,3 +1,4 @@
+import { networkCallers } from './analysis/network-callers.js';
 import { prepareAutoRank, rankAutoGoal, autoClassOwners } from './analysis/auto-rank-run.js';
 import { presetDictionary, matchPresets } from './analysis/auto-rank-presets.js';
 import { compilePresetRules, scanPresetRules, rankNameBatch, rankCandidateBatch } from './analysis/rank-wasm.js';
@@ -1035,6 +1036,12 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   const { lo, hi } = (ctx && ctx.region === region)
     ? { lo: ctx.regionLo, hi: ctx.regionHi }
     : computeRegionBounds(region);
+
+  if (goal.id === 'network') {
+    for (const { caller, detail } of networkCallers(symbols, program, lo, hi, false)) {
+      addReason(candidate(caller, detail.site), REASON.CALLEE_NAME, 40, detail);
+    }
+  }
 
   /* Preserve latest-main behaviour: collect all name matches, sort by match
      quality, then cap. An address-order first-400 cap is biased. */

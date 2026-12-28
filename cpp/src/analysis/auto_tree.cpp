@@ -1000,12 +1000,23 @@ bool semantic_masks(U* p,U words,U n,U dictionary,U units) {
       if (vm.search(patterns[group][k],text).start!=none) hits|=1u<<k;
     return hits;
   };
-  // REG-TREE-CARD-SPANS. Many methods carry identical evidence.
-  // Remember only validated spans in the immutable text column. The
-  // same words split across strings and APIs gain a different space,
-  // so compare the three list lengths as well as every UTF-16 unit.
-  struct Match { U row, first, length; bool infer; };
-  Match recent[256]={};
+  // REG-TREE-MASK-SPANS (tests/wasm-auto-tree.test.mjs). Methods can
+  // share siblings despite different direct labels and vice versa.
+  // Compare complete length-prefixed spans in immutable UTF-16 storage.
+  // A string "a" yields "a ", an API "a" yields " a". Only a previous
+  // inference can supply a subject, never an explicit owner mask.
+  struct Match { U row, first, length; uint8_t strings; bool infer; };
+  Match own_cache[128]={}, sibling_cache[128]={};
+  auto lookup=[&](Match* cache,U i,U start,U length,U strings,bool infer) -> const U* {
+    if (!length) return nullptr;
+    U hash=strings;
+    for (U k=start;k<start+length;++k) hash=hash*31+data[k];
+    auto& hit=cache[hash&127];
+    if (hit.infer==infer && hit.strings==strings &&
+        eq({data+start,length},{data+hit.first,hit.length})) return p+6*hit.row;
+    hit={i,start,length,static_cast<uint8_t>(strings),infer};
+    return nullptr;
+  };
   U pos=dictionary;
   for (U i=0;i<n;++i) {
     auto* row=p+6*i;
@@ -1017,26 +1028,15 @@ bool semantic_masks(U* p,U words,U n,U dictionary,U units) {
       lengths[k>=direct]+=data[pos]+1;
       pos+=data[pos]+1;
     }
-    if (total) {
-      const bool infer=row[3]==none;
-      U hash=direct;
-      for (U k=offset;k<pos;++k) hash=hash*31+data[k];
-      auto& hit=recent[hash&255];
-      if (hit.length && hit.infer==infer && eq({data+offset,pos-offset},{data+hit.first,hit.length})) {
-        const U* prior=p+6*hit.row;
-        if (prior[0]==row[0] && prior[1]==row[1] && prior[2]==row[2]) {
-          if (infer) row[3]=prior[3];
-          row[4]=prior[4];
-          row[5]=prior[5];
-          continue;
-        }
-      }
-      hit={i,offset,pos-offset,infer};
-    }
+    const U* own_hit=lookup(own_cache,i,offset,lengths[0]-1,row[0],row[3]==none);
+    const U* sibling_hit=lookup(sibling_cache,i,pos-lengths[1],lengths[1],0,false);
     Memory scratch=mem;
     Writer own{scratch.take<C>(lengths[0])}, siblings{scratch.take<C>(lengths[1])};
     if (!own.p || !siblings.p) return false;
-    for (U k=0;k<total;++k) {
+    // Reserve both buffers even on hits. A longer sibling list leaves
+    // less space for subject tokenization than the previous row did.
+    const U count=sibling_hit ? direct : total;
+    for (U k=0;k<count;++k) {
       auto& dest=k<direct?own:siblings;
       if ((k<direct && (k || !row[0])) || k>direct) dest.p[dest.used++]=' ';
       const U len=data[offset++];
@@ -1045,16 +1045,19 @@ bool semantic_masks(U* p,U words,U n,U dictionary,U units) {
     }
     if (!row[1]) own.p[own.used++]=' ';
     if (own.used>65535 || siblings.used>65535) return false;
-    row[4]=direct?mask(0,{own.p,own.used}):0;
-    row[5]=row[2]?mask(0,{siblings.p,siblings.used}):0;
+    row[4]=own_hit ? own_hit[4] : direct?mask(0,{own.p,own.used}):0;
+    row[5]=sibling_hit ? sibling_hit[5] : row[2]?mask(0,{siblings.p,siblings.used}):0;
     if (row[3]==none) {
       row[3]=0;
       if (direct) {
         Writer subject_text{scratch.take<C>(2*own.used)};
         if (!subject_text.p) return false;
-        tokenize({own.p,own.used},subject_text,true);
-        if (subject_text.used>65535) return false;
-        row[3]=mask(1,{subject_text.p,subject_text.used});
+        if (own_hit) row[3]=own_hit[3];
+        else {
+          tokenize({own.p,own.used},subject_text,true);
+          if (subject_text.used>65535) return false;
+          row[3]=mask(1,{subject_text.p,subject_text.used});
+        }
       }
     }
     if (vm.failed) return false;

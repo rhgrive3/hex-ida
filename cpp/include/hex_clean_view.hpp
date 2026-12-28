@@ -80,7 +80,7 @@ struct alignas(4) HexApplePassState {
   uint8_t reserved;                 // +0x03
 };
 
-struct alignas(4) HexCleanViewIo {
+struct alignas(void*) HexCleanViewIo {
   const char* in_text_buf;                 // +0x00
   uint32_t in_text_len;                    // +0x04
   const struct HexCleanViewInLine* in_lines; // +0x08

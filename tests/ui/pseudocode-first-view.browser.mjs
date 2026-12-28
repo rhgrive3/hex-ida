@@ -1,0 +1,167 @@
+// #10201: exercise the production workspace, Find, Copy and both render modes.
+// Supply deterministic bridge output at the query boundary so the test does
+// not depend on the reviewed application's private binary or a WASM version.
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright';
+import { startStaticServer } from '../perf/bainary-ux-probe.mjs';
+import { openFunctionMenu } from './phone-shell.mjs';
+
+const browser = await chromium.launch();
+const server = await startStaticServer();
+const errors = [];
+const cHeader = '/* unresolved GP/FP return */ uint64_t sub_10056AB64('
+  + Array.from({ length: 12 }, (_, i) => 'uint64_t a' + i).join(', ') + ')';
+const objcHeader = '- (BOOL)application:(UIApplication *)application openURL:(NSURL *)url '
+  + 'options:(NSDictionary<UIApplicationOpenURLOptionsKey,id> *)options';
+
+async function show(page, header, count, fn) {
+  const source = await page.evaluate(({ header, count, fn }) => {
+    const app = window.__app;
+    const addr = app.symbols.functionList(app.codeRegion(), 50)[fn].addr;
+    const comment = header.startsWith('/*');
+    app.notes.vars.set(addr + ':local_x0', 'savedBuffer');
+    app.notes.vars.set(addr + ':local_x1', 'local_x2');
+    const names = Array.from({ length: count }, (_, i) => 'local_x' + i);
+    const lines = [
+      { kind: comment ? 'decl' : 'stmt', text: header },
+      { kind: comment ? 'sig' : 'ctrl', text: '{' },
+      ...names.map((name, i) => ({ kind: 'decl', indent: 1, text: `uint8_t ${name}[${i + 2}];` })),
+      { kind: 'stmt', indent: 1, text: 'consume(' + names.slice(3, 9).join(', ') + ', application, launchOptions, initialURL);' },
+      { kind: 'ctrl', text: '}' },
+    ];
+    app.analysisQueries = Object.create(app.analysisQueries, {
+      decompile: { value: async () => ({ value: { lines } }) },
+    });
+    window.__hexUi.router.navigate('/function/' + addr + '/pseudocode');
+    return lines.map(l => '    '.repeat(l.indent ?? 0) + l.text).join('\n');
+  }, { header, count, fn });
+  const code = page.locator('.ui-workspace-content .ui-pseudocode');
+  await code.locator('.ui-pseudocode-line').filter({ hasText: header === cHeader ? 'sub_10056AB64' : 'openURL:' }).waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  return { code, source: source.replace('local_x0', 'savedBuffer') };
+}
+
+async function checkLayout(code) {
+  const sig = code.locator('.is-sig');
+  assert.equal(await sig.count(), 1);
+  assert.match(await sig.textContent(), /sub_10056AB64|openURL:/);
+  const metrics = await code.evaluate(pane => {
+    const header = pane.querySelector('.is-sig');
+    const first = [...pane.querySelectorAll('.ui-pseudocode-line')].find(el => el.textContent.includes('consume('));
+    const bounds = pane.getBoundingClientRect();
+    const range = document.createRange();
+    range.selectNodeContents(header);
+    const fits = () => [...range.getClientRects()].every(r => r.left >= bounds.left - 1 && r.right <= bounds.right + 1);
+    const firstRect = first.getBoundingClientRect();
+    const result = {
+      inside: bounds.right <= innerWidth + 1 && bounds.left >= 0 && document.body.scrollWidth <= innerWidth + 1,
+      visible: firstRect.height > 0 && firstRect.top >= bounds.top && firstRect.bottom <= Math.min(bounds.bottom, innerHeight),
+      wrapped: header.clientHeight > parseFloat(getComputedStyle(header).lineHeight) && fits(),
+      wrapMode: pane.classList.contains('wrap'),
+      phone: innerWidth <= 480,
+    };
+    pane.scrollLeft = 160;
+    result.scroll = pane.scrollLeft;
+    result.stillFits = fits();
+    pane.scrollLeft = 0;
+    return result;
+  });
+  assert.ok(metrics.inside && metrics.wrapped && metrics.visible && metrics.stillFits, JSON.stringify(metrics));
+  if (!metrics.phone) assert.equal(metrics.wrapMode, false);
+  if (metrics.wrapMode) assert.equal(metrics.scroll, 0);
+  else assert.ok(metrics.scroll > 0, 'long body still scrolls independently');
+}
+
+async function exercise(width, height, lang, theme) {
+  const page = await browser.newPage({ viewport: { width, height }, hasTouch: width < 900, colorScheme: theme });
+  page.setDefaultTimeout(15000);
+  page.on('pageerror', e => errors.push(e.message));
+  page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
+  await page.goto('http://127.0.0.1:' + server.address().port + '/');
+  await page.waitForFunction(() => !!window.__hexUi);
+  await page.evaluate(() => window.__app.openSample());
+  await page.waitForFunction(() => !!window.__app.store.get('fileInfo'));
+  await page.evaluate(async ({ lang, theme }) => {
+    const app = window.__app;
+    await app.symbolsReady;
+    await app.ensureFunctions(app.codeRegion());
+    (await import('/js/i18n.js')).setLang(lang);
+    document.documentElement.dataset.theme = theme;
+    navigator.clipboard.writeText = async text => { window.copiedText = text; };
+  }, { lang, theme });
+
+  const { code, source } = await show(page, cHeader, 40, 0);
+  await checkLayout(code);
+  if (width === 390 && !await code.evaluate(pane => pane.classList.contains('wrap'))) {
+    // On the device-report branch the narrow layout already enables Wrap.
+    await openFunctionMenu(page);
+    await page.getByRole('menuitemcheckbox', { name: /折り返し|Wrap/ }).click();
+    assert.ok(await code.evaluate(pane => pane.classList.contains('wrap')));
+    await checkLayout(code);
+  }
+  const toggle = code.locator('.ui-decl-fold');
+  const rows = code.locator('.is-decl');
+  const showLabel = lang === 'ja' ? '▸ ローカル変数宣言（40 行）を表示' : '▸ Show local declarations (40 lines)';
+  const hideLabel = lang === 'ja' ? '▾ ローカル変数宣言（40 行）をたたむ' : '▾ Hide local declarations (40 lines)';
+  async function checkFold(open) {
+    assert.equal(await toggle.getAttribute('aria-expanded'), String(open));
+    assert.ok(await code.getByRole('button', { name: open ? hideLabel : showLabel, exact: true }).isVisible());
+    assert.equal(await rows.count(), 40);
+    assert.ok(await toggle.evaluate(el => getComputedStyle(el, '::before').content.includes(el.getAttribute('aria-label'))));
+    assert.equal(await rows.last().isVisible(), open);
+  }
+  await checkFold(false);
+  assert.deepEqual(await page.evaluate(async () => {
+    const { pseudocodeHasIdentifier } = await import('/js/ui/product-base.js');
+    return ['savedBuffer', 'local_x0', 'local_x1', 'local_x2'].map(name => pseudocodeHasIdentifier(name));
+  }), [true, false, true, true], 'rename and clash detection include names only present in hidden rows');
+  await toggle.click();
+  await checkFold(true);
+  await toggle.press('Space');
+  await checkFold(false);
+  await toggle.press('Enter');
+  await checkFold(true);
+  await toggle.click();
+  await checkFold(false);
+  if (width >= 820) {
+    const toolbar = page.locator('.ui-decompiler-provenance > .ui-code-toolbar').first();
+    await toolbar.getByRole('button', { name: /^(コピー|Copy)$/ }).click();
+    assert.equal(await page.evaluate(() => window.copiedText), source);
+    await toolbar.getByRole('button', { name: /^(検索|Find)$/ }).click();
+    const input = page.locator('.ui-pseudocode-find-input');
+    await input.fill('local_x39');
+    const match = code.locator('.is-decl.ui-find-active');
+    await match.waitFor();
+    await checkFold(true);
+    assert.ok(await match.evaluate(el => {
+      const pane = el.closest('pre').getBoundingClientRect();
+      const row = el.getBoundingClientRect();
+      return row.top >= pane.top && row.bottom <= pane.bottom + 1;
+    }), 'Find scrolls to the newly revealed declaration');
+    await input.press('Escape');
+    await toggle.click();
+  }
+
+  await openFunctionMenu(page);
+  await page.getByRole('menuitemcheckbox', { name: /JS風に読む|JS-style view/ }).click();
+  await checkFold(false);
+  await toggle.click();
+  await checkFold(true);
+  await show(page, objcHeader, 9, 1);
+  assert.equal(await toggle.count(), 0);
+  assert.equal(await rows.count(), 9);
+  assert.ok(await rows.last().isVisible());
+  await checkLayout(code);
+  await page.close();
+  console.log('PASS', width, height, lang, theme);
+}
+
+try {
+  await exercise(1440, 900, 'en', 'light');
+  await exercise(820, 1180, 'ja', 'dark');
+  await exercise(390, 844, 'ja', 'light');
+  assert.deepEqual(errors, []);
+} finally {
+  await browser.close();
+  server.close();
+}

@@ -521,6 +521,11 @@ function armMenuDismiss(entry) {
   };
   const move = (e) => {
     if (e && isMenuTargetInside(entry.m, e.target)) return;
+    // #10217 (audit-track-r2-05-ui-panels.test.mjs): restoring the
+    // function list to 660px during discovery closed the adjacent Wrap
+    // menu. Only a scroll ancestor can move an explicitly anchored menu.
+    if (e?.type === 'scroll' && e.target?.nodeType === 1 && entry.anchor?.isConnected
+        && !e.target.contains(entry.anchor)) return;
     if (Date.now() - created < 50 && (e?.type === 'resize' || e?.type === 'scroll' || e?.type === 'touchmove' || e?.type === 'orientationchange')) return;
     closeMenu();
   };
@@ -562,7 +567,7 @@ function touchOnly() {
   try { return typeof window !== 'undefined' && !!window.matchMedia?.('(hover: none)')?.matches; } catch { return false; }
 }
 
-export function menu(items, x, y) {
+export function menu(items, x, y, anchor = null) {
   closeMenu();
   const noKeys = touchOnly();
   const returnFocus = document.activeElement;
@@ -621,7 +626,7 @@ export function menu(items, x, y) {
   m.style.left = Math.round(left) + 'px';
   m.style.top = Math.round(top) + 'px';
 
-  const entry = { m, backdrop, cleanup: null, returnFocus };
+  const entry = { m, backdrop, cleanup: null, returnFocus, anchor };
   openMenu = entry;
   // Keep the backdrop click as a simple fallback, but capture pointerdown at
   // document level too. Safari can occasionally retarget a tap during a

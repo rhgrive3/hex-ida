@@ -9,7 +9,7 @@
  * - Records `recordFallback(domain + ':' + reason)` on every fallback path (no
  *   silent fallbacks).
  */
-import { scanWorkerStrings } from './worker-strings-wasm.js';
+import { scanWorkerNumbers, scanWorkerStrings } from './worker-scans-wasm.js';
 import { autoWasmRequired, isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
 import {
   recordWasmCall,
@@ -115,7 +115,7 @@ let degradedNotified = false;
 // The loader registered its observer first, so its status is already current.
 // Test: tests/wasm-trap-recovery.test.mjs.
 registerWasmTrapObserver(() => {
-  activeProgramScanGeneration = 0;
+  sharedProgramScan.generation = foregroundProgramScan.generation = 0;
   const status = getHexEngineStatus();
   if (status?.failed) notifyHexEngineDegraded(status, null, 'trap_recovery_exhausted');
 });
@@ -182,7 +182,7 @@ export function getHexEngineStatus() {
 }
 
 export function resetHexEngineForTest() {
-  activeProgramScanGeneration = 0;
+  sharedProgramScan.generation = foregroundProgramScan.generation = 0;
   degradedNotified = false;
   if (wasmModuleApi && typeof wasmModuleApi.resetHexEngineForTest === 'function') {
     wasmModuleApi.resetHexEngineForTest();
@@ -1188,7 +1188,9 @@ export const STANDARD_C_POSIX_DECLARED = new Set([
   'csqrt', 'csqrtf', 'csqrtl', 'cexp', 'cexpf', 'cexpl',
   'clog', 'clogf', 'clogl', 'cpow', 'cpowf', 'cpowl',
   'csin', 'csinf', 'csinl', 'ccos', 'ccosf', 'ccosl', 'ctan', 'ctanf', 'ctanl',
-  'casin', 'cacos', 'catan', 'csinh', 'ccosh', 'ctanh', 'casinh', 'cacosh', 'catanh',
+  'cacos', 'cacosh', 'casin', 'casinh', 'catan', 'catanh', 'ccosh', 'csinh', 'ctanh',
+  'cacosf', 'cacoshf', 'casinf', 'casinhf', 'catanf', 'catanhf', 'ccoshf', 'csinhf', 'ctanhf',
+  'cacosl', 'cacoshl', 'casinl', 'casinhl', 'catanl', 'catanhl', 'ccoshl', 'csinhl', 'ctanhl',
   // <netdb.h>
   'gethostbyname', 'gethostbyaddr', 'getaddrinfo', 'freeaddrinfo',
   'gai_strerror', 'getservbyname', 'getprotobyname',
@@ -2001,16 +2003,30 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'bcmp': [2, 3, 0, 8, -1],
   'cabsl': [3, 0, 2, 8, -1],
   'cacos': [3, 0, 2, 8, -1],
+  'cacosf': [3, 0, 2, 8, -1],
+  'cacosl': [3, 0, 2, 8, -1],
   'cacosh': [3, 0, 2, 8, -1],
+  'cacoshf': [3, 0, 2, 8, -1],
+  'cacoshl': [3, 0, 2, 8, -1],
   'cargl': [3, 0, 2, 8, -1],
   'casin': [3, 0, 2, 8, -1],
+  'casinf': [3, 0, 2, 8, -1],
+  'casinl': [3, 0, 2, 8, -1],
   'casinh': [3, 0, 2, 8, -1],
+  'casinhf': [3, 0, 2, 8, -1],
+  'casinhl': [3, 0, 2, 8, -1],
   'catan': [3, 0, 2, 8, -1],
+  'catanf': [3, 0, 2, 8, -1],
+  'catanl': [3, 0, 2, 8, -1],
   'catanh': [3, 0, 2, 8, -1],
+  'catanhf': [3, 0, 2, 8, -1],
+  'catanhl': [3, 0, 2, 8, -1],
   'cbrtl': [3, 0, 1, 8, -1],
   'ccos': [3, 0, 2, 8, -1],
   'ccosf': [3, 0, 2, 8, -1],
   'ccosh': [3, 0, 2, 8, -1],
+  'ccoshf': [3, 0, 2, 8, -1],
+  'ccoshl': [3, 0, 2, 8, -1],
   'ccosl': [3, 0, 2, 8, -1],
   'ceill': [3, 0, 1, 8, -1],
   'cexp': [3, 0, 2, 8, -1],
@@ -2039,6 +2055,8 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'csin': [3, 0, 2, 8, -1],
   'csinf': [3, 0, 2, 8, -1],
   'csinh': [3, 0, 2, 8, -1],
+  'csinhf': [3, 0, 2, 8, -1],
+  'csinhl': [3, 0, 2, 8, -1],
   'csinl': [3, 0, 2, 8, -1],
   'csqrt': [3, 0, 2, 8, -1],
   'csqrtf': [3, 0, 2, 8, -1],
@@ -2046,6 +2064,8 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'ctan': [3, 0, 2, 8, -1],
   'ctanf': [3, 0, 2, 8, -1],
   'ctanh': [3, 0, 2, 8, -1],
+  'ctanhf': [3, 0, 2, 8, -1],
+  'ctanhl': [3, 0, 2, 8, -1],
   'ctanl': [3, 0, 2, 8, -1],
   'difftime': [3, 2, 0, 8, -1],
   'div': [2, 2, 0, 8, -1],
@@ -3535,6 +3555,9 @@ function scanArm64EntryArgRegsJs(bytes) {
           (w & 0x3ffffc00) === 0x38bfc000 || ((w & 0xbffffc00) >>> 0) === 0x99c00800) {
         markReadInt(rn);
         if (lse) markReadInt(rm);
+        // REG-AUTH-WB (part3-c2): indexed LDAPR and LDRAA/B update the base.
+        if (((w & 0xbffffc00) >>> 0) === 0x99c00800 ||
+            ((w & 0xff200c00) >>> 0) === 0xf8200c00) markWriteInt(rn);
         markWriteInt(rd);
         decoded += 1;
         continue;
@@ -8606,6 +8629,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain, autoWasm) 
   }
   const hasAnyOpts = Boolean(
     (autoWasm && userOverlayOpts.functionPrototype?.returnType)
+    || userOverlayOpts.objcMethod != null
     || userOverlayOpts.objcSyntax === 'c'
     || userOverlayOpts.beginner === true
     || (userOverlayOpts.cxxEvidence && typeof userOverlayOpts.cxxEvidence === 'object')
@@ -8659,6 +8683,14 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain, autoWasm) 
   if (userOverlayOpts.objcSyntax === 'c') flags |= 1;
   if (userOverlayOpts.beginner === true) flags |= 2;
   const arm64 = domain === 'decompile';
+  // #10212: verified explicit GP arguments occupy X2..X7. Do not use
+  // a selector's colon count for this (decompile-engine-field.test.mjs).
+  const method = arm64 && !userOverlayOpts.functionPrototype ? userOverlayOpts.objcMethod : null;
+  if (Number.isInteger(method?.gpArgs) && method.gpArgs > 0 && method.gpArgs <= 6)
+    flags |= method.gpArgs << 16;
+  // #10212 (decompile-engine-field): a local rename routes v16@0:8
+  // through the generic context. Zero known GP slots alone cannot prove it.
+  if (method?.voidReceiver && method.returnType === 'void' && method.gpArgs === 0) flags |= 1 << 19;
   const evidence = userOverlayOpts.cxxEvidence;
   const receiverIndex = arm64 ? scopedArm64ReceiverIndex(evidence, addrBig) : null;
   const cxx = arm64 ? (receiverIndex == null ? null : evidence)
@@ -8699,7 +8731,9 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain, autoWasm) 
 
   const notes = userOverlayOpts.notes && typeof userOverlayOpts.notes === 'object' ? userOverlayOpts.notes : null;
   let funcNameOverride = '';
-  let retTypeOverride = autoWasm ? sanitizeType(userOverlayOpts.functionPrototype?.returnType) : '';
+  // #10212: a verified v16@0:8 tail must still evaluate the call (decompile-engine-field).
+  let retTypeOverride = (autoWasm && sanitizeType(userOverlayOpts.functionPrototype?.returnType)) ||
+    (method?.returnType === 'id' || method?.returnType === 'void' ? method.returnType : '');
   const typeRows = autoWasm || (!notes && arm64) || supportsTypeBatch(ex) ? [] : null;
   const syncedTypePairs = typeRows ? null : [];
   const explicitlyBoundVars = typeRows ? null : new Set();
@@ -9044,6 +9078,39 @@ function* directArm64Targets(words, base) {
   }
 }
 
+// REG-SELREF: marshal verified selectors and CFStrings as a single bounded
+// batch. Reject truncated names and leave X1 unresolved (decompile-engine-field).
+function installObjcSlots(ex, refs) {
+  if (!Array.isArray(refs) || refs.length > 32 || !refs.length ||
+      typeof ex.hex_engine_user_ctx_set_objc_slots !== 'function') return false;
+  const selectors = refs.filter(s => s?.kind === 'selector');
+  const strings = refs.filter(s => s?.kind === 'cfstring' && typeof s.name === 'string' &&
+    s.name.length < 128 && !/[^ -~]/.test(s.name) && !s.name.includes('*/'));
+  const records = [...selectors, ...strings];
+  if (!records.length) return true;
+  const stride = 136;
+  const size = records.length * stride;
+  const ptr = allocEngineScratch(ex, size);
+  if (!ptr) return false;
+  const view = new DataView(ex.memory.buffer, ptr, size);
+  const bytes = new Uint8Array(ex.memory.buffer, ptr, size);
+  bytes.fill(0);
+  for (let i = 0; i < records.length; i++) {
+    const slot = records[i];
+    if (typeof slot.address !== 'bigint' ||
+        BigInt.asUintN(64, slot.address) !== slot.address || typeof slot.name !== 'string' ||
+        slot.name.length >= 128 || slot.name.includes('\0')) return false;
+    const encoded = textEncoder.encode(slot.name);
+    if (encoded.length >= 128) return false;
+    view.setBigUint64(i * stride, slot.address, true);
+    bytes.set(encoded, i * stride + 8);
+  }
+  // A malformed optional slot invalidates the batch, but the native
+  // engine can still display the unresolved call (REG-SELREF).
+  const status = ex.hex_engine_user_ctx_set_objc_slots(ptr, size, selectors.length);
+  return status === HEX_OK || status === HEX_ERR_INVALID_ARG;
+}
+
 function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence, caller) {
   if (!evidence || words.length > 4096 || !(fileBytes instanceof Uint8Array) || fileBytes.length < 64) return null;
   const segs = parseElf64LoadSegments(fileBytes, true);
@@ -9295,9 +9362,14 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
     let cleanupOk = true;
     try {
       if (!renamed) installRodata();
-      userCtxState = deferUserOverlayToJs
-        ? { active: false, synced: false, dirty: false, namedAddrs: new Set() }
-        : syncUserContextToWasm(ex, userOverlayOpts, baseAddr, 'decompile', autoWasm);
+      // #10212 (decompile-engine-field): a rename on another function
+      // can defer the manual overlay. Sync verified IMP evidence separately
+      // so the native call still sees its return and forwarded registers.
+      const nativeContext = !deferUserOverlayToJs ? userOverlayOpts
+        : displayGlobals && !functionPrototype && !userOverlayOpts.cxxEvidence && userOverlayOpts.objcMethod
+          ? {objcMethod:userOverlayOpts.objcMethod} : null;
+      userCtxState = syncUserContextToWasm(ex, nativeContext, baseAddr, 'decompile', autoWasm);
+      if (deferUserOverlayToJs) userCtxState.synced = false;
       if (autoWasm && !userCtxState.synced) autoWasmRequired('user_context', 'native_overlay');
       // A rejected manual overlay clears all native names. Resolve the
       // skipped addresses only then, before allocating caller memory.
@@ -9450,6 +9522,10 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
             }
           }
         }
+        if (displayGlobals && userCtxState.dirty && !ilp32 && pointerSizeBytes !== 4 &&
+            !isSwiftAbiCall && userOverlayOpts?.objcDisplaySlots?.length &&
+            !installObjcSlots(ex, userOverlayOpts.objcDisplaySlots) && autoWasm)
+          autoWasmRequired('user_context', 'selector_refs');
       }
       // REG-ELF-DISPLAY-STRINGS: the native display pass checks the file
       // mapping, object and relocation evidence. Older engines keep addresses.
@@ -9503,6 +9579,9 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
       ? ((ex.hex_engine_decompile_get_loss_flags() ?? 0) >>> 0)
       : 0;
 
+    const rawCallPc = (rawLossFlags & 2) ? ex.hex_engine_decompile_get_uncertain_call_pc?.() : null;
+    const uncertainCallPc = typeof rawCallPc === 'bigint' && rawCallPc !== -1n
+      ? BigInt.asUintN(64, rawCallPc) : null;
     const getTP = ex.hex_engine_decompile_get_text_ptr || ex.hex_decomp_get_text_ptr;
     const getTL = ex.hex_engine_decompile_get_text_len || ex.hex_decomp_get_text_len;
     const textPtr = getTP();
@@ -9580,7 +9659,18 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
     const plan=originalPlan && pseudocode===rawPseudocode ? originalPlan :
       decompileDisplayPlan(ex,post,rawLines,rawLossFlags,rawHadUnknownArgs,false,requireNative);
     if (!plan) return noteFallback('decompile','invalid_display_plan');
-    const isLegacyOutput=!!plan[0], lossFlags=plan[1];
+    // REG-RETURN-REASON (decompile-engine-field.test.mjs). Bit 3 was an
+    // aggregate. The display plan handles the low bits only. Prefer native
+    // details, retaining the explicit printer diagnostic on pre-update builds.
+    const details = rawLossFlags & 0x780;
+    const legacyReturn = !details && (plan[1] & 8) && rawPseudocode.includes('/* unresolved GP/FP return */');
+    const isLegacyOutput = !!plan[0];
+    let lossFlags = plan[1] | details;
+    if (details && !(details & 256)) lossFlags &= ~8;
+    if (legacyReturn) {
+      lossFlags |= 128;
+      if (!rawPseudocode.includes('unresolved: ')) lossFlags &= ~8;
+    }
     const baseAddrBig = BigInt(baseAddr);
     let addrToRow = null;
     if (Array.isArray(insns)) {
@@ -9654,7 +9744,8 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
     const lossReasonSet = new Set();
     if (linkedStorageTypeUnproven) lossReasonSet.add('linked-storage-source-type-unproven');
     const reasons=['unresolved-indirect-branch','unknown-call-arguments','dropped-tail-call',
-      'unsupported-instruction','unresolved-indirect-call','cfg-incomplete','output-truncated'];
+      'unsupported-instruction','unresolved-indirect-call','cfg-incomplete','output-truncated',
+      'ambiguous-return','unsupported-instruction','unresolved-post-call-value','unresolved-jump-table'];
     for (let i=0;i<reasons.length;++i) if (lossFlags&(1<<i)) lossReasonSet.add(reasons[i]);
     const lossReasons = Array.from(lossReasonSet);
     const partial = lossReasons.length > 0;
@@ -9662,8 +9753,8 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
 
     recordWasmCall('decompile');
     return isLegacyOutput
-      ? { pseudocode, lines, sourceMap: undefined, lossFlags, lossReasons, partial, completeness, userContextApplied, emitterId: wasmEmitterId }
-      : { pseudocode, lines, sourceMap, lossFlags, lossReasons, partial, completeness, userContextApplied, emitterId: wasmEmitterId };
+      ? { pseudocode, lines, sourceMap: undefined, lossFlags, lossReasons, partial, completeness, uncertainCallPc, userContextApplied, emitterId: wasmEmitterId }
+      : { pseudocode, lines, sourceMap, lossFlags, lossReasons, partial, completeness, uncertainCallPc, userContextApplied, emitterId: wasmEmitterId };
   } catch (err) {
     if (err?.code === 'AUTO_WASM_REQUIRED' || err?.name === 'AbortError') throw err;
     return noteWasmFailure('decompile', ex, err);
@@ -10737,6 +10828,11 @@ function runChunkedWasmStringScan(ex, bytes, ranges, {
   }
 }
 
+export function searchWorkerNumbers(options) {
+  return scanWorkerNumbers(() => getEngineMode() === 'js' || !isWasmBulkMemorySupported()
+    ? null : getHexEngineExportsSafe(), options);
+}
+
 export function wasmScanWorkerStrings(options) {
   if (getEngineMode() === 'js' || !isWasmBulkMemorySupported() || !getHexEngineExportsSafe()?.hex_worker_strings) {
     return noteFallback('worker_strings', 'unavailable');
@@ -11358,7 +11454,8 @@ export function wasmExtractElfSymbols(
 // ---------------------------------------------------------------------------
 // ARM64 Stateful Single-Pass ProgramScan API
 // ---------------------------------------------------------------------------
-let activeProgramScanGeneration = 0;
+const sharedProgramScan = { generation: 0 };
+const foregroundProgramScan = { generation: 0 };
 let nextProgramScanGeneration = 1;
 
 // Sparse function-boundary records. Always detach the output from scratch
@@ -11653,8 +11750,24 @@ export function wasmScanArm64LoopKills(words, base, offset, marks, state, header
 
 export function wasmCreateArm64ProgramScanSession(opts = {}) {
   if (getEngineMode(opts) === 'js') return noteFallback('program_scan', 'wasm_disabled');
-  if (activeProgramScanGeneration !== 0) return noteFallback('program_scan', 'session_busy');
-  const ex = getHexEngineExportsSafe(opts);
+  // #10217 (scan-parallel-equivalence.test.mjs): the classic worker
+  // must retain relocation and data-in-code filters while indexing is
+  // parked. Reuse the compiled module, never the parked scan's memory.
+  // Allow at most one additional session, only on explicit foreground use.
+  const isolate = sharedProgramScan.generation !== 0 && opts.isolateIfBusy === true;
+  const slot = isolate ? foregroundProgramScan : sharedProgramScan;
+  if (slot.generation !== 0) return noteFallback('program_scan', 'session_busy');
+  let ex = getHexEngineExportsSafe(opts);
+  if (isolate && ex) {
+    try {
+      const module = wasmModuleApi.getHexEngineWasmModule();
+      if (!module) return noteFallback('program_scan', 'module_unavailable');
+      ex = new WebAssembly.Instance(module).exports;
+      if (ex.hex_engine_init() !== HEX_OK) return noteFallback('program_scan', 'instance_init_failed');
+    } catch (error) {
+      return noteWasmFailure('program_scan', ex, error);
+    }
+  }
   if (
     !isWasmBulkMemorySupported()
     || !ex
@@ -11771,13 +11884,13 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
     // 32768 words/sub-chunk: 128K(words) + 32K(kinds) + 512K(calls) + 512K(refs) + 32K(refKind) + 16B = 1216 KiB < 1536 KiB
     const SUB_CHUNK_WORDS = 32768;
     const sessionGen = nextProgramScanGeneration++;
-    activeProgramScanGeneration = sessionGen;
+    slot.generation = sessionGen;
     let disposed = false;
     const dispose = () => {
       if (disposed) return;
       disposed = true;
-      if (activeProgramScanGeneration === sessionGen) {
-        activeProgramScanGeneration = 0;
+      if (slot.generation === sessionGen) {
+        slot.generation = 0;
       }
     };
 
@@ -11789,7 +11902,7 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
         if (inScanChunk) {
           throw new Error('program_scan:reentrant_scan_chunk');
         }
-        if (disposed || activeProgramScanGeneration !== sessionGen) {
+        if (disposed || slot.generation !== sessionGen) {
           throw new Error('program_scan:session_disposed');
         }
         if (!wordsU32 || typeof wordsU32.length !== 'number' || !wordsU32.buffer) {
@@ -11805,7 +11918,7 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
           let pos = 0;
           while (pos < total) {
             // REG-WASM-CLEANUP: user callbacks between chunks can retire this instance.
-            if (disposed || activeProgramScanGeneration !== sessionGen)
+            if (disposed || slot.generation !== sessionGen)
               throw new Error('program_scan:session_disposed');
             const n = Math.min(SUB_CHUNK_WORDS, total - pos);
             let kindsCopy;

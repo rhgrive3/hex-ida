@@ -54,6 +54,13 @@ export function extractDecompileLimitationMeta(result, extraReasons = []) {
   };
 }
 
+// Preserve the worker's data-only protocol. Each thread already has a symbol
+// index, so it can resolve the binary names behind Unicode display labels.
+function withOriginalSymbols(opts, symbols) {
+  if (!opts.globalDataDisplay || !opts.notes?.names?.size || !symbols?.originalExact) return opts;
+  return { ...opts, originalNameAt:a => symbols.originalExact(a)?.name };
+}
+
 function toSerializableDecompileOpts(opts = {}) {
   const clean = {};
   for (const [k, v] of Object.entries(opts || {})) {
@@ -127,13 +134,14 @@ export async function decompileOffThread(model, opts = {}, rpcOpts = {}) {
     // they take tens of milliseconds. Only when they decline does the slow JS
     // decompiler run, and it runs in a worker so the page keeps painting and
     // the caller's AbortSignal (Cancel, route change) takes effect at once.
-    const fast = tryDecompileFastPath(model, opts);
+    const displayOpts = withOriginalSymbols(opts, rpcOpts.offThreadFallback.symbols);
+    const fast = tryDecompileFastPath(model, displayOpts);
     let out = fast.result;
     if (!out) {
       const reduced = await decompileFallbackInWorker(model, opts, fast.fallbackReason, rpcOpts, signal);
       if (reduced) return reduced;
       if (signal?.aborted) throw new AbortError(signal.reason ?? 'aborted');
-      out = decompileJsFallback(model, opts, fast.fallbackReason);
+      out = decompileJsFallback(model, displayOpts, fast.fallbackReason);
     }
     if (signal?.aborted) {
       throw new AbortError(signal.reason ?? 'aborted');
@@ -637,6 +645,7 @@ export function runDecompileFallbackInWorker(args, host) {
       opts[key] = args.opts[key];
     }
   }
-  const out = normalizeSyncDecompileResult(decompileJsFallback(args.model, opts, args.fallbackReason ?? null));
+  const displayOpts = withOriginalSymbols(opts, args.symbols ? workerSymbols?.index : null);
+  const out = normalizeSyncDecompileResult(decompileJsFallback(args.model, displayOpts, args.fallbackReason ?? null));
   return reduceDecompileResultForTransfer(out);
 }

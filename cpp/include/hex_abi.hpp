@@ -31,6 +31,11 @@ static const uint32_t HEX_DECOMP_LOSS_UNSUPPORTED_INSN = 1u << 3;
 static const uint32_t HEX_DECOMP_LOSS_INDIRECT_CALL = 1u << 4;
 static const uint32_t HEX_DECOMP_LOSS_IR_FALLBACK = 1u << 5;
 static const uint32_t HEX_DECOMP_LOSS_TRUNCATED = 1u << 6;
+// Bit 3 remains the aggregate for old clients. New clients use these details.
+static const uint32_t HEX_DECOMP_LOSS_AMBIGUOUS_RETURN = 1u << 7;
+static const uint32_t HEX_DECOMP_LOSS_UNMODELED_OPERATION = 1u << 8;
+static const uint32_t HEX_DECOMP_LOSS_POST_CALL_VALUE = 1u << 9;
+static const uint32_t HEX_DECOMP_LOSS_JUMP_TABLE = 1u << 10;
 
 #ifdef __cplusplus
 }

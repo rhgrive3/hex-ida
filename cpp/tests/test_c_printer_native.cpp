@@ -5310,7 +5310,37 @@ static void test_r16_agent_p_fixes() {
   }
 }
 
+static void test_grouped_display_locals() {
+  static uint8_t storage[512 * 1024];
+  hex::Arena arena;
+  init_arena(storage, sizeof(storage), arena);
+  CAstBuilder b(&arena);
+  const char* names[] = {"phi_1","phi_2","ptr","x","y","z","a","c","d","e","f","g"};
+  CDecl locals[12];
+  for (unsigned i = 0; i < 12; ++i)
+    locals[i] = b.make_decl(names[i], CType::u(64), nullptr, {}, 0x4000 + 4*i, i);
+  locals[2].type = CType::ptr_to(CType::void_t());
+  locals[3].comment = "separate";
+  locals[4].init = b.make_const_int(1);
+  CFuncAst fn{};
+  fn.name = "grouped";
+  fn.ret_type = CType::void_t();
+  fn.locals = locals;
+  fn.local_count = 12;
+  fn.body = b.make_block(nullptr, 0u, 0x4000, 0u);
+  assert(contains(print_c_function(arena, fn).text, "uint64_t phi_1;"));
+  CPrinterOptions opts{};
+  opts.group_scalar_locals = true;
+  const auto r = print_c_function(arena, fn, opts);
+  assert(r.ok && contains(r.text, "uint64_t phi_1, phi_2;"));
+  assert(contains(r.text, "void* ptr;") && contains(r.text, "x; // separate") && contains(r.text, "y = 1;"));
+  const auto row = find_line_no(r.text, "phi_1, phi_2;");
+  assert(linemap_has(r.linemap, r.linemap_count, row, 0x4000, 0u));
+  assert(linemap_has(r.linemap, r.linemap_count, row, 0x4004, 1u));
+}
+
 int main() {
+  test_grouped_display_locals();
   if (std::system("command -v clang >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1") != 0) {
     std::fprintf(stderr, "test_c_printer_native: required clang and gcc not both available\n");
     return EXIT_FAILURE;

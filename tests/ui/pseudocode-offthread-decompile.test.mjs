@@ -15,6 +15,12 @@ function renderPseudocodeTabSource() {
   return productBase.slice(start, end);
 }
 
+test('REG-LIGHTNINGCSS-STYLE: neither display path retries a declined lift on the main thread', () => {
+  assert.match(renderPseudocodeTabSource(), /idaStyle:\s*!res\.value\.warnings\?\.includes\('wasm-style-skipped:work-budget'\)/);
+  assert.match(productBase, /if \(cleanViewOn && !out\.warnings\?\.includes\('wasm-style-skipped:work-budget'\)\)/);
+  assert.match(productBase, /Formatting exceeded its work budget\. Showing the original engine output\./);
+});
+
 test('the query adapter lets the JS fallback run off the main thread, with the view\'s AbortSignal', () => {
   const start = adapter.indexOf('async decompile(_snapshot, id, options = {}) {');
   const end = adapter.indexOf('async translationUnit(', start);
@@ -23,7 +29,11 @@ test('the query adapter lets the JS fallback run off the main thread, with the v
   // Both lookup priority and the local-import guard are required.
   assert.match(body, /symbolFor:\(a\)=>localProjection\?\.imports\.get\(a\) \?\? app\?\.symbols\?\.nameAt\?\.\(a\)\?\?null/,
     'local imports take precedence over global symbol lookup');
-  const call = body.match(/await decompileOffThread\(result\.value\.model, \{[\s\S]*?\}, \{\s*signal:options\.signal \?\? null,([\s\S]*?)\}\);/);
+  // #10212 adds verified Objective-C evidence without changing the model
+  // chosen for ordinary functions or the worker's cancellation contract.
+  assert.match(body, /const displayModel = objcDisplaySlots\?\.length \|\| objcMethod\s*\? \{\.\.\.result\.value\.model, objcDisplaySlots, objcMethod\} : result\.value\.model;/,
+    'only the Objective-C display path augments the analyzed model');
+  const call = body.match(/await decompileOffThread\(displayModel, \{[\s\S]*?\}, \{\s*signal:options\.signal \?\? null,([\s\S]*?)\}\);/);
   assert.ok(call, 'decompileOffThread receives the view cancellation signal');
   assert.match(call[1], /offThreadFallback:\s*localProjection\?\.imports\?\.size \? null : \{ symbols:app\?\.symbols \?\? null \},\s*$/,
     'local imports stay on the main thread and other calls retain the worker symbol table');

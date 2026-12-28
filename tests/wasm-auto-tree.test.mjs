@@ -1549,6 +1549,37 @@ test('REG-TREE-CARD-SPANS: repeated labels distinguish list boundaries, supplied
   } finally { ex.hex_engine_scratch_reset(); }
 });
 
+test('REG-TREE-MASK-SPANS: direct and sibling labels vary independently within a page', () => {
+  const ex = getHexEngineExports(), bytes = 4194304, ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const infer = 0xffffffff;
+    // The high byte differs in the two collision controls.
+    const rows = [
+      [1, infer, 'a', 'b', [1, 1, 2]],
+      [1, infer, 'a', '\u0162', [1, 1, 0]],
+      [1, infer, '\u0161', '\u0162', [0, 0, 0]],
+      [0, 8, 'a', 'b', [8, 4, 2]],
+      [0, infer, 'a', 'b', [1, 4, 2]],
+      [0, infer, 'a', 'a', [1, 4, 0]],
+    ];
+    const words = new Uint32Array(ex.memory.buffer, ptr, 6 * rows.length);
+    const rules = ['^a $', '^b$', '^ a$', 'a'].flatMap((s, i) =>
+      [i === 3 ? 1 : 0, i === 3 ? 0 : i, 0, s.length, ...Array.from(s, c => c.charCodeAt(0))]);
+    const text = new Uint16Array(ex.memory.buffer, ptr + words.byteLength, rules.length + 4 * rows.length);
+    text.set(rules);
+    const run = units => {
+      for (const [i, [strings, subject, own, sibling]] of rows.entries()) {
+        words.set([strings, 1 - strings, 1, subject, 0, 0], i * 6);
+        text.set([1, own.charCodeAt(0), 1, sibling.charCodeAt(0)], rules.length + 4 * i);
+      }
+      return ex.hex_auto_tree(ptr, bytes, 33, rows.length, rules.length, units);
+    };
+    assert.equal(run(text.length - 1), -1, 'a direct hit must still validate the sibling span');
+    assert.equal(run(text.length), 0);
+    for (const [i, row] of rows.entries()) assert.deepEqual([...words.slice(i * 6 + 3, i * 6 + 6)], row[4]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
 test('REG-TREE-QUEUE-METADATA: project the first metadata row onto each eager card without reordering priorities', () => {
   const ex = getHexEngineExports(), n = 10, m = 4, head = 12;
   const out = head + 2 * (n + m), words = out + n + 16, bytes = 4 * words;

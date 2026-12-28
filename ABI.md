@@ -19,7 +19,11 @@
 - `1u << 0` (`HEX_DECOMP_LOSS_UNRESOLVED_INDIRECT_BRANCH`): Unresolved indirect branch encountered
 - `1u << 1` (`HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS`): Call site with unknown argument arity/types
 - `1u << 2` (`HEX_DECOMP_LOSS_DROPPED_TAIL_CALL`) includes ARM64 tail calls whose return type could not be established. The displayed body can still contain the call. A caller-inferred argument list alone cannot establish the return type.
-- `1u << 3` (`HEX_DECOMP_LOSS_UNSUPPORTED_INSN`): Unsupported instruction encountered during lifting
+- `1u << 3` (`HEX_DECOMP_LOSS_UNSUPPORTED_INSN`) is a legacy aggregate. ARM64 Display clients should read the following detail bits when present.
+- `1u << 7` (`HEX_DECOMP_LOSS_AMBIGUOUS_RETURN`) indicates an uncertain return register bank.
+- `1u << 8` (`HEX_DECOMP_LOSS_UNMODELED_OPERATION`) indicates an operation without exact C semantics.
+- `1u << 9` (`HEX_DECOMP_LOSS_POST_CALL_VALUE`) marks an unknown register value after a call.
+- `1u << 10` (`HEX_DECOMP_LOSS_JUMP_TABLE`) marks an unresolved jump table.
 - `1u << 4` (`HEX_DECOMP_LOSS_INDIRECT_CALL`): Indirect call site emitted without typed argument count (degraded fallback)
 
 ## 2. Exported C ABI Surface (`HEX_WASM_EXPORT`)
@@ -32,6 +36,7 @@
 - `hex_engine_decompile_set_abi_profile(uint32_t target_kind) -> HexStatus` and `hex_engine_decompile_get_abi_profile() -> uint32_t`: additive ARM64 ABI-profile exports (0 = AAPCS64, 1 = Darwin ARM64, 2 = Darwin Swift ARM64). Profile state is process-global, persists across decompile/probe calls, and resets on initialization or explicit selection of 0. Invalid profile values are rejected. These exports do not change the existing C ABI signatures; callers requiring them must check availability independently of the existing ABI version.
 - `hex_engine_decompile_arm64(const uint32_t* words, uint32_t word_count, uint64_t base_addr, const char* func_name_utf8, uint32_t func_name_len, uint32_t emit_flags) -> HexStatus`
 - `hex_engine_decompile_get_text_ptr`, `hex_engine_decompile_get_text_len`, `hex_engine_decompile_get_linemap_ptr`, `hex_engine_decompile_get_linemap_count`, `hex_engine_decompile_get_loss_flags`
+- The optional `hex_engine_decompile_get_uncertain_call_pc() -> uint64_t` returns the lowest recorded address with unknown or inferred call arguments in the last output, or `UINT64_MAX` when unavailable.
 - `hex_engine_decompile_set_rodata_slice`, `hex_engine_decompile_clear_rodata_slice`
 - `hex_set_runtime_profile`, `hex_get_runtime_profile`, `hex_get_runtime_limits`
 
@@ -52,6 +57,7 @@ Explicit user bindings and names take precedence. A field name can identify the 
 ### Core: Identity, Byte Search & SHA-256 (`cpp/src/core/`)
 - Identity: `hex_identity_reset`, `hex_identity_alloc`, `hex_identity_fnv64_bytes`, `hex_identity_digest_utf8`, `hex_identity_digest_bytes`, `hex_identity_stable_stringify`, `hex_identity_merge_origins`, `hex_identity_merge_origins_sorted`
 - Byte Search: `hex_byte_search_find`
+- `hex_number_search(bytes, size, starts, address_mod4, narrow, wide, flags, hits, capacity)` scans up to 262,144 bytes for overlapping little-endian values or aligned ARM64 constants. Only offsets below `starts` are emitted, allowing a 15-byte lookahead across blocks. Flags select raw 32/64, W/X move-wide sequences, and S/D immediate FMOV (bits 0–5). The return value is the number of packed hits written (capacity 1–4096), or −1 for invalid arguments. See `cpp/src/core/byte_search.hpp` for hit tags.
 - SHA-256: `hex_sha256_compress_blocks`, `hex_sha256_hash`
 
 ### Binary: Image Store, String Scanner, ELF Symbols & Crypto/Entropy (`cpp/src/binary/`)

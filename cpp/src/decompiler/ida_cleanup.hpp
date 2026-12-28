@@ -1240,6 +1240,18 @@ int32_t hex_ida_cleanup(uint32_t* buffer,uint32_t bytes,uint32_t n,uint32_t leng
     return 0;
   }
   if (op==17 || op==18) {
+    // REG-LIGHTNINGCSS-STYLE (test_wasm_batch_native, wasm-pseudoc-batch):
+    // 0x1c2670 emits 1949 rows in 63464 bytes. The optional lift repeatedly
+    // scans the body and packs the type table per statement. Bound that
+    // product before any rewrite, retaining the entire native unit and map.
+    if (op==17) {
+      uint64_t lines=n;
+      for (U i=0;i<n;++i) {
+        const Str t=rows[i].text;
+        for (U j=0;j<t.n;++j) lines+=t.p[j]=='\n';
+      }
+      if (lines*(length-n)>64ULL*1024*1024) return 2;
+    }
     for (U i=0;i<n;++i) if (liftHint(rows[i].text,op==18)) return 1;
     return 0;
   }

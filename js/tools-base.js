@@ -24,6 +24,7 @@ import {
   Sheet, el, button, list, groupRow, kvRow, tapRow, para, heading, noteBox,
   codeBlock, block, disclosure, toast, alertDialog, copyText, menu, userError,
 } from './ui.js';
+import { cleanName } from './names.js';
 import { addrHex } from './format.js';
 import { decompile, decompiledText } from './decompile.js';
 import { decompileOffThread } from './platform/decompile-rpc.js';
@@ -429,6 +430,8 @@ export async function showDecompiler(app, addr) {
 
   const out = await decompileOffThread(res.model, {
     ...imageOptions,
+    globalDataDisplay: true,
+    originalNameAt: a => app.symbols.originalExact?.(a)?.name,
     name: app.symbols.nameAt(addr),
     addr,
     rowOfAddress: map.rowOfAddress,
@@ -1490,6 +1493,17 @@ export async function showGlobals(app) {
    名前とメモ
    ══════════════════════════════════════════════════════════ */
 
+function noteScopeHint(app, fallback) {
+  return app.notes.memoryOnly ? pick(
+    '変更はこのタブのみで有効です。端末には保存されません。再読み込みや終了の前に書き出してください。',
+    'Changes apply in this tab only and are not saved to this device. Export before reloading or closing the tab.',
+  ) : fallback;
+}
+
+function commentSaved(app, message = pick('メモを保存しました', 'Comment saved')) {
+  toast(app.notes.memoryOnly ? pick('メモを反映しました（このタブのみ）', 'Comment applied in this tab only') : message);
+}
+
 function notePersistenceFailure(app, action = pick('変更', 'Changes')) {
   const code = app.notes?.lastSaveError?.code || 'STORAGE_ERROR';
   alertDialog(
@@ -1511,10 +1525,10 @@ export function showRename(app, addr) {
   let initialComment = app.notes.comment(addr) || '';
   sheet.body.append(el('div', 'hint',
     addrHex(addr) + '\n' +
-    pick(
+    noteScopeHint(app, pick(
       '判明した内容にその場で名前を付けます。\n命令一覧・関数一覧・呼び出し元まで一括で反映されます。',
       'Assign a custom name here. It updates disassembly, functions, and cross-references immediately.',
-    )));
+    ))));
   if (cur) {
     const curList = list();
     curList.append(kvRow(pick('いまの名前', 'Current name'), readableName(cur)));
@@ -1541,7 +1555,8 @@ export function showRename(app, addr) {
       app.recordUndo?.({ type: 'comment', addr, before: initialComment, after: nextComment });
       initialComment = nextComment;
     }
-    toast(nextComment ? pick('メモを保存しました', 'Comment saved') : pick('メモを削除しました', 'Comment deleted'));
+    if (nextComment) commentSaved(app);
+    else toast(pick('メモを削除しました', 'Comment deleted'));
   }));
 
   if (initialName) {
@@ -1563,11 +1578,25 @@ export function showRename(app, addr) {
     }));
   }
 
-  function apply() {
+  function apply(confirmedName = null) {
+    // Keep a prefilled original name intact, even when longer than the user limit.
     let v = nameIn.value.trim();
-    // The prefilled original name left as is is not a custom name.
     const keptOriginal = !initialName && v === shownName && v !== '';
     if (keptOriginal) v = '';
+    else v = cleanName(v);
+    // REG-DISPLAY-RENAME (fe-sweep-r3-track-04): aliases can collide in callers.
+    if (v && v !== initialName && v !== shownName && confirmedName !== v) {
+      const duplicate = app.notes.nameEntries?.().find(e => e.name === v && e.addr !== addr);
+      if (duplicate) {
+        alertDialog(pick('同じ名前があります', 'Name already in use'), pick(
+          `「${v}」は ${addrHex(duplicate.addr)} にも付いています。`,
+          `"${v}" is already assigned to ${addrHex(duplicate.addr)}.`), {
+          confirmLabel: pick('同じ名前を使う', 'Use the same name'),
+          onConfirm: () => apply(v),
+        });
+        return;
+      }
+    }
     const savedName = app.notes.setName(addr, v);
     app.symbols.rename(addr, v);
     if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
@@ -1590,7 +1619,7 @@ export function showRename(app, addr) {
     if (!savedName) { notePersistenceFailure(app, pick('名前', 'Name')); return; }
     if (!savedComment) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
     sheet.close();
-    if (keptOriginal) { if (commentChanged) toast(pick('メモを保存しました', 'Comment saved')); return; }
+    if (keptOriginal) { if (commentChanged) commentSaved(app); return; }
     toast(v ? pick('「' + v + '」にしました', `Renamed to "${v}"`) : pick('元の名前に戻しました', 'Restored original name'));
   }
 }
@@ -1599,7 +1628,7 @@ export function showComment(app, addr) {
   const sheet = new Sheet(pick('メモ', 'Comment'));
   sheet.root.classList.add('sheet-form');
   const before = app.notes.comment(addr) || '';
-  sheet.body.append(el('div', 'hint', addrHex(addr) + '\n' + pick('この行についてのメモを残します。', 'Attach a note to this address.')));
+  sheet.body.append(el('div', 'hint', addrHex(addr) + '\n' + noteScopeHint(app, pick('この行についてのメモを残します。', 'Attach a note to this address.'))));
   const memo = textArea(before, 5);
   const save = () => {
     const after = memo.value.trim();
@@ -1608,7 +1637,8 @@ export function showComment(app, addr) {
       app.recordUndo?.({ type: 'comment', addr, before, after });
     }
     sheet.close();
-    toast(after ? pick('保存しました', 'Comment saved') : pick('メモを削除しました', 'Comment deleted'));
+    if (after) commentSaved(app, pick('保存しました', 'Comment saved'));
+    else toast(pick('メモを削除しました', 'Comment deleted'));
   };
   memo.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -1637,7 +1667,7 @@ export function showNotes(app) {
   });
   const render = () => {
     body.replaceChildren();
-    if (app.notes.dirty) {
+    if (app.notes.dirty && !app.notes.memoryOnly) {
       const warning = noteBox(pick(
         '未保存の変更があります。ページを閉じる前に保存を再試行するか、「書き出す」でバックアップしてください。',
         'Some changes have not been saved locally yet. Retry saving or export a backup before closing the page.',
@@ -1659,10 +1689,12 @@ export function showNotes(app) {
       }
     }
     body.append(el('div', 'hint', pick(
-      '名前 ' + names.length + ' 件、メモ ' + app.notes.commentCount() + ' 件。\nこのブラウザ内（ローカル）に保存されており、外部には送信されません。',
-      `${names.length} names, ${app.notes.commentCount()} comments.\n` +
+      '名前 ' + names.length + ' 件、メモ ' + app.notes.commentCount() + ' 件。\n',
+      `${names.length} names, ${app.notes.commentCount()} comments.\n`,
+    ) + noteScopeHint(app, pick(
+      'このブラウザ内（ローカル）に保存されており、外部には送信されません。',
       'Stored locally in this browser (never uploaded).',
-    )));
+    ))));
 
     const l = list();
     l.append(groupRow(pick('名前', 'Names')));

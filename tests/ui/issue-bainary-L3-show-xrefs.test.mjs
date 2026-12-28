@@ -350,13 +350,18 @@ test('showXrefs names an unnamed caller sub_… and opens a reference as one ste
   try {
     const { showXrefs } = await import('../../js/ui/panels/navigation.js');
     const visited = [];
+    let navigation;
     const router = { current: { route: { id: 'function' }, fullPath: '/function/1' }, navigate(path) { visited.push(path); router.current = { route: { id: path.split('/')[1] }, fullPath: path }; } };
     const app = {
       backend: { gen: 1 },
       router,
       store: (() => { const fi = { name: 'synth.bin' }; return { get: (k) => (k === 'fileInfo' ? fi : null) }; })(),
       symbols: { functionAt: () => ({ start: 0x10000761cn }), nameAt: () => null },
-      goToAddress(site) { router.navigate(`/function/4294997532/pseudocode?addr=${site}`); return true; },
+      goToAddress(site, options) {
+        navigation = options;
+        router.navigate(`/function/4294997532/pseudocode?addr=${site}`);
+        return true;
+      },
       analysisQueries: {
         async snapshot() { return { snapshotId: 's', analysisEpoch: 1 }; },
         async xrefs() {
@@ -374,9 +379,43 @@ test('showXrefs names an unnamed caller sub_… and opens a reference as one ste
     assert.match(row.textContent, /\+0x10C/i);
     row.click();
     await flush();
+    assert.equal(navigation.preferPseudocode, true);
+    assert.equal(navigation.functionStart, 0x10000761cn);
     assert.deepEqual(visited, ['/function/4294997532/pseudocode?addr=4294997800']);
     if (globalThis.window) globalThis.window.__hexUi = savedUi;
   } finally {
     dom.restore();
   }
+});
+
+test('REG-MACHO-DATA-XREF opens a data pointer as data without borrowing a function label', async () => {
+  const dom = setupMockDom();
+  try {
+    const { showXrefs } = await import('../../js/ui/panels/navigation.js');
+    const site = 0x102304698n;
+    let visit;
+    const app = {
+      backend:{gen:1},
+      symbols:{ functionAt:() => ({start:0x1000772f0n}), nameAt:() => null },
+      goToAddress(addr, options) { visit = {addr,options}; },
+      analysisQueries:{
+        async snapshot() { return {snapshotId:'s'}; },
+        async xrefs() {
+          return {snapshotId:'s',completeness:'complete',value:[{kind:'data-pointer',site}],
+            page:{offset:0,limit:400,returned:1,total:1,next:null}};
+        },
+      },
+    };
+    showXrefs(app,0x1000772f0n);
+    await flush();
+    const row = dom.body.querySelector('.list').children[0];
+    assert.match(row.textContent,/102304698/);
+    assert.doesNotMatch(row.textContent,/sub_/);
+    assert.match(row.textContent,/pointer|ポインタ/i);
+    row.click();
+    await flush();
+    assert.equal(visit.addr,site);
+    assert.equal(visit.options.preferPseudocode,false);
+    assert.equal(visit.options.functionStart, undefined);
+  } finally { dom.restore(); }
 });

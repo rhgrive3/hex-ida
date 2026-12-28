@@ -92,10 +92,12 @@ function canonicalCfgGraph(model, cfg, opts = {}) {
       lines.push(`${compat.semanticNodeIds.length} semantic node${compat.semanticNodeIds.length === 1 ? '' : 's'}`);
     }
     const isLoopHeader = compat?.isLoopHeader === true;
+    const patched = opts.isPatched && (opts.isPatched(addr) || insts.some(i => opts.isPatched(instructionAddress(i))));
     return {
       id: String(block.id),
       title: (addr != null ? `0x${addr.toString(16).toUpperCase()}` : String(block.id))
-        + (isLoopHeader ? pick('  ↺ ループの先頭', '  ↺ loop start') : ''),
+        + (isLoopHeader ? pick('  ↺ ループの先頭', '  ↺ loop start') : '')
+        + (patched ? pick(' · 書き換え済み', ' · Patched') : ''),
       lines,
       kind: isLoopHeader ? 'loop' : (String(block.id) === String(cfg.entryBlockId) ? 'entry' : ''),
       addr,

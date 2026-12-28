@@ -177,13 +177,30 @@ function hasEntries(collection) {
   return false;
 }
 
-function hasActiveUserNotes(notes) {
+// #10212 (decompile-engine-field): NoteStore uses decimal function keys,
+// while imported notes can use 0x-prefixed keys. Match the same addresses
+// as the rename index. Unscoped slots apply to every function.
+export function hasUserFuncNotesOverlay(notes, address) {
+  const addr = toBigIntSafe(address);
+  if (!notes || addr === null) return false;
+  for (const entries of [notes.vars, notes.types]) {
+    if (!entries) continue;
+    for (const key of entries instanceof Map ? entries.keys() : Object.keys(entries)) {
+      const name = String(key);
+      const sep = name.indexOf(':');
+      if (sep < 0 || toBigIntSafe(name.slice(0, sep)) === addr) return true;
+    }
+  }
+  return false;
+}
+
+function hasActiveUserNotes(notes, address) {
   if (!notes || typeof notes !== 'object') return false;
   if (
     hasEntries(notes.names)
     || hasEntries(notes.comments)
-    || hasEntries(notes.vars)
-    || hasEntries(notes.types)
+    || (address == null ? hasEntries(notes.vars) || hasEntries(notes.types)
+      : hasUserFuncNotesOverlay(notes, address))
     || (Array.isArray(notes.structs) && notes.structs.length > 0)
   ) {
     return true;
@@ -212,9 +229,9 @@ function hasActiveCxxEvidence(cxxEvidence) {
 /**
  * Returns true if any overlay transformation is active for `opts`.
  */
-export function hasOverlayWork(opts = {}) {
+export function hasOverlayWork(opts = {}, address = null) {
   if (!opts || typeof opts !== 'object') return false;
-  if (hasActiveUserNotes(opts.notes)) return true;
+  if (hasActiveUserNotes(opts.notes, address)) return true;
   if (hasActiveCxxEvidence(opts.cxxEvidence)) return true;
   if (opts.objcSyntax === 'c') return true;
   if (opts.beginner === true) return true;
@@ -531,7 +548,87 @@ function isMemberAccessPrefix(str, identStart) {
   return false;
 }
 
-function replaceIdentifiersSafe(line, renameMap, initialInBlockComment = false) {
+// REG-DISPLAY-RENAME (decompile-engine-field): feeding ダメージ計算 to the
+// ASCII-only ABI used to select a different engine and change memcpy's arguments.
+// Keep the underlying names for analysis, then label only code tokens on display.
+export function displayAliases(opts, model) {
+  const names = opts.notes?.names;
+  if (!opts.globalDataDisplay || !(names instanceof Map) || !names.size) return null;
+  const aliases = new Map();
+  const remaining = new Map(names);
+  for (const [key, alias] of names) {
+    if (!/[^\x00-\x7F]/.test(alias)) continue;
+    const addr = toBigIntSafe(key);
+    if (addr == null) continue;
+    aliases.set(String(addr), alias);
+    remaining.delete(key);
+  }
+  if (!aliases.size) return null;
+  const identifiers = new Map();
+  const owners = new Map();
+  const remember = (id, addr, alias) => {
+    if (!id || !/^[a-zA-Z_$][\w$]*$/.test(id) || C_KEYWORDS.has(id)) return;
+    // REG-DISPLAY-RENAME (decompile-engine-field): A, B, A sharing
+    // _compute must stay ambiguous even when the first owner repeats.
+    if (owners.has(id) && owners.get(id) !== addr) {
+      owners.set(id, null);
+      identifiers.delete(id);
+      return;
+    }
+    if (alias && /^[\p{ID_Start}_$][\p{ID_Continue}$]*$/u.test(alias)) identifiers.set(id, alias);
+    if (!owners.has(id)) owners.set(id, addr);
+  };
+  // Only label the current function and its direct callees. If two targets
+  // normalize to the same name there is no address proof for a textual rename.
+  const register = (raw, currentName) => {
+    const addr = toBigIntSafe(raw);
+    if (addr == null) return;
+    const alias = aliases.get(String(addr));
+    const original = alias ? opts.originalNameAt?.(addr) : currentName;
+    const hex = addr.toString(16);
+    remember('sub_' + hex.toUpperCase(), addr, alias);
+    remember('sub_' + hex, addr, alias);
+    if (original) {
+      remember(original, addr, alias);
+      remember(original.replace(/^_+/, ''), addr, alias);
+    }
+  };
+  register(opts.addr, opts.name);
+  for (const call of model?.calls || []) if (!call.indirect) register(call.target, call.name);
+  const notes = Object.create(opts.notes, { names:{ value:remaining, enumerable:true } });
+  // Keep decompile.js's resolver precedence. Otherwise an unrelated 計算
+  // note can turn the model's _objc_alloc(a1) into sub_11000(a1,a2,a3).
+  const resolve = opts.symbolFor ?? model?.symbolFor;
+  const symbolFor = resolve && (a => {
+    const name = resolve(a);
+    return name && aliases.get(String(a)) === name ? opts.originalNameAt?.(a) ?? null : name;
+  });
+  const current = aliases.get(String(opts.addr));
+  const name = current && current === opts.name ? opts.originalNameAt?.(opts.addr) ?? '' : opts.name;
+  return {
+    options: { ...opts, notes, name, symbolFor },
+    project(result) {
+      if (!result?.pseudocode || !identifiers.size) return result;
+      let inBlock = false;
+      const label = line => {
+        const text = replaceIdentifiersSafe(line, identifiers, inBlock, { callsOnly: true });
+        inBlock = scanLineCodeState(line, inBlock).nextInBlockComment;
+        return text;
+      };
+      const pseudocode = result.pseudocode.split('\n').map(label).join('\n');
+      inBlock = false;
+      const lines = result.lines?.map(l => {
+        if (typeof l === 'string') return label(l);
+        if (!l?.text) return l;
+        const text = label(l.text);
+        return text === l.text ? l : { ...l, text };
+      });
+      return { ...result, pseudocode, ...(lines ? {lines} : {}) };
+    },
+  };
+}
+
+function replaceIdentifiersSafe(line, renameMap, initialInBlockComment = false, { callsOnly = false, selectors = null } = {}) {
   if (!renameMap || renameMap.size === 0 || !line) return line;
   let out = '';
   let i = 0;
@@ -599,7 +696,8 @@ function replaceIdentifiersSafe(line, renameMap, initialInBlockComment = false) 
       let j = i + 1;
       while (j < len && IDENT_CHAR_RE.test(line[j])) j += 1;
       const ident = line.slice(i, j);
-      if (renameMap.has(ident) && !isMemberAccessPrefix(line, i)) {
+      if (renameMap.has(ident) && !selectors?.has(i) && !isMemberAccessPrefix(line, i) &&
+          (!callsOnly || /^\s*\(/.test(line.slice(j)))) {
         out += renameMap.get(ident);
       } else {
         out += ident;
@@ -615,11 +713,13 @@ function replaceIdentifiersSafe(line, renameMap, initialInBlockComment = false) 
   return out;
 }
 
-function collectCodeIdentifiers(rawLines) {
+function collectCodeIdentifiers(rawLines, selectorsByLine = null) {
   const idents = new Set();
   let inBlockComment = false;
-  for (const line of rawLines) {
+  for (const [row, line] of rawLines.entries()) {
     const { mask, nextInBlockComment } = scanLineCodeState(line, inBlockComment);
+    const selectors = line.includes('[') ? objcSelectorOffsets(line, mask) : null;
+    if (selectors?.size) selectorsByLine?.set(row, selectors);
     inBlockComment = nextInBlockComment;
     let i = 0;
     while (i < line.length) {
@@ -636,7 +736,7 @@ function collectCodeIdentifiers(rawLines) {
         let j = i + 1;
         while (j < line.length && mask[j] === 1 && IDENT_CHAR_RE.test(line[j])) j += 1;
         const tok = line.slice(i, j);
-        if (!C_KEYWORDS.has(tok) && !isMemberAccessPrefix(line, i)) {
+        if (!C_KEYWORDS.has(tok) && !selectors?.has(i) && !isMemberAccessPrefix(line, i)) {
           idents.add(tok);
         }
         i = j;
@@ -1324,11 +1424,29 @@ function isSubscriptPrefix(str, bracketIdx, mask = null, declaredCast = null) {
   return false;
 }
 
-function splitObjcReceiverAndMessage(inner) {
-  const s = inner.trim();
-  if (!s) return null;
-  let i = 0;
+// #10212 (wasm-user-overlay): [self/*gap*/ self /*end*/] has two
+// different bindings. Keep offsets in the original bracket contents.
+function skipObjcTrivia(s, i) {
+  while (i < s.length) {
+    if (/\s/.test(s[i])) { i += 1; continue; }
+    if (!s.startsWith('/*', i)) break;
+    const end = s.indexOf('*/', i + 2);
+    if (end < 0) return -1;
+    i = end + 2;
+  }
+  return i;
+}
+
+function splitObjcReceiverAndMessage(s) {
+  let i = skipObjcTrivia(s, 0);
   const len = s.length;
+  if (i < 0 || i === len) return null;
+  function splitAt(end) {
+    const receiver = s.slice(0, end).trim();
+    const start = skipObjcTrivia(s, end);
+    if (start < 0 || start === len || !receiver || receiver === '=' || receiver === '&' || receiver.endsWith(',')) return null;
+    return { receiver, start, rest: s.slice(start).trimEnd() };
+  }
   let depthParen = 0;
   let depthBracket = 0;
   let depthBrace = 0;
@@ -1350,15 +1468,9 @@ function splitObjcReceiverAndMessage(inner) {
       continue;
     }
     if (ch === '/' && s[i + 1] === '*') {
+      if (depthParen === 0 && depthBracket === 0 && depthBrace === 0) return splitAt(i);
       const endCmt = s.indexOf('*/', i + 2);
       if (endCmt < 0) return null;
-      if (depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
-        const receiver = s.slice(0, i).trim();
-        const rest = s.slice(endCmt + 2).trim();
-        if (receiver && rest && receiver !== '=' && receiver !== '&' && !receiver.endsWith(',')) {
-          return { receiver, rest };
-        }
-      }
       i = endCmt + 2;
       continue;
     }
@@ -1371,46 +1483,20 @@ function splitObjcReceiverAndMessage(inner) {
     else if (depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
       // C++ lambda capture lists use top-level commas (`[x, y]`, `[=, &x]`)
       if (ch === ',') return null;
-      if (ch === ' ' || ch === '\t') {
-        const receiver = s.slice(0, i).trim();
-        let j = i;
-        while (j < len) {
-          if (s[j] === ' ' || s[j] === '\t') { j += 1; continue; }
-          if (s[j] === '/' && s[j + 1] === '*') {
-            const endCmt = s.indexOf('*/', j + 2);
-            if (endCmt < 0) return null;
-            j = endCmt + 2;
-            continue;
-          }
-          break;
-        }
-        const rest = s.slice(j).trim();
-        if (!receiver || !rest || receiver === '=' || receiver === '&' || receiver.endsWith(',')) return null;
-        return { receiver, rest };
-      }
+      if (ch === ' ' || ch === '\t') return splitAt(i);
     }
     i += 1;
   }
   return null;
 }
 
-function stripLeadingObjcComments(str) {
-  let s = str.trim();
-  while (s.startsWith('/*')) {
-    const end = s.indexOf('*/', 2);
-    if (end < 0) break;
-    s = s.slice(end + 2).trim();
-  }
-  return s;
-}
-
-function parseObjcSelectorAndArgs(msgPart) {
-  const s = stripLeadingObjcComments(msgPart);
+function parseObjcSelectorAndArgs(s) {
   if (!s) return null;
 
   // Zero-argument selector: `[recv sel]`
-  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(s)) {
-    return { selector: s, args: [] };
+  const unary = /^[A-Za-z_][A-Za-z0-9_]*/.exec(s);
+  if (unary && skipObjcTrivia(s, unary[0].length) === s.length) {
+    return { selector: unary[0], args: [] };
   }
 
   // Keyword selector: `sel1:arg1 sel2:arg2`
@@ -1481,7 +1567,30 @@ function parseObjcSelectorAndArgs(msgPart) {
   }
 
   const selector = kwPositions.map((k) => `${k.kw}:`).join('');
-  return { selector, args };
+  return { selector, args, kwPositions };
+}
+
+// #10212 (wasm-user-overlay, decompile-engine-field): in [self self:_cmd]
+// only the receiver and argument denote variables. Record exact offsets on
+// the original line, before any substitutions change token lengths.
+function objcSelectorOffsets(line, mask) {
+  const opens = [];
+  const offsets = new Set();
+  for (let i = 0; i < line.length; ++i) {
+    if (!mask[i]) continue;
+    if (line[i] === '[') opens.push(i);
+    if (line[i] !== ']' || !opens.length) continue;
+    const open = opens.pop();
+    if (opens.length >= MAX_OBJC_DEPTH || isSubscriptPrefix(line, open, mask)) continue;
+    const split = splitObjcReceiverAndMessage(line.slice(open + 1, i));
+    if (!split) continue;
+    const parsed = parseObjcSelectorAndArgs(split.rest);
+    if (!parsed) continue;
+    const start = open + 1 + split.start;
+    if (!parsed.kwPositions) offsets.add(start);
+    else for (const {start: pos} of parsed.kwPositions) offsets.add(start + pos);
+  }
+  return offsets;
 }
 
 function rewriteObjcToCInLine(line, depth = 0, initialInBlockComment = false, declaredCast = null) {
@@ -1654,6 +1763,38 @@ function resolveFunctionAddress(opts, metaLines, sourceMap, sigIdx) {
 
 /* ── Main Entry Point ───────────────────────────────────────────────────── */
 
+// #10212 (decompile-engine-field, wasm-user-overlay): ADD X0,X0,X2
+// with a1 -> a3 must still read two different parameters. Allocate in
+// signature order like the native ABI, then handle renamed locals. Reserve
+// untouched identifiers and requested spellings before generating suffixes.
+function resolveObjcRenames(renames, params, hidden, identifiers) {
+  const requested = new Set(renames.values());
+  const used = new Set(identifiers);
+  for (const name of params) used.delete(name);
+  for (const name of renames.keys()) used.delete(name);
+  const nextSuffix = new Map();
+  for (const name of new Set([...params, ...renames.keys()])) {
+    const binding = hidden.get(name);
+    // An explicit a3 -> self owns the alias. Fall back to a1 unless
+    // another rename has already claimed that physical spelling.
+    const displaced = binding?.alias === name && !renames.has(name) && requested.has(name);
+    const base = displaced ? binding.physical : renames.get(name) ?? name;
+    let candidate = base;
+    if (used.has(base) || (displaced && requested.has(base))) {
+      // #10212: [a3 a3_1:a3_1] separates the selector from its argument
+      // by syntax. Only variable bindings compete for the suffix.
+      let suffix = nextSuffix.get(base) ?? 1;
+      do {
+        candidate = base + '_' + suffix++;
+      } while (used.has(candidate) || requested.has(candidate) || identifiers.has(candidate));
+      nextSuffix.set(base, suffix);
+    }
+    used.add(candidate);
+    if (candidate !== name) renames.set(name, candidate);
+    else renames.delete(name);
+  }
+}
+
 /**
  * Applies user notes, C++ evidence, ObjC C-syntax conversion, and beginner
  * Japanese annotations to a WASM decompiler result without mutating inputs.
@@ -1691,7 +1832,8 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
   const wantObjcC = opts.objcSyntax === 'c';
   const wantBeginner = opts.beginner === true;
 
-  const codeIdents = collectCodeIdentifiers(rawLines);
+  const selectorsByLine = new Map();
+  const codeIdents = collectCodeIdentifiers(rawLines, selectorsByLine);
   const varRenameMap = new Map();
   const reverseVarMap = new Map();
 
@@ -1708,6 +1850,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
   let cxxReceiverVar = null;
   let cxxPrimaryOrigReg = null;
   const sigParamNames = new Set();
+  let objcParams = null;
   let bindingsByRegister;
   const registerBindings = () => bindingsByRegister ??= collectReceiverBindings(rawLines);
   const pointerParams = new Set();
@@ -1718,6 +1861,18 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
         const parsed = parseParamEntry(p);
         if (parsed.name) sigParamNames.add(parsed.name);
         if (parsed.type?.includes('*')) pointerParams.add(parsed.name);
+      }
+      // #10212 (decompile-engine-field): -[Bag last] can expose X0 as
+      // self even for a non-void return. Only bind a hidden parameter
+      // when the signature identifies it and its other spelling is free.
+      if (arm64 && !cxxInfo.active && (opts.objcMethod || VALID_OBJC_METHOD_RE.test(m[3]))) {
+        objcParams = new Map();
+        for (const [physical, alias] of [['a1', 'self'], ['a2', '_cmd']]) {
+          const name = sigParamNames.has(alias) ? alias : physical;
+          if (sigParamNames.has(name) && !codeIdents.has(name === alias ? physical : alias)) {
+            objcParams.set(name, {physical, alias});
+          }
+        }
       }
     }
   }
@@ -1741,7 +1896,6 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
         cxxReceiverVar = userOverride;
       } else {
         varRenameMap.set(primaryReg, 'this');
-        reverseVarMap.set('this', primaryReg);
         cxxReceiverVar = 'this';
       }
     } else if (codeIdents.has('this')) {
@@ -1750,13 +1904,16 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
   }
 
   // 2. User variable/register renames (`notes.vars` / `varName`)
+  const varName = slot => lookupVarName(notesIndex, funcAddrBig, rawFuncAddr, slot);
   for (const ident of codeIdents) {
-    const renamed = lookupVarName(notesIndex, funcAddrBig, rawFuncAddr, ident);
-    if (renamed && renamed !== ident) {
-      varRenameMap.set(ident, renamed);
-      reverseVarMap.set(renamed, ident);
-    }
+    const param = objcParams?.get(ident);
+    const renamed = param ? varName(param.physical) ?? varName(param.alias) : varName(ident);
+    if (renamed && renamed !== ident) varRenameMap.set(ident, renamed);
   }
+  if (objcParams && varRenameMap.size) {
+    resolveObjcRenames(varRenameMap, sigParamNames, objcParams, codeIdents);
+  }
+  for (const [original, renamed] of varRenameMap) reverseVarMap.set(renamed, original);
 
   // 3. Callee symbol renames (`sub_<hex>` -> renamed symbol)
   const calleeRenameMap = new Map();
@@ -1945,7 +2102,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
       }
     } else {
       if (combinedRenameMap.size > 0) {
-        line = replaceIdentifiersSafe(line, combinedRenameMap, startInBlockComment);
+        line = replaceIdentifiersSafe(line, combinedRenameMap, startInBlockComment, { selectors: selectorsByLine.get(i) });
       }
       line = rewriteLocalDeclarationLine(line, resolveVarType, varTypeMap, startInBlockComment);
       line = rewriteStructDerefsInLine(

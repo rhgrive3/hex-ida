@@ -309,9 +309,13 @@ export class NoteStore {
     this._windowObj = Object.prototype.hasOwnProperty.call(opts, 'windowObj')
       ? opts.windowObj
       : (typeof window !== 'undefined' ? window : null);
-    this._idb = opts.idb || null;
+    // REG-EPHEMERAL-NOTES (tests/audit-review-bugfixes.test.mjs): ?ephemeral=1
+    // commits edits and project imports to the live maps without storage or sync.
+    // A missing backend in a normal session must still report STORAGE_ERROR.
+    this.memoryOnly = opts.memoryOnly === true;
+    this._idb = this.memoryOnly ? null : opts.idb || null;
     this._useIdb = Boolean(this._idb && this.id);
-    this._enableSync = opts.enableSync !== false && Boolean(this.id);
+    this._enableSync = !this.memoryOnly && opts.enableSync !== false && Boolean(this.id);
     this._tabId = nextNoteGeneration();
     this._revCounter = 0;
     this._idbRevision = 0;
@@ -354,6 +358,7 @@ export class NoteStore {
   }
 
   _storage() {
+    if (this.memoryOnly) return null;
     if (this._hasCustomStorage) return this._customStorage;
     return safeLocalStorage();
   }
@@ -523,10 +528,14 @@ export class NoteStore {
     }
   }
 
-  async saveAsync({ replace = false } = {}) {
+  async saveAsync({ replace = false, pendingImport = null } = {}) {
     if (!this._useIdb) return this.save({ replace });
-    const ok = this.save({ replace });
+    const ok = this.save({ replace, pendingImport });
     if (!ok) return false;
+    if (pendingImport) {
+      await this._idbQueue;
+      return pendingImport.committed === true;
+    }
     await this.flush();
     return this.lastSaveError == null;
   }
@@ -1285,6 +1294,7 @@ export class NoteStore {
 
   _persistDelta(kind, recordKey, value, meta = null) {
     if (!this.id || !this._deltaPrefix) return this._saveFailure('NO_ID');
+    if (this.memoryOnly) return this._commitInMemory();
     const rev = meta?.rev ?? ++this._revCounter;
     const updatedAt = meta?.updatedAt ?? Date.now();
     if (this._useIdb) {
@@ -1366,6 +1376,17 @@ export class NoteStore {
     } catch (error) { return this._saveFailure(error?.name || 'STORAGE_ERROR', error); }
   }
 
+  _commitInMemory(event) {
+    this._localDirty.clear();
+    this.dirty = false;
+    this.lastMutationSaved = true;
+    this.lastSaveError = null;
+    this.onSaveSuccess?.();
+    // Individual setters already publish their own change events.
+    if (event) this._notifyChange(event);
+    return true;
+  }
+
   _saveFailure(code, error = null, detail = {}) {
     this.dirty = true;
     this.lastMutationSaved = false;
@@ -1378,9 +1399,43 @@ export class NoteStore {
     return false;
   }
 
-  save({ replace = false } = {}) {
+  // #10217: persist a detached import under the same writer as ordinary
+  // edits. A subsequent edit must never be cleared by this completion.
+  _queueImport(request) {
+    const rev = this._revCounter;
+    const current = () => !this._disposed && rev === this._revCounter && request.isCurrent();
+    const generation = nextNoteGeneration();
+    const { names, comments, vars, types, structs } = request.delta;
+    const snapshot = { v:2, generation, names, comments, vars, types, structs:structs || [] };
+    this._queueIdbWrite(async () => {
+      if (!current()) return;
+      const result = await this._idb.replaceStore(this.id, snapshot,
+        { replace:true, guard:current, expectedRevision:this._idbRevision });
+      if (!current()) {
+        // The change may race the transaction's completion event. Restore
+        // the live edits only if no other writer has advanced the revision.
+        return this._idb.replaceStore(this.id, this._snapshotObject(),
+          { replace:true, guard:() => true, expectedRevision:result.revision });
+      }
+      this._snapshotGeneration = generation;
+      this._snapshotState = SNAPSHOT_VALID;
+      this._localDirty.clear();
+      this._updateIdbRevision(result.revision);
+      request.committed = request.publish(true);
+      const next = ++this._revCounter;
+      this._broadcastSync({ op:'save', replace:true, generation, rev:next, idbRev:result.revision });
+      this._writePing(next, result.revision);
+      this._notifyChange('save');
+      return result;
+    });
+    return true;
+  }
+
+  save({ replace = false, pendingImport = null } = {}) {
     if (!this.id) return this._saveFailure('NO_ID');
+    if (this.memoryOnly) return this._commitInMemory('save');
     if (this._useIdb) {
+      if (replace && pendingImport) return this._queueImport(pendingImport);
       const generation = nextNoteGeneration();
       const rev = ++this._revCounter;
       const snapshot = this._snapshotObject(generation);
@@ -1614,6 +1669,7 @@ export class NoteStore {
       this._notifyChange('clear');
       return this._saveFailure('NO_ID');
     }
+    if (this.memoryOnly) return this._commitInMemory('clear');
     if (this._useIdb) {
       const generation = nextNoteGeneration();
       const rev = ++this._revCounter;

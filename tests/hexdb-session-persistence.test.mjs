@@ -916,3 +916,27 @@ for (const mode of ['double-flush', 'oversize', 'other-key']) {
     }
   });
 }
+
+test('REG-EPHEMERAL-NOTES: the workbench must not restore or save a tab-only session', async () => {
+  const app = makeMockApp({ notes: new NoteStore('temporary', [], { memoryOnly: true }) });
+  app._isEphemeralMode = () => true;
+  let opens = 0;
+  const wb = new V6Workbench(app, {
+    hexdbFactory() { opens++; return null; },
+    sessionEventTarget: createEventBus(),
+  });
+  try {
+    wb.onBinaryReady({ sha256: 'sample', sliceIndex: 0 });
+    await waitMs(0);
+    await wb._hexdbLifecycleChain;
+    app.notes.setComment(16n, 'private');
+    app.bookmarks.toggle(16n);
+    assert.equal(wb.sessionPersistence.hasPendingSave(), false);
+    await wb.flushSessionPersistence();
+    wb.onBinaryReady({ sha256: 'another', sliceIndex: 0 });
+  } finally {
+    wb.dispose();
+    await wb._hexdbLifecycleChain;
+  }
+  assert.equal(opens, 0);
+});

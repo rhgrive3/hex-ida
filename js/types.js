@@ -23,7 +23,7 @@ function registerType(encoding) {
 // REG-10194-OBJC (issue-5660-types-legacy-register-text-strict): an
 // unused x2 does not remove the argument in v24@0:8@16. Only project
 // unambiguous, verified declarations fitting the GP register bank.
-export function objcDeclaration(app, address) {
+export function objcDeclaration(app, address, { allowReturnOnly = false } = {}) {
   const arch = app?.store?.get?.('architecture');
   if (!['arm64','arm64e','aarch64'].includes(arch)) return null;
   const runtime = app?.objcRuntime ?? app?.objcModel?.runtimeIndex;
@@ -32,14 +32,19 @@ export function objcDeclaration(app, address) {
   const method = entries[0];
   if (method?.raw?.implementationProven !== true || String(method.imp) !== String(address)) return null;
   const arity = validateObjcSelectorTypeArity(method.selector, method.types);
-  if (!arity.ok || arity.argCount == null || arity.argCount > 6) return null;
+  if (!arity.ok || arity.argCount == null) return null;
   const parsed = countObjcMethodTypeArgs(method.types);
   if (!parsed) return null;
   const [ret, ...params] = parsed;
   const types = params.map(registerType);
   const returnType = registerType(ret);
-  if (!returnType || !['@','#'].includes(params[0]) || types.some(t=>!t || t === 'void')) return null;
-  return {types, returnType, encoding:method.types, name:method.raw.name};
+  if (!returnType || !['@','#'].includes(params[0]) || types.includes('void')) return null;
+  // #10212 (decompile-engine-field): v24@0:8d16 proves void even
+  // though the double cannot be assigned a GP slot. Keep incomplete
+  // argument lists out of type inference and signature projection.
+  const allGP = arity.argCount <= 6 && types.every(Boolean);
+  if (!allGP && !(allowReturnOnly && (returnType === 'void' || returnType === 'id'))) return null;
+  return {types:allGP ? types : null, returnType, encoding:method.types, name:method.raw.name};
 }
 
 export function inferFunctionTypes(app, model) {

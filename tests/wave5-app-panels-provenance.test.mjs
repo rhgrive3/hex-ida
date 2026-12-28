@@ -257,7 +257,7 @@ import { RENDER_PROVENANCE_VERSION } from '../js/decompiler/phase8/render-proven
 import { App } from '../js/app.js';
 import { Store } from '../js/state.js';
 import { EMPTY_INDEX } from '../js/symbols.js';
-import { EMPTY_NOTES } from '../js/names.js';
+import { EMPTY_NOTES, NoteStore } from '../js/names.js';
 import {
   createDecompilerNavigation,
   createDecompilerProvenanceView,
@@ -673,6 +673,10 @@ function rawSession(hash = 'a'.repeat(64)) {
   app.viewer = { topAddress: () => 0n, setMode() {} };
   app.updateChrome = app.updateModeUI = app.selectRegion = app.syncSymbolsStore = () => {};
   app.deltaSession = { save: async () => true };
+  // #10208 / #10214: replacing edits requires attached notes and invalidates undo.
+  app.notes = new NoteStore('raw-test', [], { memoryOnly: true });
+  app._undoStack = [];
+  app._redoStack = [];
   return app;
 }
 
@@ -793,4 +797,86 @@ test('REG-DEVICE-RAW-IDENTITY: a choice made while loading is saved after restor
     assert.equal(reopened.store.get('architecture'), 'x86_64');
     assert.equal(reopened._deltaSaveTimer == null, true);
   }
+});
+
+test('REG-DEVICE-RAW-IDENTITY: declining replacement preserves notes, history and decoder', async () => {
+  const source = rawSession();
+  source.setRawArchitecture('arm64');
+  const app = rawSession();
+  app.setRawArchitecture('x86_64');
+  app.notes.names.set('4', 'keep');
+  app._undoStack.push({ kind: 'rename' });
+  const { json } = source.exportDeltaJson();
+  const result = await app.importDeltaJson(json, { confirmReplace: () => false });
+  assert.equal(result.cancelled, true);
+  assert.equal(app.notes.names.get('4'), 'keep');
+  assert.equal(app._undoStack.length, 1);
+  assert.equal(app.store.get('architecture'), 'x86_64');
+  assert.equal((await app.importDeltaJson(json, { confirmReplace: () => true })).ok, true);
+  assert.equal(app.notes.names.size, 0);
+  assert.equal(app._undoStack.length, 0);
+  assert.equal(app.store.get('architecture'), 'arm64');
+});
+
+for (const outcome of ['quota', 'edit', 'switch', 'commit']) {
+  test('#10217: explicit delta replacement waits for IndexedDB — ' + outcome, async () => {
+    const source = rawSession();
+    source.notes.names.set('4', 'incoming');
+    const app = rawSession();
+    const started = Promise.withResolvers(), writing = Promise.withResolvers();
+    const writes = [];
+    const idb = { async replaceStore(id, snapshot) {
+      writes.push(snapshot.names['4']);
+      if (writes.length === 1) {
+        started.resolve();
+        await writing.promise;
+      }
+      return { revision:writes.length };
+    } };
+    const notes = app.notes = new NoteStore('raw-test', [], { idb, enableSync:false });
+    notes.names.set('4', 'original');
+    app._undoStack.push({ kind:'rename' });
+    let restored = 0;
+    app.bookmarks = { list:() => [], restore:() => { restored++; } };
+    const pending = app.importDeltaJson(source.exportDeltaJson().json, { confirmReplace:() => true });
+    await started.promise;
+    assert.equal(notes.names.get('4'), 'original');
+    assert.equal(app._undoStack.length, 1);
+    assert.equal(restored, 0);
+    if (outcome === 'edit') notes.names.set('4', 'newer');
+    if (outcome === 'switch') { app.backend.gen++; notes.dispose(); app.notes = rawSession().notes; }
+    if (outcome === 'quota') writing.reject(new Error('disk full'));
+    else writing.resolve();
+    const result = await pending;
+    const committed = outcome === 'commit';
+    assert.equal(result.ok, committed);
+    assert.equal(restored, committed ? 1 : 0);
+    assert.equal(app._undoStack.length, committed ? 0 : 1);
+    assert.equal(notes.names.get('4'), committed ? 'incoming' : outcome === 'edit' ? 'newer' : 'original');
+    if (outcome === 'edit' || outcome === 'switch') {
+      assert.equal(result.error, 'delta-preview-changed');
+      assert.equal(writes.at(-1), notes.names.get('4'));
+    }
+    if (outcome === 'switch') assert.equal(app.notes.names.size, 0);
+  });
+}
+
+test('REG-DEVICE-RAW-IDENTITY: before notes attach only a matching decoder choice applies', async () => {
+  const source = rawSession();
+  source.setRawArchitecture('arm64');
+  const app = rawSession();
+  app.notes = EMPTY_NOTES;
+  app._undoStack.push({ kind:'rename' });
+  const ready = app._deltaReadyEpoch;
+  const { json } = source.exportDeltaJson();
+  assert.equal((await app.importDeltaJson(json)).ok, true);
+  assert.equal(app.store.get('architecture'), 'arm64');
+  assert.equal(app._undoStack.length, 1);
+  assert.equal(app._deltaReadyEpoch, ready);
+  source.notes.names.set('4', 'incoming');
+  assert.equal((await app.importDeltaJson(source.exportDeltaJson().json)).error, 'notes-unavailable');
+  const other = rawSession('b'.repeat(64));
+  other.notes = EMPTY_NOTES;
+  assert.equal((await other.importDeltaJson(json, {allowMismatch:true})).hashMismatch, true);
+  assert.equal(other.store.get('architecture'), 'unknown');
 });

@@ -200,7 +200,7 @@ async function parseImage(file, sliceIndex) {
         const reserved2 = dv.getUint32(q + 72, true);
         const stubSize = BigInt(reserved2);
         const segment = segments[segIndex];
-        sections.push({ segment: name, section, addr, size: secSize, segIndex });
+        sections.push({ segment: name, section, addr, size: secSize, segIndex, offset });
         if ((flags & 0xff) === S_SYMBOL_STUBS && secSize > 0n &&
             reserved2 >= 8 && reserved2 % 4 === 0 &&
             stubSize <= secSize && secSize % stubSize === 0n &&
@@ -642,6 +642,75 @@ export async function openMachOSlots(file, sliceIndex = 0) {
       work.steps = 0;
       work.exhausted = false;
       readLeft = SLOT_READS_PER_BATCH;
+    },
+    // REG-MACHO-DATA-XREF (tests/issue-5388-chained-fixups-chain-membership.mjs).
+    // A packed value like 0x100000000772f0 is only a candidate. The same
+    // value outside a dyld chain proves nothing, and a verified pointer at
+    // 0x102304698 is evidence of a reference, not a call instruction.
+    async dataReferencesTo(target, limit, signal) {
+      signal?.throwIfAborted();
+      const sites = [];
+      if (!image.fixups || !header || typeof target !== 'bigint' || target < 0n || (target & 3n)) return { sites, complete:true };
+      if (!imports || !inFile(target, 1)) return { sites, complete:false };
+      const { wasmArm64FunctionMetadata, DISCOVERY_SCAN_WORDS, getEngineMode } = await import('./core/hex-engine-bridge.js');
+      const manual = getEngineMode() === 'js';
+      const cap = Math.min(Number.isSafeInteger(limit) && limit > 0 ? limit : 100, 5000);
+      const tables = image.sections.filter(s => /^__(?:const|data|got|auth_ptr)$/.test(s.section)
+        && /^__(?:DATA|AUTH)(?:_CONST)?$/.test(s.segment)).sort((a,b) => a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0);
+      let complete = true;
+      let end = 0n;
+      for (const table of tables) {
+        // REG-MACHO-DATA-XREF: a section claiming file offset 0x4308 for
+        // the slot mapped at 0x4300 cannot establish its table membership.
+        const segment = image.segments[table.segIndex];
+        if (table.addr < end || !stubSectionWithinSegment(segment, table.addr, table.size, table.offset)
+            || table.addr - segment.vmaddr !== table.offset - segment.fileoff) {
+          complete = false;
+          continue;
+        }
+        end = table.addr + table.size;
+        const format = imports.formats.get(table.segIndex);
+        if (format == null) continue;
+        const stride = chainNext(0n, format)?.stride;
+        if (!stride) { complete = false; continue; }
+        for (let pos = 0n; pos + 8n <= table.size;) {
+          signal?.throwIfAborted();
+          const addr = table.addr + pos;
+          const len = Math.min(DISCOVERY_SCAN_WORDS * 4, Number(table.size - pos)) & -stride;
+          const chunk = await this.readBytes(addr, len);
+          if (!chunk) return { sites, complete:false };
+          const candidates = [];
+          if (manual) {
+            const view = new DataView(chunk.buffer, chunk.byteOffset, len);
+            for (let i = 0; i + 8 <= len; i += stride) {
+              if (decodeChainedPointer(view.getBigUint64(i, true), format, header.vmaddr)?.target === target) candidates.push(i);
+            }
+          } else {
+            // REG-MACHO-XREF-STRIDE (tests/issue-5388-chained-fixups-chain-membership.mjs):
+            // The engine consumes 8-byte records. Format 6 also permits a
+            // slot at +0x304 before +0x310, so merge both alignments before paging.
+            for (let shift = 0; shift < 8 && shift + 8 <= len; shift += stride) {
+              const input = chunk.subarray(shift, shift + ((len - shift) & ~7));
+              const hits = wasmArm64FunctionMetadata(input, addr + BigInt(shift), header.vmaddr, target, target + 1n, 0, format);
+              if (!hits) throw Object.assign(new Error('AUTO_WASM_REQUIRED: function_metadata'), {code:'AUTO_WASM_REQUIRED'});
+              for (const i of hits) candidates.push(i + shift);
+            }
+            if (stride === 4) candidates.sort((a,b) => a - b);
+          }
+          for (const i of candidates) {
+            signal?.throwIfAborted();
+            const site = addr + BigInt(i);
+            const slot = await this.readSlot(site);
+            if (work.exhausted || readLeft < 64 * 1024) return { sites, complete:false };
+            if (slot?.kind !== 'rebase' || slot.target !== target) continue;
+            if (sites.length === cap) return { sites, complete:false, queryLimited:limit < 5000 };
+            sites.push(site);
+          }
+          // Carry the unfinished slot at block end - 4 into the next read.
+          pos += BigInt(len - 8 + stride);
+        }
+      }
+      return { sites, complete };
     },
     sectionAt(addr) {
       return image.sections.find((s) => addr >= s.addr && addr - s.addr < s.size) ?? null;

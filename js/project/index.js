@@ -429,6 +429,13 @@ function normalizePatchOffset(value, field) {
   throw new ProjectFormatError(`${field} must be a non-negative integer or bigint`, 'HEX_PROJECT_INVALID_PATCH');
 }
 
+export function projectPatchEnabled(entry) {
+  if (entry.enabled !== undefined && typeof entry.enabled !== 'boolean') {
+    throw new ProjectFormatError('patch enabled must be a boolean', 'HEX_PROJECT_INVALID_PATCH');
+  }
+  return entry.enabled !== false;
+}
+
 export function validatePatchEntries(entries, name = 'user.patches') {
   if (entries == null) return [];
   if (!Array.isArray(entries)) {
@@ -444,6 +451,7 @@ export function validatePatchEntries(entries, name = 'user.patches') {
     if (!isPlainRecord(entry)) {
       throw new ProjectFormatError(`${name}[${index}] must be a plain object`, 'HEX_PROJECT_INVALID_PATCH');
     }
+    const enabled = projectPatchEnabled(entry);
     // Preserve legacy `{ addr, bytes }` roundtrip fixtures when no canonical patch keys exist.
     const hasCanonicalKeys = Object.prototype.hasOwnProperty.call(entry, 'offset')
       || Object.prototype.hasOwnProperty.call(entry, 'before')
@@ -464,7 +472,7 @@ export function validatePatchEntries(entries, name = 'user.patches') {
       if (entry.bytes instanceof Uint8Array) {
         items[index] = { ...entry, bytes: Array.from(entry.bytes) };
       }
-      ranges.push({ start, end: start + BigInt(legacyBytesLen), index });
+      ranges.push({ start, end: start + BigInt(legacyBytesLen), index, enabled });
       continue;
     }
     const start = normalizePatchOffset(entry.offset, `${name}[${index}].offset`);
@@ -486,17 +494,24 @@ export function validatePatchEntries(entries, name = 'user.patches') {
         ...(entry.after instanceof Uint8Array ? { after: Array.from(entry.after) } : {}),
       };
     }
-    ranges.push({ start, end: start + BigInt(afterLen), index });
+    ranges.push({ start, end: start + BigInt(afterLen), index, enabled });
   }
   if (ranges.length > 1) {
     ranges.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
-    for (let i = 1; i < ranges.length; i += 1) {
-      if (ranges[i - 1].end > ranges[i].start) {
+    // REG-PATCH-SESSION-STATE (tests/project-roundtrip.mjs): parked +1
+    // can overlap active [0,3), but must not hide a second active +2.
+    // PatchSet keys all entries by offset so even parked starts are unique.
+    let previousStart = null;
+    let activeEnd = 0n;
+    for (const { start, end, index, enabled } of ranges) {
+      if (start === previousStart || (enabled && start < activeEnd)) {
         throw new ProjectFormatError(
-          `${name}[${ranges[i].index}] overlaps another patch range`,
+          `${name}[${index}] overlaps another patch range`,
           'HEX_PROJECT_INVALID_PATCH',
         );
       }
+      previousStart = start;
+      if (enabled) activeEnd = end;
     }
   }
   return items;

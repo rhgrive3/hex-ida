@@ -858,7 +858,11 @@ export class InvestigationService {
   async discoverFunctions(options = {}) {
     this.#syncEpoch();
     const symbols = this.app.symbols;
-    if (!symbols || symbols.functionStartsComplete === true || symbols.functionDiscovery?.complete === true) return symbols;
+    // REG-INVESTIGATION-MODE (tests/ux-review-51-staged-auto-analysis.test.mjs):
+    // let the discovery owner check both mode and artifact for automatic scans.
+    if (!symbols) return symbols;
+    const complete = symbols.functionStartsComplete === true || symbols.functionDiscovery?.complete === true;
+    if (complete && !options.autoWasm) return symbols;
     if (typeof this.app.ensureFunctions !== 'function') return symbols;
     const region = this.app.codeRegion?.() || execRegions(this.app)[0] || null;
     const optionsObj = {
@@ -867,6 +871,10 @@ export class InvestigationService {
       priority:priorityOf(options),
       budget:options.budget ?? null,
     };
+    // The demand runtime treats a function as just a progress observer.
+    if (options.autoWasm) return this.app.ensureFunctions(region, {
+      ...optionsObj, autoWasm:true, onProgress:p => progress(options, p),
+    });
     const callableOptions = Object.assign((p) => progress(options, p), optionsObj);
     return this.app.ensureFunctions(region, callableOptions);
   }
@@ -879,22 +887,34 @@ export class InvestigationService {
     const key = regions.map((r) => r.id).join('|');
     const limits = budgetConfig(options, 'program', PROGRAM_MERGE_LIMITS);
     const profile = budgetProfileKey(limits);
+    // REG-INVESTIGATION-MODE (tests/ux-review-51-staged-auto-analysis.test.mjs).
+    // A manual scan, even one still in flight, cannot satisfy autoWasm.
+    // Otherwise HEX_ENGINE='js' can return a graph without calling WASM.
+    const autoWasm = !!options.autoWasm;
+    const current = () => app.program && app.programKey === key && app.program.gen === app.symbols?.gen;
+    const matchesMode = program => !autoWasm || program?.__hexAutoWasm === true;
+    const reusable = () => current() && matchesMode(app.program)
+      && budgetProfileCovers(app.programBudgetProfile, limits) && programIndexComplete(app.program);
     if (options.cachedOnly === true) {
       abortIfNeeded(options.signal);
-      return Promise.resolve(app.programKey === key && app.program?.gen === app.symbols?.gen ? app.program ?? null : null);
+      return Promise.resolve(current() && matchesMode(app.program) ? app.program : null);
     }
-    if (app.program && app.programKey === key && app.program.gen === app.symbols?.gen
-      && budgetProfileCovers(app.programBudgetProfile, limits) && programIndexComplete(app.program)) {
-      return Promise.resolve(app.program);
-    }
-    const sharedKey = `program:${epoch}:${strictInteger(app.symbols?.gen, 0)}:${key}:${profile}`;
+    if (reusable()) return Promise.resolve(app.program);
+    const sharedKey = `program:${autoWasm}:${epoch}:${strictInteger(app.symbols?.gen, 0)}:${key}:${profile}`;
     const settled = this.shared.get(sharedKey);
-    if (settled?.settled && (!app.program || app.programKey !== key || app.program.gen !== app.symbols?.gen
+    if (settled?.settled && (!current() || !matchesMode(settled.value)
       || !programIndexComplete(app.program) || !programIndexComplete(settled.value))) {
       this.shared.delete(sharedKey);
     }
     return this.#shared(sharedKey, async (signal) => {
-      await this.discoverFunctions({ ...options, signal });
+      // REG-DISCOVERY-REPLAY: a capped retry can still supply a partial graph.
+      let partialDiscovery = null;
+      try {
+        await this.discoverFunctions({ ...options, signal });
+      } catch (error) {
+        if (!autoWasm || error?.code !== 'FUNCTION_DISCOVERY_INCOMPLETE' || !error.discovery) throw error;
+        partialDiscovery = error.discovery;
+      }
       abortIfNeeded(signal);
       const scans = [], failures = [];
       let calls = limits.calls, refs = limits.refs, kinds = limits.kindWords;
@@ -903,6 +923,7 @@ export class InvestigationService {
         abortIfNeeded(signal);
         const region = regions[index], size = BigInt(region.size);
         const request = app.backend.scanProgram(region.id, (p) => progress(options, { phase:'program', region:region.id, done:index + (p?.all ? Math.min(1, p.done / p.all) : 0), all:regions.length }), {
+          ...(autoWasm ? { autoWasm:true } : {}),
           callLimit:splitLimit(calls, size, remainingBytes),
           refLimit:splitLimit(refs, size, remainingBytes),
           kindLimit:splitLimit(kinds, size, remainingBytes),
@@ -916,21 +937,25 @@ export class InvestigationService {
             kinds = Math.max(0, kinds - Number(scan.kindsCovered ?? scan.kinds?.length ?? 0));
           } else failures.push(`${region.id}:program-scan-cancelled`);
         } catch (error) {
-          if (signal.aborted) throw error;
+          if (signal.aborted || error?.code === 'AUTO_WASM_REQUIRED') throw error;
           failures.push(`${region.id}:program-scan-failed`);
         }
         remainingBytes -= size;
       }
-      if (app.symbols?.functionStartsComplete !== true) failures.push('function-discovery-incomplete');
+      if (partialDiscovery || app.symbols?.functionStartsComplete !== true) failures.push('function-discovery-incomplete');
+      const orderOps = autoWasm ? (await import('./auto-structure-wasm.js')).scanOrderOps : null;
       abortIfNeeded(signal);
       if (epoch !== epochOf(app)) throw Object.assign(new Error('stale investigation program'), { stale:true });
-      const merged = mergeProgramScans(scans, { regions, reasons:failures, limits });
+      // A concurrent manual discovery may have replaced the symbols while scanning.
+      if (autoWasm && app.symbols?.functionDiscovery?.autoWasm === false
+          && app.symbols.functionDiscovery !== partialDiscovery) {
+        throw Object.assign(new Error('AUTO_WASM_REQUIRED: function_discovery'), { code:'AUTO_WASM_REQUIRED' });
+      }
+      const merged = mergeProgramScans(scans, { regions, reasons:failures, limits, autoWasm }, orderOps);
       const primary = regions.find((r) => r.section === '__text') || regions[0];
       const program = new ProgramIndex(merged, app.symbols, primary);
-      if (app.program && app.programKey === key && app.program.gen === app.symbols?.gen
-        && budgetProfileCovers(app.programBudgetProfile, limits) && programIndexComplete(app.program)) return app.program;
-      const cachedComplete = app.program && app.programKey === key && app.program.gen === app.symbols?.gen
-        && programIndexComplete(app.program);
+      if (reusable()) return app.program;
+      const cachedComplete = current() && programIndexComplete(app.program);
       if (!cachedComplete || (programIndexComplete(program)
         && budgetProfileCovers(limits, app.programBudgetProfile))) {
         app.programScan = merged;

@@ -9,7 +9,7 @@
  * - One row of frame above the workbench, and nothing floating over it.
  */
 import assert from 'node:assert/strict';
-import { openTitleMenu, titleItem } from './phone-shell.mjs';
+import { openSourceList, openTitleMenu, titleItem } from './phone-shell.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -77,21 +77,34 @@ async function findings() {
       await go(page, '/results');
       await page.locator('[data-screen="results"] .ui-primary-action').click();
       const sheet = page.locator('#overlays .sheet:not(.parked)');
-      // REG-FINDING-TO-CODE: the result route now owns the completed scan.
-      await page.locator('[data-screen="results"] .ui-findings button.ui-list-row').first().waitFor();
-      assert.equal(await sheet.count(), 0, 'no second report on top of the findings');
-      assert.equal(await page.locator('.ui-findings .ui-list-row-title').count(), 3);
-      // On a busy machine the analysis can end before it has read the methods
-      // of the class; the field is then named without a recorded instruction.
+      // REG-AUTO-TIMEOUT: a timed-out scan keeps its sheet open even
+      // with findings. Only a completed scan satisfies the assertions.
+      const first = page.locator('[data-screen="results"] .ui-findings button.ui-list-row').first();
+      const partial = sheet.filter({ hasText: '解析結果は一部のみです' });
+      await first.or(partial).first().waitFor();
+      if (await partial.isVisible()) {
+        assert.equal(await page.evaluate(() => window.__app.autoReport.report.truncated), true);
+        await sheet.locator('.sheet-done').click();
+        await page.locator('[data-screen="results"]').getByRole('button', { name:'再解析', exact:true }).waitFor();
+      } else {
+        // REG-FINDING-TO-CODE: the result route owns the completed scan.
+        assert.equal(await sheet.count(), 0, 'no second report on top of the findings');
+        assert.equal(await page.locator('.ui-findings .ui-list-row-title').count(), 3);
+      }
+      // The class field can be named before its methods have been read.
       for (let again = 0; again < 4 && !await verified(); again++) {
         await page.evaluate(() => window.__app.openOverview());
-        await sheet.filter({ hasText: 'このアプリを解析しました' }).waitFor();
+        await sheet.filter({ hasText: /このアプリを解析しました|解析結果は一部のみです/ }).waitFor();
         await sheet.locator('.sheet-done').click();
       }
       assert.ok(await verified(), 'the analysis read the code of the HP field');
       await go(page, '/results?again');
+      await first.waitFor();
+      assert.equal(await sheet.count(), 0);
+      assert.equal(await page.locator('.ui-findings .ui-list-row-title').count(), 3);
     };
-    const verified = () => page.evaluate(() => window.__app.autoReport.report.pinned.some((p) => p.goal?.id === 'hp' && p.top?.sites?.length > 0));
+    const verified = () => page.evaluate(() => !window.__app.autoReport.report.truncated &&
+      window.__app.autoReport.report.pinned.some((p) => p.goal?.id === 'hp' && p.top?.sites?.length > 0));
     const atUpdate = async () => {
       await page.waitForURL(/\/function\/\d+\/pseudocode\?addr=4294968492/);
       await line(page, calculation).waitFor();
@@ -124,6 +137,38 @@ async function findings() {
       assert.ok((await button.boundingBox()).y < (await detail.locator('.ui-reason-list, .nt-detail-reasons').first().boundingBox()).y);
       await button.click();
       await atUpdate();
+    });
+    if (width >= 900) await check('REG-FINDING-HISTORY: Back restores the chosen finding even when two lead to the same instruction', async () => {
+      await go(page, '/results');
+      const rows = page.locator('.ui-findings button.ui-list-row');
+      const detail = page.locator('.nt-detail');
+      const damage = rows.filter({ hasText: 'ダメージ計算' });
+      await damage.click();
+      assert.equal(await detail.locator('.nt-detail-title').innerText(), 'ダメージ計算');
+      await detail.getByRole('button', { name: 'コードを開く', exact: true }).click();
+      await page.waitForURL(/\/function\/\d+\/pseudocode\?addr=4294968492/);
+      const code = page.url();
+      await page.goBack();
+      await damage.waitFor();
+      assert.equal(await detail.locator('.nt-detail-title').innerText(), 'ダメージ計算');
+      assert.equal(await damage.getAttribute('aria-pressed'), 'true');
+      assert.equal(await rows.first().getAttribute('aria-pressed'), 'false');
+
+      // A different file can reuse the same claim ID. Old history must
+      // fall back to the first live finding when the snapshot differs.
+      await page.evaluate(() => {
+        const state = history.state;
+        state.viewState.selectedFinding.snapshotId = 'other-file';
+        history.replaceState(state, '');
+      });
+      await page.goForward();
+      await page.waitForURL(code);
+      await page.goBack();
+      await damage.waitFor();
+      assert.equal(await detail.locator('.nt-detail-title').innerText(), 'HP・体力');
+      assert.equal(await rows.first().getAttribute('aria-pressed'), 'true');
+      await page.goForward();
+      await page.waitForURL(code);
     });
     await check(`${name}: REG-FINDING-TO-CODE: a field whose code was not read yet leads to its uses`, async () => {
       await page.evaluate(() => {
@@ -176,6 +221,21 @@ async function findings() {
       await page.waitForFunction(() => window.reportEvents.length === 2);
       assert.deepEqual(await page.evaluate(() => window.reportEvents), ['partial', 'complete']);
       assert.equal(await sheet.count(), 0);
+
+      // REG-AUTO-TIMEOUT: retry a partial report that still has claims.
+      await page.evaluate(() => {
+        const app = window.__app;
+        app.autoReport = { ...app.autoReport, report:{ ...app.autoReport.report, truncated:true } };
+      });
+      await go(page, '/results?timeout');
+      const note = page.locator('[data-screen="results"] .ui-partial-note');
+      await note.waitFor();
+      assert.equal(await page.locator('.ui-findings .ui-list-row-title').count(), 3);
+      await page.getByRole('button', { name:'再解析', exact:true }).click();
+      await page.waitForURL(/\/results\?run=/);
+      await page.locator('.ui-findings button.ui-list-row').first().waitFor();
+      assert.equal(await note.count(), 0);
+      assert.equal(await page.locator('.ui-findings .ui-list-row-title').count(), 3);
       assert.deepEqual(errors, []);
     });
     await close();
@@ -393,7 +453,18 @@ async function narrower() {
       assert.equal(await page.locator('.ui-asm-strip').count(), 0, 'the strip only stands in for a closed pane');
       if (!wants.list) assert.equal(await page.locator('.ui-function-list-row').count(), 0, 'no hidden list is built');
       if (!wants.pane) assert.equal(await page.locator('.ui-asm-row').count(), 0, 'no hidden instructions are built');
-      if (wants.row) for (const row of ['.ui-asm-row', '.ui-function-list-row']) assert.ok((await page.locator(row).first().boundingBox()).height >= wants.row, row);
+      if (wants.row) {
+        // #10217: on a 1366×1024 touch screen, a virtual list can recycle
+        // its first row between lookup and boundingBox(). Measure both
+        // live rows in one frame, then check the original 44px minimum.
+        const rows = ['.ui-asm-row', '.ui-function-list-row'];
+        const heights = await page.waitForFunction(selectors => {
+          const values = selectors.map(selector => document.querySelector(selector)?.getBoundingClientRect().height);
+          return values.every(height => height > 0) && values;
+        }, rows);
+        const values = await heights.jsonValue();
+        for (const [index, row] of rows.entries()) assert.ok(values[index] >= wants.row, row);
+      }
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       assert.deepEqual(errors, []);
     });
@@ -551,6 +622,43 @@ async function narrowFrame() {
         assert.ok(!hit(boxes.hud, boxes.nav), `${state}: over the navigation ${JSON.stringify(boxes)}`);
         assert.ok(boxes.code.bottom - boxes.code.top >= 90, `${state}: the code keeps its room ${JSON.stringify(boxes)}`);
       }
+    });
+    if (width > height) await check('REG-SOURCE-LIST-TAP: landscape filter and first function receive taps', async () => {
+      await openSourceList(page);
+      // REG-SOURCE-LIST-LABEL: icon-only routes still need their localized names.
+      const navigation = page.locator('.ui-bottom-nav');
+      const titlebar = page.locator('.titlebar');
+      const openLabel = await titlebar.locator('[data-i18n="btn.open"]').textContent();
+      assert.ok(openLabel.trim());
+      assert.equal(await titlebar.getByRole('button', { name: openLabel, exact: true }).count(), 1);
+      const labels = await navigation.locator('.ui-nav-label').allTextContents();
+      assert.equal(labels.length, 4);
+      for (const label of labels) {
+        assert.ok(label.trim());
+        assert.equal(await navigation.getByRole('button', { name: label, exact: true }).count(), 1, label);
+      }
+      const filter = page.locator('.ui-function-filter');
+      // Empty rows in the landscape grid intercepted taps below the icons.
+      const nav = await navigation.boundingBox();
+      assert.ok(nav.y + nav.height <= (await filter.boundingBox()).y, 'navigation overlaps filter');
+      await filter.tap();
+      assert.ok(await filter.evaluate(node => node === document.activeElement));
+      // REG-SOURCE-LIST-KEYBOARD: model the same keyboard inset as browser.mjs.
+      const keyboard = await navigation.evaluate(node => {
+        const root = document.documentElement;
+        root.classList.add('ui-keyboard-open');
+        try {
+          const box = node.getBoundingClientRect();
+          return { top: box.top, taps: getComputedStyle(node).pointerEvents };
+        } finally {
+          root.classList.remove('ui-keyboard-open');
+        }
+      });
+      assert.deepEqual(keyboard, { top: nav.y, taps: 'auto' });
+      await filter.fill('_add');
+      await page.locator('.ui-function-list-body[data-query="_add"] .ui-function-list-row').filter({ hasText: /^_add$/ }).tap();
+      await page.locator('#app.nt-side-open').waitFor({ state: 'detached' });
+      await page.locator('.nt-title-name').filter({ hasText: '_add' }).waitFor();
     });
     await close();
   }
@@ -973,6 +1081,78 @@ async function largeList() {
   await close();
 }
 
+// #10214: the last function has no following start. The sample's final
+// NOP belongs to the analysis window, but lies outside the proven body.
+async function lastFunctionInspector(page) {
+  await page.setViewportSize({ width: 768, height: 1024 });
+  await pseudocode(page, '_main');
+  await page.locator('#ui-function-panel-assembly-tab').tap();
+  const main = await address(page, '_main');
+  const site = 0x1000004fcn;
+  const tap = async suffix => {
+    await page.locator('#rows .c-addr').filter({ hasText: '100000' + suffix }).tap();
+    await page.locator('.nt-ins-facts dd').first().filter({ hasText: '100000' + suffix }).waitFor();
+  };
+  const pseudo = page.locator('.nt-ins-action[data-action="pseudo"]');
+  await tap('4D0');
+  await tap('4FC');
+  assert.equal(new URL(page.url()).hash, '#/code/' + main);
+  assert.equal(await page.evaluate(addr => window.__app.symbols.functionStartAt(addr), site), null);
+  await pseudo.tap();
+  await page.waitForURL(url => url.hash === `#/function/${main}/pseudocode?addr=${site}`);
+  await page.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
+
+  // Keep the entire sample visible for the padding control, independent
+  // of how a partly visible final listing row is clipped (#10210).
+  await page.setViewportSize({ width: 768, height: 1900 });
+  await go(page, '/code/' + main);
+  await tap('538');
+  const refused = page.locator('.toast').filter({ hasText: '関数を特定できません' });
+  await pseudo.tap();
+  await refused.waitFor();
+  assert.equal(new URL(page.url()).hash, '#/code/' + main);
+  await refused.waitFor({ state: 'detached' });
+  await tap('4FC');
+  await page.evaluate(() => {
+    const api = window.__app.analysisQueries;
+    const original = api.function.bind(api);
+    api.function = async (...args) => {
+      const result = await original(...args);
+      if (!window.holdProof) return { ...result, completeness: 'partial' };
+      return new Promise(resolve => {
+        window.releaseProof = () => resolve(result);
+      });
+    };
+  });
+  await pseudo.tap();
+  await refused.waitFor();
+  assert.equal(new URL(page.url()).hash, '#/code/' + main);
+  await page.evaluate(() => { window.holdProof = true; });
+  await pseudo.tap();
+  await page.waitForFunction(() => !!window.releaseProof);
+  await tap('4D0');
+  await page.evaluate(() => { window.releaseProof(); });
+  assert.equal(new URL(page.url()).hash, '#/code/' + main, 'late proof cannot change the selection');
+
+  // Discovery can split the open function while the proof is pending,
+  // without changing the binary, selected row or snapshot identity.
+  await page.evaluate(() => { window.releaseProof = null; });
+  await tap('4FC');
+  await pseudo.tap();
+  await page.waitForFunction(() => !!window.releaseProof);
+  const owner = await page.evaluate(addr => {
+    const app = window.__app;
+    app.symbols.addFunctions([addr]);
+    app.syncSymbolsStore();
+    window.releaseProof();
+    return app.symbols.functionStartAt(addr);
+  }, site);
+  assert.equal(owner, site);
+  assert.equal(new URL(page.url()).hash, '#/code/' + main, 'the old proof cannot cross a newly discovered function start');
+  await pseudo.tap();
+  await page.waitForURL(url => url.hash === `#/function/${site}/pseudocode`);
+}
+
 // The pane below the code explains one line and acts on that line.
 async function inspector() {
   const { page, close } = await open(1440, 620);
@@ -984,6 +1164,35 @@ async function inspector() {
     await page.evaluate(() => { const v = window.__app.viewer; v.goToRow(0, 'top'); v.invalidate(); });
     await page.waitForFunction(() => !/100000490/.test(document.querySelector('.addr-cur').textContent));
   };
+  await check('REG-LISTING-TARGET: the note shortcut follows the address bar before and after scrolling', async () => {
+    await selectLine();
+    await page.waitForFunction(() => document.querySelector('#addr-cur').textContent === '0x100000490');
+    const checkNote = async (expected) => {
+      assert.equal(await page.locator('#addr-cur').textContent(), expected);
+      await page.keyboard.press(';');
+      const note = page.locator('#overlays .sheet-form:not(.parked)');
+      const target = (await note.locator('.hint').textContent()).split('\n')[0];
+      await note.locator('.sheet-done').click();
+      await note.waitFor({ state: 'detached' });
+      assert.equal(target, expected);
+    };
+    await checkNote('0x100000490');
+    await scrollAway();
+    const top = await page.evaluate(() => {
+      const v = window.__app.viewer;
+      return '0x' + v.topAddress().toString(16).toUpperCase();
+    });
+    assert.notEqual(top, '0x100000490');
+    await checkNote(top);
+    // The previous selection can come back into view without a scroll event.
+    try {
+      await page.setViewportSize({ width: 1440, height: 1100 });
+      await page.waitForFunction(() => document.querySelector('#addr-cur').textContent === '0x100000490');
+      await checkNote('0x100000490');
+    } finally {
+      await page.setViewportSize({ width: 1440, height: 620 });
+    }
+  });
   await check('REG-INSPECTOR-ADDRESS: after scrolling, the pane still acts on the line it explains', async () => {
     await selectLine(); await scrollAway();
     assert.match(await page.locator('.nt-ins-facts dd').first().textContent(), /100000490/);
@@ -1018,11 +1227,168 @@ async function inspector() {
     await tablet.page.locator('.nt-column[data-column="priority"][aria-pressed="true"]').waitFor();
     assert.equal(await tablet.page.locator('.ui-explorer-sort').evaluate((node) => node.value), 'priority');
   });
+  await check('tablet: #10214: the inspector needs a proven instruction in the open function', () => lastFunctionInspector(tablet.page));
   await tablet.close();
 }
 
+async function reviewRegressions() {
+  const { page, close } = await open(1440, 840);
+  const start = await address(page, '_apply_damage');
+  await go(page, '/code/' + start);
+  await page.locator('.nt-title-name').filter({hasText: '_apply_damage'}).waitFor();
+  await check('REG-TOOLBAR-GAP: Explain stays clear of Undo and the function title', async () => {
+    for (const width of [1240, 1280, 1300, 1320, 1440]) {
+      await page.setViewportSize({width, height:840});
+      const gaps = await page.evaluate(() => {
+        const rect = s => document.querySelector(s).getBoundingClientRect();
+        const modes = rect('.addr-modes'), undo = rect('.ui-chrome-undo');
+        return [modes.left - rect('.nt-title').right, undo.left - modes.right, undo.width, modes.width];
+      });
+      assert.ok(gaps.every(g => g > 0), width + ' ' + JSON.stringify(gaps));
+    }
+  });
+  await page.setViewportSize({width:1440, height:840});
+  await check('REG-PATCH-MARKS: active byte within an instruction marks its function and only its row', async () => {
+    await page.evaluate(async () => {
+      const a = window.__app, offset = 0x4ad;
+      const [original] = new Uint8Array(await a.store.get('file').slice(offset, offset + 1).arrayBuffer());
+      a.patches.add(BigInt(offset), [original], [original ^ 4]);
+      a.store.set({ patches: a.patches.size });
+    });
+    await pseudocode(page, '_apply_damage');
+    await page.locator('.ui-asm-row').first().waitFor();
+    const badge = page.locator('.ui-workspace-head .ui-patch-marker');
+    assert.equal(await badge.isVisible(), true);
+    assert.deepEqual(await page.locator('.ui-asm-row.patched').evaluateAll(rows => rows.map(row => BigInt(row.dataset.address).toString(16))), ['1000004ac']);
+    assert.ok(await page.locator('.ui-pseudocode-line.patched').count() > 0);
+    // REG-PATCH-MARKS: growing one active patch crosses into the next
+    // instruction without changing the active count. Stay on this tab.
+    await page.evaluate(async () => {
+      const a = window.__app, offset = 0x4ad;
+      const bytes = new Uint8Array(await a.store.get('file').slice(offset, offset + 4).arrayBuffer());
+      a.patches.add(BigInt(offset), bytes, bytes.map(b => b ^ 4));
+    });
+    await page.locator('.ui-asm-row.patched').nth(1).waitFor({timeout:5000});
+    assert.deepEqual(await page.locator('.ui-asm-row.patched').evaluateAll(rows => rows.map(row => BigInt(row.dataset.address).toString(16))), ['1000004ac', '1000004b0']);
+    await go(page, '/function/' + start + '/flow');
+    await page.locator('.ui-graph-shell').waitFor();
+    assert.equal(await badge.isVisible(), true);
+    assert.equal(await page.locator('.g-title').filter({ hasText:'書き換え済み' }).count(), 1);
+    await page.evaluate(() => {
+      const a = window.__app;
+      a.patches.setEnabled(0x4adn, false);
+      a.store.set({ patches: a.patches.size });
+    });
+    await badge.waitFor({state:'detached'});
+    await pseudocode(page, '_apply_damage');
+    assert.equal(await badge.count(), 0);
+    assert.equal(await page.locator('.ui-asm-row.patched').count(), 0);
+  });
+  await check('REG-TITLE-FILE: fallback to the file when no function owns the new address', async () => {
+    await go(page, '/code/' + start);
+    await page.locator('.nt-title-name').filter({hasText:'_apply_damage'}).waitFor();
+    await page.evaluate(() => window.__app.openFile(new File([new Uint8Array(80)], 'second.raw')));
+    await page.waitForFunction(() => document.querySelector('#tb-name').textContent === 'second.raw' && document.querySelector('.addr-fn').hidden);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.locator('.nt-title-name').textContent(), 'second.raw');
+  });
+  await check('REG-X86-PATCH-MARKS: a byte in add does not mark the preceding two-byte mov', async () => {
+    const { makeElf64Fixture } = await import('../universal-binary.mjs');
+    const elf = makeElf64Fixture();
+    elf.set([0x89, 0xf8, 0x01, 0xf0, 0xc3], 0x100); // mov eax,edi; add eax,esi; ret
+    new DataView(elf.buffer).setBigUint64(0x1a0, 5n, true);
+    await page.evaluate(async bytes => {
+      const app = window.__app;
+      await app.openFile(new File([new Uint8Array(bytes)], 'patch-width.elf'));
+      await app.symbolsReady;
+      await app.analysisResumeReady;
+      app.patches.add(0x103n, [0xf0], [0xf0], { addr:0x401003n });
+      app.store.set({ patches:app.patches.size });
+    }, [...elf]);
+    // The first projection must not wait for the assembly side pane.
+    await page.evaluate(() => {
+      const api = window.__app.analysisQueries;
+      const instructions = api.instructions.bind(api);
+      window.holdWidths = () => {
+        const gate = Promise.withResolvers();
+        window.releaseWidths = gate.resolve;
+        window.widthReads = 0;
+        window.widthSignal = null;
+        api.instructions = async (...args) => {
+          const result = await instructions(...args);
+          const first = ++window.widthReads === 1;
+          if (first) window.widthSignal = args[3].signal;
+          const outcome = await gate.promise;
+          if (first && outcome === 'reject') throw new Error('transient instruction lookup failure');
+          return result;
+        };
+      };
+      window.holdWidths();
+    });
+    await go(page, '/function/' + 0x401000 + '/pseudocode');
+    try {
+      await page.waitForFunction(() => window.widthReads > 0);
+      await page.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
+      assert.equal(await page.locator('.ui-asm-row.patched').count(), 0);
+      assert.equal(await page.locator('.ui-pseudocode-line.patched').count(), 0);
+    } finally {
+      await page.evaluate(() => window.releaseWidths());
+    }
+    await page.locator('.ui-asm-row.patched').first().waitFor();
+    assert.equal(await page.evaluate(() => window.widthReads), 1);
+    assert.ok(await page.locator('.ui-pseudocode-line.patched').count() > 0);
+    assert.deepEqual(await page.locator('.ui-asm-row.patched').evaluateAll(rows =>
+      rows.map(row => BigInt(row.dataset.address))), [0x401002n]);
+  });
+  // REG-X86-PATCH-MARKS (#10217): a painted function still owns the
+  // pending width lookup, and a failed lookup must not poison a reopened pane.
+  const reopenWithWidthsHeld = async () => {
+    await go(page, '/results');
+    await page.locator('.ui-asm-pane').waitFor({ state: 'detached' });
+    await page.evaluate(() => window.holdWidths());
+    await go(page, '/function/' + 0x401000 + '/pseudocode');
+    await page.waitForFunction(() => window.widthReads > 0);
+    await page.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
+  };
+  await check('REG-X86-PATCH-MARKS: leaving pseudocode cancels the pending width lookup', async () => {
+    await reopenWithWidthsHeld();
+    try {
+      await go(page, '/results');
+      await page.locator('.ui-asm-pane').waitFor({ state: 'detached' });
+      assert.equal(await page.evaluate(() => window.widthSignal.aborted), true);
+    } finally {
+      await page.evaluate(() => window.releaseWidths());
+    }
+  });
+  await check('REG-X86-PATCH-MARKS: reopening assembly retries a rejected lookup and updates both panes', async () => {
+    await reopenWithWidthsHeld();
+    const pane = page.locator('.ui-asm-pane');
+    // The pane starts loading in its first ResizeObserver callback. Fail
+    // only after it has joined the request already made by pseudocode.
+    await pane.evaluate(node => new Promise(resolve => {
+      const observer = new ResizeObserver(() => {
+        if (!node.offsetWidth) return;
+        observer.disconnect();
+        window.releaseWidths('reject');
+        resolve();
+      });
+      observer.observe(node);
+    }));
+    const failure = pane.getByText('命令を表示できません');
+    await failure.waitFor();
+    await pane.getByRole('button', { name: 'アセンブリを隠す' }).click();
+    await page.locator('.ui-asm-strip').click();
+    await pane.locator('.ui-asm-row').first().or(failure).waitFor();
+    assert.equal(await page.evaluate(() => window.widthReads), 2);
+    assert.ok(await page.locator('.ui-pseudocode-line.patched').count() > 0);
+    assert.deepEqual(await pane.locator('.ui-asm-row.patched').evaluateAll(rows =>
+      rows.map(row => BigInt(row.dataset.address))), [0x401002n]);
+  });
+  await close();
+}
+
 // The analysis has a wall-clock budget per function: give it the machine alone.
-try { await findings(); await deviceOpen(); await Promise.all([columns(), narrower(), frame()]); await inspector(); await Promise.all([narrowFrame(), controls(), largeList()]); }
+try { await reviewRegressions(); await findings(); await deviceOpen(); await Promise.all([columns(), narrower(), frame()]); await inspector(); await Promise.all([narrowFrame(), controls(), largeList()]); }
 finally { await browser.close(); server.close(); }
 console.log(`${failures} failure(s)`);
 process.exitCode = failures ? 1 : 0;

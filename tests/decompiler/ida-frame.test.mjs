@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { dropStackProtector, promoteStackSlots } from '../../js/decompiler/ida-frame.js';
-import { idaStyleText } from '../../js/decompiler/ida-style.js';
+import { idaStyleLines, idaStyleText } from '../../js/decompiler/ida-style.js';
 
 const PRELUDE = `#include <stddef.h>
 typedef __UINT64_TYPE__ uint64;
@@ -1145,3 +1145,108 @@ test('rewrites const-register strided dynamic indexing on typed stack_buf', () =
   assert.match(joined, /uint32_t stack_buf\[27\] = \{0\};/);
   assert.match(joined, /stack_buf\[x9 \* 10\] = \(uint32_t\)x8;/);
 });
+
+test('REG-IDA-GROUPED-SP promotes isolated, in-bounds grouped SP dereferences in the JS fallback', () => {
+  for (const addr of ['(sp)', '(uintptr_t)(sp)', '((uintptr_t)(sp))', '((uintptr_t)(sp + 0xC))']) {
+    const slot = '*(uint32_t *)' + addr;
+    const src = `uint64 f(uint64 a1)
+{
+    uint8_t __hex_stack_frame[4096] = {0};
+    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));
+    uint64 x8;
+    sp = sp - 32;
+    ${slot} = a1;
+    x8 = ${slot};
+    sp = sp + 32;
+    return x8;
+}`;
+    // The executable path keeps the typed assignment. Display propagation
+    // is safe here only for a full-width slot.
+    const out = idaStyleText(PRELUDE + src, { _engine: 'js', reexecutable: true }).code;
+    assert.match(out, /uint32_t \w+ = a1;/, out);
+    const display = idaStyleText(PRELUDE + src.replaceAll('uint32_t', 'uint64'), { _engine: 'js' }).code;
+    assert.doesNotMatch(display, /__hex_stack_frame|stack_ptr/, display);
+    assert.match(display, /return a1;/, display);
+    assert.doesNotMatch(out, /__hex_stack_frame|stack_ptr/, out);
+    assert.match(out, /return .*a1|= .*a1[\s\S]*return/, out);
+  }
+});
+
+test('REG-IDA-GROUPED-SP preserves widths and offsets alongside a standard slot', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp -= 32;',
+    '    *(uint32_t *)(sp) = a1;',
+    '    *(uint64 *)((uintptr_t)(sp) + 16) = a2;',
+    '    x8 = *(uint32_t *)(uintptr_t)(sp);',
+    '    x9 = *(uint64 *)((uintptr_t)(sp + 16));',
+    '    sp += 32;',
+    '    return x8 + x9;',
+  ]);
+  assert.equal(promoteStackSlots(body, 1, { _engine: 'js' }), null);
+  const promoted = promoteStackSlots(body, 1, { _engine: 'js', reexecutable: true });
+  assert.deepEqual(promoted.filter(r => r.kind === 'decl').map(r => [r.frameSlot, r.code]), [
+    [0, 'uint32_t local_frame_0 = 0;'], [16, 'uint64 local_frame_10 = 0;'],
+  ]);
+  assert.deepEqual(promoted.filter(r => r.kind !== 'decl').map(r => r.code), [
+    'local_frame_0 = a1;', 'local_frame_10 = a2;', 'x8 = local_frame_0;', 'x9 = local_frame_10;', 'return x8 + x9;',
+  ]);
+});
+
+test('REG-IDA-GROUPED-SP leaves ambiguous or out-of-bounds grouped SP accesses alone', () => {
+  for (const use of [
+    'x8 = *(uint32_t *)((uintptr_t)(sp + i));',
+    'x8 = *(uint32_t *)((uintptr_t)(sp - 4));',
+    'x8 = *(uint32_t *)((uintptr_t)(sp + 30));',
+    'x8 = *(uint32_t *)((uintptr_t)(sp + 0x10000000000000000));',
+    'take(&*(uint32_t *)(sp));', 'take(sp);', 'p = sp;', 'x8 = *(uint16_t *)((uintptr_t)(sp + 2));',
+  ]) {
+    const body = makeRecs([
+      '    uint8_t __hex_stack_frame[4096] = {0};',
+      '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+      '    sp = sp - 32;', '    *(uint32_t *)(sp) = a1;', '    ' + use,
+      '    sp = sp + 32;', '    return x8;',
+    ]);
+    const before = body.map((r) => r.code);
+    assert.equal(promoteStackSlots(body, 1, { _engine: 'js' }), null, use);
+    assert.deepEqual(body.map((r) => r.code), before, use);
+  }
+});
+
+test('REG-IDA-DEAD-FRAME drops only a genuinely unused synthetic buffer', () => {
+  const decl = '    unsigned __int8 __hex_stack_frame[4096] = {0};';
+  for (const _engine of ['js', 'wasm']) {
+    const body = makeRecs([decl, '    return a1;']);
+    assert.deepEqual(promoteStackSlots(body, 1, { _engine }), [body[1]]);
+    for (const use of ['take(__hex_stack_frame);', 'return sizeof(__hex_stack_frame);', 'return __hex_stack_frame[i];']) {
+      assert.equal(promoteStackSlots(makeRecs([decl, '    ' + use]), 1, { _engine }), null);
+    }
+  }
+});
+
+for (const [type, displayType] of [
+  ['uint8_t', '_BYTE'], ['int8_t', '__int8'], ['uint16_t', '_WORD'],
+  ['int16_t', '__int16'], ['uint32_t', '_DWORD'], ['int32_t', 'int'],
+]) {
+  test(`#10216 idaStyleLines retains the ${type} store and reload conversion`, () => {
+    for (const value of ['a1', '256', '-1', '0x100000000']) {
+      const src = `uint64 f(uint64 a1)
+{
+    uint8_t __hex_stack_frame[4096] = {0};
+    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));
+    uint64 x8;
+    sp -= 32;
+    *(${type} *)(sp) = ${value};
+    x8 = *(${type} *)(sp);
+    sp += 32;
+    return x8;
+}`;
+      const { lines } = idaStyleLines(src.split('\n'), { _engine: 'js' });
+      const code = lines.join('\n');
+      const slot = `*(${displayType} *)stack_ptr`;
+      assert.ok(code.includes(`${slot} = ${value};`), code);
+      assert.ok(code.includes(`return ${slot};`), code);
+    }
+  });
+}

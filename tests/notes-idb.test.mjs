@@ -609,3 +609,22 @@ test('replaceStore(replace: true) writes new records before deleting stale keys 
 
   await backend.close();
 });
+
+test('#10217: guarded replacement never publishes half an import or clobbers a newer revision', async () => {
+  const { factory, stats } = createMockIndexedDB();
+  const backend = new NotesIdbBackend({ indexedDB:factory });
+  const id = 'guarded-import';
+  const { revision } = await backend.putDelta(id, 'names', '4', 'original');
+  const options = { replace:true, chunkSize:1, guard:() => true, expectedRevision:revision };
+  const snapshot = { names:{ 4:'incoming', 8:'more' } };
+  stats.failPutAfter = stats.puts + 1;
+  await assert.rejects(backend.replaceStore(id, snapshot, options), { code:'QUOTA_EXCEEDED' });
+  stats.failPutAfter = Infinity;
+  assert.deepEqual([...(await backend.loadStore(id)).entries.names], [['4', 'original']]);
+  await assert.rejects(backend.replaceStore(id, snapshot, { ...options, guard:() => false }));
+  assert.deepEqual([...(await backend.loadStore(id)).entries.names], [['4', 'original']]);
+  await backend.replaceStore(id, snapshot, options);
+  await assert.rejects(backend.replaceStore(id, {}, options));
+  assert.deepEqual([...(await backend.loadStore(id)).entries.names], [['4', 'incoming'], ['8', 'more']]);
+  await backend.close();
+});

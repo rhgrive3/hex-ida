@@ -20,6 +20,7 @@ if (!globalThis.localStorage) {
   };
 }
 
+import { PatchSet } from '../js/patch.js';
 import { NoteStore } from '../js/names.js';
 import { ProductWorkspace, applyWorkspaceProject, snapshotWorkspace } from '../js/workspace.js';
 
@@ -101,6 +102,49 @@ assert.equal((await importHexProject(new Blob([unicodeBytes]))).user.comments[0]
   assert.equal(store.comment(0x1000n), 'comment1');
   assert.equal(store.varName(0x1000n, 'v0'), 'var0');
   store.clear();
+}
+
+// REG-PATCH-SESSION-STATE: a disabled patch may span active bytes. A save,
+// a reload and rollback after failed persistence must all keep it parked.
+{
+  const notes = new NoteStore('test-patch-session');
+  const patches = new PatchSet();
+  const app = { notes, patches };
+  const meta = { addr: 0x100000000n, label: '有効', text: '行'.repeat(200), lines: ['A', 'B'], source: 'editor', reason: '確認' };
+  patches.add(0n, [1, 2, 3], [1, 2, 3], meta);
+  patches.addDisabled(1n, [2], [2], { ...meta, addr: meta.addr + 1n, label: '無効', lines: ['C'] });
+  const expected = patches.listAll();
+  const snapshot = snapshotWorkspace(app, { hash: 'test-patch-session' });
+  const project = parseHexProject(serializeHexProject(snapshot));
+  assert.deepEqual(project.user.patches.map(p => p.enabled), [true, false]);
+  patches.clear();
+  applyWorkspaceProject(app, project);
+  assert.deepEqual(patches.listAll(), expected);
+  assert.equal(patches.list().length, 1);
+  assert.throws(() => patches.setEnabled(1n, true), /overlaps/);
+
+  const [first, parked] = project.user.patches;
+  for (const invalid of [
+    [first, { ...parked, enabled: true }],
+    [first, parked, { ...parked, offset: 2n, enabled: true }],
+    [first, { ...parked, offset: 0n }],
+    [first, { ...parked, enabled: 'false' }],
+    [{ ...parked, before: [256] }],
+  ]) {
+    const bad = { ...project, user: { ...project.user, patches: invalid } };
+    assert.throws(() => serializeHexProject(bad), { code: 'HEX_PROJECT_INVALID_PATCH' });
+    assert.throws(() => applyWorkspaceProject(app, bad), { code: 'HEX_PROJECT_INVALID_PATCH' });
+    assert.deepEqual(patches.listAll(), expected);
+  }
+  const save = notes.save;
+  notes.save = () => false;
+  assert.throws(() => applyWorkspaceProject(app, createHexProject({})), /notes-save-failed/);
+  assert.deepEqual(patches.listAll(), expected);
+  notes.save = save;
+  patches.remove(0n);
+  assert.equal(patches.setEnabled(1n, true), true);
+  assert.equal(patches.list()[0].label, '無効');
+  notes.clear();
 }
 
 // Issues #2575 & #547 & #2615: Workspace project full roundtrip

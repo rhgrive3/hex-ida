@@ -232,3 +232,116 @@ test('xrefs does not invent continuation without a partial query-limited page', 
     assert.equal(wrapped.page.next, null);
   }
 });
+
+// REG-MACHO-DATA-XREF: a slot in a data table is a reference, never a
+// caller. Both query paths must page it together with code use sites.
+test('base and demand xrefs page table pointers separately from actual calls', async () => {
+  for (const demand of [false,true]) {
+    const scan = scanFor({calls:[0x1100n]});
+    const app = appForScan(scan,false);
+    app.backend.dataReferencesTo = async (target) => {
+      assert.equal(target,TARGET);
+      return { sites:[0x4000n], complete:true };
+    };
+    app.ensureProgram = async () => baseProgram(scan,false);
+    const api = demand ? installDemandDrivenAnalysis(app) : new AnalysisQueryAPI(createAppAnalysisQueryAdapter(app));
+    const snapshot = await api.snapshot();
+    const first = await api.xrefs(snapshot,TARGET,{offset:0,limit:1});
+    assert.equal(first.value[0].kind,'call');
+    assert.equal(first.page.next,1);
+    const second = await api.xrefs(snapshot,TARGET,{offset:1,limit:1});
+    assert.deepEqual(second.value,[{kind:'data-pointer',site:0x4000n,target:TARGET}]);
+    assert.equal(second.page.next,null);
+  }
+});
+
+// REG-CALLS-TABLE: the Calls card already knows its callers. A table
+// lookup must neither start another code scan nor lose sites behind calls.
+test('table-only xrefs page independently of the code index in both runtimes', async () => {
+  for (const demand of [false, true]) {
+    const scan = scanFor({ calls:[0x1100n] });
+    const app = appForScan(scan, false);
+    let scans = 0;
+    app.ensureProgram = async () => { scans++; return baseProgram(scan, false); };
+    app.backend.scanProgram = async () => { scans++; return scan; };
+    app.backend.dataReferencesTo = async (address, _slice, limit) => {
+      assert.equal(address, TARGET);
+      const sites = [0x4000n, 0x4010n];
+      return { sites:sites.slice(0, limit), complete:limit >= sites.length, queryLimited:limit < sites.length };
+    };
+    const api = demand ? installDemandDrivenAnalysis(app) : new AnalysisQueryAPI(createAppAnalysisQueryAdapter(app));
+    const snapshot = await api.snapshot();
+    const first = await api.xrefs(snapshot, TARGET, { dataPointersOnly:true, limit:1 });
+    assert.equal(scans, 0);
+    assert.deepEqual(first.value, [{ kind:'data-pointer', site:0x4000n, target:TARGET }]);
+    assert.equal(first.page.next, 1);
+    const second = await api.xrefs(snapshot, TARGET, { dataPointersOnly:true, offset:1, limit:1 });
+    assert.equal(scans, 0);
+    assert.deepEqual(second.value, [{ kind:'data-pointer', site:0x4010n, target:TARGET }]);
+    assert.equal(second.page.next, null);
+    const all = await api.xrefs(snapshot, TARGET, { limit:1 });
+    assert.equal(all.value[0].kind, 'call');
+    assert.equal(scans, 1);
+    app.backend.dataReferencesTo = () => null;
+    const unavailable = await api.xrefs(snapshot, TARGET, { dataPointersOnly:true, limit:5 });
+    assert.equal(unavailable.completeness, 'unsupported');
+    assert.equal(unavailable.status.reason, 'data-references-unavailable');
+    assert.deepEqual(unavailable.value, []);
+    assert.equal(scans, 1);
+  }
+});
+
+// PR #10217: the optional Mach-O pointer scan can fail after code sites were read.
+test('a failed pointer scan preserves partial code xrefs without hiding cancellation or stale snapshots', async () => {
+  for (const demand of [false, true]) {
+    const scan = scanFor({ calls:[0x1100n], refs:[0x1110n] });
+    const app = appForScan(scan, false);
+    app.ensureProgram = async () => baseProgram(scan, false);
+    app.backend.dataReferencesTo = async () => { throw new Error('AUTO_WASM_REQUIRED'); };
+    const api = demand ? installDemandDrivenAnalysis(app) : new AnalysisQueryAPI(createAppAnalysisQueryAdapter(app));
+    const snapshot = await api.snapshot();
+    const mixed = await api.xrefs(snapshot, TARGET);
+    assert.deepEqual(mixed.value.map(row => row.site), [0x1100n, 0x1110n]);
+    assert.equal(mixed.completeness, 'partial');
+    assert.equal(mixed.status.reason, 'data-references-unavailable');
+    const tables = await api.xrefs(snapshot, TARGET, { dataPointersOnly:true });
+    assert.equal(tables.completeness, 'unsupported');
+    assert.equal(tables.status.reason, 'data-references-failed');
+    assert.deepEqual(tables.value, []);
+    for (const name of ['AbortError', 'AnalysisSnapshotStaleError']) {
+      const error = Object.assign(new Error(name), { name });
+      app.backend.dataReferencesTo = async () => { throw error; };
+      for (const dataPointersOnly of [true, false]) {
+        await assert.rejects(api.xrefs(snapshot, TARGET, { dataPointersOnly }, { retryOnStale:false }), error);
+      }
+    }
+  }
+});
+
+// #10217: the Calls card can display a partial result, but a request that
+// explicitly requires WASM must receive the original structured engine error.
+test('only explicit automatic xrefs propagate a required-engine failure from the optional provider', async () => {
+  for (const demand of [false, true]) {
+    const scan = scanFor({ calls:[0x1100n] });
+    const app = appForScan(scan, false);
+    app.ensureProgram = async () => baseProgram(scan, false);
+    const error = Object.assign(new Error('Engine unavailable'), { code:'AUTO_WASM_REQUIRED' });
+    const api = demand ? installDemandDrivenAnalysis(app) : new AnalysisQueryAPI(createAppAnalysisQueryAdapter(app));
+    const snapshot = await api.snapshot();
+    const workerError = new Error('AUTO_WASM_REQUIRED: function_metadata');
+    for (const dataPointersOnly of [true, false]) {
+      const page = { dataPointersOnly };
+      app.backend.dataReferencesTo = async () => { throw workerError; };
+      await assert.rejects(api.xrefs(snapshot, TARGET, page, { autoWasm:true }),
+        e => e.code === 'AUTO_WASM_REQUIRED' && e.cause === workerError);
+      app.backend.dataReferencesTo = async () => { throw error; };
+      await assert.rejects(api.xrefs(snapshot, TARGET, page, { autoWasm:true }), e => e === error);
+      for (const options of [{}, { autoWasm:false }]) {
+        const result = await api.xrefs(snapshot, TARGET, page, options);
+        assert.equal(result.completeness, dataPointersOnly ? 'unsupported' : 'partial');
+        assert.equal(result.status.reason, dataPointersOnly ? 'data-references-failed' : 'data-references-unavailable');
+        assert.deepEqual(result.value.map(row => row.site), dataPointersOnly ? [] : [0x1100n]);
+      }
+    }
+  }
+});

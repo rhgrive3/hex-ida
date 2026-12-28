@@ -124,7 +124,7 @@ async function handleTask(msg) {
   let result;
   if (t === 'scanStage1') {
     result = await globalThis.HexScanCore.scanStage1Chunk({
-      bridge, autoWasm:msg.autoWasm,
+      bridge, autoWasm:msg.autoWasm, background:msg.background,
       file: msg.file,
       region: msg.region,
       chunkStart: msg.chunkStart,
@@ -136,7 +136,7 @@ async function handleTask(msg) {
     });
   } else if (t === 'scanProgramChunk') {
     result = await globalThis.HexScanCore.scanProgramChunk({
-      bridge, autoWasm:msg.autoWasm,
+      bridge, autoWasm:msg.autoWasm, background:msg.background,
       file: msg.file,
       region: msg.region,
       chunkStart: msg.chunkStart,
@@ -176,6 +176,7 @@ async function handleTask(msg) {
   }
   self.postMessage({ t: 'res', id, epoch, requestId, ok: true, result }, transfer);
   } finally {
+    if (msg.background) globalThis.HexScanCore.setIndexPaused(false);
     if (jobEntry != null) {
       const bucket = activeJobsById.get(id);
       if (bucket) {
@@ -190,6 +191,10 @@ self.onmessage = function onScanWorkerMessage(event) {
   const msg = event && event.data;
   if (!msg || typeof msg !== 'object') return;
 
+  if (msg.t === 'indexPriority') {
+    if (activeJobsById.has(msg.id)) globalThis.HexScanCore.setIndexPaused(msg.paused === true);
+    return;
+  }
   if (msg.t === 'cancel') {
     if (msg.id != null) {
       const bucket = activeJobsById.get(msg.id);
@@ -215,6 +220,7 @@ self.onmessage = function onScanWorkerMessage(event) {
       pruneCancelledRequestsBefore(currentEpoch);
     }
     notifyWasmCancellation();
+    globalThis.HexScanCore?.wakeIndex?.();
     return;
   }
 

@@ -1,4 +1,5 @@
 #include "user_context.hpp"
+#include "../analysis/objc_selector.hpp"
 
 namespace hex {
 namespace decompiler {
@@ -236,6 +237,7 @@ inline HexStatus ensure_table_capacity(
 }  // namespace
 
 void UserDecompileContext::reset() {
+  selref_count = objc_slot_count = 0u;
   func_name_len = 0u;
   ret_type_len = 0u;
   func_name[0] = '\0';
@@ -1011,6 +1013,48 @@ const CallProtoEntry* lookup_call_proto(uint64_t addr) {
 }  // namespace hex
 
 extern "C" {
+
+// REG-SELREF (test_objc_dispatch_display_native): accept complete, unique
+// 8-byte slot addresses only. Never expose a partial or stale batch.
+HEX_WASM_EXPORT("hex_engine_user_ctx_set_objc_slots")
+HexStatus hex_engine_user_ctx_set_objc_slots(const uint8_t* records, uint32_t bytes, uint32_t selectors) {
+  auto& ctx = hex::decompiler::get_user_decompile_context();
+  ctx.selref_count = ctx.objc_slot_count = 0;
+  constexpr uint32_t stride = 8u + sizeof(ctx.objc_slots[0].name);
+  if ((!records && bytes) || bytes % stride || bytes / stride > HEX_MAX_OBJC_SLOTS ||
+      selectors > bytes / stride)
+    return HEX_ERR_INVALID_ARG;
+  for (uint32_t i = 0; i < bytes / stride; ++i) {
+    auto& r = ctx.objc_slots[i];
+    const auto* p = records + stride * i;
+    r.address = 0;
+    for (unsigned b = 0; b < 8; ++b) r.address |= uint64_t(p[b]) << (8u * b);
+    if (!r.address || (r.address & 7u)) return HEX_ERR_INVALID_ARG;
+    for (uint32_t j = 0; j < i; ++j)
+      if (ctx.objc_slots[j].address == r.address) return HEX_ERR_INVALID_ARG;
+    r.len = 0;
+    while (r.len < sizeof(r.name) && p[8u + r.len]) {
+      r.name[r.len] = static_cast<char>(p[8u + r.len]);
+      ++r.len;
+    }
+    if (r.len == sizeof(r.name)) return HEX_ERR_INVALID_ARG;
+    if (i < selectors) {
+      if (!hex::objc::valid_selector(r.name, r.len)) return HEX_ERR_INVALID_ARG;
+    } else {
+      // REG-CFSTRING-OPERAND: never let a literal close a comment or
+      // introduce a line break (test_objc_dispatch_display_native).
+      for (uint32_t j = 0; j < r.len; ++j) {
+        const unsigned char ch = r.name[j];
+        if (ch < 32 || ch >= 127 || (j && r.name[j - 1u] == '*' && ch == '/'))
+          return HEX_ERR_INVALID_ARG;
+      }
+    }
+    r.name[r.len] = 0;
+  }
+  ctx.selref_count = selectors;
+  ctx.objc_slot_count = bytes / stride;
+  return HEX_OK;
+}
 
 HEX_WASM_EXPORT("hex_engine_user_ctx_reset")
 void hex_engine_user_ctx_reset(void) {

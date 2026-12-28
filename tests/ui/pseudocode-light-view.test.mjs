@@ -141,6 +141,29 @@ test('preludeLength counts every line before the signature, including an _Aligna
   assert.equal(preludeLength(plain), 3);
 });
 
+test('REG-LIGHTNINGCSS-STYLE: string refreshes keep a budgeted view out of the style pass', () => {
+  const restore = installFakeDom();
+  try {
+    const lines = [
+      { kind:'sig', indent:0, text:'void f(void)' }, { kind:'stmt', indent:0, text:'{' },
+      { kind:'stmt', indent:1, text:'puts(&global_1027620F0);' }, { kind:'stmt', indent:0, text:'}' },
+    ];
+    const pseudocode = lines.map(lineText).join('\n');
+    for (const idaStyle of [true, false]) {
+      const view = createDecompilerProvenanceView({ value:{ pseudocode, lines } }, { idaStyle, lineNotes:false });
+      let lookups = 0;
+      for (const literal of ['first', 'refreshed']) {
+        view.setStringAt(() => { lookups++; return literal; });
+        if (idaStyle) assert.ok(view.code.textContent.includes(literal));
+        else assert.equal(view.code.textContent, pseudocode);
+        assert.equal(view.getCompilableText(), pseudocode);
+      }
+      assert.equal(lookups > 0, idaStyle);
+      view.destroy();
+    }
+  } finally { restore(); }
+});
+
 test('folded preamble is one text node per line, gets tokens and links only when unfolded, text unchanged', () => {
   const restore = installFakeDom();
   try {
@@ -371,7 +394,9 @@ test('JS-style reading is reversible, keeps source rows and never links a synthe
       { kind: 'stmt', indent: 1, text: '*/' },
       { kind: 'stmt', indent: 1, text: 'return readUint32(value);' }, BODY.at(-1)];
     const raw = lines.map(lineText).join('\n');
+    let patchAddress = null;
     const view = createDecompilerProvenanceView({ value: { pseudocode: raw, lines } }, {
+      isPatched: address => address === patchAddress,
       text: ja => ja, hostViewMenu: true, cleanView: false, idaStyle: false, lineNotes: false,
       resolveCallee: name => name === 'readUint32' ? 4096n : null, onOpenCallee() {},
     });
@@ -392,6 +417,18 @@ test('JS-style reading is reversible, keeps source rows and never links a synthe
     assert.match(view.code.textContent, /memory\.writeUint32\(a1, 0\);/);
     assert.match(view.code.textContent, /return \*a1;/);
     assert.equal(rows[PRELUDE.length + 2].dataset.originalC, lineText(lines[PRELUDE.length + 2]));
+    // PR #10217: refreshing an edited patch set must restore the C tooltip.
+    const decl = rows[PRELUDE.length + 2];
+    const originalTitle = decl.title;
+    assert.ok(originalTitle.includes('uint32_t'));
+    patchAddress = 4096n;
+    view.refreshPatchMarks();
+    assert.ok(decl.classList.contains('patched'));
+    assert.notEqual(decl.title, originalTitle);
+    patchAddress = null;
+    view.refreshPatchMarks();
+    assert.equal(decl.classList.contains('patched'), false);
+    assert.equal(decl.title, originalTitle);
     assert.equal(view.code.querySelectorAll('.tok-fn-link').length, 1);
     assert.equal(view.getCompilableText(), raw);
     view.setStringAt(() => null);
@@ -438,6 +475,141 @@ test('a class reference reads as the class and opens its slot', () => {
     const link = view.code.querySelector('.tok-str-link');
     link.dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
     assert.deepEqual(opened, [[string, '"hi there"']]);
+    view.destroy();
+  } finally { restore(); }
+});
+
+test('#10201 folds only a contiguous run of ten or more top-of-body declarations', async () => {
+  const restore = installFakeDom();
+  try {
+    const { codeElementHasIdentifier } = await import('../../js/ui/decompiler-provenance.js');
+    const header = { kind: 'sig', text: 'int f(void)' };
+    const brace = { kind: 'ctrl', text: '{' };
+    const locals = Array.from({ length: 10 }, (_, i) => ({ kind: 'decl', indent: 1, text: `int local_${i};` }));
+    const stmt = { kind: 'stmt', text: 'work();' };
+    const render = lines => createDecompilerProvenanceView({ value: { lines } }, {
+      cleanView: false, idaStyle: false, lineNotes: false,
+      userVarNames: () => new Map([['local_1', 'renamed'], ['local_2', 'local_9']]),
+    });
+    for (const lines of [
+      [...locals, header, brace, stmt],
+      [header, brace, ...locals.slice(1), stmt, ...locals],
+      [header, brace, stmt, brace, ...locals],
+      [header, ...locals],
+    ]) {
+      const view = render(lines);
+      assert.equal(view.code.querySelector('.ui-decl-fold'), null);
+      assert.equal(view.code.querySelectorAll('.is-decl').length, lines.filter(l => l.kind === 'decl').length);
+      view.destroy();
+    }
+    for (const head of [[header, brace], [{ ...header, text: 'int f(void) {' }]]) {
+      const view = render([...head, ...locals, stmt, { kind: 'decl', text: 'int later;' }]);
+      const group = view.code.querySelector('.ui-local-decls');
+      const toggle = view.code.querySelector('.ui-decl-fold');
+      assert.equal(group.hidden, true);
+      assert.equal(group.children.length, 10);
+      assert.equal(view.code.querySelectorAll('.is-decl').length, 11);
+      assert.equal(toggle.getAttribute('aria-controls'), group.id);
+      assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+      assert.equal(codeElementHasIdentifier(view.code, 'renamed'), true);
+      assert.equal(codeElementHasIdentifier(view.code, 'local_1'), false);
+      assert.equal(codeElementHasIdentifier(view.code, 'local_2'), true, 'rename to an existing local was rejected');
+      assert.equal(codeElementHasIdentifier(view.code, 'local_9'), true);
+      assert.equal(view.code.textContent, view.getCompilableText());
+      toggle.click();
+      assert.equal(group.hidden, false);
+      assert.equal(view.code.textContent, view.getCompilableText());
+      view.destroy();
+    }
+  } finally { restore(); }
+});
+
+test('#10215 a visible helper cannot take the target function comment or locals fold', () => {
+  const restore = installFakeDom();
+  try {
+    // As in prelude-fold.test.mjs, a multi-line static helper stays visible.
+    const helper = ['static int sub_710(void)', '{', 'return 0;', '}'].map(text => ({ kind: 'decl', text }));
+    const locals = Array.from({ length: 10 }, (_, i) => ({ kind: 'decl', indent: 1, text: `int local_${i};` }));
+    for (const [header, brace] of [
+      [{ kind: 'sig', text: 'int target(void)' }, { kind: 'ctrl', text: '{' }],
+      [{ kind: 'decl', text: '/* unresolved GP/FP return */ int target(void)' }, { kind: 'sig', text: '{' }],
+      [{ kind: 'stmt', text: '- (BOOL)openURL:(NSURL *)url' }, { kind: 'ctrl', text: '{' }],
+      [{ kind: 'stmt', text: 'int target(void)' }, { kind: 'ctrl', text: '{' }],
+    ]) {
+      const lines = [...helper, header, brace, ...locals, { kind: 'stmt', text: 'return sub_710();' }, { kind: 'ctrl', text: '}' }];
+      const view = createDecompilerProvenanceView({ value: { lines } }, {
+        cleanView: false, idaStyle: false, lineNotes: false, functionComment: 'Target note',
+      });
+      const { code } = view;
+      assert.deepEqual(code.querySelectorAll('.is-sig').map(row => row.textContent.trim()), [header.text]);
+      assert.ok(code.textContent.includes('// Target note\n' + header.text));
+      assert.equal(code.querySelector('.prelude'), null);
+      const group = code.querySelector('.ui-local-decls');
+      assert.equal(group.hidden, true);
+      assert.deepEqual(group.children.map(row => row.textContent.trim()), locals.map(line => line.text));
+      view.destroy();
+    }
+  } finally { restore(); }
+});
+
+test('#10215 untagged static C keeps its own note and locals unless a later definition follows', () => {
+  const restore = installFakeDom();
+  try {
+    const locals = Array.from({ length: 10 }, (_, i) => ({ kind: 'decl', indent: 1, text: `int temp_${i};` }));
+    const body = [
+      ...locals,
+      ...['puts("}");', '/* }', 'int fake(void) {', '*/', 'if (ready()) {', 'return 1;', '}', 'return 0;', '}']
+        .map(text => ({ kind: 'stmt', text })),
+    ];
+    const helper = [{ kind: 'stmt', text: 'static int helper(void) {' }, ...body];
+    const target = [{ kind: 'stmt', text: 'static int target(void) {' }, ...body];
+    for (const prefix of [[], helper]) {
+      const view = createDecompilerProvenanceView({ value: { lines: [...prefix, ...target] } }, {
+        cleanView: false, idaStyle: false, lineNotes: false, functionComment: 'Target note',
+      });
+      const { code } = view;
+      assert.deepEqual(code.querySelectorAll('.is-sig').map(row => row.textContent.trim()), [target[0].text]);
+      assert.ok(code.textContent.includes('// Target note\n' + target[0].text));
+      const group = code.querySelector('.ui-local-decls');
+      assert.equal(group.hidden, true);
+      assert.equal(group.children.length, locals.length);
+      assert.ok(code.children.indexOf(group) > code.children.indexOf(code.querySelector('.is-sig')));
+      view.destroy();
+    }
+  } finally { restore(); }
+});
+
+test('#10201 a goal jump opens a declaration in a later render chunk without losing its row', async () => {
+  const restore = installFakeDom();
+  try {
+    const lines = [
+      { kind: 'decl', text: '/* unresolved GP/FP return */ int sub_10056AB64(void)' },
+      { kind: 'sig', text: '{' },
+      ...Array.from({ length: 180 }, (_, i) => ({ kind: 'decl', indent: 1, text: `int phi_${i};` })),
+      { kind: 'stmt', text: 'return 1;' },
+    ];
+    lines[170] = { kind: 'decl', indent: 1, text: 'int phi_168 = read();', source: { addresses: [0x1234n] } };
+    let jump, scrolled;
+    const view = createDecompilerProvenanceView({ value: { lines } }, {
+      cleanView: false, idaStyle: false, lineNotes: false,
+      prepareLineHighlights(_lines, jumpToFirst) {
+        jump = jumpToFirst;
+        return { indices: [181], apply(row) { row.scrollIntoView = () => { scrolled = row; }; } };
+      },
+    });
+    assert.equal(view.code.querySelectorAll('.is-sig').length, 1);
+    assert.match(view.code.querySelector('.is-sig').textContent, /sub_10056AB64/);
+    assert.equal(view.code.querySelector('.ui-local-decls').hidden, true);
+    jump();
+    await settle(() => scrolled);
+    assert.match(scrolled.textContent, /phi_179/);
+    assert.equal(view.code.querySelector('.ui-local-decls').hidden, false);
+    assert.equal(view.code.querySelector('.ui-decl-fold').getAttribute('aria-expanded'), 'true');
+    view.code.querySelector('.ui-decl-fold').click();
+    assert.equal(view.lookupAddress(0x1234n), true);
+    assert.equal(view.code.querySelector('.ui-local-decls').hidden, false);
+    assert.match(view.code.querySelector('.selected').textContent, /phi_168/);
+    assert.equal(view.code.textContent, view.getCompilableText());
     view.destroy();
   } finally { restore(); }
 });

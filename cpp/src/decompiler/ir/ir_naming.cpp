@@ -145,11 +145,13 @@ static inline bool is_v_digit_name(const char* s, uint32_t len) {
 }
 
 static bool is_name_used_in_scope(
-    const IrNameTable& table, const char* cand, uint32_t cand_len) {
+    const IrNameTable& table, const char* cand, uint32_t cand_len,
+    const IrVarNameEntry* exclude = nullptr) {
   if (table.func_name_len > 0u && str_eq(table.func_name, table.func_name_len, cand, cand_len)) {
     return true;
   }
   for (uint32_t i = 0u; i < table.var_count; ++i) {
+    if (&table.vars[i] == exclude) continue;
     if (str_eq(table.vars[i].final_name, table.vars[i].final_name_len, cand, cand_len)) {
       return true;
     }
@@ -241,7 +243,9 @@ static uint32_t resolve_unique_ident(
     uint32_t raw_len,
     char* out_buf,
     uint32_t out_cap,
-    bool* out_had_collision) {
+    bool* out_had_collision,
+    const char* reserved_type = nullptr,
+    const IrVarNameEntry* exclude = nullptr) {
   if (out_had_collision) *out_had_collision = false;
   char clean[kIrNameCap];
   uint32_t clean_len = sanitize_identifier(raw_cand, raw_len, clean, kIrNameCap);
@@ -251,8 +255,9 @@ static uint32_t resolve_unique_ident(
     clean_len = 1u;
   }
 
-  if (!is_reserved_c_cpp_keyword(clean, clean_len) &&
-      !is_name_used_in_scope(table, clean, clean_len)) {
+  if (!(reserved_type && str_eq_c(clean, clean_len, reserved_type)) &&
+      !is_reserved_c_cpp_keyword(clean, clean_len) &&
+      !is_name_used_in_scope(table, clean, clean_len, exclude)) {
     return copy_str(out_buf, out_cap, clean, clean_len);
   }
 
@@ -271,7 +276,7 @@ static uint32_t resolve_unique_ident(
     trial[pos] = '\0';
 
     if (!is_reserved_c_cpp_keyword(trial, pos) &&
-        !is_name_used_in_scope(table, trial, pos)) {
+        !is_name_used_in_scope(table, trial, pos, exclude)) {
       return copy_str(out_buf, out_cap, trial, pos);
     }
   }
@@ -348,6 +353,26 @@ uint32_t sanitize_identifier(const char* src, uint32_t src_len, char* dst, uint3
   }
   dst[pos] = '\0';
   return pos;
+}
+
+uint32_t resolve_void_imp_names(IrNameTable& table, IrVarNameEntry& receiver,
+    const hex::decompiler::UserDecompileContext& ctx, char (&selector)[kIrNameCap]) {
+  // #10212 (test_objc_dispatch_display_native, void_aliases): X1 has no
+  // SSA entry for "ldr x0, [x0, #8]; ret". Resolve its explicit a2 name
+  // before _cmd, just as the existing physical a1 name wins over self.
+  const char* cmd = ctx.lookup_var_rename("a2");
+  if (!cmd) cmd = ctx.lookup_var_rename("_cmd");
+  if (receiver.renamed_by_user && !cmd) return 0u;
+
+  const char* self = receiver.renamed_by_user ? receiver.final_name : ctx.lookup_var_rename("self");
+  // Leave the default receiver as a1 if the selector explicitly owns self.
+  if (!self) self = cmd && str_eq_c(cmd, cstr_len(cmd), "self") ? "a1" : "self";
+  // #10212 (void_aliases): self -> a1 may reuse the receiver's own
+  // binding. Still reserve every other variable and the selector type.
+  receiver.final_name_len = static_cast<uint16_t>(resolve_unique_ident(
+      table, self, cstr_len(self), receiver.final_name, kIrNameCap, nullptr, "SEL", &receiver));
+  if (!cmd) cmd = "_cmd";
+  return resolve_unique_ident(table, cmd, cstr_len(cmd), selector, kIrNameCap, nullptr);
 }
 
 void assign_ir_names(
@@ -498,6 +523,33 @@ void assign_ir_names(
     param_insts[j] = cur;
   }
 
+  // #10212 (test_objc_alias_priority): a later explicit a3 -> self
+  // or a local -> _cmd wins over synthesis. Compare sanitized spellings
+  // before assigning the first parameter, independent of definition order.
+  auto reserved_alias = [&](const char* alias) {
+    auto matches = [&](const char* name, uint32_t len) {
+      char clean[kIrNameCap];
+      return len == 4u && sanitize_identifier(name, len, clean, kIrNameCap) == 4u &&
+          str_eq(clean, 4u, alias, 4u);
+    };
+    if (user_ctx && user_ctx->var_renames)
+      for (uint32_t i = 0; i < user_ctx->var_rename_count; ++i) {
+        const auto& v = user_ctx->var_renames[i];
+        if (matches(v.new_name, v.new_len)) return true;
+      }
+    if (til_syms && til_syms->param_names)
+      for (uint32_t i = 0; i < til_syms->param_name_count; ++i) {
+        const auto& v = til_syms->param_names[i];
+        if (matches(v.name, v.name_len)) return true;
+      }
+    if (til_syms && til_syms->local_names)
+      for (uint32_t i = 0; i < til_syms->local_name_count; ++i) {
+        const auto& v = til_syms->local_names[i];
+        if (matches(v.name, v.name_len)) return true;
+      }
+    return false;
+  };
+
   // 3. Name parameters (a1..aN or swift_self/swift_error/swift_async).
   // HEX-AUD-025: Track whether any non-default name starts with "v<digit>".
   // When false, monotonically increasing default local names v1..vN cannot
@@ -577,6 +629,15 @@ void assign_ir_names(
       }
     }
 
+    // REG-OBJC-DISPATCH: use the ABI slot before bracket expressions are
+    // rendered. Explicit names still win (test_objc_dispatch_display_native).
+    if (cfg.objc_method && !user_ren && !entry.named_by_til && ins.slot <= kSlotX0 + 1u) {
+      const char* alias = ins.slot == kSlotX0 ? "self" : "_cmd";
+      if (!reserved_alias(alias)) {
+        cand = alias;
+        cand_len = 4u;
+      }
+    }
     // #10090: only a proven receiver may be spelled 'this' in the
     // display. A user rename takes precedence and ordinary C++ keywords
     // remain reserved. See test_ir_decompile_e2e_native.cpp.

@@ -8,6 +8,8 @@
 #include "decompiler/c_emitter.hpp"
 #include "decompiler/ir/c_ast.hpp"
 
+namespace hex::decompiler { struct UserDecompileContext; }
+
 namespace hex::decompiler::ir {
 
 // #10016 (1512), test_guarded_gp_tags. Indexed by the ABI table's site
@@ -44,6 +46,8 @@ struct CPrinterOptions {
   // true: fail closed (declaration_conflict) on unproven signed narrow int->ptr assignments.
   bool strict_int_to_ptr = false;
   bool compact_zero_tests = false;
+  bool group_scalar_locals = false;
+  const UserDecompileContext* objc_slots = nullptr;
   bool ambiguous_return = false;
   bool forward_stack_receiver = false;  // Materialize X20 at the original SP.
   bool forward_joined_result = false;  // Restore the last BL result after C cleanup.

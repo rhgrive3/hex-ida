@@ -542,6 +542,11 @@ export class SymbolIndex {
     if (!isCanonicalAddress(addr)) return null;
     const mine = this.renames.size ? this.renames.get(addr.toString()) : null;
     if (mine) return { name: mine, addr, kind: SYM_DEFINED, mine: true };
+    return this.originalExact(addr);
+  }
+
+  originalExact(addr) {
+    if (!isCanonicalAddress(addr)) return null;
     const i = this[nativeIndex] ? this[nativeIndex].exactRows(this.addrs).get(addr) ?? -1 : this._floor(this.addrs, addr);
     if (i < 0 || this.addrs[i] !== addr) return null;
     return { name: this.names[i], addr: this.addrs[i], kind: this.kinds[i] };

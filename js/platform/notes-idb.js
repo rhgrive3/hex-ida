@@ -415,10 +415,10 @@ export class NotesIdbBackend {
    *
    * @param {string} storeId
    * @param {object} snapshot
-   * @param {{ chunkSize?: number, replace?: boolean }} [options]
+   * @param {{ chunkSize?: number, replace?: boolean, guard?: () => boolean, expectedRevision?: number }} [options]
    * @returns {Promise<{ revision: number }>}
    */
-  replaceStore(storeId, snapshot = {}, { chunkSize = DEFAULT_CHUNK_SIZE, replace = false } = {}) {
+  replaceStore(storeId, snapshot = {}, { chunkSize = DEFAULT_CHUNK_SIZE, replace = false, guard, expectedRevision } = {}) {
     const id = normalizeStoreId(storeId);
     const batchSize = normalizeChunkSize(chunkSize);
 
@@ -502,6 +502,46 @@ export class NotesIdbBackend {
             }
           }
 
+          const nextMeta = {
+            storeId: id,
+            revision: nextRevision,
+            generation: snapshot?.generation ?? existingMeta?.generation ?? '',
+            structs: Array.isArray(snapshot?.structs)
+              ? snapshot.structs
+              : (Array.isArray(existingMeta?.structs) ? existingMeta.structs : []),
+            cleared: Boolean(snapshot?.cleared),
+            updatedAt: ts,
+            migratedFromLocalStorage: snapshot?.migratedFromLocalStorage != null
+              ? Boolean(snapshot.migratedFromLocalStorage)
+              : Boolean(existingMeta?.migratedFromLocalStorage),
+          };
+
+          // #10217 (notes-idb.test.mjs): writing an existing key in one
+          // chunk and failing in the next leaves half an import. Guarded
+          // replacements commit data, removals and metadata together.
+          if (guard) {
+            const tx = db.transaction([NOTES_STORE_META, NOTES_STORE_ENTRIES], 'readwrite');
+            const done = txDone(tx);
+            try {
+              const meta = tx.objectStore(NOTES_STORE_META);
+              const latest = await requestToPromise(meta.get(id));
+              if (!guard() || currentRev !== expectedRevision || (latest?.revision ?? 0) !== currentRev) {
+                throw new Error('delta-preview-changed');
+              }
+              const entries = tx.objectStore(NOTES_STORE_ENTRIES);
+              for (const rec of toWrite) entries.put(rec);
+              for (const key of staleKeys) entries.delete(key);
+              meta.put(nextMeta);
+            } catch (error) {
+              try { tx.abort?.(); } catch { recordFallback('notes-idb:replace-abort-failed'); }
+              // Wait for rollback without masking the original write or guard error.
+              await Promise.allSettled([done]);
+              throw error;
+            }
+            await done;
+            return { revision: nextRevision };
+          }
+
           // Write replacement records in chunks first so existing data stays intact
           // if a QuotaExceededError aborts mid-write.
           for (let i = 0; i < toWrite.length; i += batchSize) {
@@ -523,19 +563,7 @@ export class NotesIdbBackend {
 
           // Commit metadata after all entry chunks succeed.
           const metaTx = db.transaction([NOTES_STORE_META], 'readwrite');
-          metaTx.objectStore(NOTES_STORE_META).put({
-            storeId: id,
-            revision: nextRevision,
-            generation: snapshot?.generation ?? existingMeta?.generation ?? '',
-            structs: Array.isArray(snapshot?.structs)
-              ? snapshot.structs
-              : (Array.isArray(existingMeta?.structs) ? existingMeta.structs : []),
-            cleared: Boolean(snapshot?.cleared),
-            updatedAt: ts,
-            migratedFromLocalStorage: snapshot?.migratedFromLocalStorage != null
-              ? Boolean(snapshot.migratedFromLocalStorage)
-              : Boolean(existingMeta?.migratedFromLocalStorage),
-          });
+          metaTx.objectStore(NOTES_STORE_META).put(nextMeta);
           await txDone(metaTx);
 
           return { revision: nextRevision };

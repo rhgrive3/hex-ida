@@ -340,6 +340,7 @@ async function main() {
             `#include "${vendoredHeader.replaceAll('\\', '/')}"\n`);
         }
         for (const [unit, flags] of [
+          ['call_abi_table_wasm.cpp', []],
           ['llvm_demangle_wasm.cpp', [`-I${llvmHeaders}`, '-DHEX_HAS_MSVC_DEMANGLE=1']],
           ['msvc_demangle_wasm.cpp', [`-I${msvcHeaders}`, '-fno-builtin']],
         ]) {
@@ -356,7 +357,8 @@ async function main() {
       // PR #9993 B7/43 exercises the real stage export in the recovery
       // contract test. Keep WASM entrypoint units out of the generic archive.
       // REG-IDA-UNIT needs the same signature/declaration parser as WASM.
-      const idaUnits = name === 'test_wasm_batch_native' ? ['ida_passes_wasm.cpp', 'ida_style_prep.cpp']
+      const idaUnits = name === 'test_demangler_engine_native' ? ['clean_view_wasm.cpp']
+        : name === 'test_wasm_batch_native' ? ['ida_passes_wasm.cpp', 'ida_style_prep.cpp']
         : name === 'test_pr9993_recovery_contracts_native' ? ['ida_stages_wasm.cpp']
         : name === 'test_part3_c7_native' ? [
           'ida_structure_common.cpp', 'ida_structure_loops_a.cpp', 'ida_structure_loops_b.cpp',

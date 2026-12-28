@@ -348,7 +348,7 @@ export function unitPlanWasm(records,lines,options) {
 }
 
 // REG-IDA-LIFT-DECISION. Keep the original spelling in JS. Only a boolean
-// crosses back, so a rejected or obsolete engine cannot silently say "no".
+// or an explicit work-budget refusal crosses back. Rejection remains null.
 export function liftHintWasm(lines,stackOnly,options) {
   return textHint(lines,stackOnly?18:17,options);
 }
@@ -374,6 +374,7 @@ function textHint(lines,op,options) {
     data.fill(0,0,12*n);
     data.set(input,12*n);
     const decision=run(ptr,size,n,input.length,op);
+    if (op===17 && decision===2) return 'work-budget';
     if (op===22) return Number.isInteger(decision) && decision>=0 && decision<n ? decision : null;
     return decision===0?false:decision===1?true:null;
   });
