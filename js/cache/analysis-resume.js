@@ -131,8 +131,9 @@ export function captureAppAnalysisState(app, fields = null) {
   // REG-RESUME-LIVE-REPORT (analysis-resume-persistence.test.mjs). A report
   // with a folder tree carries functions, which storage rejects only after
   // copying everything before them: seconds on a 46 MB binary, and then the
-  // whole checkpoint is lost. Leave the field out and save the rest.
-  if (has('autoReport') && !hasLiveTree(app?.autoReport)) out.autoReport = app?.autoReport ?? null;
+  // whole checkpoint is lost. Clear it explicitly so a newer save does not
+  // leave a previous report paired with a newer lastGoal.
+  if (has('autoReport')) out.autoReport = hasLiveTree(app?.autoReport) ? null : (app?.autoReport ?? null);
   if (has('lastGoal')) out.lastGoal = app?.lastGoal ?? null;
   return out;
 }

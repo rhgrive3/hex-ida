@@ -1530,7 +1530,8 @@ function definitionMayOverrideCandidate(ir, definition, candidateDefinition) {
 // a rival dropped the return value, so "while (x > 7) x -= 7; return x;" was
 // printed with "return 0;".
 function reachesWithoutBlock(ir, from, to, avoided) {
-  const seen = new Set([from]);
+  if (from === avoided) return false;
+  const seen = from === to ? new Set() : new Set([from]);
   const stack = [from];
   while (stack.length) {
     for (const next of ir.blocks?.[stack.pop()]?.succ || []) {
@@ -1616,7 +1617,13 @@ export function reachingRegisterValue(ir, atInst, reg, optsOrIsAArch64 = undefin
     if (v === best || canonicalRegister(v.reg, isAArch64) !== canonReg || !v.def) continue;
     if (bestRoot && stripCopyChain(v) === bestRoot) continue;
     const d = v.def;
-    if (d === atInst || !definitionCanReachUse(ir, d, atInst)) continue;
+    if (d === atInst) continue;
+    if (d.block === atInst.block && !sameBlockPrecedes(ir, d, atInst)) {
+      if ((candidateDefinition == null || d.block !== candidateDefinition.block)
+        && reachesWithoutBlock(ir, d.block, atInst.block, candidateDefinition?.block ?? -1)) return null;
+      continue;
+    }
+    if (!definitionCanReachUse(ir, d, atInst)) continue;
     if (definitionMayOverrideCandidate(ir, d, candidateDefinition)
       && (candidateDefinition == null || d.block === candidateDefinition.block
         || reachesWithoutBlock(ir, d.block, atInst.block, candidateDefinition.block))) return null;

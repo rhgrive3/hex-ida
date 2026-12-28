@@ -334,3 +334,43 @@ test('REG-ENRICHMENT-RMW-SCAN: classifying a whole file never scans the read-mod
   }
   assert.ok(reads <= 3000, `${reads} reads: the hits are sorted once, not per function`);
 });
+
+test('last consumer abort stops libraryIndexFor without processing remaining chunks', async () => {
+  const TOTAL = 32768;
+  const funcs = Array.from({ length: TOTAL }, (_, i) => BigInt(0x10000 + i * 4));
+  let processed = 0;
+  const app = fakeApp({ names: {} });
+  app.symbols.funcs = funcs;
+  const ctrl1 = new AbortController();
+  const ctrl2 = new AbortController();
+  app.symbols.nameAt = () => {
+    processed += 1;
+    if (processed === 100) ctrl1.abort();
+    if (processed === 200) ctrl2.abort();
+    return 'sub_1000';
+  };
+  const p1 = libraryIndexFor(app, { signal: ctrl1.signal });
+  const p2 = libraryIndexFor(app, { signal: ctrl2.signal });
+  await assert.rejects(p1, { name: 'AbortError' });
+  await assert.rejects(p2, { name: 'AbortError' });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(processed, 4096, 'producer must stop at the first yield boundary once no consumers remain');
+});
+
+test('aborting outer observer propagates to restarted child scan via childController', async () => {
+  const TOTAL = 9000;
+  const funcs = Array.from({ length: TOTAL }, (_, i) => BigInt(0x10000 + i * 4));
+  let processed = 0;
+  const app = fakeApp({ names: {} });
+  app.symbols.funcs = funcs;
+  const ctrl = new AbortController();
+  app.symbols.nameAt = () => {
+    processed += 1;
+    if (processed === 100) app.symbols.gen += 1; // trigger isStale() -> restart() at 4096
+    if (processed === 4200) ctrl.abort(); // abort during restarted child scan
+    return 'sub_1000';
+  };
+  await assert.rejects(libraryIndexFor(app, { signal: ctrl.signal }), { name: 'AbortError' });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(processed, 8192, 'restarted child scan must stop at its first yield boundary on outer abort');
+});

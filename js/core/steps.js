@@ -54,19 +54,23 @@ export async function nextTurn() {
  */
 export async function paceSteps(steps, { isCancelled = () => false, budgetMs = 12 } = {}) {
   const turns = createTurnQueue();
+  const cancelSteps = () => {
+    try { steps.return(/** @type {any} */ (undefined)); } catch { /* ignore cleanup error on cancel */ }
+    return { cancelled:true, value:null };
+  };
   try {
     // clock-ok: decides only when to yield, never what is computed
     let began = performance.now();
     for (;;) {
+      if (isCancelled()) return cancelSteps();
       const step = steps.next();
-      if (step.done) return { cancelled:false, value:step.value };
+      if (step.done) {
+        return isCancelled() ? { cancelled:true, value:null } : { cancelled:false, value:step.value };
+      }
       // clock-ok: decides only when to yield, never what is computed
       if (performance.now() - began < budgetMs) continue;
       await turns.wait();
-      if (isCancelled()) {
-        steps.return(/** @type {any} */ (undefined));
-        return { cancelled:true, value:null };
-      }
+      if (isCancelled()) return cancelSteps();
       // clock-ok: decides only when to yield, never what is computed
       began = performance.now();
     }

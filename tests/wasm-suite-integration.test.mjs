@@ -663,3 +663,41 @@ test('REG-OVERVIEW-PACE: a paced pass lets other tasks in, stops on cancel and p
   function* broken() { yield; throw Object.assign(new Error('no engine'), { code:'AUTO_WASM_REQUIRED' }); }
   await assert.rejects(paceSteps(broken()), { code:'AUTO_WASM_REQUIRED' });
 });
+
+test('paceSteps returns cancelled without executing steps when already cancelled', async () => {
+  let ran = 0;
+  function* shortWork() {
+    ran += 1;
+    yield;
+    ran += 1;
+    return 'done';
+  }
+  assert.deepEqual(
+    await paceSteps(shortWork(), { isCancelled: () => true, budgetMs: 12 }),
+    { cancelled: true, value: null },
+  );
+  assert.equal(ran, 0);
+
+  let cancelFinal = false;
+  function* cancelOnFinalStep() {
+    cancelFinal = true;
+    return 'final-value';
+  }
+  assert.deepEqual(
+    await paceSteps(cancelOnFinalStep(), { isCancelled: () => cancelFinal, budgetMs: 12 }),
+    { cancelled: true, value: null },
+  );
+
+  let cancelCleanup = false;
+  function* throwingCleanup() {
+    try { yield 1; yield 2; }
+    finally { throw new Error('cleanup-boom'); }
+  }
+  assert.deepEqual(
+    await paceSteps(throwingCleanup(), {
+      isCancelled: () => { const c = cancelCleanup; cancelCleanup = true; return c; },
+      budgetMs: 0,
+    }),
+    { cancelled: true, value: null },
+  );
+});

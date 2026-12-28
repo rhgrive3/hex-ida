@@ -476,9 +476,66 @@ export function nameDataSlots(lines, slots) {
   }
 
   const state = { comment: false };
+  let afterMemberOp = false;
+  let pendingAggregate = 0;
+  let aggregateDepth = 0;
+  const trackAggregate = (chunk) => {
+    for (let i = 0; i < chunk.length; i++) {
+      const ch = chunk[i];
+      if (ch === '"' || ch === "'") {
+        pendingAggregate = 0;
+        const quote = ch;
+        i++;
+        while (i < chunk.length && chunk[i] !== quote) {
+          if (chunk[i] === '\\') i++;
+          i++;
+        }
+      } else if (ch === '{') {
+        if (aggregateDepth > 0 || pendingAggregate > 0) {
+          aggregateDepth += 1;
+          pendingAggregate = 0;
+        }
+      } else if (ch === '}') {
+        if (aggregateDepth > 0) aggregateDepth -= 1;
+        pendingAggregate = 0;
+      } else if (/\s/.test(ch)) {
+        continue;
+      } else if (/[A-Za-z_]/.test(ch)) {
+        const start = i;
+        while (i + 1 < chunk.length && /[A-Za-z0-9_]/.test(chunk[i + 1])) i++;
+        const word = chunk.slice(start, i + 1);
+        if (word === 'struct' || word === 'union') {
+          pendingAggregate = 1;
+        } else if (pendingAggregate > 0 && (word === '__attribute__' || word === '_Alignas' || word === '__declspec')) {
+          let j = i + 1;
+          while (j < chunk.length && /\s/.test(chunk[j])) j++;
+          if (chunk[j] === '(') {
+            let depth = 0;
+            for (; j < chunk.length; j++) {
+              if (chunk[j] === '(') depth++;
+              else if (chunk[j] === ')' && --depth === 0) break;
+            }
+            i = j;
+          }
+        } else if (pendingAggregate === 1) {
+          pendingAggregate = 2;
+        } else {
+          pendingAggregate = 0;
+        }
+      } else {
+        pendingAggregate = 0;
+      }
+    }
+  };
   const named = lines.map((line, index) => {
     const text = textOf(line);
-    if (!state.comment && !text.includes('global_') && !text.includes('unk_') && !text.includes('/*')) return line;
+    if (!state.comment && !text.includes('global_') && !text.includes('unk_') && !text.includes('/*')) {
+      const quickCode = text.replace(/\/\/.*$/, '');
+      trackAggregate(quickCode);
+      const trimmedQuick = quickCode.trimEnd();
+      if (trimmedQuick) afterMemberOp = /(?:\.|->)$/.test(trimmedQuick);
+      return line;
+    }
     const definition = index < signature && !state.comment ? DEFINITION_RE.exec(text) : null;
     if (definition) {
       const address = BigInt('0x' + (definition[1] ?? definition[2]));
@@ -537,16 +594,27 @@ export function nameDataSlots(lines, slots) {
     let next = mapCode(prefix + text.slice(from), state, (code) => {
       let updated = code;
       if (selectorRenames.size && updated.includes('unk_')) {
+        let prevAt = 0;
         updated = updated.replace(UNK_TOKEN_RE, (whole, hex, at) => {
+          trackAggregate(code.slice(prevAt, at));
+          prevAt = at + whole.length;
           if (shadowed?.has(whole)) return whole;
-          if (/(?:\.|->)\s*$/.test(updated.slice(0, at))) return whole;
+          const before = code.slice(0, at);
+          const isMember = before.trim().length > 0 ? /(?:\.|->)\s*$/.test(before) : afterMemberOp;
+          if (isMember) return whole;
+          if (aggregateDepth > 0) return whole;
           const address = BigInt('0x' + hex);
           const renamed = selectorRenames.get(address);
           if (!renamed) return whole;
           tokens.set(renamed.symbol, address);
           return renamed.symbol;
         });
+        trackAggregate(code.slice(prevAt));
+      } else {
+        trackAggregate(code);
       }
+      const trimmedCode = code.trimEnd();
+      if (trimmedCode.length > 0) afterMemberOp = /(?:\.|->)$/.test(trimmedCode);
       if (!updated.includes('global_')) return updated;
       return updated.replace(/(&?)\bglobal_([0-9A-Fa-f]{3,16})\b/g, (whole, amp, hex, at) => {
         const slot = slots.get(BigInt('0x' + hex));
@@ -564,6 +632,9 @@ export function nameDataSlots(lines, slots) {
         }
         return namedSlot.text;
       });
+    }, (part) => {
+      if (part.startsWith('"') || part.startsWith("'")) afterMemberOp = false;
+      return part;
     });
     return next === text ? line : typeof line === 'string' ? next : { ...line, text: next };
   });

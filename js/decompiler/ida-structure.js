@@ -144,7 +144,7 @@ export function isFloatOperandType(type) {
   const spelling = String(type);
   if (!spelling.includes('float') && !spelling.includes('double')) return false;
   const simple = spelling.replace(FP_QUALIFIERS, ' ').trim();
-  return /^(?:float|double|long\s+double|double\s+long)(?:\s*\*)*$/.test(simple);
+  return /^(?:float|double|long\s+double|double\s+long)(?:\s*\*)*(?:\s*(?:\[[^\]]*\]|\([^;]*\)))*$/.test(simple);
 }
 
 export function floatDeclaratorNames(code) {
@@ -157,7 +157,7 @@ export function floatDeclaratorNames(code) {
   if (!m) return [];
   const names = [];
   for (const part of splitTop(m[1], ',')) {
-    const name = /^[\s*]*([A-Za-z_][A-Za-z0-9_]*)\b/.exec(part)?.[1];
+    const name = /^(?:[\s*(])*([A-Za-z_][A-Za-z0-9_]*)\b/.exec(part)?.[1];
     if (name) names.push(name);
   }
   return names;

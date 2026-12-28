@@ -142,15 +142,31 @@ function abortError() {
 
 const inFlight = new WeakMap();
 
-function raceWithSignal(promise, signal) {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(abortError());
+function attachObserver(symbols, entry, signal) {
+  if (signal?.aborted) return Promise.reject(abortError());
+  entry.waiters += 1;
+  if (!signal) return entry.promise;
   return new Promise((resolve, reject) => {
-    const onAbort = () => reject(abortError());
+    let settled = false;
+    const detach = () => {
+      if (settled) return false;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      entry.waiters -= 1;
+      if (entry.waiters === 0) {
+        entry.cancelled = true;
+        if (inFlight.get(symbols) === entry) inFlight.delete(symbols);
+        if (entry.childController) entry.childController.abort();
+      }
+      return true;
+    };
+    const onAbort = () => {
+      if (detach()) reject(abortError());
+    };
     signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
-      (err) => { signal.removeEventListener('abort', onAbort); reject(err); },
+    entry.promise.then(
+      (value) => { if (detach()) resolve(value); },
+      (err) => { if (detach()) reject(err); },
     );
   });
 }
@@ -206,7 +222,7 @@ export async function libraryIndexFor(app, { signal = null } = {}) {
   // observer may cancel independently; changing file or slice invalidates it
   // for all observers instead of returning a new file's results.
   const active = inFlight.get(symbols);
-  if (matchesKey(active)) return raceWithSignal(active.promise, signal);
+  if (matchesKey(active) && !active.cancelled) return attachObserver(symbols, active, signal);
   const isStale = () => (symbols.gen ?? 0) !== gen
     || (app.fields || null) !== fields
     || (app?.v6Workbench?.getCxxRtti?.() || null) !== cxxRtti
@@ -215,25 +231,30 @@ export async function libraryIndexFor(app, { signal = null } = {}) {
     || symbols.funcs !== funcs
     || funcs.length !== activeLength;
   const assertCurrent = () => {
-    if (app.symbols !== symbols) throw abortError();
+    if (app.symbols !== symbols || entry.cancelled) throw abortError();
+  };
+  const restart = () => {
+    entry.childController = new AbortController();
+    return libraryIndexFor(app, { signal: entry.childController.signal });
   };
 
   // Defer the producer so that even a synchronous short scan settles only
   // after its entry is installed, and can reliably remove it in finally.
-  const entry = { ...key, promise: null };
+  const entry = { ...key, promise: null, waiters: 0, cancelled: false, childController: null };
   entry.promise = Promise.resolve().then(async () => {
     try {
       assertCurrent();
-      if (isStale()) return libraryIndexFor(app);
+      if (isStale()) return restart();
       const learned = learnedOf(app);
       const folded = new Set();
       const byAddr = new Map();
       const vendors = new Map();
       for (let i = 0; i < activeLength; i++) {
         if ((i % YIELD_EVERY) === 0 && i) {
+          assertCurrent();
           await new Promise((resolve) => setTimeout(resolve, 0));
           assertCurrent();
-          if (isStale()) return libraryIndexFor(app);
+          if (isStale()) return restart();
         }
         const addr = toBig(funcs[i]);
         if (addr == null) continue;
@@ -247,7 +268,7 @@ export async function libraryIndexFor(app, { signal = null } = {}) {
         }
       }
       assertCurrent();
-      if (isStale()) return libraryIndexFor(app);
+      if (isStale()) return restart();
       const index = { folded, byAddr, vendors, total: activeLength, foldedCount: folded.size, ownerMetadataIncomplete };
       cache.set(symbols, { ...key, index });
       return index;
@@ -256,7 +277,7 @@ export async function libraryIndexFor(app, { signal = null } = {}) {
     }
   });
   inFlight.set(symbols, entry);
-  return raceWithSignal(entry.promise, signal);
+  return attachObserver(symbols, entry, signal);
 }
 
 function emptyIndex() {

@@ -4090,7 +4090,7 @@ export class App {
   }
 
   _resetBlocksDeltaSave(deltaKey) {
-    const reset = this._deltaReset;
+    const reset = this._deltaResets?.get(deltaKey ?? '__unbound__');
     if (!reset?.blockWrites || reset.key !== deltaKey) return false;
     if (reset.isCurrent && !reset.isCurrent()) return false;
     // A newer edit invalidates the destructive intent. Let outgoing saves
@@ -4118,7 +4118,7 @@ export class App {
     }
     if (Boolean(this._isEphemeralMode?.()) || this.sampleOpen || !this.store.get('fileInfo')) return false;
     const deltaKey = this._currentDeltaKey();
-    const reset = this._deltaReset;
+    const reset = this._deltaResets?.get(deltaKey ?? '__unbound__');
     const sourceEdits = reset && reset.key === deltaKey && reset.isCurrent?.() && reset.hasNewEdits?.();
     if (sourceEdits) reset.latestSourceSaveRequest = Promise.resolve(false);
     if (!deltaKey || !this._isDeltaReady() || this._resetBlocksDeltaSave(deltaKey)
@@ -4346,18 +4346,21 @@ export class App {
 
   async resetDeltaSession() {
     const key = this._currentDeltaKey();
-    if (this._deltaReset || this.store.get('fileLoading')) return false;
+    const mapKey = key ?? '__unbound__';
+    const resets = (this._deltaResets ??= new Map());
+    if (resets.get(mapKey)?.isCurrent?.() || this.store.get('fileLoading')) return false;
     const mirror = this.sampleOpen || this._isEphemeralMode?.() ? null : this.workspace;
     if (mirror && !mirror.isBoundForReset()) return false;
-    this._deltaReset = { key, blockWrites:true };
+    const reset = { key, blockWrites:true };
+    resets.set(mapKey, reset);
     try {
-      return await this._resetBoundDeltaSession(key, mirror);
+      return await this._resetBoundDeltaSession(key, mirror, reset);
     } finally {
-      this._deltaReset = null;
+      if (resets.get(mapKey) === reset) resets.delete(mapKey);
     }
   }
 
-  async _resetBoundDeltaSession(deltaKey, mirror) {
+  async _resetBoundDeltaSession(deltaKey, mirror, reset) {
     if (this._deltaSaveTimer != null) {
       clearTimeout(this._deltaSaveTimer);
       this._deltaSaveTimer = null;
@@ -4366,7 +4369,6 @@ export class App {
     const sliceIndex = this.store.get('sliceIndex');
     const info = this.store.get('fileInfo'), notes = this.notes;
     const revision = mirror?.bindingRevision, bindSequence = mirror?.bindSequence;
-    const reset = this._deltaReset;
     const isCurrent = () => epoch === this.backend.gen && sliceIndex === this.store.get('sliceIndex')
       && !this.store.get('fileLoading') && this.store.get('fileInfo') === info && this.notes === notes
       && deltaKey === this._currentDeltaKey()
@@ -4450,7 +4452,7 @@ export class App {
       if (mirror) mirrorReceipt = mirror.persistReset();
       // Edits made after the cleared snapshot are legitimate. Do not drop
       // their scheduled delta just because the reset receipt is still pending.
-      this._deltaReset.blockWrites = false;
+      reset.blockWrites = false;
     } finally {
       this._applyingDelta = false;
     }

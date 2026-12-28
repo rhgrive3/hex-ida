@@ -555,8 +555,8 @@ const isModular = (n) => (n.k === 'bin' && MODULAR_BIN_OPS.has(n.op)) || (n.k ==
  * `ret` is the return type text. Records are changed in place; returns the
  * number of changed statements.
  */
-export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTypes = null, reexecutable = false }) {
-  const wasmChanged = tidyExpressionsWasm({ recs, declRecs, params, ret, sigRec, globalTypes, reexecutable });
+export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTypes = null, reexecutable = false, useWasm = true }) {
+  const wasmChanged = useWasm === false ? null : tidyExpressionsWasm({ recs, declRecs, params, ret, sigRec, globalTypes, reexecutable });
   if (wasmChanged !== null) return wasmChanged;
   // declared types
   const vars = new Map();
@@ -651,7 +651,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       case 'fnum': {
         const last = n.text.charCodeAt(n.text.length - 1);
         // Long double's ABI width is not established by this formatter.
-        if ((last === 76 || last === 108) && /^0x/i.test(n.text)) return UNKNOWN;
+        if (last === 76 || last === 108) return UNKNOWN;
         return (last === 102 || last === 70) ? F32 : F64;
       }
       case 'str': return CHAR_PTR;

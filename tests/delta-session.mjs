@@ -1078,3 +1078,68 @@ for (const stage of ['before-transaction', 'during-transaction']) {
   assert.deepEqual((await local.listRecent()).map((r) => r.deltaKey), ['source']);
   assert.equal((await local.load('source')).delta.comments[16], 'keep');
 }
+
+// Transient recents read failure after IDB delete must restore metadata before returning false.
+{
+  const localStorage = createMemoryLocalStorage(), indexedDB = createMockIndexedDB();
+  const dual = new DeltaSessionStore({ indexedDB, localStorage });
+  const local = new DeltaSessionStore({ indexedDB: null, localStorage });
+  await dual.save('A', { delta: { comments: { 16: 'surviving-body' } } });
+  await local.save('A', { delta: { comments: { 16: 'surviving-body' } } });
+  const indexKey = [...localStorage._map.keys()].find((k) => Array.isArray(JSON.parse(localStorage._map.get(k))));
+  const origGet = localStorage.getItem.bind(localStorage);
+  let reads = 0;
+  localStorage.getItem = (k) => {
+    if (k === indexKey && ++reads === 2) throw new Error('fixture: transient recents read error');
+    return origGet(k);
+  };
+  assert.equal(await dual.remove('A'), false);
+  localStorage.getItem = origGet;
+  assert.equal((await dual.load('A'))?.delta.comments[16], 'surviving-body');
+  assert.deepEqual((await dual.listRecent()).map((r) => r.deltaKey), ['A']);
+}
+
+// Transient recents read failure during _saveLocalStorage must not wipe other recents.
+{
+  const localStorage = createMemoryLocalStorage();
+  const local = new DeltaSessionStore({ indexedDB: null, localStorage });
+  await local.save('B', { delta: { comments: { 16: 'keep-B' } } });
+  const indexKey = [...localStorage._map.keys()].find((k) => Array.isArray(JSON.parse(localStorage._map.get(k))));
+  const origGet = localStorage.getItem.bind(localStorage);
+  localStorage.getItem = (k) => {
+    if (k === indexKey) throw new Error('fixture: transient recents read error');
+    return origGet(k);
+  };
+  assert.equal(await local.save('A', { delta: { comments: { 16: 'save-A' } } }), false);
+  assert.equal(local.lastError?.code, 'RECENTS_READ_FAILED');
+  localStorage.getItem = origGet;
+  assert.deepEqual((await local.listRecent()).map((r) => r.deltaKey), ['B']);
+}
+
+// LocalStorage-only remove() rollback preserves body and _rejectedLs if recents update fails,
+// and getPendingUnsaved tracks failed saves until a subsequent IDB save or remove succeeds.
+{
+  const localStorage = createMemoryLocalStorage();
+  const local = new DeltaSessionStore({ indexedDB: null, localStorage });
+  await local.save('R1', { delta: { comments: { 16: 'keep-body' } } });
+  local._rejectedLs.add('R1');
+  const bodyKey = [...localStorage._map.keys()].find((k) => k.endsWith('.R1'));
+  const beforeBody = localStorage.getItem(bodyKey);
+  const origWrite = local._writeLsRecents.bind(local);
+  local._writeLsRecents = () => false;
+  assert.equal(await local.remove('R1'), false);
+  assert.equal(localStorage.getItem(bodyKey), beforeBody, 'failed recents update must roll back deleted body');
+  assert.equal(local.isSaveBlocked('R1'), true, 'rolled-back remove must preserve _rejectedLs guard');
+  local._writeLsRecents = origWrite;
+
+  // getPendingUnsaved lifecycle across failed LS save -> successful IDB save
+  const mockIdb = createMockIndexedDB();
+  const failingLs = createMemoryLocalStorage();
+  failingLs.setItem = () => { throw new Error('quota'); };
+  const dual = new DeltaSessionStore({ indexedDB: null, localStorage: failingLs });
+  assert.equal(await dual.save('P1', { delta: { comments: { 16: 'unsaved-draft' } } }), false);
+  assert.equal(dual.getPendingUnsaved('P1')?.delta.comments[16], 'unsaved-draft');
+  dual.indexedDB = mockIdb;
+  assert.equal(await dual.save('P1', { delta: { comments: { 16: 'saved-draft' } } }), true);
+  assert.equal(dual.getPendingUnsaved('P1'), null, 'IDB save success must clear pending unsaved draft');
+}

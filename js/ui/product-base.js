@@ -8657,6 +8657,7 @@ export function installProductUI(app, { beforeStart } = {}) {
 
   let lastRouteId = null;
   let autoHexForData = false;
+  let autoAsmForRoute = false;
   let routingCodeAddress = false;
   const router = new ProductRouter(ROUTES, {
     /*
@@ -8715,13 +8716,33 @@ export function installProductUI(app, { beforeStart } = {}) {
                instead of disassembling it into meaningless instructions. */
             if (region && !region.exec) {
               if (app.store.get('currentRegion')?.id !== region.id) app.selectRegion(region, { silent: true });
-              if (app.store.get('displayMode') !== 'hex') { app.setMode?.('hex', { remember: false }); autoHexForData = true; }
+              if (app.store.get('displayMode') !== 'hex') {
+                app.setMode?.('hex', { remember: false });
+                if (autoAsmForRoute) autoAsmForRoute = false;
+                else autoHexForData = true;
+              }
               app.goToAddress(target, { announce: true, history: false });
             } else {
               // An explicit Assembly tab names a view, unlike a generic code address.
-              if (region?.exec && (autoHexForData || route.query?.get?.('mode') === 'asm')) {
-                if (app.store.get('displayMode') !== 'asm') app.setMode?.('asm', { remember: false });
-                autoHexForData = false;
+              const wantsAsm = route.query?.get?.('mode') === 'asm';
+              if (region?.exec && wantsAsm) {
+                if (app.store.get('displayMode') !== 'asm') {
+                  app.setMode?.('asm', { remember: false });
+                  if (autoHexForData) autoHexForData = false;
+                  else autoAsmForRoute = true;
+                }
+              } else if (region?.exec) {
+                if (autoHexForData) {
+                  if (app.store.get('displayMode') !== 'asm' && app.preferredMode !== 'hex') {
+                    app.setMode?.('asm', { remember: false });
+                  }
+                  autoHexForData = false;
+                } else if (autoAsmForRoute) {
+                  if (app.store.get('displayMode') !== 'hex' && app.preferredMode !== 'asm') {
+                    app.setMode?.('hex', { remember: false });
+                  }
+                  autoAsmForRoute = false;
+                }
               }
               if (app.goToAddress(target, { announce: false, history: false })) {
                 // Select the requested line so the address bar and the next
@@ -9231,6 +9252,7 @@ export function installProductUI(app, { beforeStart } = {}) {
   const onFileOpened = (event) => {
     closeAllSheets();
     autoHexForData = false;
+    autoAsmForRoute = false;
     listedFunction = null;
     functionSidebar.reset();
     fileMap.invalidate();

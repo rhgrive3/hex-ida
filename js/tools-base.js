@@ -3206,11 +3206,11 @@ export function showIl2cpp(app) {
     picker.addEventListener('change', async () => {
       const f = picker.files && picker.files[0];
       if (!f) return;
+      abortActive();
       if (f.size > MAX_IL2CPP_METADATA_BYTES) {
         body.replaceChildren(el('div', 'hint', pick(`global-metadata.dat が大きすぎます（${Math.ceil(f.size/1024/1024)} MiB）。安全のため ${MAX_IL2CPP_METADATA_BYTES/1024/1024} MiB までに対応しています。`, `global-metadata.dat is too large (${Math.ceil(f.size/1024/1024)} MiB; limit: ${MAX_IL2CPP_METADATA_BYTES/1024/1024} MiB).`)));
         return;
       }
-      abortActive();
       const snap = captureAppEpoch(app);
       const controller = new AbortController();
       activeController = controller;

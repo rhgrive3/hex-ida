@@ -1671,3 +1671,33 @@ test('typed subscript casts preserve direct and indirect call boundaries through
     }
   } finally { fs.rmSync(dir, { recursive:true, force:true }); }
 });
+
+test('REG-FP-ARRAY-FNPTR-AND-LDOUBLE: preserves NaN compares through array/fn-ptr and explicit casts on decimal long double', async () => {
+  const { isFloatOperandType, floatDeclaratorNames } = await import('../../js/decompiler/ida-structure.js');
+  const { tidyExpressions } = await import('../../js/decompiler/ida-expr.js');
+  for (const t of ['float[4]', 'double[]', 'float (*)[4]', 'float (*)(int)', 'double (*[2])(void)']) {
+    assert.equal(isFloatOperandType(t), true, `expected float operand type: ${t}`);
+  }
+  assert.deepEqual(floatDeclaratorNames('double (*row)[4];'), ['row']);
+  assert.deepEqual(floatDeclaratorNames('float (*fp)(void);'), ['fp']);
+  assert.deepEqual(floatDeclaratorNames('float (*fns[2])(int);'), ['fns']);
+  assert.deepEqual(floatDeclaratorNames('const double (* const p)(float);'), ['p']);
+
+  const styled = idaStyleText([
+    'int f(double (*row)[4], float (*fp)(int), float (*fns[2])(int), int i, float x) {',
+    '  if (!(row[0][1] > (double)x)) return 1;',
+    '  if (!(fp(i) > 0.0f)) return 2;',
+    '  if (!(fns[i](i) <= x)) return 3;',
+    '  return 0;',
+    '}',
+  ].join('\n'), { useWasm: false });
+  assert.match(styled.code, /!\s*\(\s*row\[0\]\[1\]\s*>\s*\(double\)x\s*\)/);
+  assert.match(styled.code, /!\s*\(\s*fp\(i\)\s*>\s*0\.0f\s*\)/);
+  assert.match(styled.code, /!\s*\(\s*fns\[i\]\(i\)\s*<=\s*x\s*\)/);
+
+  for (const lit of ['1.0L', '1.1L', '0.1l', '1e5L']) {
+    const recs = [{ kind: 'stmt', code: `return (double)${lit} == ${lit};`, removed: false, blank: false }];
+    tidyExpressions({ recs, declRecs: [], params: new Map(), ret: 'int', sigRec: { code: 'int f(void)' }, useWasm: false });
+    assert.equal(recs[0].code, `return (double)${lit} == ${lit};`, `cast stripped for ${lit}`);
+  }
+});

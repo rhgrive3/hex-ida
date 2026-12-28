@@ -926,3 +926,27 @@ test('a superseded outgoing request cannot be reported as the latest failure', a
   assert.deepEqual(await result, { value:false });
   assert.equal((await saved.load('qa-a')).delta.comments[17], 'retained');
 });
+
+test('pending reset on file A does not block resetting a different file B', async () => {
+  const app = resetHarness();
+  await app.workspace.bind();
+  app.notes.setComment(16n, 'A comment');
+  let releaseA, removedB = 0;
+  app.deltaSession = {
+    remove: (k) => k === 'qa-a' ? new Promise((r) => { releaseA = r; }) : (++removedB, Promise.resolve(true)),
+    isSaveBlocked: () => false,
+    save: async () => true,
+  };
+  app._currentDeltaKey = () => 'qa-' + app.backend.contentHash[0];
+  const resetA = app.resetDeltaSession();
+  app.backend = { gen: 2, contentHash: 'b'.repeat(64) };
+  app.store.set({ fileInfo: { name: 'b.bin', size: 200 }, sliceIndex: -1 });
+  app.notes = new NoteStore('qa-B', [], { memoryOnly: true });
+  app.notes.setComment(16n, 'B comment');
+  await app.workspace.bind();
+  assert.equal(await app.resetDeltaSession(), true);
+  assert.equal(removedB, 1);
+  assert.equal(app.notes.count, 0);
+  releaseA(true);
+  assert.equal(await resetA, false);
+});

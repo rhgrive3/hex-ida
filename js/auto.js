@@ -390,7 +390,11 @@ export async function autoAnalyze(opts) {
 
   progress({ phase: 'features', done: 0, all: 1 });
   await tick();
-  const summary = await paceSteps(autoStringSummarySteps(strings, program, symbols, o));
+  const summary = await paceSteps(autoStringSummarySteps(strings, program, symbols, o), { isCancelled: cancelled });
+  if (summary.cancelled) {
+    report.notes.push('cancelled');
+    return report;
+  }
   Object.assign(report, summary.value);
   await tick();
   const cryptoConstants = report.crypto.constants;
@@ -507,13 +511,18 @@ export async function autoAnalyze(opts) {
   if (prepared.cancelled) { report.notes.push('cancelled'); return report; }
   let sharedRankCtx = prepared.value;
   for (let i = 0; i < GOALS.length; i++) {
-    if (i > 0 && cancelled()) { sharedRankCtx = null; report.notes.push('cancelled'); return report; }
+    if (cancelled()) { sharedRankCtx = null; report.notes.push('cancelled'); return report; }
     if (i > 0) progress({ phase: 'goals', done: i, all });
     const goal = goalFromPreset(GOALS[i].id, { autoWasm: true });
-    const { value: ranked } = await paceSteps(rankAutoCandidatesSteps({
+    const pacedRank = await paceSteps(rankAutoCandidatesSteps({
       goal, limit: 12, cryptoConstants, sharedContext: sharedRankCtx,
-    }));
-    rankedByGoal.set(goal.id, { goal, ranked });
+    }), { isCancelled: cancelled });
+    if (pacedRank.cancelled) {
+      sharedRankCtx = null;
+      report.notes.push('cancelled');
+      return report;
+    }
+    rankedByGoal.set(goal.id, { goal, ranked: pacedRank.value });
     await tick();
   }
   sharedRankCtx = null;

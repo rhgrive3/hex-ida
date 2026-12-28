@@ -216,8 +216,7 @@ struct TidyCtx {
       case NK_FNUM: {
         const char suffix = n.text.n ? n.text.p[n.text.n - 1u] : '\0';
         // Long double's ABI width is not established by this formatter.
-        if ((suffix == 'l' || suffix == 'L') && n.text.n > 2u && n.text.p[0] == '0' &&
-            (n.text.p[1] == 'x' || n.text.p[1] == 'X')) return kUnknown;
+        if (suffix == 'l' || suffix == 'L') return kUnknown;
         return (suffix == 'f' || suffix == 'F') ? kF32 : kF64;
       }
       case NK_STR: return make_ptr_c("char");

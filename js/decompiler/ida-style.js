@@ -6022,6 +6022,7 @@ function idaStyleCore(lines, options, plan = null) {
         ? new Map([...now.params].filter(([k]) => !shadowedDeclNames.has(k)))
         : now.params;
       tidyExpressions({
+        useWasm: options.useWasm !== false,
         globalTypes: options.globalTypes ?? null,
         recs: live(),
         declRecs: [...decls.values()].filter((d) => !d.removed).map((d) => d.rec),

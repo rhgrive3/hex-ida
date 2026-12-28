@@ -843,7 +843,12 @@ function applyPhase8ProjectionCore(result, analysis, opts = {}, canRetryControl 
     const slot = Object.getOwnPropertyDescriptor(node, 'text');
     if (beforeText !== afterText && slot?.writable === true && slot.value === afterText) node.text = beforeText;
   };
-  const rollbackControls = () => { for (const write of controlHandoffs) undoControl(write); };
+  let controlsRolledBack = false;
+  const rollbackControls = () => {
+    if (controlsRolledBack) return;
+    controlsRolledBack = true;
+    for (const write of controlHandoffs) undoControl(write);
+  };
   const controlsCurrent = () => controlHandoffs.length === 0 ||
     conditionArrayCurrent() && conditionInputs.every(({ descriptor, row }, index) =>
       data(conditionInput, index) === descriptor && data(descriptor, 'row') === row) &&
@@ -1219,7 +1224,7 @@ function applyPhase8ProjectionCore(result, analysis, opts = {}, canRetryControl 
         isCurrent:handoffCurrent });
       expressionConsumers[index] = next; controlConsumerSources.set(next, control);
       renderedConditions.set(node, Object.freeze({ ...proposalConsumer, isCurrent:handoffCurrent }));
-      renderedConditionOrigins.set(node, candidate.source);
+      renderedConditionOrigins.set(node, sourceOf(candidate.source));
       controlHandoffs.push({ ...draft, isCurrent:handoffCurrent });
     } catch {
       undoControl(draft);
@@ -1227,6 +1232,8 @@ function applyPhase8ProjectionCore(result, analysis, opts = {}, canRetryControl 
     }
   }
 
+  let published = false;
+  try {
   if (conditionRequested && (conditionWrites !== 1 || !currentCondition() || !currentBody())) return original;
 
   if (spellingRecords.length || controlRecords.length || dceRecords.length || regionRemovalRecords.length) result = { ...result,
@@ -1385,9 +1392,13 @@ function applyPhase8ProjectionCore(result, analysis, opts = {}, canRetryControl 
     } else if (conditionRequested) return original;
   } catch { if (conditionRequested) return original; }
   if (!controlsCurrent()) return recoverUnstagedConditions();
+  published = true;
   return {
     ...withLines,
     renderProvenance,
     ...(scopedTransforms ? { scopedTransforms } : {}),
   };
+  } finally {
+    if (!published) rollbackControls();
+  }
 }

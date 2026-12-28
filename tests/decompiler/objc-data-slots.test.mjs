@@ -362,3 +362,38 @@ test('REG-SELREF-BATCH: objcSlotsForDisplay finds selector slots after >32 non-s
   assert.equal(resolved[0]?.name, 'openURL:options:');
   assert.ok(resolved.some((slot) => slot.kind === 'cfstring' && slot.address === address.cfAscii));
 });
+
+test('REG-SELREF-MEMBER-GUARD: writable selector rename never touches struct fields across comments, newlines, or struct definitions', () => {
+  const selSlots = new Map([
+    [Q, { kind: 'selector', name: 'init', address: Q, initialOnly: true }],
+  ]);
+  const h = hex(Q);
+  const lines = [
+    { kind: 'decl', text: `extern unsigned char unk_${h}[];` },
+    { kind: 'sig', text: 'void f(struct S *obj, struct S s)' },
+    { kind: 'stmt', text: '{' },
+    { kind: 'stmt', text: `  a = *(_QWORD *)unk_${h};` },
+    { kind: 'stmt', text: `  if ((struct S *)obj) { a2 = *(_QWORD *)unk_${h}; }` },
+    { kind: 'stmt', text: `  b = obj->unk_${h};` },
+    { kind: 'stmt', text: `  c = obj->/* field note */unk_${h};` },
+    { kind: 'stmt', text: `  d = s./* field note */unk_${h};` },
+    { kind: 'stmt', text: '  e = obj->' },
+    { kind: 'stmt', text: `    unk_${h};` },
+    { kind: 'stmt', text: `  struct S { uint64_t unk_${h}; };` },
+    { kind: 'stmt', text: '  struct M {' },
+    { kind: 'stmt', text: `    uint64_t unk_${h};` },
+    { kind: 'stmt', text: '  };' },
+    { kind: 'stmt', text: '}' },
+  ];
+  const named = nameDataSlots(lines, selSlots);
+  assert.equal(named.lines[0].text, `extern unsigned char selRef_init[]; // initial selector init at 0x${h}`);
+  assert.equal(named.lines[3].text, '  a = *(_QWORD *)selRef_init;');
+  assert.equal(named.lines[4].text, '  if ((struct S *)obj) { a2 = *(_QWORD *)selRef_init; }');
+  assert.equal(named.lines[5].text, `  b = obj->unk_${h};`);
+  assert.equal(named.lines[6].text, `  c = obj->/* field note */unk_${h};`);
+  assert.equal(named.lines[7].text, `  d = s./* field note */unk_${h};`);
+  assert.equal(named.lines[9].text, `    unk_${h};`);
+  assert.equal(named.lines[10].text, `  struct S { uint64_t unk_${h}; };`);
+  assert.equal(named.lines[12].text, `    unk_${h};`);
+  assert.equal(named.tokens.get('selRef_init'), Q);
+});

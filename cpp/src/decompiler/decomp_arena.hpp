@@ -171,9 +171,17 @@ template<class Visit> inline bool visit_fp_declarators(Str code, Visit&& visit) 
   if (!fp_base_prefix(code, p)) return true;
   while (p < code.n) {
     skip_fp_pointer_qualifiers(code, p);
+    int32_t open_parens = 0;
+    uint32_t np = p;
+    while (np < code.n && code.p[np] == '(') {
+      ++np;
+      ++open_parens;
+      skip_fp_pointer_qualifiers(code, np);
+    }
+    p = np;
     const Str name = word();
     if (name.n && is_ident_start(name.p[0]) && !visit(name)) return false;
-    int32_t depth = 0;
+    int32_t depth = open_parens;
     for (; p < code.n; ++p) {
       const char c = code.p[p];
       if (c == '(' || c == '[' || c == '{') ++depth;
@@ -192,7 +200,24 @@ static inline bool is_fp_operand_type(Str t) {
   uint32_t p = 0;
   if (!fp_base_prefix(t, p)) return false;
   skip_fp_pointer_qualifiers(t, p);
-  return p == t.n;
+  while (p < t.n) {
+    while (p < t.n && is_ws(t.p[p])) ++p;
+    if (p >= t.n) break;
+    if (t.p[p] == '[' || t.p[p] == '(') {
+      const char open = t.p[p], close = open == '[' ? ']' : ')';
+      int32_t d = 1;
+      ++p;
+      while (p < t.n && d > 0) {
+        if (t.p[p] == open) ++d;
+        else if (t.p[p] == close) --d;
+        ++p;
+      }
+      if (d != 0) return false;
+      continue;
+    }
+    return false;
+  }
+  return true;
 }
 
 static inline Str str_c(const char* s) {

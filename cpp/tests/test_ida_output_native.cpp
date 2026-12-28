@@ -372,8 +372,16 @@ static void test_qualified_fp_predicates() {
     assert(str(simplify_expr(ctx, expr, env)).find("a1[1] > a1[0]") != std::string::npos);
   }
   for (auto other : {"int *", "floatish *", "struct float_like *",
-                     "double (*)(int)", "unsigned long", "long float"}) {
+                     "unsigned long", "long float"}) {
     assert(!is_fp_operand_type(str_c(other)));
+  }
+  for (auto fp_type : {"float[4]", "double[]", "float (*)[4]", "double (*)(int)", "float (*[2])(int)"}) {
+    assert(is_fp_operand_type(str_c(fp_type)));
+  }
+  for (auto decl : {"double (*row)[4];", "float (*fp)(void);", "float (*fns[2])(int);"}) {
+    std::vector<std::string> seen;
+    assert(visit_fp_declarators(str_c(decl), [&](Str x) { seen.push_back(str(x)); return true; }));
+    assert(seen.size() == 1u);
   }
   for (auto decl : {"double const * volatile a1, *const a2;",
                     "volatile long double *a1, *restrict a2;"}) {

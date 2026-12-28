@@ -87,15 +87,35 @@ test('field-scoped checkpoints only replace completed analysis phases', () => {
   assert.equal(Object.hasOwn(checkpoint, 'programScan'), false);
 });
 
-test('REG-RESUME-LIVE-REPORT: a report holding functions does not cost the rest of the checkpoint', () => {
+test('REG-RESUME-LIVE-REPORT: a report holding functions clears stored autoReport instead of leaving a stale one', async () => {
   const app = sourceApp();
   const tree = { nodes:new Map(), getChildren:() => [] };
   app.autoReport = { report:{ stats:{ functions:2 }, wasmAnalysis:{ virtualTree:tree } }, key:'text' };
   assert.throws(() => structuredClone(app.autoReport), { name:'DataCloneError' });
   const checkpoint = structuredClone(captureAppAnalysisState(app, ['autoReport', 'lastGoal']));
-  assert.equal(Object.hasOwn(checkpoint, 'autoReport'), false);
+  assert.equal(Object.hasOwn(checkpoint, 'autoReport'), true);
+  assert.equal(checkpoint.autoReport, null);
   assert.equal(checkpoint.lastGoal.id, 'save-data');
   assert.equal(structuredClone(captureAppAnalysisState(app)).symbols.funcs[1], 0x1040n);
+
+  // Round-trip: a newer live-tree report + new lastGoal must NOT retain the previous report.
+  const store = new AnalysisResumeStore({ indexedDB: createKeyValueIndexedDB(), analysisIdentity: 'reg-live-report' });
+  assert.equal(await store.save('bin', 0, captureAppAnalysisState({
+    autoReport: { report:{ stats:{ functions:1 } }, key:'text', snapshotId:'snap-old' },
+    lastGoal: { id:'old-goal', text:'HP' },
+  }, ['autoReport', 'lastGoal'])), true);
+  assert.equal(await store.save('bin', 0, captureAppAnalysisState({
+    autoReport: { report:{ stats:{ functions:2 }, wasmAnalysis:{ virtualTree:tree } }, key:'text', snapshotId:'snap-new' },
+    lastGoal: { id:'new-goal', text:'Damage' },
+  }, ['autoReport', 'lastGoal'])), true);
+  const loaded = await store.load('bin', 0);
+  assert.equal(Object.hasOwn(loaded, 'autoReport'), true);
+  assert.equal(loaded.autoReport, null);
+  const restored = { autoReport: null, lastGoal: null, updateChrome() {} };
+  applyAppAnalysisState(restored, loaded);
+  assert.equal(restored.autoReport, null);
+  assert.equal(restored.lastGoal.id, 'new-goal');
+
   // Plain data stays, and an explicit clear still reaches the store.
   app.autoReport.report.wasmAnalysis.virtualTree = null;
   assert.equal(structuredClone(captureAppAnalysisState(app, ['autoReport'])).autoReport.report.stats.functions, 2);
