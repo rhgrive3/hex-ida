@@ -8,6 +8,11 @@
 extern "C" {
 #endif
 
+// Linear-memory ceiling of the unified engine: 1,280 pages. The linker flag in
+// scripts/build-wasm.mjs and WASM_MAX_MEMORY_BYTES in js/core/wasm-page-broker.js
+// must stay equal to it (tests/wasm-memory-ceiling.test.mjs).
+#define HEX_WASM_MAX_MEMORY_BYTES (80u * 1024u * 1024u)
+
 // 2-Tier Adaptive Runtime Profile Tiers (v6 §16.1–16.2)
 enum HexRuntimeProfileTier {
   HEX_PROFILE_MOBILE = 0u,   // 8 MiB g_type_arena (iPad Safari / 256 MB Worker Heap)

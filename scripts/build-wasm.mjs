@@ -42,6 +42,9 @@ function runWasmCompiler(compiler,args,options){
   return execFileSync(invocation.command,invocation.args,{...options,env:invocation.env});
 }
 
+// 1,280 pages. Equal to HEX_WASM_MAX_MEMORY_BYTES in hex_runtime_profile.hpp.
+export const HEX_ENGINE_MAX_MEMORY_BYTES = 80 * 1024 * 1024;
+
 // Legacy C WASM targets (built automatically when source files are present).
 const LEGACY_C_TARGETS = [
   {
@@ -639,7 +642,7 @@ function buildHexEngineUnified(tmpDir) {
     '-Wl,--no-entry',
     '-Wl,--stack-first',
     '-Wl,-z,stack-size=1048576',
-    '-Wl,--max-memory=67108864',
+    `-Wl,--max-memory=${HEX_ENGINE_MAX_MEMORY_BYTES}`,
     '-o',
     rawWasm,
     '-Wl,--gc-sections',

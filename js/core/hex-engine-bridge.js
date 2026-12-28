@@ -28,6 +28,7 @@ export {
   getWasmCallCount,
   getFallbackCount,
   resetAllTelemetry,
+  isWasmTrapError,
 };
 
 export const HEX_OK = 0;

@@ -331,6 +331,7 @@ async function handle(msg, signal) {
     case 'search': return runSearch(msg, signal);
     case 'readAt': return readAtAddress(msg, signal);
     case 'resolvePointer': return resolvePointer(msg, signal);
+    case 'resolvePointers': return resolvePointers(msg, signal);
     case 'dataReferencesTo': {
       const owner = file;
       const { openMachOSlots } = await import('../chained.js');
@@ -543,6 +544,23 @@ async function resolvePointer(msg, signal) {
   if (!selected) return null;
   if (selected.format === 'macho') return resolveMachOPointer(selected, raw, { address });
   return selected.sectionAt?.(raw) || selected.segmentAt?.(raw) ? raw : null;
+}
+
+// One message per block of storage words instead of one per word.
+async function resolvePointers(msg, signal) {
+  const { addresses, raws } = msg;
+  if (!image || !(addresses instanceof BigUint64Array) || !(raws instanceof BigUint64Array)
+    || addresses.length !== raws.length || raws.length > 4096) return null;
+  const selected = await pointerImageForSlice(msg.sliceIndex, signal);
+  if (!selected || selected.format !== 'macho') return null;
+  const resolved = new Uint8Array(raws.length), targets = new BigUint64Array(raws.length);
+  for (let i = 0; i < raws.length; i++) {
+    const target = resolveMachOPointer(selected, raws[i], { address: addresses[i] });
+    if (target == null) continue;
+    resolved[i] = 1;
+    targets[i] = target;
+  }
+  return { resolved, targets, __transfer: [resolved.buffer, targets.buffer] };
 }
 
 function setRegions(list) {

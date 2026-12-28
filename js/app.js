@@ -63,6 +63,7 @@ import { attachV6Workbench, formatStagedAutoAnalysisStatus } from './ui/v6-workb
 import { installFunctionAnalysisPresentation } from './ui/function-analysis-presentation.js';
 import { isStrippedFunctionName, normalizeVaHex } from './analysis/common/v6-auto-contracts.js';
 import { recordFallback } from './core/wasm-telemetry.js';
+import { onSignalAbort } from './core/abort-hub.js';
 
 
 let _panelsModulePromise = null;
@@ -5126,8 +5127,7 @@ export class App {
             }
           }
           const request = capturedBackend.readAt(addr, len, false, { priority:opts.priority === 'background' ? 'background' : 'current' });
-          const onAbort = () => /** @type {any} */ (request).cancel?.();
-          controller.signal.addEventListener('abort', onAbort, { once:true });
+          const release = onSignalAbort(controller.signal, () => /** @type {any} */ (request).cancel?.());
           try {
             const r = await request;
             if (!isCurrent()) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
@@ -5136,14 +5136,24 @@ export class App {
             if (!isCurrent() || error?.name === 'AbortError' || error?.reason === 'aborted' || error?.reason === 'budget-exhausted') throw error;
             return null;
           } finally {
-            controller.signal.removeEventListener('abort', onAbort);
+            release();
           }
         };
+        const { createPointerWindowResolver } = await import('./apple/pointer-window.js');
         const model=await buildSwiftMetadataModel(read,regions,{
           budget:20000,
           signal:controller.signal,
           // Stale pointer results are discarded by the isCurrent() check after the build.
-          resolvePointer:(raw,context)=>this.backend.resolvePointer(raw,{...context,sliceIndex:slice}),
+          resolvePointer:createPointerWindowResolver({
+            read,
+            resolveMany:request => this.backend.resolvePointers(request, slice),
+            resolveOne:(raw, context) => this.backend.resolvePointer(raw, { ...context, sliceIndex:slice }),
+            boundsOf:(address) => {
+              const region = localRegions.find((r) => address >= r.vmAddr && address < r.vmEnd);
+              return region ? { start:region.vmAddr, end:region.vmEnd } : null;
+            },
+            pointerBytes:/^arm64_32$/i.test(this.store.get('architecture') || '') ? 4 : 8,
+          }),
           // ARM64_32 is a 64-bit Mach-O class with 4-byte native pointers: the
           // architecture is the canonical ABI authority for Swift pointer reads (#8309).
           architecture:this.store.get('architecture'),

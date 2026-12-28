@@ -65,6 +65,21 @@
       ]
     },
     {
+      "path": "tests/bytesource/abort-hub.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/swift-pointer-window.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-memory-ceiling.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/bytesource/range-reader.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

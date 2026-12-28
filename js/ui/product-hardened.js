@@ -864,7 +864,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       if (!claims.length) {
         // Inside the empty state: beside it, a third child breaks the two-column grid.
         const withStored = (state) => { if (stored) state.append(h('p', 'ui-hint', stored)); return state; };
-                const run = uiButton(result.hasReport ? text('再解析', 'Run again') : text('ファイル全体を解析', 'Run automatic analysis'),
+        const run = uiButton(result.hasReport ? text('再解析', 'Run again') : text('ファイル全体を解析', 'Run automatic analysis'),
           { cls:'ui-primary-action', onClick:() => runAutomaticAnalysis(app, router) });
         const index = indexSummary(app);
         disposables.push(index);
