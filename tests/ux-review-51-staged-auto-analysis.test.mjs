@@ -1421,3 +1421,67 @@ test('REG-RESUME-MODE: automatic graphs rescan unmarked sessions but preserve a 
     }
   }
 });
+
+for (const withSummary of [true, false]) {
+  test(`REG-10218: manual index invalidates prior completions on import ${withSummary ? 'with' : 'without'} a summary`, async t => {
+    const app = createHarnessApp({ sha256:'b'.repeat(64) });
+    t.after(() => app.v6.dispose());
+    app.notes = new NoteStore('manual-import', [], { memoryOnly:true });
+    app._undoStack = [];
+    app._redoStack = [];
+    const record = JSON.parse(app.exportDeltaJson().json);
+    record.resume.stagedAutoAnalysis = {
+      version:2, stages:{
+        names:{completed:true}, strings:{completed:true},
+        callgraph:{completed:true, autoWasm:true, callCount:42}, goals:{completed:true, count:1},
+      },
+      goalCandidatesSummary:[{vaHex:'0x1000', name:'previous', score:90}],
+    };
+    const json = JSON.stringify(record);
+    assert.ok((await app.importDeltaJson(json)).ok);
+    assert.equal(app.stagedGoalCandidates.length, 1);
+    app.symbols.functionStartsComplete = true;
+    app.ensureFunctions = async () => app.symbols;
+    app.recoverRangeAppleMetadata = async () => {};
+    app.backend.scanProgram = async regionId => ({ regionId, callCount:0 });
+    await app.ensureProgram();
+    assert.equal(app.program.__hexAutoWasm, false);
+    if (!withSummary) delete record.resume.stagedAutoAnalysis;
+    assert.ok((await app.importDeltaJson(JSON.stringify(record))).ok);
+    assert.deepEqual(app.stagedGoalCandidates, []);
+    const saved = await app.deltaSession.load(app._currentDeltaKey());
+    const cache = saved.resume.stagedAutoAnalysis;
+    assert.equal(cache.stages.callgraph.completed, false);
+    assert.equal(cache.stages.goals.completed, false);
+    assert.equal(cache.stages.goals.count, 0);
+    assert.equal(app.getAutoAnalysisState().staged.status, 'idle');
+    assert.deepEqual(cache.goalCandidatesSummary, []);
+    assert.equal(cache.stages.names.completed, true);
+    assert.equal(cache.stages.strings.completed, true);
+  });
+}
+
+test('REG-10218: importing a legacy summary after goal failure keeps the verified graph', async t => {
+  const app = createHarnessApp({ sha256:'c'.repeat(64) });
+  t.after(() => app.v6.dispose());
+  app.notes = new NoteStore('failed-goals-import', [], { memoryOnly:true });
+  app._undoStack = [];
+  app._redoStack = [];
+  app.ensureStrings = async () => [];
+  app.program = { __hexAutoWasm:true, callCount:3, refCount:0 };
+  app.getBeginnerAutoGuide = () => { throw new Error('ranking failed'); };
+  const finished = waitForIndexes(app.v6);
+  app._startV6AutoAnalysis(1, 0);
+  const { stages } = await finished;
+  assert.equal(stages.callgraph.status, 'done');
+  assert.equal(stages.goals.status, 'error');
+  const legacy = JSON.parse(app.exportDeltaJson().json);
+  delete legacy.resume.stagedAutoAnalysis.stages.callgraph.autoWasm;
+  legacy.resume.stagedAutoAnalysis.stages.callgraph.callCount = 42;
+  assert.ok((await app.importDeltaJson(JSON.stringify(legacy))).ok);
+  const saved = await app.deltaSession.load(app._currentDeltaKey());
+  const cache = saved.resume.stagedAutoAnalysis;
+  assert.equal(cache.stages.callgraph.completed, true);
+  assert.equal(cache.stages.callgraph.callCount, 3);
+  assert.equal(cache.stages.goals.completed, false);
+});

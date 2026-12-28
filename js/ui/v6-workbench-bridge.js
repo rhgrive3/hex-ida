@@ -2980,8 +2980,20 @@ export class V6Workbench {
     }
   }
 
-  restoreStagedAutoAnalysis(rawCached, { emit = true } = {}) {
+  restoreStagedAutoAnalysis(rawCached, { emit = true, invalidateGraph = false } = {}) {
     const cached = normalizeStagedAutoAnalysis(rawCached);
+    // REG-10218: a manual index invalidates both graph and goals on import.
+    // Clear old completions even if normalization drops the last saved stage.
+    const prior = this._autoAnalysisState.staged;
+    if (invalidateGraph && prior?.stages) {
+      const empty = makeInitialStagedState();
+      for (const id of ['callgraph', 'goals']) {
+        if (prior.stages[id].status === AUTO_ANALYSIS_STATUS.DONE) prior.stages[id] = empty.stages[id];
+      }
+      prior.goalCandidatesSummary = [];
+      if (prior.status === AUTO_ANALYSIS_STATUS.DONE) prior.status = AUTO_ANALYSIS_STATUS.IDLE;
+      if (!cached && emit) this._emitAutoAnalysisUpdate();
+    }
     if (!cached) return false;
     if (!this._autoAnalysisState.staged) {
       this._autoAnalysisState.staged = makeInitialStagedState(AUTO_ANALYSIS_STATUS.IDLE);
