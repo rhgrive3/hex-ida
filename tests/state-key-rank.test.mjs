@@ -59,6 +59,30 @@ test('REG-STATE-KEY-BEST: several matching keys keep the best vote instead of ad
   }
 });
 
+test('REG-STATE-KEY-SUBJECT: a longer key that contains the term names something else', () => {
+  const w = world(['sub_0', 'sub_40', 'sub_80']);
+  const items = [{ key:'invocation_level', uses:[use(1, 56)] }, { key:'level', uses:[use(2, 18)] }];
+  for (const autoWasm of [false, true]) {
+    const r = rank(goalFromPreset('level'), w, { stateKeys:{ complete:true, items }, autoWasm });
+    assert.deepEqual(r.candidates.map(c => c.addr), [at(2)], `auto ${autoWasm}`);
+  }
+});
+
+test('REG-STATE-KEY-SEEDS: state keys do not take the call evidence of functions with matching text', () => {
+  // 40 functions with a matching name fill the seeds; the last one has a caller.
+  const names = [...Array(40).fill('getScore'), 'sub_a00', ...Array(8).fill(0).map((_, i) => `sub_w${i}`)];
+  const w = world(names), goal = goalFromPreset('score');
+  w.program.callersOf = a => a === at(39) ? [{ addr:at(40), site:at(40) + 4n }] : [];
+  // A named function gains points too, and unnamed ones appear.
+  const uses = [use(0, 44), ...[41, 42, 43, 44, 45, 46, 47, 48].map(i => use(i, 56))];
+  const stateKeys = { complete:true, items:[{ key:'score', uses }] };
+  for (const autoWasm of [false, true]) {
+    const called = extra => rank(goal, w, { autoWasm, limit:100, ...extra }).candidates.find(c => c.addr === at(40))?.reasons;
+    assert.ok(called({})?.some(r => r.code === 'calls-match'), `control, auto ${autoWasm}`);
+    assert.deepEqual(called({ stateKeys }), called({}), `auto ${autoWasm}`);
+  }
+});
+
 test('REG-COUNTDOWN-SHARED: private timers never introduce a row and a common shared timer is a weak one', () => {
   const w = world(['pauseTimer', ...Array.from({ length:12 }, (_, i) => `sub_${i}`)]);
   const goal = compileGoal('時間停止').goal;

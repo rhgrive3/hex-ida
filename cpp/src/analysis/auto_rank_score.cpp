@@ -294,9 +294,12 @@ double vote(State& c,double* x) {
   // REG-STATE-KEY-BEST (tests/state-key-rank.test.mjs): a saver bound to
   // "score", "best_score" and "score_max" has one role. Three keys must not
   // add up past the function that computes the score, so keep the maximum.
-  // `base` is free until Seeds assigns it.
+  // `base` holds these points until Seeds assigns it.
+  // REG-STATE-KEY-SUBJECT (tests/state-key-rank.test.mjs): x[2] says that the
+  // whole key is the goal's term. "invocation_level" is not the hero's level:
+  // half a match moved NetHack's goto_level above pluslvl and losexp.
   if(kind==StateKey) {
-    const double points=(x[3]<1?x[3]:1)*x[4], gain=points-c.base;
+    const double points=x[2]?(x[3]<1?x[3]:1)*x[4]:0, gain=points-c.base;
     if(!(gain>0)) return 0;
     c.base=points;
     x[7]=points;
@@ -439,7 +442,13 @@ int32_t hex_auto_rank_score(uint8_t* block,U bytes,U n,U count,U stage,U goal,U 
       if(!(c.flag&Active)) continue;
       if(stage==Scan && c.score<=10 && (c.flag&Tainted)) continue;
       if(stage==Seeds) {
-        c.base=c.score;
+        // REG-STATE-KEY-SEEDS (tests/state-key-rank.test.mjs): the 40 seeds
+        // share their score with callers and callees. State-key points must
+        // not push a function with matching text out of them; in NetHack
+        // that took the calls-match points from pluslvl.
+        const double state=c.base;
+        c.base=c.score-state;
+        if(state>0 && c.base<=1e-9) continue;
         c.labels[0]=c.labels[1]=0;
       }
       if(stage==Final) {
@@ -452,7 +461,8 @@ int32_t hex_auto_rank_score(uint8_t* block,U bytes,U n,U count,U stage,U goal,U 
     }
     if(stage!=Scan) sort_indices(order,tmp,used,[&](U a,U b) {
       const auto& l=rows[a];const auto& r=rows[b];
-      return l.score!=r.score?l.score>r.score:l.address<r.address;
+      const double x=stage==Seeds?l.base:l.score,y=stage==Seeds?r.base:r.score;
+      return x!=y?x>y:l.address<r.address;
     });
     if(stage==Seeds) {
       U selected=0;

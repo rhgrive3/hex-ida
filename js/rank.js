@@ -1554,8 +1554,6 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     }
   }
 
-  addStateEvidence({ goal, stateKeys, countdowns, region: { lo, hi }, candidate, byAddr, addReason });
-
   const vendorChecked = new Set();
   const applyVendorPenalty = (c) => {
     const key = c.addr.toString();
@@ -1659,6 +1657,8 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     }
   }
 
+  // REG-STATE-KEY-SEEDS: after the seeds were chosen, as auto_rank_score.cpp does.
+  addStateEvidence({ goal, stateKeys, countdowns, region: { lo, hi }, candidate, byAddr, addReason });
   for (const c of byAddr.values()) applyVendorPenalty(c);
 
   const expects = goal.expects || {};
@@ -1809,7 +1809,8 @@ function addStateEvidence({ goal, stateKeys, countdowns, region, candidate, byAd
   const best = new Map();
   for (const item of stateKeys?.items || []) {
     const m = matchField(goal, item.key);
-    if (!m) continue;
+    // REG-STATE-KEY-SUBJECT: a longer key names something else (auto_rank_score.cpp).
+    if (!m?.exact) continue;
     for (const use of item.uses) {
       const points = use.points * Math.min(1, m.score);
       if (!inside(use.addr) || points <= (best.get(use.addr)?.points ?? 0)) continue;

@@ -353,7 +353,7 @@ function collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, kind
     for (const use of uses) {
       if (ctx.regionLo != null && (use.addr < ctx.regionLo || use.addr >= ctx.regionHi)) continue;
       const c = machine.candidate(use.addr, use.site);
-      events.push({c, input:[c.id, 5, 0, m.score, use.points], code:'state-key',
+      events.push({c, input:[c.id, 5, +!!m.exact, m.score, use.points], code:'state-key',
         detail:{key, term:m.term, site:use.site, writes:use.writes, updates:use.updates,
           serializer:use.serializer, named:use.named, writers:use.writers}});
     }
