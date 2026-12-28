@@ -91,6 +91,15 @@ test('REG-MEMBER-POINTER: publishing a pointer is not a change of the field', as
   assert.deepEqual(await names('money'), ['counter']);
 });
 
+test('REG-MEMBER-POINTER: shifted and extended amounts can update the same field', async () => {
+  const { names } = await scan(p => p
+    .fn('show', keep, string(p, 0, 'Gold'), op.ldr(1, 19, 8), op.bl('helper'), done)
+    .fn('counter', op.ldr(8, 0, 8), addr(8, 8, 1), op.str(8, 0, 8), op.ret)
+    .fn('shifted', op.ldr(8, 0, 8), 0x8b010908, op.str(8, 0, 8), op.ret) // add x8,x8,x1,lsl #2
+    .fn('extended', op.ldr(8, 0, 8), 0x8b21c108, op.str(8, 0, 8), op.ret)); // add x8,x8,w1,sxtw
+  assert.deepEqual(await names('money'), ['counter', 'extended', 'shifted']);
+});
+
 test('REG-MEMBER-POINTER: a plain store of a number is kept', async () => {
   const { names, writes } = await scan(p => show(p, ['Gold', 0x30]).fn('set', op.strw(1, 0, 0x30), op.ret)
     .fn('setReal', strd(0, 0, 0x30), op.ret));

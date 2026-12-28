@@ -205,3 +205,21 @@ test('manual search in JavaScript mode still answers, without this evidence', as
     if (previous === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = previous;
   }
 });
+
+test('T1-M1 automatic analysis cannot reuse the optional manual member engine', async () => {
+  const { svc } = service();
+  const previous = globalThis.HEX_ENGINE;
+  try {
+    await svc.investigate(goalFromPreset('medal'), { budget:{ pinpoint:0 } });
+    const manual = Object.values(svc.stateEvidence).find(e => e.value.labels)?.value;
+    assert.ok(manual);
+    await svc.overview({ budget:{ pinpoint:0 } });
+    const indices = Object.values(svc.stateEvidence).map(e => e.value).filter(v => v.labels);
+    const automatic = indices.at(-1);
+    globalThis.HEX_ENGINE = 'js';
+    assert.equal(await manual.rank(['medal']), null);
+    await assert.rejects(automatic.rank(['medal']), { code:'AUTO_WASM_REQUIRED' });
+  } finally {
+    if (previous === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = previous;
+  }
+});

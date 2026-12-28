@@ -1,4 +1,5 @@
 #include "hex_abi.hpp"
+#include "member_edges.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -8,6 +9,7 @@
 // such a label answers the question. The manual and automatic rankings share
 // it. Quantity words arrive from the host (js/analysis/quantity-words.js).
 namespace {
+using namespace hex::member;
 using U = uint32_t;
 using V = uint64_t;
 using I = int64_t;
@@ -194,7 +196,7 @@ struct Write { V place, root; U function, site, breadth; uint8_t width, mod, fla
 struct Bind { U function, label; float weight; int8_t width; uint8_t flags, kind, computed; V place, link; };   // link: root, or callee
 struct Result { double points; U function, site, bind, kind; };
 static_assert(sizeof(Write) == 32 && sizeof(Bind) == 32 && sizeof(Result) == 24);
-enum RowFlag : uint8_t { Vector = 1, Global = 2 };
+enum RowFlag : uint8_t { Vector = 1, Global = 2, Indexed = 4 };
 constexpr U kOffsets = 16384;
 constexpr U kLabels = 64;
 constexpr double kPoints = 55, kClear = .2;
@@ -226,6 +228,12 @@ double log2_of(U n) {                    // linear between powers of two
 // Is the writer's object the one that stood next to the label?
 double affinity(const Bind& b, const Write& w, const U* counts) {
   if ((b.flags ^ w.flags) & Global) return 0;
+  // REG-MEMBER-INDEXED (tests/pinpoint-3d-generic.test.mjs): [a,i]
+  // and [b,j] both have displacement zero. Offset rarity cannot link them.
+  if ((b.flags | w.flags) & Indexed) {
+    if (b.link && w.root && b.link != w.root) return 0;
+    if (!w.place && !(b.link && b.link == w.root)) return 0;
+  }
   if ((b.flags & Global) || b.function == w.function || (b.link && b.link == w.root)) return 1;
   // REG-MEMBER-RARE (tests/member-label-rank.test.mjs): offset 8 exists in
   // every class, 0x30c in a few. Without a type, rarity and nearby code
@@ -310,10 +318,81 @@ int32_t resolve(U* data, U size) {
   return int32_t(changed);
 }
 
-// header: [0] writes, [1] binds, [2] result capacity. Writes ascend by function.
+// REG-MEMBER-DELEGATE (tests/pinpoint-3d-generic.test.mjs). Bounded
+// direct edges only. One-instruction B thunks are ordinary tail edges and
+// consume one hop. A caller with seven calls never inherits a score, even
+// when the relevant call is first. Edges are ordered by caller.
+struct Edge {
+  U caller, callee, displacement;
+  uint16_t site;
+  uint8_t selector, flags; // K+1 or sentinel, forwarding bits | (calls << 1) | tail
+  U calls() const { return (flags >> 1) & 7; }
+  double weight() const { return flags & 1 ? .8 : .65; }
+};
+static_assert(sizeof(Edge) == 16);
+template<class T> U lower_bound(const T* rows, U count, U function) {
+  U lo = 0, hi = count;
+  while (lo < hi) {
+    const U mid = (lo + hi) / 2;
+    if (rows[mid].function < function) lo = mid + 1; else hi = mid;
+  }
+  return lo;
+}
+bool valid_edges(const Edge* edges, U n) {
+  U run = 0;
+  for (U i = 0; i < n; ++i) {
+    const auto& e = edges[i];
+    if (i && edges[i-1].caller > e.caller) return false;
+    run = i && edges[i-1].caller == e.caller ? run + 1 : 1;
+    // T1-M2 (test_member_analysis_native.cpp): a filtered table can omit
+    // calls, but two sites cannot both claim to be the caller's only call.
+    if (run > e.calls() || (run > 1 && (edges[i-1].calls() != e.calls() || edges[i-1].site >= e.site))) return false;
+    // T1-M2: even a uint16_t site of 16384 is outside every scanned function.
+    if (e.site >= kMaxFunctionWords || run > 6 ||
+        e.selector > kOutOfRangeSelector || e.displacement > kMaxDisplacement) return false;
+    // T1-B5 (test_member_analysis_native.cpp): an unrepresentable X0
+    // cannot also be forwarded, displaced or passed by a bare thunk.
+    if ((e.flags & kBadX0) && ((e.flags & (kForwardsX0 | kThunk)) || e.displacement)) return false;
+    if ((e.displacement && !(e.flags & kForwardsX0)) || (e.selector && (e.flags & kForwardsX1))) return false;
+    // A one-instruction thunk is just B at site zero, forwarding both arguments.
+    if ((e.flags & kThunk) && (e.flags != (kThunk | kForwardsX0 | kForwardsX1 | 3) ||
+                              e.site || e.selector || e.displacement)) return false;
+  }
+  return true;
+}
+template<class Visit> void paths(const Edge* edges, U n, const Edge& e, Visit visit) {
+  // T1-B5 (tests/pinpoint-3d-generic.test.mjs): SUB #16 followed by
+  // ADD #16 must not be scored as +16. Reject a bad offset at either hop.
+  if (e.calls() > 6 || e.caller == e.callee || (e.flags & kBadX0)) return;
+  visit(e.callee, e.weight(), e.displacement, e.selector);
+  U lo = 0, hi = n;
+  while (lo < hi) {
+    const U mid = (lo + hi) / 2;
+    if (edges[mid].caller < e.callee) lo = mid + 1; else hi = mid;
+  }
+  for (; lo < n && edges[lo].caller == e.callee; ++lo) {
+    const Edge& next = edges[lo];
+    if (next.calls() > 6 || next.callee == e.caller || next.callee == next.caller || (next.flags & kBadX0)) continue;
+    // T1-B5 (tests/pinpoint-3d-generic.test.mjs): +16 then +16
+    // reaches +32. A replaced X0 breaks that path. A replaced X1 must
+    // not turn a known incompatible selector into unrestricted credit.
+    if (e.displacement && !(next.flags & kForwardsX0)) continue;
+    const U total = e.displacement + next.displacement;
+    if (total > kMaxDisplacement) continue;
+    U selector = next.selector;
+    if (!selector && e.selector)
+      selector = next.flags & kForwardsX1 ? e.selector : kOutOfRangeSelector;
+    visit(next.callee, e.weight() * next.weight(), total, selector);
+  }
+}
+
+// header: [0] writes, [1] binds, [2] result capacity, [3] edges.
+// Writes ascend by function. The optional edge table follows the order arrays.
 int32_t rank(U* data, U size) {
   const U writes = data[0], binds = data[1], capacity = data[2];
-  const V want = 32 + V(writes) * sizeof(Write) + V(binds) * (sizeof(Bind) + 16) + V(kOffsets) * 4 + V(capacity) * sizeof(Result);
+  const U edge_count = data[3];
+  const V extra = edge_count ? V(edge_count) * sizeof(Edge) + V(writes) * 4 : 0;
+  const V want = 32 + extra + V(writes) * sizeof(Write) + V(binds) * (sizeof(Bind) + 16) + V(kOffsets) * 4 + V(capacity) * sizeof(Result);
   if (want != size) return -1;
   auto* p = reinterpret_cast<uint8_t*>(data + 8);
   const auto* w = reinterpret_cast<const Write*>(p); p += V(writes) * sizeof(Write);
@@ -325,6 +404,8 @@ int32_t rank(U* data, U size) {
   for (U i = 1; i < writes; ++i) if (w[i].function < w[i-1].function) return -1;
   U fields = 0, calls = 0;
   U* keyed = order + binds;
+  const auto* edges = reinterpret_cast<const Edge*>(keyed + binds);
+  if (!valid_edges(edges, edge_count)) return -1;
   for (U i = 0; i < binds; ++i) { crowd[i] = 0; if (b[i].kind) keyed[calls++] = i; else order[fields++] = i; }
   sort_rows(order, fields, [&](U x, U y) { return b[x].place != b[y].place ? b[x].place < b[y].place : x < y; });
   const auto each = [&](const Write& row, auto visit) {
@@ -371,6 +452,71 @@ int32_t rank(U* data, U size) {
     if (count == capacity) return -2;
     out[count++] = r;
   }
+  // Only direct evidence can seed propagation. A specialized offset is
+  // evidence for that path alone, not for every caller of the same writer.
+  const U direct = count;
+  auto* specialized = reinterpret_cast<U*>(const_cast<Edge*>(edges + edge_count));
+  if (edge_count) __builtin_memset(specialized, 0, writes * 4);
+  U budget = 1u << 20;
+  for (U h = 0; h < edge_count;) {
+    const U caller = edges[h].caller;
+    const U known = lower_bound(out, direct, caller);
+    Result best{};
+    do {
+      const auto& edge = edges[h];
+      paths(edges, edge_count, edge, [&](U leaf, double weight, U sub, U selector) {
+        const U hit = lower_bound(out, direct, leaf);
+        const bool matched = hit < direct && out[hit].function == leaf;
+        // T1-B5 (tests/pinpoint-3d-generic.test.mjs): a match at 48
+        // does not apply to 48 + 16*i for i=1. Recheck each write before
+        // crediting a path with a known selector or subobject.
+        if (!sub && !selector && matched && !out[hit].kind) {
+          const auto& r = out[hit];
+          if (weight * r.points > best.points) best = {weight * r.points, caller, edge.site, r.bind, 2};
+          return;
+        }
+        if (!sub && !selector) return;
+        const U start = lower_bound(w, writes, leaf);
+        for (U j = start; j < writes && w[j].function == leaf; ++j) {
+          if (!budget) { data[5] = 1; return; }
+          --budget;
+          Write projected = w[j];
+          const U scale = projected.flags >> 4;
+          if (scale || (sub && projected.parameter == 1)) {
+            // A known large selector cannot identify any scaled field.
+            // Unindexed writers may still take that constant as an amount.
+            if (scale && (!selector || selector == kOutOfRangeSelector || scale > kMaxScale)) continue;
+            const U delta = sub + (scale ? (selector - 1) << (scale - 1) : 0);
+            if (delta > kMaxDisplacement || projected.place > kMaxDisplacement - delta) continue;
+            projected.place += delta;
+            projected.flags &= Vector;
+            projected.root = 0;
+            if (!projected.place) continue;
+          } else if (!matched || out[hit].kind) continue;
+          each(projected, [&](U i, double a) {
+            const double points = .8 * b[i].weight * a * change(projected);
+            if (points <= 0) return;
+            // Preserve the writer's crowd penalty as an upper bound.
+            const double credit = matched && out[hit].points < points ? out[hit].points : points;
+            if (credit * weight > best.points) best = {credit * weight, caller, edge.site, i, 2};
+            if (matched) return; // retain the original writer exactly once
+            if (!specialized[start]) {
+              if (count == capacity) { data[5] = 1; return; }
+              specialized[start] = ++count;
+              out[count - 1] = {};
+            }
+            auto& writer = out[specialized[start] - 1];
+            if (points > writer.points) writer = {points, leaf, projected.site, i, 0};
+          });
+        }
+      });
+    } while (++h < edge_count && edges[h].caller == caller);
+    if (!best.points || (known < direct && out[known].function == caller)) continue;
+    const U own = lower_bound(w, writes, caller);
+    if (own < writes && w[own].function == caller) continue; // never credit a writer twice
+    if (count == capacity) { data[5] = 1; continue; }
+    out[count++] = best;
+  }
   // REG-MEMBER-SCALE (tests/member-label-rank.test.mjs): how close a label
   // stands to its field depends on the compiler, not on the writer. Compare
   // writers with the best one of this program (credits 0.36, Exp 0.97), but
@@ -384,6 +530,7 @@ int32_t rank(U* data, U size) {
 
 struct Shape { U function, site; float score; U flags; };
 struct Lead { double points; U row, order; };
+struct Caller { U function, site; };
 static_assert(sizeof(Shape) == 16 && sizeof(Lead) == 16);
 
 // REG-MEMBER-LEADS (tests/member-shape.test.mjs): thousands of functions of a
@@ -392,7 +539,9 @@ static_assert(sizeof(Shape) == 16 && sizeof(Lead) == 16);
 // header: [0] shapes, [1] result capacity.
 int32_t leads(U* data, U size) {
   const U count = data[0], capacity = data[1];
-  if (32 + V(count) * sizeof(Shape) + V(capacity) * sizeof(Lead) != size) return -1;
+  const U edge_count = data[2];
+  const V extra = edge_count ? V(edge_count) * sizeof(Edge) + V(capacity) * sizeof(Caller) : 0;
+  if (32 + extra + V(count) * sizeof(Shape) + V(capacity) * sizeof(Lead) != size) return -1;
   const auto* s = reinterpret_cast<const Shape*>(data + 8);
   auto* out = reinterpret_cast<Lead*>(const_cast<Shape*>(s + count));
   const auto before = [&](U a, U b) {
@@ -409,6 +558,54 @@ int32_t leads(U* data, U size) {
     // Equal forms are equally likely: they share the place of the first one.
     out[i].order = i && s[out[i].row].score == s[out[i - 1].row].score ? out[i - 1].order : i;
     out[i].points = kLead / (1 + out[i].order / kLeadHalf);
+  }
+  if (edge_count) {
+    const auto* edges = reinterpret_cast<const Edge*>(out + capacity);
+    if (capacity > 64 || !valid_edges(edges, edge_count)) return -1;
+    auto* callers = reinterpret_cast<Caller*>(const_cast<Edge*>(edges + edge_count));
+    Lead direct[64];
+    const U n = used;
+    for (U i = 0; i < n; ++i) {
+      direct[i] = out[i];
+      callers[i] = {s[out[i].row].function, s[out[i].row].site};
+    }
+    for (U h = 0; h < edge_count;) {
+      const U caller = edges[h].caller;
+      Lead best{};
+      U site = 0;
+      do {
+        const auto& e = edges[h];
+        paths(edges, edge_count, e, [&](U leaf, double weight, U, U) {
+          for (U j = 0; j < n; ++j) {
+            const auto& form = s[direct[j].row];
+            if (form.function == leaf && (form.flags & 3) && direct[j].points * weight > best.points) {
+              best = {direct[j].points * weight, direct[j].row, 0};
+              site = e.site;
+            }
+          }
+        });
+      } while (++h < edge_count && edges[h].caller == caller);
+      if (!best.points || (used == capacity && best.points <= out[used-1].points)) continue;
+      bool known = false;
+      for (U j = 0; j < n; ++j) known |= s[direct[j].row].function == caller;
+      if (known) continue;
+      // REG-MEMBER-DELEGATE (tests/pinpoint-3d-generic.test.mjs):
+      // seventy relays of one leaf used to evict every weaker assignment.
+      // Fill free slots, but reserve 15/16 of a full list for direct stores.
+      U at = used;
+      if (used < capacity) ++used;
+      else {
+        U writers = 0, weakestCaller = used;
+        for (U j = 0; j < used; ++j) {
+          if (callers[j].function == s[out[j].row].function) ++writers;
+          else weakestCaller = j;
+        }
+        at = writers > capacity - capacity / 16 ? used - 1 : weakestCaller;
+        if (at == used || best.points <= out[at].points) continue;
+      }
+      for (; at && best.points > out[at-1].points; --at) { out[at] = out[at-1]; callers[at] = callers[at-1]; }
+      out[at] = best; callers[at] = {caller, site};
+    }
   }
   data[4] = used;
   return int32_t(used);

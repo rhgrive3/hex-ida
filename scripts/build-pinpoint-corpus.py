@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Rebuild the public-app corpus for eval-pinpoint-corpus.mjs.
 
-  python3 -I scripts/build-pinpoint-corpus.py --out <dir> [--set development|training2|holdout|holdout2|all] \\
+  python3 -I scripts/build-pinpoint-corpus.py --out <dir> [--set development|training2|training3d|holdout|holdout2|holdout3d|all] \\
           [--only app,app] [--cache <dir>] [--fixture <json>]
 
-Reads tests/fixtures/pinpoint-public-apps.json, downloads the pinned archives,
+Reads pinpoint-3d-apps.json for 3D sets or pinpoint-public-apps.json otherwise.
+--set all selects the original pinpoint-public-apps.json only unless --fixture
+is supplied, in which case it selects all apps in that fixture.
+Downloads the pinned archives,
 takes one binary out of each, finds the answer functions by symbol name, then
 removes every symbol. Writes <out>/<set>/<app> and <app>.json (the table read by
 eval-pinpoint-ground-truth.mjs). Any hash or address mismatch is an error.
@@ -18,7 +21,7 @@ import argparse, hashlib, io, json, os, re, shutil, struct, subprocess, sys, tar
 from pathlib import Path
 
 MEMBER_LIMIT, UNPACKED_LIMIT = 512 << 20, 8 << 30
-SETS = 'development', 'training2', 'holdout', 'holdout2'
+SETS = 'development', 'training2', 'training3d', 'holdout', 'holdout2', 'holdout3d'
 
 
 def tool(name, *args, **kw):
@@ -244,9 +247,11 @@ def main():
     p.add_argument('--set', choices=(*SETS, 'all'), default='development')
     p.add_argument('--only', help='comma separated app names')
     p.add_argument('--cache', type=Path)
-    p.add_argument('--fixture', type=Path, default=Path(__file__).resolve().parent.parent / 'tests/fixtures/pinpoint-public-apps.json')
+    p.add_argument('--fixture', type=Path)
     o = p.parse_args()
-    fixture = json.loads(o.fixture.read_text(encoding='utf-8'))
+    default = 'pinpoint-3d-apps.json' if o.set.endswith('3d') else 'pinpoint-public-apps.json'
+    source = o.fixture or Path(__file__).resolve().parent.parent / 'tests/fixtures' / default
+    fixture = json.loads(source.read_text(encoding='utf-8'))
     apps = [a for a in fixture['apps'] if o.set in ('all', a['set'])]
     if o.only:
         only = set(o.only.split(','))

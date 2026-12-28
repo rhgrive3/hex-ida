@@ -692,7 +692,10 @@ export class InvestigationService {
     const regions = storeValue(this.app, 'regions');
     // Not `input`: a code-only and a full projection hold the same code.
     const facts = [...Object.values(fileBackedInputKey(this.app)), input.textVa, input.codeBytes.length, symbols.funcs, symbols.gen, kind === 'countdowns' ? null : strings];
-    const cached = this.stateEvidence[kind];
+    // T1-M1 (tests/state-key-rank.test.mjs): manual indices may return
+    // null without WASM. An overview must retain its mandatory batch runner.
+    const modeKey = `${kind}:${automatic ? 'auto' : 'manual'}`;
+    const cached = this.stateEvidence[modeKey];
     if (cached && facts.every((value, i) => value === cached.facts[i])) return cached.value;
     // REG-STATE-KEY-CACHE (tests/state-key-rank.test.mjs): renaming or a new
     // function list replaces symbols without a new epoch. Keep object identity
@@ -710,7 +713,7 @@ export class InvestigationService {
       return collect({ codeBytes:input.codeBytes, textVa:input.textVa, regions, symbols, strings, signal, automatic });
     }, options);
     this.shared.delete(key);
-    if (value) this.stateEvidence[kind] = { facts, value };
+    if (value) this.stateEvidence[modeKey] = { facts, value };
     return value;
   }
 
