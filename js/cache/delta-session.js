@@ -942,6 +942,8 @@ export class DeltaSessionStore {
     // source separately until it can be read again or explicitly deleted.
     this._rejectedIdb = new Set();
     this._rejectedLs = new Set();
+    /** @type {Map<string, ReturnType<typeof normalizeDeltaForStorage>>} */
+    this._pendingUnsaved = new Map();
     this.lastError = null;
     this.storageFailureCount = 0;
     this.lastStorageFailure = null;
@@ -954,7 +956,7 @@ export class DeltaSessionStore {
 
   getPendingUnsaved(deltaKey) {
     if (typeof deltaKey !== 'string' || !deltaKey.trim()) return null;
-    return this._pendingUnsaved?.get(deltaKey.trim()) ?? null;
+    return this._pendingUnsaved.get(deltaKey.trim()) ?? null;
   }
 
   isSaveBlocked(deltaKey) {
@@ -1300,7 +1302,7 @@ export class DeltaSessionStore {
       if (db) {
         try {
           const ok = await this._saveIndexedDB(db, cleanKey, storageRecord, recentEntry);
-          if (ok) this._pendingUnsaved?.delete(cleanKey);
+          if (ok) this._pendingUnsaved.delete(cleanKey);
           return ok;
         } catch {
           this._noteStorageFailure('IDB_WRITE_FAILED');
@@ -1309,11 +1311,11 @@ export class DeltaSessionStore {
       }
       const ok = this._saveLocalStorage(cleanKey, storageRecord, json, bytes, recentEntry);
       if (ok) {
-        this._pendingUnsaved?.delete(cleanKey);
+        this._pendingUnsaved.delete(cleanKey);
       } else {
         // Keep the latest failed record in memory so UI/retry can distinguish
         // an unpersisted draft from an older copy still on disk.
-        (this._pendingUnsaved ??= new Map()).set(cleanKey, storageRecord);
+        this._pendingUnsaved.set(cleanKey, storageRecord);
       }
       return ok;
     };
@@ -1470,7 +1472,7 @@ export class DeltaSessionStore {
           return false;
         }
       }
-      if (removed) this._pendingUnsaved?.delete(cleanKey);
+      if (removed) this._pendingUnsaved.delete(cleanKey);
       return removed && !this.isSaveBlocked(cleanKey);
     };
     const pending = this._writeChain.then(task, task);

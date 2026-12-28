@@ -1425,6 +1425,7 @@ export function buildSemanticNames(opts = {}) {
   return step.value;
 }
 
+/** @param {Parameters<typeof buildSemanticNames>[0]} [opts] */
 export function* buildSemanticNamesSteps(opts = {}) {
   const started = nowMs();
   const o = opts && typeof opts === 'object' ? opts : {};

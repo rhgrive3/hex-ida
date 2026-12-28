@@ -394,6 +394,10 @@ test('REG-SELREF-MEMBER-GUARD: writable selector rename never touches struct fie
   assert.equal(named.lines[7].text, `  d = s./* field note */unk_${h};`);
   assert.equal(named.lines[9].text, `    unk_${h};`);
   assert.equal(named.lines[10].text, `  struct S { uint64_t unk_${h}; };`);
-  assert.equal(named.lines[12].text, `    unk_${h};`);
+  assert.deepEqual(named.lines.slice(11, 14).map(line => line.text), [
+    '  struct M {',
+    `    uint64_t unk_${h};`,
+    '  };',
+  ]);
   assert.equal(named.tokens.get('selRef_init'), Q);
 });
