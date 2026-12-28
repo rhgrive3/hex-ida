@@ -1279,7 +1279,8 @@ function simplifyExpr(code, ctx) {
     }
     // small hex constants in comparisons read better in decimal
     if (s.includes(' 0x') || s.includes(' 0X')) {
-      s = s.replace(/([<>]=?|[=!]=) 0[xX]([0-9A-Fa-f]{1,2})\b(?![uUlL])/g, (all, op, hex) => `${op} ${parseInt(hex, 16)}`);
+      // The radix point can continue a C99 hex float (0x1.25p+2f).
+      s = s.replace(/([<>]=?|[=!]=) 0[xX]([0-9A-Fa-f]{1,2})\b(?![.uUlL])/g, (all, op, hex) => `${op} ${parseInt(hex, 16)}`);
     }
     // (A)(B)x with width(A) <= width(B) -> (A)x
     if (hasParen && s.includes(')')) {

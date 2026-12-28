@@ -3193,7 +3193,9 @@ Str simplify_expr(StyleCtx& ctx, Str code, const SimplifyEnv& env) {
           uint32_t hs = i + op_len + 3u;
           uint32_t he = hs;
           while (he < s.n && he < hs + 2u && is_hex(s.p[he])) ++he;
-          if (he > hs && (he == s.n || (!is_word(s.p[he])))) {
+          // A radix point can continue a hex floating literal. The
+          // word guard already covers a no-dot binary exponent and suffixes.
+          if (he > hs && (he == s.n || (s.p[he] != '.' && !is_word(s.p[he])))) {
             uint64_t val = 0ULL;
             if (parse_u64_lit(s.slice(i + op_len + 1u, he), val)) {
               if (!sb.push_str(a, s.slice(i, i + op_len)) || !sb.push_ch(a, ' ') || !sb.push_u64(a, val)) {

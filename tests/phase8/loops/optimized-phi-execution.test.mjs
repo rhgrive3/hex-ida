@@ -4,6 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
+import { decompileSemantic, enhanceSemanticDecompilation } from '../../../js/decompile.js';
+import { parseOperands } from '../../../js/arm64.js';
+import { decompileDecodedProductFunction } from '../../../tools/validation/phase8/decoded-function-adapter.mjs';
 import { closeFunctionOutput } from '../../../js/decompiler/c-output-closure.js';
 import { decompileEntry } from '../../../tools/validation/phase8/decompile-corpus.mjs';
 
@@ -50,4 +53,82 @@ for (const phase8Optimize of [false, true]) test('edge copies preserve ordinary 
   } finally {
     fs.rmSync(dir, { recursive:true, force:true });
   }
+});
+
+test('optimized merges retain proven local copies beside an opaque branch', () => {
+  const base = 0x100000n;
+  const outside = [0x1403fffb, 'b', '#0x200000'];
+  // Diamond followed either by a conditional exit to undecoded code or by a
+  // return that makes the identical external instruction unreachable.
+  const common = [
+    [0xb4000060, 'cbz', 'x0, #0x10000c'],
+    [0xd1000c01, 'sub', 'x1, x0, #3'],
+    [0x14000002, 'b', '#0x100010'],
+    [0xd28001a1, 'mov', 'x1, #13'],
+  ];
+  const observable = [
+    ...common, [0xb4000041, 'cbz', 'x1, #0x100018'], outside,
+    [0xaa0103e0, 'mov', 'x0, x1'], [0xd65f03c0, 'ret', ''],
+  ];
+  const unreachable = [
+    ...common, [0xaa0103e0, 'mov', 'x0, x1'], [0xd65f03c0, 'ret', ''], [0x1403fffa, 'b', '#0x200000'],
+  ];
+  function build(entries, phase8Optimize) {
+    return decompileDecodedProductFunction({
+      name:'opaque_phi_example', architecture:'arm64', platform:'linux', mode:'a64',
+      binaryId:'authored-opaque-phi-regression', sliceId:'synthetic',
+      decoderSemanticVersion:'arm64-known-words', instructions:entries.map(([word,mnemonic,opStr], i) => ({
+        word, mnemonic, opStr, ops:parseOperands(opStr), address:base+BigInt(i*4), length:4,
+        size:4, mode:'a64', instructionId:'opaque-'+i,
+        isBranch:mnemonic === 'b' || mnemonic === 'cbz', isConditional:mnemonic === 'cbz', isReturn:mnemonic === 'ret',
+        branchTarget:mnemonic === 'b' || mnemonic === 'cbz' ? BigInt(opStr.split('#').at(-1)) : null,
+      })),
+    }, { phase8Optimize, deterministicTransforms:true });
+  }
+  const ordinary = build(unreachable, true);
+  assert.ok(!ordinary.lossReasons?.includes('opaque-external-branch'), ordinary.pseudocode);
+  assert.match(ordinary.pseudocode, /local_phi_\d+\s*=/);
+  assert.doesNotMatch(ordinary.warnings.join('\n'), /merged values may be unresolved/);
+  const deferred = build(observable, true);
+  assert.ok(deferred.partial);
+  assert.ok(deferred.lossReasons.includes('opaque-external-branch'));
+  closeFunctionOutput(deferred);
+  const assigned = /^\s*(local_phi_\d+)\s*=(?!=)/m.exec(deferred.pseudocode);
+  assert.ok(assigned, deferred.pseudocode);
+  assert.match(deferred.pseudocode, new RegExp('return\\s+' + assigned[1] + '\\b'));
+  assert.doesNotMatch(deferred.pseudocode, /\b__hex_unresolved_merge\(\d+\)/);
+  if (compiler) {
+    const syntax = spawnSync(compiler, ['-std=gnu11', '-Werror=implicit-function-declaration', '-fsyntax-only', '-x', 'c', '-'],
+      { input:deferred.pseudocode, encoding:'utf8' });
+    assert.equal(syntax.status, 0, syntax.stderr);
+  }
+  const lowerLegacy = build(observable, false);
+  assert.match(lowerLegacy.pseudocode, /\bphi_\d+\s*=/);
+  assert.doesNotMatch(lowerLegacy.warnings.join('\n'), /merged values may be unresolved/);
+  // An invalid predecessor cannot authorize edge assignment. Here the
+  // optimizer must expose an unresolved value, not a fake bare local.
+  const ir = lowerLegacy.ir;
+  const join = ir.values.find(v => v.id === Number(assigned[1].split('_').at(-1)))?.def;
+  assert.ok(join?.incoming.length >= 2);
+  join.incoming = [{ ...join.incoming[0], from:ir.blocks.length }, ...join.incoming.slice(1)];
+  const rows = new Map();
+  for (const ins of ir.instructions) {
+    if (!rows.has(ins.row)) rows.set(ins.row, { row:ins.row, address:ins.address, mnemonic:'nop', ops:[] });
+  }
+  const model = { arch:'arm64', name:'synthetic_invalid_predecessor', instructions:[...rows.values()] };
+  const opts = { ir, phase8Optimize:true, profile:'deep' };
+  const uncertain = enhanceSemanticDecompilation(decompileSemantic(model,opts),model,opts);
+  closeFunctionOutput(uncertain);
+  assert.ok(uncertain.partial);
+  assert.match(uncertain.pseudocode, /\b__hex_unresolved_merge\(\d+\)/);
+  assert.doesNotMatch(uncertain.pseudocode, /\b(?:local_)?phi_\d+\b/);
+  assert.match(uncertain.pseudocode, /\b__hex_unresolved_merge\s*\(__HEX_ANY_ARGS\);/);
+
+  assert.match(uncertain.warnings.join('\n'), /has no executable definition/);
+  if (compiler) {
+    const syntax = spawnSync(compiler, ['-std=gnu11', '-Werror=implicit-function-declaration', '-fsyntax-only', '-x', 'c', '-'],
+      { input:uncertain.pseudocode, encoding:'utf8' });
+    assert.equal(syntax.status, 0, syntax.stderr);
+  }
+
 });

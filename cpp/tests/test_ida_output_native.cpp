@@ -330,6 +330,32 @@ static void sm(bool nested) {
   assert(emitted.find(nested ? "(x = y) && z" : "(a ? b : c)") !=
          std::string::npos);
 }
+// The comparison pretty-printer may rewrite true integers, not the
+// mantissa prefix of a C99 hexadecimal floating literal.
+static void test_comparison_hex_float_radix() {
+  using namespace hex_style;
+  VolatileArena arena;
+  StyleCtx ctx(arena, 0u, 10000u, 0u, 32u, 1);
+  const SimplifyEnv env{nullptr, str_c("int"), true, nullptr};
+  for (const auto* literal : {"0x1.25p+2f", "0X1.8P-2F", "0x1p+2", "0X1P-2",
+                              "3.125f", "1.25e+2", "0x1.p+2", "0xabc.defp+13",
+                              "0x.4p-2f", "0x2.0p0L"}) {
+    const std::string clause = std::string("if (a1 < ") + literal + ") return 1;";
+    const auto got = str(simplify_expr(ctx, str_c(clause.c_str()), env));
+    assert(got.find(literal) != std::string::npos);
+  }
+  const auto integer = str(simplify_expr(ctx, str_c("if (a1 < 0x22) return 1;"), env));
+  assert(integer.find("a1 < 34") != std::string::npos);
+  HexExprToken tokens[8]{};
+  for (const auto* literal : {"0x1.p+2", "0xabc.defp+13", "0x.4p-2f", "0X1P-2"}) {
+    const Str x = str_c(literal);
+    assert(hex_expr_tokenize(x.p, x.n, tokens, 8u) == 1);
+    assert(tokens[0].kind == HEX_EXPR_TOK_FNUM && tokens[0].len == x.n);
+  }
+  const Str malformed = str_c("0x1.2p+");
+  assert(hex_expr_tokenize(malformed.p, malformed.n, tokens, 8u) == HEX_EXPR_ERR_PARSE);
+  assert(!ctx.oom);
+}
 int main() {
   test_message_send_depth();
   using hex_style::is_stack_buf_store_only;
@@ -340,6 +366,7 @@ int main() {
   assert(is_stack_buf_store_only(str_c("stack_buf[10] = 99;")));
   assert(is_stack_buf_store_only(str_c("local_sp_1a = 99;")));
   assert(hex_type_arena_init() == HEX_OK);
+  test_comparison_hex_float_radix();
   test_sizeof_dependencies();
   test_volatile_reads();
   ptrs();

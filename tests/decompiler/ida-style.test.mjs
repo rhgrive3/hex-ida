@@ -1333,3 +1333,48 @@ test('REG-IDA-FNPTR-CAST-PARENS: a function pointer cast to an unknown return ty
     }
   }
 });
+
+test('readable comparison rewrites never turn a hex floating literal into decimal', () => {
+  // Authored comparison table. Values hit radix, signed exponent, no-dot,
+  // and length variants as well as normal decimal/hex-integer controls.
+  const input = [
+    'int comparison_fixture(float a1, double a2, unsigned a3)',
+    '{',
+    '    if (a1 < 0x1.25p+2f) return 1;',
+    '    if (a1 >= 0X1.8P-2F) return 2;',
+    '    if (a2 != 0x1p+2) return 3;',
+    '    if (a2 <= 0X1P-2) return 4;',
+    '    if (a1 == 3.125f) return 5;',
+    '    if (a2 > 1.25e+2) return 6;',
+    '    if (a2 < 0x1.p+2) return 7;',
+    '    if (a2 > 0xabc.defp+13) return 8;',
+    '    if (a1 == 0x.4p-2f) return 9;',
+    '    if (a2 == 0x2.0p0L) return 10;',
+    '    return a3 < 0x22;',
+    '}',
+  ].join('\n');
+  // Force nested tokenizer and formatting adapters off as well: this
+  // test must exercise JS even before the generated WASM is rebuilt.
+  const previous = globalThis.HEX_ENGINE;
+  globalThis.HEX_ENGINE = 'js';
+  let transformed, twice;
+  try {
+    transformed = liftReexecutableText(input, { _engine:'js' });
+    twice = liftReexecutableText(transformed.code, { _engine:'js' });
+  } finally {
+    if (previous === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = previous;
+  }
+  assert.equal(transformed.applied, true);
+  assert.equal(twice.code, transformed.code);
+  for (const literal of ['0x1.25p+2f', '0X1.8P-2F', '0x1p+2', '0X1P-2', '3.125f', '1.25e+2',
+    '0x1.p+2', '0xabc.defp+13', '0x.4p-2f', '0x2.0p0L']) {
+    assert.ok(transformed.code.includes(literal), 'the original full token should be preserved: ' + literal);
+  }
+  assert.match(transformed.code, /a3 < 34\b/);
+  const cc = ['clang','gcc'].find(bin => spawnSync(bin, ['--version'], { timeout:3000 }).status === 0);
+  assert.ok(cc, 'a local C compiler is required to validate emitted syntax');
+  const result = spawnSync(cc, ['-std=c11','-pedantic-errors','-fsyntax-only','-x','c','-'],
+    { input:transformed.code + '\n', encoding:'utf8', timeout:5000 });
+  assert.equal(result.status, 0, result.stderr);
+});

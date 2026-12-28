@@ -213,8 +213,13 @@ struct TidyCtx {
     const ExprNode& n = pool.nodes[nid];
     switch (n.kind) {
       case NK_NUM: return literal_type_str(n.text);
-      case NK_FNUM:
-        return (n.text.n > 0u && (n.text.p[n.text.n - 1u] == 'f' || n.text.p[n.text.n - 1u] == 'F')) ? kF32 : kF64;
+      case NK_FNUM: {
+        const char suffix = n.text.n ? n.text.p[n.text.n - 1u] : '\0';
+        // Long double's ABI width is not established by this formatter.
+        if ((suffix == 'l' || suffix == 'L') && n.text.n > 2u && n.text.p[0] == '0' &&
+            (n.text.p[1] == 'x' || n.text.p[1] == 'X')) return kUnknown;
+        return (suffix == 'f' || suffix == 'F') ? kF32 : kF64;
+      }
       case NK_STR: return make_ptr_c("char");
       case NK_SIZEOF: return kU64;
       case NK_ID: {

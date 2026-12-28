@@ -25,7 +25,7 @@ import {
   tidyExpressionsWasm,
 } from './ida-expr-wasm-bridge.js';
 
-const TOKEN_RE = /\s*(?:(0[xX][0-9A-Fa-f]+[uUlL]*|\d+[uUlL]*(?![.eE\w]))|(\d+\.\d*(?:[eE][-+]?\d+)?[fFlL]?|\d+[eE][-+]?\d+[fFlL]?)|("(?:\\.|[^"\\])*")|([A-Za-z_][A-Za-z0-9_]*(?:::~?[A-Za-z_][A-Za-z0-9_]*)*)|(->|\+\+|--|<<=|>>=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%&|^]=|[-+*/%&|^~!<>=?:,.()[\]]))/y;
+const TOKEN_RE = /\s*(?:(0[xX][0-9A-Fa-f]+[uUlL]*(?![.\w])|\d+[uUlL]*(?![.eE\w]))|(0[xX](?:[0-9A-Fa-f]+(?:\.[0-9A-Fa-f]*)?|\.[0-9A-Fa-f]+)[pP][-+]?\d+[fFlL]?(?![.\w])|\d+\.\d*(?:[eE][-+]?\d+)?[fFlL]?|\d+[eE][-+]?\d+[fFlL]?)|("(?:\\.|[^"\\])*")|([A-Za-z_][A-Za-z0-9_]*(?:::~?[A-Za-z_][A-Za-z0-9_]*)*)|(->|\+\+|--|<<=|>>=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%&|^]=|[-+*/%&|^~!<>=?:,.()[\]]))/y;
 
 const INT_SPELL = new Map([
   ['unsigned __int64', [64, false]], ['unsigned long long', [64, false]], ['unsigned long', [64, false]],
@@ -650,6 +650,8 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       case 'num': return literalType(n.text);
       case 'fnum': {
         const last = n.text.charCodeAt(n.text.length - 1);
+        // Long double's ABI width is not established by this formatter.
+        if ((last === 76 || last === 108) && /^0x/i.test(n.text)) return UNKNOWN;
         return (last === 102 || last === 70) ? F32 : F64;
       }
       case 'str': return CHAR_PTR;

@@ -64,6 +64,20 @@ export function readSemanticPhiNames(result, ir) {
   return binding?.ir === ir ? new Map(binding.names) : new Map();
 }
 
+export function readUnresolvedPhiDisposition(result, ir) {
+  const binding = phiNameBindings.get(result);
+  return binding?.ir === ir && binding.withheldReason === 'opaque-control';
+}
+
+export function opaquePhiPlaceholder(value) {
+  if (value?.def?.op !== OP.PHI || !Number.isSafeInteger(value.id) || value.id < 0 || value.id > 0xffffffff ||
+      !Number.isSafeInteger(value.bits) || value.bits <= 0 || value.bits > 64 || value.const != null) return null;
+  const values = (value.def.incoming || []).filter(edge => edge?.value?.id !== value.id).map(edge => edge?.value);
+  if (values.length && values.every(Boolean) &&
+      values.slice(1).every(input => samePhiIncomingValue(values[0], input))) return null;
+  return '__hex_unresolved_merge';
+}
+
 /** Producer-owned load and vector result bindings. These are presentation identities,
  * not alias/equivalence proofs; consumers may only reuse the exact SSA value. */
 export function readSemanticOrderedMaterializations(result, ir) {
@@ -3184,6 +3198,9 @@ export function renderValue(value, ctx, flags = {}) {
 
 function renderValueText(value, ctx, flags) {
   if (!value) return initialValueForm(ctx, 'unknown', 'unknown');
+  const marker = ctx.phiLowering?.withheldReason === 'opaque-control' && !ctx.phiVarNames?.has(value.id)
+    ? opaquePhiPlaceholder(value) : null;
+  if (marker) return initialValueForm(ctx, 'opaque-phi-value', marker + '(' + value.id + ')');
   const cxxRec = ctx.opts?.cxxEvidence?.receiver;
   if (ctx.materialNames?.has(value.id) && !flags.ignoreMaterial) {
     if (flags.asBase && isReceiverAlias(value, cxxRec, ctx)) return initialValueForm(ctx, 'cxx-this-receiver', 'this');
@@ -4454,13 +4471,18 @@ function buildPhiLowering(ctx) {
   const ir = ctx.ir;
   const blocks = ir.blocks || [];
   const reachable = ctx.graph?.reachable || new Set(blocks.map((_, i) => i));
-  // Vector joins can depend on opaque vector/memory producers. Do not mix a
-  // partial scalar copy set with such joins: the later control projector has
-  // to see the original edges until all participating values can be lowered.
+  // Preserve ordinary caller-proved edge copies even when another path has
+  // an opaque exit. Unallocated scalar joins on that partial route must not
+  // be presented as an ordinary call to phi() or as an assigned variable.
+  const withheldReason = ctx.opts?.phase8Optimize === true &&
+      ir.instructions.some(inst => reachable.has(inst.block) && inst.extra?.opaqueExternalTarget != null)
+    ? 'opaque-control' : null;
+  // Wide joins still retain the original phase 8 control projection.
   if (ctx.opts?.phase8Optimize === true && blocks.some((block, index) => reachable.has(index) &&
       [...(block?.phis || []), ...(block?.insts || [])].some(inst =>
         inst?.op === OP.PHI && inst.dst?.bits > 64 && inst.incoming?.length >= 2))) {
-    return { varNames: new Map(), edgeCopies: new Map(), decls: [], skippedPhiIds: new Set(), temps: new Map(), tempCounter: 0, baseReserved: new Set(), reserved: new Set() };
+    return { varNames: new Map(), edgeCopies: new Map(), decls: [], skippedPhiIds: new Set(),
+      temps: new Map(), tempCounter: 0, baseReserved: new Set(), reserved: new Set(), withheldReason };
   }
   const reserved = new Set();
   for (const local of ctx.types?.locals || []) {
@@ -4545,6 +4567,7 @@ function buildPhiLowering(ctx) {
     vars,
     varNames,
     edgeCopies,
+    withheldReason,
     reserved,
     baseReserved: new Set(reserved),
     temps: new Map(),
@@ -5977,6 +6000,10 @@ export function decompileSemantic(model, rawOpts = {}) {
   lines.push(line('ctrl', 0, '}'));
 
   const warnings = [...(types.warnings || [])];
+  if (ctx.phiLowering.withheldReason === 'opaque-control' &&
+      body.some(line => String(line.text).includes('__hex_unresolved_merge('))) {
+    warnings.push('Some merged values may be unresolved because outgoing control flow could not be proven. An unresolved merge has no executable definition.');
+  }
   if (state.gotos) warnings.push(`${state.gotos} control-flow edge(s) remain explicit because a safe source structure was not proven.`);
   if (coverage.mode === 'linear') warnings.push('Structured CFG proof was incomplete; faithful address/edge mode was used.');
   if (ctx.unknown) warnings.push(`${ctx.unknown} unsupported IR instruction(s) remain as __asm.`);
@@ -6009,7 +6036,7 @@ export function decompileSemantic(model, rawOpts = {}) {
     ...(lossReasons.length ? { completeness:'partial', partial:true, lossReasons } : {}),
     objcSyntax: opts?.objcSyntax === 'c' ? 'c' : 'objc',
   }, ctx), ctx), ctx), ctx, true), ctx);
-  phiNameBindings.set(result, { ir, names: new Map(ctx.phiVarNames) });
+  phiNameBindings.set(result, { ir, names: new Map(ctx.phiVarNames), withheldReason:ctx.phiLowering.withheldReason });
   const bindings = new Map();
   for (const [id, name] of ctx.materialNames) {
     const value = (ir.values || []).find((candidate) => candidate.id === id);

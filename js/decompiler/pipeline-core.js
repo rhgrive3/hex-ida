@@ -43,6 +43,7 @@ import { readSemanticStoreLineHistory, readSemanticStoreRenderHistory,
   readSemanticControlLineHistory, readSemanticControlRenderHistory,
   readSemanticConditionalRegions, readSemanticLocalDeclaration,
   readSemanticOrderedMaterializations, readSemanticStoreCompoundAdmission, readSemanticPhiNames,
+  readUnresolvedPhiDisposition, opaquePhiPlaceholder,
   buildCallResultMap, isSameCallReturnFamily, isCallClobberedValue, memoryElementType } from './semantic-core.js';
 import { buildNZCVConditionExpression } from './flag-semantics.js';
 import { readProjectedMemoryOperandTransition, projectedMemoryOperandTransitionExpected,
@@ -2169,6 +2170,9 @@ function canonicalPhiName(v, state) {
 
 function buildValueRaw(v, state, flags = {}) {
   if (!v) return expr.variable('unknown', 64, null);
+  const marker = state.opaquePhiDisposition && !state.phiNames?.has(v.id) ? opaquePhiPlaceholder(v) : null;
+  if (marker) return expr.intrinsic(marker, [expr.constant(v.id, 32, false)], v.bits, signedFor(state, v),
+    origin(v.def, v), { unresolvedMerge:true });
   const ordered = state.orderedMaterializations?.get(v.id);
   if (ordered && ordered.value === v && ordered.definition === v.def) {
     return expr.variable(ordered.name, v.bits || 64, signedFor(state, v), origin(v.def, v),
@@ -3666,6 +3670,7 @@ export function enhanceSemanticDecompilation(result, model, rawOpts = {}) {
     preservePhase8Unknown,
     inductionNames,
     phiNames: readSemanticPhiNames(result, result.ir),
+    opaquePhiDisposition: readUnresolvedPhiDisposition(result, result.ir),
     orderedMaterializations,
     localDeclarations,
     declPointerVarNames: extractDeclaredPointerVarNames(result.lines),
