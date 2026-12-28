@@ -1,15 +1,16 @@
 // @ts-check
 import { networkCallers } from './network-callers.js';
 import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
-import { GOALS, bindAutoGoal, isAutoGoal } from '../goals.js';
+import { bindAutoGoal, isAutoGoal } from '../goals.js';
 import { sortedWords } from './auto-structure-wasm.js';
 import { automaticWindows, referenceSpans } from './auto-rank-bounds.js';
 import { automaticLookups } from './auto-rank-lookup.js';
 import { autoVendorBatch } from '../vendors.js';
 import { presetScopeLexicon } from '../purpose-scope.js';
 import { scanLexicon } from './auto-rank-text.js';
-import { matchPresetsSteps } from './auto-rank-presets.js';
-import { goalFlags, identitySlots, makePick, pick, rankLinks, scoreMachine, stage, sortReasons } from './auto-rank-score.js';
+import { PRESET_IDS, matchGoalsSteps } from './auto-rank-presets.js';
+import { ASKED, KEEP_TIES, RESTORES, SEMANTIC_ORDER, goalFlags, identitySlots, late, makePick, pick, rankLinks, scoreMachine, stage, sortReasons } from './auto-rank-score.js';
+import { increaseLeads, virtualUpdates } from './auto-operation-wasm.js';
 
 const VENDOR_KIND = new Map([
   ['system', 1], ['ads', 2], ['crypto', 3], ['purchase', 4],
@@ -179,9 +180,9 @@ function rankRegion(rows, lo, hi, parse) {
 // the ProgramIndex after an investigation, so caches never cross a run.
 export function* prepareAutoRankSteps(opts) {
   const {dictionary, strings, symbols, vendors, normalizedClassOwners, normalizedRenames,
-    regionLo, regionHi, program} = opts;
+    regionLo, regionHi, program, ids = PRESET_IDS} = opts;
   const labels = Array.from(strings || []).filter(s => typeof s?.text === 'string');
-  const labelHits = yield* matchPresetsSteps(dictionary, labels.map(s => s.text));
+  const labelHits = yield* matchGoalsSteps(dictionary, labels.map(s => s.text), 0, ids);
   const symbolRows = [];
   const seen = new Set();
   function append(addr, name) {
@@ -197,7 +198,7 @@ export function* prepareAutoRankSteps(opts) {
     for (const [addr, row] of normalizedRenames || []) if (!seen.has(addr)) append(addr, row.name);
   }
   const names=rankRegion(symbolRows,regionLo,regionHi,opts.safeAddress);
-  const nameHits = yield* matchPresetsSteps(dictionary, names.map(s => s.name), 1);
+  const nameHits = yield* matchGoalsSteps(dictionary, names.map(s => s.name), 1, ids);
   const ownerIds = new Map(), entries = [], tokens = [], shared = [];
   function ownerEntry(name, entry, isShared) {
     if (!ownerIds.has(name)) ownerIds.set(name,ownerIds.size);
@@ -212,9 +213,9 @@ export function* prepareAutoRankSteps(opts) {
   }
   const ownerNames=Array.from(ownerIds.keys());
   const owners={...rankLinks(tokens,ownerNames.length),entries,shared};
-  const ownerHits = yield* matchPresetsSteps(dictionary, ownerNames, 10);
+  const ownerHits = yield* matchGoalsSteps(dictionary, ownerNames, 10, ids);
   const stateItems = opts.stateKeys?.items || [];
-  const stateHits = stateItems.length ? yield* matchPresetsSteps(dictionary, stateItems.map(item => item.key), 11) : null;
+  const stateHits = stateItems.length ? yield* matchGoalsSteps(dictionary, stateItems.map(item => item.key), 11, ids) : null;
   const vendor = vendorLookup(vendors, 7), textVendor = vendorLookup(null, 6);
   const matchedNames = [];
   for (const hits of nameHits.values()) for (const i of hits.keys()) matchedNames.push(names[i].name);
@@ -229,7 +230,7 @@ export function* prepareAutoRankSteps(opts) {
   }
   yield;
   return {
-    ...opts, windows:automaticWindows(program, symbols), lookups:automaticLookups(dictionary), autoWasm:true, labels, labelHits, names, nameHits, owners, ownerNames, ownerHits, stateItems, stateHits, vendor, textVendor,
+    ...opts, ids, windows:automaticWindows(program, symbols), lookups:automaticLookups(dictionary, ids), autoWasm:true, labels, labelHits, names, nameHits, owners, ownerNames, ownerHits, stateItems, stateHits, vendor, textVendor,
     nameAt:memo(a => normalizedRenames?.get(a)?.name || symbols?.nameAt?.(a) || null),
     functionAt:memo(a => symbols?.functionCount ? symbols.functionStartAt?.(a) ?? a : a),
     range:memo(a => program.functionRange(a) || null),
@@ -387,7 +388,7 @@ function collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, kind
 }
 
 function resolver(ctx, id, machine, kind) {
-  const index = GOALS.findIndex(g => g.id === id);
+  const index = ctx.ids.indexOf(id);
   const features = new Map([[null, {flags:4,score:0}], ['', {flags:4,score:0}]]);
   const owners = new Map([[null, {flags:0}]]);
   const attribution = [null];
@@ -472,7 +473,7 @@ function resolver(ctx, id, machine, kind) {
     }
     finish(added);
   }
-  return {classify, graph};
+  return {classify, finish, graph};
 }
 
 function body(ctx, machine, kind) {
@@ -501,22 +502,101 @@ function body(ctx, machine, kind) {
   }
 }
 
-function finalize(ctx, machine, limit) {
+// Timers which the program itself runs down. The shared ones may introduce a
+// function that nothing else named.
+function timers(ctx, machine, resolve, kind) {
+  const rows = (ctx.countdowns?.rows || [])
+    .filter(({addr}) => ctx.regionLo == null || (addr >= ctx.regionLo && addr < ctx.regionHi));
+  const total = rows.reduce((n, row) => n + +!!row.shared, 0), first = machine.rows.length;
+  const events = rows.filter(row => row.shared || machine.byAddr.has(row.addr)).map(({addr, site, shared}) => {
+    const c = machine.candidate(addr, site);
+    return {c, input:[c.id, shared ? late.sharedTimer : late.ownTimer, total], detail:{site, shared:!!shared, ...(shared ? {total} : {})}};
+  });
+  if (!events.length) return;
+  resolve.classify(machine.rows.slice(first), [], true);
+  for (const {c, out, detail} of machine.execute(stage.late, events).emitted) addReason(c, 'countdown', out[0], detail, kind);
+  resolve.finish(machine.rows.slice(first));
+}
+
+// A body whose end is only known from the next function. It may order what a
+// name or an owner already found, and never sets an extent.
+function boundedBodies(ctx, machine, kind) {
+  const {action} = ctx.operation ?? {};
+  const calculates = action === 'calculate', updates = !!ctx.operationCode && (action === 'set' || action === 'update');
+  if (!calculates && !updates) return;
+  const rows = Array.from(machine.execute(stage.bounded).ids, id => machine.rows[id])
+    .map(c => ({c, addr:c.value.addr, range:ctx.range(c.value.addr, c.value.addr)}))
+    .filter(row => row.range?.start === row.addr && row.range.end == null);
+  const events = [], bodies = [];
+  if (!rows.length) return;
+  for (const [i, end] of ctx.windows(rows).entries()) {
+    if (!end) continue;
+    const {c, addr} = rows[i], st = ctx.stats(addr + ':' + end, addr, end);
+    if (!st?.covered) continue;
+    if (calculates) events.push({c, input:[c.id, late.partialNumeric, +(st.ret > 0), Math.min(st.fmul, st.farith), Math.min(st.mul, st.div)],
+      code:'partial-numeric', detail:{mul:st.mul, div:st.div, fmul:st.fmul, farith:st.farith, complete:false}});
+    if (updates && st.indcall >= 3) bodies.push({c, start:addr, end});
+  }
+  for (const [i, hit] of virtualUpdates(ctx.operationCode, bodies).entries()) {
+    if (hit) events.push({c:bodies[i].c, input:[bodies[i].c.id, late.virtualUpdate], code:'virtual-update',
+      detail:{purposeVerified:false, complete:false}});
+  }
+  if (!events.length) return;
+  for (const {c, out, code, detail} of machine.execute(stage.late, events).emitted) addReason(c, code, out[0], detail, kind);
+}
+
+// Statistical read-modify-write shapes. Last, so that a shape-only row cannot
+// lead to further rows or collect points for generic arithmetic.
+function increases(ctx, goal, machine, resolve, kind) {
+  if (goal.expects?.increase !== true || !ctx.shapes?.size) return null;
+  const {candidates, limited, limit} = increaseLeads(ctx.shapes, ctx.program), first = machine.rows.length;
+  const events = candidates.map(detail => {
+    const c = machine.candidate(detail.addr, detail.site);
+    return {c, input:[c.id, late.increaseShape, +detail.identityKnown], detail};
+  });
+  if (events.length) {
+    resolve.classify(machine.rows.slice(first), [], true);
+    for (const {c, out, detail} of machine.execute(stage.late, events).emitted) {
+      c.value.structuralOnly = true;
+      addReason(c, 'increase-shape', out[0], detail, kind);
+    }
+  }
+  return limited ? { capped:true, reason:'increase-shapes-capped', limit } : null;
+}
+
+function publish(machine, c) {
+  const v = c.value;
+  if (c.published) return v;
+  const stats = machine.read(c);
+  v.score = stats.score;
+  v.confidence = stats.confidence;
+  v.stars = stats.stars;
+  for (const {reason,extra} of c.reasons) {
+    if ((stats.flags & 128) && reason.code === 'string-ref') reason.points = extra;
+    v.reasons.push(reason);
+  }
+  c.published = true;
+  return v;
+}
+
+const ORDER_ONLY = new Set(['partial-numeric', 'virtual-update']);
+// The candidates that later steps may verify: without shape-only rows, and in
+// the order that they had before any order-only points.
+function semanticOrder(machine, limit, flags) {
+  const {ids} = machine.execute(stage.final, [], flags | SEMANTIC_ORDER);
+  return Array.from(ids.subarray(0, limit), id => {
+    const value = publish(machine, machine.rows[id]), points = machine.read(machine.rows[id]).orderOnly;
+    return points ? {...value, score:value.score - points, reasons:value.reasons.filter(r => !ORDER_ONLY.has(r.code))} : value;
+  });
+}
+
+function finalize(ctx, machine, limit, flags = 0, typed = false) {
   const {ids, slots, total} = machine.execute(stage.final);
   const values = [];
   for (const id of ids) {
-    const c = machine.rows[id], v = c.value;
-    const stats = machine.read(c);
-    v.score = stats.score;
-    v.confidence = stats.confidence;
-    v.stars = stats.stars;
-    for (const {reason,extra} of c.reasons) {
-      if ((stats.flags & 128) && reason.code === 'string-ref') reason.points = extra;
-      v.reasons.push(reason);
-    }
-    values.push(v);
+    values.push(publish(machine, machine.rows[id]));
   }
-  const semanticCandidates = values.slice(0, limit);
+  const semanticCandidates = typed ? semanticOrder(machine, limit, flags) : values.slice(0, limit);
   const events = [];
   if (typeof ctx.program?.statsOf === 'function' && slots.length) {
     const entries = Array.from(slots, slot => {
@@ -546,8 +626,11 @@ function finalize(ctx, machine, limit) {
 export function* rankAutoGoalSteps(ctx, goal, limit, cryptoConstants, reasonKind) {
   if (isAutoGoal(goal)) bindAutoGoal(goal, ctx.lookups.forGoal(goal));
   const notes = [];
+  let leadSampling = null;
   if (!ctx.program) notes.push('no-program-index');
-  const flags = goalFlags(goal, ctx.program, presetScopeLexicon.values.has(goal.id));
+  const typed = !!ctx.typed;
+  const flags = goalFlags(goal, ctx.program, presetScopeLexicon.values.has(goal.id)) |
+    (typed ? ASKED | (ctx.operation ? KEEP_TIES : 0) | (goal.persistenceDirection === 'input' ? RESTORES : 0) : 0);
   const machine = scoreMachine(flags, limit);
   const labels = collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, reasonKind);
   yield;
@@ -557,11 +640,17 @@ export function* rankAutoGoalSteps(ctx, goal, limit, cryptoConstants, reasonKind
   if (ctx.program) {
     resolve.graph(notes);
     yield;
+    if (typed) timers(ctx, machine, resolve, reasonKind);
     body(ctx, machine, reasonKind);
     yield;
+    if (typed) {
+      boundedBodies(ctx, machine, reasonKind);
+      leadSampling = increases(ctx, goal, machine, resolve, reasonKind);
+      yield;
+    }
   }
   return {
-    ...finalize(ctx, machine, limit), matchedStrings:labels.all.map(r => r.item),
-    matchedStringsComplete:!labels.capped, notes, leadSampling:null,
+    ...finalize(ctx, machine, limit, flags, typed), matchedStrings:labels.all.map(r => r.item),
+    matchedStringsComplete:!labels.capped, notes, leadSampling,
   };
 }

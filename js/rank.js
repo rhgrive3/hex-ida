@@ -1,10 +1,10 @@
 import { networkCallers } from './analysis/network-callers.js';
 import { runSteps } from './core/steps.js';
 import { prepareAutoRankSteps, rankAutoGoalSteps, autoClassOwners } from './analysis/auto-rank-run.js';
-import { presetDictionary, matchPresets } from './analysis/auto-rank-presets.js';
+import { presetDictionary, queryDictionary, matchPresets } from './analysis/auto-rank-presets.js';
 import { compilePresetRules, scanPresetRules, rankNameBatch, rankCandidateBatch } from './analysis/rank-wasm.js';
 import { restoreEvidenceWeight } from './analysis/persistence-intent.js';
-import { GOALS, matchField, matchText, matchName, numericSymbolRole, isDiagnosticString, isExcludedText, normalizeCallableName, normalizeIdentifierBoundaries, symbolMutationKind } from './goals.js';
+import { GOALS, autoQueryGoal, matchField, matchText, matchName, numericSymbolRole, isDiagnosticString, isExcludedText, normalizeCallableName, normalizeIdentifierBoundaries, symbolMutationKind } from './goals.js';
 import { createContextOnlyOwnerCheck, createPeripheralOwnerCheck } from './purpose-scope.js';
 import { vendorOf, vendorInText, vendorConflicts, classFromSymbol } from './vendors.js';
 import { boundedVirtualUpdate } from './analysis/bounded-virtual-update.js';
@@ -440,11 +440,15 @@ function useOperationEvidence(goal) {
 
 const ASSET_FILENAME_RE = /^[\w./\\%+-]+\.(?:png|jpe?g|webp|gif|svg|bmp|tga|dds|pvr|ktx|astc|mp3|wav|ogg|m4a|caf|aac|acb|awb|mp4|mov|webm|json|xml|plist|csv|dat|bin|pak|bundle|unity3d|asset|prefab|mat|anim|fnt|ttf|otf|shader|glsl|metal|spv|csb|csd|ccbi|skel|atlas)$/i;
 
+const RANK_CHECKS = [
+  ASSERT_OR_SOURCE_RE, SHORT_CMP_EXCL_RE, SHORT_CMP_TAG_RE, SHORT_CMP_ASSERT_RE,
+  STUB_LIBC_RE, STUB_RUNTIME_RE, STUB_SWIFT_META_RE, ASSET_FILENAME_RE, /^(?:unhandled|ignoring)\b|\bis invalid\.?$/i,
+];
 export function rankDictionary() {
-  return presetDictionary([
-    ASSERT_OR_SOURCE_RE, SHORT_CMP_EXCL_RE, SHORT_CMP_TAG_RE, SHORT_CMP_ASSERT_RE,
-    STUB_LIBC_RE, STUB_RUNTIME_RE, STUB_SWIFT_META_RE, ASSET_FILENAME_RE, /^(?:unhandled|ignoring)\b|\bis invalid\.?$/i,
-  ]);
+  return presetDictionary(RANK_CHECKS);
+}
+export function rankQueryDictionary(goal) {
+  return queryDictionary(goal, RANK_CHECKS, useOperationEvidence(goal) ? ROUTINE_DIAGNOSTIC_RE : null);
 }
 
 export function autoPresetFieldMatches(texts) {
@@ -530,14 +534,14 @@ export function prepareRankContext(options = {}) {
   return runSteps(prepareRankContextSteps(options));
 }
 
-export function* prepareRankContextSteps({ strings = null, symbols = null, region = null, vendors = null, classOwners = null, program = null, stateKeys = null, fieldLabels = null, valueForms = null, autoWasm = false } = {}) {
+export function* prepareRankContextSteps({ strings = null, symbols = null, region = null, vendors = null, classOwners = null, program = null, stateKeys = null, fieldLabels = null, valueForms = null, autoWasm = false, request = null } = {}) {
   const { lo: regionLo, hi: regionHi } = computeRegionBounds(region);
   const normalizedClassOwners = autoWasm ? autoClassOwners(classOwners,parseClassOwnerAddr) : normalizeClassOwners(classOwners);
   const normalizedRenames = buildNormalizedRenames(symbols);
 
   if (autoWasm) return yield* prepareAutoRankSteps({
-    dictionary:rankDictionary(), safeAddress:safeBigInt, strings, symbols, program, regionLo, regionHi, normalizedClassOwners,
-    normalizedRenames, vendors, stateKeys, fieldLabels, valueForms,
+    dictionary:request?.dictionary ?? rankDictionary(), safeAddress:safeBigInt, strings, symbols, program, regionLo, regionHi, normalizedClassOwners,
+    normalizedRenames, vendors, stateKeys, fieldLabels, valueForms, ...request,
   });
 
   // Scan each owner once. Allocate entry lists only for owners that hit.
@@ -731,6 +735,21 @@ export function prepareBoundedIndexedBodyWindows(program, symbols, {maxBytes = B
 // The automatic report ranks many goals against one prepared context.
 export function rankAutoCandidatesSteps({ goal, sharedContext, limit = 40, cryptoConstants = null }) {
   return rankAutoGoalSteps(sharedContext, goal, limit, cryptoConstants, reasonKind);
+}
+
+/**
+ * One typed request, matched and ranked by the engine alone. Returns the goal
+ * whose names the later steps must match, bound to the same dictionary.
+ */
+export function* rankRequestSteps({ goal, limit = 40, cryptoConstants = null, shapes = null, operationCode = null, countdowns = null, fieldLabels = null, valueForms = null, ...input }) {
+  const bound = autoQueryGoal(goal);
+  const context = yield* prepareRankContextSteps({ ...input, autoWasm:true, request:{
+    dictionary:rankQueryDictionary(bound), ids:[bound.id], typed:true, shapes, operationCode,
+    countdowns:goal.expects?.countdown ? countdowns : null,
+    operation:useOperationEvidence(bound) ? bound.query : null,
+  }, fieldLabels:new Map([[bound.id, fieldLabels ?? []]]), valueForms:new Map([[bound.id, valueForms ?? []]]) });
+  const ranked = yield* rankAutoGoalSteps(context, bound, limit, cryptoConstants, reasonKind);
+  return { goal:bound, ranked };
 }
 
 export function rankCandidates({ goal, strings, program, symbols, region, limit = 40, vendors = null, cryptoConstants = null, classOwners = null, sharedContext = null, shapes = null, operationCode = null, stateKeys = null, countdowns = null, fieldLabels = null, valueForms = null, autoWasm = false }) {

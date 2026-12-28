@@ -69,7 +69,9 @@ int32_t hex_auto_rank_vendors(uint8_t* block,U bytes,U events,U groups,U vendors
 }
 
 namespace {
-enum Goal : U { Numeric=1,Store=2,Compare=4,Crypto=8,Game=16,Ads=32,Purchase=64,Program=128,NoVendorConflicts=256 };
+enum Goal : U { Numeric=1,Store=2,Compare=4,Crypto=8,Game=16,Ads=32,Purchase=64,Program=128,NoVendorConflicts=256,
+  // A typed request (REG-QUERY-RANK, tests/wasm-query-rank.test.mjs).
+  Asked=512,KeepTies=1024,Restores=2048,Semantic=4096 };
 enum Name : U { Stub=16,Peripheral=32,Context=64,NonValue=128 };
 enum Vendor : U { System=1,Advertising=2,Security=3,Commerce=4,OtherConflict=5,Low=8 };
 constexpr U none=UINT32_MAX;
@@ -260,18 +262,21 @@ namespace {
 enum Status : U {
   Active=1,Strong=2,OnlyOwner=4,WeakShape=8,Scope=16,Getter=32,
   Tainted=64,Half=128,LinkedIn=256,LinkedOut=512,HasStats=1024,
-  WeakName=2048,OwnerHit=4096,Tagged=8192,LowVendor=16384,PartialOwners=32768,SymbolScope=65536
+  WeakName=2048,OwnerHit=4096,Tagged=8192,LowVendor=16384,PartialOwners=32768,SymbolScope=65536,Named=131072,ShapeOnly=262144
 };
 struct State {
   A address;
   double score,base;
   U flag,vendor;
   U labels[3],constants[3];
+  // Half of the text points until Seeds. Then the points which only order the
+  // list and must not count as confidence.
   U reduction,hits;
 };
 struct Event { double x[12]; };
 static_assert(sizeof(State)==64 && sizeof(Event)==96);
-enum Stage : U { Evidence,Classify,Seeds,Expand,Scan,Body,Final,Ties,Reasons };
+enum Stage : U { Evidence,Classify,Seeds,Expand,Scan,Body,Final,Ties,Reasons,Late,Bounded };
+enum LateKind : U { SharedTimer,OwnTimer,PartialNumeric,VirtualUpdate,IncreaseShape };
 enum EvidenceKind : U { Constant,Reference,NameHit,OwnerMatch,NetworkCall,StateKey,ValueForm };
 U unique(U (&seen)[3],U id) {
   if(!id) return 3;
@@ -288,7 +293,7 @@ double add(State& c,double points) {
   ++c.hits;
   return rounded(points);
 }
-double vote(State& c,double* x) {
+double vote(State& c,double* x,U goal) {
   const U kind=x[1];
   // REG-NETWORK-CALL (tests/wasm-auto-rank.test.mjs): a verified edge
   // to _send should outrank the 25-point CDBufferLoadRequest name.
@@ -322,7 +327,8 @@ double vote(State& c,double* x) {
   // only strengthens functions which something else ties to the purpose. x[2]:
   // the form is called by code that names the purpose, which is such a tie.
   if(kind==ValueForm) {
-    if(!(c.flag&Active) && !x[2]) return 0;
+    // A typed request names one quantity, so there a form may stand alone.
+    if(!(c.flag&Active) && !x[2] && !(goal&Asked)) return 0;
     // REG-MEMBER-FORM-TEXT (tests/member-shape.test.mjs): the word "score" in a
     // function also chose its place among the forms. A result screen got 32 for
     // the text and 47 for the form, and passed the function that saves "score"
@@ -358,8 +364,30 @@ double vote(State& c,double* x) {
   }
   x[7]=points!=0;
   const auto shown=add(c,points);
-  if(shown>=18) c.flag|=Strong;
+  if(shown>=18) c.flag|=Strong|Named;
   return shown;
+}
+// Observations which cannot say what a value means. They come after the graph,
+// so that they never select or strengthen a neighbour.
+double late(State& c,const double* x) {
+  const U kind=x[1];
+  // REG-COUNTDOWN-SHARED (tests/state-key-rank.test.mjs): every animation owns
+  // a private timer, but few functions run down one the whole program shares.
+  if(kind==SharedTimer) {
+    const double share=48/(x[2]>1?x[2]:1);
+    return add(c,share>12?share:12);
+  }
+  if(kind==OwnTimer) return (c.flag&Active)?add(c,8):0;
+  if(kind==IncreaseShape) {
+    if((c.flag&(WeakShape|Tainted)) || ((c.flag&Active) && c.score>0)) return 0;
+    c.flag|=ShapeOnly;
+    return add(c,x[2]?8:4);
+  }
+  // x[2]: the whole window was read and returns. A product with a sum, or with
+  // a quotient, is a computation; one of them alone also occurs in indexing.
+  if(kind==PartialNumeric && !(x[2] && (x[3] || x[4]))) return 0;
+  c.reduction+=12;
+  return add(c,12);
 }
 // Vendor events are sent in priority order. A shared-only ownership
 // inference requires every owner to have an attribution.
@@ -427,7 +455,7 @@ extern "C" HEX_WASM_EXPORT("hex_auto_rank_score")
 int32_t hex_auto_rank_score(uint8_t* block,U bytes,U n,U count,U stage,U goal,U limit) {
   const bool compact=stage&256;
   stage&=~256u;
-  if(!valid(block,bytes) || n>110000 || count>85000 || stage>Reasons ||
+  if(!valid(block,bytes) || n>110000 || count>85000 || stage>Bounded || stage==Reasons ||
       bytes!=n*72+count*96+8 || limit>110000) return -1;
   auto* header=reinterpret_cast<U*>(block);
   header[0]=header[1]=0;
@@ -443,7 +471,8 @@ int32_t hex_auto_rank_score(uint8_t* block,U bytes,U n,U count,U stage,U goal,U 
     for(U j=0;j<6;++j) if(!__builtin_isfinite(x[j]) || x[j]<0 || x[j]>4294967295.) return -1;
     if(x[0]>=n) return -1;
     auto& c=rows[U(x[0])];
-    if(stage==Evidence) x[5]=vote(c,x);
+    if(stage==Evidence) x[5]=vote(c,x,goal);
+    if(stage==Late) x[5]=late(c,x);
     if(stage==Classify) classify(c,x,goal);
     if(stage==Expand) {
       if(x[1]>=n) return -1;
@@ -454,7 +483,7 @@ int32_t hex_auto_rank_score(uint8_t* block,U bytes,U n,U count,U stage,U goal,U 
     // REG-AUTO-RANK-PROJECTION (tests/wasm-auto-rank.test.mjs). Keep
     // evidence that rounded to zero, but never materialize discarded votes
     // or intermediate vendor events. The original index identifies detail.
-    if(compact && ((stage==Evidence && (x[5] || x[7])) ||
+    if(compact && ((stage==Evidence && (x[5] || x[7])) || (stage==Late && x[5]) ||
         (stage==Classify && x[5]==4 && x[7]) ||
         (stage==Expand && (x[5] || x[6])) ||
         (stage==Body && (x[6] || x[7] || x[8] || x[9] || x[10])))) {
@@ -462,25 +491,31 @@ int32_t hex_auto_rank_score(uint8_t* block,U bytes,U n,U count,U stage,U goal,U 
       events[emitted++]=events[i];
     }
   }
-  if(stage==Seeds || stage==Scan || stage==Final) {
+  if(stage==Seeds || stage==Scan || stage==Final || stage==Bounded) {
 
     for(U i=0;i<n;++i) {
       auto& c=rows[i];
       if(!(c.flag&Active)) continue;
-      if(stage==Scan && c.score<=10 && (c.flag&Tainted)) continue;
+      if((stage==Scan || stage==Bounded) && c.score<=10 && (c.flag&Tainted)) continue;
+      // An indexed prefix is weaker than a known function. It needs a name.
+      if(stage==Bounded && (!(c.flag&Named) || (c.flag&(WeakShape|HasStats)))) continue;
       if(stage==Seeds) {
         // REG-STATE-KEY-SEEDS (tests/state-key-rank.test.mjs): the 40 seeds
         // share their score with callers and callees. State-key points must
         // not push a function with matching text out of them; in an
         // open source game that took the calls-match points from the right one.
         const double state=c.base;
+        c.reduction=0;
         c.base=c.score-state;
         if(state>0 && c.base<=1e-9) continue;
         c.labels[0]=c.labels[1]=0;
       }
       if(stage==Final) {
-        if(c.score<=0) continue;
-        c.base=1-hex::auto_math::exp(-c.score/45);
+        const double shown=c.score-c.reduction;
+        if(c.score<=0 || ((goal&Semantic) && (shown<=0 || (c.flag&ShapeOnly)))) continue;
+        c.base=shown>0?1-hex::auto_math::exp(-shown/45):0;
+        // The direction of a text does not show that its input was applied.
+        if((goal&Restores) && c.base>0.49) c.base=0.49;
         c.labels[0]=c.base>=0.85?5:c.base>=0.7?4:c.base>=0.5?3:c.base>=0.3?2:1;
         c.labels[1]=0;
       }
@@ -488,7 +523,10 @@ int32_t hex_auto_rank_score(uint8_t* block,U bytes,U n,U count,U stage,U goal,U 
     }
     if(stage!=Scan) sort_indices(order,tmp,used,[&](U a,U b) {
       const auto& l=rows[a];const auto& r=rows[b];
-      const double x=stage==Seeds?l.base:l.score,y=stage==Seeds?r.base:r.score;
+      const auto value=[&](const State& s) {
+        return stage==Seeds?s.base:(goal&Semantic)?s.score-s.reduction:s.score;
+      };
+      const double x=value(l),y=value(r);
       return x!=y?x>y:l.address<r.address;
     });
     if(stage==Seeds) {
@@ -496,9 +534,10 @@ int32_t hex_auto_rank_score(uint8_t* block,U bytes,U n,U count,U stage,U goal,U 
       for(U i=0;i<used && i<40;++i) if(!(rows[order[i]].flag&Tainted)) order[selected++]=order[i];
       used=selected;
     }
+    if(stage==Bounded && used>512) used=512;
     if(stage==Final) {
       U pending=0,remaining=512;
-      if((goal&(Store|Numeric))==(Store|Numeric)) {
+      if((goal&(Store|Numeric))==(Store|Numeric) && !(goal&(KeepTies|Semantic))) {
         for(U i=0,end;i<used && i<limit;i=end) {
           end=i+1;
           while(end<used && rows[order[end]].score==rows[order[i]].score) ++end;
@@ -1213,7 +1252,11 @@ int32_t hex_auto_rank_windows(uint8_t* block,U bytes,U n,U nr,U ne) {
   const auto* exec=reinterpret_cast<const Bound*>(regions+nr);
   for(U i=0;i<n;++i) {
     auto& w=rows[i];
-    bool valid=w.flags==3 && w.observed==w.start && w.next>w.start && w.next-w.start<=1024;
+    // The upper half may raise the limit for a caller which reads the code.
+    A most=w.flags>>32;
+    if(!most) most=1024;
+    else if(most>32768) return -1;
+    bool valid=(w.flags&0xffffffff)==3 && w.observed==w.start && w.next>w.start && w.next-w.start<=most;
     U hits=0;
     for(U j=0;valid && j<nr;++j) {
       const auto& r=regions[j];

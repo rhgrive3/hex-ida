@@ -165,6 +165,7 @@ const OPTIONAL_TARGET_SRCS = [
   'cpp/src/analysis/auto_purpose.cpp',
   'cpp/src/analysis/auto_summary.cpp',
   'cpp/src/analysis/auto_verify.cpp',
+  'cpp/src/analysis/auto_operation.cpp',
   'cpp/src/analysis/auto_rank_text.cpp',
   'cpp/src/analysis/auto_rank_score.cpp',
   'cpp/src/analysis/auto_rank.cpp',
@@ -242,7 +243,7 @@ const HEX_ENGINE_OZ_UNITS = new Set([
 export function hexEngineUnitOptLevel(rel) {
   if (HEX_ENGINE_OZ_UNITS.has(rel)) return '-Oz';
   if (HEX_ENGINE_OS_SRCS.has(rel)) return '-Os';
-  if (/^cpp\/src\/analysis\/auto_(control|fusion|function|tree|xref|rtti|objc|shapes|threshold|threshold_sources|role|tiny|structure|purpose|verify|rank_score)\.cpp$/.test(rel)) return '-Oz';
+  if (/^cpp\/src\/analysis\/auto_(control|operation|fusion|function|tree|xref|rtti|objc|shapes|threshold|threshold_sources|role|tiny|structure|purpose|verify|rank_score)\.cpp$/.test(rel)) return '-Oz';
   return HEX_ENGINE_OZ_SRC.test(rel) ? '-Oz' : '-O3';
 }
 
