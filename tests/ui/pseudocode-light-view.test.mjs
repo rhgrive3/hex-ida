@@ -394,7 +394,9 @@ test('JS-style reading is reversible, keeps source rows and never links a synthe
       { kind: 'stmt', indent: 1, text: '*/' },
       { kind: 'stmt', indent: 1, text: 'return readUint32(value);' }, BODY.at(-1)];
     const raw = lines.map(lineText).join('\n');
+    let patchAddress = null;
     const view = createDecompilerProvenanceView({ value: { pseudocode: raw, lines } }, {
+      isPatched: address => address === patchAddress,
       text: ja => ja, hostViewMenu: true, cleanView: false, idaStyle: false, lineNotes: false,
       resolveCallee: name => name === 'readUint32' ? 4096n : null, onOpenCallee() {},
     });
@@ -415,6 +417,18 @@ test('JS-style reading is reversible, keeps source rows and never links a synthe
     assert.match(view.code.textContent, /memory\.writeUint32\(a1, 0\);/);
     assert.match(view.code.textContent, /return \*a1;/);
     assert.equal(rows[PRELUDE.length + 2].dataset.originalC, lineText(lines[PRELUDE.length + 2]));
+    // PR #10217: refreshing an edited patch set must restore the C tooltip.
+    const decl = rows[PRELUDE.length + 2];
+    const originalTitle = decl.title;
+    assert.ok(originalTitle.includes('uint32_t'));
+    patchAddress = 4096n;
+    view.refreshPatchMarks();
+    assert.ok(decl.classList.contains('patched'));
+    assert.notEqual(decl.title, originalTitle);
+    patchAddress = null;
+    view.refreshPatchMarks();
+    assert.equal(decl.classList.contains('patched'), false);
+    assert.equal(decl.title, originalTitle);
     assert.equal(view.code.querySelectorAll('.tok-fn-link').length, 1);
     assert.equal(view.getCompilableText(), raw);
     view.setStringAt(() => null);

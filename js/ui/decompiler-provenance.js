@@ -926,7 +926,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
   plainTextInput(input, { enterKeyHint: 'go' });
   const rows = [];
   const rowsByOrig = new Map();
+  const patchTitles = new Map();
   const markPatched = row => {
+    if (!patchTitles.has(row)) patchTitles.set(row, row.title);
     row.classList.add('patched');
     row.title = text('書き換えた命令を含む行', 'Line includes a patched instruction');
   };
@@ -1696,6 +1698,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       code.replaceChildren();
       rows.length = 0;
       rowsByOrig.clear();
+      patchTitles.clear();
       selectedOrigIndices = null;
       const activeLines = cleanViewOn ? cleanLines : indexedRaw;
       shownLines = activeLines;
@@ -2076,10 +2079,16 @@ export function createDecompilerProvenanceView(query, options = {}) {
     code,
     foldBar,
     navigation,
-    // REG-X86-PATCH-MARKS: decoded instruction widths can add markers
-    // without rebuilding the rows or disturbing the current selection.
+    // PR #10217 (pseudocode-light-view.test.mjs): restore the original
+    // C tooltip when a patch goes away. Clear before reapplying so any
+    // contributing address can mark a merged row, regardless of order.
     refreshPatchMarks: () => {
       if (destroyed || !options.isPatched) return;
+      for (const [row, title] of patchTitles) {
+        row.classList.remove('patched');
+        row.title = title;
+      }
+      patchTitles.clear();
       for (const [idx, group] of rowsByOrig) {
         if (sourceAddrsOf(idx).some(options.isPatched)) {
           for (const row of group) markPatched(row);
