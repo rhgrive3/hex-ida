@@ -134,7 +134,12 @@ export function* graphicsSteps(specs, symbols, program, strings, options = {}) {
 export function graphicsClassifier(domain, names, kinds, label = 'engine') {
   const operation = 'hex_' + domain;
   const spec = {domain, operation, names, kinds, label, countKey:label === 'api' ? 'byApi' : 'byEngine'};
-  const has = () => getEngineMode() !== 'js' && typeof getHexEngineExports()?.[operation] === 'function';
+  function has() {
+    if (getEngineMode() === 'js') return false;
+    const ex = getHexEngineExports();
+    if (!ex) return false;
+    return typeof ex[operation] === 'function';
+  }
   function scan(symbols, program = null, strings = [], options = {}) {
     return runSteps(graphicsSteps([spec], symbols, program, strings, options))[0];
   }
