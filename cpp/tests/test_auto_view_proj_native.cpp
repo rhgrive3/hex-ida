@@ -148,6 +148,49 @@ int main() {
   assert(hex_auto_view_proj(tiny, 64, 16, 32, 2) == HEX_ERR_INVALID_ARG);
   assert(o2[0] == 0xdeadbeefu && o2[1] == 0xcafebabeu);
 
+  // Itanium mangled names + raylib matrix helpers
+  {
+    const std::vector<std::string> extra_names = {
+        "_ZN11UnityEngine6Camera18WorldToScreenPointERKNS_7Vector3E",
+        "_ZN11UnityEngine6Camera23get_worldToCameraMatrixEv",
+        "_ZN11UnityEngine6Camera20get_projectionMatrixEv",
+        "_ZN17APlayerController28ProjectWorldLocationToScreenERK7FVectorR9FVector2Db",
+        "_ZN13FViewMatrices13GetViewMatrixEv",
+        "_ZN13FViewMatrices23GetViewProjectionMatrixEv",
+        "_ZN3glm6lookAtIfLNS_9qualifierE0EEENS_3matILi4ELi4ET_XT0_EEERKNS_3vecILi3ES3_XT0_EEES8_S8_",
+        "_ZN3glm11perspectiveIfEENS_3matILi4ELi4ET_LNS_9qualifierE0EEES2_S2_S2_S2_",
+        "_ZN3glm5orthoIfEENS_3matILi4ELi4ET_LNS_9qualifierE0EEES2_S2_S2_S2_",
+        "MatrixFrustum",
+        "rlFrustum",
+        "rlGetMatrixModelview",
+        "rlSetMatrixModelview",
+        "rlGetMatrixProjection",
+        "rlGetMatrixProjectionStereo",
+        "rlSetMatrixProjection",
+        "rlSetMatrixProjectionStereo",
+        "_Z16MatrixLookAtFuncv",
+    };
+    const auto er = run_batch(extra_names);
+    assert(er[0].engine == 1 && er[0].kind == 1);
+    assert(er[1].engine == 1 && er[1].kind == 2);
+    assert(er[2].engine == 1 && er[2].kind == 3);
+    assert(er[3].engine == 2 && er[3].kind == 1);
+    assert(er[4].engine == 2 && er[4].kind == 2);
+    assert(er[5].engine == 2 && er[5].kind == 4);
+    assert(er[6].engine == 5 && er[6].kind == 2);
+    assert(er[7].engine == 5 && er[7].kind == 3);
+    assert(er[8].engine == 5 && er[8].kind == 3);
+    assert(er[9].engine == 3 && er[9].kind == 3);
+    assert(er[10].engine == 3 && er[10].kind == 3);
+    assert(er[11].engine == 3 && er[11].kind == 2);
+    assert(er[12].engine == 3 && er[12].kind == 2);
+    assert(er[13].engine == 3 && er[13].kind == 3);
+    assert(er[14].engine == 3 && er[14].kind == 3);
+    assert(er[15].engine == 3 && er[15].kind == 3);
+    assert(er[16].engine == 3 && er[16].kind == 3);
+    assert(er[17].engine == 0 && er[17].kind == 0);
+  }
+
   std::puts("test_auto_view_proj_native: PASS");
   return 0;
 }

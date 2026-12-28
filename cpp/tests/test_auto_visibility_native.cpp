@@ -159,6 +159,31 @@ int main() {
   assert(hex_auto_visibility(tiny, 64, 16, 32, 2) == HEX_ERR_INVALID_ARG);
   assert(o2[0] == 0xdeadbeefu && o2[1] == 0xcafebabeu);
 
+  // Itanium mangled names + GL_ARB_occlusion_query extensions
+  {
+    const std::vector<std::string> extra_names = {
+        "_ZN11UnityEngine15GeometryUtility14TestPlanesAABBEPNS_5PlaneERKNS_6BoundsE",
+        "_ZN11UnityEngine7Physics8LinecastERKNS_7Vector3ES3_",
+        "_ZN11UnityEngine8Renderer13get_isVisibleEv",
+        "_ZN11AController13LineOfSightToEPK6AActor7FVectorb",
+        "_Z18GetRayCollisionBox3Ray11BoundingBox",
+        "GLAD_GL_ARB_occlusion_query",
+        "GLAD_GL_ARB_occlusion_query2",
+        "GL_ARB_occlusion_query",
+        "_Z21glBeginQueryOcclusionjv",
+    };
+    const auto er = run_batch(extra_names);
+    assert(er[0].engine == 1 && er[0].kind == 2);
+    assert(er[1].engine == 1 && er[1].kind == 3);
+    assert(er[2].engine == 1 && er[2].kind == 4);
+    assert(er[3].engine == 2 && er[3].kind == 3);
+    assert(er[4].engine == 7 && er[4].kind == 3);
+    assert(er[5].engine == 3 && er[5].kind == 1);
+    assert(er[6].engine == 3 && er[6].kind == 1);
+    assert(er[7].engine == 3 && er[7].kind == 1);
+    assert(er[8].engine == 0 && er[8].kind == 0);
+  }
+
   std::puts("test_auto_visibility_native: PASS");
   return 0;
 }

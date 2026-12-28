@@ -63,9 +63,51 @@ bool contains_exact_token(const B* s, U len, const char* needle, size_t nlen) {
   return false;
 }
 
+
+// Parses length-prefixed identifier tokens inside Itanium C++ ABI mangled names
+// (`_Z...` / Mach-O `__Z...`). Only matches when `<decimal_len><exact chars>`
+// yields a complete identifier token matching `needle` verbatim.
+bool itanium_mangled_has_token(const B* s, U len, const char* needle, size_t nlen) {
+  if (nlen == 0 || nlen > len) return false;
+  U start = 0;
+  if (len >= 3 && s[0] == '_' && s[1] == 'Z') {
+    start = 2;
+  } else if (len >= 4 && s[0] == '_' && s[1] == '_' && s[2] == 'Z') {
+    start = 3;
+  } else {
+    return false;
+  }
+
+  for (U i = start; i < len; ) {
+    if (s[i] >= '1' && s[i] <= '9') {
+      U val = 0;
+      U j = i;
+      while (j < len && s[j] >= '0' && s[j] <= '9') {
+        const U digit = static_cast<U>(s[j] - '0');
+        if (val > 6553u || (val == 6553u && digit > 5u)) {
+          val = 0;
+          break;
+        }
+        val = val * 10u + digit;
+        ++j;
+      }
+      if (val > 0 && j <= len && val <= len - j) {
+        if (val == nlen && std::memcmp(s + j, needle, nlen) == 0) {
+          return true;
+        }
+        i = j + val;
+        continue;
+      }
+    }
+    ++i;
+  }
+  return false;
+}
+
 template <size_t N>
 inline bool has_tok(const B* s, U len, const char (&needle)[N]) {
-  return contains_exact_token(s, len, needle, N - 1);
+  return contains_exact_token(s, len, needle, N - 1) ||
+         itanium_mangled_has_token(s, len, needle, N - 1);
 }
 
 inline bool has_unreal_context(const B* s, U len) {
@@ -118,10 +160,14 @@ Match classify_view_proj_name(const B* s, U len) {
   if (has_tok(s, len, "GetWorldToScreen") || has_tok(s, len, "GetWorldToScreenEx")) {
     return {kEngineRaylib, kKindWorldToScreen};
   }
-  if (has_tok(s, len, "GetCameraMatrix") || has_tok(s, len, "MatrixLookAt")) {
+  if (has_tok(s, len, "GetCameraMatrix") || has_tok(s, len, "MatrixLookAt") ||
+      has_tok(s, len, "rlGetMatrixModelview") || has_tok(s, len, "rlSetMatrixModelview")) {
     return {kEngineRaylib, kKindViewMatrix};
   }
-  if (has_tok(s, len, "MatrixPerspective") || has_tok(s, len, "MatrixOrtho")) {
+  if (has_tok(s, len, "MatrixPerspective") || has_tok(s, len, "MatrixOrtho") ||
+      has_tok(s, len, "MatrixFrustum") || has_tok(s, len, "rlFrustum") ||
+      has_tok(s, len, "rlGetMatrixProjection") || has_tok(s, len, "rlGetMatrixProjectionStereo") ||
+      has_tok(s, len, "rlSetMatrixProjection") || has_tok(s, len, "rlSetMatrixProjectionStereo")) {
     return {kEngineRaylib, kKindProjectionMatrix};
   }
 

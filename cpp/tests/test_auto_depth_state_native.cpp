@@ -94,6 +94,11 @@ int main() {
       "my_glDepthFunc_helper",
       "resetDepthWriteEnabled",
       "myZTestFlag",
+      "_Z11glDepthFuncj",
+      "_Z16glad_glDepthFuncj",
+      "__Z11glDepthFuncj",
+      "_Z17vkCmdSetDepthBiasP17VkCommandBuffer_Tfff",
+      "_Z14my_glDepthFuncj",
       "",
   };
 
@@ -138,7 +143,12 @@ int main() {
   assert(res[32].api == 0 && res[32].kind == 0); // my_glDepthFunc_helper
   assert(res[33].api == 0 && res[33].kind == 0); // resetDepthWriteEnabled
   assert(res[34].api == 0 && res[34].kind == 0); // myZTestFlag
-  assert(res[35].api == 0 && res[35].kind == 0); // empty
+  assert(res[35].api == 2 && res[35].kind == 3); // _Z11glDepthFuncj
+  assert(res[36].api == 2 && res[36].kind == 3); // _Z16glad_glDepthFuncj
+  assert(res[37].api == 2 && res[37].kind == 3); // __Z11glDepthFuncj
+  assert(res[38].api == 4 && res[38].kind == 2); // _Z17vkCmdSetDepthBias...
+  assert(res[39].api == 0 && res[39].kind == 0); // _Z14my_glDepthFuncj
+  assert(res[40].api == 0 && res[40].kind == 0); // empty
 
   // 2. Boundary / invalid argument rejections
   alignas(8) uint8_t tiny[32] = {};

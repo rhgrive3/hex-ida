@@ -136,6 +136,25 @@ int main() {
   e[1] = 8;
   assert(hex_auto_bone_coords(tiny, 32, 8, 16, 1) == HEX_ERR_INVALID_ARG);
 
+  // Itanium mangled name + newly recovered raylib ARM64 symbols
+  {
+    const std::vector<std::string> extra_names = {
+        "_ZN21USkinnedMeshComponent13GetBoneMatrixEi",
+        "BuildPoseFromParentJoints",
+        "LoadBoneInfoGLTF.isra.0",
+        "boneNormalMatrices.0",
+        "vertexBoneWeights",
+        "_Z16GetBoneMatrixFooi",
+    };
+    const auto er = run_batch(extra_names);
+    assert(er[0].engine == 2 && er[0].kind == 2); // unreal boneMatrix (mangled)
+    assert(er[1].engine == 3 && er[1].kind == 1); // BuildPoseFromParentJoints
+    assert(er[2].engine == 3 && er[2].kind == 3); // LoadBoneInfoGLTF.isra.0
+    assert(er[3].engine == 3 && er[3].kind == 2); // boneNormalMatrices.0
+    assert(er[4].engine == 4 && er[4].kind == 4); // vertexBoneWeights
+    assert(er[5].engine == 0 && er[5].kind == 0); // mangled false-positive guard
+  }
+
   std::puts("test_auto_bone_coords_native: PASS");
   return 0;
 }
