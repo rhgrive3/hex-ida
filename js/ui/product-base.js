@@ -33,7 +33,8 @@ import { debugLayoutsWasm } from '../decompiler/ida-batch-wasm.js';
 import { cStringLiteral } from '../decompiler/string-literals.js';
 import { loadDisplayDataForApp, loadSlotCommentsForApp, nameDataSlots } from '../decompiler/data-slots.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
-import { cfgGraph, callGraph, renderGraph, graphLegend } from '../graphview.js';
+import { cfgGraph, cfgInstructionText, callGraph, renderGraph, graphLegend } from '../graphview.js';
+import { MAX_CHARS, MAX_LINES, textUnits } from '../graph-routing.js';
 import { classifyFunction, discoverSubsystems } from '../recognition/classifier.js';
 import { traceAppFunction, runtimeEvidenceForApp } from '../runtime/app-runtime.js';
 import {
@@ -4764,7 +4765,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             slotComments = await loadSlotCommentsForApp(app, model, { signal: localSignal });
             return model?.instructions ?? null;
           },
-          nameAt: (a) => { try { return prettyName(app.symbols?.nameAt?.(a)) || null; } catch { return null; } },
+          nameAt: instructionNameAt,
           commentAt: (a) => [slotComments.get(String(a)), app.notes?.comment?.(a)].filter(Boolean).join(' · '),
           onSelect: (a) => {
             askedFromAssembly = a;
@@ -4990,6 +4991,22 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     }
   };
 
+  function instructionNameAt(target) {
+    try { return prettyName(app.symbols?.nameAt?.(target)) || null; }
+    catch { recordFallback('product-base:instruction-name'); return null; }
+  }
+
+  function flowBlockSubtitle(node) {
+    // PR #10210 (tests/ui/workbench-boundaries.browser.mjs): tapping a
+    // clipped “bl _long_function_…” opens Code instead of the SVG title.
+    // Include those full calls in the text list for touch readers.
+    const parts = node.addr != null ? [addressText(node.addr)] : [];
+    for (const line of node.lines.slice(0, MAX_LINES)) {
+      if (/^bl\s/i.test(line) && textUnits(line) > MAX_CHARS) parts.push(line);
+    }
+    return parts.join(' · ');
+  }
+
   const renderFlow = (res) => {
     const map = rowMapper();
     if (!map.supported) {
@@ -4998,7 +5015,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     }
     const graph = cfgGraph(res.model, {
       rowOfAddress: map.rowOfAddress,
-      text: (insn) => insn.mnemonic + ' ' + insn.operands,
+      nameAt: instructionNameAt,
       onNode: (_block, target) => { if (target == null) return; setSyncAddress(app, addr, target); router.navigate('/code/' + BigInt(target).toString()); },
     });
     if (!graph.nodes.length) { content.replaceChildren(emptyState(text('フローを作れませんでした', 'No control flow available'), text('この関数には図にできるブロック情報がありません。', 'This function has no graphable block information.'))); return; }
@@ -5012,7 +5029,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const rows = h('div', 'ui-list');
     graph.nodes.forEach((node, index) => rows.append(listRow({
       title: String(node.label || node.title || node.id || `Block ${index + 1}`),
-      subtitle: node.addr != null ? addressText(node.addr) : '',
+      subtitle: flowBlockSubtitle(node),
       // Same destination as tapping the block in the graph.
       onClick: node.addr != null ? () => { setSyncAddress(app, addr, node.addr); router.navigate('/code/' + BigInt(node.addr).toString()); } : null,
     })));
@@ -5088,9 +5105,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             const insts = Array.isArray(b?.insts) ? b.insts : (Array.isArray(b?.instructions) ? b.instructions : null);
             if (!insts?.length) return [];
             return insts.slice(0, 24).map((inst) => {
-              const mnemonic = String(inst?.mnemonic ?? '').trim();
-              const operands = String(inst?.operands ?? '').trim();
-              if (mnemonic) return operands ? `${mnemonic} ${operands}` : mnemonic;
+              if (String(inst?.mnemonic ?? '').trim()) return cfgInstructionText(inst, instructionNameAt);
               const op = String(inst?.op ?? inst?.kind ?? '').trim();
               const sub = String(inst?.sub ?? '').trim();
               return sub ? `${op}.${sub}` : op;
@@ -5177,7 +5192,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           const rows = h('div', 'ui-list');
           nodes.forEach((node, index) => rows.append(listRow({
             title: String(node.title || node.label || node.id || `Block ${index + 1}`),
-            subtitle: node.addr != null ? addressText(node.addr) : '',
+            subtitle: flowBlockSubtitle(node),
             onClick: node.addr != null ? () => { setSyncAddress(app, addr, node.addr); router.navigate('/code/' + BigInt(node.addr).toString()); } : null,
           })));
           list.append(rows);

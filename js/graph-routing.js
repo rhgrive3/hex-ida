@@ -101,11 +101,14 @@ export function layoutNodes(nodes, edges, byId) {
   const size = new Map();
   for (const n of nodes) {
     const lines = (n.lines || []).slice(0, MAX_LINES + 1);
-    const longest = Math.max(
-      n.title ? textUnits(n.title) : 0,
-      ...lines.map((l) => Math.min(String(l ?? '').length, MAX_CHARS)), 8);
+    // REG-FLOW-CALL (tests/ui/workbench-boundaries.browser.mjs): Chromium
+    // rounds the 12.5px mono advance to 8px. A 46-column symbol needs all
+    // 368px between the two insets, including in a compact single block.
+    const width = Math.max(
+      Math.max(n.title ? textUnits(n.title) : 0, 8) * (compact ? 7.65 : CHAR_W),
+      ...lines.map(line => Math.min(textUnits(line), MAX_CHARS) * 8));
     size.set(n.id, {
-      w: Math.round(longest * (compact ? 7.65 : CHAR_W) + padX * 2),
+      w: Math.round(width + padX * 2),
       h: padY * 2 + (n.title ? lineHeight : 0) + Math.max(1, lines.length) * lineHeight + 4,
     });
   }
