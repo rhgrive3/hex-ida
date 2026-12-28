@@ -24,7 +24,7 @@ import { evidence, exclusiveLR, rarityLR, EXCLUSIVE_MAX_STRINGS, manualEvidence,
 import { verifyFunctionHandlesField, selfRegisters } from '../verify.js';
 import { findValueUpdates, constantComparisons, stripHeavyIrRefs } from '../dataflow.js';
 import { composePinpointFields } from '../pinpoint-fields.js';
-import { vendorsOf, vendorOf, vendorConflicts } from '../vendors.js';
+import { vendorsOf, vendorOf, vendorConflicts, vendorOwnsState } from '../vendors.js';
 import { evidenceFor as shapeEvidenceFor, byGoal as shapesByGoal } from '../shapes.js';
 import { autoChangeAt, autoProofTally, autoShapeTargets } from '../analysis/auto-purpose-wasm.js';
 import { describePurpose, changeAt } from '../purpose.js';
@@ -252,7 +252,7 @@ export async function pinpointLocation(opts) {
   const models = [];
   const orderedRanked = o.autoWasm
     ? (await import('../analysis/auto-function-wasm.js')).autoLocationSeeds(goal, ranked)
-    : ranked.filter((cand) => !(cand.vendor && vendorConflicts(goal.id, cand.vendor)));
+    : ranked.filter((cand) => !vendorOwnsState(goal.id, cand.vendor));
   const toAnalyze = o.analyze ? (o.autoWasm ? orderedRanked : orderedRanked.slice(0, 8)) : [];
   for (const cand of toAnalyze) {
     if (cancelled() || spent(o)) break;

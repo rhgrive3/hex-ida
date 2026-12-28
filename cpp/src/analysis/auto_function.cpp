@@ -302,7 +302,11 @@ int32_t hex_auto_function(uint8_t* block,U bytes,U stage,U count,U tail) {
     for(U i=0;i<count;++i) {
       if(!valid_count(data[i][0],15)) return -1;
       if(stage==Location) {
-        if(!vendor_conflict(h[0],data[i][0])) keep(i);
+        // REG-LIBRARY-STATE (tests/rust-v0-goal-names.test.mjs). A value inside
+        // ossl_quic_handle_frames was the "likely" login state (x28@1640).
+        // A recognized library (6) can implement a goal. The value it stores
+        // is its own. Low-confidence matches (6|8) still seed locations.
+        if(data[i][0]!=6 && !vendor_conflict(h[0],data[i][0])) keep(i);
         if(used==8) break;
       } else {
         if(i==60) break;

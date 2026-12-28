@@ -114,6 +114,14 @@ const VENDOR_PATTERNS = [
   { vendor: 'FreeType', kind: 'library', re: /^_?FTC?_/ },
   { vendor: 'SQLite', kind: 'library', re: /^_?sqlite3_/ },
   { vendor: 'OpenSSL', kind: 'library', re: /^_?(?:SSL|EVP|CRYPTO|OPENSSL|X509|ASN1|BIO|PEM|HMAC|OSSL|BORINGSSL)_|\bbssl::/ },
+  // REG-EMBEDDED-LIBRARY (tests/rust-v0-goal-names.test.mjs). Statically linked
+  // internals reach the goals too: ossl_qrl_enc_level_set_key_update was a
+  // "likely" player level and ZSTD_litLengthPrice a purchase price. Only
+  // prefixes owned by the library itself, matched with their case.
+  { vendor: 'OpenSSL', kind: 'library', re: /^_?(?:ossl|openssl|ssl3|tls1|dtls1|OCSP|PKCS7|PKCS12|i2d|d2i)_/ },
+  { vendor: 'Zstandard', kind: 'library', re: /^_?(?:ZSTD|ZSTDMT|ZDICT|HUF|FSE)_/ },
+  { vendor: 'LZ4', kind: 'library', re: /^_?(?:LZ4|LZ4F|LZ4HC)_/ },
+  { vendor: 'Mbed TLS', kind: 'library', re: /^_?mbedtls_/ },
   { vendor: 'libpng', kind: 'library', re: /^_?png_(?:create|destroy|read|write|set|get)/ },
   { vendor: 'Skia', kind: 'library', re: /\bSk(?:Canvas|Paint|Bitmap|Image|Surface|Shader|Path)\b/ },
   { vendor: 'ICU', kind: 'library', re: /\bicu(?:_\d+)?::/ },
@@ -725,4 +733,14 @@ export function vendorConflicts(goalId, vendor) {
   if (goalId === 'crypto' && vendor.kind === 'crypto') return false;
   if (goalId === 'purchase' && (vendor.kind === 'purchase' || vendor.kind === 'ads')) return false;
   return NON_ADS_CONFLICT_KINDS.has(vendor.kind);
+}
+
+/**
+ * REG-LIBRARY-STATE (tests/rust-v0-goal-names.test.mjs). A known library can
+ * implement a goal (OpenSSL for login), but the value it stores is its own
+ * state. ossl_quic_handle_frames x28@1640 was the "likely" login value.
+ */
+export function vendorOwnsState(goalId, vendor) {
+  if (vendorConflicts(goalId, vendor)) return true;
+  return !!vendor && vendor.confidence !== 'low' && ['library', 'engine', 'runtime'].includes(vendor.kind);
 }
