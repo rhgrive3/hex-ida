@@ -1801,6 +1801,8 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   };
 }
 
+const LABEL_POINTS = 55; // kPoints in member_rank.cpp
+
 // Evidence from fields and timers, for functions without any name or text.
 // Weights come from the engine (state_key_rank.cpp); only the goal match is
 // applied here, exactly as the automatic path does in auto_rank_score.cpp.
@@ -1818,11 +1820,12 @@ function addStateEvidence({ goal, stateKeys, countdowns, fieldLabels, valueForms
         writes:use.writes, updates:use.updates, serializer:use.serializer, named:use.named, writers:use.writers } });
     }
   }
+  const textPoints = (addr) => (byAddr.get(addr.toString())?.reasons ?? [])
+    .reduce((sum, r) => sum + (r.code === REASON.STRING_REF ? r.points : 0), 0);
   // A saved key and a label describe the same field: keep the stronger hint.
   for (const row of fieldLabels || []) {
     // REG-MEMBER-ONCE: a label the function reads itself was paid as its text.
-    const paid = row.reader !== row.addr ? 0 : (byAddr.get(row.addr.toString())?.reasons ?? [])
-      .reduce((sum, r) => sum + (r.code === REASON.STRING_REF ? r.points : 0), 0);
+    const paid = row.reader !== row.addr ? 0 : textPoints(row.addr);
     if (!inside(row.addr) || row.points - paid <= (best.get(row.addr)?.points ?? 0)) continue;
     best.set(row.addr, { points:row.points - paid, code:REASON.FIELD_LABEL,
       detail:{ label:row.label, site:row.site, keyed:row.keyed, reader:row.reader } });
@@ -1833,7 +1836,9 @@ function addStateEvidence({ goal, stateKeys, countdowns, fieldLabels, valueForms
   // The form of a value update, which needs no text at all. It cannot say which
   // value, so it ranks below a matching key or label (member_rank.cpp).
   for (const row of valueForms || []) {
-    if (inside(row.addr)) addReason(candidate(row.addr, row.site), REASON.VALUE_FORM, row.points, row.detail);
+    // REG-MEMBER-FORM-TEXT: with its text it says no more than a label (auto_rank_score.cpp).
+    const points = Math.min(row.points, LABEL_POINTS - textPoints(row.addr));
+    if (inside(row.addr) && points > 0) addReason(candidate(row.addr, row.site), REASON.VALUE_FORM, points, row.detail);
   }
   if (!goal.expects?.countdown || !countdowns) return;
   // REG-COUNTDOWN-SHARED (tests/state-key-rank.test.mjs): every animation

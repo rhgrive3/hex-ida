@@ -198,7 +198,7 @@ enum RowFlag : uint8_t { Vector = 1, Global = 2 };
 constexpr U kOffsets = 16384;
 constexpr U kLabels = 64;
 constexpr double kPoints = 55, kClear = .2;
-constexpr double kLead = 45, kLeadHalf = 10;            // best form without a label, places until half
+constexpr double kLead = 50, kLeadHalf = 15;            // best form without a label, places until half
 
 template <class Less> void sort_rows(U* order, U n, Less less) {
   // Heap sort: no scratch, no recursion, order fixed by the comparison.
@@ -383,32 +383,57 @@ int32_t rank(U* data, U size) {
 }
 
 struct Shape { U function, site; float score; U flags; };
-struct Lead { double points; U row, order; };
-static_assert(sizeof(Shape) == 16 && sizeof(Lead) == 16);
+struct Hint { U function; float weight; U kind, text; };       // the function has a text, or is called by one that has
+struct Lead { double points; U row, hint; };
+static_assert(sizeof(Shape) == 16 && sizeof(Hint) == 16 && sizeof(Lead) == 16);
+enum HintKind : U { OwnText, CallerText };
+
+// REG-MEMBER-CONTEXT (tests/member-shape.test.mjs): the form says that a value
+// changes, not which. pickup() prints "You found %d gold" and calls give(n);
+// give() itself has no text. A quantity named in the function or in a direct
+// caller tells money from hit points. Both count alike, in the units of kShape.
+constexpr float kContext = 2;
+float context(U function, const Hint* h, U hints, U& strongest) {
+  U lo = 0, hi = hints;
+  while (lo < hi) { const U mid = (lo + hi) / 2; if (h[mid].function < function) lo = mid + 1; else hi = mid; }
+  float best[2] = {};
+  U source[2] = {};
+  for (; lo < hints && h[lo].function == function; ++lo) if (h[lo].weight > best[h[lo].kind]) {
+    best[h[lo].kind] = h[lo].weight;
+    source[h[lo].kind] = lo + 1;
+  }
+  strongest = source[OwnText] ? source[OwnText] : source[CallerText];
+  return kContext * (best[OwnText] + best[CallerText]);
+}
 
 // REG-MEMBER-LEADS (tests/member-shape.test.mjs): thousands of functions of a
 // large program change some field. Only the clearest forms may enter a list,
 // and always below a saved key or a label, which say what the field means.
-// header: [0] shapes, [1] result capacity.
+// header: [0] shapes, [1] result capacity, [2] hints. Shapes and hints ascend
+// by function. The scores of the shapes are updated in place.
 int32_t leads(U* data, U size) {
-  const U count = data[0], capacity = data[1];
-  if (32 + V(count) * sizeof(Shape) + V(capacity) * sizeof(Lead) != size) return -1;
-  const auto* s = reinterpret_cast<const Shape*>(data + 8);
-  auto* out = reinterpret_cast<Lead*>(const_cast<Shape*>(s + count));
+  const U count = data[0], capacity = data[1], hints = data[2];
+  if (32 + V(count) * sizeof(Shape) + V(hints) * sizeof(Hint) + V(capacity) * sizeof(Lead) != size) return -1;
+  auto* s = reinterpret_cast<Shape*>(data + 8);
+  const auto* h = reinterpret_cast<const Hint*>(s + count);
+  auto* out = reinterpret_cast<Lead*>(const_cast<Hint*>(h + hints));
+  for (U i = 0; i < hints; ++i) if (h[i].kind > CallerText || !(h[i].weight >= 0 && h[i].weight <= 1) || (i && h[i].function < h[i - 1].function)) return -1;
   const auto before = [&](U a, U b) {
     return s[a].score != s[b].score ? s[a].score > s[b].score : s[a].function < s[b].function;
   };
   U used = 0;
   for (U i = 0; i < count; ++i) {
+    U hint = 0;
+    if (hints) s[i].score += context(s[i].function, h, hints, hint);
     if (used == capacity && (!used || !before(i, out[used - 1].row))) continue;
     U at = used < capacity ? used++ : used - 1;
     for (; at && before(i, out[at - 1].row); --at) out[at] = out[at - 1];
-    out[at] = {0, i, 0};
+    out[at] = {0, i, hint};
   }
-  for (U i = 0; i < used; ++i) {
+  for (U i = 0, place = 0; i < used; ++i) {
     // Equal forms are equally likely: they share the place of the first one.
-    out[i].order = i && s[out[i].row].score == s[out[i - 1].row].score ? out[i - 1].order : i;
-    out[i].points = kLead / (1 + out[i].order / kLeadHalf);
+    if (i && s[out[i].row].score != s[out[i - 1].row].score) place = i;
+    out[i].points = kLead / (1 + place / kLeadHalf);
   }
   data[4] = used;
   return int32_t(used);

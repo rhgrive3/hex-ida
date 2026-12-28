@@ -959,8 +959,13 @@ export function starsText(n) {
 export function valueForm(d) {
   const how = d?.adds && d?.subtracts ? pick('増減している', 'adds to or subtracts from')
     : d?.adds ? pick('増やしている', 'adds to') : d?.subtracts ? pick('減らしている', 'subtracts from') : null;
-  return how ? pick('受け取った量だけ保存された値を' + how + '（何の値かは不明）', 'it ' + how + ' a stored value by a given amount (which value is unknown)')
+  const what = how ? pick('受け取った量だけ保存された値を' + how + '（何の値かは不明）', 'it ' + how + ' a stored value by a given amount (which value is unknown)')
     : pick('保存された値を書き換えている（何の値かは不明）', 'it changes a stored value (which value is unknown)');
+  const text = d?.text ? trim(d.text, 28) : '';
+  if (!text) return what;
+  // Where the word of the question was seen. That is a hint, not a proof.
+  return what + (d.where === 'own' ? pick('。この処理の中に「' + text + '」の文字がある', '; “' + text + '” appears in it')
+    : pick('。「' + text + '」の文字がある処理から呼ばれている', '; code with “' + text + '” calls it'));
 }
 
 /**

@@ -364,11 +364,12 @@ function collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, kind
     events.push({c, input:[c.id, 5, 1, 1, row.points, +(row.reader === row.addr)], code:'field-label',
       detail:{label:row.label, site:row.site, keyed:row.keyed, reader:row.reader}});
   }
-  // Last: the engine adds these only to functions that already have a vote.
+  // Last: the engine adds these only to functions that already have a vote or
+  // are called by code that names the purpose.
   for (const row of ctx.valueForms?.get(goal.id) || []) {
     if (ctx.regionLo != null && (row.addr < ctx.regionLo || row.addr >= ctx.regionHi)) continue;
     const c = machine.candidate(row.addr, row.site);
-    events.push({c, input:[c.id, 6, 0, 0, row.points], code:'value-form', detail:row.detail});
+    events.push({c, input:[c.id, 6, +(row.detail?.where === 'caller'), 0, row.points], code:'value-form', detail:row.detail});
   }
   for (const e of machine.execute(stage.evidence, events).emitted) {
     if (e.code === 'state-key' || e.code === 'field-label') {

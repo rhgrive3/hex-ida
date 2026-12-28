@@ -83,6 +83,8 @@ bool conflicts(U goal,U v) {
   return v==Advertising || v==OtherConflict;
 }
 double decay(U n) { return n==0?1:n==1?0.6:n==2?0.35:0; }
+// The points of a field label: the most that text and a form may give together.
+constexpr double kLabelPoints=55;
 double rounded(double x) { return __builtin_floor(x+0.5); }
 template<class Less>
 void sort_indices(U* order,U* tmp,U n,Less less) {
@@ -304,8 +306,9 @@ double vote(State& c,double* x) {
   // (50+39) above the function that saves "score" (56). Pay the difference.
   // `reduction` is half of the text points at this stage, and all that is left
   // of them once a name match has halved the text.
+  const double text=(c.flag&Half?1.0:2.0)*c.reduction;
   if(kind==StateKey) {
-    const double again=x[5]?(c.flag&Half?1.0:2.0)*c.reduction:0;
+    const double again=x[5]?text:0;
     const double points=(x[2]?(x[3]<1?x[3]:1)*x[4]:0)-again, gain=points-c.base;
     if(!(gain>0)) return 0;
     c.base=points;
@@ -315,11 +318,18 @@ double vote(State& c,double* x) {
   // REG-MEMBER-FORM-AUTO (tests/member-shape.test.mjs): without text the same
   // functions change "a value" for every purpose. Naming them under coins, HP
   // and level alike would be wrong at least twice, so the unasked overview
-  // only strengthens functions which something else ties to the purpose.
+  // only strengthens functions which something else ties to the purpose. x[2]:
+  // the form is called by code that names the purpose, which is such a tie.
   if(kind==ValueForm) {
-    if(!(c.flag&Active)) return 0;
-    x[7]=x[4];
-    return add(c,x[4]);
+    if(!(c.flag&Active) && !x[2]) return 0;
+    // REG-MEMBER-FORM-TEXT (tests/member-shape.test.mjs): the word "score" in a
+    // function also chose its place among the forms. A result screen got 32 for
+    // the text and 47 for the form, and passed the function that saves "score"
+    // (56). A form with a text cannot say more than a label.
+    const double room=kLabelPoints-text, points=x[4]<room?x[4]:room;
+    if(!(points>0)) return 0;
+    x[7]=points;
+    return add(c,points);
   }
   if(kind==Constant) {
     U nth=unique(c.constants,x[2]);

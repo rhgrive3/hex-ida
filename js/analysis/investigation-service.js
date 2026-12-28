@@ -1378,7 +1378,7 @@ export class InvestigationService {
         if (quantities.length || asksForAmount(goal)) {
           const index = await this.#stateEvidence(context, options, 'labels', input);
           if (quantities.length) fieldLabels = await index?.rank(quantities) ?? null;
-          valueForms = index?.shapes ?? null;
+          valueForms = await index?.leads(quantities) ?? null;
           if (index?.complete === false) stateComplete = false;
         }
         if (goal.expects?.countdown) countdowns = await this.#stateEvidence(context, options, 'countdowns', input);
@@ -1612,7 +1612,7 @@ export class InvestigationService {
           const quantities = quantitiesOf(goal);
           if (!quantities.length) continue;
           fieldLabels.set(goal.id, await index.rank(quantities));
-          valueForms.set(goal.id, index.shapes);
+          valueForms.set(goal.id, await index.leads(quantities));
         }
         forms = index?.shapes ?? [];
         if (stateKeys?.complete === false || index?.complete === false) stateNotes.push('state-keys-partial');

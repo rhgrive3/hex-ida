@@ -14,7 +14,7 @@ import { QUANTITIES } from './quantity-words.js';
 const HEADER = 64, WORKSPACE = 1024 * 1024; // kWorkspace in member_scan.cpp
 const OFFSETS = 16384; // kOffsets
 const ROW = 48, BIND = 32, WRITE = 32, TEXT = 24, HIT = 16, RESULT = 24;
-const SHAPE = 16, LEAD = 16, MAX_SHAPES = 400000, MAX_LEADS = 64;
+const SHAPE = 16, LEAD = 16, HINT = 16, CALL = 16, CALLS = 65536, MAX_SHAPES = 400000, MAX_LEADS = 64;
 const PASS = 16, PASS_BATCH = 65536, PARAMETERS = 4, ROWS = 32768, BINDS = 16384;
 const WINDOW = 2 * 1024 * 1024, MAX_WORDS = 16384;
 const MAX_FUNCTIONS = 32768, MAX_WRITES = 120000, MAX_REFS = 1 << 20, MAX_PASSES = 200000, MAX_TOTAL_BINDS = 16384;
@@ -49,6 +49,9 @@ export class MemberLabelIndex extends StateKeyScan {
     this.writers = 0;
     /** Functions with the form of a value update, best first. No text is involved. */
     this.shapes = Object.freeze([]);
+    this.forms = new Rows(SHAPE);
+    /** @type {Map<number, number>} text offset of a function -> its index */
+    this.indexOf = new Map();
     // Global pointer held by each argument, as an index; 0 unset, 1 several.
     this.roots = new Uint32Array(0);
     /** @type {Map<number, number>} function -> row of `roots`, only where an object is passed */
@@ -92,7 +95,7 @@ export class MemberLabelIndex extends StateKeyScan {
   }
   engine(op, batch, words, { texts = [], inlines = [] }, visit) {
     const { starts, ranges, counts } = this;
-    const capacity = op ? BINDS : ROWS, record = op ? BIND : ROW;
+    const capacity = [ROWS, BINDS, CALLS][op], record = [ROW, BIND, CALL][op];
     const functions = HEADER + ranges.byteLength, textAt = functions + batch.length * 16;
     const inlineAt = textAt + texts.length * TEXT, codeAt = inlineAt + inlines.length * 16;
     const outAt = codeAt + ((words * 4 + 7) & ~7), countAt = outAt + capacity * record;
@@ -144,9 +147,8 @@ export class MemberLabelIndex extends StateKeyScan {
 
   /** One pass over the program, independent of the question. */
   async build() {
-    const passes = new Rows(PASS), indexOf = new Map(), rootIds = new Map();
+    const passes = new Rows(PASS), rootIds = new Map(), { indexOf, forms } = this;
     this.starts.forEach((start, i) => indexOf.set(start, i));
-    const forms = new Rows(SHAPE);
     const textVa = Number(this.textVa), literals = new Map(), objects = new Map(), arguments_ = [];
     for (const s of this.strings || []) if (s?.addr != null && typeof s.text === 'string' && s.text.length >= 2) literals.set(Number(s.addr), s.text);
     let lastWriter = -1;
@@ -211,30 +213,65 @@ export class MemberLabelIndex extends StateKeyScan {
     }
     for (const ref of arguments_) if (this.addresses.has(ref.address)) this.refs.push(ref);
     this.refs.sort((a, b) => a.function - b.function || a.address - b.address);
-    return this.lead(forms) && this.resolve(passes) && this.match();
+    const shapes = this.lead([]);
+    if (!shapes) return false;
+    this.shapes = shapes;
+    return this.resolve(passes) && this.match();
   }
 
-  lead(forms) {
-    const bytes = 32 + forms.count * SHAPE + MAX_LEADS * LEAD, outAt = bytes - MAX_LEADS * LEAD;
+  /** The clearest forms, given the functions that name a quantity or are called by one that does. */
+  lead(hints) {
+    const { forms } = this, hintAt = 32 + forms.count * SHAPE, outAt = hintAt + hints.length * HINT, bytes = outAt + MAX_LEADS * LEAD;
     const rows = this.batch('member_rank', 'hex_member_rank', bytes, (run, buffer, ptr) => {
-      const data = new Uint32Array(buffer, ptr, 8);
+      const data = new Uint32Array(buffer, ptr, 8), view = new DataView(buffer, ptr + hintAt, outAt - hintAt);
       data.fill(0);
-      data.set([forms.count, MAX_LEADS]);
-      new Uint8Array(buffer, ptr + 32, outAt - 32).set(forms.bytes());
+      data.set([forms.count, MAX_LEADS, hints.length]);
+      new Uint8Array(buffer, ptr + 32, hintAt - 32).set(forms.bytes());
+      hints.forEach((h, i) => {
+        view.setUint32(i * HINT, h.function, true);
+        view.setFloat32(i * HINT + 4, h.weight, true);
+        view.setUint32(i * HINT + 8, h.called ? 1 : 0, true);
+        view.setUint32(i * HINT + 12, h.text, true);
+      });
       const count = run(ptr, bytes, 3);
       if (count < 0 || count > MAX_LEADS || data[4] !== count) return null;
       return new DataView(buffer.slice(ptr + outAt, ptr + outAt + count * LEAD));
     });
-    if (!rows) return false;
+    if (!rows) return null;
     const out = [];
     for (let i = 0; i < rows.byteLength; i += LEAD) {
       const at = rows.getUint32(i + 8, true) * SHAPE, start = this.starts[forms.view.getUint32(at, true)], how = forms.view.getUint32(at + 12, true);
-      const site = this.address(start + forms.view.getUint32(at + 4, true) * 4);
+      const site = this.address(start + forms.view.getUint32(at + 4, true) * 4), hint = hints[rows.getUint32(i + 12, true) - 1];
       out.push(Object.freeze({ addr:this.address(start), site, points:rows.getFloat64(i, true),
-        detail:Object.freeze({ site, adds:!!(how & 1), subtracts:!!(how & 2), assigns:!!(how & 256) }) }));
+        detail:Object.freeze({ site, adds:!!(how & 1), subtracts:!!(how & 2), assigns:!!(how & 256),
+          ...(hint ? { text:this.texts[hint.text], where:hint.called ? 'caller' : 'own' } : null) }) }));
     }
-    this.shapes = Object.freeze(out);
-    return true;
+    return Object.freeze(out);
+  }
+
+  /**
+   * Functions with the form of a value update for one question. Those that
+   * name the quantity or are called by code that does come first; without any
+   * such text this is the same list for every quantity.
+   */
+  async leads(quantities) {
+    const { functions, labels } = this.named(quantities);
+    if (!functions.length || !this.forms.count) return this.shapes;
+    /** @type {Map<number, {function:number, called:boolean, weight:number, text:number}>} */
+    const own = new Map(), called = new Map();
+    const note = (map, fn, weight, text) => {
+      if (!(map.get(fn)?.weight >= weight)) map.set(fn, { function:fn, called:map === called, weight, text });
+    };
+    for (const ref of this.refs) { const l = labels.get(this.addresses.get(ref.address) ?? -1); if (l) note(own, ref.function, l.weight, l.text); }
+    for (const t of this.inlines) { const l = labels.get(t.text); if (l) note(own, t.function, l.weight, l.text); }
+    const textVa = Number(this.textVa);
+    const done = await this.scan(2, functions, () => ({}), (view, at, batch) => {
+      const fn = batch[view.getUint32(at, true)].function, callee = this.indexOf.get(Number(view.getBigUint64(at + 8, true)) - textVa);
+      const from = own.get(fn);
+      if (from && callee !== undefined && callee !== fn) note(called, callee, from.weight, from.text);
+    });
+    if (!done) return null;
+    return this.lead([...own.values(), ...called.values()].sort((a, b) => a.function - b.function || Number(a.called) - Number(b.called)));
   }
 
   // Follow global pointers into the functions that receive them.
@@ -320,19 +357,26 @@ export class MemberLabelIndex extends StateKeyScan {
     return true;
   }
 
-  /** Functions that change a field standing next to a label of the quantity. */
-  async rank(quantities) {
-    const labels = new Map();
+  /** The texts that name a quantity and the functions that use them. */
+  named(quantities) {
+    const labels = new Map(), chosen = new Set();
     for (const id of quantities) for (const label of this.labels.get(id) ?? []) {
       if (!labels.has(label.text)) labels.set(label.text, label);
     }
-    if (!labels.size) return [];
-    const chosen = new Set();
+    if (labels.size) {
+      for (const ref of this.refs) if (labels.has(this.addresses.get(ref.address) ?? -1)) chosen.add(ref.function);
+      for (const t of this.inlines) if (labels.has(t.text)) chosen.add(t.function);
+    }
+    let functions = [...chosen].sort((a, b) => a - b);
+    if (functions.length > MAX_LABEL_FUNCTIONS) { this.complete = false; functions = functions.slice(0, MAX_LABEL_FUNCTIONS); }
+    return { functions, labels };
+  }
+
+  /** Functions that change a field standing next to a label of the quantity. */
+  async rank(quantities) {
+    const { functions:list, labels } = this.named(quantities);
+    if (!list.length) return [];
     const label = address => labels.get(this.addresses.get(address) ?? -1);
-    for (const ref of this.refs) if (label(ref.address)) chosen.add(ref.function);
-    for (const t of this.inlines) if (labels.has(t.text)) chosen.add(t.function);
-    let list = [...chosen].sort((a, b) => a - b);
-    if (list.length > MAX_LABEL_FUNCTIONS) { this.complete = false; list = list.slice(0, MAX_LABEL_FUNCTIONS); }
     const refsOf = new Map(list.map(fn => [fn, /** @type {{addresses:number[], inlines:any[]}} */ ({ addresses:[], inlines:[] })]));
     for (const ref of this.refs) refsOf.get(ref.function)?.addresses.push(ref.address);
     for (const t of this.inlines) refsOf.get(t.function)?.inlines.push(t);
