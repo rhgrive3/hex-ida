@@ -263,7 +263,8 @@ test('T1-M1 automatic analysis cannot reuse the optional manual member engine', 
     const indices = Object.values(svc.stateEvidence).map(e => e.value).filter(v => v.labels);
     const automatic = indices.at(-1);
     globalThis.HEX_ENGINE = 'js';
-    assert.equal(await manual.rank(['medal']), null);
+    // REG-QUERY-STRICT: on ARM64 the index of a question is strict as well.
+    await assert.rejects(manual.rank(['medal']), { code:'AUTO_WASM_REQUIRED' });
     await assert.rejects(automatic.rank(['medal']), { code:'AUTO_WASM_REQUIRED' });
   } finally {
     if (previous === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = previous;
