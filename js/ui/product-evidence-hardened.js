@@ -342,9 +342,12 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
         rows.slice(0, MAX_RENDERED_EVIDENCE).forEach((item, index) => {
           const verdict = typeof item?.verdict === 'string' ? item.verdict.toLowerCase() : 'unverified';
           const rowAddr = safeNonNegativeBigInt(evidenceAddress(item));
+          const nameInference = item?.kind === 'function-name' && item?.nameInference?.method === 'signature-match'
+            ? item.nameInference : null;
           stack.append(listRow({
-            title:rowTitle(item, index),
-            subtitle:rowSubtitle(item),
+            title:nameInference
+              ? text('関数名はシグネチャ照合による推定です', 'Function name inferred by signature matching') : rowTitle(item, index),
+            subtitle:[rowSubtitle(item), nameInference?.libraryName].filter(Boolean).join(' · '),
             meta:verdict,
             badge:evidenceBadge(badgeVerdict(verdict)),
             ...(rowAddr != null ? { onClick:() => router.navigate(`/code/${rowAddr.toString()}`) } : {}),

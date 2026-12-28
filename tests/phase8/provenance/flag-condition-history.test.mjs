@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { enhanceSemanticDecompilation as enhanceCore, readExpressionHistoryConsumer } from '../../../js/decompiler/pipeline-core.js';
 import { enhanceSemanticDecompilation as enhancePublic } from '../../../js/decompiler/pipeline.js';
+import { decompileSemantic } from '../../../js/decompiler/semantic-core.js';
 import { applyPhase8Projection } from '../../../js/decompiler/phase8/projection.js';
 import { validateRenderProvenance } from '../../../js/decompiler/phase8/render-provenance.js';
 import { AnalysisQueryAPI } from '../../../js/analysis/query/api.js';
@@ -46,19 +47,54 @@ function fixture({ bits = 32, sub = 'sub', cond = 'eq', conditional = false, sel
     if (secondBranch) branch2 = instruction('cbr', null, [flags], { cond:'ne', extra:{} });
   }
   const ret = instruction('ret', null, [target]);
-  const blocks = [{ index:0, startRow:0, endRow:ret.row, succ:[], insts:instructions, phis:[] }];
+  const taken = branch ? instruction('ret', null, [right]) : null;
+  let taken2 = null;
+  if (branch2) {
+    const literal = value();
+    literal.const = 7n;
+    instruction('const', literal, [], { extra:{ value:7n } });
+    taken2 = instruction('ret', null, [literal]);
+  }
+  const blocks = [];
+  const block = (start, end, pred = [], succ = []) => {
+    const index = blocks.length;
+    const insts = instructions.slice(start, end + 1);
+    insts.forEach(inst => { inst.block = index; });
+    blocks.push({ index, startRow:start, endRow:end, succ, pred, insts, phis:[] });
+  };
+  if (!branch) block(0, ret.row);
+  else {
+    block(0, branch.row, [], [1, branch2 ? 3 : 2]);
+    if (branch2) block(branch2.row, branch2.row, [0], [2, 4]);
+    block(ret.row, ret.row, [branch2 ? 1 : 0]);
+    block(taken.row, taken.row, [0]);
+    branch.target = taken.address; branch.extra.targetBlock = taken.block;
+    if (branch2) {
+      block(taken2.row - 1, taken2.row, [1]);
+      branch2.target = instructions[taken2.row - 1].address;
+      branch2.extra.targetBlock = taken2.block;
+    }
+  }
   const ir = { values, instructions, blocks, args:new Map([['x1', left], ['x2', right]]) };
+  const model = { name:'owned_flag_case', instructions, calls:[] };
+  const config = { deterministicTransforms:true, ...options, ir };
+  const seed = decompileSemantic(model, config);
   const canonical = structuredClone(ir);
-  const lines = [branch, branch2, ret].filter(Boolean).map(inst => ({ kind:inst.op === 'cbr' ? 'ctrl' : 'stmt', indent:1,
-    text:inst.op === 'cbr' ? 'if (old) goto loc_taken;' : 'return old;', row:inst.row, addr:inst.address }));
-  const seed = { semantic:true, ir, types:{ values:new Map(), locations:new Map() }, lines,
-    warnings:[], evidence:[], coverage:{ mode:'structured' }, summary:'' };
-  const result = (publicPipeline ? enhancePublic : enhanceCore)(seed, { calls:[] }, { deterministicTransforms:true, ...options });
-  return { ir, canonical, result, left, right, moved, mov, flags, cmp, previousCmp, branch, branch2, target };
+  const result = (publicPipeline ? enhancePublic : enhanceCore)(seed, model, config);
+  return { ir, canonical, result, left, right, moved, mov, flags, cmp, previousCmp, branch, branch2, ret, target };
+}
+
+function ref(result, instruction, kind) {
+  const nodes = result.cAst.body;
+  const indexes = nodes.flatMap((node, i) => node.kind === kind &&
+    (node.semantic?.ir === instruction.id || (kind === 'stmt' && node.source.ir.includes(instruction.id))) ? [i] : []);
+  assert.equal(indexes.length, 1, instruction.id + ':' + result.pseudocode);
+  return 'L' + indexes[0] + ':' + kind;
+
 }
 
 function projected(f) { return applyPhase8Projection(f.result, analysis()); }
-function unchanged(f) { assert.deepEqual(f.ir, f.canonical); }
+function unchanged(f) { assert.deepEqual(structuredClone(f.ir), f.canonical); }
 
 test('flag reconstruction retains CMP and visited operand history across producers, conditions and widths', () => {
   let cells = 0;
@@ -70,15 +106,18 @@ test('flag reconstruction retains CMP and visited operand history across produce
       assert.equal(record.before, `cmp:${sub}:${cond}`);
       assert.equal(record.proof, 'observed-flag-reconstruction-not-equivalence');
       assert.equal(record.renderedBinding, 'producer-bound');
-      assert.deepEqual(record.producedRefs, ['L0:ctrl']);
+      const control = ref(result, f.branch, 'ctrl');
+      assert.deepEqual(record.producedRefs, [control]);
       assert.equal(record.valueId, null, 'the condition does not invent an SSA result');
       for (const inst of [f.cmp, f.mov]) {
         assert.ok(record.originHistory.consumedRefs.includes(`ir:${inst.id}`));
-        assert.ok(result.renderProvenance.reverse[`addr:${inst.address}`].includes('L0:ctrl'));
+        assert.ok(result.renderProvenance.reverse[`addr:${inst.address}`].includes(control));
       }
-      assert.ok(result.renderProvenance.ledger.some(record => record.rule === 'select-mov-operand' && record.producedRefs.includes('L0:ctrl')));
+      assert.ok(result.renderProvenance.ledger.some(record => record.rule === 'select-mov-operand' && record.producedRefs.includes(control)));
       assert.equal(validateRenderProvenance(result.renderProvenance).state, 'complete');
-      assert.deepEqual(result.renderProvenance.entities['L1:stmt'].recordRefs, [], 'shared operand return did not consume this condition');
+      const returned = ref(result, f.ret, 'stmt');
+      assert.ok(!records(result).some(event => event.producedRefs.includes(returned)),
+        'shared operand return did not consume this condition');
       unchanged(f); cells++;
     }
   }
@@ -90,8 +129,8 @@ test('conditional CMP preserves both actual comparisons through public projectio
   assert.ok(['select', 'binary'].includes(f.result.semanticAst.conditions[0].expression.kind));
   let result = projected(f);
   assert.equal(records(result).length, 2);
-  assert.ok(records(result).every(record => record.renderedBinding === 'producer-bound' && record.producedRefs.includes('L0:ctrl')));
-  for (const inst of [f.previousCmp, f.cmp]) assert.ok(result.renderProvenance.reverse[`addr:${inst.address}`].includes('L0:ctrl'));
+  assert.ok(records(result).every(record => record.renderedBinding === 'producer-bound' && record.producedRefs.includes(ref(result, f.branch, 'ctrl'))));
+  for (const inst of [f.previousCmp, f.cmp]) assert.ok(result.renderProvenance.reverse[`addr:${inst.address}`].includes(ref(result, f.branch, 'ctrl')));
   const ledger = result.renderProvenance.ledger;
   for (let i = 0; i < 3; i++) result = applyPhase8Projection(result, analysis());
   assert.deepEqual(result.renderProvenance.ledger, ledger);
@@ -103,8 +142,8 @@ test('select-value construction carries the actual flag event through its existi
   const history = records(result);
   assert.equal(history.length, 2);
   assert.ok(history.every(record => record.valueId === null && record.renderedBinding === 'producer-bound'
-    && record.producedRefs.includes('L0:stmt')));
-  assert.ok(result.renderProvenance.reverse[`addr:${f.previousCmp.address}`].includes('L0:stmt'));
+    && record.producedRefs.includes(ref(result, f.ret, 'stmt'))));
+  assert.ok(result.renderProvenance.reverse[`addr:${f.previousCmp.address}`].includes(ref(result, f.ret, 'stmt')));
   unchanged(f);
 });
 
@@ -112,9 +151,9 @@ test('two branches on the same flag value retain distinct condition producers', 
   const f = fixture({ secondBranch:true }), result = projected(f);
   const history = records(result);
   assert.equal(history.length, 2);
-  assert.deepEqual(history.find(record => record.before === 'cmp:sub:eq').producedRefs, ['L0:ctrl']);
-  assert.deepEqual(history.find(record => record.before === 'cmp:sub:ne').producedRefs, ['L1:ctrl']);
-  assert.deepEqual(result.renderProvenance.reverse[`addr:${f.cmp.address}`], ['L0:ctrl', 'L1:ctrl']);
+  assert.deepEqual(history.find(record => record.before === 'cmp:sub:eq').producedRefs, [ref(result, f.branch, 'ctrl')]);
+  assert.deepEqual(history.find(record => record.before === 'cmp:sub:ne').producedRefs, [ref(result, f.branch2, 'ctrl')]);
+  assert.deepEqual(result.renderProvenance.reverse[`addr:${f.cmp.address}`], [ref(result, f.branch, 'ctrl'), ref(result, f.branch2, 'ctrl')]);
   unchanged(f);
 });
 
@@ -122,7 +161,7 @@ test('field rendering inside a reconstructed condition retains its existing fiel
   const f = fixture({ field:true, publicPipeline:true, options:{ fieldFor:() => ({ name:'count' }) } });
   const result = projected(f);
   assert.ok(result.renderProvenance.ledger.some(record => record.rule === 'render-field-access'
-    && record.renderedBinding === 'producer-bound' && record.producedRefs.includes('L0:ctrl')));
+    && record.renderedBinding === 'producer-bound' && record.producedRefs.includes(ref(result, f.branch, 'ctrl'))));
   assert.equal(records(result)[0].renderedBinding, 'producer-bound');
   assert.equal(validateRenderProvenance(result.renderProvenance).state, 'complete');
   unchanged(f);
@@ -194,9 +233,10 @@ test('optional-pass fallback retains actual flag history while resource limits r
 test('malformed or ambiguous rendered condition matches do not inherit flag history', () => {
   for (const mode of ['malformed', 'ambiguous']) {
     const f = fixture();
-    if (mode === 'malformed') f.result.cAst.body[0].text = 'if (unclosed';
+    const control = ref(f.result, f.branch, 'ctrl');
+    if (mode === 'malformed') f.result.cAst.body[Number(control.match(/^L(\d+)/)[1])].text = 'if (unclosed';
     else f.result.semanticAst.conditions.push({ ...f.result.semanticAst.conditions[0] });
-    assert.ok(records(projected(f)).every(record => !record.producedRefs.includes('L0:ctrl')));
+    assert.ok(records(projected(f)).every(record => !record.producedRefs.includes(control)));
   }
 });
 
@@ -225,7 +265,7 @@ test('query navigation reaches the real flag branch and refuses stale snapshots'
   const navigation = createDecompilerNavigation(query, { currentSnapshot:() => api.snapshot() });
   const selected = await navigation.selectOrigin('addr', f.previousCmp.address);
   assert.equal(selected.state, 'ready');
-  assert.deepEqual(selected.entities.map(entity => entity.lineIndex), [0]);
+  assert.deepEqual(selected.entities.map(entity => entity.lineIndex), [Number(ref(result, f.branch, 'ctrl').match(/^L(\d+)/)[1])]);
   assert.ok(selected.transforms.some(record => record.rule === rule));
   epoch++;
   assert.equal((await navigation.selectOrigin('addr', f.previousCmp.address)).reason, 'stale-query-snapshot');

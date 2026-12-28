@@ -13,6 +13,8 @@ import { presetLabelId } from '../goals.js';
 import { compileGoal } from '../goalc.js';
 import { addrHex } from '../format.js';
 import { asmQueryShape, looksLikeHexBytes } from './query-shape.js';
+import { fileBackedRegionForAddress, regionHasFileBackedBytesAt } from '../binary/region-lookup.js';
+import { numberQuery } from './numeric-pattern.js';
 
 export /** @param {any} compiled */
 function isGoalCompilationUseful(compiled) {
@@ -271,6 +273,19 @@ export function buildOmniboxCandidatesSync(app, rawInput, deps = {}) {
   return { items: [], autoSelectFirst: true, intent, syncHandled: false };
 }
 
+function decimalSearchAvailable(app, raw) {
+  return Boolean(app?.store?.get?.('fileInfo')) && /^\d{1,20}$/.test(raw) && Boolean(numberQuery(raw));
+}
+function canJumpToMappedAddress(app, parsed) {
+  return parsed != null && (regionHasFileBackedBytesAt(app?.store?.get?.('currentRegion'), parsed) ||
+    Boolean(fileBackedRegionForAddress(app?.store?.get?.('regions'), parsed)));
+}
+export function decimalSearchIsDefault(app, raw, parseAddressInput) {
+  if (!decimalSearchAvailable(app, raw)) return false;
+  const addr = safeBigInt(parseAddressInput?.(app, raw, { allowBareSymbol: false }));
+  return !canJumpToMappedAddress(app, addr);
+}
+
 /**
  * Unified candidate builder shared by Dropdown, Enter, and Go button.
  *
@@ -313,17 +328,27 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
   const parsed = deps.parseAddressInput
     ? safeBigInt(deps.parseAddressInput(app, raw, { allowBareSymbol: false }))
     : null;
-  if (parsed != null) {
+  const numeric = decimalSearchAvailable(app, raw)
+    ? { kind: 'search-code', badge: '⌗', mode: 'num', query: raw,
+      title: ja ? `「${raw}」を10進数として検索` : `Search for ${raw} as a decimal number`,
+      subtitle: ja ? '数値検索' : 'Number search' }
+    : null;
+  const mapped = parsed != null && (!numeric || canJumpToMappedAddress(app, parsed));
+  if (mapped) {
     const label = deps.bookmarkLabel ? deps.bookmarkLabel(app, parsed) : `0x${parsed.toString(16)}`;
     if (pushAddrItem({ kind: 'address', badge: '→', title: label, addr: parsed })) {
       hasPrimaryAction = true;
     }
   }
+  if (numeric) {
+    out.push(numeric);
+    hasPrimaryAction = true;
+  }
 
   // 1b. Byte pattern or instruction text: the code search answers it. Names
   // and strings never contain `C0 03 5F D6`, so "Search all" was a dead end.
   let codeSearch = null;
-  if (hasFile && parsed == null) {
+  if (hasFile && parsed == null && !numeric) {
     const hexBytes = looksLikeHexBytes(raw);
     const asmShape = hexBytes ? null : asmQueryShape(raw);
     if (hexBytes || asmShape) {
@@ -705,7 +730,7 @@ export function dispatchOmniboxItem(item, ctx) {
       return true;
     case 'search-code':
       if (typeof ctx.openCodeSearch !== 'function') return false;
-      ctx.openCodeSearch(app, item.mode === 'hex' ? 'hex' : 'asm', item.query);
+      ctx.openCodeSearch(app, item.mode === 'hex' || item.mode === 'num' ? item.mode : 'asm', item.query);
       return true;
     case 'search-strings':
       if (typeof router?.navigate !== 'function') return false;

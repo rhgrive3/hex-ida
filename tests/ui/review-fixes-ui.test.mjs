@@ -15,6 +15,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 
 const read = (rel) => fs.readFileSync(new URL('../../' + rel, import.meta.url), 'utf8');
 
@@ -574,4 +575,108 @@ test('15. a variable name the pseudo-C cannot show is refused before it is saved
     closeAllSheets();
     dom.restore();
   }
+});
+
+test('16. session restore banner floats as an auto-dismissing overlay toast without reserving layout grid rows', () => {
+  const componentsCss = read('css/components.css');
+  const themeCss = read('css/theme.css');
+  const nativeCss = read('css/native.css');
+  const mobileCss = read('css/mobile.css');
+
+  // Floating overlay styling takes zero layout grid height.
+  assert.match(componentsCss, /\.product-ui-ready \.ui-delta-strip\s*\{[\s\S]*?position:\s*fixed;/);
+  assert.doesNotMatch(themeCss, /\.app\s*>\s*\.ui-delta-strip\s*\{\s*grid-area:/);
+  assert.doesNotMatch(nativeCss, /\.app\s*>\s*\.ui-delta-strip\s*\{\s*grid-area:/);
+  assert.match(mobileCss, /\.product-ui-ready \.ui-delta-strip\s*\{[^}]*bottom:\s*calc\(64px/);
+
+  // Stable restore token dedupe, 6s auto-dismiss, hover/focus pause, navigation dismiss, and cleanup on destroy.
+  assert.match(productBase, /const DELTA_STRIP_AUTO_DISMISS_MS = 6000;/);
+  assert.match(productBase, /const deltaTokenOf = \(info, count\) =>/);
+  assert.match(productBase, /deltaStrip\.addEventListener\('pointerenter'/);
+  assert.match(productBase, /deltaStrip\.addEventListener\('focusin'/);
+  assert.match(productBase, /if \(!deltaStrip\.hidden\) dismissDeltaStrip\(\);/);
+  assert.match(productBase, /const destroy = \(\) => \{\s*\n\s*clearDeltaDismissTimer\(\);/);
+});
+
+test('17. Explorer and Results subscribe to auto-analysis stage/report updates and sync library filter state', () => {
+  const productHardened = read('js/ui/product-hardened.js');
+  const sidebar = read('js/ui/function-sidebar.js');
+
+  assert.match(productBase, /document\.addEventListener\('hex:auto-analysis-stage', onAutoAnalysisStage\)/);
+  assert.match(productBase, /document\.addEventListener\('hex:ui-resume-changed', onUiResumeChanged\)/);
+  assert.match(productBase, /document\.removeEventListener\('hex:auto-analysis-stage', onAutoAnalysisStage\)/);
+  assert.match(productBase, /document\.removeEventListener\('hex:ui-resume-changed', onUiResumeChanged\)/);
+  assert.match(sidebar, /app\.uiResume\?\.explorerHideLibrary === false/);
+  assert.match(sidebar, /document\.addEventListener\('hex:ui-resume-changed', onUiResumeChanged\)/);
+  assert.match(productHardened, /document\.addEventListener\('hex:auto-report-updated', onReportUpdated\)/);
+  assert.match(productHardened, /document\.removeEventListener\('hex:auto-report-updated', onReportUpdated\)/);
+  assert.match(productHardened, /staged\.overviewRunning/);
+});
+
+test('a repeated restore token does not re-arm the toast across UI updates', () => {
+  const section = (start, end) => {
+    const first = productBase.indexOf(start);
+    const last = productBase.indexOf(end, first + 1);
+    assert.ok(first >= 0 && last > first);
+    return productBase.slice(first, last);
+  };
+  let now = 0, serial = 0;
+  const tasks = new Map();
+  const app = { backend: { gen: 7 }, lastDeltaRestore: { key: 'fixture', updatedAt: 1, count: 3 } };
+  const advance = (ms) => {
+    const end = now + ms;
+    let next;
+    while ((next = [...tasks].sort((a,b) => a[1].at - b[1].at)[0]) && next[1].at <= end) {
+      const [id, task] = next;
+      now = task.at;
+      tasks.delete(id);
+      task.callback();
+    }
+    now = end;
+  };
+  const code = section('  const DELTA_STRIP_AUTO_DISMISS_MS', '  const deltaExportBtn')
+    + section('  const deltaTokenOf =', '  let lastRouteId')
+    + '\n({ syncDeltaStrip, deltaStrip })';
+  const { syncDeltaStrip, deltaStrip } = runInNewContext(code, {
+    app,
+    h: () => ({ hidden: false, listeners: new Map(), setAttribute() {}, addEventListener(k, callback) { this.listeners.set(k, callback); } }),
+    deltaCountOf: (o) => o.count,
+    text: (_j,e) => e,
+    syncNavButtons() {},
+    resolveRestoredRoutePath: (s) => s,
+    userNavigatedSinceFileOpen: false,
+    router: { started: false },
+    setTimeout(callback, delay) { tasks.set(++serial, { at: now + delay, callback }); return serial; },
+    clearTimeout: (id) => tasks.delete(id),
+  });
+  syncDeltaStrip();
+  for (let i = 0; i < 5; i++) {
+    advance(1000);
+    app.lastDeltaRestore = { ...app.lastDeltaRestore };
+    syncDeltaStrip();
+  }
+  advance(1000);
+  assert.equal(deltaStrip.hidden, true, 'same-token updates cannot postpone the six-second dismissal');
+  syncDeltaStrip();
+  assert.equal(deltaStrip.hidden, true, 'same token cannot resurrect a dismissed toast');
+  app.lastDeltaRestore = { ...app.lastDeltaRestore, updatedAt: 2 };
+  syncDeltaStrip();
+  advance(3000);
+  deltaStrip.listeners.get('pointerenter')();
+  advance(10000);
+  assert.equal(deltaStrip.hidden, false);
+  deltaStrip.listeners.get('pointerleave')();
+  advance(5999);
+  assert.equal(deltaStrip.hidden, false);
+  advance(1);
+  assert.equal(deltaStrip.hidden, true);
+  app.lastDeltaRestore = { ...app.lastDeltaRestore, updatedAt: 3 };
+  syncDeltaStrip();
+  advance(4000);
+  app.lastDeltaRestore = { ...app.lastDeltaRestore, updatedAt: 4 };
+  syncDeltaStrip();
+  advance(2000);
+  assert.equal(deltaStrip.hidden, false, 'new token gets its own full window');
+  advance(4000);
+  assert.equal(deltaStrip.hidden, true);
 });

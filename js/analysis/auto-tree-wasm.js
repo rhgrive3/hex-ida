@@ -1,8 +1,9 @@
 // @ts-check
 import { readAutoFolders } from './virtual-tree.js';
+import { runSteps } from '../core/steps.js';
 import { recordWasmCall } from '../core/wasm-telemetry.js';
 import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
-import { encodeLexicon, scanLexicon, selectorMaskBatch } from './auto-rank-text.js';
+import { encodeLexicon, scanLexiconSteps, selectorMaskBatch } from './auto-rank-text.js';
 import { address, lexical, ordered, resolveSites, sortedWords, sortedWordGroups, sortedAddressGroups, sortedAddressColumn } from './auto-structure-wasm.js';
 
 // Full packets are private, single-use allocations and may be reused.
@@ -171,8 +172,12 @@ function anchor(raw) {
 }
 
 function matches(patterns, texts) {
+  return runSteps(matchesSteps(patterns, texts));
+}
+
+function* matchesSteps(patterns, texts) {
   const dictionary = encodeLexicon(patterns.map((re, id) => [7, id, re]));
-  return scanLexicon(dictionary, texts, 18);
+  return yield* scanLexiconSteps(dictionary, texts, 18);
 }
 
 // REG-TREE-LAZY-BINDINGS. Probe the already published lazy assignments.
@@ -189,7 +194,7 @@ function assignedFolders(hierarchy, addrs) {
   return (va, i) => hits[i] || folders._superHas(va);
 }
 
-function roles(ctx, addrs, patterns, generic, read) {
+function* roles(ctx, addrs, patterns, generic, read) {
   const { stringsMap, apisMap, assign } = ctx;
   const names = Object.keys(patterns), assigned = assignedFolders(ctx.hierarchy ?? ctx, addrs);
   for (let base = 0; base < addrs.length; base += 4096) {
@@ -226,6 +231,7 @@ function roles(ctx, addrs, patterns, generic, read) {
     });
     planPaths(ctx.hierarchy, paths);
     for (const path of paths) if (path.id) assign(path.va, path.id, 2);
+    yield;
   }
 }
 
@@ -600,6 +606,10 @@ function tierCounts(state, events, counts = new Uint32Array(6)) {
 }
 
 function place(ctx) {
+  return runSteps(placeSteps(ctx));
+}
+
+function* placeSteps(ctx) {
   const keys = [];
   const csr = ctx.hasCallgraphEdges && !ctx.callers && ctx.graph?.nodes instanceof BigUint64Array &&
     ctx.graph.nodes.length <= 262144 && ctx.graph.edgeSrc instanceof Uint32Array && ctx.graph.edgeDst instanceof Uint32Array;
@@ -607,10 +617,12 @@ function place(ctx) {
   ctx.members = addressJoin(ctx.addrSet, ctx.targets, null, keys);
   const addrs = sortedAddressColumn(addressColumn(keys));
   const counts = ctx.events && tierCounts(ctx.state, null);
+  yield;
   if (ctx.stringsMap.size || ctx.apisMap.size)
-    roles(ctx, addrs, ctx.patterns, ctx.directories, ctx.read);
+    yield* roles(ctx, addrs, ctx.patterns, ctx.directories, ctx.read);
   const handles = new Map(ctx.state.allNodes.map((node, i) => [node.id, i]));
   if (ctx.hasCallgraphEdges) propagate(ctx, addrs, handles);
+  yield;
   const assigned = folderIndex(ctx, handles, addrs, false, !!counts?.[0]);
   if (ctx.clusters?.length) clusters(ctx, addrs, assigned);
   if (counts) ctx.counts.set(tierCounts(ctx.state, ctx.events, counts));
@@ -637,7 +649,7 @@ function finish(nodes, parents, unclassified) {
   nodes.forEach((node, i) => { node.functionCount = out[2 * i + 1]; });
 }
 
-export const autoTree = Object.freeze({ policy, treeSummary, bindClasses, folder, intervals, evidenceLists, bindFolders, split, common, anchor, place, finish, semantic, unified, preferenceGate, preferenceScores });
+export const autoTree = Object.freeze({ policy, treeSummary, bindClasses, folder, intervals, evidenceLists, bindFolders, split, common, anchor, place, placeSteps, finish, semanticSteps, unified, preferenceGate, preferenceScores });
 
 // Host references (metadata objects, string values, BigInt addresses) stay
 // in the caller's table. A zero handle denotes an absent value.
@@ -1173,9 +1185,10 @@ function methodSnapshot(unified, rtti, raw) {
   return { addresses, unifiedKeys, projected: null, snapshot };
 }
 
-function metadata(unified, rtti, raw, tags) {
+function* metadata(unified, rtti, raw, tags) {
   const tagIds = new Map(Array.from(tags, (name, i) => [name, i + 1]));
   const { addresses, unifiedKeys, projected, snapshot } = methodSnapshot(unified, rtti, raw);
+  yield;
   const rows = [], xrefs = [];
   // REG-TREE-QUEUE-METADATA. The dense CSR path consumes the rows
   // directly. Build a host index only for random access (host graph,
@@ -1254,6 +1267,7 @@ function metadata(unified, rtti, raw, tags) {
       return true;
     });
     base += n;
+    yield;
   }
   // REG-TREE-REF-COVERAGE (tests/wasm-auto-tree.test.mjs). Dropping
   // unrelated xrefs leaves the method projection complete. Only a
@@ -1520,7 +1534,7 @@ function matchMasks(patterns, texts) {
 
 // REG-TREE-OWNER-SUBJECT. The names here are private interned strings.
 // Only literal misses need a JS string, all hits use dictionary handles.
-function ownerSubjects(dict, names) {
+function* ownerSubjects(dict, names) {
   const rules = encodeLexicon([[0, 0, Array.from(dict.generic).join('|')],
     ...dict.subjects.map(({ re }, i) => [1, i, re])]);
   const classes = [null], bytes = 4194304;
@@ -1550,6 +1564,7 @@ function ownerSubjects(dict, names) {
       return true;
     });
     base += n;
+    yield;
   }
   return classes;
 }
@@ -1661,15 +1676,22 @@ function semanticCards(rows, header, totals, markers, saves, empty, rules) {
   }
 }
 
-function semantic(o, env) {
+// REG-OVERVIEW-PACE. Every step ends with scratch released and the queue
+// position in locals, so another view can use the engine in between.
+function* semanticSteps(o, env) {
   const { unified, rtti, folders, nodes, locality, strings, apis, hints, intervals, dict, view } = env;
   const { maxFunctions } = policy(o);
-  const { records, xrefs, unifiedKeys, projected, missingRefs, snapshot } = metadata(unified, rtti, env.xrefs, dict.tags);
+  const { records, xrefs, unifiedKeys, projected, missingRefs, snapshot } = yield* metadata(unified, rtti, env.xrefs, dict.tags);
+  yield;
   const rmw = readRmw(o, intervals);
+  yield;
   const callers = callerOwners(o.callgraph, records);
+  yield;
   const pools = classPools(strings, records);
+  yield;
   const { all, lazy, members, joined, functionListFallback } =
     semanticQueue(o, env, rmw, xrefs, callers, unifiedKeys, maxFunctions, records);
+  yield;
   // REG-TREE-QUEUE-COLUMNS: the native mask covers the complete
   // private evidence prefix or is absent. An eager tail added after
   // that prefix cannot carry evidence. External providers remain live.
@@ -1699,6 +1721,7 @@ function semantic(o, env) {
   let folderIds;
   if (lookup) folderIds = read.call(folders, all, references, unified, null, lookup);
   else if (read != null) folderIds = Reflect.apply(read, folders, [all, references, unified, snapshot()]);
+  yield;
   // Keep references and handles to avoid a second join per field.
   const folderNodes = new Array(all.length), metadataRows = new Array(all.length);
   const ownStrings = new Array(all.length), calls = new Array(all.length);
@@ -1716,7 +1739,8 @@ function semantic(o, env) {
     for (const s of own) labels.add(s);
     for (const s of api) apiNames.add(s);
   }
-  const classes = ownerSubjects(dict, owners.values);
+  yield;
+  const classes = yield* ownerSubjects(dict, owners.values);
   for (let i = 1; i < classes.length; ++i) {
     const owner = classes[i];
     labels.add(owner.name);
@@ -1729,9 +1753,9 @@ function semantic(o, env) {
   for (let i = 0; i < pathNames.length; ++i) roles.set(pathNames[i], dict.folderSubjects.get(roleNames[i]));
   const saves = new Set(), apiTexts = Array.from(apiNames);
   for (const text of apiTexts) labels.add(text);
-  for (const hit of matches([dict.purposes[2]], apiTexts)) saves.add(apiTexts[hit.index]);
+  for (const hit of yield* matchesSteps([dict.purposes[2]], apiTexts)) saves.add(apiTexts[hit.index]);
   const labelsList = Array.from(labels), markers = new Map();
-  for (const hit of matches(dict.crypto.map(x => x.re), labelsList)) {
+  for (const hit of yield* matchesSteps(dict.crypto.map(x => x.re), labelsList)) {
     const text = labelsList[hit.index];
     if (!markers.has(text)) markers.set(text, []);
     markers.get(text).push({ id: hit.id, type: dict.crypto[hit.id].label ?? hit.term });
@@ -1792,6 +1816,7 @@ function semantic(o, env) {
       const slot = decision & (1 << 21) ? null : rec?.slot ?? null;
       byFunction._superSet(va, new view.Card(va, owner, path, slot, details, naming));
     }
+    yield;
   }
   if (lazy.length) byFunction._unclassifiedAddrs = lazy;
   return { byFunction, stats: {

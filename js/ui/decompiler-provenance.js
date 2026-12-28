@@ -899,7 +899,10 @@ export function applyUserVarNames(lines, names) {
 }
 
 export function createDecompilerProvenanceView(query, options = {}) {
+  // A mapped instruction is an explicit Assembly target. Token address links
+  // remain generic; preserve the callback contract for standalone consumers.
   options = (options && typeof options === 'object') ? options : {};
+  const openInstruction = options.onOpenInstruction ?? options.onNavigate;
   const text = options.text ?? ((_ja, en) => en);
   const navigation = createDecompilerNavigation(query, options);
   const root = h('div', 'ui-decompiler-provenance');
@@ -1116,7 +1119,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         return;
       }
       const opened = await navigation.openAddress(addrBig, address => {
-        if (serial === action && !options.signal?.aborted && options.isCurrent?.() !== false) options.onNavigate?.(address);
+        if (serial === action && !options.signal?.aborted && options.isCurrent?.() !== false) openInstruction?.(address);
       });
       if (serial === action && opened.state !== 'ready') show(opened);
     });
@@ -1140,7 +1143,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
             return;
           }
           const opened = await navigation.openAddress(addrBig, address => {
-            if (serial === action && !options.signal?.aborted && options.isCurrent?.() !== false) options.onNavigate?.(address);
+            if (serial === action && !options.signal?.aborted && options.isCurrent?.() !== false) openInstruction?.(address);
           });
           if (serial === action && opened.state !== 'ready') show(opened);
         } }));
@@ -1250,7 +1253,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     currentSelectedAddr = addrs[0];
     try { options.onSelectAddress?.(currentSelectedAddr, addrs); } catch { recordFallback('decompiler-provenance:catch_L803'); }
     setToolbarAddresses(addrs, (value) => {
-      if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onNavigate?.(value);
+      if (!options.signal?.aborted && options.isCurrent?.() !== false) openInstruction?.(value);
     });
     status.textContent = addrs.length > 1
       ? text(`対応する命令（${addrs.length}件）`, `Source instructions (${addrs.length})`)
@@ -1258,7 +1261,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     if (navigation.reason) { status.setAttribute('data-reason', navigation.reason); status.title = navigation.reason; }
     for (const value of addrs.slice(0, 64)) {
       details.append(uiButton(label(value), { cls:'ui-secondary-action', onClick:() => {
-        if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onNavigate?.(value);
+        if (!options.signal?.aborted && options.isCurrent?.() !== false) openInstruction?.(value);
       } }));
     }
     scrollRowIntoView(rows[idx]);

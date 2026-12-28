@@ -345,6 +345,102 @@ async function flow(page, main) {
   await page.waitForURL(new RegExp('/code/' + main + '$'));
 }
 
+// REG-EXPLORER-SIZE-DEDUPE: .nt-size renders column 3 in Explorer -> Functions
+// on desktop/iPad; .ui-list-row-meta in the narrow star column must stay hidden
+// so estimated sizes never duplicate as "~108 B  ~...".
+async function explorerSizes(page) {
+  await page.evaluate(() => window.__hexUi.router.navigate('/explorer/functions'));
+  const rows = page.locator('.ui-explorer-content .ui-index-function');
+  await rows.first().waitFor();
+  await settle(page);
+  const report = await rows.evaluateAll(nodes => nodes.slice(0, 8).map(row => {
+    const size = row.querySelector('.nt-size');
+    const meta = row.querySelector('.ui-list-row-meta');
+    const sizeRect = size?.getBoundingClientRect();
+    const metaRect = meta?.getBoundingClientRect();
+    return {
+      sizeText: size?.textContent?.trim() ?? '',
+      sizeVisible: Boolean(sizeRect && sizeRect.width > 0 && sizeRect.height > 0),
+      sizeFits: Boolean(size && size.scrollWidth <= size.clientWidth + 1),
+      metaDisplay: meta ? getComputedStyle(meta).display : 'none',
+      metaWidth: metaRect ? metaRect.width : 0,
+    };
+  }));
+  assert.ok(report.length > 0 && report.some(r => r.sizeVisible), JSON.stringify(report));
+  for (const r of report) {
+    if (r.sizeText) {
+      assert.ok(r.sizeVisible && r.sizeFits, JSON.stringify(r));
+    }
+    assert.equal(r.metaDisplay, 'none', JSON.stringify(r));
+    assert.equal(r.metaWidth, 0, JSON.stringify(r));
+  }
+}
+
+// REG-DESKTOP-TOAST-HUD: on wide/tablet layouts .auto-hud sits in the sidebar,
+// so a recovery toast while .auto-hud is visible must stay in the lower dock
+// below #viewport.mode-asm rather than overlapping the bottom assembly rows.
+async function toastClearance(page, main) {
+  await page.evaluate(addr => window.__hexUi.router.navigate('/code/' + addr), main);
+  await page.locator('#viewport.mode-asm').waitFor();
+  await settle(page);
+  const metrics = await page.evaluate(async () => {
+    const hud = document.querySelector('.auto-hud');
+    const wasHidden = hud ? hud.hidden : true;
+    if (hud) hud.hidden = false;
+    const { toast } = await import('/js/ui.js');
+    const { store } = window.__app;
+    const beforeRestore = store.get('deltaRestored');
+    store.set({ deltaRestored: { deltaKey: 'browser-toast-test', savedCount: 32, updatedAt: 123 } });
+    const strip = document.querySelector('.ui-delta-strip');
+    const dismiss = strip.querySelector('.ui-delta-dismiss');
+    dismiss.focus({ preventScroll: true });
+    toast('3230 個のクラスから、関数名 120 件とフィールド名 40 件を復元しました。');
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const toastEl = document.querySelector('#overlays .toast');
+    const vpRect = document.querySelector('#viewport.mode-asm').getBoundingClientRect();
+    const toastRect = toastEl.getBoundingClientRect();
+    const hudRect = hud ? hud.getBoundingClientRect() : null;
+    const stripRect = strip.getBoundingClientRect();
+    const focusRetained = document.activeElement === dismiss;
+    const dismissRect = dismiss.getBoundingClientRect();
+    const dismissHit = document.elementFromPoint((dismissRect.left + dismissRect.right) / 2,
+      (dismissRect.top + dismissRect.bottom) / 2);
+    // REG-RESTORE-NOTICE-ACTIONS: the notice must not cover the row's buttons.
+    const actions = [...document.querySelectorAll('.nt-inspector .nt-ins-action')].map(node => node.getBoundingClientRect())
+      .filter(rect => rect.width > 0);
+    const actionsCovered = actions.filter(rect => rect.left < stripRect.right && stripRect.left < rect.right &&
+      rect.top < stripRect.bottom && stripRect.top < rect.bottom).length;
+    const noticesOverlap = toastRect.left < stripRect.right && stripRect.left < toastRect.right &&
+      toastRect.top < stripRect.bottom && stripRect.top < toastRect.bottom;
+    dismiss.click();
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    const aloneRect = toastEl.getBoundingClientRect();
+    toastEl.remove();
+    store.set({ deltaRestored: beforeRestore });
+    if (hud) hud.hidden = wasHidden;
+    return {
+      stripVisible: stripRect.width > 0 && stripRect.height > 0,
+      stripDismissUsable: dismissHit === dismiss || dismiss.contains(dismissHit),
+      focusRetained,
+      noticesOverlap,
+      actionsShown: actions.length,
+      actionsCovered,
+      aloneMovedToCenter: aloneRect.left < toastRect.left && strip.hidden,
+      stripInDock: stripRect.top >= vpRect.bottom - 1,
+      vpBottom: vpRect.bottom,
+      toastTop: toastRect.top,
+      toastLeft: toastRect.left,
+      hudRight: hudRect ? hudRect.right : 0,
+    };
+  });
+  assert.ok(metrics.toastTop >= metrics.vpBottom - 1, `toast overlapped assembly bottom: ${JSON.stringify(metrics)}`);
+  assert.ok(metrics.toastLeft >= metrics.hudRight - 1, `toast overlapped sidebar auto-hud: ${JSON.stringify(metrics)}`);
+  assert.ok(metrics.stripVisible && metrics.stripDismissUsable && metrics.focusRetained, JSON.stringify(metrics));
+  assert.equal(metrics.noticesOverlap, false, JSON.stringify(metrics));
+  assert.equal(metrics.actionsCovered, 0, JSON.stringify(metrics));
+  assert.ok(metrics.aloneMovedToCenter && metrics.stripInDock, JSON.stringify(metrics));
+}
+
 async function samplePage(browser, server, locale, width, height, check) {
   const page = await browser.newPage({ viewport: { width, height }, locale, hasTouch: width < 900 });
   const errors = [];
@@ -384,6 +480,8 @@ try {
           await roundedViewportFit(page);
         }
         await flow(page, main);
+        await toastClearance(page, main);
+        await explorerSizes(page);
         if (width === 820) {
           await page.setViewportSize({ width: 393, height: 852 });
           await omnibox(page);
@@ -391,6 +489,115 @@ try {
       });
     }
   }
+  await samplePage(browser, server, 'en', 1024, 494, async (page, main) => {
+    const square = await page.evaluate(() => {
+      const app = window.__app;
+      return app.symbols.functionList(app.codeRegion(), 50).find(f => f.name === '_square').addr.toString();
+    });
+    for (const tab of ['pseudocode', 'runtime']) {
+      await page.evaluate(async ({square, tab}) => {
+        const ui = window.__hexUi;
+        ui.router.navigate('/function/' + square + '/' + tab);
+        (await ui.assistantReady).open({focus:false});
+      }, {square,tab});
+      await settle(page);
+      const state = await page.evaluate(() => {
+        const ai = window.__hexUi.assistant;
+        return [ai.contextFor().function.addressValue.toString(), ai.engine.localContext.currentAddress.toString(),
+          ai.contextFor().selection, document.querySelector('.ai-context-chip').textContent,
+          document.querySelector('.ai-empty-suggestions .ai-chip').textContent];
+      });
+      assert.deepEqual(state.slice(0,3),[square,square,null]);
+      assert.ok(state.slice(3).every(text => text.includes('_square')), JSON.stringify(state));
+    }
+    await page.evaluate(() => window.__hexUi.router.navigate('/function/99999999999/runtime'));
+    await settle(page);
+    assert.match(await page.locator('#ui-route-host').innerText(), /could not be verified/i);
+    const invalid = await page.evaluate(() => {
+      const ai = window.__hexUi.assistant;
+      return [ai.contextFor().function, ai.engine.localContext.currentAddress, ai.engine.localContext.selection];
+    });
+    assert.deepEqual(invalid,[null,null,null]);
+    await page.evaluate(() => window.__hexUi.router.back());
+    await page.waitForFunction(a => window.__hexUi.assistant.contextFor().function?.addressValue?.toString() === a, square);
+    await page.evaluate(main => {
+      window.__hexUi.assistant.close();
+      window.__hexUi.router.navigate('/code/' + main);
+    }, main);
+    const changeWidth = async (width, expectedHeight) => {
+      await page.setViewportSize({width, height:494});
+      await page.waitForFunction(h => window.__app.viewer.rowH === h, expectedHeight);
+      await settle(page);
+      await page.waitForFunction(() => window.__app._resizeTimer === null && !window.__app.viewer.frame);
+    };
+    const position = () => page.evaluate(() => {
+      const v = window.__app.viewer;
+      return [v.topAddress().toString(), v.vp.scrollTop % v.rowH, v.rowAddress(v.selectedRow).toString()];
+    });
+    for (const [wide, narrow] of [[1024,507],[1366,678]]) {
+      await changeWidth(wide, 22);
+      for (const [row, inset] of [[0,0],[7,13],[19,5],[26,11],[45,10]]) {
+        await page.evaluate(([row, inset]) => {
+          const v = window.__app.viewer;
+          v.goToRow(row,'top',inset);
+        }, [row,inset]);
+        await settle(page);
+        const before = await position();
+        assert.equal(before[1], inset);
+        await changeWidth(narrow, 24);
+        assert.deepEqual(await position(), before);
+        await changeWidth(wide, 22);
+        assert.deepEqual(await position(), before);
+      }
+    }
+
+    // Near the end, the narrow viewport can fit the old logical row even
+    // though its old pixel offset exceeded the old-height canvas's limit.
+    // At row 46 this may also hit the genuine new-height canvas limit:
+    // only that final physical clamp is allowed.
+    await page.evaluate(() => window.__app.viewer.goToRow(46, 'top', 10));
+    await changeWidth(678, 24);
+    const [actualNearEnd, expectedNearEnd] = await page.evaluate(() => {
+      const v = window.__app.viewer;
+      return [v.vp.scrollTop, Math.min(46 * v.rowH + 10, v.vp.scrollHeight - v.vp.clientHeight)];
+    });
+    assert.equal(actualNearEnd, expectedNearEnd);
+    await changeWidth(1366, 22);
+
+    // At the physical end the same logical top may not fit in the next
+    // viewport. Let the scroller clamp it, without changing selected VA.
+    await page.evaluate(() => {
+      const v = window.__app.viewer;
+      v.goToRow(v.totalRows - 1, 'top');
+    });
+    const selectedAtEnd = (await position())[2];
+    await changeWidth(678, 24);
+    assert.equal(await page.evaluate(() => {
+      const { vp } = window.__app.viewer;
+      return Math.abs(vp.scrollHeight - vp.clientHeight - vp.scrollTop) <= 1;
+    }), true);
+    assert.equal((await position())[2],selectedAtEnd);
+  });
+  await samplePage(browser, server, 'ja-JP', 820, 1180, async page => {
+    await page.evaluate(() => {
+      const v = window.__app.viewer;
+      v.select(4);
+      v.goToRow(2, 'top', 3);
+    });
+    const position = () => page.evaluate(() => {
+      const v = window.__app.viewer;
+      return [v.topAddress().toString(), v.vp.scrollTop % v.rowH, v.rowAddress(v.selectedRow).toString()];
+    });
+    const initial = await position();
+    assert.equal(initial[1],3);
+    for (const [width,height] of [[1180,820],[390,844],[820,1180]]) {
+      await page.setViewportSize({width,height});
+      await page.evaluate(() => window.dispatchEvent(new Event('orientationchange')));
+      await settle(page);
+      await page.waitForFunction(() => window.__app._resizeTimer === null && !window.__app.viewer.frame);
+      assert.deepEqual(await position(),initial);
+    }
+  });
   const scaled = await chromium.launch({ args: ['--force-device-scale-factor=0.9'] });
   try {
     await samplePage(scaled, server, 'ja-JP', 1440, 901, page => checkScrollLimit(page, 0.9));

@@ -50,6 +50,7 @@ function binaryTransportBytes(value, buffers, N) {
   N.add(buffers, owner);
   return bytes;
 }
+/* @end-sandbox-source binaryTransportBytes */
 
 /*
  * Builds the tamper-resistant accessor bag for the shared binary transport
@@ -72,6 +73,7 @@ function createBinaryTransportNatives() {
     add: Function.prototype.call.bind(Set.prototype.add),
   });
 }
+/* @end-sandbox-source createBinaryTransportNatives */
 
 const BINARY_TRANSPORT_NATIVES = createBinaryTransportNatives();
 
@@ -544,6 +546,7 @@ function workerProgram(source, mode, index, expectedDefinition) {
   }
   return WORKER_PRELUDE + body + WORKER_POSTLUDE;
 }
+/* @end-sandbox-source workerProgram */
 
 const FRAME = `<!doctype html><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; img-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src blob:; style-src 'none'; script-src 'unsafe-inline' blob:; base-uri 'none'; form-action 'none'">

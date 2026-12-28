@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { classifyOmnibox, intentLabel } from '../js/ai/interaction/omnibox.js';
-import { buildOmniboxCandidates, buildOmniboxCandidatesSync, dispatchOmniboxItem } from '../js/ui/omnibox-dispatch.js';
+import { buildOmniboxCandidates, buildOmniboxCandidatesSync, dispatchOmniboxItem, decimalSearchIsDefault } from '../js/ui/omnibox-dispatch.js';
 
 test('omnibox classifies file offsets (fo:/file:) and invalid hex/offset inputs', () => {
   assert.equal(classifyOmnibox('fo:0x440').kind, 'file-offset');
@@ -186,4 +186,35 @@ test('#9993: a missing app or an incomplete router cannot throw on direct naviga
     const app = { goToAddress: addr => addr === 16n };
     assert.equal(dispatchOmniboxItem(item, { toCode: true, app, router: { navigate: true } }), true);
   }
+});
+
+test('unmapped decimal omnibox input opens true number search; mapped and explicit addresses stay jumps', async () => {
+  const target = 0x123456n;
+  const section = { vmAddr:target, size:0x10n, declaredSize:0x30n, mapped:true };
+  const app = { store:new Map([['fileInfo', {}], ['regions', [section]]]) };
+  const noFile = { store:new Map() };
+  const parseAddressInput = (_app, raw) => /^(?:0x)?[0-9]{6,16}$/i.test(raw)
+    ? BigInt(raw.startsWith('0x') ? raw : '0x' + raw) : null;
+  const deps = { parseAddressInput, ja:() => false };
+  const seen = [];
+  for (const query of ['9999999', '12346A', '12', '18446744073709551615']) {
+    const { items } = await buildOmniboxCandidates(app, query, deps);
+    if (query === '12346A') { assert.notEqual(items[0]?.mode, 'num'); continue; }
+    assert.equal(decimalSearchIsDefault(app, query, parseAddressInput), true);
+    assert.equal(items[0].mode, 'num');
+    assert.match(items[0].title, /decimal number/);
+    assert.equal(dispatchOmniboxItem(items[0], { app, openCodeSearch: (_app, mode, value) => seen.push([mode, value]) }), true);
+  }
+  assert.deepEqual(seen, [['num','9999999'], ['num','12'], ['num','18446744073709551615']]);
+  assert.equal(decimalSearchIsDefault(noFile, '9999999', parseAddressInput), false);
+  assert.equal(decimalSearchIsDefault(app, '18446744073709551616', parseAddressInput), false);
+  const matched = (await buildOmniboxCandidates(app, '123456', deps)).items;
+  assert.equal(matched[0].kind, 'address');
+  assert.equal(matched[0].addr, target);
+  assert.equal(matched[1].mode, 'num');
+  assert.equal(decimalSearchIsDefault(app, '123456', parseAddressInput), false);
+  assert.equal((await buildOmniboxCandidates(app, '123466', deps)).items[0].mode, 'num', 'zero-fill tail is not navigable');
+  const explicit = (await buildOmniboxCandidates(app, '0x9999999', deps)).items;
+  assert.equal(explicit[0].kind, 'address');
+  assert.ok(explicit.every(row => row.mode !== 'num'));
 });

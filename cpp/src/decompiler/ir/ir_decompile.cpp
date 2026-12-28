@@ -1945,6 +1945,103 @@ static bool explicit_tail_return_matches(
   }
 }
 
+// Width of an int8_t..uint16_t wrapper, else 0. The caller reads only those low
+// bits of W0, so a wider integer result is not a conflict for them. An FP one is,
+// and so is a narrower one: AAPCS64 leaves the bits above it unspecified, while
+// a C return would extend them.
+static uint32_t narrow_int_wrapper_width(const IrV2Inputs& in) {
+  if (!in.user_ctx || !in.user_ctx->has_ret_type()) return 0u;
+  const IrType type = parse_c_type(in.user_ctx->ret_type, in.user_ctx->ret_type_len,
+                                   arm64_long_double_bits(in.abi_variant));
+  const bool narrow = !type.is_unknown() && type.ptr_depth == 0u &&
+      (type.bit_width == 8u || type.bit_width == 16u) &&
+      (type.kind == TypeKind::INT_N || type.kind == TypeKind::UINT_N);
+  return narrow ? type.bit_width : 0u;
+}
+
+static bool known_scalar_wrapper_return(const IrV2Inputs& in) {
+  if (!in.user_ctx || !in.user_ctx->has_ret_type()) return false;
+  if (user_declares_void_return(in.user_ctx)) return true;
+  const auto* name = in.user_ctx->ret_type;
+  const auto len = in.user_ctx->ret_type_len;
+  const IrType type = parse_c_type(name, len, arm64_long_double_bits(in.abi_variant));
+  if (type.is_unknown()) return known_fp_alias_bits(name, len) != 0u;
+  return type.ptr_depth == 0u && (type.bit_width == 32u || type.bit_width == 64u) &&
+      (type.kind == TypeKind::INT_N || type.kind == TypeKind::UINT_N ||
+       type.kind == TypeKind::FLOAT || type.kind == TypeKind::DOUBLE);
+}
+
+// A direct sibling branch has no local SSA result. Preserve a declared scalar
+// return only with both callee and wrapper declarations; otherwise a void
+// wrapper could legitimately discard the callee result.
+static CType explicit_return_only_tail(const IrV2Inputs& in, SsaCallSite& site) {
+  if (!in.user_ctx || !in.user_ctx->has_ret_type() || !in.protos || !in.protos->resolve ||
+      site.has_proto || site.target == 0ULL || site.target == in.base_addr)
+    return CType::unknown();
+  constexpr uint8_t kCallerInferred = 2u;
+  const auto* context_proto = in.user_ctx->lookup_call_proto(site.target);
+  if (context_proto && (context_proto->proto_flags & kCallerInferred)) return CType::unknown();
+  hex::abi::CallPrototype proto{};
+  if (!in.protos->resolve(in.protos->user, site.target, site.call_inst_id, &proto) ||
+      !proto.has_return || proto.has_args || proto.name_only || proto.library_proto ||
+      proto.caller_inferred || proto.callee_inferred)
+    return CType::unknown();
+
+  const char* type_name = proto.ret.type_name;
+  const uint32_t type_len = cstr_len_bounded(type_name, kIrSymbolCap);
+  const IrType declared = parse_c_type(type_name, type_len, arm64_long_double_bits(in.abi_variant));
+  const bool scalar_fp = declared.ptr_depth == 0u &&
+      (declared.kind == TypeKind::FLOAT || declared.kind == TypeKind::DOUBLE);
+  const uint32_t fp_bits = scalar_fp ? declared.bit_width :
+      (declared.is_unknown() && type_name ? known_fp_alias_bits(type_name, type_len) : 0u);
+  using Sign = hex::abi::TriBool;
+  if (fp_bits) {
+    // An ABI class hint does not prove the spelling or scalar width.
+    // Check all supplied evidence before filling in absent width fields.
+    const char* hint_text = proto.ret.abi_class_hint;
+    const hex::StringView hint = hint_text ? hex::StringView(hint_text) : hex::StringView{};
+    const bool fp_hint = hint.empty() || hint == hex::StringView("fp") || hint == hex::StringView("FP") ||
+        hint == hex::StringView("float") || hint == hex::StringView("double") || hint == hex::StringView("floating");
+    if ((fp_bits != 32u && fp_bits != 64u) || !fp_hint || proto.ret.is_void ||
+        proto.ret.is_pointer == Sign::TRUE_VAL || proto.ret.is_pointer == Sign::INVALID ||
+        (proto.ret.bits != 0u && proto.ret.bits != fp_bits) ||
+        (proto.ret.bytes != 0u && proto.ret.bytes != fp_bits / 8u))
+      return CType::unknown();
+    proto.ret.type_name = fp_bits == 32u ? "float" : "double";
+    proto.ret.bits = fp_bits;
+    proto.ret.bytes = fp_bits / 8u;
+  }
+  hex::decomp::ir::IrCallSiteMaterialization mat{};
+  hex::decomp::ir::materialize_call_abi(in.abi_variant, site.target, proto, mat);
+  const auto& ret = mat.ret;
+  if (ret.partial || ret.swift_throws || ret.is_aggregate || mat.uses_x8_sret)
+    return CType::unknown();
+  using Kind = hex::decomp::ir::CallReturnKind;
+  using Bank = hex::abi::RegBank;
+  CType type = CType::unknown();
+  if (ret.kind == Kind::VOID && proto.ret.is_void &&
+      (!type_len || hex::StringView(type_name, type_len) == hex::StringView("void")) &&
+      !proto.ret.bits && !proto.ret.bytes)
+    type = CType::void_t();
+  if (ret.reg_count == 1u && ret.regs[0].index == 0u &&
+      (ret.bits == 32u || ret.bits == 64u)) {
+    const auto bits = static_cast<uint8_t>(ret.bits);
+    if (ret.kind == Kind::FP_SCALAR && ret.regs[0].bank == Bank::FP && fp_bits == bits)
+      type = CType::f(bits);
+    if (ret.kind == Kind::GPR1 && ret.regs[0].bank == Bank::GP &&
+        proto.ret.is_pointer != Sign::TRUE_VAL && type_name &&
+        declared.ptr_depth == 0u && declared.bit_width == bits &&
+        ((declared.kind == TypeKind::INT_N && ret.is_signed) ||
+         (declared.kind == TypeKind::UINT_N && !ret.is_signed)))
+      type = ret.is_signed ? CType::i(bits) : CType::u(bits);
+  }
+  if (type.is_known() && (type.kind != CTYPE_VOID || user_declares_void_return(in.user_ctx))) {
+    site.abi.ret = ret;
+    site.ret_declared = true;
+  }
+  return type;
+}
+
 static bool user_ctx_has_overrides(const hex::decompiler::UserDecompileContext* ctx) {
   if (!ctx) return false;
   return ctx->has_func_name() || ctx->has_ret_type() || ctx->has_cxx_this_class() ||
@@ -3423,11 +3520,34 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   }
   bool unproven_tail_return = false;
   CType inferred_tail_type = CType::unknown();
+  const uint32_t narrow_width = has_reachable_tailcall && explicit_return ? narrow_int_wrapper_width(in) : 0u;
+  const bool known_wrapper = has_reachable_tailcall && explicit_return &&
+      (narrow_width != 0u || known_scalar_wrapper_return(in));
   for (uint32_t i = 0u; i < table.count; ++i) {
-    const SsaCallSite& site = table.sites[i];
+    SsaCallSite& site = table.sites[i];
     const IrInst& call = fn.insts[site.call_inst_id];
     if (call.op != OP_TAILCALL || !fn.cfg.reachable_mask[call.block]) continue;
-    const CType type = forwarded_call_return_type(in, site, {callee_names[i], callee_name_lens[i]}, false);
+    CType type = forwarded_call_return_type(in, site, {callee_names[i], callee_name_lens[i]}, false);
+    if (known_wrapper && call.subop == 0u && site.target != in.base_addr) {
+      if (!type.is_known()) type = explicit_return_only_tail(in, site);
+      // B performs no C conversion. Do not publish such a value as an
+      // executable result when independently proven scalar types conflict.
+      const bool scalar = type.ptr_depth == 0u &&
+          (type.kind == CTYPE_FLOAT || type.kind == CTYPE_INT ||
+           type.kind == CTYPE_UINT || type.kind == CTYPE_VOID) &&
+          (narrow_width == 0u || type.kind == CTYPE_FLOAT || type.kind == CTYPE_VOID ||
+           type.width_bits < narrow_width);
+      if (in.output_intent == IrV2OutputIntent::Recompile && scalar &&
+          !site.proto_inferred && !site.callee_inferred &&
+          !explicit_tail_return_matches(in.user_ctx, type, in.abi_variant)) {
+        out->status = HEX_ERR_UNSUPPORTED;
+        out->failed_stage = IRV2_VALIDATE;
+        out->loss_flags = HEX_DECOMP_LOSS_DROPPED_TAIL_CALL | HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+        out->validate.ok = false;
+        out->validate.unhandled_op_count = 1u;
+        return out->status;
+      }
+    }
     if (!type.is_known() ||
         (explicit_return && !explicit_tail_return_matches(in.user_ctx, type, in.abi_variant))) {
       unproven_tail_return = true;

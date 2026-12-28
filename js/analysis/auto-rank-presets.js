@@ -1,7 +1,7 @@
 // @ts-check
 import { GOALS, fieldVocab, goalFromPreset, presetRankLexicon } from '../goals.js';
 import { presetScopeLexicon } from '../purpose-scope.js';
-import { encodeLexicon, scanLexicon } from './auto-rank-text.js';
+import { encodeLexicon, scanLexicon, scanLexiconSteps } from './auto-rank-text.js';
 
 export function presetDictionary(rankChecks) {
   const rules = [];
@@ -28,8 +28,16 @@ export function presetDictionary(rankChecks) {
 }
 
 export function matchPresets(dictionary, texts, mode = 0) {
+  return groupPresets(scanLexicon(dictionary, texts, mode), mode);
+}
+
+export function* matchPresetsSteps(dictionary, texts, mode = 0) {
+  return groupPresets(yield* scanLexiconSteps(dictionary, texts, mode), mode);
+}
+
+function groupPresets(rows, mode) {
   const matches = new Map(GOALS.map(g => [g.id, new Map()]));
-  for (const row of scanLexicon(dictionary, texts, mode)) {
+  for (const row of rows) {
     // Class lookup masks are internal. Keep the public text result's
     // reserved flags at zero, as before the mode 2 wire extension.
     if (mode === 2) row.flags = 0;

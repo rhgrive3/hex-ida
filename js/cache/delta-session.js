@@ -564,6 +564,7 @@ function normalizeDeltaForStorage(input) {
   const explorerSort = typeof rawResume.explorerSort === 'string' && VALID_EXPLORER_SORTS.has(rawResume.explorerSort)
     ? rawResume.explorerSort
     : 'address';
+  const explorerHideLibrary = rawResume.explorerHideLibrary !== false;
   const lastFunctionTab = typeof rawResume.lastFunctionTab === 'string' && VALID_FUNCTION_TABS.has(rawResume.lastFunctionTab)
     ? rawResume.lastFunctionTab
     : null;
@@ -583,6 +584,7 @@ function normalizeDeltaForStorage(input) {
     lastGoal: normalizeLastGoal(rawResume.lastGoal),
     explorerFilter,
     explorerSort,
+    explorerHideLibrary,
     lastFunctionTab,
     stagedAutoAnalysis: normalizeStagedAutoAnalysis(rawResume.stagedAutoAnalysis),
   };
@@ -639,6 +641,7 @@ function hydrateDeltaRecord(stored) {
       lastGoal: normalized.resume.lastGoal,
       explorerFilter: normalized.resume.explorerFilter,
       explorerSort: normalized.resume.explorerSort,
+      explorerHideLibrary: normalized.resume.explorerHideLibrary !== false,
       lastFunctionTab: normalized.resume.lastFunctionTab,
       stagedAutoAnalysis: normalized.resume.stagedAutoAnalysis,
     },
@@ -939,6 +942,8 @@ export class DeltaSessionStore {
     // source separately until it can be read again or explicitly deleted.
     this._rejectedIdb = new Set();
     this._rejectedLs = new Set();
+    /** @type {Map<string, ReturnType<typeof normalizeDeltaForStorage>>} */
+    this._pendingUnsaved = new Map();
     this.lastError = null;
     this.storageFailureCount = 0;
     this.lastStorageFailure = null;
@@ -947,6 +952,11 @@ export class DeltaSessionStore {
   _noteStorageFailure(code) {
     this.storageFailureCount += 1;
     this.lastStorageFailure = { code };
+  }
+
+  getPendingUnsaved(deltaKey) {
+    if (typeof deltaKey !== 'string' || !deltaKey.trim()) return null;
+    return this._pendingUnsaved.get(deltaKey.trim()) ?? null;
   }
 
   isSaveBlocked(deltaKey) {
@@ -1011,7 +1021,7 @@ export class DeltaSessionStore {
     return `${LS_PREFIX}${deltaKey}`;
   }
 
-  _readLsRecents() {
+  _readLsRecents({ strict = false } = {}) {
     if (!this.localStorage) return [];
     try {
       const raw = this.localStorage.getItem(LS_RECENTS_KEY);
@@ -1024,7 +1034,7 @@ export class DeltaSessionStore {
         .filter((r) => r && typeof r.deltaKey === 'string');
     } catch {
       this._noteStorageFailure('RECENTS_READ_FAILED');
-      return [];
+      return strict ? null : [];
     }
   }
 
@@ -1037,6 +1047,15 @@ export class DeltaSessionStore {
       this._noteStorageFailure('RECENTS_WRITE_FAILED');
       return false;
     }
+  }
+
+  _restoreLsRecent(deltaKey, previous) {
+    const current = this._readLsRecents({ strict: true });
+    // A concurrent insert can fill the freed slot. Do not evict a
+    // different recent in order to restore this metadata.
+    if (current === null || current.length >= this.maxRecents || current.some((row) => row.deltaKey === deltaKey)) return;
+    this._writeLsRecents([...current, ...previous.filter((row) => row.deltaKey === deltaKey)]
+      .sort((a, b) => Number(b.lastOpenedAt || 0) - Number(a.lastOpenedAt || 0)));
   }
 
   _measureLsUsage(excludeKey = null) {
@@ -1078,7 +1097,11 @@ export class DeltaSessionStore {
       this.lastError = { code: 'STORAGE_READ_FAILED', message: 'Cannot capture the session before replacement' };
       return false;
     }
-    const originalRecents = this._readLsRecents();
+    const originalRecents = this._readLsRecents({ strict: true });
+    if (originalRecents === null) {
+      this.lastError = { code: 'RECENTS_READ_FAILED', message: 'Cannot read recents index' };
+      return false;
+    }
     const recents = originalRecents.filter((r) => r.deltaKey !== deltaKey);
     const recentsByKey = new Map(recents.map((r) => [r.deltaKey, r]));
     const { totalBytes, entries, complete } = this._measureLsUsage(targetKey);
@@ -1278,13 +1301,23 @@ export class DeltaSessionStore {
       const db = await this._openDb();
       if (db) {
         try {
-          return await this._saveIndexedDB(db, cleanKey, storageRecord, recentEntry);
+          const ok = await this._saveIndexedDB(db, cleanKey, storageRecord, recentEntry);
+          if (ok) this._pendingUnsaved.delete(cleanKey);
+          return ok;
         } catch {
           this._noteStorageFailure('IDB_WRITE_FAILED');
           // Fall back to localStorage if IDB transaction fails.
         }
       }
-      return this._saveLocalStorage(cleanKey, storageRecord, json, bytes, recentEntry);
+      const ok = this._saveLocalStorage(cleanKey, storageRecord, json, bytes, recentEntry);
+      if (ok) {
+        this._pendingUnsaved.delete(cleanKey);
+      } else {
+        // Keep the latest failed record in memory so UI/retry can distinguish
+        // an unpersisted draft from an older copy still on disk.
+        this._pendingUnsaved.set(cleanKey, storageRecord);
+      }
+      return ok;
     };
 
     const pending = this._writeChain.then(task, task);
@@ -1358,12 +1391,36 @@ export class DeltaSessionStore {
     return idbRecord || lsRecord || null;
   }
 
-  async remove(deltaKey) {
+  async remove(deltaKey, { canRemove = () => true } = {}) {
     if (typeof deltaKey !== 'string' || !deltaKey.trim()) return false;
     const cleanKey = deltaKey.trim();
     const task = async () => {
       let removed = false;
       const db = await this._openDb();
+      if (!canRemove() || (!db && typeof this.indexedDB?.open === 'function')) return false;
+      let lsRecents = null;
+      let localBefore = null;
+      let changedIndex = false;
+      const lsKey = this._lsKey(cleanKey);
+      const restoreLocalRecent = () => {
+        if (!changedIndex) return;
+        try {
+          if (this.localStorage.getItem(lsKey) === localBefore) this._restoreLsRecent(cleanKey, lsRecents);
+        } catch { this._noteStorageFailure('STORAGE_READ_FAILED'); }
+      };
+      if (this.localStorage) {
+        // Check the metadata receipt before touching either copy of the
+        // payload. A read error is not an empty index.
+        lsRecents = this._readLsRecents({ strict: true });
+        if (lsRecents === null) return false;
+        try { localBefore = this.localStorage.getItem(lsKey); }
+        catch { this._noteStorageFailure('STORAGE_READ_FAILED'); return false; }
+        const remaining = lsRecents.filter((r) => r.deltaKey !== cleanKey);
+        changedIndex = remaining.length !== lsRecents.length;
+        // Only strip the local recents index up front when coordinating with an
+        // IDB transaction. In localStorage-only mode, remove the body first.
+        if (db && changedIndex && !this._writeLsRecents(remaining)) return false;
+      }
       if (db) {
         try {
           const tx = db.transaction([SESSIONS_STORE, RECENTS_STORE], 'readwrite');
@@ -1372,17 +1429,50 @@ export class DeltaSessionStore {
           await txDone(tx);
           this._rejectedIdb.delete(cleanKey);
           removed = true;
-        } catch { recordFallback('delta-session:catch_L1265'); /* fall through */ }
+        } catch {
+          recordFallback('delta-session:catch_L1265');
+          restoreLocalRecent();
+          return false;
+        }
+      }
+      if (db && !canRemove()) {
+        restoreLocalRecent();
+        return false;
       }
       if (this.localStorage) {
         try {
-          this.localStorage.removeItem(this._lsKey(cleanKey));
+          if (db) {
+            // Another tab may have saved this key while the IDB transaction
+            // was pending. Never remove that valid replacement or orphan it
+            // from the recents index.
+            const latest = this._readLsRecents({ strict: true });
+            if (latest === null) {
+              restoreLocalRecent();
+              return false;
+            }
+            if (latest.some((row) => row.deltaKey === cleanKey)
+                || this.localStorage.getItem(lsKey) !== localBefore) return false;
+          }
+          this.localStorage.removeItem(lsKey);
+          if (!db && changedIndex) {
+            const remaining = lsRecents.filter((r) => r.deltaKey !== cleanKey);
+            if (!this._writeLsRecents(remaining)) {
+              if (localBefore != null) {
+                try { this.localStorage.setItem(lsKey, localBefore); }
+                catch { this._noteStorageFailure('STORAGE_ROLLBACK_FAILED'); }
+              }
+              return false;
+            }
+          }
           this._rejectedLs.delete(cleanKey);
-          const recents = this._readLsRecents().filter((r) => r.deltaKey !== cleanKey);
-          this._writeLsRecents(recents);
           removed = true;
-        } catch { recordFallback('delta-session:catch_L1273'); /* ignore */ }
+        } catch {
+          recordFallback('delta-session:catch_L1273');
+          if (db) restoreLocalRecent();
+          return false;
+        }
       }
+      if (removed) this._pendingUnsaved.delete(cleanKey);
       return removed && !this.isSaveBlocked(cleanKey);
     };
     const pending = this._writeChain.then(task, task);

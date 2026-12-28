@@ -273,3 +273,42 @@ test('Review Finding 5: local-engine-base treats beginner chips as function-scop
     globalThis.fetch = origFetch;
   }
 });
+
+test('function route owns the prompt, scope, and tool context, not the hidden listing', async () => {
+  const { createAiEngine } = await import('../../js/ai/ui/bridge.js');
+  const a = 0x1100n, b = 0x2200n;
+  const store = new Map([['fileInfo',{name:'fixture'}],['currentRegion',{vmAddr:a}]]);
+  const app = {
+    analysisQueries: {}, store,
+    validatedFunctionRange: addr => addr === a || addr === b ? {ok:true,start:addr} : {ok:false,reason:'function-symbol-missing'},
+    viewer: { selectedRow:0, rowAddress:()=>a, rowData:()=>({address:a, mnemonic:'ret'}) },
+    symbols: {functionCount:2, functionAt:addr=>({start:addr}), nameAt:addr=>addr===a?'listing_a':'workspace_b'},
+  };
+  let route;
+  const tools = createAiEngine(app, { getRoute:()=>route }).localContext;
+  for (const tab of ['pseudocode','runtime', 'code', 'pseudocode']) {
+    const listing = tab === 'code';
+    route = {route:{id:listing?'code':'function'}, params:listing?{}:{tab,address:b.toString()}};
+    const shown = listing?a:b;
+    const ctx = workbenchContext(app, route);
+    assert.equal(ctx.function.addressValue, shown);
+    assert.equal(ctx.state.functionAddress, shown);
+    assert.equal(ctx.selection?.addressValue ?? null, listing?a:null);
+    assert.equal(tools.currentAddress, shown);
+    assert.equal(tools.activeFunction.address, shown);
+    assert.equal(tools.selection?.start ?? null, listing?a:null);
+    assert.ok(suggestionsFor(app,route)[0].includes(listing?'listing_a':'workspace_b'));
+  }
+  for (const [address, loading, loaded] of [['99999999999', false, true], ['garbage', false, true],
+    [(b + 4n).toString(), false, true], [b.toString(), false, false], [b.toString(), true, true]]) {
+    store.set('fileInfo', loaded ? {name:'fixture'} : null);
+    store.set('fileLoading', loading);
+    route = {route:{id:'function'},params:{tab:'runtime',address}};
+    assert.equal(workbenchContext(app,route).state.functionAddress,null);
+    assert.equal(tools.currentAddress,null);
+    assert.equal(tools.activeFunction,null);
+    assert.deepEqual(tools.candidateFunctions,[]);
+    assert.equal(tools.selection,null);
+    assert.ok(!suggestionsFor(app,route)[0].includes('workspace_b'));
+  }
+});

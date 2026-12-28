@@ -11,6 +11,7 @@
  * local development continues to work seamlessly.
  */
 
+import { pinSandboxTemplateSources } from './sandbox-template-source.mjs';
 import { replaceBuildOutputs } from './build-output.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -184,10 +185,17 @@ async function emitWebBundle(rootDir, outDir, options) {
     }
   }
 
+  // esbuild loads files through their physical paths. Give it the same
+  // identity for the project and staging directory even for --root aliases.
+  const buildRoot = fs.realpathSync(rootDir);
+  const buildOutDir = fs.realpathSync(outDir);
+  const sandboxModule = path.join(buildRoot, 'js', 'sandbox.js');
+  const sandboxSource = fs.existsSync(sandboxModule) ? fs.realpathSync(sandboxModule) : sandboxModule;
+  let sandboxSourcePinned = false;
   const result = await esbuild.build({
-    absWorkingDir: rootDir,
+    absWorkingDir: buildRoot,
     entryPoints,
-    outdir: outDir,
+    outdir: buildOutDir,
     entryNames: '[name]',
     chunkNames: 'chunks/[name]-[hash]',
     bundle: true,
@@ -198,12 +206,29 @@ async function emitWebBundle(rootDir, outDir, options) {
     minify,
     sourcemap,
     metafile: true,
+    plugins: [{ name: 'hex-sandbox-template-source', setup(api) {
+      api.onLoad({ filter: /[\\/]sandbox\.js$/, namespace: 'file' }, async ({ path: file }) => {
+        if (file !== sandboxSource) return null;
+        try {
+          const contents = pinSandboxTemplateSources(await fs.promises.readFile(file, 'utf8'));
+          sandboxSourcePinned = true;
+          return { contents, loader: 'js', resolveDir: path.dirname(file) };
+        } catch (error) {
+          throw new Error(`Cannot pin js/sandbox.js for web bundling: ${error.message}`, { cause: error });
+        }
+      });
+    } }],
     write: true,
     logLevel: 'silent',
   });
 
   if (result.errors && result.errors.length > 0) {
     throw new Error(`esbuild failed with ${result.errors.length} error(s)`);
+  }
+
+  if (!sandboxSourcePinned && Object.keys(result.metafile.inputs)
+    .some(input => path.resolve(buildRoot, input) === sandboxSource)) {
+    throw new Error('Web bundle includes js/sandbox.js without pinned template sources; use the canonical module path.');
   }
 
   // Rewrite index.html into <outDir>/index.html (source index.html stays untouched).
@@ -219,8 +244,8 @@ async function emitWebBundle(rootDir, outDir, options) {
   const entryMetaByRel = new Map();
   if (result.metafile && result.metafile.outputs) {
     for (const [outKey, info] of Object.entries(result.metafile.outputs)) {
-      const absOut = path.resolve(rootDir, outKey);
-      const relOut = toPosixPath(path.relative(outDir, absOut));
+      const absOut = path.resolve(buildRoot, outKey);
+      const relOut = toPosixPath(path.relative(buildOutDir, absOut));
       if (info && typeof info.entryPoint === 'string') {
         entryMetaByRel.set(relOut, toPosixPath(info.entryPoint));
       }

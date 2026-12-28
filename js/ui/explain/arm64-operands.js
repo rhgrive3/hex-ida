@@ -422,3 +422,38 @@ export function describeOperandPlain(op) {
 export function explainOperandsForBeginner(operandStr) {
   return parseOperands(operandStr).map(describeOperandPlain);
 }
+
+// Shared by the synchronous instruction editor and its plain-language explanation.
+// No operand truncation: only ISA-representable immediates are accepted.
+export function moviImmediate(d, imm) {
+  const arr = d?.cls === 'vec' ? d.arr : d?.cls === 'fp' && d.bits === 64 ? 'd' : null;
+  if (!arr || d.shift || imm?.k !== 'imm' || typeof imm.value !== 'bigint') return null;
+  const v = imm.value, sh = imm.shift;
+  const q = ['16b', '8h', '4s', '2d'].includes(arr) ? 1 : 0;
+  if (arr === 'd' || arr === '2d') {
+    if (sh || v < -(1n << 63n) || v >= 1n << 64n) return null;
+    const value = BigInt.asUintN(64, v);
+    let imm8 = 0;
+    for (let i = 0; i < 8; i++) {
+      const byte = Number((value >> BigInt(8 * i)) & 255n);
+      if (byte !== 0 && byte !== 255) return null;
+      if (byte) imm8 |= 1 << i;
+    }
+    return { q, op: 1, cmode: 14, imm8, value };
+  }
+  if (v < 0n || v > 255n || (sh && !['lsl', 'msl'].includes(sh.op))) return null;
+  const amount = sh ? sh.amount : 0, msl = sh?.op === 'msl';
+  let cmode;
+  if (arr === '8b' || arr === '16b') {
+    if (sh) return null;
+    cmode = 14;
+  } else if (arr === '4h' || arr === '8h') {
+    if (msl || ![0,8].includes(amount)) return null;
+    cmode = 8 + amount / 4;
+  } else if (arr === '2s' || arr === '4s') {
+    if (!(msl ? [8,16] : [0,8,16,24]).includes(amount)) return null;
+    cmode = msl ? 11 + amount / 8 : amount / 4;
+  } else return null;
+  const bits = BigInt(amount);
+  return { q, op: 0, cmode, imm8: Number(v), value: (v << bits) | (msl ? (1n << bits) - 1n : 0n) };
+}

@@ -33,7 +33,7 @@ async function loadCoreRuntime(localContext, persistence = null) {
 }
 
 export function createAiEngine(app, options = {}) {
-  const localContext = createHexAIContext(app);
+  const localContext = createHexAIContext(app, options.getRoute);
   exposeStableIdentityInputs(localContext, app);
   exposeRuntimeSessionBinding(localContext);
   const local = createLocalEngine(app, localContext);

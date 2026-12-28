@@ -144,6 +144,49 @@ test('#10194 module rewrites admit either order, reject empty root and preserve 
   assert.equal(read(path.join(dir, 'scripts/keep')), 'source');
 });
 
+test('web build pins the same source from physical, linked and CRLF roots', async t => {
+  const dir = directory(t);
+  const physical = path.join(dir, 'project');
+  fs.mkdirSync(path.join(physical, 'js'), { recursive: true });
+  const index = '<script type="module" src="./js/app.js"></script><script type="module" src="./js/ux.js"></script>';
+  fs.writeFileSync(path.join(physical, 'index.html'), index);
+  fs.writeFileSync(path.join(physical, 'js/app.js'), 'export { sources } from "./sandbox.js";');
+  fs.writeFileSync(path.join(physical, 'js/ux.js'), 'export const version = 1;');
+  const sandboxPath = path.join(physical, 'js/sandbox.js');
+  const names = ['binaryTransportBytes', 'createBinaryTransportNatives', 'workerProgram'];
+  const declarations = names.map((name, i) => `function ${name}() {\n  // Preserve approved spelling.\n  return ${i};\n}`);
+  const fixtures = names.map((name, i) => `\n${declarations[i]}\n/* @end-sandbox-source ${name} */\n`);
+  const slots = names.map(name => '`${' + name + '.toString()}`');
+  const lf = fixtures.join('') + `\nexport const sources = [${slots.join(', ')}];\n`;
+  fs.writeFileSync(sandboxPath, lf);
+  const linked = path.join(dir, 'linked-project');
+  fs.symlinkSync(physical, linked, process.platform === 'win32' ? 'junction' : 'dir');
+
+  for (const minify of [false, true]) {
+    fs.writeFileSync(sandboxPath, lf);
+    const settings = { minify, sourcemap: true };
+    const normal = await buildWebBundle({ rootDir: physical, ...settings });
+    const appPath = path.join(normal.outDir, 'app.js');
+    const compiled = fs.readFileSync(appPath);
+    const { sources } = await import('data:text/javascript;base64,' + compiled.toString('base64'));
+    assert.deepEqual(sources, declarations);
+    const viaLink = await buildWebBundle({ rootDir: linked, ...settings });
+    assert.deepEqual(fs.readFileSync(path.join(viaLink.outDir, 'app.js')), compiled);
+    assert.deepEqual(viaLink.manifest, normal.manifest);
+
+    fs.writeFileSync(sandboxPath, lf.replaceAll('\n', '\r\n'));
+    const fromCrlf = await buildWebBundle({ rootDir: linked, ...settings });
+    assert.deepEqual(fs.readFileSync(path.join(fromCrlf.outDir, 'app.js')), compiled);
+    assert.deepEqual(fromCrlf.manifest, normal.manifest);
+
+    fs.writeFileSync(sandboxPath, lf.replace('/* @end-sandbox-source workerProgram */', ''));
+    await assert.rejects(buildWebBundle({ rootDir: linked, ...settings }),
+      /js\/sandbox\.js.*Invalid sandbox source boundaries: workerProgram/);
+    assert.deepEqual(fs.readFileSync(appPath), compiled);
+    assert.deepEqual(JSON.parse(fs.readFileSync(normal.manifestPath, 'utf8')), normal.manifest);
+  }
+});
+
 test('#10194 default web output accepts shared builders and refuses unrelated files', async t => {
   const dir = directory(t);
   fs.mkdirSync(path.join(dir, 'js'));

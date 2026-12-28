@@ -22,6 +22,8 @@ export async function runDecompilerTests({ env = process.env } = {}) {
       path.join(DIRECTORY, 'value-dependency.test.mjs'),
       path.join(DIRECTORY, 'recompilation-watchdog.test.mjs'),
       path.join(DIRECTORY, 'output-c-declarations.test.mjs'),
+      path.join(DIRECTORY, 'arm64-scalar-entry-bits.test.mjs'),
+      path.join(DIRECTORY, 'arm64-signed-lanes-execution.test.mjs'),
       path.join(DIRECTORY, 'avoidable-goto-closure.test.mjs'),
       path.join(DIRECTORY, 'humaneval-974-1202-regressions.test.mjs'),
     ],

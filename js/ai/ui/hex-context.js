@@ -93,8 +93,8 @@ export async function analyzeModelAt(app, address, end = null, options = {}) {
   }
 }
 
-export function createHexAIContext(app) {
-  const context = createBaseHexAIContext(app);
+export function createHexAIContext(app, getRoute = () => null) {
+  const context = createBaseHexAIContext(app, getRoute);
   if (context?.analysisAuthority !== QUERY_AUTHORITY || !app?.analysisQueries) return context;
 
   const scopedMethods = new Set(['taskIdiomView', 'inspectConditionalModel', 'checkLoopInvariant', 'asyncEventOrder', 'portableIntegerChecks', 'blockCaptures', 'investigationFrontier', 'typeEvidence', 'interproceduralQuery', 'abiInputBindings', 'abiPlacementEvidence', 'explainTransformChain', 'runtimeObservations', 'scopedCapabilities', 'semanticQuery', 'resumeSemanticQuery', 'dispatchTargets',

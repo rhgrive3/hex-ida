@@ -24,6 +24,28 @@ static bool is_int_scalar_type_rw(Str ty) {
          t.eq_c("unsigned long long") || t.eq_c("_QWORD") || t.eq_c("_DWORD");
 }
 
+// `((T *)p)[i]` whose cast folds to the plain name `p` is `p[i]`, not `(p)[i]`.
+static TextEdit index_base_edit_rw(Str code, TextEdit e) {
+  for (uint32_t i = 0u; i < e.text.n; ++i) if (!is_word(e.text.p[i])) return e;
+  uint32_t lp = e.start, rp = e.end;
+  while (lp > 0u && is_ws(code.p[lp - 1u])) --lp;
+  while (rp < code.n && is_ws(code.p[rp])) ++rp;
+  if (lp == 0u || code.p[lp - 1u] != '(' || rp >= code.n || code.p[rp] != ')') return e;
+  if (rp + 1u >= code.n || code.p[rp + 1u] != '[') return e;
+  // Strip only in a proved expression slot. A call may have whitespace,
+  // a comment, or even a line break before its argument list.
+  Str before = code.slice(0u, lp - 1u).trim();
+  if (before.eq_c("return")) {
+    if (lp < 2u || !is_ws(code.p[lp - 2u])) return e;
+  } else {
+    if (!before.ends_with_c("=")) return e;
+    Str lhs = before.slice(0u, before.n - 1u).trim_end();
+    if (lhs.empty() || lhs.eq_c("operator") || !is_ident_start(lhs.p[0])) return e;
+    for (uint32_t i = 1u; i < lhs.n; ++i) if (!is_word(lhs.p[i])) return e;
+  }
+  return {lp - 1u, rp + 1u, e.text};
+}
+
 static bool match_kw_ws_rw(Str s, uint32_t& pos, const char* kw) {
   uint32_t klen = 0;
   while (kw[klen]) ++klen;
@@ -580,7 +602,7 @@ Str rewrite_derefs_and_casts_in_line(VolatileArena& a, Str code,
     }
 
     if (has_rep && !rep.eq(code.slice(sp.start, sp.end))) {
-      edits.push(a, {sp.start, sp.end, rep});
+      edits.push(a, index_base_edit_rw(code, {sp.start, sp.end, rep}));
     }
   }
   return apply_edits(a, code, edits);
@@ -683,6 +705,23 @@ static Str fold_cast_subscript_existing_rw(VolatileArena& a, Str code,
   AVec<TextEdit> edits;
   for (uint32_t i = 0u; i + 8u < code.n; ++i) {
     if (code.p[i] != '(' || code.p[i + 1u] != '(') continue;
+    // A redundant pointer cast inside a call is not the base of the
+    // following subscript. Keep the call delimiters, including across trivia.
+    Str prefix = code.slice(0u, i).trim_end();
+    if (prefix.empty() || prefix.ends_with_c("*/")) continue;
+    char tail = prefix.p[prefix.n - 1u];
+    // A UTF-8 tail may end a user identifier; it is not a proven operator.
+    if (tail == ')' || tail == ']' || static_cast<unsigned char>(tail) >= 0x80u) continue;
+    if (tail == '>') {
+      // A trailing '>' may end a C++ template-id. Retain plain C
+      // comparisons whose left operand is explicitly a returned name.
+      Str expr = prefix.slice(0u, prefix.n - 1u).trim();
+      uint32_t pos = 0u;
+      if (!match_kw_ws_rw(expr, pos, "return")) continue;
+      Str lhs = expr.slice(pos, expr.n);
+      if (lhs.eq_c("operator") || !is_ident_exact_rw(lhs)) continue;
+    }
+    if (is_word(tail) && !(is_ws(code.p[i - 1u]) && prefix.trim_start().eq_c("return"))) continue;
     int32_t outer_cl = match_paren(code, i);
     if (outer_cl < 6) continue;
     uint32_t u_ocl = static_cast<uint32_t>(outer_cl);
@@ -860,7 +899,7 @@ static Str rewrite_existing_ptr_derefs_in_line_impl(VolatileArena& a, Str code,
     }
 
     if (has_rep && !rep.eq(code.slice(sp.start, sp.end))) {
-      edits.push(a, {sp.start, sp.end, rep});
+      edits.push(a, index_base_edit_rw(code, {sp.start, sp.end, rep}));
     }
   }
   return apply_edits(a, code, edits);

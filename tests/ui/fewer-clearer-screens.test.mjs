@@ -185,10 +185,22 @@ test('assembly is a function tab between 疑似C and フロー, and opens the co
   const ids = FUNCTION_TABS.map((t) => t.id);
   assert.deepEqual(ids.slice(0, 4), ['overview', 'pseudocode', 'assembly', 'flow']);
   assert.equal(FUNCTION_TABS.find((t) => t.id === 'assembly').label, 'アセンブリ');
-  assert.equal(functionTabPath(4096n, 'assembly'), '/code/4096');
-  assert.equal(functionTabPath(4096n, 'assembly', { lineAddress: 4100n }), '/code/4100', 'the selected pseudo-C line is kept');
+  assert.equal(functionTabPath(4096n, 'assembly'), '/code/4096?mode=asm');
+  assert.equal(functionTabPath(4096n, 'assembly', { lineAddress: 4100n }), '/code/4100?mode=asm', 'the selected pseudo-C line is kept');
   assert.equal(functionTabPath(4096n, 'flow'), '/function/4096/flow');
   assert.equal(functionTabPath('4096', 'nope'), '/function/4096/overview');
+});
+
+test('explicit assembly fallbacks and the Space toggle carry their view intent; numeric links stay generic', () => {
+  const base = read('js/ui/product-base.js');
+  for (const [label, count] of [['Read the assembly', 1], ['Open in Assembly', 2], ['Show it', 1]]) {
+    const entries = [...base.matchAll(new RegExp("'" + label + "'", 'g'))];
+    assert.equal(entries.length, count, label);
+    for (const entry of entries) assert.match(base.slice(entry.index, entry.index + 190), /router\.navigate\(functionTabPath\((?:addr|a), 'assembly'\)\)/);
+  }
+  assert.match(base, /if \(jumpAddr != null\) router\.navigate\(functionTabPath\(jumpAddr, 'assembly'\)\)/);
+  assert.match(base, /onNavigate:address => router\.navigate\('\/code\/' \+ address\.toString\(\)\)/);
+  assert.match(base, /onOpenInstruction:address => router\.navigate\(functionTabPath\(address, 'assembly'\)\)/);
 });
 
 test('every function tab bar uses functionTabPath, so the assembly tab never routes to a blank /function/:a/assembly', () => {

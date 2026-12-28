@@ -12,7 +12,7 @@ const name16 = (s) => { const b = new Uint8Array(16); b.set(enc.encode(s)); retu
  * `mutate(fixups, words, raw)` may edit the fixup list and the plain data words
  * before the image is written. `unwindPages` adds an __unwind_info section.
  */
-export function buildObjcImage({ mutate = null, chained = true, unwindPages = 0, importAddends = null } = {}) {
+export function buildObjcImage({ mutate = null, chained = true, unwindPages = 0, importAddends = null, dataSegment = '__DATA', dataProt = 3, dataFlags = 0 } = {}) {
   const file = new Uint8Array(0x10000);
   const dv = new DataView(file.buffer);
   const imports = ['_OBJC_CLASS_$_NSString', '___CFConstantStringClassReference', '_OBJC_CLASS_$_NSFileManager', '_NSNotAClass'];
@@ -109,12 +109,13 @@ export function buildObjcImage({ mutate = null, chained = true, unwindPages = 0,
 
   // Header and load commands.
   const cmds = [];
-  const segment = (name, vm, vmsize, off, size, prot, sections) => {
+  const segment = (name, vm, vmsize, off, size, prot, sections, flags = 0) => {
     const c = new Uint8Array(72 + sections.length * 80); const d = new DataView(c.buffer);
     d.setUint32(0, 0x19, true); d.setUint32(4, c.length, true); c.set(name16(name), 8);
     d.setBigUint64(24, BASE + BigInt(vm), true); d.setBigUint64(32, BigInt(vmsize), true);
     d.setBigUint64(40, BigInt(off), true); d.setBigUint64(48, BigInt(size), true);
     d.setUint32(56, prot, true); d.setUint32(60, prot, true); d.setUint32(64, sections.length, true);
+    d.setUint32(68, flags >>> 0, true);
     sections.forEach(([sname, [o, n]], i) => {
       const q = 72 + i * 80;
       c.set(name16(sname), q); c.set(name16(name), q + 16);
@@ -124,7 +125,7 @@ export function buildObjcImage({ mutate = null, chained = true, unwindPages = 0,
     cmds.push(c);
   };
   segment('__TEXT', 0, PAGE, 0, PAGE, 5, Object.entries(text));
-  segment('__DATA', DATA_VM, PAGE, DATA_VM, PAGE, 3, Object.entries(layout));
+  segment(dataSegment, DATA_VM, PAGE, DATA_VM, PAGE, dataProt, Object.entries(layout), dataFlags);
   segment('__LINKEDIT', link, PAGE, link, linkSize, 1, []);
   const dylib = new Uint8Array(56); const dd = new DataView(dylib.buffer);
   dd.setUint32(0, 0xc, true); dd.setUint32(4, 56, true); dd.setUint32(8, 24, true); dylib.set(z('/usr/lib/libobjc.A.dylib'), 24);

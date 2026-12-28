@@ -626,7 +626,6 @@
   .product-ui-ready .app > .titlebar { grid-area: 1 / 1 / 2 / -1; }
   .product-ui-ready .app > .ui-product-chrome { grid-area: 2 / 1 / 3 / -1; }
   .product-ui-ready .app > .ui-file-map { grid-area: 3 / 1 / 4 / -1; }
-  .product-ui-ready .app > .ui-delta-strip { grid-area: 4 / 1 / 5 / -1; }
   .product-ui-ready .app > .ui-quickstart-host { grid-row: 5; }
   .product-ui-ready .app > .integrity-banner { grid-area: 6 / 1 / 7 / -1; }
   .product-ui-ready .app > .nav-history { grid-row: 7; }

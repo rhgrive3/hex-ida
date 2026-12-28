@@ -874,7 +874,7 @@ export async function showTypes(app, addr) {
     evidence.append(el('summary', null, pick('型の推定根拠', 'Type evidence')));
     // A type may have several observations pointing to the same evidence.
     const explain = (name, observations) => {
-      const reasons = [...new Set(observations.map(w => w.why).filter(Boolean))];
+      const reasons = [...new Set(observations.map(w => w.why).filter(Boolean).map(typeEvidenceLabel))];
       if (reasons.length) evidence.append(el('p', null, name + ' · ' + reasons.join(' / ')));
     };
     const localsShown = types.locals.slice(0, 60);
@@ -883,16 +883,16 @@ export async function showTypes(app, addr) {
     const mark = v => v.source !== 'objc' && (declared || marks.size > 1) ? confidenceMark(v.conf) : '';
 
     const args = list();
-    args.append(groupRow(declared ? pick('引数（Objective-C の宣言）', 'Arguments (Objective-C declaration)') : '受け取っているもの（引数）'));
-    if (!types.args.length) args.append(tapRow('命令から引数を特定できません', { disabled: true, sub: 'x0〜x7 を値の設定前に参照していません。' }));
+    args.append(groupRow(declared ? pick('引数（Objective-C の宣言）', 'Arguments (Objective-C declaration)') : pick('受け取っているもの（引数）', 'Arguments')));
+    if (!types.args.length) args.append(tapRow(pick('命令から引数を特定できません', 'No arguments identified from the instructions'), { disabled: true, sub: pick('x0〜x7 を値の設定前に参照していません。', 'No reads of x0–x7 before assignment.') }));
     for (const a of types.args) {
       const custom = app.notes.typeOf(addr, 'a' + a.index);
       const name = a.name ?? 'a' + (a.index + 1);
       if (!declared) explain(name, a.why);
       args.append(tapRow((custom || a.type) + '  ' + name, {
         mono: true,
-        sub: 'レジスタ ' + a.reg + '  ·  ' + typeJa(custom || a.type) +
-          (custom ? '\n（自分で決めた型）' : ''),
+        sub: pick('レジスタ ', 'Register ') + a.reg + '  ·  ' + pick(typeJa(custom || a.type), custom || a.type) +
+          (custom ? pick('\n（自分で決めた型）', '\n(Custom type)') : ''),
         right: mark(a),
         onTap: () => pickType(app, addr, 'a' + a.index, custom || a.type, render),
       }));
@@ -900,27 +900,27 @@ export async function showTypes(app, addr) {
     body.append(args);
 
     const ret = list();
-    ret.append(groupRow(declared ? pick('戻り値（Objective-C の宣言）', 'Return type (Objective-C declaration)') : '返しているもの（戻り値）'));
+    ret.append(groupRow(declared ? pick('戻り値（Objective-C の宣言）', 'Return type (Objective-C declaration)') : pick('返しているもの（戻り値）', 'Return value')));
     const rt = app.notes.typeOf(addr, 'ret') || types.ret.type;
     explain(declared ? pick('メソッドの型', 'Method encoding') : pick('戻り値', 'Return value'), types.ret.why);
     ret.append(tapRow(rt, {
       mono: true,
-      sub: typeJa(rt) === rt ? '' : typeJa(rt),
+      sub: pick(typeJa(rt) === rt ? '' : typeJa(rt), ''),
       right: mark(types.ret),
       onTap: () => pickType(app, addr, 'ret', rt, render),
     }));
     body.append(ret);
 
     const locals = list();
-    locals.append(groupRow('スタック上の変数（ローカル変数）'));
-    if (!types.locals.length) locals.append(tapRow('ローカル変数は見つかりませんでした', { disabled: true }));
+    locals.append(groupRow(pick('スタック上の変数（ローカル変数）', 'Stack variables (locals)')));
+    if (!types.locals.length) locals.append(tapRow(pick('ローカル変数は見つかりませんでした', 'No local variables found'), { disabled: true }));
     for (const l of localsShown) {
       const custom = app.notes.typeOf(addr, l.slot);
       const name = 'var_' + Math.abs(l.offset).toString(16).toUpperCase();
       explain(name, l.why);
       locals.append(tapRow((custom || l.type) + '  ' + name, {
         mono: true,
-        sub: l.slot + '  ·  ' + typeJa(custom || l.type),
+        sub: l.slot + '  ·  ' + pick(typeJa(custom || l.type), custom || l.type),
         right: mark(l),
         onTap: () => pickType(app, addr, l.slot, custom || l.type, render),
       }));
@@ -939,6 +939,18 @@ export async function showTypes(app, addr) {
   render();
 }
 
+// Translate only built-in observations; keep identifiers and other evidence intact.
+function typeEvidenceLabel(why) {
+  if (lang() !== 'en') return why;
+  if (why === '帰る前に x0 を作っていない') return 'x0 is not assigned before return';
+  if (why === '帰る直前に x0 を作っている行') return 'x0 is assigned just before return';
+  if (why === 'objc_msgSend の第 1 引数 → Objective-C のオブジェクト') return 'First argument to objc_msgSend → Objective-C object';
+  const access = /^(読み出し|書き込み) (\d+) バイト$/.exec(why);
+  if (access) return (access[1] === '読み出し' ? 'Read' : 'Write') + ': ' + access[2] + ' B';
+  return why.replace(/^(\[.+, …\]) のベースに使っている → 何かを指している$/, 'Used as the base of $1 → pointer')
+    .replace(/^(.+) に渡している → 文字列$/, 'Passed to $1 → string');
+}
+
 function confidenceMark(conf) {
   const n = conf >= 0.85 ? 3 : conf >= 0.6 ? 2 : 1;
   return ['', pick('確度 低', 'Low'), pick('確度 中', 'Medium'), pick('確度 高', 'High')][n];
@@ -946,15 +958,15 @@ function confidenceMark(conf) {
 
 function pickType(app, funcAddr, key, current, onDone) {
   const items = BASIC_TYPES.map((t) => ({
-    label: t.name + ' — ' + t.ja,
+    label: pick(t.name + ' — ' + t.ja, t.name),
     action: () => {
-      if (!app.notes.setType(funcAddr, key, t.name)) { notePersistenceFailure(app, '型'); onDone(); return; }
-      toast('型を ' + t.name + ' にしました'); onDone();
+      if (!app.notes.setType(funcAddr, key, t.name)) { notePersistenceFailure(app, pick('型', 'Type')); onDone(); return; }
+      toast(pick('型を ' + t.name + ' にしました', 'Type set to ' + t.name)); onDone();
     },
   }));
   items.push('-');
-  items.push({ label: '推測にもどす', action: () => {
-    if (!app.notes.setType(funcAddr, key, '')) notePersistenceFailure(app, '型');
+  items.push({ label: pick('推測にもどす', 'Use inferred type'), action: () => {
+    if (!app.notes.setType(funcAddr, key, '')) notePersistenceFailure(app, pick('型', 'Type'));
     onDone();
   } });
   void current;
@@ -1354,7 +1366,7 @@ export async function showLinkage(app) {
   const controller = new AbortController();
   const sheet = new Sheet(pick('外部API', 'External Linkage'), { size: 'inspector', onClose:() => controller.abort('linkage-sheet-closed') });
   sheet.body.append(el('div', 'hint',
-    'アプリ単体では画面描画や通信は行えず、OS 提供のライブラリを呼び出して動作します。\n利用している外部 API を見るだけで、アプリの機能をおおよそ把握できます。'));
+    pick('アプリ単体では画面描画や通信は行えず、OS 提供のライブラリを呼び出して動作します。\n利用している外部 API を見るだけで、アプリの機能をおおよそ把握できます。', 'Imported APIs show which external services an app uses, such as graphics and networking.')));
 
   let imports = importList(app.symbols, null);
   let groups = importsByFramework(imports);
@@ -1368,15 +1380,15 @@ export async function showLinkage(app) {
     imports: () => {
       body.replaceChildren();
       body.append(el('div', 'hint', usageComplete
-        ? `外部API ${imports.length} 個。呼ばれている回数の多い順です。`
-        : `外部API ${imports.length} 個。呼び出し回数は解析中です。`));
+        ? pick(`外部API ${imports.length} 個。呼ばれている回数の多い順です。`, `${imports.length} imported APIs, ordered by call count.`)
+        : pick(`外部API ${imports.length} 個。呼び出し回数は解析中です。`, `${imports.length} imported APIs. Analysing call counts…`)));
       for (const g of groups) {
-        body.append(disclosure(g.name + '（' + g.items.length + '）', {
+        body.append(disclosure((g.name === 'その他（分類不明）' ? pick(g.name, 'Other (unclassified)') : g.name) + pick('（' + g.items.length + '）', ' (' + g.items.length + ')'), {
           build: (into) => {
             const l = list();
             for (const i of g.items.slice(0, 200)) {
               l.append(tapRow(i.readable || i.name, {
-                sub: addrHex(i.addr) + (usageComplete && i.calls ? '  ·  ' + i.calls + ' 回呼ばれています' : '') +
+                sub: addrHex(i.addr) + (usageComplete && i.calls ? '  ·  ' + i.calls + pick(' 回呼ばれています', ' calls') : '') +
                   (i.readable !== i.name ? '\n' + i.name : ''),
                 onTap: () => { sheet.close(); app.goToAddress(i.addr, { announce: true }); },
               }));
@@ -1385,14 +1397,14 @@ export async function showLinkage(app) {
           },
         }));
       }
-      body.append(noteBox('どのフレームワークに属するかは名前からの推定です（バイナリに対応表は含まれません）。'));
+      body.append(noteBox(pick('どのフレームワークに属するかは名前からの推定です（バイナリに対応表は含まれません）。', 'Framework groups are inferred from symbol names; the binary does not contain this mapping.')));
     },
     exports: () => {
       body.replaceChildren();
       const ex = exportList(app.symbols);
       body.append(el('div', 'hint',
-        '外部公開シンボル ' + ex.length + ' 個。\n' +
-        'アプリ本体では少なめですが、.framework では提供 API の一覧になります。'));
+        pick('外部公開シンボル ' + ex.length + ' 個。\n' +
+        'アプリ本体では少なめですが、.framework では提供 API の一覧になります。', ex.length + ' exported symbols. Framework exports describe the public API.')));
       const l = list();
       for (const e of ex.slice(0, 400)) {
         l.append(tapRow(e.readable, {
@@ -1405,19 +1417,19 @@ export async function showLinkage(app) {
     dylibs: () => {
       body.replaceChildren();
       body.append(el('div', 'hint',
-        '起動時に読み込む動的ライブラリ一覧（LC_LOAD_DYLIB）。推定ではなく、ファイルヘッダに記録された事実です。'));
+        pick('起動時に読み込む動的ライブラリ一覧（LC_LOAD_DYLIB）。推定ではなく、ファイルヘッダに記録された事実です。', 'Dynamic libraries loaded at launch (LC_LOAD_DYLIB), as recorded in the file header.')));
       const l = list();
       for (const d of dylibs) {
         const short = d.split('/').pop();
-        l.append(tapRow(short, { sub:d, onTap:() => copyText(d, 'パス') }));
+        l.append(tapRow(short, { sub:d, onTap:() => copyText(d, pick('パス', 'Path')) }));
       }
-      if (!dylibs.length) l.append(tapRow('ありません', { disabled:true }));
+      if (!dylibs.length) l.append(tapRow(pick('ありません', 'None'), { disabled:true }));
       body.append(l);
     },
   };
 
   let current = 'imports';
-  for (const [key, label] of [['imports', '外部API'], ['exports', '公開シンボル'], ['dylibs', 'ライブラリ']]) {
+  for (const [key, label] of [['imports', pick('外部API', 'Imports')], ['exports', pick('公開シンボル', 'Exports')], ['dylibs', pick('ライブラリ', 'Libraries')]]) {
     const tab = button(label, 'chip', (e) => {
       current = key;
       for (const c of tabs.children) c.setAttribute('aria-pressed', String(c === e.currentTarget));
@@ -3161,7 +3173,7 @@ export function showPlugins(app) {
    ══════════════════════════════════════════════════════════ */
 
 export function showIl2cpp(app) {
-  const sheet = new Sheet('Unity（IL2CPP）');
+  const sheet = new Sheet(pick('Unity（IL2CPP）', 'Unity (IL2CPP)'));
   let activeController = null;
   const abortActive = () => {
     if (activeController) {
@@ -3172,37 +3184,37 @@ export function showIl2cpp(app) {
   sheet.onClose = abortActive;
 
   sheet.body.append(el('div', 'hint',
-    'Unity のアプリは C# で書かれていますが、出荷時にはクラス名やメソッド名が' +
+    pick('Unity のアプリは C# で書かれていますが、出荷時にはクラス名やメソッド名が' +
     '実行ファイルから消え、global-metadata.dat という別ファイルに移ります。\n' +
-    'そのファイルを読み込むと、名前の一覧が戻ります。'));
+    'そのファイルを読み込むと、名前の一覧が戻ります。', 'Unity IL2CPP apps store class and method names in global-metadata.dat. Open the matching metadata file to browse those names.')));
 
   sheet.body.append(codeBlock([
     'YourApp.app/',
-    '  YourApp                                    ← いま開いているファイル',
-    '  Data/Managed/Metadata/global-metadata.dat  ← これを読み込みます',
+    pick('  YourApp                                    ← いま開いているファイル', '  YourApp                                    ← currently open'),
+    pick('  Data/Managed/Metadata/global-metadata.dat  ← これを読み込みます', '  Data/Managed/Metadata/global-metadata.dat  ← load this file'),
   ]));
 
   const unity = looksLikeUnity(app.stringIndex, app.currentSlice());
   sheet.body.append(el('div', 'hint',
-    unity ? '✓ このファイルは Unity 製のようです。' :
-      'このファイルが Unity 製かどうかは、まだ分かりません（文字列を集めると精度が上がります）。'));
+    unity ? pick('✓ このファイルは Unity 製のようです。', '✓ This appears to be a Unity binary.') :
+      pick('このファイルが Unity 製かどうかは、まだ分かりません（文字列を集めると精度が上がります）。', 'Unity has not been detected yet. Scanning strings may improve detection.')));
 
   const body = el('div');
-  const pick = button('global-metadata.dat を読み込む', 'tb-btn strong', () => {
+  const loadButton = button(pick('global-metadata.dat を読み込む', 'Load global-metadata.dat'), 'tb-btn strong', () => {
     const picker = document.createElement('input');
     picker.type = 'file';
     picker.addEventListener('change', async () => {
       const f = picker.files && picker.files[0];
       if (!f) return;
+      abortActive();
       if (f.size > MAX_IL2CPP_METADATA_BYTES) {
-        body.replaceChildren(el('div', 'hint', `global-metadata.dat が大きすぎます（${Math.ceil(f.size/1024/1024)} MiB）。安全のため ${MAX_IL2CPP_METADATA_BYTES/1024/1024} MiB までに対応しています。`));
+        body.replaceChildren(el('div', 'hint', pick(`global-metadata.dat が大きすぎます（${Math.ceil(f.size/1024/1024)} MiB）。安全のため ${MAX_IL2CPP_METADATA_BYTES/1024/1024} MiB までに対応しています。`, `global-metadata.dat is too large (${Math.ceil(f.size/1024/1024)} MiB; limit: ${MAX_IL2CPP_METADATA_BYTES/1024/1024} MiB).`)));
         return;
       }
-      abortActive();
       const snap = captureAppEpoch(app);
       const controller = new AbortController();
       activeController = controller;
-      body.replaceChildren(el('div', 'hint', '読み込んでいます…'));
+      body.replaceChildren(el('div', 'hint', pick('読み込んでいます…', 'Loading…')));
       try {
         const meta = await parseMetadataFileInWorker(f, { signal:controller.signal });
         if (controller.signal.aborted || !isAppEpochCurrent(app, snap, sheet)) return;
@@ -3226,28 +3238,28 @@ export function showIl2cpp(app) {
         if (controller.signal.aborted || err?.code === 'ABORT_ERR' || err?.name === 'AbortError') return;
         if (!isAppEpochCurrent(app, snap, sheet)) return;
         body.replaceChildren(el('div', 'hint warn', userError(err,
-          'IL2CPP メタデータを解析できませんでした。他の解析機能は引き続き利用できます。')));
+          pick('IL2CPP メタデータを解析できませんでした。他の解析機能は引き続き利用できます。', 'Could not parse IL2CPP metadata. Other analysis tools are still available.'))));
       } finally {
         if (activeController === controller) activeController = null;
       }
     });
     picker.click();
   });
-  sheet.body.append(pick, body);
+  sheet.body.append(loadButton, body);
 
   function show(meta) {
     body.replaceChildren();
     body.append(el('div', 'hint',
-      'version ' + meta.version + '  ·  クラス ' + meta.classes.length +
-      ' 個  ·  メソッド ' + meta.methods.length + ' 個  ·  文字列 ' + meta.literals.length + ' 個'));
+      pick('version ' + meta.version + '  ·  クラス ' + meta.classes.length +
+      ' 個  ·  メソッド ' + meta.methods.length + ' 個  ·  文字列 ' + meta.literals.length + ' 個', `Version ${meta.version} · Classes: ${meta.classes.length} · Methods: ${meta.methods.length} · Strings: ${meta.literals.length}`)));
     for (const w of meta.warnings) body.append(el('div', 'hint warn', '⚠ ' + w));
     body.append(noteBox(meta.methodBinding && meta.methodBinding.bound
-      ? meta.methodBinding.bound + ' 個のメソッドを、検証済みの CodeRegistration 表から機械語アドレスへ対応付けました。'
-      : 'メソッド→アドレス表を検証できなかったため、名前のみ表示します（推測によるアドレス割り当ては行いません）。'));
+      ? pick(meta.methodBinding.bound + ' 個のメソッドを、検証済みの CodeRegistration 表から機械語アドレスへ対応付けました。', `Mapped ${meta.methodBinding.bound} methods to addresses using a verified CodeRegistration table.`)
+      : pick('メソッド→アドレス表を検証できなかったため、名前のみ表示します（推測によるアドレス割り当ては行いません）。', 'The method-address table could not be verified. Only names are shown; no addresses were guessed.')));
 
-    const search = input('クラス名・メソッド名で絞り込む');
+    const search = input(pick('クラス名・メソッド名で絞り込む', 'Filter by class or method name'));
     const results = list();
-    body.append(field(search, '探す', run), results);
+    body.append(field(search, pick('探す', 'Find'), run), results);
     let classLower = null;
     let methodLower = null;
     let literalLower = null;
@@ -3263,9 +3275,9 @@ export function showIl2cpp(app) {
       const q = search.value.trim().toLowerCase();
       results.replaceChildren();
       if (!q) {
-        results.append(groupRow('クラス（先頭 100 個）'));
+        results.append(groupRow(pick('クラス（先頭 100 個）', 'Classes (first 100)')));
         for (const c of meta.classes.slice(0, 100)) {
-          results.append(tapRow(c.full, { sub: 'クラス', onTap: () => copyText(c.full, '名前') }));
+          results.append(tapRow(c.full, { sub: pick('クラス', 'Class'), onTap: () => copyText(c.full, pick('名前', 'Name')) }));
         }
         return;
       }
@@ -3277,26 +3289,26 @@ export function showIl2cpp(app) {
       const cs = takeMatches(meta.classes, classLower, q, 60);
       const ms = takeMatches(meta.methods, methodLower, q, 100);
       const ls = takeMatches(meta.literals, literalLower, q, 60);
-      if (cs.length) results.append(groupRow('クラス'));
-      for (const c of cs) results.append(tapRow(c.full, { sub: 'クラス', onTap: () => copyText(c.full, '名前') }));
-      if (ms.length) results.append(groupRow('メソッド'));
+      if (cs.length) results.append(groupRow(pick('クラス', 'Class')));
+      for (const c of cs) results.append(tapRow(c.full, { sub: pick('クラス', 'Class'), onTap: () => copyText(c.full, pick('名前', 'Name')) }));
+      if (ms.length) results.append(groupRow(pick('メソッド', 'Methods')));
       for (const m of ms) {
         results.append(tapRow(m.name, {
-          sub: (m.className || '（所属不明）') + (m.address != null ? '\n' + addrHex(m.address) : ''),
+          sub: (m.className || pick('（所属不明）', '(unknown class)')) + (m.address != null ? '\n' + addrHex(m.address) : ''),
           onTap: () => {
             if (m.address != null) { sheet.close(); app.goToAddress(m.address, { announce: true }); }
-            else copyText(m.full, '名前');
+            else copyText(m.full, pick('名前', 'Name'));
           },
         }));
       }
-      if (ls.length) results.append(groupRow('プログラムの中の文字列'));
+      if (ls.length) results.append(groupRow(pick('プログラムの中の文字列', 'Program strings')));
       for (const x of ls) {
         results.append(tapRow(x.text.slice(0, 80), {
-          sub: 'この文字列で「検索」すると、使っている場所が見つかることがあります',
-          onTap: () => copyText(x.text, '文字列'),
+          sub: pick('この文字列で「検索」すると、使っている場所が見つかることがあります', 'Search for this string to find possible references.'),
+          onTap: () => copyText(x.text, pick('文字列', 'String')),
         }));
       }
-      if (!cs.length && !ms.length && !ls.length) results.append(tapRow('見つかりませんでした', { disabled: true }));
+      if (!cs.length && !ms.length && !ls.length) results.append(tapRow(pick('見つかりませんでした', 'No matches'), { disabled: true }));
     }
     search.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') run(); });
     run();

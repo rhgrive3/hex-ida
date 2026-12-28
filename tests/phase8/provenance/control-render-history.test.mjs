@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { expr, sourceOf } from '../../../js/decompiler/ast/nodes.js';
 import { fixture as irFixture } from '../helpers/ir-fixtures.mjs';
 import { decompileSemantic, readSemanticControlRenderHistory, readSemanticControlLineHistory, INITIAL_CONTROL_RENDER_FORMS } from '../../../js/decompiler/semantic-core.js';
 import { buildIR } from '../../../js/ir-core.js';
@@ -16,8 +17,17 @@ import { BRANCH, validateRoadmapInventory } from '../../../tools/validation/anal
 
 const rules = map => map.ledger.filter(record => record.proof === 'observed-control-render-not-cfg-equivalence');
 function fixture(kind, options = {}) {
+  const owned = kind.startsWith('owned-');
+  if (owned) kind = kind.slice(6);
   const f = irFixture('control_' + kind); f.block(0);
-  const condition = f.opaque(1); condition.reg = 'x0';
+  let condition;
+  if (owned) {
+    const input = f.opaque(32); input.reg = 'x0';
+    condition = f.binary('sub', input, f.constant(9n, 32), 1);
+    condition.def.op = 'cmp'; condition.def.bits = 32;
+  } else {
+    condition = f.opaque(1); condition.reg = 'x0';
+  }
   if (kind === 'one-sided') {
     f.conditionalBranch(condition, 1, 2); f.block(1); f.branch(2); f.block(2); f.ret();
   } else if (kind === 'if-else') {
@@ -66,6 +76,7 @@ function fixture(kind, options = {}) {
     inst.id = 800 + index; inst.row = index; inst.address = 0x8000n + BigInt(index * 4);
     if (inst.op === 'unknown') inst.text = 'local_ab';
     if (inst.op === 'cbr' && kind !== 'faithful') inst.extra = { ...inst.extra, targetBlock:ir.blocks[inst.block].succ[0] };
+    if (inst.op === 'cbr' && owned) inst.cond = 'eq';
   });
   for (const block of ir.blocks) { block.startRow=block.insts[0].row; block.endRow=block.insts.at(-1).row; }
   const model = { name:'control_' + kind, instructions:ir.instructions, calls:[] };
@@ -109,7 +120,7 @@ test('loop, residual, switch and faithful forms retain their actual distinct emi
 
 test('core/public consumers and actual condition replacement retain initial history across replay', () => {
   let replacements = 0;
-  for (const enhance of [enhanceCore, enhancePublic]) for (const kind of ['one-sided', 'if-else', 'loop', 'faithful', 'unsupported']) {
+  for (const enhance of [enhanceCore, enhancePublic]) for (const kind of ['one-sided', 'if-else', 'loop', 'faithful', 'unsupported', 'owned-inverted-loop']) {
     const f = fixture(kind), enhanced = enhance(f.seed, f.model, f.opts);
     let result = applyPhase8Projection(enhanced, analysis());
     assert.equal(result.renderProvenance.completeness, 'complete', JSON.stringify({kind,reasons:result.renderProvenance.reasons,binding:enhanced.expressionHistoryBinding}));
@@ -136,7 +147,7 @@ test('render-only projection preserves structured conditions rather than substit
 });
 
 test('ordinary projection preserves an inverted loop predicate selected by the actual emitter', () => {
-  const f = fixture('inverted-loop'), canonical = structuredClone(f.ir);
+  const f = fixture('owned-inverted-loop'), canonical = structuredClone(f.ir);
   const initial = f.seed.lines.find(line => line.text.startsWith('while ('));
   assert.ok(initial);
   assert.equal(readSemanticControlLineHistory(initial,f.ir).selection.invert,true);
@@ -152,6 +163,25 @@ test('ordinary projection preserves an inverted loop predicate selected by the a
   assert.equal(replay.pseudocode,output.pseudocode);
   initial.text += ' changed';
   assert.equal(applyPhase8Projection(output,analysis()).renderProvenance.completeness,'incomplete');
+});
+
+test('actual branch text never consumes a foreign condition presented at the same row', () => {
+  const f = fixture('owned-inverted-loop');
+  const real = enhanceCore(f.seed, f.model, f.opts);
+  const old = real.cAst.body.find(node => node.text.startsWith('while (')).text;
+  const positive = fixture('owned-inverted-loop');
+  const checked = applyPhase8Projection(enhanceCore(positive.seed, positive.model, positive.opts), analysis());
+  assert.ok(checked.rewriteProof.some(record => record.rule === 'replace-initial-control-condition'));
+  const foreign = {
+    ...real.semanticAst.conditions[0],
+    expression:expr.constant(0, 1, false, sourceOf({ address:0xface0n, row:999 })),
+  };
+  real.semanticAst.conditions[0] = foreign;
+  const result = applyPhase8Projection(real, analysis());
+  assert.equal(result.cAst.body.find(node => node.text.startsWith('while (')).text, old);
+  assert.ok(!result.rewriteProof.some(record => record.rule === 'replace-initial-control-condition'));
+  assert.ok(result.sourceMap.every(mapping => !mapping.source.addresses.includes(0xface0n)),
+    'an unowned proposal must not create reverse-navigation origins');
 });
 
 test('nested natural loops retain each header, back edge and exit in the actual emitter', () => {
@@ -223,8 +253,8 @@ test('copied result metadata cannot issue initial control history', () => {
 });
 
 test('the owned condition handoff rejects any extra callback write beside its exact text replacement', () => {
-  const f=fixture('one-sided'),enhanced=enhanceCore(f.seed,f.model,f.opts);
-  const node=enhanced.cAst.body.find(node=>node.semantic?.op==='control-render'),before=node.text;
+  const f=fixture('owned-inverted-loop'),enhanced=enhanceCore(f.seed,f.model,f.opts);
+  const node=enhanced.cAst.body.find(node=>node.text.startsWith('while (')),before=node.text;
   let changed=false;
   const result=applyPhase8Projection(enhanced,analysis(),{shouldAbort(){
     if(!changed&&node.text!==before){node.indent++;changed=true;}return false;
@@ -232,6 +262,37 @@ test('the owned condition handoff rejects any extra callback write beside its ex
   assert.equal(changed,true,'callback must run after the actual owned text write');
   assert.equal(result.renderProvenance.completeness,'incomplete');
   assert.ok(result.phase8Projection.history.reasons.includes('initial-control-handoff-unavailable'));
+});
+
+test('a stale or cancelled live condition handoff restores its exact source text before publication', () => {
+  for (const mode of ['expression', 'slot', 'machine-input', 'late-finalization', 'late-real-row', 'cancel']) {
+    const f = fixture('owned-inverted-loop');
+    const result = enhanceCore(f.seed,f.model,f.opts);
+    const node = result.cAst.body.find(node => node.text.startsWith('while (')), old = node.text;
+    const proposal = result.semanticAst.conditions[0];
+    const foreign = expr.constant(1, 1, false, sourceOf({ address:0xface0n, row:999 }));
+    const other = fixture('owned-inverted-loop');
+    const alternate = enhanceCore(other.seed,other.model,other.opts).semanticAst.conditions[0];
+    let reached = false;
+    const output = applyPhase8Projection(result, analysis(), { shouldAbort() {
+      if (reached) return mode === 'cancel';
+      if (node.text === old || ((mode === 'late-finalization' || mode === 'late-real-row') &&
+          !new Error().stack?.includes('runFinalize'))) return false;
+      reached = true;
+      if (mode === 'expression' || mode === 'late-finalization') proposal.expression = foreign;
+      else if (mode === 'slot') result.semanticAst.conditions[0] = { ...proposal, expression:foreign };
+      else if (mode === 'late-real-row') result.semanticAst.conditions[0] = alternate;
+      else if (mode === 'machine-input') f.ir.instructions.find(inst => inst.op === 'cmp').sub = 'and';
+      return mode === 'cancel';
+    }});
+    assert.ok(reached, mode);
+    assert.equal(node.text, old, mode + ' caller-owned control row');
+    assert.equal(output.cAst.body.find(node => node.text.startsWith('while (')).text, old, mode);
+    assert.ok(!output.rewriteProof?.some(record => record.rule === 'replace-initial-control-condition'), mode);
+    assert.ok(!output.sourceMap?.some(entry => entry.source.addresses.includes(0xface0n)), mode);
+    if (mode === 'expression' || mode === 'late-finalization') assert.equal(proposal.expression, foreign, mode);
+    if (mode === 'late-real-row') assert.equal(result.semanticAst.conditions[0], alternate, mode);
+  }
 });
 
 test('later replay cannot forget a mutation to the original emitter line or structural inputs', () => {
@@ -307,4 +368,223 @@ test('owned compatibility normalization retains an unsupported statement produce
   assert.equal(readSemanticControlLineHistory(line,f.ir).records,original.records);
   f.ir.instructions.find(inst=>inst.op==='unknown').text='changed';
   assert.ok(readSemanticControlLineHistory(line,f.ir)===null);
+});
+
+
+import { fixture as _irFixtureRollback } from '../helpers/ir-fixtures.mjs';
+import { decompileSemantic as _decompileSemanticRollback, reachingRegisterValue as _reachingRegisterValueRollback } from '../../../js/decompiler/semantic-core.js';
+import { enhanceSemanticDecompilation as _enhanceCoreRollback } from '../../../js/decompiler/pipeline-core.js';
+import { applyPhase8Projection as _applyPhase8ProjectionRollback } from '../../../js/decompiler/phase8/projection.js';
+import { analysis as _analysisRollback } from './fixture.js';
+import { expr as _exprRollback, sourceOf as _sourceOfRollback } from '../../../js/decompiler/ast/nodes.js';
+
+function finalizeIr(f) {
+  const ir = f.build();
+  ir.instructions = ir.blocks.flatMap(b => b.insts);
+  ir.instructions.forEach((inst, i) => {
+    inst.id = 800 + i;
+    inst.row = i;
+    inst.address = 0x8000n + BigInt(i * 4);
+    if (inst.op === 'cbr') {
+      inst.cond = 'eq';
+      inst.extra = { ...inst.extra, targetBlock: ir.blocks[inst.block].succ[0] };
+    }
+  });
+  for (const b of ir.blocks) {
+    b.startRow = b.insts[0].row;
+    b.endRow = b.insts.at(-1).row;
+  }
+  return ir;
+}
+
+function makeOwnedLoop({ withDeadCall = false } = {}) {
+  const f = _irFixtureRollback('owned_loop_rollback');
+  f.block(0);
+  const input = f.opaque(32); input.reg = 'x0';
+  const condition = f.binary('sub', input, f.constant(9n, 32), 1);
+  condition.def.op = 'cmp'; condition.def.bits = 32;
+  if (withDeadCall) {
+    const res = f.call('helper', [], 32);
+    res.reg = 'x0';
+  }
+  f.branch(1);
+  f.block(1);
+  f.conditionalBranch(condition, 3, 2);
+  f.block(2);
+  f.branch(1);
+  f.block(3);
+  f.ret();
+  const ir = finalizeIr(f);
+  const model = {
+    name: 'owned_loop_rollback',
+    instructions: ir.instructions,
+    calls: withDeadCall ? [{ row: 1, name: 'helper' }] : [],
+  };
+  const opts = { ir, deterministicTransforms: true };
+  const seed = _decompileSemanticRollback(model, opts);
+  const enhanced = _enhanceCoreRollback(seed, model, opts);
+  const node = enhanced.cAst.body.find(n => n.text.startsWith('while ('));
+  assert.ok(node, 'expected while node');
+  return { f, ir, model, opts, enhanced, node, oldText: node.text };
+}
+
+test('reachingRegisterValue rejects rival def after use in self-loop without PHI', () => {
+  const f = _irFixtureRollback('self_loop_no_phi_use');
+  f.block(0);
+  const v0 = f.binary('add', f.constant(0n, 32), f.constant(1n, 32), 32);
+  v0.reg = 'x0';
+  f.branch(1);
+  f.block(1);
+  const useInst = f.store(v0, { locKind: 'stack', locKey: 'sp:-8', disp: -8, bits: 32 });
+  const v1 = f.binary('add', f.constant(0n, 32), f.constant(99n, 32), 32);
+  v1.reg = 'x0';
+  const cond = f.opaque(1); cond.reg = 'x1';
+  f.conditionalBranch(cond, 1, 2);
+  f.block(2);
+  f.ret();
+  const ir = finalizeIr(f);
+  assert.equal(_reachingRegisterValueRollback(ir, useInst, 'x0', true), null);
+});
+
+test('reachingRegisterValue rejects rival def after use in 2-block cycle without PHI', () => {
+  const f = _irFixtureRollback('two_block_cycle_no_phi_use');
+  f.block(0);
+  const v0 = f.binary('add', f.constant(0n, 32), f.constant(1n, 32), 32);
+  v0.reg = 'x0';
+  f.branch(1);
+  f.block(1);
+  const useInst = f.store(v0, { locKind: 'stack', locKey: 'sp:-8', disp: -8, bits: 32 });
+  f.branch(2);
+  f.block(2);
+  const v1 = f.binary('add', f.constant(0n, 32), f.constant(99n, 32), 32);
+  v1.reg = 'x0';
+  const cond = f.opaque(1); cond.reg = 'x1';
+  f.conditionalBranch(cond, 1, 3);
+  f.block(3);
+  f.ret();
+  const ir = finalizeIr(f);
+  assert.equal(_reachingRegisterValueRollback(ir, useInst, 'x0', true), null);
+});
+
+test('reachingRegisterValue keeps dominating def when acyclic block has rival after use', () => {
+  const f = _irFixtureRollback('acyclic_after_use');
+  f.block(0);
+  const v0 = f.binary('add', f.constant(0n, 32), f.constant(1n, 32), 32);
+  v0.reg = 'x0';
+  f.branch(1);
+  f.block(1);
+  const useInst = f.store(v0, { locKind: 'stack', locKey: 'sp:-8', disp: -8, bits: 32 });
+  const v1 = f.binary('add', f.constant(0n, 32), f.constant(99n, 32), 32);
+  v1.reg = 'x0';
+  f.ret();
+  const ir = finalizeIr(f);
+  assert.equal(_reachingRegisterValueRollback(ir, useInst, 'x0', true), v0);
+});
+
+test('projection rolls back node.text when an unexpected exception is thrown after mutation', () => {
+  const { enhanced, node, oldText } = makeOwnedLoop();
+  assert.throws(() => {
+    _applyPhase8ProjectionRollback(enhanced, _analysisRollback(), {
+      shouldAbort() {
+        if (node.text !== oldText && new Error().stack?.includes('runFinalize')) {
+          throw new Error('unexpected-post-mutation-error');
+        }
+        return false;
+      },
+    });
+  }, /unexpected-post-mutation-error/);
+  assert.equal(node.text, oldText, 'try/finally must restore caller node.text on throw');
+});
+
+test('projection rolls back node.text on proofRequested abort after mutation (:1239)', () => {
+  const { enhanced, node, oldText } = makeOwnedLoop();
+  let aborted = false;
+  const output = _applyPhase8ProjectionRollback(enhanced, _analysisRollback(), {
+    phase8RewritePlan: {},
+    shouldAbort() {
+      if (!aborted && node.text !== oldText && new Error().stack?.includes('applyPhase8ProjectionCore')) {
+        aborted = true;
+        return true;
+      }
+      return false;
+    },
+  });
+  assert.equal(output, enhanced);
+  assert.equal(node.text, oldText);
+});
+
+test('projection rolls back node.text on finalizeAborted when historyReasons becomes non-empty (:1353)', () => {
+  const { enhanced, node, oldText } = makeOwnedLoop();
+  let hit = false;
+  const output = _applyPhase8ProjectionRollback(enhanced, _analysisRollback(), {
+    shouldAbort() {
+      if (hit) return true;
+      if (node.text !== oldText && new Error().stack?.includes('prepareProjectionHistory')) {
+        hit = true;
+        return true;
+      }
+      return false;
+    },
+  });
+  assert.ok(hit, 'expected prepareProjectionHistory abort callback');
+  assert.equal(node.text, oldText);
+  assert.ok(!output.rewriteProof?.some(r => r.rule === 'replace-initial-control-condition'));
+});
+
+test('projection rolls back node.text on requiresCompleteHistory cancel (:1355)', () => {
+  const { enhanced, node, oldText } = makeOwnedLoop();
+  let hit = false;
+  const output = _applyPhase8ProjectionRollback(enhanced, _analysisRollback(), {
+    shouldAbort() {
+      if (hit) return true;
+      if (node.text !== oldText && new Error().stack?.includes('runFinalize')) {
+        hit = true;
+        return true;
+      }
+      return false;
+    },
+  });
+  assert.ok(hit, 'expected runFinalize abort callback');
+  assert.equal(node.text, oldText);
+  assert.ok(!output.rewriteProof?.some(r => r.rule === 'replace-initial-control-condition'));
+});
+
+test('projection retry pass returns original cleanly when controlsCurrent() fails twice (:1358-1362)', () => {
+  const { enhanced, node, oldText } = makeOwnedLoop();
+  const proposal = enhanced.semanticAst.conditions[0];
+  let pass = 0;
+  let lastSeenMutated = false;
+  const output = _applyPhase8ProjectionRollback(enhanced, _analysisRollback(), {
+    shouldAbort() {
+      if (node.text !== oldText && new Error().stack?.includes('runFinalize')) {
+        if (pass === 0) {
+          pass = 1;
+          proposal.row = 999; // invalidates controlsCurrent() on pass 1 and stays invalid on pass 2
+        } else {
+          lastSeenMutated = true;
+        }
+      }
+      return false;
+    },
+  });
+  assert.equal(pass, 1);
+  assert.equal(node.text, oldText);
+  assert.ok(!output.rewriteProof?.some(r => r.rule === 'replace-initial-control-condition'));
+});
+
+test('projection rolls back node.text on DCE staleness (:1238)', () => {
+  const { enhanced, node, oldText } = makeOwnedLoop({ withDeadCall: true });
+  let mutatedDce = false;
+  const output = _applyPhase8ProjectionRollback(enhanced, _analysisRollback(), {
+    shouldAbort() {
+      if (!mutatedDce && node.text !== oldText) {
+        mutatedDce = true;
+        // Return true so currentDce() returns false if DCE plans were produced
+        return true;
+      }
+      return false;
+    },
+  });
+  assert.equal(node.text, oldText);
+  assert.ok(!output.rewriteProof?.some(r => r.rule === 'replace-initial-control-condition'));
 });

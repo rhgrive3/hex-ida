@@ -748,7 +748,7 @@ export function applyPhase8Projection(result, analysis, opts = {}) {
   return validation.settle() === 0 ? projected : result;
 }
 
-function applyPhase8ProjectionCore(result, analysis, opts = {}) {
+function applyPhase8ProjectionCore(result, analysis, opts = {}, canRetryControl = true) {
   if (!result?.semantic || !result.semanticAst || !result.cAst || !analysis) return result;
   const original = result;
   const regionCopy = beginRegionProjection(result, opts);
@@ -816,7 +816,44 @@ function applyPhase8ProjectionCore(result, analysis, opts = {}) {
     const row = Number(condition.row);
     conditionConsumers.set(row, conditionConsumers.has(row) ? null : conditionBindings[index]);
   }
-  const renderedConditions = new Map();
+  const data = (object, key) => object == null ? undefined : Object.getOwnPropertyDescriptor(object, key)?.value;
+  const conditionInputAst = original.semanticAst, conditionInput = conditionInputAst.conditions ?? [];
+  const conditionInputLength = conditionInput.length;
+  const proposalInput = new Map(), conditionInputs = [];
+  for (let index = 0; index < conditionInputLength; index++) {
+    const descriptor = data(conditionInput, index), row = data(descriptor, 'row');
+    conditionInputs.push({ descriptor, row });
+    if (row == null) continue;
+    const key = Number(row);
+    proposalInput.set(key, proposalInput.has(key) ? null : {
+      index, descriptor, row, expression:data(descriptor, 'expression'), ir:data(descriptor, 'ir'),
+    });
+  }
+  const conditionArrayCurrent = () => data(original, 'semanticAst') === conditionInputAst &&
+    data(conditionInputAst, 'conditions') === conditionInput && data(conditionInput, 'length') === conditionInputLength;
+  function proposalStillCurrent(input, consumer) {
+    return input != null && conditionArrayCurrent() && data(conditionInput, input.index) === input.descriptor &&
+      data(input.descriptor, 'row') === input.row && data(input.descriptor, 'ir') === input.ir &&
+      data(input.descriptor, 'expression') === input.expression && consumer.isCurrent();
+  }
+  // Ordinary rendering shares the exact original control node for the owned
+  // text handoff. A rejected transaction must undo only its own writes.
+  const controlHandoffs = [];
+  const undoControl = ({ node, beforeText, afterText }) => {
+    const slot = Object.getOwnPropertyDescriptor(node, 'text');
+    if (beforeText !== afterText && slot?.writable === true && slot.value === afterText) node.text = beforeText;
+  };
+  let controlsRolledBack = false;
+  const rollbackControls = () => {
+    if (controlsRolledBack) return;
+    controlsRolledBack = true;
+    for (const write of controlHandoffs) undoControl(write);
+  };
+  const controlsCurrent = () => controlHandoffs.length === 0 ||
+    conditionArrayCurrent() && conditionInputs.every(({ descriptor, row }, index) =>
+      data(conditionInput, index) === descriptor && data(descriptor, 'row') === row) &&
+    controlHandoffs.every(write => write.isCurrent());
+  const renderedConditions = new Map(), renderedConditionOrigins = new Map();
   const proofRequested = opts.phase8RewritePlan != null;
   const proofContext = {ir:result.ir,opts};
   const provedInputs = proofRequested ? readProvedInputBindings(analysis,proofContext) : null;
@@ -1126,7 +1163,10 @@ function applyPhase8ProjectionCore(result, analysis, opts = {}) {
       }
     }
     const rows = sourceOf(node.source).rows.map(Number);
-    const candidates = [...new Set(rows.map((row) => conditions.get(row)).filter(Boolean))];
+    const candidateRows = [...new Set(rows.filter(row => conditions.get(row)))];
+    const candidateRow = candidateRows.length === 1 ? candidateRows[0] : null;
+    const proposalConsumer = candidateRow == null ? null : conditionConsumers.get(candidateRow);
+    const control = controlSources[index];
     // The structured emitter may invert a branch or reuse a post-store load.
     // Render-only mapping must not replace that expression with the raw taken
     // branch predicate. Ordinary projection retains the actual emitter's
@@ -1134,69 +1174,66 @@ function applyPhase8ProjectionCore(result, analysis, opts = {}) {
     // binding supplies inversion; caller metadata cannot grant it. The proved
     // condition path above has its own polarity and equivalence binding.
     const keyword = String(node.text || '').includes('if (') ? 'if' : String(node.text || '').includes('while (') ? 'while' : null;
-    if (renderOnly && regionPlan == null && candidates.length === 1 && keyword && node.semantic?.op === 'control-render') {
-      // Spelling-preserving render-only projection keeps the emitter's exact
-      // control text, while still binding the unambiguous condition consumer
-      // for the same canonical branch instruction.
-      const consumers = [...new Set(rows.map(row => conditionConsumers.get(row)).filter(Boolean))];
-      if (consumers.length === 1 && consumers[0].instructionId != null && consumers[0].instructionId === node.semantic?.ir) {
-        renderedConditions.set(node, consumers[0]);
-      }
+    const input = proposalInput.get(candidateRow);
+    const isCurrent = () => control.isCurrent() && proposalStillCurrent(input, proposalConsumer);
+    const paired = keyword && node.semantic?.op === 'control-render' &&
+      proposalConsumer?.instruction != null && proposalConsumer.instruction === control?.instruction && isCurrent();
+    if (renderOnly && regionPlan == null && paired && proposalConsumer.instructionId === node.semantic?.ir) {
+      // Even a spelling-preserving association must stay attached to the
+      // live proposal, not a superseded descriptor with the same source row.
+      renderedConditions.set(node, Object.freeze({ ...proposalConsumer, isCurrent }));
     }
-    if (!renderOnly && candidates.length === 1) {
-      const printed = printExpression(candidates[0]);
-      const expression = controlSources[index]?.conditionInverted ? `!(${printed})` : printed;
-      if (keyword) {
-        const beforeText = node.text, control = controlSources[index];
-        let priorControl = null;
-        if (control && expressionConsumers[index]?.isCurrent()) {
-          try {
-            if (controlHandoffEdges <= 0) throw new Error('initial-control-handoff-budget');
-            const captured = observeProjectionData([node]);
-            controlHandoffEdges -= captured.metrics.edges;
-            if (controlHandoffEdges < 0) throw new Error('initial-control-handoff-budget');
-            priorControl = captured;
-          }
-          catch { historyReasons.add('initial-control-handoff-unavailable'); }
-        }
-        const replacement = replaceCondition(node.text, keyword, expression);
-        // Only a condition actually printed by this owned replacement can
-        // supply a rendered edge. Ambiguous source rows remain unbound.
-        const consumers = [...new Set(rows.map(row => conditionConsumers.get(row)).filter(Boolean))];
-        if (replacement.replaced && consumers.length === 1) renderedConditions.set(node, consumers[0]);
-        node.text = replacement.text;
-        if (replacement.replaced && priorControl) {
-          // This exact owned text write is the only permitted difference.
-          // Keep the original emitter/IR check, refresh the output observation,
-          // and never accumulate a chain of old output snapshots on replay.
-          const writes = Object.freeze([Object.freeze({ object:node, key:'text', before:beforeText, after:replacement.text })]);
-          try {
-            const output = observeProjectionData([node], opts.shouldAbort);
-            controlHandoffEdges -= output.metrics.edges;
-            if (controlHandoffEdges < 0 || !priorControl.matchesThroughWrites(writes)
-                || !control.isCurrent() || !output.matches()) throw new Error('initial-control-handoff-unavailable');
-            const retained = expressionConsumers[index].records;
-            let record = null;
-            if (beforeText !== replacement.text) {
-              if (existingHistoryRecords + spellingRecords.length + controlRecords.length >= spellingLimit) throw new Error('initial-control-handoff-budget');
-              const source = mergeSource(node.source, candidates[0].source);
-              record = Object.freeze({ rule:'replace-initial-control-condition', phase:'phase8-render',
-                before:`control:${keyword}:initial-condition`, after:`control:${keyword}:canonical-condition`,
-                evidence:Object.freeze({ kind:'observed-control-render-not-cfg-equivalence', conditionInverted:control.conditionInverted,
-                  detail:'actual owned condition spelling replacement with retained branch polarity; not a new CFG/flag equivalence proof' }),
-                originHistory:expressionOriginHistory({ source }, { source }),
-              });
-              controlRecords.push(record);
-            }
-            const next = Object.freeze({ ...expressionConsumers[index], records:record ? Object.freeze([...retained, record]) : retained,
-              isCurrent:() => control.isCurrent() && priorControl.matchesThroughWrites(writes) && output.matches() });
-            expressionConsumers[index] = next; controlConsumerSources.set(next, control);
-          } catch { historyReasons.add('initial-control-handoff-unavailable'); }
-        }
+    if (renderOnly || !paired || !expressionConsumers[index]?.isCurrent()) continue;
+
+    const candidate = conditions.get(candidateRow);
+    const printed = printExpression(candidate);
+    const expression = control.conditionInverted ? `!(${printed})` : printed;
+    const beforeText = node.text, replacement = replaceCondition(beforeText, keyword, expression);
+    if (!replacement.replaced) continue;
+    const afterText = replacement.text;
+    const draft = { node, beforeText, afterText };
+    try {
+      if (controlHandoffEdges <= 0) throw new Error('initial-control-handoff-budget');
+      const before = observeProjectionData([node]);
+      controlHandoffEdges -= before.metrics.edges;
+      if (controlHandoffEdges < 0 || !isCurrent() || !expressionConsumers[index]?.isCurrent()) {
+        throw new Error('initial-control-handoff-unavailable');
       }
+      node.text = afterText;
+      const writes = Object.freeze([Object.freeze({ object:node, key:'text', before:beforeText, after:afterText })]);
+      const output = observeProjectionData([node], opts.shouldAbort);
+      controlHandoffEdges -= output.metrics.edges;
+      // Re-read the actual descriptor after callbacks: a still-current graph
+      // observation alone cannot certify a replaced expression or row slot.
+      const handoffCurrent = () => isCurrent() && before.matchesThroughWrites(writes) && output.matches();
+      if (controlHandoffEdges < 0 || !handoffCurrent()) throw new Error('initial-control-handoff-unavailable');
+      let record = null;
+      if (beforeText !== afterText) {
+        if (existingHistoryRecords + spellingRecords.length + controlRecords.length >= spellingLimit) throw new Error('initial-control-handoff-budget');
+        const source = mergeSource(node.source, candidate.source);
+        record = Object.freeze({ rule:'replace-initial-control-condition', phase:'phase8-render',
+          before:`control:${keyword}:initial-condition`, after:`control:${keyword}:canonical-condition`,
+          evidence:Object.freeze({ kind:'observed-control-render-not-cfg-equivalence', conditionInverted:control.conditionInverted,
+            detail:'actual owned condition spelling replacement with retained branch polarity; not a new CFG/flag equivalence proof' }),
+          originHistory:expressionOriginHistory({ source }, { source }),
+        });
+        controlRecords.push(record);
+      }
+      const retained = expressionConsumers[index].records;
+      const next = Object.freeze({ ...expressionConsumers[index], records:record ? Object.freeze([...retained, record]) : retained,
+        isCurrent:handoffCurrent });
+      expressionConsumers[index] = next; controlConsumerSources.set(next, control);
+      renderedConditions.set(node, Object.freeze({ ...proposalConsumer, isCurrent:handoffCurrent }));
+      renderedConditionOrigins.set(node, sourceOf(candidate.source));
+      controlHandoffs.push({ ...draft, isCurrent:handoffCurrent });
+    } catch {
+      undoControl(draft);
+      historyReasons.add('initial-control-handoff-unavailable');
     }
   }
 
+  let published = false;
+  try {
   if (conditionRequested && (conditionWrites !== 1 || !currentCondition() || !currentBody())) return original;
 
   if (spellingRecords.length || controlRecords.length || dceRecords.length || regionRemovalRecords.length) result = { ...result,
@@ -1205,8 +1242,8 @@ function applyPhase8ProjectionCore(result, analysis, opts = {}) {
   if (proved && (!hasPriorHistory || inherited)) shareProvedScalars(result, proofExpressions, expressionConsumers, records, opts.shouldAbort, regionCopy);
 
   if (regionRemovalRecords.length && !currentBody()) return original;
-  if (dceRecords.length && !currentDce()) return original;
-  if (proofRequested && (opts.shouldAbort?.() || !isProducerProjection(original) || proved && !readProvedRewrites(analysis,proofContext))) return original;
+  if (dceRecords.length && !currentDce()) { rollbackControls(); return original; }
+  if (proofRequested && (opts.shouldAbort?.() || !isProducerProjection(original) || proved && !readProvedRewrites(analysis,proofContext))) { rollbackControls(); return original; }
   const printed = printProgram(result.cAst, { columnWidth:opts.columnWidth || opts.prettyColumnWidth || 88 });
   let lines;
   let retainedRecords;
@@ -1231,12 +1268,10 @@ function applyPhase8ProjectionCore(result, analysis, opts = {}) {
       const expressionSource = !(renderOnly && regionPlan == null) && node?.semantic?.expression
         ? sourceOf(node.semantic.expression.source)
         : null;
-      const conditionSource = (() => {
-        if (renderOnly) return null;
-        const rows = sourceOf(node.source).rows.map(Number);
-        const candidates = [...new Set(rows.map((row) => conditions.get(row)).filter(Boolean))];
-        return candidates.length === 1 ? sourceOf(candidates[0].source) : null;
-      })();
+      // Source rows localize a candidate but cannot make an unrendered or
+      // unowned expression an origin of this line (even if it is unique).
+      const conditionSource = !renderOnly && renderedConditions.get(node)?.isCurrent()
+        ? renderedConditionOrigins.get(node) : null;
       const sources = [node?.source, expressionSource, conditionSource].filter(Boolean);
       const source = sources.length === 1 ? sources[0] : mergeSource(...sources);
       const line = {
@@ -1322,9 +1357,16 @@ function applyPhase8ProjectionCore(result, analysis, opts = {}) {
   } else {
     runFinalize();
   }
-  if (finalizeAborted) return original;
+  if (finalizeAborted) { rollbackControls(); return original; }
   if (finalizeStale !== 0) stillCurrent = false;
-  if (requiresCompleteHistory && (cancelled || !stillCurrent)) return original;
+  if (requiresCompleteHistory && (cancelled || !stillCurrent)) { rollbackControls(); return original; }
+  if (cancelled && controlHandoffs.length) { rollbackControls(); return original; }
+  const recoverUnstagedConditions = () => {
+    rollbackControls();
+    return canRetryControl && !cancelled && !proofRequested && !conditionRequested
+      ? applyPhase8ProjectionCore(original, analysis, opts, false) : original;
+  };
+  if (!controlsCurrent()) return recoverUnstagedConditions();
   if (cancelled) {
     if (proofRequested) return original;
     renderProvenance = buildRenderProvenance({ result:withLines, budget:opts.renderProvenanceBudget, shouldAbort:() => true });
@@ -1349,9 +1391,14 @@ function applyPhase8ProjectionCore(result, analysis, opts = {}) {
         projection:withLines.phase8Projection, semanticAst:withLines.semanticAst, rewriteProof:withLines.rewriteProof }));
     } else if (conditionRequested) return original;
   } catch { if (conditionRequested) return original; }
+  if (!controlsCurrent()) return recoverUnstagedConditions();
+  published = true;
   return {
     ...withLines,
     renderProvenance,
     ...(scopedTransforms ? { scopedTransforms } : {}),
   };
+  } finally {
+    if (!published) rollbackControls();
+  }
 }

@@ -16,7 +16,7 @@ import { createPanel } from './panel.js';
 import { createLauncher } from './launcher.js';
 import { launcherStateForSessionEvent } from './launcher-state.js';
 import { createAiEngine } from './bridge.js';
-import { workbenchContext } from './workbench.js';
+import { assistantFunctionAddress, functionNameOf, workbenchContext } from './workbench.js';
 import { detectTask } from '../prompts/task.js';
 import { createActionRunner } from '../interaction/actions.js';
 import { renderProposal } from '../render/proposal.js';
@@ -67,7 +67,7 @@ export function createAssistantActionHandlers(runAction, openTerm, onFailure = r
 const DOCK_MIN_WIDTH = 900;
 const SHEET_MIN_WIDTH = 600;
 const CONTEXT_STORE_KEYS = new Set([
-  'fileInfo', 'regions', 'currentRegion', 'architecture',
+  'fileInfo', 'fileLoading', 'regions', 'currentRegion', 'architecture', 'symbolsReady', 'symbolsGen',
   'selectedRow', 'selectionStart', 'selectionEnd', 'patches',
 ]);
 
@@ -84,7 +84,7 @@ function layoutFor(width) {
   return 'full';
 }
 
-export function suggestionsFor(app) {
+export function suggestionsFor(app, route = null) {
   const info = app.store.get('fileInfo');
   if (!info) {
     return [
@@ -92,7 +92,7 @@ export function suggestionsFor(app) {
       pick('解析の始め方', 'How do I start an investigation?'),
     ];
   }
-  const name = workbenchContext(app).function?.name;
+  const name = functionNameOf(app, assistantFunctionAddress(app, route));
   return [
     name ? pick(name + ' の役割', 'What does ' + name + ' do?') : pick('この関数の役割', 'What does this function do?'),
     pick('簡潔に説明', 'Explain this simply'),
@@ -105,7 +105,8 @@ export function installAssistant(app, ui) {
   const existing = document.getElementById('ai-launcher');
   if (existing && existing !== ui?.launcher?.root) return window.__hexAi || null;
 
-  const engine = createAiEngine(app);
+  const getRoute = () => ui?.router?.current ?? null;
+  const engine = createAiEngine(app, { getRoute });
   app.aiRuntime = engine;
   const extensionHost = createAssistantExtensionHost(engine);
   const sessionEngine = extensionHost.engine;
@@ -132,7 +133,7 @@ export function installAssistant(app, ui) {
       return true;
     },
     onRetry(turn) {
-      const context = workbenchContext(app);
+      const context = workbenchContext(app, getRoute());
       const turns = session.turns || [];
       let idx = turn ? turns.indexOf(turn) : -1;
       if (idx === -1 && turn?.id) idx = turns.findIndex((t) => t.id === turn.id);
@@ -153,7 +154,7 @@ export function installAssistant(app, ui) {
       ask(pick(`次の仮説を確かめてください: ${hypothesis.claim}`, `Verify this hypothesis: ${hypothesis.claim}`), { mode: 'agent' });
     },
     onContextTap() {
-      const context = workbenchContext(app);
+      const context = workbenchContext(app, getRoute());
       if (context.function && context.function.addressValue != null) {
         handlers.onAction({ kind: 'open-function', address: context.function.addressValue, target: context.function.address });
       } else if (context.selection && context.selection.addressValue != null) {
@@ -161,7 +162,7 @@ export function installAssistant(app, ui) {
       }
     },
     contextLabel() {
-      const context = workbenchContext(app);
+      const context = workbenchContext(app, getRoute());
       if (!context.binary) return { label: pick('ファイル未選択', 'No file open'), actionable: false };
       if (context.selection) {
         const label = [context.selection.address, context.selection.text].filter(Boolean).join(' · ') || context.binary.name || '';
@@ -189,10 +190,17 @@ export function installAssistant(app, ui) {
   };
 
   const panel = createPanel({ session, handlers });
+  let lastSuggestions = [];
+  function syncSuggestions() {
+    const next = suggestionsFor(app, getRoute());
+    if (next.length === lastSuggestions.length && next.every((item, i) => item === lastSuggestions[i])) return;
+    panel.setSuggestions(next);
+    lastSuggestions = next;
+  }
   const accountControl = installAccountControl(panel);
   extensionHost.mount(panel, session);
   const launcher = ui?.launcher || createLauncher({ onToggle: () => (open ? close() : openPanel()) });
-  panel.setSuggestions(suggestionsFor(app));
+  syncSuggestions();
 
   const root = uiRoot();
   const host = root === document.documentElement ? document.body : root;
@@ -243,7 +251,7 @@ export function installAssistant(app, ui) {
     uiRoot()?.classList.add('ai-open');
     applyLayout();
     launcher.setOpen(true);
-    panel.setSuggestions(suggestionsFor(app));
+    syncSuggestions();
     panel.update();
     if (focus && typeof requestAnimationFrame === 'function') {
       if (focusFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(focusFrame);
@@ -280,7 +288,7 @@ export function installAssistant(app, ui) {
     if (options.style) session.setStyle(options.style);
     if (options.scope) session.setScope(options.scope);
     panel.update({ stick: false });
-    const context = workbenchContext(app);
+    const context = workbenchContext(app, getRoute());
     const task = options.task || detectTask(question, { selection: context.selection ? context.selection.kind : null });
     if (task && context.state) {
       context.state = { ...context.state, task };
@@ -330,17 +338,18 @@ export function installAssistant(app, ui) {
   const unsubscribe = typeof app.store.subscribe === 'function'
     ? app.store.subscribe((_state, patch) => {
       if (!open || !storePatchAffectsContext(patch)) return;
+      syncSuggestions();
       panel.update({ stick: false });
     })
     : null;
   const onSymbolRenamed = () => {
-    if (open) panel.update({ stick: false });
+    if (open) { syncSuggestions(); panel.update({ stick: false }); }
   };
   const onLanguageChanged = () => {
     panel.root.dataset.locale = isJa() ? 'ja' : 'en';
     panel.refreshLanguage?.();
     launcher.refreshLanguage?.(open);
-    panel.setSuggestions(suggestionsFor(app));
+    syncSuggestions();
     panel.update({ stick: false });
   };
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
@@ -362,8 +371,8 @@ export function installAssistant(app, ui) {
       isOpen: () => open,
       ask,
       focusProposal: (id) => { openPanel({ focus: false }); panel.scrollToProposal(id); },
-      contextFor: () => workbenchContext(app),
-      refresh: () => { panel.setSuggestions(suggestionsFor(app)); panel.update({ stick: false }); },
+      contextFor: () => workbenchContext(app, getRoute()),
+      refresh: () => { syncSuggestions(); panel.update({ stick: false }); },
       destroy() {
         // A queued resize debounce must not fire after teardown, or
         // applyLayout() would re-add `ai-docked` to the UI root for an

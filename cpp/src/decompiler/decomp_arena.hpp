@@ -112,6 +112,114 @@ struct Str {
   }
 };
 
+// CV-qualified pointees and qualified pointers both occur in user-applied
+// prototypes. Qualifications do not make comparisons of their elements ordered.
+static inline bool fp_decl_qualifier(Str t) {
+  return t.eq_c("const") || t.eq_c("volatile") || t.eq_c("restrict") ||
+         t.eq_c("__restrict") || t.eq_c("__restrict__") || t.eq_c("_Atomic");
+}
+
+// Read the built-in FP base (possibly qualified), not an identifier that
+// merely contains "float". Stop before the first star or declarator.
+static inline bool fp_base_prefix(Str code, uint32_t& p) {
+  bool single = false, dbl = false, lng = false;
+  while (p < code.n) {
+    while (p < code.n && is_ws(code.p[p])) ++p;
+    const uint32_t s = p;
+    while (p < code.n && is_word(code.p[p])) ++p;
+    if (s == p) break;
+    const Str w = code.slice(s, p);
+    if (fp_decl_qualifier(w)) continue;
+    if (w.eq_c("float") && !single && !dbl && !lng) single = true;
+    else if (w.eq_c("double") && !single && !dbl) dbl = true;
+    else if (w.eq_c("long") && !single && !lng) lng = true;
+    else { p = s; break; }
+  }
+  return single || dbl;
+}
+
+static inline void skip_fp_pointer_qualifiers(Str code, uint32_t& p) {
+  while (p < code.n) {
+    while (p < code.n && is_ws(code.p[p])) ++p;
+    if (p < code.n && code.p[p] == '*') { ++p; continue; }
+    const uint32_t s = p;
+    while (p < code.n && is_word(code.p[p])) ++p;
+    if (p == s || !fp_decl_qualifier(code.slice(s, p))) { p = s; break; }
+  }
+}
+
+// REG-FP-DECL-LIST (#10223): visit every floating declarator of a local
+// declaration. "float a, b;" used to register only a, so a later inversion
+// rewrote !(b > x) as b <= x, which is false for NaN. Pointers and arrays
+// count as well: the compared operand is then an element such as p[1].
+template<class Visit> inline bool visit_fp_declarators(Str code, Visit&& visit) {
+  uint32_t p = 0u;
+  auto word = [&]() -> Str {
+    while (p < code.n && is_ws(code.p[p])) ++p;
+    const uint32_t s = p;
+    while (p < code.n && is_word(code.p[p])) ++p;
+    return code.slice(s, p);
+  };
+  for (;;) {
+    const uint32_t start = p;
+    const Str w = word();
+    if (fp_decl_qualifier(w) || w.eq_c("static") || w.eq_c("register") ||
+        w.eq_c("auto") || w.eq_c("extern")) continue;
+    p = start;
+    break;
+  }
+  if (!fp_base_prefix(code, p)) return true;
+  while (p < code.n) {
+    skip_fp_pointer_qualifiers(code, p);
+    int32_t open_parens = 0;
+    uint32_t np = p;
+    while (np < code.n && code.p[np] == '(') {
+      ++np;
+      ++open_parens;
+      skip_fp_pointer_qualifiers(code, np);
+    }
+    p = np;
+    const Str name = word();
+    if (name.n && is_ident_start(name.p[0]) && !visit(name)) return false;
+    int32_t depth = open_parens;
+    for (; p < code.n; ++p) {
+      const char c = code.p[p];
+      if (c == '(' || c == '[' || c == '{') ++depth;
+      else if (c == ')' || c == ']' || c == '}') --depth;
+      else if (depth == 0 && (c == ',' || c == ';')) break;
+    }
+    if (p >= code.n || code.p[p] == ';') break;
+    ++p;
+  }
+  return true;
+}
+
+// REG-FP-ELEMENT-NEGATION (#10223): "float" / "double", or a pointer to one.
+// Only for deciding whether a relational comparison may be inverted.
+static inline bool is_fp_operand_type(Str t) {
+  uint32_t p = 0;
+  if (!fp_base_prefix(t, p)) return false;
+  skip_fp_pointer_qualifiers(t, p);
+  while (p < t.n) {
+    while (p < t.n && is_ws(t.p[p])) ++p;
+    if (p >= t.n) break;
+    if (t.p[p] == '[' || t.p[p] == '(') {
+      const char open = t.p[p], close = open == '[' ? ']' : ')';
+      int32_t d = 1;
+      ++p;
+      while (p < t.n && d > 0) {
+        if (t.p[p] == open) ++d;
+        else if (t.p[p] == close) --d;
+        ++p;
+      }
+      if (d != 0) return false;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 static inline Str str_c(const char* s) {
   uint32_t k = 0;
   while (s[k]) ++k;

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { PROGRAM_MERGE_LIMITS } from '../js/program.js';
 import { createApi, makeEmulator, SAMPLES, UnsupportedArchitectureError } from '../js/script.js';
 import { installSharedAppArtifacts } from '../js/analysis/shared-app-artifacts.js';
 import { architectureAdapter } from '../js/architecture/index.js';
@@ -176,7 +177,7 @@ function fakeApp(architecture, overrides = {}) {
     ensureProgram: async () => program,
     program,
     programKey:'text',
-    programBudgetProfile:{ calls:2_000_000, refs:2_000_000, kindWords:16 * 1024 * 1024 },
+    programBudgetProfile:{ ...PROGRAM_MERGE_LIMITS },
     analysisQueries,
   });
   const { api } = createApi(app, () => {});

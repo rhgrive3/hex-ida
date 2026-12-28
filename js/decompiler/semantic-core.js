@@ -56,6 +56,27 @@ function terminalProofSteps(opts) {
 const storeRenderLines = new WeakMap(), storeRenderHistories = new WeakMap();
 const statementRenderLines = new WeakMap(), statementRenderHistories = new WeakMap();
 const orderedMaterializationBindings = new WeakMap();
+const phiNameBindings = new WeakMap();
+
+// Names must come from the emitter that installed the matching edge copies.
+export function readSemanticPhiNames(result, ir) {
+  const binding = phiNameBindings.get(result);
+  return binding?.ir === ir ? new Map(binding.names) : new Map();
+}
+
+export function readUnresolvedPhiDisposition(result, ir) {
+  const binding = phiNameBindings.get(result);
+  return binding?.ir === ir && binding.withheldReason === 'opaque-control';
+}
+
+export function opaquePhiPlaceholder(value) {
+  if (value?.def?.op !== OP.PHI || !Number.isSafeInteger(value.id) || value.id < 0 || value.id > 0xffffffff ||
+      !Number.isSafeInteger(value.bits) || value.bits <= 0 || value.bits > 64 || value.const != null) return null;
+  const values = (value.def.incoming || []).filter(edge => edge?.value?.id !== value.id).map(edge => edge?.value);
+  if (values.length && values.every(Boolean) &&
+      values.slice(1).every(input => samePhiIncomingValue(values[0], input))) return null;
+  return '__hex_unresolved_merge';
+}
 
 /** Producer-owned load and vector result bindings. These are presentation identities,
  * not alias/equivalence proofs; consumers may only reuse the exact SSA value. */
@@ -1302,6 +1323,15 @@ function formatFloatConst(v, bits = 64) {
   return Number(bits || 64) <= 32 ? text + 'f' : text;
 }
 
+// The number a scalar FP register holds, when a short literal has exactly these
+// bits: 0x42c80000 is 100.0f. Null for NaN, infinity and subnormals (often raw data).
+export function floatOfNormalBits(raw, bits) {
+  const view = new DataView(new ArrayBuffer(8));
+  view.setBigUint64(0, BigInt.asUintN(bits, raw) << BigInt(64 - bits));
+  const n = bits === 32 ? view.getFloat32(0) : view.getFloat64(0);
+  return n === 0 || (Number.isFinite(n) && Math.abs(n) >= (bits === 32 ? 2 ** -126 : 2 ** -1022)) ? n : null;
+}
+
 function floatConstValueOf(value) {
   if (!value) return null;
   if (value.floatConst != null) return value.floatConst;
@@ -1495,6 +1525,25 @@ function definitionMayOverrideCandidate(ir, definition, candidateDefinition) {
   return blockCanReach(ir, candidateDefinition.block, definition.block);
 }
 
+// REG-RETURN-LOOP-PHI (#10223): a definition inside a loop reaches the code
+// after the loop only through the header, whose PHI replaces it. Treating it as
+// a rival dropped the return value, so "while (x > 7) x -= 7; return x;" was
+// printed with "return 0;".
+function reachesWithoutBlock(ir, from, to, avoided) {
+  if (from === avoided) return false;
+  const seen = from === to ? new Set() : new Set([from]);
+  const stack = [from];
+  while (stack.length) {
+    for (const next of ir.blocks?.[stack.pop()]?.succ || []) {
+      if (next === avoided || seen.has(next)) continue;
+      if (next === to) return true;
+      seen.add(next);
+      stack.push(next);
+    }
+  }
+  return false;
+}
+
 export function reachingRegisterValue(ir, atInst, reg, optsOrIsAArch64 = undefined) {
   if (!ir || !atInst || !reg) return null;
   const isAArch64 = typeof optsOrIsAArch64 === 'boolean'
@@ -1568,8 +1617,16 @@ export function reachingRegisterValue(ir, atInst, reg, optsOrIsAArch64 = undefin
     if (v === best || canonicalRegister(v.reg, isAArch64) !== canonReg || !v.def) continue;
     if (bestRoot && stripCopyChain(v) === bestRoot) continue;
     const d = v.def;
-    if (d === atInst || !definitionCanReachUse(ir, d, atInst)) continue;
-    if (definitionMayOverrideCandidate(ir, d, candidateDefinition)) return null;
+    if (d === atInst) continue;
+    if (d.block === atInst.block && !sameBlockPrecedes(ir, d, atInst)) {
+      if ((candidateDefinition == null || d.block !== candidateDefinition.block)
+        && reachesWithoutBlock(ir, d.block, atInst.block, candidateDefinition?.block ?? -1)) return null;
+      continue;
+    }
+    if (!definitionCanReachUse(ir, d, atInst)) continue;
+    if (definitionMayOverrideCandidate(ir, d, candidateDefinition)
+      && (candidateDefinition == null || d.block === candidateDefinition.block
+        || reachesWithoutBlock(ir, d.block, atInst.block, candidateDefinition.block))) return null;
   }
   return best?.clobbered ? null : best;
 }
@@ -2442,6 +2499,11 @@ function unaryText(inst, ctx) {
   const srcVal = valueOf(inst.args?.[0]);
   let a = renderValue(srcVal, ctx);
   const sub = String(inst.sub || '').toLowerCase();
+  const bitView = inst.extra?.vectorFloatInputs?.[0];
+  if (bitView) a = `__hex_f${bitView}_to_u${bitView}(${a})`;
+  // REG-ARM64-WX-CAST (#10223): W reads and writes are plain unsigned casts.
+  if (sub === '__hex_arm64_x_to_w') return `(uint32)${paren(a)}`;
+  if (sub === '__hex_arm64_w_to_x') return `(uint64)(uint32)${paren(a)}`;
   const castBits = inst.bits ?? inst.dst?.bits;
   const srcBits = srcVal?.bits ?? inst.args?.[0]?.bits ?? (/^s\d+$/i.test(String(srcVal?.reg || '')) ? 32 : 64);
   const srcIsFloat = Number(srcBits) === 32;
@@ -2481,6 +2543,9 @@ function unaryText(inst, ctx) {
   if (sub === 'scvtf' || sub === 'i2f') return `((${castBits === 32 ? 'float' : 'double'})(${intSrcBits === 32 ? 'int32_t' : 'int64_t'})${paren(a)})`;
   if (sub === 'ucvtf' || sub === 'u2f') return `((${castBits === 32 ? 'float' : 'double'})(${intSrcBits === 32 ? 'uint32_t' : 'uint64_t'})${paren(a)})`;
   if (sub === 'fcvt') return `((${castBits === 32 ? 'float' : 'double'})${paren(a)})`;
+  // Emitted helpers keep their exact name; safeIdent would strip the leading "__"
+  // and call a function that is never defined.
+  if (/^__hex_\w+$/.test(inst.sub || '')) return `${inst.sub}(${a})`;
   return `${safeIdent(inst.sub || 'un')}(${a})`;
 }
 
@@ -3177,6 +3242,9 @@ export function renderValue(value, ctx, flags = {}) {
 
 function renderValueText(value, ctx, flags) {
   if (!value) return initialValueForm(ctx, 'unknown', 'unknown');
+  const marker = ctx.phiLowering?.withheldReason === 'opaque-control' && !ctx.phiVarNames?.has(value.id)
+    ? opaquePhiPlaceholder(value) : null;
+  if (marker) return initialValueForm(ctx, 'opaque-phi-value', marker + '(' + value.id + ')');
   const cxxRec = ctx.opts?.cxxEvidence?.receiver;
   if (ctx.materialNames?.has(value.id) && !flags.ignoreMaterial) {
     if (flags.asBase && isReceiverAlias(value, cxxRec, ctx)) return initialValueForm(ctx, 'cxx-this-receiver', 'this');
@@ -3208,11 +3276,17 @@ function renderValueText(value, ctx, flags) {
   let fallbackHit = false;
   try {
   if (flags.asBase && isReceiverAlias(value, cxxRec, ctx)) out = initialValueForm(ctx, 'cxx-this-receiver', 'this');
+  if (!out && value.def?.extra?.scalarFpKnownBits && [32, 64].includes(value.bits) && typeof value.const === 'bigint') {
+    const bits = value.bits;
+    const n = floatOfNormalBits(value.const, bits);
+    out = initialValueForm(ctx, 'scalar-fp-bitcopy-constant', n != null ? formatFloatConst(n, bits)
+      : `__hex_u${bits}_to_f${bits}(${formatConst(value.const, bits, false)})`);
+  }
   const floatConstVal = floatConstValueOf(value);
   if (!out && floatConstVal != null) {
     out = initialValueForm(ctx, 'precomputed-float', formatFloatConst(floatConstVal, value.bits ?? value.def?.bits ?? 64));
   }
-  if (!out && value.const != null && value.def?.op !== OP.ADDR) {
+  if (!out && value.const != null && value.def?.op !== OP.ADDR && !value.def?.extra?.scalarVectorView) {
     const resolvedAddr = !flags.suppressRodataString ? resolveAddressConstForValue(value, ctx) : null;
     if (resolvedAddr?.kind === 'string') {
       out = initialValueForm(ctx, 'precomputed-integer-or-literal', resolvedAddr.text);
@@ -3234,7 +3308,14 @@ function renderValueText(value, ctx, flags) {
       else out = initialValueForm(ctx, 'constant-definition', isFloatConst
         ? formatFloatConst(constFloat, value.bits ?? d.bits ?? 64)
         : formatConst(value.const ?? d.extra?.value ?? 0n, value.bits, value.signed ?? null));
-    } else if (d.op === OP.MOV) out = initialValueForm(ctx, 'mov-operand', renderValue(valueOf(d.args?.[0]), ctx, flags.suppressRodataString ? { suppressRodataString: true } : {}));
+    } else if (d.op === OP.MOV) {
+      const operand = renderValue(valueOf(d.args?.[0]), ctx, flags.suppressRodataString ? { suppressRodataString: true } : {});
+      // REG-FMOV-BITS (#10223): FMOV between Wn/Xn and Sn/Dn keeps the bits. Printing
+      // only the operand turned `(x | 0x3f800000) - 1.0f` into an integer conversion.
+      const [from, to] = d.extra?.scalarFpBitcopy === 'toFloat' ? ['u', 'f'] : ['f', 'u'];
+      const bitcopy = d.extra?.scalarFpBitcopy && [32, 64].includes(d.bits);
+      out = initialValueForm(ctx, 'mov-operand', bitcopy ? `__hex_${from}${d.bits}_to_${to}${d.bits}(${operand})` : operand);
+    }
     else if (d.op === OP.BIN) {
       let foldedText = null;
       if ((d.sub === 'add' || d.sub === 'sub') && isAddressDerivedValue(value)) {
@@ -4391,7 +4472,9 @@ function statementForStore(inst, ctx) {
       if (op) return { text:`${lhs} ${op} ${rhs};`, form:`${upd.op}-assignment`, history };
     }
   }
-  const rhs = renderValue(valueOf(inst.args?.[0]), ctx, { noMemoryFold: true });
+  let rhs = renderValue(valueOf(inst.args?.[0]), ctx, { noMemoryFold: true });
+  const bits = inst.extra?.vectorStoreFloatBits;
+  if (bits === 32 || bits === 64) rhs = `__hex_f${bits}_to_u${bits}(${rhs})`;
   return { text:`${lhs} = ${rhs};` };
 }
 
@@ -4443,13 +4526,27 @@ function phiVariableType(value, ctx) {
   return `${value.signed === true ? 'int' : 'uint'}${bits}`;
 }
 
+const FUNCTION_ENTRY_EDGE = -1;
+const VIRTUAL_ENTRY_ID = '@semantic-ssa-virtual-entry'; // semantics/ssa/contract.js
+
 function buildPhiLowering(ctx) {
-  if (ctx?.opts?.phase8Optimize === true) {
-    return { varNames: new Map(), edgeCopies: new Map(), decls: [], skippedPhiIds: new Set(), temps: new Map(), tempCounter: 0, baseReserved: new Set(), reserved: new Set() };
-  }
   const ir = ctx.ir;
+  const entryIndex = ir.entry || 0;
   const blocks = ir.blocks || [];
   const reachable = ctx.graph?.reachable || new Set(blocks.map((_, i) => i));
+  // Preserve ordinary caller-proved edge copies even when another path has
+  // an opaque exit. Unallocated scalar joins on that partial route must not
+  // be presented as an ordinary call to phi() or as an assigned variable.
+  const withheldReason = ctx.opts?.phase8Optimize === true &&
+      ir.instructions.some(inst => reachable.has(inst.block) && inst.extra?.opaqueExternalTarget != null)
+    ? 'opaque-control' : null;
+  // Wide joins still retain the original phase 8 control projection.
+  if (ctx.opts?.phase8Optimize === true && blocks.some((block, index) => reachable.has(index) &&
+      [...(block?.phis || []), ...(block?.insts || [])].some(inst =>
+        inst?.op === OP.PHI && inst.dst?.bits > 64 && inst.incoming?.length >= 2))) {
+    return { varNames: new Map(), edgeCopies: new Map(), decls: [], skippedPhiIds: new Set(),
+      temps: new Map(), tempCounter: 0, baseReserved: new Set(), reserved: new Set(), withheldReason };
+  }
   const reserved = new Set();
   for (const local of ctx.types?.locals || []) {
     if (local?.slot) reserved.add(String(local.slot));
@@ -4494,8 +4591,13 @@ function buildPhiLowering(ctx) {
       let validCfg = true;
       const byPred = new Map();
       for (const edge of rawIncoming) {
-        const from = edge.from;
-        if (!Number.isInteger(from) || !blocks[from] || !(blocks[from].succ || []).includes(bi)) {
+        // REG-PHI-ENTRY-LOOP (#10223): a loop whose header is the function entry
+        // has no predecessor block for the arguments. That edge is the call
+        // itself; without its copy "phi(a2, v1 - 1)" read an unset local.
+        const from = edge.from == null && bi === entryIndex
+          && String(edge.semanticPredecessorBlockId ?? VIRTUAL_ENTRY_ID).startsWith(VIRTUAL_ENTRY_ID)
+          ? FUNCTION_ENTRY_EDGE : edge.from;
+        if (from !== FUNCTION_ENTRY_EDGE && (!Number.isInteger(from) || !blocks[from] || !(blocks[from].succ || []).includes(bi))) {
           validCfg = false;
           break;
         }
@@ -4515,13 +4617,13 @@ function buildPhiLowering(ctx) {
       const first = nonSelf[0];
       if (nonSelf.every((val) => samePhiIncomingValue(val, first))) continue;
 
-      const name = allocName(`phi_${v.id}`);
+      const name = allocName(`${ctx.opts?.phase8Optimize === true ? 'local_phi' : 'phi'}_${v.id}`);
       const type = phiVariableType(v, ctx);
       vars.set(v.id, { id: v.id, name, type, value: v, phi, block: bi });
       varNames.set(v.id, name);
 
       for (const [from, val] of byPred) {
-        if (!reachable.has(from)) continue;
+        if (from !== FUNCTION_ENTRY_EDGE && !reachable.has(from)) continue;
         const edgeKey = `${from}->${bi}`;
         if (!edgeCopies.has(edgeKey)) edgeCopies.set(edgeKey, []);
         edgeCopies.get(edgeKey).push({ phi, dstId: v.id, dstName: name, dstType: type, value: val });
@@ -4533,6 +4635,7 @@ function buildPhiLowering(ctx) {
     vars,
     varNames,
     edgeCopies,
+    withheldReason,
     reserved,
     baseReserved: new Set(reserved),
     temps: new Map(),
@@ -4614,7 +4717,7 @@ function emitPhiCopiesForEdge(fromBi, toBi, out, ctx, indent, anchorInst = null)
       dependencySource(incomingValue, ctx),
       anchorInst ? sourceForInst(anchorInst, 'phi-edge') : sourceOf(),
     );
-    const extra = typeof fromBi === 'number' ? { source, block: fromBi } : { source };
+    const extra = typeof fromBi === 'number' && fromBi !== FUNCTION_ENTRY_EDGE ? { source, block: fromBi } : { source };
     return line('stmt', indent, `${lhs} = ${rhs};`, fallbackRow, fallbackAddr, extra);
   };
 
@@ -5825,6 +5928,7 @@ export function decompileSemantic(model, rawOpts = {}) {
   const reachable = graph.reachable || new Set();
   let coverage;
   runBatchedEmission(() => {
+    emitPhiCopiesForEdge(FUNCTION_ENTRY_EDGE, ir.entry || 0, body, ctx, 1);
     emitRegion(ir.entry || 0, null, body, ctx, state, 1);
     missing = [...reachable].filter((b) => !state.visited.has(b));
     coverage = { mode: 'structured', reachable: reachable.size, emitted: state.visited.size, missing: missing.length, recovered: 0, structuredMissing: missing.length };
@@ -5951,6 +6055,7 @@ export function decompileSemantic(model, rawOpts = {}) {
     }
     beginInitialValueTrace(ctx);
     runBatchedEmission(() => {
+      emitPhiCopiesForEdge(FUNCTION_ENTRY_EDGE, ir.entry || 0, body, ctx, 1);
       body.push(...faithfulCfg(ctx, 1));
     });
     coverage = { mode: 'linear', reachable: reachable.size, emitted: reachable.size, missing: 0, recovered: missing.length, structuredMissing: missing.length };
@@ -5965,6 +6070,10 @@ export function decompileSemantic(model, rawOpts = {}) {
   lines.push(line('ctrl', 0, '}'));
 
   const warnings = [...(types.warnings || [])];
+  if (ctx.phiLowering.withheldReason === 'opaque-control' &&
+      body.some(line => String(line.text).includes('__hex_unresolved_merge('))) {
+    warnings.push('Some merged values may be unresolved because outgoing control flow could not be proven. An unresolved merge has no executable definition.');
+  }
   if (state.gotos) warnings.push(`${state.gotos} control-flow edge(s) remain explicit because a safe source structure was not proven.`);
   if (coverage.mode === 'linear') warnings.push('Structured CFG proof was incomplete; faithful address/edge mode was used.');
   if (ctx.unknown) warnings.push(`${ctx.unknown} unsupported IR instruction(s) remain as __asm.`);
@@ -5997,6 +6106,7 @@ export function decompileSemantic(model, rawOpts = {}) {
     ...(lossReasons.length ? { completeness:'partial', partial:true, lossReasons } : {}),
     objcSyntax: opts?.objcSyntax === 'c' ? 'c' : 'objc',
   }, ctx), ctx), ctx), ctx, true), ctx);
+  phiNameBindings.set(result, { ir, names: new Map(ctx.phiVarNames), withheldReason:ctx.phiLowering.withheldReason });
   const bindings = new Map();
   for (const [id, name] of ctx.materialNames) {
     const value = (ir.values || []).find((candidate) => candidate.id === id);

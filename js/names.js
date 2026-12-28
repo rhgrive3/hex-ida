@@ -324,6 +324,7 @@ export class NoteStore {
     this._localDirty = new Map();
     this._pingKey = this.id ? `${PREFIX}ping.${this.id}` : null;
     this._disposed = false;
+    /** @type {Promise<boolean | void>} Serialized write receipts; the initial queue has no receipt. */
     this._idbQueue = Promise.resolve();
     this._channel = null;
     this._ownsChannel = false;
@@ -498,7 +499,7 @@ export class NoteStore {
     const task = this._idbQueue.then(async () => {
       try {
         const result = await workFn();
-        if (this._disposed) return;
+        if (this._disposed) return true;
         this._updateIdbRevision(result?.revision);
         onDone?.(result);
         if (this._idbPendingWrites <= 1) {
@@ -507,12 +508,14 @@ export class NoteStore {
           this.lastSaveError = null;
           this.onSaveSuccess?.();
         }
+        return true;
       } catch (error) {
-        if (this._disposed) return;
+        if (this._disposed) return false;
         this.dirty = true;
         this.lastMutationSaved = false;
         this.lastSaveError = normalizeSaveError(error);
         this.onSaveError?.(this.lastSaveError);
+        return false;
       } finally {
         this._idbPendingWrites = Math.max(0, this._idbPendingWrites - 1);
       }
@@ -1660,7 +1663,7 @@ export class NoteStore {
 
   get count() { return this.names.size + this.comments.size + this.vars.size + this.types.size; }
 
-  clear() {
+  clear({durable = false} = {}) {
     this.names.clear(); this.comments.clear(); this.vars.clear(); this.types.clear();
     this.structs = [];
     this._localDirty.clear();
@@ -1680,7 +1683,7 @@ export class NoteStore {
       this.dirty = false;
       this.lastMutationSaved = true;
       this.migratedFrom = null;
-      this._queueIdbWrite(
+      const receipt = this._queueIdbWrite(
         () => this._idb.clearStore(this.id, { generation, rev, updatedAt }),
         (result) => {
           const idbRev = Number.isFinite(result?.revision) ? result.revision : this._idbRevision;
@@ -1689,7 +1692,7 @@ export class NoteStore {
         },
       );
       this._notifyChange('clear');
-      return true;
+      return durable ? receipt : true;
     }
     const storage = this._storage();
     if (!storage) {

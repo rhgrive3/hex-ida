@@ -14,14 +14,23 @@ const fakeSymbols = {
   functionAt: (a) => ({ start: a, end: a + 4n }), nameAt: () => null,
 };
 
-let cancelCalls = 0;
-const isCancelled = () => ++cancelCalls > GOALS.length + 1;
-
+// #10223: pacing polls cancellation within each pass. Count completed
+// goals instead of polls so this exercises the first pinpoint iteration.
+const progress = [];
+let cancel = false;
 const report = await autoAnalyze({
   strings: [], program: fakeProgram, symbols: fakeSymbols,
   region: { vmAddr: 0x1000n, size: 0x2000n },
-  deepLimit: 0, isCancelled, analyze: async () => null,
+  deepLimit: 0, isCancelled: () => cancel, analyze: async () => null,
+  onProgress({ phase, done, all }) {
+    if (phase !== 'goals') return;
+    assert.equal(all, GOALS.length);
+    progress.push(done);
+    if (done === all) cancel = true;
+  },
 });
+
+assert.deepEqual(progress, Array.from({ length: GOALS.length + 1 }, (_, i) => i));
 
 assert.ok(report.notes.includes('pin-cancelled'), 'pinpoint loop must record pin-cancelled');
 assert.equal(report.unexamined.length, GOALS.length,
@@ -46,6 +55,15 @@ const inputs = {
   analyze: async () => null,
   deepLimit: 0,
 };
+let ranking = false;
+const early = await autoAnalyze({
+  ...inputs,
+  onProgress({ phase }) { if (phase === 'goals') ranking = true; },
+  isCancelled: () => ranking,
+});
+assert.ok(early.notes.includes('cancelled'));
+assert.ok(!early.notes.includes('pin-cancelled'));
+
 const dense = await autoAnalyze(inputs);
 assert.equal(dense.goals.length, GOALS.length);
 assert.deepEqual(dense.unexamined.map(g => g.id), []);

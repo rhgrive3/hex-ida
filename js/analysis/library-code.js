@@ -5,6 +5,7 @@
  * known SDK / runtime / C++ standard library. Unnamed functions are never
  * classified (no guessing). User-renamed functions are never folded.
  */
+import { EMPTY_FIELDS } from '../fields.js';
 import { vendorsOf, vendorOf, classFromSymbol } from '../vendors.js';
 
 const STD_RE = /^_?(?:_ZN?K?St|_ZSt|_ZNKSt|__cxa_|__gxx_|__cxxabiv1|_Unwind_|__clang_|__ubsan_|__asan_)|^(?:std::|__cxxabiv1::|__gnu_cxx::|operator (?:new|delete)\b)/;
@@ -19,6 +20,15 @@ const EXTRA_CLASSES = [
 ];
 const YIELD_EVERY = 4096;
 const cache = new WeakMap();
+const retryAfter = new WeakMap();
+const analysisIds = new WeakMap();
+let nextAnalysisId = 1;
+function currentAnalysisId(app) {
+  const analysis = app?.v6Workbench?.getWasmAnalysis?.();
+  if (!analysis || typeof analysis !== 'object') return 0;
+  if (!analysisIds.has(analysis)) analysisIds.set(analysis, nextAnalysisId++);
+  return analysisIds.get(analysis);
+}
 
 export const LIBRARY_KIND_LABELS = Object.freeze({
   ads: ['広告 SDK', 'Ads SDK'],
@@ -93,7 +103,10 @@ function classifyAt(app, addr, learned) {
     return first;
   }
   try {
-    const cxxOwner = app?.v6Workbench?.getFunctionEnrichment?.(addr)?.cxxClass?.primaryOwner;
+    const bridge = app?.v6Workbench;
+    const cxxClass = typeof bridge?.getFunctionCxxClass === 'function'
+      ? bridge.getFunctionCxxClass(addr) : bridge?.getFunctionEnrichment?.(addr)?.cxxClass;
+    const cxxOwner = cxxClass?.primaryOwner;
     if (typeof cxxOwner === 'string' && cxxOwner) {
       const hit = classifyClassName(app, cxxOwner, learned);
       if (hit) return { ...hit, via: 'cxx-rtti' };
@@ -127,50 +140,144 @@ function abortError() {
   return error;
 }
 
+const inFlight = new WeakMap();
+
+function attachObserver(symbols, entry, signal) {
+  if (signal?.aborted) return Promise.reject(abortError());
+  entry.waiters += 1;
+  if (!signal) return entry.promise;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const detach = () => {
+      if (settled) return false;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      entry.waiters -= 1;
+      if (entry.waiters === 0) {
+        entry.cancelled = true;
+        if (inFlight.get(symbols) === entry) inFlight.delete(symbols);
+        if (entry.childController) entry.childController.abort();
+      }
+      return true;
+    };
+    const onAbort = () => {
+      if (detach()) reject(abortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    entry.promise.then(
+      (value) => { if (detach()) resolve(value); },
+      (err) => { if (detach()) reject(err); },
+    );
+  });
+}
+
 /**
- * Classify every function once per (symbols generation, fields).
+ * Classify every function once per (symbols generation, fields, cxxRtti, renameCount).
  * Result: { folded:Set<string>, byAddr:Map<string,info>, vendors:Map<string,number>, total, foldedCount }
  */
 export async function libraryIndexFor(app, { signal = null } = {}) {
   if (signal?.aborted) throw abortError();
   const symbols = app?.symbols;
-  const funcs = symbols?.funcs;
-  if (!symbols || !funcs || !Number.isSafeInteger(funcs.length)) return emptyIndex();
+  if (!symbols || !Number.isSafeInteger(symbols.funcs?.length)) return emptyIndex();
+  let ownerMetadataIncomplete = false;
+  if (symbols.restoredWithoutObjcOwners && app.fields === EMPTY_FIELDS
+      && typeof app.ensureObjcIndex === 'function'
+      && app.store?.get?.('regions')?.some(r => r?.size > 0n
+        && (r.section === '__objc_classlist' || r.section === '__objc_catlist'))) {
+    // A restored names stage may already be DONE. Its owner metadata is not
+    // in the symbol checkpoint: reconstruct it using the existing slice-
+    // scoped, cancellable single-flight producer, only on an Explorer query.
+    // Do not guess classifications from names while that evidence is pending.
+    if (!(retryAfter.get(symbols) > Date.now())) {
+      try {
+        await app.ensureObjcIndex({ priority:'background', signal });
+      } catch (error) {
+        if (error?.name === 'AbortError' || signal?.aborted || app.symbols !== symbols) throw abortError();
+        // A transient read error must not turn a partial library count into
+        // a final one or trigger a fresh metadata scan on every keypress.
+      }
+      if (signal?.aborted || app.symbols !== symbols) throw abortError();
+      if (app.fields === EMPTY_FIELDS) retryAfter.set(symbols, Date.now() + 5000);
+    }
+    ownerMetadataIncomplete = app.fields === EMPTY_FIELDS;
+  }
+  // Metadata recovery can replace funcs on the *same* SymbolIndex. Capture
+  // both the function sequence and its generation after the producer settles.
+  const funcs = symbols.funcs;
   const gen = symbols.gen ?? 0;
   const fields = app.fields || null;
   const cxxRtti = app?.v6Workbench?.getCxxRtti?.() || null;
+  const analysis = currentAnalysisId(app);
+  const renameCount = symbols.renames instanceof Map ? symbols.renames.size : 0;
+  const activeLength = funcs.length;
+  const key = { app, funcs, gen, fields, cxxRtti, analysis, renameCount, length: activeLength, ownerMetadataIncomplete };
+  const keyFields = Object.keys(key);
+  const matchesKey = (entry) => Boolean(
+    entry && keyFields.every((field) => entry[field] === key[field]),
+  );
+  const cached = cache.get(symbols);
+  if (matchesKey(cached)) return cached.index;
+
+  // Explorer and the sidebar share one classification for a snapshot. Each
+  // observer may cancel independently; changing file or slice invalidates it
+  // for all observers instead of returning a new file's results.
+  const active = inFlight.get(symbols);
+  if (matchesKey(active) && !active.cancelled) return attachObserver(symbols, active, signal);
   const isStale = () => (symbols.gen ?? 0) !== gen
     || (app.fields || null) !== fields
-    || (app?.v6Workbench?.getCxxRtti?.() || null) !== cxxRtti;
-  const cached = cache.get(symbols);
-  if (cached && cached.gen === gen && cached.fields === fields && cached.cxxRtti === cxxRtti) return cached.index;
-  const learned = learnedOf(app);
-  const folded = new Set();
-  const byAddr = new Map();
-  const vendors = new Map();
-  for (let i = 0; i < funcs.length; i++) {
-    if ((i % YIELD_EVERY) === 0 && i) {
-      if (signal?.aborted) throw abortError();
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      if (signal?.aborted) throw abortError();
-      if (isStale()) return libraryIndexFor(app, { signal });
+    || (app?.v6Workbench?.getCxxRtti?.() || null) !== cxxRtti
+    || currentAnalysisId(app) !== analysis
+    || (symbols.renames instanceof Map ? symbols.renames.size : 0) !== renameCount
+    || symbols.funcs !== funcs
+    || funcs.length !== activeLength;
+  const assertCurrent = () => {
+    if (app.symbols !== symbols || entry.cancelled) throw abortError();
+  };
+  const restart = () => {
+    entry.childController = new AbortController();
+    return libraryIndexFor(app, { signal: entry.childController.signal });
+  };
+
+  // Defer the producer so that even a synchronous short scan settles only
+  // after its entry is installed, and can reliably remove it in finally.
+  const entry = { ...key, promise: null, waiters: 0, cancelled: false, childController: null };
+  entry.promise = Promise.resolve().then(async () => {
+    try {
+      assertCurrent();
+      if (isStale()) return restart();
+      const learned = learnedOf(app);
+      const folded = new Set();
+      const byAddr = new Map();
+      const vendors = new Map();
+      for (let i = 0; i < activeLength; i++) {
+        if ((i % YIELD_EVERY) === 0 && i) {
+          assertCurrent();
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          assertCurrent();
+          if (isStale()) return restart();
+        }
+        const addr = toBig(funcs[i]);
+        if (addr == null) continue;
+        const info = classifyAt(app, addr, learned);
+        if (!info) continue;
+        const key = addr.toString();
+        byAddr.set(key, info);
+        if (isFoldable(info)) {
+          folded.add(key);
+          vendors.set(info.vendor, (vendors.get(info.vendor) || 0) + 1);
+        }
+      }
+      assertCurrent();
+      if (isStale()) return restart();
+      const index = { folded, byAddr, vendors, total: activeLength, foldedCount: folded.size, ownerMetadataIncomplete };
+      cache.set(symbols, { ...key, index });
+      return index;
+    } finally {
+      if (inFlight.get(symbols) === entry) inFlight.delete(symbols);
     }
-    const addr = toBig(funcs[i]);
-    if (addr == null) continue;
-    const info = classifyAt(app, addr, learned);
-    if (!info) continue;
-    const key = addr.toString();
-    byAddr.set(key, info);
-    if (isFoldable(info)) {
-      folded.add(key);
-      vendors.set(info.vendor, (vendors.get(info.vendor) || 0) + 1);
-    }
-  }
-  if (signal?.aborted) throw abortError();
-  if (isStale()) return libraryIndexFor(app, { signal });
-  const index = { folded, byAddr, vendors, total: funcs.length, foldedCount: folded.size };
-  cache.set(symbols, { gen, fields, cxxRtti, index });
-  return index;
+  });
+  inFlight.set(symbols, entry);
+  return attachObserver(symbols, entry, signal);
 }
 
 function emptyIndex() {
