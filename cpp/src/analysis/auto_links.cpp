@@ -21,6 +21,10 @@ bool valid(uint8_t* block, uint32_t bytes, uint32_t limit = 4194304) {
 #endif
 }
 
+// REG-LARGE-GAME-GRAPH (tests/wasm-large-callgraph.test.mjs). YWP has 319,499
+// functions. Same bound as CALL_GRAPH_NODE_LIMIT in wasm-suite.js.
+constexpr uint32_t kGraphNodes = 393216u;
+
 struct Interval { uint64_t start, end, prefix; };
 static_assert(sizeof(Interval) == 24);
 constexpr uint32_t kWindow = 8u;
@@ -217,7 +221,7 @@ int32_t hex_auto_merge_calls(uint8_t* block, uint32_t bytes, uint32_t nodes,
   const uint32_t marks = indexed ? 2*nodes : 0;
   const auto count = stream ? nodes : rows;
   const auto top_bytes = (kinds & 2u) ? count : 0u;
-  if (!valid(block, bytes, stream ? 8388608 : 4194304) || !nodes || nodes > 262144 ||
+  if (!valid(block, bytes, stream ? 8388608 : 4194304) || !nodes || nodes > kGraphNodes ||
       rows > 16384 || first > nodes || rows > nodes - first || !calls || calls > 65536 ||
       (!rows && (!stream || first != nodes)) || capacity > 98304 || kinds > 63 || (indexed && !resident) ||
       ((more || resident) && !stream)) return -1;
@@ -318,7 +322,7 @@ int32_t hex_auto_merge_calls(uint8_t* block, uint32_t bytes, uint32_t nodes,
 // same bounded scratch space (in-place heap sort).
 extern "C" HEX_WASM_EXPORT("hex_auto_nodes")
 int32_t hex_auto_nodes(uint64_t* nodes,uint32_t bytes,uint32_t n) {
-  if (!n || n > 262144 || bytes != 8*n || !valid(reinterpret_cast<uint8_t*>(nodes),bytes)) return -1;
+  if (!n || n > kGraphNodes || bytes != 8*n || !valid(reinterpret_cast<uint8_t*>(nodes),bytes)) return -1;
   bool sorted = true;
   for (uint32_t i = 1; i < n; ++i) if (nodes[i-1] > nodes[i]) { sorted = false; break; }
   if (!sorted) {
@@ -348,7 +352,7 @@ int32_t hex_auto_nodes(uint64_t* nodes,uint32_t bytes,uint32_t n) {
 // address rows. Map only addresses present in the normalized node list.
 extern "C" HEX_WASM_EXPORT("hex_auto_graph_targets")
 int32_t hex_auto_graph_targets(uint64_t* nodes,uint32_t bytes,uint32_t n,uint32_t m) {
-  if (!n || n > 262144 || m > 65536 || bytes != (n+m)*8 ||
+  if (!n || n > kGraphNodes || m > 65536 || bytes != (n+m)*8 ||
       !valid(reinterpret_cast<uint8_t*>(nodes),bytes)) return -1;
   for (uint32_t i = 0; i < m; ++i) {
     const auto value = nodes[n+i];

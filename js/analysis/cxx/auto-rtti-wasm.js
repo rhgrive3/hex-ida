@@ -55,14 +55,12 @@ export function nativeOwners(bases, mode, emit) {
 // address pairs and one byte of flags per function. Even a known
 // function may terminate its predecessor, so filtering stays native.
 function referenceInputs(source,opts,parse) {
-  const cap=262144;
-  let n=0, input=new Float64Array(2*Math.min(cap,source.length || 0));
+  let n=0, input=new Float64Array(2*(source.length || 0));
   let flags=new Uint8Array(input.length/2);
   const rows=typeof source[Symbol.iterator]==='function' ? source : Array.from(source);
   for (const f of rows) {
-    if (n===cap) autoWasmRequired('auto_vtable_ranges','range_limit');
     if (2*n===input.length) {
-      const count=Math.min(cap,Math.max(16,n*2));
+      const count=Math.max(16,n*2);
       const next=new Float64Array(2*count), bits=new Uint8Array(count);
       next.set(input); bits.set(flags); input=next; flags=bits;
     }
@@ -77,8 +75,27 @@ function referenceInputs(source,opts,parse) {
   return {input,flags,n};
 }
 
+// REG-LARGE-GAME-GRAPH (tests/wasm-large-callgraph.test.mjs). Planning takes
+// 32 bytes per function, so 262,144 fill the 8 MiB scratch and YWP's 319,499
+// failed the report. The native end of a range depends on the next start
+// only. Repeat that start as a known row, which ends its predecessor and is
+// never scanned itself.
+const RANGE_ROWS=262144;
+function referencePages(input,flags,n) {
+  if (n<=RANGE_ROWS) return [{input:input.subarray(0,2*n),flags:flags.subarray(0,n),n}];
+  for (let i=1;i<n;++i) if (!(input[2*i]>input[2*i-2])) autoWasmRequired('auto_vtable_ranges','range_order');
+  const pages=[];
+  for (let first=0;first<n;first+=RANGE_ROWS-1) {
+    const last=Math.min(n,first+RANGE_ROWS-1), count=Math.min(n,last+1)-first;
+    const bits=flags.slice(first,first+count);
+    if (last<n) bits[count-1]|=1;
+    pages.push({input:input.subarray(2*first,2*(first+count)),flags:bits,n:count});
+  }
+  return pages;
+}
+
 export function automaticReferences(opts,classes,tableMap,codeBytes,textVa,parse) {
-  const {n,input,flags}=referenceInputs(opts.functions || [],opts,parse);
+  const source=referenceInputs(opts.functions || [],opts,parse);
   if (tableMap.size>262144) autoWasmRequired('auto_vtable_ranges','range_limit');
   const addresses=BigUint64Array.from(tableMap.keys(),BigInt);
   const tableClasses=Array.from(tableMap.values(),group=>Array.isArray(group) ? Array.from(group) : group);
@@ -94,39 +111,41 @@ export function automaticReferences(opts,classes,tableMap,codeBytes,textVa,parse
       slotIndex:null,isShared:!!shared,sharedOwners:shared?sortedWords(Array.from(shared,i=>classes[i].className)):[],isVtableRef:true});
   });
   const v=addresses.length, limit=256*1024;
-  const bytes=Math.max(32*n,8*(n+36)+12*v+3*limit);
   const code=new Uint8Array(codeBytes.buffer,codeBytes.byteOffset,codeBytes.length);
   const byFunction=new Map();
-  let pages=0;
+  let pages=0, scannedFunctions=0;
   // REG-VTABLE-RESIDENT. Only native byte requests cross the boundary.
   // A provider or an owner callback must never run during this lease.
-  const scannedFunctions=!n ? 0 : requireAutoBatch('auto_vtable_ranges','hex_auto_vtable_refs',bytes,(run,buffer,ptr)=>{
-    new Float64Array(buffer,ptr,2*n).set(input.subarray(0,2*n));
-    new Uint8Array(buffer,ptr+16*n,n).set(flags.subarray(0,n));
-    if (run(ptr,bytes,textVa,n,v,0x80000000,code.length)!==0) return null;
-    const page=new Uint32Array(buffer,ptr+8*n,5);
-    new BigUint64Array(buffer,ptr+8*(n+36),v).set(addresses);
-    const base=ptr+8*(n+36)+12*v;
-    const data=new Uint8Array(buffer,base,limit);
-    const pairs=new Uint32Array(buffer,base+limit,limit/2);
-    while (page[4]) {
-      data.set(code.subarray(page[3],page[4]));
-      const used=run(ptr,bytes,textVa,n,v,0x80000001,code.length);
-      if (used<0 || used>limit/4) return null;
-      // Consume the page in place. The private class-ID snapshot has
-      // no provider callbacks and no view survives the next native call.
-      ++pages;
-      for (let i=0;i<2*used;i+=2) {
-        if (pairs[i+1]>=v) return null;
-        const fn=textVa+BigInt(pairs[i]), group=tableClasses[pairs[i+1]];
-        let ids=byFunction.get(fn);
-        if (!ids) byFunction.set(fn,ids=[]);
-        if (Array.isArray(group)) for (let j=0;j<group.length;++j) ids.push(group[j]);
-        else ids.push(group);
+  if (source.n) for (const {n,input,flags} of referencePages(source.input,source.flags,source.n)) {
+    const bytes=Math.max(32*n,8*(n+36)+12*v+3*limit);
+    scannedFunctions+=requireAutoBatch('auto_vtable_ranges','hex_auto_vtable_refs',bytes,(run,buffer,ptr)=>{
+      new Float64Array(buffer,ptr,2*n).set(input);
+      new Uint8Array(buffer,ptr+16*n,n).set(flags);
+      if (run(ptr,bytes,textVa,n,v,0x80000000,code.length)!==0) return null;
+      const page=new Uint32Array(buffer,ptr+8*n,5);
+      new BigUint64Array(buffer,ptr+8*(n+36),v).set(addresses);
+      const base=ptr+8*(n+36)+12*v;
+      const data=new Uint8Array(buffer,base,limit);
+      const pairs=new Uint32Array(buffer,base+limit,limit/2);
+      while (page[4]) {
+        data.set(code.subarray(page[3],page[4]));
+        const used=run(ptr,bytes,textVa,n,v,0x80000001,code.length);
+        if (used<0 || used>limit/4) return null;
+        // Consume the page in place. The private class-ID snapshot has
+        // no provider callbacks and no view survives the next native call.
+        ++pages;
+        for (let i=0;i<2*used;i+=2) {
+          if (pairs[i+1]>=v) return null;
+          const fn=textVa+BigInt(pairs[i]), group=tableClasses[pairs[i+1]];
+          let ids=byFunction.get(fn);
+          if (!ids) byFunction.set(fn,ids=[]);
+          if (Array.isArray(group)) for (let j=0;j<group.length;++j) ids.push(group[j]);
+          else ids.push(group);
+        }
       }
-    }
-    return page[0];
-  });
+      return page[0];
+    });
+  }
   for (let i=0;i<pages;++i) recordWasmCall('auto_vtable_refs');
   for (const [fn,ids] of byFunction) owners.add(fn,ids.length,put => {
     for (const id of ids) put(id,0,0);
