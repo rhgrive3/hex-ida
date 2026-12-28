@@ -10,6 +10,7 @@ import { debugLayoutsWasm } from '../decompiler/ida-batch-wasm.js';
 import { cStringLiteral } from '../decompiler/string-literals.js';
 import { nameDataSlots } from '../decompiler/data-slots.js';
 import { h, uiButton, plainTextInput } from './primitives.js';
+import { createDeclarationFold } from './pseudocode-decl-fold.js';
 import { WIDE_WINDOW } from './window-size.js';
 
 const EMPTY = Object.freeze([]);
@@ -24,8 +25,6 @@ function safeBigInt(value) {
   }
   return null;
 }
-
-import { createDeclarationFold } from './pseudocode-decl-fold.js';
 
 /*
  * Display-only C highlighting. Each token is a child span of its line, so the
@@ -526,28 +525,39 @@ export function findSignatureLineIndex(rawLines) {
   return -1;
 }
 
-// #10215 (tests/ui/pseudocode-light-view.test.mjs): a visible static
-// sub_710 helper can precede int target(void). Keep the note and locals
-// fold on the tagged target even when the helper is the first visible row.
 function displaySignatureIndex(lines, firstVisible) {
   const tagged = lines.findIndex(line => line.kind === 'sig');
   if (tagged >= 0 && lineTextOf(lines[tagged]).trim() !== '{') return tagged;
 
   // #10201, sub_10056AB64 (tests/ui/pseudocode-first-view.browser.mjs):
-  // the bridge tags the brace after a comment-prefixed header. An
-  // untagged Objective-C method can follow a visible C helper too.
-  const headerAt = i => scanBracesOutsideStrings(lineTextOf(lines[i]), false).code;
-  const hasBody = (i, header) => header.endsWith('{') || lineTextOf(lines[i + 1]).trim() === '{';
+  // the bridge tags the brace after a comment-prefixed header.
   const candidate = tagged >= 0 ? tagged - 1 : firstVisible;
   if (candidate < firstVisible) return -1;
-  const header = headerAt(candidate);
-  if (tagged < 0 && /^static\b/.test(header)) {
-    const method = lines.findIndex((line, i) => i > candidate && !line?.indent
-      && /^\s*[+-]\s*(?:\(|\[)/.test(lineTextOf(line)) && hasBody(i, headerAt(i)));
-    if (method >= 0) return method;
+
+  // #10215 (tests/ui/pseudocode-light-view.test.mjs): an untagged static
+  // sub_710 can stand alone or precede int target(void) or an ObjC method.
+  // Keep it as a fallback until another top-level definition appears.
+  let fallback = -1;
+  let depth = 0;
+  let inComment = false;
+  for (let i = candidate; i < lines.length; i++) {
+    const scanned = scanBracesOutsideStrings(lineTextOf(lines[i]), inComment);
+    inComment = scanned.inBlockComment;
+    const topLevel = depth === 0;
+    depth = Math.max(0, depth + scanned.delta);
+    if (!topLevel) continue;
+
+    const header = withoutLeadingAttrs(scanned.code);
+    const isStatic = /^static\b/.test(header);
+    const hasBody = header.endsWith('{') || lineTextOf(lines[i + 1]).trim() === '{';
+    const isHeader = hasBody && /\(|^[+-]\s*\[/.test(header)
+      && !/^(?:#|(?:if|while|for|switch)\b)/.test(header) && !header.includes('=');
+    if (i === candidate && (tagged >= 0 || !isStatic)) return isHeader ? i : -1;
+    if (!isHeader) continue;
+    if (!isStatic) return i;
+    fallback = i;
   }
-  return hasBody(candidate, header) && /\(|^[+-]\s*\[/.test(header) && !/^(?:if|while|for|switch)\b/.test(header)
-    ? candidate : -1;
+  return fallback;
 }
 
 export function preludeLength(lines) {

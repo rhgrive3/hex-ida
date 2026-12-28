@@ -497,6 +497,7 @@ test('#10215 a visible helper cannot take the target function comment or locals 
       [{ kind: 'sig', text: 'int target(void)' }, { kind: 'ctrl', text: '{' }],
       [{ kind: 'decl', text: '/* unresolved GP/FP return */ int target(void)' }, { kind: 'sig', text: '{' }],
       [{ kind: 'stmt', text: '- (BOOL)openURL:(NSURL *)url' }, { kind: 'ctrl', text: '{' }],
+      [{ kind: 'stmt', text: 'int target(void)' }, { kind: 'ctrl', text: '{' }],
     ]) {
       const lines = [...helper, header, brace, ...locals, { kind: 'stmt', text: 'return sub_710();' }, { kind: 'ctrl', text: '}' }];
       const view = createDecompilerProvenanceView({ value: { lines } }, {
@@ -509,6 +510,33 @@ test('#10215 a visible helper cannot take the target function comment or locals 
       const group = code.querySelector('.ui-local-decls');
       assert.equal(group.hidden, true);
       assert.deepEqual(group.children.map(row => row.textContent.trim()), locals.map(line => line.text));
+      view.destroy();
+    }
+  } finally { restore(); }
+});
+
+test('#10215 untagged static C keeps its own note and locals unless a later definition follows', () => {
+  const restore = installFakeDom();
+  try {
+    const locals = Array.from({ length: 10 }, (_, i) => ({ kind: 'decl', indent: 1, text: `int temp_${i};` }));
+    const body = [
+      ...locals,
+      ...['puts("}");', '/* }', 'int fake(void) {', '*/', 'if (ready()) {', 'return 1;', '}', 'return 0;', '}']
+        .map(text => ({ kind: 'stmt', text })),
+    ];
+    const helper = [{ kind: 'stmt', text: 'static int helper(void) {' }, ...body];
+    const target = [{ kind: 'stmt', text: 'static int target(void) {' }, ...body];
+    for (const prefix of [[], helper]) {
+      const view = createDecompilerProvenanceView({ value: { lines: [...prefix, ...target] } }, {
+        cleanView: false, idaStyle: false, lineNotes: false, functionComment: 'Target note',
+      });
+      const { code } = view;
+      assert.deepEqual(code.querySelectorAll('.is-sig').map(row => row.textContent.trim()), [target[0].text]);
+      assert.ok(code.textContent.includes('// Target note\n' + target[0].text));
+      const group = code.querySelector('.ui-local-decls');
+      assert.equal(group.hidden, true);
+      assert.equal(group.children.length, locals.length);
+      assert.ok(code.children.indexOf(group) > code.children.indexOf(code.querySelector('.is-sig')));
       view.destroy();
     }
   } finally { restore(); }
