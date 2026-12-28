@@ -133,6 +133,7 @@ export class CodeViewer {
     this.symbols = EMPTY_INDEX;
     this.bookmarks = null;
     this.commentFor = null;
+    this.slotCommentsFor = null;
     this.patchFor = null;
     this.onReselect = opts.onReselect || null;
     this.onFollowRow = opts.onFollowRow || null;
@@ -1430,6 +1431,7 @@ export class CodeViewer {
     this._ensurePool(rowCount);
     const frameArch = this.architectureId();
     const frameIsVarAsm = this.isVariableAsm();
+    this._compactSlots = canvasWidth < 640;
     this._frameArch = frameArch;
     this._frameIsVarAsm = frameIsVarAsm;
     try {
@@ -1486,6 +1488,8 @@ export class CodeViewer {
   _renderFixed(startRow,endRow) {
     if(startRow>=endRow)return;
     const wantAsm=this.wantAsm();
+    this._slotComments = wantAsm && this.slotCommentsFor && supportsBeginnerInstructionNotes(this._frameArch)
+      ? this.slotCommentsFor(this.rowAddress(startRow), this.rowAddress(this._rowPlus(endRow,-1)) + 4n) : null;
     const big=typeof startRow==='bigint';
     const globalBase=big?this.pageRow+BigInt(this.baseRow):0;
     const firstChunk=big?Number(startRow/BigInt(CHUNK_ROWS)):Math.floor(startRow/CHUNK_ROWS);
@@ -1552,7 +1556,13 @@ export class CodeViewer {
     if(this.mode==='asm'){if(el._mn!==mn){el._m.textContent=mn;el._mn=mn;}this._setOps(el,ops,mn);}else if(el._mn!==''){el._m.textContent='';el._mn='';this._setOps(el,'','');}
     const isFnStart=address!=null&&this.symbols.functionCount>0&&this.symbols.isFunctionStart(address);const blk=this.mode==='asm'&&row>=0?this.blockAt(row):null;
     const rawComment=address!=null&&this.commentFor?this.commentFor(address):null;
-    const userComment=(typeof rawComment==='string'&&rawComment.trim()?'// '+rawComment.trim():'')+(patchWas?(rawComment&&String(rawComment).trim()?'  ':'')+patchWas:'');
+    const slot = !patch && fixedCtx && this.mode === 'asm' && this._slotComments?.get(String(address));
+    const comment = typeof rawComment === 'string' ? rawComment.trim() : '';
+    const annotation = slot ? (comment ? comment + ' · ' + slot : slot) : comment;
+    // Keep the name itself in view on phones. The selection inspector
+    // still receives the complete note and any annotation written by the user.
+    const compact = slot && !comment && this._compactSlots ? slot.slice(slot.indexOf(' ') + 1) : null;
+    const userComment=(annotation?'// '+annotation:'')+(patchWas?(comment?'  ':'')+patchWas:'');
     const inlineFn=this.showNotes&&!this._notesLayout&&this.mode==='asm'&&isFnStart?(prettyName(this.symbols.nameAt(address))||''):'';
     if(this._notesLayout&&this.mode==='asm'){
       const fnName=isFnStart?(prettyName(this.symbols.nameAt(address))||''):'';if(el._fn!==fnName){el._f.textContent=fnName?fnName:'';el._fn=fnName;}
@@ -1562,16 +1572,18 @@ export class CodeViewer {
         if (fixedCtx) note = this._cachedNoteFor(row, arch, address, mn, ops, fixedCtx);
         else if (isVarAsm) note = variableInstructionNote(arch, this.variableRows[row]?.decoded);
       }
-      if (el._note !== note) { el._nt.nodeValue = note; el._note = note; }
+      if (el._note !== note || el._compact !== compact) { el._nt.nodeValue = compact || note; el._note = note; }
     }else if((userComment||inlineFn)&&this.mode==='asm'){
       if(el._fn!==inlineFn){el._f.textContent=inlineFn?inlineFn:'';el._fn=inlineFn;}
       if(el._sblkName!==''){el._bt.textContent='';el._sblkName='';}
-      if(el._note!==userComment){el._nt.nodeValue=userComment;el._note=userComment;}
+      if(el._note!==userComment||el._compact!==compact){el._nt.nodeValue=compact||userComment;el._note=userComment;}
     }else if(el._note!==''||el._fn!==''||el._sblkName!==''){el._nt.nodeValue='';el._note='';el._f.textContent='';el._fn='';el._bt.textContent='';el._sblkName='';}
     let cls='row';if(this.mode==='asm'){const k=mnemonicClass(mn);if(k)cls+=' '+k;if(!mn||mn==='…')cls+=' pending';const cg=instructionCategory(arch,mn);if(cg)cls+=' cat-'+cg;if(isFnStart)cls+=' fnstart';if(blk)cls+=' sblk sblk-'+blk.pos+' sblk-lv-'+blk.level;}else if(!bytes?.length)cls+=' pending';
     if(patch)cls+=' patched'+(patch.first?' patched-first':'');
     if(address!=null&&this.bookmarks?.has?.(address))cls+=' bookmarked';
     if((userComment||inlineFn)&&this.mode==='asm')cls+=' has-comment';
+    el._compact = compact;
+    if (slot) cls+=' has-slot-comment';
     if(row>=0&&row>=this._selLo&&row<=this._selHi){cls+=' sel';if(sameRow(this._selLo,this._selHi))cls+=' sel-one';else{if(sameRow(row,this._selLo))cls+=' sel-first';if(sameRow(row,this._selHi))cls+=' sel-last';}}if(row>=0&&sameRow(row,this.markedRow))cls+=' hit';if(el._cls!==cls){el.className=cls;el._cls=cls;}
   }
 

@@ -265,6 +265,30 @@ test('candidate sheet separates field evidence from navigable function candidate
   await sheet.getByText('Strongest answer', {exact:true}).waitFor();
   assert.doesNotMatch(await sheet.innerText(), /Static evidence|40 ranked/);
 
+  // REG-ANSWER-LABEL: a direct answer may come from a group of weak
+  // matches. Only its address can inherit the verdict or resolved name.
+  sheet = await show({kind:'function', verdict:'likely', top:{addr:0x20n,name:'old_label'}}, [
+    {addr:0x10n,reasons:[owner]}, {addr:'0x20',reasons:[owner]},
+  ]);
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  assert.match(await sheet.locator('.answer-summary .fn-name').innerText(), /Display::render/);
+  assert.match(await sheet.locator('li.tappable').first().innerText(), /Likely Display::render/);
+  assert.doesNotMatch(await sheet.innerText(), /Unverified Display::render|old_label/);
+  await sheet.locator('summary').click();
+  assert.match(await sheet.innerText(), /Unverified sub_10/);
+  const refs = Array.from({length:15}, (_, i) => ({
+    addr:0x100981140n + BigInt(i * 16), reasons:[{code:'string-ref',text:'ガチャ'}],
+  }));
+  sheet = await show({kind:'function', verdict:'likely', top:refs[0]}, refs, 'ja');
+  await sheet.locator('.inv-candidate-count').waitFor();
+  assert.match(await sheet.locator('.answer-summary .hint').innerText(), /^可能性が高い/);
+  assert.match(await sheet.locator('li.tappable').first().innerText(), /可能性が高い sub_100981140/);
+  assert.match(await sheet.locator('.inv-candidate-count').innerText(), /一覧 15 件/);
+  sheet = await show({kind:'location', verdict:'likely', top:{kind:'location', offset:8n, functions:[{addr:0x20n}]}},
+    [{addr:0x20n,reasons:[owner]}]);
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  assert.match(await sheet.locator('li.tappable').first().innerText(), /Unverified Display::render/);
+
   // REG-GOAL-CURSOR: continuing a manual goal opened with a partial
   // automatic index must keep its WASM cursor. Later goals reuse the result.
   await page.evaluate(async () => {

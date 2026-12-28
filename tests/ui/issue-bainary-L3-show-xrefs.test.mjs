@@ -419,3 +419,37 @@ test('REG-MACHO-DATA-XREF opens a data pointer as data without borrowing a funct
     assert.equal(visit.options.functionStart, undefined);
   } finally { dom.restore(); }
 });
+
+test('REG-OBJC-IMP-XREF opens the implementation field as data and never labels it as a caller', async () => {
+  const dom = setupMockDom();
+  try {
+    const { showXrefs } = await import('../../js/ui/panels/navigation.js');
+    const site = 0x102304698n;
+    let visit;
+    const app = {
+      backend:{gen:1},
+      symbols:{ functionAt:() => ({start:0x1000772f0n}), nameAt:() => 'wrongCaller' },
+      goToAddress(addr, options) { visit = {addr,options}; },
+      analysisQueries:{
+        async snapshot() { return {snapshotId:'s'}; },
+        async xrefs() {
+          return {snapshotId:'s',completeness:'complete',
+            value:[{kind:'objc-method',site,name:'-[Demo viewDidLoad]'}],
+            page:{offset:0,limit:400,returned:1,total:1,next:null}};
+        },
+      },
+    };
+    showXrefs(app,0x1005b1c70n);
+    await flush();
+    const row = dom.body.querySelector('.list').children[0];
+    assert.match(row.textContent,/102304698/);
+    assert.match(row.textContent,/viewDidLoad/);
+    assert.match(row.textContent,/メソッド表|method table/);
+    assert.doesNotMatch(row.textContent,/wrongCaller/);
+    row.click();
+    await flush();
+    assert.equal(visit.addr,site);
+    assert.equal(visit.options.preferPseudocode,false);
+    assert.equal(visit.options.functionStart,undefined);
+  } finally { dom.restore(); }
+});

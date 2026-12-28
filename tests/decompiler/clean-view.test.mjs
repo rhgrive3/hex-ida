@@ -996,3 +996,42 @@ test('#10212 ARC pruning rejects alternate C tokens and raw strings', () => {
     assert.ok(result.code.includes(decl), result.code);
   }
 });
+
+test('REG-OBJC-STUB-HOLES native selector holes are distinct from unknown argument values', () => {
+  const code = [
+    'extern volatile uint64_t __unknown_gp; // unresolved argument at each use',
+    'v2 = _objc_msgSend$parse:(v1, __unknown_gp, x2 /* unresolved X8 indirect result */);',
+    'v3 = _objc_msgSend$place:at:(v2, __unknown_gp, x2 /* unresolved stack arguments */);',
+    'v4 = _objc_msgSend$initWithRect:(v2);',
+    'v5 = helper(v2, __unknown_gp, x2);',
+  ];
+  for (const _engine of ['wasm', 'js']) {
+    const { lines } = formatCleanViewLines(code, { _engine });
+    assert.equal(lines[1], 'v2 = [v1 parse:x2] /* unresolved X8 indirect result */;');
+    assert.equal(lines[2], 'v3 = [v2 place:? at:x2] /* unresolved stack arguments */;');
+    assert.equal(lines[3], 'v4 = [v2 initWithRect:?];');
+    assert.equal(lines[4], code[4]);
+    const ordinary = formatCleanViewLines(code.slice(1), { _engine });
+    assert.match(ordinary.lines[0], /__unknown_gp/);
+  }
+});
+
+test('PR10228 nested native stubs keep unknown values and every ABI diagnostic', () => {
+  const decl = 'extern volatile uint64_t __unknown_gp; // unresolved argument at each use';
+  const simd = ' /* unresolved SIMD argument */';
+  const all = ' /* unresolved X8 indirect result */' + simd + ' /* unresolved stack arguments */';
+  const nested = '_objc_msgSend$bar:(_objc_msgSend$initWithRect:(v2), 1);';
+  for (const _engine of ['js', 'wasm']) {
+    const { lines } = formatCleanViewLines([
+      decl, nested,
+      'v1 = _objc_msgSend$parse:(v1, __unknown_gp, x2' + all + ');',
+      'v2 = _objc_msgSend$parse:(v1, __unknown_gp, x2' + simd + ');',
+      'v3 = _objc_msgSend$bar:(a, _objc_msgSend$parse:(b, __unknown_gp, x2' + all + '));',
+    ], { _engine });
+    assert.equal(lines[1], '[[v2 initWithRect:?] bar:1];', _engine);
+    assert.equal(lines[2], 'v1 = [v1 parse:x2]' + all + ';', _engine);
+    assert.equal(lines[3], 'v2 = [v1 parse:x2]' + simd + ';', _engine);
+    assert.equal(lines[4], 'v3 = [a bar:[b parse:x2]' + all + '];', _engine);
+    assert.equal(formatCleanViewLines([nested], { _engine }).lines[0], '[[v2 initWithRect:nil] bar:1];');
+  }
+});
