@@ -1255,6 +1255,24 @@ async function reviewRegressions() {
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert.equal(await page.locator('.nt-title-name').textContent(), 'second.raw');
   });
+  await check('REG-X86-PATCH-MARKS: a byte in add does not mark the preceding two-byte mov', async () => {
+    const { makeElf64Fixture } = await import('../universal-binary.mjs');
+    const elf = makeElf64Fixture();
+    elf.set([0x89, 0xf8, 0x01, 0xf0, 0xc3], 0x100); // mov eax,edi; add eax,esi; ret
+    new DataView(elf.buffer).setBigUint64(0x1a0, 5n, true);
+    await page.evaluate(async bytes => {
+      const app = window.__app;
+      await app.openFile(new File([new Uint8Array(bytes)], 'patch-width.elf'));
+      await app.symbolsReady;
+      await app.analysisResumeReady;
+      app.patches.add(0x103n, [0xf0], [0xf0], { addr:0x401003n });
+      app.store.set({ patches:app.patches.size });
+    }, [...elf]);
+    await go(page, '/function/' + 0x401000 + '/pseudocode');
+    await page.locator('.ui-asm-row.patched').first().waitFor();
+    assert.deepEqual(await page.locator('.ui-asm-row.patched').evaluateAll(rows =>
+      rows.map(row => BigInt(row.dataset.address))), [0x401002n]);
+  });
   await close();
 }
 

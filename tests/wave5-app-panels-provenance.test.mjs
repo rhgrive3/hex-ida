@@ -673,7 +673,7 @@ function rawSession(hash = 'a'.repeat(64)) {
   app.viewer = { topAddress: () => 0n, setMode() {} };
   app.updateChrome = app.updateModeUI = app.selectRegion = app.syncSymbolsStore = () => {};
   app.deltaSession = { save: async () => true };
-  // #10208 / #10214: imports require attached notes and invalidate undo.
+  // #10208 / #10214: replacing edits requires attached notes and invalidates undo.
   app.notes = new NoteStore('raw-test', [], { memoryOnly: true });
   app._undoStack = [];
   app._redoStack = [];
@@ -860,3 +860,23 @@ for (const outcome of ['quota', 'edit', 'switch', 'commit']) {
     if (outcome === 'switch') assert.equal(app.notes.names.size, 0);
   });
 }
+
+test('REG-DEVICE-RAW-IDENTITY: before notes attach only a matching decoder choice applies', async () => {
+  const source = rawSession();
+  source.setRawArchitecture('arm64');
+  const app = rawSession();
+  app.notes = EMPTY_NOTES;
+  app._undoStack.push({ kind:'rename' });
+  const ready = app._deltaReadyEpoch;
+  const { json } = source.exportDeltaJson();
+  assert.equal((await app.importDeltaJson(json)).ok, true);
+  assert.equal(app.store.get('architecture'), 'arm64');
+  assert.equal(app._undoStack.length, 1);
+  assert.equal(app._deltaReadyEpoch, ready);
+  source.notes.names.set('4', 'incoming');
+  assert.equal((await app.importDeltaJson(source.exportDeltaJson().json)).error, 'notes-unavailable');
+  const other = rawSession('b'.repeat(64));
+  other.notes = EMPTY_NOTES;
+  assert.equal((await other.importDeltaJson(json, {allowMismatch:true})).hashMismatch, true);
+  assert.equal(other.store.get('architecture'), 'unknown');
+});

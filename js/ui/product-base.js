@@ -3691,10 +3691,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     badge.title = patchRanges.map(range => addressText(range.start)).join(', ');
     active.append(badge);
   };
-  const isPatched = (address) => {
+  const overlapsPatch = (address, width) => {
     const at = safeNonNegativeBigInt(address);
-    return at != null && patchRanges.some(range => range.start < at + 4n && range.end > at);
+    return at != null && patchRanges.some(range => range.start < at + width && range.end > at);
   };
+  const isPatched = address => overlapsPatch(address, 4n);
   if (showPatchStatus) syncPatchStatus();
   const disposeProvenanceView = () => {
     activeAssemblyPane?.destroy();
@@ -4789,6 +4790,18 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
            (css/theme.css decides). Put away, it leaves a narrow strip that
            brings it back; the toolbar and the tabs keep one 'Assembly' only. */
         let assemblyPane = null;
+        // REG-X86-PATCH-MARKS (tests/ui/workbench-columns.browser.mjs):
+        // +3 belongs to the second two-byte instruction. Share the decoded
+        // widths between the two views, including when the pane is closed.
+        let patchedRows = null;
+        let isInstructionPatched = isPatched;
+        if (currentArch === 'x86_64' && patchRanges.length) {
+          try { patchedRows = await loadX86Assembly(app.analysisQueries, addr, localSignal); }
+          catch { recordFallback('product-base:x86-patch-widths'); }
+          if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
+          const widths = new Map((patchedRows || []).map(row => [row.address, row.size || row.raw?.rawBytes?.length]));
+          isInstructionPatched = address => overlapsPatch(address, BigInt(widths.get(address) || 1));
+        }
         // The instruction the reader pressed in the pane; its line answers it.
         let askedFromAssembly = null;
         const assemblyStrip = uiButton(text('アセンブリ', 'Assembly'), { cls: 'ui-asm-strip', ariaLabel: text('アセンブリを横に表示', 'Assembly beside the code'), onClick: () => setAssemblyShown(true) });
@@ -4797,9 +4810,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         // `class NSString` for an instruction that loads that class reference.
         let slotComments = new Map();
         const makeAssemblyPane = () => createAssemblyPane({
-          isPatched,
+          isPatched: isInstructionPatched,
           text,
           load: async () => {
+            if (patchedRows) return patchedRows;
             if (currentArch === 'x86_64') {
               return loadX86Assembly(app.analysisQueries, addr, localSignal);
             }
@@ -4908,7 +4922,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         setAssemblyShown(app.prefs?.sideAssembly !== false, { remember: false });
         const provenanceView = createDecompilerProvenanceView(res, {
           dwarf: dwarfDisplayOptions(app, addr),
-          isPatched: patchRanges.length ? isPatched : null,
+          isPatched: patchRanges.length ? isInstructionPatched : null,
           onRowsRendered: () => findBarRef?.refresh(),
           prepareLineHighlights,
           text, signal:routeSignal, stringAt, dataSlots,

@@ -4087,7 +4087,27 @@ export class App {
     const epoch = this.backend.gen;
     const slice = this.store.get('sliceIndex');
     const notes = this.notes;
-    if (!notes?.id || notes === EMPTY_NOTES) return { ok: false, error: 'notes-unavailable' };
+    // REG-DEVICE-RAW-IMPORT (workbench-columns.browser): only an explicit
+    // import for these bytes may override a choice made while loading.
+    const replaceRawChoice = Boolean(expectedSha256 && parsed.record.fingerprint?.sha256 === expectedSha256);
+    const imported = {
+      ok: true,
+      hashMismatch: parsed.hashMismatch,
+      error: null,
+      record: parsed.record,
+      savedCount: parsed.record.savedCount,
+    };
+    if (!notes?.id || notes === EMPTY_NOTES) {
+      // REG-DEVICE-RAW-IDENTITY (tests/wave5-app-panels-provenance.test.mjs):
+      // a decoder-only export can be opened before notes attach. Change
+      // only the view, leaving pending edits, readiness and history intact.
+      const resume = parsed.record.resume;
+      if (!isRawFile(info) || !resume.rawArchitecture || parsed.record.savedCount !== 0) {
+        return { ok: false, error: 'notes-unavailable' };
+      }
+      if (replaceRawChoice) this.setRawArchitecture(resume.rawArchitecture, { mode: resume.displayMode });
+      return imported;
+    }
     // #2622 (tests/issue-2622-startup-module-graph.mjs): load the preview
     // only on import. A file switch while loading must invalidate the request.
     const { deltaReplacementSummary } = await import('./cache/delta-replacement.js');
@@ -4109,10 +4129,7 @@ export class App {
     }
     const publish = (notesPersisted) => {
       if (!this._applyDeltaRecord(parsed.record, {
-        restoreNavigation: true, notesPersisted,
-        // REG-DEVICE-RAW-IMPORT (workbench-columns.browser): only an explicit
-        // import for these bytes may override a choice made while loading.
-        replaceRawChoice: Boolean(expectedSha256 && parsed.record.fingerprint?.sha256 === expectedSha256),
+        restoreNavigation: true, notesPersisted, replaceRawChoice,
       })) return false;
       this._deltaReadyEpoch = epoch;
       this._deltaReadySlice = slice;
@@ -4139,13 +4156,7 @@ export class App {
     this.viewer?.setSymbols?.(this.symbols);
     this.syncSymbolsStore();
     this.updateChrome?.();
-    return {
-      ok: true,
-      hashMismatch: parsed.hashMismatch,
-      error: null,
-      record: parsed.record,
-      savedCount: parsed.record.savedCount,
-    };
+    return imported;
   }
 
   async resetDeltaSession() {
