@@ -543,6 +543,48 @@ test('T1-B5 compose displacements, reject unsupported scales and preserve uninde
   assert.equal(rows.displaced, undefined);
 });
 
+test('#10229/5077962409 reload of X0 prepares the same ordinary call as a temporary', async () => {
+  const { rank } = await scan(p => {
+    show(p, 48).fn('leaf', change(0, 48), op.ret);
+    const caller = (name, ...reload) => p.fn(name, op.subSp(64), op.str(0, 31, 16), op.bl('helper'),
+      reload, op.bl('leaf'), op.addSp(64), op.ret);
+    caller('direct', op.ldr(0, 31, 16));
+    caller('temporary', op.ldr(8, 31, 16), op.mov(0, 8));
+    caller('missing');
+    caller('otherSlot', op.ldr(0, 31, 24));
+  });
+  const rows = await rank('score');
+  assert.ok(rows.temporary?.delegated);
+  assert.equal(rows.direct?.points, rows.temporary.points);
+  assert.equal(rows.missing, undefined);
+  assert.equal(rows.otherSlot, undefined);
+});
+
+test('#10229/5077962425 constant scaled index selects the effective field', async () => {
+  for (const off of [48, 52]) {
+    const { writes, rank } = await scan(p => show(p, off)
+      .fn('leaf', op.add(8, 0, 48), op.movw(3, 1), 0xb8637909, add(9, 9, 2), 0xb8237909, op.ret));
+    assert.equal(writes.leaf.off, 52);
+    assert.equal(writes.leaf.mod & 3, 1);
+    assert.equal(!!(await rank('score')).leaf, off === 52);
+  }
+});
+
+test('#10229/5077962433 a dynamic X2 index preserves the X0 subobject displacement', async () => {
+  for (const off of [48, 64, 80]) {
+    const { rank } = await scan(p => show(p, off)
+      .fn('leaf', 0x8b020808, change(8, 48), op.ret) // add x8,x0,x2,lsl #2
+      .fn('part', op.add(0, 0, 16), tail('leaf'))
+      .fn('outer', op.add(0, 0, 16), tail('part'))
+      .fn('other', 0x8b020868, change(8, 48), op.ret) // add x8,x3,x2,lsl #2
+      .fn('unproven', op.add(0, 0, 16), tail('other')));
+    const rows = await rank('score');
+    assert.equal(!!rows.part, off === 64);
+    assert.equal(!!rows.outer, off === 80);
+    assert.equal(rows.unproven, undefined);
+  }
+});
+
 test('T1-B5 register-offset loads and stores specialize the same way as shifted ADD', async () => {
   for (const option of [2, 3, 6, 7]) {
     const { rank } = await scan(p => show(p, 52)

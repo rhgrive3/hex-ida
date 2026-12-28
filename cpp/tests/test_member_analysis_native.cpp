@@ -57,6 +57,47 @@ void unknown_index() {
   }
 }
 
+// #10229/5077962425: use the scanner's actual register-offset decoder.
+// MOV W3,#1; LDR/STR W9,[X8,X3,LSL #2] updates +52 relative to X0.
+// An inadmissible displacement must produce no write, even at +48.
+void constant_index() {
+  constexpr U out = 104;
+  Buffer b(out + 16 * 48 + 16384 * 4 + 1024 * 1024);
+  U* d = b.data();
+  d[0] = d[17] = 6; d[2] = 1; d[5] = 16;
+  d[20] = 0x9100c008; // ADD X8,X0,#48
+  d[23] = 0x0b020129; // ADD W9,W9,W2
+  d[25] = 0xd65f03c0;
+  auto check = [&](U mov, U option, bool scaled, int expected) {
+    const U mode = (option << 13) | (U(scaled) << 12);
+    d[21] = mov; d[22] = 0xb8630909 | mode; d[24] = 0xb8230909 | mode;
+    const int n = hex_member_scan(d, b.size, 0);
+    assert(n >= 0 && d[10] == 1 && !d[11]);
+    int writes = 0;
+    for (int i = 0; i < n; ++i) {
+      const auto* row = b.bytes() + out + i * 48;
+      if (row[8] != 1) continue;
+      V place;
+      std::memcpy(&place, row + 16, sizeof(place));
+      assert(expected >= 0 && place == U(expected));
+      assert((row[10] & 3) == 1 && row[11] == 0 && row[32] == 1);
+      ++writes;
+    }
+    assert(writes == (expected >= 0));
+  };
+  for (U option : {2u, 3u, 6u, 7u}) {
+    check(0x52800023, option, true, 52);
+    check(0x52800023, option, false, 49);
+    check(0x52800003, option, true, 48);
+    check(0x12800003, option, true, option == 6 ? 44 : -1); // W3 = 0xffffffff
+    check(0x92800003, option, true, option >= 6 ? 44 : -1); // X3 = -1
+    check(0xd2e80003, option, true, (option & 1) ? -1 : 48); // X3 = 1<<62
+  }
+  check(0x12800163, 6, true, 0);  // SXTW(-12) * 4
+  check(0x12800183, 6, true, -1); // SXTW(-13) * 4
+  check(0xd2f00003, 7, true, -1); // INT64_MIN
+}
+
 void scanner() {
   // REG-FLOAT-CONVERT (#10227): keep the arithmetic classification
   // through SCVTF, FADD and FCVTZS without reusing the old index bits.
@@ -269,6 +310,7 @@ void ranking() {
 int main() {
   scanner();
   unknown_index();
+  constant_index();
   forwarding();
   texts();
   context_and_caller();

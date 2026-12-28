@@ -291,6 +291,13 @@ struct Scanner {
     const auto& x = work.nodes[n];
     return x.kind == ArgumentNode && x.off < kParameters ? U(x.off) + 1 : 0;
   }
+  // #10229/5077962433 (tests/pinpoint-3d-generic.test.mjs): for
+  // [X0 + X2*4 + 48] it is the array base, not the index, that receives
+  // the caller's X0 displacement. Never follow through a pointer load.
+  U base_parameter(U n) const {
+    const auto& x = work.nodes[n];
+    return parameter(x.kind == ElemNode ? x.parent : n);
+  }
   // The callee's argument k holds this object. member_rank.cpp carries the
   // global pointer over these edges: earn(player, n) uses [x0,#0x38].
   void passed(U site, V target) {
@@ -1038,6 +1045,24 @@ struct Scanner {
     return old;
   }
 
+  // #10229/5077962425 (test_member_analysis_native.cpp: constant_index):
+  // [X0+48, X3, LSL #2] with X3=1 is field 52, not an unknown index
+  // at 48. The decoder admits UXTW, LSL, SXTW, SXTX and scales 0..4.
+  Value indexed_address(Value base, const Value& index, U option, U shift) {
+    if (index.kind != Const) return element(base, index, option, shift);
+    if (index.address || !pointer(base)) return {};
+    V delta = index.v;
+    if (option == 2) delta = U(delta);
+    if (option == 6) delta = V(sext(delta, 32));
+    const bool negative = (option & 4) && I(delta) < 0;
+    const V magnitude = negative ? V(0) - delta : delta;
+    const V limit = base.kind == Const ? ~V(0) : kMaxDisplacement;
+    // Bound before shifting: a lost high bit must not look like +0.
+    if (base.v > limit || magnitude > ((negative ? base.v : limit - base.v) >> shift)) return {};
+    base.v = negative ? base.v - (magnitude << shift) : base.v + (magnitude << shift);
+    return base;
+  }
+
   void memory(U site, U word, const HexArm64MemAccess& m) {
     auto& s = work;
     Value base;
@@ -1050,7 +1075,7 @@ struct Scanner {
     const bool indexed = m.indexed && !post && !m.prefetch && !m.pair;
     const Value original_base = base;
     if (indexed && base.kind != Stack)
-      base = element(base, reg((word >> 16) & 31), m.option, (word >> 12 & 1) ? U(m.disp) : 0);
+      base = indexed_address(base, reg(m.reg2), m.option, U(m.disp));
     const U each = m.pair ? m.element_size : m.size, parts = m.pair ? 2 : 1;
     // REG-MEMBER-ATOMIC (tests/member-shape.test.mjs): the compiler's helper
     // for "ldadd w0, w0, [x1]" has the exact form of value += amount and is
@@ -1159,7 +1184,10 @@ struct Scanner {
           s.regs.v[r] = loaded[i];
         } else if (m.vector) assign_float(r, loaded[i]);
         else if (r < 31) {
-          if (restore) s.regs.r[r] = loaded[i]; else assign(r, loaded[i]);
+          // #10229/5077962409 (tests/pinpoint-3d-generic.test.mjs):
+          // LDR X0,[SP,#16]; BL prepares X0 like LDR X8; MOV X0,X8.
+          // Keep epilogue reloads out of the callee-saved loop snapshot.
+          if (restore && r != 0) s.regs.r[r] = loaded[i]; else assign(r, loaded[i]);
         }
       }
     }
@@ -1579,7 +1607,7 @@ struct Scanner {
       if (!r) return;
       const V from = root(w.node);
       __builtin_memcpy(r->text, &from, 8);
-      r->text[8] = uint8_t(parameter(w.node));
+      r->text[8] = uint8_t(base_parameter(w.node));
       r->width = w.width; r->mod = w.mod; r->length = breadth;
       r->flags = uint8_t((w.vector ? Vector : 0) | (w.node ? 0 : Global) |
         (work.nodes[w.node].kind == ElemNode ? Indexed : 0) | (work.nodes[w.node].selector << 4));
@@ -1675,7 +1703,7 @@ struct Scanner {
     if (s.bind_count == kMaxBinds) { partial = true; return; }
     s.bind_nodes[s.bind_count] = e.node;
     s.binds[s.bind_count++] = {function, label, weight, width,
-      uint8_t((e.vector ? Vector : 0) | (e.node ? 0 : Global) | (s.nodes[e.node].kind == ElemNode ? Indexed : 0)), 0, uint8_t(parameter(e.node)), e.off, root(e.node)};
+      uint8_t((e.vector ? Vector : 0) | (e.node ? 0 : Global) | (s.nodes[e.node].kind == ElemNode ? Indexed : 0)), 0, uint8_t(base_parameter(e.node)), e.off, root(e.node)};
   }
   // A value argument repeats an access; use the width of that access.
   void bind_argument(U at, U label, float weight) {

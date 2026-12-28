@@ -489,6 +489,10 @@ int32_t rank(U* data, U size) {
           --budget;
           Write projected = w[j];
           const U scale = projected.flags >> 4;
+          // #10229/5077962433 (tests/pinpoint-3d-generic.test.mjs):
+          // X0+16 then [X0 + X2*4 + 48] has base 64 even without an X1
+          // selector. An unproven indexed base cannot reuse a hit at 48.
+          if (sub && !scale && (projected.flags & Indexed) && projected.parameter != 1) continue;
           if (scale || (sub && projected.parameter == 1)) {
             // A known large selector cannot identify any scaled field.
             // Unindexed writers may still take that constant as an amount.
@@ -496,7 +500,7 @@ int32_t rank(U* data, U size) {
             const U delta = sub + (scale ? (selector - 1) << (scale - 1) : 0);
             if (delta > kMaxDisplacement || projected.place > kMaxDisplacement - delta) continue;
             projected.place += delta;
-            projected.flags &= Vector;
+            if (scale) projected.flags &= Vector;
             projected.root = 0;
             if (!projected.place) continue;
           } else if (!matched || out[hit].kind) continue;
