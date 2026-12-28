@@ -38,14 +38,16 @@ const wide = text => new Uint8Array(Buffer.from(text + '\0', 'utf16le'));
 
 test('text in one script, with borrowed letters, signs and emoji, is kept', async () => {
   for (const text of ['コイン残高', '残高：１２３円 (+5%)', 'レベルα到達', '金币余额', '코인이 부족합니다', 'Недостаточно монет',
-    'Không đủ tiền', 'Nu ai suficiente monede: țară', 'رصيد غير كاف', 'เหรียญไม่พอ', 'コイン🎉★', 'Ünlü café'])
+    'Không đủ tiền', 'Nu ai suficiente monede: țară', 'رصيد غير كاف', 'เหรียญไม่พอ', 'コイン★', 'Ünlü café'])
     assert.deepEqual(await scan(wide(text)), [text]);
+  // The two halves of an emoji also read as UTF-8, so its section decides.
+  assert.deepEqual(await scan(wide('コイン🎉★'), '__ustring'), ['コイン🎉★']);
 });
 
 test('pointers and distances that happen to be printable are not', async () => {
   const records = [
     [0xc792, 0x9dcd, 0x0100, 0x8000],           // Hangul, Han, Latin
-    [0xc8ac, 0x3134, 0x0200, 0x0020],  // the "next" bits of a chained pointer
+    [0xc8ac, 0x3134, 0x0200, 0x0020],           // the "next" bits of a chained pointer
     [0x00f8, 0xffff, 0xffff, 0xffd8],           // -1
     [0x4400, 0x43fe, 0x0100, 0x9c00, 0xffdc, 0x34ff, 0xd066],
     [0xe310, 0x7e41, 0x0a15, 0x4e00],           // private use
