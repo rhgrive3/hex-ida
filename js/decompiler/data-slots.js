@@ -62,7 +62,7 @@ function isImmutableSection(section) {
 }
 
 /**
- * @typedef {{ kind: 'class' | 'metaclass' | 'selector' | 'cfstring', name: string, address: bigint, initialOnly?: boolean }} DataSlot
+ * @typedef {{ kind: 'class' | 'metaclass' | 'selector' | 'cfstring', name: string, address: bigint, initialOnly?: boolean, superRef?: boolean }} DataSlot
  */
 
 /** Candidate addresses, including the IR display’s `unk_HEX` globals. */
@@ -156,7 +156,8 @@ async function resolveSlot(image, address) {
     const held = await image.readSlot(address);
     const cls = held && await classOf(image, held);
     return cls && IDENT_RE.test(cls.name)
-      ? { kind: /** @type {'class' | 'metaclass'} */ (cls.kind), name: cls.name, address, ...(initialOnly ? { initialOnly: true } : {}) } : null;
+      ? { kind: /** @type {'class' | 'metaclass'} */ (cls.kind), name: cls.name, address,
+          ...(section.section === '__objc_superrefs' ? {superRef:true} : {}), ...(initialOnly ? { initialOnly: true } : {}) } : null;
   }
   if (section.section === '__objc_selrefs') {
     const held = await image.readSlot(address);
@@ -340,8 +341,9 @@ function mapCode(text, state, edit, protect = (part) => part) {
   return out;
 }
 
-function selectorRefBaseName(selector) {
-  const sanitized = 'selRef_' + String(selector || '').replace(/[^A-Za-z0-9_]/g, '_');
+function slotRefBaseName(slot) {
+  const prefix = slot.kind === 'selector' ? 'selRef_' : slot.superRef ? 'superRef_' : 'classRef_';
+  const sanitized = prefix + String(slot.name || '').replace(/[^A-Za-z0-9_]/g, '_');
   return IDENT_RE.test(sanitized) ? sanitized : null;
 }
 
@@ -429,6 +431,10 @@ export function nameDataSlots(lines, slots) {
   if (!Array.isArray(lines) || !slots?.size) return { lines, tokens, literals, partial: false };
   const textOf = (line) => (typeof line === 'string' ? line : String(line?.text ?? ''));
   const signature = lines.findIndex((line) => line?.kind === 'sig');
+  // REG-OBJC-CLASS-ALIAS (objc-data-slots.test.mjs): in the method
+  // view name class slots like selector slots. Ordinary C retains its
+  // address-oriented spelling. Neither form assumes an immutable load.
+  const objcMethod = signature >= 0 && /(?:[-+]\[[^\]]+\]\(|\((?:id|Class) self, SEL )/.test(textOf(lines[signature]));
   const definitions = new Map();
   const irDefinitions = new Map();
   const scanned = irSlotLoads(lines, textOf);
@@ -444,33 +450,34 @@ export function nameDataSlots(lines, slots) {
   //   stores so memory-write semantics (REG-OBJC-SLOT-WRITE) remain exact without
   //   leaving selectors as `unk_` relying on comments.
   /** @type {Map<bigint, { symbol: string, slot: DataSlot }>} */
-  const selectorRenames = new Map();
+  const slotRenames = new Map();
   if (!partial && loads) {
     /** @type {Array<{ address: bigint, token: string, slot: DataSlot }>} */
-    const writableSelectors = [];
-    const seenSelAddr = new Set();
+    const references = [];
+    const seenAddresses = new Set();
     for (const rowLoads of loads.values()) {
       for (const entry of rowLoads) {
-        if (seenSelAddr.has(entry.address)) continue;
+        if (seenAddresses.has(entry.address)) continue;
         const slot = slots.get(entry.address);
-        if (slot?.kind === 'selector' && slot.initialOnly) {
-          seenSelAddr.add(entry.address);
-          writableSelectors.push({ address: entry.address, token: entry.token, slot });
+        if (slot && (slot.kind === 'selector' ? slot.initialOnly :
+            objcMethod && (slot.kind === 'class' || slot.kind === 'metaclass'))) {
+          seenAddresses.add(entry.address);
+          references.push({ address: entry.address, token: entry.token, slot });
         }
       }
     }
-    if (writableSelectors.length) {
+    if (references.length) {
       const used = collectCodeIdentifiersForRename(lines, textOf);
-      for (const { address, token, slot } of writableSelectors) {
+      for (const { address, token, slot } of references) {
         if (shadowed?.has(token)) continue;
-        const base = selectorRefBaseName(slot.name);
+        const base = slotRefBaseName(slot);
         if (!base) continue;
         const hexSuffix = address.toString(16).toUpperCase();
         let candidate = base;
         if (used.has(candidate)) candidate = `${base}_${hexSuffix}`;
         if (used.has(candidate)) continue;
         used.add(candidate);
-        selectorRenames.set(address, { symbol: candidate, slot });
+        slotRenames.set(address, { symbol: candidate, slot });
       }
     }
   }
@@ -548,11 +555,11 @@ export function nameDataSlots(lines, slots) {
     if (irDef) {
       const address = BigInt('0x' + irDef[1]);
       const slot = slots.get(address);
-      if (slot?.kind === 'selector') {
-        const renamed = selectorRenames.get(address);
+      if (slot && (slot.kind === 'selector' || slotRenames.has(address))) {
+        const renamed = slotRenames.get(address);
         if (renamed) {
           tokens.set(renamed.symbol, address);
-          const declText = `extern unsigned char ${renamed.symbol}[]; // initial selector ${slot.name} at 0x${address.toString(16).toUpperCase()}`;
+          const declText = `extern unsigned char ${renamed.symbol}[]; // initial ${slot.kind} ${slot.name} at 0x${address.toString(16).toUpperCase()}`;
           return typeof line === 'string' ? declText : { ...line, text: declText };
         }
         if (!slot.initialOnly) {
@@ -573,14 +580,9 @@ export function nameDataSlots(lines, slots) {
           from = end;
           continue;
         }
-        if (selectorRenames.has(address)) {
-          // Writable selector slot: keep the full dereference; alpha-renaming below
-          // rewrites `unk_HEX` -> `selRef_<selector>` uniformly across loads and stores.
-          prefix += text.slice(from, end);
-          from = end;
-          continue;
-        }
       }
+      // Keep loads and stores intact. The token is renamed below.
+      if (slotRenames.has(address)) continue;
       // REG-OBJC-SLOT-WRITE: str x0,[x8,#0x108] followed by ldr x0
       // reads x0, even if the image initially held AppDelegate. Keep the
       // dereference and its exact navigation target, including after aliases.
@@ -593,7 +595,7 @@ export function nameDataSlots(lines, slots) {
     }
     let next = mapCode(prefix + text.slice(from), state, (code) => {
       let updated = code;
-      if (selectorRenames.size && updated.includes('unk_')) {
+      if (slotRenames.size && updated.includes('unk_')) {
         let prevAt = 0;
         updated = updated.replace(UNK_TOKEN_RE, (whole, hex, at) => {
           trackAggregate(code.slice(prevAt, at));
@@ -604,7 +606,7 @@ export function nameDataSlots(lines, slots) {
           if (isMember) return whole;
           if (aggregateDepth > 0) return whole;
           const address = BigInt('0x' + hex);
-          const renamed = selectorRenames.get(address);
+          const renamed = slotRenames.get(address);
           if (!renamed) return whole;
           tokens.set(renamed.symbol, address);
           return renamed.symbol;

@@ -1643,7 +1643,7 @@ if (app.store?.get?.('fileInfo')) {
 }
 
   if (app.store?.get?.('fileInfo')) {
-    const overview = uiButton(text('ファイル全体を自動解析', 'Analyse the whole file'), {
+    const overview = uiButton(text('ファイル全体を解析', 'Analyse the whole file'), {
       cls: 'ui-primary-action ui-investigate-all', icon: 'results',
       onClick: () => requireFile(app, () => app.openOverview({
         onReport: () => { if (!disposed) router.navigate('/results'); },
@@ -1691,7 +1691,7 @@ function lowerBoundBigInt(array, value) {
 }
 
 const VALID_EXPLORER_FILTERS = new Set(['all', 'saved', 'edited']);
-const VALID_EXPLORER_SORTS = new Set(['address', 'name', 'size', 'priority']);
+const VALID_EXPLORER_SORTS = new Set(['address', 'name', 'size', 'size-asc', 'priority']);
 
 function resolveFunctionStart(app, rawAddr) {
   if (rawAddr == null || rawAddr === '') return null;
@@ -1790,8 +1790,8 @@ function sortFunctionItems(items, sortMode, app, editedMap = null) {
     });
     return items;
   }
-  if (mode === 'size') {
-    items.sort((a, b) => explorerIndex.compareFunctionSize(a, b) || compareAddr(a, b));
+  if (mode === 'size' || mode === 'size-asc') {
+    items.sort((a, b) => explorerIndex.compareFunctionSize(a, b, mode === 'size-asc') || compareAddr(a, b));
     return items;
   }
   if (mode === 'priority') {
@@ -2052,7 +2052,8 @@ function getClassEntities(app) {
       const keyPrefix = swiftBridge ? 'swift:' : 'objc:';
       if (seen.has(keyPrefix + strName)) continue;
       seen.add(keyPrefix + strName);
-      const methods = (info?.methods?.length || info?.methodList?.length || 0);
+      // As in showClass, the total includes both instance and class methods.
+      const methods = (info?.methods?.length || info?.methodList?.length || 0) + (info?.classMethods?.length || 0);
       const ivars = (info?.ivars?.length || 0);
       const superName = info?.superName || info?.superclass || '';
       const metaParts = [swiftBridge
@@ -2530,6 +2531,15 @@ let cachedExternalItems = null;
 function getExternalEntities(app) {
   const slice = app.currentSlice?.();
   const fileInfo = app.store?.get?.('fileInfo');
+  // REG-EXPLORER-IMPORTS (tests/ui/explorer-query-regressions.mjs):
+  // the compatibility slice supplies dylib paths. Its normalized counterpart
+  // supplies import owners, but only for the selected slice of a fat Mach-O.
+  const platform = app.backend?.platformInfo;
+  const selected = platform?.platform?.selectedSliceIndex ?? (fileInfo?.slices?.length === 1 ? 0 : null);
+  const active = app.store?.get?.('sliceIndex') ?? fileInfo?.slices?.indexOf(slice);
+  const source = platform?.normalizedDyldTruth && selected != null && selected >= 0 && selected === active ? platform : fileInfo;
+  const descriptorImports = source?.productDescriptor?.imports ?? slice?.descriptor?.imports
+    ?? slice?.info?.descriptor?.imports ?? slice?.info?.imports;
   const symbols = app.symbols;
   const symbolsGen = symbols?.gen ?? null;
   const program = app.program || null;
@@ -2540,6 +2550,9 @@ function getExternalEntities(app) {
     && cachedExternalDescriptor.slice === slice
     && cachedExternalDescriptor.symbols === symbols
     && cachedExternalDescriptor.symbolsGen === symbolsGen
+    && cachedExternalDescriptor.descriptorImports === descriptorImports
+    && matchesCollectionSnapshot(descriptorImports, cachedExternalDescriptor.descriptorSnap)
+    && cachedExternalDescriptor.imports === symbols?.imports
     && matchesCollectionSnapshot(symbols?.imports, cachedExternalDescriptor.importsSnap)
     && cachedExternalDescriptor.program === program
     && cachedExternalDescriptor.isJapanese === isJapanese
@@ -2547,67 +2560,63 @@ function getExternalEntities(app) {
   ) {
     return cachedExternalItems;
   }
-  const descriptor = productDescriptor(fileInfo, slice);
+  const descriptor = productDescriptor(source, slice);
   const items = [];
-  const seen = new Set();
-  for (const name of descriptor.dependencies || []) {
-    if (!name || typeof name !== 'string') continue;
-    if (!seen.has('dylib:' + name)) {
-      seen.add('dylib:' + name);
-      items.push({
-        name,
-        normalizedName: name.toLowerCase(),
-        kind: 'dylib',
-        meta: text('依存ライブラリ', 'Dependency Library'),
-        addr: null,
-      });
-    }
+  const libraries = new Map();
+  for (const name of descriptor.dependencies) {
+    const row = { name, normalizedName:name.toLowerCase(), kind:'dylib',
+      meta:text('依存ライブラリ', 'Dependency Library'), addr:null, count:0 };
+    libraries.set(name, row);
+    items.push(row);
   }
-  if (symbols) {
-    if (Array.isArray(symbols.imports)) {
-      for (const imp of symbols.imports) {
-        if (!imp) continue;
-        const name = String(imp.readable || imp.name || imp);
-        const rawName = String(imp.name || imp);
-        if (!name || seen.has('import:' + rawName)) continue;
-        seen.add('import:' + rawName);
-        const addr = imp.addr ?? imp.address ?? null;
-        items.push({
-          name,
-          normalizedName: (name + ' ' + rawName).toLowerCase(),
-          kind: 'import',
-          meta: text('インポート関数', 'Imported API'),
-          addr,
-        });
-      }
-    } else if (symbols.symbolCount) {
-      const imports = importList(symbols, app.program || null);
-      for (const imp of imports) {
-        if (!imp) continue;
-        const name = String(imp.readable || imp.name || '');
-        const rawName = String(imp.name || '');
-        if (!name || seen.has('import:' + rawName)) continue;
-        seen.add('import:' + rawName);
-        const metaParts = [imp.framework || text('インポート関数', 'Imported API')];
-        if (imp.calls) metaParts.push(text(`${imp.calls} か所から呼出`, `${imp.calls} calls`));
-        items.push({
-          name,
-          normalizedName: (name + ' ' + rawName).toLowerCase(),
-          kind: 'import',
-          meta: metaParts.join(' · '),
-          addr: imp.addr ?? null,
-        });
-      }
+
+  const byName = new Map();
+  const addImport = (imp, fromIndex = false) => {
+    const rawName = typeof imp === 'string' ? imp : imp?.name;
+    if (!rawName) return;
+    const name = String(imp.readable || rawName);
+    const owners = byName.get(rawName) ?? new Map();
+    let library = imp.library || null;
+    // Never transfer an unqualified stub to one of two same-named imports.
+    if (!library && fromIndex && owners.size) {
+      if (owners.size > 1) return;
+      library = owners.keys().next().value;
     }
+    const sites = Array.isArray(imp.sites) ? imp.sites : [];
+    const site = sites.find(s => s?.kind === 'indirect-symbol-stub') ?? sites.find(s => s?.address != null);
+    const addr = safeNonNegativeBigInt(imp.addr ?? imp.address ?? site?.address);
+    const prior = owners.get(library);
+    if (prior) {
+      if (prior.addr == null && addr != null) prior.addr = addr;
+      return;
+    }
+    const row = { name, normalizedName:(name + ' ' + rawName).toLowerCase(), kind:'import',
+      meta:library || imp.framework || text('インポート関数', 'Imported API'), addr, library };
+    if (imp.calls) row.meta += text(` · ${imp.calls} か所から呼出`, ` · ${imp.calls} calls`);
+    items.push(row);
+    owners.set(library, row);
+    byName.set(rawName, owners);
+    const parent = libraries.get(library);
+    if (parent) parent.count++;
+  };
+  for (const imp of descriptor.imports) addImport(imp);
+  if (Array.isArray(symbols?.imports)) {
+    for (const imp of symbols.imports) addImport(imp, true);
   }
-  cachedExternalDescriptor = { fileInfo, slice, symbols, symbolsGen, importsSnap: snapshotCollection(symbols?.imports), program, isJapanese };
+  if (symbols?.symbolCount && typeof symbols.symbolList === 'function') {
+    for (const imp of importList(symbols, typeof program?.callCountOf === 'function' ? program : null)) addImport(imp, true);
+  }
+  cachedExternalDescriptor = { fileInfo, slice, symbols, symbolsGen, imports:symbols?.imports,
+    importsSnap:snapshotCollection(symbols?.imports), descriptorImports,
+    descriptorSnap:snapshotCollection(descriptorImports), program, isJapanese };
   cachedExternalItems = items;
   return items;
 }
 
-export function externalItems(app, query) {
+export function externalItems(app, query, library = null) {
   const q = String(query || '').trim().toLowerCase();
   const all = getExternalEntities(app);
+  if (library != null) return all.filter(item => item.library === library && item.normalizedName.includes(q));
   if (!q) return all;
   const list = [];
   for (const item of all) {
@@ -2630,7 +2639,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
     return { root: s.root };
   }
   const controls = h('div', 'ui-explorer-controls');
-  const scopes = tabs(EXPLORER_SCOPES, scope, (id) => router.navigate('/explorer/' + id + (search.value.trim() ? '?q=' + encodeURIComponent(search.value.trim()) : '')), { panelId: 'ui-explorer-panel', label: text('索引の種類', 'Explorer categories') });
+  const scopes = tabs(EXPLORER_SCOPES, scope, (id) => router.navigate('/explorer/' + id), { panelId: 'ui-explorer-panel', label: text('索引の種類', 'Explorer categories') });
   scopes.classList.add('ui-scope-tabs');
   scopes.setAttribute('aria-label', text('索引の種類', 'Explorer categories'));
   for (const button of scopes.querySelectorAll('button')) button.classList.add('ui-scope');
@@ -2755,7 +2764,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
     for (const [val, lbl] of [
       ['address', text('アドレス順', 'Address')],
       ['name', text('名前順', 'Name')],
-      ['size', text('サイズ順', 'Size')],
+      ['size', text('大きい順', 'Size ↓')],
+      ['size-asc', text('小さい順', 'Size ↑')],
       ['priority', text('優先度順', 'Priority')],
     ]) {
       const opt = h('option', null, lbl);
@@ -2908,7 +2918,14 @@ function renderExplorer(app, router, route, routeContext = {}) {
       // Column titles sort the table, like any list with columns.
       const columns = h('div', 'nt-columns');
       for (const [key, label] of [['name', text('名前', 'Name')], ['address', text('アドレス', 'Address')], ['size', text('大きさ', 'Size')]]) {
-        const column = uiButton(label, { cls: 'nt-column', pressed: sortMode === key, onClick: () => { sortSelect.value = key; sortSelect.dispatchEvent(new Event('change')); } });
+        const selected = sortMode === key || (key === 'size' && sortMode === 'size-asc');
+        const next = key === 'size' && sortMode === 'size' ? 'size-asc' : key;
+        const column = uiButton(label, { cls: 'nt-column', pressed: selected, onClick: () => { sortSelect.value = next; sortSelect.dispatchEvent(new Event('change')); } });
+        if (key === 'size' && selected) {
+          column.dataset.direction = sortMode === 'size' ? 'descending' : 'ascending';
+          column.setAttribute('aria-description', sortMode === 'size'
+            ? text('降順。押すと昇順', 'Descending. Press for ascending') : text('昇順。押すと降順', 'Ascending. Press for descending'));
+        }
         column.dataset.column = key;
         columns.append(column);
       }
@@ -3007,7 +3024,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       const sizeLabel = item => {
         if (item.size != null) return item.size + ' B';
         if (item.estimatedSize != null) return '~' + item.estimatedSize + ' B';
-        return sortMode === 'size' ? text('サイズ未確定', 'Size unknown') : '';
+        return sortMode === 'size' || sortMode === 'size-asc' ? text('サイズ未確定', 'Size unknown') : '';
       };
 
       const makeFnRowAction = (rowAddr, rowName, onToggled) => {
@@ -3132,15 +3149,18 @@ function renderExplorer(app, router, route, routeContext = {}) {
           if (itemAddr == null) return listRow({ title: String(item?.name || '—'), subtitle: '' });
           const action = makeFnRowAction(itemAddr, item.name, () => syncFilterChips());
           // Show C++/Swift/Rust names demangled, as a disassembler list does.
+          const title = prettyName(item.name) || item.name;
+          const meta = sizeLabel(item);
           const row = listRow({
-            title: prettyName(item.name) || item.name,
+            title,
             subtitle: [buildFnSubtitle(itemAddr), libraryLabel(itemAddr)].filter(Boolean).join(' · '),
-            meta: sizeLabel(item),
+            meta,
             badge: makeEditedBadge(itemAddr.toString()),
             action,
             onClick: () => openAddressTarget(app, router, itemAddr),
           });
           row.classList.add('ui-index-function');
+          row.title = [title, addressText(itemAddr), meta].filter(Boolean).join(' · ');
           if (/^(sub_|loc_|fun_)[0-9a-f]+$/i.test(item.name)) row.classList.add('is-unnamed');
           // REG-EXPLORER-SIZE: the desktop size column and bar must use the
           // same bounded gap as the sort, including when a region ends first.
@@ -3152,7 +3172,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
             bar.style.setProperty('--extent', Math.min(100, Math.log2(Number(span) + 1) * 6) + '%');
             const label = (estimated ? '~' : '') + span.toLocaleString() + ' B';
             row.querySelector('.ui-list-row-main')?.append(bar, h('span', 'nt-size mono', label));
-          } else if (sortMode === 'size') {
+          } else if (sortMode === 'size' || sortMode === 'size-asc') {
             row.querySelector('.ui-list-row-main')?.append(h('span', 'nt-size', text('サイズ未確定', 'Size unknown')));
           }
           return row;
@@ -3208,7 +3228,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
       return wrap;
     };
     if (scope === 'external') {
-      const items = externalItems(app, q);
+      const library = route.query.get('library');
+      const items = externalItems(app, q, library);
       // On a narrow table every system library would read "/System/Library/…":
       // the folder is its own span so the file name can stand alone there.
       const namedPath = (row, name) => {
@@ -3217,12 +3238,35 @@ function renderExplorer(app, router, route, routeContext = {}) {
         if (title && cut > 0 && cut < name.length) { title.title = name; title.replaceChildren(h('span', 'ui-path-folder', name.slice(0, cut)), name.slice(cut)); }
         return row;
       };
-      showRows(items, (item) => namedPath(listRow({
-        title: item.name,
-        subtitle: item.addr != null ? addressText(item.addr) : (item.kind === 'dylib' ? text('外部ライブラリ', 'Dynamic library') : text('外部シンボル', 'External symbol')),
-        action: item.addr != null ? makeAddrRowAction(item.addr, item.name) : null,
-        onClick: item.addr != null ? () => { void openDataOrXrefTarget(app, router, item.addr, { label: item.name }); } : null,
-      }), item.kind === 'dylib' ? item.name : ''), text('外部ライブラリ情報がありません。', 'No external library information is available.'));
+      showRows(items, (item) => {
+        if (item.kind === 'dylib') {
+          return namedPath(listRow({
+            title:item.name,
+            subtitle:text(`${item.count} シンボル ›`, `${item.count} symbols ›`),
+            onClick:() => router.navigate('/explorer/external?library=' + encodeURIComponent(item.name)),
+          }), item.name);
+        }
+        const row = listRow({
+          title:item.name,
+          subtitle:item.addr != null ? addressText(item.addr) : text('アドレス不明', 'No address'),
+          action:item.addr != null ? makeAddrRowAction(item.addr, item.name) : null,
+          onClick:item.addr != null ? () => { void openDataOrXrefTarget(app, router, item.addr, { label:item.name }); } : null,
+        });
+        row.title = item.name + ' · ' + item.meta;
+        return row;
+      }, library && !q
+        ? text('このライブラリに対応するシンボルを特定できませんでした。', 'No symbols could be attributed to this library.')
+        : text('外部ライブラリ情報がありません。', 'No external library information is available.'));
+      if (library) {
+        const back = uiButton(text('‹ すべての外部API', '‹ All external APIs'), {
+          cls:'ui-secondary-action', onClick:() => router.navigate('/explorer/external'),
+        });
+        const header = h('div', 'ui-import-library');
+        const label = h('span', null, library.split('/').pop() + ' (' + items.length.toLocaleString() + ')');
+        label.title = library;
+        header.append(back, label);
+        content.prepend(header);
+      }
       return;
     }
     if (scope === 'strings') {

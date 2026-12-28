@@ -937,3 +937,37 @@ test('REG-X86-NOTE-STYLE: x86_64 shows a plain-only notice and keeps the saved A
     restore();
   }
 });
+
+test('REG-OBJC-FRAME-FOLD folds the generated frame through argument saves while retaining real effects', () => {
+  const restore = installFakeDom();
+  try {
+    const render = (fields, init) => {
+      const lines = [
+        'extern void __hex_save_entry_registers(uint64_t *slots, const char *registers); // stores the listed registers\' values at entry',
+        'bool -[App start:options:](id self, SEL _cmd, id a3, id a4)', '{',
+        ...Array.from({length:10}, (_,i) => 'uint64_t v' + i + ';'),
+        'struct stack_frame {', ...fields, '} frame;', '', ...init,
+        'v2 = [a3 firstObject];', 'return v2;', '}',
+      ].map((text, i) => ({text, kind: i === 1 ? 'sig' : i === 0 ? 'decl' : 'stmt'}));
+      return createDecompilerProvenanceView({value:{lines}}, {cleanView:false,idaStyle:false,lineNotes:false});
+    };
+    const fields = ['uint8_t local_f0[8];', 'uint64_t local_d0, local_c8, local_d8;', 'uint64_t saved_regs[4];'];
+    const init = ['v1 = frame.local_f0;', '__hex_save_entry_registers(frame.saved_regs, "x20 x19 x29 x30");',
+      'frame.local_d0 = a3;', 'frame.local_c8 = a4;', 'frame.local_d8 = self;'];
+    const view = render(fields, init);
+    const group = view.code.querySelector('.ui-local-decls');
+    assert.equal(group.hidden, true);
+    assert.match(group.textContent, /frame\.local_d8 = self;/);
+    assert.doesNotMatch(group.textContent, /firstObject/);
+    assert.equal(view.code.textContent, view.getCompilableText());
+    view.code.querySelector('.ui-decl-fold').click();
+    assert.equal(group.hidden, false);
+    view.destroy();
+    for (const [f, i] of [[fields, ['frame.local_d0 = work();']], [fields, ['v1 = *frame.local_f0;']],
+      [['uint8_t local_f0[count()];', ...fields], init]]) {
+      const bad = render(f, i);
+      assert.doesNotMatch(bad.code.querySelector('.ui-local-decls').textContent, /work\(|count\(|\*frame\./);
+      bad.destroy();
+    }
+  } finally { restore(); }
+});
