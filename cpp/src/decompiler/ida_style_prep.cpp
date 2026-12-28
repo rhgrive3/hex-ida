@@ -2033,8 +2033,6 @@ bool split_declarations(StyleCtx& ctx, const AVec<StyleRec>& body, AVec<StyleRec
       if (!out.push(ctx.a, r)) { ctx.oom = true; return false; }
       continue;
     }
-    // Keep the storage note ("// x0, x21", "// [sp+0x8]"): on the last
-    // declarator the names merge back into the same annotated line.
     for (uint32_t k = 0u; k < parts.len; ++k) {
       Str pt = parts[k].trim();
       StrBuf sb{};
@@ -2045,7 +2043,7 @@ bool split_declarations(StyleCtx& ctx, const AVec<StyleRec>& body, AVec<StyleRec
       }
       if (!out.push(ctx.a, ctx.make_rec(
               r.src_idx, r.indent, sb.view(), r.lit_start, r.lit_count,
-              k + 1u == parts.len ? r.cmt : Str{nullptr, 0u}, HEX_STYLE_KIND_DECL, false, false, true))) {
+              Str{nullptr, 0u}, HEX_STYLE_KIND_DECL, false, false, true))) {
         ctx.oom = true;
         return false;
       }

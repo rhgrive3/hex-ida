@@ -413,10 +413,14 @@ const CANON_ELEM_TYPE = new Map([
 // `((T *)p)[i]` whose cast folds to the plain name `p` is `p[i]`, not `(p)[i]`.
 function indexBaseEdit(code, edit) {
   if (!/^\w+$/.test(edit.text)) return edit;
-  const before = /(^|[^\w)\]])\(\s*$/.exec(code.slice(0, edit.start));
+  const before = /\(\s*$/.exec(code.slice(0, edit.start));
   const after = /^\s*\)(?=\[)/.exec(code.slice(edit.end));
   if (!before || !after) return edit;
-  return { start: before.index + before[1].length, end: edit.end + after[0].length, text: edit.text };
+  // Only known expression boundaries prove this isn't a call delimiter. C
+  // permits whitespace, comments and even a line break before that delimiter.
+  const prefix = code.slice(0, before.index).trimStart();
+  if (!/^return\s+$/.test(prefix) && !/^(?!operator\b)[A-Za-z_]\w*\s*=\s*$/.test(prefix)) return edit;
+  return { start: before.index, end: edit.end + after[0].length, text: edit.text };
 }
 
 function sameElemType(a, b) {

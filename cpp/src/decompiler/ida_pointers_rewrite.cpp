@@ -32,8 +32,17 @@ static TextEdit index_base_edit_rw(Str code, TextEdit e) {
   while (rp < code.n && is_ws(code.p[rp])) ++rp;
   if (lp == 0u || code.p[lp - 1u] != '(' || rp >= code.n || code.p[rp] != ')') return e;
   if (rp + 1u >= code.n || code.p[rp + 1u] != '[') return e;
-  // Keep a call `f((T *)p)[i]`.
-  if (lp >= 2u && (is_word(code.p[lp - 2u]) || code.p[lp - 2u] == ')' || code.p[lp - 2u] == ']')) return e;
+  // Strip only in a proved expression slot. A call may have whitespace,
+  // a comment, or even a line break before its argument list.
+  Str before = code.slice(0u, lp - 1u).trim();
+  if (before.eq_c("return")) {
+    if (lp < 2u || !is_ws(code.p[lp - 2u])) return e;
+  } else {
+    if (!before.ends_with_c("=")) return e;
+    Str lhs = before.slice(0u, before.n - 1u).trim_end();
+    if (lhs.empty() || lhs.eq_c("operator") || !is_ident_start(lhs.p[0])) return e;
+    for (uint32_t i = 1u; i < lhs.n; ++i) if (!is_word(lhs.p[i])) return e;
+  }
   return {lp - 1u, rp + 1u, e.text};
 }
 

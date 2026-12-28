@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 
 import { idaStyleLines, idaStyleText, liftReexecutableLines, liftReexecutableText } from '../../js/decompiler/ida-style.js';
 import { formatCleanViewLines } from '../../js/decompiler/clean-view.js';
+import { rewritePointers } from '../../js/decompiler/ida-pointers.js';
 
 const body = (text) => idaStyleText(text).code;
 
@@ -1513,21 +1514,18 @@ test('a braced false condition cannot widen the live scope or erase inline annot
   } finally { fs.rmSync(dir, { recursive:true, force:true }); }
 });
 
-test('REG-SPLIT-UNTAGGED-DECL: splitting a declaration list keeps its register and stack notes', () => {
-  const text = `void f(float *a1)
-{
-    unsigned int t3, v1 = 0; // [sp+0x8]
-    unsigned __int64 v4, v5; // x0, x21
-    v4 = h(1);
-    v5 = h(2);
-    v1 = h(&v1);
-    t3 = h(v1);
-    k(v4, v5); k(v5, v4); k(t3); k(t3);
-}`;
+test('splitting and reordering declarations does not give two registers to the wrong variable', () => {
+  const text = [
+    'int f(int val, int a)', '{', '    int p = val, base = a; // x0, x21',
+    '    base = g(3);', '    return base + p;', '}',
+  ].join('\n');
   for (const options of [{}, { _engine:'js' }]) {
-    const code = idaStyleText(text, options).code;
-    assert.match(code, /v1 = 0; \/\/ \[sp\+0x8\]/);
-    assert.match(code, /\/\/ x0, x21/);
+    const out = idaStyleText(text, options);
+    assert.ok(out.applied);
+    // Keep the annotation only if the original owner/order still exists in one record.
+    const annotations = out.code.split('\n').filter(line => /\/\/\s*x0,\s*x21/.test(line));
+    assert.ok(annotations.every(line => /\bp\s*=\s*val\s*,\s*base\s*=\s*a\s*;/.test(line)), out.code);
+    assert.match(out.code, /return\b/);
   }
 });
 
@@ -1555,4 +1553,56 @@ loc_1:
     assert.match(code, /float \*sum/);
     assert.match(code, /t5 = sum\[3\]/);
   }
+});
+
+test('subscript cast folding retains the call before a bracketed result', () => {
+  const variants = [
+    ['choose ((float *)sum)[3]', 9],
+    ['choose /* keep call annotation */ ((float *)sum)[3]', 9],
+    ['(*fp) ((float *)sum)[3]', 9],
+    ['table[0] ((float *)sum)[3]', 9],
+    ['((float *)sum)[3]', 4],
+  ];
+  const functions = [], calls = [];
+  for (const [i, [expr, expected]] of variants.entries()) {
+    const name = 'indexed_call_' + i;
+    const raw = ['void ' + name + '(unsigned __int64 a1, unsigned __int64 t2)', '{',
+      '    unsigned __int64 i, sum;', '    float t5, t7;',
+      '    sum = t2;', '    i = 0;', '    t7 = 0.0f;', 'loc_1:', '    t5 = ' + expr + ';',
+      '    if ( observe(t5, t5) < 7 )', '    {', '        ++i;',
+      '        sum = sum + 8;', '        t7 = t7 + t5;', '        goto loc_1;', '    }',
+      '    ((float *)a1)[94] = *(float *)sum + t7;', '}'].join('\n');
+    const recs = raw.split('\n').map(line => ({
+      code: line.trim(), indent: (line.length - line.trimStart().length) / 4, cmt:'', lits:[],
+    }));
+    const standalone = rewritePointers(recs, { _engine:'js' }) ?? recs;
+    const styled = idaStyleText(raw, { _engine:'js' });
+    assert.ok(styled.applied);
+    const paths = [standalone.map(r => r.code).join('\n'), styled.code];
+    for (const [k, code] of paths.entries()) {
+      if (i < variants.length-1) {
+        assert.match(code, /(?:choose|\(\*fp\)|table\[0\])(?:\s|\/\*[^*]*\*\/)*\(\s*sum\s*\)\s*\[3\]/, code);
+      } else {
+        assert.match(code, /t5\s*=\s*sum\[3\]/, code);
+      }
+      if (i === 1) assert.match(code, /\/\* keep call annotation \*\//);
+      const variant = name + '_' + k;
+      functions.push(code.replace(name, variant));
+      calls.push('observed = 0; ' + variant + '(out, in); if (observed != ' + expected + ') return ' + (i+1) + ';');
+    }
+  }
+  const cc = ['cc','clang','gcc'].find(bin => spawnSync(bin, ['--version']).status === 0);
+  assert.ok(cc);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-indexed-call-'));
+  try {
+    const exe = path.join(dir, 'check');
+    const program = '#include <stdint.h>\n#define __int64 long long\nstatic float observed, picked[]={6,7,8,9};\n'
+      + 'static float *choose(float *p) { (void)p; return picked; }\n'
+      + 'static float *(*fp)(float *) = choose, *(*table[])(float *) = {choose};\n'
+      + 'static int observe(float a, float b) { (void)b; observed=a; return 7; }\n'
+      + functions.join('\n') + '\nint main(void){float in[]={1,2,3,4},out[95]={0};\n' + calls.join('\n') + '\nreturn 0;}\n';
+    const built = spawnSync(cc, ['-std=gnu11','-O2','-x','c','-','-o',exe], { input:program, encoding:'utf8' });
+    assert.equal(built.status, 0, built.stderr);
+    assert.equal(spawnSync(exe, [], { timeout:3000 }).status, 0);
+  } finally { fs.rmSync(dir, { recursive:true, force:true }); }
 });
