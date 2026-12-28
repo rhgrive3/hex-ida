@@ -84,14 +84,12 @@ struct Label {
     }
     split();
     // Prose mentions a quantity in passing; a caption or key names it.
+    // REG-MEMBER-CAMEL (tests/member-label-rank.test.mjs): "btnClearUpperLevel"
+    // counted as one word and was as clear a label as "Level", although
+    // "btn_clear_upper_level" was not. Count the words that split() found.
     U words = 0, wide = 0;
-    for (U i = 0; i < n;) {
-      if (text[i] >= 0x80) { ++wide; ++i; continue; }
-      U j = i;
-      while (j < n && letter(text[j])) ++j;
-      words += j - i >= 2;
-      i = j > i ? j : i + 1;
-    }
+    for (U i = 0; i < n; ++i) wide += text[i] >= 0x80;
+    for (U i = 0; i < token_count; ++i) words += tokens[i].ascii && tokens[i].length >= 2 && letter(text[tokens[i].at]);
     words += wide / 12;
     clarity = words <= 2 ? 1.f : words <= 3 ? .8f : words <= 6 ? .45f : .25f;
     return true;

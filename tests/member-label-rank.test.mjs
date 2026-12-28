@@ -65,6 +65,18 @@ test('REG-MEMBER-ROLE: a limit is half a label of the quantity, not none', async
   near(points('raise'), TOP / 2);
 });
 
+test('REG-MEMBER-CAMEL: the words of a joined name count like those of a separated one', async () => {
+  const p = new Objects().show('purse', 'Gold', 0x40).show('panel', 'btnClearUpperGold', 0x144).gain('earn', 0x40).gain('press', 0x144);
+  const pairs = [['btnClearUpperGold', 'btn_clear_upper_gold'], ['playerGoldText', 'player_gold_text'], ['heroGold', 'hero_gold'], ['GOLDIcon', 'gold icon']];
+  for (const text of pairs.flat()) p.text(text);
+  p.fn('texts', p.strings.map(s => [p.literalKey(s.text), op.bl('draw')]), op.ret);
+  const { index, points } = await rankProgram(p, 'money');
+  const weight = text => Math.round(index.labels.get('money').find(l => index.texts[l.text] === text)?.weight * 100);
+  assert.deepEqual(pairs.map(pair => pair.map(weight)), [[45, 45], [80, 80], [100, 100], [100, 100]]);
+  near(points('earn'), TOP);
+  near(points('press'), TOP * .45, 'a widget name was worth as much as the word "Gold"');
+});
+
 test('REG-MEMBER-RARE: an offset that every class has links only nearby functions', async () => {
   const p = new Objects().show('a', 'gold', 8).show('b', 'coins', 0x30c).gain('close', 8)
     .others(75, 8).gain('common', 8).gain('rare', 0x30c);
