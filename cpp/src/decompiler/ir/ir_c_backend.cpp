@@ -3917,6 +3917,42 @@ struct LoweringCtx {
     }
   }
 
+  // An inline FCMP yields only four NZCV words, so every condition except
+  // VS/VC is one ordered C comparison or the complement of one. Never resample
+  // materialized flags, a PHI, a cross-block definition, or the strict
+  // recompilation path. !(a <= b) includes unordered; a > b does not.
+  // REG-FCMP-VALUE-PREDICATE (#10223): FCMP S0,S1; CSET W0,LS needs the same
+  // predicate as B.LS. See test_arm64_fp_nzcv_native.
+  CExpr* inline_fp_predicate(uint32_t id, uint8_t cond, uint32_t blk, uint32_t depth) const {
+    if (!display_abi_gaps || cond >= 14u || id >= inst_count || depth >= kMaxExprBuildDepth ||
+        !materialized || materialized[id]) return nullptr;
+    const auto& fl = insts[id];
+    if (fl.op != OP_FP_CMP || fl.dead || fl.block != blk ||
+        (fl.width != 32u && fl.width != 64u) || fl.src0 >= id || fl.src1 >= id) return nullptr;
+    constexpr unsigned eq = 1u << 6, lt = 1u << 8, gt = 1u << 2, un = 1u << 3;
+    CCmpOp op = CCMP_EQ;
+    bool negate = false;
+    switch (kConditionMasks[cond] & (eq | lt | gt | un)) {
+      case eq: op = CCMP_EQ; break;
+      case lt | gt | un: op = CCMP_NE; break;
+      case lt: op = CCMP_LT; break;
+      case lt | eq: op = CCMP_LE; break;
+      case gt: op = CCMP_GT; break;
+      case gt | eq: op = CCMP_GE; break;
+      case lt | un: op = CCMP_GE; negate = true; break;
+      case gt | un: op = CCMP_LE; negate = true; break;
+      case lt | eq | un: op = CCMP_GT; negate = true; break;
+      case gt | eq | un: op = CCMP_LT; negate = true; break;
+      default: return nullptr;  // VS/VC: explicit four-way flags.
+    }
+    const CType fp = CType::f(fl.width);
+    auto* a = fp_scalar_operand(fl.src0, fl.width, fl.pc, blk, depth);
+    auto* b = fp_scalar_operand(fl.src1, fl.width, fl.pc, blk, depth);
+    if (!a || !b || !a->type.equals(fp) || !b->type.equals(fp)) return nullptr;
+    auto* pred = builder->make_compare(op, a, b, fl.pc, blk);
+    return negate ? builder->make_unary(CUN_LOG_NOT, pred, CType::bool_t(), fl.pc, blk) : pred;
+  }
+
   // A condition is a predicate on a flags value, not C truthiness of
   // the value. The packed NZCV encoding is shared by FP, integer and PHI.
   CExpr* build_nzcv_condition(uint32_t raw_id, uint8_t cond, uint64_t pc,
@@ -3942,6 +3978,7 @@ struct LoweringCtx {
       if (unhandled_op_count) ++*unhandled_op_count;
       return constant(0u);
     }
+    if (CExpr* pred = inline_fp_predicate(id, cc, blk, depth)) return pred;
     // REG-ADDS-W-GE (#10101): search uses ADDS W; CINC LT; ASR.
     // INT_MAX+1 sets both N and V. Comparing the wrapped sum with zero
     // would increment the wrong arm. Widen both signed words before adding,
@@ -4202,6 +4239,14 @@ struct LoweringCtx {
       CExpr* vbits = builder->make_bit_cast(CType::u(vb), value, pc, blk);
       CExpr* dst_bits = (vb == bits) ? vbits : required_cast(CType::u(bits), vbits, pc, blk);
       return builder->make_bit_cast(CType::f(bits), dst_bits, pc, blk);
+    }
+    if (display_abi_gaps && value->kind == CEXPR_CONST_INT && value->type.kind == CTYPE_UINT &&
+        value->type.width_bits >= bits) {
+      // MOVI V0.2S, #52, LSL #24 read as S0 is the literal 0x1p-23f. Keep
+      // the bit view for NaN and infinity, which have no C99 literal.
+      const uint64_t word = bits == 32u ? (value->int_val & 0xffffffffULL) : value->int_val;
+      const uint64_t exponent = bits == 32u ? 0x7f800000ULL : 0x7ff0000000000000ULL;
+      if ((word & exponent) != exponent) return builder->make_const_float_bits(word, bits == 32u, pc, blk);
     }
     if (value->type.kind == CTYPE_UINT || value->type.kind == CTYPE_INT) {
       // Raw integer bits residing in a V-register (e.g. unsigned __int128 PHI
@@ -4887,6 +4932,10 @@ struct LoweringCtx {
           t_expr = coerce_assign_rhs(sel_ty, t_expr, pc, blk, ins.src1);
           f_expr = coerce_assign_rhs(sel_ty, f_expr, pc, blk, ins.src2);
         }
+        // !(a <= b) ? x : y is exactly (a <= b) ? y : x, NaN included.
+        if (display_abi_gaps && cond && cond->kind == CEXPR_UNARY && cond->op == CUN_LOG_NOT &&
+            cond->lhs && cond->lhs->kind == CEXPR_COMPARE)
+          return builder->make_ternary(cond->lhs, f_expr, t_expr, sel_ty, pc, blk);
         return builder->make_ternary(cond, t_expr, f_expr, sel_ty, pc, blk);
       }
 
@@ -5919,45 +5968,6 @@ static inline CExpr* build_term_cond(const LoweringCtx& lctx,
     if (folded_cmp && folded_cmp->op != CMP_NONE) {
       CExpr* e = lctx.build_folded_cmp_expr(*folded_cmp, pc, blk_id, 0u);
       if (e) return e;
-    }
-    // A direct, inline FCMP/B.cond observes only four possible NZCV words.
-    // Use an ordered C comparison (or its logical complement) instead of
-    // materializing and testing that word. Never resample materialized flags,
-    // a PHI, a cross-block definition, or the strict recompilation path.
-    const uint32_t id = follow_copies(lctx.insts, lctx.inst_count, term.val);
-    if (lctx.display_abi_gaps && id < lctx.inst_count && term.cond < 14u &&
-        lctx.materialized && !lctx.materialized[id]) {
-      const auto& fl = lctx.insts[id];
-      if (fl.op == OP_FP_CMP && !fl.dead && fl.block == blk_id &&
-          (fl.width == 32u || fl.width == 64u) && fl.src0 < id && fl.src1 < id) {
-        constexpr unsigned eq = 1u << 6, lt = 1u << 8, gt = 1u << 2, un = 1u << 3;
-        const unsigned outcomes = kConditionMasks[term.cond] & (eq | lt | gt | un);
-        CCmpOp op = CCMP_EQ;
-        bool negate = false, simple = true;
-        switch (outcomes) {
-          case eq: op = CCMP_EQ; break;
-          case lt | gt | un: op = CCMP_NE; break;
-          case lt: op = CCMP_LT; break;
-          case lt | eq: op = CCMP_LE; break;
-          case gt: op = CCMP_GT; break;
-          case gt | eq: op = CCMP_GE; break;
-          case lt | un: op = CCMP_GE; negate = true; break;
-          case gt | un: op = CCMP_LE; negate = true; break;
-          case lt | eq | un: op = CCMP_GT; negate = true; break;
-          case gt | eq | un: op = CCMP_LT; negate = true; break;
-          default: simple = false; break;  // VS/VC: explicit four-way flags.
-        }
-        if (simple) {
-          const CType fp = CType::f(fl.width);
-          auto* a = lctx.fp_scalar_operand(fl.src0, fl.width, fl.pc, blk_id, 0u);
-          auto* b = lctx.fp_scalar_operand(fl.src1, fl.width, fl.pc, blk_id, 0u);
-          if (a && b && a->type.equals(fp) && b->type.equals(fp)) {
-            auto* pred = lctx.builder->make_compare(op, a, b, fl.pc, blk_id);
-            // !(a <= b) includes unordered; a > b does not.
-            return negate ? lctx.builder->make_unary(CUN_LOG_NOT, pred, CType::bool_t(), fl.pc, blk_id) : pred;
-          }
-        }
-      }
     }
     return lctx.build_nzcv_condition(term.val, term.cond, pc, blk_id, 0u);
   }

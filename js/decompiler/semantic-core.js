@@ -1516,6 +1516,24 @@ function definitionMayOverrideCandidate(ir, definition, candidateDefinition) {
   return blockCanReach(ir, candidateDefinition.block, definition.block);
 }
 
+// REG-RETURN-LOOP-PHI (#10223): a definition inside a loop reaches the code
+// after the loop only through the header, whose PHI replaces it. Treating it as
+// a rival dropped the return value, so "while (x > 7) x -= 7; return x;" was
+// printed with "return 0;".
+function reachesWithoutBlock(ir, from, to, avoided) {
+  const seen = new Set([from]);
+  const stack = [from];
+  while (stack.length) {
+    for (const next of ir.blocks?.[stack.pop()]?.succ || []) {
+      if (next === avoided || seen.has(next)) continue;
+      if (next === to) return true;
+      seen.add(next);
+      stack.push(next);
+    }
+  }
+  return false;
+}
+
 export function reachingRegisterValue(ir, atInst, reg, optsOrIsAArch64 = undefined) {
   if (!ir || !atInst || !reg) return null;
   const isAArch64 = typeof optsOrIsAArch64 === 'boolean'
@@ -1590,7 +1608,9 @@ export function reachingRegisterValue(ir, atInst, reg, optsOrIsAArch64 = undefin
     if (bestRoot && stripCopyChain(v) === bestRoot) continue;
     const d = v.def;
     if (d === atInst || !definitionCanReachUse(ir, d, atInst)) continue;
-    if (definitionMayOverrideCandidate(ir, d, candidateDefinition)) return null;
+    if (definitionMayOverrideCandidate(ir, d, candidateDefinition)
+      && (candidateDefinition == null || d.block === candidateDefinition.block
+        || reachesWithoutBlock(ir, d.block, atInst.block, candidateDefinition.block))) return null;
   }
   return best?.clobbered ? null : best;
 }
@@ -2463,6 +2483,11 @@ function unaryText(inst, ctx) {
   const srcVal = valueOf(inst.args?.[0]);
   let a = renderValue(srcVal, ctx);
   const sub = String(inst.sub || '').toLowerCase();
+  const bitView = inst.extra?.vectorFloatInputs?.[0];
+  if (bitView) a = `__hex_f${bitView}_to_u${bitView}(${a})`;
+  // REG-ARM64-WX-CAST (#10223): W reads and writes are plain unsigned casts.
+  if (sub === '__hex_arm64_x_to_w') return `(uint32)${paren(a)}`;
+  if (sub === '__hex_arm64_w_to_x') return `(uint64)(uint32)${paren(a)}`;
   const castBits = inst.bits ?? inst.dst?.bits;
   const srcBits = srcVal?.bits ?? inst.args?.[0]?.bits ?? (/^s\d+$/i.test(String(srcVal?.reg || '')) ? 32 : 64);
   const srcIsFloat = Number(srcBits) === 32;
@@ -2502,6 +2527,9 @@ function unaryText(inst, ctx) {
   if (sub === 'scvtf' || sub === 'i2f') return `((${castBits === 32 ? 'float' : 'double'})(${intSrcBits === 32 ? 'int32_t' : 'int64_t'})${paren(a)})`;
   if (sub === 'ucvtf' || sub === 'u2f') return `((${castBits === 32 ? 'float' : 'double'})(${intSrcBits === 32 ? 'uint32_t' : 'uint64_t'})${paren(a)})`;
   if (sub === 'fcvt') return `((${castBits === 32 ? 'float' : 'double'})${paren(a)})`;
+  // Emitted helpers keep their exact name; safeIdent would strip the leading "__"
+  // and call a function that is never defined.
+  if (/^__hex_\w+$/.test(inst.sub || '')) return `${inst.sub}(${a})`;
   return `${safeIdent(inst.sub || 'un')}(${a})`;
 }
 
@@ -4467,8 +4495,12 @@ function phiVariableType(value, ctx) {
   return `${value.signed === true ? 'int' : 'uint'}${bits}`;
 }
 
+const FUNCTION_ENTRY_EDGE = -1;
+const VIRTUAL_ENTRY_ID = '@semantic-ssa-virtual-entry'; // semantics/ssa/contract.js
+
 function buildPhiLowering(ctx) {
   const ir = ctx.ir;
+  const entryIndex = ir.entry || 0;
   const blocks = ir.blocks || [];
   const reachable = ctx.graph?.reachable || new Set(blocks.map((_, i) => i));
   // Preserve ordinary caller-proved edge copies even when another path has
@@ -4528,8 +4560,13 @@ function buildPhiLowering(ctx) {
       let validCfg = true;
       const byPred = new Map();
       for (const edge of rawIncoming) {
-        const from = edge.from;
-        if (!Number.isInteger(from) || !blocks[from] || !(blocks[from].succ || []).includes(bi)) {
+        // REG-PHI-ENTRY-LOOP (#10223): a loop whose header is the function entry
+        // has no predecessor block for the arguments. That edge is the call
+        // itself; without its copy "phi(a2, v1 - 1)" read an unset local.
+        const from = edge.from == null && bi === entryIndex
+          && String(edge.semanticPredecessorBlockId ?? VIRTUAL_ENTRY_ID).startsWith(VIRTUAL_ENTRY_ID)
+          ? FUNCTION_ENTRY_EDGE : edge.from;
+        if (from !== FUNCTION_ENTRY_EDGE && (!Number.isInteger(from) || !blocks[from] || !(blocks[from].succ || []).includes(bi))) {
           validCfg = false;
           break;
         }
@@ -4555,7 +4592,7 @@ function buildPhiLowering(ctx) {
       varNames.set(v.id, name);
 
       for (const [from, val] of byPred) {
-        if (!reachable.has(from)) continue;
+        if (from !== FUNCTION_ENTRY_EDGE && !reachable.has(from)) continue;
         const edgeKey = `${from}->${bi}`;
         if (!edgeCopies.has(edgeKey)) edgeCopies.set(edgeKey, []);
         edgeCopies.get(edgeKey).push({ phi, dstId: v.id, dstName: name, dstType: type, value: val });
@@ -4649,7 +4686,7 @@ function emitPhiCopiesForEdge(fromBi, toBi, out, ctx, indent, anchorInst = null)
       dependencySource(incomingValue, ctx),
       anchorInst ? sourceForInst(anchorInst, 'phi-edge') : sourceOf(),
     );
-    const extra = typeof fromBi === 'number' ? { source, block: fromBi } : { source };
+    const extra = typeof fromBi === 'number' && fromBi !== FUNCTION_ENTRY_EDGE ? { source, block: fromBi } : { source };
     return line('stmt', indent, `${lhs} = ${rhs};`, fallbackRow, fallbackAddr, extra);
   };
 
@@ -5860,6 +5897,7 @@ export function decompileSemantic(model, rawOpts = {}) {
   const reachable = graph.reachable || new Set();
   let coverage;
   runBatchedEmission(() => {
+    emitPhiCopiesForEdge(FUNCTION_ENTRY_EDGE, ir.entry || 0, body, ctx, 1);
     emitRegion(ir.entry || 0, null, body, ctx, state, 1);
     missing = [...reachable].filter((b) => !state.visited.has(b));
     coverage = { mode: 'structured', reachable: reachable.size, emitted: state.visited.size, missing: missing.length, recovered: 0, structuredMissing: missing.length };
@@ -5986,6 +6024,7 @@ export function decompileSemantic(model, rawOpts = {}) {
     }
     beginInitialValueTrace(ctx);
     runBatchedEmission(() => {
+      emitPhiCopiesForEdge(FUNCTION_ENTRY_EDGE, ir.entry || 0, body, ctx, 1);
       body.push(...faithfulCfg(ctx, 1));
     });
     coverage = { mode: 'linear', reachable: reachable.size, emitted: reachable.size, missing: 0, recovered: missing.length, structuredMissing: missing.length };

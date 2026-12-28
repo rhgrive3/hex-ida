@@ -859,15 +859,21 @@ function addComparisonCarriers(ir, values, valuesById) {
 function markVectorBitMemory(instructions) {
   function producer(value) {
     const seen = new Set();
-    while (value?.def?.op === V1_OP.MOV && !seen.has(value) &&
+    while (value?.def?.op === V1_OP.MOV && !seen.has(value) && !value.def.extra?.scalarFpBitcopy &&
         [null, 'trunc', 'zext'].includes(value.def.sub) && value.def.args.length === 1) {
       seen.add(value);
       value = value.def.args[0]?.value;
     }
     return value?.def;
   }
+  // REG-ARM64-LANE-BITS (#10223): lane reads and lane-wise NEG are integer views
+  // of the register. "__hex_lane_32_0(*(double *)p)" converted the loaded number
+  // instead of taking its bits, so every lane of an LDR D came out wrong.
+  function laneOperation(inst) {
+    return inst?.op === V1_OP.UN && /^__hex_(?:lane|neg_lanes|smov|umov)_/.test(inst.sub);
+  }
   function vectorOperation(inst) {
-    return inst?.extra?.compatSource === 'vector-bits' ||
+    return inst?.extra?.compatSource === 'vector-bits' || laneOperation(inst) ||
       (inst?.op === V1_OP.BIN && inst.sub === 'xor' && inst.dst?.bits === 128 &&
         inst.extra?.attributes?.machineEffects?.operationMetadata?.vectorBitOp === 'xor3');
   }
@@ -876,24 +882,28 @@ function markVectorBitMemory(instructions) {
     inst.extra.float = false;
     inst.extra.vectorBits = true;
   }
+  // An FMOV from a general register carries bits, exactly like an FP load.
+  const isFpSource = def => def?.op === V1_OP.LOAD && def.extra?.float || def?.extra?.scalarFpBitcopy === 'toFloat';
   // #10106: a single load can also supply a floating-point operation.
   // Preserve its FP binding and reinterpret the bits at vector uses only.
-  const fpLoads = new Set();
+  const fpSources = new Set();
   for (const inst of instructions) {
     if (!inst.extra?.float || inst.op === V1_OP.LOAD || inst.op === V1_OP.STORE || vectorOperation(inst)) continue;
     for (const arg of inst.args) {
-      const load = producer(arg.value);
-      if (load?.op === V1_OP.LOAD && load.extra?.float) fpLoads.add(load);
+      const source = producer(arg.value);
+      if (isFpSource(source)) fpSources.add(source);
     }
   }
   for (const inst of instructions) {
     if (vectorOperation(inst)) {
       for (const [index, arg] of inst.args.entries()) {
-        const load = producer(arg.value);
-        if (load?.op !== V1_OP.LOAD || load.dst?.machineType?.kind !== 'bitvector') continue;
-        if (fpLoads.has(load) && [32, 64].includes(load.dst.bits)) {
-          (inst.extra.vectorFloatInputs ??= [0, 0])[index] = load.dst.bits;
-        } else mark(load);
+        const source = producer(arg.value);
+        const moved = source?.extra?.scalarFpBitcopy === 'toFloat';
+        if (!moved && (source?.op !== V1_OP.LOAD || source.dst?.machineType?.kind !== 'bitvector')) continue;
+        if (fpSources.has(source) && [32, 64].includes(source.dst.bits)) {
+          (inst.extra.vectorFloatInputs ??= [0, 0])[index] = source.dst.bits;
+        } else if (moved) delete source.extra.scalarFpBitcopy;
+        else mark(source);
       }
     }
   }
@@ -903,6 +913,13 @@ function markVectorBitMemory(instructions) {
     if (inst.op !== V1_OP.STORE || inst.args.length !== 1) continue;
     const source = producer(inst.args[0].value);
     if (vectorOperation(source) || (source?.op === V1_OP.LOAD && source.extra?.vectorBits)) mark(inst);
+  }
+  // REG-ARM64-LANE-BITS (#10223): FMOV Xd, Dn from integer vector bits is a plain
+  // copy. __hex_f64_to_u64() on a uint64 value would convert it to double first.
+  for (const inst of instructions) {
+    if (inst.extra?.scalarFpBitcopy !== 'toInteger') continue;
+    const source = producer(inst.args[0]?.value);
+    if (vectorOperation(source) || (source?.op === V1_OP.LOAD && source.extra?.vectorBits)) delete inst.extra.scalarFpBitcopy;
   }
 }
 
@@ -1173,7 +1190,8 @@ export function projectSemanticIrV2ToLegacyV1(input, options = {}) {
   }
   attachAbiProjectedArguments(projected, ir, valuesById, blockIndexById, options);
   finalizeLegacyProjection(projected, constantObserver, stateObserver);
-  if (vectorXor) markVectorBitMemory(projected.instructions);
+  if (vectorXor || projected.instructions.some(inst => inst.op === V1_OP.UN && String(inst.sub).startsWith('__hex_')))
+    markVectorBitMemory(projected.instructions);
   populateLegacyArguments(projected);
   projected.memorySafety = memorySafetySummary(projected);
   // `defUse` is deliberately not attached: the def-use index is the projected

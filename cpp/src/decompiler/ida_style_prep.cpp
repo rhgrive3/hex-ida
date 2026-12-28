@@ -229,6 +229,13 @@ static inline bool is_float_name_env(const SimplifyEnv& env, Str name) {
   return false;
 }
 
+// REG-FP-ELEMENT-NEGATION (#10223): with "float *a1", !(a1[5] > x) must not
+// become a1[5] <= x; the pointer name marks the element as floating.
+static inline bool is_fp_operand_env(const SimplifyEnv& env, Str name) {
+  return is_float_name_env(env, name) ||
+         (env.types && is_fp_operand_type(env.types->get(name)));
+}
+
 static inline bool is_integer_atom_env(const SimplifyEnv& env, Str atom) {
   if (is_literal_str(atom)) return true;
   if (env.types && c_int_info(env.types->get(atom)) != 0u) return true;
@@ -1939,7 +1946,7 @@ bool split_declarations(StyleCtx& ctx, const AVec<StyleRec>& body, AVec<StyleRec
   for (uint32_t i = 0u; i < body.len; ++i) {
     if (ctx.check_oom()) return false;
     const StyleRec& r = body[i];
-    if (r.indent != ctx.body_indent || !is_decl_rec(r)) {
+    if (r.indent != ctx.body_indent || r.blank() || r.removed()) {
       if (!out.push(ctx.a, r)) { ctx.oom = true; return false; }
       continue;
     }
@@ -1987,7 +1994,18 @@ bool split_declarations(StyleCtx& ctx, const AVec<StyleRec>& body, AVec<StyleRec
     }
     Str type_str = code.slice(0u, type_end);
     Str rest = code.slice(sp, code.n - 1u);
-    if (rest.find_char(';') >= 0 || rest.find_char('[') >= 0 || rest.find_char('{') >= 0) {
+    // REG-SPLIT-UNTAGGED-DECL (#10223): plain-text input carries no decl kind and
+    // parse_decl accepts one declarator only, so "float v54, v55;" was skipped
+    // and neither name was typed. A leading known type name marks it instead.
+    if (!is_decl_rec(r) && !c_is_type_name(type_str)) {
+      if (!out.push(ctx.a, r)) { ctx.oom = true; return false; }
+      continue;
+    }
+    // REG-SPLIT-INDEXED-INIT (#10223): "float v1 = a1[5], v2 = a1[6];" must be
+    // split too. Bailing on an indexed initializer hid both names from the
+    // float-type table, and !(v2 > v1) became v2 <= v1 (wrong for NaN). Array
+    // declarators are still rejected below: a name must be followed by '='.
+    if (rest.find_char(';') >= 0 || rest.find_char('{') >= 0) {
       if (!out.push(ctx.a, r)) { ctx.oom = true; return false; }
       continue;
     }
@@ -3592,7 +3610,7 @@ Str simplify_expr(StyleCtx& ctx, Str code, const SimplifyEnv& env) {
     bool has_flt = false;
     if (!collect_idents(a, s, ids)) { ctx.oom = true; return s; }
     for (uint32_t i = 0u; i < ids.items.len; ++i) {
-      if (is_float_name_env(env, ids.items[i])) { has_flt = true; break; }
+      if (is_fp_operand_env(env, ids.items[i])) { has_flt = true; break; }
     }
     if (!has_flt) {
       s = c_simplify_negations(a, s, false);
@@ -3632,7 +3650,7 @@ Str simplify_expr(StyleCtx& ctx, Str code, const SimplifyEnv& env) {
           StrSet iids{};
           if (!collect_idents(a, inner, iids)) { ctx.oom = true; return s; }
           for (uint32_t ii = 0u; ii < iids.items.len; ++ii) {
-            if (is_float_name_env(env, iids.items[ii])) { inner_flt = true; break; }
+            if (is_fp_operand_env(env, iids.items[ii])) { inner_flt = true; break; }
           }
           if (!inner_flt && (inner.has_word(str_c("double")) || inner.has_word(str_c("float")))) {
             inner_flt = true;
@@ -3644,8 +3662,9 @@ Str simplify_expr(StyleCtx& ctx, Str code, const SimplifyEnv& env) {
               }
             }
           }
-          if (inner_flt) continue;
           Str op_s = inner.slice(op_k, op_k + op_len);
+          // == and != stay exact complements for NaN; only < <= > >= do not.
+          if (inner_flt && !op_s.eq_c("==") && !op_s.eq_c("!=")) continue;
           const char* inv = nullptr;
           if (op_s.eq_c(">=")) inv = "<";
           else if (op_s.eq_c("<=")) inv = ">";

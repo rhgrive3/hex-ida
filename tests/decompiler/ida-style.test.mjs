@@ -1378,3 +1378,61 @@ test('readable comparison rewrites never turn a hex floating literal into decima
     { input:transformed.code + '\n', encoding:'utf8', timeout:5000 });
   assert.equal(result.status, 0, result.stderr);
 });
+
+test('REG-FP-DECL-LIST: a relational float test keeps its result for NaN whatever declares the operand', () => {
+  // !(b > a) and b <= a differ when either is NaN. The operand is typed by the
+  // second name of a declaration list, by an indexed initializer (what a second
+  // pass over styled output sees), by a float * element, or by a plain local.
+  const bodies = {
+    list: ['float v54, v55;', 'v54 = a1[5];', 'v55 = a1[6];', 'note(v54); note(v54); note(v55); note(v55);', 'if ( !(v55 > v54) ) {', 'note(1.0f);', '}'],
+    indexed: ['float v1 = a1[5], v2 = a1[6];', 'note(v1); note(v1); note(v2); note(v2);', 'if ( !(v2 > v1) ) {', 'note(1.0f);', '}'],
+    element: ['if ( !(a1[6] > a1[5]) ) {', 'note(1.0f);', '}'],
+    pointee: ['if ( !(*a2 >= a2[1]) ) {', 'note(1.0f);', '}'],
+    looped: ['float v1, v2;', 'int n;', 'n = 0;', 'while ( 1 ) {', 'v1 = a1[n];', 'v2 = a1[n + 1];', 'if ( !(v2 > v1) ) {', 'break;', '}', 'n = n + 1;', '}', 'note((float)n);'],
+  };
+  const cc = ['clang','gcc'].find(bin => spawnSync(bin, ['--version'], { timeout:3000 }).status === 0);
+  assert.ok(cc, 'a local C compiler is required to run the emitted comparisons');
+  const sources = [], calls = [];
+  const previous = globalThis.HEX_ENGINE;
+  try {
+    for (const engine of ['js', previous]) {
+      if (engine === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = engine;
+      for (const [name, lines] of Object.entries(bodies)) {
+        const text = `void fixture(float *a1, double *a2)\n{\n${lines.map((x) => '    ' + x).join('\n')}\n}`;
+        const styled = idaStyleText(text, engine === 'js' ? { _engine:'js' } : {});
+        assert.equal(styled.applied, true, name);
+        const id = `${name}_${engine === 'js' ? 'js' : 'auto'}`;
+        sources.push(text.replace('fixture', `raw_${id}`), styled.code.replace('fixture', `styled_${id}`));
+        calls.push(`check(raw_${id}, styled_${id})`);
+      }
+    }
+  } finally {
+    if (previous === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = previous;
+  }
+  const program = `#include <math.h>
+#include <string.h>
+static float seen[2][32]; static int count, side;
+static void note(float v) { if (count < 32) seen[side][count++] = v; }
+${sources.join('\n')}
+static int check(void (*raw)(float *, double *), void (*styled)(float *, double *)) {
+  static const float v[4] = { 0.0f, 1.0f, -1.0f, NAN };
+  for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) {
+    float a[8] = { 0, 1, 2, 3, 4, v[i], v[j], NAN }; double b[2] = { v[i], v[j] };
+    memset(seen, 0, sizeof seen);
+    side = 0; count = 0; raw(a, b); int n = count;
+    side = 1; count = 0; styled(a, b);
+    if (n != count || memcmp(seen[0], seen[1], sizeof seen[0])) return 1;
+  }
+  return 0;
+}
+int main(void) { return ${calls.map((c, i) => `(${c} ? ${i + 1} : 0)`).reduce((l, r) => `(${l} ?: ${r})`)}; }
+`;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-style-nan-'));
+  try {
+    const exe = path.join(dir, 'check');
+    const built = spawnSync(cc, ['-std=gnu11', '-w', '-O1', '-x', 'c', '-o', exe, '-', '-lm'], { input:program, encoding:'utf8' });
+    assert.equal(built.status, 0, built.stderr + program);
+    const ran = spawnSync(exe, [], { timeout:5000 });
+    assert.equal(ran.status, 0, `${calls[ran.status - 1]}\n${program}`);
+  } finally { fs.rmSync(dir, { recursive:true, force:true }); }
+});

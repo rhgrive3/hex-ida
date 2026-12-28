@@ -104,6 +104,23 @@ void check_c(bool emit) {
       assert(c.find(" >> ") == std::string::npos);
       assert(c.find(" ? 6 : ") == std::string::npos);
     }
+    // REG-FCMP-VALUE-PREDICATE (#10223): FCMP; CSET W0,cond; RET uses the
+    // flags as a value. It kept the packed `3084 >> ...` lookup that the branch
+    // form no longer has. A negated test swaps its arms, because a >= b is not
+    // the same as !(a < b) when either operand is NaN.
+    char value_name[32];
+    std::snprintf(value_name, sizeof(value_name), "fp_value_%u", cond);
+    const uint32_t values[] = {kFcmpD0D1, 0x1a9f07e0u | ((cond ^ 1u) << 12u), kRet};
+    const auto value = decompile(values, value_name);
+    output(value);
+    if (predicates[cond]) {
+      std::string expected = predicates[cond];
+      if (expected[0] == '!') expected = expected.substr(2u, expected.size() - 3u) + " ? 0 : 1";
+      expected = "return " + expected + ";";
+      if (value.find(expected) == std::string::npos) std::fprintf(stderr, "%s", value.c_str());
+      assert(value.find(expected) != std::string::npos);
+      assert(value.find(" >> ") == std::string::npos);
+    }
     if (cond == 12u) {
       const auto strict = decompile(words, "strict_fp_gt", IrV2OutputIntent::Recompile);
       assert(strict.find(" >> ") != std::string::npos); // exact strict pipeline unchanged.

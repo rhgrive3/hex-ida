@@ -458,3 +458,25 @@ test('empty then and constant-false leaf: preserve side effects, labels and dang
     assert.ok(out.some(r => /if \(next\(\)\);|entry: dead/.test(r.code)));
   }
 });
+
+test('REG-IMPOSSIBLE-BLOCK: a braced arm that can never run is dropped, its else is kept', () => {
+  const rec = (code, indent) => ({ code, indent, cmt:'', kind:'stmt' });
+  const open = [rec('int f(int a1)', 0), rec('{', 0)], close = [rec('return a1;', 1), rec('}', 0)];
+  // null: nothing to change
+  const polish = (all) => polishLayout(all, { elideBraces:true }) ?? all;
+  const show = (rows) => polish([...open, ...rows, ...close])
+    .filter((r) => !r.blank && r.code).map((r) => '  '.repeat(r.indent) + r.code);
+  const dead = [rec('if ( 1 == 0 )', 1), rec('{', 1), rec('g(1);', 2), rec('if ( a1 )', 2), rec('{', 2), rec('g(2);', 3), rec('g(3);', 3), rec('}', 2), rec('}', 1)];
+  const live = [rec('else', 1), rec('{', 1), rec('g(4);', 2), rec('while ( a1 )', 2), rec('{', 2), rec('--a1;', 3), rec('g(5);', 3), rec('}', 2), rec('}', 1)];
+  const before = rec('g(0);', 1);
+  assert.deepEqual(show([before, ...dead]), ['int f(int a1)', '{', '  g(0);', '  return a1;', '}']);
+  assert.deepEqual(show([before, ...dead, ...live]), ['int f(int a1)', '{', '  g(0);', '  g(4);', '  while ( a1 )', '  {', '    --a1;', '    g(5);', '  }', '  return a1;', '}']);
+  // Kept as they are: a jump target inside, a directive, an outer brace-less
+  // head that would lose its body, and an else whose declaration needs a scope.
+  const label = dead.slice(); label.splice(2, 0, rec('LABEL_3:', 1));
+  const directive = dead.slice(); directive.splice(2, 0, rec('#pragma keep', 0));
+  const scoped = live.slice(); scoped.splice(2, 0, rec('int v9;', 2));
+  for (const rows of [[before, ...label], [before, ...directive], [rec('if ( a1 )', 1), ...dead.map((r) => ({ ...r, indent:r.indent + 1 }))], [before, ...dead, ...scoped]]) {
+    assert.ok(show(rows).some((line) => line.includes('1 == 0')), show(rows).join('\n'));
+  }
+});

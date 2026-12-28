@@ -27,7 +27,7 @@
  * cmt, kind, blank }); `code` has string literals and block comments masked.
  */
 
-import { hasMessageSend } from './ida-style-lex.js';
+import { hasMessageSend, splitTop } from './ida-style-lex.js';
 import { findTopComparisonWasm, negateConditionWasm, analyseCfgWasm, structureStateMachineWasm, structureLoopsWasm } from './ida-structure-wasm-bridge.js';
 
 const CASE_RE = /^case\s+(-?(?:0[xX][0-9A-Fa-f]+|\d+))[uUlL]*\s*:(?:\s*__hexlit\d+__)*$/;
@@ -132,18 +132,34 @@ function identsOf(s) {
   return s.match(IDENT_RE) ?? [];
 }
 
-function isFloatDecl(code) {
+// REG-FP-DECL-LIST (#10223): names of every floating declarator on a line.
+// Only the first name of "float a, b;" used to be registered, so !(b > x) was
+// inverted to b <= x (false for NaN). Pointers and arrays count too, because the
+// compared operand is then an element such as p[1]. Mirrors visit_fp_declarators
+// and is_fp_operand_type in cpp/src/decompiler/decomp_arena.hpp.
+export function isFloatOperandType(type) {
+  return /^(?:const\s+)*(?:float|double)[\s*]*$/.test(String(type ?? '').trim());
+}
+
+export function floatDeclaratorNames(code) {
   const c0 = code.charCodeAt(0);
-  // Fast reject: must start with f/d/l/c/v/s (float, double, long, const, volatile, static)
-  if (c0 !== 102 && c0 !== 100 && c0 !== 108 && c0 !== 99 && c0 !== 118 && c0 !== 115) return null;
-  return /^(?:const\s+|volatile\s+|static\s+)?(?:long\s+double|double|float)\s+([A-Za-z_][A-Za-z0-9_]*)\b/.exec(code);
+  // Fast reject: must start with f/d/l/c/v/s/r (float, double, long, const, volatile, static, register)
+  if (c0 !== 102 && c0 !== 100 && c0 !== 108 && c0 !== 99 && c0 !== 118 && c0 !== 115 && c0 !== 114) return [];
+  const m = /^(?:(?:const|volatile|static|register)\s+)*(?:long\s+double|double|float)(?=[\s*])([^;]*)/.exec(code);
+  if (!m) return [];
+  const names = [];
+  for (const part of splitTop(m[1], ',')) {
+    const name = /^[\s*]*([A-Za-z_][A-Za-z0-9_]*)\b/.exec(part)?.[1];
+    if (name) names.push(name);
+  }
+  return names;
 }
 
 function collectFloatNames(recs, options = {}) {
   const set = new Set();
   if (options.sig?.params instanceof Map) {
     for (const [k, v] of options.sig.params) {
-      if (v === 'float' || v === 'double') set.add(k);
+      if (isFloatOperandType(v)) set.add(k);
     }
   }
   if (options.floatNames) {
@@ -152,8 +168,7 @@ function collectFloatNames(recs, options = {}) {
   for (let i = 0; i < recs.length; i++) {
     const r = recs[i];
     if (!r || r.blank || r.removed || !r.code) continue;
-    const m = isFloatDecl(r.code);
-    if (m) set.add(m[1]);
+    for (const name of floatDeclaratorNames(r.code)) set.add(name);
   }
   const pred = typeof options.isFloat === 'function' ? options.isFloat : null;
   return (name) => set.has(name) || FLOAT_REG_RE.test(name) || (pred ? pred(name) : false);

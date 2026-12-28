@@ -2325,8 +2325,10 @@ function buildValueRaw(v, state, flags = {}) {
       if (d.extra?.negate) out = expr.unary('neg', out, v.bits || 64, signedFor(state, v), origin(d, v));
       }
     } else if (d.op === 'un') {
-      const a = buildArg(d.args?.[0], state);
+      let a = buildArg(d.args?.[0], state);
       const sub = String(d.sub || '');
+      const bitView = d.extra?.vectorFloatInputs?.[0];
+      if (bitView) a = expr.intrinsic(`__hex_f${bitView}_to_u${bitView}`, [a], bitView, false, origin(d, v));
       const subLower = sub.toLowerCase();
       const extWidthMap = { b: 8, h: 16, w: 32, '8': 8, '16': 16, '32': 32 };
       if (subLower === 'is-zero' || subLower === 'is_zero') {
@@ -2345,7 +2347,14 @@ function buildValueRaw(v, state, flags = {}) {
         const dstBits = v.bits || 64;
         const narrowed = fromBits < (a.bits || 64) ? expr.unary('trunc', a, fromBits, false, origin(d, v)) : a;
         out = expr.unary('zext', narrowed, dstBits, false, origin(d, v), { fromBits });
-      } else {
+      } else if (sub === '__hex_arm64_x_to_w') {
+        // REG-ARM64-WX-CAST (#10223): W reads and writes are plain unsigned
+        // casts; opaque helper calls around every W operation hid the code.
+        out = expr.unary('trunc', a, 32, false, origin(d, v), { fromBits: 64 });
+      } else if (sub === '__hex_arm64_w_to_x') {
+        const low = a.bits === 32 && a.signed === false ? a : expr.unary('trunc', a, 32, false, origin(d, v), { fromBits: 32 });
+        out = expr.unary('zext', low, 64, false, origin(d, v), { fromBits: 32 });
+} else {
         const srcBits = d.args?.[0]?.bits ?? valueOf(d.args?.[0])?.bits;
         const extra = srcBits != null ? { fromBits: Number(srcBits) } : {};
         out = expr.unary(sub, a, v.bits || d.bits || 64, signedFor(state, v), origin(d, v), extra);

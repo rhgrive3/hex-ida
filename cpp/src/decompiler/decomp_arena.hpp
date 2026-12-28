@@ -112,6 +112,49 @@ struct Str {
   }
 };
 
+// REG-FP-DECL-LIST (#10223): visit every floating declarator of a local
+// declaration. "float a, b;" used to register only a, so a later inversion
+// rewrote !(b > x) as b <= x, which is false for NaN. Pointers and arrays
+// count as well: the compared operand is then an element such as p[1].
+template<class Visit> inline bool visit_fp_declarators(Str code, Visit&& visit) {
+  uint32_t p = 0u;
+  auto word = [&]() -> Str {
+    while (p < code.n && is_ws(code.p[p])) ++p;
+    const uint32_t s = p;
+    while (p < code.n && is_word(code.p[p])) ++p;
+    return code.slice(s, p);
+  };
+  Str w = word();
+  while (w.eq_c("const") || w.eq_c("volatile") || w.eq_c("static") || w.eq_c("register")) w = word();
+  if (w.eq_c("long")) w = word().eq_c("double") ? Str{"double", 6u} : Str{};
+  if (!w.eq_c("float") && !w.eq_c("double")) return true;
+  if (p >= code.n || (!is_ws(code.p[p]) && code.p[p] != '*')) return true;
+  while (p < code.n) {
+    while (p < code.n && (is_ws(code.p[p]) || code.p[p] == '*')) ++p;
+    const Str name = word();
+    if (name.n && is_ident_start(name.p[0]) && !visit(name)) return false;
+    int32_t depth = 0;
+    for (; p < code.n; ++p) {
+      const char c = code.p[p];
+      if (c == '(' || c == '[' || c == '{') ++depth;
+      else if (c == ')' || c == ']' || c == '}') --depth;
+      else if (depth == 0 && (c == ',' || c == ';')) break;
+    }
+    if (p >= code.n || code.p[p] == ';') break;
+    ++p;
+  }
+  return true;
+}
+
+// REG-FP-ELEMENT-NEGATION (#10223): "float" / "double", or a pointer to one.
+// Only for deciding whether a relational comparison may be inverted.
+static inline bool is_fp_operand_type(Str t) {
+  t = t.trim();
+  while (t.starts_with_c("const") && t.n > 5u && is_ws(t.p[5])) t = t.slice(6u, t.n).trim();
+  while (t.n > 0u && t.p[t.n - 1u] == '*') t = t.slice(0u, t.n - 1u).trim();
+  return t.eq_c("float") || t.eq_c("double");
+}
+
 static inline Str str_c(const char* s) {
   uint32_t k = 0;
   while (s[k]) ++k;

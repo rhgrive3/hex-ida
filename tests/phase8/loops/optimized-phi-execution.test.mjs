@@ -23,6 +23,22 @@ const programs = [
       'sub x0, x0, #1', 'cbnz x0, .Lagain', '.Lfinish:', 'mov x0, x1', 'ret'].join('\n'),
     reference: n => n * (n + 1) / 2,
   },
+  // REG-PHI-ENTRY-LOOP / REG-RETURN-LOOP-PHI (#10223): the loop header is the
+  // function entry, so the argument copy belongs to the call edge, and the value
+  // live after the loop is the header PHI. These printed "phi(a1, x0 - 7)" with
+  // an unset local and "return 0".
+  {
+    name: 'entry_remainder',
+    assembly: ['.Lagain:', 'cmp x0, #7', 'b.ls .Lfinish', 'sub x0, x0, #7', 'b .Lagain',
+      '.Lfinish:', 'ret'].join('\n'),
+    reference: n => n ? (n - 1) % 7 + 1 : 0,
+  },
+  {
+    name: 'entry_gcd_84', arguments: n => n + ', 84',
+    assembly: ['.Lagain:', 'cbz x1, .Lfinish', 'udiv x2, x0, x1', 'msub x2, x2, x1, x0',
+      'mov x0, x1', 'mov x1, x2', 'b .Lagain', '.Lfinish:', 'ret'].join('\n'),
+    reference: n => { let a = n, b = 84; while (b) [a, b] = [b, a % b]; return a; },
+  },
 ];
 const compiler = ['cc', 'gcc', 'clang'].find(candidate => spawnSync(candidate, ['--version']).status === 0);
 for (const phase8Optimize of [false, true]) test('edge copies preserve ordinary CFG results, optimize=' + phase8Optimize, () => {
@@ -40,8 +56,8 @@ for (const phase8Optimize of [false, true]) test('edge copies preserve ordinary 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-phi-execution-'));
   try {
     const source = functions.join('\n') + '\nint main(void) {\n' +
-      programs.flatMap(({ name, reference }) => Array.from({ length:128 }, (_, n) =>
-        'if (' + name + '(' + n + ') != ' + reference(n) + ') return ' + (n % 254 + 1) + ';')).join('\n') + '\nreturn 0;\n}';
+      programs.flatMap(({ name, reference, arguments: args = String }) => Array.from({ length:128 }, (_, n) =>
+        'if (' + name + '(' + args(n) + ') != ' + reference(n) + ') return ' + (n % 254 + 1) + ';')).join('\n') + '\nreturn 0;\n}';
     const executable = path.join(dir, 'check');
     for (const flag of ['-O0', '-O2']) {
       const built = spawnSync(compiler, ['-std=gnu11', flag, '-Werror=implicit-function-declaration',

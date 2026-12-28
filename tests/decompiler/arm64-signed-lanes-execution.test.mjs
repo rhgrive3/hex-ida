@@ -155,3 +155,51 @@ test('serialized compatibility rejects forged machine operation kinds at full pr
       'the unrelated genuine lane move must still be active');
   }
 });
+
+// REG-ARM64-LANE-BITS (#10223): LDR D / STR D around lane operations move raw
+// bits. A double view converted the number, and the helper lost its "__" prefix
+// on the condition route, so the emitted C called an undefined function.
+for (const phase8Optimize of [false,true]) test('lane operations on a loaded D register keep its bits, optimize='+phase8Optimize,()=>{
+  const functions=[], checks=[];
+  // `shared` also feeds the same load to FADD, which still needs the number. The
+  // optimize route prints any LDR D as "double x = *(uint64 *)p" even without a
+  // lane operation (same before this change), so only the ordinary route has it.
+  for (const shared of phase8Optimize ? [false] : [false,true]) {
+    const name='loaded_d_'+Number(shared);
+    const source=render(name,'ldr d0,[x0]\nneg v1.2s,v0.2s\nstr d1,[x0]\n'+(shared?'fadd d2,d0,d0\nstr d2,[x0,#8]\n':'')
+      +'ldr w3,[x0,#16]\ncmp w3,#10\nb.hi .Lwide\nsmov x1,v0.s[0]\nmov w2,v0.s[1]\nneg w2,w2\nadd x0,x1,x2\nret\n.Lwide:\nmov w0,w3\nret',phase8Optimize)
+      .replace(/\bhex_struct_a1\b/g,'cells_'+Number(shared)); // both programs share one translation unit
+    assert.doesNotMatch(source,/(?<!_)\bhex_(?:arm64|lane|neg|smov|umov)_/);
+    assert.doesNotMatch(source,/__hex_arm64_(?:x_to_w|w_to_x)/);
+    functions.push(source);
+    for (const bits of [0x4059000000000000n,0x0000000180000000n,0xffffffff00000007n,0x3ff8000012345678n]) for (const wide of [0n,10n,11n,0xffffffffn]) {
+      const low=BigInt.asUintN(32,bits), high=bits>>32n;
+      const negated=BigInt.asUintN(32,-low)|(BigInt.asUintN(32,-high)<<32n);
+      const want=wide>10n?wide:BigInt.asUintN(64,BigInt.asIntN(32,low)+BigInt.asUintN(32,-high));
+      const buffer=new DataView(new ArrayBuffer(8)); buffer.setBigUint64(0,bits);
+      const number=buffer.getFloat64(0); buffer.setFloat64(0,number+number);
+      const u64=v=>'0x'+v.toString(16)+'ULL';
+      checks.push('{ uint64_t cell[3] = {'+u64(bits)+',0,'+u64(wide|0xabcd00000000n)+'}; if ((uint64_t)'+name+'((uintptr_t)cell) != '+u64(want)
+        +' || cell[0] != '+u64(negated)+(shared && !Number.isNaN(number)?' || cell[1] != '+u64(buffer.getBigUint64(0)):'')+') return 1; }');
+    }
+  }
+  // FMOV between X and D is a copy of bits in both directions. The integer
+  // result of a lane NEG must not pass through __hex_f64_to_u64().
+  const moved=render('moved_d','fmov d0,x0\nneg v1.2s,v0.2s\nfmov x0,d1\nret',phase8Optimize);
+  assert.doesNotMatch(moved,/__hex_f64_to_u64|__hex_u64_to_f64/);
+  functions.push(moved);
+  for (const bits of [0x4059000000000000n,0x0000000180000000n,0xffffffff00000007n]) {
+    const want=BigInt.asUintN(32,-BigInt.asUintN(32,bits))|(BigInt.asUintN(32,-(bits>>32n))<<32n);
+    checks.push('if ((uint64_t)moved_d(0x'+bits.toString(16)+'ULL) != 0x'+want.toString(16)+'ULL) return 2;');
+  }
+  if (!cc) return;
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hex-loaded-d-'));
+  try {
+    const exe=path.join(dir,'check'), program=functions.join('\n')+'\nint main(void){\n'+checks.join('\n')+'\nreturn 0;}\n';
+    for(const flag of ['-O0','-O2']){
+      const build=spawnSync(cc,['-std=gnu11',flag,'-fno-strict-aliasing','-Werror=implicit-function-declaration','-x','c','-o',exe,'-'],{input:program,encoding:'utf8'});
+      assert.equal(build.status,0,build.stderr?.slice(0,2200)+program.slice(0,3000));
+      assert.equal(spawnSync(exe,[],{timeout:3000}).status,0,functions.join('\n'));
+    }
+  } finally{fs.rmSync(dir,{force:true,recursive:true});}
+});
