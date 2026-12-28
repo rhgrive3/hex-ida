@@ -666,8 +666,8 @@ test('REG-STRINGS-OPEN: with the engine the first rows show at once and the rest
     try {
       await waitFor(() => /row-0/.test(host.textContent), 'the first rows wait for the whole file');
       assert.match(host.querySelector('.ui-strings-status').textContent, /4\/15/);
-      assert.equal(host.querySelector('.ui-status-action'), null, 'a press would abort the scan that it asks for');
-      assert.equal(host.querySelector('.ui-complete-note'), null);
+      assert.ok(!host.querySelector('.ui-status-action'), 'a press would abort the scan that it asks for');
+      assert.ok(!host.querySelector('.ui-complete-note'));
       release();
       await waitFor(() => host.querySelector('.ui-complete-note'), 'the scan still needs a press');
       assert.match(host.textContent, /row-14/);
@@ -689,10 +689,25 @@ test('REG-STRINGS-OPEN: empty first regions go on by themselves, and a failed re
   });
   await withFakeEnv(async ({ doc }) => {
     broken = true;
-    const { host, view } = open(doc, 0);
+    const { host, view, signals } = open(doc, 0);
     try {
       const button = await waitFor(() => host.querySelector('.ui-status-action'), 'a failed continuation left no way on');
-      assert.match(host.textContent, /row-0/);
+      const before = signals.size;
+      button.click();
+      button.click();
+      const again = await waitFor(() => host.querySelector('.ui-status-action'), 'a second failure left no way on');
+      assert.equal(signals.size, before + 1, 'two presses start one scan');
+      assert.match(host.textContent, /row-0/, 'the rows found so far stay');
+      broken = false;
+      again.click();
+      await waitFor(() => /row-14/.test(host.textContent), 'the button did nothing');
+    } finally { view.dispose(); }
+  });
+  await withFakeEnv(async ({ doc }) => {
+    broken = true;
+    const { host, view } = open(doc, 4);
+    try {
+      const button = await waitFor(() => host.querySelector('.ui-status-action'), 'empty first regions and a failure left no way on');
       broken = false;
       button.click();
       await waitFor(() => /row-14/.test(host.textContent), 'the button did nothing');

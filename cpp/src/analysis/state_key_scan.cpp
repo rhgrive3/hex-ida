@@ -366,7 +366,7 @@ struct Scanner {
           if ((flags & Write) && (s.field_flags[i] & Read) && !(flags & Reset)) s.field_flags[i] |= Update;
           if ((flags & Write) && !(s.field_flags[i] & Write)) {
             s.field_sites[i] = site;
-            if (f.span) s.fields[i].span = f.span;
+            s.fields[i].span = f.span; // 0: a callee stores, of a width not known here
           }
           // Load, then clear: still only a reset until a computed store follows.
           s.field_flags[i] |= flags & (s.field_flags[i] & Write ? ~U(Reset) : ~U(0));
@@ -930,7 +930,10 @@ int32_t hex_state_key_scan(uint32_t* data, uint32_t size, uint32_t op) {
       for (U j = 0; j < s.field_count; ++j) cells.holding(s.fields[j], [&](U c) {
         U& flags = s.cell_flags[c];
         if (!flags) s.touched[touched++] = uint16_t(c);
-        if (!flags || ((s.field_flags[j] & Write) && !(flags & Write))) s.cell_fields[c] = uint16_t(j);
+        // A value comes before its mask, whichever of them is stored first.
+        const auto at = [&](U k) { const Field& f = s.fields[k]; return place(f.kind, f.base, f.off).at; };
+        const bool writes = s.field_flags[j] & Write;
+        if (!flags || (writes && (!(flags & Write) || at(j) < at(s.cell_fields[c])))) s.cell_fields[c] = uint16_t(j);
         // Reset describes every write. One computed store clears it.
         const U all = flags | s.field_flags[j];
         const bool computed = ((flags & Write) && !(flags & Reset)) ||

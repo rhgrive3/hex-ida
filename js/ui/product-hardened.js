@@ -1264,14 +1264,20 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       if (goesOn) void run(result.status, true);
     } catch (error) {
       if (signal.aborted || disposed) return;
-      if (quiet && virtual) {
+      if (quiet) {
         // The rows found so far stay. Say why the rest is missing, with a way on.
+        let pressed = false;
         const failed = statusNotice(continueFrom?.reason || 'partial-strings', /** @type {any} */ ({
           lead:text('残りの領域を調べられませんでした: ', 'Could not scan the remaining regions: ') + String(error?.message || error),
           actionLabel:text('続きを調べる', 'Continue scanning'),
-          onAction:() => { if (!disposed) { pendingVirtualState = null; void run(continueFrom); } },
+          onAction:() => {
+            if (disposed || pressed) return;
+            pressed = true;
+            partialRow?.replaceChildren(loadingState(text('残りを調べています…', 'Scanning the rest…')));
+            void run(continueFrom, true);
+          },
         }));
-        if (partialRow?.parentElement === host) partialRow.replaceChildren(failed); else host.prepend(partialRow = scanStatus(failed));
+        if (partialRow?.parentElement === host) partialRow.replaceChildren(failed); else host.replaceChildren(partialRow = scanStatus(failed));
       } else {
         if (isBinaryUnboundError(error) || !app.store?.get?.('fileInfo')) host.replaceChildren(renderBinaryUnboundCard(app));
         else host.replaceChildren(errorState(text('文字列を検索できませんでした', 'Could not search strings'), String(error?.message || error)));

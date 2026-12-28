@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { VERDICT } from '../js/evidence.js';
 import { preferSavedValue } from '../js/analysis/saved-value-answer.js';
-import { collectCountdowns, collectStateKeys } from '../js/analysis/state-key-wasm.js';
+import { collectStateKeys } from '../js/analysis/state-key-wasm.js';
 import { compileGoal } from '../js/goalc.js';
 import { rankCandidates } from '../js/rank.js';
 import { findingCodeSite } from '../js/ui/finding-site.js';
@@ -82,7 +82,14 @@ test('the engine names the bytes that the instruction writes, not the whole cell
   const { top } = prefer(null, [{ addr:write.addr, score:60, reasons:[{ code:'state-key', points:56, detail:{ key:'coin', site:write.site, writes:true } }] }], { stateKeys });
   assert.equal(BigInt(top.base) + top.offset, coin.place.base + BigInt(coin.place.offset) + 4n);
   assert.equal(top.size, 4);
-  assert.ok(await collectCountdowns(input));
+
+  // Both halves are written, the mask first: the value is still the answer.
+  const both = new Program();
+  helper(both);
+  both.fn('save', op.subSp(0x40), [...FILLER, ['coin', 0x180]].map(([k, o]) => [op.adrp(8, STATE), op.ldrw(9, 8, o), op.ldrw(12, 8, o + 4), inlineKey(k), op.bl('helper')]), op.addSp(0x40), op.ret);
+  both.bump('earn', 0x184, 0x180);
+  const earn = (await collectStateKeys(both.build())).items.find(row => row.key === 'coin').uses.find(row => row.writes);
+  assert.deepEqual([earn.at, earn.width], [0, 4]);
 });
 
 test('an address below its base is folded, a pointed-to one keeps its sign', () => {
@@ -97,8 +104,10 @@ test('a question that asks for more than the saved value, or a weak vote, stays 
     return preferSavedValue(null, asked, [row(0x100n, 60, key)], { stateKeys }).verdict;
   };
   for (const [text, key] of [['コインが増える場所'], ['コインを増やしたい'], ['コインの数'], ['where coins increase'], ['add coin'], ['コイン'], ['スコアが加算される', 'score'],
-    ['経験値が増える処理', 'exp'], ['メダルを獲得する処理', 'medal'], ['HP', 'hp']]) assert.equal(verdict(text, key), VERDICT.LIKELY, text);
-  for (const [text, key] of [['敵のHP', 'hp'], ['enemy hp', 'hp'], ['ボスの体力', 'hp'], ['コインの最大値'], ['max coin'], ['coin cost']]) assert.equal(verdict(text, key), VERDICT.AMBIGUOUS, text);
+    ['経験値が増える処理', 'exp'], ['メダルを獲得する処理', 'medal'], ['HP', 'hp'],
+    ['コインを増やしてください'], ['コインを増やす方法'], ['コインを増やす関数はどこですか？'], ['コインを使う処理'], ['所持金を変更したい'], ['スコアを上げたい', 'score'], ['HPを回復する処理', 'hp'],
+    ['レベルアップ処理', 'level'], ['スタミナを消費する処理', 'stamina'], ['how to get more coins'], ['where is the score updated', 'score'], ['spend stamina', 'stamina'], ['level up', 'level']]) assert.equal(verdict(text, key), VERDICT.LIKELY, text);
+  for (const [text, key] of [['敵のHP', 'hp'], ['enemy hp', 'hp'], ['ボスの体力', 'hp'], ['コインの最大値'], ['max coin'], ['coin cost'], ['2PのHP', 'hp'], ['player 2 hp', 'hp'], ['レベルアップに必要な経験値', 'exp']]) assert.equal(verdict(text, key), VERDICT.AMBIGUOUS, text);
   const weak = [{ ...row(0x100n, 50, 'coin') }];
   weak[0].reasons[0].points = 4;
   assert.equal(prefer(null, weak).verdict, VERDICT.AMBIGUOUS);
@@ -122,4 +131,6 @@ test('one function that writes two matching values is as undecided as two functi
 test('open code on the results page goes to the write', () => {
   const { top } = prefer(null, [row(0x100n, 60, 'coin')]);
   assert.deepEqual(findingCodeSite({ address:null, source:{ top } }, { ownerStart:addr => addr < 0x200n ? 0x100n : null }), { address:0x140n, functionStart:0x100n });
+  // The last function of the list has no known end: its start is still code to open.
+  assert.deepEqual(findingCodeSite({ address:null, source:{ top } }, { ownerStart:addr => addr === 0x100n ? addr : null }), { address:0x100n, functionStart:0x100n });
 });

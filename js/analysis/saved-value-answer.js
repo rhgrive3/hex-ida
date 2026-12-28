@@ -18,21 +18,18 @@ const RIVAL = 0.85;
 // Points of a plain reset in state_key_rank.cpp. A place that dozens of
 // functions write gets less, because it singles out nobody.
 const TELLING = 18;
-const REQUEST = /増(?:える|えた|やす|やし|や|加)|減(?:る|った|らす|らし|ら|少)|加算|減算|獲得|取得|入手|上が[るり]|上昇|変わ[るり]|変化|変更|更新|変え[るた]?|保存|書き?換え[るた]?|場所|処理|関数|メソッド|命令|コード|アドレス|メモリ|変数|フィールド|所持|残高|金額|現在|自分|数値|数|値|量|所|どこ|探す|する|される|され|した|して|いる|たい|こと|とき|時|の|が|を|は|に|へ|で|と|も|や|な|[\s・、。?？!！]+/gu;
-const REQUEST_WORDS = new Set(('a an the is are was be of for in at to by on and or my me i where which what when how does do find show get gets set sets add adds added '
-  + 'increase increases increased decrease decreases gain gains gained earn earns earned change changes changed update updates save saved store stored write writes '
-  + 'value values amount balance number count counter total place location function method code address memory field variable current player user').split(' '));
-
-/** Whether the question names more than the goal, like the enemy's HP or a maximum. A key such as "hp" does not answer that part. */
-function asksForMore(goal) {
-  const text = String(goal?.text ?? '');
-  if (!text || presetLabelId(text)) return false;
-  let rest = text.normalize('NFKC');
-  for (const re of goal.strong || []) rest = rest.replace(new RegExp(re.source, re.flags.replace(/[gy]/g, '') + 'g'), ' ');
-  rest = rest.replace(REQUEST, ' ');
-  return (rest.match(/[a-z]{2,}|[^\s\x00-\x7f]/giu) || []).some(word => !REQUEST_WORDS.has(word.toLowerCase()) && word !== 's');
-}
 const hex = value => `0x${value.toString(16).toUpperCase()}`;
+
+// Whose value, which bound of it, or a value about it. A key such as "hp" does not say that it is the enemy's.
+const OWNER = /敵|相手|味方|仲間|ボス|モンスター|\bcpu\b|\b(?:enem(?:y|ies)|boss(?:es)?|opponents?|rivals?|all(?:y|ies)|monsters?|npcs?|teammates?)\b/iu;
+const BOUND = /最大|最小|最高|最低|上限|下限|ハイスコア|ベスト|前回|累計|\b(?:max(?:imum)?|min(?:imum)?|limit|cap|high(?:est)?|low(?:est)?|best|previous|last)\b/iu;
+const ABOUT = /価格|値段|費用|コスト|必要|倍率|確率|割合|報酬|単価|ランキング|\b(?:costs?|prices?|required|needed|multiplier|rate|ratio|chance|rewards?|ranking)\b/iu;
+const NUMBERED = /(?<![a-z_])(?:[a-z]\s*player|player\s*[a-z0-9]|[0-9]+\s*[pP]|[pP]\s*[0-9]+)(?![a-z])|(?:level|lv\.?|レベル)\s*[0-9]+/iu;
+/** Whether the question names more than the saved value. */
+function asksForMore(goal) {
+  const text = String(goal?.text ?? '').normalize('NFKC');
+  return text !== '' && !presetLabelId(text) && [OWNER, BOUND, ABOUT, NUMBERED].some(re => re.test(text));
+}
 
 function savedPlace(candidate, items, timers) {
   for (const reason of candidate?.reasons || []) {
