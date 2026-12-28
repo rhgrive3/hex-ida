@@ -1309,15 +1309,21 @@ async function reviewRegressions() {
     await page.evaluate(() => {
       const api = window.__app.analysisQueries;
       const instructions = api.instructions.bind(api);
-      const gate = Promise.withResolvers();
-      window.releaseWidths = gate.resolve;
-      window.widthReads = 0;
-      api.instructions = async (...args) => {
-        const result = await instructions(...args);
-        window.widthReads++;
-        await gate.promise;
-        return result;
+      window.holdWidths = () => {
+        const gate = Promise.withResolvers();
+        window.releaseWidths = gate.resolve;
+        window.widthReads = 0;
+        window.widthSignal = null;
+        api.instructions = async (...args) => {
+          const result = await instructions(...args);
+          const first = ++window.widthReads === 1;
+          if (first) window.widthSignal = args[3].signal;
+          const outcome = await gate.promise;
+          if (first && outcome === 'reject') throw new Error('transient instruction lookup failure');
+          return result;
+        };
       };
+      window.holdWidths();
     });
     await go(page, '/function/' + 0x401000 + '/pseudocode');
     try {
@@ -1332,6 +1338,50 @@ async function reviewRegressions() {
     assert.equal(await page.evaluate(() => window.widthReads), 1);
     assert.ok(await page.locator('.ui-pseudocode-line.patched').count() > 0);
     assert.deepEqual(await page.locator('.ui-asm-row.patched').evaluateAll(rows =>
+      rows.map(row => BigInt(row.dataset.address))), [0x401002n]);
+  });
+  // REG-X86-PATCH-MARKS (#10217): a painted function still owns the
+  // pending width lookup, and a failed lookup must not poison a reopened pane.
+  const reopenWithWidthsHeld = async () => {
+    await go(page, '/results');
+    await page.locator('.ui-asm-pane').waitFor({ state: 'detached' });
+    await page.evaluate(() => window.holdWidths());
+    await go(page, '/function/' + 0x401000 + '/pseudocode');
+    await page.waitForFunction(() => window.widthReads > 0);
+    await page.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
+  };
+  await check('REG-X86-PATCH-MARKS: leaving pseudocode cancels the pending width lookup', async () => {
+    await reopenWithWidthsHeld();
+    try {
+      await go(page, '/results');
+      await page.locator('.ui-asm-pane').waitFor({ state: 'detached' });
+      assert.equal(await page.evaluate(() => window.widthSignal.aborted), true);
+    } finally {
+      await page.evaluate(() => window.releaseWidths());
+    }
+  });
+  await check('REG-X86-PATCH-MARKS: reopening assembly retries a rejected lookup and updates both panes', async () => {
+    await reopenWithWidthsHeld();
+    const pane = page.locator('.ui-asm-pane');
+    // The pane starts loading in its first ResizeObserver callback. Fail
+    // only after it has joined the request already made by pseudocode.
+    await pane.evaluate(node => new Promise(resolve => {
+      const observer = new ResizeObserver(() => {
+        if (!node.offsetWidth) return;
+        observer.disconnect();
+        window.releaseWidths('reject');
+        resolve();
+      });
+      observer.observe(node);
+    }));
+    const failure = pane.getByText('命令を表示できません');
+    await failure.waitFor();
+    await pane.getByRole('button', { name: 'アセンブリを隠す' }).click();
+    await page.locator('.ui-asm-strip').click();
+    await pane.locator('.ui-asm-row').first().or(failure).waitFor();
+    assert.equal(await page.evaluate(() => window.widthReads), 2);
+    assert.ok(await page.locator('.ui-pseudocode-line.patched').count() > 0);
+    assert.deepEqual(await pane.locator('.ui-asm-row.patched').evaluateAll(rows =>
       rows.map(row => BigInt(row.dataset.address))), [0x401002n]);
   });
   await close();

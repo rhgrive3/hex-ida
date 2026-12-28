@@ -4793,23 +4793,36 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         // REG-X86-PATCH-MARKS (tests/ui/workbench-columns.browser.mjs):
         // +3 belongs to the second two-byte instruction. Share the decoded
         // widths between the two views, including when the pane is closed.
-        let patchedRows = null;
+        let loadPatchedRows = null;
         let isInstructionPatched = isPatched;
         if (currentArch === 'x86_64' && patchRanges.length) {
-          // PR #10217: show pseudocode even if the instruction query stalls.
-          // Until widths arrive only the first byte is certain to belong to a row.
+          // REG-X86-PATCH-MARKS (#10217): the lookup can outlive first paint,
+          // when the decompile signal detaches. Cancel it with this tab.
+          const widthSignal = tabRenderScope.spawn('patch-widths');
           const widths = new Map();
           isInstructionPatched = address => overlapsPatch(address, BigInt(widths.get(address) || 1));
-          patchedRows = loadX86Assembly(app.analysisQueries, addr, localSignal).then(rows => {
-            if (!rows || !viewCurrent() || localSignal.aborted || routeSignal.aborted ||
-                activeProvenanceView !== provenanceViewRef) return null;
-            for (const row of rows) widths.set(row.address, row.size || row.raw?.rawBytes?.length);
-            provenanceViewRef?.refreshPatchMarks();
-            return rows;
-          }).catch(() => {
-            if (!localSignal.aborted && !routeSignal.aborted) recordFallback('product-base:x86-patch-widths');
-            return null;
-          });
+          let pending = null;
+          loadPatchedRows = () => {
+            if (pending) return pending;
+            if (widthSignal.aborted || !viewCurrent()) return null;
+            pending = loadX86Assembly(app.analysisQueries, addr, widthSignal).then(rows => {
+              if (!rows?.length || !viewCurrent() || widthSignal.aborted ||
+                  activeProvenanceView !== provenanceViewRef) return null;
+              for (const row of rows) widths.set(row.address, row.size || row.raw?.rawBytes?.length);
+              provenanceViewRef?.refreshPatchMarks();
+              return rows;
+            }).catch(() => {
+              if (!widthSignal.aborted) recordFallback('product-base:x86-patch-widths');
+              return null;
+            }).then(rows => {
+              // Keep successful rows shared. Reopening after an incomplete
+              // or rejected load must ask again instead of replaying null.
+              if (!rows) pending = null;
+              return rows;
+            });
+            return pending;
+          };
+          void loadPatchedRows();
         }
         // The instruction the reader pressed in the pane; its line answers it.
         let askedFromAssembly = null;
@@ -4822,7 +4835,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           isPatched: isInstructionPatched,
           text,
           load: async () => {
-            if (patchedRows) return patchedRows;
+            if (loadPatchedRows) return loadPatchedRows();
             if (currentArch === 'x86_64') {
               return loadX86Assembly(app.analysisQueries, addr, localSignal);
             }
