@@ -21,7 +21,7 @@ function svgEl(tag, attrs) {
 /**
  * @param {Array} nodes [{id, title, lines:[string], kind, onTap}]
  * @param {Array} edges [{from, to, kind:'true'|'false'|'jump'|'back'|'call', label}]
- * @param {{ instructions?: boolean, viewKey?: string | null, onNode?: (node: object) => void }} opts
+ * @param {{ instructions?: boolean, viewKey?: string | null, onNode?: (node: object) => void }} [opts]
  * @returns {HTMLElement} スクロール・拡大縮小できる入れ物
  */
 export function renderGraph(nodes, edges, opts) {
@@ -693,7 +693,7 @@ export function graphLegend(kind) {
  *   isPatched?: ((address: bigint) => boolean) | null,
  *   text?: (instruction: object) => string,
  *   onNode?: (block: object, address: bigint) => void
- * }} opts
+ * }} [opts]
  */
 export function cfgGraph(model, opts) {
   const o = opts || {};
