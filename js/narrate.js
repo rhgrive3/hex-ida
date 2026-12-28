@@ -955,6 +955,21 @@ export function starsText(n) {
   return '★'.repeat(k) + '☆'.repeat(5 - k);
 }
 
+/** A function found by the form of its code alone. It never names the value. */
+export function valueForm(d) {
+  if (d?.delegated) return pick('呼び出し先で保存された値を変更している可能性がある（何の値かは不明）',
+    'a function it calls may change a stored value (which value is unknown)');
+  const how = d?.adds && d?.subtracts ? pick('増減している', 'adds to or subtracts from')
+    : d?.adds ? pick('増やしている', 'adds to') : d?.subtracts ? pick('減らしている', 'subtracts from') : null;
+  const what = how ? pick('受け取った量だけ保存された値を' + how + '（何の値かは不明）', 'it ' + how + ' a stored value by a given amount (which value is unknown)')
+    : pick('保存された値を書き換えている（何の値かは不明）', 'it changes a stored value (which value is unknown)');
+  const text = d?.text ? trim(d.text, 28) : '';
+  if (!text) return what;
+  // Where the word of the question was seen. That is a hint, not a proof.
+  return what + (d.where === 'own' ? pick('。この処理の中に「' + text + '」の文字がある', '; “' + text + '” appears in it')
+    : pick('。「' + text + '」の文字がある処理から呼ばれている', '; code with “' + text + '” calls it'));
+}
+
 /**
  * 候補の点数の内訳 1 行ぶん。
  * 「+20 「ダメージ」という文字列を参照している」のように、点と理由を並べて出す。
@@ -984,6 +999,25 @@ export function reasonText(r) {
     case 'called-by-match':
       return pick('有力候補' + (d.fromName ? '「' + trim(shortName(d.fromName), 24) + '」' : '') + 'から呼ばれている',
         'it is called by another strong candidate');
+    case 'state-key':
+      return d.writes
+        ? pick('「' + trim(d.key, 28) + '」という名前で保存・送信される値を書き換えている',
+          'it writes the value that the program saves or sends as “' + trim(d.key, 28) + '”')
+        : pick('「' + trim(d.key, 28) + '」という名前で保存・送信される値を扱っている',
+          'it uses the value that the program saves or sends as “' + trim(d.key, 28) + '”');
+    case 'field-label':
+      if (d.delegated) return pick('呼び出し先が「' + trim(d.label, 28) + '」に関連する項目を変更している可能性がある（推定）',
+        'a function it calls may change a field associated with “' + trim(d.label, 28) + '” (inferred)');
+      return d.keyed
+        ? pick('「' + trim(d.label, 28) + '」という名前の値を計算して書き戻している',
+          'it computes and stores the value named “' + trim(d.label, 28) + '”')
+        : pick('「' + trim(d.label, 28) + '」の表示や保存で使われる項目を書き換えている（同じ項目かは推定）',
+          'it changes the field used next to “' + trim(d.label, 28) + '” (the same field by inference)');
+    case 'value-form':
+      return valueForm(d);
+    case 'countdown':
+      return pick('保存された時間を減らして0と比べている（何の時間かは未確認）',
+        'it counts a stored time down and compares it with zero (which time is unverified)');
     case 'partial-numeric':
       return pick('開始位置からの限られた範囲で数値計算を観測（用途未確認）',
         'arithmetic observed in a bounded window (purpose unverified)');
@@ -2112,6 +2146,21 @@ export function proofText(item) {
     case 'fn-string-ref':
       return pick('目的に関係する文言を、この処理が実際に参照している',
         'this function really references matching text');
+    case 'fn-state-key':
+      return d.writes
+        ? pick('「' + trim(d.key, 28) + '」という名前で保存・送信される値を書き換えている' +
+          (d.writers ? '（書き換える処理は ' + d.writers + ' 個）' : ''),
+        'it writes the value saved or sent as “' + trim(d.key, 28) + '”' +
+          (d.writers ? ' (' + d.writers + (d.writers === 1 ? ' function writes it)' : ' functions write it)') : ''))
+        : pick('「' + trim(d.key, 28) + '」という名前で保存・送信される値を扱っている',
+          'it uses the value saved or sent as “' + trim(d.key, 28) + '”');
+    case 'fn-field-label':
+      return reasonText({ code:'field-label', detail:d });
+    case 'fn-value-form':
+      return valueForm(d);
+    case 'fn-countdown':
+      return pick('保存された時間を減らして0と比べている（何の時間かは未確認）',
+        'it counts a stored time down and compares it with zero (which time is unverified)');
     case 'fn-string-exclusive':
       return pick('「' + trim(d.text, 30) + '」を参照しているのは、' +
         (d.of ? d.of.toLocaleString() + ' 個の処理のうち' : '') +

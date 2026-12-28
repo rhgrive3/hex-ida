@@ -37,10 +37,15 @@ export function createAutoControl(o, goalCount) {
   return {
     order(entries, report) {
       const n = entries.length;
-      const data = new Float64Array(3 * n);
+      const width = Math.max(1, ...entries.map(({ ranked }) => ranked.candidates.length));
+      const data = new Float64Array(n * (3 + 2 * width));
       const rows = [];
       for (const [i, { goal, ranked }] of entries.entries()) {
         data.set([ranked.candidates[0]?.score || 0, ranked.candidates.length], 2*i);
+        for (const [j, c] of ranked.candidates.entries()) {
+          const state = c.reasons?.find(r => r.code === 'state-key' || r.code === 'field-label');
+          data.set([c.score || 0, state?.points || 0], 3*n + 2*(width*i + j));
+        }
         rows.push({ goal, candidates: ranked.candidates, best: ranked.candidates[0],
           matchedStrings: ranked.matchedStrings.length, notes: ranked.notes });
       }
@@ -49,7 +54,7 @@ export function createAutoControl(o, goalCount) {
       header[9] = report.wasmAnalysis?.cxxRtti?.classes?.length || 0;
       send(1, n, data);
       const ordered = [];
-      for (const index of data.subarray(2*n)) {
+      for (const index of data.subarray(2*n, 3*n)) {
         const row = data[2*index+1] ? rows[index] : null;
         if (row) report.goals.push(row);
         ordered.push({ ...entries[index], row });

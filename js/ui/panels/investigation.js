@@ -1,5 +1,5 @@
 import { prettyName } from '../../rtti.js';
-import { groupReportRows, reportPreset, reportSections, structuralReason } from '../auto-report-view.js';
+import { groupReportRows, reportPreset, reportSections, storedValueNote, structuralReason } from '../auto-report-view.js';
 import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
 import { addrHex } from '../../format.js';
 import { goalLabel } from '../../goals.js';
@@ -8,6 +8,7 @@ import { VERDICT } from '../../evidence.js';
 import { investigationServiceFor } from '../../analysis/investigation-service.js';
 import { pick } from '../../i18n.js';
 import { reasonText, statusNotice, statusCodeDetails } from '../primitives.js';
+import { reasonText as candidateReason, valueForm } from '../../narrate.js';
 import { showField } from './field-access.js';
 import { appendJevAlternativeAction } from '../jev-advisory.js';
 import { showPatchEditor } from '../../tools.js';
@@ -43,6 +44,10 @@ const REASON_LABELS = {
   store:['メモリへ書き込む', 'Memory writes'],
   compare:['値を比べる', 'Comparisons'],
   popular:['よく呼ばれる', 'Widely called'],
+  'state-key':['保存時の名前が一致する値を扱う', 'Handles a value saved under a matching key'],
+  'field-label':['名前の付いた項目を書き換える', 'Changes a field shown under a matching label'],
+  'value-form':['受け取った量で値を書き換える形（何の値かは不明）', 'Changes a stored value by a given amount (which value is unknown)'],
+  countdown:['残り時間を減らして0と比べる', 'Counts a stored time down to zero'],
 };
 function clipDetail(value, max = 36) {
   const s = String(value ?? '').replace(/\s+/g, ' ').trim();
@@ -115,6 +120,29 @@ export function formatCandidateReason(reason) {
         ? pick(`値を比較（${n} か所）`, `Comparisons (${n})`)
         : reasonLabel(code);
     }
+    case 'state-key': {
+      const key = clipDetail(d.key);
+      if (!key) return reasonLabel(code);
+      if (d.serializer) return pick(`「${key}」という名前で値を保存・送信・復元`, `Saves, sends or restores a value as “${key}”`);
+      if (d.updates) return pick(`「${key}」として保存される値を計算して更新`, `Computes and updates the value saved as “${key}”`);
+      return d.writes ? pick(`「${key}」として保存される値へ書き込む`, `Writes the value saved as “${key}”`)
+        : pick(`「${key}」として保存される値を参照`, `Uses the value saved as “${key}”`);
+    }
+    case 'field-label': {
+      // REG-MEMBER-DELEGATE (pinpoint-3d-generic.test.mjs): the call
+      // site is in this function, the inferred store is in its callee.
+      if (d.delegated) return candidateReason(reason);
+      const label = clipDetail(d.label);
+      if (!label) return reasonLabel(code);
+      return d.keyed ? pick(`「${label}」という名前の値を計算して保存`, `Computes and stores the value named “${label}”`)
+        : pick(`「${label}」の隣で使われる項目を書き換える（推定）`, `Changes the field used next to “${label}” (inferred)`);
+    }
+    case 'value-form':
+      // The shared sentence continues "because …"; a list entry starts one.
+      return valueForm(d).replace(/^it ([a-z])/, (_, c) => c.toUpperCase());
+    case 'countdown':
+      return d.shared ? pick('全体で共有する残り時間を減らして0と比べる（用途は未確認）',
+        'Counts a program-wide time down to zero (purpose unverified)') : reasonLabel(code);
     case 'conditioned-state-check':
       return pick('設定と対応する読み出しが分岐に使われる候補（用途未確認）',
         'Candidate branch consumes a related state read (purpose unverified)');
@@ -623,6 +651,8 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     if (ranked.notes?.some(n => n === 'name-matches-capped' || n === 'class-owner-matches-capped')) {
       totals.push(pick('名前の一致は上限あり', 'Name matches limited'));
     }
+    const stored = storedValueNote(ranked.notes);
+    if (stored) totals.push(stored);
   }
   let filtered = null;
   const updateCount = () => {
@@ -878,6 +908,8 @@ export function showCandidates(app, goal, previousCount = null) {
           ? pick('関数候補一覧は 0 件です。フィールドへのアクセス箇所は上の項目から確認できます。', 'There are no ranked function candidates. Use the field action above to inspect its accesses.')
           : pick('開ける関数候補はまだありません。別の言い方や英単語で試してください。', 'No navigable function candidates yet. Try different keywords.')));
       }
+      const stored = storedValueNote(result.ranked?.notes);
+      if (stored) host.append(el('p', 'hint', stored));
       return;
     }
     host.append(el('div', 'sec-title', pick('関数候補一覧', 'Ranked function candidates')));
@@ -956,6 +988,8 @@ export function showOverview(app, options = {}, previousCount = null) {
     summary.append(tapRow(pick('文字列', 'Strings'), { right:Number(report?.stats?.strings ?? 0).toLocaleString(), disabled:true }));
     summary.append(tapRow(pick('呼び出し', 'Calls'), { right:Number(report?.stats?.calls ?? 0).toLocaleString(), disabled:true }));
     summary.append(tapRow(pick('参照', 'References'), { right:Number(report?.stats?.refs ?? 0).toLocaleString(), disabled:true }));
+    const stored = storedValueNote(report?.notes);
+    if (stored) summary.append(tapRow(stored, { disabled:true }));
     if (report.unexamined?.length) {
       summary.append(tapRow(pick('未調査の項目', 'Goals not examined'), { right:String(report.unexamined.length), disabled:true }));
     }

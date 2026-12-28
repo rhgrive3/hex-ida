@@ -83,6 +83,8 @@ bool conflicts(U goal,U v) {
   return v==Advertising || v==OtherConflict;
 }
 double decay(U n) { return n==0?1:n==1?0.6:n==2?0.35:0; }
+// The points of a field label: the most that text and a form may give together.
+constexpr double kLabelPoints=55;
 double rounded(double x) { return __builtin_floor(x+0.5); }
 template<class Less>
 void sort_indices(U* order,U* tmp,U n,Less less) {
@@ -270,7 +272,7 @@ struct State {
 struct Event { double x[12]; };
 static_assert(sizeof(State)==64 && sizeof(Event)==96);
 enum Stage : U { Evidence,Classify,Seeds,Expand,Scan,Body,Final,Ties,Reasons };
-enum EvidenceKind : U { Constant,Reference,NameHit,OwnerMatch,NetworkCall };
+enum EvidenceKind : U { Constant,Reference,NameHit,OwnerMatch,NetworkCall,StateKey,ValueForm };
 U unique(U (&seen)[3],U id) {
   if(!id) return 3;
   for(U i=0;i<3;++i) {
@@ -291,6 +293,45 @@ double vote(State& c,double* x) {
   // REG-NETWORK-CALL (tests/wasm-auto-rank.test.mjs): a verified edge
   // to _send should outrank the 25-point CDBufferLoadRequest name.
   if(kind==NetworkCall) return add(c,40);
+  // REG-STATE-KEY-BEST (tests/state-key-rank.test.mjs): a saver bound to
+  // "score", "best_score" and "score_max" has one role. Three keys must not
+  // add up past the function that computes the score, so keep the maximum.
+  // `base` holds these points until Seeds assigns it.
+  // REG-STATE-KEY-SUBJECT (tests/state-key-rank.test.mjs): x[2] says that the
+  // whole key is the goal's term. "bonus_level" is not the hero's level:
+  // half a match moved a map loader above the functions that raise and drain
+  // the level.
+  // REG-MEMBER-ONCE (tests/member-label-rank.test.mjs): x[5] says that the
+  // function reads the label itself. The screen that draws "score %d now" and
+  // stores a field already has points for the text; paying for it again put it
+  // (50+39) above the function that saves "score" (56). Pay the difference.
+  // `reduction` is half of the text points at this stage, and all that is left
+  // of them once a name match has halved the text.
+  const double text=(c.flag&Half?1.0:2.0)*c.reduction;
+  if(kind==StateKey) {
+    const double again=x[5]?text:0;
+    const double points=(x[2]?(x[3]<1?x[3]:1)*x[4]:0)-again, gain=points-c.base;
+    if(!(gain>0)) return 0;
+    c.base=points;
+    x[7]=points;
+    return add(c,gain);
+  }
+  // REG-MEMBER-FORM-AUTO (tests/member-shape.test.mjs): without text the same
+  // functions change "a value" for every purpose. Naming them under coins, HP
+  // and level alike would be wrong at least twice, so the unasked overview
+  // only strengthens functions which something else ties to the purpose. x[2]:
+  // the form is called by code that names the purpose, which is such a tie.
+  if(kind==ValueForm) {
+    if(!(c.flag&Active) && !x[2]) return 0;
+    // REG-MEMBER-FORM-TEXT (tests/member-shape.test.mjs): the word "score" in a
+    // function also chose its place among the forms. A result screen got 32 for
+    // the text and 47 for the form, and passed the function that saves "score"
+    // (56). A form with a text cannot say more than a label.
+    const double room=kLabelPoints-text, points=x[4]<room?x[4]:room;
+    if(!(points>0)) return 0;
+    x[7]=points;
+    return add(c,points);
+  }
   if(kind==Constant) {
     U nth=unique(c.constants,x[2]);
     return add(c,nth==0?32:nth==1?16:nth==2?8:0);
@@ -428,7 +469,13 @@ int32_t hex_auto_rank_score(uint8_t* block,U bytes,U n,U count,U stage,U goal,U 
       if(!(c.flag&Active)) continue;
       if(stage==Scan && c.score<=10 && (c.flag&Tainted)) continue;
       if(stage==Seeds) {
-        c.base=c.score;
+        // REG-STATE-KEY-SEEDS (tests/state-key-rank.test.mjs): the 40 seeds
+        // share their score with callers and callees. State-key points must
+        // not push a function with matching text out of them; in an
+        // open source game that took the calls-match points from the right one.
+        const double state=c.base;
+        c.base=c.score-state;
+        if(state>0 && c.base<=1e-9) continue;
         c.labels[0]=c.labels[1]=0;
       }
       if(stage==Final) {
@@ -441,7 +488,8 @@ int32_t hex_auto_rank_score(uint8_t* block,U bytes,U n,U count,U stage,U goal,U 
     }
     if(stage!=Scan) sort_indices(order,tmp,used,[&](U a,U b) {
       const auto& l=rows[a];const auto& r=rows[b];
-      return l.score!=r.score?l.score>r.score:l.address<r.address;
+      const double x=stage==Seeds?l.base:l.score,y=stage==Seeds?r.base:r.score;
+      return x!=y?x>y:l.address<r.address;
     });
     if(stage==Seeds) {
       U selected=0;

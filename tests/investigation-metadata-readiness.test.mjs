@@ -86,6 +86,7 @@ test('cold goal ranks with recovered synthetic RTTI and reuses it for the same s
   const rtti = result.context.cxxRtti;
   assert.equal(rtti.byFunction.get(textVa)?.primaryOwner, 'Widget');
   assert.ok(result.candidates.some(c => c.addr === textVa && c.classOwner === 'Widget'));
+  // REG-STATE-KEY-COLD-READ: this image has no data or bss section.
   assert.ok(reads.length > 0 && reads.every(([start]) => start >= SECTION_OFFSET), 'no executable content read');
   const readCount = reads.length;
   const repeat = await service.prepareGoal(goal);
@@ -765,5 +766,8 @@ test('REG-OVERVIEW-STRING-WINDOW: explicit whole-file requests drain the shared 
   await service.prepareGoal(overview, { ...options, budget:{ strings:{ inputBytes:128 } } });
   await service.prepareGoal(overview, { ...options, completeScan:false });
   assert.deepEqual(requests.map(r => r.completeScan), [true, false, false]);
+  // #10227: with no explicit policy only a small overview drains the scan.
+  await service.prepareGoal(overview, { signal, includeCxxRtti:false });
+  assert.equal(requests[3].completeScan, true);
   assert.ok(requests.every(r => r.signal === signal));
 });

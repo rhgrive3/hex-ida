@@ -69,6 +69,9 @@ for (const missing of [{ truncated:true }, { stats:{ capped:true } }, { unexamin
   assert.equal(incomplete.completeness, 'partial');
   assert.equal(incomplete.unexamined, missing.unexamined?.length ?? 0);
 }
+// REG-STATE-KEY-NOTE: Results words what a finished overview could not read.
+app.autoReport = { report:{ goals:[], notes:['state-keys-partial', 7] } };
+assert.deepEqual((await loadCanonicalClaims(queries, snapshot)).notes, ['state-keys-partial']);
 app.autoReport = { report:{ snapshotId:'earlier', goals:[] } };
 const stale = await loadCanonicalClaims(queries, snapshot);
 assert.equal(stale.completeness, 'partial');
