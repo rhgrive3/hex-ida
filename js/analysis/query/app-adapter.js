@@ -1396,20 +1396,57 @@ export async function programXrefRows(app, program, address, cap, signal, autoWa
       methodRows.push({ kind:'objc-method', site, target:address, name:method.raw.name });
     }
   }
+  const through = objectReferences(app, program, pointers?.objects, cap);
   const rows = [
     ...methodRows,
+    ...through.rows,
     ...Array.from(refs, x => ({ kind:'reference', site:x.site, target:x.target, refKind:x.kind ?? null })),
     ...Array.from(calls, x => ({ kind:'call', site:x.site, target:address, caller:x.caller ?? null })),
     // Full-width entries can also appear in the chained pointer index.
     ...Array.from(pointers?.sites || []).filter(site => !methodSites.has(site))
       .map(site => ({ kind:'data-pointer', site, target:address })),
   ].sort((a,b) => BigInt(a.site) < BigInt(b.site) ? -1 : BigInt(a.site) > BigInt(b.site) ? 1 : 0);
-  const queryLimited = refs.queryLimited === true || calls.queryLimited === true || pointers?.queryLimited === true;
+  const queryLimited = through.queryLimited || refs.queryLimited === true || calls.queryLimited === true || pointers?.queryLimited === true;
   const complete = !pointerScanFailed && refs.complete !== false && calls.complete !== false && pointers?.complete !== false && !queryLimited;
   const reason = refs.incompleteReason ?? calls.incompleteReason ?? (queryLimited ? 'query-limit'
     : pointerScanFailed ? 'data-references-unavailable'
     : pointers?.complete === false ? 'data-references-incomplete' : null);
   return { rows, queryLimited, complete, reason, pointersAvailable:pointers != null, pointerScanFailed };
+}
+
+/*
+ * REG-DATA-XREF-TEXT (tests/macho-data-xref-text.test.mjs). Code that uses
+ * @"text" names the string object, and a message send names the selector slot
+ * or its stub. Asking who uses the text itself found nobody. Follow exactly
+ * that one proven pointer, and one linker stub, to the instruction.
+ */
+function objectReferences(app, program, objects, cap) {
+  const rows = [], seen = new Set();
+  let queryLimited = false;
+  const add = (kind, item, object) => {
+    if (seen.has(item.site) || rows.length >= cap) { queryLimited ||= !seen.has(item.site); return; }
+    seen.add(item.site);
+    rows.push({ kind, site:item.site, target:object.address, ...(kind === 'call' ? { caller:item.caller ?? null } : { refKind:item.kind ?? null }), via:object.role });
+  };
+  const stubs = app.store?.get?.('regions')?.find?.(region => region?.section === '__objc_stubs');
+  const stubOf = site => {
+    if (!stubs) return null;
+    const start = BigInt(stubs.vmAddr), at = BigInt(site) - start;
+    return at >= 0n && at < BigInt(stubs.size) ? start + at / 32n * 32n : null;
+  };
+  for (const object of objects || []) {
+    const refs = program.refSitesTo?.(object.address, 1n, cap) || [];
+    queryLimited ||= refs.queryLimited === true;
+    for (const ref of refs) {
+      const stub = stubOf(ref.site);
+      if (stub == null) { add('reference', ref, object); continue; }
+      const calls = program.callSitesTo?.(stub, cap) || [];
+      queryLimited ||= calls.queryLimited === true;
+      if (calls.length) for (const call of calls) add('call', call, object);
+      else add('reference', ref, object);
+    }
+  }
+  return { rows, queryLimited };
 }
 
 function cumulativePageLimit(offset, limit) {

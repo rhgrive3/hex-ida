@@ -200,10 +200,12 @@ async function parseImage(file, sliceIndex) {
         const secSize = dv.getBigUint64(q + 40, true);
         const offset = BigInt(dv.getUint32(q + 48, true));
         const flags = dv.getUint32(q + 64, true);
+        // S_ZEROFILL, S_GB_ZEROFILL and S_THREAD_LOCAL_ZEROFILL have no bytes.
+        const zerofill = [0x1, 0xc, 0x12].includes(flags & 0xff);
         const reserved2 = dv.getUint32(q + 72, true);
         const stubSize = BigInt(reserved2);
         const segment = segments[segIndex];
-        sections.push({ segment: name, section, addr, size: secSize, segIndex, offset, segFlags, initprot, maxprot });
+        sections.push({ segment: name, section, addr, size: secSize, segIndex, offset, segFlags, initprot, maxprot, zerofill });
         if ((flags & 0xff) === S_SYMBOL_STUBS && secSize > 0n &&
             reserved2 >= 8 && reserved2 % 4 === 0 &&
             stubSize <= secSize && secSize % stubSize === 0n &&
@@ -600,6 +602,16 @@ const MH_OBJECT = 1;
 const SLOT_READS_PER_BATCH = 16 * 1024 * 1024;
 const SLOT_CHAIN_STEPS_PER_BATCH = 250_000;
 
+const SLOT_ROLES = { __objc_selrefs:'selector', __objc_classrefs:'class', __objc_superrefs:'class', __objc_protorefs:'protocol' };
+
+/** What code names when it uses this pointer slot, or null for a plain table entry. */
+function slotObject(table, site) {
+  // struct __CFString { isa, flags, characters, length }: 32 bytes each.
+  if (table.section === '__cfstring') return (site - table.addr) % 32n === 16n ? { address:site - 16n, role:'string-object' } : null;
+  const role = SLOT_ROLES[table.section];
+  return role ? { address:site, role } : null;
+}
+
 /**
  * Exact pointer reads from one Mach-O image: what dyld stores at a data slot,
  * and the sections that say what the slot is for. Shares the chain-membership
@@ -650,16 +662,21 @@ export async function openMachOSlots(file, sliceIndex = 0) {
     // A packed value like 0x100000000772f0 is only a candidate. The same
     // value outside a dyld chain proves nothing, and a verified pointer at
     // 0x102304698 is evidence of a reference, not a call instruction.
+    // REG-DATA-XREF-TEXT (tests/macho-data-xref-text.test.mjs). A class name at
+    // 0x1017 is used by __objc_const, a @"text" by __cfstring, a type string by
+    // __objc_methlist. Those tables were not read, and an odd address was even
+    // reported as completely searched with no reference.
     async dataReferencesTo(target, limit, signal) {
       signal?.throwIfAborted();
-      const sites = [];
-      if (!image.fixups || !header || typeof target !== 'bigint' || target < 0n || (target & 3n)) return { sites, complete:true };
-      if (!imports || !inFile(target, 1)) return { sites, complete:false };
+      const sites = [], objects = [];
+      const answer = (status) => ({ sites, ...(objects.length && { objects }), ...status });
+      if (!image.fixups || !header || typeof target !== 'bigint' || target < 0n) return answer({ complete:true });
+      if (!imports || !inFile(target, 1)) return answer({ complete:false });
       const { wasmArm64FunctionMetadata, DISCOVERY_SCAN_WORDS, getEngineMode } = await import('./core/hex-engine-bridge.js');
       const manual = getEngineMode() === 'js';
       const cap = Math.min(Number.isSafeInteger(limit) && limit > 0 ? limit : 100, 5000);
-      const tables = image.sections.filter(s => /^__(?:const|data|got|auth_ptr)$/.test(s.section)
-        && /^__(?:DATA|AUTH)(?:_CONST)?$/.test(s.segment)).sort((a,b) => a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0);
+      const tables = image.sections.filter(s => !s.zerofill && s.size > 0n && (/^__(?:DATA|AUTH)(?:_CONST|_DIRTY)?$/.test(s.segment)
+        || (s.segment === '__TEXT' && /^__(?:objc_methlist|swift5_(?!reflstr|typeref)\w+|constg_swiftt)$/.test(s.section)))).sort((a,b) => a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0);
       let complete = true;
       let end = 0n;
       for (const table of tables) {
@@ -672,22 +689,29 @@ export async function openMachOSlots(file, sliceIndex = 0) {
           continue;
         }
         end = table.addr + table.size;
-        const format = imports.formats.get(table.segIndex);
+        // Tables in __TEXT are never rebased. Their fields hold the signed
+        // distance from the field to its target.
+        const relative = table.segment === '__TEXT';
+        const format = relative ? 0 : imports.formats.get(table.segIndex);
         if (format == null) continue;
-        const stride = chainNext(0n, format)?.stride;
+        const stride = relative ? 4 : chainNext(0n, format)?.stride;
         if (!stride) { complete = false; continue; }
-        for (let pos = 0n; pos + 8n <= table.size;) {
+        for (let pos = 0n; pos + (relative ? 4n : 8n) <= table.size;) {
           signal?.throwIfAborted();
           const addr = table.addr + pos;
           const len = Math.min(DISCOVERY_SCAN_WORDS * 4, Number(table.size - pos)) & -stride;
           const chunk = await this.readBytes(addr, len);
-          if (!chunk) return { sites, complete:false };
+          if (!chunk) return answer({ complete:false });
           const candidates = [];
           if (manual) {
             const view = new DataView(chunk.buffer, chunk.byteOffset, len);
-            for (let i = 0; i + 8 <= len; i += stride) {
-              if (decodeChainedPointer(view.getBigUint64(i, true), format, header.vmaddr)?.target === target) candidates.push(i);
+            for (let i = 0; i + (relative ? 4 : 8) <= len; i += stride) {
+              if (relative ? addr + BigInt(i + view.getInt32(i, true)) === target : decodeChainedPointer(view.getBigUint64(i, true), format, header.vmaddr)?.target === target) candidates.push(i);
             }
+          } else if (relative) {
+            const hits = wasmArm64FunctionMetadata(chunk, addr, header.vmaddr, target, target + 1n, 1, 0);
+            if (!hits) throw Object.assign(new Error('AUTO_WASM_REQUIRED: function_metadata'), {code:'AUTO_WASM_REQUIRED'});
+            candidates.push(...hits);
           } else {
             // REG-MACHO-XREF-STRIDE (tests/issue-5388-chained-fixups-chain-membership.mjs):
             // The engine consumes 8-byte records. Format 6 also permits a
@@ -703,17 +727,19 @@ export async function openMachOSlots(file, sliceIndex = 0) {
           for (const i of candidates) {
             signal?.throwIfAborted();
             const site = addr + BigInt(i);
-            const slot = await this.readSlot(site);
-            if (work.exhausted || readLeft < 64 * 1024) return { sites, complete:false };
+            const slot = relative ? { kind:'rebase', target } : await this.readSlot(site);
+            if (work.exhausted || readLeft < 64 * 1024) return answer({ complete:false });
             if (slot?.kind !== 'rebase' || slot.target !== target) continue;
-            if (sites.length === cap) return { sites, complete:false, queryLimited:limit < 5000 };
+            if (sites.length === cap) return answer({ complete:false, queryLimited:limit < 5000 });
             sites.push(site);
+            const object = slotObject(table, site);
+            if (object) objects.push(object);
           }
           // Carry the unfinished slot at block end - 4 into the next read.
-          pos += BigInt(len - 8 + stride);
+          pos += BigInt(relative ? len : len - 8 + stride);
         }
       }
-      return { sites, complete };
+      return answer({ complete });
     },
     sectionAt(addr) {
       return image.sections.find((s) => addr >= s.addr && addr - s.addr < s.size) ?? null;

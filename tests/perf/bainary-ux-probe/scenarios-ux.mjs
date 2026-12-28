@@ -156,7 +156,11 @@ export async function runOmniboxMatrix({ page, baseUrl, binaryPath, seed, timeou
     await page.click('.ui-global-command');
     await page.fill('.ui-global-command', spec.query);
     await page.waitForTimeout(300);
-    await page.click('.ui-command-go');
+    // Wide and narrow layouts hide this button. Submit its form instead, so the
+    // same handler runs, and say that the button itself could not be pressed.
+    const goVisible = await page.isVisible('.ui-command-go');
+    if (goVisible) await page.click('.ui-command-go');
+    else await page.evaluate(() => { document.querySelector('.ui-global-command').form.requestSubmit(); });
     await page.waitForTimeout(450);
     const goDest = await captureDestination(page);
 
@@ -172,6 +176,7 @@ export async function runOmniboxMatrix({ page, baseUrl, binaryPath, seed, timeou
       topItem,
       enter: enterDest,
       go: goDest,
+      goVisible,
       consistent,
     });
   }
@@ -203,56 +208,59 @@ export async function runPinpoint({ page, baseUrl, binaryPath, timeoutMs }) {
       seenLabels.add(lbl);
     }
 
+    const hex = (addr) => (addr != null ? '0x' + BigInt(addr).toString(16) : null);
+    // Evidence that a write was seen: a pinpoint proof or a ranking reason. Both
+    // name their rule in `code`; older results had free text in kind and text.
+    const WRITE = /rmw|store|write|drain|setter|update|state-key|countdown|value-form|書き換|書込|ストア/i;
+    const evidenceOf = (c) => [...(c?.evidence || []), ...(c?.reasons || [])];
+    const label = (r) => (typeof r === 'string' ? r : [r?.code, r?.kind, r?.text].filter(Boolean).join(' '));
+    const hopOf = (c) => Math.max(0, Number(c?.hop) || 0,
+      ...evidenceOf(c).map((r) => Number(r?.hop ?? r?.detail?.hop) || 0));
+
     const goalResults = [];
     for (const goal of goals) {
       const t0 = Date.now();
-      let res = null;
-      try {
-        const ac = new AbortController(); const tid = setTimeout(() => ac.abort("goal-timeout"), 20000); try { res = await svc.investigate(goal, { signal: ac.signal }); } finally { clearTimeout(tid); }
-      } catch {
-        res = null;
-      }
+      let res = null, error = null;
+      const ac = new AbortController();
+      const tid = setTimeout(() => ac.abort('goal-timeout'), 60000);
+      // A person's click resolves the preset first; the raw table row has no terms.
+      try { res = await svc.investigate(goalsMod.goalFromPreset?.(goal.id) ?? goal, { signal: ac.signal }); }
+      catch (e) { error = String(e?.code || e?.name || e?.message || e); }
+      finally { clearTimeout(tid); }
       const ms = Date.now() - t0;
-      const candidates = Array.isArray(res?.pin?.candidates) && res.pin.candidates.length ? res.pin.candidates : (Array.isArray(res?.ranked?.candidates) ? res.ranked.candidates : []);
-      const top10Raw = candidates.slice(0, 10);
+      const pin = res?.pin;
+      const candidates = Array.isArray(pin?.candidates) && pin.candidates.length
+        ? pin.candidates : (Array.isArray(res?.ranked?.candidates) ? res.ranked.candidates : []);
 
       const seenAddrs = new Set();
       let duplicateAddresses = 0;
       let writeEvidenceCount = 0;
       let maxHop = 0;
-
-      const top10 = top10Raw.map((c) => {
-        const addrStr = c?.addr != null ? '0x' + BigInt(c.addr).toString(16) : null;
-        if (addrStr) {
-          if (seenAddrs.has(addrStr)) duplicateAddresses += 1;
-          seenAddrs.add(addrStr);
+      const top10 = candidates.slice(0, 10).map((c) => {
+        const address = hex(c?.addr);
+        if (address) {
+          if (seenAddrs.has(address)) duplicateAddresses += 1;
+          seenAddrs.add(address);
         }
-        const reasons = Array.isArray(c?.reasons)
-          ? c.reasons.map((r) => (typeof r === 'string' ? r : (r?.text || r?.kind || String(r))))
-          : [];
-        const hasWrite = Array.isArray(c?.reasons) && c.reasons.some((r) => {
-          const kind = typeof r === 'object' && r ? String(r.kind || '') : '';
-          const txt = typeof r === 'string' ? r : String(r?.text || '');
-          return /store|rmw|write|書き換|書込|ストア/i.test(kind + ' ' + txt);
-        });
-        if (hasWrite) writeEvidenceCount += 1;
-        if (Array.isArray(c?.reasons)) {
-          for (const r of c.reasons) {
-            if (typeof r === 'object' && r && Number.isFinite(Number(r.hop))) {
-              if (Number(r.hop) > maxHop) maxHop = Number(r.hop);
-            }
-          }
-        }
-        return {
-          address: addrStr,
-          name: c?.name || (addrStr ? `sub_${addrStr.slice(2)}` : ''),
-          reasons: reasons.slice(0, 8),
-        };
+        const rows = evidenceOf(c).map(label);
+        if (rows.some((row) => WRITE.test(row))) writeEvidenceCount += 1;
+        maxHop = Math.max(maxHop, hopOf(c));
+        return { address, name: c?.name || c?.key || (address ? `sub_${address.slice(2)}` : ''),
+          offset: c?.offset != null ? String(c.offset) : null, reasons: [...new Set(rows)].slice(0, 8) };
       });
 
+      // The answer itself: which value, and the instruction that writes it.
+      const writes = (pin?.changeSites || []).filter((site) => site?.stores);
       goalResults.push({
         goalId: goal.id,
         ms,
+        error,
+        answer: pin?.top ? {
+          kind: pin.kind, verdict: pin.verdict, className: pin.top.className ?? null, name: pin.top.name ?? pin.top.key ?? null,
+          address: hex(pin.top.addr), offset: pin.top.offset != null ? String(pin.top.offset) : null,
+          writeSites: writes.length, firstWrite: hex(writes[0]?.first), firstWriteFunction: hex(writes[0]?.addr),
+        } : null,
+        ranked: (res?.ranked?.candidates || []).slice(0, 10).map((c) => hex(c?.addr)),
         top10,
         duplicateAddresses,
         distinctFunctions: seenAddrs.size,
@@ -264,6 +272,9 @@ export async function runPinpoint({ page, baseUrl, binaryPath, timeoutMs }) {
     return {
       goals: goalResults,
       duplicateCategoryLabels,
+      // A value (class or object, offset) together with a write instruction.
+      goalsWithWriteSite: goalResults.filter((g) => g.answer?.offset != null && g.answer.firstWrite).length,
+      goalsFailed: goalResults.filter((g) => g.error).map((g) => `${g.goalId}: ${g.error}`),
     };
   });
 
@@ -286,7 +297,7 @@ export async function runEvidence({ page, baseUrl, binaryPath, seed, timeoutMs, 
       for (let i = 0; i < goals.length; i++) {
         const g = goals[(startIdx + i) % goals.length];
         try {
-          const res = await svc.investigate(g, {});
+          const res = await svc.investigate(goalsMod.goalFromPreset?.(g.id) ?? g, {});
           const top = res?.pin?.candidates?.[0] || res?.ranked?.candidates?.[0];
           if (top?.addr != null) return BigInt(top.addr).toString();
         } catch { /* try next */ }
@@ -517,6 +528,8 @@ export async function runDecompileSample({ page, baseUrl, binaryPath, seed, time
   const fallbackByReason = Object.create(null);
   let objcClassMethodFallbackCount = 0;
   let preludeVisibleByDefault = 0;
+  let timedOut = 0;
+  const functionsByCode = Object.create(null);
 
   for (const fn of sample) {
     await page.evaluate((addr) => {
@@ -527,11 +540,11 @@ export async function runDecompileSample({ page, baseUrl, binaryPath, seed, time
       const host = document.querySelector('.ui-route-host:not([hidden])');
       if (!host) return false;
       return Boolean(host.querySelector('.ui-pseudocode, .ui-error, .ui-empty'));
-    }, { timeout: 10000 }).catch(() => {});
+    }, { timeout: 10000 }).catch(() => { timedOut += 1; });
 
     const info = await page.evaluate(() => {
       const host = document.querySelector('.ui-route-host:not([hidden])');
-      if (!host) return { fallback: false, reason: null, preludeVisible: false };
+      if (!host) return { fallback: false, reason: null, preludeVisible: false, codes: [] };
       const notice = host.querySelector('.ui-decompile-notice');
       const noticeSummary = notice?.querySelector('.ui-decompile-notice-text')?.textContent?.trim() || '';
       const noticeRaw = notice?.querySelector('pre')?.textContent?.trim() || '';
@@ -549,9 +562,12 @@ export async function runDecompileSample({ page, baseUrl, binaryPath, seed, time
           preludeVisible = code.classList.contains('show-prelude') || !code.classList.contains('fold-prelude');
         }
       }
-      return { fallback: isFallback, reason, preludeVisible };
+      // The panel for copying lists every loss as a code, one per line.
+      const codes = [...new Set(noticeRaw.split('\n').slice(1).map((line) => line.trim().replace(/:(?:0x[0-9a-f]+|\d+)$/i, '')).filter(Boolean))];
+      return { fallback: isFallback, reason, preludeVisible, codes };
     });
 
+    for (const code of info.codes) functionsByCode[code] = (functionsByCode[code] || 0) + 1;
     if (info.fallback) {
       fallbackCount += 1;
       const rKey = info.reason || 'unknown';
@@ -565,6 +581,8 @@ export async function runDecompileSample({ page, baseUrl, binaryPath, seed, time
     sampled: sample.length,
     fallbackCount,
     fallbackByReason,
+    functionsByCode,
+    timedOut,
     objcClassMethodFallbackCount,
     preludeVisibleByDefault,
   };

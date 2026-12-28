@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
   "wasm": {
-    "rawBytes": 4532574,
-    "gzip9Bytes": 1780293,
+    "rawBytes": 4532611,
+    "gzip9Bytes": 1780320,
     "gzipVarianceNote": "±0.5% across zlib versions",
     "exports": 407,
     "imports": 0,
     "maxMemoryPages": 1280
   },
   "testRegistry": {
-    "totalRegistered": 5180,
+    "totalRegistered": 5181,
     "unregisteredBaseline": 0,
     "knownFailing": 97,
     "byOwner": {
@@ -19,7 +19,7 @@
       "WO-2": 212,
       "WO-3": 61,
       "WO-4": 203,
-      "WO-5": 543,
+      "WO-5": 544,
       "x86-64-isa-oracle": 2
     }
   },

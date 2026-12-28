@@ -246,43 +246,20 @@ export async function runStringsScan({ page, baseUrl, binaryPath, timeoutMs, col
     let scannedRegions = match ? Number(match[1].replace(/,/g, '')) : null;
     let totalRegions = match ? Number(match[2].replace(/,/g, '')) : null;
 
+    // The list draws only the visible rows. Its query knows how many strings the
+    // scanned regions hold; asking for an empty page starts no further scan.
     let count = host ? host.querySelectorAll('.ui-list-row, .ui-row').length : 0;
+    let complete = null;
     try {
-      const app = window.__app;
-      if (app?.analysisQueries) {
-        let totalCount = 0;
-        let lastStatus = null;
-        for (let attempt = 0; attempt < 3; attempt++) {
-          try {
-            const snap = await app.analysisQueries.snapshot();
-            let offset = 0;
-            totalCount = 0;
-            for (let p = 0; p < 500; p++) {
-          const res = await app.analysisQueries.strings(snap, { text: '' }, { offset, limit: 200 });
-          lastStatus = res?.status || lastStatus;
-          if (typeof res?.page?.total === 'number') {
-            totalCount = res.page.total;
-            break;
-          }
-          const got = Array.isArray(res?.value) ? res.value.length : 0;
-          totalCount += got;
-          if (res?.page?.next == null || got === 0) break;
-          offset = res.page.next;
-        }
-            if (totalCount > bestCount) bestCount = totalCount;
-            break;
-          } catch {
-            if (totalCount > bestCount) bestCount = totalCount;
-          }
-        }
-        if (bestCount > count) count = bestCount;
-        if (lastStatus) {
-          if (typeof lastStatus.scannedCount === 'number' && lastStatus.scannedCount > count) count = lastStatus.scannedCount;
-          if (typeof lastStatus.scannedRegions === 'number') scannedRegions = lastStatus.scannedRegions;
-          if (typeof lastStatus.totalRegions === 'number') totalRegions = lastStatus.totalRegions;
-        }
-      }
-    } catch { /* ignore */ }
+      const { createProductSurfaceQueries } = await import('/js/analysis/query/product-surface.js');
+      const queries = createProductSurfaceQueries(window.__app);
+      const res = await queries.strings(await queries.snapshot(), { text: '' }, { offset: 0, limit: 1 });
+      const status = res?.status || {};
+      complete = (res?.completeness ?? status.completeness) === 'complete';
+      count = Math.max(count, Number(res?.page?.total) || 0, Number(status.scannedCount) || 0);
+      scannedRegions = status.scannedRegions ?? scannedRegions;
+      totalRegions = status.totalRegions ?? totalRegions;
+    } catch { /* keep what the screen says */ }
 
     const btn = Array.from(host?.querySelectorAll('button') || []).find((b) =>
       /続きを調べる|Continue/i.test(b.textContent || ''),
@@ -291,6 +268,7 @@ export async function runStringsScan({ page, baseUrl, binaryPath, timeoutMs, col
       scannedRegions,
       totalRegions,
       count,
+      complete,
       hasContinueButton: Boolean(btn && !btn.disabled),
     };
   });
@@ -341,12 +319,16 @@ export async function runStringsScan({ page, baseUrl, binaryPath, timeoutMs, col
   }
 
   await collector.sampleHeapNow();
+  const finalState = await readRoundState();
+  const closing = { scannedRegions: finalState.scannedRegions, totalRegions: finalState.totalRegions, count: finalState.count };
+  if (JSON.stringify(closing) !== JSON.stringify(rounds[rounds.length - 1])) rounds.push(closing);
   const last = rounds[rounds.length - 1] || { scannedRegions: 0, totalRegions: 0, count: 0 };
   return {
     rounds,
     finalCount: last.count ?? 0,
     finalScanned: last.scannedRegions,
     finalTotal: last.totalRegions,
+    complete: finalState.complete,
     continueButtonEffective,
     heapPeakBytes: collector.getHeapPeakBytes(),
   };
@@ -386,7 +368,23 @@ export async function runXrefsStress({ page, baseUrl, binaryPath, seed, timeoutM
   });
 
   const sampled = sampleWithoutReplacement(stringItems, 20, rng);
+  // A person can press this at any time, but "nothing refers to it" is only an
+  // answer once the references are indexed. Ask twice: at once and when ready.
+  const early = await askXrefs({ page, collector, sampled });
+  const indexStart = Date.now();
+  const indexReady = await page.waitForFunction(() => window.__app?.program?.graphCompleteness?.refsComplete === true,
+    { timeout: Math.min(timeoutMs, 120000) }).then(() => true, () => false);
+  const indexWaitMs = Date.now() - indexStart;
+  const late = await askXrefs({ page, collector, sampled });
+  return { ...late, early: { emptyResults: early.emptyResults, nonEmptyResults: early.nonEmptyResults, unfinished: early.unfinished, medianMs: early.medianMs },
+    indexReady, indexWaitMs };
+}
+
+/** Opens References on each item and compares an empty list with the program index. */
+async function askXrefs({ page, collector, sampled }) {
   const durations = [];
+  let unfinished = 0;
+  let missedResults = 0;
   let staleErrors = 0;
   let emptyResults = 0;
   let nonEmptyResults = 0;
@@ -405,8 +403,8 @@ export async function runXrefsStress({ page, baseUrl, binaryPath, seed, timeoutM
       if (!sheet) return false;
       const hint = sheet.querySelector('.hint:not(:first-child)') || sheet.querySelectorAll('.hint')[1];
       const txt = hint?.textContent || '';
-      return !/走査中|調べています|scanning/i.test(txt);
-    }, { timeout: 15000 }).catch(() => {});
+      return !/走査中|探しています|調べています|作成中|再取得|待って|scanning|looking|building|retrying|waiting/i.test(txt);
+    }, { timeout: 15000 }).catch(() => { unfinished += 1; });
 
     const elapsed = Date.now() - t0;
     durations.push(elapsed);
@@ -427,7 +425,11 @@ export async function runXrefsStress({ page, baseUrl, binaryPath, seed, timeoutM
     await page.waitForTimeout(50);
 
     if (rowCount > 0) nonEmptyResults += 1;
-    else emptyResults += 1;
+    else {
+      emptyResults += 1;
+      const known = await page.evaluate((addr) => window.__app?.program?.refSitesTo?.(BigInt(addr), 1n, 1)?.length || 0, item.addr);
+      if (known > 0) missedResults += 1;
+    }
   }
 
   const sorted = durations.slice().sort((a, b) => a - b);
@@ -442,6 +444,8 @@ export async function runXrefsStress({ page, baseUrl, binaryPath, seed, timeoutM
     staleErrors,
     emptyResults,
     nonEmptyResults,
+    missedResults,
+    unfinished,
     medianMs,
   };
 }
