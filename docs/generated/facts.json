@@ -8,7 +8,7 @@
     "imports": 0
   },
   "testRegistry": {
-    "totalRegistered": 5176,
+    "totalRegistered": 5178,
     "unregisteredBaseline": 0,
     "knownFailing": 97,
     "byOwner": {
@@ -18,7 +18,7 @@
       "WO-2": 212,
       "WO-3": 61,
       "WO-4": 203,
-      "WO-5": 535,
+      "WO-5": 537,
       "x86-64-isa-oracle": 2
     }
   },

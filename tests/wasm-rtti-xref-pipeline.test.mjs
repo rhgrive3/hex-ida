@@ -480,3 +480,180 @@ test('REG-VTABLE-RESIDENT: scan cursor owns split offsets and validates every sp
     assert.equal(run(1),-1);
   } finally { ex.hex_engine_scratch_reset(); }
 });
+
+test('REG-BODY-ACTION: structural analysis connects a bounded method to the RTTI card', async () => {
+  const { autoStructure } = await import('../js/analysis/auto-structure-wasm.js');
+  const { autoTree } = await import('../js/analysis/auto-tree-wasm.js');
+  const { autoXref } = await import('../js/analysis/auto-xref-wasm.js');
+  const { autoObjc } = await import('../js/analysis/auto-objc-wasm.js');
+  const syn = buildSyntheticCppImage();
+  const { fn2 } = syn.addrs;
+  const body = new DataView(syn.codeBytes.buffer, syn.codeBytes.byteOffset + Number(fn2 - syn.textVa), 16);
+  body.setUint32(4, 0x0b010129, true); // add w9, w9, w1
+  const opts = {
+    ...syn, arch: 'arm64', autoWasm: true, autoTree, autoStructure, autoXref, autoObjc,
+    dataSections: [{ name: '__DATA_CONST.__const', bytes: syn.dataBytes, va: syn.dataVa }],
+  };
+  // A matching prefix within a larger range is insufficient.
+  const before = runWasmStructuralAnalysis(opts);
+  assert.notEqual(before.semanticNames.byFunction.get(fn2).naming.nameEn, 'addToWalletField_Coin_v2');
+  const functions = syn.functions.map(f => f.start === fn2 ? { ...f, end: fn2 + 16n } : f);
+  const after = runWasmStructuralAnalysis({ ...opts, functions });
+  assert.equal(after.tinyFunctions.byAddress.get(fn2).kind, 'field-add');
+  assert.equal(after.semanticNames.byFunction.get(fn2).naming.nameEn, 'addToWalletField_Coin_v2');
+});
+
+// REG-CONDITION-FLOW. Addresses below are instruction indices in a
+// synthetic program. Neither function names nor strings reach the engine.
+function conditionFixture() {
+  const syn = buildSyntheticCppImage();
+  const { fn2 } = syn.addrs;
+  const base = Number(fn2 - syn.textVa);
+  const data = new DataView(syn.codeBytes.buffer, syn.codeBytes.byteOffset);
+  const write = (i, w) => data.setUint32(base + i*4, w, true);
+  const call = (i, j) => write(i, 0x94000000 | ((j-i) & 0x03ffffff));
+  const ret = 0xd65f03c0;
+  // First callee precedes fn2. All its reachable exits produce a boolean.
+  write(-8, 0x7100001f); // cmp w0, #0
+  write(-7, 0x1a9f07e0); // cset w0, ne
+  write(-6, ret);
+  call(0, -8);
+  write(1, 0x2a0003e9); // mov w9, w0
+  write(2, 0x35000049); // cbnz w9, +2
+  call(3, 32);
+  call(4, 20);
+  write(5, 0x90000008); // adrp x8, page
+  write(6, 0x37000040); // tbnz w0, #0, +2
+  call(7, 32);
+  write(8, ret);
+  // The cold path loops back to the compare, the dead return is ignored.
+  write(20, 0x34000080); // cbz w0, +4
+  write(21, 0x7100001f);
+  write(22, 0x1a9f17e0); // cset w0, eq
+  write(23, ret);
+  write(24, 0x17fffffd); // b -3
+  write(25, ret);
+  write(32, ret);
+  syn.functions = [[-32,-16],[-16,-8],[-8,-5],[0,9],[16,17],[20,26],[32,33]].map(([a,b]) =>
+    ({ start: fn2 + BigInt(a*4), end: fn2 + BigInt(b*4) }));
+  return { syn, fn2, call, write };
+}
+
+test('REG-CONDITION-FLOW: trace direct boolean callees through copied results and an ARM64 control-flow join', async () => {
+  const { autoStructure } = await import('../js/analysis/auto-structure-wasm.js');
+  const { autoTree } = await import('../js/analysis/auto-tree-wasm.js');
+  const { autoXref } = await import('../js/analysis/auto-xref-wasm.js');
+  const { autoObjc } = await import('../js/analysis/auto-objc-wasm.js');
+  const { syn, fn2 } = conditionFixture();
+  const out = runWasmStructuralAnalysis({
+    ...syn, arch: 'arm64', autoWasm: true, autoTree, autoStructure, autoXref, autoObjc,
+    dataSections: [{ name: '__DATA_CONST.__const', bytes: syn.dataBytes, va: syn.dataVa }],
+  });
+  const card = out.semanticNames.byFunction.get(fn2);
+  assert.equal(card.naming.nameEn, 'checkWalletConditions_Coin_v2');
+  assert.ok(card.naming.reasons.some(r => r.includes('2個の判定関数') && r.includes('2か所')));
+  assert.equal(out.tinyFunctions.byAddress.has(fn2), false);
+});
+
+test('REG-CONDITION-FLOW: abstain on ambiguous or disconnected call and return evidence', async () => {
+  const { conditionFlowSteps } = await import('../js/analysis/condition-flow-wasm.js');
+  const { runSteps } = await import('../js/core/steps.js');
+  for (const [description, mutate] of [
+    ['rewritten alias', f => f.write(1, 0x2a0103e9)],
+    ['clobbered return', f => f.write(5, 0x90000000)],
+    ['intervening indirect call', f => f.write(5, 0xd63f0100)],
+    ['unknown indirect predicate', f => f.write(4, 0xd63f0100)],
+    ['target inside function', f => f.call(4, 21)],
+    ['reused predicate', f => f.call(4, -8)],
+    ['different handler', f => f.call(7, 16)],
+    ['opposite direction', f => f.write(6, 0x36000040)],
+    ['test unrelated bit', f => f.write(6, 0x37080040)],
+    ['unreachable second call', f => f.write(0, 0x14000004)],
+    ['alternate non-boolean return', f => f.write(24, 0xd65f03c0)],
+    ['jump bypassing cset', f => f.write(24, 0x17ffffff)],
+    ['branch outside callee', f => f.write(24, 0x14000002)],
+    ['ambiguous extent', f => f.syn.functions[0].end = f.fn2],
+    ['missing predicate', f => f.syn.functions.splice(2, 1)],
+  ]) {
+    const f = conditionFixture();
+    mutate(f);
+    const { functions, codeBytes, textVa } = f.syn;
+    assert.equal(runSteps(conditionFlowSteps(functions, codeBytes, textVa, 'arm64')).size, 0, description);
+  }
+});
+
+test('REG-CONDITION-FLOW: resolve across batches, release scratch between steps and fail closed', async () => {
+  const { conditionFlowSteps } = await import('../js/analysis/condition-flow-wasm.js');
+  const { runSteps } = await import('../js/core/steps.js');
+  const { syn, fn2 } = conditionFixture();
+  const code = new Uint8Array(20000);
+  code.set(syn.codeBytes);
+  const functions = syn.functions.slice(0, 4);
+  // Move the second predicate to a later batch, beyond 4096 short functions.
+  const offset = Number(fn2 - syn.textVa);
+  const dest = offset + 4200*4;
+  code.copyWithin(dest, offset+80, offset+104);
+  new DataView(code.buffer).setUint32(offset+16, 0x94000000 + 4196, true);
+  for (let i = 0; i < 4096; ++i) {
+    const start = fn2 + 4n*BigInt(i+40);
+    functions.push({ start, end: start+4n });
+  }
+  functions.push({ start: syn.textVa+BigInt(dest), end: syn.textVa+BigInt(dest+24) });
+  const scan = arch => conditionFlowSteps(functions, code, syn.textVa, arch);
+  assert.equal(runSteps(scan('x86_64')).size, 0);
+  const cancelled = scan('arm64');
+  assert.equal(cancelled.next().done, false);
+  cancelled.return();
+  assert.deepEqual(runSteps(scan('arm64e')).get(fn2), { kind: 'condition-check', predicates: 2, sites: 2 });
+  const old = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    assert.throws(() => runSteps(scan('arm64')), { code: 'AUTO_WASM_REQUIRED' });
+  } finally {
+    if (old == null) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = old;
+  }
+});
+
+test('REG-CONDITION-FLOW: Clang 18 AArch64 Form::check uses separate width and length predicates', async () => {
+  const { conditionFlowSteps } = await import('../js/analysis/condition-flow-wasm.js');
+  const { runSteps } = await import('../js/core/steps.js');
+  const { buildSemanticNames } = await import('../js/analysis/semantic-namer.js');
+  const { autoTree } = await import('../js/analysis/auto-tree-wasm.js');
+  // clang++ -O2 -fno-optimize-sibling-calls, linked .text. Both helpers
+  // are noinline comparisons of member values against different limits.
+  // if (tooWide()) report(1); if (tooLong()) report(2); finish();
+  const code = Buffer.from(
+    'fd7bbea9f30b00f9fd030091f30300aa0f00009460000036200080520a000094' +
+    'e00313aa0e00009460000036400080520500009405000094f30b40f9fd7bc2a8' +
+    'c0035fd6c0035fd6c0035fd6080c40b91f690171e0d79f1ac0035fd6080840b9' +
+    '1f790071e0d79f1ac0035fd6', 'hex');
+  const base = 0x10000n;
+  const starts = [0, 68, 72, 76, 92, code.length].map(n => base + BigInt(n));
+  const functions = starts.slice(0, -1).map((start, i) => ({ start, end: starts[i+1] }));
+  const conditionFlows = runSteps(conditionFlowSteps(functions, code, base, 'aarch64'));
+  const byFunction = new Map([[base, { primaryOwner: 'Form', slotIndex: 0, isShared: false }]]);
+  const input = { cxxRtti: { byFunction }, autoWasm: true, autoTree, conditionFlows };
+  const name = opts => buildSemanticNames({ ...input, ...opts }).byFunction.get(base).naming.nameEn;
+  assert.equal(name({}), 'checkFormConditions_v0');
+  assert.equal(name({ stringsByFunc: new Map([[base, ['verify', 'save']]]) }), 'verifyAndSaveForm');
+  byFunction.get(base).isShared = true;
+  assert.notEqual(name({}), 'checkFormConditions_v0');
+});
+
+test('REG-CONDITION-FLOW: admit a shared direct stub target only within an adjacent executable mapping', async () => {
+  const { conditionFlowSteps } = await import('../js/analysis/condition-flow-wasm.js');
+  const { runSteps } = await import('../js/core/steps.js');
+  const { syn, fn2, call } = conditionFixture();
+  const { functions, codeBytes, textVa } = syn;
+  const hi = textVa + BigInt(codeBytes.length);
+  const dest = Number((hi - fn2) / 4n) + 3;
+  call(3, dest);
+  call(7, dest);
+  const stub = { name: '__stubs', address: hi, size: 24n, fileSize: 24n, perms: { execute: true } };
+  const scan = sections => runSteps(conditionFlowSteps(functions, codeBytes, textVa, 'arm64', sections));
+  assert.equal(scan([stub]).get(fn2).predicates, 2);
+  for (const bad of [{ perms: { execute: false } }, { address: hi + 4n }, { name: '__data' },
+    { fileSize: 12n }, { size: 8n }]) assert.equal(scan([{ ...stub, ...bad }]).size, 0);
+  assert.equal(scan([]).size, 0);
+});
