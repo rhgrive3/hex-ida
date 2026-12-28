@@ -62,6 +62,7 @@ import {
 import { attachV6Workbench, formatStagedAutoAnalysisStatus } from './ui/v6-workbench-bridge.js';
 import { installFunctionAnalysisPresentation } from './ui/function-analysis-presentation.js';
 import { isStrippedFunctionName, normalizeVaHex } from './analysis/common/v6-auto-contracts.js';
+import { libraryClassesOf } from './vendors.js';
 import { recordFallback } from './core/wasm-telemetry.js';
 
 
@@ -3261,7 +3262,8 @@ export class App {
       },
       rankGoalCandidates: async ({ signal } = {}) => {
         if (!isCurrent() || signal?.aborted) return null;
-        const guide = this.getBeginnerAutoGuide?.({ limit: 12, autoWasm:true });
+        const libraryClasses = libraryClassesOf(this.symbols?.functionList?.() || [], this.fields);
+        const guide = this.getBeginnerAutoGuide?.({ limit: 12, autoWasm:true, libraryClasses });
         if (!Array.isArray(guide?.starterFunctions)) throw new Error('starter-functions-unavailable');
         const candidates = guide.starterFunctions.map((item) => ({
           vaHex: normalizeVaHex(item?.vaHex ?? item?.va ?? item?.addr ?? item?.start) || '',

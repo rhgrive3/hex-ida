@@ -8,6 +8,7 @@ import {
   toSafeByteSize,
 } from '../../analysis/common/v6-auto-contracts.js';
 import { starterBatch } from '../../analysis/auto-structure-wasm.js';
+import { classFromSymbol } from '../../vendors.js';
 import { pick } from '../../i18n.js';
 
 const ALL_STATUS_VALUES = new Set(/** @type {string[]} */ (Object.values(AUTO_ANALYSIS_STATUS)));
@@ -27,8 +28,22 @@ const TERMINAL_STATUSES = new Set([
 const ENTRYPOINT_NAME_RE =
   /^_*(?:main|start|entry(?:point)?|w?winmain|dllmain|jni_onload|uiapplicationmain|nsapplicationmain)$/i;
 
-const CRYPTO_NAME_RE =
-  /(?:aes|sha\d*|md5|hmac|rsa|chacha|rc4|des|blowfish|cipher|encrypt|decrypt|crypto|pbkdf|hkdf)/i;
+// REG-STARTER-NAMES (tests/v6-beginner-auto-guide.test.mjs). A plain search
+// for "des" and "sha" reported `-[AppDelegate .cxx_destruct]`, `toDestination:`
+// and `sharedManager` as cryptographic: 1,225 of the first 50,000 functions of
+// BattleCats matched only that way, and filled the list of starting functions.
+// Short words must be a whole word of the name, in any of its spellings.
+const CRYPTO_NAME_RE = new RegExp(
+  '(?:[hH]mac|HMAC|[cC]ha[cC]ha|CHACHA|[bB]low[fF]ish|BLOWFISH|[cC]ipher|CIPHER|[eE]ncrypt|ENCRYPT'
+  + '|[dD]ecrypt|DECRYPT|[cC]rypto|CRYPTO|[pP]bkdf|PBKDF|[hH]kdf|HKDF)'
+  + '|(?:(?<![A-Za-z])|(?<=[a-z])(?=[A-Z]))(?:'
+  + '(?:aes|sha|md5|rsa|rc4|des)(?![a-z])'
+  + '|(?:Aes|Sha|Md5|Rsa|Rc4|Des)(?![a-z])'
+  + '|(?:AES|SHA|MD5|RSA|RC4|DES)(?:CBC|GCM|CTR|ECB|CFB)?(?![a-z]|[A-Z](?![a-z])))',
+);
+
+// Cleanup that the compiler writes for every class, or that only releases it.
+const CLEANUP_NAME_RE = /^[-+]\[.+ (?:\.cxx_(?:con|de)struct|dealloc)\]$/;
 
 const CRYPTO_TAGS = new Set([
   'crypto',
@@ -463,10 +478,10 @@ function buildStarterReason(category, { hasTrueDemangle, stlRecognized }) {
  * Rank starter functions for beginners using exclusive category priority and additive scoring.
  * Category priority: entrypoint > crypto > obfuscated > rmw > library > app_logic.
  * @param {Array<Record<string, unknown>>} [functions]
- * @param {{ limit?: number, autoWasm?: boolean, enrichmentsByVa?: Map<unknown, Record<string, unknown>>|Record<string, Record<string, unknown>>|null }} [opts]
+ * @param {{ limit?: number, autoWasm?: boolean, libraryClasses?: Set<string>|null, enrichmentsByVa?: Map<unknown, Record<string, unknown>>|Record<string, Record<string, unknown>>|null }} [opts]
  * @returns {Array<{ vaHex: string, displayName: string, score: number, reason: string, category: 'entrypoint'|'crypto'|'obfuscated'|'rmw'|'app_logic'|'library' }>}
  */
-export function rankStarterFunctions(functions = [], { limit = 5, enrichmentsByVa = null, autoWasm = false } = {}) {
+export function rankStarterFunctions(functions = [], { limit = 5, enrichmentsByVa = null, autoWasm = false, libraryClasses = null } = {}) {
   if (!Array.isArray(functions) || functions.length === 0) return [];
 
   const parsedLimit = limit == null ? 5 : Number(limit);
@@ -520,8 +535,13 @@ export function rankStarterFunctions(functions = [], { limit = 5, enrichmentsByV
       || ENTRYPOINT_NAME_RE.test(displayName),
     );
 
+    // The code of an advertising SDK is no place to start reading a game,
+    // whatever it computes. It keeps only its place at the end of the list.
+    const owner = libraryClasses?.size ? classFromSymbol(rawName) : null;
+    const inLibrary = Boolean(owner && libraryClasses.has(owner));
+
     const hasConstTableRefs = Array.isArray(wasmHints?.constTableRefs) && wasmHints.constTableRefs.length > 0;
-    const isCrypto = Boolean(
+    const isCrypto = !inLibrary && Boolean(
       fn.isCrypto
       || hasConstTableRefs
       || hasAnyTag(tags, CRYPTO_TAGS)
@@ -530,7 +550,7 @@ export function rankStarterFunctions(functions = [], { limit = 5, enrichmentsByV
     );
 
     const hasDeobfOverlay = Boolean(enrichment?.deobfOverlay?.hasOverlay);
-    const isObfuscated = Boolean(
+    const isObfuscated = !inLibrary && Boolean(
       fn.isObfuscated
       || hasDeobfOverlay
       || hasAnyTag(tags, OBFUSCATED_TAGS),
@@ -539,12 +559,13 @@ export function rankStarterFunctions(functions = [], { limit = 5, enrichmentsByV
     const rmwCount = Number.isFinite(wasmHints?.rmwHitCount)
       ? wasmHints.rmwHitCount
       : (Number.isFinite(fn.rmwHitCount) ? fn.rmwHitCount : 0);
-    const isRmw = Boolean(rmwCount > 0 || hasAnyTag(tags, RMW_TAGS));
+    const isRmw = !inLibrary && Boolean(rmwCount > 0 || hasAnyTag(tags, RMW_TAGS));
 
     const hasHexSig = Boolean(enrichment?.hexsigMatch);
     const hasTil = Boolean(enrichment?.tilSignature);
     const isLibrary = Boolean(
       fn.isLibrary
+      || inLibrary
       || hasHexSig
       || hasTil
       || hasAnyTag(tags, LIBRARY_TAGS),
@@ -562,7 +583,7 @@ export function rankStarterFunctions(functions = [], { limit = 5, enrichmentsByV
     const stlRecognized = Boolean(enrichment?.stl?.recognized === true);
     const jumpTableCount = Number.isFinite(wasmHints?.jumpTableCount) ? wasmHints.jumpTableCount : 0;
     const vtableCount = Array.isArray(wasmHints?.vtableRefs) ? wasmHints.vtableRefs.length : 0;
-    const hasMeaningfulName = !isStrippedFunctionName(displayName);
+    const hasMeaningfulName = !isStrippedFunctionName(displayName) && !CLEANUP_NAME_RE.test(displayName);
 
     if (batch) {
       const flags = +isEntrypoint | (+isCrypto << 1) | (+isObfuscated << 2) | (+isRmw << 3)

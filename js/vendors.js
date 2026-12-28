@@ -650,6 +650,21 @@ const AUTO_LEARNED = new WeakMap();
 export function autoVendorBatch(names, learned, mode = 5) {
   return vendorBatch(names, learned, mode, VENDOR_PATTERNS, VENDOR_PREFIXES);
 }
+// REG-STARTER-NAMES (tests/v6-beginner-auto-guide.test.mjs). The classes in
+// this function list that belong to a bundled SDK. The class table is only
+// there for Objective-C files, so train on the listed names without it.
+export function libraryClassesOf(functions, fields = null) {
+  const names = new Set();
+  for (const fn of functions) {
+    const owner = classFromSymbol(fn?.name);
+    if (owner) names.add(owner);
+  }
+  const list = [...names];
+  if (!list.length) return new Set();
+  const table = fields?.classes?.size ? fields : { classes: new Map(list.map(name => [name, null])) };
+  const hits = autoVendorBatch(list, vendorsOf(table, { autoWasm: true }));
+  return new Set(list.filter((_, i) => hits[i]));
+}
 export function vendorsOf(fields, { autoWasm = false } = {}) {
   if (!fields || !fields.classes) return null;
   const cache = autoWasm ? AUTO_LEARNED : LEARNED;
