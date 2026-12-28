@@ -28,6 +28,7 @@ import { cleanName } from './names.js';
 import { addrHex } from './format.js';
 import { decompile, decompiledText } from './decompile.js';
 import { decompileOffThread } from './platform/decompile-rpc.js';
+import { engineRequired } from './core/hex-engine-bridge.js';
 import { formatCleanViewLines } from './decompiler/clean-view.js';
 import { explainDecompiledLine } from './decompiler/line-notes.js';
 import { idaStyleLines } from './decompiler/ida-style.js';
@@ -456,8 +457,11 @@ export async function showDecompiler(app, addr) {
   } catch { imageOptions = {}; }
   if (!isAppEpochCurrent(app, snap, sheet)) return;
 
-  const out = await decompileOffThread(res.model, {
+  let out;
+  try {
+    out = await decompileOffThread(res.model, {
     ...imageOptions,
+    ...(engineRequired(app) ? { engineOnly: true } : {}),
     globalDataDisplay: true,
     originalNameAt: a => app.symbols.originalExact?.(a)?.name,
     name: app.symbols.nameAt(addr),
@@ -473,6 +477,12 @@ export async function showDecompiler(app, addr) {
     objcRuntimeIndex: app.objcRuntime || null,
     notes: app.notes,
   });
+  } catch (error) {
+    if (error?.code !== 'AUTO_WASM_REQUIRED') throw error;
+    // REG-ARM64-ENGINE-ONLY: no JavaScript stand-in for a rejected function.
+    if (isAppEpochCurrent(app, snap, sheet)) status.textContent = error.message;
+    return;
+  }
 
   /* 文字列の場所を、ファイルの中の本物の文字列に置き換えて見せるため、必要な分だけ読む。 */
   const { stringAt, slots: dataSlots } = await loadDisplayDataForApp(app, out.lines);

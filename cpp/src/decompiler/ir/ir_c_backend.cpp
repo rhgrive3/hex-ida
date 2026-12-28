@@ -2885,19 +2885,18 @@ struct LoweringCtx {
         // ordinary lowering, keeping the original ABI diagnostics.
         if (lc->initial_selector)
           return lower_call(idx, depth, site, true, out_narrowed_wide_simd);
-        if (display_abi_gaps && lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB &&
-            (!site || !site->has_arg_proto()) && lc->expected_arg_count == 1u &&
-            lc->msg_args[0] == kNoVal && ins.call_arg_cnt <= 2u) {
+        if (display_abi_gaps && lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB && (!site || !site->has_arg_proto())) {
           // #10212 (fp_receiver): a lone D0 is not the receiver. Retry
-          // only with the original X0 and, if present, its FP candidate.
+          // only with the original X0 in front of the other candidates.
+          // REG-GUESSED-PROTO-RETRY (contradicted_guesses): setX:y:z: with
+          // D0 and D1, or a selector whose X3 nobody wrote, is shown as the
+          // plain call with the registers that were written. One missing
+          // operand no longer rejects every other line of the function.
           const auto off = ins.call_arg_off;
-          if (!ins.call_arg_cnt)
-            return lower_call(idx, depth, site, true, out_narrowed_wide_simd);
-          if (call_args && off <= call_arg_count && ins.call_arg_cnt <= call_arg_count - off &&
-              lc->receiver_val < inst_count && follow_copies(insts, inst_count, call_args[off]) ==
-                  follow_copies(insts, inst_count, lc->receiver_val) &&
-              (ins.call_arg_cnt == 1u || (call_args[off + 1u] < inst_count &&
-                 insts[call_args[off + 1u]].reg_class == REG_CLASS_VEC)))
+          if (!ins.call_arg_cnt ||
+              (call_args && off <= call_arg_count && ins.call_arg_cnt <= call_arg_count - off &&
+               lc->receiver_val < inst_count && follow_copies(insts, inst_count, call_args[off]) ==
+                   follow_copies(insts, inst_count, lc->receiver_val)))
             return lower_call(idx, depth, site, true, out_narrowed_wide_simd);
         }
         if (unknown_arg_count) ++*unknown_arg_count;
@@ -2931,11 +2930,13 @@ struct LoweringCtx {
       // D0 can be live across the setup of objc_msgSend$foo. A selector
       // without a colon has no explicit arguments. Display the validated
       // receiver and retain the guessed-call diagnostic below.
+      // REG-GUESSED-PROTO-RETRY (contradicted_guesses): a zeroed Q0 left
+      // over from clearing the frame is no operand of [keys allKeys] either.
       const bool display_nullary_stub = display_abi_gaps &&
           lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB && lc->expected_arg_count == 0u;
-      if (!has_objc_args &&
+      if (!has_objc_args && !display_nullary_stub &&
           ((ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u ||
-           (!display_nullary_stub && ins.call_arg_cnt > 2u + lc->expected_arg_count))) {
+           ins.call_arg_cnt > 2u + lc->expected_arg_count)) {
         // Extra or wide speculative register pieces are not a proven
         // non-variadic Objective-C signature.
         return unknown_objc_call();
@@ -2965,7 +2966,12 @@ struct LoweringCtx {
         if (has_objc_args && follow_copies(insts, inst_count, site->arg_value_ids[r]) != val) {
           return unknown_objc_call();
         }
-        if (!has_objc_args && call_args && ins.call_arg_cnt != 0u) {
+        // The candidates can start with that leftover Q0 when X0 is still the
+        // caller's own argument. X0 at the call is the receiver either way.
+        const bool only_vec = display_nullary_stub && call_args && ins.call_arg_cnt != 0u &&
+            ins.call_arg_off < call_arg_count && call_args[ins.call_arg_off] < inst_count &&
+            insts[call_args[ins.call_arg_off]].reg_class == REG_CLASS_VEC;
+        if (!has_objc_args && call_args && ins.call_arg_cnt != 0u && !only_vec) {
           if (r >= ins.call_arg_cnt || ins.call_arg_off > call_arg_count ||
               ins.call_arg_cnt > call_arg_count - ins.call_arg_off ||
               follow_copies(insts, inst_count, call_args[ins.call_arg_off + r]) != val) {
@@ -9758,7 +9764,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         if (lc.inst_idx == i && lc.selector_resolved != 0u &&
             (lc.kind == CALL_KIND_OBJC_MSG_SEND || lc.kind == CALL_KIND_OBJC_MSG_SEND_SUPER ||
              lc.kind == CALL_KIND_OBJC_MSG_SEND_STUB)) {
-          objc_wide_call = true;
+          // Display drops the leftover Q0 of [keys allKeys], and shows any
+          // other message with a wide operand as an ordinary guessed call.
+          objc_wide_call = !(config.display_abi_gaps && lc.kind == CALL_KIND_OBJC_MSG_SEND_STUB &&
+                             !(wide_site && wide_site->has_arg_proto()));
           break;
         }
       }

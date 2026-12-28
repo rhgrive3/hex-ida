@@ -536,6 +536,10 @@ export async function runDecompileSample({ page, baseUrl, binaryPath, seed, time
   let timedOut = 0;
   const functionsByCode = Object.create(null);
   const fallbackFunctions = [];
+  // Functions that the engine rejected, whatever the screen then shows.
+  const rejectedFunctions = [];
+  const rejections = () => page.evaluate(() => window.__hexUxProbe?.fallbacks?.()['decompile:wasm_status_4'] || 0);
+  let rejectedBefore = await rejections();
 
   for (const fn of sample) {
     await page.evaluate((addr) => {
@@ -573,6 +577,9 @@ export async function runDecompileSample({ page, baseUrl, binaryPath, seed, time
       return { fallback: isFallback, reason, preludeVisible, codes };
     });
 
+    const rejectedNow = await rejections();
+    if (rejectedNow > rejectedBefore) rejectedFunctions.push('0x' + BigInt(fn.addr).toString(16));
+    rejectedBefore = rejectedNow;
     for (const code of info.codes) functionsByCode[code] = (functionsByCode[code] || 0) + 1;
     if (info.fallback) {
       fallbackCount += 1;
@@ -590,6 +597,7 @@ export async function runDecompileSample({ page, baseUrl, binaryPath, seed, time
     fallbackByReason,
     functionsByCode,
     fallbackFunctions,
+    rejectedFunctions,
     timedOut,
     objcClassMethodFallbackCount,
     preludeVisibleByDefault,

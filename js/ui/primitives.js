@@ -134,6 +134,10 @@ const REASONS = {
     'この関数を最後まで疑似Cに変換できませんでした。アセンブリで確認してください。',
     'The x86_64 engine could not decompile the whole function. You can read it in Assembly.',
   ],
+  'arm64-display-rejected': [
+    'この関数は、疑似Cに正しく直せない命令や値の受け渡しを含むため、表示を止めました。アセンブリで確認できます。',
+    'This function has an instruction or a value transfer that could not be turned into correct pseudo-C. You can read it in Assembly.',
+  ],
   'macho-object-relocations-unapplied': [
     'この Mach-O オブジェクトの関数にはリンク前のリロケーションがあります。アセンブリで確認するか、リンク済みのバイナリを開いてください。',
     'This Mach-O object function has unapplied relocations. Inspect it in Assembly or open the linked binary.',

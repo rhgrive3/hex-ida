@@ -84,3 +84,36 @@ test('REG-RECOGNITION-MODE: the automatic report never takes a recognition of th
   installDemandDrivenAnalysis(product);
   assert.equal((await product.ensureRecognition({})).native, true);
 });
+
+test('REG-ARM64-ENGINE-ONLY: a function that the engine rejects is named, and shown in JavaScript only on request', async () => {
+  const { createAppAnalysisQueryAdapter } = await import('../js/analysis/query/app-adapter.js');
+  const { getFallbackCounts } = await import('../js/core/wasm-telemetry.js');
+  const { buildSemanticModel } = await import('../js/blocks.js');
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const { AnalysisQueryAPI } = await import('../js/analysis/query/api.js');
+  const base = 0x10000n, words = [0xffffffff, 0xfffffffe, 0xfffffffd, 0xd65f03c0]; // data, then ret
+  const model = () => {
+    const raw = words.map((word, row) => ({ row, address:base + BigInt(row * 4), mn:row === 3 ? 'ret' : 'udf', ops:'', word }));
+    const built = buildSemanticModel(raw, { startRow:0, endRow:3, addr:base, arch:'arm64', name:'sub_10000',
+      rowOfAddress:a => raw.find(r => r.address === BigInt(a))?.row ?? null, addrOfRow:row => raw[row]?.address ?? null, symbolFor:() => null });
+    raw.forEach((r, i) => { if (built.instructions?.[i]) built.instructions[i].word = r.word; });
+    return Object.assign(built, { arch:'arm64', name:'sub_10000' });
+  };
+  const make = engineOnly => new AnalysisQueryAPI(createAppAnalysisQueryAdapter({ ...app0('arm64'), engineOnly,
+    symbols:new SymbolIndex({ addrs:BigUint64Array.of(base), names:['sub_10000'] }),
+    backend:{ gen:1, binaryId:`bin_sha256_${'a'.repeat(64)}`, formatId:'elf', platformInfo:{ capability:{ architecture:'arm64' } } },
+    analyzeFunction:async () => ({ model:model(), startAddress:base, completeness:{ complete:true } }) }));
+  const show = async (engineOnly, options) => {
+    const api = make(engineOnly);
+    return api.decompile(await api.snapshot(), base, { globalDataDisplay:true, ...options });
+  };
+  const js = () => getFallbackCounts()['decompile_result:js'] || 0;
+  const before = js();
+  const rejected = await show(true);
+  assert.equal(rejected.value, null);
+  assert.equal(rejected.status.reason, 'arm64-display-rejected');
+  assert.equal(js(), before);
+  assert.ok((await show(true, { simpleDecompiler:true })).value?.pseudocode);
+  assert.equal(js(), before + 1);
+  assert.ok((await show(false)).value?.pseudocode, 'an embedder without the flag keeps the renderer');
+});

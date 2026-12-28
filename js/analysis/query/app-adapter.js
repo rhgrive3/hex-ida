@@ -1,7 +1,7 @@
 import { scopedAnalysisHost, scopedImmutableSourceIdentity } from './scoped-host.js';
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
 import { buildOverlay } from '../../narrate.js';
-import { getEngineMode, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
+import { engineRequired, getEngineMode, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
 import { decompile, extractArm64Words } from '../../decompile.js';
 import { displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
 import { signedLowReturnWidth } from '../../decompiler/linked-arm64-display.js';
@@ -2915,6 +2915,10 @@ export function createAppAnalysisQueryAdapter(app) {
       // a DECOMPILER_QUERY_OPTION_KEYS entry: translationUnit() forwards those,
       // and its cache key must never match a display result.
       const globalDisplay = options.globalDataDisplay === true;
+      // REG-ARM64-ENGINE-ONLY: `simpleDecompiler` is the user's own choice of
+      // the JavaScript renderer for a function that the engine rejected.
+      const simpleDecompiler = options.simpleDecompiler === true;
+      const engineOnly = !simpleDecompiler && engineRequired(app);
       const requestedObjcSyntax = options.objcSyntax != null ? normalizeObjcSyntax(options.objcSyntax) : null;
       const address = addressOf(id) ?? result?.value?.startAddr ?? result?.value?.startAddress ?? null;
       const cachedDecompiler = result?.value?.decompiler ?? null;
@@ -2973,7 +2977,7 @@ export function createAppAnalysisQueryAdapter(app) {
         const projRev = app?.projectRevision ?? 0;
         const protoSig = prototypeSignatureKey(functionPrototype);
         const objcSyntaxKey = requestedObjcSyntax ?? 'default';
-        const queryOptsKey = (storageDisplay ? 'linked-storage-display|' : '') + (globalDisplay ? 'global-data-display|' : '')
+        const queryOptsKey = (simpleDecompiler ? 'simple-decompiler|' : '') + (storageDisplay ? 'linked-storage-display|' : '') + (globalDisplay ? 'global-data-display|' : '')
           + (objcVoidMethod ? 'objc-void|' : '') + decompilerQueryOptionsKey(options);
         const cxxKey = cxxIndexCacheKey(app, options);
         const notesKey = notesOverlayCacheKey(app?.notes);
@@ -3019,7 +3023,7 @@ export function createAppAnalysisQueryAdapter(app) {
       if (rebuildCacheMeta) rebuildCacheMeta.cxxKey = postCxxKey;
       const notesKey = notesOverlayCacheKey(app?.notes);
       const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
-        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${globalDisplay}|${displayDeclaration?.encoding ?? ''}|${objcVoidMethod}|${postCxxKey}`
+        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${globalDisplay}|${displayDeclaration?.encoding ?? ''}|${objcVoidMethod}|${simpleDecompiler}|${postCxxKey}`
         : null;
       // #10212 (decompile-engine-field): plain Maps have no revision.
       // A cached IMP from before a rename must not hide the new spelling.
@@ -3050,13 +3054,16 @@ export function createAppAnalysisQueryAdapter(app) {
         : null;
       const displayModel = objcDisplaySlots?.length || objcMethod
         ? {...result.value.model, objcDisplaySlots, objcMethod} : result.value.model;
-      const projection = await decompileOffThread(displayModel, {
+      let projection;
+      try {
+        projection = await decompileOffThread(displayModel, {
         ...(callInputs ? { linkedCallInputs:callInputs } : {}),
         ...imageOptions,
         ...archOptions,
         ...decompilerOptionsFromQuery(options),
         ...(storageDisplay ? { allowLinkedStorageDisplay:true } : {}),
         ...(globalDisplay ? { globalDataDisplay:true } : {}),
+        ...(engineOnly ? { engineOnly:true } : {}),
         ...(objcVoidMethod ? { objcVoidMethod:true } : {}),
         ...(dwarfLinkedGpCalls ? { dwarfLinkedGpCalls } : {}),
         ...(requestedObjcSyntax != null ? { objcSyntax: requestedObjcSyntax } : {}),
@@ -3082,6 +3089,10 @@ export function createAppAnalysisQueryAdapter(app) {
         // the main thread (REG-DECOMPILE-OFFTHREAD-LOCAL-IMPORTS).
         offThreadFallback: localProjection?.imports?.size ? null : { symbols:app?.symbols ?? null },
       });
+      } catch (error) {
+        if (!engineOnly || options.autoWasm || error?.code !== 'AUTO_WASM_REQUIRED') throw error;
+        return unsupported(id, 'arm64-display-rejected');
+      }
       const patchChangedDuringAwait = (app?.patches?.version ?? 0) !== startPatchVersion || (app?.patches?.size ?? 0) !== startPatchSize;
       if (patchChangedDuringAwait && !options._patchRetry && !options.fileBytes && !options.ir && !options.cxxEvidence) {
         return adapter.decompile(_snapshot, id, { ...options, _patchRetry: true });

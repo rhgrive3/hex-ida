@@ -4788,6 +4788,13 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           onClick: () => router.navigate('/explorer/functions'),
         }),
       );
+      if (reason === 'arm64-display-rejected') {
+        const link = `${functionTabPath(addr, 'pseudocode')}?simple=1`;
+        actions.append(uiButton(text('簡易版で表示', 'Show simplified version'), {
+          cls: 'ui-secondary-action',
+          onClick: () => router.navigate(link),
+        }));
+      }
       const body = reasonText(reason) || text(
         'このアドレスの関数情報を取得できませんでした。アセンブリ表示または関数一覧から確認できます。',
         'Function information could not be resolved at this address. You can inspect it in Assembly or pick a function from Explorer.',
@@ -4856,7 +4863,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           const snapshot = await app.analysisQueries.snapshot({ signal: localSignal });
           if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
           try {
-            res = await app.analysisQueries.decompile(snapshot, addr, { signal: localSignal, globalDataDisplay: true });
+            res = await app.analysisQueries.decompile(snapshot, addr, { signal: localSignal, globalDataDisplay: true, simpleDecompiler: route.query?.get?.('simple') === '1' });
             break;
           } catch (err) {
             const stale = err?.name === 'AnalysisSnapshotStaleError' || err?.code === 'analysis-snapshot-stale';

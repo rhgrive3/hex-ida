@@ -23,6 +23,7 @@ void bind(uint64_t addr, const char* name, uint32_t count, uint32_t flags = 2u) 
 std::string emit(const char* method, std::initializer_list<uint32_t> words, uint32_t flags = display) {
   const auto status = hex_engine_decompile_arm64(words.begin(), words.size(), 0x4000,
                                                   method, std::strlen(method), flags);
+  if (status != HEX_OK) std::fprintf(stderr, "%s: %d\n", method, static_cast<int>(status));
   assert(status == HEX_OK);
   assert(hex_engine_decompile_last_tier() == HEX_DECOMP_TIER_PASS_IR_PIPELINE);
   return {hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len()};
@@ -77,6 +78,63 @@ void fp_receiver() {
     assert(c.find("a3") == std::string::npos);
     assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
   }
+}
+
+// REG-GUESSED-PROTO-RETRY: the bridge guesses the operands of a named call,
+// and one X0 result. A caller that contradicts the guess is still shown.
+void contradicted_guesses() {
+  const struct { const char* callee; uint32_t use; const char* shown; } cases[] = {
+    {"_$sSS_bridgeSS", 0xaa0103e0u, ".r1"},                      // mov x0,x1
+    {"_objc_msgSend$alpha", 0x9e660000u, "__hex_unknown_post_call_"},  // fmov x0,d0
+    {"_CGRectGetWidth", 0x9e660000u, "((double (*)("},
+  };
+  for (const auto& test : cases) {
+    hex_engine_user_ctx_reset();
+    bind(0x4100, test.callee, 0);
+    const auto c = emit("probe", {0xa9bf7bfd, 0x9400003f, test.use, 0xa8c17bfd, 0xd65f03c0});
+    if (c.find(test.shown) == std::string::npos) std::fprintf(stderr, "%s", c.c_str());
+    assert(c.find(test.shown) != std::string::npos);
+    assert(hex_engine_decompile_get_loss_flags() != 0u);
+    // A prototype that somebody declared is evidence, so nothing drops it.
+    hex_engine_user_ctx_reset();
+    bind(0x4100, test.callee, 0, 0);
+    const uint32_t words[] = {0xa9bf7bfd, 0x9400003f, test.use, 0xa8c17bfd, 0xd65f03c0};
+    const auto status = hex_engine_decompile_arm64(words, 5, 0x4000, "probe", 5, display);
+    assert(status == HEX_ERR_UNSUPPORTED);
+  }
+  // The selector takes three values; the guess names one.
+  hex_engine_user_ctx_reset();
+  const uint8_t kinds[] = {PK_DOUBLE, PK_DOUBLE};
+  assert(hex_engine_user_ctx_add_name(0x4100, "_objc_msgSend$setX:y:z:", 23) == HEX_OK);
+  assert(hex_engine_user_ctx_add_call_proto(0x4100, 2, RET_UINT64, 2, kinds, 2) == HEX_OK);
+  const auto c = emit("-[Bag reset]", {0xa9bf7bfd, 0x1e6e1000, 0x1e6e1001, 0x9400003d, 0xa8c17bfd, 0xd65f03c0});
+  assert(c.find("setX:y:z:(self, 1.0, 1.0)") != std::string::npos);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  // mov x2,#7: X3 of the second value was never written.
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend$load:error:", 1);
+  const auto partial = emit("sub_4000", {0xa9bf7bfd, 0x94000100, 0xd28000e2, 0x9400003d, 0xa8c17bfd, 0xd65f03c0});
+  assert(partial.find("load:error:") != std::string::npos && partial.find('?') == std::string::npos);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  // movi v0.2d,#0; str q0,[sp,#16]: the zeros belong to the frame.
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend$allKeys", 0);
+  const auto keys = emit("-[Bag keys]", {0xa9be7bfd, 0x6f00e400, 0x3d8007e0, 0x9400003d, 0xa8c27bfd, 0xd65f03c0});
+  assert(keys.find("[self allKeys]") != std::string::npos);
+}
+
+// REG-LONG-FUNCTION-NAME: such a name used to reject the whole function.
+void long_names() {
+  hex_engine_user_ctx_reset();
+  const std::initializer_list<uint32_t> body = {0xd2800540u, 0xd65f03c0u};  // mov x0,#42; ret
+  const auto method = "-[Sheet " + std::string(150, 'p') + ":]";
+  assert(emit(method.c_str(), body).find(method + "(") != std::string::npos);
+  const auto symbol = "$s4Game" + std::string(400, 'x');
+  const auto c = emit(symbol.c_str(), body);
+  assert(c.find(std::string(100, 'x')) != std::string::npos && c.find("return 42;") != std::string::npos);
+  // C for a compiler needs the real name.
+  assert(hex_engine_decompile_arm64(body.begin(), body.size(), 0x4000, symbol.c_str(), symbol.size(),
+                                    HEX_EMIT_FLAG_RECOMPILE_C) == HEX_ERR_UNSUPPORTED);
 }
 
 void slot_forwarding() {
@@ -383,6 +441,8 @@ int main() {
   void_aliases();
   fp_receiver();
   unclassified_forwarding();
+  long_names();
+  contradicted_guesses();
   slot_forwarding();
   renames();
   anonymous_call();

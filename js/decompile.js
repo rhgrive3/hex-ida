@@ -1076,7 +1076,10 @@ function decompileFast(model, opts) {
     recordWasmCall('decompile_result_wasm');
     return { result: { ...wasmRes, engine: 'wasm' }, fallbackReason: null };
   }
-  if (opts?.autoWasm) autoWasmRequired('decompile', fallbackReason);
+  // REG-ARM64-ENGINE-ONLY (tests/arm64-engine-policy.test.mjs): the product
+  // app names the rejection and offers Assembly. The JavaScript renderer runs
+  // on ARM64 only when somebody asks for it.
+  if (opts?.autoWasm || opts?.engineOnly) autoWasmRequired('decompile', fallbackReason);
   return { result: null, fallbackReason };
 }
 

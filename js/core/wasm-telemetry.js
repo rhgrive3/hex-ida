@@ -77,7 +77,10 @@ export function resetWasmCallCounts() {
 /** An automatic step that the engine could not run. It has no JavaScript twin.
  * @returns {never} */
 export function autoWasmRequired(domain, operation) {
-  throw Object.assign(new Error(`自動解析用の WASM 処理を実行できませんでした（${domain}）。ページを再読み込みして再試行してください。`), {
+  const message = domain === 'decompile' && operation === 'wasm_rejected'
+    ? 'この関数は疑似Cに正しく直せませんでした（decompile:wasm_rejected）。アセンブリで確認してください。'
+    : `自動解析用の WASM 処理を実行できませんでした（${domain}）。ページを再読み込みして再試行してください。`;
+  throw Object.assign(new Error(message), {
     code: 'AUTO_WASM_REQUIRED', domain, operation,
   });
 }
