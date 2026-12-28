@@ -1044,6 +1044,7 @@ export class V6Workbench {
         vendor: meta.vendor || '',
         kind: meta.libKind ?? meta.kind ?? 0,
         libName: meta.libName || packId,
+        format: meta.format, platforms: meta.platforms, sourceSig: meta.sourceSig,
       };
     }
 

@@ -50,6 +50,7 @@ const PACK_CATALOG = [
   {
     packId: 'android-ndk-arm64',
     file: 'elf_arm_64_android-ndk.sig',
+    platform: 'android',
     arch: HEXSIG_ARCH_ARM64,
     archName: 'arm64',
     libKind: 'runtime',
@@ -61,6 +62,7 @@ const PACK_CATALOG = [
   {
     packId: 'android-ndk-x64',
     file: 'elf_x86_64_android-ndk.sig',
+    platform: 'android',
     arch: HEXSIG_ARCH_X86_64,
     archName: 'x86_64',
     libKind: 'runtime',
@@ -72,6 +74,7 @@ const PACK_CATALOG = [
   {
     packId: 'ubuntu-openssl-x64',
     file: 'elf_x86_64_ubuntu-openssl.sig',
+    platform: 'linux',
     arch: HEXSIG_ARCH_X86_64,
     archName: 'x86_64',
     libKind: 'crypto',
@@ -83,6 +86,7 @@ const PACK_CATALOG = [
   {
     packId: 'ubuntu-libcxx15-x64',
     file: 'elf_x86_64_ubuntu-libc++-15.sig',
+    platform: 'linux',
     arch: HEXSIG_ARCH_X86_64,
     archName: 'x86_64',
     libKind: 'runtime',
@@ -94,6 +98,7 @@ const PACK_CATALOG = [
   {
     packId: 'fedora-zlib-x64',
     file: 'elf_x86_64_fedora-zlib.sig',
+    platform: 'linux',
     arch: HEXSIG_ARCH_X86_64,
     archName: 'x86_64',
     libKind: 'library',
@@ -105,6 +110,7 @@ const PACK_CATALOG = [
   {
     packId: 'ubuntu-libgcc12-x64',
     file: 'elf_x86_64_ubuntu-libgcc-12.sig',
+    platform: 'linux',
     arch: HEXSIG_ARCH_X86_64,
     archName: 'x86_64',
     libKind: 'runtime',
@@ -778,6 +784,8 @@ function compilePackFromSig(spec, sigPath, outDir) {
     license: 'LGPL-3.0',
     licenseNotice: 'Derived from third_party/rizin-sigdb (LGPL-3.0); separate opt-in signature pack — do not bundle into proprietary builds without LGPL-3.0 compliance.',
     sourceSig: spec.file,
+    format: 'elf',
+    platforms: [spec.platform],
     libName: parsed.libName,
     vendor: spec.vendor,
     libKind: spec.libKind,

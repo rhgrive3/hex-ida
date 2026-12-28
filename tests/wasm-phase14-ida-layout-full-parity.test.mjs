@@ -432,3 +432,29 @@ test('Phase 14 parity: option boundaries, engine switch, non-ASCII code/cmt, opa
   deep.push('}');
   assertParity('deep-65-nesting', makeRecs(deep), { elideBraces: true });
 });
+
+test('empty then and constant-false leaf: preserve side effects, labels and dangling else', () => {
+  const wrap = (body) => makeRecs([{ code: 'int f(int a)', kind: 'sig' }, '{', ...body, '    return a;', '}']);
+  const cases = [
+    ['    if (a == 0);', '    else', '        use(a);'],
+    ['    if (next());', '    else', '        use(a);'],
+    ['    if ( 1 == 0 )', '        dead();'],
+  ];
+  for (const [i, body] of cases.entries()) {
+    const rows = wrap(body);
+    const out = assertParity('empty then ' + i, rows, { elideBraces: true }) ?? rows;
+    const text = out.map(r => r.code).join('\n');
+    if (i === 0) assert.match(text, /if \(a != 0\)\nuse\(a\);/);
+    if (i === 1) assert.match(text, /if \(!\(next\(\)\)\)\nuse\(a\);/);
+    if (i === 2) assert.doesNotMatch(text, /dead|if/);
+  }
+  for (const body of [
+    ['    if (a)', '        if (next());', '        else', '            use(a);', '    else', '        other();'],
+    ['    if (1 == 0)', '        entry: dead();'],
+    ['    if (a)', '        if (next());', '        else', '            use(a);', '    // boundary', '    else', '        other();'],
+  ]) {
+    const rows = wrap(body);
+    const out = assertParity('guarded empty arm', rows, { elideBraces: true }) ?? rows;
+    assert.ok(out.some(r => /if \(next\(\)\);|entry: dead/.test(r.code)));
+  }
+});

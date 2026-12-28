@@ -315,3 +315,26 @@ for (const [lang, reason, rows] of [
     view.dispose();
   });
 }
+
+for (const projected of [false, true]) {
+  test('inferred signature name is visible once even without goal evidence (projected=' + projected + ')', async () => {
+    setupDom('en');
+    const app = {
+      store: { get: k => k === 'fileInfo' ? {} : null },
+      symbols: { nameEvidence: a => a === 0x1000n ? { source:'hexsig', confirmed:false, libName:'Fixture Library' } : null },
+      analysisQueries: {
+        snapshot: async () => ({}),
+        evidence: async () => ({ value:projected ? [{ kind:'function-name', source:'hexsig', verdict:'unverified' }] : [], completeness:'complete' }),
+      },
+    };
+    const router = { onRoute:() => ({}), navigate:() => true };
+    installCanonicalProductEvidence(app, { router, actions:null });
+    const view = router.onRoute({ route:{ id:'function' }, params:{ address:'4096', tab:'evidence' }, fullPath:'/function/4096/evidence' }, {});
+    await new Promise(r => setTimeout(r, 20));
+    const panel = view.root.querySelector('.ui-workspace-content');
+    assert.equal(panel.textContent.split('Function name inferred by signature matching').length, 2);
+    assert.match(panel.textContent, /Fixture Library/);
+    assert.equal(panel.querySelector('.evidence-badge').dataset.evidence, 'unverified');
+    view.dispose();
+  });
+}

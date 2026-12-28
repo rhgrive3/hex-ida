@@ -1364,6 +1364,7 @@ export class DeltaSessionStore {
     const task = async () => {
       let removed = false;
       const db = await this._openDb();
+      let deleteFailed = !db && typeof this.indexedDB?.open === 'function';
       if (db) {
         try {
           const tx = db.transaction([SESSIONS_STORE, RECENTS_STORE], 'readwrite');
@@ -1372,7 +1373,7 @@ export class DeltaSessionStore {
           await txDone(tx);
           this._rejectedIdb.delete(cleanKey);
           removed = true;
-        } catch { recordFallback('delta-session:catch_L1265'); /* fall through */ }
+        } catch { recordFallback('delta-session:catch_L1265'); deleteFailed = true; }
       }
       if (this.localStorage) {
         try {
@@ -1381,9 +1382,9 @@ export class DeltaSessionStore {
           const recents = this._readLsRecents().filter((r) => r.deltaKey !== cleanKey);
           this._writeLsRecents(recents);
           removed = true;
-        } catch { recordFallback('delta-session:catch_L1273'); /* ignore */ }
+        } catch { recordFallback('delta-session:catch_L1273'); deleteFailed = true; }
       }
-      return removed && !this.isSaveBlocked(cleanKey);
+      return removed && !deleteFailed && !this.isSaveBlocked(cleanKey);
     };
     const pending = this._writeChain.then(task, task);
     this._writeChain = pending.catch(() => false);

@@ -781,6 +781,119 @@ static void test_tail_call_return_contract() {
   }
 }
 
+static void test_explicit_direct_tail_return_only() {
+  constexpr uint32_t tail_b = 0x14000040u, tail_br = 0xd61f0000u;
+  enum class Meta { None, ReturnOnly, Full, CallerGuess, CalleeGuess, LabelOnly };
+  struct Case {
+    const char* wrapper;
+    const char* callee;
+    uint32_t bits;
+    uint32_t bytes;
+    const char* hint;
+    Meta metadata;
+    bool dropped;
+    bool reject_recompile;
+    const char* call_ret;
+    uint32_t instruction = tail_b;
+  };
+  struct Context { const Case* test; };
+  const auto resolve = [](void* raw, uint64_t, uint32_t, CallPrototype* out) -> bool {
+    const auto& c = *static_cast<Context*>(raw)->test;
+    if (c.metadata == Meta::None) return false;
+    *out = {};
+    out->has_args = c.metadata == Meta::Full;
+    out->has_return = true;
+    out->ret.type_name = c.callee;
+    out->ret.abi_class_hint = c.hint;
+    out->ret.is_void = std::strcmp(c.callee, "void") == 0;
+    out->ret.bits = c.bits;
+    out->ret.bytes = c.bytes;
+    out->ret.is_signed = c.callee[0] == 'i' ? TriBool::TRUE_VAL : TriBool::FALSE_VAL;
+    out->caller_inferred = c.metadata == Meta::CallerGuess;
+    out->callee_inferred = c.metadata == Meta::CalleeGuess;
+    out->name_only = c.metadata == Meta::LabelOnly;
+    return true;
+  };
+  using M = Meta;
+  const Case cases[] = {
+      {"double", "double", 64u, 8u, nullptr, M::ReturnOnly, false, false, "double"},
+      {"float", "float", 32u, 4u, nullptr, M::ReturnOnly, false, false, "float"},
+      {"float", "float", 0u, 0u, nullptr, M::ReturnOnly, false, false, "float"},
+      {"double", "double", 0u, 0u, nullptr, M::ReturnOnly, false, false, "double"},
+      {"float", "Float32", 0u, 0u, "FP", M::ReturnOnly, false, false, "float"},
+      {"double", "CGFloat", 0u, 0u, nullptr, M::ReturnOnly, false, false, "double"},
+      {"int32_t", "int32_t", 32u, 4u, nullptr, M::ReturnOnly, false, false, "int32_t"},
+      {"uint64_t", "uint64_t", 64u, 8u, nullptr, M::ReturnOnly, false, false, "uint64_t"},
+      {"double_t", "double", 64u, 8u, nullptr, M::ReturnOnly, false, false, "double"},
+      {"void", "double", 64u, 8u, nullptr, M::ReturnOnly, false, false, "double"},
+      {"void", "void", 0u, 0u, nullptr, M::ReturnOnly, false, false, "void"},
+      {"void", "double", 64u, 8u, nullptr, M::Full, false, false, "double"},
+      {"double", "double", 64u, 8u, nullptr, M::Full, false, false, "double"},
+      // This patch must not alter the full-prototype path.
+      {"double", "float", 64u, 8u, nullptr, M::Full, false, false, "double"},
+      {"float", "double", 64u, 8u, nullptr, M::ReturnOnly, true, true, "double"},
+      {"uint64_t", "double", 64u, 8u, nullptr, M::ReturnOnly, true, true, "double"},
+      {"double", "uint64_t", 64u, 8u, nullptr, M::Full, true, true, "uint64_t"},
+      {"double", "void", 0u, 0u, nullptr, M::ReturnOnly, true, true, nullptr},
+      // Review negatives: width/bank must come from the declared scalar,
+      // never from an inconsistent or guessed representation alone.
+      {"double", "float", 64u, 8u, nullptr, M::ReturnOnly, true, false, "uint64_t"},
+      {"double", "uint64_t", 64u, 8u, "FP", M::ReturnOnly, true, false, "uint64_t"},
+      {"double", "ambiguous_t", 64u, 8u, "FP", M::ReturnOnly, true, false, "uint64_t"},
+      {"double", "float", 0u, 0u, nullptr, M::ReturnOnly, true, true, "float"},
+      {"double", "double", 64u, 4u, nullptr, M::ReturnOnly, true, false, "uint64_t"},
+      {"double", "double", 64u, 8u, "integer", M::ReturnOnly, true, false, "uint64_t"},
+      {"double", "double *", 64u, 8u, "FP", M::ReturnOnly, true, false, "uint64_t"},
+      {nullptr, "double", 64u, 8u, nullptr, M::ReturnOnly, true, false, "uint64_t"},
+      {"double", nullptr, 0u, 0u, nullptr, M::None, true, false, "uint64_t"},
+      {"void", nullptr, 0u, 0u, nullptr, M::None, true, false, "uint64_t"},
+      {"double", "double", 64u, 8u, nullptr, M::CallerGuess, true, false, "uint64_t"},
+      {"double", "double", 64u, 8u, nullptr, M::CalleeGuess, true, false, "uint64_t"},
+      {"double", "double", 64u, 8u, nullptr, M::LabelOnly, true, false, "uint64_t"},
+      {"void", "double", 64u, 8u, nullptr, M::ReturnOnly, true, false, nullptr, tail_br},
+  };
+  for (const auto& c : cases) {
+    for (const auto intent : {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile}) {
+      hex::Arena out, scratch;
+      out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+      scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+      auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+      user->reset();
+      if (c.wrapper) CHECK(user->set_func("wrapper", 7u, c.wrapper, std::strlen(c.wrapper)) == HEX_OK);
+      Context ctx{&c};
+      const SsaCallProtoLookup lookup{resolve, &ctx};
+      IrV2Inputs in{};
+      in.words = &c.instruction;
+      in.word_count = 1u;
+      in.base_addr = kBase;
+      in.name = "wrapper";
+      in.name_len = 7u;
+      in.callee_name = resolve_tail_target;
+      in.protos = &lookup;
+      in.user_ctx = c.wrapper ? user.get() : nullptr;
+      in.output_intent = intent;
+      IrV2Result res{};
+      const auto st = decompile_arm64_ir_v2(out, scratch, in, &res);
+      CHECK(((res.loss_flags & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL) != 0u) == c.dropped);
+      if (intent == IrV2OutputIntent::Recompile && c.reject_recompile) {
+        CHECK(st == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
+        CHECK(!res.validate.ok && !res.text);
+        continue;
+      }
+      CHECK(st == HEX_OK && res.validate.ok && res.text != nullptr);
+      if (c.call_ret) {
+        const std::string decl = std::string("extern ") + c.call_ret + " target(";
+        CHECK(str_contains(res.text, res.text_len, decl.c_str()));
+      }
+      if (c.instruction == tail_b && c.wrapper) {
+        CHECK(str_contains(res.text, res.text_len, "return target(") == (std::strcmp(c.wrapper, "void") != 0));
+        if (c.metadata == M::ReturnOnly)
+          CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+      }
+    }
+  }
+}
+
 // #10090: reproduce registerDecompileTarget's fallback (2) and verified
 // ELF import (2|4) through the same resolver used by the WASM pipeline.
 static void test_import_tail_returns() {
@@ -10369,6 +10482,7 @@ int main() {
   test_wide_wrapper_return_requires_both_ret_pieces();
   test_tail_call_return_contract();
   test_import_tail_returns();
+  test_explicit_direct_tail_return_only();
   test_verified_bl_returns();
   test_indirect_branch_uses_select_register_width();
   test_indirect_branch_to_local_page_address();

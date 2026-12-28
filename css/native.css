@@ -191,8 +191,8 @@
 .colhead { border: 0; background: var(--nt-window); }
 
 @media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
-  :root { --line-h: 22px; --row-h: 22px; --code-size: 14px; --list-row-h: 26px; --index-row-h: 24px; --nt-side: 244px; --nt-dock: 104px; }
-  :root.size-m { --line-h: 22px; --code-size: 14px; }
+  :root { --row-h: var(--line-h); --list-row-h: 26px; --index-row-h: 24px; --nt-side: 244px; --nt-dock: 104px; }
+  :root:not(.size-s):not(.size-l):not(.size-xl) { --line-h: 22px; --code-size: 14px; }
   .product-ui-ready .app {
     display: grid; padding: 0; gap: 0; background: var(--nt-window);
     grid-template-columns: var(--nt-side) minmax(0, 1fr);
@@ -339,8 +339,8 @@
 }
 @media (min-width: 1000px) and (max-width: 1239px), (min-width: 744px) and (max-width: 1239px) and (min-height: 500px) { :root { --nt-side: 216px; } .app[data-at] .ui-product-chrome .ui-command-center { flex-basis: 150px; } .ui-chrome-undo, .ui-chrome-redo { display: none !important; } .ui-command-center { margin-left: auto; } }
 @media (min-width: 1000px) and (pointer: coarse), (min-width: 744px) and (min-height: 500px) and (pointer: coarse) {
-  :root { --line-h: 28px; --row-h: 28px; --code-size: 13px; --list-row-h: 44px; --index-row-h: 44px; }
-  :root.size-m { --line-h: 28px; --code-size: 13px; }
+  :root { --row-h: var(--line-h); --list-row-h: 44px; --index-row-h: 44px; }
+  :root:not(.size-s):not(.size-l):not(.size-xl) { --line-h: 28px; --code-size: 13px; }
   .app .ui-nav-item { min-height: 40px; height: 40px; font-size: 15px; } .app .ui-nav-item .ui-nav-label { font-size: 15px; }
   .app > .ui-function-list { margin-top: 178px; }
   .ui-function-list .ui-function-list-row { height: 44px; font-size: 13px; }
@@ -1424,3 +1424,8 @@ html.ai-docked .nt-ins-facts { display: none; }
 }
 .ui-asm-row.patched, .ui-pseudocode-line.patched { box-shadow: inset 3px 0 var(--ui-warning); }
 .ui-asm-row.patched .asm-addr { text-decoration: underline 2px var(--ui-warning); }
+
+/* A zero-fill section occupies VM space but no bytes in the file. */
+.app .ui-screen[data-scope="sections"] .ui-virtual-row .ui-section-size-pair.ui-list-row-meta {
+  display: flex; flex-direction: column; justify-content: center; line-height: 1; font-size: 10px;
+}

@@ -30,3 +30,25 @@ test('#9499 overscroll cannot start pool cleanup at a negative index', () => {
   assert.equal(viewer.pool[0].style.display, 'none');
   viewer.dispose();
 });
+
+test('assembly row height changes preserve logical VA, partial-row offset and selection across a breakpoint', () => {
+  installDom();
+  let line = 22;
+  globalThis.getComputedStyle = () => ({getPropertyValue:()=>String(line),fontSize:'14px'});
+  const vp = {clientWidth:1024,clientHeight:360,scrollTop:0,addEventListener(){},removeEventListener(){}};
+  const viewer = new CodeViewer({viewport:vp, rows:{style:{}},backend:{}});
+  viewer.region = {id:'text',vmAddr:0x100000000n,size:2000000n,disasm:true};
+  viewer._setTotalRows(500000n);
+  viewer.measure();
+  viewer.goToRow(87123,'top');
+  vp.scrollTop += 11;
+  viewer.selAnchor = viewer.selFocus = 87125;
+  const top = viewer.topAddress();
+  for (const [w,h] of [[507,24],[1024,22],[1024,22]]) {
+    vp.clientWidth=w; line=h; viewer.measure();
+    assert.equal(viewer.topAddress(),top);
+    assert.equal(vp.scrollTop % h,11);
+    assert.equal(viewer.selectedRow,87125);
+  }
+  viewer.dispose();
+});

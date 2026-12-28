@@ -12,6 +12,7 @@ import {
   h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge,
   tabs, loadingLabel, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, statusCodeDetails, tabRail, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText, attachTouchLongPress } from './primitives.js';
 import { icon as uiIcon } from './icons.js';
+import { observedRangeBytesDiffer } from './diff-evidence.js';
 import { indexRowHeight } from './dense-rows.js';
 import { renderSecondaryRoute } from './secondary.js';
 import * as formatMod from '../format.js';
@@ -44,6 +45,7 @@ import {
 } from '../ai/interaction/omnibox.js';
 import {
   buildOmniboxCandidatesSync, buildOmniboxCandidates, dispatchOmniboxItem,
+  decimalSearchIsDefault,
 } from './omnibox-dispatch.js';
 import { buildGoalCandidateSummary, findGoalHighlightLines } from './function-analysis-presentation.js';
 import { invalidateScopedAnalysis } from '../analysis/query/scoped-host.js';
@@ -59,7 +61,10 @@ import { setSyncAddress, syncAddressFor, highlightGraphNode } from './view-sync.
 import { findEntryPaths } from '../analysis/entry-paths.js';
 import { functionCountLabel, getCanonicalCounts, onFunctionIndexChange } from './canonical-counts.js';
 import { markMission, missionSteps, missionFunction, notifyMission } from './mission.js';
-import { probeFunction, summarize as summarizeProbe, arityFromPseudocode, formatArgs, formatValue } from '../analysis/io-probe.js';
+import {
+  probeFunction, summarize as summarizeProbe, arityFromPseudocode, formatArgs, formatValue,
+  parseRuntimeInputs, observedRuntimeInputs, runtimeStopInfo, formatRuntimeWord,
+} from '../analysis/io-probe.js';
 import { libraryIndexFor, libraryInfoAt, isFoldable, libraryKindLabel, classifyClassName, recognitionVendorContext } from '../analysis/library-code.js';
 import { genericEvidenceStatus, ownerEvidence, summaryEvidenceStatus, provenanceStatus } from './evidence-model.js';
 import { uiRoot } from '../ui-root.js';
@@ -1893,6 +1898,21 @@ function sectionItems(app, query) {
   }));
 }
 
+// The file-backed range stays authoritative for navigation. A zero-fill
+// section also has a virtual size; show both without changing its mapping.
+export function sectionIndexRow(item, onSelect) {
+  const row = listRow({ title: item.name, subtitle: addressText(item.addr), meta: String(item.size) + ' bytes', onClick: onSelect });
+  if (item.region.zerofill && item.region.declaredSize != null) {
+    const meta = row.querySelector('.ui-list-row-meta');
+    const file = text('ファイル', 'File') + ': ' + item.size + ' B';
+    const vm = 'VM: ' + item.region.declaredSize + ' B';
+    meta.classList.add('ui-section-size-pair');
+    meta.replaceChildren(h('span', null, file), h('span', null, vm));
+    meta.title = file + ' / ' + vm;
+  }
+  return row;
+}
+
 async function stringItems(app, query, options = {}) {
   const signal = options?.signal;
   const onProgress = typeof options?.onProgress === 'function' ? options.onProgress : null;
@@ -3139,6 +3159,12 @@ function renderExplorer(app, router, route, routeContext = {}) {
             ? uiButton(text('ライブラリも表示', 'Show libraries'), { cls: 'ui-secondary-action', onClick: () => setHideLibrary(false) })
             // A word that is not a function name is often in a string: offer that search.
             : (q ? uiButton(text(`「${q}」を文字列から探す`, `Search strings for "${q}"`), { cls: 'ui-secondary-action', onClick: () => router.navigate('/explorer/strings?q=' + encodeURIComponent(q)) }) : null));
+        if (library?.ownerMetadataIncomplete) {
+          content.prepend(h('p', 'ui-partial-note', text(
+            '所有クラス情報を復元できていないため、ライブラリの内訳は暫定です。',
+            'Library counts are provisional because class ownership is not yet available.',
+          )));
+        }
         if (hiddenCount && items?.length) {
           const note = h('p', 'ui-hint ui-library-hidden-note');
           note.append(text(`ライブラリ ${hiddenCount.toLocaleString()} 件を非表示 `, `${hiddenCount.toLocaleString()} library functions hidden `));
@@ -3155,7 +3181,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
     }
     if (scope === 'sections') {
       const items = sectionItems(app, q);
-      showRows(items, (item) => listRow({ title: item.name, subtitle: addressText(item.addr), meta: String(item.size) + ' bytes', onClick: () => { app.selectRegion(item.region, { silent: true }); router.navigate('/code/' + BigInt(item.addr).toString()); } }), text('表示できるセクションがありません。', 'No sections are available.'));
+      showRows(items, (item) => sectionIndexRow(item, () => { app.selectRegion(item.region, { silent: true }); router.navigate('/code/' + BigInt(item.addr).toString()); }), text('表示できるセクションがありません。', 'No sections are available.'));
       return;
     }
     const makeAddrRowAction = (rawAddr, label, refLabel = '') => {
@@ -3404,7 +3430,8 @@ function codeViewState(app) {
         const region = (app?.store?.get?.('regions') || []).find((r) => r?.id === state.regionId);
         if (region) app.selectRegion?.(region, { silent: true });
       }
-      if (state.mode) app?.setMode?.(state.mode);
+      // Revisiting a history entry restores its display, not the user's global preference.
+      if (state.mode) app?.setMode?.(state.mode, { remember: false });
       const viewer = app?.viewer;
       let topRow = Number.isFinite(state.topRow) ? state.topRow : null;
       if (state.topAddress != null && typeof viewer?.rowOfAddress === 'function') {
@@ -3522,7 +3549,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     text('疑似Cは ARM64 と一部の x86_64 関数で表示できます。この関数はアセンブリで確認できます。', 'Pseudo-C is available for ARM64 and selected x86_64 functions. You can read this function in Assembly.'),
     uiButton(text('アセンブリで読む', 'Read the assembly'), {
       cls: 'ui-secondary-action',
-      onClick: () => { if (addr != null) router.navigate('/code/' + addr.toString()); },
+      onClick: () => { if (addr != null) router.navigate(functionTabPath(addr, 'assembly')); },
     }),
   );
   if (!app.store?.get?.('fileInfo')) {
@@ -3560,7 +3587,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const buildUnverifiedState = (reasonCode) => {
       const actions = h('div', 'ui-actions');
       actions.append(
-        uiButton(text('アセンブリで開く', 'Open in Assembly'), { cls: 'ui-primary-action', onClick: () => router.navigate('/code/' + addr.toString()) }),
+        uiButton(text('アセンブリで開く', 'Open in Assembly'), { cls: 'ui-primary-action', onClick: () => router.navigate(functionTabPath(addr, 'assembly')) }),
         uiButton(text('関数一覧を開く', 'Browse Functions'), { cls: 'ui-secondary-action', onClick: () => router.navigate('/explorer/functions') }),
       );
       return emptyState(
@@ -3959,11 +3986,19 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
       if (matches.length) focusMatch(Math.min(requested, matches.length - 1), scroll);
     };
+    let returnFocus = null;
     const closeBar = () => {
+      if (bar.hidden) return;
       clearHighlights();
       bar.hidden = true;
+      const origin = returnFocus;
+      returnFocus = null;
+      if (!bar.isConnected) return; // never steal focus from a newer route
+      if (origin?.isConnected) origin.focus?.({ preventScroll: true });
+      if (!origin || document.activeElement !== origin) codeEl?.focus?.({ preventScroll: true });
     };
-    const openBar = () => {
+    const openBar = (origin = document.activeElement) => {
+      if (bar.hidden) returnFocus = origin === document.body ? codeEl : origin;
       bar.hidden = false;
       findInput.focus();
       findInput.select();
@@ -3989,7 +4024,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const refresh = () => { if (!bar.hidden) runFind(false); };
     return { root: bar, open: openBar, close: closeBar, refresh };
   };
-  s.root._openPseudocodeFind = () => activeFindBar?.open?.();
+  s.root._openPseudocodeFind = (origin) => activeFindBar?.open?.(origin);
 
   const applyPseudoState = (state) => {
     if (!state) return;
@@ -4530,7 +4565,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     renderFallbackLines(true);
 
     activeFindBar = findBar;
-    const findBtn = uiButton(text('検索', 'Find'), { icon: 'investigate', cls: 'ui-secondary-action', onClick: () => findBar.open() });
+    const findBtn = uiButton(text('検索', 'Find'), { icon: 'investigate', cls: 'ui-secondary-action', onClick: (event) => findBar.open(event.currentTarget) });
     findBtn.title = text('関数内を検索（Ctrl+F）', 'Find in function (Ctrl+F)');
     const cleanToggle = uiButton(text('整形表示', 'Clean View'), {
       cls: 'ui-secondary-action',
@@ -4668,7 +4703,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       actions.append(
         uiButton(text('アセンブリで開く', 'Open in Assembly'), {
           cls: 'ui-primary-action',
-          onClick: () => router.navigate('/code/' + addr.toString()),
+          onClick: () => router.navigate(functionTabPath(addr, 'assembly')),
         }),
         uiButton(text('関数一覧を開く', 'Browse Functions'), {
           cls: 'ui-secondary-action',
@@ -4780,7 +4815,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             : codeRef?.textContent;
           if (copyValue != null) copyText(copyValue, text('疑似C', 'Pseudo-C'));
         } });
-        const findBtn = uiButton(text('検索', 'Find'), { icon: 'investigate', cls: 'ui-secondary-action', onClick: () => findBarRef?.open?.() });
+        const findBtn = uiButton(text('検索', 'Find'), { icon: 'investigate', cls: 'ui-secondary-action', onClick: (event) => findBarRef?.open?.(event.currentTarget) });
         findBtn.title = text('関数内の文字を検索（Ctrl+F）', 'Find text in this function (Ctrl+F)');
         // One row of actions; display toggles (Wrap / Clean View / type
         // definitions) are grouped in the provenance view's "View" menu. The
@@ -4952,6 +4987,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           isCurrent:() => viewCurrent() && !routeSignal.aborted,
           currentSnapshot:() => app.analysisQueries.snapshot({ signal:routeSignal }),
           onNavigate:address => router.navigate('/code/' + address.toString()),
+          onOpenInstruction:address => router.navigate(functionTabPath(address, 'assembly')),
           resolveCallee:(name) => symbolAddress(app, name),
           onOpenCallee:(targetAddr) => router.navigate('/function/' + BigInt(targetAddr).toString() + '/pseudocode'),
           onOpenString:(strAddr, literal) => { openGlobalData(app, router, strAddr, literal); },
@@ -4986,7 +5022,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             assemblyPane?.mark([a], { reveal: !fromPane });
             // The pane lists this function only; code behind its last `ret` is in the full listing.
             toast(text(`${addressText(a)} の命令は、この疑似Cには出ていません。`, `The instruction at ${addressText(a)} does not appear in this pseudocode.`), fromPane ? {} : {
-              action: { label: text('命令を見る', 'Show it'), onClick: () => router.navigate('/code/' + BigInt(a).toString()) },
+              action: { label: text('命令を見る', 'Show it'), onClick: () => router.navigate(functionTabPath(a, 'assembly')) },
               duration: 8000,
             });
           },
@@ -5848,27 +5884,64 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const root = h('div', 'ui-card-grid ui-runtime-grid');
     const c = card(text('実行記録', 'Execution trace'), { subtitle: text('関数を単独で動かし、分岐や書き込みを記録します。', 'Run the function in isolation and record branches and writes.') });
     const resultHost = h('div', 'ui-runtime-result');
+    const custom = h('textarea', 'ui-runtime-args');
+    custom.rows = 3;
+    custom.maxLength = 384;
+    custom.placeholder = '0x22, -3';
+    custom.setAttribute('aria-label', text('試す整数引数', 'Integer arguments to test'));
+    const help = h('p', null, text(
+      '1行につき整数を最大4個、最大4行。10進数または0x付き16進数を指定できます。空欄なら既定値、単発の観測は先頭行を使います。',
+      'Up to four integer arguments per line and four lines. Enter decimal or 0x hexadecimal. Leave blank for defaults. Local observation uses the first line.',
+    ));
+    const readArguments = host => {
+      const inputs = parseRuntimeInputs(custom.value);
+      if (inputs === null) host.replaceChildren(errorState(
+        text('整数引数を確認してください', 'Check the integer arguments'),
+        text('1行4個・最大4行。64ビット整数の範囲で、式や小数は使えません。',
+          'Use up to four 64-bit integers per line, at most four lines, without expressions or fractions.'),
+      ));
+      return inputs;
+    };
+    const stopReason = (stop) => new Map([
+      ['return', text('関数から復帰', 'Returned')], ['unsupported', text('未対応の命令', 'Unsupported instruction')],
+      ['timeout', text('時間切れ', 'Timed out')], ['error', text('実行エラー', 'Execution error')],
+      ['limit', text('命令数の上限', 'Instruction limit')], ['fault', text('実行中に異常停止', 'Execution fault')],
+      ['exception', text('実行中の例外', 'Execution exception')],
+      ['breakpoint', text('ブレークポイント', 'Breakpoint')], ['abort', text('中断', 'Aborted')],
+    ]).get(stop) || text(`途中で停止（${stop}）`, `Stopped (${stop})`);
     const run = uiButton(text('ローカル実行で観測する', 'Run local observation'), { cls: 'ui-primary-action' });
     run.addEventListener('click', async () => {
       run.disabled = true;
       const runSignal = runScope.spawn('runtime-run-replaced');
+      const inputs = readArguments(resultHost);
+      if (!inputs) { run.disabled = false; return; }
+      const args = inputs[0] || null;
       resultHost.replaceChildren(loadingState(text('実行して観測しています…', 'Running and collecting observations…')));
       try {
-        const result = await traceAppFunction(app, addr, { signal: runSignal, maxSteps: 12000, timeoutMs: 1500, limit: 4096 });
+        const result = await traceAppFunction(app, addr, {
+          ...(args ? { args, objectAsArg0: false } : {}),
+          signal: runSignal, maxSteps: 12000, timeoutMs: 1500, limit: 4096,
+        });
         if (!viewCurrent() || runSignal.aborted) return;
         const obs = result.observation || {};
-        const stop = obs.stop?.kind || 'unknown';
-        const direct = stop === 'return' ? 'confirmed' : 'unverified';
+        const { kind: stop, code, detail } = runtimeStopInfo(obs);
+        const recorded = observedRuntimeInputs(result);
         const list = h('div', 'ui-list');
-        const stopLabel = new Map([
-          ['return', text('関数から復帰', 'Returned')], ['unsupported', text('未対応の命令', 'Unsupported instruction')],
-          ['timeout', text('時間切れ', 'Timed out')], ['error', text('実行エラー', 'Execution error')],
-          ['limit', text('命令数の上限', 'Instruction limit')],
-        ]).get(stop);
-        list.append(listRow({ title: text('停止理由', 'Stop reason'), subtitle: stopLabel || text('途中で停止しました。', 'Execution stopped.'), badge: evidenceBadge(direct) }));
-        if (!stopLabel) list.append(statusCodeDetails(stop));
+        list.append(listRow({
+          title: args ? text('入力した引数', 'Entered arguments') : text('既定の試行条件', 'Default trial'),
+          subtitle: args ? args.map(String).join(', ') : recorded?.syntheticArg0
+            ? text('先頭引数はサンドボックスの仮オブジェクトです。', 'The first argument is a synthetic sandbox object.')
+            : text('入力は指定していません。', 'No arguments were entered.'),
+        }));
+        list.append(listRow({
+          title: text('実際に渡した引数（64ビット）', 'Actual arguments (64-bit)'),
+          subtitle: recorded ? recorded.args.map(formatRuntimeWord).join(', ') || '—'
+            : text('記録なし', 'Not recorded'),
+          mono: true,
+        }));
+        list.append(listRow({ title: text('停止理由', 'Stop reason'), subtitle: [stopReason(stop), detail].filter(Boolean).join(' · '), meta: code || '' }));
         list.append(listRow({ title: text('実行命令数', 'Executed instructions'), meta: String(obs.steps ?? '—') }));
-        list.append(listRow({ title: text('戻り値', 'Return value'), meta: obs.returnValue != null ? addressText(obs.returnValue) : '—', mono: true }));
+        list.append(listRow({ title: text('この試行の戻り値（x0）', 'Return register (x0) on this trial'), meta: stop === 'return' ? formatRuntimeWord(obs.returnValue) : '—', mono: true }));
         list.append(listRow({ title: text('分岐観測', 'Observed branches'), meta: String(obs.branches?.length || 0) }));
         list.append(listRow({ title: text('メモリ書き込み', 'Memory writes'), meta: String(obs.stores?.length || obs.memoryDelta?.length || 0) }));
         list.append(listRow({ title: text('実行で得た根拠', 'Runtime evidence'), meta: String(result.evidence?.length || 0), badge: evidenceBadge(result.evidence?.length ? 'confirmed' : 'unverified') }));
@@ -5890,10 +5963,13 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       if (guardFileLoading(app)) return;
       ioRun.disabled = true;
       const ioSignal = ioScope.spawn('io-probe-replaced');
+      const inputs = readArguments(ioHost);
+      if (!inputs) { ioRun.disabled = false; return; }
+      const customInputs = inputs.length ? inputs : null;
       ioHost.replaceChildren(loadingState(text('実行しています…', 'Running…')));
       try {
         let arity = null;
-        try {
+        if (!customInputs) try {
           const snap = await app.analysisQueries.snapshot({ signal: ioSignal });
           const dec = await app.analysisQueries.decompile(snap, addr, { signal: ioSignal });
           const decSource = dec?.value?.pseudocode
@@ -5902,25 +5978,35 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             ?? (Array.isArray(dec?.value?.lines) ? dec.value.lines.map((l) => (typeof l === 'string' ? l : (l?.text ?? ''))).join('\n') : '');
           arity = arityFromPseudocode(decSource);
         } catch (err) { if (ioSignal.aborted) return; }
-        const { rows } = await probeFunction(app, addr, { trace: traceAppFunction, arity, signal: ioSignal });
+        const { rows } = await probeFunction(app, addr, { trace: traceAppFunction, arity, customInputs, signal: ioSignal });
         if (!viewCurrent() || ioSignal.aborted) return;
-        const rule = summarizeProbe(rows, { ja: ja() });
+        const rule = customInputs ? null : summarizeProbe(rows, { ja: ja() });
         const table = h('table', 'ui-io-table');
         const head = h('tr');
-        for (const label of [text('入力', 'Input'), text('出力', 'Output'), text('状態', 'Status')]) head.append(h('th', null, label));
+        for (const label of [text('入力', 'Input'), text('出力（x0）', 'Output (x0)'), text('状態', 'Status')]) head.append(h('th', null, label));
         const thead = h('thead'); thead.append(head); table.append(thead);
         const body = h('tbody');
-        const stopText = (r) => r.stop === 'return'
-          ? (r.writes ? text(`終了・書き込み ${r.writes}`, `returned · ${r.writes} writes`) : text('終了', 'returned'))
-          : r.stop === 'timeout' ? text('時間切れ', 'timeout') : r.stop === 'error' ? text('エラー', 'error') : text('途中で停止', 'stopped');
+        const stopText = (r) => [stopReason(r.stop),
+          r.writes ? text(`書き込み ${r.writes}`, `${r.writes} writes`) : '',
+          r.code, r.detail,
+        ].filter(Boolean).join(' · ');
         for (const r of rows) {
           const tr = h('tr');
-          tr.append(h('td', 'mono', formatArgs(r.args)), h('td', 'mono', formatValue(r.out)), h('td', null, stopText(r)));
+          const input = h('td', 'mono', customInputs ? r.args.map(String).join(', ') : formatArgs(r.args));
+          if (r.actual) {
+            const synthetic = !customInputs && r.args.length === 0 && r.actual.syntheticArg0;
+            const label = synthetic ? text('仮オブジェクト: ', 'Synthetic object: ') : text('実際: ', 'Actual: ');
+            input.append(h('small', null, label + (r.actual.args.map(formatRuntimeWord).join(', ') || '—')));
+          }
+          const output = h('td', 'mono', formatRuntimeWord(r.rawOut));
+          if (!customInputs && r.out != null) output.append(h('small', null,
+            text('符号付き表示: ', 'Signed view: ') + formatValue(r.out)));
+          tr.append(input, output, h('td', null, stopText(r)));
           body.append(tr);
         }
         table.append(body);
         const parts = [];
-        if (rule) parts.push(h('p', 'ui-io-rule', text(`きまり（試した範囲）: ${rule}`, `Rule (tested inputs): ${rule}`)));
+        if (rule) parts.push(h('p', 'ui-io-rule', text(`きまり（試した範囲・符号付き値）: ${rule}`, `Rule (tested inputs, signed values): ${rule}`)));
         parts.push(table);
         ioHost.replaceChildren(...parts);
       } catch (error) {
@@ -5929,7 +6015,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         if (!disposed && !routeSignal.aborted) ioRun.disabled = false;
       }
     });
-    io.body.append(ioRun, ioHost);
+    io.body.append(custom, help, ioRun, ioHost);
     root.append(io.root, c.root);
 
     const capability = card(text('実機のデバッガ', 'Live Debugger'), { subtitle: text('外部の Hex bridge に接続したときだけ使えます。', 'Needs an external Hex bridge.') });
@@ -6297,6 +6383,8 @@ async function importDeltaFromProduct(app, router = null) {
 async function resetDeltaFromProduct(app) {
   if (guardFileLoading(app)) return false;
   if (typeof app.resetDeltaSession !== 'function') { toast(text('差分セッション機能は利用できません。', 'Delta session reset is unavailable.')); return false; }
+  const targetInfo = app.store.get('fileInfo'), targetNotes = app.notes;
+  const targetEpoch = app.backend?.gen, targetSlice = app.store.get('sliceIndex');
   const confirmed = await confirmActionDialog(
     text('差分セッションをリセットしますか？', 'Reset delta session?'),
     text('このバイナリに自動保存されたブックマーク・名前・メモ・パッチの差分を削除します。この操作は元に戻せません。', 'This permanently deletes auto-saved bookmarks, renames, comments, and patch deltas for this binary. This cannot be undone.'),
@@ -6308,6 +6396,10 @@ async function resetDeltaFromProduct(app) {
     return false;
   }
   try {
+    if (app.store.get('fileLoading') || app.store.get('fileInfo') !== targetInfo || app.notes !== targetNotes
+        || app.backend?.gen !== targetEpoch || app.store.get('sliceIndex') !== targetSlice) {
+      throw new Error('HEX_WORKSPACE_STALE');
+    }
     if (!await app.resetDeltaSession()) {
       toast(text('差分セッションをリセットできませんでした。現在の編集内容は保持されています。',
         'Could not reset the delta session. Your current edits were kept.'));
@@ -6414,13 +6506,15 @@ function renderDiff(app,router,routeContext = {}) {
     host.append(summary.root);
     const address = (side) => side?.address != null ? addressText(side.address) : '—';
     const renderChange = (c) => {
+      const rangesDiffer = observedRangeBytesDiffer(c);
       const line = h('button', 'ui-diff-line');
       line.type = 'button';
       const name = c.after?.name || c.before?.name;
       line.title = name || address(c.after || c.before);
       line.append(h('strong', 'ui-diff-name', prettyName(name) || name || address(c.after || c.before)),
         h('span', 'ui-diff-kind', c.changeType === 'unresolved'
-          ? c.before && c.after ? text('同名', 'Same name') : c.before ? text('旧版', 'Previous') : text('新版', 'Current')
+          ? rangesDiffer ? text('同じ範囲のバイト列に差あり', 'Bytes differ at this range')
+          : c.before && c.after ? text('同名', 'Same name') : c.before ? text('旧版', 'Previous') : text('新版', 'Current')
           : labels[c.changeType]),
         h('span', 'ui-diff-address', address(c.before) + ' → ' + address(c.after)));
       line.addEventListener('click', () => {
@@ -6435,6 +6529,9 @@ function renderDiff(app,router,routeContext = {}) {
           pair.append(column);
         }
         row.append(pair);
+        if (rangesDiffer) row.append(h('p', 'ui-sub', text(
+          'このアドレス範囲のバイト列は異なります。同じ関数かどうかは未確定です。',
+          'The bytes at this address range differ. Function identity is unconfirmed.')));
         if (c.before && c.after && c.changeType !== 'unresolved' && Number.isFinite(c.confidence)) {
           row.append(h('p', 'ui-sub', text('対応の確度 ', 'Match confidence ') + Math.round(c.confidence * 100) + '%'));
         }
@@ -7825,9 +7922,11 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
 
   const refreshHint = () => {
     const intent = classifyOmnibox(input.value);
-    hint.textContent = intent.kind === 'empty' ? '' : intentLabel(intent.kind, ja());
-    go.textContent = goLabel(intent.kind);
-    form.dataset.intent = intent.kind;
+    const numeric = decimalSearchIsDefault(app, input.value.trim(), parseAddressInput);
+    const kind = numeric ? 'numeric-search' : intent.kind;
+    hint.textContent = numeric ? text('数値検索', 'Number search') : kind === 'empty' ? '' : intentLabel(kind, ja());
+    go.textContent = goLabel(kind);
+    form.dataset.intent = kind;
   };
   input.addEventListener('input', () => {
     dropdownSerial++;
@@ -8489,6 +8588,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       const id = current?.route?.id || null;
       if (lastRouteId != null && id !== lastRouteId) { closeMenu(); closeAllSheets(); }
       lastRouteId = id;
+      if (assistant?.isOpen()) assistant.refresh();
       syncNavButtons();
       syncFunctionSidebar();
     },
@@ -8528,8 +8628,11 @@ export function installProductUI(app, { beforeStart } = {}) {
               if (app.store.get('displayMode') !== 'hex') { app.setMode?.('hex', { remember: false }); autoHexForData = true; }
               app.goToAddress(target, { announce: true, history: false });
             } else {
-              // Leaving data we switched to Hex for: back to assembly for code.
-              if (autoHexForData && region?.exec) { app.setMode?.('asm', { remember: false }); autoHexForData = false; }
+              // An explicit Assembly tab names a view, unlike a generic code address.
+              if (region?.exec && (autoHexForData || route.query?.get?.('mode') === 'asm')) {
+                if (app.store.get('displayMode') !== 'asm') app.setMode?.('asm', { remember: false });
+                autoHexForData = false;
+              }
               if (app.goToAddress(target, { announce: false, history: false })) {
                 // Select the requested line so the address bar and the next
                 // action refer to it, not to whatever is at the top.
@@ -8946,7 +9049,7 @@ export function installProductUI(app, { beforeStart } = {}) {
               ? (screenRoot._selectedCodeAddress() ?? a)
               : a,
           );
-          if (jumpAddr != null) router.navigate('/code/' + jumpAddr.toString());
+          if (jumpAddr != null) router.navigate(functionTabPath(jumpAddr, 'assembly'));
         } else {
           const lineAddr = safeBigInt(activeLineAddr());
           const fnBig = safeBigInt(a);

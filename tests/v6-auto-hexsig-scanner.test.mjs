@@ -131,7 +131,8 @@ describe('v6-auto-hexsig-scanner (Track 2)', () => {
     assert.equal(realManifest.packs.find((p) => p.packId === 'ubuntu-openssl-x64')?.arch, 'x86_64', 'must not mutate source manifest');
 
     const selected = selectHexSigPacksForBinary(normalized, { arch: 'x64', format: 'elf', platform: 'linux' });
-    assert.ok(selected.length >= 5, `expected >= 5 x64 packs, got ${selected.length}`);
+    assert.ok(selected.length >= 4, `expected Linux x64 packs, got ${selected.length}`);
+    assert.ok(!selected.some((p) => p.packId === 'android-ndk-x64'));
     assert.ok(selected.some((p) => p.packId === 'ubuntu-openssl-x64'));
     assert.ok(selected.every((p) => p.arch === 'x64'));
 

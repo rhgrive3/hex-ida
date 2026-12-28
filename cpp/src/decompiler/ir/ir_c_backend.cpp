@@ -2831,10 +2831,23 @@ struct LoweringCtx {
     const bool self_call = self_addr_known &&
         (ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop == 0u)) &&
         ins.imm == self_addr;
-    const CType ret_ty = self_call ? self_ret_type :
+    CType ret_ty = self_call ? self_ret_type :
         (call_ret_plans && call_ret_plans->get(idx).kind != kRetPlanNone
              ? call_ret_plans->get(idx).call_ret_type
              : resolve_inst_ctype(*builder, insts, inst_count, idx, types, call_abi, true));
+    // A direct-tail return-only declaration supplies neither arguments
+    // nor a local SSA result.
+    const bool declared_return_only_tail =
+        !self_call && ins.op == OP_TAILCALL && ins.subop == 0u &&
+        site && !site->has_proto && site->ret_declared;
+    if (declared_return_only_tail) {
+      using Kind = hex::decomp::ir::CallReturnKind;
+      const auto& r = site->abi.ret;
+      const auto bits = static_cast<uint8_t>(r.bits);
+      if (r.kind == Kind::VOID) ret_ty = CType::void_t();
+      if (r.kind == Kind::FP_SCALAR) ret_ty = CType::f(bits);
+      if (r.kind == Kind::GPR1) ret_ty = r.is_signed ? CType::i(bits) : CType::u(bits);
+    }
     const LoweredCallInfo* lc = find_lowered_call(idx);
     // Do not emit fixed-arity ObjC sugar when arguments are unresolved;
     // fall through to the normal call path so guessed_call_count and
@@ -3480,7 +3493,8 @@ struct LoweringCtx {
 
     auto effective_call_ret = [&]() -> CType {
       CType r = ret_ty;
-      if (ins.op == OP_TAILCALL && r.kind == CTYPE_VOID && r.ptr_depth == 0u &&
+      if (ins.op == OP_TAILCALL && !declared_return_only_tail &&
+          r.kind == CTYPE_VOID && r.ptr_depth == 0u &&
           self_ret_type.is_known() && !(self_ret_type.kind == CTYPE_VOID && self_ret_type.ptr_depth == 0u)) {
         r = normalize_sig_type(self_ret_type, false);
       }
@@ -5905,6 +5919,45 @@ static inline CExpr* build_term_cond(const LoweringCtx& lctx,
     if (folded_cmp && folded_cmp->op != CMP_NONE) {
       CExpr* e = lctx.build_folded_cmp_expr(*folded_cmp, pc, blk_id, 0u);
       if (e) return e;
+    }
+    // A direct, inline FCMP/B.cond observes only four possible NZCV words.
+    // Use an ordered C comparison (or its logical complement) instead of
+    // materializing and testing that word. Never resample materialized flags,
+    // a PHI, a cross-block definition, or the strict recompilation path.
+    const uint32_t id = follow_copies(lctx.insts, lctx.inst_count, term.val);
+    if (lctx.display_abi_gaps && id < lctx.inst_count && term.cond < 14u &&
+        lctx.materialized && !lctx.materialized[id]) {
+      const auto& fl = lctx.insts[id];
+      if (fl.op == OP_FP_CMP && !fl.dead && fl.block == blk_id &&
+          (fl.width == 32u || fl.width == 64u) && fl.src0 < id && fl.src1 < id) {
+        constexpr unsigned eq = 1u << 6, lt = 1u << 8, gt = 1u << 2, un = 1u << 3;
+        const unsigned outcomes = kConditionMasks[term.cond] & (eq | lt | gt | un);
+        CCmpOp op = CCMP_EQ;
+        bool negate = false, simple = true;
+        switch (outcomes) {
+          case eq: op = CCMP_EQ; break;
+          case lt | gt | un: op = CCMP_NE; break;
+          case lt: op = CCMP_LT; break;
+          case lt | eq: op = CCMP_LE; break;
+          case gt: op = CCMP_GT; break;
+          case gt | eq: op = CCMP_GE; break;
+          case lt | un: op = CCMP_GE; negate = true; break;
+          case gt | un: op = CCMP_LE; negate = true; break;
+          case lt | eq | un: op = CCMP_GT; negate = true; break;
+          case gt | eq | un: op = CCMP_LT; negate = true; break;
+          default: simple = false; break;  // VS/VC: explicit four-way flags.
+        }
+        if (simple) {
+          const CType fp = CType::f(fl.width);
+          auto* a = lctx.fp_scalar_operand(fl.src0, fl.width, fl.pc, blk_id, 0u);
+          auto* b = lctx.fp_scalar_operand(fl.src1, fl.width, fl.pc, blk_id, 0u);
+          if (a && b && a->type.equals(fp) && b->type.equals(fp)) {
+            auto* pred = lctx.builder->make_compare(op, a, b, fl.pc, blk_id);
+            // !(a <= b) includes unordered; a > b does not.
+            return negate ? lctx.builder->make_unary(CUN_LOG_NOT, pred, CType::bool_t(), fl.pc, blk_id) : pred;
+          }
+        }
+      }
     }
     return lctx.build_nzcv_condition(term.val, term.cond, pc, blk_id, 0u);
   }

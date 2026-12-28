@@ -56,6 +56,13 @@ function terminalProofSteps(opts) {
 const storeRenderLines = new WeakMap(), storeRenderHistories = new WeakMap();
 const statementRenderLines = new WeakMap(), statementRenderHistories = new WeakMap();
 const orderedMaterializationBindings = new WeakMap();
+const phiNameBindings = new WeakMap();
+
+// Names must come from the emitter that installed the matching edge copies.
+export function readSemanticPhiNames(result, ir) {
+  const binding = phiNameBindings.get(result);
+  return binding?.ir === ir ? new Map(binding.names) : new Map();
+}
 
 /** Producer-owned load and vector result bindings. These are presentation identities,
  * not alias/equivalence proofs; consumers may only reuse the exact SSA value. */
@@ -4444,12 +4451,17 @@ function phiVariableType(value, ctx) {
 }
 
 function buildPhiLowering(ctx) {
-  if (ctx?.opts?.phase8Optimize === true) {
-    return { varNames: new Map(), edgeCopies: new Map(), decls: [], skippedPhiIds: new Set(), temps: new Map(), tempCounter: 0, baseReserved: new Set(), reserved: new Set() };
-  }
   const ir = ctx.ir;
   const blocks = ir.blocks || [];
   const reachable = ctx.graph?.reachable || new Set(blocks.map((_, i) => i));
+  // Vector joins can depend on opaque vector/memory producers. Do not mix a
+  // partial scalar copy set with such joins: the later control projector has
+  // to see the original edges until all participating values can be lowered.
+  if (ctx.opts?.phase8Optimize === true && blocks.some((block, index) => reachable.has(index) &&
+      [...(block?.phis || []), ...(block?.insts || [])].some(inst =>
+        inst?.op === OP.PHI && inst.dst?.bits > 64 && inst.incoming?.length >= 2))) {
+    return { varNames: new Map(), edgeCopies: new Map(), decls: [], skippedPhiIds: new Set(), temps: new Map(), tempCounter: 0, baseReserved: new Set(), reserved: new Set() };
+  }
   const reserved = new Set();
   for (const local of ctx.types?.locals || []) {
     if (local?.slot) reserved.add(String(local.slot));
@@ -4515,7 +4527,7 @@ function buildPhiLowering(ctx) {
       const first = nonSelf[0];
       if (nonSelf.every((val) => samePhiIncomingValue(val, first))) continue;
 
-      const name = allocName(`phi_${v.id}`);
+      const name = allocName(`${ctx.opts?.phase8Optimize === true ? 'local_phi' : 'phi'}_${v.id}`);
       const type = phiVariableType(v, ctx);
       vars.set(v.id, { id: v.id, name, type, value: v, phi, block: bi });
       varNames.set(v.id, name);
@@ -5997,6 +6009,7 @@ export function decompileSemantic(model, rawOpts = {}) {
     ...(lossReasons.length ? { completeness:'partial', partial:true, lossReasons } : {}),
     objcSyntax: opts?.objcSyntax === 'c' ? 'c' : 'objc',
   }, ctx), ctx), ctx), ctx, true), ctx);
+  phiNameBindings.set(result, { ir, names: new Map(ctx.phiVarNames) });
   const bindings = new Map();
   for (const [id, name] of ctx.materialNames) {
     const value = (ir.values || []).find((candidate) => candidate.id === id);

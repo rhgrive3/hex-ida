@@ -5,6 +5,7 @@
  * known SDK / runtime / C++ standard library. Unnamed functions are never
  * classified (no guessing). User-renamed functions are never folded.
  */
+import { EMPTY_FIELDS } from '../fields.js';
 import { vendorsOf, vendorOf, classFromSymbol } from '../vendors.js';
 
 const STD_RE = /^_?(?:_ZN?K?St|_ZSt|_ZNKSt|__cxa_|__gxx_|__cxxabiv1|_Unwind_|__clang_|__ubsan_|__asan_)|^(?:std::|__cxxabiv1::|__gnu_cxx::|operator (?:new|delete)\b)/;
@@ -19,6 +20,15 @@ const EXTRA_CLASSES = [
 ];
 const YIELD_EVERY = 4096;
 const cache = new WeakMap();
+const retryAfter = new WeakMap();
+const analysisIds = new WeakMap();
+let nextAnalysisId = 1;
+function currentAnalysisId(app) {
+  const analysis = app?.v6Workbench?.getWasmAnalysis?.();
+  if (!analysis || typeof analysis !== 'object') return 0;
+  if (!analysisIds.has(analysis)) analysisIds.set(analysis, nextAnalysisId++);
+  return analysisIds.get(analysis);
+}
 
 export const LIBRARY_KIND_LABELS = Object.freeze({
   ads: ['広告 SDK', 'Ads SDK'],
@@ -134,16 +144,42 @@ function abortError() {
 export async function libraryIndexFor(app, { signal = null } = {}) {
   if (signal?.aborted) throw abortError();
   const symbols = app?.symbols;
-  const funcs = symbols?.funcs;
-  if (!symbols || !funcs || !Number.isSafeInteger(funcs.length)) return emptyIndex();
+  if (!symbols || !Number.isSafeInteger(symbols.funcs?.length)) return emptyIndex();
+  let ownerMetadataIncomplete = false;
+  if (symbols.restoredWithoutObjcOwners && app.fields === EMPTY_FIELDS
+      && typeof app.ensureObjcIndex === 'function'
+      && app.store?.get?.('regions')?.some(r => r?.size > 0n
+        && (r.section === '__objc_classlist' || r.section === '__objc_catlist'))) {
+    // A restored names stage may already be DONE. Its owner metadata is not
+    // in the symbol checkpoint: reconstruct it using the existing slice-
+    // scoped, cancellable single-flight producer, only on an Explorer query.
+    // Do not guess classifications from names while that evidence is pending.
+    if (!(retryAfter.get(symbols) > Date.now())) {
+      try {
+        await app.ensureObjcIndex({ priority:'background', signal });
+      } catch (error) {
+        if (error?.name === 'AbortError' || signal?.aborted || app.symbols !== symbols) throw abortError();
+        // A transient read error must not turn a partial library count into
+        // a final one or trigger a fresh metadata scan on every keypress.
+      }
+      if (signal?.aborted || app.symbols !== symbols) throw abortError();
+      if (app.fields === EMPTY_FIELDS) retryAfter.set(symbols, Date.now() + 5000);
+    }
+    ownerMetadataIncomplete = app.fields === EMPTY_FIELDS;
+  }
+  // Metadata recovery can replace funcs on the *same* SymbolIndex. Capture
+  // both the function sequence and its generation after the producer settles.
+  const funcs = symbols.funcs;
   const gen = symbols.gen ?? 0;
   const fields = app.fields || null;
   const cxxRtti = app?.v6Workbench?.getCxxRtti?.() || null;
+  const analysis = currentAnalysisId(app);
   const isStale = () => (symbols.gen ?? 0) !== gen
     || (app.fields || null) !== fields
-    || (app?.v6Workbench?.getCxxRtti?.() || null) !== cxxRtti;
+    || (app?.v6Workbench?.getCxxRtti?.() || null) !== cxxRtti
+    || currentAnalysisId(app) !== analysis;
   const cached = cache.get(symbols);
-  if (cached && cached.gen === gen && cached.fields === fields && cached.cxxRtti === cxxRtti) return cached.index;
+  if (cached && cached.gen === gen && cached.fields === fields && cached.cxxRtti === cxxRtti && cached.analysis === analysis && cached.index.ownerMetadataIncomplete === ownerMetadataIncomplete) return cached.index;
   const learned = learnedOf(app);
   const folded = new Set();
   const byAddr = new Map();
@@ -152,7 +188,7 @@ export async function libraryIndexFor(app, { signal = null } = {}) {
     if ((i % YIELD_EVERY) === 0 && i) {
       if (signal?.aborted) throw abortError();
       await new Promise((resolve) => setTimeout(resolve, 0));
-      if (signal?.aborted) throw abortError();
+      if (signal?.aborted || app.symbols !== symbols) throw abortError();
       if (isStale()) return libraryIndexFor(app, { signal });
     }
     const addr = toBig(funcs[i]);
@@ -166,10 +202,10 @@ export async function libraryIndexFor(app, { signal = null } = {}) {
       vendors.set(info.vendor, (vendors.get(info.vendor) || 0) + 1);
     }
   }
-  if (signal?.aborted) throw abortError();
+  if (signal?.aborted || app.symbols !== symbols) throw abortError();
   if (isStale()) return libraryIndexFor(app, { signal });
-  const index = { folded, byAddr, vendors, total: funcs.length, foldedCount: folded.size };
-  cache.set(symbols, { gen, fields, cxxRtti, index });
+  const index = { folded, byAddr, vendors, total: funcs.length, foldedCount: folded.size, ownerMetadataIncomplete };
+  cache.set(symbols, { gen, fields, cxxRtti, analysis, index });
   return index;
 }
 

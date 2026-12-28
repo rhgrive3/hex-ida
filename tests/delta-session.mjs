@@ -956,3 +956,30 @@ console.log('delta-session tests: PASS');
   assert.equal(await store.load('B'), null);
   assert.deepEqual((await store.listRecent()).map(row => row.deltaKey), ['A']);
 }
+
+// A readable, valid copy (no validation guard) in either source can resurrect
+// user edits. A successful delete on the other source is not a durable reset.
+for (const fault of ['none','idb','local','both','blocked-open']) {
+  const localStorage=createMemoryLocalStorage(), indexedDB=createMockIndexedDB();
+  const dual=new DeltaSessionStore({indexedDB,localStorage});
+  const local=new DeltaSessionStore({indexedDB:null,localStorage});
+  const payload={delta:{comments:{16:'old'}}};
+  await dual.save('A',payload); await local.save('A',payload);
+  await dual.save('B',payload); await local.save('B',payload);
+  const db=await dual._openDb();
+  const realTransaction=db.transaction.bind(db);
+  db.transaction=(names,mode)=>{
+    if(mode==='readwrite' && ['idb','both'].includes(fault))throw Error('fixture: IDB delete failed');
+    return realTransaction(names,mode);
+  };
+  const original=localStorage.removeItem;
+  localStorage.removeItem=k=>{
+    if(k===local._lsKey('A') && ['local','both'].includes(fault))throw Error('fixture: local delete failed');
+    return original(k);
+  };
+  if(fault==='blocked-open')dual._openDb=async()=>null;
+  assert.equal(await dual.remove('A'),fault==='none',fault);
+  dual._openDb=async()=>db;
+  assert.equal((await dual.load('A'))?.delta.comments[16],fault==='none'?undefined:'old',fault);
+  assert.equal((await dual.load('B'))?.delta.comments[16],'old',fault);
+}

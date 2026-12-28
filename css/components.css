@@ -1005,6 +1005,8 @@
 .product-ui-ready .ui-io-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--ui-border); }
 .product-ui-ready .ui-io-table th { color: var(--ui-text-muted); font-weight: 600; }
 .product-ui-ready .ui-io-table td.mono { font-family: var(--ui-mono, monospace); }
+.product-ui-ready .ui-io-table td.mono > small { display: block; color: var(--ui-text-muted); overflow-wrap: anywhere; }
+.product-ui-ready .ui-runtime-args { display: block; box-sizing: border-box; width: min(100%, 36rem); padding: 8px; resize: vertical; font: inherit; }
 .product-ui-ready .ui-entry-path { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 var(--ui-space-2); }
 .product-ui-ready .ui-entry-kind { font-size: var(--ui-font-sm); font-weight: 600; color: var(--ui-accent-strong); margin-right: 4px; }
 .product-ui-ready .ui-entry-link { display: inline-flex; max-width: 100%; align-items: center; gap: 6px; }

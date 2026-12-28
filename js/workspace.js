@@ -695,6 +695,7 @@ export class ProductWorkspace{
     this._autosaveTimer=null;
     this._autosavePromise=Promise.resolve(false);
     this._autosaveRevision=0;
+    this._pendingResetWrites=new Map();
     this.project=null;this.identity=null;this.baseline=null;this.diffState=null;this.busy=null;
     this._busyAbortController=null;
     this.bindingRevision=0;this.bindSequence=0;this.baselineSequence=0;
@@ -756,6 +757,14 @@ export class ProductWorkspace{
     const nextIdentity=binaryIdentity(this.app,primaryHash,legacyHash);
     if(this.identity&&identityKey(this.identity)!==identityKey(nextIdentity))this._resetBoundState({flushPending:false});
     this.identity=null;
+    // A rapid A -> B -> A navigation must not publish the pre-reset project
+    // while the A tombstone and any subsequent outgoing A snapshot are queued.
+    const pendingReset=this._pendingResetWrites.get(this._localKey(nextIdentity));
+    if(pendingReset){
+      const queuedBeforeBind=this._autosavePromise;
+      await Promise.allSettled([pendingReset,queuedBeforeBind]);
+      if(isSuperseded())return null;
+    }
     const saved=await this._loadLocal(nextIdentity);
     // The AI assistant installs lazily; its session store must exist before
     // saved investigation sessions are registered below.
@@ -769,6 +778,20 @@ export class ProductWorkspace{
     if(!this.project)this.project=snapshotWorkspace(this.app,this.identity);
     this.app.project=this.project;
     return this.project;
+  }
+  isBoundForReset(){
+    const liveHash=resolvePrimaryHash(this.app?.backend);
+    return Boolean(liveHash && this.identity && identityKey(binaryIdentity(this.app,liveHash))===identityKey(this.identity));
+  }
+  persistReset(){
+    if(!this.isBoundForReset() || !this.autosave({immediate:true}))return false;
+    if(!this.idb?.saveProject)return true;
+    const key=this._localKey(this.identity);
+    const receipt=this.flushAutosave();
+    this._pendingResetWrites.set(key,receipt);
+    const release=()=>{if(this._pendingResetWrites.get(key)===receipt)this._pendingResetWrites.delete(key);};
+    receipt.then(release,release);
+    return receipt;
   }
   snapshot(){if(!this.identity)return null;this.project=snapshotWorkspace(this.app,this.identity);this.app.project=this.project;return this.project;}
   _isEphemeral(){return Boolean(this.app?._isEphemeralMode?.());}

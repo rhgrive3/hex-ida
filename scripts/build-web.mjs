@@ -11,6 +11,7 @@
  * local development continues to work seamlessly.
  */
 
+import { pinSandboxTemplateSources } from './sandbox-template-source.mjs';
 import { replaceBuildOutputs } from './build-output.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -198,6 +199,13 @@ async function emitWebBundle(rootDir, outDir, options) {
     minify,
     sourcemap,
     metafile: true,
+    plugins: [{ name: 'hex-sandbox-template-source', setup(api) {
+      api.onLoad({ filter: /[\\/]sandbox\.js$/, namespace: 'file' }, async ({ path: file }) => {
+        if (file !== path.join(rootDir, 'js', 'sandbox.js')) return null;
+        const source = await fs.promises.readFile(file, 'utf8');
+        return { contents: pinSandboxTemplateSources(source), loader: 'js', resolveDir: path.dirname(file) };
+      });
+    } }],
     write: true,
     logLevel: 'silent',
   });

@@ -108,10 +108,18 @@ test('1. phi variable naming matches between semantic-core and pipeline-core (an
   assert.doesNotMatch(enhanced.pseudocode, /\blocal_phi_117\b/);
   assertCSyntaxOk(enhanced.pseudocode, 'phi_select default mode');
 
-  // phase8Optimize mode: preserves local_phi_117 naming when buildPhiLowering is skipped.
+  // The initial emitter and expression projection share one allocation even
+  // when their upstream optimizer settings differ.
   const semP8 = decompileSemantic(model, { ir, phase8Optimize: true });
   const enhancedP8 = enhanceSemanticDecompilation(semP8, model, { phase8Optimize: true });
-  assert.match(enhancedP8.pseudocode, /\blocal_phi_117\b/);
+  for (const projected of [enhancedP8, enhanceSemanticDecompilation(semP8, model, { phase8Optimize:false })]) {
+    closeFunctionOutput(projected);
+    assert.match(projected.pseudocode, /\blocal_phi_117\s*=\s*10\b/);
+    assert.match(projected.pseudocode, /\blocal_phi_117\s*=\s*20\b/);
+    assert.match(projected.pseudocode, /\breturn\s+local_phi_117\s*;/);
+    assert.doesNotMatch(projected.pseudocode, /\bphi\(/);
+    assertCSyntaxOk(projected.pseudocode, 'phi_select Phase 8');
+  }
 });
 
 test('2. OP.CALL without inst.dst materializes call_<v.id> assignment and matches pipeline-core references', () => {

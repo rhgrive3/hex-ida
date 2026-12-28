@@ -134,7 +134,11 @@ function prepareAnalysisState(app, snapshot) {
   let symbols = app.symbols;
 
   if (snapshot.symbols) {
+    /** @type {SymbolIndex & {restoredWithoutObjcOwners?: boolean}} */
     const sym = new SymbolIndex(snapshot.symbols);
+    // Symbol checkpoints do not serialize the ObjC IMP owner graph. The
+    // Explorer can request it lazily before classifying this restored index.
+    sym.restoredWithoutObjcOwners = true;
     sym.guessed = !!snapshot.symbols.guessed;
     sym.functionTopologyRevision = Number(snapshot.symbols.functionTopologyRevision || 0);
     sym.functionTopologyEnds = new Map(snapshot.symbols.functionTopologyEnds || []);

@@ -391,6 +391,66 @@ try {
       });
     }
   }
+  await samplePage(browser, server, 'en', 1024, 494, async (page, main) => {
+    const square = await page.evaluate(() => {
+      const app = window.__app;
+      return app.symbols.functionList(app.codeRegion(), 50).find(f => f.name === '_square').addr.toString();
+    });
+    for (const tab of ['pseudocode', 'runtime']) {
+      await page.evaluate(async ({square, tab}) => {
+        const ui = window.__hexUi;
+        ui.router.navigate('/function/' + square + '/' + tab);
+        (await ui.assistantReady).open({focus:false});
+      }, {square,tab});
+      await settle(page);
+      const state = await page.evaluate(() => {
+        const ai = window.__hexUi.assistant;
+        return [ai.contextFor().function.addressValue.toString(), ai.engine.localContext.currentAddress.toString(),
+          ai.contextFor().selection, document.querySelector('.ai-context-chip').textContent,
+          document.querySelector('.ai-empty-suggestions .ai-chip').textContent];
+      });
+      assert.deepEqual(state.slice(0,3),[square,square,null]);
+      assert.ok(state.slice(3).every(text => text.includes('_square')), JSON.stringify(state));
+    }
+    await page.evaluate(() => window.__hexUi.router.navigate('/function/99999999999/runtime'));
+    await settle(page);
+    assert.match(await page.locator('#ui-route-host').innerText(), /could not be verified/i);
+    const invalid = await page.evaluate(() => {
+      const ai = window.__hexUi.assistant;
+      return [ai.contextFor().function, ai.engine.localContext.currentAddress, ai.engine.localContext.selection];
+    });
+    assert.deepEqual(invalid,[null,null,null]);
+    await page.evaluate(() => window.__hexUi.router.back());
+    await page.waitForFunction(a => window.__hexUi.assistant.contextFor().function?.addressValue?.toString() === a, square);
+    await page.evaluate(main => {
+      window.__hexUi.assistant.close();
+      window.__hexUi.router.navigate('/code/' + main);
+    }, main);
+    const changeWidth = async (width, expectedHeight) => {
+      await page.setViewportSize({width, height:494});
+      await page.waitForFunction(h => window.__app.viewer.rowH === h, expectedHeight);
+      await settle(page);
+    };
+    const position = () => page.evaluate(() => {
+      const v = window.__app.viewer;
+      return [v.topAddress().toString(), v.vp.scrollTop % v.rowH, v.rowAddress(v.selectedRow).toString()];
+    });
+    for (const [wide, narrow] of [[1024,507],[1366,678]]) {
+      await changeWidth(wide, 22);
+      await page.evaluate(() => {
+        const v = window.__app.viewer;
+        v.goToRow(26,'top');
+        v.vp.scrollTop += 11;
+      });
+      await settle(page);
+      const before = await position();
+      assert.equal(before[1], 11);
+      await changeWidth(narrow, 24);
+      assert.deepEqual(await position(), before);
+      await changeWidth(wide, 22);
+      assert.deepEqual(await position(), before);
+    }
+  });
   const scaled = await chromium.launch({ args: ['--force-device-scale-factor=0.9'] });
   try {
     await samplePage(scaled, server, 'ja-JP', 1440, 901, page => checkScrollLimit(page, 0.9));

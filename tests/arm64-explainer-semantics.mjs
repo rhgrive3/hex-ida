@@ -677,4 +677,34 @@ console.log('  ok floating compare flags and conditional NZCV fallback (#3668)')
 }
 console.log('  ok mov from the zero register is explained as setting 0 (REG-MOV-ZERO-REGISTER-EXPLAIN)');
 
+for (const locale of ['ja','en']) {
+  setLang(locale);
+  for (const [ops,expected] of [
+    ['v1.2s, #0x34, lsl #24','0x34000000'], ['v1.2s, #0x34, msl #8','0x34FF'],
+    ['v1.4s, #0x34, msl #16','0x34FFFF'], ['v7.8h, #0x37, lsl #8','0x3700'],
+    ['v7.16b, #0x37','0x37'], ['d3, #0xffff000000000000','0xFFFF000000000000'],
+  ]) {
+    const out = explain('movi',ops,0n);
+    assert.ok(out.summary.includes(expected), locale + ': ' + out.summary);
+    assert.ok(out.pseudo.includes(expected));
+  }
+  assert.doesNotMatch(explain('movi','v5.2s,#7,asr #3',0n).summary,/0x7/);
+  const cases = [
+    ['fcsel','s0,s3,s4,lt','s0 = lt ? s3 : s4'],
+    ['fmsub','d0,d3,d4,d8','d0 = d8 − d3 × d4'],
+    ['fnmsub','d0,d3,d4,d8','d0 = d3 × d4 − d8'],
+    ['fmadd','d0,d3,d4,d8','d0 = d8 + d3 × d4'],
+    ['fnmadd','d0,d3,d4,d8','d0 = −d8 − d3 × d4'],
+    ['fnmul','d1,d3,d2','d1 = −(d3 × d2)'],
+    ['smulh','x1,x2,x3','x1 = high64(signed_product(x2, x3))'],
+    ['umulh','x1,x2,x3','x1 = high64(unsigned_product(x2, x3))'],
+    ['fmul','s0,s1,s2','s0 = s1 × s2'], ['fdiv','s0,s1,s2','s0 = s1 ÷ s2'],
+  ];
+  for (const [mn,ops,expected] of cases) {
+    const out = explain(mn,ops,0n);
+    assert.equal(out.pseudo,expected);
+    for (const reg of ops.split(',').slice(0,3)) assert.ok(out.summary.includes(reg),out.summary);
+  }
+}
+setLang('ja');
 console.log('ARM64 explainer semantics: PASS');

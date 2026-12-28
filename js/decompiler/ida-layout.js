@@ -641,6 +641,53 @@ function recordsEqual(a, b) {
   return true;
 }
 
+// The layout engines can both elide an empty compound into "if (c);".
+// Normalize only closed leaf statements, after either engine, without
+// deleting a label, changing evaluation count, or stealing an outer else.
+function cleanLeafConditionals(rows, result, elide) {
+  if (!elide) return result;
+  const src = result ?? rows;
+  let dst = null, from = 0;
+  const replace = (lo, hi, replacement) => {
+    dst ??= [];
+    for (let j = from; j < lo; ++j) dst.push(src[j]);
+    if (replacement) dst.push(replacement);
+    from = hi;
+  };
+  for (let i = 0; i < src.length; ++i) {
+    const r = src[i], code = r?.code?.trim() ?? '';
+    if (!code.startsWith('if') || r.cmt?.trim()) continue;
+    const first = src[i + 1];
+    const nextCode = first?.code?.trim() ?? '';
+    const empty = /^if\s*(\([^;{}]*\))\s*;$/.exec(code);
+    if (empty && nextCode === 'else' && !first.cmt?.trim() && first.indent === r.indent) {
+      const leaf = src[i + 2];
+      if (!leaf || leaf.indent !== r.indent + 1 || !isSimpleSingleStmt(leaf) || /^\s*[#/]/.test(leaf.code)) continue;
+      // An unmatched if could otherwise capture the else of an outer if.
+      let next = i + 3;
+      while (next < src.length && (src[next].blank || !src[next].code?.trim())) ++next;
+      if (/^(?:else\b|#|\/\*|\/\/)/.test(src[next]?.code?.trim() ?? '')) continue;
+      const eqZero = /^\(\s*([A-Za-z_]\w*)\s*==\s*0\s*\)$/.exec(empty[1]);
+      replace(i, i + 2, { ...r, code: eqZero ? `if (${eqZero[1]} != 0)` : `if (!${empty[1]})` });
+      ++i;
+    } else if (/^if\s*\(\s*1\s*==\s*0\s*\)$/.test(code) && first &&
+               first.indent === r.indent + 1 && !first.cmt?.trim() && isSimpleSingleStmt(first) && !/^\s*[#/]/.test(first.code)) {
+      // Keep block ownership and incoming jump targets intact. Only elide a
+      // stand-alone impossible arm after an opening brace or a sibling leaf.
+      const prev = src[i - 1];
+      if (prev?.code?.trim() !== '{' && !(prev?.indent === r.indent && isSimpleSingleStmt(prev))) continue;
+      let next = i + 2;
+      while (next < src.length && (src[next].blank || !src[next].code?.trim())) ++next;
+      if (/^(?:else\b|#|\/\*|\/\/)/.test(src[next]?.code?.trim() ?? '')) continue;
+      replace(i, i + 2, null);
+      ++i;
+    }
+  }
+  if (!dst) return result;
+  for (let j = from; j < src.length; ++j) dst.push(src[j]);
+  return dst;
+}
+
 /**
  * Polishes declarations, blank lines, empty statements, and declaration comment
  * alignment for a single function's record array.
@@ -674,12 +721,12 @@ export function polishLayout(recs, options = {}) {
       && looksLikeDeclarationStmt(r.code) && !parseLocalDecl(r);
   });
   const wasmRes = hasWasmOpaqueDecl ? undefined : polishLayoutWasm(recs, options);
-  if (wasmRes !== undefined) return wasmRes;
+  if (wasmRes !== undefined) return cleanLeafConditionals(recs, wasmRes, options?.elideBraces);
 
   const prevCache = activeDeclCache;
   activeDeclCache = new Map();
   try {
-    return polishLayoutInner(recs, options);
+    return cleanLeafConditionals(recs, polishLayoutInner(recs, options), options?.elideBraces);
   } finally {
     activeDeclCache = prevCache;
   }

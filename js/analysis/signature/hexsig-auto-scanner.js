@@ -27,7 +27,7 @@ import {
   computeStringHash64,
 } from './hex-sig-extractor.js';
 import { HEXSIG_VERDICT, HEXSIG_THRESHOLDS } from './hex-sig-index.js';
-import { selectHexSigPacksForBinary } from './hexsig-hub-loader.js';
+import { hexSigTargetScore, selectHexSigPacksForBinary } from './hexsig-hub-loader.js';
 
 export { isStrippedFunctionName };
 
@@ -951,6 +951,7 @@ export function createHexSigAutoScanner({
                   vendor: meta.vendor,
                   kind: meta.libKind,
                   libName: meta.libName,
+                  format: meta.format, platforms: meta.platforms, sourceSig: meta.sourceSig,
                 };
               }
               if (decoded && Array.isArray(decoded.entries) && typeof hexSigIndex.addEntry === 'function') {
@@ -983,6 +984,15 @@ export function createHexSigAutoScanner({
             }
           }
         }
+      }
+
+      // Defend the publication boundary as well as the loader. Refinement and
+      // explicitly imported indexes can already contain packs from other OSes.
+      const excludedLibIds = new Set();
+      if (Array.isArray(hexSigIndex.libs)) {
+        hexSigIndex.libs.forEach((lib, id) => {
+          if (lib && hexSigTargetScore(lib, binaryMeta, { explicitImport:true }) < 0) excludedLibIds.add(id);
+        });
       }
 
       // Phase 2: Guard against empty index or missing reader.
@@ -1312,6 +1322,7 @@ export function createHexSigAutoScanner({
                         && res.matched === true
                         && res.verdict === HEXSIG_VERDICT.AUTO_NAME
                         && Boolean(res.symbolName)
+                        && !excludedLibIds.has(res.libId)
                       ) {
                         const libObj = res.lib
                           ?? (typeof hexSigIndex.getLib === 'function' ? hexSigIndex.getLib(res.libId) : null);

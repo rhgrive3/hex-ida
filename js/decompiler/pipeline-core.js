@@ -42,7 +42,7 @@ import { readSemanticStoreLineHistory, readSemanticStoreRenderHistory,
   readSemanticStatementLineHistory, readSemanticStatementRenderHistory,
   readSemanticControlLineHistory, readSemanticControlRenderHistory,
   readSemanticConditionalRegions, readSemanticLocalDeclaration,
-  readSemanticOrderedMaterializations, readSemanticStoreCompoundAdmission,
+  readSemanticOrderedMaterializations, readSemanticStoreCompoundAdmission, readSemanticPhiNames,
   buildCallResultMap, isSameCallReturnFamily, isCallClobberedValue, memoryElementType } from './semantic-core.js';
 import { buildNZCVConditionExpression } from './flag-semantics.js';
 import { readProjectedMemoryOperandTransition, projectedMemoryOperandTransitionExpected,
@@ -2162,6 +2162,8 @@ function buildCanonicalExpressions(state) {
 function canonicalPhiName(v, state) {
   const inductionName = v?.id != null ? state.inductionNames?.get?.(v.id) : null;
   if (inductionName) return inductionName;
+  const allocated = state.phiNames?.get(v.id);
+  if (allocated) return allocated;
   return state.opts?.phase8Optimize === true ? `local_phi_${v.id}` : `phi_${v.id}`;
 }
 
@@ -2246,9 +2248,17 @@ function buildValueRaw(v, state, flags = {}) {
       // A width-changing MOV must retain its own observed endpoint in proof
       // preparation. Reusing the operand root loses the target width and can
       // alias unrelated consumers. Ordinary legacy rendering stays unchanged.
-      const cast = (state.proofOnlyRewrites && !isFloatingMov) ? renderBitvectorCast(out,d.sub,v.bits) : null;
-      if (cast) out = {...cast,source:mergeSource(cast.source,origin(d,v))};
-      recordMovSelection(v, d, out, selection, state, flags, cast ? d.sub : null, cast ? operandBits : null);
+      const bitcopy = d.extra?.scalarFpBitcopy;
+      if ((d.bits === 32 || d.bits === 64) && (bitcopy === 'toFloat' || bitcopy === 'toInteger')) {
+        const width = d.bits;
+        const helper = bitcopy === 'toFloat' ? `__hex_u${width}_to_f${width}` : `__hex_f${width}_to_u${width}`;
+        out = expr.intrinsic(helper, [out], width, bitcopy === 'toFloat' ? null : false, origin(d,v),
+          { floating:bitcopy === 'toFloat' });
+      } else {
+        const cast = (state.proofOnlyRewrites && !isFloatingMov) ? renderBitvectorCast(out,d.sub,v.bits) : null;
+        if (cast) out = {...cast,source:mergeSource(cast.source,origin(d,v))};
+        recordMovSelection(v, d, out, selection, state, flags, cast ? d.sub : null, cast ? operandBits : null);
+      }
     }
     else if (d.op === 'bin') {
       if ((d.sub === 'add' || d.sub === 'sub') && isAddressDerivedConstant(v, state)) {
@@ -2342,6 +2352,13 @@ function buildValueRaw(v, state, flags = {}) {
         const extracted=expr.binary('and', expr.binary('lshr', src, expr.constant(lsb,bits,false), bits, false), expr.constant(maskValue,bits,false), bits, false);
         const cleared=expr.binary('and', old, expr.constant(BigInt.asUintN(bits, ~maskValue),bits,false), bits, false);
         out=expr.binary('or', cleared, extracted, bits, signedFor(state,v), origin(d,v));
+      } else if (d.extra?.bitfieldKind === 'bfi' && (bits === 32 || bits === 64)
+          && Number.isSafeInteger(lsb) && Number.isSafeInteger(width) && lsb >= 0 && width > 0 && lsb + width <= bits) {
+        const mask=(1n << BigInt(width)) - 1n;
+        const field=expr.binary('and', src, expr.constant(mask,bits,false), bits, false);
+        const inserted=lsb ? expr.binary('shl', field, expr.constant(lsb,bits,false), bits, false) : field;
+        const kept=expr.binary('and', old, expr.constant(BigInt.asUintN(bits, ~(mask << BigInt(lsb))),bits,false), bits, false);
+        out=expr.binary('or', kept, inserted, bits, false, origin(d,v));
       } else out=expr.intrinsic('bit_insert', [old,src,expr.constant(lsb,64),expr.constant(width,64)], bits, signedFor(state,v), origin(d,v));
     } else if (d.op === 'sel') out = selectExpression(d, state);
     else if (d.op === 'addr') {
@@ -3648,6 +3665,7 @@ export function enhanceSemanticDecompilation(result, model, rawOpts = {}) {
     ir: result.ir, model, opts, types: result.types || null,
     preservePhase8Unknown,
     inductionNames,
+    phiNames: readSemanticPhiNames(result, result.ir),
     orderedMaterializations,
     localDeclarations,
     declPointerVarNames: extractDeclaredPointerVarNames(result.lines),

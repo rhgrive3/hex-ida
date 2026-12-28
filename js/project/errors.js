@@ -85,6 +85,10 @@ const MESSAGES = {
     ja: 'ブラウザの保存容量が上限に達しました。現在の作業はメモリ上に保持されているため、プロジェクトファイル（.hexproj）に書き出して保存してください。',
     en: 'Browser storage quota is full. Your current work is still in memory—export a .hexproj file to save it safely.',
   },
+  HEX_RESET_PERSISTENCE: {
+    ja: 'リセット内容をすべての保存先に書き込めませんでした。再読込後に以前の編集が戻る可能性があります。',
+    en: 'The reset could not be saved to all stores. Earlier edits may return after reloading.',
+  },
   STORAGE_ERROR: {
     ja: 'ブラウザへの自動保存に失敗しました。ストレージ設定を確認するか、プロジェクトファイル（.hexproj）に書き出してください。',
     en: 'Failed to save to browser storage. Check storage permissions or export a .hexproj file.',

@@ -322,7 +322,10 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
       const investigate = () => uiButton(text('「調べる」を開く', 'Open Investigate'), {
         cls:'ui-primary-action ui-evidence-investigate', onClick:() => router.navigate('/investigate'),
       });
-      if (!rows.length && !pinpointSection) {
+      const nameOrigin = app.symbols?.nameEvidence?.(address);
+      const isSigEstimate = ['hexsig', 'hexsig-masked', 'hexsig-struct'].includes(nameOrigin?.source)
+        && nameOrigin.confirmed !== true;
+      if (!rows.length && !pinpointSection && !isSigEstimate) {
         const reason = finalResult?.status?.reason || null;
         const actions = h('div', 'ui-actions');
         actions.append(investigate(), uiButton(text('コードで命令を読む', 'Read instructions in Code'), {
@@ -337,14 +340,24 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
       }
 
       const nodes = [];
+      const isProjectedName = (item) => item?.kind === 'function-name' && item.source === nameOrigin?.source;
+      if (isSigEstimate && !rows.some(isProjectedName)) {
+        const method = nameOrigin.source;
+        nodes.push(listRow({
+          title: text('関数名はシグネチャ照合による推定です', 'Function name inferred by signature matching'),
+          subtitle: [method, nameOrigin.libName].filter(Boolean).join(' · '),
+          badge: evidenceBadge('unverified'),
+        }));
+      }
       if (rows.length) {
         const stack = h('div', 'ui-evidence-stack');
         rows.slice(0, MAX_RENDERED_EVIDENCE).forEach((item, index) => {
           const verdict = typeof item?.verdict === 'string' ? item.verdict.toLowerCase() : 'unverified';
           const rowAddr = safeNonNegativeBigInt(evidenceAddress(item));
           stack.append(listRow({
-            title:rowTitle(item, index),
-            subtitle:rowSubtitle(item),
+            title:isSigEstimate && isProjectedName(item)
+              ? text('関数名はシグネチャ照合による推定です', 'Function name inferred by signature matching') : rowTitle(item, index),
+            subtitle:[rowSubtitle(item), isSigEstimate && isProjectedName(item) && nameOrigin.libName].filter(Boolean).join(' · '),
             meta:verdict,
             badge:evidenceBadge(badgeVerdict(verdict)),
             ...(rowAddr != null ? { onClick:() => router.navigate(`/code/${rowAddr.toString()}`) } : {}),

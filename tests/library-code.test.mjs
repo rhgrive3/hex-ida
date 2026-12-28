@@ -101,3 +101,90 @@ test('renderExplorer hides and disables libraryChip when filterMode is saved or 
   );
   assert.match(productBase, /const setHideLibrary = \(next\) => \{\s*\n\s*if \(filterMode !== 'all'\) return;/);
 });
+
+test('same-file symbol checkpoint reopen reconstructs real IMP owner data before folding', async () => {
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const { FieldIndex, EMPTY_FIELDS } = await import('../js/fields.js');
+  const { captureAppAnalysisState, applyAppAnalysisState } = await import('../js/cache/analysis-resume.js');
+  const regions = [{section:'__text', exec:true, vmAddr:0x1000n, size:0x100n},
+    {section:'__objc_classlist', vmAddr:0x9000n, size:8n}];
+  const names = ['sub_1000','sub_1010','sub_1020'];
+  const addresses = [0x1000n,0x1010n,0x1020n];
+  const symbols = new SymbolIndex({addrs:BigUint64Array.from(addresses), funcs:BigUint64Array.from(addresses),
+    kinds:new Uint8Array(3), flags:new Uint8Array(3), names, regions, functionStartsComplete:true});
+  const model = {classes:[{name:'GADBannerView',methods:addresses.map(addr=>({addr,sel:'draw'}))},
+    {name:'PlayerWallet',methods:[{addr:0x1020n,sel:'run'}]}]};
+  const fields = new FieldIndex(model);
+  const notes = { nameEntries:() => [{addr:0x1010n,name:'myNote'}] };
+  symbols.renameMany(notes.nameEntries());
+  const store = {get:k => k === 'regions' ? regions : null};
+  const original = {symbols,fields,notes,store};
+  assert.deepEqual([...(await libraryIndexFor(original)).folded], ['4096']);
+  const saved = structuredClone(captureAppAnalysisState(original,['symbols']));
+  let reads = 0;
+  const reopened = {fields:EMPTY_FIELDS,notes,store,async ensureObjcIndex() { reads++; this.fields=new FieldIndex(model); }};
+  assert.equal(applyAppAnalysisState(reopened,saved),true);
+  const result = await libraryIndexFor(reopened);
+  assert.deepEqual([...result.folded],['4096'], 'stripped SDK owner folds; manual and shared-with-app stay visible');
+  assert.equal(result.total,3);
+  assert.equal(await libraryIndexFor(reopened),result);
+  assert.equal(reads,1);
+  reopened.fields=new FieldIndex({classes:[{name:'PlayerWallet',methods:[{addr:0x1000n,sel:'run'}]}]});
+  assert.equal((await libraryIndexFor(reopened)).foldedCount,0,'real changes still refine the total');
+});
+
+test('replacing xref-derived class evidence invalidates folding even with same RTTI and symbol count', async () => {
+  const app = fakeApp({names:{'0x1000':'sub_1000'}});
+  let model = {owner:'PlayerWallet'};
+  app.v6Workbench = {getWasmAnalysis:()=>model, getCxxRtti:()=>null,
+    getFunctionEnrichment:()=>({cxxClass:{primaryOwner:model.owner}})};
+  assert.equal((await libraryIndexFor(app)).foldedCount,0);
+  model = {owner:'GADBannerView'};
+  assert.equal((await libraryIndexFor(app)).foldedCount,1);
+  model = {owner:'PlayerWallet'};
+  assert.equal((await libraryIndexFor(app)).foldedCount,0);
+});
+
+test('temporary owner-loading failures label counts incomplete without retries on every query; cancelled/superseded waits never publish', async () => {
+  const { EMPTY_FIELDS, FieldIndex } = await import('../js/fields.js');
+  const setup = () => {
+    const a = fakeApp({names:{'0x1000':'sub_1000'}});
+    a.symbols.restoredWithoutObjcOwners=true; a.fields=EMPTY_FIELDS;
+    a.store={get:k => k === 'regions' ? [{section:'__objc_classlist', size:8n}] : null};
+    return a;
+  };
+  const app = setup(); let tries=0;
+  app.ensureObjcIndex = async () => { tries++; throw Error('fixture offline'); };
+  assert.equal((await libraryIndexFor(app)).ownerMetadataIncomplete,true);
+  assert.equal((await libraryIndexFor(app)).ownerMetadataIncomplete,true);
+  assert.equal(tries,1);
+  app.fields = new FieldIndex({classes:[{name:'GADBannerView', methods:[{addr:0x1000n,sel:'draw'}]}]});
+  const result=await libraryIndexFor(app); assert.equal(result.ownerMetadataIncomplete,false); assert.equal(result.foldedCount,1);
+  for(const mode of ['abort','switch']) {
+    const other=setup(); const ctrl=new AbortController();
+    other.ensureObjcIndex=async()=>{ if(mode === 'abort') ctrl.abort(); else other.symbols={...other.symbols}; };
+    await assert.rejects(libraryIndexFor(other,{signal:ctrl.signal}),{name:'AbortError'});
+  }
+});
+
+test('owner producer adds an IMP to the same SymbolIndex before classification and cache publication', async () => {
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {FieldIndex,EMPTY_FIELDS}=await import('../js/fields.js');
+  const app={symbols:new SymbolIndex({funcs:new BigUint64Array([4096n]),functionStartsComplete:true}),
+    fields:EMPTY_FIELDS,store:{get:k=>k==='regions'?[{section:'__objc_classlist',size:8n}]:null}};
+  app.symbols.restoredWithoutObjcOwners=true;
+  app.ensureObjcIndex=async()=>{
+    await Promise.resolve();
+    app.fields=new FieldIndex({classes:[{name:'GADBannerView',methods:[{sel:'draw',addr:4112n}]}]});
+    app.symbols.addFunctions([4112n],{source:'objc-runtime',confirmed:true,confidence:1});
+  };
+  const index = await libraryIndexFor(app);
+  assert.equal(app.symbols.funcs.length,2);assert.equal(index.total,2);
+  assert.deepEqual([...index.folded],['4112']);assert.equal(await libraryIndexFor(app),index);
+});
+test('a mid-scan symbol replacement cancels instead of returning a different file or slice',async()=>{
+  const keys=Array.from({length:4200},(_,i)=>BigInt(i*4));
+  const app={symbols:{funcs:keys,gen:1,nameAt:()=>null}};
+  setTimeout(()=>{app.symbols={funcs:[24n],gen:1,nameAt:()=>null};},0);
+  await assert.rejects(libraryIndexFor(app),{name:'AbortError'});
+});

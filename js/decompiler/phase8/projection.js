@@ -1143,7 +1143,11 @@ function applyPhase8ProjectionCore(result, analysis, opts = {}) {
         renderedConditions.set(node, consumers[0]);
       }
     }
-    if (!renderOnly && candidates.length === 1) {
+    // Shared row provenance does not make a derived loop or break condition
+    // interchangeable with the raw branch predicate. Keep the initial spelling
+    // unless its owner supplies the polarity for this particular consumer.
+    if (!renderOnly && candidates.length === 1 &&
+        controlSources[index]?.isCurrent() && expressionConsumers[index]?.isCurrent()) {
       const printed = printExpression(candidates[0]);
       const expression = controlSources[index]?.conditionInverted ? `!(${printed})` : printed;
       if (keyword) {

@@ -514,3 +514,168 @@ test('T2-12: applyLabels re-translates visible integrity banner and active save 
     if (prevRoot !== undefined) globalThis.__HEX_UI_ROOT__ = prevRoot;
   }
 });
+
+import { readFileSync } from 'node:fs';
+import { NoteStore } from '../js/names.js';
+
+function resetHarness(idb = null) {
+  const app = Object.create(App.prototype);
+  app.store = makeMockStore({fileInfo:{name:'qa.bin',size:100},sliceIndex:-1});
+  app.backend = {gen:1,contentHash:'a'.repeat(64)};
+  app.notes = new NoteStore('qa-reset',[],{memoryOnly:true});
+  app.patches = new PatchSet();
+  app._undoStack=[]; app._redoStack=[];
+  app.updateChrome=()=>{};
+  app._currentDeltaKey=()=>'qa-A';
+  app.deltaSession={remove:async()=>true};
+  const rows=new Map();
+  const storage={getItem:k=>rows.get(k)??null,setItem:(k,v)=>rows.set(k,v)};
+  app.workspace=new ProductWorkspace(app,{storage,idb});
+  return app;
+}
+for (const mode of ['local','queued']) {
+  test('reset persists an empty project mirror on reopen: '+mode, async()=>{
+    const rows=new Map();
+    const idb=mode==='queued'?{loadProject:async k=>rows.get(k),saveProject:async(k,v)=>{rows.set(k,v);}}:null;
+    const app=resetHarness(idb);
+    await app.workspace.bind();
+    app.notes.setName(16n,'qaName'); app.notes.setComment(16n,'qaComment');
+    assert.equal(app.workspace.autosave({immediate:true}),true);
+    if(idb) await app.workspace.flushAutosave();
+    const before=await app.workspace._loadLocal(app.workspace.identity);
+    assert.equal(before.user.names.length,1);
+    assert.equal(await app.resetDeltaSession(),true);
+    // No outgoing autosave on an abrupt reload. Real workspace restore,
+    // not an assertion on the already-cleared in-memory maps.
+    await app.workspace.bind();
+    assert.equal(app.notes.count,0);
+    const after=await app.workspace._loadLocal(app.workspace.identity);
+    assert.equal(after.user.names.length+after.user.comments.length,0);
+  });
+}
+test('reset confirmation stays pinned to the same file, generation, slice and notes',async()=>{
+  const src=readFileSync(new URL('../js/ui/product-base.js',import.meta.url),'utf8');
+  const start=src.indexOf('async function resetDeltaFromProduct(');
+  const body=src.slice(start,src.indexOf('\nfunction renderDiff(',start));
+  for(const change of ['cancel','file','epoch','slice','notes','loading','unchanged']){
+    const app=resetHarness();
+    let go,calls=0;
+    app.resetDeltaSession=async()=>{calls++;return true;};
+    const run=new Function('guardFileLoading','confirmActionDialog','text','toast','formatProjectError','i18nLang',
+      body+';return resetDeltaFromProduct;')(()=>false,()=>new Promise(r=>{go=r;}),(ja,en)=>en,()=>{},()=>'',()=>'en');
+    const pending=run(app);
+    if(change==='file')app.store.set({fileInfo:{name:'other.bin',size:100}});
+    if(change==='epoch')app.backend.gen++;
+    if(change==='slice')app.store.set({sliceIndex:2});
+    if(change==='notes')app.notes={};
+    if(change==='loading')app.store.set({fileLoading:true});
+    go(change!=='cancel');
+    assert.equal(await pending,change==='unchanged',change);
+    assert.equal(calls,Number(change==='unchanged'),change);
+  }
+});
+test('unbound mirror fails closed before deleting any edits; failed IDB write is not success',async()=>{
+  const app=resetHarness({loadProject:async()=>null,saveProject:async()=>{throw Error('fixture: full');}});
+  let deletes=0;
+  app.deltaSession.remove=async()=>{deletes++;return true;};
+  app.notes.setComment(16n,'keep');
+  assert.equal(await app.resetDeltaSession(),false);
+  assert.equal(deletes,0);
+  assert.equal(app.notes.count,1);
+  await app.workspace.bind();
+  await assert.rejects(app.resetDeltaSession(),{code:'HEX_RESET_PERSISTENCE'});
+});
+test('reset waits for the actual note tombstone, not a queued-success flag or disposal',async()=>{
+  for (const result of ['ok','fail','disposedFail']){
+    const app=resetHarness();
+    let finish,started;
+    const startedPromise=new Promise(r=>{started=r;});
+    app.notes=new NoteStore('qa-A',[],{enableSync:false,idb:{
+      clearStore:()=>new Promise((r,j)=>{finish=result==='ok'?r:()=>j(Error('fixture: write failed'));started();})
+    }});
+    await app.workspace.bind();
+    let settled=false;
+    const pending=app.resetDeltaSession().finally(()=>{settled=true;});
+    await startedPromise; assert.equal(settled,false);
+    if(result==='disposedFail')app.notes.dispose();
+    finish({revision:1});
+    if(result==='ok')assert.equal(await pending,true);
+    else await assert.rejects(pending,{code:'HEX_RESET_PERSISTENCE'});
+  }
+});
+test('same-key pagehide cannot requeue pre-clear delta during remove; different-file state is untouched',async()=>{
+  const app=resetHarness(); await app.workspace.bind();
+  app._deltaReadyEpoch=app.backend.gen;app._deltaReadySlice=-1;
+  app.notes.setName(16n,'old');
+  let done, writes=0;
+  app.deltaSession={remove:()=>new Promise(r=>{done=r;}),save:async()=>{writes++;return true;}};
+  const pending=app.resetDeltaSession();
+  assert.equal(await app.flushDeltaSave(),false);
+  assert.equal(app.scheduleDeltaSave(),false);
+  assert.equal(await app.resetDeltaSession(),false);
+  const n=new NoteStore('qa-B',[],{memoryOnly:true});
+  n.setComment(12n,'other');
+  app.notes=n;
+  done(true);
+  assert.equal(await pending,false);
+  assert.equal(writes,0); assert.equal(n.count,1);
+});
+test('normal outgoing immediate save followed by B then A is clean; B keeps its own notes',async()=>{
+  const app=resetHarness();
+  const open=async h=>{
+    app.backend={gen:app.backend.gen+1,contentHash:h.repeat(64)};
+    app.store.set({fileInfo:{name:h+'.bin',size:100},sliceIndex:-1});
+    app.notes=new NoteStore('qa-'+h,[],{memoryOnly:true});
+    await app.workspace.bind();
+  };
+  await open('a');app.notes.setName(16n,'old');app.workspace.autosave({immediate:true});
+  await app.resetDeltaSession();
+  app.workspace.autosave({immediate:true}); // openFile saves outgoing A prior to changing backend
+  await open('b');app.notes.setComment(12n,'other');app.workspace.autosave({immediate:true});
+  await open('a'); assert.equal(app.notes.count,0);
+  await open('b'); assert.equal(app.notes.comment(12n),'other');
+});
+test('only a rebind of the resetting identity waits for the same-key durable mirror',async()=>{
+  const rows=new Map();let release,start,delay=false;
+  const started=new Promise(r=>{start=r;});
+  const idb={loadProject:async k=>rows.get(k),saveProject:async(k,v)=>{
+    if(delay){delay=false;start();await new Promise(r=>{release=r;});}
+    rows.set(k,v);
+  }};
+  const app=resetHarness(idb);
+  const open=async h=>{
+    app.backend={gen:app.backend.gen+1,contentHash:h.repeat(64)};
+    app.store.set({fileInfo:{name:h+'.bin',size:100},sliceIndex:-1});
+    app.notes=new NoteStore('qa-'+h,[],{memoryOnly:true});
+    await app.workspace.bind();
+  };
+  await open('a');
+  app.notes.setName(16n,'old');app.notes.setComment(16n,'old');
+  app.workspace.autosave({immediate:true});await app.workspace.flushAutosave();
+  delay=true; const resetting=app.resetDeltaSession(); await started;
+  app.workspace.autosave({immediate:true}); // outgoing A
+  await open('b'); // unrelated B is not blocked
+  let rebound=false;const opening=open('a').then(()=>{rebound=true;});
+  await new Promise(setImmediate); const loadedBeforeCommit=rebound;
+  release();assert.equal(await resetting,true);await opening;
+  assert.equal(loadedBeforeCommit,false);
+  assert.equal(app.notes.count,0);
+  app.workspace.autosave({immediate:true});await app.workspace.flushAutosave();
+  await open('a');assert.equal(app.notes.count,0);
+});
+test('fresh edits after live reset can save before a delayed receipt',async()=>{
+  let release,started;
+  const wait=new Promise(r=>{started=r;});
+  const app=resetHarness({loadProject:async()=>null,saveProject:()=>new Promise(r=>{release=r;started();})});
+  await app.workspace.bind();
+  let payload=null;
+  app.deltaSession={remove:async()=>true,save:async(k,record)=>{payload=record;return true;}};
+  app._captureDeltaRecord=()=>({noteCount:app.notes.count});
+  app.notes.setName(16n,'old');
+  const reset=app.resetDeltaSession();await wait;
+  assert.equal(app.notes.count,0);app.notes.setComment(16n,'fresh');
+  assert.equal(app.scheduleDeltaSave(),true);
+  assert.equal(await app.flushDeltaSave(),true);
+  assert.deepEqual(payload,{noteCount:1});
+  release();assert.equal(await reset,true);
+});

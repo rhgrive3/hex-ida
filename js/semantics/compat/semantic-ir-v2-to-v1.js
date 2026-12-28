@@ -949,6 +949,8 @@ export function projectSemanticIrV2ToLegacyV1(input, options = {}) {
   // REG-ARM64-EOR3 (#10106): older functions may still rely on opaque
   // vector intrinsics. Only opt in for the newly supported reduction.
   // Its accumulator and tail can be on distinct control-flow paths.
+  const laneGpMove = ir.nodes.some(n => n.kind === 'intrinsic' &&
+    ['arm64.simd.smov.lane-extract','arm64.simd.umov.lane-extract','arm64.simd.mov.lane-extract'].includes(n.operator));
   const vectorXor = ir.nodes.some(n => {
     const meta = n.attributes?.machineEffects?.operationMetadata;
     return n.kind === 'binary' && n.operator === 'xor' &&
@@ -1103,7 +1105,7 @@ export function projectSemanticIrV2ToLegacyV1(input, options = {}) {
       if (!node) continue;
       const row = rowForNode(node, fallbackRow++, options);
       const instructions = projectNode(node, {
-        vectorXor,
+        vectorXor, laneGpMove,
         blockIndex: block.index,
         row,
         values,

@@ -223,10 +223,10 @@ function canonicalAnalysisRevision(app) {
  * Build the live first-party AI capability object. Product App instances always
  * expose AnalysisQueryAPI; hosts without it are explicit compatibility oracles.
  */
-export function createHexAIContext(app) {
-  if (!app?.analysisQueries) return createLegacyHexAIContext(app);
+export function createHexAIContext(app, getRoute = () => null) {
+  if (!app?.analysisQueries) return createLegacyHexAIContext(app, getRoute);
 
-  const legacy = createLegacyHexAIContext(app);
+  const legacy = createLegacyHexAIContext(app, getRoute);
   const context = cloneContextDescriptors(legacy);
   const MAX_NAME_CACHE = 2048;
   const names = new Map();

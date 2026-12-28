@@ -56,7 +56,9 @@ export function functionNameOf(app, addr) {
 }
 
 /** The instruction or range the user currently has selected, if any. */
-export function selectionOf(app) {
+export function selectionOf(app, route = null) {
+  // A hidden listing selection belongs to Code, not the function workspace.
+  if (route?.route?.id === 'function') return null;
   const viewer = app.viewer;
   if (!viewer) return null;
   if (viewer.rangeMode) {
@@ -84,8 +86,21 @@ export function selectionOf(app) {
   };
 }
 
-export function currentFunctionOf(app) {
-  const addr = safe(() => currentFunctionAddr(app));
+export function assistantFunctionAddress(app, route = null) {
+  if (route?.route?.id !== 'function') return safe(() => currentFunctionAddr(app));
+  const value = route.params?.address;
+  if (!app?.store?.get?.('fileInfo') || app.store.get('fileLoading')) return null;
+  if (typeof value !== 'string' || !/^(?:0x[0-9a-f]{1,16}|[0-9]{1,20})$/i.test(value)) return null;
+  const addr = BigInt(value);
+  if (addr > 0xffffffffffffffffn) return null;
+  // The function screen distinguishes a known entry from a mere address.
+  // An explicit but unbound/invalid route must not revive the code selection.
+  const range = safe(() => app.validatedFunctionRange(addr));
+  return range?.ok && range.start === addr ? addr : null;
+}
+
+export function currentFunctionOf(app, route = null) {
+  const addr = assistantFunctionAddress(app, route);
   if (addr == null) return null;
   const owner = safe(() => app.ownerOf?.(addr));
   const callers = safe(() => (app.program ? app.program.callCountOf(addr) : null));
@@ -105,11 +120,11 @@ export function currentFunctionOf(app) {
  * Everything the assistant is allowed to know about the current screen.
  * `state` is for scope resolution; the rest is rendered into the prompt.
  */
-export function workbenchContext(app) {
+export function workbenchContext(app, route = null) {
   const info = app.store.get('fileInfo');
   const region = app.store.get('currentRegion');
-  const fn = info ? currentFunctionOf(app) : null;
-  const selection = info ? selectionOf(app) : null;
+  const fn = info ? currentFunctionOf(app, route) : null;
+  const selection = info ? selectionOf(app, route) : null;
   const patches = stagedPatchesOf(app);
   const totalPatches = safe(() => (typeof app?.patches?.size === 'number' ? app.patches.size : patches.length), patches.length);
   const notes = [];

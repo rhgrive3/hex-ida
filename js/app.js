@@ -2995,11 +2995,12 @@ export class App {
       hexsigBaseUrl: cfg.hexsigBaseUrl ?? (disableOptionalHubs ? '' : `${hubPrefix}hexsig-hub`),
       getBinaryMeta: () => {
         const slice = this.currentSlice?.();
-        const info = slice?.info || this.store.get('fileInfo') || {};
+        const file = this.store.get('fileInfo') || {};
+        const info = slice?.info || file;
         return {
-          platform: info.platform || info.os || null,
+          platform: info.platform || info.os || file.platform || file.os || null,
           arch: this.store.get('architecture') || info.architecture || info.arch || null,
-          format: info.format || null,
+          format: info.formatId || info.format || slice?.capability?.formatId || file.formatId || file.format || null,
           dylibs: Array.isArray(info.dylibs) ? info.dylibs : [],
           frameworks: Array.isArray(info.frameworks) ? info.frameworks : [],
           hints: Array.isArray(info.hints) ? info.hints : [],
@@ -3053,7 +3054,7 @@ export class App {
           toAdd.push({
             addr: vaBig,
             name: m.newName,
-            provenance: { source: 'hexsig', confidence, confirmed: false },
+            provenance: { source: 'hexsig', confidence, confirmed: false, libName: m.libName || null },
           });
         }
         if (toAdd.length > 0 && typeof this.symbols.addNames === 'function') {
@@ -3946,7 +3947,7 @@ export class App {
 
   scheduleDeltaSave() {
     if (Boolean(this._isEphemeralMode?.()) || this.sampleOpen || !this.store.get('fileInfo') || !this._isDeltaReady()) return false;
-    if (this.deltaSession?.isSaveBlocked?.(this._currentDeltaKey())) return false;
+    if ((this._deltaReset?.blockWrites && this._deltaReset.key === this._currentDeltaKey()) || this.deltaSession?.isSaveBlocked?.(this._currentDeltaKey())) return false;
     if (this._deltaSaveTimer != null) clearTimeout(this._deltaSaveTimer);
     this._deltaSaveTimer = setTimeout(() => {
       this._deltaSaveTimer = null;
@@ -3962,7 +3963,7 @@ export class App {
     }
     if (Boolean(this._isEphemeralMode?.()) || this.sampleOpen || !this.store.get('fileInfo') || !this._isDeltaReady()) return false;
     const deltaKey = this._currentDeltaKey();
-    if (!deltaKey || this.deltaSession?.isSaveBlocked?.(deltaKey)) return false;
+    if (!deltaKey || (this._deltaReset?.blockWrites && this._deltaReset.key === deltaKey) || this.deltaSession?.isSaveBlocked?.(deltaKey)) return false;
     try {
       const epoch = this.backend.gen;
       const sliceIndex = this.store.get('sliceIndex');
@@ -4180,13 +4181,27 @@ export class App {
   }
 
   async resetDeltaSession() {
+    const key = this._currentDeltaKey();
+    if (this._deltaReset || this.store.get('fileLoading')) return false;
+    const mirror = this.sampleOpen || this._isEphemeralMode?.() ? null : this.workspace;
+    if (mirror && !mirror.isBoundForReset()) return false;
+    this._deltaReset = { key, blockWrites:true };
+    try {
+      return await this._resetBoundDeltaSession(key, mirror);
+    } finally {
+      this._deltaReset = null;
+    }
+  }
+
+  async _resetBoundDeltaSession(deltaKey, mirror) {
     if (this._deltaSaveTimer != null) {
       clearTimeout(this._deltaSaveTimer);
       this._deltaSaveTimer = null;
     }
     const epoch = this.backend.gen;
     const sliceIndex = this.store.get('sliceIndex');
-    const deltaKey = this._currentDeltaKey();
+    const info = this.store.get('fileInfo'), notes = this.notes;
+    const revision = mirror?.bindingRevision, bindSequence = mirror?.bindSequence;
     if (deltaKey) {
       // PR #10214 (tests/ui/project-settings-import.browser.mjs): a failed
       // deletion of a protected session must leave live edits and undo intact.
@@ -4197,12 +4212,17 @@ export class App {
         return false;
       }
     }
-    if (epoch !== this.backend.gen || sliceIndex !== this.store.get('sliceIndex')) return false;
+    if (epoch !== this.backend.gen || sliceIndex !== this.store.get('sliceIndex')
+        || this.store.get('fileLoading') || this.store.get('fileInfo') !== info || this.notes !== notes
+        || (mirror && (!mirror.isBoundForReset() || revision !== mirror.bindingRevision || bindSequence !== mirror.bindSequence))) return false;
     this._deltaReadyEpoch = epoch;
     this._deltaReadySlice = sliceIndex;
+    let noteReceipt = true, mirrorReceipt = true;
     this._applyingDelta = true;
     try {
-      if (this.notes && this.notes !== EMPTY_NOTES) this.notes.clear();
+      if (notes && notes !== EMPTY_NOTES) {
+        noteReceipt = notes.clear({durable:true});
+      }
       this.clearUndoHistory();
       this.bookmarks?.clear?.({ silent: false });
       if (this.patches?.clear) {
@@ -4224,8 +4244,19 @@ export class App {
       this.uiResume = { explorerFilter: 'all', explorerSort: 'address', lastFunctionTab: null };
       this.store.set({ deltaRestored: null });
       this.updateChrome?.();
+      // Ordinary note/bookmark listeners suppress autosave while applying a
+      // delta. Capture the cleared full project before another file can bind.
+      if (mirror) mirrorReceipt = mirror.persistReset();
+      // Edits made after the cleared snapshot are legitimate. Do not drop
+      // their scheduled delta just because the reset receipt is still pending.
+      this._deltaReset.blockWrites = false;
     } finally {
       this._applyingDelta = false;
+    }
+    const [noteResult, mirrorResult] = await Promise.allSettled([noteReceipt, mirrorReceipt]);
+    if (noteResult.status !== 'fulfilled' || noteResult.value === false
+        || mirrorResult.status !== 'fulfilled' || !mirrorResult.value) {
+      throw Object.assign(new Error('HEX_RESET_PERSISTENCE'), {code:'HEX_RESET_PERSISTENCE'});
     }
     return true;
   }

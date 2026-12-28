@@ -188,6 +188,8 @@ const HEX_STATIC_INTRINSIC_DEFS = Object.freeze(new Map([
   ['ctz64', 'static inline uint64_t ctz64(uint64_t v) { return v ? __builtin_ctzll(v) : 64ULL; }'],
   ['popcnt', 'static inline uint64_t popcnt(uint64_t v) { return __builtin_popcountll(v); }'],
   ['hex_f64_to_u64', 'static inline uint64_t hex_f64_to_u64(double v) { union { double d; uint64_t u; } x; x.d = v; return x.u; }'],
+  ['__hex_u32_to_f32', 'static inline float __hex_u32_to_f32(uint32_t v) { union { uint32_t u; float f; } x; x.u = v; return x.f; }'],
+  ['__hex_u64_to_f64', 'static inline double __hex_u64_to_f64(uint64_t v) { union { uint64_t u; double d; } x; x.u = v; return x.d; }'],
   ['__hex_f32_to_u32', 'static inline uint32_t __hex_f32_to_u32(float v) { union { float f; uint32_t u; } x; x.f = v; return x.u; }'],
   ['__hex_f64_to_u64', 'static inline uint64_t __hex_f64_to_u64(double v) { union { double d; uint64_t u; } x; x.d = v; return x.u; }'],
 ]));
@@ -207,6 +209,29 @@ const ARM64_NZCV_COND_EXPRS = Object.freeze(Object.assign(Object.create(null), {
 function hexIntrinsicHelperDef(name) {
   const fixed = HEX_STATIC_INTRINSIC_DEFS.get(name);
   if (fixed) return fixed;
+  // Modulo 2^lane in each lane, including the signed minimum. The input
+  // is evaluated once, avoiding a second load or call from the decompiled C.
+  const extractLane = /^__hex_lane_(8|16|32|64)_(0|[1-9]|1[0-5])$/.exec(name);
+  if (extractLane) {
+    const width = Number(extractLane[1]), offset = width * Number(extractLane[2]);
+    if (offset + width > 128) return null;
+    return `static inline uint${width}_t ${name}(unsigned __int128 v) { return (uint${width}_t)(v >> ${offset}); }`;
+  }
+  if (name === '__hex_arm64_x_to_w') return 'static inline uint32_t __hex_arm64_x_to_w(uint64_t x) { return (uint32_t)x; }';
+  if (name === '__hex_arm64_w_to_x') return 'static inline uint64_t __hex_arm64_w_to_x(uint32_t w) { return w; }';
+  // Form the architectural destination's bits without signed overflow or an
+  // implementation-defined conversion to a negative C signed integer.
+  const gpLane = /^__hex_(smov|umov)_(8|16|32|64)_(32|64)$/.exec(name);
+  if (gpLane) {
+    const [,op,lane,width] = gpLane, sign = (1n << (BigInt(lane)-1n)).toString(16);
+    const body = op === 'smov' ? `((uint64_t)v ^ 0x${sign}ULL) - 0x${sign}ULL` : 'v';
+    return `static inline uint${width}_t ${name}(uint${lane}_t v) { return (uint${width}_t)(${body}); }`;
+  }
+  const lanes = /^__hex_neg_lanes_(64|128)_(8|16|32|64)$/.exec(name);
+  if (lanes) {
+    const [,bits,lane] = lanes, type = bits === '64' ? 'uint64_t' : 'unsigned __int128';
+    return `static inline ${type} ${name}(${type} v) { const ${type} mask = (${type})0x${((1n << BigInt(lane)) - 1n).toString(16)}ULL; ${type} out = 0; for (unsigned i = 0; i < ${bits}; i += ${lane}) out |= (((${type})0 - ((v >> i) & mask)) & mask) << i; return out; }`;
+  }
   const fsubMatch = /^__arm64_nzcv_fsub_([a-z]+)_(32|64)$/.exec(name);
   if (fsubMatch) {
     const [, cond, bits] = fsubMatch;
