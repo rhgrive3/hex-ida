@@ -983,3 +983,73 @@ for (const fault of ['none','idb','local','both','blocked-open']) {
   assert.equal((await dual.load('A'))?.delta.comments[16],fault==='none'?undefined:'old',fault);
   assert.equal((await dual.load('B'))?.delta.comments[16],'old',fault);
 }
+
+// An unreadable or unwritable recent index is not proof of removal. The
+// rejected body and its overwrite protection must survive until a retry.
+for (const fault of ['read', 'write']) {
+  const localStorage = createMemoryLocalStorage(), indexedDB = createMockIndexedDB();
+  const store = new DeltaSessionStore({ indexedDB, localStorage });
+  const local = new DeltaSessionStore({ indexedDB: null, localStorage });
+  const payload = { delta: {comments: {16: 'keep'}} };
+  assert.equal(await store.save('A', payload), true);
+  assert.equal(await local.save('A', payload), true);
+  assert.equal(await local.save('B', payload), true);
+  const key = store._lsKey('A'), body = JSON.parse(localStorage.getItem(key));
+  body.delta.patches = [{address:'16', bytes:[1,2]}, {address:'17', bytes:[3,4]}];
+  localStorage.setItem(key, JSON.stringify(body));
+  await store.load('A');
+  assert.equal(store.isSaveBlocked('A'), true);
+  const index = [...localStorage._map].find(([, value]) => Array.isArray(JSON.parse(value)))?.[0];
+  assert.ok(index);
+  const get = localStorage.getItem.bind(localStorage), set = localStorage.setItem.bind(localStorage);
+  const before = new Map(localStorage._map);
+  localStorage.getItem = (k) => {
+    if (fault === 'read' && k === index) throw Error('fixture: recents read failed');
+    return get(k);
+  };
+  localStorage.setItem = (k, v) => {
+    if (fault === 'write' && k === index) throw Error('fixture: recents write failed');
+    return set(k, v);
+  };
+  assert.equal(await store.remove('A'), false);
+  assert.equal(store.isSaveBlocked('A'), true);
+  assert.deepEqual(localStorage._map, before);
+  assert.equal((await store.load('A'))?.delta.comments[16], 'keep', 'retained IndexedDB copy');
+  localStorage.getItem = get;
+  localStorage.setItem = set;
+  assert.equal(await store.remove('A'), true);
+  assert.equal(store.isSaveBlocked('A'), false);
+  assert.equal(await store.load('A'), null);
+  assert.deepEqual((await store.listRecent()).map((r) => r.deltaKey), ['B']);
+}
+
+// A second store (another tab) can commit during the IndexedDB await. The
+// remove must neither erase a newly written payload nor prune another recent
+// opportunistically while rolling back the old metadata.
+for (const concurrent of ['same-key', 'full-recents', 'unrelated']) {
+  const localStorage = createMemoryLocalStorage();
+  const options = { indexedDB: null, localStorage, maxRecents: 2 };
+  const local = new DeltaSessionStore(options);
+  const dual = new DeltaSessionStore(options);
+  let entered;
+  const started = new Promise((resolve) => { entered = resolve; });
+  const tx = { objectStore() { return { delete() {} }; } };
+  const db = { transaction() { entered(); return tx; } };
+  dual._openDb = async () => db;
+  const record = (text, updatedAt) => ({ delta: {comments: {16: text}}, updatedAt });
+  assert.equal(await local.save('B', record('B', 10)), true);
+  assert.equal(await local.save('A', record('A', 20)), true);
+  const removal = dual.remove('A');
+  await started;
+  const key = concurrent === 'same-key' ? 'A' : 'C';
+  assert.equal(await local.save(key, record('new', 30)), true);
+  if (concurrent === 'full-recents') tx.onabort();
+  else tx.oncomplete();
+  assert.equal(await removal, concurrent === 'unrelated');
+  assert.equal((await local.load(key))?.delta.comments[16], 'new');
+  assert.equal((await local.load('B'))?.delta.comments[16], 'B');
+  const recent = (await local.listRecent()).map((r) => r.deltaKey).sort();
+  assert.deepEqual(recent, ['B', key].sort());
+  if (concurrent === 'full-recents') assert.equal((await local.load('A'))?.delta.comments[16], 'A');
+  if (concurrent === 'unrelated') assert.equal(await local.load('A'), null);
+}

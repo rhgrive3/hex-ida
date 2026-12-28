@@ -344,7 +344,9 @@ function localDeclarationRun(lines, signature) {
     if (lines[start]?.text?.trim() !== '{') return null;
     start++;
   }
-  while (lines[start]?.kind === 'blank') start++;
+  // Keep leading comments and their line numbers outside the fold. Once
+  // declarations begin, keep the existing treatment of internal separators.
+  while (isBlankOrCommentLine(lines[start])) start++;
   let lastDeclEnd = start;
   let declCount = 0;
   for (let i = start; i < lines.length; i++) {

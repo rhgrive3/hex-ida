@@ -674,7 +674,7 @@ test('REG-MULTI-BLOCK-DECL-FOLD: folds stmt-tagged and blank-separated top-of-bo
 
     // Negative controls: bare assignments, executable initializers, memory
     // subscripts, cast/operator dereferences, binary multiplication, forward
-    // tags, leading warning comments, and <10 declarations + blank lines or
+    // tags, and <10 declarations + blank lines or
     // post-bridge executable decls must not fold.
     const nineDecls = Array.from({ length: 9 }, (_, i) => ({ kind: 'decl', indent: 1, text: `uint64_t a_${i};` }));
     for (const nonDecl of [
@@ -770,11 +770,47 @@ test('REG-MULTI-BLOCK-DECL-FOLD: folds stmt-tagged and blank-separated top-of-bo
       postBridgeCutoff.destroy();
     }
 
-    // A leading warning comment before declarations must not be hidden inside the fold.
+    // A leading warning comment must remain visible above the folded declarations.
+    const leading = [
+      { kind: 'comment', indent: 1, text: '/* unresolved SIMD argument */' },
+      { kind: 'blank', indent: 0, text: '' },
+      { kind: 'stmt', indent: 1, text: '// Uncertain input type' },
+    ];
+    const withOrigin = [
+      { ...firstBlock[0], text: 'uint64_t v1 = 5;', source: { addresses: [0x1234n] } },
+      ...firstBlock.slice(1),
+    ];
     const warn = createDecompilerProvenanceView({
-      value: { lines: [header, brace, { kind: 'comment', indent: 1, text: '/* unresolved SIMD argument */' }, ...firstBlock, firstExec, ...rest] },
+      value: { lines: [header, brace, ...leading, ...withOrigin, firstExec, ...rest] },
     }, { cleanView: false, idaStyle: false, lineNotes: false });
-    assert.equal(warn.code.querySelector('.ui-decl-fold'), null, 'leading body comment before decls stays visible');
+    const sideEffect = createDecompilerProvenanceView({
+      value: { lines: [
+        header, brace, ...leading, { kind: 'stmt', indent: 1, text: '/* note */ work();' },
+        ...withOrigin, firstExec, ...rest,
+      ] },
+    }, { cleanView: false, idaStyle: false, lineNotes: false });
+    assert.equal(sideEffect.code.querySelector('.ui-decl-fold'), null, 'do not skip real code beside a comment');
+    sideEffect.destroy();
+    const warnToggle = warn.code.querySelector('.ui-decl-fold');
+    const warnGroup = warn.code.querySelector('.ui-local-decls');
+    assert.ok(warnToggle && warnGroup, 'a body comment must not disable folding');
+    assert.equal(warnGroup.hidden, true);
+    assert.equal(warnGroup.children.length, firstBlock.length);
+    assert.equal(warnToggle.style.counterIncrement, `hex-line ${firstBlock.length}`);
+    const warnTexts = warn.code.children.slice(2, 5).map(el => el.textContent.trim());
+    assert.deepEqual(warnTexts, leading.map(line => line.text));
+    assert.equal(warn.code.children[5], warnToggle);
+    assert.equal(warn.code.textContent, warn.getCompilableText());
+    warnToggle.click();
+    assert.equal(warnGroup.hidden, false);
+    assert.equal(warnToggle.style.counterIncrement, '');
+    assert.equal(warn.code.textContent, warn.getCompilableText());
+    warnToggle.click();
+    assert.equal(warnGroup.hidden, true);
+    assert.equal(warn.lookupAddress(0x1234n), true);
+    assert.equal(warnGroup.hidden, false, 'address navigation reveals the same folded row');
+    assert.match(warn.code.querySelector('.selected').textContent, /v1 = 5/);
+    assert.equal(warn.code.textContent, warn.getCompilableText());
     warn.destroy();
   } finally { restore(); }
 });

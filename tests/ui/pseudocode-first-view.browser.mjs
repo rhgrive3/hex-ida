@@ -161,6 +161,8 @@ async function exercise(width, height, lang, theme) {
     const lines = [
       { kind: 'sig', text: 'uint64_t -[AppController application:didFinishLaunchingWithOptions:](uint64_t self, uint64_t _cmd, uint64_t a3, uint64_t a4)' },
       { kind: 'ctrl', text: '{' },
+      { kind: 'comment', indent: 1, text: '/* unresolved input type */' },
+      { kind: 'blank', indent: 0, text: '' },
       ...Array.from({ length: 18 }, (_, i) => ({ kind: 'decl', indent: 1, text: `uint64_t v${i * 4 + 1}, v${i * 4 + 2};` })),
       { kind: 'stmt', indent: 1, text: 'void* v86;' },
       { kind: 'stmt', indent: 1, text: 'bool v87;' },
@@ -180,7 +182,15 @@ async function exercise(width, height, lang, theme) {
   });
   await code.locator('.ui-pseudocode-line').filter({ hasText: 'didFinishLaunchingWithOptions:' }).waitFor();
   const multiLabel = lang === 'ja' ? '▸ ローカル変数宣言（34 行）を表示' : '▸ Show local declarations (34 lines)';
-  assert.ok(await code.getByRole('button', { name: multiLabel, exact: true }).isVisible());
+  const multiToggle = code.getByRole('button', { name: multiLabel, exact: true });
+  assert.ok(await multiToggle.isVisible(), 'leading body comment must not disable folding');
+  const bodyWarning = code.locator('.ui-pseudocode-line').filter({ hasText: '/* unresolved input type */' });
+  assert.ok(await bodyWarning.isVisible());
+  assert.ok(await bodyWarning.evaluate(row => {
+    const toggle = row.closest('pre').querySelector('.ui-decl-fold');
+    return !row.closest('.ui-local-decls') && !!(row.compareDocumentPosition(toggle) & Node.DOCUMENT_POSITION_FOLLOWING)
+      && getComputedStyle(row).counterIncrement === 'hex-line 1' && toggle.style.counterIncrement === 'hex-line 34';
+  }), 'warning remains ahead of the fold and the visible lines keep their numbering');
   assert.equal(await code.locator('.ui-pseudocode-line').filter({ hasText: 'void* v86;' }).isVisible(), false);
   assert.equal(await code.locator('.ui-pseudocode-line').filter({ hasText: 'uint32_t v111;' }).isVisible(), false);
   assert.equal(await code.locator('.ui-pseudocode-line').filter({ hasText: '[a4 absoluteString]' }).isVisible(), true);
@@ -188,6 +198,13 @@ async function exercise(width, height, lang, theme) {
     const toolbar = page.locator('.ui-decompiler-provenance > .ui-code-toolbar').first();
     await toolbar.getByRole('button', { name: /^(コピー|Copy)$/ }).click();
     assert.equal(await page.evaluate(() => window.copiedText), multiSource);
+    await toolbar.getByRole('button', { name: /^(検索|Find)$/ }).click();
+    const input = page.locator('.ui-pseudocode-find-input');
+    await input.fill('v111');
+    const match = code.locator('.ui-pseudocode-line.ui-find-active').filter({ hasText: 'v111;' });
+    await match.waitFor();
+    assert.equal(await code.locator('.ui-decl-fold').getAttribute('aria-expanded'), 'true');
+    assert.ok(await bodyWarning.isVisible(), 'finding a folded declaration preserves the warning');
   }
 
   await page.close();

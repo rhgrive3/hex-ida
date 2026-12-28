@@ -1,7 +1,9 @@
 // Function#toString inside the srcdoc/Blob templates must see the reviewed
 // source, not esbuild's renamed identifiers or whitespace. Serialize only the
-// three marked function declarations, from the exact module bytes supplied by each builder.
+// three marked function declarations with LF line endings, as committed.
 export function pinSandboxTemplateSources(source) {
+  // Keep the emitted CSP-pinned text identical on CRLF checkouts.
+  source = source.replace(/\r\n/g, '\n');
   const names = ['binaryTransportBytes', 'createBinaryTransportNatives', 'workerProgram'];
   for (const name of names) {
     const start = '\nfunction ' + name + '(';

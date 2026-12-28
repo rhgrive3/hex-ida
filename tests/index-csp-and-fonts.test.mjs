@@ -142,11 +142,22 @@ test('both web build modes preserve the CSP-pinned iframe and worker bootstrap b
   const { join } = await import('node:path');
   const tmp = fs.mkdtempSync(join(tmpdir(), 'hex-script-web-csp-'));
   try {
+    const crlfRoot = join(tmp, 'crlf');
+    fs.mkdirSync(join(crlfRoot, 'js'), { recursive: true });
+    fs.writeFileSync(join(crlfRoot, 'index.html'), indexHtml);
+    const sandbox = fs.readFileSync(new URL('../js/sandbox.js', import.meta.url), 'utf8');
+    fs.writeFileSync(join(crlfRoot, 'js/sandbox.js'), sandbox.replace(/\r?\n/g, '\r\n'));
     for (const minify of [false, true]) {
-      const { outDir, indexPath } = await buildWebBundle({
-        entryPoints: ['js/sandbox.js'], outDir: join(tmp, String(minify)), minify,
+      const options = { entryPoints: ['js/sandbox.js'], minify };
+      const { outDir, indexPath, manifest } = await buildWebBundle({
+        ...options, outDir: join(tmp, String(minify)),
       });
-      await assertBundledFrameMatches(fs.readFileSync(join(outDir, 'sandbox.js')), fs.readFileSync(indexPath, 'utf8'));
+      const expected = fs.readFileSync(join(outDir, 'sandbox.js'));
+      await assertBundledFrameMatches(expected, fs.readFileSync(indexPath, 'utf8'));
+
+      const fromCrlf = await buildWebBundle({ ...options, rootDir: crlfRoot, outDir: join(tmp, `crlf-${minify}`) });
+      assert.deepEqual(fromCrlf.manifest, manifest);
+      assert.deepEqual(fs.readFileSync(join(fromCrlf.outDir, 'sandbox.js')), expected);
     }
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
