@@ -1566,3 +1566,72 @@ test('REG-RESULTS-COMPLETENESS: indexStrings drains partial cache via completeSc
   assert.equal(await sampleProviders.runAutoOverview({}), null);
 });
 
+test('REG-RESULTS-COMPLETENESS: indexStrings drains multi-window canContinue via continueStrings and recoverNames propagates AUTO_WASM_REQUIRED', async t => {
+  const app = createHarnessApp({ sha256: 'e'.repeat(64) });
+  t.after(() => app.v6.dispose());
+  app.store.set({ regions: [{ id: 'r1', vmAddr: 0x1000n, size: 0x1000n, read: true, exec: true }] });
+
+  // Multi-window string continuation: ensureStrings stops with canContinue=true after first 64 MiB window,
+  // continueStrings finishes the remaining window.
+  let continueCalls = 0;
+  app.ensureStrings = async () => {
+    const first = Object.assign([{ addr: 0x2000n, text: 'a' }], {
+      complete: false,
+      canContinue: true,
+      truncated: false,
+      scannedBytes: 8 * 1024 * 1024,
+      scannedRegions: 1,
+      cursor: { regionIndex: 0, byteOffset: 8 * 1024 * 1024, acceptedInRegion: 1 },
+    });
+    Object.defineProperty(first, '__hexAutoWasm', { value: true, configurable: true });
+    return first;
+  };
+  app.continueStrings = async () => {
+    continueCalls += 1;
+    const second = Object.assign([{ addr: 0x2000n, text: 'a' }, { addr: 0x3000n, text: 'b' }], {
+      complete: true,
+      canContinue: false,
+      truncated: false,
+      scannedBytes: 16 * 1024 * 1024,
+      scannedRegions: 2,
+      cursor: { regionIndex: 2, byteOffset: 0, acceptedInRegion: 0 },
+    });
+    Object.defineProperty(second, '__hexAutoWasm', { value: true, configurable: true });
+    return second;
+  };
+  const providers = app._buildV6AutoProviders(1, 0);
+  const strRes = await providers.indexStrings({});
+  assert.equal(continueCalls, 1);
+  assert.equal(strRes.count, 2);
+  assert.equal(strRes.partial, false);
+
+  // AUTO_WASM_REQUIRED from recoverRangeAppleMetadata must propagate to fail the names stage.
+  app.ensureObjcIndex = async () => {};
+  app.ensureSwift = async () => {};
+  app.recoverRangeAppleMetadata = async () => {
+    throw Object.assign(new Error('WASM required'), { code: 'AUTO_WASM_REQUIRED' });
+  };
+  await assert.rejects(
+    () => providers.recoverNames({}),
+    (err) => err?.code === 'AUTO_WASM_REQUIRED',
+  );
+
+  // Without a live scanProgram backend, runAutoOverview returns null cleanly;
+  // with a live backend and file it proceeds even when app.program is null (restored summary only).
+  app.program = null;
+  app.autoReport = null;
+  app.sampleOpen = false;
+  assert.equal(await providers.runAutoOverview({}), null);
+
+  app.backend.file = new Blob([new Uint8Array(64)]);
+  let scannedProgram = false;
+  app.backend.scanProgram = async () => {
+    scannedProgram = true;
+    throw Object.assign(new Error('probe-stop'), { code: 'PROBE_STOP' });
+  };
+  app.backend.strings = async () => [];
+  await assert.rejects(() => providers.runAutoOverview({}), (err) => err?.code === 'PROBE_STOP' || Boolean(err));
+  assert.equal(scannedProgram, true);
+});
+
+

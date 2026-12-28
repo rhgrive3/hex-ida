@@ -3143,6 +3143,7 @@ export class App {
             await this.recoverRangeAppleMetadata({ autoWasm: true, signal, priority: 'background' });
           } catch (error) {
             if (signal?.aborted || !isCurrent()) return null;
+            if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
             recordFallback('app:catch_recover_apple_meta');
           }
         }
@@ -3161,18 +3162,51 @@ export class App {
         if (!isCurrent() || signal?.aborted) return null;
         const regions = this.store?.get?.('regions') || [];
         const hasCustomStrings = Object.prototype.hasOwnProperty.call(this, 'ensureStrings');
-        let strings = (this.stringIndex?.__hexAutoWasm === false || this.stringIndex?.complete === false)
+        const reportStringsProgress = (p) => {
+          if (signal?.aborted || !isCurrent()) return;
+          onProgress?.({ completed: p?.done ?? 0, total: p?.all ?? 0 });
+        };
+        let strings = (this.stringIndex?.__hexAutoWasm === false
+          || (this.stringIndex?.complete === false && this.stringIndex?.canContinue !== false))
           ? null
           : (this.stringIndex || null);
         if (!strings && (regions.length > 0 || hasCustomStrings) && typeof this.ensureStrings === 'function') {
           try {
-            strings = await this.ensureStrings({ autoWasm:true, completeScan:true, signal, onProgress:(p) => {
-              if (signal?.aborted || !isCurrent()) return;
-              onProgress?.({ completed: p?.done ?? 0, total: p?.all ?? 0 });
-            }});
+            strings = await this.ensureStrings({ autoWasm:true, completeScan:true, signal, onProgress:reportStringsProgress });
           } catch (error) {
             if (signal?.aborted || !isCurrent()) return null;
             throw error;
+          }
+        }
+        // REG-RESULTS-COMPLETENESS: shared-app-artifacts caps a single ensureStrings
+        // call at one 64 MiB input window. Drain remaining continuable windows via
+        // continueStrings while respecting retention caps, progress, and cancellation.
+        if (Array.isArray(strings) && strings.complete === false && strings.canContinue === true && typeof this.continueStrings === 'function') {
+          for (let pass = 0; pass < 64 && strings && strings.complete === false && strings.canContinue === true && !signal?.aborted && isCurrent(); pass++) {
+            const prevLen = strings.length;
+            const prevBytes = strings.scannedBytes ?? 0;
+            const prevRegions = strings.scannedRegions ?? 0;
+            const prevCursor = strings.cursor;
+            try {
+              strings = await this.continueStrings({ autoWasm:true, signal, onProgress:reportStringsProgress });
+            } catch (error) {
+              if (signal?.aborted || !isCurrent()) return null;
+              throw error;
+            }
+            if (!Array.isArray(strings)) break;
+            const cur = strings.cursor;
+            const cursorMoved = Boolean(
+              cur && prevCursor && (
+                cur.regionIndex > prevCursor.regionIndex
+                || (cur.regionIndex === prevCursor.regionIndex
+                  && (cur.byteOffset > prevCursor.byteOffset || cur.acceptedInRegion > prevCursor.acceptedInRegion))
+              ),
+            );
+            if (!cursorMoved && strings.length === prevLen
+                && (strings.scannedBytes ?? 0) === prevBytes
+                && (strings.scannedRegions ?? 0) === prevRegions) {
+              break;
+            }
           }
         }
         if (!isCurrent() || signal?.aborted) return null;
@@ -3244,7 +3278,8 @@ export class App {
         // the explicit "Run automatic analysis" button cleanly.
         if (!isCurrent() || signal?.aborted || this.sampleOpen || this.autoReport) return null;
         const regions = this.store?.get?.('regions') || [];
-        if (!regions.length || !this.store?.get?.('fileInfo') || !this.program) return null;
+        const file = this.backend?.file ?? this.store?.get?.('file') ?? null;
+        if (!regions.length || !this.store?.get?.('fileInfo') || !file || typeof this.backend?.scanProgram !== 'function') return null;
         const { investigationServiceFor } = await import('./analysis/investigation-service.js');
         if (!isCurrent() || signal?.aborted || this.autoReport) return null;
         const result = await investigationServiceFor(this).overview({
@@ -3720,18 +3755,22 @@ export class App {
       }
     }
     if (changed) {
-      if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
-        try {
-          document.dispatchEvent(new CustomEvent('hex:ui-resume-changed', {
-            detail: { ...this.uiResume },
-          }));
-        } catch { recordFallback('app:catch_ui_resume_event'); }
-      }
+      this._emitUiResumeChanged();
       if (!this._applyingDelta) {
         this.scheduleDeltaSave();
       }
     }
     return changed;
+  }
+
+  _emitUiResumeChanged() {
+    if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
+      try {
+        document.dispatchEvent(new CustomEvent('hex:ui-resume-changed', {
+          detail: { ...this.uiResume },
+        }));
+      } catch { recordFallback('app:catch_ui_resume_event'); }
+    }
   }
 
   _currentDeltaKey() {
@@ -3968,6 +4007,7 @@ export class App {
           ? resume.lastFunctionTab
           : null,
       };
+      this._emitUiResumeChanged();
 
       if (restoreNavigation && this.navigation && Array.isArray(resume.history) && resume.history.length) {
         const limit = this.navigation.limit > 0 ? this.navigation.limit : 40;
@@ -4317,6 +4357,7 @@ export class App {
       this.lastDeltaRestore = null;
       this.restoredRoutePath = null;
       this.uiResume = { explorerFilter: 'all', explorerSort: 'address', explorerHideLibrary: true, lastFunctionTab: null };
+      this._emitUiResumeChanged();
       this.store.set({ deltaRestored: null });
       this.updateChrome?.();
     } finally {
@@ -4393,6 +4434,7 @@ export class App {
       this.lastDeltaRestore=null;
       this.restoredRoutePath=null;
       this.uiResume = { explorerFilter: 'all', explorerSort: 'address', explorerHideLibrary: true, lastFunctionTab: null };
+      this._emitUiResumeChanged();
       this.store.set({ deltaRestored: null });
       this.patches=this._createPatchSet();
       this.store.set({patches:0});
@@ -5085,6 +5127,7 @@ export class App {
     this.lastDeltaRestore=null;
     this.restoredRoutePath=null;
     this.uiResume = { explorerFilter: 'all', explorerSort: 'address', explorerHideLibrary: true, lastFunctionTab: null };
+      this._emitUiResumeChanged();
     this.store.set({ deltaRestored: null });
     this.patches = new PatchSet();
     this._createPatchSet(this.patches);

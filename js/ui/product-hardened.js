@@ -733,6 +733,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
   let disposed = false;
   let selectedFinding = null;
   let loadSerial = 0;
+  let lastHasReport = false;
   const disposables = [];
   const clearDisposables = () => {
     while (disposables.length) {
@@ -769,6 +770,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       const result = await withCurrentSnapshot(queries, signal, (snapshot) => loadCanonicalClaims(queries, snapshot, detailId, { signal }));
       if (!isCurrentLoad()) return;
       clearDisposables();
+      lastHasReport = Boolean(result.hasReport);
       const claims = result.value || [];
       if (detailId) {
         const claim = claims[0];
@@ -1028,7 +1030,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
     if (!disposed && !signal?.aborted) void load();
   };
   const onStageComplete = (event) => {
-    if (disposed || signal?.aborted || detailId || app.autoReport) return;
+    if (disposed || signal?.aborted || detailId || lastHasReport) return;
     if (event?.detail?.stage === 'goals') void load();
   };
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {

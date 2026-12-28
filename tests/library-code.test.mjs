@@ -167,5 +167,22 @@ test('REG-EXPLORER-COUNT-STABILITY: explorerHideLibrary persists through App.set
   const parsedDefault = parseDeltaJson(serializedDefault);
   assert.equal(parsedDefault?.ok, true);
   assert.equal(parsedDefault?.record?.resume?.explorerHideLibrary, true);
+
+  // Restoring a delta record must notify existing sidebar/Explorer listeners without scheduling a redundant save.
+  let emitted = null;
+  fake._emitUiResumeChanged = () => { emitted = { ...fake.uiResume }; };
+  fake.notes = null;
+  fake.bookmarks = null;
+  fake.patches = null;
+  fake.store = { get: () => null, set: () => {} };
+  fake.backend = { gen: 1 };
+  fake.navigation = null;
+  fake.v6 = null;
+  fake.updateChrome = () => {};
+  const saveCallsBeforeApply = deltaSaveCalls;
+  fake._applyDeltaRecord(parsed.record, { restoreNavigation: false });
+  assert.equal(fake.uiResume.explorerHideLibrary, false);
+  assert.equal(emitted?.explorerHideLibrary, false);
+  assert.equal(deltaSaveCalls, saveCallsBeforeApply);
 });
 
