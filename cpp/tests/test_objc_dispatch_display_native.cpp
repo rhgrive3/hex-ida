@@ -291,6 +291,58 @@ void mixed_objc_slots() {
   assert(hex_engine_user_ctx_set_objc_slots(slots, sizeof(slots), 1) == HEX_ERR_INVALID_ARG);
 }
 
+// REG-VOID-SUPER-SELREF: a selector and verified v16@0:8 must coexist.
+// A non-nullary message embeds a parameter and remains opaque to the
+// two-parameter projection. The selector load survives in both cases.
+void void_super_selref() {
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSendSuper2", 2);
+  const auto words = {0xd100c3ffu, 0xa9014ff4u, 0xa9027bfdu, 0x910083fdu, 0xaa0003f3u,
+                      0x90000008u, 0xf9438508u, 0xa90023e0u, 0x90000008u, 0xf942bd01u,
+                      0x910003e0u, 0x94000035u, 0x90000008u, 0xb98ef508u, 0x38286a7fu,
+                      0xa9427bfdu, 0xa9414ff4u, 0x9100c3ffu, 0xd65f03c0u};
+  const auto project = [&] { return emit("-[Page open]", words, display | HEX_EMIT_FLAG_OBJC_VOID_METHOD); };
+  assert(project().find("_objc_msgSendSuper2(") != std::string::npos);
+  uint8_t slot[136] = {0x78, 0x45};
+  std::memcpy(slot + 8, "open", 4);
+  assert(hex_engine_user_ctx_set_objc_slots(slot, sizeof(slot), 1) == HEX_OK);
+  const auto c = project();
+  assert(c.find("[super open] /* initial selector */") != std::string::npos);
+  assert(c.find("void __Page_open_(id self, SEL _cmd)") != std::string::npos);
+  assert(c.find("*(uint64_t*)unk_4578") != std::string::npos);
+  assert(c.find("*(uint64_t*)unk_4708") != std::string::npos);
+  assert(c.find("return ") == std::string::npos && c.find(" = 0;") != std::string::npos);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  slot[12] = ':';
+  assert(hex_engine_user_ctx_set_objc_slots(slot, sizeof(slot), 1) == HEX_OK);
+  assert(project().find("[super open") == std::string::npos);
+}
+
+// REG-OBJC-FRAME-ARG: the error: operand must use the same storage as
+// the preceding store when the frame byte array becomes a struct.
+void frame_argument() {
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend$update:", 3);
+  const auto c = emit("-[Page update]", {0xd10083ff, 0xf90007ff, 0x910023e2, 0x9400003d, 0x910083ff, 0xd65f03c0});
+  assert(c.find("struct stack_frame {") != std::string::npos);
+  assert(c.find(" update:") != std::string::npos && c.find("&frame.local_18") != std::string::npos);
+  assert(c.find("stack_frame +") == std::string::npos);
+}
+
+// REG-OBJC-DUAL-USE: X0 = [self init], STR X0,[X19,#16], [X0 update].
+// The initializer must execute once and its result must survive the store.
+void message_result_used_twice() {
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend$init", 2);
+  bind(0x4200, "_objc_msgSend$update", 2);
+  const auto c = emit("-[Page update]", {0xaa0003f3, 0x9400003f, 0xf9000a60, 0x9400007d, 0xd65f03c0});
+  assert(c.find("uint64_t v1;") != std::string::npos);
+  assert(c.find("v1 = [self init];") != std::string::npos);
+  assert(c.find("self[2] = v1;") != std::string::npos);
+  assert(c.find("[v1 update]") != std::string::npos);
+  assert(c.find("[self init]") == c.rfind("[self init]"));
+}
+
 void selrefs() {
   hex_engine_user_ctx_reset();
   bind(0x4100, "_objc_msgSend", 2);
@@ -336,6 +388,9 @@ int main() {
   anonymous_call();
   clobber();
   foundation();
+  void_super_selref();
+  frame_argument();
+  message_result_used_twice();
   selrefs();
   cfstring();
   mixed_objc_slots();

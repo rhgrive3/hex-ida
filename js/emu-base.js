@@ -225,6 +225,8 @@ export class Emulator {
     this.syntheticRanges = new Map();
     this.syntheticRangeGated = new Set();
     this.steps = 0;
+    this._argumentOrigins = null;
+    this.faultBase = null;
     this.stopped = null;
     this.faultCode = null;
     this.faultDetails = null;
@@ -276,7 +278,11 @@ export class Emulator {
     const entry = REG_LUT[reg] || REG_LUT[reg.toLowerCase()];
     if (entry) {
       const v = BigInt.asUintN(64, BigInt(value));
-      if (entry.kind === 0) { this.x[entry.idx] = entry.mask32 ? (v & MASK32) : v; return; }
+      if (entry.kind === 0) {
+        if (this._argumentOrigins) this._argumentOrigins[entry.idx] = null;
+        this.x[entry.idx] = entry.mask32 ? (v & MASK32) : v;
+        return;
+      }
       if (entry.kind === 1) { this.sp = v; return; }
       if (entry.kind === 2) { this.sp = BigInt.asUintN(32, v); return; }
       if (entry.kind === 3) { this.pc = v; return; }
@@ -288,6 +294,7 @@ export class Emulator {
     if (!m) throw new EmulatorFault('invalid-register', `unknown register: ${reg}`, { register: reg });
     const n = Number(m[2]);
     if (!Number.isInteger(n) || n < 0 || n > 30) throw new EmulatorFault('invalid-register', `unknown register: ${reg}`, { register: reg });
+    if (this._argumentOrigins) this._argumentOrigins[n] = null;
     this.x[n] = m[1] === 'w' ? (v & MASK32) : v;
   }
 
@@ -683,7 +690,7 @@ export class Emulator {
     return out;
   }
 
-  setup(addr, args) {
+  setup(addr, args, { trackArguments = false } = {}) {
     const values = args || [];
     /* #8748: stack args beyond x0..x7 live at sp + (i-8)*8. Placing them must
        stay inside the declared stack backing [STACK_TOP-STACK_SIZE, STACK_TOP),
@@ -704,6 +711,12 @@ export class Emulator {
           { stackBase, stackTop: STACK_TOP, overflowAt: start });
       }
     }
+    // REG-DEBUG-NULL-BASE (tests/patch-emulate-ux.test.mjs): a fault on
+    // [x19,#24] after mov x19,x2 needs x2. Equal register values alone
+    // cannot establish this. Only the debugger requests copy provenance.
+    this.faultBase = null;
+    this._argumentOrigins = trackArguments ? Array.from({ length:31 }, (_, i) =>
+      i < Math.min(8, values.length) ? i : null) : null;
     this.pc = BigInt(addr);
     this.sp = stackTopForArgs;
     this.x[30] = 0n;
@@ -760,6 +773,18 @@ export class Emulator {
       // behind the displayed access, even when step() is called again.
       this.faultDetails = err instanceof EmulatorFault && err.details?.accessStart != null
         ? Object.freeze({ ...err.details }) : null;
+      if (this._argumentOrigins && this.faultDetails) {
+        const mem = parseOperands(insn.ops || '').find(op => op.k === 'mem');
+        if (mem?.base) {
+          const register = mem.base.text;
+          const value = this.get(register);
+          const base = REG_LUT[register];
+          // Indexed addressing can depend on two arguments. Do not guess.
+          const argument = !mem.index && base?.kind === 0 && !base.mask32 && value === 0n
+            ? this._argumentOrigins[base.idx] : null;
+          this.faultBase = { register, value, argument };
+        }
+      }
       return { ok: false, text, reason: this.stopped, code: this.faultCode,
         ...(this.faultDetails && { details: this.faultDetails }) };
     } finally {
@@ -869,6 +894,12 @@ export class Emulator {
         this.traceTruncated = true;
         this.traceDropped++;
       }
+      // REG-DEBUG-NULL-BASE: hooks can return NULL in x0 without set().
+      // Drop volatile argument copies at the call boundary, including LR.
+      if (this._argumentOrigins) {
+        this._argumentOrigins.fill(null, 0, 19);
+        this._argumentOrigins[30] = null;
+      }
       this.x[30] = at + 4n;
       const hooked = await this.hookedCall(target);
       if (hooked) return at + 4n;
@@ -905,7 +936,15 @@ export class Emulator {
       return null;
     }
 
-    if (mn === 'mov' || mn === 'movz') { this.set(ops[0].text, R(ops[1])); return null; }
+    if (mn === 'mov' || mn === 'movz') {
+      const origins = this._argumentOrigins;
+      const src = origins && mn === 'mov' && !ops[1]?.shift && REG_LUT[ops[1]?.text];
+      const dest = origins && REG_LUT[ops[0].text];
+      const origin = src?.kind === 0 && !src.mask32 ? origins[src.idx] : null;
+      this.set(ops[0].text, R(ops[1]));
+      if (origin != null && dest?.kind === 0 && !dest.mask32) origins[dest.idx] = origin;
+      return null;
+    }
     if (mn === 'movn') { this.set(ops[0].text, ~R(ops[1])); return null; }
     if (mn === 'movk') {
       const cur = this.get(ops[0].text);
@@ -1065,7 +1104,7 @@ export class Emulator {
       call: label,
       note: pick('このファイルの外にある関数です。中身は動かせないので、戻り値 0 として先へ進みました。', 'External function outside this binary; stepped over with return value 0.'),
     });
-    this.x[0] = 0n;
+    this.set('x0', 0n);
     return this.x[30];
   }
 

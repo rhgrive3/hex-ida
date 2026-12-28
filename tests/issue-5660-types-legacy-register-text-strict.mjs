@@ -201,3 +201,22 @@ test('REG-10194-FRAME: offset pairs preserve other locals even when the frame is
   assert.deepEqual(inferTypes({instructions:frame}).locals.map(l=>l.slot),['sp+8']);
   assert.deepEqual(inferTypes({instructions:[local,...frame]}).locals.map(l=>l.slot),['sp+8','sp+80']);
 });
+
+test('REG-OBJC-GP-SIG real integer ARM64 IMP declarations retain argument bindings', async () => {
+  const { objcDisplaySignature } = await import('../js/types.js');
+  const name = '-[App start:options:]';
+  const declaration = {name, types:['id','SEL','id','id'], returnType:'bool'};
+  const sig = 'int64_t ' + name + '(uint64_t self, uint64_t a2, uint64_t a3, uint64_t a4)';
+  const original = {pseudocode:sig+'\n{\n  return use(a3,a4);\n}', lines:[{kind:'sig',text:sig,row:5}]};
+  const expected = 'bool ' + name + '(id self, SEL _cmd, id a3, id a4)';
+  const typed = objcDisplaySignature(original, declaration);
+  assert.equal(typed.signature, expected);
+  assert.equal(typed.lines[0].row, 5);
+  assert.equal(typed.pseudocode, original.pseudocode.replace(sig, expected));
+  for (const word of ['a2','_cmd']) {
+    const uses = {...original, pseudocode:original.pseudocode.replace('use(a3', 'use('+word+',a3')};
+    assert.match(objcDisplaySignature(uses, declaration).signature, /SEL a2,/);
+  }
+  for (const custom of [sig.replace('a4','customer'), sig.replace('a4','a5'), sig.replace('self','void *self')])
+    assert.equal(objcDisplaySignature({...original,pseudocode:custom,lines:[{kind:'sig',text:custom}]}, declaration).pseudocode, custom);
+});

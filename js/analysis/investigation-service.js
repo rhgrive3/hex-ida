@@ -1221,7 +1221,10 @@ export class InvestigationService {
     const backend = this.app.backend;
     const file = backend?.file;
     const stringsP = this.collectStrings({
-      ...options, completeScan:goal?.id !== 'overview' && !options.budget,
+      // REG-OVERVIEW-STRING-WINDOW (investigation-metadata-readiness.test.mjs):
+      // the explicit whole-file command stopped at 1/15 on bainary-test.
+      // Request the same bounded continuation as phrase searches before ranking.
+      ...options, completeScan:!options.budget && (goal?.id !== 'overview' || options.completeScan === true),
     }).then((rows) => {
       // Only manual phrases may supplement a still-partial index with
       // query-local labels. Explicit caller budgets exclude that extra work.

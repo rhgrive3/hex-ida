@@ -785,6 +785,9 @@ async function readMethods(get, listAddr, out, className, prefix, budget, comple
     }
     out.push({
       addr: imp,
+      // REG-OBJC-IMP-XREF (ui-objc-references.test.mjs): the third field
+      // of a relative method is a 32-bit displacement, even in an LP64 image.
+      impField: entry + BigInt(relative ? 8 : pointerBytes * 2),
       name: prefix + '[' + className + ' ' + sel + ']',
       sel, kind: prefix, className, types, implementationProven, implementationValidationReason,
     });

@@ -1353,7 +1353,7 @@ function pageOf(page = {}) {
 // REG-MACHO-DATA-XREF (tests/phase7/issue-3882-analysis-query-xrefs-continuation.test.mjs).
 // Keep pointer slots out of caller counts. Merge before paging so a call at
 // 0x1100 followed by a table slot at 0x4000 exposes both on one-row pages.
-export async function programXrefRows(app, program, address, cap, signal, autoWasm = false) {
+export async function programXrefRows(app, program, address, cap, signal, autoWasm = false, includeMethods = true) {
   const refs = program.refSitesTo?.(address, 1n, cap) || [];
   const calls = program.callSitesTo?.(address, cap) || [];
   // #10217 (issue-3882-analysis-query-xrefs-continuation.test.mjs): keep
@@ -1378,10 +1378,31 @@ export async function programXrefRows(app, program, address, cap, signal, autoWa
     pointerScanFailed = true;
     recordFallback('app-adapter:data-references-unavailable');
   }
+  // REG-OBJC-IMP-XREF (tests/ui-objc-references.test.mjs): a lifecycle
+  // method such as -[RootViewController viewDidLoad] need not have a direct
+  // caller. Project only proven IMP fields, never callers inferred from a
+  // selector name. A relative IMP is not a chained pointer.
+  const runtime = app.objcRuntime ?? app.objcModel?.runtimeIndex;
+  const stamp = app.objcModelSource;
+  const methods = includeMethods && (!stamp || stamp.sourceMatches()) && runtime?.methodsByIMP?.get?.(String(address));
+  const methodRows = [];
+  const methodSites = new Set();
+  if (Array.isArray(methods)) {
+    for (const method of methods) {
+      const site = method?.raw?.impField;
+      if (method?.raw?.implementationProven !== true || method.imp !== address ||
+          typeof site !== 'bigint' || site <= 0n || methodSites.has(site)) continue;
+      methodSites.add(site);
+      methodRows.push({ kind:'objc-method', site, target:address, name:method.raw.name });
+    }
+  }
   const rows = [
+    ...methodRows,
     ...Array.from(refs, x => ({ kind:'reference', site:x.site, target:x.target, refKind:x.kind ?? null })),
     ...Array.from(calls, x => ({ kind:'call', site:x.site, target:address, caller:x.caller ?? null })),
-    ...Array.from(pointers?.sites || [], site => ({ kind:'data-pointer', site, target:address })),
+    // Full-width entries can also appear in the chained pointer index.
+    ...Array.from(pointers?.sites || []).filter(site => !methodSites.has(site))
+      .map(site => ({ kind:'data-pointer', site, target:address })),
   ].sort((a,b) => BigInt(a.site) < BigInt(b.site) ? -1 : BigInt(a.site) > BigInt(b.site) ? 1 : 0);
   const queryLimited = refs.queryLimited === true || calls.queryLimited === true || pointers?.queryLimited === true;
   const complete = !pointerScanFailed && refs.complete !== false && calls.complete !== false && pointers?.complete !== false && !queryLimited;
@@ -2638,7 +2659,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const cap = cumulativePageLimit(offset, limit);
       if (cap == null) return unsupportedPage(id, page, 'page-range-overflow');
       const { rows, queryLimited, complete, reason, pointersAvailable, pointerScanFailed } =
-        await programXrefRows(app, program, address, cap, options.signal, options.autoWasm);
+        await programXrefRows(app, program, address, cap, options.signal, options.autoWasm, !tablesOnly);
       // REG-CALLS-TABLE (#10217): warn about a failed lookup in the Calls
       // card, but stay quiet when this file has no data-reference provider.
       if (tablesOnly && !pointersAvailable) {
@@ -2972,7 +2993,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const callInputs = storageDisplay && startPatchSize === 0
         ? await linkedCallInputs(result.value.model, options.signal) : null;
       const objcDisplaySlots = globalDisplay && !startPatchSize && !options.fileBytes && !options.ir &&
-          !voidTwoRegisterMethod && requestedObjcSyntax !== 'c' && formatOf(app) === 'macho'
+          (!voidTwoRegisterMethod || objcVoidMethod) && requestedObjcSyntax !== 'c' && formatOf(app) === 'macho'
         ? await objcSlotsForDisplay(app, result.value.model, options.signal) : null;
       // #10212 (decompile-engine-field): an untouched D0 in update:
       // is not evidence for X2. Propagate the verified return independently

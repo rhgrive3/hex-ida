@@ -77,6 +77,10 @@ console.log('ok — explorer paging, bounded stale recovery and source completen
   assert.deepEqual((await rows({sort:'size'})).map(r=>[r.name, r.size, r.estimatedSize]), [
     ['exact',32n,undefined], ['gap',null,32n], ['first',null,8n], ['small',null,8n], ['tail',null,undefined],
   ]);
+  // REG-EXPLORER-DIRECTION: flip the numeric order only. Known extents
+  // still precede tied estimates and the unknown tail stays at the bottom.
+  assert.deepEqual((await rows({sort:'size-asc'})).map(r=>r.name), ['first','small','exact','gap','tail']);
+  assert.deepEqual((await rows({sort:'size-asc',offset:1,limit:2})).map(r=>r.name), ['small','exact']);
   assert.deepEqual((await rows({})).map(r=>r.addr), [base,base+8n,base+40n,base+80n,base+88n]);
   assert.equal((await rows({sort:'size', excludeSet:new Set([base + 40n]), limit:1}))[0].estimatedSize, 32n);
   assert.equal((await rows({sort:'size'},'gap'))[0].estimatedSize, 32n);
@@ -104,6 +108,7 @@ console.log('ok — explorer paging, bounded stale recovery and source completen
   assert.deepEqual((await queryFunctionsFast(nested, '')).items.map(r=>r.estimatedSize), [4n,8n,undefined]);
   assert.deepEqual((await queryFunctionsFast({symbols:{funcs:[0n,1n],funcEnds:[2n**60n,2n**60n+2n]}}, '', {sort:'size'})).items.map(r=>r.addr),
     [1n,0n], 'exact spans above Number.MAX_SAFE_INTEGER remain distinguishable');
+  assert.deepEqual((await queryFunctionsFast({symbols:{funcs:[0n,1n],funcEnds:[2n**60n+2n,2n**60n+1n]}}, '', {sort:'size-asc'})).items.map(r=>r.addr), [1n,0n]);
 }
 {
   const canonical = {analysisQueries:{
@@ -153,4 +158,33 @@ console.log('ok — explorer paging, bounded stale recovery and source completen
     assert.equal(page.total, starts.length);
     assert.deepEqual(page.items, full.items.slice(offset,offset+1));
   }
+}
+
+// REG-EXPLORER-IMPORTS: the hybrid Mach-O view owns the paths and the
+// selected platform slice owns the imports, including addressless names.
+{
+  const { externalItems, classItems } = await import('../../js/ui/product-base.js');
+  const paths = ['/System/A', '/System/B'];
+  const slice = {info:{dylibs:paths},offset:0n};
+  const file = {slices:[slice]};
+  const imports = [
+    {name:'_ambiguous', library:paths[0], sites:[{address:0x10n}]},
+    {name:'_ambiguous', library:paths[1], sites:[{address:0x20n}]},
+    {name:'_unique',library:paths[0],sites:[]},
+    {name:'_addressless', library:paths[1]},
+  ];
+  const platformInfo = {normalizedDyldTruth:true,platform:{selectedSliceIndex:0},productDescriptor:{imports}};
+  const view = {backend:{platformInfo},store:{get:k=>k==='fileInfo'?file:0},currentSlice:()=>slice,
+    symbols:{imports:[{name:'_unique',addr:0x40n},{name:'_local',addr:0x50n}]}};
+  assert.deepEqual(externalItems(view, 'ambiguous').map(i=>[i.library,i.addr]), [[paths[0],0x10n],[paths[1],0x20n]]);
+  assert.deepEqual(externalItems(view, 'unique').map(i=>[i.library,i.addr]), [[paths[0],0x40n]]);
+  assert.equal(externalItems(view, 'addressless')[0].addr,null);
+  assert.equal(externalItems(view, 'local')[0].library,null);
+  platformInfo.platform.selectedSliceIndex = 1;
+  assert.equal(externalItems(view, 'ambiguous').length,0,'a different slice must not supply imports');
+  delete platformInfo.platform.selectedSliceIndex;
+  file.slices.push({info:{}});
+  assert.equal(externalItems(view, 'ambiguous').length,0,'fat files require a known source slice');
+  const classes = new Map([['RootVC',{methods:Array(13),classMethods:Array(2)}],['Other',{methods:Array(1)}]]);
+  assert.deepEqual(classItems({fields:{classes}},'').map(c=>c.methods),[15,1]);
 }

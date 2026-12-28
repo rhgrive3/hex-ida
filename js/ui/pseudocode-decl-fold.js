@@ -328,6 +328,28 @@ function isBlankOrCommentLine(line) {
   return stripSingleLineComments(text) === '';
 }
 
+// REG-OBJC-FRAME-FOLD (pseudocode-light-view.test.mjs): the generated
+// stack_frame follows the local declarations. Keep its fields and entry
+// saves in the same expandable group. Stop at any actual load or call.
+// Require the native helper declaration and a static layout, never a VLA.
+function frameSetupEnd(lines, start, signature) {
+  const at = i => lines[i]?.text?.trim() ?? '';
+  if (at(start) !== 'struct stack_frame {') return start;
+  let i = start + 1;
+  const field = /^(?:u?int(?:8|16|32|64)_t|(?:unsigned )?__int(?:8|16|32|64)) (?:local_[a-fA-F0-9]+|gap_[a-fA-F0-9]+|saved_regs)(?:\[\d+\]|(?:, local_[a-fA-F0-9]+)*);$/;
+  while (field.test(at(i))) i++;
+  if (i === start + 1 || at(i) !== '} frame;') return start;
+  const declared = ++i;
+  while (i < lines.length && !at(i)) i++;
+  if (/^v\d+ = frame\.local_[a-fA-F0-9]+;$/.test(at(i))) i++;
+  if (!/^__hex_save_entry_registers\(frame\.saved_regs, "x\d+(?: x\d+)*"\);$/.test(at(i)) ||
+      !lines.slice(0, signature).some(line => line.text?.startsWith('extern void __hex_save_entry_registers(uint64_t *slots, const char *registers);')))
+    return declared;
+  i++;
+  while (/^frame\.local_[a-fA-F0-9]+ = (?:self|_cmd|a[1-8]);$/.test(at(i))) i++;
+  return i;
+}
+
 // #10201 (openURL:options:) & REG-MULTI-BLOCK-DECL-FOLD
 // (didFinishLaunchingWithOptions:, tests/ui/pseudocode-light-view.test.mjs):
 // Fold the complete leading top-of-body declaration section before the first
@@ -354,6 +376,11 @@ function localDeclarationRun(lines, signature) {
     if (!line) break;
     if (declCount > 0 && isBlankOrCommentLine(line)) continue;
     const text = typeof line.text === 'string' ? line.text : '';
+    if (text.trim() === 'struct stack_frame {') {
+      const end = frameSetupEnd(lines, i, signature);
+      if (end > i && declCount + end - i >= 10) return { start, end, frame: true };
+      break;
+    }
     const safe = line.kind === 'decl'
       ? taggedLocalDeclIsSafe(text)
       : line.kind === 'stmt' && looksLikeLocalDeclLine(text);
@@ -403,9 +430,11 @@ export function createDeclarationFold(codeId, text) {
       toggle.setAttribute('aria-expanded', String(open));
       // Display the accessible name through CSS to keep pre.textContent
       // byte-identical for consumers that read the C directly.
+      const ja = run.frame ? 'ローカル変数とスタック準備' : 'ローカル変数宣言';
+      const en = run.frame ? 'locals and stack setup' : 'local declarations';
       toggle.setAttribute('aria-label', open
-        ? text(`▾ ローカル変数宣言（${count} 行）をたたむ`, `▾ Hide local declarations (${count} lines)`)
-        : text(`▸ ローカル変数宣言（${count} 行）を表示`, `▸ Show local declarations (${count} lines)`));
+        ? text(`▾ ${ja}（${count} 行）をたたむ`, `▾ Hide ${en} (${count} lines)`)
+        : text(`▸ ${ja}（${count} 行）を表示`, `▸ Show ${en} (${count} lines)`));
       if (open) observer?.disconnect();
       else observer?.observe(group, { subtree: true, attributeFilter: ['class'] });
     }

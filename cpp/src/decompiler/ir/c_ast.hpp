@@ -241,6 +241,8 @@ struct CExpr {
   const CFuncSig* call_sig = nullptr;  // optional canonical prototype for direct CEXPR_CALL
 };
 
+// VAR holding a rendered [super selector] with no embedded argument uses.
+static constexpr uint8_t kCExprFlagNullarySuper = 1u << 3u;
 static constexpr uint8_t kCExprFlagSigned = 1u << 0u;
 static constexpr uint8_t kCExprFlagPreferHex = 1u << 1u;
 static constexpr uint8_t kCExprFlagArrow = 1u << 0u;
