@@ -1,0 +1,1296 @@
+{
+ "schema": "hex-pinpoint-public-apps/v1",
+ "note": "Open-source games as published by Homebrew and Debian. Nothing is redistributed here; scripts/build-pinpoint-corpus.py downloads and strips them. Never tune on the holdout set.",
+ "llvm": "18.1.3",
+ "apps": [
+  {
+   "name": "supertux2",
+   "set": "development",
+   "format": "Mach-O",
+   "package": "supertux",
+   "version": "0.7.0.1",
+   "platform": "arm64_golden_gate",
+   "archives": [
+    {
+     "url": "https://ghcr.io/v2/homebrew/core/supertux/blobs/sha256:adbd10311e415e487c45af03cf2603d4b514c0ba534d225d4575ae040e18cfe4",
+     "sha256": "adbd10311e415e487c45af03cf2603d4b514c0ba534d225d4575ae040e18cfe4",
+     "size": 285855461
+    }
+   ],
+   "member": "supertux/0.7.0.1/bin/supertux2",
+   "size": 5194000,
+   "sha256": "7b1acaca523d8ca627c8b6f8b8dfbc5c0d2568929d12c62722a10420619ebfc3",
+   "questions": [
+    {
+     "label": "コイン",
+     "functions": ["PlayerStatus::add_coins(int, bool)"],
+     "addresses": ["0x1002daa64"]
+    },
+    {
+     "label": "残り時間",
+     "functions": ["LevelTime::update(float)"],
+     "addresses": ["0x100188af4"]
+    }
+   ]
+  },
+  {
+   "name": "fheroes2",
+   "set": "development",
+   "format": "Mach-O",
+   "package": "fheroes2",
+   "version": "1.1.19",
+   "platform": "arm64_golden_gate",
+   "archives": [
+    {
+     "url": "https://ghcr.io/v2/homebrew/core/fheroes2/blobs/sha256:b79e927467f1b46d9fd3a482928e1b3da93fdee63716f79c5db589a605d553d2",
+     "sha256": "b79e927467f1b46d9fd3a482928e1b3da93fdee63716f79c5db589a605d553d2",
+     "size": 5122174
+    }
+   ],
+   "member": "fheroes2/1.1.19/fheroes2.app/Contents/MacOS/fheroes2",
+   "size": 4089136,
+   "sha256": "a2f219e1f1875d9b099ebf2175f58de8bbe04c38a0fdf4615c07906cafe6ddae",
+   "questions": [
+    {
+     "label": "経験値",
+     "functions": ["Heroes::IncreaseExperience(unsigned int, bool)"],
+     "addresses": ["0x1001f3a3c"]
+    },
+    {
+     "label": "資金",
+     "functions": ["Kingdom::AddFundsResource(Funds const&)", "Kingdom::OddFundsResource(Funds const&)"],
+     "addresses": ["0x10021b200", "0x10021c170"]
+    }
+   ]
+  },
+  {
+   "name": "7kaa",
+   "set": "development",
+   "format": "Mach-O",
+   "package": "seven-kingdoms",
+   "version": "2.15.7",
+   "platform": "arm64_golden_gate",
+   "archives": [
+    {
+     "url": "https://ghcr.io/v2/homebrew/core/seven-kingdoms/blobs/sha256:f2185ae5bf536373bb7c03a888cf4aa6628b50fa94f3e2170d233e487d98f702",
+     "sha256": "f2185ae5bf536373bb7c03a888cf4aa6628b50fa94f3e2170d233e487d98f702",
+     "size": 42670639
+    }
+   ],
+   "member": "seven-kingdoms/2.15.7/bin/7kaa",
+   "size": 1456448,
+   "sha256": "d04d603a57a8c4ba10d1956010cd25f1d34e662806186b5bce0f6792a17793dd",
+   "questions": [
+    {
+     "label": "食料",
+     "functions": ["NationBase::add_food(float)", "NationBase::consume_food(float)"],
+     "addresses": ["0x10007ad34", "0x10007ad60"]
+    },
+    {
+     "label": "お金",
+     "functions": ["NationBase::add_expense(int, float, int)", "NationBase::add_income(int, float, int)"],
+     "addresses": ["0x10007ab58", "0x10007ab10"]
+    },
+    {
+     "label": "評判",
+     "functions": ["NationBase::change_reputation(float)"],
+     "addresses": ["0x10007a9c4"]
+    },
+    {
+     "label": "体力",
+     "functions": ["Unit::change_hit_points(float)"],
+     "addresses": ["0x1000cf328"]
+    }
+   ]
+  },
+  {
+   "name": "EasyRPGPlayer",
+   "set": "development",
+   "format": "Mach-O",
+   "package": "easyrpg-player",
+   "version": "0.8.2",
+   "platform": "arm64_golden_gate",
+   "archives": [
+    {
+     "url": "https://ghcr.io/v2/homebrew/core/easyrpg-player/blobs/sha256:728e0d8e0d68a435ab2b154071cb251c3b26d6bf30fb95e3dae1718544bd8f3a",
+     "sha256": "728e0d8e0d68a435ab2b154071cb251c3b26d6bf30fb95e3dae1718544bd8f3a",
+     "size": 2598444
+    }
+   ],
+   "member": "easyrpg-player/0.8.2/EasyRPG Player.app/Contents/MacOS/EasyRPG Player",
+   "size": 3771184,
+   "sha256": "d3e0ad6f0f7f8ca884de7fb49b843a78719a1765a4b7b6c367ac6bec6a66e7fb",
+   "questions": [
+    {
+     "label": "所持金",
+     "functions": ["Game_Party::GainGold(int)", "Game_Party::LoseGold(int)"],
+     "addresses": ["0x1000cf0e4", "0x1000cf138"]
+    },
+    {
+     "label": "経験値",
+     "functions": ["Game_Actor::SetExp(int)", "Game_Actor::ChangeExp(int, PendingMessage*)"],
+     "addresses": ["0x10006ccd4", "0x10006cd18"]
+    },
+    {
+     "label": "レベル",
+     "functions": ["Game_Actor::SetLevel(int)", "Game_Actor::ChangeLevel(int, PendingMessage*)"],
+     "addresses": ["0x10006ce74", "0x100069f98"]
+    },
+    {
+     "label": "HP",
+     "functions": ["Game_Actor::SetHp(int)", "Game_Enemy::SetHp(int)", "Game_Battler::ChangeHp(int, bool)"],
+     "addresses": ["0x10006a0d0", "0x10008ae58", "0x100077cfc"]
+    },
+    {
+     "label": "残り時間",
+     "functions": ["Game_Party::UpdateTimers()"],
+     "addresses": ["0x1000d0544"]
+    }
+   ]
+  },
+  {
+   "name": "libsolarus.2.1.4.dylib",
+   "set": "development",
+   "format": "Mach-O",
+   "package": "solarus",
+   "version": "2.1.4",
+   "platform": "arm64_golden_gate",
+   "archives": [
+    {
+     "url": "https://ghcr.io/v2/homebrew/core/solarus/blobs/sha256:e12c6b7fee97bb3cf9d461cff5b8640d4ff2f5fca027730b01a78f1dbae232cc",
+     "sha256": "e12c6b7fee97bb3cf9d461cff5b8640d4ff2f5fca027730b01a78f1dbae232cc",
+     "size": 1578188
+    }
+   ],
+   "member": "solarus/2.1.4/lib/libsolarus.2.1.4.dylib",
+   "size": 3163136,
+   "sha256": "523393bdb42b96291f5536b8af2a80a649db3cb8fe1013829b004abc424bf39d",
+   "questions": [
+    {
+     "label": "お金",
+     "functions": ["Solarus::Equipment::set_money(int)", "Solarus::Equipment::add_money(int)", "Solarus::Equipment::remove_money(int)"],
+     "addresses": ["0x28450", "0x28494", "0x28538"]
+    },
+    {
+     "label": "体力",
+     "functions": ["Solarus::Equipment::set_life(int)", "Solarus::Equipment::add_life(int)", "Solarus::Equipment::remove_life(int)"],
+     "addresses": ["0x27f4c", "0x285e8", "0x2868c"]
+    },
+    {
+     "label": "MP",
+     "functions": ["Solarus::Equipment::set_magic(int)", "Solarus::Equipment::add_magic(int)", "Solarus::Equipment::remove_magic(int)"],
+     "addresses": ["0x28874", "0x288b8", "0x2895c"]
+    }
+   ]
+  },
+  {
+   "name": "freedink",
+   "set": "development",
+   "format": "Mach-O",
+   "package": "freedink",
+   "version": "109.6_1",
+   "platform": "arm64_golden_gate",
+   "archives": [
+    {
+     "url": "https://ghcr.io/v2/homebrew/core/freedink/blobs/sha256:df6e1ae1fd6b53bb8a09d7d1203e767c3c5ac3dbe39f1b832271178b29b796d5",
+     "sha256": "df6e1ae1fd6b53bb8a09d7d1203e767c3c5ac3dbe39f1b832271178b29b796d5",
+     "size": 32926982
+    }
+   ],
+   "member": "freedink/109.6_1/bin/freedink",
+   "size": 339648,
+   "sha256": "93e9f706b2c08e49fa5356512bd0462be50072dfc10f94a6eb1d656701d6b29d",
+   "questions": [
+    {
+     "label": "経験値",
+     "functions": ["add_exp(int, int)", "add_exp_force(int, int)"],
+     "addresses": ["0x1000289f8", "0x1000288a0"]
+    },
+    {
+     "label": "体力",
+     "functions": ["hurt_thing(int, int, int)"],
+     "addresses": ["0x1000152b0"]
+    }
+   ]
+  },
+  {
+   "name": "cdogs-sdl",
+   "set": "development",
+   "format": "Mach-O",
+   "package": "cdogs-sdl",
+   "version": "2.5.0",
+   "platform": "arm64_golden_gate",
+   "archives": [
+    {
+     "url": "https://ghcr.io/v2/homebrew/core/cdogs-sdl/blobs/sha256:29ac580f02f3d0e16d6dcf9d6c2ef37b46355fa3ccfa893e19deef6bc3b7e56f",
+     "sha256": "29ac580f02f3d0e16d6dcf9d6c2ef37b46355fa3ccfa893e19deef6bc3b7e56f",
+     "size": 37433538
+    }
+   ],
+   "member": "cdogs-sdl/2.5.0/bin/cdogs-sdl",
+   "size": 963760,
+   "sha256": "c995d73c30cdfa9808427d2cd5b1978b77b72be07f950c7e876be72d5e9c3305",
+   "questions": [
+    {
+     "label": "体力",
+     "functions": ["_ActorHeal", "_InjureActor", "_PlayerSetHP"],
+     "addresses": ["0x10001cb84", "0x10001c0d4", "0x10007afd0"]
+    },
+    {
+     "label": "残機",
+     "functions": ["_PlayerSetLives"],
+     "addresses": ["0x10007b050"]
+    },
+    {
+     "label": "弾薬",
+     "functions": ["_ActorAddAmmo"],
+     "addresses": ["0x10001cd1c"]
+    }
+   ]
+  },
+  {
+   "name": "rogue",
+   "set": "development",
+   "format": "Mach-O",
+   "package": "rogue",
+   "version": "5.4.5a",
+   "platform": "arm64_golden_gate",
+   "archives": [
+    {
+     "url": "https://ghcr.io/v2/homebrew/core/rogue/blobs/sha256:1dfb05e4c9d04b7752423cae01fd20a4719e8195a160d55c091cff69903e6f12",
+     "sha256": "1dfb05e4c9d04b7752423cae01fd20a4719e8195a160d55c091cff69903e6f12",
+     "size": 109673
+    }
+   ],
+   "member": "rogue/5.4.5a/bin/rogue",
+   "size": 179200,
+   "sha256": "8b39817c20653f57d50f1ab28c8b178a1aa857a09bfd099fbf5a0d3216146443",
+   "questions": [
+    {
+     "label": "レベル",
+     "functions": ["_check_level", "_raise_level"],
+     "addresses": ["0x1000085b8", "0x10000d0b0"]
+    }
+   ]
+  },
+  {
+   "name": "lgeneral",
+   "set": "development",
+   "format": "Mach-O",
+   "package": "lgeneral",
+   "version": "1.4.4",
+   "platform": "arm64_golden_gate",
+   "archives": [
+    {
+     "url": "https://ghcr.io/v2/homebrew/core/lgeneral/blobs/sha256:8f1489c823a9fdf60b95dfc04ece8d7489c14b4ecb9abdcd661df0c23cfaeb61",
+     "sha256": "8f1489c823a9fdf60b95dfc04ece8d7489c14b4ecb9abdcd661df0c23cfaeb61",
+     "size": 1290295
+    }
+   ],
+   "member": "lgeneral/1.4.4/bin/lgeneral",
+   "size": 302800,
+   "sha256": "8290f5ebf1168e8d466841b3654937712c1922331dfade4dc540ca7d83404584",
+   "questions": [
+    {
+     "label": "経験値",
+     "functions": ["_unit_add_exp"],
+     "addresses": ["0x10000f1c0"]
+    }
+   ]
+  },
+  {
+   "name": "avanor",
+   "set": "development",
+   "format": "Mach-O",
+   "package": "avanor",
+   "version": "0.5.8",
+   "platform": "arm64_golden_gate",
+   "archives": [
+    {
+     "url": "https://ghcr.io/v2/homebrew/core/avanor/blobs/sha256:9cfc004bd357b2e3e56b14c52f71a44747fc685b3c96afbf81c37e68bcb27dd5",
+     "sha256": "9cfc004bd357b2e3e56b14c52f71a44747fc685b3c96afbf81c37e68bcb27dd5",
+     "size": 278622
+    }
+   ],
+   "member": "avanor/0.5.8/bin/avanor",
+   "size": 538832,
+   "sha256": "9df87e0d4bbc2b2709ab0d79217025fb51d999fdf3bff668defb3582efc81682",
+   "questions": [
+    {
+     "label": "経験値",
+     "functions": ["XCreature::AddExp(unsigned long)"],
+     "addresses": ["0x100042aa0"]
+    },
+    {
+     "label": "レベル",
+     "functions": ["XHero::IncLevel()", "XCreature::IncLevel()"],
+     "addresses": ["0x100014138", "0x100042fa4"]
+    }
+   ]
+  },
+  {
+   "name": "angband",
+   "set": "development",
+   "format": "Mach-O",
+   "package": "angband",
+   "version": "4.2.6",
+   "platform": "arm64_golden_gate",
+   "archives": [
+    {
+     "url": "https://ghcr.io/v2/homebrew/core/angband/blobs/sha256:0b83be1bcdb48dc44b484c2a3211d3d92b025ec615f0e989fc431d9416174566",
+     "sha256": "0b83be1bcdb48dc44b484c2a3211d3d92b025ec615f0e989fc431d9416174566",
+     "size": 23599535
+    }
+   ],
+   "member": "angband/4.2.6/bin/angband",
+   "size": 1680432,
+   "sha256": "100f066d5c967b4b0feb995adcb9fa46dcd78ad6c00e93ce87ffe005743fa6c6",
+   "questions": [
+    {
+     "label": "経験値",
+     "functions": ["_player_exp_gain", "_player_exp_lose"],
+     "addresses": ["0x10008b438", "0x10008b7d8"]
+    },
+    {
+     "label": "HP",
+     "functions": ["_player_adjust_hp_precise"],
+     "addresses": ["0x10008991c"]
+    },
+    {
+     "label": "MP",
+     "functions": ["_player_adjust_mana_precise"],
+     "addresses": ["0x10008933c"]
+    },
+    {
+     "label": "所持金",
+     "functions": ["_player_pickup_gold"],
+     "addresses": ["0x10000f8f4"]
+    }
+   ]
+  },
+  {
+   "name": "nethack",
+   "set": "development",
+   "format": "Mach-O",
+   "package": "nethack",
+   "version": "5.0.1",
+   "platform": "arm64_golden_gate",
+   "archives": [
+    {
+     "url": "https://ghcr.io/v2/homebrew/core/nethack/blobs/sha256:6557b70071f8961c3a777f9cd40712f845ccfe3558a932a26364880d2d919930",
+     "sha256": "6557b70071f8961c3a777f9cd40712f845ccfe3558a932a26364880d2d919930",
+     "size": 2417365
+    }
+   ],
+   "member": "nethack/5.0.1/libexec/nethack",
+   "size": 5272848,
+   "sha256": "555d5718e48aabca51ea84d2b71c6a5b1868bf6d131605637ebf2d55db5c857b",
+   "questions": [
+    {
+     "label": "経験値",
+     "functions": ["_more_experienced"],
+     "addresses": ["0x1000e770c"]
+    },
+    {
+     "label": "レベル",
+     "functions": ["_pluslvl", "_losexp"],
+     "addresses": ["0x1000e7dc0", "0x1000e78c4"]
+    },
+    {
+     "label": "HP",
+     "functions": ["_losehp", "_healup"],
+     "addresses": ["0x10010b4b8", "0x100233b3c"]
+    },
+    {
+     "label": "所持金",
+     "functions": ["_money2mon", "_money2u"],
+     "addresses": ["0x100283138", "0x100283294"]
+    }
+   ]
+  },
+  {
+   "name": "chocolate-doom",
+   "set": "development",
+   "format": "Mach-O",
+   "package": "chocolate-doom",
+   "version": "3.1.1",
+   "platform": "arm64_golden_gate",
+   "archives": [
+    {
+     "url": "https://ghcr.io/v2/homebrew/core/chocolate-doom/blobs/sha256:e29a96e2f2e9cbfa8fe5db590bf15f9a6b748f6d9c5c9806a5ab8dfe0648f01d",
+     "sha256": "e29a96e2f2e9cbfa8fe5db590bf15f9a6b748f6d9c5c9806a5ab8dfe0648f01d",
+     "size": 2111987
+    }
+   ],
+   "member": "chocolate-doom/3.1.1/bin/chocolate-doom",
+   "size": 748320,
+   "sha256": "87d03815c47c93cf75c691c5e9feb33b165320e073350097f8b6684652808967",
+   "questions": [
+    {
+     "label": "弾薬",
+     "functions": ["_P_GiveAmmo"],
+     "addresses": ["0x100030588"]
+    },
+    {
+     "label": "体力",
+     "functions": ["_P_GiveBody", "_P_DamageMobj"],
+     "addresses": ["0x1000307d4", "0x10003129c"]
+    }
+   ]
+  },
+  {
+   "name": "brogue",
+   "set": "development",
+   "format": "Mach-O",
+   "package": "brogue",
+   "version": "1.16",
+   "platform": "arm64_golden_gate",
+   "archives": [
+    {
+     "url": "https://ghcr.io/v2/homebrew/core/brogue/blobs/sha256:3a839a84b63fabafffe6f3612dd84792837cfcae50a4447caa744722759e48e6",
+     "sha256": "3a839a84b63fabafffe6f3612dd84792837cfcae50a4447caa744722759e48e6",
+     "size": 902711
+    }
+   ],
+   "member": "brogue/1.16/libexec/brogue",
+   "size": 1436816,
+   "sha256": "fa4147fd0e9cd3ad54019f584d0a7113b53931a7deeddf8de0534d5682e1d4b9",
+   "questions": [
+    {
+     "label": "HP",
+     "functions": ["_heal", "_inflictDamage"],
+     "addresses": ["0x10002a204", "0x10000d180"]
+    },
+    {
+     "label": "経験値",
+     "functions": ["_addXPXPToAlly"],
+     "addresses": ["0x100055778"]
+    }
+   ]
+  },
+  {
+   "name": "flare",
+   "set": "development",
+   "format": "ELF",
+   "package": "flare-engine",
+   "version": "1.14-1",
+   "platform": "debian-arm64",
+   "archives": [
+    {
+     "url": "https://deb.debian.org/debian/pool/main/f/flare-engine/flare-engine_1.14-1_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/59ee8e4da067cd7a2f75a43e46ce7623965d2e4d",
+     "sha256": "2ea280ff43631384ebee1b9c0e93de34ef4a51c03a4e5295bffe87aa6b0edbe6",
+     "size": 870936
+    },
+    {
+     "url": "https://deb.debian.org/debian-debug/pool/main/f/flare-engine/flare-engine-dbgsym_1.14-1_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/111f411102ee6101dd7f730f098f5ecf7900aa1f",
+     "sha256": "0d69bcdd086c697de5834a679222e4e7baecf759f9389f68c4339147b1ec1ee2",
+     "size": 13628120
+    }
+   ],
+   "member": "usr/games/flare",
+   "symbols": "usr/lib/debug/.build-id/1c/a7e3aa7f898b071525542f837c15000a86c977.debug",
+   "size": 1902664,
+   "sha256": "888b218057096eb24eeed067d79cf0dcda1b3bc249f9cc08c48a768823baa9b6",
+   "questions": [
+    {
+     "label": "経験値",
+     "functions": ["StatBlock::addXP(int)", "CampaignManager::rewardXP(float, bool)"],
+     "addresses": ["0x15da20", "0x55cd4"]
+    },
+    {
+     "label": "所持金",
+     "functions": ["MenuInventory::addCurrency(int)", "MenuInventory::removeCurrency(int)", "CampaignManager::rewardCurrency(int)", "CampaignManager::removeCurrency(int)"],
+     "addresses": ["0xfd4c0", "0xf8520", "0x55c50", "0x557e0"]
+    },
+    {
+     "label": "HP",
+     "functions": ["StatBlock::takeDamage(float, bool, int)"],
+     "addresses": ["0x15cad0"]
+    }
+   ]
+  },
+  {
+   "name": "endless-sky",
+   "set": "development",
+   "format": "ELF",
+   "package": "endless-sky",
+   "version": "0.9.8-1.2",
+   "platform": "debian-arm64",
+   "archives": [
+    {
+     "url": "https://deb.debian.org/debian/pool/main/e/endless-sky/endless-sky_0.9.8-1.2_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/5e8598e13121a859b9f9a19f0051bb1dca12d947",
+     "sha256": "7882567a0ef295c601e0361f5940de7bc230ca3c2d097a0af214dd374b597d9c",
+     "size": 865772
+    },
+    {
+     "url": "https://deb.debian.org/debian-debug/pool/main/e/endless-sky/endless-sky-dbgsym_0.9.8-1.2_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/2c922e5766a9ab0a529d99e620743bf47887633d",
+     "sha256": "f890d5e409285987b0e9ffbb3113795330e263b926ef87851723dfdf6aed1430",
+     "size": 28676220
+    }
+   ],
+   "member": "usr/games/endless-sky",
+   "symbols": "usr/lib/debug/.build-id/83/f4e031fcc4c81bd4b8488c5cf93c93904d4e8e.debug",
+   "size": 2347296,
+   "sha256": "52eb2b35e0b3a56302c4b673869651ff5ac52de327c277df505fa9e85f882335",
+   "questions": [
+    {
+     "label": "所持金",
+     "functions": ["Account::AddCredits(long)"],
+     "addresses": ["0x2c9d0"]
+    },
+    {
+     "label": "シールド",
+     "functions": ["Ship::AddShields(double)"],
+     "addresses": ["0x195420"]
+    }
+   ]
+  },
+  {
+   "name": "crawl",
+   "set": "development",
+   "format": "ELF",
+   "package": "crawl",
+   "version": "2:0.28.0-1.1",
+   "platform": "debian-arm64",
+   "archives": [
+    {
+     "url": "https://deb.debian.org/debian/pool/main/c/crawl/crawl_0.28.0-1.1_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/9756f4580a05add8fc88cc87ddfa27483db5a57b",
+     "sha256": "b71202e87b18659c24938827ee738a6b0581c5e38f2cb79dd334164810db252b",
+     "size": 3320896
+    },
+    {
+     "url": "https://deb.debian.org/debian-debug/pool/main/c/crawl/crawl-dbgsym_0.28.0-1.1_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/41800decc1a9069b6eae92e82056ba60ea61c175",
+     "sha256": "a86fecd31cdd932bc9e463351dec50ef09eda687d5af0e82761dbf6c6b5f034e",
+     "size": 81537548
+    }
+   ],
+   "member": "usr/games/crawl",
+   "symbols": "usr/lib/debug/.build-id/85/f63843ee0691ed17f572e7f907533b954c3982.debug",
+   "size": 10191168,
+   "sha256": "67361d2c49765344cb696fed4254378e85a284b288f432fb36ffcdebff44ac34",
+   "questions": [
+    {
+     "label": "経験値",
+     "functions": ["gain_exp(unsigned int)"],
+     "addresses": ["0x507e00"]
+    },
+    {
+     "label": "HP",
+     "functions": ["inc_hp(int, bool) (.constprop.0)", "dec_hp(int, bool, char const*) (.constprop.0)", "set_hp(int)"],
+     "addresses": ["0x6f2300", "0x6f2250", "0x5117e0"]
+    },
+    {
+     "label": "MP",
+     "functions": ["inc_mp(int, bool)", "drain_mp(int)", "pay_mp(int)", "set_mp(int)"],
+     "addresses": ["0x5113e0", "0x510d94", "0x510df0", "0x511850"]
+    }
+   ]
+  },
+  {
+   "name": "openttd",
+   "set": "development",
+   "format": "ELF",
+   "package": "openttd",
+   "version": "13.0-2",
+   "platform": "debian-arm64",
+   "archives": [
+    {
+     "url": "https://deb.debian.org/debian/pool/main/o/openttd/openttd_13.0-2_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/dd0519f707474c81bc52da54361c1b94150fcfec",
+     "sha256": "f87ac9bf3c555a503b04003c30bd89e070c78790cdae186c88dfb70acfae1a96",
+     "size": 2812548
+    },
+    {
+     "url": "https://deb.debian.org/debian-debug/pool/main/o/openttd/openttd-dbgsym_13.0-2_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/2473e0eef15ca433589f9da7742f97be08d0289c",
+     "sha256": "733dd3e1c5b057a05aa87faffaa50c0b90ebe787cca8889450be6fc387bd3042",
+     "size": 40823200
+    }
+   ],
+   "member": "usr/games/openttd",
+   "symbols": "usr/lib/debug/.build-id/14/4776e5594342840224276ed68aa49acacd9941.debug",
+   "size": 9516312,
+   "sha256": "df6e53caadc583067c02b5cc352840743882f7ecd6d9916bb9b01cd876f8fa4a",
+   "questions": [
+    {
+     "label": "お金",
+     "functions": ["SubtractMoneyFromAnyCompany(Company*, CommandCost const&) (.lto_priv.0)", "SubtractMoneyFromCompany(CommandCost const&)", "SubtractMoneyFromCompanyFract(Owner, CommandCost const&)"],
+     "addresses": ["0x4d1f20", "0x4d2080", "0x4d2660"]
+    }
+   ]
+  },
+  {
+   "name": "moria",
+   "set": "development",
+   "format": "ELF",
+   "package": "moria",
+   "version": "5.7.13-1",
+   "platform": "debian-arm64",
+   "archives": [
+    {
+     "url": "https://deb.debian.org/debian/pool/main/m/moria/moria_5.7.13-1_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/ba29e101f7ff8f4fe5bec8bd3d431c07aeb84b2f",
+     "sha256": "45b230574e0a8edb6b508d4627b3cae12c981a6970c09ee2519543458c93c127",
+     "size": 374424
+    },
+    {
+     "url": "https://deb.debian.org/debian-debug/pool/main/m/moria/moria-dbgsym_5.7.13-1_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/7f3da4859b0caa425b56150ea36c9eaf5411331b",
+     "sha256": "bc60ebaa13fc0a24d52981c6685d92185d2a57178d4819e7cc88692699e59fb1",
+     "size": 818844
+    }
+   ],
+   "member": "usr/games/moria",
+   "symbols": "usr/lib/debug/.build-id/c0/271ed7f165aa2df7a09f20dd7c7a6adbf1f57c.debug",
+   "size": 574504,
+   "sha256": "dc9d027d7edb5300a47259f491782b3756c88b2af87760b5781280cbe3ae8c58",
+   "questions": [
+    {
+     "label": "経験値",
+     "functions": ["playerGainKillExperience(Creature_t const&)", "spellLoseEXP(int)"],
+     "addresses": ["0x32f30", "0x45090"]
+    },
+    {
+     "label": "HP",
+     "functions": ["playerTakesHit(int, char const*)", "spellChangePlayerHitPoints(int)"],
+     "addresses": ["0x321b0", "0x440d4"]
+    },
+    {
+     "label": "MP",
+     "functions": ["playerGainMana(int)", "playerGainMana(int) (.part.0)"],
+     "addresses": ["0x32d64", "0x30a60"]
+    }
+   ]
+  },
+  {
+   "name": "lordsawar",
+   "set": "development",
+   "format": "ELF",
+   "package": "lordsawar",
+   "version": "0.3.2+frogknows-1",
+   "platform": "debian-arm64",
+   "archives": [
+    {
+     "url": "https://deb.debian.org/debian/pool/main/l/lordsawar/lordsawar_0.3.2+frogknows-1_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/6e0926064d4bacd84375a7de87459144e36fa6a5",
+     "sha256": "f4e1b6291d8943887feac37ba52c71d6edc0e101b99fda99898351d29c4fd73a",
+     "size": 2357880
+    },
+    {
+     "url": "https://deb.debian.org/debian-debug/pool/main/l/lordsawar/lordsawar-dbgsym_0.3.2+frogknows-1_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/3466033dff5de42d244985c4587f1609e9c05d02",
+     "sha256": "981d62c57ab7ef9349feed8a59e4c99b33f2fc6e87dada6e088c7bb0ea45dcb4",
+     "size": 63765660
+    }
+   ],
+   "member": "usr/games/lordsawar",
+   "symbols": "usr/lib/debug/.build-id/50/e0a05ad8f991b6b03655f3dba8970ef27a9b1a.debug",
+   "size": 4754192,
+   "sha256": "21afbfc8f6f6befa6be3b590e6cf4cf1d4151ed5530f3caf0decd6858b5aac1c",
+   "questions": [
+    {
+     "label": "所持金",
+     "functions": ["Player::addGold(int)", "Player::withdrawGold(int)"],
+     "addresses": ["0x13ba58", "0x13c3d8"]
+    },
+    {
+     "label": "経験値",
+     "functions": ["Army::gainXp(double)"],
+     "addresses": ["0xcb830"]
+    },
+    {
+     "label": "HP",
+     "functions": ["Army::heal(unsigned int)"],
+     "addresses": ["0xcb6f0"]
+    }
+   ]
+  },
+  {
+   "name": "supertuxkart",
+   "set": "holdout",
+   "format": "ELF",
+   "package": "supertuxkart",
+   "version": "1.4+dfsg-2",
+   "platform": "debian-arm64",
+   "archives": [
+    {
+     "url": "https://deb.debian.org/debian/pool/main/s/supertuxkart/supertuxkart_1.4+dfsg-2_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/2274061c5413e7dda41b8528987767642f9dcbb2",
+     "sha256": "1033b1b705492ba4bfb517804f6d602c5520d9f0d4fa9eb4ee8407a500cfe103",
+     "size": 6276260
+    },
+    {
+     "url": "https://deb.debian.org/debian-debug/pool/main/s/supertuxkart/supertuxkart-dbgsym_1.4+dfsg-2_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/aa43ec2ffa3dd5bcc14295a7b831387251a00f99",
+     "sha256": "c3350679322196f590d21bd646a89e07a79ca4a5a68e2c3610ce63b5df7d25f9",
+     "size": 81424380
+    }
+   ],
+   "member": "usr/games/supertuxkart",
+   "symbols": "usr/lib/debug/.build-id/ea/763fb0c7087bd6729f5707ab68d29380cdc7f1.debug",
+   "size": 21964536,
+   "sha256": "2dea90f6c278151955866c6e40d134f0fc528d966971eb64cd56c098955d6427",
+   "questions": [
+    {
+     "label": "残り時間",
+     "functions": ["WorldStatus::updateTime(int)"],
+     "addresses": ["0x7386a4"]
+    },
+    {
+     "label": "ニトロ",
+     "functions": ["Kart::updateNitro(int)", "Kart::setEnergy(float)", "Kart::collectedItem(ItemState*)"],
+     "addresses": ["0x6ccc50", "0x6c7440", "0x6cb080"]
+    }
+   ]
+  },
+  {
+   "name": "warzone2100",
+   "set": "holdout",
+   "format": "ELF",
+   "package": "warzone2100",
+   "version": "4.3.3-3",
+   "platform": "debian-arm64",
+   "archives": [
+    {
+     "url": "https://deb.debian.org/debian/pool/main/w/warzone2100/warzone2100_4.3.3-3_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/40841a390c337d711484e940b8c9718c4f14d020",
+     "sha256": "4e3eee765c130c73098dd9fe42cc86e6a12c446c5483a7eebf1bcffd9fc63259",
+     "size": 3671800
+    },
+    {
+     "url": "https://deb.debian.org/debian-debug/pool/main/w/warzone2100/warzone2100-dbgsym_4.3.3-3_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/457a93ab608e06b6683d80e3a7160b1749ac6363",
+     "sha256": "5007f7098aae18f28d11785ea901b486d284f624478ead3561da8867c8d3fbb6",
+     "size": 54106928
+    }
+   ],
+   "member": "usr/games/warzone2100",
+   "symbols": "usr/lib/debug/.build-id/76/e724f1bfc305b6cd885e372bad78b792a16bb9.debug",
+   "size": 11577760,
+   "sha256": "4dbcd6fd4f3a0bbda7e4b7e858f277ca5e226512d548bba8c9b7dcd689b545a9",
+   "questions": [
+    {
+     "label": "資源",
+     "functions": ["addPower(int, int)", "usePower(int, unsigned int)", "setPower(unsigned int, int)", "updatePlayerPower(int, int)"],
+     "addresses": ["0x2ee8b4", "0x2ee7d0", "0x2eeee0", "0x2ee9e0"]
+    },
+    {
+     "label": "経験値",
+     "functions": ["cmdDroidUpdateExperience(DROID*, unsigned int)"],
+     "addresses": ["0xd6040"]
+    }
+   ]
+  },
+  {
+   "name": "wesnoth-1.16",
+   "set": "holdout",
+   "format": "ELF",
+   "package": "wesnoth-1.16-core",
+   "version": "1:1.16.9-1",
+   "platform": "debian-arm64",
+   "archives": [
+    {
+     "url": "https://deb.debian.org/debian/pool/main/w/wesnoth-1.16/wesnoth-1.16-core_1.16.9-1_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/8f53fda11d1a45f9335e83163ebbd49b4b8b4835",
+     "sha256": "602a97ab99c21900c8347af70eb9b0dbf0700184a71a5928df119bc9666b9def",
+     "size": 4594788
+    },
+    {
+     "url": "https://deb.debian.org/debian-debug/pool/main/w/wesnoth-1.16/wesnoth-1.16-core-dbgsym_1.16.9-1_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/9a6315c440e81a432130c59245fdbd1250844b3b",
+     "sha256": "9aacf2510f76df03104d85949ef3dc73290a60012391b3316a8b613174dbb87c",
+     "size": 163969280
+    }
+   ],
+   "member": "usr/games/wesnoth-1.16",
+   "symbols": "usr/lib/debug/.build-id/fe/4caac2b390c8cb2699788cb265c53ab7bb7630.debug",
+   "size": 20975632,
+   "sha256": "ccb7a0abe87477585174967a4ad8171c6baf0c7ae0e18d38dd3b308e197d8eb9",
+   "questions": [
+    {
+     "label": "HP",
+     "functions": ["unit::heal(int)"],
+     "addresses": ["0x902290"]
+    },
+    {
+     "label": "残り時間",
+     "functions": ["countdown_clock::update_timestamp(int)", "countdown_clock::update_team(int)", "countdown_clock::update(int)"],
+     "addresses": ["0xb7aa24", "0xb7aa40", "0xb7aa70"]
+    }
+   ]
+  },
+  {
+   "name": "lbreakout2",
+   "set": "holdout",
+   "format": "ELF",
+   "package": "lbreakout2",
+   "version": "2.6.5-2",
+   "platform": "debian-arm64",
+   "archives": [
+    {
+     "url": "https://deb.debian.org/debian/pool/main/l/lbreakout2/lbreakout2_2.6.5-2_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/15b5bdf8a00a1be452852b134f6252b38e7d3322",
+     "sha256": "617185f0000409b9087d6024f9b481994a97f2b50964e68c2abc2df821283c15",
+     "size": 266520
+    },
+    {
+     "url": "https://deb.debian.org/debian-debug/pool/main/l/lbreakout2/lbreakout2-dbgsym_2.6.5-2_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/71757b6fd9bf2a2692564f8383d428a796fe4abc",
+     "sha256": "255c2cb5a7ba85ff3f483563cc1969b21a6853629d06de51b01869e25be06617",
+     "size": 608796
+    }
+   ],
+   "member": "usr/games/lbreakout2",
+   "symbols": "usr/lib/debug/.build-id/b0/ba1a7f98f01845798525a8ae77f279fe524f76.debug",
+   "size": 311984,
+   "sha256": "ff40f0e3f9dccba5a7bba429833399ab76899ee73bc50522d78cf6e7dea60b07",
+   "questions": [
+    {
+     "label": "スコア",
+     "functions": ["game_set_score"],
+     "addresses": ["0x2df18"]
+    },
+    {
+     "label": "残機",
+     "functions": ["frame_add_life", "frame_remove_life"],
+     "addresses": ["0xb0a8", "0xb140"]
+    }
+   ]
+  },
+  {
+   "name": "blobwars",
+   "set": "holdout",
+   "format": "ELF",
+   "package": "blobwars",
+   "version": "2.00-2",
+   "platform": "debian-arm64",
+   "archives": [
+    {
+     "url": "https://deb.debian.org/debian/pool/main/b/blobwars/blobwars_2.00-2_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/9636399412837fc4522a866775a4230e7025ef02",
+     "sha256": "1618d7b022cca50b8367402a2a06d3fce48bfa1b92d7c6d04d6af3a714be512d",
+     "size": 137420
+    },
+    {
+     "url": "https://deb.debian.org/debian-debug/pool/main/b/blobwars/blobwars-dbgsym_2.00-2_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/d5437736b2e70b5e8b24b6985bb65f34fbcf0fe6",
+     "sha256": "78cfff9fe7f429c87dcbadbc83169ef8d447cff0afee612cb67864118e73edeb",
+     "size": 1015808
+    }
+   ],
+   "member": "usr/games/blobwars",
+   "symbols": "usr/lib/debug/.build-id/ae/fa683eb9fa81c7fe0b8ea83b906a7a94d1f93f.debug",
+   "size": 330944,
+   "sha256": "f488d0cdafbabf0f140bba35339c79003c292afbe2a5a5ff1f8f63c19961e2b7",
+   "questions": [
+    {
+     "label": "スコア",
+     "functions": ["addPlayerScore(int)"],
+     "addresses": ["0x29b90"]
+    }
+   ]
+  },
+  {
+   "name": "megaglest",
+   "set": "holdout",
+   "format": "ELF",
+   "package": "megaglest",
+   "version": "3.13.0-9",
+   "platform": "debian-arm64",
+   "archives": [
+    {
+     "url": "https://deb.debian.org/debian/pool/main/m/megaglest/megaglest_3.13.0-9_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/6b7188753d7c3656545fedbe0bb22105832cb4e4",
+     "sha256": "c956f7f9f073c55ba6d8d6b473357861025a1fd58253d5b6c365c5e4df86c64f",
+     "size": 2625080
+    },
+    {
+     "url": "https://deb.debian.org/debian-debug/pool/main/m/megaglest/megaglest-dbgsym_3.13.0-9_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/6547817e4a8d916e6d6619e1bd217bff164649d9",
+     "sha256": "7ac593c49c0a69b8b366f3a5101cc711f90c3ae042c8cec478ef1c96dd72d334",
+     "size": 53171516
+    }
+   ],
+   "member": "usr/games/megaglest",
+   "symbols": "usr/lib/debug/.build-id/6d/b2564193200d33666bf03ec988843386193cf9.debug",
+   "size": 7606752,
+   "sha256": "8871a51eb61cff138f197c2777ebfe476a22e10120df5e4a11351e373758c76e",
+   "questions": [
+    {
+     "label": "資源",
+     "functions": ["Glest::Game::Faction::incResourceAmount(Glest::Game::ResourceType const*, int)", "Glest::Game::Faction::setResourceBalance(Glest::Game::ResourceType const*, int)"],
+     "addresses": ["0x402a70", "0x403560"]
+    },
+    {
+     "label": "HP",
+     "functions": ["Glest::Game::Unit::decHp(int)"],
+     "addresses": ["0x43a6e0"]
+    }
+   ]
+  },
+  {
+   "name": "naev",
+   "set": "holdout",
+   "format": "ELF",
+   "package": "naev",
+   "version": "0.8.2-1+b1",
+   "platform": "debian-arm64",
+   "archives": [
+    {
+     "url": "https://deb.debian.org/debian/pool/main/n/naev/naev_0.8.2-1+b1_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/49eb3d7b66271043ac28b5ccdc3bc27c0b7ad123",
+     "sha256": "09aa0353f208395a0dfa2f10ada64d908d3adeae561fcf30d443cfb623324947",
+     "size": 521508
+    },
+    {
+     "url": "https://deb.debian.org/debian-debug/pool/main/n/naev/naev-dbgsym_0.8.2-1+b1_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/4855021f59d7a24416f5690b1191b51602f8be27",
+     "sha256": "d8ec504fe2a32feb5cc9c269e1fe3948d1846bbde78e342531aa1f07b84ff24f",
+     "size": 1341484
+    }
+   ],
+   "member": "usr/games/naev",
+   "symbols": "usr/lib/debug/.build-id/7e/79fabc246e5c91ea67f91bb2c741083fcccf6e.debug",
+   "size": 1315888,
+   "sha256": "2c55565f230b3282a9233d57cd0fbb8d04cb3490d4969e3a01b79b09ebff2bd6",
+   "questions": [
+    {
+     "label": "所持金",
+     "functions": ["pilot_modCredits", "player_modCredits"],
+     "addresses": ["0x94200", "0x9f630"]
+    },
+    {
+     "label": "弾薬",
+     "functions": ["pilot_addAmmo", "pilot_rmAmmo"],
+     "addresses": ["0x9a2b4", "0x9a940"]
+    }
+   ]
+  },
+  {
+   "name": "kobodl",
+   "set": "holdout",
+   "format": "ELF",
+   "package": "kobodeluxe",
+   "version": "0.5.1-10",
+   "platform": "debian-arm64",
+   "archives": [
+    {
+     "url": "https://deb.debian.org/debian/pool/main/k/kobodeluxe/kobodeluxe_0.5.1-10_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/f20443955d48e0a459fc91d5c498d0fdf0b4ebf3",
+     "sha256": "ce4ce6e0bbca273d381e1ae5e00171ca0750d08ff338e4329a1e7dca6ef09ada",
+     "size": 224304
+    },
+    {
+     "url": "https://deb.debian.org/debian-debug/pool/main/k/kobodeluxe/kobodeluxe-dbgsym_0.5.1-10_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/b613b3b771459dfcc31327fae68ac943c06837d4",
+     "sha256": "a97af9450afacf83fc054783df4076ecbfee1b3e1e1c1dc80608749f21aa3896",
+     "size": 793008
+    }
+   ],
+   "member": "usr/games/kobodl",
+   "symbols": "usr/lib/debug/.build-id/49/229c824888732bc0e120a15fff486e3b822828.debug",
+   "size": 517344,
+   "sha256": "71011aaac6ad986a8adaac12365e2e54369cd371210f5052d1aaf07ab0284079",
+   "questions": [
+    {
+     "label": "スコア",
+     "functions": ["_manage::add_score(int)"],
+     "addresses": ["0x12ac0"]
+    }
+   ]
+  },
+  {
+   "name": "crossfire-server",
+   "set": "holdout",
+   "format": "ELF",
+   "package": "crossfire-server",
+   "version": "1.75.0-5+b2",
+   "platform": "debian-arm64",
+   "archives": [
+    {
+     "url": "https://deb.debian.org/debian/pool/main/c/crossfire/crossfire-server_1.75.0-5+b2_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/859f0e9797ca11fb98f821d88e432038a57e70d5",
+     "sha256": "96090686ea06e05b1d662446575057f34c163fd9c759c69a0a116858c26cf74c",
+     "size": 1130348
+    },
+    {
+     "url": "https://deb.debian.org/debian-debug/pool/main/c/crossfire/crossfire-server-dbgsym_1.75.0-5+b2_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/ba6c5500b8881bdc40376b45b9b7376c3a092221",
+     "sha256": "99e3d594eb9fdb02ea91ceab2012d7125ce3e13d7a765a40805ab4108bdda72b",
+     "size": 1979140
+    }
+   ],
+   "member": "usr/sbin/crossfire-server",
+   "symbols": "usr/lib/debug/.build-id/c6/8da8a92dd7247f877135a98ae78b7f2b6233c1.debug",
+   "size": 1191264,
+   "sha256": "2b86a2d928edf2a890dd0cbe0602b04ff103bef56e0385fdb3731ba4d42ba9a3",
+   "questions": [
+    {
+     "label": "経験値",
+     "functions": ["change_exp"],
+     "addresses": ["0x7ed10"]
+    },
+    {
+     "label": "HP",
+     "functions": ["hit_player", "cast_heal"],
+     "addresses": ["0x197d0", "0x4e8c0"]
+    }
+   ]
+  },
+  {
+   "name": "openclonk",
+   "set": "holdout",
+   "format": "ELF",
+   "package": "openclonk",
+   "version": "8.1-3",
+   "platform": "debian-arm64",
+   "archives": [
+    {
+     "url": "https://deb.debian.org/debian/pool/main/o/openclonk/openclonk_8.1-3_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/e7df8844382a774c055e398e19f4cc82db1ef4ee",
+     "sha256": "26941270dd5b32e4d81d82df09dbf698f0ac5b69b50c34ab508ec8eb64f0bae4",
+     "size": 2116632
+    },
+    {
+     "url": "https://deb.debian.org/debian-debug/pool/main/o/openclonk/openclonk-dbgsym_8.1-3_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/b8be29f56c2a067a6dc823d30f96b3b160881472",
+     "sha256": "76fbc154fbe7a6413bccd56581d769ab2680a2242414e2e44f5cc49793d8db87",
+     "size": 44437836
+    }
+   ],
+   "member": "usr/games/openclonk",
+   "symbols": "usr/lib/debug/.build-id/b7/53196ea9d9168e1a5db404a5774ba321060849.debug",
+   "size": 7378520,
+   "sha256": "1cb85da2e23c631762a5c2f530ac92e36f2a303598c598b003647f59b56b1bb9",
+   "questions": [
+    {
+     "label": "お金",
+     "functions": ["C4Player::DoWealth(int)", "C4Player::SetWealth(int)"],
+     "addresses": ["0x4e0800", "0x4e05d0"]
+    },
+    {
+     "label": "スコア",
+     "functions": ["C4Player::DoScore(int)"],
+     "addresses": ["0x4e19b4"]
+    },
+    {
+     "label": "体力",
+     "functions": ["C4Object::DoEnergy(int, bool, int, int)"],
+     "addresses": ["0x4af850"]
+    },
+    {
+     "label": "経験値",
+     "functions": ["C4Object::DoExperience(int)"],
+     "addresses": ["0x4a2700"]
+    }
+   ]
+  },
+  {
+   "name": "lincity-ng",
+   "set": "holdout",
+   "format": "ELF",
+   "package": "lincity-ng",
+   "version": "2.9~git20150314-5",
+   "platform": "debian-arm64",
+   "archives": [
+    {
+     "url": "https://deb.debian.org/debian/pool/main/l/lincity-ng/lincity-ng_2.9~git20150314-5_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/2440abc7d41e75ae6b2e5185767952f49d500c9b",
+     "sha256": "83e7b4c021255f08577f39a999642d59149caf499a50a7d05ec2a94efeb4815a",
+     "size": 397244
+    },
+    {
+     "url": "https://deb.debian.org/debian-debug/pool/main/l/lincity-ng/lincity-ng-dbgsym_2.9~git20150314-5_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/e539bebdf967c82b4f5ff92ecc03a11776c219f8",
+     "sha256": "21d998f1b413fbe072cb8b07a8f57c4fde97b65a5ee0184c02447c3da5a183d8",
+     "size": 8922104
+    }
+   ],
+   "member": "usr/games/lincity-ng",
+   "symbols": "usr/lib/debug/.build-id/e3/bee5a0363b28c63649864913a61a242dbdbd97.debug",
+   "size": 1380936,
+   "sha256": "5339e70a7bd5a4e5df14a5e90dd06487bcaa4a001e25f442664fac7f43dec433",
+   "questions": [
+    {
+     "label": "お金",
+     "functions": ["adjust_money(int)"],
+     "addresses": ["0x8cd90"]
+    }
+   ]
+  },
+  {
+   "name": "xye",
+   "set": "holdout",
+   "format": "ELF",
+   "package": "xye",
+   "version": "0.12.2+dfsg-12",
+   "platform": "debian-arm64",
+   "archives": [
+    {
+     "url": "https://deb.debian.org/debian/pool/main/x/xye/xye_0.12.2+dfsg-12_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/06cd52c27c7a4741606d0fa0f9c2c33631bc56e8",
+     "sha256": "ac0379da46d3a79fdb019a1fcaa113a8c7c7ade89cc638c3c03cd23b3582ebf1",
+     "size": 220712
+    },
+    {
+     "url": "https://deb.debian.org/debian-debug/pool/main/x/xye/xye-dbgsym_0.12.2+dfsg-12_arm64.deb",
+     "mirror": "https://snapshot.debian.org/file/52dd4eed72280eec780a58390b38e6b273c03d97",
+     "sha256": "3e8ec767c95ee4d966846b6aff0e3f1d892c3a7bb3481e0b2c1afc284c4aa517",
+     "size": 1887784
+    }
+   ],
+   "member": "usr/games/xye",
+   "symbols": "usr/lib/debug/.build-id/14/121997a7bd3561d652acb26fcee6901409f067.debug",
+   "size": 567520,
+   "sha256": "d4da62ea5c6a0fc2c1c690126973e7c0b3d0c965c1be1645aabbc113b950ed50",
+   "questions": [
+    {
+     "label": "残機",
+     "functions": ["xye::SetLives(unsigned char)"],
+     "addresses": ["0x2d540"]
+    }
+   ]
+  },
+  {
+   "name": "cataclysm-tiles",
+   "set": "holdout",
+   "format": "Mach-O",
+   "package": "cataclysm",
+   "version": "0.I-1",
+   "platform": "arm64_golden_gate",
+   "archives": [
+    {
+     "url": "https://ghcr.io/v2/homebrew/core/cataclysm/blobs/sha256:dd539e50c159a9cd005ef1115144ea25edf90163852d6e7efeecb29b0209a929",
+     "sha256": "dd539e50c159a9cd005ef1115144ea25edf90163852d6e7efeecb29b0209a929",
+     "size": 89283702
+    }
+   ],
+   "member": "cataclysm/0.I-1/libexec/cataclysm-tiles",
+   "size": 31653632,
+   "sha256": "5676713e264ae229ce3b07db579825af9f2a3113a0370a1f11ad82445b8a029c",
+   "questions": [
+    {
+     "label": "スタミナ",
+     "functions": ["Character::mod_stamina(int)", "Character::set_stamina(int)", "Character::update_stamina(int)"],
+     "addresses": ["0x10026a8c8", "0x100267bb8", "0x100289774"]
+    },
+    {
+     "label": "空腹",
+     "functions": ["Character::mod_hunger(int)", "Character::set_hunger(int)"],
+     "addresses": ["0x10026ac78", "0x10027cd34"]
+    },
+    {
+     "label": "HP",
+     "functions": ["bodypart::mod_hp_cur(int)", "bodypart::set_hp_cur(int)", "Character::mod_part_hp_cur(int_id<body_part_type> const&, int)"],
+     "addresses": ["0x1001f7d74", "0x1001f7bd8", "0x1002711c4"]
+    },
+    {
+     "label": "MP",
+     "functions": ["known_magic::mod_mana(Character const&, int)", "known_magic::set_mana(int)", "known_magic::update_mana(Character const&, float)"],
+     "addresses": ["0x1009f9f6c", "0x1009feb7c", "0x1009fec58"]
+    },
+    {
+     "label": "経験値",
+     "functions": ["spell::gain_exp(Character const&, int)"],
+     "addresses": ["0x1009f6714"]
+    }
+   ]
+  },
+  {
+   "name": "widelands",
+   "set": "holdout",
+   "format": "Mach-O",
+   "package": "widelands",
+   "version": "1.3.1_1",
+   "platform": "arm64_golden_gate",
+   "archives": [
+    {
+     "url": "https://ghcr.io/v2/homebrew/core/widelands/blobs/sha256:63bb9b78af798e5415ed7679770a2c95c83eaa4218da323c12a8fc3c393b94ec",
+     "sha256": "63bb9b78af798e5415ed7679770a2c95c83eaa4218da323c12a8fc3c393b94ec",
+     "size": 469140372
+    }
+   ],
+   "member": "widelands/1.3.1_1/bin/widelands",
+   "size": 9668832,
+   "sha256": "e80f4784306a6cdb9a00cd9335764723f2a4b33a6d3a260df32621cafaa0c325",
+   "questions": [
+    {
+     "label": "経験値",
+     "functions": ["Widelands::Worker::gain_experience(Widelands::Game&)"],
+     "addresses": ["0x1003dee98"]
+    },
+    {
+     "label": "HP",
+     "functions": ["Widelands::Soldier::damage(unsigned int)", "Widelands::Soldier::heal(unsigned int)"],
+     "addresses": ["0x1003c11c8", "0x1003c1110"]
+    }
+   ]
+  },
+  {
+   "name": "enigma",
+   "set": "holdout",
+   "format": "Mach-O",
+   "package": "enigma",
+   "version": "1.30_1",
+   "platform": "arm64_golden_gate",
+   "archives": [
+    {
+     "url": "https://ghcr.io/v2/homebrew/core/enigma/blobs/sha256:8ea187968e76b484237bb8e9295ddedc66eb6a640cbe0858bc7d397d0deb630e",
+     "sha256": "8ea187968e76b484237bb8e9295ddedc66eb6a640cbe0858bc7d397d0deb630e",
+     "size": 44035309
+    }
+   ],
+   "member": "enigma/1.30_1/bin/enigma",
+   "size": 2352992,
+   "sha256": "790d7805c5ef971536a38a3b1e5a2c863d16bc2cb16edb5b02bc09a5f75f373e",
+   "questions": [
+    {
+     "label": "残り時間",
+     "functions": ["display::StatusBarImpl::set_time(double)"],
+     "addresses": ["0x100013858"]
+    }
+   ]
+  },
+  {
+   "name": "crispy-hexen",
+   "set": "holdout",
+   "format": "Mach-O",
+   "package": "crispy-doom",
+   "version": "7.2",
+   "platform": "arm64_golden_gate",
+   "archives": [
+    {
+     "url": "https://ghcr.io/v2/homebrew/core/crispy-doom/blobs/sha256:b18703980814c932ae74fab69cd3198d27dd4bb8f24e321c5498f5f7a75c3073",
+     "sha256": "b18703980814c932ae74fab69cd3198d27dd4bb8f24e321c5498f5f7a75c3073",
+     "size": 2287814
+    }
+   ],
+   "member": "crispy-doom/7.2/bin/crispy-hexen",
+   "size": 1038208,
+   "sha256": "a9cd09fe33e214c26cc66b9c61915f43eb98b6d164a551cd5d1f72b065af472e",
+   "questions": [
+    {
+     "label": "アーマー",
+     "functions": ["_P_GiveArmor"],
+     "addresses": ["0x100041a44"]
+    },
+    {
+     "label": "マナ",
+     "functions": ["_P_GiveMana"],
+     "addresses": ["0x100041930"]
+    },
+    {
+     "label": "HP",
+     "functions": ["_P_GiveBody", "_P_DamageMobj"],
+     "addresses": ["0x1000419fc", "0x1000430f8"]
+    }
+   ]
+  }
+ ]
+}

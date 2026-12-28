@@ -42,4 +42,5 @@ Placeholder pointer files at `tests/battlecats`, `tests/TsumTsum`, and `tests/YW
 - `cxx-dwarf-holdout/` — stripped ARM64 C++ ELF fixture (`holdout.stripped.elf`) with source (`holdout.cpp`, `abi-stubs.s`) and DWARF layout truth.
 - `module-boundaries/` — fixture files for module-boundary validation tests.
 - `pinpoint-confidence-queries.json` / `pinpoint-false-likely-dsda.json` — pinpoint confidence calibration and regression fixtures.
+- `pinpoint-public-apps.json` — public arm64 games with the functions that answer each question, taken from their symbols. No binary is stored: `scripts/build-pinpoint-corpus.py` rebuilds them (every hash is checked) and `scripts/eval-pinpoint-corpus.mjs` measures them. Its `holdout` set is for a final check only, never for tuning.
 - `chatgpt-bridge-entry.js` / `chatgpt-production-dom.mjs` — ChatGPT web bridge and DOM harness fixtures.
