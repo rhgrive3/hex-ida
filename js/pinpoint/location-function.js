@@ -1357,6 +1357,7 @@ const REASON_TO_EVIDENCE = {
   vendor: 'third-party-class',
   'crypto-const': 'fn-crypto-const',
   'state-key': 'fn-state-key',
+  'field-label': 'fn-field-label',
   countdown: 'fn-countdown',
 };
 

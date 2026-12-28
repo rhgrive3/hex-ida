@@ -375,6 +375,8 @@ export const EVIDENCE = deepFreeze({
    * （推論に id を付けない規則。tests/wo3-stage-b-contracts.test.mjs）。
    */
   'fn-state-key':         { lr: 6,   family: FAMILY.NAMING,  kind: 'inference' },
+  // 画面や保存処理でその名前の隣にある項目を、この関数が書き換えている（member_scan.cpp）
+  'fn-field-label':       { lr: 4,   family: FAMILY.NAMING,  kind: 'inference' },
   // 残り時間を減らす形。どの時間かは言っていないので名指しにはならない
   'fn-countdown':         { lr: 8,   family: FAMILY.USAGE,   kind: 'inference' },
   'fn-shape-site':        { lr: 5.5, family: FAMILY.USAGE,   kind: 'fact', id: true },

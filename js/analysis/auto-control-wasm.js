@@ -43,7 +43,7 @@ export function createAutoControl(o, goalCount) {
       for (const [i, { goal, ranked }] of entries.entries()) {
         data.set([ranked.candidates[0]?.score || 0, ranked.candidates.length], 2*i);
         for (const [j, c] of ranked.candidates.entries()) {
-          const state = c.reasons?.find(r => r.code === 'state-key');
+          const state = c.reasons?.find(r => r.code === 'state-key' || r.code === 'field-label');
           data.set([c.score || 0, state?.points || 0], 3*n + 2*(width*i + j));
         }
         rows.push({ goal, candidates: ranked.candidates, best: ranked.candidates[0],

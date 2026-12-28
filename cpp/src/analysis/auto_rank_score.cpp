@@ -298,8 +298,15 @@ double vote(State& c,double* x) {
   // REG-STATE-KEY-SUBJECT (tests/state-key-rank.test.mjs): x[2] says that the
   // whole key is the goal's term. "invocation_level" is not the hero's level:
   // half a match moved NetHack's goto_level above pluslvl and losexp.
+  // REG-MEMBER-ONCE (tests/member-label-rank.test.mjs): x[5] says that the
+  // function reads the label itself. The screen that draws "win_score" and
+  // stores a field already has points for the text; paying for it again put it
+  // (50+39) above the function that saves "score" (56). Pay the difference.
+  // `reduction` is half of the text points at this stage, and all that is left
+  // of them once a name match has halved the text.
   if(kind==StateKey) {
-    const double points=x[2]?(x[3]<1?x[3]:1)*x[4]:0, gain=points-c.base;
+    const double again=x[5]?(c.flag&Half?1.0:2.0)*c.reduction:0;
+    const double points=(x[2]?(x[3]<1?x[3]:1)*x[4]:0)-again, gain=points-c.base;
     if(!(gain>0)) return 0;
     c.base=points;
     x[7]=points;

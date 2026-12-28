@@ -44,6 +44,7 @@ const REASON_LABELS = {
   compare:['値を比べる', 'Comparisons'],
   popular:['よく呼ばれる', 'Widely called'],
   'state-key':['保存時の名前が一致する値を扱う', 'Handles a value saved under a matching key'],
+  'field-label':['名前の付いた項目を書き換える', 'Changes a field shown under a matching label'],
   countdown:['残り時間を減らして0と比べる', 'Counts a stored time down to zero'],
 };
 function clipDetail(value, max = 36) {
@@ -124,6 +125,12 @@ export function formatCandidateReason(reason) {
       if (d.updates) return pick(`「${key}」として保存される値を計算して更新`, `Computes and updates the value saved as “${key}”`);
       return d.writes ? pick(`「${key}」として保存される値へ書き込む`, `Writes the value saved as “${key}”`)
         : pick(`「${key}」として保存される値を参照`, `Uses the value saved as “${key}”`);
+    }
+    case 'field-label': {
+      const label = clipDetail(d.label);
+      if (!label) return reasonLabel(code);
+      return d.keyed ? pick(`「${label}」という名前の値を計算して保存`, `Computes and stores the value named “${label}”`)
+        : pick(`「${label}」の隣で使われる項目を書き換える（推定）`, `Changes the field used next to “${label}” (inferred)`);
     }
     case 'countdown':
       return d.shared ? pick('全体で共有する残り時間を減らして0と比べる（用途は未確認）',

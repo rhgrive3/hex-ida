@@ -358,8 +358,14 @@ function collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, kind
           serializer:use.serializer, named:use.named, writers:use.writers}});
     }
   }
+  for (const row of ctx.fieldLabels?.get(goal.id) || []) {
+    if (ctx.regionLo != null && (row.addr < ctx.regionLo || row.addr >= ctx.regionHi)) continue;
+    const c = machine.candidate(row.addr, row.site);
+    events.push({c, input:[c.id, 5, 1, 1, row.points, +(row.reader === row.addr)], code:'field-label',
+      detail:{label:row.label, site:row.site, keyed:row.keyed, reader:row.reader}});
+  }
   for (const e of machine.execute(stage.evidence, events).emitted) {
-    if (e.code === 'state-key') {
+    if (e.code === 'state-key' || e.code === 'field-label') {
       if (e.out[2]) stateRows.set(e.c, e);
       continue;
     }

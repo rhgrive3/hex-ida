@@ -1,0 +1,41 @@
+// @ts-check
+/* 数量の呼び名。質問の語（日本語・英語）と、プログラムの中で同じ数量に付く語を結ぶ。
+ *
+ * ここに書いてよいのは、どのゲームやアプリでも通じる普通の言葉だけ。
+ * 特定のアプリの名前・キー・クラス名は書かない。照合はエンジンが行う
+ * （cpp/src/analysis/member_rank.cpp。単語単位で、"ship" は "hp" に当たらない）。
+ * 1 つの質問には最初に当たった 1 行だけを使う。 */
+
+/** @type {ReadonlyArray<{id:string, asks:RegExp, words:string[], goal?:string}>} */
+export const QUANTITIES = Object.freeze([
+  { id:'exp', asks:/経験値|\bxp\b|\bexp\b|experience/i, words:['exp', 'xp', 'experience', '経験'], goal:'level' },
+  { id:'level', asks:/レベル|\blevel\b|\blv\b/i, words:['level', 'lv', 'lvl', 'levels', 'レベル'], goal:'level' },
+  { id:'hp', asks:/体力|\bhp\b|ヒットポイント|health|ライフ(?!サイクル)/i, words:['hp', 'health', 'life', 'hitpoints', 'hit point', 'hit points', 'hits', '体力', 'ライフ', 'ヒットポイント'], goal:'hp' },
+  { id:'mp', asks:/\bmp\b|マナ(?!ー)|魔力|\bmana\b|マジックポイント/i, words:['mp', 'mana', 'magic', 'magic point', 'magic points', 'spell point', 'spell points', '魔力', 'マナ'] },
+  { id:'money', asks:/所持金|お金|資金|通貨|コイン|ゴールド|\bcoins?\b|money|gold|wallet|cash|credits?/i, words:['money', 'gold', 'coin', 'coins', 'cash', 'credit', 'credits', 'fund', 'funds', 'currency', 'wallet', 'balance', '所持金', 'お金', '資金', 'コイン', 'ゴールド', '通貨'], goal:'money' },
+  { id:'food', asks:/食料|食糧|\bfood\b/i, words:['food', 'foods', 'ration', 'rations', '食料', '食糧'] },
+  { id:'reputation', asks:/評判|名声|reputation|\bfame\b/i, words:['reputation', 'fame', 'renown', '評判', '名声'] },
+  { id:'ammo', asks:/弾薬|弾数|残弾|\bammo\b/i, words:['ammo', 'ammunition', 'bullet', 'bullets', 'shells', '弾薬', '残弾', '弾数'] },
+  { id:'lives', asks:/残機|\blives\b/i, words:['lives', 'extra life', 'extra lives', '残機'] },
+  { id:'shield', asks:/シールド|\bshields?\b/i, words:['shield', 'shields', 'シールド'] },
+  { id:'stamina', asks:/スタミナ|行動力|\bstamina\b|\benergy\b/i, words:['stamina', 'energy', 'スタミナ', '行動力'], goal:'stamina' },
+  { id:'score', asks:/スコア|得点|\bscore\b/i, words:['score', 'scores', 'スコア', '得点'], goal:'score' },
+  { id:'medal', asks:/メダル|\bmedals?\b/i, words:['medal', 'medals', 'メダル'] },
+  { id:'gem', asks:/ジェム|ダイヤ(?!ル)|\bgems?\b|\bdiamonds?\b|\bjewels?\b/i, words:['gem', 'gems', 'diamond', 'diamonds', 'jewel', 'jewels', 'crystal', 'crystals', 'ジェム', 'ダイヤ'] },
+  { id:'time', asks:/残り時間|制限時間|\btime\s*(?:left|limit|remaining)\b/i, words:['time', 'timer', 'time left', 'remaining', 'seconds', '残り時間', '制限時間', '時間', 'タイム'] },
+]);
+
+/** Ids of the quantity a question names; a purpose button may cover several. */
+export function quantitiesOf(goal) {
+  if (!goal || goal.literalLabel || goal.scopedTerms) return [];
+  if (goal.isPreset !== false && !goal.query) return QUANTITIES.filter((q) => q.goal === goal.id).map((q) => q.id);
+  // `coinCount` or `healthCheck` is the name of one thing, not a quantity.
+  const text = (goal.text ?? '').trim();
+  if (/^\S*(?:[_.:/-]|[a-z0-9][A-Z])\S*$/.test(text)) return [];
+  // REG-QUANTITY-HEAD (tests/member-label-rank.test.mjs): "logger level reader"
+  // asks for a reader. In an English phrase the last noun is the subject.
+  const words = /^[\x20-\x7e]+$/.test(text) ? text.replace(/\s+(?:amount|count|total|value|points?|balance)$/i, '').split(/\s+/) : [];
+  const subject = words.length > 1 ? words.slice(-2).join(' ') : text;
+  const asked = QUANTITIES.find((q) => (words.length < 2 ? q.asks : new RegExp(`(?:${q.asks.source})$`, 'i')).test(subject));
+  return asked ? [asked.id] : [];
+}

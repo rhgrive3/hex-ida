@@ -12,7 +12,7 @@ import { collectIncreaseCandidates, MAX_FIELDS as INCREASE_LEAD_FIELDS, MAX_SITE
 export const REASON = {
   STRING_REF: 'string-ref', NAME: 'name-match', CLASS_OWNER: 'class-owner', CALLEE_NAME: 'callee-name', CALLER_NAME: 'caller-name',
   CALLS_MATCH: 'calls-match', CALLED_BY_MATCH: 'called-by-match', NUMERIC: 'numeric', PARTIAL_NUMERIC: 'partial-numeric', VIRTUAL_UPDATE: 'virtual-update', STORE: 'store',
-  COMPARE: 'compare', POPULAR: 'popular', SIZE_PENALTY: 'size-penalty', VENDOR: 'vendor', CRYPTO_CONST: 'crypto-const', STATE_KEY: 'state-key', COUNTDOWN: 'countdown', NO_EVIDENCE: 'no-evidence',
+  COMPARE: 'compare', POPULAR: 'popular', SIZE_PENALTY: 'size-penalty', VENDOR: 'vendor', CRYPTO_CONST: 'crypto-const', STATE_KEY: 'state-key', FIELD_LABEL: 'field-label', COUNTDOWN: 'countdown', NO_EVIDENCE: 'no-evidence',
 };
 const POINTS = {
   [REASON.STRING_REF]: 20, [REASON.NAME]: 25, [REASON.CLASS_OWNER]: 18, [REASON.CALLEE_NAME]: 12, [REASON.CALLER_NAME]: 10,
@@ -23,7 +23,7 @@ const KIND_OF = {
   [REASON.STRING_REF]: 'fact', [REASON.NAME]: 'fact', [REASON.CLASS_OWNER]: 'fact', [REASON.CALLEE_NAME]: 'fact', [REASON.CALLER_NAME]: 'fact',
   [REASON.CALLS_MATCH]: 'inference', [REASON.CALLED_BY_MATCH]: 'inference', [REASON.NUMERIC]: 'fact', [REASON.PARTIAL_NUMERIC]: 'inference', [REASON.VIRTUAL_UPDATE]: 'inference', [REASON.STORE]: 'fact',
   [REASON.COMPARE]: 'fact', [REASON.POPULAR]: 'fact', [REASON.SIZE_PENALTY]: 'inference', [REASON.VENDOR]: 'fact', [REASON.CRYPTO_CONST]: 'fact',
-  [REASON.STATE_KEY]: 'inference', [REASON.COUNTDOWN]: 'inference',
+  [REASON.STATE_KEY]: 'inference', [REASON.FIELD_LABEL]: 'inference', [REASON.COUNTDOWN]: 'inference',
 };
 const UTF8_ENCODER = typeof TextEncoder === 'function' ? new TextEncoder() : null;
 const EMPTY_ARRAY = Object.freeze([]);
@@ -525,14 +525,14 @@ function fairPrefix(values, max) {
  * Precompute shared ranking structures once before running the preset goals.
  * Callers should drop the returned reference after the goal loop completes.
  */
-export function prepareRankContext({ strings = null, symbols = null, region = null, vendors = null, classOwners = null, program = null, stateKeys = null, autoWasm = false } = {}) {
+export function prepareRankContext({ strings = null, symbols = null, region = null, vendors = null, classOwners = null, program = null, stateKeys = null, fieldLabels = null, autoWasm = false } = {}) {
   const { lo: regionLo, hi: regionHi } = computeRegionBounds(region);
   const normalizedClassOwners = autoWasm ? autoClassOwners(classOwners,parseClassOwnerAddr) : normalizeClassOwners(classOwners);
   const normalizedRenames = buildNormalizedRenames(symbols);
 
   if (autoWasm) return prepareAutoRank({
     dictionary:rankDictionary(), safeAddress:safeBigInt, strings, symbols, program, regionLo, regionHi, normalizedClassOwners,
-    normalizedRenames, vendors, stateKeys,
+    normalizedRenames, vendors, stateKeys, fieldLabels,
   });
 
   // Scan each owner once. Allocate entry lists only for owners that hit.
@@ -723,10 +723,10 @@ export function prepareBoundedIndexedBodyWindows(program, symbols, {maxBytes = B
   };
 }
 
-export function rankCandidates({ goal, strings, program, symbols, region, limit = 40, vendors = null, cryptoConstants = null, classOwners = null, sharedContext = null, shapes = null, operationCode = null, stateKeys = null, countdowns = null, autoWasm = false }) {
+export function rankCandidates({ goal, strings, program, symbols, region, limit = 40, vendors = null, cryptoConstants = null, classOwners = null, sharedContext = null, shapes = null, operationCode = null, stateKeys = null, countdowns = null, fieldLabels = null, autoWasm = false }) {
   if (autoWasm || sharedContext?.autoWasm) {
     const ctx = sharedContext?.autoWasm ? sharedContext : prepareRankContext({
-      strings, symbols, program, region, vendors, classOwners, stateKeys, autoWasm:true,
+      strings, symbols, program, region, vendors, classOwners, stateKeys, fieldLabels, autoWasm:true,
     });
     return rankAutoGoal(ctx, goal, limit, cryptoConstants, reasonKind);
   }
@@ -1658,7 +1658,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   }
 
   // REG-STATE-KEY-SEEDS: after the seeds were chosen, as auto_rank_score.cpp does.
-  addStateEvidence({ goal, stateKeys, countdowns, region: { lo, hi }, candidate, byAddr, addReason });
+  addStateEvidence({ goal, stateKeys, countdowns, fieldLabels, region: { lo, hi }, candidate, byAddr, addReason });
   for (const c of byAddr.values()) applyVendorPenalty(c);
 
   const expects = goal.expects || {};
@@ -1804,7 +1804,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
 // Evidence from fields and timers, for functions without any name or text.
 // Weights come from the engine (state_key_rank.cpp); only the goal match is
 // applied here, exactly as the automatic path does in auto_rank_score.cpp.
-function addStateEvidence({ goal, stateKeys, countdowns, region, candidate, byAddr, addReason }) {
+function addStateEvidence({ goal, stateKeys, countdowns, fieldLabels, region, candidate, byAddr, addReason }) {
   const inside = (addr) => region.lo == null || (addr >= region.lo && addr < region.hi);
   const best = new Map();
   for (const item of stateKeys?.items || []) {
@@ -1814,12 +1814,21 @@ function addStateEvidence({ goal, stateKeys, countdowns, region, candidate, byAd
     for (const use of item.uses) {
       const points = use.points * Math.min(1, m.score);
       if (!inside(use.addr) || points <= (best.get(use.addr)?.points ?? 0)) continue;
-      best.set(use.addr, { points, detail:{ key:item.key, term:m.term, site:use.site,
+      best.set(use.addr, { points, code:REASON.STATE_KEY, detail:{ key:item.key, term:m.term, site:use.site,
         writes:use.writes, updates:use.updates, serializer:use.serializer, named:use.named, writers:use.writers } });
     }
   }
-  for (const [addr, { points, detail }] of best) {
-    addReason(candidate(addr, detail.site), REASON.STATE_KEY, points, detail);
+  // A saved key and a label describe the same field: keep the stronger hint.
+  for (const row of fieldLabels || []) {
+    // REG-MEMBER-ONCE: a label the function reads itself was paid as its text.
+    const paid = row.reader !== row.addr ? 0 : (byAddr.get(row.addr.toString())?.reasons ?? [])
+      .reduce((sum, r) => sum + (r.code === REASON.STRING_REF ? r.points : 0), 0);
+    if (!inside(row.addr) || row.points - paid <= (best.get(row.addr)?.points ?? 0)) continue;
+    best.set(row.addr, { points:row.points - paid, code:REASON.FIELD_LABEL,
+      detail:{ label:row.label, site:row.site, keyed:row.keyed, reader:row.reader } });
+  }
+  for (const [addr, { points, code, detail }] of best) {
+    addReason(candidate(addr, detail.site), code, points, detail);
   }
   if (!goal.expects?.countdown || !countdowns) return;
   // REG-COUNTDOWN-SHARED (tests/state-key-rank.test.mjs): every animation

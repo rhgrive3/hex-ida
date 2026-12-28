@@ -1153,6 +1153,16 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/member-label-rank.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/member-label-scan.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/state-key-rank.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

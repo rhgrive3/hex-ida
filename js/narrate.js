@@ -990,6 +990,12 @@ export function reasonText(r) {
           'it writes the value that the program saves or sends as “' + trim(d.key, 28) + '”')
         : pick('「' + trim(d.key, 28) + '」という名前で保存・送信される値を扱っている',
           'it uses the value that the program saves or sends as “' + trim(d.key, 28) + '”');
+    case 'field-label':
+      return d.keyed
+        ? pick('「' + trim(d.label, 28) + '」という名前の値を計算して書き戻している',
+          'it computes and stores the value named “' + trim(d.label, 28) + '”')
+        : pick('「' + trim(d.label, 28) + '」の表示や保存で使われる項目を書き換えている（同じ項目かは推定）',
+          'it changes the field used next to “' + trim(d.label, 28) + '” (the same field by inference)');
     case 'countdown':
       return pick('保存された時間を減らして0と比べている（何の時間かは未確認）',
         'it counts a stored time down and compares it with zero (which time is unverified)');
@@ -2129,6 +2135,8 @@ export function proofText(item) {
           (d.writers ? ' (' + d.writers + ' writers)' : ''))
         : pick('「' + trim(d.key, 28) + '」という名前で保存・送信される値を扱っている',
           'it uses the value saved or sent as “' + trim(d.key, 28) + '”');
+    case 'fn-field-label':
+      return reasonText({ code:'field-label', detail:d });
     case 'fn-countdown':
       return pick('保存された時間を減らして0と比べている（何の時間かは未確認）',
         'it counts a stored time down and compares it with zero (which time is unverified)');

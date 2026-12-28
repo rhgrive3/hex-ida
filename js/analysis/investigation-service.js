@@ -10,6 +10,8 @@ import { VERDICT, verdictRank } from '../evidence.js';
 import { stringLookup } from '../role.js';
 import { makePinpointAnalyzer } from '../ui/pinpoint-runtime.js';
 import { autoAnalyze } from '../auto.js';
+import { GOALS } from '../goals.js';
+import { quantitiesOf } from './quantity-words.js';
 import { cxxMemberIndexForApp } from './query/app-adapter.js';
 import { buildWasmAnalysisInputs } from './wasm-input-builder.js';
 import { collectInvestigationRtti } from './investigation-rtti.js';
@@ -248,6 +250,15 @@ function stringTargets(app) {
   return regions.filter((r) => BigInt(r?.size ?? 0) > 0n &&
     isStringCandidate(r))
     .sort((a, b) => priority(a) - priority(b));
+}
+
+// REG-SMALL-STRING-BATCH (tests/member-label-rank.test.mjs): the first batch of
+// a small image ends at 2,000 strings (42 KB of 0.5 MB), so its overview never
+// saw the label "coins". Finishing a few megabytes costs milliseconds; a large
+// image keeps the bounded first batch.
+const SMALL_TEXT_BYTES = 4n * 1024n * 1024n;
+function smallText(app) {
+  return stringTargets(app).reduce((sum, r) => sum + BigInt(r.size), 0n) <= SMALL_TEXT_BYTES;
 }
 
 function splitLimit(remaining, size, remainingBytes) {
@@ -673,7 +684,7 @@ export class InvestigationService {
     if (!/^arm64(?:e)?$/i.test(input?.architecture ?? '') || !input.codeBytes || input.textVa == null || !symbols?.functionCount) return null;
     const regions = storeValue(this.app, 'regions');
     // Not `input`: a code-only and a full projection hold the same code.
-    const facts = [...Object.values(fileBackedInputKey(this.app)), input.textVa, input.codeBytes.length, symbols.funcs, symbols.gen, kind === 'keys' ? strings : null];
+    const facts = [...Object.values(fileBackedInputKey(this.app)), input.textVa, input.codeBytes.length, symbols.funcs, symbols.gen, kind === 'countdowns' ? null : strings];
     const cached = this.stateEvidence[kind];
     if (cached && facts.every((value, i) => value === cached.facts[i])) return cached.value;
     // REG-STATE-KEY-CACHE (tests/state-key-rank.test.mjs): renaming or a new
@@ -687,7 +698,8 @@ export class InvestigationService {
     const key = `state-${kind}:${revision}:${automatic}`;
     const value = await this.#shared(key, async (signal) => {
       const { collectStateKeys, collectCountdowns } = await import('./state-key-wasm.js');
-      const collect = kind === 'keys' ? collectStateKeys : collectCountdowns;
+      const { collectFieldLabels } = await import('./member-label-wasm.js');
+      const collect = kind === 'keys' ? collectStateKeys : kind === 'labels' ? collectFieldLabels : collectCountdowns;
       return collect({ codeBytes:input.codeBytes, textVa:input.textVa, regions, symbols, strings, signal, automatic });
     }, options);
     this.shared.delete(key);
@@ -1247,7 +1259,7 @@ export class InvestigationService {
     const backend = this.app.backend;
     const file = backend?.file;
     const stringsP = this.collectStrings({
-      ...options, completeScan:goal?.id !== 'overview' && !options.budget,
+      ...options, completeScan:!options.budget && (goal?.id !== 'overview' || smallText(this.app)),
     }).then((rows) => {
       // Only manual phrases may supplement a still-partial index with
       // query-local labels. Explicit caller budgets exclude that extra work.
@@ -1347,7 +1359,7 @@ export class InvestigationService {
       this.#syncEpoch();
       assertAnalysisBinding(this.app, context.binding);
     }
-    let stateKeys = null, countdowns = null, stateFailed = false;
+    let stateKeys = null, countdowns = null, fieldLabels = null, stateFailed = false, stateComplete = true;
     // A restore query needs input provenance, which a field write is not.
     // REG-STATE-KEY-COLD-READ (tests/investigation-metadata-readiness.test.mjs):
     // an image without a data or bss section must not cost a read of its code.
@@ -1355,6 +1367,12 @@ export class InvestigationService {
       try {
         const input = await this.#fileBackedCodeInput(options.signal, goal.id === 'level' || goal.id === 'score');
         stateKeys = await this.#stateEvidence(context, options, 'keys', input);
+        const quantities = quantitiesOf(goal);
+        if (quantities.length) {
+          const index = await this.#stateEvidence(context, options, 'labels', input);
+          fieldLabels = await index?.rank(quantities) ?? null;
+          if (index?.complete === false) stateComplete = false;
+        }
         if (goal.expects?.countdown) countdowns = await this.#stateEvidence(context, options, 'countdowns', input);
       } catch (error) {
         abortIfNeeded(options.signal);
@@ -1381,9 +1399,10 @@ export class InvestigationService {
       operationCode,
       stateKeys,
       countdowns,
+      fieldLabels,
     });
     if (stateFailed) ranked.notes.push('state-keys-failed');
-    else if (stateKeys?.complete === false || countdowns?.complete === false) ranked.notes.push('state-keys-partial');
+    else if (!stateComplete || stateKeys?.complete === false || countdowns?.complete === false) ranked.notes.push('state-keys-partial');
     if (context.program && (goal?.id === 'level' || goal?.id === 'score')) {
       try {
         const input = await this.#fileBackedCodeInput(options.signal);
@@ -1568,6 +1587,8 @@ export class InvestigationService {
     abortIfNeeded(options.signal);
     assertAnalysisBinding(this.app, context.binding, wasmInputs);
     let stateKeys = null;
+    /** @type {Map<string, any[]>} */
+    const fieldLabels = new Map();
     const stateNotes = [];
     if (context.program) {
       try {
@@ -1576,7 +1597,12 @@ export class InvestigationService {
         });
         assertAnalysisBinding(this.app, context.binding, input);
         stateKeys = await this.#stateEvidence({ ...context, symbols }, options, 'keys', input, true);
-        if (stateKeys?.complete === false) stateNotes.push('state-keys-partial');
+        const index = await this.#stateEvidence({ ...context, symbols }, options, 'labels', input, true);
+        if (index) for (const goal of GOALS) {
+          const quantities = quantitiesOf(goal);
+          if (quantities.length) fieldLabels.set(goal.id, await index.rank(quantities));
+        }
+        if (stateKeys?.complete === false || index?.complete === false) stateNotes.push('state-keys-partial');
       } catch (error) {
         abortIfNeeded(options.signal);
         if (error?.code === 'ANALYSIS_SNAPSHOT_STALE' || error?.code === 'AUTO_WASM_REQUIRED') throw error;
@@ -1597,6 +1623,7 @@ export class InvestigationService {
         cxxFields:context.cxxFields,
         shapes:context.shapes,
         stateKeys,
+        fieldLabels,
         cryptoScan:context.cryptoScan || null,
         recognition,
         image:wasmInputs.image ?? this.app.image ?? this.app.backend?.image ?? null,

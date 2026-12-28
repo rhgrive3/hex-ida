@@ -25,13 +25,13 @@ const big = value => {
   try { return value == null ? null : BigInt(value); } catch { return null; }
 };
 
-function rangesOf(regions) {
+export function rangesOf(regions, state = STATE_SECTION) {
   const out = [];
   for (const r of regions || []) {
     const lo = big(r?.vmAddr ?? r?.address), size = big(r?.zerofill ? r.declaredSize ?? r.size : r?.size);
     if (lo == null || size == null || size <= 0n || r.exec === true || lo + size > 0xffffffffffffffffn) continue;
     const section = String(r.section ?? r.name ?? '');
-    const kind = r.cstrings === true || TEXT_SECTION.test(section) ? 1n : STATE_SECTION.test(section) ? 2n : 0n;
+    const kind = r.cstrings === true || TEXT_SECTION.test(section) ? 1n : state.test(section) ? 2n : 0n;
     if (kind && out.length < 64) out.push(kind, lo, lo + size);
   }
   return BigUint64Array.from(out);

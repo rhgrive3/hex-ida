@@ -1,0 +1,358 @@
+// @ts-check
+import { StateKeyScan, rangesOf } from './state-key-wasm.js';
+import { QUANTITIES } from './quantity-words.js';
+
+/* Rank hints from labels shown, saved or loaded next to a field of an object.
+ *
+ * state-key-wasm.js covers fields at a known global address. This module covers
+ * values inside objects: the engine records which offsets stand next to which
+ * text and which functions change them (cpp/src/analysis/member_scan.cpp), and
+ * joins the two per quantity (member_rank.cpp). JavaScript only schedules
+ * whole functions, resolves addresses to text and copies results.
+ * A row is a reason to look, not proof of what the field means. */
+
+const HEADER = 64, WORKSPACE = 1024 * 1024; // kWorkspace in member_scan.cpp
+const OFFSETS = 16384; // kOffsets
+const ROW = 48, BIND = 32, WRITE = 32, TEXT = 24, HIT = 16, RESULT = 24;
+const PASS = 16, PASS_BATCH = 65536, PARAMETERS = 4, ROWS = 32768, BINDS = 16384;
+const WINDOW = 2 * 1024 * 1024, MAX_WORDS = 16384;
+const MAX_FUNCTIONS = 32768, MAX_WRITES = 120000, MAX_REFS = 1 << 20, MAX_PASSES = 200000, MAX_TOTAL_BINDS = 16384;
+const MAX_LABEL_FUNCTIONS = 4096;
+const TEXT_BATCH = 16384, TEXT_BYTES = 1 << 20;
+const NO_LABEL = 0xffffffff;
+// Unlike a saved field, an object is often reached through a pointer slot.
+const OBJECT_SECTION = /^(?:__data|__bss|__common|__const|__got|__auth_got|\.data|\.data\.rel\.ro|\.got|\.bss)$/;
+const Tag = { write:1, text:2, inline:3, object:4, argument:5, passed:6 };
+
+const encoder = new TextEncoder(), decoder = new TextDecoder();
+
+class Rows {
+  constructor(width) { this.width = width; this.count = 0; this.data = new Uint8Array(width * 1024); this.view = new DataView(this.data.buffer); }
+  push() {
+    if ((this.count + 1) * this.width > this.data.length) {
+      const data = new Uint8Array(this.data.length * 2);
+      data.set(this.data);
+      this.data = data; this.view = new DataView(data.buffer);
+    }
+    return this.count++ * this.width;
+  }
+  bytes() { return this.data.subarray(0, this.count * this.width); }
+}
+
+export class MemberLabelIndex extends StateKeyScan {
+  constructor(input) {
+    super(input);
+    this.ranges = rangesOf(input.regions, OBJECT_SECTION);
+    this.writes = new Rows(WRITE);
+    this.counts = new Uint32Array(OFFSETS);
+    this.writers = 0;
+    // Global pointer held by each argument, as an index; 0 unset, 1 several.
+    this.roots = new Uint32Array(0);
+    /** @type {Map<number, number>} function -> row of `roots`, only where an object is passed */
+    this.rootRows = new Map();
+    this.rootAddresses = [0n, 0n];
+    /** @type {string[]} */ this.texts = [];
+    this.textIds = new Map();
+    /** @type {Map<number, number>} address of a string or string object -> text id */
+    this.addresses = new Map();
+    /** @type {{function:number, address:number}[]} */ this.refs = [];
+    /** @type {{function:number, site:number, text:number}[]} */ this.inlines = [];
+    /** @type {Map<string, {text:number, weight:number, item:number, integer:number, real:number, key:number}[]>} */
+    this.labels = new Map();
+  }
+  textId(text) {
+    let id = this.textIds.get(text);
+    if (id === undefined) { id = this.texts.length; this.texts.push(text); this.textIds.set(text, id); }
+    return id;
+  }
+  // Every function in `list`, packed into engine batches of whole functions.
+  async scan(op, list, tables, visit) {
+    const { starts } = this;
+    for (let from = 0; from < list.length;) {
+      if (from) await new Promise(resolve => setTimeout(resolve, 0)); // clock-ok: cooperative yield for cancellation
+      this.signal?.throwIfAborted();
+      const batch = [];
+      let words = 0, at = from;
+      for (; at < list.length && batch.length < MAX_FUNCTIONS; ++at) {
+        const size = (this.end(list[at]) - starts[list[at]]) >>> 2;
+        if (size > MAX_WORDS) { this.complete = false; continue; }
+        if (batch.length && (words + size) * 4 > WINDOW) break;
+        batch.push({ function:list[at], first:words, size, index:at });
+        words += size;
+      }
+      if (!batch.length) { from = at; continue; }
+      const done = this.engine(op, batch, words, tables(batch), visit);
+      if (done == null) return false;
+      from = done < batch.length ? batch[done].index : at;
+    }
+    return true;
+  }
+  engine(op, batch, words, { texts = [], inlines = [] }, visit) {
+    const { starts, ranges, counts } = this;
+    const capacity = op ? BINDS : ROWS, record = op ? BIND : ROW;
+    const functions = HEADER + ranges.byteLength, textAt = functions + batch.length * 16;
+    const inlineAt = textAt + texts.length * TEXT, codeAt = inlineAt + inlines.length * 16;
+    const outAt = codeAt + ((words * 4 + 7) & ~7), countAt = outAt + capacity * record;
+    const bytes = countAt + (op ? 0 : OFFSETS * 4) + WORKSPACE;
+    const result = this.batch('member_scan', 'hex_member_scan', bytes, (run, buffer, ptr) => {
+      const data = new Uint32Array(buffer, ptr, HEADER / 4), view = new DataView(buffer, ptr, codeAt);
+      data.fill(0);
+      data.set([words, ranges.length / 3, batch.length, texts.length, inlines.length, capacity]);
+      new BigUint64Array(buffer, ptr + HEADER, ranges.length).set(ranges);
+      const code = new Uint8Array(buffer, ptr + codeAt, outAt - codeAt);
+      code.fill(0, words * 4);
+      batch.forEach((f, i) => {
+        const at = functions + i * 16, start = starts[f.function];
+        view.setUint32(at, f.first, true);
+        view.setUint32(at + 4, f.first + f.size, true);
+        view.setBigUint64(at + 8, this.address(start), true);
+        code.set(this.code.subarray(start, start + f.size * 4), f.first * 4);
+      });
+      texts.forEach((t, i) => {
+        const at = textAt + i * TEXT;
+        view.setBigUint64(at, BigInt(t.address), true);
+        view.setUint32(at + 8, t.label ? t.label.text : NO_LABEL, true);
+        view.setFloat32(at + 12, t.label?.weight ?? 0, true);
+        view.setInt8(at + 16, t.label?.item ?? -1);
+        view.setInt8(at + 17, t.label?.integer ?? -1);
+        view.setInt8(at + 18, t.label?.real ?? -1);
+        view.setUint8(at + 19, t.label?.key ?? 0);
+        view.setUint32(at + 20, 0, true);
+      });
+      inlines.forEach((t, i) => {
+        const at = inlineAt + i * 16;
+        view.setUint32(at, t.function, true);
+        view.setUint32(at + 4, t.site, true);
+        view.setUint32(at + 8, t.label ? t.label.text : NO_LABEL, true);
+        view.setFloat32(at + 12, t.label?.weight ?? 0, true);
+      });
+      const count = run(ptr, bytes, op);
+      if (count < 0 || count > capacity || data[8] !== count || !data[10] || data[10] > batch.length) return null;
+      if (!op) {
+        const used = new Uint32Array(buffer, ptr + countAt, OFFSETS);
+        for (let i = 0; i < OFFSETS; ++i) counts[i] += used[i];
+      }
+      return { rows:new DataView(buffer.slice(ptr + outAt, ptr + outAt + count * record)), count, next:data[10] };
+    });
+    if (!result) return null;
+    for (let i = 0; i < result.count; ++i) visit(result.rows, i * record, batch);
+    return result.next;
+  }
+
+  /** One pass over the program, independent of the question. */
+  async build() {
+    const passes = new Rows(PASS), indexOf = new Map(), rootIds = new Map();
+    this.starts.forEach((start, i) => indexOf.set(start, i));
+    const textVa = Number(this.textVa), literals = new Map(), objects = new Map(), arguments_ = [];
+    for (const s of this.strings || []) if (s?.addr != null && typeof s.text === 'string' && s.text.length >= 2) literals.set(Number(s.addr), s.text);
+    let lastWriter = -1;
+    const all = Array.from(this.starts, (_, i) => i);
+    const done = await this.scan(0, all, () => ({}), (view, at, batch) => {
+      const fn = batch[view.getUint32(at, true)].function, tag = view.getUint8(at + 8);
+      const place = Number(view.getBigUint64(at + 16, true)), length = view.getUint32(at + 12, true);
+      if (tag === Tag.write) {
+        if (this.writes.count >= MAX_WRITES) { this.complete = false; return; }
+        if (fn !== lastWriter) { ++this.writers; lastWriter = fn; }
+        const to = this.writes.push(), out = this.writes.view;
+        out.setBigUint64(to, view.getBigUint64(at + 16, true), true);
+        out.setBigUint64(to + 8, view.getBigUint64(at + 24, true), true);
+        out.setUint32(to + 16, fn, true);
+        out.setUint32(to + 20, view.getUint32(at + 4, true), true);
+        out.setUint32(to + 24, length, true);
+        out.setUint32(to + 28, view.getUint8(at + 9) | view.getUint8(at + 10) << 8 | view.getUint8(at + 11) << 16 | view.getUint8(at + 32) << 24, true);
+        return;
+      }
+      if (tag === Tag.passed) {
+        const callee = indexOf.get(place - textVa);
+        if (callee === undefined) return;
+        if (passes.count >= MAX_PASSES) { this.complete = false; return; }
+        const address = view.getBigUint64(at + 24, true);
+        let root = address ? rootIds.get(address) : 0;
+        if (root === undefined) { root = this.rootAddresses.push(address) - 1; rootIds.set(address, root); }
+        const to = passes.push(), out = passes.view;
+        out.setUint32(to, this.rootRow(fn), true);
+        out.setUint32(to + 4, this.rootRow(callee), true);
+        out.setUint32(to + 8, root, true);
+        out.setUint32(to + 12, view.getUint8(at + 9) | view.getUint8(at + 32) << 8, true);
+        return;
+      }
+      if (this.refs.length + this.inlines.length + arguments_.length >= MAX_REFS) { this.complete = false; return; }
+      const inline = () => decoder.decode(new Uint8Array(view.buffer, at + 24, length));
+      if (tag === Tag.text) {
+        const text = literals.get(place);
+        if (text === undefined) return;
+        if (!this.addresses.has(place)) this.addresses.set(place, this.textId(text));
+        this.refs.push({ function:fn, address:place });
+      } else if (tag === Tag.inline) this.inlines.push({ function:fn, site:view.getUint32(at + 4, true), text:this.textId(inline()) });
+      else if (tag === Tag.object) {
+        const text = length ? inline() : literals.get(Number(view.getBigUint64(at + 24, true)));
+        // Two strings for one object: a reused buffer, not a name.
+        if (text !== undefined) objects.set(place, objects.has(place) && objects.get(place) !== text ? null : text);
+      } else if (tag === Tag.argument) arguments_.push({ function:fn, address:place });
+    });
+    if (!done) return false;
+    // libstdc++ keeps short text 16 bytes into the object, libc++ at its start.
+    for (const [place, text] of objects) if (text !== null) for (const address of [place, place - 16]) {
+      if (!this.addresses.has(address)) this.addresses.set(address, this.textId(text));
+    }
+    for (const ref of arguments_) if (this.addresses.has(ref.address)) this.refs.push(ref);
+    this.refs.sort((a, b) => a.function - b.function || a.address - b.address);
+    return this.resolve(passes) && this.match();
+  }
+
+  // Follow global pointers into the functions that receive them.
+  resolve(passes) {
+    const functions = this.rootRows.size, cells = this.roots = new Uint32Array(functions * PARAMETERS);
+    // A cell changes at most twice (unset, one object, several), so this ends.
+    // Stopping early kept PLAYER for a function that ENEMY reaches in 7 steps.
+    for (let changed = 1; changed;) {
+      changed = 0;
+      for (let from = 0; from < passes.count; from += PASS_BATCH) {
+        const count = Math.min(PASS_BATCH, passes.count - from);
+        const cellAt = 32 + count * PASS, bytes = cellAt + cells.byteLength;
+        const done = this.batch('member_rank', 'hex_member_rank', bytes, (run, buffer, ptr) => {
+          const data = new Uint32Array(buffer, ptr, 8), table = new Uint32Array(buffer, ptr + cellAt, cells.length);
+          data.fill(0);
+          data.set([count, functions]);
+          new Uint8Array(buffer, ptr + 32, count * PASS).set(passes.data.subarray(from * PASS, (from + count) * PASS));
+          table.set(cells);
+          const moved = run(ptr, bytes, 2);
+          if (moved < 0 || data[4] !== moved) return null;
+          if (moved) cells.set(table);
+          return { moved };
+        });
+        if (!done) return false;
+        changed += done.moved;
+      }
+    }
+    const { view, count } = this.writes;
+    for (let i = 0; i < count; ++i) {
+      const at = i * WRITE, parameter = view.getUint8(at + 31);
+      if (parameter && !view.getBigUint64(at + 8, true)) view.setBigUint64(at + 8, this.rootOf(view.getUint32(at + 16, true), parameter), true);
+    }
+    return true;
+  }
+  // REG-MEMBER-ROOT-ROWS (tests/member-label-scan.test.mjs): a table over all
+  // functions passed 8 MiB at 530,000 functions and stopped the overview.
+  rootRow(fn) {
+    let row = this.rootRows.get(fn);
+    if (row === undefined) { row = this.rootRows.size; this.rootRows.set(fn, row); }
+    return row;
+  }
+  rootOf(fn, parameter) {
+    const row = this.rootRows.get(fn);
+    return row === undefined ? 0n : this.rootAddresses[this.roots[row * PARAMETERS + parameter - 1]] ?? 0n;
+  }
+
+  // Which texts name which quantity.
+  match() {
+    const terms = QUANTITIES.flatMap((q, i) => q.words.map(word => ({ quantity:i, bytes:encoder.encode(word) })));
+    for (const q of QUANTITIES) this.labels.set(q.id, []);
+    for (let from = 0; from < this.texts.length;) {
+      const rows = [];
+      let size = terms.reduce((n, t) => n + t.bytes.length, 0), at = from;
+      for (; at < this.texts.length && rows.length < TEXT_BATCH; ++at) {
+        const text = this.texts[at];
+        if (text.length > 400) continue;
+        const bytes = encoder.encode(text);
+        if (rows.length && size + bytes.length > TEXT_BYTES) break;
+        rows.push({ id:at, bytes }); size += bytes.length;
+      }
+      from = at;
+      if (!rows.length) continue;
+      const capacity = rows.length * 4, blobAt = 32 + terms.length * 12 + rows.length * 8;
+      // The rows of 12 bytes need padding only through the blob, never inside.
+      const outAt = blobAt + ((size + 7) & ~7), total = outAt + capacity * HIT;
+      const hits = this.batch('member_rank', 'hex_member_rank', total, (run, buffer, ptr) => {
+        const data = new Uint32Array(buffer, ptr, blobAt / 4), blob = new Uint8Array(buffer, ptr + blobAt, size);
+        data.fill(0, 0, 8);
+        data.set([rows.length, terms.length, size, capacity]);
+        let to = 0, cell = 8;
+        for (const t of terms) { data.set([to, t.bytes.length, t.quantity], cell); cell += 3; blob.set(t.bytes, to); to += t.bytes.length; }
+        for (const t of rows) { data.set([to, t.bytes.length], cell); cell += 2; blob.set(t.bytes, to); to += t.bytes.length; }
+        const count = run(ptr, total, 0);
+        if (count < 0 || count > capacity || data[4] !== count) return null;
+        return new DataView(buffer.slice(ptr + outAt, ptr + outAt + count * HIT));
+      });
+      if (!hits) return false;
+      for (let i = 0; i < hits.byteLength; i += HIT) this.labels.get(QUANTITIES[hits.getUint32(i + 4, true)].id)?.push({
+        text:rows[hits.getUint32(i, true)].id, weight:hits.getFloat32(i + 8, true), item:hits.getInt8(i + 12),
+        integer:hits.getInt8(i + 13), real:hits.getInt8(i + 14), key:hits.getUint8(i + 15),
+      });
+    }
+    return true;
+  }
+
+  /** Functions that change a field standing next to a label of the quantity. */
+  async rank(quantities) {
+    const labels = new Map();
+    for (const id of quantities) for (const label of this.labels.get(id) ?? []) {
+      if (!labels.has(label.text)) labels.set(label.text, label);
+    }
+    if (!labels.size) return [];
+    const chosen = new Set();
+    const label = address => labels.get(this.addresses.get(address) ?? -1);
+    for (const ref of this.refs) if (label(ref.address)) chosen.add(ref.function);
+    for (const t of this.inlines) if (labels.has(t.text)) chosen.add(t.function);
+    let list = [...chosen].sort((a, b) => a - b);
+    if (list.length > MAX_LABEL_FUNCTIONS) { this.complete = false; list = list.slice(0, MAX_LABEL_FUNCTIONS); }
+    const refsOf = new Map(list.map(fn => [fn, /** @type {{addresses:number[], inlines:any[]}} */ ({ addresses:[], inlines:[] })]));
+    for (const ref of this.refs) refsOf.get(ref.function)?.addresses.push(ref.address);
+    for (const t of this.inlines) refsOf.get(t.function)?.inlines.push(t);
+    const binds = new Rows(BIND);
+    const done = await this.scan(1, list, batch => {
+      const addresses = new Set(), inlines = [];
+      batch.forEach((f, i) => {
+        const own = refsOf.get(f.function);
+        for (const address of own?.addresses ?? []) addresses.add(address);
+        for (const t of own?.inlines ?? []) inlines.push({ function:i, site:t.site, label:labels.get(t.text) });
+      });
+      return { texts:[...addresses].sort((a, b) => a - b).map(address => ({ address, label:label(address) })), inlines };
+    }, (view, at, batch) => {
+      if (binds.count >= MAX_TOTAL_BINDS) { this.complete = false; return; }
+      const to = binds.push();
+      binds.data.set(new Uint8Array(view.buffer, at, BIND), to);
+      const fn = batch[view.getUint32(at, true)].function, parameter = view.getUint8(at + 15);
+      binds.view.setUint32(to, fn, true);
+      if (!view.getUint8(at + 14) && parameter && !view.getBigUint64(at + 24, true))
+        binds.view.setBigUint64(to + 24, this.rootOf(fn, parameter), true);
+    });
+    if (!done) return null;
+    if (!binds.count) return [];
+    const { writes, counts } = this, capacity = this.writers + list.length;
+    const bindAt = 32 + writes.count * WRITE, crowdAt = bindAt + binds.count * BIND, outAt = crowdAt + binds.count * 8;
+    const bytes = outAt + capacity * RESULT + OFFSETS * 4 + binds.count * 8;
+    const rows = this.batch('member_rank', 'hex_member_rank', bytes, (run, buffer, ptr) => {
+      const data = new Uint32Array(buffer, ptr, 8);
+      data.fill(0);
+      data.set([writes.count, binds.count, capacity]);
+      new Uint8Array(buffer, ptr + 32, bindAt - 32).set(writes.bytes());
+      new Uint8Array(buffer, ptr + bindAt, crowdAt - bindAt).set(binds.bytes());
+      new Uint32Array(buffer, ptr + outAt + capacity * RESULT, OFFSETS).set(counts);
+      const count = run(ptr, bytes, 1);
+      if (count < 0 || count > capacity || data[4] !== count) return null;
+      return new DataView(buffer.slice(ptr + outAt, ptr + outAt + count * RESULT));
+    });
+    if (!rows) return null;
+    const out = [];
+    for (let i = 0; i < rows.byteLength; i += RESULT) {
+      const start = this.starts[rows.getUint32(i + 8, true)], bind = rows.getUint32(i + 16, true) * BIND;
+      out.push(Object.freeze({
+        addr:this.address(start), site:this.address(start + rows.getUint32(i + 12, true) * 4), points:rows.getFloat64(i, true),
+        label:this.texts[binds.view.getUint32(bind + 4, true)], keyed:rows.getUint32(i + 20, true) === 1,
+        reader:this.address(this.starts[binds.view.getUint32(bind, true)]),
+      }));
+    }
+    return out;
+  }
+}
+
+/**
+ * The question-independent half of the evidence, or null when the input has no
+ * code to scan or the (manual) engine is unavailable. `rank()` answers one
+ * question from it.
+ */
+export async function collectFieldLabels(input) {
+  const index = new MemberLabelIndex(input);
+  return index.usable && await index.build() ? index : null;
+}
