@@ -110,7 +110,10 @@ export async function probeFunction(app, addr, { trace, arity = null, signal = n
       rows.push({ args, stop: stopKind(obs), out: stopKind(obs) === 'return' ? asReturnInt(obs.returnValue) : null, writes, error: null });
     } catch (error) {
       if (signal?.aborted || error?.name === 'AbortError') break;
-      rows.push({ args, stop: 'error', out: null, writes: 0, error: String(error?.code || error?.message || error).slice(0, 80) });
+      // REG-RUNTIME-STOP-CODE (tests/io-probe.test.mjs): fib(100) can hit
+      // the trace deadline before the step limit. Both report a timeout.
+      const stop = error?.code === 'timeout' ? 'timeout' : 'error';
+      rows.push({ args, stop, out: null, writes: 0, error: String(error?.code || error?.message || error).slice(0, 80) });
     }
   }
   return { rows, arity: vectors[0].length };

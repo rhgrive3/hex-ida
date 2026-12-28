@@ -1,6 +1,6 @@
 // Narrow imports instead of the js/binary/index.js barrel, which statically
 // pulls in every format parser; source-loaders.js imports the one needed.
-import { asByteSource } from '../binary/source.js';
+import { asByteSource, ByteSourceRangeError } from '../binary/source.js';
 import { detectBinary } from '../binary/detect.js';
 import { openBinarySource } from '../binary/source-loaders.js';
 import { parseMachOSource } from '../binary/macho-source-cache.js';
@@ -18,7 +18,7 @@ import { analyzeSemanticFunction } from '../analysis/semantic-function.js';
 import { resolveMachOPointer } from '../binary/macho-dyld.js';
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { searchWorkerNumbers, wasmScanWorkerStrings } from '../core/hex-engine-bridge.js';
-import { scanUtf16Buffer } from '../binary/strings.js';
+import { interpreterFilter, programStringWindow, scanUtf16Buffer } from '../binary/strings.js';
 
 const ROW_BYTES = 4;
 const CHUNK_ROWS = 1024;
@@ -707,9 +707,38 @@ function emptyProgramScan(regionId = null) {
     __transfer: [callFrom.buffer, callTo.buffer, refFrom.buffer, refTo.buffer, refKind.buffer, kinds.buffer] };
 }
 
+// REG-INDEX-PAGE-IO (tests/wasm-worker-strings.test.mjs): 100 bytes
+// returned for a 64 KiB page invalidates this window. End this region
+// without crediting any rejected bytes, leaving later regions reachable.
+async function readStringBlock(offset, length, signal) {
+  try {
+    return await readFileRange(offset, length, signal);
+  } catch (error) {
+    if (signal.aborted || !(error instanceof ByteSourceRangeError && error.shortRead)) throw error;
+    return new Uint8Array(0);
+  }
+}
+
 async function scanStrings(msg, signal) {
   const region = regions.get(msg.regionId);
   if (!region) throw new Error('Unknown region.');
+  // REG-ELF-LOAD-STRINGS: decode the bounded alias sample with the actual
+  // worker, independently of the outer limit, page and progress stream.
+  const decodePrefix = async bytes => (await scanStringRegion(
+    { min: msg.min, utf16: false, autoWasm: msg.autoWasm, limit: bytes.length },
+    signal, { vmAddr: 0n, size: bytes.length }, () => bytes, () => {},
+  )).results;
+  const filter = region.stringMetadataRanges ? await interpreterFilter(region, decodePrefix) : null;
+  const read = async (off, size) => {
+    const offset = BigInt(region.fileOffset) + off;
+    const bytes = await readStringBlock(offset, size, signal);
+    return region.stringMetadataRanges ? programStringWindow(region, offset, bytes) : bytes;
+  };
+  return scanStringRegion(msg, signal, region, read, (done, all, hits) =>
+    self.postMessage({ t:'scanProgress', requestId:msg.id, epoch:msg.epoch, done, all, hits }), filter);
+}
+
+async function scanStringRegion(msg, signal, region, read, progress, filter = null) {
   const minLength = Math.max(2, Number(msg.min) || 4);
   const cap = Math.min(Math.max(1, Number(msg.limit) || STRINGS_LIMIT), STRINGS_LIMIT);
   const regionBytes = regionSize(region.size);
@@ -717,15 +746,16 @@ async function scanStrings(msg, signal) {
   const native = typeof wasmScanWorkerStrings === 'function' && await wasmScanWorkerStrings({
     pageStart:msg.pageStart, pageSize:msg.pageSize, partialInput:total < regionBytes,
     platform:true, vmAddr:BigInt(region.vmAddr), total, blockSize:SCAN_BLOCK, min:minLength, cap, utf16:msg.utf16 ?? 'both',
-    read:(off, size) => readFileRange(BigInt(region.fileOffset) + off, size, signal),
+    read, filter,
     cancelled:() => signal.aborted,
-    progress:(done, hits) => self.postMessage({ t:'scanProgress', requestId:msg.id, epoch:msg.epoch, done, all:exactExternalInteger(total), hits }),
+    progress:(done, hits) => progress(done, exactExternalInteger(total), hits),
     yieldTask:() => Promise.resolve(),
   });
   if (native) return native.cancelled ? native : {
     results:native.results, cancelled:false, capped:native.capped,
-    ...(native.pageStart != null ? { pageStart:native.pageStart } : {}),
-    truncationReason:native.capped ? 'result-limit' : total < regionBytes ? 'input-budget' : null,
+    ...(native.pageStart != null ? { pageStart:native.pageStart, scanLimitBytes:native.scanLimitBytes } : {}),
+    truncationReason:native.capped ? 'result-limit' : native.scannedBytes < (native.scanLimitBytes ?? total)
+      ? 'backend-partial' : total < regionBytes ? 'input-budget' : null,
     scannedBytes:native.scannedBytes, complete:BigInt(native.scannedBytes) >= regionBytes && !native.capped,
   };
   if (msg.autoWasm) throw new Error('AUTO_WASM_REQUIRED: strings');
@@ -738,7 +768,7 @@ async function scanStrings(msg, signal) {
       const text = decoder.decode(runBuf.subarray(0, runLen)).replace(/\t/g, '\\t').replace(/\n/g, '\\n');
       const entry = { addr: BigInt(region.vmAddr) + runStart, offset: exactExternalInteger(runStart), text, byteLength };
       if (runDropped > 0) entry.truncated = true;
-      out.push(entry);
+      if (!filter?.exclude(runStart, byteLength, false)) out.push(entry);
     }
     runStart = null;
     runLen = 0;
@@ -749,7 +779,7 @@ async function scanStrings(msg, signal) {
   while (pos < total && out.length <= cap) {
     if (signal.aborted) return { results: out.slice(0, cap), cancelled: true, capped: false, scannedBytes: exactExternalInteger(pos), complete: false };
     const want = chunkLength(total - pos, SCAN_BLOCK);
-    const block = await readFileRange(BigInt(region.fileOffset) + pos, want, signal);
+    const block = await read(pos, want);
     if (!block.length) break;
     let buffer = block, base = pos;
     if (carry.length) {
@@ -782,11 +812,13 @@ async function scanStrings(msg, signal) {
     }
     if (blockRunStart >= 0 && runChars >= minLength) utf8Ranges.push([blockRunStart, i]);
     if (typeof scanUtf16Buffer === 'function' && msg.utf16 !== false && out.length <= cap && i >= 4) {
+      const active = filter && base < filter.end && base + BigInt(i) > filter.start ? filter : null;
       const u16 = scanUtf16Buffer(buffer.subarray(0, i), {
         minLength, maxLength: MAX_STRING_CHARS, limit: cap + 1 - out.length,
-        utf16: msg.utf16 ?? 'both', excludeRanges: utf8Ranges,
+        utf16: msg.utf16 ?? 'both', excludeRanges: utf8Ranges, interpreter: active, base,
       });
       for (const hit of u16) {
+        if (out.length > cap) break;
         const text = hit.text.replace(/\t/g, '\\t').replace(/\r/g, '\\r').replace(/\n/g, '\\n');
         out.push({ addr: BigInt(region.vmAddr) + base + BigInt(hit.offset), offset: exactExternalInteger(base + BigInt(hit.offset)), text, byteLength: hit.byteLength, encoding: hit.encoding });
       }
@@ -798,14 +830,14 @@ async function scanStrings(msg, signal) {
     carry = i < buffer.length ? buffer.slice(i) : new Uint8Array(0);
     carryAt = base + BigInt(i);
     pos += BigInt(block.length);
-    self.postMessage({ t: 'scanProgress', requestId: msg.id, epoch: msg.epoch, done: exactExternalInteger(pos), all: exactExternalInteger(total), hits: out.length });
+    progress(exactExternalInteger(pos), exactExternalInteger(total), out.length);
     await Promise.resolve();
   }
-  flush();
+  if (pos >= total) flush();
   const isCapped = out.length > cap;
   return {
     results: out.slice(0, cap), cancelled: false, capped: isCapped,
-    truncationReason: isCapped ? 'result-limit' : (total < regionBytes ? 'input-budget' : null),
+    truncationReason: isCapped ? 'result-limit' : pos < total ? 'backend-partial' : total < regionBytes ? 'input-budget' : null,
     scannedBytes: exactExternalInteger(pos), complete: pos >= regionBytes && !isCapped,
   };
 }

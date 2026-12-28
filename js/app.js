@@ -5,7 +5,7 @@
  * store・worker・ビューアと、画面の枠（タイトルバー、ツールバー、状態表示）、
  * それに panels.js のシート群をつなぐ。
  */
-import { fileBackedRegionForAddress, isUnmappedFileRegion, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
+import { fileBackedRegionForAddress, isStringCandidate, isUnmappedFileRegion, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
 import { Store, loadPrefs, savePrefs } from './state.js';
 import { initHexEngineWasmAsync, getHexEngineStatus } from './core/hex-engine-bridge.js';
 void initHexEngineWasmAsync();
@@ -104,6 +104,10 @@ const FUNCTION_DISCOVERY_GLOBAL_CAP = 400_000;
 const APP_THEMES = ['system', 'light', 'dark'];
 const APP_TEXT_SIZES = ['s', 'm', 'l', 'xl'];
 const APP_NOTE_STYLES = ['ja', 'pseudo', 'both'];
+const RAW_ARCHITECTURES = new Map([['arm64', 'ARM64'], ['x86_64', 'x86-64'], ['riscv64', 'RISC-V 64']]);
+function isRawFile(info) {
+  return info?.format === 'Raw binary' && info.raw?.id === 'raw' && !info.slices?.length && !info.truncated;
+}
 
 // Recognition coverage budgets are analysis authority (#5447): only a
 // primitive finite number may set them. Structured/junk values fall back to
@@ -295,9 +299,11 @@ export async function ensureRecognitionState(app, options = {}) {
 function displayLineCount(app, total) {
   const words = app.viewer.wordsPerLine || 1;
   const lines = typeof total === 'bigint' ? (total + BigInt(words - 1)) / BigInt(words) : Math.ceil(total / words);
-  if (app._statusPrefix && app._displayWords !== words) {
+  // Variable-width instructions arrive after the first (empty) frame.
+  if (app._statusPrefix && (app._displayWords !== words || app._displayLines !== lines)) {
     app.dom.stLeft.textContent = app._statusPrefix + t('status.rows', { n: lines.toLocaleString() });
     app._displayWords = words;
+    app._displayLines = lines;
   }
   return lines;
 }
@@ -814,6 +820,7 @@ export class App {
 
   dispose() {
     this._lifecycleController?.abort('app-disposed');
+    this._fileErrorController?.abort();
     this._openSequence = (this._openSequence || 0) + 1;
     this.store?.set?.({ fileLoading: false });
     this.dom?.app?.classList?.remove?.('is-file-loading');
@@ -885,7 +892,10 @@ export class App {
       if (!this.store.get('currentRegion')) return;
       e.preventDefault(); showJump(this); return;
     }
-    if (target?.closest?.('button, a, [role="button"], [role="tab"]')) return;
+    // REG-DEVICE-WARNING (tests/ui/pseudocode-layout.browser.mjs): with
+    // an instruction selected, Enter and Space belong to the disclosure
+    // and paging keys must scroll its diagnostics instead of the listing.
+    if (target?.closest?.('button, a, [role="button"], [role="tab"], .integrity-banner-body')) return;
     if (!meta && !e.altKey && e.key === '?') { e.preventDefault(); showHelp(this); return; }
     if (!this.store.get('currentRegion')) return;
     // Viewer shortcuts must not consume native button activation or scroll
@@ -1112,54 +1122,84 @@ export class App {
         const text = String(item || '').trim();
         if (!text || seen.has(text)) continue;
         seen.add(text);
-        warnings.push(plainWarningText(text));
+        warnings.push(text);
       }
     }
-    if (!info || (!truncated && warnings.length === 0)) {
+    const raw = isRawFile(info);
+    // REG-WARNING-READ (design-refresh.browser): rendering again rebuilt
+    // a dismissed banner. Match the original diagnostics, not translations.
+    // The hash may still be pending at first paint. Scope any fallback to
+    // this open file and do not suppress a different slice or new warnings.
+    const hash = this.backend?.contentHash;
+    const key = JSON.stringify([truncated, [...warnings].sort()]);
+    const read = this._dismissedIntegrity;
+    if (read && read.info !== info) this._dismissedIntegrity = null;
+    const dismissed = read && read.info === info && read.slice === slice && read.key === key
+      && (!read.hash || !hash || read.hash === hash);
+    if (!info || (!raw && (dismissed || (!truncated && warnings.length === 0)))) {
       banner.hidden = true;
       banner.textContent = '';
       return;
     }
     banner.textContent = '';
+    const bannerTitle = truncated ? t('err.truncatedBannerTitle') : t('err.warningBannerTitle');
+    const detail = [truncated && t('err.truncatedBannerDetail'), ...warnings.map(w => plainWarningText(w))].filter(Boolean).join(' / ');
     const doc = banner.ownerDocument || (typeof document !== 'undefined' ? document : null);
     if (doc && typeof doc.createElement === 'function') {
-      const body = doc.createElement('div');
-      body.className = 'integrity-banner-body';
-      const bannerTitle = truncated ? t('err.truncatedBannerTitle') : t('err.warningBannerTitle');
-      const bannerDetail = truncated
-        ? (warnings.length ? `${t('err.truncatedBannerDetail')} (${warnings.slice(0, 2).join(' / ')})` : t('err.truncatedBannerDetail'))
-        : warnings.slice(0, 2).join(' / ');
-      const title = doc.createElement('strong');
-      title.textContent = bannerTitle;
-      const detail = doc.createElement('span');
-      detail.textContent = bannerDetail;
-      body.append(title, ' — ', detail);
-      // One line by default (it used to take ~100px on phones); tap to read all.
-      body.setAttribute('role', 'button');
-      body.tabIndex = 0;
-      body.setAttribute('aria-expanded', 'false');
-      const toggleExpanded = () => {
-        const expanded = !banner.classList.contains('expanded');
-        banner.classList.toggle('expanded', expanded);
-        body.setAttribute('aria-expanded', String(expanded));
-      };
-      body.addEventListener('click', toggleExpanded);
-      body.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault?.(); toggleExpanded(); }
-      });
+      // REG-DEVICE-WARNING (tests/ui/design-refresh.browser.mjs): the
+      // bainary-test signature swallowed the fixup warning at 320px.
+      // Keep the limits visible and every diagnostic available on demand.
+      const disclosure = doc.createElement('details');
+      disclosure.className = 'integrity-banner-body';
+      const summary = doc.createElement('summary');
+      const labels = [];
+      if (truncated) labels.push(pick('破損または不完全なファイル', 'Damaged or truncated file'));
+      let others = 0;
+      for (const warning of warnings) {
+        const label = plainWarningText(warning, true);
+        if (!label) others++;
+        else if (!labels.includes(label)) labels.push(label);
+      }
+      if (labels.length) {
+        summary.className = 'integrity-limits';
+        summary.textContent = labels.join(' · ') + (others ? ` +${others}` : '');
+      } else summary.textContent = warnings.length === 1 ? detail : `${bannerTitle} (${warnings.length})`;
+      const explanation = doc.createElement('div');
+      explanation.className = 'integrity-banner-detail';
+      explanation.tabIndex = 0;
+      explanation.textContent = `${bannerTitle} — ${detail}`;
+      disclosure.append(summary, explanation);
       const closeBtn = doc.createElement('button');
       closeBtn.type = 'button';
       closeBtn.className = 'integrity-banner-close';
       closeBtn.setAttribute('aria-label', pick('閉じる', 'Dismiss'));
       closeBtn.textContent = '×';
-      closeBtn.addEventListener('click', () => { banner.hidden = true; });
-      banner.append(body, closeBtn);
+      if (raw) {
+        // REG-DEVICE-RAW (workbench-columns.browser): the phone hides the
+        // address bar. Keep the choice visible even after dismissing warnings.
+        const select = doc.createElement('select');
+        select.id = 'raw-architecture';
+        select.setAttribute('aria-label', pick('逆アセンブル用のCPUを選択', 'Choose architecture for disassembly'));
+        for (const [id, label] of [['unknown', pick('CPUを選択', 'Choose CPU')], ...RAW_ARCHITECTURES]) {
+          const option = doc.createElement('option');
+          option.value = id;
+          option.textContent = label;
+          select.append(option);
+        }
+        select.value = info.raw.capability?.architecture || 'unknown';
+        select.addEventListener('change', () => {
+          if (info === this.store.get('fileInfo')) this.setRawArchitecture(select.value);
+        });
+        banner.append(select);
+      }
+      closeBtn.addEventListener('click', () => {
+        this._dismissedIntegrity = { info, slice, hash: this.backend?.contentHash, key };
+        if (raw) { disclosure.remove(); closeBtn.remove(); }
+        else banner.hidden = true;
+      });
+      if (!dismissed && (truncated || warnings.length)) banner.append(disclosure, closeBtn);
     } else {
-      const bannerTitle = truncated ? t('err.truncatedBannerTitle') : t('err.warningBannerTitle');
-      const bannerDetail = truncated
-        ? (warnings.length ? `${t('err.truncatedBannerDetail')} (${warnings.slice(0, 2).join(' / ')})` : t('err.truncatedBannerDetail'))
-        : warnings.slice(0, 2).join(' / ');
-      banner.textContent = `${bannerTitle} — ${bannerDetail}`;
+      banner.textContent = `${bannerTitle} — ${detail}`;
     }
     banner.hidden = false;
   }
@@ -1219,7 +1259,7 @@ export class App {
         ? this.viewer.totalRowsBig
         : this.viewer.totalRows;
       this._statusPrefix =
-        (this.store.get('canDisassemble') ? (arch || 'code') : (arch || t('status.data'))) + ' · ' +
+        (this.store.get('canDisassemble') ? (arch || 'code') : (archText || t('status.data'))) + ' · ' +
         sizeText(region.size) + ' · ';
       this._displayWords = 0;
       displayLineCount(this, totalDisplay);
@@ -1595,6 +1635,7 @@ export class App {
       if (this.functionsBusyEpoch === epoch && this.functionsBusy === fnControl.promise) {
         this.functionsBusy = null;
         this.functionsBusyEpoch = -1;
+        this.store?.set?.({ functionDiscoveryBusy: false });
       }
     };
     fnController.signal.addEventListener('abort', onFnProducerAbort, { once: true });
@@ -1661,10 +1702,15 @@ export class App {
       fnControl.settled=true;
       fnController.signal.removeEventListener('abort', onFnProducerAbort);
       if(this._functionsBusyControl===fnControl)this._functionsBusyControl=null;
-      if(this.functionsBusyEpoch===epoch&&this.functionsBusy===fnControl.promise){this.functionsBusy=null;this.functionsBusyEpoch=-1;}
+      if(this.functionsBusyEpoch===epoch&&this.functionsBusy===fnControl.promise){
+        this.functionsBusy=null;
+        this.functionsBusyEpoch=-1;
+        this.store?.set?.({ functionDiscoveryBusy: false });
+      }
     });
     fnControl.promise.catch(()=>{});
     this.functionsBusy=fnControl.promise;
+    this.store?.set?.({ functionDiscoveryBusy: true });
     return waitForAppProducer(fnControl, signal);
   }
 
@@ -2008,10 +2054,10 @@ export class App {
       return 2; // general __const comes last
     };
     const targets = regions.filter((r) => r.size > 0n &&
-      (r.cstrings || /string|cstring|objc_methname|objc_method|objc_classname|objc_class|oslogstring|const|ustring|swift5_reflstr/i.test(r.section || '')))
+      isStringCandidate(r))
       .sort((a, b) => priority(a) - priority(b));
     const current = this.store.get('currentRegion');
-    if (!targets.length && current && current.size > 0n) targets.push(current);
+    if (!targets.length && current && !current.stringMetadata && current.size > 0n) targets.push(current);
     return targets;
   }
 
@@ -3501,7 +3547,9 @@ export class App {
       format: info?.format || this.backend?.formatId || null,
       sliceIndex,
       uuid: meta.uuid || null,
-      architecture: this.store.get('architecture') || meta.architecture || meta.cpu || null,
+      // REG-DEVICE-RAW: the selected decoder is a view preference. A new
+      // session always opens the same raw bytes under the unknown-CPU key.
+      architecture: isRawFile(info) ? 'unknown' : this.store.get('architecture') || meta.architecture || meta.cpu || null,
     };
   }
 
@@ -3617,6 +3665,7 @@ export class App {
       lastFunction: currentFn,
       lastRegionId: currentRegion?.id ?? null,
       displayMode: this.store.get('displayMode') || null,
+      ...(isRawFile(this.store.get('fileInfo')) ? { rawArchitecture: this.store.get('architecture') } : {}),
       routePath,
       history: (this.navigation?.entries || []).slice(-100),
       historyIndex: Number.isSafeInteger(this.navigation?.index) ? this.navigation.index : -1,
@@ -3639,7 +3688,7 @@ export class App {
     };
   }
 
-  _applyDeltaRecord(record, { restoreNavigation = true, mergeExisting = false } = {}) {
+  _applyDeltaRecord(record, { restoreNavigation = true, mergeExisting = false, replaceRawChoice = false } = {}) {
     if (!record || typeof record !== 'object' || !record.delta) return false;
     this._applyingDelta = true;
     try {
@@ -3757,7 +3806,15 @@ export class App {
         }
       }
 
-      if (resume.displayMode === 'asm' || resume.displayMode === 'hex') {
+      const rawFile = this.store.get('fileInfo');
+      const hasRawChoice = isRawFile(rawFile) && rawFile.raw.capability != null;
+      // REG-DEVICE-RAW-IDENTITY: an automatic load is already keyed by the
+      // current bytes. An import must prove a match even on a fresh file.
+      const applyRawChoice = mergeExisting ? !hasRawChoice : replaceRawChoice;
+      if (isRawFile(rawFile) && applyRawChoice &&
+          (resume.rawArchitecture === 'unknown' || RAW_ARCHITECTURES.has(resume.rawArchitecture))) {
+        this.setRawArchitecture(resume.rawArchitecture, { mode: resume.displayMode });
+      } else if (!hasRawChoice && (resume.displayMode === 'asm' || resume.displayMode === 'hex')) {
         if (resume.displayMode === 'hex' || this.store.get('canDisassemble')) {
           this.setMode(resume.displayMode);
         }
@@ -3888,14 +3945,18 @@ export class App {
     if (this._isDeltaReady()) return this.lastDeltaRestore;
     const deltaKey = this._currentDeltaKey();
     if (!deltaKey) return null;
-    let record = null;
+    let saveRawChoice = false;
     try {
-      record = await this.deltaSession.load(deltaKey);
+      const record = await this.deltaSession.load(deltaKey);
       if (epoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex || this._isDeltaReady()) return null;
       // PR #10214 (tests/audit-review-bugfixes.test.mjs): an ambiguous
       // legacy patch set can coexist with a usable fallback. Finish loading
       // once, but warn before editing and keep pagehide from overwriting it.
       if (this.deltaSession.isSaveBlocked?.(deltaKey)) this._reportRestoreError({ code: 'DELTA_RESTORE_BLOCKED' });
+      // Before applying the saved view, only a manual choice can have set
+      // this capability. Its initial save was deferred until the load ended.
+      const info = this.store.get('fileInfo');
+      saveRawChoice = isRawFile(info) && info.raw.capability != null;
       if (!record) return null;
       this._applyDeltaRecord(record, { restoreNavigation: true, mergeExisting: true });
       const restoreInfo = {
@@ -3919,13 +3980,45 @@ export class App {
       if (epoch === this.backend.gen && this.store.get('sliceIndex') === sliceIndex) {
         this._deltaReadyEpoch = epoch;
         this._deltaReadySlice = sliceIndex;
+        if (saveRawChoice) this.scheduleDeltaSave();
       }
     }
   }
 
+  async _resolveRawDeltaHash(info) {
+    const epoch = this.backend.gen;
+    const sequence = this._openSequence;
+    let hash;
+    try {
+      const id = await this.backend.ensureBinaryId({ priority: 'current' });
+      hash = id?.replace(/^bin_sha256_/, '');
+    } catch {
+      throw new Error('binary-id-unavailable');
+    }
+    if (epoch !== this.backend.gen || sequence !== this._openSequence || info !== this.store.get('fileInfo')) {
+      throw new Error('stale-file');
+    }
+    if (!/^[a-f0-9]{64}$/.test(hash || '')) throw new Error('binary-id-unavailable');
+    return hash;
+  }
+
   exportDeltaJson() {
-    if (!this.store.get('fileInfo')) throw new Error('open-file-first');
+    const info = this.store.get('fileInfo');
+    if (!info) throw new Error('open-file-first');
     const record = this._captureDeltaRecord();
+    // REG-DEVICE-RAW-EXPORT: snapshot the choice at export time, but never
+    // serialize it without the digest of the file that supplied those bytes.
+    if (isRawFile(info) && !/^[a-f0-9]{64}$/.test(record.fingerprint.sha256 || '')) {
+      return this._resolveRawDeltaHash(info).then(hash => {
+        record.fingerprint.sha256 = hash;
+        record.fingerprint.prefix = hash.slice(0, 16);
+        return this._serializeDeltaExport(record);
+      });
+    }
+    return this._serializeDeltaExport(record);
+  }
+
+  _serializeDeltaExport(record) {
     const json = serializeDeltaJson(record);
     const clean = String(record.fingerprint?.name || 'analysis')
       .replace(/[^a-z0-9._-]+/gi, '_')
@@ -3939,8 +4032,21 @@ export class App {
   }
 
   async importDeltaJson(text, { allowMismatch = false, confirmReplace = null } = {}) {
-    if (!this.store.get('fileInfo')) throw new Error('open-file-first');
-    const expectedSha256 = this._currentDeltaFingerprint()?.sha256 || null;
+    const info = this.store.get('fileInfo');
+    if (!info) throw new Error('open-file-first');
+    let expectedSha256 = this._currentDeltaFingerprint()?.sha256 || null;
+    if (isRawFile(info)) {
+      if (!expectedSha256) {
+        try {
+          expectedSha256 = await this._resolveRawDeltaHash(info);
+        } catch (error) {
+          return { ok: false, hashMismatch: false, error: error.message, savedCount: 0 };
+        }
+      }
+      if (!/^[a-f0-9]{64}$/.test(expectedSha256 || '')) {
+        return { ok: false, hashMismatch: false, error: 'binary-id-unavailable', savedCount: 0 };
+      }
+    }
     const parsed = parseDeltaJson(text, expectedSha256);
     if (!parsed.ok) {
       return { ok: false, hashMismatch: false, error: parsed.error, savedCount: 0 };
@@ -3960,7 +4066,27 @@ export class App {
     const epoch = this.backend.gen;
     const slice = this.store.get('sliceIndex');
     const notes = this.notes;
-    if (!notes?.id || notes === EMPTY_NOTES) return { ok: false, error: 'notes-unavailable' };
+    // REG-DEVICE-RAW-IMPORT (workbench-columns.browser): only an explicit
+    // import for these bytes may override a choice made while loading.
+    const replaceRawChoice = Boolean(expectedSha256 && parsed.record.fingerprint?.sha256 === expectedSha256);
+    const imported = {
+      ok: true,
+      hashMismatch: parsed.hashMismatch,
+      error: null,
+      record: parsed.record,
+      savedCount: parsed.record.savedCount,
+    };
+    if (!notes?.id || notes === EMPTY_NOTES) {
+      // REG-DEVICE-RAW-IDENTITY (tests/wave5-app-panels-provenance.test.mjs):
+      // a decoder-only export can be opened before notes attach. Change
+      // only the view, leaving pending edits, readiness and history intact.
+      const resume = parsed.record.resume;
+      if (!isRawFile(info) || !resume.rawArchitecture || parsed.record.savedCount !== 0) {
+        return { ok: false, error: 'notes-unavailable' };
+      }
+      if (replaceRawChoice) this.setRawArchitecture(resume.rawArchitecture, { mode: resume.displayMode });
+      return imported;
+    }
     // #2622 (tests/issue-2622-startup-module-graph.mjs): load the preview
     // only on import. A file switch while loading must invalidate the request.
     const { deltaReplacementSummary } = await import('./cache/delta-replacement.js');
@@ -3980,7 +4106,7 @@ export class App {
         return { ok: false, error: 'delta-preview-changed' };
       }
     }
-    if (!this._applyDeltaRecord(parsed.record, { restoreNavigation: true })) {
+    if (!this._applyDeltaRecord(parsed.record, { restoreNavigation: true, replaceRawChoice })) {
       return { ok: false, error: notes.lastSaveError?.code || 'STORAGE_ERROR' };
     }
     this._deltaReadyEpoch = epoch;
@@ -3993,13 +4119,7 @@ export class App {
     this.viewer?.setSymbols?.(this.symbols);
     this.syncSymbolsStore();
     this.updateChrome?.();
-    return {
-      ok: true,
-      hashMismatch: parsed.hashMismatch,
-      error: null,
-      record: parsed.record,
-      savedCount: parsed.record.savedCount,
-    };
+    return imported;
   }
 
   async resetDeltaSession() {
@@ -4063,8 +4183,13 @@ export class App {
     if (!file || this._lifecycleController?.signal?.aborted) return;
     void this.flushDeltaSave();
     void this.persistAnalysisSession();
+    // REG-OPEN-FEEDBACK: only dismiss errors tied to the previous file
+    // attempt. An unrelated confirmation can still be awaiting a decision.
+    this._fileErrorController?.abort();
+    this._fileErrorController = new AbortController();
+    const { signal } = this._fileErrorController;
     const fileSize = Number(file.size);
-    if (!Number.isFinite(fileSize) || fileSize <= 0) { alertDialog(t('err.emptyTitle'), t('err.emptyText')); return; }
+    if (!Number.isFinite(fileSize) || fileSize <= 0) { alertDialog(t('err.emptyTitle'), t('err.emptyText'), { signal }); return; }
     const sampleOpen = !!(opts && opts.sample);
     const restoredOpen = !!(opts && opts.restored);
     this.workspace?.autosave({ immediate: true });
@@ -4083,7 +4208,7 @@ export class App {
       try { info = await this.backend.open(file); }
       catch (err) {
         if (openSeq !== this._openSequence || this._lifecycleController?.signal?.aborted || (err && (err.stale || err.code === 'BACKEND_DISPOSED'))) return;
-        alertDialog(t('err.openTitle'), friendly(err.message));
+        alertDialog(t('err.openTitle'), friendly(err.message), { signal });
         return;
       }
       if (openSeq !== this._openSequence || this._lifecycleController?.signal?.aborted) return;
@@ -4180,7 +4305,7 @@ export class App {
     }).catch(() => false);
     if (info.warnings && info.warnings.length) toast(friendlyWarning(info.warnings[0]));
     const slice=this.currentSlice();
-    if (slice && slice.info && slice.info.encrypted) alertDialog(t('err.encryptedTitle'),t('err.encryptedText'));
+    if (slice && slice.info && slice.info.encrypted) alertDialog(t('err.encryptedTitle'),t('err.encryptedText'), { signal });
     if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
       document.dispatchEvent(new CustomEvent('hex:file-opened',{detail:{name:info.name,sample:this.sampleOpen}}));
     }
@@ -4259,18 +4384,23 @@ export class App {
   async openSample() {
     // #2622: the practice binary is optional. A later file open must win
     // even if the first dynamic import is still fetching its module.
+    this._fileErrorController?.abort();
+    this._fileErrorController = new AbortController();
+    let { signal } = this._fileErrorController;
     const sequence = this._openSequence;
-    const stale = () => sequence !== this._openSequence || this._lifecycleController?.signal?.aborted;
+    const stale = () => signal.aborted || sequence !== this._openSequence || this._lifecycleController?.signal?.aborted;
     let opened = false;
     try {
       const { makeSampleFile } = await import('./sample.js');
       if (stale()) return;
       const file = makeSampleFile();
       opened = true;
-      await this.openFile(file, { sample: true });
+      const pending = this.openFile(file, { sample: true });
+      signal = this._fileErrorController.signal;
+      await pending;
     } catch (err) {
-      if (!opened && stale()) return;
-      alertDialog(t('err.openTitle'), friendly(err && err.message));
+      if (signal.aborted || (!opened && stale())) return;
+      alertDialog(t('err.openTitle'), friendly(err && err.message), { signal });
     }
   }
 
@@ -4885,10 +5015,37 @@ export class App {
     this.backend.dropQueued();
     if (this.semantic && this.semantic.regionId !== region.id) this.forgetSemantics();
     region.disasm = this.store.get('canDisassemble');
-    this.store.set({ currentRegion: region, selectedRow: -1 });
+    // REG-DEVICE-LANDING: symbols may arrive before the viewer's first
+    // frame. The previous file's address is not a jump in the new region.
+    this.store.set({ currentRegion: region, currentAddress: region.vmAddr, selectedRow: -1 });
     this.viewer.setRegion(region);
     this.updateChrome();
     if (!silent) toast(region.name);
+  }
+
+  setRawArchitecture(architecture, { mode = 'asm' } = {}) {
+    const info = this.store.get('fileInfo');
+    if (!isRawFile(info) || this.store.get('fileLoading')) return;
+    if (architecture !== 'unknown' && !RAW_ARCHITECTURES.has(architecture)) return;
+    const raw = info.raw;
+    const address = this.viewer.topAddress() ?? raw.vmAddr;
+    // This is a manual viewing choice, not a detected executable format.
+    // Keep the file data-only and leave other files' preferred mode alone.
+    const enabled = architecture !== 'unknown';
+    const instructionAlignment = architecture === 'arm64' ? 4 : architecture === 'riscv64' ? 2 : 1;
+    const capability = {
+      architecture, instructionAlignment, fixedInstructionSize: architecture === 'arm64' ? 4 : null,
+      viewerCanDisassemble: enabled, canDisassemble: false, analysisLevel: 'data-only',
+    };
+    raw.capability = capability;
+    this._disassemblerFailedGen = null;
+    const select = this.dom?.integrityBanner?.querySelector('#raw-architecture');
+    if (select) select.value = architecture;
+    this.store.set({ architecture, capability, instructionAlignment, canDisassemble: enabled });
+    this.selectRegion(raw, { silent: true });
+    this.setMode(enabled && mode !== 'hex' ? 'asm' : 'hex', { remember: false });
+    if (address !== raw.vmAddr) this.viewer.goToAddress(address);
+    this.updateChrome();
   }
 
   // REG-CAPSTONE-LAZY-PROBE: the probe starts the disassembler engine (Capstone,
@@ -4897,7 +5054,9 @@ export class App {
   _probeDisassembler() {
     const epoch = this.backend.gen;
     this._disassemblerFailedGen = null;
+    const capability = this.store.get('capability');
     this.backend.probe().catch((err) => {
+      if (this.store.get('capability') !== capability) return;
       if (epoch !== this.backend.gen || (err && err.stale)) return;
       this._disassemblerFailedGen = epoch;
       this.store.set({ canDisassemble: false, displayMode: 'hex' });
@@ -4907,7 +5066,7 @@ export class App {
     });
   }
 
-  setMode(mode) {
+  setMode(mode, { remember = true } = {}) {
     if (mode !== 'asm' && mode !== 'hex') return;
     // A failed engine load is not a missing capability: asking for assembly
     // again retries it instead of blaming the architecture of the file.
@@ -4921,11 +5080,18 @@ export class App {
       this.store.set({ canDisassemble: true });
     }
     if (mode === 'asm' && !this.store.get('canDisassemble')) {
+      if (isRawFile(this.store.get('fileInfo'))) {
+        const select = this.dom?.integrityBanner?.querySelector('#raw-architecture');
+        select?.focus();
+        toast(pick('CPUを選ぶと命令を表示できます。', 'Choose a CPU to see instructions.'));
+        return;
+      }
       const arch = this.store.get('architecture') || pick('このファイル', 'This binary');
       alertDialog(t('err.disasmTitle'), t('err.arm64Only', { arch }));
       return;
     }
-    this.preferredMode = mode;
+    // Restoring a file's view must not change the default for other files.
+    if (remember && !this._applyingDelta && !isRawFile(this.store.get('fileInfo'))) this.preferredMode = mode;
     const showsAssembly = mode === 'asm' && this.store.get('displayMode') !== 'asm';
     this.store.set({ displayMode: mode });
     this.viewer.setMode(mode);
@@ -4956,7 +5122,7 @@ export class App {
       || (raw && raw.id === entry.regionId ? raw : null);
     if (!region) return;
     if (this.store.get('currentRegion') !== region) this.selectRegion(region, { silent: true });
-    if (entry.mode) this.setMode(entry.mode);
+    if (entry.mode) this.setMode(entry.mode, { remember: false });
     this.viewer.goToAddress(entry.addr);
     this.flash(entry.addr);
   }
@@ -5069,7 +5235,7 @@ export class App {
     const info = this.store.get('fileInfo');
     if (!info) return;
     this.selectRegion(info.raw, { silent: true });
-    this.setMode('hex');
+    this.setMode('hex', { remember: false });
     this.goToAddress(offset, { announce: true, label: pick('ファイル内の位置', 'File offset') });
   }
 
@@ -5078,7 +5244,7 @@ export class App {
     if (region && (!this.store.get('currentRegion') || this.store.get('currentRegion').id !== region.id)) {
       this.selectRegion(region, { silent: true });
     }
-    if (!region || !region.exec) this.setMode('hex');
+    if (!region || !region.exec) this.setMode('hex', { remember: false });
     this.goToAddress(addr, { announce: true, label: pick('文字列', 'String'), ...(history === false ? { history: false } : {}) });
   }
 
@@ -5130,18 +5296,26 @@ function translateKnownWarning(message) {
   return m;
 }
 
-function plainWarningText(message) {
+function plainWarningText(message, summary = false) {
   const m = String(message || '');
   const sig = /^code signature structure is (\w+); validity remains unknown$/.exec(m);
+  if (sig && summary) return pick('署名は未確認', 'Signature unverified');
   if (sig) return pick(`コード署名は一部のみ読み取れました（${sig[1]}）。署名の正当性は未確認ですが、解析は続行できます。`, m);
   if (/^chained-fixups: chained import table is incomplete/.test(m)) {
+    if (summary) return pick('外部関数名は一部のみ', 'Partial imports');
     return pick('外部関数の解決テーブル（chained-fixups）が一部欠落しています。一部の外部関数名が正しく表示されない場合がありますが、解析は続行できます。', m);
   }
-  // The file is intact here; only the reader's own size limit was reached.
-  if (/^chained-fixups: .*shared metadata budget/.test(m)) {
-    return pick('ファイルサイズが大きいため、データ内のポインタ一覧（chained-fixups）は途中まで取得しています。解析は続行できます。',
-      'This file is large, so the list of pointers in its data stops partway (chained-fixups)');
+  // REG-DEVICE-WARNING: macho-dyld marks binding-site coverage incomplete
+  // for every chained-fixups failure, including unsupported pointer formats.
+  if (/^chained-fixups: /.test(m) || /^segment \d+ uses unsupported pointer format \d+$/.test(m)) {
+    if (summary) return pick('ポインタ補正は一部のみ', 'Partial fixups');
+    if (/shared metadata budget/.test(m)) {
+      return pick('解析上限に達したため、データ内のポインタ一覧（chained-fixups）は一部のみ取得しました。',
+        'Analysis limit reached while reading chained-fixups. Some pointers were not processed.');
+    }
   }
+  if (summary && /^対応していない実行ファイル形式です/.test(m)) return pick('形式不明', 'Unknown format');
+  if (summary) return '';
   return translateKnownWarning(m);
 }
 

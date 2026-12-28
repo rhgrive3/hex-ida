@@ -108,7 +108,12 @@ export async function decompileOffThread(model, opts = {}, rpcOpts = {}) {
       if (res.error?.code === 'aborted') {
         throw new AbortError(res.error.reason ?? 'aborted');
       }
-      throw new Error(res.error?.message || 'Worker decompile failed');
+      // REG-X86-UD2 (tests/decompiler/x86_64-wasm-coverage.test.mjs):
+      // 0f 0b must offer Assembly on both paths. The dispatcher classifies
+      // handler failures as internal and carries the typed error separately.
+      const error = new Error(res.error?.message || 'Worker decompile failed');
+      if (res.error?.causeCode) Object.assign(error, { code:res.error.causeCode });
+      throw error;
     }
 
     const value = res.value && typeof res.value === 'object' ? { ...res.value } : res.value;
@@ -287,7 +292,7 @@ const FALLBACK_WORKER_PLAIN_KEYS = new Set([
   'symbols', 'sections', 'regions', 'relocations', 'addressRefs',
   'functionPrototype', 'dwarfTypes', 'functionDwarfTypes', 'dwarfGlobals',
   'profile', 'decompilerTimeBudgetMs', 'phase8TimeBudgetMs', 'phase8WorkBudget',
-  'renderProvenanceBudget', 'renderProvenanceBindingBudget', 'globalDataDisplay',
+  'renderProvenanceBudget', 'renderProvenanceBindingBudget', 'globalDataDisplay', 'objcVoidMethod',
 ]);
 
 function isPlainDataValue(value) {

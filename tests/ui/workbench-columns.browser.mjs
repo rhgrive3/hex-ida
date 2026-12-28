@@ -619,6 +619,38 @@ async function narrowFrame() {
 /* REG-CONTROL-LANGUAGE: every plate of cells is full, so its lines never read
    as a grey slab, and no control draws a shadow or a second outline. */
 async function controls() {
+  await check('#10201: phone investigation buttons keep their own touch targets', async () => {
+    const { page, close } = await open(320, 640, { locale: 'en-US', isMobile: true });
+    try {
+      await pseudocode(page, '_main');
+      await go(page, '/investigate');
+      const rename = page.getByRole('button', { name: 'Give it a name', exact: true });
+      const analyse = page.getByRole('button', { name: 'Analyse the whole file', exact: true });
+      const examples = page.locator('.ui-goal-suggestions:not(.ui-purpose-presets) button');
+      const clearTarget = button => {
+        const box = button.getBoundingClientRect();
+        return button.scrollWidth <= button.clientWidth + 1 && [0.1, 0.5, 0.9].every(f =>
+          document.elementFromPoint(box.x + box.width * f, box.y + box.height / 2)?.closest('button') === button);
+      };
+      await rename.waitFor();
+      for (const width of [390, 320]) {
+        await page.setViewportSize({ width, height: 640 });
+        assert.ok(await rename.evaluate(clearTarget), 'clipped or obstructed mission action at ' + width);
+        await page.locator('.ui-goal-form input').focus();
+        await examples.first().waitFor();
+        assert.ok(await analyse.evaluate(clearTarget), 'examples cover analysis at ' + width);
+        await examples.last().focus();
+        await page.keyboard.press('Tab');
+        assert.ok(await analyse.evaluate(button => button === document.activeElement), 'Tab skipped analysis');
+        assert.ok(await analyse.evaluate(clearTarget), 'focused analysis is covered at ' + width);
+      }
+      await rename.focus();
+      await examples.first().waitFor({ state: 'hidden' });
+      const hp = page.getByRole('button', { name: 'HP / health', exact: true });
+      await hp.tap();
+      await page.locator('#overlays .sheet:not(.parked) .sheet-title').filter({ hasText: 'HP / health' }).waitFor();
+    } finally { await close(); }
+  });
   for (const [name, width, height] of [['phone', 393, 852], ['tablet', 820, 1180], ['desktop', 1440, 900]]) {
     const { page, close } = await open(width, height);
     if (name === 'phone') await check('REG-10194-WRAP: returning to C preserves the wrap choice for this file', async () => {
@@ -626,6 +658,14 @@ async function controls() {
       const button = page.locator('.ui-code-toolbar .ui-quick-wrap');
       await openTitleMenu(page);
       const wrap = titleItem(page, '折り返し');
+      assert.equal(await wrap.getAttribute('aria-checked'), 'true');
+      await wrap.tap();
+      assert.equal(await button.getAttribute('aria-pressed'), 'false');
+      await go(page, '/code');
+      await page.locator('.ui-code-route').waitFor();
+      await pseudocode(page, '_apply_damage');
+      assert.equal(await button.getAttribute('aria-pressed'), 'false');
+      await openTitleMenu(page);
       assert.equal(await wrap.getAttribute('aria-checked'), 'false');
       await wrap.tap();
       assert.equal(await button.getAttribute('aria-pressed'), 'true');
@@ -725,6 +765,201 @@ async function controls() {
     });
     await close();
   }
+}
+
+// Real file-open events and the production viewer. The short list viewport
+// puts _main below the fold even in the six-function practice file.
+async function deviceOpen() {
+  const { page, close, errors } = await open(1440, 720);
+  try {
+    const upload = () => page.evaluate(async () => {
+      const { makeSampleFile } = await import('/js/sample.js');
+      const app = window.__app;
+      await app.openFile(makeSampleFile());
+      await app.symbolsReady;
+      await app.analysisResumeReady;
+    });
+    await check('REG-DEVICE-LANDING-RACE: an explicit address replaces a delayed x86 landing', async () => {
+      const { makeElf64Fixture } = await import('../universal-binary.mjs');
+      // Move myfunc three NOPs past the entry point and name it main so
+      // both functions are in the page decoded for the explicit jump.
+      const elf = makeElf64Fixture();
+      const view = new DataView(elf.buffer);
+      elf.set(new TextEncoder().encode('main\0'), 0x126);
+      view.setBigUint64(0x198, view.getBigUint64(0x198, true) + 3n, true);
+      view.setBigUint64(0x1a0, 13n, true);
+      const jump = await page.evaluate(async bytes => {
+        const app = window.__app;
+        window.__HEX_EPHEMERAL_MODE__ = true;
+        const index = app.viewer.variableIndex;
+        const navigate = index.navigate;
+        let release;
+        const gate = new Promise(resolve => { release = resolve; });
+        index.navigate = async function (...args) { await gate; return navigate.apply(this, args); };
+        try {
+          await app.openFile(new File([new Uint8Array(bytes)], 'landing.elf'));
+          await app.symbolsReady;
+          const target = app.codeRegion().vmAddr;
+          const pending = app.viewer._pendingAddressTarget?.address;
+          window.__hexUi.router.navigate('/code/' + target);
+          return { pending, target };
+        } finally {
+          index.navigate = navigate;
+          release();
+        }
+      }, [...elf]);
+      await page.waitForFunction(() => !window.__app.viewer.variablePending);
+      const outcome = await page.evaluate(() => {
+        const app = window.__app;
+        return { route: window.__hexUi.router.current.fullPath,
+          selected: app.viewer.rowAddress(app.viewer.selectedRow),
+          stored: app.viewer.rowAddress(app.store.get('selectedRow')) };
+      });
+      await page.evaluate(() => window.__app.openSample());
+      assert.equal(jump.pending, jump.target + 3n);
+      assert.deepEqual(outcome, { route: '/code/' + jump.target, selected: jump.target, stored: jump.target });
+    });
+
+    await check('REG-DEVICE-LANDING: automatic main keeps the list at the top, explicit jumps reveal it', async () => {
+      await page.waitForFunction(() => window.__hexUi.router.current.params.tab === 'pseudocode');
+      await page.evaluate(() => { window.__HEX_EPHEMERAL_MODE__ = true; });
+      await page.evaluate(() => { document.querySelector('.ui-function-list-body').style.maxHeight = '58px'; });
+      await upload();
+      const list = page.locator('.ui-function-list-body .ui-virtual-list');
+      await list.locator('button[aria-current=true]').filter({ hasText: '_main' }).waitFor();
+      assert.equal(await page.evaluate(() => window.__hexUi.router.current.fullPath), '/code');
+      assert.equal(await list.evaluate(n => n.scrollTop), 0);
+      assert.ok(await list.evaluate(n => n.scrollHeight > n.clientHeight));
+      await go(page, '/code/' + await address(page, '_add'));
+      await list.locator('button[aria-current=true]').filter({ hasText: '_add' }).waitFor();
+      await go(page, '/code/' + await address(page, '_main'));
+      await page.waitForFunction(() => document.querySelector('.ui-function-list-body .ui-virtual-list')?.scrollTop > 0);
+      await page.evaluate(() => window.__app.goToFileOffset(0n));
+      await page.locator('#viewport.mode-hex').waitFor();
+      await upload();
+      assert.equal(await page.evaluate(() => window.__app.store.get('displayMode')), 'asm');
+      await page.locator('#mode-switch [data-mode=hex]').click();
+      await upload();
+      assert.equal(await page.evaluate(() => window.__app.store.get('displayMode')), 'hex');
+      await list.locator('button').first().waitFor();
+      assert.equal(await list.evaluate(n => n.scrollTop), 0);
+    });
+
+    await check('REG-DEVICE-SEARCH-LANGUAGE: live labels and HP results use the selected language', async () => {
+      await page.evaluate(() => window.__app.setLanguage('en'));
+      assert.equal(await page.locator('.addrbar').getAttribute('aria-label'), 'Current location and actions');
+      assert.equal(await page.locator('#mode-switch').getAttribute('aria-label'), 'Display mode');
+      await page.locator('.ui-global-command').fill('HP');
+      const results = page.locator('#ui-command-results');
+      await results.getByText('Investigate HP / health', { exact: true }).waitFor();
+      await page.evaluate(() => window.__app.setLanguage('ja'));
+      await results.getByText('目的として調べる: HP・体力', { exact: true }).waitFor();
+      assert.equal(await page.locator('.addrbar').getAttribute('aria-label'), '現在位置と操作');
+      await page.keyboard.press('Escape');
+    });
+
+    await check('REG-DEVICE-RAW: decode only on explicit choice, keep the choice local to these bytes', async () => {
+      await page.setViewportSize({ width: 320, height: 568 });
+      await page.evaluate(() => { window.__HEX_EPHEMERAL_MODE__ = false; });
+      const bytes = { name: 'raw.bin', mimeType: 'application/octet-stream', buffer: Buffer.from('2000000bc0035fd6', 'hex') };
+      await page.locator('#file-input').setInputFiles(bytes);
+      const select = page.locator('#raw-architecture');
+      await select.waitFor();
+      await page.evaluate(() => window.__app.analysisResumeReady);
+      assert.equal(await select.inputValue(), 'unknown');
+      assert.equal(await page.evaluate(() => window.__app.store.get('displayMode')), 'hex');
+      const box = await select.boundingBox();
+      assert.ok(box.x >= 0 && box.x + box.width <= 320 && box.height >= 44);
+      assert.equal(await page.locator('#integrity-banner summary').innerText(), '形式不明');
+      await page.locator('.integrity-banner-close').click();
+      await select.selectOption('arm64');
+      await page.locator('#rows .c-mn').filter({ hasText: /^ret$/ }).first().waitFor();
+      assert.match(await page.locator('#rows').innerText(), /add[\s\S]*w0, w1, w0/);
+      const saved = await page.evaluate(() => {
+        const { fingerprint, resume } = window.__app._captureDeltaRecord();
+        return { identity: fingerprint.architecture, choice: resume.rawArchitecture };
+      });
+      assert.deepEqual(saved, { identity: 'unknown', choice: 'arm64' });
+      const exported = await page.evaluate(() => window.__app.exportDeltaJson().json);
+      await select.selectOption('x86_64');
+      await page.locator('#rows .c-mn').filter({ hasText: /^and$/ }).first().waitFor();
+      await page.locator('#st-left').filter({ hasText: /4 行/ }).waitFor({ state: 'attached' });
+      assert.equal(await page.evaluate(() => window.__app.backend.formatId), 'unknown');
+      await select.selectOption('riscv64');
+      await page.locator('#rows .c-mn').filter({ hasText: /^c\.addi4spn$/ }).first().waitFor();
+      await select.selectOption('unknown');
+      await page.locator('#viewport.mode-hex').waitFor();
+      // REG-DEVICE-RAW-IMPORT: a deliberate import supersedes a decoder
+      // chosen earlier in this session, including a return to Hex-only.
+      for (const choice of ['unknown', 'x86_64']) {
+        await select.selectOption(choice);
+        const restored = await page.evaluate(async json => {
+          const app = window.__app;
+          const { ok } = await app.importDeltaJson(json);
+          return { ok, arch: app.store.get('architecture'), mode: app.store.get('displayMode') };
+        }, exported);
+        assert.deepEqual(restored, { ok: true, arch: 'arm64', mode: 'asm' });
+        assert.equal(await select.inputValue(), 'arm64');
+        await page.locator('#rows .c-mn').filter({ hasText: /^ret$/ }).first().waitFor();
+      }
+      assert.equal(await page.evaluate(() => window.__app.flushDeltaSave()), true);
+      await upload();
+      assert.equal(await select.count(), 0);
+      assert.equal(await page.evaluate(() => window.__app.store.get('displayMode')), 'hex');
+
+      // A name and size match is insufficient to reuse a saved decoder.
+      const reopen = buffer => page.evaluate(async data => {
+        const app = window.__app;
+        await app.openFile(new File([new Uint8Array(data)], 'raw.bin'));
+        await app.analysisResumeReady;
+      }, [...buffer]);
+      await reopen(Buffer.alloc(bytes.buffer.length));
+      assert.equal(await select.inputValue(), 'unknown');
+      await reopen(bytes.buffer);
+      assert.equal(await select.inputValue(), 'arm64');
+      await page.locator('#rows .c-mn').filter({ hasText: /^ret$/ }).first().waitFor();
+      await page.evaluate(() => window.__app.setMode('hex'));
+      assert.equal(await page.evaluate(() => window.__app.flushDeltaSave()), true);
+      await reopen(bytes.buffer);
+      assert.equal(await select.inputValue(), 'arm64');
+      assert.equal(await page.evaluate(() => window.__app.store.get('displayMode')), 'hex');
+
+      // Conversely, a late automatic restore must respect the new choice.
+      await page.evaluate(async data => {
+        const app = window.__app;
+        const load = app.deltaSession.load;
+        app.deltaSession.load = async function (...args) {
+          const saved = await load.apply(this, args);
+          app.setRawArchitecture('x86_64');
+          return saved;
+        };
+        try {
+          await app.openFile(new File([new Uint8Array(data)], 'raw.bin'));
+          await app.analysisResumeReady;
+        } finally {
+          app.deltaSession.load = load;
+        }
+      }, [...bytes.buffer]);
+      assert.equal(await page.evaluate(() => window.__app.lastDeltaRestore?.record.resume.rawArchitecture), 'arm64');
+      assert.equal(await select.inputValue(), 'x86_64');
+      assert.equal(await page.evaluate(() => window.__app.store.get('displayMode')), 'asm');
+      // Observe the scheduled write before another open can flush it.
+      await page.waitForFunction(async () => {
+        const app = window.__app;
+        const saved = await app.deltaSession.load(app._currentDeltaKey());
+        return saved?.resume.rawArchitecture === 'x86_64';
+      }, null, { polling: 100 });
+      await reopen(bytes.buffer);
+      assert.equal(await select.inputValue(), 'x86_64');
+      await select.selectOption('unknown');
+      const hexOnly = await page.evaluate(() => window.__app.exportDeltaJson().json);
+      await select.selectOption('x86_64');
+      assert.equal(await page.evaluate(async json => (await window.__app.importDeltaJson(json)).ok, hexOnly), true);
+      assert.equal(await select.inputValue(), 'unknown');
+      await page.locator('#viewport.mode-hex').waitFor();
+      assert.deepEqual(errors, []);
+    });
+  } finally { await close(); }
 }
 
 /* The list of a large file (bainary-test: 153,492 functions, 194,912 after
@@ -1009,11 +1244,29 @@ async function reviewRegressions() {
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert.equal(await page.locator('.nt-title-name').textContent(), 'second.raw');
   });
+  await check('REG-X86-PATCH-MARKS: a byte in add does not mark the preceding two-byte mov', async () => {
+    const { makeElf64Fixture } = await import('../universal-binary.mjs');
+    const elf = makeElf64Fixture();
+    elf.set([0x89, 0xf8, 0x01, 0xf0, 0xc3], 0x100); // mov eax,edi; add eax,esi; ret
+    new DataView(elf.buffer).setBigUint64(0x1a0, 5n, true);
+    await page.evaluate(async bytes => {
+      const app = window.__app;
+      await app.openFile(new File([new Uint8Array(bytes)], 'patch-width.elf'));
+      await app.symbolsReady;
+      await app.analysisResumeReady;
+      app.patches.add(0x103n, [0xf0], [0xf0], { addr:0x401003n });
+      app.store.set({ patches:app.patches.size });
+    }, [...elf]);
+    await go(page, '/function/' + 0x401000 + '/pseudocode');
+    await page.locator('.ui-asm-row.patched').first().waitFor();
+    assert.deepEqual(await page.locator('.ui-asm-row.patched').evaluateAll(rows =>
+      rows.map(row => BigInt(row.dataset.address))), [0x401002n]);
+  });
   await close();
 }
 
 // The analysis has a wall-clock budget per function: give it the machine alone.
-try { await reviewRegressions(); await findings(); await Promise.all([columns(), narrower(), frame()]); await inspector(); await Promise.all([narrowFrame(), controls(), largeList()]); }
+try { await reviewRegressions(); await findings(); await deviceOpen(); await Promise.all([columns(), narrower(), frame()]); await inspector(); await Promise.all([narrowFrame(), controls(), largeList()]); }
 finally { await browser.close(); server.close(); }
 console.log(`${failures} failure(s)`);
 process.exitCode = failures ? 1 : 0;

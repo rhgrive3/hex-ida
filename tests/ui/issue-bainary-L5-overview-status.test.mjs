@@ -119,7 +119,8 @@ test('formatAnalysisStatus avoids unconditional Confirmed when classification is
   const unknownComplete = formatAnalysisStatus('complete', 'UNKNOWN');
   assert.notEqual(unknownComplete.key, 'confirmed');
   assert.notEqual(unknownComplete.label, '確認済み');
-  assert.ok(unknownComplete.label.includes('未分類'));
+  assert.equal(unknownComplete.label, '解析完了・コードの出所は不明です');
+  assert.equal(formatAnalysisStatus('partial', 'UNKNOWN').label, '一部を解析・コードの出所は不明です');
   assert.equal(unknownComplete.badge.dataset.evidence, 'unverified');
 
   const appComplete = formatAnalysisStatus('complete', 'APPLICATION');
@@ -135,7 +136,9 @@ test('formatAnalysisStatus avoids unconditional Confirmed when classification is
   const unknownCompleteEn = formatAnalysisStatus('complete', 'UNKNOWN');
   assert.notEqual(unknownCompleteEn.key, 'confirmed');
   assert.notEqual(unknownCompleteEn.label, 'Confirmed');
-  assert.ok(unknownCompleteEn.label.toLowerCase().includes('unclassified'));
+  assert.equal(unknownCompleteEn.label, 'Analysis complete. Code origin unknown.');
+  assert.equal(unknownCompleteEn.badge.getAttribute('aria-label'), unknownCompleteEn.label);
+  assert.equal(formatAnalysisStatus('partial', 'UNKNOWN').label, 'Partial analysis. Code origin unknown.');
 });
 
 test('Overview basic facts separates role classification and analysis completeness without contradiction', async () => {

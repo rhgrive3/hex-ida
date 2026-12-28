@@ -8,7 +8,7 @@
 /// <reference path="./types/globals.d.ts" />
 'use strict';
 
-importScripts('./macho.js', './words.js', './worker-budget.js', './objc-stub-recovery.js', './address-provenance.js');
+importScripts('./macho.js', './words.js', './worker-budget.js', './objc-stub-recovery.js', './address-provenance.js', './binary/elf-string-window.js');
 const WORKER_BUDGET = globalThis.HexWorkerBudget;
 
 /* ── Constants ──────────────────────────────────────────────── */
@@ -3475,19 +3475,20 @@ function u16InsertRange(ranges, s, e) {
   ranges.splice(lo, 0, [s, e]);
 }
 /** @param {any} bytes @param {any} [opts] */
-function scanUtf16Block(bytes, { minLength = 4, maxLength = MAX_STRING_CHARS, limit = STRINGS_LIMIT, utf16 = 'both', excludeRanges = null } = {}) {
+function scanUtf16Block(bytes, { minLength = 4, maxLength = MAX_STRING_CHARS, limit = STRINGS_LIMIT, utf16 = 'both', excludeRanges = null, interpreter = null, base = 0n } = {}) {
   if (!(bytes instanceof Uint8Array) || bytes.length < 4 || utf16 === false) return [];
   const encodings = utf16 === 'le' || utf16 === 'utf16le' ? ['utf16le']
     : (utf16 === 'be' || utf16 === 'utf16be' ? ['utf16be'] : ['utf16le', 'utf16be']);
   const excl = Array.isArray(excludeRanges) && excludeRanges.length
     ? [...excludeRanges].sort((a, b) => a[0] - b[0] || a[1] - b[1])
     : null;
-  const end = bytes.length;
+  const windows = interpreter?.wideWindows(base, 0, bytes.length, i => u16Overlaps(excl, i, i + 1))
+    ?? [[0, bytes.length]];
   const candidates = [];
   for (const encoding of encodings) {
     const be = encoding === 'utf16be';
-    for (let parity = 0; parity < 2; parity++) {
-      let p = parity;
+    for (let parity = 0; parity < 2; parity++) for (const [start, end] of windows) {
+      let p = start + ((parity - start) & 1);
       while (p + 1 < end) {
         if (excl) {
           const hitExcl = u16Overlaps(excl, p, p + 2);
@@ -3529,15 +3530,40 @@ function scanUtf16Block(bytes, { minLength = 4, maxLength = MAX_STRING_CHARS, li
     let text;
     try { text = UTF16_DECODERS[c.encoding].decode(bytes.subarray(c.s, c.q)); } catch { continue; }
     u16InsertRange(claimed, c.s, c.q);
+    // REG-ELF-LOAD-STRINGS: loader-only candidates retain their claim
+    // but never spend a ranked slot before the final address sort.
+    if (interpreter?.exclude(base + BigInt(c.s), c.q - c.s, true)) continue;
     out.push({ offset: c.s, byteLength: c.q - c.s, text, encoding: c.encoding });
   }
   out.sort((a, b) => a.offset - b.offset);
   return out;
 }
 
-async function scanStrings({ regionId, min, limit, maxBytes, utf16, requestId, epoch, autoWasm = false, pageStart, pageSize }) {
-  const region = regions.get(regionId);
+async function scanStrings(msg) {
+  const region = regions.get(msg.regionId);
   if (!region) throw new Error('Unknown region.');
+  // REG-ELF-LOAD-STRINGS (tests/reg-ui-unmapped-strings.test.mjs):
+  // Preserve the classic worker's escaped minimum and block boundaries.
+  // Alias samples have their own input, no paging and no progress events.
+  const { min, autoWasm, requestId, epoch } = msg;
+  const decodePrefix = async bytes => (await scanStringRegion(
+    { min, utf16: false, autoWasm, requestId, epoch, limit: bytes.length },
+    { vmAddr: 0n, size: bytes.length }, () => bytes, () => {},
+  )).results;
+  const filter = region.stringMetadataRanges ? await globalThis.HexElfStringWindows.interpreterFilter(region, decodePrefix) : null;
+  const read = async (off, size) => {
+    const offset = region.fileOffset + off;
+    const bytes = await readRange(offset, size);
+    return region.stringMetadataRanges
+      ? globalThis.HexElfStringWindows.programStringWindow(region, offset, bytes)
+      : bytes;
+  };
+  return scanStringRegion(msg, region, read, scanProgress, filter);
+}
+
+async function scanStringRegion({
+  min, limit, maxBytes = null, utf16, requestId, epoch, autoWasm = false, pageStart = null, pageSize = null,
+}, region, read, progress, filter = null) {
   const minLen = Math.max(2, Number(min) || STRINGS_MIN);
   const cap = Math.min(Number(limit) || STRINGS_LIMIT, STRINGS_LIMIT);
   const regionBytes = Number(region.size);
@@ -3547,15 +3573,16 @@ async function scanStrings({ regionId, min, limit, maxBytes, utf16, requestId, e
   const native = Number.isSafeInteger(total) && await bridge?.wasmScanWorkerStrings?.({
     pageStart, pageSize, partialInput:total < regionBytes,
     vmAddr:region.vmAddr, total:BigInt(total), blockSize:SCAN_BLOCK, min:minLen, cap, utf16,
-    read:(off, size) => readRange(region.fileOffset + off, size),
+    read, filter,
     cancelled:() => cancelled(requestId, epoch),
-    progress:(done, hits) => scanProgress(requestId, epoch, done, total, hits),
+    progress:(done, hits) => progress(requestId, epoch, done, total, hits),
     yieldTask:yieldToQueue,
   });
   if (native) return native.cancelled ? native : {
     results:native.results, cancelled:false, capped:native.capped,
-    ...(native.pageStart != null ? { pageStart:native.pageStart } : {}),
-    truncationReason:native.capped ? 'result-limit' : total < regionBytes ? 'input-budget' : null,
+    ...(native.pageStart != null ? { pageStart:native.pageStart, scanLimitBytes:native.scanLimitBytes } : {}),
+    truncationReason:native.capped ? 'result-limit' : native.scannedBytes < (native.scanLimitBytes ?? total)
+      ? 'backend-partial' : total < regionBytes ? 'input-budget' : null,
     scannedBytes:native.scannedBytes, complete:native.scannedBytes >= regionBytes && !native.capped,
   };
   if (autoWasm) throw new Error('AUTO_WASM_REQUIRED: strings');
@@ -3572,7 +3599,7 @@ async function scanStrings({ regionId, min, limit, maxBytes, utf16, requestId, e
       const byteLength = runBytes.length + runDropped;
       const text = UTF8.decode(new Uint8Array(runBytes))
         .replace(/\t/g, '\\t').replace(/\r/g, '\\r').replace(/\n/g, '\\n');
-      if (text.length >= minLen) {
+      if (text.length >= minLen && !filter?.exclude(BigInt(runStart), byteLength, false)) {
         const entry = { addr: region.vmAddr + BigInt(runStart), offset: runStart, text, byteLength };
         if (runDropped > 0) entry.truncated = true;
         out.push(entry);
@@ -3595,7 +3622,7 @@ async function scanStrings({ regionId, min, limit, maxBytes, utf16, requestId, e
   while (pos < total && out.length < cap) {
     if (cancelled(requestId, epoch)) return { results: out, cancelled: true, capped: false, scannedBytes: pos, complete: false };
     const want = Math.min(SCAN_BLOCK, total - pos);
-    const blk = await readRange(region.fileOffset + BigInt(pos), want);
+    const blk = await read(BigInt(pos), want);
     if (!blk.length) break;
     let buf = blk, baseOff = pos;
     if (carry.length) {
@@ -3627,11 +3654,13 @@ async function scanStrings({ regionId, min, limit, maxBytes, utf16, requestId, e
     }
     if (blockRunStart >= 0 && runBytes.length >= minLen) utf8Ranges.push([blockRunStart, i]);
     if (utf16 !== false && out.length < cap && i >= 4) {
+      const active = filter && baseOff < filter.end && baseOff + i > filter.start ? filter : null;
       const u16 = scanUtf16Block(buf.subarray(0, i), {
         minLength: minLen, maxLength: MAX_STRING_CHARS, limit: cap - out.length,
-        utf16: utf16 ?? 'both', excludeRanges: utf8Ranges,
+        utf16: utf16 ?? 'both', excludeRanges: utf8Ranges, interpreter: active, base: BigInt(baseOff),
       });
       for (const hit of u16) {
+        if (out.length >= cap) break;
         const text = hit.text.replace(/\t/g, '\\t').replace(/\r/g, '\\r').replace(/\n/g, '\\n');
         const off = baseOff + hit.offset;
         out.push({ addr: region.vmAddr + BigInt(off), offset: off, text, byteLength: hit.byteLength, encoding: hit.encoding });
@@ -3644,13 +3673,14 @@ async function scanStrings({ regionId, min, limit, maxBytes, utf16, requestId, e
     carry = i < buf.length ? buf.subarray(i) : new Uint8Array(0);
     carryAt = baseOff + i;
     pos += blk.length;
-    scanProgress(requestId, epoch, pos, total, out.length);
+    progress(requestId, epoch, pos, total, out.length);
     await yieldToQueue();
   }
-  flush();
+  // REG-INDEX-PAGE-IO: as in the WASM worker, never finish a broken run.
+  if (pos >= total) flush();
   return {
     results: out.slice(0, cap), cancelled: false, capped: out.length >= cap,
-    truncationReason: out.length >= cap ? 'result-limit' : (total < regionBytes ? 'input-budget' : null),
+    truncationReason: out.length >= cap ? 'result-limit' : pos < total ? 'backend-partial' : total < regionBytes ? 'input-budget' : null,
     scannedBytes: pos, complete: pos >= regionBytes && out.length < cap,
   };
 }

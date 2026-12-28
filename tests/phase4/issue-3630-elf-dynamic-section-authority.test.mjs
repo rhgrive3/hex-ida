@@ -5,6 +5,9 @@ import { parseProgramDynamic } from '../../js/binary/elf-dynamic.js';
 const BASE = 0x400000n;
 const DYNAMIC_OFFSET = 0x100;
 const SYMTAB_OFFSET = 0x200;
+// Slot 0 is the reserved STN_UNDEF entry in every parallel table.
+const SYMBOL_INDEX = 1;
+const SYMBOL_OFFSET = SYMTAB_OFFSET + SYMBOL_INDEX * 24;
 const STRTAB_OFFSET = 0x300;
 const RELA_OFFSET = 0x400;
 const SHNDX_OFFSET = 0x480;
@@ -63,7 +66,7 @@ function fixture(sectionIndex, companion = null, options = {}) {
   putDynamic(view, 1, 10, stringBytes.length);       // DT_STRSZ
   putDynamic(view, 2, 6, symtabVa);                  // DT_SYMTAB
   putDynamic(view, 3, 11, 24);                       // DT_SYMENT
-  putDynamic(view, 4, 39, 24);                       // DT_SYMTABSZ: exactly one symbol
+  putDynamic(view, 4, 39, 48);                       // DT_SYMTABSZ: null entry + mystery
   putDynamic(view, 5, 7, relaVa);                    // DT_RELA
   putDynamic(view, 6, 8, 24);                        // DT_RELASZ
   putDynamic(view, 7, 9, 24);                        // DT_RELAENT
@@ -71,10 +74,10 @@ function fixture(sectionIndex, companion = null, options = {}) {
   let dynamicIndex = 8;
   if (companion !== null) {
     const shndxVa = companion === 'truncated'
-      ? BASE + 0x7fen
+      ? BASE + 0x7fan
       : BASE + BigInt(SHNDX_OFFSET);
     putDynamic(view, dynamicIndex++, 34, shndxVa);   // DT_SYMTAB_SHNDX
-    if (companion !== 'truncated') view.setUint32(SHNDX_OFFSET, companion, true);
+    if (companion !== 'truncated') view.setUint32(SHNDX_OFFSET + SYMBOL_INDEX * 4, companion, true);
   }
   if (versioned) {
     putDynamic(view, dynamicIndex++, DT_VERSYM, BASE + BigInt(VERSYM_OFFSET));
@@ -86,19 +89,20 @@ function fixture(sectionIndex, companion = null, options = {}) {
 
   bytes.set(stringBytes, STRTAB_OFFSET);
 
-  view.setUint32(SYMTAB_OFFSET, 1, true);              // st_name
-  view.setUint8(SYMTAB_OFFSET + 4, 0x11);              // STB_GLOBAL | STT_OBJECT
-  view.setUint8(SYMTAB_OFFSET + 5, 0);                 // default visibility
-  view.setUint16(SYMTAB_OFFSET + 6, sectionIndex, true);
-  view.setBigUint64(SYMTAB_OFFSET + 8, 0n, true);
-  view.setBigUint64(SYMTAB_OFFSET + 16, 8n, true);
+  view.setUint32(SYMBOL_OFFSET, 1, true);              // st_name
+  view.setUint8(SYMBOL_OFFSET + 4, 0x11);              // STB_GLOBAL | STT_OBJECT
+  view.setUint8(SYMBOL_OFFSET + 5, 0);                 // default visibility
+  view.setUint16(SYMBOL_OFFSET + 6, sectionIndex, true);
+  view.setBigUint64(SYMBOL_OFFSET + 8, 0n, true);
+  view.setBigUint64(SYMBOL_OFFSET + 16, 8n, true);
 
   view.setBigUint64(RELA_OFFSET, BASE + BigInt(RELOCATION_OFFSET), true);
-  view.setBigUint64(RELA_OFFSET + 8, 1n, true);        // symbol 0, relocation type 1
+  const relocationSymbol = options.relocationSymbol ?? SYMBOL_INDEX;
+  view.setBigUint64(RELA_OFFSET + 8, (BigInt(relocationSymbol) << 32n) | 1n, true);
   view.setBigInt64(RELA_OFFSET + 16, 0n, true);
 
   if (versioned) {
-    view.setUint16(VERSYM_OFFSET, 2, true);             // version index 2
+    view.setUint16(VERSYM_OFFSET + SYMBOL_INDEX * 2, 2, true);
     view.setUint16(VERNEED_OFFSET, 1, true);            // vn_version
     view.setUint16(VERNEED_OFFSET + 2, 1, true);        // vn_cnt
     view.setUint32(VERNEED_OFFSET + 4, 9, true);        // "lib.so"
@@ -134,7 +138,7 @@ function fixture(sectionIndex, companion = null, options = {}) {
       version: null,
       versionLibrary: null,
       versionIndex: null,
-      symbolIndex: 0,
+      symbolIndex: SYMBOL_INDEX,
       source: 'preexisting',
       sites: [],
     }] : [],
@@ -216,6 +220,14 @@ test('PT_DYNAMIC SHN_XINDEX companion resolving to SHN_UNDEF remains an import',
   assert.equal(image.imports.length, 1);
   assert.equal(image.imports[0].sites.length, 1);
   assert.equal(image.exports.length, 0);
+});
+
+test('#3630 STN_UNDEF relocation does not attach to a named SHN_UNDEF import', () => {
+  const image = fixture(SHN_UNDEF, null, { relocationSymbol: 0 });
+  assert.equal(image.imports.length, 1);
+  assert.equal(image.imports[0].name, 'mystery');
+  assert.deepEqual(image.imports[0].sites, []);
+  assert.equal(image.relocations[0].symbol, null);
 });
 
 test('PT_DYNAMIC known section identity remains a definite export', () => {

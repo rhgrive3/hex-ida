@@ -460,6 +460,63 @@ if (!pw) {
         } finally { await warning.locator('button').click(); }
       });
 
+      if (name === 'phone') await check('REG-DEVICE-WARNING: partial signature and fixups keep a compact, expandable warning', async () => {
+        await page.setViewportSize({ width: 320, height: 568 });
+        const warning = page.locator('#integrity-banner');
+        const summary = warning.locator('summary');
+        try {
+          await page.evaluate(() => window.__app._renderIntegrityBanner({ warnings: [
+            'code signature structure is partial; validity remains unknown',
+            'chained-fixups: segment 2 chained page coverage exceeded the shared metadata budget',
+            'additional warning',
+          ] }));
+          assert.match(await summary.innerText(), /署名は未確認.*一部のみ.*\+1/);
+          assert.ok(await warning.evaluate(n => n.offsetHeight <= 46));
+          assert.ok(await summary.evaluate(n => n.scrollWidth <= n.clientWidth + 1));
+          await summary.press('Enter');
+          const detail = warning.locator('.integrity-banner-detail');
+          assert.match(await detail.innerText(), /partial.*chained-fixups.*additional warning/s);
+          assert.ok(await detail.evaluate(n => n.clientHeight > 0 && n.clientHeight <= innerHeight * 0.31 && n.scrollWidth <= n.clientWidth + 1));
+          await summary.press('Space');
+          assert.ok(await detail.isHidden());
+          await summary.click();
+          await page.evaluate(() => {
+            window.warningFile = { truncated: true, warnings: ['code signature structure is partial; validity remains unknown',
+              'chained-fixups: chained import table is incomplete', 'chained-fixups: segment 2 uses unsupported pointer format 8'] };
+            window.__app._renderIntegrityBanner(window.warningFile);
+          });
+          assert.match(await summary.innerText(), /不完全/);
+          assert.ok(await detail.isHidden());
+          await page.setViewportSize({ width: 480, height: 320 });
+          assert.ok(await summary.evaluate(n => {
+            const range = document.createRange();
+            range.selectNodeContents(n);
+            // Ellipsized text can produce two rectangles on the same line.
+            return range.getBoundingClientRect().height <= parseFloat(getComputedStyle(n).lineHeight) * 1.5;
+          }), 'REG-WARNING-READ: one line in landscape');
+          await summary.click();
+          assert.match(await detail.innerText(), /chained-fixups/);
+          await warning.locator('.integrity-banner-close').click();
+          assert.ok(await warning.isHidden());
+          await page.evaluate(() => window.__app._renderIntegrityBanner(window.warningFile));
+          assert.ok(await warning.isHidden(), 'REG-WARNING-READ: redraw must respect dismissal');
+          await page.evaluate(() => {
+            window.warningFile.warnings.push('New diagnostic');
+            window.__app._renderIntegrityBanner(window.warningFile);
+          });
+          assert.ok(await warning.isVisible(), 'new warnings still appear');
+          await warning.locator('.integrity-banner-close').click();
+          await page.evaluate(() => {
+            window.__app._renderIntegrityBanner({ ...window.warningFile });
+            delete window.warningFile;
+          });
+          assert.ok(await warning.isVisible(), 'a new file gets its own warning');
+        } finally {
+          await page.evaluate(() => window.__app._renderIntegrityBanner(null));
+          await page.setViewportSize({ width, height });
+        }
+      });
+
       await check(`${name}: REG-UI-10172-PATCH: a change has a single preview`, async () => {
         await page.evaluate(async fn => {
           const { showPatchEditor } = await import('/js/tools.js');
@@ -620,6 +677,11 @@ if (!pw) {
           const code = page.locator('.ui-pseudocode').first();
           const wrap = titleItem(page, '折り返し');
           await openTitleMenu(page);
+          assert.equal(await wrap.getAttribute('aria-checked'), 'true');
+          assert.ok(await code.evaluate(n => n.classList.contains('wrap') && n.scrollWidth <= n.clientWidth + 1));
+          await wrap.click();
+          await openTitleMenu(page);
+          assert.equal(await wrap.getAttribute('aria-checked'), 'false');
           await wrap.click();
           assert.ok(await code.evaluate(n => n.classList.contains('wrap') && n.scrollWidth <= n.clientWidth + 1));
           await openTitleMenu(page);
@@ -690,6 +752,25 @@ if (!pw) {
           await detailSheet.waitFor();
           assert.equal(await page.locator('.toast:visible').count(), 0);
           await detailSheet.locator('.sheet-done').click();
+          // REG-SELECTION-GENERATION: an offscreen selection may keep its
+          // explanation, but a new row must retire it before notifying listeners.
+          const detailState = await page.evaluate(async () => {
+            const { viewer, store } = window.__app;
+            const address = () => document.querySelector('.nt-ins-facts dd')?.textContent ?? null;
+            const start = viewer.selectedRow;
+            const seen = [];
+            const stop = store.subscribe((_, patch) => { if ('selectedRow' in patch) seen.push(address()); });
+            viewer.select(start + 1);
+            stop();
+            await new Promise(requestAnimationFrame);
+            const next = address();
+            viewer.deselect();
+            const cleared = address();
+            viewer.select(start);
+            await new Promise(requestAnimationFrame);
+            return { seen, next, cleared, restored: address() };
+          });
+          assert.deepEqual(detailState, { seen: ['0x100000494'], next: '0x100000494', cleared: null, restored: '0x100000490' });
           await go('/settings');
           assert.equal(await page.locator('.nt-inspector').isVisible(), false);
         });
@@ -758,14 +839,23 @@ if (!pw) {
             }));
           } finally { await page.setViewportSize({ width: 320, height: 667 }); }
         });
-        await check('REG-UI-FLOW-READ: a legible default and a true whole-graph view', async () => {
+        await check('REG-UI-FLOW-READ: open fitted, then read the entry block at full size', async () => {
           await go('/function/' + damage + '/flow');
           const graph = page.locator('.ui-graph-host .graphwrap');
           await graph.locator('.g-line').first().waitFor();
           await afterPaint();
           const pct = graph.locator('.graph-tools button').nth(1);
+          const fitted = await pct.innerText();
+          assert.ok(parseInt(fitted, 10) > 0 && parseInt(fitted, 10) < 100, fitted);
+          assert.ok(await graph.evaluate(n => n.scrollHeight <= n.clientHeight + 1 && n.scrollWidth <= n.clientWidth + 1));
+          await pct.click();
           assert.equal(await pct.innerText(), '100%');
+          assert.ok(await graph.evaluate(n => {
+            const first = n.querySelector('.g-line').getBoundingClientRect();
+            return first.top >= n.getBoundingClientRect().top && first.bottom <= n.querySelector('.graph-tools').getBoundingClientRect().top;
+          }));
           await graph.getByRole('button', { name: '全体を画面に収める' }).click();
+          assert.equal(await pct.innerText(), fitted);
           assert.ok(await graph.evaluate(n => n.scrollHeight <= n.clientHeight + 1 && n.scrollWidth <= n.clientWidth + 1));
           await pct.click();
           assert.equal(await pct.innerText(), '100%');
@@ -800,6 +890,16 @@ if (!pw) {
           await go('/function/' + fn + '/calls');
           const graph = page.locator('.ui-graph-shell .graphwrap');
           await graph.waitFor();
+          await afterPaint();
+          assert.ok(await graph.evaluate(n => {
+            const bounds = n.getBoundingClientRect();
+            const tools = n.querySelector('.graph-tools').getBoundingClientRect();
+            const parts = [...n.querySelectorAll('.g-node, .g-edge')];
+            return parts.length > 0 && parts.every(el => {
+              const r = el.getBoundingClientRect();
+              return r.left >= bounds.left && r.right <= bounds.right && r.top >= bounds.top && r.bottom <= tools.top;
+            });
+          }));
           const rect = await graph.boundingBox();
           assert.ok(rect.y < height - 280, JSON.stringify(rect));
           if (width > 1000) assert.ok(rect.x > (await page.locator('.ui-graph-shell .ui-card').first().boundingBox()).x + 250);
@@ -996,6 +1096,38 @@ if (!pw) {
         await go('/diff');
         await page.locator('[data-screen="diff"] .ui-empty-state').waitFor();
         assert.equal(await page.locator('[data-screen="diff"] .ui-empty-state .ui-primary-action').count(), 1);
+      });
+
+      if (name === 'desktop') await check('REG-DIFF-PAIR: confirm both files before reading a separate baseline', async () => {
+        const current = await page.evaluate(() => {
+          const app = window.__app, workspace = app.workspace;
+          const active = app.store.get('file');
+          const { loadBaseline, diff } = workspace;
+          window.comparisons = [];
+          workspace.loadBaseline = async file => window.comparisons.push([file.name, active === app.store.get('file')]);
+          workspace.diff = async () => window.comparisons.push('diff');
+          window.restoreDiff = () => { Object.assign(workspace, { loadBaseline, diff }); delete window.comparisons; };
+          return app.store.get('fileInfo').name;
+        });
+        try {
+          const dialog = page.getByRole('alertdialog');
+          const pick = async () => {
+            const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.locator('[data-screen="diff"] .ui-primary-action').click()]);
+            assert.equal(await chooser.element().evaluate(input => input === document.getElementById('file-input')), false);
+            await chooser.setFiles({ name: 'older.bin', mimeType: 'application/octet-stream', buffer: Buffer.from('old') });
+            await dialog.waitFor();
+            assert.ok((await dialog.innerText()).includes('旧版: older.bin'));
+            assert.ok((await dialog.innerText()).includes('新版: ' + current));
+            assert.deepEqual(await page.evaluate(() => window.comparisons), []);
+          };
+          await pick();
+          await dialog.getByRole('button', { name: 'キャンセル' }).click();
+          await pick();
+          await dialog.getByRole('button', { name: '比較する' }).click();
+          assert.deepEqual(await page.evaluate(() => window.comparisons), [['older.bin', true], 'diff']);
+        } finally {
+          await page.evaluate(() => { window.restoreDiff(); delete window.restoreDiff; });
+        }
       });
 
       await check(`${name}: #10172: loading more changes focuses the first new diff button`, async () => {

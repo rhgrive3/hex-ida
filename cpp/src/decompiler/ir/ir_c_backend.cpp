@@ -4,6 +4,7 @@
 #include "decompiler/ir/ir_ctype_bridge.hpp"
 #include "decompiler/ir/ir_frame_display.hpp"
 #include "decompiler/ir/ir_global_display.hpp"
+#include "decompiler/ir/ir_objc_display.hpp"
 #include "decompiler/ir/arm64_decode.hpp"
 #include "decompiler/ir/ir_sp_analysis.hpp"
 
@@ -344,6 +345,12 @@ static inline const SsaCallSite* find_call_site(const SsaCallAbiTable* call_abi,
 static inline CType ctype_from_call_abi_ret(const IrInst& ins, const SsaCallSite& site) {
   if (!site.has_proto) return CType::unknown();
   using Kind = hex::decomp::ir::CallReturnKind;
+  // REG-ARM64-SPILL-PAIR (test_spilled_word_leaf): VOID is also the
+  // classifier default for an input-only mask. Forwarding X0 from such a
+  // call must not emit a return expression of type void.
+  if ((site.proto_inferred || site.callee_inferred) && !site.ret_declared &&
+      site.abi.ret.kind == Kind::VOID)
+    return CType::unknown();
   switch (site.abi.ret.kind) {
     case Kind::VOID:
     case Kind::SRET_X8:
@@ -10319,6 +10326,17 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             fp_ids[r] = c;
           }
         }
+        // REG-ARM64-DIAMOND-PAIR (test_word_diamond): a word leaf can
+        // define X1 on both arms and write X2 on only one. AAPCS64
+        // cannot represent that X2 read as a third GP return piece.
+        // #10208: Swift allows more pieces, but X2 written on just one
+        // branch still depends on its incoming value on the other branch.
+        if (site && site->callee_inferred &&
+            ((gp_mask & ~site->leaf_gp_defined) || (!naming_cfg.is_swift_abi && (gp_mask & ~2u)))) {
+          res.unsupported_gp_return = true;
+          ++res.unhandled_op_count;
+          return res;
+        }
         const bool x0_live = (use_counts[i] > 0u);
         // #10016 (2029), test_saved_double_results. X0 and four low D
         // pieces are live together. Each D must be consumed exactly once
@@ -13680,6 +13698,16 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   // REG-DISPLAY-FOLD (corpus v1 #3181). Recompile text is not touched.
   if (config.display_abi_gaps)
     DisplayFolder(func_ast, builder, scratch_arena).run(name_table, input.insts, inst_count);
+
+  // REG-ELF-DISPLAY-STRINGS: inserting a long printf format before
+  // DisplayFolder's text budget creates four extra argument temporaries.
+  // Annotate the final operands after the folding decisions are made.
+  if (config.fold_global_addresses && config.display_abi_gaps && !config.display_elf.empty())
+    display_elf_strings(scratch_arena, &func_ast, input.insts, inst_count, &name_table, config.display_elf);
+
+  if (config.display_abi_gaps && config.fold_global_addresses && config.display_objc_void_method &&
+      !self_call_count && !recursive_entry && !config.objc_c_syntax)
+    display_objc_void_method(func_ast, builder, name_table, input.user_ctx);
 
   res.func_ast = func_ast;
   auto print_options = config.printer;

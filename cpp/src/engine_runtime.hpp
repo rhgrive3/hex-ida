@@ -116,6 +116,29 @@ HexStatus hex_engine_decompile_arm64(
     uint32_t func_name_len,
     uint32_t emit_flags);
 
+// Filter provisional (VA, byte count including NUL) pairs against whole
+// records of one symbol or relocation table. Zero length means rejected.
+HEX_WASM_EXPORT("hex_engine_elf_display_filter")
+HexStatus hex_engine_elf_display_filter(const uint8_t* bytes, uint32_t size, uint32_t kind,
+                                        uint64_t* spans, uint32_t count);
+
+// Batch for legacy global_ references and line notes. On return each
+// input VA is replaced with a packed offset and byte length. Sparse
+// results are provisional until every planned filter has completed.
+// Optional uses contains one NUL-terminated context per candidate.
+HEX_WASM_EXPORT("hex_engine_elf_display_strings")
+HexStatus hex_engine_elf_display_strings(
+    const uint8_t* image, uint32_t size, uint64_t* addresses, uint32_t count,
+    uint64_t file_size, void* windows, const char* uses, uint32_t use_bytes);
+
+// Borrow a small linked image for the interactive AST projection only.
+// The span does not persist across decompiles or scratch resets.
+HEX_WASM_EXPORT("hex_engine_decompile_arm64_elf_display")
+HexStatus hex_engine_decompile_arm64_elf_display(
+    const uint32_t* words, uint32_t word_count, uint64_t base_addr,
+    const char* func_name_utf8, uint32_t func_name_len, uint32_t emit_flags,
+    const uint8_t* image, uint32_t size);
+
 HEX_WASM_EXPORT("hex_engine_decompile_get_text_ptr")
 const char* hex_engine_decompile_get_text_ptr(void);
 

@@ -125,6 +125,7 @@ struct DecompSession {
   WorkBudget budget{};
   DecompResult result{};
   RodataSlice rodata{};
+  hex::Span<const uint8_t> display_elf{};
   CalleeCode callee_code{};
 
   void reset_result() {

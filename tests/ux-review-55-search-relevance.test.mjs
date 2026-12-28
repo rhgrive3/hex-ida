@@ -607,3 +607,24 @@ test('REG-GOAL-LABEL: whole labels tolerate mixed kana but keep literal searches
   assert.equal(parseGoal('Myろぐイン').free, true);
   assert.equal(matchGoalForQuery('ろぐイン画面'), null);
 });
+
+test('REG-DEVICE-SEARCH-LANGUAGE: HP and result badges follow language changes', async () => {
+  const { lang, setLang } = await import('../js/i18n.js');
+  const { buildOmniboxCandidates } = await import('../js/ui/omnibox-dispatch.js');
+  const previous = lang();
+  try {
+    const app = { store: { get: key => key === 'fileInfo' ? {} : null } };
+    for (const [locale, title, badges] of [
+      ['en', 'Investigate HP / health', ['Goal', 'Function', 'String', 'Class', 'Field']],
+      ['ja', '目的として調べる: HP・体力', ['目的', '関数', '文字列', 'クラス', 'フィールド']],
+    ]) {
+      setLang(locale);
+      const { items } = await buildOmniboxCandidates(app, 'HP', { ja: () => locale === 'ja' });
+      assert.equal(items[0].title, title);
+      assert.equal(items[0].subtitle, badges[0]);
+      const rows = buildOmniboxSearchItems('HP', ['function', 'string', 'class', 'field'].map(category => ({ category, name: 'HP' })));
+      assert.equal(rows[0].label, title);
+      assert.deepEqual(rows.map(row => row.badge), badges);
+    }
+  } finally { setLang(previous); }
+});

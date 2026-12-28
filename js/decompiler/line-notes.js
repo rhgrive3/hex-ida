@@ -44,7 +44,7 @@ const NUM_LITERAL_RE = /^(?:0[xX][0-9A-Fa-f]+|-?\d+)$/;
 const LOCAL_SP_RE = /^local_sp_[0-9A-Fa-f]+$/;
 const NARROW_32_RE = /\(\s*(?:u?int32(?:_t)?|uint32|unsigned int|int)\s*\)/;
 const LEADING_NARROW_32_RE = /^\(\s*(?:u?int32(?:_t)?|uint32|unsigned int|int)\s*\)/;
-const STRING_ADDR_RE = /\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*|global_[0-9A-Fa-f]{3,})\b/g;
+const STRING_ADDR_RE = /\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*|(?:global|unk)_[0-9A-Fa-f]{3,})\b/g;
 
 const PRELUDE_SKIP_RE = /^#|^typedef\b|^static\s+inline\b/;
 const ASM_RE = /^__asm\b/;
@@ -148,7 +148,13 @@ function plain(expr) {
       s = next;
     }
   }
-  s = s.replace(MULTI_WS_RE, ' ').trim();
+  return unwrapGrouping(s.replace(MULTI_WS_RE, ' ').trim());
+}
+
+// REG-NOTE-CAST (tests/decompiler/line-notes.test.mjs): for x = 256,
+// (uint8_t)x == 0 is true even though x == 0 is false. Only remove
+// enclosing parentheses when describing a branch, keeping typed operands.
+function unwrapGrouping(s) {
   while (s.charCodeAt(0) === 40 /* '(' */ && matchParen(s, 0) === s.length - 1) {
     s = s.slice(1, -1).trim();
   }
@@ -216,7 +222,7 @@ const CMP_WORDS = [
 const CMP_BY_OP = Object.fromEntries(CMP_WORDS.map((entry) => [entry[0], entry]));
 
 /** `x0 == 0` -> "x0 が 0 のとき". Only simple single comparisons are put in words. */
-const INVERSE = { '<=': '>', '>=': '<', '==': '!=', '!=': '==', '<': '>=', '>': '<=' };
+const INVERSE = { '==': '!=', '!=': '==' };
 
 function conditionWords(cond) {
   // REG-READER-FLOW: only verbalise a pair of atomic tests. Splitting
@@ -232,26 +238,41 @@ function conditionWords(cond) {
       a.en + (both ? ' and ' : ' or ') + b.en.replace(/^when /, ''),
     );
   }
-  let c = plain(cond);
+  let c = unwrapGrouping(cond.trim());
   let negate = false;
-  if (NEGATED_PAREN_RE.test(c) && matchParen(c, 1) === c.length - 1) { negate = true; c = c.slice(2, -1).trim(); }
+  if (NEGATED_PAREN_RE.test(c) && matchParen(c, 1) === c.length - 1) { negate = true; c = unwrapGrouping(c.slice(2, -1).trim()); }
   if (LOGIC_OR_TERNARY_RE.test(c)) return null;
   for (let i = 0; i < CMP_WORDS.length; i++) {
     const op0 = CMP_WORDS[i][0];
     if (!c.includes(op0)) continue;
     const parts = splitOnce(c, op0);
     if (!parts) continue;
+    const [lhs, rhs] = parts.map(unwrapGrouping);
+    if (lhs.length > MAX_EXPR || rhs.length > MAX_EXPR) return null;
+    // Negating an ordered comparison includes unordered (NaN) values.
+    // Operand types may be unknown, so preserve the original predicate.
+    if (negate && !INVERSE[op0]) {
+      // Retain grouping, but not arbitrary padding around the operator.
+      if (parts.some(part => part.length > MAX_EXPR)) return null;
+      const predicate = parts.join(` ${op0} `);
+      return note(`「${predicate}」が成り立たないとき`, `when (${predicate}) is false`);
+    }
     const op = negate ? INVERSE[op0] : op0;
     const [, , ja, en] = CMP_BY_OP[op];
-    const [lhs, rhs] = parts;
-    if (lhs.length > 24 || rhs.length > 24) return null;
     if (op === '==' && rhs === '0') return note(`${lhs} が 0 のとき`, `when ${lhs} is 0`);
     if (op === '!=' && rhs === '0') return note(`${lhs} が 0 でないとき`, `when ${lhs} is not 0`);
     return note(`${lhs} が ${rhs} ${ja}とき`, `when ${lhs} ${en} ${rhs}`);
   }
-  if (negate) c = `!${c}`;
-  if (IDENT_ONLY_RE.test(c)) return note(`${c} が 0 でないとき`, `when ${c} is not 0`);
-  if (NEG_IDENT_RE.test(c)) return note(`${c.slice(1)} が 0 のとき`, `when ${c.slice(1)} is 0`);
+  if (NEG_IDENT_RE.test(c) || /^!\s*\(/.test(c)) {
+    negate = !negate;
+    c = unwrapGrouping(c.slice(1).trim());
+  }
+  // Recognize a cast of a single name, but quote the original operand.
+  if (IDENT_ONLY_RE.test(c) || (c.length <= MAX_EXPR && c.startsWith('(') &&
+      IDENT_ONLY_RE.test(unwrapGrouping(c.replace(PLAIN_CAST_RE, ''))))) {
+    return negate ? note(`${c} が 0 のとき`, `when ${c} is 0`)
+      : note(`${c} が 0 でないとき`, `when ${c} is not 0`);
+  }
   return null;
 }
 
@@ -407,14 +428,18 @@ function assignNote(lhs, rhs) {
 
 /**
  * @param {string} text one line of pseudo-C
- * @param {{ stringAt?: (literal: string) => string | null }} [options]
+ * @param {{ stringAt?: ((literal: string) => string | null) & {addressEvidenceOnly?: boolean} }} [options]
  * @returns {{ ja: string, en: string } | null}
  */
 export function explainDecompiledLine(text, options = {}) {
   const stripped = stripComment(String(text ?? ''));
   const base = explainLineStripped(stripped);
   if (typeof options?.stringAt !== 'function') return base;
-  if (!stripped.includes('0x') && !stripped.includes('0X') && !stripped.includes('global_')) return base;
+  // REG-ELF-DISPLAY-STRINGS: native and legacy spellings share the
+  // same verified address map. Leave unrelated lookup callbacks alone.
+  const includeUnk = options.stringAt.addressEvidenceOnly === true;
+  if (!stripped.includes('0x') && !stripped.includes('0X') && !stripped.includes('global_') &&
+      !(includeUnk && stripped.includes('unk_'))) return base;
   let scanText = stripped;
   if (stripped.includes('"') || stripped.includes("'")) {
     let buf = '';
@@ -436,6 +461,7 @@ export function explainDecompiledLine(text, options = {}) {
   STRING_ADDR_RE.lastIndex = 0;
   let m;
   while ((m = STRING_ADDR_RE.exec(scanText)) !== null) {
+    if (!includeUnk && m[1].startsWith('unk_')) continue;
     const found = options.stringAt(m[1]);
     if (found != null) { hitLit = m[1]; str = found; break; }
   }
@@ -496,7 +522,8 @@ function explainLineStripped(t) {
       const rest = t.slice(close + 1).trim();
       const kw = head[2];
       if (kw === 'switch') {
-        const v = short(cond);
+        const value = unwrapGrouping(cond.trim());
+        const v = value.length <= MAX_EXPR ? value : null;
         return note(`${v ?? '値'} によって行き先を分ける`, `branch on ${v ?? 'a value'}`);
       }
       if ((kw === 'for' && missingForTest(cond)) || (kw === 'while' && cond.trim() === '1')) {

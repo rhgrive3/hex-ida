@@ -13,6 +13,8 @@
  * INV-005 compliant: ZERO imports from `js/targets/architecture/`.
  */
 
+import { wasmReadElfDisplayStrings } from '../core/hex-engine-bridge.js';
+
 export const MAX_STRING_BYTES = 256;
 const MIN_ADDRESS = 0x100n;
 const MAX_LITERALS = 512;
@@ -40,6 +42,9 @@ const INT_SUFFIX_RE = /[uUlL]+$/;
 
 /** WeakMap cache from regions array -> pre-parsed read-only region index (GC-safe, zero leak). */
 const REGION_INDEX_CACHE = new WeakMap();
+// The source file proves these bytes only. Preserve this distinction
+// when old pseudo-C is displayed without the native AST annotations.
+const ELF_ADDRESS_MAPS = new WeakSet();
 
 /** Decodes a NUL-terminated printable string, or null when the bytes are not text. */
 export function decodeCString(bytes, maxLen = MAX_STRING_BYTES) {
@@ -97,7 +102,7 @@ export function cStringLiteral(text) {
 }
 
 /** Hex literals in decompiled lines that could be data addresses. */
-export function literalAddresses(lines) {
+export function literalAddresses(lines, uses = null) {
   const found = new Set();
   if (!Array.isArray(lines) || lines.length === 0) return [];
   for (let i = 0; i < lines.length; i++) {
@@ -111,8 +116,22 @@ export function literalAddresses(lines) {
       let v;
       try { v = BigInt('0x' + m[1]); } catch { continue; }
       if (v >= MIN_ADDRESS) {
+        if (found.size === MAX_LITERALS && !found.has(v)) {
+          uses?.clear(); // Later uses are unknown after truncation.
+          return Array.from(found);
+        }
         found.add(v);
-        if (found.size >= MAX_LITERALS) return Array.from(found);
+        if (uses) {
+          // Send distinct marked occurrences to the native resolver:
+          // 1 marks the address, 2 separates occurrences, 0 ends a group.
+          let sites = uses.get(v);
+          if (!sites) uses.set(v, sites = new Set());
+          if (sites.size <= 64) {
+            const valid = text.length <= 256 && !text.includes('\0') && !text.includes('\x01') && !text.includes('\x02');
+            sites.add(valid ? text.slice(0, m.index) + '\x01' + text.slice(m.index + m[0].length) : '');
+          }
+        }
+        if (!uses && found.size === MAX_LITERALS) return Array.from(found);
       }
     }
   }
@@ -241,7 +260,7 @@ export async function loadStringLiterals(file, regions, lines, { signal } = {}) 
 export function stringLookup(map) {
   if (!(map instanceof Map) || map.size === 0) return null;
   const parseCache = new Map();
-  return (addr) => {
+  const lookup = (addr) => {
     if (typeof addr === 'bigint') return map.get(addr) ?? null;
     let v;
     if (typeof addr === 'string') {
@@ -258,6 +277,8 @@ export function stringLookup(map) {
     }
     return v == null ? null : map.get(v) ?? null;
   };
+  if (ELF_ADDRESS_MAPS.has(map)) lookup.addressEvidenceOnly = true;
+  return lookup;
 }
 
 /** Reads strings for the app's open file (product and legacy decompiler views). */
@@ -266,6 +287,20 @@ export async function loadStringLiteralsForApp(app, lines, options = {}) {
   const regions = app?.store?.get?.('regions') ?? null;
   if (!file || !Array.isArray(regions)) return new Map();
   try {
+    // REG-ELF-DISPLAY-STRINGS (tests/decompiler/global-data-display.test.mjs).
+    // Player.hp = 100 starts with 'd', NUL. A second raw-region guess in
+    // Clean View would override the native display pass's rejection.
+    const format = app?.backend?.formatId ?? app?.store?.get?.('fileInfo')?.formatId;
+    const arch = app?.store?.get?.('architecture') ?? app?.backend?.platformInfo?.capability?.architecture;
+    if (format === 'elf' && (!arch || arch === 'arm64')) {
+      const cancelled = () => options.signal?.aborted || app?.patches?.size;
+      const uses = new Map();
+      const addresses = literalAddresses(lines, uses);
+      const strings = await wasmReadElfDisplayStrings(file, addresses, cancelled, uses);
+      if (!strings) return new Map();
+      ELF_ADDRESS_MAPS.add(strings);
+      return strings;
+    }
     return await loadStringLiterals(file, regions, lines, options);
   } catch {
     return new Map();

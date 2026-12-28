@@ -255,12 +255,13 @@ function parseImportNames(raw) {
   const MAX_STARTS_POOL_ENTRIES = 1_000_000;
   let totalPoolEntries = 0;
   const parsedByOffset = new Map();
+  const unchained = new Set();
   if (startsOffset + 4 <= raw.length) {
     const segCount = dv.getUint32(startsOffset, true);
     if (segCount <= 4096 && startsOffset + 4 + segCount * 4 <= raw.length) {
       for (let i = 0; i < segCount; i++) {
         const rel = dv.getUint32(startsOffset + 4 + i * 4, true);
-        if (!rel) continue;
+        if (!rel) { unchained.add(i); continue; }
         const s = startsOffset + rel;
         if (parsedByOffset.has(s)) {
           const cached = parsedByOffset.get(s);
@@ -303,7 +304,7 @@ function parseImportNames(raw) {
     const at = importsOffset + ordinal * stride;
     return format === 2 ? BigInt(dv.getInt32(at + 4, true)) : format === 3 ? dv.getBigUint64(at + 8, true) : 0n;
   };
-  return { names: createImportNameResolver(raw, symbolsOffset, nameOffsets), importAddend, formats, starts };
+  return { names: createImportNameResolver(raw, symbolsOffset, nameOffsets), importAddend, formats, starts, unchained };
 }
 
 /* `next` field position/stride per pointer format, mirroring dyld's
@@ -419,14 +420,14 @@ function segmentStarts(starts, segIndex, slot, seg) {
        pageCount; a MULTI index that points back into the page_start[] domain
        self-references the page's own marker and proves nothing (#5388
        review). */
-    if (oi < st.pageCount || oi >= st.pool.length) return null;
+    if (oi < st.pageCount || oi >= st.pool.length) return undefined;
     let terminated = false;
     for (let guard = 0; guard < 4096 && oi < st.pool.length; guard++, oi++) {
       const x = st.pool[oi];
       chainStarts.push(x & 0x7fff);
       if (x & 0x8000) { terminated = true; break; }
     }
-    if (!terminated) return null; // malformed multi-start list fails closed
+    if (!terminated) return undefined; // malformed multi-start list fails closed
   } else {
     chainStarts.push(start);
   }
@@ -546,13 +547,15 @@ function createSlotPointerReader(image, imports, read64, workBudget, exhausted) 
     const delta = slot - hit.s.vmaddr;
     if (delta < 0n || delta + 8n > hit.s.filesize) return null;
     const format = imports.formats.get(hit.i);
-    if (format == null) return null;
+    // #10208 (patch-emulate-ux): null proves a non-member. Undefined
+    // leaves membership unknown to the emulator. Both are nameless.
+    if (format == null) return imports.unchained.has(hit.i) ? null : undefined;
     /* A slot carries a chained fixup only when the segment's starts
        structure declares fixups on its page AND the slot lies on one of
        that page's chains (#5388).  START_NONE pages, off-chain slots and
        malformed chains must never launder raw bytes into an import name. */
     const segStarts = segmentStarts(imports.starts, hit.i, slot, hit.s);
-    if (segStarts == null) return null;
+    if (segStarts == null) return segStarts;
     const pageKey = `${hit.i}:${segStarts.page}`;
     let pageMemo = pageChainMemo.get(pageKey);
     if (!pageMemo) {
@@ -560,23 +563,25 @@ function createSlotPointerReader(image, imports, read64, workBudget, exhausted) 
       pageChainMemo.set(pageKey, pageMemo);
     }
     let member = pageMemo.valid.has(slot);
+    let incomplete = false;
     if (!member) {
       for (const chainStart of segStarts.chainStarts) {
         const cacheKey = `${pageKey}:${chainStart}`;
         let members = chainMembersCache.get(cacheKey);
         if (members === undefined) {
           members = await chainMembers(segStarts.st, segStarts.page, chainStart, hit.s, read64, image.base, pageMemo, workBudget);
-          if (exhausted()) return null;
+          if (exhausted()) return undefined;
           chainMembersCache.set(cacheKey, members);
         }
         /* A malformed chain proves no membership for its own start only; a
            later independent multi-start chain may still cover the slot. */
-        if (members !== null && members.has(slot)) { member = true; break; }
+        if (members === null) incomplete = true;
+        else if (members.has(slot)) { member = true; break; }
       }
     }
-    if (!member) return null;
+    if (!member) return incomplete ? undefined : null;
     const ptr = await read64(image.base + hit.s.fileoff + (slot - hit.s.vmaddr));
-    return ptr == null || exhausted() ? null : { ptr, format };
+    return ptr == null || exhausted() ? undefined : { ptr, format };
   };
 }
 
@@ -630,6 +635,8 @@ export async function openMachOSlots(file, sliceIndex = 0) {
   };
   const rebase = (target) => (target != null && inFile(target, 1) ? { kind: 'rebase', target } : null);
   return Object.freeze({
+    // #10208: an oversized payload or import table is not an empty chain.
+    hasChainMetadata: !!slotPointer,
     beginBatch() {
       if (work.exhausted || readLeft < 64 * 1024) slotPointer = freshPointerReader();
       work.steps = 0;
@@ -715,7 +722,7 @@ export async function openMachOSlots(file, sliceIndex = 0) {
       return out.length === length ? out : null;
     },
     /** `{kind:'import',name}`, `{kind:'rebase',target}` or null when unproven. */
-    async readSlot(addr) {
+    async readSlot(addr, { rebaseOnly = false } = {}) {
       if (!image.fixups) {
         /* Without chained fixups a rebased slot holds the plain address. A bind
            slot holds 0 (its name is in the dyld bind opcodes), so it stays
@@ -724,9 +731,17 @@ export async function openMachOSlots(file, sliceIndex = 0) {
         const raw = seg ? await read64(image.base + seg.fileoff + (addr - seg.vmaddr)) : null;
         return raw ? rebase(raw) : null;
       }
-      const found = slotPointer ? await slotPointer(addr) : null;
+      const found = await slotPointer?.(addr);
+      if (rebaseOnly && found === undefined) return { kind: 'unverified' };
       if (!found) return null;
       const decoded = decodeChainedPointer(found.ptr, found.format, header?.vmaddr ?? null);
+      // REG-EMU-REBASE. Once membership is proven, an unresolved bind
+      // (including addends) must not be read as scalar data in the emulator.
+      // Name consumers retain the original null-on-uncertainty contract.
+      if (rebaseOnly) {
+        const target = decoded && !decoded.invalidReason && !decoded.bind ? rebase(decoded.target) : null;
+        return target ?? { kind:'unresolved' };
+      }
       if (!decoded || decoded.invalidReason) return null;
       if (!decoded.bind) return rebase(decoded.target);
       const ordinal = bindOrdinal(found.ptr, found.format);

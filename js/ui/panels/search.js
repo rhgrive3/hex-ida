@@ -603,7 +603,6 @@ export function showSearch(app, opts = {}) {
   const resultArea = el('div', 'search-results-area');
   resultArea.append(results);
   sheet.body.append(chips, scopeRow, field, bar, status, resultArea); setKind(kind, {initial:true});
-  if (opts?.autorun && input.value.trim()) void run();
   input.addEventListener('input', () => {
     // #10214 (audit-9993-search-continuation.test.mjs): clearing "bl"
     // left six tappable hits, and a pending page could repopulate them.
@@ -861,7 +860,7 @@ export function showSearch(app, opts = {}) {
       results.append(createGoalBridgeRow({
         kind: 'goal',
         category: 'goal',
-        badge: '目的',
+        badge: pick('目的', 'Goal'),
         name: goalMatch.actionLabel,
         label: goalMatch.actionLabel,
         goal: goalMatch.goal,
@@ -950,4 +949,8 @@ export function showSearch(app, opts = {}) {
     if(items.length)void page();
     else addMore();
   }
+
+  // REG-SEARCH-AUTORUN: unified name matches render synchronously. Start
+  // only once pagination and progress callbacks are ready for every kind.
+  if (opts?.autorun && input.value.trim()) void run();
 }

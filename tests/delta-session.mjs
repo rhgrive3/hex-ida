@@ -304,6 +304,14 @@ function createMockIndexedDB() {
   assert.equal(parsedOk.hashMismatch, false);
   assert.equal(parsedOk.error, null);
   assert.equal(parsedOk.record.resume.lastAddress, bigAddr1);
+  // REG-DEVICE-RAW: only explicit, supported decoder choices survive import.
+  for (const rawArchitecture of ['arm64', 'x86_64', 'riscv64', 'unknown', 'mips', ['arm64']]) {
+    const record = { ...payloadWithBloat, resume: { ...payloadWithBloat.resume, rawArchitecture } };
+    const roundTrip = parseDeltaJson(serializeDeltaJson(record));
+    assert.equal(roundTrip.ok, true);
+    assert.equal(roundTrip.record.resume.rawArchitecture,
+      ['unknown', 'arm64', 'x86_64', 'riscv64'].includes(rawArchitecture) ? rawArchitecture : undefined);
+  }
   assert.equal(parsedOk.record.delta.bookmarks[0].addr, bigAddr1);
   assert.equal(parsedOk.record.delta.patches[0].offset, bigAddr2);
   assert.equal(parsedOk.record.resume.history[0].addr, bigAddr2);

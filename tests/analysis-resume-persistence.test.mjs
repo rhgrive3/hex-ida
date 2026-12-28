@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { App } from '../js/app.js';
+import { installSharedAppArtifacts } from '../js/analysis/shared-app-artifacts.js';
 import { SymbolIndex } from '../js/symbols.js';
 import { ProgramIndex } from '../js/program.js';
 import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState } from '../js/cache/analysis-resume.js';
@@ -162,16 +163,80 @@ function createKeyValueIndexedDB() {
   };
 }
 
+test('REG-DEVICE-STRING-RESUME: reopening the same build must not serve pre-filter ELF metadata', async () => {
+  const indexedDB = createKeyValueIndexedDB();
+  const options = { indexedDB, analysisIdentity:'same-build', storage:null };
+  const dynstr = { id:'dyn', section:'.dynstr', size:32n, vmAddr:0x1000n, stringMetadata:true, cstrings:false };
+  const payload = { id:'data', section:'.rodata', size:32n, vmAddr:0x2000n, cstrings:true };
+  const oldRows = Object.assign([{ addr:0x1001n, text:'libc.so.6', region:{ ...dynstr, stringMetadata:false, cstrings:true } }], { complete:true });
+  await new AnalysisResumeStore(options).put('session:elf:0', {
+    schemaVersion:2, analysisIdentity:'same-build', binaryId:'elf', sliceIndex:0,
+    stringIndex:oldRows, lastGoal:{ id:'keep' },
+  });
+  const requested = [];
+  const state = { fileInfo:{ name:'prog.elf' }, sliceIndex:0, regions:[dynstr, payload] };
+  const app = Object.assign(Object.create(App.prototype), targetApp(), {
+    analysisResume:new AnalysisResumeStore(options),
+    store:{ get:key => state[key] },
+    backend:{ gen:1, binaryId:'elf', async strings(request) {
+      requested.push(request.regionId);
+      return { complete:true, scannedBytes:request.maxBytes, results:[{ addr:0x2000n, text:'libc.so.6' }] };
+    } },
+  });
+  installSharedAppArtifacts(app);
+  assert.equal(await app.restoreAnalysisSession('elf', 0), true);
+  assert.equal(app.lastGoal.id, 'keep');
+  const rows = await app.ensureStrings();
+  assert.deepEqual(rows.map(row => [row.addr, row.text]), [[0x2000n, 'libc.so.6']], 'only the genuine payload literal survives');
+  assert.deepEqual(requested, ['data']);
+  assert.equal(await app.persistAnalysisSession(['strings']), true);
+  // An older tab preserves unknown fields while merging its own stale rows.
+  const current = await app.analysisResume.get('session:elf:0');
+  await app.analysisResume.put('session:elf:0', { ...current, stringIndex:oldRows });
+  app.stringIndex = null;
+  app.analysisResume = new AnalysisResumeStore(options);
+  assert.equal(await app.restoreAnalysisSession('elf', 0), true);
+  assert.deepEqual(app.stringIndex, rows);
+  assert.equal(app.lastGoal.id, 'keep');
+});
+
+test('REG-DEVICE-STRING-RESUME: discard legacy cursors even across independent saves, retain current raw rows', async () => {
+  const store = new AnalysisResumeStore({ indexedDB:createKeyValueIndexedDB(), analysisIdentity:'same-build' });
+  const cursor = { regionIndex:1, byteOffset:64, acceptedInRegion:1, epoch:1, sliceIndex:0 };
+  const partial = Object.assign([{ addr:1n, text:'libc.so.6' }], { complete:false, canContinue:true, cursor });
+  const legacy = { schemaVersion:2, analysisIdentity:'same-build', binaryId:'bin', sliceIndex:0, stringIndex:partial };
+  const app = targetApp();
+  assert.equal(applyAppAnalysisState(app, structuredClone(legacy)), false);
+  assert.equal(app.stringIndex, null);
+  await store.put('session:bin:0', legacy);
+  assert.equal(Object.hasOwn(await store.load('bin', 0), 'stringIndex'), false);
+  await store.save('bin', 0, captureAppAnalysisState(sourceApp(), ['symbols']));
+  assert.equal(Object.hasOwn(await store.get('session:bin:0'), 'stringIndex'), false);
+  assert.equal(applyAppAnalysisState(app, await store.load('bin', 0)), true);
+  assert.equal(app.symbols.functionCount, 2);
+  assert.equal(app.stringIndex, null);
+
+  const raw = Object.assign([{ addr:1n, text:'libc.so.6', region:{ id:'raw', vmAddr:0n } }], { complete:false, canContinue:true, cursor });
+  await store.save('bin', 0, captureAppAnalysisState({ stringIndex:raw }, ['strings']));
+  await store.save('bin', 0, captureAppAnalysisState(sourceApp(), ['lastGoal']));
+  assert.equal(applyAppAnalysisState(app, await store.load('bin', 0)), true);
+  assert.deepEqual(app.stringIndex, raw);
+  assert.equal(app.lastGoal.id, 'save-data');
+});
+
 test('analysis identity rollover cannot bless stale phase data during the first new save', async () => {
   const indexedDB = createKeyValueIndexedDB();
   const oldStore = new AnalysisResumeStore({ indexedDB, analysisIdentity:'build-old', storage:null });
-  await oldStore.save('bin-a', 0, { stringIndex:{ items:[{ text:'stale' }] }, lastGoal:{ id:'old' } });
+  await oldStore.save('bin-a', 0, captureAppAnalysisState(sourceApp(), ['strings', 'lastGoal']));
 
   const newStore = new AnalysisResumeStore({ indexedDB, analysisIdentity:'build-new', storage:null });
   await newStore.save('bin-a', 0, { lastGoal:{ id:'new' } });
   const restored = await newStore.load('bin-a', 0);
   assert.equal(restored.lastGoal.id, 'new');
   assert.equal(Object.hasOwn(restored, 'stringIndex'), false, 'old-build phase data must not survive a new-build partial checkpoint');
+  const app = targetApp();
+  assert.equal(applyAppAnalysisState(app, restored), true);
+  assert.equal(app.stringIndex, null);
 });
 
 test('corrupt compound snapshot is rejected atomically without partially replacing live analysis state', () => {

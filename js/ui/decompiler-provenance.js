@@ -6,9 +6,11 @@ import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { readingLine } from '../decompiler/reading-view.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
+import { debugLayoutsWasm } from '../decompiler/ida-batch-wasm.js';
 import { cStringLiteral } from '../decompiler/string-literals.js';
 import { nameDataSlots } from '../decompiler/data-slots.js';
 import { h, uiButton, plainTextInput } from './primitives.js';
+import { WIDE_WINDOW } from './window-size.js';
 
 const EMPTY = Object.freeze([]);
 
@@ -54,10 +56,14 @@ export function createReadingControls(text, code, redraw, { quickWrap = false, f
   )));
   hint.hidden = true;
   // Keep independent wrap choices for C and the longer annotated spelling.
-  const wraps = wrapsByFile.get(file) ?? { c: false, reading: true };
+  // REG-DEVICE-WRAP (tests/ui/pseudocode-layout.browser.mjs): main on
+  // a 320px phone spans 1522px. Follow the shell until the reader chooses
+  // a setting. Leave the legacy sheet's independent control alone.
+  const wide = quickWrap ? globalThis.matchMedia?.(WIDE_WINDOW) : null;
+  const wraps = wrapsByFile.get(file) ?? { c: undefined, reading: true };
   if (file && typeof file === 'object') wrapsByFile.set(file, wraps);
   const updateWrap = () => {
-    const enabled = hint.hidden ? wraps.c : wraps.reading;
+    const enabled = hint.hidden ? (wraps.c ?? wide?.matches === false) : wraps.reading;
     code.classList.toggle('wrap', enabled);
     wrap.setAttribute('aria-pressed', String(enabled));
     shortcut?.setAttribute('aria-pressed', String(enabled));
@@ -66,7 +72,7 @@ export function createReadingControls(text, code, redraw, { quickWrap = false, f
     cls: 'ui-secondary-action', pressed: false,
     onClick: () => {
       const mode = hint.hidden ? 'c' : 'reading';
-      wraps[mode] = !wraps[mode];
+      wraps[mode] = !code.classList.contains('wrap');
       updateWrap();
     },
   });
@@ -85,7 +91,12 @@ export function createReadingControls(text, code, redraw, { quickWrap = false, f
     },
   });
   updateWrap();
-  return { hint, button, wrap, shortcut, get enabled() { return !hint.hidden; } };
+  wide?.addEventListener('change', updateWrap);
+  return {
+    hint, button, wrap, shortcut,
+    get enabled() { return !hint.hidden; },
+    destroy() { wide?.removeEventListener('change', updateWrap); },
+  };
 }
 
 /** @param {any} row @param {any} content @param {any} [opts] */
@@ -1480,10 +1491,12 @@ export function createDecompilerProvenanceView(query, options = {}) {
       }
       return named.lines;
     };
-    const styleLines = () => applyUserVarNames(nameSlots(
-      options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt: recordingStringAt(stringAt), symbolFor }).lines),
-      userVarNames,
-    );
+    const styleLines = () => {
+      const styled = options.idaStyle === false ? baseClean
+        : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt: recordingStringAt(stringAt), symbolFor }).lines;
+      const lines = options.dwarf && options.idaStyle !== false ? debugLayoutsWasm(styled, options.dwarf) ?? styled : styled;
+      return applyUserVarNames(nameSlots(lines), userVarNames);
+    };
     let cleanLines = styleLines();
     let cleanViewOn = options.cleanView !== false;
     // The line-by-line view reads best with a short note per line; follow the
@@ -1508,8 +1521,11 @@ export function createDecompilerProvenanceView(query, options = {}) {
     const syncPreludeUi = (count = activePreludeCount) => {
       activePreludeCount = count;
       const hasPrelude = count > 0;
-      const showLabel = text(`▸ 関数前の定義（${count} 行）を表示`, `▸ Show preamble definitions (${count} lines)`);
-      const hideLabel = text(`▾ 関数前の定義（${count} 行）をたたむ`, `▾ Hide preamble definitions (${count} lines)`);
+      // REG-PREAMBLE-LINES (tests/ui/ipad-comfort.test.mjs): a single
+      // typedef can span three folded lines. Count lines in both labels.
+      const lineCount = `${count} ${count === 1 ? 'line' : 'lines'}`;
+      const showLabel = text(`▸ 関数前の定義（${count} 行）を表示`, `▸ Show preamble definitions (${lineCount})`);
+      const hideLabel = text(`▾ 関数前の定義（${count} 行）をたたむ`, `▾ Hide preamble definitions (${lineCount})`);
       const hint = text(
         'typedef・#pragma・#define・extern などの定義です。コピーやエクスポートには常に含まれます。',
         'Includes typedef, #pragma, #define, and extern definitions. Always included in Copy and Export.',
@@ -1528,8 +1544,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
         foldBar.replaceChildren(
           arrow,
           ' ',
+          // REG-PREAMBLE-LINES (tests/ui/ipad-comfort.test.mjs): hiding
+          // the English noun at <=480px left the button named only "3 lines".
           h('span', 'ui-fold-long', text('関数前の', '')),
-          text(`定義 ${count}行`, `Defs ${count}`),
+          text(`定義 ${count}行`, `Preamble · ${lineCount}`),
         );
         foldBar.removeAttribute('aria-label');
         foldBar.title = (preludeShown ? hideLabel : showLabel) + '\n' + hint;
@@ -2065,6 +2083,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       destroyed = true;
       renderSeq++;
       detachOutside();
+      reading.destroy();
       tokenHighlight?.destroy?.();
       tokenHighlight = null;
     },

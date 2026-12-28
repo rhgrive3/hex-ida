@@ -350,12 +350,16 @@ static bool fill_proto_from_entry(
     st->arg_buf[i] = make_param_type_desc(pe->arg_kinds[i]);
   }
   out->args = (clamped_arg_count > 0u) ? st->arg_buf : nullptr;
-  out->has_return = true;
-  out->ret = make_ret_type_desc(pe->ret_kind);
-  // Body evidence determines the return bank. A caller-only scan cannot.
+  // REG-ARM64-SPILL-PAIR (test_spilled_word_leaf): an inferred input
+  // mask with RET_NONE proves no result shape. Even a uint64_t placeholder
+  // would reject a caller reading both X0 and X1 after BL.
   const bool inferred = (pe->proto_flags & kCallProtoInferred) != 0u;
+  out->has_return = !inferred || pe->ret_kind != hex_known_sigs::RET_NONE;
+  if (out->has_return) out->ret = make_ret_type_desc(pe->ret_kind);
   out->callee_inferred = inferred && pe->leaf_evidence;
   out->caller_inferred = inferred && !out->callee_inferred;
+  out->leaf_gp_writes = pe->leaf_gp_writes;
+  out->leaf_gp_defined = pe->leaf_gp_defined;
   return true;
 }
 
@@ -414,6 +418,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     hex::decompiler::WorkBudget* session_budget,
     hex::decompiler::RodataSlice* rodata,
     const hex::decompiler::CalleeCode* callee_code,
+    hex::Span<const uint8_t> display_elf,
     hex::Arena& emit_arena,
     hex::Arena* scratch_arena,
     const char** out_text,
@@ -480,6 +485,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     v2_in.protos = &proto_lookup;
   }
   v2_in.user_ctx = uctx_ptr;
+  v2_in.display_elf = display_elf;
   v2_in.til = session_til;
   v2_in.budget = session_budget;
   if (rodata && rodata->bytes) {
@@ -491,6 +497,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   v2_in.output_intent = (emit_flags & HEX_EMIT_FLAG_RECOMPILE_C) != 0u
       ? decltype(v2_in.output_intent)::Recompile : decltype(v2_in.output_intent)::Display;
   v2_in.fold_global_addresses = (emit_flags & HEX_EMIT_FLAG_FOLD_GLOBALS) != 0u;
+  v2_in.display_objc_void_method = (emit_flags & HEX_EMIT_FLAG_OBJC_VOID_METHOD) != 0u && !is_swift;
 
   hex::decompiler::ir::ErrorTransfer transfer{};
   if (v2_in.output_intent == hex::decompiler::ir::IrV2OutputIntent::Recompile &&
@@ -647,6 +654,83 @@ bool resolve_known_library_call_proto(
   return true;
 }
 
+// REG-ARM64-SPILL-ARGS (test_spilled_word_leaf): GCC -O0 add spills W0
+// and W1 and reloads W1 as a temporary. Scanning caller writes also saw
+// the stale X2 from a preceding buffer copy. Count the actual register
+// inputs of a word leaf with a private, balanced spill frame.
+static uint32_t spilled_word_inputs(const uint32_t* words, const ir::DecInsn* dec, uint32_t n,
+                                    bool diamond, uint8_t& gp_writes, uint8_t& gp_defined) {
+  using namespace hex::decompiler::ir;
+  if (n < 3u || dec[0].kind != DEC_SP_ADD_IMM || dec[n - 1u].kind != DEC_SP_ADD_IMM)
+    return 0u;
+  const int64_t bytes = dec[n - 1u].imm_s;
+  if (bytes <= 0 || bytes > 256 || (bytes & 15) || dec[0].imm_s != -bytes) return 0u;
+
+  uint64_t slots = 0u, written = 0u, inputs = 0u;
+  uint64_t entry_slots = 0u, entry_written = 0u, fallthrough_written = 0u;
+  uint32_t alternate = 0u;
+  bool flags_defined = false;
+  for (uint32_t i = 1u; i + 1u < n; ++i) {
+    const auto& op = dec[i];
+    // REG-ARM64-SPILL-DIAMOND (test_word_diamond): B.cond splits two
+    // arms. Only the shared frame teardown may follow their join.
+    if (diamond && op.kind == DEC_B_COND) {
+      if (!flags_defined || alternate || op.target_idx <= i + 1u || op.target_idx >= n - 1u)
+        return 0u;
+      alternate = op.target_idx;
+      if (dec[alternate - 1u].kind != DEC_B || dec[alternate - 1u].target_idx != n - 1u)
+        return 0u;
+      entry_slots = slots;
+      entry_written = written;
+      continue;
+    }
+    if (diamond && i + 1u == alternate) {
+      if (!slots || !(written & 1u)) return 0u;
+      fallthrough_written = written;
+      slots = entry_slots;
+      written = entry_written;
+      continue;
+    }
+    if (op.width != 32u || (op.flags & (DEC_FLAG_FP_SIMD | DEC_FLAG_USES_SP))) return 0u;
+    switch (op.kind) {
+      case DEC_MEM_LOAD: case DEC_MEM_STORE: {
+        // [SP,#bytes] is an incoming argument. Only initialized private
+        // words can be read, with no aliases, indexing or writeback.
+        if (op.rn != 31u || op.addr_mode != ADDR_UNSIGNED_OFFSET || op.aux != 4u ||
+            op.imm_s < 0 || op.imm_s > bytes - 4) return 0u;
+        const uint64_t slot = 1ULL << (op.imm_s / 4);
+        if (op.kind == DEC_MEM_STORE) slots |= slot;
+        else if (!(slots & slot)) return 0u;
+        break;
+      }
+      case DEC_ADD_REG: case DEC_SUB_REG: case DEC_ADD_IMM: case DEC_SUB_IMM:
+      case DEC_LOGIC_REG: case DEC_LOGIC_IMM: case DEC_MADD: case DEC_MSUB:
+      case DEC_MOVZ: case DEC_MOVN:
+        break;
+      case DEC_COND_SEL:
+        if (!diamond || !flags_defined) return 0u;
+        break;
+      default: return 0u;
+    }
+    if (op.flags & DEC_FLAG_SETS_FLAGS) flags_defined = true;
+    const auto effects = arm64_reg_effects(words[i], op);
+    if (effects.may_write & ~(diamond ? 0xffULL : 0x3ffffULL)) return 0u;
+    gp_writes |= static_cast<uint8_t>(effects.may_write & 0xfeu);
+    inputs |= effects.reads & ~written;
+    written |= effects.writes;
+  }
+  // REG-ARM64-DIAMOND-PAIR (test_word_diamond): X1 can be a result
+  // only when both paths define it. A name conveys no result shape.
+  if (diamond && (!alternate || inputs != 1u)) return 0u;
+  // #10208 (test_word_diamond): the union clobbers incoming registers,
+  // but only the intersection can supply independent Swift return pieces.
+  gp_defined = static_cast<uint8_t>((diamond ? fallthrough_written & written : written) & 0xfeu);
+  if (!slots || !(written & 1u) || !inputs || inputs > 0xffu || (inputs & (inputs + 1u))) return 0u;
+  uint32_t count = 0u;
+  for (; inputs; inputs >>= 1u) ++count;
+  return count;
+}
+
 // #10016, test_leaf_call_evidence. A caller may only set X0 before
 // BL while the target reads X0 and the incoming X1. Collect actual entry
 // uses before DCE, including addresses, rather than counting destinations
@@ -673,8 +757,24 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
   opts.run_optimize = false;
   const auto st = build_arm64_ssa(scratch, words, n + 1u, addr, &opts, &fn);
   if (st != HEX_OK) return st;
-  if (fn.num_blocks != 1u || fn.terms[0].op != TERM_RET ||
+  // Limit this refinement to the named-call argument scan.
+  const bool diamond = fn.num_blocks == 4u && n <= 32u && ctx.lookup_name(addr);
+  if ((!diamond && fn.num_blocks != 1u) || fn.terms[fn.num_blocks - 1u].op != TERM_RET ||
       fn.ret_abi_ambiguous || !fn.has_ret_val) return HEX_ERR_UNSUPPORTED;
+
+  uint8_t gp_writes = 0u;
+  uint8_t gp_defined = 0u;
+  if (const uint32_t count = spilled_word_inputs(words, fn.dec, n, diamond, gp_writes, gp_defined)) {
+    // REG-ARM64-SPILL-TAIL (test_spilled_word_leaf): reading an untouched
+    // X1 after BL consumes its original value. A load into W1, however,
+    // can provide a second result. Keep preservation separate from arity.
+    uint8_t kinds[8]{};
+    for (uint32_t i = 0u; i < count; ++i) kinds[i] = PK_UINT;
+    // Let the caller establish whether the second result is used.
+    const auto result = diamond && !(gp_defined & 2u) ? RET_UINT : RET_NONE;
+    return ctx.add_call_proto(addr, count, result, kCallProtoInferred, kinds, count, true, gp_writes, gp_defined);
+  }
+  if (diamond) return HEX_ERR_UNSUPPORTED;
 
   // A single scalar bank and width must describe the entire leaf. In
   // particular a call, stack access or a second result register requires
@@ -761,7 +861,7 @@ HexStatus try_emit_arm64_ir_pipeline_session(
   const HexStatus st = try_emit_arm64_ir_pipeline_impl(
       words, word_count, base_addr, func_name_utf8, func_name_len,
       session.emit_flags, session.uctx, session.til, session.abi, &session.budget, &session.rodata,
-      &session.callee_code,
+      &session.callee_code, session.display_elf,
       *session.emit, session.scratch,
       &txt, &txt_len, &lm, &lm_cnt, &uctx_applied, &loss_flags, &session.result.uncertain_call_pc);
   if (st == HEX_OK && txt && txt_len > 0u) {
@@ -790,7 +890,7 @@ HexStatus try_emit_arm64_ir_pipeline(
     uint32_t* out_linemap_count) {
   return try_emit_arm64_ir_pipeline_impl(
       words, word_count, base_addr, func_name_utf8, func_name_len,
-      emit_flags, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+      emit_flags, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {},
       emit_arena, g_ir_scratch_arena,
       out_text, out_text_len, out_linemap, out_linemap_count, nullptr, nullptr);
 }

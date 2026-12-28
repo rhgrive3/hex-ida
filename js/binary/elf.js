@@ -4,6 +4,7 @@ import { elfExactFunctionStartRejection, elfFunctionExtentRejection, executableE
 import { markELFMetadataPartial } from './elf-budget.js';
 import { functionSeed, mergeFunctionSeeds } from './model.js';
 import { ByteView } from './reader.js';
+import { attachAarch64Startup } from './elf-aarch64-startup.js';
 import { retainElfLoaderEntryExtents } from './elf-loader-entry-extent.js';
 
 function executableOwnerForSymbol(image, symbol) {
@@ -97,7 +98,7 @@ function validateElfVersion(input) {
 
 export function parseELF(input, options = {}) {
   validateElfVersion(input);
-  return suppressElfMappingSymbolFunctionNames(
-    retainElfLoaderEntryExtents(repairElfZeroAddressFunctionSeeds(parseELFCore(input, options))),
-  );
+  const image = repairElfZeroAddressFunctionSeeds(parseELFCore(input, options));
+  attachAarch64Startup(image, options);
+  return suppressElfMappingSymbolFunctionNames(retainElfLoaderEntryExtents(image));
 }

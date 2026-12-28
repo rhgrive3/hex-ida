@@ -53,8 +53,8 @@ test('candidate sheet separates field evidence from navigable function candidate
   assert.deepEqual(resumeCases, {rtti:{notice:1,action:false},
     both:{notice:1,action:true},failed:{notice:1,action:false},invoked:1});
 
-  const show = async (pin, candidates = [], lang = 'en', query = null) => {
-    await page.evaluate(async ({ pin, candidates, lang, query }) => {
+  const show = async (pin, candidates = [], lang = 'en', query = null, ranking = {}) => {
+    await page.evaluate(async ({ pin, candidates, lang, query, ranking }) => {
       const { closeAllSheets } = await import('/js/ui.js');
       const { setLang } = await import('/js/i18n.js');
       const { showCandidates } = await import('/js/ui/panels/investigation.js');
@@ -70,13 +70,13 @@ test('candidate sheet separates field evidence from navigable function candidate
       window.__lastApp = app;
       investigationServiceFor(app).investigate = async () => ({
         completeness: { complete: true, reasons: [] },
-        ranked: { candidates, matchedStrings:[] },
+        ranked: { ...ranking, candidates, matchedStrings:[] },
         pin,
       });
       const {compileGoal} = await import('/js/goalc.js');
       const compiled = query && compileGoal(query);
       showCandidates(app, compiled ? {...compiled.goal,query:compiled} : { en: 'Brightness', ja: '明るさ', text: 'brightness' });
-    }, { pin, candidates, lang, query });
+    }, { pin, candidates, lang, query, ranking });
     return page.locator('#overlays .sheet:not(.parked) .sheet-body');
   };
   const field = { kind: 'field', className: 'Display', field: { name: '_brightness', offset: 0, size: 4 } };
@@ -221,6 +221,118 @@ test('candidate sheet separates field evidence from navigable function candidate
   await sheet.getByRole('button', { name:/Display::render/ }).click();
   assert.equal(await page.evaluate(() => window.__openedCandidate), 0x20n);
   assert.equal(await page.evaluate(() => window.__lastApp.lastGoalContext.pinpoint), null);
+
+  // REG-GOAL-COUNTS: one preview leaves 39 more rows from a bounded
+  // ranking. The pool includes other kinds, so it is never a name count.
+  const names = Array.from({length:40}, (_, i) => ({addr:BigInt(16*(i+1)), reasons:[owner]}));
+  sheet = await show(null, names, 'en', 'HP', {total:1204, notes:['class-owner-matches-capped']});
+  const count = sheet.locator('.inv-candidate-count');
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  assert.equal(await count.count(), 1);
+  assert.match(await count.innerText(), /1 shown.*40 listed.*1,204 ranked.*name matches limited/i);
+  assert.match(await sheet.locator('summary').innerText(), /Name matches \(39\).*1 above/);
+  assert.match(await sheet.innerText(), /Static evidence.*Callers unknown.*String references unknown.*Field access unknown/);
+  await sheet.locator('summary').click();
+  await count.filter({hasText:'40 shown'}).waitFor();
+  await sheet.getByRole('searchbox').fill('render');
+  assert.match(await count.innerText(), /1 shown.*40 listed/);
+  await sheet.getByRole('searchbox').fill('');
+  assert.match(await count.innerText(), /40 shown.*40 listed/);
+  assert.doesNotMatch(await sheet.innerText(), /Confirmed|Strongest answer/);
+  sheet = await show(null, [
+    {addr:0x10n, reasons:[owner, ref]}, {addr:0x20n, reasons:[owner]},
+    {addr:0x30n, reasons:[{code:'name-match'}]}, {addr:0x40n, reasons:[{code:'called-by-match'}]},
+  ], 'en', 'HP', {total:718});
+  assert.match(await sheet.locator('.inv-candidate-count').innerText(), /718 ranked.*3 name matches in list/);
+
+  sheet = await show({kind:'function', verdict:'ambiguous', top:{addr:0x20n}}, [
+    {addr:0x20n, calledCount:1, reasons:[ref, {code:'store',detail:{n:3}}]},
+    {addr:0x40n, structuralOnly:true, reasons:[{code:'threshold-coefficient'}]},
+  ], 'en', null, {total:1, numericLeadCount:1});
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  const bodyText = await sheet.innerText();
+  assert.match(bodyText, /Static evidence.*Callers found.*String references found.*Field access unknown/);
+  assert.ok(bodyText.indexOf('Static evidence') < bodyText.indexOf('Ambiguous'));
+  assert.match(bodyText, /2 shown.*2 listed.*1 ranked.*1 additional/);
+  sheet = await show({kind:'field', verdict:'ambiguous', top:{...field, sites:[{addr:0x20n}]}}, []);
+  await sheet.getByText('Field result', {exact:true}).waitFor();
+  assert.match(await sheet.innerText(), /Field access unknown/);
+  assert.doesNotMatch(await sheet.innerText(), /Field access on/);
+  sheet = await show({kind:'field', verdict:'ambiguous', top:{...field, evidence:[{code:'access-proven'}]}}, []);
+  await sheet.getByText('Field result', {exact:true}).waitFor();
+  assert.match(await sheet.innerText(), /Field access found/);
+  sheet = await show({kind:'function', verdict:'confirmed', top:{addr:0x20n}}, names);
+  await sheet.getByText('Strongest answer', {exact:true}).waitFor();
+  assert.doesNotMatch(await sheet.innerText(), /Static evidence|40 ranked/);
+
+  // REG-GOAL-CURSOR: continuing a manual goal opened with a partial
+  // automatic index must keep its WASM cursor. Later goals reuse the result.
+  await page.evaluate(async () => {
+    const {closeAllSheets} = await import('/js/ui.js');
+    const {showCandidates} = await import('/js/ui/panels/investigation.js');
+    const {investigationServiceFor} = await import('/js/analysis/investigation-service.js');
+    const {installSharedAppArtifacts} = await import('/js/analysis/shared-app-artifacts.js');
+    closeAllSheets();
+    const reads = [];
+    const regions = [{id:'r', section:'__cstring', size:8388608n, vmAddr:0x1000n}];
+    const app = { store:{get:k => k === 'regions' ? regions : null}, backend:{gen:1, async strings(opts) {
+      reads.push([!!opts.autoWasm, opts.startOffset || 0]);
+      return {complete:true, scannedBytes:opts.maxBytes, results:[]};
+    }}};
+    installSharedAppArtifacts(app);
+    const service = investigationServiceFor(app);
+    const first = await service.collectStrings({autoWasm:true});
+    window.__goalScan = {app, reads, service};
+    service.investigate = async () => {
+      if (app.stringIndex !== first) window.__goalScan.resumed = true;
+      return {ranked:{candidates:[]}, context:{strings:app.stringIndex},
+        completeness:{complete:app.stringIndex.complete, reasons:['input-budget']}};
+    };
+    showCandidates(app, {id:'hp', en:'HP'});
+  });
+  await sheet.getByRole('button', {name:'Continue scanning'}).click();
+  await page.waitForFunction(() => window.__goalScan.resumed);
+  const scan = await page.evaluate(async () => {
+    const {app, reads, service} = window.__goalScan;
+    delete window.__goalScan;
+    const second = app.stringIndex;
+    const next = await service.collectStrings({completeScan:true});
+    return {reads, complete:second.complete, same:second === next};
+  });
+  assert.deepEqual(scan, {reads:[[true, 0], [true, 4194304]], complete:true, same:true});
+
+  // REG-GOAL-CALLEES: a main that mentions HP also calls printf and
+  // strlen. A generic comparison inside another callee adds no HP link.
+  const edge = { code:'called-by-match', detail:{ fromName:'main' } };
+  const nearby = Array.from({ length:9 }, (_, i) => ({
+    addr:0x300n + BigInt(16 * i), reasons:i ? [edge] : [edge, { code:'compare' }, { code:'store' }],
+  }));
+  sheet = await show(null, [
+    { addr:0x20n, reasons:[edge, { code:'name-match' }] },
+    ...nearby,
+    { addr:0x40n, reasons:[edge], verdict:'confirmed' },
+    { addr:0x50n, reasons:[edge, { code:'future-evidence' }] },
+  ], 'en', 'HP');
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  const rankedRows = sheet.locator('li.tappable').filter({ hasText:/0x[0-9a-f]+/i }).visible();
+  assert.equal(await rankedRows.count(), 3);
+  const linked = sheet.getByText('Called by a match (9)', {exact:true});
+  await linked.click();
+  assert.equal(await rankedRows.count(), 12);
+  await linked.click();
+  await sheet.getByRole('searchbox').fill('0x00000300');
+  assert.equal(await rankedRows.count(), 1);
+  assert.match(await rankedRows.innerText(), /Unverified/);
+
+  sheet = await show(null, [
+    { addr:0x20n, reasons:[edge, { code:'name-match' }] },
+    ...nearby.slice(0, 2),
+  ], 'en', 'HP');
+  await sheet.getByText('Called by a match (2)', {exact:true}).waitFor();
+  await sheet.getByRole('searchbox').fill('0x00000300');
+  const shortHit = sheet.locator('li.tappable').filter({ hasText:/0x[0-9a-f]+/i }).visible();
+  assert.equal(await shortHit.count(), 1);
+  assert.match(await shortHit.innerText(), /0x00000300/i);
 
   // REG-AUTO-STRUCTURE: a full page of name or text matches must not hide
   // a distinct structural observation or present it as the strongest answer.

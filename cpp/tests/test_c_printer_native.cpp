@@ -85,6 +85,48 @@ static void init_arena(uint8_t* storage, size_t cap, hex::Arena& arena) {
   arena.init_fixed(storage, cap);
 }
 
+// REG-DISPLAY-WORD-SENTINEL. The default arm of a classifier loads
+// MOVN W0,#0. Its bits do not prove a signed function declaration.
+static void test_display_word_sentinel() {
+  static uint8_t buf[1024 * 1024];
+  auto print = [&](CType dst, uint64_t bits, bool strict, bool assign, bool comment) {
+    hex::Arena arena;
+    init_arena(buf, sizeof(buf), arena);
+    CAstBuilder b(&arena);
+    CFuncAst f{};
+    f.name = "result";
+    f.ret_type = dst;
+    auto* literal = b.make_const_int(bits, CType::u(32), false, true);
+    CDecl local = b.make_decl("value", dst);
+    CStmt* body[2]{};
+    if (assign) {
+      f.locals = &local;
+      f.local_count = 1;
+      body[0] = b.make_assign(b.make_var("value", dst), literal, CASSIGN_EQ);
+      body[1] = b.make_return(b.make_var("value", dst));
+    } else {
+      body[0] = b.make_return(literal);
+    }
+    if (comment) body[0]->comment = "existing";
+    f.body = b.make_block(body, assign ? 2u : 1u);
+    CPrinterOptions opts{};
+    opts.strict_int_to_ptr = strict;
+    const auto result = print_c_function(arena, f, opts);
+    assert(result.ok);
+    return std::string(result.text, result.text_len);
+  };
+  for (bool assign : {false, true}) {
+    const auto u32 = CType::u(32);
+    const auto shown = print(u32, UINT32_MAX, false, assign, false);
+    assert(shown.find("0xFFFFFFFF; // -1 as int32_t") != std::string::npos);
+    assert(print(u32, UINT32_MAX, true, assign, false).find("//") == std::string::npos);
+    assert(print(CType::u(64), UINT32_MAX, false, assign, false).find("//") == std::string::npos);
+    assert(print(u32, UINT32_MAX - 1u, false, assign, false).find("//") == std::string::npos);
+    const auto noted = print(u32, UINT32_MAX, false, assign, true);
+    assert(noted.find("// existing") != std::string::npos && noted.find("-1 as") == std::string::npos);
+  }
+}
+
 // B6-003/005/006: the signed NEG overflow domain is a singleton. Check
 // the actual printed expression against the exact 64-bit modular result
 // as a C constant expression, with overflow diagnostics promoted to errors.
@@ -5286,6 +5328,7 @@ int main() {
   static_assert(CType::custom(hex::StringView("ret"), 256u).width_bits == 256u);
   static_assert(CType::custom(hex::StringView("ret"), 384u).width_bits == 384u);
   static_assert(CType::custom(hex::StringView("ret"), 512u).width_bits == 512u);
+  test_display_word_sentinel();
   test_integer_grouping_and_literals();
   test_minimal_parens_and_casts();
   test_decl_aggregation_indent_and_linemap();

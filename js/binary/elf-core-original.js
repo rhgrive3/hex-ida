@@ -1,7 +1,7 @@
 import { ByteView } from './reader.js';
 import { BinaryImage, functionSeed, sectionHasMappedAddress } from './model.js';
 import { parseEhFrameHeader, parseEhFrameSection } from './elf-unwind.js';
-import { parseProgramDynamic } from './elf-dynamic.js';
+import { dynamicSymbolKind, parseProgramDynamic } from './elf-dynamic.js';
 import { createELFMetadataBudget, markELFMetadataPartial } from './elf-budget.js';
 import { elfExactFunctionStartRejection, elfFunctionExtentRejection, elfInstructionStartAlignmentRejection, elfInstructionTargetRejection, elfLoaderEntrySectionAnalysisWindow, elfSectionFileSpanConsistentWithLoads, executableELFRange } from './elf-mapping.js';
 import { publishELFRelocationTargets, relocationFieldWidth } from './elf-relocation-target.js';
@@ -27,6 +27,7 @@ function decodeElfSymbolUtf8(bytes, start, len) {
 
 const ET_REL = 1;
 const ET_EXEC = 2;
+const ET_DYN = 3;
 const PT_LOAD = 1;
 const PT_GNU_EH_FRAME = 0x6474e550;
 const PN_XNUM = 0xffff;
@@ -1037,26 +1038,30 @@ export function parseSymbols(r, table, sections, image, bits, elfType, budget, o
     // STT_TLS: a defined TLS symbol's st_value is its TLS offset, not a
     // virtual address (ELF gABI). It must never enter the VA domain or
     // image.exports as a canonical address (#5843).
+    // REG-ELF-STT-FILE (tests/issue-5009-elf-unknown-symbol-address.mjs):
+    // binary-test.c is a source record (typically SHN_ABS, value 0). Preserve
+    // its table index and raw value without assigning any VA or linkage.
+    const kind = dynamicSymbolKind(type);
+    const file = kind === 'file';
     const tls=type===6;
     const isArm32=Number(image.metadata.machine)===40||image.arch==='arm';
     const isThumb=isArm32&&(type===2||type===STT_GNU_IFUNC)&&(value&1n)===1n;
     const effectiveValue=isThumb?(value&~1n):value;
-    const address=sectionIdentityKnown&&!tls?symbolAddressForELF(elfType,effectiveValue,resolvedShndx,sections,extendedSectionIndex):null;
+    const address=sectionIdentityKnown&&!tls&&!file?symbolAddressForELF(elfType,effectiveValue,resolvedShndx,sections,extendedSectionIndex):null;
     // STB_GNU_UNIQUE (10) is a process-wide unique global binding (GNU ELF
     // ABI): it must stay in the export/linkage truth, not be lumped into an
     // anonymous `bind-N` bucket (#5844).
     const binding=bind===0?'local':bind===1?'global':bind===2?'weak':bind===STB_GNU_UNIQUE?'gnu-unique':`bind-${bind}`;
-    const kind=type===2?'function':type===1?'object':type===3?'section':tls?'tls':type===STT_GNU_IFUNC?'indirect-function':`type-${type}`;
     const ifunc=type===STT_GNU_IFUNC&&defined===true&&!common;
     const riscvVariantCcFlag=image.metadata.machine===EM_RISCV&&(other&STO_RISCV_VARIANT_CC)!==0;
     const riscvVariantCc=riscvVariantCcFlag&&type===2;
     const aarch64VariantPcsFlag=Number(image.metadata.machine)===EM_AARCH64&&(other&STO_AARCH64_VARIANT_PCS)!==0;
     const aarch64VariantPcs=aarch64VariantPcsFlag&&type===2;
-    const canonicalAddress=tls?null:sectionIdentityKnown?(elfType===ET_REL&&normal&&address==null?null:(address??0n)):null;
+    const canonicalAddress=tls||file?null:sectionIdentityKnown?(elfType===ET_REL&&normal&&address==null?null:(address??0n)):null;
     const sym={name:name||'',address:canonicalAddress,originalValue:value,isThumb,size,kind,binding,defined,sectionIndex:sectionIdentityKnown?resolvedShndx:null,visibility:other&3,stOther:other,processorSpecificOther:other&~3,riscvVariantCcFlag,riscvVariantCc,aarch64VariantPcsFlag,aarch64VariantPcs,callingConvention:aarch64VariantPcs?'aarch64-variant-pcs':riscvVariantCc?'riscv-vector-variant':null,source:table.type===SHT_DYNSYM?'dynsym':'symtab',index:i,tableIndex:table.index,...(ifunc?{resolverAddress:address??(elfType===ET_REL&&normal?null:effectiveValue),resolution:'runtime-resolver'}:{}),
-      ...(tls?{tlsOffset:value}:{}),...(common?{commonAlignment:value,commonSize:size,allocation:'common-unallocated'}:{}),sectionRelative:elfType===ET_REL&&normal?{sectionIndex:resolvedShndx,offset:effectiveValue}:null,addressDomain:tls?'tls-offset':common?'common-unallocated':elfType===ET_REL&&normal?(address==null?'section-relative-unmapped':'section-relative-synthetic'):'virtual'};
+      ...(tls?{tlsOffset:value}:{}),...(common?{commonAlignment:value,commonSize:size,allocation:'common-unallocated'}:{}),sectionRelative:!file&&elfType===ET_REL&&normal?{sectionIndex:resolvedShndx,offset:effectiveValue}:null,addressDomain:file?'file':tls?'tls-offset':common?'common-unallocated':elfType===ET_REL&&normal?(address==null?'section-relative-unmapped':'section-relative-synthetic'):'virtual'};
     image.symbols.push(sym);
-    const externallyVisible=Boolean(name)&&(bind===1||bind===2||bind===STB_GNU_UNIQUE);
+    const externallyVisible=!file&&Boolean(name)&&(bind===1||bind===2||bind===STB_GNU_UNIQUE);
     if(defined===false&&externallyVisible){if(!budget.take({objects:1,operations:1,estimatedHeapBytes:160},'symbol-import')){authoritative=false;break;}image.imports.push({name,library:null,ordinal:null,weak:bind===2,symbolIndex:i,tableIndex:table.index,source:'elf-dynsym',sites:[]});}
     if(defined===true&&externallyVisible&&(sym.visibility===0||sym.visibility===3)){
       // TLS exports keep their name/visibility fact but never mint a VA:
@@ -1206,8 +1211,22 @@ function parseRelocations(r, sec, sections, image, bits, elfType, budget, indexe
   if(declaredBig>BigInt(fileCapacity))budget.partial(`relocations:${sec.index}:truncated`,`ELF relocation section ${sec.index} exceeds its file-backed capacity`);
   const symbolTable=sections[sec.link];
   const symbolMinEnt=BigInt(bits===64?24:16);
-  const linkedSymbolTable=symbolTable&&(symbolTable.type===SHT_SYMTAB||symbolTable.type===SHT_DYNSYM);
-  if(!linkedSymbolTable){budget.partial(`relocations:${sec.index}:symbol-table-link`,`ELF relocation section ${sec.index} has invalid sh_link ${sec.link}; expected SHT_SYMTAB or SHT_DYNSYM`);return;}
+  const linkedSymbolTable = sec.link !== SHN_UNDEF && symbolTable
+    && (symbolTable.type === SHT_SYMTAB || symbolTable.type === SHT_DYNSYM);
+  // REG-ELF-STATIC-RELA (tests/issue-8096-elf-unmapped-relocation-target.mjs):
+  // static glibc .rela.plt uses sh_link=0 for IRELATIVE. Only an allocated
+  // runtime table may omit its link, and each record must be symbol-free.
+  // A forged section zero is never a symbol table (#8741). Keep #3977's
+  // rejection of ET_REL and incorrect nonzero links.
+  const invalidLink = () => budget.partial(`relocations:${sec.index}:symbol-table-link`,
+    `ELF relocation section ${sec.index} has invalid sh_link ${sec.link}; expected SHT_SYMTAB or SHT_DYNSYM`);
+  if (!linkedSymbolTable && !(sec.link === SHN_UNDEF && symbolTable?.type === 0
+      && (elfType === ET_EXEC || elfType === ET_DYN)
+      && bits === 64 && sec.type === SHT_RELA && (sec.flags & SHF_ALLOC) !== 0n && count > 0
+      && elfSectionFileSpanConsistentWithLoads(image, sec.addr, sec.size, sec.offset))) {
+    invalidLink();
+    return;
+  }
   let symbolEntryCount=null;
   if(linkedSymbolTable){
     if(symbolTable.entsize<symbolMinEnt){
@@ -1229,6 +1248,18 @@ function parseRelocations(r, sec, sections, image, bits, elfType, budget, indexe
     const p=tableStart+i*ent;let offset,addend=null,symIndex,type;
     if(bits===64){offset=r.u64(p);const info=r.u64(p+8);symIndex=Number(info>>32n);type=Number(info&0xffffffffn);if(sec.type===SHT_RELA)addend=r.i64(p+16);}
     else{offset=BigInt(r.u32(p));const raw=r.u32(p+4);symIndex=raw>>>8;type=raw&0xff;if(sec.type===SHT_RELA)addend=BigInt(r.i32(p+8));}
+    if (!linkedSymbolTable) {
+      const machine = image.metadata.machine;
+      const relative = (machine === EM_AARCH64 && (type === 1027 || type === 1032))  // RELATIVE, IRELATIVE
+        || (machine === 62 && (type === 8 || type === 37)); // x86-64 RELATIVE, IRELATIVE
+      if (symIndex !== 0 || !relative) { invalidLink(); continue; }
+    }
+    // REG-ELF-STT-FILE: a malformed JUMP_SLOT cannot bind a filename
+    // (tests/issue-8096-elf-unmapped-relocation-target.mjs).
+    if (symIndex !== 0 && byIndex.get(symIndex)?.kind === 'file') {
+      budget.partial(`relocations:${sec.index}:file-symbol`, `ELF relocation section ${sec.index} references STT_FILE symbol ${symIndex}`);
+      continue;
+    }
     let address=offset,fileOffset=image.addressToOffset(offset),addressDomain='virtual';
     if(elfType===ET_REL){
       if(target.syntheticAddr==null){budget.partial(`relocations:${sec.index}:target-section-alignment`,`ELF ET_REL relocation target section ${target.index} has no canonical synthetic address because its sh_addralign is invalid`);continue;}
@@ -1247,7 +1278,7 @@ function parseRelocations(r, sec, sections, image, bits, elfType, budget, indexe
     }
     if(symIndex!==0&&linkedSymbolTable&&symbolEntryCount==null)continue;
     if(symIndex!==0&&symbolEntryCount!=null&&BigInt(symIndex)>=symbolEntryCount){budget.partial(`relocations:${sec.index}:symbol-index-range`,`ELF relocation section ${sec.index} references symbol index ${symIndex} outside its associated table count ${symbolEntryCount}`);continue;}
-    const sym=byIndex.get(symIndex)||null;
+    const sym=symIndex===0?null:byIndex.get(symIndex)||null;
     image.relocations.push({address,fileOffset,type,symbol:(sym&&sym.name)?sym.name:null,symbolIndex:symIndex,addend,section:sec.name,source:sec.type===SHT_RELA?'RELA':'REL',symbolTableIndex:sec.link,sectionRelative:elfType===ET_REL?{sectionIndex:sec.info,offset}:null,addressDomain});
     if(sym&&sym.defined===false){const cand=importBySymbol.get(symIndex)||null;const imp=cand&&cand.name===sym.name?cand:null;if(imp){if(!budget.take({objects:1,operations:1,estimatedHeapBytes:96},'relocation-import-site'))break;imp.sites.push({address,offset:fileOffset,kind:'relocation',type,sectionRelative:elfType===ET_REL?{sectionIndex:sec.info,offset}:null});}}
   }

@@ -574,6 +574,8 @@ function normalizeDeltaForStorage(input) {
     displayMode: rawResume.displayMode === 'asm' || rawResume.displayMode === 'hex'
       ? rawResume.displayMode
       : null,
+    ...(['unknown', 'arm64', 'x86_64', 'riscv64'].includes(rawResume.rawArchitecture)
+      ? { rawArchitecture: rawResume.rawArchitecture } : {}),
     routePath: stringOrNull(rawResume.routePath, 240),
     history,
     historyIndex,
@@ -629,6 +631,7 @@ function hydrateDeltaRecord(stored) {
       lastFunction: toBigIntAddress(normalized.resume.lastFunction),
       lastRegionId: normalized.resume.lastRegionId,
       displayMode: normalized.resume.displayMode,
+      ...(normalized.resume.rawArchitecture ? { rawArchitecture: normalized.resume.rawArchitecture } : {}),
       routePath: normalized.resume.routePath,
       history: normalized.resume.history.map(hydrateHistoryEntry).filter(Boolean),
       historyIndex: normalized.resume.historyIndex,

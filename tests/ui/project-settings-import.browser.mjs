@@ -52,7 +52,76 @@ async function run() {
   try {
     await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => !!window.__app, null, { timeout: 10000 });
-    await page.evaluate(() => window.__app.openSample());
+    await page.route('**/js/sample.js', route => route.fulfill({ status: 404, body: '' }));
+    await page.evaluate(async () => {
+      await window.__app.openFile(new File([], 'empty.bin'));
+      await window.__app.openSample();
+    });
+    assert.equal(await page.locator('#overlays [role="alertdialog"]').count(), 1);
+    const sampleFailure = await page.locator('#overlays [role="alertdialog"] h3').innerText();
+    assert.equal(sampleFailure, await page.evaluate(async () => (await import('/js/i18n.js')).t('err.openTitle')));
+    await page.unroute('**/js/sample.js');
+    await page.reload();
+    await page.waitForFunction(() => !!window.__app);
+
+    // REG-OPEN-FEEDBACK: a file can be dropped while an alert is open.
+    // Only stale file errors should close, never another pending decision.
+    const feedback = await page.evaluate(async () => {
+      const { alertDialog, toast, menu, closeMenu } = await import('/js/ui.js');
+      const app = window.__app;
+      let confirmed = false;
+      const decision = alertDialog('Keep this decision', 'Unrelated action', { onConfirm: () => { confirmed = true; } });
+      const alerts = () => document.querySelectorAll('#overlays [role="alertdialog"]').length;
+      const empty = new File([], 'empty.bin');
+      await app.openFile(empty);
+      await app.openFile(empty);
+      const during = alerts();
+      await new Promise(requestAnimationFrame);
+      const upper = alertDialog('Another decision', 'Also unrelated', { onConfirm: () => { confirmed = true; } });
+      await new Promise(requestAnimationFrame);
+      await app.openSample();
+      const after = alerts();
+      const escape = () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      escape();
+      const restored = !upper.isConnected && decision.contains(document.activeElement);
+      const retained = decision.isConnected;
+      escape();
+      const dismissed = alerts() === 0;
+      const currentSlice = app.currentSlice;
+      app.currentSlice = function () {
+        const slice = currentSlice.call(this);
+        return slice && { ...slice, info: { ...slice.info, encrypted: true } };
+      };
+      try { await app.openSample(); } finally { app.currentSlice = currentSlice; }
+      const encrypted = alerts();
+      await app.openSample();
+      const reopened = alerts();
+      const opener = document.createElement('button');
+      document.body.append(opener);
+      opener.focus();
+      await app.openFile(empty);
+      await new Promise(requestAnimationFrame);
+      alertDialog('Last decision', 'Keep opener', { onConfirm: () => { confirmed = true; } });
+      await new Promise(requestAnimationFrame);
+      await app.openSample();
+      escape();
+      const openerRestored = document.activeElement === opener;
+      opener.remove();
+      menu([{ label: 'Still open', action() {} }], 50, 50);
+      await new Promise(requestAnimationFrame);
+      const focused = document.activeElement;
+      const expired = new AbortController();
+      expired.abort();
+      alertDialog('Stale error', 'Expired open', { signal: expired.signal });
+      const menuKept = focused.closest('[role="menu"]') && focused === document.activeElement;
+      closeMenu();
+      for (let i = 0; i < 20; i++) toast('notice ' + i);
+      const notices = [...document.querySelectorAll('#overlays .toast')].map(node => node.textContent);
+      return { encrypted, reopened, during, after, menuKept, openerRestored, restored, retained, confirmed, dismissed, notices };
+    });
+    assert.deepEqual(feedback, {
+      encrypted: 1, reopened: 0, during: 2, after: 2, menuKept: true, openerRestored: true, restored: true, retained: true, confirmed: false, dismissed: true, notices: ['notice 19'],
+    });
     await page.waitForFunction(() => !!window.__app?.store?.get('fileInfo'), null, { timeout: 20000 });
     await page.waitForFunction(() => !!window.__app?.notes?.id, null, { timeout: 20000 });
 

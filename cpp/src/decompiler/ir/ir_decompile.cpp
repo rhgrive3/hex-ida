@@ -1609,6 +1609,7 @@ static bool resolve_call_arg_roots_v2(void* user,
         static_cast<uint64_t>(mat.fp_arg_mask & 0xFFu) << SsaBuildOptions::kCallArgRootVecShift;
     out->reg_mask = gp_bits | fp_bits;
     out->leaf_preserves_arg_tail = proto.callee_inferred;
+    out->leaf_gp_writes = proto.leaf_gp_writes;
   }
 
   const bool ret_kind_allows_aggregate =
@@ -3394,6 +3395,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_cfg.printer.strict_int_to_ptr = in.output_intent == IrV2OutputIntent::Recompile;
   backend_cfg.display_abi_gaps = in.output_intent == IrV2OutputIntent::Display;
   backend_cfg.fold_global_addresses = in.fold_global_addresses;
+  backend_cfg.display_objc_void_method = in.display_objc_void_method;
+  backend_cfg.display_elf = in.display_elf;
   backend_cfg.printer.ambiguous_return = fn.ret_abi_ambiguous;
   backend_cfg.printer.forward_stack_receiver = table.resume_stack_receiver;
   backend_cfg.printer.forward_opaque_result = opaque_result && (!joined_result || table.resume_stack_receiver);
@@ -3425,6 +3428,9 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       (!(res.func_ast.resume_general || (joined_result && res.func_ast.resume_x8_general)) ||
        !res.func_ast.resume_sites || res.func_ast.resume_count != table.count))
     return reject_opaque();
+  // REG-ARM64-DIAMOND-PAIR (test_word_diamond): the X2 read was
+  // rejected before structuring. Report the ABI gap, not a CFG failure.
+  if (res.unsupported_gp_return) return reject_opaque();
   if (!res.structurer.ok) {
     out->status = HEX_ERR_INTERNAL;
     out->failed_stage = IRV2_STRUCTURE;

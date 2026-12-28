@@ -146,6 +146,20 @@ export class EmulatorFault extends Error {
   }
 }
 
+// REG-EMU-ACCESS-START (tests/issue-8695-emu-fault-byte-address.mjs):
+// LDR at 0x102924708 checks 0x10292470f first. Keep #8695's exact byte
+// and page for inspection, but display the address used by the instruction.
+function accessFault(error, addr, size, access) {
+  if (error instanceof EmulatorFault && ['unmapped-memory', 'memory-read-failed', 'unresolved-fixup'].includes(error.code)) {
+    const accessStart = BigInt(addr);
+    const reason = error.code === 'unresolved-fixup' ? 'unresolved chained fixup'
+      : error.code === 'memory-read-failed' ? 'backing read failed' : `unmapped ${access}`;
+    return new EmulatorFault(error.code, `${reason} at 0x${accessStart.toString(16)}`,
+      { ...error.details, accessStart, size: Number(size), access });
+  }
+  return error;
+}
+
 function normalizeMemorySize(size) {
   if (typeof size === 'bigint') {
     if (size < 1n || size > 1048576n) throw new EmulatorFault('invalid-memory-size', 'memory size must be an integer in 1..1048576', { size });
@@ -206,12 +220,14 @@ export class Emulator {
     this.mem = new Map();
     this.loaded = new Map();
     this.loadedValid = new Map();
+    this.imageMasks = new Map();
     this.syntheticPages = new Set();
     this.syntheticRanges = new Map();
     this.syntheticRangeGated = new Set();
     this.steps = 0;
     this.stopped = null;
     this.faultCode = null;
+    this.faultDetails = null;
     this.stopCode = null;
     this.callStack = [];
     this.trace = [];
@@ -382,8 +398,16 @@ export class Emulator {
       // read invocation itself inside this boundary so synchronous backend
       // throws retain the legacy memory-read-failed taxonomy (#5594).
       throwIfAborted(runSignal);
-      const operation = this.io.read(page, PAGE);
-      bytes = runSignal ? await awaitAbortable(operation, runSignal) : await operation;
+      const image = this.io.image?.readPage(page, PAGE, runSignal);
+      const operation = image ?? this.io.read(page, PAGE);
+      const result = runSignal ? await awaitAbortable(operation, runSignal) : await operation;
+      bytes = image ? result?.bytes : result;
+      if (image && bytes) {
+        if (!(bytes instanceof Uint8Array) || bytes.length !== PAGE || !(result.mask instanceof Uint8Array) || result.mask.length !== PAGE) {
+          throw new Error('invalid emulator image page');
+        }
+        this.imageMasks.set(key, result.mask);
+      }
     } catch (error) {
       if (runSignal?.aborted) throw abortError(runSignal);
       throw new EmulatorFault('memory-read-failed', `backing read failed at 0x${page.toString(16)}`, { address: fault, page, cause:String(error && error.message || error) });
@@ -393,7 +417,7 @@ export class Emulator {
     }
     const valid = Math.min(PAGE, bytes.length);
     this.loaded.set(key, padTo(bytes, PAGE));
-    this.loadedValid.set(key, valid);
+    this.loadedValid.set(key, this.imageMasks.has(key) ? 0 : valid);
   }
 
   async _ensurePageRange(start, end) {
@@ -416,7 +440,11 @@ export class Emulator {
     const l = this.loaded.get(key);
     if (!l) throw new EmulatorFault('unmapped-memory', `byte is outside backed memory at 0x${address.toString(16)}`, { address });
     const ranges = this.syntheticRanges.get(key);
-    const inWindow = inRanges(ranges, off);
+    // REG-EMU-IMAGE-PAGE / REG-EMU-FIXUP: the explicit guest write above
+    // wins, but neither a page gap nor an unresolved slot supplies a byte.
+    const backing = this.imageMasks.get(key)?.[off];
+    if (backing === 2) throw new EmulatorFault('unresolved-fixup', `unresolved chained fixup at 0x${address.toString(16)}`, { address });
+    const inWindow = backing === 1 || inRanges(ranges, off);
     /* #5685: a mapZero-created page backs only its declared windows;
        pages with other backing treat a window as additive backing. */
     if (this.syntheticRangeGated.has(key)) {
@@ -447,7 +475,7 @@ export class Emulator {
       const w = this.mem.get(key);
       if (w && w.mask[off]) return;
       const valid = this.loadedValid.get(key) || 0;
-      if (off >= valid && !inRanges(this.syntheticRanges.get(key), off)) {
+      if (off >= valid && !this.imageMasks.get(key)?.[off] && !inRanges(this.syntheticRanges.get(key), off)) {
         throw new EmulatorFault('unmapped-memory', `write is outside backed memory at 0x${address.toString(16)}`, { address });
       }
     }
@@ -466,7 +494,11 @@ export class Emulator {
     w.mask[off] = 1;
   }
 
-  async load(addr, size) {
+  load(addr, size) {
+    return this._load(addr, size).catch(error => { throw accessFault(error, addr, size, 'read'); });
+  }
+
+  async _load(addr, size) {
     const n = normalizeMemorySize(size);
     const start = BigInt(addr);
     const end = start + BigInt(n - 1);
@@ -474,7 +506,7 @@ export class Emulator {
     const startPage = pageFloor(start);
     const endPage = pageFloor(end);
     let v = 0n;
-    if (startPage === endPage && start >= 0n) {
+    if (startPage === endPage && start >= 0n && !this.imageMasks.has(startPage.toString())) {
       const key = startPage.toString();
       const baseOff = Number(start - startPage);
       const w = this.mem.get(key);
@@ -515,7 +547,11 @@ export class Emulator {
     return v;
   }
 
-  async store(addr, size, value) {
+  store(addr, size, value) {
+    return this._store(addr, size, value).catch(error => { throw accessFault(error, addr, size, 'write'); });
+  }
+
+  async _store(addr, size, value) {
     const n = normalizeMemorySize(size);
     const start = BigInt(addr);
     if (this.exclusive) {
@@ -530,7 +566,7 @@ export class Emulator {
     await this._ensurePageRange(start, end);
     const startPage = pageFloor(start);
     const endPage = pageFloor(end);
-    if (startPage === endPage && start >= 0n) {
+    if (startPage === endPage && start >= 0n && !this.imageMasks.has(startPage.toString())) {
       const key = startPage.toString();
       const baseOff = Number(start - startPage);
       if (baseOff >= 0 && baseOff + n <= PAGE) {
@@ -599,7 +635,11 @@ export class Emulator {
     for (let i = 0; i < n; i++) { this.writeByte(start + BigInt(i), Number(v & 0xffn)); v >>= 8n; }
   }
 
-  async dump(addr, len) {
+  dump(addr, len) {
+    return this._dump(addr, len).catch(error => { throw accessFault(error, addr, len, 'read'); });
+  }
+
+  async _dump(addr, len) {
     const n = len === 0 ? 0 : normalizeMemorySize(len);
     const start = BigInt(addr);
     const out = new Uint8Array(n);
@@ -608,7 +648,7 @@ export class Emulator {
     await this._ensurePageRange(start, end);
     const startPage = pageFloor(start);
     const endPage = pageFloor(end);
-    if (startPage === endPage && start >= 0n) {
+    if (startPage === endPage && start >= 0n && !this.imageMasks.has(startPage.toString())) {
       const key = startPage.toString();
       const baseOff = Number(start - startPage);
       const w = this.mem.get(key);
@@ -678,6 +718,7 @@ export class Emulator {
     }
     this.stopped = null;
     this.faultCode = null;
+    this.faultDetails = null;
     this.stopCode = null;
     this.callStack = [{ addr: BigInt(addr), ret: 0n }];
   }
@@ -685,7 +726,8 @@ export class Emulator {
   async step(options = {}) {
     const signal = options?.signal ?? null;
     throwIfAborted(signal);
-    if (this.stopped) return { ok: false, text: '', reason: this.stopped, code: this.faultCode || null };
+    if (this.stopped) return { ok: false, text: '', reason: this.stopped, code: this.faultCode || null,
+      ...(this.faultDetails && { details: this.faultDetails }) };
     const at = this.pc;
     const insn = this.io.fetch ? await awaitAbortable(this.io.fetch(at, { signal }), signal) : null;
     throwIfAborted(signal);
@@ -714,7 +756,12 @@ export class Emulator {
       // later step()/stepInto() after this fault still classifies by code
       // instead of re-deriving the taxonomy from the message wording (#5838).
       this.faultCode = (err && err.code) || null;
-      return { ok: false, text, reason: this.stopped, code:err && err.code || null };
+      // REG-EMU-ACCESS-START: the instruction stop must retain the byte
+      // behind the displayed access, even when step() is called again.
+      this.faultDetails = err instanceof EmulatorFault && err.details?.accessStart != null
+        ? Object.freeze({ ...err.details }) : null;
+      return { ok: false, text, reason: this.stopped, code: this.faultCode,
+        ...(this.faultDetails && { details: this.faultDetails }) };
     } finally {
       this._runSignal = null;
       this._branchTraceEvent = null;
@@ -751,7 +798,8 @@ export class Emulator {
       this.stopped = pick(limit.toLocaleString() + ' 命令ぶん進んだので、いったん止めました。', 'Paused after ' + limit.toLocaleString() + ' instructions.');
       this.stopCode = 'max-steps';
     }
-    return { hitBreakpoint: false, steps: n, finalPc:this.pc, traceTruncated:this.traceTruncated, traceDropped:this.traceDropped };
+    return { hitBreakpoint: false, steps: n, finalPc:this.pc, traceTruncated:this.traceTruncated, traceDropped:this.traceDropped,
+      ...(this.faultDetails && { details: this.faultDetails }) };
   }
 
   traceSnapshot() {

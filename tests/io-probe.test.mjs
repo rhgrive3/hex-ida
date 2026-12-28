@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { LocalFunctionSandboxAdapter } from '../js/adapters/index.js';
+import { openBinary } from '../js/binary/index.js';
+import { wasmDecodeArm64Batch } from '../js/core/hex-engine-bridge.js';
+import { lang, setLang } from '../js/i18n.js';
+import { resetAppRuntime, traceAppFunction } from '../js/runtime/app-runtime.js';
+import { buildSampleBinary } from '../js/sample.js';
 import { probeFunction, summarize, arityFromPseudocode, asReturnInt, inputVectors } from '../js/analysis/io-probe.js';
 
 const traceOf = (fn, extra = {}) => async (_app, _addr, { args }) => {
@@ -12,6 +18,55 @@ const traceOf = (fn, extra = {}) => async (_app, _addr, { args }) => {
     trace: { events: extra.writes ? [{ type: 'memory-write', region: 'globals' }, { type: 'memory-write', region: 'stack' }] : [] },
   };
 };
+
+test('REG-RUNTIME-STOP-CODE: localized messages cannot turn a fault into a return', async () => {
+  const adapter = new LocalFunctionSandboxAdapter({});
+  await adapter.launch({ address: 0x1000n });
+  const emu = adapter.sandbox.emulator;
+  emu.stopCode = 'execution-fault';
+  emu.stopped = '最初の呼び出し元まで戻ってきました（実行完了）。';
+  assert.equal((await adapter.resume()).stop.kind, 'exception');
+  emu.stopCode = 'program-return';
+  emu.stopped = 'Finished';
+  assert.deepEqual((await adapter.resume()).stop, { kind: 'return', message: 'Finished' });
+  assert.equal((await adapter.stepInto()).stop.kind, 'return');
+  emu.faultCode = 'program-return';
+  assert.equal((await adapter.resume()).stop.kind, 'exception', 'an error code alone cannot establish a return');
+});
+
+test('REG-RUNTIME-STOP-CODE: Test inputs runs the bundled Mach-O _add in either language', async () => {
+  const bytes = buildSampleBinary();
+  const image = openBinary(bytes);
+  const { address } = image.symbols.find(s => s.name === '_add');
+  const text = image.sections.find(s => s.name === '__text');
+  const words = new Uint32Array(bytes.buffer, bytes.byteOffset + Number(text.fileOffset), Number(text.size / 4n));
+  const decoded = wasmDecodeArm64Batch(words, text.address);
+  const chunk = { mn: decoded.map(i => i.mn), ops: decoded.map(i => i.ops) };
+  const app = {
+    store: new Map([
+      ['fileInfo', { hash: 'bundled-sample' }], ['architecture', image.arch],
+      ['regions', [{ id: text.name, vmAddr: text.address, size: text.size, exec: text.perms.execute }]],
+    ]),
+    backend: { fetchChunk: async () => chunk },
+  };
+  const previous = lang();
+  try {
+    for (const language of ['en', 'ja']) {
+      setLang(language);
+      const options = { trace: traceAppFunction, arity: 2 };
+      const { rows } = await probeFunction(app, address, options);
+      assert.deepEqual(rows[1].args, [1n, 2n]);
+      assert.deepEqual(rows.map(r => r.out), [0n, 3n, 7n, 13n, 4n, 107n], language);
+      assert.ok(rows.every(r => r.stop === 'return'));
+      const limited = await probeFunction(app, address, { ...options, maxSteps: 1 });
+      assert.equal(limited.rows.length, rows.length);
+      assert.ok(limited.rows.every(r => r.stop === 'timeout' && r.out === null), language);
+    }
+  } finally {
+    setLang(previous);
+    await resetAppRuntime(app);
+  }
+});
 
 test('linear, sum and constant rules are found only when every row agrees', async () => {
   let r = await probeFunction({}, 0n, { trace: traceOf(([x]) => 3n * x + 1n), arity: 1 });
@@ -39,6 +94,13 @@ test('timeouts, errors and side effects are reported, and block rules', async ()
   assert.equal(r.rows.find((row) => row.args[0] === 100n).stop, 'error');
   assert.equal(r.rows[0].writes, 1, 'stack writes are not side effects');
   assert.equal(summarize(r.rows), null);
+});
+
+test('REG-RUNTIME-STOP-CODE: a rejected trace deadline is a timeout with no output', async () => {
+  const trace = async () => { throw Object.assign(new Error('deadline'), { code: 'timeout' }); };
+  const { rows } = await probeFunction({}, 0n, { trace, arity: 0 });
+  assert.equal(rows[0].stop, 'timeout');
+  assert.equal(rows[0].out, null);
 });
 
 test('cancellation stops the run', async () => {

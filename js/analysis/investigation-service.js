@@ -1,3 +1,4 @@
+import { isStringCandidate } from '../binary/region-lookup.js';
 import { recordPinpointEvidence } from './pinpoint-evidence-store.js';
 import { STRING_SCAN_BUDGET, CompactStringTable, computeStringBatchBudget, createStringCursor, isStringCursorStale, scanStringBatch } from '../string-budget.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from '../program.js';
@@ -245,7 +246,7 @@ function stringTargets(app) {
     return 2;
   };
   return regions.filter((r) => BigInt(r?.size ?? 0) > 0n &&
-    (r.cstrings || /string|cstring|objc_methname|objc_method|objc_classname|objc_class|oslogstring|const|ustring|swift5_reflstr/i.test(r.section || '')))
+    isStringCandidate(r))
     .sort((a, b) => priority(a) - priority(b));
 }
 
@@ -712,10 +713,10 @@ export class InvestigationService {
     const profile = budgetProfileKey(config);
     return this.#shared(`strings:${epoch}:${profile}`, async (signal) => {
       // Section names are prioritization hints, not proof that other
-      // regions contain no strings. Scan every positive-size region so a
+      // regions contain no strings. Scan every positive-size payload region so a
       // complete result and its global cache cover the whole binary (#5801).
       const targets = stringTargets(this.app);
-      const regions = (storeValue(this.app, 'regions') || []).filter((r) => BigInt(r?.size ?? 0) > 0n);
+      const regions = (storeValue(this.app, 'regions') || []).filter((r) => !r?.stringMetadata && BigInt(r?.size ?? 0) > 0n);
       const hinted = new Set(targets);
       const ordered = [...targets, ...regions.filter((region) => !hinted.has(region))];
       const totalInputBytes = ordered.reduce((sum, r) => sum + Number(r?.size || 0), 0);
@@ -878,6 +879,10 @@ export class InvestigationService {
     const key = regions.map((r) => r.id).join('|');
     const limits = budgetConfig(options, 'program', PROGRAM_MERGE_LIMITS);
     const profile = budgetProfileKey(limits);
+    if (options.cachedOnly === true) {
+      abortIfNeeded(options.signal);
+      return Promise.resolve(app.programKey === key && app.program?.gen === app.symbols?.gen ? app.program ?? null : null);
+    }
     if (app.program && app.programKey === key && app.program.gen === app.symbols?.gen
       && budgetProfileCovers(app.programBudgetProfile, limits) && programIndexComplete(app.program)) {
       return Promise.resolve(app.program);
@@ -1171,10 +1176,11 @@ export class InvestigationService {
     const query = goal?.query;
     const backend = this.app.backend;
     const file = backend?.file;
-    const stringsP = this.collectStrings(options).then((rows) => {
-      // Manual phrases can seek extra labels without growing the global index.
-      // Fixed preset buttons and explicit caller-supplied budgets retain their
-      // existing evidence and work guarantees.
+    const stringsP = this.collectStrings({
+      ...options, completeScan:goal?.id !== 'overview' && !options.budget,
+    }).then((rows) => {
+      // Only manual phrases may supplement a still-partial index with
+      // query-local labels. Explicit caller budgets exclude that extra work.
       if (query?.userPhrase !== true || !query?.entity?.terms?.length || options.budget
         || !file || typeof backend.readAt !== 'function') return rows;
       const checkCurrent = () => {
