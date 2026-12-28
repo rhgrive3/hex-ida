@@ -21,6 +21,7 @@ function localDeclarationRun(lines, signature) {
 // the rows, but keep the reader's choice. Never filter the display model.
 export function createDeclarationFold(codeId, text) {
   let expanded = false;
+  /** @type {{ group: HTMLSpanElement, observer: MutationObserver | null, setExpanded: (open: boolean) => void } | null} */
   let current = null;
 
   function prepare(lines, signature) {
