@@ -232,7 +232,7 @@ export function describeStrongestAnswer(app, goal, pin, rankedCandidates = []) {
   );
   const topField = rawAddr == null ? fieldOf(pin?.top) : null;
   if (topField || isAddresslessLocationOrField) {
-    const locationOffset = !topField && pin?.top?.offset != null ? safeAddrHex(pin.top.offset) : '';
+    const locationOffset = !topField && pin?.top?.offset != null ? (pin.top.fromSave ? `0x${BigInt(pin.top.offset).toString(16).toUpperCase()}` : safeAddrHex(pin.top.offset)) : '';
     // className/identity can describe the accessor method, not the object being accessed.
     const locationBase = pin?.top?.base ?? (pin?.top?.fromShape && pin.top.shape?.identityKnown ? pin.top.shape.identity : null);
     const locationName = locationOffset ? [locationBase, locationOffset].filter(Boolean).join(' + ') : '';
@@ -578,7 +578,7 @@ function staticEvidence(candidates, top) {
     || codes.has('called-by-match') || codes.has('fn-caller-match');
   const references = candidates.some(row => Array.isArray(row.strings) && row.strings.length)
     || codes.has('string-ref') || codes.has('fn-string-ref') || codes.has('fn-string-exclusive');
-  const access = codes.has('access-proven') || codes.has('access-verified');
+  const access = codes.has('access-proven') || codes.has('access-verified') || !!top?.fromSave;
   const status = found => found ? pick('あり', 'found') : pick('未確認', 'unknown');
   return pick(`結果全体の静的な証拠 · 呼び出し元 ${status(callers)} · 文字列参照 ${status(references)} · フィールドアクセス ${status(access)}`,
     `Static evidence across results · Callers ${status(callers)} · String references ${status(references)} · Field access ${status(access)}`);
@@ -864,6 +864,12 @@ export function showCandidates(app, goal, previousCount = null) {
         answer.append(fieldRow);
       }
       if (jumpAddress != null) {
+        // REG-SAVED-VALUE-ANSWER: the write itself, not only its function.
+        const site = isLocation ? (top.sites || []).find(row => navigableAddress(row?.addr) === jumpAddress) : null;
+        const writeAddress = navigableAddress(site?.firstStore) ?? null;
+        if (writeAddress != null) {
+          answer.append(el('div', 'hint', pick('書き込む命令: ', 'Writing instruction: ') + safeAddrHex(writeAddress)));
+        }
         if (isLocation) {
           answer.append(el('div', 'hint', pick('アクセス関数: ', 'Access function: ') + functionLabel(app, jumpAddress) + ' (' + safeAddrHex(jumpAddress) + ')'));
         }
@@ -873,13 +879,14 @@ export function showCandidates(app, goal, previousCount = null) {
         pseudoBtn.addEventListener('click', () => openCandidateFunction(jumpAddress, null, 'pseudocode'));
         const asmBtn = el('button', 'btn sm', pick('アセンブリ', 'Assembly'));
         asmBtn.type = 'button';
-        asmBtn.addEventListener('click', () => openAddress(app, sheet, jumpAddress));
+        asmBtn.addEventListener('click', () => openAddress(app, sheet, writeAddress ?? jumpAddress));
         const patchBtn = el('button', 'btn sm', pick('パッチ', 'Patch'));
         patchBtn.type = 'button';
         patchBtn.addEventListener('click', () => {
           sheet.close();
-          app.goToAddress?.(BigInt(jumpAddress), { announce:true });
-          showPatchEditor(app, BigInt(jumpAddress));
+          const target = BigInt(writeAddress ?? jumpAddress);
+          app.goToAddress?.(target, { announce:true });
+          showPatchEditor(app, target);
         });
         quick.append(pseudoBtn, asmBtn, patchBtn);
         answer.append(quick);

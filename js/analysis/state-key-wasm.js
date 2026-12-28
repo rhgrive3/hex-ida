@@ -12,6 +12,7 @@ import { MAX_CODE_BYTES } from './wasm-input-builder.js';
  * A row is a reason to look, not proof of what the field means. */
 
 const STATE_KEY_WORKSPACE = 512 * 1024; // kWorkspace in state_key_scan.cpp
+const POINTEE = 2; // Kind in state_key_scan.cpp: the base holds a pointer
 const HEADER = 64, WINDOW = 2 * 1024 * 1024, MAX_FUNCTION = 16384 * 4;
 const RECORD = [16, 64, 24, 32], CAPACITY = [0, 8192, 16384, 4096];
 // REG-STATE-KEY-BATCH (tests/state-key-scan.test.mjs): 2 MiB of four-byte
@@ -261,7 +262,8 @@ export class StateKeyScan {
  * Goal independent: build once per binary and match `items[].key` per goal.
  *
  * @returns {Promise<{items:Array<{key:string, uses:Array<{addr:bigint, site:bigint, points:number,
- *   writers:number, writes:boolean, updates:boolean, serializer:boolean, named:number}>}>, complete:boolean}|null>}
+ *   writers:number, writes:boolean, updates:boolean, serializer:boolean, named:number}>,
+ *   place:{base:bigint, offset:number, size:number, indirect:boolean}}>, complete:boolean}|null>}
  *   null when the input has no code to scan or the (manual) engine is unavailable.
  */
 export async function collectStateKeys(input) {
@@ -286,7 +288,8 @@ export async function collectStateKeys(input) {
     addr:scan.address(scan.starts[use.function]), site:scan.address(use.site), points:use.points,
     writes:!!(use.flags & 2), updates:!!(use.flags & 16), serializer:!!(use.flags & 32), named:use.named, writers:use.writers,
   }));
-  return { items:items.map(({ key, cell }) => ({ key, uses:byCell[cell] })).filter(item => item.uses.length), complete:scan.complete };
+  return { items:items.map(({ key, cell }) => ({ key, uses:byCell[cell], place:Object.freeze({
+    base:cells[cell].base, offset:cells[cell].off, size:cells[cell].span, indirect:cells[cell].kind === POINTEE }) })).filter(item => item.uses.length), complete:scan.complete };
 }
 
 /**
@@ -302,7 +305,9 @@ export async function collectCountdowns(input) {
     const fn = first + view.getUint32(at, true), shared = view.getUint32(at + 20, true) !== 4;
     if (seen.has(fn * 2 + +shared)) return;
     seen.add(fn * 2 + +shared);
-    rows.push({ addr:scan.address(scan.starts[fn]), site:scan.address(base + view.getUint32(at + 4, true) * 4), shared });
+    rows.push({ addr:scan.address(scan.starts[fn]), site:scan.address(base + view.getUint32(at + 4, true) * 4), shared,
+      writes:!!(view.getUint32(at + 24, true) & 1), place:Object.freeze({
+        base:view.getBigUint64(at + 8, true), offset:view.getInt32(at + 16, true), size:4, indirect:view.getUint32(at + 20, true) === POINTEE }) });
   });
   return done ? { rows, complete:scan.complete } : null;
 }

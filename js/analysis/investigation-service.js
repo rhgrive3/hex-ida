@@ -11,6 +11,7 @@ import { stringLookup } from '../role.js';
 import { makePinpointAnalyzer } from '../ui/pinpoint-runtime.js';
 import { autoAnalyze } from '../auto.js';
 import { GOALS } from '../goals.js';
+import { preferSavedValue } from './saved-value-answer.js';
 import { asksForAmount, quantitiesOf } from './quantity-words.js';
 import { cxxMemberIndexForApp } from './query/app-adapter.js';
 import { buildWasmAnalysisInputs } from './wasm-input-builder.js';
@@ -1583,6 +1584,7 @@ export class InvestigationService {
             ...(automatic && { stringsByFunc:engine.stringsByFunction(program, context) }) }));
           if (beats(fn, candidate)) candidate = fn;
         }
+        if (automatic) candidate = preferSavedValue(candidate, pinGoal, semanticCandidates, { stateKeys, countdowns }, symbols);
       } finally {
         analyzer.dispose?.();
       }
