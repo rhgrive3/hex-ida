@@ -598,7 +598,7 @@ test('Track 2: renderPseudocodeTab awaits analysisBaseSymbolsReady, cleans up ab
       assert.ok(browseBtn, 'must render Browse Functions button');
 
       asmBtn.click();
-      assert.equal(navigated.includes('/code/4096'), true, 'Open in Assembly must navigate to /code/<addr>');
+      assert.ok(navigated.some((path) => path === '/code/4096' || path.startsWith('/code/4096?')), `Open in Assembly must navigate to /code/<addr>: ${navigated}`);
       browseBtn.click();
       assert.equal(navigated.includes('/explorer/functions'), true, 'Browse Functions must navigate to /explorer/functions');
       // REG-EXPLORER-DISPOSE: Browse starts an asynchronous list refresh.

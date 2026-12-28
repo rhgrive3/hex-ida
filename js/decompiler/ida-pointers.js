@@ -410,6 +410,15 @@ const CANON_ELEM_TYPE = new Map([
   ['__int16', 's16'], ['int16_t', 's16'], ['short', 's16'],
 ]);
 
+// `((T *)p)[i]` whose cast folds to the plain name `p` is `p[i]`, not `(p)[i]`.
+function indexBaseEdit(code, edit) {
+  if (!/^\w+$/.test(edit.text)) return edit;
+  const before = /(^|[^\w)\]])\(\s*$/.exec(code.slice(0, edit.start));
+  const after = /^\s*\)(?=\[)/.exec(code.slice(edit.end));
+  if (!before || !after) return edit;
+  return { start: before.index + before[1].length, end: edit.end + after[0].length, text: edit.text };
+}
+
 function sameElemType(a, b) {
   const ea = elemType(a);
   const eb = elemType(b);
@@ -6262,7 +6271,7 @@ function rewriteDerefsAndCastsInLine(code, promoted, varTypes) {
       }
 
       if (replacement !== null && replacement !== cur.slice(sp.start, sp.end)) {
-        edits.push({ start: sp.start, end: sp.end, text: replacement });
+        edits.push(indexBaseEdit(cur, { start: sp.start, end: sp.end, text: replacement }));
       }
     }
 
@@ -6605,7 +6614,7 @@ function rewriteExistingPtrDerefsInLine(code, existingPtrs, varTypes, reexecutab
       replacement = matchedE;
     }
     if (replacement !== null && replacement !== code.slice(sp.start, sp.end)) {
-      edits.push({ start: sp.start, end: sp.end, text: replacement });
+      edits.push(indexBaseEdit(code, { start: sp.start, end: sp.end, text: replacement }));
     }
   }
   if (edits.length === 0) return code;

@@ -1512,3 +1512,47 @@ test('a braced false condition cannot widen the live scope or erase inline annot
     assert.equal(spawnSync(exe, [], { timeout:3000 }).status, 0);
   } finally { fs.rmSync(dir, { recursive:true, force:true }); }
 });
+
+test('REG-SPLIT-UNTAGGED-DECL: splitting a declaration list keeps its register and stack notes', () => {
+  const text = `void f(float *a1)
+{
+    unsigned int t3, v1 = 0; // [sp+0x8]
+    unsigned __int64 v4, v5; // x0, x21
+    v4 = h(1);
+    v5 = h(2);
+    v1 = h(&v1);
+    t3 = h(v1);
+    k(v4, v5); k(v5, v4); k(t3); k(t3);
+}`;
+  for (const options of [{}, { _engine:'js' }]) {
+    const code = idaStyleText(text, options).code;
+    assert.match(code, /v1 = 0; \/\/ \[sp\+0x8\]/);
+    assert.match(code, /\/\/ x0, x21/);
+  }
+});
+
+test('folding a cast under a subscript leaves no parentheses around the pointer', () => {
+  const text = `void f(unsigned __int64 a1, unsigned __int64 t2)
+{
+    unsigned __int64 i, sum;
+    float t5, t7;
+    sum = t2;
+    i = 0;
+    t7 = 0.0f;
+loc_1:
+    t5 = ((float *)sum)[3];
+    if ( g(t5, t5) < 7 )
+    {
+        ++i;
+        sum = sum + 8;
+        t7 = t7 + t5;
+        goto loc_1;
+    }
+    ((float *)a1)[94] = *(float *)sum + t7;
+}`;
+  for (const options of [{}, { _engine:'js' }]) {
+    const code = idaStyleText(text, options).code;
+    assert.match(code, /float \*sum/);
+    assert.match(code, /t5 = sum\[3\]/);
+  }
+});

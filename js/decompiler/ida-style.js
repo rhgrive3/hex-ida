@@ -954,7 +954,9 @@ function splitDeclarations(body, isDeclRec, bodyIndent) {
     if (!isDeclRec(r) && !isTypeName(m[1])) { out.push(r); continue; }
     const parts = splitTop(m[2], ',').map((p) => p.trim());
     if (parts.length < 2 || !parts.every((p) => /^(?:\*+\s*)?[A-Za-z_][A-Za-z0-9_]*(?:\s*=\s*[^\r\n]+)?$/.test(p))) { out.push(r); continue; }
-    for (const p of parts) out.push(makeRec(r.src, r.indent, `${m[1]} ${p};`, r.lits, '', { kind: 'decl' }));
+    // Keep the storage note ("// x0, x21", "// [sp+0x8]"): on the last
+    // declarator the names merge back into the same annotated line.
+    parts.forEach((p, k) => out.push(makeRec(r.src, r.indent, `${m[1]} ${p};`, r.lits, k === parts.length - 1 ? r.cmt || '' : '', { kind: 'decl' })));
   }
   return out;
 }

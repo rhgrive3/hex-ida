@@ -102,9 +102,8 @@ test('Phase 7 parity: tokenizeWasm handles C++ :: / ::~, floats, strings, ops & 
     { t: 'str', v: '"hi\\n"' },
     { t: 'op', v: ')' },
   ]);
-  assert.deepEqual(tokenizeWasm('0x1g + .5'), [
+  assert.deepEqual(tokenizeWasm('0x1 + .5'), [
     { t: 'num', v: '0x1' },
-    { t: 'id', v: 'g' },
     { t: 'op', v: '+' },
     { t: 'op', v: '.' },
     { t: 'num', v: '5' },
@@ -112,6 +111,9 @@ test('Phase 7 parity: tokenizeWasm handles C++ :: / ::~, floats, strings, ops & 
   assert.equal(tokenizeWasm('a; b'), HEX_EXPR_PARSE_ERROR_SENTINEL);
   assert.equal(tokenizeWasm("'c'"), HEX_EXPR_PARSE_ERROR_SENTINEL);
   assert.equal(tokenizeWasm('123abc'), HEX_EXPR_PARSE_ERROR_SENTINEL);
+  // A hex literal is one token too: `0x1.8p+1` is a float, never `0x1` and a rest.
+  assert.deepEqual(tokenizeWasm('0x1.8p+1'), [{ t: 'fnum', v: '0x1.8p+1' }]);
+  assert.equal(tokenizeWasm('0x1g + .5'), HEX_EXPR_PARSE_ERROR_SENTINEL);
 });
 
 test('Phase 7 Guard 2 intact & end-to-end idaStyleText / tidyExpressions parity', () => {

@@ -24,6 +24,19 @@ static bool is_int_scalar_type_rw(Str ty) {
          t.eq_c("unsigned long long") || t.eq_c("_QWORD") || t.eq_c("_DWORD");
 }
 
+// `((T *)p)[i]` whose cast folds to the plain name `p` is `p[i]`, not `(p)[i]`.
+static TextEdit index_base_edit_rw(Str code, TextEdit e) {
+  for (uint32_t i = 0u; i < e.text.n; ++i) if (!is_word(e.text.p[i])) return e;
+  uint32_t lp = e.start, rp = e.end;
+  while (lp > 0u && is_ws(code.p[lp - 1u])) --lp;
+  while (rp < code.n && is_ws(code.p[rp])) ++rp;
+  if (lp == 0u || code.p[lp - 1u] != '(' || rp >= code.n || code.p[rp] != ')') return e;
+  if (rp + 1u >= code.n || code.p[rp + 1u] != '[') return e;
+  // Keep a call `f((T *)p)[i]`.
+  if (lp >= 2u && (is_word(code.p[lp - 2u]) || code.p[lp - 2u] == ')' || code.p[lp - 2u] == ']')) return e;
+  return {lp - 1u, rp + 1u, e.text};
+}
+
 static bool match_kw_ws_rw(Str s, uint32_t& pos, const char* kw) {
   uint32_t klen = 0;
   while (kw[klen]) ++klen;
@@ -580,7 +593,7 @@ Str rewrite_derefs_and_casts_in_line(VolatileArena& a, Str code,
     }
 
     if (has_rep && !rep.eq(code.slice(sp.start, sp.end))) {
-      edits.push(a, {sp.start, sp.end, rep});
+      edits.push(a, index_base_edit_rw(code, {sp.start, sp.end, rep}));
     }
   }
   return apply_edits(a, code, edits);
@@ -860,7 +873,7 @@ static Str rewrite_existing_ptr_derefs_in_line_impl(VolatileArena& a, Str code,
     }
 
     if (has_rep && !rep.eq(code.slice(sp.start, sp.end))) {
-      edits.push(a, {sp.start, sp.end, rep});
+      edits.push(a, index_base_edit_rw(code, {sp.start, sp.end, rep}));
     }
   }
   return apply_edits(a, code, edits);
