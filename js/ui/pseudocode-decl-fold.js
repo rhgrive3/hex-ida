@@ -99,20 +99,66 @@ function splitTopLevel(s, sep) {
 }
 
 const CAST_DEREF_RE = /\(\s*(?:(?:const|volatile|restrict|__restrict|__restrict__|unsigned|signed|long|short|struct|union|enum)\s+)*[A-Za-z_]\w*(?:\s+(?:const|volatile|restrict|__restrict|__restrict__|int|long|short|char|double))*\s*(?:\*\s*(?:(?:const|volatile|restrict|__restrict|__restrict__)\s*)*)*\)\s*\*/;
-const STACK_ADDR_ELEM_RE = /&[A-Za-z_]\w*\[\s*(?:0x[0-9a-fA-F]+|\d+)\s*\]/g;
+const PTR_QUALIFIERS = new Set(['const', 'volatile', 'restrict', '__restrict', '__restrict__']);
+
+/** @param {string} inside */
+function isUnambiguousCastType(inside) {
+  const tokens = inside.replace(/\*/g, ' * ').trim().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return false;
+  let sawBase = false;
+  let sawSpecifier = false;
+  let sawKnownType = false;
+  let sawTypeIdent = false;
+  let sawPtr = false;
+  for (const tok of tokens) {
+    if (tok === '*') {
+      if (!sawBase) return false;
+      sawPtr = true;
+      continue;
+    }
+    if (sawPtr) {
+      if (!PTR_QUALIFIERS.has(tok)) return false;
+      continue;
+    }
+    if (DECL_SPECIFIERS.has(tok)) {
+      sawBase = true;
+      sawSpecifier = true;
+      continue;
+    }
+    if (!IDENT_RE.test(tok) || NON_DECL_KEYWORDS.has(tok)) return false;
+    if (sawTypeIdent) return false;
+    sawBase = true;
+    sawTypeIdent = true;
+    if (KNOWN_LOCAL_TYPE_RE.test(tok)) sawKnownType = true;
+  }
+  return sawBase && (sawPtr || sawSpecifier || sawKnownType);
+}
+
+/** @param {string} rhs */
+function isSafeStackAddressInit(rhs) {
+  let rest = rhs;
+  for (let guard = 0; guard < 6; guard++) {
+    if (!rest.startsWith('(')) break;
+    const end = skipBalancedParen(rest, 0);
+    if (end < 0) return false;
+    if (!isUnambiguousCastType(rest.slice(1, end - 1))) return false;
+    rest = rest.slice(end).trimStart();
+  }
+  return /^&\s*[A-Za-z_]\w*\[\s*(?:0x[0-9a-fA-F]+|\d+)\s*\](?:\s*[+-]\s*(?:0x[0-9a-fA-F]+|\d+))?$/.test(rest);
+}
 
 /** @param {string} initText */
 function isSafeFoldInitializer(initText) {
   const rhs = initText.trim();
   if (!rhs) return false;
   if (/^\{\s*0\s*\}$/.test(rhs)) return true;
+  if (isSafeStackAddressInit(rhs)) return true;
   if (rhs.includes('{') || rhs.includes('}')) return false;
   // Never fold executable calls, ObjC message sends, memory subscripts/loads,
   // pointer dereferences (including cast-prefixed dereferences such as
-  // `(uint32_t)*a3`), or mutations. Only constant `&ident[const]` stack-slot
-  // address expressions are allowed to contain `[`.
+  // `(uint32_t)*a3`), or mutations.
   if (/\b[A-Za-z_]\w*\s*\(/.test(rhs)) return false;
-  if (rhs.replace(STACK_ADDR_ELEM_RE, '').includes('[')) return false;
+  if (rhs.includes('[')) return false;
   if (/(?:^|[(,?:=+~!&|^<>/%-])\s*\*/.test(rhs) || CAST_DEREF_RE.test(rhs) || /\*\s+\*\s*[A-Za-z_(]/.test(rhs) || rhs.includes('->')) return false;
   if (/(\+\+|--|=(?!=)|\+=|-=|\*=|\/=|%=|&=|\|=|\^=|<<=|>>=)/.test(rhs)) return false;
   return true;
@@ -237,31 +283,42 @@ function localDeclarationRun(lines, signature) {
     start++;
   }
   while (lines[start]?.kind === 'blank') start++;
+  let legacyCount = 0;
+  let legacyEnd = start;
+  let inLegacy = true;
+  let sawUnsafeLegacy = false;
   let lastDeclEnd = start;
   let declCount = 0;
-  let extended = false;
   for (let i = start; i < lines.length; i++) {
     const line = lines[i];
     if (!line) break;
     const text = typeof line.text === 'string' ? line.text : '';
     if (line.kind === 'decl') {
-      if (extended && !declInitializersAreSafe(text)) break;
+      const safe = declInitializersAreSafe(text);
+      if (inLegacy) {
+        legacyCount++;
+        legacyEnd = i + 1;
+        if (!safe) sawUnsafeLegacy = true;
+      }
+      if (!safe || sawUnsafeLegacy) {
+        if (!inLegacy) break;
+        continue;
+      }
       declCount++;
       lastDeclEnd = i + 1;
       continue;
     }
-    if (declCount > 0 && isBlankOrCommentLine(line)) {
-      extended = true;
-      continue;
-    }
+    inLegacy = false;
+    if (sawUnsafeLegacy) break;
+    if (declCount > 0 && isBlankOrCommentLine(line)) continue;
     if (looksLikeLocalDeclLine(text)) {
-      extended = true;
       declCount++;
       lastDeclEnd = i + 1;
       continue;
     }
     break;
   }
+  if (sawUnsafeLegacy) return legacyCount >= 10 ? { start, end: legacyEnd } : null;
   return declCount >= 10 ? { start, end: lastDeclEnd } : null;
 }
 

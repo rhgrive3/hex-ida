@@ -686,6 +686,10 @@ test('REG-MULTI-BLOCK-DECL-FOLD: folds stmt-tagged and blank-separated top-of-bo
       { kind: 'stmt', indent: 1, text: 'uint64_t x = 1 - *a3;' },
       { kind: 'stmt', indent: 1, text: 'uint64_t x = a * *a3;' },
       { kind: 'stmt', indent: 1, text: 'uint64_t x = a3[0];' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = mask&a3[0];' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = flag&&a3[0];' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = (mask)&a3[0];' },
+      { kind: 'stmt', indent: 1, text: 'uint64_t x = (a * b)&a3[0];' },
       { kind: 'stmt', indent: 1, text: 'uint64_t x = (&__hex_stack_frame[0])[1];' },
       { kind: 'stmt', indent: 1, text: 'a * b;' },
       { kind: 'stmt', indent: 1, text: 'struct Foo;' },
@@ -696,6 +700,27 @@ test('REG-MULTI-BLOCK-DECL-FOLD: folds stmt-tagged and blank-separated top-of-bo
       }, { cleanView: false, idaStyle: false, lineNotes: false });
       assert.equal(neg.code.querySelector('.ui-decl-fold'), null, `must not fold across ${JSON.stringify(nonDecl.text)}`);
       neg.destroy();
+    }
+
+    // If a leading <10 `decl` block contains an executable initializer, later
+    // bridged declarations must not lift it over the 10-line fold threshold.
+    for (const laterDecl of [
+      [{ kind: 'blank', indent: 0, text: '' }, { kind: 'decl', indent: 1, text: 'uint64_t v_after;' }],
+      [{ kind: 'stmt', indent: 1, text: 'void* v86;' }],
+    ]) {
+      const preBridgeExec = createDecompilerProvenanceView({
+        value: {
+          lines: [
+            header, brace, ...nineDecls.slice(0, 8),
+            { kind: 'decl', indent: 1, text: 'int phi_168 = read();' },
+            ...laterDecl,
+            { kind: 'stmt', indent: 1, text: 'return phi_168;' },
+            { kind: 'ctrl', text: '}' },
+          ],
+        },
+      }, { cleanView: false, idaStyle: false, lineNotes: false });
+      assert.equal(preBridgeExec.code.querySelector('.ui-decl-fold'), null, 'must not extend across pre-bridge executable decl');
+      preBridgeExec.destroy();
     }
 
     // After crossing a blank line or stmt-tagged decl, an executable kind==='decl'
