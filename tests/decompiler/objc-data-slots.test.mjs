@@ -401,3 +401,27 @@ test('REG-SELREF-MEMBER-GUARD: writable selector rename never touches struct fie
   ]);
   assert.equal(named.tokens.get('selRef_init'), Q);
 });
+
+test('REG-OBJC-CLASS-ALIAS Objective-C methods retain clickable live class and super references', async () => {
+  const { bytes, address } = buildObjcImage();
+  const slots = await loadDataSlots(new Blob([bytes]), 0, new Set([address.superLocal, address.local]));
+  const a = 'unk_' + hex(address.superLocal);
+  const b = 'unk_' + hex(address.local);
+  const lines = [
+    {kind:'decl', text:'extern unsigned char ' + a + '[];'},
+    {kind:'decl', text:'extern unsigned char ' + b + '[];'},
+    {kind:'sig', text:'void __AppDelegate_open_(id self, SEL _cmd)'},
+    {kind:'stmt', text:'v1 = *(_QWORD *)' + a + ';'},
+    {kind:'stmt', text:'v2 = *(uint64_t*)' + b + ';'},
+    {kind:'stmt', text:'*(_QWORD *)' + a + ' = obj->' + b + ';'},
+    {kind:'stmt', text:'puts("' + a + '");'},
+  ];
+  const named = nameDataSlots(lines, slots);
+  assert.match(named.lines[0].text, /superRef_AppDelegate\[\]; \/\/ initial class AppDelegate/);
+  assert.equal(named.lines[3].text, 'v1 = *(_QWORD *)superRef_AppDelegate;');
+  assert.equal(named.lines[4].text, 'v2 = *(uint64_t*)classRef_AppDelegate;');
+  assert.equal(named.lines[5].text, '*(_QWORD *)superRef_AppDelegate = obj->' + b + ';');
+  assert.equal(named.lines[6].text, lines[6].text);
+  assert.equal(named.tokens.get('superRef_AppDelegate'), address.superLocal);
+  assert.equal(named.tokens.get('classRef_AppDelegate'), address.local);
+});

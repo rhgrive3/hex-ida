@@ -33,7 +33,7 @@ const DECIMAL_RE = /^\d+$/;
 const HEX_RE = /^0x[0-9a-f]+$/i;
 
 export const VALID_EXPLORER_FILTERS = new Set(['all', 'saved', 'edited']);
-export const VALID_EXPLORER_SORTS = new Set(['address', 'name', 'size', 'priority']);
+export const VALID_EXPLORER_SORTS = new Set(['address', 'name', 'size', 'size-asc', 'priority']);
 export const VALID_FUNCTION_TABS = new Set(['overview', 'pseudocode', 'flow', 'calls', 'evidence', 'runtime']);
 export const STAGED_AUTO_ANALYSIS_VERSION = 2;
 export const STAGED_AUTO_ANALYSIS_STAGES = Object.freeze(['names', 'strings', 'callgraph', 'goals']);

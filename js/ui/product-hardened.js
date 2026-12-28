@@ -866,7 +866,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       if (!claims.length) {
         // Inside the empty state: beside it, a third child breaks the two-column grid.
         const withStored = (state) => { if (stored) state.append(h('p', 'ui-hint', stored)); return state; };
-        const run = uiButton(result.hasReport ? text('再解析', 'Run again') : text('自動解析を実行する', 'Run automatic analysis'),
+        const run = uiButton(result.hasReport ? text('再解析', 'Run again') : text('ファイル全体を解析', 'Run automatic analysis'),
           { cls:'ui-primary-action', onClick:() => runAutomaticAnalysis(app, router) });
         const index = indexSummary(app);
         disposables.push(index);
@@ -1096,7 +1096,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
   const s = screen(text('索引', 'Explorer'), { id:'explorer' });
   s.root.dataset.scope = 'strings';
   const controls = h('div', 'ui-explorer-controls');
-  const scopes = tabs(EXPLORER_SCOPES, 'strings', (id) => router.navigate(`/explorer/${id}` + (search.value.trim() ? '?q=' + encodeURIComponent(search.value.trim()) : '')), { panelId:'ui-explorer-panel', label:text('索引の種類', 'Explorer categories') });
+  const scopes = tabs(EXPLORER_SCOPES, 'strings', (id) => router.navigate(`/explorer/${id}`), { panelId:'ui-explorer-panel', label:text('索引の種類', 'Explorer categories') });
   scopes.classList.add('ui-scope-tabs');
   scopes.setAttribute('aria-label', text('索引の種類', 'Explorer categories'));
   for (const button of scopes.querySelectorAll('button')) button.classList.add('ui-scope');

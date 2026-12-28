@@ -353,12 +353,16 @@ async function explorerSizes(page) {
   const rows = page.locator('.ui-explorer-content .ui-index-function');
   await rows.first().waitFor();
   await settle(page);
-  const report = await rows.evaluateAll(nodes => nodes.slice(0, 8).map(row => {
+  // REG-EXPLORER-CELLS: function names, addresses and sizes share a
+  // fixed-height row. Word wrapping used to leave only the leading hyphen.
+  const report = await page.evaluate(() => [...document.querySelectorAll('.ui-explorer-content .ui-index-function')].slice(0, 8).map(row => {
     const size = row.querySelector('.nt-size');
     const meta = row.querySelector('.ui-list-row-meta');
     const sizeRect = size?.getBoundingClientRect();
     const metaRect = meta?.getBoundingClientRect();
     return {
+      lines: [...row.querySelectorAll('.ui-list-row-title, .ui-list-row-subtitle, .nt-size')].every(
+        n => getComputedStyle(n).whiteSpace === 'nowrap' && n.scrollHeight <= n.clientHeight + 1),
       sizeText: size?.textContent?.trim() ?? '',
       sizeVisible: Boolean(sizeRect && sizeRect.width > 0 && sizeRect.height > 0),
       sizeFits: Boolean(size && size.scrollWidth <= size.clientWidth + 1),
@@ -368,12 +372,52 @@ async function explorerSizes(page) {
   }));
   assert.ok(report.length > 0 && report.some(r => r.sizeVisible), JSON.stringify(report));
   for (const r of report) {
+    assert.ok(r.lines, JSON.stringify(r));
     if (r.sizeText) {
       assert.ok(r.sizeVisible && r.sizeFits, JSON.stringify(r));
     }
     assert.equal(r.metaDisplay, 'none', JSON.stringify(r));
     assert.equal(r.metaWidth, 0, JSON.stringify(r));
   }
+  const column = page.locator('.nt-column[data-column="size"]');
+  for (const direction of ['descending', 'ascending', 'descending']) {
+    await column.click();
+    await page.locator(`.nt-column[data-column="size"][data-direction="${direction}"]`).waitFor();
+    const sizes = await rows.locator('.nt-size').evaluateAll(nodes => nodes
+      .map(n => Number(n.textContent.replace(/[^0-9]/g, ''))).filter(Boolean));
+    assert.ok(sizes.length > 1 && sizes.every((n, i) => i === 0 ||
+      (direction === 'ascending' ? sizes[i-1] <= n : sizes[i-1] >= n)), JSON.stringify(sizes));
+  }
+  const viewport = page.viewportSize();
+  if (viewport.width === 820) {
+    await page.setViewportSize({width:390, height:844});
+    await settle(page);
+    await rows.first().waitFor();
+    const cells = await rows.first().evaluate(row => [...row.querySelectorAll('.ui-list-row-title, .ui-list-row-subtitle, .nt-size')]
+      .map(n => getComputedStyle(n).whiteSpace === 'nowrap' && n.clientHeight > 0 && n.scrollHeight <= n.clientHeight + 1));
+    assert.deepEqual(cells, [true,true,true]);
+    await page.setViewportSize(viewport);
+    await settle(page);
+  }
+  for (const scope of ['functions', 'strings']) {
+    await page.evaluate(scope => window.__hexUi.router.navigate('/explorer/' + scope + '?q=example'), scope);
+    assert.equal(await page.locator('.ui-search-field').inputValue(), 'example');
+    await page.locator('#ui-explorer-panel-data-tab').click();
+    assert.equal(await page.locator('.ui-search-field').inputValue(), '');
+  }
+  await page.evaluate(() => {
+    const slice = window.__app.currentSlice();
+    const platform = window.__app.backend.platformInfo;
+    const source = platform.normalizedDyldTruth ? platform.productDescriptor : slice.info;
+    source.imports = [{name:'_sampleImport',library:'/sample/System'}, {name:'_unrelated',library:'/sample/Other'}];
+    window.__hexUi.router.navigate('/explorer/external');
+  });
+  const lib = page.locator('.ui-explorer-content .ui-list-row-title').filter({hasText:'/sample/System'});
+  await lib.click();
+  await page.locator('.ui-import-library').waitFor();
+  assert.deepEqual(await page.locator('.ui-explorer-content .ui-list-row-title').allTextContents(), ['_sampleImport']);
+  await page.locator('.ui-import-library button').click();
+  await lib.waitFor();
 }
 
 // REG-DESKTOP-TOAST-HUD: on wide/tablet layouts .auto-hud sits in the sidebar,

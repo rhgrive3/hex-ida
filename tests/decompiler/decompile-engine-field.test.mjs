@@ -1340,3 +1340,66 @@ test('#10212 manual IMP renames leave keyword message selectors intact', async (
   assert.equal(update.wasmAccelerated, true);
   assert.match(update.pseudocode, /\b(v\d+) = customer\[1\];\s*return \[\1 self:item\];/);
 });
+
+test('REG-VOID-SUPER-SELREF verified void IMP retains selector reads and dispatch in the interactive query', async () => {
+  const { BASE, buildObjcImage } = await import('../helpers/objc-macho-image.mjs');
+  const { bytes, address } = buildObjcImage();
+  bytes.set(new TextEncoder().encode('open\0'), 0x1000);
+  const name = '-[AppDelegate open]';
+  let dispatch = '_objc_msgSendSuper2';
+  const symbolFor = a => a === BASE ? name : a === BASE + 0x100n ? dispatch : null;
+  const { model } = makeArm64Fixture([
+    {mn:'sub', ops:'sp, sp, #48', word:0xd100c3ff},
+    {mn:'stp', ops:'x20, x19, [sp, #16]', word:0xa9014ff4},
+    {mn:'stp', ops:'x29, x30, [sp, #32]', word:0xa9027bfd},
+    {mn:'add', ops:'x29, sp, #32', word:0x910083fd},
+    {mn:'mov', ops:'x19, x0', word:0xaa0003f3},
+    {mn:'adrp', ops:'x8, #0x100004000', word:0x90000028},
+    {mn:'ldr', ops:'x8, [x8, #0x120]', word:0xf9409108},
+    {mn:'stp', ops:'x0, x8, [sp]', word:0xa90023e0},
+    {mn:'adrp', ops:'x8, #0x100004000', word:0x90000028},
+    {mn:'ldr', ops:'x1, [x8, #0x130]', word:0xf9409901},
+    {mn:'mov', ops:'x0, sp', word:0x910003e0},
+    {mn:'bl', ops:'#0x100000100', word:0x94000035},
+    {mn:'adrp', ops:'x8, #0x100004000', word:0x90000028},
+    {mn:'ldrsw', ops:'x8, [x8, #0xef4]', word:0xb98ef508},
+    {mn:'strb', ops:'wzr, [x19, x8]', word:0x38286a7f},
+    {mn:'ldp', ops:'x29, x30, [sp, #32]', word:0xa9427bfd},
+    {mn:'ldp', ops:'x20, x19, [sp, #16]', word:0xa9414ff4},
+    {mn:'add', ops:'sp, sp, #48', word:0x9100c3ff},
+    {mn:'ret', word:0xd65f03c0},
+  ], {baseAddr:BASE, name, symbolFor});
+  model.addressRefs = [{addr:address.sel, load:true, row:9}];
+  const app = {
+    store:{get:k => k === 'architecture' ? 'arm64' : null},
+    symbols:{nameAt:symbolFor, gen:1}, readBytes:()=>null,
+    objcRuntime:{methodsByIMP:new Map([[String(BASE), [{imp:BASE, selector:'open', types:'v16@0:8',
+      raw:{name, implementationProven:true}}]]])},
+    backend:{gen:1, binaryId:'bin_sha256_' + 'b'.repeat(64), formatId:'macho', file:new Blob([bytes]),
+      platformInfo:{capability:{architecture:'arm64'}}},
+    async analyzeFunction() { return {model, startAddress:BASE, completeness:{complete:true}}; },
+  };
+  const adapter = createAppAnalysisQueryAdapter(app);
+  const view = async opts => (await adapter.decompile(null, BASE, {globalDataDisplay:true, ...opts})).value;
+  for (const autoWasm of [false, true]) {
+    const shown = await view({autoWasm});
+    assert.match(shown.pseudocode, /\[super open\] \/\* initial selector \*\//);
+    assert.match(shown.pseudocode, /void __AppDelegate_open_\(id self, SEL _cmd\)/);
+    assert.match(shown.pseudocode, /\*\(uint64_t\*\)unk_100004130/);
+    assert.match(shown.pseudocode, /self.*unk_100004EF4.*= 0;/);
+    assert.doesNotMatch(shown.pseudocode, /return [^;]/);
+    assert.ok(shown.lossReasons.includes('unknown-call-arguments'));
+  }
+  assert.doesNotMatch((await view({objcSyntax:'c'})).pseudocode, /\[super open\]/);
+  // A regular message can embed parameter names. Preserve the typed IMP
+  // and runtime operands rather than replacing it with opaque text.
+  dispatch = '_objc_msgSend';
+  app.symbols.gen++;
+  const ordinary = await view({});
+  assert.match(ordinary.pseudocode, /void __AppDelegate_open_\(id self, SEL _cmd\)/);
+  assert.match(ordinary.pseudocode, /_objc_msgSend\(/);
+  dispatch = '_objc_msgSendSuper2';
+  model.addressRefs = [{addr:address.selBad, load:true, row:9}];
+  app.symbols.gen++;
+  assert.doesNotMatch((await view({})).pseudocode, /\[super open\]/);
+});

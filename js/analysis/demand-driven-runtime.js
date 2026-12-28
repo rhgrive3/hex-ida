@@ -920,7 +920,19 @@ function installDemandQueryAPI(app, recognitionVersion) {
     async xrefs(_snapshot, id, page = {}, options = {}) {
       if (page?.dataPointersOnly === true) return base.xrefs(_snapshot, id, page, options);
       const address = addressOf(id); if (address == null) return unsupported('function-address-invalid');
-      const { program, reason, scannedRegionIds, unscannedRegionIds } = await localProgram(address, 'xrefs', options); if (!program) return unsupported(reason || 'program-index-unavailable');
+      // REG-ASM-XREF-REGIONS (ui-objc-references.test.mjs): looking up
+      // text:0x1000 locally discarded the published caller at cold:0x2010.
+      // Only the shared provider validates source identity without starting
+      // or waiting for a whole-file scan. Keep local scanning during indexing.
+      const graph = app.__sharedAppArtifactsVersion && app.program?.graphCompleteness;
+      const current = graph?.callsComplete && graph.refsComplete
+        ? await app.ensureProgram({ cachedOnly:true, signal:options.signal, autoWasm:options.autoWasm })
+        : null;
+      const useCurrent = current != null && current === app.program;
+      const { program, reason, scannedRegionIds, unscannedRegionIds } = useCurrent
+        ? { program:current, scannedRegionIds:executableRegions(app).map(r => r.id), unscannedRegionIds:[] }
+        : await localProgram(address, 'xrefs', options);
+      if (!program) return unsupported(reason || 'program-index-unavailable');
       if (graphUnsupported(program)) return unsupported(program.queryIncompleteReason || reason || 'unsupported-program-analysis');
       const { offset, limit } = pageOf(page);
       const cap = cumulativePageLimit(offset, limit);
@@ -930,7 +942,7 @@ function installDemandQueryAPI(app, recognitionVersion) {
       const { rows, queryLimited, complete, reason:refReason } = await programXrefRows(app, program, address, cap, options.signal, options.autoWasm);
       const relationReason = refReason ?? reason ?? null;
       const incomplete = !complete || !!reason;
-      const result = paged(rows, page, incomplete ? 'partial' : 'complete', { reason:relationReason, truncationReason:queryLimited ? 'query-limit' : relationReason, scope:'active-neighborhood', scannedRegionIds, unscannedRegionIds });
+      const result = paged(rows, page, incomplete ? 'partial' : 'complete', { reason:relationReason, truncationReason:queryLimited ? 'query-limit' : relationReason, scope:useCurrent ? 'whole-program' : 'active-neighborhood', scannedRegionIds, unscannedRegionIds });
       if (queryLimited && result.page.next == null && rows.length >= result.page.offset) {
         result.page.next = result.page.offset + (result.page.returned > 0 ? result.page.returned : result.page.limit);
       }
