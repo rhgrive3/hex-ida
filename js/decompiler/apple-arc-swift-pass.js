@@ -165,7 +165,7 @@ function hasArcArgSideEffects(argExpr) {
   return false;
 }
 
-function splitTopLevelArgs(argStr) {
+function splitTopLevelArgs(argStr, nativeHoles = false) {
   const args = [];
   let cur = '';
   let depthParen = 0;
@@ -194,7 +194,7 @@ function splitTopLevelArgs(argStr) {
     if (ch === '/' && argStr[i + 1] === '*') {
       const end = argStr.indexOf('*/', i + 2);
       if (end === -1) break;
-      cur += ' ';
+      cur += nativeHoles && depthParen > 0 ? argStr.slice(i, end + 2) : ' ';
       i = end + 1;
       continue;
     }
@@ -267,10 +267,10 @@ function findMatchingParen(str, openIdx) {
 
 const MAX_OBJC_REWRITE_DEPTH = 8;
 
-function rewriteNestedObjcArg(arg, stats, depth) {
+function rewriteNestedObjcArg(arg, stats, depth, nativeHoles) {
   if (depth >= MAX_OBJC_REWRITE_DEPTH) return arg;
-  let cur = rewriteObjcMsgSendStubsInLine(arg, stats, depth, false);
-  cur = rewriteDirectObjcMsgSendInLine(cur, stats, depth, false);
+  let cur = rewriteObjcMsgSendStubsInLine(arg, stats, depth, false, nativeHoles);
+  cur = rewriteDirectObjcMsgSendInLine(cur, stats, depth, false, nativeHoles);
   return cur;
 }
 
@@ -288,9 +288,9 @@ function rewriteObjcMsgSendStubsInLine(line, stats, depth = 0, initialInBlockCom
     if (closeIdx === -1) break;
     const sel = m[1];
     const inner = line.slice(openIdx + 1, closeIdx);
-    const args = splitTopLevelArgs(inner);
+    const args = splitTopLevelArgs(inner, nativeHoles);
     if (args.length >= 1) {
-      const rewrittenArgs = args.map((a) => rewriteNestedObjcArg(a, stats, depth + 1));
+      const rewrittenArgs = args.map((a) => rewriteNestedObjcArg(a, stats, depth + 1, nativeHoles));
       // REG-OBJC-STUB-HOLES: parity with clean_view_wasm.cpp for manual JS.
       let callArgs = rewrittenArgs.slice(1);
       let diagnostic = '';
@@ -300,7 +300,8 @@ function rewriteObjcMsgSendStubsInLine(line, stats, depth = 0, initialInBlockCom
         if (callArgs.length === arity + 1 && callArgs[0] === '__unknown_gp') callArgs.shift();
         callArgs = callArgs.map(a => a === '__unknown_gp' ? '?' : a);
         while (callArgs.length < arity) callArgs.push('?');
-        diagnostic = inner.match(/ \/\* unresolved (?:X8 indirect result|stack arguments) \*\/$/)?.[0] ?? '';
+        // PR10228: preserve the native printer's ordered ABI diagnostics.
+        diagnostic = inner.match(/(?: \/\* unresolved X8 indirect result \*\/)?(?: \/\* unresolved SIMD argument \*\/)?(?: \/\* unresolved stack arguments \*\/)?$/)?.[0] ?? '';
       }
       out += line.slice(last, m.index);
       out += formatObjcBracketCall(rewrittenArgs[0], sel, callArgs) + diagnostic;
@@ -312,7 +313,7 @@ function rewriteObjcMsgSendStubsInLine(line, stats, depth = 0, initialInBlockCom
   return out + line.slice(last);
 }
 
-function rewriteDirectObjcMsgSendInLine(line, stats, depth = 0, initialInBlockComment = false) {
+function rewriteDirectObjcMsgSendInLine(line, stats, depth = 0, initialInBlockComment = false, nativeHoles = false) {
   const { mask } = baseScanLineCodeState(line, initialInBlockComment, true);
   const re = /\b_?objc_msgSend(?:Super2)?\s*\(/g;
   let out = '';
@@ -324,12 +325,12 @@ function rewriteDirectObjcMsgSendInLine(line, stats, depth = 0, initialInBlockCo
     const closeIdx = findMatchingParen(line, openIdx);
     if (closeIdx === -1) break;
     const inner = line.slice(openIdx + 1, closeIdx);
-    const args = splitTopLevelArgs(inner);
+    const args = splitTopLevelArgs(inner, nativeHoles);
     if (args.length >= 2) {
       const selMatch = /^"(?:@)?([A-Za-z0-9_:]+)"$/.exec(args[1]);
       if (selMatch) {
-        const receiver = rewriteNestedObjcArg(args[0], stats, depth + 1);
-        const callArgs = args.slice(2).map((a) => rewriteNestedObjcArg(a, stats, depth + 1));
+        const receiver = rewriteNestedObjcArg(args[0], stats, depth + 1, nativeHoles);
+        const callArgs = args.slice(2).map((a) => rewriteNestedObjcArg(a, stats, depth + 1, nativeHoles));
         out += line.slice(last, m.index);
         out += formatObjcBracketCall(receiver, selMatch[1], callArgs);
         stats.objcDirectRewritten++;
@@ -762,7 +763,7 @@ export function refineAppleSwiftDecompile(pseudoC, {
     }
     if (rewriteObjcStubs) {
       line = rewriteObjcMsgSendStubsInLine(line, stats, 0, startInBlockComment, nativeHoles);
-      line = rewriteDirectObjcMsgSendInLine(line, stats, 0, startInBlockComment);
+      line = rewriteDirectObjcMsgSendInLine(line, stats, 0, startInBlockComment, nativeHoles);
     }
     if (annotateSwiftAbi) {
       line = annotateSwiftAbiSignatureLine(line, stats, startInBlockComment);

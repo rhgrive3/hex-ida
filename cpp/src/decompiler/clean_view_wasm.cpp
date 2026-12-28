@@ -2318,7 +2318,7 @@ static int32_t find_matching_paren(Str s, uint32_t open_idx) {
   return -1;
 }
 
-static uint32_t split_top_level_args(Str arg_str, Str* out_args, uint32_t max_args, OutBuf& tmp_buf) {
+static uint32_t split_top_level_args(Str arg_str, Str* out_args, uint32_t max_args, OutBuf& tmp_buf, bool native_holes = false) {
   uint32_t count = 0;
   uint32_t cur_mark = tmp_buf.mark();
   int32_t dp = 0, db = 0, dc = 0;
@@ -2336,7 +2336,9 @@ static uint32_t split_top_level_args(Str arg_str, Str* out_args, uint32_t max_ar
     if (ch == '/' && i + 1 < arg_str.n && arg_str.p[i + 1] == '*') {
       int32_t end = str_find_c(arg_str, "*/", i + 2);
       if (end < 0) break;
-      tmp_buf.push_char(' ');
+      // An inner send owns its diagnostics. Let its own pass read them.
+      if (native_holes && dp > 0) tmp_buf.push_str(arg_str.p + i, static_cast<uint32_t>(end) + 2u - i);
+      else tmp_buf.push_char(' ');
       i = static_cast<uint32_t>(end) + 1;
       continue;
     }
@@ -2409,13 +2411,13 @@ static Str format_objc_bracket_call(Str receiver, Str selector, const Str* call_
   return out.slice_from(m);
 }
 
-static Str rewrite_objc_stubs_in_line(Str line, HexCleanViewStats* stats, uint32_t depth, bool init_block, OutBuf& out, OutBuf& tmp, bool native_holes = false);
-static Str rewrite_objc_direct_in_line(Str line, HexCleanViewStats* stats, uint32_t depth, bool init_block, OutBuf& out, OutBuf& tmp);
+static Str rewrite_objc_stubs_in_line(Str line, HexCleanViewStats* stats, uint32_t depth, bool init_block, OutBuf& out, OutBuf& tmp, bool native_holes);
+static Str rewrite_objc_direct_in_line(Str line, HexCleanViewStats* stats, uint32_t depth, bool init_block, OutBuf& out, OutBuf& tmp, bool native_holes);
 
-static Str rewrite_nested_objc_arg(Str arg, HexCleanViewStats* stats, uint32_t depth, OutBuf& out, OutBuf& tmp) {
+static Str rewrite_nested_objc_arg(Str arg, HexCleanViewStats* stats, uint32_t depth, OutBuf& out, OutBuf& tmp, bool native_holes) {
   if (depth >= 8u) return arg;
-  Str cur = rewrite_objc_stubs_in_line(arg, stats, depth, false, out, tmp);
-  cur = rewrite_objc_direct_in_line(cur, stats, depth, false, out, tmp);
+  Str cur = rewrite_objc_stubs_in_line(arg, stats, depth, false, out, tmp, native_holes);
+  cur = rewrite_objc_direct_in_line(cur, stats, depth, false, out, tmp, native_holes);
   return cur;
 }
 
@@ -2454,13 +2456,13 @@ static Str rewrite_objc_stubs_in_line(Str line, HexCleanViewStats* stats, uint32
 
     Str inner = {line.p + q + 1, static_cast<uint32_t>(close_idx) - (q + 1)};
     Str args[32];
-    uint32_t argc = split_top_level_args(inner, args, 32, tmp);
+    uint32_t argc = split_top_level_args(inner, args, 32, tmp, native_holes);
     if (tmp.oom || argc > 32) { out.oom = true; return line; }
     if (argc >= 1) {
       if (span_count >= 32) { out.oom = true; return line; }
       Str rargs[32];
       for (uint32_t a = 0; a < argc; ++a) {
-        rargs[a] = rewrite_nested_objc_arg(args[a], stats, depth + 1, tmp, tmp);
+        rargs[a] = rewrite_nested_objc_arg(args[a], stats, depth + 1, tmp, tmp, native_holes);
         if (tmp.oom) { out.oom = true; return line; }
       }
       // REG-OBJC-STUB-HOLES (clean-view.test.mjs): X1 in
@@ -2480,8 +2482,13 @@ static Str rewrite_objc_stubs_in_line(Str line, HexCleanViewStats* stats, uint32
       uint32_t mark = tmp.mark();
       Str formatted = format_objc_bracket_call(rargs[0], {line.p + sel_start, sel_end - sel_start}, rargs + first, argc - first, tmp);
       if (native_holes) {
-        if (str_ends(inner, " /* unresolved X8 indirect result */")) tmp.push_c(" /* unresolved X8 indirect result */");
-        if (str_ends(inner, " /* unresolved stack arguments */")) tmp.push_c(" /* unresolved stack arguments */");
+        // PR10228 (clean-view.test.mjs): c_printer emits three independent
+        // flags in order. Recover the entire suffix, including SIMD alone.
+        Str prefix = inner;
+        if (str_ends(prefix, " /* unresolved stack arguments */")) prefix.n -= sizeof(" /* unresolved stack arguments */") - 1u;
+        if (str_ends(prefix, " /* unresolved SIMD argument */")) prefix.n -= sizeof(" /* unresolved SIMD argument */") - 1u;
+        if (str_ends(prefix, " /* unresolved X8 indirect result */")) prefix.n -= sizeof(" /* unresolved X8 indirect result */") - 1u;
+        tmp.push_str(inner.p + prefix.n, inner.n - prefix.n);
         formatted = tmp.slice_from(mark);
       }
       if (tmp.oom) { out.oom = true; return line; }
@@ -2504,7 +2511,7 @@ static Str rewrite_objc_stubs_in_line(Str line, HexCleanViewStats* stats, uint32
   return out.slice_from(m);
 }
 
-static Str rewrite_objc_direct_in_line(Str line, HexCleanViewStats* stats, uint32_t depth, bool init_block, OutBuf& out, OutBuf& tmp) {
+static Str rewrite_objc_direct_in_line(Str line, HexCleanViewStats* stats, uint32_t depth, bool init_block, OutBuf& out, OutBuf& tmp, bool native_holes) {
   if (str_find_c(line, "objc_msgSend") < 0) return line;
   uint8_t* mask = salloc<uint8_t>(line.n + 1);
   if (!mask) { out.oom = true; return line; }
@@ -2530,7 +2537,7 @@ static Str rewrite_objc_direct_in_line(Str line, HexCleanViewStats* stats, uint3
 
     Str inner = {line.p + q + 1, static_cast<uint32_t>(close_idx) - (q + 1)};
     Str args[32];
-    uint32_t argc = split_top_level_args(inner, args, 32, tmp);
+    uint32_t argc = split_top_level_args(inner, args, 32, tmp, native_holes);
     if (tmp.oom || argc > 32) { out.oom = true; return line; }
     if (argc >= 2) {
       Str s1 = args[1];
@@ -2543,11 +2550,11 @@ static Str rewrite_objc_direct_in_line(Str line, HexCleanViewStats* stats, uint3
         }
         if (sel_ok) {
           if (span_count >= 32) { out.oom = true; return line; }
-          Str recv = rewrite_nested_objc_arg(args[0], stats, depth + 1, tmp, tmp);
+          Str recv = rewrite_nested_objc_arg(args[0], stats, depth + 1, tmp, tmp, native_holes);
           if (tmp.oom) { out.oom = true; return line; }
           Str cargs[32];
           for (uint32_t a = 2; a < argc; ++a) {
-            cargs[a - 2] = rewrite_nested_objc_arg(args[a], stats, depth + 1, tmp, tmp);
+            cargs[a - 2] = rewrite_nested_objc_arg(args[a], stats, depth + 1, tmp, tmp, native_holes);
             if (tmp.oom) { out.oom = true; return line; }
           }
           Str formatted = format_objc_bracket_call(recv, {s1.p + ss, se - ss}, cargs, argc - 2, tmp);
@@ -3373,7 +3380,7 @@ static bool run_apple_swift_pass(
       cur = rewrite_objc_stubs_in_line(cur, stats, 0, start_bc, out_buf, tmp, native_holes);
       if (out_buf.oom || tmp.oom) return false;
       tmp.len = 0;
-      cur = rewrite_objc_direct_in_line(cur, stats, 0, start_bc, out_buf, tmp);
+      cur = rewrite_objc_direct_in_line(cur, stats, 0, start_bc, out_buf, tmp, native_holes);
       if (out_buf.oom || tmp.oom) return false;
     }
     if (annotate_swift) {
