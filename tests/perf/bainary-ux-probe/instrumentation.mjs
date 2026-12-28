@@ -219,7 +219,11 @@ export async function attachPageCollectors(page) {
     getHeapPeakBytes: () => heapPeakBytes,
     resetHeapPeak: () => { heapPeakBytes = 0; browserPeakBytes = 0; },
     getBrowserPeakBytes: () => browserPeakBytes || null,
-    getFallbacks: () => page.evaluate(() => window.__hexUxProbe?.fallbacks?.() || {}).catch(() => ({})),
+    // A page that cannot answer must not count as a page without fallbacks.
+    getFallbacks: () => page.evaluate(() => {
+      if (!window.__hexUxProbe?.fallbacks) throw new Error('the page lost its fallback counter');
+      return window.__hexUxProbe.fallbacks();
+    }),
     async sampleHeapNow() {
       if (!cdp) return heapPeakBytes;
       try {

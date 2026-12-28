@@ -5,7 +5,7 @@ import { forbidEngineFallbacks, isEngineFallback, summarizeFallbacks } from './b
 
 test('every reason that a bridge gives counts, places of the screen do not', () => {
   for (const key of ['strings:exports_missing', 'x:init_error', 'x:no_bulk_memory', 'a:engine_retired', 'callgraph:grow_failed',
-    'MBA_JS_FALLBACK', 'EMU_WASM_EXCEPTION', 'investigation:state-keys', 'app-adapter:data-references-unavailable', 'new:reason', 'ir-core:catch_L1045'])
+    'MBA_JS_FALLBACK', 'EMU_WASM_EXCEPTION', 'investigation:state-keys', 'app-adapter:data-references-unavailable', 'new:reason', 'ir-core:catch_L1045', 'hexsig-wasm-runner:catch_L306', 'pinpoint-runtime:catch_L9', 'later-part:catch_L1'])
     assert.equal(isEngineFallback(key), true, key);
   for (const key of ['app:catch_L1770', 'ui:catch_L9', 'router:hash_rollback', 'product-base:calls-draw'])
     assert.equal(isEngineFallback(key), false, key);

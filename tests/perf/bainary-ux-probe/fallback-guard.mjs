@@ -12,10 +12,10 @@ const HEAD = 'export function recordFallback(reasonCode, errOrOpts = undefined) 
 export const FALLBACK_CHANNEL = 'hex-probe-fallbacks';
 
 /* `recordFallback` also counts swallowed errors of the screen and of storage.
- * They carry a place, such as `app:catch_L1770`, or belong to one of these
- * parts, none of which computes an analysis (`ir-core` does, in JavaScript). Every other key is an engine
- * event: an unknown reason must fail the run instead of passing unseen. */
-export const NOT_ENGINE = /^(?!ir-core|ir_core|dataflow|decompile|semantics?|binary|analysis|chained|macho).*catch_L\d+$|^(?:ui|app|router|session|session-persistence|workspace|notes-idb|product-base|navigation|export-interop):/i;
+ * These parts compute no analysis. Every other key is an engine event, also a
+ * place such as `hexsig-wasm-runner:catch_L306`: an unknown reason must fail
+ * the run instead of passing unseen. */
+export const NOT_ENGINE = /^(?:ui|app|router|session|session-persistence|delta-session|workspace|notes-idb|product-base|navigation|export-interop|viewer|panels-base|tools-base|page-inspector|class-tree|v6-workbench-bridge|assistant-host|chatgpt-[a-z-]+|gemini|planner|plugins|plugin-api-core|remote-[a-z]+|client|iframe-worker-pool|parent-worker-runtime):/i;
 export const isEngineFallback = (key) => !NOT_ENGINE.test(key);
 
 export function forbidEngineFallbacks(forbid) {

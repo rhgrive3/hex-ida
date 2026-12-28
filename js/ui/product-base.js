@@ -8891,6 +8891,9 @@ export function installProductUI(app, { beforeStart } = {}) {
    * sheet opened on another screen, the move happened behind that screen and
    * looked like nothing happened. Bring Code forward after such a jump.
    */
+  // The older sheet behind the tools list ranks candidates by itself.
+  const originalOpenInvestigate = app.openInvestigate;
+  app.openInvestigate = () => { router.navigate('/investigate'); };
   const originalGoToAddress = typeof app.goToAddress === 'function' ? app.goToAddress : null;
   if (originalGoToAddress) {
     app.goToAddress = function goToAddressAndShowCode(addr, options = {}) {
@@ -9425,6 +9428,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     if (app.viewer) app.viewer.onJumpTarget = prevJumpTarget;
     if (originalSelectSlice) app.selectSlice = originalSelectSlice;
     if (originalGoToAddress) app.goToAddress = originalGoToAddress;
+    app.openInvestigate = originalOpenInvestigate;
     document.removeEventListener('hex:symbol-renamed', onFunctionsChanged);
     document.removeEventListener('hex:notes-attached', onFunctionsChanged);
     if (typeof unsubFunctionSidebar === 'function') unsubFunctionSidebar();

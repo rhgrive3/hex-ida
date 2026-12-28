@@ -531,7 +531,7 @@ function createStringEntry(app, key, initialOptions = {}, previous = null) {
     // Cache local budget stops until explicit continuation. Retry transient
     // backend partials even when the local budget also ran out (#5337).
     Object.defineProperties(rows, {
-      __hexAutoWasm: { value: initialOptions.autoWasm === true, enumerable:false },
+      __hexAutoWasm: { value: initialOptions.autoWasm === true, enumerable:false, configurable:true },
       __hexEpoch: { value: epoch, enumerable: false, configurable: true },
       __hexArtifact: { value: artifact, enumerable: false, configurable: true },
       __hexSourceGeneration: { value: sourceGeneration, enumerable: false, configurable: true },

@@ -29,7 +29,7 @@ function summarizeScenarioRow(name, data) {
       const totalWrite = (data.goals || []).reduce((acc, g) => acc + (g.writeEvidenceCount || 0), 0);
       const maxHop = Math.max(0, ...(data.goals || []).map((g) => g.maxHop || 0));
       const dupAddrs = (data.goals || []).reduce((acc, g) => acc + (g.duplicateAddresses || 0), 0);
-      return `| \`pinpoint\` | OK | goals=${data.goals?.length ?? 0}, dupAddrs=${fmtNum(dupAddrs)}, dupCatLabels=${fmtNum(data.duplicateCategoryLabels)}, writeEvidence=${fmtNum(totalWrite)}, maxHop=${fmtNum(maxHop)}, answersWithWrite=${fmtNum(data.goalsWithWriteSite)}, failed=${fmtNum(data.goalsFailed?.length)} |`;
+      return `| \`pinpoint\` | ${data.goalsFailed?.length ? 'ERROR' : 'OK'} | goals=${data.goals?.length ?? 0}, dupAddrs=${fmtNum(dupAddrs)}, dupCatLabels=${fmtNum(data.duplicateCategoryLabels)}, writeEvidence=${fmtNum(totalWrite)}, maxHop=${fmtNum(maxHop)}, answersWithWrite=${fmtNum(data.goalsWithWriteSite)}, failed=${fmtNum(data.goalsFailed?.length)} |`;
     }
     case 'evidence':
       return `| \`evidence\` | OK | addr=${data.opened?.address ?? 'null'}, evidenceRows=${fmtNum(data.evidenceRows)}, pinpointRows=${fmtNum(data.pinpointReasonRows)}, contradictory=${data.contradictory} |`;

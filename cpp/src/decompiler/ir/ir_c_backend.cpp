@@ -2844,6 +2844,18 @@ struct LoweringCtx {
   }
 
   // An argument that exists, but whose value nothing in the function proves.
+  // Whether anything before the call reads the value. The search is bounded.
+  bool has_other_reader(uint32_t id, uint32_t call) const {
+    if (id >= call || call >= inst_count || call - id > 4096u) return false;
+    for (uint32_t i = id + 1u; i < call; ++i) {
+      const auto& ins = insts[i];
+      if (ins.op == OP_CALL) continue;
+      if ((ins.src0 < inst_count && follow_copies(insts, inst_count, ins.src0) == id) ||
+          (ins.src1 < inst_count && follow_copies(insts, inst_count, ins.src1) == id) ||
+          (ins.src2 < inst_count && follow_copies(insts, inst_count, ins.src2) == id)) return true;
+    }
+    return false;
+  }
   CExpr* unknown_gp_operand(const IrInst& ins) const {
     unknown_gp_arg = true;
     if (unknown_arg_count) ++*unknown_arg_count;
@@ -2967,11 +2979,12 @@ struct LoweringCtx {
         return unknown_objc_call();
       }
       // REG-OBJC-LEFTOVER-VECTOR (contradicted_guesses): MOVI V0, STR Q0
-      // clears a frame before [bag objectForKey:a3]. A message takes no wide
-      // vector, and once X2 and up are set for every colon a D0 is left over
-      // too. Without that, D0 can be the operand: keep the ordinary call.
+      // clears a frame before [bag objectForKey:a3]. A Q0 with another reader is
+      // left over. FMOV D0,#1.0 with a stale X2 is setAlpha:1.0 all the same, so
+      // the ordinary call shows both, and an unread Q0 leaves the operand open.
       const bool display_stub = sole_renderer && lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB && !has_objc_args;
       uint32_t gp_candidates = ins.call_arg_cnt;
+      bool open_operands = false;       // simd_float4 in Q0: X2 may be stale.
       bool only_gp_candidates = false;  // Nothing written: a forwarded D0 is as likely as X2.
       if (display_stub && call_args && ins.call_arg_off <= call_arg_count &&
           ins.call_arg_cnt <= call_arg_count - ins.call_arg_off) {
@@ -2980,8 +2993,9 @@ struct LoweringCtx {
           const uint32_t id = follow_copies(insts, inst_count, call_args[ins.call_arg_off + a]);
           if (id >= inst_count || insts[id].reg_class != REG_CLASS_VEC) ++gp;
           else if (!(vec128_wide && vec128_wide[id] != 0u) && insts[id].width != 128u) ++scalar_fp;
+          else if (!has_other_reader(id, idx)) open_operands = true;
         }
-        if (!scalar_fp || lc->expected_arg_count == 0u || gp >= 2u + lc->expected_arg_count) {
+        if (!scalar_fp || lc->expected_arg_count == 0u) {
           gp_candidates = gp;
           only_gp_candidates = ins.call_arg_cnt != 0u;
         }
@@ -3017,6 +3031,10 @@ struct LoweringCtx {
       const uint32_t operand_count = 1u + lc->msg_arg_count;
       for (uint32_t a = 0u; a < operand_count; ++a) {
         const uint32_t val = follow_copies(insts, inst_count, vals[a]);
+        if (a != 0u && open_operands) {
+          operands[a] = unknown_gp_operand(ins);
+          continue;
+        }
         // Without an FP candidate the missing operand is certainly a GP one.
         const bool may_be_unknown = a != 0u && only_gp_candidates;
         if (val >= inst_count || insts[val].dead || (insts[val].op == OP_CALL_CLOBBER && !is_resolved_clobber(val))) {

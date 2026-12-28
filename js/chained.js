@@ -740,7 +740,10 @@ export async function openMachOSlots(file, sliceIndex = 0) {
       signal?.throwIfAborted();
       const sites = [], objects = [];
       const answer = (status) => ({ sites, ...(objects.length && { objects }), ...status });
-      if (!image.fixups || !header || typeof target !== 'bigint' || target < 0n) return answer({ complete:true });
+      if (typeof target !== 'bigint' || target < 0n) return answer({ complete:true });
+      // REG-DATA-XREF-TEXT: an image with older rebase opcodes holds plain
+      // pointers that this search does not follow. That is no proof of absence.
+      if (!image.fixups || !header) return answer({ complete:!image.sections.some(s => !s.zerofill && s.size > 0n && /^__(?:DATA|AUTH)/.test(s.segment)) });
       if (!imports || !inFile(target, 1)) return answer({ complete:false });
       const { wasmArm64FunctionMetadata, DISCOVERY_SCAN_WORDS, getEngineMode } = await import('./core/hex-engine-bridge.js');
       const manual = getEngineMode() === 'js';

@@ -173,7 +173,8 @@ export function onSignalAbort(signal, callback) {
         // A callback may release a sibling. Visit only the ones still waiting.
         for (const waiter of created.waiters) {
           created.waiters.delete(waiter);
-          waiter();
+          // Separate listeners do not stop each other either.
+          try { waiter(); } catch (error) { queueMicrotask(() => { throw error; }); }
         }
       },
     };

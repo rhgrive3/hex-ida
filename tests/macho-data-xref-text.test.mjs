@@ -162,3 +162,12 @@ test('REG-DATA-XREF-TEXT: a selector load outside a known stub start is shown as
     assert.deepEqual(rows.map(r => [r.kind, r.site]), [['reference', site], ['data-pointer', slot]]);
   }
 });
+
+test('REG-DATA-XREF-TEXT: plain pointers of older rebase opcodes are no proof of absence', async () => {
+  const file = new Uint8Array(await image({ sections:[{ segment:'__DATA_CONST', name:'__objc_const', start:DATA, size:16n }] }).arrayBuffer());
+  const dv = new DataView(file.buffer);
+  for (let p = 32, end = 32 + dv.getUint32(20, true); p < end; p += dv.getUint32(p + 4, true))
+    if (dv.getUint32(p, true) === 0x80000034) dv.setUint32(p, 0x26, true);
+  const slots = await openMachOSlots(new Blob([file]));
+  assert.deepEqual(await slots.dataReferencesTo(odd, 10), { sites:[], complete:false });
+});

@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { App } from '../js/app.js';
+import { onSignalAbort } from '../js/analysis/producer-wait.js';
 import { installDemandDrivenAnalysis } from '../js/analysis/demand-driven-runtime.js';
 import { fieldAccessAcrossExecutableRegions } from '../js/analysis/field-access-artifact.js';
 import { engineRequired, requestUsesEngine } from '../js/core/hex-engine-bridge.js';
@@ -56,7 +57,7 @@ test('REG-SHAPES-CANCEL: a cancelled question stops its scan of the code', async
   const state = { backend:{ gen:1, valueShapes() {
     open++;
     return Object.assign(new Promise(() => {}), { cancel() { cancelled++; } });
-  } }, codeRegion:() => ({ id:1 }) };
+  } }, codeRegion:() => ({ id:1 }), programRegions:() => [{ id:1 }] };
   for (let i = 0; i < 3; ++i) {
     const controller = new AbortController();
     const wait = App.prototype.ensureAutoShapes.call(state, null, controller.signal);
@@ -175,4 +176,35 @@ test('REG-ARM64-ENGINE-ONLY: the field screen asks the engine, and never reuses 
   await open(state('arm64e'));
   await open(state('arm64e'));
   assert.deepEqual(seen, [false, true]);
+});
+
+test('REG-SHAPES-REGIONS: value changes in every code section are found', async () => {
+  // sub w8,w8,#1 between LDR and STR of [x0,#32], once per section.
+  const scan = (addr, disp) => ({ count:1, capped:false, cancelled:false, addr:BigUint64Array.of(addr), disp:Int32Array.of(disp),
+    size:Uint8Array.of(4), flags:Uint8Array.of(1), amtKind:Uint8Array.of(1), amtDisp:Int32Array.of(0), span:Int32Array.of(64),
+    amtSize:Uint8Array.of(0), amtSpan:Int32Array.of(0) });
+  const run = async (scans) => {
+    const regions = scans.map((_, id) => ({ id, vmAddr:BigInt(id) << 16n }));
+    return App.prototype.ensureAutoShapes.call({ codeRegion:() => regions[1] ?? regions[0], programRegions:() => regions,
+      backend:{ gen:1, valueShapes:id => Promise.resolve(scans[id]) } });
+  };
+  const both = await run([scan(0x10n, 32), scan(0x10010n, 48)]);
+  assert.deepEqual([...both.values()].filter(e => e.key.startsWith('target:')).map(e => e.offset).sort(), [32, 48]);
+  assert.equal(both.complete, true);
+  assert.equal((await run([scan(0x10n, 32), { ...scan(0x10010n, 48), capped:true }])).complete, false);
+  assert.equal((await run([scan(0x10n, 32), { count:0, complete:false }])).complete, false);
+});
+
+test('one abort callback that throws does not silence the others', async () => {
+  const controller = new AbortController(), errors = [];
+  let called = 0;
+  const own = process.listeners('uncaughtException');
+  process.removeAllListeners('uncaughtException');
+  process.once('uncaughtException', error => errors.push(error.message));
+  onSignalAbort(controller.signal, () => { throw new Error('first'); });
+  onSignalAbort(controller.signal, () => { called++; });
+  controller.abort();
+  await new Promise(resolve => setTimeout(resolve, 5));
+  for (const listener of own) process.on('uncaughtException', listener);
+  assert.deepEqual([called, errors], [1, ['first']]);
 });

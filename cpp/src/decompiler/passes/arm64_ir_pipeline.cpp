@@ -131,7 +131,7 @@ static bool format_default_sub_name(uint64_t base_addr, char* out, uint32_t cap,
   return true;
 }
 
-static bool normalize_func_name(const char* raw, uint32_t raw_len, uint64_t base_addr, bool display,
+static bool normalize_func_name(const char* raw, uint32_t raw_len, uint64_t base_addr, bool cut_long,
                                 char* out, uint32_t cap, uint32_t* out_len) {
   if (!raw || raw_len == 0u) {
     return format_default_sub_name(base_addr, out, cap, out_len);
@@ -143,13 +143,23 @@ static bool normalize_func_name(const char* raw, uint32_t raw_len, uint64_t base
   uint32_t rem = raw_len - start;
   // REG-LONG-FUNCTION-NAME (test_objc_dispatch_display_native): five selector
   // parts, or a Swift symbol with generics, pass 128 characters easily. That
-  // rejected the whole function. A cut name links nothing, so C for a
-  // compiler still refuses it.
-  if (display && rem > kMaxNormNameLen) rem = kMaxNormNameLen;
+  // rejected the whole function. The only renderer cuts the name and ends it
+  // with a hash of all of it, so that two functions stay apart. A cut name
+  // links nothing, so C for a compiler still refuses it.
+  char hash[9];
+  const bool cut = cut_long && rem > kMaxNormNameLen;
+  if (cut) {
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0u; i < rem; ++i) h = (h ^ static_cast<uint8_t>(raw[start + i])) * 16777619u;
+    hash[0] = '_';
+    for (uint32_t i = 0u; i < 8u; ++i) hash[i + 1u] = "0123456789abcdef"[(h >> (28u - 4u * i)) & 15u];
+    rem = kMaxNormNameLen;
+  }
   if (rem == 0u || rem > kMaxNormNameLen || rem + 1u > cap) return false;
   for (uint32_t i = 0u; i < rem; ++i) {
     out[i] = is_ident_char(raw[start + i]) ? raw[start + i] : '_';
   }
+  if (cut) for (uint32_t i = 0u; i < 9u; ++i) out[rem - 9u + i] = hash[i];
   out[rem] = '\0';
   if (is_ascii_digit(out[0])) return false;
   *out_len = rem;
@@ -477,7 +487,8 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
 
   char norm_name[kMaxNormNameLen + 1u];
   uint32_t norm_name_len = 0u;
-  if (!normalize_func_name(func_name_utf8, func_name_len, base_addr, (emit_flags & HEX_EMIT_FLAG_RECOMPILE_C) == 0u,
+  if (!normalize_func_name(func_name_utf8, func_name_len, base_addr,
+                           (emit_flags & (HEX_EMIT_FLAG_RECOMPILE_C | HEX_EMIT_FLAG_SOLE_RENDERER)) == HEX_EMIT_FLAG_SOLE_RENDERER,
                            norm_name, sizeof(norm_name), &norm_name_len)) {
     return HEX_ERR_UNSUPPORTED;
   }

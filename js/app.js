@@ -1989,22 +1989,30 @@ export class App {
    * ファイル単位でキャッシュする。
    */
   async ensureAutoShapes(onProgress, signal = null) {
-    const region = this.codeRegion();
-    if (!region) return null;
+    const main = this.codeRegion();
+    if (!main) return null;
+    // REG-SHAPES-REGIONS (tests/arm64-engine-policy.test.mjs): code in il2cpp
+    // beside .text was not read, and the answer still said complete.
+    const regions = [main, ...this.programRegions().filter(r => r.id !== main.id)];
     const epoch = this.backend.gen;
     if (signal?.aborted) throw appProducerAbortError(signal);
-    const { foldAutoShapes, isAutoShapes } = await import('./analysis/auto-shapes-wasm.js');
+    const { foldAutoShapes, isAutoShapes, joinShapeScans } = await import('./analysis/auto-shapes-wasm.js');
     if (epoch !== this.backend.gen) return null;
     if (isAutoShapes(this.shapes) && this.shapes.complete) return this.shapes;
-    // REG-SHAPES-CANCEL (tests/arm64-engine-policy.test.mjs): three cancelled
-    // questions left three whole-section scans on the one legacy worker.
-    const request = this.backend.valueShapes(region.id,
-      p => onProgress?.({ phase: 'shapes', done: p.done, all: p.all }), true);
-    const release = signal ? onSignalAbort(signal, () => /** @type {any} */ (request)?.cancel?.()) : null;
-    let scan;
-    try { scan = await waitForAppDependency(request, signal); } finally { release?.(); }
-    if (epoch !== this.backend.gen || !scan || scan.cancelled) return null;
-    this.shapes = foldAutoShapes(scan);
+    const scans = [];
+    for (const [i, region] of regions.entries()) {
+      // REG-SHAPES-CANCEL (tests/arm64-engine-policy.test.mjs): three cancelled
+      // questions left three whole-section scans on the one legacy worker.
+      const request = this.backend.valueShapes(region.id,
+        p => onProgress?.({ phase: 'shapes', done: regions.length > 1 ? i + (p.all ? p.done / p.all : 0) : p.done,
+          all: regions.length > 1 ? regions.length : p.all }), true);
+      const release = signal ? onSignalAbort(signal, () => /** @type {any} */ (request)?.cancel?.()) : null;
+      let scan;
+      try { scan = await waitForAppDependency(request, signal); } finally { release?.(); }
+      if (epoch !== this.backend.gen || !scan || scan.cancelled) return null;
+      scans.push(scan);
+    }
+    this.shapes = foldAutoShapes(joinShapeScans(main, scans));
     return this.shapes;
   }
 

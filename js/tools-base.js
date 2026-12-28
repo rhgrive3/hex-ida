@@ -145,7 +145,9 @@ export async function modelOf(app, addr) {
   if (owner?.exec && owner !== region) app.selectRegion(owner, { silent:true });
   const fn = app.symbols?.functionAt?.(addr);
   if (!fn && owner?.exec && app.backend?.guessFunctions) {
-    const res = await app.backend.guessFunctions(owner.id);
+    const res = await (engineRequired(app)
+      ? app.backend.guessFunctions(owner.id, undefined, null, { autoWasm:true })
+      : app.backend.guessFunctions(owner.id));
     if (!isAppEpochCurrent(app, snap)) return null;
     if (res?.starts?.length && app.symbols?.addFunctions) {
       app.symbols.addFunctions(res.starts);

@@ -3,6 +3,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <string>
+#include <tuple>
 
 #include "engine_runtime.hpp"
 #include "decompiler/known_call_sigs_table.hpp"
@@ -139,6 +140,16 @@ void contradicted_guesses() {
   bind(0x4100, "_objc_msgSend$objectForKey:", 0);
   const auto seven = emit("-[Bag seven]", {0xa9be7bfd, 0x6f00e400, 0x3d8007e0, 0xd28000e2, 0x9400003c, 0xa8c27bfd, 0xd65f03c0});
   assert(seven.find("[self objectForKey:7]") != std::string::npos);
+  // mov x2,#7 can be stale beside a value in D0 or in an unread Q0.
+  for (const auto& [name, load, shown] : std::initializer_list<std::tuple<const char*, uint32_t, const char*>>{
+         {"_objc_msgSend$setAlpha:", 0x1e6e1000u, "1.0"}, {"_objc_msgSend$setPosition:", 0x3dc00400u, "[self setPosition:__unknown_gp]"}}) {
+    hex_engine_user_ctx_reset();
+    bind(0x4100, name, 0);
+    const auto fp = emit("-[View show]", {0xa9bf7bfd, load, 0xd28000e2, 0x9400003d, 0xa8c17bfd, 0xd65f03c0});
+    if (fp.find(shown) == std::string::npos || fp.find(":7]") != std::string::npos) std::fprintf(stderr, "%s", fp.c_str());
+    assert(fp.find(shown) != std::string::npos && fp.find(":7]") == std::string::npos);
+    assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  }
   // fmov d0,#1.0 before load:error: may be an operand. The other one shows.
   hex_engine_user_ctx_reset();
   bind(0x4100, "_objc_msgSend$load:error:", 0);
@@ -151,13 +162,19 @@ void contradicted_guesses() {
 // REG-LONG-FUNCTION-NAME: such a name used to reject the whole function.
 void long_names() {
   hex_engine_user_ctx_reset();
+  const auto emit = [](const char* name, std::initializer_list<uint32_t> words) {
+    return ::emit(name, words, HEX_EMIT_FLAG_FOLD_GLOBALS | HEX_EMIT_FLAG_SOLE_RENDERER);
+  };
   const std::initializer_list<uint32_t> body = {0xd2800540u, 0xd65f03c0u};  // mov x0,#42; ret
   const auto method = "-[Sheet " + std::string(150, 'p') + ":]";
   assert(emit(method.c_str(), body).find(method + "(") != std::string::npos);
   const auto symbol = "$s4Game" + std::string(400, 'x');
   const auto c = emit(symbol.c_str(), body);
   assert(c.find(std::string(100, 'x')) != std::string::npos && c.find("return 42;") != std::string::npos);
-  // C for a compiler needs the real name.
+  assert(emit((symbol + "A").c_str(), body) != emit((symbol + "B").c_str(), body));
+  // C for a compiler needs the real name, and another renderer can print it.
+  assert(hex_engine_decompile_arm64(body.begin(), body.size(), 0x4000, symbol.c_str(), symbol.size(),
+                                    HEX_EMIT_FLAG_FOLD_GLOBALS) == HEX_ERR_UNSUPPORTED);
   assert(hex_engine_decompile_arm64(body.begin(), body.size(), 0x4000, symbol.c_str(), symbol.size(),
                                     HEX_EMIT_FLAG_RECOMPILE_C) == HEX_ERR_UNSUPPORTED);
 }
