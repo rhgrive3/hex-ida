@@ -5,6 +5,8 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import test from 'node:test';
 import {closeFunctionOutput} from '../../js/decompiler/c-output-closure.js';
+import {decompileSemantic} from '../../js/decompiler/semantic-core.js';
+import {resolveABIPlugin,semanticAbiAdapter} from '../../js/targets/abi/index.js';
 import {architectureCompatibilityHints} from '../../js/targets/architecture/legacy-compatibility.js';
 import {analyzeDecodedSemanticFunction} from '../../js/analysis/semantic-function.js';
 import {projectSemanticIrV2ToLegacyV1} from '../../js/semantics/compat/semantic-ir-v2-to-v1.js';
@@ -281,4 +283,60 @@ for (const optimized of [false, true]) test('vector reads of a scalar FMOV immed
       assert.equal(spawnSync(exe,[],{timeout:3000}).status,0);
     }
   }finally{fs.rmSync(dir,{force:true,recursive:true});}
+});
+
+// Proved integer facts for scalar FMOVs must not become numeric conversion on
+// FP reads, including when no SIMD lane operation triggers the vector guard.
+for (const optimized of [false,true]) test('constant scalar FMOVs preserve their exact bit pattern, optimize='+optimized, () => {
+  const abiTarget={architecture:'arm64',platform:'linux'};
+  const abiAdapter=semanticAbiAdapter(resolveABIPlugin(abiTarget),abiTarget);
+  const sentinel=0xdeadbeef00000000n;
+  const cases=[
+    ['s_small','mov w3,#17\nfmov s7,w3\nstr s7,[x0]',sentinel|17n],
+    ['d_small','mov x3,#17\nfmov d7,x3\nstr d7,[x0]',17n],
+    ['s_negzero','movz w3,#0x8000,lsl #16\nfmov s7,w3\nstr s7,[x0]',sentinel|0x80000000n],
+    ['d_negzero','movz x3,#0x8000,lsl #48\nfmov d7,x3\nstr d7,[x0]',0x8000000000000000n],
+    ['s_finite','movz w3,#0x3fc0,lsl #16\nfmov s7,w3\nstr s7,[x0]',sentinel|0x3fc00000n],
+    ['d_finite','movz x3,#0x3ff8,lsl #48\nfmov d7,x3\nstr d7,[x0]',0x3ff8000000000000n],
+    ['s_copy','mov w3,#17\nfmov s7,w3\nfmov s5,s7\nstr s5,[x0]',sentinel|17n],
+    ['d_copy','mov x3,#17\nadd x3,x3,#2\nfmov d7,x3\nfmov d5,d7\nstr d5,[x0]',19n],
+    ['d_to_s','mov x3,#17\nfmov d7,x3\nstr s7,[x0]',sentinel|17n],
+    ['s_to_d','movz w3,#0x8000,lsl #16\nfmov s7,w3\nstr d7,[x0]',0x80000000n],
+    ['d_nan','movz x3,#0x7ff8,lsl #48\nfmov d7,x3\nstr d7,[x0]',0x7ff8000000000000n],
+    ['s_convert','mov w3,#17\nscvtf s7,w3\nstr s7,[x0]',sentinel|0x41880000n],
+    ['d_convert','mov x3,#17\nscvtf d7,x3\nstr d7,[x0]',0x4031000000000000n],
+    ['d_raw_copy','mov x3,#17\nfmov d7,x3\nfmov x4,d7\nstr x4,[x0]',17n],
+    ['d_compare','movz x3,#0x8000,lsl #48\nfmov d7,x3\nfcmp d7,#0.0\ncset w4,eq\nstr w4,[x0]',sentinel|1n],
+    ['d_add','movz x3,#0x3ff8,lsl #48\nfmov d7,x3\nfadd d5,d7,d7\nstr d5,[x0]',0x4008000000000000n],
+  ];
+  const functions=[],checks=[];
+  const literal=x=>'0x'+x.toString(16)+'ULL';
+  for (const [i,[testName,instructions,want]] of cases.entries()) for (const initial of (optimized ? [false] : [true,false])) {
+    const name='scalar_'+testName+'_'+Number(initial);
+    const assembly=instructions+'\nret';
+    const {result,failure}=decompileEntry({id:name,architectureId:'arm64',representation:'assembly',
+      optimization:'O1',function:name,assembly},{phase8Optimize:optimized});
+    assert.ok(result,failure);
+    const rendered=initial
+      ? decompileSemantic(modelFromAssembly(assembly,name), {ir:result.ir,name,abiAdapter,phase8Optimize:optimized})
+      : result;
+    assert.ok(rendered,name);
+    closeFunctionOutput(rendered);
+    functions.push(rendered.pseudocode.replace(/\bhex_struct_a1\b/g,name+'_out'));
+    checks.push('{unsigned long long out='+literal(sentinel)+'; '+name+'((uintptr_t)&out); if(out!='+literal(want)+
+      ') {fprintf(stderr,"'+name+' got %llx\\n",(unsigned long long)out); return '+(i+1)+';}}');
+  }
+  assert.ok(cc,'A C compiler is required to compare emitted memory contents');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hex-scalar-fmov-'));
+  try {
+    const exe=path.join(dir,'check'), program='#include <stdio.h>\n'+functions.join('\n')+
+      '\nint main(void){\n'+checks.join('\n')+'\nreturn 0;}\n';
+    for(const level of ['-O0','-O2']){
+      const build=spawnSync(cc,['-std=gnu11',level,'-fno-strict-aliasing','-Werror=implicit-function-declaration','-x','c','-o',exe,'-'],
+        {input:program,encoding:'utf8'});
+      assert.equal(build.status,0,build.stderr);
+      const run=spawnSync(exe,[],{timeout:3000,encoding:'utf8'});
+      assert.equal(run.status,0,run.stderr);
+    }
+  } finally { fs.rmSync(dir,{force:true,recursive:true}); }
 });

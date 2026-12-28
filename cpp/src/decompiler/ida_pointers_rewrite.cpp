@@ -705,6 +705,23 @@ static Str fold_cast_subscript_existing_rw(VolatileArena& a, Str code,
   AVec<TextEdit> edits;
   for (uint32_t i = 0u; i + 8u < code.n; ++i) {
     if (code.p[i] != '(' || code.p[i + 1u] != '(') continue;
+    // A redundant pointer cast inside a call is not the base of the
+    // following subscript. Keep the call delimiters, including across trivia.
+    Str prefix = code.slice(0u, i).trim_end();
+    if (prefix.empty() || prefix.ends_with_c("*/")) continue;
+    char tail = prefix.p[prefix.n - 1u];
+    // A UTF-8 tail may end a user identifier; it is not a proven operator.
+    if (tail == ')' || tail == ']' || static_cast<unsigned char>(tail) >= 0x80u) continue;
+    if (tail == '>') {
+      // A trailing '>' may end a C++ template-id. Retain plain C
+      // comparisons whose left operand is explicitly a returned name.
+      Str expr = prefix.slice(0u, prefix.n - 1u).trim();
+      uint32_t pos = 0u;
+      if (!match_kw_ws_rw(expr, pos, "return")) continue;
+      Str lhs = expr.slice(pos, expr.n);
+      if (lhs.eq_c("operator") || !is_ident_exact_rw(lhs)) continue;
+    }
+    if (is_word(tail) && !(is_ws(code.p[i - 1u]) && prefix.trim_start().eq_c("return"))) continue;
     int32_t outer_cl = match_paren(code, i);
     if (outer_cl < 6) continue;
     uint32_t u_ocl = static_cast<uint32_t>(outer_cl);

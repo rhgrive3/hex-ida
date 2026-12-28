@@ -1606,3 +1606,68 @@ test('subscript cast folding retains the call before a bracketed result', () => 
     assert.equal(spawnSync(exe, [], { timeout:3000 }).status, 0);
   } finally { fs.rmSync(dir, { recursive:true, force:true }); }
 });
+
+
+test('typed subscript casts preserve direct and indirect call boundaries through comments', () => {
+  const variants = [
+    ['return ((float *)p)[3];', 4],
+    ['return((float *)p)[3];', 4],
+    ['return choose((float *)p)[3];', 9],
+    ['return choose ((float *)p)[3];', 9],
+    ['return choose /* note */ ((float *)p)[3];', 9],
+    ['return choose/**/((float *)p)[3];', 9],
+    ['return (*choose) ((float *)p)[3];', 9],
+    ['return (*choose) /* note */ ((float *)p)[3];', 9],
+    ['return choices[0] ((float *)p)[3];', 9],
+    ['return 0 || ((float *)p)[3];', 1],
+    ['return ((float *)p)[0] < ((float *)p)[1];', 1],
+    ['return n > ((float *)p)[1];', 1],
+    ['return (int)(*p) /* keep postfix */ ++;', 1, 2],
+    ['return café((float *)p)[3];', 9],
+    ['return 描画 ((float *)p)[3];', 9],
+  ];
+  const functions = [], checks = [];
+  for (const [i, [expr, expected, after = 1]] of variants.entries()) {
+    const name = 'typed_index_' + i;
+    const raw = ['float ' + name + '(float *p, int n)', '{', '    ' + expr, '}'].join('\n');
+    const recs = raw.split('\n').map(line => ({
+      code: line.trim(), indent: line.startsWith(' ') ? 1 : 0, cmt:'', lits:[],
+    }));
+    const standalone = rewritePointers(recs, { _engine:'js' }) ?? recs;
+    const previous = globalThis.HEX_ENGINE;
+    let styled;
+    try {
+      globalThis.HEX_ENGINE = 'js';
+      styled = idaStyleText(raw, { _engine:'js' });
+    } finally {
+      if (previous === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = previous;
+    }
+    assert.ok(styled.applied);
+    const paths = [standalone.map(r => r.code).join('\n'), styled.code];
+    for (const [k, code] of paths.entries()) {
+      if (i === 0 || i === 10) assert.match(code, /return p\[/, code);
+      if (i === 11) assert.match(code, /n\s*>\s*p\[1\]/, code);
+      if (expr.includes('/*')) assert.ok(code.includes(expr.match(/\/\*.*?\*\//)[0]), code);
+      const variant = name + '_' + k;
+      functions.push(code.replace(name, variant));
+      checks.push('p[0] = 1; if (' + variant + '(p, 4) != ' + expected + ' || p[0] != ' + after + ') return ' + (i+1) + ';');
+    }
+  }
+  const cc = ['cc','clang','gcc'].find(bin => spawnSync(bin, ['--version']).status === 0);
+  assert.ok(cc);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-typed-indexed-call-'));
+  try {
+    const exe = path.join(dir, 'check');
+    const program = 'static float locations[] = {6,7,8,9};\n'
+      + 'static float *target(float *p) { (void)p; return locations; }\n'
+      + 'static float *café(float *p) { return target(p); }\n'
+      + 'static float *描画(float *p) { return target(p); }\n'
+      + 'static float *(*choose)(float *) = target, *(*choices[])(float *) = {target};\n'
+      + functions.join('\n') + '\nint main(void){float p[]={1,2,3,4};\n' + checks.join('\n') + '\nreturn 0;}\n';
+    for (const level of ['-O0','-O2']) {
+      const built = spawnSync(cc, ['-std=c11',level,'-Werror=int-conversion','-x','c','-','-o',exe], { input:program, encoding:'utf8' });
+      assert.equal(built.status, 0, built.stderr);
+      assert.equal(spawnSync(exe, [], { timeout:3000 }).status, 0);
+    }
+  } finally { fs.rmSync(dir, { recursive:true, force:true }); }
+});

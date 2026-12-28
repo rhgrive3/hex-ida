@@ -6515,6 +6515,14 @@ function foldCastSubscriptExistingRw(code, existingPtrs, reexecutable) {
   const edits = [];
   for (let i = 0; i + 8 < code.length; i++) {
     if (code[i] !== '(' || code[i + 1] !== '(') continue;
+    // A cast inside a call is not the base of the following subscript.
+    // Whitespace and raw/masked comments may separate a callee and its '('.
+    const prefix = code.slice(0, i).trimEnd();
+    // A non-ASCII tail may end a user identifier, not an operator.
+    if (!prefix || /(?:\*\/|[)\]])$/.test(prefix) || prefix.charCodeAt(prefix.length - 1) >= 0x80) continue;
+    // The closing token of an explicit C++ template callee is also '>'.
+    if (prefix.endsWith('>') && !/^\s*return\s+(?!operator\b)[A-Za-z_]\w*\s*>$/.test(prefix)) continue;
+    if (/\w$/.test(prefix) && !(/^\s*return$/.test(prefix) && /\s/.test(code[i - 1]))) continue;
     const ocl = matchParen(code, i);
     if (ocl < 6) continue;
     let q = ocl + 1;

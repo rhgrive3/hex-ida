@@ -2238,7 +2238,10 @@ function buildValueRaw(v, state, flags = {}) {
     || v.floatConst != null
     || (typeof v.float === 'number' && v.const == null)
     || (d?.op === 'const' && (d.extra?.constKind === 'float' || d.extra?.floatConst != null || typeof d.extra?.float === 'number' || d.extra?.float === true));
-  if (isFloatConst && valFloatConst != null) {
+  if (d?.extra?.scalarFpKnownBits && [32, 64].includes(v.bits) && typeof v.const === 'bigint') {
+    out = expr.intrinsic(`__hex_u${v.bits}_to_f${v.bits}`, [constNode(v)], v.bits, null, origin(d, v), { floating:true });
+  }
+  if (!out && isFloatConst && valFloatConst != null) {
     const selected = constantValueSelection(v, state);
     out = expr.floatConstant(valFloatConst, v.bits || 64, origin(d, v));
     recordConstantValueSelection(v, out, selected, state);

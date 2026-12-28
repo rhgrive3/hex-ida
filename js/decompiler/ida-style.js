@@ -397,6 +397,8 @@ function dropRedundantParens(code) {
       const before = s.slice(0, i).replace(/\s+$/, '');
       const prev = before.slice(-1);
       const afterText = s.slice(close + 1).replace(/^\s+/, '');
+      // A raw or masked inline comment can be followed by any postfix token.
+      const postfixOrOpaque = /^(?:[([.]|->|\+\+|--|\/[/*]|__hexlit\d+__)/.test(afterText);
       // GNU `__attribute__((...))` / `__attribute((...))` requires double parens.
       if (prev === '(' && /(?:^|[^A-Za-z0-9_])__attribute__?$/.test(before.slice(0, -1).replace(/\s+$/, ''))) continue;
       // `f(a, (e), b)` / `if ((e))`: a group delimited by `(`/`,` and `,`/`)` never needs parens
@@ -428,7 +430,7 @@ function dropRedundantParens(code) {
         return open >= 0 && isTypeName(before.slice(open + 1, -1)) && matchParen(before, open) === before.length - 1;
       })();
       // `(T)((U)e)` -> `(T)(U)e`: a cast operand may itself be any unary expression
-      if (castPrev && isUnaryExpr(inner) && !/^[-+]/.test(inner) && !/^(?:[([.]|->|\+\+|--)/.test(afterText)) {
+      if (castPrev && isUnaryExpr(inner) && !/^[-+]/.test(inner) && !postfixOrOpaque) {
         s = s.slice(0, i) + inner + s.slice(close + 1);
         changed = true;
         break;
@@ -438,7 +440,7 @@ function dropRedundantParens(code) {
       if (unaryInner) {
         const prevOk = !prev || (/[=,(!~*+\-/%&|^<>?:\[]/.test(prev) && !(/[-+]/.test(prev) && /^[-+]/.test(inner)) && !(prev === '&' && !/&&$/.test(before)))
           || /(?:^|[^A-Za-z0-9_])return$/.test(before);
-        const afterOk = !/^(?:[([.]|->|\+\+|--)/.test(afterText);
+        const afterOk = !postfixOrOpaque;
         if (prevOk && afterOk) {
           s = s.slice(0, i) + inner + s.slice(close + 1);
           changed = true;

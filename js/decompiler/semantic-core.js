@@ -3260,6 +3260,10 @@ function renderValueText(value, ctx, flags) {
   let fallbackHit = false;
   try {
   if (flags.asBase && isReceiverAlias(value, cxxRec, ctx)) out = initialValueForm(ctx, 'cxx-this-receiver', 'this');
+  if (!out && value.def?.extra?.scalarFpKnownBits && [32, 64].includes(value.bits) && typeof value.const === 'bigint') {
+    const bits = value.bits;
+    out = initialValueForm(ctx, 'scalar-fp-bitcopy-constant', `__hex_u${bits}_to_f${bits}(${formatConst(value.const, bits, false)})`);
+  }
   const floatConstVal = floatConstValueOf(value);
   if (!out && floatConstVal != null) {
     out = initialValueForm(ctx, 'precomputed-float', formatFloatConst(floatConstVal, value.bits ?? value.def?.bits ?? 64));
