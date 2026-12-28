@@ -1330,6 +1330,7 @@ export function formatCleanViewLines(lines, options = {}) {
   if (refineAppleSwift) {
     const curLen = current.length;
     const refined = [];
+    let nativeHoles = false;
     let appleState = { inBlockComment: false, prevLineBracelessCtrl: false, prevLineLabel: false };
     for (let i = 0; i < curLen; i++) {
       const item = current[i];
@@ -1338,6 +1339,8 @@ export function formatCleanViewLines(lines, options = {}) {
         refined.push(item);
         continue;
       }
+      if (!appleState.inBlockComment && text === 'extern volatile uint64_t __unknown_gp; // unresolved argument at each use')
+        nativeHoles = true;
       // Fast path: skip refineAppleSwiftDecompile when line has no block comment and no ObjC/Swift/mangled hint.
       if (!appleState.inBlockComment && !text.includes('/*') && !APPLE_SWIFT_OR_MANGLE_HINT_RE.test(text)) {
         const trimmedCode = stripLineCommentForState(text);
@@ -1350,7 +1353,7 @@ export function formatCleanViewLines(lines, options = {}) {
         continue;
       }
 
-      const res = refineAppleSwiftDecompile(text, { state: appleState, emitSummary: false, _engine: options._engine ?? null });
+      const res = refineAppleSwiftDecompile(text, { state: appleState, nativeHoles, emitSummary: false, _engine: options._engine ?? null });
       appleState = res.state;
       stats.objcStubsRewritten += res.stats.objcStubsRewritten;
       stats.objcDirectRewritten += res.stats.objcDirectRewritten;

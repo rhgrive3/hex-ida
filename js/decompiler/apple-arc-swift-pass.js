@@ -274,7 +274,7 @@ function rewriteNestedObjcArg(arg, stats, depth) {
   return cur;
 }
 
-function rewriteObjcMsgSendStubsInLine(line, stats, depth = 0, initialInBlockComment = false) {
+function rewriteObjcMsgSendStubsInLine(line, stats, depth = 0, initialInBlockComment = false, nativeHoles = false) {
   // Match _objc_msgSend$selectorName:(...) or objc_msgSend$selectorName(...)
   const { mask } = baseScanLineCodeState(line, initialInBlockComment, true);
   const re = /\b_?objc_msgSend\$([A-Za-z0-9_:]+)\s*\(/g;
@@ -291,8 +291,19 @@ function rewriteObjcMsgSendStubsInLine(line, stats, depth = 0, initialInBlockCom
     const args = splitTopLevelArgs(inner);
     if (args.length >= 1) {
       const rewrittenArgs = args.map((a) => rewriteNestedObjcArg(a, stats, depth + 1));
+      // REG-OBJC-STUB-HOLES: parity with clean_view_wasm.cpp for manual JS.
+      let callArgs = rewrittenArgs.slice(1);
+      let diagnostic = '';
+      if (nativeHoles) {
+        const arity = sel.split(':').length - 1;
+        if (arity >= 32) { re.lastIndex = closeIdx + 1; continue; }
+        if (callArgs.length === arity + 1 && callArgs[0] === '__unknown_gp') callArgs.shift();
+        callArgs = callArgs.map(a => a === '__unknown_gp' ? '?' : a);
+        while (callArgs.length < arity) callArgs.push('?');
+        diagnostic = inner.match(/ \/\* unresolved (?:X8 indirect result|stack arguments) \*\/$/)?.[0] ?? '';
+      }
       out += line.slice(last, m.index);
-      out += formatObjcBracketCall(rewrittenArgs[0], sel, rewrittenArgs.slice(1));
+      out += formatObjcBracketCall(rewrittenArgs[0], sel, callArgs) + diagnostic;
       stats.objcStubsRewritten++;
       last = closeIdx + 1;
       re.lastIndex = last;
@@ -634,6 +645,7 @@ export function refineAppleSwiftDecompile(pseudoC, {
   demangleCalls = true,
   annotateSwiftAbi = true,
   emitSummary = true,
+  nativeHoles = false,
   state = null,
   _engine = null,
 } = {}) {
@@ -700,6 +712,8 @@ export function refineAppleSwiftDecompile(pseudoC, {
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
     let line = lines[lineIdx];
     const startInBlockComment = inBlockComment;
+    if (!inBlockComment && line === 'extern volatile uint64_t __unknown_gp; // unresolved argument at each use')
+      nativeHoles = true;
     const { codeOnly, nextInBlockComment } = baseScanLineCodeState(line, startInBlockComment, true);
     const trimmedCode = codeOnly.trim();
 
@@ -747,7 +761,7 @@ export function refineAppleSwiftDecompile(pseudoC, {
       line = foldArcPassthroughInLine(line, stats, startInBlockComment);
     }
     if (rewriteObjcStubs) {
-      line = rewriteObjcMsgSendStubsInLine(line, stats, 0, startInBlockComment);
+      line = rewriteObjcMsgSendStubsInLine(line, stats, 0, startInBlockComment, nativeHoles);
       line = rewriteDirectObjcMsgSendInLine(line, stats, 0, startInBlockComment);
     }
     if (annotateSwiftAbi) {

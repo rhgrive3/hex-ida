@@ -2,6 +2,11 @@
   "owner": "COMMON",
   "tests": [
     {
+      "path": "tests/ui-objc-references.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/a3-type-var-edit-undo.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

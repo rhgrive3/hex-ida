@@ -76,11 +76,21 @@ export function objcDisplaySignature(value, declaration) {
   const nativeName = name.replace(/[^a-zA-Z0-9_]/g, '_');
   const native = sig.text === 'void ' + nativeName + '(void)' && returnType === 'void';
   const explicit = types.slice(2).map((type,i)=>type + ' a' + (i+3));
+  // REG-OBJC-GP-SIG (issue-5660-types-legacy-register-text-strict):
+  // the native ARM64 dispatch signature spells B32@0:8@16@24 with
+  // machine-width self/a2/a3/a4. Require the entire ordinal sequence,
+  // keep live identifiers and leave any custom signature untouched.
+  const machine = /^(?:u?int64_t|id|bool) /.exec(sig.text)?.[0];
+  const gpArgs = explicit.map((_, i) => 'uint64_t a' + (i + 3));
+  const gpSelector = machine && types[1] === 'SEL' && returnType !== 'void' &&
+    ['a2', '_cmd'].find(cmd => sig.text === machine + name + '(' +
+      ['uint64_t self', 'uint64_t ' + cmd, ...gpArgs].join(', ') + ')');
   const generic = explicit.map((_,i)=>'uint64 a' + (i+3)).join(', ') || 'void';
-  if (!native && sig.text !== 'uint64 ' + name + '(' + generic + ')') return value;
+  if (!native && !gpSelector && sig.text !== 'uint64 ' + name + '(' + generic + ')') return value;
   if (!native && returnType === 'void') return value;
   if (native && /\b(?:self|_cmd|a[3-8])\b/.test(value.pseudocode)) return value;
-  const args = native ? [types[0] + ' self', 'SEL _cmd', ...explicit] : explicit;
+  const cmd = gpSelector === 'a2' && /\b(?:a2|_cmd)\b/.test(value.pseudocode.replace(sig.text, '')) ? 'a2' : '_cmd';
+  const args = native || gpSelector ? [types[0] + ' self', 'SEL ' + cmd, ...explicit] : explicit;
   const signature = returnType + ' ' + (native ? nativeName : name) + '(' + (args.join(', ') || 'void') + ')';
   const lines = value.pseudocode.split('\n');
   const index = lines.indexOf(sig.text);

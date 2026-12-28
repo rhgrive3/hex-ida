@@ -2409,7 +2409,7 @@ static Str format_objc_bracket_call(Str receiver, Str selector, const Str* call_
   return out.slice_from(m);
 }
 
-static Str rewrite_objc_stubs_in_line(Str line, HexCleanViewStats* stats, uint32_t depth, bool init_block, OutBuf& out, OutBuf& tmp);
+static Str rewrite_objc_stubs_in_line(Str line, HexCleanViewStats* stats, uint32_t depth, bool init_block, OutBuf& out, OutBuf& tmp, bool native_holes = false);
 static Str rewrite_objc_direct_in_line(Str line, HexCleanViewStats* stats, uint32_t depth, bool init_block, OutBuf& out, OutBuf& tmp);
 
 static Str rewrite_nested_objc_arg(Str arg, HexCleanViewStats* stats, uint32_t depth, OutBuf& out, OutBuf& tmp) {
@@ -2425,7 +2425,7 @@ struct ObjcReplSpan {
   Str repl;
 };
 
-static Str rewrite_objc_stubs_in_line(Str line, HexCleanViewStats* stats, uint32_t depth, bool init_block, OutBuf& out, OutBuf& tmp) {
+static Str rewrite_objc_stubs_in_line(Str line, HexCleanViewStats* stats, uint32_t depth, bool init_block, OutBuf& out, OutBuf& tmp, bool native_holes) {
   if (str_find_c(line, "objc_msgSend$") < 0) return line;
   uint8_t* mask = salloc<uint8_t>(line.n + 1);
   if (!mask) { out.oom = true; return line; }
@@ -2463,7 +2463,27 @@ static Str rewrite_objc_stubs_in_line(Str line, HexCleanViewStats* stats, uint32
         rargs[a] = rewrite_nested_objc_arg(args[a], stats, depth + 1, tmp, tmp);
         if (tmp.oom) { out.oom = true; return line; }
       }
-      Str formatted = format_objc_bracket_call(rargs[0], {line.p + sel_start, sel_end - sel_start}, rargs + 1, argc - 1, tmp);
+      // REG-OBJC-STUB-HOLES (clean-view.test.mjs): X1 in
+      // parse:(obj, __unknown_gp, x2) is the selector slot. Remove only
+      // this extra placeholder. With incomplete arguments retain the
+      // positions as unknowns, never synthesize a null Objective-C object.
+      uint32_t first = 1;
+      if (native_holes) {
+        uint32_t arity = 0;
+        for (uint32_t i = sel_start; i < sel_end; ++i) arity += line.p[i] == ':';
+        if (arity >= 32u) { p = static_cast<uint32_t>(close_idx) + 1; continue; }
+        if (argc == arity + 2u && str_eq_c(rargs[1], "__unknown_gp")) first = 2;
+        for (uint32_t a = first; a < argc; ++a)
+          if (str_eq_c(rargs[a], "__unknown_gp")) rargs[a] = {"?", 1};
+        while (argc < arity + first) rargs[argc++] = {"?", 1};
+      }
+      uint32_t mark = tmp.mark();
+      Str formatted = format_objc_bracket_call(rargs[0], {line.p + sel_start, sel_end - sel_start}, rargs + first, argc - first, tmp);
+      if (native_holes) {
+        if (str_ends(inner, " /* unresolved X8 indirect result */")) tmp.push_c(" /* unresolved X8 indirect result */");
+        if (str_ends(inner, " /* unresolved stack arguments */")) tmp.push_c(" /* unresolved stack arguments */");
+        formatted = tmp.slice_from(mark);
+      }
       if (tmp.oom) { out.oom = true; return line; }
       spans[span_count++] = {start, static_cast<uint32_t>(close_idx) + 1, formatted};
       stats->objc_stubs_rewritten++;
@@ -3238,6 +3258,7 @@ static bool run_apple_swift_pass(
   bool demangle = (flags & HEX_CV_FLAG_APPLE_DEMANGLE) != 0;
   bool annotate_swift = (flags & HEX_CV_FLAG_APPLE_ANNOTATE_SWIFT) != 0;
   bool single_line_mode = line_by_line || (len == 1);
+  bool native_holes = false;
 
   uint32_t max_line_len = 0;
   for (uint32_t i = 0; i < len; ++i) {
@@ -3274,6 +3295,8 @@ static bool run_apple_swift_pass(
 
   for (uint32_t i = 0; i < len; ++i) {
     Str text = wl_str(lines[i]);
+    if (!in_block && str_eq_c(text, "extern volatile uint64_t __unknown_gp; // unresolved argument at each use"))
+      native_holes = true;
     if (line_by_line && str_trim(text).n == 0) {
       out_lines[olen++] = lines[i];
       continue;
@@ -3347,7 +3370,7 @@ static bool run_apple_swift_pass(
     }
     if (rewrite_objc) {
       tmp.len = 0;
-      cur = rewrite_objc_stubs_in_line(cur, stats, 0, start_bc, out_buf, tmp);
+      cur = rewrite_objc_stubs_in_line(cur, stats, 0, start_bc, out_buf, tmp, native_holes);
       if (out_buf.oom || tmp.oom) return false;
       tmp.len = 0;
       cur = rewrite_objc_direct_in_line(cur, stats, 0, start_bc, out_buf, tmp);

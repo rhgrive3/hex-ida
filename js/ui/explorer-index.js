@@ -407,13 +407,15 @@ function sortSizeOf(item) {
   return item.sortSizeNum ?? sizeNumOf(item.size ?? item.estimatedSize);
 }
 
-export function compareFunctionSize(a, b) {
+export function compareFunctionSize(a, b, ascending = false) {
   const sa = sortSizeOf(a), sb = sortSizeOf(b);
-  if (sa !== sb) return sb - sa;
+  // REG-EXPLORER-DIRECTION (tests/ui/explorer-query-regressions.mjs):
+  // unknown (-1) follows both known and estimated sizes in either direction.
+  if (sa !== sb) return ascending && sa >= 0 && sb >= 0 ? sa - sb : sb - sa;
   // REG-EXPLORER-SIZE: 2^60 and 2^60 + 1 share a numeric sort key.
   if (sa >= Number.MAX_SAFE_INTEGER) {
     const aa = toBigAddr(a.size), bb = toBigAddr(b.size);
-    if (aa != null && bb != null && aa !== bb) return aa < bb ? 1 : -1;
+    if (aa != null && bb != null && aa !== bb) return (aa < bb) === ascending ? -1 : 1;
   }
   return Number(b.size != null) - Number(a.size != null);
 }
@@ -433,9 +435,9 @@ function sortMatchedEntries(matched, { sort, hasQuery, prioritySet, savedSet, ed
       if (hasQuery && a.rank !== b.rank) return a.rank - b.rank;
       return (a.nameLower < b.nameLower ? -1 : a.nameLower > b.nameLower ? 1 : 0) || compareAddrBig(a, b);
     });
-  } else if (sort === 'size') {
+  } else if (sort === 'size' || sort === 'size-asc') {
     matched.sort((a, b) => {
-      const diff = compareFunctionSize(a, b);
+      const diff = compareFunctionSize(a, b, sort === 'size-asc');
       if (diff) return diff;
       if (hasQuery && a.rank !== b.rank) return a.rank - b.rank;
       return compareAddrBig(a, b);

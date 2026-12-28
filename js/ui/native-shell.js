@@ -42,7 +42,16 @@ export function installNativeShell(app, ui) {
   const title = h('div', 'nt-title');
   title.setAttribute('aria-hidden', 'true'); // the screens keep their own headings
   title.append(name, sub);
-  chrome.querySelector('.ui-chrome-forward').after(title);
+  // REG-PHONE-WRAP (tests/ui/workbench-columns.browser.mjs): on narrow
+  // screens the code toolbar is hidden. Expose the same per-file switch
+  // without requiring the reader to open the title menu.
+  const wrapButton = h('button', 'nt-wrap-toggle');
+  wrapButton.type = 'button';
+  wrapButton.hidden = true;
+  wrapButton.append(icon('wrap', { size:21 }) || '');
+  const wrapControl = () => one('.ui-code-toolbar > .ui-quick-wrap');
+  wrapButton.addEventListener('click', () => wrapControl()?.click(), { signal });
+  chrome.querySelector('.ui-chrome-forward').after(title, wrapButton);
 
   /* ── the selected line ──────────────────────────────────────────────── */
   const insName = h('div', 'nt-ins-code mono');
@@ -203,7 +212,7 @@ export function installNativeShell(app, ui) {
         if (toolbarButton(1) && reader?._openPseudocodeFind) entries.push({
           label: pick('関数内を検索', 'Find in function'), action: () => reader._openPseudocodeFind(title),
         });
-        const wrap = one('.ui-code-toolbar > .ui-quick-wrap');
+        const wrap = wrapControl();
         if (wrap) entries.push({ label: pick('折り返し', 'Wrap lines'), checked: wrap.getAttribute('aria-pressed') === 'true', action: () => wrap.click() });
         const fold = one('.ui-code-toolbar > .ui-prelude-fold-bar:not([hidden])');
         if (fold) entries.push({ label: pick('定義を出す', 'Show declarations'), checked: fold.getAttribute('aria-expanded') === 'true', action: () => fold.click() });
@@ -247,6 +256,8 @@ export function installNativeShell(app, ui) {
     if (focus) (open ? nav.querySelector('[aria-current="page"], .ui-nav-item') : sideButton)?.focus({ preventScroll: true });
   };
   const labelSide = () => {
+    wrapButton.title = pick('折り返し', 'Wrap lines');
+    wrapButton.setAttribute('aria-label', wrapButton.title);
     const label = pick('一覧を開く', 'Show the source list');
     sideButton.setAttribute('aria-label', label);
     sideButton.title = label;
@@ -330,6 +341,9 @@ export function installNativeShell(app, ui) {
     return [status?.dataset.countState, summary].filter(Boolean).join(' · ');
   };
   const sync = () => {
+    const wrap = wrapControl();
+    wrapButton.hidden = !wrap;
+    if (wrap) wrapButton.setAttribute('aria-pressed', wrap.getAttribute('aria-pressed') || 'false');
     const screen = one('.ui-route-host:not([hidden]) > .ui-screen');
     if (screen) {
       const heading = screen.querySelector('.ui-screen-title');
@@ -357,7 +371,7 @@ export function installNativeShell(app, ui) {
   const later = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; sync(); }); } };
   const observer = new MutationObserver(later);
   const host = document.getElementById('ui-route-host');
-  if (host) observer.observe(host, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden'] });
+  if (host) observer.observe(host, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'aria-pressed'] });
   const fileTitle = one('#tb-name');
   if (fileTitle) observer.observe(fileTitle, { childList: true, characterData: true, subtree: true });
   const bar = one('.addrbar');
@@ -390,6 +404,7 @@ export function installNativeShell(app, ui) {
     sideButton.remove();
     scrim.remove();
     title.remove();
+    wrapButton.remove();
     inspector.remove();
     return destroy(...args);
   };

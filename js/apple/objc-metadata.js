@@ -290,7 +290,10 @@ async function methodList(get, listAddr, owner, classMethod, source, opts = {}) 
     // sub-cap list cannot amplify the parse-wide ceiling; the derived display name
     // is interned so shared selector/owner combinations do not re-materialize.
     const displayName = internObjcName(ctx, owner ? `${classMethod ? '+' : '-'}[${owner} ${sel}]` : sel);
-    items.push({ sel, selector: sel, types, addr: imp, imp, className: owner || null, classMethod: !!classMethod, source, kind: classMethod ? '+' : '-', name: displayName, implementationProven, implementationValidationReason });
+    // REG-OBJC-IMP-XREF (ui-objc-references.test.mjs): protocol requirements
+    // have no implementation. Keep the source slot only for a concrete method.
+    const impField = concrete ? at + BigInt(relative ? 8 : pointerBytes * 2) : null;
+    items.push({ sel, selector: sel, types, addr: imp, imp, impField, className: owner || null, classMethod: !!classMethod, source, kind: classMethod ? '+' : '-', name: displayName, implementationProven, implementationValidationReason });
   }
   return {
     items,

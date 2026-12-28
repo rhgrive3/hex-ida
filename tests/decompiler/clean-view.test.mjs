@@ -996,3 +996,22 @@ test('#10212 ARC pruning rejects alternate C tokens and raw strings', () => {
     assert.ok(result.code.includes(decl), result.code);
   }
 });
+
+test('REG-OBJC-STUB-HOLES native selector holes are distinct from unknown argument values', () => {
+  const code = [
+    'extern volatile uint64_t __unknown_gp; // unresolved argument at each use',
+    'v2 = _objc_msgSend$parse:(v1, __unknown_gp, x2 /* unresolved X8 indirect result */);',
+    'v3 = _objc_msgSend$place:at:(v2, __unknown_gp, x2 /* unresolved stack arguments */);',
+    'v4 = _objc_msgSend$initWithRect:(v2);',
+    'v5 = helper(v2, __unknown_gp, x2);',
+  ];
+  for (const _engine of ['wasm', 'js']) {
+    const { lines } = formatCleanViewLines(code, { _engine });
+    assert.equal(lines[1], 'v2 = [v1 parse:x2] /* unresolved X8 indirect result */;');
+    assert.equal(lines[2], 'v3 = [v2 place:? at:x2] /* unresolved stack arguments */;');
+    assert.equal(lines[3], 'v4 = [v2 initWithRect:?];');
+    assert.equal(lines[4], code[4]);
+    const ordinary = formatCleanViewLines(code.slice(1), { _engine });
+    assert.match(ordinary.lines[0], /__unknown_gp/);
+  }
+});
