@@ -581,7 +581,13 @@
           if(!valid) { info.truncated = true; info.diagnostics.push('LC_DATA_IN_CODE is outside the selected slice'); }
           break;
         }
-        case LC.CODE_SIGNATURE: info.hasCodeSignature=true; break;
+        case LC.CODE_SIGNATURE: {
+          const dataoff = dv.getUint32(off + 8, true), datasize = dv.getUint32(off + 12, true);
+          info.hasCodeSignature = true;
+          info.codeSignature = { dataoff, datasize, commandOffset: off,
+            valid: cmdsize === 16 && datasize > 0 && selectedSliceContainsRange(dataoff, datasize, sliceSize) };
+          break;
+        }
         case LC.ENCRYPTION_INFO_64:
         case LC.ENCRYPTION_INFO: {
           const cryptoff=dv.getUint32(off+8,true),cryptsize=dv.getUint32(off+12,true),cryptid=dv.getUint32(off+16,true);
@@ -598,6 +604,12 @@
       off=commandEnd;
     }
 
+    // ENT-SLICE (tests/metadata-entitlements-unreal.test.mjs): even a valid
+    // second LC_CODE_SIGNATURE cannot resolve a duplicate or incomplete table.
+    if (info.codeSignature && (off !== end || info.commands.length !== ncmds
+      || info.commands.filter(c => c.cmd === LC.CODE_SIGNATURE).length !== 1)) {
+      info.codeSignature.valid = false;
+    }
     info.textVM=textVM; info.textFileOff=textFileOff;
     info.loadCommandStringsCapped=lcStrings.capped;
     info.loadCommandStringsReason=lcStrings.reason||null;

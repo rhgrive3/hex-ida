@@ -3,6 +3,7 @@ import { addrHex, sizeText } from "../../format.js";
 import { t, isJa, pick } from "../../i18n.js";
 import { productDescriptor } from "../../platform/product-descriptor.js";
 import { functionCountLabel, getCanonicalCounts } from "../canonical-counts.js";
+import { metadataRow } from "./file-metadata.js";
 
 export function showFileInfo(app) {
   const info = app.store.get("fileInfo");
@@ -41,6 +42,7 @@ export function showFileInfo(app) {
     if (m.uuid) ul.append(kvRow(t("file.uuid"), m.uuid));
     ul.append(kvRow(t("file.loadCommands"), String(m.ncmds) + " (" + sizeText(m.sizeofcmds) + ")"));
       ul.append(kvRow(t("file.codeSignature"), m.hasCodeSignature ? t("file.present") : t("file.none")));
+      if (m.hasCodeSignature) ul.append(metadataRow(app, slice, "entitlements"));
       if (slice.offset > 0n) ul.append(kvRow(t("file.sliceOffset"), addrHex(slice.offset)));
     } else {
       const fm = descriptor.formatMetadata || {};
@@ -93,6 +95,8 @@ export function showFileInfo(app) {
       li.append(el("span", "sub", t("functions.hintNoSymbols")));
       ul.append(li);
     }
+
+    if (["macho", "elf", "pe"].includes(descriptor.formatId)) ul.append(metadataRow(app, slice, "unreal"));
 
     /* リンクしているライブラリ */
     if (descriptor.dependencies.length) {

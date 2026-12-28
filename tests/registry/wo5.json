@@ -978,6 +978,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/metadata-entitlements-unreal.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/metadata-extractors-hygiene.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
