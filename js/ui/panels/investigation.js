@@ -867,6 +867,8 @@ export function showCandidates(app, goal, previousCount = null) {
           ? pick('関数候補一覧は 0 件です。フィールドへのアクセス箇所は上の項目から確認できます。', 'There are no ranked function candidates. Use the field action above to inspect its accesses.')
           : pick('開ける関数候補はまだありません。別の言い方や英単語で試してください。', 'No navigable function candidates yet. Try different keywords.')));
       }
+      const stored = storedValueNote(result.ranked?.notes);
+      if (stored) host.append(para(stored));
       return;
     }
     host.append(el('div', 'sec-title', pick('関数候補一覧', 'Ranked function candidates')));

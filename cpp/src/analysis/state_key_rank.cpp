@@ -52,7 +52,14 @@ bool identifier(const Bind& b) {
 // attaches "left","right" to one field, or "id" to every field of a record,
 // does not say which value is which. Drop the cell or the key, not the table.
 int32_t select(Bind* rows, U n, Item* items) {
-  for (U i = 0; i < n; ++i) rows[i].item = 0;
+  // REG-STATE-KEY-WIDE (tests/state-key-scan.test.mjs): 32 functions with 2,048
+  // keys of 40 letters took eight seconds, comparing every pair of texts. Bit 0
+  // of `item` says that a row is kept, the rest is 0 or a hash of its text.
+  for (U i = 0; i < n; ++i) {
+    U hash = 2166136261u;
+    for (U j = 0; j < rows[i].length && j < sizeof(rows[i].text); ++j) hash = (hash ^ rows[i].text[j]) * 16777619u;
+    rows[i].item = identifier(rows[i]) ? (hash | 2) & ~1u : 0;
+  }
   U count = 0, cells = 0;
   for (U first = 0; first < n;) {
     U last = first;
@@ -61,19 +68,20 @@ int32_t select(Bind* rows, U n, Item* items) {
     U kept = 0;
     for (U i = first; i < last; ++i) {
       const auto& a = rows[i];
-      if (!identifier(a)) continue;
+      if (!a.item) continue;
       U places = 1;
       bool valid = true;
       for (U j = first; j < last && valid; ++j) {
         const auto& b = rows[j];
-        if (j == i || !identifier(b)) continue;
-        const bool cell = same_cell(a, b), text = same_text(a, b);
+        if (j == i || !b.item) continue;
+        const bool cell = same_cell(a, b), text = !((a.item ^ b.item) & ~1u) && same_text(a, b);
         if (cell && !text) valid = false;
         if (cell && text && j < i) valid = false;            // repeated pair
         if (text && !cell && ++places > 2) valid = false;
       }
-      if (valid) { rows[i].item = 1; ++kept; }
+      if (valid) { rows[i].item |= 1; ++kept; }
     }
+    for (U i = first; i < last; ++i) rows[i].item &= 1;
     if (kept < kMinCells) for (U i = first; i < last; ++i) rows[i].item = 0;
     for (U i = first; i < last; ++i) if (rows[i].item) {
       rows[i].item = 0;
@@ -83,6 +91,8 @@ int32_t select(Bind* rows, U n, Item* items) {
         if (same_text(rows[items[k].row], rows[i])) { at = k; break; }
       }
       if (at == count) {
+        // REG-STATE-KEY-PARTIAL (tests/state-key-scan.test.mjs): the row of the
+        // 4097th key looked like a row without a key, and nobody was told.
         if (count == kMaxItems) { rows[i].item = kDropped; continue; }
         if (cell == 0xffffffffu) cell = cells++;
         items[count++] = {i, cell};

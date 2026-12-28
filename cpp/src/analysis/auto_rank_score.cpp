@@ -298,11 +298,11 @@ double vote(State& c,double* x) {
   // add up past the function that computes the score, so keep the maximum.
   // `base` holds these points until Seeds assigns it.
   // REG-STATE-KEY-SUBJECT (tests/state-key-rank.test.mjs): x[2] says that the
-  // whole key is the goal's term. "invocation_level" is not the hero's level:
+  // whole key is the goal's term. "bonus_level" is not the hero's level:
   // half a match moved a map loader above the functions that raise and drain
   // the level.
   // REG-MEMBER-ONCE (tests/member-label-rank.test.mjs): x[5] says that the
-  // function reads the label itself. The screen that draws "win_score" and
+  // function reads the label itself. The screen that draws "score %d now" and
   // stores a field already has points for the text; paying for it again put it
   // (50+39) above the function that saves "score" (56). Pay the difference.
   // `reduction` is half of the text points at this stage, and all that is left

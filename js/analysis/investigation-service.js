@@ -1379,9 +1379,11 @@ export class InvestigationService {
         const quantities = quantitiesOf(goal);
         if (quantities.length || asksForAmount(goal)) {
           const index = await this.#stateEvidence(context, options, 'labels', input);
-          if (quantities.length) fieldLabels = await index?.rank(quantities, options.signal) ?? null;
-          valueForms = await index?.leads(quantities, options.signal) ?? null;
-          if (index?.complete === false) stateComplete = false;
+          const cut = { any:false };
+          if (quantities.length) fieldLabels = await index?.rank(quantities, options.signal, cut) ?? null;
+          valueForms = await index?.leads(quantities, options.signal, cut) ?? null;
+          // REG-MEMBER-ADDRESS: keys without an index of the labels are half the evidence.
+          if (index ? cut.any || !index.complete : stateKeys) stateComplete = false;
         }
         if (goal.expects?.countdown) countdowns = await this.#stateEvidence(context, options, 'countdowns', input);
       } catch (error) {
@@ -1610,14 +1612,15 @@ export class InvestigationService {
         assertAnalysisBinding(this.app, context.binding, input);
         stateKeys = await this.#stateEvidence({ ...context, symbols }, options, 'keys', input, true);
         const index = await this.#stateEvidence({ ...context, symbols }, options, 'labels', input, true);
+        const cut = { any:false };
         if (index) for (const goal of GOALS) {
           const quantities = quantitiesOf(goal);
           if (!quantities.length) continue;
-          fieldLabels.set(goal.id, await index.rank(quantities, options.signal));
-          valueForms.set(goal.id, await index.leads(quantities, options.signal));
+          fieldLabels.set(goal.id, await index.rank(quantities, options.signal, cut));
+          valueForms.set(goal.id, await index.leads(quantities, options.signal, cut));
         }
         forms = index?.shapes ?? [];
-        if (stateKeys?.complete === false || index?.complete === false) stateNotes.push('state-keys-partial');
+        if (stateKeys?.complete === false || (index ? cut.any || !index.complete : stateKeys)) stateNotes.push('state-keys-partial');
       } catch (error) {
         abortIfNeeded(options.signal);
         if (error?.code === 'ANALYSIS_SNAPSHOT_STALE' || error?.code === 'AUTO_WASM_REQUIRED') throw error;

@@ -197,6 +197,26 @@ test('REG-STATE-KEY-PARTIAL: more keys than the item table are reported', () => 
   assert.equal(dropped.length, 1);
 });
 
+test('REG-STATE-KEY-WIDE: thousands of long keys in one function are selected in a bounded time', () => {
+  const functions = 32, each = 2048, n = functions * each, bytes = n * 80;
+  const result = runAutoBatch('state_key_rank', 'hex_state_key_rank', bytes, (rank, buffer, ptr) => {
+    const view = new DataView(buffer, ptr, bytes), blob = new Uint8Array(buffer, ptr, bytes), encoder = new TextEncoder();
+    blob.fill(0);
+    for (let i = 0; i < n; ++i) {
+      view.setBigUint64(i * 72, STATE, true); view.setInt32(i * 72 + 8, i % each * 8, true);
+      view.setUint32(i * 72 + 12, 4, true); view.setUint32(i * 72 + 16, 1, true); view.setUint32(i * 72 + 20, i / each | 0, true);
+      // Equal but for the last letters, the worst case of a comparison.
+      const text = encoder.encode(`k${String(i % each).padStart(39, '0')}`);
+      view.setUint32(i * 72 + 24, text.length, true); blob.set(text, i * 72 + 32);
+    }
+    const before = process.cpuUsage(), items = rank(ptr, bytes, 0, n, 0), used = process.cpuUsage(before);
+    return { items, last:view.getUint32((n - 1) * 72 + 28, true), seconds:(used.user + used.system) / 1e6 };
+  });
+  assert.deepEqual([result.items, result.last], [each, each]);
+  // 0.5 s here, 16 s when every pair of texts was compared.
+  assert.ok(result.seconds < 5, `${result.seconds} s`);
+});
+
 test('REG-STATE-KEY-CUT: functions behind the 32 MiB window make the result partial', async () => {
   const input = program(p => p.saver('save', FILLER).bump('earn', 0x100));
   const all = await collectStateKeys(input);

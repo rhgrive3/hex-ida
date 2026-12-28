@@ -34,8 +34,9 @@ export const QUANTITIES = Object.freeze([
 
 /* REG-MEMBER-COMPOUND (tests/member-label-rank.test.mjs): 日本語は単語の間に空白がなく、
  * 「ライフルの残弾」は「ライフ」（体力）に、「マナーモード」は「マナ」（魔力）に当たっていた。
- * 数量の語を含むだけの別の言葉。質問とプログラム内の文言の両方で、先に取り除く。 */
-export const UNRELATED = Object.freeze(['ライフル', 'ライフサイクル', 'ライフライン', 'ライフスタイル', 'ライフセーバー', 'ドライフ',
+ * 数量の語を含むだけの別の言葉。質問とプログラム内の文言の両方で、先に取り除く。
+ * 語の途中で切らない：「ドライフ」は「ハードライフ」の体力まで消していた。 */
+export const UNRELATED = Object.freeze(['ライフル', 'ライフサイクル', 'ライフライン', 'ライフスタイル', 'ライフセーバー', 'ドライフルーツ', 'ドライフラワー', 'ドライフード',
   'マナー', 'マナティ', 'ダイヤル', 'ダイヤグラム', 'ログレベル', 'トップレベル', '経験則',
   'エンドポイント', 'チェックポイント', 'ブレークポイント', 'ブレイクポイント', 'ウェイポイント', 'アクセスポイント', 'マウントポイント', 'エントリポイント', 'エントリーポイント',
   'タイムライン', 'タイムスタンプ', 'タイムゾーン', 'タイムアウト', 'ランタイム', 'リアルタイム']);
@@ -46,7 +47,7 @@ export function quantitiesOf(goal) {
   if (!goal || goal.literalLabel || goal.scopedTerms) return [];
   if (goal.isPreset !== false && !goal.query) return QUANTITIES.filter((q) => q.goal === goal.id).map((q) => q.id);
   // `coinCount` or `healthCheck` is the name of one thing, not a quantity.
-  const text = (goal.text ?? '').replace(UNRELATED_RE, ' ').trim();
+  const text = (goal.text ?? '').replace(UNRELATED_RE, ' ').replace(/\s+/g, ' ').trim();
   if (/^\S*(?:[_.:/-]|[a-z0-9][A-Z])\S*$/.test(text)) return [];
   // REG-QUANTITY-HEAD (tests/member-label-rank.test.mjs): "logger level reader"
   // asks for a reader. In an English phrase the last noun is the subject.

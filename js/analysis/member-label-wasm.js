@@ -7,8 +7,11 @@ import { QUANTITIES, UNRELATED } from './quantity-words.js';
  * state-key-wasm.js covers fields at a known global address. This module covers
  * values inside objects: the engine records which offsets stand next to which
  * text and which functions change them (cpp/src/analysis/member_scan.cpp), and
- * joins the two per quantity (member_rank.cpp). JavaScript only schedules
- * whole functions, resolves addresses to text and copies results.
+ * joins the two per quantity (member_rank.cpp). JavaScript schedules whole
+ * functions, resolves addresses to text through the string and section indexes
+ * (which live here, so the engine cannot), and copies results. Around those
+ * lookups it only collects: an object with two texts is dropped, and a function
+ * keeps its strongest hint. Points and order are the engine's.
  * A row is a reason to look, not proof of what the field means. */
 
 const HEADER = 64, WORKSPACE = 1024 * 1024; // kWorkspace in member_scan.cpp
@@ -67,7 +70,9 @@ export class MemberLabelIndex extends StateKeyScan {
     /** @type {Map<string, {text:number, weight:number, item:number, integer:number, real:number, key:number}[]>} */
     this.labels = new Map();
   }
-  // Addresses are map keys here. Above 2^53 two of them can become one number.
+  // REG-MEMBER-ADDRESS (tests/member-label-rank.test.mjs): addresses are map
+  // keys here, and at 0xfffffff007004000 two of them can become one number.
+  // The callers report the evidence as partial then.
   get usable() {
     return super.usable && this.ranges.every(v => v <= Number.MAX_SAFE_INTEGER) && this.address(this.size) <= Number.MAX_SAFE_INTEGER;
   }
@@ -260,8 +265,8 @@ export class MemberLabelIndex extends StateKeyScan {
    * name the quantity or are called by code that does come first; without any
    * such text this is the same list for every quantity.
    */
-  async leads(quantities, signal = this.signal) {
-    const { functions, labels } = this.named(quantities);
+  async leads(quantities, signal = this.signal, cut = { any:false }) {
+    const { functions, labels } = this.named(quantities, cut);
     if (!functions.length || !this.forms.count) return this.shapes;
     /** @type {Map<number, {function:number, called:boolean, weight:number, text:number}>} */
     const own = new Map(), called = new Map();
@@ -371,8 +376,13 @@ export class MemberLabelIndex extends StateKeyScan {
     return true;
   }
 
-  /** The texts that name a quantity and the functions that use them. */
-  named(quantities) {
+  /**
+   * The texts that name a quantity and the functions that use them.
+   * REG-MEMBER-CUT (tests/member-label-rank.test.mjs): 4,097 functions show
+   * "gold". Marking the shared index for it made the next question, about hit
+   * points, partial too. `cut.any` belongs to one question, `complete` to all.
+   */
+  named(quantities, cut) {
     const labels = new Map(), chosen = new Set();
     for (const id of quantities) for (const label of this.labels.get(id) ?? []) {
       if (!labels.has(label.text)) labels.set(label.text, label);
@@ -382,13 +392,13 @@ export class MemberLabelIndex extends StateKeyScan {
       for (const t of this.inlines) if (labels.has(t.text)) chosen.add(t.function);
     }
     let functions = [...chosen].sort((a, b) => a - b);
-    if (functions.length > MAX_LABEL_FUNCTIONS) { this.complete = false; functions = functions.slice(0, MAX_LABEL_FUNCTIONS); }
+    if (functions.length > MAX_LABEL_FUNCTIONS) { cut.any = true; functions = functions.slice(0, MAX_LABEL_FUNCTIONS); }
     return { functions, labels };
   }
 
   /** Functions that change a field standing next to a label of the quantity. */
-  async rank(quantities, signal = this.signal) {
-    const { functions:list, labels } = this.named(quantities);
+  async rank(quantities, signal = this.signal, cut = { any:false }) {
+    const { functions:list, labels } = this.named(quantities, cut);
     if (!list.length) return [];
     const label = address => labels.get(this.addresses.get(address) ?? -1);
     const refsOf = new Map(list.map(fn => [fn, /** @type {{addresses:number[], inlines:any[]}} */ ({ addresses:[], inlines:[] })]));
@@ -404,7 +414,7 @@ export class MemberLabelIndex extends StateKeyScan {
       });
       return { texts:[...addresses].sort((a, b) => a - b).map(address => ({ address, label:label(address) })), inlines };
     }, (view, at, batch) => {
-      if (binds.count >= MAX_TOTAL_BINDS) { this.complete = false; return; }
+      if (binds.count >= MAX_TOTAL_BINDS) { cut.any = true; return; }
       const to = binds.push();
       binds.data.set(new Uint8Array(view.buffer, at, BIND), to);
       const fn = batch[view.getUint32(at, true)].function, parameter = view.getUint8(at + 15);

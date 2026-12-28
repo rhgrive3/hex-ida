@@ -88,7 +88,10 @@ struct Work {
   U event_count;
   Field fields[kMaxFields];
   U field_flags[kMaxFields], field_sites[kMaxFields], field_count;
-  U dropped;                          // a table was full, the function is known in part
+  // A table was full: the function is known in part. REG-STATE-KEY-PARTIAL
+  // (tests/state-key-scan.test.mjs): the ninth private timer and the 513th
+  // field of one function were lost while the result still called itself complete.
+  U dropped;
   uint16_t order[kMaxCells], touched[kMaxCells];
   U cell_flags[kMaxCells], cell_sites[kMaxCells];
 };
@@ -150,12 +153,12 @@ inline bool branch_target(U w, int64_t& delta) {
   return true;
 }
 
-// GP destinations of the non-memory instructions. Anything unlisted that
 // FCMP, FCMPE and FCCMP set flags only. Bit 4 selects FCMPE; the low bits of
 // FCCMP are flag values, not a register.
 inline bool float_compare(U w) {
   return (w & 0xff20fc07u) == 0x1e202000u || (w & 0xff200c00u) == 0x1e200400u;
 }
+// GP destinations of the non-memory instructions. Anything unlisted that
 // can write Rd is treated as a write, so a stale value is never kept.
 inline U destination(U w) {
   if ((w & 0x0e000000u) == 0x0e000000u) {
@@ -175,6 +178,10 @@ inline U destination(U w) {
   // field address after "mrs x8, tpidr_el0" and named the wrong field.
   if ((w & 0xfff00000u) == 0xd5300000u || (w & 0xfff80000u) == 0xd5280000u) return (w & 31) == 31 ? 32 : w & 31;
   if ((w & 0x1c000000u) == 0x14000000u) return 32;                 // branches, system
+  // REG-INT-COMPARE (tests/float-convert-scan.test.mjs): in "ccmp w1, #3, #0, gt"
+  // the low bits are flags. Read as a write of X0 they lost the object of
+  // "if (kind == 3 && n > 0) this->gold += n".
+  if ((w & 0x3fe00410u) == 0x3a400000u) return 32;
   // REG-STACK-MOVE (tests/float-convert-scan.test.mjs): "sub sp, sp, x9, uxtx"
   // and "and sp, x9, #-32" move the stack. Slots of the old frame are gone.
   if ((w & 31) == 31 && ((w & 0x3fe00000u) == 0x0b200000u || ((w & 0x1f800000u) == 0x12000000u && (w >> 29 & 3) != 3))) return 31;
@@ -260,7 +267,7 @@ struct Scanner {
         work.spill_writes[at] = each == 8 && !(m.disp & 7) ? work.spill_writes[at] + 1 : 2;
   }
   Value* spill(const HexArm64MemAccess& m, U index) {
-    if (m.base != 31 || m.mode == HEX_ARM64_MEM_MODE_PRE || m.mode == HEX_ARM64_MEM_MODE_POST || !m.has_disp ||
+    if (m.base != 31 || work.regs.r[31].kind != Stack || m.mode == HEX_ARM64_MEM_MODE_PRE || m.mode == HEX_ARM64_MEM_MODE_POST || !m.has_disp ||
         m.indexed || (m.pair ? m.element_size : m.size) != 8 || (m.disp & 7) || m.disp < 0) return nullptr;
     const V at = V(m.disp) / 8 + index;
     return at < kSpills && work.spill_writes[at] == 1 ? work.spills + at : nullptr;
@@ -298,6 +305,7 @@ struct Scanner {
     }
     if (s.pending_count == kMaxPending) {
       // The target will only see single-assignment registers.
+      s.dropped = 1;
       return;
     }
     s.pending_at[s.pending_count] = at;
@@ -556,7 +564,8 @@ struct Scanner {
       } else {
         Float v;
         if (state.kind != None && state.kind != Stack) { v.kind = Stored; v.from = state; }
-        assign_float(m.reg, v);
+        // An epilogue restore must not erase a single-assignment value.
+        if (m.base == 31) s.regs.v[m.reg] = v; else assign_float(m.reg, v);
       }
     } else if (m.vector && m.load && !(m.base == 31 && !m.store)) {
       assign_float(m.reg, {});
@@ -577,7 +586,10 @@ struct Scanner {
     if (m.mode == HEX_ARM64_MEM_MODE_PRE || post) {
       if (m.base < 32) {
         Value v = base;
-        if (v.kind != None) v.off = int32_t(v.off + m.disp);
+        // REG-INDEXED-BASE (tests/float-convert-scan.test.mjs): "ld1 {v0.4s}, [x0], x9"
+        // moves X0 by an unknown amount. The next [x0,#48] is another place.
+        if (m.indexed) v = {};
+        else if (v.kind != None) v.off = int32_t(v.off + m.disp);
         if (m.base == 31) s.regs.r[31] = v; else assign(m.base, v);
       }
     }
@@ -892,7 +904,7 @@ int32_t hex_state_key_scan(uint32_t* data, uint32_t size, uint32_t op) {
     scan.run();
     if (op == 0) {
       SummaryOut row;
-      if (!scan.summary(row)) continue;
+      if (!scan.summary(row)) { partial += s.dropped; continue; }
       if (count == capacity) full = true;
       else reinterpret_cast<SummaryOut*>(p)[count++] = row;
     } else if (op == 1) {

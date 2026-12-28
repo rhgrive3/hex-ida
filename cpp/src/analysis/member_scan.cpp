@@ -111,10 +111,13 @@ struct Work {
   U bind_nodes[kMaxBinds], bind_count;
   U touched[kOffsets];
   Edge passed[kPassed];
-  U dropped;                             // a table was full, the function is known in part
+  // A table was full: the function is known in part. REG-STATE-KEY-PARTIAL
+  // (tests/member-label-scan.test.mjs): of 1025 fields changed by one function
+  // the last was lost while the index still called itself complete.
+  U dropped;
 };
 // Lent by the caller behind the output, so a scan owns no global state.
-// MEMBER_WORKSPACE in member-label-wasm.js has the same size.
+// WORKSPACE in member-label-wasm.js has the same size.
 constexpr U kWorkspace = 1024 * 1024;
 static_assert(sizeof(Work) <= kWorkspace && alignof(Work) == 8);
 
@@ -178,6 +181,10 @@ inline U destination(U w) {
   // field address after "mrs x8, tpidr_el0" and named the wrong field.
   if ((w & 0xfff00000u) == 0xd5300000u || (w & 0xfff80000u) == 0xd5280000u) return (w & 31) == 31 ? 32 : w & 31;
   if ((w & 0x1c000000u) == 0x14000000u) return 32;
+  // REG-INT-COMPARE (tests/float-convert-scan.test.mjs): in "ccmp w1, #3, #0, gt"
+  // the low bits are flags. Read as a write of X0 they lost the object of
+  // "if (kind == 3 && n > 0) this->gold += n".
+  if ((w & 0x3fe00410u) == 0x3a400000u) return 32;
   // REG-STACK-MOVE (tests/float-convert-scan.test.mjs): "sub sp, sp, x9, uxtx"
   // and "and sp, x9, #-32" move the stack. Slots of the old frame are gone.
   if ((w & 31) == 31 && ((w & 0x3fe00000u) == 0x0b200000u || ((w & 0x1f800000u) == 0x12000000u && (w >> 29 & 3) != 3))) return 31;
@@ -356,7 +363,8 @@ struct Scanner {
   void remember(U at) {
     auto& s = work;
     for (U i = 0; i < s.pending_count; ++i) if (s.pending_at[i] == at) { meet(s.pending[i], s.regs); return; }
-    if (s.pending_count == kMaxPending) return;     // the target keeps single-assignment registers
+    // REG-STATE-KEY-PARTIAL: the target keeps only single-assignment registers.
+    if (s.pending_count == kMaxPending) { s.dropped = 1; return; }
     s.pending_at[s.pending_count] = at;
     s.pending[s.pending_count++] = s.regs;
   }
@@ -509,7 +517,7 @@ struct Scanner {
       for (U j = i; j < s.piece_count && j < i + 12; ++j) {
         const Piece& b = s.pieces[j];
         if (b.used || b.space != a.space || b.site - a.site > 24) continue;
-        const I from = I(b.at - a.at) + kMid, to = from + b.width;
+        const I from = I(b.at - a.at + V(kMid)), to = from + b.width;
         if (from < 0 || to > I(kSpan)) continue;
         if (j != i) {
           if (from > hi || to < lo) continue;
@@ -645,11 +653,12 @@ struct Scanner {
   // REG-ATOMIC-EXCHANGE (tests/float-convert-scan.test.mjs): only LDADD adds.
   // SWP and CAS store the register they are given: "flag.exchange(1)" was
   // listed as an addition to the flag. Other operations change the value in a
-  // way that is not followed.
-  Value atomic(U self, const HexArm64MemAccess& m) const {
+  // way that is not followed. CASP stores a pair of registers.
+  Value atomic(U self, const HexArm64MemAccess& m, bool second) const {
     Value old = value_of(self);
-    const Value given = m.value_reg < 32 ? reg(m.value_reg) : Value{};
-    if (m.atomic_op == HEX_ARM64_ATOMIC_SWP || m.atomic_op == HEX_ARM64_ATOMIC_CAS) return given;
+    const U from = second ? m.value_reg2 : m.value_reg;
+    const Value given = from < 32 ? reg(from) : Value{};
+    if (m.atomic_op == HEX_ARM64_ATOMIC_SWP || m.atomic_op == HEX_ARM64_ATOMIC_CASP || m.atomic_op == HEX_ARM64_ATOMIC_CAS) return given;
     if (m.atomic_op != HEX_ARM64_ATOMIC_LDADD) return derived(old);
     if (given.kind != Const) return combine(old, given, Add);
     old.v += m.size == 8 ? given.v : V(sext(given.v & 0xffffffffu, 32));
@@ -699,7 +708,7 @@ struct Scanner {
           access(site, false, n, off, each, m.vector, 0);
         } else if (m.store) {
           const U self = node(LoadNode, n, off);
-          const Value v = m.rmw ? atomic(self, m) : m.vector ? s.regs.v[r] : reg(r);
+          const Value v = m.rmw ? atomic(self, m, i != 0) : m.vector ? s.regs.v[r] : reg(r);
           uint8_t mod = Unrelated;
           if (v.kind == Field && self && v.node == self) mod = v.v ? uint8_t(v.mod | AddConst) : v.mod;
           else if (v.kind == Field && v.mod) mod = Derived;
@@ -719,14 +728,17 @@ struct Scanner {
     }
     if ((m.mode == HEX_ARM64_MEM_MODE_PRE || post) && m.base < 32) {
       Value v = base;
-      if (v.kind != None) v.v += V(I(m.disp));
+      // REG-INDEXED-BASE (tests/float-convert-scan.test.mjs): "ld1 {v0.4s}, [x0], x9"
+      // moves X0 by an unknown amount. The next [x0,#48] is another place.
+      if (m.indexed) v = {};
+      else if (v.kind != None) v.v += V(I(m.disp));
       if (m.base == 31) s.regs.r[31] = v; else assign(m.base, v);
     }
     if (m.load && !m.prefetch) {
       const bool restore = m.base == 31;                               // see count in prepare()
       for (U i = 0; i < parts; ++i) {
         const U r = i ? m.reg2 : m.rmw && !m.vector ? m.result_reg : m.reg;
-        if (m.vector) assign_float(r, loaded[i]);
+        if (m.vector) { if (restore) s.regs.v[r] = loaded[i]; else assign_float(r, loaded[i]); }
         else if (r < 31) { if (restore) s.regs.r[r] = loaded[i]; else assign(r, loaded[i]); }
       }
     }
@@ -757,7 +769,7 @@ struct Scanner {
       if (op <= 3) { v = reg(n); if (v.kind != Field) v = {}; assign_float(d, v); return; }
       assign(d, {});
       return;
-    } else if ((w & 0xbfbffc00u) == 0x0e21d800u) v = a;                                    // vector SCVTF
+    } else if ((w & 0xbfbffc00u) == 0x0e21d800u || (w & 0xdfbffc00u) == 0x5e21d800u) v = a;   // SCVTF from a vector register
     else if (float_compare(w)) return;
     const U rd = destination(w);
     if (rd < 31) { assign(rd, {}); return; }

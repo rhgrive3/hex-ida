@@ -228,8 +228,7 @@ template <class Less> void sort_rows(U* order, U n, Less less) {
 
 double power(double x, U n) { double y = 1; for (; n; n >>= 1, x *= x) if (n & 1) y *= x; return y; }
 double log2_of(U n) {                    // linear between powers of two
-  U e = 0;
-  while (V(n) >> (e + 1)) ++e;           // 64 bits: a count of 2^31 must end the loop too
+  const U e = 31 - U(__builtin_clz(n | 1));
   return e + (double(n) / double(V(1) << e) - 1);
 }
 
@@ -249,8 +248,8 @@ double affinity(const Bind& b, const Write& w, const U* counts) {
 double change(const Write& w) {
   double g = w.mod & 3 ? 1 : w.mod & 4 ? .6 : w.mod & 24 ? .4 : .25;
   if (w.width == 8 && !(w.flags & Vector) && (w.mod & 7) == 4) g *= .3;     // pointer++
-  // REG-MEMBER-FOCUS (tests/member-label-rank.test.mjs): add_exp changes one
-  // counter, new_level changes thirty. Both write the field; the first is it.
+  // REG-MEMBER-FOCUS (tests/member-label-rank.test.mjs): one function
+  // changes one counter, another resets thirty fields. Both write the field; the first is it.
   return g * (.3 + .7 / (1 + log2_of(w.breadth ? w.breadth : 1)));
 }
 bool same_field(const Bind& b, const Write& w) {
@@ -399,7 +398,7 @@ static_assert(sizeof(Shape) == 16 && sizeof(Hint) == 16 && sizeof(Lead) == 16);
 enum HintKind : U { OwnText, CallerText };
 
 // REG-MEMBER-CONTEXT (tests/member-shape.test.mjs): the form says that a value
-// changes, not which. pickup() prints "You found %d gold" and calls give(n);
+// changes, not which. pickup() prints "+%d gold" and calls give(n);
 // give() itself has no text. A quantity named in the function or in a direct
 // caller tells money from hit points. Both count alike, in the units of kShape.
 constexpr float kContext = 2;

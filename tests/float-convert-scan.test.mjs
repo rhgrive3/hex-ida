@@ -40,7 +40,7 @@ async function countdowns(build) {
 async function uses(build) {
   const input = program(p => build(p.saver('save', FILLER)));
   const { items } = await collectStateKeys(input);
-  return Object.fromEntries(items.find(i => i.key === 'alpha').uses.filter(u => !u.serializer).map(u => [input.name(u.addr), u]));
+  return Object.fromEntries((items.find(i => i.key === 'alpha')?.uses ?? []).filter(u => !u.serializer).map(u => [input.name(u.addr), u]));
 }
 
 test('REG-FLOAT-CONVERT: a conversion to a vector register does not replace a general one', async () => {
@@ -106,4 +106,65 @@ test('REG-STACK-MOVE: a key built before the stack moved is not at the same plac
   assert.equal(await keys(op.nop), FILLER.length);
   assert.equal(await keys(subSpX(12)), 0);
   assert.equal(await keys((0x927ae800 | 12 << 5 | 31) >>> 0), 0, 'and sp, x12, #-64');
+});
+
+test('REG-INT-COMPARE: a conditional integer compare writes flags, not a register', async () => {
+  const cmp = (n, imm) => (0x7100001f | imm << 10 | n << 5) >>> 0;
+  const ccmp = (n, imm, flags) => (0x7a400800 | imm << 16 | n << 5 | flags) >>> 0;         // CCMP Wn, #imm, #flags, EQ
+  const ccmn = (n, m, flags) => (0x3a400000 | m << 16 | n << 5 | flags) >>> 0;             // CCMN Wn, Wm, #flags, EQ
+  for (const compare of [ccmp(1, 3, 0), ccmn(1, 3, 0), ccmp(1, 3, 8), ccmn(1, 3, 8)]) {
+    // #0 is no write of X0, the object; #8 none of X8, the value.
+    assert.deepEqual(await writes(op.ldrw(8, 0, 0x30), cmp(3, 5), compare, addw(8, 8, 2), op.strw(8, 0, 0x30)), [[0x30, ADD]]);
+    const used = await uses(p => p.fn('earn', op.adrp(0, STATE), op.ldrw(8, 0, 0x100), cmp(1, 5), compare, op.addw(8, 8, 1), op.strw(8, 0, 0x100), op.ret));
+    assert.equal(used.earn?.updates, true);
+  }
+});
+
+test('REG-INDEXED-BASE: an address moved by a register is another place', async () => {
+  const ld1 = post => post ? 0x4cc97800 : 0x4c407800;                                      // ld1 {v0.4s}, [x0], x9 | [x0]
+  const code = post => [ld1(post), op.ldrw(8, 0, 0x30), addw(8, 8, 1), op.strw(8, 0, 0x30)];
+  assert.deepEqual(await writes(code(false)), [[0x30, ADD]]);
+  assert.deepEqual(await writes(code(true)), []);
+  const used = post => uses(p => p.fn('earn', op.adrp(0, STATE), ld1(post), op.ldrw(8, 0, 0x100), op.addw(8, 8, 1), op.strw(8, 0, 0x100), op.ret));
+  assert.equal((await used(false)).earn?.updates, true);
+  assert.equal((await used(true)).earn, undefined);
+});
+
+test('REG-FLOAT-RESTORE: an early exit does not erase a value kept in a saved float register', async () => {
+  const restore = 0xfd4003e8, b = words => (0x14000000 | words & 0x03ffffff) >>> 0;         // ldr d8, [sp]
+  // S8 is loaded once, the early exit restores the caller's, and a loop head uses it.
+  const loop = exit => [op.ldrs(8, 0, 0x30), op.mov(19, 0), op.cbz(1, 3), exit, op.ret,
+    fadd(1, 8, 0), op.strs(1, 19, 0x30), backNe(2), op.ret];
+  for (const exit of [op.nop, restore]) assert.deepEqual(await writes(loop(exit)), [[0x30, ADD]], `${exit}`);
+  const tick = exit => p => p.fn('tick', op.adrp(19, STATE), op.ldrs(8, 19, 0x200), op.cbz(1, 3), exit, b(4),
+    op.fsub(1, 8, 0), op.strs(1, 19, 0x200), op.fcmp0(1), op.ret);
+  for (const exit of [op.nop, restore]) assert.deepEqual(await countdowns(tick(exit)), ['tick'], `${exit}`);
+});
+
+test('REG-ATOMIC-EXCHANGE: a pair exchange stores the registers it is given', async () => {
+  const casp = (s, t, n, x) => (0x08207c00 | (x ? 0x40000000 : 0) | s << 16 | n << 5 | t) >>> 0;
+  assert.deepEqual(await writes(casp(2, 4, 0, false)), [[0, 0], [4, 0]]);
+  assert.deepEqual(await writes(casp(2, 4, 0, true)), []);
+});
+
+test('REG-FLOAT-CONVERT: an integer converted inside a vector register is still followed', async () => {
+  const scvtfS = (d, n) => (0x5e21d800 | n << 5 | d) >>> 0, ucvtfS = (d, n) => (0x7e21d800 | n << 5 | d) >>> 0;
+  for (const convert of [scvtfS, ucvtfS]) {
+    assert.deepEqual(await writes(op.ldrs(1, 0, 0x30), convert(1, 1), fadd(1, 1, 0), fcvtzs(8, 1), op.strw(8, 0, 0x30)), [[0x30, ADD]]);
+  }
+});
+
+test('REG-STACK-MOVE: a base spilled before the stack moved is not read back after it', async () => {
+  const used = (...move) => uses(p => p.fn('set', op.subSp(0x40), op.adrp(8, STATE), op.str(8, 31, 8), move, op.ldr(0, 31, 8), op.strw(1, 0, 0x100), op.ret));
+  assert.equal((await used()).set?.writes, true);
+  assert.equal((await used(subSpX(9))).set, undefined);
+});
+
+test('REG-STATE-KEY-PARTIAL: more forward branches than the table are reported by both scanners', async () => {
+  // Each branch has a target of its own behind the last one.
+  const wide = n => p => p.fn('wide', Array.from({ length:n }, () => op.cbz(1, n)), new Array(n).fill(op.nop), op.ret);
+  for (const [n, complete] of [[48, true], [49, false]]) {
+    assert.equal((await collectFieldLabels(program(wide(n)))).complete, complete, `labels ${n}`);
+    assert.equal((await collectStateKeys(program(p => wide(n)(p.saver('save', FILLER))))).complete, complete, `keys ${n}`);
+  }
 });

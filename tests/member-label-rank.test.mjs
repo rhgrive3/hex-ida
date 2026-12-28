@@ -239,14 +239,15 @@ test('REG-MEMBER-COMPOUND: a word that only contains a quantity is another word'
     ['エンドポイント', []], ['チェックポイント', []], ['hit points', ['hp']], ['magic points', ['mp']], ['spell points', ['mp']],
     // Controls: the plain words, alone and inside a phrase.
     ['ライフ', ['hp']], ['ライフを増やす', ['hp']], ['マナ', ['mp']], ['ダイヤ', ['gem']], ['ポイント', ['points']],
-    ['ライフルとライフ', ['hp']], ['skill points', ['points']], ['player hit points', ['hp']], ['mana points', ['mp']]]) assert.deepEqual(ids(q), want, q);
+    ['ライフルとライフ', ['hp']], ['ハードライフ', ['hp']], ['hit  points', ['hp']], ['skill points', ['points']], ['player hit points', ['hp']], ['mana points', ['mp']]]) assert.deepEqual(ids(q), want, q);
   const labels = async (quantity, texts) => {
     const p = new Objects();
     texts.forEach((text, i) => p.show(`show${i}`, text, 0x20 + 4 * i));
     const { index } = await rankProgram(p, quantity);
     return index.labels.get(quantity).map(l => index.texts[l.text]).sort();
   };
-  assert.deepEqual(await labels('hp', ['ライフル', 'ライフサイクル開始', 'ライフ', 'ライフルのライフ']), ['ライフ', 'ライフルのライフ']);
+  assert.deepEqual(await labels('hp', ['ライフル', 'ライフサイクル開始', 'ドライフルーツ', 'ライフ', 'ライフルのライフ', 'シールドライフ']),
+    ['シールドライフ', 'ライフ', 'ライフルのライフ'].sort());
   assert.deepEqual(await labels('mp', ['マナーモード', 'マナ']), ['マナ']);
   assert.deepEqual(await labels('gem', ['ダイヤル', 'ダイヤ']), ['ダイヤ']);
   assert.deepEqual(await labels('time', ['タイムライン', '残り時間']), ['残り時間']);
@@ -349,19 +350,24 @@ test('hex_member_rank rejects a malformed header or size', () => {
 function appOf(extra, textBytes = 0x10000) {
   const p = new Objects();
   for (let i = 0; i < extra; ++i) p.text(`t${String(i).padStart(4, '0')}`);
-  p.show('status', 'coins', 0x40).gain('earn', 0x40).others(3).fn('draw', op.nop, op.ret);
+  return appFor(p.show('status', 'coins', 0x40).gain('earn', 0x40).others(3).fn('draw', op.nop, op.ret), textBytes);
+}
+/** `shift` moves the whole image; its code only uses relative addresses. */
+function appFor(p, textBytes = 0x10000, shift = 0n) {
   const input = p.build(), blob = new Blob([input.codeBytes]);
+  for (const [name, addr] of input.at) input.at.set(name, addr + shift);
+  input.symbols.funcs = input.symbols.funcs.map(f => f + shift);
   const regions = input.regions.map(r => r.exec ? { ...r, size:BigInt(input.codeBytes.length) }
-    : r.cstrings ? { ...r, size:BigInt(textBytes) } : r);
+    : r.cstrings ? { ...r, size:BigInt(textBytes) } : r).map(r => ({ ...r, vmAddr:r.vmAddr + shift }));
   const state = { regions, sliceIndex:0, architecture:'arm64' };
   const symbols = new SymbolIndex({ funcs:[...input.symbols.funcs], regions });
   const app = {
-    symbols, fields:null, program:null, imageBase:0x100000000n, codeRegion:() => regions[0],
+    symbols, fields:null, program:null, imageBase:0x100000000n + shift, codeRegion:() => regions[0],
     store:{ get:key => state[key] ?? null }, ensureShapes:async () => null, ensureRecognition:async () => null,
     analysisQueries:{ snapshot:async () => ({ snapshotId:'synthetic' }), binaryInfo:async () => ({}) },
     backend:{ gen:1, file:{ size:blob.size, slice:(a, b) => blob.slice(a, b) },
       async strings({ regionId, limit, maxBytes }) {
-        const all = regionId === 'str' ? input.strings.map(s => ({ ...s, offset:Number(s.addr - TEXTS), byteLength:s.text.length })) : [];
+        const all = regionId === 'str' ? input.strings.map(s => ({ ...s, addr:s.addr + shift, offset:Number(s.addr - TEXTS), byteLength:s.text.length })) : [];
         return { results:all.slice(0, limit), scannedBytes:maxBytes, capped:all.length > limit, complete:all.length <= limit };
       } },
   };
@@ -391,6 +397,74 @@ test('REG-SMALL-STRING-BATCH: the overview of a large image keeps the bounded fi
   // A question still reads all of it.
   const question = await appOf(10, large).service.investigate(goalFromPreset('money'), {});
   assert.equal(question.context.strings.complete, true);
+});
+
+const PARTIAL = 'state-keys-partial';
+test('REG-MEMBER-CUT: a question with too many labels does not mark the next one', async () => {
+  const p = new Objects().show('vital', 'hp', 0x50).gain('heal', 0x50).fn('draw', op.nop, op.ret);
+  for (let i = 0; i < 4097; ++i) p.show(`shop${i}`, 'gold', 0x40);
+  const { service, input } = appFor(p);
+  const ask = async q => (await service.investigate(compileGoal(q).goal, { budget:{ pinpoint:0 } })).ranked;
+  const first = await ask('体力'), many = await ask('お金'), again = await ask('体力');
+  assert.ok(first.candidates.some(c => c.addr === input.at.get('heal') && c.reasons.some(r => r.code === 'field-label')));
+  assert.ok(!first.notes.includes(PARTIAL));
+  assert.ok(many.notes.includes(PARTIAL), 'the cut itself is reported');
+  assert.deepEqual(again.notes, first.notes);
+  // The overview asks for every purpose at once, and says so too.
+  assert.ok((await service.overview()).report.notes.includes(PARTIAL));
+  assert.deepEqual((await ask('体力')).notes, first.notes);
+});
+
+test('REG-MEMBER-ADDRESS: an image above 2^53 reports that its labels were not read', async () => {
+  const program = () => new Objects().show('status', 'coins', 0x40).gain('earn', 0x40).others(3).fn('draw', op.nop, op.ret);
+  for (const [shift, partial] of [[0n, false], [0xfffffff007004000n - 0x100000000n, true]]) {
+    const { service, input } = appFor(program(), 0x10000, shift);
+    const { ranked } = await service.investigate(compileGoal('コイン').goal, { budget:{ pinpoint:0 } });
+    const found = ranked.candidates.some(c => c.addr === input.at.get('earn') && c.reasons.some(r => r.code === 'field-label'));
+    assert.deepEqual([found, ranked.notes.includes(PARTIAL)], [!partial, partial]);
+    assert.equal((await service.overview()).report.notes.includes(PARTIAL), partial);
+  }
+});
+
+test('an index that lost part of a function is reported by a question and by the overview', async () => {
+  const p = new Objects().show('status', 'coins', 0x40).gain('earn', 0x40).fn('draw', op.nop, op.ret)
+    .gain('wide', ...Array.from({ length:1025 }, (_, i) => 0x100 + 4 * i));
+  const { service } = appFor(p);
+  assert.ok((await service.investigate(compileGoal('コイン').goal, { budget:{ pinpoint:0 } })).ranked.notes.includes(PARTIAL));
+  assert.ok((await service.overview()).report.notes.includes(PARTIAL));
+});
+
+test('a cancelled question stops inside the label index, which still serves the next one', async () => {
+  const { service, input } = appOf(10);
+  const goal = compileGoal('コイン').goal, options = { budget:{ pinpoint:0 } };
+  await service.investigate(goal, options);
+  const index = await service.stateEvidence.labels.value;
+  for (const method of ['rank', 'leads']) {
+    const stop = new AbortController(), own = index[method];
+    let seen = null;
+    index[method] = function (quantities, signal, cut) { seen = signal; stop.abort(); return own.call(this, quantities, signal, cut); };
+    try { await assert.rejects(service.investigate(goal, { ...options, signal:stop.signal }), { name:'AbortError' }); }
+    finally { delete index[method]; }
+    assert.equal(seen?.aborted, true, method);
+  }
+  const { candidates } = await service.investigate(goal, options);
+  assert.ok(candidates.some(c => c.addr === input.at.get('earn') && c.reasons.some(r => r.code === 'field-label')));
+});
+
+test('building the label index can be cancelled while it follows pointers and reads texts', async () => {
+  // Each pass over many texts or calls lets other work run, and looks at the signal then.
+  const p = new Objects().show('status', 'coins', 0x40, PLAYER).gain('earn', 0x40).pass('play', PLAYER, 'earn').fn('draw', op.nop, op.ret);
+  const input = p.build();
+  let checks = 0;
+  const signal = { aborted:false, throwIfAborted() { ++checks; } };
+  assert.ok(await collectFieldLabels({ ...input, signal }));
+  const total = checks;
+  assert.ok(total >= 3, `${total}`);
+  for (let at = 1; at <= total; ++at) {
+    let n = 0;
+    const stop = { aborted:false, throwIfAborted() { if (++n === at) throw new DOMException('stop', 'AbortError'); } };
+    await assert.rejects(collectFieldLabels({ ...input, signal:stop }), { name:'AbortError' }, `check ${at}`);
+  }
 });
 
 test('a manual question ranks the writer of a labelled field, and the engine is optional only there', async () => {

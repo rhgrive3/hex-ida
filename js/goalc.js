@@ -105,7 +105,7 @@ const ENTITY_EXTRA = [
 
 /* 「プレイヤーの経験値」の「プレイヤー」は持ち主であって、探す値ではない。
  * REG-QUALIFIER-OWNER (tests/state-key-rank.test.mjs): 目的語（EXP）と同じ重みに
- * すると、`setUserKey:` のような無関係な名前だけで上位が埋まっていた。目的語が
+ * すると、player や user を含むだけの無関係な名前で上位が埋まっていた。目的語が
  * 分かっているときに限り、持ち主の語は弱い手がかりとして残す。 */
 const OWNER_TERMS = new Set(['player', 'user', 'hero', 'プレイヤー', 'enemy', 'monster', 'mob', '敵']);
 const OWNER_WEIGHT = 0.4;
@@ -128,8 +128,10 @@ const TIME_CONTEXT_RE = new RegExp(TIME_WORDS + String.raw`|残り|制限|停止
   String.raw`|ゲーム|プレイ|バトル|戦闘|ステージ|試合|ラウンド|する|処理|関数|場所|[のをがはにで]` +
   String.raw`|\b(?:remaining|limit|left|up|over|out|stop|freeze|pause|extend|add|infinite|unlimited|game|play|battle|stage|match|round|the|of|is|in|a|to)\b|[\s_\-・、。?？!！]+`, 'gi');
 /* REG-TIME-ELAPSED (tests/state-key-rank.test.mjs): 「処理時間」「プレイ時間」は
- * かかった時間で、0 へ減っていく残り時間ではない。 */
+ * かかった時間で、0 へ減っていく残り時間ではない。ただし「プレイ時間制限」や
+ * `play time left` のように、残り・上限・停止を尋ねていれば残り時間である。 */
 const ELAPSED_RE = /処理時間|プレイ時間|\bplay[\s_-]*time\b/i;
+const RUNS_OUT_RE = /残り|制限|切れ|止[めま]|停止|延長|無限|固定|\b(?:left|limit|remaining|up|over|out|stop|freeze|pause|extend|infinite|unlimited)\b/i;
 const EARLY_END_TERMS = ['finish', 'timeUp', 'timeOver', 'gameOver'];
 
 /* ── 期待するデータフローの形 ───────────────────────────────── */
@@ -272,7 +274,7 @@ export function compileGoal(text, { presetId } = {}) {
   const timeState = !preset && !literal && !entityGoal && !event && !restoresState &&
     (/\s/.test(raw) || !isIdentifierLikeQuery(raw));
   const endless = searchPhrase.replace(EARLY_END_RE, ' ');
-  const aboutTime = timeState && !ELAPSED_RE.test(searchPhrase) && !endless.replace(TIME_CONTEXT_RE, '');
+  const aboutTime = timeState && (!ELAPSED_RE.test(searchPhrase) || RUNS_OUT_RE.test(searchPhrase)) && !endless.replace(TIME_CONTEXT_RE, '');
   const earlyEnd = aboutTime && EARLY_END_RE.test(searchPhrase);
   const countsDown = earlyEnd || (aboutTime && TIME_STATE_RE.test(searchPhrase));
   if (earlyEnd) for (const t of EARLY_END_TERMS) pushTerm(t);

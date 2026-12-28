@@ -459,6 +459,29 @@ test('Bug 1 [P1]: renderFlowTab renders canonical CFG blocks, edges from success
   });
 });
 
+test('REG-STATE-KEY-NOTE: Results says that the stored-value hints of the overview were cut', async () => {
+  const { installHardenedProductUI } = await import('../js/ui/product-hardened.js');
+  const { createAnalysisSnapshot } = await import('../js/analysis/query/snapshot.js');
+  const snapshot = createAnalysisSnapshot({ binaryId:'a' });
+  const show = async (notes) => {
+    let shown = '';
+    await withDom(async (dom) => {
+      const empty = async () => ({ completeness:'complete', value:[], page:{ next:null }, status:{ hasReport:true, notes } });
+      const app = {
+        store:createStore({ fileInfo:{ name:'a.bin' }, regions:[] }), openSample:() => {},
+        analysisQueries:{ snapshot:async () => snapshot, claims:empty, strings:empty },
+      };
+      installHardenedProductUI(app).router.navigate('/results');
+      for (let i = 0; i < 10; ++i) await flushMicrotasks();
+      shown = dom.doc.getElementById('ui-route-host').textContent;
+    });
+    return shown;
+  };
+  const note = /保存値からの手がかりは一部のみ|Stored-value hints are partial/;
+  assert.match(await show(['state-keys-partial']), note);
+  assert.doesNotMatch(await show([]), note);
+});
+
 // ---------------------------------------------------------------------------
 // Bug 2 [P2]: product-base.js & product-hardened.js noFileActions unregistered file.open
 // ---------------------------------------------------------------------------

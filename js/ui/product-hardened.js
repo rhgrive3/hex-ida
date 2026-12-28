@@ -1,6 +1,6 @@
 import { prettyName } from '../rtti.js';
 import { findingCodeSite } from './finding-site.js';
-import { groupReportRows, reportPreset, reportSections, structuralReason } from './auto-report-view.js';
+import { groupReportRows, reportPreset, reportSections, storedValueNote, structuralReason } from './auto-report-view.js';
 import { missingText, proofText, reasonText as candidateReason } from '../narrate.js';
 import { regionContainingAddress } from '../binary/region-lookup.js';
 import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget, openAddressInPseudocode, requiresAssemblyView } from './product.js';
@@ -109,7 +109,9 @@ export async function loadCanonicalClaims(queries, snapshot, detailId = null, op
     }
     const next = page.next;
     if (next === null) {
-      return { value, completeness, hasReport:result.status?.hasReport === true, unexamined:result.status?.unexamined ?? 0 };
+      const notes = result.status?.notes;
+      return { value, completeness, hasReport:result.status?.hasReport === true, unexamined:result.status?.unexamined ?? 0,
+        ...(notes?.length ? { notes } : null) };
     }
     const expectedNext = offset + rows.length;
     if (!Number.isSafeInteger(next) || next <= offset || next !== expectedNext) {
@@ -815,6 +817,9 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       const partialNote = result.unexamined > 0
         ? text(`未調査の項目が${result.unexamined}件あります。`, `${result.unexamined} goals were not examined.`)
         : text('解析結果は一部のみです。', 'These results are partial.');
+      // REG-STATE-KEY-NOTE: a finished overview closes its sheet, so say it here.
+      const stored = storedValueNote(result.notes);
+      const storedNote = stored ? h('p', 'ui-partial-note', stored) : null;
       if (!claims.length) {
         const run = uiButton(result.hasReport ? text('再解析', 'Run again') : text('自動解析を実行する', 'Run automatic analysis'),
           { cls:'ui-primary-action', onClick:() => runAutomaticAnalysis(app, router) });
@@ -826,7 +831,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         } else if (result.hasReport) {
           host.replaceChildren(emptyState(text('該当する結果はありません', 'No matches'),
             text('別の名前や数値を検索できます。', 'Try a different name or value.'),
-            uiButton(text('調べる', 'Investigate'), { cls:'ui-primary-action', onClick:() => router.navigate('/investigate') })), index.root);
+            uiButton(text('調べる', 'Investigate'), { cls:'ui-primary-action', onClick:() => router.navigate('/investigate') })), ...(storedNote ? [storedNote] : []), index.root);
         } else {
           host.replaceChildren(emptyState(
             text('目的別の解析', 'Goal analysis'),
@@ -970,6 +975,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         });
         host.append(more);
       }
+      if (storedNote) host.append(storedNote);
       host.append(index.root);
     } catch (error) {
       if (!disposed && !signal?.aborted) {

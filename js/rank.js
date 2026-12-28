@@ -1804,8 +1804,11 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
 const LABEL_POINTS = 55; // kPoints in member_rank.cpp
 
 // Evidence from fields and timers, for functions without any name or text.
-// Weights come from the engine (state_key_rank.cpp); only the goal match is
-// applied here, exactly as the automatic path does in auto_rank_score.cpp.
+// The engine weighs keys, labels and forms (state_key_rank.cpp, member_rank.cpp).
+// Matching them to the goal, and the points for timers, are applied here: this
+// is the manual search only, where the goal is free text and the region is
+// chosen by the user. Each is one step per row that the engine returned. The
+// automatic path does its matching in auto_rank_score.cpp and takes no timers.
 function addStateEvidence({ goal, stateKeys, countdowns, fieldLabels, valueForms, region, candidate, byAddr, addReason }) {
   const inside = (addr) => region.lo == null || (addr >= region.lo && addr < region.hi);
   const best = new Map();
