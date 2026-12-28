@@ -1945,3 +1945,28 @@ test('REG-TREE-KEYS-ONLY: private folder keys need neither a group packet nor ro
   assert.ok(getWasmCallCount('auto_structure.28') > before);
   assert.deepEqual([...sorted], [0n, 1n, base, base]);
 });
+
+test('REG-RTTI-SLOT-NAME: distinguish virtual slots in JS and WASM without borrowing another owner’s slot', () => {
+  const owner = 'Game::System::Coin::Abstruct';
+  const ref = (slotIndex, extra = {}) => ({ primaryOwner: owner, slotIndex, isShared: false, ...extra });
+  const byFunction = new Map([
+    [base, ref(9)], [base + 1n, ref(0)], [base + 2n, ref(9, { primaryOwner: 'Game::System::Coin::Default' })],
+    [base + 3n, ref(9, { isShared: true })], [base + 4n, ref(-1)], [base + 5n, ref(Number.MAX_SAFE_INTEGER + 1)],
+    [base + 6n, ref(9, { isShared: undefined })],
+  ]);
+  const input = { cxxRtti: { byFunction } };
+  const names = checkNames(input).byFunction;
+  assert.equal(names.get(base).naming.nameEn, 'Coin_Abstruct_vfunc_9');
+  assert.equal(names.get(base).naming.labelJa, 'コイン（Coin::Abstruct）の仮想関数 #9');
+  assert.equal(names.get(base).naming.confidence, 'medium');
+  assert.ok(names.get(base).naming.reasons.some(r => r.includes('vtable') && r.includes('9')));
+  assert.equal(names.get(base + 1n).naming.nameEn, 'Coin_Abstruct_vfunc_0');
+  assert.equal(names.get(base + 2n).naming.nameEn, 'Coin_Default_vfunc_9');
+  for (let i = 3n; i <= 6n; i++) assert.equal(names.get(base + i).naming.nameEn, 'processCoin');
+
+  const methodsByFn = new Map([[base, { className: 'Other::Owner', language: 'cpp', isShared: false }]]);
+  const mixed = checkNames({ ...input, unifiedMetadata: { methodsByFn } });
+  assert.equal(mixed.byFunction.get(base).naming.nameEn, 'processOwner');
+  const direct = checkNames({ ...input, stringsByFunc: new Map([[base, ['verify', 'save']]]) });
+  assert.equal(direct.byFunction.get(base).naming.nameEn, 'verifyAndSaveCoin');
+});

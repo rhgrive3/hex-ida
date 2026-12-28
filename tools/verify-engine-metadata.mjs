@@ -104,6 +104,22 @@ if (process.argv[3]) {
   for (const match of bytes.toString('latin1').matchAll(/[ -~]{5,}/g)) {
     if (match[0].includes('cocos2d')) strings.push(match[0]);
   }
+  // Exercise the real owner and slot, with no action strings supplied.
+  const { buildSemanticNames } = await import('../js/analysis/semantic-namer.js');
+  const cards = buildSemanticNames({ cxxRtti: rtti }).byFunction;
+  const coinNames = new Map();
+  for (const cls of rtti.classes) {
+    if (!/^Game::System::Coin::(Abstruct|Default|CountOnly)$/.test(cls.className)) continue;
+    for (const { fnVa } of cls.methods) {
+      const card = cards.get(fnVa);
+      if (card?.ownerClass?.startsWith('Game::System::Coin::')) coinNames.set(fnVa, card.naming.nameEn);
+    }
+  }
+  assert.equal(coinNames.get(0x1001a5384n), 'Coin_Abstruct_vfunc_9');
+  assert.equal(coinNames.size, 22);
+  assert.equal(new Set(coinNames.values()).size, coinNames.size);
+  console.log('bainary-test Coin', coinNames.size, 'distinct virtual function labels');
+
   const report = inferCocos2d(rtti.classes, strings);
   assert.equal(report.version, '2.2.6');
   assert.deepEqual(report.paths, ['2.2.6']);
