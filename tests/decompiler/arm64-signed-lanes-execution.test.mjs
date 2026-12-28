@@ -255,3 +255,30 @@ for (const optimized of [false, true]) test('scalar FMOV bits shared by a vector
     }
   }finally{fs.rmSync(dir,{force:true,recursive:true});}
 });
+
+// Exact scalar literals may be read as a number and as packed lane bits.
+for (const optimized of [false, true]) test('vector reads of a scalar FMOV immediate use its IEEE bits, optimize='+optimized, () => {
+  const functions=[], checks=[];
+  for (const bits of [32,64]) for (const literal of [1.5,-2.5]) {
+    const name='immediate_'+bits+'_'+(literal<0?'n':'p'), reg=bits===32?'s7':'d7';
+    const source=render(name,'fmov '+reg+',#'+literal+'\nneg v5.2s,v7.2s\nstr d5,[x1,#24]\nstr '+reg+',[x1,#16]\n'
+      +'fcmp '+reg+',#0.0\ncset x0,gt\nret',optimized);
+    functions.push(source.replace(/\bhex_struct_a2\b/g,name+'_out'));
+    const view=new DataView(new ArrayBuffer(8));
+    if(bits===32) view.setFloat32(0,literal,true); else view.setFloat64(0,literal,true);
+    const raw=view.getBigUint64(0,true), neg=BigInt.asUintN(32,-raw)|(BigInt.asUintN(32,-(raw>>32n))<<32n);
+    const expected=bits===32 ? 0xbadcafe000000000n|raw : raw;
+    checks.push('{uint64_t out[4]={0,0,0xbadcafe000000000ULL,0}; if ('+name+'(0,(uintptr_t)out)!='+Number(literal>0)
+      +' || out[2]!=0x'+expected.toString(16)+'ULL || out[3]!=0x'+neg.toString(16)+'ULL) return 1;}');
+  }
+  assert.ok(cc,'A C compiler is required to compare emitted memory contents');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hex-fmov-imm-'));
+  try{
+    const exe=path.join(dir,'check'), program=functions.join('\n')+'\nint main(void){\n'+checks.join('\n')+'\nreturn 0;}\n';
+    for(const level of ['-O0','-O2']){
+      const build=spawnSync(cc,['-std=gnu11',level,'-fno-strict-aliasing','-Werror=implicit-function-declaration','-x','c','-o',exe,'-'],{input:program,encoding:'utf8'});
+      assert.equal(build.status,0,build.stderr);
+      assert.equal(spawnSync(exe,[],{timeout:3000}).status,0);
+    }
+  }finally{fs.rmSync(dir,{force:true,recursive:true});}
+});

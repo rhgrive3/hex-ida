@@ -907,14 +907,18 @@ function markVectorBitMemory(instructions) {
     if (vectorOperation(inst)) {
       for (const [index, arg] of inst.args.entries()) {
         const source = producer(arg.value);
-        const moved = source?.extra?.scalarFpBitcopy === 'toFloat';
-        if (!moved && (source?.op !== V1_OP.LOAD || source.dst?.machineType?.kind !== 'bitvector')) continue;
+        // #10223: NEG lanes after FMOV Dn,#1.5 consumes IEEE bits, not integer 1.
+        // The typed finite constant was issued by the exact scalar bitcopy producer.
+        const literal = source?.op === V1_OP.CONST && source.extra?.compatSource === 'exact-arm64-fp-bitcopy-const'
+          && source.extra.constKind === 'float' && Number.isFinite(source.extra.float);
+        const scalar = source?.extra?.scalarFpBitcopy === 'toFloat' || literal;
+        if (!scalar && (source?.op !== V1_OP.LOAD || source.dst?.machineType?.kind !== 'bitvector')) continue;
         // Keep the original FMOV value for scalar stores, returns and all other
         // users. Only this vector operand needs its integer representation.
-        if ((moved || fpSources.has(source)) && [32, 64].includes(source.dst.bits)) {
-          if (moved) { source.extra.scalarVectorView = true; hasMovedVector = true; }
+        if ((scalar || fpSources.has(source)) && [32, 64].includes(source.dst.bits)) {
+          if (scalar) { source.extra.scalarVectorView = true; hasMovedVector = true; }
           (inst.extra.vectorFloatInputs ??= [0, 0])[index] = source.dst.bits;
-        } else if (!moved) mark(source);
+        } else if (!scalar) mark(source);
       }
     }
   }
