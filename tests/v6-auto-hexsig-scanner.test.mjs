@@ -310,7 +310,7 @@ describe('v6-auto-hexsig-scanner (Track 2)', () => {
     const index = new HexSigIndex();
     const manifest = {
       packs: [
-        { packId: 'pack-a', arch: 'arm64', libId: 1, libName: 'Lib A' },
+        { packId: 'pack-a', arch: 'arm64', format: 'macho', libId: 1, libName: 'Lib A' },
       ],
     };
 
@@ -332,7 +332,7 @@ describe('v6-auto-hexsig-scanner (Track 2)', () => {
     });
 
     const out = await scanner.run({
-      binaryMeta: { arch: 'arm64' },
+      binaryMeta: { arch: 'arm64', format: 'macho' },
       functions: [{ vaHex: '0x1000', name: 'sub_1000', size: 64 }],
       readFunctionBytes: async () => makePatternBytes(1),
     });
@@ -405,8 +405,8 @@ describe('v6-auto-hexsig-scanner (Track 2)', () => {
     const index = new HexSigIndex();
     const manifest = {
       packs: [
-        { packId: 'big-pack-1', arch: 'x86_64', libId: 1, libName: 'Big Pack 1' },
-        { packId: 'big-pack-2', arch: 'x86_64', libId: 2, libName: 'Big Pack 2' },
+        { packId: 'big-pack-1', arch: 'x86_64', format: 'elf', platforms:['linux'], libId: 1, libName: 'Big Pack 1' },
+        { packId: 'big-pack-2', arch: 'x86_64', format: 'elf', platforms:['linux'], libId: 2, libName: 'Big Pack 2' },
       ],
     };
 
@@ -466,7 +466,7 @@ describe('v6-auto-hexsig-scanner (Track 2)', () => {
     ]);
 
     const out = await scanner.run({
-      binaryMeta: { arch: 'amd64' },
+      binaryMeta: { arch: 'amd64', format:'elf', platform:'linux' },
       functions: [
         { vaHex: '0x1000', name: 'sub_1000', size: 64 },
         { vaHex: '0x2000', name: 'sub_2000', size: 64 },
@@ -501,14 +501,14 @@ describe('v6-auto-hexsig-scanner (Track 2)', () => {
     const scanner2 = createHexSigAutoScanner({
       hexSigIndex: emptyIdx2,
       hubLoader: {
-        manifest: { packs: [{ packId: 'offline-pack', arch: 'arm64', libId: 1 }] },
+        manifest: { packs: [{ packId: 'offline-pack', arch: 'arm64', format: 'macho', libId: 1 }] },
         async loadPack() {
           throw new Error('network_unreachable');
         },
       },
     });
     const res2 = await scanner2.run({
-      binaryMeta: { arch: 'arm64' },
+      binaryMeta: { arch: 'arm64', format: 'macho' },
       functions: [{ vaHex: '0x1000', name: 'sub_1000', size: 64 }],
       readFunctionBytes: async () => makePatternBytes(1),
     });
@@ -523,7 +523,7 @@ describe('v6-auto-hexsig-scanner (Track 2)', () => {
     const scannerAbort = createHexSigAutoScanner({
       hexSigIndex: new HexSigIndex(),
       hubLoader: {
-        manifest: { packs: [{ packId: 'p1', arch: 'arm64', libId: 1 }] },
+        manifest: { packs: [{ packId: 'p1', arch: 'arm64', format: 'macho', libId: 1 }] },
         async loadPack() {
           ac.abort();
           return { meta: { packId: 'p1', libId: 1 }, rawBytes: new Uint8Array(0), decoded: { entries: [] } };
@@ -532,7 +532,7 @@ describe('v6-auto-hexsig-scanner (Track 2)', () => {
       mountPack: () => { mountCalled++; },
     });
     const rAbort = await scannerAbort.run({
-      binaryMeta: { arch: 'arm64' },
+      binaryMeta: { arch: 'arm64', format: 'macho' },
       functions: [{ vaHex: '0x1000', name: 'sub_1000', size: 64 }],
       readFunctionBytes: async () => makePatternBytes(1),
       signal: ac.signal,
@@ -548,7 +548,7 @@ describe('v6-auto-hexsig-scanner (Track 2)', () => {
       maxBudgetMs: 100,
       nowFn: () => now,
       hubLoader: {
-        manifest: { packs: [{ packId: 'p1', arch: 'arm64', libId: 1 }] },
+        manifest: { packs: [{ packId: 'p1', arch: 'arm64', format: 'macho', libId: 1 }] },
         async loadPack() {
           now = 150;
           return { meta: { packId: 'p1', libId: 1 }, rawBytes: new Uint8Array(0), decoded: { entries: [] } };
@@ -557,7 +557,7 @@ describe('v6-auto-hexsig-scanner (Track 2)', () => {
       mountPack: () => { mountCalledBudget++; },
     });
     const rBudget = await scannerBudget.run({
-      binaryMeta: { arch: 'arm64' },
+      binaryMeta: { arch: 'arm64', format: 'macho' },
       functions: [{ vaHex: '0x1000', name: 'sub_1000', size: 64 }],
       readFunctionBytes: async () => makePatternBytes(1),
     });

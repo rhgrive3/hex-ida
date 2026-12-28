@@ -40,7 +40,9 @@ const programs = [
     reference: n => { let a = n, b = 84; while (b) [a, b] = [b, a % b]; return a; },
   },
 ];
-const compiler = ['cc', 'gcc', 'clang'].find(candidate => spawnSync(candidate, ['--version']).status === 0);
+// CC names an executable, not shell syntax. A broken explicit override must not be masked.
+const compiler = (process.env.CC ? [process.env.CC] : ['cc', 'gcc', 'clang'])
+  .find(bin => spawnSync(bin, ['--version'], {timeout: 2000}).status === 0);
 for (const phase8Optimize of [false, true]) test('edge copies preserve ordinary CFG results, optimize=' + phase8Optimize, () => {
   const functions = [];
   for (const { name, assembly } of programs) {
@@ -52,7 +54,7 @@ for (const phase8Optimize of [false, true]) test('edge copies preserve ordinary 
     assert.match(result.pseudocode, /\b(?:local_)?phi_\d+\b\s*=/);
     functions.push(result.pseudocode);
   }
-  if (!compiler) return;
+  assert.ok(compiler, 'A working host C compiler (CC, cc, gcc, or clang) is required for these fixtures');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-phi-execution-'));
   try {
     const source = functions.join('\n') + '\nint main(void) {\n' +
@@ -113,7 +115,8 @@ test('optimized merges retain proven local copies beside an opaque branch', () =
   assert.ok(assigned, deferred.pseudocode);
   assert.match(deferred.pseudocode, new RegExp('return\\s+' + assigned[1] + '\\b'));
   assert.doesNotMatch(deferred.pseudocode, /\b__hex_unresolved_merge\(\d+\)/);
-  if (compiler) {
+  assert.ok(compiler, 'A working host C compiler (CC, cc, gcc, or clang) is required for these fixtures');
+  {
     const syntax = spawnSync(compiler, ['-std=gnu11', '-Werror=implicit-function-declaration', '-fsyntax-only', '-x', 'c', '-'],
       { input:deferred.pseudocode, encoding:'utf8' });
     assert.equal(syntax.status, 0, syntax.stderr);
@@ -141,7 +144,7 @@ test('optimized merges retain proven local copies beside an opaque branch', () =
   assert.match(uncertain.pseudocode, /\b__hex_unresolved_merge\s*\(__HEX_ANY_ARGS\);/);
 
   assert.match(uncertain.warnings.join('\n'), /has no executable definition/);
-  if (compiler) {
+  {
     const syntax = spawnSync(compiler, ['-std=gnu11', '-Werror=implicit-function-declaration', '-fsyntax-only', '-x', 'c', '-'],
       { input:uncertain.pseudocode, encoding:'utf8' });
     assert.equal(syntax.status, 0, syntax.stderr);

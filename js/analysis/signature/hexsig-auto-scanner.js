@@ -909,8 +909,18 @@ export function createHexSigAutoScanner({
               };
             }
 
+            // A catalog hit must keep its target metadata at publication time,
+            // including when another scan reuses the same index for a new input.
+            const meta = loaded?.meta ?? pack;
+            const entries = loaded?.decoded?.entries;
+            if (meta.packId !== pack.packId || hexSigTargetScore(meta, binaryMeta) < 0
+                || (entries?.length && (!Number.isSafeInteger(meta.libId) || meta.libId < 0
+                  || meta.libId >= 0xffff || entries.some(entry => entry.libId !== meta.libId)))) {
+              errors.push({packId:pack.packId, reason:'incompatible_catalog_metadata'});
+              continue;
+            }
             if (typeof mountPack === 'function') {
-              const mRes = await mountPack(loaded);
+              const mRes = await mountPack(loaded?.meta ? loaded : { ...loaded, meta });
               if (signal?.aborted) {
                 safeInvokeCallback(onProgress, {
                   phase: 'hexsig',
@@ -936,7 +946,6 @@ export function createHexSigAutoScanner({
                 mountedSet.add(pack.packId);
               }
             } else {
-              const meta = loaded?.meta || pack;
               const decoded = loaded?.decoded;
               if (
                 meta
@@ -952,6 +961,7 @@ export function createHexSigAutoScanner({
                   kind: meta.libKind,
                   libName: meta.libName,
                   format: meta.format, platforms: meta.platforms, sourceSig: meta.sourceSig,
+                  autoMounted: true,
                 };
               }
               if (decoded && Array.isArray(decoded.entries) && typeof hexSigIndex.addEntry === 'function') {
@@ -991,7 +1001,7 @@ export function createHexSigAutoScanner({
       const excludedLibIds = new Set();
       if (Array.isArray(hexSigIndex.libs)) {
         hexSigIndex.libs.forEach((lib, id) => {
-          if (lib && hexSigTargetScore(lib, binaryMeta, { explicitImport:true }) < 0) excludedLibIds.add(id);
+          if (lib && hexSigTargetScore(lib, binaryMeta, { explicitImport:lib.autoMounted !== true }) < 0) excludedLibIds.add(id);
         });
       }
 

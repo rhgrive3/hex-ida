@@ -1003,7 +1003,7 @@ export class V6Workbench {
     return loader;
   }
 
-  mountHexSigPack(packBytes, meta = {}) {
+  mountHexSigPack(packBytes, meta = {}, { autoMounted = false } = {}) {
     const inputBytes = toUint8Array(packBytes);
     if (!inputBytes || inputBytes.length === 0) {
       return { ok: false, reason: 'invalid_pack_bytes', entryCount: 0, wasmMounted: false };
@@ -1046,7 +1046,7 @@ export class V6Workbench {
         vendor: meta.vendor || '',
         kind: meta.libKind ?? meta.kind ?? 0,
         libName: meta.libName || packId,
-        format: meta.format, platforms: meta.platforms, sourceSig: meta.sourceSig,
+        format: meta.format, platforms: meta.platforms, sourceSig: meta.sourceSig, autoMounted,
       };
     }
 
@@ -3749,7 +3749,7 @@ export class V6Workbench {
         const scanner = createHexSigAutoScanner({
           hexSigIndex: this.hexsigIndex,
           hubLoader,
-          mountPack: (loaded) => this.mountHexSigPack(loaded.rawBytes, loaded.meta),
+          mountPack: (loaded) => this.mountHexSigPack(loaded.rawBytes, loaded.meta, { autoMounted:true }),
           isPackMounted: (packId) => this._mountedHexSigPacks.has(packId),
           extractQuery: cfg.hexsigExtractQuery || null,
           getFunctionAnchors,

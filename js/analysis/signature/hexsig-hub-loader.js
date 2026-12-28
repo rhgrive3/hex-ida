@@ -507,6 +507,7 @@ export function createHexSigHubLoader({ manifest, baseUrl = '', fetchBytes = nul
             kind: meta.libKind,
             libName: meta.libName,
             format: meta.format, platforms: meta.platforms, sourceSig: meta.sourceSig,
+            autoMounted: packIds == null,
           };
           for (const e of decoded.entries) {
             entries.push(e);
@@ -573,6 +574,7 @@ export function hexSigTargetScore(pack, target, { explicitImport = false } = {})
   const normPlat = normalizeSignaturePlatform(target?.platform);
   const legacy = LEGACY_CATALOG_TARGETS.get(pack?.sourceSig) || LEGACY_CATALOG_TARGETS.get(pack?.packId);
   const pFmt = normalizeSignatureFormat(pack?.format || legacy?.format);
+  if (!explicitImport && !normFmt) return -1;
   if (normFmt && pFmt !== normFmt && !(explicitImport && !pFmt)) return -1;
   const pPlats = Array.isArray(pack?.platforms)
     ? pack.platforms.map(normalizeSignaturePlatform)
@@ -580,7 +582,7 @@ export function hexSigTargetScore(pack, target, { explicitImport = false } = {})
   // apple and sysv are generic labels emitted by Mach-O and ELF parsers;
   // neither proves a specific OS. Format filtering still applies.
   const genericPlatform = ['apple', 'darwin', 'sysv', 'unknown'].includes(normPlat);
-  if (normPlat && !genericPlatform && pPlats.length && !pPlats.includes(normPlat)) return -1;
+  if (normPlat && !genericPlatform && (!explicitImport || pPlats.length) && !pPlats.includes(normPlat)) return -1;
   return 100 + (normFmt && pFmt === normFmt ? 200 : 0)
     + (normPlat && pPlats.includes(normPlat) ? 150 : 0);
 }

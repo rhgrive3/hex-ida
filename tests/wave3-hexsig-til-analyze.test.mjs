@@ -333,16 +333,16 @@ test('hexsig-auto-scanner: safeMask64, byArch narrowing, fingerprint deep merge,
     hubLoader: {
       manifest: {
         packs: [
-          { packId: 'bad-libid', arch: 'arm64', platform: 'ios', format: 'macho' },
-          { packId: 'good-libid', arch: 'arm64', platform: 'ios', format: 'macho' },
+          { packId: 'bad-libid', arch: 'arm64', platforms: ['ios'], format: 'macho' },
+          { packId: 'good-libid', arch: 'arm64', platforms: ['ios'], format: 'macho' },
         ],
       },
       async loadPack(packId, opts) {
         hubCalls.push({ packId, signal: opts?.signal });
         if (packId === 'bad-libid') {
-          return { meta: { packId, libId: 0xffff, libName: 'bad' }, decoded: { entries: [] } };
+          return { meta: { packId, format:'macho', platforms:['ios'], libId: 0xffff, libName: 'bad' }, decoded: { entries: [] } };
         }
-        return { meta: { packId, libId: 1, libName: 'good' }, decoded: { entries: [] } };
+        return { meta: { packId, format:'macho', platforms:['ios'], libId: 1, libName: 'good' }, decoded: { entries: [] } };
       },
     },
   });

@@ -27,10 +27,11 @@ test('format and OS compatibility, before ranking and pack limit', () => {
   assert.deepEqual(select({packs:[{packId:'ios-arm64-macho', arch:'arm64'}, {packId:'device', arch:'arm64', format:'macho', platforms:['ios']}]},
     {arch:'arm64', format:'macho', platform:'iOS Simulator'}).map(p => p.packId), ['ios-arm64-macho']);
   assert.deepEqual(ids('macho','apple'), ['apple','mac']);
-  assert.deepEqual(ids('elf','android'), ['legacy-android','pretends-to-be-apple','elf-generic']);
-  assert.deepEqual(ids('elf','FreeBSD'), ['freebsd','elf-generic']);
+  assert.deepEqual(ids('elf','android'), ['legacy-android','pretends-to-be-apple']);
+  assert.deepEqual(ids('elf','FreeBSD'), ['freebsd']);
   assert.deepEqual(ids('pe','windows'), []);
-  assert.ok(ids('','').includes('untyped'), 'legacy architecture-only caller remains supported');
+  assert.deepEqual(ids('',''), [], 'architecture alone does not establish a file format');
+  assert.ok(ids('elf','sysv').includes('elf-generic'), 'a generic target requires only the format');
 });
 test('real provider/scanner never loads the incompatible pack when the active slice only supplies OS', async () => {
   const file = {formatId:'macho',format:'Mach-O 64-bit'};
@@ -62,5 +63,41 @@ test('historical mounted incompatible matches cannot publish names in either eng
       assert.equal(res.scanned, 1);
       assert.equal(res.named, expected, engine + JSON.stringify(source));
     }
+  }
+});
+
+test('hub applicability is still enforced on a fresh scanner sharing the mounted index', async () => {
+  const meta = {packId:'test-catalog', libId:0, arch:'arm64', format:'macho', platforms:[]};
+  const libs = [], loads = [];
+  const index = { entries:[{}], libs, match:() => ({engine:'js', matched:true,
+    verdict:HEXSIG_VERDICT.AUTO_NAME, symbolName:'fixture_label', libId:0, score1:950, margin:100}) };
+  const options = (format,platform) => ({ binaryMeta:{arch:'arm64',format,platform},
+    functions:[{vaHex:'0x1000',name:'sub_1000',size:32}], readFunctionBytes:async () => new Uint8Array(32).fill(128) });
+  const scanner = createHexSigAutoScanner({hexSigIndex:index, hubLoader:{manifest:{packs:[meta]},
+    loadPack:async id => { loads.push(id);return {meta,decoded:{entries:[]}}; }}});
+  // No binary format means even an otherwise matching catalog must not be loaded.
+  await scanner.run({...options('', 'apple'),functions:[]});
+  assert.deepEqual(loads, []);
+  assert.equal((await scanner.run(options('macho', 'apple'))).named, 1);
+  assert.deepEqual(loads, [meta.packId]);
+  const refine = createHexSigAutoScanner({hexSigIndex:index,maxPacks:0});
+  assert.equal((await refine.run(options('macho', 'ios'))).named, 0);
+  assert.equal((await refine.run(options('', 'apple'))).named, 0);
+  assert.equal((await refine.run(options('macho', 'apple'))).named, 1);
+});
+
+test('incompatible loaded metadata and unidentifiable catalog entries never reach the mount callback', async () => {
+  const pack = {packId:'test-catalog', libId:1, arch:'arm64', format:'macho', platforms:['ios']};
+  for (const [loadedMeta, entry, expected] of [
+    [{...pack,platforms:[]}, {libId:1}, 0], [{...pack,format:undefined}, {libId:1}, 0],
+    [{...pack,libId:undefined}, {libId:1}, 0], [pack, {libId:2}, 0], [pack, {libId:1}, 1],
+  ]) {
+    let mounts = 0;
+    const scanner = createHexSigAutoScanner({hexSigIndex:{entries:[],libs:[],match:() => null},
+      hubLoader:{manifest:{packs:[pack]},loadPack:async () => ({meta:loadedMeta, decoded:{entries:[entry]}})},
+      mountPack:async () => { mounts++; return {ok:true}; }});
+    const res = await scanner.run({binaryMeta:{arch:'arm64',format:'macho',platform:'ios'},functions:[]});
+    assert.equal(mounts,expected);
+    assert.equal(res.errors.some(e => e.reason === 'incompatible_catalog_metadata'), !expected);
   }
 });

@@ -12,7 +12,9 @@ import {analyzeDecodedSemanticFunction} from '../../js/analysis/semantic-functio
 import {projectSemanticIrV2ToLegacyV1} from '../../js/semantics/compat/semantic-ir-v2-to-v1.js';
 import {decompileEntry,modelFromAssembly} from '../../tools/validation/phase8/decompile-corpus.mjs';
 
-const cc = ['cc','gcc','clang'].find(c => spawnSync(c,['--version']).status === 0);
+// CC names an executable, not shell syntax. A broken explicit override must not be masked.
+const cc = (process.env.CC ? [process.env.CC] : ['cc', 'gcc', 'clang'])
+  .find(bin => spawnSync(bin, ['--version'], {timeout: 2000}).status === 0);
 const vectors = [0n, 1n, -1n, 0x80000000800000808000800080808080n,
   0x7fffffff8000000180017fff0180ff7fn, 0x010203041122334499aabbccdeadbeefn];
 function render(name, assembly, phase8Optimize) {
@@ -70,7 +72,7 @@ for (const phase8Optimize of [false,true]) test('lane NEG/SMOV computed from act
         +' if ((uint64_t)'+name+'((uintptr_t)&vector) != '+u64(want)+') return 2; }');
     }
   }
-  if (!cc) return;
+  assert.ok(cc, 'A working host C compiler (CC, cc, gcc, or clang) is required for these fixtures');
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hex-signed-lanes-'));
   try {
     const exe=path.join(dir,'check');
@@ -194,7 +196,7 @@ for (const phase8Optimize of [false,true]) test('lane operations on a loaded D r
     const want=BigInt.asUintN(32,-BigInt.asUintN(32,bits))|(BigInt.asUintN(32,-(bits>>32n))<<32n);
     checks.push('if ((uint64_t)moved_d(0x'+bits.toString(16)+'ULL) != 0x'+want.toString(16)+'ULL) return 2;');
   }
-  if (!cc) return;
+  assert.ok(cc, 'A working host C compiler (CC, cc, gcc, or clang) is required for these fixtures');
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hex-loaded-d-'));
   try {
     const exe=path.join(dir,'check'), program=functions.join('\n')+'\nint main(void){\n'+checks.join('\n')+'\nreturn 0;}\n';
