@@ -342,6 +342,7 @@ function genericNaming(subject, confidence, reasons) {
 // REG-BODY-ACTION (tests/wasm-auto-tree.test.mjs). A load from a Coin
 // object establishes a field read, not which field represents the balance.
 const BODY_LABELS = new Map([
+  ['condition-check', ['check', 'Conditions', '複数条件の確認']],
   ['getter', ['get', 'Field', 'フィールド取得', 'フィールドを読み出して返す']],
   ['setter', ['set', 'Field', 'フィールド設定', 'フィールドに書き込む']],
   ['field-add', ['addTo', 'Field', 'フィールド加算', '同じフィールドに引数を加算して書き戻す']],
@@ -354,10 +355,10 @@ const BODY_LABELS = new Map([
 // processCoin label used to collapse every slot on Coin::Abstruct.
 // Format the resolved slot on the individual card, never on the shared
 // owner template. Preserve direct action evidence and confidence.
-function displayVirtualName(naming, owner, slot, kind) {
+function displayVirtualName(naming, owner, slot, summary) {
   if (!Number.isSafeInteger(slot) || slot < 0) return naming;
   const subject = namingSubjects.get(naming);
-  const body = BODY_LABELS.get(kind);
+  const body = BODY_LABELS.get(summary?.kind);
   if (!subject || (!body && !subject.generic)) return naming;
   if (subject.owner !== owner) {
     const parts = splitTopLevelNamespace(owner).slice(-2).map(stripTemplateArgs);
@@ -374,7 +375,8 @@ function displayVirtualName(naming, owner, slot, kind) {
   }
   if (!subject.id) return naming;
   if (body) {
-    const [verb, noun, action, reason] = body;
+    const [verb, noun, action, description] = body;
+    const reason = description ?? `${summary.predicates}個の判定関数の戻り値で分岐し、${summary.sites}か所で同じ関数の呼び出しを制御`;
     const qualifier = subject.qualifier ? `_${subject.qualifier}` : '';
     const stem = noun === null ? `${verb}_${subject.id}` : `${verb}${subject.target}${noun}${qualifier}`;
     return {
@@ -400,7 +402,7 @@ class SemanticCard {
     this.slotIndex = slotIndex;
     this.evidence = evidence;
     this.naming = ownerClass && ownerClass === slotOwner
-      ? displayVirtualName(naming, ownerClass, slotIndex, bodies?.get(addr)?.kind) : naming;
+      ? displayVirtualName(naming, ownerClass, slotIndex, bodies?.get(addr)) : naming;
   }
 }
 
@@ -1489,7 +1491,10 @@ export function* buildSemanticNamesSteps(opts = {}) {
 
   const virtualTree = o.virtualTree && typeof o.virtualTree === 'object' ? o.virtualTree : null;
   const tiny = o.tinyFunctions?.byAddress ?? virtualTree?.tinyFunctions?.byAddress;
-  const bodies = tiny instanceof Map ? tiny : null;
+  const shortBodies = tiny instanceof Map ? tiny : null;
+  const flows = o.conditionFlows;
+  const bodies = flows instanceof Map && flows.size
+    ? { get: va => shortBodies?.get(va) ?? flows.get(va) } : shortBodies;
   const unifiedMetadata = o.unifiedMetadata && typeof o.unifiedMetadata === 'object' ? o.unifiedMetadata : null;
   const cxxRtti = o.cxxRtti && typeof o.cxxRtti === 'object' ? o.cxxRtti : null;
   const xrefLinks = o.xrefLinks && typeof o.xrefLinks === 'object' ? o.xrefLinks : null;

@@ -623,3 +623,24 @@ it('REG-BODY-ACTION: require same-field, same-width ARM64 argument updates in bo
     assert.equal(counts.otherTiny, cases.length);
   }
 });
+
+it('REG-CONDITION-FLOW: reject truncated code, invalid extents and unsorted predicate tables', async () => {
+  const { getHexEngineExports } = await import('../js/core/hex-engine-wasm.js');
+  const ex = getHexEngineExports(), ptr = ex.hex_engine_scratch_alloc(32);
+  try {
+    const words = new Uint32Array(ex.memory.buffer, ptr, 8);
+    const scan = (bytes, keys = 0) => ex.hex_auto_tiny(ptr, bytes, 1, keys, 32, 0n, keys ? 6 : 5);
+    words.set([0, 8, 0, 0x1a9f07e0, 0xd65f03c0]);
+    assert.equal(scan(20), 0);
+    assert.equal(words[2], 1);
+    assert.notEqual(scan(16), 0);
+    words[0] = 28;
+    assert.notEqual(scan(20), 0);
+    words.set([12, 4, 0, 8, 0, 0x1a9f07e0, 0xd65f03c0]);
+    assert.notEqual(scan(28, 2), 0);
+    words[0] = 0;
+    assert.equal(scan(28, 2), 0);
+  } finally {
+    ex.hex_engine_scratch_reset();
+  }
+});

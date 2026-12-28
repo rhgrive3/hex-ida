@@ -156,6 +156,34 @@ if (process.argv[3]) {
     console.log('bainary-test body labels across all recovered classes', Object.fromEntries(counts));
   }
 
+  // REG-CONDITION-FLOW. Compare against the pinned RTTI-only baseline
+  // above. No strings, reference answers or per-game rules enter the scan.
+  if (process.env.HEX_ENGINE !== 'js') {
+    const { conditionFlowSteps } = await import('../js/analysis/condition-flow-wasm.js');
+    const { autoXref } = await import('../js/analysis/auto-xref-wasm.js');
+    const { runSteps } = await import('../js/core/steps.js');
+    const ranges = autoXref.normalize(symbols, text.address + text.fileSize);
+    const started = performance.now();
+    const conditionFlows = runSteps(conditionFlowSteps(ranges, codeBytes, text.address, image.arch, image.sections));
+    const ms = Math.round(performance.now() - started);
+    const tinyFunctions = classifyTinyFunctions({ autoWasm: true, functions: ranges, codeBytes,
+      textVa: text.address, arch: image.arch });
+    const withFlow = buildSemanticNames({ autoWasm: true, autoTree, cxxRtti: rtti, conditionFlows, tinyFunctions }).byFunction;
+    const seen = new Map();
+    for (const [va, summary] of conditionFlows) {
+      const before = cards.get(va)?.naming.nameEn;
+      if (before == null) continue;
+      const after = withFlow.get(va).naming;
+      if (before !== after.nameEn) seen.set(before, [after.nameEn, summary.predicates, summary.sites]);
+    }
+    assert.deepEqual(seen, new Map([
+      ['Coin_Abstruct_vfunc_9', ['checkCoinConditions_Abstruct_v9', 4, 6]],
+      ['Medal_Default_vfunc_8', ['checkMedalConditions_Default_v8', 5, 9]],
+    ]));
+    assert.equal(new Set([...coinNames.keys()].map(va => withFlow.get(va).naming.nameEn)).size, 22);
+    console.log('bainary-test condition flows', [...seen.values()], ms, 'ms');
+  }
+
   const report = inferCocos2d(rtti.classes, strings);
   assert.equal(report.version, '2.2.6');
   assert.deepEqual(report.paths, ['2.2.6']);

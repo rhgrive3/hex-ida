@@ -1,6 +1,7 @@
 #include "hex_abi.hpp"
 #include "arm64_insn_bits.hpp"
 #include "analysis/auto_rank_pattern.hpp"
+#include "analysis/auto_condition_flow.hpp"
 
 #if defined(HEX_UNIFIED_WASM)
 namespace hex::runtime { Arena* shared_scratch_arena(); }
@@ -147,6 +148,10 @@ uint64_t wide(const U* p) { return p[0] | (uint64_t(p[1])<<32); }
 // JS gathers those bytes only. Pass 1 classifies and increments the counters.
 extern "C" HEX_WASM_EXPORT("hex_auto_tiny")
 HexStatus hex_auto_tiny(U* buf,U bytes,U n,U limit,U length,uint64_t base,U pass) {
+  if (pass == 5 || pass == 6) {
+    if (!valid(buf,bytes)) return HEX_ERR_INVALID_ARG;
+    return hex::condition_flow::batch(buf,bytes,n,limit,length,pass);
+  }
   // REG-TINY-FAMILY (tiny-func-classifier.test.mjs). Trim before
   // measuring an architecture such as "  X86_64  ". An embedded NUL
   // must not turn a longer unknown identifier into a known family.
