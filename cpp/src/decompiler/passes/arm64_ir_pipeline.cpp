@@ -535,6 +535,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   v2_in.output_intent = (emit_flags & HEX_EMIT_FLAG_RECOMPILE_C) != 0u
       ? decltype(v2_in.output_intent)::Recompile : decltype(v2_in.output_intent)::Display;
   v2_in.fold_global_addresses = (emit_flags & HEX_EMIT_FLAG_FOLD_GLOBALS) != 0u;
+  v2_in.sole_renderer = (emit_flags & HEX_EMIT_FLAG_SOLE_RENDERER) != 0u && proto_state.display;
   v2_in.display_objc_void_method = (emit_flags & HEX_EMIT_FLAG_OBJC_VOID_METHOD) != 0u && !is_swift;
 
   hex::decompiler::ir::ErrorTransfer transfer{};
@@ -611,9 +612,10 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     // guesses the arguments of a named call from the registers written just
     // before it, and always one X0 result. When a caller reads D0 or X1 of
     // that call, or the selector needs more operands, the guess contradicts
-    // the code, and the whole function was rejected. Display drops such
-    // guesses, keeps every declared prototype, and marks the open results.
-    if (!run(false, reads != nullptr) && uctx_ptr && proto_state.display) {
+    // the code, and the whole function was rejected. The only renderer
+    // drops such guesses, keeps every declared prototype, and marks the open
+    // results. Elsewhere a renderer with more evidence can follow.
+    if (!run(false, reads != nullptr) && uctx_ptr && v2_in.sole_renderer) {
       proto_state.skip_guesses = true;
       if (!run(true, reads != nullptr)) proto_state.skip_guesses = false;
     }

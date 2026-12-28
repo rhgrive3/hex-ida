@@ -593,6 +593,7 @@ function tryWasmDecompile(model, opts) {
   const pointerSizeBytes = isArm64Ilp32 ? 4 : 8;
   const wasmArgs = {
     autoWasm: !!opts?.autoWasm,
+    engineOnly: opts?.engineOnly === true,
     words,
     baseAddr,
     funcName,

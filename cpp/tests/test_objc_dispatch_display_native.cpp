@@ -83,6 +83,10 @@ void fp_receiver() {
 // REG-GUESSED-PROTO-RETRY: the bridge guesses the operands of a named call,
 // and one X0 result. A caller that contradicts the guess is still shown.
 void contradicted_guesses() {
+  constexpr uint32_t display = HEX_EMIT_FLAG_FOLD_GLOBALS | HEX_EMIT_FLAG_SOLE_RENDERER;
+  const auto emit = [&](const char* method, std::initializer_list<uint32_t> words) {
+    return ::emit(method, words, display);
+  };
   const struct { const char* callee; uint32_t use; const char* shown; } cases[] = {
     {"_$sSS_bridgeSS", 0xaa0103e0u, ".r1"},                      // mov x0,x1
     {"_objc_msgSend$alpha", 0x9e660000u, "__hex_unknown_post_call_"},  // fmov x0,d0
@@ -95,10 +99,14 @@ void contradicted_guesses() {
     if (c.find(test.shown) == std::string::npos) std::fprintf(stderr, "%s", c.c_str());
     assert(c.find(test.shown) != std::string::npos);
     assert(hex_engine_decompile_get_loss_flags() != 0u);
+    // Another renderer can know more, so it gets its turn. (The message has
+    // a rule of its own for such a guess.)
+    const uint32_t words[] = {0xa9bf7bfd, 0x9400003f, test.use, 0xa8c17bfd, 0xd65f03c0};
+    assert(std::strchr(test.callee, '$') == test.callee + 13 ||
+           hex_engine_decompile_arm64(words, 5, 0x4000, "probe", 5, HEX_EMIT_FLAG_FOLD_GLOBALS) == HEX_ERR_UNSUPPORTED);
     // A prototype that somebody declared is evidence, so nothing drops it.
     hex_engine_user_ctx_reset();
     bind(0x4100, test.callee, 0, 0);
-    const uint32_t words[] = {0xa9bf7bfd, 0x9400003f, test.use, 0xa8c17bfd, 0xd65f03c0};
     const auto status = hex_engine_decompile_arm64(words, 5, 0x4000, "probe", 5, display);
     assert(status == HEX_ERR_UNSUPPORTED);
   }

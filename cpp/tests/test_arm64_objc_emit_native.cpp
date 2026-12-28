@@ -450,8 +450,7 @@ int main() {
     assert(hex_engine_decompile_get_text_len() == 0u);
   }
   // x4 cannot be recovered from this call: never publish a pseudo-expression
-  // that substitutes a guessed zero and claims complete output. The view names
-  // the gap (REG-GUESSED-PROTO-RETRY); C for a compiler is refused.
+  // that substitutes a guessed zero and claims complete output.
   {
     hex_engine_user_ctx_reset();
     assert(hex_engine_user_ctx_add_name(stub_addr, stub, sizeof(stub) - 1u) == HEX_OK);
@@ -459,11 +458,9 @@ int main() {
       0xD2800020u, 0xD2800C61u, 0xD28000E2u, 0xD2800103u,
       0xD503201Fu, 0x9400003Bu, 0xD65F03C0u,
     };
-    const std::string text = decompile_ir(w, sizeof(w) / sizeof(w[0]), base, nullptr);
-    assert(text.find("__unknown_gp]") != std::string::npos);
-    assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
     assert(hex_engine_decompile_arm64(w, sizeof(w) / sizeof(w[0]), base, nullptr, 0u,
-                                     HEX_EMIT_FLAG_RECOMPILE_C) == HEX_ERR_UNSUPPORTED);
+                                     HEX_EMIT_FLAG_NONE) == HEX_ERR_UNSUPPORTED);
+    assert(hex_engine_decompile_get_text_len() == 0u);
   }
   {
     hex_engine_user_ctx_reset();
@@ -472,13 +469,9 @@ int main() {
       0xD2800020u, 0xD2800C61u, 0xD28000E2u, 0xD2800103u,
       0x1E2E1000u, 0x9400003Bu, 0xD65F03C0u,
     };  // v0 has an FP candidate; x4 still has no method argument binding.
-    // S0 may be that argument: the view shows every candidate, and no
-    // bracket form that assigns one of them to the last colon.
-    const std::string text = decompile_ir(w, sizeof(w) / sizeof(w[0]), base, nullptr);
-    assert(text.find("(1, __unknown_gp, 7, 8, ") != std::string::npos || text.find("(1, 99, 7, 8, ") != std::string::npos);
-    assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
     assert(hex_engine_decompile_arm64(w, sizeof(w) / sizeof(w[0]), base, nullptr, 0u,
-                                     HEX_EMIT_FLAG_RECOMPILE_C) == HEX_ERR_UNSUPPORTED);
+                                     HEX_EMIT_FLAG_NONE) == HEX_ERR_UNSUPPORTED);
+    assert(hex_engine_decompile_get_text_len() == 0u);
   }
   hex_engine_user_ctx_reset();
   test_leaf_call_evidence();

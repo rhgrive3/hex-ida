@@ -808,6 +808,7 @@ struct LoweringCtx {
   static constexpr hex::StringView entry_vectors[2] = {
       hex::StringView("in_q0_q3", 8u), hex::StringView("in_q4_q7", 8u)};
   bool display_abi_gaps = false;
+  bool sole_renderer = false;
   uint32_t void_receiver = kNoVal;
   hex::StringView void_selector{};
   bool writes_fpcr = false;  // REG-DISPLAY-FPCR-ROUNDING
@@ -2893,7 +2894,22 @@ struct LoweringCtx {
         // ordinary lowering, keeping the original ABI diagnostics.
         if (lc->initial_selector)
           return lower_call(idx, depth, site, true, out_narrowed_wide_simd);
-        if (display_abi_gaps && lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB && (!site || !site->has_arg_proto())) {
+        if (display_abi_gaps && lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB &&
+            (!site || !site->has_arg_proto()) && lc->expected_arg_count == 1u &&
+            lc->msg_args[0] == kNoVal && ins.call_arg_cnt <= 2u) {
+          // #10212 (fp_receiver): a lone D0 is not the receiver. Retry
+          // only with the original X0 and, if present, its FP candidate.
+          const auto off = ins.call_arg_off;
+          if (!ins.call_arg_cnt)
+            return lower_call(idx, depth, site, true, out_narrowed_wide_simd);
+          if (call_args && off <= call_arg_count && ins.call_arg_cnt <= call_arg_count - off &&
+              lc->receiver_val < inst_count && follow_copies(insts, inst_count, call_args[off]) ==
+                  follow_copies(insts, inst_count, lc->receiver_val) &&
+              (ins.call_arg_cnt == 1u || (call_args[off + 1u] < inst_count &&
+                 insts[call_args[off + 1u]].reg_class == REG_CLASS_VEC)))
+            return lower_call(idx, depth, site, true, out_narrowed_wide_simd);
+        }
+        if (sole_renderer && lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB && (!site || !site->has_arg_proto())) {
           // #10212 (fp_receiver): a lone D0 is not the receiver. Retry
           // only with the original X0 in front of the other candidates.
           // REG-GUESSED-PROTO-RETRY (contradicted_guesses): setX:y:z: with
@@ -2910,7 +2926,7 @@ struct LoweringCtx {
                    insts[call_args[off + gp]].reg_class != REG_CLASS_VEC) ++gp;
             const uint32_t implicit = gp > 1u ? 2u : 1u;  // X0, and X1 when a later register shows it.
             CExpr* call = lower_call(idx, depth, site, true, out_narrowed_wide_simd);
-            if (!call || call->kind != CEXPR_CALL || call->arg_count < implicit ||
+            if (!ins.call_arg_cnt || !call || call->kind != CEXPR_CALL || call->arg_count < implicit ||
                 call->arg_count - implicit >= lc->expected_arg_count || lc->expected_arg_count > kMaxObjcMsgArgs)
               return call;
             const uint32_t total = implicit + lc->expected_arg_count;
@@ -2954,9 +2970,9 @@ struct LoweringCtx {
       // clears a frame before [bag objectForKey:a3]. A message takes no wide
       // vector, and once X2 and up are set for every colon a D0 is left over
       // too. Without that, D0 can be the operand: keep the ordinary call.
-      const bool display_stub = display_abi_gaps && lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB && !has_objc_args;
+      const bool display_stub = sole_renderer && lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB && !has_objc_args;
       uint32_t gp_candidates = ins.call_arg_cnt;
-      bool only_gp_candidates = display_stub && ins.call_arg_cnt == 0u;
+      bool only_gp_candidates = false;  // Nothing written: a forwarded D0 is as likely as X2.
       if (display_stub && call_args && ins.call_arg_off <= call_arg_count &&
           ins.call_arg_cnt <= call_arg_count - ins.call_arg_off) {
         uint32_t gp = 0u, scalar_fp = 0u;
@@ -2967,17 +2983,18 @@ struct LoweringCtx {
         }
         if (!scalar_fp || lc->expected_arg_count == 0u || gp >= 2u + lc->expected_arg_count) {
           gp_candidates = gp;
-          only_gp_candidates = true;
+          only_gp_candidates = ins.call_arg_cnt != 0u;
         }
       }
       // #10201, test_selector_dispatch_does_not_share_return_bank: a selector
       // without a colon has no explicit arguments. Display the validated
       // receiver and retain the guessed-call diagnostic below.
-      const bool display_nullary_stub = display_stub && lc->expected_arg_count == 0u;
+      const bool display_nullary_stub = display_abi_gaps &&
+          lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB && lc->expected_arg_count == 0u;
       const bool only_gp = display_stub && gp_candidates != ins.call_arg_cnt;
-      if (!has_objc_args && !display_nullary_stub &&
+      if (!has_objc_args &&
           ((!only_gp && (ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u) ||
-           gp_candidates > 2u + lc->expected_arg_count)) {
+           (!display_nullary_stub && gp_candidates > 2u + lc->expected_arg_count))) {
         // Extra or wide speculative register pieces are not a proven
         // non-variadic Objective-C signature.
         return unknown_objc_call();
@@ -3001,7 +3018,7 @@ struct LoweringCtx {
       for (uint32_t a = 0u; a < operand_count; ++a) {
         const uint32_t val = follow_copies(insts, inst_count, vals[a]);
         // Without an FP candidate the missing operand is certainly a GP one.
-        const bool may_be_unknown = a != 0u && display_stub && only_gp_candidates;
+        const bool may_be_unknown = a != 0u && only_gp_candidates;
         if (val >= inst_count || insts[val].dead || (insts[val].op == OP_CALL_CLOBBER && !is_resolved_clobber(val))) {
           if (!may_be_unknown) return unknown_objc_call();
           operands[a] = unknown_gp_operand(ins);
@@ -9808,7 +9825,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
              lc.kind == CALL_KIND_OBJC_MSG_SEND_STUB)) {
           // Display drops the leftover Q0 of [keys allKeys], and shows any
           // other message with a wide operand as an ordinary guessed call.
-          objc_wide_call = !(config.display_abi_gaps && lc.kind == CALL_KIND_OBJC_MSG_SEND_STUB &&
+          objc_wide_call = !(config.sole_renderer && lc.kind == CALL_KIND_OBJC_MSG_SEND_STUB &&
                              !(wide_site && wide_site->has_arg_proto()));
           break;
         }
@@ -11024,6 +11041,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   res.ambiguous_return = config.printer.ambiguous_return;
   lctx.value_uses = use_counts;
   lctx.display_abi_gaps = config.display_abi_gaps;
+  lctx.sole_renderer = config.sole_renderer && config.display_abi_gaps;
   // #10212 (test_objc_dispatch_display_native): on the generic v16@0:8
   // path a discarded read can be the only use of X0. For a leaf with
   // just the receiver live, expose both proven parameters. Cast each use
