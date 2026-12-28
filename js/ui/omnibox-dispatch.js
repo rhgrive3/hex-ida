@@ -646,7 +646,7 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
     }
   }
 
-  if (onlyGoal && !nonAscii && (stringHits.length || stringsIncomplete)) {
+  if (onlyGoal && (stringHits.length || stringsIncomplete)) {
     const count = stringHits.length < 10 ? stringHits.length : '10+';
     out.push({
       kind: 'search-strings',

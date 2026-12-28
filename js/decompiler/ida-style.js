@@ -17342,7 +17342,7 @@ function pruneDisplaySiblingBreaks(lines) {
 // to "コイン加算" the signature was not recognized, and the whole function went
 // back to the engine's uint64_t text. The passes read ASCII identifiers only, so
 // they see a stand-in for each other name, and the result gets the names back.
-const UNICODE_NAME = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/.*|\/\*.*?\*\/|(?<![\p{L}\p{M}\p{N}_$])[\p{L}_$][\p{L}\p{M}\p{N}_$]*/gu;
+const UNICODE_NAME = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/.*|\/\*.*?\*\/|(?<![\p{ID_Continue}$・･])[\p{ID_Start}_$][\p{ID_Continue}$・･]*/gu;
 export function idaStyleLines(lines, options = {}) {
   if (options?.reexecutable === true || !Array.isArray(lines) || !lines.some((x) => /[^\x00-\x7f]/.test(lineText(x)))) return styleLines(lines, options);
   const aliases = new Map(), names = new Map();

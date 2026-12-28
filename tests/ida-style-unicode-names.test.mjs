@@ -11,7 +11,7 @@ const text = result => result.lines.map(line => line.text ?? line).join('\n');
 test('Japanese, Korean and accented names style like an ASCII name', () => {
   const plain = idaStyleLines(source('addCoin', 'showCoin'));
   assert.match(text(plain), /__int64|unsigned int/);
-  for (const [name, callee] of [['コイン加算', '表示する'], ['코인_추가', 'añadir'], ['コイン', 'コイン加算2']]) {
+  for (const [name, callee] of [['コイン加算', '表示する'], ['코인_추가', 'añadir'], ['コイン', 'コイン加算2'], ['コイン・追加', 'Ⅷ章'], ['a·b名', '名‿前']]) {
     const styled = idaStyleLines(source(name, callee));
     assert.equal(styled.applied, plain.applied);
     assert.equal(text(styled), text(plain).replace('addCoin(', name + '(').replace('showCoin(', callee + '('));
@@ -23,4 +23,5 @@ test('text and comments are not names, and a clashing identifier is left alone',
   assert.equal(text(idaStyleLines(lines)).includes('hexname_0_('), true);
   const mixed = text(idaStyleLines(source('コイン', 'hexname_0_')));
   assert.ok(mixed.includes('hexname_0_(') && mixed.includes('コイン(') && !mixed.includes('hexnamex'));
+  assert.match(mixed, /__int64|unsigned int/);
 });

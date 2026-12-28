@@ -18,6 +18,7 @@ test('"coin" offers the goal first and the matching texts after it', async () =>
 
 test('an unfinished scan is said to continue, and no text adds no row', async () => {
   assert.match((await run('coin', { incomplete:true })).items[1].title, /未読み込み/);
+  assert.match((await run('コイン', { incomplete:true })).items[1].title, /未読み込み/);
   assert.deepEqual(kinds(await run('coin')), ['investigate']);
 });
 
