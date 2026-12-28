@@ -30,7 +30,7 @@ test('REG-ASM-SLOT: the listing resolves only indexed loads and never reuses the
   app.backend.gen++;
   app.backend.file = new Blob([bytes]);
   window();
-  await new Promise(resolve => setImmediate(resolve));
+  await app._listingWindow.ready;
   assert.equal(redraws, 1);
   assert.deepEqual([...window()], [
     [String(BASE), 'selector openURL:options:'],

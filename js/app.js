@@ -11,7 +11,6 @@ import { initHexEngineWasmAsync, getHexEngineStatus } from './core/hex-engine-br
 void initHexEngineWasmAsync();
 import { Backend } from './backend.js';
 import { CodeViewer } from './viewer.js';
-import { loadSlotCommentsForApp } from './decompiler/data-slots.js';
 import { addrHex, addrText, sizeText } from './format.js';
 import { alertDialog, toast, closeTopSheet, closeAllSheets, closeMenu, menu } from './ui.js';
 import { rangeCopyMenu, copyRange } from './rangecopy.js';
@@ -1228,7 +1227,7 @@ export class App {
       if (!raw && !truncated && !slice?.error && warnings.length && warnings.every(w =>
         info.warnings?.includes(w) && (/^code signature structure is partial; validity remains unknown$/.test(w)
           || /^chained-fixups: segment [0-9]+ chained page coverage exceeded the shared metadata budget$/.test(w)))) {
-        this._integrityHideTimer = setTimeout(() => {
+        this._integrityHideTimer = setTimeout(() => { // clock-ok: dismiss routine banner only, without changing analysis or file warnings
           if (!disclosure.open && !banner.matches(':focus-within') && banner.contains(disclosure)) {
             banner.hidden = true;
             this._dismissedIntegrity = { info, slice, hash: this.backend?.contentHash, key };
@@ -1523,8 +1522,13 @@ export class App {
         addressRefs:loads.map(({site,target}) => ({row:site, addr:target, load:true})),
         instructions:loads.map(({site}) => ({row:site, address:site})),
       };
-      loadSlotCommentsForApp(this, model, {signal:controller.signal}).then(comments => {
-        if (controller.signal.aborted || !comments.size || this.backend.gen !== gen || this.program !== program ||
+      // #2622 / #8712: pulling in data-slots at startup loaded 210 modules.
+      // Delay the decoder until a visible window actually contains loads.
+      state.ready = import('./decompiler/data-slots.js').then(({ loadSlotCommentsForApp }) => {
+        if (controller.signal.aborted) return null;
+        return loadSlotCommentsForApp(this, model, {signal:controller.signal});
+      }).then(comments => {
+        if (controller.signal.aborted || !comments?.size || this.backend.gen !== gen || this.program !== program ||
             this.backend.file !== file || this.store.get('sliceIndex') !== slice) return;
         state.comments = comments;
         this.viewer.invalidate();

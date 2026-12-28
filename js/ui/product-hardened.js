@@ -858,7 +858,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         ? text(`未調査の項目が${result.unexamined}件あります。`, `${result.unexamined} goals were not examined.`)
         : text('解析結果は一部のみです。', 'These results are partial.');
       if (!claims.length) {
-        const run = uiButton(result.hasReport ? text('再解析', 'Run again') : text('ファイル全体を解析', 'Analyse the whole file'),
+        const run = uiButton(result.hasReport ? text('再解析', 'Run again') : text('ファイル全体を解析', 'Run automatic analysis'),
           { cls:'ui-primary-action', onClick:() => runAutomaticAnalysis(app, router) });
         const index = indexSummary(app);
         disposables.push(index);
