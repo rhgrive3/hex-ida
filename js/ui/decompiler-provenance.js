@@ -926,6 +926,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
   plainTextInput(input, { enterKeyHint: 'go' });
   const rows = [];
   const rowsByOrig = new Map();
+  const markPatched = row => {
+    row.classList.add('patched');
+    row.title = text('書き換えた命令を含む行', 'Line includes a patched instruction');
+  };
   let action = 0;
   let renderSeq = 0;
   let activeOrigIndices = null;
@@ -1849,8 +1853,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (mergedOrigIdxs.length > 0) {
           const primaryOrigIdx = origIdx >= 0 ? origIdx : mergedOrigIdxs[0];
           if (options.isPatched && sourceAddrsOf(primaryOrigIdx, mergedOrigIdxs).some(options.isPatched)) {
-            row.classList.add('patched');
-            row.title = text('書き換えた命令を含む行', 'Line includes a patched instruction');
+            markPatched(row);
           }
           const semanticIdxs = navigation.available
             ? mergedOrigIdxs.filter((oi) => {
@@ -2073,6 +2076,16 @@ export function createDecompilerProvenanceView(query, options = {}) {
     code,
     foldBar,
     navigation,
+    // REG-X86-PATCH-MARKS: decoded instruction widths can add markers
+    // without rebuilding the rows or disturbing the current selection.
+    refreshPatchMarks: () => {
+      if (destroyed || !options.isPatched) return;
+      for (const [idx, group] of rowsByOrig) {
+        if (sourceAddrsOf(idx).some(options.isPatched)) {
+          for (const row of group) markPatched(row);
+        }
+      }
+    },
     getCompilableText: () => compilableText,
     setStringAt: (fn, slots) => { if (setStringAtImpl) setStringAtImpl(fn, slots); },
     get tokenHighlight() { return tokenHighlight; },

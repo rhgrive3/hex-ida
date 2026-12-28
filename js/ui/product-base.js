@@ -4796,11 +4796,20 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         let patchedRows = null;
         let isInstructionPatched = isPatched;
         if (currentArch === 'x86_64' && patchRanges.length) {
-          try { patchedRows = await loadX86Assembly(app.analysisQueries, addr, localSignal); }
-          catch { recordFallback('product-base:x86-patch-widths'); }
-          if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
-          const widths = new Map((patchedRows || []).map(row => [row.address, row.size || row.raw?.rawBytes?.length]));
+          // PR #10217: show pseudocode even if the instruction query stalls.
+          // Until widths arrive only the first byte is certain to belong to a row.
+          const widths = new Map();
           isInstructionPatched = address => overlapsPatch(address, BigInt(widths.get(address) || 1));
+          patchedRows = loadX86Assembly(app.analysisQueries, addr, localSignal).then(rows => {
+            if (!rows || !viewCurrent() || localSignal.aborted || routeSignal.aborted ||
+                activeProvenanceView !== provenanceViewRef) return null;
+            for (const row of rows) widths.set(row.address, row.size || row.raw?.rawBytes?.length);
+            provenanceViewRef?.refreshPatchMarks();
+            return rows;
+          }).catch(() => {
+            if (!localSignal.aborted && !routeSignal.aborted) recordFallback('product-base:x86-patch-widths');
+            return null;
+          });
         }
         // The instruction the reader pressed in the pane; its line answers it.
         let askedFromAssembly = null;

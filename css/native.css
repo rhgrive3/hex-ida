@@ -1419,8 +1419,8 @@ html.ai-docked .nt-ins-facts { display: none; }
   padding: 1px 5px;
   border-radius: 4px;
   font: 600 11px/1.4 var(--ui-sans);
-  background: rgb(255 149 0 / 20%);
+  background: color-mix(in srgb, var(--ui-warning) 20%, transparent);
   color: var(--nt-label);
 }
-.ui-asm-row.patched, .ui-pseudocode-line.patched { box-shadow: inset 3px 0 #e48400; }
-.ui-asm-row.patched .asm-addr { text-decoration: underline 2px #e48400; }
+.ui-asm-row.patched, .ui-pseudocode-line.patched { box-shadow: inset 3px 0 var(--ui-warning); }
+.ui-asm-row.patched .asm-addr { text-decoration: underline 2px var(--ui-warning); }

@@ -1305,8 +1305,32 @@ async function reviewRegressions() {
       app.patches.add(0x103n, [0xf0], [0xf0], { addr:0x401003n });
       app.store.set({ patches:app.patches.size });
     }, [...elf]);
+    // The first projection must not wait for the assembly side pane.
+    await page.evaluate(() => {
+      const api = window.__app.analysisQueries;
+      const instructions = api.instructions.bind(api);
+      const gate = Promise.withResolvers();
+      window.releaseWidths = gate.resolve;
+      window.widthReads = 0;
+      api.instructions = async (...args) => {
+        const result = await instructions(...args);
+        window.widthReads++;
+        await gate.promise;
+        return result;
+      };
+    });
     await go(page, '/function/' + 0x401000 + '/pseudocode');
+    try {
+      await page.waitForFunction(() => window.widthReads > 0);
+      await page.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
+      assert.equal(await page.locator('.ui-asm-row.patched').count(), 0);
+      assert.equal(await page.locator('.ui-pseudocode-line.patched').count(), 0);
+    } finally {
+      await page.evaluate(() => window.releaseWidths());
+    }
     await page.locator('.ui-asm-row.patched').first().waitFor();
+    assert.equal(await page.evaluate(() => window.widthReads), 1);
+    assert.ok(await page.locator('.ui-pseudocode-line.patched').count() > 0);
     assert.deepEqual(await page.locator('.ui-asm-row.patched').evaluateAll(rows =>
       rows.map(row => BigInt(row.dataset.address))), [0x401002n]);
   });
