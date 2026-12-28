@@ -65,6 +65,10 @@ test('REG-USTRING: a literal across two blocks stays whole and aligned', async (
   const texts = await scan(bytes, '__ustring');
   assert.equal(texts.length, rows);
   assert.deepEqual([...new Set(texts)], ['핕핕핕핕핕']);
+  // 390 emoji are 1,560 bytes: they begin 806 bytes before the end of the first MiB.
+  const long = '🎉'.repeat(390), tail = new Uint8Array((1 << 20) + 4096);
+  tail.set(wide(long), (1 << 20) - 806);
+  assert.deepEqual(await scan(tail, '__ustring'), [long]);
 });
 
 test('pointers and distances that happen to be printable are not', async () => {

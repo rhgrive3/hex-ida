@@ -68,7 +68,7 @@ static inline uint32_t wide_script(uint32_t c) {
   if (c >= 0x1200u && c < 0x13a0u) return 16384u;
   if (c >= 0x1780u && c < 0x1800u) return 512u;
   if (c >= 0x2000u && c < 0x2c00u) return 0u;
-  if (c >= 0x3000u && c < 0x3040u && c != 0x3005u) return 0u;  // brackets of Chinese, Japanese and Korean
+  if ((c >= 0x3000u && c < 0x3040u && c != 0x3005u) || c == 0x30fbu) return 0u;  // brackets of Chinese, Japanese and Korean
   if (c >= 0xff00u && c < 0xff66u) return 0u;                  // full-width letters and signs
   if ((c >= 0x1100u && c < 0x1200u) || (c >= 0x3130u && c < 0x3190u) || (c >= 0xac00u && c < 0xd7a4u) ||
       (c >= 0xffa0u && c < 0xffddu)) return 1024u;
@@ -80,10 +80,10 @@ static inline uint32_t wide_script(uint32_t c) {
 }
 
 struct WideScripts {
-  uint32_t last = 0u, changes = 0u, rare = 0u;
+  uint32_t last = 0u, changes = 0u, rare = 0u, signs = 0u;
   void add(uint32_t c) {
     const uint32_t script = wide_script(c);
-    if (!script) return;
+    if (!script) { ++signs; return; }
     rare += (script >> 31u) + 400u * ((script >> 30u) & 1u);
     // Japanese and Chinese text borrows Latin, Greek and Cyrillic letters.
     const uint32_t both = script | last;
@@ -91,8 +91,11 @@ struct WideScripts {
     last = script;
   }
   // A list of languages changes the script once per word, a pointer table once
-  // per letter. An icon of a private font stands beside other text.
-  bool plausible(uint32_t chars) const { return 5u * changes <= chars && 3u * rare <= chars; }
+  // per letter. An icon of a private font stands beside other text. Words
+  // without a sign or an ASCII letter between them must be longer.
+  bool plausible(uint32_t chars) const {
+    return (signs >= changes ? 5u : 10u) * changes <= chars && 3u * rare <= chars;
+  }
 };
 
 // Returns ((cp << 3) | byte_len) on valid UTF-16 code point (2 or 4 bytes), or 0 on invalid/truncated.
@@ -314,7 +317,7 @@ void sift(Candidate* heap, uint32_t i, uint32_t n) {
 // UTF-8 prefix is owned by the caller, never by global or borrowed memory.
 extern "C" HEX_WASM_EXPORT("hex_worker_strings")
 int32_t hex_worker_strings(uint32_t* h, uint32_t bytes, uint32_t phase) {
-  constexpr uint32_t header = 64, maxBlock = 1048576 + 1024;
+  constexpr uint32_t header = 64, maxBlock = 1048576 + 2048;
   if (!h || (reinterpret_cast<uintptr_t>(h) & 7) || bytes < header || bytes > 8*1024*1024 || phase > 1) return -1;
 #if defined(HEX_UNIFIED_WASM)
   const auto* arena = hex::runtime::shared_scratch_arena();
@@ -340,10 +343,12 @@ int32_t hex_worker_strings(uint32_t* h, uint32_t bytes, uint32_t phase) {
       // after a terminator, or in whole units when none is near.
       uint32_t end=n;
       if (!last) {
+        // A row holds 400 characters, or 1600 bytes, and a carry is shorter.
         end &= ~1u;
-        for (uint32_t q=end; q>=2u && end-q<=804u; q-=2u) {
-          if (!data[q-1u] && !data[q-2u]) { end=q; break; }
-        }
+        uint32_t q=end;
+        while (q>=2u && end-q<1604u && (data[q-1u] || data[q-2u])) q-=2u;
+        if (q>=2u && !data[q-1u] && !data[q-2u]) end=q;
+        else if (end>=2u && (data[end-1u]&0xfcu)==0xd8u) end-=2u;
       }
       h[7]=h[8]=end; h[9]=h[10]=h[11]=0;
       return 0;

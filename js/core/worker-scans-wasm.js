@@ -41,7 +41,7 @@ function scanBlock(ex, input, flags, min, budget, previous, filter, base) {
   // Only the address-ordered narrow scan can overfetch unconditionally.
   const limit = Math.min(500001, budget + (filter?.reserve ?? 0));
   const n = input.length;
-  if (n > 1049600 || input.buffer === ex.memory.buffer) return null;
+  if (n > 1050624 || input.buffer === ex.memory.buffer) return null;
   const offset = (64 + 2*n + 7) & ~7;
   // Each UTF-16 candidate consumes at least min code units plus a
   // separator, except for a full 400-character run. Four parity/endian passes.
