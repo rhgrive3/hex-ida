@@ -13,6 +13,7 @@
 #include <initializer_list>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 #include "../include/hex_abi.hpp"
 #include "../src/abi/arm64_abi_classifier.hpp"

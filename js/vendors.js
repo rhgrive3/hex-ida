@@ -30,6 +30,7 @@
  * まず使われない（"vungle" という名前の自作クラスを書く人はいない）。
  */
 import { vendorBatch, trainVendors } from './analysis/auto-rank-vendors.js';
+import { isGraphicsGoal, isRuntimeGoal } from './goals.js';
 
 const TWO_CHAR_CORROBORATION_PATTERNS = [
     { vendor: 'AppLovin MAX', re: /^_?MA(?:Banner|Rewarded|Interstitial|Native|AppOpen|Ad(?:[A-Z]|$|View|Format|Info|Error|Load)?|Sdk|Mediation|Adapter|Error)/ },
@@ -106,7 +107,9 @@ const VENDOR_PATTERNS = [
   { vendor: 'Alamofire', kind: 'library', re: /alamofire/i },
   { vendor: 'Realm', kind: 'library', re: /realmswift|rlmobject/i },
 
-  /* 非衝突 C/C++ サードパーティライブラリ（std:: / _ZNSt / _ZSt / __cxa_ は登録しない） */
+  /* C++ 標準ライブラリ / ABI ランタイム */
+  { vendor: 'C++ std', kind: 'stdlib', re: /^_?(?:_ZN?K?St|_ZSt|_ZNKSt|__cxa_|__gxx_|__cxxabiv1|_Unwind_|__clang_|__ubsan_|__asan_)|^(?:std::|__cxxabiv1::|__gnu_cxx::|operator (?:new|delete)\b)/ },
+  /* 非衝突 C/C++ サードパーティライブラリ */
   { vendor: 'Boost', kind: 'library', re: /\bboost::|_ZN5boost/ },
   { vendor: 'FFmpeg', kind: 'library', re: /\blibav[a-z]*\b|^_?(?:av(?:codec|format|filter|util|io|packet|frame|dict|opt|log|pix|sample|hw|buf|mem)_|sws_|swr_|swri_)/ },
   { vendor: 'Qt', kind: 'library', re: /\b(?:QtCore|QtGui|QtWidgets|QtNetwork|QCoreApplication|QWidget|QSaveFile|QAbstract\w+|QXmlStream\w+|QIOS[A-Z][a-z]\w*|QUI[A-Z][a-z]\w*)\b|\bQtPrivate::/ },
@@ -227,7 +230,7 @@ const GAME_VALUE_GOALS = new Set([
 
 /** 広告以外の目的（自由入力を含む）で衝突とみなす SDK 種別。 */
 const NON_ADS_CONFLICT_KINDS = new Set([
-  'ads', 'analytics', 'marketing', 'support', 'media', 'ui', 'test', 'system',
+  'ads', 'analytics', 'marketing', 'support', 'media', 'ui', 'test', 'system', 'stdlib',
 ]);
 
 /**
@@ -740,9 +743,11 @@ export function vendorOf(className, learned) {
  * 広告の SDK は、広告のことを調べているなら正しい答えになる。
  * ゲームの数値（HP・攻撃力・所持金）を調べているときだけ外す。
  */
-export function vendorConflicts(goalId, vendor) {
+export function vendorConflicts(goalId, vendor, goalText = '') {
   if (!vendor) return false;
   if (vendor.kind === 'system') return true;
+  if (isGraphicsGoal(goalText, goalId) && (vendor.kind === 'media' || vendor.kind === 'ui')) return false;
+  if (isRuntimeGoal(goalText, goalId) && (vendor.kind === 'stdlib' || vendor.kind === 'runtime' || vendor.kind === 'library' || vendor.kind === 'engine')) return false;
   if (GAME_VALUE_GOALS.has(goalId)) return true;
   if (goalId === 'ads') return false;
   if (goalId === 'crypto' && vendor.kind === 'crypto') return false;
@@ -755,7 +760,9 @@ export function vendorConflicts(goalId, vendor) {
  * implement a goal (OpenSSL for login), but the value it stores is its own
  * state. ossl_quic_handle_frames x28@1640 was the "likely" login value.
  */
-export function vendorOwnsState(goalId, vendor) {
-  if (vendorConflicts(goalId, vendor)) return true;
-  return !!vendor && vendor.confidence !== 'low' && ['library', 'engine', 'runtime'].includes(vendor.kind);
+export function vendorOwnsState(goalId, vendor, goalText = '') {
+  if (!vendor) return false;
+  if (isRuntimeGoal(goalText, goalId) && (vendor.kind === 'stdlib' || vendor.kind === 'runtime' || vendor.kind === 'library' || vendor.kind === 'engine')) return false;
+  if (vendorConflicts(goalId, vendor, goalText)) return true;
+  return vendor.confidence !== 'low' && ['library', 'engine', 'runtime'].includes(vendor.kind);
 }

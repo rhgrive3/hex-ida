@@ -29,12 +29,14 @@ const CONTROL_FLOW_STOP_MN_RE = /^(?:b|b\.[a-z]{2}|cbz|cbnz|tbz|tbnz|bl|blr|blra
 
 const NORETURN_PATTERNS = [
   /^_*stack_chk_fail(?:\b|$)/,
+  /^_*(?:chk_fail|fortify_fail)(?:\b|$)/,
   /^_*objc_exception_(?:throw|rethrow)(?:\b|$)/,
   /^_*objc_terminate(?:\b|$)/,
-  /^_*cxa_(?:throw|rethrow|pure_virtual|deleted_virtual|bad_cast|bad_typeid|call_unexpected)(?:\b|$)/,
+  /^_*cxa_(?:throw|rethrow|throw_bad_array_new_length|pure_virtual|deleted_virtual|bad_cast|bad_typeid|call_unexpected)(?:\b|$)/,
   /^_*assert_(?:rtn|fail)(?:\b|$)/,
-  /^_*(?:abort|abort_with_reason|abort_with_payload|exit|_exit|_Exit|quick_exit|longjmp|siglongjmp|pthread_exit)(?:\b|$)/,
-  /^_*swift_(?:fatalError|deletedMethodError|unexpectedError)(?:\b|$)/,
+  /^_*wassert(?:\b|$)/,
+  /^_*(?:abort|abort_with_reason|abort_with_payload|exit|_exit|_Exit|quick_exit|thrd_exit|longjmp|longjmp_chk|siglongjmp|pthread_exit)(?:\b|$)/,
+  /^_*swift_(?:fatalError|deletedMethodError|unexpectedError|errorInMain)(?:\b|$)/,
   /^_*NSException(?:\b|$)/,
   /^[+-]\[NSException\s+raise(?::|\])/,
   /^_*_Z(?:NSt3__1|St)\d*__throw_/,
@@ -48,9 +50,18 @@ const NORETURN_PATTERNS = [
   /^_*_ZN4llvm25llvm_unreachable_internal/,
   /^_*swift_Concurrency_fatalError(?:\b|$)/,
   /^_*swift_reportError(?:\b|$)/,
-  /^_*swift_stdlib_reportFatalError(?:\b|$)/,
+  /^_*swift_stdlib_reportFatalError(?:InFile)?(?:\b|$)/,
   /^_*swift_abortRetainUnowned(?:\b|$)/,
   /^_*__assert_fail(?:\b|$)/,
+];
+
+const NORETURN_IMPORT_PREFIXES = [
+  'sym.imp.',
+  'imp___stubs__',
+  '__imp_',
+  'imp.',
+  'plt.',
+  'j_',
 ];
 
 function toBigIntOrNull(value) {
@@ -64,7 +75,16 @@ function toBigIntOrNull(value) {
 
 function isKnownNoreturnName(name) {
   if (typeof name !== 'string') return false;
-  const trimmed = name.trim();
+  let trimmed = name.trim();
+  if (!trimmed) return false;
+  for (const pfx of NORETURN_IMPORT_PREFIXES) {
+    if (trimmed.startsWith(pfx)) {
+      trimmed = trimmed.slice(pfx.length);
+      break;
+    }
+  }
+  const atIdx = trimmed.indexOf('@');
+  if (atIdx !== -1) trimmed = trimmed.slice(0, atIdx);
   if (!trimmed) return false;
   for (const re of NORETURN_PATTERNS) {
     if (re.test(trimmed)) return true;

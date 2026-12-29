@@ -33,7 +33,7 @@ const ASSERT_OR_SOURCE_RE = /(?:\.(?:cc|cpp|cxx|mm|h|hpp|swift)\b|->|\s(?:>=|<=|
 const SHORT_CMP_EXCL_RE = /[%×÷]/;
 const SHORT_CMP_TAG_RE = /<\/?[A-Za-z]/;
 const SHORT_CMP_ASSERT_RE = /^[A-Za-z_][\w.()\[\]\s]*\s*(?:>=|<=|!=|==|<|>)\s*(?:-?\d+(?:\.\d+)?|[A-Za-z_][\w.()]*)$/;
-const STUB_LIBC_RE = /^_+(?:exp|exp2|exp10|expm1|frexp|ldexp|log|log2|log10|pow|sin|cos|tan|sqrt|floor|ceil|fabs|malloc|calloc|realloc|free|memcpy|memmove|memset|strlen|strcmp|printf|snprintf|abort|exit)$/;
+const STUB_LIBC_RE = /^_+(?:exp|exp2|exp10|expm1|frexp|ldexp|log|log2|log10|pow|sin|cos|tan|atan2|fmod|sqrt|floor|ceil|round|trunc|fabs|malloc|calloc|realloc|free|aligned_alloc|posix_memalign|memcpy|memmove|memset|memcmp|strlen|strnlen|strcmp|strncmp|strcpy|strncpy|strchr|strstr|printf|sprintf|snprintf|vsnprintf|sscanf|qsort|bsearch|abort|exit)$/;
 const STUB_RUNTIME_RE = /^_+(?:objc_|swift_)/;
 const STUB_SWIFT_META_RE = /^_?\$s.*(?:Ma|Md|Mn|Ml|vw|vM|WT|Wl)$/;
 
@@ -1076,7 +1076,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       const mutatorRank = mutInfo.kind === 'mutator' ? 2 : mutInfo.kind === 'const-getter' ? 0 : 1;
       const v = getVendor(name);
       const isVendor = !!v;
-      const vendorConflict = !!(v && vendorConflicts(goal.id, v));
+      const vendorConflict = !!(v && vendorConflicts(goal.id, v, goal.text));
       const directionMult = directionalNameWeight(name, normName);
       const leafLen = mutInfo.leafLen || name.length;
       const candAddr = resolveCandAddr(a);
@@ -1173,7 +1173,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       let primaryVendorConflict = false;
       if (entry.primaryOwner) {
         const pv = getVendor(entry.primaryOwner);
-        primaryVendorConflict = !!(pv && vendorConflicts(goal.id, pv));
+        primaryVendorConflict = !!(pv && vendorConflicts(goal.id, pv, goal.text));
       }
       if (primaryVendorConflict) return null;
       let bestMatch = null;
@@ -1228,7 +1228,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
         if (!m) continue;
         const v = getVendor(owner);
         const isVendor = !!v;
-        const vendorConflict = !!(v && vendorConflicts(goal.id, v));
+        const vendorConflict = !!(v && vendorConflicts(goal.id, v, goal.text));
         const roleMult = ownerRoleWeight(owner);
         const hit = { owner, m, vendor: v, isVendor, vendorConflict, effScore: m.score * roleMult, bucket };
         matchedClassMap.set(owner, hit);
@@ -1405,7 +1405,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
         }
         const v = getVendor(owner);
         const isVendor = !!v;
-        const vendorConflict = !!(v && vendorConflicts(goal.id, v));
+        const vendorConflict = !!(v && vendorConflicts(goal.id, v, goal.text));
         const roleMult = ownerRoleWeight(owner);
         cached = { m, isVendor, vendorConflict, effScore: m.score * roleMult };
         ownerEvalCache.set(owner, cached);
@@ -1487,7 +1487,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     const vendor = vendorOfCandidate(c, getVendor);
     if (!vendor) return;
     c.vendor = vendor;
-    if (vendorConflicts(goal.id, vendor)) {
+    if (vendorConflicts(goal.id, vendor, goal.text)) {
       const penalty = vendor.confidence === 'low' ? POINTS[REASON.VENDOR] * 0.45 : POINTS[REASON.VENDOR];
       addReason(c, REASON.VENDOR, penalty, {
         vendor: vendor.vendor, kind: vendor.kind, where: vendor.where,
@@ -1497,17 +1497,18 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   };
   for (const c of byAddr.values()) applyVendorPenalty(c);
 
+  const isStubSymbol = (name) => !!name && (STUB_LIBC_RE.test(name) || STUB_RUNTIME_RE.test(name) || STUB_SWIFT_META_RE.test(name));
   const taintedName = (name, addr = null) => {
     if (name) {
       const v = getVendor(name);
-      if (v && vendorConflicts(goal.id, v)) return true;
+      if (v && vendorConflicts(goal.id, v, goal.text)) return true;
     }
     if (normalizedClassOwners && addr != null) {
       const a = typeof addr === 'bigint' ? addr : safeBigInt(addr);
       const ownerInfo = a != null ? normalizedClassOwners.get(a) : null;
       if (ownerInfo) {
         const ov = vendorOfClassOwners(ownerInfo.primaryOwner, ownerInfo.sharedOwners, getVendor);
-        if (ov && vendorConflicts(goal.id, ov)) return true;
+        if (ov && vendorConflicts(goal.id, ov, goal.text)) return true;
       }
     }
     return false;
@@ -1516,12 +1517,12 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   const peripheral = (c) => {
     if (hasPeripheralScope(c)) return true;
     if (c.reasons.some((r) => r.code === REASON.NAME && r.detail?.role === 'non-value')) return true;
-    return !!(c.name && symbolRole(c.name) === 'non-value');
+    return !!(c.name && (symbolRole(c.name) === 'non-value' || isStubSymbol(c.name)));
   };
   const tainted = (c) => {
     if (!c) return false;
     const v = vendorChecked.has(c.addr.toString()) ? (c.vendor || null) : vendorOfCandidate(c, getVendor);
-    return !!v && vendorConflicts(goal.id, v);
+    return !!v && vendorConflicts(goal.id, v, goal.text);
   };
   if (hasProgram) {
     const seeds = orderCandidates(Array.from(byAddr.values())).slice(0, 40);
@@ -1594,12 +1595,15 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   const bodyCandidates = bodyWindowFor ? orderCandidates([...byAddr.values()]) : byAddr.values();
   for (const c of bodyCandidates) {
     if (!hasProgram) break;
-    if (c.score <= 10 && c.vendor && vendorConflicts(goal.id, c.vendor)) continue;
+    if (c.score <= 10 && c.vendor && vendorConflicts(goal.id, c.vendor, goal.text)) continue;
+    const isLowVendor = c.vendor?.confidence === 'low';
+    const isTaintedBody = tainted(c) || isStubSymbol(c.name);
+    const shapeWeight = (peripheral(c) ? 0.25 : 1) * (isTaintedBody && !isLowVendor ? 0.5 : 1);
     const called = getCallCount(c.addr);
     if (called >= 3) {
       const isConstGetter = !!(c.name && symbolMutationKind(c.name).kind === 'const-getter');
       const hasStrong = (c.strings || []).some((s) => s.score >= 0.8) || c.reasons.some((r) => (r.code === REASON.NAME || r.code === REASON.CLASS_OWNER) && r.points >= 18);
-      const popPoints = (isConstGetter || !hasStrong) ? POINTS[REASON.POPULAR] * 0.4 : POINTS[REASON.POPULAR];
+      const popPoints = shapeWeight * ((isConstGetter || !hasStrong) ? POINTS[REASON.POPULAR] * 0.4 : POINTS[REASON.POPULAR]);
       addReason(c, REASON.POPULAR, popPoints, { n: called, complete: !program.callsCapped });
     }
     c.calledCount = called;
@@ -1630,7 +1634,6 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     if (!stats.total) continue;
     // Preserve observations but do not let a formatter's/local SDK bookkeeping
     // writes corroborate that it updates the requested domain value.
-    const shapeWeight = peripheral(c) ? 0.25 : 1;
     if (expects.numeric && stats.numeric > 0) addReason(c, REASON.NUMERIC, shapeWeight * Math.min(POINTS[REASON.NUMERIC], 4 * stats.numeric), { mul: stats.mul, div: stats.div, fmul: stats.fmul, farith: stats.farith, complete: stats.covered !== false });
     if (expects.store && stats.store > 0) addReason(c, REASON.STORE, shapeWeight * POINTS[REASON.STORE], { n: stats.store, complete: stats.covered !== false });
     if (expects.compare && stats.cmp > 0) addReason(c, REASON.COMPARE, shapeWeight * POINTS[REASON.COMPARE], { n: stats.cmp, complete: stats.covered !== false });

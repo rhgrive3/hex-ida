@@ -318,7 +318,7 @@ int32_t hex_auto_function(uint8_t* block,U bytes,U stage,U count,U tail) {
     sorted(order,best,unique,[&](U i,U j) { return data[i][5]>data[j][5]; });
     for(U i=0;i<unique && used<4;++i) keep(order[i]);
   } else if(stage==Location || stage==Ranked) {
-    if(!valid_count(h[0],255)) return -1;
+    if(!valid_count(h[0],32767)) return -1;
     for(U i=0;i<count;++i) {
       if(!valid_count(data[i][0],15)) return -1;
       if(stage==Location) {
@@ -363,13 +363,13 @@ int32_t hex_auto_function(uint8_t* block,U bytes,U stage,U count,U tail) {
       auto& r=data[i];
       if(!valid_count(r[0],65535)) return -1;
       U bits=r[0];
-      const bool write=bits&15,covered=r[1] && r[2];
+      const bool strong_write=bits&7,write=bits&15,covered=r[1] && r[2];
       const bool writes=r[3] || (covered && (r[4]>0 || r[5]>0));
       const bool none=covered && r[6]>0 && !r[4] && !r[5];
       r[10]=(r[7] || (bits&384)) && !write && !(bits&112) && (r[8]>0 || (none && h[0]));
       r[11]=r[10] && !(bits&512);
-      r[12]=r[9]>=1 && !(bits&1024) && (write || (writes && h[0]))?(write?5:2.6):0;
-      r[13]=write;
+      r[12]=r[9]>=1 && !(bits&1024) && (write || (writes && h[0]))?(strong_write?5:write?2.8:2.6):0;
+      r[13]=strong_write;
       if(r[10] || r[12]) keep(i);
     }
   } else if(stage==Anchors) {

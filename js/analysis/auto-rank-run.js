@@ -14,7 +14,9 @@ import { increaseLeads, virtualUpdates } from './auto-operation-wasm.js';
 
 const VENDOR_KIND = new Map([
   ['system', 1], ['ads', 2], ['crypto', 3], ['purchase', 4],
-  ['analytics', 5], ['marketing', 5], ['support', 5], ['media', 5], ['ui', 5], ['test', 5],
+  ['analytics', 5], ['marketing', 5], ['support', 5], ['test', 5], ['stdlib', 5],
+  ['library', 6], ['engine', 6], ['runtime', 6],
+  ['media', 7], ['ui', 7],
 ]);
 export function encodeVendor(value) {
   return value ? (VENDOR_KIND.get(value.kind) ?? 6) | (value.confidence === 'low' ? 8 : 0) : 0;
@@ -501,7 +503,7 @@ function body(ctx, machine, kind) {
   }
   for (const {c,out} of machine.execute(stage.body, events).emitted) {
     const st = c.value.stats;
-    if (out[1]) addReason(c, 'popular', out[1], {n:c.value.calledCount,complete:!ctx.program.callsCapped}, kind);
+    if (out[1] || c.value.calledCount >= 3) addReason(c, 'popular', out[1], {n:c.value.calledCount,complete:!ctx.program.callsCapped}, kind);
     if (!st) continue;
     const complete = st.covered !== false;
     if (out[2]) addReason(c, 'numeric', out[2], {mul:st.mul,div:st.div,fmul:st.fmul,farith:st.farith,complete}, kind);
