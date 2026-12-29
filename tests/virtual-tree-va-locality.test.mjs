@@ -451,8 +451,8 @@ describe('virtual-tree VA-locality (sandwich) classification', () => {
   it('does not inflate semantic-namer confidence for VA-locality-placed functions', () => {
     const anchorL = 0x10a000000n;
     const vaLocZero = 0x10a000040n; // zero direct evidence -> must stay low
-    const vaLocWithString = 0x10a000080n; // single direct string -> medium (not high)
-    const anchorR = 0x10a0000c0n; // true Tier-1 anchor with direct string -> high
+    const vaLocWithString = 0x10a000080n; // direct evidence -> medium (not high)
+    const anchorR = 0x10a0000c0n; // true Tier-1 anchor with the same evidence -> high
 
     const unifiedMetadata = {
       methodsByFn: new Map([
@@ -464,6 +464,8 @@ describe('virtual-tree VA-locality (sandwich) classification', () => {
       [vaLocWithString, ['save_coin_balance']],
       [anchorR, ['save_coin_balance']],
     ]);
+    // The word alone only suggests saving (REG-NAME-CONFIDENCE). The call shows it.
+    const apisByFunc = new Map([[vaLocWithString, ['_fwrite']], [anchorR, ['_fwrite']]]);
     const functions = new BigUint64Array([anchorL, vaLocZero, vaLocWithString, anchorR]);
 
     const virtualTree = buildVirtualFolderTree({
@@ -479,6 +481,7 @@ describe('virtual-tree VA-locality (sandwich) classification', () => {
       unifiedMetadata,
       virtualTree,
       stringsByFunc,
+      apisByFunc,
       functions,
     });
 

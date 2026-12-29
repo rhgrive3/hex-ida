@@ -52,7 +52,11 @@ struct RmwHit {
   int32_t disp;
   uint8_t base_reg;
   uint8_t op_kind; // 1=sub, 2=add
-  uint8_t flags;   // bit0=clamped, bit1=float
+  // bit0=clamped, bit1=float, bit4=the field only moves by one.
+  // REG-NAME-UNIT-STEP (tests/semantic-namer.test.mjs): bainary-test
+  // 0x1009640ec is `ldr w9,[x8,#8]; subs w9,w9,#1; str w9,[x8,#8]; b.eq`,
+  // the release of a shared object, and was named as saving a value.
+  uint8_t flags;
   uint8_t width;
   uint32_t arith_off;
 };
@@ -1174,6 +1178,7 @@ inline uint32_t scan_arm64_rmw_core(const uint8_t* code_ptr, uint32_t code_len,
     int32_t disp;
     uint32_t load_off;
     uint32_t arith_off;
+    bool unit_step = false;
   };
 
   constexpr uint32_t MAX_PENDING = 16u;
@@ -1399,7 +1404,8 @@ inline uint32_t scan_arm64_rmw_core(const uint8_t* code_ptr, uint32_t code_len,
               pending[i].disp,
               pending[i].base_reg,
               pending[i].op_kind,
-              static_cast<uint8_t>((clamped ? 1u : 0u) | (pending[i].is_float ? 2u : 0u)),
+              static_cast<uint8_t>((clamped ? 1u : 0u) | (pending[i].is_float ? 2u : 0u) |
+                                   (pending[i].unit_step ? 16u : 0u)),
               pending[i].width,
               pending[i].arith_off,
             };
@@ -1435,6 +1441,8 @@ inline uint32_t scan_arm64_rmw_core(const uint8_t* code_ptr, uint32_t code_len,
         const bool match_rm = has_rm && (rm == pending[i].val_reg);
         if ((is_sub && match_rn) || (!is_sub && (match_rn || match_rm))) {
           pending[i].val_reg = rd;
+          // ADD/SUB(S) immediate, unshifted #1, as the only arithmetic.
+          pending[i].unit_step = pending[i].op_kind == 0u && (w & 0x1FFFFC00u) == 0x11000400u;
           pending[i].op_kind = is_sub ? 1u : 2u;
           pending[i].arith_off = off;
           modified_mask |= static_cast<uint16_t>(1u << i);
@@ -1456,6 +1464,7 @@ inline uint32_t scan_arm64_rmw_core(const uint8_t* code_ptr, uint32_t code_len,
           m &= static_cast<uint16_t>(m - 1u);
           if (!pending[i].is_float &&
               (pending[i].val_reg == crn || pending[i].val_reg == crm)) {
+            pending[i].unit_step = false; // a selected bound, not a bare count
             pending[i].val_reg = crd;
             pending[i].clamped = true;
           }

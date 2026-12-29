@@ -145,8 +145,8 @@ describe('semantic-namer (Track T4)', () => {
     assert.deepEqual(card.evidence.callerOwners, ['Game::UI::ShopDialog']);
 
     assert.equal(card.naming.confidence, 'high');
-    assert.equal(card.naming.labelJa, 'コインの検証と保存');
-    assert.equal(card.naming.nameEn, 'verifyAndSaveCoin');
+    assert.equal(card.naming.labelJa, 'コインの検証と上限付き更新');
+    assert.equal(card.naming.nameEn, 'verifyAndUpdateCoin');
     assert.ok(card.naming.reasons.length >= 3);
 
     // Sibling method has ownStrings so also high; caller has only Tier 1 owner so medium.

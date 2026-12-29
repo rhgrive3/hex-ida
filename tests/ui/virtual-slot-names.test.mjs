@@ -25,6 +25,8 @@ const SLOTS = [
   [0x100007000n, 150, card('processCoin', { ownStrings:['coin_title'] })],
   [0x100008000n, 151, card('getHP_v151')],
   [0x100009000n, 152, null],
+  // The engine knows the class only (REG-NAME-NO-ACTION).
+  [0x10000a000n, 153, card('methodOfCoin_Abstruct', { ownStrings:['coin_title'] })],
 ];
 
 function rows({ names = new Map(), slots = SLOTS } = {}) {
@@ -45,7 +47,7 @@ test('a row names the slot, and an inferred name only where the function shows t
   assert.match(row(148), /推定 saveBattleData/);
   assert.match(row(149), /推定 purchaseCoin/);
   assert.match(row(151), /推定 getHP_v151/);
-  for (const slot of [1, 25, 147, 150, 152]) assert.doesNotMatch(row(slot), /推定/, 'slot ' + slot);
+  for (const slot of [1, 25, 147, 150, 152, 153]) assert.doesNotMatch(row(slot), /推定/, 'slot ' + slot);
   assert.match(row(147), /「set\/win_window03_oshirase_set」を参照/);
   assert.match(row(25), /cocos2d::CCNode の実装.*0x100002000/i);
   assert.doesNotMatch(row(1), /の実装/, 'code shared by several classes is not given to one of them');

@@ -171,6 +171,21 @@ void cluster_label(Text s, Writer& out) {
   }
 }
 
+// REG-NAME-CLOSURE (tests/semantic-namer.test.mjs). A::open::$_0 was
+// "Obj0". The number of a closure ($_0, lambda, lambda#2) names nothing.
+bool closure(Text s) {
+  U i;
+  if (at(s,0,lit(u"$_"))) i=2;
+  else if (at(s,0,lit(u"lambda"))) {
+    if (s.n==6) return true;
+    if (s[6]!='#') return false;
+    i=7;
+  } else return false;
+  if (i==s.n) return false;
+  while (i<s.n && digit(s[i])) ++i;
+  return i==s.n;
+}
+
 Text subject(Text s, Text generic) {
   U depth=0,start=0;
   Text last{}, best{};
@@ -184,7 +199,7 @@ Text subject(Text s, Text generic) {
       if (pos) part=part.slice(0,pos);
       if (part.n) {
         last=part;
-        if (!listed(part,generic)) best=part;
+        if (!closure(part) && !listed(part,generic)) best=part;
       }
       if (!use_dot) ++i;
       start=i+1;
@@ -745,6 +760,13 @@ struct Proof {
   U rmw, clamped, direct, sibling, sibling_mask, own_mask, subject, folder;
   U confidence, first, second, subject_source, has_write, subject_id, empty_slot, shared;
 };
+// Evidence::start and the initial Proof::has_write: the purposes that the
+// function's own calls match, then two marks for direct crypto evidence.
+constexpr U own_crypto=1u<<16, hinted_crypto=1u<<17;
+constexpr U large_function=4; // KiB, about 1,000 instructions
+// REG-NAME-LOOSE-TOPIC: the `loose` rows of SUBJECT_DICTIONARY, whose topic is
+// a guess (SkillRhgr counts a timer, it was updateCombatDamage).
+constexpr U loose_topics=0x1bffc0;
 static_assert(sizeof(Proof)==96);
 bool decide(U* p,U words,U n) {
   if (words<4 || n>(words-4)/24) return false;
@@ -752,40 +774,60 @@ bool decide(U* p,U words,U n) {
   for (U i=0;i<n;++i) {
     auto& r=rows[i];
     const bool first=r.owner || (!r.locality && r.source>=1 && r.source<=3);
-    const bool role=r.source==4 || r.kind==4;
+    const bool role=r.source==4 || (r.kind&15)==4;
     const bool named=r.labels || r.api || r.crypto;
-    r.has_write=r.write || r.rmw || r.has_write;
+    // REG-NAME-CONFIDENCE (tests/semantic-namer.test.mjs). The owner and
+    // the action have separate grounds; the name is as sure as the weaker
+    // one. bainary-test had 12,000 high "save" names from a changed field,
+    // and battlecats sub_1000AA4B4 (the whole battle update) "saveHealth".
+    // A call shows an action. A word in a text or a changed field only
+    // suggests it, and texts of sibling methods say nothing about it.
+    const U calls=r.has_write, size=r.kind>>4;
+    const bool large=size>=large_function, state=r.write || r.rmw;
+    r.has_write=state || (calls&4);
     const bool proof=named || r.has_write;
-    r.confidence=first && proof ? 2 : first || named || role ? 1 : 0;
-    ++p[r.confidence];
     r.empty_slot=!r.owner && (!r.source || r.source==7 || (r.locality && !role)) &&
       !proof && !r.direct && !r.shared;
     r.subject_source=r.owner ? 1 : r.folder ? 2 : 3;
+    // REG-NAME-SUBJECTS. Its texts name both HP and battle. The first word
+    // of the dictionary is not the subject of a text about several.
+    if (r.subject_source==3 && U(__builtin_popcount(r.subject))>=(large?2u:3u)) r.subject=0;
     r.subject_id=r.subject ? U(__builtin_ctz(r.subject))+1 : 0;
     // Return a presentation hint in the consumed direct-evidence word.
     // A caller is evidence even when it cannot raise confidence.
     const bool empty=!proof && !r.sibling && !(r.direct&2);
-    r.direct=!empty?0:r.owner && r.confidence==1?2:1;
-    r.first=r.second=0;
-    if (!r.confidence) continue;
-    U mask=first && !proof && r.sibling ? r.sibling_mask : r.own_mask;
-    if (!(mask&1)) mask=0;
-    auto emit=[&](U id) {
-      if (!r.first) r.first=id;
-      else if (!r.second) r.second=id;
-    };
-    const bool save=r.has_write || (mask&4), verify=mask&2;
-    if (mask&64) emit(1);
-    if (verify) emit(2);
-    if (r.crypto && ((!save && !verify) || (mask&16))) emit(3);
-    if (save) emit(4);
-    else {
-      if (r.rmw || (mask&512)) emit(r.clamped ? 5 : 6);
-      if (mask&8) emit(7);
+    // An action that is only suggested does not dilute one that is shown.
+    U actions[2][2]={}, used[2]={};
+    if (first || named || role) {
+      const U mask=(r.own_mask&1) ? r.own_mask : 0;
+      auto emit=[&](U id,bool sure) {
+        const bool shown=sure && !large;
+        if (used[shown]<2) actions[shown][used[shown]++]=id;
+      };
+      const bool save=(calls|mask)&4, verify=mask&2;
+      if (mask&64) emit(1,calls&64);
+      if (verify) emit(2,calls&(2|own_crypto));
+      if (r.crypto && (calls&own_crypto) && ((!save && !verify) || (mask&16)))
+        emit(3,calls&(16|hinted_crypto));
+      if (save) emit(4,calls&4);
+      else {
+        // A changed value and a text that names the change agree.
+        if ((state && !large) || (mask&512))
+          emit(r.clamped ? 5 : 6,r.clamped || (calls&512) || (state && (mask&512)));
+        if (mask&8) emit(7,calls&8);
+      }
+      if (mask&32) emit(8,calls&32);
+      if (mask&128) emit(9,calls&128);
+      if (mask&256) emit(10,calls&256);
     }
-    if (mask&32) emit(8);
-    if (mask&128) emit(9);
-    if (mask&256) emit(10);
+    const bool strong=used[1];
+    r.first=actions[strong][0];
+    r.second=actions[strong][1];
+    r.confidence=!first && !named && !role ? 0 :
+      r.owner && strong && !(r.subject_id && (loose_topics>>(r.subject_id-1)&1)) ? 2 :
+      r.owner || r.first || r.subject_id || r.subject_source==2 ? 1 : 0;
+    ++p[r.confidence];
+    r.direct=!empty?0:r.owner && r.confidence==1?2:1;
   }
   return true;
 }
@@ -926,7 +968,7 @@ bool evidence_rows(Evidence* rows,U n,const U* data,U units,U rule_ids,bool shar
       r.type[r.types++]=label;
     };
     for (U j=0;j<r.hints;++j) add(hints[j]);
-    bool save=false;
+    U direct=r.hints ? own_crypto|hinted_crypto : 0;
     for (U j=0;j<=r.strings+r.apis;++j) {
       const U id=j?own[j-1]:r.owner;
       if (!id) continue;
@@ -941,7 +983,9 @@ bool evidence_rows(Evidence* rows,U n,const U* data,U units,U rule_ids,bool shar
         r.pool=data[id-1];
         pool=data+start;
       }
-      if (j>r.strings && data[id+2]) save=true;
+      if (j>r.strings) direct|=data[id+2]&0x3ff;
+      // A call with a crypto marker (CC_SHA256) shows that action itself.
+      if (j && data[id]) direct|=j>r.strings ? own_crypto|16u : own_crypto;
       for (U k=0;k<data[id];++k) add(data[id+3+k]);
     }
     for (U j=0;j<r.pool && r.siblings<12;++j) {
@@ -962,7 +1006,7 @@ bool evidence_rows(Evidence* rows,U n,const U* data,U units,U rule_ids,bool shar
         if (data[id] && !data[id+1]) add(data[id+3]);
       } else add(data[id+1]);
     }
-    r.start=save;
+    r.start=direct;
   }
   return true;
 }

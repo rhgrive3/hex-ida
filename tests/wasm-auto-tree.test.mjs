@@ -954,7 +954,8 @@ test('REG-TREE-OWNER-POOL: validate one subject and pool, excluding own strings 
     assert.equal(run(), -1);
     words[14] = 1;
     assert.equal(run(), 0);
-    assert.deepEqual([...words.slice(0, 4)], [0, 1, 1, 7]);
+    // Both rows know their class and no action, which is never high.
+    assert.deepEqual([...words.slice(0, 4)], [0, 2, 0, 7]);
     assert.equal((words[4] >>> 15) & 63, 34);
     assert.equal(words[4] >>> 22, 0);
     assert.equal(words[5] >>> 22, 1);
@@ -1146,9 +1147,9 @@ test('REG-TREE-OWNER-SUBJECT: classify once per owner, keeping literal, generic 
   const result = checkNames({ cxxRtti: { byFunction } });
   assert.equal(getWasmCallCount('auto_tree.23') - before, 1);
   assert.equal(getWasmCallCount('auto_tree.1'), transform);
-  assert.equal(result.byFunction.get(base).naming.nameEn, 'processCoin');
-  assert.equal(result.byFunction.get(base + 2n).naming.nameEn, 'processObj2Cat');
-  assert.equal(result.byFunction.get(base + 5n).naming.labelJa, 'A\0Bの処理');
+  assert.equal(result.byFunction.get(base).naming.nameEn, 'methodOfCoinShop_Manager');
+  assert.equal(result.byFunction.get(base + 2n).naming.nameEn, 'methodOfObj2Cat');
+  assert.equal(result.byFunction.get(base + 5n).naming.labelJa, 'X::A\0B のメソッド（処理は未確定）');
 });
 
 test('REG-TREE-OWNER-SUBJECT: bound input, dictionary and expanded literals before decoding', () => {
@@ -1962,11 +1963,11 @@ test('REG-RTTI-SLOT-NAME: distinguish virtual slots in JS and WASM without borro
   assert.ok(names.get(base).naming.reasons.some(r => r.includes('vtable') && r.includes('9')));
   assert.equal(names.get(base + 1n).naming.nameEn, 'Coin_Abstruct_vfunc_0');
   assert.equal(names.get(base + 2n).naming.nameEn, 'Coin_Default_vfunc_9');
-  for (let i = 3n; i <= 6n; i++) assert.equal(names.get(base + i).naming.nameEn, 'processCoin');
+  for (let i = 3n; i <= 6n; i++) assert.equal(names.get(base + i).naming.nameEn, 'methodOfCoin_Abstruct');
 
   const methodsByFn = new Map([[base, { className: 'Other::Owner', language: 'cpp', isShared: false }]]);
   const mixed = checkNames({ ...input, unifiedMetadata: { methodsByFn } });
-  assert.equal(mixed.byFunction.get(base).naming.nameEn, 'processOwner');
+  assert.equal(mixed.byFunction.get(base).naming.nameEn, 'methodOfOwner');
   const direct = checkNames({ ...input, stringsByFunc: new Map([[base, ['verify', 'save']]]) });
   assert.equal(direct.byFunction.get(base).naming.nameEn, 'verifyAndSaveCoin');
 });
@@ -2011,9 +2012,126 @@ test('REG-RET-ONLY-NAME: a body that only returns gets no action name from its s
   const tinyFunctions = classifyTinyFunctions({ ...wasm, functions: functions.slice(0, 1), codeBytes, textVa: base, arch: 'arm64' });
   assert.equal(tinyFunctions.byAddress.get(base)?.kind, 'ret-only');
   const input = { unifiedMetadata: { methodsByFn }, stringsByFunc: new Map([[base + 8n, ['/_TitleMst.save']]]) };
-  assert.equal(checkNames(input).byFunction.get(base).naming.nameEn, 'saveAppController', 'the borrowed name without the body');
+  assert.equal(checkNames(input).byFunction.get(base).naming.nameEn, 'methodOfAppController', 'only its class without the body');
   const names = checkNames({ ...input, tinyFunctions }).byFunction;
   assert.equal(names.get(base).naming.nameEn, null);
   assert.equal(names.get(base).naming.confidence, 'low');
-  assert.equal(names.get(base + 8n).naming.nameEn, 'saveAppController');
+  assert.equal(names.get(base + 8n).naming.nameEn, 'saveAppController', 'its own text');
+});
+
+const NAME_OWNER = 'Game::System::Coin::Wallet';
+/** One function per row, named by the manual path and by the engine alike. */
+function namesOf(rows, { owner = NAME_OWNER, size = 64n } = {}) {
+  const at = i => base + BigInt(i) * 0x10000n;
+  const functions = rows.map((row, i) => ({ start: at(i), end: at(i) + (row.size ?? size) }));
+  const of = key => new Map(rows.flatMap((row, i) => row[key] ? [[at(i), row[key]]] : []));
+  const byFunction = new Map(rows.flatMap((row, i) => row.owner === null ? []
+    : [[at(i), { primaryOwner: row.owner ?? owner, isShared: false }]]));
+  // One hit of another function keeps the sizes known for rows without any.
+  const hits = rows.flatMap((row, i) => (row.rmw ?? []).map(hit => ({ fnVa: at(i), ...hit })));
+  hits.push({ fnVa: base - 4n });
+  const cards = checkNames({ functions, cxxRtti: { byFunction }, stringsByFunc: of('strings'),
+    apisByFunc: of('apis'), rmw: { hits } }).byFunction;
+  return rows.map((_, i) => cards.get(at(i)).naming);
+}
+const brief = ({ nameEn, confidence }) => [nameEn, confidence];
+
+test('REG-NAME-SAVE: a changed field is an update, and only a lasting write is saving', () => {
+  const names = namesOf([
+    { rmw: [{}] },
+    { apis: ['_objc_storeStrong'] },                                        // -[X .cxx_destruct]
+    { apis: ['_objc_msgSend$setObject:forKey:'] },                          // a dictionary
+    { apis: ['_objc_msgSend$standardUserDefaults', '_objc_msgSend$boolForKey:'] }, // reads
+    { strings: ['ImageSaver', 'savedAt', 'AppStore'] },
+    { apis: ['_objc_msgSend$standardUserDefaults', '_objc_msgSend$setObject:forKey:'] },
+    { apis: ['_objc_msgSend$setBool:forKey:'] },
+    { apis: ['_SecItemAdd'] },
+    { apis: ['_sqlite3_step'] },
+    { apis: ['_fwrite'] },
+    { apis: ['_objc_msgSend$archivedDataWithRootObject:'] },
+    { apis: ['_objc_msgSend$writeToFile:atomically:'], rmw: [{}] },
+    { strings: ['SaveData.dat'] },
+  ]);
+  assert.deepEqual(names.slice(0, 5).map(brief), [
+    ['updateCoin', 'medium'], ['methodOfWallet', 'medium'], ['methodOfWallet', 'medium'],
+    ['loadCoin', 'medium'], ['methodOfWallet', 'medium']].map(([name, level]) =>
+    [name.replace('Coin', 'Currency'), level]));
+  assert.equal(names[0].labelJa, '通貨の値の更新');
+  assert.deepEqual(names.slice(5).map(brief), [
+    ['saveCurrency', 'medium'], // the receiver of setObject: is only likely
+    ...Array(6).fill(['saveCurrency', 'high']),
+    ['saveCurrency', 'medium']], 'a word in a text suggests saving, a call shows it');
+});
+
+test('REG-NAME-NO-ACTION: a known class alone names the class, not a process', () => {
+  const [plain, closure, generic, text, nothing] = namesOf([
+    {}, { owner: 'EvolveWindow::open::$_0::lambda#2' }, { owner: 'Game::Coin::Manager' },
+    { owner: null, strings: ['stage_start'] }, { owner: null, strings: ['zz_top'] },
+  ]);
+  assert.equal(plain.labelJa, NAME_OWNER + ' のメソッド（処理は未確定）');
+  assert.deepEqual(brief(plain), ['methodOfWallet', 'medium']);
+  assert.deepEqual(brief(closure), ['methodOfEvolveWindow_Open', 'medium']);
+  assert.deepEqual(brief(generic), ['methodOfCoin_Manager', 'medium']);
+  assert.deepEqual(brief(text), ['relatedToBattle', 'medium']);
+  assert.equal(text.labelJa, 'クエスト・バトルに関わる処理（内容は未確定）');
+  assert.deepEqual(brief(nothing), [null, 'low'], 'neither a class, a topic nor an action');
+});
+
+test('REG-NAME-RUNTIME: runtime helpers and siblings show no action', () => {
+  const names = namesOf([
+    { apis: ['_objc_msgSend$errorCount', '_objc_msgSendSuper2'] },
+    { apis: ['_objc_loadWeakRetained'] },
+    { apis: ['_objc_msgSend$objectForKeyedSubscript:', '_objc_msgSend$addObject:'] },
+    { strings: ['purchase_failed'], owner: 'Shop::Panel' },
+    { owner: 'Shop::Panel' },
+    { apis: ['_send'] },
+    { apis: ['_objc_msgSend$dataTaskWithRequest:'] },
+    { apis: ['_fmodf'] }, { apis: ['_objc_msgSend$transactionId'] }, { strings: ['e003_all_btn_save01.png'] },
+  ]).map(brief);
+  for (const i of [7, 8, 9]) assert.deepEqual(names[i], ['methodOfWallet', 'medium'], 'row ' + i);
+  for (const i of [0, 1, 2]) assert.deepEqual(names[i], ['methodOfWallet', 'medium'], 'row ' + i);
+  assert.match(names[3][0], /^purchase/);
+  assert.deepEqual(names[4], ['methodOfPanel', 'medium'], 'the text of a sibling');
+  assert.deepEqual(names.slice(5, 7), [['syncNetworkCurrency', 'high'], ['syncNetworkCurrency', 'high']]);
+});
+
+test('REG-NAME-CONFIDENCE: a large function is not named after one of its subjects', () => {
+  // battlecats sub_1000AA4B4, the battle update of every frame, was
+  // saveHealth / 体力の保存 with high confidence. Its own evidence:
+  const battle = { owner: null, strings: ['battle_zoom_y', 'battle_metal_killer_hp_type', 'boost_speed'],
+    apis: ['__ZdlPv', '___dynamic_cast', '_memmove'], rmw: Array(40).fill({ clamped: true }) };
+  const names = namesOf([
+    { ...battle, size: 0x9000n }, battle,
+    { rmw: [{ clamped: true }] }, { rmw: [{ clamped: true }], size: 0x9000n },
+    { apis: ['_fwrite'], size: 0x9000n }, { apis: ['_fwrite'], size: 0xfffn },
+    { owner: null, strings: ['hp', 'battle', 'coin'] },
+    { rmw: [{}], strings: ['wallet_add_coins'] }, { strings: ['wallet_add_coins'] }, { apis: ['CC_SHA256'] },
+  ]).map(brief);
+  assert.deepEqual(names[0], [null, 'low']);
+  assert.equal(names[1][1], 'medium', 'without a class the subject is only suggested');
+  assert.deepEqual(names.slice(2), [['updateCurrency', 'high'], ['methodOfWallet', 'medium'],
+    ['saveCurrency', 'medium'], ['saveCurrency', 'high'], [null, 'low'],
+    ['updateCurrency', 'high'], ['updateCurrency', 'medium'], ['transformCryptoCurrency', 'high']],
+  'a text and a change that agree, the text alone, a call');
+});
+
+test('REG-NAME-LOOSE-TOPIC: a topic guessed from a class word is not high', () => {
+  // SkillRhgr853 counts a timer down (bainary-test 0x100468ea8), ADJUserDefaults
+  // holds SDK settings, UICKeyChainStore is no shop. One word for each topic row.
+  const loose = ['SkillRhgr853', 'ShieldBox', 'LevelLabel', 'DropShadow', 'UICKeyChainStore', 'CardCell', 'EventBus',
+    'ADJUserDefaults', 'FileLock', 'NetworkURLSession', 'LayoutGuard', 'RequestBuilder', 'ViewModel', 'AdBreak'];
+  const exact = ['CoinBox', 'GemBox', 'WalletBox', 'StaminaBox', 'HpBox', 'ManaBox', 'SoundBox', 'BossDondoro'];
+  const names = namesOf([...loose, ...exact].map(owner => ({ owner, rmw: [{ clamped: true }] }))).map(brief);
+  for (const [i, [name, confidence]] of names.entries()) {
+    assert.match(name, /^update/);
+    assert.equal(confidence, i < loose.length ? 'medium' : 'high', [...loose, ...exact][i]);
+  }
+});
+
+test('REG-NAME-UNIT-STEP: releasing a shared object is not an update', () => {
+  const [release, mixed] = namesOf([{ rmw: [{ flags: 17, clamped: true }] },
+    { rmw: [{ flags: 17, clamped: true }, { flags: 0 }] }]);
+  assert.deepEqual(brief(release), ['methodOfWallet', 'medium']);
+  assert.deepEqual(brief(mixed), ['updateCurrency', 'medium']);
+  assert.ok(mixed.reasons.some(reason => reason.includes('RMW 1 件）')));
 });
