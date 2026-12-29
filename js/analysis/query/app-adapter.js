@@ -15,7 +15,6 @@ import { withCxxReturnedMemberPreference } from './cxx-semantic-preference.js';
 import { jevShortlist } from '../../pinpoint.js';
 import { buildCTranslationUnit } from './translation-unit.js';
 import { inferFunctionTypes, objcDeclaration, objcDisplaySignature } from '../../types.js';
-import { countObjcMethodTypeArgs } from '../../objc-legacy.js';
 import { loadDataSlots, loadObjcClassCalls } from '../../decompiler/data-slots.js';
 import { resolveABIPlugin } from '../../targets/abi/index.js';
 import { riscvAbiFromElfFlags } from '../../targets/abi/riscv-lp64.js';
@@ -2094,14 +2093,14 @@ export function objcClassCallAbi(app, owner, selector) {
   if (matches.length !== 1) return null;
   const m = matches[0];
   if (m.source !== 'class' || !m.classMethod || m.selector !== selector || m.imp == null) return null;
-  const decl = objcDeclaration(app, m.imp);
+  const decl = objcDeclaration(app, m.imp, {includeParamEncodings:true});
   if (!decl?.types || decl.name !== '+[' + owner + ' ' + selector + ']' ||
       decl.encoding !== m.types || !['bool','void','id'].includes(decl.returnType)) return null;
   const count = decl.types.length;
   if (count < 3 || count > 8) return null;
   // REG-OBJC-MULTI-CLASS: SEL and block objects each occupy a GP slot.
   // Check the exact offsets and keep @? distinct from @ for consensus.
-  const args = countObjcMethodTypeArgs(m.types)?.slice(3);
+  const args = decl.paramEncodings?.slice(2);
   if (args?.length !== count - 2 || args.some(t => !['@','@?',':'].includes(t))) return null;
   const ret = decl.returnType === 'bool' ? 'B' : decl.returnType === 'id' ? '@' : 'v';
   const encoded = ret + (8 * count) + '@0:8' + args.map((t, i) => t + (16 + i * 8)).join('');
