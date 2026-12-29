@@ -409,7 +409,11 @@ function bindOrdinal(raw, pointerFormat) {
   return null;
 }
 
-/** Decode `dyld_chained_starts_in_segment` fields for the owning segment. */
+/**
+ * Decode `dyld_chained_starts_in_segment` fields for the owning segment.
+ * @param {bigint} slot
+ * @param {{ vmaddr: bigint }} seg
+ */
 function segmentStarts(starts, segIndex, slot, seg) {
   const st = starts.get(segIndex);
   if (!st) return null;
@@ -448,6 +452,7 @@ function segmentFor(segments, addr) {
   return null;
 }
 
+/** @param {(bytes: number) => boolean} [takeRead] */
 function makeBlockReader(file, takeRead = () => true) {
   const BLOCK = 64 * 1024;
   const cache = new Map();
@@ -546,6 +551,7 @@ function createSlotPointerReader(image, imports, read64, workBudget, exhausted) 
      review). */
   const chainMembersCache = new Map();
   const pageChainMemo = new Map();
+  /** @param {bigint} slot */
   return async (slot) => {
     const hit = segmentFor(image.segments, slot);
     if (!hit || hit.s.validFileRange === false) return null;
@@ -668,7 +674,11 @@ function walkTable(view, entryAt) {
 
 const SLOT_ROLES = { __objc_selrefs:'selector', __objc_classrefs:'class', __objc_superrefs:'class', __objc_protorefs:'protocol' };
 
-/** What code names when it uses this pointer slot, or null for a plain table entry. */
+/**
+ * What code names when it uses this pointer slot, or null for a plain table entry.
+ * @param {{ section: string, addr: bigint }} table
+ * @param {bigint} site
+ */
 function slotObject(table, site) {
   // struct __CFString { isa, flags, characters, length }: 32 bytes each.
   if (table.section === '__cfstring') return (site - table.addr) % 32n === 16n ? { address:site - 16n, role:'string-object' } : null;

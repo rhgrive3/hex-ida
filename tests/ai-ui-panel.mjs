@@ -37,7 +37,9 @@ await run(async ({ browser }) => {
   check('the practice sample opens its _main function in pseudo-C',
     base.main != null && base.screen && base.hash === '#/function/' + base.main + '/pseudocode', JSON.stringify(base));
 
-  const storeFilter = await page.evaluate(async () => {
+  // #10223: a listing selection must leave _main intact in pseudocode.
+  // Exercise the same Store change with the listing visible in Code.
+  const changeSelection = () => page.evaluate(async () => {
     const panel = window.__hexAi.panel;
     const originalUpdate = panel.update;
     let updates = 0;
@@ -60,7 +62,8 @@ await run(async ({ browser }) => {
       await new Promise((resolve) => setTimeout(resolve, 80));
       const irrelevantUpdates = updates;
 
-      const beforeContext = document.querySelector('.ai-context-chip')?.textContent || '';
+      const chip = () => document.querySelector('#ai-panel .ai-context-chip').textContent;
+      const beforeContext = chip();
       const total = app.viewer.totalRows;
       const selected = app.viewer.selectedRow;
       const originalViewerSelected = selected;
@@ -74,7 +77,8 @@ await run(async ({ browser }) => {
         irrelevantUpdates,
         contextUpdates: updates,
         beforeContext,
-        afterContext: document.querySelector('.ai-context-chip')?.textContent || '',
+        afterContext: chip(),
+        targetAddress: '0x' + app.viewer.rowAddress(target).toString(16).toUpperCase(),
       };
       if (originalViewerSelected >= 0) app.viewer.select(originalViewerSelected, false);
       else app.viewer.deselect();
@@ -87,10 +91,20 @@ await run(async ({ browser }) => {
       window.__hexAi.close();
     }
   });
-  check('unrelated Store changes do not rerender the AI panel', storeFilter.irrelevantUpdates === 0, JSON.stringify(storeFilter));
+  const inFunction = await changeSelection();
+  check('a hidden listing selection keeps the function context',
+    inFunction.beforeContext === '_main' && inFunction.afterContext === '_main', JSON.stringify(inFunction));
+  await page.evaluate(() => window.__hexUi.router.navigate('/code'));
+  await page.waitForFunction(() => window.__hexUi.router.current.route.id === 'code');
+  const storeFilter = await changeSelection();
+  check('unrelated Store changes do not rerender the AI panel',
+    inFunction.irrelevantUpdates === 0 && storeFilter.irrelevantUpdates === 0, JSON.stringify({ inFunction, storeFilter }));
   check('a real selection Store change refreshes the context chip',
-    storeFilter.contextUpdates >= 1 && storeFilter.afterContext !== storeFilter.beforeContext,
+    storeFilter.contextUpdates >= 1 && storeFilter.afterContext !== storeFilter.beforeContext &&
+      storeFilter.afterContext.split(' · ')[0] === storeFilter.targetAddress,
     JSON.stringify(storeFilter));
+  await page.evaluate((hash) => window.__hexUi.router.navigate(hash.slice(1)), base.hash);
+  await page.waitForFunction((hash) => location.hash === hash, base.hash);
 
   const real = await page.evaluate(() => {
     const region = window.__app.codeRegion();

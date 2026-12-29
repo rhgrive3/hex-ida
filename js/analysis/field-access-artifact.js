@@ -138,7 +138,9 @@ function entryFor(backend, requestParams, autoWasm) {
   return entry;
 }
 
-export function fieldAccessRegion(backend, region, offset, size, { signal, autoWasm = false } = {}) {
+/** @param {{ signal?: AbortSignal | null, autoWasm?: boolean }} [options] */
+export function fieldAccessRegion(backend, region, offset, size, options = {}) {
+  const { signal, autoWasm = false } = options;
   if (!backend || region?.id == null || region.id === '') return Promise.resolve({ regionId:region?.id || null, results:[], complete:false, reason:'field-access-unavailable' });
   if (signal?.aborted) return Promise.reject(abortError(signal));
   const requestParams = canonicalRequest(region, offset, size);

@@ -56,6 +56,7 @@ export function createPointerWindowResolver({ read, resolveMany, resolveOne, imp
   }
 
   // The block's answer for this storage word, or null when it has none.
+  /** @param {bigint} rawValue @param {{ address?: bigint }} context */
   async function rowFor(rawValue, { address }) {
     if (typeof rawValue !== 'bigint' || typeof address !== 'bigint' || address % BigInt(pointerBytes)) return null;
     // A section can start or end inside the block. Never read across its edge:
