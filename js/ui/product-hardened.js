@@ -1,3 +1,5 @@
+import { noFileActions } from './no-file-actions.js';
+import { isStaleSnapshot as staleSnapshot } from './panels/binary-snapshot.js';
 import { prettyName } from '../rtti.js';
 import { resultBadge } from './evidence-model.js';
 import { onResultSourceChange, unknownResult, verdictCertainty } from './unknown-result-display.js';
@@ -8,7 +10,7 @@ import { regionContainingAddress } from '../binary/region-lookup.js';
 import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget, openAddressInPseudocode, requiresAssemblyView } from './product.js';
 import { createProductSurfaceQueries, isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner, functionTabPath } from './registry.js';
-import { h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, tabRail, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText } from './primitives.js';
+import { h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, tabRail, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView, visibleStringText } from './primitives.js';
 import { addrHex } from '../format.js';
 import { engineRequired } from '../core/hex-engine-bridge.js';
 import { menu, toast } from '../ui.js';
@@ -42,25 +44,6 @@ function addressText(value) {
 
 function currentFunctionName(app, address) {
   return prettyName(app.symbols?.nameAt?.(address)) || `sub_${BigInt(address).toString(16).toUpperCase()}`;
-}
-
-function noFileActions(app) {
-  const actions = h('div', 'ui-actions');
-  actions.append(
-    uiButton(text('ファイルを開く', 'Open file'), {
-      cls: 'ui-primary-action',
-      onClick: () => {
-        const registry = window.__hexUi?.actions;
-        if (registry?.has?.('file.open') && typeof registry.run === 'function') registry.run('file.open');
-        else document.getElementById('file-input')?.click();
-      },
-    }),
-    uiButton(text('サンプルで試す', 'Try sample'), {
-      cls: 'ui-secondary-action',
-      onClick: () => app.openSample?.(),
-    }),
-  );
-  return actions;
 }
 
 function verdictBadge(verdict) {
@@ -228,10 +211,6 @@ function inCodeRegion(app, address) {
   return !!region?.exec;
 }
 
-function staleSnapshot(error) {
-  return error?.name === 'AnalysisSnapshotStaleError' || error?.code === 'ANALYSIS_SNAPSHOT_STALE';
-}
-
 /*
  * Background discovery can advance the analysis between taking a snapshot and
  * querying it; opening the first function right after a file loaded used to
@@ -339,18 +318,6 @@ function evidenceList(items) {
 
 function confidenceText(value) {
   return Number.isFinite(value) && value >= 0 && value <= 1 ? `${Math.round(value * 100)}%` : null;
-}
-
-function wrapRouteView(view, routeHost) {
-  const originalGet = view.getState;
-  return {
-    ...view,
-    getState: () => ({ ...(originalGet ? originalGet() : {}), routeScroll:routeHost.scrollTop }),
-    restoreState: (state) => {
-      view.restoreState?.(state);
-      routeHost.scrollTop = Number(state?.routeScroll) || 0;
-    },
-  };
 }
 
 function prepareRouteShell(appRoot, routeHost, route) {
@@ -813,7 +780,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
     host.append(emptyState(
       text('ファイルを開いてください', 'Open a file to start'),
       text('見つかった結果がここに並びます。', 'Findings appear here.'),
-      noFileActions(app),
+      noFileActions(app, text),
       { icon:'results' },
     ));
     s.body.append(host);
@@ -1297,7 +1264,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       host.replaceChildren(emptyState(
         text('ファイルを開いてください', 'Open a file to start'),
         text('ファイルの中の文字列を検索できます。', 'Search the text inside the file.'),
-        noFileActions(app),
+        noFileActions(app, text),
         { icon:'open' },
       ));
       return;

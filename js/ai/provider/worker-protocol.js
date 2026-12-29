@@ -1,3 +1,4 @@
+import { defineOwn } from '../plain-record.js';
 import { PROPOSAL_DRAFT_SCHEMA } from '../schema.js';
 import { compactUntrustedTarget } from '../context/broker.js';
 import { boundedText, byteLength, HttpError, MAX_CONTEXT_CHARS } from './worker-transport.js';
@@ -61,11 +62,6 @@ export function normalizeAITools(value) {
     seen.add(name); out.push({ name, description: boundedText(raw.description, 2000), inputSchema: sanitizeToolSchema(raw.inputSchema) });
   }
   return out;
-}
-
-function defineOwn(target, key, value) {
-  Object.defineProperty(target, key, { value, enumerable: true, configurable: true, writable: true });
-  return target;
 }
 
 export function sanitizeToolSchema(value, depth = 0) {

@@ -1,24 +1,16 @@
 // field_info.access_flags validation; the parser supplies the owner context.
 
-const ACC_PUBLIC = 0x0001;
-const ACC_PRIVATE = 0x0002;
-const ACC_PROTECTED = 0x0004;
-const ACC_STATIC = 0x0008;
-const ACC_FINAL = 0x0010;
+import {
+  ACC_PUBLIC, ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, ACC_FINAL, ACC_INTERFACE, ACC_ENUM,
+  knownMajor, hasSingleVisibility,
+} from './access-flags.js';
+
 const ACC_VOLATILE = 0x0040;
 const ACC_TRANSIENT = 0x0080;
-const ACC_INTERFACE = 0x0200;
-const ACC_ENUM = 0x4000;
 const JAVA_5_MAJOR = 49;
 
-const VISIBILITY = ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED;
 const INTERFACE_REQUIRED = ACC_PUBLIC | ACC_STATIC | ACC_FINAL;
 const INTERFACE_FORBIDDEN = ACC_PRIVATE | ACC_PROTECTED | ACC_VOLATILE | ACC_TRANSIENT;
-
-function hasSingleVisibility(flags) {
-  const visibility = flags & VISIBILITY;
-  return visibility === 0 || visibility === ACC_PUBLIC || visibility === ACC_PRIVATE || visibility === ACC_PROTECTED;
-}
 
 /**
  * Validate the JVMS §4.5 context-sensitive field flag grammar.
@@ -40,8 +32,8 @@ export function validateJvmFieldFlags(flags, {
   }
 
   const isInterface = Number.isSafeInteger(ownerAccessFlags) && (ownerAccessFlags & ACC_INTERFACE) !== 0;
-  const knownMajor = Number.isSafeInteger(majorVersion) && majorVersion >= 0 ? majorVersion : null;
-  const enumIsAssigned = knownMajor === null || knownMajor >= JAVA_5_MAJOR;
+  const major = knownMajor(majorVersion);
+  const enumIsAssigned = major === null || major >= JAVA_5_MAJOR;
 
   if (!hasSingleVisibility(flags)) errors.push('jvm-field-visibility-conflict');
 

@@ -1,3 +1,6 @@
+import { assertNotAborted, makeWorkCounter as workCounter, maxWorkItems } from './work.js';
+import { fail } from '../../core/validation.js';
+import { createLexicalMinPriorityQueue } from '../../core/min-heap.js';
 import { stableStringify } from '../../core/identity/index.js';
 import { createSemanticCfg, dominatesBlock } from '../cfg/index.js';
 import { createSemanticIrFunction, isCanonicalSemanticIrProducerArtifact } from '../ir/function.js';
@@ -10,35 +13,11 @@ import {
   semanticSsaVirtualEntryPredecessor,
 } from './contract.js';
 
-const DEFAULT_MAX_WORK_ITEMS = 4194304;
 const ORDINARY_DEFINITION_KIND = 'definition';
 // Cache validated (ssa, ir, cfg) triples for deeply frozen canonical producer
 // artifacts when no custom budget or sub-options are supplied.
 const validatedCanonicalSsaCache = new WeakMap();
 
-function fail(code) { throw new TypeError(code); }
-function positiveInteger(value, code) {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) fail(code);
-  return value;
-}
-function maxWorkItems(options) {
-  return options?.budget?.maxWorkItems == null ? DEFAULT_MAX_WORK_ITEMS : positiveInteger(options.budget.maxWorkItems, 'semantic-ssa-invalid-budget-maxWorkItems');
-}
-function workCounter(options) {
-  let used = 0;
-  const maximum = maxWorkItems(options);
-  return () => {
-    assertNotAborted(options);
-    if (++used > maximum) fail('semantic-ssa-budget-exceeded-maxWorkItems');
-  };
-}
-function assertNotAborted(options) {
-  if (options?.signal?.aborted) {
-    const error = new Error('semantic-ssa-cancelled');
-    error.name = 'AbortError';
-    throw error;
-  }
-}
 function originHasContent(origin) {
   return origin && (origin.byteRanges?.length || origin.virtualRanges?.length || origin.instructionIds?.length
     || origin.operationIds?.length || origin.sourceLocations?.length || origin.parentEntityIds?.length || origin.transforms?.length);
@@ -213,52 +192,6 @@ function validateControlProjection(ir, cfg) {
       fail('semantic-ssa-control-flow-mismatch');
     }
   }
-}
-
-function createLexicalMinPriorityQueue(initialItems = []) {
-  const heap = [];
-  const push = (item) => {
-    heap.push(item);
-    let index = heap.length - 1;
-    while (index > 0) {
-      const parent = (index - 1) >>> 1;
-      if (heap[index] >= heap[parent]) break;
-      const tmp = heap[index];
-      heap[index] = heap[parent];
-      heap[parent] = tmp;
-      index = parent;
-    }
-  };
-  for (let i = 0; i < initialItems.length; i++) {
-    push(initialItems[i]);
-  }
-  const pop = () => {
-    if (heap.length === 0) return undefined;
-    const top = heap[0];
-    const last = heap.pop();
-    if (heap.length > 0) {
-      heap[0] = last;
-      let index = 0;
-      while (true) {
-        const left = index * 2 + 1;
-        const right = left + 1;
-        let smallest = index;
-        if (left < heap.length && heap[left] < heap[smallest]) smallest = left;
-        if (right < heap.length && heap[right] < heap[smallest]) smallest = right;
-        if (smallest === index) break;
-        const tmp = heap[index];
-        heap[index] = heap[smallest];
-        heap[smallest] = tmp;
-        index = smallest;
-      }
-    }
-    return top;
-  };
-  return {
-    push,
-    pop,
-    get size() { return heap.length; },
-  };
 }
 
 function computeExpectedPhiBlocks(definitions, dominance, reachable, tick, entryBlockId = null) {

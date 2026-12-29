@@ -1,11 +1,6 @@
 import { createVMEffectBundle, createVMEffectFunction } from '../shared/vm-effects.js';
-import { parseJvmFieldDescriptor } from './descriptors.js';
-
-const JVM_MANAGED_HEAP_REFERENCE_TYPE = Object.freeze({
-  kind: 'address',
-  widthBits: 32,
-  addressSpace: 'managed-heap',
-});
+import { isValidJvmBinaryName, resolveJvmClassRefName } from './constant-pool.js';
+import { isValidJvmArrayDescriptor, JVM_MANAGED_HEAP_REFERENCE_TYPE } from './descriptors.js';
 
 const JVM_NEWARRAY_TYPES = Object.freeze({
   4: Object.freeze({ descriptor: '[Z', elementDescriptor: 'Z', byteWidth: 1, bits: 32, valueKind: 'boolean' }),
@@ -28,36 +23,6 @@ const JVM_ARRAY_ACCESS_TYPES = Object.freeze([
   Object.freeze({ load: 'caload', store: 'castore', elementDescriptor: 'C', byteWidth: 2, bits: 32, valueKind: 'char' }),
   Object.freeze({ load: 'saload', store: 'sastore', elementDescriptor: 'S', byteWidth: 2, bits: 32, valueKind: 'short' }),
 ]);
-
-function resolveJvmClassRefName(jvmClass, cpIndex) {
-  const pool = jvmClass?.constantPool;
-  if (!Array.isArray(pool) || !Number.isInteger(cpIndex) || cpIndex <= 0 || cpIndex >= pool.length) return null;
-  const entry = pool[cpIndex];
-  if (!entry || entry.tag !== 7 || !Number.isInteger(entry.nameIndex)) return null;
-  const name = pool[entry.nameIndex];
-  return name?.tag === 1 && typeof name.value === 'string' && name.value.length > 0 ? name.value : null;
-}
-
-function isValidJvmBinaryName(name) {
-  if (typeof name !== 'string' || name.length === 0) return false;
-  if (name[0] === '/' || name[name.length - 1] === '/') return false;
-  for (let i = 0; i < name.length; i++) {
-    const ch = name[i];
-    if (ch === '.' || ch === '[' || ch === ';') return false;
-    if (ch === '/' && name[i + 1] === '/') return false;
-  }
-  return true;
-}
-
-function isValidJvmArrayDescriptor(descriptor) {
-  if (typeof descriptor !== 'string' || !descriptor.startsWith('[')) return false;
-  try {
-    const parsed = parseJvmFieldDescriptor(descriptor);
-    return parsed?.type?.kind === 'array' && parsed.type.dimensions >= 1 && parsed.type.dimensions <= 255;
-  } catch {
-    return false;
-  }
-}
 
 function arrayDescriptorForComponent(componentName) {
   if (typeof componentName !== 'string' || componentName.length === 0) return null;

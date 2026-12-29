@@ -6,6 +6,7 @@
  * Canonical v2 projections are excluded: their MemorySSA facts remain the sole
  * authority. Ambiguous, cyclic, mismatched, or unproven stack loads stay loads.
  */
+import { capHistoryLimit as cap } from './phase8/contract.js';
 import { mergeSource, structuralKey } from './ast/nodes.js';
 import { expressionOriginHistory } from './rewrite/engine.js';
 import { readExpressionHistoryConsumer } from './pipeline-core.js';
@@ -22,7 +23,6 @@ export function readLegacyStackValueHistory(entry, ir) {
 
 const source = inst => ({ address:inst.address, row:inst.row, ir:inst.id, ssaDef:inst.dst?.id,
   ssaUses:(inst.args || []).map(arg => arg?.value?.id).filter(id => id != null) });
-const cap = (value, maximum) => Number.isSafeInteger(value) && value >= 0 ? Math.min(value, maximum) : maximum;
 function retain(trace, records) {
   for (const record of records) {
     if (trace.records.has(record)) continue;

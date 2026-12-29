@@ -4,13 +4,12 @@
  * are constants or opaque input lanes. All canonical memory events must remain
  * in order. General memory rewrites belong to symbolic/query/memory-equivalence.
  */
-import { deepFreeze, stableDigest, stableStringify, lossyTypeWitness } from '../identity/index.js';
+import { deepFreeze, stableDigest, lossyTypeWitness, typedValueKey as encoded } from '../identity/index.js';
 import { snapshotContractData, recordFields, exactString, exactInteger, exactEnum, stringSet } from '../identity/structured.js';
 
 export const MEMORY_TRANSFORM_PROGRAM_SCHEMA = 'scoped-memory-transform-program/v1';
 export const MEMORY_TRANSFORM_RULE = 'scoped-linear-byte-memory';
 export const MEMORY_TRANSFORM_VERSION = '1.0.0';
-const encoded = value => stableStringify([value, lossyTypeWitness(value)]);
 const equal = (a, b) => encoded(a) === encoded(b);
 class UnsupportedMemoryRule extends Error {}
 const unsupported = reason => { throw new UnsupportedMemoryRule(reason); };

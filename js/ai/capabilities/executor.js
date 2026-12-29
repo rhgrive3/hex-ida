@@ -1,3 +1,4 @@
+import { byteArray, equalBytes } from '../proposal-values.js';
 import { AIError } from '../schema.js';
 import { CapabilityExecutor as BaseCapabilityExecutor } from './executor-base.js';
 
@@ -7,23 +8,6 @@ function runtimeSession(platform) {
   const session = platform?.currentSession?.(false);
   if (!session?.adapter) throw new AIError('tool_failed', 'Runtime adapter is unavailable.');
   return session;
-}
-
-function byteArray(value) {
-  if (!Array.isArray(value) && !(value instanceof Uint8Array)) {
-    throw new AIError('invalid_tool_call', 'Mutation bytes must be an Array or Uint8Array.');
-  }
-  const raw = Array.from(value);
-  for (const byte of raw) {
-    if (!Number.isInteger(byte) || byte < 0 || byte > 255) {
-      throw new AIError('invalid_tool_call', 'Mutation contains a non-byte value.');
-    }
-  }
-  return Uint8Array.from(raw);
-}
-
-function equalBytes(a, b) {
-  return a?.length === b?.length && Array.from(a).every((value, index) => value === b[index]);
 }
 
 function staleError(error) {

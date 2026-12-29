@@ -1,3 +1,4 @@
+import { fail, object, array, nonEmpty, positiveInteger, optionalPositiveInteger, enumValue, assertAllowedKeys } from '../../core/validation.js';
 import { jsonSafe } from '../../core/identity/index.js';
 import { createOriginSet } from '../../core/identity/origin.js';
 
@@ -46,33 +47,8 @@ export const SEMANTIC_SETS = Object.freeze({
   unknownOperations: new Set(SEMANTIC_UNKNOWN_OPERATION_KINDS),
 });
 
-export function fail(code) { throw new TypeError(code); }
-export function object(value, code) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) fail(code);
-  return value;
-}
-export function nonEmpty(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
-}
-export function positiveInteger(value, code) {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) fail(code);
-  return value;
-}
-export function optionalPositiveInteger(value, code) {
-  return value == null ? null : positiveInteger(value, code);
-}
-export function enumValue(value, set, code) {
-  const text = nonEmpty(value, code);
-  if (!set.has(text)) fail(code);
-  return text;
-}
-export function array(value, code) {
-  if (!Array.isArray(value)) fail(code);
-  return value;
-}
+export { fail, object, array, nonEmpty, positiveInteger, optionalPositiveInteger, enumValue, assertAllowedKeys };
+
 export function uniqueStrings(values, code, sort = true) {
   const out = array(values ?? [], code).map((value) => nonEmpty(value, code));
   if (new Set(out).size !== out.length) fail(`${code}-duplicate`);
@@ -80,9 +56,6 @@ export function uniqueStrings(values, code, sort = true) {
 }
 export function sortedUniqueStrings(values, code) {
   return [...new Set(array(values ?? [], code).map((value) => nonEmpty(value, code)))].sort();
-}
-export function assertAllowedKeys(input, allowed, code) {
-  for (const key of Object.keys(input)) if (!allowed.has(key)) fail(`${code}:${key}`);
 }
 export function assertNotAborted(options) {
   if (options?.signal?.aborted) {

@@ -1,9 +1,8 @@
+import { fail } from '../../core/validation.js';
 import { codedIndexSize, tableIndexSize, cilMetadataToken } from './metadata-layout.js';
 import { readInternedCilHeapString } from './metadata-string-cache.js';
 
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-function fail(code) { throw new TypeError(code); }
-
 // Decode the GenericParam / GenericParamConstraint authority after the shared
 // metadata layout has been validated. Raw table row order stays lossless;
 // bound TypeDef/MethodDef semantic views are canonicalized by Number/token.

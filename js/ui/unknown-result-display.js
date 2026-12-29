@@ -20,12 +20,7 @@ export function verdictCertainty(verdict) {
 
 // REG-RESULT-GAPS (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
 // BigInt(' ') and BigInt(false) are both 0n. A real 0n remains navigable.
-export function resultAddress(value) {
-  if (typeof value === 'bigint') return value >= 0n ? value : null;
-  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
-  if (typeof value === 'string' && /^(?:0x[0-9a-f]+|[0-9]+)$/i.test(value.trim())) return BigInt(value.trim());
-  return null;
-}
+export { toBigIntAddress as resultAddress } from '../core/address.js';
 
 // REG-RESULT-SWITCH (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
 // IDs and addresses can recur on another slice, even after the last await.

@@ -12,7 +12,7 @@ import {
   arm64BarrierOptionFromText,
   arm64BarrierScope,
 } from './barrier-options.js';
-import { canonicalIdentityString } from './common.js';
+import { canonicalIdentityString, instructionMnemonic as mnemonicOf, parsedOperands as operandsOf, instructionOrigin as originOf } from './common.js';
 
 const ARCHITECTURE_ID = 'arm64';
 const MODE = 'a64';
@@ -82,23 +82,10 @@ export const ARM64_SYSTEM_EFFECT_MNEMONICS = Object.freeze(new Set([
   'mrs','msr', ...MAINTENANCE, 'sys','eret','hint',
 ]));
 
-function mnemonicOf(instruction) {
-  if (typeof instruction?.mnemonic !== 'string') return '';
-  return instruction.mnemonic.trim().toLowerCase();
-}
-function operandsOf(instruction) {
-  if (Array.isArray(instruction?.ops)) return instruction.ops;
-  if (Array.isArray(instruction?.parsed)) return instruction.parsed;
-  if (Array.isArray(instruction?.operandsParsed)) return instruction.operandsParsed;
-  return [];
-}
 function instructionIdOf(instruction, context) {
   const id = instruction?.instructionId ?? context?.instructionId;
   if (!id) throw new TypeError('arm64-system-machine-effects-instruction-id-required');
   return canonicalIdentityString(id, 'arm64-system-machine-effects-instruction-id-invalid');
-}
-function originOf(instruction, context, instructionId) {
-  return instruction?.origin ?? context?.origin ?? { instructionIds:[instructionId] };
 }
 function bundle(instruction, context, fields) {
   const instructionId = instructionIdOf(instruction, context);

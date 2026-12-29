@@ -1,3 +1,4 @@
+import { fail } from '../../core/validation.js';
 import { deepFreeze, stableDigest } from '../../core/identity/index.js';
 import {
   appendTransform,
@@ -30,7 +31,6 @@ const INSERT_OPS = new Set(['insert', 'bfi', 'bit-insert', 'insert-lane']);
 const CONCAT_OPS = new Set(['concat', 'concatenate']);
 const ADDRESS_OPS = new Set(['addr', 'address']);
 
-function fail(code) { throw new TypeError(code); }
 function positiveInteger(value) {
   const number = Number(value);
   return Number.isSafeInteger(number) && number > 0 ? number : null;

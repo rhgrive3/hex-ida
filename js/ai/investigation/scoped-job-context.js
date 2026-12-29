@@ -6,12 +6,11 @@
 import { EvidenceStore } from '../evidence.js';
 import { storeNamespaceKey } from '../runtime.js';
 import { HypothesisStore } from '../hypothesis.js';
-import { deepFreeze, stableDigest, lossyTypeWitness } from '../../core/identity/index.js';
+import { deepFreeze, typedValueDigest as digest } from '../../core/identity/index.js';
 import { snapshotContractData, exactString, stringSet, contractFail } from '../../core/identity/structured.js';
 import { assertWorldScope, assertAssumptionSet } from '../../core/identity/world.js';
 
 export const SCOPED_JOB_CONTEXT_VERSION = '1.0.0';
-const digest = (value) => stableDigest({ value, typed: lossyTypeWitness(value) });
 
 function jobInspection(job) {
   if (!job || typeof job !== 'object') return null;

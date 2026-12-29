@@ -1,14 +1,14 @@
 import { createOriginSet } from '../../core/identity/origin.js';
 import { createVMOperationId } from '../shared/identity.js';
 import { createVMEffectBudgetTracker, createVMEffectBundle, createVMEffectFunction } from '../shared/vm-effects.js';
-import { cilStackValueWidth } from './stack-width.js';
+import { CIL_FLOAT_BITS, cilStackValueWidth, cilStackValueIsIntegral } from './stack-width.js';
 import {
   createCilCallSignatureResolver,
   createCilCallStackEffect,
   createCilLocalTypeResolver,
   createCilMethodSignatureResolver,
 } from './call-signatures.js';
-import { liftCilMethod as liftCilMethodCore } from './lifter-core.js';
+import { applyCilMemoryPrefixes, liftCilMethod as liftCilMethodCore } from './lifter-core.js';
 import { isCilManagedFamilyInstruction, liftCilManagedFamilyInstruction } from './managed-family-overlay.js';
 
 const CALL_MNEMONICS = new Set(['call', 'callvirt', 'newobj']);
@@ -69,20 +69,11 @@ function canonicalizeBundleIds(methodId, bundles, options) {
   });
 }
 
-const MANAGED_FLOAT_PRIMITIVE_BITS = Object.freeze({ r4:32, r8:64 });
 function managedFloatWidth(value) {
   if (!value || typeof value !== 'object') return null;
-  if (value.stackType === 'float') return MANAGED_FLOAT_PRIMITIVE_BITS[value.primitive] ?? null;
+  if (value.stackType === 'float') return CIL_FLOAT_BITS[value.primitive] ?? null;
   if (value.type?.kind === 'float' && Number.isSafeInteger(value.type.widthBits)) return value.type.widthBits;
   return null;
-}
-function managedValueIsIntegral(value) {
-  if (cilStackValueWidth(value) == null) return false;
-  if (value.isNull === true || value.stringToken != null || value.stringRef != null) return false;
-  if (value.pointee != null || value.typeToken != null || value.valueType != null || value.referenceKind != null) return false;
-  if (value.floating === true || value.type?.kind === 'float') return false;
-  if (value.stackType != null) return value.stackType === 'int32' || value.stackType === 'int64';
-  return value.constant != null && (typeof value.constant === 'bigint' || Number.isSafeInteger(Number(value.constant)));
 }
 function advanceStackRunForBundle(run, bundle, nativePointerBits) {
   const consumed = bundle?.consumedValues || [];
@@ -98,7 +89,7 @@ function advanceStackRunForBundle(run, bundle, nativePointerBits) {
   for (const raw of produced) {
     const value = attachNativeWidth(raw, nativePointerBits);
     pushWidthRun.push(cilStackValueWidth(value));
-    pushIntegerRun.push(managedValueIsIntegral(value));
+    pushIntegerRun.push(cilStackValueIsIntegral(value));
     pushFloatRun.push(managedFloatWidth(value));
   }
   return { pushWidthRun, pushIntegerRun, pushFloatRun };
@@ -189,12 +180,7 @@ function liftCilMethodWithManagedFamily(bodyIndex, cilImage, options, methodAuth
         const constrainedModifier = prefixMetadata.constrained;
         const tailModifier = prefixMetadata.tail;
         const memoryEffects = (volatileModifier || readonlyModifier || unalignedModifier)
-          ? (liftedBundle.memoryEffects || []).map((effect, index) => index !== 0 ? effect : ({
-            ...effect,
-            ...(volatileModifier ? { volatile: true } : {}),
-            ...(readonlyModifier ? { readonly: true } : {}),
-            ...(unalignedModifier ? { alignment: unalignedModifier.alignment } : {}),
-          }))
+          ? applyCilMemoryPrefixes(liftedBundle.memoryEffects || [], volatileModifier, readonlyModifier, unalignedModifier)
           : liftedBundle.memoryEffects;
         const callEffects = (constrainedModifier || tailModifier)
           ? (liftedBundle.callEffects || []).map((effect, index) => index !== 0 ? effect : ({

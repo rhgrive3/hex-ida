@@ -30,9 +30,9 @@ export function lineIndent(item, text, indentUnit) {
     : Math.floor((/^\s*/.exec(text)[0].replace(/\t/g, '    ').length) / unit);
 }
 
-/** @param {any} base @param {any[] | null} extraSrcs */
-export function mergeSourceObjects(base, extraSrcs) {
-  if (!Array.isArray(extraSrcs) || extraSrcs.length === 0) return base;
+// Source arrays precede the line's own fields. Keep the first spelling of each
+// string-equivalent value, including numeric zero and BigInt addresses.
+export function createLineSourceCollector() {
   const addrList = [];
   const addrSeen = new Set();
   const rowList = [];
@@ -54,6 +54,13 @@ export function mergeSourceObjects(base, extraSrcs) {
     if (Array.isArray(it.source?.rows)) { for (const r of it.source.rows) addRow(r); }
     addRow(it.row);
   };
+  return { addrList, rowList, collect };
+}
+
+/** @param {any} base @param {any[] | null} extraSrcs */
+export function mergeSourceObjects(base, extraSrcs) {
+  if (!Array.isArray(extraSrcs) || extraSrcs.length === 0) return base;
+  const { addrList, rowList, collect } = createLineSourceCollector();
   collect(base);
   for (const s of extraSrcs) collect(s);
   if (addrList.length === 0 && rowList.length === 0) return base;

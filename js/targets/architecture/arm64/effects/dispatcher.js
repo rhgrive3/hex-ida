@@ -1,3 +1,4 @@
+import { rotateRightElement, replicateElement, singleWideMoveEncodable } from './immediate-encoding.js';
 import { arm64DecodedEncodingWord, hasArm64EncodingWordEvidence } from '../encoding-word.js';
 import { decorateArm64BtiGuardedPageEffects } from './bti-guard-state.js';
 import { liftArm64ControlEffects } from './control.js';
@@ -67,20 +68,6 @@ function validImm12WithOptionalLsl12(op) {
     && (op.shift.amount === 0 || op.shift.amount === 12);
 }
 
-function rotateRightElement(value, amount, widthBits) {
-  const width = BigInt(widthBits);
-  const shift = BigInt(amount % widthBits);
-  const mask = (1n << width) - 1n;
-  if (shift === 0n) return value & mask;
-  return ((value >> shift) | (value << (width - shift))) & mask;
-}
-
-function replicateElement(value, elementBits, widthBits) {
-  let result = 0n;
-  for (let offset = 0; offset < widthBits; offset += elementBits) result |= value << BigInt(offset);
-  return BigInt.asUintN(widthBits, result);
-}
-
 function buildLogicalImmediateMasks(widthBits) {
   const masks = new Set();
   for (let elementBits = 2; elementBits <= widthBits; elementBits *= 2) {
@@ -111,18 +98,6 @@ function logicalImmediateEncodable(op, widthBits) {
   const immediate = immediateOf(op);
   if (immediate == null) return false;
   return getLogicalImmediateMasks(widthBits).has(BigInt.asUintN(widthBits, immediate));
-}
-
-function singleWideMoveEncodable(pattern, widthBits) {
-  const value = BigInt.asUintN(widthBits, pattern);
-  const widthMask = (1n << BigInt(widthBits)) - 1n;
-  for (let shift = 0; shift < widthBits; shift += 16) {
-    const laneMask = 0xffffn << BigInt(shift);
-    if ((value & (widthMask ^ laneMask)) === 0n) return true;
-    const inverted = (~value) & widthMask;
-    if ((inverted & (widthMask ^ laneMask)) === 0n) return true;
-  }
-  return false;
 }
 
 function movImmediateEncodable(op, widthBits) {

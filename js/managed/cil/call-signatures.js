@@ -1,3 +1,4 @@
+import { fail } from '../../core/validation.js';
 import {
   buildCilCallMetadataIndex,
   FIELD_DEF_TABLE,
@@ -18,7 +19,6 @@ import {
   substituteCilMethodGeneric,
 } from './call-signature-types.js';
 
-function fail(code) { throw new TypeError(code); }
 function tokenFor(table, rid) { return ((table << 24) | rid) >>> 0; }
 
 const OWNER_TYPE_DEF = 0x02;

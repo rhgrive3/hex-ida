@@ -1,3 +1,6 @@
+import { safeCount as exactPageTotal } from '../tools/paging/count.js';
+import { isPlainRecord as isPlainObject } from '../plain-record.js';
+import { normalizeOptions, toBigInt, queryCompleteness, queryReason, isStale, abortIfNeeded } from './hex-context-utils.js';
 import { arm64DisplayOptions } from '../../decompile.js';
 /*
  * First-party App -> AI context.
@@ -15,21 +18,6 @@ import { createAnalysisSnapshot } from '../../analysis/query/index.js';
 const QUERY_AUTHORITY = 'AnalysisQueryAPI';
 const MAX_QUERY_PAGE = 5_000;
 
-function normalizeOptions(options) {
-  return options && typeof options === 'object' ? options : {};
-}
-
-function toBigInt(value) {
-  if (value == null) return null;
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (!trimmed || !/^(?:0x[0-9a-f]+|-?[0-9]+)$/i.test(trimmed)) return null;
-  try { return BigInt(trimmed); }
-  catch { return null; }
-}
-
 function safeCount(value, fallback, max = MAX_QUERY_PAGE) {
   if (typeof value === 'number') {
     return Number.isSafeInteger(value) && value >= 0 ? Math.min(max, value) : fallback;
@@ -43,35 +31,15 @@ function safeCount(value, fallback, max = MAX_QUERY_PAGE) {
   return fallback;
 }
 
-function queryCompleteness(result) {
-  return result?.completeness ?? result?.status?.completeness ?? 'partial';
-}
-
-function queryReason(result) {
-  return result?.status?.reason ?? result?.reason ?? null;
-}
-
-function isStale(error) {
-  return error?.name === 'AnalysisSnapshotStaleError'
-    || error?.code === 'ANALYSIS_SNAPSHOT_STALE';
-}
-
-function abortIfNeeded(signal) {
-  if (!signal?.aborted) return;
-  if (signal.reason !== undefined) throw signal.reason;
-  const error = new Error('AbortError');
-  error.name = 'AbortError';
-  error.code = 'ABORT_ERR';
-  throw error;
-}
-
-async function withFreshSnapshot(app, operation, options = {}) {
+// #10241: snapshot() can replace app.analysisQueries before it resolves.
+// Keep each attempt on its issuer and reacquire only for a stale retry.
+// See wave5-ai-context-local-window.test.mjs.
+export async function withFreshSnapshot(app, operation, options = {}) {
   const opts = normalizeOptions(options);
-  const api = app?.analysisQueries;
-  if (!api) throw new Error('analysis-query-api-unavailable');
-  let last = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; ; attempt++) {
     abortIfNeeded(opts.signal);
+    const api = app?.analysisQueries;
+    if (!api) throw new Error('analysis-query-api-unavailable');
     const snapshot = await api.snapshot({
       signal:opts.signal ?? null,
       onProgress:opts.onProgress,
@@ -82,11 +50,9 @@ async function withFreshSnapshot(app, operation, options = {}) {
       abortIfNeeded(opts.signal);
       return value;
     } catch (error) {
-      last = error;
-      if (!isStale(error) || attempt > 0) throw error;
+      if (attempt > 0 || !isStale(error)) throw error;
     }
   }
-  throw last ?? new Error('analysis-query-retry-exhausted');
 }
 
 function presentationModel(result) {
@@ -133,10 +99,6 @@ export async function analyzeModelAt(app, address, end = null, options = {}) {
   return model;
 }
 
-function exactPageTotal(value) {
-  return Number.isSafeInteger(value) && value >= 0 ? value : null;
-}
-
 function copyWithMetadata(result, key = 'results') {
   const rows = Array.isArray(result?.value) ? result.value : [];
   const completeness = queryCompleteness(result);
@@ -180,12 +142,6 @@ function currentAddressOf(context) {
 function storeValue(app, key) {
   try { return typeof app?.store?.get === 'function' ? app.store.get(key) : (app?.store?.[key] ?? null); }
   catch { return null; }
-}
-
-function isPlainObject(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
 }
 
 function safeSymbolMeta(app) {

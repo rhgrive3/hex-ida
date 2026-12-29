@@ -1,3 +1,4 @@
+import { fail } from '../../core/validation.js';
 import { createOriginSet } from '../../core/identity/origin.js';
 import { createManagedMethodId, createVMOperationId } from '../shared/identity.js';
 import { createVMEffectBudgetTracker, createVMEffectBundle, createVMEffectFunction } from '../shared/vm-effects.js';
@@ -5,8 +6,6 @@ import { decodeSleb128, decodeSleb128_64, decodeUleb128 } from './parser.js';
 import { createWasmMemoryValidationContext, decodeWasmMemarg, validateWasmMemoryInstruction } from './memory-validation.js';
 import { wasmModuleIndex } from './module-index.js';
 import { validateWasmFunctionTypes } from './validator.js';
-
-function fail(code) { throw new TypeError(code); }
 
 const VALUE_TYPES = new Set([0x7f, 0x7e, 0x7d, 0x7c, 0x7b, 0x70, 0x6f]);
 

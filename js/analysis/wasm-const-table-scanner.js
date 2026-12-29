@@ -2,6 +2,7 @@
  * Constant array / IEEE-754 float (f32/f64) table / strided struct ID table
  * scanner (WASM-accelerated with exact-parity JS fallback).
  */
+import { toU8, readU32LE as loadU32Le } from './common/scanner-input.js';
 import { autoMerge, CONSTANT } from './auto-scan-merge.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { isRetiredEngine, withScannerScratch } from '../core/wasm-scratch.js';
@@ -20,13 +21,6 @@ const MAX_BISECT_DEPTH = 12;
 const DEFAULT_MAX_OUT = 32768;
 const STRIDED_ID_STRIDES = Object.freeze([8, 12, 16, 20, 24, 32, 40, 48, 64]);
 const RECORD_BYTES = 16;
-
-function toU8(bytes) {
-  if (bytes instanceof Uint8Array) return bytes;
-  if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
-  return null;
-}
 
 function resolveWasmExports(opts) {
   const requested = opts && opts.engine != null
@@ -59,10 +53,6 @@ function resolveWasmExports(opts) {
     recordFallback('const_table_scanner:init_error');
     return null;
   }
-}
-
-function loadU32Le(u8, off) {
-  return (u8[off] | (u8[off + 1] << 8) | (u8[off + 2] << 16) | (u8[off + 3] << 24)) >>> 0;
 }
 
 function isAsciiByte(b) {

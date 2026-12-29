@@ -1,5 +1,5 @@
 /** Typed finite query language. Data only: no eval, SQL, regex or callbacks. */
-import { createEntityId, deepFreeze, stableStringify, lossyTypeWitness } from '../../../core/identity/index.js';
+import { createEntityId, deepFreeze, sameIdentityData } from '../../../core/identity/index.js';
 import { assertWorldScope, assertAssumptionSet } from '../../../core/identity/world.js';
 import { snapshotContractData, recordFields, exactString, exactInteger, exactEnum, stringSet, unsignedAddress, contractFail } from '../../../core/identity/structured.js';
 import { SCOPED_FLOW_KINDS } from './balanced-flow.js';
@@ -182,8 +182,7 @@ export function assertSemanticQueryPlan(plan, world = null, assumptions = null) 
 export function restoreSemanticQueryPlan(value, { world, assumptions } = {}) {
   const input = snapshotContractData(value, { maxBytes: 1048576 });
   const plan = compileSemanticQuery(input.query, { world, assumptions });
-  if (stableStringify(input) !== stableStringify(plan)
-    || stableStringify(lossyTypeWitness(input)) !== stableStringify(lossyTypeWitness(plan))) contractFail('semantic-plan-content-mismatch');
+  if (!sameIdentityData(input, plan)) contractFail('semantic-plan-content-mismatch');
   return plan;
 }
 

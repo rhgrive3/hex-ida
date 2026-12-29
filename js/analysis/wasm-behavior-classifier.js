@@ -3,6 +3,8 @@
  * Classifies ARM64 machine code into DRAIN / ACCUM / RATIO / CRYPTO / ACCESSOR categories
  * using shared bit-level instruction decoding and RMW+Clamp detection.
  */
+import { toU8, getStandaloneHeapBase } from './common/scanner-input.js';
+import { BEHAVIOR_CATEGORY, makeInvalidBehaviorResult as makeInvalidResult, satMul1000 } from './common/behavior-classifier.js';
 import { tryEnsureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { isRetiredEngine, withScannerScratch } from '../core/wasm-scratch.js';
@@ -21,14 +23,7 @@ import {
 export const SCRATCH_CHUNK_MAX = 960 * 1024; // 960 KiB (4-byte aligned, inside 1.5 MiB WASM scratch arena with output headroom)
 const OUT_STRUCT_BYTES = 32;
 
-export const BEHAVIOR_CATEGORY = Object.freeze({
-  NONE: 0,
-  DRAIN: 1,
-  ACCUM: 2,
-  RATIO: 3,
-  CRYPTO: 4,
-  ACCESSOR: 5,
-});
+export { BEHAVIOR_CATEGORY };
 
 let testStandaloneExports = null;
 
@@ -38,13 +33,6 @@ let testStandaloneExports = null;
  */
 export function setBehaviorClassifierWasmExportsForTest(exportsObj) {
   testStandaloneExports = exportsObj || null;
-}
-
-function toU8(bytes) {
-  if (bytes instanceof Uint8Array) return bytes;
-  if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
-  return null;
 }
 
 function isArm64Arch(arch) {
@@ -60,23 +48,6 @@ function resolveEngineMode(opts) {
     if (norm === 'js' || norm === 'wasm' || norm === 'auto') return norm;
   }
   return getEngineMode(opts);
-}
-
-function makeInvalidResult({ truncated = false, unsupportedArch = false } = {}) {
-  return {
-    valid: false,
-    drainScore: 0,
-    accumScore: 0,
-    ratioScore: 0,
-    cryptoScore: 0,
-    accessorScore: 0,
-    topCategory: BEHAVIOR_CATEGORY.NONE,
-    insnCount: 0,
-    flags: 0,
-    engine: 'js',
-    truncated,
-    unsupportedArch,
-  };
 }
 
 function getWasmExports(opts) {
@@ -108,17 +79,6 @@ function getWasmExports(opts) {
     recordFallback('behavior_classifier:init_error');
     return null;
   }
-}
-
-function getStandaloneHeapBase(ex) {
-  const hb = ex.__heap_base;
-  let base = 65536;
-  if (typeof hb === 'number' && Number.isFinite(hb) && (hb >>> 0) > 0) {
-    base = hb >>> 0;
-  } else if (hb && typeof hb.value === 'number' && Number.isFinite(hb.value) && (hb.value >>> 0) > 0) {
-    base = hb.value >>> 0;
-  }
-  return ((base + 7) & ~7) >>> 0;
 }
 
 function ensureWasmMemory(memory, neededEnd) {
@@ -168,12 +128,6 @@ export function decodeArm64Behavior(dv, truncated) {
     truncated,
     unsupportedArch: false,
   };
-}
-
-function satMul1000(count, weight) {
-  if (count <= 0 || weight <= 0) return 0;
-  const prod = count * weight;
-  return prod > 1000 ? 1000 : prod;
 }
 
 function classifyArm64BehaviorJs(u8, truncated) {

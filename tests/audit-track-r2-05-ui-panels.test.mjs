@@ -750,3 +750,19 @@ test('R2-G-07: search rejects late results from a different binary with the same
     assert.equal(body.textContent.includes('PREVIOUS_SAME_NAME_BINARY_RESULT'), false, name);
   }
 });
+
+test('panel snapshots invalidate on either generation or file reference changes', async () => {
+  const { capturePanelBinary } = await import('../js/ui/panels/binary-snapshot.js');
+  let file = { name: 'demo.bin' };
+  const app = { backend: { gen: 1 }, store: { get: key => key === 'fileInfo' ? file : null } };
+  const first = capturePanelBinary(app);
+  assert.equal(first.isCurrentBinary(), true);
+  app.backend.gen++;
+  assert.equal(first.initialGen, 1);
+  assert.equal(first.isCurrentBinary(), false);
+  const original = file;
+  const second = capturePanelBinary(app);
+  file = { ...file };
+  assert.equal(second.isCurrentBinary(), false);
+  assert.equal(capturePanelBinary(app, original).isCurrentBinary(), false);
+});

@@ -1,4 +1,5 @@
 // @ts-check
+import { toNonNegativeBigInt as toBigIntAddr } from '../core/address.js';
 /**
  * Generic Callback-Anchored Hub & Co-Citation Cluster Discovery.
  *
@@ -35,22 +36,6 @@ const DEFAULT_MAX_CLUSTERS = 24;
 const DEFAULT_MAX_FANIN_RATIO = 0.01;
 const DEFAULT_MAX_FANIN_ABSOLUTE = 500;
 const DEFAULT_CHUNK_UNITS = 50000;
-
-function toBigIntAddr(v) {
-  if (typeof v === 'bigint') return v >= 0n ? v : null;
-  if (typeof v === 'number') return Number.isSafeInteger(v) && v >= 0 ? BigInt(v) : null;
-  if (typeof v === 'string') {
-    const s = v.trim();
-    if (!s) return null;
-    try {
-      const b = BigInt(s);
-      return b >= 0n ? b : null;
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
 
 function cmpBigInt(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -90,6 +75,17 @@ function isExactStart(program, addr) {
     return program.symbols.isFunctionStart(addr) === true;
   }
   return program.functionStartOf(addr) === addr;
+}
+
+function highFanInFilter(program, fanInThreshold, excludedHighFanInMap) {
+  return (va) => {
+    const cnt = program.callCountOf(va);
+    if (cnt >= fanInThreshold) {
+      if (!excludedHighFanInMap.has(va)) excludedHighFanInMap.set(va, cnt);
+      return true;
+    }
+    return false;
+  };
 }
 
 function processHubRefEntry(program, rttiByFn, minHubBytes, isHighFanIn, hubMap, rawFrom, rawTarget) {
@@ -275,14 +271,7 @@ function runCocitationSyncOrStep({
   const excludedHighFanInMap = new Map();
   let budgetExhausted = false;
 
-  const isHighFanIn = (va) => {
-    const cnt = program.callCountOf(va);
-    if (cnt >= fanInThreshold) {
-      if (!excludedHighFanInMap.has(va)) excludedHighFanInMap.set(va, cnt);
-      return true;
-    }
-    return false;
-  };
+  const isHighFanIn = highFanInFilter(program, fanInThreshold, excludedHighFanInMap);
 
   // Step 1: Identify callback-registered hub functions referenced by RTTI-named functions
   const hubMap = new Map();
@@ -362,14 +351,7 @@ export async function discoverCocitationHubClustersAsync({
 
   const fanInThreshold = computeFanInThreshold(program, maxFanInRatio, maxFanInAbsolute);
   const excludedHighFanInMap = new Map();
-  const isHighFanIn = (va) => {
-    const cnt = program.callCountOf(va);
-    if (cnt >= fanInThreshold) {
-      if (!excludedHighFanInMap.has(va)) excludedHighFanInMap.set(va, cnt);
-      return true;
-    }
-    return false;
-  };
+  const isHighFanIn = highFanInFilter(program, fanInThreshold, excludedHighFanInMap);
 
   // Scan refFrom/refTo in bounded chunks, yielding between slices so main thread never blocks.
   // Each ref is charged to WorkBudget exactly once and partial hub/fan-in discoveries are preserved.

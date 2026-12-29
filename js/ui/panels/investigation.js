@@ -1,3 +1,4 @@
+import { capturePanelBinary } from './binary-snapshot.js';
 import { prettyName } from '../../rtti.js';
 import { COVERAGE_LABELS, coverageReason, groupReportRows, reportPreset, reportSections, savedPlace, storedValueNote, structuralReason, supportingGapNotes } from '../auto-report-view.js';
 import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
@@ -689,7 +690,7 @@ function maskedValue({ offset, key, size, reversed, callers }, open) {
     }));
   }
   const more = callers.length - 8;
-  return [el('div', 'hint', pick(`暗号化された値: ${at(offset, 1)} と ${at(key, 2)} を XOR すると元の数値になる（どの数値かは推定）`,
+  return [el('div', 'hint', pick(`暗号化された値: ${at(offset, 1)} と ${at(key, 2)}を XOR すると元の数値になる（どの数値かは推定）`,
     `Encrypted value: ${at(offset, 1)} XOR ${at(key, 2)} gives the number (which one is inferred)`)),
   ...(callers.length ? [rows] : []), ...(more > 0 ? [el('div', 'hint', pick(`ほかに ${more} か所`, `${more} more`))] : [])];
 }
@@ -954,9 +955,7 @@ export function showCandidates(app, goal, previousCount = null) {
   app.lastGoal = goal;
   notifyMission();
   void app.persistAnalysisSession?.(['lastGoal']);
-  const initialGen = app?.backend?.gen;
-  const initialFile = app?.store?.get?.('fileInfo');
-  const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile;
+  const { initialGen, isCurrentBinary } = capturePanelBinary(app);
   const controller = new AbortController();
   const sheet = new Sheet(goalLabel(goal), { onClose:() => controller.abort('candidate-sheet-closed') });
   const progress = progressView(sheet.body, () => { controller.abort('user-cancelled'); sheet.close(); });
@@ -1170,9 +1169,7 @@ export function showCandidates(app, goal, previousCount = null) {
 export function showOverview(app, options = {}, previousCount = null) {
   const { onReport, onPartialClose } = options;
   if (!app.store.get('fileInfo')) { toast(pick('先にファイルを開いてください。', 'Open a file first.')); return null; }
-  const initialGen = app?.backend?.gen;
-  const initialFile = app?.store?.get?.('fileInfo');
-  const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile;
+  const { isCurrentBinary } = capturePanelBinary(app);
   const controller = new AbortController();
   let partialReport = null;
   const sheet = new Sheet(pick('このアプリを解析しています…', 'Analysing application…'), {

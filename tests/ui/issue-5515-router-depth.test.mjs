@@ -88,3 +88,27 @@ test('popstate with an invalid depth leaves the current depth alone', () => {
     env.restore();
   }
 });
+
+test('route views preserve their state and restore content before the saved scroll offset', async () => {
+  const { wrapRouteView } = await import('../../js/ui/primitives.js');
+  const host = { scrollTop: 12 };
+  const view = {
+    root: {},
+    getState: () => ({ tab: 'details', routeScroll: 3 }),
+    restoreState(state) { this.tab = state.tab; host.scrollTop = 0; },
+  };
+  const wrapped = wrapRouteView(view, host);
+  assert.equal(wrapped.root, view.root);
+  assert.deepEqual(wrapped.getState(), { tab: 'details', routeScroll: 12 });
+  wrapped.restoreState({ tab: 'overview', routeScroll: '24' });
+  assert.equal(view.tab, 'overview');
+  assert.equal(host.scrollTop, 24);
+  const deferred = [];
+  const base = wrapRouteView(view, host, offset => deferred.push([host.scrollTop, offset]));
+  base.restoreState({ tab: 'details', routeScroll: '42' });
+  assert.deepEqual(deferred, [[0, 42]]);
+  assert.equal(host.scrollTop, 0);
+  host.scrollTop = 7;
+  wrapRouteView({}, host).restoreState(null);
+  assert.equal(host.scrollTop, 0);
+});

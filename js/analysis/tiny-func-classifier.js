@@ -6,6 +6,7 @@
  * stubs across ARM64, x86-64/x86, and generic size-based fallback.
  */
 
+import { toU8, readU32LE } from './common/scanner-input.js';
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 
 export const TINY_FUNC_MAX_BYTES = 16;
@@ -46,15 +47,6 @@ function nowMs() {
     return globalThis.performance.now();
   }
   return Date.now();
-}
-
-function toU8(bytes) {
-  if (bytes instanceof Uint8Array) return bytes;
-  if (ArrayBuffer.isView(bytes)) {
-    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  }
-  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
-  return null;
 }
 
 function toBigIntOrNull(value) {
@@ -104,15 +96,6 @@ function makeResult(kind, size) {
 // ---------------------------------------------------------------------------
 // ARM64 bit-level helpers (all 32-bit bitwise ops normalized via `>>> 0`)
 // ---------------------------------------------------------------------------
-
-function readU32LE(u8, off) {
-  return (
-    u8[off]
-    | (u8[off + 1] << 8)
-    | (u8[off + 2] << 16)
-    | (u8[off + 3] << 24)
-  ) >>> 0;
-}
 
 function isArm64Ret(w) {
   w = w >>> 0;

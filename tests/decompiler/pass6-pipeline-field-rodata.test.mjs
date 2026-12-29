@@ -314,3 +314,29 @@ test('Fix 2: direct addr ops resolve .rodata strings, non-address integers stay 
     assert.equal(printExpression(buildExpressionForTesting(loaded, loadState)), 'global_11030');
   }
 });
+
+test('shared section checks preserve readable data boundaries and reject contradictory permissions', async () => {
+  const { sectionAddressBounds, isProvablyReadOnlyDataSection } = await import('../../js/decompiler/semantic-helpers.js');
+  const sec = { name: '.rodata', va: '0x800', data: Uint8Array.of(65, 0), perm: 'r--' };
+  assert.deepEqual(sectionAddressBounds(sec), { start: 0x800n, end: 0x802n });
+  assert.equal(sectionAddressBounds({ ...sec, size: 0 }), null);
+  assert.equal(sectionAddressBounds({ ...sec, va: 'invalid' }), null);
+  assert.equal(isProvablyReadOnlyDataSection(sec), true);
+  for (const conflict of [{ perm: 'rw-' }, { executable: true }, { shFlags: 1n }, { name: '.bss' }]) {
+    assert.equal(isProvablyReadOnlyDataSection({ ...sec, ...conflict }), false);
+  }
+});
+
+test('IR value indexes remain local to each consumer and rebuild when values grow', async () => {
+  const { createIrValueLookup } = await import('../../js/decompiler/semantic-helpers.js');
+  const first = createIrValueLookup();
+  const second = createIrValueLookup();
+  const ir = { values: [arg(1, 'x0')] };
+  assert.equal(first(ir, 1), ir.values[0]);
+  ir.values[0] = arg(1, 'x1');
+  assert.equal(second(ir, 1), ir.values[0]);
+  ir.values.push(arg(2, 'x2'));
+  assert.equal(first(ir, 2), ir.values[1]);
+  assert.equal(first(ir, 1), ir.values[0]);
+  assert.equal(first(ir, 3), null);
+});

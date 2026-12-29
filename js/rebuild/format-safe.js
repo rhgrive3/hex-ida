@@ -793,6 +793,17 @@ export function createFormatSafeRebuildTransaction(input = {}) {
   });
 }
 
+function matchesExpectedOperations(transaction, expected) {
+  const operations = expected.operations.map((operation) => ({
+    ...operation,
+    offset: String(operation.offset),
+    before: Array.from(operation.before),
+    after: Array.from(operation.after),
+    address: null,
+  }));
+  return stableDigest(transaction.operations) === stableDigest(operations);
+}
+
 /**
  * Validator callback for validateRebuildTransaction.  It checks the exact
  * operation, re-parses both images, and compares a whole-file digest masked
@@ -817,14 +828,7 @@ export function validateFormatSafeMutation({ transaction, original, output } = {
     if (safeState.kind === 'elf-add-nobits-section') {
       if (format !== 'elf' || transaction.operations?.length !== 4 || transaction.impact?.layoutMoving !== true) return reject('format-safe-elf-layout-operation-invalid');
       const expected = elfNobitsLayoutPlan(source, sourceImage, safeState);
-      const canonicalExpectedOperations = expected.operations.map((operation) => ({
-        ...operation,
-        offset: String(operation.offset),
-        before: Array.from(operation.before),
-        after: Array.from(operation.after),
-        address: null,
-      }));
-      if (stableDigest(transaction.operations) !== stableDigest(canonicalExpectedOperations)) return reject('format-safe-operation-bytes-mismatch');
+      if (!matchesExpectedOperations(transaction, expected)) return reject('format-safe-operation-bytes-mismatch');
       if (candidate.length !== source.length + ELF64_SECTION_HEADER_SIZE) return reject('format-safe-elf-layout-size-mismatch');
       if (outputImage.header.sectionCount !== safeState.outputSectionCount || sourceImage.header.sectionCount !== safeState.sourceSectionCount) return reject('format-safe-elf-section-count-mismatch');
       const appended = outputImage.sections.at(-1);
@@ -870,14 +874,7 @@ export function validateFormatSafeMutation({ transaction, original, output } = {
     if (safeState.kind === 'pe-section-virtual-size') {
       if (format !== 'pe' || transaction.operations?.length !== 1 || transaction.impact?.layoutMoving !== true) return reject('format-safe-pe-layout-operation-invalid');
       const expected = peSectionVirtualSizePlan(source, sourceImage, safeState);
-      const canonicalExpectedOperations = expected.operations.map((operation) => ({
-        ...operation,
-        offset: String(operation.offset),
-        before: Array.from(operation.before),
-        after: Array.from(operation.after),
-        address: null,
-      }));
-      if (stableDigest(transaction.operations) !== stableDigest(canonicalExpectedOperations)) return reject('format-safe-operation-bytes-mismatch');
+      if (!matchesExpectedOperations(transaction, expected)) return reject('format-safe-operation-bytes-mismatch');
       if (candidate.length !== source.length || outputImage.header.sectionCount !== sourceImage.header.sectionCount) return reject('format-safe-pe-layout-size-mismatch');
       if (sourceImage.header.optional.sizeOfImage !== safeState.originalSizeOfImage || outputImage.header.optional.sizeOfImage !== safeState.outputSizeOfImage) return reject('format-safe-pe-size-of-image-mismatch');
       const target = outputImage.sections[safeState.sectionIndex];
@@ -923,14 +920,7 @@ export function validateFormatSafeMutation({ transaction, original, output } = {
       let expected;
       try { expected = machoSectionSizePlan(source, sourceImage, safeState); }
       catch (error) { return reject(String(error?.message || 'format-safe-macho-layout-plan-invalid')); }
-      const canonicalExpectedOperations = expected.operations.map((operation) => ({
-        ...operation,
-        offset: String(operation.offset),
-        before: Array.from(operation.before),
-        after: Array.from(operation.after),
-        address: null,
-      }));
-      if (stableDigest(transaction.operations) !== stableDigest(canonicalExpectedOperations)) return reject('format-safe-operation-bytes-mismatch');
+      if (!matchesExpectedOperations(transaction, expected)) return reject('format-safe-operation-bytes-mismatch');
       if (candidate.length !== source.length || outputImage.sections.length !== sourceImage.sections.length) return reject('format-safe-macho-layout-size-mismatch');
       const target = outputImage.sections[safeState.sectionIndex];
       if (!target || target.segment !== safeState.segment || target.name !== safeState.section || target.offset !== safeState.sectionOffset

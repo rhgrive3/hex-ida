@@ -1,32 +1,12 @@
 import { DebugAdapterError } from '../debug/adapter.js';
 import { RuntimeProviderSession, createRuntimeOperationController, createRuntimeProviderDescriptor } from './provider.js';
 import { RuntimeEventNormalizer, createRuntimeEventBatch } from './events.js';
-import { createInterventionRecord, InterventionLedger } from './evidence-bridge.js';
-import { normalizeRuntimeModuleBinding } from './module-binding.js';
-
-function moduleFields(event) {
-  const payload = event?.payload && typeof event.payload === 'object' ? event.payload : {};
-  const module = payload.module && typeof payload.module === 'object' ? payload.module : payload;
-  return module;
-}
+import { InterventionLedger } from './evidence-bridge.js';
+import { moduleFields, normalizeRuntimeModuleBinding } from './module-binding.js';
 
 function requiredMethod(backend, method, capability) {
   if (typeof backend?.[method] !== 'function') throw new DebugAdapterError('unsupported', `instrumentation backend does not support ${capability || method}`);
   return backend[method].bind(backend);
-}
-
-function validateInterventionDraft(ledger, input) {
-  // Executed occurrences must be distinguishable: the ledger allocates a
-  // monotonic sequence when the draft omits one (#5327), so repeated
-  // identical target/change operations derive distinct intervention ids.
-  const record = createInterventionRecord({
-    ...input,
-    sequence: input.sequence == null ? ledger.nextSequence() : input.sequence,
-  });
-  for (const parent of record.parentInterventionIds) {
-    if (!ledger.get(parent)) throw new DebugAdapterError('runtime-intervention-parent-missing', `intervention parent not found: ${parent}`);
-  }
-  return record;
 }
 
 function moduleKey(module, index) {
@@ -386,7 +366,7 @@ export class InstrumentationProvider {
       capabilities: this._descriptor.capabilities,
       installProbe: async (spec, callOptions = {}) => {
         const install = requiredMethod(this.backend, 'installProbe', 'probe installation');
-        const draft = validateInterventionDraft(interventions, {
+        const draft = interventions.validateDraft({
           runtimeSessionId: session.runtimeSessionId,
           providerId: session.providerId,
           kind: 'probe-install',
@@ -416,7 +396,7 @@ export class InstrumentationProvider {
         const normalizedHandle = normalizeProbeHandle(handle);
         if (normalizedHandle == null) throw new DebugAdapterError('runtime-invalid-probe-handle', 'probe handle is required');
         const parent = probes.get(normalizedHandle);
-        const draft = validateInterventionDraft(interventions, {
+        const draft = interventions.validateDraft({
           runtimeSessionId: session.runtimeSessionId,
           providerId: session.providerId,
           kind: 'probe-remove',
@@ -441,7 +421,7 @@ export class InstrumentationProvider {
         const install = typeof this.backend.intercept === 'function'
           ? this.backend.intercept.bind(this.backend)
           : requiredMethod(this.backend, 'installProbe', 'interception');
-        const draft = validateInterventionDraft(interventions, {
+        const draft = interventions.validateDraft({
           runtimeSessionId: session.runtimeSessionId,
           providerId: session.providerId,
           kind: 'interceptor-install',
@@ -482,7 +462,7 @@ export class InstrumentationProvider {
           operation.throwIfStale('function replacement authorization completed after cancellation or a runtime epoch change');
           if (!authorized) throw new DebugAdapterError('permission-denied', 'instrumentation replacement requires provider-authorized mutation capability');
           const replace = requiredMethod(this.backend, 'replace', 'function replacement');
-          draft = validateInterventionDraft(interventions, {
+          draft = interventions.validateDraft({
             runtimeSessionId: session.runtimeSessionId,
             providerId: session.providerId,
             kind: 'function-replacement',
@@ -533,7 +513,7 @@ export class InstrumentationProvider {
           operation.throwIfStale('memory write authorization completed after cancellation or a runtime epoch change');
           if (!authorized) throw new DebugAdapterError('permission-denied', 'instrumentation memory write requires provider-authorized mutation capability');
           const write = requiredMethod(this.backend, 'writeMemory', 'memory write');
-          draft = validateInterventionDraft(interventions, {
+          draft = interventions.validateDraft({
             runtimeSessionId: session.runtimeSessionId,
             providerId: session.providerId,
             kind: 'memory-write',

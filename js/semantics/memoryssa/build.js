@@ -1,4 +1,7 @@
+import { memoryInteger } from './integer.js';
+import { fail, positiveInteger } from '../../core/validation.js';
 import { wasmMemoryFlow } from './flow-wasm.js';
+import { createIndexMinHeap } from '../../core/min-heap.js';
 import {
   deepFreeze,
   jsonSafe,
@@ -94,17 +97,12 @@ export function canonicalMemorySsaProducerDigest(artifact) {
   return !Array.isArray(artifact) ? CanonicalMemorySsaArtifact.canonicalDigest(artifact) : null;
 }
 
-function fail(code) { throw new TypeError(code); }
 function assertNotAborted(options) {
   if (options?.signal?.aborted) {
     const error = new Error('memory-ssa-build-cancelled');
     error.name = 'AbortError';
     throw error;
   }
-}
-function positiveInteger(value, code) {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) fail(code);
-  return value;
 }
 function budgetLimit(options, key, fallback = MEMORY_SSA_BUILD_DEFAULT_BUDGET[key]) {
   if (options?.budget?.[key] == null) return fallback;
@@ -120,22 +118,6 @@ function createCounter(options, key) {
 }
 function entityId(prefix, payload) {
   return `${prefix}_${stableDigest({ version: MEMORY_SSA_BUILD_VERSION, ...payload })}`;
-}
-
-function memoryInteger(value) {
-  if (value == null) return null;
-  try {
-    if (typeof value === 'bigint') return value;
-    if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
-    const text = String(value).trim();
-    if (!/^[+-]?(?:0x[0-9a-f]+|[0-9]+)$/i.test(text)) return null;
-    const negative = text.startsWith('-');
-    const body = negative || text.startsWith('+') ? text.slice(1) : text;
-    const magnitude = BigInt(body);
-    return negative ? -magnitude : magnitude;
-  } catch {
-    return null;
-  }
 }
 
 function memoryRegionDomain(region) {
@@ -1216,48 +1198,6 @@ function unreachableComponents(cfg, options) {
     }
   }
   return Object.freeze({ roots, componentSeedByBlock });
-}
-function createIndexMinHeap() {
-  const heap = [];
-  const push = (value) => {
-    heap.push(value);
-    let index = heap.length - 1;
-    while (index > 0) {
-      const parent = (index - 1) >>> 1;
-      if (heap[index] >= heap[parent]) break;
-      const tmp = heap[index];
-      heap[index] = heap[parent];
-      heap[parent] = tmp;
-      index = parent;
-    }
-  };
-  const pop = () => {
-    if (heap.length === 0) return -1;
-    const top = heap[0];
-    const last = heap.pop();
-    if (heap.length > 0) {
-      heap[0] = last;
-      let index = 0;
-      while (true) {
-        const left = index * 2 + 1;
-        const right = left + 1;
-        let smallest = index;
-        if (left < heap.length && heap[left] < heap[smallest]) smallest = left;
-        if (right < heap.length && heap[right] < heap[smallest]) smallest = right;
-        if (smallest === index) break;
-        const tmp = heap[index];
-        heap[index] = heap[smallest];
-        heap[smallest] = tmp;
-        index = smallest;
-      }
-    }
-    return top;
-  };
-  return {
-    push,
-    pop,
-    get size() { return heap.length; },
-  };
 }
 function effectSummary(descriptor, relation) {
   const memory = descriptor.memory == null ? null : jsonSafe(descriptor.memory);

@@ -21,6 +21,11 @@ import {
   HEXDB_DEFAULT_SHARD_MAX_BYTES,
   encodeShardHeader64,
   decodeShardHeader64,
+  collectShardStats,
+  enqueueCheckpoint,
+  enqueueWrite,
+  isQuotaError,
+  listShardKeys,
   normalizeValueBytes,
 } from './hexdb-memory.js';
 
@@ -35,11 +40,6 @@ export const OPFS_CHECKPOINT_FILENAME = 'checkpoint.bin';
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
-
-function isQuotaError(err) {
-  if (!err) return false;
-  return err.name === 'QuotaExceededError' || err.code === 22 || err.code === 1014 || err.code === 'HEXDB_QUOTA_EXCEEDED';
-}
 
 function makeQuotaError(cause) {
   const err = new Error(`HEXDB_QUOTA_EXCEEDED: ${cause?.message || 'OPFS storage quota exceeded'}`);
@@ -306,9 +306,7 @@ export class HexDbOpfsBackend {
   }
 
   _enqueueWrite(fn) {
-    const next = this._writeQueue.then(fn, fn);
-    this._writeQueue = next.then(() => {}, () => {});
-    return next;
+    return enqueueWrite(this, fn);
   }
 
   async _getSyncHandle(filename, { create = true } = {}) {
@@ -910,27 +908,17 @@ export class HexDbOpfsBackend {
   }
 
   async checkpoint() {
-    return this._enqueueWrite(async () => {
-      this._assertOpen();
-      return await this._checkpointUnlocked();
-    });
+    return enqueueCheckpoint(this);
   }
 
   async listKeys(shard) {
     this._assertOpen();
-    const map = this._shards.get(String(shard));
-    return map ? [...map.keys()] : [];
+    return listShardKeys(this._shards, shard);
   }
 
   async stats() {
     const shards = {};
-    let entryCount = 0;
-    for (const [name, map] of this._shards) {
-      let bytes = 0;
-      for (const v of map.values()) bytes += v.byteLength;
-      shards[name] = { entries: map.size, bytes };
-      entryCount += map.size;
-    }
+    const entryCount = collectShardStats(this._shards, shards);
     return {
       tier: this.tier,
       open: this._open,

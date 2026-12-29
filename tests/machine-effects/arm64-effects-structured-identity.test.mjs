@@ -1,3 +1,4 @@
+import * as common from '../../js/targets/architecture/arm64/effects/common.js';
 import assert from 'node:assert/strict';
 import { createArm64EffectContext, canonicalIdentityString, canonicalIdentityStringList } from '../../js/targets/architecture/arm64/effects/common.js';
 import { liftArm64MachineEffects } from '../../js/targets/architecture/arm64/effects/index.js';
@@ -81,5 +82,21 @@ assert.deepEqual(canonicalIdentityStringList(null, 'x'), []);
 assert.deepEqual(canonicalIdentityStringList(['a', ' b '], 'x'), ['a', 'b']);
 assertThrows('helper rejects array', () => canonicalIdentityString(['a'], 'x-error'));
 assertThrows('helper list rejects object entries', () => canonicalIdentityStringList(['a', {}], 'x-error'));
+
+// The operand sources are deliberately family-specific. Keep strict mnemonic
+// handling separate from the PAC/BTYPE path that accepts an opcode fallback.
+const record = { mnemonic:['nop'], opcode:' NOP ', operands:['memory'], parsed:['fp'] };
+assert.equal(common.instructionMnemonic(record), '');
+assert.equal(common.mnemonicOrOpcode(record), 'nop');
+assert.equal(common.mnemonicOrOpcode({ opcode:['nop'] }), '');
+assert.equal(common.parsedOperands(record), record.parsed);
+assert.equal(common.memoryOperands(record), record.operands);
+assert.deepEqual(common.memoryOperands({ parsed:record.parsed }), []);
+assert.deepEqual(common.parsedOperands({ operands:record.operands }), []);
+record.ops = [];
+assert.equal(common.parsedOperands(record), record.ops);
+assert.equal(common.memoryOperands(record), record.ops);
+assert.equal(common.strictInteger('-0x10'), -16n);
+assert.equal(common.strictInteger(['16']), null);
 
 console.log('ARM64 MachineEffects structured identity fail-closed validation: PASS');

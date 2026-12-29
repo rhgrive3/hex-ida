@@ -1,3 +1,4 @@
+import { nonEmpty as required } from '../core/validation.js';
 import { ARTIFACT_NOT_APPLICABLE_VERSION, createArtifactDescriptor, createArtifactStore } from '../core/artifacts/index.js';
 import { assertWorldScope } from '../core/identity/world.js';
 import { createEntityId, createSliceId } from '../core/identity/index.js';
@@ -71,13 +72,6 @@ const TYPED_ARRAY_BYTE_LENGTH_GETTER = TYPED_ARRAY_PROTO
 const DATA_VIEW_BUFFER_GETTER = Object.getOwnPropertyDescriptor(DataView.prototype, 'buffer')?.get;
 const DATA_VIEW_BYTE_OFFSET_GETTER = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteOffset')?.get;
 const DATA_VIEW_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength')?.get;
-
-function required(value, code) {
-  if (typeof value !== 'string') throw new TypeError(code);
-  const text = value.trim();
-  if (!text) throw new TypeError(code);
-  return text;
-}
 
 function abortError(signal) {
   return signal?.reason ?? new DOMException('Aborted', 'AbortError');
@@ -368,11 +362,6 @@ function canonicalTypedArrayValues(name, value) {
   invalidPayloadNode();
 }
 
-function canonicalReferenceId(value) {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || Object.is(value, -0)) invalidPayloadNode();
-  return value;
-}
-
 function canonicalNonNegativeSafeInteger(value) {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || Object.is(value, -0)) invalidPayloadNode();
   return value;
@@ -545,7 +534,7 @@ export function decodeWorkerAnalysisPayload(payload, { rejectSparseArrays = fals
       return out;
     }
     exactPayloadKeys(node, [...keys, 'i']);
-    const i = canonicalReferenceId(node.i);
+    const i = canonicalNonNegativeSafeInteger(node.i);
     if (i !== nextReferenceId || references.has(i)) invalidPayloadNode();
     nextReferenceId++;
     references.set(i, out);
@@ -590,7 +579,7 @@ export function decodeWorkerAnalysisPayload(payload, { rejectSparseArrays = fals
       case 'ref': {
         if (!referenceAware) invalidPayloadNode();
         exactPayloadKeys(node, ['t', 'i']);
-        const i = canonicalReferenceId(node.i);
+        const i = canonicalNonNegativeSafeInteger(node.i);
         if (!references.has(i)) invalidPayloadNode();
         if (activeReferences.has(i)) throw new TypeError('analysis-artifact-payload-cyclic');
         return references.get(i);

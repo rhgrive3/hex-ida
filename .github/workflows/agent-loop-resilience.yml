@@ -7,6 +7,7 @@ on:
       - 'js/userscript/**'
       - 'js/ai/**'
       - 'js/core/identity/**'
+      - 'js/core/validation.js'
       - 'js/core/hex-engine-bridge.js'
       - 'js/core/worker-scans-wasm.js'
       - 'js/core/standard-c-headers.js'

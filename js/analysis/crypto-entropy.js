@@ -3,6 +3,7 @@
  * Shannon entropy + compression-magic classification (WASM-accelerated with JS
  * fallback), and ARM64/x86-64 bitwise / 1-XOR loop / HW-crypto density scoring.
  */
+import { toU8 } from './common/scanner-input.js';
 import { requireAutoBatch, autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
@@ -49,13 +50,6 @@ const JS_CRYPTO_SIGS = Object.freeze([
   { algoId: 12, reportLen: 72,   bytes: Uint8Array.from([0x24, 0x3f, 0x6a, 0x88, 0x85, 0xa3, 0x08, 0xd3, 0x13, 0x19, 0x8a, 0x2e, 0x03, 0x70, 0x73, 0x44]) },
   { algoId: 13, reportLen: 192,  bytes: Uint8Array.from([0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x82, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]) },
 ]);
-
-function toU8(bytes) {
-  if (bytes instanceof Uint8Array) return bytes;
-  if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
-  return null;
-}
 
 function getWasmExports(opts) {
   if (getEngineMode(opts) === 'js') {

@@ -38,7 +38,7 @@ import { ARM64_ARCHITECTURE } from './targets/architecture/index.js';
 import { resolveABIPlugin, semanticAbiAdapter } from './targets/abi/index.js';
 import { observeProjectedOperationData, projectedStateTransitionCandidates, projectedConstantTransitionCandidate,
   projectedMemoryOperandTransitionCandidate } from './semantics/compat/semantic-ir-v2-to-v1.js';
-import { createProjectionIrObserver, PROJECTION_LIMITS } from './core/identity/live-data.js';
+import { createProjectionIrObserver, createWriteListCombiner, PROJECTION_LIMITS } from './core/identity/live-data.js';
 
 const facadeConstantTransitions = new WeakMap();
 const expectedFacadeConstantTransitions = new WeakMap();
@@ -61,6 +61,16 @@ export function abiAdapterForIr(ir) {
   return ir && typeof ir === 'object' ? (irAbiAdapters.get(ir) ?? null) : null;
 }
 
+function preparedBindings(records, checks, workItems, contextCurrent) {
+  return Object.freeze({ status:'prepared', size:records.size, observationCount:checks.length, workItems,
+    get:source => records.get(source) ?? null,
+    isCurrent() {
+      try { return contextCurrent() && checks.every(check => check())
+        && [...records.values()].every(record => record.bindingCurrent()); }
+      catch { return false; }
+    } });
+}
+
 /** Canonical bundle membership only. No predicate is discharged by this API. */
 export function prepareCanonicalReturnFaultBindings(projected, identity) {
   const unavailable = Object.freeze({ status:'unavailable' });
@@ -76,13 +86,7 @@ export function prepareCanonicalReturnFaultBindings(projected, identity) {
   const workItems = records.size * 16 + obligations.length * 2 + checks.reduce((sum, check) => sum + check.workItems, 0);
   if (!Number.isSafeInteger(workItems)) return unavailable;
   try { if (!contextCurrent()) return unavailable; } catch { return unavailable; }
-  return Object.freeze({ status:'prepared', size:records.size, observationCount:checks.length, workItems,
-    get:source => records.get(source) ?? null,
-    isCurrent() {
-      try { return contextCurrent() && checks.every(check => check())
-        && [...records.values()].every(record => record.bindingCurrent()); }
-      catch { return false; }
-    } });
+  return preparedBindings(records, checks, workItems, contextCurrent);
 }
 
 /** Local canonical register assignment only; not a fault or region proof. */
@@ -113,13 +117,7 @@ export function prepareCanonicalRegisterStateBindings(projected, identity) {
   const checks = [...new Set([...records.values()].map(record => record.isCurrent))];
   const workItems = records.size * 16 + obligations.length * 2 + checks.reduce((sum, check) => sum + check.workItems, 0);
   if (!Number.isSafeInteger(workItems)) return unavailable;
-  return Object.freeze({ status:'prepared', size:records.size, observationCount:checks.length, workItems,
-    get:source => records.get(source) ?? null,
-    isCurrent() {
-      try { return contextCurrent() && checks.every(check => check())
-        && [...records.values()].every(record => record.bindingCurrent()); }
-      catch { return false; }
-    } });
+  return preparedBindings(records, checks, workItems, contextCurrent);
 }
 const canonicalComparisonCarrierBindings = new WeakMap();
 
@@ -508,22 +506,7 @@ function retainFacadeArgumentWrites(fields, history) {
   }
 }
 
-const combinedWriteListCache = new WeakMap();
-function combinedWriteList(first, second) {
-  if (!second || second.length === 0) return first;
-  if (!first || first.length === 0) return second;
-  if (!Object.isFrozen(first) || !Object.isFrozen(second)) {
-    return Object.freeze([...first, ...second]);
-  }
-  let bySecond = combinedWriteListCache.get(first);
-  if (!bySecond) combinedWriteListCache.set(first, bySecond = new WeakMap());
-  let combined = bySecond.get(second);
-  if (!combined) {
-    combined = Object.freeze([...first, ...second]);
-    bySecond.set(second, combined);
-  }
-  return combined;
-}
+const combinedWriteList = createWriteListCombiner();
 
 function sealFacadeStateTransitions(projected, history) {
   if (!history?.source || history.unavailable || !history.writes.length) return;

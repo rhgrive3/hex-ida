@@ -6,9 +6,8 @@
  * classified (no guessing). User-renamed functions are never folded.
  */
 import { EMPTY_FIELDS } from '../fields.js';
-import { vendorsOf, vendorOf, vendorOfSymbol, classFromSymbol } from '../vendors.js';
+import { vendorsOf, vendorOf, vendorOfSymbol, classFromSymbol, standardLibraryOf } from '../vendors.js';
 
-const STD_RE = /^_?(?:_ZN?K?St|_ZSt|_ZNKSt|__cxa_|__gxx_|__cxxabiv1|_Unwind_|__clang_|__ubsan_|__asan_)|^(?:std::|__cxxabiv1::|__gnu_cxx::|operator (?:new|delete)\b)/;
 const STUB_RE = /^(?:j_|_?objc_msgSend\$)/;
 /* Well-known open-source / engine glue classes missing from vendors.js. Folding only. */
 const EXTRA_CLASSES = [
@@ -63,7 +62,8 @@ function isUserRenamed(symbols, addr) {
 /** Classify one class name. Returns null for app code. */
 export function classifyClassName(app, className, learned = learnedOf(app)) {
   if (typeof className !== 'string' || !className) return null;
-  if (STD_RE.test(className)) return { vendor: 'C++ std', kind: 'stdlib', confidence: 'high', via: 'name', owner: className };
+  const standard = standardLibraryOf(className, className);
+  if (standard) return standard;
   for (const extra of EXTRA_CLASSES) {
     if (extra.re.test(className)) return { vendor: extra.vendor, kind: extra.kind, confidence: 'high', via: 'name', owner: className };
   }
@@ -73,12 +73,12 @@ export function classifyClassName(app, className, learned = learnedOf(app)) {
 
 function classifyName(name, learned) {
   if (typeof name !== 'string' || !name || /^sub_[0-9a-f]+$/i.test(name)) return null;
-  if (STD_RE.test(name)) return { vendor: 'C++ std', kind: 'stdlib', confidence: 'high', via: 'name', owner: null };
+  const standard = standardLibraryOf(name, null);
+  if (standard) return standard;
   const owner = classFromSymbol(name);
   if (owner) {
-    if (STD_RE.test(owner) || owner === 'std' || owner.startsWith('std::')) {
-      return { vendor: 'C++ std', kind: 'stdlib', confidence: 'high', via: 'name', owner };
-    }
+    const standardOwner = standardLibraryOf(owner, owner, true);
+    if (standardOwner) return standardOwner;
     const byOwner = vendorOfSymbol(name, learned);
     if (byOwner) return { vendor: byOwner.vendor, kind: byOwner.kind, confidence: byOwner.confidence || 'high', via: byOwner.via || 'name', owner };
     const extra = EXTRA_CLASSES.find((x) => x.re.test(owner));

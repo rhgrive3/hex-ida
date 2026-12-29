@@ -1,3 +1,4 @@
+import { nonEmpty as required, sortedStringValues as list } from '../core/validation.js';
 import { deepFreeze, jsonSafe } from '../core/identity/index.js';
 import { isValidatedStage2CapabilityProof } from '../platform/stage2-profile-evidence.js';
 import { CHANGELOG_SCHEMA_VERSION, ChangeLog, IMMUTABLE_BYTES_MARKER, collaborationDigest, createProjectOperation, canonicalizeProjectOperation, isCanonicalProjectOperation } from './index.js';
@@ -16,13 +17,6 @@ function validMessageId(value) {
   return typeof value === 'string' && value.length > 0 && value.length <= MAX_MESSAGE_ID_LENGTH && value.trim().length > 0;
 }
 
-function required(value, code) {
-  if (typeof value !== 'string') throw new TypeError(code);
-  const text = value.trim();
-  if (!text) throw new TypeError(code);
-  return text;
-}
-
 function validRawIdentity(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
@@ -35,10 +29,6 @@ function positive(value, fallback, max, code) {
 
 function validSequence(value) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
-}
-
-function list(value) {
-  return [...new Set((Array.isArray(value) ? value : []).map(String).filter(Boolean))].sort();
 }
 
 function identityList(value, code) {

@@ -8,7 +8,7 @@ import {
   createRegisterValue,
   createTemporaryValue,
 } from '../../../../semantics/effects/index.js';
-import { canonicalIdentityString } from './common.js';
+import { canonicalIdentityString, instructionMnemonic as mnemonicOf, parsedOperands as operandsOf, instructionOrigin as originOf } from './common.js';
 
 const ARCHITECTURE_ID = 'arm64';
 const MODE = 'a64';
@@ -58,18 +58,6 @@ const FLOAT_FORMAT = Object.freeze({
   64: 'ieee754-binary64',
 });
 
-function mnemonicOf(instruction) {
-  if (typeof instruction?.mnemonic !== 'string') return '';
-  return instruction.mnemonic.trim().toLowerCase();
-}
-
-function operandsOf(instruction) {
-  if (Array.isArray(instruction?.ops)) return instruction.ops;
-  if (Array.isArray(instruction?.parsed)) return instruction.parsed;
-  if (Array.isArray(instruction?.operandsParsed)) return instruction.operandsParsed;
-  return [];
-}
-
 function isSve(instruction) {
   const text = `${instruction?.operands || ''} ${instruction?.opStr || ''}`.toLowerCase();
   return /(?:^|[\s,{])(?:z|p)\d+(?:\.|\b)/.test(text) || /\bffr\b/.test(text);
@@ -83,10 +71,6 @@ function instructionIdOf(instruction, context) {
   const id = instruction?.instructionId ?? context?.instructionId;
   if (!id) throw new TypeError('arm64-fp-machine-effects-instruction-id-required');
   return canonicalIdentityString(id, 'arm64-fp-machine-effects-instruction-id-invalid');
-}
-
-function originOf(instruction, context, instructionId) {
-  return instruction?.origin ?? context?.origin ?? { instructionIds: [instructionId] };
 }
 
 function bundle(instruction, context, fields) {

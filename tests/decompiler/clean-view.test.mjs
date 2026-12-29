@@ -1035,3 +1035,16 @@ test('PR10228 nested native stubs keep unknown values and every ABI diagnostic',
     assert.equal(formatCleanViewLines([nested], { _engine }).lines[0], '[[v2 initWithRect:nil] bar:1];');
   }
 });
+
+test('grouped display lines preserve source order and first representation across row and address aliases', async () => {
+  const { mergeSourceObjects } = await import('../../js/decompiler/ida-style-lines.js');
+  const text = '__asm("semantic-v2 nop");';
+  const base = { kind: 'stmt', indent: 1, text, addr: 33, row: 0, source: { addresses: [32n, ''], rows: ['0'], ir: [8] } };
+  const next = { kind: 'stmt', indent: 1, text, addr: null, row: 2, source: { addresses: ['32', 34], rows: [null, 1] } };
+  const expected = { addresses: [32n, 33, 34], rows: ['0', 1, 2], ir: [8] };
+  assert.deepEqual(mergeSourceObjects(base, [next]).source, expected);
+  const { lines } = formatCleanViewLines([base, next], { _engine: 'js' });
+  assert.equal(lines.length, 1);
+  assert.deepEqual(lines[0].source, expected);
+  assert.deepEqual(base.source.addresses, [32n, '']);
+});

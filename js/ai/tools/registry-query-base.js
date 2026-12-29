@@ -1,13 +1,10 @@
+import { safeCount } from './paging/count.js';
 import { installScopedAnalysisTools } from './scoped-analysis.js';
 import { buildRelatedFunctionsResult, createHexToolRegistry as createBaseHexToolRegistry, ToolRegistry } from './registry-base.js';
 import { shortHash, stableSerialize } from './paging/cursor.js';
 import { addressText } from '../validation.js';
 
 export { ToolRegistry };
-
-function nonNegativeSafeInteger(value) {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
-}
 
 function queryContext(context) {
   return context?.analysisAuthority === 'AnalysisQueryAPI';
@@ -20,8 +17,8 @@ function pageRows(value) {
 function continuation(value, offset, cursorFactory) {
   const out = { ...(value || {}) };
   const rows = pageRows(out);
-  out.offset = nonNegativeSafeInteger(out.offset) ?? offset;
-  const returned = nonNegativeSafeInteger(out.returned);
+  out.offset = safeCount(out.offset) ?? offset;
+  const returned = safeCount(out.returned);
   out.returned = returned === rows.length ? returned : rows.length;
   out.complete = out.complete === true;
   out.truncated = !out.complete;
@@ -31,7 +28,7 @@ function continuation(value, offset, cursorFactory) {
   return out;
 }
 
-function replace(registry, name, execute) {
+export function replaceToolExecutor(registry, name, execute) {
   const current = registry.get(name);
   if (!current) return;
   registry.tools.set(name, Object.freeze({ ...current, execute }));
@@ -47,7 +44,7 @@ function queryPaging(registry, tool, params, cursor) {
       kind:'tool-page',
     });
     if (payload.tool !== tool || payload.paramsHash !== hash) throw new Error('cursor-parameter-mismatch');
-    offset = nonNegativeSafeInteger(payload.offset);
+    offset = safeCount(payload.offset);
     if (offset == null) throw new Error('cursor-offset-invalid');
   }
   const makeCursor = (next) => codec.encode({
@@ -61,7 +58,7 @@ function queryPaging(registry, tool, params, cursor) {
 }
 
 function normalizeCursorOffset(value) {
-  const normalized = nonNegativeSafeInteger(value);
+  const normalized = safeCount(value);
   if (normalized == null) throw new Error('cursor-offset-invalid');
   return normalized;
 }
@@ -72,23 +69,19 @@ function markQueryAuthority(value) {
     : value;
 }
 
-function exactPageTotal(value) {
-  return Number.isSafeInteger(value) && value >= 0 ? value : null;
-}
-
 function installQueryOverrides(registry, context) {
   if (!queryContext(context)) return registry;
 
   const originalGetFunction = registry.get('get_function')?.execute;
-  if (originalGetFunction) replace(registry, 'get_function', async (args, execution = {}) =>
+  if (originalGetFunction) replaceToolExecutor(registry, 'get_function', async (args, execution = {}) =>
     markQueryAuthority(await originalGetFunction(args, execution)));
 
   const originalCurrent = registry.get('get_current_function')?.execute;
-  if (originalCurrent) replace(registry, 'get_current_function', async (args, execution = {}) =>
+  if (originalCurrent) replaceToolExecutor(registry, 'get_current_function', async (args, execution = {}) =>
     markQueryAuthority(await originalCurrent(args, execution)));
 
   const originalInspect = registry.get('inspect_function_region')?.execute;
-  if (originalInspect) replace(registry, 'inspect_function_region', async (args, execution = {}) => {
+  if (originalInspect) replaceToolExecutor(registry, 'inspect_function_region', async (args, execution = {}) => {
     if (args.view !== 'assembly' || typeof context.getInstructions !== 'function') return originalInspect(args, execution);
     const params = {
       functionAddress:args.functionAddress,
@@ -118,6 +111,7 @@ function installQueryOverrides(registry, context) {
           analysisAuthority:'AnalysisQueryAPI',
         };
       }
+      const matchesTarget = item => Number(item?.id ?? item?.instructionId ?? item?.row) === target;
       const basis = [];
       let scannedComplete = false;
       // Bounded full-corpus scan so targets beyond the first window are still
@@ -140,10 +134,9 @@ function installQueryOverrides(registry, context) {
         basis.push(...rows);
         pageOffset += rows.length;
         if (window?.complete === true) { scannedComplete = true; break; }
-        if (rows.some((item) => Number(item?.id ?? item?.instructionId ?? item?.row) === target)) break;
+        if (rows.some(matchesTarget)) break;
       }
-      const index = basis.findIndex((item) =>
-        Number(item?.id ?? item?.instructionId ?? item?.row) === target);
+      const index = basis.findIndex(matchesTarget);
       if (index >= 0) offset = Math.max(0, index - radius);
       else if (!scannedComplete) {
         // The instruction corpus was not exhausted, so absence here is NOT a
@@ -182,7 +175,7 @@ function installQueryOverrides(registry, context) {
       results:rows,
       offset,
       returned:rows.length,
-      total:exactPageTotal(page?.total),
+      total:safeCount(page?.total),
       complete,
       truncated:!complete,
       reason:complete ? null : (page?.reason || 'result-limit'),
@@ -198,7 +191,7 @@ function installQueryOverrides(registry, context) {
     ['get_callees', 'getCallees', 'address', 100],
   ]) {
     if (typeof context[method] !== 'function') continue;
-    replace(registry, tool, async (args, execution = {}) => {
+    replaceToolExecutor(registry, tool, async (args, execution = {}) => {
       const params = { [key]:args[key] };
       const paging = queryPaging(registry, tool, params, args.cursor);
       const limit = Math.min(fallbackLimit, Math.max(1, Math.floor(Number(args.limit) || fallbackLimit)));
@@ -212,7 +205,7 @@ function installQueryOverrides(registry, context) {
   }
 
   if (typeof context.getCallers === 'function' && typeof context.getCallees === 'function') {
-    replace(registry, 'get_related_functions', async ({ functionAddress, limit = 24 }, execution = {}) => {
+    replaceToolExecutor(registry, 'get_related_functions', async ({ functionAddress, limit = 24 }, execution = {}) => {
       const pageLimit = typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0 && limit <= 1000 ? limit : 24;
       const [callers, callees] = await Promise.all([
         context.getCallers(functionAddress, { limit: pageLimit, offset:0, signal:execution.signal ?? null }),
@@ -266,7 +259,7 @@ function installQueryOverrides(registry, context) {
   }
 
   if (typeof context.findPaths === 'function') {
-    replace(registry, 'find_paths', async ({ from, to, maxDepth = 6, maxPaths = 8, maxVisited = 10000 }, execution = {}) => {
+    replaceToolExecutor(registry, 'find_paths', async ({ from, to, maxDepth = 6, maxPaths = 8, maxVisited = 10000 }, execution = {}) => {
       const value = await context.findPaths(from, to, {
         maxDepth,
         maxPaths,
