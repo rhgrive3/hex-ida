@@ -1345,7 +1345,8 @@ function deleteImportFixture({print = null, weak = false, stripped = false, loca
     }
     cmd += size;
   }
-  const textSize = print ? 4 * print.words.length : sends ? (sends + 3) * 4 : local ? 0x200 : forward ? 36 : 8;
+  const textSize = print ? 4 * print.words.length : sends ? (sends + 3) * 4 :
+    local ? Math.max(0x200, 0x100 + 4 * local.length) : forward ? 36 : 8;
   const namesAt = sends ? 0x3600 : 0x2400;
   const stubHeader = cmd + 72 + 80;
   segment('__TEXT', 0, 5, [
@@ -1701,8 +1702,8 @@ test('REG-MACHO-LARGE-CALLER: bounded selector batches and computed branch guard
 // REG-MACHO-FP-RETRY. Fixture 4921 lost the verified retain/release
 // and selector names when the engine rejected the combined D0 evidence.
 // Use two libSystem binds here to exercise the same retry on a tiny image.
-function mixedFpImportFixture(store) {
-  const f = deleteImportFixture({local:[0xd65f03c0]});
+function twoSystemImports(local = [0xd65f03c0]) {
+  const f = deleteImportFixture({local});
   f.ascii(f.dylib, '/usr/lib/libSystem.B.dylib');
   f.u64(f.stubHeader + 40, 24); // two 12-byte stubs
   f.u32(0x2004, 0xf9408210); // LDR X16,[X16,#0x100]
@@ -1713,6 +1714,38 @@ function mixedFpImportFixture(store) {
   f.u64(0x4108, (1n << 63n) | 1n);
   f.u32(f.fixups + 12, 88); // pool after two chained imports
   f.u32(f.fixups + 16, 2);
+  return f;
+}
+
+// REG-MACHO-BR-IMPORTS: in fixture 4932 naming ___stack_chk_fail
+// pruned 240 conditions after a computed branch. Even a verified stub
+// must not change how the SSA builder identifies block terminators.
+test('REG-MACHO-BR-IMPORTS: preserve fallthrough while binding fixed calls in large callers', () => {
+  for (const count of [33, 129, 265, 513]) {
+    const f = twoSystemImports(Array(count).fill(0xd65f03c0));
+    f.ascii(f.fixups + 89, '___stack_chk_fail');
+    f.u32(f.fixups + 84, (19 << 9) | 1);
+    f.ascii(f.fixups + 107, '_strlen');
+    const words = [
+      0xaa0003f3, 0x940003ff, 0xaa1303e0, 0x94000400, // save X0, BL fail, restore X0, BL strlen
+      0xf9000280, 0xd61f02a0, // STR X0,[X20], BR X21
+    ];
+    // Distinct calls after the BR exercise the full scan. At 513 even
+    // an import in the first batch must remain untyped.
+    for (let i = 2; i < count; ++i) words.push(0x94000000 | (0x800 + i - words.length));
+    words.push(0xd65f03c0);
+    words.forEach((w, i) => f.u32(0x1000 + 4*i, w));
+    const result = f.run({words});
+    assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+    assert.doesNotMatch(result.pseudocode, /stack_chk_fail/);
+    assert.match(result.pseudocode, /sub_100002000/);
+    if (count > 512) assert.doesNotMatch(result.pseudocode, /_strlen/);
+    else assert.match(result.pseudocode, /extern __SIZE_TYPE__ _strlen\(const char\*\);/);
+  }
+});
+
+function mixedFpImportFixture(store) {
+  const f = twoSystemImports();
   f.u32(f.fixups + 84, (7 << 9) | 1);
   f.ascii(f.fixups + 89, '_atof');
   f.ascii(f.fixups + 95, '_strlen');

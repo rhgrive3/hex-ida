@@ -19,6 +19,21 @@ class MachoDisplayImports {
   static constexpr uint32_t batch = 32, max_targets = 4 * batch;
   enum Part { Stubs, Pointers, Fixups, Symbols, Indirect, Strings, Parts };
 
+  // REG-MACHO-BR-IMPORTS: collect the entire set before selecting only
+  // direct stubs. No indirect dispatch labels, inferred veneers or prefix
+  // of a too-large set may enter this restricted path.
+  uint32_t direct_stubs(const uint8_t* head, uint32_t size, const uint64_t* targets,
+                        uint32_t count, Row* rows) {
+    if (!head || size < 32 || !targets || !rows || !parse(head, size)) return 0;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!stub(targets[i])) continue;
+      if (n == max_targets) return 0;
+      rows[n++] = Row{targets[i], 0, 0, nullptr, 0};
+    }
+    return n;
+  }
+
   uint32_t run(const uint8_t* head, uint32_t size, Row* rows, uint32_t count,
                Range* request, const uint8_t* bytes, uint32_t length, Range* extra = nullptr,
                Caller caller = {nullptr, 0, 0}) {
@@ -322,6 +337,13 @@ class MachoDisplayImports {
   }
 
   static Library provider(StringView name) {
+    if (name == "_swift_release_n" || name == "_swift_getErrorValue" ||
+        name == "_swift_arrayDestroy" || name == "_swift_dynamicCastClass" ||
+        name == "_swift_dynamicCastObjCClass" || name == "_swift_setDeallocating" ||
+        name == "_swift_projectBox" || name == "_swift_unknownObjectWeakAssign" ||
+        name == "_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject" ||
+        name == "_swift_isEscapingClosureAtFileLocation" ||
+        name == "_$ss6HasherV8_combineyys5UInt8VF" || name == "_$ss6HasherV8_combineyys6UInt64VF") return Swift;
     if (name == "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF") return SwiftFoundation;
     if (name == "_$sSS6appendyySSF" || name == "_$ss11_StringGutsV4growyySiF" ||
         name == "_$ss6HasherV8_combineyySuF") return Swift;

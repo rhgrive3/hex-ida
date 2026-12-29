@@ -340,6 +340,10 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   static constexpr CType dealloc_object[] = {ptr, size, size};
   static constexpr CType access[] = {ptr, ptr, CType::u(64u), ptr};
   static constexpr CType dictionary_bridge[] = {u64, cptr, cptr, cptr};
+  static constexpr CType array_destroy[] = {ptr, size, cptr};
+  static constexpr CType get_error[] = {ptr, out, ptr};
+  static constexpr CType closure_check[] = {cptr, cbytes, i32, i32, i32, u32};
+  static constexpr CType hasher_byte[] = {CType::u(8u), ptr};
   static constexpr CType string_append[] = {u64, u64, ptr};
   static constexpr CType string_grow[] = {i64, ptr};
   static constexpr CType hasher_combine[] = {u64, ptr};
@@ -457,12 +461,26 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       {"_swift_getInitializedObjCClass", {ptr, objects, 1}},
       {"_swift_isUniquelyReferenced_nonNull_native", {CType::bool_t(), compare, 1}},
       {"_swift_dynamicCast", {CType::bool_t(), swift_cast, 5}},
+      {"_swift_release_n", {CType::void_t(), obj_count, 2}},
+      {"_swift_getErrorValue", {CType::void_t(), get_error, 3}},
+      {"_swift_arrayDestroy", {CType::void_t(), array_destroy, 3}},
+      {"_swift_dynamicCastClass", {ptr, objects, 2}},
+      {"_swift_dynamicCastObjCClass", {ptr, objects, 2}},
+      {"_swift_setDeallocating", {CType::void_t(), objects, 1}},
+      {"_swift_projectBox", {ptr, objects, 1}},
+      {"_swift_unknownObjectWeakAssign", {ptr, objects, 2}},
+      {"_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject", {CType::bool_t(), &u64, 1}},
+      {"_swift_isEscapingClosureAtFileLocation", {CType::bool_t(), closure_check, 6}},
       {"_swift_getObjectType", {cptr, objects, 1}},
       {"__sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF", {ptr, string_append, 2}},
       {"__sSS6appendyySSF",
        {.ret_type = CType::void_t(), .param_types = string_append, .param_count = 3, .swift_context_last = true}},
       {"__ss11_StringGutsV4growyySiF",
        {.ret_type = CType::void_t(), .param_types = string_grow, .param_count = 2, .swift_context_last = true}},
+      {"__ss6HasherV8_combineyys5UInt8VF",
+       {.ret_type = CType::void_t(), .param_types = hasher_byte, .param_count = 2, .swift_context_last = true}},
+      {"__ss6HasherV8_combineyys6UInt64VF",
+       {.ret_type = CType::void_t(), .param_types = hasher_combine, .param_count = 2, .swift_context_last = true}},
       {"__ss6HasherV8_combineyySuF",
        {.ret_type = CType::void_t(), .param_types = hasher_combine, .param_count = 2, .swift_context_last = true}},
       // REG-SWIFT-DICTIONARY-BRIDGE: the renderer maps '$' to '_'

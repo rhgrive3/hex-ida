@@ -1,5 +1,6 @@
 #include "engine_runtime.hpp"
 #include "decompiler/ir/arm64_decode.hpp"
+#include "decompiler/ir/ir_ssa.hpp"
 #include "decompiler/ir/macho_display_imports.hpp"
 #include "decompiler/known_call_sigs_table.hpp"
 #include "core/page_broker.hpp"
@@ -702,26 +703,32 @@ uint32_t hex_engine_objc_class_call_refs(uint64_t base, uint64_t target,
 using MachoImports = hex::decompiler::ir::MachoDisplayImports;
 static constexpr uint32_t kMachoTargets = MachoImports::max_targets;
 static uint32_t macho_display_targets(const uint32_t* words, uint32_t count, uint64_t base,
-                                      const uint8_t* header, uint32_t file_size, MachoImports::Row* rows) {
+                                      const uint8_t* header, uint32_t file_size, MachoImports::Row* rows,
+                                      bool* fixed_only = nullptr) {
   const auto head = file_size < MachoImports::header_limit ? file_size : MachoImports::header_limit;
   if (!count || count > HEX_ENGINE_MAX_DECOMP_WORDS || (base & 3) ||
       (reinterpret_cast<uintptr_t>(words) & 3) || !live_display_input(words, 4 * count) ||
       !live_display_input(header, head)) return 0;
   // REG-MACHO-MIXED-CALL: collecting only a prefix of a large switch
   // (idx 4932) can lose mapped arms. Reject overflow instead of truncating.
-  uint64_t targets[kMachoTargets + 1];
-  const auto n = hex::decompiler::ir::collect_arm64_direct_targets(words, count, base, targets, kMachoTargets + 1);
-  if (n > kMachoTargets) return 0;
-  // REG-MACHO-LARGE-CALLER (wasm-first-migration): even a complete
-  // direct list omits BR destinations. Applying prototypes in fixture
-  // 4932 drops 240 conditional branches. Keep the old limit when a
-  // computed branch can enter the middle of this larger call graph.
+  constexpr uint32_t scan_limit = 4 * kMachoTargets;
+  uint64_t targets[scan_limit + 1];
+  const auto n = hex::decompiler::ir::collect_arm64_direct_targets(words, count, base, targets, scan_limit + 1);
+  if (n > scan_limit) return 0;
+  // REG-MACHO-LARGE-CALLER / REG-MACHO-BR-IMPORTS (wasm-first-migration):
+  // retain the 32-target limit for general refinements with computed
+  // branches. A separate, bounded pass may bind ordinary returning calls
+  // provided it cannot change which BL instructions terminate blocks.
   if (n > MachoImports::batch) {
-    for (uint32_t i = 0; i < count; ++i)
-      if ((words[i] & 0xfffffc1fu) == 0xd61f0000u ||
-          (words[i] & 0xfffff81fu) == 0xd61f081fu ||
-          (words[i] & 0xfffff800u) == 0xd71f0800u) return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+      if ((words[i] & 0xfffffc1fu) != 0xd61f0000u &&
+          (words[i] & 0xfffff81fu) != 0xd61f081fu &&
+          (words[i] & 0xfffff800u) != 0xd71f0800u) continue;
+      if (fixed_only) *fixed_only = true;
+      return MachoImports().direct_stubs(header, file_size, targets, n, rows);
+    }
   }
+  if (n > kMachoTargets) return 0;
   // REG-MACHO-DISPOSE-VENEER: only the instruction at the exact
   // callee entry can establish a transparent B. Reject conflicting maps.
   const auto& code = g_default_decomp_session.callee_code;
@@ -787,7 +794,8 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
   MachoImports imports;
   MachoImports::Row rows[kMachoTargets]{};
   MachoImports::Range plan[MachoImports::Parts]{};
-  const auto n = macho_display_targets(words, count, base, header, file_size, rows);
+  bool fixed_only = false;
+  const auto n = macho_display_targets(words, count, base, header, file_size, rows, &fixed_only);
   if (!imports.run(header, file_size, rows, n, plan, payload, payload_size, nullptr, {words, count, base})) return emit();
 
   // REG-MACHO-DELETE-BIND: neither a user alias nor a stale symbol callback
@@ -862,6 +870,11 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
         continue;
       }
       const auto sym = imports.symbol(rows[i]);
+      // REG-MACHO-BR-IMPORTS: resolving ___stack_chk_fail in fixture
+      // 4932 changed SSA leaders and lost 240 conditions. Use exactly the
+      // SSA terminator predicate. Do not change the session ABI for printf.
+      if (fixed_only && (rows[i].format_arg ||
+          hex::decompiler::ir::is_known_noreturn_symbol(sym.data(), rows[i].length))) continue;
       if (old && hex::StringView(old) != sym) continue;
       const bool format = rows[i].format_arg != 0;
       if (format && hex_engine_decompile_get_abi_profile() == 2u) continue;

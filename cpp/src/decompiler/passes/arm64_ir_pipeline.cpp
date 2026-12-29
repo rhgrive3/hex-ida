@@ -812,6 +812,22 @@ bool resolve_known_library_call_proto(
         fixed("_swift_getInitializedObjCClass", RET_PTR, PK_PTR),
         fixed("_swift_isUniquelyReferenced_nonNull_native", RET_UINT, PK_PTR),
         fixed("_swift_dynamicCast", RET_UINT, PK_PTR, PK_PTR, PK_PTR, PK_PTR, PK_SIZE),
+        // REG-SWIFT-RUNTIME-IMPORT (test_verified_macho_imports):
+        // Swift 5.9 Runtime/{HeapObject.h,RuntimeFunctions.def}. getErrorValue
+        // writes the opened triple through X2, with no register result.
+        // HeapObject.h:184 and stdlib/public/runtime/HeapObject.cpp:541
+        // declare and define release_n as void. Its IRGen entry differs,
+        // so do not assume the input pointer survives the actual call.
+        fixed("_swift_release_n", RET_VOID, PK_PTR, PK_UINT),
+        fixed("_swift_getErrorValue", RET_VOID, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_arrayDestroy", RET_VOID, PK_PTR, PK_SIZE, PK_PTR),
+        fixed("_swift_dynamicCastClass", RET_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_dynamicCastObjCClass", RET_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_setDeallocating", RET_VOID, PK_PTR),
+        fixed("_swift_projectBox", RET_PTR, PK_PTR),
+        fixed("_swift_unknownObjectWeakAssign", RET_PTR, PK_PTR, PK_PTR),
+        fixed("_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject", RET_UINT, PK_UINT64),
+        fixed("_swift_isEscapingClosureAtFileLocation", RET_UINT, PK_PTR, PK_PTR, PK_INT, PK_INT, PK_INT, PK_UINT),
         fixed("_swift_getObjectType", RET_PTR, PK_PTR),
         // REG-SWIFT-SELF-IMPORT (test_swift_self_import): a frozen String
         // is two GP words. Mutating methods take an additional inout
@@ -819,6 +835,8 @@ bool resolve_known_library_call_proto(
         fixed("_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF", RET_PTR, PK_UINT64, PK_UINT64),
         fixed("_$sSS6appendyySSF", RET_VOID, PK_UINT64, PK_UINT64, PK_PTR),
         fixed("_$ss11_StringGutsV4growyySiF", RET_VOID, PK_LONG, PK_PTR),
+        fixed("_$ss6HasherV8_combineyys6UInt64VF", RET_VOID, PK_UINT64, PK_PTR),
+        fixed("_$ss6HasherV8_combineyys5UInt8VF", RET_VOID, PK_UINT, PK_PTR),
         fixed("_$ss6HasherV8_combineyySuF", RET_VOID, PK_UINT64, PK_PTR),
         // REG-SWIFT-DICTIONARY-BRIDGE: Swift 5.9 stdlib/public/core/
         // {Dictionary,DictionaryVariant,BridgeStorage}.swift freeze the
@@ -904,9 +922,19 @@ bool resolve_known_library_call_proto(
         arg_buf[i].type_name = "float *";
     }
   }
+  // REG-SWIFT-SELF-IMPORT: Hasher.swift overloads take UInt8 or UInt64.
+  // KnownSig has no unsigned byte. Narrow only this exact verified overload.
+  if (verified_import && ks->param_count == 2u &&
+      hex::StringView(sym_name) == "_$ss6HasherV8_combineyys5UInt8VF") {
+    arg_buf[0].type_name = "uint8_t";
+    arg_buf[0].bits = 8u;
+    arg_buf[0].bytes = 1u;
+  }
   if (verified_import && ks->param_count &&
       (hex::StringView(sym_name) == "_$sSS6appendyySSF" ||
        hex::StringView(sym_name) == "_$ss11_StringGutsV4growyySiF" ||
+       hex::StringView(sym_name) == "_$ss6HasherV8_combineyys5UInt8VF" ||
+       hex::StringView(sym_name) == "_$ss6HasherV8_combineyys6UInt64VF" ||
        hex::StringView(sym_name) == "_$ss6HasherV8_combineyySuF"))
     arg_buf[ks->param_count - 1u].swift_role = hex::abi::SwiftParamRole::SWIFT_SELF;
   out->args = (ks->param_count > 0u) ? arg_buf : nullptr;
@@ -917,6 +945,8 @@ bool resolve_known_library_call_proto(
   // KnownSig format has no bool. Refine only the exact verified imports.
   if (verified_import && ks->ret == hex_known_sigs::RET_UINT &&
       (hex::StringView(sym_name) == "_swift_isUniquelyReferenced_nonNull_native" ||
+       hex::StringView(sym_name) == "_swift_isEscapingClosureAtFileLocation" ||
+       hex::StringView(sym_name) == "_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject" ||
        hex::StringView(sym_name) == "_swift_dynamicCast")) {
     out->ret.bits = 8u;
     out->ret.bytes = 1u;

@@ -1122,6 +1122,16 @@ static void test_verified_macho_imports() {
       // REG-MACHO-BOOL-ABI: C Bool is returned in W0, zero-extended.
       {"_swift_isUniquelyReferenced_nonNull_native", "bool", "const void*"},
       {"_swift_dynamicCast", "bool", "void*, void*, const void*, const void*, __SIZE_TYPE__"},
+      {"_swift_release_n", "void", "void*, uint32_t"},
+      {"_swift_getErrorValue", "void", "void*, void**, void*"},
+      {"_swift_arrayDestroy", "void", "void*, __SIZE_TYPE__, const void*"},
+      {"_swift_dynamicCastClass", "void*", "void*, void*"},
+      {"_swift_dynamicCastObjCClass", "void*", "void*, void*"},
+      {"_swift_setDeallocating", "void", "void*"},
+      {"_swift_projectBox", "void*", "void*"},
+      {"_swift_unknownObjectWeakAssign", "void*", "void*, void*"},
+      {"_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject", "bool", "uint64_t"},
+      {"_swift_isEscapingClosureAtFileLocation", "bool", "const void*, const uint8_t*, int32_t, int32_t, int32_t, uint32_t"},
       {"_swift_getObjectType", "const void*", "void*"},
       {"_swift_initStaticObject", "void*", "const void*, void*"},
       {"_swift_retain_n", "void*", "void*, uint32_t"},
@@ -1270,6 +1280,8 @@ static void test_swift_self_import() {
   const struct { const char* name; const char* expected; } cases[] = {
       {"_$sSS6appendyySSF", "__sSS6appendyySSF(a1, a2, (void*)a4)"},
       {"_$ss11_StringGutsV4growyySiF", "__ss11_StringGutsV4growyySiF(a1, (void*)a4)"},
+      {"_$ss6HasherV8_combineyys5UInt8VF", "__ss6HasherV8_combineyys5UInt8VF(a1, (void*)a4)"},
+      {"_$ss6HasherV8_combineyys6UInt64VF", "__ss6HasherV8_combineyys6UInt64VF(a1, (void*)a4)"},
       {"_$ss6HasherV8_combineyySuF", "__ss6HasherV8_combineyySuF(a1, (void*)a4)"},
       {"_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF",
        "__sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF(a1, a2)"},
@@ -1297,6 +1309,10 @@ static void test_swift_self_import() {
       if (verified) {
         CHECK(!(result.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
         CHECK(std::strstr(body_text(result.text), c.expected));
+        if (std::strstr(c.name, "combineyys5UInt8VF"))
+          CHECK(std::strstr(result.text, "combineyys5UInt8VF(uint8_t, void* __attribute__((swift_context))"));
+        if (std::strstr(c.name, "combineyys6UInt64VF"))
+          CHECK(std::strstr(result.text, "combineyys6UInt64VF(uint64_t, void* __attribute__((swift_context))"));
         const bool mutating = !std::strstr(c.name, "bridgeToObjectiveC");
         CHECK(!!std::strstr(result.text, "__attribute__((swiftcall))") == mutating);
         CHECK(!!std::strstr(result.text, "void* __attribute__((swift_context)))") == mutating);
