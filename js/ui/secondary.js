@@ -1,3 +1,4 @@
+import { alertDialog } from '../ui.js';
 import {
   h, uiButton, screen, card, listRow, sectionTitle, emptyState, bindIndexSearch,
 } from './primitives.js';
@@ -5,7 +6,7 @@ import { pick, lang } from '../i18n.js';
 import { plainInstructionStyleHint } from '../viewer/architecture-presentation.js';
 import { CHAPTERS, codeLines, loadProgress, saveProgress, chapterById } from '../learn.js';
 import { GLOSSARY, searchGlossary } from '../glossary.js';
-import { alertDialog, toast } from '../ui.js';
+import { toast } from '../ui.js';
 
 function list() { return h('div', 'ui-list'); }
 
