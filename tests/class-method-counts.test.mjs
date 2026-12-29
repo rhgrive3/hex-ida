@@ -19,6 +19,7 @@ const { classItems } = await import('../js/ui/product-base.js');
 const { normalizeUnifiedMetadata } = await import('../js/analysis/apple/unified-metadata-normalizer.js');
 const { getCanonicalCounts } = await import('../js/ui/canonical-counts.js');
 const { FieldIndex } = await import('../js/fields.js');
+const { SymbolIndex } = await import('../js/symbols.js');
 
 const store = (values = {}) => ({ get:(key) => values[key] ?? null });
 const digits = (text) => Number(/([\d,]+)/.exec(text)[1].replaceAll(',', ''));
@@ -90,4 +91,13 @@ test('the canonical total says how many of its functions are stubs', () => {
   const { functions } = getCanonicalCounts({ store:store({ regions }), symbols:{ functionCount:174_698, functionCountIn:(r) => r.n } });
   assert.equal(functions.discovered, 174_698);
   assert.equal(functions.stubs, 21_206);
+});
+
+test('REG-FUNCTION-COUNT-NO-INDEX: a file without a function index counts 0 stubs', () => {
+  const symbols = new SymbolIndex({ funcs:new BigUint64Array([0x1000n, 0x2000n]) });
+  const region = { name:'__TEXT,__stubs', exec:true, vmAddr:0x2000n, size:0x100n };
+  const count = () => getCanonicalCounts({ store:store({ regions:[region] }), symbols }).functions.stubs;
+  assert.equal(count(), 1);
+  symbols.funcs = null;
+  assert.equal(count(), 0);
 });
