@@ -414,6 +414,25 @@ describe('ui/panels/class-tree filters and badges', () => {
     handle.close();
   });
 
+  it('REG-NAME-NO-ACTION: a real symbol stands before a name that only repeats the class', () => {
+    const at = [0x1000n, 0x2000n, 0x3000n, 0x4000n];
+    const naming = (labelJa, nameEn) => ({ naming: { labelJa, nameEn, confidence: 'medium', reasons: [] } });
+    const only = naming('ISAdapter のメソッド（処理は未確定）', 'methodOfISAdapter');
+    const cards = new Map([[at[0], only], [at[1], only], [at[2], naming('データの読み込み', 'loadData')], [at[3], only]]);
+    const names = new Map([[at[0], '-[ISAdapter version]'], [at[1], 'sub_2000'], [at[2], '-[ISAdapter load]']]);
+    const tree = { rootId: 'root', nodes: new Map([['root', { id: 'root', functionAddrs: at }]]), stats: {},
+      getChildren: () => ({ folders: [], functions: at, totalFolders: 0, totalFunctions: at.length, hasMore: false }),
+      search: () => ({ matches: [] }) };
+    const handle = showClassTree({ symbols: { nameAt: addr => names.get(addr) ?? null },
+      v6Workbench: { getVirtualTree: () => tree, getSemanticName: addr => cards.get(addr) ?? null } });
+    const rows = handle.treeContainer.querySelectorAll('.class-tree-func-item').map(li => li.textContent);
+    assert.equal(rows.length, at.length);
+    assert.ok(rows[0].includes('-[ISAdapter version]') && !rows[0].includes('処理は未確定'), rows[0]);
+    for (const i of [1, 3]) assert.ok(rows[i].includes('ISAdapter のメソッド（処理は未確定）'), rows[i]);
+    assert.ok(rows[2].includes('データの読み込み'), rows[2]);
+    handle.close();
+  });
+
   it('SDK toggle hides vendor folders (GAD*, FB*, IS*, UADS*, OMID*, cocos2d, absl, Firebase, AppLovin, UnityAds) while keeping Game and updates status count', () => {
     const tree = createFilterTestTree();
     const app = { v6Workbench: { getVirtualTree: () => tree } };

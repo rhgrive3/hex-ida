@@ -483,8 +483,17 @@ struct Dictionary {
     }
     return __builtin_popcount(seen)>=6;
   }
+  // REG-SHORT-NOISE (tests/goal-own-code.test.mjs): "/Cd!" is four bytes of data
+  // between two different signs. Its Cd gave four functions as the cooldown.
+  static bool short_noise(Text s) {
+    if(s.n<3 || s.n>5 || s[0]==s[s.n-1] || s[s.n-1]=='.') return false;
+    const auto signs=lit(u"/\\!\"#$&'*,.;?@^`|~");
+    if(!in(s[0],signs) || !in(s[s.n-1],signs)) return false;
+    for(U i=1;i+1<s.n;++i) if(!upper(s[i]) && !lower(s[i])) return false;
+    return true;
+  }
   bool exclude(Text s) {
-    if(s.n<2 || scrambled(s)) return true;
+    if(s.n<2 || scrambled(s) || short_noise(s)) return true;
     if(s.n>=12 && find(s,lit(u"aAbBcCdDeFgG"))!=none) return true;
     U punct=0;
     bool high=false;
@@ -1102,6 +1111,27 @@ void vendor(Dictionary& d,Text name,Memory mem,U mode,U row,Output& out) {
     const bool objc=name[0]=='-' || name[0]=='+';
     Buf b(mem,name.n*3+8,d.vm.failed);
     auto owner=owner_of(name,b);
+    // REG-NAMESPACE-OWNER (tests/goal-own-code.test.mjs): the owner of the class
+    // CryptoPP::BlockPaddingSchemeDef is "CryptoPP", where the pattern CryptoPP::
+    // does not occur. Look the owner up as a class first, then as a namespace.
+    if(owner.n && !objc && find(name,lit(u"::"))!=none) {
+      const U before=out.used;
+      vendor(d,owner,mem,VendorName,row,out);
+      if(out.used!=before) return;
+      Buf space(mem,owner.n+2,d.vm.failed);
+      space.append(owner);
+      space.append(lit(u"::"));
+      // REG-SHARED-POINTER-OWNER (same test): boost::shared_ptr<Game> is an
+      // exception of the pattern, so the namespace with the class has to match too.
+      const U found=find(name,space.text()), begin=found==none?name.n:found+space.text().n;
+      U end=begin;
+      while(end<name.n && word(name[end])) ++end;
+      Buf typed(mem,owner.n+2+end-begin,d.vm.failed);
+      typed.append(space.text());
+      typed.append(name.slice(begin,end));
+      if(vendor_rule(d,typed.text(),7)) vendor(d,space.text(),mem,VendorText,row,out);
+      return;
+    }
     if(owner.n) name=owner;
     // REG-IMPORTED-CATEGORY-VENDOR (tests/objc-imported-category-names.test.mjs):
     // -[UIView(FBViewpointOcclusionDetectingTrackable) vp_level] extends a class

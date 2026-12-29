@@ -12,7 +12,7 @@
  *
  * Produces human-understandable "target + purpose" Japanese labels (`labelJa`),
  * English identifiers (`nameEn`), grounded `reasons`, and calibrated confidence
- * (`high` | `medium` | `low`). Never fabricates names when evidence is missing.
+ * (`high` | `medium` | `low`), never above the weakest part of the name. Never fabricates names when evidence is missing.
  */
 
 const DEFAULT_MAX_FUNCTIONS = 250_000;
@@ -334,9 +334,26 @@ function rememberSubject(naming, subject, generic) {
   namingSubjects.set(naming, { ja: subject.ja, en: subject.en, generic });
   return naming;
 }
-function genericNaming(subject, confidence, reasons) {
-  const naming = { labelJa: `${subject.ja}の処理`, nameEn: `process${subject.en}`, confidence, reasons };
+// REG-NAME-NO-ACTION (tests/semantic-namer.test.mjs, tests/wasm-auto-tree.test.mjs):
+// 48,000 functions of bainary-test were called processX (X の処理), which reads
+// as a finding although only the class was known. Name the class itself, never
+// the dictionary word for it, and say that the role is not known.
+function genericNaming(subject, confidence, reasons, ownerClass = null) {
+  const naming = ownerClass
+    ? { labelJa: `${ownerClass} のメソッド（処理は未確定）`, nameEn: `methodOf${ownerIdentifier(ownerClass)}`, confidence, reasons }
+    : { labelJa: `${subject.ja}に関わる処理（内容は未確定）`, nameEn: `relatedTo${subject.en}`, confidence, reasons };
   return rememberSubject(naming, subject, true);
+}
+
+// The last segment alone is not a name for A::open::$_0::lambda or Coin::Abstruct.
+function ownerIdentifier(ownerClass) {
+  const segs = splitTopLevelNamespace(ownerClass).map(stripTemplateArgs).filter(Boolean);
+  const named = segs.filter(seg => !CLOSURE_SEGMENT_RE.test(seg));
+  const parts = named.length ? named : segs;
+  let first = parts.length - 1;
+  while (first > 0 && (first === parts.length - 1 && named.length < segs.length
+    || GENERIC_CLASS_SEGMENTS.has(parts[first].toLowerCase()))) first -= 1;
+  return parts.slice(Math.max(0, first)).map(sanitizeEnIdentifier).join('_') || 'Target';
 }
 
 // REG-BODY-ACTION (tests/wasm-auto-tree.test.mjs). A load from a Coin
@@ -426,6 +443,10 @@ class SemanticCard {
 const RETURN_ONLY_NAMING = Object.freeze({ labelJa:'何もせずに戻る処理', nameEn:null, confidence:'low',
   reasons:Object.freeze(['関数本体: リターンのみ']) });
 
+// REG-NAME-CLOSURE: EvolveWindow::open::$_0 was called "Obj0". A closure number
+// identifies nothing; the function that contains the closure does.
+const CLOSURE_SEGMENT_RE = /^(?:\$_\d+|lambda(?:#\d+)?)$/;
+
 const GENERIC_CLASS_SEGMENTS = new Set([
   'game',
   'app',
@@ -481,6 +502,12 @@ const GENERIC_CLASS_SEGMENTS = new Set([
 const SUBJECT_PREFILTER_RE = /(?:coin|gem|diamond|crystal|jewel|stone|orb|gold|money|currency|wallet|cash|credit|stamina|energy|vitality|actionpoint|hp|health|hitpoint|life|mp|mana|magicpoint|damage|attack|atk|combat|weapon|skill|defense|def|armor|shield|score|point|exp|experience|level|rank|gacha|lottery|summon|loot|drop|reward|bonus|present|gift|shop|store|purchase|iap|billing|receipt|payment|product|item|inventory|bag|equip|deck|card|unit|character|chara|hero|quest|stage|mission|battle|dungeon|event|raid|arena|pvp|player|user|account|profile|member|save|storage|pref|cache|database|sqlite|archive|file|crypto|cipher|aes|sha|hmac|hash|key|token|auth|session|login|oauth|jwt|cheat|tamper|integrity|jailbreak|rootcheck|detect|guard|protect|network|http|socket|packet|request|response|api|server|sync|download|upload|audio|sound|bgm|voice|music|mixer|ui|view|window|dialog|popup|modal|button|menu|screen|hud|scene|canvas|render|ad|admob|applovin|ironsource|unityads|analytics|telemetry|tracking|firebase|adjust|appsflyer)/i;
 const CRYPTO_PREFILTER_RE = /(?:crypto|aes|sha|hmac|md5|chacha|pbkdf|rsa|cccrypt|evp_|seckey|crc32|checksum|iv1,|cd1,)/i;
 
+// REG-NAME-LOOSE-TOPIC (tests/wasm-auto-tree.test.mjs): bainary-test 0x100468ea8
+// (SkillRhgr) counts a timer down and was updateCombatDamage with high
+// confidence; battlecats ADJUserDefaults was savePlayer. The words of a `loose`
+// row have other meanings in a class name (skill, store, user, session), so its
+// topic is a guess and the name at most medium. loose_topics in auto_tree.cpp
+// is the same set.
 const SUBJECT_DICTIONARY = [
   { re: /\bcoin(?:s)?\b/i, ja: 'コイン', en: 'Coin' },
   { re: /\b(?:gem|gems|diamond|crystal|jewel|stone|orb)(?:s)?\b/i, ja: '課金石', en: 'Gem' },
@@ -488,21 +515,21 @@ const SUBJECT_DICTIONARY = [
   { re: /\b(?:stamina|energy|vitality|actionpoint)\b/i, ja: 'スタミナ', en: 'Stamina' },
   { re: /\b(?:hp|health|hitpoint|life)\b/i, ja: '体力', en: 'Health' },
   { re: /\b(?:mp|mana|magicpoint)\b/i, ja: 'MP', en: 'Mana' },
-  { re: /\b(?:damage|attack|atk|combat|weapon|skill)\b/i, ja: '戦闘・ダメージ', en: 'CombatDamage' },
-  { re: /\b(?:defense|def|armor|shield)\b/i, ja: '防御ステータス', en: 'Defense' },
-  { re: /\b(?:score|point|points|exp|experience|level|rank)\b/i, ja: 'スコア・成長値', en: 'Score' },
-  { re: /\b(?:gacha|lottery|summon|loot|drop|reward|bonus|present|gift)\b/i, ja: 'ガチャ・報酬', en: 'Reward' },
-  { re: /\b(?:shop|store|purchase|iap|billing|receipt|payment|product)\b/i, ja: '課金・ショップ', en: 'Purchase' },
-  { re: /\b(?:item|inventory|bag|equip|equipment|deck|card|unit|character|chara|hero)\b/i, ja: 'アイテム・編成', en: 'Inventory' },
-  { re: /\b(?:quest|stage|mission|battle|dungeon|event|raid|arena|pvp)\b/i, ja: 'クエスト・バトル', en: 'Battle' },
-  { re: /\b(?:player|user|account|profile|member)\b/i, ja: 'プレイヤー情報', en: 'Player' },
-  { re: /\b(?:save|savedata|storage|pref|prefs|preference|cache|database|sqlite|archive|file)\b/i, ja: 'セーブデータ', en: 'SaveData' },
-  { re: /\b(?:crypto|cipher|aes|sha|hmac|hash|key|token|auth|session|login|oauth|jwt)\b/i, ja: '暗号・認証データ', en: 'CryptoAuth' },
-  { re: /\b(?:cheat|anticheat|tamper|integrity|jailbreak|rootcheck|detect|guard|protect)\b/i, ja: '改ざん検知', en: 'Integrity' },
-  { re: /\b(?:network|http|https|socket|packet|request|response|api|server|sync|download|upload)\b/i, ja: '通信データ', en: 'Network' },
+  { re: /\b(?:damage|attack|atk|combat|weapon|skill)\b/i, ja: '戦闘・ダメージ', en: 'CombatDamage', loose: true },
+  { re: /\b(?:defense|def|armor|shield)\b/i, ja: '防御ステータス', en: 'Defense', loose: true },
+  { re: /\b(?:score|point|points|exp|experience|level|rank)\b/i, ja: 'スコア・成長値', en: 'Score', loose: true },
+  { re: /\b(?:gacha|lottery|summon|loot|drop|reward|bonus|present|gift)\b/i, ja: 'ガチャ・報酬', en: 'Reward', loose: true },
+  { re: /\b(?:shop|store|purchase|iap|billing|receipt|payment|product)\b/i, ja: '課金・ショップ', en: 'Purchase', loose: true },
+  { re: /\b(?:item|inventory|bag|equip|equipment|deck|card|unit|character|chara|hero)\b/i, ja: 'アイテム・編成', en: 'Inventory', loose: true },
+  { re: /\b(?:quest|stage|mission|battle|dungeon|event|raid|arena|pvp)\b/i, ja: 'クエスト・バトル', en: 'Battle', loose: true },
+  { re: /\b(?:player|user|account|profile|member)\b/i, ja: 'プレイヤー情報', en: 'Player', loose: true },
+  { re: /\b(?:save|savedata|storage|pref|prefs|preference|cache|database|sqlite|archive|file)\b/i, ja: 'セーブデータ', en: 'SaveData', loose: true },
+  { re: /\b(?:crypto|cipher|aes|sha|hmac|hash|key|token|auth|session|login|oauth|jwt)\b/i, ja: '暗号・認証データ', en: 'CryptoAuth', loose: true },
+  { re: /\b(?:cheat|anticheat|tamper|integrity|jailbreak|rootcheck|detect|guard|protect)\b/i, ja: '改ざん検知', en: 'Integrity', loose: true },
+  { re: /\b(?:network|http|https|socket|packet|request|response|api|server|sync|download|upload)\b/i, ja: '通信データ', en: 'Network', loose: true },
   { re: /\b(?:audio|sound|bgm|voice|music|mixer)\b/i, ja: '音声', en: 'Audio' },
-  { re: /\b(?:ui|view|window|dialog|popup|modal|button|menu|screen|hud|scene|canvas|render)\b/i, ja: '画面UI', en: 'UiView' },
-  { re: /\b(?:ad|ads|admob|applovin|ironsource|unityads|analytics|telemetry|tracking|firebase|adjust|appsflyer)\b/i, ja: '広告・計測SDK', en: 'Analytics' },
+  { re: /\b(?:ui|view|window|dialog|popup|modal|button|menu|screen|hud|scene|canvas|render)\b/i, ja: '画面UI', en: 'UiView', loose: true },
+  { re: /\b(?:ad|ads|admob|applovin|ironsource|unityads|analytics|telemetry|tracking|firebase|adjust|appsflyer)\b/i, ja: '広告・計測SDK', en: 'Analytics', loose: true },
 ];
 
 const ROLE_FOLDER_SUBJECTS = new Map([
@@ -534,17 +561,25 @@ const CRYPTO_PATTERNS = [
 const CRYPTO_NS_RE = /\bCrypto::[A-Za-z0-9_<>:]+/;
 const DEFAULT_DATA_SUBJECT = Object.freeze({ ja: 'データ', en: 'Data', raw: null });
 
-const ALL_PURPOSES_RE = /(?:iv1,|cd1,|ne$|verify|valid|check|integrity|tamper|mismatch|corrupt|invalid|signature|hmac|digest|save|store|persist|write|commit|serialize|encode|setobject|userdefaults|sqlite3_(?:exec|step|column)|fwrite|secitem(?:add|update)|keychain|load|read|restore|deserialize|decode|parse|fetch|getobject|objectforkey|fread|fopen|encrypt|decrypt|cipher|cccrypt|evp_|seckey|obfuscate|xor|crypto|https?:\/\/|nsurlsession|cfnetwork|urlrequest|post|socket|connect|recv|send|websocket|graphql|rest|endpoint|skpayment|purchase|receipt|billing|iap|buy|transaction|avaudio|audioqueue|openal|fmod|criatom|playsound|playbgm|volume|soundeffect|uiview|calayer|uibutton|reloaddata|setneedsdisplay|drawrect|render|layoutsubviews|showdialog|presentview|add|sub|spend|consume|deduct|grant|reward|update|modify|setvalue|increment|decrement|clamp)/i;
+const ALL_PURPOSES_RE = /(?:archive|createfile|ofstream|suitename|preferences|forkey|contentsof|initwithcoder|contentsatpath|copymatching|iv1,|cd1,|ne$|verify|valid|check|integrity|tamper|mismatch|corrupt|invalid|signature|hmac|digest|save|store|persist|write|commit|serialize|encode|setobject|userdefaults|sqlite3_(?:exec|step|column)|fwrite|secitem(?:add|update)|keychain|load|read|restore|deserialize|decode|parse|fetch|getobject|objectforkey|fread|fopen|encrypt|decrypt|cipher|cccrypt|evp_|seckey|obfuscate|xor|crypto|https?:\/\/|nsurlsession|cfnetwork|urlrequest|post|socket|connect|recv|send|websocket|graphql|rest|endpoint|skpayment|purchase|receipt|billing|iap|buy|transaction|avaudio|audioqueue|openal|fmod|criatom|playsound|playbgm|volume|soundeffect|uiview|calayer|uibutton|reloaddata|setneedsdisplay|drawrect|render|layoutsubviews|showdialog|presentview|add|sub|spend|consume|deduct|grant|reward|update|modify|setvalue|increment|decrement|clamp)/i;
 
 const VERIFY_RE = /(?:^|[^A-Za-z0-9])(?:iv1,|cd1,|ne$|verify|valid(?:ate|ation)?|check(?:sum)?|integrity|tamper|mismatch|corrupt|invalid|signature|hmac|digest)/i;
-const SAVE_RE = /(?:save|store|persist|write(?:tofile)?|commit|serialize|encode|setobject|userdefaults|nsuserdefaults|sqlite3_(?:exec|step)|fwrite|secitem(?:add|update)|keychain)/i;
-const LOAD_RE = /(?:load|read|restore|deserialize|decode|parse|fetch|getobject|objectforkey|fread|fopen|sqlite3_column)/i;
+// REG-NAME-SAVE (tests/semantic-namer.test.mjs). bainary-test had 12,000 "save"
+// names from a changed field, and battlecats 636 more from _objc_storeStrong or
+// a dictionary's setObject:forKey:. Saving means data that outlives the process:
+// a word of its own (save, not saver or saved), or a call that writes a file,
+// the user defaults, the keychain or a database. archivedDataWithRootObject:,
+// encodeWithCoder: and serialize only make bytes in memory.
+const SAVE_RE = /(?:save|Save|SAVE)(?![a-z0-9])|save(?:data|file|game)|(?:persist|Persist)(?![a-z])|archiveRootObject|SecItem(?:Add|Update)|sqlite3_(?:step|exec)|fwrite|(?:^|[^A-Za-z0-9])_p?write(?![A-Za-z_])|writeTo(?:File|URL)|writeData:|createFileAtPath:|basic_ofstream|CFPreferencesSet|(?:^|[^A-Za-z:])set(?:Bool|Integer|Float|Double|URL):forKey:|(?:standardUserDefaults|initWithSuiteName:).*(?:set(?:Object|Value):forKey:|\$synchronize(?![A-Za-z:]))|UserDefault\d*set[A-Z][a-z]*ForKey/;
+// REG-NAME-RUNTIME: _objc_msgSend is not "send", _objc_loadWeakRetained not
+// "load", objectForKeyedSubscript: not "sub". Match whole words of a name.
+const LOAD_RE = /(?:^|[^A-Za-z])(?:load|read|restore|deserialize|decode|parse|fetch)(?![a-z]|Weak)|[a-z](?:Load|Read|Restore|Deserialize|Decode|Parse|Fetch)(?![a-z])|fread|fopen|sqlite3_column|SecItemCopyMatching|unarchive|initWithCoder|(?:data|string|array|dictionary|init)WithContentsOf|contentsAtPath|(?:standardUserDefaults|initWithSuiteName:).*(?:object|string|bool|integer|float|double|array|dictionary|data|URL)ForKey:/;
 const ENCRYPT_RE = /(?:encrypt|decrypt|cipher|cccrypt|evp_|seckey|obfuscate|deobfuscate|xor|crypto)/i;
-const NETWORK_RE = /(?:https?:\/\/|nsurlsession|cfnetwork|urlrequest|sendrequest|post|socket|connect|recv|send|websocket|graphql|rest|endpoint)/i;
-const PURCHASE_RE = /(?:skpayment|storekit|purchase|receipt|billing|iap|buy|transaction)/i;
-const AUDIO_RE = /(?:avaudio|audioqueue|openal|fmod|criatom|playsound|playbgm|volume|soundeffect)/i;
-const UI_RE = /(?:uiview|uiviewcontroller|calayer|uibutton|reloaddata|setneedsdisplay|drawrect|render|layoutsubviews|showdialog|presentview)/i;
-const MUTATE_RE = /(?:add|sub|spend|consume|deduct|grant|reward|update|modify|setvalue|increment|decrement|clamp)/i;
+const NETWORK_RE = /https?:\/\/|nsurlsession|(?:data|upload|download)taskwith|cfnetwork|urlrequest|sendrequest|sendsynchronous|sendasynchronous|websocket|graphql|endpoint|(?:^|[^a-z])(?:socket|connect|recv(?:from|msg)?|send(?:to|msg)?)(?![a-z])/i;
+const PURCHASE_RE = /(?:skpayment|storekit|purchase|receipt|billing|(?:^|[^a-z])iap|buy|(?:payment|finish|completed|restored)transaction)/i;
+const AUDIO_RE = /(?:avaudio|audioqueue|openal|fmod(?:_|::|ex|studio|system)|criatom|playsound|playbgm|volume|soundeffect)/i;
+const UI_RE = /(?:uiview|uiviewcontroller|calayer|uibutton|reloaddata|setneedsdisplay|drawrect|render(?!er|ed)|layoutsubviews|showdialog|presentview)/i;
+const MUTATE_RE = /(?:^|[^A-Za-z$])add(?![a-z])|(?:^|[^A-Za-z])(?:subtract|spend|consume|deduct|grant|update|modify|increment|decrement|clamp)(?![a-z])|[a-z](?:Subtract|Spend|Consume|Deduct|Grant|Update|Modify|Increment|Decrement|Clamp)(?![a-z])/;
 
 const ACTION_PURCHASE = Object.freeze({ id: 'purchase', ja: '購入処理', enVerb: 'purchase' });
 const ACTION_VERIFY = Object.freeze({ id: 'verify', ja: '検証', enVerb: 'verify' });
@@ -564,6 +599,25 @@ const SINGLETON_WRITE_TAGS = new Set([
   'rmw_field',
   'rmw_write',
 ]);
+
+// Above this size (about 1,000 instructions) a function has many jobs.
+const LARGE_FUNCTION_KIB = 4;
+// RmwHit::flags (arm64_insn_bits.hpp): the field only moves by one.
+const UNIT_STEP = 16;
+/** Sizes in KiB, at most 15, of the functions of at least one KiB. */
+function functionSizes(intervals) {
+  const sizes = new Map();
+  // Nothing follows the last function, so its end may be the 0x1000 filled in
+  // by the normalization. A size nobody measured must not count as large.
+  const last = intervals.length - 1;
+  for (let i = 0; i <= last; ++i) {
+    const { start, end } = intervals[i];
+    if (typeof end !== 'bigint' || end - start < 1024n || (i === last && end - start === 0x1000n)) continue;
+    const kib = (end - start) >> 10n;
+    sizes.set(start, kib > 15n ? 15 : Number(kib));
+  }
+  return sizes;
+}
 
 function toBigIntOrNull(value) {
   if (typeof value === 'bigint') return value >= 0n ? value : null;
@@ -950,7 +1004,10 @@ function ingestRmwHits(rmwSource, textVaBig, intervals, rmwByFunc) {
 
   for (let i = 0; i < hits.length; i += 1) {
     const hit = hits[i];
-    if (!hit || typeof hit !== 'object') continue;
+    // REG-NAME-UNIT-STEP: of 14,614 functions of bainary-test that write a
+    // changed field back, 13,420 only count by one, nearly all of them the
+    // references of a shared object. That is no evidence of a changed value.
+    if (!hit || typeof hit !== 'object' || (hit.flags & UNIT_STEP)) continue;
 
     let fnVa = toBigIntOrNull(hit.fnVa ?? hit.addr ?? hit.funcVa);
     if (fnVa == null) {
@@ -1165,14 +1222,14 @@ function sanitizeEnIdentifier(text) {
   return out.slice(0, 40) || 'Target';
 }
 
-function extractSubject(ownerClass, folderPath, ownStrings, apiCalls) {
+function extractSubject(ownerClass, folderPath, ownStrings, apiCalls, large = false) {
   if (ownerClass) {
     const segs = splitTopLevelNamespace(ownerClass).map(stripTemplateArgs).filter(Boolean);
     // Search from most specific (right) to outer (left) for a meaningful domain token.
     for (let i = segs.length - 1; i >= 0; i -= 1) {
       const seg = segs[i];
       const lower = seg.toLowerCase();
-      if (GENERIC_CLASS_SEGMENTS.has(lower)) continue;
+      if (GENERIC_CLASS_SEGMENTS.has(lower) || CLOSURE_SEGMENT_RE.test(seg)) continue;
       if (SUBJECT_PREFILTER_RE.test(seg)) {
         const tokenized = seg
           .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
@@ -1180,7 +1237,7 @@ function extractSubject(ownerClass, folderPath, ownStrings, apiCalls) {
           .replace(/[_-]+/g, ' ');
         for (let j = 0; j < SUBJECT_DICTIONARY.length; j += 1) {
           if (SUBJECT_DICTIONARY[j].re.test(tokenized)) {
-            return { ja: SUBJECT_DICTIONARY[j].ja, en: SUBJECT_DICTIONARY[j].en, raw: seg };
+            return { ja: SUBJECT_DICTIONARY[j].ja, en: SUBJECT_DICTIONARY[j].en, raw: seg, loose: SUBJECT_DICTIONARY[j].loose };
           }
         }
       }
@@ -1212,11 +1269,11 @@ function extractSubject(ownerClass, folderPath, ownStrings, apiCalls) {
         .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
         .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
         .replace(/[_-]+/g, ' ');
-      for (let i = 0; i < SUBJECT_DICTIONARY.length; i += 1) {
-        if (SUBJECT_DICTIONARY[i].re.test(tokenizedCombined)) {
-          return { ja: SUBJECT_DICTIONARY[i].ja, en: SUBJECT_DICTIONARY[i].en, raw: null };
-        }
-      }
+      const found = SUBJECT_DICTIONARY.filter(({ re }) => re.test(tokenizedCombined));
+      // REG-NAME-SUBJECTS: battlecats sub_1000AA4B4 updates the whole battle.
+      // Its texts name both HP and battle, and the first word of the dictionary
+      // won. Texts about several things do not say which one is the subject.
+      if (found.length && found.length < (large ? 2 : 3)) return { ja: found[0].ja, en: found[0].en, raw: null };
     }
   }
 
@@ -1290,61 +1347,42 @@ function extractCryptoTypes(seedList, ownerClassOrCrypto, ownStrings, siblingStr
   return out ?? EMPTY_ARR;
 }
 
-function detectPurposes(ownStrings, siblingStrings, apiCalls, cryptoTypes, writesGlobalSingleton, rmwInfo, useSiblingFallback) {
-  const ownLen = ownStrings.length;
-  const apiLen = apiCalls.length;
-  let text = '';
-  if (ownLen > 0 || apiLen > 0) {
-    if (ownLen > 0 && apiLen > 0) {
-      text = `${ownStrings.join(' ')} ${apiCalls.join(' ')}`;
-    } else if (ownLen > 0) {
-      text = `${ownStrings.join(' ')} `;
-    } else {
-      text = ` ${apiCalls.join(' ')}`;
-    }
-    if (!text.trim()) {
-      text = (useSiblingFallback && siblingStrings.length > 0)
-        ? (siblingStrings.length === 1 ? siblingStrings[0] : siblingStrings.join(' '))
-        : '';
-    }
-  } else if (useSiblingFallback && siblingStrings.length > 0) {
-    text = siblingStrings.length === 1 ? siblingStrings[0] : siblingStrings.join(' ');
+// REG-NAME-CONFIDENCE (tests/semantic-namer.test.mjs). The class of a function
+// and its action have separate grounds, and a name is only as sure as the weaker
+// one. A call of the function itself shows an action. A word in a text, or a
+// field that is read, changed and written back, only suggests one: the field may
+// be a reference count or belong to another object. Texts of sibling methods say
+// nothing about this function. In a large function a changed field is one of
+// many. auto_tree.cpp decide() makes the same decision for automatic analysis.
+function decideActions(ownStrings, apiCalls, cryptoTypes, ownCrypto, hinted, writes, rmwInfo, large) {
+  const text = ownStrings.length || apiCalls.length ? `${ownStrings.join(' ')} ${apiCalls.join(' ')}` : '';
+  const known = ALL_PURPOSES_RE.test(text);
+  const inText = re => known && re.test(text);
+  const inCalls = re => apiCalls.some(call => re.test(call));
+  const shown = [], suggested = [];
+  const emit = (action, sure) => { (sure && !large ? shown : suggested).push(action); };
+  const changed = Boolean(rmwInfo && rmwInfo.count > 0);
+  const save = inCalls(SAVE_RE) || inText(SAVE_RE), verify = inText(VERIFY_RE);
+  if (inText(PURCHASE_RE)) emit(ACTION_PURCHASE, inCalls(PURCHASE_RE));
+  if (verify) emit(ACTION_VERIFY, ownCrypto || inCalls(VERIFY_RE));
+  if (cryptoTypes.length && ownCrypto && ((!save && !verify) || inText(ENCRYPT_RE)))
+    emit(ACTION_CRYPTO, hinted || inCalls(ENCRYPT_RE)
+      || extractCryptoTypes(null, null, EMPTY_ARR, EMPTY_ARR, apiCalls).length > 0);
+  if (save) emit(ACTION_SAVE, inCalls(SAVE_RE));
+  else {
+    const state = changed || writes, told = inText(MUTATE_RE);
+    // A changed value and a text that names the change agree.
+    if ((!large && state) || told)
+      emit(rmwInfo?.clamped ? ACTION_UPDATE_CLAMPED : ACTION_UPDATE,
+        rmwInfo?.clamped || inCalls(MUTATE_RE) || (state && told));
+    if (inText(LOAD_RE)) emit(ACTION_LOAD, inCalls(LOAD_RE));
   }
-
-  // Unified prefilter rejects non-matching strings in a single regex pass.
-  if (text.length === 0 || !ALL_PURPOSES_RE.test(text)) {
-    const hasSave = Boolean(writesGlobalSingleton);
-    const hasEncrypt = cryptoTypes.length > 0 && !hasSave;
-    const hasMutate = !hasSave && Boolean(rmwInfo && rmwInfo.count > 0);
-    if (!hasSave && !hasEncrypt && !hasMutate) return EMPTY_ARR;
-    const actions = [];
-    if (hasEncrypt) actions.push(ACTION_CRYPTO);
-    if (hasSave) actions.push(ACTION_SAVE);
-    else if (hasMutate) actions.push(rmwInfo.clamped ? ACTION_UPDATE_CLAMPED : ACTION_UPDATE);
-    return actions;
-  }
-
-  const actions = [];
-  const hasPurchase = PURCHASE_RE.test(text);
-  const hasVerify = VERIFY_RE.test(text);
-  const hasSave = Boolean(writesGlobalSingleton) || SAVE_RE.test(text);
-  const hasEncrypt = cryptoTypes.length > 0 && ((!hasVerify && !hasSave) || ENCRYPT_RE.test(text));
-
-  if (hasPurchase) actions.push(ACTION_PURCHASE);
-  if (hasVerify) actions.push(ACTION_VERIFY);
-  if (hasEncrypt) actions.push(ACTION_CRYPTO);
-  if (hasSave) {
-    actions.push(ACTION_SAVE);
-  } else {
-    const hasMutate = Boolean(rmwInfo && rmwInfo.count > 0) || MUTATE_RE.test(text);
-    if (hasMutate) actions.push(rmwInfo?.clamped ? ACTION_UPDATE_CLAMPED : ACTION_UPDATE);
-    if (LOAD_RE.test(text)) actions.push(ACTION_LOAD);
-  }
-  if (actions.length < 2 && NETWORK_RE.test(text)) actions.push(ACTION_NETWORK);
-  if (actions.length < 2 && AUDIO_RE.test(text)) actions.push(ACTION_AUDIO);
-  if (actions.length < 2 && UI_RE.test(text)) actions.push(ACTION_UI);
-
-  return actions.length > 0 ? actions : EMPTY_ARR;
+  if (inText(NETWORK_RE)) emit(ACTION_NETWORK, inCalls(NETWORK_RE));
+  if (inText(AUDIO_RE)) emit(ACTION_AUDIO, inCalls(AUDIO_RE));
+  if (inText(UI_RE)) emit(ACTION_UI, inCalls(UI_RE));
+  // An action that is only suggested does not dilute one that is shown.
+  const strong = shown.length > 0, actions = strong ? shown : suggested;
+  return { actions: actions.length ? actions.slice(0, 2) : EMPTY_ARR, strong };
 }
 
 function formatPlainPreview(arr, max) {
@@ -1398,7 +1436,7 @@ function formatNaming(
   if (writesGlobalSingleton) {
     reasons.push(rmwInfo && rmwInfo.count > 0
       ? `状態書き換え（RMW ${rmwInfo.count} 件${rmwInfo.clamped ? '・クランプあり' : ''}）`
-      : 'グローバル状態・保存先への書き込み');
+      : 'グローバル状態または保存先への書き込み');
   }
   if (siblingStrings.length > 0 && ownStrings.length === 0) {
     reasons.push(`兄弟メソッド文脈: ${formatQuotedPreview(siblingStrings, 2)}`);
@@ -1432,8 +1470,8 @@ function formatNaming(
       ? rememberSubject(naming, subject, false) : naming;
   }
 
-  // No concrete action verb detected, but confidence is high/medium (e.g. Tier 1 owner or Tier 2 role).
-  return genericNaming(subject, confidence, reasons);
+  // Only the class, the role folder or the topic of the texts is known.
+  return genericNaming(subject, confidence, reasons, ownerClass);
 }
 
 // Top-level factory so V8 shared closure Context does not retain build-time temporaries.
@@ -1443,7 +1481,7 @@ function createLazyTier1CardBuilder(isUnified, ownerMediumNamingCache, fnToFolde
     let cachedNaming = ownerMediumNamingCache.get(ownerClass);
     if (!cachedNaming) {
       const subject = extractSubject(ownerClass, null, [], []);
-      cachedNaming = Object.freeze(genericNaming(subject, 'medium', Object.freeze([`所属クラス: ${ownerClass}`])));
+      cachedNaming = Object.freeze(genericNaming(subject, 'medium', Object.freeze([`所属クラス: ${ownerClass}`]), ownerClass));
       ownerMediumNamingCache.set(ownerClass, cachedNaming);
     }
     const fid = fnToFolderId.get(va) ?? null;
@@ -1549,7 +1587,11 @@ export function* buildSemanticNamesSteps(opts = {}) {
   const native = o.autoWasm ? o.autoTree : null;
   if (o.autoWasm && (!native?.semanticSteps || !native.evidenceLists))
     throw Object.assign(new Error('自動解析に必要な WASM 処理がありません（semantic names）'), { code: 'AUTO_WASM_REQUIRED' });
-  const intervals = !hasRmwInput ? [] : native && o.functions?.[Symbol.for('hex.normalizedFunctions')]
+  // REG-NAME-SIZE (tests/wasm-auto-tree.test.mjs): a 0x9000 byte function that
+  // calls _fwrite was "saveCurrency", high, when the program had no RMW hit at
+  // all, because the sizes were dropped with the hits. A functionList callback
+  // is read once, below, and gives no sizes (REG-TREE-QUEUE-PREFIX).
+  const intervals = !hasRmwInput && typeof o.functions?.functionList === 'function' ? [] : native && o.functions?.[Symbol.for('hex.normalizedFunctions')]
     ? o.functions : normalizeFunctionsToIntervals(o.functions, native);
   const stringsMap = native ? native.evidenceLists(nativeEvidenceInput(o.stringsByFunc))
     : normalizeFuncMap(o.stringsByFunc, normalizeStringItems);
@@ -1575,7 +1617,7 @@ export function* buildSemanticNamesSteps(opts = {}) {
     return yield* native.semanticSteps(o, {
       started, bodies, unified: unifiedMethods, rtti: rttiByFunc, folders: fnToFolderId, nodes: treeNodes,
       locality: vaLocalityByAddr, strings: stringsMap, apis: apisMap, hints: cryptoHintMap, intervals,
-      xrefs: normalizeFuncMap(xrefLinks?.byFunction, null), hasRmwInput,
+      xrefs: normalizeFuncMap(xrefLinks?.byFunction, null), hasRmwInput, sizes: functionSizes(intervals),
       dict: {
         tags: SINGLETON_WRITE_TAGS, subjects: SUBJECT_DICTIONARY, folderSubjects: ROLE_FOLDER_SUBJECTS,
         generic: GENERIC_CLASS_SEGMENTS, crypto: CRYPTO_PATTERNS, data: DEFAULT_DATA_SUBJECT,
@@ -1648,7 +1690,6 @@ export function* buildSemanticNamesSteps(opts = {}) {
           siblingCrypto: null,
           siblingEvidence: null,
           siblingNaming: null,
-          siblingConfidence: null,
         };
         classStringPool.set(ownerClass, pool);
       }
@@ -1685,11 +1726,13 @@ export function* buildSemanticNamesSteps(opts = {}) {
     let cachedNaming = ownerMediumNamingCache.get(ownerClass);
     if (!cachedNaming) {
       const subject = getOwnerSubject(ownerClass);
-      cachedNaming = Object.freeze(genericNaming(subject, 'medium', Object.freeze([`所属クラス: ${ownerClass}`])));
+      cachedNaming = Object.freeze(genericNaming(subject, 'medium', Object.freeze([`所属クラス: ${ownerClass}`]), ownerClass));
       ownerMediumNamingCache.set(ownerClass, cachedNaming);
     }
     return cachedNaming;
   };
+
+  const sizeKiB = functionSizes(intervals);
 
   // 4. Score and generate FunctionEvidenceCard using hybrid 3-layer LazySemanticNameMap.
   const byFunction = new LazySemanticNameMap(EMPTY_EVIDENCE, DEFAULT_LOW_NAMING);
@@ -1808,23 +1851,11 @@ export function* buildSemanticNamesSteps(opts = {}) {
           const ownerCrypto = getOwnerCrypto(ownerClass);
           const sibCrypto = extractCryptoTypes(null, ownerCrypto, EMPTY_ARR, pool.top12, EMPTY_ARR);
           pool.siblingCrypto = sibCrypto;
-          const hasDirectSibCrypto = sibCrypto.length > 0;
-          const sibConf = hasDirectSibCrypto ? 'high' : 'medium';
-          pool.siblingConfidence = sibConf;
-          const sibActions = detectPurposes(
-            EMPTY_ARR,
-            pool.top12,
-            EMPTY_ARR,
-            sibCrypto,
-            false,
-            null,
-            !hasDirectSibCrypto,
-          );
           const sibSubject = getOwnerSubject(ownerClass);
           pool.siblingNaming = Object.freeze(formatNaming(
             sibSubject,
-            sibActions,
-            sibConf,
+            EMPTY_ARR,
+            'medium',
             ownerClass,
             null,
             EMPTY_ARR,
@@ -1846,8 +1877,7 @@ export function* buildSemanticNamesSteps(opts = {}) {
             callerOwners: EMPTY_ARR,
           });
         }
-        if (pool.siblingConfidence === 'high') highCount += 1;
-        else mediumCount += 1;
+        mediumCount += 1;
         byFunction._superSet(
           va,
           new SemanticCard(va, ownerClass, folderPath, slotIndex, pool.siblingEvidence, pool.siblingNaming, slotOwner, bodies),
@@ -1937,6 +1967,7 @@ export function* buildSemanticNamesSteps(opts = {}) {
         }
       }
     }
+    const writesState = writesGlobalSingleton;
     if (!writesGlobalSingleton && apiCalls.length > 0) {
       for (let i = 0; i < apiCalls.length; i += 1) {
         if (SAVE_RE.test(apiCalls[i])) {
@@ -1946,48 +1977,41 @@ export function* buildSemanticNamesSteps(opts = {}) {
       }
     }
 
-    // Confidence calibration (strictly per Contract 5).
+    // Confidence calibration (Contract 5, and REG-NAME-CONFIDENCE: a name with
+    // neither a class, a topic nor an action asserts nothing and stays low).
     const isTier1Tree = Boolean(
       !isVaLocality
       && treeNode
       && (treeNode.source === 'cxx-rtti' || treeNode.source === 'objc' || treeNode.source === 'swift'),
     );
     const hasTier1Owner = Boolean(ownerClass || isTier1Tree);
-    const hasDirectEvidence = Boolean(
-      ownStrings.length > 0
-      || apiCalls.length > 0
-      || cryptoTypes.length > 0
-      || writesGlobalSingleton,
-    );
     const isTier2Role = Boolean(
       treeNode
       && (treeNode.source === 'api-role' || treeNode.kind === 'role'),
     );
     const hasTier2OrStringEvidence = Boolean(isTier2Role || ownStrings.length > 0 || apiCalls.length > 0 || cryptoTypes.length > 0);
 
+    const large = (sizeKiB?.get(va) ?? 0) >= LARGE_FUNCTION_KIB;
+    const ownCrypto = Boolean(cryptoHint?.length)
+      || extractCryptoTypes(null, null, ownStrings, EMPTY_ARR, apiCalls).length > 0;
+    const known = hasTier1Owner || hasTier2OrStringEvidence;
+    const { actions, strong } = known
+      ? decideActions(ownStrings, apiCalls, cryptoTypes, ownCrypto, Boolean(cryptoHint?.length), writesState, rmwInfo, large)
+      : { actions: EMPTY_ARR, strong: false };
+    const subject = ownerClass
+      ? getOwnerSubject(ownerClass)
+      : extractSubject(ownerClass, folderPath, ownStrings, apiCalls, large);
     let confidence;
-    if (hasTier1Owner && hasDirectEvidence) {
+    if (ownerClass && strong && !subject.loose) {
       confidence = 'high';
       highCount += 1;
-    } else if (hasTier1Owner || hasTier2OrStringEvidence) {
+    } else if (known && (ownerClass || actions.length || subject !== DEFAULT_DATA_SUBJECT)) {
       confidence = 'medium';
       mediumCount += 1;
     } else {
       confidence = 'low';
       lowCount += 1;
     }
-
-    const actions = confidence === 'low'
-      ? EMPTY_ARR
-      : detectPurposes(
-          ownStrings,
-          siblingStrings,
-          apiCalls,
-          cryptoTypes,
-          writesGlobalSingleton,
-          rmwInfo,
-          hasTier1Owner && !hasDirectEvidence,
-        );
 
     const hasNoEvidence = (
       ownStrings.length === 0
@@ -2010,9 +2034,6 @@ export function* buildSemanticNamesSteps(opts = {}) {
     ) {
       naming = DEFAULT_LOW_NAMING;
     } else {
-      const subject = ownerClass
-        ? getOwnerSubject(ownerClass)
-        : extractSubject(ownerClass, folderPath, ownStrings, apiCalls);
       naming = formatNaming(
         subject,
         actions,

@@ -50,10 +50,12 @@ export const inferredGrounds = ({ confidence, reasons }) => [
 // REG-VSLOT-NAME (tests/ui/virtual-slot-names.test.mjs): the class page showed
 // LayerSpriteInformation::vslot[1] although the engine has a card for each slot.
 // Not every card is a name. cocos2d_CCNode_vfunc_25 repeats the class and the
-// slot, processCoin says nothing, and saveLayerSpriteInformation came from a
+// slot, methodOfCoin says no action, and saveLayerSpriteInformation came from a
 // changed counter alone, in a destructor. Only an action that the body, a text
 // or a call of the function itself shows is offered as an inferred name.
-const SLOT_ONLY = /_vfunc_\d+$|^process(?:[A-Z_]|$)/;
+const SLOT_ONLY = /_vfunc_\d+$|^(?:process|methodOf|relatedTo)(?:[A-Z_]|$)/;
+/** Does the inferred name say only where the function belongs, not what it does? */
+export const saysNoAction = name => SLOT_ONLY.test(String(name ?? ''));
 const BODY_ACTION = /_v\d+$/;
 const SAVE_ACTION = /^save(?:[A-Z]|$)|AndSave/;
 const SAVE_EVIDENCE = /save(?!r)|persist|fwrite|serializ|setobject|userdefaults|sqlite3_(?:exec|step)|keychain|secitem/i;

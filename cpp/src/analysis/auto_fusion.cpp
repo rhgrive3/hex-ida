@@ -768,6 +768,24 @@ bool saved_value(double* p, unsigned n, unsigned m) {
   p[8]=count;
   return true;
 }
+// REG-CONTAINER-HEAD (tests/goal-own-code.test.mjs): x0+8 of an unknown object
+// is the reference count or the first word of any class. Three unrelated
+// functions that write it made it the answer for attack, damage and cooldown
+// of one game. An odd offset (x8+7 for stamina) is a flag or the length byte of
+// a string. Below 15% (one star) the functions about the goal do not speak for
+// the place. Without an owner such a place stays listed but is no answer.
+// In: 0 functions were ranked; n rows: probability, offset, 1 unknown object |
+// 2 head of many objects. Out: the last column says that the place may answer.
+bool answering(double* p, unsigned n) {
+  for (unsigned i=0;i<n;++i) {
+    double* r=p+H+4*i;
+    if (!index_ok(r[2],4)) return false;
+    const unsigned flags=unsigned(r[2]);
+    const bool odd=r[1]*0.5!=__builtin_floor(r[1]*0.5), weak=p[0] && !(r[0]>=0.15);
+    r[3]=!((flags&1) && (weak || odd || (flags&2)));
+  }
+  return true;
+}
 #include "auto_location.hpp"
 } // namespace
 
@@ -787,6 +805,8 @@ HexStatus hex_auto_fusion(double* p, uint32_t bytes, uint32_t cmd, uint32_t n, u
   if (cmd == 21) return compact_fusion(p,bytes/8,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 28 && n && n<=4096 && m && m<=4096 && bytes==8*(H+2*n+7*m))
     return saved_value(p,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  if (cmd == 41 && !m && n && n<=100000 && bytes==8*(H+4*uint64_t(n)))
+    return answering(p,n) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 16 && !m) return fuse_batch(p,bytes/8,n) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd >= 9) return location::dispatch(p,bytes,cmd,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 7 && n <= 20000 && bytes == 8*(H+n*FieldRow)) {

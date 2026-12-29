@@ -985,6 +985,7 @@ export function scanArm64RmwCore(u8, maxOut = 4096, collectHits = true) {
             disp: mem.disp,
             loadOff: off,
             arithOff: 0,
+            unitStep: false,
           };
         }
       } else {
@@ -1015,7 +1016,8 @@ export function scanArm64RmwCore(u8, maxOut = 4096, collectHits = true) {
             summary.addRmw++;
           }
           if (hits && hits.length < maxOut) {
-            const flags = (clamped ? 1 : 0) | (p.isFloat ? 2 : 0);
+            // REG-NAME-UNIT-STEP: see RmwHit::flags in arm64_insn_bits.hpp.
+            const flags = (clamped ? 1 : 0) | (p.isFloat ? 2 : 0) | (p.unitStep ? 16 : 0);
             hits.push({
               loadOff: p.loadOff,
               storeOff: off,
@@ -1050,6 +1052,7 @@ export function scanArm64RmwCore(u8, maxOut = 4096, collectHits = true) {
         const matchRm = arith.hasRm && arith.rm === p.valReg;
         if ((arith.isSub && matchRn) || (!arith.isSub && (matchRn || matchRm))) {
           p.valReg = arith.rd;
+          p.unitStep = p.opKind === 0 && ((w & 0x1FFFFC00) >>> 0) === 0x11000400;
           p.opKind = arith.isSub ? 1 : 2;
           p.arithOff = off;
         }
@@ -1068,6 +1071,7 @@ export function scanArm64RmwCore(u8, maxOut = 4096, collectHits = true) {
         for (let i = 0; i < MAX_PENDING; i++) {
           if (pending[i].active && !pending[i].isFloat &&
               (pending[i].valReg === crn || pending[i].valReg === crm)) {
+            pending[i].unitStep = false;
             pending[i].valReg = crd;
             pending[i].clamped = true;
           }
