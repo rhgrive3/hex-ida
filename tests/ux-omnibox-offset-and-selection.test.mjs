@@ -218,3 +218,33 @@ test('unmapped decimal omnibox input opens true number search; mapped and explic
   assert.equal(explicit[0].kind, 'address');
   assert.ok(explicit.every(row => row.mode !== 'num'));
 });
+
+test('failed address jumps display one error, owned by the application', () => {
+  const errors = [];
+  const ctx = {app:{goToAddress(){errors.push('unmapped dialog');return false;}},toast:m=>errors.push(m),ja:()=>false};
+  assert.equal(dispatchOmniboxItem({kind:'address', addr:0x999n},ctx),false);
+  assert.deepEqual(errors,['unmapped dialog']);
+});
+
+test('explicit decimal address syntax is shared by the Jump sheet and omnibox', async () => {
+  const {parseAddressExpr} = await import('../js/format.js');
+  for (const text of ['#1234', '1234d']) {
+    assert.equal(classifyOmnibox(text).kind, 'address');
+    assert.equal(parseAddressExpr(text),1234n);
+    const res = await buildOmniboxCandidates({},text,{ja:()=>false,parseAddressInput:(_app,s)=>parseAddressExpr(s)});
+    assert.equal(res.items[0].kind,'address');
+    assert.equal(res.items[0].addr,1234n);
+  }
+  assert.equal(parseAddressExpr('1234'),0x1234n);
+});
+
+test('misalignment warning uses the destination architecture and never guesses a variable-width or hex position', async () => {
+  const {instructionStartForMisalignedJump:check}=await import('../js/ui/product-base.js');
+  const region={id:'b',exec:true,vmAddr:256n,size:128n,capability:{fixedInstructionSize:4}};
+  const app={store:new Map([['currentRegion',{id:'a'}]])};
+  assert.equal(check(app,region,259n,'asm'),256n);
+  assert.equal(check(app,region,260n,'asm'),null);
+  assert.equal(check(app,region,259n,'hex'),null);
+  assert.equal(check(app,{...region,capability:{fixedInstructionSize:null}},259n,'asm'),null);
+  assert.equal(check(app,{...region,exec:false},259n,'asm'),null);
+});

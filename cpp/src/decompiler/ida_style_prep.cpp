@@ -2371,6 +2371,10 @@ static bool is_any_int_or_ptr_ident_prep(const SimplifyEnv& env, Str name) {
   if (!env.types) return false;
   Str t = env.types->get(name);
   if (t.n == 0u || is_float_type(t)) return false;
+  // REG-VOID-OFFSET (wasm-refine-metrics.test.mjs, Lane 1): (vp + 8)
+  // on void* has no C11 element size. Keep uintptr_t on compound expressions.
+  const Str base = strip_qual_prefix_prep(t);
+  if (base.starts_with_c("void") && base.slice(4u, base.n).trim().eq_c("*")) return false;
   if (is_ptr_or_array_type_prep(t) || is_64bit_int_type_prep(t)) return true;
   return c_int_info(strip_qual_prefix_prep(t)) != 0u;
 }

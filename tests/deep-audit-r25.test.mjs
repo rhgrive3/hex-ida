@@ -119,6 +119,8 @@ test('WS-5: postprocessWasmGeneralC resolves 0-colon objc_msgSend$length as 1-ar
   ]);
   const symbolFor = (addr) => symMap.get(BigInt(addr)) || null;
 
+  // #10201: only a1..a8 parameter copies witness the receiver. An a0
+  // initializer must not manufacture a proven receiver for $length.
   const cNormal = [
     'uint64_t f(uint64_t a0) {',
     '  uint64_t x0 = a0;',
@@ -126,7 +128,12 @@ test('WS-5: postprocessWasmGeneralC resolves 0-colon objc_msgSend$length as 1-ar
     '  return x0;',
     '}',
   ].join('\n');
-  const outNormal = postprocessWasmGeneralC(cNormal, { symbolFor });
+  const missing = postprocessWasmGeneralC(cNormal, { symbolFor });
+  assert.equal(missing.hasUnprovenCallArgs, true);
+  assert.match(missing.text, /sub_100020000\(\/\* arguments unknown \*\/\)/);
+  assert.doesNotMatch(missing.text, /_objc_msgSend_length\(/);
+  const outNormal = postprocessWasmGeneralC(cNormal.replaceAll('a0', 'a1'), { symbolFor });
+  assert.match(outNormal.text, /extern uint64 _objc_msgSend_length\(uint64\);/);
   assert.match(outNormal.text, /_objc_msgSend_length\(x0\)/, '0-colon msgSend stub should get 1 arg (x0)');
   assert.equal(outNormal.hasUnprovenCallArgs, false);
 
@@ -139,6 +146,8 @@ test('WS-5: postprocessWasmGeneralC resolves 0-colon objc_msgSend$length as 1-ar
     '}',
   ].join('\n');
   const outSret = postprocessWasmGeneralC(cSret, { symbolFor });
+  assert.match(outSret.text, /x8 = a1;/);
+  assert.match(outSret.text, /x0 = _objc_msgSend_bounds\(x0\);/);
   assert.equal(outSret.hasUnprovenCallArgs, true, 'sret x8-preceded 0-colon msgSend must remain unproven (partial)');
 
   const cVoid = [

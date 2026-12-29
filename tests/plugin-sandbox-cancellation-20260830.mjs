@@ -18,7 +18,7 @@ assert.match(pluginRun, /app\.plugins\.run\(p\.id, write, \{ signal:controller\.
 // Both parent and output sheets must still be present; a resolved or rejected
 // callback from a superseded run may not change output or the status line.
 assert.match(pluginRun, /const isCurrent = \(\) => \(\s*!controller\.signal\.aborted\s*&& runController === controller\s*&& s\.root\.isConnected\s*&& sheet\.root\.isConnected\s*\);/);
-assert.match(pluginRun, /const write = \(line\) => \{\s*if \(!isCurrent\(\)\) return;/);
+assert.match(pluginRun, /const write = \(line(?:, isError = false)?\) => \{\s*if \(!isCurrent\(\)\) return;/);
 assert.match(pluginRun, /app\.plugins\.run\(p\.id, write, \{ signal:controller\.signal \}\)\.then\(\(res\) => \{\s*if \(!isCurrent\(\)\) return;/);
 assert.match(pluginRun, /\}\)\.catch\(\(err\) => \{\s*if \(!isCurrent\(\)\) return;/);
 assert.match(pluginRun, /if \(!controller\.signal\.aborted\) controller\.abort\('plugin-output-sheet-closed'\);/);

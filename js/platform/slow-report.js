@@ -13,12 +13,35 @@ function readClockMs() {
     : Date.now(); // clock-ok: telemetry-only fallback clock
 }
 
-export function createSlowReporter({ thresholdMs = 50, maxEntries = 200, onSlow = null } = {}) {
+export function createSlowReporter({ thresholdMs = 50, maxEntries = 200, onSlow = null, onMeasure = null } = {}) {
   const reports = [];
+  let warningFailures = 0;
   const limit = Number.isFinite(thresholdMs) && thresholdMs >= 0 ? thresholdMs : 50;
   const cap = Number.isSafeInteger(maxEntries) && maxEntries > 0 ? maxEntries : 200;
 
-  function record(label, durationMs, meta = null) {
+  // REG-QUALITY-OBSERVER (quality.test.mjs). Neither a thrown observer
+  // nor its rejected promise may replace the original result or error.
+  function observerError(error) {
+    try {
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('[slow-report] observer error:', error);
+      }
+    } catch {
+      warningFailures += 1;
+    }
+  }
+
+  function notify(observer, entry) {
+    try {
+      const result = observer(entry);
+      if (result?.then) Promise.resolve(result).catch(observerError);
+    } catch (error) {
+      observerError(error);
+    }
+  }
+
+  function record(label, durationMs, meta, completed) {
+    if (typeof onMeasure === 'function') notify(onMeasure, { label, durationMs, completed });
     if (durationMs < limit) return null;
     const entry = {
       label: String(label || 'unnamed'),
@@ -28,38 +51,42 @@ export function createSlowReporter({ thresholdMs = 50, maxEntries = 200, onSlow 
     };
     reports.push(entry);
     if (reports.length > cap) reports.shift();
-    if (typeof onSlow === 'function') {
-      try { onSlow(entry); } catch (err) {
-        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
-          console.warn('[slow-report] observer error:', err);
-        }
-      }
-    }
+    if (typeof onSlow === 'function') notify(onSlow, entry);
     return entry;
   }
 
   return {
     measure(label, fn, meta = null) {
       const t0 = readClockMs();
+      let completed = false;
       try {
-        return fn();
+        const result = fn();
+        completed = true;
+        return result;
       } finally {
-        record(label, readClockMs() - t0, meta);
+        record(label, readClockMs() - t0, meta, completed);
       }
     },
     async measureAsync(label, fn, meta = null) {
       const t0 = readClockMs();
+      let completed = false;
       try {
-        return await fn();
+        const result = await fn();
+        completed = true;
+        return result;
       } finally {
-        record(label, readClockMs() - t0, meta);
+        record(label, readClockMs() - t0, meta, completed);
       }
     },
     getReports() {
       return reports.slice();
     },
+    getWarningFailureCount() {
+      return warningFailures;
+    },
     clear() {
       reports.length = 0;
+      warningFailures = 0;
     },
   };
 }

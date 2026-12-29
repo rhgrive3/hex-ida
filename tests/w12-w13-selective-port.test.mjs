@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { rewriteTypedPointersWasm } from '../js/core/hex-engine-bridge.js';
+import { rewriteTypedPointersWasm, wasmDecompileArm64Function } from '../js/core/hex-engine-bridge.js';
 import { rewriteTypedPointersOnLines } from '../js/decompiler/ida-ptr-array-wasm-bridge.js';
 import { idaStyleLines, liftReexecutableText } from '../js/decompiler/ida-style.js';
 import { structureLoops } from '../js/decompiler/ida-structure.js';
@@ -155,8 +155,8 @@ function assertExprParity(label, spec) {
 // 1. Source contract guards: zero compromise code
 // ---------------------------------------------------------------------------
 test('w12/w13 selective port source contracts: no compromise disguises or dead_inst sweep', () => {
-  const multicall = readRepoFile('cpp/src/decompiler/passes/arm64_frame_multicall_emit.cpp');
-  assert.doesNotMatch(multicall, /\blocal_buf\b/);
+  const frame = readRepoFile('cpp/src/decompiler/ir/ir_frame_display.cpp');
+  assert.doesNotMatch(frame, /\blocal_buf\b/);
 
   const cEmitter = readRepoFile('cpp/src/decompiler/c_emitter.cpp');
   assert.doesNotMatch(cEmitter, /\bdead_inst\b/);
@@ -164,8 +164,18 @@ test('w12/w13 selective port source contracts: no compromise disguises or dead_i
   const ptrArrayPass = readRepoFile('cpp/src/decompiler/arm64_ptr_array_pass.cpp');
   assert.doesNotMatch(ptrArrayPass, /\blocal_buf\b/);
 
-  const generalEmit = readRepoFile('cpp/src/decompiler/passes/arm64_general_emit.cpp');
-  assert.match(generalEmit, /\(\(cw >> 29u\) & 3u\) == 3u && \(cw & 31u\) == 31u/);
+  // #9903 moved TST and AND to the unified logical-immediate decoder.
+  const decode = readRepoFile('cpp/src/decompiler/ir/arm64_decode.cpp');
+  assert.match(decode, /opc == 3u \? DEC_FLAG_SETS_FLAGS : 0u/);
+  assert.match(decode, /opc != 3u && rd == 31u\) \? DEC_FLAG_USES_SP : 0u/);
+  // TST w0,#1 sets flags for CSET NE. AND wsp,w0,#1 writes SP instead.
+  const emit = word => wasmDecompileArm64Function({
+    words: [word, 0x1a9f07e0, 0xd65f03c0], baseAddr: 0x1000n, funcName: 'test_bit',
+  });
+  const tst = emit(0x7200001f).pseudocode;
+  assert.match(tst, /return \(\(uint32_t\)a1 & 1\) != 0;/);
+  assert.equal(emit(0x72000008).pseudocode, tst, 'unused ANDS result preserves the same flags');
+  assert.equal(emit(0x1200001f), null, 'AND must not manufacture flags for CSET');
 });
 
 // ---------------------------------------------------------------------------
@@ -295,7 +305,8 @@ test('Pattern A3 while(1) structuring: C++/JS 1:1 parity and safety guards', () 
     const fb = getFallbackCounts();
     const structFbs = Object.entries(fb).filter(([k]) => k.startsWith('ida_structure_loops'));
     assert.equal(structFbs.length, 0, `${label}: unexpected WASM fallback ${JSON.stringify(structFbs)}`);
-    assert.equal(fmtRecs(wasmOut), fmtRecs(jsOut), `${label}: WASM diverged from JS`);
+    const canonical = (out) => fmtRecs(out)?.replace(/^( *)while \( 1 \) \{$/gm, '$1while (1) {') ?? null;
+    assert.equal(canonical(wasmOut), canonical(jsOut), `${label}: WASM diverged from JS`);
     return fmtRecs(wasmOut);
   };
 

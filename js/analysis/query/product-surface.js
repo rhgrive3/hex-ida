@@ -2,6 +2,7 @@ import { requestUsesEngine } from '../../core/hex-engine-bridge.js';
 import { isStringCandidate, isUnmappedFileRegion } from '../../binary/region-lookup.js';
 import { classifyFunction, discoverSubsystems } from '../../recognition/classifier.js';
 import { recognitionVendorContext } from '../library-code.js';
+import { incompleteResult } from '../status.js';
 import { assertAnalysisSnapshot } from './snapshot.js';
 import { STRING_SCAN_BUDGET, canReplayStringCursor, resumeRequestedStrings, CompactStringTable, computeStringBatchBudget, createStringCursor, scanStringBatch } from '../../string-budget.js';
 import { jsonSafe, stableDigest } from '../../core/identity/index.js';
@@ -73,7 +74,13 @@ function functionAddress(value) {
 }
 
 function canonicalRecognitionConfidence(value) {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1 ? value : 0;
+  // REG-RESULT-HARDENED (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
+  // #6109 preserves a zero for malformed, present inputs. Only a measured
+  // zero should display as 0% when semantic analysis is unavailable.
+  if (Number.isFinite(value) && value >= 0 && value <= 1) {
+    return { confidence:value, confidenceCertainty:'confirmed' };
+  }
+  return { confidence:value == null ? null : 0, confidenceCertainty:'unknown' };
 }
 
 async function assertCurrentSnapshot(app, snapshot, options = {}) {
@@ -275,7 +282,7 @@ function waitForShared(entry, signal) {
   });
 }
 
-async function scanNextStringBatch(app, state, options = {}, maxWorkBytes = STRING_SCAN_BUDGET.inputBytes) {
+async function scanNextStringBatch(app, state, options = {}, maxWorkBytes = STRING_SCAN_BUDGET.inputBytes, filteredPage = null) {
   if (!state.canContinue || state.batchExhausted) return false;
   if (!state.inFlight) {
     const controller = new AbortController();
@@ -297,6 +304,7 @@ async function scanNextStringBatch(app, state, options = {}, maxWorkBytes = STRI
       table,
       cursor,
       priorGaps:state.gaps,
+      filteredPage,
       autoWasm:state.autoWasm,
       maxWorkBytes:options.completeScan ? maxWorkBytes : Infinity,
       batchConfig: state.batchConfig,
@@ -319,7 +327,7 @@ async function scanNextStringBatch(app, state, options = {}, maxWorkBytes = STRI
         || state.cursor.acceptedInRegion > before.acceptedInRegion;
       state.canContinue = advanced && !res.retentionLimited && !res.stalled && state.cursor.regionIndex < state.targets.length;
       state.truncationReason = res.truncationReason;
-      state.batchExhausted = !res.complete;
+      state.batchExhausted = !res.complete && res.truncationReason !== 'page-full';
     }).finally(() => {
       entry.settled = true;
       if (state.inFlight === entry) state.inFlight = null;
@@ -379,8 +387,10 @@ export function canonicalClaimFields(item, index = 0) {
   return { claimId, confidence, evidenceIds };
 }
 
+// REG-RESULT-HARDENED: {status:'failed', findings:[]} used to export
+// partial coverage while the Results query claimed zero matches.
 export function reportHasGaps(report) {
-  return report?.truncated === true || report?.completeness?.complete === false
+  return incompleteResult(report)
     || report?.stats?.capped === true || report?.stats?.statsComplete === false
     || (Array.isArray(report?.unexamined) && report.unexamined.length > 0);
 }
@@ -541,7 +551,9 @@ export function createProductSurfaceQueries(app) {
           const prevCount = state.table.length;
           const prevRegion = state.cursor.regionIndex;
           const prevByte = state.cursor.byteOffset;
-          const progressed = await scanNextStringBatch(app, state, options);
+          const filteredPage = needle && !options.completeScan
+            ? { needle, remaining: offset + limit - totalMatches } : null;
+          const progressed = await scanNextStringBatch(app, state, options, undefined, filteredPage);
           if (progressed === false || (state.table.length === prevCount && state.cursor.regionIndex === prevRegion && state.cursor.byteOffset === prevByte)) break;
         }
       }
@@ -654,14 +666,15 @@ export function createProductSurfaceQueries(app) {
       try { local = await app.analyzeFunctionAt(address, { signal:options.signal }); } catch (error) { if (options.signal?.aborted) throw error; }
       const baseResult = base ? {
         classification:base.classification || 'UNKNOWN',
-        confidence:canonicalRecognitionConfidence(base.confidence),
+        ...canonicalRecognitionConfidence(base.confidence),
         evidence:Array.isArray(base.evidence) ? base.evidence.slice() : [],
         knowledgeSourceId:base.knowledgeSourceId || null,
       } : null;
       if (!local?.model) {
         const value = {
           classification:baseResult?.classification || 'UNKNOWN',
-          confidence:baseResult?.confidence || 0,
+          confidence:baseResult?.confidence ?? null,
+          confidenceCertainty:baseResult?.confidenceCertainty ?? 'unknown',
           evidence:baseResult?.evidence || [],
           base:baseResult,
           refinement:null,

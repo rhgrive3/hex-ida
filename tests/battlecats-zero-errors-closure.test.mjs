@@ -65,7 +65,11 @@ test('RC #1: bitwise ops wrap pointer and float operands while preserving string
 
   assert.match(res.pseudocode, /\(uintptr_t\)\("immortal_str" - 32\)\s*\|\s*0x8000000000000000ULL/);
   assert.match(res.pseudocode, /\(uintptr_t\)\(&var_20\)\s*\|\s*global_10163D520/);
-  assert.match(res.pseudocode, /\(uint64\)\(d1\)\s*&\s*0xFFULL/);
+  // REG-RC1-BITCAST: numeric conversion of 1.0 would give 1 instead of
+  // the zero low byte of its binary64 representation.
+  assert.match(res.pseudocode, /__hex_f64_to_u64\(d1\)\s*&\s*0xFFULL/);
+  assert.match(res.pseudocode, /__hex_f64_to_u64\(double v\).*union \{ double d; uint64_t u; \} x; x\.d = v; return x\.u;/);
+  assert.doesNotMatch(res.pseudocode, /\(uint64(?:_t)?\)\s*\(?d1\b/);
   assert.match(res.pseudocode, /~\(uintptr_t\)\(\(&var_20\)\)/);
   assert.ok(res.pseudocode.includes('"keep | literal & intact"'), 'string literal containing | must remain unchanged');
 

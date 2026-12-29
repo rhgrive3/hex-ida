@@ -178,12 +178,7 @@
     {
       "path": "tests/ai/ai-ux-bridge.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 9 - Review Finding 5: local-engine-base treats beginner chips as function-scoped and calls streamGemini instead of falsely returning ",
-        "owner": "WO-4",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/ai/issue-2546-compact-function-summary.test.mjs",
@@ -193,22 +188,12 @@
     {
       "path": "tests/ai/open-issue-session-capability-regressions.test.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
-        "owner": "WO-4",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/ai/session-hydration-regressions.test.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
-        "owner": "WO-4",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/audit-track-r2-09-app-report-gemini.test.mjs",
@@ -287,12 +272,7 @@
     {
       "path": "tests/claude-review-agent-e.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "WO-4",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/dev-agent/agent-loop-resilience.mjs",
@@ -943,6 +923,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/quality-metrics/quality.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full"
+    },
+    {
       "path": "tests/query/issue-3940-reward-action-classification.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -965,12 +950,7 @@
     {
       "path": "tests/reopened-ai-project-contracts.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:",
-        "owner": "WO-4",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/scpa/investigation-policy.test.mjs",

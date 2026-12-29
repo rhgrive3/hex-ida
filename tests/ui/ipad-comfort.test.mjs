@@ -160,7 +160,7 @@ const { plainTextInput } = await import('../../js/ui/primitives.js');
 const { COMMANDS } = await import('../../js/ai/interaction/omnibox.js');
 const { CodeViewer } = await import('../../js/viewer.js');
 const { instructionMenu } = await import('../../js/panels-base.js');
-const { functionVarNames } = await import('../../js/ui/product-base.js');
+const { functionVarNames, savedPrototypeNotice } = await import('../../js/ui/product-base.js');
 
 test('user names reach identifiers the decompiler left behind, never strings, comments or clashes', () => {
   const lines = [
@@ -185,6 +185,19 @@ test('user names reach identifiers the decompiler left behind, never strings, co
 test('functionVarNames reads only the given function from notes', () => {
   const app = { notes: { vars: new Map([['2163164:a1_i32', 'idx'], ['2163164:a2', 'rhs'], ['99:a1_i32', 'other']]) } };
   assert.deepEqual([...functionVarNames(app, 2163164n)], [['a1_i32', 'idx'], ['a2', 'rhs']]);
+});
+
+test('REG-SAVED-PROTOTYPE-READBACK: show only the current saved declaration, never inferred or generated code', () => {
+  const dom = installFakeDom();
+  try {
+    const app = { notes:{ types:new Map([['0x1000','int f(int left, int right)'], ['8192','void g(void)'], ['12288:ret','float']]) } };
+    const row = savedPrototypeNotice(app, 4096n);
+    assert.equal(row.querySelector('code').textContent, 'int f(int left, int right)');
+    assert.equal(row.classList.contains('ui-user-prototype'), true);
+    assert.equal(savedPrototypeNotice(app, 8192n).querySelector('code').textContent, 'void g(void)');
+    assert.equal(savedPrototypeNotice(app, 12288n), null);
+    assert.equal(savedPrototypeNotice(app, 16384n), null);
+  } finally { dom.restore(); }
 });
 
 test('pseudo-C view shows the user name for a display-only local, in the code and in Copy', () => {
@@ -518,4 +531,450 @@ test('REG-PREAMBLE-LINES: toolbar counts folded lines, including multi-line decl
   } finally {
     dom.restore();
   }
+});
+
+const { Backend, StaleRequestError } = await import('../../js/backend.js');
+const ipad = { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15) AppleWebKit/605.1.15 Version/17.0 Safari/605.1.15', maxTouchPoints: 5 };
+
+test('REG-IPAD-PRESSURE: a late chunk cannot replace a fresh request or repopulate a purged cache', async () => {
+  const backend = new Backend({ navigator: ipad });
+  const pending = [];
+  backend.call = () => new Promise(resolve => pending.push(resolve));
+  try {
+    backend.request('code', 1, true);
+    const direct = backend.fetchChunk('code', 2, false);
+    await backend.cleanupMemory();
+    backend.request('code', 1, true);
+    const result = { bytes: new Uint8Array(4), rows: 1, mn: 'ret' };
+    pending[0](result);
+    pending[1](result);
+    assert.equal((await direct).mn[0], 'ret', 'the direct caller still receives its data');
+    assert.equal(backend.cache.size, 0);
+    assert.equal(backend.inflight.size, 1);
+    pending[2](result);
+    await Promise.resolve();
+    assert.equal(backend.cache.size, 1);
+    assert.equal(backend.inflight.size, 0);
+  } finally { backend.dispose(); }
+});
+
+test('REG-IPAD-BUDGET: desktop-mode iPad limits chunks and outstanding UI reads', () => {
+  for (const [navigator, limit, concurrent] of [[ipad, 12, 2], [{ ...ipad, maxTouchPoints: 0 }, 64, 6]]) {
+    const backend = new Backend({ navigator });
+    let reads = 0;
+    backend.call = () => { reads++; return new Promise(() => {}); };
+    try {
+      for (let i = 0; i < 20; i++) backend.request('code', i, true);
+      assert.equal(backend.cache.limit, limit);
+      assert.equal(reads, concurrent);
+    } finally { backend.dispose(); }
+  }
+});
+
+const { ipadMemoryProfile } = await import('../../js/ui/ipad-memory-profile.js');
+const { graphPages } = await import('../../js/graphview.js');
+const { LRU } = await import('../../js/lru.js');
+const { installViewerDragReturnGuard } = await import('../../js/ui/viewer-gesture-guard.js');
+
+test('REG-IPAD-BUDGET: both iPad identities share immutable limits without changing desktops', () => {
+  const native = ipadMemoryProfile({ userAgent: 'Mozilla/5.0 (iPad; CPU OS 16_4 like Mac OS X) AppleWebKit/605.1.15' });
+  assert.ok(Object.isFrozen(native));
+  assert.equal(ipadMemoryProfile(ipad), native);
+  assert.equal(ipadMemoryProfile({ ...ipad, maxTouchPoints: 1 }), null);
+  assert.equal(ipadMemoryProfile({ userAgent: 'Windows AppleWebKit/605.1.15', maxTouchPoints: 10 }), null);
+  assert.equal(ipadMemoryProfile(null), null);
+  const cache = new LRU(200);
+  for (let i = 0; i < 200; i++) cache.set(i, i);
+  cache.get(0);
+  cache.resize(native.pseudocode);
+  assert.equal(cache.size, 24);
+  assert.deepEqual([...cache.keys()].slice(-2), [199, 0]);
+  assert.throws(() => cache.resize('4'), RangeError);
+  assert.equal(cache.limit, 24);
+  cache.resize(0);
+  assert.equal(cache.size, 0);
+});
+
+test('REG-IPAD-GRAPH: page cuts keep all endpoints, loops, parallel links and isolated blocks', () => {
+  const nodes = Array.from({ length: 200 }, (_, id) => ({ id }));
+  const edges = Array.from({ length: 154 }, (_, from) => ({ from, to: from + 1 }));
+  for (let i = 0; i < 300; i++) edges.push({ from: 154, to: i % 2 ? 154 : 0 });
+  const pages = graphPages(nodes, edges, ipadMemoryProfile(ipad));
+  assert.ok(pages.length > 3);
+  assert.deepEqual(pages.flatMap(p => p.edges), edges);
+  assert.deepEqual(new Set(pages.flatMap(p => p.nodes)), new Set(nodes));
+  for (const page of pages) {
+    assert.ok(page.nodes.length <= 64 && page.edges.length <= 128);
+    const ids = new Set(page.nodes.map(n => n.id));
+    assert.ok(page.edges.every(e => ids.has(e.from) && ids.has(e.to)));
+  }
+});
+
+test('REG-IPAD-PAN: diagonal movement, momentum scroll and pinch cancel long press and activation', () => {
+  const vp = new FakeElement('div');
+  const target = { closest: () => ({ _row: 2 }) };
+  let reset = 0;
+  const viewer = { vp, _resetPointerGesture: () => { reset++; } };
+  installViewerDragReturnGuard(viewer);
+  const emit = (type, extra) => vp.dispatchEvent({ type, pointerId: 1, pointerType: 'touch', clientX: 1, clientY: 1, target, ...extra });
+  for (const move of [
+    () => emit('pointermove', { clientX: 9, clientY: 9 }),
+    () => { vp.scrollTop = 42; emit('scroll'); vp.scrollTop = 0; },
+    () => emit('pointerdown', { pointerId: 2, isPrimary: false }),
+  ]) {
+    reset = 0;
+    emit('pointerdown');
+    move();
+    assert.ok(reset > 0, 'long-press timer cancelled before pointerup');
+    let stopped = false;
+    emit('pointerup', { stopImmediatePropagation() { stopped = true; } });
+    assert.equal(stopped, true);
+  }
+  emit('pointerdown');
+  emit('pointerup', { clientX: 5, clientY: 5, stopImmediatePropagation: () => assert.fail('tap blocked') });
+  viewer.__disposeDragReturnGuard();
+  assert.equal(vp.listeners.get('scroll').size, 0);
+});
+
+test('REG-IPAD-PRESSURE: hidden and pagehide coalesce, pageshow resumes, disposal releases listeners and file', async () => {
+  const dom = installFakeDom();
+  const doc = new FakeElement('document');
+  const win = new FakeElement('window');
+  globalThis.document = doc;
+  globalThis.window = win;
+  const backend = new Backend({ navigator: ipad });
+  try {
+    let released = 0, resumed = 0;
+    backend.onMemoryPressure = () => { released++; };
+    backend.onMemoryResume = () => { resumed++; };
+    backend.file = new Blob(['binary']);
+    backend.call = (_type, {len}) => Promise.resolve({ found: true, bytes: new Uint8Array(len) });
+    for (let block = 0; block < 16; block++) await backend.readAt(block * 262144, 65536, false, { readAhead: true });
+    assert.equal(backend._readAtAhead.entries.size, 12);
+    assert.equal((await backend.readAt(3, 65536, false, { readAhead: true })).bytes.buffer.byteLength, 65536);
+    const binary = new Uint8Array(1024 * 1024);
+    const view = binary.subarray(4, 8);
+    backend.call = () => Promise.resolve({ bytes: view, rows: 1 });
+    const chunk = await backend.fetchChunk('code', 0, false);
+    assert.equal(chunk.bytes.buffer.byteLength, 4);
+    backend.call = () => Promise.resolve({ bytes: binary, rows: 1 });
+    assert.equal((await backend.fetchChunk('code', 1, false)).bytes, binary, 'never duplicate a dedicated buffer');
+    doc.hidden = true;
+    doc.dispatchEvent({ type: 'visibilitychange' });
+    win.dispatchEvent({ type: 'pagehide' });
+    assert.equal(released, 1);
+    assert.equal(backend._readAtAhead, null);
+    backend.request('code', 2, true);
+    assert.equal(backend.inflight.size, 0);
+    assert.equal(backend.file.size, 6);
+    doc.hidden = false;
+    win.dispatchEvent({ type: 'pageshow' });
+    doc.dispatchEvent({ type: 'visibilitychange' });
+    assert.equal(resumed, 1);
+    win.dispatchEvent({ type: 'pagehide' });
+    assert.equal(released, 2);
+    backend.dispose();
+    assert.equal(backend.file, null);
+    assert.equal(win.listeners.get('pagehide').size, 0);
+    assert.equal(win.listeners.get('pageshow').size, 0);
+    assert.equal(doc.listeners.get('visibilitychange').size, 0);
+  } finally { backend.dispose(); dom.restore(); }
+});
+
+test('REG-IPAD-BUDGET: pooled row and note storage shrinks, viewer keeps its logical selection', () => {
+  const dom = installFakeDom();
+  const backend = new Backend({ navigator: ipad });
+  const vp = new FakeElement('div');
+  vp.clientHeight = 440;
+  vp.clientWidth = 820;
+  vp.scrollTop = 0;
+  const rows = new FakeElement('div');
+  const viewer = new CodeViewer({ viewport: vp, rows, backend });
+  try {
+    viewer.setRegion({ id: 'arm', vmAddr: 0x1000n, size: 102400n, disasm: true });
+    viewer.select(2, false);
+    assert.equal(viewer.instrumentation().maxPages, 4);
+    assert.equal(viewer.instrumentation().maxInstructions, 8192);
+    assert.equal(viewer.instrumentation().maxPrefetchPages, 0);
+    viewer._ensurePool(180);
+    viewer._ensurePool(18);
+    assert.equal(rows.children.length, 18);
+    const asm = { mn: [], ops: [] };
+    viewer._noteFor = row => String(row);
+    for (let idx = 0; idx < 300; idx++) viewer._cachedNoteFor(idx, 'arm64', BigInt(idx), 'ret', '', { asmEntry: asm, idx });
+    assert.equal(asm._noteCache.rows.size, 128);
+    viewer._asmBranchTargets({mn: [], ops: [], _branchTargets: new Set(Array.from({length: 20000}, (_, i) => String(i)))});
+    assert.equal(viewer._regionBranchTargets.size, 16384);
+    viewer.releaseTransientRows();
+    assert.equal(rows.children.length, 0);
+    assert.equal(viewer._regionBranchTargets.size, 0);
+    assert.equal(viewer.selectedRow, 2);
+  } finally { viewer.dispose(); backend.dispose(); dom.restore(); }
+});
+
+test('REG-IPAD-SHEETS: evicting a sheet removes its breadcrumbs and preserves the original focus target', async () => {
+  const { Sheet, closeAllSheets } = await import('../../js/ui.js');
+  const dom = installFakeDom();
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: ipad });
+  const opener = new FakeElement('button');
+  document.body.append(opener);
+  let restored = false;
+  opener.focus = () => { restored = true; };
+  document.activeElement = opener;
+  try {
+    const sheets = [];
+    for (let i = 0; i < 6; i++) {
+      const sheet = new Sheet('History ' + i);
+      const field = new FakeElement('input');
+      sheet.body.append(field);
+      document.activeElement = field;
+      sheets.push(sheet);
+    }
+    assert.equal(dom.overlays.querySelectorAll('.sheet').length, 4);
+    assert.equal(sheets[0].root.isConnected, false);
+    assert.equal(sheets[2].returnFocus, opener);
+    for (const sheet of sheets.slice(2)) assert.doesNotMatch(sheet.trail.textContent, /History [01]/);
+    closeAllSheets();
+    assert.ok(restored);
+    assert.equal(dom.overlays.querySelectorAll('.sheet').length, 0);
+  } finally {
+    closeAllSheets();
+    if (saved) Object.defineProperty(globalThis, 'navigator', saved);
+    else delete globalThis.navigator;
+    dom.restore();
+  }
+});
+
+test('REG-IPAD-DECODE: first x86 decode interrupted by pagehide resumes at the pending address', async () => {
+  const dom = installFakeDom();
+  const oldWorker = globalThis.Worker;
+  const win = globalThis.window = new FakeElement('window');
+  const requests = [];
+  globalThis.Worker = class {
+    postMessage(msg) { if (msg.t !== 'cancel') requests.push({ worker: this, msg }); }
+    terminate() { this.terminated = true; }
+  };
+  const backend = new Backend({ navigator: ipad });
+  const vp = new FakeElement('div');
+  Object.assign(vp, { clientHeight: 440, clientWidth: 820, scrollTop: 0 });
+  const viewer = new CodeViewer({ viewport: vp, rows: new FakeElement('div'), backend });
+  backend.onMemoryPressure = () => viewer.releaseTransientRows();
+  backend.onMemoryResume = () => viewer.resumeTransientRows();
+  backend.disassembleAt = (at, options) => backend._disassembleBytes(Uint8Array.of(0xc3), at, 'x86_64', backend.gen, options);
+  const region = { id: 'text', vmAddr: 0x4000n, size: 1n, disasm: true,
+    capability: { architecture: 'x86_64', fixedInstructionSize: null } };
+  try {
+    viewer.setRegion(region);
+    assert.equal(requests.length, 1);
+    win.dispatchEvent({ type: 'pagehide' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(requests[0].worker.terminated, true);
+    assert.equal(viewer.variableError, null);
+    assert.equal(requests.length, 1);
+    win.dispatchEvent({ type: 'pageshow' });
+    assert.equal(requests.length, 2);
+    const { worker, msg } = requests[1];
+    assert.equal(msg.address, region.vmAddr);
+    worker.onmessage({ data: { id: msg.id, ok: true, instructions: [
+      { address: msg.address, length: 1, bytes: [0xc3], mnemonic: 'ret' },
+    ] } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(viewer.variableError, null);
+    assert.equal(viewer.variablePending, false);
+    assert.equal(viewer.variableRows.length, 1);
+    assert.equal(viewer.variableRows[0].address, region.vmAddr);
+    viewer.setRegion(region);
+    win.dispatchEvent({ type: 'pagehide' });
+    viewer.setRegion(null);
+    win.dispatchEvent({ type: 'pageshow' });
+    assert.equal(requests.length, 3, 'no stale retry after a region change');
+  } finally {
+    viewer.dispose();
+    backend.dispose();
+    if (oldWorker === undefined) delete globalThis.Worker;
+    else globalThis.Worker = oldWorker;
+    dom.restore();
+  }
+});
+
+test('REG-IPAD-READ: an active range read survives pagehide without refilling either cache', async () => {
+  const { RangeReader } = await import('../../js/bytesource/range-reader.js');
+  const dom = installFakeDom();
+  const win = globalThis.window = new FakeElement('window');
+  const backend = new Backend({ navigator: ipad });
+  const page = 65536;
+  const delayed = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const reader = new RangeReader({
+    size: 2 * page,
+    async readRaw(offset, length) {
+      if (offset) { started.resolve(); await delayed.promise; }
+      return new Uint8Array(length).fill(offset ? 42 : 7);
+    },
+  });
+  let purges = 0;
+  backend.formatId = 'elf';
+  backend.platformWorker = {
+    postMessage(msg) {
+      const reply = data => this.onmessage({ data: { id: msg.id, epoch: msg.epoch, ...data } });
+      if (msg.t === 'cleanupMemory') {
+        purges++;
+        reader.clear();
+        reply({ t: 'ok', result: reader.stats() });
+      } else if (msg.t === 'readAt') {
+        reader.read(Number(msg.addr), msg.len).then(
+          bytes => reply({ t: 'ok', result: { found: true, bytes } }),
+          error => reply({ t: 'err', error: error.message }),
+        );
+      }
+    },
+    terminate() {},
+  };
+  try {
+    const read = at => backend.readAt(at, page, false, { readAhead: true });
+    assert.equal((await read(0)).bytes[0], 7);
+    assert.equal(reader.stats().cachedBytes, page);
+    assert.equal(backend._readAtAhead.entries.size, 1);
+    const first = read(page);
+    const joined = read(page);
+    await started.promise;
+    win.dispatchEvent({ type: 'pagehide' });
+    assert.equal(backend._readAtAhead, null);
+    assert.equal(purges, 0);
+    win.dispatchEvent({ type: 'pageshow' });
+    delayed.resolve();
+    for (const result of await Promise.all([first, joined])) assert.equal(result.bytes[0], 42);
+    assert.equal(purges, 1);
+    assert.equal(reader.stats().cachedBytes, 0);
+    assert.equal(backend._readAtAhead, null);
+    assert.equal(backend.pending.size, 0);
+  } finally { delayed.resolve(); backend.dispose(); dom.restore(); }
+});
+
+async function openIpadElf(t, bytes) {
+  const { makeElf64Fixture } = await import('../universal-binary.mjs');
+  const { installNodeWorkerTransport, closeNodeWorkers } = await import('../../tools/validation/public-benchmark/node-worker.mjs');
+  const dom = installFakeDom();
+  globalThis.window = new FakeElement('window');
+  const oldWorker = globalThis.Worker;
+  installNodeWorkerTransport();
+  const backend = new Backend({ navigator: ipad });
+  t.after(async () => {
+    backend.dispose();
+    if (oldWorker === undefined) delete globalThis.Worker;
+    else globalThis.Worker = oldWorker;
+    dom.restore();
+    await closeNodeWorkers();
+  });
+  const elf = makeElf64Fixture();
+  bytes?.set(elf);
+  await backend.open(new File([bytes ?? elf], 'ipad.elf'));
+  assert.equal(backend.formatId, 'elf');
+  return backend;
+}
+
+for (const mode of ['readAhead', 'chunk']) {
+  test('REG-IPAD-TRANSFER: overlapping reads survive a whole cached page transfer via ' + mode, async t => {
+    // The last page can be exactly one 4 KiB chunk at EOF.
+    const length = mode === 'chunk' ? 4096 : 65536;
+    const backend = await openIpadElf(t, new Uint8Array(65536 + length).fill(0x90));
+    const addr = 0x500000n;
+    await backend.registerRegions([{ id: 'aligned', vmAddr: addr, fileOffset: 65536n, size: BigInt(length) }]);
+    const result = mode === 'chunk' ? await backend.fetchChunk('aligned', 0, false)
+      : await backend.readAt(addr, length, false, { readAhead: true });
+    assert.equal(result.bytes.length, length);
+    assert.deepEqual((await backend.readAt(addr + 1n, 1, false)).bytes, Uint8Array.of(0x90));
+  });
+}
+
+test('REG-IPAD-PURGE: changing slices after pagehide drains the old read and releases worker pages', async t => {
+  const backend = await openIpadElf(t);
+  assert.ok((await backend.memoryStats()).bytesCached > 0);
+  const read = backend.readAt(0x401000n, 1, false);
+  window.dispatchEvent({ type: 'pagehide' });
+  window.dispatchEvent({ type: 'pageshow' });
+  backend.advanceEpoch();
+  await assert.rejects(read, StaleRequestError);
+  assert.equal((await backend.memoryStats()).bytesCached, 0);
+  assert.equal(backend.pending.size, 0);
+});
+
+test('REG-IPAD-PURGE: cleanup during an active read returns post-purge worker counters', async t => {
+  const backend = await openIpadElf(t);
+  const read = backend.readAt(0x401000n, 1, false);
+  const cleanup = backend.cleanupMemory();
+  assert.equal(cleanup.requestId, null);
+  assert.equal(cleanup.cancel(), false);
+  assert.equal((await read).bytes[0], 0x90);
+  assert.equal((await cleanup)?.bytesCached, 0);
+  assert.equal(backend.pending.size, 0);
+});
+
+test('REG-IPAD-PURGE: a second slice change reissues the in-flight purge for all waiters', async t => {
+  const backend = await openIpadElf(t);
+  const read = backend.readAt(0x401000n, 1, false);
+  const cleanup = backend.cleanupMemory();
+  assert.equal(backend.cleanupMemory(), cleanup);
+  backend.advanceEpoch();
+  assert.equal(backend._platformBusy(), false);
+  assert.equal(backend.pending.size, 1);
+  backend.advanceEpoch();
+  await assert.rejects(read, StaleRequestError);
+  assert.equal((await cleanup)?.bytesCached, 0);
+  assert.equal(backend.pending.size, 0);
+});
+
+test('REG-IPAD-PURGE: reopening, retiring a worker and disposing settle deferred cleanup', async t => {
+  const backend = await openIpadElf(t);
+  for (const retire of [() => backend.open(backend.file), () => { backend.platformWorker = null; }, () => backend.dispose()]) {
+    const read = assert.rejects(backend.readAt(0x401000n, 1, false));
+    const cleanup = backend.cleanupMemory();
+    await retire();
+    await read;
+    assert.equal(await cleanup, null);
+    assert.equal(backend._platformPurgeDeferred, null);
+    assert.equal(backend.pending.size, 0);
+  }
+});
+
+test('REG-IPAD-FLOW: paginated selection uses the same block boundaries as Flow', async () => {
+  const { graphPageForNode } = await import('../../js/graphview.js');
+  const { nodeIndexForAddress } = await import('../../js/ui/view-sync.js');
+  const nodes = Array.from({ length: 70 }, (_, id) => ({ id, addr: BigInt(id * 4), end: BigInt(id * 4 + 4) }));
+  const edges = nodes.slice(1).map(({ id }) => ({ from: id - 1, to: id }));
+  const pages = graphPages(nodes, edges, ipadMemoryProfile(ipad));
+  const page = addr => graphPageForNode(pages, nodes[nodeIndexForAddress(nodes, addr)]?.id);
+  assert.equal(page(0n), 0);
+  assert.equal(page(255n), 0);
+  assert.equal(page(256n), 1);
+  assert.equal(page(279n), 1);
+  assert.equal(page(280n), 0);
+});
+
+test('REG-IPAD-SHEETS: focus returns inside the parent even if its parked field became disabled', async () => {
+  const { Sheet, closeAllSheets } = await import('../../js/ui.js');
+  const dom = installFakeDom();
+  const frames = [];
+  globalThis.requestAnimationFrame = fn => frames.push(fn);
+  const flush = () => frames.splice(0).forEach(fn => fn());
+  try {
+    const parent = new Sheet('Parent');
+    parent.root.ownerDocument = document;
+    parent.root.focus = () => { document.activeElement = parent.root; };
+    const field = new FakeElement('input');
+    field.focus = () => { if (!field.disabled) document.activeElement = field; };
+    parent.body.append(field);
+    flush();
+    for (const disabled of [false, true]) {
+      field.focus();
+      const child = new Sheet('Child');
+      document.activeElement = document.body;
+      flush();
+      field.disabled = disabled;
+      child.back();
+      flush();
+      assert.equal(document.activeElement, disabled ? parent.root : field);
+    }
+  } finally { closeAllSheets(); dom.restore(); }
 });

@@ -323,3 +323,21 @@ describe('fe-sweep-r3-track-04: tools-base regressions', () => {
     assert.ok(notesSheet.textContent.includes('imported_fn'), 'parent Notes sheet must show imported entry');
   });
 });
+
+it('preserves a stored alias when an invalid edit is submitted and permits Unicode labels', () => {
+  env = installMiniDom();
+  const notes = new NoteStore('rename-draft', [], { memoryOnly: true });
+  notes.setName(0x1000n, '元の名');
+  const app = {notes, symbols:{ nameAt:()=> '元の名', rename(){} }, viewer:{setSymbols(){}}};
+  showRename(app, 0x1000n);
+  const sheet = env.overlays.querySelector('.sheet'), input = sheet.querySelector('input');
+  const save = sheet.querySelectorAll('button').find(b => b.textContent === '決定');
+  for (const bad of ['  ', 'a'.repeat(257), 'Left\u202Eright', 'x\u0001y']) {
+    input.value = bad; save.click();
+    assert.equal(notes.nameOf(0x1000n), '元の名');
+    assert.equal(input.getAttribute('aria-invalid'), 'true');
+  }
+  input.value = '表示_更新'; save.click();
+  assert.equal(notes.nameOf(0x1000n), '表示_更新');
+  notes.dispose();
+});

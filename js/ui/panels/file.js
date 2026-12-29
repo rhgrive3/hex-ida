@@ -2,7 +2,9 @@ import { Sheet, el, list, groupRow, kvRow, tapRow, noteBox, para, toast } from "
 import { addrHex, sizeText } from "../../format.js";
 import { t, isJa, pick } from "../../i18n.js";
 import { productDescriptor } from "../../platform/product-descriptor.js";
+import { isUnmappedFileRegion } from "../../binary/region-lookup.js";
 import { functionCountLabel, functionScopeText, getCanonicalCounts } from "../canonical-counts.js";
+import { unknownResult } from "../unknown-result-display.js";
 import { metadataRow } from "./file-metadata.js";
 import { cocosEntry, cocosRow } from "./cocos2d.js";
 
@@ -80,14 +82,25 @@ export function showFileInfo(app) {
 
     /* 名前の情報 */
     const sym = app.symbols;
-    const symCount = counts.functions.symbolTable;
+    // PR #10239 (issue-bainary-L5-evidence-tab.test.mjs): a truncated
+    // table can yield usable names but no total, even after indexing ends.
+    const symCount = sym?.symbolTruth?.complete === false ? null : counts.functions.symbolTable;
     ul.append(groupRow(t("file.group.symbols")));
-    ul.append(kvRow(t("l5.counts.symbolTableFunctions"), symCount.toLocaleString()));
-    const fnCount = counts.functions.discovered;
+    // REG-RESULT-HARDENED: the compatibility counters default to zero.
+    // Positive counts during indexing represent progress, not final totals.
+    const countRow = (label, count, certainty, suffix = "") => {
+      const value = certainty === "confirmed" ? count.toLocaleString() + suffix
+        : count > 0 ? count.toLocaleString() + suffix + pick("（総件数は不明）", " (Total: Unknown)")
+        : unknownResult();
+      const row = kvRow(t(label), value);
+      row.dataset.certainty = certainty;
+      ul.append(row);
+    };
+    countRow("l5.counts.symbolTableFunctions", symCount, counts.functions.symbolTableCertainty);
     const stateLabel = functionCountLabel(counts.functions.countState, pick);
     const fnSuffix = (sym?.guessed ? pick("（推定）", " (inferred)") : "")
-      + (counts.functions.inProgress ? t("l5.counts.inProgressSuffix") : stateLabel ? ` · ${stateLabel}` : "");
-    ul.append(kvRow(t("l5.counts.discoveredFunctions"), fnCount.toLocaleString() + fnSuffix));
+      + (counts.functions.inProgress ? t("l5.counts.inProgressSuffix") : stateLabel && counts.functions.countState !== "partial" ? ` · ${stateLabel}` : "");
+    countRow("l5.counts.discoveredFunctions", counts.functions.discovered, counts.functions.certainty, fnSuffix);
     const scope = functionScopeText(counts.functions, pick);
     if (scope) {
       const li = el("li");
@@ -95,12 +108,10 @@ export function showFileInfo(app) {
       ul.append(li);
     }
     if (counts.functions.callGraph != null) {
-      ul.append(kvRow(
-        t("l5.counts.callGraphFunctions"),
-        counts.functions.callGraph.toLocaleString() + (counts.functions.callGraphInProgress ? t("l5.counts.inProgressSuffix") : ""),
-      ));
+      countRow("l5.counts.callGraphFunctions", counts.functions.callGraph, counts.functions.callGraphCertainty,
+        counts.functions.callGraphInProgress ? t("l5.counts.inProgressSuffix") : "");
     }
-    if (!symCount) {
+    if (counts.functions.symbolTableCertainty === "confirmed" && symCount === 0) {
       const li = el("li");
       li.append(el("span", "sub", t("functions.hintNoSymbols")));
       ul.append(li);
@@ -178,7 +189,7 @@ export function sectionHint(name) {
   return h ? pick(h[0], h[1]) : "";
 }
 
-export function showSections(app) {
+export function showSections(app, { openRegion = (region) => app.selectRegion(region) } = {}) {
   const info = app.store.get("fileInfo");
   if (!info) return;
   const sheet = new Sheet(t("sections.title"));
@@ -213,8 +224,20 @@ export function showSections(app) {
     for (const [group, rows] of grouped) {
       ul.append(groupRow(group));
       for (const region of rows) {
-        const disabled = !region || region.size === 0n;
-        const extra = [addrHex(region.vmAddr) + " – " + addrHex(region.vmAddr + region.size), sizeText(region.size)];
+        // REG-SECTION-DETAIL: the file length is zero for a real mapped
+        // BSS range. Display its declared VM length, but do not open fake bytes.
+        const disabled = region.zerofill === true || !(region.size > 0n);
+        const extra = [];
+        if (isUnmappedFileRegion(region)) {
+          extra.push(pick("ファイル位置", "File offset") + ": " + addrHex(region.fileOffset));
+        } else {
+          const span = region.zerofill && region.declaredSize > 0n ? region.declaredSize : region.size;
+          extra.push(addrHex(region.vmAddr) + " – " + addrHex(region.vmAddr + span));
+        }
+        extra.push(pick("ファイル", "File") + ": " + sizeText(region.size));
+        if (!isUnmappedFileRegion(region) && region.declaredSize != null && region.declaredSize !== region.size) {
+          extra.push(pick("メモリ", "VM") + ": " + sizeText(region.declaredSize));
+        }
         if (region.zerofill) extra.push(t("sections.zerofill"));
         if (region.truncated) extra.push(t("sections.truncated"));
         const hintText = sectionHint(region.section || region.name);
@@ -225,7 +248,7 @@ export function showSections(app) {
           tagClass: region.exec ? "exec" : "",
           right: current && current.id === region.id ? "✓" : "",
           disabled,
-          onTap: () => { sheet.close(); app.selectRegion(region); },
+          onTap: () => { sheet.close(); openRegion(region); },
         }));
       }
     }
@@ -236,7 +259,7 @@ export function showSections(app) {
     sub: pick("ファイルの先頭から末尾まで、そのままのバイト列", "every byte of the file, unstructured") +
       "\n0 – " + addrHex(info.size) + "  ·  " + sizeText(info.size),
     right: current && current.id === "raw" ? "✓" : "",
-    onTap: () => { sheet.close(); app.selectRegion(info.raw); },
+    onTap: () => { sheet.close(); openRegion(info.raw); },
   }));
 
   sheet.body.append(ul);

@@ -247,6 +247,7 @@ export function renderGraph(nodes, edges, opts) {
   const panZoom = attachPanZoom(wrap, svg, layout, {
     anchor: anchor ? layout.pos.get(anchor.id) || null : null,
     viewKey: o.viewKey != null ? String(o.viewKey) : null,
+    showReadEntry: !!o.instructions,
   });
   wrap.dispose = () => {
     delegationController?.abort();
@@ -277,7 +278,7 @@ function saveGraphView(key, view) {
 // REG-UI-FLOW-READ: 75% reduced 12.5px instructions to 9.4px.
 export const GRAPH_READABLE_SCALE = 1;
 
-function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null } = {}) {
+function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null, showReadEntry = false } = {}) {
   const MIN = 0.2, MAX = 3;
   let scale = 1;
   /* The wrapper's client size, read once when the graph is first shown and
@@ -460,6 +461,11 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null } = {}
     pctBtn,
     mk('＋', pick('拡大', 'Zoom in'), () => zoomTo(scale + 0.2)),
     mk(pick('全体', 'Fit'), pick('全体を画面に収める', 'Fit graph to view'), fit));
+  // Preserve the full overview on open; offer a named, one-tap reading mode
+  // rather than requiring users to discover that the percentage is clickable.
+  if (anchor && viewKey && showReadEntry) {
+    bar.append(mk(pick('入口を読む', 'Read entry'), pick('先頭ブロックを等倍で読む', 'Read the entry block at 100%'), showEntry));
+  }
   // REG-UI-FLOW-READ: keep the text at legible scale while showing where
   // the viewport sits in a large graph. The overview lives in the tool row,
   // so on a small screen it cannot cover an instruction or intercept a drag.

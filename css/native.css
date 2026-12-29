@@ -1236,6 +1236,9 @@ html.ai-docked .nt-ins-facts { display: none; }
 @media (max-width: 743.98px) { .nt-wrapped-lines > span { padding-left: 3ch; text-indent: -3ch; } }
 .nt-wrapped-lines > span + span { margin-top: 4px; }
 
+.menu.menu-wrap-labels { box-sizing: border-box; min-width: min(230px, calc(100% - 16px)); max-width: calc(100% - 16px); }
+.menu.menu-wrap-labels button { white-space: normal; overflow-wrap: anywhere; text-align: start; }
+
 /* 解析: a plain menu. The function's name sits on the group it applies to, and each row says one short line. */
 .sheet.nt-tools .list > li.grp:has(.nt-tools-name) { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
 .nt-tools-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--nt-label); }
@@ -1452,6 +1455,20 @@ html.ai-docked .nt-ins-facts { display: none; }
 .app .ui-about-build { margin: 0; padding: 0 14px 12px; color: var(--nt-label-2); font-size: 13px; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 
 @media (max-width: 743.98px) {
+  /* Long symbols are content, not a badge: give them their own line instead
+     of competing with the inspector group heading. */
+  .sheet.nt-tools .list > li.grp:has(.nt-tools-name) { display: grid; gap: 2px; }
+  .sheet.nt-tools .nt-tools-name { white-space: normal; overflow-wrap: anywhere; }
+
+  /* REG-NARROW-TOOLS: the native segmented control is a single clipped row.
+     Search needs all six modes visible, including the active one, without a swipe. */
+  .sheet .search-kind-controls > .chips:has(> .chip[aria-pressed]) {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+    flex: 1 1 100%; height: auto; min-width: 0; gap: 2px;
+  }
+  .sheet .search-kind-controls > .chips > .chip[aria-pressed] {
+    min-width: 0; height: auto; min-height: 36px; padding: 4px; white-space: normal; overflow-wrap: anywhere;
+  }
   /* REG-10194-SHEET: a multi-line title must contribute to the height of
      the header, with space for the grip and both history buttons. */
   .sheet .sheet-head {

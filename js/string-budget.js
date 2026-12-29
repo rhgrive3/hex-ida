@@ -313,19 +313,20 @@ export class CompactStringTable {
     return this.sliceRows(0, this.#length);
   }
 
-  search(needle, offset = 0, limit = 200) {
+  search(needle, offset = 0, limit = 200, fromRow = 0) {
+    if (!Number.isSafeInteger(fromRow) || fromRow < 0) throw new RangeError('invalid-string-row');
     const q = String(needle ?? '').trim().toLowerCase();
     const start = Math.max(0, Math.floor(offset));
     const lim = Math.max(0, Math.floor(limit));
     if (!q) {
-      const rows = this.sliceRows(start, start + lim);
-      return { rows, totalMatches: this.#length };
+      const rows = this.sliceRows(fromRow + start, fromRow + start + lim);
+      return { rows, totalMatches: Math.max(0, this.#length - fromRow) };
     }
     const rawNeedleBytes = TEXT_ENCODER.encode(q);
     const asciiFast = isAsciiBytes(rawNeedleBytes);
     const rows = [];
     let totalMatches = 0;
-    for (let i = 0; i < this.#length; i++) {
+    for (let i = fromRow; i < this.#length; i++) {
       let matched = false;
       if (asciiFast) {
         matched = asciiPoolIncludes(this.#pool, this.#textOffsets[i], this.#textLengths[i], rawNeedleBytes);
@@ -456,6 +457,7 @@ export async function scanStringBatch({
   table,
   cursor,
   priorGaps = null,
+  filteredPage = null,
   batchConfig,
   signal = null,
   epoch = 0,
@@ -475,6 +477,8 @@ export async function scanStringBatch({
   let requestedBytes = 0;
   let addedCount = 0;
   let processed = 0;
+  let searchedRows = table.length;
+  let matchesNeeded = filteredPage?.remaining;
   let retentionLimited = false;
   let stalled = false;
   // REG-INDEX-GAP (issue-bainary-L2-strings-continuation): a short A
@@ -686,6 +690,17 @@ export async function scanStringBatch({
     cursor.regionIndex += 1;
     cursor.byteOffset = 0;
     cursor.acceptedInRegion = 0;
+    // REG-STRING-FIRST-PAGE (tests/product-surface-canonical.test.mjs):
+    // after alpha and alphabet fill the page, leave the next region unread.
+    // Count only new rows using the same matcher as the published page.
+    if (filteredPage && cursor.regionIndex < targets.length && !budget.exhausted && table.length > searchedRows) {
+      matchesNeeded -= table.search(filteredPage.needle, 0, 0, searchedRows).totalMatches;
+      searchedRows = table.length;
+      if (matchesNeeded <= 0) {
+        budget.truncationReason = 'page-full';
+        break;
+      }
+    }
   }
 
   const skippedRegions = [];

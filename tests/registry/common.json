@@ -153,12 +153,7 @@
     {
       "path": "tests/apple-knowledge-x02.test.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: format 9 must retain its ABI stride",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/arch-invariants/ir-runtime-ownership.test.mjs",
@@ -218,12 +213,7 @@
     {
       "path": "tests/arm64-pauth-presentation-semantics.test.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: retaasppc: presentation category must cover canonical PAuth inventory",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/arm64-presentation-compat.mjs",
@@ -253,12 +243,7 @@
     {
       "path": "tests/audit-binary-loaders-fixes.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 3 - PE parseCHPELoadConfig rejects low VA (< imageBase) instead of aliasing it as an RVA",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/audit-discovery-evidence-fixes.test.mjs",
@@ -431,12 +416,7 @@
     {
       "path": "tests/audit-swarm-js-boundary.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 6 - EXPLICIT_UNSUPPORTED_ARM64_MNEMONICS omits mneg and smull and WASM general emitter handles both",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/audit-track-01-data-loss.test.mjs",
@@ -479,12 +459,7 @@
     {
       "path": "tests/audit-track-6.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 4 - [T6-P1-4] vendors.js: vendorInText avoids generic game string false positives while vendorOf keeps compatibility",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/audit-track-7.test.mjs",
@@ -554,12 +529,7 @@
     {
       "path": "tests/backend-open-race.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: backend must create legacy and platform workers",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/batch1-binary-regressions.test.mjs",
@@ -579,12 +549,7 @@
     {
       "path": "tests/battlecats-faithful-tu.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 4 - \u00a71.2 accepts uint128/int128/vector128 with FIXED_WIDTH_PRELUDE_COMMENT, rejects bare uint128 without leaking typedef, and hoists ",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/battlecats-legacy-return-hygiene.test.mjs",
@@ -604,12 +569,7 @@
     {
       "path": "tests/battlecats-zero-errors-closure.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - RC \\#1: bitwise ops wrap pointer and float operands while preserving string literals",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/battlecats-zero-errors-semantic.test.mjs",
@@ -657,12 +617,7 @@
     {
       "path": "tests/c2-c3-c5-c6-regressions.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/cache-consolidated-regressions.test.mjs",
@@ -797,12 +752,7 @@
     {
       "path": "tests/deep-audit-r11.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - classifies BRAAZ/BRABZ/BLRAAZ/BLRABZ across Rn = X7, X8, X16, X30",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r12.test.mjs",
@@ -822,32 +772,17 @@
     {
       "path": "tests/deep-audit-r15.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - R15-T03-1: arm64_ir_pipeline decodes 64-bit SDIV via SSA-IR instead of bailing to general fallback",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r16.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - R16-T03-1: rejects unallocated GPR Load/Store, PRFM variants, reg-offset bit14==0, and FP unprivileged",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r17.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - R17-T09-1: A4 cross-block NZCV elimination preserves __hex_nzcv for unfused intra-block consumers while still eliminating NZCV on",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r18.test.mjs",
@@ -857,22 +792,12 @@
     {
       "path": "tests/deep-audit-r19.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - R19-T05-1: huge SUB SP allocation saturates to 16 MiB instead of wrapping to __hex_stack_frame[0]",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r2-track-01.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 6 - R2-T1-4: js/userscript/loader.js cancels response.body in try/catch on non-200 status",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r2-track-02.test.mjs",
@@ -882,12 +807,7 @@
     {
       "path": "tests/deep-audit-r2-track-03.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 2 - R2-T3-2: probeAppleLanguageMetadata(image, objc) decodes arm64e chained rebase class/protocol pointers",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r2-track-04.test.mjs",
@@ -942,22 +862,12 @@
     {
       "path": "tests/deep-audit-r24.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - R24: consumed bare ADRP page base in x0 does not override double return (he-032-O2/O3)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r25.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r3-track-05.test.mjs",
@@ -997,12 +907,7 @@
     {
       "path": "tests/deep-audit-r5-group-b.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - R5-T05-1: TST with bitwise & preserves parentheses and 32-bit width",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r6-group-a.test.mjs",
@@ -1050,12 +955,7 @@
     {
       "path": "tests/deep-audit-track-03.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 3 - N3-3: parseMachO clears Thumb bit (bit 0) for 32-bit ARM LC_UNIXTHREAD entrypoint",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-track-04.test.mjs",
@@ -1100,12 +1000,7 @@
     {
       "path": "tests/deep-audit-wasm-10swarm.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 2 - WS-1: ARM64 general emitter \u2014 LDR reg SXTW, LDRSB Wt, SDIV INT32_MIN/-1, RORV, LSE LDSMAX, NEON MUL V17, SYSL",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/delta-session.mjs",
@@ -1503,6 +1398,14 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/debugger-scope.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
       "path": "tests/ui/workbench-columns.browser.mjs",
       "runner": "node-script",
       "lane": "browser",
@@ -1668,12 +1571,7 @@
     {
       "path": "tests/fe-sweep-r4-track-03.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 2 - R4-T3-01: repeated in-place pseudocode refreshes do not leak document capture pointerdown listeners",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/fe-sweep-r4-track-04.test.mjs",
@@ -1723,12 +1621,7 @@
     {
       "path": "tests/full-fix-track-10.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/full-fix-track-2.test.mjs",
@@ -1738,12 +1631,7 @@
     {
       "path": "tests/full-fix-track-3.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - [FF-T3-\\#1] TieredBvBackend providerEligible honors limits (exhaustiveMaxAssignments / exhaustiveMaxBvWidth) so narrow does not p",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/full-fix-track-4.test.mjs",
@@ -1881,22 +1769,12 @@
     {
       "path": "tests/ida-supremacy-completeness.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - wasmDecompileArm64Function: resolved libc call clears stale rawLossFlags bit 2 and reports complete",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/ida-supremacy-differential.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 3 - demoteAliasedStackSlots restores memory reads when wide sp stores overlap local_sp_* slots",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/ida-supremacy-dwarf-structs.test.mjs",
@@ -1906,32 +1784,17 @@
     {
       "path": "tests/ida-supremacy-expr-names.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 2 - tidyExpressions in reexecutable mode removes redundant casts while preserving ABI, standard C types, and (uint64)(uintptr_t)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/ida-supremacy-frame.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 4 - promotes compound sp -= / += adjustments and paren-free ((uintptr_t)sp + C) dereferences",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/ida-supremacy-helper-cap.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - postprocessWasmGeneralC: inlines small static helper (<= 64 insns) and caps huge helper (> 64 insns) to extern",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/ida-supremacy-structure.test.mjs",
@@ -5402,12 +5265,7 @@
     {
       "path": "tests/issue-9339-classic-source-containment.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - tests/issue-9339-classic-source-containment.test.mjs",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issue-9340-fixture-post-download-recheck.test.mjs",
@@ -5422,22 +5280,12 @@
     {
       "path": "tests/issue-9344-protected-import-meta-containment.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - tests/issue-9344-protected-import-meta-containment.test.mjs",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issue-9345-importscripts-root-relative.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - tests/issue-9345-importscripts-root-relative.test.mjs",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issue-9346-fixture-directory-swap.test.mjs",
@@ -5555,12 +5403,7 @@
     {
       "path": "tests/issue-9465-classic-source-stable-read.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - tests/issue-9465-classic-source-stable-read.test.mjs",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issue-9470-fixture-close-error-arbitration.test.mjs",
@@ -5806,12 +5649,7 @@
     {
       "path": "tests/issue-arm64-ldp-pair-offset.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issue-bainary-L2-strings-continuation.test.mjs",
@@ -5856,12 +5694,7 @@
     {
       "path": "tests/issue-bainary-test-10lane-audit.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issue-function-timeout-hard-watchdog.test.mjs",
@@ -5916,12 +5749,7 @@
     {
       "path": "tests/issues-173-255-540-542.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: The input did not match the regular expression /confirmedCompleteReplayable/. Input:",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issues-194-244.mjs",
@@ -5957,12 +5785,7 @@
     {
       "path": "tests/issues-300-349.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: The input did not match the regular expression /independentEvidenceGroups/. Input:",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issues-400-405.mjs",
@@ -6012,12 +5835,7 @@
     {
       "path": "tests/issues-496-519-520.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: The input did not match the regular expression /f\\.size > MAX_IL2CPP_METADATA_BYTES/. Input:",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issues-521-527.mjs",
@@ -6027,12 +5845,7 @@
     {
       "path": "tests/issues-526-537-538-539.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issues-526-954-955-958-959.mjs",
@@ -6042,42 +5855,22 @@
     {
       "path": "tests/issues-529-531-541-543-544-545-546.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: The input did not match the regular expression /instructionBytes\\(app\\)/. Input:",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issues-531-541-product-intelligence.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: symbol-ready path must start ObjC, Swift and global recognition",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issues-547-548-workspace-product.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "ReferenceError: Worker is not defined",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issues-549-561-562.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: The input did not match the regular expression /names:\\s*sorted\\.map\\(\\(x\\) => String\\(x\\.name \\?\\? ''\\)\\)/.",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issues-550-559.mjs",
@@ -6107,12 +5900,7 @@
     {
       "path": "tests/issues-925-926-932-935-948.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issues-939-953-sysv.mjs",
@@ -6152,22 +5940,12 @@
     {
       "path": "tests/issues-lowest-20-20260815.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issues-reopened-binary-80-112.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issues-reopened-explorer-structure-findings-2570-2576.mjs",
@@ -6202,12 +5980,7 @@
     {
       "path": "tests/legacy-value-sink-integrity.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: /* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/library-code.test.mjs",
@@ -7500,22 +7273,12 @@
     {
       "path": "tests/open-issues-analysis-wiring-20260830.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/open-issues-script-wiring-20260830.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/openjev-relay-cors.test.mjs",
@@ -7530,12 +7293,7 @@
     {
       "path": "tests/p2-p3-p4-pipeline-parity.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/p3-p4-dwarf-extract.test.mjs",
@@ -13126,12 +12884,7 @@
     {
       "path": "tests/phase7-new-issues-2369-2370.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - Issue \\#2369: call node recovers return pointer provenance from complete callee summary",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/phase7/abi/issue-8817-aapcs64-proven-fixed-prefix-retention.test.mjs",
@@ -17344,12 +17097,7 @@
     {
       "path": "tests/product-surface-canonical.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 3 - string query returns first page before scanning unrelated later regions and marks it partial",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/project-artifact-index-identity-strict.mjs",
@@ -17424,42 +17172,22 @@
     {
       "path": "tests/reopened-final-seven-contracts.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: The input did not match the regular expression /createChildTaskScope\\(routeSignal\\)/. Input:",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/reopened-program-capability-contract.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: The input did not match the regular expression /reference coverage unknown/. Input:",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/reopened-route-diff-contracts.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: The input did not match the regular expression /onRoute: \\(route, routeContext = \\{\\}\\) =>/. Input:",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/review-923-shard-01.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 9 - P1-S07-007/P2-S07-001/P2-S07-003/P2-S07-013: ToolRegistry concurrent signal isolation, neighborhood scope, and cycle safety",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/review-923-shard-02.test.mjs",
@@ -17484,12 +17212,7 @@
     {
       "path": "tests/review-923-shard-06.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 13 - P2-S15-004 & P1-S15-023: Win64 conservative args unique indices, >8B padded return, non-string entry reg",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/review-923-shard-07.test.mjs",
@@ -17499,12 +17222,7 @@
     {
       "path": "tests/review-923-shard-08.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 12 - P1-S10-009: routeIntent matches Japanese SOV prompts",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/review-923-shard-09.test.mjs",
@@ -17524,12 +17242,7 @@
     {
       "path": "tests/review-fix-track-1.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 3 - P1-S11-001: stale in-flight refresh() cannot revive Admin after call() timeout",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/review-fix-track-10.test.mjs",
@@ -17554,12 +17267,7 @@
     {
       "path": "tests/review-fix-track-5.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 6 - P1-S03-002: plain OP.SEL (sel/csel/fcsel/undefined) still folds to min/max when pattern matches",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/review-fix-track-6.test.mjs",
@@ -19097,12 +18805,7 @@
     {
       "path": "tests/test-diff-features-auto-perf.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: groupByFeature on 60k strings took 633ms (expected < 500ms)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/test-lazy-tools-panels-boundary.mjs",
@@ -19208,12 +18911,7 @@
     {
       "path": "tests/v6-auto-beginner-e2e.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 2 - onBinaryReady has +0 ms synchronous overhead and enforces 4-case matrix, binaryKey & lazy hexdb",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/v6-auto-contracts.test.mjs",
@@ -19293,12 +18991,7 @@
     {
       "path": "tests/v6-reactive-explorer-and-pseudocode-ux.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 5 - Track 2: renderPseudocodeTab awaits analysisBaseSymbolsReady, cleans up abort listener, and renders localized emptyState without ",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/v6-real-binary-parity.test.mjs",
@@ -19333,12 +19026,7 @@
     {
       "path": "tests/v6-track06-til-hub.test.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/v6-track07-dirty-cone-recovery.test.mjs",
@@ -19348,12 +19036,7 @@
     {
       "path": "tests/v6-track08-sig-slice-deobf.test.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "FAIL: Value Slicing: Intra-SSA, Cross-Func inner branchFactor/edge_budget, & ARM64 dstPort kill",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/v6-track09-hexdb-budgets.test.mjs",
@@ -19383,22 +19066,12 @@
     {
       "path": "tests/w-port-regressions.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/w12-w13-selective-port.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wasm-abi-scanner.test.mjs",
@@ -19418,12 +19091,7 @@
     {
       "path": "tests/wasm-c2-c3-c5-perfection.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wasm-callgraph-metrics.test.mjs",
@@ -19438,12 +19106,7 @@
     {
       "path": "tests/wasm-func-fingerprint.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 5 - randomized instruction streams maintain 100% bit-exact WASM === JS parity",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wasm-hexsig-unification.test.mjs",
@@ -19488,12 +19151,7 @@
     {
       "path": "tests/wasm-phase10-ida-structure-full-parity.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wasm-phase11-ida-webs-full-parity.test.mjs",
@@ -19523,32 +19181,17 @@
     {
       "path": "tests/wasm-phase6-ida-structure-parity.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wasm-phase7-ida-expr-parity.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wasm-phase8-ida-stages-parity.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wasm-phase9-ida-expr-full-parity.test.mjs",
@@ -19563,12 +19206,7 @@
     {
       "path": "tests/wasm-refine-metrics.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wasm-rmw-scanner.test.mjs",
@@ -19633,12 +19271,7 @@
     {
       "path": "tests/wave1-track-3.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 4 - W1-T3-4: ccmp fails closed and findCompare stops at NZCV clobbers",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wave1-track-4.test.mjs",
@@ -19648,12 +19281,7 @@
     {
       "path": "tests/wave1-track-5.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 3 - W1-T5-3: compileGoal reflects ENTITY_EXTRA entityGoal, entityTerms, and expects into query.goal",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wave1-track-6.test.mjs",
@@ -19698,12 +19326,7 @@
     {
       "path": "tests/wave2-area-e.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 8 - [E-8 P2] recognizeClamp excludes non-clamp min(x, max(x, y)) and uses sameExpr",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wave2-area-f.test.mjs",
@@ -19748,12 +19371,7 @@
     {
       "path": "tests/wave2-full-c.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 4 - 4. [P2] admitBoundedProposalState rejects oversized Map and Set in O(1) and charges per element",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wave2-full-d.test.mjs",
@@ -19778,12 +19396,7 @@
     {
       "path": "tests/wave2-full-h.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - [W2-H-1a][P1] JVM iinc is stack-neutral and does not shift stackFacts before invokespecial <init>",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wave2-full-i.test.mjs",
@@ -19970,6 +19583,11 @@
       "path": "tests/audit-t05-loaders.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/x86-64-analysis-completion.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full"
     },
     {
       "path": "tests/audit-track-07-managed-sandbox.test.mjs",

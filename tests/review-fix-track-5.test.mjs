@@ -183,7 +183,7 @@ test('P1-S03-002: OP.SEL with inc/inv/neg/cinc/cinv/cneg preserves arithmetic/bi
   }
 });
 
-test('P1-S03-002: plain OP.SEL (sel/csel/fcsel/undefined) still folds to min/max when pattern matches', () => {
+test('P1-S03-002: only plain integer OP.SEL folds to min/max when pattern matches', () => {
   for (const sub of ['sel', 'csel', 'fcsel', undefined]) {
     const a1 = arg(1, 'x0', 64);
     const a2 = arg(2, 'x1', 64);
@@ -202,6 +202,13 @@ test('P1-S03-002: plain OP.SEL (sel/csel/fcsel/undefined) still folds to min/max
     const ir = makeIr([a1, a2], [flags, maxOut, minOut], [cmpI, maxI, minI]);
     const ctx = makeCtx(ir);
 
+    // N5-11: FCSEL cannot use an integer min/max idiom. Preserve the
+    // selected arms and the original condition for both comparisons.
+    if (sub === 'fcsel') {
+      assert.equal(renderValue(maxOut, ctx), '((int64_t)a1 > (int64_t)a2 ? a1 : a2)');
+      assert.equal(renderValue(minOut, ctx), '((int64_t)a1 < (int64_t)a2 ? a1 : a2)');
+      continue;
+    }
     assert.equal(renderValue(maxOut, ctx), 'max(a1, a2)', `sub=${String(sub)} gt should fold to max`);
     assert.equal(renderValue(minOut, ctx), 'min(a1, a2)', `sub=${String(sub)} lt should fold to min`);
   }

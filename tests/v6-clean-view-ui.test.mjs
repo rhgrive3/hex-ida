@@ -31,10 +31,12 @@ assert.ok(
   toolsSrc.includes('formatCleanViewLines(out.lines'),
   'showDecompiler must call formatCleanViewLines(out.lines, ...)',
 );
-assert.ok(
-  toolsSrc.includes('getActiveDecompiledText'),
-  'showDecompiler copy button must copy the active view text (Clean View or raw)',
-);
+// 8c83ae630 separated the displayed lines from standard Copy. As in
+// tests/ui/pseudocode-light-view.test.mjs, hidden declarations must survive.
+const sheet = toolsSrc.slice(toolsSrc.indexOf('export async function showDecompiler('), toolsSrc.indexOf('export async function showCfg('));
+assert.match(sheet, /button\(t\('btn\.copy'\), 'chip', \(\) => copyText\(decompiledText\(out\),/,
+  'standard Copy must use the original pseudocode in either view');
+assert.match(sheet, /prepareLines\(getCleanLines\(\)\)/, 'Clean View must still render formatted lines');
 
 // 3. Verify js/ui/v6-workbench-bridge.js Clean View wiring and imports
 const bridgeSrc = fs.readFileSync(bridgePath, 'utf8');

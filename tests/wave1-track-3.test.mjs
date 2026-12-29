@@ -145,8 +145,8 @@ test('W1-T3-3: emitLoop + emitRange emits fallthrough break; for conditional bac
     `conditional backedge latch falling through to loop exit must emit break; after continue;\ngot:\n${text}`);
 });
 
-test('W1-T3-4: ccmp fails closed and findCompare stops at NZCV clobbers', () => {
-  // 1. ccmp w0, #5, #4, gt depends on prior condition + fallback #nzcv -> must fail closed (clobbersNzcv)
+test('W1-T3-4: conditional compares preserve fallback flags and findCompare stops at NZCV clobbers', () => {
+  // 1. ccmp w0, #5, #4, gt uses the prior condition and sets Z via fallback #4 when GT is false.
   const { model: ccmpModel, rowOfAddress: r1, addrOfRow: a1 } = makeModel([
     { mn: 'cmp', ops: 'w1, #0x2a' },
     { mn: 'ccmp', ops: 'w0, #5, #4, gt' },
@@ -158,12 +158,20 @@ test('W1-T3-4: ccmp fails closed and findCompare stops at NZCV clobbers', () => 
   ]);
   const ccmpText = decompiledText(decompileLegacy(ccmpModel, { rowOfAddress: r1, addrOfRow: a1 }));
   const ccmpIfLines = ccmpText.split("\n").filter((l) => /^\s*if\s*\(/.test(l)).join("\n");
-  assert.doesNotMatch(ccmpIfLines, /\(int32\)\(a1\)\s*[!=]=\s*5/,
-    `ccmp must not drop prior condition and fallback #nzcv; got:\n${ccmpText}`);
-  assert.doesNotMatch(ccmpIfLines, /0x2A/,
-    `ccmp must not leak prior cmp across itself; got:\n${ccmpText}`);
-  assert.match(ccmpIfLines, /flag_(?:eq|ne)/,
-    `ccmp must fail closed to flag_eq/flag_ne; got:\n${ccmpText}`);
+  assert.equal(ccmpIfLines.trim(), 'if ((((int32)(a2) <= (int32)(0x2A)) || ((int32)(a1) == 5))) goto loc_1010;');
+  // W1-T3-4: without a producer for GT, neither comparison alone suffices.
+  const missing = makeModel([
+    { mn:'ccmp', ops:'w0, #5, #4, gt' },
+    { mn:'b.eq', ops:'#0x100c' },
+    { mn:'mov', ops:'w0, #1' },
+    { mn:'ret', ops:'' },
+  ]);
+  const unresolved = decompiledText(decompileLegacy(missing.model, {
+    rowOfAddress:missing.rowOfAddress, addrOfRow:missing.addrOfRow,
+  })).split('\n').filter(line => /^\s*if\s*\(/.test(line)).join('\n');
+  assert.doesNotMatch(unresolved, /\(int32\)\(a1\)\s*[!=]=\s*5/);
+  assert.doesNotMatch(unresolved, /0x2A/);
+  assert.match(unresolved, /flag_(?:eq|ne)/);
 
   // 2. NZCV-clobbering instructions between cmp and b.eq must prevent stale cmp reuse
   const clobberCases = [
@@ -195,6 +203,11 @@ test('W1-T3-4: ccmp fails closed and findCompare stops at NZCV clobbers', () => 
     ]);
     const text = decompiledText(decompileLegacy(model, { rowOfAddress, addrOfRow }));
     const ifLines = text.split("\n").filter((l) => /^\s*if\s*\(/.test(l)).join("\n");
+    if (clobber.mn === 'ccmn') {
+      // Fallback #0 clears Z. EQ requires both NE and a zero sum.
+      assert.equal(ifLines.trim(), 'if (((a1 != 0x2A) && ((a3 + 1) == 0))) goto loc_1014;');
+      continue;
+    }
     assert.doesNotMatch(ifLines, /0x2A/,
       `${clobber.mn} must clobber NZCV and not let stale cmp x0, #0x2a leak into branch; got:\n${text}`);
     assert.match(ifLines, /flag_(?:eq|ne)/,

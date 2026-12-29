@@ -680,7 +680,7 @@ export function buildClassContext(cls, goal, categoryOf, classStringHits, vendor
     selectors,
     strings: cxx ? 0 : ((classStringHits && classStringHits.get(cls.name)) || 0),
     vendor,
-    vendorConflict: vendorConflicts(goal?.id, vendor),
+    vendorConflict: vendorConflicts(goal?.id, vendor, goal?.text),
     peripheralPurposeScope: isPeripheralOwner(cls.name),
   };
 }

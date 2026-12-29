@@ -287,17 +287,17 @@
       "targets": {
         "battlecats": {
           "timing": {
-            "loaderMsMedian": 6116.685,
+            "loaderMsMedian": 631.33,
             "loaderMsSamples": [
-              6155.441,
-              6116.685,
-              6082.073
+              727.088,
+              631.33,
+              495.326
             ]
           },
           "work": {
-            "rangeReads": 15,
-            "totalRequestedBytes": 2883600,
-            "largestSingleRead": 524288
+            "rangeReads": 7,
+            "totalRequestedBytes": 5226892,
+            "largestSingleRead": 2015232
           },
           "identity": {
             "bytes": 28153072,
@@ -306,27 +306,27 @@
             "sourceBacked": true,
             "sections": 55,
             "imports": 3079,
-            "importSites": 25660,
+            "importSites": 46259,
             "functionSeeds": 102852,
             "symbols": 3119,
-            "exports": 496,
+            "exports": 992,
             "auditErrors": 0,
             "auditWarnings": 0
           }
         },
         "TsumTsum": {
           "timing": {
-            "loaderMsMedian": 3969.698,
+            "loaderMsMedian": 1112.765,
             "loaderMsSamples": [
-              4015.292,
-              3969.698,
-              3756.105
+              1132.696,
+              1112.765,
+              839.515
             ]
           },
           "work": {
-            "rangeReads": 13,
-            "totalRequestedBytes": 1835024,
-            "largestSingleRead": 262144
+            "rangeReads": 11,
+            "totalRequestedBytes": 10512448,
+            "largestSingleRead": 2097152
           },
           "identity": {
             "bytes": 46402912,
@@ -334,28 +334,28 @@
             "arch": "arm64",
             "sourceBacked": true,
             "sections": 57,
-            "imports": 3189,
-            "importSites": 3941,
-            "functionSeeds": 152488,
+            "imports": 2843,
+            "importSites": 54120,
+            "functionSeeds": 153492,
             "symbols": 0,
-            "exports": 0,
+            "exports": 6,
             "auditErrors": 0,
             "auditWarnings": 0
           }
         },
         "YWP": {
           "timing": {
-            "loaderMsMedian": 3011.629,
+            "loaderMsMedian": 823.967,
             "loaderMsSamples": [
-              2859.493,
-              3011.629,
-              3112.78
+              823.967,
+              846.46,
+              816.741
             ]
           },
           "work": {
-            "rangeReads": 9,
-            "totalRequestedBytes": 786448,
-            "largestSingleRead": 131072
+            "rangeReads": 10,
+            "totalRequestedBytes": 10172916,
+            "largestSingleRead": 2097152
           },
           "identity": {
             "bytes": 63455952,
@@ -363,11 +363,11 @@
             "arch": "arm64",
             "sourceBacked": true,
             "sections": 51,
-            "imports": 2841,
-            "importSites": 0,
-            "functionSeeds": 246932,
+            "imports": 2908,
+            "importSites": 93863,
+            "functionSeeds": 293794,
             "symbols": 2946,
-            "exports": 105,
+            "exports": 210,
             "auditErrors": 0,
             "auditWarnings": 0
           }
