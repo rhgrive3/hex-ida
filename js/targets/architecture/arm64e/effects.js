@@ -1,3 +1,4 @@
+import { mnemonicOf, effectOperands as operandList } from './operands.js';
 import {
   createBitVectorValue,
   createIntrinsicEffectSummary,
@@ -116,28 +117,6 @@ const ARM64E_POINTER_AUTHENTICATION_MNEMONICS = Object.freeze([
   ...Object.keys(ENHANCED_RETURN_IMMEDIATE),
   ...Object.keys(ENHANCED_RETURN_REGISTER),
 ]);
-
-function mnemonicOf(decoded) {
-  const raw = typeof decoded?.mnemonic === 'string' ? decoded.mnemonic : typeof decoded?.opcode === 'string' ? decoded.opcode : null;
-  return raw ? raw.trim().toLowerCase() : '';
-}
-
-function splitOperands(text) {
-  return String(text || '').split(',').map((part) => part.trim()).filter(Boolean);
-}
-
-function operandList(decoded) {
-  // Structured ARM64 decoders use `operands` when they publish a canonical
-  // operand array, while the shared A64 path commonly carries the parsed
-  // representation in `ops`. Prefer a non-empty canonical array, but do not
-  // discard a structured `ops` array merely because an adapter supplied an
-  // empty `operands` placeholder.
-  if (Array.isArray(decoded?.operands) && decoded.operands.length > 0) return decoded.operands;
-  if (Array.isArray(decoded?.ops)) return decoded.ops;
-  if (Array.isArray(decoded?.operands)) return decoded.operands;
-  if (typeof decoded?.operands === 'string') return splitOperands(decoded.operands);
-  return splitOperands(decoded?.opStr ?? decoded?.op_str ?? decoded?.operandString ?? decoded?.args);
-}
 
 function operandRegisterId(operand) {
   if (operand == null) return null;

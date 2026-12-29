@@ -1,21 +1,13 @@
 // ARM64 C++ Multiple-Inheritance & Virtual-Inheritance Thunk Pattern Adapter (§12.2).
 // INV-005: Lives under js/targets/architecture/arm64/, ZERO imports from js/targets/abi/.
 
+import { readU32LE } from '../../../core/byte-view.js';
+import { arm64CodeBytes, signExtend } from './adapter-common.js';
+
 const THUNK_KIND_NON_VIRTUAL = 1;
 const THUNK_KIND_VIRTUAL = 2;
 const THUNK_KIND_VIRTUAL_MIXED = 3;
 const THUNK_KIND_COVARIANT = 4;
-
-function readU32(bytes, off) {
-  return (
-    (bytes[off] | (bytes[off + 1] << 8) | (bytes[off + 2] << 16) | (bytes[off + 3] << 24)) >>> 0
-  );
-}
-
-function signExtend(val, bits) {
-  const shift = 32 - bits;
-  return (val << shift) >> shift;
-}
 
 function isPacOrBtiHint(w) {
   // PACIASP (0xD503233F), PACIBSP (0xD503237F), BTI c/j/jc (0xD503241F..0xD50324FF), NOP (0xD503201F)
@@ -98,14 +90,14 @@ function decodeAddX0Reg(w, expectedRm) {
  * Returns HexThunkRecord-compatible object or null.
  */
 export function matchArm64CxxThunk(codeBytes, funcVa = 0n) {
-  const bytes = codeBytes instanceof Uint8Array ? codeBytes : new Uint8Array(codeBytes || 0);
+  const bytes = arm64CodeBytes(codeBytes);
   if (bytes.length < 8) return null;
 
   const baseVa = BigInt(funcVa);
   const words = [];
   const maxWords = Math.min(10, Math.floor(bytes.length / 4));
   for (let i = 0; i < maxWords; i++) {
-    words.push(readU32(bytes, i * 4));
+    words.push(readU32LE(bytes, i * 4));
   }
 
   let idx = 0;

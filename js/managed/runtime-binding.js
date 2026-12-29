@@ -1,3 +1,4 @@
+import { nonEmpty as required } from '../core/validation.js';
 import { deepFreeze, stableDigest } from '../core/identity/index.js';
 import { RUNTIME_AUTHORITY_SCHEMA, createRuntimeAuthorityBinding, isValidatedRuntimeProfileSupport, validateRuntimeObservation } from '../runtime/authority.js';
 
@@ -17,13 +18,6 @@ export const MANAGED_RUNTIME_REQUIRED_CAPABILITIES = Object.freeze([
   'backtrace', 'cancel', 'connect', 'disconnect', 'modules', 'pause',
   'readMemory', 'readRegisters', 'resume', 'stepInto', 'threads',
 ]);
-
-function required(value, code) {
-  if (typeof value !== 'string') throw new TypeError(code);
-  const text = value.trim();
-  if (!text) throw new TypeError(code);
-  return text;
-}
 
 function boundedCount(value, fallback, max, code) {
   const n = value == null ? fallback : value;

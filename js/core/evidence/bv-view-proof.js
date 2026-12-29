@@ -4,14 +4,13 @@
  * Results concern an expression under the SAME symbolic inputs, never its
  * reachability, C rendering, an ISA instruction, or an entire function.
  */
-import { stableStringify, lossyTypeWitness, deepFreeze } from '../identity/index.js';
+import { deepFreeze, typedValueKey as typed } from '../identity/index.js';
 import { snapshotContractData } from '../identity/structured.js';
 
 export const BV_VIEW_PROOF_RULE = 'typed-bv-view-congruence';
 export const BV_VIEW_PROOF_VERSION = '1.1.0';
 const LIMITS = Object.freeze({ maxNodes: 4096, maxDepth: 48, maxBytes: 1048576, allowBigInt: true });
 const EXTRA = new Set(['source', 'phase8Proof', 'phase8ValueId']);
-const typed = value => stableStringify([value, lossyTypeWitness(value)]);
 class Unhandled extends Error {}
 function requireThat(condition, reason) { if (!condition) throw new Unhandled(reason); }
 function fields(node, allowed) {

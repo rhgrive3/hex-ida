@@ -1,11 +1,10 @@
 /** Bounded snapshots from the ACTUAL before/after Phase8 projection. This
  * producer proposes relations; the independent proof checker does not run here.
  */
-import { deepFreeze, stableDigest, stableStringify, lossyTypeWitness } from '../../core/identity/index.js';
+import { deepFreeze, stableDigest, lossyTypeWitness, typedValueKey as typed } from '../../core/identity/index.js';
 import { snapshotContractData } from '../../core/identity/structured.js';
 export const SCOPED_TRANSFORM_CAPTURE_SCHEMA = 'phase8-transform-capture/v1';
 const MAX_STATEMENTS = 128;
-const typed = value => stableStringify([value, lossyTypeWitness(value)]);
 const copy = value => snapshotContractData(value, { allowBigInt: true, maxNodes: 4096, maxBytes: 262144 });
 function slots(result) {
   if ((result.semanticAst?.conditions?.length ?? 0) > 2048) throw new TypeError('condition-capture-budget');

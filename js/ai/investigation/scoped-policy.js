@@ -1,11 +1,10 @@
 /** Deterministic, read-only planning. A cost estimate never grants authority,
  * executes a tool, discharges a proposition, or changes the existing job.
  */
-import { stableDigest, lossyTypeWitness, deepFreeze } from '../../core/identity/index.js';
+import { deepFreeze, typedValueDigest as digest } from '../../core/identity/index.js';
 import { recordFields, snapshotContractData, exactString, exactInteger, stringSet, compareIdentity, contractFail } from '../../core/identity/structured.js';
 const COST_KEYS = Object.freeze(['workUnits', 'bytesRead', 'residentBytes', 'toolCalls']);
 const CAPS = Object.freeze({ workUnits: 10000000, bytesRead: 1073741824, residentBytes: 1073741824, toolCalls: 128 });
-const digest = value => stableDigest({ value, typed: lossyTypeWitness(value) });
 const percentile = (values, q) => { const sorted = [...values].sort((a, b) => a - b); return sorted[Math.max(0, Math.ceil(sorted.length * q) - 1)]; };
 function costs(value, prefix) {
   recordFields(value, COST_KEYS, `${prefix}-fields`);

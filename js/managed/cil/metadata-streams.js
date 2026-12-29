@@ -1,7 +1,7 @@
+import { fail } from '../../core/validation.js';
 // ECMA-335 II.24.2.1–2. Do not let malformed redundant headers choose an authority.
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const align4 = n => Math.ceil(n / 4) * 4;
-function fail(code) { throw new TypeError(code); }
 export function readCilMetadataStreams(bytes, offset, size) {
   if (!(bytes instanceof Uint8Array) || !Number.isSafeInteger(offset) || !Number.isSafeInteger(size)
       || offset < 0 || size < 20 || offset > bytes.length - size) fail('cil-metadata-root-out-of-bounds');

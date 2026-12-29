@@ -69,10 +69,10 @@ function validatePageSnapshotBatchArguments(args) {
   assertBatchKeys(args, ['selectors', 'includeHtml', 'htmlSelector', 'maxNodes', 'maxHtmlChars']);
   if (args.selectors != null) {
     if (!Array.isArray(args.selectors) || args.selectors.length > 16) throw new TypeError('selectors must contain at most 16 items.');
-    for (const selector of args.selectors) assertBatchString(selector, 'selector', BATCH_SELECTOR);
+    for (const selector of args.selectors) assertBatchPattern(selector, 'selector', BATCH_SELECTOR);
   }
   if (args.includeHtml != null && typeof args.includeHtml !== 'boolean') throw new TypeError('includeHtml must be boolean.');
-  if (args.htmlSelector != null) assertBatchString(args.htmlSelector, 'htmlSelector', BATCH_SELECTOR);
+  if (args.htmlSelector != null) assertBatchPattern(args.htmlSelector, 'htmlSelector', BATCH_SELECTOR);
   assertBatchFinite(args.maxNodes, 'maxNodes');
   assertBatchFinite(args.maxHtmlChars, 'maxHtmlChars');
 }
@@ -105,10 +105,6 @@ function assertBatchObject(value) {
 function assertBatchKeys(value, allowed) {
   const expected = new Set(allowed);
   if (Object.keys(value).some((key) => !expected.has(key))) throw new TypeError('Batch target arguments contain an unknown field.');
-}
-
-function assertBatchString(value, name, pattern) {
-  if (typeof value !== 'string' || !pattern.test(value.trim())) throw new TypeError(`${name} has an invalid value.`);
 }
 
 function assertBatchPattern(value, name, pattern) {

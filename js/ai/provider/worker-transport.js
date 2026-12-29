@@ -15,30 +15,29 @@ export function isJsonRequest(request) {
 export function byteLength(value) { return new TextEncoder().encode(typeof value === 'string' ? value : JSON.stringify(value)).byteLength; }
 export function boundedText(value, max) { return typeof value === 'string' ? value.slice(0, max) : ''; }
 
+function bodyReadAbortError() {
+  const error = new Error('Body read aborted.');
+  error.name = 'AbortError';
+  return error;
+}
+
 export async function readLimitedText(request, limit = MAX_REQUEST_BYTES, { signal = null } = {}) {
   const announced = Number(request.headers.get('content-length') || 0);
   if (Number.isFinite(announced) && announced > limit) throw new HttpError(413, 'request_too_large', 'The analysis request is too large.');
   if (!request.body) throw new HttpError(400, 'missing_body', 'A JSON request body is required.');
   if (signal?.aborted) {
-    const err = new Error('Body read aborted.');
-    err.name = 'AbortError';
-    throw err;
+    throw bodyReadAbortError();
   }
   const reader = request.body.getReader(), chunks = []; let size = 0;
   // T03-4b: propagate abort signals into streaming body reads so disconnected
   // or timed-out requests cancel immediately instead of hanging in reader.read().
+  const cancelOnAbort = () => reader.cancel().catch((cancelErr) => console.debug('[body-read] cancel on abort', cancelErr?.message || cancelErr));
   let onAbort = null;
-  let abortReject = null;
   const aborted = signal && typeof signal.addEventListener === 'function'
     ? new Promise((_resolve, reject) => {
-      abortReject = () => {
-        const err = new Error('Body read aborted.');
-        err.name = 'AbortError';
-        reject(err);
-      };
       onAbort = () => {
-        abortReject();
-        void reader.cancel().catch((cancelErr) => console.debug('[body-read] cancel on abort', cancelErr?.message || cancelErr));
+        reject(bodyReadAbortError());
+        void cancelOnAbort();
       };
       signal.addEventListener('abort', onAbort, { once: true });
     })
@@ -47,17 +46,12 @@ export async function readLimitedText(request, limit = MAX_REQUEST_BYTES, { sign
   try {
     while (true) {
       if (signal?.aborted) {
-        const err = new Error('Body read aborted.');
-        err.name = 'AbortError';
-        await reader.cancel().catch((cancelErr) => console.debug('[body-read] cancel on abort', cancelErr?.message || cancelErr));
+        const err = bodyReadAbortError();
+        await cancelOnAbort();
         throw err;
       }
       const { done, value } = await (aborted ? Promise.race([reader.read(), aborted]) : reader.read());
-      if (signal?.aborted) {
-        const err = new Error('Body read aborted.');
-        err.name = 'AbortError';
-        throw err;
-      }
+      if (signal?.aborted) throw bodyReadAbortError();
       if (done) break;
       size += value.byteLength;
       if (size > limit) { await reader.cancel().catch((cancelErr) => console.debug('[body-read] cancel on limit', cancelErr?.message || cancelErr)); throw new HttpError(413, 'request_too_large', 'The analysis request is too large.'); }
@@ -187,6 +181,25 @@ export async function acquireDistributedQuota(request, env, sessionId, auth = nu
     return { response: jsonError(503, 'quota_unavailable', 'AI quota enforcement is temporarily unavailable; requests are blocked fail-closed.'), lease: null };
   }
 }
+// Stream completion, cancellation and the request's finally block can each
+// trigger cleanup. Release the lease at most once, even across concurrent calls.
+export function startUpstreamRequest(request, quota, timeoutMessage) {
+  let quotaReleased = false;
+  const upstreamAbort = new AbortController();
+  const timeout = setTimeout(() => upstreamAbort.abort(new Error(timeoutMessage)), REQUEST_TIMEOUT_MS);
+  const abortOnDisconnect = () => upstreamAbort.abort(new Error('Client disconnected.'));
+  request.signal.addEventListener('abort', abortOnDisconnect, { once: true });
+  if (request.signal.aborted) abortOnDisconnect();
+  async function cleanup() {
+    clearTimeout(timeout);
+    request.signal.removeEventListener('abort', abortOnDisconnect);
+    if (quotaReleased) return;
+    quotaReleased = true;
+    await releaseDistributedQuota(quota.lease);
+  }
+  return { upstreamAbort, cleanup };
+}
+
 export async function releaseDistributedQuota(lease) { if (!lease?.stub || !lease.token) return; try { await boundedRpc(lease.stub.release(lease.token), 'release', lease.env); } catch (error) { console.error('[ai-quota] release failed', { message: error?.message || String(error) }); } }
 function hasQuotaMetadata(details) {
   if (!Array.isArray(details)) return false;

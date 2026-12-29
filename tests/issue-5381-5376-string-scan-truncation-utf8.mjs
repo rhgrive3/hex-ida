@@ -25,10 +25,15 @@ const context = vm.createContext({
 context.self = context;
 context.globalThis = context;
 context.self.postMessage = () => {};
-context.importScripts = () => {};
-for (const file of ['js/macho.js', 'js/words.js', 'js/worker-budget.js', 'js/worker-legacy.js']) {
-  vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), context, { filename: file });
-}
+// Load the same classic dependencies as the worker, including the wide scan
+// that follows a narrow match when the result limit has not been reached.
+context.importScripts = (...scripts) => {
+  for (const script of scripts) {
+    const filename = path.join(root, 'js', script);
+    vm.runInContext(fs.readFileSync(filename, 'utf8'), context, { filename });
+  }
+};
+context.importScripts('worker-legacy.js');
 
 function scan(bytes) {
   context.__bytes = bytes;

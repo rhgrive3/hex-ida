@@ -1,5 +1,5 @@
 /** Lower/upper set bounds. Candidates never become feasible members by ranking. */
-import { createEntityId, deepFreeze, stableStringify, lossyTypeWitness } from '../identity/index.js';
+import { createEntityId, deepFreeze, sameIdentityData } from '../identity/index.js';
 import { assertQualifiedJudgment } from './scoped.js';
 import { assertWorldScope, assertAssumptionSet } from '../identity/world.js';
 import { snapshotContractData, recordFields, exactString, exactEnum, stringSet, compareIdentity, contractFail } from '../identity/structured.js';
@@ -7,7 +7,6 @@ import { snapshotContractData, recordFields, exactString, exactEnum, stringSet, 
 export const SET_ENVELOPE_SCHEMA = 'set-envelope/v1';
 const ENVELOPES = new WeakSet();
 const ADMISSIONS = new WeakMap();
-const sameValue = (a, b) => stableStringify(a) === stableStringify(b) && stableStringify(lossyTypeWitness(a)) === stableStringify(lossyTypeWitness(b));
 
 function members(input, code, cap) {
   if (!Array.isArray(input) || input.length > cap) contractFail(code);
@@ -16,7 +15,7 @@ function members(input, code, cap) {
     recordFields(item, ['id', 'value', 'evidenceIds'], `${code}-fields`);
     const id = exactString(item.id, `${code}-id`);
     const normalized = { id, value: item.value ?? null, evidenceIds: stringSet(item.evidenceIds ?? [], `${code}-evidence`) };
-    if (out.has(id) && !sameValue(out.get(id).value, normalized.value)) contractFail(`${code}-identity-conflict`);
+    if (out.has(id) && !sameIdentityData(out.get(id).value, normalized.value)) contractFail(`${code}-identity-conflict`);
     if (out.has(id)) normalized.evidenceIds = stringSet([...out.get(id).evidenceIds, ...normalized.evidenceIds]);
     out.set(id, normalized);
   }
@@ -63,7 +62,7 @@ export function createSetEnvelope(value, { world, maxMembers = 8192 } = {}) {
   // (for example 1n and '1') appear exact.
   const valuesById = new Map();
   for (const item of [...lower, ...(upperKind === 'finite' ? upper.members : []), ...rankedCandidates.map((candidate) => candidate.item)]) {
-    if (valuesById.has(item.id) && !sameValue(valuesById.get(item.id), item.value)) contractFail('set-member-identity-conflict');
+    if (valuesById.has(item.id) && !sameIdentityData(valuesById.get(item.id), item.value)) contractFail('set-member-identity-conflict');
     valuesById.set(item.id, item.value);
   }
   recordFields(input.closure, ['status', 'certificate', 'frontier'], 'set-closure-fields');
@@ -105,7 +104,7 @@ export function refineSetEnvelope(previous, additional, { world, closure = null,
     const right = new Map(additional.upper.members.map((item) => [item.id, item]));
     upper = {
       kind: 'finite', members: previous.upper.members.filter((item) => right.has(item.id)).map((item) => {
-        if (!sameValue(item.value, right.get(item.id).value)) contractFail('set-refinement-identity-conflict');
+        if (!sameIdentityData(item.value, right.get(item.id).value)) contractFail('set-refinement-identity-conflict');
         return { ...item, evidenceIds: stringSet([...item.evidenceIds, ...right.get(item.id).evidenceIds]) };
       }), evidenceIds: stringSet([...previous.upper.evidenceIds, ...additional.upper.evidenceIds]),
     };
@@ -116,7 +115,7 @@ export function refineSetEnvelope(previous, additional, { world, closure = null,
   for (const candidate of [...previous.rankedCandidates, ...additional.rankedCandidates]) {
     const key = `${candidate.item.id.length}:${candidate.item.id}${candidate.source}`;
     const old = candidateMap.get(key);
-    if (old && !sameValue(old.item.value, candidate.item.value)) contractFail('set-refinement-identity-conflict');
+    if (old && !sameIdentityData(old.item.value, candidate.item.value)) contractFail('set-refinement-identity-conflict');
     if (!old || (candidate.score ?? -1) > (old.score ?? -1)) candidateMap.set(key, candidate);
   }
   // A prior closure receipt need not certify the new intersection. Reopen unless
@@ -154,7 +153,7 @@ export function qualifySetEnvelope(envelope, { world, assumptions, upperJudgment
     return judgment.world === world.id && judgment.assumptions === assumptions.id && judgment.subject === envelope.id
       && judgment.quantifier === quantifier && precisions.includes(judgment.precision)
       && judgment.obligations.length === 0 && judgment.executionStatus === 'completed'
-      && sameValue(judgment.value, setBoundProposition(envelope, kind, memberId));
+      && sameIdentityData(judgment.value, setBoundProposition(envelope, kind, memberId));
   };
   const upperAdmitted = envelope.upper.kind === 'top' || verify(upperJudgment, 'sound-upper-bound', null, 'all-admitted-executions', ['exact', 'sound-overapprox']);
   const admittedMembers = new Set();

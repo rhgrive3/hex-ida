@@ -41,6 +41,29 @@ export const PHASE8_CONTRACT_VERSION = 8;
 // producer before its renderer cannot observe an uninitialized cyclic export.
 export const MAX_EXPRESSION_CONSUMER_WITNESSES = 4096;
 
+// Missing pass budgets and exceptions from a cancellation predicate fail closed.
+export function passAborted(budget) {
+  try { return typeof budget.shouldAbort === 'function' && budget.shouldAbort() === true; }
+  catch { return true; }
+}
+
+// The transaction boundary accepts an absent budget.
+export function transactionAborted(budget) {
+  return budget != null && passAborted(budget);
+}
+
+// History retention has a hard ceiling even when a caller requests more.
+export function capHistoryLimit(value, maximum) {
+  return Number.isSafeInteger(value) && value >= 0 ? Math.min(value, maximum) : maximum;
+}
+
+export function passLimits(defaults, budget) {
+  return Object.fromEntries(Object.entries(defaults).map(([k, def]) => {
+    const v = budget?.limits?.[k];
+    return [k, typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : def];
+  }));
+}
+
 /**
  * Ordered pipeline stages. Order here is the dependency order Phase 8 accepts;
  * it is a declared contract rather than the incidental order of an array

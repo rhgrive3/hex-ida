@@ -1,3 +1,5 @@
+import { deepFreeze, normalizeTimestamp } from '../run-values.js';
+import { isPlainRecord } from '../../plain-record.js';
 export const DEV_EVENT_TYPE = Object.freeze({
   WORKER_REGISTERED: 'worker.registered',
   WORKER_STARTED: 'worker.started',
@@ -128,19 +130,4 @@ function normalizeEvent(event) {
     observedAt: normalizeTimestamp(event.observedAt || new Date().toISOString()),
   });
 }
-function normalizeTimestamp(value) {
-  const text = String(value);
-  if (!Number.isFinite(Date.parse(text))) throw new TypeError(`Invalid timestamp: ${value}`);
-  return text;
-}
-function isPlainRecord(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
 function clonePlain(value) { return JSON.parse(JSON.stringify(value)); }
-function deepFreeze(value) {
-  if (!value || typeof value !== 'object' || Object.isFrozen(value)) return value;
-  for (const child of Object.values(value)) deepFreeze(child);
-  return Object.freeze(value);
-}

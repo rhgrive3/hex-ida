@@ -8,179 +8,19 @@
  * proof.
  */
 
-import { stableDigest } from '../../core/identity/index.js';
-import {
-  EXPR_KIND,
-  SORT_KIND,
-  BV_UNARY_OP,
-  BV_BINARY_OP,
-  BV_COMPARE_OP,
-  BOOL_CONNECTIVE_OP,
-  CAST_OP,
-  isBoolSort,
-  isBvSort,
-} from '../expr/kinds.js';
+import { EXPR_KIND, SORT_KIND, isBoolSort, isBvSort } from '../expr/kinds.js';
+import { childExpressions, sameSortExact, validateExprNode } from './query-analysis.js';
 import { evaluateExpr, EVAL_STATUS } from '../expr/evaluate.js';
-import { ownDataEntries } from '../expr/data-boundary.js';
-import {
-  QUERY_METADATA_MAX_DEPTH,
-  QUERY_METADATA_MAX_NODES,
-  validateVerificationQuery,
-} from '../verify/query.js';
+import { validateVerificationQuery } from '../verify/query.js';
+import { snapshotCanonicalQuery } from './query-snapshot.js';
 import { PROOF_AUTHORITY, SolverBackend } from './backend.js';
-import { effectivePositiveSafeInteger, requirePositiveSafeInteger } from './limits.js';
+import { effectivePositiveSafeInteger, monotonicNow, requirePositiveSafeInteger } from './limits.js';
 import { validateExactModelBindings } from './model-boundary.js';
 import { SOLVER_STATUS, createSolverResult } from './result.js';
 import { SolverSession } from './session.js';
 
 export const EXHAUSTIVE_BACKEND_ID = 'hex-exhaustive-bv';
 export const EXHAUSTIVE_BACKEND_VERSION = '1.0.0';
-
-function monotonicNow() {
-  return typeof globalThis.performance?.now === 'function' ? globalThis.performance.now() : Date.now();
-}
-
-function scaledSnapshotBudget(value, multiplier, extra) {
-  const ceiling = Number.MAX_SAFE_INTEGER;
-  return value > Math.floor((ceiling - extra) / multiplier)
-    ? ceiling
-    : value * multiplier + extra;
-}
-
-function snapshotCanonicalQuery(query, maxExprNodes) {
-  const maxNodes = scaledSnapshotBudget(maxExprNodes, 8, QUERY_METADATA_MAX_NODES + 64);
-  const maxEdges = scaledSnapshotBudget(maxExprNodes, 16, QUERY_METADATA_MAX_NODES * 4 + 256);
-  const maxDepth = scaledSnapshotBudget(maxExprNodes, 1, QUERY_METADATA_MAX_DEPTH + 16);
-  const cloneContainer = value => Array.isArray(value)
-    ? []
-    : Object.create(Object.getPrototypeOf(value) === null ? null : Object.prototype);
-  const root = cloneContainer(query);
-  const copies = new WeakMap([[query, root]]);
-  const pending = [{ source: query, target: root, depth: 0 }];
-  let nodeCount = 1;
-  let edgeCount = 0;
-
-  while (pending.length) {
-    const frame = pending.pop();
-    if (frame.depth > maxDepth) throw new RangeError('solver-query-snapshot-budget-exceeded');
-    const entries = ownDataEntries(frame.source, Math.max(0, maxEdges - edgeCount));
-    edgeCount += entries.length;
-    if (edgeCount > maxEdges) throw new RangeError('solver-query-snapshot-budget-exceeded');
-
-    for (const [key, value] of entries) {
-      let snapshot = value;
-      if (value && typeof value === 'object') {
-        snapshot = copies.get(value);
-        if (!snapshot) {
-          if (nodeCount >= maxNodes) throw new RangeError('solver-query-snapshot-budget-exceeded');
-          const depth = frame.depth + 1;
-          if (depth > maxDepth) throw new RangeError('solver-query-snapshot-budget-exceeded');
-          snapshot = cloneContainer(value);
-          copies.set(value, snapshot);
-          nodeCount++;
-          pending.push({ source: value, target: snapshot, depth });
-        }
-      }
-      Object.defineProperty(frame.target, key, {
-        value: snapshot,
-        enumerable: true,
-        configurable: true,
-        writable: true,
-      });
-    }
-  }
-  return root;
-}
-
-function childExpressions(expr) {
-  if (!expr || typeof expr !== 'object') return [];
-  switch (expr.kind) {
-    case EXPR_KIND.UNARY: return [expr.arg];
-    case EXPR_KIND.BINARY:
-    case EXPR_KIND.COMPARE: return [expr.left, expr.right];
-    case EXPR_KIND.CONNECTIVE: return Array.isArray(expr.args) ? expr.args : [];
-    case EXPR_KIND.ITE: return [expr.cond, expr.thenExpr, expr.elseExpr];
-    case EXPR_KIND.EXTRACT:
-    case EXPR_KIND.CAST: return [expr.arg];
-    case EXPR_KIND.CONCAT: return [expr.left, expr.right];
-    default: return [];
-  }
-}
-
-const EXPR_KIND_SET = new Set(Object.values(EXPR_KIND));
-const BV_UNARY_OP_SET = new Set(Object.values(BV_UNARY_OP));
-const BV_BINARY_OP_SET = new Set(Object.values(BV_BINARY_OP));
-const BV_COMPARE_OP_SET = new Set(Object.values(BV_COMPARE_OP));
-const BOOL_CONNECTIVE_OP_SET = new Set(Object.values(BOOL_CONNECTIVE_OP));
-const BINARY_CONNECTIVE_OPS = new Set([BOOL_CONNECTIVE_OP.IMPLIES, BOOL_CONNECTIVE_OP.EQ, BOOL_CONNECTIVE_OP.NE]);
-const CAST_OP_SET = new Set(Object.values(CAST_OP));
-const EXT_CAST_OPS = new Set([CAST_OP.ZEXT, CAST_OP.SEXT]);
-
-function sameSortExact(a, b) {
-  if (a === b) return true;
-  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
-  if (a.kind !== b.kind) return false;
-  if (a.kind === SORT_KIND.BV && a.width !== b.width) return false;
-  const expectedKeys = a.kind === SORT_KIND.BV ? 2 : 1;
-  if (Object.keys(a).length === expectedKeys && Object.keys(b).length === expectedKeys) return true;
-  return stableDigest(a) === stableDigest(b);
-}
-
-function sameBvSort(left, right) {
-  return isBvSort(left?.sort) && isBvSort(right?.sort) && left.sort.width === right.sort.width;
-}
-
-function validateExprNode(expr) {
-  if (!expr || typeof expr !== 'object' || !EXPR_KIND_SET.has(expr.kind)) return 'unsupported-expression-kind';
-  if (!isBoolSort(expr.sort) && !isBvSort(expr.sort)) return 'invalid-expression-sort';
-  switch (expr.kind) {
-    case EXPR_KIND.CONST:
-      if (isBoolSort(expr.sort) && typeof expr.value !== 'boolean') return 'invalid-bool-constant';
-      if (isBvSort(expr.sort)) {
-        if (typeof expr.value !== 'bigint') return 'invalid-bv-constant';
-        if (expr.value < 0n || expr.value >= 1n << BigInt(expr.sort.width)) return 'non-canonical-bv-constant';
-      }
-      return null;
-    case EXPR_KIND.FRESH_SYMBOL:
-      return typeof expr.name === 'string' && expr.name && typeof (expr.symbolId || expr.name) === 'string' ? null : 'malformed-symbol';
-    case EXPR_KIND.UNKNOWN_SEMANTIC:
-      return `unknown-semantic:${expr.reason || 'unspecified'}`;
-    case EXPR_KIND.UNARY:
-      return BV_UNARY_OP_SET.has(expr.op) && sameBvSort(expr, expr.arg) ? null : 'invalid-unary-expression';
-    case EXPR_KIND.BINARY:
-      return BV_BINARY_OP_SET.has(expr.op) && sameBvSort(expr.left, expr.right) && sameBvSort(expr, expr.left)
-        ? null : 'invalid-binary-expression';
-    case EXPR_KIND.COMPARE:
-      return BV_COMPARE_OP_SET.has(expr.op) && isBoolSort(expr.sort) && sameBvSort(expr.left, expr.right)
-        ? null : 'invalid-compare-expression';
-    case EXPR_KIND.CONNECTIVE: {
-      if (!BOOL_CONNECTIVE_OP_SET.has(expr.op) || !isBoolSort(expr.sort) || !Array.isArray(expr.args)) return 'invalid-connective-expression';
-      if (expr.args.length === 0 || (expr.op === BOOL_CONNECTIVE_OP.NOT && expr.args.length !== 1) ||
-          (BINARY_CONNECTIVE_OPS.has(expr.op) && expr.args.length !== 2)) return 'invalid-connective-arity';
-      return null;
-    }
-    case EXPR_KIND.ITE:
-      return isBoolSort(expr.cond?.sort) && expr.thenExpr?.sort?.kind === expr.elseExpr?.sort?.kind &&
-        ((isBoolSort(expr.thenExpr?.sort) && isBoolSort(expr.sort)) ||
-          (isBvSort(expr.thenExpr?.sort) && isBvSort(expr.sort) && expr.thenExpr.sort.width === expr.elseExpr.sort.width && expr.sort.width === expr.thenExpr.sort.width))
-        ? null : 'invalid-ite-expression';
-    case EXPR_KIND.EXTRACT:
-      return isBvSort(expr.arg?.sort) && Number.isSafeInteger(expr.high) && Number.isSafeInteger(expr.low) &&
-        expr.low >= 0 && expr.high >= expr.low && expr.high < expr.arg.sort.width && isBvSort(expr.sort) &&
-        expr.sort.width === expr.high - expr.low + 1 ? null : 'invalid-extract-expression';
-    case EXPR_KIND.CONCAT:
-      return isBvSort(expr.left?.sort) && isBvSort(expr.right?.sort) && isBvSort(expr.sort) &&
-        expr.sort.width === expr.left.sort.width + expr.right.sort.width ? null : 'invalid-concat-expression';
-    case EXPR_KIND.CAST:
-      return CAST_OP_SET.has(expr.op) && isBvSort(expr.arg?.sort) && isBvSort(expr.sort) &&
-        Number.isSafeInteger(expr.targetWidth) && expr.sort.width === expr.targetWidth &&
-        ((expr.op === CAST_OP.TRUNC && expr.targetWidth < expr.arg.sort.width) ||
-          (EXT_CAST_OPS.has(expr.op) && expr.targetWidth > expr.arg.sort.width))
-        ? null : 'invalid-cast-expression';
-    default:
-      return 'unsupported-expression-kind';
-  }
-}
 
 export function collectSymbols(expressions, { maxExprNodes = 100000, maxExprDepth = 1024 } = {}) {
   requirePositiveSafeInteger(maxExprNodes, 'maxExprNodes');
@@ -212,7 +52,7 @@ export function collectSymbols(expressions, { maxExprNodes = 100000, maxExprDept
         nodeCount++;
         if (nodeCount > maxExprNodes) { limitExceeded = true; break; }
         if (isBvSort(frame.expr.sort)) maxBvWidth = Math.max(maxBvWidth, frame.expr.sort.width);
-        unsupportedReason = validateExprNode(frame.expr);
+        unsupportedReason = validateExprNode(frame.expr, true);
         if (unsupportedReason) break;
         if (frame.expr.kind === EXPR_KIND.FRESH_SYMBOL) {
           const key = String(frame.expr.symbolId || frame.expr.name || '');

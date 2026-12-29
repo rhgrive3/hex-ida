@@ -1,3 +1,5 @@
+import { memoryInteger as forwardingBigInt } from './integer.js';
+import { fail, positiveInteger } from '../../core/validation.js';
 import {
   deepFreeze,
   stableDigest,
@@ -28,17 +30,12 @@ import {
 import { snapshotIdIdentity } from './contract.js';
 import { isCanonicalSemanticIrProducerArtifact } from '../ir/index.js';
 
-function fail(code) { throw new TypeError(code); }
 function assertNotAborted(options) {
   if (options?.signal?.aborted) {
     const error = new Error('memory-ssa-query-cancelled');
     error.name = 'AbortError';
     throw error;
   }
-}
-function positiveInteger(value, code) {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) fail(code);
-  return value;
 }
 function validId(value, code) {
   if (typeof value !== 'string') fail(code);
@@ -308,22 +305,6 @@ export function canonicalMemoryForwardingContextForLoad(fact, load, context = {}
     consumerId: context.consumerId,
     purpose: context.purpose,
   });
-}
-
-function forwardingBigInt(value) {
-  if (value == null) return null;
-  try {
-    if (typeof value === 'bigint') return value;
-    if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
-    const text = String(value).trim();
-    if (!/^[+-]?(?:0x[0-9a-f]+|[0-9]+)$/i.test(text)) return null;
-    const negative = text.startsWith('-');
-    const body = negative || text.startsWith('+') ? text.slice(1) : text;
-    const magnitude = BigInt(body);
-    return negative ? -magnitude : magnitude;
-  } catch {
-    return null;
-  }
 }
 
 function forwardingPositiveInteger(value, code) {

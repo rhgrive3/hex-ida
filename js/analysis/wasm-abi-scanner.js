@@ -3,6 +3,7 @@
  * WASM-accelerated via `hex_infer_arm64_abi_v2` (with v1 `hex_infer_arm64_abi`
  * compatibility fallback) and 1:1 parity JS fallback.
  */
+import { toU8 } from './common/scanner-input.js';
 import { tryEnsureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { isRetiredEngine, withScannerScratch } from '../core/wasm-scratch.js';
@@ -91,13 +92,6 @@ export function decodeAbiCompleteness(code) {
     return COMPLETENESS_BY_CODE[code];
   }
   return ABI_V2_COMPLETENESS.UNKNOWN;
-}
-
-function toU8(bytes) {
-  if (bytes instanceof Uint8Array) return bytes;
-  if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
-  return null;
 }
 
 function isArm64Arch(arch) {

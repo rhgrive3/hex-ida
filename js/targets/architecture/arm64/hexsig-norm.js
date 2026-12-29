@@ -2,6 +2,9 @@
 // 100% bit-for-bit parity with cpp/src/analysis/hexsig_engine.cpp `normalize_arm64_slice`.
 // INV-005: Lives under js/targets/architecture/arm64/, ZERO imports from js/targets/abi/.
 
+import { readU32LE } from '../../../core/byte-view.js';
+import { arm64CodeBytes } from './adapter-common.js';
+
 const ARCH_ID_ARM64 = 1; // HEX_SIG_ARCH_ARM64
 const PATTERN_LEN = 32;
 
@@ -15,12 +18,6 @@ const TOK_BR_UNCOND = 0x5003;
 const TOK_CALL = 0x5004;
 const TOK_RET = 0x5005;
 const TOK_SELECT = 0x6001;
-
-function readU32(bytes, off) {
-  return (
-    (bytes[off] | (bytes[off + 1] << 8) | (bytes[off + 2] << 16) | (bytes[off + 3] << 24)) >>> 0
-  );
-}
 
 function writeU32(bytes, off, w) {
   bytes[off] = w & 0xff;
@@ -36,7 +33,7 @@ function writeU32(bytes, off, w) {
  * - Masks ADR/ADRP, B/BL, B.cond, CBZ/CBNZ, TBZ/TBNZ, and LDR literal displacement bits
  */
 export function normalizeArm64Prologue(codeBytes, opts = {}) {
-  const bytes = codeBytes instanceof Uint8Array ? codeBytes : new Uint8Array(codeBytes || 0);
+  const bytes = arm64CodeBytes(codeBytes);
   const maxBytes = Math.min(PATTERN_LEN, opts.maxBytes ?? PATTERN_LEN);
   const avail = bytes.length & ~3;
   const normLen = Math.min(avail, maxBytes & ~3);
@@ -46,7 +43,7 @@ export function normalizeArm64Prologue(codeBytes, opts = {}) {
   let adrpRegMask = opts.adrpRegMask ?? 0;
 
   for (let off = 0; off < normLen; off += 4) {
-    const w = readU32(bytes, off);
+    const w = readU32LE(bytes, off);
     let m = 0xffffffff;
 
     if ((w & 0x1f000000) === 0x10000000) {
@@ -154,7 +151,7 @@ export function normalizeArm64Prologue(codeBytes, opts = {}) {
   let cBrCall = 0;
 
   for (let i = 0; i < totalWords; i++) {
-    const w = readU32(bytes, i * 4);
+    const w = readU32LE(bytes, i * 4);
     if (((w & 0xfffff01f) >>> 0) === 0xd503201f) continue; // NOP/PAC/BTI
 
     if (w === 0xd65f03c0) {

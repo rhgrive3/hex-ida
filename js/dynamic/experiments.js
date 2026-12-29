@@ -1,3 +1,4 @@
+import { exactIntegerOrNull as strictMachineInteger } from '../core/validation.js';
 import { asAddress, boundedInteger, DebugAdapterError } from '../debug/adapter.js';
 
 const I32_MIN = -2147483648n, I32_MAX = 2147483647n, U32_MAX = 0xffffffffn;
@@ -25,13 +26,6 @@ function executionBound(value, fallback, max, name) {
   const n = value == null ? fallback : numericPrimitive(value, name);
   if (!Number.isSafeInteger(n) || n < 1 || n > max) throw new DebugAdapterError('invalid-number', `${name} must be an integer in 1..${max}`);
   return n;
-}
-
-function strictMachineInteger(value) {
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
-  if (typeof value !== 'string' || value.trim() === '') return null;
-  try { return BigInt(value.trim()); } catch { return null; }
 }
 
 export function validateCanonicalArguments(argumentsList) {

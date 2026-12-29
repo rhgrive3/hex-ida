@@ -4,34 +4,23 @@
 // be called directly with incomplete metadata, so version- and owner-dependent
 // rules report unsupported evidence instead of guessing.
 
-const ACC_PUBLIC = 0x0001;
-const ACC_PRIVATE = 0x0002;
-const ACC_PROTECTED = 0x0004;
-const ACC_STATIC = 0x0008;
-const ACC_FINAL = 0x0010;
+import {
+  ACC_PUBLIC, ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, ACC_FINAL, ACC_INTERFACE, ACC_ABSTRACT,
+  knownMajor, hasSingleVisibility,
+} from './access-flags.js';
+
 const ACC_SYNCHRONIZED = 0x0020;
 const ACC_BRIDGE = 0x0040;
 const ACC_VARARGS = 0x0080;
 const ACC_NATIVE = 0x0100;
-const ACC_INTERFACE = 0x0200;
-const ACC_ABSTRACT = 0x0400;
 const ACC_STRICT = 0x0800;
 
-const VISIBILITY = ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED;
 const ABSTRACT_FORBIDDEN = ACC_PRIVATE | ACC_STATIC | ACC_FINAL | ACC_SYNCHRONIZED | ACC_NATIVE;
 const INTERFACE_FORBIDDEN = ACC_PROTECTED | ACC_FINAL | ACC_SYNCHRONIZED | ACC_NATIVE;
 const INIT_FORBIDDEN = ACC_STATIC | ACC_FINAL | ACC_SYNCHRONIZED | ACC_BRIDGE | ACC_NATIVE | ACC_ABSTRACT;
 
-function knownMajor(value) {
-  return Number.isSafeInteger(value) && value >= 0 ? value : null;
-}
 function strictAssigned(majorVersion) {
   return majorVersion != null && majorVersion >= 46 && majorVersion <= 60;
-}
-
-function hasSingleVisibility(flags) {
-  const visibility = flags & VISIBILITY;
-  return visibility === 0 || visibility === ACC_PUBLIC || visibility === ACC_PRIVATE || visibility === ACC_PROTECTED;
 }
 
 /**

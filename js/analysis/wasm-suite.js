@@ -3,6 +3,7 @@
  * Provides direct exports for every engine plus `runWasmStructuralAnalysis`
  * for whole-binary / call-graph structural scans.
  */
+import { toU8 as toU8OrNull } from './common/scanner-input.js';
 import { autoRoleCounts } from './auto-scan-merge.js';
 import { scanArm64RmwFields } from './wasm-rmw-scanner.js';
 import { scanVtables, mergeVtableRuns } from './wasm-vtable-scanner.js';
@@ -25,7 +26,7 @@ import {
 } from './wasm-objc-swift-scanner.js';
 import { autoIndices, CALL_GRAPH_NODE_LIMIT } from './auto-structure-wasm.js';
 import { runAutoBatch, requireAutoBatch, autoWasmRequired } from '../core/wasm-auto-batch.js';
-import { linkWasmStructuralHints as linkStructuralHints, normalizeFunctions, setXrefFallbackObserver } from './wasm-xref-linker.js';
+import { linkWasmStructuralHints as linkStructuralHints, normalizeFunctions, setXrefFallbackObserver, toBigIntOrNull } from './wasm-xref-linker.js';
 import { resolveStrippedCxxRtti } from './cxx/stripped-rtti-resolver.js';
 import { resolveVtableRefOwners } from './cxx/vtable-ref-resolver.js';
 import { resolveStrippedObjcMethods } from './apple/objc-method-resolver.js';
@@ -91,19 +92,6 @@ const MAX_SAFE_BI = 9007199254740991n;
 const U32_SCALE = 4294967296;
 const MAX_SAFE_HI = 0x1fffff; // 2^53 - 1 => hi <= 0x1fffff
 const CALLEE_LIMIT = 200;
-
-function toBigIntOrNull(v) {
-  if (typeof v === 'bigint') return v;
-  if (typeof v === 'number') {
-    return Number.isSafeInteger(v) ? BigInt(v) : null;
-  }
-  if (typeof v === 'string') {
-    const s = v.trim();
-    if (!s) return null;
-    try { return BigInt(s); } catch { return null; }
-  }
-  return null;
-}
 
 /**
  * Append freshly-created const-table records from `scanConstTables` into `agg`
@@ -1750,15 +1738,6 @@ function align8(n) {
   return (n + 7) & ~7;
 }
 
-function toU8OrNull(bytes) {
-  if (bytes instanceof Uint8Array) return bytes;
-  if (ArrayBuffer.isView(bytes)) {
-    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  }
-  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
-  return null;
-}
-
 function normalizeHelperEntries(helperTable) {
   const out = [];
   if (!helperTable) return out;
@@ -1841,7 +1820,7 @@ function normalizeModeEnum(mode) {
   return HEX_FIELD_VERIFY_MODE.ANY;
 }
 
-function makeUnavailableFieldVerifyResult(reason = 'wasm-unavailable') {
+export function makeUnavailableFieldVerifyResult(reason = 'wasm-unavailable') {
   return {
     verified: false,
     getter: false,

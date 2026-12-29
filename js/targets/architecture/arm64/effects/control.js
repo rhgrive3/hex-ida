@@ -6,6 +6,7 @@ import {
   canonicalArm64InstructionAddress,
   immediateOf,
   instructionBits,
+  strictInteger as strictTargetInteger,
 } from './common.js';
 import { arm64DecodedEncodingWord } from '../encoding-word.js';
 import { decorateArm64BtypeEffects } from './btype.js';
@@ -67,18 +68,6 @@ function directBranchDisplacementBits(mnemonic) {
 
 const MIN_SIGNED_ADDRESS_64 = -(1n << 63n);
 const MAX_UNSIGNED_ADDRESS_64 = (1n << 64n) - 1n;
-
-function strictTargetInteger(value) {
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'number' && Number.isSafeInteger(value)) return BigInt(value);
-  if (typeof value === 'string') {
-    const text = value.trim();
-    if (/^-?(?:0x[0-9a-f]+|\d+)$/i.test(text)) {
-      try { return text.startsWith('-') ? -BigInt(text.slice(1)) : BigInt(text); } catch { return null; }
-    }
-  }
-  return null;
-}
 
 function canonicalAbsoluteTarget64(value) {
   const target = strictTargetInteger(value);

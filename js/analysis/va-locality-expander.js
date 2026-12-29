@@ -1,4 +1,5 @@
 // @ts-check
+import { toNonNegativeBigInt as toBigIntAddr } from '../core/address.js';
 /**
  * Generic VA-Locality Core Function Expander for Thin Wrapper Symbols.
  *
@@ -17,22 +18,6 @@ const THIN_WRAPPER_MAX_CALLEES = 4;
 const MIN_CORE_FUNC_BYTES = 512;
 const MAX_NEIGHBORS_TO_SCAN = 1024;
 const MAX_UNRELATED_NAMED_CROSSINGS = 2;
-
-function toBigIntAddr(v) {
-  if (typeof v === 'bigint') return v >= 0n ? v : null;
-  if (typeof v === 'number') return Number.isSafeInteger(v) && v >= 0 ? BigInt(v) : null;
-  if (typeof v === 'string') {
-    const s = v.trim();
-    if (!s) return null;
-    try {
-      const b = BigInt(s);
-      return b >= 0n ? b : null;
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
 
 function ensureSortedBigInts(arr) {
   let sorted = true;

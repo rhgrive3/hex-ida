@@ -2,6 +2,7 @@
  * Track 3: ARM64 function structural SimHash fingerprinting & fast similarity
  * matching engine (WASM-accelerated with bit-exact BigInt JS fallback).
  */
+import { toU8 } from './common/scanner-input.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
@@ -13,13 +14,6 @@ const DEFAULT_DB_CHUNK = 65536; // 65536 * 8B = 512 KiB per WASM chunk (+ <=512 
 const FNV64_OFFSET_BASIS = 0xcbf29ce484222325n;
 const FNV64_PRIME = 0x100000001b3n;
 const MASK64 = 0xffffffffffffffffn;
-
-function toU8(bytes) {
-  if (bytes instanceof Uint8Array) return bytes;
-  if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
-  return null;
-}
 
 function isArm64Arch(arch) {
   if (arch == null || arch === '') return true;

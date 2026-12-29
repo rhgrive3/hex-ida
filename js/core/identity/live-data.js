@@ -601,3 +601,23 @@ function captureIrData(roots, shouldAbort, immutable, graph = false, data = null
   normalizationChecks.set(observation, normalizationCurrent);
   return observation;
 }
+
+// Keep a separate cache per writer. Only immutable lists can be reused.
+export function createWriteListCombiner() {
+  const combinedWriteListCache = new WeakMap();
+  return function combinedWriteList(first, second) {
+    if (!second || second.length === 0) return first;
+    if (!first || first.length === 0) return second;
+    if (!Object.isFrozen(first) || !Object.isFrozen(second)) {
+      return Object.freeze([...first, ...second]);
+    }
+    let bySecond = combinedWriteListCache.get(first);
+    if (!bySecond) combinedWriteListCache.set(first, bySecond = new WeakMap());
+    let combined = bySecond.get(second);
+    if (!combined) {
+      combined = Object.freeze([...first, ...second]);
+      bySecond.set(second, combined);
+    }
+    return combined;
+  };
+}

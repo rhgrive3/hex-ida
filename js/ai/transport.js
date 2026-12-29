@@ -1,4 +1,4 @@
-import { AIError } from './schema.js';
+import { AIError, aiInterruptionError } from './schema.js';
 
 const DEFAULT_TIMEOUT_MS = 30000;
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -12,7 +12,7 @@ export async function requestJSON(url, body, {
 } = {}) {
   if (typeof fetchImpl !== 'function') throw new AIError('provider_error', 'Fetch is unavailable.');
   const external = normalizeExternalSignal(signal);
-  if (external?.initiallyAborted) throw externalAbortError(readExternalAbortReason(external.source));
+  if (external?.initiallyAborted) throw aiInterruptionError(readExternalAbortReason(external.source));
   const responseLimit = normalizeLimit(maxResponseBytes);
   const timeoutDelay = normalizeTimeout(timeoutMs);
   const controller = new AbortController();
@@ -47,7 +47,7 @@ export async function requestJSON(url, body, {
     }
     timeout = setTimeout(() => controller.abort('timeout'), timeoutDelay);
     if (controller.signal.aborted) {
-      throw externalAborted ? externalAbortError(externalAbortReason) : new AIError('cancelled', 'AI investigation was cancelled.');
+      throw externalAborted ? aiInterruptionError(externalAbortReason) : new AIError('cancelled', 'AI investigation was cancelled.');
     }
     const requestHeaders = new Headers({ 'content-type': 'application/json', accept: 'application/json' });
     if (headers) new Headers(headers).forEach((value, key) => requestHeaders.set(key, value));
@@ -57,14 +57,14 @@ export async function requestJSON(url, body, {
       method: 'POST', headers: requestHeaders,
       body: JSON.stringify(body), signal: controller.signal,
     });
-    if (externalAborted) throw externalAbortError(externalAbortReason);
+    if (externalAborted) throw aiInterruptionError(externalAbortReason);
     const contentLength = Number(response.headers?.get?.('content-length'));
     if (Number.isFinite(contentLength) && contentLength > responseLimit) {
       controller.abort('response-too-large');
       throw new AIError('context_too_large', `The AI service response exceeded ${responseLimit} bytes.`, { bytes: contentLength, maxBytes: responseLimit });
     }
     const text = await readBoundedText(response, responseLimit, controller);
-    if (externalAborted) throw externalAbortError(externalAbortReason);
+    if (externalAborted) throw aiInterruptionError(externalAbortReason);
     let payload = null;
     let jsonValid = true;
     try { payload = JSON.parse(text); }
@@ -85,10 +85,10 @@ export async function requestJSON(url, body, {
       // An inner controller can report a generic cancellation after the
       // caller's timeout reason has crossed the transport boundary. Restore
       // the caller's semantic deadline before rethrowing (#4451).
-      if (error.type === 'cancelled' && externalAborted) throw externalAbortError(externalAbortReason);
+      if (error.type === 'cancelled' && externalAborted) throw aiInterruptionError(externalAbortReason);
       throw error;
     }
-    if (externalAborted) throw externalAbortError(externalAbortReason);
+    if (externalAborted) throw aiInterruptionError(externalAbortReason);
     if (controller.signal.aborted) {
       if (controller.signal.reason === 'response-too-large') throw new AIError('context_too_large', `The AI service response exceeded ${responseLimit} bytes.`);
       throw new AIError('model_timeout', 'The AI model request timed out.');
@@ -209,14 +209,6 @@ function normalizeRemoteError(code, status, localSignal, externalAborted, extern
   if (code === 'request_too_large') return 'context_too_large';
   if (code === 'rate_limited' || code === 'upstream_rate_limited' || code === 'upstream_quota_exceeded') return 'provider_error';
   return 'provider_error';
-}
-
-function externalAbortError(reason) {
-  const timedOut = reason === 'timeout';
-  return new AIError(
-    timedOut ? 'budget_exhausted' : 'cancelled',
-    timedOut ? 'The AI investigation timed out.' : 'AI investigation was cancelled.',
-  );
 }
 
 function classifyRemoteErrorKind(status, code, invalidJson = false) {

@@ -3,7 +3,7 @@
  * A hash/score/legacy `semantic-equivalent` label is never an equivalence proof.
  */
 import { compareFingerprints, FUNCTION_FINGERPRINT_VERSION, FUNCTION_FINGERPRINT_COMPARISON_VERSION } from '../fingerprint/index.js';
-import { createEntityId, deepFreeze, stableDigest, lossyTypeWitness } from '../core/identity/index.js';
+import { createEntityId, deepFreeze, typedValueDigest as typedDigest } from '../core/identity/index.js';
 import { assertWorldScope, assertAssumptionSet, worldContains } from '../core/identity/world.js';
 import { assertScopedAnalysisWork, workStopStatus } from '../core/budgets/scoped-work.js';
 import { snapshotContractData, recordFields, exactString, exactInteger, stringSet, compareIdentity, contractFail } from '../core/identity/structured.js';
@@ -11,7 +11,6 @@ import { snapshotContractData, recordFields, exactString, exactInteger, stringSe
 export const SCOPED_RECOGNITION_VERSION = '1.3.0';
 const HASH_FIELDS = Object.freeze(['exactBytesHash', 'normalizedBytesHash', 'instructionSequenceHash',
   'instructionBagHash', 'normalizedOperandsHash', 'normalizedOperandBagHash', 'cfgHash', 'semanticHash']);
-const typedDigest = (value) => stableDigest({ value, typed: lossyTypeWitness(value) });
 
 function normalizePublishedFunction(input, work) {
   // Only a bounded, already-published owner fingerprint is accepted here.

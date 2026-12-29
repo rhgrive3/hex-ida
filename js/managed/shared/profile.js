@@ -1,20 +1,10 @@
+import { fail, object, nonEmpty } from '../../core/validation.js';
 import { deepFreeze, stableDigest, stableStringify } from '../../core/identity/index.js';
 import { createManagedTargetProfileId } from './identity.js';
 
 export const MANAGED_FRONTEND_IDS = Object.freeze(['wasm', 'dex', 'cil', 'jvm']);
 const FRONTEND_SET = new Set(MANAGED_FRONTEND_IDS);
 
-function fail(code) { throw new TypeError(code); }
-function object(value, code) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) fail(code);
-  return value;
-}
-function nonEmpty(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
-}
 function canonicalNonEmpty(value, code) {
   if (typeof value !== 'string' || !value || value !== value.trim()) fail(code);
   return value;

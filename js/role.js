@@ -33,6 +33,9 @@
  *
  * ここも日本語は 1 文字も作らない。返すのはコードと数字だけ（文にするのは narrate.js）。
  */
+import { utf8ByteLength } from './core/utf8.js';
+import { toBigIntAddress } from './core/address.js';
+import { producerByteExtentWindow } from './analysis/common/string-xref.js';
 import { evidence, fuse, decide, explain, starsOf, VERDICT, verdictRank } from './evidence.js';
 import { GOALS, matchField, matchText, typeFits } from './goals.js';
 import { apiInfo } from './blocks.js';
@@ -852,59 +855,6 @@ export function roleFromReport(report, extra) {
  * ProgramIndex が 1 パスで集めた事実だけで下見をする。値の書き換えまでは
  * 見えないので、動作は「呼んでいる相手」と「命令の統計」からしか言わない。
  * verified を渡さないので、ここから「確定」は絶対に出ない。 */
-
-const UTF8_ENCODER = typeof TextEncoder === 'function' ? new TextEncoder() : null;
-
-function utf8ByteLength(text) {
-  if (typeof text !== 'string' || !text.length) return 0;
-  if (UTF8_ENCODER) return UTF8_ENCODER.encode(text).length;
-  let bytes = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code < 0x80) bytes += 1;
-    else if (code < 0x800) bytes += 2;
-    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
-      const next = text.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; i++; }
-      else bytes += 3;
-    } else bytes += 3;
-  }
-  return bytes;
-}
-
-function toBigIntAddress(addr) {
-  if (typeof addr === 'bigint') return addr >= 0n ? addr : null;
-  if (typeof addr === 'number') return Number.isSafeInteger(addr) && addr >= 0 ? BigInt(addr) : null;
-  if (typeof addr === 'string') {
-    const text = addr.trim();
-    if (/^(?:\d+|0[xX][0-9a-fA-F]+)$/.test(text)) {
-      try {
-        const v = BigInt(text);
-        return v >= 0n ? v : null;
-      } catch { return null; }
-    }
-  }
-  return null;
-}
-
-function producerByteExtentWindow(text) {
-  let minRaw = 0;
-  let maxRaw = 0;
-  for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) === 0x5c && (text[i + 1] === 't' || text[i + 1] === 'r' || text[i + 1] === 'n')) {
-      minRaw += 1;
-      maxRaw += 2;
-      i++;
-      continue;
-    }
-    const unit = text.codePointAt(i);
-    if (unit > 0xffff) i++;
-    const width = unit <= 0x7f ? 1 : unit <= 0x7ff ? 2 : unit <= 0xffff ? 3 : 4;
-    minRaw += width;
-    maxRaw += width;
-  }
-  return { minRaw, maxRaw };
-}
 
 function validatedStringByteLength(s) {
   const text = typeof s?.text === 'string' ? s.text : '';

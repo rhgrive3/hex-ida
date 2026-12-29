@@ -75,3 +75,17 @@ test('#5691 the DWARF reader honors the same page-size floor', () => {
   const page = provider.symbols(result, { pageSize: 0 });
   assert.ok(page.records.length > 0, 'pageSize 0 must still make progress');
 });
+
+test('#5691 page mapping advances and returns a terminal cursor on the last record', async () => {
+  const { mapDebugPage } = await import('../../../js/analysis/debug/provider.js');
+  const rows = ['alpha', 'beta', 'gamma'];
+  const map = name => ({ name });
+  const first = mapDebugPage(rows, null, 2, map);
+  assert.deepEqual(first.records, [{ name: 'alpha' }, { name: 'beta' }]);
+  assert.equal(first.nextCursor, '2');
+  assert.equal(first.truncated, true);
+  const last = mapDebugPage(rows, first.nextCursor, 0, map);
+  assert.deepEqual(last.records, [{ name: 'gamma' }]);
+  assert.equal(last.nextCursor, null);
+  assert.equal(last.truncated, false);
+});

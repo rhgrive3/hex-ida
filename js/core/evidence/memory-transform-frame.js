@@ -2,10 +2,9 @@
  * No store forwarding, alias inference, load elimination, or reorder theorem.
  * Both full canonical MSSA frames and ordered opaque AST load events are needed.
  */
-import { deepFreeze, stableStringify, lossyTypeWitness } from '../identity/index.js';
+import { deepFreeze, typedValueKey as typed } from '../identity/index.js';
 import { snapshotContractData, recordFields, exactString } from '../identity/structured.js';
 export const MEMORY_VIEW_FRAME_SCHEMA = 'scoped-memory-view-frame/v1';
-const typed = value => stableStringify([value, lossyTypeWitness(value)]);
 /** Bounded first divergence, not a second memory/alias solver. Values are
  * summarized so an explanation never dumps the complete MSSA or byte payload. */
 function firstDivergence(before, after, work) {

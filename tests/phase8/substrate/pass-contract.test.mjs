@@ -105,3 +105,13 @@ test('a diagnostic must say why, not only what', () => {
     diagnostics: [{ severity: 'info', code: 'x' }],
   }), /diagnostic-message-required/);
 });
+
+test('history budgets respect zero and clamp only safe nonnegative integers', async () => {
+  const { capHistoryLimit } = await import('../../../js/decompiler/phase8/contract.js');
+  assert.equal(capHistoryLimit(0, 10), 0);
+  assert.equal(capHistoryLimit(5, 10), 5);
+  assert.equal(capHistoryLimit(15, 10), 10);
+  for (const value of [null, undefined, -1, 1.5, '4', 3n, NaN, Infinity]) {
+    assert.equal(capHistoryLimit(value, 10), 10);
+  }
+});

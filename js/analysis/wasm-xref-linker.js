@@ -134,7 +134,7 @@ const CONST_KIND_TAG_ID = [0, TAG_ID_CONST_F32_REF, TAG_ID_CONST_F64_REF, TAG_ID
 const TAG_ORDER_VTABLE_MEMBER_CXX = (TAG_ID_VTABLE_MEMBER << 3) | TAG_ID_CXX_METHOD;
 const TAG_ORDER_VTABLE_REF_CXX = (TAG_ID_VTABLE_REF << 3) | TAG_ID_CXX_METHOD;
 
-function toBigIntOrNull(value) {
+export function toBigIntOrNull(value) {
   if (typeof value === 'bigint') return value;
   if (typeof value === 'number') {
     return Number.isSafeInteger(value) ? BigInt(value) : null;
@@ -398,6 +398,11 @@ function tryNormalizeFromSymbolIndexFast(sym, hi, programRangeFn) {
     out[i] = { start, end, name };
   }
 
+  return finishFunctionRanges(out, hi, programRangeFn);
+}
+
+function finishFunctionRanges(out, hi, programRangeFn) {
+  const len = out.length;
   if (programRangeFn) {
     for (let i = 0; i < len; i++) {
       const fn = out[i];
@@ -521,48 +526,7 @@ export function normalizeFunctions(functions, textHi = null) {
     out.sort((a, b) => (a.start < b.start ? -1 : (a.start > b.start ? 1 : 0)));
   }
 
-  if (programRangeFn) {
-    for (let i = 0; i < out.length; i++) {
-      const fn = out[i];
-      if (fn.end != null && fn.end > fn.start && fn.name != null) continue;
-      try {
-        const range = programRangeFn(fn.start);
-        if (range && typeof range === 'object') {
-          if (fn.end == null || fn.end <= fn.start) {
-            const rangeEnd = toBigIntOrNull(range.end);
-            if (rangeEnd != null && rangeEnd > fn.start) {
-              fn.end = rangeEnd;
-            } else {
-              const rangeSize = toBigIntOrNull(range.size);
-              if (rangeSize != null && rangeSize > 0n) {
-                fn.end = fn.start + rangeSize;
-              }
-            }
-          }
-          if (fn.name == null) {
-            fn.name = normalizeName(range.name);
-          }
-        }
-      } catch {
-        reportFallback('wasm-xref-linker:function_range_error');
-      }
-    }
-  }
-
-  for (let i = 0; i < out.length; i++) {
-    const fn = out[i];
-    if (fn.end == null || fn.end <= fn.start) {
-      if (i + 1 < out.length) {
-        fn.end = out[i + 1].start;
-      } else if (hi != null && hi > fn.start) {
-        fn.end = hi;
-      } else {
-        fn.end = fn.start + 4n;
-      }
-    }
-  }
-
-  return attachNormalizedMeta(out, hi);
+  return finishFunctionRanges(out, hi, programRangeFn);
 }
 
 function hashStartVaNum(vaNum, mask) {

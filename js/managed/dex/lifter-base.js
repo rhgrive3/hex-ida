@@ -1,10 +1,9 @@
+import { fail } from '../../core/validation.js';
 import { createOriginSet } from '../../core/identity/origin.js';
 import { createManagedExceptionRegionId, createManagedMethodId, createVMOperationId } from '../shared/identity.js';
 import { createVMEffectBundle, createVMEffectBudgetTracker, createVMEffectFunction } from '../shared/vm-effects.js';
 import { decodeDexInstructionBoundary } from './instruction-boundary.js';
 import { dexMethodDefinitions } from './method-definitions.js';
-
-function fail(code) { throw new TypeError(code); }
 
 // ART's Generic JNI trampoline acquires the synchronization object before the
 // JNI call and releases it on both normal and abrupt completion

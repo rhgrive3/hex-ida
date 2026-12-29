@@ -1,3 +1,4 @@
+import { isPlainRecord as isPlainObject } from '../../plain-record.js';
 import { DEV_WORKER_EVENT_TYPES } from '../events/dev-events.js';
 
 export const DEV_SUPERVISOR_PROTOCOL = 'hex-dev-supervisor-v1';
@@ -72,6 +73,5 @@ function assertExactKeys(value, allowed) {
   }
 }
 function nonEmpty(value, field) { const text = String(value || '').trim(); if (!text) throw new TypeError(`${field} is required.`); return text; }
-function isPlainObject(value) { if (!value || typeof value !== 'object' || Array.isArray(value)) return false; const proto = Object.getPrototypeOf(value); return proto === Object.prototype || proto === null; }
 function cloneJson(value) { try { return JSON.parse(JSON.stringify(value)); } catch { throw new TypeError('Dev Supervisor decision must be JSON-safe.'); } }
 function freezeDecision(value) { for (const child of Object.values(value)) if (child && typeof child === 'object') Object.freeze(child); return Object.freeze(value); }

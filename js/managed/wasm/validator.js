@@ -1,9 +1,8 @@
+import { fail } from '../../core/validation.js';
 import { decodeSleb128, decodeSleb128_64, decodeUleb128 } from './parser.js';
 import { createVMEffectBudgetTracker } from '../shared/vm-effects.js';
 import { createWasmMemoryValidationContext, decodeWasmMemarg, validateWasmMemoryInstruction } from './memory-validation.js';
 import { wasmModuleIndex } from './module-index.js';
-
-function fail(code) { throw new TypeError(code); }
 
 const I32 = 0x7f;
 const I64 = 0x7e;

@@ -1,4 +1,6 @@
 import { ABIPlugin } from './registry.js';
+import { complexKeyword, complexTypeSpelling, complexBaseType, complexLayoutMatches } from './arm64-complex.js';
+import { descriptorBoolean, parameterList, record as nestedRecord, isPowerOfTwoAlignment } from './descriptor.js';
 import { arm64FpSpelling, arm64VectorSpelling, hasAAPCS64PointerEvidence } from './aapcs64-core.js';
 import {
   aggregateLayoutDescriptorPresent,
@@ -18,11 +20,6 @@ import {
 } from './aapcs64.js';
 
 const DARWIN_PLATFORMS = new Set(['darwin','apple','ios','ios-simulator','ipados','ipados-simulator','macos','macosx','maccatalyst','tvos','tvos-simulator','watchos','watchos-simulator','visionos','visionos-simulator']);
-function isPowerOfTwoAlignment(value) {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) return false;
-  const big = BigInt(value);
-  return (big & (big - 1n)) === 0n;
-}
 const DARWIN_VARIADIC_STACK_SLOT_ALIGNMENT = 8;
 
 function callPrototypeOf(insn, opts) {
@@ -33,27 +30,6 @@ function callPrototypeOf(insn, opts) {
     try { proto = opts?.callPrototypeFor?.(insn?.callTarget ?? null, insn) || null; } catch { proto = null; }
   }
   return proto;
-}
-
-function parameterList(proto) {
-  const list = proto && (proto.args || proto.parameters || proto.params || proto.arguments);
-  return Array.isArray(list) ? list : null;
-}
-
-function nestedRecord(value) {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
-function descriptorBoolean(parameter, key) {
-  const owners = [parameter];
-  if (nestedRecord(parameter?.layout)) owners.push(parameter.layout);
-  if (nestedRecord(parameter?.returnAggregate)) owners.push(parameter.returnAggregate);
-  if (nestedRecord(parameter?.returnAggregate?.layout)) owners.push(parameter.returnAggregate.layout);
-  const values = owners.filter((owner) => Object.hasOwn(owner, key)).map((owner) => owner[key]);
-  if (!values.length) return { present:false, value:false };
-  if (values.some((value) => typeof value !== 'boolean')) return { present:true, value:null };
-  const normalized = values;
-  return { present:true, value:normalized.every((value) => value === normalized[0]) ? normalized[0] : null };
 }
 
 function aggregateAlignmentEvidence(parameter, layoutEvidence) {
@@ -93,51 +69,14 @@ function pointerSpelling(value) {
   return /\*|(?:^|[^a-z0-9_])(?:pointer|ptr|object|class|block|closure)(?![a-z0-9_])/.test(String(value || '').toLowerCase());
 }
 
-function isComplexSpelling(value) {
-  return /(?:^|[^a-z0-9_])(?:_complex|complex|__complex__|__complex)(?![a-z0-9_])/.test(String(value || '').toLowerCase());
-}
-
 function isAppleLongDoubleScalar(...values) {
   const text = values.map((value) => String(value || '')).join(' ').toLowerCase();
-  return /(?:^|\s)long double(?:\s|$)/.test(text) && !pointerSpelling(text) && !isComplexSpelling(text);
+  return /(?:^|\s)long double(?:\s|$)/.test(text) && !pointerSpelling(text) && !complexKeyword(text);
 }
 
 function isAppleLongDoubleComplex(...values) {
   const text = values.map((value) => String(value || '')).join(' ').toLowerCase();
-  return /(?:^|\s)long double(?:\s|$)/.test(text) && !pointerSpelling(text) && isComplexSpelling(text);
-}
-
-function complexKeyword(value) {
-  return /(?:^|[^a-z0-9_])(?:_complex|complex|__complex__|__complex)(?![a-z0-9_])/.test(value);
-}
-function complexTypeSpelling(type, cls, aggregateEvidence = false) {
-  if (complexKeyword(cls)) return true;
-  if (!complexKeyword(type)) return false;
-  if (/\b(?:struct|union|enum|record)\s+/.test(type)) return false;
-  const unqualified = type.replace(/\b(?:const|volatile|restrict|__restrict|__restrict__)\b/g,' ').trim().replace(/\s+/g,' ');
-  if (aggregateEvidence && (unqualified === 'complex' || /::|[<>]/.test(type))) return false;
-  return true;
-}
-function complexBaseType(type) {
-  return type.replace(/\b(?:_complex|complex|__complex__|__complex|const|volatile|restrict|__restrict|__restrict__)\b/g,' ').trim().replace(/\s+/g,' ');
-}
-function complexLayoutMatches(type,layout,longDoubleBits) {
-  const base=complexBaseType(type);
-  const width=({float:32,double:64,'long double':longDoubleBits})[base];
-  if (!width || !layout || layout.bits!==width*2 || layout.bytes!==width/4 || layout.padding.length) return false;
-  const spellings=width===32?['float','float_t','float32_t','f32','binary32']:width===64?['double','double_t','float64_t','f64','binary64',...(longDoubleBits===64?['long double']:[])]:['long double','_float128','__float128','float128_t','f128','binary128'];
-  // Flattening proves the component offsets, not the original member types.
-  if (layout.members.some(memberTreeExplicitNonFp)) return false;
-  const leafMembers = layout.leafMembers ?? layout.members;
-  if (!Array.isArray(leafMembers) || leafMembers.length!==2) return false;
-  return leafMembers.every((m,i)=>{
-    // #9993: complex components are unnamed. Legacy descriptors use name
-    // for the component's type, unlike named fields in an ordinary HFA.
-    const t=m.type??m.name;
-    const normalized=t==null?null:String(t).toLowerCase().replace(/\b(?:const|volatile|restrict|__restrict|__restrict__)\b/g,' ').trim().replace(/\s+/g,' ');
-    return m.bits===width && m.bytes===width/8 && m.byteOffset===i*width/8 &&
-      !memberTreeExplicitNonFp(m) && (normalized===null || spellings.includes(normalized));
-  });
+  return /(?:^|\s)long double(?:\s|$)/.test(text) && !pointerSpelling(text) && complexKeyword(text);
 }
 
 // PR #10198: int_least8_t sign-extends while InternalId zero-extends.
@@ -746,22 +685,7 @@ export const DARWIN_ARM64_ABI = new ABIPlugin({
   classifyCallReturn:classifyDarwinArm64CallReturn,
   classifyFunctionReturn:classifyDarwinArm64FunctionReturn,
   // v0-v7 and their b/h/s/d/q views are the FP/SIMD argument bank.
-  classifyEntryRegister:(reg) => {
-    const text = String(reg || '').trim().toLowerCase();
-    const integerArgument = /^x([0-7])$/.exec(text);
-    if (integerArgument) return { kind:'argument', reg:text, index:Number(integerArgument[1]), abiClass:'integer' };
-    const vectorArgument = /^v([0-7])$/.exec(text);
-    if (vectorArgument) return {
-      kind:'argument', reg:`v${Number(vectorArgument[1])}`, index:8 + Number(vectorArgument[1]),
-      view:'vector', abiClass:'fp-vector',
-    };
-    const viewArgument = /^(?:[qbdsh])([0-7])$/.exec(text);
-    if (viewArgument) return {
-      kind:'argument', reg:`v${Number(viewArgument[1])}`, index:8 + Number(viewArgument[1]),
-      view:text.slice(0, 1), abiClass:'fp-vector',
-    };
-    return { kind:'incoming-register-state', reg:text };
-  },
+  classifyEntryRegister:AAPCS64_ABI.classifyEntryRegister,
   callerSaved:()=>DARWIN_CALLER_SAVED,
   calleeSaved:()=>DARWIN_CALLEE_SAVED,
   stackRules:()=>Object.freeze({

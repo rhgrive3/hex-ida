@@ -1,3 +1,4 @@
+import { fail } from '../../core/validation.js';
 import { decodeUleb128 } from './parser-core.js';
 import { wasmModuleIndex } from './module-index.js';
 
@@ -29,8 +30,6 @@ const MEMORY_INSTRUCTIONS = Object.freeze({
   0x3d: Object.freeze({ naturalAlign: 1, addressType: I32 }), // i64.store16
   0x3e: Object.freeze({ naturalAlign: 2, addressType: I32 }), // i64.store32
 });
-
-function fail(code) { throw new TypeError(code); }
 
 function memoryAddressType(memory) {
   const normalizeDeclared = (value) => {

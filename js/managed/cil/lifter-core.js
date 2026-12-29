@@ -1,13 +1,21 @@
+import { fail } from '../../core/validation.js';
 import { createOriginSet } from '../../core/identity/origin.js';
 import { createManagedExceptionRegionId, createManagedMethodId, createVMOperationId } from '../shared/identity.js';
 import { createVMEffectBundle, createVMEffectBudgetTracker, createVMEffectFunction } from '../shared/vm-effects.js';
 import { createCilFieldSignatureResolver, createCilLocalTypeResolver } from './call-signatures.js';
-import { cilTokenText } from './metadata-layout.js';
+import { cilTokenText, methodTokenText } from './metadata-layout.js';
 import { cilImageLookups } from './image-lookup.js';
-import { cilStackValueWidth } from './stack-width.js';
+import { CIL_FLOAT_BITS, cilStackValueWidth, cilStackValueIsIntegral } from './stack-width.js';
 import { decodeCilInstructionBoundary } from './instruction-boundary.js';
 
-function fail(code) { throw new TypeError(code); }
+export function applyCilMemoryPrefixes(memoryEffects, volatileModifier, readonlyModifier, unalignedModifier) {
+  return memoryEffects.map((effect, index) => index !== 0 ? effect : ({
+    ...effect,
+    ...(volatileModifier ? { volatile: true } : {}),
+    ...(readonlyModifier ? { readonly: true } : {}),
+    ...(unalignedModifier ? { alignment: unalignedModifier.alignment } : {}),
+  }));
+}
 
 // ECMA-335 §I.12.3.2.1 evaluation-stack normalization: only int32/int64 carry
 // a stack width this contract can pin. Wider/narrower types must not borrow a
@@ -31,25 +39,17 @@ function operandWidths(run, count) {
   return top.every((bits) => bits != null) ? top : null;
 }
 
-// ECMA-335 §III.3:1.5: plain `ceq`/`cgt`/`clt` compare the values currently on
-// the stack, and `cgt`/`clt` are SIGNED unless the instruction is spelled `.un`.
-// A managed reference (`ldnull`, `newobj`, a pointer field) and a floating value
-// have different ordering semantics, so integral operand authority may only come
-// from a push that states it: the int32/int64 evaluation-stack categories, or an
-// integer literal. Anything else stays unresolved instead of minting a signed
-// comparison the image never proved (#8785).
 // Both the width and the float kind of the stack top must be proven for the
 // same run of pushes so IEEE-754 arithmetic never inherits a fabricated integer
 // identity. Only `r4`/`r8` float authority from a push that states it
 // (`stackType:'float'` with a matching primitive, or an explicit `type.kind:'float'`)
 // is accepted; everything else stays unresolved and keeps the existing
 // width-based fail-closed behavior. (#8924)
-const FLOAT_STACK_PRIMITIVE = Object.freeze({ r4:32, r8:64 });
 function cilFloatStackWidth(value) {
   if (!value || typeof value !== 'object') return null;
   const bits = cilStackValueWidth(value);
   if (value.stackType === 'float') {
-    const primitiveBits = FLOAT_STACK_PRIMITIVE[value.primitive];
+    const primitiveBits = CIL_FLOAT_BITS[value.primitive];
     return primitiveBits != null ? primitiveBits : null;
   }
   if (value.type?.kind === 'float') {
@@ -73,15 +73,6 @@ function floatMachineType(width) {
   };
 }
 
-function cilStackValueIsIntegral(value) {
-  if (cilStackValueWidth(value) == null) return false;
-  if (value.isNull === true || value.stringToken != null || value.stringRef != null) return false;
-  if (value.pointee != null || value.typeToken != null || value.valueType != null || value.referenceKind != null) return false;
-  if (value.floating === true || value.type?.kind === 'float') return false;
-  if (value.stackType != null) return value.stackType === 'int32' || value.stackType === 'int64';
-  return value.constant != null && (typeof value.constant === 'bigint' || Number.isSafeInteger(Number(value.constant)));
-}
-
 // Both the width and the integral category of the stack top must be proven for
 // the same run of pushes, so a compare cannot borrow an integer shape from an
 // unrelated reference push of the same size.
@@ -97,11 +88,10 @@ function integerOperandWidths(widthRun, integerRun, count) {
 // grammar; the float family pins r4/r8; reference and native-size values stay
 // unstated until the image's pointer-width authority (#7775) attaches them —
 // a resolved field never borrows a fabricated 32-bit integer identity.
-const FLOAT_STACK_BITS = Object.freeze({ r4:32, r8:64 });
 function fieldStackValue(fieldType) {
   const value = { ...fieldType };
   if (value.bits == null && value.stackType === 'float') {
-    const bits = FLOAT_STACK_BITS[value.primitive];
+    const bits = CIL_FLOAT_BITS[value.primitive];
     if (bits != null) value.bits = bits;
   }
   return value;
@@ -147,14 +137,6 @@ function typedLocationAccess(kind, index, slotType, unknownEffects) {
   }
   const bits = slotBitsForType(slotType.slotType);
   return bits != null ? { ...access, bits } : access;
-}
-
-function methodTokenText(bodyIndex, methodAuthority) {
-  const token = methodAuthority?.methodToken;
-  if (Number.isSafeInteger(token) && token >= 0x06000001 && token <= 0x06ffffff) {
-    return `0x${token.toString(16).padStart(8, '0')}`;
-  }
-  return `0x06${(bodyIndex + 1).toString(16).padStart(6, '0')}`;
 }
 
 const CIL_FIELD_DEF_TABLE = 0x04;
@@ -1177,12 +1159,7 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
       const readonlyModifier = lastOf('readonly');
       const unalignedModifier = lastOf('unaligned');
       if (volatileModifier || readonlyModifier || unalignedModifier) {
-        memoryEffects = memoryEffects.map((effect, index) => index !== 0 ? effect : ({
-          ...effect,
-          ...(volatileModifier ? { volatile: true } : {}),
-          ...(readonlyModifier ? { readonly: true } : {}),
-          ...(unalignedModifier ? { alignment: unalignedModifier.alignment } : {}),
-        }));
+        memoryEffects = applyCilMemoryPrefixes(memoryEffects, volatileModifier, readonlyModifier, unalignedModifier);
       }
     }
 

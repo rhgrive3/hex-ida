@@ -1,3 +1,4 @@
+import { isPlainRecord as isPlainObject } from './plain-record.js';
 import { planAnalysisGoal } from '../query/planner.js';
 import { PROPOSAL_DRAFT_SCHEMA } from './schema.js';
 import { ContextBroker } from './context/index.js';
@@ -264,12 +265,6 @@ function normalizeProposalDraft(value) {
     evidenceIds: [...value.evidenceIds],
     ...(value.reason == null ? {} : { reason: value.reason }),
   };
-}
-
-function isPlainObject(value) {
-  if (value == null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
 }
 
 export function storeNamespaceKey(binaryId, sessionId) {

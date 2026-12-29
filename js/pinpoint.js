@@ -694,6 +694,43 @@ async function waitWithSignal(promise, signal) {
   }
 }
 
+// #5213: arm the deadline before calling scanAccess. A synchronous throw
+// must release the timer and abort listener just like a settled async scan.
+function startAccessScan(scanAccess, requested, controller, ms) {
+  let operation;
+  let timer;
+  let timedOut = false;
+  let onControllerAbort;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      if (!controller.signal.aborted) controller.abort('pinpoint-access-timeout');
+      safeCancelOperation(operation);
+      reject(accessTimeoutError(ms));
+    }, ms);
+    onControllerAbort = () => {
+      if (timedOut) return;
+      safeCancelOperation(operation);
+      reject(abortError(controller.signal.reason));
+    };
+    controller.signal.addEventListener('abort', onControllerAbort, { once: true });
+  });
+  timeout.catch(() => {});
+  function dispose() {
+    if (timer != null) clearTimeout(timer);
+    if (onControllerAbort) controller.signal.removeEventListener('abort', onControllerAbort);
+  }
+  try {
+    operation = scanAccess(requested, { signal: controller.signal });
+    const opPromise = Promise.resolve(operation);
+    opPromise.catch(() => {});
+    return { promise: Promise.race([opPromise, timeout]), dispose, get timedOut() { return timedOut; } };
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+}
+
 /*
  * fieldAccessMany is specifically designed to inspect many displacements in a
  * single executable-region pass. Build that superset on the first pinpoint
@@ -749,10 +786,6 @@ function batchedScanAccess(scanAccess, opts) {
 
       const ms = accessTimeoutMs(opts);
       const controller = new AbortController();
-      let timer = null;
-      let operation = null;
-      let timedOut = false;
-      let onControllerAbort = null;
       const entry = {
         promise: null,
         controller,
@@ -760,47 +793,28 @@ function batchedScanAccess(scanAccess, opts) {
         parentAborted: false,
         deferred: false,
       };
-      const timeout = new Promise((_, reject) => {
-        timer = setTimeout(() => {
-          timedOut = true;
-          if (!controller.signal.aborted) controller.abort('pinpoint-access-timeout');
-          safeCancelOperation(operation);
-          reject(accessTimeoutError(ms));
-        }, ms);
-        onControllerAbort = () => {
-          if (timedOut) return;
-          safeCancelOperation(operation);
-          reject(abortError(controller.signal.reason));
-        };
-        controller.signal.addEventListener('abort', onControllerAbort, { once: true });
-      });
-      timeout.catch(() => {});
+      let scan;
       try {
-        operation = scanAccess(toScan, { signal: controller.signal });
+        scan = startAccessScan(scanAccess, toScan, controller, ms);
       } catch (error) {
-        if (timer != null) clearTimeout(timer);
-        if (onControllerAbort) controller.signal.removeEventListener('abort', onControllerAbort);
         state.failed = true;
         throw error;
       }
-      const opPromise = Promise.resolve(operation);
-      opPromise.catch(() => {});
-      const inFlight = Promise.race([opPromise, timeout])
+      const inFlight = scan.promise
         .then((groups) => {
-          if (timedOut || entry.parentAborted || controller.signal.aborted) return state.groups || emptyGroups();
+          if (scan.timedOut || entry.parentAborted || controller.signal.aborted) return state.groups || emptyGroups();
           mergeScannedGroups(state, toScan, groups);
           return state.groups;
         })
         .catch((error) => {
           if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
-          if (timedOut || (!entry.parentAborted && !controller.signal.aborted && !isAborted())) {
+          if (scan.timedOut || (!entry.parentAborted && !controller.signal.aborted && !isAborted())) {
             state.failed = true;
           }
           return state.groups || emptyGroups();
         })
         .finally(() => {
-          if (timer != null) clearTimeout(timer);
-          if (onControllerAbort) controller.signal.removeEventListener('abort', onControllerAbort);
+          scan.dispose();
           if (state.promise === inFlight) {
             state.promise = null;
             state.inFlight = null;
@@ -848,38 +862,17 @@ function guardedScanAccess(scanAccess, opts) {
     const ms = accessTimeoutMs(opts);
     const controller = new AbortController();
     const unlinkParent = linkParentSignal(controller, opts?.signal || null);
-    let timer = null;
-    let operation = null;
-    let timedOut = false;
-    let onControllerAbort = null;
-    const timeout = new Promise((_, reject) => {
-      timer = setTimeout(() => {
-        timedOut = true;
-        if (!controller.signal.aborted) controller.abort('pinpoint-access-timeout');
-        safeCancelOperation(operation);
-        reject(accessTimeoutError(ms));
-      }, ms);
-      onControllerAbort = () => {
-        if (timedOut) return;
-        safeCancelOperation(operation);
-        reject(abortError(controller.signal.reason));
-      };
-      controller.signal.addEventListener('abort', onControllerAbort, { once: true });
-    });
-    timeout.catch(() => {});
+    let scan;
     try {
-      operation = scanAccess(requested, { signal: controller.signal });
-      const opPromise = Promise.resolve(operation);
-      opPromise.catch(() => {});
-      const groups = await Promise.race([opPromise, timeout]);
+      scan = startAccessScan(scanAccess, requested, controller, ms);
+      const groups = await scan.promise;
       if (isAborted()) return emptyGroups();
       return groups;
     } catch (error) {
       if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
       return emptyGroups();
     } finally {
-      if (timer != null) clearTimeout(timer);
-      if (onControllerAbort) controller.signal.removeEventListener('abort', onControllerAbort);
+      scan?.dispose();
       unlinkParent();
     }
   };

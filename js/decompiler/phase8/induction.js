@@ -32,7 +32,8 @@
  */
 
 import { isSupportedWidth, maxSigned, maxUnsigned, minSigned, signedOf, unsignedOf } from './bitvector.js';
-import { createPassDescriptor, createPassResult } from './contract.js';
+import { originIdsOf, listOf } from './ir-access.js';
+import { createPassDescriptor, createPassResult, passAborted, passLimits } from './contract.js';
 import { analysisIdentityMatches, canonicalAnalysisIdentity, isValidatedAnalysisIdentity } from './analysis-identity.js';
 
 export const INDUCTION_PASS = createPassDescriptor({
@@ -82,11 +83,6 @@ function argValue(instruction, index) {
   return instruction?.args?.[index]?.value ?? null;
 }
 
-function originIdsOf(node) {
-  const ids = node?.origin?.instructionIds;
-  return Array.isArray(ids) ? ids : [];
-}
-
 /** A dominator query answered from upstream facts, never recomputed. */
 function createDominance(dominators) {
   const sets = dominators?.dominators ?? null;
@@ -115,13 +111,6 @@ function nodeSetOf(loop) {
   if (typeof nodes.has === 'function') return nodes;
   if (Array.isArray(nodes)) return new Set(nodes);
   return null;
-}
-
-function listOf(collection) {
-  if (collection == null) return [];
-  if (Array.isArray(collection)) return [...collection];
-  if (typeof collection[Symbol.iterator] === 'function') return [...collection];
-  return [];
 }
 
 function sortedNumbers(values) {
@@ -518,21 +507,13 @@ export function runInductionPass(context = {}, budget = {}, area = null) {
     });
   }
   const dominates = createDominance(analysis?.get('dominators'));
-  const limits = Object.fromEntries(Object.entries(DEFAULT_LIMITS).map(([k, def]) => {
-    const v = budget?.limits?.[k];
-    return [k, typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : def];
-  }));
+  const limits = passLimits(DEFAULT_LIMITS, budget);
 
   const blocks = cfg?.blocks ?? [];
   const byIndex = new Map(blocks.map((block) => [block.index, block]));
   const upstreamLoops = listOf(loopFacts?.loops);
   const addressRoles = addressOperandRoles(blocks, limits);
   const valueById = new Map((ssa?.values ?? []).map((value) => [value.id, value]));
-
-  const abortedNow = () => {
-    try { return typeof budget.shouldAbort === 'function' && budget.shouldAbort() === true; }
-    catch { return true; }
-  };
 
   // Nesting is read off the node sets that arrived, not rediscovered from the
   // CFG: the parent of a loop is the smallest other loop that contains all of
@@ -578,7 +559,7 @@ export function runInductionPass(context = {}, budget = {}, area = null) {
   let budgetExhausted = truncatedByLimit;
 
   for (const { loop, nodes } of prepared) {
-    if (abortedNow()) { budgetExhausted = true; break; }
+    if (passAborted(budget)) { budgetExhausted = true; break; }
     const { classification, reason } = classifyLoop(loop, { byIndex, dominates });
     const header = loop?.header ?? null;
     const nodeList = nodes == null ? [] : sortedNumbers([...nodes]);
@@ -676,7 +657,7 @@ export function runInductionPass(context = {}, budget = {}, area = null) {
     if (phisTruncated) { truncatedByLimit = true; budgetExhausted = true; }
     const phis = allPhis.slice(0, limits.maxPhisPerLoop);
     for (const phi of phis) {
-      if (abortedNow()) { budgetExhausted = true; break; }
+      if (passAborted(budget)) { budgetExhausted = true; break; }
       const target = phi?.dst ?? null;
       const incoming = phi?.incoming ?? [];
       if (target == null || incoming.length === 0) continue;
