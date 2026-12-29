@@ -11,7 +11,7 @@ import {
 } from './registry.js';
 import {
   h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge,
-  tabs, loadingLabel, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, statusCodeDetails, tabRail, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText, attachTouchLongPress } from './primitives.js';
+  tabs, loadingLabel, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, statusCodeDetails, tabRail, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView, visibleStringText, attachTouchLongPress } from './primitives.js';
 import { icon as uiIcon } from './icons.js';
 import { observedRangeBytesDiffer } from './diff-evidence.js';
 import { indexRowHeight } from './dense-rows.js';
@@ -9101,12 +9101,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       updateScreenTitle(view.root);
       syncRouteNavigation(app, router, route, routeContext);
       focusRouteHostSoon(routeHost);
-      const originalGet = view.getState;
-      return {
-        ...view,
-        getState: () => ({ ...(originalGet ? originalGet() : {}), routeScroll: routeHost.scrollTop }),
-        restoreState: (state) => { view.restoreState?.(state); restoreRouteScroll(routeHost, Number(state?.routeScroll) || 0, routeContext?.signal); },
-      };
+      return wrapRouteView(view, routeHost, (offset) => restoreRouteScroll(routeHost, offset, routeContext?.signal));
     },
   });
   router._onUserNavigation = () => { userNavigatedSinceFileOpen = true; };

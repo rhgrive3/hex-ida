@@ -1,6 +1,6 @@
 import { FUNCTION_TABS, primaryNavOwner, functionTabPath } from './registry.js';
 import { syncRouteNavigation, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, functionActionMenuItems, makeStarButton } from './product-base.js';
-import { h, uiButton, screen, card, emptyState, statusCodeDetails, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, placeWorkspaceTabs, focusRouteHostSoon } from './primitives.js';
+import { h, uiButton, screen, card, emptyState, statusCodeDetails, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView } from './primitives.js';
 import { addrHex } from '../format.js';
 import { menu } from '../ui.js';
 import { uiRoot } from '../ui-root.js';
@@ -208,18 +208,6 @@ function prepareRouteShell(appRoot, routeHost, route) {
   routeHost.hidden = false;
   routeHost.replaceChildren();
   routeHost.scrollTop = 0;
-}
-
-function wrapRouteView(view, routeHost) {
-  const originalGet = view.getState;
-  return {
-    ...view,
-    getState: () => ({ ...(originalGet ? originalGet() : {}), routeScroll:routeHost.scrollTop }),
-    restoreState: (state) => {
-      view.restoreState?.(state);
-      routeHost.scrollTop = Number(state?.routeScroll) || 0;
-    },
-  };
 }
 
 async function loadEvidencePages(app, address, rows, signal) {
