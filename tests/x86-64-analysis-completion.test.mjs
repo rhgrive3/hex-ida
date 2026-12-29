@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AnalysisQueryAPI, createAppAnalysisQueryAdapter } from '../js/analysis/query/index.js';
-import { captureAppAnalysisState, applyAppAnalysisState } from '../js/cache/analysis-resume.js';
+import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState } from '../js/cache/analysis-resume.js';
 import { lang, setLang } from '../js/i18n.js';
 import { queryFunctionsFast } from '../js/ui/explorer-index.js';
 import { App } from '../js/app.js';
@@ -263,6 +263,64 @@ for (const state of ['legacy-skip', 'partial', 'exhaustive']) {
     assert.equal(checkpoint.programScan.completeness.complete, true, 'restore leaves the source checkpoint intact');
   });
 }
+
+test('PR #10239: a symbols-only save cannot certify a legacy graph on the second reload', async () => {
+  class MemoryStore extends AnalysisResumeStore {
+    data = new Map();
+    async get(key) { return structuredClone(this.data.get(key)); }
+    async put(key, value) { this.data.set(key, structuredClone(value)); return true; }
+  }
+  const disk = new MemoryStore({ analysisIdentity:'two-reloads' });
+  const late = text.vmAddr + 8000n;
+  let scans = 0;
+  function reload() {
+    const app = seededApp(text, {
+      binaryId:'fixture',
+      guessFunctions:() => ({ starts:[late], complete:true }),
+      scanProgram() {
+        scans++;
+        return { ...scannedRegion(), callFrom:BigUint64Array.of(seeds[0], late),
+          callTo:BigUint64Array.of(seeds[1], seeds[1]), callCount:2 };
+      },
+    });
+    app.store.set({ fileInfo:{ name:'fixture' } });
+    app.analysisResume = disk;
+    app.persistAnalysisSession = App.prototype.persistAnalysisSession;
+    return app;
+  }
+  const legacy = programCheckpoint('legacy-skip');
+  legacy.programScan = scannedRegion(); // Pre-upgrade disk format, no discovery evidence.
+  assert.equal(await disk.save('fixture', 0, legacy), true);
+  const first = reload();
+  assert.equal(await first.restoreAnalysisSession('fixture', 0), true);
+  assert.equal(first.program.callersOf(seeds[1]).complete, false);
+  await first.ensureFunctions(text);
+  await disk.writeChain;
+  assert.equal((await disk.load('fixture', 0)).symbols.functionDiscovery.complete, true);
+
+  const second = reload();
+  assert.equal(await second.restoreAnalysisSession('fixture', 0), true);
+  assert.equal(second.symbols.functionStartsComplete, true);
+  assert.equal(second.program.callersOf(seeds[1]).complete, false);
+  const callers = (await second.ensureProgram()).callersOf(seeds[1]);
+  assert.equal(callers.length, 2);
+  assert.equal(callers.complete, true);
+  await disk.writeChain;
+
+  const third = reload();
+  assert.equal(await third.restoreAnalysisSession('fixture', 0), true);
+  assert.equal(third.program.callersOf(seeds[1]).complete, true);
+  assert.equal((await third.ensureProgram()).callersOf(seeds[1]).length, 2);
+  assert.equal(scans, 1, 'the new exhaustive checkpoint is reusable');
+});
+
+test('PR #10239: an exhaustive scan belongs to its exact starts even when function counts match', () => {
+  const checkpoint = programCheckpoint('exhaustive');
+  checkpoint.symbols.funcs[499] += 4n;
+  const app = seededApp(text);
+  assert.equal(applyAppAnalysisState(app, checkpoint), true);
+  assert.equal(app.program.callersOf(seeds[1]).complete, false);
+});
 
 test('REG-DISCOVERY-RESUME: a fresh scan cannot prove complete callers with partial starts', async () => {
   const app = seededApp(text, {

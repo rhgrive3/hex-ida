@@ -3,8 +3,9 @@
 // dropped and the reader was told the import table is incomplete.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { machOPointersCut } from '../js/binary/macho-budget.js';
 import { parseMachO } from '../js/binary/macho.js';
-import { openBinary, openBinarySource, auditBinary } from '../js/binary/index.js';
+import { openBinary, openBinarySource, auditBinary, functionSeed, mergeFunctionSeeds } from '../js/binary/index.js';
 import { BASE, buildObjcImage } from './helpers/objc-macho-image.mjs';
 
 const { bytes } = buildObjcImage({ unwindPages: 8 });
@@ -109,6 +110,7 @@ test('dense chained rebases preserve late binds without inventing adjacent sites
   assert.equal(limited.metadata.machoMetadata.used.records, 250_000);
   assert.ok(limited.metadata.machoMetadata.reasons.includes('budget:chained-pointer:records'));
   assert.equal(limited.metadata.chainedFixups.bindingSitesComplete, false);
+  assert.equal(machOPointersCut(limited), true);
   assert.deepEqual(limited.imports.map(i => i.sites.length), [1, 0, 0]);
 
   const image = openBinary(file);
@@ -170,6 +172,7 @@ for (const pages of [16, 32, 64]) {
     assert.equal(machoMetadata.used.operations, operations);
     assert.ok(machoMetadata.reasons.includes('budget:chained-pointer:operations'));
     assert.equal(chainedFixups.bindingSitesComplete, false);
+    assert.equal(machOPointersCut(image), true);
     assert.deepEqual(image.imports.map(i => i.sites.length), [1, 0, 0]);
     assert.equal(auditBinary(image).errors, 0);
   });
@@ -188,4 +191,43 @@ test('source restarts charge replayed operations but discard temporary site stor
   assert.deepEqual(machoMetadata.used, { ...used, operations: used.operations + sourceReads.replayedOperations });
   assert.equal(chainedFixups.bindingSitesComplete, true);
   assert.deepEqual(image.imports, resident.imports);
+});
+
+test('PR #10239: disordered exports and sorted audits avoid per-function hash tables', () => {
+  const image = parseMachO(bytes);
+  const seeds = Array.from({ length:512 }, (_, i) =>
+    functionSeed(BASE + BigInt(i * 4), { source:'function_starts', confidence:0.99 }));
+  // More than 16 descending runs, including equal-ranked aliases at one address.
+  for (let i = 63; i >= 0; i--) {
+    seeds.push(functionSeed(seeds[i].address, { source:'export', name:'export' + i }));
+  }
+  seeds.push(functionSeed(BASE, { source:'export', name:'alias' }));
+  const reference = mergeFunctionSeeds(seeds);
+  const NativeMap = Map, NativeSet = Set;
+  let maxMap = 0, maxSet = 0;
+  // Measure index cardinality synchronously, independent of GC timing.
+  try {
+    globalThis.Map = class extends NativeMap {
+      set(k, v) { super.set(k, v); maxMap = Math.max(maxMap, this.size); return this; }
+    };
+    globalThis.Set = class extends NativeSet {
+      add(k) { super.add(k); maxSet = Math.max(maxSet, this.size); return this; }
+    };
+    image.functions = mergeFunctionSeeds(seeds, { _consumeOwnedSeeds:true });
+    auditBinary(image);
+  } finally {
+    globalThis.Map = NativeMap;
+    globalThis.Set = NativeSet;
+  }
+  assert.deepEqual(image.functions, reference);
+  assert.equal(image.functions[0].name, 'export0');
+  assert.ok(maxMap < reference.length, 'merge must not index every start');
+  assert.ok(maxSet < reference.length, 'audit must not index every start');
+  const [a, b] = image.functions;
+  for (const rows of [[a, a, b], [a, b, a], [b, a, b, a]]) {
+    image.functions = rows;
+    const result = auditBinary(image);
+    assert.equal(result.issues.filter(i => i.code === 'duplicate-function').length, rows.length - 2);
+    assert.equal(result.errors, rows.length - 2);
+  }
 });

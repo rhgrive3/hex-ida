@@ -115,7 +115,28 @@ export function noProgramRegionsRead(scan) {
 
 function exhaustiveDiscovery(symbols) {
   return symbols?.functionStartsComplete === true && symbols.functionDiscovery?.complete === true
+    && symbols.functionDiscovery.skippedLargeExactSeeds !== true
     && !symbols.functionStartsCapped && !symbols.functionDiscovery.capped;
+}
+
+// PR #10239 (tests/x86-64-analysis-completion.test.mjs): a symbols-only
+// checkpoint can add a 501st function without replacing the old one-edge scan.
+// Keep the exact starts inside the scan so a later save cannot relabel it.
+// Keep an independent copy so even in-place changes to the symbol checkpoint
+// cannot silently change the evidence for this scan.
+function captureProgramScan(app) {
+  const scan = app?.programScan;
+  if (!scan) return null;
+  if (Object.hasOwn(scan, 'exhaustiveStarts')) return scan;
+  const current = !app.program || app.program.gen === app.symbols?.gen;
+  return { ...scan, exhaustiveStarts:current && exhaustiveDiscovery(app.symbols) ? app.symbols.funcs.slice() : null };
+}
+
+function matchesDiscovery(scan, symbols) {
+  const starts = scan.exhaustiveStarts;
+  return exhaustiveDiscovery(symbols) && starts instanceof BigUint64Array
+    && starts.length === symbols.funcs.length
+    && starts.every((address, i) => address === symbols.funcs[i]);
 }
 
 // REG-DISCOVERY-REFRESH (tests/x86-64-analysis-completion.test.mjs):
@@ -153,7 +174,7 @@ export function captureAppAnalysisState(app, fields = null) {
   }
   if (has('programScan') || has('programKey')) {
     const unread = noProgramRegionsRead(app?.programScan);
-    if (has('programScan')) out.programScan = unread ? null : app?.programScan ?? null;
+    if (has('programScan')) out.programScan = unread ? null : captureProgramScan(app);
     if (has('programKey')) out.programKey = unread ? null : app?.programKey ?? null;
   }
   if (has('shapes')) out.shapes = captureShapes(app?.shapes);
@@ -252,13 +273,13 @@ function prepareAnalysisState(app, snapshot) {
     // old skippedLargeExactSeeds snapshots also persisted a complete graph.
     // Keep observed edges but downgrade both the scan cache and live index.
     const scan = snapshot.programScan;
-    const exhaustive = exhaustiveDiscovery(prepared.symbols) && !snapshot.symbols.functionStartsCapped;
+    const exhaustive = matchesDiscovery(scan, prepared.symbols) && !snapshot.symbols.functionStartsCapped;
     const reasons = Array.isArray(scan.completeness?.reasons) ? scan.completeness.reasons : [];
     // A partial legacy scan may have no diagnostic of its own. Keep its
     // independent limitation even after the discovery reason is resolved.
     const unnamedLimit = !reasons.length && (scan.completeness?.complete === false || scan.complete === false || scan.truncated);
     prepared.programScan = exhaustive ? scan : {
-      ...scan, complete:false, truncated:true,
+      ...scan, exhaustiveStarts:null, complete:false, truncated:true,
       completeness:{
         ...scan.completeness, complete:false,
         reasons:[...new Set([...(unnamedLimit ? ['program-analysis-incomplete'] : reasons), 'function-discovery-incomplete'])],

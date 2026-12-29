@@ -26,8 +26,14 @@ export const MACHO_POINTER_RECORDS = 1_500_000;
 /** True if the shared budget cut chains that a pointer-only pass can recover. */
 export function machOPointersCut(image) {
   return image?.format === 'macho' && image.metadata?.chainedFixups?.bindingSitesComplete === false
-    && (image.metadata.machoMetadata?.reasons || []).some(reason =>
-      /^budget:.*:records$/.test(reason) || reason === 'budget:function-start-output:objects');
+    // PR #10239 (tests/macho-large-image-metadata.test.mjs): 430k starts
+    // leave too little heap for the last chain page. Any shared resource can
+    // run out first. Cancellation and explicit deadlines remain terminal.
+    && (image.metadata.machoMetadata?.reasons || []).some(reason => {
+      if (typeof reason !== 'string' || !reason.startsWith('budget:')) return false;
+      const resource = reason.slice(reason.lastIndexOf(':') + 1);
+      return resource !== 'wallClockMs' && Object.hasOwn(MACHO_METADATA_LIMITS, resource);
+    });
 }
 
 function metadataOf(image) {
