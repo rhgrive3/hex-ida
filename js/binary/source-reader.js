@@ -221,6 +221,17 @@ export class SparseByteBuffer {
     return out;
   }
 
+  // Find the uncached interval containing a miss without enumerating all
+  // earlier gaps in a sparsely prefetched file.
+  missingSpanAt(offset) {
+    const position = nonNegativeBigInt(offset, 'missing span offset');
+    if (position >= this.size) return null;
+    const index = this.#firstChunkWithEndAfter(position);
+    const next = this.chunks[index];
+    if (next && next.start <= position) return null;
+    return { start: this.chunks[index - 1]?.end ?? 0n, end: next?.start ?? this.size };
+  }
+
   /**
    * The subranges of [start, end) that are not cached yet, in order. The
    * missing-error length reported by subarray() spans to the end of the whole
@@ -369,16 +380,15 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
           if (++reads > maxReads) throw new ByteSourceLimitError(`binary metadata required more than ${maxReads} range reads`);
           let requestLimit = Math.min(desiredRead, budgetRemaining);
           // REG-ELF-PREFIX-WINDOW (tests/performance/large-file-stability.test.mjs):
-          // Seeding ELF headers through byte 120 moves the first miss to
-          // 640, skipping imports at 288 in a two-read budget. Start at
-          // the first gap if the same read can still satisfy the miss.
-          // Keep all seeds and stop at the next already-cached table.
+          // With e_phoff=0xc0 the first gap ends before the program
+          // header. Align to the gap containing the section-table miss
+          // at 0x280 so a two-read budget also covers imports at 0x120.
           if (options.partialPrefetch && reads === 1) {
-            const end = cursor + BigInt(requestLimit);
-            const gap = sparse.missingSpans(0n, end < source.size ? end : source.size)[0];
-            if (gap.end >= span.end && span.end - gap.start <= BigInt(requestLimit)) {
+            const gap = sparse.missingSpanAt(cursor);
+            if (gap && span.end - gap.start <= BigInt(requestLimit)) {
               cursor = gap.start;
-              requestLimit = Math.min(requestLimit, Number(gap.end - gap.start));
+              const available = gap.end - cursor;
+              if (available < BigInt(requestLimit)) requestLimit = Number(available);
             }
           }
           // A one-byte parser miss still gets a bounded read-ahead window.

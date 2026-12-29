@@ -10,6 +10,10 @@
  */
 import { createRespawnController, shouldRespawnOnAbort, DEFAULT_RESPAWN_WORK_THRESHOLD } from './engine-worker-abort.js';
 
+const TYPED_ARRAY_KIND = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag,
+).get;
+
 export class MainThreadWasmForbiddenError extends Error {
   constructor(opName) {
     super(`Heavy WASM operation "${opName}" is forbidden on the main thread; route via engine-worker-client.`);
@@ -384,11 +388,14 @@ export function createEngineClient({
     // REG-WORKER-BYTE-WINDOW (tests/performance/large-file-stability.test.mjs):
     // Uint16Array.of(0x1234, 0x5678) must yield [52, 120] and stay attached.
     // The typed-array constructor converts elements into independent bytes.
-    // A DataView from another realm fails instanceof and converts to [].
-    // Snapshot its byte window using a realm-independent view check.
-    const view = ArrayBuffer.isView(bytes) && Object.prototype.toString.call(bytes) === '[object DataView]'
+    // REG-WORKER-VIEW-BRAND (tests/performance/large-file-stability.test.mjs):
+    // A DataView tagged BinaryWindow must keep its byte window. The native
+    // getter ignores custom tags and returns undefined only for DataViews
+    // among ArrayBuffer views, including those from other realms.
+    const kind = ArrayBuffer.isView(bytes) ? TYPED_ARRAY_KIND.call(bytes) : null;
+    const view = kind === undefined
       ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength).slice()
-      : bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+      : kind === 'Uint8Array' ? bytes : new Uint8Array(bytes);
     // Snapshot retained bytes; the caller may later mutate or transfer its view.
     // Only the non-retained path transfers the caller's buffer to the Worker.
     const snapshot = retainForRespawn ? new Uint8Array(view) : null;

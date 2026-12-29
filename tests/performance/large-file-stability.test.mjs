@@ -31,9 +31,14 @@ test('REG-ELF-PREFETCH-READS counts physical reads before fetching a split table
   assert.equal(image.imports[0].name, 'puts', 'valid split metadata must still decode');
 });
 
-for (const [maxReads, maxCachedBytes] of [[1, 2048], [2, 2048], [3, 1024]]) {
-  test(`REG-ELF-PREFIX-WINDOW preserves imports within ${maxReads} reads and ${maxCachedBytes} cache bytes`, async () => {
+for (const [maxReads, maxCachedBytes, phoff = 0x40] of [[1, 2048], [2, 2048], [3, 1024], [2, 2048, 0xc0]]) {
+  test(`REG-ELF-PREFIX-WINDOW e_phoff=${phoff} with ${maxReads} read budget and ${maxCachedBytes} cache bytes`, async () => {
     const bytes = makeElf64Fixture();
+    if (phoff !== 0x40) {
+      bytes.copyWithin(phoff, 0x40, 0x40 + 56);
+      bytes.fill(0, 0x40, 0x40 + 56);
+      new DataView(bytes.buffer).setBigUint64(32, BigInt(phoff), true);
+    }
     const reads = [];
     const source = asByteSource({
       size: bytes.length, maxReadLength: 1024,
@@ -50,6 +55,10 @@ for (const [maxReads, maxCachedBytes] of [[1, 2048], [2, 2048], [3, 1024]]) {
     assert.equal(stats.cacheBudgetExhausted, false);
     assert.equal(reads.length, 1 + maxReads + stats.requests, 'one probe, bounded prefetch and one parser budget');
     assert.ok(reads.every(([, length]) => length <= 1024));
+    if (phoff === 0xc0) {
+      assert.deepEqual(reads[2], [0xc0n, 56]);
+      assert.equal(reads[3][0], 0xf8n, 'read from the gap after the program header');
+    }
   });
 }
 
@@ -162,7 +171,7 @@ function checkWorkerSnapshot(view, stored) {
   assert.deepEqual([...stored], [7, 7, 7, 7, 7]);
 }
 
-test('REG-WORKER-BYTE-WINDOW transfers only the selected bytes without detaching their parent', async () => {
+function captureWorkerLoads() {
   let received;
   const client = createEngineClient({ workerFactory: () => {
     let reply;
@@ -176,44 +185,70 @@ test('REG-WORKER-BYTE-WINDOW transfers only the selected bytes without detaching
       },
     };
   } });
+  return { client, get received() { return received; } };
+}
+
+for (const [kind, tag, expected] of [
+  ['DataView', 'BinaryWindow', [2, 3]],
+  ['Uint16Array', 'DataView', [52, 120]],
+]) {
+  test(`REG-WORKER-VIEW-BRAND loads ${kind} tagged ${tag} by its internal type`, async () => {
+    const capture = captureWorkerLoads();
+    try {
+      const input = kind === 'DataView'
+        ? new DataView(Uint8Array.of(1, 2, 3, 4).buffer, 1, 2)
+        : Uint16Array.of(0x1234, 0x5678);
+      Object.defineProperty(input, Symbol.toStringTag, { value: tag });
+      assert.equal((await capture.client.loadBinary('tagged', input)).ok, true);
+      assert.deepEqual([...capture.received], expected);
+      assert.equal(input.buffer.detached, false);
+    } finally {
+      await capture.client.dispose();
+    }
+  });
+}
+
+test('REG-WORKER-BYTE-WINDOW transfers only the selected bytes without detaching their parent', async () => {
+  const capture = captureWorkerLoads();
+  const { client } = capture;
   try {
     for (const view of variableOrSharedViews()) {
       assert.equal((await client.loadBinary('shared', view.fill(7))).ok, true);
-      checkWorkerSnapshot(view, received);
+      checkWorkerSnapshot(view, capture.received);
     }
     for (const retainForRespawn of [false, true]) {
       const words = Uint16Array.of(0x1234, 0x5678);
       assert.equal((await client.loadBinary('words', words, { retainForRespawn })).ok, true);
-      assert.deepEqual([...received], [52, 120]);
+      assert.deepEqual([...capture.received], [52, 120]);
       assert.equal(words.buffer.detached, false);
       assert.deepEqual([...words], [0x1234, 0x5678]);
     }
     const data = new DataView(Uint8Array.of(1, 2, 3, 4).buffer, 1, 2);
     assert.equal((await client.loadBinary('data', data)).ok, true);
-    assert.deepEqual([...received], [2, 3]);
+    assert.deepEqual([...capture.received], [2, 3]);
     assert.equal(data.buffer.detached, false);
     const foreign = runInNewContext('new DataView(Uint8Array.of(1, 2, 3, 4).buffer, 1, 2)');
     assert.equal(foreign instanceof DataView, false);
     assert.equal((await client.loadBinary('foreign', foreign)).ok, true);
-    assert.deepEqual([...received], [2, 3]);
-    assert.equal(received.buffer.byteLength, 2);
+    assert.deepEqual([...capture.received], [2, 3]);
+    assert.equal(capture.received.buffer.byteLength, 2);
     assert.equal(foreign.buffer.detached, false);
     const raw = Uint8Array.of(6, 7).buffer;
     assert.equal((await client.loadBinary('raw', raw)).ok, true);
     assert.equal(raw.detached, true);
-    assert.deepEqual([...received], [6, 7]);
+    assert.deepEqual([...capture.received], [6, 7]);
     const whole = Uint8Array.of(4, 5);
     assert.equal((await client.loadBinary('whole', whole)).ok, true);
     assert.equal(whole.buffer.detached, true);
-    assert.deepEqual([...received], [4, 5]);
+    assert.deepEqual([...capture.received], [4, 5]);
     const parent = new Uint8Array(1024 * 1024);
     parent.set([7, 8, 9], 100);
     for (const offset of [100, 0]) {
       const view = parent.subarray(offset, offset + 3);
       assert.equal((await client.loadBinary('window', view)).ok, true);
       assert.equal(parent.byteLength, 1024 * 1024);
-      assert.deepEqual(received, view);
-      assert.equal(received.buffer.byteLength, 3);
+      assert.deepEqual(capture.received, view);
+      assert.equal(capture.received.buffer.byteLength, 3);
     }
   } finally {
     await client.dispose();
