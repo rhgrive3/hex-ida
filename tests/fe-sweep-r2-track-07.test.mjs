@@ -183,16 +183,24 @@ test('UI-CLOSE-DURING-MOUNT: the bridge never remounts an already closed dialog'
   const container = doc.createElement('div');
   doc.body.appendChild(container);
   const append = container.appendChild.bind(container);
+  const opener = doc.createElement('button');
+  doc.body.appendChild(opener);
+  opener.focus();
   let mounts = 0;
   container.appendChild = (root) => {
     append(root);
-    if (++mounts === 1) root.querySelector('.hex-popover-close').click();
+    if (++mounts === 1) {
+      const button = root.querySelector('.hex-popover-close');
+      button.focus();
+      button.click();
+    }
     return root;
   };
   const result = wb.openManualRecoveryPopover('segment', { document: doc, container });
   assert.equal(mounts, 1);
   assert.equal(container.children.length, 0);
   assert.equal(result.mounted, false);
+  assert.ok(doc.activeElement === opener, 'restore focus when closed during insertion');
   assert.equal(wb.getActivePopoverKind(), null);
 });
 

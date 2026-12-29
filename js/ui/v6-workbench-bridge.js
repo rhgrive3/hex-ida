@@ -1829,6 +1829,9 @@ export class V6Workbench {
     };
     let prevFocus = null;
     let mounted = null;
+    let focusDuringMount = null;
+    const insideOrLost = active => !active || active === doc.body || active === doc.documentElement
+      || safeElContains(mounted?.element, active);
     // PR #9993: a renderer may call onClose from destroy; restore focus once.
     let focusRestored = false;
     const restorePopoverFocus = (activeBeforeClose, wasInsideOrLost) => {
@@ -1850,21 +1853,26 @@ export class V6Workbench {
         managedFocus: true,
         onClose: () => {
           const activeBeforeClose = doc.activeElement;
-          const wasInsideOrLost = !activeBeforeClose || activeBeforeClose === doc.body || activeBeforeClose === doc.documentElement
-            || safeElContains(mounted?.element, activeBeforeClose);
+          const wasInsideOrLost = insideOrLost(activeBeforeClose);
           teardownOverlay();
           if (this._activePopoverKind === kind) {
             this._activePopoverCleanup = null;
             this._activePopoverKind = null;
           }
           invokeUserOnClose();
-          restorePopoverFocus(activeBeforeClose, wasInsideOrLost);
+          if (mounted) restorePopoverFocus(activeBeforeClose, wasInsideOrLost);
+          else focusDuringMount = activeBeforeClose;
         },
       });
       // UI-CLOSE-DURING-MOUNT (tests/fe-sweep-r2-track-07.test.mjs):
       // The renderer owns insertion. A synchronous close during appendChild
       // must not reattach the dialog or install handlers on the closed view.
-      if (overlayAc.signal.aborted) return { kind, controller, mounted: false };
+      prevFocus = previousFocus && !safeElContains(mounted?.element, previousFocus) ? previousFocus : null;
+      if (overlayAc.signal.aborted) {
+        // Only now can we tell if the focused node belonged to the closed dialog.
+        restorePopoverFocus(focusDuringMount, insideOrLost(focusDuringMount));
+        return { kind, controller, mounted: false };
+      }
     } catch (err) {
       teardownOverlay();
       try { mounted?.destroy?.(); } catch { recordFallback('v6-workbench-bridge:catch_mount_destroy'); }
@@ -1889,9 +1897,6 @@ export class V6Workbench {
         this.closeActivePopover();
       }, { signal: overlayAc.signal, capture: true });
     }
-    prevFocus = previousFocus && !safeElContains(mounted?.element, previousFocus)
-      ? previousFocus
-      : null;
     const stops = mounted?.element ? visibleDialogTabStops(mounted.element) : [];
     const focusTarget = stops.find(node => node.matches?.('input:not([type=checkbox]), textarea, select'))
       || stops.find(node => node.matches?.('button[aria-pressed="true"]'))
@@ -1902,8 +1907,7 @@ export class V6Workbench {
     }
     this._activePopoverCleanup = () => {
       const activeBeforeClose = doc.activeElement;
-      const wasInsideOrLost = !activeBeforeClose || activeBeforeClose === doc.body || activeBeforeClose === doc.documentElement
-        || safeElContains(mounted?.element, activeBeforeClose);
+      const wasInsideOrLost = insideOrLost(activeBeforeClose);
       teardownOverlay();
       mounted?.destroy?.();
       controller?.close?.();
