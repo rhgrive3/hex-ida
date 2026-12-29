@@ -247,6 +247,19 @@ export class SparseByteBuffer {
   }
 }
 
+// REG-MACHO-REPLAY-WORK (tests/chained-imports-unwind-budget.test.mjs).
+// A sparse backing belongs to one open. Keep only the numeric usage counters
+// across misses, never an abandoned parser's image, heap or metadata budget.
+const sourceWork = new WeakMap();
+
+export function trackSourceOperations(bytes, used) {
+  const work = sourceWork.get(bytes);
+  if (!work) return;
+  work.replayedOperations = work.used?.operations ?? 0;
+  used.operations = work.replayedOperations;
+  work.used = used;
+}
+
 export async function parseSourceRanges(source, parser, parserOptions = {}, options = {}) {
   const pageSize = options.pageSize ?? 256 * 1024;
   // `pageSize` historically is also a hard per-read ceiling. Keep that API
@@ -259,6 +272,8 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
   if (!Number.isSafeInteger(maxCachedBytes) || maxCachedBytes <= 0) throw new ByteSourceLimitError('maxCachedBytes must be a positive safe integer');
   if (!Number.isSafeInteger(maxReads) || maxReads <= 0) throw new ByteSourceLimitError('maxReads must be a positive safe integer');
   const sparse = new SparseByteBuffer(source.size);
+  const work = {};
+  sourceWork.set(sparse, work);
   sparse.readAheadSize = Math.min(maxPageSize, Math.max(pageSize, 128 * 1024));
   let reads = 0;
   let parserPasses = 0;
@@ -326,6 +341,7 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
       image.metadata.sourceReads = {
         requests: reads,
         parserPasses,
+        ...(work.used && { replayedOperations: work.replayedOperations }),
         cachedBytes,
         evictedBytes,
         cacheBudgetExhausted,

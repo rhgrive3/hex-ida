@@ -103,7 +103,9 @@ const META_ORD_SENTINEL = 0x1ff;
 // while their predecessors are still alive. The five columns are 32 B/slot.
 function allocateSiteStore(imgFileOffset, previous, budget) {
   const capacity = previous ? previous.capacity * 2 : 64;
-  if (!budget.take({ objects: 11, estimatedHeapBytes: capacity * 32 + 1536 }, 'chained-site-storage')) return null;
+  // Five column allocations and, on growth, five bulk copies. Restarts
+  // repeat that work even though they release the previous pass's storage.
+  if (!budget.take({ operations: previous ? 10 : 5, objects: 11, estimatedHeapBytes: capacity * 32 + 1536 }, 'chained-site-storage')) return null;
   const store = {
     imgFileOffset,
     count: previous?.count ?? 0,

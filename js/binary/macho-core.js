@@ -1,4 +1,5 @@
 import { ByteView } from './reader.js';
+import { trackSourceOperations } from './source-reader.js';
 import { BinaryImage, functionSeed } from './model.js';
 import { chainedPointerSites, parseChainedImports, parseChainedBindingSites, parseClassicBindings, parseExportTrie, resolveMachOPointer } from './macho-dyld.js';
 import { MACHO_METADATA_LIMITS, createMachOMetadataBudget, ensureMachOMetadataBudget, markMachOMetadataPartial } from './macho-budget.js';
@@ -401,6 +402,7 @@ function parseThin(bytes, opts) {
     },
   });
   const metadataBudget = ensureMachOMetadataBudget(image, createMachOMetadataBudget(image, { signal: opts.signal, limits: opts.metadataLimits }));
+  trackSourceOperations(bytes, metadataBudget.used);
   Object.defineProperty(metadataBudget, '__machoResidentIdentity', {
     value: { ...residentIdentity, architecture: arch, dyldCacheBinding },
     enumerable: false,
@@ -1808,11 +1810,13 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
       let x;
       try { x = r.uleb(p, 10, end); }
       catch (e) {
-        if (e?.code === 'BINARY_SOURCE_RANGE_MISSING') throw e;
+        // A source restart also discards the unflushed prefix of this batch.
+        // Account for those starts and the attempted decode before replay.
         if (inBatch) {
           flushBatch();
           if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
         }
+        if (e?.code === 'BINARY_SOURCE_RANGE_MISSING') throw e;
         status.complete = false; status.partialReason = 'truncated-leb';
         image.warnings.push(`LC_FUNCTION_STARTS: ${e.message}`); break;
       }

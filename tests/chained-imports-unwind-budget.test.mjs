@@ -150,3 +150,40 @@ test('source-backed chain decoding needs bounded passes as the page count grows'
     assert.equal(auditBinary(image).errors, 0);
   }
 });
+
+// REG-MACHO-REPLAY-WORK: __DATA_CONST exceeds the cache, so staging is
+// declined. Previously 28 passes spent 561,783 checks but reported 43,148.
+test('unstaged chained fixups share one operation limit across source restarts', async () => {
+  const { file } = denseChains(32, true);
+  const pageSize = 0x4000, operations = 50_000;
+  const { signal } = new AbortController();
+  let checks = 0;
+  Object.defineProperty(signal, 'aborted', { get() { checks++; return false; } });
+  const image = await openBinarySource(file, {
+    signal, metadataLimits: { operations },
+    ranges: { pageSize, maxPageSize: pageSize, maxCachedBytes: 23 * pageSize },
+  });
+  const { sourceReads, machoMetadata, chainedFixups } = image.metadata;
+  assert.ok(sourceReads.parserPasses > 2);
+  assert.ok(checks > 0 && checks <= operations, `${checks} checks across ${sourceReads.parserPasses} passes`);
+  assert.equal(machoMetadata.used.operations, operations);
+  assert.ok(machoMetadata.reasons.includes('budget:chained-pointer:operations'));
+  assert.equal(chainedFixups.bindingSitesComplete, false);
+  assert.deepEqual(image.imports.map(i => i.sites.length), [1, 0, 0]);
+  assert.equal(auditBinary(image).errors, 0);
+});
+
+test('source restarts charge replayed operations but discard temporary site storage', async () => {
+  const { file } = denseChains(4, true);
+  const resident = openBinary(file);
+  const { used } = resident.metadata.machoMetadata;
+  const image = await openBinarySource(file, {
+    metadataLimits: { estimatedHeapBytes: used.estimatedHeapBytes },
+    ranges: { pageSize: 0x4000, prefetch: false },
+  });
+  const { sourceReads, machoMetadata, chainedFixups } = image.metadata;
+  assert.ok(sourceReads.replayedOperations >= 4 * 0x4000 / 8);
+  assert.deepEqual(machoMetadata.used, { ...used, operations: used.operations + sourceReads.replayedOperations });
+  assert.equal(chainedFixups.bindingSitesComplete, true);
+  assert.deepEqual(image.imports, resident.imports);
+});
