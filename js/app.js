@@ -44,8 +44,7 @@ import { isNotesIdbAvailable, NotesIdbBackend } from './platform/notes-idb.js';
 import { formatProjectError } from './project/errors.js';
 import { createLazyAppAnalysisQueryAPI } from './analysis/query/lazy-app-adapter.js';
 import { createPinpointEvidenceStore } from './analysis/pinpoint-evidence-store.js';
-import { appProducerAbortError, onSignalAbort, waitForAppDependency, waitForAppProducer } from './analysis/producer-wait.js';
-import { waitForInteractive } from './analysis/interactive-priority.js';
+import { appProducerAbortError, onSignalAbort, waitForAppDependency, waitForAppProducer, waitForInteractive } from './analysis/producer-wait.js';
 import { clearSchemaRecoveryTasks } from './analysis/schema-recovery-task.js';
 import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, noProgramRegionsRead, overviewInputKey, storableOverview } from './cache/analysis-resume.js';
 import {

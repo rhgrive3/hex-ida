@@ -738,6 +738,7 @@ static inline uint8_t infer_vec_ret_elem_bits(const IrInst* insts, uint32_t inst
 }
 
 static constexpr uint32_t kLocalClobber = 1u;
+static constexpr uint32_t kForwardedGpClobber = 3u;
 static constexpr uint32_t kScalarSnapshot = 2u;
 static constexpr uint32_t kMaxStackMirrorBytes = 4096u;
 
@@ -7040,7 +7041,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       return v.reg_class == REG_CLASS_VEC && v.width == 128u &&
           v.imm < 8u && v.subop == CLOBBER_FULL;
     };
-    auto mark_local = [&](uint32_t id, uint32_t limit, uint32_t block, bool snapshot = false) {
+    auto mark_local = [&](uint32_t id, uint32_t limit, uint32_t block, bool snapshot = false, bool forwarded = false) {
       id = follow_copies(input.insts, inst_count, id);
       if (id >= limit || !use_counts[id]) return;
       const auto& v = input.insts[id];
@@ -7058,7 +7059,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         annotate_clobber[id] = kScalarSnapshot;
         materialized[id] = 1u;
       } else if (!annotate_clobber[id]) {
-        annotate_clobber[id] = kLocalClobber;
+        annotate_clobber[id] = forwarded && gp && v.imm <= 3u ? kForwardedGpClobber : kLocalClobber;
       }
     };
     for (uint32_t b = 0u; b < input.block_count; ++b) {
@@ -7096,6 +7097,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         continue;
       }
       auto mark_operand = [&](uint32_t id) { mark_local(id, i, u.block); };
+      auto mark_argument = [&](uint32_t id) { mark_local(id, i, u.block, false, true); };
       if (u.op == OP_FLAG_ADD || u.op == OP_FLAG_SUB || u.op == OP_FLAG_TST) {
         mark_local(u.src0, i, u.block, true);
         mark_local(u.src1, i, u.block, true);
@@ -7131,7 +7133,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       } else if (u.op == OP_CALL || u.op == OP_TAILCALL) {
         if (input.call_args && u.call_arg_off <= input.call_arg_count &&
             u.call_arg_cnt <= input.call_arg_count - u.call_arg_off) {
-          for (uint32_t k = 0u; k < u.call_arg_cnt; ++k) mark_operand(input.call_args[u.call_arg_off + k]);
+          for (uint32_t k = 0u; k < u.call_arg_cnt; ++k) mark_argument(input.call_args[u.call_arg_off + k]);
         } else {
           mark_operand(u.src0); mark_operand(u.src1); mark_operand(u.src2);
         }
@@ -7140,7 +7142,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       }
       if (u.op == OP_ICALL && input.call_args && u.call_arg_off <= input.call_arg_count &&
           u.call_arg_cnt <= input.call_arg_count - u.call_arg_off) {
-        for (uint32_t k = 0u; k < u.call_arg_cnt; ++k) mark_operand(input.call_args[u.call_arg_off + k]);
+        for (uint32_t k = 0u; k < u.call_arg_cnt; ++k) mark_argument(input.call_args[u.call_arg_off + k]);
       }
     }
     for (uint32_t i = 0u; i < inst_count; ++i) {
@@ -10820,9 +10822,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         // REG-DISPLAY-INFERRED-X1 (test_objc_dispatch_display_native):
         // the bridge guesses a scalar X0 result from caller-side writes.
         // That guess cannot rule out a live X1..X3. Capture it once as
-        // unknown only for a recognized local use. A return via MOV X0,X1
+        // unknown only when forwarded to a call. A return via MOV X0,X1
         // must still retry multi-piece planning (contradicted_guesses).
-        const bool guessed_scalar = annotate_clobber[i] == kLocalClobber &&
+        // REG-ELF-REL32-STRINGS (hex-ida-mcp.test.mjs): ADD W1,W1,W0,SXTB
+        // is not a forwarded X1. Keep the retry that recovers scan(choose(2)).
+        const bool guessed_scalar = annotate_clobber[i] == kForwardedGpClobber &&
             dwr && dwr->proto_inferred && !dwr->callee_inferred &&
             !dwr->library_proto && dwr->ret_value_count == 1u &&
             dwr->abi.ret.kind == hex::decomp::ir::CallReturnKind::GPR1;
