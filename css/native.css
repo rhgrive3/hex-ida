@@ -622,7 +622,11 @@
   .app > .ui-route-host { grid-area: 2 / 1 / 10 / -1; padding: 0 0 calc(24px + var(--ui-safe-bottom)); background: var(--nt-window); }
   .app[data-at="function"] > .ui-route-host { grid-row: 2 / 8; padding: 0; }
   .ui-route-host > .ui-screen.ui-screen { width: 100%; max-width: none; margin: 0; padding: 0; }
-  .app .ui-route-host > .ui-screen > .ui-screen-head { position: absolute; top: 0; left: 0; max-width: 100%; min-height: 0; height: 1px; margin: 0; padding: 0; border: 0; overflow: hidden; clip-path: inset(50%); pointer-events: none; white-space: nowrap; }
+  .app .ui-route-host > .ui-screen > .ui-screen-head:not(.ui-workspace-head) { position: absolute; top: 0; left: 0; max-width: 100%; min-height: 0; height: 1px; margin: 0; padding: 0; border: 0; overflow: hidden; clip-path: inset(50%); pointer-events: none; white-space: nowrap; }
+  /* Function headings own real controls. Hide just the duplicate title,
+     not the tabs or actions, and keep the strip below the app toolbar. */
+  .app .ui-route-host > .ui-screen[data-screen="function"] > .ui-workspace-head { min-height: 48px; height: auto; margin: 0; padding: 0 4px; gap: 4px; }
+  .ui-workspace-head > .ui-screen-head-copy { position: absolute; top: 0; left: 0; max-width: 100%; clip-path: inset(50%); pointer-events: none; white-space: nowrap; }
   .ui-explorer-controls { gap: 8px; background: var(--nt-window); border: 0; padding: 8px 12px; margin: 0; }
   .ui-tab-rail { height: 32px; padding: 0; border: 0; border-radius: 7px; background: var(--nt-fill); overflow: hidden; } .ui-tabs { gap: 0; border: 0; padding: 2px; } .app .ui-tab { min-height: 28px; height: 28px; padding: 0 12px; border: 0; border-radius: 5.5px; background: transparent; color: var(--nt-label); font-size: 13px; font-weight: 400; box-shadow: none; position: relative; } .app .ui-tab::after { content: ""; position: absolute; inset: -8px 0; } .app .ui-tab.active { background: var(--nt-control); color: var(--nt-label); box-shadow: 0 .5px 2px rgb(0 0 0 / .28); font-weight: 600; }
   .app .ui-search-field { height: 34px; min-height: 0; border: 0; border-radius: 7px; background: var(--nt-fill); font-size: 16px; }
