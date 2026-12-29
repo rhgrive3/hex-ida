@@ -1956,6 +1956,19 @@ function sectionItems(app, query) {
 
 // The file-backed range stays authoritative for navigation. A zero-fill
 // section also has a virtual size; show both without changing its mapping.
+export function explorerSectionRow(app, router, item) {
+  return sectionIndexRow(item, () => {
+    // A zero-fill or empty region has no file bytes. selectRegion owns the
+    // explanation; a second Code navigation would try the same unreadable VA.
+    const region = item.region;
+    if (region.zerofill || region.size === 0n) {
+      app.selectRegion(region, { silent: true });
+      return;
+    }
+    openProductSection(app, router, region);
+  });
+}
+
 export function sectionIndexRow(item, onSelect) {
   const row = listRow({ title: item.name, subtitle: addressText(item.addr), meta: String(item.size) + ' bytes', onClick: onSelect });
   if (item.region.zerofill && item.region.declaredSize != null) {
@@ -3342,7 +3355,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
     }
     if (scope === 'sections') {
       const items = sectionItems(app, q);
-      showRows(items, (item) => sectionIndexRow(item, () => { app.selectRegion(item.region, { silent: true }); router.navigate('/code/' + BigInt(item.addr).toString()); }), text('表示できるセクションがありません。', 'No sections are available.'));
+      showRows(items, (item) => explorerSectionRow(app, router, item), text('表示できるセクションがありません。', 'No sections are available.'));
       return;
     }
     const makeAddrRowAction = (rawAddr, label, refLabel = '') => {
@@ -9093,7 +9106,12 @@ export function installProductUI(app, { beforeStart } = {}) {
      */
     onState: ({ current }) => {
       const id = current?.route?.id || null;
-      if (lastRouteId != null && id !== lastRouteId) { closeMenu(); closeAllSheets(); }
+      if (lastRouteId != null && id !== lastRouteId) {
+        closeMenu();
+        // REG-RESULT-BACK: a result list that Back brought back is kept (js/ui/kept-sheet.js).
+        document.dispatchEvent(new CustomEvent('hex:screen-leaving'));
+        closeAllSheets();
+      }
       lastRouteId = id;
       if (assistant?.isOpen()) assistant.refresh();
       syncNavButtons();

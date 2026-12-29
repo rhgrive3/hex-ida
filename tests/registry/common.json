@@ -1302,6 +1302,14 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/result-list.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
       "path": "tests/ui/graphics-leads.browser.mjs",
       "runner": "node-script",
       "lane": "browser",

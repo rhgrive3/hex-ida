@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { queryFunctions, queryFunctionsFast, queryStrings } from '../../js/ui/explorer-index.js';
+import { SymbolIndex } from '../../js/symbols.js';
+import { queryFunctions, queryFunctionsFast, queryStrings, functionSizeLookup } from '../../js/ui/explorer-index.js';
 
 const functions = Array.from({ length:601 }, (_, i) => ({ address:BigInt(0x1000 + i * 4), name:`function_${i}`, size:4n }));
 let snapshots = 0;
@@ -124,6 +125,67 @@ console.log('ok — explorer paging, bounded stale recovery and source completen
     assert.equal((await queryFunctionsFast(canonical, 'hit', {sort})).items[0].estimatedSize, undefined,
       'filtered canonical rows cannot establish adjacency');
   }
+}
+
+// REG-EXPLORER-CROSS-SECTION: exact extents must fit in the code section,
+// even inside a larger overlapping segment. Unknowns do not win size-sort.
+{
+  const first = 0x1010n, second = 0x1020n, third = 0x1100n, orphan = 0x2000n;
+  const regions = [
+    {vmAddr:0x1000n, size:0x200n, exec:true},
+    {vmAddr:first, size:0x20n, exec:true},
+  ];
+  const store = {get:key => key === 'regions' ? regions : null};
+  const starts = [first, second, third, orphan], sizes = [0x100n, 0x10n, 0x20n, 0x400n];
+  const fromSymbolIndex = {store, symbols:{
+    funcs:starts, addrs:starts, names:['cross', 'at-end', 'within', 'out-of-map'],
+    _functionEnd:i=>starts[i] + sizes[i],
+    functionAt(addr) {
+      const i = starts.indexOf(addr);
+      return i < 0 ? null : {start:addr, end:addr + sizes[i], index:i};
+    },
+  }};
+  const fromQuery = {store, analysisQueries:{
+    async snapshot() { return {}; },
+    async functions() {
+      return {value:starts.map((address,i)=>({address, size:sizes[i]})), completeness:'complete'};
+    },
+  }};
+  const expected = [[third, 0x20n], [second, 0x10n], [first, null], [orphan, null]];
+  for (const source of [fromSymbolIndex, fromQuery]) {
+    const {items} = await queryFunctionsFast(source, '', {sort:'size'});
+    assert.deepEqual(items.map(row=>[row.addr,row.size]), expected);
+    assert.equal(items.find(row=>row.addr===first).estimatedSize, undefined, 'do not turn a rejected extent into a fabricated size');
+  }
+  assert.equal((await queryFunctions(fromQuery, 'cross'))[0].size, null, 'filtered canonical path validates size too');
+  const lookup = functionSizeLookup(fromSymbolIndex);
+  assert.deepEqual(lookup(first), {size:null});
+  assert.deepEqual(lookup(second), {size:0x10n});
+  assert.deepEqual(lookup(orphan), {size:null});
+}
+
+// #10247: a rejected declaration and an absent declaration both produce
+// a null effective end in SymbolIndex. Only the latter admits a gap estimate.
+{
+  const funcs = [0x1010n, 0x1020n, 0x1028n];
+  const regions = [{vmAddr:0x1010n, size:0x20n, exec:true}];
+  const symbols = new SymbolIndex({ funcs, regions, funcEnds:BigUint64Array.of(0x1110n, 0n, 0x1030n) });
+  const source = {symbols, store:{get:key => key === 'regions' ? regions : null}};
+  assert.equal(symbols.functionAt(funcs[0]).end, null);
+  const {items} = await queryFunctionsFast(source, '', {sort:'size'});
+  assert.equal(items.at(-1).addr, funcs[0]);
+  assert.equal(items.at(-1).estimatedSize, undefined);
+  assert.equal(items.find(row => row.addr === funcs[1]).estimatedSize, 8n);
+  const lookup = functionSizeLookup(source);
+  assert.deepEqual(lookup(funcs[0]), {size:null});
+  assert.deepEqual(lookup(funcs[1]), {size:null, estimatedSize:8n});
+  assert.deepEqual(lookup(funcs[2]), {size:8n});
+  const page = await queryFunctions({...source, analysisQueries:{
+    async snapshot() { return {}; },
+    async functions() { return {value:funcs.map(address => ({address})), completeness:'complete'}; },
+  }}, '');
+  assert.equal(page[0].estimatedSize, undefined);
+  assert.equal(page[1].estimatedSize, 8n);
 }
 
 // REG-EXPLORER-SIZE: page tails and duplicate labels must agree with the
