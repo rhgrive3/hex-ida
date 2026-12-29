@@ -10,23 +10,28 @@
  *   5. scanSourceStrings (bounded range string scan)
  *
  * Usage:
+ *   node tools/perf/large-binary-memory.mjs --stress   # synthetic, no external fixtures
  *   node tools/perf/large-binary-memory.mjs [--json] [--synthetic-170mb] [--out <md-path>]
  */
 
+import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { open, stat, writeFile, mkdir, readFile } from 'node:fs/promises';
+import { open, stat, writeFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import v8 from 'node:v8';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { wasmCreateArm64ProgramScanSession } from '../../js/core/hex-engine-bridge.js';
+import { getHexEngineExports } from '../../js/core/hex-engine-wasm.js';
 import { openBinarySource } from '../../js/binary/index.js';
 import { describeBinaryImage } from '../../js/platform/describe.js';
 import { scanSourceStrings } from '../../js/bytesource/strings.js';
 import { RangeReader } from '../../js/bytesource/range-reader.js';
 import { resolveStrippedObjcMethods, resolveStrippedObjcMethodsFromReader } from '../../js/analysis/apple/objc-method-resolver.js';
 
+const MIB = 1024 * 1024;
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const FIXTURES_DIR = path.join(ROOT, 'tests', '.real-fixtures');
 
@@ -75,7 +80,9 @@ export async function ensureSynthetic170MbMachO(targetPath) {
   try {
     const st = await stat(targetPath);
     if (st.size === TARGET_SIZE) return targetPath;
-  } catch { /* create */ }
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
 
   await mkdir(path.dirname(targetPath), { recursive: true });
   const fh = await open(targetPath, 'w');
@@ -169,18 +176,35 @@ export async function ensureSynthetic170MbMachO(targetPath) {
   return targetPath;
 }
 
+export class MemoryPeaks {
+  sampledPeakHeapBytes = 0;
+  sampledPeakArrayBuffersBytes = 0;
+  sampledPeakCombinedBytes = 0;
+
+  sample({ heapUsed, arrayBuffers }) {
+    this.sampledPeakHeapBytes = Math.max(this.sampledPeakHeapBytes, heapUsed);
+    this.sampledPeakArrayBuffersBytes = Math.max(this.sampledPeakArrayBuffersBytes, arrayBuffers);
+    this.sampledPeakCombinedBytes = Math.max(this.sampledPeakCombinedBytes, heapUsed + arrayBuffers);
+  }
+
+  // REG-WO5-B1 (tests/performance/large-file-stability.test.mjs): a 128 MiB
+  // file fails above 384 MiB on either metric. Heap and buffer peaks can
+  // occur at different stages, so only sum values from the same sample.
+  passesB1(size, peakRss) {
+    const limit = size + 256 * MIB;
+    return peakRss <= limit && this.sampledPeakCombinedBytes <= limit;
+  }
+}
+
 async function profileBinary(label, filePath) {
+  const started = performance.now();
   const { size, sha256 } = await sha256FileStream(filePath);
   const stages = [];
-  let peakRss = 0;
-  let peakHeap = 0;
-  let peakAb = 0;
+  const peaks = new MemoryPeaks();
 
   const recordStage = (name, ms, extra = {}) => {
     const m = snapMem();
-    peakRss = Math.max(peakRss, m.rss);
-    peakHeap = Math.max(peakHeap, m.heapUsed);
-    peakAb = Math.max(peakAb, m.arrayBuffers);
+    peaks.sample(m);
     stages.push({
       stage: name,
       ms: Number(ms.toFixed(1)),
@@ -224,10 +248,10 @@ async function profileBinary(label, filePath) {
     });
 
     const t2 = performance.now();
-    const strRes = await scanSourceStrings(image, bs, { maxStrings: 200_000 });
+    const strRes = await scanSourceStrings(image, image.source, { limit: 200_000 });
     const strMs = performance.now() - t2;
     recordStage('3_scanSourceStrings', strMs, {
-      strings: strRes?.strings?.length ?? strRes?.length ?? 0,
+      strings: strRes.results.length, capped: strRes.capped, cancelled: strRes.cancelled,
       readerBytesReadMiB: mb(reader.stats().bytesRead),
       readerCachedMiB: mb(reader.stats().cachedBytes),
     });
@@ -239,19 +263,24 @@ async function profileBinary(label, filePath) {
       sizeMiB: mb(s.space_size),
     }));
 
+    const peakRss = process.resourceUsage().maxRSS * 1024;
     return {
       label,
       filePath,
+      elapsedMs: performance.now() - started,
+      peakRssBytes: peakRss,
+      ...peaks,
       sizeBytes: size,
       sizeMiB: mb(size),
       sha256,
       peakRssMiB: mb(peakRss),
-      peakHeapMiB: mb(peakHeap),
-      peakArrayBuffersMiB: mb(peakAb),
+      peakHeapMiB: mb(peaks.sampledPeakHeapBytes),
+      peakArrayBuffersMiB: mb(peaks.sampledPeakArrayBuffersBytes),
+      peakCombinedMiB: mb(peaks.sampledPeakCombinedBytes),
       rssRatio: Number((peakRss / size).toFixed(2)),
       firstScreenMs: Number((openMs + descMs).toFixed(1)),
       b1LimitMiB: Number((mb(size) + 256).toFixed(2)),
-      b1Pass: mb(peakRss) <= mb(size) + 256,
+      b1Pass: peaks.passesB1(size, peakRss),
       b2Pass: (openMs + descMs) <= 10_000,
       readerStats: reader.stats(),
       stages,
@@ -365,8 +394,286 @@ function compareObjcModes() {
   }
 }
 
+const TEXT_VA = 0x100000300n;
+
+// Keep the files sparse even on machines without sparse filesystem support.
+// Every valid image has live data near EOF, so a prefix-only parser fails.
+function sparseReader(size, parts, sample) {
+  return new RangeReader({
+    size,
+    async readRaw(offset, length) {
+      assert.ok(length <= 2 * MIB, 'oversized physical read');
+      const out = new Uint8Array(length);
+      for (const [at, bytes] of parts) {
+        const lo = Math.max(at, offset), hi = Math.min(at + bytes.length, offset + length);
+        if (lo < hi) out.set(bytes.subarray(lo - at, hi - at), lo - offset);
+      }
+      sample();
+      return out;
+    },
+  }, { maxCachedBytes: 4 * MIB });
+}
+
+function denseMachO(header, size, count, dataSize = 2 * MIB) {
+  // Extend the test fixture's executable section. Replace LC_FUNCTION_STARTS
+  // and LC_MAIN with LC_SYMTAB and a non-executable string segment near EOF.
+  const dv = new DataView(header.buffer);
+  const u32 = (at, n) => dv.setUint32(at, n, true);
+  const u64 = (at, n) => dv.setBigUint64(at, BigInt(n), true);
+  const code = new Uint32Array(count * 2);
+  const symbols = new Uint8Array(count * 16);
+  const names = new Uint8Array(1 + count * 16);
+  const table = new DataView(symbols.buffer);
+  const encoder = new TextEncoder();
+  const namesOff = size - dataSize;
+  const symOff = namesOff - symbols.length;
+  for (let i = 0; i < count; i++) {
+    code[2 * i] = 0x94000000; // BL to the function itself
+    code[2 * i + 1] = 0xd65f03c0;
+    const pos = i * 16;
+    table.setUint32(pos, pos + 1, true);
+    symbols[pos + 4] = 0x0e; // N_SECT
+    symbols[pos + 5] = 1;
+    table.setBigUint64(pos + 8, TEXT_VA + BigInt(i * 8), true);
+    names.set(encoder.encode('_stress_' + i), pos + 1);
+  }
+  const textEnd = 0x300 + code.byteLength;
+  u64(64, textEnd); u64(80, textEnd); u64(144, code.byteLength);
+  header.fill(0, 240);
+  u32(20, 240 + 24 + 152 - 32);
+  u32(240, 2); u32(244, 24); u32(248, symOff); u32(252, count);
+  u32(256, namesOff); u32(260, names.length);
+  const seg = 264, sec = seg + 72;
+  const dataVA = 0x100000000n + BigInt(namesOff);
+  u32(seg, 0x19); u32(seg + 4, 152);
+  header.set(encoder.encode('__DATA'), seg + 8);
+  u64(seg + 24, dataVA); u64(seg + 32, dataSize);
+  u64(seg + 40, namesOff); u64(seg + 48, dataSize);
+  u32(seg + 56, 3); u32(seg + 60, 3); u32(seg + 64, 1);
+  header.set(encoder.encode('__cstring'), sec);
+  header.set(encoder.encode('__DATA'), sec + 16);
+  u64(sec + 32, dataVA); u64(sec + 40, dataSize);
+  u32(sec + 48, namesOff); u32(sec + 64, 2);
+  return [[0, header.subarray(0, 0x300)], [0x300, new Uint8Array(code.buffer)],
+    [symOff, symbols], [namesOff, names]];
+}
+
+async function analyzeDense(image, count, cancel, sample) {
+  assert.equal(image.functions.length, count);
+  assert.equal(image.symbols.length, count);
+  const bytes = await image.readVirtualAsync(TEXT_VA, count * 8);
+  const words = new Uint32Array(bytes.buffer, bytes.byteOffset, count * 2);
+  const session = wasmCreateArm64ProgramScanSession({
+    rangeStart: TEXT_VA, totalWords: words.length, functionStarts: image.functions.map(f => f.address),
+  });
+  assert.ok(session, 'WASM scan must be available on every reopen');
+  let calls = 0;
+  try {
+    session.scanChunk(words, words.length, (_, from, to, n) => {
+      assert.equal(from[0], TEXT_VA + BigInt(calls * 8));
+      assert.equal(to[n - 1], TEXT_VA + BigInt((calls + n - 1) * 8));
+      calls += n;
+      sample();
+    });
+  } finally {
+    session.dispose();
+  }
+  assert.equal(calls, count);
+  const wasmBytes = getHexEngineExports().memory.buffer.byteLength;
+  assert.ok(wasmBytes <= 64 * MIB);
+  const ac = new AbortController();
+  const scan = await scanSourceStrings(image, image.source, {
+    signal: ac.signal, utf16: false, limit: count + 1,
+    onProgress() {
+      sample();
+      if (cancel) ac.abort();
+    },
+  });
+  assert.equal(scan.cancelled, cancel);
+  assert.equal(scan.capped, false);
+  assert.ok(scan.results.length > 0);
+  if (!cancel) assert.equal(scan.results.length, count);
+  return { functions: image.functions.length, symbols: image.symbols.length, calls, strings: scan.results.length, wasmBytes };
+}
+
+export async function stressLargeFiles({ count = 32768, cycles = 12 } = {}) {
+  const started = performance.now();
+  const { makeElf64Fixture, makePe64Fixture, makeFatMachOFixture, makeMachO64Fixture } =
+    await import('../../tests/universal-binary.mjs');
+  const cases = [];
+  const peaks = new MemoryPeaks();
+  const sample = () => peaks.sample(process.memoryUsage());
+  async function run(label, size, parts, check) {
+    const reader = sparseReader(size, parts, sample);
+    const t0 = performance.now();
+    try {
+      const image = openBinarySource(reader.toByteSource(), {
+        ranges: { pageSize: 65536, maxPageSize: 2 * MIB, maxReads: 128, maxCachedBytes: 4 * MIB },
+      });
+      const result = await check(image);
+      sample();
+      const { bytesRead, cachedBytes } = reader.stats();
+      assert.ok(bytesRead <= 8 * MIB && cachedBytes <= 4 * MIB, label);
+      cases.push({ label, size, bytesRead, cachedBytes, ...result, ms: performance.now() - t0 });
+    } finally {
+      await reader.close();
+      assert.equal(reader.stats().cachedBytes, 0);
+    }
+  }
+  const small = 64 * MIB, large = 128 * MIB;
+  const elf = makeElf64Fixture();
+  new DataView(elf.buffer).setBigUint64(40, BigInt(small - 384), true);
+  await run('ELF', small, [[0, elf.subarray(0, 0x280)], [small - 384, elf.subarray(0x280)]], async pending => {
+    const image = await pending;
+    assert.equal(image.imports[0].name, 'puts');
+    assert.equal(image.bytes, null);
+  });
+  const pe = makePe64Fixture();
+  new DataView(pe.buffer).setUint32(0x188 + 40 + 20, large - 0x200, true);
+  await run('PE', large, [[0, pe.subarray(0, 0x400)], [0x600, pe.subarray(0x600)],
+    [large - 0x200, pe.subarray(0x400, 0x600)]], async pending => {
+    assert.equal((await pending).imports[0].name, 'ExitProcess');
+  });
+  const fat = makeFatMachOFixture();
+  new DataView(fat.buffer).setUint32(16, large - 0x4000);
+  await run('Fat', large, [[0, fat.subarray(0, 28)], [large - 0x4000, fat.subarray(0x4000)]], async pending => {
+    assert.equal((await pending).metadata.fat.selected.offset, BigInt(large - 0x4000));
+  });
+  const bad = makeMachO64Fixture();
+  new DataView(bad.buffer).setUint32(20, 0xffffffff, true);
+  await run('Mach-O oversized commands', large, [[0, bad]], p => assert.rejects(p, /load commands exceed file/));
+  new DataView(pe.buffer).setUint16(0x86, 65535, true);
+  await run('PE oversized sections', large, [[0, pe]], p => assert.rejects(p, /NumberOfSections/));
+  new DataView(fat.buffer).setUint32(20, 0xffffffff);
+  await run('Fat truncated slice', large, [[0, fat]], p => assert.rejects(p, /outside file bounds/));
+  new DataView(elf.buffer).setUint16(60, 65535, true);
+  await run('ELF truncated sections', small, [[0, elf.subarray(0, 0x280)]], async pending => {
+    assert.ok((await pending).warnings.some(w => w.includes('invalid ELF section count')));
+  });
+
+  const parts = denseMachO(makeMachO64Fixture(), large, count);
+  const opened = [];
+  const openDense = (label, cancel) => run(label, large, parts, async pending => {
+    const image = await pending;
+    assert.equal(image.bytes, null);
+    opened.push(new WeakRef(image));
+    return analyzeDense(image, count, cancel, sample);
+  });
+  await openDense('Mach-O', false);
+  const retained = [];
+  for (let i = 0; i < cycles; i++) {
+    await openDense('cancel-' + i, true);
+    if (globalThis.gc) {
+      // Weak references remain live until the current job finishes. Give
+      // pending reads and weak-map values separate turns to be released.
+      for (let turn = 0; turn < 3; turn++) {
+        await new Promise(resolve => setImmediate(resolve));
+        globalThis.gc();
+      }
+      const { heapUsed, arrayBuffers, rss } = process.memoryUsage();
+      // A just-finished async job can still root its most recent image.
+      // An image from a previous open must never survive the next close.
+      assert.ok(opened.slice(0, -1).every(ref => !ref.deref()), 'old image survived reopen');
+      const liveImages = opened.at(-1).deref() ? 1 : 0;
+      retained.push({ heapUsed, arrayBuffers, rss, liveImages });
+    }
+  }
+  // Compare post-GC samples with no live image, so a transient VM root
+  // is not confused with leaked buffers. Require a clean sample in every
+  // group of three cycles, including the final group.
+  if (retained.length >= 6) {
+    const idle = retained.filter(m => m.liveImages === 0);
+    for (let i = 0; i + 3 <= retained.length; i++) {
+      assert.ok(retained.slice(i, i + 3).some(m => !m.liveImages), 'no idle sample after three closes');
+    }
+    for (const m of idle) {
+      assert.ok(m.heapUsed <= idle[0].heapUsed + 4 * MIB, 'retained heap grew after disposal');
+      assert.ok(m.arrayBuffers <= idle[0].arrayBuffers + MIB, 'retained byte windows grew after disposal');
+    }
+  }
+  await openDense('reopen', false);
+  return { cases, retained, peakRssBytes: process.resourceUsage().maxRSS * 1024,
+    ...peaks, elapsedMs: performance.now() - started };
+}
+
+// REG-PROFILE-RSS: the 170 MiB sample previously inherited the allocator
+// footprint of three real fixtures. Measure the OS high-water mark once
+// per process. Heap and ArrayBuffer values remain stage samples.
+function profileInChild(label, filePath) {
+  return JSON.parse(execFileSync(process.execPath,
+    ['--expose-gc', '--no-concurrent-array-buffer-sweeping', fileURLToPath(import.meta.url),
+      '--profile-child', label, filePath], { encoding: 'utf8', timeout: 180_000 }));
+}
+
+async function stressFileBackedMachO() {
+  const { makeMachO64Fixture } = await import('../../tests/universal-binary.mjs');
+  const size = 128 * MIB, count = 32768, dataSize = 72 * MIB;
+  const cache = path.join(ROOT, '.cache');
+  await mkdir(cache, { recursive: true });
+  const dir = await mkdtemp(path.join(cache, 'stress-'));
+  try {
+    const filePath = path.join(dir, 'large.macho');
+    const fh = await open(filePath, 'wx');
+    try {
+      // Materialize the entire file. Scanning __cstring must cross the
+      // 64 MiB file reader cache boundary even on a zero-filled fixture.
+      const block = new Uint8Array(MIB);
+      for (let offset = 0; offset < size; offset += MIB) await fh.writeFile(block);
+      for (const [offset, bytes] of denseMachO(makeMachO64Fixture(), size, count, dataSize)) {
+        const { bytesWritten } = await fh.write(bytes, 0, bytes.length, offset);
+        assert.equal(bytesWritten, bytes.length);
+      }
+    } finally {
+      await fh.close();
+    }
+    const profile = profileInChild('Mach-O file-backed', filePath);
+    const { label, sizeBytes, elapsedMs, peakRssBytes, sampledPeakHeapBytes, sampledPeakArrayBuffersBytes,
+      sampledPeakCombinedBytes, firstScreenMs, b1Pass, b2Pass, readerStats, stages } = profile;
+    assert.equal(sizeBytes, size);
+    assert.equal(stages[1].functions, count);
+    assert.equal(stages[1].symbols, count);
+    assert.ok(stages[3].strings >= count && !stages[3].capped && !stages[3].cancelled);
+    assert.ok(readerStats.bytesRead >= dataSize);
+    assert.ok(b1Pass, `B1 peak RSS ${peakRssBytes} or heap + ArrayBuffers ${sampledPeakCombinedBytes} exceeded ${size + 256 * MIB} bytes`);
+    assert.ok(b2Pass, `B2 first screen ${firstScreenMs} exceeded 10000 ms`);
+    return { label, size, bytesRead: readerStats.bytesRead, cachedBytes: readerStats.cachedBytes,
+      functions: stages[1].functions, symbols: stages[1].symbols, strings: stages[3].strings,
+      ms: elapsedMs, peakRssBytes, sampledPeakHeapBytes, sampledPeakArrayBuffersBytes,
+      sampledPeakCombinedBytes, firstScreenMs, b1Pass, b2Pass };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2);
+  if (args[0] === '--stress') {
+    const started = performance.now();
+    // A separate process bounds even synchronous hangs and isolates OS maxRSS.
+    // V8 normally releases ArrayBuffers on a background thread after gc()
+    // returns. Finish sweeping before sampling the retained window count.
+    const output = execFileSync(process.execPath, ['--expose-gc', '--no-concurrent-array-buffer-sweeping',
+      '--max-old-space-size=256',
+      fileURLToPath(import.meta.url), '--stress-child'], { timeout: 240_000, encoding: 'utf8' });
+    const result = JSON.parse(output);
+    const fileCase = await stressFileBackedMachO();
+    result.cases.push(fileCase);
+    for (const metric of ['peakRssBytes', 'sampledPeakHeapBytes', 'sampledPeakArrayBuffersBytes', 'sampledPeakCombinedBytes']) {
+      result[metric] = Math.max(result[metric], fileCase[metric]);
+    }
+    result.elapsedMs = performance.now() - started;
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+  if (args[0] === '--stress-child') {
+    assert.equal(typeof globalThis.gc, 'function', 'stress mode requires explicit GC');
+    console.log(JSON.stringify(await stressLargeFiles(), null, 2));
+    return;
+  }
+  if (args[0] === '--profile-child') {
+    console.log(JSON.stringify(await profileBinary(args[1], args[2])));
+    return;
+  }
   if (args[0] === '--objc-child') {
     console.log(JSON.stringify(await profileObjcMode(args[1], args[2])));
     return;
@@ -386,14 +693,11 @@ async function main() {
     { label: 'YWP', filePath: path.join(FIXTURES_DIR, 'YWP') },
   ];
   if (includeSynth) {
-    const synthPath = await ensureSynthetic170MbMachO('/tmp/hex-w5/synth-170mb.macho');
+    const synthPath = await ensureSynthetic170MbMachO(path.join(ROOT, '.cache', 'hex-w5', 'synth-170mb.macho'));
     targets.push({ label: 'synthetic-170MiB-macho', filePath: synthPath });
   }
 
-  const results = [];
-  for (const t of targets) {
-    results.push(await profileBinary(t.label, t.filePath));
-  }
+  const results = targets.map(({ label, filePath }) => profileInChild(label, filePath));
 
   if (asJson) {
     console.log(JSON.stringify({ measuredAt: new Date().toISOString(), nodeVersion: process.version, results }, null, 2));
@@ -406,12 +710,14 @@ async function main() {
   lines.push(`- Node.js: \`${process.version}\``);
   lines.push(`- Measured with unified \`RangeReader\` (64 KiB pages, 64 MiB LRU cap)`);
   lines.push('');
+  lines.push('RSS is the per-process high-water mark. Heap and ArrayBuffer peaks are post-GC stage samples.');
+  lines.push('');
   lines.push('## Summary');
   lines.push('');
-  lines.push('| Binary | Size (MiB) | SHA-256 (prefix) | First Screen (ms) | Peak RSS (MiB) | Peak Heap (MiB) | Peak ArrayBuf (MiB) | B1 Limit (MiB) | B1 | B2 (<10s) |');
-  lines.push('|---|---:|---|---:|---:|---:|---:|---:|---|---|');
+  lines.push('| Binary | Size (MiB) | SHA-256 (prefix) | First Screen (ms) | Peak RSS (MiB) | Peak Heap (MiB) | Peak ArrayBuf (MiB) | Peak Heap + ArrayBuf (MiB) | B1 Limit (MiB) | B1 | B2 (<10s) |');
+  lines.push('|---|---:|---|---:|---:|---:|---:|---:|---:|---|---|');
   for (const r of results) {
-    lines.push(`| ${r.label} | ${r.sizeMiB} | \`${r.sha256.slice(0, 12)}\` | ${r.firstScreenMs} | ${r.peakRssMiB} | ${r.peakHeapMiB} | ${r.peakArrayBuffersMiB} | ${r.b1LimitMiB} | ${r.b1Pass ? 'PASS' : 'FAIL'} | ${r.b2Pass ? 'PASS' : 'FAIL'} |`);
+    lines.push(`| ${r.label} | ${r.sizeMiB} | \`${r.sha256.slice(0, 12)}\` | ${r.firstScreenMs} | ${r.peakRssMiB} | ${r.peakHeapMiB} | ${r.peakArrayBuffersMiB} | ${r.peakCombinedMiB} | ${r.b1LimitMiB} | ${r.b1Pass ? 'PASS' : 'FAIL'} | ${r.b2Pass ? 'PASS' : 'FAIL'} |`);
   }
   lines.push('');
   lines.push('## Stage-by-Stage Breakdown');

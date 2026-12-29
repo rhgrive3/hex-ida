@@ -221,6 +221,17 @@ export class SparseByteBuffer {
     return out;
   }
 
+  // Find the uncached interval containing a miss without enumerating all
+  // earlier gaps in a sparsely prefetched file.
+  missingSpanAt(offset) {
+    const position = nonNegativeBigInt(offset, 'missing span offset');
+    if (position >= this.size) return null;
+    const index = this.#firstChunkWithEndAfter(position);
+    const next = this.chunks[index];
+    if (next && next.start <= position) return null;
+    return { start: this.chunks[index - 1]?.end ?? 0n, end: next?.start ?? this.size };
+  }
+
   /**
    * The subranges of [start, end) that are not cached yet, in order. The
    * missing-error length reported by subarray() spans to the end of the whole
@@ -367,7 +378,27 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
             break;
           }
           if (++reads > maxReads) throw new ByteSourceLimitError(`binary metadata required more than ${maxReads} range reads`);
-          const requestLimit = Math.min(desiredRead, budgetRemaining);
+          let requestLimit = Math.min(desiredRead, budgetRemaining);
+          const pending = options.partialPrefetch;
+          if (pending) {
+            // REG-ELF-READ-AHEAD (tests/performance/large-file-stability.test.mjs):
+            // Count bytes already prefetched toward the first window when
+            // a full read would leave no cache for the next table.
+            if (reads === 1 && pending.readAhead && cursor === pending.offset && requestLimit === budgetRemaining) {
+              const needed = Math.max(wantedByParser, pending.length, desiredRead - pending.readAhead);
+              requestLimit = Math.min(requestLimit, needed);
+            }
+            // REG-ELF-WHOLE-GAP (tests/performance/large-file-stability.test.mjs):
+            // With e_phoff=0x600, shifting a 1024-byte window left from
+            // 0x280 strands the imports. Start at the miss unless the
+            // entire gap fits, then re-evaluate the gap on each later miss.
+            const gap = sparse.missingSpanAt(cursor);
+            if (gap) {
+              const limit = BigInt(requestLimit);
+              if (gap.end - gap.start <= limit) cursor = gap.start;
+              if (gap.end - cursor < limit) requestLimit = Number(gap.end - cursor);
+            }
+          }
           // A one-byte parser miss still gets a bounded read-ahead window.
           // The cache tracks the requested gap separately, so extending the
           // source read cannot change parser semantics and avoids one-read-per-byte storms.
