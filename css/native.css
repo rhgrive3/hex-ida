@@ -298,6 +298,15 @@
   html.product-ui-ready:has(.app.ui-code-route):not(:has(.selbar:not([hidden]))):has(.ui-delta-strip:not([hidden])) .toast {
     left: calc(var(--nt-side) + (100% - var(--nt-side)) * 4 / 5);
   }
+  /* #10247: at 820px in Japanese, wrapping the dismiss button onto a
+     second row put the restore strip 24px over the last assembly rows.
+     Keep the touch targets and trim only horizontal button padding.
+     See toastClearance in tests/ui/workbench-boundaries.browser.mjs. */
+  @media (min-width: 820px) and (max-width: 899px) {
+    html.product-ui-ready:has(.app.ui-code-route) .ui-delta-strip .ui-delta-btn {
+      padding-inline: 6px;
+    }
+  }
   @media (max-width: 819.98px) {
     /* No room for a second row of buttons beside them: as on a phone. */
     html.product-ui-ready:has(.app.ui-code-route) .ui-delta-strip .ui-delta-btn:not(.ui-delta-dismiss) { display: none; }

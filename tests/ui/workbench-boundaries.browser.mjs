@@ -493,6 +493,11 @@ async function toastClearance(page, main) {
     const stripRect = strip.getBoundingClientRect();
     const focusRetained = document.activeElement === dismiss;
     const dismissRect = dismiss.getBoundingClientRect();
+    // #10247: at the first tablet width with all four actions, preserve the
+    // touch targets without wrapping the dismiss button over the code.
+    const tabletActions = innerWidth === 820 ? [...strip.querySelectorAll('button')]
+      .map(button => button.getBoundingClientRect())
+      .map(rect => ({top:rect.top, width:rect.width, height:rect.height})) : null;
     const dismissHit = document.elementFromPoint((dismissRect.left + dismissRect.right) / 2,
       (dismissRect.top + dismissRect.bottom) / 2);
     // REG-RESTORE-NOTICE-ACTIONS: the notice must not cover the row's buttons.
@@ -509,6 +514,7 @@ async function toastClearance(page, main) {
     store.set({ deltaRestored: beforeRestore });
     if (hud) hud.hidden = wasHidden;
     return {
+      tabletActions,
       stripVisible: stripRect.width > 0 && stripRect.height > 0,
       stripDismissUsable: dismissHit === dismiss || dismiss.contains(dismissHit),
       focusRetained,
@@ -528,6 +534,13 @@ async function toastClearance(page, main) {
   assert.ok(metrics.stripVisible && metrics.stripDismissUsable && metrics.focusRetained, JSON.stringify(metrics));
   assert.equal(metrics.noticesOverlap, false, JSON.stringify(metrics));
   assert.equal(metrics.actionsCovered, 0, JSON.stringify(metrics));
+  if (metrics.tabletActions) {
+    assert.equal(metrics.tabletActions.length, 4);
+    for (const rect of metrics.tabletActions) {
+      assert.ok(rect.width >= 44 && rect.height >= 44, JSON.stringify(metrics));
+      assert.ok(Math.abs(rect.top - metrics.tabletActions[0].top) < 1, JSON.stringify(metrics));
+    }
+  }
   assert.ok(metrics.aloneMovedToCenter && metrics.stripInDock, JSON.stringify(metrics));
 }
 
