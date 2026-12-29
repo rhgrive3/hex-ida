@@ -1,7 +1,5 @@
 {
   "schemaVersion": 1,
   "description": "I-03: existing waivers only. Remove a path after its regression is green; adding it to this file does not authorize a new waiver.",
-  "remaining": [
-    "tests/decompiler/ir-shadow-gate.test.mjs"
-  ]
+  "remaining": []
 }
