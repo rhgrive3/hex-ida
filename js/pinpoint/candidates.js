@@ -31,7 +31,7 @@ import { plainFieldName } from '../fields.js';
 import { isCxxMemberField } from '../analysis/cxx/member-index.js';
 import { composePinpointFields } from '../pinpoint-fields.js';
 import { createPeripheralOwnerCheck } from '../purpose-scope.js';
-import { vendorsOf, vendorOf, vendorConflicts } from '../vendors.js';
+import { vendorsOf, vendorOf, vendorYields } from '../vendors.js';
 
 /** 目的 ID → アプリ地図カテゴリの対応。 */
 export const GOAL_TO_CATEGORY = Object.freeze({
@@ -662,7 +662,7 @@ export function buildClassContext(cls, goal, categoryOf, classStringHits, vendor
     selectors,
     strings: cxx ? 0 : ((classStringHits && classStringHits.get(cls.name)) || 0),
     vendor,
-    vendorConflict: vendorConflicts(goal?.id, vendor, goal?.text),
+    vendorConflict: vendorYields(goal?.id, vendor, goal?.text),
     peripheralPurposeScope: isPeripheralOwner(cls.name),
   };
 }

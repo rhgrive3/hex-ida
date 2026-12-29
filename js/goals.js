@@ -23,10 +23,18 @@ import { rustV0Callable } from './rtti.js';
  *             numeric: 数値計算がある / store: 値を書き換える /
  *             compare: しきい値と比べる / call: ほかを呼ぶ
  */
+/*
+ * REG-STATISTICS-TEXT (tests/goal-own-code.test.mjs). A line of a record screen,
+ * such as 「1プレイあたりの…合計HP」 or "Average damage per game", counts what
+ * happened in past games. The screen that lists such lines was the answer for HP
+ * and attack, and another one for damage and score.
+ */
+const STATISTICS_TEXT = /(?:プレイ|バトル|ゲーム|試合|1戦)(?:あたり|での)[^\r\n]{0,80}(?:平均|最高|合計|最多)[^\r\n]{0,40}|\b(?:average|total|most|highest|best)\b[^\r\n]{0,40}\bper[\s_-]+(?:game|play|match|battle|run)\b/i;
+
 export const GOALS = [
   {
     id: 'hp', ja: 'HP・体力', en: 'HP / health', icon: '❤️',
-    strong: [/\bhp\b/i, /health/i, /\blife\b/i, /体力/, /ライフ/, /耐久/],
+    strong: [/\bhp\b/i, /ＨＰ/, /health/i, /\blife\b/i, /体力/, /ライフ/, /耐久/],
     weak: [/damage/i, /ダメージ/, /heal/i, /revive/i, /回復/, /死亡/, /\bdie\b/i],
     /*
      * health は体力とは限らない。広告 SDK の死活監視（healthCheck）や
@@ -39,6 +47,7 @@ export const GOALS = [
       /battery[\s_-]*(?:health|life)/i,
       /(?:half|shelf)[\s_-]*life/i,
       /(?:hp|health)[\s_-]*(bar|label|gauge|view|icon|meter|slider|text|ui)\b/i,
+      STATISTICS_TEXT,
     ],
     expects: { numeric: true, store: true, compare: true },
   },
@@ -50,6 +59,7 @@ export const GOALS = [
       /power[\s_-]*(?:info|state|mode|sav(?:e|ing)|supply|management|battery|adapter|source|of[\s_-]*(?:2|two|10|ten)|consumption|usage|budget|button|key|off|on|thermal|up[\s_-]*self[\s_-]*test)/i,
       /(?:signal|wifi|password|encryption|blur|shadow)[\s_-]*strength/i,
       /\b(?:(?:c|name)[\s_-]*)?str[\s_-]*(?:len|size|buf|ptr|cpy|cmp)\b/i,
+      STATISTICS_TEXT,
     ],
     expects: { numeric: true, store: true },
   },
@@ -61,6 +71,11 @@ export const GOALS = [
       /(?:scope|raii|unlock|lock)[\s_-]*guard/i,
       /driver[\s_-]*shield/i,
       /(?:body|fixture|shape|type)[\s_-]*def/i,
+      // REG-DEFINITION (tests/goal-own-code.test.mjs): the Def of ConstDefMast and
+      // BlockPaddingSchemeDef is a definition, not a character's defence. "Weapon
+      // Def +5" on the screen is one: a value follows it.
+      /(?:const(?:ant)?|scheme|struct|class|joint|macro|proto|table|column|field|func(?:tion)?|item|unit|weapon|skill|thing|object)[\s_-]*defs?\b(?!\s*[:+%=\d])/i,
+      STATISTICS_TEXT,
       /(?:completion|callback|handler|memory|code|cipher)[\s_-]*block/i,
       /block[\s_-]*(?:size|count|index|offset)/i,
       /irresistible/i,
@@ -76,6 +91,7 @@ export const GOALS = [
       /white|hitch|match[\s_-]*iterator/i,
       /cache[\s_-]*hit/i,
       /critical[\s_-]*(?:section|error|log|alert|failure|level)/i,
+      STATISTICS_TEXT,
     ],
     expects: { numeric: true, store: true, compare: true },
   },
@@ -1438,6 +1454,7 @@ export function isGarbledBinaryString(text) {
   return false;
 }
 
+const SHORT_NOISE_RE = /^([\/\\!"#$&'*,.;?@^`|~])[A-Za-z]{1,3}(?!\1)[\/\\!"#$&'*,;?@^`|~]$/;
 const SCRAMBLED_RE = /^[0-9:-@A-Za-z]+$/;
 const CODE_KEYWORD_RE = /\b(?:function|return|if|for|while)\b/;
 const SYMBOL_ONLY_TEXT_RE = /^[\-_./\\%@#$*+0-9]+$/;
@@ -1468,6 +1485,9 @@ export function isExcludedText(text) {
   if (hasSpecial && len >= 12 && hasFourSpecialPunct(text) && !CODE_KEYWORD_RE.test(text)) return true;
   // REG-SCRAMBLED-LABEL (tests/wasm-auto-rank.test.mjs): six kinds of : to @ and no
   // other sign, as in "<k?CC:;;C:ooo@A<<=pl>;=pAlkACm", is scrambled data, not a text.
+  // REG-SHORT-NOISE (tests/goal-own-code.test.mjs): "/Cd!" is four bytes of data
+  // between two different signs. Its Cd gave four functions as the cooldown.
+  if (len <= 5 && SHORT_NOISE_RE.test(text)) return true;
   if (SCRAMBLED_RE.test(text) && new Set(text.match(/[:-@]/g)).size >= 6) return true;
   return false;
 }

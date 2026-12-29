@@ -66,6 +66,9 @@ const RANK_PATTERNS = [
   { vendor: 'Chartboost', kind: 'ads', re: /chartboost/i },
   { vendor: 'Mintegral', kind: 'ads', re: /mintegral|mtgsdk/i },
   { vendor: 'Pangle', kind: 'ads', re: /pangle|bytedance|pangrowth/i },
+  // PAG_AFURLSessionManager is Pangle's own copy of a network library. It must
+  // not reach the AFNetworking rule below (REG-OWN-CODE-FIRST).
+  { vendor: 'Pangle', kind: 'ads', re: /^_?PAG_[A-Z]/ },
   { vendor: 'Pangle', kind: 'ads', re: /\bPAG(?:Ad|App|Banner|Interstitial|Rewarded|Native|Open|Video|Sdk|Config|Logo)(?:[A-Z]|\b)/ },
   { vendor: 'InMobi', kind: 'ads', re: /inmobi/i },
   { vendor: 'Fyber', kind: 'ads', re: /fyber|digitalturbine/i },
@@ -109,7 +112,10 @@ const RANK_PATTERNS = [
   { vendor: 'Helpshift', kind: 'support', re: /^_?HS(?:SDK|Chat|Support|Campaigns|Faq|Conversation)\w*/, textRe: /helpshift/i },
   { vendor: 'Zendesk', kind: 'support', re: /zendesk/i },
 
+  { vendor: 'Google App Check', kind: 'library', re: /^_?GAC(?:AppCheck|AppAttest|DeviceCheck|URLSession)/ },
+  { vendor: 'Google Sign-In', kind: 'library', re: /^_?GID(?:SignIn|GoogleUser|Authentication|Callback|EMM|Profile|Token|Configuration)/ },
   { vendor: 'Google Toolbox', kind: 'library', re: /gtmsession|gtmapp|googletoolbox/i },
+  { vendor: 'AppAuth', kind: 'library', re: /^_?OID(?:Authorization|Token|EndSession|Registration|ServiceConfiguration|ServiceDiscovery|ExternalUserAgent|Auth(?:State|Session))/ },
   { vendor: 'Protocol Buffers', kind: 'library', re: /swiftprotobuf|google_protobuf/i },
   { vendor: 'Protocol Buffers', kind: 'library', re: /\bgoogle::protobuf\b|_ZN6google8protobuf|(?:^_?|\b)upb_/ },
   { vendor: 'AFNetworking', kind: 'library', re: /afnetworking|afhttp|afurl/i },
@@ -119,7 +125,11 @@ const RANK_PATTERNS = [
   /* C++ 標準ライブラリ / ABI ランタイム */
   CXX_STDLIB,
   /* 非衝突 C/C++ サードパーティライブラリ */
-  { vendor: 'Boost', kind: 'library', re: /\bboost::|_ZN5boost/ },
+  // REG-SHARED-POINTER-OWNER (tests/goal-own-code.test.mjs): Boost's smart pointers
+  // are compiled into the application's functions. The control block
+  // sp_counted_impl_p<NetRouterAdministratorLogin> and the assertion text of
+  // shared_ptr<T>::operator->() made glob2's own YOGLoginScreen "Boost" code.
+  { vendor: 'Boost', kind: 'library', re: /\bboost::(?!detail(?:$|::(?:$|sp_))|(?:shared|scoped|weak|intrusive)_ptr\b)|_ZN5boost(?!6detail\d+sp_)/ },
   { vendor: 'FFmpeg', kind: 'library', re: /\blibav[a-z]*\b|^_?(?:av(?:codec|format|filter|util|io|packet|frame|dict|opt|log|pix|sample|hw|buf|mem)_|sws_|swr_|swri_)/ },
   { vendor: 'Qt', kind: 'library', re: /\b(?:QtCore|QtGui|QtWidgets|QtNetwork|QCoreApplication|QWidget|QSaveFile|QAbstract\w+|QXmlStream\w+|QIOS[A-Z][a-z]\w*|QUI[A-Z][a-z]\w*)\b|\bQtPrivate::/ },
   { vendor: 'SDL', kind: 'library', re: /^_?(?:SDL_|HIDAPI_)/ },
@@ -134,6 +144,10 @@ const RANK_PATTERNS = [
   { vendor: 'Zstandard', kind: 'library', re: /^_?(?:ZSTD|ZSTDMT|ZDICT|HUF|FSE)_/ },
   { vendor: 'LZ4', kind: 'library', re: /^_?(?:LZ4|LZ4F|LZ4HC)_/ },
   { vendor: 'Mbed TLS', kind: 'library', re: /^_?mbedtls_/ },
+  // REG-LIBRARY-TEXT (tests/goal-own-code.test.mjs). Stripped code of these
+  // libraries is only known by the paths and messages it was built with.
+  { vendor: 'Rust', kind: 'runtime', re: /^_?rust_(?:eh_personality|begin_unwind|panic)/, textRe: /\/rust\/deps\/|\.cargo\/registry\/|\/rustc\/[0-9a-f]{8}|\blibrary\/(?:std|core|alloc)\/src\// },
+  { vendor: 'Chipmunk', kind: 'library', re: /^_?cp(?:Space|Body|Shape|PolyShape|CircleShape|SegmentShape|Arbiter|Constraint|SpaceHash|BBTree)[A-Z]/, textRe: /\bcpConvexHull\b|\bCP_CONVEX_HULL\b/ },
   { vendor: 'libpng', kind: 'library', re: /^_?png_(?:create|destroy|read|write|set|get)/ },
   { vendor: 'Skia', kind: 'library', re: /\bSk(?:Canvas|Paint|Bitmap|Image|Surface|Shader|Path)\b/ },
   { vendor: 'ICU', kind: 'library', re: /\bicu(?:_\d+)?::/ },
@@ -199,6 +213,8 @@ const VENDOR_PREFIXES = {
   UAD: { vendor: 'Unity Ads', kind: 'ads' },
   UADS: { vendor: 'Unity Ads', kind: 'ads' },
   USRV: { vendor: 'Unity Services', kind: 'ads' },
+  UMP: { vendor: 'Google User Messaging', kind: 'ads' },
+  SSA: { vendor: 'IronSource', kind: 'ads' },
   UMON: { vendor: 'Unity Monetization', kind: 'ads' },
   VG: { vendor: 'Vungle', kind: 'ads' },
   VNG: { vendor: 'Vungle', kind: 'ads' },
@@ -560,7 +576,21 @@ export function categoryFromSymbol(name) {
  * as VendorSymbol in cpp/src/analysis/auto_rank_text.cpp.
  */
 export function vendorOfSymbol(name, learned, options) {
-  return vendorOf(classFromSymbol(name) || name, learned, options) || vendorOf(categoryFromSymbol(name), learned, options);
+  const owner = classFromSymbol(name);
+  return vendorOf(owner || name, learned, options) || vendorOf(categoryFromSymbol(name), learned, options)
+    || namespaceVendor(name, owner, options);
+}
+
+/*
+ * REG-NAMESPACE-OWNER (tests/goal-own-code.test.mjs): the owner of the class
+ * CryptoPP::BlockPaddingSchemeDef is the bare namespace, and `CryptoPP::` does
+ * not occur in "CryptoPP". That class was listed for defence. A name with ::
+ * therefore also matches the patterns as `CryptoPP::`.
+ */
+function namespaceVendor(name, owner, options) {
+  if (!owner || !name.includes('::') || /^[-+]/.test(name)) return null;
+  const hit = matchPattern(owner + '::', options);
+  return hit ? Object.assign({ confidence: 'high' }, hit) : null;
 }
 
 /**
@@ -799,4 +829,24 @@ export function vendorOwnsState(goalId, vendor, goalText = '') {
   if (isRuntimeGoal(goalText, goalId) && (vendor.kind === 'stdlib' || vendor.kind === 'runtime' || vendor.kind === 'library' || vendor.kind === 'engine')) return false;
   if (vendorConflicts(goalId, vendor, goalText)) return true;
   return vendor.confidence !== 'low' && ['library', 'engine', 'runtime'].includes(vendor.kind);
+}
+
+/** Goals about what the application does itself, which bundled libraries also do. */
+const OWN_CODE_GOALS = new Set(['login', 'network', 'save', 'purchase']);
+export function wantsOwnCode(goalId, goalText = '') {
+  return OWN_CODE_GOALS.has(goalId) && !isRuntimeGoal(goalText, goalId);
+}
+
+/**
+ * REG-OWN-CODE-FIRST (tests/goal-own-code.test.mjs). A known library may
+ * implement login or networking, so vendorConflicts() keeps it. It must still
+ * come after the application's own code: GTMSessionFetcher._session and
+ * PAG_AFURLSessionManager._session were the answers for "server communication"
+ * in games with their own request classes. Same rule as foreign() in
+ * cpp/src/analysis/auto_rank_score.cpp.
+ */
+export function vendorYields(goalId, vendor, goalText = '') {
+  if (!vendor) return false;
+  if (vendorConflicts(goalId, vendor, goalText)) return true;
+  return wantsOwnCode(goalId, goalText) && vendor.confidence !== 'low' && ['library', 'engine', 'runtime'].includes(vendor.kind);
 }
