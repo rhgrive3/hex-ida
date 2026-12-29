@@ -125,10 +125,11 @@ const RANK_PATTERNS = [
   /* C++ 標準ライブラリ / ABI ランタイム */
   CXX_STDLIB,
   /* 非衝突 C/C++ サードパーティライブラリ */
-  // REG-SHARED-POINTER-OWNER (tests/goal-own-code.test.mjs): the control block
-  // sp_counted_impl_p<NetRouterAdministratorLogin> is made for a class of the
-  // application. glob2's router login was listed as Boost because of it.
-  { vendor: 'Boost', kind: 'library', re: /\bboost::(?!detail::sp_counted_impl_p[da]?<)|_ZN5boost(?!6detail\d+sp_counted_impl_p)/ },
+  // REG-SHARED-POINTER-OWNER (tests/goal-own-code.test.mjs): Boost's smart pointers
+  // are compiled into the application's functions. The control block
+  // sp_counted_impl_p<NetRouterAdministratorLogin> and the assertion text of
+  // shared_ptr<T>::operator->() made glob2's own YOGLoginScreen "Boost" code.
+  { vendor: 'Boost', kind: 'library', re: /\bboost::(?!detail(?:$|::(?:$|sp_))|(?:shared|scoped|weak|intrusive)_ptr\b)|_ZN5boost(?!6detail\d+sp_)/ },
   { vendor: 'FFmpeg', kind: 'library', re: /\blibav[a-z]*\b|^_?(?:av(?:codec|format|filter|util|io|packet|frame|dict|opt|log|pix|sample|hw|buf|mem)_|sws_|swr_|swri_)/ },
   { vendor: 'Qt', kind: 'library', re: /\b(?:QtCore|QtGui|QtWidgets|QtNetwork|QCoreApplication|QWidget|QSaveFile|QAbstract\w+|QXmlStream\w+|QIOS[A-Z][a-z]\w*|QUI[A-Z][a-z]\w*)\b|\bQtPrivate::/ },
   { vendor: 'SDL', kind: 'library', re: /^_?(?:SDL_|HIDAPI_)/ },

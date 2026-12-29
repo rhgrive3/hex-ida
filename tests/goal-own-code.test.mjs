@@ -9,7 +9,7 @@ import { goalFromPreset, matchName, matchText } from '../js/goals.js';
 import { autoPresetTextMatches, prepareRankContext, rankCandidates, rankDictionary } from '../js/rank.js';
 import { matchPresets } from '../js/analysis/auto-rank-presets.js';
 import { goalFlags } from '../js/analysis/auto-rank-score.js';
-import { rankVendorBatch, vendorConflicts, vendorInText, vendorOf, vendorOfSymbol, vendorYields } from '../js/vendors.js';
+import { rankVendorBatch, vendorConflicts, vendorInText, vendorOfSymbol, vendorYields } from '../js/vendors.js';
 import { pinpointField, pinpointLocation } from '../js/pinpoint.js';
 import { detectFieldRmwPatterns } from '../js/pinpoint/location-function.js';
 import { verifyAutoRows, wasmVerifyCandidate } from '../js/analysis/auto-verify-wasm.js';
@@ -49,13 +49,20 @@ test('REG-NAMESPACE-OWNER: a class directly inside the namespace of a library be
   }
 });
 
-test('REG-SHARED-POINTER-OWNER: the shared pointer is Boost\'s, the class in it is not', () => {
+test('REG-SHARED-POINTER-OWNER: a smart pointer of Boost does not make the application Boost code', () => {
   const owners = [['boost::detail::sp_counted_impl_p<NetRouterAdministratorLogin>', null],
-    ['boost::detail::sp_counted_impl_p<boost::thread>', 'Boost'], ['boost::detail::thread_data_base', 'Boost']];
-  const hits = rankVendorBatch(owners.map(row => row[0]), null, NAME);
+    ['boost::asio::io_context', 'Boost'], ['boost::filesystem::path', 'Boost']];
+  const hits = rankVendorBatch(owners.map(row => row[0]), null, SYMBOL);
   for (const [i, [name, vendor]] of owners.entries()) {
-    assert.equal(vendorOf(name)?.vendor ?? null, vendor, name);
+    assert.equal(vendorOfSymbol(name, null, { ranking:true })?.vendor ?? null, vendor, name);
     assert.equal(hits[i]?.vendor ?? null, vendor, 'engine ' + name);
+  }
+  const texts = [['typename boost::detail::sp_member_access<T>::type boost::shared_ptr<T>::operator->() const [with T = YOGLoginRefusedEvent]', null],
+    ['void boost::shared_ptr<T>::reset(Y*) [with Y = NetLoginSuccessful; T = NetMessage]', null], ['boost::thread_resource_error', 'Boost']];
+  const engine = rankVendorBatch(texts.map(row => row[0]), null, TEXT);
+  for (const [i, [text, vendor]] of texts.entries()) {
+    assert.equal(vendorInText(text, { ranking:true })?.vendor ?? null, vendor, text);
+    assert.equal(engine[i]?.vendor ?? null, vendor, 'engine ' + text);
   }
 });
 
