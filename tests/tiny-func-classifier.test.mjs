@@ -644,3 +644,26 @@ it('REG-CONDITION-FLOW: reject truncated code, invalid extents and unsorted pred
     ex.hex_engine_scratch_reset();
   }
 });
+
+it('REG-DEEP-CONDITION: fail closed on truncated deep summaries, excessive RTTI rows and wrapped text addresses', async () => {
+  const { getHexEngineExports } = await import('../js/core/hex-engine-wasm.js');
+  const ex = getHexEngineExports(), ptr = ex.hex_engine_scratch_alloc(64);
+  try {
+    const words = new Uint32Array(ex.memory.buffer, ptr, 16);
+    const scan = (bytes, keys, base = 0n) => ex.hex_auto_tiny(ptr, bytes, 1, keys, 64, base, keys ? 8 : 7);
+    words.set([0, 0, 12, 0, 0, 0x7100001f, 0x1a9f17e0, 0xd65f03c0]);
+    assert.equal(scan(32, 0), 0);
+    assert.equal(words[3], 9); // predicate, equality
+    assert.notEqual(scan(28, 0), 0);
+    assert.notEqual(scan(32, 0, 0xfffffffffffffff0n), 0);
+    words.set([0, 0, 9, 0, 16, 4, 0, 0, 0xd65f03c0]);
+    assert.equal(scan(36, 1), 0);
+    assert.notEqual(scan(36, 262145), 0);
+    words[0] = 1; // no space for slots and hash buckets
+    assert.notEqual(scan(36, 1), 0);
+    words[0] = 0xffffffff;
+    assert.notEqual(scan(36, 1), 0);
+  } finally {
+    ex.hex_engine_scratch_reset();
+  }
+});
