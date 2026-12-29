@@ -501,7 +501,7 @@ function vendorOfCandidate(c, getVendor) {
     if (v) return v;
   }
   for (const s of c.strings || []) {
-    const v = vendorInText(s.text);
+    const v = vendorInText(s.text, { ranking:true });
     if (v) return { ...v, where: 'string', text: s.text };
   }
   return null;
@@ -807,7 +807,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   const getVendor = (name) => {
     let v = vendorCache.get(name);
     if (v === undefined) {
-      v = vendorOfSymbol(name, vendors) || null;
+      v = vendorOfSymbol(name, vendors, { ranking:true }) || null;
       vendorCache.set(name, v);
     }
     return v;

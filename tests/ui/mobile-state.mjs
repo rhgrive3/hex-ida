@@ -153,6 +153,61 @@ async function testKeyboardFlows(page, engine, fn) {
   await closeSheets(page);
 }
 
+// #10239: disposal must preserve the viewport, including an explicit
+// scroll to the top and a row whose index changes during suspension.
+async function resumeViews() {
+  const { createFunctionSidebar } = await import('/js/ui/function-sidebar.js');
+  const { renderGraph } = await import('/js/graphview.js');
+  const paint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  const nodes = Array.from({length:70}, (_, i) => ({id:String(i), title:String(i), lines:['ret']}));
+  const graph = renderGraph(nodes, nodes.slice(1).map((node,i) => ({from:String(i), to:node.id, kind:'jump'})), {});
+  document.body.append(graph);
+  let rows = Array.from({length:500}, (_, i) => ({addr:BigInt(1000+i), name:'fn'+i}));
+  const sidebar = createFunctionSidebar({
+    app:{prefs:{}, backend:{memoryProfile:{sidebarOverscan:5}}, symbols:{get funcs() { return rows; }}},
+    text:(_, en) => en, labelOf:r => r.name, currentFunction:() => 1400n, isBusy:() => false,
+    query:async () => rows, open() {},
+    mount(root) {
+      root.style.cssText = 'position:fixed;inset:0 auto auto 0;width:240px;height:460px;display:flex!important;flex-direction:column';
+      document.body.append(root);
+    },
+  });
+  try {
+    sidebar.setVisible(true);
+    await paint();
+    const zoom = () => graph.querySelector('.graph-tools button:nth-child(2)').textContent;
+    const original = zoom();
+    graph.querySelector('.graph-tools button:nth-child(3)').click();
+    await paint();
+    const changed = zoom();
+    graph.releaseGraph();
+    graph.restoreGraph();
+    await paint();
+    const restored = zoom();
+    const list = () => sidebar.root.querySelector('.ui-virtual-list');
+    const first = () => [...list().querySelectorAll('.ui-function-list-row')].find(row =>
+      row.getBoundingClientRect().bottom > list().getBoundingClientRect().top + 1)?.dataset.address;
+    list().scrollTop = 0;
+    await paint();
+    sidebar.setVisible(false);
+    sidebar.setVisible(true);
+    await paint();
+    const top = list().scrollTop;
+    list().scrollTop = 2500;
+    await paint();
+    const before = first();
+    sidebar.setVisible(false);
+    rows = [...Array.from({length:60}, (_, i) => ({addr:BigInt(i), name:'new'+i})), ...rows];
+    sidebar.setVisible(true);
+    await paint();
+    return { original, changed, restored, top, before, after:first() };
+  } finally {
+    sidebar.destroy();
+    graph.dispose();
+    graph.remove();
+  }
+}
+
 async function testTablet(browser, baseUrl) {
   const context = await browser.newContext({
     viewport: { width: 820, height: 1180 }, hasTouch: true, isMobile: true,
@@ -177,6 +232,9 @@ async function testTablet(browser, baseUrl) {
       check('WebKit iPad ' + label, sizes.every(([,w,h]) => w >= 44 && h >= 44), JSON.stringify(sizes));
     };
     await measure('portrait targets', ['.ui-global-command', '.ui-more-button', '.ui-nav-item', '.viewport .row']);
+    const view = await page.evaluate(resumeViews);
+    check('#10239 paged flow restores manual zoom', view.original !== view.changed && view.changed === view.restored, JSON.stringify(view));
+    check('#10239 sidebar restores top and row identity', view.top === 0 && !!view.before && view.before === view.after, JSON.stringify(view));
     const memory = await page.evaluate(async () => {
       const { backend, viewer, _pseudocodeCache, __hexDecompileCache } = window.__app;
       const { renderGraph } = await import('/js/graphview.js');
