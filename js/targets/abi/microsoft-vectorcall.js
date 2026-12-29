@@ -1,40 +1,12 @@
 import { ABIPlugin } from './registry.js';
-import { MICROSOFT_X64_ABI, callPrototypeOf, parameterClass, typeBits, microsoftX64AggregateReturnDecision, microsoftX64ReturnResult } from './microsoft-x64.js';
+import { MICROSOFT_X64_ABI, callPrototypeOf, prototypeCallingConvention as conventionOf, parameterClass, typeBits, microsoftX64AggregateReturnDecision, microsoftX64ReturnResult } from './microsoft-x64.js';
 import { aggregateLayoutDescriptorPresent, canonicalAggregateLayout } from './aggregate-layout.js';
+import { descriptorBoolean, parameterList } from './descriptor.js';
 
 const INTEGER_ARGUMENT_REGISTERS = Object.freeze(['rcx','rdx','r8','r9']);
 const VECTOR_REGISTER_COUNT = 6;
 const VECTOR_ARGUMENT_REGISTERS = Object.freeze(Array.from({ length:VECTOR_REGISTER_COUNT }, (_value,index) => `xmm${index}`));
 const VECTORCALL_NAMES = new Set(['vectorcall','microsoft-vectorcall']);
-
-function parameterList(prototype) {
-  const list = prototype && (prototype.args || prototype.parameters || prototype.params || prototype.arguments);
-  return Array.isArray(list) ? list : null;
-}
-
-function canonicalConvention(value) {
-  return String(value || '').trim().toLowerCase().replace(/^__/, '');
-}
-
-function conventionOf(prototype, options = {}) {
-  return canonicalConvention(options.callingConvention ?? options.convention ?? options.cc
-    ?? prototype?.callingConvention ?? prototype?.convention ?? prototype?.cc ?? null);
-}
-
-function nestedRecord(value) {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
-function descriptorBoolean(parameter, key) {
-  const owners = [parameter];
-  if (nestedRecord(parameter?.layout)) owners.push(parameter.layout);
-  if (nestedRecord(parameter?.returnAggregate)) owners.push(parameter.returnAggregate);
-  if (nestedRecord(parameter?.returnAggregate?.layout)) owners.push(parameter.returnAggregate.layout);
-  const values = owners.filter((owner) => Object.hasOwn(owner, key)).map((owner) => owner[key]);
-  if (!values.length) return { present:false, value:false };
-  if (values.some((value) => typeof value !== 'boolean')) return { present:true, value:null };
-  return { present:true, value:values.every((value) => value === values[0]) ? values[0] : null };
-}
 
 function vectorRegister(index, bits) {
   if (bits > 256) return `zmm${index}`;

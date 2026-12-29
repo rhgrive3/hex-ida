@@ -1,15 +1,16 @@
 import { ABIPlugin } from './registry.js';
 import { aggregateLayoutDescriptorPresent, canonicalAggregateLayout } from './aggregate-layout.js';
+import {
+  RFLAGS_CLOBBERS, VECTOR_YMM_ALL, VECTOR_ZMMH_ALL, FLOATING_SCALAR_TYPE_RE,
+  normalizeX64ClobberStateIds, normalizedType, isExplicitBuiltinReturnType,
+} from './x86-common.js';
+import { callPrototypeOf, parameterList } from './descriptor.js';
+export { callPrototypeOf };
 
 const INTEGER_ARGUMENT_REGISTERS = Object.freeze(['rcx','rdx','r8','r9']);
 const VECTOR_ARGUMENT_REGISTERS = Object.freeze(['xmm0','xmm1','xmm2','xmm3']);
-const RFLAGS_CLOBBERS = Object.freeze([
-  'RFLAGS.CF','RFLAGS.PF','RFLAGS.AF','RFLAGS.ZF','RFLAGS.SF','RFLAGS.OF','RFLAGS.DF',
-]);
 const VECTOR_XMM_CALLER_SAVED = Object.freeze(Array.from({ length:6 }, (_value, index) => `xmm${index}`));
 const VECTOR_XMM_CALLEE_SAVED = Object.freeze(Array.from({ length:10 }, (_value, index) => `xmm${index + 6}`));
-const VECTOR_YMM_ALL = Object.freeze(Array.from({ length:16 }, (_value, index) => `ymm${index}`));
-const VECTOR_ZMMH_ALL = Object.freeze(Array.from({ length:16 }, (_value, index) => `zmmh${index}`));
 const PARTIAL_VECTOR_CLOBBERS = Object.freeze(
   Array.from({ length:10 }, (_value, index) => Object.freeze({
     architecturalReg:`xmm${index + 6}`,
@@ -36,38 +37,11 @@ const CALLEE_SAVED = Object.freeze([
   'rbx','rbp','rdi','rsi','rsp','r12','r13','r14','r15',
   ...VECTOR_XMM_CALLEE_SAVED,
 ]);
-const FLOATING_SCALAR_TYPE_RE = /(?:^|\s)(?:float|floating|double|_float16|__fp16|f16|fp16|half|f32|f64)(?:\s|$)|\bfp\b/;
 
 export function normalizeMicrosoftX64ClobberStateIds(clobbers = CALLER_SAVED) {
-  const out = [];
-  const seen = new Set();
-  const add = (id) => {
-    if (typeof id !== 'string' || !id || seen.has(id)) return;
-    seen.add(id);
-    out.push(id);
-  };
-  for (const raw of Array.isArray(clobbers) ? clobbers : []) {
-    if (typeof raw !== 'string' || !raw) continue;
-    const lower = raw.trim().toLowerCase();
-    const xmmMatch = /^xmm([0-9]|1[0-5])$/.exec(lower);
-    if (xmmMatch) {
-      add(`ymm${xmmMatch[1]}`);
-      add(`zmmh${xmmMatch[1]}`);
-      continue;
-    }
-    if (lower === 'rflags' || lower === 'eflags' || lower === 'flags') {
-      add('rflags');
-      for (const flag of RFLAGS_CLOBBERS) add(flag);
-      continue;
-    }
-    if (/^rflags\.(?:cf|pf|af|zf|sf|of|df)$/.test(lower)) {
-      add(raw.trim().toUpperCase());
-      continue;
-    }
-    add(lower);
-  }
-  return Object.freeze(out);
+  return normalizeX64ClobberStateIds(clobbers);
 }
+
 const STANDARD_CALLING_CONVENTIONS = new Set(['microsoft-x64','win64']);
 
 export const MICROSOFT_X64_SCOPE = Object.freeze({
@@ -79,20 +53,6 @@ export const MICROSOFT_X64_SCOPE = Object.freeze({
   vectorNonvolatility:'xmm6-xmm15-low-128-bits',
   callingConvention:'microsoft-x64-or-win64-only',
 });
-
-export function callPrototypeOf(instruction, options) {
-  let prototype = instruction?.callPrototype ?? null;
-  if (!prototype) {
-    try { prototype = options?.callPrototypeFor?.(instruction?.callTarget ?? null, instruction) ?? null; }
-    catch { prototype = null; }
-  }
-  return prototype;
-}
-
-function parameterList(prototype) {
-  const list = prototype && (prototype.args || prototype.parameters || prototype.params || prototype.arguments);
-  return Array.isArray(list) ? list : null;
-}
 
 function canonicalConvention(value) {
   return String(value || '').trim().toLowerCase().replace(/^__/, '');
@@ -106,10 +66,6 @@ export function prototypeCallingConvention(prototype, options = {}) {
 
 function supportsStandardConvention(convention) {
   return !convention || STANDARD_CALLING_CONVENTIONS.has(convention);
-}
-
-function normalizedType(type) {
-  return String(type || '').trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
 export function typeBits(type, fallback = 64) {
@@ -305,15 +261,6 @@ export function microsoftX64ReturnResult(decision) {
     reason:decision.reason,
     hiddenResultPossible:decision.hiddenResultPossible === true,
   };
-}
-
-// #10045: a new explicit builtin return type replaces inherited pointer
-// classification, but a repeated opaque typedef retains its proven metadata.
-// See tests/semantic-v2/x86-abi-floating-scalar.test.mjs.
-function isExplicitBuiltinReturnType(explicitType) {
-  const bareExplicitType = String(explicitType || '').toLowerCase()
-    .replace(/\b(?:const|volatile|restrict|__restrict|__restrict__)\b/g, '').replace(/\s+/g, ' ').trim();
-  return /^(?:(?:signed |unsigned )?(?:char|short(?: int)?|int|long(?: int| long(?: int)?)?|__int128(?:_t)?)|u?int(?:8|16|32|64|128)(?:_t)?|[iu](?:8|16|32|64)|bool|_bool|byte|half|fp16|f16|_float16|__fp16|float|double|long double|f32|f64|__m(?:128|256|512)(?:i|d)?|ptr|pointer)$/.test(bareExplicitType);
 }
 
 function hasReturnPointerEvidence(prototype, options, type, abiClass, replacedType) {
