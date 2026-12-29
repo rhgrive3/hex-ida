@@ -1,3 +1,4 @@
+import { chooseUtf16Encodings } from './string-encoding.js';
 import * as hexEngineBridge from '../core/hex-engine-bridge.js';
 import { autoWasmRequired } from '../core/wasm-telemetry.js';
 import './elf-string-window.js';
@@ -52,13 +53,6 @@ function finiteOption(value,fallback){
 function resultLimitOption(value){
   const raw=typeof value==='number'&&Number.isFinite(value)?value:200_000;
   return Math.max(1,Math.min(1_000_000,Math.floor(raw)));
-}
-function chooseUtf16Encodings(image,option){
-  if(option===false) return [];
-  if(option==='be'||option==='utf16be'||option==='utf-16be') return ['utf16be'];
-  if(option==='le'||option==='utf16le'||option==='utf-16le') return ['utf16le'];
-  if(option==='both') return ['utf16le','utf16be'];
-  return [image?.endian==='big'?'utf16be':'utf16le'];
 }
 function fileRange(item, limit){
   const start=Number(item?.fileOffset??0), size=Number(item?.fileSize??0);

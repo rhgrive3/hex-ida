@@ -1,3 +1,4 @@
+import { chooseUtf16Encodings } from '../binary/string-encoding.js';
 import { asByteSource } from '../binary/source.js';
 
 const TEXT_DECODERS = {
@@ -571,14 +572,6 @@ function scanUtf8(resolveAddr, bytes, nodeBuf, base, range, min, max, out, lastO
     p = chars >= max ? q : (q < len ? q + 1 : len);
   }
   return { unfinishedStart, capped: false, lastOffset: useNumKey && lastNum >= 0 ? BigInt(lastNum) : lastOffset };
-}
-
-function chooseUtf16Encodings(image, option) {
-  if (option === false) return [];
-  if (option === 'be' || option === 'utf16be' || option === 'utf-16be') return ['utf16be'];
-  if (option === 'le' || option === 'utf16le' || option === 'utf-16le') return ['utf16le'];
-  if (option === 'both') return ['utf16le', 'utf16be'];
-  return [image?.endian === 'big' ? 'utf16be' : 'utf16le'];
 }
 
 function recordUtf16Candidate(start, end, asciiCount, cands, spans, collectSpans, useNumKey, base, baseNum, rangeStartNum, rangeEndNum, range, lastNum, lastOffset, checkLimit, state) {
