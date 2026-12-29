@@ -1,3 +1,4 @@
+import { isPlainRecord as isPlainObject } from './plain-record.js';
 import {
   AI_ACTION_KINDS, AI_MODES, AI_RESULT_SCHEMA, AI_SCOPES, AI_STYLES, AIError,
   MODEL_DECISION_SCHEMA,
@@ -55,12 +56,6 @@ function visit(value, schema, path, errors) {
       else if (schema.additionalProperties === false) errors.push(`${path}.${key} is not allowed`);
     }
   }
-}
-
-function isPlainObject(value) {
-  if (value == null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
 }
 
 function typeMatches(value, type) {

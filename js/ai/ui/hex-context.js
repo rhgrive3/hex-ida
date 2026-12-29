@@ -1,3 +1,4 @@
+import { normalizeOptions, queryCompleteness, queryReason, isStale, abortIfNeeded } from './hex-context-utils.js';
 import { arm64DisplayOptions } from '../../decompile.js';
 import { scopedAnalysisHost } from '../../analysis/query/scoped-host.js';
 /* Final QueryAPI correctness layer for the first-party AI context.
@@ -12,20 +13,6 @@ import {
 
 const QUERY_AUTHORITY = 'AnalysisQueryAPI';
 
-function normalizeOptions(options) {
-  return options && typeof options === 'object' ? options : {};
-}
-function completenessOf(result) { return result?.completeness ?? result?.status?.completeness ?? 'partial'; }
-function reasonOf(result) { return result?.status?.reason ?? result?.reason ?? null; }
-function isStale(error) { return error?.name === 'AnalysisSnapshotStaleError' || error?.code === 'ANALYSIS_SNAPSHOT_STALE'; }
-function abortIfNeeded(signal) {
-  if (!signal?.aborted) return;
-  if (signal.reason !== undefined) throw signal.reason;
-  const error = new Error('AbortError');
-  error.name = 'AbortError';
-  error.code = 'ABORT_ERR';
-  throw error;
-}
 function hasExplicitFalsyAbortReason(signal) {
   return signal?.aborted === true && signal.reason !== undefined && !signal.reason;
 }
@@ -137,9 +124,9 @@ export function createHexAIContext(app, getRoute = () => null) {
     const opts = normalizeOptions(options);
     return withFreshSnapshot(app, async (api, snapshot) => {
       const result = await api.decompile(snapshot, address, { ...arm64DisplayOptions(app), signal:opts.signal ?? null });
-      const completeness = completenessOf(result);
+      const completeness = queryCompleteness(result);
       if (completeness === 'unsupported' || result?.value == null) {
-        return { text:null, complete:false, truncated:true, unsupported:true, reason:reasonOf(result) || 'decompiler-projection-unavailable' };
+        return { text:null, complete:false, truncated:true, unsupported:true, reason:queryReason(result) || 'decompiler-projection-unavailable' };
       }
       const text = typeof result.value === 'string'
         ? result.value
@@ -149,7 +136,7 @@ export function createHexAIContext(app, getRoute = () => null) {
         text:typeof text === 'string' ? text : null,
         complete:completeness === 'complete',
         truncated:completeness !== 'complete',
-        reason:reasonOf(result),
+        reason:queryReason(result),
         analysisAuthority:QUERY_AUTHORITY,
       };
     }, opts);
@@ -161,15 +148,15 @@ export function createHexAIContext(app, getRoute = () => null) {
     const opts = normalizeOptions(options);
     return withFreshSnapshot(app, async (api, snapshot) => {
       const result = await api.causalPath(snapshot, { functionId:from }, { functionId:to }, { ...opts, signal:opts.signal ?? null });
-      const completeness = completenessOf(result);
+      const completeness = queryCompleteness(result);
       if (completeness === 'unsupported' || !result?.value || typeof result.value !== 'object' || Array.isArray(result.value)) {
-        return { paths:[], returned:0, total:null, complete:false, truncated:true, unsupported:true, reason:reasonOf(result) || 'causal-path-unavailable', analysisAuthority:QUERY_AUTHORITY };
+        return { paths:[], returned:0, total:null, complete:false, truncated:true, unsupported:true, reason:queryReason(result) || 'causal-path-unavailable', analysisAuthority:QUERY_AUTHORITY };
       }
       return {
         ...result.value,
         complete:completeness === 'complete',
         truncated:completeness !== 'complete',
-        reason:reasonOf(result) ?? result.value?.reason ?? null,
+        reason:queryReason(result) ?? result.value?.reason ?? null,
         analysisAuthority:QUERY_AUTHORITY,
       };
     }, opts);

@@ -1,3 +1,5 @@
+import { isPlainRecord as isPlainObject } from '../plain-record.js';
+import { normalizeOptions, toBigInt, queryCompleteness, queryReason, isStale, abortIfNeeded } from './hex-context-utils.js';
 import { arm64DisplayOptions } from '../../decompile.js';
 /*
  * First-party App -> AI context.
@@ -15,21 +17,6 @@ import { createAnalysisSnapshot } from '../../analysis/query/index.js';
 const QUERY_AUTHORITY = 'AnalysisQueryAPI';
 const MAX_QUERY_PAGE = 5_000;
 
-function normalizeOptions(options) {
-  return options && typeof options === 'object' ? options : {};
-}
-
-function toBigInt(value) {
-  if (value == null) return null;
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (!trimmed || !/^(?:0x[0-9a-f]+|-?[0-9]+)$/i.test(trimmed)) return null;
-  try { return BigInt(trimmed); }
-  catch { return null; }
-}
-
 function safeCount(value, fallback, max = MAX_QUERY_PAGE) {
   if (typeof value === 'number') {
     return Number.isSafeInteger(value) && value >= 0 ? Math.min(max, value) : fallback;
@@ -41,28 +28,6 @@ function safeCount(value, fallback, max = MAX_QUERY_PAGE) {
     return Number.isSafeInteger(n) && n >= 0 ? Math.min(max, n) : fallback;
   }
   return fallback;
-}
-
-function queryCompleteness(result) {
-  return result?.completeness ?? result?.status?.completeness ?? 'partial';
-}
-
-function queryReason(result) {
-  return result?.status?.reason ?? result?.reason ?? null;
-}
-
-function isStale(error) {
-  return error?.name === 'AnalysisSnapshotStaleError'
-    || error?.code === 'ANALYSIS_SNAPSHOT_STALE';
-}
-
-function abortIfNeeded(signal) {
-  if (!signal?.aborted) return;
-  if (signal.reason !== undefined) throw signal.reason;
-  const error = new Error('AbortError');
-  error.name = 'AbortError';
-  error.code = 'ABORT_ERR';
-  throw error;
 }
 
 async function withFreshSnapshot(app, operation, options = {}) {
@@ -180,12 +145,6 @@ function currentAddressOf(context) {
 function storeValue(app, key) {
   try { return typeof app?.store?.get === 'function' ? app.store.get(key) : (app?.store?.[key] ?? null); }
   catch { return null; }
-}
-
-function isPlainObject(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
 }
 
 function safeSymbolMeta(app) {

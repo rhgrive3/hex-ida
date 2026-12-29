@@ -10,6 +10,7 @@
  * Chat  : bounded local context, prose from /api/gemini when reachable.
  * Agent : deterministic goal planner (js/query/planner.js) with live activity.
  */
+import { abortIfNeeded } from './hex-context-utils.js';
 import { runDeterministicAgent } from '../../agent/runtime.js';
 import { globalCandidateAuthority } from '../../agent/candidate-authority.js';
 import { plannerGoalWithTargetHint } from '../context/planner-target-hint.js';
@@ -44,15 +45,6 @@ export function localChatDependencies({ question, scope, hasFunction = false } =
     functionContext,
     assembly: functionContext && (normalizedScope === 'selection' || ASSEMBLY_QUESTION_RE.test(text)),
   };
-}
-
-function abortIfNeeded(signal) {
-  if (!signal?.aborted) return;
-  if (signal.reason !== undefined) throw signal.reason;
-  const error = new Error('AbortError');
-  error.name = 'AbortError';
-  error.code = 'ABORT_ERR';
-  throw error;
 }
 
 function safeAddrHex(value) {
