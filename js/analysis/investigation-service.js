@@ -7,7 +7,7 @@ import { prepareBoundedIndexedBodyWindows, rankCandidates, rankRequestSteps } fr
 import { findConditionedStateChecks } from './conditioned-state-check.js';
 import { vendorsOf } from '../vendors.js';
 import { DEFAULT_PER_FUNCTION_BUDGET_MS, pinpointWorkerStartup, pinpointField, pinpointFunction, pinpointLocation } from '../pinpoint.js';
-import { VERDICT, pinStrength, verdictRank } from '../evidence.js';
+import { VERDICT, pickWithFunction, pinStrength, verdictRank } from '../evidence.js';
 import { stringLookup } from '../role.js';
 import { makePinpointAnalyzer } from '../ui/pinpoint-runtime.js';
 import { autoAnalyze } from '../auto.js';
@@ -1600,6 +1600,7 @@ export class InvestigationService {
       };
       try {
         if (context.fields?.classCount || context.cxxFields?.fieldCount) candidate = await attempt(() => pinpointField(common), 2 * share);
+        const field = candidate;
         abortIfNeeded(options.signal);
         const undecided = (value) => !value?.top || verdictRank(value.verdict) <= verdictRank(VERDICT.AMBIGUOUS);
         if (undecided(candidate) && (semanticCandidates.length || context.shapes?.size)) {
@@ -1610,7 +1611,7 @@ export class InvestigationService {
         if (undecided(candidate) && (semanticCandidates.length || common.cxxRtti?.classes?.length)) {
           const fn = await attempt(() => pinpointFunction({ ...common, ranked:semanticCandidates,
             ...(automatic && { stringsByFunc:engine.stringsByFunction(program, context) }) }));
-          if (beats(fn, candidate)) candidate = fn;
+          candidate = pickWithFunction(beats, fn, field, candidate);
         }
         if (automatic) candidate = preferSavedValue(candidate, pinGoal, semanticCandidates, { stateKeys, countdowns }, symbols);
       } finally {

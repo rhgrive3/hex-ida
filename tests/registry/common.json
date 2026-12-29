@@ -1123,6 +1123,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/goal-more-quantities.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/wasm-auto-rank.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

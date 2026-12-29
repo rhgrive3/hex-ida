@@ -55,6 +55,20 @@ for (const autoWasm of [false, true]) {
     assert.ok(r.missing.includes('need-text-focus'));
   });
 
+  test(`the reason does not move to a function that replaces it, autoWasm=${autoWasm}`, async () => {
+    // REG-NAMED-VALUE-FIRST (goal-more-quantities.test.mjs): `next` uses no text at all.
+    const w = world([...about, ...other]), site = next + 8n;
+    w.ranked.unshift({ addr:next, name:null, stats:{ covered:true, total:20, store:2, atomic:0 }, strings:[], reasons:[
+      { code:'field-label', points:55, detail:{ label:'Exp %d', site, reader:start, keyed:false } },
+      { code:'value-form', points:44, detail:{ site, adds:true, subtracts:false, assigns:false } }] });
+    const r = await pin(w, autoWasm);
+    assert.equal(r.top.addr, next);
+    assert.equal(r.runnerUp.addr, start);
+    assert.equal(r.verdict, VERDICT.AMBIGUOUS);
+    assert.ok(r.missing.includes('need-verification'));
+    for (const code of ['need-text-focus', 'need-name-evidence']) assert.ok(!r.missing.includes(code), code);
+  });
+
   test(`a function that is mostly about the goal stays likely, autoWasm=${autoWasm}`, async () => {
     // Exactly a quarter is enough. Repeats of a text and the texts of the
     // following function do not count, even when the end is not known.

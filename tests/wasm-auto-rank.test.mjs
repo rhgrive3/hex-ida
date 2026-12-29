@@ -30,6 +30,7 @@ const words = [
   'Save_Data', 'http://', 'https://', '/api/', '/v9/', 'Score', 'Medal', 'Medals', 'Medal_Balance',
   'Exp', 'LevelUp', 'Level_up', 'Stamina', 'Item_Id', 'Integrity', 'RootCheck', 'friday', 'frida',
   'MoveSpeed', 'Velocity', 'CoolDown', 'CD', 'License', 'Licence', 'Key', 'Serial', 'Record',
+  'MP', 'Mana', 'Magic_Points', 'Ammo', 'Ammunition', 'Bullets', 'Extra_Life', 'Lives', 'Fuel', 'Food', 'Rations',
   'X1', 'subtotal', 'hidden', 'ordinary', 'Map', 'HTTPResponse', 'word\0Score',
 ];
 

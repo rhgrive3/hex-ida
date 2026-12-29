@@ -12,7 +12,7 @@ function encodePin(out, at, pin) {
   const fusion = pin?.top?.fusion;
   out.set([VERDICT.get(pin?.verdict) ?? 0, fusion?.probability || 0,
     fusion?.verified || 0, fusion?.identifying || 0, MODE.indexOf(pin?.kind),
-    pin?.tiedVerified || 0, pin?.top?.objectUnknown === true ? 2 : Number(pin?.top?.source === 'cxx')], at);
+    pin?.tiedVerified || 0, pin?.namedValue ? 4 : pin?.top?.objectUnknown === true ? 2 : Number(pin?.top?.source === 'cxx')], at);
 }
 
 export function createAutoControl(o, goalCount) {

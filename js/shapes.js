@@ -400,6 +400,10 @@ export function damageSources(folded, res, limit = 12) {
   return out.slice(0, safeLimit);
 }
 
+// The same groups as `goalMasks` in analysis/auto-shapes-wasm.js.
+const DRAINED_GOALS = new Set(['hp', 'stamina', 'mp', 'ammo', 'lives']);
+const OWNED_GOALS = new Set(['money', 'score', 'item', 'level', 'resource']);
+
 export function evidenceFor(folded, offset, goalId) {
   if (!folded?.size) return null;
   const e = bestAt(folded, offset);
@@ -434,7 +438,7 @@ export function evidenceFor(folded, offset, goalId) {
     const dmgPeer = peerEntry(folded, dmgEntry);
     const s = role.role === 'damage-source' ? damageSourceScore(dmgEntry, resourceKeys, dmgPeer) : 0;
     if (s > 0) codes.push({ code: 'loc-damage-source', strength: s, detail: { offset, usedAsAmount: dmgEntry.usedAsAmount, crossObject: dmgEntry.usedCross, scaled: dmgEntry.usedScaled, against: Array.from(dmgEntry.usedAgainst.keys()).slice(0, 3), identityKnown: dmgEntry.identityKnown } });
-  } else if (goalId === 'hp' || goalId === 'stamina') {
+  } else if (DRAINED_GOALS.has(goalId)) {
     const resEntry = e.decreases > 0 ? e : (peer && peer.decreases > 0 ? peer : e);
     const decCross = decreaseCrossCount(resEntry);
     const hasPrimary = getHasPrimaryDrain24(folded, idx);
@@ -447,7 +451,7 @@ export function evidenceFor(folded, offset, goalId) {
     if (role.role === 'resource' && (resEntry.clamped || 0) > 0 && (resEntry.decreases || 0) > 0) {
       codes.push({ code: 'loc-self-resource', strength: resourceScore(resEntry), detail: { offset, decreases: resEntry.decreases, increases: resEntry.increases, clamped: resEntry.clamped, identityKnown: resEntry.identityKnown } });
     }
-  } else if (goalId === 'money' || goalId === 'score' || goalId === 'item' || goalId === 'level') {
+  } else if (OWNED_GOALS.has(goalId)) {
     const resEntry = e.decreases > 0 ? e : (peer && peer.decreases > 0 ? peer : e);
     if (role.role === 'resource' && resEntry.crossObject === 0) codes.push({ code: 'loc-self-resource', strength: resourceScore(resEntry), detail: { offset, decreases: resEntry.decreases, increases: resEntry.increases, clamped: resEntry.clamped, identityKnown: resEntry.identityKnown } });
   }
@@ -464,14 +468,14 @@ export function byGoal(folded, goalId, limit = 8) {
   let full;
   switch (goalId) {
     case 'attack': case 'damage': full = damageSources(folded, res, Number.MAX_SAFE_INTEGER); break;
-    case 'hp': case 'stamina': {
+    case 'hp': case 'stamina': case 'mp': case 'ammo': case 'lives': {
       const primary = res.filter(isPrimaryResourceDrain);
       full = primary.length ? primary : res.filter(isPureClampedDrain);
       break;
     }
     case 'cooldown': full = res.filter((e) => (e.clamped || 0) > 0 && (e.decreases || 0) > 0); break;
     case 'money': case 'score': full = res.filter((e) => e.crossObject === 0); break;
-    case 'level': case 'item': full = res; break;
+    case 'level': case 'item': case 'resource': full = res; break;
     default: full = EMPTY_ENTRIES; break;
   }
   if (idx) idx.byGoalCache.set(goalId, full);
