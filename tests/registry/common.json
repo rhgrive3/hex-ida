@@ -1078,6 +1078,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/member-masked-value.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/state-key-rank.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

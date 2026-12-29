@@ -557,7 +557,7 @@ struct Caller { U function, site; };
 struct Hint { U function; float weight; U kind, text; };       // the function has a text, or is called by one that has
 struct Lead { double points; U row, hint; };
 static_assert(sizeof(Shape) == 16 && sizeof(Hint) == 16 && sizeof(Lead) == 16 && sizeof(Caller) == 8);
-enum HintKind : U { OwnText, CallerText };
+enum HintKind : U { OwnText, CallerText, OtherText };           // OtherText: its callers name another quantity beside the call
 
 // REG-MEMBER-CONTEXT (tests/member-shape.test.mjs): the form says that a value
 // changes, not which. pickup() prints "+%d gold" and calls give(n);
@@ -567,14 +567,14 @@ constexpr float kContext = 2;
 float context(U function, const Hint* h, U hints, U& strongest) {
   U lo = 0, hi = hints;
   while (lo < hi) { const U mid = (lo + hi) / 2; if (h[mid].function < function) lo = mid + 1; else hi = mid; }
-  float best[2] = {};
-  U source[2] = {};
+  float best[3] = {};
+  U source[3] = {};
   for (; lo < hints && h[lo].function == function; ++lo) if (h[lo].weight > best[h[lo].kind]) {
     best[h[lo].kind] = h[lo].weight;
     source[h[lo].kind] = lo + 1;
   }
   strongest = source[OwnText] ? source[OwnText] : source[CallerText];
-  return kContext * (best[OwnText] + best[CallerText]);
+  return kContext * (best[OwnText] + best[CallerText] - best[OtherText]);
 }
 
 // REG-MEMBER-LEADS (tests/member-shape.test.mjs): thousands of functions of a
@@ -592,7 +592,7 @@ int32_t leads(U* data, U size) {
   auto* s = reinterpret_cast<Shape*>(data + 8);
   const auto* h = reinterpret_cast<const Hint*>(s + count);
   auto* out = reinterpret_cast<Lead*>(const_cast<Hint*>(h + hints));
-  for (U i = 0; i < hints; ++i) if (h[i].kind > CallerText || !(h[i].weight >= 0 && h[i].weight <= 1) || (i && h[i].function < h[i - 1].function)) return -1;
+  for (U i = 0; i < hints; ++i) if (h[i].kind > OtherText || !(h[i].weight >= 0 && h[i].weight <= 1) || (i && h[i].function < h[i - 1].function)) return -1;
   const auto before = [&](U a, U b) {
     return s[a].score != s[b].score ? s[a].score > s[b].score : s[a].function < s[b].function;
   };
@@ -661,12 +661,124 @@ int32_t leads(U* data, U size) {
   data[4] = used;
   return int32_t(used);
 }
+
+// ---- op 4: who is called by code that names the quantity ----
+constexpr U kOther = 0xffffffffu;        // Mention.text: names another quantity
+struct Mention { U function, site; float weight; U text; };
+struct Called { U function, site, callee, callers; };   // callers: functions of the whole program that call it
+static_assert(sizeof(Mention) == 16 && sizeof(Called) == 16);
+
+// REG-MEMBER-HELPER (tests/member-masked-value.test.mjs): the function with
+// "tutorial_money" also calls allocators and setters that 132 functions use.
+// They changed "a stored value" and stood above the one that adds the money.
+// A callee takes the word of its callers only when they are a fair part of them.
+constexpr double kShare = 8;
+// REG-MEMBER-NEAREST (tests/member-masked-value.test.mjs): one battle routine
+// prints "HP" in one block and "+%d gold" in another. add(gold, n) right beside
+// the second became the first answer for HP. The nearest text describes a call,
+// and a text far from it says half as much. Callers that name another quantity
+// win only when they are clearly stronger.
+constexpr U kBeside = 64;                // words
+constexpr float kFar = .5f, kClearly = 1.5f;
+// header: [0] mentions, [1] calls, both ascending by function; [2] result
+// capacity = calls. Calls are sorted by callee in place. Then Hint rows.
+int32_t called_hints(U* data, U size) {
+  const U mentions = data[0], calls = data[1];
+  if (data[2] != calls || 32 + (V(mentions) + V(calls) * 2) * 16 != size) return -1;
+  const auto* t = reinterpret_cast<const Mention*>(data + 8);
+  auto* c = reinterpret_cast<Called*>(const_cast<Mention*>(t + mentions));
+  auto* out = reinterpret_cast<Hint*>(c + calls);
+  for (U i = 1; i < mentions; ++i) if (t[i].function < t[i - 1].function) return -1;
+  for (U i = 1; i < calls; ++i) if (c[i].function < c[i - 1].function) return -1;
+  U from = 0;
+  for (U i = 0; i < calls; ++i) {
+    while (from < mentions && t[from].function < c[i].function) ++from;
+    Hint own{c[i].callee, 0, CallerText, kOther}, other{c[i].callee, 0, OtherText, kOther};
+    U near = kOther, rival = kOther;
+    for (U k = from; k < mentions && t[k].function == c[i].function; ++k) {
+      const U apart = t[k].site > c[i].site ? t[k].site - c[i].site : c[i].site - t[k].site;
+      const float weight = t[k].weight * (apart <= kBeside ? 1 : kFar);
+      Hint& hint = t[k].text == kOther ? other : own;
+      U& nearest = t[k].text == kOther ? rival : near;
+      if (apart < nearest) nearest = apart;
+      if (weight > hint.weight) { hint.weight = weight; hint.text = t[k].text; }
+    }
+    const bool claimed = rival <= kBeside && rival < near / 2;
+    out[i] = own.weight > 0 && !claimed ? own : other;
+  }
+  // Order by callee, then caller. A hint moves with its call.
+  struct Pair { Called call; Hint hint; };
+  const auto before = [&](U a, U b) {
+    return c[a].callee != c[b].callee ? c[a].callee < c[b].callee : c[a].function < c[b].function;
+  };
+  const auto swap = [&](U a, U b) {
+    const Pair x{c[a], out[a]};
+    c[a] = c[b]; out[a] = out[b]; c[b] = x.call; out[b] = x.hint;
+  };
+  const auto sink = [&](U root, U end) {
+    for (;;) {
+      U child = root * 2 + 1;
+      if (child >= end) return;
+      if (child + 1 < end && before(child, child + 1)) ++child;
+      if (!before(root, child)) return;
+      swap(root, child); root = child;
+    }
+  };
+  for (U i = calls / 2; i--;) sink(i, calls);
+  for (U end = calls; end > 1;) { swap(0, --end); sink(0, end); }
+  U count = 0;
+  for (U i = 0; i < calls;) {
+    const U callee = c[i].callee, callers = c[i].callers;
+    Hint best[2] = {{callee, 0, CallerText, kOther}, {callee, 0, OtherText, kOther}};
+    U named[2] = {}, last[2] = {kOther, kOther};
+    for (; i < calls && c[i].callee == callee; ++i) {
+      if (!(out[i].weight > 0)) continue;
+      const U k = out[i].kind == OtherText;
+      if (c[i].function != last[k]) { ++named[k]; last[k] = c[i].function; }
+      if (out[i].weight > best[k].weight) best[k] = out[i];
+    }
+    for (U k = 0; k < 2; ++k) {
+      const double share = callers ? kShare * named[k] / callers : 1;
+      if (share < 1) best[k].weight *= float(share);
+    }
+    const Hint& hint = best[best[1].weight > kClearly * best[0].weight];
+    if (hint.weight > 0) out[count++] = hint;
+  }
+  data[4] = count;
+  return int32_t(count);
+}
+
+// ---- op 5: where a named value grows ----
+struct Relay { double points; U lead, site, function, negative; };
+static_assert(sizeof(Relay) == 24);
+// REG-MEMBER-GROWS (tests/member-masked-value.test.mjs): earn(money, n) is found
+// through the bonus texts, but a battle calls it every frame without any text.
+// That caller is the place a player asks for, so it follows the writer. The
+// rows ascend by function; a function counts once, with its first call that does
+// not hand over a negative amount. [0] rows. Returns the rows kept.
+int32_t relays(U* data, U size) {
+  const U n = data[0];
+  if (32 + V(n) * sizeof(Relay) != size) return -1;
+  auto* r = reinterpret_cast<Relay*>(data + 8);
+  for (U i = 1; i < n; ++i) if (r[i].function < r[i - 1].function) return -1;
+  U count = 0;
+  for (U i = 0; i < n;) {
+    Relay best = r[i];
+    const auto worth = [](const Relay& x) { return x.points * (x.negative ? .6 : .8); };
+    for (const U function = r[i].function; i < n && r[i].function == function; ++i) if (worth(r[i]) > worth(best)) best = r[i];
+    best.points = worth(best);
+    r[count++] = best;
+  }
+  data[4] = count;
+  return int32_t(count);
+}
 }  // namespace
 
 extern "C" {
 HEX_WASM_EXPORT("hex_member_rank")
 int32_t hex_member_rank(uint32_t* data, uint32_t size, uint32_t op) {
   if (!data || (reinterpret_cast<uintptr_t>(data) & 7) || size < 32) return -1;
-  return op == 0 ? match(data, size) : op == 1 ? rank(data, size) : op == 2 ? resolve(data, size) : op == 3 ? leads(data, size) : -1;
+  return op == 0 ? match(data, size) : op == 1 ? rank(data, size) : op == 2 ? resolve(data, size) : op == 3 ? leads(data, size) :
+    op == 4 ? called_hints(data, size) : op == 5 ? relays(data, size) : -1;
 }
 }

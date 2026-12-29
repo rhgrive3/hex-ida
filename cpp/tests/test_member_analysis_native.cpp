@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
@@ -237,8 +238,93 @@ void context_and_caller() {
   assert(l[10] == 0x40400000 && l[19] == 1 && l[23] == 0);
   assert(l[28] == 1 && l[29] == 3 && l[30] == 2 && l[31] == 7);
   assert(hex_member_rank(l, leads.size - 8, 3) == -1);
-  l[14] = 2;
+  l[14] = 3;
   assert(hex_member_rank(l, leads.size, 3) == -1);
+}
+
+// REG-MEMBER-MASKED-LOOP (tests/member-masked-value.test.mjs): X0+4 and the
+// reversed key at X0+8, plus W1, handed on to the setter of the same object.
+void masked_loop() {
+  constexpr U code[] = {0xd2800008, 0x52800169, 0x9100300a, 0x8b08000b, 0x3940116b, 0x3869680c, 0x4a0b018b,
+    0x3828694b, 0x91000508, 0xd1000529, 0xf100111f, 0x54ffff01, 0xb9400fe8, 0x0b010101, 0x14000100};
+  constexpr U words = sizeof(code) / 4, out = 80 + ((sizeof(code) + 7) & ~7u);
+  Buffer b(out + 32 * 48 + 16384 * 4 + 1024 * 1024);
+  U* d = b.data();
+  const auto masked = [&](U changed, U word) {
+    d[0] = d[17] = words; d[2] = 1; d[5] = 32; d[16] = 0;
+    std::memcpy(d + 20, code, sizeof(code));
+    if (changed < words) d[20 + changed] = word;
+    const int n = hex_member_scan(d, b.size, 0);
+    assert(n >= 0 && d[10] == 1);
+    for (int i = 0; i < n; ++i) {
+      const auto* row = b.bytes() + out + i * 48;
+      if (row[8] != 7 || !(row[10] & 32)) continue;
+      assert(row[9] == 4 && row[16] == 4 && row[28] == 4 && row[32] == 1 && row[33] == 2);
+      return true;
+    }
+    return false;
+  };
+  d[2] = 1;
+  // ADD X10,X0,#12 is no frame address: the loop writes the object itself.
+  assert(!masked(words, 0));
+  assert(masked(2, 0x910033ea));                                      // ADD X10,SP,#12
+  // Any other word in the loop is either rejected or bounded.
+  U seed = 1;
+  for (U round = 0; round < 60000; ++round) {
+    seed = seed * 1664525u + 1013904223u;
+    const U at = seed >> 8 & 15, word = seed * 0x9e3779b1u;
+    d[2] = 1; d[0] = d[17] = words; d[5] = 32; d[16] = 0;
+    std::memcpy(d + 20, code, sizeof(code));
+    d[22] = 0x910033ea;
+    if (at < words) d[20 + at] = round & 1 ? word : d[20 + at] ^ 1u << (word >> 27);
+    const int n = hex_member_scan(d, b.size, 0);
+    assert(n >= 0 && n <= 32 && d[10] == 1);
+  }
+}
+
+// REG-MEMBER-HELPER / REG-MEMBER-NEAREST (tests/member-masked-value.test.mjs).
+void called_words() {
+  const float one = 1;
+  U bits; std::memcpy(&bits, &one, 4);
+  constexpr U kOther = 0xffffffff;
+  const auto hint = [&](std::initializer_list<U> mentions, std::initializer_list<U> calls) {
+    const U m = mentions.size() / 4, c = calls.size() / 4;
+    Buffer b(32 + (m + 2 * c) * 16);
+    U* d = b.data();
+    d[0] = m; d[1] = d[2] = c;
+    std::copy(mentions.begin(), mentions.end(), d + 8);
+    std::copy(calls.begin(), calls.end(), d + 8 + m * 4);
+    const int n = hex_member_rank(d, b.size, 4);
+    assert(n >= 0 && U(n) == d[4]);
+    const U* row = d + 8 + (m + c) * 4;
+    float weight = 0;
+    if (n) std::memcpy(&weight, row + 1, 4);
+    struct Out { int n; U callee, kind, text; float weight; };
+    return Out{n, row[0], row[2], row[3], weight};
+  };
+  auto r = hint({1, 10, bits, 7}, {1, 12, 9, 1});
+  assert(r.n == 1 && r.callee == 9 && r.kind == 1 && r.text == 7 && r.weight == 1);
+  r = hint({1, 10, bits, 7}, {1, 200, 9, 1});
+  assert(r.weight == .5f);                                            // far from the text
+  r = hint({1, 10, bits, 7}, {1, 12, 9, 80});
+  assert(r.weight > .09f && r.weight < .11f);                         // one of eighty callers
+  r = hint({1, 10, bits, 7, 1, 300, bits, kOther}, {1, 305, 9, 1});
+  assert(r.n == 1 && r.kind == 2);                                    // the other quantity stands beside the call
+  r = hint({1, 10, bits, 7, 2, 10, bits, kOther}, {1, 12, 9, 2, 2, 12, 9, 2});
+  assert(r.kind == 1);                                                // one caller each: the word asked for stays
+  assert(hint({}, {1, 12, 9, 1}).n == 0);
+  // One row per calling function; a payment is worth less than an increase.
+  Buffer b(32 + 3 * 24);
+  U* d = b.data();
+  const double points = 50;
+  d[0] = 3;
+  for (U i = 0; i < 3; ++i) { std::memcpy(d + 8 + i * 6, &points, 8); d[8 + i * 6 + 3] = i; d[8 + i * 6 + 4] = i == 2 ? 5 : 4; d[8 + i * 6 + 5] = i != 1; }
+  assert(hex_member_rank(d, b.size, 5) == 2 && d[4] == 2);
+  double kept; std::memcpy(&kept, d + 8, 8);
+  assert(kept == 40 && d[11] == 1 && !d[13] && d[18] == 5 && d[19] == 1);
+  d[12] = 9;
+  d[0] = 3;
+  assert(hex_member_rank(d, b.size, 5) == -1);
 }
 
 void ranking() {
@@ -314,6 +400,8 @@ int main() {
   forwarding();
   texts();
   context_and_caller();
+  masked_loop();
+  called_words();
   ranking();
   return 0;
 }

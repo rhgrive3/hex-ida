@@ -355,7 +355,8 @@ test('hex_member_rank rejects a malformed header or size', () => {
     return { code:run(ptr + shift, size, op) };
   }).code;
   // Smallest valid block of each operation: no rows, only the fixed tables.
-  const valid = [[0, [0, 0, 0, 0], 32], [1, [0, 0, 0], 32 + 16384 * 4], [2, [0, 1], 48], [3, [0, 1], 48]];
+  const valid = [[0, [0, 0, 0, 0], 32], [1, [0, 0, 0], 32 + 16384 * 4], [2, [0, 1], 48], [3, [0, 1], 48],
+    [4, [0, 0, 0], 32], [5, [0], 32]];
   for (const [op, header, bytes] of valid) {
     assert.equal(call(op, header, bytes), 0, `op ${op}`);
     assert.ok(call(op, header, bytes, bytes - 8) < 0, `op ${op} short`);
@@ -367,7 +368,7 @@ test('hex_member_rank rejects a malformed header or size', () => {
     }
   }
   assert.ok(call(0, [0], 32, 0) < 0);
-  assert.ok(call(4, [0], 32) < 0, 'unknown operation');
+  assert.ok(call(6, [0], 32) < 0, 'unknown operation');
   // An edge to a function that is not there.
   assert.equal(call(2, [1, 1, 0, 0, 0, 0, 0, 0], 64), 0);
   assert.ok(call(2, [1, 2], 64 + 8) < 0);

@@ -572,10 +572,27 @@ function staticEvidence(candidates, top) {
     || codes.has('called-by-match') || codes.has('fn-caller-match');
   const references = candidates.some(row => Array.isArray(row.strings) && row.strings.length)
     || codes.has('string-ref') || codes.has('fn-string-ref') || codes.has('fn-string-exclusive');
-  const access = codes.has('access-proven') || codes.has('access-verified') || !!top?.fromSave;
+  const access = codes.has('access-proven') || codes.has('access-verified') || !!top?.fromSave || !!top?.masked;
   const status = found => found ? pick('あり', 'found') : pick('未確認', 'unknown');
   return pick(`結果全体の静的な証拠 · 呼び出し元 ${status(callers)} · 文字列参照 ${status(references)} · フィールドアクセス ${status(access)}`,
     `Static evidence across results · Callers ${status(callers)} · String references ${status(references)} · Field access ${status(access)}`);
+}
+
+// REG-MEMBER-GROWS (tests/member-masked-value.test.mjs): the function that adds
+// to an encrypted value is not where the value grows. Its callers are, and one
+// of them runs every frame without any text.
+function maskedValue({ offset, key, size, reversed, callers }, open) {
+  const rows = list(), at = (value, bit) => '+0x' + value.toString(16).toUpperCase()
+    + (reversed & bit ? pick(`（${size}バイトを逆順に並べる）`, ` (its ${size} bytes in reverse order)`) : '');
+  for (const { addr, site, adds } of callers.slice(0, 8)) {
+    rows.append(tapRow((adds ? pick('増やす場所 ', 'Raised at ') : pick('減らす場所 ', 'Lowered at ')) + safeAddrHex(site), {
+      sub:pick('関数 ', 'Function ') + safeAddrHex(addr), right:'›', onTap:() => open(addr),
+    }));
+  }
+  const more = callers.length - 8;
+  return [el('div', 'hint', pick(`暗号化された値: ${at(offset, 1)} と ${at(key, 2)} を XOR すると元の数値になる（どの数値かは推定）`,
+    `Encrypted value: ${at(offset, 1)} XOR ${at(key, 2)} gives the number (which one is inferred)`)),
+  ...(callers.length ? [rows] : []), ...(more > 0 ? [el('div', 'hint', pick(`ほかに ${more} か所`, `${more} more`))] : [])];
 }
 
 // REG-LEAD-PREVIEW (tests/ui/investigation-candidate-presentation.test.mjs):
@@ -908,6 +925,7 @@ export function showCandidates(app, goal, previousCount = null) {
         if (isLocation) {
           answer.append(el('div', 'hint', pick('アクセス関数: ', 'Access function: ') + functionLabel(app, jumpAddress) + ' (' + safeAddrHex(jumpAddress) + ')'));
         }
+        if (isLocation && top.masked) answer.append(...maskedValue(top.masked, addr => openCandidateFunction(addr, null, 'pseudocode')));
         const quick = el('div', 'inv-actions-row');
         const pseudoBtn = el('button', 'btn sm', pick('疑似C', 'Pseudo-C'));
         pseudoBtn.type = 'button';

@@ -31,6 +31,7 @@ const TEXT_BATCH = 8192, TEXT_BYTES = 1 << 20;
 // fit one: 400,000 rows of 16 bytes and a 1 MiB batch stay below 8 MiB.
 const SCRATCH = 8 << 20, MAX_ROOT_ROWS = 400000;
 const NO_LABEL = 0xffffffff, NO_QUANTITY = 0xffffffff;
+const MENTION = 16, CALLED = 16, RELAY = 24, MAX_NAMING = 32768, MAX_RELAYED = 4, MAX_CALLERS = 16, NEGATIVE = 0x80000000;
 // Unlike a saved field, an object is often reached through a pointer slot.
 const OBJECT_SECTION = /^(?:__data|__bss|__common|__const|__got|__auth_got|\.data|\.data\.rel\.ro|\.got|\.bss)$/;
 const Tag = { write:1, text:2, inline:3, object:4, argument:5, passed:6, shape:7, edge:8 };
@@ -62,6 +63,13 @@ export class MemberLabelIndex extends StateKeyScan {
     /** Functions with the form of a value update, best first. No text is involved. */
     this.shapes = Object.freeze([]);
     this.forms = new Rows(SHAPE);
+    /** Forms of a value kept XORed with a key: where both halves are. @type {Map<number, {parameter:number, offset:bigint, key:bigint, size:number, reversed:number}>} */
+    this.masks = new Map();
+    /** How many functions call each function directly. */
+    this.callers = new Uint32Array(0);
+    /** @type {number[]} */ this.all = [];
+    /** @type {any[]|null} */ this.spoken = null;
+    /** @type {any[]|null} calls made by the functions in `spoken` */ this.spokenCalls = null;
     /** @type {Map<number, number>} text offset of a function -> its index */
     this.indexOf = new Map();
     // Global pointer held by each argument, as an index; 0 unset, 1 several.
@@ -75,7 +83,7 @@ export class MemberLabelIndex extends StateKeyScan {
     this.addresses = new Map();
     /** @type {Map<number, number>} pointer slot -> pointee text id */
     this.pointees = new Map();
-    /** @type {{function:number, address:number, indirect:boolean}[]} */ this.refs = [];
+    /** @type {{function:number, site:number, address:number, indirect:boolean}[]} */ this.refs = [];
     /** @type {{function:number, site:number, text:number}[]} */ this.inlines = [];
     /** @type {Map<string, {text:number, weight:number, item:number, integer:number, real:number, key:number}[]>} */
     this.labels = new Map();
@@ -177,7 +185,7 @@ export class MemberLabelIndex extends StateKeyScan {
     for (const s of this.strings || []) if (s?.addr != null && typeof s.text === 'string' && s.text.length >= 2) literals.set(Number(s.addr), s.text);
     const pointers = new Map();
     let lastWriter = -1;
-    const all = Array.from(this.starts, (_, i) => i);
+    const all = this.all = Array.from(this.starts, (_, i) => i);
     const done = await this.scan(0, all, () => ({}), (view, at, batch) => {
       const fn = batch[view.getUint32(at, true)].function, tag = view.getUint8(at + 8);
       const place = Number(view.getBigUint64(at + 16, true)), length = view.getUint32(at + 12, true);
@@ -195,12 +203,14 @@ export class MemberLabelIndex extends StateKeyScan {
       }
       if (tag === Tag.shape) {
         if (forms.count >= MAX_SHAPES) { this.dropRow(); return; }
+        const how = view.getUint8(at + 10), offset = view.getBigUint64(at + 16, true);
+        if (how & 32) this.masks.set(forms.count, { parameter:view.getUint8(at + 32), offset, key:offset + BigInt(view.getUint32(at + 28, true)), size:view.getUint8(at + 9), reversed:view.getUint8(at + 33) });
         const to = forms.push(), out = forms.view;
         out.setUint32(to, fn, true);
         out.setUint32(to + 4, view.getUint32(at + 4, true), true);
         out.setUint32(to + 8, view.getUint32(at + 24, true), true);
         // How the value changes, and whether an argument is stored as it is.
-        out.setUint32(to + 12, view.getUint8(at + 10) | (length ? 256 : 0), true);
+        out.setUint32(to + 12, how | (length ? 256 : 0), true);
         return;
       }
       if (tag === Tag.edge) {
@@ -237,7 +247,7 @@ export class MemberLabelIndex extends StateKeyScan {
         const text = literals.get(place);
         if (text === undefined) return;
         if (!this.addresses.has(place)) this.addresses.set(place, this.textId(text));
-        this.refs.push({ function:fn, address:place, indirect:false });
+        this.refs.push({ function:fn, site:view.getUint32(at + 4, true), address:place, indirect:false });
       } else if (tag === Tag.inline) this.inlines.push({ function:fn, site:view.getUint32(at + 4, true), text:this.textId(inline()) });
       else if (tag === Tag.object) {
         const text = length ? inline() : literals.get(Number(view.getBigUint64(at + 24, true)));
@@ -245,9 +255,9 @@ export class MemberLabelIndex extends StateKeyScan {
         // have separate reuse histories even when their addresses coincide.
         const table = view.getUint8(at + 11) & 8 ? pointers : objects;
         if (text !== undefined) table.set(place, table.has(place) && table.get(place) !== text ? null : text);
-      } else if (tag === Tag.argument) arguments_.push({ function:fn, address:place, indirect:!!(view.getUint8(at + 11) & 8) });
+      } else if (tag === Tag.argument) arguments_.push({ function:fn, site:view.getUint32(at + 4, true), address:place, indirect:!!(view.getUint8(at + 11) & 8) });
     });
-    if (!done) return false;
+    if (!done || !await this.countCallers(all)) return false;
     // libstdc++ keeps short text 16 bytes into the object, libc++ at its start.
     for (const [place, text] of objects) if (text !== null) for (const address of [place, place - 16]) {
       if (objects.has(address) && objects.get(address) !== text) continue;
@@ -287,7 +297,7 @@ export class MemberLabelIndex extends StateKeyScan {
       hints.forEach((h, i) => {
         view.setUint32(i * HINT, h.function, true);
         view.setFloat32(i * HINT + 4, h.weight, true);
-        view.setUint32(i * HINT + 8, h.called ? 1 : 0, true);
+        view.setUint32(i * HINT + 8, h.kind, true);
         view.setUint32(i * HINT + 12, h.text, true);
       });
       new Uint8Array(buffer, ptr + edgeAt, callerAt - edgeAt).set(this.edges.data.subarray(0, edges.count * EDGE));
@@ -306,10 +316,11 @@ export class MemberLabelIndex extends StateKeyScan {
       const fn = callers?.getUint32(i / LEAD * CALLER, true) ?? writer;
       const word = callers?.getUint32(i / LEAD * CALLER + 4, true) ?? forms.view.getUint32(at + 4, true);
       const start = this.starts[fn], site = this.address(start + word * 4);
-      const hint = hints[leads.getUint32(i + 12, true) - 1];
+      const hint = hints[leads.getUint32(i + 12, true) - 1], mask = this.masks.get(at / SHAPE);
       out.push(Object.freeze({ addr:this.address(start), site, points:leads.getFloat64(i, true),
         detail:Object.freeze({ site, adds:!!(how & 1), subtracts:!!(how & 2), assigns:!!(how & 256),
-          ...(hint ? { text:this.texts[hint.text], where:hint.called ? 'caller' : 'own' } : null),
+          ...(mask ? { masked:mask } : null),
+          ...(hint ? { text:this.texts[hint.text], where:hint.kind ? 'caller' : 'own' } : null),
           ...(fn === writer ? {} : { delegated:true, writer:this.address(this.starts[writer]) }) }) }));
     }
     return Object.freeze(out);
@@ -317,27 +328,130 @@ export class MemberLabelIndex extends StateKeyScan {
 
   /**
    * Functions with the form of a value update for one question. Those that
-   * name the quantity or are called by code that does come first; without any
-   * such text this is the same list for every quantity.
+   * name the quantity or are called by code that does come first, those that
+   * callers tie to another quantity last; without any such text this is the
+   * same list for every quantity.
    */
   async leads(quantities, signal = this.signal, cut = { any:false }) {
-    const { functions, labels, label } = this.named(quantities, cut);
-    if (!functions.length || !this.forms.count) return this.shapes;
-    /** @type {Map<number, {function:number, called:boolean, weight:number, text:number}>} */
-    const own = new Map(), called = new Map();
-    const note = (map, fn, weight, text) => {
-      if (!(map.get(fn)?.weight >= weight)) map.set(fn, { function:fn, called:map === called, weight, text });
+    const { labels, label } = this.named(quantities, cut);
+    if (!this.forms.count) return this.shapes;
+    /** @type {Map<number, {function:number, kind:number, weight:number, text:number}>} */
+    const own = new Map();
+    const note = (fn, weight, text) => {
+      if (!(own.get(fn)?.weight >= weight)) own.set(fn, { function:fn, kind:0, weight, text });
     };
-    for (const ref of this.refs) { const l = label(ref); if (l) note(own, ref.function, l.weight, l.text); }
-    for (const t of this.inlines) { const l = labels.get(t.text); if (l) note(own, t.function, l.weight, l.text); }
-    const textVa = Number(this.textVa);
-    const done = await this.scan(2, functions, () => ({}), (view, at, batch) => {
+    for (const ref of this.refs) { const l = label(ref); if (l) note(ref.function, l.weight, l.text); }
+    for (const t of this.inlines) { const l = labels.get(t.text); if (l) note(t.function, l.weight, l.text); }
+    this.spoken ??= this.mentions();
+    const naming = new Set(this.spoken.map(m => m.function));
+    if (naming.size > MAX_NAMING) cut.any = true;
+    this.spokenCalls ??= await this.calls([...naming].slice(0, MAX_NAMING), [], signal);
+    if (!this.spokenCalls) return null;
+    const called = this.calledHints(labels, cut);
+    if (!called) return null;
+    if (!own.size && !called.length) return this.shapes;
+    const rows = this.lead([...own.values(), ...called].sort((a, b) => a.function - b.function || a.kind - b.kind), cut);
+    return rows && await this.relays(rows, own, signal);
+  }
+
+  // Direct calls made by `list`, or only those of the functions `to`.
+  async calls(list, to, signal = this.signal) {
+    const textVa = Number(this.textVa), out = [];
+    const texts = to.map(fn => ({ address:Number(this.address(this.starts[fn])), indirect:false, label:null })).sort((a, b) => a.address - b.address);
+    const done = await this.scan(2, list, () => ({ texts }), (view, at, batch) => {
       const fn = batch[view.getUint32(at, true)].function, callee = this.indexOf.get(Number(view.getBigUint64(at + 8, true)) - textVa);
-      const from = own.get(fn);
-      if (from && callee !== undefined && callee !== fn) note(called, callee, from.weight, from.text);
+      const site = view.getUint32(at + 4, true);
+      if (callee !== undefined && callee !== fn) out.push({ function:fn, site:site % NEGATIVE, callee, negative:site >= NEGATIVE });
     }, signal);
-    if (!done) return null;
-    return this.lead([...own.values(), ...called.values()].sort((a, b) => a.function - b.function || Number(a.called) - Number(b.called)), cut);
+    return done ? out : null;
+  }
+  async countCallers(all) {
+    const textVa = Number(this.textVa), callers = new Uint32Array(all.length), last = new Uint32Array(all.length);
+    this.callers = callers;
+    return this.scan(2, all, () => ({}), (view, at, batch) => {
+      const fn = batch[view.getUint32(at, true)].function, callee = this.indexOf.get(Number(view.getBigUint64(at + 8, true)) - textVa);
+      if (callee === undefined || callee === fn || last[callee] === fn + 1) return;
+      last[callee] = fn + 1; ++callers[callee];
+    });
+  }
+  // Every text that names any quantity, with the function and the instruction that uses it.
+  mentions() {
+    const every = new Map([...this.labels.values()].flat().map(l => [l.text, l.weight])), out = [];
+    const add = (fn, site, text) => { if (every.has(text)) out.push({ function:fn, site, text, weight:every.get(text) }); };
+    for (const ref of this.refs) add(ref.function, ref.site, (ref.indirect ? this.pointees : this.addresses).get(ref.address));
+    for (const t of this.inlines) add(t.function, t.site, t.text);
+    return out.sort((a, b) => a.function - b.function || a.site - b.site);
+  }
+  // The words that callers lend to a function: the one asked for, or another quantity (REG-MEMBER-NEAREST).
+  calledHints(labels, cut) {
+    let calls = this.spokenCalls, mentions = this.spoken;
+    if (!calls.length) return [];
+    const room = Math.floor((SCRATCH - 32) / 16);
+    if (mentions.length + calls.length * 2 > room) { cut.any = true; mentions = mentions.slice(0, room >> 1); calls = calls.slice(0, room >> 2); }
+    const callAt = 32 + mentions.length * MENTION, outAt = callAt + calls.length * CALLED, bytes = outAt + calls.length * HINT;
+    const rows = this.batch('member_rank', 'hex_member_rank', bytes, (run, buffer, ptr) => {
+      const data = new Uint32Array(buffer, ptr, outAt / 4), weights = new Float32Array(buffer, ptr, callAt / 4);
+      data.fill(0, 0, 8);
+      data.set([mentions.length, calls.length, calls.length]);
+      mentions.forEach((m, i) => { const to = 8 + i * 4; const l = labels.get(m.text); data.set([m.function, m.site, 0, l ? m.text : NO_LABEL], to); weights[to + 2] = l?.weight ?? m.weight; });
+      calls.forEach((c, i) => data.set([c.function, c.site, c.callee, this.callers[c.callee]], callAt / 4 + i * 4));
+      const count = run(ptr, bytes, 4);
+      if (count < 0 || count > calls.length || data[4] !== count) return null;
+      return new DataView(buffer.slice(ptr + outAt, ptr + outAt + count * HINT));
+    });
+    if (!rows) return null;
+    return Array.from({ length:rows.byteLength / HINT }, (_, i) => ({ function:rows.getUint32(i * HINT, true), kind:rows.getUint32(i * HINT + 8, true),
+      weight:rows.getFloat32(i * HINT + 4, true), text:rows.getUint32(i * HINT + 12, true) }));
+  }
+  /**
+   * REG-MEMBER-GROWS (tests/member-masked-value.test.mjs): the functions that hand an
+   * amount to one of the first writers found through a text. `own` are listed by that text.
+   */
+  async relays(rows, own, signal) {
+    const writers = new Map();
+    for (const row of rows) {
+      const { detail } = row, fn = this.indexOf.get(Number(row.addr - this.textVa));
+      if (writers.size < MAX_RELAYED && fn !== undefined && detail.where === 'caller' && !detail.delegated && (detail.adds || detail.subtracts)
+        && this.callers[fn] <= MAX_CALLERS) writers.set(fn, row);
+    }
+    if (!writers.size) return rows;
+    const every = await this.calls(this.all, [...writers.keys()], signal);
+    if (!every) return null;
+    const leads = [...writers.values()], index = new Map([...writers.keys()].map((fn, i) => [fn, i]));
+    const calls = every.filter(c => !own.has(c.function) && !writers.has(c.function));
+    // The writer keeps its call sites: first the ones without a text of their own, payments last.
+    const out = new Map(rows.map(row => {
+      const lead = index.get(this.indexOf.get(Number(row.addr - this.textVa)) ?? -1);
+      if (lead === undefined || leads[lead] !== row) return [row.addr, row];
+      const sites = every.filter(c => index.get(c.callee) === lead).sort((a, b) => Number(a.negative) - Number(b.negative) || Number(own.has(a.function)) - Number(own.has(b.function)) || a.function - b.function)
+        .map(c => Object.freeze({ addr:this.address(this.starts[c.function]), site:this.address(this.starts[c.function] + c.site * 4), adds:c.negative ? row.detail.subtracts : row.detail.adds }));
+      return [row.addr, Object.freeze({ ...row, detail:Object.freeze({ ...row.detail, callers:Object.freeze(sites) }) })];
+    }));
+    const bytes = 32 + calls.length * RELAY;
+    const kept = calls.length ? this.batch('member_rank', 'hex_member_rank', bytes, (run, buffer, ptr) => {
+      const view = new DataView(buffer, ptr, bytes);
+      new Uint8Array(buffer, ptr, 32).fill(0);
+      view.setUint32(0, calls.length, true);
+      calls.forEach((c, i) => {
+        const at = 32 + i * RELAY, lead = index.get(c.callee);
+        view.setFloat64(at, leads[lead].points, true);
+        [lead, c.site, c.function, Number(c.negative)].forEach((v, k) => view.setUint32(at + 8 + k * 4, v, true));
+      });
+      const count = run(ptr, bytes, 5);
+      return count < 0 || count > calls.length ? null : new DataView(buffer.slice(ptr + 32, ptr + 32 + count * RELAY));
+    }) : new DataView(new ArrayBuffer(0));
+    if (!kept) return null;
+    for (let at = 0; at < kept.byteLength; at += RELAY) {
+      const lead = leads[kept.getUint32(at + 8, true)], start = this.starts[kept.getUint32(at + 16, true)];
+      const addr = this.address(start), site = this.address(start + kept.getUint32(at + 12, true) * 4), points = kept.getFloat64(at, true);
+      // A row of leads() for the same call knows neither the text nor the sign.
+      const known = out.get(addr);
+      if (known && !known.detail.delegated && known.points >= points) continue;
+      const { adds, subtracts, text, masked } = lead.detail, negative = !!kept.getUint32(at + 20, true);
+      out.set(addr, Object.freeze({ addr, site, points, detail:Object.freeze({ site, adds:negative ? subtracts : adds, subtracts:negative ? adds : subtracts,
+        assigns:false, ...(masked ? { masked } : null), text, where:'caller', delegated:true, gives:true, writer:lead.addr }) }));
+    }
+    return Object.freeze([...out.values()].sort((a, b) => b.points - a.points).slice(0, MAX_LEADS));
   }
 
   // Follow global pointers into the functions that receive them.

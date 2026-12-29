@@ -70,7 +70,7 @@ export function groupReportRows(rows, sourceOf = row => row) {
 // The exported report left these answers out, and the result page said that no
 // explanation was recorded, because neither has an address of its own.
 export function savedPlace(top) {
-  if (top?.kind !== 'location' || !top.fromSave || top.base == null || top.offset == null) return null;
+  if (top?.kind !== 'location' || !(top.fromSave || top.masked) || top.base == null || top.offset == null) return null;
   const site = top.sites?.[0], hex = value => typeof value === 'bigint' && value >= 0n ? `0x${value.toString(16).toUpperCase()}` : null;
   const below = typeof top.offset === 'bigint' && top.offset < 0n, offset = hex(below ? -top.offset : top.offset);
   return offset && { label:`${top.base} ${below ? '-' : '+'} ${offset}`, write:hex(site?.firstStore), addr:hex(site?.addr) && site.addr };
