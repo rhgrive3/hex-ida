@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { wasmDecompileArm64Function } from '../js/core/hex-engine-bridge.js';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -36,25 +37,49 @@ test('Lane 6 source contracts: bit flags, no dead_inst, no local_buf disguise', 
   // Must NOT contain W5 unguarded dead_inst sweep
   assert.doesNotMatch(cEmitter, /\bdead_inst\b/);
 
-  const multicall = readRepoFile('cpp/src/decompiler/passes/arm64_frame_multicall_emit.cpp');
-  // Must NOT use local_buf rename disguise
-  assert.doesNotMatch(multicall, /\blocal_buf\b/);
-  assert.match(multicall, /if\s*\(js_parity\)/);
-  assert.match(multicall, /frame_words/);
-
-  const irPipeline = readRepoFile('cpp/src/decompiler/passes/arm64_ir_pipeline.cpp');
-  assert.match(irPipeline, /Signed division-by-2 idiom/);
-
-  const memEmit = readRepoFile('cpp/src/decompiler/passes/arm64_memory_emit.cpp');
-  assert.match(memEmit, /\(\(uint32_t \*\)\(uintptr_t\)a/);
-  assert.match(memEmit, /\(\(uint64 \*\)\(uintptr_t\)a/);
+  // #9903 retired the individual frame and memory emitters. Exercise their
+  // replacements through the unified WASM entry point below.
+  const frame = readRepoFile('cpp/src/decompiler/ir/ir_frame_display.cpp');
+  assert.doesNotMatch(frame, /\blocal_buf\b/);
+  assert.match(frame, /struct stack_frame/);
+  assert.match(frame, /local_/);
 
   const uca = readRepoFile('cpp/src/decompiler/user_context_apply.cpp');
   assert.match(uca, /struct LocalArrayBindings/);
   assert.match(uca, /resolve_local_array_access/);
 });
 
-test('Lane 6 native C++20 functional regressions (stack_web, c_emitter, multicall, ir_pipeline, user_context)', { skip: !hasGpp() }, () => {
+test('Lane 6 unified ARM64 IR preserves multicall frame and load widths', () => {
+  const words = [
+    0xa9bc7bfd, 0x910003fd, 0x52800060, 0x52800081, 0x97ffffd4, 0xb9000be0,
+    0x52800140, 0x97ffffd5, 0xb9400be1, 0x0b010000, 0xb9000fe0, 0x97ffffda,
+    0x52800c80, 0xb90033e0, 0x52800060, 0xb90037e0, 0x910043e0, 0x528000e1,
+    0x97ffffda, 0xb9400fe0, 0xa8c47bfd, 0xd65f03c0, 0xd503201f,
+  ];
+  const decompile = (input, emitFlags = 0) => wasmDecompileArm64Function({
+    words: input, emitFlags, funcName: 'demo', baseAddr: 0x1000004e0n,
+  }).pseudocode;
+  const text = decompile(words);
+  assert.equal(decompile(words, 1), text, 'JS_PARITY is a no-op on ARM64');
+  assert.doesNotMatch(text, /__hex_stack_frame|\blocal_buf\b/);
+  assert.match(text, /struct stack_frame \{[\s\S]*uint8_t local_30\[32\];/);
+  assert.match(text, /sub_100000440\(3, 4\);[\s\S]*sub_100000450\(10\);[\s\S]*sub_100000474\(v8, v7\);/);
+  // Word spills at [sp+8] and [sp+12] overlap the saved X30 slot.
+  // Check both byte offsets and the reload after the intervening calls.
+  assert.match(text, /\*\(uint32_t\*\)&frame\.saved_x30 = v3;\s+v5 = sub_100000450\(10\);\s+v7 = \*\(uint32_t\*\)&frame\.saved_x30;/);
+  assert.match(text, /v8 = v5 \+ v7;\s+\*\(uint32_t\*\)\(\(uint8_t\*\)&frame\.saved_x30 \+ 4\) = v8;/);
+  assert.match(text, /sub_100000490\(frame\.local_30, 7\);\s+return \*\(uint32_t\*\)\(\(uint8_t\*\)&frame\.saved_x30 \+ 4\);/);
+  assert.match(text, /frame\.local_10 = 100;\s+frame\.local_c = 3;\s+sub_100000490\(frame\.local_30, 7\);/);
+  assert.match(decompile([0xb9400000, 0xd65f03c0]), /demo\(uint32_t\* a1\)\s*\{\s*return \*a1;/);
+  assert.match(decompile([0xf9400000, 0xd65f03c0]), /demo\(uint64_t\* a1\)\s*\{\s*return \*a1;/);
+
+  // The IR printer retains the sign correction before the arithmetic shift.
+  const div = decompile([0x0b407c00, 0x13017c00, 0xd65f03c0]);
+  assert.match(div, /return \(uint32_t\)\(\(int32_t\)\(a1 \+ \(a1 >> 31\)\) >> 1\);/);
+  assert.doesNotMatch(div, /return a1 \/ 2;/);
+});
+
+test('Lane 6 native C++20 functional regressions (stack_web, c_emitter, user_context)', { skip: !hasGpp() }, () => {
   const buildDir = fs.mkdtempSync(path.join(REPO_ROOT, '.tmp-w-port-test-'));
   const cppPath = path.join(buildDir, 'test_lane6.cpp');
   const binPath = path.join(buildDir, 'test_lane6');
@@ -68,9 +93,6 @@ test('Lane 6 native C++20 functional regressions (stack_web, c_emitter, multical
 
 #include "hex_region_decomp.hpp"
 #include "decompiler/c_emitter.hpp"
-#include "decompiler/passes/arm64_frame_multicall_emit.hpp"
-#include "decompiler/passes/arm64_ir_pipeline.hpp"
-#include "decompiler/passes/arm64_simple_emit.hpp"
 #include "decompiler/user_context.hpp"
 #include "decompiler/user_context_apply.hpp"
 
@@ -127,53 +149,6 @@ static void test_c_emitter_preserves_zero_use_const_with_call() {
   assert(std::strstr(out, "42") != nullptr);
 }
 
-static void test_multicall_default_mode_no_pseudo_stack() {
-  static const uint32_t kMainWords[23] = {
-      0xa9bc7bfdu, 0x910003fdu, 0x52800060u, 0x52800081u, 0x97ffffd4u, 0xb9000be0u,
-      0x52800140u, 0x97ffffd5u, 0xb9400be1u, 0x0b010000u, 0xb9000fe0u, 0x97ffffdau,
-      0x52800c80u, 0xb90033e0u, 0x52800060u, 0xb90037e0u, 0x910043e0u, 0x528000e1u,
-      0x97ffffdau, 0xb9400fe0u, 0xa8c47bfdu, 0xd65f03c0u, 0xd503201fu,
-  };
-  alignas(16) static uint8_t arena_buf[64u * 1024u];
-  hex::Arena arena;
-  arena.init_fixed(arena_buf, sizeof(arena_buf));
-  const char* text = nullptr;
-  uint32_t len = 0u;
-  const HexLineMapEntry* lm = nullptr;
-  uint32_t lm_count = 0u;
-
-  const HexStatus st = hex::decompiler::passes::try_emit_arm64_frame_multicall(
-      kMainWords, 23u, 0x1000004e0ULL, "_main", 5u, 0u,
-      arena, &text, &len, &lm, &lm_count);
-  assert(st == HEX_OK);
-  assert(text != nullptr && len > 0u);
-  assert(std::strstr(text, "__hex_stack_frame") == nullptr);
-  assert(std::strstr(text, "frame_words[") != nullptr);
-  assert(std::strstr(text, "var_") != nullptr);
-}
-
-static void test_ir_pipeline_signed_div_by_2() {
-  static const uint32_t kDiv2Words[3] = {
-      0x0b407c00u,  // add w0, w0, w0, lsr #31
-      0x13017c00u,  // asr w0, w0, #1
-      0xd65f03c0u,  // ret
-  };
-  alignas(16) static uint8_t arena_buf[2u * 1024u * 1024u];
-  hex::Arena arena;
-  arena.init_fixed(arena_buf, sizeof(arena_buf));
-  const char* text = nullptr;
-  uint32_t len = 0u;
-  const HexLineMapEntry* lm = nullptr;
-  uint32_t lm_count = 0u;
-
-  const HexStatus st = hex::decompiler::passes::try_emit_arm64_ir_pipeline(
-      kDiv2Words, 3u, 0x1000ULL, "div2", 4u, 0u,
-      arena, &text, &len, &lm, &lm_count);
-  assert(st == HEX_OK);
-  assert(text != nullptr);
-  assert(std::strstr(text, "/ 2") != nullptr);
-}
-
 static void test_user_context_local_array_subscript() {
   static hex::decompiler::UserDecompileContext ctx{};
   ctx.reset();
@@ -196,8 +171,6 @@ static void test_user_context_local_array_subscript() {
 int main() {
   test_stack_web_escape_guards();
   test_c_emitter_preserves_zero_use_const_with_call();
-  test_multicall_default_mode_no_pseudo_stack();
-  test_ir_pipeline_signed_div_by_2();
   test_user_context_local_array_subscript();
   std::printf("Lane 6 w-port native regressions: ALL PASS\n");
   return 0;
@@ -216,11 +189,8 @@ int main() {
       cppPath,
       path.join(REPO_ROOT, 'cpp/src/decompiler/stack_web.cpp'),
       path.join(REPO_ROOT, 'cpp/src/decompiler/c_emitter.cpp'),
-      path.join(REPO_ROOT, 'cpp/src/decompiler/passes/arm64_frame_multicall_emit.cpp'),
       path.join(REPO_ROOT, 'cpp/src/cfg/cfg_engine.cpp'),
       path.join(REPO_ROOT, 'cpp/src/cfg/loop_engine.cpp'),
-      path.join(REPO_ROOT, 'cpp/src/decompiler/passes/arm64_ir_pipeline.cpp'),
-      path.join(REPO_ROOT, 'cpp/src/decompiler/passes/arm64_simple_emit.cpp'),
       path.join(REPO_ROOT, 'cpp/src/decompiler/user_context.cpp'),
       path.join(REPO_ROOT, 'cpp/src/decompiler/user_context_apply.cpp'),
       '-o',

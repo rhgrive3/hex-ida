@@ -402,7 +402,21 @@ runTest('Value Slicing: Intra-SSA, Cross-Func inner branchFactor/edge_budget, & 
     budget: { maxEdges: 1, maxBranchFactor: 1 },
   });
   assert.equal(limited.stopReason, 'edge_budget');
-  assert.equal(limited.edges.length, 1);
+  // A07-25: an edge that consumed the last slot cannot be published
+  // before its queued caller has been visited.
+  assert.equal(limited.seed.funcVa, '0x1000');
+  assert.deepEqual(limited.nodes.map(n => n.id), ['0x1000::ret']);
+  assert.deepEqual(limited.edges, []);
+  const oneBranch = runCrossFuncSlice(prog, { funcVa: '0X1000', port: 'ret' }, {
+    direction: 'backward',
+    budget: { maxEdges: 2, maxBranchFactor: 1 },
+  });
+  assert.equal(oneBranch.stopReason, 'complete');
+  assert.equal(oneBranch.edges.length, 1);
+  assert.equal(oneBranch.edges[0].kind, 'call_arg');
+  assert.equal(oneBranch.edges[0].from, oneBranch.nodes[1].id);
+  assert.match(oneBranch.edges[0].from, /^0x100::a[01]$/);
+  assert.equal(oneBranch.edges[0].to, '0x1000::arg' + oneBranch.edges[0].from.at(-1));
 
   // Test ARM64 backward dstPort kill:
   //   add x0, x1, #4   (DEAD! x0 is overwritten by next instruction)
