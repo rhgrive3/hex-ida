@@ -693,9 +693,12 @@ function genericFunctionSeeds(autoWasm=false) {
   starts = new BigUint64Array(values);
   allSeedsExact = values.length > 0 && (image?.functions || []).every(isExactFunctionSeed);
   }
+  // REG-X64-SEED-COVERAGE (tests/x86-64-analysis-completion.test.mjs):
+  // App and demand discovery read the primary reason for each region.
+  const reason = 'platform-function-discovery-not-exhaustive';
   return { starts, cancelled: false, exact: allSeedsExact, allSeedsExact,
     complete: false, discoveryComplete: false,
-    completeness: { complete:false, capped:false, reasons:['platform-function-discovery-not-exhaustive'] },
+    completeness: { complete:false, capped:false, reason, reasons:[reason] },
     __transfer: [starts.buffer] };
 }
 

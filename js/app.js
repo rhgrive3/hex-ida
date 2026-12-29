@@ -1725,13 +1725,10 @@ export class App {
       }
       return waitForAppDependency(this.functionsBusy, signal);
     }
+    // REG-X64-SEED-COVERAGE (tests/x86-64-analysis-completion.test.mjs):
+    // Even 500 exact seeds in 256 KiB cannot establish that no starts are
+    // missing. Only the completed producer above can bypass discovery.
     const targets=this.programRegions();
-    const totalExecBytes = targets.reduce((n, r) => n + BigInt(r.size || 0n), 0n);
-    if ((sym.functionCount || 0) >= 500 && totalExecBytes >= 256n * 1024n) {
-      sym.functionDiscovery = { complete: true, attempted: false, skippedLargeExactSeeds: true, regions: [], reasons: [], capped: false };
-      sym.functionStartsComplete = true;
-      return sym;
-    }
     if(region && region.exec && !targets.some((r)=>r.id===region.id))targets.push(region);
     if(!targets.length)return sym;
     const regionSetKey=targets.map((r)=>r.id).join('|');
