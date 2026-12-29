@@ -1243,3 +1243,585 @@ for (const arch of ['arm64', 'arm64e', 'arm64_32', 'aarch64']) {
     assert.ok(out.warnings.includes('truncated-input'));
   });
 }
+
+test('REG-CALLEE-DISPLAY-MAP: linked ARM64 text supplies a forwarded X1 across callee branches', () => {
+  const base = 0x100004000n;
+  const words = [0xa9bf7bfd, 0xd28000e0, 0x9400003e, 0xa8c17bfd, 0xd65f03c0];
+  const fileBytes = new Uint8Array(1024);
+  const code = new Uint32Array(fileBytes.buffer);
+  code.set([0xfeedfacf, 0x0100000c, 0, 2]); // Mach-O ARM64, MH_EXECUTE
+  code.set(words, 64);
+  // add x0,x0,x1; cbz x0,done; add x0,x0,#1; done: ret
+  code.set([0x8b010000, 0xb4000040, 0x91000400, 0xd65f03c0], 128);
+  const section = { name: '__TEXT,__text', vmAddr: base, fileOffset: 256, size: 768, exec: true };
+  let reads = 0;
+  const run = (sections, extra = {}) => wasmDecompileArm64Function({
+    words, baseAddr: base, funcName: 'wrapper', fileBytes, sections,
+    autoWasm: true, engineOnly: true, globalDataDisplay: true, allowGeneralObjcWasm: true,
+    readBytes() { reads++; return fileBytes.subarray(512, 768); }, ...extra,
+  });
+  const linked = run([section]);
+  assert.match(linked.pseudocode, /sub_100004100\(7, a2\)/);
+  assert.ok(linked.lossReasons.includes('unknown-call-arguments'));
+  assert.equal(reads, 0);
+  const noProof = result => assert.match(result.pseudocode, /sub_100004100\(7\)/);
+  noProof(run([{ ...section, exec: false }]));
+  noProof(run([{ ...section, write: true }]));
+  noProof(run([{ ...section, nreloc: 1 }]));
+  code[65] = 0xd2800100; // Stale file, the caller sets X0 to 8 instead of 7.
+  noProof(run([section]));
+  code[65] = words[1];
+  noProof(run([section], { symbolFor() { code[65] = 0xd2800100; return ''; } }));
+  code[65] = words[1];
+  noProof(run([section, { ...section, fileOffset: 0 }]));
+  noProof(run([{ ...section, size: 264 }]));
+  noProof(run([section], { globalDataDisplay: false }));
+  code[3] = 1; // MH_OBJECT may have an unresolved branch relocation.
+  noProof(run([section]));
+  code[3] = 2;
+  noProof(run([])); // A raw callback alone cannot establish the image mapping.
+  assert.equal(reads, 1);
+});
+
+test('REG-CALLEE-DISPLAY-RANGES: a distant branch must also preserve the forwarded X1 proof', () => {
+  const base = 0x100004000n;
+  const words = [0xa9bf7bfd, 0xd28000e0, 0x9400003e, 0xa8c17bfd, 0xd65f03c0];
+  const fileBytes = new Uint8Array(4100).subarray(4);
+  const code = new Uint32Array(fileBytes.buffer, fileBytes.byteOffset);
+  code.set([0xfeedfacf, 0x0100000c, 0, 2]);
+  code.set(words, 64);
+  const run = (size = 3840) => wasmDecompileArm64Function({
+    words, baseAddr: base, funcName: 'wrapper', fileBytes,
+    sections: [{ name: '__TEXT,__text', vmAddr: base, fileOffset: 256, size, exec: true }],
+    autoWasm: true, engineOnly: true, globalDataDisplay: true, allowGeneralObjcWasm: true,
+  });
+  for (const distance of [80, 512]) {
+    // add x0,x0,x1; cbz x0,far; ret; ...; far: ret
+    const far = 129 + distance;
+    code.set([0x8b010000, 0xb4000000 | (distance << 5), 0xd65f03c0], 128);
+    code[far] = 0xd65f03c0;
+    const mapped = run();
+    assert.match(mapped.pseudocode, /sub_100004100\(7, a2\)/);
+    assert.ok(mapped.lossReasons.includes('unknown-call-arguments'));
+    assert.match(run((far - 64) * 4).pseudocode, /sub_100004100\(7\)/);
+    // A reachable load above entry SP invalidates the register-only proof.
+    code.set([0xf94003e0, 0xd65f03c0], far);
+    assert.match(run().pseudocode, /sub_100004100\(7\)/);
+  }
+});
+
+// REG-MACHO-DELETE-BIND. One linked ARM64 text page, a constant data
+// page and a link-edit page. Offsets in this image are relative to __TEXT.
+function deleteImportFixture({print = null, weak = false, stripped = false, local = null, selector = false, forward = false, sends = 0, jump = false} = {}) {
+  const base = 0x100000000n;
+  const fileBytes = new Uint8Array(selector ? 0x10000 : 0xc000);
+  const view = new DataView(fileBytes.buffer);
+  const u16 = (p, n) => view.setUint16(p, n, true);
+  const u32 = (p, n) => view.setUint32(p, n, true);
+  const u64 = (p, n) => view.setBigUint64(p, BigInt(n), true);
+  const ascii = (p, s) => fileBytes.set(Buffer.from(s + '\0'), p);
+  const put = (p, values) => values.forEach((v, i) => u32(p + 4 * i, v));
+  const sections = [];
+  let cmd = 32;
+  function segment(name, offset, prot, entries, flags = 0) {
+    const size = 72 + 80 * entries.length;
+    put(cmd, [0x19, size]); // LC_SEGMENT_64
+    ascii(cmd + 8, name);
+    u64(cmd + 24, base + BigInt(offset));
+    u64(cmd + 32, 0x4000);
+    u64(cmd + 40, offset);
+    u64(cmd + 48, 0x4000);
+    put(cmd + 56, [prot, prot, entries.length, flags]);
+    let p = cmd + 72;
+    for (const [section, fileOffset, length, attr, stride = 0] of entries) {
+      const vmAddr = base + BigInt(fileOffset);
+      ascii(p, section);
+      ascii(p + 16, name);
+      u64(p + 32, vmAddr);
+      u64(p + 40, length);
+      put(p + 48, [fileOffset, prot === 5 ? 2 : 3, 0, 0, attr, 0, stride]);
+      sections.push({name:name + ',' + section, vmAddr, fileOffset, size:length, exec:prot === 5});
+      p += 80;
+    }
+    cmd += size;
+  }
+  const textSize = print ? 4 * print.words.length : sends ? (sends + 3) * 4 :
+    local ? Math.max(0x200, 0x100 + 4 * local.length) : forward ? 36 : 8;
+  const namesAt = sends ? 0x3600 : 0x2400;
+  const stubHeader = cmd + 72 + 80;
+  segment('__TEXT', 0, 5, [
+    ['__text', 0x1000, textSize, 0x80000400],
+    ['__stubs', 0x2000, 12, 0x80000408, 12],
+    ...(print ? [['__const', 0x2300, 16, 0], ['__cstring', 0x2400, 96, 2]] : []),
+    ...(selector ? [['__objc_stubs', 0x2200, 32 * (sends || 1), 0x80000400],
+      ['__objc_methname', namesAt, 10, 2]] : []),
+  ]);
+  const gotHeader = cmd + 72;
+  segment('__DATA_CONST', 0x4000, 3, [['__got', 0x4100, 16, 6]], 0x10);
+  u32(gotHeader + 68, 1); // reserved1, first indirect symbol index for __got
+  if (selector) segment('__DATA', 0x8000, 3, [['__objc_selrefs', 0x8100, 8, 0x10000005]]);
+  const fixups = selector ? 0xc000 : 0x8000;
+  segment('__LINKEDIT', fixups, 1, []);
+  const dylib = cmd + 24;
+  put(cmd, [0xc, 56, 24]); // LC_LOAD_DYLIB, ordinal 1
+  ascii(dylib, '/usr/lib/libc++.1.dylib');
+  cmd += 56;
+  put(cmd, [0x80000034, 16, fixups, 144]); // LC_DYLD_CHAINED_FIXUPS
+  cmd += 16;
+  const symtab = cmd, dysymtab = cmd + 24;
+  const nlist = 0x8100, strings = 0x8140, indirect = 0x8180;
+  if (weak) {
+    put(cmd, [2, 24, nlist, 1, strings, 32]); // LC_SYMTAB
+    cmd += 24;
+    put(cmd, [0xb, 80, 0, 0, 0, 0, 0, 1]); // LC_DYSYMTAB, one undefined symbol
+    put(cmd + 56, [indirect, 3]);
+    cmd += 80;
+    put(nlist, [1, 0x01000001]); // N_UNDF | N_EXT, library ordinal 1
+    if (!stripped) ascii(strings + 1, '__ZdlPv');
+    put(indirect, [0, 0x80000000, 0]); // stub, local GOT entry, imported GOT entry
+  }
+  put(0, [0xfeedfacf, 0x0100000c, 0, 2, weak ? 7 : selector ? 6 : 5, cmd - 32, 0xa18085]); // MH_EXECUTE, MH_TWOLEVEL
+
+  // Optional local BL precedes the B to the imported delete stub.
+  const words = local ? [0xa9bf7bfd, 0x9400003f, 0xa8c17bfd, 0x140003fd]
+    : [0xf9400400, 0x140003ff]; // LDR X0, [X0,#8] then B stub
+  if (local) put(0x1100, local);
+  put(0x1000, words);
+  put(0x2000, [0xd0000010, 0xf9408610, 0xd61f0200]); // ADRP X16, GOT page / LDR X16,[X16,#0x108] / BR X16
+  put(fixups, [0, 32, 80, 84, 1, 1, 0]);
+  put(fixups + 32, [3, 0, 16, 0]); // segment 1 has chained fixups
+  const start = fixups + 48;
+  u32(start, 24);
+  u16(start + 4, 0x4000);
+  u16(start + 6, 6); // DYLD_CHAINED_PTR_64_OFFSET
+  u64(start + 8, 0x4000);
+  u16(start + 20, 1);
+  u16(start + 22, 0x100);
+  u64(0x4100, (2n << 51n) | 0x1000n); // next = 2 four-byte strides
+  u64(0x4108, 1n << 63n); // bind to import 0
+  u32(fixups + 80, (1 << 9) | (weak ? 0xfd : 1)); // symbol pool offset 1, weak lookup or library ordinal 1
+  ascii(fixups + 85, '__ZdlPv');
+  if (print) {
+    ascii(dylib, '/usr/lib/libSystem.B.dylib');
+    ascii(fixups + 85, '_printf');
+    ascii(0x2400, print.format);
+    u32(0x2300, print.entry);
+    words.splice(0, words.length, ...print.words);
+    put(0x1000, words);
+  }
+  if (selector) {
+    ascii(dylib, '/usr/lib/libobjc.A.dylib');
+    if (forward) {
+      // Fixture 733. Save self, BL with untouched X2, then return self.
+      words.splice(0, 2, 0xa9be4ff4, 0xa9017bfd, 0x910043fd, 0xaa0003f3,
+        0x9400047c, 0xaa1303e0, 0xa9417bfd, 0xa8c24ff4, 0xd65f03c0);
+    } else words[1] = 0x1400047f; // B __objc_stubs
+    put(0x1000, words);
+    put(0x2200, [0xd0000021, 0xf9408021, 0xd0000010, 0xf9408610, 0xd61f0200]);
+    if (sends) {
+      // REG-MACHO-LARGE-CALLER: each stub supplies the same selector at
+      // a distinct address. The last X1 and X16 pair may be on a new page.
+      words.splice(0, 2, 0xa9bf7bfd);
+      for (let j = 0; j < sends; ++j) {
+        const at = 0x2200 + j * 32;
+        words.push(0x94000000 | ((at - 0x1000) / 4 - words.length));
+        put(at, [at < 0x3000 ? 0xd0000021 : 0xb0000021, 0xf9408021,
+          at < 0x3000 ? 0xd0000010 : 0xb0000010, 0xf9408610, 0xd61f0200]);
+      }
+      words.push(0xa8c17bfd, jump ? 0xd61f0200 : 0xd65f03c0);
+      put(0x1000, words);
+    }
+    ascii(namesAt, forward ? 'setItem:' : 'itemCount');
+    u64(0x8100, namesAt);
+    fileBytes.fill(0, fixups, fixups + 144);
+    put(fixups, [0, 32, 108, 112, 1, 1, 0]);
+    put(fixups + 32, [4, 0, 24, 48, 0]);
+    for (const [pos, off] of [[56, 0x4000], [80, 0x8000]]) {
+      put(fixups + pos, [24, 0x64000, off, 0, 0, 0x1000001]);
+    }
+    u32(fixups + 108, 513);
+    ascii(fixups + 113, '_objc_msgSend');
+  }
+  const run = extra => wasmDecompileArm64Function({
+    words, baseAddr:base + 0x1000n, funcName:'dispose', fileBytes, sections,
+    autoWasm:true, engineOnly:true, globalDataDisplay:true, allowGeneralObjcWasm:true, ...extra,
+  });
+  return {run, u16, u32, u64, ascii, dylib, fixups, start, stubHeader, gotHeader, symtab, dysymtab, nlist, strings, indirect};
+}
+
+test('REG-MACHO-DELETE-BIND: the linked stub proves operator delete without a symbol callback', () => {
+  for (const options of [{}, {weak:true}, {weak:true, stripped:true}]) {
+    const result = deleteImportFixture(options).run();
+    assert.equal(result.partial, false, JSON.stringify(options));
+    assert.equal(result.completeness, 'complete');
+    assert.equal(result.lossFlags, 0);
+    assert.deepEqual(result.lossReasons, []);
+    assert.match(result.pseudocode, /extern void __ZdlPv\(void\*\);/);
+    assert.match(result.pseudocode, /void dispose\(uint64_t\* a1\)/);
+    assert.match(result.pseudocode, /\n\s+__ZdlPv\(\(void\*\)a1\[1\]\);/);
+  }
+});
+
+test('REG-MACHO-DISPOSE-VENEER: one mapped B preserves the disposal argument and LR', () => {
+  // LDR X0,[X0,#8]; B local. The local entry branches straight to the stub.
+  const words = [0xf9400400, 0x1400003f];
+  function via(local) {
+    const fixture = deleteImportFixture({local});
+    words.forEach((w, i) => fixture.u32(0x1000 + i * 4, w));
+    return fixture;
+  }
+  const entry = 0x140003c0;
+  const f = via([entry]);
+  const linked = f.run({words});
+  assert.match(linked.pseudocode, /__ZdlPv\(\(void\*\)a1\[1\]\);/);
+  assert.equal(linked.lossFlags, 0);
+  const rejected = r => assert.doesNotMatch(r.pseudocode, /__ZdlPv/);
+  rejected(f.run({words, symbolFor: () => 'customDispose'}));
+  for (const local of [[0x940003c0], [entry + 1], [0xaa0103e0, entry - 1]]) {
+    rejected(via(local).run({words})); // BL, interior stub, transformed X0
+  }
+  f.u32(0x2008, 0xd61f0220); // stale stub
+  rejected(f.run({words}));
+});
+
+// REG-MACHO-MIXED-CALL: idx 621, BL local; B __ZdlPv. The local
+// target is not an import and must neither block nor inherit its prototype.
+test('REG-MACHO-MIXED-CALL: verify the stub independently of mapped callees', () => {
+  const fixture = deleteImportFixture({local:[0xd61f0200]}); // BR X16, unresolved
+  const result = fixture.run();
+  assert.match(result.pseudocode, /extern void __ZdlPv\(void\*\);/);
+  assert.match(result.pseudocode, /sub_100001100\(/);
+  assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+  const stale = fixture.run({symbolFor:target => target === 0x100002000n ? 'otherFunction' : null});
+  assert.doesNotMatch(stale.pseudocode, /__ZdlPv/);
+  assert.ok(stale.lossReasons.includes('unknown-call-arguments'));
+  fixture.u32(0x2008, 0xd61f0220); // BR X17
+  assert.doesNotMatch(fixture.run().pseudocode, /__ZdlPv/);
+});
+
+// REG-OBJC-STUB-X1: GULAppDelegateSwizzler retains an object, then
+// calls a selector stub with a separately established method prototype.
+function verifiedStubAfterRetain(read, proof = true) {
+  const f = deleteImportFixture({selector:true, forward:true, sends:8});
+  f.u32(0x2004, 0xf9408210); // retain stub uses GOT[0], dispatch uses GOT[1]
+  f.u64(0x4100, (1n << 63n) | (2n << 51n) | 1n);
+  f.u32(f.fixups + 12, 116);
+  f.u32(f.fixups + 16, 2);
+  f.u32(f.fixups + 112, (15 << 9) | 1);
+  f.ascii(f.fixups + 117, '_objc_msgSend');
+  f.ascii(f.fixups + 131, '_objc_retain');
+  if (!proof) f.u64(0x8100, 0x1000n); // selector does not point into __objc_methname
+  const words = Uint32Array.of(
+    0xa9bf7bfd, 0x940003ff, read ? 0xf9000001 : 0xd503201f, // BL retain, STR X1,[X0] or NOP
+    0xaa0003e2, 0x90000008, 0xf9408100, 0x9400047a, 0xa8c17bfd, 0xd65f03c0,
+  );
+  words.forEach((word, i) => f.u32(0x1000 + 4*i, word));
+  const stub = new Uint8Array(Uint32Array.of(0xd0000021, 0xf9408021, 0xd0000010, 0xf9408610, 0xd61f0200).buffer);
+  const target = 0x100002200n, symbol = '_objc_msgSend$setItem:';
+  const classCall = {target, symbol, words, stub, returnType:'id', argCount:3};
+  return f.run({words, symbolFor:a => a === target ? symbol : null,
+    funcName:'-[Bag update:]', userOverlayOpts:{objcMethod:{returnType:'id', gpArgs:1, classCall}}});
+}
+
+test('REG-OBJC-STUB-X1: a typed selector stub reads its own X1 after a verified retain', () => {
+  const result = verifiedStubAfterRetain(false);
+  assert.deepEqual(result.lossReasons, []);
+  assert.doesNotMatch(result.pseudocode, /__hex_unknown_post_call_x/);
+  assert.match(result.pseudocode, /_objc_retain\(\(void\*\)self\)/);
+  assert.match(result.pseudocode, /\[\w+ setItem:\w+\]/);
+  assert.match(result.pseudocode, /\*\(uint64_t\*\)unk_100001100/);
+  // STR X1 really reads the clobber. A label and a prototype with no
+  // linked selector cannot establish which register the stub overwrites.
+  for (const other of [verifiedStubAfterRetain(true), verifiedStubAfterRetain(false, false)]) {
+    assert.deepEqual(other.lossReasons, ['unresolved-post-call-value']);
+    assert.match(other.pseudocode, /__hex_unknown_post_call_x\(0x100001004, 1\)/);
+  }
+});
+
+test('REG-MACHO-DELETE-BIND: an alias or incomplete binding cannot certify a tail call', () => {
+  const {run} = deleteImportFixture();
+  const named = run({userOverlayOpts:{notes:{names:new Map([['0x100002000', 'customRelease']])}}});
+  assert.match(named.pseudocode, /customRelease\(a1\[1\]\);/);
+  assert.equal(named.partial, true);
+  assert.equal(run({symbolFor:() => 'otherFunction'}).partial, true);
+  for (const [reason, mutate] of [
+    ['flat namespace', f => f.u32(24, 0xa18005)],
+    ['stale caller bytes', f => f.u32(0x1000, 0xf9400800)],
+    ['weak lookup without symbol tables', f => f.u32(f.fixups + 80, (1 << 9) | 0xfd)],
+    ['different library', f => f.ascii(f.dylib, '/usr/lib/other.dylib')],
+    ['wrong library ordinal', f => f.u32(f.fixups + 80, (1 << 9) | 2)],
+    ['wrong import ordinal', f => f.u64(0x4108, (1n << 63n) | 1n)],
+    ['binding addend', f => f.u64(0x4108, (1n << 63n) | (1n << 24n))],
+    ['reserved bit', f => f.u64(0x4108, (1n << 63n) | (1n << 32n))],
+    ['rebase instead of bind', f => f.u64(0x4108, 0x1000n)],
+    ['unrelated symbol', f => f.ascii(f.fixups + 85, '__ZdlPvx')],
+    ['not a stub section', f => f.u32(f.stubHeader + 64, 0x80000400)],
+    ['not a GOT section', f => f.u32(f.gotHeader + 64, 0)],
+    ['wrong branch register', f => f.u32(0x2008, 0xd61f0220)],
+    ['unreachable GOT slot', f => f.u64(0x4100, 0x1000n)],
+    ['no fixups on page', f => f.u16(f.start + 22, 0xffff)],
+    ['chain escapes page', f => f.u64(0x4108, (1n << 63n) | (0xfffn << 51n))],
+  ]) {
+    const fixture = deleteImportFixture();
+    mutate(fixture);
+    const result = fixture.run();
+    assert.equal(result.partial, true, reason);
+    assert.ok(result.lossReasons.includes('unknown-call-arguments'), reason);
+  }
+});
+
+test('REG-MACHO-DELETE-BIND: weak lookup requires matching indirect symbols and an undefined libc++ import', () => {
+  for (const [reason, mutate] of [
+    ['flat lookup ordinal', f => f.u32(f.fixups + 80, (1 << 9) | 0xfe)],
+    ['local stub', f => f.u32(f.indirect, 0x80000000)],
+    ['local GOT slot', f => f.u32(f.indirect + 8, 0x80000000)],
+    ['distinct indirect symbols with identical names', f => {
+      f.u32(f.symtab + 12, 2);
+      f.u32(f.dysymtab + 28, 2);
+      f.u32(f.nlist + 16, 1);
+      f.u32(f.nlist + 20, 0x01000001);
+      f.u32(f.indirect + 8, 1);
+    }],
+    ['wrong GOT start index', f => f.u32(f.gotHeader + 68, 0)],
+    ['defined in image', f => f.u32(f.nlist + 4, 0x0100010f)],
+    ['wrong library ordinal', f => f.u16(f.nlist + 6, 0x0200)],
+    ['conflicting nlist name', f => f.ascii(f.strings + 1, '__ZdaPv')],
+  ]) {
+    const fixture = deleteImportFixture({weak:true});
+    mutate(fixture);
+    assert.equal(fixture.run().partial, true, reason);
+  }
+});
+
+test('REG-MACHO-FIXED-ABI: weak lookup does not establish a libc++ guard prototype', () => {
+  const f = deleteImportFixture({weak:true});
+  f.ascii(f.fixups + 85, '___cxa_guard_acquire');
+  f.ascii(f.strings + 1, '___cxa_guard_acquire');
+  const result = f.run();
+  assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+  assert.doesNotMatch(result.pseudocode, /___cxa_guard_acquire/);
+});
+
+// REG-DARWIN-SCALAR-IMPORTS: a five-register setsockopt call (fixture
+// 4598) needs W4, even when a tail wrapper does not write it locally.
+// Do not attach a Darwin signature to another dylib or a weak import.
+test('REG-DARWIN-SCALAR-IMPORTS: bind socket length only with the exact libSystem import', () => {
+  for (const mode of ['verified', 'wrong provider', 'weak', 'suffix']) {
+    const f = deleteImportFixture();
+    if (mode !== 'wrong provider') f.ascii(f.dylib, '/usr/lib/libSystem.B.dylib');
+    f.ascii(f.fixups + 85, mode === 'suffix' ? '_setsockopt_extra' : '_setsockopt');
+    if (mode === 'weak') f.u32(f.fixups + 80, (1 << 9) | 0x101);
+    const result = f.run();
+    if (mode === 'verified') {
+      assert.match(result.pseudocode, /extern int32_t _setsockopt\(int32_t, int32_t, int32_t, const void\*, uint32_t\);/);
+      assert.match(result.pseudocode, /return _setsockopt\([^;]*, a5\);/);
+      assert.equal(result.lossFlags, 0);
+    } else {
+      assert.ok(result.lossReasons.includes('unknown-call-arguments'), mode);
+      assert.doesNotMatch(result.pseudocode, /_setsockopt/, mode);
+    }
+  }
+});
+
+// REG-MACHO-SELECTOR-SLOT: X1 comes from the stub's chained selector,
+// independent of X0. The selector alone cannot prove the return type.
+test('REG-MACHO-SELECTOR-SLOT: both loads and both chains must agree', () => {
+  const result = deleteImportFixture({selector:true}).run();
+  assert.match(result.pseudocode, /_itemCount\(a1\[1\]\);/);
+  assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+  const forwarded = deleteImportFixture({selector:true, forward:true}).run();
+  assert.match(forwarded.pseudocode, /_setItem_\(a1, a3\);/);
+  assert.doesNotMatch(forwarded.pseudocode, /__unknown_gp|setItem:/);
+  assert.ok(forwarded.lossReasons.includes('unknown-call-arguments'));
+  for (const mutate of [
+    f => f.u32(0x2204, 0xf9408022), // load into X2
+    f => f.u32(0x220c, 0xf9408210), // wrong GOT slot
+    f => f.u32(0x2210, 0xd61f0020), // BR X1
+    f => f.u16(f.fixups + 102, 0xffff), // unvisited selref
+    f => f.u16(f.fixups + 78, 0xffff), // unvisited GOT
+    f => f.u64(0x8100, (1n << 63n) | 0x2400n), // bind, not a rebase
+    f => f.u64(0x8100, 0x23ff), // outside __objc_methname
+    f => f.ascii(0x2400, 'itemCounts'), // NUL outside the section
+    f => f.ascii(f.fixups + 113, '_objc_retain'),
+    f => f.ascii(f.dylib, '/usr/lib/libc++.1.dylib'),
+  ]) {
+    const f = deleteImportFixture({selector:true});
+    mutate(f);
+    const rejected = f.run();
+    assert.doesNotMatch(rejected.pseudocode, /itemCount/);
+    assert.ok(rejected.partial);
+  }
+});
+
+// REG-MACHO-PRINTF: STP at SP+16 is a saved frame, not a third
+// conversion. A computed jump into the ADD or BL invalidates the proof.
+test('REG-MACHO-PRINTF: require exact literal, slot pair and intact control flow', () => {
+  function render(format, {table = false, entry = 0, bypass = false, twice = false} = {}) {
+    const words = table ? [0xd100c3ff, 0xa9014ff4, 0xa9027bfd, 0x910083fd, 0xb4000260]
+      : [0xd10083ff, 0xa9017bfd, 0x910043fd];
+    if (table) words.push(
+      0x71000c3f, 0x54000148, 0xaa0003f3, 0x2a0103e8, // CMP W1,#3 / B.HI default
+      0xb0000009, 0x910c0129, 0x1000008a, 0x3868692b, // X9 = table, X10 = BR + 4
+      0x8b0b094a, 0xd61f0140, 0x14000008, // ADD; BR; case 0 branches to epilogue
+      0xb0000008, 0x91110108); // default path loads X8
+    if (bypass) words.push(0xb4000061); // CBZ X1 into ADD
+    words.push(table ? 0xa90007e8 : 0xa90007e0, 0xb0000000, 0x91100000); // STP; X0 = format
+    words.push(0x94000000 | (0x400 - words.length));
+    if (twice) words.push(0x94000000 | (0x400 - words.length));
+    if (table) words.push(0x52800000, 0xa9427bfd, 0xa9414ff4, 0x9100c3ff, 0xd65f03c0);
+    else words.push(0x52800000, 0xa9417bfd, 0x910083ff, 0xd65f03c0);
+    return deleteImportFixture({print:{words, format, entry}}).run().pseudocode;
+  }
+  for (const [format, table] of [['%% %s %s', false], ['%s: %d', true]]) {
+    const body = render(format, {table});
+    assert.match(body, /_printf\(\(const char\*\)[^;]+,/);
+    if (table) assert.match(body, /, \(int32_t\)/);
+  }
+  for (const format of ['%s %n', '%s %s %s', '%s', '%s %*d', '%s %d%', '%s %d' + 'x'.repeat(96)])
+    assert.doesNotMatch(render(format), /_printf/);
+  for (const options of [{bypass:true}, {twice:true}, {table:true,entry:4}, {table:true,entry:255}])
+    assert.doesNotMatch(render('%s %d', options), /_printf/);
+});
+
+// REG-MACHO-LARGE-CALLER: 33 direct targets used to lose every import.
+// Keep the whole plan or none, including the final selector across batches.
+test('REG-MACHO-LARGE-CALLER: bounded selector batches and computed branch guard', () => {
+  for (const sends of [33, 65, 128]) {
+    const result = deleteImportFixture({selector:true, sends}).run();
+    const names = new Set(result.pseudocode.match(/objc_[A-F0-9]{16}_itemCount/g));
+    assert.equal(names.size, sends);
+    assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+  }
+  for (const options of [{sends:129}, {sends:33, jump:true}]) {
+    const result = deleteImportFixture({selector:true, ...options}).run();
+    assert.doesNotMatch(result.pseudocode, /_itemCount/);
+    assert.ok(result.partial);
+  }
+});
+
+// REG-MACHO-FP-RETRY. Fixture 4921 lost the verified retain/release
+// and selector names when the engine rejected the combined D0 evidence.
+// Use two libSystem binds here to exercise the same retry on a tiny image.
+function twoSystemImports(local = [0xd65f03c0]) {
+  const f = deleteImportFixture({local});
+  f.ascii(f.dylib, '/usr/lib/libSystem.B.dylib');
+  f.u64(f.stubHeader + 40, 24); // two 12-byte stubs
+  f.u32(0x2004, 0xf9408210); // LDR X16,[X16,#0x100]
+  f.u32(0x200c, 0xd0000010);
+  f.u32(0x2010, 0xf9408610); // LDR X16,[X16,#0x108]
+  f.u32(0x2014, 0xd61f0200);
+  f.u64(0x4100, (1n << 63n) | (2n << 51n));
+  f.u64(0x4108, (1n << 63n) | 1n);
+  f.u32(f.fixups + 12, 88); // pool after two chained imports
+  f.u32(f.fixups + 16, 2);
+  return f;
+}
+
+// REG-MACHO-BR-IMPORTS: in fixture 4932 naming ___stack_chk_fail
+// pruned 240 conditions after a computed branch. Even a verified stub
+// must not change how the SSA builder identifies block terminators.
+test('REG-MACHO-BR-IMPORTS: preserve fallthrough while binding fixed calls in large callers', () => {
+  for (const count of [33, 129, 265, 513]) {
+    const f = twoSystemImports(Array(count).fill(0xd65f03c0));
+    f.ascii(f.fixups + 89, '___stack_chk_fail');
+    f.u32(f.fixups + 84, (19 << 9) | 1);
+    f.ascii(f.fixups + 107, '_strlen');
+    const words = [
+      0xaa0003f3, 0x940003ff, 0xaa1303e0, 0x94000400, // save X0, BL fail, restore X0, BL strlen
+      0xf9000280, 0xd61f02a0, // STR X0,[X20], BR X21
+    ];
+    // Distinct calls after the BR exercise the full scan. At 513 even
+    // an import in the first batch must remain untyped.
+    for (let i = 2; i < count; ++i) words.push(0x94000000 | (0x800 + i - words.length));
+    words.push(0xd65f03c0);
+    words.forEach((w, i) => f.u32(0x1000 + 4*i, w));
+    const result = f.run({words});
+    assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+    assert.doesNotMatch(result.pseudocode, /stack_chk_fail/);
+    assert.match(result.pseudocode, /sub_100002000/);
+    if (count > 512) assert.doesNotMatch(result.pseudocode, /_strlen/);
+    else assert.match(result.pseudocode, /extern __SIZE_TYPE__ _strlen\(const char\*\);/);
+  }
+});
+
+function mixedFpImportFixture(store) {
+  const f = twoSystemImports();
+  f.u32(f.fixups + 84, (7 << 9) | 1);
+  f.ascii(f.fixups + 89, '_atof');
+  f.ascii(f.fixups + 95, '_strlen');
+  const words = [
+    0xa9be53f3, 0xa9017bfd, 0xaa0003f3, 0xaa0103f4, // preserve X0/X1 in X19/X20
+    0x940003ff, 0xaa1303e0, 0x940003fa, store, // BL strlen, MOV X0,X19, BL atof, STR
+    0xa9417bfd, 0xa8c253f3, 0xd65f03c0,
+  ];
+  words.forEach((w,i) => f.u32(0x1000 + 4*i, w));
+  return extra => f.run({words, ...extra});
+}
+
+test('REG-MACHO-FP-RETRY: a rejected D0 result keeps unrelated imports and explicit names', () => {
+  const run = mixedFpImportFixture(0x3d800280); // STR Q0,[X20] needs more than D0
+  const result = run();
+  assert.match(result.pseudocode, /extern __SIZE_TYPE__ _strlen\(const char\*\);/);
+  assert.match(result.pseudocode, /sub_100002000/);
+  assert.doesNotMatch(result.pseudocode, /_atof|sub_10000200C/);
+  assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+  const renamed = run({symbolFor:a => a === 0x100002000n ? 'priorName' : null});
+  assert.match(renamed.pseudocode, /priorName/);
+  assert.doesNotMatch(renamed.pseudocode, /_atof/);
+  assert.ok(renamed.lossReasons.includes('unknown-call-arguments'));
+});
+
+test('REG-MACHO-FP-RETRY: a compatible scalar use keeps both verified prototypes', () => {
+  const result = mixedFpImportFixture(0xfd000280)(); // STR D0,[X20]
+  assert.match(result.pseudocode, /extern double _atof\(const char\*\);/);
+  assert.match(result.pseudocode, /extern __SIZE_TYPE__ _strlen\(const char\*\);/);
+  assert.deepEqual(result.lossReasons, []);
+});
+
+// REG-MACHO-POST-GP: the scalar result of retain and the void result
+// of release cannot define X1..X3. An actual MOV after BL can.
+test('REG-MACHO-POST-GP: preserve verified imports across unknown caller-saved reads', () => {
+  for (const symbol of ['_objc_retain', '_objc_release']) {
+    for (const reg of [1, 2, 3]) {
+      const render = (reset, linked = true) => {
+        const f = deleteImportFixture({local:[0xd65f03c0]});
+        if (linked) f.ascii(f.dylib, '/usr/lib/libobjc.A.dylib');
+        f.ascii(f.fixups + 85, symbol);
+        const words = [
+          0xa9be53f3, 0xa9017bfd, 0xaa0103f3, 0x940003fd, // X19 = X1, BL stub
+          reset ? (0xd2800540 | reg) : 0xd503201f, // MOV Xn,#42 or NOP
+          0xf9000260 | reg, 0x52800000, 0xa9417bfd, 0xa8c253f3, 0xd65f03c0,
+        ];
+        words.forEach((word, i) => f.u32(0x1000 + 4*i, word));
+        return f.run({words});
+      };
+      const read = render(false);
+      assert.ok(read.pseudocode.includes(symbol + '((void*)a1)'));
+      assert.ok(read.pseudocode.includes(`__hex_unknown_post_call_x(0x10000100C, ${reg})`));
+      assert.deepEqual(read.lossReasons, ['unresolved-post-call-value']);
+      const defined = render(true);
+      assert.match(defined.pseudocode, /\*a2 = 42;/);
+      assert.doesNotMatch(defined.pseudocode, /__hex_unknown_post_call_x/);
+      assert.deepEqual(defined.lossReasons, []);
+      const wrong = render(false, false);
+      assert.ok(!wrong.pseudocode.includes(symbol));
+      assert.ok(wrong.lossReasons.includes('unknown-call-arguments'));
+    }
+  }
+});
+
+// PR #10250, review 5089299737: missing operations must be distinct
+// from an engine which examined the image and found no linked receiver.
+for (const operation of ['hex_engine_macho_display_ranges', 'hex_engine_decompile_arm64_macho_display',
+    'hex_engine_macho_selector_ranges', 'hex_engine_objc_class_call_refs', 'hex_engine_objc_class_call_abi']) {
+  test('REG-MACHO-REQUIRED: automatic display requires ' + operation, async t => {
+    await wrapNativeEngine(t, () => ({[operation]:undefined}));
+    const {wasmObjcClassCallRefs, wasmObjcClassCallAbi} = await import('../../js/core/hex-engine-bridge.js');
+    const run = operation === 'hex_engine_objc_class_call_refs'
+      ? () => wasmObjcClassCallRefs(0x1000n, 0x2000n, new Uint32Array(3), new Uint32Array(5))
+      : operation === 'hex_engine_objc_class_call_abi'
+        ? () => wasmObjcClassCallAbi('item:', 'v24@0:8@16', [{selector:'item:', types:'v24@0:8@16'}])
+        : deleteImportFixture().run;
+    assert.throws(run, {code:'AUTO_WASM_REQUIRED', operation});
+  });
+}

@@ -60,6 +60,12 @@ void materialize_call_abi(
     const hex::abi::CallPrototype& proto,
     IrCallSiteMaterialization& out) {
   __builtin_memset(&out, 0, sizeof(out));
+  // REG-SWIFT-SELF-IMPORT: Mach-O display can call a Swift method
+  // from an ordinary Darwin frame. Classify the verified callee locally.
+  if (proto.library_proto && !proto.caller_inferred && !proto.callee_inferred &&
+      !proto.name_only && proto.args && proto.arg_count && proto.arg_count <= hex::abi::kMaxClassifierArgs &&
+      proto.args[proto.arg_count - 1u].swift_role == hex::abi::SwiftParamRole::SWIFT_SELF)
+    variant = hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64;
   out.variant = variant;
   out.call_target = call_target;
   out.ret.sret_reg = hex::abi::kNoReg;

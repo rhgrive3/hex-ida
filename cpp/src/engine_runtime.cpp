@@ -1,4 +1,8 @@
 #include "engine_runtime.hpp"
+#include "decompiler/ir/arm64_decode.hpp"
+#include "decompiler/ir/ir_ssa.hpp"
+#include "decompiler/ir/macho_display_imports.hpp"
+#include "decompiler/known_call_sigs_table.hpp"
 #include "core/page_broker.hpp"
 #include "decompiler/arm64_ptr_array_pass.hpp"
 #include "decompiler/decomp_session.hpp"
@@ -588,6 +592,479 @@ static bool live_display_input(const void* ptr, uint32_t size) {
   const uintptr_t start = reinterpret_cast<uintptr_t>(g_scratch_arena.base());
   const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
   return ptr && p >= start && size <= g_scratch_arena.used() && p - start <= g_scratch_arena.used() - size;
+}
+
+// PR #10250, review 5089299723 (REG-OBJC-CLASS-ABI): @? and @
+// occupy one register but are different declarations. Compare every
+// recorded method and protocol entry against the linked declaration
+// before accepting its exact Darwin offsets. Each pair is two strings
+// with one-byte lengths, first selector and then method encoding.
+HEX_WASM_EXPORT("hex_engine_objc_class_call_abi")
+uint32_t hex_engine_objc_class_call_abi(const uint8_t* bytes, uint32_t size) {
+  ensure_initialized();
+  if (size > 257u * (255u + 64u + 2u) || !live_display_input(bytes, size)) return 0;
+  uint32_t pos = 0;
+  const auto read = [&](uint32_t limit) -> hex::StringView {
+    if (pos >= size) return {};
+    const uint32_t n = bytes[pos++];
+    if (!n || n > limit || n > size - pos) return {};
+    auto* s = reinterpret_cast<const char*>(bytes + pos);
+    pos += n;
+    return {s, n};
+  };
+  const auto selector = read(255);
+  const auto encoding = read(64);
+  if (selector.empty() || encoding.empty()) return 0;
+  uint32_t argc = 2;
+  for (size_t i = 0; i < selector.size(); ++i) {
+    if (!selector[i]) return 0;
+    if (selector[i] == ':') ++argc;
+  }
+  if (argc < 3 || argc > 8 || selector[selector.size() - 1] != ':') return 0;
+  const char ret = encoding[0];
+  if (ret != 'v' && ret != '@' && ret != 'B') return 0;
+  size_t cursor = 1;
+  const auto consume = [&](char token) {
+    if (cursor == encoding.size() || encoding[cursor] != token) return false;
+    ++cursor;
+    return true;
+  };
+  const auto decimal = [&](uint32_t n) {
+    return (n < 10 || consume(char('0' + n / 10))) && consume(char('0' + n % 10));
+  };
+  if (!decimal(argc * 8) || !consume('@') || !consume('0') || !consume(':') || !consume('8')) return 0;
+  for (uint32_t i = 2; i < argc; ++i) {
+    if (consume('@')) consume('?');
+    else if (!consume(':')) return 0;
+    if (!decimal(i * 8)) return 0;
+  }
+  if (cursor != encoding.size()) return 0;
+  uint32_t records = 0;
+  while (pos < size) {
+    if (++records > 256 || read(255) != selector || read(64) != encoding) return 0;
+  }
+  return records ? (uint32_t(ret) << 8) | argc : 0;
+}
+
+// REG-OBJC-MULTI-CLASS (decompile-engine-field): a send may reload the
+// same classref page into a saved register long before moving it to X0.
+// Track addresses and loaded values separately, only in the entry block.
+// The native prototype table is target-keyed. Check the entire function
+// for duplicate sends and incoming edges before admitting a single site.
+static uint64_t objc_receiver_slot(uint64_t base, uint64_t target, const uint32_t* words, uint32_t count) {
+  using namespace hex::decompiler::ir;
+  struct Origin { uint64_t page, slot; };
+  Origin regs[32]{};
+  bool prologue = true;
+  uint32_t frame = 0, saved = 0;
+  uint64_t pairs = 0;
+  uint32_t site = kInvalidTargetIdx;
+  uint64_t receiver = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto pc = base + 4 * i;
+    const auto w = words[i];
+    DecInsn d{};
+    if (!decode_arm64_word(w, pc, base, count, &d) || d.kind == DEC_BR || d.kind == DEC_PAC ||
+        (d.kind == DEC_RET && d.rn != 30)) return 0;
+    if (i + 1 == count && d.kind != DEC_RET && d.kind != DEC_B_TAIL) return 0;
+    if ((d.kind >= DEC_B && d.kind <= DEC_BL) &&
+        ((d.imm_s < 0 ? d.target_addr > pc : d.target_addr < pc) ||
+         (site != kInvalidTargetIdx && (d.target_idx <= site || d.target_addr == target)))) return 0;
+    if (site != kInvalidTargetIdx) continue;
+
+    // PR #10250, review 5089299709 (REG-OBJC-CLASS-ABI):
+    // +format:,... has the same type encoding as +format:. Reject
+    // possible stack arguments, including STP. Allow only disjoint
+    // saves of untouched nonvolatile pairs in the initial frame.
+    if (d.kind != DEC_STP && !(i == 0 && d.kind == DEC_SP_ADD_IMM)) prologue = false;
+    switch (d.kind) {
+      case DEC_BL:
+      case DEC_B_TAIL:
+        if (d.target_idx != kInvalidTargetIdx || (d.kind == DEC_B_TAIL && i + 1 != count)) return 0;
+        if (d.target_addr == target) {
+          site = i;
+          receiver = regs[0].slot;
+          if (!receiver) return 0;
+        } else {
+          // AAPCS64 preserves X19-X29. The link register and all argument
+          // registers must be established anew after each intervening BL.
+          for (uint32_t r = 0; r < 19; ++r) regs[r] = {};
+          regs[30] = {};
+        }
+        break;
+      case DEC_ADRP: {
+        const uint64_t page = pc & ~4095ull;
+        if (d.imm_s < 0 ? d.target_addr > page : d.target_addr < page) return 0;
+        regs[d.rd] = {d.target_addr, 0};
+        break;
+      }
+      case DEC_MEM_LOAD: {
+        if (d.addr_mode != ADDR_UNSIGNED_OFFSET) return 0;
+        if (d.flags & DEC_FLAG_FP_SIMD) break;
+        const auto page = regs[d.rn].page;
+        const auto offset = static_cast<uint64_t>(d.imm_s);
+        regs[d.rd] = page && d.aux == 8 && page <= UINT64_MAX - offset ?
+            Origin{0, page + offset} : Origin{};
+        break;
+      }
+      case DEC_LOGIC_REG:
+        if ((w & 0xffe0ffe0u) != 0xaa0003e0u) return 0; // MOV Xd,Xm
+        regs[d.rd] = regs[d.rm];
+        break;
+      case DEC_STP: {
+        const uint32_t a = w & 31u, b = (w >> 10u) & 31u;
+        if (!prologue || d.rn != 31 || a < 19 || b < 19 || a == 31 || b == 31 || a == b) return 0;
+        const uint32_t mask = (1u << a) | (1u << b);
+        if (mask & saved) return 0;
+        saved |= mask;
+        int64_t off = d.imm_s;
+        if (!i && (w & 0xffc00000u) == 0xa9800000u && off < 0) {
+          frame = uint32_t(-off);
+          off = 0;
+        } else if ((w & 0xffc00000u) != 0xa9000000u) return 0;
+        if (off < 0 || (off & 15) || off + 16 > frame || off >= 1024) return 0;
+        const uint64_t bit = 1ull << (off / 16);
+        if (pairs & bit) return 0;
+        pairs |= bit;
+        break;
+      }
+      case DEC_FP_FROM_SP:
+      case DEC_ADD_IMM:
+        if (d.rd == 31) return 0;
+        regs[d.rd] = {};
+        break;
+      case DEC_SP_ADD_IMM:
+        if (i != 0 || d.imm_s >= 0 || d.imm_s < -1024 || (d.imm_s & 15)) return 0;
+        frame = uint32_t(-d.imm_s);
+        break;
+      default:
+        return 0;
+    }
+    regs[31] = {}; // neither XZR nor SP carries an origin
+  }
+  return receiver;
+}
+
+// REG-OBJC-CLASS-ABI (decompile-engine-field): ADRP X8; LDR X0,[X8];
+// B objc_msgSend$... . Verify the code path independently of the label.
+// Read the caller and the five stub instructions from one bounded batch.
+HEX_WASM_EXPORT("hex_engine_objc_class_call_refs")
+uint32_t hex_engine_objc_class_call_refs(uint64_t base, uint64_t target,
+    const uint32_t* words, uint32_t count, void* slots) {
+  ensure_initialized();
+  if (count < 3 || count > 256 || ((base | target | reinterpret_cast<uintptr_t>(words)) & 3) ||
+      base > UINT64_MAX - 4 * count || target > UINT64_MAX - 20 ||
+      !live_display_input(words, (count + 5) * 4) || !live_display_input(slots, 24)) return 0;
+  if (target < base + 4 * count && base < target + 20) return 0;
+  const auto* stub = words + count;
+  if (stub[4] != 0xd61f0200u) return 0;
+  const auto load = [](uint64_t p, const uint32_t* code, uint32_t reg) -> uint64_t {
+    const auto adrp = code[0], ldr = code[1], rn = adrp & 31u;
+    if (rn != reg || (adrp & 0x9f000000u) != 0x90000000u ||
+        (ldr & 0xffc003ffu) != (0xf9400000u | (rn << 5u) | reg)) return 0;
+    const auto imm = ((adrp >> 29) & 3) | ((adrp >> 3) & 0x1ffffc);
+    const int64_t disp = (int64_t(imm ^ 0x100000) - 0x100000) * 4096 + ((ldr >> 10) & 4095) * 8;
+    const uint64_t page = p & ~4095ull;
+    if (disp < 0 ? page + disp > page : page + disp < page) return 0;
+    return page + disp;
+  };
+  const uint64_t result[] = {objc_receiver_slot(base, target, words, count),
+                             load(target, stub, 1), load(target + 8, stub + 2, 16)};
+  if (!result[0] || !result[1] || !result[2]) return 0;
+  hex::mem_copy(slots, result, sizeof(result));
+  return 1;
+}
+
+using MachoImports = hex::decompiler::ir::MachoDisplayImports;
+static constexpr uint32_t kMachoTargets = MachoImports::max_targets;
+static uint32_t macho_display_targets(const uint32_t* words, uint32_t count, uint64_t base,
+                                      const uint8_t* header, uint32_t file_size, MachoImports::Row* rows,
+                                      bool* fixed_only = nullptr) {
+  const auto head = file_size < MachoImports::header_limit ? file_size : MachoImports::header_limit;
+  if (!count || count > HEX_ENGINE_MAX_DECOMP_WORDS || (base & 3) ||
+      (reinterpret_cast<uintptr_t>(words) & 3) || !live_display_input(words, 4 * count) ||
+      !live_display_input(header, head)) return 0;
+  // REG-MACHO-MIXED-CALL: collecting only a prefix of a large switch
+  // (idx 4932) can lose mapped arms. Reject overflow instead of truncating.
+  constexpr uint32_t scan_limit = 4 * kMachoTargets;
+  uint64_t targets[scan_limit + 1];
+  const auto n = hex::decompiler::ir::collect_arm64_direct_targets(words, count, base, targets, scan_limit + 1);
+  if (n > scan_limit) return 0;
+  // REG-MACHO-LARGE-CALLER / REG-MACHO-BR-IMPORTS (wasm-first-migration):
+  // retain the 32-target limit for general refinements with computed
+  // branches. A separate, bounded pass may bind ordinary returning calls
+  // provided it cannot change which BL instructions terminate blocks.
+  if (n > MachoImports::batch) {
+    for (uint32_t i = 0; i < count; ++i) {
+      if ((words[i] & 0xfffffc1fu) != 0xd61f0000u &&
+          (words[i] & 0xfffff81fu) != 0xd61f081fu &&
+          (words[i] & 0xfffff800u) != 0xd71f0800u) continue;
+      if (fixed_only) *fixed_only = true;
+      return MachoImports().direct_stubs(header, file_size, targets, n, rows);
+    }
+  }
+  if (n > kMachoTargets) return 0;
+  // REG-MACHO-DISPOSE-VENEER: only the instruction at the exact
+  // callee entry can establish a transparent B. Reject conflicting maps.
+  const auto& code = g_default_decomp_session.callee_code;
+  const auto& ctx = hex::decompiler::get_user_decompile_context();
+  for (uint32_t i = 0; i < n; ++i) {
+    const auto va = rows[i].target = targets[i];
+    if (va - base < uint64_t(count) * 4 || ctx.lookup_name(va) || ctx.lookup_call_proto(va)) continue;
+    uint32_t word = 0;
+    bool found = false;
+    for (uint32_t j = 0; j < code.count; ++j) {
+      const auto& r = code.regions[j];
+      if (va < r.va || (va - r.va) / 4 >= r.count) continue;
+      const auto w = r.words[(va - r.va) / 4];
+      if (found && word != w) { word = 0; break; }
+      word = w;
+      found = true;
+    }
+    if ((word >> 26) != 5u) continue;
+    const int64_t delta = (int64_t((word & 0x3ffffffu) ^ 0x2000000u) - 0x2000000) * 4;
+    const uint64_t dst = va + delta;
+    if ((delta < 0 ? dst >= va : dst <= va) || ctx.lookup_name(dst) || ctx.lookup_call_proto(dst)) continue;
+    rows[i].veneer = dst;
+  }
+  return n;
+}
+
+HEX_WASM_EXPORT("hex_engine_macho_display_ranges")
+uint32_t hex_engine_macho_display_ranges(const uint32_t* words, uint32_t count, uint64_t base,
+    const uint8_t* header, uint32_t file_size, void* ranges) {
+  ensure_initialized();
+  MachoImports::Row rows[kMachoTargets]{};
+  MachoImports::Range plan[MachoImports::Parts]{};
+  if (!live_display_input(ranges, sizeof(plan))) return 0;
+  const auto n = macho_display_targets(words, count, base, header, file_size, rows);
+  const auto size = MachoImports().run(header, file_size, rows, n, plan, nullptr, 0);
+  if (size) hex::mem_copy(ranges, plan, sizeof(plan));
+  return size;
+}
+
+HEX_WASM_EXPORT("hex_engine_macho_selector_ranges")
+uint32_t hex_engine_macho_selector_ranges(const uint32_t* words, uint32_t count, uint64_t base,
+    const uint8_t* header, uint32_t file_size, const uint8_t* payload, uint32_t payload_size,
+    void* ranges) {
+  ensure_initialized();
+  MachoImports::Row rows[kMachoTargets]{};
+  MachoImports::Range plan[MachoImports::Parts]{}, extra[MachoImports::batch + 1]{};
+  if (!payload_size || !live_display_input(payload, payload_size) ||
+      !live_display_input(ranges, sizeof(extra))) return 0;
+  const auto n = macho_display_targets(words, count, base, header, file_size, rows);
+  const auto added = MachoImports().run(header, file_size, rows, n, plan, payload, payload_size, extra, {words, count, base});
+  if (added) hex::mem_copy(ranges, extra, sizeof(extra));
+  return added;
+}
+
+HEX_WASM_EXPORT("hex_engine_decompile_arm64_macho_display")
+HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32_t count, uint64_t base,
+    const char* name, uint32_t name_len, uint32_t flags, const uint8_t* header, uint32_t file_size,
+    const uint8_t* payload, uint32_t payload_size) {
+  ensure_initialized();
+  const auto emit = [&]() { return hex_engine_decompile_arm64(words, count, base, name, name_len, flags); };
+  if (flags & (HEX_EMIT_FLAG_RECOMPILE_C | HEX_EMIT_FLAG_SWIFT_ABI) ||
+      !payload_size || !live_display_input(payload, payload_size)) return emit();
+  MachoImports imports;
+  MachoImports::Row rows[kMachoTargets]{};
+  MachoImports::Range plan[MachoImports::Parts]{};
+  bool fixed_only = false;
+  const auto n = macho_display_targets(words, count, base, header, file_size, rows, &fixed_only);
+  if (!imports.run(header, file_size, rows, n, plan, payload, payload_size, nullptr, {words, count, base})) return emit();
+
+  // REG-MACHO-DELETE-BIND: neither a user alias nor a stale symbol callback
+  // may inherit an import's type. Never replace a declared prototype.
+  auto& ctx = hex::decompiler::get_user_decompile_context();
+  const auto names = ctx.name_count, protos = ctx.call_proto_count;
+  hex::decompiler::CallProtoEntry saved[kMachoTargets]{};
+  uint32_t indices[kMachoTargets]{};
+  constexpr uint8_t inferred = 2, verified = 4;
+  // REG-OBJC-SDK-INSTANCE: an explicit ABI or stale symbol at the
+  // factory or ARC helper also bars inference at dependent sends.
+  if (n <= MachoImports::batch && (flags & HEX_EMIT_FLAG_FOLD_GLOBALS) && !ctx.objc_c_syntax) {
+    bool trusted[MachoImports::batch]{};
+    for (uint32_t i = 0; i < n; ++i) {
+      const auto& row = rows[i];
+      if (!row.length || !row.strong_objc) continue;
+      const auto* old = ctx.lookup_name(row.target);
+      const auto* p = ctx.lookup_call_proto(row.target);
+      if (p && (p->proto_flags != inferred || p->leaf_evidence)) continue;
+      if (!row.selector) trusted[i] = !old || hex::StringView(old) == imports.symbol(row);
+      else if (p && old) {
+        constexpr char prefix[] = "_objc_msgSend$";
+        const auto len = sizeof(prefix) - 1;
+        trusted[i] = hex::StringView(old).size() == len + row.length &&
+                     hex::StringView(old, len) == prefix &&
+                     hex::StringView(old + len) == hex::StringView(row.selector, row.length);
+      }
+    }
+    imports.instance_methods(rows, n, {words, count, base}, trusted);
+  }
+  bool added[kMachoTargets]{};
+  const auto refined = [&]() {
+    uint32_t changed = 0;
+    uint32_t named_stubs[kMachoTargets]{}, named_count = 0;
+    bool use_darwin = false;
+    bool installed = true;
+    for (uint32_t i = 0; i < n; ++i) {
+      // REG-MACHO-MIXED-CALL (wasm-first-migration): a local function
+      // or a stub with missing evidence must retain its own call context.
+      if (!rows[i].length) continue;
+      const auto va = rows[i].target;
+      const auto* old = ctx.lookup_name(va);
+      if (rows[i].selector) {
+        // REG-MACHO-SELECTOR-SLOT: an X1 load identifies the dispatch
+        // name only. Preserve external annotations and dynamic ABI loss.
+        constexpr char prefix[] = "_objc_msgSend$";
+        char label[sizeof(prefix) + 96]{};
+        const auto len = uint32_t(sizeof(prefix) - 1 + rows[i].length);
+        hex::mem_copy(label, prefix, sizeof(prefix) - 1);
+        hex::mem_copy(label + sizeof(prefix) - 1, rows[i].selector, rows[i].length);
+        const auto sel = hex::decompiler::ir::objc_msgsend_stub_selector({label, len});
+        if (sel.empty()) continue;
+        const auto* proto = ctx.lookup_call_proto(va);
+        // REG-OBJC-SDK-CLASS: the classref and SDK declaration prove the
+        // argument kinds only for this emission. Never override a user ABI.
+        if ((rows[i].class_argc || rows[i].instance_argc) && (flags & HEX_EMIT_FLAG_FOLD_GLOBALS) && !ctx.objc_c_syntax &&
+            old && hex::StringView(old) == hex::StringView(label, len) &&
+            proto && proto->proto_flags == inferred && !proto->leaf_evidence) {
+          using namespace hex_known_sigs;
+          const auto instance = rows[i].instance_argc;
+          const auto argc = instance ? instance : rows[i].class_argc;
+          const uint8_t kinds[] = {PK_PTR, PK_PTR, rows[i].class_argc == 3 ? PK_SIZE : PK_PTR, PK_PTR, PK_PTR};
+          const auto* entry = ctx.lookup_name_entry(va);
+          if (!entry || argc < 2 || argc > sizeof(kinds)) continue;
+          indices[changed] = uint32_t(proto - ctx.call_protos);
+          saved[changed++] = *proto;
+          if (ctx.add_call_proto(va, argc, instance ? RET_VOID : RET_PTR, 0, kinds, argc) != HEX_OK) continue;
+          if (!entry->supplies_x1) {
+            const auto index = uint32_t(entry - ctx.names);
+            named_stubs[named_count++] = index;
+            ctx.names[index].supplies_x1 = true;
+          }
+          added[i] = true;
+          continue;
+        }
+        if (old || proto) {
+          // REG-OBJC-STUB-X1 (wasm-first-migration): a matching
+          // declaration describes the method *after* the stub loads X1.
+          // Preserve the original name and prototype. Only the chained
+          // X1 and X16 loads establish the stub's own selector input.
+          if (!old || !proto || proto->leaf_evidence ||
+              hex::StringView(old) != hex::StringView(label, len)) continue;
+          using namespace hex_known_sigs;
+          const bool boolean = proto->proto_flags == 8u && proto->ret_kind == RET_UINT;
+          if (!boolean && (proto->proto_flags || (proto->ret_kind != RET_PTR && proto->ret_kind != RET_VOID)))
+            continue;
+          uint32_t argc = 2;
+          for (size_t k = 0; k < sel.size(); ++k) argc += sel[k] == ':';
+          if (argc != proto->arg_count || argc > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) continue;
+          bool pointers = true;
+          for (uint32_t k = 0; k < argc; ++k) pointers &= proto->arg_kinds[k] == PK_PTR;
+          if (!pointers) continue;
+          const auto* entry = ctx.lookup_name_entry(va);
+          if (entry && !entry->supplies_x1) {
+            const auto index = uint32_t(entry - ctx.names);
+            named_stubs[named_count++] = index;
+            ctx.names[index].supplies_x1 = true;
+          }
+          continue;
+        }
+        // Preserve plain C syntax even if ObjC projection cannot represent
+        // this call. Include the VA so flattened ':' and '_' cannot collide.
+        char id[128] = "objc_";
+        uint32_t used = 5;
+        for (unsigned i = 16; i; --i)
+          id[used++] = "0123456789ABCDEF"[(va >> ((i - 1) * 4)) & 15];
+        id[used++] = '_';
+        for (size_t i = 0; i < sel.size(); ++i) id[used++] = sel[i] == ':' ? '_' : sel[i];
+        if (ctx.add_name(va, id, used) == HEX_OK) {
+          auto& entry = ctx.names[ctx.name_count - 1];
+          added[i] = true;
+          entry.supplies_x1 = true;
+          entry.nullary_selector = sel.find(':') == hex::StringView::npos;
+          // REG-OBJC-ARRAY-CLASS: for a verified zero-argument class
+          // method the plain C stub consumes only X0. It reloads X1.
+          if ((rows[i].class_argc == 2 || rows[i].plain_nullary) && rows[i].strong_objc && entry.nullary_selector &&
+              (flags & HEX_EMIT_FLAG_FOLD_GLOBALS)) {
+            const uint8_t arg = hex_known_sigs::PK_PTR;
+            if (ctx.add_call_proto(va, 1, hex_known_sigs::RET_PTR, 0, &arg, 1) != HEX_OK)
+              installed = false;
+          }
+        }
+        continue;
+      }
+      const auto sym = imports.symbol(rows[i]);
+      // REG-MACHO-BR-IMPORTS: resolving ___stack_chk_fail in fixture
+      // 4932 changed SSA leaders and lost 240 conditions. Use exactly the
+      // SSA terminator predicate. Do not change the session ABI for printf.
+      if (fixed_only && (rows[i].format_arg ||
+          hex::decompiler::ir::is_known_noreturn_symbol(sym.data(), rows[i].length))) continue;
+      if (old && hex::StringView(old) != sym) continue;
+      const bool format = rows[i].format_arg != 0;
+      if (format && hex_engine_decompile_get_abi_profile() == 2u) continue;
+      uint32_t index = ctx.call_proto_count;
+      if (const auto* p = ctx.lookup_call_proto(va)) {
+        index = uint32_t(p - ctx.call_protos);
+        if (p->proto_flags != inferred || p->leaf_evidence) continue;
+        indices[changed] = index;
+        saved[changed++] = *p;
+      }
+      // REG-MACHO-PRINTF: keep this call-specific evidence private to
+      // this emission. The external prototype API cannot assert a literal.
+      using namespace hex_known_sigs;
+      const uint8_t kinds[] = {PK_PTR, PK_PTR, rows[i].format_arg == 'd' ? PK_INT : PK_PTR};
+      if ((!old && ctx.add_name(va, sym.data(), sym.size()) != HEX_OK) ||
+          (format ? ctx.add_call_proto(va, 3, RET_INT, 1, kinds, 3)
+                  : ctx.add_call_proto(va, 0, RET_UINT64, inferred | verified, nullptr, 0)) != HEX_OK) {
+        installed = false;
+        break;
+      }
+      if (format) {
+        ctx.call_protos[index].verified_printf = true;
+        use_darwin = true;
+      }
+      added[i] = true;
+    }
+    // REG-MACHO-DELETE-BIND: RET and B __ZdlPv can disagree about X0.
+    // A rejected refinement must leave the original partial display intact.
+    // An unconfigured session defaults to AAPCS64. The verified libSystem
+    // call requires Darwin stack varargs only during this Mach-O emission.
+    const auto* previous = g_default_decomp_session.abi;
+    if (use_darwin && !previous) g_default_decomp_session.abi = &kDarwinProfile;
+    const auto status = installed ? emit() : HEX_ERR_UNSUPPORTED;
+    g_default_decomp_session.abi = previous;
+    for (uint32_t i = 0; i < named_count; ++i) ctx.names[named_stubs[i]].supplies_x1 = false;
+    ctx.name_count = names;
+    ctx.call_proto_count = protos;
+    for (uint32_t i = 0; i < changed; ++i) ctx.call_protos[indices[i]] = saved[i];
+    return status;
+  };
+  auto status = refined();
+  if (status != HEX_OK) {
+    // REG-MACHO-FP-RETRY (wasm-first-migration): in fixture 4921 the
+    // D0 return of CACurrentMediaTime rejects the combined refinement.
+    // Retry once from the original context, retaining unrelated selectors
+    // and GP imports. Do not discard an existing user name or prototype.
+    bool skip_fp = false, keep = false;
+    for (uint32_t i = 0; i < n; ++i) {
+      if (!added[i]) continue;
+      hex::abi::CallPrototype proto{};
+      hex::abi::TypeDesc args[8]{};
+      if (!rows[i].selector && hex::decompiler::passes::resolve_known_library_call_proto(
+              imports.symbol(rows[i]).data(), &proto, args, 8, true) && proto.has_return &&
+          proto.ret.type_name && (hex::StringView(proto.ret.type_name) == "double" ||
+                                  hex::StringView(proto.ret.type_name) == "float")) {
+        rows[i].length = 0;
+        skip_fp = true;
+      } else {
+        keep = true;
+      }
+    }
+    if (skip_fp && keep) status = refined();
+  }
+  return status == HEX_OK ? status : emit();
 }
 
 // Filter provisional (VA, byte count including NUL) pairs against whole

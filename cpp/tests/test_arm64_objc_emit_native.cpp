@@ -212,6 +212,114 @@ void test_spilled_word_leaf() {
   hex_engine_user_ctx_reset();
 }
 
+void test_leaf_memory_inputs() {
+  using namespace hex_known_sigs;
+  constexpr uint64_t target = 0x4100;
+  constexpr uint32_t ret = 0xd65f03c0u;
+  auto& ctx = hex::decompiler::get_user_decompile_context();
+  auto bind = [&](const uint32_t* body, uint32_t n) {
+    hex_engine_user_ctx_reset();
+    assert(hex_engine_user_ctx_add_name(target, "helper", 6u) == HEX_OK);
+    return hex_engine_user_ctx_infer_arm64_leaf(target, body, n);
+  };
+
+  // REG-ARM64-LEAF-CCMP: LDR W8,[X0]; SUB W9,W8,#1; CMP W8,#2;
+  // CCMP W9,#30,#0,HS; CSET W0,LO. The immediate is not an input.
+  uint32_t test[] = {0xb9400008u, 0x51000509u, 0x7100091fu, 0x7a5e2920u, 0x1a9f27e0u, ret};
+  assert(bind(test, 6u) == HEX_OK);
+  auto* proto = ctx.lookup_call_proto(target);
+  assert(proto && proto->leaf_evidence && proto->arg_count == 1u);
+  assert(proto->ret_kind == RET_UINT);
+  test[1] = 0x51000513u;  // W19 clobber, even when the comparison itself uses only W8.
+  test[3] = 0x7a5e2900u;
+  assert(bind(test, 6u) == HEX_ERR_UNSUPPORTED);
+  test[1] = 0x51000509u;
+  test[3] = 0x7a412120u;  // CCMP W9,W1,#0,HS
+  assert(bind(test, 6u) == HEX_OK);
+  assert(ctx.lookup_call_proto(target)->arg_count == 2u);
+  for (uint32_t bad : {0x7a422120u, 0x7a532120u, 0x7a4b2120u}) { // hole, W19, uninitialized W11
+    test[3] = bad;
+    assert(bind(test, 6u) == HEX_ERR_UNSUPPORTED);
+    assert(!ctx.lookup_call_proto(target));
+  }
+  test[3] = 0x7a5e2920u;
+  test[2] = 0xd503201fu;  // CCMP now depends on incoming NZCV.
+  assert(bind(test, 6u) == HEX_ERR_UNSUPPORTED);
+
+  // REG-ARM64-LEAF-COPY: a deliberately different layout from the
+  // original three-byte copies. X2 is read after a store through X8.
+  uint32_t copy[] = {
+    0x52800088u, 0x8b080008u, 0x79400029u, 0x79000109u,
+    0x3940084au, 0x3900080au, ret};
+  assert(bind(copy, 7u) == HEX_OK);
+  proto = ctx.lookup_call_proto(target);
+  assert(proto && proto->leaf_evidence && proto->arg_count == 3u && proto->ret_kind == RET_NONE);
+  assert(!proto->leaf_gp_defined && !proto->leaf_gp_writes);
+  for (uint32_t i = 0; i < 3; ++i) assert(proto->arg_kinds[i] == PK_PTR);
+  const uint32_t caller[] = {0xa9bf7bfdu, 0xd28000e0u, 0xd2800101u, 0x9400003du, 0xa8c17bfdu, ret};
+  const auto text = decompile_ir(caller, 6u, 0x4000, "caller");
+  assert(text.find("helper(") != std::string::npos && text.find("a3)") != std::string::npos);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  for (uint32_t bad : {0x3940086au,  // X3, gap at X2
+                       0x39400beau,  // SP
+                       0x39400a6au,  // X19
+                       0x394008eau,  // X7, gap
+                       0x3940096au,  // undefined X11
+                       0x3840144au,  // post-index writes X2
+                       0x39400841u,  // clobbers W1
+                       0x39400853u,  // clobbers W19
+                       0x3d40084au,  // FP/SIMD
+                       0x94000008u}) {
+    copy[4] = bad;
+    assert(bind(copy, 7u) == HEX_ERR_UNSUPPORTED);
+    assert(!ctx.lookup_call_proto(target));
+  }
+  copy[4] = 0x3940084au;
+  copy[5] = 0x3900080bu;  // store of uninitialized W11
+  assert(bind(copy, 7u) == HEX_ERR_UNSUPPORTED);
+  hex_engine_user_ctx_reset();
+}
+
+void test_leaf_address_inputs() {
+  using namespace hex_known_sigs;
+  constexpr uint64_t target = 0x4100;
+  constexpr uint32_t ret = 0xd65f03c0u;
+  auto& ctx = hex::decompiler::get_user_decompile_context();
+  auto bind = [&](const uint32_t* body, uint32_t n) {
+    hex_engine_user_ctx_reset();
+    assert(hex_engine_user_ctx_add_name(target, "helper", 6u) == HEX_OK);
+    return hex_engine_user_ctx_infer_arm64_leaf(target, body, n);
+  };
+  // REG-ARM64-LEAF-ADDRESS: ADRP X0; ADD X0,X0,#1304; MOV X1,#0.
+  // A caller may use both result words. Neither was an input.
+  const uint32_t address[] = {0xf0009a00u, 0x91146000u, 0xd2800001u, ret};
+  assert(bind(address, 4u) == HEX_OK);
+  const auto* proto = ctx.lookup_call_proto(target);
+  assert(proto && proto->leaf_evidence && !proto->arg_count && proto->ret_kind == RET_NONE);
+  assert(proto->leaf_gp_writes == 2u && proto->leaf_gp_defined == 2u);
+  const uint32_t pair[] = {0xa9bf7bfdu, 0x9400003fu, 0x8b010000u, 0xa8c17bfdu, ret};
+  const auto use = decompile_ir(pair, 5u, 0x4000, "parent");
+  assert(use.find("hex_ret_gp2_t") != std::string::npos);
+  assert(use.find(".r0") != std::string::npos && use.find(".r1") != std::string::npos);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  const uint32_t prepared[] = {0xa9bf7bfdu, 0xd2800000u, 0x9400003eu, 0xa8c17bfdu, ret};
+  assert(decompile_ir(prepared, 5u, 0x4000, "parent").find("return helper();") != std::string::npos);
+  const uint32_t single[] = {address[0], address[1], ret};
+  assert(bind(single, 3u) == HEX_OK);
+  proto = ctx.lookup_call_proto(target);
+  assert(proto && !proto->arg_count && !proto->leaf_gp_writes && !proto->leaf_gp_defined);
+  for (const uint32_t last : {0xf2800001u,  // MOVK reads the old X1
+                              0xd2800002u,  // writes a different register
+                              0x94000001u}) {  // nested call
+    const uint32_t other[] = {address[0], address[1], last, ret};
+    assert(bind(other, 4u) == HEX_ERR_UNSUPPORTED);
+    assert(!ctx.lookup_call_proto(target));
+  }
+  const uint32_t incoming[] = {address[0], 0x91146020u, address[2], ret};  // ADD X0,X1,#1304
+  assert(bind(incoming, 4u) == HEX_ERR_UNSUPPORTED);
+  hex_engine_user_ctx_reset();
+}
+
 // PR #10016: a caller writes only register zero. The callee consumes
 // the next incoming register too, which a scan of caller writes misses.
 void test_leaf_call_evidence() {
@@ -475,6 +583,8 @@ int main() {
   }
   hex_engine_user_ctx_reset();
   test_leaf_call_evidence();
+  test_leaf_memory_inputs();
+  test_leaf_address_inputs();
   test_spilled_word_leaf();
   test_word_diamond();
   test_void_method_display();
