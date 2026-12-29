@@ -678,6 +678,11 @@ bool resolve_known_library_call_proto(
   if (!sym_name || sym_name[0] == '\0' || !out) return false;
   const LibraryName name = normalize_library_name(sym_name);
   const hex_known_sigs::KnownSig* ks = lookup_known_sig_by_name(name);
+  // REG-DARWIN-SCALAR-IMPORTS: generic socket prototypes model lengths
+  // as signed int. Use the exact Darwin declaration for verified binds.
+  if (verified_import && (hex::StringView(sym_name) == "_bind" || hex::StringView(sym_name) == "_connect" ||
+                          hex::StringView(sym_name) == "_setsockopt" || hex::StringView(sym_name) == "_inet_ntop"))
+    ks = nullptr;
   // REG-MACHO-IMPORT-RETURN (test_verified_macho_imports): B
   // _objc_retainBlock forwards an object in X0. Only a verified import
   // with the exact Mach-O spelling supplies the missing prototype.
@@ -746,6 +751,36 @@ bool resolve_known_library_call_proto(
         fixed("__Block_copy", RET_PTR, PK_PTR),
         fixed("__Block_release", RET_VOID, PK_PTR),
         fixed("__Block_object_dispose", RET_VOID, PK_PTR, PK_INT),
+        // REG-DARWIN-SCALAR-IMPORTS: Darwin sys/socket.h uses unsigned
+        // socklen_t. sys/xattr.h includes position and options. Keep
+        // these signatures specific to verified Darwin imports.
+        fixed("_pthread_attr_setstacksize", RET_INT, PK_PTR, PK_SIZE),
+        fixed("_pthread_mutexattr_settype", RET_INT, PK_PTR, PK_INT),
+        fixed("_dispatch_after", RET_VOID, PK_UINT64, PK_PTR, PK_PTR),
+        fixed("_dispatch_group_notify", RET_VOID, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_dispatch_barrier_async", RET_VOID, PK_PTR, PK_PTR),
+        fixed("_uname", RET_INT, PK_PTR),
+        fixed("__dyld_get_image_name", RET_PTR, PK_UINT),
+        fixed("__dyld_get_image_vmaddr_slide", RET_LONG, PK_UINT),
+        fixed("___tolower", RET_INT, PK_INT),
+        fixed("_dladdr", RET_INT, PK_PTR, PK_PTR),
+        fixed("_backtrace", RET_INT, PK_PTR, PK_INT),
+        fixed("_getxattr", RET_LONG, PK_PTR, PK_PTR, PK_PTR, PK_SIZE, PK_UINT, PK_INT),
+        fixed("_removexattr", RET_INT, PK_PTR, PK_PTR, PK_INT),
+        fixed("_sysctl", RET_INT, PK_PTR, PK_UINT, PK_PTR, PK_PTR, PK_PTR, PK_SIZE),
+        fixed("_bind", RET_INT, PK_INT, PK_PTR, PK_UINT),
+        fixed("_connect", RET_INT, PK_INT, PK_PTR, PK_UINT),
+        fixed("_setsockopt", RET_INT, PK_INT, PK_INT, PK_INT, PK_PTR, PK_UINT),
+        fixed("_inet_ntop", RET_PTR, PK_INT, PK_PTR, PK_PTR, PK_UINT),
+        fixed("_objc_getClass", RET_PTR, PK_PTR),
+        fixed("_CFRunLoopGetMain", RET_PTR),
+        fixed("_CFRunLoopPerformBlock", RET_VOID, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_SecPolicyCreateBasicX509", RET_PTR),
+        fixed("_SecItemCopyMatching", RET_INT, PK_PTR, PK_PTR),
+        fixed("_SecTrustCreateWithCertificates", RET_INT, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_SecTrustSetVerifyDate", RET_INT, PK_PTR, PK_PTR),
+        fixed("_SecKeyCreateWithData", RET_PTR, PK_PTR, PK_PTR, PK_PTR),
+        fixed("_SecKeyCreateEncryptedData", RET_PTR, PK_PTR, PK_PTR, PK_PTR, PK_PTR),
         fixed("_dispatch_time", RET_UINT64, PK_UINT64, PK_LONG),
         fixed("_dispatch_block_create", RET_PTR, PK_UINT64, PK_PTR),
         fixed("_dispatch_block_wait", RET_LONG, PK_PTR, PK_UINT64),

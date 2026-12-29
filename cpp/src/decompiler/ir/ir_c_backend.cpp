@@ -310,6 +310,28 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   static constexpr CType read_args[] = {i32, ptr, size};
   static constexpr CType send_args[] = {i32, cptr, size, i32};
   static constexpr CType inet_args[] = {i32, cstr, ptr};
+  static constexpr auto out = CType::ptr_to(ptr);
+  static constexpr auto ints = CType::ptr_to(i32);
+  static constexpr auto uints = CType::ptr_to(u32);
+  static constexpr CType write_args[] = {i32, cptr, size};
+  static constexpr CType posix_memalign_args[] = {out, size, size};
+  static constexpr CType pthread_mutex_init_args[] = {ptr, cptr};
+  static constexpr CType pthread_create_args[] = {ptr, cptr, ptr, ptr};
+  static constexpr CType dispatch_after_args[] = {u64, ptr, ptr};
+  static constexpr CType clock_gettime_args[] = {i32, ptr};
+  static constexpr CType backtrace_args[] = {out, i32};
+  static constexpr CType getxattr_args[] = {cstr, cstr, ptr, size, u32, i32};
+  static constexpr CType removexattr_args[] = {cstr, cstr, i32};
+  static constexpr CType sysctl_args[] = {ints, u32, ptr, ptr, ptr, size};
+  static constexpr CType bind_args[] = {i32, cptr, u32};
+  static constexpr CType getsockname_args[] = {i32, ptr, uints};
+  static constexpr CType setsockopt_args[] = {i32, i32, i32, cptr, u32};
+  static constexpr CType inet_ntop_args[] = {i32, cptr, str, u32};
+  static constexpr CType select_args[] = {i32, ptr, ptr, ptr, ptr};
+  static constexpr CType CFRunLoopPerformBlock_args[] = {ptr, cptr, ptr};
+  static constexpr CType SecItemCopyMatching_args[] = {cptr, out};
+  static constexpr CType SecTrustCreateWithCertificates_args[] = {cptr, cptr, out};
+  static constexpr CType SecKeyCreateEncryptedData_args[] = {ptr, cptr, cptr, out};
   static constexpr CType queue_priority[] = {i64, u64};
   static constexpr CType queue_create[] = {cstr, ptr};
   static constexpr auto time_ptr = CType::ptr_to(i64);
@@ -455,6 +477,50 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       {"_dispatch_get_global_queue", {ptr, queue_priority, 2}},
       {"_dispatch_queue_create", {ptr, queue_create, 2}},
       {"___memset_chk", {ptr, checked_fill, 4}}, {"_gmtime_r", {ptr, calendar, 2}},
+      {"_getpid", {i32, nullptr, 0}},
+      {"_fileno", {i32, objects, 1}},
+      {"_raise", {i32, &i32, 1}},
+      {"_strcasecmp", {i32, text, 2}},
+      {"_strrchr", {str, open_lib, 2}},
+      {"_write", {i64, write_args, 3}},
+      {"_sysconf", {i64, &i32, 1}},
+      {"_posix_memalign", {i32, posix_memalign_args, 3}},
+      {"_pthread_attr_init", {i32, objects, 1}},
+      {"_pthread_attr_destroy", {i32, objects, 1}},
+      {"_pthread_attr_setstacksize", {i32, resize, 2}},
+      {"_pthread_mutexattr_init", {i32, objects, 1}},
+      {"_pthread_mutexattr_destroy", {i32, objects, 1}},
+      {"_pthread_mutexattr_settype", {i32, counted, 2}},
+      {"_pthread_mutex_init", {i32, pthread_mutex_init_args, 2}},
+      {"_pthread_create", {i32, pthread_create_args, 4}},
+      {"_dispatch_after", {CType::void_t(), dispatch_after_args, 3}},
+      {"_dispatch_group_notify", {CType::void_t(), objects, 3}},
+      {"_dispatch_barrier_async", {CType::void_t(), objects, 2}},
+      {"_clock_gettime", {i32, clock_gettime_args, 2}},
+      {"_uname", {i32, objects, 1}},
+      {"__dyld_get_image_name", {cstr, &u32, 1}},
+      {"__dyld_get_image_vmaddr_slide", {i64, &u32, 1}},
+      {"___tolower", {i32, &i32, 1}},
+      {"_dladdr", {i32, init_static, 2}},
+      {"_backtrace", {i32, backtrace_args, 2}},
+      {"_getxattr", {i64, getxattr_args, 6}},
+      {"_removexattr", {i32, removexattr_args, 3}},
+      {"_sysctl", {i32, sysctl_args, 6}},
+      {"_bind", {i32, bind_args, 3}},
+      {"_connect", {i32, bind_args, 3}},
+      {"_getsockname", {i32, getsockname_args, 3}},
+      {"_setsockopt", {i32, setsockopt_args, 5}},
+      {"_inet_ntop", {cstr, inet_ntop_args, 4}},
+      {"_select", {i32, select_args, 5}},
+      {"_objc_getClass", {ptr, &cstr, 1}},
+      {"_CFRunLoopGetMain", {ptr, nullptr, 0}},
+      {"_CFRunLoopPerformBlock", {CType::void_t(), CFRunLoopPerformBlock_args, 3}},
+      {"_SecPolicyCreateBasicX509", {ptr, nullptr, 0}},
+      {"_SecItemCopyMatching", {i32, SecItemCopyMatching_args, 2}},
+      {"_SecTrustCreateWithCertificates", {i32, SecTrustCreateWithCertificates_args, 3}},
+      {"_SecTrustSetVerifyDate", {i32, pthread_mutex_init_args, 2}},
+      {"_SecKeyCreateWithData", {ptr, SecTrustCreateWithCertificates_args, 3}},
+      {"_SecKeyCreateEncryptedData", {ptr, SecKeyCreateEncryptedData_args, 4}},
       {"_send", {i64, send_args, 4}}, {"_inet_pton", {i32, inet_args, 3}},
   };
   for (const auto& entry : signatures) {

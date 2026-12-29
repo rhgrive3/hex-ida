@@ -320,6 +320,32 @@ class MachoDisplayImports {
     if (name == "_CFRelease") return CoreFoundation;
     if (name == "_CACurrentMediaTime") return QuartzCore;
     if (name == "_SecRandomCopyBytes" || name == "_SecCertificateCreateWithData") return Security;
+    // REG-DARWIN-SCALAR-IMPORTS (test_verified_macho_imports): in
+    // fixture 4598 X3 holds the option, W4 its size. Require the exact
+    // library even for names that also occur in the generic C table.
+    if (name == "_getpid" || name == "_fileno" ||
+        name == "_raise" || name == "_strcasecmp" ||
+        name == "_strrchr" || name == "_write" ||
+        name == "_sysconf" || name == "_posix_memalign" ||
+        name == "_pthread_attr_init" || name == "_pthread_attr_destroy" ||
+        name == "_pthread_attr_setstacksize" || name == "_pthread_mutexattr_init" ||
+        name == "_pthread_mutexattr_destroy" || name == "_pthread_mutexattr_settype" ||
+        name == "_pthread_mutex_init" || name == "_pthread_create" ||
+        name == "_dispatch_after" || name == "_dispatch_group_notify" ||
+        name == "_dispatch_barrier_async" || name == "_clock_gettime" ||
+        name == "_uname" || name == "__dyld_get_image_name" ||
+        name == "__dyld_get_image_vmaddr_slide" || name == "___tolower" ||
+        name == "_dladdr" || name == "_backtrace" ||
+        name == "_getxattr" || name == "_removexattr" ||
+        name == "_sysctl" || name == "_bind" ||
+        name == "_connect" || name == "_getsockname" ||
+        name == "_setsockopt" || name == "_inet_ntop" ||
+        name == "_select") return System;
+    if (name == "_objc_getClass") return Objc;
+    if (name == "_CFRunLoopGetMain" || name == "_CFRunLoopPerformBlock") return CoreFoundation;
+    if (name == "_SecPolicyCreateBasicX509" || name == "_SecItemCopyMatching" ||
+        name == "_SecTrustCreateWithCertificates" || name == "_SecTrustSetVerifyDate" ||
+        name == "_SecKeyCreateWithData" || name == "_SecKeyCreateEncryptedData") return Security;
     if (name == "_pthread_rwlock_rdlock" || name == "_pthread_rwlock_unlock" ||
         name == "_strncmp" || name == "_strncpy" || name == "_strchr" || name == "___error" ||
         name == "_malloc_size" || name == "_memchr" || name == "_realloc" ||

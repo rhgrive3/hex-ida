@@ -1540,6 +1540,27 @@ test('REG-MACHO-FIXED-ABI: weak lookup does not establish a libc++ guard prototy
   assert.doesNotMatch(result.pseudocode, /___cxa_guard_acquire/);
 });
 
+// REG-DARWIN-SCALAR-IMPORTS: a five-register setsockopt call (fixture
+// 4598) needs W4, even when a tail wrapper does not write it locally.
+// Do not attach a Darwin signature to another dylib or a weak import.
+test('REG-DARWIN-SCALAR-IMPORTS: bind socket length only with the exact libSystem import', () => {
+  for (const mode of ['verified', 'wrong provider', 'weak', 'suffix']) {
+    const f = deleteImportFixture();
+    if (mode !== 'wrong provider') f.ascii(f.dylib, '/usr/lib/libSystem.B.dylib');
+    f.ascii(f.fixups + 85, mode === 'suffix' ? '_setsockopt_extra' : '_setsockopt');
+    if (mode === 'weak') f.u32(f.fixups + 80, (1 << 9) | 0x101);
+    const result = f.run();
+    if (mode === 'verified') {
+      assert.match(result.pseudocode, /extern int32_t _setsockopt\(int32_t, int32_t, int32_t, const void\*, uint32_t\);/);
+      assert.match(result.pseudocode, /return _setsockopt\([^;]*, a5\);/);
+      assert.equal(result.lossFlags, 0);
+    } else {
+      assert.ok(result.lossReasons.includes('unknown-call-arguments'), mode);
+      assert.doesNotMatch(result.pseudocode, /_setsockopt/, mode);
+    }
+  }
+});
+
 // REG-MACHO-SELECTOR-SLOT: X1 comes from the stub's chained selector,
 // independent of X0. The selector alone cannot prove the return type.
 test('REG-MACHO-SELECTOR-SLOT: both loads and both chains must agree', () => {
