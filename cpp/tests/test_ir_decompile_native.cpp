@@ -1216,6 +1216,45 @@ static void test_verified_macho_imports() {
   }
 }
 
+// REG-SWIFT-DICTIONARY-BRIDGE: X0 is the bridge word, X1/X2 are
+// metadata and X3 is a witness. A label alone cannot bind these inputs.
+static void test_verified_swift_dictionary_bridge() {
+  constexpr char symbol[] = "_$sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF";
+  constexpr char printed[] = "__sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF";
+  const uint32_t local[] = {0xa9bf7bfdu, enc_bl(63), 0xa8c17bfdu, enc_ret()};
+  const uint32_t tail[] = {0x14000040u};
+  for (bool verified : {false, true}) {
+    auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+    user->reset();
+    CHECK(user->add_name(kBase + 0x100u, symbol, sizeof(symbol) - 1u) == HEX_OK);
+    CHECK(user->add_call_proto(kBase + 0x100u, 0u, 9u, verified ? 6u : 2u, nullptr, 0u) == HEX_OK);
+    for (const auto* words : {local, tail}) {
+      hex::Arena emit, scratch;
+      emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+      scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+      hex::decompiler::DecompSession session{};
+      session.emit = &emit;
+      session.scratch = &scratch;
+      session.uctx = user.get();
+      CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+          session, words, words == tail ? 1u : 4u, kBase, "wrapper", 7u) == HEX_OK);
+      const auto& res = session.result;
+      const auto* body = body_text(res.text);
+      CHECK(body && std::strstr(body, printed));
+      CHECK(!!std::strstr(body, "(a1, (const void*)a2, (const void*)a3, (const void*)a4)") == verified);
+      if (verified) {
+        CHECK(res.loss_flags == 0u);
+        CHECK(str_contains(res.text, res.text_len, "void* wrapper("));
+        const auto decl = std::string("extern void* ") + printed +
+            "(uint64_t, const void*, const void*, const void*);";
+        CHECK(str_contains(res.text, res.text_len, decl.c_str()));
+      } else if (words == tail) {
+        CHECK(res.loss_flags & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL);
+      }
+    }
+  }
+}
+
 // REG-SWIFT-COMPARE-ABI: BL _stringCompareWithSmolCheck uses X0..3
 // for the two frozen strings. X4=2 has the same tag as X4=0. A C bool
 // conversion instead of a low-bit extraction would select the other case.
@@ -10973,6 +11012,7 @@ int main() {
   test_tail_call_return_contract();
   test_mixed_tail_returns();
   test_verified_macho_imports();
+  test_verified_swift_dictionary_bridge();
   test_verified_swift_compare();
   test_verified_macho_frame_pointer();
   test_verified_void_exits();

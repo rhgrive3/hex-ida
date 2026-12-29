@@ -76,7 +76,7 @@ class MachoDisplayImports {
   }
 
  private:
-  enum Library : uint8_t { Other, Cxx, Objc, System, Swift, OpenAL, Foundation, CoreFoundation, QuartzCore, Security };
+  enum Library : uint8_t { Other, Cxx, Objc, System, Swift, OpenAL, Foundation, CoreFoundation, QuartzCore, Security, SwiftFoundation };
   Library libraries_[254]{};
   Range ranges_[Parts]{};
   const uint8_t* part_[Parts]{};
@@ -216,6 +216,7 @@ class MachoDisplayImports {
         if (lib == "/usr/lib/libobjc.A.dylib") libraries_[ordinal] = Objc;
         if (lib == "/usr/lib/libSystem.B.dylib") libraries_[ordinal] = System;
         if (lib == "/usr/lib/swift/libswiftCore.dylib") libraries_[ordinal] = Swift;
+        if (lib == "/usr/lib/swift/libswiftFoundation.dylib") libraries_[ordinal] = SwiftFoundation;
         if (lib == "/System/Library/Frameworks/OpenAL.framework/OpenAL") libraries_[ordinal] = OpenAL;
         if (lib == "/System/Library/Frameworks/Foundation.framework/Foundation") libraries_[ordinal] = Foundation;
         if (lib == "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation") libraries_[ordinal] = CoreFoundation;
@@ -292,6 +293,9 @@ class MachoDisplayImports {
   }
 
   static Library provider(StringView name) {
+    // REG-SWIFT-DICTIONARY-BRIDGE (test_verified_swift_dictionary_bridge):
+    // the Swift overlay and the Objective-C Foundation framework are distinct.
+    if (name == "_$sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF") return SwiftFoundation;
     // REG-MACHO-MEMBER-ABI (test_verified_macho_imports): match the
     // complete overload. An append prefix alone gives no argument count.
     if (name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKc" ||

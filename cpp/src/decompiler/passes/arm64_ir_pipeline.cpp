@@ -778,6 +778,13 @@ bool resolve_known_library_call_proto(
         fixed("_swift_isUniquelyReferenced_nonNull_native", RET_UINT, PK_PTR),
         fixed("_swift_dynamicCast", RET_UINT, PK_PTR, PK_PTR, PK_PTR, PK_PTR, PK_SIZE),
         fixed("_swift_getObjectType", RET_PTR, PK_PTR),
+        // REG-SWIFT-DICTIONARY-BRIDGE: Swift 5.9 stdlib/public/core/
+        // {Dictionary,DictionaryVariant,BridgeStorage}.swift freeze the
+        // value to one BridgeObject word. IRGen/{GenCall,GenProto}.cpp
+        // pass direct struct self before key and value metadata and the
+        // Key: Hashable witness. The NSDictionary result is an object.
+        fixed("_$sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF", RET_PTR,
+              PK_UINT64, PK_PTR, PK_PTR, PK_PTR),
         fixed("_swift_initStaticObject", RET_PTR, PK_PTR, PK_PTR),
         fixed("_swift_retain_n", RET_PTR, PK_PTR, PK_UINT),
         fixed("_swift_conformsToProtocol", RET_PTR, PK_PTR, PK_PTR),

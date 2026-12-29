@@ -317,6 +317,11 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
   static constexpr CType alloc_object[] = {cptr, size, size};
   static constexpr CType dealloc_object[] = {ptr, size, size};
   static constexpr CType access[] = {ptr, ptr, CType::u(64u), ptr};
+  static constexpr CType dictionary_bridge[] = {u64, cptr, cptr, cptr};
+  // Forwarded-return validation sees the loader spelling. Expression
+  // lowering sees the C identifier. Both require the verified prototype.
+  if (name == "_$sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF")
+    name = "__sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF";
   static constexpr CType assertion[] = {cstr, cstr, i32, cstr};
   static constexpr CType witness[] = {cptr, cptr, CType::custom("const void* const", 64u, 1u)};
   static constexpr struct { hex::StringView name; CFuncSig sig; } signatures[] = {
@@ -426,6 +431,9 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       {"_swift_isUniquelyReferenced_nonNull_native", {CType::bool_t(), compare, 1}},
       {"_swift_dynamicCast", {CType::bool_t(), swift_cast, 5}},
       {"_swift_getObjectType", {cptr, objects, 1}},
+      // REG-SWIFT-DICTIONARY-BRIDGE: the renderer maps '$' to '_'
+      // after the verified import lookup. Keep the raw bridge word opaque.
+      {"__sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF", {ptr, dictionary_bridge, 4}},
       {"_swift_initStaticObject", {ptr, init_static, 2}},
       {"_swift_retain_n", {ptr, obj_count, 2}},
       {"_swift_conformsToProtocol", {cptr, compare, 2}},
