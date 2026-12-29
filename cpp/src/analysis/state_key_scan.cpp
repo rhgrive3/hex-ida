@@ -32,7 +32,7 @@ constexpr U kSpills = 512;             // eight-byte slots above SP
 
 enum RangeKind : V { StringRange = 1, StateRange = 2 };
 enum SummaryFlag : U { ReturnsAddress = 1, ReturnsPointer = 2, LoadsArg = 4, StoresArg = 8, Forwards = 16 };
-enum AccessFlag : U { Read = 1, Write = 2, Escapes = 4, Reset = 8, Update = 16 };
+enum AccessFlag : U { Read = 1, Write = 2, Escapes = 4, Reset = 8, Update = 16, Part = 64 };
 
 struct Range { V kind, lo, hi; };
 struct Function { U first, last; };
@@ -950,6 +950,19 @@ int32_t hex_state_key_scan(uint32_t* data, uint32_t size, uint32_t op) {
         if (!full) reinterpret_cast<Access*>(p)[count++] = {i, s.field_sites[k], c, s.cell_flags[c], U(at), f.span};
         s.cell_flags[c] = 0;
       }
+      // REG-SAVED-VALUE-PARTS (PR #10232, tests/saved-value-answer.test.mjs): a
+      // function that writes +0 and then +4 is listed at +0, so it was no writer
+      // of an answer at +4. A write that reaches past the listed one follows as
+      // a part of the same access. It is not another access: no vote counts it.
+      for (U j = 0; j < s.field_count && !full; ++j) if (s.field_flags[j] & Write) cells.holding(s.fields[j], [&](U c) {
+        const U k = s.cell_fields[c];
+        const Field &f = s.fields[j], &listed = s.fields[k];
+        const V at = place(f.kind, f.base, f.off).at, from = place(listed.kind, listed.base, listed.off).at;
+        if (full || j == k || !listed.span || (f.span && at - from + f.span <= listed.span)) return;
+        if (count == capacity) { full = true; return; }
+        const V cell = place(in.cells[c].kind, in.cells[c].base, in.cells[c].off).at;
+        reinterpret_cast<Access*>(p)[count++] = {i, s.field_sites[j], c, Part | Write, U(at - cell), f.span};
+      });
     }
     if (full) { count = before; break; }
     partial += s.dropped;

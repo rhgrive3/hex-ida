@@ -716,9 +716,10 @@ bool finish_functions(double* p, unsigned n) {
 // Out: 6 the saved value is the answer, 7 its verdict, 8 number of its writers.
 // n ranked functions: score, place (0: none, 1: the place of the first).
 // m writes: by the first function, only copies the save, points, first byte,
-// bytes (NaN: all), out: position in the answer or -1.
+// bytes (NaN: all), row of the access it belongs to, out: position in the answer
+// or -1. An access comes first and its further writes follow it.
 bool saved_value(double* p, unsigned n, unsigned m) {
-  constexpr unsigned Write=6;
+  constexpr unsigned Write=7;
   double* rows=p+H;
   double* writes=rows+2*n;
   bool rival=p[0]!=0;
@@ -729,21 +730,33 @@ bool saved_value(double* p, unsigned n, unsigned m) {
     return a[2]>b[2];
   };
   const double* first=writes;
-  for (unsigned i=1;i<m;++i) if (before(writes+Write*i,first)) first=writes+Write*i;
+  for (unsigned i=0;i<m;++i) {
+    const double* w=writes+Write*i;
+    if (w[5]!=i && (!i || w[5]!=w[5-int(Write)])) return false;
+    if (w[5]==i && before(w,first)) first=w;
+  }
   // Another part of the same saved cell is another value.
   const auto same=[&](const double* w) {
     return __builtin_isnan(w[4]) || __builtin_isnan(first[4]) || (w[3]<first[3]+first[4] && first[3]<w[3]+w[4]);
   };
+  // REG-SAVED-VALUE-PARTS (tests/saved-value-answer.test.mjs): a function counts
+  // once, by its first write that touches the answer.
   unsigned count=0;
+  double taken=-1;
   for (unsigned i=0;i<m;++i) {
     double* w=writes+Write*i;
-    w[5]=-1;
-    if (!same(w)) continue;
+    w[6]=-1;
+    if (w[5]==taken || !same(w)) continue;
+    taken=w[5];
     ++count;
-    w[5]=0;
+    w[6]=0;
+  }
+  for (unsigned i=0;i<m;++i) {
+    double* w=writes+Write*i;
+    if (w[6]<0) continue;
     for (unsigned j=0;j<m;++j) {
       const double* o=writes+Write*j;
-      if (j!=i && same(o) && (before(o,w) || (j<i && !before(w,o)))) ++w[5];
+      if (j!=i && o[6]>=0 && (before(o,w) || (j<i && !before(w,o)))) ++w[6];
     }
   }
   // Fewer points than a plain reset: dozens of functions write the place, so it
@@ -772,7 +785,7 @@ HexStatus hex_auto_fusion(double* p, uint32_t bytes, uint32_t cmd, uint32_t n, u
   if (cmd == 40 && n<=140000 && m<=1048576)
     return narrow_fields(p,bytes/8,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 21) return compact_fusion(p,bytes/8,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
-  if (cmd == 28 && n && n<=4096 && m && m<=4096 && bytes==8*(H+2*n+6*m))
+  if (cmd == 28 && n && n<=4096 && m && m<=4096 && bytes==8*(H+2*n+7*m))
     return saved_value(p,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 16 && !m) return fuse_batch(p,bytes/8,n) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd >= 9) return location::dispatch(p,bytes,cmd,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;

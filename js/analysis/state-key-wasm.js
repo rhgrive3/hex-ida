@@ -15,6 +15,8 @@ import { ScanGaps } from './scan-gaps.js';
 const STATE_KEY_WORKSPACE = 512 * 1024; // kWorkspace in state_key_scan.cpp
 const POINTEE = 2; // Kind in state_key_scan.cpp: the base holds a pointer
 const HEADER = 64, WINDOW = 2 * 1024 * 1024, MAX_FUNCTION = 16384 * 4;
+// AccessFlag.Part in state_key_scan.cpp.
+const PART = 64;
 const RECORD = [16, 64, 24, 32], CAPACITY = [0, 8192, 16384, 4096];
 // REG-STATE-KEY-BATCH (tests/state-key-scan.test.mjs): 2 MiB of four-byte
 // thunks need 4 MiB of extents. Every table together must fit the 8 MiB scratch.
@@ -297,7 +299,7 @@ export class StateKeyScan {
  * Goal independent: build once per binary and match `items[].key` per goal.
  *
  * @returns {Promise<{items:Array<{key:string, uses:Array<{addr:bigint, site:bigint, points:number,
- *   at:number, width:number|null, writers:number, writes:boolean, updates:boolean, serializer:boolean, named:number}>,
+ *   at:number, width:number|null, parts:ReadonlyArray<{site:bigint, at:number, width:number|null}>, writers:number, writes:boolean, updates:boolean, serializer:boolean, named:number}>,
  *   place:{base:bigint, offset:number, size:number, indirect:boolean}}>, complete:boolean, gaps?:ScanGaps}|null>}
  *   null when the input has no code to scan or the (manual) engine is unavailable.
  */
@@ -311,12 +313,17 @@ export async function collectStateKeys(input) {
   const { items, cells, serializers } = picked;
   if (!items.length) return { items:[], ...scan.coverage() };
   const uses = [];
+  let owner = -1, listed = new Map();
   const done = await scan.pass(2, cells, (view, at, first, base) => {
-    const fn = first + view.getUint32(at, true);
+    const fn = first + view.getUint32(at, true), cell = view.getUint32(at + 8, true), flags = view.getUint32(at + 12, true);
+    const row = { site:base + view.getUint32(at + 4, true) * 4, at:view.getUint32(at + 16, true), width:view.getUint32(at + 20, true) };
+    if (fn !== owner) { owner = fn; listed = new Map(); }
+    // Another write by a listed function: no access of its own, so it is not weighed.
+    if (flags & PART) { listed.get(cell)?.parts.push(row); return; }
     if (uses.length >= MAX_BINDS) { scan.dropRow(); return; }
-    uses.push({ function:fn, site:base + view.getUint32(at + 4, true) * 4, cell:view.getUint32(at + 8, true),
-      at:view.getUint32(at + 16, true), width:view.getUint32(at + 20, true),
-      flags:view.getUint32(at + 12, true) | (serializers.has(fn) ? 32 : 0) });
+    const use = { ...row, function:fn, cell, parts:[], flags:flags | (serializers.has(fn) ? 32 : 0) };
+    listed.set(cell, use);
+    uses.push(use);
   });
   if (!done || !scan.weigh(uses, cells.length)) return null;
   const byCell = cells.map(() => /** @type {any[]} */ ([]));
@@ -324,6 +331,7 @@ export async function collectStateKeys(input) {
     addr:scan.address(scan.starts[use.function]), site:scan.address(use.site), points:use.points,
     writes:!!(use.flags & 2), updates:!!(use.flags & 16), serializer:!!(use.flags & 32), named:use.named, writers:use.writers,
     at:use.at, width:use.width || null,
+    parts:Object.freeze(use.parts.map(part => Object.freeze({ site:scan.address(part.site), at:part.at, width:part.width || null }))),
   }));
   return { items:items.map(({ key, cell }) => ({ key, uses:byCell[cell], place:Object.freeze({
     base:cells[cell].base, offset:cells[cell].off, size:cells[cell].span, indirect:cells[cell].kind === POINTEE }) })).filter(item => item.uses.length), ...scan.coverage() };

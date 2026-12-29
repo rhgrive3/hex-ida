@@ -537,13 +537,13 @@ export const autoEvidence = Object.freeze({ fuse, fuseBatch, decide, order, expl
 
 /** Whether the saved value is the answer, how sure, and its writers in order (REG-SAVED-VALUE-ANSWER). */
 export function savedValueDecision({ others, points, named, asksForMore, known, knownPlace }, ranked, writes) {
-  const data = new Float64Array(H + 2 * ranked.length + 6 * writes.length);
+  const data = new Float64Array(H + 2 * ranked.length + 7 * writes.length);
   data.set([+others, points ?? NaN, +named, +asksForMore, known, +knownPlace]);
   ranked.forEach((row, i) => data.set([row.score, row.place], H + 2 * i));
   const at = H + 2 * ranked.length;
-  writes.forEach((w, i) => data.set([+w.first, +w.serializer, w.points ?? NaN, w.at ?? 0, w.width ?? NaN], at + 6 * i));
+  writes.forEach((w, i) => data.set([+w.first, +w.serializer, w.points ?? NaN, w.at ?? 0, w.width ?? NaN, w.access ?? i], at + 7 * i));
   send(data, 28, ranked.length, writes.length);
   const order = new Array(data[8]);
-  writes.forEach((_, i) => { if (data[at + 6 * i + 5] >= 0) order[data[at + 6 * i + 5]] = i; });
+  writes.forEach((_, i) => { if (data[at + 7 * i + 6] >= 0) order[data[at + 7 * i + 6]] = i; });
   return { answer:data[6] === 1, verdict:verdicts[data[7]], order };
 }
