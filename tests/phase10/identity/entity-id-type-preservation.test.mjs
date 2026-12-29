@@ -93,3 +93,14 @@ test('P10 entity identity: a cyclic identity does not hang the witness', () => {
   cyclicLossy.self = cyclicLossy;
   assert.deepEqual(lossyTypeWitness(cyclicLossy), [['.at', 'bigint']], 'a cycle must not lose the lossy member');
 });
+
+test('typed identity helpers retain the distinct wire formats for keys and digests', async () => {
+  const { typedValueKey, typedValueDigest, stableDigest, stableStringify } = await import('../../../js/core/identity/index.js');
+  for (const value of [1n, '1', null, { a: undefined }, new Uint8Array([2]), [, 3]]) {
+    const witness = lossyTypeWitness(value);
+    assert.equal(typedValueKey(value), stableStringify([value, witness]));
+    assert.equal(typedValueDigest(value), stableDigest({ value, typed: witness }));
+  }
+  assert.notEqual(typedValueKey(1n), typedValueKey('1'));
+  assert.notEqual(typedValueDigest(1n), typedValueDigest('1'));
+});

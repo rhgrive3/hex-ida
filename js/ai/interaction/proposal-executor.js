@@ -1,4 +1,4 @@
-import { proposalBytes } from '../proposal-bytes.js';
+import { proposalBytes, proposalTarget } from '../proposal-values.js';
 import { AIError } from '../schema.js';
 import { proposalArguments, proposalCapability } from '../proposals.js';
 
@@ -38,7 +38,7 @@ export class ProposalExecutor {
 
   async currentState(proposal) {
     if (NOTE_BACKED_KINDS.has(proposal.kind)) await awaitNoteStoreReady(this.app);
-    const target = targetObject(proposal.target);
+    const target = proposalTarget(proposal.target);
     const address = target.address == null ? null : parseProposalAddress(target.address);
     switch (proposal.kind) {
       case 'rename': return address == null ? null : (this.app?.notes?.nameOf?.(address) || this.app?.symbols?.nameAt?.(address) || null);
@@ -110,7 +110,6 @@ async function awaitNoteStoreReady(app) {
   return app.notes;
 }
 
-function targetObject(target) { return target && typeof target === 'object' ? { ...target } : { address: target }; }
 function summarizeExecution(execution) {
   try {
     const text = JSON.stringify(execution ?? null);

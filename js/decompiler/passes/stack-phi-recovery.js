@@ -1,3 +1,4 @@
+import { capHistoryLimit as cap } from '../phase8/contract.js';
 import { expr, mapChildren, structuralKey, mergeSource } from '../ast/nodes.js';
 import { expressionOriginHistory } from '../rewrite/engine.js';
 import { captureRecoveryIrData, PROJECTION_LIMITS } from '../phase8/projection-origin.js';
@@ -22,7 +23,6 @@ export function readStackPhiHistoryConsumer(semantic, ir) {
 }
 
 function bindRecoveries(result, recovered, opts) {
-  const cap = (value, maximum) => Number.isSafeInteger(value) && value >= 0 ? Math.min(value, maximum) : maximum;
   const budget = opts.renderProvenanceBindingBudget;
   const reasons = new Set(result.expressionHistoryBinding?.reasons || []);
   let remaining = cap(budget?.maxConsumers, 4096);

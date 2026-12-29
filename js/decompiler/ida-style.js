@@ -3848,11 +3848,6 @@ const POST_DCE_SKIP_KW_RE = /^(?:goto|break|continue|case|default)\b/;
 const POST_DCE_ATOMIC_RE = /\b__atomic_[A-Za-z0-9_]*\s*\(/;
 const POST_DCE_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^=][\s\S]*);\s*$/;
 
-function postDceIsWordChar(ch) {
-  const c = ch.charCodeAt(0);
-  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
-}
-
 function postDceIsIdentStart(ch) {
   const c = ch.charCodeAt(0);
   return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
@@ -3916,7 +3911,7 @@ function eliminatePostTidyDeadStores(body, activeParams, postDecls, overBudgetSt
         }
         if (j < c.length && postDceIsIdentStart(c[j])) {
           const s = j++;
-          while (j < c.length && postDceIsWordChar(c[j])) j++;
+          while (j < c.length && isIdentCharCode(c.charCodeAt(j))) j++;
           let after = j;
           while (after < c.length && (c[after] === ' ' || c[after] === '\t')) after++;
           if (hadLp) {

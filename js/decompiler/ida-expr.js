@@ -16,6 +16,7 @@
  * it is then treated as "used in an unknown way".
  */
 
+import { containsIdentToken as hasIdent, isIdentCharCode } from './ida-style-lex.js';
 import { knownCallSignature } from './call-prototypes.js';
 import {
   parseTypeWasm,
@@ -125,24 +126,6 @@ const HEXLIT_RE = /^__hexlit\d+__$/;
 const FN_PTR_TYPE_RE = /\(\s*\*\s*\)\s*\(/;
 const FN_PTR_RET_RE = /^(.+?)\s*\(\s*\*\s*\)\s*\(/;
 const ARRAY_DECL_RE = /^((?:unsigned |signed )?[A-Za-z_][A-Za-z0-9_ ]*?)\s+([A-Za-z_][A-Za-z0-9_]*)\[\d+\](?:\s*=\s*\{[^}]*\})?;$/;
-
-function isIdentChar(ch) {
-  const c = ch.charCodeAt(0);
-  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
-}
-
-function hasIdent(code, name) {
-  const nlen = name.length;
-  let idx = code.indexOf(name);
-  while (idx !== -1) {
-    const preOk = idx === 0 || !isIdentChar(code[idx - 1]);
-    const postIdx = idx + nlen;
-    const postOk = postIdx >= code.length || !isIdentChar(code[postIdx]);
-    if (preOk && postOk) return true;
-    idx = code.indexOf(name, idx + 1);
-  }
-  return false;
-}
 
 /** Type from its spelling: `unsigned int`, `_DWORD *`, `char`. */
 export function parseType(text) {
@@ -601,9 +584,9 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     let hit = false;
     let idx = code.indexOf(name);
     while (idx !== -1) {
-      const preOk = idx === 0 || !isIdentChar(code[idx - 1]);
+      const preOk = idx === 0 || !isIdentCharCode(code.charCodeAt(idx - 1));
       const postIdx = idx + nlen;
-      const postOk = postIdx >= code.length || !isIdentChar(code[postIdx]);
+      const postOk = postIdx >= code.length || !isIdentCharCode(code.charCodeAt(postIdx));
       if (preOk && postOk) {
         hit = true;
         const before = code.slice(0, idx);

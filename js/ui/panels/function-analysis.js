@@ -1,3 +1,4 @@
+import { capturePanelBinary } from './binary-snapshot.js';
 import { Sheet, el, button, list, tapRow, toast, alertDialog, userError, noteBox, codeBlock } from '../../ui.js';
 import { statusNotice } from '../primitives.js';
 import { addrHex, sizeText } from '../../format.js';
@@ -382,9 +383,7 @@ function renderHighlightedPseudocode(pseudocode, highlightLines) {
 export function showFunctions(app) {
   const region = app.store.get('currentRegion');
   if (!region) { toast(pick('先にファイルを開いてください。', 'Open a file first.')); return; }
-  const initialGen = app?.backend?.gen;
-  const initialFile = app?.store?.get?.('fileInfo');
-  const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile;
+  const { isCurrentBinary } = capturePanelBinary(app);
   let sequence = 0;
   let controller = null;
   let debounceTimer = 0;
@@ -537,9 +536,7 @@ export function showFunctionSummary(app, row, options = {}) {
   const status = el('div', 'hint', pick('同じ解析スナップショットから要約を作っています…', 'Building summary from the current analysis snapshot…'));
   sheet.body.append(status);
 
-  const initialGen = app?.backend?.gen;
-  const initialFile = app?.store?.get?.('fileInfo');
-  const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile;
+  const { isCurrentBinary } = capturePanelBinary(app);
   void (async () => {
     try {
       const bundle = await analysisBundle(app, BigInt(address), { signal:controller.signal });

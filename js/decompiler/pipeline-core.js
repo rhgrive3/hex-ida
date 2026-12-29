@@ -32,7 +32,7 @@ import { recoverFunctionPrototype } from './types/prototype.js';
 import { recoverAggregateLayouts } from './types/layout.js';
 import { PassManager } from './passes/manager.js';
 import { valueDependsOnAny } from './value-dependency.js';
-import { MAX_EXPRESSION_CONSUMER_WITNESSES } from './phase8/contract.js';
+import { MAX_EXPRESSION_CONSUMER_WITNESSES, capHistoryLimit as cap } from './phase8/contract.js';
 export { MAX_EXPRESSION_CONSUMER_WITNESSES } from './phase8/contract.js';
 import { mayAliasProvenance } from '../ir.js';
 import { applyDecompilerProfile, resolveDecompilerProfile, DECOMPILER_PROFILES } from './profiles.js';
@@ -156,7 +156,6 @@ function currentBuildHistory(records) {
 }
 function consumerObservationBudget(state) {
   const requested = state.opts?.renderProvenanceBindingBudget;
-  const cap = (value, maximum) => Number.isSafeInteger(value) && value >= 0 ? Math.min(value, maximum) : maximum;
   return state.expressionBindingBudget ??= {
     consumers:cap(requested?.maxConsumers, 4096), edges:cap(requested?.maxEdges, PROJECTION_LIMITS.edges * 4),
     reasons:new Set(),
@@ -3309,7 +3308,6 @@ function beginConditionalRegionCopy(result, state) {
     const original = readSemanticConditionalRegions(result);
     if (original?.completeness !== 'complete' || result.ir !== state.ir) return null;
     const requested = state.opts?.phase8RegionCarrierBudget;
-    const cap = (value, maximum) => Number.isSafeInteger(value) && value >= 0 ? Math.min(value, maximum) : maximum;
     const limits = { regions:cap(requested?.maxRegions, 256), nodes:cap(requested?.maxNodes, 10000),
       references:cap(requested?.maxReferences, 40000), edges:cap(requested?.maxEdges, PROJECTION_LIMITS.edges) };
     if (original.regions.length > limits.regions || result.lines.length > limits.nodes || !limits.edges) return null;

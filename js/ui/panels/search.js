@@ -1,3 +1,4 @@
+import { capturePanelBinary } from './binary-snapshot.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
 import { Sheet, el, button, list, tapRow, toast, alertDialog, userError } from '../../ui.js';
 import { addrText, parseAddress, parseHexPattern } from '../../format.js';
@@ -514,11 +515,7 @@ export function showSearch(app, opts = {}) {
     ? app.v6Workbench.getVirtualTree()
     : null;
   if (!region && !app.symbols && !app.fields && !app.stringIndex && !virtualTree) return;
-  const initialGen = app?.backend?.gen;
-  const initialFile = app?.store?.get?.('fileInfo');
-  // R2-G-07: a matching filename cannot authorize a late result for
-  // another binary. Regression: tests/audit-track-r2-05-ui-panels.test.mjs.
-  const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile;
+  const { isCurrentBinary } = capturePanelBinary(app);
   const runs = createSearchRunLifecycle();
   // #9993: stopping a later page must report the results already retained.
   let currentMatchCount = 0;

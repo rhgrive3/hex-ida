@@ -943,6 +943,16 @@ export function lossyTypeWitness(value, path = '', seen = null, out = null, dept
   return path === '' ? (out && out.length ? out : null) : (out ?? []);
 }
 
+// Preserve the two existing wire formats: stored digests use a named
+// record, while identity comparisons use a serialized pair.
+export function typedValueDigest(value) {
+  return stableDigest({ value, typed: lossyTypeWitness(value) });
+}
+
+export function typedValueKey(value) {
+  return stableStringify([value, lossyTypeWitness(value)]);
+}
+
 // #1283: the canonical form alone can collapse e.g. 1n and '1'.
 // See tests/phase10/identity/entity-id-type-preservation.test.mjs.
 export function sameIdentityData(a, b) {

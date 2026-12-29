@@ -4,13 +4,12 @@
  */
 import { assertCompetitiveProtocol, normalizeCompetitiveMeasurement } from './competitive-protocol.js';
 import { snapshotContractData, recordFields, exactInteger, exactString, sha256Text, contractFail } from '../../core/identity/structured.js';
-import { stableDigest, stableStringify, lossyTypeWitness, deepFreeze } from '../../core/identity/index.js';
+import { stableStringify, deepFreeze, typedValueDigest as digest } from '../../core/identity/index.js';
 import { assertScopedAnalysisWork, ScopedAnalysisWork, workStopStatus } from '../../core/budgets/scoped-work.js';
 
 export const ASTRA_TRIAL_MODES = Object.freeze(['T0', 'T1', 'T2', 'T3']);
 const TRACKS = { T0: 'scripted-substrate', T1: 'native-best', T2: 'knowledge-equalized', T3: 'native-best' };
 const PLANS = new WeakSet(), RESULTS = new WeakSet(), MAX_TRIALS = 4096;
-const digest = value => stableDigest({ value, typed: lossyTypeWitness(value) });
 const bytes = value => new TextEncoder().encode(stableStringify(value)).length;
 function resources(raw) {
   const defaults = { deadlineMs: 10000, maximumSteps: 64, toolCalls: 128, modelTokens: 131072,

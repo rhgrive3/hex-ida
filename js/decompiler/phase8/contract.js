@@ -52,6 +52,11 @@ export function transactionAborted(budget) {
   return budget != null && passAborted(budget);
 }
 
+// History retention has a hard ceiling even when a caller requests more.
+export function capHistoryLimit(value, maximum) {
+  return Number.isSafeInteger(value) && value >= 0 ? Math.min(value, maximum) : maximum;
+}
+
 export function passLimits(defaults, budget) {
   return Object.fromEntries(Object.entries(defaults).map(([k, def]) => {
     const v = budget?.limits?.[k];

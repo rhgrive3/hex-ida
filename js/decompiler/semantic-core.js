@@ -6,6 +6,7 @@
  * gotos rather than manufacturing source structure.
  */
 
+import { capHistoryLimit as historyCap } from './phase8/contract.js';
 import { irFor, readModifyWrite, OP, VK, MK, COND, inverseCondition, mayAliasProvenance } from '../ir.js';
 import { abiAdapterForIr } from '../ir-core.js';
 import { analyzeGraph } from '../controlflow.js';
@@ -248,7 +249,6 @@ export const INITIAL_CONTROL_RENDER_FORMS = Object.freeze([
   'residual-branch-goto', 'switch-header', 'switch-case-goto', 'switch-default-goto', 'one-sided-if', 'if-else',
   'residual-conditional-goto', 'residual-false-goto', 'cfg-label', 'cfg-conditional-goto', 'cfg-false-goto', 'cfg-branch-goto',
 ]);
-const historyCap = (value, maximum) => Number.isSafeInteger(value) && value >= 0 ? Math.min(value, maximum) : maximum;
 
 export function readSemanticStatementLineHistory(line, ir) {
   const entry = statementRenderLines.get(line);
@@ -258,6 +258,20 @@ export function readSemanticStatementLineHistory(line, ir) {
 export function readSemanticStatementRenderHistory(result) {
   const entry = statementRenderHistories.get(result);
   return entry && entry.ir === result.ir && entry.disposition === result.semanticStatementRenderHistory ? entry : null;
+}
+
+// Each captured history must have its own cache key within a validation batch.
+function renderHistoryValidator(ctx, rawIsCurrent) {
+  const token = {};
+  return { isCurrent() {
+    const batch = ctx.validationBatch;
+    if (!batch) return rawIsCurrent();
+    const known = batch.known(token, null);
+    if (known !== undefined) return known;
+    const current = rawIsCurrent();
+    batch.remember(token, null, current, rawIsCurrent);
+    return current;
+  } };
 }
 
 function beginStatementRenderHistory(ctx) {
@@ -287,16 +301,7 @@ function beginStatementRenderHistory(ctx) {
     const rawIsCurrent = () => sameData(ctx.model, 'calls', callsDescriptor) && sameData(ctx.ir, 'args', argsDescriptor)
       && (args == null || Object.getPrototypeOf(args) === Map.prototype && !Reflect.ownKeys(args).length && size.call(args) === bindings.length
         && bindings.every(([key, value]) => Map.prototype.has.call(args, key) && Map.prototype.get.call(args, key) === value)) && observation.matches();
-    const token = {};
-    history.canonical = { isCurrent:() => {
-      const batch = ctx.validationBatch;
-      if (!batch) return rawIsCurrent();
-      const known = batch.known(token, null);
-      if (known !== undefined) return known;
-      const current = rawIsCurrent();
-      batch.remember(token, null, current, rawIsCurrent);
-      return current;
-    } };
+    history.canonical = renderHistoryValidator(ctx, rawIsCurrent);
   } catch { history.edges = 0; }
 }
 
@@ -360,16 +365,7 @@ function beginControlRenderHistory(ctx) {
         const now = ownDataEntries(loop, 16);
         return now.length === fields.length && fields.every(([name, value], index) => now[index][0] === name && now[index][1] === value);
       }) && sets.matches() && post.matches() && data.matches(); } catch { return false; } };
-    const token = {};
-    history.canonical = { isCurrent:() => {
-      const batch = ctx.validationBatch;
-      if (!batch) return rawIsCurrent();
-      const known = batch.known(token, null);
-      if (known !== undefined) return known;
-      const current = rawIsCurrent();
-      batch.remember(token, null, current, rawIsCurrent);
-      return current;
-    } };
+    history.canonical = renderHistoryValidator(ctx, rawIsCurrent);
   } catch { history.edges = 0; }
 }
 

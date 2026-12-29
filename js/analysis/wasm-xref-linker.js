@@ -134,7 +134,7 @@ const CONST_KIND_TAG_ID = [0, TAG_ID_CONST_F32_REF, TAG_ID_CONST_F64_REF, TAG_ID
 const TAG_ORDER_VTABLE_MEMBER_CXX = (TAG_ID_VTABLE_MEMBER << 3) | TAG_ID_CXX_METHOD;
 const TAG_ORDER_VTABLE_REF_CXX = (TAG_ID_VTABLE_REF << 3) | TAG_ID_CXX_METHOD;
 
-function toBigIntOrNull(value) {
+export function toBigIntOrNull(value) {
   if (typeof value === 'bigint') return value;
   if (typeof value === 'number') {
     return Number.isSafeInteger(value) ? BigInt(value) : null;

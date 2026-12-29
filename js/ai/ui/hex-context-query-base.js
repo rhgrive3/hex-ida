@@ -1,3 +1,4 @@
+import { safeCount as exactPageTotal } from '../tools/paging/count.js';
 import { isPlainRecord as isPlainObject } from '../plain-record.js';
 import { normalizeOptions, toBigInt, queryCompleteness, queryReason, isStale, abortIfNeeded } from './hex-context-utils.js';
 import { arm64DisplayOptions } from '../../decompile.js';
@@ -96,10 +97,6 @@ export async function analyzeModelAt(app, address, end = null, options = {}) {
   const queryOpts = parsedEnd != null && opts.end == null ? { ...opts, end:parsedEnd } : opts;
   const { model } = await queryFunction(app, address, queryOpts);
   return model;
-}
-
-function exactPageTotal(value) {
-  return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
 function copyWithMetadata(result, key = 'results') {

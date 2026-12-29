@@ -1,4 +1,4 @@
-import { proposalBytes } from './proposal-bytes.js';
+import { proposalBytes, proposalTarget } from './proposal-values.js';
 import { AIError } from './schema.js';
 import { jsonSafe } from './validation.js';
 import { stableDigest } from '../core/identity/index.js';
@@ -565,8 +565,6 @@ function proposalSnapshot(proposal) {
     bindingRevision: authority.bindingRevision,
   };
 }
-
-function proposalTarget(target) { return target && typeof target === 'object' ? { ...target } : { address: target }; }
 
 function proposalExecutionView(proposal) {
   const payload = EXECUTION_PAYLOADS.get(proposal);

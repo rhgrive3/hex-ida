@@ -2,7 +2,7 @@
  * Architecture-independent C++ Vtable / RTTI scanner (WASM-accelerated with
  * identical chunked JS fallback and strict-overlap interval merge).
  */
-import { toU8 } from './common/scanner-input.js';
+import { resolveRelative32Va, toU8, U64_MAX } from './common/scanner-input.js';
 import { autoMerge, VTABLE } from './auto-scan-merge.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { isRetiredEngine, withScannerScratch } from '../core/wasm-scratch.js';
@@ -17,7 +17,6 @@ const MAX_BISECT_DEPTH = 12;
 const SAFE_MAX_OUT = 262144;
 const DEFAULT_MAX_OUT = 65536;
 const PAC_MASK_48 = 0x0000ffffffffffffn;
-const U64_MAX = 0xffffffffffffffffn;
 const TARGET_MASK_36 = 0xfffffffffn;
 
 function encodingFromFlags(flags) {
@@ -76,21 +75,6 @@ function decodeChainedOffset64Js(raw, imageBase) {
   if (target === 0n) return null;
   if (target > U64_MAX - imageBase) return null;
   return imageBase + target;
-}
-
-function resolveRelative32VaJs(dataVa, off, disp) {
-  if (disp === 0) return null;
-  const uoff = BigInt(off);
-  if (uoff > U64_MAX - dataVa) return null;
-  const slotVa = dataVa + uoff;
-  if (disp < 0) {
-    const mag = BigInt(-disp);
-    if (mag > slotVa) return null;
-    return slotVa - mag;
-  }
-  const pos = BigInt(disp);
-  if (pos > U64_MAX - slotVa) return null;
-  return slotVa + pos;
 }
 
 function scanChunkJs(
@@ -303,7 +287,7 @@ function scanChunkJs(
 
     while (off <= lastStart && out.length < chunkMaxOut) {
       const disp0 = dv.getInt32(off, true);
-      const va0 = resolveRelative32VaJs(chunkDataVa, off, disp0);
+      const va0 = resolveRelative32Va(chunkDataVa, off, disp0);
       if (va0 === null || !isCode(va0)) {
         off += 4;
         continue;
@@ -315,7 +299,7 @@ function scanChunkJs(
       if (off >= 8) {
         const offTop = dv.getInt32(off - 8, true);
         const rttiDisp = dv.getInt32(off - 4, true);
-        const candRtti = resolveRelative32VaJs(chunkDataVa, off - 4, rttiDisp);
+        const candRtti = resolveRelative32Va(chunkDataVa, off - 4, rttiDisp);
         const topOk = offTop >= -0x100000 && offTop <= 0;
         const rttiOk = candRtti !== null
           && candRtti !== 0n
@@ -333,7 +317,7 @@ function scanChunkJs(
 
       while (runEnd <= lastSlot) {
         const dispI = dv.getInt32(runEnd, true);
-        const vaI = resolveRelative32VaJs(chunkDataVa, runEnd, dispI);
+        const vaI = resolveRelative32Va(chunkDataVa, runEnd, dispI);
         if (vaI !== null && isCode(vaI)) {
           entryCount += 1;
           runEnd += 4;
@@ -341,7 +325,7 @@ function scanChunkJs(
         }
         if (hasRtti && dispI === 0 && runEnd + 4 <= lastSlot) {
           const dispNext = dv.getInt32(runEnd + 4, true);
-          const vaNext = resolveRelative32VaJs(chunkDataVa, runEnd + 4, dispNext);
+          const vaNext = resolveRelative32Va(chunkDataVa, runEnd + 4, dispNext);
           if (vaNext !== null && isCode(vaNext)) {
             entryCount += 1;
             runEnd += 4;

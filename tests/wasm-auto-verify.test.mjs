@@ -785,3 +785,14 @@ test('REG-VERIFY-COLUMNS never decodes an old layout after a successful native c
   assert.throws(()=>verifyAutoRows(base,rows('ret'),32),{code:'AUTO_WASM_REQUIRED'});
   assert.equal(calls,1);
 });
+
+test('field verifier and Pinpoint use one fallback shape with independent result objects', async () => {
+  const { makeFailClosedResult } = await import('../js/pinpoint/verify-adapter.js');
+  const { makeUnavailableFieldVerifyResult } = await import('../js/analysis/wasm-suite.js');
+  assert.equal(makeFailClosedResult, makeUnavailableFieldVerifyResult);
+  const first = makeFailClosedResult();
+  assert.equal(first.reason, 'wasm-unavailable');
+  first.verified = true;
+  assert.equal(makeFailClosedResult().verified, false);
+  assert.equal(makeFailClosedResult('cancelled').reason, 'cancelled');
+});

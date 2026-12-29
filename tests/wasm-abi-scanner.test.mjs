@@ -294,3 +294,14 @@ test('#10241 scanner input views preserve byte offsets and reject plain arrays',
   assert.equal(toU8([1, 2]), null);
   assert.equal(toU8({ buffer: bytes.buffer }), null);
 });
+
+test('relative scanner addresses reject null displacement and unsigned 64-bit overflow', async () => {
+  const { resolveRelative32Va } = await import('../js/analysis/common/scanner-input.js');
+  const max = (1n << 64n) - 1n;
+  assert.equal(resolveRelative32Va(7n, 1, 0), null);
+  assert.equal(resolveRelative32Va(7n, 1, -8), 0n);
+  assert.equal(resolveRelative32Va(7n, 1, -9), null);
+  assert.equal(resolveRelative32Va(max - 2n, 1, 1), max);
+  assert.equal(resolveRelative32Va(max - 2n, 1, 2), null);
+  assert.equal(resolveRelative32Va(max, 1, -1), null);
+});

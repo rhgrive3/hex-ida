@@ -9,12 +9,11 @@ import { createEscapeRecord, ESCAPE_ANALYZER_VERSION } from '../summary/escape.j
 import { assertCanonicalQueryProjection } from '../query/semantic/projection.js';
 import { assertWorldScope, assertAssumptionSet } from '../../core/identity/world.js';
 import { assertScopedAnalysisWork } from '../../core/budgets/scoped-work.js';
-import { createEntityId, deepFreeze, stableStringify, stableDigest, lossyTypeWitness, sameIdentityData } from '../../core/identity/index.js';
+import { createEntityId, deepFreeze, stableStringify, sameIdentityData, typedValueDigest as digest } from '../../core/identity/index.js';
 import { snapshotContractData, recordFields, exactString, exactInteger, stringSet, unsignedAddress, contractFail } from '../../core/identity/structured.js';
 
 export const SCOPED_OBJC_BLOCK_VERSION = '1.0.0';
 export const SCOPED_OBJC_BLOCK_SCHEMA = 'scoped-objc-block-capture-view/v1';
-const digest = (value) => stableDigest({ value, typed: lossyTypeWitness(value) });
 const PREFIX = new Map([[0, 8], [8, 4], [12, 4], [16, 8], [24, 8]]);
 
 function sourceField(raw, projection) {

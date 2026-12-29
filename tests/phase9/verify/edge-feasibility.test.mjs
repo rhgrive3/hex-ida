@@ -193,3 +193,16 @@ test('edge feasibility: handles timeout and cancellation safely', async () => {
   assert.ok(!res.proofStatement.includes('PROVED'));
   assert.ok(!res.proofStatement.includes('FEASIBLE'));
 });
+
+test('shared symbol identity distinguishes argument position, register and sort', async () => {
+  const { symbolIdentityKey } = await import('../../../js/symbolic/verify/symbol-identity.js');
+  const { EXPR_KIND } = await import('../../../js/symbolic/expr/kinds.js');
+  const argument = { kind: EXPR_KIND.FRESH_SYMBOL, name: 'n', sort: bvSort(32), meta: { source: 'argument', reg: 'r0', argIndex: 0 } };
+  const key = symbolIdentityKey(argument);
+  assert.equal(symbolIdentityKey({ ...argument }), key);
+  assert.notEqual(symbolIdentityKey({ ...argument, sort: bvSort(64) }), key);
+  assert.notEqual(symbolIdentityKey({ ...argument, meta: { ...argument.meta, reg: 'r1' } }), key);
+  assert.notEqual(symbolIdentityKey({ ...argument, meta: { ...argument.meta, argIndex: 1 } }), key);
+  assert.notEqual(symbolIdentityKey({ ...argument, meta: {} }), key);
+  assert.equal(symbolIdentityKey(createBv(32, 0n)), null);
+});

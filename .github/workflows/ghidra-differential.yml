@@ -49,6 +49,7 @@ on:
       - 'js/core/artifacts/dependencies.js'
       - 'js/core/bridge-hexsig.js'
       - 'js/core/bridge-swift.js'
+      - 'js/core/byte-view.js'
       - 'js/core/evidence/record-coverage.js'
       - 'js/core/hex-engine-bridge.js'
       - 'js/core/hex-engine-wasm.js'
