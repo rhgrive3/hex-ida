@@ -148,6 +148,10 @@ uint64_t wide(const U* p) { return p[0] | (uint64_t(p[1])<<32); }
 // JS gathers those bytes only. Pass 1 classifies and increments the counters.
 extern "C" HEX_WASM_EXPORT("hex_auto_tiny")
 HexStatus hex_auto_tiny(U* buf,U bytes,U n,U limit,U length,uint64_t base,U pass) {
+  if (pass == 7 || pass == 8) {
+    if (!valid(buf,bytes)) return HEX_ERR_INVALID_ARG;
+    return hex::condition_flow::deep_batch(buf,bytes,n,limit,length,base,pass);
+  }
   if (pass == 5 || pass == 6) {
     if (!valid(buf,bytes)) return HEX_ERR_INVALID_ARG;
     return hex::condition_flow::batch(buf,bytes,n,limit,length,pass);
