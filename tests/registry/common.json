@@ -1361,6 +1361,14 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/phone-status.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
       "path": "tests/ui/inferred-names.browser.mjs",
       "runner": "node-script",
       "lane": "browser",

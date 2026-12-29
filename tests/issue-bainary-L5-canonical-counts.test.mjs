@@ -381,3 +381,85 @@ test('REG-SIDEBAR-FIRST-HIT: a pending filter gets the first symbols without the
     else globalThis.ResizeObserver = originalObserver;
   }
 });
+
+test('REG-COUNT-GROWING: a total that indexing can still raise says so, and the finished one does not', async () => {
+  const { functionBreakdown } = await import('../js/ui/canonical-counts.js');
+  const ja = value => value;
+  const en = (_, value) => value;
+  const staged = { status: 'running', stages: { names: { status: 'done' }, callgraph: { status: 'running' } } };
+  const app = { symbols: { functionCount: 153492 }, getAutoAnalysisState: () => ({ staged }) };
+  assert.equal(functionBreakdown(app, null, ja), '関数 153,492（増加中） · 索引作成中…');
+  assert.equal(functionBreakdown(app, null, en), 'Functions 153,492 (still growing) · Indexing…');
+  staged.status = staged.stages.callgraph.status = 'done';
+  app.symbols.functionCount = 174698;
+  assert.equal(functionBreakdown(app, null, ja), '関数 174,698');
+});
+
+test('REG-INDEX-RESULT-COUNT: a count names its search and admits a floor', async () => {
+  const { resultCountText } = await import('../js/ui/canonical-counts.js');
+  const ja = value => value;
+  const en = (_, value) => value;
+  assert.equal(resultCountText(142505, ja), '142,505 件');
+  assert.equal(resultCountText(1234, ja, { query: 'Layer' }), '「Layer」に一致 1,234 件');
+  assert.equal(resultCountText(1234, ja, { query: 'Layer', atLeast: true }), '「Layer」に一致 1,234 件以上');
+  assert.equal(resultCountText(1, en, { query: 'Layer' }), '1 match for “Layer”');
+  assert.equal(resultCountText(9000, en, { atLeast: true }), 'at least 9,000 items');
+  assert.ok(resultCountText(2, ja, { query: 'x'.repeat(200) }).length < 50);
+});
+
+test('REG-SIDEBAR-BLANK: the function list body is never empty while it waits, fails or finds nothing', async () => {
+  const { createFunctionSidebar } = await import('../js/ui/function-sidebar.js');
+  const originalObserver = globalThis.ResizeObserver;
+  let resize, sidebar;
+  globalThis.ResizeObserver = class { constructor(callback) { resize = callback; } observe() {} disconnect() {} };
+  const settle = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
+  let busy = false;
+  let answer;
+  const make = () => {
+    sidebar?.destroy();
+    sidebar = createFunctionSidebar({ app: makeSyntheticApp(), text: (_, en) => en, currentFunction: () => null, isBusy: () => busy,
+      labelOf: row => row.name, open() {}, mount() {}, query: () => new Promise((resolve, reject) => { answer = { resolve, reject }; }) });
+    sidebar.root.offsetWidth = 208;
+    sidebar.root.querySelector('input').value = '';
+    return sidebar.root.querySelector('.ui-function-list-body');
+  };
+  try {
+    let body = make();
+    assert.equal(body.textContent, 'Loading functions…', 'before the first layout');
+    sidebar.setVisible(true);
+    resize();
+    await settle();
+    assert.equal(body.textContent, 'Loading functions…', 'the library index of a large file takes seconds');
+    answer.resolve([]);
+    await settle();
+    assert.equal(body.textContent, 'No functions were found');
+    sidebar.reset();
+    assert.equal(body.textContent, 'Loading functions…', 'another file');
+
+    busy = true;
+    body = make();
+    assert.equal(body.textContent, 'Finding functions…');
+    busy = false;
+
+    // An abort of the shared library index is not this list being replaced.
+    body = make();
+    sidebar.setVisible(true);
+    resize();
+    await settle();
+    answer.reject(Object.assign(new Error('replaced'), { name: 'AbortError' }));
+    await settle();
+    assert.match(body.textContent, /Could not list functions/);
+    assert.ok(body.querySelector('button'), 'a way to try again');
+    body = make();
+    sidebar.setVisible(true);
+    resize();
+    await settle();
+    answer.resolve(Object.assign([], { hiddenCount: 12 }));
+    await settle();
+    assert.equal(body.textContent, 'Only library functions were found');
+  } finally {
+    sidebar?.destroy();
+    if (originalObserver === undefined) delete globalThis.ResizeObserver;
+    else globalThis.ResizeObserver = originalObserver;
+  }
+});
