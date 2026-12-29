@@ -429,7 +429,7 @@ function vendorOfCandidate(c, getVendor) {
     if (v) return v;
   }
   for (const s of c.strings || []) {
-    const v = vendorInText(s.text, true);
+    const v = vendorInText(s.text, { ranking:true });
     if (v) return { ...v, where: 'string', text: s.text };
   }
   return null;
@@ -735,7 +735,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   const getVendor = (name) => {
     let v = vendorCache.get(name);
     if (v === undefined) {
-      v = vendorOf(classFromSymbol(name) || name, vendors, true) || null;
+      v = vendorOf(classFromSymbol(name) || name, vendors, { ranking:true }) || null;
       vendorCache.set(name, v);
     }
     return v;
@@ -1659,13 +1659,10 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       const name = prior?.name ?? symbolNameAt(detail.addr);
       const owner = normalizedClassOwners?.get(detail.addr)?.primaryOwner ?? null;
       if (peripheral(prior ?? { name, classOwner:owner, reasons:[] }) || taintedName(name, detail.addr)) continue;
-      // #10241 (tests/wasm-query-rank.test.mjs): a 20-point value form
-      // remains semantic. Mirror IncreaseShape in auto_rank_score.cpp.
-      const corroborates = prior && prior.score > 0;
+      if (prior && prior.score > 0) continue;
       const c = candidate(detail.addr, detail.site);
-      if (!corroborates) c.structuralOnly = true;
-      const points = detail.identityKnown ? 8 : 4;
-      addReason(c, 'increase-shape', corroborates ? points / 2 : points, detail);
+      c.structuralOnly = true;
+      addReason(c, 'increase-shape', detail.identityKnown ? 8 : 4, detail);
     }
   }
 

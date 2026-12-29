@@ -11,6 +11,7 @@
  */
 import { capturePanelSliceIndex } from './ui/panels/binary-snapshot.js';
 import { icon } from './ui/icons.js';
+import { observeNavigationAnalysis } from './ui/function-analysis-presentation.js';
 import { recordFallback } from './core/wasm-telemetry.js';
 import { lruGet, lruSet } from './cache/lru.js';
 import { attachTouchLongPress } from './ui/primitives.js';
@@ -938,7 +939,7 @@ function showXrefsLegacy(app, target) {
           app.viewer.mark(r.row);
           app.viewer.select(r.row, false);
           // 関数境界が不明な参照だけ、従来どおり現在地から解析する。
-          app.analyzeFunctionAt(app.viewer.rowAddress(r.row));
+          observeNavigationAnalysis(app.analyzeFunctionAt(app.viewer.rowAddress(r.row)));
         },
       }));
     }
@@ -4725,7 +4726,7 @@ export function showCandidateWhy(app, cand, goal) {
         onTap: () => {
           sheet.close();
           app.goToAddress(s.site, { announce: true });
-          app.analyzeFunctionAt(s.site);
+          observeNavigationAnalysis(app.analyzeFunctionAt(s.site));
         },
       }));
     }

@@ -291,7 +291,9 @@ function buildPrefilter(patterns, forText) {
   };
 }
 
-const VENDOR_PATTERNS = RANK_PATTERNS.filter(pattern => pattern !== CXX_STDLIB);
+// #10244 (vendors-cpp-libs, wasm-auto-rank): std::vector is relevant
+// to ranking noise but is not a third-party SDK or a training example.
+const VENDOR_PATTERNS = RANK_PATTERNS.filter(p => p.kind !== 'stdlib');
 const NAME_PREFILTER = buildPrefilter(RANK_PATTERNS, false);
 const TEXT_PREFILTER = buildPrefilter(RANK_PATTERNS, true);
 
@@ -329,8 +331,7 @@ function matchPattern(name, opts) {
   const forText = !!(opts && opts.forText);
   const pf = forText ? TEXT_PREFILTER : NAME_PREFILTER;
   if (pf && !(pf.ci && pf.ci.test(s)) && !(pf.cs && pf.cs.test(s))) return null;
-  const patterns = opts?.forRanking === true ? RANK_PATTERNS : VENDOR_PATTERNS;
-  for (const p of patterns) {
+  for (const p of opts?.ranking ? RANK_PATTERNS : VENDOR_PATTERNS) {
     const rx = forText && p.textRe ? p.textRe : p.re;
     if (rx.test(s)) return { vendor: p.vendor, kind: p.kind, via: 'name' };
   }
@@ -554,8 +555,8 @@ export function classFromSymbol(name) {
  * 当てるのは第 1 段階（誰が見ても分かる名前）だけ。接頭辞での推測はここではしない
  * ——「文字列の中にたまたま `IS` が入っていた」で SDK 扱いされては困るため。
  */
-export function vendorInText(text, forRanking = false) {
-  const direct = matchPattern(text, { forText: true, forRanking });
+export function vendorInText(text, { ranking = false } = {}) {
+  const direct = matchPattern(text, { forText: true, ranking });
   return direct ? Object.assign({ confidence: 'high' }, direct) : null;
 }
 
@@ -661,10 +662,11 @@ const LEARNED = new WeakMap();
 
 /** クラス表（FieldIndex）から、学習済みの見分け方を取る。表が無ければ null。 */
 const AUTO_LEARNED = new WeakMap();
+export function rankVendorBatch(names, learned, mode = 5) {
+  return vendorBatch(names, learned, mode, RANK_PATTERNS, VENDOR_PREFIXES);
+}
 export function autoVendorBatch(names, learned, mode = 5) {
-  // Modes 6 and 7 are the text and symbol lookups in auto-rank-run.
-  const patterns = mode === 6 || mode === 7 ? RANK_PATTERNS : VENDOR_PATTERNS;
-  return vendorBatch(names, learned, mode, patterns, VENDOR_PREFIXES);
+  return vendorBatch(names, learned, mode, VENDOR_PATTERNS, VENDOR_PREFIXES);
 }
 // REG-STARTER-NAMES (tests/v6-beginner-auto-guide.test.mjs). The classes in
 // this function list that belong to a bundled SDK. The class table is only
@@ -713,10 +715,10 @@ export function vendorsOf(fields, { autoWasm = false } = {}) {
  * @param {string} className
  * @param {object} [learned] learnVendors の結果（あると精度が上がる）
  */
-export function vendorOf(className, learned, forRanking = false) {
+export function vendorOf(className, learned, { ranking = false } = {}) {
   if (typeof className !== 'string' || !className) return null;
   const name = className;
-  const direct = matchPattern(name, { forRanking });
+  const direct = matchPattern(name, { ranking });
   if (direct) return Object.assign({ confidence: 'high' }, direct);
   if (learned) {
     const mod = swiftModuleOf(name);

@@ -378,7 +378,7 @@ export function autoFieldCandidates(goal, fields, lookup, categoryEntries, categ
     for (let ci=begin;ci<end;++ci) {
       const cls=classes[ci], name=names[ci];
       words[2*(ci-begin)+1]=memberSource(cls.source) | +(!!cls.classIdentity && cls.classIdentity.kind!=='named')<<6 |
-        encodeVendor(cache.get(name))<<8 | category(categoriesByClass[order[ci]]?.category)<<12 | +!!lookup.text(name)<<23;
+        encodeVendor(cache.get(name), flags)<<8 | category(categoriesByClass[order[ci]]?.category)<<12 | +!!lookup.text(name)<<23;
     }
     // REG-FIELD-LINKS. Empty vocabulary triples do not cross the bridge.
     // The engine expands into the existing allocation, then compacts hits.

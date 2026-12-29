@@ -131,6 +131,9 @@ inline void decode_row(Row& r, uint32_t word, const DecInsn& d) {
   if (hex_arm64_memory_access(word, &mem)) {
     if (mem.prefetch) return;
     if (mem.rmw) {
+      // #10244: CASP replaces two registers. This projection cannot encode
+      // all its inputs. Invalidate provenance (wasm-auto-verify.test.mjs).
+      if (mem.pair) { r.flags |= Unknown; return; }
       r.base = mem.base;
       r.size = mem.size;
       r.bits = mem.size ? mem.size * 8u : 0u;

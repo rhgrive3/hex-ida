@@ -463,6 +463,7 @@ HexStatus hex_auto_field_use(uint32_t* buf, uint32_t bytes, uint32_t n, uint32_t
       bytes/4<5*(n+count)+8) return HEX_ERR_INVALID_ARG;
   auto* out=buf+4*(n+count);
   __builtin_memset(out,0,8*sizeof(uint32_t));
+  uint32_t hits=0;
   for (uint32_t i=0;i<n;++i) {
     auto* p=buf+4*i;
     const auto f=p[2];
@@ -470,12 +471,15 @@ HexStatus hex_auto_field_use(uint32_t* buf, uint32_t bytes, uint32_t n, uint32_t
     if (wide(p)!=offset) { ++out[3]; continue; }
     if (f&Self) out[2]=1;
     if (f&Load) ++out[0];
-    else ++out[1];
+    if (f&Store) ++out[1];
     if (n<=limit && f&Getter) out[4]=1;
     if (n<=limit && f&Store) out[5]=1;
     if (n<=limit && f&SetterArg) out[6]=1;
-    out[7+out[0]+out[1]]=i;
+    out[8+hits++]=i;
   }
+  // #10244: LDADD is one site and two accesses. Keep Self in bit zero
+  // and the distinct row count above it (wasm-auto-verify.test.mjs).
+  out[2]|=hits<<1;
   if (out[0] && out[1]) {
     for (uint32_t i=0;i<count;++i) {
       const auto* p=buf+4*(n+i);

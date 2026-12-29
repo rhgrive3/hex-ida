@@ -457,3 +457,19 @@ test('REG-QUALITY-TRAP: recovered string scan traps are visible and fail engine 
   assert.equal(s.enginePathFailures, 1);
   assert.equal(evaluateQualityThresholds(s, { ...thresholds, minRuns: 1 }).checks.crashRate.pass, false);
 });
+
+test('#10239 worker message handlers retain the WASM exception type', async t => {
+  const { ProductNodeWorker } = await import('../../tools/validation/public-benchmark/node-worker.mjs');
+  const worker = new ProductNodeWorker('data:text/javascript,' + encodeURIComponent(
+    'self.onmessage = e => { throw e.data ? new WebAssembly.RuntimeError("trap") : new TypeError("trap"); }'
+  ), {type:'module'});
+  t.after(() => worker.terminate());
+  for (const trap of [false, true]) {
+    const error = await new Promise(resolve => {
+      worker.onerror = e => resolve(e.error);
+      worker.postMessage(trap);
+    });
+    assert.equal(error?.name, trap ? 'RuntimeError' : 'TypeError');
+    assert.equal(classifyQualityCrash(error), trap ? 'wasm_trap' : 'uncaught_error');
+  }
+});

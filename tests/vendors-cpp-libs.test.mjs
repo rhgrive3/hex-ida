@@ -135,8 +135,8 @@ test('C++ standard library symbols are never registered as third-party vendors',
     '__cxa_begin_catch',
   ];
   for (const sym of stdSymbols) {
-    assert.equal(vendorOf(sym, null, true)?.kind, 'stdlib', 'ranking still identifies C++ library code');
-    assert.equal(vendorInText(sym, true)?.kind, 'stdlib');
+    assert.equal(vendorOf(sym, null, { ranking:true })?.kind, 'stdlib', 'ranking still identifies C++ library code');
+    assert.equal(vendorInText(sym, { ranking:true })?.kind, 'stdlib');
     assert.equal(vendorOf(sym), null, `std/runtime symbol must not be vendor-classified: ${sym}`);
     assert.equal(vendorInText(sym), null, `std/runtime symbol must not match vendorInText: ${sym}`);
   }

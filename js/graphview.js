@@ -13,6 +13,7 @@ export * from './graphview-base.js';
 // Flow renders before its host is attached. Resolve the selection against
 // the shell that owns this root, including embedded workbenches.
 const flowSelections = new WeakMap();
+let pagedGraphId = 0;
 export function bindFlowSelection(root, select, signal) {
   flowSelections.set(root, select);
   signal.addEventListener('abort', () => {
@@ -78,6 +79,9 @@ export function renderGraph(nodes, edges, opts) {
   bar.append(previous, label, next);
   host.append(bar);
   const selectedId = flowSelections.get(uiRoot())?.(opts?.viewKey, nodes);
+  // #10239: the disposable SVG must reattach to its own viewport on
+  // pageshow, even for callers without a persistent graph identity.
+  const viewGroup = opts?.viewKey == null ? ['temporary', ++pagedGraphId] : ['graph', opts.viewKey];
   let index = graphPageForNode(pages, selectedId);
   let current = null;
   const release = () => {
@@ -91,7 +95,7 @@ export function renderGraph(nodes, edges, opts) {
     const part = pages[index];
     // Only the current page owns SVG or layout state. Page coordinates
     // must never overwrite the saved view of a complete graph.
-    current = renderSvg(part.nodes, part.edges, { ...opts, viewKey: null });
+    current = renderSvg(part.nodes, part.edges, { ...opts, viewKey: JSON.stringify(['flow-page', ...viewGroup, index]) });
     host.append(current);
     // REG-IPAD-FLOW: the SVG is disposable. Keep the block identity across
     // manual page turns and the pagehide/pageshow cycle.

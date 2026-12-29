@@ -259,7 +259,7 @@ function prepareAnalysisState(app, snapshot) {
     // old skippedLargeExactSeeds snapshots also persisted a complete graph.
     // Keep observed edges but downgrade both the scan cache and live index.
     const scan = snapshot.programScan;
-    const exhaustive = matchesDiscovery(scan, prepared.symbols) && !snapshot.symbols.functionStartsCapped;
+    const exhaustive = matchesDiscovery(scan, symbols) && !symbols.functionStartsCapped;
     const reasons = Array.isArray(scan.completeness?.reasons) ? scan.completeness.reasons : [];
     // A partial legacy scan may have no diagnostic of its own. Keep its
     // independent limitation even after the discovery reason is resolved.
