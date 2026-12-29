@@ -342,6 +342,65 @@ test('candidate sheet separates field evidence from navigable function candidate
     assert.doesNotMatch(await sheet.innerText(), /Another candidate/);
   }
 
+  // REG-FORM-ONLY: rows without any tie to the question wait under a heading of
+  // their own; one that quotes a text does not. The count accounts for them.
+  const form = { code:'value-form', points:30, detail:{ adds:true } }, busy = { code:'popular', points:2, detail:{ n:9 } };
+  const formRows = [
+    { addr:0x30n, reasons:[form, busy] },
+    { addr:0x40n, reasons:[{ ...form, detail:{ ...form.detail, text:'boss_hp', where:'caller' } }] },
+    { addr:0x50n, reasons:[form] }, { addr:0x60n, reasons:[form] },
+    { addr:0x70n, reasons:[form, { code:'string-ref', points:5, detail:{ text:'max hp' } }] },
+  ];
+  const measuredPlace = { kind:'location', verdict:'ambiguous', top:{ kind:'location', base:'x0', offset:0xa8n, functions:[{ addr:0x30n }],
+    evidence:[{ code:'loc-size', lr:1.7, id:false, detail:{ size:4 } }, { code:'loc-rmw', lr:9, id:false, detail:{ n:1 } }] } };
+  sheet = await show(measuredPlace, formRows, 'en', 'HP', {total:5});
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  assert.match(await sheet.locator('.inv-candidate-count').innerText(), /3 shown \/ 5 listed.*2 folded below the list/);
+  const formGroup = sheet.locator('details', { hasText:'Matched by form only (2)' });
+  assert.equal(await formGroup.evaluate(d => d.open), false);
+  await formGroup.locator('summary').click();
+  assert.match(await formGroup.innerText(), /Nothing found ties them to the question[\s\S]*unknown\) \(2\)/);
+  await sheet.locator('.inv-candidate-count', { hasText:'5 shown / 5 listed' }).waitFor();
+  assert.doesNotMatch(await sheet.locator('.inv-candidate-count').innerText(), /folded/);
+  // REG-HEADLINE-RANK: the card names its function first, says that only the
+  // form chose it, and that #1 is another function.
+  assert.match(await sheet.locator('.answer-summary').innerText(), /Nothing found ties this to the question/);
+  assert.match(await listed(0), /Unverified sub_30[\s\S]*Form only[\s\S]*Associated with the candidate location above/);
+  assert.match(await sheet.locator('.cand-order').innerText(), /From #1 on are other functions/);
+  assert.match(await listed(1), /#1 sub_40[\s\S]*Weak clue[\s\S]*boss_hp/);
+  // The reason that ties a function to the question comes before what it does.
+  assert.match(await listed(2), /#2 sub_70\s+Clue Refers to "max hp"/);
+  // A place inside a function of the goal is tied to it.
+  sheet = await show({ ...measuredPlace, top:{ ...measuredPlace.top, evidence:[{ code:'loc-in-goal-fn', lr:7, id:true }] } }, formRows, 'en', 'HP', {total:5});
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  assert.doesNotMatch(await sheet.locator('.answer-summary').innerText(), /Nothing found ties/);
+  // The only rows there are open by themselves.
+  sheet = await show(null, [formRows[0], formRows[2]], 'en', 'HP', {total:2});
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  assert.equal(await sheet.locator('.tappable').filter({ hasText:'0x000' }).visible().count(), 2);
+
+  // REG-ASK-WHILE-INDEXING: the function index was published during the first
+  // run. The file is the same, so the sheet asks again; it gives up after three.
+  const asked = failures => page.evaluate(async (failures) => {
+    const {closeAllSheets} = await import('/js/ui.js');
+    const {showCandidates} = await import('/js/ui/panels/investigation.js');
+    const {investigationServiceFor} = await import('/js/analysis/investigation-service.js');
+    closeAllSheets();
+    const app = { backend:{gen:1}, symbols:{nameAt:() => null} };
+    let calls = 0;
+    investigationServiceFor(app).investigate = async () => {
+      if (calls++ < failures) throw Object.assign(new Error('investigation-analysis-binding-changed'), {code:'ANALYSIS_SNAPSHOT_STALE', stale:true});
+      return {completeness:{complete:true, reasons:[]}, ranked:{candidates:[{addr:0x20n}]}, context:{}};
+    };
+    showCandidates(app, {id:'hp', en:'HP'});
+    await new Promise(resolve => setTimeout(resolve, 60));
+    return calls;
+  }, failures);
+  assert.equal(await asked(2), 3);
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  assert.equal(await asked(9), 3);
+  await sheet.getByRole('button', {name:'Retry'}).waitFor();
+
   // REG-MATCH-VISIBLE: the word that made a long name match stays readable.
   const { clipAround } = await import('../../js/format.js');
   const lambda = 'Function::LF::LayerEventCard141::visit::lambda::PROG_clearUpperLevel::operator()';
