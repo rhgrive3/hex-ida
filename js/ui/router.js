@@ -124,6 +124,9 @@ export class ProductRouter {
     this.current = null; this.view = null; this.serial = 0; this.started = false; this._stopped = false; this.renderGeneration = 0; this.depth = 0; this.maxDepth = 0;
     this.routeController = null;
     this._stack = new Map();
+    this._fileScope = null;
+    this._deferFilePop = false;
+    this._heldFilePop = null;
     this._pendingPath = null;
     this._pendingRestore = false;
     this._pendingHistoryDelta = 0;
@@ -166,12 +169,13 @@ export class ProductRouter {
         }
       }
       try {
-        history.replaceState({ hexUi: true, key: ++this.serial, depth: this.depth, viewState: null }, '', routeHistoryUrl(path, window.location));
+        history.replaceState({ ...this._scopeTag(), hexUi: true, key: ++this.serial, depth: this.depth, viewState: null }, '', routeHistoryUrl(path, window.location));
       } catch { recordFallback('router:catch_L124'); }
     };
     this.onPop = () => {
       const path = this.locationPath();
       const raw = history.state;
+      if (this._holdFilePop(path, raw) || this._discardForeignFileEntry(raw)) return;
       const state = ownedState(raw) ? raw : null;
       if (this._popRecovery) {
         const recovery = this._popRecovery;
@@ -203,7 +207,7 @@ export class ProductRouter {
         this._lastPopKey = null;
         if (!prevPath) return;
         const restoreUrl = () => {
-          try { history.replaceState({ hexUi: true, key: ++this.serial, depth: prevDepth, viewState: null }, '', routeHistoryUrl(prevPath, window.location)); }
+          try { history.replaceState({ ...this._scopeTag(), hexUi: true, key: ++this.serial, depth: prevDepth, viewState: null }, '', routeHistoryUrl(prevPath, window.location)); }
           catch { recordFallback('router:pop_rollback'); }
         };
         if (state && state.depth !== prevDepth && typeof history.go === 'function') {
@@ -231,6 +235,7 @@ export class ProductRouter {
     this.onHash = () => {
       if (this._popRecovery) return;
       const path = this.locationPath();
+      if (this._holdFilePop(path, history.state) || this._discardForeignFileEntry(history.state)) return;
       const duplicatePop = this._lastPopPath === path && ownedState(history.state)
         && (this._lastPopKey == null || history.state.key === this._lastPopKey);
       this._lastPopPath = null;
@@ -254,11 +259,61 @@ export class ProductRouter {
         this.maxDepth = prevMaxDepth;
         this._stack = prevStack;
         if (prevPath) {
-          try { history.replaceState({ hexUi: true, key: ++this.serial, depth: prevDepth, viewState: null }, '', routeHistoryUrl(prevPath, window.location)); }
+          try { history.replaceState({ ...this._scopeTag(), hexUi: true, key: ++this.serial, depth: prevDepth, viewState: null }, '', routeHistoryUrl(prevPath, window.location)); }
           catch { recordFallback('router:hash_rollback'); }
         }
       }
     };
+  }
+
+  // After a reload, old history is only a candidate until the content id
+  // has been verified. Don't render old paths or viewState during that window.
+  deferFileHistory() {
+    this._deferFilePop = true;
+    this._heldFilePop = null;
+  }
+
+  _holdFilePop(path, state) {
+    if (!this._deferFilePop || !ownedState(state)) return false;
+    this._heldFilePop = { path, key: state.key, scope: state.hexFileScope };
+    return true;
+  }
+
+  resumeFileHistory({ replay = false } = {}) {
+    const held = this._heldFilePop;
+    this._deferFilePop = false;
+    this._heldFilePop = null;
+    const state = history.state;
+    // An intentional navigation may already have replaced the native entry.
+    if (replay && held && held.path === this.locationPath() && ownedState(state)
+        && held.key === state.key && held.scope === state.hexFileScope) this.onPop();
+  }
+
+  _scopeTag() { return this._fileScope == null ? {} : { hexFileScope: this._fileScope }; }
+
+  // Browser history cannot be deleted. Start a fresh logical stack and reject
+  // old native Back/Forward destinations rather than resolving an old address
+  // (or restoring its scroll) against a newly opened file.
+  resetFileHistory(path = '/code') {
+    this.resumeFileHistory();
+    this._fileScope = globalThis.crypto?.randomUUID?.() || String(Date.now()) + ':' + (++this.serial);
+    this._resetFileEntry(path);
+  }
+
+  _resetFileEntry(path) {
+    this.depth = this.maxDepth = this._pendingHistoryDelta = 0;
+    this._stack.clear();
+    this._popRecovery = this._lastPopPath = this._lastPopKey = null;
+    try {
+      history.replaceState({ ...this._scopeTag(), hexUi: true, key: ++this.serial, depth: 0, viewState: null }, '', routeHistoryUrl(path, window.location));
+    } catch { recordFallback('router:file_entry'); }
+    this._render(path, { replace: true, restoredState: null });
+  }
+
+  _discardForeignFileEntry(state) {
+    if (!ownedState(state) || this._fileScope == null || state.hexFileScope === this._fileScope) return false;
+    this._resetFileEntry('/code');
+    return true;
   }
 
   locationPath() { const hash = window.location.hash.replace(/^#/, ''); return normalize(hash || this.defaultPath); }
@@ -331,7 +386,8 @@ export class ProductRouter {
     const path = this.locationPath();
     const raw = history.state;
     const state = raw && ownedState(raw) ? raw : null;
-    if (!state) { this.depth = 0; this.maxDepth = 0; try { history.replaceState({ hexUi: true, key: ++this.serial, depth: 0, viewState: null }, '', routeHistoryUrl(path, window.location)); } catch { recordFallback('router:catch_L209'); } }
+    this._fileScope = state?.hexFileScope ?? null;
+    if (!state) { this.depth = 0; this.maxDepth = 0; try { history.replaceState({ ...this._scopeTag(), hexUi: true, key: ++this.serial, depth: 0, viewState: null }, '', routeHistoryUrl(path, window.location)); } catch { recordFallback('router:catch_L209'); } }
     else { this.serial = Math.max(this.serial, Number(state.key) || 0); this.depth = state.depth; this.maxDepth = Math.max(this.maxDepth, state.depth); }
     this._render(path, { replace: true, historyNavigation: true });
   }
@@ -354,7 +410,7 @@ export class ProductRouter {
     if (this._pendingRestore || this._navDepth > 0 || this._popRecovery) return;
     const raw = history.state;
     if (ownedState(raw) && raw.depth !== this.depth) return;
-    const current = raw && raw.hexUi ? raw : { hexUi: true, key: ++this.serial, depth: this.depth };
+    const current = raw && raw.hexUi ? raw : { ...this._scopeTag(), hexUi: true, key: ++this.serial, depth: this.depth };
     let viewState;
     try { viewState = this.view.getState(); } catch (error) { this._handleError(error, { phase: 'capture', current: this.current }); return; }
     try { history.replaceState({ ...current, depth: this.depth, viewState }, '', window.location.href); } catch { recordFallback('router:catch_L228'); }
@@ -423,7 +479,7 @@ export class ProductRouter {
         // Only the final successful destination of a synchronous redirect chain
         // owns a browser-history entry. Intermediate views never create one.
         if (pending && !this._stopped && pending.generation === this._commitGeneration && this.current?.fullPath === pending.path) {
-          const state = { hexUi: true, key: ++this.serial, depth: pending.depth, viewState: null };
+          const state = { ...this._scopeTag(), hexUi: true, key: ++this.serial, depth: pending.depth, viewState: null };
           try { history[pending.replace ? 'replaceState' : 'pushState'](state, '', routeHistoryUrl(pending.path, window.location)); }
           catch { window.location.hash = pending.path; }
         }
@@ -449,7 +505,7 @@ export class ProductRouter {
       resolved = matchRoute(this.routes, this.defaultPath);
       fullPath = this.defaultPath;
       if (!resolved) { const error = new Error('No route for ' + requestedPath); this._handleError(error, { phase: 'match', requestedPath }); throw error; }
-      const state = history.state?.hexUi ? { ...history.state, depth: this.depth, viewState: null } : { hexUi: true, key: ++this.serial, depth: this.depth, viewState: null };
+      const state = history.state?.hexUi ? { ...history.state, depth: this.depth, viewState: null } : { ...this._scopeTag(), hexUi: true, key: ++this.serial, depth: this.depth, viewState: null };
       try { history.replaceState(state, '', routeHistoryUrl(fullPath, window.location)); } catch { recordFallback('router:catch_L284'); }
     }
 

@@ -573,3 +573,91 @@ test('REG-IR-V2-ELF-MASKED-RODATA-SIZE: exact static object backs both masked qw
   const shadow = code.replace('uint32_t a1', 'uint32_t unk_1000').replace('a1 & 1', 'unk_1000 & 1');
   assert.equal(backing(materializeIrV2UnkGlobals(shadow, { fileBytes:fixture() }).text), null);
 });
+
+// REG-IR-LIVE-ELF-GLOBAL: another translation unit writes this address, as
+// Embench N-body does before calling its verifier. File bytes are not a proxy.
+test('linked ELF export reads other functions’ current globals but retains immutable constants', async (t) => {
+  const { spawnSync } = await import('node:child_process');
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const cc = [process.env.CC, 'cc', 'clang', 'gcc'].filter(Boolean).find(bin =>
+    spawnSync(bin, ['--version']).status === 0);
+  assert.ok(cc, 'C compiler required for cross-translation-unit storage test');
+  const tmp = mkdtempSync(join(tmpdir(), 'hex-live-storage-'));
+  t.after(() => rmSync(tmp, { recursive:true, force:true }));
+  const offset = 64 + 2 * 56;
+  const { buf } = buildMinimalElf64({ phdrs:[
+    { flags:4, offset, vaddr:0x1000, filesz:64, memsz:64 },
+    { flags:6, offset:offset + 64, vaddr:0x2000, filesz:64, memsz:128 },
+  ], payload:new Uint8Array(128).fill(7) });
+  const src = '#include <stdint.h>\nint reader(void) { return *(uint8_t *)(unk_2000 + 0) + *(uint8_t *)(unk_2000 + 127) + *(uint8_t *)(unk_1000 + 0); }';
+  const out = materializeIrV2UnkGlobals(src, { fileBytes:buf, linkedImageStorage:true });
+  assert.equal(out.unresolvedUnkCount, 0);
+  assert.match(out.text, /static const uint8_t unk_1000\[/);
+  const outside = materializeIrV2UnkGlobals(src.replace('+ 127)', '+ 128)'), { fileBytes:buf, linkedImageStorage:true });
+  assert.ok(outside.unresolvedUnkCount > 0, 'first byte beyond mapped BSS cannot be claimed by the new alias');
+  assert.doesNotMatch(outside.text, /__hex_live_/);
+  const path = (n) => join(tmp, n);
+  writeFileSync(path('reader.c'), out.text);
+  writeFileSync(path('owner.c'), 'unsigned char live[128] __asm__("unk_2000") = {7};\n' +
+    'extern int reader(void);\nint main(void) { if (reader()!=14) return 1; live[0]=42; live[127]=11; ' +
+    'if (reader()!=60) return 2; live[0]=0; live[127]=0; return reader()!=7; }');
+  const compiled = spawnSync(cc, ['-std=gnu11','-O2',path('reader.c'),path('owner.c'),'-o',path('test')], {encoding:'utf8'});
+  assert.equal(compiled.status, 0, compiled.stderr);
+  assert.equal(spawnSync(path('test')).status, 0, 'both writes and the original read-only byte must remain visible');
+});
+
+test('live ELF storage refuses thread-local templates, including stripped program headers', () => {
+  const offset = 64 + 2 * 56;
+  const { buf } = buildMinimalElf64({ phdrs:[
+    { flags:6, offset, vaddr:0x4000, filesz:128, memsz:128 },
+    { type:7, flags:4, offset, vaddr:0x4000, filesz:16, memsz:32 },
+  ], payload:new Uint8Array(128) });
+  const subject = (address) => materializeIrV2UnkGlobals(
+    'uint8_t f(void) { return *(uint8_t *)(unk_' + address + ' + 0); }', {fileBytes:buf,linkedImageStorage:true});
+  assert.ok(subject('401f').unresolvedUnkCount > 0);
+  assert.doesNotMatch(subject('401f').text, /__hex_live_/);
+  assert.equal(subject('4020').unresolvedUnkCount, 0);
+  assert.match(subject('4020').text, /__hex_live_4020/);
+});
+
+// REG-IR-LIVE-RO-OBJECT: an escaped pointer does not say that all users read
+// only the first 64 bytes. In Embench Huffbench memcmp needs the entire object.
+test('linked static ELF preserves a proven read-only object passed to an external function', () => {
+  function fixture({size=500, duplicate=false, mapped=500, type=2, aliases=false}={}) {
+    const offset = 64 + 56, va = 0x1808, symbols = 536;
+    const payload = new Uint8Array(symbols + 72);
+    payload.fill(0x6d, 0, 500);
+    payload[499] = 0xe7;
+    payload.set(new TextEncoder().encode('\0expected\0other\0'), 512);
+    const d = new DataView(payload.buffer);
+    function object(off, name, address, length) {
+      d.setUint32(off, name, true);
+      d.setUint8(off + 4, 0x1); // STB_LOCAL | STT_OBJECT
+      d.setUint16(off + 6, 2, true);
+      d.setBigUint64(off + 8, BigInt(address), true);
+      d.setBigUint64(off + 16, BigInt(length), true);
+    }
+    object(symbols + 24, 1, va, size);
+    if (duplicate) object(symbols + 48, 10, va, 480);
+    if (aliases) object(symbols + 48, 10, va + 300, 90);
+    const {buf} = buildMinimalElf64({payload, phdrs:[{flags:4,offset,vaddr:va,filesz:mapped,memsz:mapped}],
+      shstrtab:'\0.shstrtab\0.rodata\0.strtab\0.symtab\0',
+      shdrs:[{}, {type:3,isShstr:true}, {name:'.rodata',type:1,flags:2,addr:va,offset,size:500},
+        {name:'.strtab',type:3,offset:offset+512,size:16},
+        {name:'.symtab',type:2,offset:offset+symbols,size:72,entsize:24,link:3}]});
+    new DataView(buf.buffer).setUint16(16,type,true);
+    return buf;
+  }
+  const src = 'extern unsigned char unk_1808[];\nextern int compare_bytes();\nint f(void) { return compare_bytes(unk_1808, 500); }';
+  const result = (opts) => materializeIrV2UnkGlobals(src, {fileBytes:fixture(opts),linkedImageStorage:true});
+  assert.match(result().text, /static const uint8_t __hex_unk_ro_1808\[508\]/);
+  assert.match(result().text, /0xe7\s*\n?\s*\};/); // true last object byte, not zero padding
+  for (const opts of [{size:501}, {mapped:499}, {duplicate:true}, {aliases:true}]) {
+    const refused = result(opts);
+    assert.ok(refused.unresolvedUnkCount > 0, JSON.stringify(opts));
+    assert.equal(refused.text,src);
+  }
+  assert.doesNotMatch(result({type:3}).text,/\[508\]/); // no widening outside static ET_EXEC
+});

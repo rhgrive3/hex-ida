@@ -1037,15 +1037,54 @@ export function renderTypeEditPopover(controller, options = {}) {
 
   const applyBtn = el('button', 'hex-btn-apply', pick('適用', 'Apply'));
   applyBtn.type = 'button';
-  function applyDraft() {
+  let confirmingSave = false;
+  let pendingSave = null;
+  async function applyDraft() {
+    if (confirmingSave) return;
+    if (options.canApply?.() === false) {
+      statusEl.className = 'hex-validation-status is-invalid';
+      statusEl.textContent = pick('対象ファイルが変わりました。型は変更していません。', 'The active file changed. The type was not changed.');
+      return;
+    }
     flushDebouncedDraft();
-    const res = controller.commit();
+    const before = controller.getState();
+    const retry = pendingSave !== null && pendingSave.revision === before.revision
+      && before.validation.valid && before.validation.normalized === pendingSave.transaction.afterType
+      && before.pinned === pendingSave.transaction.afterPinned;
+    // Reattempt the failed write, not the already applied edit/Undo entry.
+    const res = retry ? { ok: true, transaction: pendingSave.transaction } : controller.commit();
     if (res?.reason === 'type-edit-commit-failed') {
       statusEl.className = 'hex-validation-status is-invalid';
       statusEl.textContent = pick('型を保存できませんでした。もう一度お試しください。', 'Could not save the type. Try again.');
-    } else if (res?.ok && options.closeOnApply !== false) {
-      controller.close();
-      notifyClosed();
+    } else if (res?.ok) {
+      const applied = controller.getState();
+      if (options.confirmSave) {
+        pendingSave = { revision: applied.revision, transaction: res.transaction };
+        confirmingSave = true;
+        applyBtn.disabled = input.disabled = pinCheckbox.disabled = undoBtn.disabled = redoBtn.disabled = true;
+        statusEl.className = 'hex-validation-status';
+        statusEl.textContent = pick('保存中…', 'Saving…');
+        let receipt;
+        try { receipt = await options.confirmSave(res.transaction); }
+        catch { receipt = 'failed'; }
+        confirmingSave = false;
+        if (destroyed || !controller.getState().open) return;
+        input.disabled = pinCheckbox.disabled = false;
+        sync(controller.getState());
+        if (controller.getState().revision !== applied.revision) return;
+        if (receipt !== 'saved') {
+          statusEl.className = receipt === 'tab-only' ? 'hex-validation-status' : 'hex-validation-status is-invalid';
+          statusEl.textContent = receipt === 'tab-only'
+            ? pick('型はこのタブにのみ反映されます。', 'Type applied in this tab only.')
+            : pick('型はこの画面には反映されていますが、保存できていません。', 'The type is applied here but has not been saved.');
+          return;
+        }
+      }
+      pendingSave = null;
+      if (options.closeOnApply !== false) {
+        controller.close();
+        notifyClosed();
+      }
     }
   }
   applyBtn.addEventListener('click', applyDraft, { signal });
@@ -1095,7 +1134,10 @@ export function renderTypeEditPopover(controller, options = {}) {
     }
     if (pendingDraft === null && input.value !== snap.draftText) input.value = snap.draftText;
     pinCheckbox.checked = snap.pinned;
-    if (snap.validation.valid) {
+    if (confirmingSave) {
+      statusEl.className = 'hex-validation-status';
+      statusEl.textContent = pick('保存中…', 'Saving…');
+    } else if (snap.validation.valid) {
       statusEl.className = 'hex-validation-status is-valid';
       statusEl.textContent = pick('有効な C 型構文です', 'Valid C type syntax');
     } else {
@@ -1107,9 +1149,9 @@ export function renderTypeEditPopover(controller, options = {}) {
     } else {
       diffEl.textContent = '';
     }
-    undoBtn.disabled = !snap.canUndo;
-    redoBtn.disabled = !snap.canRedo;
-    applyBtn.disabled = !snap.validation.valid;
+    undoBtn.disabled = confirmingSave || !snap.canUndo;
+    redoBtn.disabled = confirmingSave || !snap.canRedo;
+    applyBtn.disabled = confirmingSave || !snap.validation.valid;
     if (wasOpen && !snap.open) {
       wasOpen = false;
       notifyClosed();

@@ -2094,7 +2094,25 @@ export class V6Workbench {
       persistedType,
       pinned: resolvedPinned,
     });
-    return this._mountPopover('type-edit', renderTypeEditPopover, this.typeEditController, options);
+    const noteSource = this.app?.notes;
+    const sourceGen = this.app?.backend?.gen;
+    const sourceSlice = this.app?.store?.get?.('sliceIndex');
+    let needsPinReceipt = false;
+    return this._mountPopover('type-edit', renderTypeEditPopover, this.typeEditController, {
+      ...options,
+      canApply: () => this.app?.notes === noteSource && this.app?.backend?.gen === sourceGen
+        && this.app?.store?.get?.('sliceIndex') === sourceSlice,
+      confirmSave: this.app?.workspace?.confirmEditSave
+        ? async (tx) => {
+          const workspaceReceipt = this.app.workspace.confirmEditSave();
+          needsPinReceipt ||= tx?.beforePinned !== tx?.afterPinned;
+          const pinReceipt = needsPinReceipt ? this.sessionPersistence?.flush() : null;
+          const [saved, pin] = await Promise.all([workspaceReceipt, pinReceipt]);
+          if (pin?.ok) needsPinReceipt = false;
+          return saved === 'saved' && needsPinReceipt ? 'failed' : saved;
+        }
+        : null,
+    });
   }
 
   /** @param {any} [target] @param {any} [options] */

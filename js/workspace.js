@@ -783,6 +783,14 @@ export class ProductWorkspace{
     const liveHash=resolvePrimaryHash(this.app?.backend);
     return Boolean(liveHash && this.identity && identityKey(binaryIdentity(this.app,liveHash))===identityKey(this.identity));
   }
+  async confirmEditSave(){
+    if(this._isEphemeral())return 'tab-only';
+    const revision=this.bindingRevision, sequence=this.bindSequence;
+    if(!this.isBoundForReset() || !this.autosave({immediate:true}))return 'failed';
+    const saved=this.idb?.saveProject ? await this.flushAutosave() : true;
+    if(revision!==this.bindingRevision || sequence!==this.bindSequence || !this.isBoundForReset())return 'stale';
+    return saved ? 'saved' : 'failed';
+  }
   persistReset(){
     if(!this.isBoundForReset() || !this.autosave({immediate:true}))return false;
     if(!this.idb?.saveProject)return true;

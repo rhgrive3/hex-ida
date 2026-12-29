@@ -65,7 +65,10 @@ const STRINGS = {
     'plugins.saveError': 'プラグインを保存できませんでした: {error}',
     'plugins.fetchError': '取得に失敗しました: {error}',
     'plugins.exampleName': '大きい関数を並べる',
-    'plugins.exampleDescription': '命令数の多い関数から順に 30 個。処理の中心を探すときに。',
+    'plugins.exampleDescription': '索引の先頭最大256件から、バイト数の大きい関数を最大30件表示します。',
+    'plugins.exampleSampleScope': '索引の先頭最大256件を対象とするサンプルです。ファイル全体の順位ではありません。',
+    'plugins.exampleNoFunctions': '索引に関数がまだありません。関数の索引を開き、読み込み後に再実行してください。',
+    'plugins.exampleUnknownSizes': 'この範囲でサイズが分かる関数はありません。先頭の関数を最大10件表示します（サイズ順ではありません）。',
     'plugins.instructions': ' 命令',
 
     /* ── Patches ── */
@@ -226,7 +229,7 @@ const STRINGS = {
     /* ── ジャンプ ── */
     'jump.title': 'アドレスへジャンプ',
     'jump.hint':
-      '16進アドレス（例: 0x10000C448）、base+offset（例: main+0x10）、シンボル名、またはブックマーク名で移動できます。' +
+      '指定なしは16進（例: 0x10000C448）、10進は #1234 または 1234d。base+offset（例: main+0x10）、シンボル名、またはブックマーク名で移動できます。' +
       '今のセクションは {from} 〜 {to} の範囲です。',
     'jump.group': 'よく使う移動先',
     'jump.sectionStart': 'このセクションの先頭',
@@ -513,6 +516,8 @@ const STRINGS = {
     'pseudo.preludeShow': '▸ 関数前の定義（{n} 行）を表示',
     'pseudo.preludeHide': '▾ 関数前の定義（{n} 行）をたたむ',
     'pseudo.preludeHint': 'typedef・#pragma・#define・extern などの定義です。コピーやエクスポートには常に含まれます。',
+    'pseudo.classicCounts': '{instructions} 命令 → {lines} 行',
+    'pseudo.classicCarry': 'result ＝ {reg}（{steps} 段で組み立てている値）',
     'pseudo.preludeFoldClassic': '// 型の定義など {n} 行をたたんでいます（押すと表示。コピーには含まれます）',
     'pseudo.preludeExpandedClassic': '// 型の定義など {n} 行を表示中（押すとたたみます）',
 
@@ -583,7 +588,10 @@ const STRINGS = {
     'plugins.saveError': 'Could not save plugin: {error}',
     'plugins.fetchError': 'Request failed: {error}',
     'plugins.exampleName': 'Largest functions',
-    'plugins.exampleDescription': 'List the 30 largest functions by instruction count.',
+    'plugins.exampleDescription': 'List up to 30 functions by byte size among up to the first 256 indexed functions.',
+    'plugins.exampleSampleScope': 'Sample limited to the first 256 indexed functions. This is not a whole-file ranking.',
+    'plugins.exampleNoFunctions': 'No functions are indexed yet. Open the function index, wait for it to load, then run the sample again.',
+    'plugins.exampleUnknownSizes': 'Function sizes are unknown in this sample. Showing up to the first 10 functions, not sorted by size.',
     'plugins.instructions': ' instructions',
 
     /* ── Patches ── */
@@ -737,7 +745,7 @@ const STRINGS = {
       '__cstring holds strings, __data holds writable values.',
 
     'jump.title': 'Go to Address',
-    'jump.hint': 'Accepts hex addresses (0x10000C448), base+offset (e.g. main+0x10), symbol names, or bookmarks. This section covers {from} – {to}.',
+    'jump.hint': 'Bare addresses are hexadecimal (e.g. 0x10000C448); use #1234 or 1234d for decimal. Also accepts base+offset (e.g. main+0x10), symbol names, or bookmarks. This section covers {from} – {to}.',
     'jump.group': 'JUMP TO',
     'jump.sectionStart': 'Start of section',
     'jump.sectionEnd': 'End of section',
@@ -1012,6 +1020,8 @@ const STRINGS = {
     'pseudo.preludeShow': '▸ Show preamble definitions ({n} lines)',
     'pseudo.preludeHide': '▾ Hide preamble definitions ({n} lines)',
     'pseudo.preludeHint': 'Includes typedef, #pragma, #define, and extern definitions. Always included in Copy and Export.',
+    'pseudo.classicCounts': 'Instructions: {instructions} → pseudocode lines: {lines}',
+    'pseudo.classicCarry': 'Result: {reg} (steps used to build the value: {steps})',
     'pseudo.preludeFoldClassic': '// {n} preamble definition lines folded (tap to show; always included in Copy)',
     'pseudo.preludeExpandedClassic': '// Showing {n} preamble definition lines (tap to fold)',
 

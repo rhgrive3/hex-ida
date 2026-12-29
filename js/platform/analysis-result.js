@@ -945,6 +945,39 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
   return { dwarfTypes, functionDwarfTypes, dwarfGlobals, engineDwarfTypes };
 }
 
+// REG-GLOBAL-INITIAL-ID. Per-file display evidence, not a value-propagation
+// rule: loading a writable int does not make future reads constant.
+function attachInitialIntStorage(image, globals) {
+  if (!globals?.size || image.format !== 'elf' || image.fileOffset !== 0n || image.metadata?.staticLoadHeaders !== true
+      || image.metadata?.elfMetadata?.complete !== true || image.warnings?.length
+      || !['little', 'big'].includes(image.endian) || image.relocations?.length
+      || !image.sections || !image.symbols || !image.metadata.elfSectionTableAuthority?.valid) return;
+  const sections = new Map(image.sections.map(s => [s.index, s]));
+  // Even relocations kept as link metadata are outside this first, deliberately
+  // conservative contract. Check section types independently of decoded rows.
+  if (image.sections.some(s => [4, 6, 9, 19].includes(s.type))) return;
+  for (const sym of image.symbols) {
+    const address = sym.address;
+    if (sym.kind !== 'object' || !sym.defined || sym.source !== 'symtab' || sym.size !== 4n || typeof address !== 'bigint') continue;
+    const key = address.toString(16);
+    const info = globals.get(key);
+    if (info?.indexedInt !== key || info.name !== sym.name || info.cType !== 'int32_t' || info.byteSize !== 4) continue;
+    const sec = sections.get(sym.sectionIndex);
+    if (sec?.source !== 'section-header' || !sec.perms?.read || sec.perms?.execute || ![1, 8].includes(sec.type)) continue;
+    const { address:base, size, fileOffset, fileSize, flags } = sec;
+    if (typeof base !== 'bigint' || typeof size !== 'bigint' || typeof fileOffset !== 'bigint'
+        || typeof fileSize !== 'bigint' || typeof flags !== 'bigint' || (flags & 0x400n) !== 0n) continue;
+    const delta = address - base;
+    if (delta < 0n || delta + 4n > size) continue;
+    if (sec.type === 8 && fileSize === 0n) info.initialIntStorage = 'zero';
+    else if (sec.type === 1 && delta + 4n <= fileSize) {
+      const offset = fileOffset + delta;
+      if (offset >= 0n && offset + 4n <= image.fileSize && offset + 4n <= BigInt(Number.MAX_SAFE_INTEGER))
+        info.initialIntStorage = { offset:Number(offset), endian:image.endian };
+    }
+  }
+}
+
 function extractDwarfInfoForImage(image, dwarfSections) {
   const sections = collectDwarfSections(image, dwarfSections);
   if (!sections) return { funcPrototypes: {}, dwarfTypes: {}, functionDwarfTypes: {}, dwarfGlobals: new Map() };
@@ -952,7 +985,9 @@ function extractDwarfInfoForImage(image, dwarfSections) {
     const endian = resolveDwarfEndian(image);
     const parsed = parseDebugInfo(sections, DEBUG_DEFAULT_BUDGET, { endian });
     const funcPrototypes = extractFunctionPrototypes(parsed);
-    return { funcPrototypes, ...extractDwarfStructTypesAndFunctions(parsed) };
+    const extracted = extractDwarfStructTypesAndFunctions(parsed);
+    attachInitialIntStorage(image, extracted.dwarfGlobals);
+    return { funcPrototypes, ...extracted };
   } catch {
     return { funcPrototypes: {}, dwarfTypes: {}, functionDwarfTypes: {}, dwarfGlobals: new Map() };
   }

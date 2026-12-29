@@ -1393,6 +1393,14 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/debugger-scope.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
       "path": "tests/ui/workbench-columns.browser.mjs",
       "runner": "node-script",
       "lane": "browser",

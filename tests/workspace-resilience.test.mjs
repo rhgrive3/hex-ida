@@ -179,6 +179,49 @@ function createMockApp({
 }
 
 describe('Track 5: ProductWorkspace resilience & SHA-256 identity', () => {
+  it('reports a durably saved editor change only after the active project write succeeds', async () => {
+    const app = createMockApp(), idb = createMockIdb();
+    const ws = new ProductWorkspace(app, { idb, storage: createMemoryStorage() });
+    assert.equal(await ws.confirmEditSave(), 'failed');
+    await ws.bind();
+    app.notes.types.set('0x1000', 'int example(int left, int right)');
+    let unblock;
+    const save = idb.saveProject.bind(idb);
+    idb.saveProject = async (...args) => {
+      await new Promise(resolve => { unblock = resolve; });
+      return save(...args);
+    };
+    let completed = false;
+    const receipt = ws.confirmEditSave().then(result => { completed = true; return result; });
+    await Promise.resolve();
+    assert.equal(completed, false);
+    assert.equal(idb.projects.size, 0);
+    unblock();
+    assert.equal(await receipt, 'saved');
+    assert.match([...idb.projects.values()][0].payload, /int example/);
+    idb.saveProject = save;
+    idb.failSaves = true;
+    assert.equal(await ws.confirmEditSave(), 'failed');
+    app._isEphemeralMode = () => true;
+    const calls = idb.saveCalls;
+    assert.equal(await ws.confirmEditSave(), 'tab-only');
+    assert.equal(idb.saveCalls, calls);
+  });
+
+  it('requires the immediate localStorage write to succeed when no IndexedDB writer exists', async () => {
+    const app = createMockApp(), storage = createMemoryStorage();
+    const ws = new ProductWorkspace(app, { storage });
+    await ws.bind();
+    app.notes.names.set('4096', 'saved_in_fallback');
+    assert.equal(await ws.confirmEditSave(), 'saved');
+    assert.match([...storage.map.values()][0], /saved_in_fallback/);
+    storage.failWrites = true;
+    assert.equal(await ws.confirmEditSave(), 'failed');
+    const unavailable = new ProductWorkspace(app, { storage: null });
+    await unavailable.bind();
+    assert.equal(await unavailable.confirmEditSave(), 'failed');
+  });
+
   it('uses ensureBinaryId() (bin_sha256_...) as primary hash and keeps fnv1a64 as legacyHash', async () => {
     const app = createMockApp();
     const storage = createMemoryStorage();

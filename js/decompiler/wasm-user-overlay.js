@@ -41,9 +41,9 @@ const C_KEYWORDS = new Set([
 const SIG_HEAD_RE = /^(\s*)(.+?(?:\s+|\s*\*+\s*))([-+]\[[^\]]+\]|[A-Za-z_$~][A-Za-z0-9_$:<>~-]*)\s*\(/;
 const SIG_TAIL_RE = /^\s*(?:\{\s*)?(?:\/\/.*|\/\*.*\*\/)?$/;
 
-function matchSignatureLine(line) {
+function matchSignatureLine(line, head = SIG_HEAD_RE) {
   if (typeof line !== 'string') return null;
-  const hm = SIG_HEAD_RE.exec(line);
+  const hm = head.exec(line);
   if (!hm) return null;
   const openIdx = hm[0].length - 1;
   let depth = 0;
@@ -548,6 +548,60 @@ function isMemberAccessPrefix(str, identStart) {
   return false;
 }
 
+// A stored projection may have been rendered before the user renamed this
+// function. Its own definition belongs to this address; other code tokens do
+// not. Leave symbol resolution and the exportable source untouched.
+const DISPLAY_SIG_HEAD_RE = /^(\s*)(.+?(?:\s+|\s*\*+\s*))([-+]\[[^\]]+\]|[\p{ID_Start}_$~][\p{ID_Continue}$:<>~-]*)\s*\(/u;
+const DISPLAY_RESERVED = new Set([...C_KEYWORDS, ...(
+  'alignas alignof bool constexpr false nullptr static_assert thread_local true typeof typeof_unqual ' +
+  '_Alignas _Alignof _Atomic _BitInt _Decimal32 _Decimal64 _Decimal128 _Generic _Imaginary _Noreturn _Static_assert _Thread_local ' +
+  'and and_eq asm bitand bitor catch char8_t char16_t char32_t compl concept consteval constinit const_cast ' +
+  'co_await co_return co_yield decltype delete dynamic_cast explicit export friend mutable new noexcept not not_eq ' +
+  'operator or or_eq private protected public reinterpret_cast requires static_cast this throw try typeid typename using virtual wchar_t xor xor_eq'
+).split(/\s+/)]);
+export function displayCachedFunctionName(result, addr, notes, knownName = null) {
+  if (!result?.pseudocode || addr == null || !notes) return result;
+  const alias = notes.nameOf?.(addr) ?? notes.names?.get(String(addr));
+  if (typeof alias !== 'string' || !alias || alias.length > 256 || /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/u.test(alias)) return result;
+  const rows = result.pseudocode.split('\n');
+  const i = findSignatureLineIndex(rows, result.lines, DISPLAY_SIG_HEAD_RE);
+  if (i < 0) return result;
+  const row = rows[i], sig = matchSignatureLine(row, DISPLAY_SIG_HEAD_RE);
+  if (!sig || sig[3] === alias) return result;
+  const addrKey = toBigIntSafe(addr);
+  const expected = new Set();
+  if (addrKey != null) {
+    expected.add('sub_' + addrKey.toString(16)); expected.add('sub_' + addrKey.toString(16).toUpperCase());
+  }
+  for (const name of [knownName, result.name]) if (typeof name === 'string') {
+    expected.add(name); expected.add(name.replace(/^_+/, ''));
+  }
+  const meta = result.lines?.[i];
+  if (result.lines && (result.lines.length !== rows.length || (meta?.text ?? meta) !== row)) return result;
+  if (!expected.has(sig[3]) && meta?.kind !== 'sig') return result;
+  let canReplace = /^[\p{ID_Start}_][\p{ID_Continue}]*$/u.test(sig[3]) && !DISPLAY_RESERVED.has(alias) && /^[\p{ID_Start}_][\p{ID_Continue}]*$/u.test(alias);
+  // A cached DTO can lack call or local binding identities. If a declaration
+  // rename could strand a call, shadow a name, or change a function pointer,
+  // show the alias on the signature without rewriting executable tokens.
+  if (canReplace) {
+    let inBlock = false;
+    const pos = sig[1].length + sig[2].length;
+    for (let n = 0; n < rows.length; n++) {
+      const line = n === i ? row.slice(0,pos) + ' ' + row.slice(pos + sig[3].length) : rows[n];
+      const state = scanLineCodeState(line, inBlock);
+      inBlock = state.nextInBlockComment;
+      if ((state.codeOnly.match(/[\p{ID_Start}_$][\p{ID_Continue}$]*/gu) || []).some(t => t === sig[3] || t === alias)) {
+        canReplace = false; break;
+      }
+    }
+  }
+  const pos = sig[1].length + sig[2].length;
+  rows[i] = canReplace ? row.slice(0,pos) + alias + row.slice(pos + sig[3].length)
+    : row + ' /* display name: ' + alias.replace(/\*\//g,'* /').replace(/\?\?\//g,'? ? /') + ' */';
+  const lines = result.lines?.map((item,n) => n !== i ? item : typeof item === 'string' ? rows[i] : {...item,text:rows[i]});
+  return {...result, pseudocode:rows.join('\n'), ...(lines ? {lines} : {})};
+}
+
 // REG-DISPLAY-RENAME (decompile-engine-field): feeding ダメージ計算 to the
 // ASCII-only ABI used to select a different engine and change memcpy's arguments.
 // Keep the underlying names for analysis, then label only code tokens on display.
@@ -750,9 +804,9 @@ function collectCodeIdentifiers(rawLines, selectorsByLine = null) {
 
 /* ── Signature & Declaration Helpers ────────────────────────────────────── */
 
-function findSignatureLineIndex(rawLines, metaLines) {
+function findSignatureLineIndex(rawLines, metaLines, head = SIG_HEAD_RE) {
   if (Array.isArray(metaLines) && metaLines.length === rawLines.length) {
-    const sigIdx = metaLines.findIndex((l, idx) => l && l.kind === 'sig' && matchSignatureLine(rawLines[idx]) !== null);
+    const sigIdx = metaLines.findIndex((l, idx) => l && l.kind === 'sig' && matchSignatureLine(rawLines[idx], head) !== null);
     if (sigIdx >= 0) return sigIdx;
   }
   let inBlockComment = false;
@@ -762,7 +816,7 @@ function findSignatureLineIndex(rawLines, metaLines) {
     const trimmed = codeOnly.trim();
     if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('typedef ')) continue;
     if (trimmed.endsWith(';')) continue;
-    if (matchSignatureLine(rawLines[i]) !== null) return i;
+    if (matchSignatureLine(rawLines[i], head) !== null) return i;
   }
   return -1;
 }
