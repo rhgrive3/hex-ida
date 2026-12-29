@@ -23,6 +23,10 @@
   :root {
     --line-h: 44px !important;
     --list-row-h: 44px;
+    /* REG-CONTROL-LANGUAGE (tests/ui/workbench-columns.browser.mjs): keep
+       virtual explorer row height aligned with the 44px touch buttons below
+       (native.css otherwise sets 36px on narrow viewports). */
+    --index-row-h: 44px;
     --nt-bar-h: 48px;
   }
   .product-ui-ready :is(.app, .sheet, .menu, .dialog, .hex-popover, .hex-modal, .hex-drawer)
@@ -59,7 +63,10 @@
     top: var(--ui-visual-top, 0px);
   }
   .product-ui-ready.ui-keyboard-open .app .ui-route-host { padding-bottom: 0; }
-  .product-ui-ready.ui-keyboard-open .app > .ui-bottom-nav { transform: none; pointer-events: auto; }
+  /* REG-KEYBOARD-NAV (tests/ui/browser.mjs): on narrow screens keep the closed
+     fixed bottom nav out of the keyboard hit area (pointer-events: none from
+     mobile.css); only keep nav interactive inside an open drawer or wide sidebar. */
+  .product-ui-ready.ui-keyboard-open .app.nt-side-open > .ui-bottom-nav { transform: none; pointer-events: auto; }
   .product-ui-ready :is(.sheet, .hex-modal, .hex-drawer, .hex-popover, .dialog) {
     --visible-top: calc(var(--ui-visual-top, 0px) + var(--ui-safe-top) + 8px);
     --visible-space: calc(var(--ui-visual-height) - var(--ui-safe-top) - var(--ui-safe-bottom) - 16px);
@@ -69,6 +76,9 @@
   .product-ui-ready :is(.hex-drawer, .hex-popover) { top: var(--visible-top); }
   .product-ui-ready :is(.hex-modal, .dialog) { top: calc(var(--visible-top) + var(--visible-space) / 2); }
   .product-ui-ready .sheet { bottom: var(--ui-keyboard-inset); }
+}
+@media (any-pointer: coarse) and (min-width: 1000px), (any-pointer: coarse) and (min-width: 744px) and (min-height: 500px) {
+  .product-ui-ready.ui-keyboard-open .app > .ui-bottom-nav { transform: none; pointer-events: auto; }
 }
 @media (any-pointer: coarse) and (min-width: 700px), (min-width: 700px) and (max-width: 743.98px), (min-width: 700px) and (max-width: 999.98px) and (max-height: 499.98px) {
   .product-ui-ready .sheet {
@@ -120,4 +130,12 @@
   }
   .product-ui-ready.ui-keyboard-open .nt-side-open .ui-function-list-body { min-height: 44px; }
   .product-ui-ready.ui-keyboard-open .nt-side-open .ui-function-list-foot { position: static; flex: none; }
+}
+/* REG-SOURCE-LIST-TAP (tests/ui/workbench-columns.browser.mjs): landscape
+   drawer uses a 50px header offset and one-row 52px icon nav (native.css:1046). */
+@media (max-width: 999.98px) and (max-height: 499.98px) {
+  .product-ui-ready.ui-keyboard-open .nt-side-open {
+    --drawer-header: clamp(0px, calc(var(--drawer-height) - 152px), 50px);
+    --drawer-nav: clamp(0px, calc(var(--drawer-height) - var(--drawer-header) - 108px), 52px);
+  }
 }

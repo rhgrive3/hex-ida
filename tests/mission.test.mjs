@@ -286,3 +286,35 @@ test('REG-MISSION-NOT-PROGRESS: the checklist does not read as analysis progress
     if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin;
   }
 });
+
+test('REG-MISSION-STATUS-PRESERVE: autoAnalysisStatus transitions update status text in place without detaching mission action buttons', async () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const env = makeDomEnv();
+  globalThis.document = env.doc;
+  globalThis.window = env.win;
+  try {
+    const app = fakeApp();
+    const values = { fileInfo:{ name:'sample-arm64' } };
+    const subs = new Set();
+    app.store = { get:key => values[key], subscribe:fn => { subs.add(fn); return () => subs.delete(fn); } };
+    const publish = model => { values.autoAnalysisStatus = model; for (const fn of subs) fn(values, { autoAnalysisStatus:model }); };
+    markMission(app, 'open-function', 0x1000n);
+    markMission(app, 'read-pseudo', true);
+    const wrap = buildMissionSection(app, {});
+    wrap.isConnected = true;
+    const actionBtn = wrap.querySelectorAll('button')[0];
+    assert.ok(actionBtn, 'mission has an active action button');
+    publish({ running:true, text:'…' });
+    assert.equal(wrap.querySelectorAll('button')[0], actionBtn, 'running transition keeps the live action button');
+    publish({ partial:true, text:'partial' });
+    assert.equal(wrap.querySelectorAll('button')[0], actionBtn, 'partial transition keeps the live action button');
+    publish({ done:true, text:'' });
+    assert.equal(wrap.querySelectorAll('button')[0], actionBtn, 'done transition keeps the live action button');
+    wrap._cleanupMission();
+    assert.equal(subs.size, 0);
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+    if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin;
+  }
+});
