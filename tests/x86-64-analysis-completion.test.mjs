@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { AnalysisQueryAPI, createAppAnalysisQueryAdapter } from '../js/analysis/query/index.js';
+import { captureAppAnalysisState, applyAppAnalysisState } from '../js/cache/analysis-resume.js';
+import { lang, setLang } from '../js/i18n.js';
+import { queryFunctionsFast } from '../js/ui/explorer-index.js';
 import { App } from '../js/app.js';
 import { Backend } from '../js/backend.js';
 import { ArtifactAnalysisOrchestrator } from '../js/cache/artifact-orchestration.js';
@@ -78,6 +82,39 @@ for (const [name, build, entry, installed] of [
     assert.deepEqual(symbols.functionDiscovery.reasons, [app.codeRegion().id + ':platform-function-discovery-not-exhaustive']);
     assert.ok(reasonText(symbols.functionDiscovery.reasons[0]));
     assert.ok(reasonText(program.queryIncompleteReason));
+    if (installed) {
+      // REG-X64-QUERY-REASONS: a local miss cannot prove absence. The
+      // unsupported graph has a different cause from metadata-only starts.
+      app.store.set({ symbolsReady:true });
+      const api = new AnalysisQueryAPI(createAppAnalysisQueryAdapter(app));
+      const originalLang = lang();
+      t.after(() => setLang(originalLang));
+      for (const [locale, startsText, graphText] of [
+        ['en', /Function starts came from file metadata/, /Whole-program call/],
+        ['ja', /ファイルのメタデータ/, /このバイナリではプログラム全体/],
+      ]) {
+        setLang(locale);
+        const snapshot = await api.snapshot();
+        const reason = symbols.functionDiscovery.reasons[0];
+        for (const filter of [{}, { name:'missing-symbol' }]) {
+          const result = await api.functions(snapshot, filter, { limit:20 });
+          assert.equal(result.status.completeness, 'partial');
+          assert.equal(result.status.reason, reason);
+          assert.match(reasonText(result.status.reason), startsText);
+          assert.equal(result.page.total, null);
+        }
+        const callers = await api.callers(snapshot, entry, { limit:20 });
+        assert.equal(callers.status.completeness, 'unsupported');
+        assert.equal(callers.status.reason, 'unsupported-program-analysis');
+        assert.match(reasonText(callers.status.reason), graphText);
+        const fast = await queryFunctionsFast(app, 'missing-symbol', { limit:20 });
+        assert.equal(fast.complete, false);
+        assert.equal(fast.total, null);
+        assert.deepEqual(fast.items, []);
+        assert.equal(fast.reason, reason);
+        assert.match(reasonText(fast.reason), startsText);
+      }
+    }
   });
 }
 
@@ -112,3 +149,123 @@ for (const restored of [false, true]) {
     assert.equal(requests.length, 1, 'authoritative discovery still bypasses the scanner');
   });
 }
+
+const text = { id:'text', vmAddr:0x100000300n, fileOffset:0x300n, size:256n * 1024n, exec:true };
+const seeds = BigUint64Array.from({ length:500 }, (_, i) => text.vmAddr + BigInt(i * 16));
+
+function seededApp(region, backend = {}) {
+  const app = makeApp({ gen:1, ...backend }, [region], { funcs:seeds, allSeedsExact:true });
+  app.store.set({ architecture:'arm64', instructionAlignment:4, currentRegion:region });
+  app.updateChrome = () => {};
+  return app;
+}
+
+for (const installed of [false, true]) {
+  test('REG-WO5-DISCOVERY: 128 MiB ARM64 text defers discovery without coverage reads, installed=' + installed, async () => {
+    const region = { ...text, size:128n * 1024n * 1024n };
+    const calls = [];
+    const app = seededApp(region, {
+      guessFunctions() { calls.push('guess'); return { starts:seeds, complete:true }; },
+      classifyExecutableCoverage() { calls.push('classify'); return null; },
+      readAt() { calls.push('read'); return null; },
+    });
+    if (installed) {
+      installDemandDrivenAnalysis(app);
+      installSharedAppArtifacts(app);
+    }
+    const symbols = await app.ensureFunctions(region, { autoWasm:true });
+    assert.deepEqual(calls, []);
+    assert.deepEqual(symbols.funcs, seeds);
+    assert.equal(symbols.functionStartsComplete, false);
+    assert.equal(symbols.functionDiscovery.attempted, false);
+    assert.equal(symbols.functionDiscovery.complete, false);
+    assert.equal(symbols.functionDiscovery.capped, true);
+    assert.deepEqual(symbols.functionDiscovery.reasons, ['function-discovery-byte-budget']);
+    assert.ok(reasonText(symbols.functionDiscovery.reasons[0]));
+  });
+}
+
+test('REG-WO5-DISCOVERY: the limit applies to aggregate bytes and preserves completed manual discovery', async () => {
+  const region = { ...text, size:32n * 1024n * 1024n };
+  const calls = [];
+  const app = seededApp(region, {
+    guessFunctions(id) { calls.push(id); return { starts:seeds, complete:true }; },
+  });
+  const extra = { ...text, id:'other', vmAddr:text.vmAddr + region.size, size:4n };
+  const deferred = await app.ensureFunctions(extra, { autoWasm:true });
+  assert.equal(deferred.functionDiscovery.complete, false);
+  assert.deepEqual(calls, []);
+  const manual = await app.ensureFunctions(region);
+  assert.deepEqual(calls, ['text']);
+  assert.equal(manual.functionStartsComplete, true);
+  await assert.rejects(app.ensureFunctions(extra, { autoWasm:true }), { code:'FUNCTION_DISCOVERY_INCOMPLETE' });
+  assert.equal(manual.functionDiscovery.complete, true);
+  assert.equal(manual.functionDiscovery.autoWasm, false);
+  assert.deepEqual(calls, ['text']);
+});
+
+test('REG-X64-QUERY-REASONS: a complete index can certify a miss and a partial query fallback cannot', async () => {
+  const complete = makeApp({}, [text], { funcs:seeds, discoveryComplete:true });
+  complete.store.set({ symbolsReady:true });
+  const confirmed = await queryFunctionsFast(complete, 'missing-symbol');
+  assert.equal(confirmed.complete, true);
+  assert.equal(confirmed.total, 0);
+  const reason = 'text:platform-function-discovery-not-exhaustive';
+  const fallback = await queryFunctionsFast({ analysisQueries:{
+    snapshot:async () => ({}),
+    functions:async () => ({ value:[], page:{ total:null, next:null }, status:{ completeness:'partial', reason } }),
+  } }, 'missing-symbol');
+  assert.equal(fallback.complete, false);
+  assert.equal(fallback.total, null);
+  assert.equal(fallback.reason, reason);
+});
+
+function scannedRegion() {
+  return {
+    regions:[text], regionId:text.id, vmAddr:text.vmAddr,
+    callFrom:new BigUint64Array([text.vmAddr]), callTo:new BigUint64Array([seeds[1]]), callCount:1,
+    refFrom:new BigUint64Array(), refTo:new BigUint64Array(), refKind:new Uint8Array(), refCount:0,
+    kinds:new Uint8Array(8), kindsCovered:8, words:8, callsCapped:false, refsCapped:false,
+    completeness:{ complete:true, reasons:[], regionCount:1, expectedRegionCount:1 },
+  };
+}
+
+for (const state of ['legacy-skip', 'partial', 'exhaustive']) {
+  test('REG-DISCOVERY-RESUME: restored callers require exhaustive starts, state=' + state, async () => {
+    const source = seededApp(text);
+    source.symbols.functionStartsComplete = state !== 'partial';
+    source.symbols.functionDiscovery = {
+      complete:state !== 'partial', attempted:state !== 'legacy-skip',
+      ...(state === 'legacy-skip' ? { skippedLargeExactSeeds:true } : {}),
+      regions:[], reasons:[], capped:false,
+    };
+    source.programKey = text.id;
+    source.programScan = scannedRegion();
+    const checkpoint = structuredClone(captureAppAnalysisState(source, ['symbols', 'programScan', 'programKey']));
+    const app = seededApp(text);
+    assert.equal(applyAppAnalysisState(app, checkpoint), true);
+    const complete = state === 'exhaustive';
+    assert.equal(app.symbols.functionStartsComplete, complete);
+    assert.equal(app.programScan.completeness.complete, complete);
+    assert.equal(app.program.callersOf(seeds[1]).complete, complete);
+    for (const rebuild of [false, true]) {
+      if (rebuild) app.program = null;
+      const program = await app.ensureProgram();
+      const callers = program.callersOf(seeds[1]);
+      assert.equal(callers.length, 1);
+      assert.equal(callers.complete, complete);
+      if (!complete) assert.ok(program.completeness.reasons.includes('function-discovery-incomplete'));
+    }
+    assert.equal(checkpoint.programScan.completeness.complete, true, 'restore leaves the source checkpoint intact');
+  });
+}
+
+test('REG-DISCOVERY-RESUME: a fresh scan cannot prove complete callers with partial starts', async () => {
+  const app = seededApp(text, {
+    guessFunctions:() => ({ starts:seeds, complete:false }),
+    scanProgram:scannedRegion,
+  });
+  const program = await app.ensureProgram();
+  assert.equal(program.callersOf(seeds[1]).complete, false);
+  assert.ok(program.completeness.reasons.includes('function-discovery-incomplete'));
+});

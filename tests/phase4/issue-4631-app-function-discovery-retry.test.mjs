@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { deferLargeDiscovery } from '../../js/analysis/discovery/function-discovery.js';
 import { readFile } from 'node:fs/promises';
 import { appProducerAbortError, waitForAppProducer } from '../../js/analysis/producer-wait.js';
 import { recordFallback } from '../../js/core/wasm-telemetry.js';
@@ -18,8 +19,9 @@ const Harness = new Function(
   'appProducerAbortError',
   'waitForAppProducer',
   'recordFallback',
+  'deferLargeDiscovery',
   `return class Harness {\n  syncSymbolsStore() {}\n${methodSource}\n}`,
-)(EMPTY_INDEX, UnusedSymbolIndex, 400_000, appProducerAbortError, waitForAppProducer, recordFallback);
+)(EMPTY_INDEX, UnusedSymbolIndex, 400_000, appProducerAbortError, waitForAppProducer, recordFallback, deferLargeDiscovery);
 
 function makeHarness(responses) {
   const app = new Harness();

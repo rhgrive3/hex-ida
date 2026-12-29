@@ -31,9 +31,9 @@ truncated CALL and exactly the same symbol extent.
 1. `tools/validation/quality-metrics/product.mjs:82-89` checks metadata,
    discovery and program results independently. `js/platform/analysis-result.js:1231-1237`
    distinguishes exact known seeds from exhaustive discovery.
-   `js/app.js:1715-1717,1760,1786-1799` asks for regional discovery.
-   `js/app.js:1900-1917,1942-1943` also requests a program scan. The
-   installed UX uses `js/analysis/demand-driven-runtime.js:644-682,731-736`
+   `js/app.js:1716-1718,1762,1788-1801` asks for regional discovery.
+   `js/app.js:1902-1919,1944-1948` also requests a program scan. The
+   installed UX uses `js/analysis/demand-driven-runtime.js:646-684,733-738`
    and `js/analysis/shared-app-artifacts.js:683-716` with the same backend.
 2. `js/backend.js:631-637,855,1349-1359,1515-1531` sends x86-64 ELF
    and PE to the platform worker. Routing is correct. The classic scanner
@@ -52,13 +52,25 @@ truncated CALL and exactly the same symbol extent.
    absence of callers or references.
 5. A separate base shortcut at `js/app.js:1729-1734` bypassed the
    producer for 500 starts and 256 KiB even with incomplete metadata.
-   Removing it can increase work for large inputs on the direct App path.
-   The normal authoritative fast path remains. `js/symbols.js:138-154`
-   invalidates the obsolete shortcut's two persisted completion claims
-   when restoring a checkpoint (`js/cache/analysis-resume.js:83-85,146-149`).
-   The worker now supplies its single reason in both formats consumed
-   by callers. Region diagnostics preserve the metadata limitation.
-   `js/ui/primitives.js:109-116` explains it and the unavailable graph.
+   Both paths now retain the seeds and report a partial result when a
+   scan is deferred. The ARM64 budget applies above 32 MiB of combined
+   executable regions with at least 500 exact seeds. This conservative
+   scheduling limit prevents the 128 MiB regression before worker reads or
+   gap classification start. It makes no claim about instruction coverage.
+   See `js/analysis/discovery/function-discovery.js:3-27`,
+   `js/app.js:1736` and `js/analysis/demand-driven-runtime.js:580`.
+6. `js/symbols.js:138-154` rejects obsolete `skippedLargeExactSeeds`
+   claims. `js/cache/analysis-resume.js:169-188` keeps observed edges but
+   downgrades the cached scan and the live graph if exhaustive discovery
+   cannot be established. Direct program scans also record incomplete
+   discovery before merging results (`js/app.js:1944-1948`).
+7. The region-qualified worker reason now reaches both function query
+   paths. Graph queries prioritize the unsupported program operation
+   (`js/analysis/query/app-adapter.js:2458,2488,2564,2608,2653`).
+   A miss in a partial Explorer index has an unknown total
+   (`js/ui/explorer-index.js:581-589`). `js/ui/primitives.js:109-120`
+   explains the scan limit, metadata limitation and unavailable graph in
+   Japanese and English.
 
 ## Engine boundary
 

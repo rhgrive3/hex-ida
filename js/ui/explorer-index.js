@@ -1,3 +1,5 @@
+import { getCanonicalCounts } from './canonical-counts.js';
+import { discoveryIncompleteReason } from '../analysis/discovery/function-discovery.js';
 import { demangleSymbol } from '../analysis/types/core/symbol-demangler.js';
 import { isMappedRegion } from '../binary/region-lookup.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
@@ -511,6 +513,8 @@ export async function queryFunctionsFast(
     const fetchLimit = needsPostProcess ? Math.max(start + count, 2000) : count;
     const rows = await queryFunctions(app, query, { signal, offset: fetchOffset, limit: fetchLimit });
     if (signal?.aborted) throw abortError();
+    const pageComplete = rows?.completeness === 'complete';
+    const reason = rows?.queryStatus?.reason ?? null;
     const rawList = Array.isArray(rows) ? rows : [];
     const matched = [];
     let excludedCount = 0;
@@ -531,17 +535,17 @@ export async function queryFunctionsFast(
       const items = matched.slice(start, start + count).map(functionItem);
       return {
         items,
-        total: matched.length,
-        excludedCount,
-        complete: (rows?.completeness ? rows.completeness === 'complete' : true) && rows?.queryPage?.next == null,
+        total: pageComplete || matched.length ? matched.length : null,
+        excludedCount, reason,
+        complete: pageComplete && rows?.queryPage?.next == null,
       };
     }
     const items = matched.map(functionItem);
     return {
       items,
-      total: rows?.queryPage?.total ?? items.length,
-      excludedCount,
-      complete: rows?.completeness ? rows.completeness === 'complete' : true,
+      total: rows?.queryPage?.total ?? (pageComplete ? items.length : null),
+      excludedCount, reason,
+      complete: pageComplete,
     };
   }
 
@@ -575,7 +579,14 @@ export async function queryFunctionsFast(
 
   const total = matched.length;
   const items = matched.slice(start, start + count).map(functionItem);
-  return { items, total, excludedCount, complete: true };
+  // REG-X64-QUERY-REASONS (tests/x86-64-analysis-completion.test.mjs):
+  // local matches support pagination, but a miss in a partial index cannot
+  // establish a zero total.
+  const complete = getCanonicalCounts(app).functions.countState === 'complete';
+  return {
+    items, total:complete || total > 0 ? total : null, excludedCount, complete,
+    reason:complete ? null : discoveryIncompleteReason(symbols),
+  };
 }
 
 function stringIndexState(rows) {

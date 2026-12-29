@@ -169,9 +169,23 @@ function prepareAnalysisState(app, snapshot) {
   if (Object.prototype.hasOwnProperty.call(snapshot, 'programScan') && snapshot.programScan != null
       && !noProgramRegionsRead(snapshot.programScan)) {
     const primary = app.codeRegion?.() || null;
-    prepared.programScan = snapshot.programScan;
+    // REG-DISCOVERY-RESUME (tests/x86-64-analysis-completion.test.mjs):
+    // old skippedLargeExactSeeds snapshots also persisted a complete graph.
+    // Keep observed edges but downgrade both the scan cache and live index.
+    const scan = snapshot.programScan;
+    const exhaustive = prepared.symbols?.functionStartsComplete === true
+      && prepared.symbols.functionDiscovery?.complete === true
+      && !prepared.symbols.functionDiscovery.capped && !snapshot.symbols.functionStartsCapped;
+    const reasons = scan.completeness?.reasons;
+    prepared.programScan = exhaustive ? scan : {
+      ...scan, complete:false, truncated:true,
+      completeness:{
+        ...scan.completeness, complete:false,
+        reasons:[...new Set([...(Array.isArray(reasons) ? reasons : []), 'function-discovery-incomplete'])],
+      },
+    };
     prepared.programKey = Object.prototype.hasOwnProperty.call(snapshot, 'programKey') ? snapshot.programKey : null;
-    prepared.program = new ProgramIndex(snapshot.programScan, symbols, primary);
+    prepared.program = new ProgramIndex(prepared.programScan, symbols, primary);
   }
 
   if (snapshot.shapes?.entries) {

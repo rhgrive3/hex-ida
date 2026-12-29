@@ -106,6 +106,10 @@ const REASONS = {
     '関数検出がまだ完了していません。完了後に再確認すると件数が増える場合があります。',
     'Not all functions have been discovered yet.',
   ],
+  'function-discovery-byte-budget': [
+    '実行領域のサイズが解析上限を超えたため、関数検出を保留しました。',
+    'Function discovery was deferred because the executable regions exceed the scan size limit.',
+  ],
   'platform-function-discovery-not-exhaustive': [
     'ファイルのメタデータから関数の開始位置を取得しました。ほかにも関数が存在する可能性があります。',
     'Function starts came from file metadata. Additional functions may be missing.',

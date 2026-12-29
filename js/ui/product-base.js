@@ -1857,7 +1857,7 @@ async function matchingFunctionItems(app, query, options = {}) {
         const total = Number.isSafeInteger(fast.total) && fast.total >= 0 ? fast.total : rows.length;
         const next = offset + rows.length < total ? offset + rows.length : null;
         Object.defineProperty(rows, 'queryPage', {
-          value: { offset, limit, returned: rows.length, total, next },
+          value: { offset, limit, returned: rows.length, total:fast.complete === false ? null : total, next },
           enumerable: false,
           configurable: true,
         });

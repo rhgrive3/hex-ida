@@ -5,6 +5,7 @@
  * store・worker・ビューアと、画面の枠（タイトルバー、ツールバー、状態表示）、
  * それに panels.js のシート群をつなぐ。
  */
+import { deferLargeDiscovery } from './analysis/discovery/function-discovery.js';
 import { fileBackedRegionForAddress, isStringCandidate, isUnmappedFileRegion, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
 import { Store, loadPrefs, savePrefs } from './state.js';
 import { initHexEngineWasmAsync, getHexEngineStatus } from './core/hex-engine-bridge.js';
@@ -1727,11 +1728,12 @@ export class App {
     }
     // REG-X64-SEED-COVERAGE (tests/x86-64-analysis-completion.test.mjs):
     // Even 500 exact seeds in 256 KiB cannot establish that no starts are
-    // missing. Only the completed producer above can bypass discovery.
+    // missing. A budget deferral below must keep the index partial.
     const targets=this.programRegions();
     if(region && region.exec && !targets.some((r)=>r.id===region.id))targets.push(region);
     if(!targets.length)return sym;
     const regionSetKey=targets.map((r)=>r.id).join('|');
+    if (deferLargeDiscovery(sym, targets, this.store.get('architecture'), { autoWasm:strict, regionSetKey })) return sym;
     const fnController = new AbortController();
     const fnControl = { autoWasm:strict, controller: fnController, waiters: 0, settled: false, promise: null };
     const onFnProducerAbort = () => {
@@ -1939,6 +1941,9 @@ export class App {
       if (!scans.length && failures.some(reason => reason.endsWith(':program-scan-failed'))) {
         throw new Error('program-scan-failed');
       }
+      // REG-DISCOVERY-RESUME (tests/x86-64-analysis-completion.test.mjs):
+      // even complete region scans cannot account for undiscovered callers.
+      if (this.symbols?.functionStartsComplete !== true) failures.push('function-discovery-incomplete');
       const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS,autoWasm:options.autoWasm === true},
         options.autoWasm ? scanOrderOps : null);
       throwIfAborted();

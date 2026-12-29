@@ -1,3 +1,4 @@
+import { discoveryIncompleteReason } from '../discovery/function-discovery.js';
 import { scopedAnalysisHost, scopedImmutableSourceIdentity } from './scoped-host.js';
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
 import { buildOverlay } from '../../narrate.js';
@@ -2454,7 +2455,7 @@ export function createAppAnalysisQueryAdapter(app) {
         return {
           value:rows,
           page:{ offset, limit, returned:rows.length, total:indexComplete ? count : null, next:end < count ? end : null },
-          status:{ completeness:indexComplete ? 'complete' : 'partial', paged:true, reason:indexComplete ? null : count < symbols.funcs.length ? 'function-scan-budget' : 'function-discovery-incomplete' },
+          status:{ completeness:indexComplete ? 'complete' : 'partial', paged:true, reason:indexComplete ? null : count < symbols.funcs.length ? 'function-scan-budget' : discoveryIncompleteReason(symbols) },
         };
       }
 
@@ -2484,7 +2485,7 @@ export function createAppAnalysisQueryAdapter(app) {
       return {
         value:rows,
         page:{ offset, limit, returned:rows.length, total:complete ? matched : null, next:hasMore ? offset + rows.length : null },
-        status:{ completeness:complete ? 'complete' : 'partial', paged:true, reason:complete ? null : count < symbols.funcs.length ? 'function-scan-budget' : !scanComplete ? 'function-filter-page-bounded' : 'function-discovery-incomplete' },
+        status:{ completeness:complete ? 'complete' : 'partial', paged:true, reason:complete ? null : count < symbols.funcs.length ? 'function-scan-budget' : !scanComplete ? 'function-filter-page-bounded' : discoveryIncompleteReason(symbols) },
       };
     },
 
@@ -2560,7 +2561,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const program = await app.ensureProgram({ signal:options.signal ?? null, onProgress:options.onProgress, priority:options.priority, budget:options.budget });
       if (!program?.callersOf) return unsupported(id, 'program-index-unavailable');
       if (program.graphCompleteness && (!program.graphCompleteness.supported || program.graphCompleteness.unsupported)) {
-        return unsupported(id, program.graphCompleteness.reasons?.[0] || program.queryIncompleteReason || 'unsupported-program-analysis');
+        return unsupported(id, program.queryIncompleteReason || program.graphCompleteness.reasons?.[0] || 'unsupported-program-analysis');
       }
       if (program.unsupported) {
         return unsupported(id, program.queryIncompleteReason || 'unsupported-program-analysis');
@@ -2604,7 +2605,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const program = await app.ensureProgram({ signal:options.signal ?? null, onProgress:options.onProgress, priority:options.priority, budget:options.budget });
       if (!program?.calleesOf) return unsupported(id, 'program-index-unavailable');
       if (program.graphCompleteness && (!program.graphCompleteness.supported || program.graphCompleteness.unsupported)) {
-        return unsupported(id, program.graphCompleteness.reasons?.[0] || program.queryIncompleteReason || 'unsupported-program-analysis');
+        return unsupported(id, program.queryIncompleteReason || program.graphCompleteness.reasons?.[0] || 'unsupported-program-analysis');
       }
       if (program.unsupported) {
         return unsupported(id, program.queryIncompleteReason || 'unsupported-program-analysis');
@@ -2649,7 +2650,7 @@ export function createAppAnalysisQueryAdapter(app) {
         program = await app.ensureProgram({ signal:options.signal ?? null, onProgress:options.onProgress, priority:options.priority, budget:options.budget });
         if (!program) return unsupported(id, 'program-index-unavailable');
         if (program.graphCompleteness && (!program.graphCompleteness.supported || program.graphCompleteness.unsupported)) {
-          return unsupported(id, program.graphCompleteness.reasons?.[0] || program.queryIncompleteReason || 'unsupported-program-analysis');
+          return unsupported(id, program.queryIncompleteReason || program.graphCompleteness.reasons?.[0] || 'unsupported-program-analysis');
         }
         if (program.unsupported) {
           return unsupported(id, program.queryIncompleteReason || 'unsupported-program-analysis');
