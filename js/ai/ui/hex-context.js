@@ -1,4 +1,4 @@
-import { normalizeOptions, queryCompleteness, queryReason, isStale, abortIfNeeded } from './hex-context-utils.js';
+import { normalizeOptions, queryCompleteness, queryReason, abortIfNeeded } from './hex-context-utils.js';
 import { arm64DisplayOptions } from '../../decompile.js';
 import { scopedAnalysisHost } from '../../analysis/query/scoped-host.js';
 /* Final QueryAPI correctness layer for the first-party AI context.
@@ -7,6 +7,7 @@ import { scopedAnalysisHost } from '../../analysis/query/scoped-host.js';
  * cannot be represented by its historical helpers.
  */
 import {
+  withFreshSnapshot,
   analyzeModelAt as analyzeBaseModelAt,
   createHexAIContext as createBaseHexAIContext,
 } from './hex-context-query-base.js';
@@ -19,32 +20,6 @@ function hasExplicitFalsyAbortReason(signal) {
 function rethrowWithExactAbortReason(signal, error) {
   if (hasExplicitFalsyAbortReason(signal)) throw signal.reason;
   throw error;
-}
-async function withFreshSnapshot(app, operation, options = {}) {
-  const opts = normalizeOptions(options);
-  let last = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    abortIfNeeded(opts.signal);
-    let snapshot;
-    try {
-      snapshot = await app.analysisQueries.snapshot({
-        signal:opts.signal ?? null,
-        onProgress:opts.onProgress,
-        onIdentityProgress:opts.onIdentityProgress,
-      });
-    } catch (error) {
-      rethrowWithExactAbortReason(opts.signal, error);
-    }
-    try {
-      const value = await operation(app.analysisQueries, snapshot);
-      abortIfNeeded(opts.signal);
-      return value;
-    } catch (error) {
-      last = error;
-      if (!isStale(error) || attempt > 0) rethrowWithExactAbortReason(opts.signal, error);
-    }
-  }
-  throw last ?? new Error('analysis-query-retry-exhausted');
 }
 function define(context, name, value) {
   Object.defineProperty(context, name, { value, enumerable:true, configurable:true, writable:false });
@@ -162,6 +137,9 @@ export function createHexAIContext(app, getRoute = () => null) {
     }, opts);
   });
 
+  wrapAbortReason('getDecompile', 1);
+  wrapAbortReason('decompile', 1);
+  wrapAbortReason('findPaths', 2);
   return context;
 }
 

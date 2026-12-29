@@ -127,6 +127,39 @@ test('searchStrings uses the snapshot owner for the whole page and picks up a ne
   }
 });
 
+test('#10241 decompile and path queries keep the snapshot issuer until a stale retry', async () => {
+  for (const create of [createFacadeContext, createBaseContext]) {
+    for (const method of ['decompile', 'causalPath']) {
+      for (const stale of [false, true]) {
+        const calls = [];
+        const query = (owner) => async (snapshot) => {
+          assert.equal(snapshot.snapshotId, owner, 'snapshot issued by a different API');
+          calls.push(owner);
+          if (stale && owner === 'original') {
+            throw Object.assign(new Error('stale'), { code: 'ANALYSIS_SNAPSHOT_STALE' });
+          }
+          return { value: method === 'decompile' ? owner : { paths: [owner] }, completeness: 'complete' };
+        };
+        const replacement = makeQueryApp({ [method]: query('snap-1') });
+        const app = makeQueryApp({
+          async snapshot() {
+            app.analysisQueries = replacement.analysisQueries;
+            return { snapshotId: 'original' };
+          },
+          [method]: query('original'),
+        });
+        const context = create(app);
+        const run = async () => method === 'causalPath'
+          ? (await context.findPaths(1n, 2n)).paths[0]
+          : context.getDecompile ? (await context.getDecompile(1n)).text : context.decompile(1n);
+        assert.equal(await run(), stale ? 'snap-1' : 'original');
+        assert.deepEqual(calls, stale ? ['original', 'snap-1'] : ['original']);
+        assert.equal(await run(), 'snap-1');
+      }
+    }
+  }
+});
+
 test('searchStrings preserves a falsy mid-search abort reason and propagates ordinary failures', async () => {
   const error = new Error('search failed');
   const app = makeQueryApp({ async search() { throw error; } });

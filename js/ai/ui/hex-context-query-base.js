@@ -31,13 +31,15 @@ function safeCount(value, fallback, max = MAX_QUERY_PAGE) {
   return fallback;
 }
 
-async function withFreshSnapshot(app, operation, options = {}) {
+// #10241: snapshot() can replace app.analysisQueries before it resolves.
+// Keep each attempt on its issuer and reacquire only for a stale retry.
+// See wave5-ai-context-local-window.test.mjs.
+export async function withFreshSnapshot(app, operation, options = {}) {
   const opts = normalizeOptions(options);
-  const api = app?.analysisQueries;
-  if (!api) throw new Error('analysis-query-api-unavailable');
-  let last = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; ; attempt++) {
     abortIfNeeded(opts.signal);
+    const api = app?.analysisQueries;
+    if (!api) throw new Error('analysis-query-api-unavailable');
     const snapshot = await api.snapshot({
       signal:opts.signal ?? null,
       onProgress:opts.onProgress,
@@ -48,11 +50,9 @@ async function withFreshSnapshot(app, operation, options = {}) {
       abortIfNeeded(opts.signal);
       return value;
     } catch (error) {
-      last = error;
-      if (!isStale(error) || attempt > 0) throw error;
+      if (attempt > 0 || !isStale(error)) throw error;
     }
   }
-  throw last ?? new Error('analysis-query-retry-exhausted');
 }
 
 function presentationModel(result) {
