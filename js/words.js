@@ -1045,6 +1045,7 @@ acquire, release,
         bridge.recordFallback(`arm64_decode:${reason}`, opts);
       }
     };
+    let isTrap = false;
     try {
       for (let offset = 0; offset < count; offset += CHUNK_WORDS) {
         const chunkLen = (count - offset) < CHUNK_WORDS ? (count - offset) : CHUNK_WORDS;
@@ -1073,19 +1074,23 @@ acquire, release,
       }
       return true;
     } catch (err) {
-      const isTrap = typeof WebAssembly === 'object' && WebAssembly !== null &&
-        typeof WebAssembly.RuntimeError === 'function' &&
-        err instanceof WebAssembly.RuntimeError;
+      // REG-WASM-TRAP-STACK-CLEANUP (tests/audit-9993-batch-report.test.mjs): stack
+      // exhaustion inside WASM is a RangeError. It used to keep the corrupt
+      // instance, and the finally block then reset scratch on trapped exports.
+      isTrap = typeof bridge.isWasmTrapError === 'function' ? bridge.isWasmTrapError(err)
+        : err?.name === 'RuntimeError';
       if (isTrap && wasmEngineApi && typeof wasmEngineApi.invalidateHexEngineInstanceOnTrap === 'function') {
         wasmEngineApi.invalidateHexEngineInstanceOnTrap();
       }
       noteFastFallback(isTrap ? 'wasm_exception' : 'js_exception', { isWasmTrap: isTrap });
       return false;
     } finally {
-      try {
-        ex.hex_engine_scratch_reset();
-      } catch (resetErr) {
-        noteFastFallback('scratch_reset_failed', { error: resetErr });
+      if (!isTrap) {
+        try {
+          ex.hex_engine_scratch_reset();
+        } catch (resetErr) {
+          noteFastFallback('scratch_reset_failed', resetErr);
+        }
       }
     }
   }

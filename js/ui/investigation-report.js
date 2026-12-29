@@ -7,6 +7,7 @@ import { unknownResult, verdictCertainty } from './unknown-result-display.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { cachedProductStrings, canonicalClaimFields, canonicalClaimVerdict, isUnmappedFileRegion, reportHasGaps } from '../analysis/query/product-surface.js';
 import { goalLabel } from '../goals.js';
+import { savedPlace } from './auto-report-view.js';
 import { libraryInfoAt, isFoldable } from '../analysis/library-code.js';
 
 const PIN_VERDICTS = {
@@ -106,6 +107,8 @@ function targetOf(app, pin) {
   if (top.kind === 'field' && top.className && top.field) {
     return { kind: 'field', label: `${caption(top.className)}.${caption(top.field.name).replace(/^_/, '') || '?'}`, addr: null };
   }
+  const place = savedPlace(top);
+  if (place) return { kind:'location', label:place.label, addr:place.addr };
   const addr = address(top.addr ?? top.function ?? top.address ?? top.functionAddr);
   if (addr == null) return null;
   return { kind: 'function', label: top.name || nameAt(app, addr), addr };
@@ -274,12 +277,13 @@ function collectFindings(app) {
     if (out.length < FINDING_LIMIT) pins.push(identity);
     target.label = caption(target.label);
     const label = caption(goalText);
-    const reasons = pin.top.reasons || pin.reasons;
+    const reasons = pin.top.reasons || pin.reasons, place = savedPlace(pin.top);
     append({
       goal: label,
       verdict: pin.verdict,
       target,
-      reasons: Array.isArray(reasons) ? reasons.slice(0, 12).map(reasonText).map(caption).filter(Boolean).slice(0, 3) : [],
+      reasons: place ? [] : Array.isArray(reasons) ? reasons.slice(0, 12).map(reasonText).map(caption).filter(Boolean).slice(0, 3) : [],
+      ...(place && { saved:{ key:caption(pin.top.savedAs), write:place.write } }),
     });
   };
   const ctx = app?.lastGoalContext;
@@ -427,6 +431,9 @@ function indexSections(index, ja) {
 }
 
 function L(ja, en, isJa) { return isJa ? ja : en; }
+const findingReasons = (f, ja) => !f.saved ? f.reasons : [
+  f.saved.key && L(`「${f.saved.key}」として保存される値`, `Saved as "${f.saved.key}"`, ja),
+  f.saved.write && L(`書き込む命令: ${f.saved.write}`, `Writing instruction: ${f.saved.write}`, ja)].filter(Boolean);
 
 function reportVerdict(verdict, ja) {
   const label = typeof verdict === 'string' && Object.hasOwn(VERDICT_TEXT, verdict)
@@ -475,7 +482,7 @@ export function reportMarkdown(model, opts = {}) {
     out.push(`| ${L('目的', 'Goal', ja)} | ${L('答え', 'Answer', ja)} | ${L('判定', 'Verdict', ja)} | ${L('根拠', 'Evidence', ja)} |`, '|---|---|---|---|');
     for (const f of model.findings) {
       const target = f.target.addr != null ? `${md(f.target.label)} (\`${hex(f.target.addr)}\`)` : md(f.target.label);
-      out.push(`| ${md(f.goal)} | ${target} | ${reportVerdict(f.verdict, ja)} | ${f.reasons.map(md).join(' / ')} |`);
+      out.push(`| ${md(f.goal)} | ${target} | ${reportVerdict(f.verdict, ja)} | ${findingReasons(f, ja).map(md).join(' / ')} |`);
     }
   }
   if (model.functions.length) {
@@ -531,7 +538,7 @@ export function reportHtml(model, opts = {}) {
   if (model.findings.length) {
     if (findings.some(f => f.verdict === 'ambiguous')) parts.push(`<p>${L('「候補あり」の場合、答えは不明です。', 'Ambiguous findings have no single answer. Answer: Unknown.', ja)}</p>`);
     parts.push(table([L('目的', 'Goal', ja), L('答え', 'Answer', ja), L('判定', 'Verdict', ja), L('根拠', 'Evidence', ja)], model.findings.map((f) => {
-      return `<tr><td>${esc(f.goal)}</td><td>${esc(f.target.label)}${f.target.addr != null ? ` <code>${esc(hex(f.target.addr))}</code>` : ''}</td><td><span class="v v-${esc(f.verdict)}" data-certainty="${verdictCertainty(f.verdict)}">${esc(reportVerdict(f.verdict, ja))}</span></td><td>${f.reasons.map(esc).join('<br>')}</td></tr>`;
+      return `<tr><td>${esc(f.goal)}</td><td>${esc(f.target.label)}${f.target.addr != null ? ` <code>${esc(hex(f.target.addr))}</code>` : ''}</td><td><span class="v v-${esc(f.verdict)}" data-certainty="${verdictCertainty(f.verdict)}">${esc(reportVerdict(f.verdict, ja))}</span></td><td>${findingReasons(f, ja).map(esc).join('<br>')}</td></tr>`;
     })));
   }
   if (model.functions.length) {

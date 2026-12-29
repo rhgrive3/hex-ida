@@ -21,6 +21,7 @@
 
 import { ByteSource, ByteSourceError, ByteSourceRangeError } from '../binary/source.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
+import { onSignalAbort } from '../analysis/producer-wait.js';
 
 export const DEFAULT_PAGE_SIZE = 64 * 1024;             // 64 KiB
 export const MAX_CONTIGUOUS_PAGE_SIZE = 2 * 1024 * 1024; // 2 MiB
@@ -99,17 +100,12 @@ function bindReadSignal(signal, budget) {
   const controller = new AbortController();
   const onSignal = () => controller.abort(signal.reason);
   const onBudget = () => controller.abort(budgetSignal.reason);
-  const dispose = () => {
-    signal.removeEventListener('abort', onSignal);
-    budgetSignal.removeEventListener('abort', onBudget);
-  };
+  const releases = [];
+  const dispose = () => { for (const release of releases) release(); };
   if (signal.aborted) onSignal();
   else if (budgetSignal.aborted) onBudget();
   else {
-    signal.addEventListener('abort', onSignal, { once: true });
-    budgetSignal.addEventListener('abort', onBudget, { once: true });
-    if (signal.aborted) onSignal();
-    else if (budgetSignal.aborted) onBudget();
+    releases.push(onSignalAbort(signal, onSignal), onSignalAbort(budgetSignal, onBudget));
   }
   return { signal: controller.signal, dispose };
 }
@@ -136,18 +132,17 @@ class ConcurrencyLimiter {
       this.active++;
     } else {
       await new Promise((resolve, reject) => {
-        const entry = { resolve, reject, signal, onAbort: null };
+        const entry = { resolve, release: () => {} };
+        this.queue.push(entry);
         if (signal) {
-          entry.onAbort = () => {
+          entry.release = onSignalAbort(signal, () => {
             const idx = this.queue.indexOf(entry);
             if (idx >= 0) this.queue.splice(idx, 1);
             const err = new RangeReaderError('RangeReader operation was aborted', 'aborted');
             err.cause = signal.reason;
             reject(err);
-          };
-          signal.addEventListener('abort', entry.onAbort, { once: true });
+          });
         }
-        this.queue.push(entry);
       });
     }
     try {
@@ -156,7 +151,7 @@ class ConcurrencyLimiter {
     } finally {
       if (this.queue.length > 0) {
         const next = this.queue.shift();
-        if (next.signal && next.onAbort) next.signal.removeEventListener('abort', next.onAbort);
+        next.release();
         next.resolve();
       } else {
         this.active--;
@@ -441,9 +436,8 @@ export class RangeReader {
 
     return await new Promise((resolve, reject) => {
       let settled = false;
-      const cleanup = () => {
-        signal.removeEventListener('abort', onAbort);
-      };
+      let detach = () => {};
+      const cleanup = () => detach();
       const onAbort = () => {
         if (settled) return;
         settled = true;
@@ -453,11 +447,8 @@ export class RangeReader {
         err.cause = signal.reason;
         reject(err);
       };
-      signal.addEventListener('abort', onAbort, { once: true });
-      if (signal.aborted) {
-        onAbort();
-        return;
-      }
+      detach = onSignalAbort(signal, onAbort);
+      if (settled) return;
       entry.promise.then(
         (page) => {
           if (settled) return;

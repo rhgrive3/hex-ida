@@ -4,6 +4,7 @@ import { addrHex, sizeText } from '../../format.js';
 import { showDecompiler, showCfg, showCallGraphPanel, prettyName } from '../../tools.js';
 import { functionViews, openFunctionView } from '../next-views.js';
 import { decompile as decompileModel } from '../../decompile.js';
+import { engineRequired } from '../../core/hex-engine-bridge.js';
 import { t, pick, isJa } from '../../i18n.js';
 import { buildGoalCandidateSummary, findGoalHighlightLines } from '../function-analysis-presentation.js';
 
@@ -79,9 +80,16 @@ export async function analysisBundle(app, functionId, options = {}) {
     }
     const value = fn?.value ?? null;
     if (value == null) return { snapshot, fn, decompile:null, cfg:null, target };
-    const decompiled = value.decompiler ?? (value.model
-      ? decompileModel(value.model, { name: value.name ?? null, addr:target })
-      : null);
+    let decompiled = value.decompiler ?? null;
+    if (!decompiled && value.model) {
+      const engineOnly = engineRequired(app);
+      try {
+        decompiled = decompileModel(value.model, { name: value.name ?? null, addr:target, ...(engineOnly ? { engineOnly } : {}) });
+      } catch (error) {
+        // REG-ARM64-ENGINE-ONLY: the panel has a place for "no pseudo-C".
+        if (!engineOnly || error?.code !== 'AUTO_WASM_REQUIRED' || error.operation !== 'wasm_rejected') throw error;
+      }
+    }
     const cfgValue = value.pipeline?.cfg ?? value.semanticAnalysis?.pipeline?.cfg ?? value.cfg ?? null;
     const decompile = decompiled == null ? null : { value:decompiled, completeness:fn.completeness, status:fn.status };
     const cfg = cfgValue == null ? null : { value:cfgValue, completeness:fn.completeness, status:fn.status };

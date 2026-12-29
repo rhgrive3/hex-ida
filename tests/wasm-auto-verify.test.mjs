@@ -52,6 +52,19 @@ test('REG-AUTO-VERIFY native SSA matches independent manual queries for direct w
   assert.equal(findValueUpdates(global,{ includeGlobals:true })[0].location.key,'global@100001080');
 });
 
+test('REG-VERIFY-SHRINK-WRAP a new stack slot keeps an earlier argument load, a slot above the entry SP does not',async()=>{
+  const updates=async words=>{
+    const rows=words.map(word=>({ mn:'raw',ops:'',word }));
+    const out=await handlePinpointWorkerMessage({ id:17,addr:base,options:{ autoVerify:true },rows });
+    return findValueUpdates(out.result.model).map(u=>[u.kind,u.location.key]);
+  };
+  const load=0xb9400408, store=0xb9000808, bump=0x11000508, same=0xb9000408, ret=0xd65f03c0;
+  assert.deepEqual(await updates([load,0xa9be4ff4,store,ret]),[['move','x0@8']]);
+  assert.deepEqual(await updates([load,0xa9be4ff4,bump,same,ret]),[['read-modify-write','x0@4']]);
+  // STP x20,x19,[sp]: x0 may legitimately point at this caller-owned slot.
+  assert.deepEqual((await updates([load,0xa9004ff4,bump,same,ret])).filter(u=>u[0]==='read-modify-write'),[]);
+});
+
 test('REG-PURPOSE-DICTIONARY counts duplicates but emits the first source row once',async()=>{
   const ex=getHexEngineExports();
   const read=(words,n=3,count=2)=>{

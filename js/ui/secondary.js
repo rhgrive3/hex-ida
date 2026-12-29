@@ -113,7 +113,7 @@ function renderSettings(app, router) {
     }));
     if (app.prefs.explain && !styleHint) {
       code.body.append(settingRow(pick('解説の形式', 'Explanation style'), 'note-style', [
-        ['ja', pick('日本語', 'Plain')],
+        ['ja', pick('文章', 'Plain')],
         ['pseudo', pick('疑似C', 'Pseudocode')],
         ['both', pick('両方', 'Both')],
       ], app.prefs.noteStyle || 'ja', (key) => { app.setNoteStyle(key); render(); }));
@@ -195,22 +195,22 @@ function renderHelp(app, router) {
   const actions = list();
   actions.append(listRow({
     icon: 'investigate',
-    title: pick('知りたいことから調べる', 'Investigate a question'),
+    title: pick('調べる', 'Investigate'),
     onClick: () => router.navigate('/investigate'),
   }));
   actions.append(listRow({
     icon: 'learn',
-    title: pick('基礎から学ぶ', 'Learn from the basics'),
+    title: pick('ARM64 入門', 'ARM64 basics'),
     onClick: () => router.navigate('/learn'),
   }));
   actions.append(listRow({
     icon: 'type',
-    title: pick('用語を調べる', 'Open glossary'),
+    title: pick('用語集', 'Glossary'),
     onClick: () => router.navigate('/learn?mode=glossary'),
   }));
   actions.append(listRow({
     icon: 'sample',
-    title: pick('練習用サンプルを開く', 'Open practice sample'),
+    title: pick('サンプルを開く', 'Open sample'),
     onClick: () => app.openSample(),
   }));
 
@@ -218,22 +218,22 @@ function renderHelp(app, router) {
   const shortcuts = card(pick('キーボードショートカット', 'Keyboard Shortcuts'), { className: 'ui-shortcuts-card' });
   const shortcutRows = h('dl', 'ui-shortcuts');
   const shortcutItems = [
-    ['Ctrl/Cmd+K · / · G', '検索 / ジャンプを開く', 'Open search / Jump to address'],
+    ['Ctrl/Cmd+K · / · G', '検索 / ジャンプ', 'Search / Jump'],
     ['Alt+←/→ · ⌘[/]', '戻る / 進む', 'Back / Forward'],
     ['N', 'リネーム', 'Rename function or symbol'],
     [';', 'メモを追加・編集', 'Add or edit comment'],
-    ['X', '参照元（Xref）を表示します（関数内では「呼び出し」タブ）。', 'Show cross-references (the Calls tab for a function)'],
-    ['Space', 'アセンブリと疑似C を切り替えます（コード行でも使用可能）。', 'Toggle assembly / Pseudo-C (also on a code line)'],
+    ['X', '参照元（関数内は「呼び出し」）', 'References (Calls in a function)'],
+    ['Space', 'アセンブリ / 疑似C 切替', 'Toggle assembly / Pseudo-C'],
     ['Y', '型を編集（変数・関数）', 'Edit type (variable or function)'],
-    ['Shift+S', '値の流れをたどる（スライス）', 'Trace a value (slice)'],
+    ['Shift+S', '値の流れ（スライス）', 'Trace a value (slice)'],
     ['Shift+E', '相互運用データを書き出す', 'Export interop data'],
     ['B', 'ブックマークを切り替え', 'Toggle bookmark'],
-    ['A', '命令をアセンブルして書き換えます（パッチ）。', 'Assemble / patch the instruction'],
-    ['Shift+I', '条件分岐を反対にする', 'Invert the conditional branch'],
-    ['Shift+N', '命令を NOP に置き換えます（分岐や呼び出しの無効化）。', 'Convert to nop (never branch / skip call)'],
-    ['Ctrl/Cmd+Z', '直前の名前変更・メモ・パッチを元に戻します。', 'Undo last rename, comment or patch'],
+    ['A', '命令の書き換え（パッチ）', 'Patch instruction'],
+    ['Shift+I', '条件分岐を反転', 'Invert conditional branch'],
+    ['Shift+N', '命令を NOP に置換', 'Replace with NOP'],
+    ['Ctrl/Cmd+Z', '元に戻す（名前・メモ・パッチ）', 'Undo rename, comment or patch'],
     ['Ctrl/Cmd+F', '現在の画面内を検索', 'Find in current view'],
-    ['?', 'ヘルプとショートカット一覧を開きます。', 'Open Help & shortcuts'],
+    ['?', 'ヘルプ / ショートカット', 'Help / Shortcuts'],
   ];
   for (const [keys, ja, en] of shortcutItems) {
     const row = h('div', 'ui-shortcut');

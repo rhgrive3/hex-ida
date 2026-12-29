@@ -1,8 +1,38 @@
 /* Browser instrumentation injected via page.addInitScript + CDP heap polling. */
+import fs from 'node:fs';
+
+/** Private resident memory of every process below this one, 0 where /proc is missing. */
+export function browserPrivateBytes(rootPid = process.pid) {
+  let pids;
+  try { pids = fs.readdirSync('/proc').filter((name) => /^\d+$/.test(name)); } catch { return 0; }
+  const children = new Map();
+  for (const pid of pids) {
+    try {
+      const parent = Number(fs.readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) \S+ /s, '').split(' ')[0]);
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent).push(Number(pid));
+    } catch { /* the process has ended */ }
+  }
+  let total = 0;
+  for (const queue = [...(children.get(rootPid) || [])]; queue.length;) {
+    const pid = queue.pop();
+    queue.push(...(children.get(pid) || []));
+    try {
+      const rows = fs.readFileSync(`/proc/${pid}/smaps_rollup`, 'utf8');
+      for (const [, kb] of rows.matchAll(/^Private_(?:Clean|Dirty):\s+(\d+) kB/gm)) total += Number(kb) * 1024;
+    } catch { /* the process has ended */ }
+  }
+  return total;
+}
 
 export function buildInitScript() {
   return () => {
     if (globalThis.__hexUxProbe) return;
+
+    const fallbacks = Object.create(null);
+    if (typeof BroadcastChannel === 'function') {
+      new BroadcastChannel('hex-probe-fallbacks').onmessage = ({ data }) => { fallbacks[data] = (fallbacks[data] || 0) + 1; };
+    }
 
     const state = {
       abortListenerAdds: 0,
@@ -104,6 +134,7 @@ export function buildInitScript() {
     }
 
     globalThis.__hexUxProbe = {
+      fallbacks: () => ({ ...fallbacks }),
       snapshot() {
         const topStacks = Array.from(state.stackFrameCounts.entries())
           .sort((a, b) => b[1] - a[1])
@@ -155,7 +186,14 @@ export async function attachPageCollectors(page) {
 
   let cdp = null;
   let heapPeakBytes = 0;
+  let browserPeakBytes = 0;
   let timer = null;
+  // The JS heap of the page leaves out workers and WASM memories. Sum the
+  // resident private memory of this browser's processes as well (Linux only).
+  const sampleBrowser = () => {
+    const bytes = browserPrivateBytes();
+    if (bytes > browserPeakBytes) browserPeakBytes = bytes;
+  };
 
   try {
     cdp = await page.context().newCDPSession(page);
@@ -170,7 +208,7 @@ export async function attachPageCollectors(page) {
       }
     };
     await sampleHeap();
-    timer = setInterval(sampleHeap, 1000);
+    timer = setInterval(() => { void sampleHeap(); sampleBrowser(); }, 1000);
   } catch {
     cdp = null;
   }
@@ -179,7 +217,13 @@ export async function attachPageCollectors(page) {
     getStaleErrors: () => staleErrors,
     getConsoleErrors: () => consoleErrors.slice(),
     getHeapPeakBytes: () => heapPeakBytes,
-    resetHeapPeak: () => { heapPeakBytes = 0; },
+    resetHeapPeak: () => { heapPeakBytes = 0; browserPeakBytes = 0; },
+    getBrowserPeakBytes: () => browserPeakBytes || null,
+    // A page that cannot answer must not count as a page without fallbacks.
+    getFallbacks: () => page.evaluate(() => {
+      if (!window.__hexUxProbe?.fallbacks) throw new Error('the page lost its fallback counter');
+      return window.__hexUxProbe.fallbacks();
+    }),
     async sampleHeapNow() {
       if (!cdp) return heapPeakBytes;
       try {

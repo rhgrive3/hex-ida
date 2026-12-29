@@ -1,4 +1,5 @@
 import { recordFallback } from '../core/wasm-telemetry.js';
+import { requestUsesEngine } from '../core/hex-engine-bridge.js';
 import { runDiffInWorker } from './runtime.js';
 import { createSymmetricCodeFunctionSet, SYMMETRIC_CODE_PROFILE } from './symmetric-function-set.js';
 
@@ -89,7 +90,7 @@ function splitLimit(remaining, size, remainingBytes) {
   if (!(remaining > 0) || remainingBytes <= 0n) return 0;
   return Math.max(1, Math.min(remaining, Number((BigInt(remaining) * size + remainingBytes - 1n) / remainingBytes)));
 }
-async function discoverBaselineFunctions(baseline, { signal = null, onProgress = null } = {}) {
+async function discoverBaselineFunctions(baseline, { signal = null, onProgress = null, autoWasm = false } = {}) {
   const symbols = baseline?.symbols;
   if (!symbols || symbols.functionStartsComplete === true) return symbols;
   const regions = executableRegions(baseline?.slice?.regions || []);
@@ -109,7 +110,7 @@ async function discoverBaselineFunctions(baseline, { signal = null, onProgress =
     }
     const request = baseline.backend.guessFunctions(region.id, share, (progress) => {
       try { onProgress?.({ phase:'baseline-functions', region:region.id, done:index + (progress?.all ? Math.min(1, progress.done / progress.all) : 0), all:regions.length }); } catch { recordFallback('symmetric-workspace-runtime:catch_L110'); }
-    });
+    }, ...(autoWasm ? [{ autoWasm }] : []));
     try {
       const result = await requestWithSignal(request, signal);
       const rawStarts = result?.starts;
@@ -234,7 +235,9 @@ export function installSymmetricWorkspaceDiff(app) {
       }
     };
     try {
-      await discoverBaselineFunctions(baseline, options);
+      // REG-ARM64-ENGINE-ONLY: both sides of a comparison find their functions
+      // in the same way, or a changed boundary looks like a changed program.
+      await discoverBaselineFunctions(baseline, { ...options, autoWasm:requestUsesEngine(app, null) && /^arm64e?$/i.test(baseline?.architecture ?? '') });
       throwIfAborted(options.signal);
       assertCurrent();
       baseline.functions = await createSymmetricCodeFunctionSet({

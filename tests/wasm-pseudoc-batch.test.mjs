@@ -72,7 +72,7 @@ test('automatic ARM64 pseudo-C actually runs the batch and the native style core
   assert.ok(result.sourceMap.length>0);
 });
 
-test('REG-WASM-OPTIONAL-STYLE: a guarded vector bitcast keeps native C and its full entry mapping',()=>{
+test('REG-WASM-OPTIONAL-STYLE: a vector bitcast is styled in the engine and keeps its text and source lines',()=>{
   const words=[
     0xd10103ff,0xa9024ff4,0xa9037bfd,0x9100c3fd,0xaa0003f3,0x3dc007a0,
     0xf94013a8,0xa900fc1f,0xf0019ee9,0x91164129,0xf8018409,0xf9000be8,
@@ -86,10 +86,13 @@ test('REG-WASM-OPTIONAL-STYLE: a guarded vector bitcast keeps native C and its f
   const actual=decompile(model,opts);
   assert.equal(actual.engine,'wasm');
   assert.match(raw.pseudocode,/union \{ unsigned __int128 from;/);
-  assert.equal(actual.pseudocode,raw.pseudocode);
-  assert.deepEqual(actual.sourceMap,raw.sourceMap);
-  assert.deepEqual(actual.lines,raw.lines);
-  assert.ok(actual.warnings.includes('wasm-style-skipped:guarded-scope'));
+  // REG-STYLE-INLINE-UNION: its member list was taken for local variables.
+  const bitcast=/\(\(union \{ unsigned __int128 from; hex_vec128_t to; \}\)\{ \.from = \w+ \}\)\.to/;
+  assert.match(raw.pseudocode,bitcast);
+  assert.match(actual.pseudocode,bitcast);
+  assert.notEqual(actual.pseudocode,raw.pseudocode);
+  assert.ok(!actual.warnings.some(w=>w.startsWith('wasm-style-skipped:')));
+  assert.ok(actual.sourceMap.length>0);
   assert.throws(()=>decompile(model,{...opts,_engine:'js'}),{code:'AUTO_WASM_REQUIRED'});
 });
 

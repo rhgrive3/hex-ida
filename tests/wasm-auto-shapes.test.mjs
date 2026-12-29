@@ -39,7 +39,7 @@ test('automatic shape cache retries cancelled and partial worker scans without u
       assert.equal(automatic, true);
       return scans[calls++];
     } },
-    store: { get: () => null }, codeRegion: () => ({id:1}),
+    store: { get: () => null }, codeRegion: () => ({id:1}), programRegions: () => [{id:1}],
     shapes:new Map(), ensureAutoShapes:App.prototype.ensureAutoShapes,
     ensureShapes() { assert.fail('unexpected manual scan'); },
   };

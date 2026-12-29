@@ -1,3 +1,4 @@
+import { requestUsesEngine } from '../../core/hex-engine-bridge.js';
 import { isStringCandidate, isUnmappedFileRegion } from '../../binary/region-lookup.js';
 import { classifyFunction, discoverSubsystems } from '../../recognition/classifier.js';
 import { recognitionVendorContext } from '../library-code.js';
@@ -530,7 +531,7 @@ export function createProductSurfaceQueries(app) {
 
     async strings(snapshot, query = {}, page = {}, options = {}) {
       await assertCurrentSnapshot(app, snapshot, options);
-      const state = stringState(app, snapshot, options.autoWasm === true);
+      const state = stringState(app, snapshot, requestUsesEngine(app, options));
       const initialCursor = state.cursor;
       const needle = queryText(query.text ?? query.query ?? '');
       const { offset, limit } = pageOf(page);

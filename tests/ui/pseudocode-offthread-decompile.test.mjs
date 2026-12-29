@@ -16,8 +16,8 @@ function renderPseudocodeTabSource() {
 }
 
 test('REG-LIGHTNINGCSS-STYLE: neither display path retries a declined lift on the main thread', () => {
-  assert.match(renderPseudocodeTabSource(), /idaStyle:\s*!res\.value\.warnings\?\.includes\('wasm-style-skipped:work-budget'\)/);
-  assert.match(productBase, /if \(cleanViewOn && !out\.warnings\?\.includes\('wasm-style-skipped:work-budget'\)\)/);
+  assert.match(renderPseudocodeTabSource(), /idaStyle:\s*!styleDeclined\(res\.value\.warnings\)/);
+  assert.match(productBase, /if \(cleanViewOn && !styleDeclined\(out\.warnings\)\)/);
   assert.match(productBase, /Formatting exceeded its work budget\. Showing the original engine output\./);
 });
 
@@ -42,7 +42,7 @@ test('the query adapter lets the JS fallback run off the main thread, with the v
 test('the pseudocode tab re-reads a snapshot that went stale during a long decompile', () => {
   const body = renderPseudocodeTabSource();
   assert.match(body, /for \(let attempt = 1; ; attempt\+\+\) \{\s*const snapshot = await app\.analysisQueries\.snapshot\(\{ signal: localSignal \}\);/);
-  assert.match(body, /res = await app\.analysisQueries\.decompile\(snapshot, addr, \{ signal: localSignal, globalDataDisplay: true \}\);\s*break;/);
+  assert.match(body, /return await app\.analysisQueries\.decompile\(snapshot, addr, \{ signal: localSignal, globalDataDisplay: true, autoWasm \}\);/);
   assert.match(body, /AnalysisSnapshotStaleError[\s\S]*?if \(!stale \|\| attempt >= 3 \|\| localSignal\.aborted\) throw err;/,
     'bounded retry, only for a stale snapshot, never after Cancel');
 });

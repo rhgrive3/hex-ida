@@ -129,7 +129,7 @@ export function installNativeShell(app, ui) {
     inspector.classList.toggle('is-empty', !selected);
     if (!selected) {
       insName.textContent = '';
-      insNote.textContent = pick('行を選ぶと、ここに説明が出ます。', 'Select a line to see what it does.');
+      insNote.textContent = pick('命令未選択', 'No instruction selected');
       facts.replaceChildren();
       return;
     }
@@ -196,15 +196,21 @@ export function installNativeShell(app, ui) {
   const showFunction = () => {
     const tab = activeTab();
     const line = tab === 'pseudocode' ? one('.ui-pseudocode-line.selected') : null;
+    const reading = tab === 'pseudocode' ? one('.ui-reading-hint:not([hidden])')?.textContent.trim() : '';
     inspector.classList.add('is-function');
     inspector.classList.toggle('is-empty', !line);
     for (const button of actions.children) {
       const name = button.dataset.action;
+      if (name === 'copy') {
+        const label = reading ? pick('Cをコピー', 'Copy C') : pick('コピー', 'Copy');
+        button.querySelector('span').textContent = label;
+        button.setAttribute('aria-label', label);
+        button.title = label;
+      }
       button.hidden = name === 'patch' || (name === 'copy' && tab !== 'pseudocode') || TABS[name] === tab;
     }
     insName.textContent = line ? line.textContent.replace(/^\s*\d+(?=\s)/, '').trim() : '';
-    const reading = tab === 'pseudocode' ? one('.ui-reading-hint:not([hidden])')?.textContent.trim() : '';
-    insNote.textContent = line ? '' : reading || tab !== 'pseudocode' ? reading : pick('行を押すと、元の命令が出ます。', 'Select a line to see its instructions.');
+    insNote.textContent = line ? '' : reading || '';
     const links = line ? all('.ui-provenance-details > button') : [];
     facts.replaceChildren();
     if (!links.length) return;
@@ -244,7 +250,8 @@ export function installNativeShell(app, ui) {
       if (activeTab() === 'pseudocode') {
         // The toolbar Find button is hidden on compact screens. Return focus
         // to the title that opened this menu, not to the removed menu item.
-        const reader = /** @type {(HTMLElement & {_openPseudocodeFind?: (origin: HTMLElement) => void}) | null} */ (one('[data-screen="function"]'));
+        const reader = /** @type {(HTMLElement & {_openPseudocodeFind?: (origin: HTMLElement) => void, _readingItems?: () => object[]}) | null} */ (one('[data-screen="function"]'));
+        if (reader?._readingItems) entries.push(...reader._readingItems());
         if (toolbarButton(1) && reader?._openPseudocodeFind) entries.push({
           label: pick('関数内を検索', 'Find in function'), action: () => reader._openPseudocodeFind(title),
         });
@@ -405,9 +412,13 @@ export function installNativeShell(app, ui) {
         if (!wide.matches) showFunctionSoon();
       }
     } else {
-      set(name, one('.addr-fn:not([hidden])')?.textContent || one('#tb-name')?.textContent || '');
+      // REG-UI-CHROME-CONTEXT (tests/ui/design-refresh.browser.mjs): wide
+      // windows already have a file sidebar and an interactive address bar.
+      const hasFile = !!app.store.get('fileInfo');
+      const fileName = wide.matches && !hasFile ? '' : one('#tb-name')?.textContent || '';
+      set(name, one('.addr-fn:not([hidden])')?.textContent || fileName);
       const mode = one('#mode-switch .seg[aria-selected="true"]')?.textContent.trim() || '';
-      set(sub, wide.matches ? (one('.addr-cur')?.textContent || '').replace(/^—$/, '') : mode);
+      set(sub, !wide.matches && hasFile ? mode : '');
       const cameBack = shell.dataset.at !== 'code';
       shell.dataset.at = 'code';
       if (cameBack) showSelected();
@@ -416,6 +427,7 @@ export function installNativeShell(app, ui) {
   let queued = false;
   const later = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; if (!signal.aborted) sync(); }); } };
   const observer = new MutationObserver(later);
+  wide.addEventListener('change', later, { signal });
   const host = document.getElementById('ui-route-host');
   if (host) observer.observe(host, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'aria-pressed'] });
   const fileTitle = one('#tb-name');

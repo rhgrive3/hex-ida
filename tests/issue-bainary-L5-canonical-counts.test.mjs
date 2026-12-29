@@ -336,3 +336,48 @@ test('REG-SIDEBAR-LATE-CLASSES: function lists redraw when class owners arrive a
     if (previous === undefined) delete globalThis.document; else globalThis.document = previous;
   }
 });
+
+test('REG-FUNCTION-SPLIT: the file total includes folded libraries, and stale counts never become a breakdown', async () => {
+  const { functionBreakdown } = await import('../js/ui/canonical-counts.js');
+  const app = { symbols:{ functionCount:174698 } };
+  const library = { total:174698, foldedCount:40333 };
+  const ja = value => value;
+  assert.equal(functionBreakdown(app, library, ja), '関数 174,698 · ライブラリ以外 134,365 · ライブラリ 40,333');
+  assert.match(functionBreakdown(app, { ...library, ownerMetadataIncomplete:true }, ja), /一部の結果/);
+  assert.doesNotMatch(functionBreakdown(app, { ...library, total:174699 }, ja), /40,333|134,365/);
+  assert.doesNotMatch(functionBreakdown(app, null, ja), /ライブラリ 0/);
+});
+
+test('REG-SIDEBAR-FIRST-HIT: a pending filter gets the first symbols without the large-list delay', async () => {
+  const { createFunctionSidebar } = await import('../js/ui/function-sidebar.js');
+  const app = makeSyntheticApp({fnCount:1});
+  const originalObserver = globalThis.ResizeObserver;
+  const previous = globalThis.setTimeout;
+  let resize, sidebar;
+  globalThis.ResizeObserver = class {
+    constructor(callback) { resize = callback; }
+    observe() {}
+    disconnect() {}
+  };
+  try {
+    sidebar = createFunctionSidebar({app, text:(_,en)=>en, currentFunction:()=>null, isBusy:()=>false,
+      labelOf:row=>row.name, open() {}, mount() {}, query:async()=>[]});
+    sidebar.root.offsetWidth = 208;
+    sidebar.root.querySelector('input').value = 'openURL:options:';
+    sidebar.setVisible(true);
+    resize();
+    await Promise.resolve();
+    app.symbols = {funcs:{length:153492}};
+    const delays = [];
+    globalThis.setTimeout = (_, delay) => { delays.push(delay); return 1; };
+    sidebar.invalidate();
+    sidebar.invalidate();
+    assert.equal(delays.length,1);
+    assert.ok(delays[0] <= 200, String(delays[0]));
+  } finally {
+    globalThis.setTimeout = previous;
+    sidebar?.destroy();
+    if (originalObserver === undefined) delete globalThis.ResizeObserver;
+    else globalThis.ResizeObserver = originalObserver;
+  }
+});

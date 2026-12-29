@@ -139,3 +139,111 @@ export function waitForAppProducer(entry, signal) {
     }
   });
 }
+
+/**
+ * One native `abort` listener per signal, however many reads wait for it.
+ *
+ * REG-ABORT-LISTENER-CHURN (tests/bytesource/abort-hub.test.mjs): every page
+ * miss of a range reader and every metadata read added and removed a listener
+ * of its own. Opening a 44 MB Mach-O added 68,271 of them within 12 seconds in
+ * 4c50d85, and still one per page afterwards.
+ */
+
+/** @type {WeakMap<AbortSignal, { waiters: Set<() => void>, attached: boolean, idle: boolean, fire: () => void }>} */
+const hubs = new WeakMap();
+
+/**
+ * Run `callback` once when `signal` aborts. Returns the release function.
+ * An already aborted signal calls back at once, like the code it replaces.
+ * @param {AbortSignal} signal
+ * @param {() => void} callback
+ * @returns {() => void}
+ */
+export function onSignalAbort(signal, callback) {
+  if (signal.aborted) {
+    callback();
+    return () => {};
+  }
+  let hub = hubs.get(signal);
+  if (!hub) {
+    const created = {
+      waiters: new Set(), attached: false, idle: false,
+      fire() {
+        created.attached = false;
+        // A callback may release a sibling. Visit only the ones still waiting.
+        for (const waiter of created.waiters) {
+          created.waiters.delete(waiter);
+          // Separate listeners do not stop each other either.
+          try { waiter(); } catch (error) { queueMicrotask(() => { throw error; }); }
+        }
+      },
+    };
+    hub = created;
+    hubs.set(signal, hub);
+  }
+  // Two waiters may share one callback, so give each an identity of its own.
+  const waiter = () => callback();
+  hub.waiters.add(waiter);
+  if (!hub.attached) {
+    hub.attached = true;
+    signal.addEventListener('abort', hub.fire, { once: true });
+  }
+  const { waiters } = hub;
+  const current = hub;
+  return () => {
+    if (!waiters.delete(waiter) || waiters.size || !current.attached || current.idle) return;
+    // Sequential reads leave the hub empty between two pages. Detach only when
+    // no successor arrived by the next turn, so nothing outlives the work.
+    current.idle = true;
+    setTimeout(() => {
+      current.idle = false;
+      if (waiters.size || !current.attached) return;
+      current.attached = false;
+      signal.removeEventListener('abort', current.fire);
+    }, 0);
+  };
+}
+
+// #2622, #8712: app startup needs this wait, while program publication
+// and the demand adapter stay lazy. Both paths share this one gate.
+// The installed demand adapter and the staged producer share one backend.
+// Never wait on a whole-program promise here: a foreground region request
+// must be able to use the same worker pool while the index is paused.
+const gates = new WeakMap();
+
+export async function interactiveQuery(app, options, operation) {
+  const backend = app.backend;
+  if (!backend || options?.priority === 'background') return operation();
+  let gate = gates.get(backend);
+  if (!gate || gate.epoch !== backend.gen) {
+    gate?.resolve();
+    let resolve;
+    const promise = new Promise(done => { resolve = done; });
+    gate = { epoch:backend.gen, count:0, promise, resolve };
+    gates.set(backend, gate);
+  }
+  // REG-INTERACTIVE-GRAPH (tests/interactive-graph.test.mjs): simultaneous
+  // xrefs and decompile must resume indexing only after the last consumer.
+  // Reserve synchronously, including when the operation throws or aborts.
+  ++gate.count;
+  try {
+    if (gate.count === 1) backend.setIndexPriority?.(true);
+    return await waitForAppDependency(operation(), options?.signal);
+  } finally {
+    if (--gate.count === 0) {
+      gate.resolve();
+      if (gates.get(backend) === gate) {
+        gates.delete(backend);
+        backend.setIndexPriority?.(false);
+      }
+    }
+  }
+}
+
+export async function waitForInteractive(app, signal) {
+  for (;;) {
+    const gate = gates.get(app.backend);
+    if (!gate || gate.epoch !== app.backend.gen) return;
+    await waitForAppDependency(gate.promise, signal);
+  }
+}

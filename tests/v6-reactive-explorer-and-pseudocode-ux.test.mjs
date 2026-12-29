@@ -882,3 +882,112 @@ test('relocated Mach-O object pseudocode is unavailable in both query and legacy
     }
   });
 });
+
+test('REG-LATE-FUNCTION-ROUTE: recheck a missing function after base names, only in the same view and file', async () => {
+  const { installProductUI } = await import('../js/ui/product-base.js');
+  for (const mode of ['late', 'base', 'left', 'replaced', 'slice']) await withDom(async (dom) => {
+    const store = new Store();
+    store.set({ fileInfo:{name:'late.macho', slices:[]}, sliceIndex:0, architecture:'arm64',
+      symbolsReady:mode !== 'base', symbolsGen:1, canDisassemble:true, currentAddress:4096n,
+      regions:[{ id:'__text', section:'__text', vmAddr:4096n, size:512n, exec:true }] });
+    let present = false, calls = 0;
+    const app = { store, symbols:new SymbolIndex({regions:store.get('regions')}),
+      analysisBaseSymbolsReady:Promise.resolve(true), goToAddress:() => true,
+      validatedFunctionRange:a => present ? {ok:true,start:a,end:a+32n,complete:true}
+        : {ok:false, reason:'function-symbol-missing'},
+      analysisQueries:{ async snapshot() { return {id:'late'}; }, async decompile(_, addr) {
+        calls++;
+        assert.equal(addr,4096n);
+        return {completeness:'unsupported', value:null, status:{reason:'function-end-unproven'}};
+      } },
+    };
+    const ui = installProductUI(app);
+    ui.router.navigate('/function/4096/pseudocode');
+    await flushMicrotasks();
+    store.set({symbolsReady:true, symbolsGen:2});
+    await flushMicrotasks();
+    assert.equal(calls,0);
+    assert.ok(dom.doc.getElementById('ui-route-host').querySelector('.ui-empty-state'));
+    if (mode === 'left') ui.router.navigate('/explorer/functions');
+    if (mode === 'replaced') store.set({fileInfo:{name:'other', slices:[]}});
+    if (mode === 'slice') store.set({sliceIndex:1});
+    present = true;
+    store.set({symbolsGen:3});
+    store.set({symbolsGen:4});
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(calls, ['late','base'].includes(mode) ? 1 : 0, mode);
+    if (mode === 'left') assert.equal(ui.router.current.fullPath,'/explorer/functions');
+  });
+});
+
+test('REG-ARM64-QUERY-AUTO: a WASM refusal offers assembly without a JS retry', async () => {
+  const { installProductUI } = await import('../js/ui/product-base.js');
+  await withDom(async (dom) => {
+    const store = new Store();
+    store.set({fileInfo:{name:'app', slices:[]}, sliceIndex:0, architecture:'arm64', symbolsReady:true,
+      canDisassemble:true, currentAddress:4096n, regions:[{id:'__text',section:'__text',vmAddr:4096n,size:512n,exec:true}]});
+    const requests = [];
+    const app = {store, symbols:new SymbolIndex({regions:store.get('regions')}), goToAddress:()=>true,
+      analysisQueries:{async snapshot(){ return {id:'auto'}; }, async decompile(_,addr,opts) {
+        requests.push([addr,opts.autoWasm === true]);
+        if (opts.autoWasm) throw Object.assign(new Error('native rejection'),{code:'AUTO_WASM_REQUIRED'});
+        return {completeness:'unsupported',value:null,status:{reason:'function-end-unproven'}};
+      }}};
+    const ui = installProductUI(app);
+    ui.router.navigate('/function/4096/pseudocode');
+    await flushMicrotasks();
+    assert.deepEqual(requests, [[4096n,true]]);
+    const host = dom.doc.getElementById('ui-route-host');
+    assert.ok(host.querySelector('.ui-empty-state'));
+    assert.ok(!host.querySelector('.ui-compat-decompile'));
+    const action = host.querySelector('.ui-open-assembly');
+    assert.ok(action);
+    action.click();
+    await flushMicrotasks();
+    assert.equal(ui.router.current.fullPath,'/code/4096?mode=asm');
+    assert.deepEqual(requests, [[4096n,true]]);
+  });
+});
+
+test('REG-ROUTE-DISCOVERY: ask once for a missing executable function and detach when leaving', async () => {
+  const { installProductUI } = await import('../js/ui/product-base.js');
+  for (const mode of ['found','left','outside']) await withDom(async () => {
+    const region = {id:'__text',section:'__text',vmAddr:4096n,size:512n,exec:true};
+    const store = new Store();
+    store.set({fileInfo:{name:'app',slices:[]}, sliceIndex:0, architecture:'arm64',symbolsReady:true,
+      canDisassemble:true,currentAddress:4096n,regions:[region]});
+    let present = false, shown = 0, done;
+    const requests = [];
+    const app = {store, symbols:new SymbolIndex({regions:[region]}),goToAddress:()=>true,
+      executableRegionFor:() => mode === 'outside' ? null : region,
+      validatedFunctionRange:a => present ? {ok:true,start:a,end:a+32n,complete:true}
+        : {ok:false,reason:'function-symbol-missing'},
+      ensureFunctions(r,opts) {
+        requests.push([r,opts]);
+        return new Promise(resolve=>{done=resolve;});
+      },
+      analysisQueries:{async snapshot(){return {id:'route'};},async decompile(){
+        shown++;
+        return {completeness:'unsupported',value:null,status:{reason:'function-end-unproven'}};
+      }}};
+    const ui = installProductUI(app);
+    ui.router.navigate('/function/4096/pseudocode');
+    await flushMicrotasks();
+    store.set({symbolsGen:2});
+    assert.equal(requests.length,mode === 'outside' ? 0 : 1);
+    if (mode === 'outside') return;
+    assert.equal(requests[0][0],region);
+    const opts = requests[0][1];
+    assert.equal(opts.autoWasm,true);
+    assert.notEqual(opts.priority,'background');
+    if (mode === 'left') ui.router.navigate('/explorer/functions');
+    await flushMicrotasks();
+    assert.equal(opts.signal.aborted,mode === 'left');
+    present = true;
+    done();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(shown,mode === 'found' ? 1 : 0);
+  });
+});

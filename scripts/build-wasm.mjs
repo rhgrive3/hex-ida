@@ -42,6 +42,9 @@ function runWasmCompiler(compiler,args,options){
   return execFileSync(invocation.command,invocation.args,{...options,env:invocation.env});
 }
 
+// 1,280 pages. Equal to HEX_WASM_MAX_MEMORY_BYTES in hex_runtime_profile.hpp.
+export const HEX_ENGINE_MAX_MEMORY_BYTES = 80 * 1024 * 1024;
+
 // Legacy C WASM targets (built automatically when source files are present).
 const LEGACY_C_TARGETS = [
   {
@@ -167,6 +170,7 @@ const OPTIONAL_TARGET_SRCS = [
   'cpp/src/analysis/auto_purpose.cpp',
   'cpp/src/analysis/auto_summary.cpp',
   'cpp/src/analysis/auto_verify.cpp',
+  'cpp/src/analysis/auto_operation.cpp',
   'cpp/src/analysis/auto_rank_text.cpp',
   'cpp/src/analysis/auto_rank_score.cpp',
   'cpp/src/analysis/auto_rank.cpp',
@@ -244,7 +248,7 @@ const HEX_ENGINE_OZ_UNITS = new Set([
 export function hexEngineUnitOptLevel(rel) {
   if (HEX_ENGINE_OZ_UNITS.has(rel)) return '-Oz';
   if (HEX_ENGINE_OS_SRCS.has(rel)) return '-Os';
-  if (/^cpp\/src\/analysis\/auto_(control|fusion|function|tree|xref|rtti|objc|shapes|threshold|threshold_sources|role|tiny|structure|purpose|verify|rank_score)\.cpp$/.test(rel)) return '-Oz';
+  if (/^cpp\/src\/analysis\/auto_(control|operation|fusion|function|tree|xref|rtti|objc|shapes|threshold|threshold_sources|role|tiny|structure|purpose|verify|rank_score)\.cpp$/.test(rel)) return '-Oz';
   return HEX_ENGINE_OZ_SRC.test(rel) ? '-Oz' : '-O3';
 }
 
@@ -644,7 +648,7 @@ function buildHexEngineUnified(tmpDir) {
     '-Wl,--no-entry',
     '-Wl,--stack-first',
     '-Wl,-z,stack-size=1048576',
-    '-Wl,--max-memory=67108864',
+    `-Wl,--max-memory=${HEX_ENGINE_MAX_MEMORY_BYTES}`,
     '-o',
     rawWasm,
     '-Wl,--gc-sections',

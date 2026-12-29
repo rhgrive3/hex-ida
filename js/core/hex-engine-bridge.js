@@ -28,6 +28,7 @@ export {
   getWasmCallCount,
   getFallbackCount,
   resetAllTelemetry,
+  isWasmTrapError,
 };
 
 export const HEX_OK = 0;
@@ -37,6 +38,7 @@ export const HEX_EMIT_FLAG_JS_PARITY = 1;
 export const HEX_EMIT_FLAG_SWIFT_ABI = 16;
 export const HEX_EMIT_FLAG_FOLD_GLOBALS = 1 << 10;
 const HEX_EMIT_FLAG_OBJC_VOID_METHOD = 1 << 11;
+const HEX_EMIT_FLAG_SOLE_RENDERER = 1 << 12;
 
 const FNV64_OFFSET_BASIS = 0xcbf29ce484222325n;
 const SIZEOF_HEX_IMAGE_INFO = 72;
@@ -47,11 +49,8 @@ const SIZEOF_HEX_IR_STATS = 56;
 const SIZEOF_HEX_RISCV64_DECODED = 64;
 const HEX_IR_NONE = 0xffffffff;
 
-// Known ARM64 regression guards kept explicitly blocked in JS before WASM
-// invocation; all other instructions are delegated directly to C++'s strict
-// 0-diff gate (`hex_engine_decompile_arm64` -> HEX_OK vs HEX_ERR_UNSUPPORTED).
-// Both `mneg` and `smull` are supported by the WASM general emitter (`arm64_general_emit.cpp`);
-// tiny JS-parity functions are gated directly by C++ (`HEX_ERR_UNSUPPORTED`).
+// Kept for consumers that inspect the historical exclusion list.
+// ARM64 instruction support is decided by the native decoder.
 export const EXPLICIT_UNSUPPORTED_ARM64_MNEMONICS = Object.freeze(new Set([]));
 
 const textEncoder = new TextEncoder();
@@ -198,6 +197,25 @@ export function getEngineMode(opts = null) {
   const norm = String(raw).trim().toLowerCase();
   if (norm === 'js' || norm === 'wasm' || norm === 'auto') return norm;
   return 'auto';
+}
+
+/**
+ * REG-ARM64-ENGINE-ONLY (tests/arm64-engine-policy.test.mjs).
+ * Opening Strings or References on an arm64e file used to start its own
+ * producer that could finish in JavaScript, beside the engine's producer for
+ * the same bytes. The product app sets `engineOnly`: on ARM64 the engine
+ * answers, or the request ends in AUTO_WASM_REQUIRED. HEX_ENGINE=js keeps the
+ * manual tools, and embedders with their own producers keep their choice.
+ */
+export function engineRequired(app) {
+  if (app?.engineOnly !== true || getEngineMode() === 'js') return false;
+  const architecture = app.store?.get?.('architecture');
+  return typeof architecture === 'string' && /^arm64(?:e)?$/i.test(architecture.trim());
+}
+
+/** `autoWasm:false` cannot opt an ARM64 request of the product app out of the engine. */
+export function requestUsesEngine(app, options) {
+  return options?.autoWasm === true || engineRequired(app);
 }
 
 export function isWasmEngineAvailable() {
@@ -678,52 +696,6 @@ export function wasmDecodeX86_64Batch(bytes, basePc = 0n) {
 // ---------------------------------------------------------------------------
 // ARM64 Decompiler Capability Gate + WASM Pipeline Invocation
 // ---------------------------------------------------------------------------
-function isNonAliasOrrRegister(word, mn, ops) {
-  const w = word >>> 0;
-  // ARM64 ORR (shifted register): sf 0101010 shift(2) 0 Rm(5) imm6(6) Rn(5) Rd(5)
-  // MOV (register) alias is ORR with shift==0, imm6==0, Rn==31 (xzr/wzr).
-  const isOrrShiftedReg = (w & 0x7f200000) === 0x2a000000;
-  if (isOrrShiftedReg) {
-    const rn = (w >>> 5) & 0x1f;
-    const imm6 = (w >>> 10) & 0x3f;
-    const shift = (w >>> 22) & 0x3;
-    const isMovAlias = rn === 31 && imm6 === 0 && shift === 0;
-    if (!isMovAlias) return true;
-  }
-  if (mn === 'orr') {
-    const text = String(ops || '').toLowerCase();
-    const parts = text.split(',').map((s) => s.trim()).filter(Boolean);
-    if (parts.length >= 3 && parts[1] !== 'xzr' && parts[1] !== 'wzr') return true;
-  }
-  return false;
-}
-
-function isOrrImmediate(word) {
-  const w = word >>> 0;
-  // ARM64 ORR (immediate): sf 01 100100 N immr(6) imms(6) Rn(5) Rd(5)
-  // Allow 32-bit MOV (bitmask immediate) alias: sf=0, opc=01, Rn=31 (WZR).
-  if (((w & 0xffc003e0) >>> 0) === 0x320003e0) return false;
-  return ((w & 0x7f800000) >>> 0) === 0x32000000;
-}
-
-function classifyUnsupportedArm64Insn(word, insn, wordCount = 0) {
-  const w = word >>> 0;
-  const mn = String(insn?.mn ?? insn?.mnemonic ?? '').trim().toLowerCase();
-  const ops = String(insn?.ops ?? insn?.opStr ?? '');
-  if (mn && EXPLICIT_UNSUPPORTED_ARM64_MNEMONICS.has(mn)) {
-    return `unsupported_insn:${mn}`;
-  }
-  if (isNonAliasOrrRegister(w, mn, ops) || isOrrImmediate(w)) {
-    return 'unsupported_insn:orr';
-  }
-  // MNEG and SMULL are delegated directly to C++ (general emitter supports both).
-  if (wordCount === 2 && ((w & 0x7f800000) >>> 0) === 0x12800000) {
-    return 'unsupported_insn:movn';
-  }
-  return null;
-}
-
-
 export const WASM_GENERAL_LIBC_SPECS = {
   malloc: { hdr: '<stdlib.h>', ret: 'x0', call: '(uint64)(uintptr_t)malloc((size_t)x0)', regs: ['x0'], needUintptr: true },
   calloc: { hdr: '<stdlib.h>', ret: 'x0', call: '(uint64)(uintptr_t)calloc((size_t)x0, (size_t)x1)', regs: ['x0', 'x1'], needUintptr: true },
@@ -9166,8 +9138,13 @@ function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence, caller
   return byTarget.size ? byTarget : null;
 }
 
-export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false, allowLinkedStorageDisplay = false, globalDataDisplay = false, objcVoidMethod = false, objcDisplaySlots = userOverlayOpts?.objcDisplaySlots, dwarfGlobals = null, dwarfLinkedGpCalls = null } = {}) {
+let arm64DecompileRejected = false;
+/** Whether the last ARM64 decompile ended because the engine ran and declined the function. */
+export function wasArm64DecompileRejected() { return arm64DecompileRejected; }
+
+export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = false, words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false, allowLinkedStorageDisplay = false, globalDataDisplay = false, objcVoidMethod = false, objcDisplaySlots = userOverlayOpts?.objcDisplaySlots, dwarfGlobals = null, dwarfLinkedGpCalls = null } = {}) {
   autoWasm ||= !!userOverlayOpts?.autoWasm;
+  arm64DecompileRejected = false;
   if (getEngineMode() === 'js') return noteFallback('decompile', 'wasm_disabled');
   const ex = getHexEngineExportsSafe();
   const hasTextPtr = Boolean(
@@ -9202,15 +9179,13 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
     words = Uint32Array.from(words);
   }
   const count = words.length >>> 0;
-  const checkStrictTinyFilter = count <= 3;
-  for (let i = 0; i < count; i += 1) {
+  // REG-ARM64-TINY-DISPLAY (wasm-first-migration.test.mjs): ORR X0,X0,X1
+  // and MOVN W0,#0 followed by RET have native emitters. Use the same
+  // decoder as longer functions, including its reserved-encoding checks.
+  for (let i = 0; i < count; i++) {
     const w = words[i];
     if (typeof w !== 'number' || !Number.isFinite(w)) {
       return noteFallback('decompile', 'invalid_word');
-    }
-    if (checkStrictTinyFilter) {
-      const reason = classifyUnsupportedArm64Insn(w >>> 0, insns ? insns[i] : null, count);
-      if (reason) return noteFallback('decompile', reason);
     }
   }
 
@@ -9356,7 +9331,8 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
     const emitFlags = (allowGeneralObjcWasm ? 0 : HEX_EMIT_FLAG_JS_PARITY) | (isSwiftAbiCall ? HEX_EMIT_FLAG_SWIFT_ABI : 0)
       | (displayGlobals ? HEX_EMIT_FLAG_FOLD_GLOBALS : 0)
       | (displayGlobals && objcVoidMethod === true && !ilp32 && !functionPrototype && !userOverlayOpts
-        ? HEX_EMIT_FLAG_OBJC_VOID_METHOD : 0);
+        ? HEX_EMIT_FLAG_OBJC_VOID_METHOD : 0)
+      | (engineOnly ? HEX_EMIT_FLAG_SOLE_RENDERER : 0);
     let userCtxState = { active: false, synced: true, dirty: false, namedAddrs: new Set() };
     let status;
     let userContextApplied = false;
@@ -9580,6 +9556,7 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
       }
     }
     if (status !== HEX_OK) {
+      arm64DecompileRejected = true;
       return noteFallback('decompile', `wasm_status_${status}`);
     }
     if (!cleanupOk) return null; // The cleanup failure is recorded above.

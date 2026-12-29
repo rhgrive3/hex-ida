@@ -22,21 +22,21 @@ function summarizeScenarioRow(name, data) {
     case 'strings-scan':
       return `| \`strings-scan\` | OK | rounds=${data.rounds?.length ?? 0}, final=${fmtNum(data.finalCount)} (${fmtNum(data.finalScanned)}/${fmtNum(data.finalTotal)}), effective=${data.continueButtonEffective}, heapPeak=${fmtMb(data.heapPeakBytes)} |`;
     case 'xrefs-stress':
-      return `| \`xrefs-stress\` | OK | trials=${fmtNum(data.trials)}, staleErrors=${fmtNum(data.staleErrors)}, empty=${fmtNum(data.emptyResults)}, nonEmpty=${fmtNum(data.nonEmptyResults)}, medianMs=${fmtNum(data.medianMs)} |`;
+      return `| \`xrefs-stress\` | OK | trials=${fmtNum(data.trials)}, staleErrors=${fmtNum(data.staleErrors)}, empty=${fmtNum(data.emptyResults)}, nonEmpty=${fmtNum(data.nonEmptyResults)}, missed=${fmtNum(data.missedResults)}, medianMs=${fmtNum(data.medianMs)}, early=(${fmtNum(data.early?.nonEmptyResults)} filled, ${fmtNum(data.early?.unfinished)} unfinished) |`;
     case 'omnibox-matrix':
       return `| \`omnibox-matrix\` | OK | cases=${data.cases?.length ?? 0}, inconsistent=${fmtNum(data.inconsistentCount)}, zeroHitJa=${fmtNum(data.zeroHitJapaneseCount)} |`;
     case 'pinpoint': {
       const totalWrite = (data.goals || []).reduce((acc, g) => acc + (g.writeEvidenceCount || 0), 0);
       const maxHop = Math.max(0, ...(data.goals || []).map((g) => g.maxHop || 0));
       const dupAddrs = (data.goals || []).reduce((acc, g) => acc + (g.duplicateAddresses || 0), 0);
-      return `| \`pinpoint\` | OK | goals=${data.goals?.length ?? 0}, dupAddrs=${fmtNum(dupAddrs)}, dupCatLabels=${fmtNum(data.duplicateCategoryLabels)}, writeEvidence=${fmtNum(totalWrite)}, maxHop=${fmtNum(maxHop)} |`;
+      return `| \`pinpoint\` | ${data.goalsFailed?.length ? 'ERROR' : 'OK'} | goals=${data.goals?.length ?? 0}, dupAddrs=${fmtNum(dupAddrs)}, dupCatLabels=${fmtNum(data.duplicateCategoryLabels)}, writeEvidence=${fmtNum(totalWrite)}, maxHop=${fmtNum(maxHop)}, answersWithWrite=${fmtNum(data.goalsWithWriteSite)}, failed=${fmtNum(data.goalsFailed?.length)} |`;
     }
     case 'evidence':
       return `| \`evidence\` | OK | addr=${data.opened?.address ?? 'null'}, evidenceRows=${fmtNum(data.evidenceRows)}, pinpointRows=${fmtNum(data.pinpointReasonRows)}, contradictory=${data.contradictory} |`;
     case 'counts':
       return `| \`counts\` | OK | observations=${data.observations?.length ?? 0}, conflicts=${data.conflicts?.length ?? 0}, unlabeledAmbiguous=${fmtNum(data.unlabeledAmbiguous)} |`;
     case 'decompile-sample':
-      return `| \`decompile-sample\` | OK | sampled=${fmtNum(data.sampled)}, fallback=${fmtNum(data.fallbackCount)}, objcClassFallback=${fmtNum(data.objcClassMethodFallbackCount)}, preludeVisible=${fmtNum(data.preludeVisibleByDefault)} |`;
+      return `| \`decompile-sample\` | OK | sampled=${fmtNum(data.sampled)}, fallback=${fmtNum(data.fallbackCount)}, objcClassFallback=${fmtNum(data.objcClassMethodFallbackCount)}, preludeVisible=${fmtNum(data.preludeVisibleByDefault)}, timedOut=${fmtNum(data.timedOut)}, codes=${JSON.stringify(data.functionsByCode ?? {})} |`;
     default:
       return `| \`${name}\` | OK | — |`;
   }
@@ -58,6 +58,17 @@ export function renderProbeSummaryMarkdown(report) {
   lines.push('|---|---|---|');
   for (const [name, data] of Object.entries(report.scenarios || {})) {
     lines.push(summarizeScenarioRow(name, data));
+  }
+
+  lines.push('');
+  lines.push(`JavaScript fallback: ${report.meta?.noJsFallback ? 'forbidden' : 'allowed'}`);
+  lines.push('');
+  lines.push('| Scenario | Engine fallbacks | Functions the engine rejected | Other recovered errors | Browser private peak |');
+  lines.push('|---|---|---|---|---|');
+  for (const [name, data] of Object.entries(report.scenarios || {})) {
+    if (!data?.engineFallbacks) continue;
+    const cell = (record) => (Object.keys(record).length ? `\`${JSON.stringify(record).replace(/\|/g, '\\|')}\`` : '0');
+    lines.push(`| \`${name}\` | ${cell(data.engineFallbacks.engine)} | ${cell(data.engineFallbacks.refusals)} | ${cell(data.engineFallbacks.other)} | ${fmtMb(data.browserPeakBytes)} |`);
   }
 
   const loadIo = report.scenarios?.['load-io'];

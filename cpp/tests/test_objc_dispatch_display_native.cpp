@@ -3,6 +3,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <string>
+#include <tuple>
 
 #include "engine_runtime.hpp"
 #include "decompiler/known_call_sigs_table.hpp"
@@ -23,6 +24,7 @@ void bind(uint64_t addr, const char* name, uint32_t count, uint32_t flags = 2u) 
 std::string emit(const char* method, std::initializer_list<uint32_t> words, uint32_t flags = display) {
   const auto status = hex_engine_decompile_arm64(words.begin(), words.size(), 0x4000,
                                                   method, std::strlen(method), flags);
+  if (status != HEX_OK) std::fprintf(stderr, "%s: %d\n", method, static_cast<int>(status));
   assert(status == HEX_OK);
   assert(hex_engine_decompile_last_tier() == HEX_DECOMP_TIER_PASS_IR_PIPELINE);
   return {hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len()};
@@ -54,6 +56,72 @@ void forwarded() {
   assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
 }
 
+// REG-OBJC-MULTICALL-FORWARD: save X2..X4, call a receiver factory,
+// restore the original arguments and send the same three-keyword message.
+void forwarded_after_call() {
+  const auto words = {0xa9bd7bfdu, 0xa90153f3u, 0xf90013f5u, 0xaa0203f3u, 0xaa0303f4u,
+                      0xaa0403f5u, 0x9400003au, 0xaa1303e2u, 0xaa1403e3u, 0xaa1503e4u,
+                      0x9400003au, 0xf94013f5u, 0xa94153f3u, 0xa8c37bfdu, 0xd65f03c0u};
+  const char* method = "-[Bag send:to:with:]";
+  hex_engine_user_ctx_reset();
+  bind(0x4110, "_objc_msgSend$send:to:with:", 0);
+  assert(hex_engine_user_ctx_set_flags(3u << 16, nullptr, 0) == HEX_OK);
+  const auto text = emit(method, words);
+  assert(text.find(" send:a3 to:a4 with:a5]") != std::string::npos);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+
+  // The spelling alone is insufficient. Neither a different selector with
+  // matching arity nor a missing X4 restore may invent the third argument.
+  auto check_unproven = [&](const char* target, uint32_t gp, bool restore, uint32_t flags) {
+    hex_engine_user_ctx_reset();
+    bind(0x4110, target, 0);
+    assert(hex_engine_user_ctx_set_flags(gp << 16, nullptr, 0) == HEX_OK);
+    uint32_t input[15];
+    assert(words.size() == sizeof(input) / sizeof(input[0]));
+    std::memcpy(input, words.begin(), sizeof(input));
+    if (!restore) input[9] = 0xd503201fu;  // NOP in place of MOV X4,X21
+    const auto rc = hex_engine_decompile_arm64(input, 15, 0x4000, method, std::strlen(method), flags);
+    assert(rc == HEX_ERR_UNSUPPORTED || rc == HEX_OK);
+    if (rc == HEX_OK) {
+      const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+      assert(c.find("with:a5]") == std::string::npos);
+    }
+  };
+  const char* stub = "_objc_msgSend$send:to:with:";
+  check_unproven(stub, 0, true, display);
+  check_unproven(stub, 2, true, display);
+  check_unproven("_objc_msgSend$read:to:with:", 3, true, display);
+  check_unproven(stub, 3, false, display);
+  check_unproven(stub, 3, true, display | HEX_EMIT_FLAG_RECOMPILE_C);
+}
+
+// REG-DISPLAY-INFERRED-X1: a call in a Swift bridge uses the value of
+// X1 after another call. Caller-inferred argument counts do not prove a
+// single-register result. Keep the unknown visible instead of a dangling vN.
+void inferred_post_call_gp() {
+  const auto words = {0xa9bf7bfdu, 0xd2800020u, 0x9400003eu, 0xaa0103e2u, 0xaa0003e1u,
+                      0xd2800040u, 0x9400003eu, 0xa8c17bfdu, 0xd65f03c0u};
+  const char* method = "+[Bag read]";
+  auto setup = [](uint32_t flags) {
+    hex_engine_user_ctx_reset();
+    bind(0x4100, "_produce", 1, flags);
+    bind(0x4110, "_consume", 3);
+  };
+  setup(2u);
+  const auto c = emit(method, words);
+  assert(c.find("__hex_unknown_post_call_x(0x4008, 1)") != std::string::npos);
+  assert(c.find("_consume(2, ") != std::string::npos);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_POST_CALL_VALUE);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  auto rejected = [&](uint32_t flags) {
+    return hex_engine_decompile_arm64(words.begin(), words.size(), 0x4000, method,
+                                      std::strlen(method), flags) == HEX_ERR_UNSUPPORTED;
+  };
+  assert(rejected(display | HEX_EMIT_FLAG_RECOMPILE_C));
+  setup(0u);  // A declared scalar prototype is authoritative.
+  assert(rejected(display));
+}
+
 // #10212 review: selector spelling alone cannot distinguish D0 from X2.
 void unclassified_forwarding() {
   hex_engine_user_ctx_reset();
@@ -77,6 +145,126 @@ void fp_receiver() {
     assert(c.find("a3") == std::string::npos);
     assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
   }
+}
+
+// REG-GUESSED-PROTO-RETRY: the bridge guesses the operands of a named call,
+// and one X0 result. A caller that contradicts the guess is still shown.
+void contradicted_guesses() {
+  constexpr uint32_t display = HEX_EMIT_FLAG_FOLD_GLOBALS | HEX_EMIT_FLAG_SOLE_RENDERER;
+  const auto emit = [&](const char* method, std::initializer_list<uint32_t> words) {
+    return ::emit(method, words, display);
+  };
+  const struct { const char* callee; uint32_t use; const char* shown; } cases[] = {
+    {"_$sSS_bridgeSS", 0xaa0103e0u, ".r1"},                      // mov x0,x1
+    {"_objc_msgSend$alpha", 0x9e660000u, "__hex_unknown_post_call_"},  // fmov x0,d0
+    {"_CGRectGetWidth", 0x9e660000u, "((double (*)("},
+  };
+  for (const auto& test : cases) {
+    hex_engine_user_ctx_reset();
+    bind(0x4100, test.callee, 0);
+    const auto c = emit("probe", {0xa9bf7bfd, 0x9400003f, test.use, 0xa8c17bfd, 0xd65f03c0});
+    if (c.find(test.shown) == std::string::npos) std::fprintf(stderr, "%s", c.c_str());
+    assert(c.find(test.shown) != std::string::npos);
+    assert(hex_engine_decompile_get_loss_flags() != 0u);
+    // Another renderer can know more, so it gets its turn. (The message has
+    // a rule of its own for such a guess.)
+    const uint32_t words[] = {0xa9bf7bfd, 0x9400003f, test.use, 0xa8c17bfd, 0xd65f03c0};
+    assert(std::strchr(test.callee, '$') == test.callee + 13 ||
+           hex_engine_decompile_arm64(words, 5, 0x4000, "probe", 5, HEX_EMIT_FLAG_FOLD_GLOBALS) == HEX_ERR_UNSUPPORTED);
+    // A prototype that somebody declared is evidence, so nothing drops it.
+    hex_engine_user_ctx_reset();
+    bind(0x4100, test.callee, 0, 0);
+    const auto status = hex_engine_decompile_arm64(words, 5, 0x4000, "probe", 5, display);
+    assert(status == HEX_ERR_UNSUPPORTED);
+  }
+  // The selector takes three values; the guess names one.
+  hex_engine_user_ctx_reset();
+  const uint8_t kinds[] = {PK_DOUBLE, PK_DOUBLE};
+  assert(hex_engine_user_ctx_add_name(0x4100, "_objc_msgSend$setX:y:z:", 23) == HEX_OK);
+  assert(hex_engine_user_ctx_add_call_proto(0x4100, 2, RET_UINT64, 2, kinds, 2) == HEX_OK);
+  const auto c = emit("-[Bag reset]", {0xa9bf7bfd, 0x1e6e1000, 0x1e6e1001, 0x9400003d, 0xa8c17bfd, 0xd65f03c0});
+  assert(c.find("setX:y:z:(self, 1.0, 1.0, __unknown_gp)") != std::string::npos);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  // mov x2,#7: X3 of the second value was never written.
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend$load:error:", 1);
+  const auto partial = emit("sub_4000", {0xa9bf7bfd, 0x94000100, 0xd28000e2, 0x9400003d, 0xa8c17bfd, 0xd65f03c0});
+  assert(partial.find("load:7 error:__unknown_gp]") != std::string::npos);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  // movi v0.2d,#0; str q0,[sp,#16]: the zeros belong to the frame.
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend$allKeys", 0);
+  const auto keys = emit("-[Bag keys]", {0xa9be7bfd, 0x6f00e400, 0x3d8007e0, 0x9400003d, 0xa8c27bfd, 0xd65f03c0});
+  assert(keys.find("[self allKeys]") != std::string::npos);
+  // The same leftover Q0 is not the key, and the unproven key stays visible.
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend$objectForKey:", 0);
+  assert(hex_engine_user_ctx_set_flags(1u << 16, nullptr, 0) == HEX_OK);
+  const auto key = emit("-[Bag at:]", {0xa9be7bfd, 0x6f00e400, 0x3d8007e0, 0x9400003d, 0xa8c27bfd, 0xd65f03c0});
+  assert(key.find("[self objectForKey:__unknown_gp]") != std::string::npos);
+  // REG-OBJC-STACK-VECTOR: storing a zero to the frame does not kill
+  // Q0. Neither a familiar selector nor a fresh X2 proves the register bank.
+  for (const auto* sel : {"objectForKey:", "setPosition:"}) {
+    hex_engine_user_ctx_reset();
+    const auto symbol = std::string("_objc_msgSend$") + sel;
+    bind(0x4100, symbol.c_str(), 0);
+    const auto ambiguous = emit("-[Bag seven]", {0xa9be7bfd, 0x6f00e400, 0x3d8007e0, 0xd28000e2, 0x9400003c, 0xa8c27bfd, 0xd65f03c0});
+    assert(ambiguous.find(std::string("[self ") + sel + "__unknown_gp]") != std::string::npos);
+    assert(ambiguous.find(":7]") == std::string::npos);
+    assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  }
+  // A known three-GP prototype resolves the same ambiguity.
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend$objectForKey:", 3, 0);
+  const auto seven = emit("-[Bag seven]", {0xa9be7bfd, 0x6f00e400, 0x3d8007e0, 0xd28000e2, 0x9400003c, 0xa8c27bfd, 0xd65f03c0});
+  assert(seven.find("[self objectForKey:7]") != std::string::npos);
+  // mov x2,#7 can be stale beside a value in D0 or in an unread Q0.
+  for (const auto& [name, load, shown] : std::initializer_list<std::tuple<const char*, uint32_t, const char*>>{
+         {"_objc_msgSend$setAlpha:", 0x1e6e1000u, "1.0"}, {"_objc_msgSend$setPosition:", 0x3dc00400u, "[self setPosition:__unknown_gp]"}}) {
+    hex_engine_user_ctx_reset();
+    bind(0x4100, name, 0);
+    const auto fp = emit("-[View show]", {0xa9bf7bfd, load, 0xd28000e2, 0x9400003d, 0xa8c17bfd, 0xd65f03c0});
+    if (fp.find(shown) == std::string::npos || fp.find(":7]") != std::string::npos) std::fprintf(stderr, "%s", fp.c_str());
+    assert(fp.find(shown) != std::string::npos && fp.find(":7]") == std::string::npos);
+    assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  }
+  // ldr q0,[x0,#16]; str q0,[x0,#32]: the vector is saved and passed on.
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend$setPosition:", 0);
+  const auto saved = emit("-[View show]", {0xa9bf7bfd, 0x3dc00400, 0x3d800800, 0xd28000e2, 0x9400003c, 0xa8c17bfd, 0xd65f03c0});
+  assert(saved.find("[self setPosition:__unknown_gp]") != std::string::npos);
+  // movi v0.2d,#0; str q0,[x0,#32]: a zero that goes to the object may be the operand too.
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend$setPosition:", 0);
+  const auto zero = emit("-[View show]", {0xa9bf7bfd, 0x6f00e400, 0x3d800800, 0xd28000e2, 0x9400003c, 0xa8c17bfd, 0xd65f03c0});
+  assert(zero.find("[self setPosition:__unknown_gp]") != std::string::npos);
+  // fmov d0,#1.0 before load:error: may be an operand. The other one shows.
+  hex_engine_user_ctx_reset();
+  bind(0x4100, "_objc_msgSend$load:error:", 0);
+  assert(hex_engine_user_ctx_set_flags(2u << 16, nullptr, 0) == HEX_OK);
+  const auto mixed = emit("-[Bag load:error:]", {0xa9bf7bfd, 0x1e6e1000, 0x9400003e, 0xa8c17bfd, 0xd65f03c0});
+  assert(mixed.find("load:error:(self, 1.0, __unknown_gp)") != std::string::npos);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+}
+
+// REG-LONG-FUNCTION-NAME: such a name used to reject the whole function.
+void long_names() {
+  hex_engine_user_ctx_reset();
+  const auto emit = [](const char* name, std::initializer_list<uint32_t> words) {
+    return ::emit(name, words, HEX_EMIT_FLAG_FOLD_GLOBALS | HEX_EMIT_FLAG_SOLE_RENDERER);
+  };
+  const std::initializer_list<uint32_t> body = {0xd2800540u, 0xd65f03c0u};  // mov x0,#42; ret
+  const auto method = "-[Sheet " + std::string(150, 'p') + ":]";
+  assert(emit(method.c_str(), body).find(method + "(") != std::string::npos);
+  const auto symbol = "$s4Game" + std::string(400, 'x');
+  const auto c = emit(symbol.c_str(), body);
+  assert(c.find(std::string(100, 'x')) != std::string::npos && c.find("return 42;") != std::string::npos);
+  assert(emit((symbol + "A").c_str(), body) != emit((symbol + "B").c_str(), body));
+  // C for a compiler needs the real name, and another renderer can print it.
+  assert(hex_engine_decompile_arm64(body.begin(), body.size(), 0x4000, symbol.c_str(), symbol.size(),
+                                    HEX_EMIT_FLAG_FOLD_GLOBALS) == HEX_ERR_UNSUPPORTED);
+  assert(hex_engine_decompile_arm64(body.begin(), body.size(), 0x4000, symbol.c_str(), symbol.size(),
+                                    HEX_EMIT_FLAG_RECOMPILE_C) == HEX_ERR_UNSUPPORTED);
 }
 
 void slot_forwarding() {
@@ -379,10 +567,14 @@ int main() {
   assert(hex_engine_init() == HEX_OK);
   tail();
   forwarded();
+  forwarded_after_call();
+  inferred_post_call_gp();
   verified_void();
   void_aliases();
   fp_receiver();
   unclassified_forwarding();
+  long_names();
+  contradicted_guesses();
   slot_forwarding();
   renames();
   anonymous_call();

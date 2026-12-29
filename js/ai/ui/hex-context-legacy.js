@@ -10,7 +10,7 @@
  * proposal path in interaction/proposals.js, never through a tool.
  */
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
-import { decompile, decompiledText } from '../../decompile.js';
+import { arm64DisplayOptions, decompile, decompiledText } from '../../decompile.js';
 import * as appRuntime from '../../runtime/app-runtime.js';
 const { runtimeEvidenceForApp, runtimePlatformForApp, verifyAppHypothesis } = appRuntime;
 import { assistantFunctionAddress, functionNameOf, selectionOf } from './workbench.js';
@@ -299,6 +299,7 @@ export function createHexAIContext(app, getRoute = () => null) {
 function pseudocode(app, model, addr, nameOf) {
   const region = regionForAddress(app, addr);
   return decompile(model, {
+    ...arm64DisplayOptions(app, model),
     name: nameOf(addr),
     addr,
     rowOfAddress: (a) => (region && a != null && containsAddress(region, a) ? Number((BigInt(a) - BigInt(region.vmAddr)) / BigInt(instructionBytes(app))) : null),

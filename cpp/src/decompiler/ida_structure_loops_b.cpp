@@ -4263,6 +4263,54 @@ static LoopFlags scan_loop_flags(const AVec<WorkRec>& rs) {
   return f;
 }
 
+// REG-STYLE-RECLAIM (tests/style-engine-only.test.mjs): every pass writes a
+// new list of records, and none gives its space back, so a function of 330
+// lines used up 8 MiB of garbage. Keep the live records only: copy them with
+// their text to the free end, drop everything after `base`, and move the copy
+// down. Without room for the copy the arena stays as it is.
+static void reclaim_arena(StructCtx& ctx, AVec<WorkRec>& cur, uint32_t base) {
+  VolatileArena& a = ctx.arena;
+  const uint32_t cap = hex_type_arena_slot_cap(a.slot_id);
+  const uint8_t* const slot = hex_type_arena_slot_ptr(a.slot_id);
+  if (!slot || a.oom || cur.len == 0u) return;
+  auto owned = [&](Str s) {
+    return s.n > 0u && reinterpret_cast<const uint8_t*>(s.p) >= slot && reinterpret_cast<const uint8_t*>(s.p) < slot + cap;
+  };
+  const uint32_t rows = cur.len * static_cast<uint32_t>(sizeof(WorkRec));
+  uint32_t size = rows;
+  for (uint32_t i = 0u; i < cur.len; ++i) {
+    if (owned(cur[i].code)) size += cur[i].code.n;
+    if (owned(cur[i].cmt)) size += cur[i].cmt.n;
+    if (size > cap) return;
+  }
+  const uint32_t used = a.mark();
+  if (size + 16u > cap - used) return;
+  uint8_t* const from = static_cast<uint8_t*>(a.alloc_raw(size, 8u));
+  if (!from) return;
+  a.rewind(base);
+  uint8_t* const to = static_cast<uint8_t*>(a.alloc_raw(size, 8u));
+  uint32_t at = rows;
+  auto keep = [&](Str& s) {
+    if (!owned(s)) return;
+    bytes_copy(from + at, s.p, s.n);
+    s.p = reinterpret_cast<const char*>(to + at);
+    at += s.n;
+  };
+  WorkRec* const recs = reinterpret_cast<WorkRec*>(from);
+  for (uint32_t i = 0u; i < cur.len; ++i) {
+    WorkRec w = cur[i];
+    keep(w.code);
+    keep(w.cmt);
+    recs[i] = w;
+  }
+  // `to` is below `from`, so a forward copy is safe where the two overlap.
+  for (uint32_t i = 0u; i < size; ++i) to[i] = from[i];
+  cur.data = reinterpret_cast<WorkRec*>(to);
+  cur.cap = cur.len;
+  ctx.neg_cache = {};
+  ctx.ident_stats = {};
+}
+
 } // namespace hex_struct
 
 extern "C" {
@@ -4293,6 +4341,8 @@ int32_t hex_struct_loops(struct HexStructFuncArgs* args) {
   }
   ctx.min_ind = (min_ind == 255u) ? 0u : min_ind;
   if (ctx.arena.oom) return -HEX_ERR_OOM;
+  const uint32_t base = ctx.arena.mark();
+  const uint32_t half = hex_type_arena_slot_cap(ctx.arena.slot_id) / 2u;
 
   bool any_changed = false;
   for (uint32_t iter = 0u; iter < 32u; ++iter) {
@@ -4302,6 +4352,7 @@ int32_t hex_struct_loops(struct HexStructFuncArgs* args) {
     auto run_pass = [&](bool cond, bool (*fn)(hex_struct::StructCtx&, const hex_struct::AVec<hex_struct::WorkRec>&,
                                               hex_struct::AVec<hex_struct::WorkRec>&)) {
       if (!cond || ctx.arena.oom) return;
+      if (ctx.arena.mark() > half) hex_struct::reclaim_arena(ctx, cur, base);
       hex_struct::AVec<hex_struct::WorkRec> next;
       if (fn(ctx, cur, next)) {
         if (ctx.arena.oom) return;

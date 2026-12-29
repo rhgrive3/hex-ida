@@ -16,14 +16,27 @@ const CURRENCY_GOALS = new Set(['money', 'medal', 'battle-money']);
 const STORAGE_SCOPE_RE = / (?:ledger|repository|storage|database)$/;
 const EXTERNAL_ERROR_SCOPE_RE = /^(?:marketing ads?|ad network|advertising|ads?|billing|in app purchase) (?:error|exception|diagnostic)(?: |$)/;
 
+// The layers which a request names itself, one bit each: SDK, display, closure,
+// transport and presentation. The engine receives them as options of a query.
+const REQUESTED_SCOPES = [
+  /\b(?:ads?|advertising|marketing|billing|purchase|iap|sdk)\b|広告|課金|購入/,
+  /\b(?:ui|hud|view|panel|widget|label|dialog|logger|logging|diagnostics|telemetry)\b|表示|ログ/,
+  /\b(?:lambdas?|closures?|callbacks?)\b|ラムダ|クロージャ|コールバック/,
+  /\b(?:requests?|responses?|api|network|protocol|packets?|dto|seriali[sz](?:e|ation))\b|通信|リクエスト|レスポンス|応答|プロトコル|パケット|シリアライズ/,
+  /\b(?:ui|hud|view|layer|list|menu|screen|shop|popup|display|render(?:ing)?)\b|表示|画面|一覧|ショップ|メニュー|ポップアップ/,
+];
+export function requestedScopes(text) {
+  const asked = normalizeIdentifierBoundaries(typeof text === 'string' ? text : '').toLowerCase();
+  return REQUESTED_SCOPES.reduce((bits, re, i) => bits | (re.test(asked) ? 1 << i : 0), 0);
+}
+
 export function createPeripheralOwnerCheck(goal) {
   const lookup = lookupForAutoGoal(goal);
   if (lookup) return owner => !!(lookup.scope(owner) & 32);
   const valueGoal = VALUE_SCOPE_GOALS.has(goal?.id) || goal?.expects?.store;
   // Respect requests specifically about integration/display layers.
-  const asked = normalizeIdentifierBoundaries(typeof goal?.text === 'string' ? goal.text : '').toLowerCase();
-  const explicitExternal = /\b(?:ads?|advertising|marketing|billing|purchase|iap|sdk)\b|広告|課金|購入/.test(asked);
-  const explicitDisplay = /\b(?:ui|hud|view|panel|widget|label|dialog|logger|logging|diagnostics|telemetry)\b|表示|ログ/.test(asked);
+  const asked = requestedScopes(goal?.text);
+  const explicitExternal = asked & 1, explicitDisplay = asked & 2;
   const owners = new Map();
   return (owner) => {
     if (!owner || !valueGoal) return false;
@@ -50,11 +63,9 @@ export function createContextOnlyOwnerCheck(goal) {
   const lookup = lookupForAutoGoal(goal);
   if (lookup) return owner => !!(lookup.scope(owner) & 64);
   const valueGoal = VALUE_SCOPE_GOALS.has(goal?.id) || goal?.expects?.store;
-  const query = normalizeIdentifierBoundaries(typeof goal?.text === 'string' ? goal.text : '');
-  const explicitClosure = /\b(?:lambdas?|closures?|callbacks?)\b|ラムダ|クロージャ|コールバック/i.test(query);
+  const asked = requestedScopes(goal?.text), explicitClosure = asked & 4;
   const currencyGoal = CURRENCY_GOALS.has(goal?.id);
-  const explicitTransport = /\b(?:requests?|responses?|api|network|protocol|packets?|dto|seriali[sz](?:e|ation))\b|通信|リクエスト|レスポンス|応答|プロトコル|パケット|シリアライズ/.test(query.toLowerCase());
-  const explicitPresentation = /\b(?:ui|hud|view|layer|list|menu|screen|shop|popup|display|render(?:ing)?)\b|表示|画面|一覧|ショップ|メニュー|ポップアップ/.test(query.toLowerCase());
+  const explicitTransport = asked & 8, explicitPresentation = asked & 16;
   const cached = new Map();
   return (owner) => {
     if (!valueGoal || typeof owner !== 'string' || !owner) return false;

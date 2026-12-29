@@ -1,9 +1,11 @@
 // @ts-check
-import { GOALS, fieldVocab, presetRankLexicon } from '../goals.js';
+import { fieldVocab, presetRankLexicon } from '../goals.js';
+import { PRESET_IDS } from './auto-rank-presets.js';
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { scanLexicon, selectorMaskBatch } from './auto-rank-text.js';
 
 const TYPES = ['','int','float','bool','object','cstring','class','selector','block','pointer'];
+const TIERS = [null,'spelling','normalized'];
 const TARGETS = ['any','number','bool'];
 export const fits = ['unknown','fit','conflict'];
 export function typeCode(type) {
@@ -16,7 +18,7 @@ function role(index) {
 
 // Per-investigation sparse lookup tables. Prewarm whole metadata columns;
 // an address or newly supplied spelling still goes to the same native engine.
-export function automaticLookups(dictionary) {
+export function automaticLookups(dictionary, ids = PRESET_IDS) {
   const tables = new Map(), masks = new Map();
   const investigation = Object.freeze({});
   function load(mode, values) {
@@ -58,7 +60,7 @@ export function automaticLookups(dictionary) {
   }
   let typeFits;
   function forGoal(goal) {
-    const i = GOALS.findIndex(g => g.id === goal.id);
+    const i = ids.indexOf(goal.id);
     const want = TARGETS.indexOf(fieldVocab(goal.id)?.type);
     const roles = new Map();
     const row = (mode, text, id = i) =>
@@ -67,10 +69,14 @@ export function automaticLookups(dictionary) {
       const hit = row(mode, text);
       return hit ? {score:hit.score, term:hit.term} : null;
     }
+    // A typed request also tells how the name matched: bits 4 to 9 are literal,
+    // sequence, words, the spelling tier and plural (REG-QUERY-DICTIONARY).
     function field(text) {
       const hit = row(14, text);
-      return hit ? { score:hit.score, term:hit.term, exact:!!hit.length, role:role(hit.flags),
-        literal:false, sequence:false, words:false, exactTier:null, isPluralMatch:false } : null;
+      if (!hit) return null;
+      const bit = i => !!(hit.flags >>> i & 1);
+      return { score:hit.score, term:hit.term, exact:!!hit.length, role:role(hit.flags & 7),
+        literal:bit(4), sequence:bit(5), words:bit(6), exactTier:TIERS[hit.flags >>> 7 & 3], isPluralMatch:bit(9) };
     }
     function describe(text) {
       const meta = row(14, text, 31);
@@ -100,7 +106,8 @@ export function automaticLookups(dictionary) {
         if (!masks.has(text)) preloadSelectors([text]);
         return hasName(text);
       },
-      investigation, column:i+1,
+      // REG-QUERY-RANK. Later stages keep scanning the same rules.
+      dictionary, investigation, column:i+1,
       fieldMasks:text => tables.get(14)?.get(text)?.[31],
       classMask:text => tables.get(2)?.get(text)?.mask || 0,
       selectorMask:text => masks.get(text) || 0,

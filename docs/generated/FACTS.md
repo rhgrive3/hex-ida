@@ -7,12 +7,13 @@
 - Raw bytes: **4,421,046 B**
 - Gzip-9 bytes (Node): **1,734,744 B** (±0.5% across zlib versions)
 - Exports: **402** / Imports: **0**
+- Linear memory ceiling: **1,280 pages (80 MiB)**
 
 ## Test Registry (`G-REGISTERED`)
 
-- Registered tests: **5209** (unregistered baseline: **0**)
+- Registered tests: **5221** (unregistered baseline: **0**)
 - Known-failing (with deadlines): **97**
-- By owner: COMMON=3881, independent-verify=1, WO-1=307, WO-2=213, WO-3=65, WO-4=203, WO-5=537, x86-64-isa-oracle=2
+- By owner: COMMON=3881, independent-verify=1, WO-1=307, WO-2=213, WO-3=65, WO-4=203, WO-5=549, x86-64-isa-oracle=2
 
 ## Assertion Strength (`G-STRENGTH`)
 

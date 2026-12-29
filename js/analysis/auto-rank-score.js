@@ -4,7 +4,10 @@ import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 // Transfer columns for auto_rank_score.cpp. All 64-bit VAs remain BigInts.
 // Arrays returned by this module own their storage, including across nested
 // lookups in SymbolIndex and ProgramIndex.
-export const stage = Object.freeze({ evidence:0, classify:1, seeds:2, expand:3, scan:4, body:5, final:6, ties:7 });
+export const stage = Object.freeze({ evidence:0, classify:1, seeds:2, expand:3, scan:4, body:5, final:6, ties:7, late:9, bounded:10 });
+export const late = Object.freeze({ sharedTimer:0, ownTimer:1, partialNumeric:2, virtualUpdate:3, increaseShape:4 });
+// Options of a typed request, beside the bits of goalFlags().
+export const ASKED = 512, KEEP_TIES = 1024, RESTORES = 2048, SEMANTIC_ORDER = 4096;
 export function goalFlags(goal, program, game) {
   return +!!goal.expects?.numeric | +!!goal.expects?.store << 1 | +!!goal.expects?.compare << 2 |
     +!!goal.expects?.crypto << 3 | +game << 4 | +(goal.id === 'ads') << 5 |
@@ -234,7 +237,7 @@ export function scoreMachine(flags, limit) {
     }
     return c;
   }
-  function execute(command, events = []) {
+  function execute(command, events = [], options = flags) {
     const n = rows.length;
     if (state.length < n * 64) {
       const next = new Uint8Array(64 * n);
@@ -257,7 +260,7 @@ export function scoreMachine(flags, limit) {
         const wire = new Float64Array(buffer, ptr + 8 + n * 64, count * 12);
         wire.fill(0);
         for (let i = 0; i < count; ++i) wire.set(events[first + i].input, i * 12);
-        const used = run(ptr, bytes, n, count, command | 256, flags, limit) - 1;
+        const used = run(ptr, bytes, n, count, command | 256, options, limit) - 1;
         const final = command === stage.final;
         if (used < 0 || used > (final ? header[0] : count) || header[0] > n || header[1] > n) return null;
         state.set(states);
@@ -282,7 +285,8 @@ export function scoreMachine(flags, limit) {
   function read(row) {
     const data = new DataView(state.buffer, row.id * 64, 64);
     return {score:data.getFloat64(8, true), confidence:data.getFloat64(16, true),
-      flags:data.getUint32(24, true), stars:data.getUint32(32, true), group:data.getUint32(36, true)};
+      flags:data.getUint32(24, true), stars:data.getUint32(32, true), group:data.getUint32(36, true),
+      orderOnly:data.getUint16(56, true)};
   }
   return {rows, byAddr, candidate, execute, read};
 }

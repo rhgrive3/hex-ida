@@ -1,3 +1,4 @@
+import { arm64DisplayOptions } from '../../decompile.js';
 import { scopedAnalysisHost } from '../../analysis/query/scoped-host.js';
 /* Final QueryAPI correctness layer for the first-party AI context.
  * The reviewed implementation lives in hex-context-query-base.js. This facade
@@ -249,7 +250,7 @@ export function createHexAIContext(app, getRoute = () => null) {
   const getDecompile = async (address, options = {}) => {
     const opts = normalizeOptions(options);
     return withFreshSnapshot(app, async (api, snapshot) => {
-      const result = await api.decompile(snapshot, address, { signal:opts.signal ?? null });
+      const result = await api.decompile(snapshot, address, { ...arm64DisplayOptions(app), signal:opts.signal ?? null });
       const completeness = completenessOf(result);
       if (completeness === 'unsupported' || result?.value == null) {
         return { text:null, complete:false, truncated:true, unsupported:true, reason:reasonOf(result) || 'decompiler-projection-unavailable' };

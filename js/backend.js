@@ -706,7 +706,8 @@ export class Backend {
     // A queued or half-open file is never a rollback target. A unique attempt
     // also distinguishes delayed header reads after an epoch number is reused.
     const superseded = this._opening;
-    const opening = { rollbackEpoch: superseded?.rollbackEpoch ?? previousTransportEpoch };
+    superseded?.identity?.controller.abort(cancelledRequestError('Open superseded.'));
+    const opening = { rollbackEpoch: superseded?.rollbackEpoch ?? previousTransportEpoch, identity: null };
     this._opening = opening;
     const openTransportEpoch = ++this.transportEpoch;
     this._resetPlatformPurge();
@@ -752,6 +753,13 @@ export class Backend {
             sniffedFormatId = 'elf';
           } else if (MACHO_SPECULATIVE_MAGICS.has(magic)) {
             sniffedFormatId = 'macho';
+            // REG-OPEN-IDENTITY (backend-hash-and-truncation): a 44 MiB
+            // Mach-O paid for the file identity only after both workers
+            // had parsed it. Overlap the same bounded reads with parsing
+            // on ordinary local files. Keep large or custom sources lazy.
+            if (typeof File === 'function' && file instanceof File && file.size <= 64 * 1024 * 1024) {
+              opening.identity = this._startBinaryIdentity(file);
+            }
             speculativeLegacyReq = this._callTo('legacy', 'open', { file, transactional: true });
             speculativeLegacyOutcome = speculativeLegacyReq.then(
               (value) => ({ ok: true, value }),
@@ -920,6 +928,16 @@ export class Backend {
     this._binaryIdFlight?.controller.abort(cancelledRequestError('Binary identity superseded by a new file.'));
     this._binaryIdFlight=null;
     this._binaryIdPromise=null;
+    if (opening.identity && nextFormat === 'macho') {
+      // A failed speculative read leaves ensureBinaryId free to retry.
+      // Never publish a digest before the transaction commits.
+      const flight = opening.identity;
+      opening.identity = null;
+      if (!flight.settled) {
+        this._binaryIdFlight = flight;
+        this._binaryIdPromise = flight.promise;
+      } else if (flight.value) this.binaryId = flight.value;
+    }
     return result;
     } catch (openError) {
       if (this._opening === opening && this.transportEpoch === openTransportEpoch && !this.disposed) {
@@ -933,6 +951,7 @@ export class Backend {
       }
       throw openError;
     } finally {
+      opening.identity?.controller.abort(cancelledRequestError('Open abandoned.'));
       cancelSpeculativeLegacy();
     }
   }
@@ -1251,6 +1270,35 @@ export class Backend {
     return Object.freeze({ ...result.payload, artifactId:descriptor.artifactId, reused:result.reused === true });
   }
 
+  _startBinaryIdentity(file, chunkBytes = undefined) {
+    const controller = new AbortController();
+    const flight = { file, value:null, controller, waiters:new Set(), settled:false, promise:null };
+    flight.promise = sha256BlobHex(file, {
+      chunkBytes,
+      signal:controller.signal,
+      onProgress:(progress) => {
+        for (const waiter of flight.waiters) {
+          try { waiter.onProgress?.(progress); } catch { recordFallback('backend:catch_L1113'); /* progress observers cannot own the producer */ }
+        }
+      },
+    }).then((result) => {
+      if (controller.signal.aborted) throw controller.signal.reason;
+      const binaryId = createBinaryIdFromDigest(result.hex);
+      flight.value = binaryId;
+      if (this._binaryIdFlight === flight) {
+        if (this.file !== file) throw new StaleRequestError();
+        this.binaryId = binaryId;
+      }
+      return binaryId;
+    }).finally(() => {
+      flight.settled = true;
+      if (this._binaryIdFlight === flight) this._binaryIdFlight = null;
+      if (this._binaryIdPromise === flight.promise) this._binaryIdPromise = null;
+    });
+    flight.promise.catch(() => {});
+    return flight;
+  }
+
   async ensureBinaryId(options = {}) {
     if (this.binaryId) return this.binaryId;
     if (!this.file) throw new Error('binary-id-file-unavailable');
@@ -1263,27 +1311,7 @@ export class Backend {
       flight = null;
     }
     if (!flight) {
-      const controller = new AbortController();
-      flight = { file, controller, waiters:new Set(), settled:false, promise:null };
-      flight.promise = sha256BlobHex(file, {
-        chunkBytes:options.chunkBytes,
-        signal:controller.signal,
-        onProgress:(progress) => {
-          for (const waiter of flight.waiters) {
-            try { waiter.onProgress?.(progress); } catch { recordFallback('backend:catch_L1113'); /* progress observers cannot own the producer */ }
-          }
-        },
-      }).then((result) => {
-        if (this.file !== file) throw new StaleRequestError();
-        const binaryId = createBinaryIdFromDigest(result.hex);
-        this.binaryId = binaryId;
-        return binaryId;
-      }).finally(() => {
-        flight.settled = true;
-        if (this._binaryIdFlight === flight) this._binaryIdFlight = null;
-        if (this._binaryIdPromise === flight.promise) this._binaryIdPromise = null;
-      });
-      flight.promise.catch(() => {});
+      flight = this._startBinaryIdentity(file, options.chunkBytes);
       this._binaryIdFlight = flight;
       this._binaryIdPromise = flight.promise;
     }
@@ -1860,7 +1888,10 @@ export class Backend {
     });
   }
 
-  fieldAccess(params, onProgress) { return this.call('fieldAccess', params, null, onProgress); }
+  fieldAccess(params, onProgress) {
+    const request = this.call('fieldAccess', params, null, onProgress);
+    return params?.autoWasm ? restoreAutoWasmError(request, request, 'fieldAccess', 'フィールド参照解析用 WASM モジュールを実行できませんでした。ページを再読み込みして再試行してください。') : request;
+  }
 
   valueShapes(regionId, onProgress, autoWasm = false) {
     if (this.disposed) return rejectedDisposedRequest();
@@ -2196,6 +2227,10 @@ export class Backend {
   resolvePointer(raw, context = {}) {
     return this._callTo('platform', 'resolvePointer', { raw, address: context?.address ?? null, sliceIndex: context?.sliceIndex ?? null });
   }
+  /** Resolve a block of pointer words in one message. Null when the worker cannot. */
+  resolvePointers({ addresses, raws }, sliceIndex = null) {
+    return this._callTo('platform', 'resolvePointers', { addresses, raws, sliceIndex });
+  }
   binaryMetadata(kind = 'summary', start = 0, limit = 500) {
     if (this.formatId !== 'macho') return this._callTo('platform', 'metadata', { kind, start, limit });
     const slice = this.legacyInfo?.slices?.[0] || null;
@@ -2422,6 +2457,7 @@ export class Backend {
     this._resetPlatformPurge();
     const failure = new Error('Backend has been disposed.'); failure.code = 'BACKEND_DISPOSED';
     this.analysisEpoch++; this.transportEpoch++; this._scanEpoch++;
+    this._opening?.identity?.controller.abort(cancelledRequestError('Backend disposed.'));
     this._binaryIdFlight?.controller.abort(cancelledRequestError('Backend disposed.'));
     this.binaryId = null; this._binaryIdPromise = null; this._binaryIdFlight = null;
     this.resetCache();

@@ -1,4 +1,5 @@
 // @ts-check
+import { stackFrameEnd } from '../decompiler/reading-view.js';
 import { h } from './primitives.js';
 
 const NON_DECL_KEYWORDS = new Set([
@@ -334,12 +335,9 @@ function isBlankOrCommentLine(line) {
 // Require the native helper declaration and a static layout, never a VLA.
 function frameSetupEnd(lines, start, signature) {
   const at = i => lines[i]?.text?.trim() ?? '';
-  if (at(start) !== 'struct stack_frame {') return start;
-  let i = start + 1;
-  const field = /^(?:u?int(?:8|16|32|64)_t|(?:unsigned )?__int(?:8|16|32|64)) (?:local_[a-fA-F0-9]+|gap_[a-fA-F0-9]+|saved_regs)(?:\[\d+\]|(?:, local_[a-fA-F0-9]+)*);$/;
-  while (field.test(at(i))) i++;
-  if (i === start + 1 || at(i) !== '} frame;') return start;
-  const declared = ++i;
+  const declared = stackFrameEnd(at, start);
+  if (declared === start) return start;
+  let i = declared;
   while (i < lines.length && !at(i)) i++;
   if (/^v\d+ = frame\.local_[a-fA-F0-9]+;$/.test(at(i))) i++;
   if (!/^__hex_save_entry_registers\(frame\.saved_regs, "x\d+(?: x\d+)*"\);$/.test(at(i)) ||
@@ -378,7 +376,9 @@ function localDeclarationRun(lines, signature) {
     const text = typeof line.text === 'string' ? line.text : '';
     if (text.trim() === 'struct stack_frame {') {
       const end = frameSetupEnd(lines, i, signature);
-      if (end > i && declCount + end - i >= 10) return { start, end, frame: true };
+      // Count the visible rows of the whole leading block, including
+      // separators between declarations and a verified frame.
+      if (end > i && end - start >= 10) return { start, end, frame: true };
       break;
     }
     const safe = line.kind === 'decl'

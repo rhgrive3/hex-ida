@@ -964,6 +964,42 @@ test('#10212 verified GP forwarding and FP, HFA and unclassified controls', asyn
   }
 });
 
+test('REG-OBJC-MULTICALL-FORWARD: verified GP arguments survive a receiver factory without JS', () => {
+  const words = Uint32Array.of(
+    0xa9bd7bfd, 0xa90153f3, 0xf90013f5, 0xaa0203f3, 0xaa0303f4, 0xaa0403f5,
+    0x9400003a, 0xaa1303e2, 0xaa1403e3, 0xaa1503e4, 0x9400003a,
+    0xf94013f5, 0xa94153f3, 0xa8c37bfd, 0xd65f03c0,
+  );
+  for (const prefix of ['_objc_msgSend$', 'imp___stubs___objc_msgSend$']) {
+    const result = wasmDecompileArm64Function({
+      words, baseAddr:0x10000n, funcName:'-[Bag send:to:with:]',
+      autoWasm:true, allowGeneralObjcWasm:true, globalDataDisplay:true,
+      userOverlayOpts:{objcMethod:{gpArgs:3}},
+      symbolFor:addr => addr === 0x10110n ? prefix + 'send:to:with:' : null,
+    });
+    assert.equal(result?.emitterId, 1);
+    assert.match(result.pseudocode, / send:a3 to:a4 with:a5\]/);
+    assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+    assert.ok(result.sourceMap?.length);
+  }
+});
+
+test('REG-DISPLAY-INFERRED-X1: preserve the unknown register after an inferred call in WASM', () => {
+  const result = wasmDecompileArm64Function({
+    words:Uint32Array.of(0xa9bf7bfd, 0xd2800020, 0x9400003e, 0xaa0103e2, 0xaa0003e1,
+      0xd2800040, 0x9400003e, 0xa8c17bfd, 0xd65f03c0),
+    baseAddr:0x10000n, funcName:'+[Bag read]',
+    autoWasm:true, allowGeneralObjcWasm:true, globalDataDisplay:true,
+    symbolFor:addr => addr === 0x10100n ? '_produce' : addr === 0x10110n ? '_consume' : null,
+  });
+  assert.equal(result?.emitterId, 1);
+  assert.match(result.pseudocode, /__hex_unknown_post_call_x\(0x10008, 1\)/);
+  assert.match(result.pseudocode, /_consume\(2, /);
+  assert.ok(result.lossReasons.includes('unresolved-post-call-value'));
+  assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+  assert.equal(result.completeness, 'partial');
+});
+
 test('#10212 selref forwarding preserves id and unresolved native call diagnostics', async () => {
   const resolved = await verifiedDispatch('openURL:options:', '@32@0:8@16@24', '_objc_msgSend', true);
   assert.match(resolved.pseudocode, /id -\[Bag openURL:options:\]/);
@@ -1402,4 +1438,27 @@ test('REG-VOID-SUPER-SELREF verified void IMP retains selector reads and dispatc
   model.addressRefs = [{addr:address.selBad, load:true, row:9}];
   app.symbols.gen++;
   assert.doesNotMatch((await view({})).pseudocode, /\[super open\]/);
+});
+
+test('REG-ARM64-QUERY-AUTO: a manual JS result cannot satisfy a later WASM-only query', async () => {
+  const { model } = makeArm64Fixture([
+    { mn:'add', ops:'w0, w0, w1', word:0x0b010000 },
+    { mn:'ret', word:0xd65f03c0 },
+  ]);
+  const manual = {engine:'js', pseudocode:'int manual(void) { return 0; }'};
+  const app = {
+    store:{ get:k => k === 'architecture' ? 'arm64' : null },
+    symbols:{gen:1, nameAt:()=>null},
+    async analyzeFunction() { return {model, startAddress:0x10000n, decompiler:manual}; },
+  };
+  const api = createAppAnalysisQueryAdapter(app);
+  const read = opts => api.decompile(null, 0x10000n, opts);
+  assert.equal((await read({})).value.pseudocode, manual.pseudocode);
+  const automatic = await read({autoWasm:true});
+  assert.equal(automatic.value.wasmAccelerated, true);
+  assert.notEqual(automatic.value.pseudocode,manual.pseudocode);
+  const {model:missing} = makeArm64Fixture([{mn:'ret'}]);
+  app.analyzeFunction = async () => ({model:missing, startAddress:0x10000n});
+  await assert.rejects(read({autoWasm:true,globalDataDisplay:true}), {code:'AUTO_WASM_REQUIRED'});
+  assert.ok((await read({globalDataDisplay:true})).value.pseudocode);
 });

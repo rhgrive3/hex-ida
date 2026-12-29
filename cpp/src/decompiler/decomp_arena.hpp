@@ -226,7 +226,7 @@ static inline Str str_c(const char* s) {
   return {s, k};
 }
 
-// Volatile arena backed by HEX_ARENA_SLOT_VOLATILE_A (4 MiB Mobile / 24 MiB Desktop)
+// Volatile arena backed by HEX_ARENA_SLOT_VOLATILE_A (8 MiB Mobile / 24 MiB Desktop)
 struct VolatileArena {
   uint32_t slot_id;
   bool oom;

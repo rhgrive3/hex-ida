@@ -24,7 +24,7 @@ import { createProjectionIrObserver, createValidationBatch, withoutValidationBat
 import { renderBitvectorCast } from './phase8/proof-expression.js';
 import { recoverArm64ClangIdiom, recognizeClamp, recognizeDivisionByConstant } from './idioms/arm64-clang.js';
 import { recoverHighVariables } from './types/high-variables.js';
-import { cppMemberTypeLabel, currentCppMember, currentCppReceiver, currentCppVirtualSlot, isCppReceiverAlias } from './cxx-evidence.js';
+import { cppMemberTypeLabel, currentCppMember, currentCppReceiver, provenVirtualSlotForCall, isCppReceiverAlias } from './cxx-evidence.js';
 import { recoverFunctionPrototype } from './types/prototype.js';
 import { recoverAggregateLayouts } from './types/layout.js';
 import { PassManager } from './passes/manager.js';
@@ -3374,17 +3374,6 @@ function knownStatementForLine(line, state, lineIndex, initialStore = null, init
       initialStatement?.instruction === ret ? initialStatement : null), source: mergeSource(line.source, e?.source, origin(ret, rv)) }; }
   }
   return null;
-}
-
-function provenVirtualSlotForCall(instruction, state) {
-  if (instruction?.op !== 'call') return null;
-  const temporaryId = instruction.extra?.attributes?.machineControlEffect?.target?.temporaryId;
-  const compatibilityCall = typeof temporaryId === 'string' && /(?:^|:)read-[a-z][0-9]+:/i.test(temporaryId);
-  const receiverArg = instruction.args?.[compatibilityCall ? 0 : 1];
-  const receiver = valueOf(receiverArg) ?? receiverArg ?? null;
-  const slot = currentCppVirtualSlot(state.opts, state.ir, instruction, receiver);
-  return slot?.virtualSlotKnown === true && Number.isSafeInteger(slot.slotIndex) && slot.slotIndex >= 0
-    ? slot : null;
 }
 
 function explicitProvenCppFieldOffsets(text, state) {

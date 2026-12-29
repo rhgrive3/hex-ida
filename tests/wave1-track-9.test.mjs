@@ -400,7 +400,8 @@ test('[W1-T9-7][product-base.js & product-hardened.js] external entities cache k
   assert.match(productSrc, /dispose:\(\)=>\{disposeVirtual\(\);compareScope\.abort\('diff-route-disposed'\)/);
 
   const hardenedSrc = fs.readFileSync(path.join(REPO_ROOT, 'js/ui/product-hardened.js'), 'utf8');
-  // #10172: the scan command is now a button beside the goal explanation.
-  assert.match(hardenedSrc, /Look for goals such as HP and attack\./);
+  // REG-RESULTS-STARTERS: the full-file command belongs to the missing-report state.
+  assert.match(hardenedSrc, /emptyState\(text\('全体解析の結果はまだありません', 'No full-file results yet'\), null, run\)/);
+  assert.doesNotMatch(hardenedSrc, /Look for goals such as HP and attack\./);
   assert.match(hardenedSrc, /'Run automatic analysis'/);
 });

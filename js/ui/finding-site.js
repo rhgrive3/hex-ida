@@ -33,7 +33,12 @@ function memberSites(top) {
     if (fn == null) continue;
     const at = listOf(site.rmw).map(updateAddress).find((a) => a != null);
     if (at != null) updates.push({ address: at, functionStart: fn });
-    else (Number(site.stores) > 0 ? writes : others).push({ address: fn, functionStart: fn });
+    else {
+      // The write when its owner is known, else the start of the function.
+      const list = Number(site.stores) > 0 ? writes : others, store = toAddress(site.firstStore);
+      if (store != null) list.push({ address: store, functionStart: fn });
+      list.push({ address: fn, functionStart: fn });
+    }
   }
   for (const entry of listOf(top?.evidence)) {
     if (!/^(?:rmw|access|guard|getter|setter)-verified$/.test(entry?.code || '')) continue;

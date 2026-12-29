@@ -121,6 +121,10 @@ uint32_t hex_type_arena_slot_cap(uint32_t slot) {
 uint32_t hex_type_arena_slot_used(uint32_t slot) {
   return slot == HEX_ARENA_SLOT_VOLATILE_A ? g_used_a : g_used_b;
 }
+void hex_type_arena_rewind_slot(uint32_t slot, uint32_t mark) {
+  uint32_t& used = slot == HEX_ARENA_SLOT_VOLATILE_A ? g_used_a : g_used_b;
+  if (mark <= used) used = mark;
+}
 HexStatus hex_type_arena_slot_info(uint32_t slot, struct HexTypeArenaSlotInfo* out) {
   if (!out) return HEX_ERR_INVALID_ARG;
   std::memset(out, 0, sizeof(*out));
