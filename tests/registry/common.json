@@ -1118,6 +1118,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/goal-own-code.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/wasm-auto-rank.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

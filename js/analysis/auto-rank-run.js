@@ -378,6 +378,7 @@ function collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, kind
   for (const row of ctx.fieldLabels?.get(goal.id) || []) {
     if (ctx.regionLo != null && (row.addr < ctx.regionLo || row.addr >= ctx.regionHi)) continue;
     const c = machine.candidate(row.addr, row.site);
+    (c.value.labels ??= []).push(row.label);
     events.push({c, input:[c.id, 5, 1, 1, row.points, +(row.reader === row.addr)], code:'field-label',
       detail:{label:row.label, site:row.site, keyed:row.keyed, reader:row.reader, delegated:row.delegated}});
   }
@@ -426,6 +427,7 @@ function resolver(ctx, id, machine, kind, goalBits) {
       if (entry?.sharedOwners?.length) v.sharedOwners = entry.sharedOwners;
       if (v.sharedOwners && !v.classOwner) names.push(...v.sharedOwners);
       for (const s of v.strings) texts.push(s.text);
+      if (v.labels) texts.push(...v.labels);
     }
     load(features, names.concat(extra), 3);
     load(owners, ownerNames, 4);
@@ -444,6 +446,10 @@ function resolver(ctx, id, machine, kind, goalBits) {
       if (v.classOwner) emit(1, ctx.vendor(v.classOwner), {where:'class-owner',name:v.classOwner});
       else for (const name of v.sharedOwners || []) emit(2, ctx.vendor(name), {where:'class-owner',name});
       for (const s of v.strings) emit(3, ctx.textVendor(s.text), {where:'string',text:s.text});
+      // REG-LIBRARY-LABEL (tests/goal-own-code.test.mjs): the text of a field label
+      // names the library too. The polygon check of a physics library, whose
+      // message says CP_CONVEX_HULL(), was the first function listed for HP.
+      for (const text of v.labels || []) emit(3, ctx.textVendor(text), {where:'string',text});
     }
     if (events.length) machine.execute(stage.classify, events);
     if (!deferred) finish(selected);

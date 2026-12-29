@@ -525,7 +525,17 @@ export async function pinpointLocation(opts) {
    * 名前が読めない以上、「確定」とは呼ばない。
    * 位置と形は確かめられても、それが HP であることの裏付けにはならないため。
    */
-  const result = decide(list, { maxVerdict: VERDICT.LIKELY, objectUnknown: list[0]?.objectUnknown });
+  // REG-CONTAINER-HEAD (tests/goal-own-code.test.mjs): x0+8 of an unknown object
+  // is the reference count or the first word of any class. Three unrelated
+  // functions that write it made it the answer for attack, damage and cooldown
+  // of one game. An odd offset (x8+7 for stamina) is a flag or the length byte of
+  // a string. Below 15% (one star) the functions about the goal do not speak for
+  // the place. Without an owner such a place stays listed but is no answer.
+  const floor = ranked.length ? 0.15 : 0;
+  const places = list.filter((e) => !(e.objectUnknown && (e.fusion.probability < floor || Number(e.offset) % 2 !== 0
+    || e.evidence.some((x) => x.code === 'loc-container-head'))));
+  const result = decide(places, { maxVerdict: VERDICT.LIKELY, objectUnknown: places[0]?.objectUnknown });
+  if (!places.length && list.length) result.missing = ['need-object-identity'];
   for (const e of list) {
     e.probability = e.fusion.probability;
     e.stars = stars(e.fusion, e === result.top ? result.verdict : null);
@@ -1740,6 +1750,22 @@ const RMW_ADD_RE = /^(?:add|adds|fadd|addss|addsd|inc|adc)$/i;
 const RMW_CLAMP_RE = /^(?:cmp|cmn|fcmp|csel|csinc|csinv|csneg|fmax|fmin|fmaxnm|fminnm|cmov\w+|b\.(?:le|lt|ge|gt|ls|lo|hi|hs|eq|ne)|cbz|cbnz|tbz|tbnz|j(?:le|l|ge|g|be|b|ae|a|s|ns|e|ne))$/i;
 const RMW_CALL_RE = /^(?:bl|blr|blraa|blrab|call|callq)$/i;
 
+/*
+ * REG-REFERENCE-COUNT (tests/goal-own-code.test.mjs). ldaxr; sub #1; stlxr
+ * releases a shared pointer and is no evidence of a changed game value. Same
+ * rule as counts_references() in cpp/src/analysis/auto_verify_candidate.hpp.
+ */
+function countsReferences(bytes, load, store) {
+  if (!(load >= 0 && store > load && store + 4 <= bytes.length)) return false;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const exclusive = (at) => (view.getUint32(at, true) & 0x3f000000) === 0x08000000;
+  if (!exclusive(load) || !exclusive(store)) return false;
+  for (let at = load + 4; at < store; at += 4) if ((view.getUint32(at, true) & 0x1ffffc00) === 0x11000400) return true;
+  return false;
+}
+const EXCLUSIVE_LOAD_RE = /^lda?xr[bh]?$/;
+const STEP_ONE_RE = /,\s*#?(?:0x)?1$/i;
+
 function parseFieldMemRef(insn) {
   if (insn?.memory && !insn.memory.stack && insn.memory.base) {
     const base = String(insn.memory.base).toLowerCase();
@@ -1819,14 +1845,16 @@ export function detectFieldRmwPatterns(insns) {
       if (isStore) {
         const prev = loads.get(key);
         if (prev && i - prev.idx <= 16) {
-          let hasSub = false, hasAdd = false, clamped = false;
+          let hasSub = false, hasAdd = false, clamped = false, byOne = false;
           for (let k = prev.idx + 1; k < i; k++) {
             const km = String(list[k]?.mnemonic || list[k]?.mn || '').trim().toLowerCase();
             if (RMW_SUB_RE.test(km)) hasSub = true;
             if (RMW_ADD_RE.test(km)) hasAdd = true;
+            if (/^(?:add|sub)$/.test(km) && STEP_ONE_RE.test(String(list[k]?.operands || list[k]?.ops || '').trim())) byOne = true;
             if (RMW_CLAMP_RE.test(km)) clamped = true;
           }
-          if (hasSub || hasAdd) {
+          const head = list[prev.idx];
+          if ((hasSub || hasAdd) && !(byOne && EXCLUSIVE_LOAD_RE.test(String(head?.mnemonic || head?.mn || '').trim().toLowerCase()))) {
             if (!clamped) {
               for (let k = i + 1; k < Math.min(list.length, i + 4); k++) {
                 const km = String(list[k]?.mnemonic || list[k]?.mn || '').trim().toLowerCase();
@@ -2041,6 +2069,7 @@ async function verifyFunctionCandidate(c, goal, o) {
       const fnArch = o.architecture || o.arch || model.architecture || model.arch || program?.architecture || program?.arch || 'arm64';
       if (expects.store) {
         const wasmRmw = scanArm64RmwFields(fnRawBytes, { arch: fnArch });
+        wasmRmw.hits = wasmRmw.hits.filter((h) => !countsReferences(fnRawBytes, h.loadOff, h.storeOff));
         if (!wasmRmw.unsupportedArch && wasmRmw.hits.length) {
           const hasClamped = c.evidence.some((e) => e.code === 'fn-field-rmw-clamped');
           const hasAnyRmw = hasClamped || c.evidence.some((e) => e.code === 'fn-field-rmw');

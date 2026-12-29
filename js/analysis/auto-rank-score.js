@@ -1,6 +1,7 @@
 // @ts-check
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { isGraphicsGoal, isRuntimeGoal } from '../purpose-scope.js';
+import { wantsOwnCode } from '../vendors.js';
 
 // Transfer columns for auto_rank_score.cpp. All 64-bit VAs remain BigInts.
 // Arrays returned by this module own their storage, including across nested
@@ -9,12 +10,13 @@ export const stage = Object.freeze({ evidence:0, classify:1, seeds:2, expand:3, 
 export const late = Object.freeze({ sharedTimer:0, ownTimer:1, partialNumeric:2, virtualUpdate:3, increaseShape:4 });
 // Options of a typed request, beside the bits of goalFlags().
 export const ASKED = 512, KEEP_TIES = 1024, RESTORES = 2048, SEMANTIC_ORDER = 4096;
-export const GRAPHICS_GOAL = 8192, RUNTIME_GOAL = 16384;
+export const GRAPHICS_GOAL = 8192, RUNTIME_GOAL = 16384, OWN_CODE_GOAL = 32768;
 export function goalFlags(goal, program, game) {
   return +!!goal.expects?.numeric | +!!goal.expects?.store << 1 | +!!goal.expects?.compare << 2 |
     +!!goal.expects?.crypto << 3 | +game << 4 | +(goal.id === 'ads') << 5 |
     +(goal.id === 'purchase') << 6 | +!!program << 7 |
-    (+isGraphicsGoal(goal?.text, goal?.id) << 13) | (+isRuntimeGoal(goal?.text, goal?.id) << 14);
+    (+isGraphicsGoal(goal?.text, goal?.id) << 13) | (+isRuntimeGoal(goal?.text, goal?.id) << 14) |
+    (+wantsOwnCode(goal?.id, goal?.text) << 15);
 }
 
 function address(value) {
