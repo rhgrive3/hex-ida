@@ -8,9 +8,13 @@
 #include <vector>
 
 #include "decompiler/ir/arm64_callee_reads.hpp"
+#include "decompiler/known_call_sigs_table.hpp"
+#include "decompiler/user_context.hpp"
 #include "engine_runtime.hpp"
 
 using namespace hex::decompiler::ir;
+
+extern "C" uint32_t hex_engine_decompile_get_loss_flags(void);
 
 static int g_failures = 0;
 #define CHECK(cond) \
@@ -224,6 +228,281 @@ static void test_callee_reads_resolve_unknown_arguments() {
   CHECK(run(nullptr) == HEX_ERR_UNSUPPORTED);
 }
 
+// REG-CALLEE-FORWARDED-GP: MOV X0,#7; BL add(X0,X1) must pass the
+// unchanged X1. Only the register inputs are established, not the C type.
+static void test_forwarded_gp_inputs() {
+  constexpr uint32_t ret = 0xD65F03C0u;
+  constexpr uint32_t add = 0x8B010000u;
+  const std::vector<uint32_t> caller = {0xA9BF7BFDu, 0xD28000E0u, bl(2u, 0x100u), 0xA8C17BFDu, ret};
+  const std::vector<uint32_t> pair = {add, ret};
+  CHECK(hex_engine_init() == HEX_OK);
+  auto run = [](const std::vector<uint32_t>& words, const std::vector<uint32_t>& body, uint32_t flags) {
+    hex_engine_scratch_reset();
+    if (!body.empty()) {
+      const uint32_t bytes = static_cast<uint32_t>(body.size() * sizeof(uint32_t));
+      auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(bytes));
+      CHECK(p != nullptr);
+      std::memcpy(p, body.data(), bytes);
+      CHECK(hex_engine_callee_code_map(kVa + 0x400u, 0u, p, static_cast<uint32_t>(body.size())) == HEX_OK);
+    }
+    CHECK(hex_engine_decompile_arm64(words.data(), static_cast<uint32_t>(words.size()), kVa, "f", 1u, flags) == HEX_OK);
+    CHECK(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+    return std::string(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  };
+  for (const auto flags : {HEX_EMIT_FLAG_NONE, HEX_EMIT_FLAG_RECOMPILE_C}) {
+    CHECK(run(caller, {}, flags).find("sub_100400(7)") != std::string::npos);
+    CHECK(run(caller, pair, flags).find("sub_100400(7, a2)") != std::string::npos);
+    // REG-CALLEE-UNREAD-FP (fixture 3124): D0 loaded from [X1]
+    // overwrites the apparent FP argument before storing it to [X0].
+    const std::vector<uint32_t> mixed = {
+        0xA9BF7BFDu, 0xD28000E0u, 0xD2800121u, 0x1E6E1000u, bl(4u, 0x100u), 0xD2800260u, 0xA8C17BFDu, ret};
+    const std::vector<uint32_t> copy = {0xFD400020u, 0xFD000000u, ret};
+    CHECK(run(mixed, copy, flags).find("sub_100400(7, 9)") != std::string::npos);
+    for (const auto& unproven : std::vector<std::vector<uint32_t>>{
+             {},                                   // no callee map
+             {copy[0], copy[1]},                   // missing RET
+             {copy[1], copy[0], ret},              // stores the incoming D0
+             {copy[0], copy[1], 0xF94003E0u, ret}}) { // reads [SP]
+      CHECK(run(mixed, unproven, flags).find("7, 9, 1.0") != std::string::npos);
+    }
+    // X3 and later are outside the legacy inline operands. Exercise DCE
+    // for every possible suffix ending in X2..X7, and for a plain B.
+    std::vector<uint32_t> body = pair;
+    std::string args = "a2";
+    for (uint32_t r = 2u; r <= 7u; ++r) {
+      body.insert(body.end() - 1, 0x8B000000u | (r << 16u));  // add x0,x0,xr
+      args += ", a" + std::to_string(r + 1u);
+      CHECK(run(caller, body, flags).find("sub_100400(7, " + args + ")") != std::string::npos);
+      CHECK(run({b(0u, 0x100u)}, body, flags).find("sub_100400(a1, " + args + ")") != std::string::npos);
+    }
+    // BL opaque overwrites X1. An input read by add is not evidence
+    // that its value survived from this caller's own entry.
+    const std::vector<uint32_t> after_call = {
+        0xA9BF7BFDu, bl(1u, 0x110u), 0xD28000E0u, bl(3u, 0x100u), 0xA8C17BFDu, ret};
+    CHECK(run(after_call, pair, flags) == run(after_call, {}, flags));
+  }
+  // Only one path overwrites X1. This join must not become the entry a2.
+  const std::vector<uint32_t> joined = {
+      0xA9BF7BFDu, 0xB4000040u, bl(2u, 0x110u), 0xD28000E0u, bl(4u, 0x100u), 0xA8C17BFDu, ret};
+  CHECK(run(joined, pair, HEX_EMIT_FLAG_NONE) == run(joined, {}, HEX_EMIT_FLAG_NONE));
+  const auto plain = run(caller, {}, HEX_EMIT_FLAG_NONE);
+  for (const auto& body : std::vector<std::vector<uint32_t>>{
+           {add},                                 // unmapped RET
+           {0xD2800021u, add, ret},                // MOV X1,#1 defines the local
+           {0x8B020000u, ret},                     // X0,X2, no X1
+           {0xB4000040u, add, ret},                // CBZ X0 skips the only read of X1
+           {add, 0xF94003E0u, ret},                // LDR X0,[SP]
+           {add, 0xF9000100u, ret},                // STR X0,[X8]
+           {add, 0x1E602800u, ret}}) {             // FADD D0,D0,D0
+    CHECK(run(caller, body, HEX_EMIT_FLAG_NONE) == plain);
+  }
+  CHECK(run(caller, pair, HEX_EMIT_FLAG_SWIFT_ABI) == run(caller, {}, HEX_EMIT_FLAG_SWIFT_ABI));
+  CHECK(hex_engine_decompile_set_abi_profile(1u) == HEX_OK);
+  CHECK(run(caller, pair, HEX_EMIT_FLAG_NONE).find("sub_100400(7, a2)") != std::string::npos);
+  CHECK(hex_engine_decompile_set_abi_profile(0u) == HEX_OK);
+  hex_engine_scratch_reset();
+}
+
+// REG-DISPLAY-CALLEE-X0: a singleton accessor initializes X0 on either
+// arm before an unmapped call/exit. The previous result must not feed it.
+static void test_overwritten_x0() {
+  constexpr uint32_t ret = 0xd65f03c0u;
+  constexpr uint32_t save = 0xa9bf7bfdu, restore = 0xa8c17bfdu;
+  const std::vector<uint32_t> caller = {save, bl(1u, 0x200u), bl(2u, 0x100u), restore, ret};
+  const std::vector<uint32_t> first = {save, bl(1u, 0x100u), restore, ret};
+  // ADRP X8; LDAR X8,[X8]; CMN X8,#1; B.EQ common; MOV W0,#1;
+  // BL initialize; common: ADRP X8; LDR X0,[X8]; LDP; B opaque
+  const std::vector<uint32_t> forwards = {
+      save, 0x90000008u, 0xc8dffd08u, 0xb100051fu, 0x54000060u, 0x52800020u,
+      bl(6u, 0x300u), 0x90000008u, 0xf9400100u, restore, b(10u, 0x400u)};
+  // PR #10250, review 5089299698: X1 and X2 can escape to the
+  // initializer or the fast tail. Only the variant replacing both is
+  // eligible to discard all three legacy inline input candidates.
+  auto accessor = forwards;
+  accessor.insert(accessor.begin() + 1u, {0x52800021u, 0x52800042u});
+  accessor[8] = bl(8u, 0x300u);
+  accessor[12] = b(12u, 0x400u);
+  CHECK(hex_engine_init() == HEX_OK);
+  auto run = [&](const std::vector<uint32_t>& code, const std::vector<uint32_t>& body, uint32_t flags) {
+    hex_engine_scratch_reset();
+    if (!body.empty()) {
+      auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(body.size() * 4u));
+      CHECK(p != nullptr);
+      std::memcpy(p, body.data(), body.size() * 4u);
+      CHECK(hex_engine_callee_code_map(kVa + 0x400u, 0u, p, body.size()) == HEX_OK);
+    }
+    CHECK(hex_engine_decompile_arm64(code.data(), code.size(), kVa, "f", 1u, flags) == HEX_OK);
+    CHECK(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+    return std::string(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  };
+  const auto flags = HEX_EMIT_FLAG_FOLD_GLOBALS;
+  for (const auto& words : {caller, first}) {
+    const auto plain = run(words, {}, flags);
+    CHECK(plain.find("return sub_100400()") == std::string::npos);
+    CHECK(run(words, forwards, flags) == plain);
+    for (unsigned r : {1u, 2u}) {
+      auto partial = accessor;
+      partial[r] = 0xd503201fu;
+      CHECK(run(words, partial, flags) == plain);
+    }
+    const auto shown = run(words, accessor, flags);
+    CHECK(shown.find("return sub_100400()") != std::string::npos);
+    if (words.size() == caller.size()) CHECK(shown.find("sub_100800(a1, a2, a3);") != std::string::npos);
+    for (uint32_t pos : {5u, 8u}) {
+      auto consumes_x1 = forwards;
+      consumes_x1[pos] = 0x91000420u; // ADD X0,X1,#1 observes the incoming X1.
+      CHECK(run(words, consumes_x1, flags) == plain);
+    }
+    for (uint32_t pos : {7u, 10u}) {
+      for (uint32_t w : {0xd503201fu, 0xaa0003e0u, 0xaa0303e0u, 0xf2800020u, 0x91000460u, 0xaa1403e0u, 0x00ffffffu}) {
+        auto other = accessor;
+        other[pos] = w;  // no write, self-read, incoming X3, MOVK, incoming X20, or undecodable
+        CHECK(run(words, other, flags) == plain);
+      }
+    }
+    auto other = accessor;
+    other[8] = bl(8u, 13u);
+    other.push_back(0xaa0103e0u);  // the mapped nested call observes the wrapper's X1
+    other.push_back(ret);
+    CHECK(run(words, other, flags) == plain);
+    other = accessor;
+    other[5] = 0x91000508u;  // ADD X8,X8,#1 leaves incoming flags for B.EQ
+    CHECK(run(words, other, flags) == plain);
+    other[5] = accessor[5];
+    other[6] = 0x54ffffe0u;  // backward B.EQ
+    CHECK(run(words, other, flags) == plain);
+    other[6] = accessor[6];
+    other.resize(9u);  // conditional arm off the map
+    CHECK(run(words, other, flags) == plain);
+    CHECK(run(words, accessor, HEX_EMIT_FLAG_SWIFT_ABI) == run(words, {}, HEX_EMIT_FLAG_SWIFT_ABI));
+    CHECK(run(words, accessor, HEX_EMIT_FLAG_RECOMPILE_C) == run(words, {}, HEX_EMIT_FLAG_RECOMPILE_C));
+  }
+  const std::vector<uint32_t> controls = {save, 0xd28000e1u, bl(2u, 0x100u), restore, ret};
+  CHECK(run(controls, accessor, flags) == run(controls, {}, flags));
+  // REG-CALLEE-VOID-X0: a verified void release cannot supply X0 to
+  // MOV W0,#2; MOV W1,#13; MOV W2,#0; BL init. Keep other origins.
+  using namespace hex_known_sigs;
+  const std::vector<uint32_t> init{save, 0x52800040u, 0x528001a1u, 0x52800002u, bl(4u, 0x300u), restore, ret};
+  const uint8_t kind = PK_PTR;
+  auto bind_first = [&](uint32_t ret_kind) {
+    hex_engine_user_ctx_reset();
+    CHECK(hex_engine_user_ctx_add_call_proto(kVa + 0x800u, 1u, ret_kind, 0u, &kind, 1u) == HEX_OK);
+  };
+  CHECK(run(caller, init, flags) == run(caller, {}, flags));
+  bind_first(RET_UINT64);
+  CHECK(run(caller, init, flags) == run(caller, {}, flags));
+  bind_first(RET_VOID);
+  const auto unresolved = run(caller, {}, flags);
+  CHECK(unresolved.find("return sub_100400();") == std::string::npos);
+  const auto fixed = run(caller, init, flags);
+  CHECK(fixed.find("__hex_unknown_post_call_x(") == std::string::npos);
+  CHECK(fixed.find("return sub_100400();") != std::string::npos);
+  for (uint32_t w : {0xaa0003e0u, 0xf2800020u, 0xaa1403e0u, 0x91000420u, 0x00ffffffu}) {
+    auto other = init;
+    other[1] = w;
+    CHECK(run(caller, other, flags) == unresolved);
+  }
+  auto mapped = init;
+  mapped[4] = bl(4u, 7u);
+  mapped.push_back(0xaa0103e0u);  // Reads the wrapper's W1, not the caller's.
+  mapped.push_back(ret);
+  CHECK(run(caller, mapped, flags) == fixed);
+  for (uint32_t pos : {2u, 3u}) {
+    auto other = mapped;
+    other[pos] = 0x52800040u;  // An incoming inline position could still escape.
+    CHECK(run(caller, other, flags) == unresolved);
+  }
+  const std::vector<uint32_t> with_x1 = {save, bl(1u, 0x200u), 0xd28000e1u, bl(3u, 0x100u), restore, ret};
+  CHECK(run(with_x1, init, flags) == run(with_x1, {}, flags));
+  hex_engine_user_ctx_reset();
+  hex_engine_scratch_reset();
+}
+
+// REG-ARM64-ACCESSOR: the first RET in a tagged field getter follows
+// TBNZ. Both paths return X0 and observe only the incoming X0. Replacing
+// the load on the second path with LDR X0,[X1] invalidates that contract.
+static void test_accessor_contract() {
+  constexpr uint32_t ret = 0xd65f03c0u;
+  const std::vector<uint32_t> tagged = {
+      0xaa0003e8u, 0x91004000u, 0x39c09d08u, 0x37f80048u, ret, 0xf9400000u, ret};
+  const std::vector<uint32_t> nullable = {0xb4000060u, 0xb9400000u, ret, 0x12800000u, ret};
+  const std::vector<uint32_t> bounds = {
+      0xb9413808u, 0x51110509u, 0x7110c91fu, 0x7a5e2920u, 0x1a9f27e0u, ret};
+  CHECK(hex_engine_init() == HEX_OK);
+  auto run = [&](const std::vector<uint32_t>& body, bool expected, bool recompile = false) {
+    hex_engine_scratch_reset();
+    hex_engine_user_ctx_reset();
+    hex_engine_callee_code_clear();
+    const uint32_t caller[] = {0xa9bf7bfdu, 0xd28000e0u, 0xd2800121u, bl(3, 0x100), 0xa8c17bfdu, ret};
+    const auto bytes = body.size() * sizeof(uint32_t);
+    auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(bytes));
+    CHECK(p != nullptr);
+    std::memcpy(p, body.data(), bytes);
+    CHECK(hex_engine_callee_code_map(kVa + 0x400u, 0u, p, body.size()) == HEX_OK);
+    const uint32_t flags = recompile ? HEX_EMIT_FLAG_RECOMPILE_C :
+        HEX_EMIT_FLAG_SOLE_RENDERER | HEX_EMIT_FLAG_FOLD_GLOBALS;
+    CHECK(hex_engine_decompile_arm64(caller, 6, kVa, "f", 1, flags) == HEX_OK);
+    const std::string text(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    CHECK(!(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) == expected);
+    if (expected) {
+      CHECK(text.find("extern uint64_t sub_100400(uint64_t)") != std::string::npos);
+      CHECK(text.find("sub_100400(7)") != std::string::npos);
+    }
+  };
+  run(tagged, true);
+  run(nullable, true);
+  run(bounds, true);
+  // The bridge tries leaf inference before mapping a callee. Exercise
+  // this route, too, with the existing 32-bit comparison result.
+  hex_engine_scratch_reset();
+  hex_engine_user_ctx_reset();
+  hex_engine_callee_code_clear();
+  const uint32_t direct[] = {0xa9bf7bfdu, 0xd28000e0u, 0xd2800121u, bl(3, 0x100), 0xa8c17bfdu, ret};
+  const auto target = kVa + 0x400u;
+  CHECK(hex_engine_user_ctx_infer_arm64_leaf(target, bounds.data(), bounds.size()) == HEX_OK);
+  const auto render = [&]() {
+    CHECK(hex_engine_decompile_arm64(direct, 6, kVa, "f", 1,
+          HEX_EMIT_FLAG_SOLE_RENDERER | HEX_EMIT_FLAG_FOLD_GLOBALS) == HEX_OK);
+    return std::string(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  };
+  CHECK(render().find("extern uint32_t sub_100400(uint64_t)") != std::string::npos);
+  CHECK(!(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
+  const uint8_t kinds[] = {hex_known_sigs::PK_UINT64, hex_known_sigs::PK_UINT64};
+  CHECK(hex_engine_user_ctx_add_call_proto(target, 2u, hex_known_sigs::RET_UINT64, 0, kinds, 2u) == HEX_OK);
+  CHECK(render().find("sub_100400(7, 9)") != std::string::npos);
+  run(tagged, false, true);
+  for (auto w : {0xf9400020u, 0xf94003e0u, 0xf9400101u, 0xf9400120u, 0xfd400000u,
+                 0xf9000000u, 0x94000001u, 0x17ffffffu, 0x54000020u, 0xd61f0100u}) {
+    auto other = tagged;
+    other[5] = w; // X1 input, SP, second output, uninitialized X9, FP, store, call, loop, flags, BR
+    run(other, false);
+  }
+  auto truncated = tagged;
+  truncated.pop_back();
+  run(truncated, false);
+  auto unchanged = nullable;
+  unchanged[3] = ret; // one path never writes X0
+  run(unchanged, false);
+  // Local flags, matching code snapshots, and a definition at each
+  // join are required even when the incoming GP mask is unchanged.
+  auto incoming_flags = bounds;
+  incoming_flags[2] = 0x51000108u;
+  CHECK(!prove(incoming_flags).word_accessor);
+  auto join = nullable;
+  join[0] = 0xb4000040u; // CBZ X0 jumps directly to RET
+  CHECK(!prove(join).word_accessor);
+  auto another = tagged;
+  another[5] = 0xf9400020u;
+  const Arm64CodeRegion overlap[] = {{kVa, tagged.data(), 7u}, {kVa + 20, &another[5], 1u}};
+  const auto mem = std::make_unique<uint8_t[]>(16u << 20);
+  hex::Arena arena;
+  arena.init_fixed(mem.get(), 16u << 20);
+  Arm64CalleeReads result{};
+  CHECK(analyze_arm64_callee_reads(arena, overlap, 2, &kVa, 1, &result, nullptr, 0, nullptr) == HEX_OK);
+  CHECK(!result.word_accessor);
+  hex_engine_callee_code_clear();
+}
+
 static void test_map_validation() {
   hex_engine_scratch_reset();
   auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(16u));
@@ -249,6 +528,9 @@ int main() {
   test_nonstandard_callees();
   test_missing_and_limits();
   test_callee_reads_resolve_unknown_arguments();
+  test_forwarded_gp_inputs();
+  test_overwritten_x0();
+  test_accessor_contract();
   test_map_validation();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);

@@ -36,6 +36,7 @@ struct Node {
   int32_t stack_hi;  // bytes read above the entry SP; 0 = none; grows
   bool abi_stack;    // unknown AAPCS64 code gets our entry stack; grows
   bool queued;
+  uint8_t entry_gp_inputs = 0u;
 };
 
 struct Edge {
@@ -549,6 +550,166 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
   s.written |= e.writes;
 }
 
+// REG-CALLEE-FORWARDED-GP (test_forwarded_gp_inputs): ADD X0,X0,X1
+// observes the incoming X1. MOV X1,#1 before that ADD makes it a local.
+// Only count forms with exact GP source fields. The general read set can
+// include spurious operands (e.g. atomic encodings), and an unknown call
+// can both read and replace every argument. Stop at the first such form.
+bool exact_gp_operands(const DecInsn& d) {
+  switch (d.kind) {
+    case DEC_ADD_IMM: case DEC_SUB_IMM: case DEC_ADD_REG: case DEC_SUB_REG:
+    case DEC_ADD_EXT: case DEC_SUB_EXT: case DEC_SP_ADD_IMM: case DEC_FP_FROM_SP:
+    case DEC_LOGIC_IMM: case DEC_LOGIC_REG: case DEC_UBFM: case DEC_SBFM:
+    case DEC_MADD: case DEC_MSUB: case DEC_SHIFTV: case DEC_EXTR:
+    case DEC_UDIV: case DEC_SDIV: case DEC_SMULH: case DEC_UMULH:
+    case DEC_ADR: case DEC_ADRP: case DEC_MOVZ: case DEC_MOVN: case DEC_MOVK:
+    case DEC_CBZ: case DEC_CBNZ: case DEC_TBZ: case DEC_TBNZ:
+      return true;
+    case DEC_MEM_LOAD: case DEC_MEM_STORE: case DEC_LDP: case DEC_STP:
+      return (d.addr_mode != ADDR_PRE_INDEX && d.addr_mode != ADDR_POST_INDEX) || d.rn == 31u;
+    default: return false;
+  }
+}
+
+// REG-ARM64-ACCESSOR (test_accessor_contract): a tagged field getter
+// may return X0 + offset at its first RET and load [X0] at its second.
+// A read mask alone cannot distinguish that from a call preserving X0.
+// Prove the machine interface, never the original source type. Mapped code
+// also requires an independent whole-body bound (RET reads LR)
+// excluding other inputs and the incoming stack.
+bool is_word_accessor(const Ctx& c, uint64_t entry) {
+  constexpr unsigned limit = 32;
+  constexpr uint64_t flags = 1ull << 63;
+  constexpr uint64_t scratch = 0x3ff00u;  // X8..X17
+  if ((entry & 3u) || entry > UINT64_MAX - 4u * limit) return false;
+  uint64_t defined[limit]{};
+  uint32_t reached = 1u;
+  bool load = false, exit = false;
+  // Only forward edges. At a join, definitions must hold on every path.
+  auto merge = [&](unsigned dst, uint64_t defs) {
+    const auto bit = 1u << dst;
+    defined[dst] = (reached & bit) ? defined[dst] & defs : defs;
+    reached |= bit;
+  };
+  for (unsigned i = 0; i < limit; ++i) {
+    if (!(reached & (1u << i))) continue;
+    const uint64_t pc = entry + 4u * i;
+    uint32_t w = 0;
+    if (!fetch(c, pc, &w)) return false;
+    // Overlapping snapshots must agree, including after the first RET.
+    for (uint32_t j = 0; j < c.region_count; ++j) {
+      const auto& r = c.regions[j];
+      if (pc < r.va || (r.va & 3u)) continue;
+      const auto index = (pc - r.va) / 4u;
+      if (index < r.count && r.words[index] != w) return false;
+    }
+    if (w == 0xd65f03c0u) {
+      if (!(defined[i] & 1u)) return false;
+      exit = true;
+      continue;
+    }
+    DecInsn d{};
+    if (!decode_arm64_for_lifting(w, pc, pc, 1u, &d) ||
+        (d.flags & (DEC_FLAG_FP_SIMD | DEC_FLAG_USES_SP))) return false;
+    switch (d.kind) {
+      case DEC_MEM_LOAD:
+        if (d.rn == 31u || d.addr_mode != ADDR_UNSIGNED_OFFSET) return false;
+        load = true;
+        break;
+      case DEC_ADD_IMM: case DEC_SUB_IMM:
+        if (d.rn == 31u || (d.rd == 31u && !(d.flags & DEC_FLAG_SETS_FLAGS))) return false;
+        break;
+      case DEC_LOGIC_REG: case DEC_MOVZ: case DEC_MOVN:
+      case DEC_CBZ: case DEC_CBNZ: case DEC_TBZ: case DEC_TBNZ:
+        break;
+      case DEC_COND_SEL: case DEC_CCMP_IMM: case DEC_CCMP_REG: case DEC_B_COND:
+        if (!(defined[i] & flags)) return false;
+        break;
+      default: return false;
+    }
+    const auto e = arm64_reg_effects(w, d);
+    if (!i && e.reads != gp(0u)) return false;
+    if ((e.reads & ~(1ull | (defined[i] & scratch))) || (e.may_write & ~(scratch | 1ull))) return false;
+    const auto next = defined[i] | e.writes | ((d.flags & DEC_FLAG_SETS_FLAGS) ? flags : 0u);
+    if (is_cond_branch(d.kind)) {
+      if (d.target_addr <= pc || d.target_addr - entry >= limit * 4u) return false;
+      merge((d.target_addr - entry) / 4u, next);
+    }
+    if (i + 1u == limit) return false;
+    merge(i + 1u, next);
+  }
+  return load && exit;
+}
+
+// REG-DISPLAY-CALLEE-X0 (test_overwritten_x0): an accessor with
+// CMN X8,#1; B.EQ ready; MOV X0,#1; BL init; ready: LDR X0,[X8]
+// replaces X0 on both paths. The BL target and the eventual tail jump
+// may be unmapped. Prove this local fact independently of the complete
+// read set, without making any claim about stack arguments or callees.
+bool replaces_x0_before_call(const Ctx& c, uint64_t entry, bool& overwrites_void_x0) {
+  // Forward-only paths through one bounded display prefix. A bit means
+  // an incoming register may still reach this PC. Union at joins keeps
+  // the unwritten path, even when the other arm did write X0.
+  constexpr uint32_t limit = 64u;
+  constexpr uint64_t flags = 1ULL << 31u;
+  uint64_t reached = 1u;
+  uint64_t incoming[limit]{};
+  incoming[0] = kAll | flags;
+  bool call = false, exit = false, mapped = false, all_inline_replaced = true;
+  for (uint32_t i = 0u; i < limit; ++i) {
+    if (!((reached >> i) & 1u)) continue;
+    const uint64_t pc = entry + i * 4ULL;
+    uint32_t w = 0u;
+    DecInsn d{};
+    if (pc < entry || !fetch(c, pc, &w) || !decode_arm64_for_lifting(w, pc, pc, 1u, &d)) return false;
+    if (d.kind == DEC_BL || d.kind == DEC_B || d.kind == DEC_B_TAIL || d.kind == DEC_RET) {
+      // The initial X0 must already be dead at every possible escape.
+      // Do not count a pass-through RET as evidence for a nullary call.
+      if ((incoming[i] & 1u) || (d.kind == DEC_RET && w != 0xd65f03c0u)) return false;
+      // REG-DISPLAY-CALLEE-X0 (test_overwritten_x0): a mapped BL
+      // to MOV X0,X1; RET observes the incoming X1. Leave such calls
+      // and local jumps to the full analysis, including their positions.
+      uint32_t destination = 0u;
+      if (d.kind != DEC_RET && fetch(c, d.target_addr, &destination)) {
+        if (d.kind != DEC_BL) return false;
+        mapped = true;
+      }
+      if (incoming[i] & 7u) all_inline_replaced = false;
+      if (d.kind == DEC_BL) call = true;
+      else exit = true;
+      continue;
+    }
+    if (!exact_gp_operands(d) && d.kind != DEC_B_COND &&
+        !(d.kind == DEC_ATOMIC_LDXR && d.subop == ATOMIC_LDAR)) return false;
+    const auto e = arm64_reg_effects(w, d);
+    // STP X29,X30,[SP,#-16]! is a frame save. MOV X0,X20 or
+    // B.EQ with no flag producer, however, needs outside state.
+    const bool save = d.kind == DEC_STP && d.rn == 31u && (w >> 26u) == 0x2au;
+    const uint64_t reads = save ? e.reads & ~(kCalleeSaved | gp(30u)) : e.reads;
+    if ((reads & incoming[i]) || (d.kind == DEC_B_COND && (incoming[i] & flags))) return false;
+    const auto next = incoming[i] & ~(e.writes | ((d.flags & DEC_FLAG_SETS_FLAGS) ? flags : 0u));
+    if (is_cond_branch(d.kind)) {
+      if (d.target_addr <= pc || d.target_addr - entry >= limit * 4u) return false;
+      const auto branch = (d.target_addr - entry) / 4u;
+      incoming[branch] |= next;
+      reached |= 1ULL << branch;
+    }
+    if (i + 1u == limit) return false;
+    incoming[i + 1u] |= next;
+    reached |= 1ULL << (i + 1u);
+  }
+  // Only a guarded call with an independent fast exit. An unguarded
+  // wrapper could simply supply X0 and forward all its other inputs.
+  // REG-CALLEE-VOID-X0 (test_overwritten_x0): MOV W0,#2; MOV W1,#13;
+  // MOV W2,#0; BL init kills the entire inline X0..X2 guess before
+  // even a mapped child can consume it. Never infer the wrapper's arity.
+  overwrites_void_x0 = call && all_inline_replaced;
+  // PR #10250, review 5089299698 (test_overwritten_x0): an
+  // unmapped initializer may still observe the original X1 or X2.
+  // Both SSA passes drop the entire inline triple on this proof.
+  return call && exit && !mapped && all_inline_replaced;
+}
+
 bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   const uint64_t entry = c.nodes[self].target;
   hex::ArenaScope scope(*c.scratch);
@@ -563,6 +724,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   // Leaders first: each target of a branch, and the fall-through after one.
   bool complete = true;
   uint32_t insns = 0u;
+  uint8_t unchanged_gp = 0xffu;
   bw.find(entry, true);
   for (uint32_t l = 0u; l < bw.leader_count; ++l) {
     for (uint64_t pc = bw.leaders[l].pc;; pc += 4u) {
@@ -575,6 +737,15 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
       }
       DecInsn d{};
       if (++insns > kMaxInsnsPerNode || ++c.steps > kMaxTotalSteps || !decode_arm64_for_lifting(w, pc, pc, 1u, &d)) return false;
+      if (l == 0u && unchanged_gp) {
+        if (!exact_gp_operands(d)) {
+          unchanged_gp = 0u;
+        } else {
+          const auto effects = arm64_reg_effects(w, d);
+          result->entry_gp_inputs |= static_cast<uint8_t>(effects.reads & unchanged_gp);
+          unchanged_gp &= static_cast<uint8_t>(~effects.may_write);
+        }
+      }
       if (is_return(d) || is_indirect_jump(d) || d.kind == DEC_TRAP) break;
       const bool jump = d.kind == DEC_B || d.kind == DEC_B_TAIL;
       if (!jump && !is_cond_branch(d.kind)) continue;
@@ -908,6 +1079,14 @@ Arm64RegEffects arm64_reg_effects(uint32_t w, const DecInsn& d) {
   return e;
 }
 
+bool verify_arm64_word_accessor(const Arm64CodeRegion& body) {
+  if (!body.words || !body.count) return false;
+  Ctx c{};
+  c.regions = &body;
+  c.region_count = 1u;
+  return is_word_accessor(c, body.va);
+}
+
 HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion* regions, uint32_t region_count,
                                      const uint64_t* targets, uint32_t target_count, Arm64CalleeReads* out,
                                      uint64_t* missing, uint32_t missing_cap, uint32_t* missing_count) {
@@ -956,6 +1135,8 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
       break;
     }
     Node& cur = c.nodes[n];
+    // This local fact never depends on another node's summary.
+    cur.entry_gp_inputs = next.entry_gp_inputs;
     next.reads |= cur.reads;
     next.written &= cur.written;
     next.clobbers |= cur.clobbers;
@@ -978,13 +1159,19 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
   for (uint32_t i = 0u; i < target_count; ++i) {
     const uint32_t n = node_for(c, targets[i]);
     if (n == UINT32_MAX || c.nodes[n].queued) continue;
+    // This fact concerns only the prefix before any unexamined code.
+    // Keep the complete ABI proof below independent and fail closed.
+    out[i].replaces_x0 = replaces_x0_before_call(c, targets[i], out[i].overwrites_void_x0);
     // Outlined fragments use their caller's locals in X9-X29, change X19-X29 or
     // move SP. A C call expresses none of that, so nothing may be concluded
     // from the argument registers of such a callee.
     const Node& f = c.nodes[n];
     if ((f.reads & ~kPassed) != 0u || f.clobbers != 0u || (f.sp_exit != 0 && f.sp_exit != kNoExit)) continue;
     out[i].reads = c.nodes[n].reads;
+    out[i].entry_gp_inputs = f.entry_gp_inputs;
     out[i].stack = c.nodes[n].stack_hi != 0 || c.nodes[n].abi_stack;
+    out[i].word_accessor = !out[i].stack && f.reads == (gp(30u) | gp(0u)) && f.entry_gp_inputs == 1u &&
+                           is_word_accessor(c, targets[i]);
   }
   return HEX_OK;
 }

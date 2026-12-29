@@ -81,8 +81,8 @@ void hex_engine_decompile_clear_rodata_slice(void);
 // scratch; the session borrows them until clear, scratch reset or rebind.
 // `missing` returns up to `cap` addresses whose code a proof still needs: map
 // a chunk at each and ask again. Leaving code unmapped only leaves gaps unknown.
-// Meant for Recompile C. Display C already shows these gaps, so the browser
-// bridge does not pay for the analysis (95th percentile 110 ms, median 0.04 ms).
+// The automatic Mach-O display path reuses at most eight 256-byte prefixes.
+// Keep iterative missing-code queries off the interactive path.
 HEX_WASM_EXPORT("hex_engine_callee_code_map")
 HexStatus hex_engine_callee_code_map(uint32_t va_lo, uint32_t va_hi, const uint32_t* words, uint32_t count);
 
@@ -115,6 +115,33 @@ HexStatus hex_engine_decompile_arm64(
     const char* func_name_utf8,
     uint32_t func_name_len,
     uint32_t emit_flags);
+
+// Bounded batch of length-prefixed selector/encoding pairs.
+HEX_WASM_EXPORT("hex_engine_objc_class_call_abi")
+uint32_t hex_engine_objc_class_call_abi(const uint8_t* bytes, uint32_t size);
+
+// Scratch holds count caller words followed by five stub words.
+HEX_WASM_EXPORT("hex_engine_objc_class_call_refs")
+uint32_t hex_engine_objc_class_call_refs(uint64_t base, uint64_t target,
+    const uint32_t* words, uint32_t count, void* slots);
+
+// Bounded two-pass import evidence for ARM64 display. Six offset/size
+// pairs in file order of the request (not necessarily physical file order).
+HEX_WASM_EXPORT("hex_engine_macho_display_ranges")
+uint32_t hex_engine_macho_display_ranges(const uint32_t* words, uint32_t count, uint64_t base,
+    const uint8_t* header, uint32_t file_size, void* ranges);
+
+// Optional selector metadata. Append each batch of 33 offset/size pairs
+// (selref pages and up to 32 target slices, then up to 32 names).
+HEX_WASM_EXPORT("hex_engine_macho_selector_ranges")
+uint32_t hex_engine_macho_selector_ranges(const uint32_t* words, uint32_t count, uint64_t base,
+    const uint8_t* header, uint32_t file_size, const uint8_t* payload, uint32_t payload_size,
+    void* ranges);
+
+HEX_WASM_EXPORT("hex_engine_decompile_arm64_macho_display")
+HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32_t count, uint64_t base,
+    const char* name, uint32_t name_len, uint32_t flags, const uint8_t* header, uint32_t file_size,
+    const uint8_t* payload, uint32_t payload_size);
 
 // Filter provisional (VA, byte count including NUL) pairs against whole
 // records of one symbol or relocation table. Zero length means rejected.

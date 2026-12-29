@@ -345,6 +345,7 @@ HexStatus UserDecompileContext::add_name(
 
   for (uint32_t i = 0u; i < name_count; ++i) {
     if (names[i].addr == addr) {
+      names[i].supplies_x1 = names[i].nullary_selector = false;
       copy_slice(names[i].name, &names[i].name_len, name, name_len);
       return HEX_OK;
     }
@@ -357,6 +358,7 @@ HexStatus UserDecompileContext::add_name(
   }
 
   CallNameEntry& dst = names[name_count++];
+  dst.supplies_x1 = dst.nullary_selector = false;
   dst.addr = addr;
   copy_slice(dst.name, &dst.name_len, name, name_len);
   return HEX_OK;
@@ -805,10 +807,15 @@ HexStatus UserDecompileContext::add_call_proto(
 }
 
 const char* UserDecompileContext::lookup_name(uint64_t addr) const {
+  const auto* entry = lookup_name_entry(addr);
+  return entry ? entry->name : nullptr;
+}
+
+const CallNameEntry* UserDecompileContext::lookup_name_entry(uint64_t addr) const {
   if (names == nullptr) return nullptr;
   for (uint32_t i = 0u; i < name_count; ++i) {
     if (names[i].addr == addr) {
-      return names[i].name;
+      return &names[i];
     }
   }
   return nullptr;

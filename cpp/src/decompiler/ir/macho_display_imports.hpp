@@ -1,0 +1,1248 @@
+#pragma once
+
+#include <hex_core/hex_core.hpp>
+#include "ir_objc_swift.hpp"
+#include "arm64_decode.hpp"
+
+namespace hex::decompiler::ir {
+
+// REG-MACHO-DELETE-BIND (wasm-first-migration.test.mjs). Stripped images can
+// have empty nlist names. Follow the actual ARM64 stub to a chained bind,
+// never a nearby name, a caller's register mask or an unchained pointer.
+// The host copies only the requested file ranges. Reparse on each pass.
+class MachoDisplayImports {
+ public:
+  struct Range { uint32_t offset, size; };
+  struct Row { uint64_t target; uint32_t offset, length; const char* selector; char format_arg; uint64_t veneer = 0; uint8_t class_argc = 0, instance_argc = 0; bool strong_objc = false, plain_nullary = false; };
+  struct Caller { const uint32_t* words; uint32_t count; uint64_t base; };
+  static constexpr uint32_t header_limit = 65536, payload_limit = 1024 * 1024;
+  static constexpr uint32_t batch = 32, max_targets = 4 * batch;
+  enum Part { Stubs, Pointers, Fixups, Symbols, Indirect, Strings, Parts };
+
+  // REG-MACHO-BR-IMPORTS: collect the entire set before selecting only
+  // direct stubs. No indirect dispatch labels, inferred veneers or prefix
+  // of a too-large set may enter this restricted path.
+  uint32_t direct_stubs(const uint8_t* head, uint32_t size, const uint64_t* targets,
+                        uint32_t count, Row* rows) {
+    if (!head || size < 32 || !targets || !rows || !parse(head, size)) return 0;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!stub(targets[i])) continue;
+      if (n == max_targets) return 0;
+      rows[n++] = Row{targets[i], 0, 0, nullptr, 0};
+    }
+    return n;
+  }
+
+  uint32_t run(const uint8_t* head, uint32_t size, Row* rows, uint32_t count,
+               Range* request, const uint8_t* bytes, uint32_t length, Range* extra = nullptr,
+               Caller caller = {nullptr, 0, 0}) {
+    *this = {};
+    if (!head || !rows || !count || count > max_targets || !request || size < 32 ||
+        !parse(head, size)) return 0;
+
+    // REG-MACHO-MIXED-CALL (wasm-first-migration, idx 621): BL local;
+    // B __ZdlPv. Only the second target is a stub. Validate each import
+    // separately, keeping the image and chain checks common to all rows.
+    bool has_stub = false;
+    for (uint32_t i = 0; i < count; ++i) {
+      rows[i].offset = rows[i].length = 0;
+      rows[i].selector = nullptr;
+      rows[i].format_arg = 0;
+      rows[i].class_argc = rows[i].instance_argc = 0;
+      rows[i].strong_objc = rows[i].plain_nullary = false;
+      if (rows[i].target < code_start_ || rows[i].target >= code_end_ ||
+          !stub(rows[i].veneer)) rows[i].veneer = 0;
+      has_stub |= stub(rows[i].target) || selector_stub(rows[i].target) || rows[i].veneer;
+    }
+    if (!has_stub) return 0;
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < Parts; ++i) {
+      const Range r = ranges_[i];
+      if (r.size > payload_limit - total) return 0;
+      if (bytes && total + r.size <= length) part_[i] = bytes + total;
+      total += r.size;
+      request[i] = r;
+    }
+    if (!bytes) return total;
+    if (length < total || length > payload_limit || !parse_chains()) return 0;
+    Row* format = nullptr;
+    bool has_selector = false, duplicate = false, resolved = false;
+    for (uint32_t i = 0; i < count; ++i) {
+      auto& row = rows[i];
+      has_selector |= selector_stub(row.target);
+      // REG-MACHO-DISPOSE-VENEER (wasm-first-migration): a bare B
+      // preserves every argument and LR. Reuse the full verified binding
+      // only for fixed, unary disposal functions, never a variadic name.
+      if (row.veneer) {
+        Row imported{};
+        imported.target = row.veneer;
+        resolve(imported);
+        if (imported.length && (symbol(imported) == "_free" || symbol(imported) == "__ZdlPv")) {
+          row.offset = imported.offset;
+          row.length = imported.length;
+          resolved = true;
+        }
+        continue;
+      }
+      if (!stub(row.target)) continue;
+      resolve(row);
+      if (!row.length) continue;
+      if (symbol(row) == "_printf") {
+        duplicate |= format != nullptr;
+        format = &row;
+        row.length = 0;  // A variadic name alone never proves its arguments.
+      } else resolved = true;
+    }
+    const uint32_t added = has_selector
+        ? selectors(rows, count, caller, bytes + total, length - total, payload_limit - total, extra)
+        : (format && !duplicate ? printf_inputs(*format, caller, bytes + total, length - total,
+                                                 payload_limit - total, extra) : 0);
+    if (extra) return added;
+    if (length != total + added) return 0;
+    resolved |= has_selector ? added != 0 : format && format->length;
+    return resolved ? length : 0;
+  }
+
+  // REG-OBJC-SDK-INSTANCE (test_objc_dispatch_display_native). Foundation
+  // NSArray.h declares +arrayWithCapacity: as instancetype and -addObject:
+  // as void(id). NSNotification.h gives +defaultCenter a typed object
+  // result and its three-argument post a void result. Never propagate an
+  // id result, an unverified ARC name or a partial set of BL sites.
+  void instance_methods(Row* rows, uint32_t count, Caller c, const bool* trusted) const {
+    if (count > batch || !c.words || !c.count || c.count > 256) return;
+    for (uint32_t i = 0; i < count; ++i) {
+      auto& row = rows[i];
+      if (!trusted[i] || !row.selector || !row.strong_objc) continue;
+      const StringView sel(row.selector, row.length);
+      const bool array = sel == "addObject:";
+      if (!array && sel != "postNotificationName:object:userInfo:") continue;
+      const auto factory = array ? "arrayWithCapacity:" : "defaultCenter";
+      for (uint32_t f = 0; f < count; ++f) {
+        if (!trusted[f] || !rows[f].selector || !rows[f].strong_objc || rows[f].class_argc != (array ? 3 : 2) ||
+            StringView(rows[f].selector, rows[f].length) != StringView(factory)) continue;
+        if (instance_receiver(rows, count, trusted, c, f, i, array ? 4u : 28u))
+          row.instance_argc = array ? 3 : 5;
+      }
+    }
+  }
+
+  StringView symbol(const Row& row) const {
+    return {reinterpret_cast<const char*>(part_[Fixups] + (row.offset - ranges_[Fixups].offset)), row.length};
+  }
+
+ private:
+  enum Library : uint8_t { Other, Cxx, Objc, System, Swift, OpenAL, Foundation, CoreFoundation, QuartzCore, Security, SwiftFoundation, OpenGLES, CoreVideo, SwiftConcurrency };
+  Library libraries_[254]{};
+  bool direct_library_[254]{};
+  Range ranges_[Parts]{};
+  const uint8_t* part_[Parts]{};
+  uint64_t code_start_ = 0, code_end_ = 0;
+  uint64_t image_ = 0, stubs_ = 0, data_ = 0, got_ = 0, got_end_ = 0;
+  uint32_t stub_index_ = 0, got_index_ = 0, data_index_ = 0, segments_ = 0;
+  struct Chain { uint32_t page_size, pages, starts; };
+  Chain got_chain_{};
+  uint32_t imports_ = 0, names_ = 0, count_ = 0;
+  // REG-OBJC-LOCAL-CLASS (sdk_class_methods): keep local, on-disk class
+  // metadata separate from imported SDK declarations. Restrict it to
+  // direct image offsets, plain class records and relative method lists.
+  Range lists_{}, cats_{}, nlCats_{}, objects_{}, ro_{}, classNames_{}, methodLists_{}, types_{};
+  bool local_invalid_ = false, have_local_data_ = false;
+  bool local_sections() const {
+    return !local_invalid_ && ref_va_ >= image_ && ref_va_ - image_ == refs_.offset &&
+           class_va_ >= image_ && class_va_ - image_ == classes_.offset &&
+           lists_.size && objects_.size && ro_.size && classNames_.size &&
+           methodLists_.size && types_.size && lists_.size <= 32768 && cats_.size <= 512 &&
+           nlCats_.size <= 512;
+  }
+
+  // A failed optional lookup must leave independently established SDK
+  // declarations intact. Recompute the same immutable plan on each pass.
+  struct Pages {
+    const uint8_t* bytes;
+    uint32_t length, limit;
+    Range* extra;
+    Range plan[48]{};
+    uint32_t num = 0, end = 0, used = 0, start = 0, request = 0;
+    bool add(uint32_t pos, uint32_t size) {
+      for (unsigned i = 0; i < num; ++i)
+        if (plan[i].offset == pos && plan[i].size == size) return true;
+      if (!size || num >= 48 || num - start >= batch + 1 || size > limit - end) return false;
+      plan[num++] = {pos, size};
+      end += size;
+      return true;
+    }
+    bool ready() {
+      if (length < end) {
+        if (extra && length == used) {
+          hex::mem_copy(extra, plan + start, (num - start) * sizeof(Range));
+          request = end - used;
+        }
+        return false;
+      }
+      start = num;
+      used = end;
+      return true;
+    }
+    const uint8_t* at(uint32_t pos, uint32_t width = 1) const {
+      uint32_t cursor = 0;
+      for (unsigned i = 0; i < start; ++i) {
+        if (pos >= plan[i].offset && fits(pos - plan[i].offset, width, plan[i].size))
+          return bytes + cursor + (pos - plan[i].offset);
+        cursor += plan[i].size;
+      }
+      return nullptr;
+    }
+  };
+  Range classes_{};
+  uint64_t class_va_ = 0, class_segment_ = 0;
+  Range sends_{}, refs_{}, methods_{}, literals_{}, constants_{};
+  uint64_t send_va_ = 0, ref_va_ = 0, method_va_ = 0, ref_segment_ = 0;
+  uint32_t ref_index_ = 0;
+  bool selector_stub(uint64_t va) const {
+    return refs_.size && methods_.size && va >= send_va_ &&
+           va - send_va_ < sends_.size && (va - send_va_) % 32 == 0;
+  }
+
+  static uint32_t u16(const uint8_t* p) { return p[0] | (uint32_t(p[1]) << 8); }
+  static uint32_t u32(const uint8_t* p) { return u16(p) | (u16(p + 2) << 16); }
+  static uint64_t u64(const uint8_t* p) { return u32(p) | (uint64_t(u32(p + 4)) << 32); }
+  static StringView text(const uint8_t* p, uint32_t n) {
+    for (uint32_t i = 0; i < n && i < 96; ++i)
+      if (!p[i]) return {reinterpret_cast<const char*>(p), i};
+    return {};
+  }
+  static bool fits(uint64_t off, uint64_t size, uint64_t end) {
+    return off <= end && size <= end - off;
+  }
+  bool stub(uint64_t va) const {
+    return va >= stubs_ && va - stubs_ < ranges_[Stubs].size && (va - stubs_) % 12 == 0;
+  }
+
+  bool parse(const uint8_t* h, uint32_t size) {
+    const uint32_t type = u32(h + 12), commands = u32(h + 16);
+    if (u32(h) != 0xfeedfacf || u32(h + 4) != 0x0100000c ||
+        (type != 2 && type != 6 && type != 8) || !(u32(h + 24) & 0x80) ||
+        u32(h + 20) > header_limit - 32 || u32(h + 20) > size - 32) return false;
+    const uint32_t end = 32 + u32(h + 20);
+    uint32_t off = 32, ordinal = 0;
+    uint64_t link = 0, link_end = 0, prev_va = 0, prev_file = 0;
+    bool have_text = false, have_data = false;
+    for (uint32_t i = 0; i < commands; ++i) {
+      if (end - off < 8) return false;
+      const auto* c = h + off;
+      const uint32_t cmd = u32(c), len = u32(c + 4);
+      if (len < 8 || (len & 7) || len > end - off) return false;
+      off += len;
+      if (cmd == 0x19) {  // LC_SEGMENT_64, require unique ordered mappings
+        if (len < 72 || u32(c + 64) * 80ull != len - 72) return false;
+        const uint64_t va = u64(c + 24), mem = u64(c + 32), file = u64(c + 40), bytes = u64(c + 48);
+        if (va < prev_va || !fits(va, mem, UINT64_MAX) || bytes > mem ||
+            !fits(file, bytes, size) || (bytes && file < prev_file)) return false;
+        prev_va = va + mem;
+        if (bytes) prev_file = file + bytes;
+        const auto seg = text(c + 8, 16);
+        if (seg == "__TEXT") {
+          if (have_text || file || bytes < end || u32(c + 60) != 5) return false;
+          have_text = true;
+          image_ = va;
+        } else if (seg == "__DATA_CONST") {
+          if (have_data || u32(c + 60) != 3 || !(u32(c + 68) & 0x10)) return false;
+          have_data = true;
+          data_ = va;
+          data_index_ = segments_;
+        } else if (seg == "__LINKEDIT") {
+          if (link || !file || u32(c + 60) != 1) return false;
+          link = file;
+          link_end = file + bytes;
+        }
+        if (seg == "__DATA") {
+          local_invalid_ |= have_local_data_ || u32(c + 60) != 3;
+          have_local_data_ = true;
+        }
+        ++segments_;
+        if (seg != "__TEXT" && seg != "__DATA_CONST" && seg != "__DATA") continue;
+        uint64_t previous = va;
+        for (uint32_t j = 72; j < len; j += 80) {
+          const auto* s = c + j;
+          const uint64_t addr = u64(s + 32), n = u64(s + 40);
+          if (text(s + 16, 16) != seg || addr < previous || !fits(addr, n, va + mem)) return false;
+          previous = addr + n;
+          const auto name = text(s, 16);
+          // Full-width section names such as __objc_classlist are not NUL terminated.
+          const auto section = name.empty() ? StringView(reinterpret_cast<const char*>(s), 16) : name;
+          if (section == "__objc_catlist2") local_invalid_ = true;
+          Range* r = section == "__objc_classlist" ? &lists_ :
+                     section == "__objc_catlist" ? &cats_ : section == "__objc_nlcatlist" ? &nlCats_ :
+                     section == "__objc_data" ? &objects_ : section == "__objc_const" ? &ro_ :
+                     section == "__objc_classname" ? &classNames_ :
+                     section == "__objc_methlist" ? &methodLists_ : section == "__objc_methtype" ? &types_ : nullptr;
+          if (r) {
+            const bool table = r == &lists_ || r == &cats_ || r == &nlCats_;
+            const bool records = r == &objects_ || r == &ro_;
+            const uint32_t flags = table ? 0x10000000u : records || r == &methodLists_ ? 0u : 2u;
+            if (r->size || !n || !have_text || !fits(addr - va, n, bytes) || addr < image_ ||
+                file + (addr - va) != u32(s + 48) || addr - image_ != u32(s + 48) || u32(s+48) < end ||
+                u32(s+56) || u32(s+60) || u32(s+64) != flags ||
+                ((table || records) && ((addr | n) & 7)) ||
+                seg != (table ? "__DATA_CONST" : records ? "__DATA" : "__TEXT"))
+              local_invalid_ = true;
+            else *r = {u32(s+48), uint32_t(n)};
+            continue;
+          }
+
+          if (seg == "__TEXT" && name == "__text") {
+            if (code_start_ || !n || ((addr | n) & 3) || !fits(addr - va, n, bytes) ||
+                addr - va != u32(s + 48) || u32(s + 48) < end || u32(s + 56) ||
+                u32(s + 60) || u32(s + 64) != 0x80000400u) {
+              code_start_ = UINT64_MAX;
+              code_end_ = 0;
+            } else {
+              code_start_ = addr;
+              code_end_ = addr + n;
+            }
+            continue;
+          }
+          if (seg == "__TEXT" && (name == "__cstring" || name == "__const")) {
+            auto& r = name == "__cstring" ? literals_ : constants_;
+            const auto pos = u32(s + 48);
+            if (r.offset || !n || !fits(addr - va, n, bytes) || addr - va != pos || pos < end ||
+                u32(s + 56) || u32(s + 60) || u32(s + 64) != (name == "__cstring" ? 2u : 0u))
+              r = {UINT32_MAX, 0};
+            else r = {pos, uint32_t(n)};
+            continue;
+          }
+          if (StringView(reinterpret_cast<const char*>(s), 16) == "__objc_classrefs") {
+            if (classes_.offset || seg != "__DATA" || u32(c + 60) != 3 || !n || ((addr | n) & 7) ||
+                !fits(addr - va, n, bytes) || file + (addr - va) != u32(s + 48) ||
+                u32(s + 56) || u32(s + 60) || u32(s + 64) != 0x10000000) {
+              classes_ = {UINT32_MAX, 0};
+            } else {
+              classes_ = {u32(s + 48), uint32_t(n)};
+              class_va_ = addr;
+              class_segment_ = va;
+            }
+            continue;
+          }
+          if (name != "__stubs" && name != "__got" && name != "__objc_selrefs" &&
+              name != "__objc_methname" && name != "__objc_stubs") continue;
+          if (!n || !fits(addr - va, n, bytes) || file + (addr - va) != u32(s + 48) ||
+              u32(s + 56) || u32(s + 60)) return false;
+          if (name == "__stubs") {
+            if (stubs_ || seg != "__TEXT" || (addr & 3) || n % 12 || u32(s + 72) != 12 ||
+                (u32(s + 64) & 0x800000ffu) != 0x80000008u || u32(s + 48) < end) return false;
+            stubs_ = addr;
+            stub_index_ = u32(s + 68);
+            ranges_[Stubs] = {u32(s + 48), uint32_t(n)};
+          } else if (name == "__objc_stubs") {
+            if (sends_.size || seg != "__TEXT" || (addr & 3) || n % 32 ||
+                u32(s + 64) != 0x80000400 || u32(s + 48) < end) return false;
+            sends_ = {u32(s + 48), uint32_t(n)};
+            send_va_ = addr;
+          } else if (name == "__objc_methname") {
+            if (methods_.size || seg != "__TEXT" || u32(s + 64) != 2 || u32(s + 48) < end) return false;
+            methods_ = {u32(s + 48), uint32_t(n)};
+            method_va_ = addr;
+          } else if (name == "__objc_selrefs") {
+            if (refs_.size || seg != "__DATA" || u32(c + 60) != 3 || ((addr | n) & 7) ||
+                u32(s + 64) != 0x10000005) return false;
+            refs_ = {u32(s + 48), uint32_t(n)};
+            ref_va_ = addr;
+            ref_segment_ = va;
+            ref_index_ = segments_ - 1;
+          } else {
+            if (got_ || seg != "__DATA_CONST" || ((addr | n) & 7) || u32(s + 64) != 6) return false;
+            got_ = addr;
+            got_end_ = addr + n;
+            got_index_ = u32(s + 68);
+            // Include fixups earlier on the page, before the first GOT slot.
+            ranges_[Pointers] = {uint32_t(file), uint32_t(got_end_ - va)};
+          }
+        }
+      } else if (cmd == 0x80000034u) {
+        if (len != 16 || ranges_[Fixups].size || u32(c + 12) < 28) return false;
+        ranges_[Fixups] = {u32(c + 8), u32(c + 12)};
+      } else if (cmd == 2) {
+        if (len != 24 || ranges_[Symbols].size || !u32(c + 12) || u32(c + 12) > size / 16) return false;
+        ranges_[Symbols] = {u32(c + 8), u32(c + 12) * 16};
+        ranges_[Strings] = {u32(c + 16), u32(c + 20)};
+      } else if (cmd == 11) {
+        if (len != 80 || ranges_[Indirect].size || !u32(c + 60) || u32(c + 60) > size / 4) return false;
+        ranges_[Indirect] = {u32(c + 56), u32(c + 60) * 4};
+      } else if (cmd == 12 || cmd == 0x80000018u || cmd == 0x8000001fu ||
+                 cmd == 0x80000023u || cmd == 0x20) {
+        if (len < 24 || ++ordinal > 253 || u32(c + 8) < 24 || u32(c + 8) >= len) return false;
+        direct_library_[ordinal] = cmd == 12;  // LC_LOAD_DYLIB, not a weak or re-exported class
+        const auto lib = text(c + u32(c + 8), len - u32(c + 8));
+        if (lib == "/usr/lib/libc++.1.dylib") libraries_[ordinal] = Cxx;
+        if (lib == "/usr/lib/libobjc.A.dylib") libraries_[ordinal] = Objc;
+        if (lib == "/usr/lib/libSystem.B.dylib") libraries_[ordinal] = System;
+        if (lib == "/usr/lib/swift/libswift_Concurrency.dylib") libraries_[ordinal] = SwiftConcurrency;
+        if (lib == "/usr/lib/swift/libswiftCore.dylib") libraries_[ordinal] = Swift;
+        if (lib == "/usr/lib/swift/libswiftFoundation.dylib") libraries_[ordinal] = SwiftFoundation;
+        if (lib == "/System/Library/Frameworks/OpenGLES.framework/OpenGLES") libraries_[ordinal] = OpenGLES;
+        if (lib == "/System/Library/Frameworks/CoreVideo.framework/CoreVideo") libraries_[ordinal] = CoreVideo;
+        if (lib == "/System/Library/Frameworks/OpenAL.framework/OpenAL") libraries_[ordinal] = OpenAL;
+        if (lib == "/System/Library/Frameworks/Foundation.framework/Foundation") libraries_[ordinal] = Foundation;
+        if (lib == "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation") libraries_[ordinal] = CoreFoundation;
+        if (lib == "/System/Library/Frameworks/QuartzCore.framework/QuartzCore") libraries_[ordinal] = QuartzCore;
+        if (lib == "/System/Library/Frameworks/Security.framework/Security") libraries_[ordinal] = Security;
+      }
+    }
+    if (off != end || !stubs_ || !got_ || !link || !ranges_[Fixups].size ||
+        (!!ranges_[Symbols].size != !!ranges_[Indirect].size) ||
+        (!!ranges_[Symbols].size != !!ranges_[Strings].size)) return false;
+    for (unsigned i = Fixups; i < Parts; ++i) {
+      const auto r = ranges_[i];
+      if (!r.size) continue;
+      if (r.offset < link || !fits(r.offset, r.size, link_end)) return false;
+      for (unsigned j = Fixups; j < i; ++j)
+        if (r.offset < ranges_[j].offset + ranges_[j].size &&
+            ranges_[j].offset < r.offset + r.size) return false;
+    }
+    return true;
+  }
+
+  bool parse_chains() {
+    const auto* f = part_[Fixups];
+    const auto n = ranges_[Fixups].size;
+    const uint32_t start = u32(f + 4);
+    imports_ = u32(f + 8);
+    names_ = u32(f + 12);
+    count_ = u32(f + 16);
+    // Version 0, DYLD_CHAINED_IMPORT, uncompressed symbols. Addends,
+    // authenticated pointers and multiple chains per page are not assumed.
+    if (u32(f) || u32(f + 20) != 1 || u32(f + 24) || names_ >= n ||
+        !fits(imports_, 4ull * count_, names_) || start < 28 ||
+        !fits(start, 4ull + 4ull * segments_, imports_) || u32(f + start) != segments_) return false;
+    return chain(data_index_, data_, got_chain_);
+  }
+
+  bool chain(uint32_t index, uint64_t va, Chain& info) const {
+    const auto* f = part_[Fixups];
+    const uint32_t start = u32(f + 4);
+    const uint32_t rel = u32(f + start + 4 + 4 * index);
+    if (rel < 4 + 4 * segments_ || !fits(start + uint64_t(rel), 22, imports_)) return false;
+    const auto* seg = f + start + rel;
+    const uint32_t size = u32(seg);
+    info.page_size = u16(seg + 4);
+    info.pages = u16(seg + 20);
+    info.starts = start + rel + 22;
+    return (info.page_size == 4096 || info.page_size == 16384) && u16(seg + 6) == 6 &&
+           va >= image_ && u64(seg + 8) == va - image_ && !u32(seg + 16) &&
+           size >= 22 + 2 * info.pages && fits(start + rel, size, imports_);
+  }
+
+  bool bound(const Chain& info, const uint8_t* data, uint32_t first, uint32_t offset) const {
+    const auto page = offset / info.page_size;
+    if (page >= info.pages) return false;
+    uint32_t at = u16(part_[Fixups] + info.starts + 2 * page);
+    const auto slot = offset % info.page_size;
+    if (page * info.page_size < first) return false;
+    const auto* p = data + (page * info.page_size - first);
+    // REG-MACHO-DELETE-BIND: identical bind bits in an unvisited GOT word
+    // are inert. Walk the actual chain using its four-byte stride.
+    while (at <= slot && !(at & 7)) {
+      const auto next = uint32_t((u64(p + at) >> 51) & 0xfff) * 4;
+      if (next && (next % 8 || at + next > info.page_size - 8)) return false;
+      if (at == slot) return true;
+      if (!next) break;
+      at += next;
+    }
+    return false;
+  }
+
+  static bool replaceable_operator(StringView name) {
+    return name == "__ZdlPv" || name == "__ZdaPv" || name == "__Znwm" ||
+           name == "__Znam" || name == "__ZdlPvm";
+  }
+
+  static Library provider(StringView name) {
+    if (name == "_swift_task_isCurrentExecutor" ||
+        name == "_swift_task_reportUnexpectedExecutor") return SwiftConcurrency;
+    if (name == "_pthread_self" || name == "_pthread_setspecific" || name == "_srand") return System;
+    if (name == "_glDeleteFramebuffers" || name == "_glDeleteRenderbuffers") return OpenGLES;
+    if (name == "_CVPixelBufferGetWidth" || name == "_CVPixelBufferGetHeight") return CoreVideo;
+    if (name == "__Unwind_GetIP" || name == "_strerror_r" ||
+        name == "_CC_SHA1" || name == "_CC_SHA256") return System;
+    if (name == "__ZNSt3__119__thread_local_dataEv") return Cxx;
+    if (name == "__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm") return Cxx;
+    if (name == "__ZNSt3__14stoiERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi") return Cxx;
+    if (name == "_swift_release_n" || name == "_swift_getErrorValue" ||
+        name == "_swift_arrayDestroy" || name == "_swift_dynamicCastClass" ||
+        name == "_swift_dynamicCastObjCClass" || name == "_swift_setDeallocating" ||
+        name == "_swift_projectBox" || name == "_swift_unknownObjectWeakAssign" ||
+        name == "_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject" ||
+        name == "_swift_isEscapingClosureAtFileLocation" ||
+        name == "_$ss6HasherV8_combineyys5UInt8VF" || name == "_$ss6HasherV8_combineyys6UInt64VF") return Swift;
+    if (name == "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF") return SwiftFoundation;
+    if (name == "_$sSS6appendyySSF" || name == "_$ss11_StringGutsV4growyySiF" ||
+        name == "_$ss6HasherV8_combineyySuF") return Swift;
+    // REG-SWIFT-DICTIONARY-BRIDGE (test_verified_swift_dictionary_bridge):
+    // the Swift overlay and the Objective-C Foundation framework are distinct.
+    if (name == "_$sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF") return SwiftFoundation;
+    // REG-MACHO-MEMBER-ABI (test_verified_macho_imports): match the
+    // complete overload. An append prefix alone gives no argument count.
+    if (name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKc" ||
+        name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKcm" ||
+        name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKc" ||
+        name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSERKS5_" ||
+        name == "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKcm" ||
+        name == "__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEm" ||
+        name == "__ZNSt3__119__shared_weak_count14__release_weakEv" ||
+        name == "__ZNSt3__15mutex4lockEv" || name == "__ZNSt3__15mutex6unlockEv" ||
+        name == "___cxa_allocate_exception") return Cxx;
+    if (name == "_swift_getInitializedObjCClass" || name == "_swift_getObjectType" ||
+        name == "_swift_initStaticObject" || name == "_swift_retain_n" ||
+        name == "_swift_conformsToProtocol" || name == "_swift_dynamicCast" ||
+        name == "_swift_isUniquelyReferenced_nonNull_native" ||
+        name == "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF") return Swift;
+    if (name == "_object_getClass" || name == "_objc_opt_class" ||
+        name == "_objc_opt_self" || name == "_objc_exception_throw") return Objc;
+    if (name == "_NSStringFromClass" || name == "_NSStringFromSelector" ||
+        name == "_NSSelectorFromString" || name == "_NSClassFromString" ||
+        name == "_NSStringFromProtocol") return Foundation;
+    if (name == "_strtol" || name == "_backtrace_symbols" ||
+        name == "___darwin_check_fd_set_overflow") return System;
+    if (name == "_objc_opt_new" || name == "_objc_opt_isKindOfClass" ||
+        name == "_objc_opt_respondsToSelector") return Objc;
+    if (name == "_SecTrustEvaluateWithError") return Security;
+    if (name == "_NSSearchPathForDirectoriesInDomains") return Foundation;
+    if (name == "_CFStringGetCStringPtr" || name == "_CFStringGetLength" ||
+        name == "_CFStringGetMaximumSizeForEncoding" || name == "_CFDictionaryGetCount" ||
+        name == "_CFDictionaryGetValue" || name == "_CFDictionaryGetKeysAndValues" ||
+        name == "_CFArrayGetCount" || name == "_CFNumberGetValue") return CoreFoundation;
+    if (name == "_CFRelease") return CoreFoundation;
+    if (name == "_CACurrentMediaTime") return QuartzCore;
+    if (name == "_SecRandomCopyBytes" || name == "_SecCertificateCreateWithData") return Security;
+    // REG-DARWIN-SCALAR-IMPORTS (test_verified_macho_imports): in
+    // fixture 4598 X3 holds the option, W4 its size. Require the exact
+    // library even for names that also occur in the generic C table.
+    if (name == "_getpid" || name == "_fileno" ||
+        name == "_raise" || name == "_strcasecmp" ||
+        name == "_strrchr" || name == "_write" ||
+        name == "_sysconf" || name == "_posix_memalign" ||
+        name == "_pthread_attr_init" || name == "_pthread_attr_destroy" ||
+        name == "_pthread_attr_setstacksize" || name == "_pthread_mutexattr_init" ||
+        name == "_pthread_mutexattr_destroy" || name == "_pthread_mutexattr_settype" ||
+        name == "_pthread_mutex_init" || name == "_pthread_create" ||
+        name == "_dispatch_after" || name == "_dispatch_group_notify" ||
+        name == "_dispatch_barrier_async" || name == "_clock_gettime" ||
+        name == "_uname" || name == "__dyld_get_image_name" ||
+        name == "__dyld_get_image_vmaddr_slide" || name == "___tolower" ||
+        name == "_dladdr" || name == "_backtrace" ||
+        name == "_getxattr" || name == "_removexattr" ||
+        name == "_sysctl" || name == "_bind" ||
+        name == "_connect" || name == "_getsockname" ||
+        name == "_setsockopt" || name == "_inet_ntop" ||
+        name == "_select") return System;
+    if (name == "_objc_getClass") return Objc;
+    if (name == "_CFRunLoopGetMain" || name == "_CFRunLoopPerformBlock") return CoreFoundation;
+    if (name == "_SecPolicyCreateBasicX509" || name == "_SecItemCopyMatching" ||
+        name == "_SecTrustCreateWithCertificates" || name == "_SecTrustSetVerifyDate" ||
+        name == "_SecKeyCreateWithData" || name == "_SecKeyCreateEncryptedData") return Security;
+    if (name == "_pthread_rwlock_rdlock" || name == "_pthread_rwlock_unlock" ||
+        name == "_strncmp" || name == "_strncpy" || name == "_strchr" || name == "___error" ||
+        name == "_malloc_size" || name == "_memchr" || name == "_realloc" ||
+        name == "_munmap" || name == "_time" || name == "_read" || name == "_close" ||
+        name == "_rand" || name == "_dispatch_get_global_queue" || name == "_dispatch_queue_create" ||
+        name == "___memset_chk" || name == "_gmtime_r" || name == "_send" || name == "_inet_pton")
+      return System;
+    // REG-MACHO-FIXED-ABI (test_verified_macho_imports): a guard belongs
+    // to libc++ but Darwin's ___cxa_atexit is bound to libSystem.
+    if (replaceable_operator(name) || name == "___cxa_guard_acquire" || name == "___cxa_guard_release" ||
+        name == "___cxa_guard_abort" || name == "___dynamic_cast") return Cxx;
+    if (name == "_alGetError" || name == "_alSourceStop" || name == "_alSourcei" ||
+        name == "_alGetSourcei") return OpenAL;
+    if (name == "_objc_autoreleasePoolPop" || name == "_objc_autoreleasePoolPush" ||
+        name == "_objc_retainAutoreleaseReturnValue" || name == "_objc_unsafeClaimAutoreleasedReturnValue" ||
+        name == "_objc_alloc_init" || name == "_objc_allocWithZone" ||
+        name == "_objc_begin_catch" || name == "_objc_end_catch") return Objc;
+    if (name == "_swift_errorRetain" || name == "_swift_errorRelease" ||
+        name == "_swift_weakInit" || name == "_swift_weakLoadStrong" || name == "_swift_weakDestroy" ||
+        name == "_swift_unknownObjectWeakInit" || name == "_swift_unknownObjectWeakLoadStrong" ||
+        name == "_swift_unknownObjectWeakCopyAssign" || name == "_swift_bridgeObjectRetain_n" ||
+        name == "_swift_bridgeObjectRelease_n" || name == "_swift_getEnumCaseMultiPayload" ||
+        name == "_swift_storeEnumTagMultiPayload" || name == "_swift_getEnumTagSinglePayloadGeneric" ||
+        name == "_swift_storeEnumTagSinglePayloadGeneric" || name == "_swift_once" ||
+        name == "__swift_stdlib_reportUnimplementedInitializer") return Swift;
+    if (name == "___cxa_atexit" || name == "__Block_copy" || name == "__Block_release" ||
+        name == "__Block_object_dispose" || name == "_dispatch_sync" || name == "_dispatch_once" ||
+        name == "_dispatch_time" || name == "_dispatch_block_create" || name == "_dispatch_block_wait" ||
+        name == "_atoi" || name == "_atof" || name == "___toupper" ||
+        name == "_dlopen" || name == "_dlclose" || name == "_dlsym" || name == "___memcpy_chk" ||
+        name == "_memmem" || name == "__dyld_get_image_header" || name == "__dyld_image_count") return System;
+    // REG-MACHO-RUNTIME-ARGS (test_verified_macho_imports): BL _memcpy
+    // needs X0..X2 from libSystem. Neither the same name in another dylib
+    // nor an arbitrary objc_ or swift_ prefix establishes a prototype.
+    if (name == "_objc_storeStrong" || name == "_objc_loadWeakRetained" ||
+        name == "_objc_release" || name == "_objc_retain" || name == "_objc_alloc" ||
+        name == "_objc_retainBlock" || name == "_objc_autoreleaseReturnValue" ||
+        name == "_objc_retainAutoreleasedReturnValue" || name == "_objc_retainAutorelease" ||
+        name == "_objc_autorelease" || name == "_objc_enumerationMutation" ||
+        name == "_objc_copyWeak" || name == "_objc_initWeak" || name == "_objc_storeWeak" ||
+        name == "_objc_destroyWeak" || name == "_objc_sync_enter" || name == "_objc_sync_exit") return Objc;
+    if (name == "_swift_getWitnessTable" || name == "_swift_bridgeObjectRelease" ||
+        name == "_swift_bridgeObjectRetain" || name == "_swift_retain" || name == "_swift_release" ||
+        name == "_swift_unknownObjectRetain" || name == "_swift_unknownObjectRelease" ||
+        name == "_swift_allocObject" || name == "_swift_deallocObject" ||
+        name == "_swift_deallocClassInstance" || name == "_swift_beginAccess" ||
+        name == "_swift_endAccess") return Swift;
+    if (name == "_printf" || name == "___stack_chk_fail" || name == "__Unwind_Resume" || name == "___assert_rtn" ||
+        name == "_dispatch_async" || name == "_malloc" || name == "_calloc" || name == "_free" ||
+        name == "_bzero" || name == "_memcpy" || name == "_memmove" || name == "_memset" ||
+        name == "_memcmp" || name == "_strcmp" || name == "_strlen") return System;
+    return Other;
+  }
+
+  bool corroborated(uint32_t index, uint32_t slot, Library lib, StringView name, uint32_t ordinal) const {
+    // REG-MACHO-DELETE-BIND: global new/delete may use WEAK_LOOKUP (-3).
+    // Require both indirect entries to name the same undefined external
+    // with a libc++ ordinal. Never take a special ordinal as a dylib index.
+    // REG-MACHO-FIXED-ABI: do not extend this exception to a weak
+    // ___cxa_guard_acquire, even with a matching libc++ nlist entry.
+    const bool replaceable = ordinal == 0xfd && lib == Cxx && replaceable_operator(name);
+    if (!replaceable && (ordinal > 0xf0 || libraries_[ordinal] != lib)) return false;
+    if (!ranges_[Symbols].size) return !replaceable;
+    const uint64_t a = uint64_t(stub_index_) + index, b = uint64_t(got_index_) + slot;
+    if (b >= ranges_[Indirect].size / 4) return false;
+    const auto symbol = u32(part_[Indirect] + 4 * b);
+    if (symbol >= ranges_[Symbols].size / 16) return false;
+    // __objc_stubs has no indirect-symbol index. Its X16 load still
+    // requires the GOT's own symbol and the exact libobjc chained bind.
+    if (index != UINT32_MAX && (a == b || a >= ranges_[Indirect].size / 4 ||
+        symbol != u32(part_[Indirect] + 4 * a))) return false;
+    const auto* entry = part_[Symbols] + 16 * symbol;
+    if (entry[4] != 1 || entry[5] || u64(entry + 8) || entry[7] > 0xf0 ||
+        libraries_[entry[7]] != lib || (!replaceable && entry[7] != ordinal)) return false;
+    const auto pos = u32(entry);
+    if (pos >= ranges_[Strings].size) return false;
+    const auto* str = part_[Strings] + pos;
+    return !*str || text(str, ranges_[Strings].size - pos) == name;
+  }
+
+  void resolve(Row& row) const {
+    const auto delta = uint32_t(row.target - stubs_);
+    const auto* p = part_[Stubs] + delta;
+    if (u32(p + 8) == 0xd61f0200)
+      resolve_got(row, load(row.target, p, 16), delta / 12);
+  }
+
+  static uint64_t load(uint64_t pc, const uint8_t* p, uint32_t reg) {
+    const auto adrp = u32(p), ldr = u32(p + 4);
+    if ((adrp & 0x9f00001f) != (0x90000000 | reg) ||
+        (ldr & 0xffc003ff) != (0xf9400000 | (reg << 5) | reg)) return 0;
+    const auto imm = ((adrp >> 29) & 3) | ((adrp >> 3) & 0x1ffffc);
+    const int64_t displacement = (int64_t(imm ^ 0x100000) - 0x100000) * 4096 +
+                                 ((ldr >> 10) & 0xfff) * 8;
+    const uint64_t page = pc & ~4095ull;
+    const uint64_t addr = page + displacement;
+    return (displacement < 0 ? addr > page : addr < page) ? 0 : addr;
+  }
+
+  // REG-MACHO-PRINTF (wasm-first-migration): Darwin places both optional
+  // arguments at SP. Require a single use of this stub and an uninterrupted
+  // STP; ADRP X0; ADD X0; BL. Otherwise a target-wide prototype is unsafe.
+  static uint64_t literal(Caller c, uint32_t i, uint32_t reg) {
+    DecInsn d{};
+    const auto add = c.words[i + 1];
+    if ((c.words[i] & 0x9f00001f) != (0x90000000 | reg) ||
+        (add & 0xffc003ff) != (0x91000000 | reg << 5 | reg) ||
+        !decode_arm64_word(c.words[i], c.base + i * 4, c.base, c.count, &d)) return 0;
+    return d.target_addr + ((add >> 10) & 4095);
+  }
+
+  uint32_t printf_inputs(Row& row, Caller c, const uint8_t* bytes, uint32_t length,
+                         uint32_t limit, Range* extra) const {
+    if (!c.words || c.count < 4 || c.count > 256 || !literals_.size ||
+        !fits(c.base, 4 * c.count, UINT64_MAX)) return 0;
+    const auto* w = c.words;
+    uint32_t call = 0, branch = 0;
+    Range table{};
+    bool entry[256]{};
+    for (uint32_t i = 0; i < c.count; ++i) {
+      DecInsn d{};
+      if (!decode_arm64_word(w[i], c.base + 4 * i, c.base, c.count, &d)) return 0;
+      if (d.kind >= DEC_B && d.kind <= DEC_BL) {
+        if (d.target_addr == row.target) {
+          if (call || i < 3 || d.kind != DEC_BL) return 0;
+          call = i;
+        }
+        if (d.target_idx < c.count) entry[d.target_idx] = true;
+      } else if (d.kind == DEC_BR) {
+        // A bounded unsigned byte switch may jump past the pair store.
+        // Check the guard, address calculation AND every table destination.
+        if (branch || i < 9 || w[i] != 0xd61f0140 || (w[i-9] & 0xfffc03ff) != 0x7100003f ||
+            (w[i-8] & 0xff00001f) != 0x54000008 || w[i-7] != 0xaa0003f3 ||
+            w[i-6] != 0x2a0103e8 || w[i-3] != 0x1000008a || w[i-2] != 0x3868692b ||
+            w[i-1] != 0x8b0b094a) return 0;
+        const auto addr = literal(c, i-5, 9) - image_;
+        const uint32_t n = 1 + ((w[i-9] >> 10) & 255);
+        if (addr < constants_.offset || !fits(addr - constants_.offset, n, constants_.size)) return 0;
+        table = {uint32_t(addr), n};
+        branch = i;
+      }
+    }
+    if (!call || (w[call-3] & 0xffff83e0) != 0xa90003e0) return 0;
+    const auto addr = literal(c, call-2, 0) - image_;
+    if (addr < literals_.offset || addr - literals_.offset >= literals_.size) return 0;
+    const uint32_t available = literals_.size - uint32_t(addr - literals_.offset);
+    const Range string{uint32_t(addr), available < 96 ? available : 96};
+    const auto total = string.size + table.size;
+    if (total > limit) return 0;
+    if (extra && !length) {
+      extra[0] = string;
+      extra[1] = table;
+      return total;
+    }
+    if (extra || length != total) return 0;
+    for (uint32_t i = 0; i < table.size; ++i) {
+      const uint32_t dest = branch + 1 + bytes[string.size + i];
+      if (dest >= c.count) return total;
+      entry[dest] = true;
+    }
+    if (branch) for (uint32_t i = branch-8; i <= branch; ++i) if (entry[i]) return total;
+    if (entry[call-2] || entry[call-1] || entry[call]) return total;
+    const auto fmt = text(bytes, string.size);
+    char spec[2]{};
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < fmt.size(); ++i) {
+      if (fmt[i] != '%') continue;
+      if (++i == fmt.size()) return total;
+      if (fmt[i] == '%') continue;
+      if (count == 2 || (fmt[i] != 's' && fmt[i] != 'd')) return total;
+      spec[count++] = fmt[i];
+    }
+    if (count == 2 && spec[0] == 's') {
+      row.length = sizeof("_printf") - 1;
+      row.format_arg = spec[1];
+    }
+    return total;
+  }
+
+  void resolve_got(Row& row, uint64_t addr, uint32_t stub_id) const {
+    if (addr < got_ || addr >= got_end_) return;
+    const auto offset = uint32_t(addr - data_);
+    if (!bound(got_chain_, part_[Pointers], 0, offset)) return;
+    const auto word = u64(part_[Pointers] + offset);
+    const auto index = uint32_t(word & 0xffffff);
+    if (!(word >> 63) || (word & 0x0007ffffff000000ull) || index >= count_) return;
+    const auto* fixes = part_[Fixups];
+    const auto bind = u32(fixes + imports_ + index * 4);
+    const auto start = names_ + (bind >> 9);
+    if ((bind & 0x100) || start >= ranges_[Fixups].size) return;
+    const auto name = text(fixes + start, ranges_[Fixups].size - start);
+    const auto lib = stub_id == UINT32_MAX ? (name == "_objc_msgSend" ? Objc : Other) : provider(name);
+    if (lib == Other || !corroborated(stub_id, uint32_t((addr - got_) / 8), lib, name, bind & 255)) return;
+    row.strong_objc = lib == Objc && direct_library_[bind & 255];
+    row.offset = ranges_[Fixups].offset + start;
+    row.length = uint32_t(name.size());
+  }
+  // REG-MACHO-LARGE-CALLER (wasm-first-migration): 33 distinct sends
+  // need a second batch. Keep the 33-pair ABI. Only stop on a complete
+  // batch boundary, skipping ranges that supplied no bytes. A caller
+  // cannot resume inside a stub or a name by truncating its payload.
+  static uint32_t request_batch(const Range* plan, uint32_t count, uint32_t consumed, Range* extra) {
+    if (!extra) return 0;
+    for (uint32_t start = 0; start < count; start += batch) {
+      const uint32_t n = count - start < batch ? count - start : batch;
+      uint32_t bytes = start ? 0 : plan[0].size;
+      for (uint32_t j = 1; j <= n; ++j) bytes += plan[start + j].size;
+      if (consumed >= bytes) {
+        consumed -= bytes;
+        continue;
+      }
+      if (consumed) return 0;
+      if (!start) extra[0] = plan[0];
+      hex::mem_copy(extra + 1, plan + start + 1, n * sizeof(Range));
+      return bytes;
+    }
+    return 0;
+  }
+
+  // REG-OBJC-ADJACENT-FACTORY (sdk_class_methods): at 0x100edb988,
+  // +dictionary in a 395-word caller has a complete ADRP/LDR/BL setup.
+  // No values flow into this triple. Check every edge, including backward
+  // ones, before relying on either of the first two instructions. This
+  // proves only the receiver of a nullary SDK send, never a later use.
+  static constexpr uint32_t factory_words = 1024;
+  static uint64_t adjacent_factory(Caller c, uint64_t target) {
+    if (c.count > factory_words) return 0;
+    constexpr uint8_t entry = 1, send = 2;
+    uint8_t marks[factory_words]{};
+    for (uint32_t i = 0; i < c.count; ++i) {
+      const auto w = c.words[i];
+      // A64 branches, exceptions and system instructions. Reject indirect
+      // transfers and unknown encodings in this group, including BLR.
+      if ((w & 0x1c000000u) != 0x14000000u || w == 0xd503201fu || w == 0xd65f03c0u) continue;
+      const auto pc = c.base + 4 * i;
+      DecInsn d{};
+      if (!decode_arm64_word(w, pc, c.base, c.count, &d)) return 0;
+      // REG-OBJC-FACTORY-BRK (sdk_class_methods): BRK #1 at 0x100cd4c0c
+      // terminates its block in SSA and has no edge into a receiver setup.
+      // Still scan the rest of the caller, including backward branches.
+      if (d.kind == DEC_TRAP && d.subop == TRAP_BRK) continue;
+      if (d.kind != DEC_BL && d.kind != DEC_B && d.kind != DEC_B_TAIL && d.kind != DEC_B_COND &&
+          d.kind != DEC_CBZ && d.kind != DEC_CBNZ && d.kind != DEC_TBZ && d.kind != DEC_TBNZ) return 0;
+      if (d.imm_s < 0 ? d.target_addr > pc : d.target_addr < pc) return 0;
+      if (d.kind == DEC_BL) {
+        if (d.target_idx != kInvalidTargetIdx) return 0;
+        if (d.target_addr == target) marks[i] |= send;
+      } else if (d.target_addr == target) return 0;
+      else if (d.target_idx < c.count) marks[d.target_idx] |= entry;
+      else if (d.kind != DEC_B_TAIL) return 0;
+    }
+    uint64_t common = 0;
+    for (uint32_t i = 0; i < c.count; ++i) {
+      if (!(marks[i] & send)) continue;
+      if (i < 2 || ((marks[i] | marks[i-1]) & entry)) return 0;
+      const auto pc = c.base + 4 * (i-2);
+      const auto load = c.words[i-1];
+      DecInsn page{};
+      if (!decode_arm64_word(c.words[i-2], pc, c.base, c.count, &page) ||
+          page.kind != DEC_ADRP || page.rd >= 31 ||
+          (load & 0xffc003ffu) != (0xf9400000u | (uint32_t(page.rd) << 5))) return 0;
+      if (page.imm_s < 0 ? page.target_addr > (pc & ~4095ull) : page.target_addr < (pc & ~4095ull)) return 0;
+      const auto offset = uint64_t((load >> 10) & 4095) * 8;
+      if (page.target_addr > UINT64_MAX - offset) return 0;
+      const auto slot = page.target_addr + offset;
+      if (!slot || (common && common != slot)) return 0;
+      common = slot;
+    }
+    return common;
+  }
+
+  // REG-OBJC-SDK-CLASS (test_objc_dispatch_display_native): a target-wide signature
+  // is valid only if every direct BL uses the same classref. For example,
+  // two arrayWithCapacity: sends can reload X0 from the page held in X23.
+  // A CBZ into the second setup, a different slot, an unmodeled write or
+  // an indirect edge must not inherit the first send's declaration.
+  static uint64_t class_receiver(Caller c, uint64_t target, uint32_t argc) {
+    constexpr uint32_t max_words = 256;
+    if (c.count > max_words) return 0;
+    uint64_t pages[31]{}, receiver = 0, common = 0;
+    uint32_t args = 0;
+    bool entry[max_words]{};
+    for (uint32_t i = 0; i < c.count; ++i) {
+      const auto pc = c.base + 4 * i;
+      const auto w = c.words[i];
+      DecInsn d{};
+      if (!decode_arm64_word(w, pc, c.base, c.count, &d)) return 0;
+      if (entry[i]) {
+        for (auto& p : pages) p = 0;
+        receiver = args = 0;
+      }
+      if (d.kind == DEC_CBZ || d.kind == DEC_CBNZ) {
+        if (d.target_idx <= i || d.target_idx >= c.count) return 0;
+        entry[d.target_idx] = true;
+        continue;
+      }
+      if (d.kind == DEC_RET) return i + 1 == c.count && d.rn == 30 ? common : 0;
+      if (d.kind == DEC_BL) {
+        if (d.target_idx != kInvalidTargetIdx || (d.imm_s < 0 ? d.target_addr > pc : d.target_addr < pc)) return 0;
+        if (d.target_addr == target) {
+          if (!receiver || (common && receiver != common) || args != (1u << (argc - 2)) - 1) return 0;
+          common = receiver;
+        }
+        for (uint32_t r = 0; r < 19; ++r) pages[r] = 0;
+        pages[30] = 0;
+        receiver = args = 0;
+        continue;
+      }
+      if (d.kind == DEC_STP && d.rn == 31) continue;
+      if (d.kind == DEC_LDP && d.rn == 31) {
+        for (auto& p : pages) p = 0;
+        receiver = args = 0;
+        continue;
+      }
+      // REG-OBJC-ARRAY-CLASS (sdk_class_methods): SUB SP,SP,#80 and
+      // ADD SP,SP,#80 change no GP argument or saved page register.
+      if ((w & 0xbf8003ffu) == 0x910003ffu) continue;
+      if (d.rd >= 31) return 0;
+      uint64_t page = 0;
+      if (d.rd == 0) receiver = 0;
+      if (d.rd == 2 || d.rd == 3) args &= ~(1u << (d.rd - 2));
+      if (d.kind == DEC_ADRP) {
+        if (d.imm_s < 0 ? d.target_addr > (pc & ~4095ull) : d.target_addr < (pc & ~4095ull)) return 0;
+        page = d.target_addr;
+      } else if ((w & 0xffc00000u) == 0xf9400000u) {
+        if (!d.rd && d.rn < 31 && pages[d.rn]) {
+          const auto delta = uint64_t((w >> 10) & 4095) * 8;
+          if (pages[d.rn] > UINT64_MAX - delta) return 0;
+          receiver = pages[d.rn] + delta;
+        }
+      } else if ((w & 0xffe0ffe0u) == 0xaa0003e0u) { // MOV Xd,Xm
+        if (argc == 4 && (d.rd == 2 || d.rd == 3)) args |= 1u << (d.rd - 2);
+      } else if (d.kind == DEC_MOVZ) {
+        if (argc == 3 && d.rd == 2) args |= 1;
+      } else if (d.kind != DEC_ADD_IMM && d.kind != DEC_FP_FROM_SP) return 0;
+      pages[d.rd] = page;
+    }
+    return 0;
+  }
+
+  // REG-OBJC-SDK-INSTANCE: class_receiver already checked the complete
+  // caller, its opcode subset and every incoming edge. Track the exact
+  // factory site through the ARC handshake, MOV Xd,Xm and callee-saved
+  // registers. Only non-overlapping forward CBZ diamonds are supported.
+  // A mismatched register at a merge may alias the object, so reject the
+  // whole target. Never recover object identity from memory.
+  bool instance_receiver(const Row* rows, uint32_t count, const bool* trusted, Caller c,
+                         uint32_t factory, uint32_t send, uint32_t required) const {
+    struct State { uint8_t source[31]; bool void_x0; };
+    State regs{}, saved{};
+    uint32_t join = 0, args = 0;
+    uint8_t pending = 0;
+    bool seen = false;
+    for (uint32_t i = 0; i < c.count; ++i) {
+      const auto w = c.words[i];
+      DecInsn d{};
+      if (!decode_arm64_word(w, c.base + 4 * i, c.base, c.count, &d)) return false;
+      if (join == i && join) {
+        for (unsigned r = 0; r < 31; ++r)
+          if (regs.source[r] != saved.source[r]) return false;
+        regs.void_x0 |= saved.void_x0;
+        join = args = pending = 0;
+      }
+      if (d.kind == DEC_CBZ || d.kind == DEC_CBNZ) {
+        if ((regs.void_x0 && d.rd == 0) || join || d.target_idx <= i || d.target_idx >= c.count) return false;
+        saved = regs;
+        join = d.target_idx;
+        pending = 0;
+        continue;
+      }
+      if (d.kind == DEC_RET) return seen && !regs.void_x0 && !join && i + 1 == c.count;
+      if (d.kind == DEC_BL) {
+        if (regs.void_x0) return false;
+        uint32_t k = 0;
+        while (k < count && rows[k].target != d.target_addr) ++k;
+        const bool linked = k < count && trusted[k] && rows[k].strong_objc;
+        if (k == send) {
+          if (!regs.source[0] || (args & required) != required) return false;
+          seen = true;
+        }
+        // Clang ARC, objc_retain and objc_retainAutoreleasedReturnValue
+        // always return their input. Accept the factory's untouched X0
+        // only through a direct, independently bound libobjc helper.
+        const auto name = linked && !rows[k].selector ? symbol(rows[k]) : StringView{};
+        const bool retain = name == "_objc_retainAutoreleasedReturnValue" || name == "_objc_retain";
+        // A release or escape through an unrelated call can invalidate
+        // every saved alias. Preserve roots only across verified dispatches
+        // with no tracked argument except this receiver.
+        bool escape = !linked || (k != send && regs.source[0]);
+        for (unsigned r = 1; r < 19; ++r) escape |= regs.source[r] != 0;
+        if (k == send && escape) return false;
+        if (escape) regs = {};
+        else {
+          for (unsigned r = 0; r < 19; ++r) regs.source[r] = 0;
+          regs.source[30] = 0;
+        }
+        if (pending && retain) regs.source[0] = pending;
+        regs.void_x0 = k == send;
+        pending = k == factory ? uint8_t(i + 1) : 0;
+        args = 0;
+        continue;
+      }
+      if (w == 0xaa1d03fdu) continue; // MOV X29,X29, ARC marker
+      pending = 0;
+      if (d.kind == DEC_STP || d.kind == DEC_LDP) {
+        if (regs.void_x0) return false;
+        regs = {};
+        args = 0;
+        continue;
+      }
+      if (d.rd >= 31) return false;
+      if (d.kind != DEC_LOGIC_REG && d.kind != DEC_MEM_LOAD && d.kind != DEC_ADD_IMM &&
+          d.kind != DEC_ADRP && d.kind != DEC_FP_FROM_SP && d.kind != DEC_MOVZ) return false;
+      const bool mov = (w & 0xffe0ffe0u) == 0xaa0003e0u;
+      const bool load = (w & 0xffc00000u) == 0xf9400000u;
+      const bool add = (w & 0xff800000u) == 0x91000000u;
+      if (!mov && d.rn < 31 && (load || d.kind == DEC_ADD_IMM) && regs.source[d.rn]) return false;
+      // Both instance methods return void. A later X0 use on either
+      // incoming edge contradicts this ABI unless X0 was redefined.
+      if (regs.void_x0 && ((mov && !d.rm) || ((load || d.kind == DEC_ADD_IMM) && !d.rn))) return false;
+      if (!d.rd) regs.void_x0 = false;
+      regs.source[d.rd] = mov && d.rm < 31 ? regs.source[d.rm] : 0;
+      const auto bit = 1u << d.rd;
+      args &= ~bit;
+      if (mov || load || add) args |= bit;
+    }
+    return false;
+  }
+
+  // REG-OBJC-LOCAL-CLASS: unary Objective-C selectors cannot declare
+  // a trailing variadic argument. Require the exact object encoding,
+  // the stub's own selref, a unique implementation and no category on
+  // the class. Never promote an instance method or a protocol entry.
+  bool local_method(Pages& p, const Chain& data, uint32_t obj, uint32_t wanted,
+                    const uint8_t* selectors, StringView selector) const {
+    const auto contains = [](Range r, uint32_t pos, uint32_t size) {
+      return pos >= r.offset && fits(pos - r.offset, size, r.size);
+    };
+    const uint32_t segment = uint32_t(ref_segment_ - image_);
+    const uint32_t constant = uint32_t(data_ - image_);
+    const auto page = [](uint32_t pos, uint32_t start, const Chain& c) {
+      return pos - (pos - start) % c.page_size;
+    };
+    auto record = [&](Range r, uint32_t pos, uint32_t size) {
+      if ((pos & 7) || !contains(r, pos, size) || pos < segment) return false;
+      const auto first = page(pos, segment, data);
+      const auto n = r.offset + r.size - first;
+      return fits(pos - first, size, data.page_size) && p.add(first, n < data.page_size ? n : data.page_size);
+    };
+    auto word = [&](uint32_t pos, bool table = false) -> uint64_t {
+      const auto& chain = table ? got_chain_ : data;
+      const auto start = table ? constant : segment;
+      const auto first = page(pos, start, chain);
+      const auto* bytes = p.at(first, pos-first+8);
+      if (!bytes || !bound(chain, bytes, first - start, pos - start)) return 0;
+      return u64(bytes + pos - first);
+    };
+    auto local = [&](uint32_t pos, bool table = false) {
+      const auto w = word(pos, table);
+      return w & 0x8007ffff00000000ull ? 0u : uint32_t(w);
+    };
+    // Read the exact pages up to each list's last element. Keep the
+    // class table separate from DATA's object and category records.
+    if (!record(objects_, obj, 40) || lists_.offset < constant) return false;
+    uint32_t last = lists_.offset + lists_.size;
+    const Range tables[] = {cats_, nlCats_};
+    for (const auto r : tables) {
+      if (!r.size) continue;
+      if (r.offset < last) return false;
+      last = r.offset + r.size;
+    }
+    const auto first = page(lists_.offset, constant, got_chain_);
+    if (last - first > 65536 || !p.add(first, last - first) || !p.ready()) return false;
+    bool member = false;
+    for (uint32_t i = lists_.offset; i < lists_.offset + lists_.size; i += 8) {
+      if (uint32_t(u64(p.at(i))) != obj) continue;
+      if (member || local(i, true) != obj) return false;
+      member = true;
+    }
+    const auto meta = local(obj);
+    if (!member || meta == obj || !record(objects_, meta, 40)) return false;
+    uint32_t category[64]{};
+    for (uint32_t i = 0; i < cats_.size / 8; ++i) {
+      category[i] = local(cats_.offset + i * 8, true);
+      if (!record(ro_, category[i], 16)) return false;
+    }
+    for (uint32_t i = 0; i < nlCats_.size / 8; ++i) {
+      const auto addr = local(nlCats_.offset + i * 8, true);
+      bool listed = false;
+      for (uint32_t j = 0; j < cats_.size / 8; ++j) listed |= addr == category[j];
+      if (!listed) return false;
+    }
+    if (!p.ready()) return false;
+    const auto cls = local(obj+32), metaclass = local(meta+32);
+    if (!record(ro_, cls, 72) || !record(ro_, metaclass, 72) || !p.ready()) return false;
+    if (u32(p.at(cls)) != 0x80 || u32(p.at(metaclass)) != 0x81) return false;
+    const auto name = local(cls+24), list = local(metaclass+32);
+    if (!contains(classNames_, name, 1) || name != local(metaclass+24) ||
+        (list & 3) || !contains(methodLists_, list, 20)) return false;
+    const auto left = methodLists_.offset + methodLists_.size - list;
+    const auto names = classNames_.offset + classNames_.size - name;
+    if (!p.add(name, names < 96 ? names : 96) || !p.add(list, left < 248 ? left : 248) || !p.ready()) return false;
+    const auto owner = text(p.at(name, names < 96 ? names : 96), names < 96 ? names : 96);
+    if (owner.empty()) return false;
+    // Reject every local category. A weak import on a different
+    // class resolves to that other class or nil. Check the full name,
+    // direct library ordinal and zero addend even for that exclusion.
+    for (uint32_t i = 0; i < cats_.size / 8; ++i) {
+      const auto w = word(category[i]+8);
+      const auto idx = uint32_t(w & 0xffffff);
+      if (!(w >> 63) || (w & 0x0007ffffff000000ull) || idx >= count_) return false;
+      const auto* fixes = part_[Fixups];
+      const auto bind = u32(fixes + imports_ + 4 * idx), ordinal = bind & 255;
+      const auto pos = names_ + (bind >> 9);
+      if (!ordinal || ordinal > 0xf0 || !direct_library_[ordinal] || pos >= ranges_[Fixups].size) return false;
+      constexpr char prefix[] = "_OBJC_CLASS_$_";
+      const auto n = text(fixes + pos, ranges_[Fixups].size - pos);
+      if (n.size() <= sizeof(prefix)-1 || StringView(n.data(), sizeof(prefix)-1) != prefix ||
+          StringView(n.data()+sizeof(prefix)-1, n.size()-(sizeof(prefix)-1)) == owner) return false;
+    }
+    const auto* m = p.at(list, left < 248 ? left : 248);
+    const uint32_t count = u32(m+4);
+    if (u32(m) != 0x8000000c || count == 0 || count > 20 || 8+12*count > left) return false;
+    uint32_t type = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t delta = 8 + 12*i;
+      const auto rel = [&](uint32_t field) -> uint32_t {
+        const auto dest = int64_t(list + delta + field) + int32_t(u32(m + delta + field));
+        return dest < 0 || dest > UINT32_MAX ? 0u : uint32_t(dest);
+      };
+      const auto slot = rel(0);
+      if ((slot & 7) || slot < ref_va_ - image_ || slot - (ref_va_ - image_) >= refs_.size) return false;
+      if (slot != wanted) {
+        // Require all other method names to differ, including aliases
+        // using a different selref to the same selector.
+        const uint32_t first_ref = page(uint32_t(ref_va_ - image_), segment, data);
+        if (!bound(data, selectors, first_ref - segment, slot - segment)) return false;
+        const auto w = u64(selectors + slot - first_ref);
+        if ((w & 0x8007ffff00000000ull) || !contains(methods_, uint32_t(w), 1)) return false;
+        const auto len = methods_.offset + methods_.size - uint32_t(w);
+        if (!p.add(uint32_t(w), len < 96 ? len : 96)) return false;
+        continue;
+      }
+      const auto imp = rel(8);
+      if (type || !imp || (imp & 3) || imp < code_start_ - image_ || imp >= code_end_ - image_) return false;
+      type = rel(4);
+      if (!contains(types_, type, 8)) return false;
+    }
+    if (!type || !p.add(type, 8) || !p.ready()) return false;
+    for (unsigned i = 0; i < p.num; ++i) {
+      const auto r = p.plan[i];
+      if (!contains(methods_, r.offset, r.size)) continue;
+      const auto other = text(p.at(r.offset, r.size), r.size);
+      if (other.empty() || other == selector) return false;
+    }
+    return text(p.at(type, 8), 8) == "@16@0:8";
+  }
+
+  // REG-OBJC-SDK-CLASS: iOS Foundation NSArray.h, NSDictionary.h and
+  // NSNotification.h declare these object-returning class methods.
+  // Check a strong class bind independently of the selector and dispatch
+  // binds. Use its declaration only, never replace the mutable X0 load.
+  uint32_t class_methods(Row* rows, uint32_t count, Caller c, const Chain& info,
+                         const uint8_t* selectors, const uint32_t* slots,
+                         const uint8_t* bytes, uint32_t length, uint32_t limit, Range* extra) const {
+    if (!classes_.size || class_segment_ != ref_segment_ || !c.words || !c.count ||
+        c.count > factory_words || count > max_targets || c.base < code_start_ || !fits(c.base, 4 * c.count, code_end_)) return 0;
+    const uint32_t off = uint32_t(class_va_ - class_segment_);
+    const uint32_t skip = off % info.page_size;
+    const auto code = 4 * c.count;
+    if (classes_.size > 65536 || code + skip + classes_.size > limit) return 0;
+    const auto size = code + skip + classes_.size;
+    uint32_t candidate = count, obj = 0;
+    bool requested = false, ambiguous = false;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!rows[i].selector) continue;
+      const StringView sel(rows[i].selector, rows[i].length);
+      const bool array = sel == "arrayWithCapacity:";
+      const bool dict = sel == "dictionaryWithObjects:forKeys:";
+      const bool empty_array = sel == "array";
+      const bool empty_dict = sel == "dictionary";
+      const bool factory = empty_array || empty_dict || sel == "defaultCenter";
+      // REG-OBJC-FACTORY-BATCH (sdk_class_methods): +dictionary at
+      // 0x1016e4920 is one of 38 direct targets. Once all selector batches
+      // are present, the adjacent proof checks the whole caller without
+      // indexing the single-batch local method slots or tracking ARC.
+      if (count > batch && !factory) continue;
+      const bool nullary = local_sections() && rows[i].strong_objc && sel.find(':') == StringView::npos;
+      if (!array && !dict && !factory && !nullary) continue;
+      const uint32_t argc = array ? 3 : dict ? 4 : 2;
+      const auto general = count <= batch ? class_receiver(c, rows[i].target, argc) : 0;
+      auto slot = general;
+      if (!slot && factory && rows[i].strong_objc) slot = adjacent_factory(c, rows[i].target);
+      if (slot < class_va_ || slot - class_va_ >= classes_.size) continue;
+      if (extra && !length) {
+        extra[0] = {uint32_t(c.base - image_), code};
+        extra[1] = {classes_.offset - skip, skip + classes_.size};
+        return size;
+      }
+      if (length < size) return 0;
+      if (!requested) {
+        for (uint32_t j = 0; j < c.count; ++j) if (u32(bytes + j * 4) != c.words[j]) return extra ? 0 : size;
+        requested = true;
+      }
+      if (!bound(info, bytes + code, off - skip, uint32_t(slot - class_segment_))) continue;
+      const auto word = u64(bytes + code + skip + (slot - class_va_));
+      if (general && nullary && word && !(word & 0x8007ffff00000000ull)) {
+        ambiguous |= candidate != count;
+        candidate = i;
+        obj = uint32_t(word);
+        continue;
+      }
+      const auto index = uint32_t(word & 0xffffff);
+      if (!(word >> 63) || (word & 0x0007ffffff000000ull) || index >= count_) continue;
+      const auto* f = part_[Fixups];
+      const auto bind = u32(f + imports_ + index * 4), ordinal = bind & 255;
+      const auto pos = names_ + (bind >> 9);
+      if (!ordinal || ordinal > 0xf0 || !direct_library_[ordinal] || (bind & 0x100) || pos >= ranges_[Fixups].size ||
+          libraries_[ordinal] != (array || empty_array || dict || empty_dict ? CoreFoundation : Foundation)) continue;
+      const auto owner = text(f + pos, ranges_[Fixups].size - pos);
+      // NSDictionary.h declares +dictionary on NSDictionary, inherited
+      // by NSMutableDictionary. Keep the adjacent proof out of ARC tracking.
+      if ((empty_dict && owner == "_OBJC_CLASS_$_NSMutableDictionary") ||
+          ((array || empty_array) && owner == "_OBJC_CLASS_$_NSMutableArray") ||
+          (dict && owner == "_OBJC_CLASS_$_NSDictionary") ||
+          (sel == "defaultCenter" && owner == "_OBJC_CLASS_$_NSNotificationCenter")) {
+        if (general && !empty_dict) rows[i].class_argc = uint8_t(argc);
+        else rows[i].plain_nullary = true;
+      }
+    }
+    if (count <= batch && candidate < count && !ambiguous) {
+      Pages pages{bytes + size, length - size, limit - size, extra};
+      auto& row = rows[candidate];
+      if (local_method(pages, info, obj, slots[candidate], selectors, StringView(row.selector, row.length)) && pages.used == length - size)
+        row.plain_nullary = true;
+      return extra ? pages.request : length;
+    }
+    return requested && !extra ? size : 0;
+  }
+
+  // REG-MACHO-SELECTOR-SLOT (wasm-first-migration): a B to an unnamed
+  // ADRP/LDR X1, ADRP/LDR X16, BR X16 stub supplies its own selector.
+  // Require two independent chains. Never use the selector as a prototype.
+  // Request page-aligned selrefs + 20 bytes per stub, then bounded strings.
+  uint32_t selectors(Row* rows, uint32_t count, Caller caller, const uint8_t* bytes, uint32_t length,
+                     uint32_t limit, Range* extra) const {
+    Chain info{};
+    if (!refs_.size || !chain(ref_index_, ref_segment_, info)) return 0;
+    const uint32_t off = uint32_t(ref_va_ - ref_segment_);
+    const uint32_t skip = off % info.page_size;
+    const uint32_t span = skip + refs_.size;
+    if (span > limit) return 0;
+    Range plan[max_targets + 1]{};
+    plan[0] = {refs_.offset - skip, span};
+    uint32_t total = span;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!selector_stub(rows[i].target)) continue;
+      if (limit - total < 20) return 0;
+      plan[i+1] = {sends_.offset + uint32_t(rows[i].target - send_va_), 20};
+      total += 20;
+    }
+    if (total == span) return 0;
+    if (length < total) return request_batch(plan, count, length, extra);
+    uint32_t slots[batch]{};
+    uint32_t pos = span, names = 0;
+    plan[0] = {};
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!plan[i+1].size) continue;
+      plan[i+1] = {};
+      const auto* p = bytes + pos;
+      pos += 20;
+      const uint64_t pc = rows[i].target, slot = load(pc, p, 1);
+      if (u32(p + 16) != 0xd61f0200 || slot < ref_va_ || slot - ref_va_ >= refs_.size) continue;
+      Row bind{};
+      resolve_got(bind, load(pc + 8, p + 8, 16), UINT32_MAX);
+      if (!bind.length || !bound(info, bytes, off - skip, uint32_t(slot - ref_segment_))) continue;
+      rows[i].strong_objc = bind.strong_objc;
+      if (i < batch) slots[i] = uint32_t(slot - image_);
+      const auto word = u64(bytes + skip + (slot - ref_va_));
+      const auto target = word & 0xfffffffffull;
+      // DYLD_CHAINED_PTR_64_OFFSET, no bind, reserved bits or high8.
+      if ((word & 0x8007fff000000000ull) || method_va_ < image_ ||
+          target < method_va_ - image_ || target - (method_va_ - image_) >= methods_.size) continue;
+      const auto delta = uint32_t(target - (method_va_ - image_));
+      const auto len = methods_.size - delta;
+      plan[i+1] = {methods_.offset + delta, len < 96 ? len : 96};
+      names += plan[i+1].size;
+    }
+    if (names > limit - total) return 0;
+    if (length < total + names) return request_batch(plan, count, length - total, extra);
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!plan[i+1].size) continue;
+      const auto sel = text(bytes + total, plan[i+1].size);
+      total += plan[i+1].size;
+      if (sel.empty()) continue;
+      rows[i].selector = sel.data();
+      rows[i].length = uint32_t(sel.size());
+    }
+    const auto classes = class_methods(rows, count, caller, info, bytes, slots, bytes + total, length - total,
+                                       limit - total, extra);
+    return extra ? classes : total + classes;
+  }
+};
+
+}  // namespace hex::decompiler::ir

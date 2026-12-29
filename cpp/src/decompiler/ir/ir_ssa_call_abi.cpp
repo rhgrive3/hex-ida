@@ -1,4 +1,5 @@
 #include "decompiler/ir/ir_ssa_call_abi.hpp"
+#include <hex_core/hex_core.hpp>
 
 namespace hex::decompiler::ir {
 
@@ -2012,6 +2013,34 @@ DarwinSlotResult resolve_darwin_variadic_slot(const SsaFunction& fn, uint32_t ca
                                                  scratch.walk, scratch.clean_walk);
 }
 
+// REG-DARWIN-PRINTF-SLOTS (test_verified_darwin_printf_slots): a verified
+// literal format proves the consumed arguments even if the caller saved a
+// register at SP+16. A plain variadic declaration cannot exclude a third
+// conversion. Require the exact %s,%s or %s,%d layout of the format proof.
+bool verified_darwin_printf_slots(const hex::abi::CallPrototype& proto, const SsaCallSite& site) {
+  using Kind = hex::decomp::ir::CallArgBindingKind;
+  using Class = hex::abi::AbiClass;
+  const auto& abi = site.abi;
+  if (!proto.library_proto || proto.name_only || proto.caller_inferred || proto.callee_inferred ||
+      !proto.variadic || proto.fixed_param_count != 1 || !proto.args || proto.arg_count != 3u ||
+      !proto.has_return || abi.arg_count != 3u || abi.gp_arg_mask != 1u || abi.fp_arg_mask ||
+      abi.stack_arg_bytes != 16u || abi.uses_x8_sret || abi.ret.partial ||
+      abi.ret.kind != hex::decomp::ir::CallReturnKind::GPR1 || !abi.ret.is_signed ||
+      abi.ret.bits != 32u || abi.gp_ret_mask != 1u || abi.fp_ret_mask) return false;
+  for (uint32_t i = 0; i < 3u; ++i) {
+    const auto& arg = abi.args[i];
+    if (arg.param_index != static_cast<int32_t>(i) || arg.is_aggregate ||
+        arg.is_variadic_anonymous != (i != 0u)) return false;
+    if (i == 0u ? arg.kind != Kind::REG :
+        (arg.kind != Kind::STACK || arg.stack_offset != (i - 1u) * 8u)) return false;
+    if (i == 2u && arg.abi_class == Class::INTEGER && arg.is_signed &&
+        arg.bits == 32u && arg.bytes == 4u) continue;
+    if (arg.abi_class != Class::POINTER || arg.bits != 64u || arg.bytes != 8u ||
+        !proto.args[i].type_name || hex::StringView(proto.args[i].type_name) != "const char *") return false;
+  }
+  return true;
+}
+
 uint32_t resolve_stack_arg_value(const SsaFunction& fn, uint32_t call_id, uint32_t snap_sp,
                                  uint32_t stack_offset, uint32_t expected_bytes,
                                  CallAbiScratch& scratch, bool allow_narrow_scalar = false,
@@ -2687,7 +2716,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                                      const SsaCallProtoLookup* lookup, hex::Arena& out_arena,
                                      SsaCallAbiTable* out, SsaCallAbiWorkStats* work,
                                      bool plan_guard_copy, const ErrorTransfer* transfer,
-                                     const Arm64CalleeReads* callee_reads, uint32_t callee_reads_count) {
+                                     const Arm64CalleeReads* callee_reads, uint32_t callee_reads_count,
+                                     bool display_accessors) {
   if (!out) return HEX_ERR_INVALID_ARG;
   if (work) *work = SsaCallAbiWorkStats{};
   // #10016, test_reuse_call_table_for_leaf. Clear all per-function
@@ -3131,7 +3161,29 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
 
     hex::abi::CallPrototype proto{};
     const bool resolved = lookup && lookup->resolve && lookup->resolve(lookup->user, s.target, i, &proto);
-    const bool have = resolved && proto.has_args;
+    // REG-ARM64-ACCESSOR (test_accessor_contract): stale X1 = 9 is
+    // not an argument to the tagged getter. Only ordinary direct calls,
+    // without a conflicting declaration or transfer convention.
+    hex::abi::TypeDesc word{};
+    if (display_accessors && ins.op == OP_CALL && s.target && s.target != fn.base_addr) {
+      if (resolved) {
+        s.word_accessor = proto.word_accessor && proto.callee_inferred;
+      } else if (const auto* r = find_callee_reads(callee_reads, callee_reads_count, s.target);
+                 r && r->word_accessor) {
+        word.type_name = "uint64_t";
+        word.bits = 64u;
+        word.alignment = word.bytes = 8u;
+        word.is_signed = hex::abi::TriBool::FALSE_VAL;
+        proto = {};
+        proto.has_args = proto.has_return = true;
+        proto.args = &word;
+        proto.arg_count = 1u;
+        proto.fixed_param_count = -1;
+        proto.ret = word;
+        s.word_accessor = true;
+      }
+    }
+    const bool have = (resolved || s.word_accessor) && proto.has_args;
     if (!have) {
       // Guard (PR #10016 review thread 4838360598, regression
       // test_ir_decompile_native test_return_only_fp_prototype): `double
@@ -3605,7 +3657,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     s.has_proto = true;
     s.library_proto = proto.library_proto;
     s.proto_inferred = proto.caller_inferred;
-    s.callee_inferred = proto.callee_inferred;
+    s.callee_inferred = proto.callee_inferred && !s.word_accessor;
     s.leaf_gp_defined = proto.leaf_gp_defined;
     s.ret_declared = proto.has_return;
     hex::decomp::ir::materialize_call_abi(variant, s.target, proto, s.abi);
@@ -3631,6 +3683,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
 
     // Return-only declarations already took the partial path above.
     s.arg_count = s.abi.arg_count;
+    const bool printf_slots = !plan_guard_copy && ins.op == OP_CALL &&
+        variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 && verified_darwin_printf_slots(proto, s);
     for (uint32_t a = 0u; a < s.arg_count; ++a) {
       const hex::decomp::ir::IrCallArgBinding& b = s.abi.args[a];
       using Kind = hex::decomp::ir::CallArgBindingKind;
@@ -3646,10 +3700,18 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                                           : 0u;
         const bool allow_narrow_scalar =
             (scalar_bytes == 1u || scalar_bytes == 2u || scalar_bytes == 4u);
-        const uint32_t sv =
+        uint32_t sv =
             snap ? resolve_stack_arg_value(fn, i, snap->sp, b.stack_offset, expected_bytes, scratch,
                                            allow_narrow_scalar, scalar_bytes)
                  : kNoVal;
+        // STP X8,X1,[SP] stores all eight bytes. The Darwin little-endian
+        // %d consumes the low word. Require the full slot to reach this
+        // call unchanged and a GP source. The C backend narrows it to int.
+        if (printf_slots && snap && a == 2u && expected_bytes == 4u && sv == kNoVal) {
+          const uint32_t wide = resolve_stack_arg_value(fn, i, snap->sp, b.stack_offset, 8u, scratch);
+          if (wide < fn.num_insts && fn.insts[wide].reg_class == REG_CLASS_GP && fn.insts[wide].width == 64u)
+            sv = wide;
+        }
         s.arg_piece_value_ids[a][0] = sv;
         s.arg_value_ids[a] = sv;
         s.abi.args[a].ir_value_id = sv;
@@ -3689,7 +3751,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         bool explicit_tail = false;
         for (uint32_t a = 0u; a < s.abi.arg_count; ++a)
           if (s.abi.args[a].is_variadic_anonymous) explicit_tail = true;
-        s.variadic_extent_unknown = !explicit_tail || adjacent_store;
+        s.variadic_extent_unknown = !explicit_tail || (adjacent_store && !printf_slots);
         if (s.variadic_extent_unknown) partial = true;
       } else {
         for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r) {
