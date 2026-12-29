@@ -1144,6 +1144,7 @@ export function analysisStateText(app) {
 
 export function buildMissionSection(app, router, { signal = null } = {}) {
   const wrap = h('div', 'ui-quickstart-section ui-mission');
+  const state = h('p', 'ui-mission-analysis', '');
   let shownState = '';
   const render = () => {
     const steps = missionSteps(app);
@@ -1157,7 +1158,7 @@ export function buildMissionSection(app, router, { signal = null } = {}) {
     }
     const doneCount = steps.filter((x) => x.done).length;
     const heading = h('h3', 'ui-quickstart-heading', text(`調べ方の手順 ${doneCount} / ${steps.length}`, `Guide: step ${doneCount} / ${steps.length}`));
-    const state = h('p', 'ui-mission-analysis', shownState = analysisStateText(app));
+    state.textContent = shownState = analysisStateText(app);
     const list = h('ul', 'ui-mission-steps');
     const next = steps.find((x) => !x.done) || null;
     const fn = missionFunction(app);
@@ -1205,9 +1206,19 @@ export function buildMissionSection(app, router, { signal = null } = {}) {
   };
   bindNotesSub();
   const unsubBookmarks = app?.bookmarks?.subscribe?.(refresh) || null;
-  // The model is new on every progress tick; its one line is not.
+  // REG-MISSION-STATUS-PRESERVE (tests/mission.test.mjs, #10201): autoAnalysisStatus
+  // transitions (e.g. running -> done) only change the one-line status text;
+  // rebuilding the whole section detached the active mission button mid-tap.
   const unsubAnalysis = app?.store?.subscribe?.((_state, patch) => {
-    if (patch && 'autoAnalysisStatus' in patch && analysisStateText(app) !== shownState) refresh();
+    if (!patch || !('autoAnalysisStatus' in patch)) return;
+    const nextState = analysisStateText(app);
+    if (nextState === shownState || cleaned) return;
+    if (!wrap.isConnected) {
+      if (mounted || wrap.dataset?.mounted) cleanup();
+      return;
+    }
+    markMounted();
+    state.textContent = shownState = nextState;
   }) || null;
   const onNotesAttached = () => {
     if (cleaned) return;

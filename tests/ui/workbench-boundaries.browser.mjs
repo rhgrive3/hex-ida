@@ -699,9 +699,14 @@ try {
     const changeWidth = async (width, expectedHeight) => {
       await page.setViewportSize({width, height:494});
       await page.waitForFunction(h => window.__app.viewer.rowH === h, expectedHeight);
-      assert.equal(await page.locator('#viewport .row').first().evaluate(row => row.getBoundingClientRect().height), expectedHeight);
+      // REG-VIEWER-RESIZE-PAINT: measure() updates viewer.rowH synchronously
+      // and schedules the pool repaint on rAF. Wait for resize debounce and
+      // frame paint before reading the painted row's bounding rect (which can
+      // still be display:none / height 0 immediately after narrowing->widening
+      // from a scrolled-to-end 44px viewport).
       await settle(page);
       await page.waitForFunction(() => window.__app._resizeTimer === null && !window.__app.viewer.frame);
+      assert.equal(await page.locator('#viewport .row').first().evaluate(row => row.getBoundingClientRect().height), expectedHeight);
     };
     const position = () => page.evaluate(() => {
       const v = window.__app.viewer;

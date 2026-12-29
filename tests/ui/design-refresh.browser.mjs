@@ -1112,10 +1112,10 @@ if (!pw) {
         try {
           await go(`/function/${fn}/pseudocode`);
           const banner = page.locator('.goal-candidate-summary');
-          assert.equal(await banner.locator('.goal-summary-verdict').innerText(), '候補あり');
+          assert.equal(await banner.locator('.goal-summary-verdict').innerText(), '候補あり・判定不明');
           const message = await banner.innerText();
           assert.doesNotMatch(message, /sum_to から/);
-          assert.equal(message.split('候補あり').length - 1, 1);
+          assert.equal(message.split('候補あり・判定不明').length - 1, 1);
         } finally {
           await page.evaluate(() => { window.__app.lastGoalContext = null; });
         }
