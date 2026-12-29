@@ -182,7 +182,10 @@ test('candidate sheet separates field evidence from navigable function candidate
     { addr:0x70n, reasons:[{ code:'unknown-evidence' }] },
   ]);
   await sheet.getByText('Ranked function candidates', { exact:true }).waitFor();
-  assert.equal(await sheet.locator('.tappable').filter({ hasText: '0x000' }).visible().count(), 4);
+  // REG-HEADLINE-FIRST: the four direct leads, and before them the headline,
+  // which the ranking did not contain.
+  assert.equal(await sheet.locator('.tappable').filter({ hasText: '0x000' }).visible().count(), 5);
+  assert.match(await sheet.locator('.tappable').filter({ hasText: '0x000' }).first().innerText(), /sub_80[\s\S]*Same function as the answer above/);
   assert.equal(await sheet.locator('details.auto-secondary .tappable').count(), 3);
   assert.match(await sheet.innerText(), /Function candidate/);
   assert.doesNotMatch(await sheet.innerText(), /Strongest answer|Display::render/);
@@ -288,6 +291,41 @@ test('candidate sheet separates field evidence from navigable function candidate
     [{addr:0x20n,reasons:[owner]}]);
   await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
   assert.match(await sheet.locator('li.tappable').first().innerText(), /Unverified Display::render/);
+
+  // REG-HEADLINE-FIRST: the headline and the first row name the same function,
+  // whether the list ranked it lower, folded it, or did not contain it.
+  const scored = [{addr:0x30n,score:40,reasons:[{code:'calls-match'}]}, {addr:0x40n,score:35,reasons:[{code:'calls-match'}]}];
+  const listed = n => sheet.locator('.tappable').filter({ hasText: '0x000' }).nth(n).innerText();
+  const firstRow = () => listed(0);
+  sheet = await show({kind:'function', verdict:'ambiguous', top:{addr:0x40n}}, scored);
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  assert.match(await sheet.locator('.answer-summary .fn-name').innerText(), /sub_40/);
+  assert.match(await firstRow(), /sub_40[\s\S]*Same function as the answer above/);
+  assert.match(await listed(1), /#2 sub_30/);
+  assert.equal(await sheet.getByText(/sub_40/).count(), 2, 'the headline and one row');
+  sheet = await show({kind:'location', verdict:'likely', top:{kind:'location', offset:8n, functions:[{addr:0x50n}]}}, scored);
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  assert.match(await firstRow(), /#1 sub_50[\s\S]*Uses the memory location above/);
+  assert.doesNotMatch(await firstRow(), /Likely/, 'the verdict is about the place, not the function');
+  assert.match(await sheet.locator('.inv-candidate-count').innerText(), /3 shown \/ 3 listed/);
+  sheet = await show({kind:'location', verdict:'likely', top:{kind:'location', offset:8n, functions:[{addr:0x20n}]}},
+    [...scored, {addr:0x20n,reasons:[owner]}]);
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  assert.match(await firstRow(), /Unverified Display::render/);
+  assert.match(await listed(1), /#1 sub_30/);
+
+  // REG-MATCH-VISIBLE: the word that made a long name match stays readable.
+  const { clipAround } = await import('../../js/format.js');
+  const lambda = 'Function::LF::LayerEventCard141::visit::lambda::PROG_clearUpperLevel::operator()';
+  sheet = await show(null, [{addr:0x30n,reasons:[{code:'class-owner',detail:{name:lambda,owner:lambda,term:'level'}}]}]);
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  assert.match(await listed(0), /clearUpperLevel/);
+  for (const [value, word] of [[lambda, 'level'], [lambda, 'absent'], [lambda, ''], ['Level' + 'x'.repeat(60), 'level'], ['x'.repeat(60) + 'level', 'level']]) {
+    const cut = clipAround(value, 36, word);
+    assert.ok(cut.length <= 36 && cut.includes('…'), cut);
+    if (value.toLowerCase().includes(word)) assert.ok(cut.toLowerCase().includes(word), cut);
+  }
+  assert.equal(clipAround(lambda, 36), lambda.slice(0, 35) + '…');
 
   // REG-GOAL-CURSOR: continuing a manual goal opened with a partial
   // automatic index must keep its WASM cursor. Later goals reuse the result.

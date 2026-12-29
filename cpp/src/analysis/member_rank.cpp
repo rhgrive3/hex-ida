@@ -119,8 +119,21 @@ struct Label {
   // REG-MEMBER-COMPOUND (tests/member-label-rank.test.mjs): Japanese is written
   // without spaces, so the bytes of "life" also occur in "rifle" and those of
   // "mana" in "manners". Blank such words before looking for a quantity.
+  // REG-MEMBER-TECH-LEVEL (same file): two ASCII words such as "low level" are
+  // matched as tokens, and only they stop counting. "low_level_alloc.cc" and
+  // "prev->levels" are not the level of anything in a game.
   void hide(const Term& t) {
-    if (t.text[0] < 0x80) return;
+    if (t.text[0] < 0x80) {
+      U space = 0, kept = 0;
+      while (space < t.length && t.text[space] != ' ') ++space;
+      if (space == t.length) return;
+      for (U i = 0; i < token_count; ++i) {
+        if (i + 1 < token_count && token_is(i, t.text, space) && token_is(i + 1, t.text + space + 1, t.length - space - 1)) { ++i; continue; }
+        tokens[kept++] = tokens[i];
+      }
+      token_count = kept;
+      return;
+    }
     for (U at; (at = find_bytes(text, length, t.text, t.length)) < length;) for (U k = 0; k < t.length; ++k) text[at + k] = ' ';
   }
   bool token_is(U i, const uint8_t* word, U n) const {

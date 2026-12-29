@@ -1480,7 +1480,7 @@ function runInvestigation(app, query) {
 const PURPOSE_GROUPS = [
   { id: 'battle', label: ['戦闘', 'Battle'], ids: ['hp', 'attack', 'damage', 'cooldown', 'speed'] },
   { id: 'goods', label: ['お金とアイテム', 'Money and items'], ids: ['money', 'battle-money', 'item', 'purchase'] },
-  { id: 'other', label: ['記録と広告', 'Records and ads'], ids: ['score', 'medal', 'ads'] },
+  { id: 'other', label: ['成長・記録と広告', 'Progress, records and ads'], ids: ['level', 'score', 'medal', 'ads'] },
 ];
 
 export function renderInvestigate(app, router, route = null, routeContext = {}) {
@@ -1539,6 +1539,7 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
     { id: 'money', label: text(...GOAL_BUTTON_LABELS.money), query: text('所持金・コインを増減する処理', 'where money or coins are changed') },
     { id: 'battle-money', label: text('戦闘中のお金', 'Battle funds'), query: text('戦闘中のお金を増減する処理', 'where battle funds are changed') },
     { id: 'item', label: text(...GOAL_BUTTON_LABELS.item), query: text('アイテム・所持品を増減する処理', 'where inventory items are changed') },
+    { id: 'level', label: text(...GOAL_BUTTON_LABELS.level), query: text('レベル・経験値を書き換える処理', 'where level or experience is written') },
     { id: 'score', label: text('スコア', 'Score'), query: text('スコアが増える処理', 'where score increases') },
     { id: 'medal', label: text('メダル', 'Medals'), query: text('メダルの所持数が増える処理', 'where the medal count increases') },
     { id: 'ads', label: text(...GOAL_BUTTON_LABELS.ads), query: text('広告表示を判定する処理', 'where ad display is checked') },

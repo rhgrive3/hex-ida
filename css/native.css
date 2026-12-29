@@ -752,6 +752,9 @@ html.ai-docked .nt-ins-facts { display: none; }
 .app .ui-goal-suggestions > .ui-suggestion::before { content: ""; position: absolute; top: 0; left: 14px; right: 14px; height: 1px; background: var(--nt-hair); }
 .app .ui-goal-suggestions > .ui-suggestion:first-child::before, .app .ui-purpose-presets > .ui-suggestion:nth-child(2)::before { content: none; }
 .app .ui-goal-suggestions > .ui-suggestion::after { display: none; }
+/* REG-CONTROL-LANGUAGE (tests/ui/workbench-columns.browser.mjs): 13 purposes
+   leave one over in 2, 3 and 4 columns. The last one takes the whole row. */
+.app .ui-purpose-presets > .ui-purpose-chip:nth-child(13) { grid-column: 1 / -1; }
 .app .ui-goal-suggestions > .ui-suggestion:active { background: var(--nt-fill-2); }
 .app .ui-investigate-hero .ui-section-heading { padding: 14px 2px 8px; }
 .app .ui-mission .ui-quickstart-heading { margin: 0; padding: 0 2px 8px; font: 700 13px var(--ui-sans); color: var(--nt-label); }

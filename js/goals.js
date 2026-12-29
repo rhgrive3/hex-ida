@@ -944,6 +944,7 @@ export const GOAL_BUTTON_LABELS = {
   item: ['アイテム・所持品', 'Items / inventory'],
   ads: ['広告', 'Ads'],
   purchase: ['アプリ内購入', 'In-app purchases'],
+  level: ['レベル・経験値', 'Level / EXP'],
   cooldown: ['クールダウン', 'Cooldown'],
   speed: ['移動速度', 'Movement speed'],
 };
