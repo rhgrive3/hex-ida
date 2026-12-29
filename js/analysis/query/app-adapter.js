@@ -1399,7 +1399,7 @@ export async function programXrefRows(app, program, address, cap, signal, autoWa
       methodRows.push({ kind:'objc-method', site, target:address, name:method.raw.name });
     }
   }
-  const through = objectReferences(app, program, pointers?.objects);
+  const through = objectReferences(app, program, pointers?.objects, Math.max(cap, OBJECT_REFERENCE_LIMIT));
   const rows = [
     ...methodRows,
     ...through.rows,
@@ -1424,14 +1424,24 @@ export async function programXrefRows(app, program, address, cap, signal, autoWa
  * that one proven pointer, and one linker stub, to the instruction.
  */
 const OBJECT_REFERENCE_LIMIT = 5000;
-function objectReferences(app, program, objects) {
-  const cap = OBJECT_REFERENCE_LIMIT;
+function objectReferences(app, program, objects, cap) {
+  // REG-DATA-XREF-PAGE (macho-data-xref-text): grow the window on later
+  // pages. Keep its lowest sites across *all* objects, since stub order
+  // need not match caller order. Batch pruning bounds temporary storage.
   const rows = [], seen = new Set();
   let queryLimited = false;
+  const trim = () => {
+    if (rows.length <= cap) return;
+    queryLimited = true;
+    rows.sort((a, b) => a.site < b.site ? -1 : a.site > b.site ? 1 : 0);
+    for (let i = cap; i < rows.length; ++i) seen.delete(rows[i].site);
+    rows.length = cap;
+  };
   const add = (kind, item, object) => {
-    if (seen.has(item.site) || rows.length >= cap) { queryLimited ||= !seen.has(item.site); return; }
+    if (seen.has(item.site)) return;
     seen.add(item.site);
     rows.push({ kind, site:item.site, target:object.address, ...(kind === 'call' ? { caller:item.caller ?? null } : { refKind:item.kind ?? null }), via:object.role });
+    if (rows.length >= cap * 2) trim();
   };
   const stubs = app.store?.get?.('regions')?.find?.(region => region?.section === '__objc_stubs');
   const inStubs = va => stubs && va >= BigInt(stubs.vmAddr) && va < BigInt(stubs.vmAddr) + BigInt(stubs.size);
@@ -1455,6 +1465,7 @@ function objectReferences(app, program, objects) {
       else add('reference', ref, object);
     }
   }
+  trim();
   return { rows, queryLimited };
 }
 

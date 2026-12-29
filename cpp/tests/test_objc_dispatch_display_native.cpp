@@ -202,8 +202,20 @@ void contradicted_guesses() {
   assert(hex_engine_user_ctx_set_flags(1u << 16, nullptr, 0) == HEX_OK);
   const auto key = emit("-[Bag at:]", {0xa9be7bfd, 0x6f00e400, 0x3d8007e0, 0x9400003d, 0xa8c27bfd, 0xd65f03c0});
   assert(key.find("[self objectForKey:__unknown_gp]") != std::string::npos);
+  // REG-OBJC-STACK-VECTOR: storing a zero to the frame does not kill
+  // Q0. Neither a familiar selector nor a fresh X2 proves the register bank.
+  for (const auto* sel : {"objectForKey:", "setPosition:"}) {
+    hex_engine_user_ctx_reset();
+    const auto symbol = std::string("_objc_msgSend$") + sel;
+    bind(0x4100, symbol.c_str(), 0);
+    const auto ambiguous = emit("-[Bag seven]", {0xa9be7bfd, 0x6f00e400, 0x3d8007e0, 0xd28000e2, 0x9400003c, 0xa8c27bfd, 0xd65f03c0});
+    assert(ambiguous.find(std::string("[self ") + sel + "__unknown_gp]") != std::string::npos);
+    assert(ambiguous.find(":7]") == std::string::npos);
+    assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  }
+  // A known three-GP prototype resolves the same ambiguity.
   hex_engine_user_ctx_reset();
-  bind(0x4100, "_objc_msgSend$objectForKey:", 0);
+  bind(0x4100, "_objc_msgSend$objectForKey:", 3, 0);
   const auto seven = emit("-[Bag seven]", {0xa9be7bfd, 0x6f00e400, 0x3d8007e0, 0xd28000e2, 0x9400003c, 0xa8c27bfd, 0xd65f03c0});
   assert(seven.find("[self objectForKey:7]") != std::string::npos);
   // mov x2,#7 can be stale beside a value in D0 or in an unread Q0.

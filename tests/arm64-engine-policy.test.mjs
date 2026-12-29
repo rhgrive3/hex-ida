@@ -162,7 +162,11 @@ test('REG-ARM64-ENGINE-ONLY: C++ receiver evidence does not select the JavaScrip
     analyzeFunction:async () => ({ model, startAddress:base, completeness:{ complete:true } }) }));
   const before = getFallbackCounts()['decompile_result:js'] || 0;
   const shown = await api.decompile(await api.snapshot(), base, { globalDataDisplay:true });
-  assert.match(shown.value.pseudocode, /return this\[2\]|return \*/);
+  // REG-ARM64-CXX-DISPLAY: Player* needs the 32-bit element cast so
+  // index 2 still denotes the original LDR W0 at byte offset 8.
+  assert.equal(shown.value.wasmAccelerated, true);
+  assert.match(shown.value.pseudocode, /Player\s*\*\s*this\b/);
+  assert.match(shown.value.pseudocode, /return \(\(uint32_t\*\)this\)\[2\] \/\* at this->field_0x8 \*\/;/);
   assert.equal(getFallbackCounts()['decompile_result:js'] || 0, before);
   const unit = await api.translationUnit(await api.snapshot(), [base], {});
   assert.match(unit.value.source, /return/);

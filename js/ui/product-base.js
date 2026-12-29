@@ -3887,12 +3887,16 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   // mirrors this tab. Keep its route and the original C clipboard unchanged.
   const labelReadingMode = (enabled, copyButton) => {
     const pseudoTab = tabbar.querySelector('#ui-function-panel-pseudocode-tab');
-    // Preserve the patch badge that shares the tab with its text.
-    const title = enabled ? text('疑似JS', 'Pseudo-JS') : text('疑似C', 'Pseudo-C');
-    if (pseudoTab.firstChild?.nodeType === 3) pseudoTab.firstChild.textContent = title;
-    else pseudoTab.textContent = title;
-    pseudoTab.title = text('表示形式とコピー', 'Display format and copy');
-    pseudoTab.setAttribute('aria-haspopup', 'menu');
+    // REG-READING-TAB (ux-review-54-candidate-summary): the body and
+    // copy action also work in hosts without the full tab strip.
+    if (pseudoTab) {
+      // Preserve the patch badge that shares the tab with its text.
+      const title = enabled ? text('疑似JS', 'Pseudo-JS') : text('疑似C', 'Pseudo-C');
+      if (pseudoTab.firstChild?.nodeType === 3) pseudoTab.firstChild.textContent = title;
+      else pseudoTab.textContent = title;
+      pseudoTab.title = text('表示形式とコピー', 'Display format and copy');
+      pseudoTab.setAttribute('aria-haspopup', 'menu');
+    }
     const label = copyButton.querySelector('span') || copyButton;
     label.textContent = enabled ? text('Cをコピー', 'Copy C') : text('コピー', 'Copy');
   };

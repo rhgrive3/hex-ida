@@ -1234,10 +1234,12 @@ test('REG-ARM64-TINY-DISPLAY: native decoder rejects reserved shifts and logical
   }
 });
 
-test('REG-ARM64-PREFIX: a capped model cannot certify a complete function', () => {
-  const {model,opts} = makeArm64Fixture([{mn:'nop',word:0xd503201f}]);
-  const out = decompile({...model,truncated:true},{...opts,globalDataDisplay:true,autoWasm:true});
-  assert.equal(out.partial,true);
-  assert.equal(out.completeness,'partial');
-  assert.ok(out.warnings.includes('truncated-input'));
-});
+for (const arch of ['arm64', 'arm64e', 'arm64_32', 'aarch64']) {
+  test(`REG-ARM64-PREFIX: a capped ${arch} model cannot certify a complete function`, () => {
+    const {model,opts} = makeArm64Fixture([{mn:'nop',word:0xd503201f}], {arch});
+    const out = decompile({...model,truncated:true},{...opts,globalDataDisplay:true,autoWasm:true});
+    assert.equal(out.partial,true);
+    assert.equal(out.completeness,'partial');
+    assert.ok(out.warnings.includes('truncated-input'));
+  });
+}

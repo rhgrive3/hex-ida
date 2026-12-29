@@ -185,3 +185,30 @@ test('REG-DATA-XREF-TEXT: plain pointers of older rebase opcodes are no proof of
   const slots = await openMachOSlots(new Blob([file]));
   assert.deepEqual(await slots.dataReferencesTo(odd, 10), { sites:[], complete:false });
 });
+
+test('REG-DATA-XREF-PAGE: a later stub with earlier sites does not displace page one on continuation', async () => {
+  const stub = 0x3000n, slot = 0x9100n;
+  const app = {
+    symbols:{ functionStartAt:site => site },
+    store:{ get:key => key === 'regions' ? [{ section:'__objc_stubs', vmAddr:stub, size:64n }] : null },
+    backend:{ dataReferencesTo:async () => ({ sites:[], objects:[{ address:slot, role:'selector' }] }) },
+  };
+  const program = {
+    refSitesTo:a => a === slot ? [{ site:stub }, { site:stub + 32n }] : [],
+    callSitesTo:(a, limit) => {
+      if (a === stub + 32n) return [{ site:0x1000n }];
+      if (a !== stub) return [];
+      const calls = Array.from({ length:Math.min(5001, limit) }, (_, i) => ({ site:0x4000n + 4n * BigInt(i) }));
+      calls.queryLimited = limit < 5001;
+      return calls;
+    },
+  };
+  const first = await programXrefRows(app, program, 0x7000n, 5000);
+  const last = await programXrefRows(app, program, 0x7000n, 5002);
+  assert.equal(first.queryLimited, true);
+  assert.equal(first.rows[0].site, 0x1000n);
+  assert.deepEqual(first.rows, last.rows.slice(0, 5000));
+  assert.deepEqual(last.rows.slice(5000).map(r => r.site), [0x4000n + 4999n * 4n, 0x4000n + 5000n * 4n]);
+  assert.equal(last.queryLimited, false);
+  assert.equal(last.complete, true);
+});

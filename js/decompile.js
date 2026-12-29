@@ -730,7 +730,7 @@ function tryWasmDecompile(model, opts) {
   const lossReasons = Array.isArray(wasmRes.lossReasons) ? wasmRes.lossReasons.slice() : [];
   // REG-ARM64-PREFIX (wasm-first-migration.test.mjs): after 6,000
   // instructions even a missing ADD/RET suffix can look like an empty body.
-  const capped = arch === 'arm64' && model.truncated === true;
+  const capped = isArm64 && model.truncated === true;
   if (capped) lossReasons.unshift('truncated-input');
   const partial = capped || Boolean(wasmRes.partial);
   const completeness = capped ? 'partial' : wasmRes.completeness || (partial ? 'partial' : 'complete');
