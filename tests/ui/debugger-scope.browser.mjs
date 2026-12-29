@@ -132,6 +132,14 @@ try {
   assert.equal(await step.isDisabled(), true);
   await debuggerSheet.locator('.sheet-done').click();
 
+  // REG-DEBUGGER-ROUTE-WITHOUT-TARGET: Advanced is a file-level screen.
+  // It must offer an explicit selection, not launch the stale hidden listing.
+  await page.evaluate(() => window.__hexUi.router.navigate('/advanced'));
+  await page.getByRole('button', { name:/解析ツール.*パッチ/ }).click();
+  await page.locator('.nt-tools').getByRole('button', { name:/デバッガ（ステップ実行）/ }).click();
+  assert.equal(await page.locator('.sheet-debugger').count(), 0);
+  assert.equal(await page.evaluate(() => window.__hexUi.router.current.fullPath), '/explorer/functions');
+
   await page.evaluate(async () => {
     const { SymbolIndex, SYM_STUB } = await import('/js/symbols.js');
     const { showLinkage } = await import('/js/tools-base.js');

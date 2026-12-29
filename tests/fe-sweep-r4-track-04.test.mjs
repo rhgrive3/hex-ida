@@ -5,7 +5,7 @@ import { showPinned, showAccuracyNotes, showFunctionReport } from '../js/panels-
 import { showGlobals, showLinkage, showIl2cpp, showTypes as showArmTypes } from '../js/tools-base.js';
 import { showTools, showTypes, showStructRecover, parseDebuggerArgument } from '../js/tools.js';
 import { closeAllSheets } from '../js/ui.js';
-import { sectionIndexRow, openProductSection } from '../js/ui/product-base.js';
+import { sectionIndexRow, openProductSection, explorerSectionRow } from '../js/ui/product-base.js';
 import { setLang } from '../js/i18n.js';
 import { showSections } from '../js/ui/panels/file.js';
 import { App } from '../js/app.js';
@@ -456,6 +456,24 @@ describe('Selected language in Advanced tool sheets', () => {
 });
 
 describe('Explorer section sizes', () => {
+  it('opens the empty-section explanation once without entering Code; mapped rows still navigate once', () => {
+    env = installMiniDom('en');
+    const paths = [];
+    const router = { navigate(path) { paths.push(path); return true; } };
+    const app = { selectRegion: App.prototype.selectRegion };
+    for (const zerofill of [true, false]) {
+      const region = { id:'empty', name:'__bss', vmAddr:0x2000n, size:0n, declaredSize:128n, zerofill };
+      const row = explorerSectionRow(app, router, { region, name:region.name, addr:region.vmAddr, size:region.size });
+      row.click();
+      assert.equal(env.overlays.querySelectorAll('.dialog').length, 1);
+      assert.deepEqual(paths, []);
+      env.overlays.querySelector('.dialog').querySelector('button').click();
+    }
+    const region = { id:'text', name:'__text', vmAddr:0x3000n, size:8n, fileOffset:10n };
+    const selected = [];
+    explorerSectionRow({ selectRegion:r => selected.push(r) }, router, { region, name:region.name, addr:region.vmAddr, size:region.size }).click();
+    assert.deepEqual(selected, [region]); assert.deepEqual(paths, ['/code/12288']);
+  });
   it('separates VM and file bytes for zero-fill without changing navigation, truncated or unknown sizes', () => {
     env = installMiniDom('en');
     const item = { name:'__common', addr:0x1000n, size:0n, region:{ zerofill:true, declaredSize:481512n } };

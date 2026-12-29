@@ -119,13 +119,17 @@ export function fullName(name) {
   return isMangled(name) ? readableName(name) : name;
 }
 
-function analysisToolsFunctionAddr(app) {
+function analysisToolsFunctionAddr(app, { requireVisible = false } = {}) {
   // REG-DEBUGGER-VISIBLE-TARGET (workbench-columns.browser.mjs): a function
   // route can show B while the hidden assembly listing still selects A.
   const registry = globalThis.window?.__hexUi?.actions;
   const target = registry?.has?.('function.visible-target')
     ? registry.run('function.visible-target', app)
     : undefined;
+  // REG-DEBUGGER-ROUTE-WITHOUT-TARGET (debugger-scope.browser.mjs):
+  // Advanced has no displayed function. Its hidden listing may still name A
+  // after the user inspected B; never use it to choose what to step through.
+  if (requireVisible && registry?.has?.('function.visible-target')) return target ?? null;
   return target === undefined ? currentFunctionAddr(app) : target;
 }
 
@@ -194,7 +198,16 @@ export function showTools(app) {
   const functionRow = rowIn(perFunction);
   functionRow(pick('引数・戻り値・変数の型', 'Types & variables'), pick('使い方から推定した型の一覧。変数名は疑似Cで対象の変数を右クリックまたは長押しして変更できます。', 'Inferred types. To rename a variable, right-click or long-press its name in Pseudocode.'), withFn((a) => showTypes(app, a)));
   functionRow(pick('構造体を推定', 'Recover struct layout'), pick('メモリの読み書きから中身を推定', 'Rebuild fields from accesses such as [x0, #0x20].'), withFn((a) => showStructRecover(app, a)));
-  functionRow(pick('デバッガ（ステップ実行）', 'Step through (debugger)'), pick('1 命令ずつ実行して変化を確認', 'Run it in the browser and watch registers and memory.'), withFn((a) => base.showDebugger(app, a)));
+  const debuggerTarget = () => analysisToolsFunctionAddr(app, { requireVisible:true });
+  functionRow(pick('デバッガ（ステップ実行）', 'Step through (debugger)'), debuggerTarget() == null
+    ? pick('対象の関数を一覧から選択', 'Choose a function from the index first.')
+    : pick('1 命令ずつ実行して変化を確認', 'Run it in the browser and watch registers and memory.'), () => {
+    const target = debuggerTarget();
+    if (target != null) { base.showDebugger(app, target); return; }
+    const registry = globalThis.window?.__hexUi?.actions;
+    if (registry?.has?.('navigate.explorer')) registry.run('navigate.explorer');
+    toast(pick('関数を選び、「実行」タブからデバッガを開いてください。', 'Choose a function, then open the debugger from its Run tab.'));
+  });
   sheet.body.append(perFunction);
 
   const whole = list();
