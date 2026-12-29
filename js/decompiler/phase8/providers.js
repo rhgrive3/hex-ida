@@ -33,7 +33,7 @@
  * architecture or ABI module. That direction is the architecture boundary.
  */
 
-import { createPassDescriptor, createPassResult } from './contract.js';
+import { createPassDescriptor, createPassResult, passAborted } from './contract.js';
 
 export const PROVIDER_PASS = createPassDescriptor({
   id: 'phase8.providers',
@@ -336,16 +336,11 @@ export function runProviderPass(context = {}, budget = {}, area = null) {
     : (context.providers ?? REGISTERED_PROVIDERS);
   const view = providerView(analysis);
 
-  const abortedNow = () => {
-    try { return typeof budget.shouldAbort === 'function' && budget.shouldAbort() === true; }
-    catch { return true; }
-  };
-
   const hints = [];
   const failures = [];
   let budgetExhausted = false;
   for (const provider of [...enabled].sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))) {
-    if (abortedNow()) { budgetExhausted = true; break; }
+    if (passAborted(budget)) { budgetExhausted = true; break; }
     let produced = [];
     try {
       produced = provider.refine(view) ?? [];
@@ -361,7 +356,7 @@ export function runProviderPass(context = {}, budget = {}, area = null) {
     const maxFailures = Number.isSafeInteger(budget?.maxFailures) && budget.maxFailures > 0 ? budget.maxFailures : 256;
     let providerHints = 0;
     for (const raw of produced) {
-      if (abortedNow()) { budgetExhausted = true; break; }
+      if (passAborted(budget)) { budgetExhausted = true; break; }
       if (providerHints >= maxHintsPerProvider || hints.length >= maxTotalHints) { budgetExhausted = true; break; }
       let hint;
       try { hint = normalizeHint(raw, provider); }

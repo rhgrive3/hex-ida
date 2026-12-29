@@ -1,3 +1,6 @@
+import { defineOwn } from '../../plain-record.js';
+import { safeCount } from '../paging/count.js';
+
 const DEFAULT_ARRAY_LIMIT = 24;
 const DEFAULT_STRING_LIMIT = 6000;
 
@@ -16,17 +19,8 @@ function firstNonNull(sources, key) {
   return undefined;
 }
 
-function safeCount(value) {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
-}
-
 function safeCoverage(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1 ? value : null;
-}
-
-function defineOwn(target, key, value) {
-  Object.defineProperty(target, key, { value, enumerable: true, configurable: true, writable: true });
-  return target;
 }
 
 export function boundedProjection(value, { depth = 0, arrayLimit = DEFAULT_ARRAY_LIMIT, stringLimit = DEFAULT_STRING_LIMIT, objectLimit = 64 } = {}) {
@@ -122,12 +116,16 @@ export function projectSemanticFacts(result, meta = {}) {
   }, { ...meta, result });
 }
 
+function projectPathNodes(nodes) {
+  return nodes.slice(0, 32).map(node => boundedProjection(node, { arrayLimit: 8, stringLimit: 800, objectLimit: 32 }));
+}
+
 export function projectVerification(result, meta = {}) {
   const paths = arrayOf(result, ['causalPaths', 'paths']).slice(0, 8).map((path) => {
-    if (Array.isArray(path)) return path.slice(0, 32).map((node) => boundedProjection(node, { arrayLimit: 8, stringLimit: 800, objectLimit: 32 }));
+    if (Array.isArray(path)) return projectPathNodes(path);
     if (path && typeof path === 'object') {
       const out = boundedProjection(path, { arrayLimit: 24, stringLimit: 1200, objectLimit: 48 });
-      if (Array.isArray(path.nodes)) out.nodes = path.nodes.slice(0, 32).map((node) => boundedProjection(node, { arrayLimit: 8, stringLimit: 800, objectLimit: 32 }));
+      if (Array.isArray(path.nodes)) out.nodes = projectPathNodes(path.nodes);
       return out;
     }
     return path;

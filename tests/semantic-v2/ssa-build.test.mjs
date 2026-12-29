@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stableStringify } from '../../js/core/identity/index.js';
+import { createIndexMinHeap, createLexicalMinPriorityQueue } from '../../js/core/min-heap.js';
 import { createSemanticCfg } from '../../js/semantics/cfg/index.js';
 import { buildSemanticSsa } from '../../js/semantics/ssa/build.js';
 import {
@@ -88,6 +89,22 @@ function renamedUse(ssa, sourceEntityId) {
 }
 function definitionAt(ssa, variableKey, blockId, kind = null) {
   return getDefinitionsForVariable(ssa, variableKey).find((definition) => definition.blockId === blockId && (kind == null || definition.kind === kind)) ?? null;
+}
+
+// Scalar SSA orders block IDs lexically. MemorySSA and points-to order indices numerically.
+{
+  const blocks = createLexicalMinPriorityQueue(['2', '10', '2']);
+  const indices = createIndexMinHeap();
+  for (const i of [2, 10, 2, 0]) indices.push(i);
+  assert.equal(blocks.pop(), '10');
+  blocks.push('11');
+  assert.equal(blocks.size, 3);
+  assert.deepEqual([blocks.pop(), blocks.pop(), blocks.pop()], ['11', '2', '2']);
+  assert.equal(blocks.pop(), undefined);
+  assert.equal(indices.size, 4);
+  assert.deepEqual([indices.pop(), indices.pop(), indices.pop(), indices.pop()], [0, 2, 2, 10]);
+  assert.equal(indices.pop(), -1);
+  assert.equal(indices.size, 0);
 }
 
 // Linear definitions/uses, repeated writes, multiple opaque variables, use-def and def-use.

@@ -7,6 +7,7 @@
  * field のランキング核（pinpointField / narrowedPriorCount / byRecallLane / bestVerdict）は
  * js/pinpoint/rank-core.js へ単一化済みのため、ここには含めない。
  */
+import { utf8ByteLength } from '../core/utf8.js';
 import { autoVerificationAllowed } from '../analysis/auto-control-wasm.js';
 import { wasmVerifyCandidate } from '../analysis/auto-verify-wasm.js';
 import { decodeArm64Behavior } from '../analysis/wasm-behavior-classifier.js';
@@ -49,25 +50,6 @@ function getCachedStringsByFunction(program, strings) {
 const MAX_CANDIDATES = 400;
 const VERIFY_ROUND = 4;
 const MAX_ROUNDS = 3;
-const UTF8_ENCODER = typeof TextEncoder === 'function' ? new TextEncoder() : null;
-
-function utf8ByteLength(text) {
-  if (typeof text !== 'string' || !text.length) return 0;
-  if (UTF8_ENCODER) return UTF8_ENCODER.encode(text).byteLength;
-  let bytes = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code < 0x80) bytes += 1;
-    else if (code < 0x800) bytes += 2;
-    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
-      const next = text.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; i++; }
-      else bytes += 3;
-    } else bytes += 3;
-  }
-  return bytes;
-}
-
 function resultLimit(value, fallback = 12) {
   if (value == null) return fallback;
   return Number.isSafeInteger(value) && value >= 0 ? value : fallback;

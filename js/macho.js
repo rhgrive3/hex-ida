@@ -113,6 +113,20 @@
     return Math.min(value, maximum);
   }
 
+  // Keep per-scan accounting separate. LSDA needs the exact count to
+  // publish only the completed prefix of a cancelled batch (#8816).
+  function unwindBudget(out, workLimit, options) {
+    const shouldCancel = typeof options.shouldCancel === 'function' ? options.shouldCancel : null;
+    let work = 0;
+    const chargeWork = () => {
+      if (work >= workLimit) { markTruncated(out, 'work-limit'); return false; }
+      work++;
+      if (shouldCancel && ((work & 63) === 1) && shouldCancel()) { markTruncated(out, 'cancelled'); return false; }
+      return true;
+    };
+    return { chargeWork, workUsed: () => work };
+  }
+
   // #8745/#8776: bound decoded-name materialization, not only input bytes.
   const STRING_DECODE_CHUNK = 8192;
   const SYMBOL_NAMES_MAX_BYTES = 48 * 1024 * 1024;
@@ -975,14 +989,7 @@
     if (!indexCount || indexOff + indexCount * 12 > buf.length) return out;
     const resultLimit = boundedExpansionBudget(options.maxResults, UNWIND_STARTS_MAX, UNWIND_STARTS_MAX);
     const workLimit = boundedExpansionBudget(options.maxWork, UNWIND_STARTS_MAX, UNWIND_STARTS_MAX);
-    const shouldCancel = typeof options.shouldCancel === 'function' ? options.shouldCancel : null;
-    let work = 0;
-    const chargeWork = () => {
-      if (work >= workLimit) { markTruncated(out, 'work-limit'); return false; }
-      work++;
-      if (shouldCancel && ((work & 63) === 1) && shouldCancel()) { markTruncated(out, 'cancelled'); return false; }
-      return true;
-    };
+    const { chargeWork } = unwindBudget(out, workLimit, options);
     if (resultLimit === 0) return markTruncated(out, 'result-limit');
     if (workLimit === 0) return markTruncated(out, 'work-limit');
 
@@ -1109,14 +1116,7 @@
     const base = BigInt(imageBase);
     const resultLimit = boundedExpansionBudget(options.maxResults, UNWIND_LSDA_MAX, UNWIND_LSDA_MAX);
     const workLimit = boundedExpansionBudget(options.maxWork, UNWIND_LSDA_MAX, UNWIND_LSDA_MAX);
-    const shouldCancel = typeof options.shouldCancel === 'function' ? options.shouldCancel : null;
-    let work = 0;
-    const chargeWork = () => {
-      if (work >= workLimit) { markTruncated(out, 'work-limit'); return false; }
-      work++;
-      if (shouldCancel && ((work & 63) === 1) && shouldCancel()) { markTruncated(out, 'cancelled'); return false; }
-      return true;
-    };
+    const { chargeWork, workUsed } = unwindBudget(out, workLimit, options);
     if (resultLimit === 0) return markTruncated(out, 'result-limit');
     if (workLimit === 0) return markTruncated(out, 'work-limit');
     /*
@@ -1142,13 +1142,13 @@
         // #8816: every pair consumes work, even if its table is null.
         for (let x=lsdaOff; x+8<=nextLsdaOff; x+=65536) {
           const block=buf.subarray(x,Math.min(x+65536,nextLsdaOff));
-          const batch=options.records(block,3,resultLimit-out.length,workLimit-work,0n,base);
-          const before=work;
+          const batch=options.records(block,3,resultLimit-out.length,workLimit-workUsed(),0n,base);
+          const before=workUsed();
           for (let k=0; k<batch.charged; ++k) if (!chargeWork()) break;
           if (out.truncated) {
             // A cancellation can stop within a decoded window. Replay the
             // accepted prefix through the same native operation.
-            const count=Math.max(0,work-before-1);
+            const count=Math.max(0,workUsed()-before-1);
             const prefix=options.records(block.subarray(0,count*8),3,resultLimit-out.length,count,0n,base);
             for (const pair of prefix.values) out.push({functionStart:base+(pair&0xffffffffn),lsda:base+(pair>>32n)});
             break;

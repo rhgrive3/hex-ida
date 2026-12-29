@@ -23,7 +23,7 @@ import { PROOF_REWRITE_PASS, runProofRewritePass, isPhase8RewritePlan } from './
 import { buildRewriteRegistry, passRewritePolicy, rewriteCoverage, REWRITE_REGISTRY_VERSION } from './rewrite-registry.js';
 export { preparePhase8RewritePlan, isPhase8RewritePlan } from './pass-validation.js';
 
-import { PHASE8_CONTRACT_VERSION, PASS_STAGES, createPassResult } from './contract.js';
+import { PHASE8_CONTRACT_VERSION, PASS_STAGES, createPassResult, transactionAborted } from './contract.js';
 import { bindAnalysisIdentityToIr, canonicalAnalysisIdentity } from './analysis-identity.js';
 import {
   IDENTITY_PASS,
@@ -362,13 +362,6 @@ function sourceKnowledge(ir) {
   });
 }
 
-function aborted(budget) {
-  try { return typeof budget?.shouldAbort === 'function' && budget.shouldAbort() === true; }
-  // A cancellation predicate that throws is treated as cancelled, never as
-  // permission to continue.
-  catch { return true; }
-}
-
 function clock() {
   return globalThis.performance?.now ? globalThis.performance.now() : Date.now();
 }
@@ -466,7 +459,7 @@ export function runPhase8Vertical(context = {}, budget = {}) {
   const externallyProvidedAnalysis = suppliedAnalysis != null;
   // A cancelled request needs no new facts. In particular, seeding can scan a
   // large function's values to discover provenance before the first pass runs.
-  if (!externallyProvidedAnalysis && aborted(budget)) {
+  if (!externallyProvidedAnalysis && transactionAborted(budget)) {
     const empty = createAnalysisState();
     return cancelledBeforeStart(empty, empty.snapshot());
   }
@@ -498,7 +491,7 @@ export function runPhase8Vertical(context = {}, budget = {}) {
   }
   const before = authoritative.snapshot();
 
-  if (aborted(budget)) return cancelledBeforeStart(authoritative, before);
+  if (transactionAborted(budget)) return cancelledBeforeStart(authoritative, before);
 
   let analysis;
   const forkPrivateAnalysis = () => {
@@ -663,7 +656,7 @@ export function runPhase8Vertical(context = {}, budget = {}) {
     stopReason: null,
   };
   ledger.publicationDigest = stableDigest({ ...ledger, publicationDigest: undefined });
-  if (aborted(budget) || (proofRewritePlan != null && !isPhase8RewritePlan(proofRewritePlan, context))
+  if (transactionAborted(budget) || (proofRewritePlan != null && !isPhase8RewritePlan(proofRewritePlan, context))
     || (regionErasurePlan != null && !isRegionErasurePlan(regionErasurePlan, context))) {
     return {
       ledger: withheldLedger('cancelled', 'cancelled-or-stale-before-publication', [], registryDigest, before),

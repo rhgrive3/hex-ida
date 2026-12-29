@@ -1,3 +1,4 @@
+import { mnemonicOrOpcode as mnemonicOf } from './common.js';
 import {
   createBitVectorValue,
   createMachineEffectBundle,
@@ -14,11 +15,6 @@ export const ARM64_BTYPE_REGISTER = createRegisterValue(ARM64_BTYPE_REGISTER_ID,
 const DIRECT_RESET = /^(?:b|bl|cbz|cbnz|tbz|tbnz|ret|retaa|retab|retaasppc[a-z0-9]*|retabsppc[a-z0-9]*|bc?\.(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|nv))$/;
 const INDIRECT_JUMP = new Set(['br','braa','brab','braaz','brabz']);
 const INDIRECT_CALL = new Set(['blr','blraa','blrab','blraaz','blrabz']);
-
-function mnemonicOf(decoded) {
-  const raw = typeof decoded?.mnemonic === 'string' ? decoded.mnemonic : typeof decoded?.opcode === 'string' ? decoded.opcode : null;
-  return raw ? raw.trim().toLowerCase() : '';
-}
 
 function registerIdFromOperand(operand) {
   if (operand == null) return null;

@@ -14,6 +14,7 @@
  */
 
 import { edgeAccountingFailures } from './structuring.js';
+import { terminatorOf, asAddress } from './ir-access.js';
 import { LOOP_PROJECTION_CANCELLED, projectNaturalLoops } from './loop-control-projection.js';
 import { analysisIdentityMatches, boundAnalysisIdentityForIr, canonicalAnalysisIdentity } from './analysis-identity.js';
 import { printProgram } from '../pretty/c.js';
@@ -50,12 +51,6 @@ export function readStructuredControlProjection(result) {
   } catch {
     return null;
   }
-}
-
-function asAddress(value) {
-  if (value == null) return null;
-  try { return typeof value === 'bigint' ? value : BigInt(value); }
-  catch { return null; }
 }
 
 function addressAtRow(row, ir, opts = {}, projIndex = null) {
@@ -177,15 +172,6 @@ function textJumpsToAddress(text, address) {
     } catch { /* Ignore malformed labels. */ }
   }
   return false;
-}
-
-function terminatorOf(block) {
-  const insts = block?.insts ?? [];
-  for (let i = insts.length - 1; i >= 0; i--) {
-    const op = insts[i]?.op;
-    if (op === 'cbr' || op === 'br' || op === 'ret' || op === 'switch') return insts[i];
-  }
-  return null;
 }
 
 function controlSource(inst, block = null, ir = null, opts = {}) {
@@ -797,13 +783,14 @@ export function applyStructuredControlProjection(result, analysis, opts = {}) {
       semantic: { op: 'control-render', ir: term.id, expression: null },
     };
 
-    const indentedIfStmts = ifArmStmts.map(n => {
+    const indentArmStatement = n => {
       const copy = { ...n, indent: (n.indent ?? entryIndent) + 1 };
       const history = readSemanticControlLineHistory(n, result.ir);
       if (history) registerSemanticControlLineHistory(copy, history);
       carryNodeExpressionHistory(n, copy, result.ir);
       return copy;
-    });
+    };
+    const indentedIfStmts = ifArmStmts.map(indentArmStatement);
 
     let middleNodes = [];
     if (!isOneSided) {
@@ -816,13 +803,7 @@ export function applyStructuredControlProjection(result, analysis, opts = {}) {
         source: headerNode.source,
         semantic: { op: 'control-render', ir: term.id, expression: null },
       };
-      const indentedElseStmts = elseArmStmts.map(n => {
-        const copy = { ...n, indent: (n.indent ?? entryIndent) + 1 };
-        const history = readSemanticControlLineHistory(n, result.ir);
-        if (history) registerSemanticControlLineHistory(copy, history);
-        carryNodeExpressionHistory(n, copy, result.ir);
-        return copy;
-      });
+      const indentedElseStmts = elseArmStmts.map(indentArmStatement);
       middleNodes = [separatorNode, ...indentedElseStmts];
     }
 

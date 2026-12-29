@@ -1,3 +1,5 @@
+import { fail } from '../../core/validation.js';
+import { resolveJvmClassRefName } from './constant-pool.js';
 import { createOriginSet } from '../../core/identity/origin.js';
 import { createManagedExceptionRegionId, createManagedMethodId, createVMOperationId } from '../shared/identity.js';
 import { createVMEffectBundle, createVMEffectBudgetTracker, createVMEffectFunction } from '../shared/vm-effects.js';
@@ -5,8 +7,6 @@ import { resolveJvmFieldRef } from './field-reference.js';
 import { resolveJvmMethodSignature } from './method-reference.js';
 import { decodeJvmInstructionBoundary } from './instruction-boundary.js';
 import { parseJvmMethodDescriptor } from './descriptors.js';
-
-function fail(code) { throw new TypeError(code); }
 
 function collectJvmInstructionStarts(bytecode) {
   const starts = new Set();
@@ -286,20 +286,14 @@ function collectJvmControlFlowJoins(bytecode, exceptionTable) {
   return { joinOffsets, dynamicJump };
 }
 
-// Shared checked `CONSTANT_Class` resolver for `new` (#8845), `instanceof`
-// (#8848) and `checkcast` (#4810 baseline / #8848 req 7). Enforces range,
-// tag, and nested Utf8 name authority — same posture as the checked `ldc`
-// path hardened in #8004, extended to opcodes that consume a class operand.
-// Returns `null` on any invalid slot; callers must fail closed.
-function resolveJvmClassRefName(jvmClass, cpIndex) {
-  const pool = jvmClass?.constantPool;
-  if (!Array.isArray(pool)) return null;
-  if (!Number.isInteger(cpIndex) || cpIndex <= 0 || cpIndex >= pool.length) return null;
-  const entry = pool[cpIndex];
-  if (!entry || entry.tag !== 7 || !Number.isInteger(entry.nameIndex)) return null;
-  const nameEntry = pool[entry.nameIndex];
-  if (!nameEntry || nameEntry.tag !== 1 || typeof nameEntry.value !== 'string' || nameEntry.value.length === 0) return null;
-  return nameEntry.value;
+export function jvmExceptionRegions(methodId, exceptionTable) {
+  return (exceptionTable || []).map((exc, idx) => ({
+    id: createManagedExceptionRegionId(methodId, idx),
+    startOffset: exc.startPc,
+    endOffset: exc.endPc,
+    handlerOffset: exc.handlerPc,
+    catchType: exc.catchType,
+  }));
 }
 
 function jvmProducedValueCategory(value) {
@@ -359,13 +353,7 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
   let stackModelTrusted = !dynamicJump;
   const bundles = [];
 
-  const exceptionRegions = (codeAttr.exceptionTable || []).map((exc, idx) => ({
-    id: createManagedExceptionRegionId(methodId, idx),
-    startOffset: exc.startPc,
-    endOffset: exc.endPc,
-    handlerOffset: exc.handlerPc,
-    catchType: exc.catchType,
-  }));
+  const exceptionRegions = jvmExceptionRegions(methodId, codeAttr.exceptionTable);
 
   // #8725: admit the operation budget during materialization (as the Wasm
   // lifter does), failing closed before an over-budget bundle graph is built.

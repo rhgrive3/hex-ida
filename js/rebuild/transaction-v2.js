@@ -1,3 +1,4 @@
+import { nonEmpty as required, sortedStringValues as sorted } from '../core/validation.js';
 import { deepFreeze, stableDigest, stableDigestBytes } from '../core/identity/index.js';
 import { isValidatedStage2CapabilityProof } from '../platform/stage2-profile-evidence.js';
 import {
@@ -5,8 +6,7 @@ import {
   isFactoryIssuedDiscoveryRebuildBinding,
   verifyDiscoveryReparse,
 } from '../analysis/discovery/artifact.js';
-import { RangeReader } from '../bytesource/range-reader.js';
-import { recordFallback } from '../core/wasm-telemetry.js';
+import { checkedArrayBytes, compareSourceOperations, explicitBigInt, createSourceReader, declaredSourceLength } from './source-reader.js';
 
 export const DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES = 128 * 1024 * 1024;
 export const REBUILD_TRANSACTION_SCHEMA = 'hex-rebuild-transaction-v2';
@@ -87,23 +87,11 @@ const CANONICAL_REBUILD_V2_VALIDATIONS = new WeakSet();
 // ['elf'], {toString(){return 'elf'}} and 'elf' indistinguishable, so a
 // structured input would be minted into the canonical transactionId of a
 // publishable rebuild proposal (#3969).
-function required(value, code) {
-  if (typeof value !== 'string') throw new TypeError(code);
-  const text = value.trim();
-  if (!text) throw new TypeError(code);
-  return text;
-}
-
 function toBytes(value) {
   if (value instanceof Uint8Array) return new Uint8Array(value);
   if (value instanceof ArrayBuffer) return new Uint8Array(value.slice(0));
   if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
-  if (Array.isArray(value)) {
-    for (const byte of value) {
-      if (typeof byte !== 'number' || !Number.isInteger(byte) || byte < 0 || byte > 0xff) throw new TypeError('rebuild-v2-byte-invalid');
-    }
-    return Uint8Array.from(value);
-  }
+  if (Array.isArray(value)) return checkedArrayBytes(value, 'rebuild-v2-byte-invalid');
   throw new TypeError('rebuild-v2-bytes-required');
 }
 
@@ -116,10 +104,6 @@ function clone(value) {
 
 function hashBytes(value) {
   return `bytes:${stableDigestBytes(toBytes(value))}`;
-}
-
-function sorted(value) {
-  return [...new Set((Array.isArray(value) ? value : []).map(String).filter(Boolean))].sort();
 }
 
 function canonicalHash(value, code = 'rebuild-v2-source-hash-invalid') {
@@ -617,16 +601,6 @@ function positiveSafe(value, fallback, max, code) {
   return n;
 }
 
-function explicitBigInt(value, code) {
-  if (typeof value === 'number') {
-    if (!Number.isSafeInteger(value)) throw new TypeError(code);
-    return BigInt(value);
-  }
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'string' && value.trim()) return BigInt(value);
-  throw new TypeError(code);
-}
-
 const FORMAT_SAFE_IMPACT_SCHEMA = 'hex-format-safe-rebuild/v1';
 
 function hasFormatSafeImpactProof(input, operations, expectedOriginalState) {
@@ -676,7 +650,7 @@ export function createRebuildTransaction(input = {}) {
       address: operation.address == null ? null : String(operation.address),
       provenance: clone(operation.provenance || { source: 'local-patch' }),
     };
-  }).sort((a, b) => BigInt(a.offset) < BigInt(b.offset) ? -1 : BigInt(a.offset) > BigInt(b.offset) ? 1 : (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  }).sort(compareSourceOperations);
 
   for (let index = 1; index < operations.length; index++) {
     const previous = operations[index - 1];
@@ -799,76 +773,10 @@ const impact = {
   return issued;
 }
 
-async function readBoundedWithRangeReader(reader, maxBytes, signal) {
-  const total = reader.size;
-  if (total > maxBytes) {
-    recordFallback('rebuild_v2:source_size_limit');
-    const err = new RangeError(`rebuild-v2-source-size-limit-exceeded: ${total} > ${maxBytes}`);
-    throw Object.assign(err, { code: 'SOURCE_SIZE_LIMIT' });
-  }
-  if (total === 0) return new Uint8Array(0);
-  const out = new Uint8Array(total);
-  const step = Math.max(64 * 1024, Math.min(reader.maxPageSize || 2 * 1024 * 1024, total));
-  for (let offset = 0; offset < total; offset += step) {
-    if (signal?.aborted) {
-      const err = new Error('rebuild-v2-cancelled-during-read');
-      err.name = 'AbortError';
-      throw err;
-    }
-    const len = Math.min(step, total - offset);
-    const chunk = await reader.read(offset, len, { signal });
-    if (!(chunk instanceof Uint8Array) || chunk.byteLength !== len) {
-      const err = new Error(`rebuild-v2-source-truncated-at-offset: offset=${offset} expected=${len} got=${chunk?.byteLength ?? 0}`);
-      throw Object.assign(err, { code: 'SOURCE_TRUNCATED' });
-    }
-    out.set(chunk, offset);
-  }
-  return out;
-}
-
-async function sourceBytes(source, { maxBytes = DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES, signal = null } = {}) {
-  if (signal?.aborted) {
-    const err = new Error('rebuild-v2-cancelled-before-read');
-    err.name = 'AbortError';
-    throw err;
-  }
-  const declared = declaredSourceLength(source);
-  if (declared != null && declared > maxBytes) {
-    recordFallback('rebuild_v2:source_size_limit');
-    const err = new RangeError(`rebuild-v2-source-size-limit-exceeded: ${declared} > ${maxBytes}`);
-    throw Object.assign(err, { code: 'SOURCE_SIZE_LIMIT' });
-  }
-  if (source instanceof RangeReader) {
-    return readBoundedWithRangeReader(source, maxBytes, signal);
-  }
-  if ((typeof Blob !== 'undefined' && source instanceof Blob)
-    || (source && typeof source === 'object' && typeof source.slice === 'function' && Number.isSafeInteger(source.size) && source.size >= 0)) {
-    const ownedReader = RangeReader.fromBlob(source);
-    try {
-      return await readBoundedWithRangeReader(ownedReader, maxBytes, signal);
-    } finally {
-      ownedReader.clear();
-    }
-  }
-  return toBytes(source).slice();
-}
-
-// #8796: an admissible length is available from primitive source metadata
-// (typed views, ArrayBuffers, arrays, RangeReader, and a Blob's declared size)
-// before any whole-binary read, so an explicit or default output budget can be
-// admitted before the source is materialized and hashed.
-function declaredSourceLength(source) {
-  if (source instanceof RangeReader) return source.size;
-  if (typeof Blob !== 'undefined' && source instanceof Blob) {
-    return Number.isSafeInteger(source.size) && source.size >= 0 ? source.size : null;
-  }
-  if (source && typeof source === 'object' && typeof source.slice === 'function' && Number.isSafeInteger(source.size) && source.size >= 0) {
-    return source.size;
-  }
-  if (source instanceof Uint8Array || source instanceof ArrayBuffer || ArrayBuffer.isView(source)) return source.byteLength;
-  if (Array.isArray(source)) return source.length;
-  return null;
-}
+const sourceBytes = createSourceReader(DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES, source => toBytes(source).slice(), {
+  prefix: 'rebuild-v2-',
+  limitEvent: 'rebuild_v2:source_size_limit',
+});
 
 function transactionIdentityValid(transaction) {
   try {

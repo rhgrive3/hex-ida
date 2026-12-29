@@ -1,3 +1,5 @@
+import { NON_ASCII_RE, hasMandatoryNonAscii, splitTopLevelAlternation } from './analysis/common/regex-source.js';
+import { utf8ByteLength } from './core/utf8.js';
 import { networkCallers } from './analysis/network-callers.js';
 import { runSteps } from './core/steps.js';
 import { prepareAutoRankSteps, rankAutoGoalSteps, autoClassOwners } from './analysis/auto-rank-run.js';
@@ -26,7 +28,6 @@ const KIND_OF = {
   [REASON.COMPARE]: 'fact', [REASON.POPULAR]: 'fact', [REASON.SIZE_PENALTY]: 'inference', [REASON.VENDOR]: 'fact', [REASON.CRYPTO_CONST]: 'fact',
   [REASON.STATE_KEY]: 'inference', [REASON.FIELD_LABEL]: 'inference', [REASON.VALUE_FORM]: 'inference', [REASON.COUNTDOWN]: 'inference',
 };
-const UTF8_ENCODER = typeof TextEncoder === 'function' ? new TextEncoder() : null;
 const EMPTY_ARRAY = Object.freeze([]);
 const ASSERT_OR_SOURCE_RE = /(?:\.(?:cc|cpp|cxx|mm|h|hpp|swift)\b|->|\s(?:>=|<=|!=|==)\s)/;
 const SHORT_CMP_EXCL_RE = /[%×÷]/;
@@ -69,23 +70,6 @@ export function reasonKind(code) { return Object.hasOwn(KIND_OF, code) ? KIND_OF
 export function scoreToConfidence(score) { return score > 0 ? 1 - Math.exp(-score / 45) : 0; }
 export function stars(confidence) { return confidence >= 0.85 ? 5 : confidence >= 0.7 ? 4 : confidence >= 0.5 ? 3 : confidence >= 0.3 ? 2 : 1; }
 
-function utf8ByteLength(text) {
-  if (typeof text !== 'string' || !text.length) return 0;
-  if (UTF8_ENCODER) return UTF8_ENCODER.encode(text).byteLength;
-  let bytes = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code < 0x80) bytes += 1;
-    else if (code < 0x800) bytes += 2;
-    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
-      const next = text.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; i++; }
-      else bytes += 3;
-    } else bytes += 3;
-  }
-  return bytes;
-}
-
 function compareAddr(a, b) {
   if (a === b) return 0;
   return a < b ? -1 : 1;
@@ -93,62 +77,6 @@ function compareAddr(a, b) {
 
 function orderCandidates(rows) {
   return rankCandidateBatch(rows) ?? rows.sort((a, b) => b.score - a.score || compareAddr(a.addr, b.addr));
-}
-
-const NON_ASCII_RE = /[^\x00-\x7f]/;
-const PURE_JA_LITERAL_RE = /^[ぁ-んァ-ヶ一-龥ー々]+$/;
-const MANDATORY_JA_OPT_TAIL_RE = /^[ぁ-んァ-ヶ一-龥ー々]{2,}\?$/;
-const MANDATORY_JA_GROUP_TAIL_RE = /^[ぁ-んァ-ヶ一-龥ー々]+(?:\(\?:[^()|]+(?:\|[^()|]+)*\)[?]?)+$/;
-
-function splitTopLevelAlternation(source) {
-  const parts = [];
-  let depth = 0;
-  let inClass = false;
-  let escaped = false;
-  let start = 0;
-  for (let i = 0; i < source.length; i++) {
-    const c = source.charCodeAt(i);
-    if (escaped) { escaped = false; continue; }
-    if (c === 92) { escaped = true; continue; }
-    if (inClass) {
-      if (c === 93) inClass = false;
-      continue;
-    }
-    if (c === 91) { inClass = true; continue; }
-    if (c === 40) { depth++; continue; }
-    if (c === 41) { if (depth > 0) depth--; continue; }
-    if (c === 124 && depth === 0) {
-      parts.push(source.slice(start, i));
-      start = i + 1;
-    }
-  }
-  parts.push(source.slice(start));
-  return parts;
-}
-
-function hasMandatoryNonAscii(source) {
-  if (!NON_ASCII_RE.test(source)) return false;
-  if (PURE_JA_LITERAL_RE.test(source)) return true;
-  if (MANDATORY_JA_OPT_TAIL_RE.test(source)) return true;
-  if (MANDATORY_JA_GROUP_TAIL_RE.test(source)) return true;
-  if (source.startsWith('(?:') && source.endsWith(')')) {
-    const inner = source.slice(3, -1);
-    const subs = splitTopLevelAlternation(inner);
-    if (subs.length > 0 && subs.every((sub) => hasMandatoryNonAscii(sub))) {
-      let depth = 0, inClass = false, escaped = false, wrapsAll = true;
-      for (let i = 0; i < source.length - 1; i++) {
-        const c = source.charCodeAt(i);
-        if (escaped) { escaped = false; continue; }
-        if (c === 92) { escaped = true; continue; }
-        if (inClass) { if (c === 93) inClass = false; continue; }
-        if (c === 91) { inClass = true; continue; }
-        if (c === 40) depth++;
-        else if (c === 41) { depth--; if (depth === 0) { wrapsAll = false; break; } }
-      }
-      if (wrapsAll) return true;
-    }
-  }
-  return false;
 }
 
 function buildDualMatcher(sources) {
@@ -1241,6 +1169,45 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       && ctx.presetOwnerBuckets instanceof Map
     );
 
+    const evalSharedEntry = (entry, lookupOwner) => {
+      let primaryVendorConflict = false;
+      if (entry.primaryOwner) {
+        const pv = getVendor(entry.primaryOwner);
+        primaryVendorConflict = !!(pv && vendorConflicts(goal.id, pv, goal.text));
+      }
+      if (primaryVendorConflict) return null;
+      let bestMatch = null;
+      const shared = entry.sharedOwners;
+      for (let i = 0; i < shared.length; i++) {
+        const owner = shared[i];
+        const ev = lookupOwner(owner);
+        if (!ev) continue;
+        // If primaryOwner is present, do not boost via a vendor-conflicting sharedOwner.
+        if (entry.primaryOwner && ev.vendorConflict) continue;
+        const effScore = ev.effScore * 0.75;
+        if (
+          !bestMatch
+          || (ev.vendorConflict ? 1 : 0) < (bestMatch.vendorConflict ? 1 : 0)
+          || ((ev.vendorConflict === bestMatch.vendorConflict) && (
+            effScore > bestMatch.effScore
+            || (effScore === bestMatch.effScore && owner < bestMatch.owner)
+          ))
+        ) {
+          bestMatch = {
+            key: entry.addr.toString(),
+            entry,
+            owner,
+            m: ev.m,
+            matchKind: 'shared',
+            effScore,
+            isVendor: ev.isVendor,
+            vendorConflict: ev.vendorConflict,
+          };
+        }
+      }
+      return bestMatch;
+    };
+
     let ownerCapped = false;
     const keptOwnerMatches = [];
     if (usePresetOwnerBuckets) {
@@ -1269,45 +1236,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       }
 
       if (matchedClassMap.size > 0) {
-        const evalSharedEntry = (entry) => {
-          let primaryVendorConflict = false;
-          if (entry.primaryOwner) {
-            const pv = getVendor(entry.primaryOwner);
-            primaryVendorConflict = !!(pv && vendorConflicts(goal.id, pv, goal.text));
-          }
-          if (primaryVendorConflict) return null;
-          let bestMatch = null;
-          const shared = entry.sharedOwners;
-          for (let i = 0; i < shared.length; i++) {
-            const owner = shared[i];
-            const ev = matchedClassMap.get(owner);
-            if (!ev) continue;
-            // If primaryOwner is present, do not boost via a vendor-conflicting sharedOwner.
-            if (entry.primaryOwner && ev.vendorConflict) continue;
-            const effScore = ev.effScore * 0.75;
-            if (
-              !bestMatch
-              || (ev.vendorConflict ? 1 : 0) < (bestMatch.vendorConflict ? 1 : 0)
-              || ((ev.vendorConflict === bestMatch.vendorConflict) && (
-                effScore > bestMatch.effScore
-                || (effScore === bestMatch.effScore && owner < bestMatch.owner)
-              ))
-            ) {
-              bestMatch = {
-                key: entry.addr.toString(),
-                entry,
-                owner,
-                m: ev.m,
-                matchKind: 'shared',
-                effScore,
-                isVendor: ev.isVendor,
-                vendorConflict: ev.vendorConflict,
-              };
-            }
-          }
-          return bestMatch;
-        };
-
+        const lookupOwner = owner => matchedClassMap.get(owner);
         let sharedTouched = null;
         for (const hit of matchedClassMap.values()) {
           const se = hit.bucket.sharedEntries;
@@ -1324,7 +1253,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
         const sharedMatches = [];
         if (sharedTouched && sharedTouched.size > 0) {
           for (const entry of sharedTouched) {
-            const bm = evalSharedEntry(entry);
+            const bm = evalSharedEntry(entry, lookupOwner);
             if (bm) sharedMatches.push(bm);
           }
           if (sharedMatches.length > 1) {
@@ -1447,7 +1376,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
                 }
               }
               if (entry.sharedOwners.length > 0) {
-                const bm = evalSharedEntry(entry);
+                const bm = evalSharedEntry(entry, lookupOwner);
                 if (bm) {
                   keptOwnerMatches.push(bm);
                   extraExisting++;
@@ -1503,41 +1432,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
           }
         }
         if (!bestMatch && entry.sharedOwners.length > 0) {
-          let primaryVendorConflict = false;
-          if (entry.primaryOwner) {
-            const pv = getVendor(entry.primaryOwner);
-            primaryVendorConflict = !!(pv && vendorConflicts(goal.id, pv, goal.text));
-          }
-          if (!primaryVendorConflict) {
-            const shared = entry.sharedOwners;
-            for (let i = 0; i < shared.length; i++) {
-              const owner = shared[i];
-              const ev = evalOwnerCached(owner);
-              if (!ev) continue;
-              // If primaryOwner is present, do not boost via a vendor-conflicting sharedOwner.
-              if (entry.primaryOwner && ev.vendorConflict) continue;
-              const effScore = ev.effScore * 0.75;
-              if (
-                !bestMatch
-                || (ev.vendorConflict ? 1 : 0) < (bestMatch.vendorConflict ? 1 : 0)
-                || ((ev.vendorConflict === bestMatch.vendorConflict) && (
-                  effScore > bestMatch.effScore
-                  || (effScore === bestMatch.effScore && owner < bestMatch.owner)
-                ))
-              ) {
-                bestMatch = {
-                  key: entry.addr.toString(),
-                  entry,
-                  owner,
-                  m: ev.m,
-                  matchKind: 'shared',
-                  effScore,
-                  isVendor: ev.isVendor,
-                  vendorConflict: ev.vendorConflict,
-                };
-              }
-            }
-          }
+          bestMatch = evalSharedEntry(entry, evalOwnerCached);
         }
         if (bestMatch) ownerMatches.push(bestMatch);
       }

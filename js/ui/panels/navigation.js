@@ -1,3 +1,4 @@
+import { capturePanelBinary } from './binary-snapshot.js';
 import { isStringCandidate } from '../../binary/region-lookup.js';
 import { prettyName } from '../../rtti.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
@@ -179,11 +180,7 @@ export function showJump(app) {
 export function showSearch(app) {
   const region = app.store.get("currentRegion");
   if (!region) return;
-  const initialGen = app?.backend?.gen;
-  const initialFile = app?.store?.get?.("fileInfo");
-  // R2-G-07: a matching filename cannot authorize a late result for
-  // another binary. Regression: tests/audit-track-r2-05-ui-panels.test.mjs.
-  const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile;
+  const { isCurrentBinary } = capturePanelBinary(app);
   let runSeq = 0;
   let closed = false;
   let focusTimer = null;
@@ -433,11 +430,7 @@ async function awaitConsumer(promise, signal) {
 export function showStrings(app) {
   const info = app.store.get('fileInfo');
   if (!info) { toast(t('err.openFirst')); return; }
-  const initialGen = app?.backend?.gen;
-  const initialFile = info;
-  // R2-G-07: a matching filename cannot authorize a late result for
-  // another binary. Regression: tests/audit-track-r2-05-ui-panels.test.mjs.
-  const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile;
+  const { isCurrentBinary } = capturePanelBinary(app, info);
   const controller = new AbortController();
   let queryController = null;
   const sheet = new Sheet(t('strings.title'), {
@@ -653,11 +646,7 @@ function xrefKindLabel(kind) {
 export function showXrefs(app, target) {
   const api = app?.analysisQueries;
   if (!api) return;
-  const initialGen = app?.backend?.gen;
-  const initialFile = app?.store?.get?.('fileInfo');
-  // R2-G-07: a matching filename cannot authorize a late result for
-  // another binary. Regression: tests/audit-track-r2-05-ui-panels.test.mjs.
-  const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile;
+  const { isCurrentBinary } = capturePanelBinary(app);
   const controller = new AbortController();
   let autoRefreshCleanup = null;
   controller.signal.addEventListener('abort', () => {

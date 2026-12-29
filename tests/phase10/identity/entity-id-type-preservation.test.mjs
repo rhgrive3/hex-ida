@@ -15,10 +15,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createEntityId, lossyTypeWitness } from '../../../js/core/identity/index.js';
+import { createEntityId, lossyTypeWitness, sameIdentityData } from '../../../js/core/identity/index.js';
 
 const BASE = Object.freeze({ binaryId: `bin_sha256_${'00'.repeat(32)}`, kind: 'demo' });
 const idFor = (identity) => createEntityId({ ...BASE, identity });
+
+test('identity comparisons require both canonical content and original types', () => {
+  assert.equal(sameIdentityData({ a: 1n, b: 2 }, { b: 2, a: 1n }), true);
+  assert.equal(sameIdentityData({ a: 1n }, { a: '1' }), false);
+  assert.equal(sameIdentityData({ a: 1n }, { a: 2n }), false);
+  assert.equal(sameIdentityData(new Uint8Array([1, 2]), [1, 2]), false);
+  assert.equal(sameIdentityData([, 1], [null, 1]), false);
+});
 
 test('P10 entity identity: a BigInt never aliases its decimal string', () => {
   assert.notEqual(idFor(1n), idFor('1'), 'bigint vs string must not collide (#1283)');
@@ -84,4 +92,15 @@ test('P10 entity identity: a cyclic identity does not hang the witness', () => {
   const cyclicLossy = { at: 1n };
   cyclicLossy.self = cyclicLossy;
   assert.deepEqual(lossyTypeWitness(cyclicLossy), [['.at', 'bigint']], 'a cycle must not lose the lossy member');
+});
+
+test('typed identity helpers retain the distinct wire formats for keys and digests', async () => {
+  const { typedValueKey, typedValueDigest, stableDigest, stableStringify } = await import('../../../js/core/identity/index.js');
+  for (const value of [1n, '1', null, { a: undefined }, new Uint8Array([2]), [, 3]]) {
+    const witness = lossyTypeWitness(value);
+    assert.equal(typedValueKey(value), stableStringify([value, witness]));
+    assert.equal(typedValueDigest(value), stableDigest({ value, typed: witness }));
+  }
+  assert.notEqual(typedValueKey(1n), typedValueKey('1'));
+  assert.notEqual(typedValueDigest(1n), typedValueDigest('1'));
 });

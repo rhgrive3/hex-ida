@@ -1,4 +1,5 @@
 /* Conservative switch/jump-table structuring. Verified descriptors only. */
+import { capHistoryLimit as cap } from './phase8/contract.js';
 import { mergeSource, sourceOf } from './ast/nodes.js';
 import { expressionOriginHistory } from './rewrite/engine.js';
 import { captureProjectionIrData, PROJECTION_LIMITS } from './phase8/projection-origin.js';
@@ -7,7 +8,6 @@ import { normalizeSemanticCompatibilityLine } from './semantic-core.js';
 const switchLines = new WeakMap(), switchHistories = new WeakMap();
 const LABEL_LINE_RE = /^\s*(loc_[0-9A-Fa-f]+):\s*$/;
 const TEXTUAL_GOTO_RE = /goto (loc_[0-9a-f]+);/gi;
-const cap = (value, maximum) => Number.isSafeInteger(value) && value >= 0 ? Math.min(value, maximum) : maximum;
 
 export function readSwitchLineHistory(line, ir) {
   const entry = switchLines.get(line);

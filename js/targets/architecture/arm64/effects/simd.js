@@ -9,7 +9,7 @@ import {
   createVectorValue,
 } from '../../../../semantics/effects/index.js';
 import { arm64DecodedEncodingWord, hasArm64EncodingWordEvidence } from '../encoding-word.js';
-import { canonicalIdentityString } from './common.js';
+import { canonicalIdentityString, instructionMnemonic as mnemonicOf, parsedOperands as operandsOf, instructionOrigin as originOf } from './common.js';
 
 const ARCHITECTURE_ID = 'arm64';
 const MODE = 'a64';
@@ -83,23 +83,11 @@ const SCALAR_SHIFT_IMMEDIATE = new Set(['shl','sshr','ushr','sli','sri']);
 const SCALAR_FP_COMPARE = new Set(['fcmeq','fcmge','fcmgt','facge','facgt']);
 const SCALAR_NARROW = new Set(['sqxtn','uqxtn','sqxtun']);
 
-function mnemonicOf(instruction) {
-  // Canonical mnemonic identity only; structured values must not coerce into
-  // a SIMD family instruction identity.
-  if (typeof instruction?.mnemonic !== 'string') return '';
-  return instruction.mnemonic.trim().toLowerCase();
-}
 function semanticMnemonic(mnemonic) {
   if (mnemonic === 'orr_v') return 'orr';
   if (mnemonic === 'rev64_v') return 'rev64';
   if (mnemonic === 'mvn') return 'not';
   return mnemonic;
-}
-function operandsOf(instruction) {
-  if (Array.isArray(instruction?.ops)) return instruction.ops;
-  if (Array.isArray(instruction?.parsed)) return instruction.parsed;
-  if (Array.isArray(instruction?.operandsParsed)) return instruction.operandsParsed;
-  return [];
 }
 function operandText(instruction) {
   return String(instruction?.operands ?? instruction?.opStr ?? '');
@@ -126,9 +114,6 @@ function instructionIdOf(instruction, context) {
   const id = instruction?.instructionId ?? context?.instructionId;
   if (!id) throw new TypeError('arm64-simd-machine-effects-instruction-id-required');
   return canonicalIdentityString(id, 'arm64-simd-machine-effects-instruction-id-invalid');
-}
-function originOf(instruction, context, instructionId) {
-  return instruction?.origin ?? context?.origin ?? { instructionIds:[instructionId] };
 }
 function bundle(instruction, context, fields) {
   const instructionId = instructionIdOf(instruction, context);

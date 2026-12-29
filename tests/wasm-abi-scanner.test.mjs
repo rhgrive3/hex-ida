@@ -279,3 +279,29 @@ test('PR #10197: X8 indirect returns use class 5 even with Swift tuple writes', 
   checkV2([0xf8200101], { hasX8Sret: true, retClass: 5 });
   checkV2([0xf8200101, 0xd2800022, 0xd2800001, 0xd2800000], { hasX8Sret: true, retClass: 5 });
 });
+
+test('#10241 scanner input views preserve byte offsets and reject plain arrays', async () => {
+  const { toU8 } = await import('../js/analysis/common/scanner-input.js');
+  const bytes = Uint8Array.of(1, 2, 3, 4, 5, 6);
+  assert.equal(toU8(bytes), bytes);
+  for (const view of [new DataView(bytes.buffer, 2, 2), new Uint16Array(bytes.buffer, 2, 1)]) {
+    const slice = toU8(view);
+    assert.equal(slice.buffer, bytes.buffer);
+    assert.equal(slice.byteOffset, 2);
+    assert.deepEqual([...slice], [3, 4]);
+  }
+  assert.deepEqual(toU8(bytes.buffer), bytes);
+  assert.equal(toU8([1, 2]), null);
+  assert.equal(toU8({ buffer: bytes.buffer }), null);
+});
+
+test('relative scanner addresses reject null displacement and unsigned 64-bit overflow', async () => {
+  const { resolveRelative32Va } = await import('../js/analysis/common/scanner-input.js');
+  const max = (1n << 64n) - 1n;
+  assert.equal(resolveRelative32Va(7n, 1, 0), null);
+  assert.equal(resolveRelative32Va(7n, 1, -8), 0n);
+  assert.equal(resolveRelative32Va(7n, 1, -9), null);
+  assert.equal(resolveRelative32Va(max - 2n, 1, 1), max);
+  assert.equal(resolveRelative32Va(max - 2n, 1, 2), null);
+  assert.equal(resolveRelative32Va(max, 1, -1), null);
+});

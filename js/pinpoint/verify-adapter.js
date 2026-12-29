@@ -17,6 +17,7 @@
  *      from program / ObjC / FieldIndex metadata.
  */
 
+import { toBigIntOrNull } from '../analysis/wasm-xref-linker.js';
 import {
   OBJC_RUNTIME_HELPERS,
   lookupObjcHelper,
@@ -27,6 +28,7 @@ import {
   HEX_FIELD_HELPER_ID,
   HEX_FIELD_VERIFY_MODE,
   verifyFieldAccessBatch,
+  makeUnavailableFieldVerifyResult as makeFailClosedResult,
 } from '../analysis/wasm-suite.js';
 
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
@@ -34,6 +36,7 @@ import { autoIvarColumns, autoTailTarget, autoRelocateThunk, autoAccessorSummary
 import { resolveHelperNames } from '../analysis/auto-evidence-wasm.js';
 
 export {
+  makeFailClosedResult,
   HEX_FIELD_ARCH,
   HEX_FIELD_CALL_CONV,
   HEX_FIELD_HELPER_ID,
@@ -47,23 +50,6 @@ const ARM64_IMM26_MIN = -33554432n; // -(1 << 25)
 const ARM64_IMM26_MAX = 33554431n;  // (1 << 25) - 1
 
 const helperDictionary = Object.entries(OBJC_RUNTIME_HELPERS).map(([name, entry]) => [name, entry.helperId]);
-
-function toBigIntOrNull(value) {
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'number') {
-    return Number.isSafeInteger(value) ? BigInt(value) : null;
-  }
-  if (typeof value === 'string') {
-    const s = value.trim();
-    if (!s) return null;
-    try {
-      return BigInt(s);
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
 
 /**
  * Resolve a symbol name to the WASM ABI v1 `HexFieldHelperId` (0 if not a helper).
@@ -263,29 +249,6 @@ function ivarTable(ctx, packed) {
   const result = columns ? columns.finish() : table;
   if (pairs) ivarSnapshots.set(indexed, {pairs, result});
   return result;
-}
-
-/**
- * Create a canonical fail-closed verification result when WASM is unavailable.
- */
-export function makeFailClosedResult(reason = 'wasm-unavailable') {
-  return {
-    verified: false,
-    getter: false,
-    setter: false,
-    exclusive: false,
-    fromArgument: false,
-    measuredSize: null,
-    via: 'none',
-    otherOffsets: 0,
-    completeness: 'unsupported',
-    insnsScanned: 0,
-    matchInsnOff: null,
-    matchVa: null,
-    flags: 0,
-    engine: 'none',
-    reason,
-  };
 }
 
 function resolveFuncEndVa(va, ctx, maxFuncBytes) {

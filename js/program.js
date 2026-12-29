@@ -3,6 +3,7 @@
  * 中身は型付き配列と二分探索。query arrayにはcomplete/capped metadataも付け、
  * edge cap到達時に「結果が無い」を「参照が無い」と誤解させない。
  */
+import { toBigIntAddress as toBigIntAddr } from './core/address.js';
 import './words.js';
 
 const nativeIndex = Symbol.for('hex.autoIndex');
@@ -50,6 +51,11 @@ function resolveIncludeSet(include) {
     if (norm) out.add(norm);
   }
   return out;
+}
+
+function scanCount(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
 }
 
 function cmpBigIntNullLast(a, b) {
@@ -214,20 +220,6 @@ function sortBigUint64Order(to) {
   return src;
 }
 
-function toBigIntAddr(addr) {
-  if (typeof addr === 'bigint') return addr >= 0n ? addr : null;
-  if (typeof addr === 'number') return Number.isSafeInteger(addr) && addr >= 0 ? BigInt(addr) : null;
-  if (typeof addr === 'string') {
-    const text = addr.trim();
-    if (/^(?:\d+|0[xX][0-9a-fA-F]+)$/.test(text)) {
-      try {
-        const v = BigInt(text);
-        return v >= 0n ? v : null;
-      } catch { return null; }
-    }
-  }
-  return null;
-}
 export const PROGRAM_MERGE_LIMITS = Object.freeze({
   calls: 8_000_000,
   refs: 8_000_000,
@@ -398,15 +390,11 @@ export function mergeProgramScans(scans = [], options = {}, scanOrderOps = null)
   if (callAvailable > callCap) reasons.push('global-call-edge-budget');
   if (refAvailable > refCap) reasons.push('global-reference-budget');
 
-  const safeNonNegInt = (v) => {
-    const n = Number(v);
-    return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
-  };
   let remainingKinds=Math.max(0, kindWordsLimit), words=0, kindsCovered=0;
   const kindRegions=[];
   for (const scan of ordered) {
-    const regionWords=safeNonNegInt(scan.words), src=scan.kinds || new Uint8Array(0);
-    const sourceCovered=Math.min(safeNonNegInt(scan.kindsCovered ?? src.length),src.length,regionWords);
+    const regionWords=scanCount(scan.words), src=scan.kinds || new Uint8Array(0);
+    const sourceCovered=Math.min(scanCount(scan.kindsCovered ?? src.length),src.length,regionWords);
     const take=Math.min(sourceCovered,remainingKinds);
     let kinds;
     if (singleScan) {
@@ -552,30 +540,26 @@ export class ProgramIndex {
     this.refFrom = rawRefFrom.subarray(0, refCount);
     this.refTo = rawRefTo.subarray(0, refCount);
     this.refKind = rawRefKind.subarray(0, refCount);
-    const safeCount = (v) => {
-      const n = Number(v);
-      return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
-    };
     const singleKinds=s.kinds || new Uint8Array(0);
     this.kindRegions = Array.isArray(s.kindRegions) && s.kindRegions.length
       ? s.kindRegions.map((k) => {
           const vmAddr = BigInt(k.vmAddr ?? 0);
-          const words = safeCount(k.words);
+          const words = scanCount(k.words);
           const kinds = k.kinds || new Uint8Array(0);
-          const covered = Math.min(safeCount(k.kindsCovered), kinds.length);
+          const covered = Math.min(scanCount(k.kindsCovered), kinds.length);
           return { regionId: k.regionId ?? null, vmAddr, words, vmEnd: vmAddr + BigInt(words) * 4n, kinds, kindsCovered: covered };
         })
-      : (singleKinds.length || safeCount(s.words) ? (() => {
+      : (singleKinds.length || scanCount(s.words) ? (() => {
           const vmAddr = BigInt(s.vmAddr ?? region?.vmAddr ?? 0);
-          const words = safeCount(s.words);
-          const covered = Math.min(safeCount(s.kindsCovered), singleKinds.length);
+          const words = scanCount(s.words);
+          const covered = Math.min(scanCount(s.kindsCovered), singleKinds.length);
           return [{ regionId: s.regionId ?? region?.id ?? null, vmAddr, words, vmEnd: vmAddr + BigInt(words) * 4n, kinds: singleKinds, kindsCovered: covered }];
         })() : []);
     this.kinds = this.kindRegions.length===1 ? this.kindRegions[0].kinds : singleKinds;
-    this.kindsCovered = this.kindRegions.length ? this.kindRegions.reduce((n,k)=>n+k.kindsCovered,0) : Math.min(safeCount(s.kindsCovered), this.kinds.length);
+    this.kindsCovered = this.kindRegions.length ? this.kindRegions.reduce((n,k)=>n+k.kindsCovered,0) : Math.min(scanCount(s.kindsCovered), this.kinds.length);
     this.callsCapped = !!s.callsCapped;
     this.refsCapped = !!s.refsCapped;
-    this.words = this.kindRegions.length ? this.kindRegions.reduce((n,k)=>n+k.words,0) : safeCount(s.words);
+    this.words = this.kindRegions.length ? this.kindRegions.reduce((n,k)=>n+k.words,0) : scanCount(s.words);
     this.unsupported = !!s.unsupported;
     this.architecture = s.architecture || s.arch || null;
     const suppliedCompleteness = s.completeness && typeof s.completeness === 'object' ? s.completeness : null;

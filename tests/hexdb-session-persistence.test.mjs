@@ -940,3 +940,19 @@ test('REG-EPHEMERAL-NOTES: the workbench must not restore or save a tab-only ses
   }
   assert.equal(opens, 0);
 });
+
+test('#2622: detaching while the session backend loads never creates a stale worker', async (t) => {
+  let workers = 0;
+  const wb = new V6Workbench(makeMockApp(), {
+    hexdbWorkerFactory() { workers++; return null; },
+    sessionEventTarget: createEventBus(),
+  });
+  t.after(() => wb.dispose());
+  wb.onBinaryReady({ sha256: 'detached', sliceIndex: 0 });
+  const pending = wb._activateSession(wb._binaryKey, wb._hexdbOpGen);
+  wb.detach();
+  await pending;
+  assert.equal(typeof wb._hexdbFactory, 'function');
+  assert.equal(workers, 0);
+  assert.equal(wb.hexdb, null);
+});

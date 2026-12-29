@@ -21,7 +21,7 @@
  * This pass identifies candidates. It does not remove anything.
  */
 
-import { createPassDescriptor, createPassResult } from './contract.js';
+import { createPassDescriptor, createPassResult, passAborted } from './contract.js';
 import { captureProjectionIrData, captureRecoveryIrData, PROJECTION_LIMITS } from './projection-origin.js';
 import { committedDceArtifact, registerDcePassRunner } from './transaction.js';
 
@@ -177,11 +177,6 @@ export function runDcePass(context = {}, budget = {}, area = null) {
   const keptReasons = new Map();
   const removable = new Set();
   const candidates = [];
-  const abortedNow = () => {
-    try { return typeof budget.shouldAbort === 'function' && budget.shouldAbort() === true; }
-    catch { return true; }
-  };
-
   // The observability half is a property of the operation alone, so it is
   // decided once rather than re-decided on every fixed-point round.
   const unobservable = new Set();
@@ -201,7 +196,7 @@ export function runDcePass(context = {}, budget = {}, area = null) {
     rounds += 1;
     if (rounds > values.length + 2) { budgetExhausted = true; break; }
     for (const value of values) {
-      if (abortedNow()) { budgetExhausted = true; break; }
+      if (passAborted(budget)) { budgetExhausted = true; break; }
       if (removable.has(value.id) || !unobservable.has(value.id)) continue;
       if (liveUseCount(value, removable) > 0) continue;
       removable.add(value.id);

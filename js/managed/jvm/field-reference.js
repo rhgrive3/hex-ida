@@ -1,43 +1,5 @@
-function cpEntry(jvmClass, index) {
-  const pool = jvmClass?.constantPool;
-  if (!Array.isArray(pool) || !Number.isInteger(index) || index <= 0 || index >= pool.length) return null;
-  return pool[index] ?? null;
-}
-
-function utf8Value(jvmClass, index) {
-  const entry = cpEntry(jvmClass, index);
-  return entry?.tag === 1 && typeof entry.value === 'string' ? entry.value : null;
-}
-
-function validUnqualifiedName(name) {
-  return typeof name === 'string'
-    && name.length > 0
-    && !name.includes('.')
-    && !name.includes(';')
-    && !name.includes('[')
-    && !name.includes('/');
-}
-
-function validInternalClassName(name) {
-  if (typeof name !== 'string' || name.length === 0) return false;
-  return name.split('/').every(validUnqualifiedName);
-}
-
-// Storage width is a separate axis from operand-stack value width. JVMS §4.3.1
-// plus §2.11.1/§6.5 keep `B`/`Z` in one byte and `C`/`S` in two while every
-// stack value they take part in is a 32-bit `int`, and `J`/`D` occupy eight
-// bytes as one category-2 stack pair. Publishing only the value width let the
-// shared bridge default every field access to four bytes (#8799).
-const PRIMITIVE_FIELD_DESCRIPTORS = Object.freeze(Object.assign(Object.create(null), {
-  B: { bits: 32, storageBits: 8, category: 1, valueKind: 'int' },
-  C: { bits: 32, storageBits: 16, category: 1, valueKind: 'int' },
-  F: { bits: 32, storageBits: 32, category: 1, valueKind: 'float' },
-  I: { bits: 32, storageBits: 32, category: 1, valueKind: 'int' },
-  J: { bits: 64, storageBits: 64, category: 2, valueKind: 'long' },
-  S: { bits: 32, storageBits: 16, category: 1, valueKind: 'int' },
-  Z: { bits: 32, storageBits: 8, category: 1, valueKind: 'int' },
-  D: { bits: 64, storageBits: 64, category: 2, valueKind: 'double' },
-}));
+import { cpEntry, isValidJvmBinaryName, memberRefParts, validUnqualifiedName } from './constant-pool.js';
+import { isValidJvmArrayDescriptor, jvmPrimitiveDescriptor } from './descriptors.js';
 
 // The project's JVM reference value model follows the managed-heap contract at
 // 32 bits (#9243); no separate compressed-oop authority is inferred here.
@@ -46,7 +8,7 @@ const JVM_REFERENCE_STORAGE_BITS = 32;
 export function classifyJvmFieldDescriptor(descriptor) {
   if (typeof descriptor !== 'string' || descriptor.length === 0) return null;
 
-  const primitive = PRIMITIVE_FIELD_DESCRIPTORS[descriptor];
+  const primitive = jvmPrimitiveDescriptor(descriptor);
   if (primitive) {
     return Object.freeze({
       descriptor, slots: primitive.category, ...primitive,
@@ -55,35 +17,15 @@ export function classifyJvmFieldDescriptor(descriptor) {
   }
 
   if (descriptor[0] === 'L') {
-    if (descriptor.at(-1) !== ';') return null;
-    const name = descriptor.slice(1, -1);
-    if (!validInternalClassName(name)) return null;
-    return Object.freeze({
-      descriptor, bits: 32, storageBits: JVM_REFERENCE_STORAGE_BITS, category: 1, slots: 1,
-      valueKind: 'reference', storageByteWidth: JVM_REFERENCE_STORAGE_BITS / 8,
-      type: { kind: 'address', widthBits: 32, addressSpace: 'managed-heap' },
-    });
+    if (descriptor.at(-1) !== ';' || !isValidJvmBinaryName(descriptor.slice(1, -1))) return null;
+  } else if (!isValidJvmArrayDescriptor(descriptor)) {
+    return null;
   }
-
-  if (descriptor[0] === '[') {
-    let dimensions = 0;
-    while (descriptor[dimensions] === '[') dimensions++;
-    if (dimensions === 0 || dimensions > 255) return null;
-    const component = descriptor.slice(dimensions);
-    if (!component || component === 'V' || component[0] === '[') return null;
-    if (component[0] === 'L') {
-      if (component.at(-1) !== ';' || !validInternalClassName(component.slice(1, -1))) return null;
-    } else if (!['B', 'C', 'D', 'F', 'I', 'J', 'S', 'Z'].includes(component)) {
-      return null;
-    }
-    return Object.freeze({
-      descriptor, bits: 32, storageBits: JVM_REFERENCE_STORAGE_BITS, category: 1, slots: 1,
-      valueKind: 'reference', storageByteWidth: JVM_REFERENCE_STORAGE_BITS / 8,
-      type: { kind: 'address', widthBits: 32, addressSpace: 'managed-heap' },
-    });
-  }
-
-  return null;
+  return Object.freeze({
+    descriptor, bits: 32, storageBits: JVM_REFERENCE_STORAGE_BITS, category: 1, slots: 1,
+    valueKind: 'reference', storageByteWidth: JVM_REFERENCE_STORAGE_BITS / 8,
+    type: { kind: 'address', widthBits: 32, addressSpace: 'managed-heap' },
+  });
 }
 
 // A jvmClass's declared-field set is immutable during decoding, so the
@@ -111,15 +53,11 @@ export function resolveJvmFieldRef(jvmClass, cpIndex, { resolveDeclaredFlags = f
   const fieldRef = cpEntry(jvmClass, cpIndex);
   if (fieldRef?.tag !== 9) return null;
 
-  const ownerClass = cpEntry(jvmClass, fieldRef.classIndex);
-  const nameAndType = cpEntry(jvmClass, fieldRef.nameAndTypeIndex);
-  if (ownerClass?.tag !== 7 || nameAndType?.tag !== 12) return null;
-
-  const owner = utf8Value(jvmClass, ownerClass.nameIndex);
-  const name = utf8Value(jvmClass, nameAndType.nameIndex);
-  const descriptor = utf8Value(jvmClass, nameAndType.descriptorIndex);
+  const member = memberRefParts(jvmClass, fieldRef);
+  if (!member) return null;
+  const { owner, name, descriptor } = member;
   const value = classifyJvmFieldDescriptor(descriptor);
-  if (!validInternalClassName(owner) || !validUnqualifiedName(name) || !value) return null;
+  if (!isValidJvmBinaryName(owner) || !validUnqualifiedName(name) || !value) return null;
 
   // JLS §17.4.5 / JVMS §4.5: ACC_VOLATILE on the declared field is the
   // happens-before authority for field access semantics (#7861). It is only

@@ -1,11 +1,5 @@
+import { nonEmpty as required } from '../core/validation.js';
 import { stableDigest } from '../core/identity/index.js';
-
-function required(value, code) {
-  if (typeof value !== 'string') throw new TypeError(code);
-  const text = value.trim();
-  if (!text) throw new TypeError(code);
-  return text;
-}
 
 function colonFree(value) { return !value.includes(':'); }
 

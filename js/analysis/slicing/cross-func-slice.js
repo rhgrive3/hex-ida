@@ -1,6 +1,7 @@
 // Cross-function forward & backward value slicing engine (§13.1).
 // INV-005: ZERO direct imports from js/targets/architecture/ or js/targets/abi/.
 
+import { toVaKey } from '../../core/address.js';
 import { computeIntraSsaSlice, SLICE_DIRECTION, MAX_INTRA_SSA_NODES } from '../../semantics/ssa/value-slice.js';
 
 export const CROSS_SLICE_HARD_BUDGET = Object.freeze({
@@ -23,18 +24,7 @@ function clampBudget(userBudget = {}) {
   };
 }
 
-export function toFuncKey(va) {
-  if (typeof va === 'bigint') return `0x${va.toString(16)}`;
-  if (typeof va === 'number' && Number.isFinite(va)) return `0x${BigInt(Math.trunc(va)).toString(16)}`;
-  if (typeof va === 'string') {
-    const trimmed = va.trim();
-    if (/^(?:0[xX][0-9a-fA-F]+|[0-9]+)$/.test(trimmed)) {
-      return `0x${BigInt(trimmed).toString(16)}`;
-    }
-    return trimmed.toLowerCase();
-  }
-  return String(va);
-}
+export function toFuncKey(va) { return toVaKey(va); }
 
 export function runCrossFuncSlice(program, seed, opts = {}) {
   const direction = opts.direction === SLICE_DIRECTION.FORWARD

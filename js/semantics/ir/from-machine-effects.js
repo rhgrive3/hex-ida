@@ -1,3 +1,4 @@
+import { fail, nonEmpty } from '../../core/validation.js';
 import { stableDigest, stableStringify } from '../../core/identity/index.js';
 import { mergeOriginSets } from '../../core/identity/origin.js';
 import { createSemanticIrFunction } from './function.js';
@@ -19,13 +20,6 @@ const MACHINE_VALUE_KINDS = new Set([
   'bitvector', 'float', 'vector', 'predicate', 'register', 'memory', 'code', 'tls', 'io', 'temporary', 'flag',
 ]);
 
-function fail(code) { throw new TypeError(code); }
-function nonEmpty(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
-}
 function positiveInteger(value) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
 }

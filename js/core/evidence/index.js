@@ -1,3 +1,4 @@
+import { fail, nonEmpty as required } from '../validation.js';
 import { deepFreeze, jsonSafe, stableStringify } from '../identity/index.js';
 import { createOriginSet } from '../identity/origin.js';
 
@@ -44,13 +45,6 @@ export const EVIDENCE_COMPLETENESS = Object.freeze([
   'unsupported',
 ]);
 
-function fail(code) { throw new TypeError(code); }
-function required(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
-}
 function optionalString(value, code) {
   if (value == null) return null;
   if (typeof value !== 'string') fail(code);

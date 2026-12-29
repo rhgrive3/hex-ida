@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createProgramScanBudget, splitLimit } from '../../js/core/budgets/region-scan.js';
 import { InvestigationService, __investigationInternalsForTests } from '../../js/analysis/investigation-service.js';
 
 const { budgetProfileCovers, captureAnalysisBinding, analysisBindingCurrent } = __investigationInternalsForTests;
@@ -187,4 +188,18 @@ test('prepareGoal can bind a returned partial profile without replacing a comple
   assert.strictEqual(app.program, complete, 'partial profile must not replace the complete published artifact');
   assert.equal(context.binding.programPublished, false);
   assert.equal(calls.length, 2);
+});
+
+test('program scan budgets advance by region size and debit only reported usage', () => {
+  const unit = 2n ** 60n;
+  assert.equal(splitLimit(2, unit + 1n, unit * 2n), 2, 'round up without losing the low byte');
+  assert.equal(splitLimit(2, unit, 0n), 0);
+  const budget = createProgramScanBudget([{ size:unit }, { size:unit }, { size:unit }], {
+    calls:1, refs:5, kindWords:8,
+  });
+  assert.deepEqual(budget.nextRegion(unit), { callLimit:1, refLimit:2, kindLimit:3 });
+  // A failed scan consumes its region's bytes but no result slots.
+  assert.deepEqual(budget.nextRegion(unit), { callLimit:1, refLimit:3, kindLimit:4 });
+  budget.consume({ callCount:2, refCount:0, refFrom:[1], kinds:new Uint8Array(2) });
+  assert.deepEqual(budget.nextRegion(unit), { callLimit:0, refLimit:5, kindLimit:6 });
 });

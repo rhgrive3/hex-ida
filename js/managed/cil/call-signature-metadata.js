@@ -1,4 +1,6 @@
-import { codedIndexSize, metadataRowSize, tableIndexSize, validateMetadataTableValidMask } from './metadata-layout.js';
+import { fail } from '../../core/validation.js';
+import { readCompressed } from './compressed.js';
+import { checkedRange, codedIndexSize, metadataRowSize, tableIndexSize, validateMetadataTableValidMask } from './metadata-layout.js';
 import { readCilMetadataStreams } from './metadata-streams.js';
 import { CLI_HEADER_SIZE, validateCliHeaderSize } from './cli-header.js';
 const TYPE_REF_TABLE = 0x01;
@@ -14,13 +16,6 @@ export const METHOD_SPEC_TABLE = 0x2b;
 const ASSEMBLY_REF_TABLE = 0x23;
 
 const CLI_DIRECTORY_INDEX = 14;
-
-function fail(code) { throw new TypeError(code); }
-
-function checkedRange(bytes, offset, size, code) {
-  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(size)
-    || offset < 0 || size < 0 || offset > bytes.length - size) fail(code);
-}
 
 function readU16(view, offset, code) {
   if (!Number.isSafeInteger(offset) || offset < 0 || offset + 2 > view.byteLength) fail(code);
@@ -318,29 +313,9 @@ export function buildCilCallMetadataIndex(bytes) {
   });
 }
 
-function readCompressedLength(bytes, offset, code) {
-  if (!Number.isSafeInteger(offset) || offset < 0 || offset >= bytes.length) fail(code);
-  const b0 = bytes[offset];
-  if ((b0 & 0x80) === 0) return { value:b0, next:offset + 1 };
-  if ((b0 & 0xc0) === 0x80) {
-    if (offset + 1 >= bytes.length) fail(code);
-    const value = ((b0 & 0x3f) << 8) | bytes[offset + 1];
-    if (value < 0x80) fail(code);
-    return { value, next:offset + 2 };
-  }
-  if ((b0 & 0xe0) === 0xc0) {
-    if (offset + 3 >= bytes.length) fail(code);
-    const value = ((b0 & 0x1f) * 0x1000000) + (bytes[offset + 1] << 16)
-      + (bytes[offset + 2] << 8) + bytes[offset + 3];
-    if (value < 0x4000) fail(code);
-    return { value, next:offset + 4 };
-  }
-  fail(code);
-}
-
 export function readCilMetadataBlob(heap, index, code) {
   if (!(heap instanceof Uint8Array) || !Number.isSafeInteger(index) || index < 1 || index >= heap.length) fail(code);
-  const length = readCompressedLength(heap, index, code);
+  const length = readCompressed(heap, index, code);
   if (length.value > heap.length - length.next) fail(code);
   return heap.subarray(length.next, length.next + length.value);
 }

@@ -1,7 +1,7 @@
 /* QueryAPI completeness facade for the AI tool registry. */
 export { ToolRegistry } from './registry-query-base.js';
 
-import { createHexToolRegistry as createBaseHexToolRegistry } from './registry-query-base.js';
+import { createHexToolRegistry as createBaseHexToolRegistry, replaceToolExecutor } from './registry-query-base.js';
 import { irFor } from '../../ir.js';
 import { AIError } from '../schema.js';
 import { verifyConditionalEdgeFeasibility, verifyBoundedEquivalence } from '../../symbolic/verify/index.js';
@@ -11,12 +11,6 @@ function addressText(value) {
   if (value == null) return null;
   try { return `0x${BigInt(value).toString(16)}`; } catch { return String(value); }
 }
-function replace(registry, name, execute) {
-  const current = registry.get(name);
-  if (!current) return;
-  registry.tools.set(name, Object.freeze({ ...current, execute }));
-}
-
 async function canonicalVerificationIr(registry, functionAddress) {
   if (functionAddress == null || functionAddress === '') return null;
   const model = await registry.legacyTools?.__loader?.get(functionAddress);
@@ -68,7 +62,7 @@ function bindCanonicalTarget(value, ir, label) {
 
 function installVerificationBoundary(registry) {
   const inspect = registry.get('inspect_function_region')?.execute;
-  if (inspect) replace(registry, 'inspect_function_region', async (args, callOptions = {}) => {
+  if (inspect) replaceToolExecutor(registry, 'inspect_function_region', async (args, callOptions = {}) => {
     const result = await inspect(args, callOptions);
     if (args?.view !== 'semantic-ir' || !Array.isArray(result?.results)) return result;
     const ir = await canonicalVerificationIr(registry, args.functionAddress);
@@ -93,7 +87,7 @@ function installVerificationBoundary(registry) {
     };
   });
 
-  replace(registry, 'verify_edge_feasibility', async (/** @type {Record<string, any>} */ { functionAddress, fromBlock, toBlock, edgeCondition, preconditions } = {}, callOptions = {}) => {
+  replaceToolExecutor(registry, 'verify_edge_feasibility', async (/** @type {Record<string, any>} */ { functionAddress, fromBlock, toBlock, edgeCondition, preconditions } = {}, callOptions = {}) => {
     const ir = await canonicalVerificationIr(registry, functionAddress);
     if (!ir) {
       throw new AIError('invalid_tool_call', 'verify_edge_feasibility requires functionAddress to resolve to canonical Semantic IR.');
@@ -110,7 +104,7 @@ function installVerificationBoundary(registry) {
     });
   });
 
-  replace(registry, 'verify_bounded_equivalence', async (/** @type {Record<string, any>} */ { beforeFunctionAddress, afterFunctionAddress, beforeTarget, afterTarget, preconditions } = {}, callOptions = {}) => {
+  replaceToolExecutor(registry, 'verify_bounded_equivalence', async (/** @type {Record<string, any>} */ { beforeFunctionAddress, afterFunctionAddress, beforeTarget, afterTarget, preconditions } = {}, callOptions = {}) => {
     const beforeIr = await canonicalVerificationIr(registry, beforeFunctionAddress);
     const afterIr = await canonicalVerificationIr(registry, afterFunctionAddress);
     if (!beforeIr || !afterIr) {
@@ -133,7 +127,7 @@ function installVerificationBoundary(registry) {
   // would make either the Expr fast path or a forged Semantic-IR instruction
   // proof authority. Until the tool can bind both sides to a trusted producer,
   // it must fail closed rather than mint PROVED/REFUTED authority (#4132).
-  replace(registry, 'verify_patch_equivalence', async (/** @type {Record<string, any>} */ { originalTarget, patchedTarget } = {}) => {
+  replaceToolExecutor(registry, 'verify_patch_equivalence', async (/** @type {Record<string, any>} */ { originalTarget, patchedTarget } = {}) => {
     rejectUntrustedExpr(originalTarget, 'originalTarget');
     rejectUntrustedExpr(patchedTarget, 'patchedTarget');
     throw new AIError(
@@ -166,7 +160,7 @@ function isCanonicalRuntimeConfirmation(result) {
 function bridgeRuntimeVerifierAuthority(registry) {
   const current = registry.get('verify_runtime_hypothesis');
   if (!current) return;
-  replace(registry, 'verify_runtime_hypothesis', async (args, callOptions = {}) => {
+  replaceToolExecutor(registry, 'verify_runtime_hypothesis', async (args, callOptions = {}) => {
     const result = await current.execute(args, callOptions);
     if (result?.verified === true || result?.verification?.verified === true) return result;
     if (!isCanonicalRuntimeConfirmation(result)) return result;
@@ -188,7 +182,7 @@ export function createHexToolRegistry(context = {}, options = {}) {
   if (context?.analysisAuthority !== 'AnalysisQueryAPI') return registry;
 
   if (typeof context.getDecompile === 'function') {
-    replace(registry, 'decompile_function', async (/** @type {Record<string, any>} */ { functionAddress } = {}, execution = {}) => {
+    replaceToolExecutor(registry, 'decompile_function', async (/** @type {Record<string, any>} */ { functionAddress } = {}, execution = {}) => {
       const value = await context.getDecompile(functionAddress, { signal:execution.signal ?? null });
       const text = typeof value === 'string'
         ? value

@@ -323,3 +323,41 @@ test('Hotspot 1: shouldAbort fails closed immediately on multi-block CFG travers
   assert.ok(polls2 >= 1, 'shouldAbort must be polled during CFG traversal');
   assert.equal(f2.retNode.text, 'return local_8;');
 });
+
+test('both stack recoveries keep the same printed return, metadata and source mapping', () => {
+  const source = { ir: [22], rows: [12], addresses: [65584n] };
+  for (const recover of [recoverExactStackReturn, recoverExactStackPhiExpressions]) {
+    const { result, opts } = buildDiamondChainFixture({ diamonds: 3, storeAtBlock: 3 });
+    recover(result, opts);
+    assert.equal(result.pseudocode, '    return a;');
+    assert.deepEqual(result.lines, [{
+      kind: 'stmt', indent: 1, text: 'return a;', row: 12, addr: 65584n, note: null, source,
+    }]);
+    assert.deepEqual(result.sourceMap, [{ outputStartLine: 1, outputEndLine: 1, source, kind: 'stmt' }]);
+    assert.equal(result.lines[0].source, result.cAst.body[0].source);
+  }
+});
+
+test('stack recovery preserves per-pass time limits and reports each exhausted budget once', async () => {
+  const { createRecoveryJournal } = await import('../../js/decompiler/passes/stack-recovery.js');
+  const result = {};
+  for (const [limits, expected] of [
+    [{ minMs: 3, maxMs: 10, divisor: 5 }, [3, 6, 10]],
+    [{ minMs: 4, maxMs: 12, divisor: 4 }, [4, 7.5, 12]],
+  ]) {
+    assert.deepEqual([1, 30, 200].map(decompilerTimeBudgetMs =>
+      createRecoveryJournal(result, { decompilerTimeBudgetMs }, limits).engine.budget.timeBudgetMs), expected);
+    const { budget } = createRecoveryJournal(result, {
+      transformDeadline: 25, transformClock: () => 23, transformDeadlineReason: 'test-deadline',
+    }, limits).engine;
+    assert.equal(budget.timeBudgetMs, 2);
+    budget.onBudgetExceeded('work-budget');
+    budget.onBudgetExceeded('deadline');
+  }
+  assert.equal(result.degraded, true);
+  assert.deepEqual(result.degradationReasons, ['transform-work-budget', 'test-deadline']);
+  assert.deepEqual(result.warnings, [
+    'Decompiler rewrite budget reached; output was conservatively degraded.',
+    'Decompiler pass budget exhausted before optional transforms; the result was conservatively degraded.',
+  ]);
+});

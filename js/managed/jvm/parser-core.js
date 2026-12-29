@@ -1,3 +1,6 @@
+import { fail } from '../../core/validation.js';
+import { asUint8Array } from '../shared/bytes.js';
+import { isValidJvmBinaryName, validUnqualifiedName } from './constant-pool.js';
 import { deepFreeze } from '../../core/identity/index.js';
 import { createManagedImageId, createManagedModuleId } from '../shared/identity.js';
 import { parseJvmFieldDescriptor, parseJvmMethodDescriptor } from './descriptors.js';
@@ -5,7 +8,6 @@ import { validateJvmMethodFlags } from './method-flags.js';
 import { validateJvmFieldFlags } from './field-flags.js';
 import { validateJvmClassFlags } from './class-flags.js';
 
-function fail(code){throw new TypeError(code);}
 function checkedRange(limit,offset,size,code){if(!Number.isSafeInteger(offset)||!Number.isSafeInteger(size)||offset<0||size<0||offset>limit||size>limit-offset)fail(code);}
 function claimMemberSignature(seen,name,descriptor,code){let descriptors=seen.get(name);if(!descriptors){descriptors=new Set();seen.set(name,descriptors);}if(descriptors.has(descriptor))fail(code);descriptors.add(descriptor);}
 const JVM_CLASS_VERSIONS = new Map([
@@ -41,14 +43,13 @@ const CONSTANT_VALUE_TAGS = Object.freeze({
 });
 function classVersionInfo(major,minor){const version=JVM_CLASS_VERSIONS.get(major);if(!version||!Number.isInteger(minor)||minor<0)return null;if(minor<=version.maxMinor)return version;return null;}
 const MACHO_FAT_CPU_TYPES=new Set([6,7,10,11,12,14,15,18,0x01000007,0x0100000c,0x0200000c,0x01000012]);
-function toUint8Array(bytes){if(bytes instanceof Uint8Array)return bytes;if(ArrayBuffer.isView(bytes))return new Uint8Array(bytes.buffer,bytes.byteOffset,bytes.byteLength);if(bytes instanceof ArrayBuffer)return new Uint8Array(bytes);return new Uint8Array(bytes);}
 function isMachoFatHeader(u8){if(u8.length<28)return false;const v=new DataView(u8.buffer,u8.byteOffset,u8.byteLength);const nfat=v.getUint32(4,false);if(nfat<1||nfat>64)return false;const headerEnd=8+nfat*20;if(headerEnd>u8.length)return false;for(let i=0;i<nfat;i++){const off=8+i*20,cputype=v.getUint32(off,false),sliceOff=v.getUint32(off+8,false),sliceSize=v.getUint32(off+12,false),align=v.getUint32(off+16,false);if(!MACHO_FAT_CPU_TYPES.has(cputype))return false;if(align>30||sliceOff<headerEnd||sliceSize===0||sliceOff>u8.length||sliceSize>u8.length-sliceOff)return false;}return true;}
-export function probeJvm(bytes){if(!bytes)return{supported:false,confidence:0,reason:'too-small'};const u8=toUint8Array(bytes);if(u8.length<10)return{supported:false,confidence:0,reason:'too-small'};if(u8[0]!==0xca||u8[1]!==0xfe||u8[2]!==0xba||u8[3]!==0xbe)return{supported:false,confidence:0,reason:'invalid-magic'};if(isMachoFatHeader(u8))return{supported:false,confidence:0,reason:'macho-fat-binary'};const minor=(u8[4]<<8)|u8[5],major=(u8[6]<<8)|u8[7],formatVersion=`class-${major}.${minor}`,version=classVersionInfo(major,minor);if(!version)return{supported:false,confidence:0.95,reason:'unsupported-version',formatVersion};return{supported:true,confidence:1,formatVersion,vmSpecEdition:version.vmSpecEdition};}
+export function probeJvm(bytes){if(!bytes)return{supported:false,confidence:0,reason:'too-small'};const u8=asUint8Array(bytes);if(u8.length<10)return{supported:false,confidence:0,reason:'too-small'};if(u8[0]!==0xca||u8[1]!==0xfe||u8[2]!==0xba||u8[3]!==0xbe)return{supported:false,confidence:0,reason:'invalid-magic'};if(isMachoFatHeader(u8))return{supported:false,confidence:0,reason:'macho-fat-binary'};const minor=(u8[4]<<8)|u8[5],major=(u8[6]<<8)|u8[7],formatVersion=`class-${major}.${minor}`,version=classVersionInfo(major,minor);if(!version)return{supported:false,confidence:0.95,reason:'unsupported-version',formatVersion};return{supported:true,confidence:1,formatVersion,vmSpecEdition:version.vmSpecEdition};}
 const ASCII_DECODER=new TextDecoder('ascii');
 function decodeMutf8(bytes){let pureAscii=true;for(let i=0;i<bytes.length;i++){const b=bytes[i];if(b===0||b>=0x80){pureAscii=false;break;}}if(pureAscii)return bytes.length===0?'':ASCII_DECODER.decode(bytes);let pos=0,chars=[];while(pos<bytes.length){const b1=bytes[pos++];if(b1>=0x01&&b1<=0x7f){chars.push(String.fromCharCode(b1));continue;}if((b1&0xe0)===0xc0){if(pos>=bytes.length)fail('jvm-invalid-modified-utf8');const b2=bytes[pos++];if((b2&0xc0)!==0x80)fail('jvm-invalid-modified-utf8');const value=((b1&0x1f)<<6)|(b2&0x3f);if(value===0){if(b1!==0xc0||b2!==0x80)fail('jvm-invalid-modified-utf8');}else if(value<0x80)fail('jvm-invalid-modified-utf8');chars.push(String.fromCharCode(value));continue;}if((b1&0xf0)===0xe0){if(pos+1>=bytes.length)fail('jvm-invalid-modified-utf8');const b2=bytes[pos++],b3=bytes[pos++];if((b2&0xc0)!==0x80||(b3&0xc0)!==0x80)fail('jvm-invalid-modified-utf8');const value=((b1&0x0f)<<12)|((b2&0x3f)<<6)|(b3&0x3f);if(value<0x800)fail('jvm-invalid-modified-utf8');chars.push(String.fromCharCode(value));continue;}fail('jvm-invalid-modified-utf8');}return chars.join('');}
 
 export function parseJvm(bytes,options={}){
-  const probe=probeJvm(bytes);if(!probe.supported)fail(probe.reason==='unsupported-version'?'jvm-unsupported-version':'jvm-unsupported-binary');const u8=toUint8Array(bytes);const view=new DataView(u8.buffer,u8.byteOffset,u8.byteLength);const ensure=(o,s,c='jvm-truncated-class')=>checkedRange(u8.length,o,s,c);ensure(0,10,'jvm-truncated-header');
+  const probe=probeJvm(bytes);if(!probe.supported)fail(probe.reason==='unsupported-version'?'jvm-unsupported-version':'jvm-unsupported-binary');const u8=asUint8Array(bytes);const view=new DataView(u8.buffer,u8.byteOffset,u8.byteLength);const ensure=(o,s,c='jvm-truncated-class')=>checkedRange(u8.length,o,s,c);ensure(0,10,'jvm-truncated-header');
   const minorVersion=view.getUint16(4,false),majorVersion=view.getUint16(6,false),cpCount=view.getUint16(8,false);const constantPool=[null];let pos=10;
   for(let i=1;i<cpCount;i++){if(pos>=u8.length)fail('jvm-truncated-constant-pool');const tag=u8[pos++],minMajor=CP_TAG_MIN_MAJOR.get(tag);if(minMajor!==undefined&&majorVersion<minMajor)fail(`jvm-invalid-cp-tag-version-${tag}`);switch(tag){
     case 1:{ensure(pos,2,'jvm-truncated-cp-utf8');const len=view.getUint16(pos,false);pos+=2;ensure(pos,len,'jvm-truncated-cp-utf8');constantPool.push({tag:1,value:decodeMutf8(u8.subarray(pos,pos+len))});pos+=len;break;}
@@ -103,23 +104,17 @@ export function parseJvm(bytes,options={}){
   }
   function parseFieldDescriptorAt(idx) { return memoizedDescriptorParse(fieldDescriptorMemo, idx, parseJvmFieldDescriptor); }
   function parseMethodDescriptorAt(idx) { return memoizedDescriptorParse(methodDescriptorMemo, idx, parseJvmMethodDescriptor); }
-  // JVMS §4.2.1 binary class/interface name (internal form): identifiers are
-  // non-empty UTF-8 sequences of alphanumerics plus $/_ and must not contain
-  // ';' '[' or '/'. Internal names use '/' as the package separator, so an
-  // empty segment ('a//b', leading/trailing '/') or a '[' is malformed (#7162).
-  // Single allocation-free pass: no split()/array churn (#8718).
-  function isValidBinaryName(name){if(typeof name!=='string'||name.length===0)return false;if(name[0]==='/'||name[name.length-1]==='/')return false;for(let i=0;i<name.length;i++){const ch=name[i];if(ch==='.'||ch==='['||ch===';')return false;if(ch==='/'&&name[i+1]==='/')return false;}return true;}
   // JVMS §4.4.1: a CONSTANT_Class_info name may also be a field descriptor for
   // an array type (e.g. '[I', '[Ljava/lang/String;').
-  function computeClassInfoNameValidity(name){if(isValidBinaryName(name))return{valid:true};if(name.startsWith('[')){try{return{valid:parseJvmFieldDescriptor(name)!==undefined};}catch(error){return{error};}}return{valid:false};}
+  function computeClassInfoNameValidity(name){if(isValidJvmBinaryName(name))return{valid:true};if(name.startsWith('[')){try{return{valid:parseJvmFieldDescriptor(name)!==undefined};}catch(error){return{error};}}return{valid:false};}
   // JVMS §4.1: this_class/super_class/interfaces must name a class or
   // interface — an array descriptor is never a defining class identity (#7162).
   function requireClassName(idx,code='jvm-invalid-class-index'){const entry=requireCp(idx,7,code);const nameIndex=entry.nameIndex;const name=requireUtf8(nameIndex,`${code}-name`);let outcome=classInfoNameMemo.get(nameIndex);if(outcome===undefined){useScanWork(name);outcome=computeClassInfoNameValidity(name);classInfoNameMemo.set(nameIndex,outcome);}if(outcome.error)throw outcome.error;if(!outcome.valid)fail(code);return name;}
-  function requireDefiningClassName(idx,code){const name=requireClassName(idx,code);const nameIndex=constantPool[idx].nameIndex;let binary=binaryNameMemo.get(nameIndex);if(binary===undefined){useScanWork(name);binary=isValidBinaryName(name);binaryNameMemo.set(nameIndex,binary);}if(!binary)fail(code);return name;}
+  function requireDefiningClassName(idx,code){const name=requireClassName(idx,code);const nameIndex=constantPool[idx].nameIndex;let binary=binaryNameMemo.get(nameIndex);if(binary===undefined){useScanWork(name);binary=isValidJvmBinaryName(name);binaryNameMemo.set(nameIndex,binary);}if(!binary)fail(code);return name;}
   // JVMS §4.2.2 unqualified member names are non-empty and must not contain
   // '.', ';', '[' or '/'. '<' and '>' are additionally restricted only for
   // ordinary method names; <init>/<clinit> are the special method names.
-  function isValidUnqualifiedName(name,{method=false}={}){if(typeof name!=='string'||name.length===0)return false;if(/[.;[\/]/.test(name))return false;if(method&&(name==='<init>'||name==='<clinit>'))return true;if(method&&/[<>]/.test(name))return false;return true;}
+  function isValidUnqualifiedName(name,{method=false}={}){if(!validUnqualifiedName(name))return false;if(method&&(name==='<init>'||name==='<clinit>'))return true;if(method&&/[<>]/.test(name))return false;return true;}
   function requireMemberName(idx,code,{method=false}={}){return memoizeCheck(method?memberMethodNameMemo:memberNameMemo,idx,code,(name)=>isValidUnqualifiedName(name,{method}));}
   function parseNameAndTypeDescriptor(index,kind,code){const nameAndType=requireCp(index,12,code);const descriptorIndex=nameAndType.descriptorIndex;requireUtf8(descriptorIndex,`${code}-descriptor-index`);if(kind==='field')parseFieldDescriptorAt(descriptorIndex);else parseMethodDescriptorAt(descriptorIndex);return nameAndType;}
   function validateMemberRef(entry){
@@ -143,7 +138,7 @@ export function parseJvm(bytes,options={}){
     case 17:{const nat=parseNameAndTypeDescriptor(entry.nameAndTypeIndex,'field','jvm-invalid-cp-dynamic-name-and-type-index');const name=requireMemberName(nat.nameIndex,'jvm-invalid-cp-dynamic-name',{method:false});if(name==='<init>'||name==='<clinit>')fail('jvm-invalid-cp-dynamic-name');break;}
     case 18:{const nat=parseNameAndTypeDescriptor(entry.nameAndTypeIndex,'method','jvm-invalid-cp-dynamic-name-and-type-index');const name=requireMemberName(nat.nameIndex,'jvm-invalid-cp-dynamic-name',{method:true});if(name==='<init>'||name==='<clinit>')fail('jvm-invalid-cp-dynamic-name');break;}
     case 19:{const modName=requireUtf8(entry.nameIndex,'jvm-invalid-cp-module-name-index');if(modName.length===0)fail('jvm-invalid-cp-module-name');for(let m=0;m<modName.length;m++){const c=modName.charCodeAt(m);if(c<=0x1f||c===0x3a||c===0x40)fail('jvm-invalid-cp-module-name');if(c===0x5c){if(m+1>=modName.length)fail('jvm-invalid-cp-module-name');const n=modName.charCodeAt(++m);if(n!==0x5c&&n!==0x3a&&n!==0x40)fail('jvm-invalid-cp-module-name');}}break;}
-    case 20:{const pkgName=requireUtf8(entry.nameIndex,'jvm-invalid-cp-package-name-index');if(!isValidBinaryName(pkgName))fail('jvm-invalid-cp-package-name');break;}
+    case 20:{const pkgName=requireUtf8(entry.nameIndex,'jvm-invalid-cp-package-name-index');if(!isValidJvmBinaryName(pkgName))fail('jvm-invalid-cp-package-name');break;}
   }}for(let i=1;i<constantPool.length;i++){const entry=constantPool[i];if(!entry||entry.tag!==12)continue;const isField=!fieldDescriptorMemo.get(entry.descriptorIndex)?.error;if(isField){const name=requireMemberName(entry.nameIndex,'jvm-invalid-cp-nameandtype-name',{method:false});if(name==='<init>'||name==='<clinit>')fail('jvm-invalid-cp-nameandtype-name');}else{requireMemberName(entry.nameIndex,'jvm-invalid-cp-nameandtype-name',{method:true});}}}
   function validateModuleConstants(accessFlags){if((accessFlags&0x8000)!==0)return;for(const entry of constantPool){if(entry&&(entry.tag===19||entry.tag===20))fail('jvm-invalid-cp-module-context');}}
   function validateBootstrapMethodReferences(bootstrapMethodsCount){for(const entry of constantPool){if(entry&&(entry.tag===17||entry.tag===18)&&(bootstrapMethodsCount===null||entry.bootstrapMethodAttrIndex>=bootstrapMethodsCount))fail('jvm-invalid-cp-bootstrap-method-index');}}

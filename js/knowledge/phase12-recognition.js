@@ -1,10 +1,10 @@
+import { sortedStringValues as list } from '../core/validation.js';
 import { deepFreeze, stableDigest } from '../core/identity/index.js';
 import { importPhase12Package } from '../phase12/package-envelope.js';
 
 export const RECOGNITION_ALGORITHM_VERSION = 'hex-recognition-phase12-v1';
 export const MATCH_TIERS = Object.freeze(['exact-content', 'relocation-normalized', 'structural', 'semantic', 'capability']);
 
-function list(value) { return [...new Set((Array.isArray(value) ? value : []).map(String).filter(Boolean))].sort(); }
 function tierRank(value) { const index = MATCH_TIERS.indexOf(value); return index < 0 ? MATCH_TIERS.length : index; }
 
 function authorityText(values, code) {

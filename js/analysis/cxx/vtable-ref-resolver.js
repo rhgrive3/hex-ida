@@ -13,6 +13,7 @@
  *
  * WASM-accelerated via `hex_scan_arm64_vtable_refs` with 1:1 JS fallback parity.
  */
+import { toNonNegativeBigInt as toBigIntSafe } from '../../core/address.js';
 import { automaticReferences } from './auto-rtti-wasm.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../../core/hex-engine-bridge.js';
@@ -22,22 +23,6 @@ const BLOOM_WORDS = 512; // 16,384-bit 4 KiB-page Bloom filter
 const BLOOM_MASK = (BLOOM_WORDS * 32) - 1;
 const TWO_POW_32 = 4294967296;
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
-
-function toBigIntSafe(v) {
-  if (typeof v === 'bigint') return v >= 0n ? v : null;
-  if (typeof v === 'number') return Number.isSafeInteger(v) && v >= 0 ? BigInt(v) : null;
-  if (typeof v === 'string') {
-    const s = v.trim();
-    if (!s) return null;
-    try {
-      const b = BigInt(s);
-      return b >= 0n ? b : null;
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
 
 function toSafeVaNumber(v) {
   if (typeof v === 'bigint') {

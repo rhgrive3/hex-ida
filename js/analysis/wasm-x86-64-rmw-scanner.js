@@ -3,6 +3,8 @@
  * WASM-accelerated via `hex_scan_x86_64_rmw_fields` and `hex_classify_x86_64_behavior`
  * with 1:1 JS fallback parity.
  */
+import { toU8, getStandaloneHeapBase, normalizeEngineOpts } from './common/scanner-input.js';
+import { BEHAVIOR_CATEGORY, makeInvalidBehaviorResult, satMul1000 } from './common/behavior-classifier.js';
 import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { isRetiredEngine, withScannerScratch } from '../core/wasm-scratch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
@@ -18,47 +20,12 @@ const RMW_HIT_BYTES = 20;
 const BEHAVIOR_OUT_BYTES = 32;
 const MAX_BISECT_DEPTH = 12;
 
-export const BEHAVIOR_CATEGORY = Object.freeze({
-  NONE: 0,
-  DRAIN: 1,
-  ACCUM: 2,
-  RATIO: 3,
-  CRYPTO: 4,
-  ACCESSOR: 5,
-});
-
-function toU8(bytes) {
-  if (bytes instanceof Uint8Array) return bytes;
-  if (ArrayBuffer.isView(bytes)) {
-    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  }
-  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
-  return null;
-}
+export { BEHAVIOR_CATEGORY };
 
 function isX86_64Arch(arch) {
   if (arch == null || arch === '') return true;
   const norm = String(arch).trim().toLowerCase();
   return norm === '' || norm === 'x86_64' || norm === 'x64' || norm === 'amd64';
-}
-
-function normalizeEngineOpts(opts) {
-  if (!opts || typeof opts !== 'object') return null;
-  if (opts.engine != null && opts._engine == null) {
-    return { ...opts, _engine: opts.engine };
-  }
-  return opts;
-}
-
-function getStandaloneHeapBase(ex) {
-  const hb = ex.__heap_base;
-  let base = 65536;
-  if (typeof hb === 'number' && Number.isFinite(hb) && (hb >>> 0) > 0) {
-    base = hb >>> 0;
-  } else if (hb && typeof hb.value === 'number' && Number.isFinite(hb.value) && (hb.value >>> 0) > 0) {
-    base = hb.value >>> 0;
-  }
-  return ((base + 7) & ~7) >>> 0;
 }
 
 function ensureWasmMemory(memory, neededEnd) {
@@ -1282,29 +1249,6 @@ function isBitwiseInsn(d) {
     if (op >= 0xC8 && op <= 0xCF) return true;
   }
   return false;
-}
-
-function satMul1000(count, weight) {
-  if (count <= 0 || weight <= 0) return 0;
-  const prod = count * weight;
-  return prod > 1000 ? 1000 : prod;
-}
-
-function makeInvalidBehaviorResult({ truncated = false, unsupportedArch = false } = {}) {
-  return {
-    valid: false,
-    drainScore: 0,
-    accumScore: 0,
-    ratioScore: 0,
-    cryptoScore: 0,
-    accessorScore: 0,
-    topCategory: BEHAVIOR_CATEGORY.NONE,
-    insnCount: 0,
-    flags: 0,
-    engine: 'js',
-    truncated,
-    unsupportedArch,
-  };
 }
 
 function classifyX86_64BehaviorJs(u8, truncated) {

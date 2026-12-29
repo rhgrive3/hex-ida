@@ -3,11 +3,10 @@
  * host-owned parameter bindings and the existing nominal/conformance index.
  * Even a consistent declaration does not prove a runtime instantiation.
  */
-import { createEntityId, deepFreeze, stableDigest, stableStringify, lossyTypeWitness } from '../../core/identity/index.js';
+import { createEntityId, deepFreeze, stableStringify, lossyTypeWitness, typedValueDigest as typedDigest } from '../../core/identity/index.js';
 import { assertScopedAnalysisWork } from '../../core/budgets/scoped-work.js';
 import { snapshotContractData, recordFields, exactString, exactInteger, exactEnum, unsignedAddress, contractFail } from '../../core/identity/structured.js';
 export const SWIFT_GENERIC_ENVIRONMENT_SCHEMA = 'swift-generic-environment-declarations/v1';
-const typedDigest = value => stableDigest({ value, typed: lossyTypeWitness(value) });
 const parameterKey = value => `${value.depth}:${value.index}`;
 function parameter(value) {
   recordFields(value, ['depth', 'index'], 'swift-generic-parameter-fields');

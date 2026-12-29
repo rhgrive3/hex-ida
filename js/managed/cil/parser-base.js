@@ -1,10 +1,11 @@
+import { fail } from '../../core/validation.js';
+import { readCompressed, parseArrayShape } from './compressed.js';
+import { normalizeManagedBytes } from '../shared/bytes.js';
 import { deepFreeze } from '../../core/identity/index.js';
 import { createManagedImageId, createManagedModuleId } from '../shared/identity.js';
 import { CLI_HEADER_SIZE, validateCliHeaderSize } from './cli-header.js';
-import { validateMetadataTableValidMask } from './metadata-layout.js';
+import { checkedRange, metadataRowSize, validateMetadataTableValidMask } from './metadata-layout.js';
 import { createCilMetadataAdmission, isCilMetadataResourceLimit, isCilMetadataBudgetConfigError } from './metadata-budget.js';
-
-function fail(code) { throw new TypeError(code); }
 
 const CLI_DIRECTORY_INDEX = 14;
 const METHOD_DEF_TABLE = 0x06;
@@ -12,13 +13,6 @@ const STANDALONE_SIG_TABLE = 0x11;
 const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const UTF8_DECODER = new TextDecoder('utf-8');
 const ASCII_DECODER = new TextDecoder('ascii');
-
-function checkedRange(bytes, offset, size, code) {
-  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(size) || offset < 0 || size < 0 || offset > bytes.length - size) {
-    fail(code);
-  }
-  return { offset, size, end: offset + size };
-}
 
 function readU32(view, offset, code = 'cil-truncated-structure') {
   if (offset < 0 || offset + 4 > view.byteLength) fail(code);
@@ -67,7 +61,6 @@ function parseStringsHeap(bytes, offset, size, admission = null) {
   }
   return strings;
 }
-
 
 function readPeCliLayout(bytes, view) {
   if (bytes.length < 64 || bytes[0] !== 0x4d || bytes[1] !== 0x5a) return null;
@@ -181,70 +174,6 @@ function readPeCliLayout(bytes, view) {
   });
 }
 
-function codedIndexSize(rowCounts, tables, tagBits) {
-  const maxRows = Math.max(...tables.map((table) => rowCounts[table] || 0));
-  return maxRows < (1 << (16 - tagBits)) ? 2 : 4;
-}
-
-function tableIndexSize(rowCounts, table) {
-  return (rowCounts[table] || 0) < 0x10000 ? 2 : 4;
-}
-
-function metadataRowSize(table, rowCounts, heapSizes) {
-  const stringIndexSize = (heapSizes & 0x01) !== 0 ? 4 : 2;
-  const guidIndexSize = (heapSizes & 0x02) !== 0 ? 4 : 2;
-  const blobIndexSize = (heapSizes & 0x04) !== 0 ? 4 : 2;
-  switch (table) {
-    case 0x00: // Module
-      return 2 + stringIndexSize + guidIndexSize * 3;
-    case 0x01: // TypeRef
-      return codedIndexSize(rowCounts, [0x00, 0x01, 0x1a, 0x23], 2) + stringIndexSize * 2;
-    case 0x02: // TypeDef
-      return 4 + stringIndexSize * 2
-        + codedIndexSize(rowCounts, [0x01, 0x02, 0x1b], 2)
-        + tableIndexSize(rowCounts, 0x04)
-        + tableIndexSize(rowCounts, METHOD_DEF_TABLE);
-    case 0x03: // FieldPtr
-      return tableIndexSize(rowCounts, 0x04);
-    case 0x04: // Field
-      return 2 + stringIndexSize + blobIndexSize;
-    case 0x05: // MethodPtr
-      return tableIndexSize(rowCounts, METHOD_DEF_TABLE);
-    case METHOD_DEF_TABLE: // MethodDef
-      return 4 + 2 + 2 + stringIndexSize + blobIndexSize + tableIndexSize(rowCounts, rowCounts[0x07] ? 0x07 : 0x08);
-    case 0x07: // ParamPtr
-      return tableIndexSize(rowCounts, 0x08);
-    case 0x08: // Param
-      return 2 + 2 + stringIndexSize;
-    case 0x09: // InterfaceImpl
-      return tableIndexSize(rowCounts, 0x02)
-        + codedIndexSize(rowCounts, [0x01, 0x02, 0x1b], 2);
-    case 0x0a: // MemberRef
-      return codedIndexSize(rowCounts, [0x02, 0x01, 0x1a, 0x06, 0x1b], 3)
-        + stringIndexSize + blobIndexSize;
-    case 0x0b: // Constant
-      return 2 + codedIndexSize(rowCounts, [0x04, 0x08, 0x17], 2) + blobIndexSize;
-    case 0x0c: // CustomAttribute
-      return codedIndexSize(
-        rowCounts,
-        [0x06, 0x04, 0x01, 0x02, 0x08, 0x09, 0x0a, 0x00, 0x0e, 0x17, 0x14, 0x11, 0x1a, 0x1b, 0x20, 0x23, 0x26, 0x27, 0x28, 0x2a, 0x2c, 0x2b],
-        5,
-      ) + codedIndexSize(rowCounts, [0x06, 0x0a], 3) + blobIndexSize;
-    case 0x0d: // FieldMarshal
-      return codedIndexSize(rowCounts, [0x04, 0x08], 1) + blobIndexSize;
-    case 0x0e: // DeclSecurity
-      return 2 + codedIndexSize(rowCounts, [0x02, 0x06, 0x20], 2) + blobIndexSize;
-    case 0x0f: // ClassLayout
-      return 2 + 4 + tableIndexSize(rowCounts, 0x02);
-    case 0x10: // FieldLayout
-      return 4 + tableIndexSize(rowCounts, 0x04);
-    case STANDALONE_SIG_TABLE: // StandAloneSig
-      return blobIndexSize;
-    default:
-      fail(`cil-metadata-table-unsupported:${table}`);
-  }
-}
-
 function readHeapIndex(view, offset, size, code) {
   return size === 2 ? readU16(view, offset, code) : readU32(view, offset, code);
 }
@@ -273,10 +202,14 @@ function parseMetadataTables(bytes, view, tableStream, stringStream = null) {
   const standAloneSigBlobIndexes = [];
   let moduleName = null;
   const blobIndexSize = (heapSizes & 0x04) !== 0 ? 4 : 2;
+  // This base scan reads TypeDef list widths from Field and MethodDef.
+  // The full metadata reader uses the pointer tables when present.
+  const baseCounts = rowCounts.slice();
+  baseCounts[0x03] = baseCounts[0x05] = 0;
   for (let table = 0; table <= STANDALONE_SIG_TABLE; table++) {
     const rows = rowCounts[table] || 0;
     if (rows === 0) continue;
-    const rowSize = metadataRowSize(table, rowCounts, heapSizes);
+    const rowSize = metadataRowSize(table, baseCounts, heapSizes);
     if (!Number.isSafeInteger(rowSize) || rowSize < 1 || rows > Math.floor((end - pos) / rowSize)) {
       fail('cil-metadata-table-data-truncated');
     }
@@ -312,23 +245,8 @@ function parseMetadataTables(bytes, view, tableStream, stringStream = null) {
   return Object.freeze({ methodRvas, standAloneSigBlobIndexes, typeDefOrRefCounts, moduleName });
 }
 
-function readSignatureCompressed(bytes, offset, code = 'cil-invalid-local-var-signature') {
-  let parsed;
-  try {
-    parsed = readCompressedInt(bytes, offset);
-  } catch {
-    fail(code);
-  }
-  const b0 = bytes[offset];
-  if (((b0 & 0xc0) === 0x80 && parsed.value < 0x80)
-    || ((b0 & 0xe0) === 0xc0 && parsed.value < 0x4000)) {
-    fail(code);
-  }
-  return parsed;
-}
-
 function parseTypeDefOrRefEncoded(bytes, offset, code, typeDefOrRefCounts = null, allowTypeSpec = true) {
-  const parsed = readSignatureCompressed(bytes, offset, code);
+  const parsed = readCompressed(bytes, offset, code);
   const tag = parsed.value & 0x03;
   const rid = parsed.value >>> 2;
   if (tag > 2 || rid < 1 || (!allowTypeSpec && tag === 2)) fail(code);
@@ -336,56 +254,13 @@ function parseTypeDefOrRefEncoded(bytes, offset, code, typeDefOrRefCounts = null
     const rowCount = tag === 0 ? typeDefOrRefCounts.typeDef : tag === 1 ? typeDefOrRefCounts.typeRef : typeDefOrRefCounts.typeSpec;
     if (rowCount != null && rid > rowCount) fail(code);
   }
-  return parsed.nextOffset;
+  return parsed.next;
 }
 
 function consumeCustomMods(bytes, offset, code, typeDefOrRefCounts = null) {
   let pos = offset;
   while (bytes[pos] === 0x1f || bytes[pos] === 0x20) {
     pos = parseTypeDefOrRefEncoded(bytes, pos + 1, code, typeDefOrRefCounts);
-  }
-  return pos;
-}
-
-function readSignatureCompressedSigned(bytes, offset, code = 'cil-invalid-local-var-signature') {
-  let parsed;
-  try {
-    parsed = readCompressedInt(bytes, offset);
-  } catch {
-    fail(code);
-  }
-  const width = parsed.nextOffset - offset;
-  const u = parsed.value;
-  let value;
-  if (width === 1) {
-    value = (u & 1) ? ((u >> 1) - 64) : (u >> 1);
-  } else if (width === 2) {
-    value = (u & 1) ? ((u >> 1) - 8192) : (u >> 1);
-    if (value >= -64 && value <= 63) fail(code);
-  } else {
-    value = (u & 1) ? ((u >>> 1) - 268435456) : (u >>> 1);
-    if (value >= -8192 && value <= 8191) fail(code);
-  }
-  return { value, nextOffset: parsed.nextOffset };
-}
-
-function parseArrayShape(bytes, offset, code) {
-  let parsed = readSignatureCompressed(bytes, offset, code);
-  const rank = parsed.value;
-  if (rank < 1) fail(code);
-  parsed = readSignatureCompressed(bytes, parsed.nextOffset, code);
-  const sizes = parsed.value;
-  if (sizes > rank) fail(code);
-  let pos = parsed.nextOffset;
-  for (let index = 0; index < sizes; index++) {
-    pos = readSignatureCompressed(bytes, pos, code).nextOffset;
-  }
-  parsed = readSignatureCompressed(bytes, pos, code);
-  const lowerBounds = parsed.value;
-  if (lowerBounds > rank) fail(code);
-  pos = parsed.nextOffset;
-  for (let index = 0; index < lowerBounds; index++) {
-    pos = readSignatureCompressedSigned(bytes, pos, code).nextOffset;
   }
   return pos;
 }
@@ -421,7 +296,7 @@ function parseSignatureType(bytes, offset, code = 'cil-invalid-local-var-signatu
     return parseTypeDefOrRefEncoded(bytes, pos, code, typeDefOrRefCounts);
   }
   if (elementType === 0x13 || elementType === 0x1e) { // VAR / MVAR
-    return readSignatureCompressed(bytes, pos, code).nextOffset;
+    return readCompressed(bytes, pos, code).next;
   }
   if (elementType === 0x0f) { // PTR
     pos = consumeCustomMods(bytes, pos, code, typeDefOrRefCounts);
@@ -434,14 +309,14 @@ function parseSignatureType(bytes, offset, code = 'cil-invalid-local-var-signatu
   }
   if (elementType === 0x14) { // ARRAY
     pos = parseSignatureType(bytes, pos, code, depth + 1, typeDefOrRefCounts);
-    return parseArrayShape(bytes, pos, code);
+    return parseArrayShape(bytes, pos, code, false).next;
   }
   if (elementType === 0x15) { // GENERICINST
     if (bytes[pos] !== 0x11 && bytes[pos] !== 0x12) fail(code);
     pos = parseTypeDefOrRefEncoded(bytes, pos + 1, code, typeDefOrRefCounts, false);
-    const count = readSignatureCompressed(bytes, pos, code);
+    const count = readCompressed(bytes, pos, code);
     if (count.value < 1) fail(code);
-    pos = count.nextOffset;
+    pos = count.next;
     for (let index = 0; index < count.value; index++) {
       pos = parseSignatureType(bytes, pos, code, depth + 1, typeDefOrRefCounts);
     }
@@ -473,12 +348,12 @@ function parseMethodSignature(bytes, offset, code, depth, typeDefOrRefCounts = n
   const kind = callConv & 0x0f;
   if (![0x00, 0x01, 0x02, 0x03, 0x04, 0x05].includes(kind) || (callConv & 0x80) !== 0) fail(code);
   if ((callConv & 0x10) !== 0) {
-    const gen = readSignatureCompressed(bytes, offset, code);
+    const gen = readCompressed(bytes, offset, code);
     if (gen.value < 1) fail(code);
-    offset = gen.nextOffset;
+    offset = gen.next;
   }
-  const count = readSignatureCompressed(bytes, offset, code);
-  offset = parseReturnType(bytes, count.nextOffset, code, depth + 1, typeDefOrRefCounts);
+  const count = readCompressed(bytes, offset, code);
+  offset = parseReturnType(bytes, count.next, code, depth + 1, typeDefOrRefCounts);
   let sentinelSeen = false;
   for (let index = 0; index < count.value; index++) {
     if (bytes[offset] === 0x41) { // SENTINEL
@@ -494,9 +369,9 @@ function parseMethodSignature(bytes, offset, code, depth, typeDefOrRefCounts = n
 function validateLocalVarSignature(blob, typeDefOrRefCounts = null) {
   const code = 'cil-invalid-local-var-signature';
   if (!(blob instanceof Uint8Array) || blob.length < 2 || blob[0] !== 0x07) fail(code);
-  const count = readSignatureCompressed(blob, 1, code);
+  const count = readCompressed(blob, 1, code);
   if (count.value < 1 || count.value > 0xfffe) fail(code);
-  let pos = count.nextOffset;
+  let pos = count.next;
 
   for (let index = 0; index < count.value; index++) {
     pos = consumeCustomMods(blob, pos, code, typeDefOrRefCounts);
@@ -530,8 +405,8 @@ function localVarSignatureBlob(bytes, token, metadataInfo) {
   }
   checkedRange(bytes, blobStream.offset, blobStream.size, 'cil-metadata-blob-out-of-bounds');
   const heap = bytes.subarray(blobStream.offset, blobStream.offset + blobStream.size);
-  const lengthInfo = readSignatureCompressed(heap, blobIndex, 'cil-local-var-sig-blob-invalid');
-  const { value:length, nextOffset } = lengthInfo;
+  const lengthInfo = readCompressed(heap, blobIndex, 'cil-local-var-sig-blob-invalid');
+  const { value: length, next: nextOffset } = lengthInfo;
   if (!Number.isSafeInteger(length) || nextOffset > heap.length - length) {
     fail('cil-local-var-sig-blob-invalid');
   }
@@ -826,17 +701,8 @@ function parseMethodBody(bytes, view, offset, metadataInfo = null) {
   };
 }
 
-function normalizeCilBytes(bytes) {
-  if (!bytes) return null;
-  if (bytes instanceof Uint8Array) return bytes;
-  if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
-  if (Array.isArray(bytes)) return Uint8Array.from(bytes);
-  return null;
-}
-
 export function probeCil(bytes, options = {}) {
-  const u8 = normalizeCilBytes(bytes);
+  const u8 = normalizeManagedBytes(bytes);
   if (!u8 || u8.length < 64) return { supported: false, confidence: 0, reason: 'too-small' };
 
   // A PE image is CLI only when its optional-header CLI directory resolves
@@ -903,7 +769,7 @@ export function readCompressedInt(bytes, offset) {
 }
 
 export function parseCil(bytes, options = {}) {
-  const u8 = normalizeCilBytes(bytes);
+  const u8 = normalizeManagedBytes(bytes);
   if (!u8) fail('cil-unsupported-binary');
   const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
   const admission = options.metadataAdmission ?? createCilMetadataAdmission(options.metadataBudget ?? {});

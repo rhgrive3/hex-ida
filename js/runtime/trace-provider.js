@@ -1,11 +1,10 @@
+import { required, COMPLETENESS_RANK } from './validation.js';
+import { encodedByteLength, jsonStringByteLength } from './byte-length.js';
 import { deepFreeze, stableStringify } from '../core/identity/index.js';
 import { EVIDENCE_COMPLETENESS } from '../core/evidence/index.js';
 import { DebugAdapterError, boundedInteger } from '../debug/adapter.js';
 import { RuntimeProviderSession, createRuntimeProviderDescriptor } from './provider.js';
 import { createRuntimeEvent, createRuntimeEventBatch } from './events.js';
-
-const UTF8_ENCODER = new TextEncoder();
-const COMPLETENESS_RANK = Object.freeze({ unsupported: 0, truncated: 1, partial: 2, bounded: 3, complete: 4 });
 
 function canonicalCompleteness(value) {
   if (typeof value !== 'string' || !EVIDENCE_COMPLETENESS.includes(value)) {
@@ -21,45 +20,6 @@ function weakestCompleteness(declared, events, { loss = false, dropped = 0 } = {
   }
   if (loss || dropped > 0) result = COMPLETENESS_RANK.truncated < COMPLETENESS_RANK[result] ? 'truncated' : result;
   return result;
-}
-
-function encodedByteLength(value) { return UTF8_ENCODER.encode(value).byteLength; }
-
-function jsonStringByteLength(value, limit = Number.MAX_SAFE_INTEGER) {
-  let total = 2;
-  const add = (amount) => {
-    if (total > limit - amount) return false;
-    total += amount;
-    return true;
-  };
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    if (code === 0x22 || code === 0x5c) {
-      if (!add(2)) return limit + 1;
-      continue;
-    }
-    if (code <= 0x1f) {
-      const escapedLength = code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d ? 2 : 6;
-      if (!add(escapedLength)) return limit + 1;
-      continue;
-    }
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = value.charCodeAt(index + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        if (!add(4)) return limit + 1;
-        index += 1;
-        continue;
-      }
-      if (!add(6)) return limit + 1;
-      continue;
-    }
-    if (code >= 0xdc00 && code <= 0xdfff) {
-      if (!add(6)) return limit + 1;
-      continue;
-    }
-    if (!add(code <= 0x7f ? 1 : code <= 0x7ff ? 2 : 3)) return limit + 1;
-  }
-  return total;
 }
 
 function serializedByteArrayUpperBound(byteLength) {
@@ -139,14 +99,6 @@ function admitRecordingGraph(value, maxBytes) {
   };
 
   visit(value, 0);
-}
-
-
-function required(value, code, message) {
-  if (typeof value !== 'string') throw new DebugAdapterError(code, message || code);
-  const text = value.trim();
-  if (!text) throw new DebugAdapterError(code, message || code);
-  return text;
 }
 
 function ownedClone(value, seen = new WeakMap()) {

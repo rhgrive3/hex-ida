@@ -16,6 +16,7 @@
  *    the candidate budget.
  */
 
+import { toNonNegativeBigInt as toBigIntAddr } from '../../core/address.js';
 import { goalFromPreset } from '../../goals.js';
 import { prepareAutoRtti, collectAutoRtti } from '../auto-rank-rtti.js';
 import { scoreRttiNames } from '../auto-evidence-wasm.js';
@@ -63,22 +64,6 @@ const LAMBDA_CLOSURE_RE = /\$_\d+|::lambda\b|<lambda[_(]|\{lambda\(/;
 
 export function isLambdaClosureClass(className) {
   return typeof className === 'string' && className.length > 0 && LAMBDA_CLOSURE_RE.test(className);
-}
-
-function toBigIntAddr(v) {
-  if (typeof v === 'bigint') return v >= 0n ? v : null;
-  if (typeof v === 'number') return Number.isSafeInteger(v) && v >= 0 ? BigInt(v) : null;
-  if (typeof v === 'string') {
-    const s = v.trim();
-    if (!s) return null;
-    try {
-      const b = BigInt(s);
-      return b >= 0n ? b : null;
-    } catch {
-      return null;
-    }
-  }
-  return null;
 }
 
 function trivialMaxBytesFor(program) {

@@ -1,3 +1,4 @@
+import { toNonNegativeBigInt as toBigIntSafe } from '../../core/address.js';
 import { RangeReader } from '../../bytesource/range-reader.js';
 
 /**
@@ -30,22 +31,6 @@ const IVAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_$]*$/;
 
 const HAS_NODE_BUFFER = typeof Buffer !== 'undefined' && typeof Buffer.from === 'function';
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04;
-
-function toBigIntSafe(v) {
-  if (typeof v === 'bigint') return v >= 0n ? v : null;
-  if (typeof v === 'number') return Number.isSafeInteger(v) && v >= 0 ? BigInt(v) : null;
-  if (typeof v === 'string') {
-    const s = v.trim();
-    if (!s) return null;
-    try {
-      const b = BigInt(s);
-      return b >= 0n ? b : null;
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
 
 function normalizeSectionList(sections, bytesLen) {
   if (!Array.isArray(sections)) return [];

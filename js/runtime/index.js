@@ -1,3 +1,4 @@
+import { externalSignalAuthority, invalidExternalSignal } from './validation.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { DebugSessionManager } from './session.js';
 import { captureExperimentBinding, assertExperimentBinding } from './experiment-binding.js';
@@ -16,37 +17,8 @@ function runtimeAdapterName(value) {
   return value;
 }
 
-function invalidExternalSignal() {
-  return new DebugAdapterError('invalid-signal', 'signal must be AbortSignal-compatible');
-}
-
-function validateExternalSignal(externalSignal) {
-  if (externalSignal == null) return null;
-  if (typeof externalSignal !== 'object' && typeof externalSignal !== 'function') throw invalidExternalSignal();
-  let addEventListener;
-  let removeEventListener;
-  let aborted;
-  let reason;
-  try {
-    addEventListener = externalSignal.addEventListener;
-    removeEventListener = externalSignal.removeEventListener;
-    aborted = externalSignal.aborted;
-    if (aborted) reason = externalSignal.reason;
-  } catch {
-    throw invalidExternalSignal();
-  }
-  if (typeof addEventListener !== 'function' || typeof removeEventListener !== 'function') throw invalidExternalSignal();
-  return {
-    signal:externalSignal,
-    addEventListener,
-    removeEventListener,
-    aborted:!!aborted,
-    reason:reason ?? 'cancelled',
-  };
-}
-
 function operationController(session, externalSignal) {
-  const authority = validateExternalSignal(externalSignal);
+  const authority = externalSignalAuthority(externalSignal, 'platform');
   const controller = session.controller();
   let listener = null;
   try {
@@ -119,6 +91,17 @@ function runtimeAbortError(signal) {
   return new DebugAdapterError('cancelled', 'runtime field read cancelled');
 }
 
+function settleOnce(cleanup, resolve, reject) {
+  let settled = false;
+  return (error, value) => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    if (error) reject(error);
+    else resolve(value);
+  };
+}
+
 // A provider may accept the signal without actually interrupting its pending
 // read. Settle the caller at the boundary while retaining handlers on the
 // provider promise so a late result or rejection cannot publish evidence or
@@ -126,9 +109,6 @@ function runtimeAbortError(signal) {
 function boundedRuntimeRead(read, { signal, timeoutMs, onTimeout }) {
   let timer = null;
   let abortHandler = null;
-  let settled = false;
-  let resolveResult;
-  let rejectResult;
   const cleanup = () => {
     if (timer != null) clearTimeout(timer);
     timer = null;
@@ -137,16 +117,8 @@ function boundedRuntimeRead(read, { signal, timeoutMs, onTimeout }) {
     }
     abortHandler = null;
   };
-  const finish = (error, value) => {
-    if (settled) return;
-    settled = true;
-    cleanup();
-    if (error) rejectResult(error);
-    else resolveResult(value);
-  };
   return new Promise((resolve, reject) => {
-    resolveResult = resolve;
-    rejectResult = reject;
+    const finish = settleOnce(cleanup, resolve, reject);
     abortHandler = () => finish(runtimeAbortError(signal));
     if (signal) {
       signal.addEventListener('abort', abortHandler, { once:true });
@@ -187,25 +159,14 @@ function runtimeTraceAbortError(signal, phase, timeoutMs) {
 function boundedRuntimeTracePhase(operation, phase, deadline, timeoutMs, invoke) {
   const signal = operation.signal;
   let abortHandler = null;
-  let settled = false;
-  let resolveResult;
-  let rejectResult;
   const cleanup = () => {
     if (abortHandler) {
       try { signal.removeEventListener('abort', abortHandler); } catch { recordFallback('index:catch_L194'); }
       abortHandler = null;
     }
   };
-  const finish = (error, value) => {
-    if (settled) return;
-    settled = true;
-    cleanup();
-    if (error) rejectResult(error);
-    else resolveResult(value);
-  };
   return new Promise((resolve, reject) => {
-    resolveResult = resolve;
-    rejectResult = reject;
+    const finish = settleOnce(cleanup, resolve, reject);
     abortHandler = () => finish(runtimeTraceAbortError(signal, phase, timeoutMs));
     signal.addEventListener('abort', abortHandler, { once:true });
     if (signal.aborted) {

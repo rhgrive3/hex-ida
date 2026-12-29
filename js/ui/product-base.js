@@ -1,3 +1,4 @@
+import { noFileActions, openFilePicker } from './no-file-actions.js';
 import { X86_64_DECOMPILE_MAX_BYTES, engineRequired } from '../core/hex-engine-bridge.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { regionContainingAddress, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from '../binary/region-lookup.js';
@@ -10,7 +11,7 @@ import {
 } from './registry.js';
 import {
   h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge,
-  tabs, loadingLabel, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, statusCodeDetails, tabRail, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText, attachTouchLongPress } from './primitives.js';
+  tabs, loadingLabel, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, statusCodeDetails, tabRail, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView, visibleStringText, attachTouchLongPress } from './primitives.js';
 import { icon as uiIcon } from './icons.js';
 import { observedRangeBytesDiffer } from './diff-evidence.js';
 import { indexRowHeight } from './dense-rows.js';
@@ -1012,28 +1013,9 @@ function requireFile(app, action) {
   return null;
 }
 
-function noFileActions(app) {
-  const actions = h('div', 'ui-actions');
-  actions.append(
-    uiButton(text('ファイルを開く', 'Open file'), {
-      cls: 'ui-primary-action',
-      onClick: () => {
-        const registry = window.__hexUi?.actions;
-        if (registry?.has?.('file.open') && typeof registry.run === 'function') registry.run('file.open');
-        else document.getElementById('file-input')?.click();
-      },
-    }),
-    uiButton(text('サンプルで試す', 'Try sample'), {
-      cls: 'ui-secondary-action',
-      onClick: () => app.openSample?.(),
-    }),
-  );
-  return actions;
-}
-
 /** The one "nothing is open yet" screen body: what is missing and the two ways on. */
 export function noFileState(app) {
-  return emptyState(text('ファイルを開いてください', 'Open a file to start'), '', noFileActions(app), { icon: 'open' });
+  return emptyState(text('ファイルを開いてください', 'Open a file to start'), '', noFileActions(app, text), { icon: 'open' });
 }
 
 export function formatBlockCount(blocks, { instructions = null, size = null } = {}) {
@@ -1067,11 +1049,6 @@ export function isBinaryUnboundError(error) {
 }
 
 export function renderBinaryUnboundCard(app, { title = null, subtitle = null } = {}) {
-  const openPicker = () => {
-    const registry = window.__hexUi?.actions;
-    if (registry?.has?.('file.open') && typeof registry.run === 'function') registry.run('file.open');
-    else document.getElementById('file-input')?.click();
-  };
   const actions = h('div', 'ui-actions');
   const prevBtn = uiButton(text('前回のファイルを開く', 'Open previous file'), {
     cls: 'ui-primary-action ui-open-previous-btn',
@@ -1085,12 +1062,12 @@ export function renderBinaryUnboundCard(app, { title = null, subtitle = null } =
           return;
         }
       } catch { recordFallback('product-base:catch_L665'); }
-      openPicker();
+      openFilePicker();
     },
   });
   actions.append(
     prevBtn,
-    uiButton(text('ファイルを開く', 'Open file'), { cls: 'ui-secondary-action', onClick: openPicker }),
+    uiButton(text('ファイルを開く', 'Open file'), { cls: 'ui-secondary-action', onClick: openFilePicker }),
     uiButton(text('サンプルで試す', 'Try sample'), { cls: 'ui-secondary-action', onClick: () => app?.openSample?.() }),
   );
   const state = emptyState(
@@ -1696,9 +1673,7 @@ if (!app.store?.get?.('fileInfo')) {
               return;
             }
             toast(text(`「${name}」を選択すると前回の差分を自動で復元します。`, `Select "${name}" to restore its saved delta automatically.`));
-            const registry = window.__hexUi?.actions;
-            if (registry?.has?.('file.open') && typeof registry.run === 'function') registry.run('file.open');
-            else document.getElementById('file-input')?.click();
+            openFilePicker();
           },
         }));
       }
@@ -8120,9 +8095,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
         router.navigate('/explorer/functions', { forcePush: true });
         return true;
       case 'open': {
-        const registry = window.__hexUi?.actions;
-        if (registry?.has?.('file.open') && typeof registry.run === 'function') registry.run('file.open');
-        else document.getElementById('file-input')?.click();
+        openFilePicker();
         return true;
       }
       case 'sample': app.openSample?.(); return true;
@@ -9243,12 +9216,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       updateScreenTitle(view.root);
       syncRouteNavigation(app, router, route, routeContext);
       focusRouteHostSoon(routeHost);
-      const originalGet = view.getState;
-      return {
-        ...view,
-        getState: () => ({ ...(originalGet ? originalGet() : {}), routeScroll: routeHost.scrollTop }),
-        restoreState: (state) => { view.restoreState?.(state); restoreRouteScroll(routeHost, Number(state?.routeScroll) || 0, routeContext?.signal); },
-      };
+      return wrapRouteView(view, routeHost, (offset) => restoreRouteScroll(routeHost, offset, routeContext?.signal));
     },
   });
   router._onUserNavigation = () => { userNavigatedSinceFileOpen = true; };

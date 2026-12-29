@@ -1,3 +1,4 @@
+import { safeCount } from './paging/count.js';
 import { compactFact, createAgentTools } from '../../agent/tools.js';
 import { irFor } from '../../ir.js';
 import { semanticEvidenceIds, semanticFacts } from '../../semantic.js';
@@ -445,7 +446,6 @@ async function searchPage(context, legacy, tool, query, limit, offset, cursorFor
     source = Array.isArray(value?.results) ? value.results : [];
   }
   const rows = source.slice(0, limit).map((row) => ({ ...row, score: Number(row?.score || 0), reasons: Array.isArray(row?.reasons) ? row.reasons : [] }));
-  const finiteNumeric = (v) => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')) && Number.isFinite(Number(v)) ? Number(v) : null;
   const explicitTotal = finiteNumeric(value?.total);
   const upstreamComplete = value?.complete === true || value?.completeness?.complete === true;
   const upstreamTruncated = Boolean(value?.truncated) || Boolean(value?.completeness?.complete === false);
@@ -525,10 +525,6 @@ async function semanticFactsPage(context, legacy, functionAddress, kinds, limit,
   return pageResult({ address: addr, results: page.map(compactFact), evidence: semanticEvidenceIds(page), engine: ir ? 'semantic-ir' : null }, total, offset, page.length, next == null ? null : cursorFor(next));
 }
 
-function exactRelatedCount(value) {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
-}
-
 function relatedSide(value) {
   const rows = Array.isArray(value?.results) ? value.results : [];
   const rawOffset = value?.offset;
@@ -536,9 +532,9 @@ function relatedSide(value) {
   const rawTotal = value?.total;
   const rawComplete = value?.complete;
   const rawTruncated = value?.truncated;
-  const total = exactRelatedCount(rawTotal);
-  const malformed = (rawOffset != null && exactRelatedCount(rawOffset) !== 0)
-    || (rawReturned != null && exactRelatedCount(rawReturned) !== rows.length)
+  const total = safeCount(rawTotal);
+  const malformed = (rawOffset != null && safeCount(rawOffset) !== 0)
+    || (rawReturned != null && safeCount(rawReturned) !== rows.length)
     || (rawTotal != null && (total == null || total < rows.length))
     || (rawComplete !== undefined && typeof rawComplete !== 'boolean')
     || (rawTruncated !== undefined && typeof rawTruncated !== 'boolean')
@@ -707,11 +703,21 @@ async function inspectFunctionRegion(context, legacy, args, offset, cursorFor, o
   const selected = source.slice(offset, offset + count);
   let results;
   if (args.view === 'assembly') results = selected.map((i) => ({ id: i.id ?? i.row ?? null, row: i.row ?? null, address: addressText(i.address), mnemonic: i.mnemonic, operands: i.operands }));
-  else if (args.view === 'cfg') results = selected.map((block, index) => ({ id: block.id ?? offset + index, start: addressText(block.start ?? block.address), end: addressText(block.end), successors: (block.successors || block.succ || []).slice(0, 32), predecessors: (block.predecessors || block.pred || []).slice(0, 32) }));
+  else if (args.view === 'cfg') results = projectBlocks(selected, offset);
   else if (args.view === 'semantic-ir') results = selected.map((inst) => semanticInstruction(inst));
   else results = selected.map((line, index) => ({ line: offset + index + 1, text: String(line).slice(0, 4000) }));
   const next = offset + results.length < total ? offset + results.length : null;
   return pageResult({ functionAddress: addressText(args.functionAddress), view: args.view, results }, total, offset, results.length, next == null ? null : cursorFor(next));
+}
+
+function projectBlocks(selected, offset) {
+  return selected.map((block, index) => ({
+    id: block.id ?? offset + index,
+    start: addressText(block.start ?? block.address),
+    end: addressText(block.end),
+    successors: (block.successors || block.succ || []).slice(0, 32),
+    predecessors: (block.predecessors || block.pred || []).slice(0, 32),
+  }));
 }
 
 function semanticInstruction(inst) {
@@ -734,6 +740,11 @@ async function decompileFunction(context, legacy, address, options = {}) {
   if (legacy.decompile) return legacy.decompile(address);
   return { functionAddress: addressText(address), unavailable: true };
 }
+function finiteNumeric(value) {
+  if (typeof value !== 'number' && (typeof value !== 'string' || value.trim() === '')) return null;
+  return Number.isFinite(Number(value)) ? Number(value) : null;
+}
+
 function reportedOffset(value) {
   const raw = value?.offset ?? value?.pageOffset ?? value?.pagination?.offset;
   const n = Number(raw);
@@ -743,7 +754,6 @@ function reportedOffset(value) {
 function externalArrayPage(value, rows, { offset = 0, limit, localOffset = 0, cursorFor = null, base = {} } = {}) {
   const available = rows.slice(localOffset);
   const page = available.slice(0, limit);
-  const finiteNumeric = (v) => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')) && Number.isFinite(Number(v)) ? Number(v) : null;
   const explicitTotal = finiteNumeric(value?.total ?? value?.completeness?.total);
   const upstreamComplete = value?.complete === true || value?.completeness?.complete === true;
   const upstreamTruncated = value?.truncated === true || value?.complete === false || value?.completeness?.complete === false;
@@ -791,7 +801,7 @@ async function getCfg(context, legacy, address, limit, offset = 0, cursorFor = n
   const model = await legacy.__loader.get(address);
   const all = model?.blocks || model?.cfg?.blocks || [];
   const selected = all.slice(offset, offset + limit);
-  const blocks = selected.map((block, index) => ({ id: block.id ?? offset + index, start: addressText(block.start ?? block.address), end: addressText(block.end), successors: (block.successors || block.succ || []).slice(0, 32), predecessors: (block.predecessors || block.pred || []).slice(0, 32) }));
+  const blocks = projectBlocks(selected, offset);
   const next = offset + blocks.length < all.length ? offset + blocks.length : null;
   return pageResult({ functionAddress: addressText(address), blocks }, all.length, offset, blocks.length, next != null && cursorFor ? cursorFor(next) : null);
 }

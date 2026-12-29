@@ -13,7 +13,7 @@ import {
   createArm64RegisterRead,
   createArm64RegisterWrite,
 } from './addressing.js';
-import { arm64EffectIdentityContext, canonicalAddressValue, instructionMnemonic } from './common.js';
+import { arm64EffectIdentityContext, canonicalAddressValue, instructionMnemonic, memoryOperands as operandsOf } from './common.js';
 
 const STRUCTURE_MEMORY_MNEMONICS = new Set([
   'ld1','ld2','ld3','ld4',
@@ -29,10 +29,6 @@ const STRUCTURE_ARRANGEMENTS = new Map([
   ['1d', { laneCount:1, elementBits:64 }],
   ['2d', { laneCount:2, elementBits:64 }],
 ]);
-
-function operandsOf(decoded) {
-  return Array.isArray(decoded?.ops) ? decoded.ops : Array.isArray(decoded?.operands) ? decoded.operands : [];
-}
 
 function bundle(decoded, context, fields) {
   const ctx = arm64EffectIdentityContext(decoded, context);

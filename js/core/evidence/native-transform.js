@@ -3,7 +3,7 @@
  * and canonical memory view/retained-event forwarding receipts. Hashes only name
  * fragments. No optimizer, renderer or machine lifter is imported here.
  */
-import { stableDigest, stableStringify, lossyTypeWitness, deepFreeze } from '../identity/index.js';
+import { deepFreeze, typedValueDigest as digest, typedValueKey as typed } from '../identity/index.js';
 import { assertWorldScope, assertAssumptionSet } from '../identity/world.js';
 import { recordFields, contractFail, snapshotContractData } from '../identity/structured.js';
 import { assertScopedAnalysisWork } from '../budgets/scoped-work.js';
@@ -12,8 +12,6 @@ import { checkMemoryViewFrame } from './memory-transform-frame.js';
 import { normalizeTransformReceipt, explainTransformChain, TRANSFORM_RECEIPT_SCHEMA } from './transform-chain.js';
 import { CertificateCheckerRegistry } from './certificate.js';
 import { checkMemoryTransformRelation, normalizeMemoryTransformProgram, MEMORY_TRANSFORM_RULE, MEMORY_TRANSFORM_VERSION } from './memory-transform-proof.js';
-const typed = value => stableStringify([value, lossyTypeWitness(value)]);
-const digest = value => stableDigest({ value, typed: lossyTypeWitness(value) });
 
 /** Replay value-forwarding receipts emitted by the actual native owner. The
  * inherited canonical events stay explicit; rendering may still omit them. */

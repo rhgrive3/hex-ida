@@ -1,3 +1,4 @@
+import { fail } from '../../core/validation.js';
 import { liftWasmFunction as liftWasmFunctionCore } from './lifter-core.js';
 import { validateWasmFunctionTypes } from './validator.js';
 import { createVMEffectFunction } from '../shared/vm-effects.js';
@@ -14,8 +15,6 @@ const NARROW_I32_LOADS = Object.freeze({
   0x34: Object.freeze({ mnemonic: 'i64.load32_s', sourceBits: 32, resultBits: 64, extension: 'sign' }),
   0x35: Object.freeze({ mnemonic: 'i64.load32_u', sourceBits: 32, resultBits: 64, extension: 'zero' }),
 });
-
-function fail(code) { throw new TypeError(code); }
 
 function preserveNarrowLoadExtensionSemantics(lifted, options) {
   let changed = false;

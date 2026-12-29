@@ -1,3 +1,5 @@
+import { isPlainObject } from '../../core/validation.js';
+import { queryAddress as addressOf } from '../../core/address.js';
 import { discoveryIncompleteReason } from '../../symbols.js';
 import { scopedAnalysisHost, scopedImmutableSourceIdentity } from './scoped-host.js';
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
@@ -1249,24 +1251,6 @@ function storeValue(app, key) {
   catch { return null; }
 }
 
-function addressOf(value) {
-  // The canonical address query boundary enforces one address-domain
-  // invariant regardless of input representation: an address is a
-  // non-negative integer. Only the number branch checked the sign before
-  // (#5196), so -1n / '-1' / 'function:-1' laundered a negative address
-  // into backend calls that the same logical value as a number could not
-  // reach.
-  if (typeof value === 'bigint') return value >= 0n ? value : null;
-  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return BigInt(value);
-  if (typeof value === 'string') {
-    const text = value.trim().replace(/^(?:fn|function):/i, '');
-    if (!text) return null;
-    try { const parsed = BigInt(text); return parsed >= 0n ? parsed : null; } catch { return null; }
-  }
-  if (value && typeof value === 'object') return addressOf(value.address ?? value.startAddress ?? value.startAddr ?? value.start ?? value.functionId ?? value.id);
-  return null;
-}
-
 const functionId = (value) => value == null ? null : `0x${BigInt(value).toString(16)}`;
 
 function nonNegativeSafeInteger(value, fallback = 0) {
@@ -1534,12 +1518,6 @@ function paged(values, page, completeness = 'complete', status = {}) {
     },
     status:{ ...status, completeness, paged:true },
   };
-}
-
-function isPlainObject(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
 }
 
 function artifactVersions(app) {
