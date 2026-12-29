@@ -6,8 +6,7 @@ import {
   isFactoryIssuedDiscoveryRebuildBinding,
   verifyDiscoveryReparse,
 } from '../analysis/discovery/artifact.js';
-import { RangeReader } from '../bytesource/range-reader.js';
-import { recordFallback } from '../core/wasm-telemetry.js';
+import { createSourceReader, declaredSourceLength } from './source-reader.js';
 
 export const DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES = 128 * 1024 * 1024;
 export const REBUILD_TRANSACTION_SCHEMA = 'hex-rebuild-transaction-v2';
@@ -793,76 +792,10 @@ const impact = {
   return issued;
 }
 
-async function readBoundedWithRangeReader(reader, maxBytes, signal) {
-  const total = reader.size;
-  if (total > maxBytes) {
-    recordFallback('rebuild_v2:source_size_limit');
-    const err = new RangeError(`rebuild-v2-source-size-limit-exceeded: ${total} > ${maxBytes}`);
-    throw Object.assign(err, { code: 'SOURCE_SIZE_LIMIT' });
-  }
-  if (total === 0) return new Uint8Array(0);
-  const out = new Uint8Array(total);
-  const step = Math.max(64 * 1024, Math.min(reader.maxPageSize || 2 * 1024 * 1024, total));
-  for (let offset = 0; offset < total; offset += step) {
-    if (signal?.aborted) {
-      const err = new Error('rebuild-v2-cancelled-during-read');
-      err.name = 'AbortError';
-      throw err;
-    }
-    const len = Math.min(step, total - offset);
-    const chunk = await reader.read(offset, len, { signal });
-    if (!(chunk instanceof Uint8Array) || chunk.byteLength !== len) {
-      const err = new Error(`rebuild-v2-source-truncated-at-offset: offset=${offset} expected=${len} got=${chunk?.byteLength ?? 0}`);
-      throw Object.assign(err, { code: 'SOURCE_TRUNCATED' });
-    }
-    out.set(chunk, offset);
-  }
-  return out;
-}
-
-async function sourceBytes(source, { maxBytes = DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES, signal = null } = {}) {
-  if (signal?.aborted) {
-    const err = new Error('rebuild-v2-cancelled-before-read');
-    err.name = 'AbortError';
-    throw err;
-  }
-  const declared = declaredSourceLength(source);
-  if (declared != null && declared > maxBytes) {
-    recordFallback('rebuild_v2:source_size_limit');
-    const err = new RangeError(`rebuild-v2-source-size-limit-exceeded: ${declared} > ${maxBytes}`);
-    throw Object.assign(err, { code: 'SOURCE_SIZE_LIMIT' });
-  }
-  if (source instanceof RangeReader) {
-    return readBoundedWithRangeReader(source, maxBytes, signal);
-  }
-  if ((typeof Blob !== 'undefined' && source instanceof Blob)
-    || (source && typeof source === 'object' && typeof source.slice === 'function' && Number.isSafeInteger(source.size) && source.size >= 0)) {
-    const ownedReader = RangeReader.fromBlob(source);
-    try {
-      return await readBoundedWithRangeReader(ownedReader, maxBytes, signal);
-    } finally {
-      ownedReader.clear();
-    }
-  }
-  return toBytes(source).slice();
-}
-
-// #8796: an admissible length is available from primitive source metadata
-// (typed views, ArrayBuffers, arrays, RangeReader, and a Blob's declared size)
-// before any whole-binary read, so an explicit or default output budget can be
-// admitted before the source is materialized and hashed.
-function declaredSourceLength(source) {
-  if (source instanceof RangeReader) return source.size;
-  if (typeof Blob !== 'undefined' && source instanceof Blob) {
-    return Number.isSafeInteger(source.size) && source.size >= 0 ? source.size : null;
-  }
-  if (source && typeof source === 'object' && typeof source.slice === 'function' && Number.isSafeInteger(source.size) && source.size >= 0) {
-    return source.size;
-  }
-  if (source instanceof Uint8Array || source instanceof ArrayBuffer || ArrayBuffer.isView(source)) return source.byteLength;
-  if (Array.isArray(source)) return source.length;
-  return null;
-}
+const sourceBytes = createSourceReader(DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES, source => toBytes(source).slice(), {
+  prefix: 'rebuild-v2-',
+  limitEvent: 'rebuild_v2:source_size_limit',
+});
 
 function transactionIdentityValid(transaction) {
   try {
