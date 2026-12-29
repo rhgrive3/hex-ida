@@ -38,7 +38,10 @@ const lower=findGlobals(symbols,partial,[dataRegion],{limit:20,minRefs:1});
 assert.equal(lower[0].refs,1);assert.equal(lower[0].refsComplete,false);assert.equal(lower.relationComplete,false);
 
 const app=fs.readFileSync(new URL('../js/app.js',import.meta.url),'utf8');
-const product=fs.readFileSync(new URL('../js/ui/product.js',import.meta.url),'utf8');
+const wrapper=fs.readFileSync(new URL('../js/ui/product.js',import.meta.url),'utf8');
+assert.match(wrapper,/installProductUI as installBaseProductUI.*from '\.\/product-base\.js'/);
+assert.match(wrapper,/const ui = installBaseProductUI\(app,/);
+const product=fs.readFileSync(new URL('../js/ui/product-base.js',import.meta.url),'utf8');
 assert.match(app,/architecture:this\.store\.get\('architecture'\)/);
 assert.match(product,/reference coverage unknown/);
 console.log('reopened program capability contract: ok');

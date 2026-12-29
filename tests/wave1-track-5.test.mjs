@@ -155,11 +155,21 @@ test('W1-T5-3: compileGoal reflects ENTITY_EXTRA entityGoal, entityTerms, and ex
   assert.equal(stock.goal.expects.numeric, true);
   assert.equal(stock.goal.expects.store, true);
 
-  // ENTITY_EXTRA with goal: null still reflects entityTerms and action expects
+  // Ticket remains an ENTITY_EXTRA without a preset. Cooldown now has one.
+  const ticket = compileGoal('チケットが減る');
+  assert.equal(ticket.entity.goal, null);
+  assert.equal(ticket.goal.id, 'free');
+  assert.equal(ticket.goal.free, true);
+  assert.equal(ticket.goal.expects.numeric, true);
+  assert.equal(ticket.goal.expects.store, true);
+  assert.equal(ticket.goal.expects.compare, true);
+  const ticketWords = new Set(ticket.goal.extraTerms.map((t) => t.word.toLowerCase()));
+  assert.ok(ticketWords.has('ticket') && ticketWords.has('pass') && ticketWords.has('チケット'));
+
   const cd = compileGoal('クールダウンが減る');
-  assert.equal(cd.entity.goal, null);
-  assert.equal(cd.goal.id, 'free');
-  assert.equal(cd.goal.free, true);
+  assert.equal(cd.entity.goal, 'cooldown');
+  assert.equal(cd.goal.id, 'cooldown');
+  assert.equal(cd.goal.free, false);
   assert.equal(cd.goal.expects.numeric, true);
   assert.equal(cd.goal.expects.store, true);
   assert.equal(cd.goal.expects.compare, true);

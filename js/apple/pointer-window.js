@@ -56,6 +56,7 @@ export function createPointerWindowResolver({ read, resolveMany, resolveOne, imp
   }
 
   // The block's answer for this storage word, or null when it has none.
+  /** @param {bigint} rawValue @param {{ address?: bigint }} context */
   async function rowFor(rawValue, { address }) {
     if (typeof rawValue !== 'bigint' || typeof address !== 'bigint' || address % BigInt(pointerBytes)) return null;
     // A section can start or end inside the block. Never read across its edge:
@@ -79,11 +80,15 @@ export function createPointerWindowResolver({ read, resolveMany, resolveOne, imp
   }
 
   return {
+    /** @param {bigint} rawValue @param {any} context */
     async resolve(rawValue, context = {}) {
       const row = await rowFor(rawValue, context);
       return row ? row.target : resolveOne(rawValue, context);
     },
-    /** Name of the import the storage word is bound to, or null. */
+    /**
+     * Name of the import the storage word is bound to, or null.
+     * @param {bigint} rawValue @param {any} context
+     */
     async importName(rawValue, context = {}) {
       const row = await rowFor(rawValue, context);
       return row && row.name !== undefined ? row.name : importOne(rawValue, context);

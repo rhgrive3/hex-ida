@@ -285,7 +285,7 @@ test('menu / shortcut helpers: quickPatchAt and revertPatchAt', async () => {
   } finally { setLang('ja'); env.restore(); }
 });
 
-test('inline editor: type on the row, Enter stages and moves to the next row, Esc closes', async () => {
+test('inline editor: type on the row, Enter stages and moves to the next row, Esc closes', async (t) => {
   const env = installDom();
   const prevRaf = globalThis.requestAnimationFrame;
   globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 0);
@@ -296,6 +296,14 @@ test('inline editor: type on the row, Enter stages and moves to the next row, Es
     const { app } = makeApp();
     const rows = [0x1000n, 0x1004n, 0x1008n, 0x100cn];
     const rowsEl = new Node('div');
+    // REG-INLINE-ROW-FRAMES: moving closes the old editor before the new
+    // one opens after two frames. At 16 ms per frame a 30 ms sleep can
+    // still see no input. Wait for a replacement, then check its value.
+    const nextInput = (previous) => t.waitFor(() => {
+      const current = rowsEl.querySelector('.inline-patch-input');
+      assert.ok(current && current !== previous, 'navigation must open a new row editor');
+      return current;
+    }, { interval: 5, timeout: 2000 });
     const vp = new Node('div');
     globalThis.document.body.append(vp);
     vp.append(rowsEl);
@@ -321,12 +329,10 @@ test('inline editor: type on the row, Enter stages and moves to the next row, Es
     let input = rowsEl.querySelector('.inline-patch-input');
     assert.equal(input.value, 'mov w0, #0', 'seeded with the current instruction');
     input.dispatchEvent({ type: 'keydown', key: 'ArrowUp' });
-    await tick(30);
-    input = rowsEl.querySelector('.inline-patch-input');
+    input = await nextInput(input);
     assert.equal(input.value, 'bl #0x2000');
     input.dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
-    await tick(30);
-    input = rowsEl.querySelector('.inline-patch-input');
+    input = await nextInput(input);
     assert.equal(input.value, 'mov w0, #0');
     assert.equal(app.patches.size, 0, 'arrow navigation does not stage');
     input.value = 'cs';
@@ -340,10 +346,9 @@ test('inline editor: type on the row, Enter stages and moves to the next row, Es
     assert.match(rowsEl.querySelector('.inline-patch-status').textContent, /✓ E0 17 9F 1A/);
     assert.match(rowsEl.querySelector('.inline-patch-hint').textContent, /等しいとき/, 'explains the new instruction in Japanese');
     input.dispatchEvent({ type: 'keydown', key: 'Enter' });
-    await tick(30);
+    input = await nextInput(input);
     assert.equal(app.patches.size, 1);
     assert.deepEqual(app.patches.list()[0].lines, ['cset w0, eq']);
-    input = rowsEl.querySelector('.inline-patch-input');
     assert.equal(input.value, 'ret', 'Enter moves to the next row');
     input.value = 'add x0, x1, #0x1001';
     input.dispatchEvent({ type: 'input' });

@@ -737,6 +737,7 @@ test('REG-STRINGS-DRAIN: one click covers 15 regions and repeated clicks cannot 
       button.click();
       const note = await waitFor(() => host.querySelector('.ui-complete-note'), 'one click did not cover all regions');
       assert.match(note.textContent, /5000/);
+      assert.match(note.textContent, /^5,015 /, 'REG-INDEX-RESULT-COUNT: the total stands before the display limit');
       assert.deepEqual(reads, Array.from({ length:15 }, (_, i) => String(i)));
       assert.equal(signals.size, 2, 'one initial query and one continuation');
       assert.match(host.textContent, /15\/15/);
@@ -744,6 +745,33 @@ test('REG-STRINGS-DRAIN: one click covers 15 regions and repeated clicks cannot 
       assert.equal(host.querySelector('.ui-status-action'), null);
     } finally { view.dispose(); }
   });
+});
+
+test('REG-INDEX-RESULT-COUNT: the strings index states its total, its hits and a floor while it is partial', async () => {
+  const rows = ({ regionId, maxBytes }) => ({ complete:true, scannedBytes:maxBytes, results:[
+    { addr:BigInt((Number(regionId) + 1) * MiB), text:'CALayer' + regionId }, { addr:BigInt((Number(regionId) + 1) * MiB + 16), text:'other' + regionId },
+  ] });
+  for (const [lang, query, complete, partial] of [
+    ['ja', '', '30 件 · ', '8 件以上'], ['ja', 'layer', '「layer」に一致 15 件 · ', null],
+    ['en', '', '30 items · ', 'at least 8 items'], ['en', 'layer', '15 matches for “layer” · ', null],
+  ]) {
+    await withFakeEnv(async ({ doc }) => {
+      doc.documentElement.setAttribute('lang', lang);
+      const { host, view } = openStrings(doc, Array(15).fill(MiB), async request => rows(request), query);
+      try {
+        if (partial) {
+          const button = await waitFor(() => host.querySelector('.ui-status-action'), 'missing continuation');
+          const status = host.querySelector('.ui-strings-status');
+          assert.ok(status.textContent.includes(partial), status.textContent);
+          assert.equal(status.dataset.resultCount, partial);
+          button.click();
+        }
+        const note = await waitFor(() => host.querySelector('.ui-complete-note'), 'the scan did not finish');
+        assert.ok(note.textContent.startsWith(complete), note.textContent);
+        assert.equal(note.dataset.resultCount, lang === 'ja' ? (query ? '15 件' : '30 件') : (query ? '15 items' : '30 items'));
+      } finally { view.dispose(); }
+    });
+  }
 });
 
 test('REG-STRINGS-OPEN: with the engine the first rows show at once and the rest follows without a press', async () => {

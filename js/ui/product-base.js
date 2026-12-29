@@ -60,7 +60,7 @@ import * as explorerIndex from './explorer-index.js';
 import { reportFile, waitForReportStrings } from './investigation-report.js';
 import { setSyncAddress, syncAddressFor, highlightGraphNode } from './view-sync.js';
 import { findEntryPaths } from '../analysis/entry-paths.js';
-import { functionBreakdown, functionCountLabel, getCanonicalCounts, onFunctionIndexChange } from './canonical-counts.js';
+import { functionBreakdown, functionCountLabel, getCanonicalCounts, onFunctionIndexChange, resultCountText } from './canonical-counts.js';
 import { markMission, missionSteps, missionFunction, notifyMission } from './mission.js';
 import {
   probeFunction, summarize as summarizeProbe, arityFromPseudocode, formatArgs, formatValue,
@@ -81,6 +81,7 @@ import { createFileMap } from './file-map.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns } from './index-columns.js';
 import { cxxVirtualCount, objcClassMethods, swiftTypeMethods } from '../class-methods.js';
+import { cocosEntry, cocosSearchEntry } from './panels/cocos2d.js';
 import { inferredNameAt, inferredForRow, inferredText, inferredGrounds, isUnnamed } from './inferred-name.js';
 
 
@@ -511,6 +512,7 @@ export function syncRouteNavigation(app, router, route, routeContext = {}) {
   if (!routeContext?.replace && !routeContext?.historyNavigation && route.fullPath !== '/code') {
     router?._onUserNavigation?.();
   }
+  if (!routeContext?.replace) router?._onScreenChange?.();
   if (id === 'code') {
     if (route.params?.address) {
       navAddr = safeNonNegativeBigInt(route.params.address);
@@ -1144,8 +1146,25 @@ function collectFrequentFunctions(app, limit = 5) {
   return out.slice(0, limit);
 }
 
+/*
+ * What the automatic analysis itself is doing, in one line.
+ * REG-MISSION-NOT-PROGRESS (tests/mission.test.mjs): on a phone the checklist
+ * stood where the progress bar had been and read "進捗 1 / 6", so a finished
+ * analysis looked stuck. The checklist names itself and this line stands by it.
+ */
+export function analysisStateText(app) {
+  const model = app?.store?.get?.('autoAnalysisStatus');
+  if (model?.running) return text('解析: 実行中', 'Analysis: running');
+  // The reason ("途中まで: 文字列の参照") is already worded by the model.
+  if (model?.partial || model?.failed) return text('解析: ', 'Analysis: ') + model.text;
+  if (model?.cancelled) return text('解析: 停止しました', 'Analysis: stopped');
+  if (model?.done) return text('解析: 完了', 'Analysis: finished');
+  return text('解析: まだ始まっていません', 'Analysis: not started');
+}
+
 export function buildMissionSection(app, router, { signal = null } = {}) {
   const wrap = h('div', 'ui-quickstart-section ui-mission');
+  let shownState = '';
   const render = () => {
     const steps = missionSteps(app);
     // A direct visit starts from the file. Don't ask for a goal retroactively
@@ -1157,7 +1176,8 @@ export function buildMissionSection(app, router, { signal = null } = {}) {
       Object.assign(open, { ja: '関数を開く', en: 'Open a function' });
     }
     const doneCount = steps.filter((x) => x.done).length;
-    const heading = h('h3', 'ui-quickstart-heading', text(`進捗 ${doneCount} / ${steps.length}`, `Progress ${doneCount} / ${steps.length}`));
+    const heading = h('h3', 'ui-quickstart-heading', text(`調べ方の手順 ${doneCount} / ${steps.length}`, `Guide: step ${doneCount} / ${steps.length}`));
+    const state = h('p', 'ui-mission-analysis', shownState = analysisStateText(app));
     const list = h('ul', 'ui-mission-steps');
     const next = steps.find((x) => !x.done) || null;
     const fn = missionFunction(app);
@@ -1178,7 +1198,7 @@ export function buildMissionSection(app, router, { signal = null } = {}) {
         : h('span', 'ui-mission-label', label));
       list.append(li);
     }
-    wrap.replaceChildren(heading, list);
+    wrap.replaceChildren(state, heading, list);
   };
   render();
   let mounted = false;
@@ -1205,6 +1225,10 @@ export function buildMissionSection(app, router, { signal = null } = {}) {
   };
   bindNotesSub();
   const unsubBookmarks = app?.bookmarks?.subscribe?.(refresh) || null;
+  // The model is new on every progress tick; its one line is not.
+  const unsubAnalysis = app?.store?.subscribe?.((_state, patch) => {
+    if (patch && 'autoAnalysisStatus' in patch && analysisStateText(app) !== shownState) refresh();
+  }) || null;
   const onNotesAttached = () => {
     if (cleaned) return;
     bindNotesSub();
@@ -1220,6 +1244,7 @@ export function buildMissionSection(app, router, { signal = null } = {}) {
     win?.removeEventListener?.('hashchange', refresh);
     if (typeof unsubNotes === 'function') { unsubNotes(); unsubNotes = null; }
     if (typeof unsubBookmarks === 'function') unsubBookmarks();
+    if (typeof unsubAnalysis === 'function') unsubAnalysis();
   };
   doc?.addEventListener?.('hex:mission', refresh);
   doc?.addEventListener?.('hex:notes-attached', onNotesAttached);
@@ -2374,7 +2399,19 @@ export function classItems(app, query) {
   return list;
 }
 
+/**
+ * True while the class list can be missing rows, so that its length is a floor.
+ * REG-INDEX-RESULT-COUNT (tests/issue-bainary-L5-canonical-counts.test.mjs):
+ * C++ classes join when the automatic analysis ends, and a list cut at the
+ * limit of the RTTI reader (50,000 classes) stays cut afterwards.
+ */
+export function classesIncomplete(app) {
+  if (app.getAutoAnalysisState?.()?.staged?.status === 'running') return true;
+  try { return app.v6Workbench?.getCxxRtti?.()?.truncated === true; } catch { return true; }
+}
+
 const EMPTY_DATA_LIST = Object.freeze([]);
+const DATA_GLOBAL_LIMIT = 400;
 let cachedDataRef = null;
 let cachedDataEntities = null;
 
@@ -2410,7 +2447,8 @@ function getDataEntities(app) {
 
   if (app.symbols) {
     try {
-      const globals = findGlobals(app.symbols, app.program || null, regions, { limit: 400 });
+      const globals = findGlobals(app.symbols, app.program || null, regions, { limit: DATA_GLOBAL_LIMIT });
+      if (globals.length >= DATA_GLOBAL_LIMIT) Object.defineProperty(items, 'atLeast', { value: true });
       for (const g of globals) {
         if (!g) continue;
         const name = g.readable || (g.addr != null ? addressText(g.addr) : 'global');
@@ -2568,6 +2606,7 @@ export function dataItems(app, query) {
   const all = getDataEntities(app);
   if (!q) return all;
   const list = [];
+  if (all.atLeast) Object.defineProperty(list, 'atLeast', { value: true });
   const seenGlobalAddrs = new Set();
   for (const item of all) {
     if (item.normalizedName.includes(q)) {
@@ -2984,6 +3023,18 @@ function renderExplorer(app, router, route, routeContext = {}) {
         : emptyAction;
       content.append(emptyState(text('見つかりません', 'Nothing found'), emptyText, fallbackAction));
       return;
+    }
+    // REG-INDEX-RESULT-COUNT (tests/ui/phone-status.browser.mjs): a class
+    // search for "Layer" listed its hits without saying how many. Functions
+    // state the total in the pager line, so only a search repeats it here.
+    const query = search.value.trim();
+    const counted = page ? (query && Number.isSafeInteger(page.total) ? page.total : null) : items.length;
+    if (counted != null) {
+      const atLeast = items.atLeast === true || (page != null && getCanonicalCounts(app).functions.countState !== 'complete');
+      const note = h('p', 'ui-hint ui-complete-note ui-index-count', resultCountText(counted, text, { query, atLeast }));
+      note.setAttribute('role', 'status');
+      if (!page) note.dataset.resultCount = resultCountText(counted, text, { atLeast });
+      content.append(note);
     }
     virtual = new VirtualList({ items, rowHeight: indexRowHeight(), dense: indexRowHeight() < 44, ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
     if (scope === 'functions') {
@@ -3433,7 +3484,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
     if (scope === 'classes') {
       try { app._syncAutoReportWasmAnalysis?.(); } catch { recordFallback('product-base:catch_L2454'); }
       syncClassTreeAction?.();
-      const items = classItems(app, q);
+      let items = classItems(app, q);
       // REG-RELOAD-CLASSES (tests/reload-resume.test.mjs): right after a reload
       // "No class information" was shown for a file with 13,000 classes.
       const reading = app.classInfoPending?.() === true;
@@ -3442,6 +3493,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
         content.replaceChildren(loadingState(text('クラスの情報を読み直しています…', 'Reading the class information again…')));
         return;
       }
+      if (reading || classesIncomplete(app)) items = Object.defineProperty(items.slice(), 'atLeast', { value: true });
       showRows(items, (item) => listRow({
         title: item.name,
         subtitle: item.meta,
@@ -3550,7 +3602,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
     void update();
   };
   document.addEventListener('hex:ui-resume-changed', onUiResumeChanged);
-  const unsubIndex = scope === 'functions' ? onFunctionIndexChange(app, () => { if (!disposed) void update(); }) : null;
+  const unsubIndex = scope === 'functions' || scope === 'classes' ? onFunctionIndexChange(app, () => { if (!disposed) void update(); }) : null;
   const isSymbolReactiveScope = scope === 'functions' || scope === 'classes' || scope === 'data' || scope === 'external' || scope === 'strings';
   const unsubStore = isSymbolReactiveScope ? (app.store?.subscribe?.((_state, patch) => {
     if (disposed || !patch) return;
@@ -6970,6 +7022,7 @@ function renderAdvanced(app, router) {
       { icon: 'sections', title: text('セクション詳細', 'Section details'), onClick: file(() => showSections(app, { openRegion: (region) => openProductSection(app, router, region) })) },
       { icon: 'structure', title: text('構造 / 生データ', 'Structure / raw data'), onClick: file(() => showStructure(app)) },
       { icon: 'goal-item', title: graphicsLeadsTitle(), subtitle: text('深度・ボーン・表示判定・カメラ・照準', 'Depth, bones, visibility, camera, aim'), onClick: file(() => showGraphicsLeads(app)) },
+      ...[cocosEntry(app)].filter(Boolean).map((engine) => ({ icon: 'structure', title: engine.title, subtitle: engine.subtitle, onClick: file(engine.open) })),
       { icon: 'tools', title: text('解析ツール', 'Analysis tools'), subtitle: text('パッチ・スクリプト・プラグイン', 'Patching, scripting, plugins'), onClick: file(() => showTools(app)) },
       { icon: 'diff', title: text('旧版と比較', 'Compare versions'), onClick: file(() => window.__hexUi?.router?.navigate('/diff')) },
     ]],
@@ -7024,7 +7077,7 @@ const DECOMPILE_WARNING_TEXT = [
   // as a call. The IR flag records an unproven forwarded return.
   [/^dropped-tail-call$/, () => ['末尾の呼び出しで、戻り値がどう引き継がれるか確認できません。', 'How the tail call forwards its return value is uncertain.']],
   [/^cfg-incomplete$/, () => ['関数の流れを最後まで追えず、出ていない処理があります。', 'The control flow is incomplete; some code is missing.']],
-  [/^wasm-style-skipped:(?:work-budget|arena-limit)$/, () => ['整形の処理上限に達したため、エンジンの出力をそのまま表示しています。', 'Formatting exceeded its work budget. Showing the original engine output.']],
+  [/^wasm-style-skipped:(?:work-budget|arena-limit)$/, () => ['整形の処理上限に達したため、エンジンの出力を表示しています（不要な型変換だけ省いています）。', 'Formatting exceeded its work budget. Showing the original engine output. Only redundant casts are removed.']],
   [/^wasm-style-skipped:engine-error$/, () => ['整形の途中でエンジンが止まったため、整形前の出力を表示しています。', 'The engine stopped while formatting. Showing its output before formatting.']],
   [/^wasm-style-skipped:guarded-scope$/, () => ['ブロックの中の変数宣言を安全に整形できないため、整形前の出力を表示しています。', 'A variable declared inside a block cannot be formatted safely. Showing the output before formatting.']],
   [/^output-truncated$/, () => ['長すぎるため、途中までの表示です。', 'The output was cut off because it is too long.']],
@@ -8257,6 +8310,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       }
       return hits;
     },
+    engineEntry: cocosSearchEntry,
     recentNavEntries,
     hasVirtualTree,
     ja,
@@ -8305,10 +8359,17 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     go.textContent = goLabel(kind);
     form.dataset.intent = kind;
   };
+  // REG-OMNIBOX-DISMISS (tests/ui/issue-bainary-L3-omnibox.test.mjs): Escape
+  // during IME composition was ignored, and the emptied field then opened the
+  // recent places. The list stays closed until that key press is over.
+  let escaping = false;
+  input.addEventListener('keyup', () => { escaping = false; });
+  input.addEventListener('compositionstart', () => { escaping = false; });
   input.addEventListener('input', () => {
     dropdownSerial++;
     dropdownController?.abort?.('dropdown-superseded');
     dropdownController = null;
+    if (escaping) { hideResults(); refreshHint(); return; }
     // Keep the previous results on screen (marked stale) until the debounced
     // refresh replaces them: clearing them on every keystroke made the list
     // blink and re-laid it out twice per key. A stale list is not actionable
@@ -8338,16 +8399,32 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     if (document.activeElement !== input || !input.value.trim() || results.hidden || activeIndex > 0) return;
     if (patch && ('symbolsGen' in patch || 'symbolsReady' in patch)) scheduleDropdown();
   });
-  input.addEventListener('focus', () => { scheduleDropdown(); });
+  // Coming back to the window restores the focus, not the wish for the list.
+  let leftWindow = false;
+  input.addEventListener('focus', () => {
+    escaping = false;
+    if (leftWindow) { leftWindow = false; return; }
+    scheduleDropdown();
+  });
+  input.addEventListener('click', () => { if (results.hidden) scheduleDropdown(); });
   // Keep the selected row until submit, just as option clicks keep focus.
   // Any other blur (including iPad Done) must clear even a fresh list.
   go.addEventListener('mousedown', (event) => { event.preventDefault(); });
   input.addEventListener('blur', hideResults);
+  input.addEventListener('blur', () => { leftWindow = document.hasFocus?.() === false; });
   input.addEventListener('keydown', (event) => {
-    if (event.isComposing || event.keyCode === 229) return;
+    if (event.isComposing || event.keyCode === 229) {
+      // The key also cancels the composition: leave that to the browser.
+      if (event.key === 'Escape' || event.code === 'Escape') { hideResults(); escaping = true; }
+      return;
+    }
+    escaping = false;
     if (event.key === 'Escape') {
+      const editing = !results.hidden && input.value.trim();
       if (!results.hidden) { event.preventDefault(); hideResults(); }
-      else { input.blur(); }
+      // On a phone the focused field covers the title. With nothing typed
+      // there is nothing to go on editing, so one press gives it back.
+      if (!editing) input.blur();
       return;
     }
     if (event.key === 'Tab') {
@@ -8364,9 +8441,14 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     }
   });
   const onDocPointerDown = (event) => {
-    if (!form.contains(event.target)) hideResults();
+    if (form.contains(event.target)) return;
+    hideResults();
+    // iOS keeps the focus in a field when plain text is tapped, and with it
+    // the field over the title.
+    if (document.activeElement === input) input.blur();
   };
-  document.addEventListener('pointerdown', onDocPointerDown);
+  // Capture: a surface that stops the event is outside all the same.
+  document.addEventListener('pointerdown', onDocPointerDown, true);
 
   let submitSerial = 0;
   let submitController = null;
@@ -8422,7 +8504,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     cancelPendingSubmit();
     unsubscribeSearch?.();
     hideResults();
-    document.removeEventListener('pointerdown', onDocPointerDown);
+    document.removeEventListener('pointerdown', onDocPointerDown, true);
     window.removeEventListener('resize', onViewportOmniboxSync);
     window.removeEventListener('scroll', onViewportOmniboxSync);
     window.removeEventListener('orientationchange', onViewportOmniboxSync);
@@ -8431,7 +8513,15 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     narrow?.removeEventListener?.('change', setPlaceholder);
     form.remove();
   };
-  return { input, refreshLanguage, destroy };
+  // REG-OMNIBOX-DISMISS: Back or a link to Code left the list over the new
+  // screen (Code takes no focus), and an Enter still being resolved could
+  // move the reader away from the screen they had chosen meanwhile.
+  const dismiss = () => {
+    cancelPendingSubmit();
+    hideResults();
+    if (document.activeElement === input) input.blur();
+  };
+  return { input, refreshLanguage, dismiss, destroy };
 }
 
 /**
@@ -9145,6 +9235,9 @@ export function installProductUI(app, { beforeStart } = {}) {
     },
   });
   router._onUserNavigation = () => { userNavigatedSinceFileOpen = true; };
+  // Assigned after the router starts; the first screen has nothing to dismiss.
+  let commandCenter = null;
+  router._onScreenChange = () => commandCenter?.dismiss();
   const saveErrorBadge = h('span', 'ui-chrome-save-error status-save-error');
   saveErrorBadge.setAttribute('role', 'status');
   saveErrorBadge.setAttribute('aria-live', 'polite');
@@ -9229,7 +9322,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       return originalGoToAddress.call(this, addr, options);
     };
   }
-  const commandCenter = installCommandCenter(app, router, actions, chrome, () => assistant);
+  commandCenter = installCommandCenter(app, router, actions, chrome, () => assistant);
   const more = uiButton('•••', { icon: 'more', iconOnly: true, cls: 'ui-more-button', ariaLabel: text('その他', 'More'), onClick: (event) => {
     const r = event.currentTarget.getBoundingClientRect();
     let hasVirtualTree = false;

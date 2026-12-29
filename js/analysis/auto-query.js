@@ -34,7 +34,10 @@ export function stateChecks(code, program, symbols, candidates) {
 
 // One index serves every question about the same strings and program.
 const texts = new WeakMap();
-/** @param {any} context */
+/**
+ * @param {object} program
+ * @param {{ program: object, strings?: readonly object[] }} context
+ */
 export function stringsByFunction(program, { program:key, strings }) {
   if (!program || !strings) return null;
   const known = texts.get(key);

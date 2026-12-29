@@ -8,6 +8,7 @@ import {
 import { createAnalysisSnapshot } from '../js/analysis/query/snapshot.js';
 
 const SNAPSHOT = createAnalysisSnapshot({ binaryId:'binary-1', analysisEpoch:1 });
+const NEXT_SNAPSHOT = createAnalysisSnapshot({ binaryId:'binary-1', analysisEpoch:2 });
 
 function store(values = {}) {
   return { get(key) { return values[key] ?? null; } };
@@ -89,6 +90,41 @@ test('string query returns first page before scanning unrelated later regions an
   const second = await query.strings(SNAPSHOT, { text:'alphabet' }, { offset:0, limit:1 });
   assert.equal(second.value[0].text, 'alphabet');
   assert.deepEqual(calls, ['r1']);
+
+  // REG-STRING-FIRST-PAGE: the next page resumes exactly at the unread region.
+  assert.equal(result.status.canContinue, true);
+  assert.equal(result.status.reason, 'page-full');
+  const next = await query.strings(SNAPSHOT, { text:'alpha' }, { offset:2, limit:2 });
+  assert.deepEqual(next.value.map(row => row.text), ['alpha-late']);
+  assert.equal(next.completeness, 'complete');
+  assert.deepEqual(calls, ['r1', 'r2']);
+});
+
+test('filtered pages count each matching row once across sparse regions', async () => {
+  const texts = ['Alpha', 'unrelated', 'alpHabet', 'alpha-late'];
+  const regions = texts.map((_, i) => ({ id:'r' + i, section:'__cstring', size:100n }));
+  const calls = [];
+  const app = baseApp({
+    store:store({ sliceIndex:0, regions, currentRegion:regions[0], architecture:'arm64' }),
+    backend:{
+      gen:1,
+      async strings({ regionId }) {
+        calls.push(regionId);
+        const index = regions.findIndex(r => r.id === regionId);
+        const results = [{ addr:0x1000n + BigInt(100 * index), text:texts[index] }];
+        return { complete:true, scannedBytes:100, results };
+      },
+    },
+  });
+  const query = createProductSurfaceQueries(app);
+  const first = await query.strings(SNAPSHOT, { text:'ALPHA' }, { offset:0, limit:2 });
+  assert.deepEqual(first.value.map(row => row.text), ['Alpha', 'alpHabet']);
+  assert.deepEqual(calls, ['r0', 'r1', 'r2']);
+  assert.deepEqual(first.status.unscannedRegions, ['r3']);
+  const last = await query.strings(SNAPSHOT, { text:'alpha' }, { offset:2, limit:1 });
+  assert.deepEqual(last.value.map(row => row.text), ['alpha-late']);
+  assert.equal(last.completeness, 'complete');
+  assert.deepEqual(calls, ['r0', 'r1', 'r2', 'r3']);
 });
 
 test('last cancelled string-query waiter cancels the in-flight backend request', async () => {
@@ -154,10 +190,10 @@ test('classification query joins global recognition with semantic refinement', a
 });
 
 test('claims reject a never-bound stale report instead of rebinding it to the current snapshot', async () => {
-  const reportS1 = { snapshotId:'S1', findings:[{ id:'old', title:'S1 finding', verdict:'confirmed' }], truncated:false };
+  const reportS1 = { snapshotId:SNAPSHOT.snapshotId, findings:[{ id:'old', title:'S1 finding', verdict:'confirmed' }], truncated:false };
   const app = baseApp({
-    analysisQueries:{ snapshot:async () => ({ snapshotId:'S2', analysisEpoch:2 }) },
-    autoReport:{ report:reportS1, snapshotId:'S1' },
+    analysisQueries:{ snapshot:async () => NEXT_SNAPSHOT },
+    autoReport:{ report:reportS1, snapshotId:SNAPSHOT.snapshotId },
   });
   const query = createProductSurfaceQueries(app);
   const snapshotS2 = await query.snapshot();
@@ -168,10 +204,10 @@ test('claims reject a never-bound stale report instead of rebinding it to the cu
 });
 
 test('claims reject when only the wrapper snapshot identity disagrees', async () => {
-  const reportS1 = { snapshotId:'S1', findings:[{ id:'old', title:'S1 finding', verdict:'confirmed' }] };
+  const reportS1 = { snapshotId:SNAPSHOT.snapshotId, findings:[{ id:'old', title:'S1 finding', verdict:'confirmed' }] };
   const app = baseApp({
-    analysisQueries:{ snapshot:async () => ({ snapshotId:'S2', analysisEpoch:2 }) },
-    autoReport:{ report:{ findings:reportS1.findings }, snapshotId:'S1' },
+    analysisQueries:{ snapshot:async () => NEXT_SNAPSHOT },
+    autoReport:{ report:{ findings:reportS1.findings }, snapshotId:SNAPSHOT.snapshotId },
   });
   const query = createProductSurfaceQueries(app);
   const result = await query.claims(await query.snapshot(), {}, { offset:0, limit:20 });
@@ -180,16 +216,16 @@ test('claims reject when only the wrapper snapshot identity disagrees', async ()
 });
 
 test('claims still serve a report whose identity matches the current snapshot', async () => {
-  const reportS1 = { snapshotId:'S1', findings:[{ id:'old', title:'S1 finding', verdict:'confirmed' }] };
+  const reportS1 = { snapshotId:SNAPSHOT.snapshotId, findings:[{ id:'old', title:'S1 finding', verdict:'confirmed' }] };
   const app = baseApp({
-    analysisQueries:{ snapshot:async () => ({ snapshotId:'S1', analysisEpoch:1 }) },
-    autoReport:{ report:reportS1, snapshotId:'S1' },
+    analysisQueries:{ snapshot:async () => SNAPSHOT },
+    autoReport:{ report:reportS1, snapshotId:SNAPSHOT.snapshotId },
   });
   const query = createProductSurfaceQueries(app);
   const result = await query.claims(await query.snapshot(), {}, { offset:0, limit:20 });
   assert.equal(result.completeness, 'complete');
   assert.equal(result.value.length, 1);
-  assert.equal(result.value[0].snapshotId, 'S1');
+  assert.equal(result.value[0].snapshotId, SNAPSHOT.snapshotId);
 });
 
 test('string query ignores a non-function progress observer instead of throwing', async () => {

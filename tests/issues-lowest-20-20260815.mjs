@@ -8,7 +8,7 @@ import { buildExpressionForTesting } from '../js/decompiler/pipeline-core.js';
 import { evaluateNZCVCondition, buildNZCVConditionExpression } from '../js/decompiler/flag-semantics.js';
 import { semanticEvidenceItems, runtimeEvidenceItems } from '../js/semantic-evidence.js';
 import { FAMILY } from '../js/evidence.js';
-import { legacyNoteKeyFor } from '../js/names.js';
+import { legacyNoteKeyFor, legacyNoteKeyForSlice, noteKeyFromBinaryId } from '../js/names.js';
 
 const bytes=(...xs)=>Uint8Array.from(xs);
 // #194: reverse-side competition alone is ambiguity.
@@ -29,7 +29,7 @@ function build(lines,opts={}){const base=0x100000000n;const rowOfAddress=(a)=>{c
   assert.ok(ir.values.some((v)=>v.reg==='v16'&&v.def===call&&v.clobbered));
 }
 {
-  const ir=build(['bl #0x100001000','ret'],{callPrototypeFor:()=>({returnType:'double',returnBits:64})});
+  const ir=build(['bl #0x100001000','ret'],{callPrototypeFor:()=>({returnType:'double',returnClass:'fp',returnBits:64,args:[]})});
   const call=ir.instructions.find((x)=>x.op===OP.CALL); assert.equal(call.dst?.reg,'v0');
 }
 // #411: RET is void when unknown, v0 when function prototype says floating point.
@@ -48,15 +48,37 @@ function build(lines,opts={}){const base=0x100000000n;const rowOfAddress=(a)=>{c
 {
   const ir=build(['mov x8, #0xFFFFFFFF','add x9, x0, w8, uxtw #2','ret']);
   const v=ir.values.filter((x)=>x.reg==='x9').pop();
-  // x0 is unknown, but the shifted constant operand must be represented on the BIN arg.
-  const bin=v.def; assert.equal(bin.args[1].shift.op,'uxtw'); assert.equal(bin.args[1].shift.amount,2);
+  // #413: the canonical IR lowers UXTW before the shift, then writes x9.
+  const add = v.def.args[0].value.def;
+  assert.equal(add.sub, 'add');
+  assert.equal(add.args[0].value.reg, 'x0');
+  const shift = add.args[1].value.def;
+  assert.equal(shift.sub, 'shl');
+  assert.equal(shift.args[1].value.const, 2n);
+  const extended = shift.args[0].value;
+  assert.equal(extended.def.sub, 'zext');
+  assert.equal(extended.def.args[0].value.bits, 32);
+  assert.equal(extended.bits, 64);
+  assert.equal(shift.dst.const, 0x3fffffffcn);
 }
 // #414 MOVN shift precedes complement; #416 MOVK source is not shifted twice.
 {
   const ir=build(['movn x8, #1, lsl #16','ret']); const v=ir.values.filter((x)=>x.reg==='x8').pop(); assert.equal(v.const,BigInt.asUintN(64,~(1n<<16n)));
 }
 {
-  const ir=build(['movz x8, #0','movk x8, #0x1234, lsl #16','ret']); const v=ir.values.filter((x)=>x.reg==='x8').pop(); assert.equal(v.const,0x12340000n);
+  const lines = ['movz x8, #0','movk x8, #0x1234, lsl #16','ret'];
+  const legacy = build(lines, {semanticMigrationMode:'legacy-v1'});
+  assert.equal(legacy.values.filter(x => x.reg === 'x8').at(-1).const, 0x12340000n);
+  // #416: the canonical projection carries an explicit insertion. Its
+  // source is the unshifted immediate, and only the field has an offset.
+  const result = build(lines).values.filter(x => x.reg === 'x8').at(-1);
+  const insert = result.def.args[0].value.def;
+  assert.equal(insert.op, OP.BFI);
+  assert.equal(insert.args[0].value.const, 0n);
+  assert.equal(insert.args[1].value.const, 0x1234n);
+  assert.equal(insert.extra.lsb, 16);
+  assert.equal(insert.extra.width, 16);
+  assert.equal(insert.args[1].value.const << BigInt(insert.extra.lsb), 0x12340000n);
 }
 // #417 UBFIZ/SBFIZ are insertion/left-shift semantics, not bit_extract.
 {
@@ -90,9 +112,17 @@ assert.equal(printExpression(expr.floatConstant(NaN,64)),'NAN');
 // #423 partial/failed runtime execution never becomes VERIFIED.
 for (const bad of [{ok:false},{status:'timeout'},{complete:false,touchedFields:[{offset:1}]},{truncated:true,touchedFields:[{offset:1}]}]) assert.equal(runtimeEvidenceItems(bad).length,0);
 assert.equal(runtimeEvidenceItems({ok:true,touchedFields:[{offset:1}]}).length,1);
-// #432 active FAT slice UUID is mandatory and selected explicitly.
+// #432: a historical file key can migrate only to its canonical slice.
+// New keys use the active UUID even when the file and binary ID match.
 {
-  const file={name:'A',size:10},info={slices:[{info:{uuid:'U0'}},{info:{uuid:'U1'}}]};
-  assert.equal(legacyNoteKeyFor(file,info),null); assert.equal(legacyNoteKeyFor(file,info,1),'A|10|U1');
+  const file = new Blob([new Uint8Array(10)]);
+  Object.defineProperty(file, 'name', {value:'A'});
+  const info = {slices:[{info:{uuid:'U0'}},{info:{uuid:'U1'}}]};
+  assert.equal(legacyNoteKeyFor(file, info), 'A|10|U0');
+  assert.equal(legacyNoteKeyForSlice(file, info), null);
+  assert.equal(legacyNoteKeyForSlice(file, info, 0), 'A|10|U0');
+  assert.equal(legacyNoteKeyForSlice(file, info, 1), null);
+  assert.equal(noteKeyFromBinaryId(file, info, 0, 'binary-id').split('|')[3], 'U0');
+  assert.equal(noteKeyFromBinaryId(file, info, 1, 'binary-id').split('|')[3], 'U1');
 }
 console.log('lowest-20 issue regression tests: ok');

@@ -346,9 +346,11 @@ export function formatStagedAutoAnalysisStatus(stateOrStaged, { lang = null } = 
       const completed = Number(names.completed || 0);
       const total = Number(names.total || 0);
       if (total > 0) {
+        // REG-COUNT-GROWING: the call graph adds functions after this stage.
+        const growing = staged.stages.callgraph?.status !== AUTO_ANALYSIS_STATUS.DONE;
         text = choose(
-          `名前 ${formatNumberEn(completed)} / ${formatNumberEn(total)}`,
-          `Names ${formatNumberEn(completed)} / ${formatNumberEn(total)}`,
+          `名前 ${formatNumberEn(completed)} / ${formatNumberEn(total)}${growing ? '（増加中）' : ''}`,
+          `Names ${formatNumberEn(completed)} / ${formatNumberEn(total)}${growing ? ' (still growing)' : ''}`,
         );
       } else {
         text = choose('名前を復元中…', 'Recovering names…');

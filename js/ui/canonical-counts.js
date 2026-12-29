@@ -20,6 +20,25 @@ export function functionCountLabel(state, text, partial = false) {
   return '';
 }
 
+// REG-COUNT-GROWING (tests/issue-bainary-L5-canonical-counts.test.mjs): while bainary-test
+// was indexed, "関数 153,492" and "名前 38,393 / 153,492" read as the size of
+// the file, then became 174,698. A total that can still grow says so.
+export function growingNote(state, text) {
+  return state === 'indexing' ? text('（増加中）', ' (still growing)') : '';
+}
+
+/**
+ * How many rows an index or a search holds. `atLeast` is for a scan that has
+ * not covered the whole file, or a list with a limit: the number is a floor.
+ */
+export function resultCountText(count, text, { query = '', atLeast = false } = {}) {
+  const n = Number(count).toLocaleString();
+  const q = query.length > 24 ? query.slice(0, 23) + '…' : query;
+  const ja = `${n} 件${atLeast ? '以上' : ''}`;
+  if (!q) return text(ja, `${atLeast ? 'at least ' : ''}${n} ${count === 1 ? 'item' : 'items'}`);
+  return text(`「${q}」に一致 ${ja}`, `${atLeast ? 'at least ' : ''}${n} ${count === 1 ? 'match' : 'matches'} for “${q}”`);
+}
+
 // Redraw on a stage transition, not on every progress tick of a large scan.
 export function onFunctionIndexChange(app, update) {
   let previous = app.getAutoAnalysisState?.()?.staged?.status;
@@ -183,7 +202,7 @@ export function getCanonicalCounts(app) {
 // Use the full index, never a page subtotal or a previous generation's split.
 export function functionBreakdown(app, library, text) {
   const { discovered, countState } = getCanonicalCounts(app).functions;
-  const parts = [text('関数 ', 'Functions ') + discovered.toLocaleString()];
+  const parts = [text('関数 ', 'Functions ') + discovered.toLocaleString() + growingNote(countState, text)];
   const folded = library?.foldedCount;
   if (library?.total === discovered && Number.isSafeInteger(folded) && folded >= 0 && folded <= discovered) {
     parts.push(text('ライブラリ以外 ', 'Non-library ') + (discovered - folded).toLocaleString(),

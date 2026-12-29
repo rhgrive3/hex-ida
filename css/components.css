@@ -521,6 +521,9 @@
 .product-ui-ready .ui-pseudocode .tok-num { color: var(--syntax-num); }
 .product-ui-ready .ui-pseudocode .tok-str { color: var(--syntax-str, var(--syntax-reg)); }
 .product-ui-ready .ui-pseudocode .tok-cmt { color: var(--syntax-muted); font-style: italic; }
+/* A gap already stated in full above. The full note stays in the text for Copy and Find. */
+.product-ui-ready .ui-pseudocode .tok-note-again { font-size: 0; }
+.product-ui-ready .ui-pseudocode .tok-note-again::before { content: attr(data-short); font-size: max(12px, var(--code-size)); }
 /* The typedef header is folded until asked for; Copy still includes it. */
 .product-ui-ready .ui-pseudocode.fold-prelude:not(.show-prelude) .ui-pseudocode-line.prelude { display: none; }
 .product-ui-ready .ui-prelude-fold-bar {

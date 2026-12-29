@@ -226,7 +226,7 @@ test('R2-T1-4: serveUserscript cancels non-ok asset response body safely (async,
 
 test('R2-T1-4: js/userscript/loader.js cancels response.body in try/catch on non-200 status', () => {
   const loaderSrc = fs.readFileSync(path.join(ROOT, 'js/userscript/loader.js'), 'utf8');
-  const non200Blocks = [...loaderSrc.matchAll(/if \(response\.status !== 200\)\s*\{([\s\S]*?throw new Error\([^;]+;\s*)\}/g)];
+  const non200Blocks = [...loaderSrc.matchAll(/if \(response\.status !== 200\)\s*\{([\s\S]*?throw (?:err|new Error\([^;]+\));\s*)\}/g)];
   assert.equal(non200Blocks.length, 2, 'Expected both fetchJson and fetchBytes to guard non-200 status');
   for (const [, body] of non200Blocks) {
     assert.match(body, /try\s*\{\s*await response\.body\?\.cancel\?\.\(\);\s*\}\s*catch\s*\{\s*\}/);

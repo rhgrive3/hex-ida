@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
   wasmDecompileArm64Function,
+  postprocessWasmGeneralC,
   WASM_GENERAL_LIBC_SPECS,
   STANDARD_C_POSIX_DECLARED,
 } from '../js/core/hex-engine-bridge.js';
@@ -17,7 +18,7 @@ function encodeBl(byteOffset) {
   return (0x94000000 | imm26) >>> 0;
 }
 
-test('wasmDecompileArm64Function: resolved libc call clears stale rawLossFlags bit 2 and reports complete', () => {
+test('wasmDecompileArm64Function: resolved libc call is complete and legacy FILE conversion compiles', () => {
   // stp x29, x30, [sp, #-16]!; mov x29, sp; bl +0x1000 (fileno); ldp x29, x30, [sp], #16; ret
   const baseAddr = 0x1000n;
   const targetAddr = 0x2008n;
@@ -33,40 +34,84 @@ test('wasmDecompileArm64Function: resolved libc call clears stale rawLossFlags b
   assert.equal(res.partial, false);
   assert.equal(res.lossFlags, 0);
   assert.deepEqual(res.lossReasons, []);
-  assert.match(res.pseudocode, /#include <stdio\.h>/);
-  assert.match(res.pseudocode, /\bfileno\(\(FILE \*\)\(uintptr_t\)/);
-  assert.doesNotMatch(res.pseudocode, /extern\s+uint64\s+fileno\s*\(/, 'must not emit conflicting extern declaration for fileno');
+  // #9903: IR v2 emits the signed libc result directly. Only the
+  // compatibility postprocessor injects stdio and casts through FILE *.
+  assert.equal(res.emitterId, 1);
+  assert.match(res.pseudocode, /^extern int32_t fileno\(\);$/m);
+  assert.match(res.pseudocode, /call_fileno_wrapper\(uint64_t a1\)\n\{\n    return fileno\(a1\);/);
+  assert.doesNotMatch(res.pseudocode, /extern\s+uint64(?:_t)?\s+fileno\s*\(/);
+  const legacy = postprocessWasmGeneralC([
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_2008 (__HEX_ANY_ARGS);',
+    'uint64 call_fileno_wrapper(uint64 a1)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    x0 = sub_2008(/* arguments unknown */);',
+    '    return x0;',
+    '}',
+  ].join('\n'), { baseAddr, symbolFor: addr => addr === targetAddr ? 'fileno' : null });
+  assert.equal(legacy.hasUnprovenCallArgs, false);
+  assert.match(legacy.text, /#include <stdio\.h>/);
+  assert.match(legacy.text, /\bfileno\(\(FILE \*\)\(uintptr_t\)x0\)/);
+  assert.doesNotMatch(legacy.text, /extern.*\bfileno\s*\(|sub_2008/);
 
-  // Verify the generated C compiles cleanly against system <stdio.h> with gcc
-  try {
-    execFileSync('gcc', ['-fsyntax-only', '-w', '-x', 'c', '-'], {
-      input: res.pseudocode,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-  } catch (err) {
-    if (err?.code !== 'ENOENT') {
-      assert.fail(`gcc -fsyntax-only failed on fileno output:\n${err?.stderr?.toString() || err.message}\n${res.pseudocode}`);
-    }
+  for (const input of [res.pseudocode, legacy.text]) {
+    execFileSync('gcc', ['-std=gnu11', '-fsyntax-only', '-Werror', '-x', 'c', '-'], { input });
   }
 });
 
-test('wasmDecompileArm64Function: named external call with ABI-recovered args reports complete', () => {
+test('wasmDecompileArm64Function: a named call retains its argument but needs evidence of arity', () => {
   // stp x29, x30, [sp, #-16]!; mov x29, sp; mov w0, #1; bl +0x1000 (custom_helper); ldp x29, x30, [sp], #16; ret
   const baseAddr = 0x1000n;
   const targetAddr = 0x200cn;
-  const res = wasmDecompileArm64Function({
+  const caller = {
     words: [0xa9bf7bfd, 0x910003fd, 0x52800020, encodeBl(0x1000), 0xa8c17bfd, 0xd65f03c0],
     baseAddr,
     funcName: 'call_named_helper',
-    symbolFor: (addr) => (addr === targetAddr ? 'custom_helper' : null),
+  };
+  const res = wasmDecompileArm64Function({
+    ...caller,
+    symbolFor: addr => addr === targetAddr ? 'custom_helper' : null,
   });
 
   assert.ok(res && typeof res.pseudocode === 'string');
-  assert.equal(res.completeness, 'complete');
-  assert.equal(res.partial, false);
-  assert.equal(res.lossFlags, 0);
-  assert.deepEqual(res.lossReasons, []);
-  assert.match(res.pseudocode, /\bcustom_helper\(/);
+  // REG-CALLEE-READS: mov w0, #1 proves x0, not that an unmapped
+  // custom_helper never reads x1. Preserve the argument and the loss.
+  assert.equal(res.emitterId, 1);
+  assert.equal(res.completeness, 'partial');
+  assert.equal(res.partial, true);
+  assert.equal(res.lossFlags, 2);
+  assert.deepEqual(res.lossReasons, ['unknown-call-arguments']);
+  assert.equal(res.uncertainCallPc, 0x100cn);
+  assert.match(res.pseudocode, /return custom_helper\(1\);/);
+
+  // Preserve the old register-based argument recovery check on its
+  // actual compatibility entry point, separate from IR v2 loss reporting.
+  const legacy = postprocessWasmGeneralC([
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_200c (__HEX_ANY_ARGS);',
+    'uint64 call_named_helper(void)',
+    '{',
+    '    uint64 x0 = 0;',
+    '    x0 = 1;',
+    '    x0 = sub_200c(/* arguments unknown */);',
+    '    return x0;',
+    '}',
+  ].join('\n'), { baseAddr, symbolFor: addr => addr === targetAddr ? 'custom_helper' : null });
+  assert.equal(legacy.hasUnprovenCallArgs, false);
+  assert.match(legacy.text, /extern uint64 custom_helper\(uint64\);/);
+  assert.match(legacy.text, /x0 = 1;\n    x0 = custom_helper\(x0\);/);
+  assert.doesNotMatch(legacy.text, /sub_200c|arguments unknown/);
+
+  const known = wasmDecompileArm64Function({
+    ...caller,
+    symbolFor: addr => addr === targetAddr ? 'close' : null,
+  });
+  assert.equal(known.completeness, 'complete');
+  assert.equal(known.partial, false);
+  assert.equal(known.lossFlags, 0);
+  assert.deepEqual(known.lossReasons, []);
+  assert.match(known.pseudocode, /return close\(1\);/);
 });
 
 test('wasmDecompileArm64Function: preserves genuine partial status for unnamed unmapped calls and unresolved indirect calls', () => {
@@ -82,15 +127,19 @@ test('wasmDecompileArm64Function: preserves genuine partial status for unnamed u
   assert.equal(resUnnamed.completeness, 'partial');
   assert.equal(resUnnamed.partial, true);
 
-  // 2. Unresolved indirect call `blr x8` (0xd63f0100) -> unresolved-indirect-call (partial)
+  // BLR x8 retains the call. Its argument list is unproven.
   const resIndirect = wasmDecompileArm64Function({
     words: [0xa9bf7bfd, 0x910003fd, 0xd63f0100, 0xa8c17bfd, 0xd65f03c0],
     baseAddr: 0x1000n,
     funcName: 'indirect_caller',
   });
   assert.ok(resIndirect && typeof resIndirect.pseudocode === 'string');
-  // Cleanly lifted C indirect function-pointer call is complete C; only dropped/commented indirect calls are partial
-  assert.ok(resIndirect.completeness === 'complete' || resIndirect.lossReasons.includes('unresolved-indirect-call'));
+  assert.match(resIndirect.pseudocode, /return \(\(uint64_t \(\*\)\(uint64_t, uint64_t\)\)in_x8\)\(a1, a2\);/);
+  assert.equal(resIndirect.completeness, 'partial');
+  assert.equal(resIndirect.partial, true);
+  assert.equal(resIndirect.lossFlags, 2);
+  assert.deepEqual(resIndirect.lossReasons, ['unknown-call-arguments']);
+  assert.equal(resIndirect.uncertainCallPc, 0x1008n);
 });
 
 test('POSIX stdio/unistd/mman/wait/shm/pthread prototypes are registered in call-prototypes and bridge tables', () => {

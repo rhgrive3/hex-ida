@@ -30,6 +30,7 @@ import { blocksWithoutDirectEntry } from './expr.js';
 import { knownCallSignature } from './decompiler/call-prototypes.js';
 import { liftArm64ControlEffects } from './targets/architecture/arm64/effects/control.js';
 import { DARWIN_SWIFT_ARM64_ABI } from './targets/abi/index.js';
+import { classifyTinyFunction } from './analysis/tiny-func-classifier.js';
 export { optimizeSemanticDecompilation } from './decompiler/pipeline.js';
 
 export * from './decompile-base.js';
@@ -438,6 +439,18 @@ function liftDecision(text,options) {
     );
 }
 
+// REG-RET-ONLY-BODY (bainary-test 0x10056a320, applicationWillTerminate:):
+// the whole function is `ret`, so its C is `{ }`. An empty body alone does not
+// say that: `cbz x0, .; ret` prints one too, and may never return. Report the
+// fact from the instruction bytes, or not at all. `ret x5` jumps elsewhere.
+// Regression: tests/ui/pseudocode-quiet.test.mjs.
+const ARM64_PLAIN_RETURNS = new Set([0xd65f03c0, 0xd65f0bff, 0xd65f0fff]); // ret, retaa, retab
+function returnsImmediately(code, arch, opts) {
+  if (arch === 'arm64' ? code.length !== 1 || !ARM64_PLAIN_RETURNS.has(code[0] >>> 0) : code.length > 2) return false;
+  const bytes = arch === 'arm64' ? new Uint8Array(Uint32Array.of(code[0]).buffer) : Uint8Array.from(code);
+  return classifyTinyFunction({ bytes, size:bytes.length, arch, autoWasm:opts?.autoWasm === true })?.kind === 'ret-only';
+}
+
 function tryWasmDecompile(model, opts) {
   const effectiveMode = getEngineMode(opts);
   if (effectiveMode === 'js') {
@@ -560,6 +573,7 @@ function tryWasmDecompile(model, opts) {
       evidence: [],
       semantic: false,
       wasmAccelerated: true,
+      ...(returnsImmediately(bytes, 'x86_64', opts) ? { returnsImmediately:true } : {}),
     };
     if (overlayActive && !wasmRes.userContextApplied) {
       if (opts?.autoWasm) autoWasmRequired('user_context','native_overlay');
@@ -756,6 +770,7 @@ function tryWasmDecompile(model, opts) {
     lossFlags,
     lossReasons,
     codeBreaks: arm64CodeBreaks(words, baseAddr, opts),
+    ...(returnsImmediately(words, 'arm64', opts) ? { returnsImmediately:true } : {}),
     ...(isArm64Ilp32 ? { arch: 'arm64_32', pointerSizeBytes: 4, abiModel: 'ilp32' } : {}),
   };
   if (overlayActive && !wasmRes.userContextApplied) {

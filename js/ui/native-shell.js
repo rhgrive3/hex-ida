@@ -18,7 +18,7 @@ import { h } from './primitives.js';
 import { icon } from './icons.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { menu } from '../ui.js';
-import { functionCountLabel, functionScopeText, getCanonicalCounts, onFunctionIndexChange } from './canonical-counts.js';
+import { functionCountLabel, functionScopeText, getCanonicalCounts, growingNote, onFunctionIndexChange } from './canonical-counts.js';
 
 
 export function installNativeShell(app, ui) {
@@ -331,7 +331,7 @@ export function installNativeShell(app, ui) {
     const { discovered, countState } = counts;
     const total = discovered.toLocaleString();
     const label = functionCountLabel(countState, pick);
-    set(functions, [discovered || countState !== 'indexing' ? pick(`全関数 ${total} 件`, `${total} functions in all`) : '', label].filter(Boolean).join(' · '));
+    set(functions, [discovered || countState !== 'indexing' ? pick(`全関数 ${total} 件`, `${total} functions in all`) + growingNote(countState, pick) : '', label].filter(Boolean).join(' · '));
     functions.title = [pick('ライブラリの関数も含みます', 'Includes library functions'), functionScopeText(counts, pick)].filter(Boolean).join(pick('。', '. '));
   };
   const unsubscribeIndex = onFunctionIndexChange(app, countFunctions);
@@ -342,6 +342,9 @@ export function installNativeShell(app, ui) {
   countFunctions();
   // A page range means little on a phone, where the list simply goes on.
   const totalOf = (screen) => {
+    // REG-INDEX-RESULT-COUNT: every tab but Functions named no number here.
+    const counted = /** @type {HTMLElement | null} */ (screen.querySelector('.ui-explorer-content > [data-result-count]'));
+    if (counted) return `${screen.querySelector('.ui-tab.active')?.textContent.trim() || ''} ${counted.dataset.resultCount}`.trim();
     const status = screen.querySelector('.ui-explorer-content > [role="status"]');
     const line = status?.textContent || '';
     const total = /([\d,]+\+?)\s*件/.exec(line)?.[1] || /of\s+([\d,]+\+?)/.exec(line)?.[1];
@@ -360,7 +363,7 @@ export function installNativeShell(app, ui) {
       const count = heading?.querySelector('.ui-result-count')?.textContent;
       set(sub, screen.getAttribute('data-screen') === 'function'
         ? (screen.querySelector('.ui-screen-subtitle')?.textContent || '')
-        : count || (screen.getAttribute('data-screen') === 'explorer' ? (wide.matches ? screen.querySelector('.ui-explorer-content > [role="status"]')?.textContent || '' : totalOf(screen)) : one('#tb-name')?.textContent || ''));
+        : count || (screen.getAttribute('data-screen') === 'explorer' ? (wide.matches ? screen.querySelector('.ui-explorer-content > [role="status"]:not([data-result-count])')?.textContent || totalOf(screen) : totalOf(screen)) : one('#tb-name')?.textContent || ''));
       shell.dataset.at = screen.getAttribute('data-screen') || '';
       if (shell.dataset.at === 'function') {
         const tab = screen.querySelector('.ui-workspace-head .ui-tab.active')?.textContent.trim();

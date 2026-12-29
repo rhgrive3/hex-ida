@@ -392,7 +392,7 @@ describe('ui/panels/class-tree (Track T5)', () => {
     // Verify semantic label rendered for 0x1001A5000n
     const firstFn = coinLi.querySelector('.class-tree-func-item');
     assert.match(firstFn.textContent, /所持コインを更新する処理/);
-    assert.match(firstFn.textContent, /slot 9/);
+    assert.match(firstFn.textContent, /仮想関数 9番/);
 
     // Click Load more -> loads next 50 (total 100)
     coinLi.querySelector('.class-tree-load-more-btn').click();

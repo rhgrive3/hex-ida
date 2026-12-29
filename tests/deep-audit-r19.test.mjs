@@ -15,7 +15,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 vm.runInThisContext(fs.readFileSync(path.join(ROOT, 'js', 'words.js'), 'utf8'), { filename: 'js/words.js' });
 const { KIND, classifyWord, memoryAccess } = globalThis.Words;
 
-test('R19-T05-1: huge SUB SP allocation saturates to 16 MiB instead of wrapping to __hex_stack_frame[0]', async () => {
+test('R19-T05-1: SUB SP by -1024 stores at entry SP + 1024 without a wrapped frame', async () => {
   await initHexEngineWasmAsync();
   // MOVZ X9, #0xFFFF, LSL #48
   // MOVK X9, #0xFFFF, LSL #32
@@ -46,11 +46,14 @@ test('R19-T05-1: huge SUB SP allocation saturates to 16 MiB instead of wrapping 
     /__hex_stack_frame\s*\[\s*0\s*\]/,
     `must never emit zero-length __hex_stack_frame[0]:\n${res.pseudocode}`,
   );
-  assert.match(
-    res.pseudocode,
-    /uint8_t\s+__hex_stack_frame\[16777216\]\s*=\s*\{0\};/,
-    `expected saturated 16 MiB stack frame:\n${res.pseudocode}`,
-  );
+  // #9903: the IR pipeline addresses entry SP directly. X9 is -1024,
+  // so the STR must still target the caller's SP + 0x400, even though
+  // the old emitter's bounded synthetic frame no longer exists.
+  assert.equal(res.emitterId, 1);
+  assert.equal(res.lossFlags, 0);
+  assert.doesNotMatch(res.pseudocode, /__hex_stack_frame/);
+  assert.match(res.pseudocode, /^void test_overflow_frame\(uint64_t a1, void\* in_sp\)$/m);
+  assert.match(res.pseudocode, /^    \*\(uint64_t\*\)\(\(uint8_t\*\)in_sp \+ 0x400\) = a1;$/m);
 });
 
 test('R19-T01-1 / R19-T03-1 / R19-T01-2 / R19-T03-2 / R19-T03-3: JS Words, WASM decode, and WASM program scan parity', async () => {

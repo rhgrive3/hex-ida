@@ -6,6 +6,7 @@ import { goalLabel } from '../../goals.js';
 import { recordPinpointEvidence } from '../../analysis/pinpoint-evidence-store.js';
 import { VERDICT } from '../../evidence.js';
 import { investigationServiceFor } from '../../analysis/investigation-service.js';
+import { closureName } from '../../analysis/cxx/auto-rtti-wasm.js';
 import { pick } from '../../i18n.js';
 import { reasonText, statusNotice, statusCodeDetails } from '../primitives.js';
 import { reasonText as candidateReason, valueForm } from '../../narrate.js';
@@ -64,6 +65,16 @@ function reasonLabel(code) {
   return entry ? pick(entry[0], entry[1]) : structuralReason(code, pick) || String(code ?? '');
 }
 
+// REG-TYPE-TEXT (tests/ui/type-name-reason.test.mjs): the name of a C++ type is
+// stored as text too, and HP quoted "ZN9EventGame7Capsule16attachLifeEffect…E3$_0"
+// as if the game showed it. Say what it is, spelled like the class names.
+const TYPE_TEXT = /^(?:Z+N|N)K?(?:S[t\d]_?)?\d+[A-Za-z_]\w.*E/;
+function referencedType(text) {
+  if (typeof text !== 'string' || !TYPE_TEXT.test(text)) return null;
+  const name = closureName(text)?.className;
+  return name && name !== text ? name : null;
+}
+
 export function formatCandidateReason(reason) {
   if (!reason) return '';
   if (typeof reason === 'string') return reasonLabel(reason);
@@ -77,10 +88,13 @@ export function formatCandidateReason(reason) {
   const algoName = clipDetail(d.name ?? d.algo ?? reason.algo ?? '');
 
   switch (code) {
-    case 'string-ref':
+    case 'string-ref': {
+      const type = referencedType(d.text);
+      if (type) return pick(`型の名前「${clipDetail(type, 36, d.term)}」を参照`, `Refers to the type name “${clipDetail(type, 36, d.term)}”`);
       return strText
         ? pick(`"${strText}" を参照`, `Refers to "${strText}"`)
         : reasonLabel(code);
+    }
     case 'name-match': {
       const target = symName || clipDetail(d.term ?? '');
       return target

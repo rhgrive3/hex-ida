@@ -107,18 +107,22 @@ test('#2374 runtime facade propagates arm64e chained-pointer decoding to categor
   mem.put(cat, new Uint8Array(56));
   mem.p64(cat, catName);
   mem.str(catName, '国際化カテゴリ');
-  mem.put(proto, new Uint8Array(64));
+  // #2374: LP64 protocol_t includes size and flags after its eight pointers.
+  mem.put(proto, new Uint8Array(72));
+  mem.p32(proto + 64n, 72);
   mem.p64(proto + 8n, protoName);
   mem.str(protoName, '保存可能');
 
-  const model = await buildObjcRuntimeModel(
-    mem.read,
-    null,
-    { categoryList: { vmAddr: catList, size: 8n }, protocolList: { vmAddr: protoList, size: 8n } },
-    null,
-    base,
-    1,
-  );
+  const sections = { categoryList: { vmAddr: catList, size: 8n }, protocolList: { vmAddr: protoList, size: 8n } };
+  // e68f0af46: a missing class list cannot certify complete runtime coverage.
+  const missing = await buildObjcRuntimeModel(mem.read, null, sections, null, base, 1);
+  assert.equal(missing.runtimeCompleteness.complete, false);
+  assert.ok(missing.runtimeCompleteness.classes.reasons.includes('objc-classlist-missing'));
+  assert.equal(missing.runtimeCompleteness.protocols.complete, true);
+  assert.equal(missing.runtimeCompleteness.categories.complete, true);
+
+  const classList = { vmAddr: base + 0x7000n, size: 0n };
+  const model = await buildObjcRuntimeModel(mem.read, classList, sections, null, base, 1);
   assert.equal(model.categories[0]?.name, '国際化カテゴリ');
   assert.equal(model.protocols[0]?.name, '保存可能');
   assert.equal(model.runtimeCompleteness.complete, true);
