@@ -16,6 +16,7 @@ import { analysisFromBinaryImage, emptyAnalysis } from './analysis-result.js';
 import { analyzeDecodedSemanticFunction, releaseDecoderRevalidationWorker } from '../targets/architecture/x86_64/semantic-function.js';
 import { analyzeSemanticFunction } from '../analysis/semantic-function.js';
 import { machOPointerImport, resolveMachOPointer } from '../binary/macho-dyld.js';
+import { MACHO_POINTER_RECORDS, machOPointersCut } from '../binary/macho-budget.js';
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { searchWorkerNumbers, wasmScanWorkerStrings } from '../core/hex-engine-bridge.js';
 import { interpreterFilter, programStringWindow, scanUtf16Buffer } from '../binary/strings.js';
@@ -517,6 +518,41 @@ async function pointerImageForSlice(sliceIndex, signal) {
   return selected;
 }
 
+// REG-MACHO-LARGE-IMAGE: an open image whose pointer chains were cut -> promise
+// of the same slice read for its pointers alone.
+const pointerOnlyImages = new WeakMap();
+async function completePointerImage(base, sliceIndex, signal) {
+  if (!machOPointersCut(base)) return base;
+  for (;;) {
+    if (signal.aborted) throw new Error('Pointer resolution cancelled');
+    let ready = pointerOnlyImages.get(base);
+    if (!ready) {
+      const index = base === image && sliceIndex == null ? selectedFatSliceIndex(base) : Number(sliceIndex ?? 0);
+      ready = parseMachOSource(source, {
+        ...(base.metadata?.fat?.slices?.length ? { sliceIndex:index } : {}),
+        signal,
+        metadataLimits:{ records:MACHO_POINTER_RECORDS },
+        pointersOnly:true,
+        ranges:{ pageSize:64 * 1024, maxPageSize:2 * 1024 * 1024, maxCachedBytes:64 * 1024 * 1024, maxReads:4096 },
+      }).catch(error => {
+        if (signal.aborted) { pointerOnlyImages.delete(base); throw error; }
+        // The cut chains still answer for what they cover.
+        recordFallback('platform-worker:pointer_chains_error', error);
+        return base;
+      });
+      pointerOnlyImages.set(base, ready);
+    }
+    try {
+      const complete = await ready;
+      if (signal.aborted) throw new Error('Pointer resolution cancelled');
+      return complete;
+    } catch (error) {
+      // Only the request that started the read stops with its own signal.
+      if (signal.aborted) throw error;
+    }
+  }
+}
+
 async function scopedApplePointer(msg, signal) {
   const index = msg.sliceIndex;
   if (!Number.isSafeInteger(index) || index < 0) throw new TypeError('scoped-pointer-slice-index');
@@ -539,8 +575,9 @@ async function resolvePointer(msg, signal) {
     if (msg.address != null) address = BigInt(msg.address);
   } catch { return null; }
   if (raw < 0n || raw > 0xffffffffffffffffn || (address != null && address < 0n)) return null;
-  const selected = await pointerImageForSlice(msg.sliceIndex, signal);
-  if (!selected) return null;
+  const opened = await pointerImageForSlice(msg.sliceIndex, signal);
+  if (!opened) return null;
+  const selected = await completePointerImage(opened, msg.sliceIndex, signal);
   if (msg.importName === true) return selected.format === 'macho' ? machOPointerImport(selected, raw, { address }) : null;
   if (selected.format === 'macho') return resolveMachOPointer(selected, raw, { address });
   return selected.sectionAt?.(raw) || selected.segmentAt?.(raw) ? raw : null;
