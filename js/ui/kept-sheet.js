@@ -49,12 +49,15 @@ export function dropKeptSheet() {
 function listen() {
   if (listening || typeof window?.addEventListener !== 'function') return;
   listening = true;
-  // Capture runs before the router, which closes every sheet still on the page
-  // when the screen changes. The second listener runs after it.
-  window.addEventListener('popstate', () => {
-    if (!kept || kept.hidden || entryKey() === kept.key) return;
-    if (kept.sheet.root.isConnected) takeOut(kept); else kept = null;
-  }, true);
+  // The screen changes with the sheet still open (Forward after Back): take it
+  // out before the workbench closes every sheet on the page.
+  document.addEventListener('hex:screen-leaving', () => {
+    if (!kept || kept.hidden) return;
+    // Done parks a sheet for one task before it is destroyed. With no sheet in
+    // front of it, the reader has closed it.
+    const open = kept.sheet.root.isConnected && document.querySelector('#overlays .sheet:not(.parked)');
+    if (open) takeOut(kept); else kept = null;
+  });
   window.addEventListener('popstate', () => {
     if (!kept?.hidden || entryKey() !== kept.key) return;
     if (kept.valid()) putBack(kept); else dropKeptSheet();

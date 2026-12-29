@@ -9120,7 +9120,12 @@ export function installProductUI(app, { beforeStart } = {}) {
      */
     onState: ({ current }) => {
       const id = current?.route?.id || null;
-      if (lastRouteId != null && id !== lastRouteId) { closeMenu(); closeAllSheets(); }
+      if (lastRouteId != null && id !== lastRouteId) {
+        closeMenu();
+        // REG-RESULT-BACK: a result list that Back brought back is kept (js/ui/kept-sheet.js).
+        document.dispatchEvent(new CustomEvent('hex:screen-leaving'));
+        closeAllSheets();
+      }
       lastRouteId = id;
       if (assistant?.isOpen()) assistant.refresh();
       syncNavButtons();

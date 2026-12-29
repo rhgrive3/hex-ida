@@ -591,20 +591,22 @@ const TIE_OF = {
   'value-form':'weak', 'calls-match':'weak', 'called-by-match':'weak', 'increase-shape':'weak',
   'virtual-update':'weak', 'partial-numeric':'weak', 'conditioned-state-check':'weak',
 };
+const TIE_ORDER = ['strong', 'some', 'weak'];
+function reasonTie(reason) {
+  const code = typeof reason === 'string' ? reason : reason?.code;
+  const d = reason?.detail ?? {};
+  if (code === 'state-key' && (d.writes || d.updates || d.serializer)) return 'strong';
+  if (code === 'field-label' && (d.keyed || d.delegated)) return d.delegated ? 'weak' : 'strong';
+  return Object.hasOwn(TIE_OF, code) ? TIE_OF[code] : null;
+}
 function tieOf(candidate) {
   if (candidate.contradictions?.length) return { kind:'weak', label:pick('矛盾する証拠あり', 'Conflicting evidence') };
   if (candidate.verdict && candidate.verdict !== VERDICT.NONE && candidate.verdict !== VERDICT.AMBIGUOUS) {
     return { kind:'strong', label:verdictLabel(candidate.verdict) };
   }
   if (formOnlyReasons(candidate.reasons)) return { kind:'form', label:pick(...TIES.form) };
-  const kinds = (Array.isArray(candidate.reasons) ? candidate.reasons : []).map(reason => {
-    const code = typeof reason === 'string' ? reason : reason?.code;
-    const d = reason?.detail ?? {};
-    if (code === 'state-key' && (d.writes || d.updates || d.serializer)) return 'strong';
-    if (code === 'field-label' && (d.keyed || d.delegated)) return d.delegated ? 'weak' : 'strong';
-    return Object.hasOwn(TIE_OF, code) ? TIE_OF[code] : null;
-  });
-  const kind = ['strong', 'some', 'weak'].find(k => kinds.includes(k));
+  const kinds = (Array.isArray(candidate.reasons) ? candidate.reasons : []).map(reasonTie);
+  const kind = TIE_ORDER.find(k => kinds.includes(k));
   return kind ? { kind, label:pick(...TIES[kind]) } : null;
 }
 
@@ -624,12 +626,12 @@ function candidateRow({ rank, tag, name, tie, why, meta, onTap }) {
   if (rank || tag) title.append(el('span', rank ? 'cand-rank' : 'cand-tag', rank || tag), ' ');
   title.append(name);
   if (why || tie) {
-    const line = el('span', 'cand-why');
+    const line = el('div', 'cand-why');
     if (tie) line.append(el('span', `cand-tie is-${tie.kind}`, tie.label), ' ');
     appendQuoted(line, why);
     main.append(line);
   }
-  if (meta) main.append(el('span', 'sub cand-meta', meta));
+  if (meta) main.append(el('div', 'sub cand-meta', meta));
   return row;
 }
 
@@ -725,7 +727,9 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     // What ties the function to the question comes before what it does.
     const listed = Array.isArray(candidate.reasons) ? candidate.reasons : [];
     const linked = listed.filter(reason => !isFormOnly(reason) && !NEUTRAL_REASONS.includes(reason?.code ?? reason));
-    const why = formatCandidateReasons(linked.length ? linked : listed, 1)[0] ?? '';
+    // The reason in front is the one that the word before it rates.
+    const best = TIE_ORDER.map(kind => linked.filter(reason => reasonTie(reason) === kind)).find(rows => rows.length);
+    const why = formatCandidateReasons(best ?? (linked.length ? linked : listed), 1)[0] ?? '';
     const more = [...formatCandidateReasons(linked, 2), ...formatCandidateReasons(listed, 2)].find(text => text !== why) ?? '';
     const hint = candidate.bodyHint === 'numeric-store'
       ? pick('計算と書き込みを観測（範囲は推定）', 'Arithmetic and writes in an estimated range') : '';
@@ -736,14 +740,16 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
         : lead.confirmed ? pick('上の答えと同じ関数', 'Same function as the answer above')
           : pick('上の候補と同じ関数', 'Same function as the candidate above');
     const meta = [safeAddrHex(candidate.addr), same, more, hint].filter(Boolean).join(' · ');
+    const row = shared => candidateRow({
+      rank:tag || shared ? '' : `#${rank}`, tag:shared ? '' : tag, name, why:shared ? '' : why, meta,
+      tie:shared || candidate.structuralOnly || (tag && !matches && group !== 'form') ? null : tieOf(candidate),
+      onTap:() => open(candidate.addr, candidate, 'pseudocode'),
+    });
     const entry = {
+      why,
       preview: !!hint || (candidate.structuralOnly && !!why),
       text: [name, symbol, why, meta].join(' ').normalize('NFC').toLowerCase(),
-      row: () => candidateRow({
-        rank:tag ? '' : `#${rank}`, tag, name, why, meta,
-        tie:candidate.structuralOnly || (tag && !matches && group !== 'form') ? null : tieOf(candidate),
-        onTap:() => open(candidate.addr, candidate, 'pseudocode'),
-      }),
+      row,
     };
     if (leads) leadEntry = entry;
     groups[group].push(entry);
@@ -756,6 +762,16 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
   const rows = items => {
     const result = list();
     result.append(...items.map(item => item.row()));
+    return result;
+  };
+  // REG-FORM-ONLY: 17 of the 27 rows of HP in battlecats had the same sentence.
+  // It is the heading of its rows, which then differ by name and address.
+  const rowsByReason = items => {
+    const result = list(), same = new Map();
+    for (const item of items) same.set(item.why, [...(same.get(item.why) ?? []), item]);
+    for (const [why, group] of same) {
+      result.append(el('li', 'grp', `${why} (${group.length})`), ...group.map(item => item.row(true)));
+    }
     return result;
   };
   const original = el('div');
@@ -802,6 +818,12 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
       ...(rest > 0 ? [pick(`残り ${rest} 件は一覧の下に折りたたみ`, `${rest} folded below the list`)] : []), ...totals].join(' · ');
   };
   if (visible.length) original.append(rows(visible));
+  // REG-HEADLINE-RANK (tests/ui/investigation-candidate-presentation.test.mjs):
+  // for HP in battlecats the card named sub_100062184 and #1 was sub_1002215B4.
+  if (leadEntry && groups.main.length) {
+    original.prepend(el('div', 'hint cand-order', pick('先頭は上の候補の関数です。#1 からは、手がかりの点数の順に並べた別の関数です。',
+      'First comes the function of the candidate above. From #1 on are other functions, by the score of their clues.')));
+  }
   for (const [items, label] of [
     [groups.names, pick('名前の一致', 'Name matches')],
     [groups.references, pick('文字列の参照のみ', 'Text references only')],
@@ -821,7 +843,7 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
       // The only rows there are must not wait behind a heading.
       if (!visible.length) more.open = true;
     }
-    more.append(rows(items));
+    more.append(items === groups.form ? rowsByReason(items) : rows(items));
     folded.set(more, items.length);
     more.addEventListener('toggle', updateCount);
     original.append(more);
