@@ -3,11 +3,27 @@
  * before layout. The CFG adapter uses the presentation-only Semantic-v2 model when it
  * carries the canonical CFG. Edge truth comes from that CFG, never mnemonic
  * re-inference. */
+import { uiRoot } from './ui-root.js';
 import { ipadMemoryProfile } from './ui/ipad-memory-profile.js';
 import { cfgGraph as legacyCfgGraph, renderGraph as renderSvg } from './graphview-base.js';
 import { pick } from './i18n.js';
 
 export * from './graphview-base.js';
+
+// Flow renders before its host is attached. Resolve the selection against
+// the shell that owns this root, including embedded workbenches.
+const flowSelections = new WeakMap();
+export function bindFlowSelection(root, select, signal) {
+  flowSelections.set(root, select);
+  signal.addEventListener('abort', () => {
+    if (flowSelections.get(root) === select) flowSelections.delete(root);
+  }, { once: true });
+}
+
+export function graphPageForNode(pages, selectedId) {
+  if (selectedId == null) return 0;
+  return Math.max(0, pages.findIndex(page => page.nodes.some(node => node.id === selectedId)));
+}
 
 // REG-IPAD-GRAPH (tests/ui/ipad-comfort.test.mjs): slicing just the nodes
 // would silently lose a jump from block 64 to 65. Pack whole edges with both
@@ -61,7 +77,8 @@ export function renderGraph(nodes, edges, opts) {
   next.textContent = pick('次へ', 'Next');
   bar.append(previous, label, next);
   host.append(bar);
-  let index = 0;
+  const selectedId = flowSelections.get(uiRoot())?.(opts?.viewKey, nodes);
+  let index = graphPageForNode(pages, selectedId);
   let current = null;
   const release = () => {
     current?.dispose();
@@ -76,6 +93,14 @@ export function renderGraph(nodes, edges, opts) {
     // must never overwrite the saved view of a complete graph.
     current = renderSvg(part.nodes, part.edges, { ...opts, viewKey: null });
     host.append(current);
+    // REG-IPAD-FLOW: the SVG is disposable. Keep the block identity across
+    // manual page turns and the pagehide/pageshow cycle.
+    if (selectedId != null) {
+      const target = [...current.querySelectorAll('.g-node')].find(node =>
+        node.getAttribute('data-node-id') === String(selectedId));
+      target?.classList.add('g-sync');
+      target?.setAttribute('aria-current', 'true');
+    }
     previous.disabled = index === 0;
     next.disabled = index + 1 === pages.length;
     label.textContent = pick('図の一部', 'Partial graph') + ' ' + (index + 1) + ' / ' + pages.length;

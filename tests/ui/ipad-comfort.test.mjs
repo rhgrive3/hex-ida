@@ -732,3 +732,150 @@ test('REG-IPAD-SHEETS: evicting a sheet removes its breadcrumbs and preserves th
     dom.restore();
   }
 });
+
+test('REG-IPAD-DECODE: first x86 decode interrupted by pagehide resumes at the pending address', async () => {
+  const dom = installFakeDom();
+  const oldWorker = globalThis.Worker;
+  const win = globalThis.window = new FakeElement('window');
+  const requests = [];
+  globalThis.Worker = class {
+    postMessage(msg) { if (msg.t !== 'cancel') requests.push({ worker: this, msg }); }
+    terminate() { this.terminated = true; }
+  };
+  const backend = new Backend({ navigator: ipad });
+  const vp = new FakeElement('div');
+  Object.assign(vp, { clientHeight: 440, clientWidth: 820, scrollTop: 0 });
+  const viewer = new CodeViewer({ viewport: vp, rows: new FakeElement('div'), backend });
+  backend.onMemoryPressure = () => viewer.releaseTransientRows();
+  backend.onMemoryResume = () => viewer.resumeTransientRows();
+  backend.disassembleAt = (at, options) => backend._disassembleBytes(Uint8Array.of(0xc3), at, 'x86_64', backend.gen, options);
+  const region = { id: 'text', vmAddr: 0x4000n, size: 1n, disasm: true,
+    capability: { architecture: 'x86_64', fixedInstructionSize: null } };
+  try {
+    viewer.setRegion(region);
+    assert.equal(requests.length, 1);
+    win.dispatchEvent({ type: 'pagehide' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(requests[0].worker.terminated, true);
+    assert.equal(viewer.variableError, null);
+    assert.equal(requests.length, 1);
+    win.dispatchEvent({ type: 'pageshow' });
+    assert.equal(requests.length, 2);
+    const { worker, msg } = requests[1];
+    assert.equal(msg.address, region.vmAddr);
+    worker.onmessage({ data: { id: msg.id, ok: true, instructions: [
+      { address: msg.address, length: 1, bytes: [0xc3], mnemonic: 'ret' },
+    ] } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(viewer.variableError, null);
+    assert.equal(viewer.variablePending, false);
+    assert.equal(viewer.variableRows.length, 1);
+    assert.equal(viewer.variableRows[0].address, region.vmAddr);
+    viewer.setRegion(region);
+    win.dispatchEvent({ type: 'pagehide' });
+    viewer.setRegion(null);
+    win.dispatchEvent({ type: 'pageshow' });
+    assert.equal(requests.length, 3, 'no stale retry after a region change');
+  } finally {
+    viewer.dispose();
+    backend.dispose();
+    if (oldWorker === undefined) delete globalThis.Worker;
+    else globalThis.Worker = oldWorker;
+    dom.restore();
+  }
+});
+
+test('REG-IPAD-READ: an active range read survives pagehide without refilling either cache', async () => {
+  const { RangeReader } = await import('../../js/bytesource/range-reader.js');
+  const dom = installFakeDom();
+  const win = globalThis.window = new FakeElement('window');
+  const backend = new Backend({ navigator: ipad });
+  const page = 65536;
+  const delayed = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const reader = new RangeReader({
+    size: 2 * page,
+    async readRaw(offset, length) {
+      if (offset) { started.resolve(); await delayed.promise; }
+      return new Uint8Array(length).fill(offset ? 42 : 7);
+    },
+  });
+  let purges = 0;
+  backend.formatId = 'elf';
+  backend.platformWorker = {
+    postMessage(msg) {
+      const reply = data => this.onmessage({ data: { id: msg.id, epoch: msg.epoch, ...data } });
+      if (msg.t === 'cleanupMemory') {
+        purges++;
+        reader.clear();
+        reply({ t: 'ok', result: reader.stats() });
+      } else if (msg.t === 'readAt') {
+        reader.read(Number(msg.addr), msg.len).then(
+          bytes => reply({ t: 'ok', result: { found: true, bytes } }),
+          error => reply({ t: 'err', error: error.message }),
+        );
+      }
+    },
+    terminate() {},
+  };
+  try {
+    const read = at => backend.readAt(at, page, false, { readAhead: true });
+    assert.equal((await read(0)).bytes[0], 7);
+    assert.equal(reader.stats().cachedBytes, page);
+    assert.equal(backend._readAtAhead.entries.size, 1);
+    const first = read(page);
+    const joined = read(page);
+    await started.promise;
+    win.dispatchEvent({ type: 'pagehide' });
+    assert.equal(backend._readAtAhead, null);
+    assert.equal(purges, 0);
+    win.dispatchEvent({ type: 'pageshow' });
+    delayed.resolve();
+    for (const result of await Promise.all([first, joined])) assert.equal(result.bytes[0], 42);
+    assert.equal(purges, 1);
+    assert.equal(reader.stats().cachedBytes, 0);
+    assert.equal(backend._readAtAhead, null);
+    assert.equal(backend.pending.size, 0);
+  } finally { delayed.resolve(); backend.dispose(); dom.restore(); }
+});
+
+test('REG-IPAD-FLOW: paginated selection uses the same block boundaries as Flow', async () => {
+  const { graphPageForNode } = await import('../../js/graphview.js');
+  const { nodeIndexForAddress } = await import('../../js/ui/view-sync.js');
+  const nodes = Array.from({ length: 70 }, (_, id) => ({ id, addr: BigInt(id * 4), end: BigInt(id * 4 + 4) }));
+  const edges = nodes.slice(1).map(({ id }) => ({ from: id - 1, to: id }));
+  const pages = graphPages(nodes, edges, ipadMemoryProfile(ipad));
+  const page = addr => graphPageForNode(pages, nodes[nodeIndexForAddress(nodes, addr)]?.id);
+  assert.equal(page(0n), 0);
+  assert.equal(page(255n), 0);
+  assert.equal(page(256n), 1);
+  assert.equal(page(279n), 1);
+  assert.equal(page(280n), 0);
+});
+
+test('REG-IPAD-SHEETS: focus returns inside the parent even if its parked field became disabled', async () => {
+  const { Sheet, closeAllSheets } = await import('../../js/ui.js');
+  const dom = installFakeDom();
+  const frames = [];
+  globalThis.requestAnimationFrame = fn => frames.push(fn);
+  const flush = () => frames.splice(0).forEach(fn => fn());
+  try {
+    const parent = new Sheet('Parent');
+    parent.root.ownerDocument = document;
+    parent.root.focus = () => { document.activeElement = parent.root; };
+    const field = new FakeElement('input');
+    field.focus = () => { if (!field.disabled) document.activeElement = field; };
+    parent.body.append(field);
+    flush();
+    for (const disabled of [false, true]) {
+      field.focus();
+      const child = new Sheet('Child');
+      document.activeElement = document.body;
+      flush();
+      field.disabled = disabled;
+      child.back();
+      flush();
+      assert.equal(document.activeElement, disabled ? parent.root : field);
+    }
+  } finally { closeAllSheets(); dom.restore(); }
+});

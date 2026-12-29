@@ -378,6 +378,7 @@ export class Backend {
     this.cache = new LRU(this.memoryProfile?.chunks ?? CHUNK_CACHE);
     this.cacheEpoch = 0;
     this.uiSuspended = false;
+    this._platformPurgePending = false;
     this.onMemoryPressure = null;
     this.onMemoryResume = null;
     this.inflight = new Map();
@@ -522,7 +523,10 @@ export class Backend {
       try { worker.terminate(); } catch { recordFallback('backend:catch_L430'); }
     }
     if (workerName === 'legacy') this._legacyWorker = null;
-    else if (workerName === 'platform') this._platformWorker = null;
+    else if (workerName === 'platform') {
+      this._platformWorker = null;
+      this._platformPurgePending = false;
+    }
   }
 
   _rejectWorkerPending(workerName, error) {
@@ -563,6 +567,7 @@ export class Backend {
     const pending = this.pending.get(message.id);
     if (!pending || pending.workerName !== workerName) return;
     this.pending.delete(message.id);
+    if (this._platformPurgePending && workerName === 'platform') this._flushPlatformPurge();
     if (pending.uiEpoch !== this.gen || pending.transportEpoch !== this.transportEpoch || message.epoch !== pending.transportEpoch) {
       pending.reject(new StaleRequestError());
       return;
@@ -664,6 +669,7 @@ export class Backend {
   advanceEpoch(commitOpen = false) {
     if (this.disposed) return this.analysisEpoch;
     this.analysisEpoch++;
+    this._platformPurgePending = false;
     this.resetCache();
     this._releaseDisassembly(new StaleRequestError());
     this._cancelTransport(this.transportEpoch, commitOpen ? 'commit' : null);
@@ -696,6 +702,7 @@ export class Backend {
     const opening = { rollbackEpoch: superseded?.rollbackEpoch ?? previousTransportEpoch };
     this._opening = opening;
     const openTransportEpoch = ++this.transportEpoch;
+    this._platformPurgePending = false;
     const previousScanEpoch = this._scanEpoch;
     this._scanEpoch++;
     for (const [id, pending] of [...this.pending.entries()]) {
@@ -998,6 +1005,7 @@ export class Backend {
       try { this._worker(pending.workerName).postMessage({ t: 'cancel', requestId, epoch: pending.transportEpoch }); } catch { recordFallback('backend:catch_L862'); /* local settlement is authoritative */ }
     }
     pending.reject(cancelledRequestError());
+    if (this._platformPurgePending && pending.workerName === 'platform') this._flushPlatformPurge();
     return true;
   }
 
@@ -2334,13 +2342,31 @@ export class Backend {
     return this.analysisCache.put(hash, data, { artifactId:options.artifactId });
   }
   memoryStats() { return this._callTo('platform', 'memoryStats', {}); }
+  // REG-IPAD-READ: platform cleanup clears the RangeReader and aborts
+  // its producers. Evict at the next idle boundary, before handing the last
+  // reply back to its consumer. Main-thread caches are invalidated immediately.
+  _platformBusy() {
+    for (const request of this.pending.values()) if (request.workerName === 'platform') return true;
+    return false;
+  }
+
+  _flushPlatformPurge() {
+    if (this._platformBusy()) return;
+    this._platformPurgePending = false;
+    if (!this._platformWorker || this.disposed) return;
+    this._callTo('platform', 'cleanupMemory', {}, null, null, { trackLastRequest: false })
+      .catch(() => recordFallback('backend:deferred-platform-purge'));
+  }
+
   cleanupMemory() {
     if (this.disposed) return rejectedDisposedRequest();
     this.resetCache();
     this.onMemoryPressure?.();
-    this._releaseDisassembly(new Error('disassembly worker released for memory pressure'));
+    this._releaseDisassembly(this.uiSuspended ? cancelledRequestError('viewer suspended')
+      : new Error('disassembly worker released for memory pressure'));
     this._scanPool?.onMemoryPressure();
-    if (!this._platformWorker) {
+    this._platformPurgePending = !!(this.memoryProfile && this._platformWorker && this._platformBusy());
+    if (!this._platformWorker || this._platformPurgePending) {
       const promise = /** @type {any} */ (Promise.resolve(null));
       promise.requestId = null;
       promise.cancel = () => false;

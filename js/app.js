@@ -528,7 +528,7 @@ export class App {
         clearAnalysisCache();
         this.viewer.releaseTransientRows();
       };
-      this.backend.onMemoryResume = () => this.viewer.invalidate();
+      this.backend.onMemoryResume = () => this.viewer.resumeTransientRows();
     }
     this.backend.onChunk = (regionId, chunk) => {
       this.viewer.chunkArrived(regionId, chunk);

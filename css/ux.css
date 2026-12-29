@@ -89,3 +89,35 @@
 .graph-pages > .graphwrap { flex: 1 1 auto; min-height: 180px; }
 .graph-page-controls { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-inline: 8px; }
 .graph-page-controls button { color: var(--nt-tint); background: none; border: 0; }
+
+/* REG-IPAD-DRAWER (tests/ui/mobile-state.mjs). Fixed source-list panels
+   do not move with the shell when Safari pans to a focused filter. */
+@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  .product-ui-ready.ui-keyboard-open .nt-side-open {
+    --drawer-top: calc(var(--ui-visual-top, 0px) + var(--ui-safe-top));
+    --drawer-height: calc(var(--ui-visual-height) - var(--ui-safe-top) - var(--ui-safe-bottom));
+    --drawer-header: clamp(0px, calc(var(--drawer-height) - 152px), 60px);
+    --drawer-nav: clamp(0px, calc(var(--drawer-height) - var(--drawer-header) - 108px), 228px);
+  }
+  .product-ui-ready.ui-keyboard-open .nt-side-open > :is(.titlebar, .ui-bottom-nav, .ui-function-list) {
+    bottom: auto;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .product-ui-ready.ui-keyboard-open .nt-side-open > .titlebar {
+    top: var(--drawer-top);
+    height: var(--drawer-header);
+  }
+  .product-ui-ready.ui-keyboard-open .nt-side-open > .ui-bottom-nav {
+    top: calc(var(--drawer-top) + var(--drawer-header));
+    height: var(--drawer-nav);
+  }
+  .product-ui-ready.ui-keyboard-open .nt-side-open > .ui-bottom-nav > * { flex-shrink: 0; }
+  .product-ui-ready.ui-keyboard-open .nt-side-open > .ui-function-list {
+    top: calc(var(--drawer-top) + var(--drawer-header) + var(--drawer-nav));
+    height: calc(var(--drawer-height) - var(--drawer-header) - var(--drawer-nav));
+    padding-bottom: 0;
+  }
+  .product-ui-ready.ui-keyboard-open .nt-side-open .ui-function-list-body { min-height: 44px; }
+  .product-ui-ready.ui-keyboard-open .nt-side-open .ui-function-list-foot { position: static; flex: none; }
+}

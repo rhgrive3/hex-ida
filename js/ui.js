@@ -254,6 +254,11 @@ export class Sheet {
         const target = this.parkedFocus?.isConnected ? this.parkedFocus : this.root;
         this.parkedFocus = null;
         try { target.focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L222'); }
+        // A connected control can have become hidden or disabled while parked.
+        if (target !== this.root && openSheet === this && !openMenu &&
+            !this.root.contains?.(this.root.ownerDocument?.activeElement)) {
+          this.root.focus({ preventScroll: true });
+        }
       }
     });
   }

@@ -14,6 +14,8 @@
  */
 import { pick } from '../i18n.js';
 import { uiRoot } from '../ui-root.js';
+import { bindFlowSelection } from '../graphview.js';
+import { nodeIndexForAddress, syncAddressFor } from './view-sync.js';
 import { h } from './primitives.js';
 import { icon } from './icons.js';
 import { WIDE_WINDOW } from './window-size.js';
@@ -32,6 +34,13 @@ export function installNativeShell(app, ui) {
   const { signal } = abort;
   if (app.backend?.memoryProfile) {
     app._pseudocodeCache?.resize(app.backend.memoryProfile.pseudocode);
+    bindFlowSelection(root, (viewKey, nodes) => {
+      // Match the per-function view key used by both Flow render paths.
+      const prefix = `flow:${app.backend.gen}:`;
+      if (!viewKey?.startsWith(prefix)) return null;
+      const address = syncAddressFor(app, viewKey.slice(prefix.length));
+      return nodes[nodeIndexForAddress(nodes, address)]?.id;
+    }, signal);
     const syncGraphs = (event) => {
       const suspended = document.hidden || event.type === 'pagehide';
       for (const graph of root.querySelectorAll('.graph-pages')) {

@@ -988,6 +988,8 @@ export class CodeViewer {
     this.variableError = null;
     this.variablePending = true;
     this.variablePendingAddress = BigInt(address);
+    this._variableTargetOptions = { trusted, where };
+    if (this.backend?.uiSuspended) return;
     this.invalidate();
     this.variableIndex.navigate(address, { trusted, signal: controller.signal }).then((result) => {
       if (requestGeneration !== this.variableNavigation || controller.signal.aborted || this.disposed || !this.region) return;
@@ -1272,9 +1274,25 @@ export class CodeViewer {
     return out;
   }
 
+  // REG-IPAD-DECODE: navigation owns the address and boundary evidence.
+  // Region, mode and selection changes clear pending navigation as usual.
+  resumeTransientRows() {
+    if (this.disposed || this.backend?.uiSuspended) return;
+    if (this.variablePending && this.variablePendingAddress != null) {
+      this._navigateVariable(this.variablePendingAddress, this._variableTargetOptions);
+    }
+    this.invalidate();
+  }
+
   // REG-IPAD-PRESSURE: keep the logical window and selection for pageshow,
   // but discard the decoded rows, note context and branch SVG together.
   releaseTransientRows() {
+    if (this.backend?.uiSuspended) {
+      // Stop the producer before releasing its worker, even when pageshow
+      // arrives before the rejection has reached the navigation promise.
+      this._variableNavController?.abort('viewer-suspended');
+      this.variableIndex.cancelAll('viewer-suspended');
+    }
     if (this.frame) cancelAnimationFrame(this.frame);
     this.frame = 0;
     clearTimeout(this.idleTimer);

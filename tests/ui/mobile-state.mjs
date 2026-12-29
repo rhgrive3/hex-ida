@@ -211,6 +211,39 @@ async function testTablet(browser, baseUrl) {
     check('WebKit iPad bounds graph, rows and UI caches', memory.first === 64 && memory.second === 7 &&
       memory.rows > 0 && memory.rows <= memory.limit && memory.before.join() === '24,4', JSON.stringify(memory));
     check('WebKit iPad pagehide releases and pageshow restores', memory.hidden.every(n => n === 0) && memory.restored, JSON.stringify(memory));
+    const flow = await page.evaluate(async address => {
+      const { renderGraph } = await import('/js/graphview.js');
+      const { setSyncAddress, highlightGraphNode } = await import('/js/ui/view-sync.js');
+      const app = window.__app;
+      const base = BigInt(address);
+      const nodes = Array.from({ length: 70 }, (_, id) => ({
+        id: String(id), addr: base + BigInt(4 * id), end: base + BigInt(4 * id + 4), title: String(id), lines: ['ret'],
+      }));
+      const edges = nodes.slice(1).map((node, i) => ({ from: String(i), to: node.id, kind: 'jump' }));
+      const snapshots = [];
+      for (const id of [68, 2]) {
+        const selected = nodes[id].addr + 1n;
+        setSyncAddress(app, base, selected);
+        const graph = renderGraph(nodes, edges, { viewKey: 'flow:' + app.backend.gen + ':' + address, instructions: true });
+        highlightGraphNode(graph, nodes, selected);
+        document.getElementById('overlays').append(graph);
+        const mark = () => graph.querySelector('.g-node.g-sync[aria-current="true"]')?.getAttribute('data-node-id');
+        snapshots.push(mark());
+        const [prev, next] = graph.querySelectorAll('.graph-page-controls button');
+        (id === 68 ? prev : next).click();
+        snapshots.push(mark() ?? '-');
+        (id === 68 ? next : prev).click();
+        snapshots.push(mark());
+        window.dispatchEvent(new Event('pagehide'));
+        window.dispatchEvent(new Event('pageshow'));
+        snapshots.push(mark());
+        graph.dispose();
+        graph.remove();
+      }
+      return snapshots;
+    }, fn);
+    check('WebKit iPad Flow opens the selected page and restores its highlight',
+      flow.join() === '68,-,68,68,2,-,2,2', JSON.stringify(flow));
     await page.setViewportSize({ width: 1180, height: 820 });
     await page.evaluate(async address => {
       const { showRename } = await import('/js/tools.js');
@@ -241,6 +274,24 @@ async function testTablet(browser, baseUrl) {
     });
     check('WebKit iPad panned keyboard keeps the sheet and focus visible', visible.ok, JSON.stringify(visible));
     await closeSheets(page);
+    const focusRestored = await page.evaluate(async () => {
+      const { Sheet, closeAllSheets } = await import('/js/ui.js');
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+      const parent = new Sheet('Parent');
+      const input = document.createElement('input');
+      parent.body.append(input);
+      await frame();
+      input.focus();
+      const child = new Sheet('Child');
+      await frame();
+      input.disabled = true;
+      child.back();
+      await frame();
+      const inside = parent.root.contains(document.activeElement);
+      closeAllSheets();
+      return inside;
+    });
+    check('WebKit iPad back restores focus after a parked field is disabled', focusRestored);
     await page.setViewportSize({ width: 375, height: 820 });
     await openSourceList(page);
     await measure('Slide Over targets', ['.nt-side-open .ui-nav-item', '.ui-function-filter']);
@@ -248,6 +299,36 @@ async function testTablet(browser, baseUrl) {
     check('WebKit iPad drawer returns focus', await page.locator('.nt-side-button').evaluate(el => el === document.activeElement));
     await page.setViewportSize({ width: 640, height: 820 });
     await openSourceList(page);
+    const drawer = await page.evaluate(async () => {
+      const field = document.querySelector('.nt-side-open .ui-function-filter');
+      const nav = document.querySelector('.nt-side-open .ui-bottom-nav');
+      const list = field.closest('.ui-function-list');
+      field.focus();
+      const vv = window.visualViewport;
+      Object.defineProperties(vv, {
+        height: { configurable: true, value: 230 },
+        offsetTop: { configurable: true, value: 72 },
+      });
+      try {
+        vv.dispatchEvent(new Event('resize'));
+        vv.dispatchEvent(new Event('scroll'));
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const box = field.getBoundingClientRect();
+        const panel = list.getBoundingClientRect();
+        nav.scrollTop = nav.scrollHeight;
+        return {
+          focused: document.activeElement === field, field: [box.top, box.bottom],
+          panel: [panel.top, panel.bottom], navScrolled: nav.scrollTop > 0,
+          inside: box.top >= panel.top && box.bottom <= panel.bottom && panel.top >= 72 && panel.bottom <= 302,
+        };
+      } finally {
+        delete vv.height;
+        delete vv.offsetTop;
+        vv.dispatchEvent(new Event('resize'));
+      }
+    });
+    check('WebKit iPad panned keyboard keeps the Split View filter accessible',
+      drawer.focused && drawer.inside && drawer.navScrolled, JSON.stringify(drawer));
     await page.setViewportSize({ width: 820, height: 1180 });
     await page.waitForFunction(() => !document.querySelector('.ui-product-chrome').inert);
     check('WebKit iPad Split View clears the drawer and inert state', await page.evaluate(() =>
