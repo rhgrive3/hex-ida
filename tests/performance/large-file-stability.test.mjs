@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { asByteSource, openBinarySource } from '../../js/binary/index.js';
 import { readBoundedRange } from '../../js/binary/source.js';
 import { prefetchELFRanges } from '../../js/binary/elf-prefetch.js';
@@ -30,21 +31,27 @@ test('REG-ELF-PREFETCH-READS counts physical reads before fetching a split table
   assert.equal(image.imports[0].name, 'puts', 'valid split metadata must still decode');
 });
 
-test('REG-ELF-PREFIX-WINDOW keeps the two-read parser budget when only local headers fit', async () => {
-  const bytes = makeElf64Fixture();
-  const reads = [];
-  const source = asByteSource({
-    size: bytes.length, maxReadLength: 1024,
-    async read(offset, length) {
-      reads.push([offset, length]);
-      return bytes.slice(Number(offset), Number(offset) + length);
-    },
+for (const [maxReads, maxCachedBytes] of [[1, 2048], [2, 2048], [3, 1024]]) {
+  test(`REG-ELF-PREFIX-WINDOW preserves imports within ${maxReads} reads and ${maxCachedBytes} cache bytes`, async () => {
+    const bytes = makeElf64Fixture();
+    const reads = [];
+    const source = asByteSource({
+      size: bytes.length, maxReadLength: 1024,
+      async read(offset, length) {
+        reads.push([offset, length]);
+        return bytes.slice(Number(offset), Number(offset) + length);
+      },
+    });
+    const image = await openBinarySource(source, { ranges: { maxCachedBytes, maxReads } });
+    assert.equal(image.imports[0].name, 'puts');
+    const stats = image.metadata.sourceReads;
+    assert.ok(stats.requests <= maxReads);
+    assert.ok(stats.cachedBytes <= maxCachedBytes);
+    assert.equal(stats.cacheBudgetExhausted, false);
+    assert.equal(reads.length, 1 + maxReads + stats.requests, 'one probe, bounded prefetch and one parser budget');
+    assert.ok(reads.every(([, length]) => length <= 1024));
   });
-  const image = await openBinarySource(source, { ranges: { maxCachedBytes: 2048, maxReads: 2 } });
-  assert.equal(image.imports[0].name, 'puts');
-  assert.ok(image.metadata.sourceReads.requests <= 2);
-  assert.ok(reads.length <= 5, 'one probe, two prefetch reads and at most two parser reads');
-});
+}
 
 test('REG-ELF-PREFETCH-PARTIAL preserves a split section table at EOF for the fallback parser', async () => {
   const bytes = makeElf64Fixture();
@@ -72,6 +79,8 @@ test('REG-ELF-PREFETCH-PARTIAL preserves a split section table at EOF for the fa
   const image = await openBinarySource(source, { ranges: { maxReads: 4 } });
   assert.equal(image.imports[0].name, 'puts');
   assert.ok(image.metadata.sourceReads.requests <= 4);
+  assert.equal(reads.length, 1 + 4 + image.metadata.sourceReads.requests);
+  assert.ok(image.metadata.sourceReads.cachedBytes <= 64 * 1024 * 1024);
   assert.equal(reads.filter(([off]) => off >= table).length, 2, 'no second fetch of the section table');
 });
 
@@ -183,6 +192,12 @@ test('REG-WORKER-BYTE-WINDOW transfers only the selected bytes without detaching
     assert.equal((await client.loadBinary('data', data)).ok, true);
     assert.deepEqual([...received], [2, 3]);
     assert.equal(data.buffer.detached, false);
+    const foreign = runInNewContext('new DataView(Uint8Array.of(1, 2, 3, 4).buffer, 1, 2)');
+    assert.equal(foreign instanceof DataView, false);
+    assert.equal((await client.loadBinary('foreign', foreign)).ok, true);
+    assert.deepEqual([...received], [2, 3]);
+    assert.equal(received.buffer.byteLength, 2);
+    assert.equal(foreign.buffer.detached, false);
     const raw = Uint8Array.of(6, 7).buffer;
     assert.equal((await client.loadBinary('raw', raw)).ok, true);
     assert.equal(raw.detached, true);

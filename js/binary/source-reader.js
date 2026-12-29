@@ -367,7 +367,20 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
             break;
           }
           if (++reads > maxReads) throw new ByteSourceLimitError(`binary metadata required more than ${maxReads} range reads`);
-          const requestLimit = Math.min(desiredRead, budgetRemaining);
+          let requestLimit = Math.min(desiredRead, budgetRemaining);
+          // REG-ELF-PREFIX-WINDOW (tests/performance/large-file-stability.test.mjs):
+          // Seeding ELF headers through byte 120 moves the first miss to
+          // 640, skipping imports at 288 in a two-read budget. Start at
+          // the first gap if the same read can still satisfy the miss.
+          // Keep all seeds and stop at the next already-cached table.
+          if (options.partialPrefetch && reads === 1) {
+            const end = cursor + BigInt(requestLimit);
+            const gap = sparse.missingSpans(0n, end < source.size ? end : source.size)[0];
+            if (gap.end >= span.end && span.end - gap.start <= BigInt(requestLimit)) {
+              cursor = gap.start;
+              requestLimit = Math.min(requestLimit, Number(gap.end - gap.start));
+            }
+          }
           // A one-byte parser miss still gets a bounded read-ahead window.
           // The cache tracks the requested gap separately, so extending the
           // source read cannot change parser semantics and avoids one-read-per-byte storms.

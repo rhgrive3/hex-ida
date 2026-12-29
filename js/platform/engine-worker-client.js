@@ -384,8 +384,9 @@ export function createEngineClient({
     // REG-WORKER-BYTE-WINDOW (tests/performance/large-file-stability.test.mjs):
     // Uint16Array.of(0x1234, 0x5678) must yield [52, 120] and stay attached.
     // The typed-array constructor converts elements into independent bytes.
-    // DataView has no elements to convert; snapshot its byte window.
-    const view = bytes instanceof DataView
+    // A DataView from another realm fails instanceof and converts to [].
+    // Snapshot its byte window using a realm-independent view check.
+    const view = ArrayBuffer.isView(bytes) && Object.prototype.toString.call(bytes) === '[object DataView]'
       ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength).slice()
       : bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     // Snapshot retained bytes; the caller may later mutate or transfer its view.

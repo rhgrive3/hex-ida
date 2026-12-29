@@ -94,18 +94,13 @@ export async function parseELFSource(input, opts = {}, _prefix = null, rangeOpti
 async function parseELFSourceWithPrefix(source, opts, prefix, rangeOptions) {
   const ranges = withSignal(rangeOptions, opts.signal);
   let initial = [{ offset: 0n, bytes: prefix }];
+  let partialPrefetch = false;
   if (rangeOptions.prefetch !== false && opts.prefetch !== false) {
     try {
       const { chunks, partial } = await prefetchELFMetadata(source, prefix, ranges);
-      // REG-ELF-PREFIX-WINDOW (tests/performance/large-file-stability.test.mjs):
-      // With two 1024-byte reads, seeding only the headers moves the first
-      // miss from byte 20 to 640 and skips the imports. Keep the prefix-only
-      // read-ahead when it covers the partial seed. Preserve distant tables
-      // without retrying the parser or spending a second read budget.
-      const readAhead = Math.min(source.maxReadLength, ranges.pageSize ?? 256 * 1024,
-        ranges.maxCachedBytes ?? Infinity);
-      if (chunks.length && (!partial || chunks.some(c => c.offset + BigInt(c.bytes.length) > BigInt(readAhead)))) {
+      if (chunks.length) {
         initial = chunks;
+        partialPrefetch = partial;
       }
     } catch (error) {
       // Budget exhaustion returns partial ranges. Only retry failed probes,
@@ -113,7 +108,7 @@ async function parseELFSourceWithPrefix(source, opts, prefix, rangeOptions) {
       if (ranges.signal?.aborted || error?.name === 'AbortError') throw error;
     }
   }
-  const rangesWithInitial = { ...ranges, initial };
+  const rangesWithInitial = { ...ranges, initial, partialPrefetch };
   const image = await parseSourceRanges(source, parseELF, opts, rangesWithInitial);
   return withStrings(image, source, opts);
 }
