@@ -678,3 +678,113 @@ test('REG-CONDITION-FLOW: admit a shared direct stub target only within an adjac
     { fileSize: 12n }, { size: 8n }]) assert.equal(scan([{ ...stub, ...bad }]).size, 0);
   assert.equal(scan([]).size, 0);
 });
+
+test('REG-DEEP-CONDITION: follow returned predicates across bounded call and tail chains', async () => {
+  const { conditionFlowSteps } = await import('../js/analysis/condition-flow-wasm.js');
+  const { runSteps } = await import('../js/core/steps.js');
+  const { syn, fn2, call, write } = conditionFixture();
+  const scan = () => runSteps(conditionFlowSteps(syn.functions, syn.codeBytes, syn.textVa, 'arm64')).get(fn2);
+  const range = (i, end) => ({ start: fn2 + BigInt(4*i), end: fn2 + BigInt(4*end) });
+  // Two ordinary ABI wrappers and a tail thunk return a predicate unchanged.
+  for (const i of [40, 44]) {
+    write(i, 0xa9bf7bfd); // stp x29, x30, [sp, #-16]!
+    call(i+1, i+4);
+    write(i+2, 0xa8c17bfd); // ldp x29, x30, [sp], #16
+    write(i+3, 0xd65f03c0);
+    syn.functions.push(range(i, i+4));
+  }
+  const branch = (i, j) => write(i, 0x14000000 | ((j-i) & 0x03ffffff));
+  syn.functions.push(range(48, 49), range(49, 50));
+  branch(48, 20);
+  branch(49, 40);
+  call(4, 40);
+  write(-7, 0x1a9f17e0); // cset w0, eq
+  assert.deepEqual(scan(), { kind: 'condition-check', sites: 2, predicates: 2, depth: 4, callWhen: 'unequal' });
+  write(2, 0x34000049); // cbz rather than cbnz
+  write(6, 0x36000040);
+  assert.equal(scan().callWhen, 'equal');
+  write(21, 0x7200001f); // tst, not cmp
+  assert.equal(scan().callWhen, undefined);
+  write(21, 0x7100001f);
+  call(4, 49);
+  assert.equal(scan(), undefined, 'depth limit');
+  call(4, 40);
+  branch(48, 44);
+  assert.equal(scan(), undefined, 'recursive cycle');
+  branch(48, -8);
+  assert.equal(scan(), undefined, 'two paths to the same predicate');
+  branch(48, 20);
+  write(46, 0x52800000); // overwrite w0
+  assert.equal(scan(), undefined, 'lost return value');
+});
+
+test('REG-DEEP-CONDITION: join an exact ARM64 vtable load to a forwarded predicate, without assuming the owner', async () => {
+  const { autoStructure } = await import('../js/analysis/auto-structure-wasm.js');
+  const { autoTree } = await import('../js/analysis/auto-tree-wasm.js');
+  const { autoXref } = await import('../js/analysis/auto-xref-wasm.js');
+  const { autoObjc } = await import('../js/analysis/auto-objc-wasm.js');
+  const { conditionFlowSteps } = await import('../js/analysis/condition-flow-wasm.js');
+  const { runSteps } = await import('../js/core/steps.js');
+  const { syn, fn2, write, call } = conditionFixture();
+  syn.functions[1].end = syn.functions[1].start + 4n;
+  syn.functions[3].end = fn2 + 48n;
+  write(-16, 0x14000008); // Base slot 1 forwards to the first predicate
+  write(0, 0x90000048); // adrp x8, page of Base address point
+  write(1, 0x91040108); // add x8, x8, #0x100
+  write(2, 0xf9000008); // str x8, [x0]
+  write(3, 0xf9400009); // ldr x9, [x0]
+  write(4, 0xf9400529); // ldr x9, [x9, #8]
+  write(5, 0xd63f0120); // blr x9
+  write(6, 0x35000040);
+  call(7, 32);
+  call(8, 20);
+  write(9, 0x35000040);
+  call(10, 32);
+  write(11, 0xd65f03c0);
+  const out = runWasmStructuralAnalysis({
+    ...syn, arch: 'arm64', autoWasm: true, autoTree, autoStructure, autoXref, autoObjc,
+    dataSections: [{ name: '__DATA_CONST.__const', bytes: syn.dataBytes, va: syn.dataVa }],
+  });
+  const name = out.semanticNames.byFunction.get(fn2).naming;
+  assert.equal(name.nameEn, 'checkWalletConditions_Coin_v2');
+  assert.ok(name.reasons.some(r => r.includes('最大2段')));
+  assert.ok(name.reasons.some(r => r.includes('RTTI') && r.includes('1か所')));
+  const scan = rtti => runSteps(conditionFlowSteps(syn.functions, syn.codeBytes, syn.textVa, 'arm64', null, rtti)).get(fn2);
+  const vt = syn.dataVa + 0x100n;
+  const record = (fnVa, slotStride = 8) => ({
+    vtableVas: [{ va: vt, slotStride }], methods: [{ vtableVa: vt, slotIndex: 1, fnVa }],
+  });
+  const good = record(syn.addrs.fn1);
+  const rtti = { classes: [good] };
+  assert.equal(scan(rtti).virtualSites, 1);
+  assert.equal(scan(null), undefined, 'no RTTI');
+  assert.equal(scan({ classes: [good, record(syn.addrs.fn0)] }), undefined, 'conflicting targets');
+  assert.equal(scan({ classes: [record(syn.addrs.fn1, 4)] }), undefined, 'relative slot');
+  write(3, 0xf9400029);
+  assert.equal(scan(rtti), undefined, 'different receiver');
+  write(3, 0xf9400009);
+  write(2, 0xd503201f);
+  assert.equal(scan(rtti), undefined, 'table reference without a store');
+  write(2, 0xf9000008);
+  write(4, 0xf9400929);
+  assert.equal(scan(rtti), undefined, 'wrong slot');
+});
+
+test('REG-DEEP-CONDITION: Clang 18 Form predicates returned through bool wrappers preserve the low bit', async () => {
+  const { conditionFlowSteps } = await import('../js/analysis/condition-flow-wasm.js');
+  const { runSteps } = await import('../js/core/steps.js');
+  // Same Form::check as above, with noinline bool wrappers around both
+  // comparisons. Each wrapper contains "and w0, w0, #1" after its call.
+  const bytes = Buffer.from(
+    'fd7bbea9f30b00f9fd030091f30300aa0f00009460000036200080520a000094' +
+    'e00313aa1000009460000036400080520500009405000094f30b40f9fd7bc2a8' +
+    'c0035fd6c0035fd6c0035fd6fd7bbfa9fd0300910a00009400000012fd7bc1a8' +
+    'c0035fd6fd7bbfa9fd0300910800009400000012fd7bc1a8c0035fd6080c40b9' +
+    '1f690171e0d79f1ac0035fd6080840b91f790071e0d79f1ac0035fd6', 'hex');
+  const starts = [0, 68, 72, 76, 100, 124, 140, bytes.length].map(v => 0x10000n + BigInt(v));
+  const functions = starts.slice(0, -1).map((start, i) => ({ start, end: starts[i+1] }));
+  const scan = () => runSteps(conditionFlowSteps(functions, bytes, starts[0], 'arm64')).get(starts[0]);
+  assert.deepEqual(scan(), { kind: 'condition-check', sites: 2, predicates: 2, depth: 2 });
+  bytes.writeUInt32LE(0x121f0000, 88); // and w0, w0, #2
+  assert.equal(scan(), undefined);
+});

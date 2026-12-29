@@ -23,39 +23,68 @@ function callSpan(code, hi, sections) {
   return code.length;
 }
 
-function scan(rows, length, code, keys, span) {
+// REG-DEEP-CONDITION (wasm-rtti-xref-pipeline.test.mjs). Only supply
+// address points with pointer-sized slots. Never reinterpret relative32
+// tables as LDR Xn slots. Conflicts are resolved in the native lookup.
+function* slotRows(classes, base, hi) {
+  const rows = [];
+  let count = 0;
+  for (const cls of classes) {
+    const tables = new Set();
+    for (const t of cls.vtableVas ?? []) {
+      if (t.slotStride === 8 && typeof t.va === 'bigint' && t.va > 0n &&
+          t.va <= 0xffffffffffffffffn && !(t.va & 7n)) tables.add(t.va);
+    }
+    if (!tables.size) continue;
+    for (const m of cls.methods ?? []) {
+      if (++count % MAX_BATCH === 0) yield;
+      if (!tables.has(m.vtableVa) || !Number.isInteger(m.slotIndex) || m.slotIndex < 0 || m.slotIndex > 4095) continue;
+      if (rows.length >= 4 * 131072) return new Uint32Array();
+      const off = typeof m.fnVa === 'bigint' && m.fnVa >= base && m.fnVa < hi ? Number(m.fnVa - base) : 0xffffffff;
+      rows.push(Number(m.vtableVa & 0xffffffffn), Number(m.vtableVa >> 32n), m.slotIndex, off);
+    }
+  }
+  return Uint32Array.from(rows);
+}
+
+function scan(rows, length, code, keys, span, base, slots) {
   const n = rows.length;
-  const header = 4 * (keys.length + n * 3);
+  const slotCount = slots.length / 4;
+  const index = 1 + keys.length + slotCount * 6;
+  const header = 4 * (index + n * 4);
   const packet = new Uint8Array(header + length);
   const words = new Uint32Array(packet.buffer);
-  words.set(keys);
+  words[0] = slotCount;
+  words.set(keys, 1);
+  words.set(slots, 1 + keys.length);
   let cursor = header;
   for (let i = 0; i < n; i++) {
     const { offset, size } = rows[i];
-    words[keys.length + 3*i] = offset;
-    words[keys.length + 3*i + 1] = size;
+    words[index + 4*i] = offset;
+    words[index + 4*i + 1] = size;
     packet.set(code.subarray(offset, offset + size), cursor);
     cursor += size;
   }
-  const pass = keys.length ? 6 : 5;
+  const pass = keys.length ? 8 : 7;
   return requireAutoBatch('auto_tiny.flow', 'hex_auto_tiny', packet.length, (run, buffer, ptr) => {
     new Uint8Array(buffer, ptr, packet.length).set(packet);
-    if (run(ptr, packet.length, n, keys.length, span, 0n, pass)) return null;
-    return new Uint32Array(buffer, ptr + keys.length*4, 3*n).slice();
+    if (run(ptr, packet.length, n, keys.length/3, span, base, pass)) return null;
+    return new Uint32Array(buffer, ptr + index*4, 4*n).slice();
   });
 }
 
 // REG-CONDITION-FLOW (tests/wasm-rtti-xref-pipeline.test.mjs). Callees
 // may precede or follow the caller in different batches. Finish collecting
 // native return summaries before resolving any caller. No live scratch at yields.
-export function* conditionFlowSteps(functions, code, base, arch, sections = null) {
+export function* conditionFlowSteps(functions, code, base, arch, sections = null, rtti = null) {
   const result = new Map();
   if (!['arm64', 'arm64e', 'aarch64'].includes(String(arch).trim().toLowerCase()) ||
       !(code instanceof Uint8Array) || code.length > 0xffffffff || typeof base !== 'bigint' || (base & 3n)) return result;
   const keys = [], candidates = [];
   const hi = base + BigInt(code.length);
   const span = callSpan(code, hi, sections);
-  let previous = null;
+  let previous = null, needsSlots = false;
+  let slots = new Uint32Array();
   for (let pass = 0; pass < 2; pass++) {
     const source = pass ? candidates : functions;
     let i = 0;
@@ -82,21 +111,30 @@ export function* conditionFlowSteps(functions, code, base, arch, sections = null
         length += size;
       }
       if (rows.length) {
-        const output = scan(rows, length, code, pass ? keys : [], span);
+        const output = scan(rows, length, code, pass ? keys : [], span, base, slots);
         for (let j = 0; j < rows.length; j++) {
-          const flags = output[3*j + 2];
+          const flags = output[4*j + 2], detail = output[4*j + 3];
           if (!pass) {
-            if (flags & 1) keys.push(rows[j].offset);
+            if (flags & 5) keys.push(rows[j].offset, flags, detail);
+            if (flags & 32) needsSlots = true;
             if (flags & 2) candidates.push(rows[j]);
-            if (keys.length > MAX_KEYS || candidates.length > MAX_KEYS) return result;
+            if (keys.length > MAX_KEYS * 3 || candidates.length > MAX_KEYS) return result;
           } else if (flags) {
-            result.set(rows[j].start, { kind: 'condition-check', predicates: flags >>> 16, sites: flags & 65535 });
+            const depth = (detail >>> 2) & 7, indirect = detail >>> 12;
+            result.set(rows[j].start, {
+              kind: 'condition-check', predicates: flags >>> 16, sites: flags & 65535,
+              ...((detail & 3) ? { callWhen: (detail & 3) === 1 ? 'equal' : 'unequal' } : {}),
+              ...(depth > 1 ? { depth } : {}),
+              ...(indirect ? { indirect, virtualSites: (detail >>> 5) & 127 } : {}),
+            });
           }
         }
       }
       yield;
     }
     if (!keys.length || !candidates.length) break;
+    if (!pass && needsSlots && Array.isArray(rtti?.classes))
+      slots = yield* slotRows(rtti.classes, base, hi);
   }
   return result;
 }

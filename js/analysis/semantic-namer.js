@@ -359,6 +359,15 @@ function displayVirtualName(naming, owner, slot, summary) {
   if (!Number.isSafeInteger(slot) || slot < 0) return naming;
   const subject = namingSubjects.get(naming);
   const body = BODY_LABELS.get(summary?.kind);
+  const flowReasons = [];
+  if (summary?.kind === 'condition-check') {
+    if (summary.callWhen) flowReasons.push(summary.callWhen === 'equal'
+      ? '比較した値が一致すると共通処理を呼び出す' : '比較した値が一致しないと共通処理を呼び出す');
+    if (summary.depth) flowReasons.push(`判定結果の返却を最大${summary.depth}段先まで追跡`);
+    if (summary.indirect) flowReasons.push(
+      `到達可能な間接呼び出し${summary.indirect}か所のうち、RTTI から共通処理の判定に結び付いたものは${summary.virtualSites}か所`);
+    if (!subject && flowReasons.length) return { ...naming, reasons: [...naming.reasons, ...flowReasons] };
+  }
   if (!subject || (!body && !subject.generic)) return naming;
   if (subject.owner !== owner) {
     const parts = splitTopLevelNamespace(owner).slice(-2).map(stripTemplateArgs);
@@ -383,7 +392,7 @@ function displayVirtualName(naming, owner, slot, summary) {
       labelJa: `${subject.label}の${action} #${slot}`,
       nameEn: `${stem}_v${slot}`,
       confidence: naming.confidence,
-      reasons: [...naming.reasons, `関数本体: ${reason}（vtable スロット #${slot}）`],
+      reasons: [...naming.reasons, `関数本体: ${reason}（vtable スロット #${slot}）`, ...flowReasons],
     };
   }
   return {
