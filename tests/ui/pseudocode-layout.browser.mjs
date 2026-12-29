@@ -229,6 +229,13 @@ try {
     await input.fill(';');
     await openFunctionMenu(page);
     await menuItem(/JS風に読む|JS-style view/).click();
+    // REG-READING-LABELS: a JS-style rendering still copies the original C.
+    const shownMode = page.locator(phone ? '.nt-title-sub' : '#ui-function-panel-pseudocode-tab');
+    const copy = phone ? page.locator('.nt-ins-actions [data-action="copy"]') : bar.locator(':scope > .ui-secondary-action').first();
+    await page.waitForFunction(() => document.querySelector('.ui-reading-hint:not([hidden])'));
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    check(`${name}: JS view identifies the displayed language and the copy source`,
+      /^(疑似JS|Pseudo-JS)$/.test(await shownMode.innerText()) && /^(Cをコピー|Copy C)$/.test(await copy.innerText()));
     check(`${name}: reading mode is explained`, phone
       ? await page.locator('.nt-ins-note').isVisible() && (await page.locator('.nt-ins-note').innerText()).length > 20
       : await page.locator('.ui-reading-hint').isVisible());
@@ -236,6 +243,9 @@ try {
     await input.fill('memory.read');
     await openFunctionMenu(page);
     await menuItem(/JS風に読む|JS-style view/).click();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    check(`${name}: returning to C resets both labels`,
+      /^(疑似C|Pseudo-C)$/.test(await shownMode.innerText()) && /^(コピー|Copy)$/.test(await copy.innerText()));
     check(`${name}: C view drops JS-only matches`, await page.locator('.ui-pseudocode-find-count').textContent() === '0/0');
     await page.locator('.ui-pseudocode-find-input').fill(target);
     await page.locator('.ui-pseudocode-find-input').press('Enter');
@@ -303,7 +313,8 @@ try {
       check(`${name}: history restores Assembly but keeps the global Hex preference`,
         await page.evaluate(() => window.__app.store.get('displayMode') === 'asm' && window.__app.preferredMode === 'hex'));
       await page.evaluate(() => window.__hexUi.router.forward());
-      await page.locator('.ui-pseudocode-line').first().waitFor();
+      // Folded #include lines precede the function and stay hidden on restore.
+      await page.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
       await page.evaluate(() => window.__app.setMode('hex'));
       await page.locator('.ui-pseudocode').first().focus();
       await page.keyboard.press('Space');

@@ -3,7 +3,7 @@ import { validateRenderProvenance, renderRecordWitnesses } from '../decompiler/p
 import { addrHex, parseAddress } from '../format.js';
 import { decompiledText } from '../decompile.js';
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
-import { readingLine } from '../decompiler/reading-view.js';
+import { createReadingProjector, readingLine } from '../decompiler/reading-view.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
 import { debugLayoutsWasm } from '../decompiler/ida-batch-wasm.js';
@@ -37,25 +37,22 @@ const CMT_ADDR_RE = /^(\/\*\s*(?:block|entry|case)\s+)(0x[0-9a-fA-F]+)(\s*\*\/)$
 // REG-10194-WRAP (workbench-columns): going to an instruction rebuilds
 // the view. Retain both modes only for the lifetime of the open file.
 const wrapsByFile = new WeakMap();
+const readingFiles = new WeakSet();
+
+// An explicit "Open in pseudo-C" overrides this file's last reading mode.
+export function resetReadingMode(file) {
+  readingFiles.delete(file);
+}
 
 // The legend stays outside <pre> so Copy and line navigation still use C.
 export function createReadingControls(text, code, redraw, { quickWrap = false, file = null } = {}) {
-  const hint = h('div', 'ui-hint ui-reading-hint');
-  for (const [word, label] of [
-    ['let', text('変数を用意', 'declare a variable')],
-    ['Pointer', text('メモリの場所', 'address')],
-    ['read', text('読む', 'load')],
-    ['write', text('書く', 'store')],
-  ]) {
-    const entry = h('span');
-    entry.append(h('code', null, word), ' ', label);
-    hint.append(entry);
-  }
-  hint.append(h('div', null, text(
-    'JS風の疑似コードです。uint32 は符号なし32ビット整数です。計算規則とコピー内容は元の疑似Cのままです。',
-    'JS-style pseudocode. uint32 means an unsigned 32-bit integer. C arithmetic still applies. Copy gives the original pseudo-C.',
-  )));
-  hint.hidden = true;
+  // REG-READING-LABELS: the phone inspector reads this as plain text.
+  // Keep the copy contract visible without concatenating glossary entries.
+  const hint = h('div', 'ui-hint ui-reading-hint', text(
+    '演算はC準拠。一部はC表記。標準コピーは元の疑似C。',
+    'C arithmetic applies. Some C syntax remains. Default copy uses the original pseudo-C.',
+  ));
+  hint.hidden = !readingFiles.has(file);
   // Keep independent wrap choices for C and the longer annotated spelling.
   // REG-DEVICE-WRAP (tests/ui/pseudocode-layout.browser.mjs): main on
   // a 320px phone spans 1522px. Follow the shell until the reader chooses
@@ -83,9 +80,13 @@ export function createReadingControls(text, code, redraw, { quickWrap = false, f
     ariaLabel: text('折り返し', 'Wrap'), pressed: false, onClick: () => wrap.click(),
   }) : null;
   const button = uiButton(text('JS風に読む', 'JS-style view'), {
-    cls: 'ui-secondary-action', pressed: false,
+    cls: 'ui-secondary-action', pressed: !hint.hidden,
     onClick: () => {
       hint.hidden = !hint.hidden;
+      if (file && typeof file === 'object') {
+        if (hint.hidden) resetReadingMode(file);
+        else readingFiles.add(file);
+      }
       button.setAttribute('aria-pressed', String(!hint.hidden));
       updateWrap();
       redraw();
@@ -109,7 +110,7 @@ export function appendHighlighted(row, content, opts = {}) {
   let keywordAt = -1;
   let typeEnd = -1;
   if (opts?.reading && !commentState?.inBlockComment) {
-    content = readingLine(original, isSig);
+    content = opts.reader ? opts.reader.line(original, opts.index, isSig) : readingLine(original, isSig);
     if (content !== original) {
       row.title = original.trim();
       row.dataset.originalC = original;
@@ -117,7 +118,8 @@ export function appendHighlighted(row, content, opts = {}) {
       // inside initializers. The address grammar never consumes a member
       // access, so only a newly introduced memory. denotes a helper.
       if (!original.split('//', 1)[0].includes('memory.')) memoryAt = content.indexOf('memory.');
-      if (isSig || /^\s*let \w+: /.test(content)) {
+      if (content.trimStart().startsWith('}; let frame: stack_frame;')) keywordAt = content.indexOf('let');
+      if (isSig || /^\s*(?:let \w+: |type stack_frame = )/.test(content)) {
         keywordAt = content.search(/\S/);
         typeEnd = content.indexOf('=');
         if (typeEnd < 0) typeEnd = content.length;
@@ -273,6 +275,30 @@ function advanceCommentState(content, commentState) {
     if (!match[0]) { C_TOKEN.lastIndex++; continue; }
     if (match[1] !== undefined && match[0].startsWith('/*') && !match[0].endsWith('*/')) commentState.inBlockComment = true;
   }
+}
+
+// REG-READER-FRAME (pseudocode-light-view.test.mjs): build a JS clipboard
+// from the active function model. Folded locals and pending DOM chunks count,
+// but the C preamble, inline explanations and navigation controls do not.
+export function createReadingRows(lines, lineAt, prelude, signature) {
+  const at = i => i < lines.length ? lineAt(i).trim() : '';
+  return {
+    line: createReadingProjector(at),
+    copy() {
+      const project = createReadingProjector(at);
+      const state = { inBlockComment: false };
+      const body = [];
+      for (let i = 0; i < lines.length; i++) {
+        const source = lineAt(i);
+        if (i >= prelude) {
+          const isSig = i === signature || (lines[i]?.kind === 'sig' && source.trim() !== '{');
+          body.push(state.inBlockComment ? source : project(source, i, isSig));
+        }
+        advanceCommentState(source, state);
+      }
+      return body.join('\n');
+    },
+  };
 }
 
 export function attachTokenHighlight(codeEl, opts = {}) {
@@ -1498,6 +1524,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
   const reading = createReadingControls(text, code, () => renderReading?.(), { quickWrap: options.hostViewMenu, file: options.wrapFile });
   if (reading.shortcut) controls.append(reading.shortcut);
   let renderReading = null;
+  let reader = null;
   addViewToggle(reading.wrap);
   if (normalizedRawLines) {
     const indexedRaw = normalizedRawLines;
@@ -1648,6 +1675,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       // history slots in the default view (navigation.test.mjs, view-sync).
       if (reading.enabled) root.insertBefore(reading.hint, code);
       else reading.hint.remove();
+      options.onReadingChange?.(reading.enabled);
       renderActiveLines();
     };
     const notesToggle = uiButton(text('行ごとの説明', 'Line notes'), {
@@ -1783,6 +1811,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (!rawLine || typeof rawLine !== 'object' || rawLine.kind === 'blank') return '';
         return '    '.repeat(Math.max(0, rawLine.indent || 0)) + (rawLine.text == null ? '' : String(rawLine.text));
       };
+      reader = reading.enabled ? createReadingRows(activeLines, lineContentAt, activePrelude, signature) : null;
       // Match the entire display model once per render, without forcing hidden
       // rows into the DOM. Only a goal search needs this extra pass.
       let firstMatch = null;
@@ -1861,6 +1890,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
         } else {
           highlightOpts.isSig = isSig;
           highlightOpts.reading = reading.enabled && index >= activePrelude;
+          highlightOpts.reader = reader;
+          highlightOpts.index = index;
           appendHighlighted(row, content, highlightOpts);
           if (notesOn && index >= activePrelude) {
             const lineNote = noteFor(line);
@@ -2078,6 +2109,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
   } else {
     root.append(controls, foldBar, code, status, details, history);
   }
+  if (reader) root.insertBefore(reading.hint, code);
   if (options.initialAddr != null && (navigation.available || sourceMap)) {
     const initAddr = safeBigInt(options.initialAddr);
     if (initAddr != null && initAddr >= 0n) {
@@ -2113,6 +2145,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
     },
     getCompilableText: () => compilableText,
     styleSkipped: () => styleSkipped,
+    reading: normalizedRawLines ? reading : null,
+    getReadingText: () => reader?.copy() ?? null,
     setStringAt: (fn, slots) => { if (setStringAtImpl) setStringAtImpl(fn, slots); },
     get tokenHighlight() { return tokenHighlight; },
     selectedAddress: () => currentSelectedAddr,

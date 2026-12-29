@@ -163,6 +163,16 @@ function detectModelArchitecture(model, opts) {
   return 'unknown';
 }
 
+// REG-ARM64-SCRIPT-WASM (issues-454-455-script-architecture.mjs): every
+// display entry point should request the same native producer. Explicit
+// manual JS mode and other architectures keep their own engine selection.
+export function arm64DisplayOptions(app, model = null) {
+  const arch = String(app?.store?.get?.('architecture') || app?.store?.get?.('capability')?.architecture
+    || app?.currentSlice?.()?.capability?.architecture || detectModelArchitecture(model)).trim().toLowerCase();
+  return (arch === 'arm64' || arch === 'aarch64') && getEngineMode() !== 'js'
+    ? { autoWasm:true, globalDataDisplay:true, allowGeneralObjcWasm:true } : {};
+}
+
 function toBigIntSafe(value) {
   if (typeof value === 'bigint') return value;
   if (typeof value === 'number') {
@@ -718,8 +728,12 @@ function tryWasmDecompile(model, opts) {
     }
   }
   const lossReasons = Array.isArray(wasmRes.lossReasons) ? wasmRes.lossReasons.slice() : [];
-  const partial = Boolean(wasmRes.partial);
-  const completeness = wasmRes.completeness || (partial ? 'partial' : 'complete');
+  // REG-ARM64-PREFIX (wasm-first-migration.test.mjs): after 6,000
+  // instructions even a missing ADD/RET suffix can look like an empty body.
+  const capped = arch === 'arm64' && model.truncated === true;
+  if (capped) lossReasons.unshift('truncated-input');
+  const partial = capped || Boolean(wasmRes.partial);
+  const completeness = capped ? 'partial' : wasmRes.completeness || (partial ? 'partial' : 'complete');
   const lossFlags = wasmRes.lossFlags ?? 0;
   const warnings = lossReasons.map(reason => reason === 'unknown-call-arguments' && wasmRes.uncertainCallPc != null
     ? reason + ':0x' + wasmRes.uncertainCallPc.toString(16).toUpperCase() : reason);

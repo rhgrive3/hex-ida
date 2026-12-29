@@ -115,6 +115,9 @@ test('REG-ARM64-ENGINE-ONLY: a function that the engine rejects is named, and sh
   assert.equal(rejected.value, null);
   assert.equal(rejected.status.reason, 'arm64-display-rejected');
   assert.equal(js(), before);
+  // REG-ARM64-QUERY-AUTO: an automatic query wins over a stale manual option.
+  await assert.rejects(show(true, { simpleDecompiler:true, autoWasm:true }), {code:'AUTO_WASM_REQUIRED'});
+  assert.equal(js(), before);
   assert.ok((await show(true, { simpleDecompiler:true })).value?.pseudocode);
   assert.equal(js(), before + 1);
   assert.ok((await show(false)).value?.pseudocode, 'an embedder without the flag keeps the renderer');

@@ -379,6 +379,27 @@ async function explorerSizes(page) {
     assert.equal(r.metaDisplay, 'none', JSON.stringify(r));
     assert.equal(r.metaWidth, 0, JSON.stringify(r));
   }
+  // REG-EXPLORER-PSEUDO: row selection follows the remembered Calls tab.
+  // Its explicit Pseudo-C button must open that function directly instead.
+  const target = rows.first();
+  await page.evaluate(() => window.__app.setUiResume({ lastFunctionTab:'calls' }));
+  await target.locator('.ui-list-row-title').click();
+  await page.waitForURL(/\/function\/\d+\/calls$/);
+  const address = page.url().split('/').at(-2);
+  await page.evaluate(() => window.__hexUi.router.navigate('/explorer/functions'));
+  await target.getByRole('button', { name:/^(疑似Cで開く|Open in Pseudo-C)$/ }).click();
+  await page.waitForURL('**/function/' + address + '/pseudocode');
+  await page.evaluate(() => window.__hexUi.router.navigate('/explorer/functions'));
+  await rows.first().waitFor();
+  assert.doesNotMatch(await page.locator('.ui-edited-filter-chip').innerText(), /[（(]0[）)]/);
+  const total = page.locator('.ui-function-breakdown');
+  await total.waitFor();
+  const breakdown = await total.innerText();
+  assert.match(breakdown, /ライブラリ以外|Non-library/);
+  await page.evaluate(() => window.__hexUi.router.navigate('/results'));
+  await page.waitForFunction(expected => document.querySelector('.auto-index .ui-function-breakdown')?.innerText === expected, breakdown);
+  await page.evaluate(() => window.__hexUi.router.navigate('/explorer/functions'));
+  await rows.first().waitFor();
   const column = page.locator('.nt-column[data-column="size"]');
   for (const direction of ['descending', 'ascending', 'descending']) {
     await column.click();
@@ -396,6 +417,8 @@ async function explorerSizes(page) {
     const cells = await rows.first().evaluate(row => [...row.querySelectorAll('.ui-list-row-title, .ui-list-row-subtitle, .nt-size')]
       .map(n => getComputedStyle(n).whiteSpace === 'nowrap' && n.clientHeight > 0 && n.scrollHeight <= n.clientHeight + 1));
     assert.deepEqual(cells, [true,true,true]);
+    assert.ok(await rows.first().locator('.ui-row-pseudocode').isVisible());
+    assert.equal(await rows.first().locator('.ui-list-row-meta').isVisible(), false);
     await page.setViewportSize(viewport);
     await settle(page);
   }

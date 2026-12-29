@@ -26,7 +26,7 @@ import {
 } from './ui.js';
 import { cleanName } from './names.js';
 import { addrHex } from './format.js';
-import { decompile, decompiledText } from './decompile.js';
+import { arm64DisplayOptions, decompile, decompiledText } from './decompile.js';
 import { decompileOffThread } from './platform/decompile-rpc.js';
 import { engineRequired } from './core/hex-engine-bridge.js';
 import { formatCleanViewLines } from './decompiler/clean-view.js';
@@ -543,6 +543,7 @@ export async function showDecompiler(app, addr) {
     out = await decompileOffThread(res.model, {
     ...imageOptions,
     ...(engineRequired(app) ? { engineOnly: true } : {}),
+    ...arm64DisplayOptions(app, res.model),
     globalDataDisplay: true,
     originalNameAt: a => app.symbols.originalExact?.(a)?.name,
     name: app.symbols.nameAt(addr),

@@ -1,3 +1,4 @@
+import { arm64DisplayOptions } from '../decompile.js';
 import { Sheet, copyText } from '../ui.js';
 import { pick } from '../i18n.js';
 import { engineRequired } from '../core/hex-engine-bridge.js';
@@ -54,7 +55,7 @@ export async function showDecompilerProvenanceSheet(app, address, { SheetClass =
     }
     const snapshot = await api.snapshot({ signal:controller.signal });
     if (!isCurrent()) return sheet;
-    const query = await api.decompile(snapshot, address, { signal:controller.signal, globalDataDisplay:true });
+    const query = await api.decompile(snapshot, address, { ...arm64DisplayOptions(app), signal:controller.signal, globalDataDisplay:true });
     if (!isCurrent()) return sheet;
     if (query?.completeness === 'unsupported' || query?.value == null) {
       status.textContent = pick(

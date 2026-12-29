@@ -10838,7 +10838,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       }
       if (v.reg_class == REG_CLASS_GP && v.width == 64u && v.imm >= 1u && v.imm <= 3u) {
         const SsaCallSite* dwr = find_call_site(input.call_abi, v.src0);
-        if (dwr && dwr->has_proto) {
+        // REG-DISPLAY-INFERRED-X1 (test_objc_dispatch_display_native):
+        // the bridge guesses a scalar X0 result from caller-side writes.
+        // That guess cannot rule out a live X1..X3. Capture it once as
+        // unknown in Display, preserving explicit and multi-piece bindings.
+        const bool guessed_scalar = dwr && dwr->proto_inferred && !dwr->callee_inferred &&
+            !dwr->library_proto && dwr->ret_value_count == 1u &&
+            dwr->abi.ret.kind == hex::decomp::ir::CallReturnKind::GPR1;
+        if (dwr && dwr->has_proto && !guessed_scalar) {
           annotate_clobber[i] = 0u;
           continue;
         }

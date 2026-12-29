@@ -1,7 +1,7 @@
 // @ts-check
 /**
  * JS-like reading aid for one displayed C line. Never fed to the decompiler,
- * a compiler, or the clipboard. Keep one row per source row, including braces.
+ * a compiler, or the default C clipboard. Keep one row per source row, including braces.
  * Recognise complete constructs only. In particular, *p + n and *(p + n)
  * must never turn into the same memory access.
  */
@@ -98,6 +98,8 @@ function statement(code) {
     const call = access(store[1].trim(), store[2]);
     if (call) return call + ';';
   }
+  const array = fixedArray(body);
+  if (array) return 'let ' + array + ';';
   const group = GROUP.exec(body);
   if (group) return 'let ' + group[2].split(',').map(v => v.trim() + ': ' + typeName(group[1])).join(', ') + ';';
   const init = body.indexOf('=');
@@ -118,4 +120,52 @@ export function readingLine(content, isSignature = false) {
   if (!code) return content;
   const result = isSignature ? signature(code) : statement(code);
   return result == null ? content : content.slice(0, start) + result + content.slice(start + code.length);
+}
+
+// REG-READER-FRAME (tests/ui/pseudocode-light-view.test.mjs): only the
+// generated fixed layout qualifies. A VLA such as local_40[fn()] can have
+// effects, so never translate or fold a partial match.
+const FRAME_FIELD = /^(?:u?int(?:8|16|32|64)_t|(?:unsigned )?__int(?:8|16|32|64)) (?:local_[a-fA-F0-9]+|gap_[a-fA-F0-9]+|saved_regs|saved_x\d+)(?:\[\d+\]|(?:, (?:local_[a-fA-F0-9]+|saved_x\d+))*);$/;
+export function stackFrameEnd(at, start) {
+  if (at(start) !== 'struct stack_frame {') return start;
+  let i = start + 1;
+  while (FRAME_FIELD.test(at(i))) i++;
+  return i > start + 1 && at(i) === '} frame;' ? i + 1 : start;
+}
+
+function fixedArray(body) {
+  const match = /^(.+)\[(0[xX][\da-fA-F]+|\d+)\]$/.exec(body);
+  if (!match) return null;
+  const decl = named(match[1]);
+  return decl && decl.label !== 'void' ? `${decl.typed}[${match[2]}]` : null;
+}
+
+// Render in source order, keeping one output row per original row. Each
+// clipboard pass gets its own cursor so it cannot disturb a pending paint.
+export function createReadingProjector(at) {
+  let frameEnd = -1;
+  let keepFrame = false;
+  return (content, index, isSig) => {
+    const trimmed = content.trim();
+    // Leave every field in C when even one field is ambiguous.
+    if (keepFrame) {
+      if (trimmed === '} frame;') keepFrame = false;
+      return content;
+    }
+    if (trimmed === 'struct stack_frame {') {
+      frameEnd = stackFrameEnd(at, index);
+      if (frameEnd > index) return content.replace(trimmed, 'type stack_frame = {');
+      keepFrame = true;
+      return content;
+    } else if (index < frameEnd) {
+      if (index === frameEnd - 1) return content.replace(trimmed, '}; let frame: stack_frame;');
+      const body = trimmed.slice(0, -1);
+      const group = GROUP.exec(body);
+      const fields = group
+        ? group[2].split(',').map(v => v.trim() + ': ' + typeName(group[1])).join('; ')
+        : fixedArray(body) ?? named(body)?.typed;
+      return fields ? content.replace(trimmed, fields + ';') : content;
+    }
+    return readingLine(content, isSig);
+  };
 }

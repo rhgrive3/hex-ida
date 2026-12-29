@@ -244,7 +244,11 @@ export function statusCodeDetails(codes) {
   return details;
 }
 
-/** Friendly status notice for one or more internal codes, with collapsible details and optional continuation button. */
+/**
+ * Status notice with collapsible details and optional continuation button.
+ * @param {string|string[]} codes
+ * @param {{actionLabel?: string, onAction?: ()=>void, lead?: string}} [options]
+ */
 export function statusNotice(codes, { actionLabel, onAction, lead = '' } = {}) {
   const rawList = (Array.isArray(codes) ? codes : [codes])
     .map((item) => String(item ?? '').trim())

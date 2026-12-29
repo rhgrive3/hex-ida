@@ -59,3 +59,29 @@ test('default fast query route types a non-mangled target from its unique vtable
     await product.close();
   }
 });
+
+test('REG-ARM64-CXX-DISPLAY: native query keeps the indexed receiver, field width and call slot', {
+  skip: built.available ? false : `ARM64 C++ fixture unavailable: ${built.reason}`,
+}, async () => {
+  const product = await openProduct(fixture.path);
+  try {
+    const snapshot = await product.query.snapshot();
+    const symbols = product.app.symbols;
+    const display = async name => {
+      const address = symbols.addrs[symbols.names.indexOf(name)];
+      assert.ok(address);
+      const { value } = await product.query.decompile(snapshot, address, {profile:'fast', autoWasm:true, globalDataDisplay:true});
+      assert.equal(value.wasmAccelerated, true);
+      assert.match(value.pseudocode, /OpaqueSlot\s*\*\s*this\b/);
+      assert.equal(Object.hasOwn(value,'cxxEvidence'),false);
+      return value;
+    };
+    const member = await display('opaque_slot_target');
+    assert.match(member.pseudocode, /field_0x8.*int32_t\|uint32_t/);
+    assert.doesNotMatch(member.pseudocode,/virtual_slot_/);
+    const dispatch = await display('_ZN10OpaqueSlot13dispatchOtherEi');
+    assert.match(dispatch.pseudocode, /virtual_slot_0 @ 0x[0-9a-f]+/i);
+    assert.ok(dispatch.lines.some(line => line.text.includes('virtual_slot_0')));
+    assert.doesNotMatch(dispatch.pseudocode, /field_0x8\b/);
+  } finally { await product.close(); }
+});

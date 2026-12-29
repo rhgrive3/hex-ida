@@ -49,11 +49,8 @@ const SIZEOF_HEX_IR_STATS = 56;
 const SIZEOF_HEX_RISCV64_DECODED = 64;
 const HEX_IR_NONE = 0xffffffff;
 
-// Known ARM64 regression guards kept explicitly blocked in JS before WASM
-// invocation; all other instructions are delegated directly to C++'s strict
-// 0-diff gate (`hex_engine_decompile_arm64` -> HEX_OK vs HEX_ERR_UNSUPPORTED).
-// Both `mneg` and `smull` are supported by the WASM general emitter (`arm64_general_emit.cpp`);
-// tiny JS-parity functions are gated directly by C++ (`HEX_ERR_UNSUPPORTED`).
+// Kept for consumers that inspect the historical exclusion list.
+// ARM64 instruction support is decided by the native decoder.
 export const EXPLICIT_UNSUPPORTED_ARM64_MNEMONICS = Object.freeze(new Set([]));
 
 const textEncoder = new TextEncoder();
@@ -699,52 +696,6 @@ export function wasmDecodeX86_64Batch(bytes, basePc = 0n) {
 // ---------------------------------------------------------------------------
 // ARM64 Decompiler Capability Gate + WASM Pipeline Invocation
 // ---------------------------------------------------------------------------
-function isNonAliasOrrRegister(word, mn, ops) {
-  const w = word >>> 0;
-  // ARM64 ORR (shifted register): sf 0101010 shift(2) 0 Rm(5) imm6(6) Rn(5) Rd(5)
-  // MOV (register) alias is ORR with shift==0, imm6==0, Rn==31 (xzr/wzr).
-  const isOrrShiftedReg = (w & 0x7f200000) === 0x2a000000;
-  if (isOrrShiftedReg) {
-    const rn = (w >>> 5) & 0x1f;
-    const imm6 = (w >>> 10) & 0x3f;
-    const shift = (w >>> 22) & 0x3;
-    const isMovAlias = rn === 31 && imm6 === 0 && shift === 0;
-    if (!isMovAlias) return true;
-  }
-  if (mn === 'orr') {
-    const text = String(ops || '').toLowerCase();
-    const parts = text.split(',').map((s) => s.trim()).filter(Boolean);
-    if (parts.length >= 3 && parts[1] !== 'xzr' && parts[1] !== 'wzr') return true;
-  }
-  return false;
-}
-
-function isOrrImmediate(word) {
-  const w = word >>> 0;
-  // ARM64 ORR (immediate): sf 01 100100 N immr(6) imms(6) Rn(5) Rd(5)
-  // Allow 32-bit MOV (bitmask immediate) alias: sf=0, opc=01, Rn=31 (WZR).
-  if (((w & 0xffc003e0) >>> 0) === 0x320003e0) return false;
-  return ((w & 0x7f800000) >>> 0) === 0x32000000;
-}
-
-function classifyUnsupportedArm64Insn(word, insn, wordCount = 0) {
-  const w = word >>> 0;
-  const mn = String(insn?.mn ?? insn?.mnemonic ?? '').trim().toLowerCase();
-  const ops = String(insn?.ops ?? insn?.opStr ?? '');
-  if (mn && EXPLICIT_UNSUPPORTED_ARM64_MNEMONICS.has(mn)) {
-    return `unsupported_insn:${mn}`;
-  }
-  if (isNonAliasOrrRegister(w, mn, ops) || isOrrImmediate(w)) {
-    return 'unsupported_insn:orr';
-  }
-  // MNEG and SMULL are delegated directly to C++ (general emitter supports both).
-  if (wordCount === 2 && ((w & 0x7f800000) >>> 0) === 0x12800000) {
-    return 'unsupported_insn:movn';
-  }
-  return null;
-}
-
-
 export const WASM_GENERAL_LIBC_SPECS = {
   malloc: { hdr: '<stdlib.h>', ret: 'x0', call: '(uint64)(uintptr_t)malloc((size_t)x0)', regs: ['x0'], needUintptr: true },
   calloc: { hdr: '<stdlib.h>', ret: 'x0', call: '(uint64)(uintptr_t)calloc((size_t)x0, (size_t)x1)', regs: ['x0', 'x1'], needUintptr: true },
@@ -9228,15 +9179,13 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
     words = Uint32Array.from(words);
   }
   const count = words.length >>> 0;
-  const checkStrictTinyFilter = count <= 3;
-  for (let i = 0; i < count; i += 1) {
+  // REG-ARM64-TINY-DISPLAY (wasm-first-migration.test.mjs): ORR X0,X0,X1
+  // and MOVN W0,#0 followed by RET have native emitters. Use the same
+  // decoder as longer functions, including its reserved-encoding checks.
+  for (let i = 0; i < count; i++) {
     const w = words[i];
     if (typeof w !== 'number' || !Number.isFinite(w)) {
       return noteFallback('decompile', 'invalid_word');
-    }
-    if (checkStrictTinyFilter) {
-      const reason = classifyUnsupportedArm64Insn(w >>> 0, insns ? insns[i] : null, count);
-      if (reason) return noteFallback('decompile', reason);
     }
   }
 

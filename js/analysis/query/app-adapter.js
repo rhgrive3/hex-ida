@@ -4,6 +4,7 @@ import { buildOverlay } from '../../narrate.js';
 import { engineRequired, getEngineMode, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
 import { decompile, extractArm64Words } from '../../decompile.js';
 import { displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
+import { nativeCppDisplay, annotateCppDisplay } from '../../decompiler/cxx-evidence.js';
 import { signedLowReturnWidth } from '../../decompiler/linked-arm64-display.js';
 import { decompileOffThread, isReducedDecompileResult } from '../../platform/decompile-rpc.js';
 import { irFor } from '../../ir.js';
@@ -2849,7 +2850,17 @@ export function createAppAnalysisQueryAdapter(app) {
           projection:{ schema:DECOMPILE_DTO_SCHEMA, withheld, unexpected },
         });
       };
-      if (!localProjection && typeof app?.getDecompile === 'function') {
+      // REG-ARM64-QUERY-AUTO (decompile-engine-field): a manual JS
+      // preview is not proof the automatic ARM64 producer ran. Keep the
+      // strict path separate at both cache levels and at the worker boundary.
+      // REG-ARM64-ENGINE-ONLY: an explicit comparison API request may
+      // choose JS, but cannot override an automatic query or its cache.
+      const simpleDecompiler = options.simpleDecompiler === true && !options.autoWasm;
+      const engineOnly = !simpleDecompiler && engineRequired(app);
+      const strictQuery = options.autoWasm === true &&
+        (supportsArm64SemanticAnalysis(architectureOf(app)) || architectureOf(app) === 'aarch64');
+      const nativeOnly = strictQuery || engineOnly;
+      if (!nativeOnly && !localProjection && typeof app?.getDecompile === 'function') {
         const value = await app.getDecompile(id, options);
         if (value != null) return publish(value);
       }
@@ -2915,10 +2926,6 @@ export function createAppAnalysisQueryAdapter(app) {
       // a DECOMPILER_QUERY_OPTION_KEYS entry: translationUnit() forwards those,
       // and its cache key must never match a display result.
       const globalDisplay = options.globalDataDisplay === true;
-      // REG-ARM64-ENGINE-ONLY: `simpleDecompiler` is the user's own choice of
-      // the JavaScript renderer for a function that the engine rejected.
-      const simpleDecompiler = options.simpleDecompiler === true;
-      const engineOnly = !simpleDecompiler && engineRequired(app);
       const requestedObjcSyntax = options.objcSyntax != null ? normalizeObjcSyntax(options.objcSyntax) : null;
       const address = addressOf(id) ?? result?.value?.startAddr ?? result?.value?.startAddress ?? null;
       const cachedDecompiler = result?.value?.decompiler ?? null;
@@ -2948,6 +2955,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const methodDisplay = /^[-+]\[.+ .+\]$/.test(methodName ?? '');
       if (
         cachedDecompiler
+        && !nativeOnly
         && !methodDisplay
         && (
           requestedObjcSyntax == null
@@ -3023,7 +3031,7 @@ export function createAppAnalysisQueryAdapter(app) {
       if (rebuildCacheMeta) rebuildCacheMeta.cxxKey = postCxxKey;
       const notesKey = notesOverlayCacheKey(app?.notes);
       const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
-        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${globalDisplay}|${displayDeclaration?.encoding ?? ''}|${objcVoidMethod}|${simpleDecompiler}|${postCxxKey}`
+        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${globalDisplay}|${nativeOnly}|${engineOnly}|${simpleDecompiler}|${displayDeclaration?.encoding ?? ''}|${objcVoidMethod}|${postCxxKey}`
         : null;
       // #10212 (decompile-engine-field): plain Maps have no revision.
       // A cached IMP from before a rename must not hide the new spelling.
@@ -3054,9 +3062,13 @@ export function createAppAnalysisQueryAdapter(app) {
         : null;
       const displayModel = objcDisplaySlots?.length || objcMethod
         ? {...result.value.model, objcDisplaySlots, objcMethod} : result.value.model;
+      const cppDisplay = nativeOnly && projectionIr && cxxEvidence
+        ? nativeCppDisplay(cxxEvidence, projectionIr, address) : null;
+      if (nativeOnly && projectionIr) cxxEvidence = cppDisplay?.evidence ?? null;
       let projection;
       try {
         projection = await decompileOffThread(displayModel, {
+        ...(strictQuery ? { autoWasm:true } : {}),
         ...(callInputs ? { linkedCallInputs:callInputs } : {}),
         ...imageOptions,
         ...archOptions,
@@ -3080,7 +3092,7 @@ export function createAppAnalysisQueryAdapter(app) {
         ...(returnsValue ? { returnsValue } : {}),
         // REG-ARM64-ENGINE-ONLY: `ir` asks for the JavaScript renderer. The engine
         // lifts the function itself and takes the receiver from the evidence.
-        ...(cxxEvidence && projectionIr && !engineOnly ? { ir:projectionIr } : {}),
+        ...(cxxEvidence && projectionIr && !nativeOnly ? { ir:projectionIr } : {}),
         ...(cxxEvidence ? { cxxEvidence } : {}),
       }, {
         signal:options.signal ?? null,
@@ -3111,7 +3123,7 @@ export function createAppAnalysisQueryAdapter(app) {
         }
         functionStatus.reason = 'macho-object-symbolic-imports';
       }
-      const publishedResult = publish(projection, localProjection?.imports.size ? 'partial' : result.status?.completeness, functionStatus);
+      const publishedResult = publish(annotateCppDisplay(projection, cppDisplay), localProjection?.imports.size ? 'partial' : result.status?.completeness, functionStatus);
       if (!patchChangedDuringAwait && cacheKey && decCache) {
         if (decCache.size >= 32) decCache.delete(decCache.keys().next().value);
         decCache.set(cacheKey, publishedResult);

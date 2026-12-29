@@ -495,3 +495,27 @@ test('Bug 5: offsetToColumn and unrolledTablesFromFixed reject negative and non-
   assert.equal(tables.length, 1);
   assert.deepEqual(tables[0].offsets, [0, 4, 8]);
 });
+
+test('REG-AUTO-FOREGROUND: Swift warmup cannot invalidate a pending foreground snapshot', async () => {
+  const { interactiveQuery } = await import('../js/analysis/interactive-priority.js');
+  const { mem, secAddr, implAddr } = makeSwiftMemory();
+  const regions = [
+    { id:'text', section:'__text', vmAddr:0x4000n, size:0x2000n, exec:true },
+    { id:'swift', section:'__swift5_types', vmAddr:secAddr, size:4n, exec:false },
+  ];
+  const app = makeMockApp({ regions, mem });
+  const gate = deferred();
+  const active = interactiveQuery(app, {}, () => gate.promise);
+  const warmup = app.ensureSwift({ priority:'background' });
+  try {
+    const foreground = makeMockApp({ regions, mem });
+    await foreground.ensureSwift({ priority:'user-visible' });
+    assert.equal(foreground.symbols.nameAt(implAddr), 'HeroSwift.__allocating_init');
+    assert.equal(app.symbols.nameAt(implAddr), null);
+    assert.ok(!app.swiftModel);
+  } finally {
+    gate.resolve();
+    await Promise.all([active, warmup]);
+  }
+  assert.equal(app.symbols.nameAt(implAddr), 'HeroSwift.__allocating_init');
+});

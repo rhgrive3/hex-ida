@@ -262,4 +262,23 @@ function fakeApp(architecture, overrides = {}) {
   assert.equal(cancelled, true);
 }
 
+
+// REG-ARM64-SCRIPT-WASM: the script display must not regenerate missing bytes in JS.
+{
+  const {buildSemanticModel} = await import('../js/blocks.js');
+  const {getFallbackCounts, getWasmCallCounts, resetAllTelemetry} = await import('../js/core/wasm-telemetry.js');
+  const model = buildSemanticModel([
+    {row:0, address:BASE, mn:'orr', ops:'x0, x0, x1', word:0xaa010000},
+    {row:1, address:BASE+4n, mn:'ret', ops:'', word:0xd65f03c0},
+  ], {startRow:0,endRow:1,arch:'arm64',name:'bit_or'});
+  const app = fakeApp('arm64',{async analyzeFunctionAt() { return {model}; }});
+  const {api} = createApi(app, () => {});
+  resetAllTelemetry();
+  assert.match(await api.decompile(BASE), /return a1 \| a2;/);
+  assert.equal(getWasmCallCounts().decompile_result_wasm,1);
+  delete model.instructions[0].word;
+  await assert.rejects(api.decompile(BASE),{code:'AUTO_WASM_REQUIRED'});
+  assert.equal(getFallbackCounts()['decompile_result:js'] ?? 0,0);
+}
+
 console.log('issues #454/#455 script architecture regressions passed');

@@ -1202,3 +1202,42 @@ test('#10195 a deferred manual name uses the first eligible call to the same tar
   const cancelled = new DOMException('cancel', 'AbortError');
   assert.throws(() => wasmDecompileArm64Function({ ...args, symbolFor() { throw cancelled; } }), e => e === cancelled);
 });
+
+test('REG-ARM64-TINY-DISPLAY: ORR and MOVN use native display with no JS conversion', () => {
+  for (const [mn, ops, word, expected] of [
+    ['orr', 'x0, x0, x1', 0xaa010000, /return a1 \| a2;/],
+    ['orr', 'w0, w0, w1', 0x2a010000, /uint32_t sub_10000\(uint64_t a1, uint64_t a2\)[^]*return a1 \| a2;/],
+    ['orr', 'x0, xzr, #0xff', 0xb2401fe0, /return (?:255|0xff);/i],
+    ['orr', 'x0, x0, x1, lsr #1', 0xaa410400, /return a1 \| \(a2 >> 1\);/],
+    ['orr', 'x0, x0, #255', 0xb2401c00, /return a1 \| 255;/],
+    ['movn', 'w0, #0x1234, lsl #16', 0x12a24680, /uint32_t sub_10000\(void\)[^]*return 0xEDCBFFFF;/],
+    ['movn', 'x0, #0x1234, lsl #16', 0x92a24680, /return 0xFFFFFFFFEDCBFFFF;/],
+    ['movn', 'w0, #0', 0x12800000, /uint32_t sub_10000\(void\)[^]*return 0xFFFFFFFF;/],
+    ['movn', 'x0, #0', 0x92800000, /return 0xFFFFFFFFFFFFFFFF;/],
+  ]) {
+    const { model, opts } = makeArm64Fixture([{mn, ops, word}, {mn:'ret', word:0xd65f03c0}]);
+    resetAllTelemetry();
+    const result = decompile(model, {...opts, globalDataDisplay:true, allowGeneralObjcWasm:true, autoWasm:true});
+    assertWasmAttributed(result, ops);
+    assert.equal(result.partial, false);
+    assert.match(result.pseudocode, expected);
+  }
+});
+
+test('REG-ARM64-TINY-DISPLAY: native decoder rejects reserved shifts and logical immediates', () => {
+  for (const word of [0x12c24680, 0x2a018000, 0xb27ffc00]) {
+    const { model, opts } = makeArm64Fixture([{mn:'unknown', word}, {mn:'ret', word:0xd65f03c0}]);
+    resetAllTelemetry();
+    assert.throws(() => decompile(model, {...opts, globalDataDisplay:true, allowGeneralObjcWasm:true, autoWasm:true}),
+      {code:'AUTO_WASM_REQUIRED', domain:'decompile'});
+    assert.equal(getFallbackCounts()['decompile_result:js'] ?? 0, 0);
+  }
+});
+
+test('REG-ARM64-PREFIX: a capped model cannot certify a complete function', () => {
+  const {model,opts} = makeArm64Fixture([{mn:'nop',word:0xd503201f}]);
+  const out = decompile({...model,truncated:true},{...opts,globalDataDisplay:true,autoWasm:true});
+  assert.equal(out.partial,true);
+  assert.equal(out.completeness,'partial');
+  assert.ok(out.warnings.includes('truncated-input'));
+});

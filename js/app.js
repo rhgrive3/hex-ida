@@ -45,6 +45,7 @@ import { formatProjectError } from './project/errors.js';
 import { createLazyAppAnalysisQueryAPI } from './analysis/query/lazy-app-adapter.js';
 import { createPinpointEvidenceStore } from './analysis/pinpoint-evidence-store.js';
 import { appProducerAbortError, onSignalAbort, waitForAppDependency, waitForAppProducer } from './analysis/producer-wait.js';
+import { waitForInteractive } from './analysis/interactive-priority.js';
 import { clearSchemaRecoveryTasks } from './analysis/schema-recovery-task.js';
 import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, noProgramRegionsRead, overviewInputKey, storableOverview } from './cache/analysis-resume.js';
 import {
@@ -2932,6 +2933,18 @@ export class App {
       && this.store?.get?.('sliceIndex') === sliceIndex
       && (!openedFileInfo || this.store?.get?.('fileInfo') === openedFileInfo)
     );
+    // REG-AUTO-FOREGROUND (tests/ux-review-51-staged-auto-analysis.test.mjs):
+    // let an active function finish before the next index step can change
+    // its symbol snapshot. Never gate shared producers needed by a user query.
+    const canResumeIndex = async signal => {
+      if (!isCurrent() || signal?.aborted) return false;
+      try {
+        await waitForInteractive(this, signal);
+      } catch (error) {
+        if (!signal?.aborted) throw error;
+      }
+      return isCurrent() && !signal?.aborted;
+    };
     const cfg = this.v6Workbench?._autoAnalysisConfig || {};
     const cachedStagedAnalysis = stagedCacheForProgram(
       this.lastDeltaRestore?.record?.resume?.stagedAutoAnalysis
@@ -3242,7 +3255,7 @@ export class App {
         return accepted;
       },
       recoverNames: async ({ signal, onProgress } = {}) => {
-        if (!isCurrent() || signal?.aborted) return null;
+        if (!await canResumeIndex(signal)) return null;
         const reportProgress = () => {
           const summary = this._countRecoveredNamesSummary();
           onProgress?.({ completed: summary.named, total: summary.total });
@@ -3261,7 +3274,7 @@ export class App {
             }
           } catch { recordFallback('app:catch_L2708'); /* fail-soft */ }
         }
-        if (!isCurrent() || signal?.aborted) return null;
+        if (!await canResumeIndex(signal)) return null;
         reportProgress();
 
         const hasCustomSwift = Object.prototype.hasOwnProperty.call(this, 'ensureSwift');
@@ -3270,7 +3283,7 @@ export class App {
             await this.ensureSwift?.({ priority: 'background', signal });
           } catch { recordFallback('app:catch_L2717'); /* fail-soft */ }
         }
-        if (!isCurrent() || signal?.aborted) return null;
+        if (!await canResumeIndex(signal)) return null;
 
         if (regions.length > 0 && typeof this.recoverRangeAppleMetadata === 'function' && !signal?.aborted && isCurrent()) {
           try {
@@ -3281,7 +3294,7 @@ export class App {
             recordFallback('app:catch_recover_apple_meta');
           }
         }
-        if (!isCurrent() || signal?.aborted) return null;
+        if (!await canResumeIndex(signal)) return null;
 
         try { this.viewer?.setSymbols?.(this.symbols); } catch { recordFallback('app:catch_L2721'); /* non-fatal */ }
         try { this.syncSymbolsStore?.(true); } catch { recordFallback('app:catch_L2722'); /* non-fatal */ }
@@ -3306,7 +3319,8 @@ export class App {
           : (this.stringIndex || null);
         if (!strings && (regions.length > 0 || hasCustomStrings) && typeof this.ensureStrings === 'function') {
           try {
-            strings = await onCurrentBytes(() => this.ensureStrings({ autoWasm:true, completeScan:true, signal, onProgress:reportStringsProgress }), signal);
+            if (!await canResumeIndex(signal)) return null;
+            strings = await onCurrentBytes(() => this.ensureStrings({ autoWasm:true, priority:'background', completeScan:true, signal, onProgress:reportStringsProgress }), signal);
           } catch (error) {
             if (signal?.aborted || !isCurrent()) return null;
             throw error;
@@ -3322,7 +3336,8 @@ export class App {
             const prevRegions = strings.scannedRegions ?? 0;
             const prevCursor = strings.cursor;
             try {
-              strings = await onCurrentBytes(() => this.continueStrings({ autoWasm:true, signal, onProgress:reportStringsProgress }), signal);
+              if (!await canResumeIndex(signal)) return null;
+              strings = await onCurrentBytes(() => this.continueStrings({ autoWasm:true, priority:'background', signal, onProgress:reportStringsProgress }), signal);
             } catch (error) {
               if (signal?.aborted || !isCurrent()) return null;
               throw error;
@@ -5052,6 +5067,9 @@ export class App {
             const textHi = execRegs.length ? execRegs.reduce((m, r) => { const e = BigInt(r.vmAddr) + BigInt(r.size); return e > m ? e : m; }, 0n) : 0n;
             const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
             const objc = await resolveStrippedObjcMethodsFromReader({ autoWasm, reader, sections, imageBase, textLo, textHi, pointerFormat, stripPac: true, signal, budget });
+            // REG-AUTO-FOREGROUND: publishing new names changes recognitionInputs
+            // even if the file epoch did not change. Recheck ownership after waiting.
+            if (priority === 'background') await waitForInteractive(this, signal);
             if (!isCurrent() || this.patches?.size) return;
             const objcNames = [];
             if (objc?.methodsByIMP?.size) {
@@ -5090,6 +5108,7 @@ export class App {
     return this.ensureObjc(this.store?.get?.('sliceIndex'), options);
   }
 
+  /** @param {{priority?: string, signal?: AbortSignal|null, budget?: unknown}} [options] */
   async ensureObjc(sliceIndex, options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
     if (opts.signal?.aborted) throw appProducerAbortError(opts.signal);
@@ -5159,6 +5178,9 @@ export class App {
         const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
         const model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, pointerFormat, { ...producerOptions, executableRanges });
         if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { recordFallback('app:catch_L4099'); /* best effort */ } }
+        // REG-AUTO-FOREGROUND: publishing new names changes recognitionInputs
+        // even if the file epoch did not change. Recheck ownership after waiting.
+        if (opts.priority === 'background') await waitForInteractive(this, producerController.signal);
         if (!isCurrent()) throw appProducerAbortError(producerController.signal, 'stale Objective-C metadata');
         model.runtimeIndex = model.runtimeIndex || buildObjcRuntimeIndex(model);
         this.objcModel = model;
@@ -5345,6 +5367,9 @@ export class App {
           if (!isCurrent() || error?.name === 'AbortError' || error?.reason === 'aborted' || error?.reason === 'budget-exhausted') throw error;
           names = [];
         }
+        // REG-AUTO-FOREGROUND: publishing new names changes recognitionInputs
+        // even if the file epoch did not change. Recheck ownership after waiting.
+        if (opts.priority === 'background') await waitForInteractive(this, controller.signal);
         if (!isCurrent()) throw appProducerAbortError(controller.signal, 'stale Swift metadata');
         if (!model) return null;
         const runtime = buildSwiftRuntimeIndex(model);

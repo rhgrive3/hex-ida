@@ -59,6 +59,7 @@ class MiniNode {
     this._className = [...this.classList.set].join(' ');
   }
   get children() { return this.childNodes.filter((n) => n instanceof MiniNode); }
+  get childElementCount() { return this.children.length; }
   get firstElementChild() { return this.children[0] || null; }
   get isConnected() {
     let cur = this;
@@ -129,6 +130,13 @@ class MiniNode {
     node.parentElement = this;
     this.childNodes.splice(idx, 0, node);
     return node;
+  }
+  remove() {
+    const parent = this.parentElement;
+    if (!parent) return;
+    const idx = parent.childNodes.indexOf(this);
+    if (idx >= 0) parent.childNodes.splice(idx, 1);
+    this.parentElement = null;
   }
   contains(other) {
     let cur = other;
@@ -555,6 +563,50 @@ const waitFor = async (get, message) => {
   assert.fail(message);
 };
 
+test('REG-RESULTS-STARTERS: compact classifications retain details and the action opens the full scan', async () => {
+  await withFakeEnv(async ({ doc }) => {
+    doc.documentElement.setAttribute('lang', 'ja');
+    const root = doc.createElement('div');
+    root.id = 'app';
+    const host = doc.createElement('main');
+    host.id = 'ui-route-host';
+    root.append(host);
+    doc.body.append(root);
+    const snapshot = createAnalysisSnapshot({ binaryId:'starter-file', analysisEpoch:1 });
+    const file = { name:'fixture' };
+    let runs = 0;
+    const app = {
+      store:{ get:key => key === 'fileInfo' ? file : null },
+      analysisQueries:{ async snapshot() { return snapshot; } },
+      getAutoAnalysisState:() => ({ staged:{ goalCandidatesSummary:[
+        { vaHex:'0x1000', name:'_start', goal:'entrypoint', reason:'Program entry point.' },
+        { vaHex:'0x2000', name:'add', goal:'app_logic', reason:'Demangled name.' },
+        { vaHex:'0x3000', name:'custom', goal:'other', reason:'Custom reason' },
+      ] } }),
+      openOverview() { runs++; },
+    };
+    let destination;
+    const router = { onRoute() {}, navigate(path) { destination = path; } };
+    wrapHardenedRoutes(app, { router });
+    const view = router.onRoute({ route:{ id:'results' }, params:{} });
+    try {
+      await waitFor(() => host.querySelector('.ui-empty-state'), 'missing empty report state');
+      const rows = host.querySelectorAll('.ui-list-row');
+      assert.equal(rows.length, 3);
+      assert.match(rows[0].textContent, /エントリポイント/);
+      assert.match(rows[1].textContent, /アプリ固有の処理候補/);
+      assert.doesNotMatch(rows[1].textContent, /Demangled/);
+      assert.equal(rows[1].title, 'Demangled name.');
+      assert.match(rows[2].textContent, /Custom reason/);
+      assert.equal(host.querySelector('.ui-state-title').textContent, '全体解析の結果はまだありません');
+      host.querySelector('.ui-primary-action').click();
+      assert.equal(runs, 1);
+      rows[1].click();
+      assert.equal(destination, '/function/8192/pseudocode');
+    } finally { view.dispose(); }
+  });
+});
+
 const MiB = 1024 * 1024;
 
 function openStrings(doc, sizes, strings, q = '', currentSnapshot = null, extra = {}) {
@@ -627,6 +679,45 @@ test('#10201: continuing Strings survives symbol updates while scanning the same
   });
 });
 
+test('REG-STRINGS-KEEP-ROWS: progress, stop, and resume preserve visible rows and ignore stale actions', async () => {
+  await withFakeEnv(async ({ doc }) => {
+    let finish, cancelled = 0;
+    const { host, view } = openStrings(doc, Array(15).fill(MiB), ({ regionId, maxBytes }) => {
+      const reply = { complete:true, scannedBytes:maxBytes, results:[{ addr:BigInt(Number(regionId)+1)*BigInt(MiB), text:'row-'+regionId }] };
+      if (regionId !== '8' || finish) return Promise.resolve(reply);
+      const pending = new Promise(resolve => { finish = () => resolve(reply); });
+      pending.cancel = () => { cancelled++; };
+      return pending;
+    });
+    try {
+      const start = await waitFor(() => host.querySelector('.ui-status-action'), 'missing continuation');
+      const previous = host.querySelector('.ui-virtual-list');
+      assert.ok(previous);
+      start.click();
+      await waitFor(() => finish, 'third batch never started');
+      assert.equal(previous.isConnected, true);
+      assert.match(host.textContent, /row-0/);
+      assert.match(host.querySelector('.ui-strings-status').textContent, /8\/15/);
+      const stop = host.querySelector('.ui-scan-stop');
+      stop.click();
+      assert.equal(cancelled, 1);
+      assert.equal(previous.isConnected, true);
+      const resume = host.querySelector('.ui-status-action');
+      assert.notEqual(resume, start);
+      finish();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(previous.isConnected, true);
+      resume.click();
+      stop.click();
+      await waitFor(() => host.querySelector('.ui-complete-note'), 'resume failed');
+      assert.match(host.textContent, /15\/15/);
+      assert.match(host.textContent, /row-14/);
+      assert.equal(previous.listeners.get('scroll')?.length ?? 0, 0);
+      assert.equal(cancelled, 1);
+    } finally { view.dispose(); }
+  });
+});
+
 test('REG-STRINGS-DRAIN: one click covers 15 regions and repeated clicks cannot restart the request', async () => {
   await withFakeEnv(async ({ doc }) => {
     const reads = [];
@@ -666,6 +757,7 @@ test('REG-STRINGS-OPEN: with the engine the first rows show at once and the rest
     try {
       await waitFor(() => /row-0/.test(host.textContent), 'the first rows wait for the whole file');
       assert.match(host.querySelector('.ui-strings-status').textContent, /4\/15/);
+      assert.ok(host.querySelector('.ui-scan-stop'), 'the automatic continuation must remain cancellable');
       assert.ok(!host.querySelector('.ui-status-action'), 'a press would abort the scan that it asks for');
       assert.ok(!host.querySelector('.ui-complete-note'));
       release();

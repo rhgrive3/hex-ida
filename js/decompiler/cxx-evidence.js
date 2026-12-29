@@ -266,3 +266,62 @@ export function cppMemberTypeLabel(member) {
   if (!label || label.length > 160 || /[\r\n]/.test(label) || label.includes('/*') || label.includes('*/')) return null;
   return label;
 }
+
+export function provenVirtualSlotForCall(instruction, state) {
+  if (instruction?.op !== 'call') return null;
+  const temporaryId = instruction.extra?.attributes?.machineControlEffect?.target?.temporaryId;
+  const compatibilityCall = typeof temporaryId === 'string' && /(?:^|:)read-[a-z][0-9]+:/i.test(temporaryId);
+  const receiverArg = instruction.args?.[compatibilityCall ? 0 : 1];
+  const receiver = receiverArg?.value ?? receiverArg ?? null;
+  const slot = currentCppVirtualSlot(state.opts, state.ir, instruction, receiver);
+  return slot?.virtualSlotKnown === true && Number.isSafeInteger(slot.slotIndex) && slot.slotIndex >= 0
+    ? slot : null;
+}
+
+// REG-ARM64-CXX-DISPLAY (fast-query-typed-this.test.mjs): opaque_slot_target
+// used to pass its JS IR as a decompiler override. Keep the IR local to the
+// evidence checks and send only the validated receiver and fields to WASM.
+export function nativeCppDisplay(cxxEvidence, ir, addr) {
+  const opts = {cxxEvidence, addr};
+  const receiver = currentCppReceiver(opts, ir);
+  if (!receiver || !sameAddress(receiver.functionAddress, addr)) return null;
+  const className = receiver.classIdentity?.className;
+  if (!className) return null;
+  const base = ir.values.find(v => sameId(v?.id, receiver.canonicalValueId));
+  const members = [];
+  const labels = [];
+  for (const field of cxxEvidence.members ?? []) {
+    const offset = field.offsetBytes;
+    if (field.indexed || field.mixedWidths || typeof offset !== 'bigint' || offset > 0xffffffffn
+        || currentCppMember(opts, ir, base, offset) !== field) continue;
+    const name = 'field_0x' + offset.toString(16).toUpperCase();
+    members.push({name, offsetBytes:offset, sizeBytes:field.sizeBytes});
+    const type = cppMemberTypeLabel(field);
+    labels.push(type ? name + ' (' + type + ')' : name);
+  }
+  if (cxxEvidence.virtualSlots?.length) {
+    for (const inst of ir.instructions) {
+      const slot = provenVirtualSlotForCall(inst, {opts, ir});
+      if (slot && sameAddress(slot.callSiteAddress, inst.address)) {
+        labels.push('virtual_slot_' + slot.slotIndex + ' @ 0x' + inst.address.toString(16));
+      }
+    }
+  }
+  return { evidence:{className, receiver, members}, labels };
+}
+
+// The native emitter may fold a call into a return or use a typed array
+// alias for a field. Keep facts on the signature instead of guessing which
+// expression to rewrite. No instructions, line indices or addresses change.
+export function annotateCppDisplay(result, display) {
+  if (!display?.labels.length || !result?.nativeWasmUserContext || !Array.isArray(result.lines)) return result;
+  const lines = result.lines.slice();
+  const index = lines.findIndex(line => line.kind === 'sig');
+  if (index < 0) return result;
+  const code = result.pseudocode.split('\n');
+  if (code[index]?.trim() !== lines[index].text.trim()) return result;
+  const note = '  // ' + display.labels.join(', ');
+  lines[index] = {...lines[index], text:lines[index].text + note};
+  code[index] += note;
+  return {...result, lines, pseudocode:code.join('\n')};
+}

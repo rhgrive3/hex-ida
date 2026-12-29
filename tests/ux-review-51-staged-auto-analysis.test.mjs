@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import { interactiveQuery } from '../js/analysis/interactive-priority.js';
 import { App } from '../js/app.js';
 import { Store } from '../js/state.js';
 import { SymbolIndex } from '../js/symbols.js';
@@ -1757,4 +1758,49 @@ test('background Results overview never overwrites a manual report that complete
       assert.equal(writes, 0);
     }
   }
+});
+
+test('REG-AUTO-FOREGROUND: name recovery and string windows yield to a selected function', async t => {
+  const app = createHarnessApp({ sha256: 'd'.repeat(64) });
+  t.after(() => app.v6.dispose());
+  const providers = app._buildV6AutoProviders(1, 0);
+  const calls = [];
+  let release, selected;
+  const select = () => {
+    selected = interactiveQuery(app, {}, () => new Promise(resolve => { release = resolve; }));
+  };
+  app.ensureObjcIndex = async () => { calls.push('objc'); select(); };
+  app.ensureSwift = async () => { calls.push('swift'); };
+  app.recoverRangeAppleMetadata = async () => { calls.push('metadata'); };
+  const names = providers.recoverNames({});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['objc']);
+  release();
+  await Promise.all([selected, names]);
+  assert.deepEqual(calls, ['objc', 'swift', 'metadata']);
+
+  app.ensureStrings = async options => {
+    calls.push('scan:' + options.priority);
+    select();
+    return Object.assign([], { complete:false, canContinue:true });
+  };
+  app.continueStrings = async options => {
+    calls.push('continue:' + options.priority);
+    return Object.assign([], { complete:true });
+  };
+  const strings = providers.indexStrings({});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.at(-1), 'scan:background');
+  release();
+  await Promise.all([selected, strings]);
+  assert.equal(calls.at(-1), 'continue:background');
+
+  select();
+  const controller = new AbortController();
+  const cancelled = providers.indexStrings({ signal:controller.signal });
+  controller.abort();
+  assert.equal(await cancelled, null);
+  release();
+  await selected;
+  assert.equal(calls.length, 5);
 });

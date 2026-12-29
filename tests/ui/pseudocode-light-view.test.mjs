@@ -409,6 +409,7 @@ test('JS-style reading is reversible, keeps source rows and never links a synthe
     assert.equal(view.code.classList.contains('wrap'), true);
     const legend = view.root.querySelector('.ui-reading-hint');
     assert.equal(legend.hidden, false);
+    assert.equal(legend.textContent, '演算はC準拠。一部はC表記。標準コピーは元の疑似C。');
     const rows = view.code.querySelectorAll('.ui-pseudocode-line');
     assert.equal(rows.length, lines.length);
     assert.equal(rows[0].textContent, PRELUDE[0].text + '\n');
@@ -868,6 +869,57 @@ test('declaration fold leaves ambiguous pointers, VLA effects and executable tag
   } finally { restore(); }
 });
 
+test('REG-READER-FRAME: JS copy maps complete fixed frames, keeps widths and does not alter C', async () => {
+  const { readingLine } = await import('../../js/decompiler/reading-view.js');
+  assert.equal(readingLine('unsigned __int8 bytes[32];'), 'let bytes: uint8[32];');
+  assert.equal(readingLine('int16_t buffer[0x10];'), 'let buffer: int16[0x10];');
+  for (const raw of ['int a[f()];', 'int a[n];', 'int a[2] = {1, 2};', 'int (*fn)[2];'])
+    assert.equal(readingLine(raw), raw);
+  const restore = installFakeDom();
+  try {
+    const frame = ['unsigned int v1, t1, t2;', '', 'struct stack_frame {',
+      'unsigned __int64 saved_x29, saved_x30;', 'unsigned __int8 local_40[32];',
+      'uint32_t local_20, local_1c;', 'uint8_t gap_18[8];', 'uint32_t local_10, local_c;',
+      'uint8_t gap_8[8];', '} frame;', 'frame.local_10 = work();'];
+    const file = {};
+    const render = (token, body = frame) => {
+      const lines = [...PRELUDE, ...BODY.slice(0,2), ...body.map(text => ({ text, kind: text ? 'stmt' : 'blank', indent:1 })), BODY.at(-1)];
+      return createDecompilerProvenanceView({value:{lines}}, {
+        wrapFile: token, text: ja=>ja, hostViewMenu:true, cleanView:false, idaStyle:false, lineNotes:false,
+      });
+    };
+    const first = render(file);
+    const c = first.getCompilableText();
+    first.viewMenuItems().find(item => item.label === 'JS風に読む').action();
+    const js = first.getReadingText();
+    assert.match(js, /type stack_frame = \{/);
+    assert.match(js, /saved_x29: uint64; saved_x30: uint64;/);
+    assert.match(js, /local_40: uint8\[32\];/);
+    assert.match(js, /}; let frame: stack_frame;/);
+    assert.doesNotMatch(js, /extern|unsigned __int|struct stack_frame/);
+    assert.equal(js.split('\n').length, frame.length + 3);
+    assert.ok(first.code.textContent.endsWith(js));
+    assert.equal(first.getCompilableText(), c);
+    assert.doesNotMatch(first.code.querySelector('.ui-local-decls').textContent, /work\(/);
+    first.destroy();
+    const reopened = render(file);
+    assert.equal(reopened.getReadingText(), js);
+    assert.ok(reopened.code.textContent.endsWith(js));
+    const other = render({});
+    assert.equal(other.code.textContent, c);
+    assert.equal(other.getReadingText(), null);
+    const unsafe = render(file, ['struct stack_frame {', 'uint32_t local_4;', 'unsigned __int8 local_40[fn()];', '} frame;']);
+    assert.match(unsafe.getReadingText(), /struct stack_frame \{\s+uint32_t local_4;/);
+    assert.equal(unsafe.code.querySelector('.ui-local-decls'), null);
+    const { resetReadingMode } = await import('../../js/ui/decompiler-provenance.js');
+    resetReadingMode(file);
+    const explicitC = render(file);
+    assert.equal(explicitC.getReadingText(), null);
+    assert.equal(explicitC.code.textContent, c);
+    for (const view of [reopened, other, unsafe, explicitC]) view.destroy();
+  } finally { restore(); }
+});
+
 test('reading syntax keeps width, signedness, evaluation order and ambiguous C expressions', async () => {
   const { readingLine } = await import('../../js/decompiler/reading-view.js');
   assert.equal(readingLine('void reset(void)', true), 'function reset(): void');
@@ -931,6 +983,7 @@ test('REG-X86-NOTE-STYLE: x86_64 shows a plain-only notice and keeps the saved A
     state.architecture = 'arm64';
     const group = styles(settings());
     assert.equal(group.children.length, 3);
+    assert.equal(group.children[0].textContent, '文章');
     assert.equal(group.children[2].getAttribute('aria-checked'), 'true');
   } finally {
     setLang(previous);

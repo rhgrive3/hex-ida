@@ -177,3 +177,19 @@ export function getCanonicalCounts(app) {
     inProgress: discoveryInProgress || callGraphInProgress,
   };
 }
+
+// REG-FUNCTION-SPLIT (tests/issue-bainary-L5-canonical-counts.test.mjs):
+// an unfiltered page can show 134,365 of 174,698 discovered functions.
+// Use the full index, never a page subtotal or a previous generation's split.
+export function functionBreakdown(app, library, text) {
+  const { discovered, countState } = getCanonicalCounts(app).functions;
+  const parts = [text('関数 ', 'Functions ') + discovered.toLocaleString()];
+  const folded = library?.foldedCount;
+  if (library?.total === discovered && Number.isSafeInteger(folded) && folded >= 0 && folded <= discovered) {
+    parts.push(text('ライブラリ以外 ', 'Non-library ') + (discovered - folded).toLocaleString(),
+      text('ライブラリ ', 'Library ') + folded.toLocaleString());
+  }
+  const state = functionCountLabel(countState, text, library?.ownerMetadataIncomplete);
+  if (state) parts.push(state);
+  return parts.join(' · ');
+}

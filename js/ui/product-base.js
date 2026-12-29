@@ -1,7 +1,7 @@
 import { X86_64_DECOMPILE_MAX_BYTES, engineRequired } from '../core/hex-engine-bridge.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { regionContainingAddress, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from '../binary/region-lookup.js';
-import { programAutoWasm, programPublication } from '../analysis/interactive-priority.js';
+import { interactiveQuery, programAutoWasm, programPublication } from '../analysis/interactive-priority.js';
 import { ProductRouter, createChildTaskScope } from './router.js';
 import { isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import {
@@ -30,7 +30,7 @@ import { inlinePatchAddress } from './inline-patch-entry.js';
 import { findCxxClasses, demangleSwiftObjcBridgeName } from '../rtti.js';
 import { GOAL_BUTTON_LABELS } from '../goals.js';
 import { compileGoal } from '../goalc.js';
-import { decompile, decompiledText } from '../decompile.js';
+import { arm64DisplayOptions, decompile, decompiledText } from '../decompile.js';
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
 import { debugLayoutsWasm } from '../decompiler/ida-batch-wasm.js';
@@ -60,7 +60,7 @@ import * as explorerIndex from './explorer-index.js';
 import { reportFile, waitForReportStrings } from './investigation-report.js';
 import { setSyncAddress, syncAddressFor, highlightGraphNode } from './view-sync.js';
 import { findEntryPaths } from '../analysis/entry-paths.js';
-import { functionCountLabel, getCanonicalCounts, onFunctionIndexChange } from './canonical-counts.js';
+import { functionBreakdown, functionCountLabel, getCanonicalCounts, onFunctionIndexChange } from './canonical-counts.js';
 import { markMission, missionSteps, missionFunction, notifyMission } from './mission.js';
 import {
   probeFunction, summarize as summarizeProbe, arityFromPseudocode, formatArgs, formatValue,
@@ -71,7 +71,7 @@ import { genericEvidenceStatus, ownerEvidence, summaryEvidenceStatus, provenance
 import { uiRoot } from '../ui-root.js';
 import { createLauncher } from '../ai/ui/launcher.js';
 import {
-  createDecompilerProvenanceView, createReadingControls, appendHighlighted, attachTokenHighlight,
+  createDecompilerProvenanceView, createReadingControls, createReadingRows, resetReadingMode, appendHighlighted, attachTokenHighlight,
   preludeLength, findSignatureLineIndex, codeTextHasIdentifier, isPseudocodeVarName,
   codeElementHasIdentifier,
 } from './decompiler-provenance.js';
@@ -1513,7 +1513,7 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
   const form = h('form', 'ui-goal-form');
   const input = h('input', 'ui-command-input');
   input.type = 'search';
-  input.placeholder = text('例：経験値が増える場所', 'e.g. XP gain');
+  input.placeholder = text('調べたい処理やキーワード', 'Operation or keyword');
   input.setAttribute('aria-label', text('調査対象', 'Search target'));
   plainTextInput(input, { enterKeyHint: 'search' });
   const submit = uiButton(text('調べる', 'Investigate'), { cls: 'ui-primary-action' });
@@ -2711,12 +2711,12 @@ function renderExplorer(app, router, route, routeContext = {}) {
     }
     if (savedChip) {
       const count = bookmarkListOf(app).length;
-      savedChip.textContent = text(`保存済み（${count}）`, `Saved (${count})`);
+      savedChip.textContent = count ? text(`保存済み（${count}）`, `Saved (${count})`) : text('保存済み', 'Saved');
       savedChip.setAttribute('aria-pressed', String(filterMode === 'saved'));
     }
     if (editedChip) {
       const count = collectEditedFunctions(app).size;
-      editedChip.textContent = text(`編集済み（${count}）`, `Edited (${count})`);
+      editedChip.textContent = count ? text(`編集済み（${count}）`, `Edited (${count})`) : text('編集済み', 'Edited');
       editedChip.setAttribute('aria-pressed', String(filterMode === 'edited'));
     }
     if (libraryChip) {
@@ -3072,8 +3072,23 @@ function renderExplorer(app, router, route, routeContext = {}) {
           stopPropagation: true,
           onToggled,
         });
-        if (!isSaved) return star;
         const wrap = h('span', 'ui-row-actions');
+        // REG-EXPLORER-PSEUDO (tests/ui/workbench-boundaries.browser.mjs):
+        // bookmarks may also be data. Offer this action only for function starts.
+        if (isFunctionStart(app, rowAddr)) {
+          const label = text('疑似Cで開く', 'Open in Pseudo-C');
+          const open = uiButton(text('疑似C', 'Pseudo-C'), {
+            cls:'ui-secondary-action ui-row-pseudocode', ariaLabel:label,
+            onClick:event => {
+              event.stopPropagation();
+              resetReadingMode(app.store.get('fileInfo'));
+              openAddressTarget(app, router, rowAddr, { preferTab:'pseudocode' });
+            },
+          });
+          open.title = label;
+          wrap.append(open);
+        }
+        if (!isSaved) { wrap.append(star); return wrap; }
         const noteBtn = uiButton(text('メモ', 'Edit note'), {
           cls: 'ui-secondary-action ui-row-note-btn',
           ariaLabel: text('ブックマークメモを編集', 'Edit bookmark note'),
@@ -3230,7 +3245,10 @@ function renderExplorer(app, router, route, routeContext = {}) {
             'Library counts are provisional because class ownership is not yet available.',
           )));
         }
-        if (hiddenCount && items?.length) {
+        if (!q && library?.total) {
+          content.prepend(h('p', 'ui-function-breakdown', functionBreakdown(app, library, text)));
+        }
+        if (q && hiddenCount && items?.length) {
           const note = h('p', 'ui-hint ui-library-hidden-note');
           note.append(text(`ライブラリ ${hiddenCount.toLocaleString()} 件を非表示 `, `${hiddenCount.toLocaleString()} library functions hidden `));
           const label = content.querySelector('[role="status"]')?.dataset.countState;
@@ -3727,46 +3745,68 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         actions,
       );
     };
-    const waitingForBaseSymbols = verifiedRange.reason === 'function-symbol-missing'
-      && app.store?.get?.('symbolsReady') === false
-      && Boolean(app.analysisBaseSymbolsReady);
-    if (waitingForBaseSymbols) {
-      let disposedWait = false;
-      let settledWait = false;
-      let unsubWait = null;
-      const cleanupWait = () => {
-        if (typeof unsubWait === 'function') { unsubWait(); unsubWait = null; }
+    // REG-LATE-FUNCTION-ROUTE (v6-reactive-explorer-and-pseudocode-ux):
+    // the base table can be ready before discovery adds the requested
+    // function. Keep the alternate actions available while it is missing.
+    if (verifiedRange.reason === 'function-symbol-missing') {
+      const file = app.store?.get?.('fileInfo');
+      const slice = app.store?.get?.('sliceIndex');
+      const epoch = app.backend?.gen;
+      let waiting = app.store?.get?.('symbolsReady') === false && Boolean(app.analysisBaseSymbolsReady);
+      let disposed = false;
+      let discovery = null;
+      let unsubscribe;
+      const stop = () => {
+        disposed = true;
+        unsubscribe?.();
+        unsubscribe = null;
+        discovery?.abort();
       };
-      const onSymbolsSettled = () => {
-        if (disposedWait || settledWait) return;
-        const rechecked = app.validatedFunctionRange?.(addr);
-        if (rechecked?.ok) {
-          settledWait = true;
-          cleanupWait();
+      // REG-ROUTE-DISCOVERY: symbolsReady precedes late function starts.
+      // Ask the shared producer once for a user-requested executable address
+      // instead of waiting for unrelated indexing stages. Never invent a range.
+      const discover = async () => {
+        if (disposed || waiting || discovery || tab !== 'pseudocode' || typeof app.ensureFunctions !== 'function') return;
+        const region = app.executableRegionFor?.(addr);
+        if (!region) return;
+        discovery = new AbortController();
+        try {
+          await app.ensureFunctions(region, { signal:discovery.signal, autoWasm:true, priority:'user-visible' });
+          recheck();
+        } catch (error) {
+          if (!disposed && !error?.stale && error?.name !== 'AbortError') recordFallback('function-view:discovery');
+        }
+      };
+      const recheck = () => {
+        if (disposed) return;
+        if (file !== app.store?.get?.('fileInfo') || slice !== app.store?.get?.('sliceIndex') ||
+            epoch !== app.backend?.gen || routeContext.signal?.aborted) {
+          stop();
+          return;
+        }
+        const range = app.validatedFunctionRange?.(addr);
+        if (range?.ok) {
+          stop();
           router.navigate(route.fullPath || ('/function/' + addr.toString() + '/' + tab), { replace: true, forcePush: true });
           return;
         }
-        if (app.store?.get?.('symbolsReady') !== false) {
-          settledWait = true;
-          cleanupWait();
-          content.replaceChildren(buildUnverifiedState(rechecked?.reason || verifiedRange.reason || 'unverified-function-range'));
+        if (waiting && app.store?.get?.('symbolsReady') !== false) {
+          waiting = false;
+          content.replaceChildren(buildUnverifiedState(range?.reason || verifiedRange.reason));
+          void discover();
         }
       };
-      content.append(loadingState(text('シンボル復元を待機しています…', 'Waiting for symbol recovery…')));
-      unsubWait = app.store?.subscribe?.((_st, patch) => {
-        if (!patch || (!('symbolsReady' in patch) && !('symbolsGen' in patch))) return;
-        onSymbolsSettled();
-      }) || null;
-      Promise.resolve(app.analysisBaseSymbolsReady).then(onSymbolsSettled, onSymbolsSettled);
+      content.append(waiting
+        ? loadingState(text('シンボル復元を待機しています…', 'Waiting for symbol recovery…'))
+        : buildUnverifiedState(verifiedRange.reason));
+      unsubscribe = app.store?.subscribe?.((_st, patch) => {
+        if (patch && ('symbolsReady' in patch || 'symbolsGen' in patch || 'fileInfo' in patch ||
+            'sliceIndex' in patch || 'functionDiscoveryBusy' in patch)) recheck();
+      });
+      if (waiting) Promise.resolve(app.analysisBaseSymbolsReady).then(recheck, recheck);
+      else void discover();
       s.body.append(content);
-      return {
-        root: s.root,
-        dispose: () => {
-          disposedWait = true;
-          cleanupWait();
-          tabbar.disposeScrollStrip?.();
-        },
-      };
+      return { root: s.root, dispose: () => { stop(); tabbar.disposeScrollStrip?.(); } };
     }
     content.append(buildUnverifiedState(verifiedRange.reason || 'unverified-function-range'));
     s.body.append(content);
@@ -3796,6 +3836,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const pseudoView = activeProvenanceView?.root?.isConnected ? activeProvenanceView : null;
     let viewItems = [];
     try { viewItems = pseudoView?.viewMenuItems?.() || []; } catch { viewItems = []; }
+    const copyReading = readingItems()[1];
+    if (copyReading) viewItems.push(copyReading);
     menu(functionActionMenuItems(app, addr, { assistant, anchor: { x: r.left + r.width / 2, y: r.bottom + 4 }, viewItems }), r.left + r.width / 2, r.bottom + 4, e.currentTarget);
   } }));
   const s = screen(functionName(app, addr), { id: 'function', subtitle: addressText(addr), actions });
@@ -3821,6 +3863,15 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   syncInferredNote();
   s.body.append(inferredNote);
   const tabbar = tabs(FUNCTION_TABS, tab, (next) => {
+    if (next === 'pseudocode' && next === tab) {
+      const items = readingItems();
+      const button = tabbar.querySelector('#ui-function-panel-pseudocode-tab');
+      if (button && items.length && button.getClientRects().length) {
+        const rect = button.getBoundingClientRect();
+        menu(items, rect.left + rect.width / 2, rect.bottom + 4, button);
+      }
+      return;
+    }
     if (next === 'assembly') {
       /* From pseudo-C, open the line the reader is on, and remember it so
          the way back lands on the same line. */
@@ -3832,6 +3883,19 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     router.navigate(functionTabPath(addr, next), { replace: true });
   }, { panelId: 'ui-function-panel', label: text('関数の表示', 'Function views') });
   placeWorkspaceTabs(s, tabbar);
+  // REG-READING-LABELS (pseudocode-layout.browser.mjs): the phone title
+  // mirrors this tab. Keep its route and the original C clipboard unchanged.
+  const labelReadingMode = (enabled, copyButton) => {
+    const pseudoTab = tabbar.querySelector('#ui-function-panel-pseudocode-tab');
+    // Preserve the patch badge that shares the tab with its text.
+    const title = enabled ? text('疑似JS', 'Pseudo-JS') : text('疑似C', 'Pseudo-C');
+    if (pseudoTab.firstChild?.nodeType === 3) pseudoTab.firstChild.textContent = title;
+    else pseudoTab.textContent = title;
+    pseudoTab.title = text('表示形式とコピー', 'Display format and copy');
+    pseudoTab.setAttribute('aria-haspopup', 'menu');
+    const label = copyButton.querySelector('span') || copyButton;
+    label.textContent = enabled ? text('Cをコピー', 'Copy C') : text('コピー', 'Copy');
+  };
   const content = tabPanel(tabbar, 'ui-workspace-content');
   content.append(loadingState(text('関数を解析しています…', 'Analysing function…')));
   s.body.append(content);
@@ -3839,6 +3903,28 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   let pendingPseudoState = routeContext?.restoredState || null;
   let activeProvenanceView = null;
   let activeAssemblyPane = null;
+  let fallbackReader = null;
+  // REG-READER-FRAME: both menus act on the current view, never a stale
+  // function's text. The normal Copy button always copies pseudo-C.
+  const readingItems = () => {
+    const view = activeProvenanceView || fallbackReader;
+    if (!view?.reading || !view.code.isConnected) return [];
+    const { button } = view.reading;
+    const live = () => view.code.isConnected && (activeProvenanceView || fallbackReader) === view;
+    /** @type {Array<{label:string, checked?:boolean, action:()=>void}>} */
+    const items = [{ label: button.textContent, checked: view.reading.enabled,
+      action: () => { if (live()) button.click(); } }];
+    if (view.reading.enabled) items.push({
+      label: text('疑似JSをコピー', 'Copy pseudo-JS'),
+      action: () => {
+        if (!live()) return;
+        const value = view.getReadingText();
+        if (value) copyText(value, text('疑似JS', 'Pseudo-JS'));
+      },
+    });
+    return items;
+  };
+  s.root._readingItems = readingItems;
 
   // REG-PATCH-MARKS (tests/ui/workbench-columns.browser.mjs): editing
   // byte 0x4ad affects the instruction at 0x4ac. Use the same active
@@ -3868,6 +3954,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   const isPatched = address => overlapsPatch(address, 4n);
   if (showPatchStatus) syncPatchStatus();
   const disposeProvenanceView = () => {
+    fallbackReader?.reading.destroy();
+    fallbackReader = null;
     activeAssemblyPane?.destroy();
     activeAssemblyPane = null;
     if (!activeProvenanceView) return;
@@ -4444,6 +4532,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const dwarf = dwarfDisplayOptions(app, addr);
     const out = decompile(res.model, {
       ...imageOptions,
+      ...arm64DisplayOptions(app, res.model),
       allowGeneralObjcWasm: true,
       globalDataDisplay: true,
       originalNameAt: a => app.symbols?.originalExact?.(a)?.name,
@@ -4593,7 +4682,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     });
 
     const findBar = createPseudocodeFindBar(code);
-    const reading = createReadingControls(text, code, () => renderFallbackLines(false));
+    const copyBtn = uiButton(text('コピー', 'Copy'), { cls: 'ui-secondary-action', onClick: () => copyText(fallbackRawText, text('疑似C', 'Pseudo-C')) });
+    const reading = createReadingControls(text, code, () => {
+      labelReadingMode(reading.enabled, copyBtn);
+      renderFallbackLines(false);
+    }, { file: app.store.get('fileInfo') });
+    let readingRows = null;
     const renderFallbackLines = (isInitial = false) => {
       tokHl?.destroy?.();
       tokHl = null;
@@ -4611,6 +4705,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       const sigIdx = findSignatureLineIndex(activeLines);
       const prelude = preludeLength(activeLines);
       syncFallbackPreludeUi(prelude);
+      readingRows = reading.enabled ? createReadingRows(activeLines, i => lineStrings[i], prelude, sigIdx) : null;
 
       const highlightLines = goalCtx && activeText ? findGoalHighlightLines(activeText, { ...goalCtx, functionAddr: addr }) : [];
       const highlightSet = new Set(highlightLines);
@@ -4664,7 +4759,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           if (plain) row.append(plain);
           plainFallbackPrelude.push({ row, lineText, hasTail });
         } else {
-          appendHighlighted(row, lineText, { ...calleeOpts, isSig, commentState, reading: reading.enabled && index >= prelude });
+          appendHighlighted(row, lineText, { ...calleeOpts, isSig, commentState, reader: readingRows, index, reading: reading.enabled && index >= prelude });
           if (notesOn && index >= prelude) {
             const lineNote = noteFor(typeof lineObj === 'object' ? lineObj : { kind: 'stmt', text: lineText });
             if (lineNote) row.append(h('span', 'tok-cmt ui-line-note', `  // ${lineNote}`));
@@ -4707,6 +4802,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     activeFallbackTokHl?.destroy?.();
     activeFallbackTokHl = null;
 
+    fallbackReader = { reading, code, getReadingText: () => readingRows?.copy() ?? null };
+    labelReadingMode(reading.enabled, copyBtn);
     renderFallbackLines(true);
 
     activeFindBar = findBar;
@@ -4736,7 +4833,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       },
     });
     toolbar.append(
-      uiButton(text('コピー', 'Copy'), { cls: 'ui-secondary-action', onClick: () => copyText(fallbackRawText, text('疑似C', 'Pseudo-C')) }),
+      copyBtn,
       reading.wrap,
       cleanToggle,
       reading.button,
@@ -4771,6 +4868,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     }
   };
 
+  // REG-ARM64-QUERY-AUTO (v6-reactive-explorer-and-pseudocode-ux):
+  // a declined native display must not silently queue a second decompiler.
   const renderPseudocodeTab = async () => {
     activeDecompileCleanup?.();
     activeDecompileCleanup = null;
@@ -4855,13 +4954,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           onClick: () => router.navigate('/explorer/functions'),
         }),
       );
-      if (reason === 'arm64-display-rejected') {
-        const link = `${functionTabPath(addr, 'pseudocode')}?simple=1`;
-        actions.append(uiButton(text('簡易版で表示', 'Show simplified version'), {
-          cls: 'ui-secondary-action',
-          onClick: () => router.navigate(link),
-        }));
-      }
       const body = reasonText(reason) || text(
         'このアドレスの関数情報を取得できませんでした。アセンブリ表示または関数一覧から確認できます。',
         'Function information could not be resolved at this address. You can inspect it in Assembly or pick a function from Explorer.',
@@ -4923,20 +5015,23 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
 
       if (app.analysisQueries) {
+        const autoWasm = arm64DisplayOptions(app).autoWasm === true;
         // A slow decompile runs off the main thread, so background analysis
         // can advance the snapshot meanwhile: re-read it and retry (bounded).
-        let res = null;
-        for (let attempt = 1; ; attempt++) {
-          const snapshot = await app.analysisQueries.snapshot({ signal: localSignal });
-          if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
-          try {
-            res = await app.analysisQueries.decompile(snapshot, addr, { signal: localSignal, globalDataDisplay: true, simpleDecompiler: route.query?.get?.('simple') === '1' });
-            break;
-          } catch (err) {
-            const stale = err?.name === 'AnalysisSnapshotStaleError' || err?.code === 'analysis-snapshot-stale';
-            if (!stale || attempt >= 3 || localSignal.aborted) throw err;
+        // REG-AUTO-FOREGROUND: keep the lease through the query API's
+        // post-conversion snapshot check, including any stale retry.
+        const res = await interactiveQuery(app, { signal:localSignal }, async () => {
+          for (let attempt = 1; ; attempt++) {
+            const snapshot = await app.analysisQueries.snapshot({ signal: localSignal });
+            if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
+            try {
+              return await app.analysisQueries.decompile(snapshot, addr, { signal: localSignal, globalDataDisplay: true, autoWasm });
+            } catch (err) {
+              const stale = err?.name === 'AnalysisSnapshotStaleError' || err?.code === 'analysis-snapshot-stale';
+              if (!stale || attempt >= 3 || localSignal.aborted) throw err;
+            }
           }
-        }
+        });
         if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
         if (res.completeness === 'unsupported' || !res.value) {
           const reason = res?.status?.reason || '';
@@ -5132,6 +5227,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           dwarf: dwarfDisplayOptions(app, addr),
           isPatched: patchRanges.length ? isInstructionPatched : null,
           onRowsRendered: () => findBarRef?.refresh(),
+          onReadingChange: enabled => labelReadingMode(enabled, copyBtn),
           prepareLineHighlights,
           text, signal:routeSignal, stringAt, dataSlots,
           symbolFor:(a) => { try { return app.symbols?.nameAt?.(a) ?? null; } catch { return null; } },
@@ -5195,6 +5291,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         provenanceViewRef = provenanceView;
         for (const type of ['pointerdown', 'keydown']) provenanceView.root.addEventListener?.(type, () => { askedFromAssembly = null; }, true);
         activeProvenanceView = provenanceView;
+        if (provenanceView.reading) labelReadingMode(provenanceView.reading.enabled, copyBtn);
         // Start only after the cancellable display-data wait. A cancelled
         // view must never start a second request behind the loading screen.
         void loadPatchedRows?.();
@@ -5258,6 +5355,17 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       renderPseudocode(res);
     } catch (err) {
       if (cancelledByUser || localSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
+      if (err?.code === 'AUTO_WASM_REQUIRED' && viewCurrent()) {
+        const assembly = uiButton(text('アセンブリで開く', 'Open in Assembly'), {
+          cls:'ui-primary-action ui-open-assembly',
+          onClick:() => router.navigate(functionTabPath(addr, 'assembly')),
+        });
+        content.replaceChildren(emptyState(
+          text('WASMで疑似Cを生成できませんでした', 'WASM could not generate pseudocode'),
+          '', assembly,
+        ));
+        return;
+      }
       if (reasonText(err?.message)) {
         renderUnavailablePseudocode(err.message);
         return;
@@ -6127,7 +6235,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         let arity = null;
         if (!customInputs) try {
           const snap = await app.analysisQueries.snapshot({ signal: ioSignal });
-          const dec = await app.analysisQueries.decompile(snap, addr, { signal: ioSignal });
+          const dec = await app.analysisQueries.decompile(snap, addr, { signal: ioSignal, ...arm64DisplayOptions(app) });
           const decSource = dec?.value?.pseudocode
             ?? dec?.value?.code
             ?? dec?.value?.text
@@ -6625,9 +6733,11 @@ function renderDiff(app,router,routeContext = {}) {
     if (!state) {
       const file = app.store.get('fileInfo');
       const arch = app.store.get('architecture');
-      const cpu = arch && arch !== 'unknown' ? arch : text('同じ CPU', 'the same CPU');
+      const requirement = arch && arch !== 'unknown'
+        ? text(`比較元のCPU：${arch}`, `Baseline CPU: ${arch}`)
+        : text('同じCPUのファイルのみ比較できます。', 'Both files must target the same CPU.');
       host.append(emptyState(file.name || text('比較するファイル', 'Comparison file'),
-        text(`${cpu} 向けのファイルを選んでください。`, `Choose a file for ${cpu}.`),
+        requirement,
         controls, { icon: 'exchange' }));
       return;
     }
@@ -6771,21 +6881,21 @@ function renderAdvanced(app) {
   }
   const file = (action) => () => requireFile(app, action);
   const groups = [
-    [text('ファイルの中を見る', 'Look inside the file'), [
+    [text('ファイル', 'File'), [
       { icon: 'info', title: text('ファイル情報', 'File information'), onClick: file(() => showFileInfo(app)) },
       { icon: 'sections', title: text('セクション詳細', 'Section details'), onClick: file(() => showSections(app)) },
       { icon: 'structure', title: text('構造 / 生データ', 'Structure / raw data'), onClick: file(() => showStructure(app)) },
       { icon: 'goal-item', title: graphicsLeadsTitle(), subtitle: text('深度・ボーン・表示判定・カメラ・照準', 'Depth, bones, visibility, camera, aim'), onClick: file(() => showGraphicsLeads(app)) },
-      { icon: 'tools', title: text('解析ツール一覧', 'Analysis tools'), subtitle: text('パッチ・スクリプト・プラグイン', 'Patching, scripting, plugins'), onClick: file(() => showTools(app)) },
-      { icon: 'diff', title: text('前のバージョンと比べる', 'Compare with a previous version'), onClick: file(() => window.__hexUi?.router?.navigate('/diff')) },
+      { icon: 'tools', title: text('解析ツール', 'Analysis tools'), subtitle: text('パッチ・スクリプト・プラグイン', 'Patching, scripting, plugins'), onClick: file(() => showTools(app)) },
+      { icon: 'diff', title: text('旧版と比較', 'Compare versions'), onClick: file(() => window.__hexUi?.router?.navigate('/diff')) },
     ]],
-    [text('プロジェクト（全作業データ）', 'Project (all of your work)'), [
-      { icon: 'export', title: text('プロジェクトを書き出す（.hexproj）', 'Export project (.hexproj)'), onClick: file(() => exportProjectFromProduct(app)) },
+    [text('プロジェクト（.hexproj）', 'Project (.hexproj)'), [
+      { icon: 'export', title: text('プロジェクトを書き出す', 'Export project'), onClick: file(() => exportProjectFromProduct(app)) },
       { icon: 'import', title: text('プロジェクトを読み込む', 'Import project'), subtitle: text('同じバイナリを開いている場合のみ復元できます。', 'Restores only onto the same file'), onClick: file(() => importProjectFromProduct(app)) },
     ]],
-    [text('変更点（名前・メモ・ブックマーク・書き換えなど）', 'Changes (names, notes, bookmarks, patches and more)'), [
-      { icon: 'export', title: text('変更点を書き出す（.json）', 'Export changes (.json)'), onClick: file(() => exportDeltaFromProduct(app)) },
-      { icon: 'import', title: text('変更点を読み込む（.json）', 'Import changes (.json)'), subtitle: text('現在の変更点をファイルの内容で置き換えます。', 'Replaces current changes with those in the file.'), onClick: file(() => importDeltaFromProduct(app)) },
+    [text('変更点（.json）', 'Changes (.json)'), [
+      { icon: 'export', title: text('変更点を書き出す', 'Export changes (.json)'), onClick: file(() => exportDeltaFromProduct(app)) },
+      { icon: 'import', title: text('変更点を読み込む', 'Import changes (.json)'), subtitle: text('現在の変更点をファイルの内容で置き換えます。', 'Replaces current changes with those in the file.'), onClick: file(() => importDeltaFromProduct(app)) },
     ]],
   ];
   for (const [title, rows] of groups) {
@@ -6807,6 +6917,7 @@ function renderAdvanced(app) {
  * to a complete Semantic IR decompilation.
  */
 const DECOMPILE_WARNING_TEXT = [
+  [/^truncated-input$/, () => ['関数の末尾まで解析できていません。', 'Only part of the function was analysed.']],
   [/^Semantic IR is explicitly truncated/, () => ['意味解析の範囲が途中で切れています（関数の後ろのほうは未解析のため部分表示）。', 'The Semantic IR is truncated; later parts of the function may be missing (partial).']],
   [/^Semantic IR covers (\d+)\/(\d+) Basic Blocks; detached exception regions/, (m) => [`意味解析が ${m[1]}/${m[2]} 基本ブロックまで対応しましたが、分離した例外領域を欠損なく保持できなかったため、関数全体を簡易版の逆コンパイラで表示しています。`, `Semantic IR covered ${m[1]}/${m[2]} basic blocks, but detached exception regions could not be preserved losslessly, so the entire function used the fallback decompiler.`]],
   [/^Semantic IR covers (\d+)\/(\d+) Basic Blocks; disconnected or indirect targets/, (m) => [`意味解析が ${m[1]}/${m[2]} 基本ブロックまで対応しましたが、未接続または間接分岐先があるため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR covered ${m[1]}/${m[2]} basic blocks, but disconnected or indirect targets caused the entire function to use the fallback decompiler.`]],
@@ -8326,6 +8437,13 @@ export function installProductUI(app, { beforeStart } = {}) {
   const functionSidebar = createFunctionSidebar({
     app, text,
     query: async (q, { signal, limit, showLibraries }) => {
+      // REG-FILTER-LIBRARY-MATCHES: classify the matching addresses only.
+      // Restored tables must first recover missing Objective-C owner data.
+      if (q && !app.symbols?.restoredWithoutObjcOwners) {
+        return matchingFunctionItems(app, q, { signal, limit,
+          excludeMatch: showLibraries ? null : addr => isFoldable(libraryInfoAt(app, addr)),
+        });
+      }
       let library = null;
       try { library = await libraryIndexFor(app, { signal }); } catch (err) { if (err?.name === 'AbortError') throw err; library = null; }
       return matchingFunctionItems(app, q, { signal, limit, excludeSet: !showLibraries && library?.folded?.size ? library.folded : null });
