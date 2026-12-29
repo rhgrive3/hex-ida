@@ -1,4 +1,6 @@
 import { prettyName } from '../rtti.js';
+import { resultBadge } from './evidence-model.js';
+import { onResultSourceChange, unknownResult, verdictCertainty } from './unknown-result-display.js';
 import { findingCodeSite } from './finding-site.js';
 import { groupReportRows, reportPreset, reportSections, storedValueNote, structuralReason } from './auto-report-view.js';
 import { missingText, proofText, reasonText as candidateReason } from '../narrate.js';
@@ -6,7 +8,7 @@ import { regionContainingAddress } from '../binary/region-lookup.js';
 import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget, openAddressInPseudocode, requiresAssemblyView } from './product.js';
 import { createProductSurfaceQueries, isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner, functionTabPath } from './registry.js';
-import { h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, tabRail, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText } from './primitives.js';
+import { h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, tabRail, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText } from './primitives.js';
 import { addrHex } from '../format.js';
 import { menu, toast } from '../ui.js';
 
@@ -303,6 +305,7 @@ export function formatAnalysisStatus(completeness, classification = null) {
   }
   const badge = h('span', `evidence-badge evidence-${badgeKey}`, label);
   badge.dataset.evidence = badgeKey;
+  badge.dataset.certainty = clsKey === 'UNKNOWN' ? 'unknown' : verdictCertainty(badgeKey);
   badge.setAttribute('aria-label', label);
   return { key: badgeKey, label, badge };
 }
@@ -321,8 +324,7 @@ function evidenceList(items) {
 }
 
 function confidenceText(value) {
-  const n = Number(value);
-  return Number.isFinite(n) ? `${Math.round(Math.max(0, Math.min(1, n)) * 100)}%` : '—';
+  return Number.isFinite(value) && value >= 0 && value <= 1 ? `${Math.round(value * 100)}%` : null;
 }
 
 function wrapRouteView(view, routeHost) {
@@ -446,8 +448,8 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       const grid = h('div', 'ui-card-grid ui-overview-grid');
       const facts = card(text('基本情報', 'Basic facts'));
       facts.root.classList.add('ui-facts');
-      facts.body.append(listRow({ title:text('命令数', 'Instructions'), meta:String(value.facts?.instructions ?? '—') }));
-      facts.body.append(listRow({ title:text('ブロック数', 'Basic blocks'), meta:formatBlockCount(value.facts?.blocks, { instructions: value.facts?.instructions, size: value.facts?.size }) }));
+      facts.body.append(listRow({ title:text('命令数', 'Instructions'), meta:String(value.facts?.instructions ?? unknownResult(text)) }));
+      facts.body.append(listRow({ title:text('ブロック数', 'Basic blocks'), meta:value.facts?.blocks == null ? unknownResult(text) : formatBlockCount(value.facts.blocks, { instructions: value.facts?.instructions, size: value.facts?.size }) }));
       facts.body.append(listRow({ title:text('アドレス', 'Address'), meta:addressText(address), mono:true }));
       // The address is in the heading; the size is what the counts leave open.
       if (value.facts?.size > 0) facts.body.append(listRow({ title:text('サイズ', 'Size'), meta:Number(value.facts.size).toLocaleString() + ' B' }));
@@ -468,11 +470,14 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       const identity = card(text('役割の分類', 'Role classification'));
       const role = listRow({
         title: classificationLabel(value.classification),
-        badge: evidenceBadge(value.classification === 'UNKNOWN' ? 'unverified' : 'likely'),
+        badge: resultBadge(roleClass === 'UNKNOWN' ? 'unverified' : 'likely', text),
       });
       role.classList.add('ui-role-summary');
       const reasons = h('div', 'ui-role-reasons', evidenceList(value.evidence) || text('十分な分類根拠がありません', 'Not enough classification evidence'));
-      reasons.append(h('span', null, text('確からしさ ', 'Confidence ') + confidenceText(value.confidence)));
+      const confidence = value.confidenceCertainty === 'unknown' ? null : confidenceText(value.confidence);
+      const score = h('span', null, text('確からしさ ', 'Confidence ') + (confidence ?? unknownResult(text)));
+      score.dataset.certainty = confidence == null ? 'unknown' : 'confirmed';
+      reasons.append(score);
       identity.body.append(role, reasons);
       if (value.base || value.refinement) {
         const diagnostics = h('details', 'ui-diagnostics-disclosure');
@@ -483,14 +488,14 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
             title:text('基本の分類', 'Base classification'),
             subtitle:classificationLabel(value.base.classification),
             meta:'',
-            badge:evidenceBadge(baseClassificationBadge(value, result)),
+            badge:resultBadge(baseClassificationBadge(value, result), text),
           }));
         }
         if (value.refinement) {
           diagList.append(listRow({
             title:text('意味解析による確認', 'Semantic refinement'),
             subtitle:[refinementLabel(value.refinementReason), evidenceList(value.refinement.evidence)].filter(Boolean).join(' — '),
-            badge:evidenceBadge(result.completeness === 'complete' ? 'confirmed' : 'likely'),
+            badge:resultBadge(result.completeness === 'complete' ? 'confirmed' : 'likely', text),
           }));
         }
         diagnostics.append(diagList);
@@ -507,8 +512,8 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       for (const item of rows.slice(0, 5)) {
         subsystems.body.append(listRow({
           title:item.subsystem,
-          subtitle:[evidenceList(item.evidence), text('確からしさ ', 'confidence ') + confidenceText(item.confidence)].filter(Boolean).join(' · '),
-          badge:evidenceBadge(item.confidence >= 0.72 ? 'likely' : 'unverified'),
+          subtitle:[evidenceList(item.evidence), text('確からしさ ', 'confidence ') + (confidenceText(item.confidence) ?? unknownResult(text))].filter(Boolean).join(' · '),
+          badge:resultBadge(item.confidence >= 0.72 ? 'likely' : 'unverified', text),
         }));
       }
       // Nothing inferred is not a card of its own.
@@ -745,6 +750,19 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       entry?.dispose?.();
     }
   };
+  const resetResults = () => {
+    clearDisposables();
+    selectedFinding = null;
+    if (!detailId) s.heading.textContent = text('結果', 'Results');
+  };
+  const unsubscribe = onResultSourceChange(app, () => {
+    if (disposed || signal?.aborted) return;
+    disposed = true;
+    resetResults();
+    const state = emptyState(unknownResult(text), text('ファイルが変わりました。結果を開き直してください。', 'File changed. Reopen Results.'));
+    state.dataset.certainty = 'unknown';
+    host.replaceChildren(state);
+  });
   const starterFunctionsCard = () => {
     const staged = app.getAutoAnalysisState?.()?.staged;
     const raw = Array.isArray(staged?.goalCandidatesSummary) && staged.goalCandidatesSummary.length
@@ -779,13 +797,20 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       if (detailId) {
         const claim = claims[0];
         if (!claim) {
-          host.replaceChildren(emptyState(text('結果が見つかりません', 'Finding not found'), text('一覧から選び直してください。', 'Choose a finding from the list.'), uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action', onClick:() => router.navigate('/results') })));
+          // REG-RESULT-HARDENED: only a complete report can rule out a finding.
+          const missing = result.completeness === 'complete' && result.status?.hasReport === true;
+          const state = emptyState(missing ? text('結果が見つかりません', 'Finding not found') : unknownResult(text),
+            missing ? text('一覧から選び直してください。', 'Choose a finding from the list.')
+              : text('現在の解析では、この結果を確認できません。', 'The current analysis cannot verify this finding.'),
+            uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action', onClick:() => router.navigate('/results') }));
+          state.dataset.certainty = missing ? 'confirmed' : 'unknown';
+          host.replaceChildren(state);
           return;
         }
         const site = claimCodeSite(app, claim);
         const c = card(claimTitle(claim), { subtitle:claimPlace(app, claim, site) });
         c.root.classList.add('ui-finding-detail');
-        const verdict = evidenceBadge(verdictBadge(claim.verdict));
+        const verdict = resultBadge(verdictBadge(claim.verdict), text);
         c.root.prepend(verdict);
         const actions = h('div', 'ui-actions');
         // A claim about data (a string, a table) has no function to open;
@@ -854,7 +879,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         if (!reasons.length && !claim.summary && !claim.contradictions?.length) {
           c.body.append(h('p', 'ui-lead', text('判定の理由は記録されていません。', 'No explanation was recorded.')));
         }
-        if (claim.contradictions?.length) c.body.append(listRow({ title:text('矛盾する根拠', 'Contradictions'), meta:String(claim.contradictions.length), badge:evidenceBadge('unverified') }));
+        if (claim.contradictions?.length) c.body.append(listRow({ title:text('矛盾する根拠', 'Contradictions'), meta:String(claim.contradictions.length), badge:resultBadge('unverified', text) }));
         host.replaceChildren(c.root);
         return;
       }
@@ -864,6 +889,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       // REG-STATE-KEY-NOTE: a finished overview closes its sheet, so say it here.
       const stored = storedValueNote(result.notes);
       if (!claims.length) {
+        resetResults();
         // Inside the empty state: beside it, a third child breaks the two-column grid.
         const withStored = (state) => { if (stored) state.append(h('p', 'ui-hint', stored)); return state; };
         const run = uiButton(result.hasReport ? text('再解析', 'Run again') : text('ファイル全体を解析', 'Run automatic analysis'),
@@ -872,8 +898,9 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         disposables.push(index);
         const starters = !result.hasReport ? starterFunctionsCard() : null;
         if (result.completeness !== 'complete') {
-          host.replaceChildren(index.root, withStored(emptyState(text('結果を確認できませんでした', 'No results available'),
-            partialNote, run)));
+          const state = emptyState(unknownResult(text), partialNote, run);
+          state.dataset.certainty = 'unknown';
+          host.replaceChildren(index.root, withStored(state));
         } else if (result.hasReport) {
           host.replaceChildren(withStored(emptyState(text('該当する結果はありません', 'No matches'),
             text('別の名前や数値を検索できます。', 'Try a different name or value.'),
@@ -898,7 +925,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           title:claimTitle(claim),
           subtitle:[claimPlace(app, claim, site),
             claim.source?.structuralOnly ? claimReasons(claim)[0] : ''].filter(Boolean).join(' · '),
-          badge:evidenceBadge(verdictBadge(claim.verdict)),
+          badge:resultBadge(verdictBadge(claim.verdict), text),
           onClick:() => router.navigate(`/finding/${encodeURIComponent(claim.claimId)}`),
         });
         if (featured === true) {
@@ -928,7 +955,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         selectedFinding = { claimId:claim.claimId, snapshotId:claim.snapshotId };
         const pane = h('div', 'nt-detail');
         const head = h('div', 'nt-detail-head');
-        head.append(h('h2', 'nt-detail-title', claimTitle(claim)), evidenceBadge(verdictBadge(claim.verdict)));
+        head.append(h('h2', 'nt-detail-title', claimTitle(claim)), resultBadge(verdictBadge(claim.verdict), text));
         const facts = h('dl', 'nt-ins-facts');
         const at = claimPlace(app, claim, site);
         if (at) facts.append(h('dt', null, text('場所', 'Location')), h('dd', 'mono', at));
@@ -1004,13 +1031,14 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       host.replaceChildren();
       const n = groups.main.length;
       if (n) s.heading.replaceChildren(text('解析結果', 'Findings') + ' ', h('span', 'ui-result-count', text(n + '件', String(n))));
-      else s.heading.textContent = text('未確認の候補', 'Unverified leads');
+      else s.heading.textContent = text('未確認の候補（判定不明）', 'Unverified leads · Verdict: Unknown');
       if (n) appendRows(host, groups.main, n <= 12);
       // REG-AUTO-TIMEOUT (workbench-columns.browser.mjs): a partial
       // report can still contain usable rows. Keep them and offer the
       // same retry as an empty partial report.
       if (result.completeness !== 'complete') {
-        const notice = h('p', 'ui-partial-note', partialNote);
+        const notice = h('p', 'ui-partial-note', partialNote + text('総件数は不明です。', ' Total: Unknown.'));
+        notice.dataset.certainty = 'unknown';
         notice.append(uiButton(text('再解析', 'Run again'), {
           cls:'ui-secondary-action', onClick:() => runAutomaticAnalysis(app, router),
         }));
@@ -1030,8 +1058,13 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       host.append(index.root);
     } catch (error) {
       if (isCurrentLoad()) {
+        resetResults();
         if (isBinaryUnboundError(error) || !app.store?.get?.('fileInfo')) host.replaceChildren(renderBinaryUnboundCard(app));
-        else host.replaceChildren(errorState(text('結果を表示できませんでした', 'Could not show results'), String(error?.message || error)));
+        else {
+          const state = errorState(text('結果を表示できませんでした。結果は不明です', 'Could not show results. Result: Unknown'), String(error?.message || error));
+          state.dataset.certainty = 'unknown';
+          host.replaceChildren(state);
+        }
       }
     }
   };
@@ -1052,6 +1085,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
     getState:() => ({ selectedFinding }),
     dispose:() => {
       disposed = true;
+      unsubscribe?.();
       if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
         document.removeEventListener('hex:auto-report-updated', onReportUpdated);
         document.removeEventListener('hex:auto-analysis-stage', onStageComplete);

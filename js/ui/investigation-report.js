@@ -3,7 +3,7 @@
  * user found and changed. Only recorded facts are written; nothing is inferred.
  */
 import { getCanonicalCounts } from './canonical-counts.js';
-import { incompleteResult, unknownResult, verdictCertainty } from './unknown-result-display.js';
+import { unknownResult, verdictCertainty } from './unknown-result-display.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { cachedProductStrings, canonicalClaimFields, canonicalClaimVerdict, isUnmappedFileRegion, reportHasGaps } from '../analysis/query/product-surface.js';
 import { goalLabel } from '../goals.js';
@@ -214,7 +214,7 @@ function collectFindings(app) {
   const out = [];
   const pins = [];
   const report = app?.autoReport?.report;
-  let partial = reportHasGaps(report) || incompleteResult(report);
+  let partial = reportHasGaps(report);
   // REG-DEVICE-REPORT-12E: keep bounded input reads, but share one
   // output allowance. Two claim IDs can have the same visible caption.
   const append = row => {

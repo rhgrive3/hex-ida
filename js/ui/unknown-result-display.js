@@ -2,6 +2,8 @@
 // Presentation only. Keep the producer's verdict, evidence and numeric values
 // intact. A report can use a different language from the active UI.
 import { pick } from '../i18n.js';
+import { incompleteResult } from '../analysis/query/result-completeness.js';
+export { incompleteResult };
 
 export function unknownResult(text = pick) {
   return text('不明', 'Unknown');
@@ -14,15 +16,6 @@ export function verdictCertainty(verdict) {
     case 'supported': return 'inferred';
     default: return 'unknown';
   }
-}
-
-export function incompleteResult(result) {
-  const incomplete = state => typeof state === 'string'
-    ? /^(?:partial|truncated|unsupported|aborted|cancelled|failed|error|timeout|timed[-_]?out|unverified|unknown)$/i.test(state)
-    : state?.complete === false;
-  return result?.partial === true || result?.complete === false || result?.truncated === true
-    || result?.timedOut === true || result?.failed === true || result?.unsupported === true
-    || incomplete(result?.completeness) || incomplete(result?.status) || incomplete(result?.status?.completeness);
 }
 
 // REG-RESULT-GAPS (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):

@@ -84,10 +84,10 @@ function staleSnapshot(error) {
 
 function currentAnalysisEpoch(app, snapshot) {
   const candidates = [
-    app?.analysisEpoch,
-    app?.backend?.gen,
-    app?.backend?.analysisEpoch,
     snapshot?.analysisEpoch,
+    app?.backend?.gen,
+    app?.analysisEpoch,
+    app?.backend?.analysisEpoch,
     snapshot?.epoch,
     snapshot?.gen,
   ];
@@ -108,6 +108,24 @@ function buildPinpointEvidenceSection(app, router, entry, snapshot) {
   const reasons = Array.isArray(entry?.reasons) ? entry.reasons : [];
   if (!entry || reasons.length === 0) return null;
 
+  const binaryId = snapshot?.binaryId ?? app.backend?.binaryId ?? app.store?.get?.('fileInfo')?.binaryId;
+  const sliceIndex = app.store?.get?.('sliceIndex');
+  if ((entry.binaryId != null && entry.binaryId !== binaryId)
+      || (entry.sliceIndex != null && entry.sliceIndex !== sliceIndex)) return null;
+
+  // REG-RESULT-HARDENED (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
+  // Legacy caches have only an epoch. Never carry their rows, query or
+  // navigable source addresses into a different or unverifiable generation.
+  const epoch = currentAnalysisEpoch(app, snapshot);
+  if ((epoch != null && entry.epoch !== epoch) || (app.backend?.gen != null && entry.epoch !== app.backend.gen)) {
+    const stale = h('p', 'ui-partial-note ui-pinpoint-stale-note', text(
+      '古い検索結果です。現在の根拠は不明です。目的検索を再実行してください。',
+      'Stale search result. Current evidence: Unknown. Run goal search again.',
+    ));
+    stale.dataset.certainty = 'unknown';
+    return stale;
+  }
+
   const metaBits = [];
   if (entry.query) metaBits.push(text(`検索: 「${entry.query}」`, `Query: "${entry.query}"`));
   if (Number.isFinite(entry.rank)) metaBits.push(text(`順位 #${entry.rank}`, `Rank #${entry.rank}`));
@@ -121,19 +139,6 @@ function buildPinpointEvidenceSection(app, router, entry, snapshot) {
     }),
   );
   section.root.classList.add('ui-pinpoint-evidence-section');
-
-  const nowEpoch = currentAnalysisEpoch(app, snapshot);
-  const entryEpoch = entry.epoch;
-  if (nowEpoch != null && typeof entryEpoch === 'number' && Number.isFinite(entryEpoch) && entryEpoch < nowEpoch) {
-    section.body.append(h(
-      'p',
-      'ui-partial-note ui-pinpoint-stale-note',
-      text(
-        '古い検索結果です（解析が進んだため、目的検索を再実行すると最新の根拠に更新されます）。',
-        'Stale search result (analysis has advanced; re-run goal search for current results).',
-      ),
-    ));
-  }
 
   const stack = h('div', 'ui-evidence-stack ui-pinpoint-reason-list');
   reasons.forEach((reason, index) => {
@@ -396,6 +401,15 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
 export function installCanonicalProductEvidence(app, installed) {
   const router = installed?.router;
   if (!router || !app?.analysisQueries) return installed;
+  app.pinpointEvidence?.bindSource?.(() => {
+    const fileInfo = app.store?.get?.('fileInfo');
+    return {
+      file:app.store?.get?.('file') ?? fileInfo,
+      binaryId:app.backend?.binaryId ?? fileInfo?.binaryId,
+      sliceIndex:app.store?.get?.('sliceIndex'),
+      generation:app.backend?.gen ?? app.analysisEpoch,
+    };
+  });
   const previousOnRoute = router.onRoute.bind(router);
   const appRoot = document.getElementById('app');
   const routeHost = document.getElementById('ui-route-host');

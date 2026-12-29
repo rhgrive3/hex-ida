@@ -85,6 +85,10 @@ class MiniNode {
     this.listeners.get(type).push(fn);
   }
   removeEventListener() {}
+  remove() {
+    if (this.parentElement) this.parentElement.childNodes = this.parentElement.childNodes.filter(n => n !== this);
+    this.parentElement = null;
+  }
   click() {
     for (const fn of this.listeners.get('click') || []) {
       fn({ currentTarget: this, target: this, stopPropagation() {}, preventDefault() {} });
@@ -117,7 +121,7 @@ function setupDom(lang = 'ja') {
     body: null,
     createElement: (tag) => new MiniNode(tag, doc),
     createTextNode: (t) => { const n = new MiniNode('#TEXT', doc); n._text = String(t); return n; },
-    getElementById: (id) => (id === 'app' ? appEl : id === 'ui-route-host' ? routeHost : null),
+    getElementById: (id) => (id === 'app' ? appEl : id === 'ui-route-host' ? routeHost : id === 'overlays' ? body : null),
     querySelector: () => null,
     querySelectorAll: () => [],
     addEventListener: () => {},
@@ -432,7 +436,13 @@ test('Evidence retries a stale snapshot and displays newly arrived name and anal
 
 import { renderProductResultsRoute } from '../../js/ui/product-results.js';
 import { createAnalysisSnapshot } from '../../js/analysis/query/snapshot.js';
-import { lang, setLang } from '../../js/i18n.js';
+import { lang, setLang, t as translate } from '../../js/i18n.js';
+import { wrapHardenedRoutes } from '../../js/ui/product-hardened.js';
+import { createProductSurfaceQueries } from '../../js/analysis/query/product-surface.js';
+import { createPinpointEvidenceStore, recordPinpointEvidence } from '../../js/analysis/pinpoint-evidence-store.js';
+import { collectReport } from '../../js/ui/investigation-report.js';
+import { showFileInfo } from '../../js/ui/panels/file.js';
+import { closeAllSheets } from '../../js/ui.js';
 import { Store } from '../../js/state.js';
 
 const rendered = () => new Promise(resolve => setImmediate(resolve));
@@ -447,15 +457,17 @@ for (const [locale, unknown] of [['en', 'Unknown'], ['ja', '不明']]) {
   test('REG-RESULT-GAPS preserves partial evidence and distinguishes missing hops from zero ' + locale, async () => {
     setupDom(locale);
     const app = {
-      store: { get: key => key === 'fileInfo' ? {} : null },
+      store: new Store(),
       analysisQueries: {
         snapshot: async () => ({ snapshotId:'a' }),
         evidence: async (_, query, page) => page.offset === 0
           ? { value:[{ title:'Function boundary', address:' ', verdict:'unverified' }], completeness:'partial', page:{ next:1 } }
           : { value:[{ title:'Zero', address:0n, verdict:'confirmed' }], completeness:'complete', page:{ next:null } },
       },
-      pinpointEvidence: new Map([['4096', { reasons:[{ kind:'store' }, { kind:'store', hop:0 }] }]]),
+      pinpointEvidence: createPinpointEvidenceStore(),
     };
+    app.store.set({ fileInfo:{ name:'fixture' } });
+    app.pinpointEvidence.record({ address:4096n, reasons:[{ kind:'store' }, { kind:'store', hop:0 }] });
     const view = showEvidence(app);
     await rendered();
     const rows = view.root.querySelectorAll('.ui-list-row');
@@ -583,5 +595,181 @@ test('REG-RESULT-GAPS indirect assembly calls keep operands and never link blank
     assert.deepEqual(targets, [0n]);
     assert.ok(!rows[2].textContent.includes(unknown));
     pane.destroy();
+  }
+});
+
+function hardenedFixture(locale) {
+  setupDom(locale);
+  const store = new Store();
+  store.set({ fileInfo:{ binaryId:'a' }, sliceIndex:0, symbolsReady:true });
+  const snapshot = createAnalysisSnapshot({ binaryId:'a', analysisEpoch:1 });
+  const app = { store, autoReport:{ report:{ findings:[] } }, analysisQueries:{ snapshot:async () => snapshot } };
+  const router = { onRoute(){ assert.fail('route bypassed the hardened wrapper'); }, navigate() {} };
+  wrapHardenedRoutes(app, { router });
+  const open = async (id, params = {}) => {
+    const view = router.onRoute({ route:{ id }, params });
+    await rendered();
+    return view;
+  };
+  return { app, open, snapshot };
+}
+
+for (const [locale, unknown] of [['en', 'Unknown'], ['ja', '不明']]) {
+  test('REG-RESULT-HARDENED incomplete Results and missing Finding stay unknown ' + locale, async () => {
+    const { app, open } = hardenedFixture(locale);
+    for (const flags of [{ truncated:true }, { status:'failed' }, { complete:false }, { partial:true }, { completeness:'partial' }]) {
+      app.autoReport.report = { ...flags, findings:[] };
+      for (const id of ['results', 'finding']) {
+        const view = await open(id, id === 'finding' ? { id:'missing' } : {});
+        const title = view.root.querySelector('.ui-state-title');
+        assert.ok(title?.textContent.includes(unknown), view.root.textContent);
+        assert.equal(title.parentElement.dataset.certainty, 'unknown');
+        assert.doesNotMatch(view.root.textContent, /No matches|Finding not found|該当する結果はありません|結果が見つかりません/);
+        view.dispose();
+      }
+    }
+    app.autoReport.report = { findings:[] };
+    const view = await open('results');
+    assert.match(view.root.textContent, /No matches|該当する結果はありません/);
+    view.dispose();
+  });
+
+  test('REG-RESULT-HARDENED list and detail badges reflect producer verdicts ' + locale, async () => {
+    const { app, open } = hardenedFixture(locale);
+    app.autoReport.report = { truncated:true, findings:[
+      { id:'maybe', title:'Unresolved' }, { id:'likely', verdict:'supported' }, { id:'known', verdict:'confirmed' },
+    ] };
+    const results = await open('results');
+    const badges = results.root.querySelectorAll('.evidence-badge');
+    assert.deepEqual(badges.map(b => b.dataset.certainty), ['unknown', 'inferred', 'confirmed']);
+    assert.equal(badges[0].textContent, unknown);
+    assert.equal(badges[0].getAttribute('aria-label'), unknown);
+    assert.ok(results.root.querySelector('.ui-partial-note').textContent.includes(unknown));
+    results.dispose();
+    const detail = await open('finding', { id:'maybe' });
+    const badge = detail.root.querySelector('.evidence-badge');
+    assert.equal(badge.textContent, unknown);
+    assert.equal(badge.dataset.certainty, 'unknown');
+    detail.dispose();
+  });
+
+  test('REG-RESULT-HARDENED overview preserves absent and measured zero confidence ' + locale, async () => {
+    const { app, open, snapshot } = hardenedFixture(locale);
+    for (const record of [null, {}, { confidence:null }, { confidence:0 }, { confidence:0.4 }, { confidence:'0' }]) {
+      app.recognition = { records:record ? [{ address:4096n, ...record }] : [] };
+      const result = await createProductSurfaceQueries(app).classification(snapshot, 4096n);
+      const measured = typeof record?.confidence === 'number';
+      assert.equal(result.value.confidence, record?.confidence === '0' ? 0 : record?.confidence ?? null);
+      const view = await open('function', { address:'4096', tab:'overview' });
+      const confidence = view.root.querySelector('.ui-role-reasons')?.querySelector('span');
+      assert.ok(confidence, view.root.textContent);
+      assert.equal(confidence.dataset.certainty, measured ? 'confirmed' : 'unknown');
+      assert.ok(confidence.textContent.endsWith(measured ? record.confidence * 100 + '%' : unknown));
+      view.dispose();
+    }
+  });
+
+  test('REG-RESULT-HARDENED File Info reserves no-symbols hint for confirmed zero ' + locale, t => {
+    const { app } = hardenedFixture(locale);
+    const previous = lang();
+    t.after(() => { closeAllSheets(); setLang(previous); });
+    setLang(locale);
+    app.currentSlice = () => ({ info:{}, size:20n });
+    for (const [symbols, ready, expected] of [[null,true,unknown], [{ symbolCount:0 },false,unknown], [{ symbolCount:0 },true,'0'], [{ symbolCount:3 },true,'3']]) {
+      app.symbols = symbols;
+      app.store.set({ symbolsReady:ready });
+      showFileInfo(app);
+      const sheet = document.body.querySelector('.sheet');
+      const row = sheet.querySelectorAll('.kv-row').find(node => node.querySelector('.k').textContent === translate('l5.counts.symbolTableFunctions'));
+      assert.equal(row.querySelector('.v').textContent, expected);
+      assert.equal(row.dataset.certainty, expected === unknown ? 'unknown' : 'confirmed');
+      assert.equal(sheet.textContent.includes(translate('functions.hintNoSymbols')), expected === '0');
+      closeAllSheets();
+    }
+  });
+}
+
+test('REG-RESULT-HARDENED claims and export agree on incomplete report flags', async () => {
+  const { app, snapshot } = hardenedFixture('en');
+  for (const flags of [{ status:'failed' }, { partial:true }, { complete:false }, { completeness:'partial' }, { status:'timed-out' }, { stats:{ capped:true } }, {}]) {
+    app.autoReport.report = { ...flags, findings:[] };
+    const result = await createProductSurfaceQueries(app).claims(snapshot);
+    const partial = collectReport(app).partialFindings;
+    assert.equal(partial, Object.keys(flags).length > 0);
+    assert.equal(result.completeness, partial ? 'partial' : 'complete');
+    assert.equal(result.page.total, partial ? null : 0);
+  }
+});
+
+test('REG-RESULT-HARDENED producer and store preserve unknown hop distances', () => {
+  const store = createPinpointEvidenceStore();
+  for (const hop of [undefined, null, false, '', '0', -1, 0.5, NaN, Infinity, 0, 2]) {
+    const expected = hop === 0 || hop === 2 ? hop : null;
+    recordPinpointEvidence(store, { candidates:[
+      { addr:1n, pinpointReasons:[{ kind:'store', hop }] },
+      { addr:2n, evidence:[{ code:'fn-callee-match', detail:{ hop } }] },
+      { addr:3n, evidence:[{ code:'fn-string-ref', detail:{ hop } }] },
+      { addr:4n, reasons:[{ code:'store', detail:{ hop } }] },
+    ] });
+    assert.deepEqual(store.list().map(entry => entry.reasons[0].hop), Array(4).fill(expected));
+    if (expected == null) assert.doesNotMatch(store.get(2n).reasons[0].text, /hop [01]|[01]段/);
+  }
+});
+
+test('REG-RESULT-HARDENED a reopened Evidence tab cannot reuse addresses across binaries or slices', async () => {
+  for (const change of ['binary', 'slice', 'epoch']) {
+    const { app } = hardenedFixture('en');
+    app.backend = { gen:1 };
+    app.pinpointEvidence = createPinpointEvidenceStore();
+    app.analysisQueries.evidence = async () => ({ completeness:'complete', value:[], page:{ next:null } });
+    const router = { onRoute(){}, navigate() {} };
+    installCanonicalProductEvidence(app, { router });
+    app.pinpointEvidence.record({ address:4096n, epoch:1, reasons:[{ text:'Only A', sourceAddress:8192n, hop:0 }] });
+    const open = () => router.onRoute({ route:{ id:'function' }, params:{ address:'4096', tab:'evidence' } });
+    const first = open();
+    await rendered();
+    assert.match(first.root.textContent, /Only A/);
+    assert.ok(first.root.querySelector('.ui-pinpoint-source-addr'));
+    first.dispose();
+    if (change === 'binary') app.store.set({ fileInfo:{ binaryId:'b' } });
+    if (change === 'slice') app.store.set({ sliceIndex:1 });
+    if (change === 'epoch') app.backend.gen++;
+    app.analysisQueries.snapshot = async () => createAnalysisSnapshot({ binaryId:app.store.get('fileInfo').binaryId, analysisEpoch:app.backend.gen });
+    const second = open();
+    await rendered();
+    assert.doesNotMatch(second.root.textContent, /Only A|0x2000/);
+    assert.equal(second.root.querySelector('.ui-pinpoint-source-addr'), null);
+    assert.equal(second.root.querySelector('.ui-pinpoint-reason'), null);
+    second.dispose();
+  }
+});
+
+test('REG-RESULT-HARDENED mounted Results and Finding discard stale counts and badges on source change', async () => {
+  for (const id of ['results', 'finding']) {
+    const { app, open } = hardenedFixture('en');
+    app.autoReport.report = { findings:[{ id:'first', title:'Only A', verdict:'confirmed' }] };
+    const view = await open(id, id === 'finding' ? { id:'first' } : {});
+    assert.match(view.root.textContent, /Only A/);
+    app.store.set({ sliceIndex:1 });
+    assert.doesNotMatch(view.root.textContent, /Only A/);
+    assert.match(view.root.textContent, /Unknown/);
+    assert.equal(view.root.querySelector('.ui-result-count'), null);
+    assert.equal(view.root.querySelector('.evidence-badge'), null);
+    view.dispose();
+    assert.equal(app.store.listeners.size, 0);
+  }
+});
+
+test('REG-RESULT-HARDENED stale legacy cache cannot leak old reasons or source links on the first visit', async () => {
+  const { app } = hardenedFixture('en');
+  const stale = { address:4096n, epoch:0, query:'previous search', reasons:[{ text:'Only A', sourceAddress:8192n }] };
+  app.analysisQueries.evidence = async () => ({ value:[], completeness:'complete', page:{ next:null } });
+  for (const fields of [{}, { epoch:1, binaryId:'b' }, { epoch:1, sliceIndex:2 }]) {
+    app.pinpointEvidence = new Map([['4096', { ...stale, ...fields }]]);
+    const view = showEvidence(app);
+    await rendered();
+    assert.doesNotMatch(view.root.textContent, /Only A|previous search|0x2000/);
+    assert.equal(view.root.querySelector('.ui-pinpoint-source-addr'), null);
+    view.dispose();
   }
 });
