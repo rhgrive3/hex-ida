@@ -63,6 +63,30 @@ for (const [maxReads, maxCachedBytes, phoff = 0x40] of [[1, 2048], [2, 2048], [3
   });
 }
 
+test('REG-ELF-WHOLE-GAP fills the smaller gap on the second miss with e_phoff=0x600', async () => {
+  const bytes = new Uint8Array(2048);
+  bytes.set(makeElf64Fixture());
+  bytes.copyWithin(0x600, 0x40, 0x40 + 56);
+  bytes.fill(0, 0x40, 0x40 + 56);
+  new DataView(bytes.buffer).setBigUint64(32, 0x600n, true);
+  const reads = [];
+  const image = await openBinarySource({
+    size: bytes.length, maxReadLength: 1024,
+    async read(offset, length) {
+      reads.push([offset, length]);
+      return bytes.slice(Number(offset), Number(offset) + length);
+    },
+  }, { ranges: { maxReads: 2, maxCachedBytes: 2048 } });
+  assert.equal(image.imports[0]?.name, 'puts');
+  assert.equal(image.metadata.sourceReads.cacheBudgetExhausted, false);
+  assert.equal(image.metadata.sourceReads.requests, 2);
+  assert.ok(image.metadata.sourceReads.cachedBytes <= 2048);
+  assert.deepEqual(reads.slice(-2), [
+    [0x280n, 0x600 - 0x280], // start at the miss and stop at the cached program header
+    [0x40n, 0x280 - 0x40], // the entire remaining gap fits
+  ]);
+});
+
 test('REG-ELF-READ-AHEAD a partial seed cannot displace the last byte of a requested window', async () => {
   const bytes = new Uint8Array(0x2000);
   bytes[0x67f] = 42;
