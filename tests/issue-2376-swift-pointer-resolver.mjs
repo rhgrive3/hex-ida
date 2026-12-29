@@ -137,7 +137,8 @@ function makeRead(base=0x100000000n,size=0x10000){
 const app=fs.readFileSync(new URL('../js/app.js',import.meta.url),'utf8');
 const backend=fs.readFileSync(new URL('../js/backend.js',import.meta.url),'utf8');
 const worker=fs.readFileSync(new URL('../js/platform/worker.js',import.meta.url),'utf8');
-assert.match(app,/buildSwiftMetadataModel\(read,regions,\{[\s\S]{0,180}resolvePointer:\(raw,context\)=>this\.backend\.resolvePointer\(raw,\{\.\.\.context,sliceIndex:slice\}\)/);
+// REG-POINTER-ROUND-TRIPS: words are resolved a block at a time, and one by one where a block cannot answer.
+assert.match(app,/buildSwiftMetadataModel\(read,regions,\{[\s\S]{0,240}resolvePointer:createPointerWindowResolver\(\{[\s\S]{0,160}resolvePointers\(request, slice\)[\s\S]{0,120}resolveOne:\(raw, context\) => this\.backend\.resolvePointer\(raw, \{ \.\.\.context, sliceIndex:slice \}\)/);
 assert.match(backend,/resolvePointer\(raw, context = \{\}\)[\s\S]{0,160}_callTo\('platform', 'resolvePointer'/);
 assert.match(worker,/case 'resolvePointer': return resolvePointer\(msg, signal\)/);
 

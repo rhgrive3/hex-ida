@@ -27,5 +27,5 @@
 These are display steps. None of them decides an answer, and each is listed so that nobody takes it for part of the engine.
 
 - `classifyFunction` / `discoverSubsystems`: the kind and area labels of the function screen.
-- The text layout of a pseudo-C body with nested declarations or a state machine (`guarded-scope` in `js/decompiler/ida-style.js`). The statements come from the engine.
+- The last touches of a pseudo-C line on the screen: names the user gave, strings and data symbols in place of addresses, folding of the compile prelude. The statements and their layout come from the engine. A body that the engine leaves unstyled is shown as it is, with the reason.
 - The optional re-ranking with an outside model, which needs a press.
