@@ -1356,9 +1356,37 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/rtti-closure-names.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/cocos-entry.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/type-name-reason.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/virtual-slot-names.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ui/inferred-names.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/phone-status.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/ui/inferred-names.browser.mjs",
@@ -1420,6 +1448,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/pseudocode-quiet.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ui/ui-light-p1-scroll-omnibox-graph.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -1451,6 +1484,11 @@
     },
     {
       "path": "tests/ui/menu-viewport-dismiss.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/app-version.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },

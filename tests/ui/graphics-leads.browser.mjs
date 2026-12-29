@@ -89,6 +89,34 @@ for (const [width, height] of [[1440, 900], [320, 720]]) {
     await page.waitForFunction(at => location.hash.includes(`/code/${at}`), site);
     assert.equal(await host(page).count(), 0);
   });
+  await check(`${width}: functions, shader source and unread strings are apart (REG-3D-ONE-API, REG-3D-SHADER-TEXT)`, async () => {
+    await page.evaluate(async () => {
+      const app = window.__app, { classifyGraphics } = await import('/js/analysis/auto-graphics-report.js');
+      const target = app.symbols.functionList(app.codeRegion(), 50)[1].addr, use = [{ addr:target, site:target + 4n }];
+      const shader = '\\nattribute vec4 a_position;\\nvarying lowp vec4 v_fragmentColor;\\nvoid main()\\n{\\n    gl_Position = CC_MVPMatrix * a_position;\\n    v_fragmentColor = a_color;\\n}';
+      const list = (rows, complete = true) => Object.assign(rows, { complete });
+      const groups = await classifyGraphics({
+        symbols:{ addrs:new BigUint64Array([0x1000n, 0x9000n]), names:['_setViewMatrix', '_setViewMatrix'], kinds:new Uint8Array([1, 2]), isFunctionStart:addr => addr === 0x1000n },
+        strings:[{ text:'viewMatrix', addr:0x5000n, byteLength:10 }, { text:shader, addr:0x6000n, byteLength:shader.length }],
+        program:{ callersOf:addr => list(addr === 0x1000n ? use : []), functionsReferencing:addr => list(addr === 0x6000n ? use : []) } });
+      app.autoReport = { report:{ ...groups, confirmed:[], deep:[], completeness:{ complete:true } } };
+    });
+    await go(page, '/investigate');
+    await page.locator('.ui-investigate-3d').click();
+    await host(page).locator('.graphics-lead').first().waitFor();
+    assert.deepEqual(await host(page).locator('.graphics-section').allInnerTexts(), ['関数と API（1）', 'シェーダーのソース（1）']);
+    const text = await host(page).innerText();
+    assert.match(text, /_setViewMatrix\n[^\n]+\n外部 API のシンボル名 0x0*1000\n呼び出し元 1 件（すべて）\n同じ名前の場所 0x0*9000/);
+    assert.match(text, /gl_Position = CC_MVPMatrix \* a_position;/);
+    assert.doesNotMatch(text, /attribute vec4/);
+    await host(page).getByRole('button', { name:'ソースの全文を表示' }).click();
+    assert.match(await host(page).locator('.graphics-source').innerText(), /^attribute vec4 a_position;\nvarying lowp/);
+    await host(page).getByRole('button', { name:'コードから直接の参照がない文字列も表示（1 件）' }).click();
+    assert.equal(await host(page).locator('.graphics-lead').count(), 3);
+    const side = await host(page).evaluate(node => { const body = node.closest('.sheet-body'); return body.scrollWidth - body.clientWidth; });
+    assert.ok(side <= 0, 'no sideways scrolling');
+    await page.keyboard.press('Escape');
+  });
   await close();
 }
 await browser.close();
