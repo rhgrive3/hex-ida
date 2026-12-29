@@ -9,6 +9,8 @@
  * INV-005 compliant: ZERO imports from `js/targets/architecture/`.
  */
 
+import { matchParenQuoted as matchParen } from './ida-style-lex.js';
+
 const SIZE_OF = new Map([
   ['uint8', 1], ['uint8_t', 1], ['int8', 1], ['int8_t', 1], ['_BYTE', 1], ['char', 1], ['__int8', 1], ['unsigned __int8', 1], ['bool', 1],
   ['uint16', 2], ['uint16_t', 2], ['int16', 2], ['int16_t', 2], ['_WORD', 2], ['short', 2], ['__int16', 2], ['unsigned __int16', 2],
@@ -76,23 +78,6 @@ const TOKI_END_RE = /とき$/;
 const WHEN_START_RE = /^when/;
 
 function note(ja, en) { return { ja, en }; }
-
-function matchParen(s, open) {
-  let depth = 0;
-  let quote = 0;
-  for (let i = open; i < s.length; i++) {
-    const ch = s.charCodeAt(i);
-    if (quote) {
-      if (ch === 92 /* '\\' */) { i++; continue; }
-      if (ch === quote) quote = 0;
-      continue;
-    }
-    if (ch === 34 /* '"' */ || ch === 39 /* "'" */) { quote = ch; continue; }
-    if (ch === 40 /* '(' */) depth++;
-    else if (ch === 41 /* ')' */ && --depth === 0) return i;
-  }
-  return -1;
-}
 
 function stripComment(text) {
   const slashIdx = text.indexOf('//');

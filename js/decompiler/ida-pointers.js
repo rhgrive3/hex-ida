@@ -1,4 +1,4 @@
-import { hasMessageSend } from './ida-style-lex.js';
+import { hasMessageSend, matchParenQuoted as matchParen, stripOuterParens as stripParens } from './ida-style-lex.js';
 import { ptrScanSpansWasm } from './ida-stages-wasm-bridge.js';
 import { rewritePointersWasm } from './ida-pointers-wasm-bridge.js';
 /*
@@ -450,23 +450,6 @@ function isByteElem(t) {
   return DEREF_INT_WIDTH.get(elemType(t)) === 1;
 }
 
-function matchParen(s, open) {
-  let depth = 0;
-  let quote = null;
-  for (let i = open; i < s.length; i++) {
-    const c = s[i];
-    if (quote) {
-      if (c === '\\') { i++; continue; }
-      if (c === quote) quote = null;
-      continue;
-    }
-    if (c === '"' || c === "'") { quote = c; continue; }
-    if (c === '(') depth++;
-    else if (c === ')' && --depth === 0) return i;
-  }
-  return -1;
-}
-
 function splitTop(s, sep) {
   const out = [];
   let depth = 0;
@@ -492,11 +475,7 @@ function splitTop(s, sep) {
 }
 
 function stripOuterParens(s) {
-  let t = s.trim();
-  while (t.startsWith('(') && matchParen(t, 0) === t.length - 1) {
-    t = t.slice(1, -1).trim();
-  }
-  return t;
+  return stripParens(s, matchParen);
 }
 
 function parseIntLiteral(s) {

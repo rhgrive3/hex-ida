@@ -3,6 +3,7 @@
  * INV-005 compliant: ZERO imports from js/targets/architecture/.
  */
 
+import { createLineSourceCollector, lineText as getLineText } from './ida-style-lines.js';
 import { recordBridgeFailure, resetScratchSafe } from '../core/wasm-scratch.js';
 import { getWasmExports as sharedGetWasmExports } from './ida-stages-wasm-bridge.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
@@ -30,10 +31,6 @@ const HEX_CV_OUT_ORIG_IDX_NEG1 = 1 << 2;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
-
-function getLineText(item) {
-  return typeof item === 'string' ? item : String(item?.text ?? '');
-}
 
 const getWasmExports = (opts = null) => sharedGetWasmExports('clean_view', 'hex_clean_view_run', opts);
 
@@ -220,30 +217,14 @@ export function runCleanViewWasm(lines, flags, appleState = null, opts = null) {
               const nOrig = outDv.getInt32(nBase + 0, true);
               if (nOrig >= origIdx && nOrig < len) { nextOrigIdx = nOrig; break; }
             }
-            const addrList = [];
-            const addrSeen = new Set();
-            const rowList = [];
-            const rowSeen = new Set();
-            const addAddr = (a) => {
-              if (a === null || a === undefined || a === '') return;
-              const k = String(a);
-              if (!addrSeen.has(k)) { addrSeen.add(k); addrList.push(a); }
-            };
-            const addRow = (r) => {
-              if (r === null || r === undefined) return;
-              const k = String(r);
-              if (!rowSeen.has(k)) { rowSeen.add(k); rowList.push(r); }
-            };
+            const { addrList, rowList, collect } = createLineSourceCollector();
             const matchedIdxs = [];
             for (let k = origIdx; k < nextOrigIdx && matchedIdxs.length < count; k++) {
               const it = lines[k];
               if (!it || typeof it !== 'object') continue;
               if (getLineText(it).trim() !== baseTrimmed) continue;
               matchedIdxs.push(k);
-              if (Array.isArray(it.source?.addresses)) { for (const a of it.source.addresses) addAddr(a); }
-              addAddr(it.addr);
-              if (Array.isArray(it.source?.rows)) { for (const r of it.source.rows) addRow(r); }
-              addRow(it.row);
+              collect(it);
             }
             if (matchedIdxs.length > 1) {
               // #9993: prior display passes may already have grouped the

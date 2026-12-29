@@ -1,11 +1,11 @@
 import { expr, structuralKey, mergeSource } from '../ast/nodes.js';
-import { RewriteEngine, RewriteHistoryJournal, expressionOriginHistory } from '../rewrite/engine.js';
+import { expressionOriginHistory } from '../rewrite/engine.js';
 import { captureRecoveryIrData, PROJECTION_LIMITS } from '../phase8/projection-origin.js';
 import { readStackPhiHistoryConsumer } from './stack-phi-recovery.js';
 import { readLegacyStackHistoryConsumer } from './legacy-stack-recovery.js';
 import { readExpressionHistoryConsumer } from '../pipeline-core.js';
-import { DEFAULT_RULES } from '../rewrite/rules.js';
-import { printExpression, printProgram } from '../pretty/c.js';
+import { createRecoveryJournal, markTruncatedRecoveryHistory, refreshStackOutput } from './stack-recovery.js';
+import { printExpression } from '../pretty/c.js';
 import { buildNZCVConditionExpression, invertBooleanCondition } from '../flag-semantics.js';
 import {
   canonicalMemoryForwardingContextForLoad,
@@ -588,14 +588,7 @@ function rewriteReturn(result, expression, opts, ret = null, singleRet = true) {
   }
   if (!changed) return false;
   output.expression = expression;
-  const printed = printProgram(result.cAst, { columnWidth:opts.columnWidth || opts.prettyColumnWidth || 88 });
-  result.pseudocode = printed.text;
-  result.sourceMap = printed.mapping;
-  result.lines = result.cAst.body.map((node) => ({
-    kind:node.kind, indent:node.indent, text:node.text,
-    row:node.source?.rows?.[0] ?? null, addr:node.source?.addresses?.[0] ?? null,
-    note:null, source:node.source,
-  }));
+  refreshStackOutput(result, opts);
   return true;
 }
 
@@ -640,14 +633,7 @@ function removeProofOnlyStackSpill(result, stackStore, expression, opts) {
   });
   if (filtered.length === body.length) return [];
   result.cAst.body = filtered;
-  const printed = printProgram(result.cAst, { columnWidth:opts.columnWidth || opts.prettyColumnWidth || 88 });
-  result.pseudocode = printed.text;
-  result.sourceMap = printed.mapping;
-  result.lines = result.cAst.body.map((node) => ({
-    kind:node.kind, indent:node.indent, text:node.text,
-    row:node.source?.rows?.[0] ?? null, addr:node.source?.addresses?.[0] ?? null,
-    note:null, source:node.source,
-  }));
+  refreshStackOutput(result, opts);
   return removed;
 }
 
@@ -662,18 +648,7 @@ export function recoverExactStackReturn(result, opts = {}) {
   const singleRet = retInstructions.length <= 1;
 
   const values = mapsOf(result);
-  const engine = new RewriteHistoryJournal(new RewriteEngine(DEFAULT_RULES, {
-    maxIterations:10,
-    nodeBudget:Math.min(2048, Number(opts.decompilerNodeBudget || 12000)),
-    timeBudgetMs:Number.isFinite(opts.transformDeadline) ? Math.max(0, opts.transformDeadline - (typeof opts.transformClock === 'function' ? opts.transformClock() : globalThis.performance?.now ? globalThis.performance.now() : Date.now())) : opts.decompilerTimeBudgetMs != null ? Math.min(12, Math.max(4, Number(opts.decompilerTimeBudgetMs) / 4)) : Number(opts.transformSafetyCeilingMs ?? 12),
-    deadline:opts.transformDeadline,
-    deadlineReason:opts.transformDeadlineReason,
-    deterministic:opts.deterministicTransforms === true,
-    clock:opts.transformClock,
-    shouldAbort:opts.shouldAbort,
-    onBudgetExceeded(reason) { const mapped = reason === 'work-budget' ? 'transform-work-budget' : reason === 'transform-safety-ceiling' || reason === 'transform-time-budget' || reason === 'deadline' ? opts.transformDeadlineReason || 'transform-time-budget' : null; if (mapped) { result.degraded = true; result.degradationReasons = [...new Set([...(result.degradationReasons || []), mapped])]; result.warnings = [...new Set([...(result.warnings || []), mapped === 'transform-work-budget' ? 'Decompiler rewrite budget reached; output was conservatively degraded.' : 'Decompiler pass budget exhausted before optional transforms; the result was conservatively degraded.'])]; } },
-    maxApplications:512,
-  }), opts.renderProvenanceBudget?.maxTransformRecords);
+  const engine = createRecoveryJournal(result, opts, { minMs: 4, maxMs: 12, divisor: 4 });
   const passIndex = createPassIndex(result.ir);
   let committed = committedReturnValue(result, root, ret, opts);
   const rootLoadInst = (root.source?.ir || [])
@@ -715,10 +690,7 @@ export function recoverExactStackReturn(result, opts = {}) {
     return record;
   });
   result.rewriteProof = [...(result.rewriteProof || []), ...engine.records, ...records, ...removals];
-  if (engine.truncated) result.expressionHistoryBinding = Object.freeze({
-    ...result.expressionHistoryBinding, completeness:'incomplete',
-    reasons:Object.freeze([...new Set([...(result.expressionHistoryBinding?.reasons || []), 'recovery-rewrite-history-budget'])]),
-  });
+  markTruncatedRecoveryHistory(result, engine);
   bindReturnHistory(result, transitions, opts);
   result.metrics = { ...(result.metrics || {}), rewrittenExpressions:(result.metrics?.rewrittenExpressions || 0) + 1, sourceMappedNodes:result.sourceMap?.length || 0 };
   result.ctx = { ...(result.ctx || {}), decompilerPipeline:{ ...(result.ctx?.decompilerPipeline || {}), exactStackReturnRecovered:true } };

@@ -7,8 +7,6 @@
 import {
   createRenderedGlobalLedger,
   isFunctionAddressTarget,
-  isReservedFunctionAddressName,
-  isReservedGlobalSymbolName,
   renderableSymbolName,
   mixedWidthStorageBytes,
   publishRenderedGlobals,
@@ -16,6 +14,11 @@ import {
   recordRenderedGlobalAddress,
   recordRenderedGlobalValue,
 } from './rendered-globals.js';
+import {
+  safeIdent, isDisallowedGlobalSymbol, isDisallowedFunctionAddressSymbol,
+  isProvablyReadOnlyDataSection, sectionAddressBounds, isKnownStructPointerType,
+  defBlockDominates, createIrValueLookup,
+} from './semantic-helpers.js';
 import { children, expr, mergeSource, sourceOf, mapChildren, structuralKey, sameExpr } from './ast/nodes.js';
 import { RewriteEngine, createExpressionOriginHistoryRecorder } from './rewrite/engine.js';
 import { DEFAULT_RULES } from './rewrite/rules.js';
@@ -44,7 +47,7 @@ import { readSemanticStoreLineHistory, readSemanticStoreRenderHistory,
   readSemanticConditionalRegions, readSemanticLocalDeclaration,
   readSemanticOrderedMaterializations, readSemanticStoreCompoundAdmission, readSemanticPhiNames,
   readUnresolvedPhiDisposition, opaquePhiPlaceholder,
-  buildCallResultMap, isSameCallReturnFamily, isCallClobberedValue, memoryElementType, floatOfNormalBits } from './semantic-core.js';
+  buildCallResultMap, isSameCallReturnFamily, isCallClobberedValue, memoryElementType, shouldSuppressRodataStringForMem, floatOfNormalBits } from './semantic-core.js';
 import { buildNZCVConditionExpression } from './flag-semantics.js';
 import { readProjectedMemoryOperandTransition, projectedMemoryOperandTransitionExpected,
   projectedConstantTransitionCandidate, projectedConstantTransitionExpected,
@@ -332,19 +335,6 @@ function bindStoreSpelling(node, known, state) {
     }));
   } catch { budget.edges = 0; budget.reasons.add('store-spelling-observation-unavailable'); }
 }
-function safeIdent(s, fallback = 'value') {
-  const x = String(s || '').replace(/^_+/, '').replace(/[^A-Za-z0-9_]/g, '_').replace(/^([0-9])/, '_$1');
-  return x || fallback;
-}
-
-function isDisallowedGlobalSymbol(name, state) {
-  return !name || isReservedGlobalSymbolName(name) || state?.reservedGlobalNames?.has?.(name) === true;
-}
-
-function isDisallowedFunctionAddressSymbol(name, state) {
-  return !name || isReservedFunctionAddressName(name) || state?.reservedGlobalNames?.has?.(name) === true;
-}
-
 // REG-NAMED-GLOBAL-STORAGE / REG-NAMED-GLOBAL-ADDRESS / N5: symbol spellings of
 // a global/function address are tagged on the AST node (`globalAddressName`,
 // `isFunctionAddress`) and collected from the final emitted `advanced.cAst`
@@ -363,62 +353,8 @@ function namedGlobalAddressInfo(state, address) {
   return { name: text, isFunction: false };
 }
 function constNode(v, value = v?.const ?? 0n) { return expr.constant(value, v?.bits || 64, v?.signed ?? null, origin(v?.def, v)); }
-const PRIMITIVE_POINTER_RE = /^(?:const\s+)?(?:void|char|signed\s+char|unsigned\s+char|short|unsigned\s+short|int|unsigned\s+int|long|unsigned\s+long|long\s+long|unsigned\s+long\s+long|float|double|bool|_Bool|size_t|ssize_t|ptrdiff_t|intptr_t|uintptr_t|u?int(?:8|16|32|64|128)(?:_t)?)\s*\*+$/i;
-
-function isKnownStructPointerType(baseType) {
-  if (!baseType || typeof baseType !== 'object') return false;
-  if (baseType.kind === 'struct' || baseType.pointee?.kind === 'struct') return true;
-  if (baseType.className || baseType.semanticType?.className || baseType.pointee?.className) return true;
-  if (baseType.kind === 'pointer') {
-    const label = String(baseType.cType || baseType.name || '').trim();
-    if (label && /\*$/.test(label) && !PRIMITIVE_POINTER_RE.test(label)) return true;
-  }
-  return false;
-}
-
 function cStringLiteral(text) {
   return JSON.stringify(text);
-}
-
-function isProvablyReadOnlyDataSection(sec) {
-  if (!sec || typeof sec !== 'object') return false;
-  if (sec.exec === true || sec.executable === true || sec.writable === true || sec.write === true
-      || sec.zerofill === true || sec.nobits === true) return false;
-  const permRaw = sec.perm ?? sec.perms ?? sec.prot;
-  if (typeof permRaw === 'string') {
-    const perm = permRaw.trim().toLowerCase();
-    if (/[wx]/.test(perm) || !/r/.test(perm)) return false;
-  }
-  const shFlags = sec.shFlags ?? sec.sh_flags;
-  if (typeof shFlags === 'number' || typeof shFlags === 'bigint') {
-    const f = BigInt(shFlags);
-    if ((f & 1n) !== 0n || (f & 4n) !== 0n) return false;
-  }
-  const name = String(sec.name ?? sec.section ?? sec.sectname ?? '').trim();
-  if (/^(?:\.[st]?bss(?:\.|$)|__bss$|__common$|\.[st]?data(?:\.|$)|__data$|\.text(?:\.|$)|__text$|\.plt(?:\.|$)|\.got(?:\.|$))/i.test(name)) {
-    return false;
-  }
-  if (/^(?:\.rodata(?:\.|$)|\.rdata(?:\.|$)|__cstring$|__const$|__ustring$|__TEXT,__cstring$|__TEXT,__const$)/i.test(name)) {
-    return true;
-  }
-  if (sec.readOnly === true || sec.readonly === true) return true;
-  if (sec.readable === true && sec.writable === false && sec.executable === false) return true;
-  if (typeof permRaw === 'string' && /^r-?-$/i.test(permRaw.trim())) return true;
-  return false;
-}
-
-function sectionAddressBounds(sec) {
-  if (!sec || typeof sec !== 'object') return null;
-  const rawStart = sec.addr ?? sec.vaddr ?? sec.va ?? sec.start ?? sec.address;
-  if (rawStart == null) return null;
-  let start;
-  try { start = BigInt(rawStart); } catch { return null; }
-  const rawSize = sec.size ?? sec.memsz ?? sec.length ?? sec.bytes?.length ?? sec.data?.length;
-  if (rawSize == null) return null;
-  let size;
-  try { size = BigInt(rawSize); } catch { return null; }
-  if (size <= 0n) return null;
-  return { start, end: start + size };
 }
 
 function readBytesFromSection(sec, target, start, maxLen, state) {
@@ -809,17 +745,6 @@ function canonicalPipelineRegister(reg, isAArch64 = false) {
     if (fp) return `v${fp[1]}`;
   }
   return text;
-}
-
-function shouldSuppressRodataStringForMem(inst, loc, types, defaultSize = 0) {
-  const size = Number(inst?.addr?.size || inst?.size || loc?.size || defaultSize);
-  if (size > 1) return true;
-  if (inst?.extra?.float === true || inst?.dst?.kind === 'float') return true;
-  const dstType = types?.values?.get?.(inst?.dst?.id);
-  if (dstType && (dstType.kind === 'float' || dstType.name === 'float' || dstType.name === 'double')) return true;
-  const elem = size > 0 ? memoryElementType(inst, size, types) : null;
-  if (elem === 'float' || elem === 'double') return true;
-  return false;
 }
 
 function exprMemoKey(v, flags = {}) {
@@ -1380,20 +1305,7 @@ function compareFromFlags(flagValue, cond, state) {
   }
 }
 
-const irValueByIdCache = new WeakMap();
-
-function lookupIrValueById(ir, id) {
-  if (!ir || id == null) return null;
-  let byId = irValueByIdCache.get(ir);
-  if (!byId || byId.size < (ir.values?.length || 0)) {
-    byId = new Map();
-    for (const v of ir.values || []) {
-      if (v && v.id != null) byId.set(v.id, v);
-    }
-    irValueByIdCache.set(ir, byId);
-  }
-  return byId.get(id) || null;
-}
+const lookupIrValueById = createIrValueLookup();
 
 function resolveConditionalArg(ref, fallbackArg, state) {
   if (ref == null) return fallbackArg;
@@ -2591,21 +2503,6 @@ function walkIdiom(n, state, records, memo = new Map()) {
   memo.set(n, { node: recovered, records: localRecords });
   if (localRecords.length) records.push(...localRecords);
   return recovered;
-}
-
-// Dominance walk shared by the reaching-definition queries. Prefer the
-// precomputed dominator sets, then fall back to walking immediate dominators.
-function defBlockDominates(ir, from, to) {
-  if (from === to) return true;
-  if (from == null || to == null) return false;
-  const dom = ir.dominators?.[to];
-  if (dom && typeof dom.has === 'function') return dom.has(from);
-  let cur = to, guard = 0;
-  while (cur != null && cur >= 0 && guard++ <= (ir.blocks?.length || 0) + 1) {
-    cur = ir.idom?.[cur] ?? ir.blocks?.[cur]?.idom ?? -1;
-    if (cur === from) return true;
-  }
-  return false;
 }
 
 const IR_QUERY_INDEX = new WeakMap();

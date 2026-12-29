@@ -32,7 +32,8 @@
  * the merge blocker this pass exists to avoid.
  */
 
-import { createPassDescriptor, createPassResult } from './contract.js';
+import { createPassDescriptor, createPassResult, passAborted, passLimits } from './contract.js';
+import { originIdsOf, listOf, terminatorOf } from './ir-access.js';
 
 export const STRUCTURING_PASS = createPassDescriptor({
   id: 'phase8.structuring',
@@ -85,18 +86,6 @@ const OBSERVABLE_OPS = new Set(['store', 'call', 'ret', 'clobber', 'unknown', 'i
 
 const DEFAULT_LIMITS = Object.freeze({ maxBlocks: 4096, maxChainWalk: 4096 });
 
-function originIdsOf(node) {
-  const ids = node?.origin?.instructionIds;
-  return Array.isArray(ids) ? ids : [];
-}
-
-function listOf(collection) {
-  if (collection == null) return [];
-  if (Array.isArray(collection)) return [...collection];
-  if (typeof collection[Symbol.iterator] === 'function') return [...collection];
-  return [];
-}
-
 /** Reads a relation off upstream sets, falling back to the upstream tree. */
 function createRelation(sets, tree, limits) {
   return function relates(ancestor, node) {
@@ -139,15 +128,6 @@ export function successorEdgesOf(block) {
   for (const edge of block?.successorEdges ?? []) add(edge?.to, edge?.kind ?? 'branch');
   for (const to of block?.succ ?? []) if (!merged.has(to)) add(to, 'branch');
   return [...merged.entries()].map(([to, kinds]) => ({ to, kinds: [...kinds].sort() }));
-}
-
-function terminatorOf(block) {
-  const insts = block?.insts ?? [];
-  for (let index = insts.length - 1; index >= 0; index -= 1) {
-    const op = insts[index]?.op;
-    if (op === 'cbr' || op === 'br' || op === 'ret' || op === 'switch') return insts[index];
-  }
-  return null;
 }
 
 /**
@@ -338,10 +318,7 @@ export function runStructuringPass(context = {}, budget = {}, area = null) {
   const cfg = analysis?.get('cfg');
   const dominatorFacts = analysis?.get('dominators');
   const inductionFacts = analysis?.get('induction');
-  const limits = Object.fromEntries(Object.entries(DEFAULT_LIMITS).map(([k, def]) => {
-    const v = budget?.limits?.[k];
-    return [k, typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : def];
-  }));
+  const limits = passLimits(DEFAULT_LIMITS, budget);
 
   const allBlocks = cfg?.blocks ?? [];
   // Cutting the CFG to fit maxBlocks drops blocks and edges from the analysis,
@@ -428,11 +405,6 @@ export function runStructuringPass(context = {}, budget = {}, area = null) {
     return best;
   };
 
-  const abortedNow = () => {
-    try { return typeof budget.shouldAbort === 'function' && budget.shouldAbort() === true; }
-    catch { return true; }
-  };
-
   // A block that post-dominates both arms, if there is one. Read off the
   // upstream post-dominator sets; nothing is recomputed here.
   const postDominatorSets = dominatorFacts?.postDominators ?? null;
@@ -477,8 +449,8 @@ export function runStructuringPass(context = {}, budget = {}, area = null) {
   };
 
   const accountingContext = { byIndex, blockOrder, loopsByHeader, innermostLoopOf, dispatcherLoopOf, loopExitedBy, postDominates, ipdom, sharedPostDominator };
-  const edges = abortedNow() ? [] : accountEdges(accountingContext);
-  const budgetExhausted = truncatedByLimit || abortedNow();
+  const edges = passAborted(budget) ? [] : accountEdges(accountingContext);
+  const budgetExhausted = truncatedByLimit || passAborted(budget);
 
   const byConstruct = new Map(EDGE_CONSTRUCTS.map((construct) => [construct, 0]));
   for (const record of edges) byConstruct.set(record.construct, (byConstruct.get(record.construct) ?? 0) + 1);
