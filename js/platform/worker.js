@@ -570,7 +570,9 @@ async function getChunk({ regionId, chunk }, signal) {
   if (remaining <= 0n) return { regionId, chunk, bytes: new Uint8Array(0), mn: '', ops: '', rows: 0 };
   const length = chunkLength(remaining, CHUNK_BYTES);
   const bytes = await readFileRange(BigInt(region.fileOffset) + rel, length, signal);
-  const copy = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice();
+  // REG-IPAD-TRANSFER (ipad-comfort.test.mjs): even an entire 4 KiB EOF
+  // page belongs to RangeReader. Transferring it breaks overlapping reads.
+  const copy = bytes.slice();
   return { regionId, chunk, bytes: copy, mn: '', ops: '', rows: Math.ceil(copy.length / ROW_BYTES), __transfer: [copy.buffer] };
 }
 
@@ -957,7 +959,8 @@ async function readAtAddress(msg, signal) {
   if (hit.offset < 0n || available <= 0n) return { found: false };
   const length = Number(available < BigInt(requested) ? available : BigInt(requested));
   const rawBytes = await readFileRange(hit.offset, length, signal);
-  const bytes = rawBytes.byteOffset === 0 && rawBytes.byteLength === rawBytes.buffer.byteLength ? rawBytes : rawBytes.slice();
+  // REG-IPAD-TRANSFER: aligned iPad read-ahead can alias a full 64 KiB cache page.
+  const bytes = rawBytes.slice();
   const result = { found: true, region: hit.region?.name || null, fileOffset: hit.offset, bytes,
     transferredOwnedBytes: true };
   if (msg.text) {

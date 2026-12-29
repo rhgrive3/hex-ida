@@ -381,6 +381,7 @@ export class Backend {
     this.cacheEpoch = 0;
     this.uiSuspended = false;
     this._platformPurgePending = false;
+    this._platformPurgeDeferred = null;
     this.onMemoryPressure = null;
     this.onMemoryResume = null;
     this.inflight = new Map();
@@ -527,7 +528,7 @@ export class Backend {
     if (workerName === 'legacy') this._legacyWorker = null;
     else if (workerName === 'platform') {
       this._platformWorker = null;
-      this._platformPurgePending = false;
+      this._resetPlatformPurge();
     }
   }
 
@@ -613,7 +614,8 @@ export class Backend {
     const transportEpoch = this.transportEpoch;
     const promise = new Promise((resolve, reject) => {
       const indexing = workerName === 'legacy' && t === 'scanProgram' && payload.analysisPriority === 'background';
-      this.pending.set(id, { resolve, reject, uiEpoch, transportEpoch, workerName, onProgress, indexing });
+      const isPlatformPurge = workerName === 'platform' && t === 'cleanupMemory';
+      this.pending.set(id, { resolve, reject, uiEpoch, transportEpoch, workerName, onProgress, indexing, isPlatformPurge });
       try {
         this._worker(workerName).postMessage({ ...payload, t, id, requestId: id, epoch: transportEpoch }, transfer || []);
       } catch (error) {
@@ -671,7 +673,6 @@ export class Backend {
   advanceEpoch(commitOpen = false) {
     if (this.disposed) return this.analysisEpoch;
     this.analysisEpoch++;
-    this._platformPurgePending = false;
     this.resetCache();
     this._releaseDisassembly(new StaleRequestError());
     this._cancelTransport(this.transportEpoch, commitOpen ? 'commit' : null);
@@ -686,9 +687,13 @@ export class Backend {
     }
     for (const [id] of stale) this.pending.delete(id);
     for (const [, pending] of stale) {
+      // REG-IPAD-PURGE (ipad-comfort.test.mjs): slice cancellation can
+      // evict the last reader or the purge already posted after pagehide.
+      if (pending.isPlatformPurge) this._platformPurgePending = true;
       try { pending.onCancel?.(); } catch (err) { console.warn('[backend] pending onCancel failed:', err?.message || String(err)); }
       pending.reject(new StaleRequestError());
     }
+    if (this._platformPurgePending) this._flushPlatformPurge();
     return this.analysisEpoch;
   }
 
@@ -704,7 +709,7 @@ export class Backend {
     const opening = { rollbackEpoch: superseded?.rollbackEpoch ?? previousTransportEpoch };
     this._opening = opening;
     const openTransportEpoch = ++this.transportEpoch;
-    this._platformPurgePending = false;
+    this._resetPlatformPurge();
     const previousScanEpoch = this._scanEpoch;
     this._scanEpoch++;
     for (const [id, pending] of [...this.pending.entries()]) {
@@ -2348,16 +2353,38 @@ export class Backend {
   // its producers. Evict at the next idle boundary, before handing the last
   // reply back to its consumer. Main-thread caches are invalidated immediately.
   _platformBusy() {
-    for (const request of this.pending.values()) if (request.workerName === 'platform') return true;
+    for (const request of this.pending.values()) {
+      if (request.workerName === 'platform' && !request.isPlatformPurge) return true;
+    }
     return false;
+  }
+
+  _resetPlatformPurge(stats = null) {
+    this._platformPurgePending = false;
+    this._platformPurgeDeferred?.resolve(stats);
+    this._platformPurgeDeferred = null;
   }
 
   _flushPlatformPurge() {
     if (this._platformBusy()) return;
     this._platformPurgePending = false;
-    if (!this._platformWorker || this.disposed) return;
-    this._callTo('platform', 'cleanupMemory', {}, null, null, { trackLastRequest: false })
-      .catch(() => recordFallback('backend:deferred-platform-purge'));
+    if (!this._platformWorker || this.disposed) return this._resetPlatformPurge();
+    const deferred = this._platformPurgeDeferred;
+    const request = this._callTo('platform', 'cleanupMemory', {}, null, null, { trackLastRequest: false });
+    if (!deferred) {
+      request.catch(() => recordFallback('backend:deferred-platform-purge'));
+      return;
+    }
+    // A replacement purge owns the waiters if advanceEpoch cancelled this one.
+    deferred.request = request;
+    const current = () => this._platformPurgeDeferred?.request === request && !this._platformPurgePending;
+    request.then(stats => {
+      if (current()) this._resetPlatformPurge(stats);
+    }, error => {
+      if (!current()) return;
+      this._platformPurgeDeferred = null;
+      deferred.reject(error);
+    });
   }
 
   cleanupMemory() {
@@ -2367,9 +2394,16 @@ export class Backend {
     this._releaseDisassembly(this.uiSuspended ? cancelledRequestError('viewer suspended')
       : new Error('disassembly worker released for memory pressure'));
     this._scanPool?.onMemoryPressure();
-    this._platformPurgePending = !!(this.memoryProfile && this._platformWorker && this._platformBusy());
-    if (!this._platformWorker || this._platformPurgePending) {
-      const promise = /** @type {any} */ (Promise.resolve(null));
+    if (this.memoryProfile && this._platformWorker && this._platformBusy()) {
+      this._platformPurgePending = true;
+      if (!this._platformPurgeDeferred) {
+        let resolve, reject;
+        const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+        this._platformPurgeDeferred = { promise, resolve, reject };
+      }
+    }
+    if (!this._platformWorker || this._platformPurgeDeferred) {
+      const promise = /** @type {any} */ (this._platformPurgeDeferred?.promise ?? Promise.resolve(null));
       promise.requestId = null;
       promise.cancel = () => false;
       return promise;
@@ -2380,6 +2414,7 @@ export class Backend {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    this._resetPlatformPurge();
     const failure = new Error('Backend has been disposed.'); failure.code = 'BACKEND_DISPOSED';
     this.analysisEpoch++; this.transportEpoch++; this._scanEpoch++;
     this._binaryIdFlight?.controller.abort(cancelledRequestError('Backend disposed.'));

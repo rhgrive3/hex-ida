@@ -231,6 +231,9 @@ test('CLI runs the fixed corpus, exports JSON and exits nonzero on a real memory
     // A future correct Pinpoint answer is an improvement. No other assertion
     // may turn into an abstention unnoticed.
     const judgments = s.runs.flatMap(r => r.assertions);
+    const interior = judgments.find(a => a.kind === 'function' && a.id === 'interior');
+    assert.equal(interior.verdict, 'correct');
+    assert.equal(interior.certainty, 'confirmed');
     const health = judgments.find(a => a.kind === 'pinpoint' && a.id === 'health');
     assert.ok(['correct', 'unknown'].includes(health.verdict));
     if (health.verdict === 'unknown') assert.equal(health.certainty, 'unknown');
@@ -334,6 +337,51 @@ test('REG-QUALITY-RETURN: only executable accesses in the update sum count', () 
 });
 
 const inject = source => ['--import', 'data:text/javascript,' + encodeURIComponent(source)];
+
+function machOWithMissingStarts(damagedSymbols = false) {
+  const fixture = [...corpus()].find(f => f.id === 'macho-arm64');
+  const { bytes } = fixture;
+  const view = new DataView(bytes.buffer);
+  // Point LC_FUNCTION_STARTS at EOF and append an empty LC_SYMTAB.
+  view.setUint32(32 + 152 + 56 + 8, bytes.length, true);
+  view.setUint32(16, 5, true);
+  view.setUint32(20, 248 + 24, true);
+  const table = [2, 24, damagedSymbols ? bytes.length : 0x200, damagedSymbols ? 1 : 0, 0x210, 1];
+  table.forEach((word, i) => view.setUint32(32 + 248 + 4 * i, word, true));
+  return fixture;
+}
+
+test('REG-QUALITY-SYMTAB: invalid function starts do not invalidate independent symbol coverage', async () => {
+  const damaged = await superviseCase(machOWithMissingStarts(true));
+  assert.ok(damaged.incompleteStages.includes('workerAnalysis'));
+  const run = await superviseCase(machOWithMissingStarts());
+  assert.deepEqual(run.incompleteStages, []);
+  assert.equal(run.outcome, 'completed');
+  for (const label of ['workerAnalysis', 'functionDiscovery', 'programAnalysis']) {
+    assert.equal(run.stages.find(stage => stage.label === label)?.completed, true);
+  }
+});
+
+test('REG-QUALITY-INTERIOR: incomplete discovery cannot confirm absence or excuse a false start', async () => {
+  const backend = new URL('../../../js/backend.js', tool).href;
+  for (const present of [true, false]) {
+    const run = await superviseCase(machOWithMissingStarts(), inject(`
+      import { isMainThread } from 'node:worker_threads';
+      if (isMainThread) {
+        const { Backend } = await import('${backend}');
+        Backend.prototype.guessFunctions = async () => ({
+          complete: false, starts: ${present ? '[0x100000304n]' : '[]'},
+        });
+      }
+    `));
+    assert.ok(run.incompleteStages.includes('functionDiscovery'));
+    assert.equal(run.assertions.find(a => a.id === 'interior').actual, present);
+    const metrics = createQualityMetrics();
+    metrics.recordRun(run);
+    const assertion = metrics.snapshot().runs[0].assertions.find(a => a.id === 'interior');
+    assert.equal(assertion.verdict, present ? 'false' : 'unknown');
+  }
+});
 
 test('REG-QUALITY-WORKER: fatal OOM and transport errors in ELF discovery survive product error handling', async () => {
   const fixture = [...corpus()].find(f => f.id === 'elf-x64');

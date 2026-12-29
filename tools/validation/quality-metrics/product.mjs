@@ -77,7 +77,10 @@ export async function analyzeProduct({ id, bytes }, run, measure) {
     const analysis = await measure('workerAnalysis', () => backend.analyze(0));
     const { metadata } = await backend.binaryMetadata();
     const truth = backend.formatId === 'macho' ? analysis.symbolTruth : metadata?.[backend.formatId + 'Metadata'];
-    check('workerAnalysis', truth?.complete === true && analysis.capped === false);
+    // REG-QUALITY-SYMTAB (quality.test.mjs): LC_FUNCTION_STARTS at EOF
+    // raises the aggregate cap even when LC_SYMTAB coverage is complete.
+    const symbolsCapped = typeof analysis.symbolsCapped === 'boolean' ? analysis.symbolsCapped : analysis.capped;
+    check('workerAnalysis', truth?.complete === true && symbolsCapped === false);
     app.symbols = new SymbolIndex({ ...analysis, regions: slice.regions });
     app.store.set({ currentRegion: app.codeRegion() });
     const symbols = await measure('functionDiscovery', () => app.ensureFunctions(app.codeRegion(), { autoWasm: true }));
@@ -97,7 +100,13 @@ export async function analyzeProduct({ id, bytes }, run, measure) {
     actual['format:loader'] = backend.formatId;
     actual['function:entry'] = symbols?.funcs.find(address => address === run.entrypoint);
     actual['function:second'] = symbols?.funcs[1];
-    actual['function:interior'] = symbols?.funcs.includes(0x100000304n);
+    // REG-QUALITY-INTERIOR (quality.test.mjs): only complete discovery can
+    // establish absence. A false start or a missing observation still fails.
+    const hasInterior = symbols?.funcs.includes(0x100000304n);
+    actual['function:interior'] = hasInterior;
+    if (hasInterior === false) {
+      certainty['function:interior'] = symbols?.functionDiscovery?.complete === true ? 'confirmed' : 'unknown';
+    }
     for (const key of ['function:entry', 'function:second']) {
       const evidence = analysis.functionProvenance?.[analysis.funcs.indexOf(actual[key])];
       certainty[key] = evidence?.certainty ?? (evidence?.confirmed ? 'confirmed' : undefined);

@@ -520,7 +520,7 @@ test('REG-PREAMBLE-LINES: toolbar counts folded lines, including multi-line decl
   }
 });
 
-const { Backend } = await import('../../js/backend.js');
+const { Backend, StaleRequestError } = await import('../../js/backend.js');
 const ipad = { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15) AppleWebKit/605.1.15 Version/17.0 Safari/605.1.15', maxTouchPoints: 5 };
 
 test('REG-IPAD-PRESSURE: a late chunk cannot replace a fresh request or repopulate a purged cache', async () => {
@@ -837,6 +837,92 @@ test('REG-IPAD-READ: an active range read survives pagehide without refilling ei
     assert.equal(backend._readAtAhead, null);
     assert.equal(backend.pending.size, 0);
   } finally { delayed.resolve(); backend.dispose(); dom.restore(); }
+});
+
+async function openIpadElf(t, bytes) {
+  const { makeElf64Fixture } = await import('../universal-binary.mjs');
+  const { installNodeWorkerTransport, closeNodeWorkers } = await import('../../tools/validation/public-benchmark/node-worker.mjs');
+  const dom = installFakeDom();
+  globalThis.window = new FakeElement('window');
+  const oldWorker = globalThis.Worker;
+  installNodeWorkerTransport();
+  const backend = new Backend({ navigator: ipad });
+  t.after(async () => {
+    backend.dispose();
+    if (oldWorker === undefined) delete globalThis.Worker;
+    else globalThis.Worker = oldWorker;
+    dom.restore();
+    await closeNodeWorkers();
+  });
+  const elf = makeElf64Fixture();
+  bytes?.set(elf);
+  await backend.open(new File([bytes ?? elf], 'ipad.elf'));
+  assert.equal(backend.formatId, 'elf');
+  return backend;
+}
+
+for (const mode of ['readAhead', 'chunk']) {
+  test('REG-IPAD-TRANSFER: overlapping reads survive a whole cached page transfer via ' + mode, async t => {
+    // The last page can be exactly one 4 KiB chunk at EOF.
+    const length = mode === 'chunk' ? 4096 : 65536;
+    const backend = await openIpadElf(t, new Uint8Array(65536 + length).fill(0x90));
+    const addr = 0x500000n;
+    await backend.registerRegions([{ id: 'aligned', vmAddr: addr, fileOffset: 65536n, size: BigInt(length) }]);
+    const result = mode === 'chunk' ? await backend.fetchChunk('aligned', 0, false)
+      : await backend.readAt(addr, length, false, { readAhead: true });
+    assert.equal(result.bytes.length, length);
+    assert.deepEqual((await backend.readAt(addr + 1n, 1, false)).bytes, Uint8Array.of(0x90));
+  });
+}
+
+test('REG-IPAD-PURGE: changing slices after pagehide drains the old read and releases worker pages', async t => {
+  const backend = await openIpadElf(t);
+  assert.ok((await backend.memoryStats()).bytesCached > 0);
+  const read = backend.readAt(0x401000n, 1, false);
+  window.dispatchEvent({ type: 'pagehide' });
+  window.dispatchEvent({ type: 'pageshow' });
+  backend.advanceEpoch();
+  await assert.rejects(read, StaleRequestError);
+  assert.equal((await backend.memoryStats()).bytesCached, 0);
+  assert.equal(backend.pending.size, 0);
+});
+
+test('REG-IPAD-PURGE: cleanup during an active read returns post-purge worker counters', async t => {
+  const backend = await openIpadElf(t);
+  const read = backend.readAt(0x401000n, 1, false);
+  const cleanup = backend.cleanupMemory();
+  assert.equal(cleanup.requestId, null);
+  assert.equal(cleanup.cancel(), false);
+  assert.equal((await read).bytes[0], 0x90);
+  assert.equal((await cleanup)?.bytesCached, 0);
+  assert.equal(backend.pending.size, 0);
+});
+
+test('REG-IPAD-PURGE: a second slice change reissues the in-flight purge for all waiters', async t => {
+  const backend = await openIpadElf(t);
+  const read = backend.readAt(0x401000n, 1, false);
+  const cleanup = backend.cleanupMemory();
+  assert.equal(backend.cleanupMemory(), cleanup);
+  backend.advanceEpoch();
+  assert.equal(backend._platformBusy(), false);
+  assert.equal(backend.pending.size, 1);
+  backend.advanceEpoch();
+  await assert.rejects(read, StaleRequestError);
+  assert.equal((await cleanup)?.bytesCached, 0);
+  assert.equal(backend.pending.size, 0);
+});
+
+test('REG-IPAD-PURGE: reopening, retiring a worker and disposing settle deferred cleanup', async t => {
+  const backend = await openIpadElf(t);
+  for (const retire of [() => backend.open(backend.file), () => { backend.platformWorker = null; }, () => backend.dispose()]) {
+    const read = assert.rejects(backend.readAt(0x401000n, 1, false));
+    const cleanup = backend.cleanupMemory();
+    await retire();
+    await read;
+    assert.equal(await cleanup, null);
+    assert.equal(backend._platformPurgeDeferred, null);
+    assert.equal(backend.pending.size, 0);
+  }
 });
 
 test('REG-IPAD-FLOW: paginated selection uses the same block boundaries as Flow', async () => {
