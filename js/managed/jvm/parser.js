@@ -1,10 +1,10 @@
+import { fail } from '../../core/validation.js';
 import { parseJvm as parseJvmCore, probeJvm } from './parser-core.js';
 import { parseJvmFieldDescriptor, parseJvmMethodDescriptor } from './descriptors.js';
 
 export { probeJvm };
 
 const LOADABLE_BOOTSTRAP_CONSTANT_TAGS = new Set([3, 4, 5, 6, 7, 8, 15, 16, 17]);
-function fail(code) { throw new TypeError(code); }
 function cpEntry(pool, index) {
   if (!Number.isInteger(index) || index <= 0 || index >= pool.length) return null;
   return pool[index] ?? null;

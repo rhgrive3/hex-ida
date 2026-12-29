@@ -1,20 +1,6 @@
 import { createVMEffectBundle, createVMEffectFunction } from '../shared/vm-effects.js';
-import { parseJvmMethodDescriptor } from './descriptors.js';
-
-const MANAGED_HEAP_REFERENCE = Object.freeze({
-  kind: 'address',
-  widthBits: 32,
-  addressSpace: 'managed-heap',
-});
-
-function resolveJvmClassRefName(jvmClass, cpIndex) {
-  const pool = jvmClass?.constantPool;
-  if (!Array.isArray(pool) || !Number.isInteger(cpIndex) || cpIndex <= 0 || cpIndex >= pool.length) return null;
-  const entry = pool[cpIndex];
-  if (!entry || entry.tag !== 7 || !Number.isInteger(entry.nameIndex)) return null;
-  const name = pool[entry.nameIndex];
-  return name?.tag === 1 && typeof name.value === 'string' && name.value.length > 0 ? name.value : null;
-}
+import { resolveJvmClassRefName } from './constant-pool.js';
+import { JVM_MANAGED_HEAP_REFERENCE_TYPE, parseJvmMethodDescriptor } from './descriptors.js';
 
 function resolveJvmMethodRef(jvmClass, cpIndex) {
   const pool = jvmClass?.constantPool;
@@ -122,7 +108,7 @@ export function applyJvmObjectIdentitySemantics(lifted, jvmClass, options = {}) 
         };
         producedValues = [{
           ...produced,
-          type: MANAGED_HEAP_REFERENCE,
+          type: JVM_MANAGED_HEAP_REFERENCE_TYPE,
           ...fact,
         }, ...original.producedValues.slice(1)];
         bundleChanged = true;
@@ -130,7 +116,7 @@ export function applyJvmObjectIdentitySemantics(lifted, jvmClass, options = {}) 
     } else if (original.mnemonic === 'instanceof') {
       const target = original.producedValues?.[0]?.valueType;
       consumedValues = original.consumedValues.map((value, index) => index === 0
-        ? { ...value, type: MANAGED_HEAP_REFERENCE }
+        ? { ...value, type: JVM_MANAGED_HEAP_REFERENCE_TYPE }
         : value);
       if (typeof target === 'string') {
         producedValues = [{
@@ -148,10 +134,10 @@ export function applyJvmObjectIdentitySemantics(lifted, jvmClass, options = {}) 
         || unknownEffects !== original.unknownEffects;
     } else if (original.mnemonic === 'checkcast') {
       consumedValues = original.consumedValues.map((value, index) => index === 0
-        ? { ...value, type: MANAGED_HEAP_REFERENCE }
+        ? { ...value, type: JVM_MANAGED_HEAP_REFERENCE_TYPE }
         : value);
       producedValues = original.producedValues.map((value, index) => index === 0 && typeof value?.valueType === 'string'
-        ? { ...value, type: MANAGED_HEAP_REFERENCE }
+        ? { ...value, type: JVM_MANAGED_HEAP_REFERENCE_TYPE }
         : value);
       bundleChanged = true;
     } else if (original.mnemonic === 'dup') {

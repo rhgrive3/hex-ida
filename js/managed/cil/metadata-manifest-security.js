@@ -1,33 +1,15 @@
+import { fail } from '../../core/validation.js';
 import { deepFreeze } from '../../core/identity/index.js';
 import { codedIndexSize, cilMetadataToken } from './metadata-layout.js';
 import { readCilMetadataContext } from './metadata-context.js';
 import { readCilMetadataBlob } from './call-signature-metadata.js';
-import { readInternedCilHeapString } from './metadata-string-cache.js';
-
-const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-function fail(code) { throw new TypeError(code); }
+import { createMetadataReader } from './metadata-reader.js';
 
 function readManifestSecurity(bytes, view, layout, stringsStream, blobStream, defs, admission = null) {
-  const { rowCounts: counts, tableOffsets: offsets, rowSizes, heapSizes } = layout;
+  const { rowCounts: counts, tableOffsets: offsets, heapSizes } = layout;
   const s = heapSizes & 1 ? 4 : 2;
   const b = heapSizes & 4 ? 4 : 2;
-  const index = (pos, width) => width === 2 ? view.getUint16(pos, true) : view.getUint32(pos, true);
-  const text = value => {
-    if (value === 0) return null;
-    if (!stringsStream || value >= stringsStream.size) fail('cil-definition-string-index-invalid');
-    return readInternedCilHeapString(bytes, stringsStream, admission, value, utf8);
-  };
-  const readRows = (table, decode) => {
-    // Manifest/security tables share the definitions admission budget (#8704):
-    // an unbounded File/ExportedType/DeclSecurity table must not materialize
-    // rows the canonical decode already refused to admit.
-    if (counts[table]) admission?.chargeObjects(counts[table]);
-    return Array.from({ length: counts[table] || 0 }, (_, i) => {
-      const rid = i + 1, pos = offsets[table] + i * rowSizes[table];
-      admission?.chargeOperations(1);
-      return { rid, token: cilMetadataToken(table, rid), ...decode(pos) };
-    });
-  };
+  const { index, text, readRows } = createMetadataReader(bytes, view, layout, stringsStream, admission);
   const blobHeap = blobStream?.size ? bytes.subarray(blobStream.offset, blobStream.offset + blobStream.size) : null;
 
   const validManifestFileName = name => {

@@ -1,6 +1,5 @@
+import { fail } from '../../core/validation.js';
 // ECMA-335 II.22 / II.24.2.6: one row-layout authority for both metadata readers.
-function fail(code) { throw new TypeError(code); }
-
 export const MAX_METADATA_TABLE = 0x2c;
 const VALID_METADATA_TABLE_MASK = (1n << BigInt(MAX_METADATA_TABLE + 1)) - 1n;
 
@@ -98,4 +97,17 @@ export function cilTokenText(token) {
       ? `0x${numeric.toString(16).padStart(8, '0')}` : null;
   }
   return null;
+}
+
+export function checkedRange(bytes, offset, size, code) {
+  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(size)
+    || offset < 0 || size < 0 || offset > bytes.length - size) fail(code);
+}
+
+export function methodTokenText(bodyIndex, methodAuthority) {
+  const token = methodAuthority?.methodToken;
+  if (Number.isSafeInteger(token) && token >= 0x06000001 && token <= 0x06ffffff) {
+    return cilTokenText(token);
+  }
+  return `0x06${(bodyIndex + 1).toString(16).padStart(6, '0')}`;
 }

@@ -1,3 +1,4 @@
+import { fail, assertAllowedKeys, object, array, nonEmpty, nonNegativeInteger } from '../../core/validation.js';
 import { deepFreeze, jsonSafe, stableStringify } from '../../core/identity/index.js';
 import { createOriginSet } from '../../core/identity/origin.js';
 
@@ -103,7 +104,6 @@ export const VM_UNKNOWN_CATEGORIES = Object.freeze([
   'other',
 ]);
 
-
 export const VM_COMPARE_PREDICATES = Object.freeze(['eq', 'ne', 'lt', 'gt', 'le', 'ge']);
 export const VM_ORDERED_COMPARE_PREDICATES = Object.freeze(['lt', 'gt', 'le', 'ge']);
 export const VM_COMPARE_SIGNEDNESS = Object.freeze(['signed', 'unsigned']);
@@ -140,21 +140,6 @@ const SETS = Object.freeze({
   unknownCategories: new Set(VM_UNKNOWN_CATEGORIES),
 });
 
-function fail(code) { throw new TypeError(code); }
-function object(value, code) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) fail(code);
-  return value;
-}
-function array(value, code) {
-  if (!Array.isArray(value)) fail(code);
-  return value;
-}
-function nonEmpty(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
-}
 function optionalString(value, code) {
   if (value == null || value === '') return null;
   if (typeof value !== 'string') fail(code);
@@ -225,13 +210,6 @@ function requireExactOperationSemantics(bundle, completeness) {
   if ((completeness === 'exact' || completeness === 'exact-with-intrinsic') && !hasOperationSemantics(bundle)) {
     fail('vm-effect-exact-semantics-required');
   }
-}
-function nonNegativeInteger(value, code) {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) fail(code);
-  return value;
-}
-function assertAllowedKeys(input, allowed, code) {
-  for (const key of Object.keys(input)) if (!allowed.has(key)) fail(`${code}:${key}`);
 }
 function validateUnknownCategories(value) {
   const categories = array(value, 'vm-effect-invalid-unknown-category');
