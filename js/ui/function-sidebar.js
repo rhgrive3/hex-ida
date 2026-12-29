@@ -10,6 +10,7 @@
  */
 import { h, uiButton, plainTextInput, VirtualList } from './primitives.js';
 import { rowHeightFor } from './dense-rows.js';
+import { inferredForRow, inferredText } from './inferred-name.js';
 import { functionCountLabel, getCanonicalCounts, onFunctionIndexChange } from './canonical-counts.js';
 
 const REFRESH_DELAY = 200;
@@ -40,6 +41,7 @@ export function addNameBreaks(node) {
  * }} options
  */
 export function createFunctionSidebar({ app, text, query, labelOf, currentFunction, open, isBusy, mount }) {
+  const profile = app.backend?.memoryProfile;
   const root = h('aside', 'ui-function-list');
   const head = h('div', 'ui-function-list-head');
   const search = h('input', 'ui-function-filter');
@@ -75,8 +77,17 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     collapse.title = label;
   };
 
-  const listRowHeight = () => body.classList.contains('show-method-names')
-    ? Math.max(68, rowHeightFor(4)) : rowHeightFor(4);
+  // REG-SIDEBAR-BLANK (tests/issue-bainary-L5-canonical-counts.test.mjs): opened
+  // right after the file, the list was an empty column for 1.6 s while the
+  // library index was built. The body always says what it is waiting for.
+  const showLoading = () => {
+    const hint = h('p', 'ui-hint', isBusy() ? text('関数を探しています…', 'Finding functions…') : text('関数を読み込んでいます…', 'Loading functions…'));
+    hint.setAttribute('role', 'status');
+    body.replaceChildren(hint);
+  };
+
+  const listRowHeight = () => body.classList.contains('show-method-names') ? Math.max(68, rowHeightFor(4))
+    : body.classList.contains('show-inferred-names') ? Math.max(42, rowHeightFor(4)) : rowHeightFor(4);
 
   const rowFor = (item) => {
     const address = BigInt(item.addr);
@@ -96,8 +107,14 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       }
       row.append(owner, selector);
     } else row.textContent = label;
+    const inferred = inferredForRow(app, item);
+    if (inferred) {
+      row.classList.add('has-inferred');
+      if (!method) row.replaceChildren(h('span', 'ui-fn-symbol', label));
+      row.append(h('span', 'ui-inferred-name', inferredText(inferred)));
+    }
     row.type = 'button';
-    row.title = `${label}\n0x${address.toString(16).toUpperCase()}`;
+    row.title = [label, inferred && inferredText(inferred), `0x${address.toString(16).toUpperCase()}`].filter(Boolean).join('\n');
     row.dataset.address = address.toString();
     if (/^(sub_|loc_|fun_)[0-9a-f]+$/i.test(label)) row.classList.add('is-unnamed');
     if (address === current) row.setAttribute('aria-current', 'true');
@@ -172,8 +189,9 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     clearTimeout(timer);
     timer = 0;
     if (destroyed) return;
-    if (!displayed || collapsed) { stale = true; return; }
+    if (!displayed || collapsed || app.backend?.uiSuspended) { stale = true; return; }
     stale = false;
+    if (!list) showLoading();
     controller?.abort('function-list-replaced');
     const own = controller = new AbortController();
     try {
@@ -192,30 +210,44 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       const visibleRows = Math.ceil(body.clientHeight / rowHeightFor(4));
       const methods = search.value.trim() && rows.slice(0, Math.max(1, visibleRows)).some(item => OBJC_METHOD.test(labelOf(item)));
       body.classList.toggle('show-method-names', Boolean(methods));
+      // REG-INFERRED-NAMES (tests/ui/inferred-names.browser.mjs): twenty rows
+      // read "推定 getCoinField_Ab…". Matches on an inferred name get a second line.
+      body.classList.toggle('show-inferred-names', Boolean(search.value.trim() && rows.some(item => item.inferred)));
       const rowHeight = listRowHeight();
       if (list && list.rowHeight !== rowHeight) { list.dispose(); list = null; }
       if (!rows.length) {
         list?.dispose();
         list = null;
-        body.replaceChildren(h('p', 'ui-hint', isBusy() ? text('関数を探しています…', 'Finding functions…') : text('該当する関数はありません', 'No matching functions')));
+        if (isBusy()) showLoading();
+        else body.replaceChildren(h('p', 'ui-hint', search.value.trim() ? text('該当する関数はありません', 'No matching functions')
+          : found?.hiddenCount > 0 ? text('ライブラリ以外の関数はありません', 'Only library functions were found')
+            : text('関数は見つかりませんでした', 'No functions were found')));
       } else {
         if (list) list.setItems(rows);
         else {
-          list = new VirtualList({ items: rows, rowHeight, dense: true, overscan: 12, renderRow: rowFor, ariaLabel: text('関数一覧', 'Functions') });
+          list = new VirtualList({ items: rows, rowHeight, dense: true, overscan: profile?.sidebarOverscan ?? 12, renderRow: rowFor, ariaLabel: text('関数一覧', 'Functions') });
           body.replaceChildren(list.root);
         }
         // Names arriving in the background must not throw the reader back to the top.
+        const restored = profile && sameQuery && scrollTop > 0;
         if (anchor) restoreAnchor(anchor);
+        else if (restored) { list.root.scrollTop = scrollTop; list.render(); }
+        scrollTop = 0;
         current = null;
-        markCurrent({ reveal: !anchor });
+        markCurrent({ reveal: !anchor && !restored });
       }
       showFoot(Number(found?.queryPage?.total ?? rows.length), Number(found?.hiddenCount || 0), found?.completeness === 'partial');
     } catch (error) {
-      if (own.signal.aborted || destroyed || error?.name === 'AbortError') return;
+      if (own.signal.aborted || destroyed || (list && error?.name === 'AbortError')) return;
       list?.dispose();
       list = null;
+      rows = [];
       foot.replaceChildren();
-      body.replaceChildren(h('p', 'ui-hint', text('関数一覧を表示できません', 'Could not list functions')));
+      // An abort that is not ours (the library index was replaced) leaves
+      // nothing on its way, so waiting text would never go away.
+      const failed = h('p', 'ui-hint', text('関数一覧を表示できません', 'Could not list functions'));
+      failed.setAttribute('role', 'alert');
+      body.replaceChildren(failed, uiButton(text('もう一度読み込む', 'Try again'), { cls: 'ui-secondary-action', onClick: () => void refresh() }));
     }
   }
 
@@ -225,7 +257,11 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     // Discovery reports new functions many times a second; a list of a hundred
     // thousand must not spend that time rebuilding itself. The pause follows
     // the number of functions, not a measured time (G-CLOCK).
-    const pause = Math.max(REFRESH_DELAY, Math.ceil(Number(app.symbols?.funcs?.length || 0) / 100));
+    // REG-SIDEBAR-FIRST-HIT: on first open the filter can already be
+    // present when 153,492 starts arrive. Don't add another 1.5 s while
+    // the reader has no result. Coalesce subsequent notifications above.
+    const pause = !rows.length && search.value.trim() ? TYPING_DELAY
+      : Math.max(REFRESH_DELAY, Math.ceil(Number(app.symbols?.funcs?.length || 0) / 100));
     timer = setTimeout(() => void refresh(), pause); // clock-ok: paces redraws of the list (UI only)
   };
 
@@ -285,6 +321,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
 
   root.classList.toggle('is-collapsed', collapsed);
   setLabels();
+  showLoading();
   const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
     const now = root.offsetWidth > 0;
     if (now === displayed) return;
@@ -292,6 +329,29 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     if (displayed && stale) void refresh();
   }) : null;
   observer?.observe(root);
+
+  const releaseRows = () => {
+    if (!profile) return;
+    clearTimeout(timer);
+    timer = 0;
+    controller?.abort('function-list-hidden');
+    if (list) scrollTop = list.root.scrollTop;
+    list?.dispose();
+    list = null;
+    rows = [];
+    current = null;
+    body.replaceChildren();
+    stale = true;
+  };
+  const resume = () => {
+    if (mounted && displayed && stale && !destroyed && !document.hidden) void refresh();
+  };
+  const visibility = () => document.hidden ? releaseRows() : resume();
+  if (profile) {
+    document.addEventListener('visibilitychange', visibility);
+    window.addEventListener('pagehide', releaseRows);
+    window.addEventListener('pageshow', resume);
+  }
 
   const onUiResumeChanged = () => {
     if (destroyed) return;
@@ -314,11 +374,13 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
         mount(root);
         if (list) { list.root.scrollTop = scrollTop; list.render(); }
       } else if (!visible && mounted) {
-        scrollTop = list?.root.scrollTop || 0;
+        scrollTop = list?.root.scrollTop ?? scrollTop;
+        releaseRows();
         root.remove();
       }
       mounted = visible;
       if (!visible) return;
+      if (profile && !list && stale) resume();
       if (list && list.rowHeight !== listRowHeight()) invalidate();
       markCurrent();
     },
@@ -337,13 +399,14 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       search.value = '';
       showLibraries = app.uiResume?.explorerHideLibrary === false;
       delete body.dataset.query;
-      body.replaceChildren();
+      showLoading();
       foot.replaceChildren();
       invalidate();
     },
     refreshLanguage() {
       setLabels();
       list?.root.setAttribute('aria-label', text('関数一覧', 'Functions'));
+      if (!list) showLoading();
       invalidate();
     },
     destroy() {
@@ -352,6 +415,11 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       controller?.abort('function-list-destroyed');
       if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
         document.removeEventListener('hex:ui-resume-changed', onUiResumeChanged);
+      }
+      if (profile) {
+        document.removeEventListener('visibilitychange', visibility);
+        window.removeEventListener('pagehide', releaseRows);
+        window.removeEventListener('pageshow', resume);
       }
       unsubscribeIndex?.();
       observer?.disconnect();

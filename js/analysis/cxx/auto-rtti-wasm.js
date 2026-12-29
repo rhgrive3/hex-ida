@@ -526,6 +526,21 @@ function decodeNames(rows) {
   });
 }
 
+// One spelling for a manual tool. Null when the engine is not loaded, so that
+// tool keeps its own reader (REG-RTTI-CLOSURE-NAME).
+export function closureName(mangled) {
+  const input=new Uint8Array(257);
+  if(mangled.length>256) return null;
+  encoder.encodeInto(mangled,input);
+  const row={input,info:null};
+  try { decodeNames([row]); } catch (error) {
+    if(error?.code!=='AUTO_WASM_REQUIRED') throw error;
+    return null;
+  }
+  return row.info && {className:row.info.className,shortClassName:row.info.shortClassName,
+    namespacePath:row.info.namespacePath};
+}
+
 function decodeTypes(rows,regions,context) {
   const {image,lo,hi,format,pac,stride,fast}=context;
   const n=rows.length;

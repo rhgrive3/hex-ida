@@ -106,6 +106,14 @@ test('REG-TIME-SUBJECT: only a question about time itself expects a countdown', 
     // REG-TIME-ELAPSED: what is left of the play time does run out.
     'プレイ時間制限', '残りプレイ時間', 'プレイ時間切れ', 'プレイ時間を止める', 'play time left', 'play time limit',
     'remaining play time', 'stop play time']) assert.ok(counts(q), q);
+  // REG-EARLY-END-PHRASE: ways to say the same thing. The first two found nothing.
+  for (const q of ['即座に終了する関数', 'すぐ終わる処理', 'すぐに終了する', '即時終了', '直ちに終わらせる', '瞬時に終わる', '一瞬で終わらせる関数',
+    '強制的に終了させる処理', 'ゲームを即座に終了する', 'すぐにバトルを終わらせる', '試合をすぐ終わらせるコード', 'ステージを一瞬でクリアする',
+    'すぐに勝利する', '戦闘にすぐ勝つ', '即座に終わらせる場所はどこ', '今すぐ終える', 'instantly end the game', 'end the battle immediately',
+    'function that ends the match instantly', 'finish the stage right away', 'instantly finishes', 'win instantly']) assert.ok(counts(q), q);
+  for (const q of ['アプリを即座に終了する', 'セッションをすぐ終了する', '通信を強制的に終了する', 'スレッドをすぐに終わらせる', '終了する関数', '終わる処理',
+    'すぐに保存する', '即座に反映する', '即座にコインを増やす', 'end the session immediately', 'function that ends the process instantly', 'immediately close',
+    'force end of file', '即死', 'すぐにログインする', '広告をすぐに終了する']) assert.ok(!counts(q), q);
   for (const q of ['コイン', 'スコア', 'アプリ終了', '体力', 'finish', 'timeline', 'setTimeZone:', '"time limit"',
     // Another subject that merely has a time or a timer.
     'injection time', 'current time', 'event time', 'dispatch timer', 'user engagement timer', 'timeout callback',

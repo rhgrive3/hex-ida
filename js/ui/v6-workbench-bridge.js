@@ -346,9 +346,11 @@ export function formatStagedAutoAnalysisStatus(stateOrStaged, { lang = null } = 
       const completed = Number(names.completed || 0);
       const total = Number(names.total || 0);
       if (total > 0) {
+        // REG-COUNT-GROWING: the call graph adds functions after this stage.
+        const growing = staged.stages.callgraph?.status !== AUTO_ANALYSIS_STATUS.DONE;
         text = choose(
-          `名前 ${formatNumberEn(completed)} / ${formatNumberEn(total)}`,
-          `Names ${formatNumberEn(completed)} / ${formatNumberEn(total)}`,
+          `名前 ${formatNumberEn(completed)} / ${formatNumberEn(total)}${growing ? '（増加中）' : ''}`,
+          `Names ${formatNumberEn(completed)} / ${formatNumberEn(total)}${growing ? ' (still growing)' : ''}`,
         );
       } else {
         text = choose('名前を復元中…', 'Recovering names…');
@@ -1577,6 +1579,11 @@ export class V6Workbench {
     return this._wasmIndex?.cocitationClusters ?? this._wasmAnalysis?.cocitationClusters ?? null;
   }
 
+  /** The whole set of inferred names; a new object when the analysis changes. */
+  getSemanticNames() {
+    return this._wasmIndex?.semanticNames ?? null;
+  }
+
   getSemanticName(va) {
     const idx = this._wasmIndex;
     if (!idx || va == null) return null;
@@ -2087,7 +2094,25 @@ export class V6Workbench {
       persistedType,
       pinned: resolvedPinned,
     });
-    return this._mountPopover('type-edit', renderTypeEditPopover, this.typeEditController, options);
+    const noteSource = this.app?.notes;
+    const sourceGen = this.app?.backend?.gen;
+    const sourceSlice = this.app?.store?.get?.('sliceIndex');
+    let needsPinReceipt = false;
+    return this._mountPopover('type-edit', renderTypeEditPopover, this.typeEditController, {
+      ...options,
+      canApply: () => this.app?.notes === noteSource && this.app?.backend?.gen === sourceGen
+        && this.app?.store?.get?.('sliceIndex') === sourceSlice,
+      confirmSave: this.app?.workspace?.confirmEditSave
+        ? async (tx) => {
+          const workspaceReceipt = this.app.workspace.confirmEditSave();
+          needsPinReceipt ||= tx?.beforePinned !== tx?.afterPinned;
+          const pinReceipt = needsPinReceipt ? this.sessionPersistence?.flush() : null;
+          const [saved, pin] = await Promise.all([workspaceReceipt, pinReceipt]);
+          if (pin?.ok) needsPinReceipt = false;
+          return saved === 'saved' && needsPinReceipt ? 'failed' : saved;
+        }
+        : null,
+    });
   }
 
   /** @param {any} [target] @param {any} [options] */

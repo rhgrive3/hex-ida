@@ -205,6 +205,10 @@ if (!pw) {
       }
 
       await check(`${name}: REG-UI-DESIGN-WELCOME: title and both actions are visible at once`, async () => {
+        // REG-UI-CHROME-CONTEXT: keep the empty file label once, even on a phone without a sidebar.
+        const placeholder = name === 'desktop' ? '#tb-name' : '.nt-title-name';
+        assert.equal(await page.locator(placeholder).innerText(), 'ファイル未選択');
+        if (name === 'desktop') assert.equal(await page.locator('.nt-title-name').innerText(), '');
         const boxes = await page.evaluate(() => {
           const top = Math.max(...[...document.querySelectorAll('.ui-context-bar, #toolbar, header')].map((n) => n.getBoundingClientRect()).filter((r) => r.top < 120 && r.height < 120).map((r) => r.bottom), 0);
           return ['.empty-title', '.empty .btn-primary', '.empty .btn-secondary'].map((s) => {
@@ -285,6 +289,31 @@ if (!pw) {
       await page.evaluate(() => window.__app.openSample());
       await page.waitForFunction(() => !!window.__app.store.get('fileInfo'));
       const fn = await page.evaluate(async () => { const a = window.__app; await a.symbolsReady; await a.ensureFunctions(a.codeRegion()); return a.symbols.functionList(a.codeRegion(), 20).find((f) => /sum_to/.test(f.name)).addr.toString(); });
+
+      if (name === 'desktop') await check('REG-UI-CHROME-CONTEXT: labels and import conditions', async () => {
+        await go('/help');
+        const keys = page.locator('.ui-shortcuts dt');
+        assert.ok((await keys.allTextContents()).includes('アセンブリ / 疑似C 切替'));
+        await go('/learn');
+        assert.equal(await page.locator('.nt-text-title strong').innerText(), 'CPU の基本');
+        await go('/advanced');
+        const advanced = page.locator('[data-screen="advanced"]');
+        assert.ok(await advanced.getByText('変更点（.json）', { exact: true }).isVisible());
+        assert.ok(await advanced.getByText('現在の変更点をファイルの内容で置き換えます。').isVisible());
+        assert.ok(await advanced.getByText('同じバイナリを開いている場合のみ復元できます。').isVisible());
+      });
+
+      await check(`${name}: REG-UI-CHROME-CONTEXT: address stays in the jump control`, async () => {
+        await go('/code/' + fn);
+        await page.locator('.nt-title-name').filter({ hasText: '_sum_to' }).waitFor();
+        if (name === 'desktop') {
+          assert.equal(await page.locator('.nt-title-sub').innerText(), '');
+          assert.equal(BigInt(await page.locator('#addr-cur').innerText()), BigInt(fn));
+          assert.ok(await page.locator('.addr-fn').isVisible());
+        } else {
+          assert.equal(await page.locator('.nt-title-sub').innerText(), 'アセンブリ');
+        }
+      });
 
       await check(`${name}: REG-HEX-WORDS: one line groups editable words and keeps the selected address`, async () => {
         await go('/code/' + fn);

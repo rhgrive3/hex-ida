@@ -132,16 +132,25 @@ const source = async (path) => readFile(new URL(`../${path}`, import.meta.url), 
   assert.match(exprSource, /indexShift:/);                                     // #309/#310
   assert.match(exprSource, /const variableShift/);                             // #311
 
-  const report = await source('js/report.js');
+  const report = await source('js/report-legacy.js');
   assert.match(report, /independentEvidenceGroups/);                           // #313
 
-  const worker = await source('js/worker.js');
+  const worker = await source('js/worker-legacy.js');
   assert.match(worker, /function-start-cap-reached/);                          // #314
   assert.match(worker, /complete: !capped/);
 
   const plugins = await source('js/plugins.js');
   assert.match(plugins, /res\.body\.getReader/);                               // #315
-  assert.match(plugins, /this\.plugins = before/);                             // #316
+  const { PluginHost } = await import('../js/plugins.js');
+  const host = new PluginHost({});
+  await host.ready;
+  const plugin = { id:'p', installationId:'i' };
+  host.plugins.push(plugin);
+  host.installations.set('i',plugin);
+  host.save = () => ({ ok:false, error:'quota' });
+  assert.equal(host.remove('p').persistenceError,true);
+  assert.deepEqual(host.plugins,[plugin]);
+  assert.equal(host.installations.get('i'),plugin);                             // #316
 
   const arm64 = await source('js/arm64.js');
   assert.match(arm64, /writebackDisp/);                                        // #317
@@ -152,33 +161,53 @@ const source = async (path) => readFile(new URL(`../${path}`, import.meta.url), 
   assert.match(linkage, /declaredSize \?\? r\.size/);                         // #319
 
   const dataflow = await source('js/dataflow-semantic.js');
-  assert.match(dataflow, /PROPERTY_HELPER_ABI/);                               // #323
-  assert.match(dataflow, /getProperty: Object\.freeze\(\{ kind: 'read', offsetReg: 'x2', valueReg: 'x0' \}\)/);
-  assert.match(dataflow, /setProperty: Object\.freeze\(\{ kind: 'write', offsetReg: 'x2', valueReg: 'x3' \}\)/);
-  assert.match(dataflow, /register: abi\.valueReg/);
+  // #323: helper contracts are shared by the dataflow and runtime adapters.
+  const { PROPERTY_HELPER_ABI, lookupPropertyHelper } = await import('../js/analysis/objc-runtime-helpers.js');
+  for (const [key,kind,reg] of [['getProperty','read','x0'],['setProperty','write','x3']]) {
+    const abi = lookupPropertyHelper('objc_' + key);
+    assert.equal(abi, PROPERTY_HELPER_ABI[key]);
+    assert.ok(Object.isFrozen(abi));
+    assert.deepEqual([abi.kind,abi.offsetReg,abi.valueReg],[kind,'x2',reg]);
+  }
+  assert.match(dataflow,/makeHelperUpdate\(inst, name, abi\.kind, location, abi\.valueReg\)/);
+  assert.match(dataflow,/register: valueReg,/);
 
-  const emu = await source('js/emu.js');
+  const emu = await source('js/emu-base.js');
   assert.match(emu, /type:'call'.*target.*indirect/s);                         // #325
 
-  const features = await source('js/features.js');
-  assert.match(features, /item\.score > list\[list\.length - 1\]\.score/);    // #328
+  // #328: retain the strongest result even when it arrives after the cap.
+  const { groupByFeature } = await import('../js/features.js');
+  const rows = [{text:'score',addr:1n},{text:'Your highest score',addr:2n}];
+  for (const ordered of [rows,rows.slice().reverse()]) {
+    const ranking = groupByFeature(ordered,1).find(group=>group.id==='ranking');
+    assert.deepEqual(ranking.items.map(item=>item.addr),[2n]);
+  }
 
-  const graph = await source('js/graphview.js');
+  const graph = await source('js/graphview-base.js');
   assert.match(graph, /const backEdges = new Set/);                            // #329
   assert.doesNotMatch(graph, /ti <= b\.index/);
   assert.match(graph, /suppressClick/);                                        // #330
 
-  const tools = await source('js/tools.js');
+  const tools = await source('js/tools-base.js');
   assert.match(tools, /f\.size > MAX_PLUGIN_SOURCE_BYTES/);                    // #331
   assert.match(tools, /parseDebuggerArgument/);                                // #332
   assert.doesNotMatch(tools, /catch \{ return 0n; \}/);
 
+  // #333: prefix clustering alone provides only weak evidence. Ranking
+  // discounts these hits and the automatic map receives the cluster flag.
+  const { learnVendors, vendorOf } = await import('../js/vendors.js');
+  const names = Array.from({length:10},(_,i)=>'MYBattleManager'+i);
+  const cluster = vendorOf(names[0],learnVendors(names));
+  assert.equal(cluster.via,'cluster');
+  assert.equal(cluster.confidence,'low');
   const vendors = await source('js/vendors.js');
-  assert.match(vendors, /vendor\.via === 'cluster'/);                          // #333
+  assert.match(vendors, /via: 'cluster', prefix: p,\s*classes: n, confidence: 'low'/);
+  assert.match(await source('js/analysis/auto-map-wasm.js'), /vendor\.via === 'cluster' \? 2 : 0/);                          // #333
 
   const rank = await source('js/rank.js');
   assert.match(rank, /matches\.sort\(/);                                      // #334
-  assert.match(rank, /matches\.slice\(0, 400\)/);
+  assert.match(rank, /vendor\.confidence === 'low' \? POINTS\[REASON\.VENDOR\] \* 0\.45/);
+  assert.match(rank, /matches\.sort\(compareNameMatch\)[^]*?newMatchCount < 400[^]*?newMatchCount\+\+;[^]*?name-matches-capped/);
 
   const viewer = await source('js/viewer.js');
   const actions = await source('js/ai/interaction/actions.js');
@@ -189,14 +218,14 @@ const source = async (path) => readFile(new URL(`../${path}`, import.meta.url), 
   assert.doesNotMatch(normalize, /n >= 0\.95\) return STATUS\.VERIFIED/);       // #336
   assert.match(normalize, /unresolvedEvidenceIds/);                            // #337
 
-  const elf = await source('js/binary/elf.js');
+  const elf = await source('js/binary/elf-core-original.js');
   assert.match(elf, /ph\.filesz > ph\.memsz/);                                // #338
 
   const pe = await source('js/binary/pe-loader.js');
   assert.match(pe, /derivedFunction/);                                         // #339
   assert.match(pe, /confidence: 0\.55/);
 
-  const macho = await source('js/binary/macho.js');
+  const macho = await source('js/binary/macho-core.js');
   assert.match(macho, /validateSectionRange/);                                 // #340
   assert.match(macho, /invalid LC_FUNCTION_STARTS entry/);                     // #341
 
@@ -204,7 +233,7 @@ const source = async (path) => readFile(new URL(`../${path}`, import.meta.url), 
   assert.match(rules, /isConst\(n\.right, 0\) && isPure\(n\.left\)/);          // #345
 
   const pipeline = await source('js/decompiler/pipeline-core.js');
-  assert.match(pipeline, /expression: access, text: printExpression\(access\)/); // #348
+  assert.match(pipeline, /expression: access, text: printExpression\(access, 0, exprPrintOpts\(state, \{ indexBaseIsPointer \}\)\)/); // #348
 }
 
 console.log('issues #300-#349 regression suite: ok');

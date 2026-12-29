@@ -398,8 +398,13 @@ test('R4-T3-01: repeated in-place pseudocode refreshes do not leak document capt
 
     // Trigger 3 in-place re-renders on the same pseudocode route without navigating away
     for (let i = 0; i < 3; i++) {
-      doc.dispatchEvent({ type: 'hex:symbol-renamed' });
-      await new Promise((r) => setTimeout(r, 20));
+      // R4-T3-01: only renames with an address enter the debounced queue.
+      // Drain each change separately so all three replacement views mount.
+      doc.dispatchEvent({ type: 'hex:symbol-renamed', detail: { addr: 0x1000n } });
+      assert.ok(app._livePropagation.flush());
+      await new Promise((r) => setImmediate(r));
+      assert.equal(decompileCalls, i + 2);
+      assert.equal(doc.countListeners('pointerdown', true), baselineCaptureCount + 1);
     }
     assert.equal(decompileCalls, 4);
     assert.equal(

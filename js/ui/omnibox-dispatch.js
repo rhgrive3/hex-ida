@@ -476,6 +476,10 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
 
   const fnHits = [];
   const extHits = [];
+  // REG-INFERRED-NAMES (tests/ui/inferred-names.test.mjs): "coin" is in about
+  // 100 inferred names of bainary-test and in 60 texts. Counted as functions,
+  // they hid the texts, so an inferred name is a hit of its own, after others.
+  const inferredHits = [];
   if (hasFile && typeof deps.matchingFunctionItems === 'function') {
     const fns = await deps.matchingFunctionItems(app, raw, { limit: 1000, signal });
     if (signal?.aborted) return { items: [], autoSelectFirst: false, intent, syncHandled: false };
@@ -485,6 +489,10 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
       const item = Array.isArray(fns) ? fns[i] : fns.itemAt?.(i);
       if (item?.addr != null) {
         const name = item.name || deps.functionName?.(app, item.addr) || String(item.addr);
+        if (item.inferred) {
+          inferredHits.push({ kind: 'function', badge: '', title: name, note: (ja ? '推定 ' : 'Inferred ') + item.inferred, addr: item.addr });
+          continue;
+        }
         rawFns.push({ name, addr: item.addr, score: scoreSearchMatch(name, raw) });
       }
     }
@@ -589,7 +597,7 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
       if (fnHits.length === 1 || ((top.score || 0) >= 200 && (top.score || 0) > nextScore)) {
         pushAddrItem(top);
       }
-    }
+    } else if (!hasAnyHit && inferredHits.length === 1) pushAddrItem(inferredHits[0]);
     if (nonAscii) {
       if (!hasAnyHit && stringsIncomplete) {
         // The string index has not reached the end of the file yet, so a miss
@@ -634,7 +642,7 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
         ? 'data'
         : (extHits.length > 0 && fnHits.length === 0)
           ? 'external'
-          : (fnHits.length === 0 && (stringHits.length > 0 || stringsIncomplete) ? 'strings' : 'functions');
+          : (fnHits.length === 0 && (stringHits.length > 0 || (stringsIncomplete && !inferredHits.length)) ? 'strings' : 'functions');
       out.push({
         kind: 'search-all',
         badge: '⌕',
@@ -670,6 +678,10 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
     if (out.length >= 10) break;
     pushAddrItem(d);
   }
+  for (const fn of inferredHits.slice(0, 4)) {
+    if (out.length >= 10) break;
+    pushAddrItem(fn);
+  }
   // Show the matching strings themselves, not only a "search all" row, so a
   // word that is only in a string (an error message, a key name) can be
   // picked straight from the list. Strings in sections that are not loaded
@@ -698,6 +710,11 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
     }
   }
 
+  // REG-COCOS-ENTRY (tests/ui/cocos-entry.test.mjs): the screen of the engine
+  // that the word names, below the row that Enter opens.
+  const engine = hasFile ? deps.engineEntry?.(app, raw) : null;
+  if (engine) out.splice(Math.min(1, out.length), 0, { kind: 'panel', badge: '', title: engine.title, note: engine.subtitle, open: engine.open });
+
   // Display-only matches must not displace existing results or win duplicate IDs.
   for (const bm of paddedBookmarkHits) {
     if (out.length >= 10) break;
@@ -723,6 +740,10 @@ export function dispatchOmniboxItem(item, ctx) {
   switch (item.kind) {
     case 'command':
       return Boolean(ctx.runCommand?.({ kind: 'command', command: item.command, value: item.command }));
+    case 'panel':
+      if (typeof item.open !== 'function') return false;
+      item.open();
+      return true;
     case 'unknown-command':
       ctx.toast?.(ja ? `不明なコマンドです: >${item.value}` : `Unknown command: >${item.value}`);
       return true;
@@ -780,6 +801,8 @@ export function dispatchOmniboxItem(item, ctx) {
         if (typeof router?.navigate === 'function') router.navigate('/code/' + addr.toString());
         return true;
       }
+      // App.goToAddress owns failure feedback (including unmapped ranges).
+      if (typeof app?.goToAddress === 'function') return false;
       ctx.toast?.(ja ? `範囲外のアドレスです: 0x${addr.toString(16).toUpperCase()}` : `Address out of range: 0x${addr.toString(16).toUpperCase()}`);
       return false;
     }

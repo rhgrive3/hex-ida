@@ -1,0 +1,258 @@
+/*
+ * A reload must bring back the same screen and the finished analysis of the
+ * same file, slice and app version, and never those of another.
+ *
+ * REG-RELOAD-SCREEN, REG-RELOAD-REPORT, REG-RELOAD-STAGES, REG-RELOAD-CLASSES.
+ * The whole path in a browser: tests/ui/reload-resume.browser.mjs.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { installSheetDom } from './helpers/sheet-dom.mjs';
+import { AnalysisResumeStore, overviewInputKey, storableOverview } from '../js/cache/analysis-resume.js';
+import { installAutoReportIdentityBoundary, adoptRestoredReport } from '../js/analysis/auto-report-identity.js';
+import { createScreenRestore, readScreenNote, captureScreenNote } from '../js/ui/screen-restore.js';
+import { App } from '../js/app.js';
+
+installSheetDom();
+
+const BINARY = 'bin_sha256_' + 'a'.repeat(64);
+const OTHER = 'bin_sha256_' + 'b'.repeat(64);
+
+function memoryStore(records, analysisIdentity = 'version-1') {
+  const store = new AnalysisResumeStore({ indexedDB:null, storage:null, analysisIdentity });
+  store.get = async (key) => (records.has(key) ? structuredClone(records.get(key)) : null);
+  store.put = async (key, value) => { records.set(key, structuredClone(value)); return true; };
+  store.deleteKey = async (key) => records.delete(key);
+  return store;
+}
+
+function analysedApp({ snapshotId = 'snap-before', names = [], patches = [] } = {}) {
+  const state = { sliceIndex:0, architecture:'arm64', fileInfo:{ name:'game' } };
+  const app = {
+    names, patchList:patches, snapshotId,
+    backend:{ gen:1, binaryId:BINARY },
+    store:{ get:(key) => state[key], state },
+    symbols:{ gen:3, functionCount:174698, functionTopologyRevision:0, addrs:{ length:65671 } },
+    program:{ callCount:847541, refCount:385667, completeness:{ complete:true } },
+    stringIndex:Object.assign([{ text:'score' }], { complete:true }),
+    notes:{ nameEntries:() => app.names },
+    patches:{ list:() => app.patchList },
+    analysisQueries:{ snapshot:async () => ({ snapshotId:app.snapshotId }) },
+  };
+  return installAutoReportIdentityBoundary(app);
+}
+
+function finishReport(app) {
+  app.autoReport = {
+    key:'text', snapshotId:app.snapshotId,
+    report:{ goals:[{ id:'score', verdict:'likely' }], notes:[], stats:{ functions:174698 }, wasmAnalysis:{ virtualTree:{ getChildren() {} } } },
+  };
+  return app;
+}
+
+test('REG-RELOAD-REPORT: a finished report is stored without its live part, for this binary, slice and version only', async () => {
+  const before = finishReport(analysedApp());
+  const overview = storableOverview(before);
+  assert.equal(overview.report.wasmAnalysis, undefined);
+  assert.equal(overview.originSnapshotId, 'snap-before');
+  const records = new Map();
+  assert.equal(await memoryStore(records).saveOverview(BINARY, 0, overview), true);
+  assert.equal((await memoryStore(records).loadOverview(BINARY, 0)).report.goals[0].verdict, 'likely');
+  assert.equal(await memoryStore(records).loadOverview(BINARY, 1), null, 'another slice');
+  assert.equal(await memoryStore(records).loadOverview(OTHER, 0), null, 'another file');
+  assert.equal(await memoryStore(records, 'version-2').loadOverview(BINARY, 0), null, 'another app version');
+
+  const cancelled = finishReport(analysedApp());
+  cancelled.autoReport.report.notes.push('cancelled');
+  assert.equal(storableOverview(cancelled), null, 'a cancelled run is not a result');
+  const imported = analysedApp();
+  imported.autoReport = { report:{ confirmed:[], notes:['restored-project'] }, key:'text' };
+  assert.equal(storableOverview(imported), null, 'an imported project has no automatic report');
+});
+
+test('REG-RELOAD-REPORT: the stored report becomes current only with the same inputs, and stops being so when they change', async () => {
+  const stored = structuredClone(storableOverview(finishReport(analysedApp())));
+
+  // Generations, serials and the second scan's reference total differ after a reload.
+  const after = analysedApp({ snapshotId:'snap-after' });
+  after.symbols.gen = 5;
+  after.program.refCount = 385803;
+  assert.equal(await adoptRestoredReport(after, stored, overviewInputKey), true);
+  assert.equal(after.autoReport.snapshotId, 'snap-after');
+  assert.equal(after.autoReport.report.snapshotId, 'snap-after');
+  assert.equal(after.autoReport.report.originSnapshotId, 'snap-before');
+  assert.equal(after.autoReport.fromStorage, true);
+
+  // Reading the classes again moves the snapshot, not the inputs.
+  const first = after.autoReport.report;
+  first.wasmAnalysis = { marker:1 };
+  after.snapshotId = 'snap-later';
+  await after.analysisQueries.snapshot();
+  assert.equal(after.autoReport.snapshotId, 'snap-later');
+  assert.equal(after.autoReport.report.wasmAnalysis.marker, 1);
+  assert.notEqual(after.autoReport.report, first, 'claims are bound to one report object per snapshot');
+
+  // One renamed function is another input.
+  after.names = [{ addr:0x1000n, name:'player_score' }];
+  after.snapshotId = 'snap-renamed';
+  await after.analysisQueries.snapshot();
+  assert.equal(after.autoReport, null);
+
+  for (const [reason, change] of [
+    ['a rename', (app) => { app.names = [{ addr:0x1000n, name:'x' }]; }],
+    ['a patch', (app) => { app.patchList = [{ offset:4n, after:[0x1f, 0x20, 0x03, 0xd5] }]; }],
+    ['a different function list', (app) => { app.symbols.functionCount = 153492; }],
+  ]) {
+    const app = analysedApp({ snapshotId:'snap-after' });
+    change(app);
+    assert.equal(await adoptRestoredReport(app, stored, overviewInputKey), false, reason);
+    assert.equal(app.autoReport, null, reason);
+  }
+
+  // A report computed meanwhile is newer and stays.
+  const busy = finishReport(analysedApp({ snapshotId:'snap-after' }));
+  assert.equal(await adoptRestoredReport(busy, stored, overviewInputKey), false);
+  assert.equal(busy.autoReport.fromStorage, undefined);
+});
+
+test('REG-RELOAD-STAGES: a finished stage counts only when its data came back from the same app version', async () => {
+  const done = { completed:true };
+  const cache = (analysisIdentity) => ({
+    version:2, analysisIdentity, stages:{ names:done, strings:done, callgraph:{ completed:true, autoWasm:true }, goals:done },
+    recoveredNamesSummary:{ entries:[] }, goalCandidatesSummary:[{ vaHex:'0x1000', name:'main' }],
+  });
+  const restore = async ({ saved = 'version-1', restored = true, program = { __hexAutoWasm:true }, strings = [] } = {}) => {
+    let applied = null;
+    const app = Object.assign(Object.create(App.prototype), {
+      backend:{ gen:4 }, store:{ get:(key) => ({ sliceIndex:0, fileInfo:{} })[key], set() {} },
+      deltaSession:{ load:async () => ({ delta:{}, resume:{ stagedAutoAnalysis:cache(saved) } }), isSaveBlocked:() => false },
+      analysisResume:{ analysisIdentity:'version-1' }, symbols:{ functionCount:9 }, program, stringIndex:strings,
+      _analysisRestore:{ epoch:4, sliceIndex:0, restored }, _deltaReadyEpoch:-1,
+      _currentDeltaKey:() => 'key', _isEphemeralMode:() => false,
+      _applyDeltaRecord:(record) => { applied = record.resume.stagedAutoAnalysis; return true; },
+    });
+    await app.restoreDeltaSession(4, 0);
+    return Object.entries(applied.stages).filter(([, stage]) => stage.completed).map(([id]) => id);
+  };
+  assert.deepEqual(await restore(), ['names', 'strings', 'callgraph', 'goals']);
+  assert.deepEqual(await restore({ saved:'version-0' }), [], 'another app version');
+  assert.deepEqual(await restore({ saved:undefined, restored:false }), [], 'the analysis itself did not come back');
+  assert.deepEqual(await restore({ strings:null }), ['names', 'callgraph'], 'continue from the missing index');
+});
+
+test('REG-RELOAD-CLASSES: class information is "being read again" until it is there, has failed or was stopped', () => {
+  const app = Object.assign(Object.create(App.prototype), { staged:{ status:'done' } });
+  app.getAutoAnalysisState = () => ({ staged:app.staged });
+  assert.equal(app.classInfoPending(), false);
+  app.autoReport = { fromStorage:true, report:{} };
+  assert.equal(app.classInfoPending(), true);
+  app.staged = { status:'done', overviewFailed:true };
+  assert.equal(app.classInfoPending(), false);
+  app.staged = { status:'aborted' };
+  assert.equal(app.classInfoPending(), false);
+  app.staged = { status:'done' };
+  app.autoReport.report.wasmAnalysis = {};
+  assert.equal(app.classInfoPending(), false);
+});
+
+function reloadedPage({ path = '/explorer/classes?q=Layer', noteChange = {}, opened = {}, restored = true, chosenPath = null, hasNote = true } = {}) {
+  const values = new Map();
+  const storage = { getItem:(key) => values.get(key) ?? null, setItem:(key, value) => values.set(key, value), removeItem:(key) => values.delete(key) };
+  const file = { name:'game', size:46402912 };
+  const state = { fileInfo:null, fileLoading:false, sliceIndex:0 };
+  const app = {
+    backend:{ gen:1, binaryId:BINARY, file }, store:{ get:(key) => state[key], state },
+    analysisResume:{ analysisIdentity:'version-1' }, analysisResumeReady:Promise.resolve(true), startupRestoreReady:Promise.resolve(restored),
+  };
+  state.fileInfo = { name:'game' };
+  const note = { ...captureScreenNote(app, path, { kind:'class', name:'LayerView', type:'objc' }), ...noteChange };
+  if (hasNote) storage.setItem('hex-screen-v1', JSON.stringify(note));
+  // The page is loaded again: no file, but the address bar and history survive.
+  state.fileInfo = null;
+  const calls = [];
+  const router = {
+    current:{ fullPath:path }, locationPath:() => path,
+    navigate(target) { calls.push(['navigate', target]); router.current = { fullPath:target }; return true; },
+    _render(target, options) { calls.push(['render', target, options.restoredState]); return true; },
+    resetFileHistory(target) { calls.push(['reset', target]); router.current = { fullPath:target }; },
+  };
+  globalThis.history = { state:{ hexUi:true, viewState:{ routeScroll:400 } } };
+  const element = () => document.createElement('div');
+  const noteHost = Object.assign(element(), { after(node) { this.next = node; } });
+  const routeHost = element();
+  const restore = createScreenRestore(app, router, {
+    routeHost, noteHost, storage, text:(ja) => ja, resolvePath:(target) => target, currentSheet:() => null,
+    openSheet:(sheet) => calls.push(['sheet', sheet.name]), openPicker:() => calls.push(['picker']), onSettled() {},
+    didNavigate:() => chosenPath != null,
+  });
+  restore.begin();
+  const open = async () => {
+    state.fileInfo = { name:'game' };
+    Object.assign(app.backend, { gen:2, binaryId:BINARY, file }, opened);
+    if (opened.sliceIndex != null) state.sliceIndex = opened.sliceIndex;
+    const held = restore.fileOpened({});
+    const during = routeHost.textContent;
+    if (chosenPath) router.navigate(chosenPath);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return { held, during };
+  };
+  return { app, router, restore, calls, storage, state, banner:() => noteHost.next, open };
+}
+
+test('REG-RELOAD-SCREEN: the same file gets its screen, view and open class back without passing through /code', async () => {
+  const page = reloadedPage();
+  const { held, during } = await page.open();
+  assert.equal(held, true);
+  assert.match(during, /前回の画面を戻しています/);
+  assert.deepEqual(page.calls, [['render', '/explorer/classes?q=Layer', { routeScroll:400 }], ['sheet', 'LayerView']]);
+});
+
+test('REG-RELOAD-SCREEN: another file, slice or content never gets the saved screen', async () => {
+  const renamed = reloadedPage({ opened:{ file:{ name:'other', size:46402912 } } });
+  assert.equal((await renamed.open()).held, true, 'another name is routed to fresh Code immediately');
+  assert.deepEqual(renamed.calls, [['reset', '/code']]);
+  for (const opened of [{ binaryId:OTHER }, { binaryId:null }, { sliceIndex:1 }]) {
+    const page = reloadedPage({ opened });
+    await page.open();
+    assert.deepEqual(page.calls, [['reset', '/code']], JSON.stringify(opened));
+  }
+  const updated = reloadedPage({ noteChange:{ version:'version-0' } });
+  await updated.open();
+  assert.deepEqual(updated.calls[0], ['render', '/explorer/classes?q=Layer', null], 'the screen, not view details of another version');
+});
+
+test('REG-RELOAD-SCREEN: a different identity clears inherited history without undoing explicit navigation', async () => {
+  const page = reloadedPage({ opened:{ binaryId:OTHER }, chosenPath:'/code/200' });
+  await page.open();
+  assert.deepEqual(page.calls, [['navigate', '/code/200'], ['reset', '/code/200']]);
+});
+
+test('REG-RELOAD-SCREEN: opening the first binary without a note quarantines browser history', async () => {
+  const page = reloadedPage({ hasNote:false });
+  await page.open();
+  assert.deepEqual(page.calls, [['reset', '/code']]);
+});
+
+test('REG-RELOAD-SCREEN: when the browser cannot reopen the file it says which one to choose, and then restores', async () => {
+  const page = reloadedPage({ restored:false });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(page.banner().hidden, false);
+  assert.match(page.banner().textContent, /「game」をもう一度選んでください/);
+  page.banner().querySelector('button').click();
+  assert.deepEqual(page.calls.at(-1), ['picker']);
+  // A second reload before the file is chosen must still know the screen.
+  page.restore.save();
+  assert.equal(readScreenNote(page.storage).path, '/explorer/classes?q=Layer');
+  await page.open();
+  assert.equal(page.banner().hidden, true);
+  assert.deepEqual(page.calls.slice(-2), [['render', '/explorer/classes?q=Layer', { routeScroll:400 }], ['sheet', 'LayerView']]);
+});
+
+test('REG-RELOAD-SCREEN: a sample, a private tab and a file without an identity leave no note', () => {
+  const page = reloadedPage();
+  page.state.fileInfo = { name:'game' };
+  assert.ok(captureScreenNote(page.app, '/results'));
+  assert.equal(captureScreenNote({ ...page.app, sampleOpen:true }, '/results'), null);
+  assert.equal(captureScreenNote({ ...page.app, _isEphemeralMode:() => true }, '/results'), null);
+  assert.equal(captureScreenNote({ ...page.app, backend:{ gen:1, binaryId:null } }, '/results'), null);
+});

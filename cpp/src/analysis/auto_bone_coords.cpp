@@ -52,7 +52,7 @@ bool contains_exact_token(const B* s, U len, const char* needle, size_t nlen) {
   if (nlen == 0 || nlen > len) return false;
   for (U i = 0; i <= len - nlen; ++i) {
     if (!hex::graphics::equal_bytes(s + i, needle, nlen)) continue;
-    const bool left_ok = (i == 0) || !is_ident_char(s[i - 1]);
+    const bool left_ok = (i == 0) || !is_ident_char(s[i - 1]) || hex::graphics::after_escape(s, len, i);
     const bool right_ok = (i + nlen == len) || !is_ident_char(s[i + nlen]);
     if (left_ok && right_ok) return true;
   }
@@ -223,6 +223,32 @@ Match classify_bone_name(const B* s, U len) {
       has_tok(s, len, "get_rootBone") || has_tok(s, len, "get_bones")) {
     return {kEngineUnity, kKindSkeletonRef};
   }
+  // REG-3D-WORDS (auto_graphics_text.hpp): names of other engines. boneMatrices
+  // and GetBoneMatrix stay whole names (my_boneMatrices_v2 and GetBoneMatrixFoo
+  // in test_auto_bone_coords_native.cpp).
+  static constexpr hex::graphics::Phrase kPhrases[] = {
+      {"joint matrix", kKindBoneMatrix}, {"joint matrices", kKindBoneMatrix},
+      {"skin matrix", kKindBoneMatrix}, {"skin matrices", kKindBoneMatrix},
+      {"skinning matrix", kKindBoneMatrix}, {"skinning matrices", kKindBoneMatrix},
+      {"inverse bind", kKindBoneMatrix},
+      {"bone transform", kKindBoneTransform}, {"bone transforms", kKindBoneTransform},
+      {"bone position", kKindBoneTransform}, {"bone positions", kKindBoneTransform},
+      {"bone rotation", kKindBoneTransform}, {"bone rotations", kKindBoneTransform},
+      {"bone orientation", kKindBoneTransform}, {"bone offset", kKindBoneTransform},
+      {"bone pose", kKindBoneTransform}, {"bone override", kKindBoneTransform},
+      {"bone overrides", kKindBoneTransform}, {"skeleton pose", kKindBoneTransform},
+      {"bone weight", kKindSkinning}, {"bone weights", kKindSkinning},
+      {"skinned mesh", kKindSkinning}, {"hw skinning", kKindSkinning},
+      {"gpu skinning", kKindSkinning}, {"vertex skinning", kKindSkinning},
+      {"bone index", kKindSkeletonRef}, {"bone indices", kKindSkeletonRef},
+      {"bone name", kKindSkeletonRef}, {"bone count", kKindSkeletonRef},
+      {"bone node", kKindSkeletonRef}, {"bone scene", kKindSkeletonRef},
+      {"bone cache", kKindSkeletonRef}, {"find bone", kKindSkeletonRef},
+      {"skeletal animation", kKindSkeletonRef}, {"skeletal mesh", kKindSkeletonRef},
+      {"skeletal model", kKindSkeletonRef}, {"skeleton instance", kKindSkeletonRef},
+      {"parent skeleton", kKindSkeletonRef},
+  };
+  if (const U kind = hex::graphics::phrase_kind(s, len, kPhrases)) return {owner, kind};
   return {kEngineNone, kKindNone};
 }
 

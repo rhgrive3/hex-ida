@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import { promoteStackSlotsWasm } from '../js/decompiler/ida-frame-wasm-bridge.js';
 import { promoteStackSlots } from '../js/decompiler/ida-frame.js';
 
 function makeRecs(lines) {
@@ -13,6 +14,23 @@ function makeRecs(lines) {
     const kind = /^(?:uint|int|float|double|unsigned)\w*\s+\w+/.test(trimmed) ? 'decl' : 'stmt';
     return { code: trimmed, indent, kind, blank: !trimmed, removed: false, lits: [], cmt };
   });
+}
+
+// REG-FRAME-ALIASES: HexFrameInRec carries code and declaration flags,
+// but no // x29 metadata. Check the original renamed records in manual JS
+// and compare every promoted line with WASM before register renaming.
+function checkRenamedFrame(body, fp, lr) {
+  const names = new Map([['stack_ptr', 'sp'], [fp, 'x29'], [lr, 'x30']]);
+  const physical = code => code.replace(/\b\w+\b/g, name => names.get(name) ?? name);
+  const raw = makeRecs(body.map(r => '    '.repeat(r.indent) + physical(r.code)));
+  const native = promoteStackSlotsWasm(structuredClone(raw), 1);
+  assert.ok(native, 'WASM must promote the physical frame');
+  assert.deepEqual(promoteStackSlots(raw, 1), native);
+  assert.equal(promoteStackSlotsWasm(body, 1), null, 'do not guess renamed frame pointers without metadata');
+  const renamed = promoteStackSlots(body, 1, { _engine: 'js' });
+  assert.ok(renamed);
+  assert.deepEqual(renamed.map(r => physical(r.code)), native.map(r => r.code));
+  return renamed;
 }
 
 test('promotes __hex_state switch when case 0u carries tokenized comment placeholder (__hexlit0__)', () => {
@@ -116,7 +134,7 @@ test('promotes compound sp -= / += adjustments and paren-free ((uintptr_t)sp + C
     '    sp += 0x70;',
     '    return v1;',
   ]);
-  const res = promoteStackSlots(body, 1);
+  const res = checkRenamedFrame(body, 'v2', 'v3');
   assert.ok(res, 'should promote compound sp adjustments and renamed x29 frame pointer');
   const code = res.map((r) => r.code).join('\n');
   assert.doesNotMatch(code, /__hex_stack_frame|\bsp\b|stack_buf/);
@@ -139,7 +157,7 @@ test('promotes renamed stack_ptr and clean-view (stack_ptr + C) / (v2 - C) deref
     '    stack_ptr += 64;',
     '    return v6;',
   ]);
-  const res = promoteStackSlots(body, 1);
+  const res = checkRenamedFrame(body, 'v8', 'v9');
   assert.ok(res, 'should promote renamed stack_ptr with multi-decl // x29 frame pointer');
   const code = res.map((r) => r.code).join('\n');
   assert.doesNotMatch(code, /__hex_stack_frame|\bstack_ptr\b|stack_buf/);
@@ -198,7 +216,7 @@ test('recognizes renamed frame pointer declarations when rec.kind is stmt (strin
     '    v1 = *(uint32_t *)(v2 - 20) + *(uint32_t *)(stack_ptr + 44);',
     '    return v1;',
   ]).map((r) => ({ ...r, kind: 'stmt' }));
-  const res = promoteStackSlots(body, 1);
+  const res = checkRenamedFrame(body, 'v2', 'v3');
   assert.ok(res, 'should recognize string-line declarations with kind=stmt');
   const code = res.map((r) => r.code).join('\n');
   assert.doesNotMatch(code, /__hex_stack_frame|\bstack_ptr\b|stack_buf/);

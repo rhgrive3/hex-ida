@@ -1,5 +1,6 @@
 import { SymbolIndex } from '../symbols.js';
 import { ProgramIndex } from '../program.js';
+import { stableDigest } from '../core/identity/index.js';
 import { DEPLOYMENT_COMMIT } from '../userscript/deployment-identity.generated.js';
 
 const DB_NAME = 'hex-analysis-resume-v1';
@@ -8,6 +9,7 @@ const STORE = 'kv';
 const LAST_FILE_KEY = 'last-file';
 const LAST_FILE_META_KEY = 'last-file-meta';
 const SESSION_PREFIX = 'session:';
+const OVERVIEW_PREFIX = 'overview:';
 const SESSION_SCHEMA = 2;
 // REG-DEVICE-STRING-RESUME (tests/analysis-resume-persistence.test.mjs):
 // pre-filter indexes can return .dynstr's libc.so.6 or resume at the wrong
@@ -111,6 +113,49 @@ export function noProgramRegionsRead(scan) {
   return coverage?.regionCount === 0 && coverage.expectedRegionCount > 0;
 }
 
+function exhaustiveDiscovery(symbols) {
+  return symbols?.functionStartsComplete === true && symbols.functionDiscovery?.complete === true
+    && symbols.functionDiscovery.skippedLargeExactSeeds !== true
+    && !symbols.functionStartsCapped && !symbols.functionDiscovery.capped;
+}
+
+// PR #10239 (tests/x86-64-analysis-completion.test.mjs): a symbols-only
+// checkpoint can add a 501st function without replacing the old one-edge scan.
+// Keep the exact starts inside the scan so a later save cannot relabel it.
+// Keep an independent copy so even in-place changes to the symbol checkpoint
+// cannot silently change the evidence for this scan.
+function captureProgramScan(app) {
+  const scan = app?.programScan;
+  if (!scan) return null;
+  if (Object.hasOwn(scan, 'exhaustiveStarts')) return scan;
+  const current = !app.program || app.program.gen === app.symbols?.gen;
+  return { ...scan, exhaustiveStarts:current && exhaustiveDiscovery(app.symbols) ? app.symbols.funcs.slice() : null };
+}
+
+function matchesDiscovery(scan, symbols) {
+  const starts = scan.exhaustiveStarts;
+  return exhaustiveDiscovery(symbols) && starts instanceof BigUint64Array
+    && starts.length === symbols.funcs.length
+    && starts.every((address, i) => address === symbols.funcs[i]);
+}
+
+// REG-DISCOVERY-REFRESH (tests/x86-64-analysis-completion.test.mjs):
+// confirming existing starts can finish discovery without changing gen.
+export function hasStaleDiscoveryReason(program, symbols) {
+  const reasons = program?.completeness?.reasons;
+  return exhaustiveDiscovery(symbols) && Array.isArray(reasons) && reasons.includes('function-discovery-incomplete');
+}
+
+export function reusableProgramScan(scan, symbols) {
+  if (!scan || noProgramRegionsRead(scan)) return null;
+  if (!hasStaleDiscoveryReason(scan, symbols)) return scan;
+  const reasons = scan.completeness.reasons.filter(reason => reason !== 'function-discovery-incomplete');
+  // Only another scan can prove completion. If independent limits remain,
+  // retain the observed edges and remove only the obsolete diagnostic.
+  if (!reasons.length && !scan.unsupported && !scan.callsCapped && !scan.refsCapped && !scan.callKindIncomplete) return null;
+  return { ...scan, completeness:{ ...scan.completeness, complete:false, reasons } };
+}
+
 function hasLiveTree(autoReport) {
   const tree = autoReport?.report?.wasmAnalysis?.virtualTree;
   return !!tree && typeof tree === 'object' && Object.values(tree).some(value => typeof value === 'function');
@@ -129,7 +174,7 @@ export function captureAppAnalysisState(app, fields = null) {
   }
   if (has('programScan') || has('programKey')) {
     const unread = noProgramRegionsRead(app?.programScan);
-    if (has('programScan')) out.programScan = unread ? null : app?.programScan ?? null;
+    if (has('programScan')) out.programScan = unread ? null : captureProgramScan(app);
     if (has('programKey')) out.programKey = unread ? null : app?.programKey ?? null;
   }
   if (has('shapes')) out.shapes = captureShapes(app?.shapes);
@@ -142,6 +187,54 @@ export function captureAppAnalysisState(app, fields = null) {
   if (has('autoReport')) out.autoReport = hasLiveTree(app?.autoReport) ? null : (app?.autoReport ?? null);
   if (has('lastGoal')) out.lastGoal = app?.lastGoal ?? null;
   return out;
+}
+
+// REG-RELOAD-REPORT (tests/reload-resume.test.mjs): what the automatic report
+// was computed from, named by content. Generations and serials restart with the
+// page, so 174,698 functions before and after a reload never had equal snapshot
+// ids. One renamed function or one patched byte must give a different key. The
+// graph is a product of these inputs and is scanned again after a reload; its
+// totals are left out because the second scan finds 385,803 references where
+// the first, made while functions were still being discovered, had 385,667.
+export function overviewInputKey(app) {
+  const symbols = app?.symbols;
+  const program = app?.program;
+  const strings = app?.stringIndex;
+  const allStrings = strings?.complete !== false;
+  if (!symbols?.functionCount || !program || !Array.isArray(strings)) return null;
+  const names = [];
+  for (const { addr, name } of app.notes?.nameEntries?.() || []) names.push(`${addr}=${name}`);
+  const patches = [];
+  for (const patch of app.patches?.list?.() || []) {
+    patches.push(`${patch.offset}:${Array.from(patch.after || []).join(' ')}`);
+  }
+  return stableDigest([
+    String(app.store?.get?.('architecture') ?? ''),
+    Number(symbols.functionCount), Number(symbols.functionTopologyRevision || 0), Number(symbols.addrs?.length ?? 0),
+    program.completeness?.complete === true, strings.length, allStrings,
+    names.sort(), patches.sort(),
+  ]);
+}
+
+/**
+ * The part of a report that storage accepts. The class trees and the engine
+ * indexes behind them (129 MB and live functions on bainary-test) are rebuilt.
+ */
+export function storableOverview(app) {
+  const entry = app?.autoReport;
+  const report = entry?.report;
+  // Only a finished automatic report has a producer snapshot. An imported or a
+  // cancelled one must run again instead of coming back as a result.
+  if (!report || !entry.snapshotId || !Array.isArray(report.goals) || report.notes?.includes?.('cancelled')) return null;
+  const inputKey = overviewInputKey(app);
+  if (!inputKey) return null;
+  const { wasmAnalysis: _live, sourceIdentity: _identity, ...rest } = report;
+  return {
+    inputKey,
+    regionId:entry.key ?? null,
+    originSnapshotId:report.originSnapshotId ?? entry.snapshotId,
+    report:rest,
+  };
 }
 
 function prepareAnalysisState(app, snapshot) {
@@ -176,9 +269,24 @@ function prepareAnalysisState(app, snapshot) {
   if (Object.prototype.hasOwnProperty.call(snapshot, 'programScan') && snapshot.programScan != null
       && !noProgramRegionsRead(snapshot.programScan)) {
     const primary = app.codeRegion?.() || null;
-    prepared.programScan = snapshot.programScan;
+    // REG-DISCOVERY-RESUME (tests/x86-64-analysis-completion.test.mjs):
+    // old skippedLargeExactSeeds snapshots also persisted a complete graph.
+    // Keep observed edges but downgrade both the scan cache and live index.
+    const scan = snapshot.programScan;
+    const exhaustive = matchesDiscovery(scan, prepared.symbols) && !snapshot.symbols.functionStartsCapped;
+    const reasons = Array.isArray(scan.completeness?.reasons) ? scan.completeness.reasons : [];
+    // A partial legacy scan may have no diagnostic of its own. Keep its
+    // independent limitation even after the discovery reason is resolved.
+    const unnamedLimit = !reasons.length && (scan.completeness?.complete === false || scan.complete === false || scan.truncated);
+    prepared.programScan = exhaustive ? scan : {
+      ...scan, exhaustiveStarts:null, complete:false, truncated:true,
+      completeness:{
+        ...scan.completeness, complete:false,
+        reasons:[...new Set([...(unnamedLimit ? ['program-analysis-incomplete'] : reasons), 'function-discovery-incomplete'])],
+      },
+    };
     prepared.programKey = Object.prototype.hasOwnProperty.call(snapshot, 'programKey') ? snapshot.programKey : null;
-    prepared.program = new ProgramIndex(snapshot.programScan, symbols, primary);
+    prepared.program = new ProgramIndex(prepared.programScan, symbols, primary);
   }
 
   if (snapshot.shapes?.entries) {
@@ -236,6 +344,8 @@ export class AnalysisResumeStore {
     this.writeChain = Promise.resolve();
     this.fileWriteChain = Promise.resolve();
     this.persistRequest = null;
+    /** Why the last load() had nothing: 'none' or 'version'. */
+    this.lastMiss = null;
   }
 
   async db() {
@@ -330,6 +440,7 @@ export class AnalysisResumeStore {
     if (!db) return false;
     const targetBinaryId = String(binaryId);
     const prefix = `${SESSION_PREFIX}${targetBinaryId}:`;
+    const overviewPrefix = `${OVERVIEW_PREFIX}${targetBinaryId}:`;
     const tx = db.transaction(STORE, 'readwrite');
     const store = tx.objectStore(STORE);
     const txPromise = txDone(tx);
@@ -345,9 +456,8 @@ export class AnalysisResumeStore {
           const key = cursor.primaryKey !== undefined ? cursor.primaryKey : cursor.key;
           // Key-only cursor (no value reads): the slice suffix must be all digits,
           // so a binary id that itself contains ':' cannot claim another's sessions.
-          const matches = key != null
-            && String(key).startsWith(prefix)
-            && /^\d+$/.test(String(key).slice(prefix.length));
+          const own = key == null ? null : [prefix, overviewPrefix].find((start) => String(key).startsWith(start));
+          const matches = own != null && /^\d+$/.test(String(key).slice(own.length));
           if (matches) {
             store.delete(key);
           }
@@ -495,10 +605,12 @@ export class AnalysisResumeStore {
       && record.binaryId === String(binaryId)
       && record.sliceIndex === sliceIndex;
     const value = await this.get(key);
+    this.lastMiss = null;
     if (isValid(value)) {
       delete value.stringIndex;
       return value;
     }
+    this.lastMiss = value?.binaryId === String(binaryId) && value.analysisIdentity !== this.analysisIdentity ? 'version' : 'none';
     if (value != null) {
       const task = async () => {
         const latest = await this.get(key);
@@ -519,6 +631,31 @@ export class AnalysisResumeStore {
       await pending.catch(() => false);
     }
     return null;
+  }
+
+  /*
+   * The automatic report has its own record. It is 10 MB on bainary-test, and
+   * save() copies the whole session on every checkpoint.
+   */
+  async saveOverview(binaryId, sliceIndex, overview) {
+    if (!binaryId || !validSliceIndex(sliceIndex) || !overview?.inputKey || !overview.report) return false;
+    const task = () => this.put(`${OVERVIEW_PREFIX}${binaryId}:${sliceIndex}`, {
+      ...overview,
+      schemaVersion:SESSION_SCHEMA,
+      analysisIdentity:this.analysisIdentity,
+      binaryId:String(binaryId),
+      sliceIndex,
+    });
+    const pending = this.writeChain.then(task, task);
+    this.writeChain = /** @type {Promise<any>} */ (pending.catch(() => false));
+    return pending;
+  }
+
+  async loadOverview(binaryId, sliceIndex) {
+    if (!binaryId || !validSliceIndex(sliceIndex)) return null;
+    const value = await this.get(`${OVERVIEW_PREFIX}${binaryId}:${sliceIndex}`);
+    return value?.schemaVersion === SESSION_SCHEMA && value.analysisIdentity === this.analysisIdentity
+      && value.binaryId === String(binaryId) && value.sliceIndex === sliceIndex ? value : null;
   }
 
   async delete(binaryId, sliceIndex) {

@@ -5,6 +5,7 @@ import { numberQuery } from '../numeric-pattern.js';
 import { t, pick } from '../../i18n.js';
 import { showCandidates } from './investigation.js';
 import { showField } from './field-access.js';
+import { cxxVirtualCount } from '../../class-methods.js';
 import { showClassTree } from './class-tree.js';
 import { asmQueryShape, looksLikeHexBytes } from '../query-shape.js';
 import {
@@ -282,10 +283,10 @@ function collectClassesAndFields(app, inferredClasses) {
           : (typeof cls.name === 'string' && cls.name ? cls.name : null);
         if (!name) continue;
         const repAddr = cls.vtableVas?.[0]?.va ?? cls.rttiVa ?? cls.methods?.[0]?.fnVa ?? null;
-        const methodCount = typeof cls.methodCount === 'number'
-          ? cls.methodCount
-          : (Array.isArray(cls.methods) ? cls.methods.length : 0);
-        const sub = methodCount > 0 ? `C++ RTTI · ${methodCount} methods` : 'C++ RTTI';
+        const methodCount = cxxVirtualCount(cls);
+        const sub = methodCount > 0
+          ? pick(`C++ RTTI · 仮想関数 ${methodCount.toLocaleString()}`, `C++ RTTI · ${methodCount.toLocaleString()} virtual functions`)
+          : 'C++ RTTI';
         pushClass(name, repAddr, sub);
       }
     }
@@ -529,7 +530,14 @@ export function showSearch(app, opts = {}) {
       runs.cancel('search-sheet-closed');
     },
   });
-  let kind = (typeof opts?.kind === 'string' && opts.kind) || app.store?.get?.('searchKind') || 'unified';
+  const savedKind = app.store?.get?.('searchKind') || 'unified';
+  let kind = (typeof opts?.kind === 'string' && opts.kind) || savedKind;
+  // REG-NARROW-SEARCH: a hexadecimal byte pattern is not a numeric literal.
+  // Keep drafts within this sheet; never feed another mode's draft to its parser.
+  // The existing text/assembly/all-sources workflow intentionally reuses a
+  // phrase between searches. Typed byte, address and number grammars do not.
+  const draftKey = mode => ['unified', 'asm', 'text'].includes(mode) ? 'phrase' : mode;
+  const modeDrafts = new Map([[draftKey(savedKind), app.store?.get?.('searchQuery') || '']]);
   // #9993: with no current region, the existing search falls back to all
   // regions. Show that selection instead of an empty region caption.
   const validScope = value => !region || value === 'all' ? 'all' : 'current';
@@ -597,7 +605,7 @@ export function showSearch(app, opts = {}) {
     scopeChips.set(key, chip);
     scopeRow.append(chip);
   }
-  const field = el('div', 'field'); const input = el('input'); input.type='search'; input.autocapitalize='off'; input.autocomplete='off'; input.spellcheck=false; input.value=(typeof opts?.query === 'string' && opts.query.trim()) ? opts.query.trim() : (app.store?.get?.('searchQuery') || '');
+  const field = el('div', 'field'); const input = el('input'); input.type='search'; input.autocapitalize='off'; input.autocomplete='off'; input.spellcheck=false; input.value=(typeof opts?.query === 'string' && opts.query.trim()) ? opts.query.trim() : (modeDrafts.get(draftKey(kind)) || '');
   const goBtn = button(t('btn.find'), 'chip strong', () => (runs.active ? stop() : run())); field.append(input, goBtn);
   const bar = el('div','progress'); const fill = el('i'); bar.append(fill); const status = el('div','hint',''); const results=list();
   const resultArea = el('div', 'search-results-area');
@@ -616,8 +624,10 @@ export function showSearch(app, opts = {}) {
     if (!initial) {
       if (safeKind === kind) return;
       retireResults('search-kind-changed');
+      modeDrafts.set(draftKey(kind), input.value);
+      input.value = modeDrafts.get(draftKey(safeKind)) || '';
     }
-    kind = safeKind; app.store?.set?.({ searchKind: safeKind });
+    kind = safeKind; app.store?.set?.({ searchKind: safeKind, searchQuery:input.value });
     for (const [key, chip] of chipEls) chip.setAttribute('aria-pressed', String(key === safeKind));
     scopeRow.hidden = safeKind === 'unified' || safeKind === 'addr';
     showQueryHelp();

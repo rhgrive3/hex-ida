@@ -68,37 +68,46 @@ let cachedV2Table = undefined; // undefined = 未探索, null = 不在/無効, o
 let v2LoadPromise = null;
 
 /**
- * js/pinpoint/evidence-table.v2.json が存在する場合は非同期ロードし、
- * loadEvidenceTableV2() で検証済みテーブルを返す。不在・無効時は null。
+ * js/pinpoint/evidence-table.v2.json を読み、loadEvidenceTableV2() で検証済みの
+ * テーブルを返す。無効時は null。
+ *
+ * REG-EVIDENCE-TABLE-BUNDLED: 以前は import.meta.url からの fetch で読んでいた。
+ * 束ねた本番のファイルの隣に JSON は無く、取得の失敗は黙って v1 の重みに落ちたので、
+ * bainary-test の「スコア」は、テストでは候補どまりの AcquiredItemPIONAchievementAction._point
+ * が本番でだけ「可能性が高い」になった。隣に無いときは、束ねるときに中へ入る import で読む。
+ * 期待: 本番でもテストと同じ表を使う。tests/pinpoint-evidence-table-bundle.test.mjs
  */
 export async function ensureDefaultEvidenceTableV2() {
   if (cachedV2Table !== undefined) return cachedV2Table;
   if (v2LoadPromise) return v2LoadPromise;
   v2LoadPromise = (async () => {
+    let table = null;
     try {
-      if (typeof globalThis !== 'undefined' && /** @type {any} */ (globalThis).process?.versions?.node) {
-        const fsMod = await import(/** @type {string} */ ('node:fs'));
-        const url = new URL('./evidence-table.v2.json', import.meta.url);
-        if (fsMod.existsSync(url)) {
-          const parsed = JSON.parse(fsMod.readFileSync(url, 'utf8'));
-          cachedV2Table = loadEvidenceTableV2(parsed);
-          return cachedV2Table;
-        }
-      } else if (typeof fetch === 'function') {
-        const resp = await fetch(new URL('./evidence-table.v2.json', import.meta.url));
-        if (resp && resp.ok) {
-          const parsed = await resp.json();
-          cachedV2Table = loadEvidenceTableV2(parsed);
-          return cachedV2Table;
-        }
-      }
+      const node = typeof globalThis !== 'undefined' && /** @type {any} */ (globalThis).process?.versions?.node;
+      const source = node
+        ? JSON.parse((await import(/** @type {string} */ ('node:fs')))
+          .readFileSync(new URL('./evidence-table.v2.json', import.meta.url), 'utf8'))
+        : await fetchEvidenceTableV2() ?? (await import('./evidence-table.v2.json')).default;
+      table = loadEvidenceTableV2(source);
     } catch {
-      cachedV2Table = null;
+      table = null;
     }
-    if (cachedV2Table === undefined) cachedV2Table = null;
+    if (cachedV2Table === undefined) cachedV2Table = table;
     return cachedV2Table;
   })();
   return v2LoadPromise;
+}
+
+async function fetchEvidenceTableV2() {
+  try {
+    const url = new URL('./evidence-table.v2.json', import.meta.url);
+    // The published build gives modules an address that no host answers.
+    if (url.hostname.endsWith('.invalid')) return null;
+    const resp = await fetch(url);
+    return resp?.ok ? await resp.json() : null;
+  } catch {
+    return null; // A bundle has no such file, or its host answers with a page.
+  }
 }
 
 export function getDefaultEvidenceTableV2() {

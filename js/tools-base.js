@@ -24,9 +24,9 @@ import {
   Sheet, el, button, list, groupRow, kvRow, tapRow, para, heading, noteBox,
   codeBlock, block, disclosure, toast, alertDialog, copyText, menu, userError,
 } from './ui.js';
-import { cleanName } from './names.js';
+import { cleanName, MAX_NAME_LENGTH } from './names.js';
 import { addrHex } from './format.js';
-import { decompile, decompiledText } from './decompile.js';
+import { arm64DisplayOptions, decompile, decompiledText } from './decompile.js';
 import { decompileOffThread } from './platform/decompile-rpc.js';
 import { engineRequired } from './core/hex-engine-bridge.js';
 import { formatCleanViewLines } from './decompiler/clean-view.js';
@@ -41,7 +41,7 @@ import { demangleSymbol } from './analysis/types/core/symbol-demangler.js';
 import { prettyName, readableName, shortName, isMangled, cxxAbiFunctionIdentity, findCxxClasses, readVtable, rttiPointerContextForSlice } from './rtti.js';
 import { splitCppClassPath } from './analysis/cxx/stripped-rtti-resolver.js';
 import { collectInvestigationRtti } from './analysis/investigation-rtti.js';
-import { importList, importsByFramework, exportList, findGlobals } from './linkage.js';
+import { importInventory, importsByFramework, exportList, findGlobals } from './linkage.js';
 import { assemble, parseHexBytes, isHexBytes, hexOf, validatePatchRange, validateMultiInstructionPatchRange, instructionPatchArchitectureSupported } from './patch.js';
 import { ARM64_PATCH_MNEMONICS, arm64SyntaxHelp } from './patch-arm64-asm.js';
 import { serializePatchFile, parsePatchFile, formatPatchList } from './patch-files.js';
@@ -178,14 +178,98 @@ export function parseDebuggerArgument(value) {
   } catch { return { ok: false, value: null, error: pick('整数として読み取れません。', 'Could not parse as an integer.') }; }
 }
 
-function suggestedArgument(emu) {
-  const i = emu?.faultBase?.argument;
-  const address = emu?.faultDetails?.accessStart;
-  return emu?.faultCode === 'unmapped-memory' && address != null && address < 0x1000n
-    && Number.isInteger(i) && i >= 0 && i < 4 ? i : null;
+/** Zeroed space for one missing pointer. A game object is easily larger than
+ * a page, so 4 KiB made the next field fail outside the buffer. */
+const DUMMY_BYTES = 0x10000;
+/** C++ thunks and Swift metadata read in front of the pointer they are given. */
+const DUMMY_BEFORE = 0x4000;
+const ZERO_PAGE = 0x4000n;
+
+/**
+ * What a zeroed buffer can do about the current stop.
+ *
+ * REG-DEBUG-DUMMY-SOURCE (tests/debugger-dummy-source.test.mjs). Failing input:
+ * `ldr x8,[x0]` then `ldr x9,[x8,#0x18]` with a buffer in x0: x8 is NULL from
+ * that buffer, so the button was disabled although this is the usual second
+ * stop of a method. The same held for `add x8,x0,#0x1,lsl #12` and for a call
+ * out of the file that returned 0. Expected: the button supplies the pointer
+ * where it was missing. A zero that the function itself wrote, an address made
+ * of two registers and an unknown source are not offered a buffer.
+ *
+ * @returns {{kind:'argument', index:number}|{kind:'load', slot:bigint}|{kind:'external', at:bigint, label:string}
+ *   |{kind:'zerofill', start:bigint, end:bigint, name:string}|{kind:'none', reason:string, source:any}|null} null when this is no such stop
+ */
+export function dummyTarget(emu, supplied = null) {
+  const access = emu?.faultDetails?.accessStart;
+  if (emu?.faultCode !== 'unmapped-memory' || access == null) return null;
+  const base = emu.faultBase;
+  const source = base?.source;
+  const none = (reason) => ({ kind:'none', reason, source });
+  if (!source) {
+    const zero = emu.io?.zeroFillAt?.(access);
+    if (!zero) return none('unknown');
+    const size = zero.declaredSize > zero.size ? zero.declaredSize : zero.size;
+    const page = access / ZERO_PAGE * ZERO_PAGE;
+    const last = zero.vmAddr + size;
+    return { kind:'zerofill', start:page > zero.vmAddr ? page : zero.vmAddr, end:page + ZERO_PAGE < last ? page + ZERO_PAGE : last,
+      name:zero.section || zero.name || '__bss' };
+  }
+  const distance = BigInt.asIntN(64, access);
+  if (distance < -BigInt(DUMMY_BEFORE) || distance >= BigInt(DUMMY_BYTES)) return none('too-far');
+  if (source.kind === 'argument') return { kind:'argument', index:source.index };
+  if (source.kind === 'load') return supplied?.pointers?.has(source.slot) ? none('overwritten') : { kind:'load', slot:source.slot };
+  if (source.kind === 'external') return { kind:'external', at:source.at, label:source.label };
+  return none(source.kind === 'stored' ? 'stored' : 'unknown');
 }
 
-export function explainEmulatorFault(code, message, emu = null) {
+const dummyLabel = (target) => (target.kind === 'argument'
+  ? pick('ダミー領域を引数にセット', 'Set dummy buffer as arg') + ` (x${target.index})`
+  : target.kind === 'zerofill' ? pick('この区画を 0 で埋めて使う', 'Fill this section with zeros')
+  : target.kind === 'load' ? pick('読み出し元にダミー領域をセット', 'Put dummy buffer where it was read')
+    : pick('戻り値にダミー領域をセット', 'Return a dummy buffer'));
+
+/** Why the run stopped here, in terms of the missing pointer, and what to do next. */
+function dummyAdvice(emu, target) {
+  const reg = emu.faultBase?.register;
+  const hex = (value) => '0x' + value.toString(16);
+  if (target?.kind === 'argument' && target.index > 7) {
+    return pick(`${reg} の元になった x${target.index} は、呼び出し元が値を入れておくレジスタで、0 のままです${target.index === 20 ? '（Swift では self）' : ''}。「ダミー領域を引数にセット」で x${target.index} に仮の領域を割り当ててから、再実行できます。`,
+      `x${target.index}, which ${reg} came from, is filled in by the caller${target.index === 20 ? ' (self in Swift)' : ''} and is still 0. Use “Set dummy buffer as arg” for x${target.index}, then rerun.`);
+  }
+  if (target?.kind === 'zerofill') {
+    return pick(`ここは ${target.name} です。起動時に 0 で始まる区画で、ファイルに中身がありません。「この区画を 0 で埋めて使う」を押すと、起動直後と同じ状態で再実行できます。`,
+      `This is ${target.name}, a section that starts as zeros and has no bytes in the file. Use “Fill this section with zeros” to rerun with the state right after launch.`);
+  }
+  if (target?.kind === 'argument') {
+    return pick(`引数 x${target.index} が 0 です。「ダミー領域を引数にセット」で x${target.index} に仮の領域を割り当ててから、再実行できます。`,
+      `Argument x${target.index} is zero. Use “Set dummy buffer as arg” for x${target.index}, then rerun.`);
+  }
+  if (target?.kind === 'load') {
+    return pick(`${reg} は ${hex(target.slot)} から読んだポインタで、そこが 0 です。引数の値ではありません。「読み出し元にダミー領域をセット」で仮の領域を割り当ててから、再実行できます。`,
+      `${reg} is a pointer read from ${hex(target.slot)}, which holds 0. It is not an argument. Use “Put dummy buffer where it was read”, then rerun.`);
+  }
+  if (target?.kind === 'external') {
+    return pick(`${reg} は外部関数 ${target.label} の戻り値 0 です。引数の値ではありません。「戻り値にダミー領域をセット」で仮の領域を返すようにしてから、再実行できます。`,
+      `${reg} is the 0 returned by the external function ${target.label}. It is not an argument. Use “Return a dummy buffer”, then rerun.`);
+  }
+  const source = target?.source;
+  if (target?.reason === 'stored') {
+    return pick(`${reg} は、この関数が ${hex(source.at)} で書き込んだ 0 です。ダミー領域では直りません。${hex(source.at)} にブレークポイントを置き、0 になる理由を確認してください。`,
+      `${reg} is a 0 this function wrote at ${hex(source.at)}. A dummy buffer cannot help. Set a breakpoint at ${hex(source.at)} to see why it is 0.`);
+  }
+  if (target?.reason === 'overwritten') {
+    return pick(`${hex(source.slot)} には仮の領域を置きましたが、実行中に 0 へ戻されました。ダミー領域では直りません。「直近の命令」で、そこへ書き込む命令を確認してください。`,
+      `A dummy buffer was placed at ${hex(source.slot)}, but the run set it back to 0. A dummy buffer cannot help. Check the recent instructions for the one that writes there.`);
+  }
+  if (target?.reason === 'too-far') {
+    return pick(`${source.kind === 'argument' ? `引数 x${source.index}` : reg} が 0 ですが、先頭から離れすぎていて、仮の領域（64 KiB）に収まりません。正しいアドレスを引数に入力してください。`,
+      `${source.kind === 'argument' ? `Argument x${source.index}` : reg} is zero, but the access is past the end of a dummy buffer (64 KiB). Enter the real address as an argument.`);
+  }
+  return pick('引数との対応は確認できません。通った命令とメモで、ポインタの読み出し元や外部関数の戻り値を確認してください。引数が原因と分かったときだけ、その欄を選んで仮の領域をセットできます。',
+    'No input argument could be identified. Check the trace and notes for a loaded pointer or external return value. Only if an argument turns out to be the cause, select its field to set a dummy buffer.');
+}
+
+export function explainEmulatorFault(code, message, emu = null, supplied = null) {
   const c = String(code || '').toLowerCase();
   const msg = String(message || '');
   const low = msg.toLowerCase();
@@ -199,8 +283,8 @@ export function explainEmulatorFault(code, message, emu = null) {
     );
   }
   if (c === 'unresolved-fixup') {
-    return pick(`外部参照などのポインタを解決できず停止しました（${msg}）。引数の変更ではこのポインタを補えません。`,
-      `Stopped at an unresolved image pointer (${msg}). Changing an argument cannot supply the missing pointer.`);
+    return pick(`外部参照などのポインタを解決できず停止しました（${msg}）。引数の変更ではこのポインタを補えません。\n次の手順: この命令の手前にブレークポイントを置いて途中の値を確認するか、この命令をパッチで nop に置き換えてください。`,
+      `Stopped at an unresolved image pointer (${msg}). Changing an argument cannot supply the missing pointer.\nNext: set a breakpoint before this instruction to inspect the values, or patch it to nop.`);
   }
   if (c === 'unmapped-memory' || c === 'memory-read-failed'
       || low.includes('no backing memory') || low.includes('outside backed memory')
@@ -217,12 +301,7 @@ export function explainEmulatorFault(code, message, emu = null) {
       const write = emu.faultDetails?.access === 'write';
       const reason = pick(`${where} で ${address} への${write ? '書き込み' : '読み取り'}に失敗しました。`,
         `${where} could not ${write ? 'write to' : 'read from'} ${address}.`);
-      const target = suggestedArgument(emu);
-      return reason + '\n' + (target != null
-        ? pick(`引数 x${target} が 0 です。「ダミー領域を引数にセット」で x${target} に仮の領域を割り当ててから、再実行できます。`,
-          `Argument x${target} is zero. Use “Set dummy buffer as arg” for x${target}, then rerun.`)
-        : pick('引数との対応は確認できません。通った命令とメモで、ポインタの読み出し元や外部関数の戻り値を確認してください。',
-          'No input argument could be identified. Check the trace and notes for a loaded pointer or external return value.'));
+      return reason + '\n' + dummyAdvice(emu, dummyTarget(emu, supplied));
     }
     if (faultAddr != null && faultAddr < 0x1000n) {
       return pick(
@@ -464,6 +543,7 @@ export async function showDecompiler(app, addr) {
     out = await decompileOffThread(res.model, {
     ...imageOptions,
     ...(engineRequired(app) ? { engineOnly: true } : {}),
+    ...arm64DisplayOptions(app, res.model),
     globalDataDisplay: true,
     originalNameAt: a => app.symbols.originalExact?.(a)?.name,
     name: app.symbols.nameAt(addr),
@@ -500,11 +580,12 @@ export async function showDecompiler(app, addr) {
   if (signature) head.append(el('div', 'code-sig mono', signature));
   const meta = el('div', 'code-meta');
   meta.append(el('span', null, addrHex(addr)));
-  meta.append(el('span', null, res.instructions + ' 命令 → ' +
-    out.lines.filter((l) => l.kind === 'stmt' || l.kind === 'ctrl').length + ' 行'));
+  meta.append(el('span', null, t('pseudo.classicCounts', {
+    instructions: res.instructions, lines: out.lines.filter((l) => l.kind === 'stmt' || l.kind === 'ctrl').length,
+  })));
   if (out.ctx && out.ctx.carry) {
     meta.append(el('span', 'code-carry',
-      'result ＝ ' + out.ctx.carry.reg + '（' + out.ctx.carry.steps + ' 段で組み立てている値）'));
+      t('pseudo.classicCarry', { reg: out.ctx.carry.reg, steps: out.ctx.carry.steps })));
   }
   head.append(meta);
 
@@ -519,13 +600,13 @@ export async function showDecompiler(app, addr) {
     }
     render();
   });
-  cleanChip.title = 'IDA に近い読みやすい形 ⇄ 命令に 1 行ずつ対応する形';
-  const asmChip = button('アセンブリを併記', 'chip', () => {
+  cleanChip.title = pick('IDA に近い読みやすい形 ⇄ 命令に 1 行ずつ対応する形', 'Switch between a readable view and one line per instruction');
+  const asmChip = button(pick('アセンブリを併記', 'Show assembly'), 'chip', () => {
     showAsm = !showAsm;
     asmChip.classList.toggle('on', showAsm);
     render();
   });
-  const noteChip = button('日本語の注釈', 'chip', () => {
+  const noteChip = button(pick('日本語の注釈', 'Show annotations'), 'chip', () => {
     showNotes = !showNotes;
     notesTouched = true;
     noteChip.classList.toggle('on', showNotes);
@@ -533,12 +614,12 @@ export async function showDecompiler(app, addr) {
   });
   chips.append(cleanChip, asmChip, noteChip);
   chips.append(button(t('btn.copy'), 'chip', () => copyText(decompiledText(out), pick('逆コンパイル結果', 'Pseudocode'))));
-  chips.append(button('命令との双方向対応', 'chip', () => showDecompilerProvenanceSheet(app, addr)));
-  chips.append(button('図で見る', 'chip', () => { sheet.close(); showCfg(app, addr); }));
+  chips.append(button(pick('命令との双方向対応', 'Map lines to instructions'), 'chip', () => showDecompilerProvenanceSheet(app, addr)));
+  chips.append(button(pick('図で見る', 'View graph'), 'chip', () => { sheet.close(); showCfg(app, addr); }));
   head.append(chips);
   sheet.body.append(head);
   sheet.body.append(para(
-    'これは命令から組み立てた読みやすい訳であり、元のソースコードではありません。',
+    pick('これは命令から組み立てた読みやすい訳であり、元のソースコードではありません。', 'This pseudocode is reconstructed from the instructions. It is not the original source code.'),
     'sub'));
 
   for (const w of out.warnings) sheet.body.append(el('div', 'hint warn', '⚠ ' + w));
@@ -718,24 +799,24 @@ function lineMenu(app, sheet, line, sourceInsns = []) {
   const primary = primaryDecompilerAddress(line);
   if (primary == null) return;
   const items = [
-    { label: '対応する先頭命令へ移動', action: () => { sheet.close(); app.goToAddress(primary, { announce: true }); } },
-    { label: '対応する命令アドレスをコピー', action: () => copyText(fullDecompilerSourceText(line), '命令アドレス') },
+    { label: pick('対応する先頭命令へ移動', 'Go to the first corresponding instruction'), action: () => { sheet.close(); app.goToAddress(primary, { announce: true }); } },
+    { label: pick('対応する命令アドレスをコピー', 'Copy corresponding instruction addresses'), action: () => copyText(fullDecompilerSourceText(line), pick('命令アドレス', 'Instruction addresses')) },
   ];
   const callInsn = sourceInsns.find((x) => x?.isCall || x?.callTarget != null) || null;
   const callTarget = callInsn?.callTarget ?? null;
   const raw = callTarget != null && app.symbols ? app.symbols.nameAt(callTarget) : null;
   if (raw && isMangled(raw)) {
-    items.push({ label: 'この名前の元の形を見る', action: () => showRealName(raw) });
+    items.push({ label: pick('この名前の元の形を見る', 'Show original symbol name'), action: () => showRealName(raw) });
   }
   if (hasSingleDecompilerInstruction(line) && sourceInsns.length === 1) {
-    items.push({ label: 'この命令を書き換える（パッチ）', action: () => showPatchEditor(app, primary, sourceInsns[0]) });
-    items.push({ label: 'メモを書く', action: () => showComment(app, primary) });
+    items.push({ label: pick('この命令を書き換える（パッチ）', 'Patch this instruction'), action: () => showPatchEditor(app, primary, sourceInsns[0]) });
+    items.push({ label: pick('メモを書く', 'Add a note'), action: () => showComment(app, primary) });
   } else if (sourceInsns.length) {
-    items.push({ label: '先頭命令にメモを書く', action: () => showComment(app, primary) });
+    items.push({ label: pick('先頭命令にメモを書く', 'Add a note to the first instruction'), action: () => showComment(app, primary) });
   }
   if (callTarget != null) {
     items.push({
-      label: '呼んでいる相手を調べる',
+      label: pick('呼んでいる相手を調べる', 'Open called function'),
       action: () => { sheet.close(); app.openFunctionReport(callTarget); },
     });
   }
@@ -749,20 +830,21 @@ function lineMenu(app, sheet, line, sourceInsns = []) {
  * 確かめたいときのために、3 つの段階をぜんぶ並べる。
  */
 function showRealName(raw) {
-  const sheet = new Sheet('この名前について');
+  const sheet = new Sheet(pick('この名前について', 'About this symbol'));
   const ul = list();
-  ul.append(groupRow('3 つの段階'));
-  ul.append(kvRow('行に出している形', shortName(raw)));
-  ul.append(kvRow('読める形に戻したもの', readableName(raw)));
+  ul.append(groupRow(pick('3 つの段階', 'Three forms of the name')));
+  ul.append(kvRow(pick('行に出している形', 'Name shown in pseudocode'), shortName(raw)));
+  ul.append(kvRow(pick('読める形に戻したもの', 'Demangled name'), readableName(raw)));
   sheet.body.append(ul);
-  sheet.body.append(el('div', 'sec-title', 'リンカが残した、そのままの名前'));
+  sheet.body.append(el('div', 'sec-title', pick('リンカが残した、そのままの名前', 'Original linker symbol')));
   sheet.body.append(codeBlock(raw));
   const chips = el('div', 'chips');
-  chips.append(button('コピー', 'chip', () => copyText(raw, '名前')));
+  chips.append(button(t('btn.copy'), 'chip', () => copyText(raw, pick('名前', 'Name'))));
   sheet.body.append(chips);
   sheet.body.append(el('div', 'hint',
-    'C++ は、同じ名前の関数を引数の型で見分けます。そのため引数の型まで名前に' +
-    '埋め込まれていて（マングリング）、そのままでは記号の列に見えます。'));
+    pick('C++ は、同じ名前の関数を引数の型で見分けます。そのため引数の型まで名前に' +
+    '埋め込まれていて（マングリング）、そのままでは記号の列に見えます。',
+      'C++ encodes argument types in symbol names so that overloaded functions can be distinguished.')));
 }
 
 /** [x0, #0x20] に名前が付けられるか（Objective-C のクラス表から）。 */
@@ -803,12 +885,12 @@ export async function showCfg(app, addr) {
     nameAt: target => prettyName(app.symbols?.nameAt?.(target)),
     onNode: (b, a) => { sheet.close(); app.goToAddress(a, { announce: true }); },
   });
-  if (!nodes.length) { sheet.body.append(el('div', 'hint', '図にできる情報がありませんでした。')); return; }
+  if (!nodes.length) { sheet.body.append(el('div', 'hint', pick('図にできる情報がありませんでした。', 'No graph data is available.'))); return; }
 
   const head = el('div', 'graph-head');
   head.append(el('span', null,
-    nodes.length + ' ブロック · ' + edges.length + ' エッジ · ノードを押すと該当箇所へ移動します'));
-  head.append(button('この図の読み方', 'chip', () => showGraphHelp('cfg')));
+    pick(nodes.length + ' ブロック · ' + edges.length + ' エッジ · ノードを押すと該当箇所へ移動します', nodes.length + ' blocks · ' + edges.length + ' edges · Select a block to go to its address.')));
+  head.append(button(pick('この図の読み方', 'How to read this graph'), 'chip', () => showGraphHelp('cfg')));
   sheet.body.classList.add('nogrow');
   currentGraph = renderGraph(nodes, edges, { instructions: true });
   sheet.body.append(head, currentGraph, graphLegend('cfg'));
@@ -839,14 +921,14 @@ export async function showCallGraphPanel(app, addr) {
   head.append(count);
   const chips = el('div', 'chips inline');
   for (const d of [1, 2, 3]) {
-    chips.append(button(d + ' 段', 'chip' + (d === depth ? ' on' : ''), (e) => {
+    chips.append(button(pick(d + ' 段', 'Depth ' + d), 'chip' + (d === depth ? ' on' : ''), (e) => {
       depth = d;
       for (const c of chips.children) c.classList.remove('on');
       e.currentTarget.classList.add('on');
       draw();
     }));
   }
-  head.append(chips, button('この図の読み方', 'chip', () => showGraphHelp('call')));
+  head.append(chips, button(pick('この図の読み方', 'How to read this graph'), 'chip', () => showGraphHelp('call')));
 
   const wrap = el('div', 'graph-host');
   sheet.body.classList.add('call-graph-body');
@@ -858,7 +940,7 @@ export async function showCallGraphPanel(app, addr) {
       label: (a) => fnName(app, a),
       onNode: (a) => { sheet.close(); app.openFunctionReport(a); },
     });
-    count.textContent = '上が呼び出し元・下が呼び出し先 · ' + nodes.length + ' 関数 · ノードを押すとその関数を開きます';
+    count.textContent = pick('上が呼び出し元・下が呼び出し先 · ' + nodes.length + ' 関数 · ノードを押すとその関数を開きます', 'Callers above, callees below · ' + nodes.length + ' functions · Select a node to open it.');
     disposeCurrentGraph();
     currentGraph = renderGraph(nodes, edges, {});
     wrap.replaceChildren(currentGraph);
@@ -868,29 +950,29 @@ export async function showCallGraphPanel(app, addr) {
 
 /** 図の読み方。凡例だけでは足りない人のために、言葉でも置いておく。 */
 function showGraphHelp(kind) {
-  const sheet = new Sheet('この図の読み方');
+  const sheet = new Sheet(pick('この図の読み方', 'How to read this graph'));
   const ul = list();
   if (kind === 'call') {
-    ul.append(groupRow('コールグラフ（呼び出し関係図）'));
-    ul.append(kvRow('まん中の太枠', 'いま見ている関数'));
-    ul.append(kvRow('上のノード', 'この関数を呼んでいる側'));
-    ul.append(kvRow('下の破線のノード', 'この関数が呼んでいる相手'));
-    ul.append(kvRow('段', 'たどる深さ。値を増やすほど広範囲になりますが処理時間が増えます。'));
+    ul.append(groupRow(pick('コールグラフ（呼び出し関係図）', 'Call graph')));
+    ul.append(kvRow(pick('まん中の太枠', 'Thick outline in the centre'), pick('いま見ている関数', 'The current function')));
+    ul.append(kvRow(pick('上のノード', 'Nodes above'), pick('この関数を呼んでいる側', 'Callers of this function')));
+    ul.append(kvRow(pick('下の破線のノード', 'Dashed nodes below'), pick('この関数が呼んでいる相手', 'Functions called by this one')));
+    ul.append(kvRow(pick('段', 'Depth'), pick('たどる深さ。値を増やすほど広範囲になりますが処理時間が増えます。', 'Higher values follow more calls and take longer.')));
   } else {
-    ul.append(groupRow('CFG（処理の流れ図）'));
-    ul.append(kvRow('四角', '基本ブロック（basic block）。上から下へ連続して実行される命令列です。'));
-    ul.append(kvRow('緑の線', '条件が成り立ったときに進む道'));
-    ul.append(kvRow('赤の線', '成り立たなかったときに進む道'));
-    ul.append(kvRow('破線で戻る', 'ループ。同じ処理を繰り返します。'));
-    ul.append(kvRow('太枠', 'エントリポイント。関数の実行開始地点です。'));
+    ul.append(groupRow(pick('CFG（処理の流れ図）', 'Control flow graph')));
+    ul.append(kvRow(pick('四角', 'Rectangle'), pick('基本ブロック（basic block）。上から下へ連続して実行される命令列です。', 'A basic block: instructions executed in order from top to bottom.')));
+    ul.append(kvRow(pick('緑の線', 'Green edge'), pick('条件が成り立ったときに進む道', 'Path when the condition is true')));
+    ul.append(kvRow(pick('赤の線', 'Red edge'), pick('成り立たなかったときに進む道', 'Path when the condition is false')));
+    ul.append(kvRow(pick('破線で戻る', 'Dashed back edge'), pick('ループ。同じ処理を繰り返します。', 'A loop leading back to earlier instructions.')));
+    ul.append(kvRow(pick('太枠', 'Thick outline'), pick('エントリポイント。関数の実行開始地点です。', 'The entry point of the function.')));
   }
   sheet.body.append(ul);
   const ops = list();
-  ops.append(groupRow('動かし方'));
-  ops.append(kvRow('押したまま動かす', '図をつかんで動かします'));
-  ops.append(kvRow('2 本指でつまむ', '拡大・縮小します'));
-  ops.append(kvRow('全体', '全部が入る大きさに戻します'));
-  ops.append(kvRow('ノードを押す', 'その場所・その関数へ移動します'));
+  ops.append(groupRow(pick('動かし方', 'Controls')));
+  ops.append(kvRow(pick('押したまま動かす', 'Drag'), pick('図をつかんで動かします', 'Pan the graph')));
+  ops.append(kvRow(pick('2 本指でつまむ', 'Pinch'), pick('拡大・縮小します', 'Zoom in or out')));
+  ops.append(kvRow(pick('全体', 'Fit'), pick('全部が入る大きさに戻します', 'Fit the entire graph on screen')));
+  ops.append(kvRow(pick('ノードを押す', 'Select a node'), pick('その場所・その関数へ移動します', 'Go to that address or function')));
   sheet.body.append(ops);
 }
 
@@ -937,7 +1019,7 @@ export async function showTypes(app, addr) {
         sub: pick('レジスタ ', 'Register ') + a.reg + '  ·  ' + pick(typeJa(custom || a.type), custom || a.type) +
           (custom ? pick('\n（自分で決めた型）', '\n(Custom type)') : ''),
         right: mark(a),
-        onTap: () => pickType(app, addr, 'a' + a.index, custom || a.type, render),
+        onTap: event => pickType(app, addr, 'a' + a.index, custom || a.type, render, event.currentTarget),
       }));
     }
     body.append(args);
@@ -950,7 +1032,7 @@ export async function showTypes(app, addr) {
       mono: true,
       sub: pick(typeJa(rt) === rt ? '' : typeJa(rt), ''),
       right: mark(types.ret),
-      onTap: () => pickType(app, addr, 'ret', rt, render),
+      onTap: event => pickType(app, addr, 'ret', rt, render, event.currentTarget),
     }));
     body.append(ret);
 
@@ -965,7 +1047,7 @@ export async function showTypes(app, addr) {
         mono: true,
         sub: l.slot + '  ·  ' + pick(typeJa(custom || l.type), custom || l.type),
         right: mark(l),
-        onTap: () => pickType(app, addr, l.slot, custom || l.type, render),
+        onTap: event => pickType(app, addr, l.slot, custom || l.type, render, event.currentTarget),
       }));
     }
     body.append(locals);
@@ -999,21 +1081,28 @@ function confidenceMark(conf) {
   return ['', pick('確度 低', 'Low'), pick('確度 中', 'Medium'), pick('確度 高', 'High')][n];
 }
 
-function pickType(app, funcAddr, key, current, onDone) {
+function pickType(app, funcAddr, key, current, onDone, anchor) {
+  /** @type {Array<'-' | { label: string, checked?: boolean, literalLabel?: boolean, action: () => void }>} */
   const items = BASIC_TYPES.map((t) => ({
     label: pick(t.name + ' — ' + t.ja, t.name),
+    checked: t.name === current,
     action: () => {
       if (!app.notes.setType(funcAddr, key, t.name)) { notePersistenceFailure(app, pick('型', 'Type')); onDone(); return; }
       toast(pick('型を ' + t.name + ' にしました', 'Type set to ' + t.name)); onDone();
     },
   }));
+  // REG-NARROW-TOOLS: an inferred or custom type need not occur in BASIC_TYPES.
+  // Include it without converting an inferred value into a user override.
+  if (current && !BASIC_TYPES.some(t => t.name === current)) {
+    items.unshift({ label: current, literalLabel: true, checked: true, action: () => {} });
+  }
   items.push('-');
   items.push({ label: pick('推測にもどす', 'Use inferred type'), action: () => {
     if (!app.notes.setType(funcAddr, key, '')) notePersistenceFailure(app, pick('型', 'Type'));
     onDone();
   } });
-  void current;
-  menu(items, window.innerWidth / 2, 120);
+  const rect = anchor?.getBoundingClientRect?.();
+  menu(items, rect ? rect.left + rect.width / 2 : window.innerWidth / 2, rect?.bottom ?? 120, anchor, { wrapLabels: true });
 }
 
 /* ══════════════════════════════════════════════════════════
@@ -1411,8 +1500,8 @@ export async function showLinkage(app) {
   sheet.body.append(el('div', 'hint',
     pick('アプリ単体では画面描画や通信は行えず、OS 提供のライブラリを呼び出して動作します。\n利用している外部 API を見るだけで、アプリの機能をおおよそ把握できます。', 'Imported APIs show which external services an app uses, such as graphics and networking.')));
 
-  let imports = importList(app.symbols, null);
-  let groups = importsByFramework(imports);
+  let inventory = importInventory(app.symbols, null);
+  let groups = importsByFramework(inventory.imports);
   let usageComplete = false;
   const slice = app.currentSlice();
   const dylibs = slice && slice.info ? slice.info.dylibs || [] : [];
@@ -1422,9 +1511,15 @@ export async function showLinkage(app) {
   const views = {
     imports: () => {
       body.replaceChildren();
-      body.append(el('div', 'hint', usageComplete
-        ? pick(`外部API ${imports.length} 個。呼ばれている回数の多い順です。`, `${imports.length} imported APIs, ordered by call count.`)
-        : pick(`外部API ${imports.length} 個。呼び出し回数は解析中です。`, `${imports.length} imported APIs. Analysing call counts…`)));
+      const count = inventory.imports.length.toLocaleString();
+      const countLabel = inventory.mayBeLimited
+        ? pick(`確認できた外部APIを ${count} 件表示。索引の上限で一部が省略されている可能性があります。`,
+          `Showing ${count} indexed imports. Some imports may be missing due to the index limit.`)
+        : pick(`外部API ${count} 件。`, `${count} imported APIs.`);
+      const usage = usageComplete
+        ? pick('呼び出し回数の多い順です。', 'Ordered by call count.')
+        : pick('呼び出し回数は解析中です。', 'Analysing call counts…');
+      body.append(el('div', 'hint', countLabel + ' ' + usage));
       for (const g of groups) {
         body.append(disclosure((g.name === 'その他（分類不明）' ? pick(g.name, 'Other (unclassified)') : g.name) + pick('（' + g.items.length + '）', ' (' + g.items.length + ')'), {
           build: (into) => {
@@ -1437,6 +1532,10 @@ export async function showLinkage(app) {
               }));
             }
             into.append(l);
+            if (g.items.length > 200) into.append(el('div', 'hint', pick(
+              `この分類で集まった ${g.items.length.toLocaleString()} 件のうち、先頭の 200 件を表示しています。`,
+              `Showing the first 200 of ${g.items.length.toLocaleString()} indexed imports in this group.`,
+            )));
           },
         }));
       }
@@ -1488,8 +1587,8 @@ export async function showLinkage(app) {
   // call counts; closing the sheet detaches this consumer from late publish.
   Promise.resolve().then(() => app.ensureProgram?.()).then((program) => {
     if (controller.signal.aborted || !isAppEpochCurrent(app, snap, sheet) || !program) return;
-    imports = importList(app.symbols, program);
-    groups = importsByFramework(imports);
+    inventory = importInventory(app.symbols, program);
+    groups = importsByFramework(inventory.imports);
     usageComplete = true;
     if (current === 'imports') views.imports();
   }).catch(() => { /* base linkage facts remain valid */ });
@@ -1573,6 +1672,11 @@ function notePersistenceFailure(app, action = pick('変更', 'Changes')) {
 }
 
 export function showRename(app, addr) {
+  const noteSource = app.notes;
+  const sourceGen = app.backend?.gen;
+  const sourceSlice = app.store?.get?.('sliceIndex');
+  const sourceCurrent = () => app.notes === noteSource && app.backend?.gen === sourceGen
+    && app.store?.get?.('sliceIndex') === sourceSlice;
   const sheet = new Sheet(pick('名前を付ける', 'Rename'));
   sheet.root.classList.add('sheet-form');
   const cur = app.symbols.nameAt(addr);
@@ -1595,6 +1699,14 @@ export function showRename(app, addr) {
   const shownName = initialName || (cur ? readableName(cur) : '');
   const nameIn = input(pick('例: ダメージ計算', 'e.g. calc_damage'), shownName);
   sheet.body.append(field(nameIn, pick('決定', 'Save'), apply));
+  sheet.body.append(el('div', 'hint', pick(
+    '日本語の名前も使えます。空白や記号を含む名前は表示用ラベルです。疑似Cの関数名にも使う場合は、文字または _ で始め、空白や句読点を避けてください。',
+    'Unicode names are supported. Spaces and punctuation make a display label; for a Pseudo-C function name, start with a letter or _ and avoid spaces or punctuation.',
+  )));
+  const feedback = el('div', 'hint');
+  feedback.setAttribute('role', 'status');
+  sheet.body.append(feedback);
+  nameIn.addEventListener('input', () => { feedback.textContent = ''; nameIn.removeAttribute('aria-invalid'); });
   nameIn.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') apply();
@@ -1633,12 +1745,30 @@ export function showRename(app, addr) {
     }));
   }
 
-  function apply(confirmedName = null) {
+  let savingRename = false;
+  async function apply(confirmedName = null) {
+    if (savingRename) return;
+    if (!sourceCurrent()) {
+      feedback.textContent = pick('対象ファイルが変わりました。名前は変更していません。', 'The active file changed. The name was not changed.');
+      return;
+    }
     // Keep a prefilled original name intact, even when longer than the user limit.
     let v = nameIn.value.trim();
     const keptOriginal = !initialName && v === shownName && v !== '';
     if (keptOriginal) v = '';
-    else v = cleanName(v);
+    else {
+      const problem = !v ? pick('名前を入力してください。今の名前は変更していません。', 'Enter a name. The current name is unchanged.')
+        : v.length > MAX_NAME_LENGTH ? pick(`名前は ${MAX_NAME_LENGTH} 文字分（UTF-16）以内にしてください。`, `Use at most ${MAX_NAME_LENGTH} UTF-16 code units.`)
+        : /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(v) ? pick('制御文字や文字方向の制御記号は使えません。', 'Control characters and bidirectional overrides are not allowed.')
+        : '';
+      if (problem) {
+        feedback.textContent = problem;
+        nameIn.setAttribute('aria-invalid', 'true');
+        nameIn.focus();
+        return;
+      }
+      v = cleanName(v);
+    }
     // REG-DISPLAY-RENAME (fe-sweep-r3-track-04): aliases can collide in callers.
     if (v && v !== initialName && v !== shownName && confirmedName !== v) {
       const duplicate = app.notes.nameEntries?.().find(e => e.name === v && e.addr !== addr);
@@ -1673,6 +1803,22 @@ export function showRename(app, addr) {
     }
     if (!savedName) { notePersistenceFailure(app, pick('名前', 'Name')); return; }
     if (!savedComment) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
+    if (app.workspace?.confirmEditSave) {
+      savingRename = true;
+      nameIn.disabled = memo.disabled = true;
+      feedback.textContent = pick('保存中…', 'Saving…');
+      let receipt;
+      try { receipt = await app.workspace.confirmEditSave(); }
+      catch { recordFallback('tools-base:rename-confirm-save'); receipt = 'failed'; }
+      finally { savingRename = false; nameIn.disabled = memo.disabled = false; }
+      if (!sheet.root.isConnected || !sourceCurrent() || receipt === 'stale') return;
+      if (receipt !== 'saved') {
+        feedback.textContent = receipt === 'tab-only'
+          ? pick('名前はこのタブにのみ反映されます。', 'Name applied in this tab only.')
+          : pick('名前はこの画面には反映されていますが、保存できていません。', 'The name is applied here but has not been saved.');
+        return;
+      }
+    }
     sheet.close();
     if (keptOriginal) { if (commentChanged) commentSaved(app); return; }
     toast(v ? pick('「' + v + '」にしました', `Renamed to "${v}"`) : pick('元の名前に戻しました', 'Restored original name'));
@@ -1785,9 +1931,13 @@ export function showNotes(app) {
     body.append(cl);
 
     const chips = el('div', 'chips');
-    chips.append(button(pick('書き出す（バックアップ）', 'Export (backup)'), 'chip', () => {
+    // Vars, types and structures are also exported/cleared by NoteStore.
+    const empty = !(app.notes.count || names.length || comments.length || app.notes.structs?.length);
+    const backup = button(pick('書き出す（バックアップ）', 'Export (backup)'), 'chip', () => {
       copyText(app.notes.toJSON(), pick('メモ', 'Notes'));
-    }));
+    });
+    backup.disabled = empty;
+    chips.append(backup);
     chips.append(button(pick('読み込む', 'Import'), 'chip', () => {
       const sh = new Sheet(pick('読み込む', 'Import notes'));
       sh.body.append(para(pick('書き出した JSON データを貼り付けてください。現在の内容にマージされます。', 'Paste exported JSON. Entries will be merged with your current notes.')));
@@ -1811,7 +1961,7 @@ export function showNotes(app) {
         } catch (err) { alertDialog(pick('読み込めません', 'Import failed'), userError(err, pick('形式が正しくありません。書き出した JSON 形式であることを確認してください。', 'Check the JSON format.'))); }
       }));
     }));
-    chips.append(button(pick('すべて削除', 'Clear all'), 'chip danger', () => {
+    const clear = button(pick('すべて削除', 'Clear all'), 'chip danger', () => {
       alertDialog(
         pick('すべて削除しますか？', 'Clear all notes?'),
         pick('このファイルに付けた名前とメモをすべて削除します。この操作は元に戻せません。', 'Delete all custom names and comments for this file? This cannot be undone.'),
@@ -1835,7 +1985,10 @@ export function showNotes(app) {
           },
         },
       );
-    }));
+    });
+    clear.disabled = empty;
+    chips.append(clear);
+    if (empty) body.append(el('p', 'hint', pick('書き出し・削除する項目はありません。', 'There are no entries to export or clear.')));
     body.append(chips);
   };
   const body = el('div');
@@ -2610,9 +2763,14 @@ export function showDebugger(app, addr) {
   let lastArgsKey = '';
   let focusedArgIndex = 0;
   const dummyArguments = new Set();
+  // What the reader put in for a missing pointer. Each value is a buffer number.
+  const supplied = { registers:new Map(), pointers:new Map(), externals:new Map(), zeros:new Map() };
+  const suppliedCount = () => supplied.registers.size + supplied.pointers.size + supplied.externals.size;
+  let pointersPlaced = false;
+  const explain = (code, message) => explainEmulatorFault(code, message, emu, supplied);
 
   sheet.body.append(el('div', 'hint',
-    fnName(app, addr) + '\n' +
+    fnName(app, addr) + '\n' + pick(`開始位置: ${addrHex(addr)}`, `Start address: ${addrHex(addr)}`) + '\n' +
     pick(
       'ブラウザ内で関数を実行します。実機のアプリは起動しません。',
       'Step through this function in the browser emulator without running the app.',
@@ -2637,24 +2795,62 @@ export function showDebugger(app, addr) {
     argWrap.append(field);
   }
   const argPresetBar = el('div', 'chips');
-  // Separate zeroed pages outside the bump allocator, recreated on reset.
-  const bufferAt = i => emu.heapBase + emu.heapSize + BigInt(i) * 4096n;
-  const preset = button('', 'chip', () => {
-    const targetIdx = focusedArgIndex;
-    if (targetIdx == null) return;
-    const dummyAddr = '0x' + bufferAt(targetIdx).toString(16);
-    dummyArguments.add(targetIdx);
-    argInputs[targetIdx].value = dummyAddr;
+  // Separate zeroed areas outside the bump allocator, recreated on reset. The
+  // gap between two of them keeps an overrun from reading the next one.
+  const bufferAt = i => emu.heapBase + emu.heapSize + BigInt(i) * BigInt(DUMMY_BYTES) * 2n + BigInt(DUMMY_BEFORE);
+  const mapBuffer = (at) => emu.mapZero(at - BigInt(DUMMY_BEFORE), DUMMY_BEFORE + DUMMY_BYTES, 'argument');
+  const nextBuffer = () => 4 + suppliedCount();
+  const atStop = () => dummyTarget(emu, supplied);
+  const fixesElsewhere = (target) => !!target && target.kind !== 'none' && !(target.kind === 'argument' && target.index < argInputs.length);
+  const supply = (target) => {
+    let where;
+    if (target.kind === 'argument' && target.index >= argInputs.length) {
+      supplied.registers.set(target.index, nextBuffer());
+      where = 'x' + target.index;
+    } else if (target.kind === 'argument') {
+      dummyArguments.add(target.index);
+      argInputs[target.index].value = '0x' + bufferAt(target.index).toString(16);
+      where = 'x' + target.index;
+    } else if (target.kind === 'load') {
+      supplied.pointers.set(target.slot, nextBuffer());
+      where = '0x' + target.slot.toString(16);
+    } else if (target.kind === 'zerofill') {
+      supplied.zeros.set(target.start, target.end);
+      where = target.name;
+    } else {
+      supplied.externals.set(target.at.toString(), nextBuffer());
+      where = pick(`${target.label} の戻り値`, `the result of ${target.label}`);
+    }
     if (!start()) return;
-    toast(pick(`x${targetIdx} にダミー領域（${dummyAddr}）をセットしました`, `Set x${targetIdx} to dummy buffer (${dummyAddr})`));
+    status.textContent = pick(`${where} に仮の領域をセットしました。「最後まで実行」か「1 命令進む」で、最初から実行し直します。`,
+      `Dummy buffer set for ${where}. Choose “Run to end” or “Step 1” to run again from the start.`);
+    toast(pick(`${where} に仮の領域をセットしました`, `Dummy buffer set for ${where}`));
+  };
+  const preset = button('', 'chip', () => { if (focusedArgIndex != null) supply({ kind:'argument', index:focusedArgIndex }); });
+  // Shown only when the pointer that was missing came from memory or from a call.
+  const presetSource = button('', 'chip', () => {
+    const target = atStop();
+    if (fixesElsewhere(target)) supply(target);
+  });
+  const clearSupplied = button('', 'chip', () => {
+    for (const kind of Object.values(supplied)) kind.clear();
+    start();
   });
   function updatePreset() {
+    const target = atStop();
+    const elsewhere = fixesElsewhere(target);
+    presetSource.hidden = !elsewhere;
+    if (elsewhere) presetSource.textContent = dummyLabel(target);
     preset.disabled = focusedArgIndex == null;
+    preset.hidden = elsewhere && preset.disabled;
     preset.textContent = preset.disabled
       ? pick('引数の欄を選択してダミー領域をセット', 'Select an argument to set a dummy buffer')
-      : pick('ダミー領域を引数にセット', 'Set dummy buffer as arg') + ' (x' + focusedArgIndex + ')';
+      : dummyLabel({ kind:'argument', index:focusedArgIndex });
+    const count = suppliedCount() + supplied.zeros.size;
+    clearSupplied.hidden = !count;
+    clearSupplied.textContent = pick(`追加した仮の領域を外す（${count}）`, `Remove the other dummy buffers (${count})`);
   }
-  argPresetBar.append(preset);
+  argPresetBar.append(presetSource, preset, clearSupplied);
   sheet.body.append(heading(pick('引数（x0〜x3）', 'Arguments (x0–x3)')), argWrap, argPresetBar);
 
   if (stagedPatchCount() > 0) {
@@ -2684,7 +2880,16 @@ export function showDebugger(app, addr) {
   }
 
   const chips = el('div', 'chips');
-  const status = el('div', 'hint', pick('まだ動かしていません。', 'Not started yet.'));
+  const status = el('div', 'hint debugger-status', pick('まだ動かしていません。', 'Not started yet.'));
+  const restartHint = el('div', 'hint', pick('再実行するには「はじめから」を押してください。', 'Choose “Reset” to run again.'));
+  restartHint.hidden = true;
+  const runButtons = [];
+  let prepared = false;
+  const syncRunButtons = () => {
+    const finished = prepared && !!emu.stopped;
+    for (const node of runButtons) node.disabled = !prepared || !!activeRun || finished;
+    restartHint.hidden = !finished;
+  };
   const regTable = el('div', 'regs mono');
   const traceBox = el('div', 'codeview small');
   const logBox = el('div');
@@ -2708,44 +2913,78 @@ export function showDebugger(app, addr) {
 
   const start = () => {
     abortRun('debugger-reset');
+    // REG-DEBUGGER-UI-STATE: a listing address without executable backing
+    // is not a completed trial with zero executed instructions.
+    if (emu.mapped(addr) === false) {
+      prepared = false;
+      status.textContent = pick(
+        `開始位置 ${addrHex(addr)} に実行可能なコードが見つかりません。`,
+        `No executable code is mapped at start address ${addrHex(addr)}.`,
+      );
+      syncRunButtons();
+      return false;
+    }
     const parsedValues = parseAllArgs();
-    if (!parsedValues) return false;
+    if (!parsedValues) { syncRunButtons(); return false; }
     args = parsedValues;
     lastArgsKey = args.map((v) => v.toString()).join(',');
     const keep = new Set(emu.breakpoints);   // 置いた目印は、やり直しても残す
     emu.reset();
     emu.breakpoints = keep;
     for (const i of dummyArguments) {
-      if (args[i] === bufferAt(i)) emu.mapZero(args[i], 4096, 'argument');
+      if (args[i] === bufferAt(i)) mapBuffer(args[i]);
     }
+    for (const number of [...supplied.registers.values(), ...supplied.pointers.values(), ...supplied.externals.values()]) mapBuffer(bufferAt(number));
+    for (const [at, number] of supplied.externals) emu.externalResults.set(at, bufferAt(number));
+    pointersPlaced = false;
     emu.setup(addr, args, { trackArguments:true });
+    prepared = true;
+    syncRunButtons();
+    for (const [index, number] of supplied.registers) emu.x[index] = bufferAt(number);
     status.textContent = pick('準備が完了しました。「1 命令進む」または「最後まで実行」を押してください。', 'Ready. Choose "Step 1" or "Run to end".');
     render();
     return true;
   };
 
   const ensureReadyForRun = () => {
+    if (!prepared || activeRun || emu.stopped) return false;
     const parsedValues = parseAllArgs();
     if (!parsedValues) return false;
     const nextKey = parsedValues.map((v) => v.toString()).join(',');
-    if (emu.stopped || nextKey !== lastArgsKey) {
+    if (nextKey !== lastArgsKey) {
       return start();
     }
     return true;
   };
 
+  /* Pointers go in before the first instruction, and count for nothing in the
+     origin of a value: they are what the caller would have left there. */
+  const placePointers = async () => {
+    if (pointersPlaced) return;
+    pointersPlaced = true;
+    for (const [from, to] of supplied.zeros) await emu.presetZeros(from, to);
+    for (const [slot, number] of supplied.pointers) await emu.presetPointer(slot, bufferAt(number));
+  };
+
+  const addRunButton = (label, style, action) => {
+    const node = button(label, style, action);
+    runButtons.push(node);
+    chips.append(node);
+  };
   chips.append(button(pick('はじめから', 'Reset'), 'chip', start));
-  chips.append(button(pick('1 命令進む', 'Step 1'), 'chip', async () => {
+  addRunButton(pick('1 命令進む', 'Step 1'), 'chip', async () => {
     if (!ensureReadyForRun()) return;
     abortRun('debugger-step-replaced');
     const controller = new AbortController();
     activeRun = controller;
+    syncRunButtons();
     try {
+      await placePointers();
       const r = await emu.step({ signal: controller.signal });
       if (controller.signal.aborted || activeRun !== controller || !sheet.root.isConnected) return;
       status.textContent = r.text ? (pick('実行: ', 'Executed: ') + r.text) : '';
       if (r.reason || emu.stopped) {
-        const explained = explainEmulatorFault(r.code || emu.faultCode || emu.stopCode, r.reason || emu.stopped, emu);
+        const explained = explain(r.code || emu.faultCode || emu.stopCode, r.reason || emu.stopped);
         status.textContent = status.textContent ? (status.textContent + '\n' + explained) : explained;
       }
       render();
@@ -2754,22 +2993,27 @@ export function showDebugger(app, addr) {
         status.textContent = explainEmulatorFault(error?.code, error?.message || String(error));
       }
     } finally {
-      if (activeRun === controller) activeRun = null;
+      if (activeRun === controller) {
+        activeRun = null;
+        syncRunButtons();
+      }
     }
-  }));
-  chips.append(button(pick('10 命令進む', 'Step 10'), 'chip', async () => {
+  });
+  addRunButton(pick('10 命令進む', 'Step 10'), 'chip', async () => {
     if (!ensureReadyForRun()) return;
     abortRun('debugger-step10-replaced');
     const controller = new AbortController();
     activeRun = controller;
+    syncRunButtons();
     try {
+      await placePointers();
       for (let i = 0; i < 10 && !emu.stopped; i++) {
         if (controller.signal.aborted || activeRun !== controller || !sheet.root.isConnected) return;
         await emu.step({ signal: controller.signal });
       }
       if (controller.signal.aborted || activeRun !== controller || !sheet.root.isConnected) return;
       status.textContent = emu.stopped
-        ? explainEmulatorFault(emu.faultCode || emu.stopCode, emu.stopped, emu)
+        ? explain(emu.faultCode || emu.stopCode, emu.stopped)
         : pick(emu.steps + ' 命令まで進みました。', 'Stepped to ' + emu.steps + ' instructions.');
       render();
     } catch (error) {
@@ -2777,27 +3021,34 @@ export function showDebugger(app, addr) {
         status.textContent = explainEmulatorFault(error?.code, error?.message || String(error));
       }
     } finally {
-      if (activeRun === controller) activeRun = null;
+      if (activeRun === controller) {
+        activeRun = null;
+        syncRunButtons();
+      }
     }
-  }));
-  chips.append(button(pick('最後まで実行', 'Run to end'), 'chip strong', async () => {
+  });
+  addRunButton(pick('最後まで実行', 'Run to end'), 'chip strong', async () => {
     if (!ensureReadyForRun()) return;
     abortRun('debugger-run-replaced');
     const controller = new AbortController();
     activeRun = controller;
+    syncRunButtons();
     status.textContent = pick('走らせています…', 'Running…');
     try {
+      await placePointers();
       await emu.run(50000, (n) => {
         if (!controller.signal.aborted && sheet.root.isConnected) status.textContent = pick(n + ' 命令…', n + ' instructions…');
       }, { signal:controller.signal });
       if (controller.signal.aborted || activeRun !== controller || !sheet.root.isConnected) return;
       const summary = emu.stopped
-        ? explainEmulatorFault(emu.faultCode || emu.stopCode, emu.stopped, emu)
+        ? explain(emu.faultCode || emu.stopCode, emu.stopped)
         : pick('ブレークポイントで止まりました。', 'Stopped at a breakpoint.');
+      // A run that failed halfway has no return value: x0 is only what was in it.
+      const result = emu.stopCode === 'program-return' ? pick('戻り値 x0', 'return x0') : pick('停止時の x0', 'x0 at the stop');
       status.textContent = summary +
         pick(
-          '\n合計 ' + emu.steps + ' 命令、戻り値 x0 = ' + hexBig(emu.x[0]) + '（10 進で ' + emu.x[0].toString() + '）',
-          '\nTotal ' + emu.steps + ' instructions, return x0 = ' + hexBig(emu.x[0]) + ' (decimal ' + emu.x[0].toString() + ')',
+          '\n合計 ' + emu.steps + ' 命令、' + result + ' = ' + hexBig(emu.x[0]) + '（10 進で ' + emu.x[0].toString() + '）',
+          '\nTotal ' + emu.steps + ' instructions, ' + result + ' = ' + hexBig(emu.x[0]) + ' (decimal ' + emu.x[0].toString() + ')',
         );
       render();
     } catch (error) {
@@ -2805,10 +3056,13 @@ export function showDebugger(app, addr) {
         status.textContent = explainEmulatorFault(error?.code, error?.message || String(error));
       }
     } finally {
-      if (activeRun === controller) activeRun = null;
+      if (activeRun === controller) {
+        activeRun = null;
+        syncRunButtons();
+      }
     }
-  }));
-  sheet.body.append(chips, status);
+  });
+  sheet.body.append(chips, status, restartHint);
 
   /* ブレークポイント: そこへ来たら止まる目印 */
   const bpInput = input(pick('0x… 止めたい場所', '0x… breakpoint address'), '');
@@ -2823,7 +3077,10 @@ export function showDebugger(app, addr) {
     emu.breakpoints.add(a.toString());
     bpInput.value = '';
     renderBreakpoints();
-    toast(pick(addrHex(a) + ' に置きました', 'Added breakpoint at ' + addrHex(a)));
+    toast(emu.mapped(a) === false
+      ? pick(`${addrHex(a)} に目印を追加しましたが、現在のファイルでは実行可能なコードがありません。`,
+        `Added a marker at ${addrHex(a)}, but no executable code is mapped there in this file.`)
+      : pick(addrHex(a) + ' に置きました', 'Added breakpoint at ' + addrHex(a)));
   }));
   sheet.body.append(bpBox);
 
@@ -2834,7 +3091,9 @@ export function showDebugger(app, addr) {
     for (const key of emu.breakpoints) {
       const a = BigInt(key);
       l.append(tapRow(addrHex(a), {
-        sub: pick('タップすると外します', 'Tap to remove'),
+        sub: emu.mapped(a) === false
+          ? pick('実行可能なコードなし · タップすると外します', 'No executable code mapped · tap to remove')
+          : pick('タップすると外します', 'Tap to remove'),
         onTap: () => { emu.breakpoints.delete(key); renderBreakpoints(); },
       }));
     }
@@ -2844,7 +3103,10 @@ export function showDebugger(app, addr) {
 
   const state = el('div', 'debug-state');
   const registers = el('section');
-  registers.append(heading(pick('レジスタ', 'Registers')), regTable);
+  registers.append(heading(pick('レジスタ', 'Registers')), el('div', 'hint', pick(
+    '読み取り専用です。最初に渡す x0〜x3 は「引数」で変更できます。',
+    'Read-only. Change the initial x0–x3 values in Arguments.',
+  )), regTable);
   const trace = el('section');
   trace.append(heading(pick('直近の命令', 'Recent instructions')), traceBox);
   state.append(trace, registers);
@@ -2858,9 +3120,8 @@ export function showDebugger(app, addr) {
     let a;
     const v = memAddr.value.trim();
     if (/^[xw]\d+$/i.test(v) || /^(sp|wsp|pc|xzr|wzr)$/i.test(v)) {
-      try { a = emu.get(v); } catch (err) {
-        toast(pick('レジスタ名が正しくありません', 'Invalid register name'));
-        memOut.replaceChildren(noteBox(explainEmulatorFault(err?.code, err?.message || String(err))));
+      try { a = emu.get(v); } catch {
+        memOut.replaceChildren(noteBox(pick('レジスタ名が正しくありません。', 'Invalid register name.')));
         return;
       }
     } else {
@@ -2873,19 +3134,25 @@ export function showDebugger(app, addr) {
       memOut.replaceChildren(codeBlock(dumpText(a, bytes)));
     } catch (err) {
       if (!sheet.root.isConnected) return;
-      memOut.replaceChildren(noteBox(explainEmulatorFault(err?.code, err?.message || String(err))));
+      // Inspect is a manual read, not an instruction that stopped execution.
+      memOut.replaceChildren(noteBox(pick(
+        `${addrHex(a)} から 64 バイトを表示できませんでした。読み取り可能な範囲を指定してください。`,
+        `Could not inspect 64 bytes at ${addrHex(a)}. Choose a readable address range.`,
+      )));
     }
   }));
   const memOut = el('div');
   memWrap.append(memOut);
 
   function render() {
-    if (emu.faultCode) focusedArgIndex = suggestedArgument(emu);
+    if (emu.faultCode) {
+      const target = atStop();
+      focusedArgIndex = target?.kind === 'argument' && target.index < argInputs.length ? target.index : null;
+    }
     updatePreset();
     regTable.replaceChildren();
     const regs = emu.registerList();
     for (const r of regs) {
-      if (r.value === 0n && /^x(1[1-9]|2\d|30)$/.test(r.name)) continue;   // 0 のままの退避用は隠す
       const changed = lastRegisters.has(r.name) && lastRegisters.get(r.name) !== r.value;
       lastRegisters.set(r.name, r.value);
       const row = el('div', changed ? 'reg changed' : 'reg');
@@ -2957,10 +3224,18 @@ export function showScript(app) {
   chips.append(button(pick('実行', 'Run'), 'chip strong', run), cancel);
   chips.append(button(pick('消す', 'Clear'), 'chip', () => { ta.value = ''; }));
   chips.append(button(pick('サンプル', 'Examples'), 'chip', () => {
-    menu(SAMPLES.map((s) => ({
-      label: s.title,
-      action: () => { ta.value = s.code; toast(s.why); },
-    })), window.innerWidth / 2, 160);
+    // The example descriptions can wrap to several lines on phones. A child
+    // sheet keeps its title and close button outside the scrollable list.
+    const examples = new Sheet(pick('サンプル', 'Examples'));
+    const rows = list();
+    for (const sample of SAMPLES) {
+      rows.append(tapRow(sample.title, { sub: sample.why, onTap: () => {
+        ta.value = sample.code;
+        closeChildSheet(examples);
+        ta.focus({ preventScroll: true });
+      } }));
+    }
+    examples.body.append(rows);
   }));
   chips.append(button(pick('使える命令', 'API reference'), 'chip', showScriptHelp));
   const status = el('span', 'mono');
@@ -3197,15 +3472,18 @@ export function showPlugins(app) {
     const status = el('div', 'hint', t('plugins.running'));
     const out = el('div', 'codeview small');
     s.body.append(status, out);
+    out.classList.add('plugin-result');
     const isCurrent = () => (
       !controller.signal.aborted
       && runController === controller
       && s.root.isConnected
       && sheet.root.isConnected
     );
-    const write = (line) => {
+    // REG-PLUGIN-ERROR-WRAP: only diagnostic rows wrap; regular tabular
+    // plugin output keeps its original whitespace and scrolling.
+    const write = (line, isError = false) => {
       if (!isCurrent()) return;
-      const row = el('div', 'cl');
+      const row = el('div', isError ? 'cl warn plugin-error-message' : 'cl');
       row.append(el('span', 'cl-text mono', line));
       out.append(row);
     };
@@ -3213,7 +3491,7 @@ export function showPlugins(app) {
       if (!isCurrent()) return;
       if (res?.error) {
         status.textContent = t('plugins.error');
-        write('⚠ ' + (res.timedOut ? t('plugins.runTimeout') : res.error));
+        write('⚠ ' + (res.timedOut ? t('plugins.runTimeout') : res.error), true);
       } else {
         status.textContent = t('plugins.finished');
         write(t('plugins.done'));
@@ -3221,7 +3499,7 @@ export function showPlugins(app) {
     }).catch((err) => {
       if (!isCurrent()) return;
       status.textContent = t('plugins.error');
-      write('⚠ ' + userError(err, t('plugins.runFailed')));
+      write('⚠ ' + userError(err, t('plugins.runFailed')), true);
     }).finally(() => {
       if (runController === controller) runController = null;
     });

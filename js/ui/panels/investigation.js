@@ -1,11 +1,12 @@
 import { prettyName } from '../../rtti.js';
 import { COVERAGE_LABELS, coverageReason, groupReportRows, reportPreset, reportSections, savedPlace, storedValueNote, structuralReason, supportingGapNotes } from '../auto-report-view.js';
 import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
-import { addrHex } from '../../format.js';
+import { addrHex, clipAround } from '../../format.js';
 import { goalLabel } from '../../goals.js';
 import { recordPinpointEvidence } from '../../analysis/pinpoint-evidence-store.js';
 import { VERDICT } from '../../evidence.js';
 import { investigationServiceFor } from '../../analysis/investigation-service.js';
+import { closureName } from '../../analysis/cxx/auto-rtti-wasm.js';
 import { pick } from '../../i18n.js';
 import { reasonText, statusNotice, statusCodeDetails } from '../primitives.js';
 import { reasonText as candidateReason, valueForm } from '../../narrate.js';
@@ -49,10 +50,8 @@ const REASON_LABELS = {
   'value-form':['受け取った量で値を書き換える形（何の値かは不明）', 'Changes a stored value by a given amount (which value is unknown)'],
   countdown:['残り時間を減らして0と比べる', 'Counts a stored time down to zero'],
 };
-function clipDetail(value, max = 36) {
-  const s = String(value ?? '').replace(/\s+/g, ' ').trim();
-  if (!s) return '';
-  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+function clipDetail(value, max = 36, word = '') {
+  return clipAround(value, max, word);
 }
 function safeAddrHex(value) {
   if (value == null) return '';
@@ -66,23 +65,36 @@ function reasonLabel(code) {
   return entry ? pick(entry[0], entry[1]) : structuralReason(code, pick) || String(code ?? '');
 }
 
+// REG-TYPE-TEXT (tests/ui/type-name-reason.test.mjs): the name of a C++ type is
+// stored as text too, and HP quoted "ZN9EventGame7Capsule16attachLifeEffect…E3$_0"
+// as if the game showed it. Say what it is, spelled like the class names.
+const TYPE_TEXT = /^(?:Z+N|N)K?(?:S[t\d]_?)?\d+[A-Za-z_]\w.*E/;
+function referencedType(text) {
+  if (typeof text !== 'string' || !TYPE_TEXT.test(text)) return null;
+  const name = closureName(text)?.className;
+  return name && name !== text ? name : null;
+}
+
 export function formatCandidateReason(reason) {
   if (!reason) return '';
   if (typeof reason === 'string') return reasonLabel(reason);
   const code = String(reason.code || '');
   const d = (reason.detail && typeof reason.detail === 'object') ? reason.detail : {};
-  const strText = clipDetail(d.text ?? d.string ?? reason.text ?? reason.string ?? '');
-  const symName = clipDetail(prettyName(d.name ?? reason.name ?? ''));
+  const strText = clipDetail(d.text ?? d.string ?? reason.text ?? reason.string ?? '', 36, d.term);
+  const symName = clipDetail(prettyName(d.name ?? reason.name ?? ''), 36, d.term);
   const fieldName = clipDetail(d.field ?? reason.field ?? '');
   const callerName = clipDetail(prettyName(d.fromName ?? d.caller ?? reason.caller ?? (code === 'caller-name' && symName ? symName : null) ?? safeAddrHex(d.from)));
   const calleeName = clipDetail(prettyName(d.toName ?? d.callee ?? reason.callee ?? (code === 'callee-name' && symName ? symName : null) ?? safeAddrHex(d.to)));
   const algoName = clipDetail(d.name ?? d.algo ?? reason.algo ?? '');
 
   switch (code) {
-    case 'string-ref':
+    case 'string-ref': {
+      const type = referencedType(d.text);
+      if (type) return pick(`型の名前「${clipDetail(type, 36, d.term)}」を参照`, `Refers to the type name “${clipDetail(type, 36, d.term)}”`);
       return strText
         ? pick(`"${strText}" を参照`, `Refers to "${strText}"`)
         : reasonLabel(code);
+    }
     case 'name-match': {
       const target = symName || clipDetail(d.term ?? '');
       return target
@@ -90,7 +102,7 @@ export function formatCandidateReason(reason) {
         : reasonLabel(code);
     }
     case 'class-owner': {
-      const owner = symName || clipDetail(d.owner);
+      const owner = symName || clipDetail(d.owner, 36, d.term);
       return owner ? pick(`クラス名「${owner}」が一致`, `Class name matches “${owner}”`) : reasonLabel(code);
     }
     case 'callee-name':
@@ -569,8 +581,20 @@ function staticEvidence(candidates, top) {
 // REG-LEAD-PREVIEW (tests/ui/investigation-candidate-presentation.test.mjs):
 // A sheet with only weak matches used to show no functions. Preview one per
 // kind without giving it a rank or changing the underlying evidence.
-function appendCandidateList(host, app, candidates, open, { showStructure = false, explicitLabel = false, ranked = null, answer = null } = {}) {
+function appendCandidateList(host, app, candidates, open, { showStructure = false, explicitLabel = false, ranked = null, answer = null, lead = null } = {}) {
   const groups = { main:[], names:[], structure:[], references:[], callees:[] };
+  // REG-HEADLINE-FIRST (tests/ui/investigation-candidate-presentation.test.mjs):
+  // the headline is chosen after reading instructions, the list by score before
+  // that. For ガチャ in TsumTsum the headline was sub_100981140 while row #1 was
+  // sub_100344884, and a headline outside the 40 rows was not listed at all.
+  // The function of the headline is therefore the first row; the rest keep
+  // their order. Being first does not lend it the verdict of a memory location.
+  const isLead = candidate => !!lead && !candidate.structuralOnly && navigableAddress(candidate.addr) === lead.address;
+  if (lead) {
+    const listed = candidates.find(isLead) ?? { addr:lead.address, reasons:lead.reasons };
+    candidates = [listed, ...candidates.filter(candidate => candidate !== listed)];
+  }
+  let leadEntry = null;
   const entries = candidates.map(candidate => {
     // REG-ANSWER-LABEL (tests/ui/investigation-candidate-presentation.test.mjs):
     // a name-only lead may now be the direct answer. Use its resolved
@@ -587,7 +611,14 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     const reasons = formatCandidateReasons(candidate.reasons, 2).join(' · ');
     const hint = candidate.bodyHint === 'numeric-store'
       ? pick('計算と書き込みを観測（範囲は推定）', 'Arithmetic and writes in an estimated range') : '';
-    const sub = [safeAddrHex(candidate.addr), reasons, hint].filter(Boolean).join(' · ');
+    const leads = isLead(candidate);
+    const same = !leads ? ''
+      : lead.location
+        ? lead.confirmed ? pick('上のメモリ位置を使う関数', 'Uses the memory location above')
+          : pick('上のメモリ位置候補に関連する関数', 'Associated with the candidate location above')
+        : lead.confirmed ? pick('上の答えと同じ関数', 'Same function as the answer above')
+          : pick('上の候補と同じ関数', 'Same function as the candidate above');
+    const sub = [safeAddrHex(candidate.addr), same, reasons, hint].filter(Boolean).join(' · ');
     const entry = {
       preview: !!hint || (candidate.structuralOnly && !!reasons),
       text: [name, symbol, sub].join(' ').normalize('NFC').toLowerCase(),
@@ -596,9 +627,14 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
         sub, right:'›', onTap:() => open(candidate.addr, candidate, 'pseudocode'),
       }),
     };
+    if (leads) leadEntry = entry;
     groups[group].push(entry);
     return entry;
   });
+  // A name-only headline must not wait in a folded group.
+  if (leadEntry && groups.main[0] !== leadEntry) {
+    for (const items of Object.values(groups)) if (items.includes(leadEntry)) items.splice(items.indexOf(leadEntry), 1);
+  } else leadEntry = null;
   const rows = items => {
     const result = list();
     result.append(...items.map(item => item.row()));
@@ -614,7 +650,7 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     return items.splice(Math.max(0, index), 1);
   };
   const namePreview = preview(groups.names);
-  const visible = [...groups.main.slice(0, 3), ...namePreview, ...groups.references.splice(0, 1),
+  const visible = [...(leadEntry ? [leadEntry] : []), ...groups.main.slice(0, 3), ...namePreview, ...groups.references.splice(0, 1),
     ...(showStructure ? groups.structure.splice(0) : preview(groups.structure)), ...groups.main.slice(3)];
   if (!visible.length && groups.callees.length) visible.push(groups.callees.shift());
   // REG-GOAL-COUNTS: 40 ranked names yield one preview and 39 folded
@@ -784,6 +820,16 @@ export function showCandidates(app, goal, previousCount = null) {
     appendCompleteness(host, result, { app, previousCount, onContinue:actions.resume(result.context?.strings) });
     appendLeadSampling(host, result);
     const pin = result.pin;
+    // REG-HEADLINE-MEASURED (tests/ui/investigation-candidate-presentation.test.mjs):
+    // "ambiguous" means that several answers were equally strong. For コイン in
+    // bainary-test it named sub_100424FC8, which only shows texts, above row #1,
+    // which writes the value saved as "coin"; for 即終了 it named x0 + 8 above the
+    // function that counts the shared time down. Such a first row leads instead.
+    // The verdict stays "ambiguous", and the undecided answer is still listed.
+    const measured = pin?.verdict === VERDICT.AMBIGUOUS && supportedCandidates[0]?.reasons?.some(reason =>
+      reason.code === 'countdown' || (reason.code === 'state-key' && reason.detail?.writes)) ? supportedCandidates[0] : null;
+    const shown = measured && navigableAddress(pin.top?.addr) !== navigableAddress(measured.addr)
+      ? { kind:'function', verdict:pin.verdict, top:{ ...measured, kind:'function' } } : pin;
     recordPinpointEvidence(app?.pinpointEvidence, { goal, query: goal?.text || goalLabel(goal) || '', epoch: initialGen ?? app?.backend?.gen ?? 0, candidates:supportedCandidates, pinpointResult: pin });
     const findCandidateByAddr = (targetAddr) => {
       const target = navigableAddress(targetAddr);
@@ -805,38 +851,45 @@ export function showCandidates(app, goal, previousCount = null) {
       notifyMission();
       openFunction(app, sheet, targetAddr, tab);
     };
-    const top = pin?.top;
-    const directAddress = navigableAddress(top?.addr ?? top?.function ?? top?.address);
-    const strongest = top && pin.verdict !== VERDICT.NONE
-      ? describeStrongestAnswer(app, goal, pin, directAddress != null ? functionCandidates : [])
-      : null;
-    const answerField = strongest?.answerField ?? null;
-    const isLocation = pin?.kind === 'location' || top?.kind === 'location';
-    const locationAccess = isLocation
-      ? (Array.isArray(top?.functions)
-          ? top.functions.map(fn => navigableAddress(fn?.addr)).find(addr => addr != null) ?? null
-          : null)
-        ?? (validatedLocationSiteAddresses(top).map(navigableAddress).find(addr => addr != null) ?? null)
-      : null;
-    const jumpAddress = strongest && !answerField
-      ? (directAddress ?? locationAccess ?? navigableAddress(top.representativeAddr) ?? navigableAddress(top.examples?.[0]?.fnVa))
-      : null;
+    const resolveAnswer = (answerPin) => {
+      const top = answerPin?.top;
+      const directAddress = navigableAddress(top?.addr ?? top?.function ?? top?.address);
+      const strongest = top && answerPin.verdict !== VERDICT.NONE
+        ? describeStrongestAnswer(app, goal, answerPin, directAddress != null ? functionCandidates : [])
+        : null;
+      const answerField = strongest?.answerField ?? null;
+      const isLocation = answerPin?.kind === 'location' || top?.kind === 'location';
+      const locationAccess = isLocation
+        ? (Array.isArray(top?.functions)
+            ? top.functions.map(fn => navigableAddress(fn?.addr)).find(addr => addr != null) ?? null
+            : null)
+          ?? (validatedLocationSiteAddresses(top).map(navigableAddress).find(addr => addr != null) ?? null)
+        : null;
+      const jumpAddress = strongest && !answerField
+        ? (directAddress ?? locationAccess ?? navigableAddress(top.representativeAddr) ?? navigableAddress(top.examples?.[0]?.fnVa))
+        : null;
+      return { top, directAddress, strongest, answerField, isLocation, jumpAddress };
+    };
+    const { top, directAddress, strongest, answerField, isLocation, jumpAddress } = resolveAnswer(shown);
     const hasAnswer = answerField || jumpAddress != null;
-    if ((hasAnswer || functionCandidates.length) && pin?.verdict !== VERDICT.CONFIRMED
+    if ((hasAnswer || functionCandidates.length) && shown?.verdict !== VERDICT.CONFIRMED
         && !functionCandidates.some(row => row.verdict === VERDICT.CONFIRMED)) {
       host.append(el('div', 'hint', staticEvidence(functionCandidates, hasAnswer ? top : null)));
     }
     if (hasAnswer) {
       const answer = el('section', 'answer-summary');
+      // REG-CANDIDATE-CONFIDENCE (tests/ux-a5-cancel-classtree-pinpoint.test.mjs):
+      // A likely or ambiguous match is an investigation lead, not a finding.
+      const confirmed = shown.verdict === VERDICT.CONFIRMED;
       answer.append(el('h3', null, answerField
-        ? pick('見つかったフィールド', 'Field result')
-        : isLocation ? pick('見つかったメモリ位置', 'Memory location result')
-        : pin.verdict === VERDICT.AMBIGUOUS ? pick('関数の候補', 'Function candidate')
-        : pick('最も強い答え', 'Strongest answer')));
+        ? confirmed ? pick('見つかったフィールド', 'Field result') : pick('フィールドの候補', 'Field candidate')
+        : isLocation
+          ? confirmed ? pick('見つかったメモリ位置', 'Memory location result') : pick('メモリ位置の候補', 'Memory location candidate')
+          : confirmed ? pick('最も強い答え', 'Strongest answer') : pick('関数の候補', 'Function candidate')));
       const { title, addrText, strongestReason } = strongest;
       const headingText = addrText && !title.includes(addrText) ? `${title} (${addrText})` : title;
       answer.append(el('div', 'fn-name', headingText));
-      const hintParts = [verdictLabel(pin.verdict), strongestReason].filter(Boolean);
+      const hintParts = [verdictLabel(shown.verdict), strongestReason].filter(Boolean);
       answer.append(el('div', 'hint', hintParts.join(' · ')));
       if (answerField) {
         const fieldRow = list();
@@ -873,6 +926,20 @@ export function showCandidates(app, goal, previousCount = null) {
         quick.append(pseudoBtn, asmBtn, patchBtn);
         answer.append(quick);
       }
+      if (shown !== pin) {
+        const other = resolveAnswer(pin);
+        if (other.answerField || other.jumpAddress != null) {
+          const rows = list();
+          rows.append(tapRow(other.strongest.title, {
+            sub:[other.answerField ? pick('別の候補（フィールド）', 'Another candidate (field)')
+              : other.isLocation ? pick('別の候補（メモリ位置）', 'Another candidate (memory location)') : pick('別の候補（関数）', 'Another candidate (function)'),
+              other.strongest.strongestReason].filter(Boolean).join(' · '),
+            right:'›', onTap:() => other.answerField ? showField(app, other.answerField.className, other.answerField.field)
+              : openCandidateFunction(other.jumpAddress, null, 'pseudocode'),
+          }));
+          answer.append(rows);
+        }
+      }
       host.append(answer);
     }
 
@@ -905,9 +972,13 @@ export function showCandidates(app, goal, previousCount = null) {
     host.append(el('div', 'sec-title', pick('関数候補一覧', 'Ranked function candidates')));
     appendCandidateList(host, app, functionCandidates, openCandidateFunction, {
       explicitLabel:!!goal.literalLabel, ranked:result.ranked,
+      lead:jumpAddress != null ? {
+        address:jumpAddress, location:isLocation, confirmed:shown.verdict === VERDICT.CONFIRMED,
+        reasons:Array.isArray(top.reasons) ? top.reasons : [],
+      } : null,
       answer:strongest && directAddress != null && !isLocation && !answerField
-        && pin.kind !== 'field' && top.kind !== 'field'
-        ? {address:directAddress, verdict:pin.verdict, title:strongest.title} : null,
+        && shown.kind !== 'field' && top.kind !== 'field'
+        ? {address:directAddress, verdict:shown.verdict, title:strongest.title} : null,
     });
   }).catch((error) => {
     progress.done();

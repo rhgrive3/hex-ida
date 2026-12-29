@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { analysisFromBinaryImage } from '../js/platform/analysis-result.js';
 import { SymbolIndex } from '../js/symbols.js';
 import { ProgramIndex } from '../js/program.js';
 
@@ -48,7 +49,15 @@ import { ProgramIndex } from '../js/program.js';
 const platformWorker = fs.readFileSync(new URL('../js/platform/worker.js', import.meta.url), 'utf8');
 const legacyWorker = fs.readFileSync(new URL('../js/worker-legacy.js', import.meta.url), 'utf8');
 const chained = fs.readFileSync(new URL('../js/chained.js', import.meta.url), 'utf8');
-assert.match(platformWorker, /names:\s*sorted\.map\(\(x\) => String\(x\.name \?\? ''\)\)/);
+// #549: exercise the actual platform producer, including sorting before transport.
+assert.match(platformWorker, /return analysisFromBinaryImage\(selected,/);
+const original = ['a\nb', '日本語', 'a\rb', '\tend'];
+const symbols = original.map((name,i)=>({ name, defined:true, address:0x1000n + BigInt(i*4) })).reverse();
+const produced = analysisFromBinaryImage({symbols});
+assert.deepEqual(produced.names, original);
+const transported = new SymbolIndex(structuredClone(produced));
+assert.equal(transported.symbolTransportValid, true);
+for (const {name,address} of symbols) assert.equal(transported.nameAt(address), name);
 assert.doesNotMatch(platformWorker, /names:\s*sorted\.map\([^\n]+\.join\('\\n'\)/);
 assert.match(legacyWorker, /names:\s*names\.slice\(0, n\)\.map/);
 assert.match(chained, /Object\.assign\(\{\}, result, \{ addrs, kinds, flags, names \}\)/);

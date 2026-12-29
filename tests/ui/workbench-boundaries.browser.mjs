@@ -379,6 +379,27 @@ async function explorerSizes(page) {
     assert.equal(r.metaDisplay, 'none', JSON.stringify(r));
     assert.equal(r.metaWidth, 0, JSON.stringify(r));
   }
+  // REG-EXPLORER-PSEUDO: row selection follows the remembered Calls tab.
+  // Its explicit Pseudo-C button must open that function directly instead.
+  const target = rows.first();
+  await page.evaluate(() => window.__app.setUiResume({ lastFunctionTab:'calls' }));
+  await target.locator('.ui-list-row-title').click();
+  await page.waitForURL(/\/function\/\d+\/calls$/);
+  const address = page.url().split('/').at(-2);
+  await page.evaluate(() => window.__hexUi.router.navigate('/explorer/functions'));
+  await target.getByRole('button', { name:/^(疑似Cで開く|Open in Pseudo-C)$/ }).click();
+  await page.waitForURL('**/function/' + address + '/pseudocode');
+  await page.evaluate(() => window.__hexUi.router.navigate('/explorer/functions'));
+  await rows.first().waitFor();
+  assert.doesNotMatch(await page.locator('.ui-edited-filter-chip').innerText(), /[（(]0[）)]/);
+  const total = page.locator('.ui-function-breakdown');
+  await total.waitFor();
+  const breakdown = await total.innerText();
+  assert.match(breakdown, /ライブラリ以外|Non-library/);
+  await page.evaluate(() => window.__hexUi.router.navigate('/results'));
+  await page.waitForFunction(expected => document.querySelector('.auto-index .ui-function-breakdown')?.innerText === expected, breakdown);
+  await page.evaluate(() => window.__hexUi.router.navigate('/explorer/functions'));
+  await rows.first().waitFor();
   const column = page.locator('.nt-column[data-column="size"]');
   for (const direction of ['descending', 'ascending', 'descending']) {
     await column.click();
@@ -396,6 +417,8 @@ async function explorerSizes(page) {
     const cells = await rows.first().evaluate(row => [...row.querySelectorAll('.ui-list-row-title, .ui-list-row-subtitle, .nt-size')]
       .map(n => getComputedStyle(n).whiteSpace === 'nowrap' && n.clientHeight > 0 && n.scrollHeight <= n.clientHeight + 1));
     assert.deepEqual(cells, [true,true,true]);
+    assert.ok(await rows.first().locator('.ui-row-pseudocode').isVisible());
+    assert.equal(await rows.first().locator('.ui-list-row-meta').isVisible(), false);
     await page.setViewportSize(viewport);
     await settle(page);
   }
@@ -485,6 +508,70 @@ async function toastClearance(page, main) {
   assert.ok(metrics.aloneMovedToCenter && metrics.stripInDock, JSON.stringify(metrics));
 }
 
+// REG-NARROW-TOOLS: exercise the shipped cascade, overlay stack and keyboard
+// routing. Examples are selected only; their code is never run.
+async function narrowToolSheets(page, main) {
+  await page.evaluate(async () => {
+    (await import('/js/i18n.js')).setLang('en');
+    (await import('/js/tools-base.js')).showScript(window.__app);
+  });
+  await page.getByRole('button', { name:'Examples', exact:true }).click();
+  const current = page.locator('.sheet:not(.parked)');
+  assert.equal(await current.locator('.sheet-title').textContent(), 'Examples');
+  const sample = current.getByRole('button', {name:/Search functions by name/});
+  assert.ok(await sample.isVisible());
+  await page.keyboard.press('Escape');
+  assert.equal(await current.locator('.sheet-title').textContent(), 'Script');
+  await page.getByRole('button', { name:'Examples', exact:true }).click();
+  await sample.click();
+  assert.equal(await current.locator('.sheet-title').textContent(), 'Script');
+  assert.match(await current.locator('textarea').inputValue(), /const word = 'init'/);
+  assert.equal(await current.locator('.script-result').textContent(), '');
+  await page.evaluate(async () => {
+    (await import('/js/ui.js')).closeAllSheets();
+    const {showTypes} = await import('/js/tools-base.js');
+    await showTypes({store:{get:key=>key==='currentRegion'?{}:null},
+      analyzeFunctionAt:async()=>({model:{instructions:[]}}),
+      notes:{typeOf:(_a,k)=>k==='ret'?('CUSTOM_T'.repeat(12)+' *'):null}}, 1n);
+  });
+  await current.getByRole('button',{name:/CUSTOM_T/}).click();
+  const checked=page.getByRole('menuitemcheckbox',{checked:true,name:'CUSTOM_T'.repeat(12)+' *',exact:true});
+  await checked.waitFor();
+  const picker=await page.locator('.menu').boundingBox();
+  assert.ok(picker.x>=0 && picker.x+picker.width<=page.viewportSize().width,JSON.stringify(picker));
+  await page.keyboard.press('Escape');
+  assert.equal(await current.locator('.sheet-title').textContent(), 'Arguments, Return & Variables');
+  assert.equal(await page.locator('.menu').count(),0);
+  await page.evaluate(async () => {
+    (await import('/js/ui.js')).closeAllSheets();
+    (await import('/js/ui/panels/search.js')).showSearch(window.__app,{kind:'hex'});
+  });
+  const bounds=await current.locator('.search-kind-controls .chips button').evaluateAll(bs=>bs.map(b=>{
+    const rect=b.getBoundingClientRect(),host=b.closest('.sheet-body').getBoundingClientRect();
+    return {x:rect.x,right:rect.right,y:rect.y,bottom:rect.bottom,hostX:host.x,hostRight:host.right};
+  }));
+  assert.equal(bounds.length,6);
+  for(const r of bounds) assert.ok(r.x>=r.hostX && r.right<=r.hostRight && r.bottom>r.y,JSON.stringify(r));
+  assert.ok(bounds[3].y>=bounds[0].bottom,'the last three modes occupy a second row');
+  await page.evaluate(async a=>{
+    (await import('/js/ui.js')).closeAllSheets();
+    window.__hexUi.router.navigate('/function/'+a+'/flow');
+  },main);
+  const panel=page.locator('[data-screen="function"]');
+  const flowTab=panel.locator('[role="tab"][aria-selected="true"]');
+  await flowTab.focus();
+  const was=await page.evaluate(a=>window.__app.bookmarks.has(BigInt(a)),main);
+  await page.keyboard.press('b');
+  assert.equal(await page.evaluate(a=>window.__app.bookmarks.has(BigInt(a)),main),!was);
+  await page.keyboard.press('b');
+  assert.equal(await page.evaluate(a=>window.__app.bookmarks.has(BigInt(a)),main),was);
+  await page.evaluate(async a=>(await import('/js/tools-base.js')).showCfg(window.__app,BigInt(a)),main);
+  await current.getByRole('button',{name:'How to read this graph'}).click();
+  const red=current.locator('li').filter({hasText:'Red edge'});
+  assert.match(await red.innerText(),/Path when the condition is false/);
+  assert.doesNotMatch(await current.innerText(),/[ぁ-んァ-ン一-龯]/);
+}
+
 async function samplePage(browser, server, locale, width, height, check) {
   const page = await browser.newPage({ viewport: { width, height }, locale, hasTouch: width < 900 });
   const errors = [];
@@ -512,6 +599,7 @@ async function samplePage(browser, server, locale, width, height, check) {
 const browser = await chromium.launch();
 const server = await serve();
 try {
+  await samplePage(browser, server, 'en', 360, 740, narrowToolSheets);
   for (const locale of ['ja-JP', 'en']) {
     for (const [width, height] of [[1440, 900], [820, 1180]]) {
       await samplePage(browser, server, locale, width, height, async (page, main) => {

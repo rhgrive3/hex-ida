@@ -193,7 +193,8 @@ test('assembly is a function tab between 疑似C and フロー, and opens the co
 
 test('explicit assembly fallbacks and the Space toggle carry their view intent; numeric links stay generic', () => {
   const base = read('js/ui/product-base.js');
-  for (const [label, count] of [['Read the assembly', 1], ['Open in Assembly', 2], ['Show it', 1]]) {
+  // The third Assembly action covers an ARM64 refusal without a JS retry.
+  for (const [label, count] of [['Read the assembly', 1], ['Open in Assembly', 3], ['Show it', 1]]) {
     const entries = [...base.matchAll(new RegExp("'" + label + "'", 'g'))];
     assert.equal(entries.length, count, label);
     for (const entry of entries) assert.match(base.slice(entry.index, entry.index + 190), /router\.navigate\(functionTabPath\((?:addr|a), 'assembly'\)\)/);

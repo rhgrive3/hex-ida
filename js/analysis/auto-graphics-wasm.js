@@ -6,7 +6,7 @@ import { getHexEngineExports } from '../core/hex-engine-wasm.js';
 import { getEngineMode } from '../core/hex-engine-bridge.js';
 import { requireAutoBatch, autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { runSteps } from '../core/steps.js';
-import { prioritizeFindings, scanSummaryText, summaryAddress } from './auto-summary-wasm.js';
+import { scanSummaryText, summaryAddress } from './auto-summary-wasm.js';
 
 const encoder = new TextEncoder();
 const MAX_BYTES = 8 * 1024 * 1024;
@@ -17,7 +17,7 @@ function* symbolRows(symbols) {
   if (!symbols) return;
   if (symbols.addrs && Array.isArray(symbols.names)) {
     const count = Math.min(symbols.addrs.length, symbols.names.length);
-    for (let i = 0; i < count; ++i) yield { name:symbols.names[i], addr:symbols.addrs[i] };
+    for (let i = 0; i < count; ++i) yield { name:symbols.names[i], addr:symbols.addrs[i], kind:symbols.kinds?.[i] };
   } else if (typeof symbols.all === 'function') yield* symbols.all() || [];
   else if (Array.isArray(symbols)) yield* symbols;
   else if (symbols instanceof Map) {
@@ -29,7 +29,7 @@ function* symbolRows(symbols) {
 function* rows(symbols, strings) {
   for (const row of symbolRows(symbols)) {
     const name = typeof row === 'string' ? row : row?.name ?? row?.demangled;
-    if (typeof name === 'string' && name) yield { name, source:'symbol', addr:row?.addr ?? null };
+    if (typeof name === 'string' && name) yield { name, source:'symbol', addr:row?.addr ?? null, symbolKind:row?.kind };
   }
   for (const row of strings || []) {
     const name = typeof row === 'string' ? row : row?.text;
@@ -55,90 +55,164 @@ function* pages(symbols, strings, maxItems) {
   if (items.length) yield { items, size:align(used) };
 }
 
+const CALLERS = 8;
+const known = (callers, addr) => addr != null && callers.some(c => c.addr === addr);
+
 function lookup(item, symbols, program, span) {
   const empty = { callers:[], complete:false };
   if (item.addr == null || !program) return empty;
   try {
-    let found;
+    const found = [];
     if (item.source === 'string') {
       // A data reference is not a call to the string's address (#5698).
       const address = summaryAddress(item.addr);
       if (address == null || !span || typeof program.functionsReferencing !== 'function') return empty;
-      found = program.functionsReferencing(address, BigInt(span), 8);
+      found.push(program.functionsReferencing(address, BigInt(span), CALLERS));
     } else {
       if (typeof program.callersOf !== 'function') return empty;
-      found = program.callersOf(item.addr);
+      found.push(program.callersOf(item.addr));
+      // REG-3D-ONE-API: code without a stub loads the API from its pointer slot.
+      const address = summaryAddress(item.addr);
+      if (item.symbolKind === SYMBOL_POINTER && address != null && typeof program.functionsReferencing === 'function') {
+        found.push(program.functionsReferencing(address, 1n, CALLERS + 1));
+      }
     }
-    const callers = (found || []).slice(0, 8).map(c => {
-      const addr = typeof c === 'object' ? c?.addr : c;
-      const name = addr != null && typeof symbols?.nameAt === 'function' ? symbols.nameAt(addr) : null;
-      return c?.site == null ? {addr, name} : {addr, name, site:c.site};
-    });
-    return { callers, complete:found != null && found.complete !== false && found.length <= 8 };
+    const callers = [];
+    let complete = true;
+    for (const [reads, rows] of found.entries()) {
+      complete &&= rows != null && rows.complete !== false;
+      for (const c of rows || []) {
+        const addr = typeof c === 'object' ? c?.addr : c;
+        const name = addr != null && typeof symbols?.nameAt === 'function' ? symbols.nameAt(addr) : null;
+        // The stub of the same API reads the slot to jump there; it is no user.
+        // An ELF .plt entry is in no function, so ask for the name at the read.
+        const reader = addr == null ? symbols?.nearest?.(c?.site)?.name : name;
+        if (reads && reader === item.name || known(callers, addr)) continue;
+        callers.push({addr, name, ...(c?.site != null && {site:c.site}), ...(reads && {via:'pointer'})});
+      }
+    }
+    return { callers:callers.slice(0, CALLERS), complete:complete && callers.length <= CALLERS };
   } catch (error) {
     if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
     return empty;
   }
 }
 
-function classify(spec, { items, size }) {
-  const n = items.length, out = size + n * 8, bytes = out + n * 8;
-  return requireAutoBatch(spec.domain, spec.operation, bytes, (run, buffer, ptr) => {
+/** One batch of texts: `width` input and `outWidth` output words per row. */
+function batch(domain, operation, items, size, width, outWidth, mode, row = null) {
+  const n = items.length, out = size + n * width * 4, bytes = out + n * outWidth * 4;
+  return requireAutoBatch(domain, operation, bytes, (run, buffer, ptr) => {
     const data = new Uint8Array(buffer, ptr, size);
-    const table = new Uint32Array(buffer, ptr + size, n * 2);
+    const table = new Uint32Array(buffer, ptr + size, n * width);
     let offset = 0;
     for (let i = 0; i < n; ++i) {
-      const row = items[i].bytes;
-      data.set(row, offset);
-      table[i * 2] = offset;
-      table[i * 2 + 1] = row.length;
-      offset += row.length;
+      const text = items[i].bytes;
+      data.set(text, offset);
+      table[i * width] = offset;
+      table[i * width + 1] = text.length;
+      row?.(table, i * width, i);
+      offset += text.length;
     }
-    if (run(ptr, bytes, size, out, n) !== 0) return null;
-    return new Uint32Array(buffer, ptr + out, n * 2).slice();
+    if (run(ptr, bytes, size, out, n, mode) !== 0) return null;
+    return new Uint32Array(buffer, ptr + out, n * outWidth).slice();
   });
+}
+const sizeOf = items => align(items.reduce((sum, item) => sum + item.bytes.length, 0));
+const LEADS = /** @type {const} */ (['auto_graphics_leads', 'hex_auto_graphics_leads']);
+
+// The kinds of a symbol in SymbolIndex: 1 is a stub, 2 a pointer slot.
+const SYMBOL_POINTER = 2;
+const FLAG = { text:1, import:2, function:4, shader:8, joined:16, used:32 };
+/** What a lead is, from the engine: a place in the code, or a text. */
+const ROLES = Object.freeze([null, 'function', 'import', 'symbol', 'shader', 'text']);
+const NO_NAME = new Uint8Array(0), MAX_NAME = 4096;
+
+/**
+ * REG-3D-ONE-API (tests/analysis/auto-graphics-lead-order.test.mjs). The engine
+ * says which rows are one lead and in which order the leads come; this only
+ * moves the evidence of the joined rows to their lead.
+ * @param {any[]} rows
+ */
+function joinLeads(rows) {
+  if (!rows.length) return rows;
+  // A row without a name is never joined. Shader source and other long texts are
+  // no names, and 320 of them would not fit in one batch, so they are sent empty.
+  const names = rows.map(row => ({ bytes:row.flags & FLAG.shader || row.bytes.length > MAX_NAME ? NO_NAME : row.bytes }));
+  const result = batch(...LEADS, names, sizeOf(names), 4, 3, 1, (table, at, i) => {
+    table[at + 2] = rows[i].flags | (rows[i].hit.callers.length ? FLAG.used : 0);
+    table[at + 3] = 0;
+  });
+  for (let i = 0; i < rows.length; ++i) {
+    const lead = rows[result[i * 3]], { hit, flags } = rows[i];
+    if (lead === rows[i]) continue;
+    // A method that logs its own name is no user of itself.
+    const users = hit.callers.filter(c => !known(lead.hit.callers, c.addr) && (hit.source !== 'string' || c.addr !== lead.hit.addr))
+      .map(c => hit.source === 'string' ? {...c, via:'text'} : c);
+    const callers = [...lead.hit.callers, ...users];
+    lead.hit = { ...lead.hit, callers:callers.slice(0, CALLERS),
+      xrefsComplete:lead.hit.xrefsComplete && hit.xrefsComplete && callers.length <= CALLERS,
+      also:[...(lead.hit.also ?? []), { addr:hit.addr, source:hit.source }, ...(hit.also ?? [])] };
+    if (!(lead.flags & (FLAG.function | FLAG.import)) && flags & FLAG.import) lead.flags |= FLAG.import | FLAG.joined;
+  }
+  const ordered = [];
+  for (let i = 0; i < rows.length && result[i * 3 + 2] !== 0xffffffff; ++i) {
+    const at = result[i * 3 + 2];
+    rows[at].hit.role = ROLES[result[at * 3 + 1]];
+    ordered.push(rows[at]);
+  }
+  return ordered;
 }
 
 const counts = values => Object.fromEntries(values.slice(1).map(v => [v, 0]));
 
 export function* graphicsSteps(specs, symbols, program, strings, options = {}) {
   const maxItems = Number.isSafeInteger(options.maxItems) && options.maxItems > 0 ? options.maxItems : Infinity;
-  const limit = Number.isSafeInteger(options.maxMatches) && options.maxMatches > 0 ? options.maxMatches : 64;
-  const groups = specs.map(spec => ({spec, kept:new Map()}));
+  const limit = Number.isSafeInteger(options.maxMatches) && options.maxMatches > 0 ? Math.min(options.maxMatches, 512) : 64;
+  const groups = specs.map(spec => ({spec, kept:[], seen:new Set(), limited:false}));
   for (const page of pages(symbols, strings, maxItems)) {
     for (const group of groups) {
       const {spec} = group;
-      const pairs = classify(spec, page);
-      const pending = new Map();
+      const pairs = batch(spec.domain, spec.operation, page.items, page.size, 2, 2, 0);
+      const pending = [];
       // PR #10225: discovery order is not rank. A referenced string can
-      // follow 64 unused imports, even on another page. Let the native
-      // summary order both the current batch and the bounded prior winners.
+      // follow 64 unused imports, even on another page. Let the engine
+      // order both the current batch and the bounded prior winners.
       function flush() {
-        if (!pending.size) return;
-        const rows = Array.from(pending.values());
-        const spans = new Uint32Array(rows.length);
-        if (rows.some(r => r.item.source === 'string')) {
-          scanSummaryText(rows.map(r => r.item.row), 3, (i, out, pos) => { spans[i] = out[pos + 5]; });
+        if (!pending.length) return;
+        const items = pending.map(row => row.item);
+        const spans = new Uint32Array(items.length);
+        const texts = items.filter(item => item.source === 'string');
+        let shader = null;
+        if (texts.length) {
+          scanSummaryText(items.map(item => item.row), 3, (i, out, pos) => { spans[i] = out[pos + 5]; });
+          shader = batch(...LEADS, texts, sizeOf(texts), 2, 2, 0);
         }
-        let i = 0;
-        for (const [key, {item, family, kind}] of pending) {
-          const {name, source, addr} = item;
-          const {callers, complete} = lookup(item, symbols, program, spans[i++]);
-          const hit = {[spec.label]:family, kind, name, source, addr, callers, xrefsComplete:complete};
-          group.kept.set(key, {key, hit, actionable:callers.length > 0, level:'normal'});
-        }
-        pending.clear();
-        const ranked = prioritizeFindings(Array.from(group.kept.values()));
-        group.kept = new Map(ranked.slice(0, limit).map(row => [row.key, row]));
+        let text = 0;
+        const rows = pending.map(({item, family, kind}, i) => {
+          const {name, source, addr, symbolKind, bytes} = item;
+          const {callers, complete} = lookup(item, symbols, program, spans[i]);
+          const flags = source === 'string' ? FLAG.text | (shader[2 * text++] ? FLAG.shader : 0)
+            : symbolKind === 1 || symbolKind === SYMBOL_POINTER ? FLAG.import : 0;
+          const code = source === 'symbol' && addr != null && typeof symbols?.isFunctionStart === 'function' && symbols.isFunctionStart(addr);
+          return { bytes, flags:flags | (code ? FLAG.function : 0),
+            hit:{[spec.label]:family, kind, name, source, addr, callers, xrefsComplete:complete} };
+        });
+        pending.length = 0;
+        const ranked = joinLeads([...group.kept, ...rows]);
+        // REG-3D-LEADS (tests/ui/graphics-leads.test.mjs): 70 uses of
+        // glDepthMask read as "64 found". Record that the limit dropped some.
+        if (ranked.length > limit) group.limited = true;
+        group.kept = ranked.slice(0, limit);
       }
       for (let i = 0; i < page.items.length; ++i) {
         const family = spec.names[pairs[2*i]], kind = spec.kinds[pairs[2*i+1]];
         if (!family || !kind) continue;
         const item = page.items[i];
-        const key = JSON.stringify([item.source, family, kind, item.name, item.addr?.toString()]);
-        if (group.kept.has(key) || pending.has(key)) continue;
-        pending.set(key, {item, family, kind});
-        if (pending.size === 256) {
+        const key = JSON.stringify([item.source, item.name, item.addr?.toString()]);
+        if (group.seen.has(key)) continue;
+        group.seen.add(key);
+        pending.push({item, family, kind});
+        if (pending.length === 256) {
           flush();
           yield;
         }
@@ -147,14 +221,14 @@ export function* graphicsSteps(specs, symbols, program, strings, options = {}) {
       yield;
     }
   }
-  return groups.map(({spec, kept}) => {
-    const matches = Array.from(kept.values(), row => row.hit);
+  return groups.map(({spec, kept, limited}) => {
+    const matches = kept.map(row => row.hit);
     const byFamily = counts(spec.names), byKind = counts(spec.kinds);
     for (const match of matches) {
       byFamily[match[spec.label]]++;
       byKind[match.kind]++;
     }
-    return {total:matches.length, [spec.countKey]:byFamily, byKind, matches};
+    return {total:matches.length, [spec.countKey]:byFamily, byKind, matches, ...(limited && {limited})};
   });
 }
 

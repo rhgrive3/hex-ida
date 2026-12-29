@@ -1,0 +1,654 @@
+{
+  "schemaVersion": 1,
+  "issue": "#10090",
+  "beforeCommit": "821b85459ceb0a4805cd868c45d124c5cb192ee0",
+  "afterCommit": "c319c1dd2185e42cf619f760e07314b3a1000e16",
+  "measurement": "tools/decompiler/quality/measure.mjs measureGoldenManifest with runClang and clang-18. The old engine reproduces all 45 saved output hashes. Main and rebuilt WASM produce identical bytes for all 45 functions.",
+  "note": "The meter reports frame in _main. It is declared after the inline struct stack_frame definition. Counts include the diagnostic. Syntax and byte checks do not establish runtime equivalence.",
+  "before": {
+    "totalBytes": 6684,
+    "clangPass": 15,
+    "undeclaredNames": 38,
+    "emptyBlocks": 3,
+    "lines": 415
+  },
+  "after": {
+    "totalBytes": 11172,
+    "clangPass": 45,
+    "undeclaredNames": 1,
+    "emptyBlocks": 0,
+    "lines": 458
+  },
+  "functions": [
+    {
+      "id": "p00_simple_01_ret_only",
+      "reason": "The void return no longer supplies an integer value.",
+      "before": {
+        "bytes": 52,
+        "clangPass": false,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 71,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p00_simple_02_atexit_wzr",
+      "reason": "The WZR return uses uint32_t for the zero result.",
+      "before": {
+        "bytes": 37,
+        "clangPass": true,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 60,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p00_simple_03_arithmetic_wrap",
+      "reason": "The wrapped zero uses the W-register result width and unsigned type.",
+      "before": {
+        "bytes": 46,
+        "clangPass": true,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 69,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p00_simple_04_bkey_frame_zero",
+      "reason": "Frame setup no longer emits undeclared saved-register temporaries before returning zero.",
+      "before": {
+        "bytes": 112,
+        "clangPass": false,
+        "undeclaredNames": 2
+      },
+      "after": {
+        "bytes": 61,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p01_memory_01_threaded_int_entry",
+      "reason": "The store uses a 64-bit pointer at in_sp and drops a value return from a void function.",
+      "before": {
+        "bytes": 80,
+        "clangPass": false,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 93,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p01_memory_02_copy_word",
+      "reason": "The word copy uses typed 64-bit pointers and omits a spurious value return.",
+      "before": {
+        "bytes": 105,
+        "clangPass": false,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 82,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p01_memory_03_memory_forward",
+      "reason": "A local sv_16 represents the stack slot forwarded to the addition.",
+      "before": {
+        "bytes": 167,
+        "clangPass": false,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 119,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p01_memory_04_read_fields",
+      "reason": "Offsets 8 and 12 use 32-bit indexing instead of field access on void*.",
+      "before": {
+        "bytes": 140,
+        "clangPass": false,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 85,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p01_memory_05_thing_update",
+      "reason": "The update indexes two 32-bit fields and adds its explicit second argument.",
+      "before": {
+        "bytes": 165,
+        "clangPass": false,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 110,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p02_branch_loop_01_conditional_value",
+      "reason": "Both branches assign the value that reaches the return.",
+      "before": {
+        "bytes": 93,
+        "clangPass": true,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 176,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p02_branch_loop_02_sum_to",
+      "reason": "The loop initializes the induction variable and accumulator and emits their updates.",
+      "before": {
+        "bytes": 101,
+        "clangPass": true,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 270,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p03_fp_atomic_01_scalar_arith",
+      "reason": "A scalar floating-point addition produces a double return.",
+      "before": {
+        "bytes": 51,
+        "clangPass": false,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 105,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p03_fp_atomic_02_compare_branch",
+      "reason": "The FP comparison selects a product or a difference instead of returning an integer on both paths.",
+      "before": {
+        "bytes": 125,
+        "clangPass": false,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 161,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p03_fp_atomic_03_acquire_load",
+      "reason": "The load uses a typed atomic builtin with sequentially consistent ordering.",
+      "before": {
+        "bytes": 89,
+        "clangPass": false,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 160,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p03_fp_atomic_04_release_store",
+      "reason": "The store uses a typed atomic builtin with sequentially consistent ordering and a void result.",
+      "before": {
+        "bytes": 84,
+        "clangPass": false,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 125,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p04_calls_01_dispatch_entry",
+      "reason": "The dispatch table load is cast to a function pointer taking the two forwarded arguments.",
+      "before": {
+        "bytes": 222,
+        "clangPass": false,
+        "undeclaredNames": 2
+      },
+      "after": {
+        "bytes": 166,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p04_calls_02_dispatch_entry_none_flags",
+      "reason": "With default flags the dispatch also uses a typed indirect call without frame-save temporaries.",
+      "before": {
+        "bytes": 239,
+        "clangPass": false,
+        "undeclaredNames": 2
+      },
+      "after": {
+        "bytes": 183,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p05_frame_bl_01_greet",
+      "reason": "The greeting call takes an explicit pointer derived from the declared global.",
+      "before": {
+        "bytes": 205,
+        "clangPass": false,
+        "undeclaredNames": 3
+      },
+      "after": {
+        "bytes": 215,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p05_frame_bl_02_direct_call",
+      "reason": "The direct call forwards a2 and a3 before adding one to the result.",
+      "before": {
+        "bytes": 192,
+        "clangPass": false,
+        "undeclaredNames": 2
+      },
+      "after": {
+        "bytes": 144,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p05_frame_bl_03_threaded_mem_entry",
+      "reason": "The threaded entry uses sv_16 for the value passed through sub_102C.",
+      "before": {
+        "bytes": 293,
+        "clangPass": false,
+        "undeclaredNames": 2
+      },
+      "after": {
+        "bytes": 193,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p06_frame_vcall_01_virtual_call",
+      "reason": "The virtual call uses a typed vtable load and passes the receiver and constant 7.",
+      "before": {
+        "bytes": 210,
+        "clangPass": false,
+        "undeclaredNames": 2
+      },
+      "after": {
+        "bytes": 125,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p06_frame_vcall_02_thing_interact",
+      "reason": "The virtual call passes the second receiver and a 32-bit indexed field from the first argument.",
+      "before": {
+        "bytes": 271,
+        "clangPass": false,
+        "undeclaredNames": 2
+      },
+      "after": {
+        "bytes": 156,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p07_frame_branch_bl_01_apply_damage",
+      "reason": "The damage update assigns its merged return on both branches and preserves it across a call.",
+      "before": {
+        "bytes": 544,
+        "clangPass": false,
+        "undeclaredNames": 3
+      },
+      "after": {
+        "bytes": 544,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p08_frame_multicall_01_main",
+      "reason": "The saved registers and overlapping stack slots share a declared stack_frame object named frame.",
+      "before": {
+        "bytes": 508,
+        "clangPass": false,
+        "undeclaredNames": 6
+      },
+      "after": {
+        "bytes": 1104,
+        "clangPass": true,
+        "undeclaredNames": 1
+      }
+    },
+    {
+      "id": "p09_objc_01_foo_count",
+      "reason": "The getter uses local stack slots and a declared global offset for the indexed load.",
+      "before": {
+        "bytes": 223,
+        "clangPass": false,
+        "undeclaredNames": 1
+      },
+      "after": {
+        "bytes": 241,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p09_objc_02_foo_set_count",
+      "reason": "The setter uses typed stack slots and a declared global offset for the store.",
+      "before": {
+        "bytes": 278,
+        "clangPass": false,
+        "undeclaredNames": 1
+      },
+      "after": {
+        "bytes": 291,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p09_objc_03_foo_cat_p",
+      "reason": "The category method uses local stack slots and retains the constant return of 7.",
+      "before": {
+        "bytes": 126,
+        "clangPass": false,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 156,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p10_udf_tail_01_copy_word",
+      "reason": "The fixed-width integer header makes the unchanged decrement expression self-contained.",
+      "before": {
+        "bytes": 52,
+        "clangPass": true,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 74,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p10_udf_tail_02_bump_page",
+      "reason": "The fixed-width integer header makes the unchanged page increment self-contained.",
+      "before": {
+        "bytes": 57,
+        "clangPass": true,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 79,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p11_global_thunk_01_adrp_add_getter",
+      "reason": "The global getter declares the base and returns the adjusted address as a pointer.",
+      "before": {
+        "bytes": 63,
+        "clangPass": false,
+        "undeclaredNames": 1
+      },
+      "after": {
+        "bytes": 140,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p11_global_thunk_02_frame_bl_tail",
+      "reason": "The tail call receives the first call result without exposing frame saves as arguments.",
+      "before": {
+        "bytes": 215,
+        "clangPass": false,
+        "undeclaredNames": 3
+      },
+      "after": {
+        "bytes": 179,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p12_ir_pipeline_01_sdiv64",
+      "reason": "Signed 64-bit division emits explicit zero-divisor and minimum-overflow handling.",
+      "before": {
+        "bytes": 76,
+        "clangPass": true,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 259,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p12_ir_pipeline_02_udiv64",
+      "reason": "Unsigned 64-bit division handles a zero divisor before adding two.",
+      "before": {
+        "bytes": 78,
+        "clangPass": true,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 130,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p12_ir_pipeline_03_sdiv32",
+      "reason": "Signed 32-bit division emits the zero-divisor and minimum-overflow cases with explicit widths.",
+      "before": {
+        "bytes": 76,
+        "clangPass": true,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 236,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p12_ir_pipeline_04_swift_abi_x20_x22",
+      "reason": "The fixed-width header is added while the Swift self and async parameters are retained.",
+      "before": {
+        "bytes": 125,
+        "clangPass": true,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 147,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p12_ir_pipeline_05_large_68w",
+      "reason": "Both predecessors initialize the merge value used by the long arithmetic chain.",
+      "before": {
+        "bytes": 97,
+        "clangPass": true,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 571,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p13_general_01_simd_vector_add",
+      "reason": "The NEON helper and 128-bit vector return expose the lane addition.",
+      "before": {
+        "bytes": 51,
+        "clangPass": false,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 1965,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p13_general_02_frame_adrp_bl_ret",
+      "reason": "A declared global and explicit pointer argument replace untyped frame temporaries in the call.",
+      "before": {
+        "bytes": 212,
+        "clangPass": false,
+        "undeclaredNames": 3
+      },
+      "after": {
+        "bytes": 222,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p13_general_03_adrp_xzr_qstore_ldar",
+      "reason": "The 128-bit store helper and atomic load preserve both memory operations.",
+      "before": {
+        "bytes": 146,
+        "clangPass": false,
+        "undeclaredNames": 1
+      },
+      "after": {
+        "bytes": 795,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p13_general_04_mixed_div_csel_ldnp_fcvt",
+      "reason": "The mixed operations initialize the input and guard the divisions at their respective widths.",
+      "before": {
+        "bytes": 224,
+        "clangPass": false,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 601,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "p13_general_05_large_70w",
+      "reason": "The long call sequence forwards three arguments and adds 65 without undeclared frame temporaries.",
+      "before": {
+        "bytes": 218,
+        "clangPass": false,
+        "undeclaredNames": 2
+      },
+      "after": {
+        "bytes": 162,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "t0_01_add_pair",
+      "reason": "Both inputs are narrowed for the 32-bit sum and the result uses uint32_t.",
+      "before": {
+        "bytes": 65,
+        "clangPass": true,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 108,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "t0_02_ret42",
+      "reason": "The constant 42 is returned as a 32-bit unsigned result.",
+      "before": {
+        "bytes": 37,
+        "clangPass": true,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 60,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "t0_03_const_fold",
+      "reason": "The folded constant 30 is returned as a 32-bit unsigned result.",
+      "before": {
+        "bytes": 42,
+        "clangPass": true,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 65,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    },
+    {
+      "id": "t0_04_sub_add_chain",
+      "reason": "The fixed-width header is added while preserving the add and subtract chain.",
+      "before": {
+        "bytes": 92,
+        "clangPass": true,
+        "undeclaredNames": 0
+      },
+      "after": {
+        "bytes": 114,
+        "clangPass": true,
+        "undeclaredNames": 0
+      }
+    }
+  ]
+}

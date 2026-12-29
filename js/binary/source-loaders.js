@@ -1,8 +1,8 @@
 import { detectBinary } from './detect.js';
 import { parseELF } from './elf-loader.js';
-import { prefetchELFRanges } from './elf-prefetch.js';
+import { prefetchELFMetadata } from './elf-prefetch.js';
 import { ByteView } from './reader.js';
-import { asByteSource } from './source.js';
+import { asByteSource, readBoundedRange } from './source.js';
 import { parseSourceRanges } from './source-reader.js';
 import { scanSourceStrings } from '../bytesource/strings.js';
 import { sliceArchName, selectDefaultFatSlice, validateFatSlice, validateFatContainer, probePastEndArm64SliceAsync, parseInnerMachOHeader } from './macho-fat.js';
@@ -40,28 +40,6 @@ const FAT_KINDS = new Map([
   ['bebafeca', { bits: 32, littleEndian: true }],
   ['bfbafeca', { bits: 64, littleEndian: true }],
 ]);
-
-// A valid ByteSource may cap every single read (maxReadLength). Fixed-size
-// probes and variable-length container metadata (the FAT slice table, 20/32
-// bytes per slice) must be materialized through bounded chunk reads instead of
-// one readExactly that can exceed the declared per-read ceiling (#5896, #6129).
-async function readBoundedRange(source, offset, length, signal) {
-  const limit = Number(source.maxReadLength);
-  if (!Number.isSafeInteger(limit) || limit <= 0 || length <= limit) {
-    return source.readExactly(offset, length, { signal });
-  }
-  const chunks = [];
-  let done = 0;
-  while (done < length) {
-    const take = Math.min(limit, length - done);
-    chunks.push(await source.readExactly(offset + BigInt(done), take, { signal }));
-    done += take;
-  }
-  const out = new Uint8Array(length);
-  let at = 0;
-  for (const chunk of chunks) { out.set(chunk, at); at += chunk.byteLength; }
-  return out;
-}
 
 export async function openBinarySource(input, opts = {}) {
   const sourceOptions = opts.source || {};
@@ -116,15 +94,21 @@ export async function parseELFSource(input, opts = {}, _prefix = null, rangeOpti
 async function parseELFSourceWithPrefix(source, opts, prefix, rangeOptions) {
   const ranges = withSignal(rangeOptions, opts.signal);
   let initial = [{ offset: 0n, bytes: prefix }];
+  let partialPrefetch = null;
   if (rangeOptions.prefetch !== false && opts.prefetch !== false) {
     try {
-      const prefetched = await prefetchELFRanges(source, prefix, ranges);
-      if (prefetched.length > 0) initial = prefetched;
-    } catch {
-      // prefetch is best-effort optimization; fall back to normal miss/restart loop
+      const { chunks, pending } = await prefetchELFMetadata(source, prefix, ranges);
+      if (chunks.length) {
+        initial = chunks;
+        partialPrefetch = pending;
+      }
+    } catch (error) {
+      // Budget exhaustion returns partial ranges. Only retry failed probes,
+      // never an explicitly cancelled load.
+      if (ranges.signal?.aborted || error?.name === 'AbortError') throw error;
     }
   }
-  const rangesWithInitial = { ...ranges, initial };
+  const rangesWithInitial = { ...ranges, initial, partialPrefetch };
   const image = await parseSourceRanges(source, parseELF, opts, rangesWithInitial);
   return withStrings(image, source, opts);
 }

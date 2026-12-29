@@ -1,6 +1,6 @@
 // @ts-check
 import { StateKeyScan, rangesOf } from './state-key-wasm.js';
-import { QUANTITIES, UNRELATED } from './quantity-words.js';
+import { QUANTITIES, UNRELATED, UNRELATED_PAIRS } from './quantity-words.js';
 
 /* Rank hints from labels shown, saved or loaded next to a field of an object.
  *
@@ -389,7 +389,7 @@ export class MemberLabelIndex extends StateKeyScan {
   // Which texts name which quantity.
   async match() {
     const terms = QUANTITIES.flatMap((q, i) => q.words.map(word => ({ quantity:i, bytes:encoder.encode(word) })))
-      .concat(UNRELATED.map(word => ({ quantity:NO_QUANTITY, bytes:encoder.encode(word) })));
+      .concat([...UNRELATED, ...UNRELATED_PAIRS].map(word => ({ quantity:NO_QUANTITY, bytes:encoder.encode(word) })));
     for (const q of QUANTITIES) this.labels.set(q.id, []);
     for (let from = 0; from < this.texts.length;) {
       const rows = [];

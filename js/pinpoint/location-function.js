@@ -165,7 +165,10 @@ export function groupSites(list, program, fields, className) {
   const byFunc = new Map();
 
   for (const s of list || []) {
-    const fn = typeof program?.functionStartOf === 'function' ? program.functionStartOf(s.addr) : (typeof program?.functionRange === 'function' ? program.functionRange(s.addr)?.start ?? null : null);
+    // REG-LOCATION-RANGE-ONLY (tests/location-write-site.test.mjs): a range
+    // for a known start cannot identify the function containing 0x1010.
+    // Keep each site separate when the caller only supplies functionRange.
+    const fn = typeof program?.functionStartOf === 'function' ? program.functionStartOf(s.addr) : null;
     const key = fn != null ? fn.toString() : 's' + s.addr.toString();
     if (!byFunc.has(key)) {
       const owner = fn != null && fields ? fields.ownerOf(fn) : null;

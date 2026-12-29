@@ -320,3 +320,48 @@ test('normalizeIntegrityWarnings: excludes budget/limit warnings from truncation
     assert.deepEqual(res.warnings, [msg]);
   }
 });
+
+test('REG-OPEN-IDENTITY: read once alongside parsing, publish only the committed file', async () => {
+  const { createHash } = await import('node:crypto');
+  const { backend, platform, legacy } = createBackendPair();
+  const bytes = new Uint8Array([0xcf,0xfa,0xed,0xfe,1,2,3,4]);
+  const expected = 'bin_sha256_' + createHash('sha256').update(bytes).digest('hex');
+  const old = new File(['previous'],'old');
+  backend.file = old;
+  backend.binaryId = 'previous';
+  let read = 0;
+  const file = new File([bytes],'new');
+  file.slice = (a,b) => {
+    if (b === bytes.length) read++;
+    return Blob.prototype.slice.call(file,a,b);
+  };
+  const open = backend.open(file);
+  await tick();
+  const early = read;
+  assert.equal(backend.file,old);
+  assert.equal(backend.binaryId,'previous');
+  platform.reply(platform.sent.find(x=>x.t==='open'), { formatId:'macho', slices:[] });
+  legacy.reply(legacy.sent.find(x=>x.t==='open'), { format:'Mach-O', slices:[] });
+  await open;
+  assert.equal(await backend.ensureBinaryId(),expected);
+  assert.equal(read,1);
+  assert.equal(early,1);
+  backend.dispose();
+});
+
+test('REG-OPEN-IDENTITY: failed open cannot replace the prior identity', async () => {
+  const { backend, platform, legacy } = createBackendPair();
+  const old = new File(['previous'],'old');
+  backend.file = old;
+  backend.binaryId = 'previous';
+  const file = new File([Uint8Array.of(0xcf,0xfa,0xed,0xfe,7)],'broken');
+  const open = backend.open(file);
+  await tick();
+  platform.reply(platform.sent.find(x=>x.t==='open'), { formatId:'macho', slices:[] });
+  legacy.reply(legacy.sent.find(x=>x.t==='open'), null, {ok:false,error:'bad input'});
+  await assert.rejects(open,/bad input/);
+  await tick();
+  assert.equal(backend.file,old);
+  assert.equal(await backend.ensureBinaryId(),'previous');
+  backend.dispose();
+});

@@ -280,20 +280,8 @@
   -webkit-overflow-scrolling: touch;
   counter-reset: hex-line;
 }
-.product-ui-ready .ui-reading-hint:not([hidden]) {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 14px;
-  line-height: 1.55;
-}
-.product-ui-ready .ui-reading-hint > span { white-space: nowrap; }
-.product-ui-ready .ui-reading-hint > div { flex-basis: 100%; }
-.product-ui-ready .ui-reading-hint code { color: var(--ui-text); font-weight: 600; }
+.product-ui-ready .ui-reading-hint { line-height: 1.55; }
 .product-ui-ready .ui-pseudocode.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
-@media (max-width: 520px) {
-  .product-ui-ready .ui-reading-hint:not([hidden]) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .product-ui-ready .ui-reading-hint > div { grid-column: 1 / -1; }
-}
 .product-ui-ready .ui-pseudocode-line {
   display: block;
   position: relative;
@@ -406,6 +394,7 @@
 }
 .product-ui-ready .ui-explorer-content > .ui-hint { margin-bottom: var(--ui-space-3); }
 .product-ui-ready .ui-runtime-result { margin-top: var(--ui-space-4); display: grid; gap: var(--ui-space-3); min-width: 0; }
+.product-ui-ready .ui-user-prototype { margin: 0; padding: 4px 12px; color: var(--ui-text-muted); font-size: var(--ui-font-sm); overflow-wrap: anywhere; }
 .product-ui-ready .ui-decompiler-provenance { display: grid; gap: var(--ui-space-3); min-width: 0; }
 .product-ui-ready .ui-help-answer { margin: 0; line-height: var(--ui-line); }
 .product-ui-ready .ui-glossary-short { display: block; margin-bottom: var(--ui-space-2); color: var(--ui-accent-strong); }
@@ -532,6 +521,9 @@
 .product-ui-ready .ui-pseudocode .tok-num { color: var(--syntax-num); }
 .product-ui-ready .ui-pseudocode .tok-str { color: var(--syntax-str, var(--syntax-reg)); }
 .product-ui-ready .ui-pseudocode .tok-cmt { color: var(--syntax-muted); font-style: italic; }
+/* A gap already stated in full above. The full note stays in the text for Copy and Find. */
+.product-ui-ready .ui-pseudocode .tok-note-again { font-size: 0; }
+.product-ui-ready .ui-pseudocode .tok-note-again::before { content: attr(data-short); font-size: max(12px, var(--code-size)); }
 /* The typedef header is folded until asked for; Copy still includes it. */
 .product-ui-ready .ui-pseudocode.fold-prelude:not(.show-prelude) .ui-pseudocode-line.prelude { display: none; }
 .product-ui-ready .ui-prelude-fold-bar {
@@ -841,6 +833,7 @@
   font-size: var(--ui-font-sm);
 }
 .product-ui-ready .ui-delta-strip[hidden] { display: none; }
+.product-ui-ready .ui-delta-strip.ui-resume-note { flex-flow: column; align-items: flex-start; }
 .product-ui-ready .ui-delta-strip-text { font-weight: 600; color: var(--ui-text); }
 .product-ui-ready .ui-delta-strip-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ui-space-2); }
 .product-ui-ready .ui-delta-btn { min-height: 28px; padding: 4px 10px; font-size: var(--ui-font-xs); }

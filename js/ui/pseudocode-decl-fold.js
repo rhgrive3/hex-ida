@@ -1,4 +1,5 @@
 // @ts-check
+import { stackFrameEnd } from '../decompiler/reading-view.js';
 import { h } from './primitives.js';
 
 const NON_DECL_KEYWORDS = new Set([
@@ -332,22 +333,43 @@ function isBlankOrCommentLine(line) {
 // stack_frame follows the local declarations. Keep its fields and entry
 // saves in the same expandable group. Stop at any actual load or call.
 // Require the native helper declaration and a static layout, never a VLA.
+//
+// REG-FRAME-SETUP-ORDER (same test file): the engine also prints the setup as
+//   t2 = frame.local_e0;                         sub_1009CBEC4
+//   uint32_t t_3194;  v158 = frame.local_d0;     0x100461554, more locals behind the frame
+//   v10 = frame.saved_regs + 10;                 supertux2 0x1000df984
+//   hex_s_3e4c1e4c *s_t3 = t3;                   supertux2 0x1001fdebc
+//   uint64_t in_x19 = __hex_entry_register(19);  openttd 0x3ffbe0
+// in any order around the save. None of them reads memory or calls code.
+const FRAME_SETUP = /^(?:[vt]\d+ = &?frame\.(?:local_[a-fA-F0-9]+|saved_regs(?: \+ \d+)?);|hex_s_[0-9a-f]+ \*s_[vta]\d+ = [vta]\d+;|(?:uint64_t|unsigned __int64) in_x\d+ = __hex_entry_register\(\d+\);)$/
+const FRAME_SAVE = /^__hex_save_entry_registers\(frame\.saved_regs, "[xd]\d+(?: [xd]\d+)*"\);$/;
 function frameSetupEnd(lines, start, signature) {
   const at = i => lines[i]?.text?.trim() ?? '';
-  if (at(start) !== 'struct stack_frame {') return start;
-  let i = start + 1;
-  const field = /^(?:u?int(?:8|16|32|64)_t|(?:unsigned )?__int(?:8|16|32|64)) (?:local_[a-fA-F0-9]+|gap_[a-fA-F0-9]+|saved_regs)(?:\[\d+\]|(?:, local_[a-fA-F0-9]+)*);$/;
-  while (field.test(at(i))) i++;
-  if (i === start + 1 || at(i) !== '} frame;') return start;
-  const declared = ++i;
-  while (i < lines.length && !at(i)) i++;
-  if (/^v\d+ = frame\.local_[a-fA-F0-9]+;$/.test(at(i))) i++;
-  if (!/^__hex_save_entry_registers\(frame\.saved_regs, "x\d+(?: x\d+)*"\);$/.test(at(i)) ||
-      !lines.slice(0, signature).some(line => line.text?.startsWith('extern void __hex_save_entry_registers(uint64_t *slots, const char *registers);')))
-    return declared;
-  i++;
-  while (/^frame\.local_[a-fA-F0-9]+ = (?:self|_cmd|a[1-8]);$/.test(at(i))) i++;
-  return i;
+  const declared = stackFrameEnd(at, start, true);
+  if (declared === start) return start;
+  // REG-FRAME-SAVE-DECLARATION (same test file): bainary-test 0x101a9ac6c also
+  // copies vectors. The formatter replaces the engine helpers there, this
+  // declaration included, with one note that names `__hex_a64_load_q`.
+  const known = lines.slice(0, signature).some(line => line.text?.startsWith('extern void __hex_save_entry_registers(uint64_t *slots, const char *registers);')
+    || /^\/\/ helper functions shown on their own pages: (?:\w+, )*__hex_a64_/.test(line.text ?? ''));
+  let saved = false;
+  let end = declared;
+  let locals = declared;
+  let onlyLocals = true;
+  for (let i = declared; i < lines.length; i++) {
+    const text = at(i);
+    if (!text) continue;
+    if (lines[i].kind === 'decl' ? taggedLocalDeclIsSafe(text) : looksLikeLocalDeclLine(text)) {
+      if (onlyLocals) locals = i + 1;
+    } else {
+      onlyLocals = false;
+      if (known && FRAME_SAVE.test(text) && !saved) saved = true;
+      else if (!FRAME_SETUP.test(text) &&
+          !(saved && /^frame\.local_[a-fA-F0-9]+ = (?:self|_cmd|a[1-8]);$/.test(text))) break;
+    }
+    end = i + 1;
+  }
+  return saved ? end : locals;
 }
 
 // #10201 (openURL:options:) & REG-MULTI-BLOCK-DECL-FOLD
@@ -378,7 +400,9 @@ function localDeclarationRun(lines, signature) {
     const text = typeof line.text === 'string' ? line.text : '';
     if (text.trim() === 'struct stack_frame {') {
       const end = frameSetupEnd(lines, i, signature);
-      if (end > i && declCount + end - i >= 10) return { start, end, frame: true };
+      // Count the visible rows of the whole leading block, including
+      // separators between declarations and a verified frame.
+      if (end > i && end - start >= 10) return { start, end, frame: true };
       break;
     }
     const safe = line.kind === 'decl'

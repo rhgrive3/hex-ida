@@ -27,7 +27,7 @@ import { pick } from './i18n.js';
 import { ProgramIndex } from './program.js';
 import { engineRequired, getEngineMode, wasmCreateArm64ProgramScanSession } from './core/hex-engine-bridge.js';
 import { regionContainingAddress } from './binary/region-lookup.js';
-import { decompiledText } from './decompile.js';
+import { arm64DisplayOptions, decompiledText } from './decompile.js';
 import { decompileOffThread } from './platform/decompile-rpc.js';
 import { readableName } from './rtti.js';
 import { inferFunctionTypes, recoverStruct } from './types.js';
@@ -466,6 +466,7 @@ export function createApi(app, out, options = {}) {
         addrOfRow: (row) => row,
       };
       const out2 = await decompileOffThread(res.model, {
+        ...arm64DisplayOptions(app, res.model),
         name: api.name(a), addr:a,
         rowOfAddress: map.rowOfAddress,
         addrOfRow: map.addrOfRow,
@@ -1012,6 +1013,9 @@ export function makeEmulator(app, options = {}) {
       return { mn: e.mn ? e.mn[k] : '', ops: e.ops ? e.ops[k] : '' };
     },
     isExecutable: (addr) => !!regionAt(addr),
+    // Sections the loader fills with zeros (__bss): the file holds no bytes for them.
+    zeroFillAt: (addr) => allRegions.find((r) => r.zerofill && addr >= r.vmAddr
+      && addr < r.vmAddr + (r.declaredSize > r.size ? r.declaredSize : r.size)) ?? null,
     symbolFor: (addr) => app.symbols.nameAt(addr),
     labelFor: (addr) => app.symbols.label(addr),
   });

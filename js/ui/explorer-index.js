@@ -1,6 +1,9 @@
+import { getCanonicalCounts } from './canonical-counts.js';
+import { discoveryIncompleteReason } from '../symbols.js';
 import { demangleSymbol } from '../analysis/types/core/symbol-demangler.js';
 import { isMappedRegion } from '../binary/region-lookup.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
+import { inferredNameAt, inferredSearchNames } from './inferred-name.js';
 const stringCache = new WeakMap();
 const functionSearchCache = new WeakMap();
 const YIELD_EVERY = 4096;
@@ -425,8 +428,8 @@ export function functionSizePriority(item) {
   return span > 0 ? Math.min(200, Math.log2(1 + span) * 10) : 0;
 }
 
-function functionItem({ addr, name, size, estimatedSize }) {
-  return estimatedSize == null ? { addr, name, size } : { addr, name, size, estimatedSize };
+function functionItem({ addr, name, size, estimatedSize, inferred }) {
+  return { addr, name, size, ...(estimatedSize != null && { estimatedSize }), ...(inferred && { inferred }) };
 }
 
 function sortMatchedEntries(matched, { sort, hasQuery, prioritySet, savedSet, editedSet }) {
@@ -488,7 +491,7 @@ function resolveAmbiguousLabel(entries, query, hexQuery) {
 export async function queryFunctionsFast(
   app,
   query,
-  { signal, offset = 0, limit = 120, sort = 'address', filterSet = null, excludeSet = null, prioritySet = null, savedSet = null, editedSet = null } = {},
+  { signal, offset = 0, limit = 120, sort = 'address', filterSet = null, excludeSet = null, excludeMatch = null, prioritySet = null, savedSet = null, editedSet = null } = {},
 ) {
   if (signal?.aborted) throw abortError();
   const q = String(query || '').trim().toLowerCase();
@@ -500,17 +503,24 @@ export async function queryFunctionsFast(
   const count = Math.max(0, Number.isSafeInteger(limit) ? limit : 120);
   const normFilter = normalizeAddrSet(filterSet);
   const normExclude = normalizeAddrSet(excludeSet);
+  // REG-FILTER-LIBRARY-MATCHES (ux-search-xref-explorer-reliability):
+  // a library match still contributes to the hidden count, never to a page.
+  const excluded = normExclude || excludeMatch
+    ? addr => normExclude?.has(addr) || excludeMatch?.(addr)
+    : null;
   const normPriority = normalizeAddrSet(prioritySet);
   const normSaved = normalizeAddrSet(savedSet);
   const normEdited = normalizeAddrSet(editedSet);
 
   const symbols = app?.symbols;
   if (!symbols || !isAddrList(symbols.funcs)) {
-    const needsPostProcess = Boolean(normFilter || normExclude || sort !== 'address' || q);
+    const needsPostProcess = Boolean(normFilter || excluded || sort !== 'address' || q);
     const fetchOffset = needsPostProcess ? 0 : start;
     const fetchLimit = needsPostProcess ? Math.max(start + count, 2000) : count;
     const rows = await queryFunctions(app, query, { signal, offset: fetchOffset, limit: fetchLimit });
     if (signal?.aborted) throw abortError();
+    const pageComplete = rows?.completeness === 'complete';
+    const reason = rows?.queryStatus?.reason ?? null;
     const rawList = Array.isArray(rows) ? rows : [];
     const matched = [];
     let excludedCount = 0;
@@ -523,7 +533,7 @@ export async function queryFunctionsFast(
       const hexLower = addr.toString(16);
       const rank = q ? matchRank(nameLower, hexLower, q, hexQuery) : 0;
       if (q && rank < 0) continue;
-      if (normExclude && normExclude.has(addr)) { excludedCount++; continue; }
+      if (excluded?.(addr)) { excludedCount++; continue; }
       matched.push({ ...row, addr, name, nameLower, hexLower, sortSizeNum: sortSizeOf(row), rank });
     }
     if (needsPostProcess) {
@@ -531,51 +541,69 @@ export async function queryFunctionsFast(
       const items = matched.slice(start, start + count).map(functionItem);
       return {
         items,
-        total: matched.length,
-        excludedCount,
-        complete: (rows?.completeness ? rows.completeness === 'complete' : true) && rows?.queryPage?.next == null,
+        total: pageComplete || matched.length ? matched.length : null,
+        excludedCount, reason,
+        complete: pageComplete && rows?.queryPage?.next == null,
       };
     }
     const items = matched.map(functionItem);
     return {
       items,
-      total: rows?.queryPage?.total ?? items.length,
-      excludedCount,
-      complete: rows?.completeness ? rows.completeness === 'complete' : true,
+      total: rows?.queryPage?.total ?? (pageComplete ? items.length : null),
+      excludedCount, reason,
+      complete: pageComplete,
     };
   }
 
   const indexed = await getFunctionSearchIndex(app, signal);
   if (signal?.aborted) throw abortError();
   const entries = resolveAmbiguousLabel(indexed, q, hexQuery);
+  // REG-INFERRED-NAMES (tests/ui/inferred-names.test.mjs): "getCoinField"
+  // found nothing although the engine had inferred that name. An address or a
+  // sub_ label cannot match one, and a narrowed list is answered already.
+  const inferred = q && hexQuery == null && entries === indexed
+    ? await inferredSearchNames(app, entries, yieldControl, signal) : null;
   let matched;
   let excludedCount = 0;
-  if (!q && !normFilter && !normExclude) {
+  if (!q && !normFilter && !excluded) {
     matched = sort === 'address' ? entries : entries.slice();
   } else {
     matched = [];
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
       if (normFilter && !normFilter.has(entry.addr)) continue;
-      let rank = 0;
+      let rank = 0, byInferred = false;
       if (q) {
         rank = matchRank(entry.nameLower, entry.hexLower, q, hexQuery);
         if (entry.demangledLower) {
           const dmRank = matchRank(entry.demangledLower, entry.hexLower, q, hexQuery);
           if (dmRank >= 0 && (rank < 0 || dmRank < rank)) rank = dmRank;
         }
+        if (rank < 0 && inferred?.[i]) {
+          const inferredRank = matchRank(inferred[i], '', q, null);
+          // After every match on a real name: 0-3 become 4-7.
+          if (inferredRank >= 0) { rank = inferredRank + 4; byInferred = true; }
+        }
         if (rank < 0) continue;
       }
-      if (normExclude && normExclude.has(entry.addr)) { excludedCount++; continue; }
-      matched.push(q ? { ...entry, rank } : entry);
+      if (excluded?.(entry.addr)) { excludedCount++; continue; }
+      matched.push(q ? { ...entry, rank, byInferred } : entry);
     }
   }
 
   sortMatchedEntries(matched, { sort, hasQuery: Boolean(q), prioritySet: normPriority, savedSet: normSaved, editedSet: normEdited });
 
   const total = matched.length;
-  const items = matched.slice(start, start + count).map(functionItem);
-  return { items, total, excludedCount, complete: true };
+  const items = matched.slice(start, start + count).map(entry => functionItem(entry.byInferred
+    ? { ...entry, inferred:inferredNameAt(app, entry.addr)?.name } : entry));
+  // REG-X64-QUERY-REASONS (tests/x86-64-analysis-completion.test.mjs):
+  // local matches support pagination, but a miss in a partial index cannot
+  // establish a zero total.
+  const complete = getCanonicalCounts(app).functions.countState === 'complete';
+  return {
+    items, total:complete || total > 0 ? total : null, excludedCount, complete,
+    reason:complete ? null : discoveryIncompleteReason(symbols),
+  };
 }
 
 function stringIndexState(rows) {

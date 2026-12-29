@@ -41,6 +41,18 @@ function toBigIntVa(value) {
   return null;
 }
 
+/**
+ * The code of a Swift method entry. js/swift.js rows carry `impl` (the code)
+ * and `address` (the vtable descriptor, which is data).
+ * REG-CLASS-METHOD-COUNT: bainary-test's 3,989 descriptors in __constg_swiftt
+ * became "functions" of the class tree, whose total then was 178,687 while the
+ * file has 174,698. Expected: only code. tests/class-method-counts.test.mjs
+ */
+function swiftMethodCode(entry) {
+  if ('impl' in entry) return entry.impl;
+  return entry.fnVa ?? entry.imp ?? entry.address ?? entry.addr;
+}
+
 function normalizeNonEmptyString(value) {
   if (typeof value !== 'string') return null;
   const len = value.length;
@@ -1447,7 +1459,7 @@ export function* normalizeUnifiedMetadataSteps(opts = {}) {
         for (let i = 0; i < list.length; i++) {
           const m = list[i];
           if (!m || typeof m !== 'object') continue;
-          const fnVa = toBigIntVa(m.fnVa ?? m.imp ?? m.address ?? m.addr);
+          const fnVa = toBigIntVa(swiftMethodCode(m));
           if (fnVa == null) continue;
           registerMethodDirect(
             rec,
@@ -1492,7 +1504,7 @@ export function* normalizeUnifiedMetadataSteps(opts = {}) {
       for (let j = 0; j < entries.length; j++) {
         const m = entries[j];
         if (!m || typeof m !== 'object') continue;
-        const fnVa = toBigIntVa(m.fnVa ?? m.imp ?? m.address ?? m.addr);
+        const fnVa = toBigIntVa(swiftMethodCode(m));
         if (fnVa == null) continue;
         registerMethodDirect(
           rec,

@@ -152,12 +152,15 @@ test('Lane 1: hex_s_<hash> *s_X & s_X_1 omit (uintptr_t) for 64-bit int/non-fn p
     'uint64 lane1_struct_pos(uint64 a0, void *a1)',
     '{',
     '    uint64 p0 = a0;',
+    // Keep an integer use so scalar pointer promotion cannot consume p0
+    // before the mixed-field struct inference under test.
+    '    uint64 tag = p0 & 1;',
     '    void *p1 = a1;',
     '    uint32_t x = *(uint32_t *)((uintptr_t)p0 + 0);',
     '    uint64 y = *(uint64 *)((uintptr_t)p0 + 8);',
     '    uint32_t z = *(uint32_t *)((uintptr_t)p1 + 0);',
     '    uint64 w = *(uint64 *)((uintptr_t)p1 + 8);',
-    '    return (uint64)x + y + (uint64)z + w;',
+    '    return tag + (uint64)x + y + (uint64)z + w;',
     '}',
   ];
   const posJs = rewritePointers(makePtrRecs(posLines), {
@@ -558,12 +561,9 @@ test('Lane 6: baseDecompile fallback lifts __hex_stack_frame while preserving so
 });
 
 // ---------------------------------------------------------------------------
-// Lane 7: arm64_general_emit try_rule5 conditional sp restore + external tail call
+// Lane 7: #9903 moves stack restoration into the unified IR frame model.
 // ---------------------------------------------------------------------------
-test('Lane 7: conditional epilogue with sp restore + external tail call emits multi-line while normal epilogue stays single-line', () => {
-  // Positive: `add x0, sp, #16` forces `__hex_stack_frame` + raw `sp = sp + 48;`, and taken branch
-  // `[10..13]` has `add sp, sp, #48; b +0x100` (external tail call -> `return sub_1134(x0);`) hitting
-  // `try_rule5` `ep_has_sp_restore && ep_has_tail_call`.
+test('Lane 7: conditional external tail call and normal return preserve the frame slot', () => {
   const baseAddr = 0x1000n;
   const tailWords = [
     0xD100C3FF, // [0] sub sp, sp, #48
@@ -587,18 +587,11 @@ test('Lane 7: conditional epilogue with sp restore + external tail call emits mu
     funcName: 'lane7_tail_epilogue',
   });
   assert.ok(tailRes && typeof tailRes.pseudocode === 'string');
-  assert.match(tailRes.pseudocode, /\b__hex_stack_frame\b/, 'must exercise raw __hex_stack_frame path');
-  assert.match(tailRes.pseudocode, /if \(x0 == 0\) \{\n[\s\S]*?^\s+sp = sp \+ 48;\n\s+return sub_[0-9a-f]+\(/m,
-    'sp restore + external tail call must emit multi-line block with standalone sp = sp + 48;');
-  for (const line of tailRes.pseudocode.split('\n')) {
-    assert.doesNotMatch(
-      line,
-      /\bif\s*\([^)]*\)\s*\{[^}]*\bsp\s*=\s*sp\s*\+\s*48\s*;/,
-      `sp restore + external tail call must NOT be glued onto if-header line: ${line}`,
-    );
-  }
+  assert.match(tailRes.pseudocode, /struct stack_frame \{[\s\S]*uint64_t local_20;/);
+  assert.match(tailRes.pseudocode, /frame\.local_20 = a1;\s+if \(sub_1110\(&frame\.local_20[^)]*\) == 0\) \{\n +return sub_1134\(1\);\n +\}\s+return frame\.local_20;/);
+  assert.doesNotMatch(tailRes.pseudocode, /\b(?:__hex_stack_frame|sp)\b/);
 
-  // Negative: normal conditional epilogue (ldp + sp restore + ret, NO external tail call) stays single-line
+  // Negative control: replace the external branch by a plain return.
   const normalWords = [
     0xD100C3FF, // [0] sub sp, sp, #48
     0xA9027BFD, // [1] stp x29, x30, [sp, #32]
@@ -621,9 +614,9 @@ test('Lane 7: conditional epilogue with sp restore + external tail call emits mu
     funcName: 'lane7_normal_epilogue',
   });
   assert.ok(normalRes && typeof normalRes.pseudocode === 'string');
-  assert.match(normalRes.pseudocode, /\b__hex_stack_frame\b/, 'normal epilogue must also exercise raw __hex_stack_frame path');
-  assert.match(normalRes.pseudocode, /if \(x0 == 0\) \{[^\n]*sp = sp \+ 48; return x0; \}/,
-    'normal conditional epilogue without external tail call must remain single-line');
+  assert.match(normalRes.pseudocode, /struct stack_frame \{[\s\S]*uint64_t local_20;/);
+  assert.match(normalRes.pseudocode, /frame\.local_20 = a1;\s+if \(sub_1110\(&frame\.local_20[^)]*\) == 0\) \{\s+return 1;\s+\}\s+return frame\.local_20;/);
+  assert.doesNotMatch(normalRes.pseudocode, /\b(?:sub_1134|__hex_stack_frame|sp)\b/);
 });
 
 // ---------------------------------------------------------------------------

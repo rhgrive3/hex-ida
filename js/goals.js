@@ -951,6 +951,7 @@ export const GOAL_BUTTON_LABELS = {
   item: ['アイテム・所持品', 'Items / inventory'],
   ads: ['広告', 'Ads'],
   purchase: ['アプリ内購入', 'In-app purchases'],
+  level: ['レベル・経験値', 'Level / EXP'],
   cooldown: ['クールダウン', 'Cooldown'],
   speed: ['移動速度', 'Movement speed'],
 };
@@ -1492,6 +1493,7 @@ export function isGarbledBinaryString(text) {
   return false;
 }
 
+const SCRAMBLED_RE = /^[0-9:-@A-Za-z]+$/;
 const CODE_KEYWORD_RE = /\b(?:function|return|if|for|while)\b/;
 const SYMBOL_ONLY_TEXT_RE = /^[\-_./\\%@#$*+0-9]+$/;
 const JA_TEXT_RE = /[ぁ-んァ-ヶ一-龥]/;
@@ -1519,6 +1521,9 @@ export function isExcludedText(text) {
   if (hasSpecial && len >= 10 && OBFUSCATED_DOLLAR_RE.test(text)) return true;
   if (len >= 4 && NON_ASCII_RE.test(text) && isGarbledBinaryString(text)) return true;
   if (hasSpecial && len >= 12 && hasFourSpecialPunct(text) && !CODE_KEYWORD_RE.test(text)) return true;
+  // REG-SCRAMBLED-LABEL (tests/wasm-auto-rank.test.mjs): six kinds of : to @ and no
+  // other sign, as in "<k?CC:;;C:ooo@A<<=pl>;=pAlkACm", is scrambled data, not a text.
+  if (SCRAMBLED_RE.test(text) && new Set(text.match(/[:-@]/g)).size >= 6) return true;
   return false;
 }
 

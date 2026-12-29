@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { openBinarySource, auditBinary } from '../js/binary/index.js';
 import { ByteView } from '../js/binary/reader.js';
-import { MACHO_METADATA_LIMITS, MACHO_POINTER_RECORDS, createMachOMetadataBudget } from '../js/binary/macho-budget.js';
+import { MACHO_METADATA_LIMITS, MACHO_POINTER_RECORDS, createMachOMetadataBudget, machOPointersCut } from '../js/binary/macho-budget.js';
 import { parseChainedBindingSites } from '../js/binary/macho-dyld.js';
 import { applyMachOIndirectSymbols } from '../js/binary/macho-indirect-symbols.js';
 import { workerClient } from './helpers/performance-worker.mjs';
@@ -43,12 +44,16 @@ test('REG-MACHO-LARGE-IMAGE: a million function and unwind rows leave room for t
   assert.equal(hostile.sites.length, 0);
 });
 
-/** More functions than the record limit, then one rebase and one bind in __DATA. */
-function largeImage() {
+/** Exhaust the shared budget with function starts or dense rebases before the final bind. */
+function largeImage(dense = false) {
   // __DATA has the 64 KiB read window of its own.
-  const count = MACHO_METADATA_LIMITS.records + 100, page = 0x10000, base = 0x100000000n;
-  const text = Math.ceil((0x1000 + count * 4) / page) * page, data = text, link = data + page;
-  const starts = link, fixups = link + Math.ceil(count / 8) * 8 + 8, size = fixups + 0x80;
+  const count = dense ? 430_000 : MACHO_METADATA_LIMITS.records + 100;
+  const chainPage = 0x4000, pages = dense ? 270 : 4;
+  const page = pages * chainPage, base = 0x100000000n;
+  const alignment = dense ? chainPage : page;
+  const text = Math.ceil((0x1000 + count * 4) / alignment) * alignment, data = text, link = data + page;
+  const starts = link, fixups = link + Math.ceil(count / 8) * 8 + 8;
+  const payload = dense ? 0x300 : 0x80, size = fixups + payload;
   const bytes = new Uint8Array(size), view = new DataView(bytes.buffer), ascii = new TextEncoder();
   const u32 = (at, ...values) => values.forEach((v, i) => view.setUint32(at + i * 4, v, true));
   const u64 = (at, ...values) => values.forEach((v, i) => view.setBigUint64(at + i * 8, BigInt(v), true));
@@ -66,16 +71,30 @@ function largeImage() {
   segment('__TEXT', 0, text, 5, true);
   segment('__DATA', data, page, 3);
   segment('__LINKEDIT', link, size - link, 1);
-  u32(at, 0x26, 16, starts, count + 1); u32(at + 16, 0x80000034, 16, fixups, 0x80);
+  u32(at, 0x26, 16, starts, count + (dense ? 2 : 1)); u32(at + 16, 0x80000034, 16, fixups, payload);
   u32(at + 32, 0xc, 56, 24, 0, 0, 0); bytes.set(ascii.encode('/usr/lib/libSystem.B.dylib'), at + 56);
   view.setUint16(starts, 0x2080, true); // the first function is at 0x1000
   bytes.fill(4, starts + 2, starts + 1 + count);
-  u32(fixups, 0, 0x20, 0x60, 0x64, 1, 1, 0);
-  u32(fixups + 0x20, 3, 0, 0x10, 0);
-  u32(fixups + 0x30, 30); view.setUint16(fixups + 0x34, page / 4, true); view.setUint16(fixups + 0x36, 2, true);
-  u64(fixups + 0x38, data); u32(fixups + 0x40, 0); view.setUint16(fixups + 0x44, 4, true);
-  for (let i = 1; i < 4; ++i) view.setUint16(fixups + 0x46 + i * 2, 0xffff, true);
-  u32(fixups + 0x60, 1 | 1 << 9); bytes.set(ascii.encode('_target'), fixups + 0x65);
+  const chains = dense ? 0x1c : 0x20, imports = dense ? 0x280 : 0x60;
+  u32(fixups, 0, chains, imports, imports + 4, 1, 1, 0);
+  u32(fixups + chains, 3, 0, 16, 0);
+  const seg = fixups + chains + 16;
+  u32(seg, 22 + pages * 2);
+  view.setUint16(seg + 4, chainPage, true);
+  view.setUint16(seg + 6, dense ? 6 : 2, true);
+  u64(seg + 8, data);
+  view.setUint16(seg + 20, pages, true);
+  u32(fixups + imports, 1 | 1 << 9); bytes.set(ascii.encode('_target'), fixups + imports + 5);
+  if (dense) {
+    for (let off = 0x1000; off < 0x1000 + count * 4; off += 4) u32(off, 0xd65f03c0);
+    const late = link - 8, bind = 1n << 63n;
+    for (let off = data; off < late; off += 8) {
+      view.setBigUint64(off, 0x1000n | ((off + 8) % chainPage ? 2n << 51n : 0n), true);
+    }
+    u64(late, bind);
+    return { bytes, base, late, bind };
+  }
+  for (let i = 1; i < pages; ++i) view.setUint16(seg + 22 + i * 2, 0xffff, true);
   const words = [base + 0x1000n | 2n << 51n, 1n << 63n];
   u64(data, ...words);
   return { bytes, data, page, words, base };
@@ -107,6 +126,48 @@ test('REG-MACHO-LARGE-IMAGE: opening leaves cut pointer chains unread, the first
     assert.deepEqual([[...block.resolved], block.targets[0], block.imports], [[1, 0], base + 0x1000n, [[1, '_target']]]);
     assert.equal((await client.request({ t:'metadata', kind:'summary' })).metadata.chainedFixups.bindingSitesComplete, false);
     assert.equal(dataReads(), 1);
+  } finally { client.close(); }
+});
+
+test('PR #10239: retry resource cutoffs only for incomplete chains', () => {
+  function cut(reason, bindingSitesComplete = false) {
+    return machOPointersCut({ format:'macho', metadata:{
+      chainedFixups:{ bindingSitesComplete }, machoMetadata:{ reasons:[reason] },
+    } });
+  }
+  for (const limit of Object.keys(MACHO_METADATA_LIMITS)) {
+    if (limit === 'wallClockMs') continue;
+    assert.equal(cut('budget:chained-pointer:' + limit), true);
+    assert.equal(cut('budget:chained-pointer:' + limit, true), false);
+  }
+  for (const reason of ['budget:aborted', 'budget:wall-clock', 'invalid-or-truncated-payload']) {
+    assert.equal(cut(reason), false);
+  }
+});
+
+test('PR #10239: a default heap cutoff still permits lazy lookup of the final verified bind', async () => {
+  const { bytes, base, late, bind } = largeImage(true);
+  const file = { size:bytes.length, read:async (offset, length) => bytes.subarray(Number(offset), Number(offset) + length) };
+  const pointers = await openBinarySource(file, {
+    pointersOnly:true, metadataLimits:{ records:MACHO_POINTER_RECORDS },
+    ranges:{ pageSize:65536, maxPageSize:2097152, maxCachedBytes:67108864, maxReads:4096 },
+  });
+  assert.equal(pointers.metadata.chainedFixups.bindingSitesComplete, true);
+  assert.deepEqual(pointers.imports.map(i => [i.name, i.sites.length]), [['_target', 1]]);
+  assert.equal(auditBinary(pointers).errors, 0);
+
+  const client = await workerClient(new URL('../js/platform/worker.js?heap-cut', import.meta.url));
+  try {
+    await client.request({ t:'open', file });
+    const { metadata } = await client.request({ t:'metadata', kind:'summary' });
+    assert.equal(metadata.chainedFixups.bindingSitesComplete, false);
+    assert.ok(metadata.machoMetadata.reasons.includes('budget:chained-site-storage:estimatedHeapBytes'));
+    const lookup = { t:'resolvePointer', address:base + BigInt(late), importName:true };
+    assert.equal(await client.request({ ...lookup, raw:bind }), '_target');
+    assert.equal(await client.request({ ...lookup, raw:bind + 1n }), null);
+    const after = await client.request({ t:'metadata', kind:'summary' });
+    assert.deepEqual(after.metadata.machoMetadata, metadata.machoMetadata);
+    assert.equal(after.metadata.chainedFixups.bindingSitesComplete, false);
   } finally { client.close(); }
 });
 

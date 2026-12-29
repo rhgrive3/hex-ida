@@ -1,7 +1,7 @@
 import { X86_64_DECOMPILE_MAX_BYTES, engineRequired } from '../core/hex-engine-bridge.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { regionContainingAddress, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from '../binary/region-lookup.js';
-import { programAutoWasm, programPublication } from '../analysis/interactive-priority.js';
+import { interactiveQuery, programAutoWasm, programPublication } from '../analysis/interactive-priority.js';
 import { ProductRouter, createChildTaskScope } from './router.js';
 import { isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import {
@@ -18,18 +18,19 @@ import { renderSecondaryRoute } from './secondary.js';
 import * as formatMod from '../format.js';
 import { pick, t, isJa as i18nIsJa, lang as i18nLang } from '../i18n.js';
 import { formatProjectError } from '../project/errors.js';
-import { menu, copyText, toast, closeTopSheet, closeAllSheets, closeMenu, Sheet, el, button, alertDialog } from '../ui.js';
+import { createScreenRestore } from './screen-restore.js';
+import { menu, copyText, toast, closeTopSheet, closeAllSheets, openSheetTag, closeMenu, Sheet, el, button, alertDialog } from '../ui.js';
 import {
   currentFunctionAddr, showTools, showRename, showComment, showDebugger, showGlobals, showPatches, prettyName,
   quickPatchAt,
 } from '../tools.js';
-import { findGlobals, importList } from '../linkage.js';
+import { findGlobals, importInventory } from '../linkage.js';
 import { patchVirtualAddress } from '../patch.js';
 import { inlinePatchAddress } from './inline-patch-entry.js';
 import { findCxxClasses, demangleSwiftObjcBridgeName } from '../rtti.js';
 import { GOAL_BUTTON_LABELS } from '../goals.js';
 import { compileGoal } from '../goalc.js';
-import { decompile, decompiledText } from '../decompile.js';
+import { arm64DisplayOptions, decompile, decompiledText } from '../decompile.js';
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
 import { debugLayoutsWasm } from '../decompiler/ida-batch-wasm.js';
@@ -59,7 +60,7 @@ import * as explorerIndex from './explorer-index.js';
 import { reportFile, waitForReportStrings } from './investigation-report.js';
 import { setSyncAddress, syncAddressFor, highlightGraphNode } from './view-sync.js';
 import { findEntryPaths } from '../analysis/entry-paths.js';
-import { functionCountLabel, getCanonicalCounts, onFunctionIndexChange } from './canonical-counts.js';
+import { functionBreakdown, functionCountLabel, getCanonicalCounts, onFunctionIndexChange, resultCountText } from './canonical-counts.js';
 import { markMission, missionSteps, missionFunction, notifyMission } from './mission.js';
 import {
   probeFunction, summarize as summarizeProbe, arityFromPseudocode, formatArgs, formatValue,
@@ -70,7 +71,7 @@ import { genericEvidenceStatus, ownerEvidence, summaryEvidenceStatus, provenance
 import { uiRoot } from '../ui-root.js';
 import { createLauncher } from '../ai/ui/launcher.js';
 import {
-  createDecompilerProvenanceView, createReadingControls, appendHighlighted, attachTokenHighlight,
+  createDecompilerProvenanceView, createReadingControls, createReadingRows, resetReadingMode, appendHighlighted, attachTokenHighlight,
   preludeLength, findSignatureLineIndex, codeTextHasIdentifier, isPseudocodeVarName,
   codeElementHasIdentifier,
 } from './decompiler-provenance.js';
@@ -79,6 +80,9 @@ import { addNameBreaks, createFunctionSidebar } from './function-sidebar.js';
 import { createFileMap } from './file-map.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns } from './index-columns.js';
+import { cxxVirtualCount, objcClassMethods, swiftTypeMethods } from '../class-methods.js';
+import { cocosEntry, cocosSearchEntry } from './panels/cocos2d.js';
+import { inferredNameAt, inferredForRow, inferredText, inferredGrounds, isUnnamed } from './inferred-name.js';
 
 
 function normalizeNodeAddr(raw) {
@@ -187,7 +191,10 @@ export function getCallersForApp(app, targetAddr, maxCallers = 256) {
   return Array.from(out);
 }
 
-function cachePseudocodeForApp(app, addr, text) {
+function cachePseudocodeForApp(app, addr, text, cacheEpoch) {
+  // REG-IPAD-PSEUDOCODE (tests/ui/mobile-state.mjs): pageshow lifts the
+  // suspension, but a render started before eviction still owns the old epoch.
+  if (app?.backend?.uiSuspended || app?.backend?.cacheEpoch !== cacheEpoch) return;
   if (!app?._pseudocodeCache || typeof app._pseudocodeCache.set !== 'function') return;
   if (addr == null || typeof text !== 'string' || !text.length) return;
   const va = normalizeNodeAddr(addr);
@@ -215,6 +222,8 @@ export function parseNoteEventAddr(ev) {
 let _productPanelsPromise = null;
 let _classTreePanelPromise = null;
 function productPanels() { return _productPanelsPromise ||= import('../panels.js'); }
+const graphicsLeadsTitle = () => text('3D 関連の候補', '3D leads');
+const showGraphicsLeads = (app) => import('./panels/graphics-leads.js').then((panel) => panel.showGraphicsLeads(app));
 function lazyProductPanel(name) {
   return (...args) => productPanels().then((module) => {
     if (typeof module?.[name] === 'function') return module[name](...args);
@@ -244,7 +253,7 @@ const { addrHex, parseAddress, sizeText } = formatMod;
 function isExplicitAddressOrExpr(q) {
   const s = String(q || '').trim();
   if (!s) return false;
-  if (/^0x[0-9a-f]+$/i.test(s) || /^sub_[0-9a-f]+$/i.test(s)) return true;
+  if (/^(?:#\d+|\d+d)$/i.test(s) || /^0x[0-9a-f]+$/i.test(s) || /^sub_[0-9a-f]+$/i.test(s)) return true;
   if (/^[0-9a-f]{6,16}$/i.test(s) && /[0-9]/.test(s)) return true;
   if (/[+-]/.test(s) && /^(?:(?:0x[0-9a-f]+|[0-9a-f]{6,16})\s*[+-]\s*(?:0x[0-9a-f]+|\d+)|[A-Za-z_$][\w$]*(?:(?:::|\.|->)[\w$]+)*\s*(?:\+\s*(?:0x[0-9a-f]+|\d+)|-\s*0x[0-9a-f]+))$/i.test(s)) return true;
   return false;
@@ -506,6 +515,7 @@ export function syncRouteNavigation(app, router, route, routeContext = {}) {
   if (!routeContext?.replace && !routeContext?.historyNavigation && route.fullPath !== '/code') {
     router?._onUserNavigation?.();
   }
+  if (!routeContext?.replace) router?._onScreenChange?.();
   if (id === 'code') {
     if (route.params?.address) {
       navAddr = safeNonNegativeBigInt(route.params.address);
@@ -633,6 +643,19 @@ export function functionVarNames(app, funcAddr) {
     if (typeof k === 'string' && k.startsWith(prefix) && v) out.set(k.slice(prefix.length), String(v));
   }
   return out;
+}
+
+// REG-SAVED-PROTOTYPE-READBACK (ipad-comfort): a saved "int f(int x)"
+// may legitimately be rendered with ABI variable a1. Show the actual user
+// annotation separately; replacing identifiers in generated code could rename
+// a struct member, a helper parameter or a different local.
+export function savedPrototypeNotice(app, addr) {
+  const proto = resolveUserFunctionPrototype(app?.notes?.types, addr, null);
+  if (!proto?.signature) return null;
+  const row = h('p', 'ui-user-prototype');
+  row.append(h('span', null, text('保存した宣言：', 'Saved declaration: ')),
+    h('code', null, proto.signature));
+  return row;
 }
 
 // REG-DEVICE-DWARF (dwarf-and-rename-wiring): pass only the current
@@ -1021,6 +1044,23 @@ export function formatBlockCount(blocks, { instructions = null, size = null } = 
   return String(blocks);
 }
 
+/** Opens the class that was open before the reload, once its data is there. */
+function reopenClassSheet(app, { name, type }) {
+  if (getClassEntities(app).some((item) => item.name === name)) { showClass(app, name, type); return; }
+  // Classes are read again in the background: Objective-C first, C++ last. A
+  // sheet that opens over something the reader has started would only disturb.
+  const epoch = app.backend?.gen;
+  const events = [['hex:auto-analysis-stage', onClasses], ['hex:wasm-analysis-updated', onClasses], ['pointerdown', stop], ['keydown', stop]];
+  function stop() { for (const [event, fn] of events) document.removeEventListener(event, fn, true); }
+  function onClasses() {
+    if (app.backend?.gen !== epoch) { stop(); return; }
+    if (!getClassEntities(app).some((item) => item.name === name)) return;
+    stop();
+    if (!document.querySelector('.sheet:not(.parked)')) showClass(app, name, type);
+  }
+  for (const [event, fn] of events) document.addEventListener(event, fn, true);
+}
+
 export function isBinaryUnboundError(error) {
   const msg = String(error?.message || error || '');
   return msg.includes('analysis-query-binary-unbound');
@@ -1109,8 +1149,25 @@ function collectFrequentFunctions(app, limit = 5) {
   return out.slice(0, limit);
 }
 
+/*
+ * What the automatic analysis itself is doing, in one line.
+ * REG-MISSION-NOT-PROGRESS (tests/mission.test.mjs): on a phone the checklist
+ * stood where the progress bar had been and read "進捗 1 / 6", so a finished
+ * analysis looked stuck. The checklist names itself and this line stands by it.
+ */
+export function analysisStateText(app) {
+  const model = app?.store?.get?.('autoAnalysisStatus');
+  if (model?.running) return text('解析: 実行中', 'Analysis: running');
+  // The reason ("途中まで: 文字列の参照") is already worded by the model.
+  if (model?.partial || model?.failed) return text('解析: ', 'Analysis: ') + model.text;
+  if (model?.cancelled) return text('解析: 停止しました', 'Analysis: stopped');
+  if (model?.done) return text('解析: 完了', 'Analysis: finished');
+  return text('解析: まだ始まっていません', 'Analysis: not started');
+}
+
 export function buildMissionSection(app, router, { signal = null } = {}) {
   const wrap = h('div', 'ui-quickstart-section ui-mission');
+  let shownState = '';
   const render = () => {
     const steps = missionSteps(app);
     // A direct visit starts from the file. Don't ask for a goal retroactively
@@ -1122,7 +1179,8 @@ export function buildMissionSection(app, router, { signal = null } = {}) {
       Object.assign(open, { ja: '関数を開く', en: 'Open a function' });
     }
     const doneCount = steps.filter((x) => x.done).length;
-    const heading = h('h3', 'ui-quickstart-heading', text(`進捗 ${doneCount} / ${steps.length}`, `Progress ${doneCount} / ${steps.length}`));
+    const heading = h('h3', 'ui-quickstart-heading', text(`調べ方の手順 ${doneCount} / ${steps.length}`, `Guide: step ${doneCount} / ${steps.length}`));
+    const state = h('p', 'ui-mission-analysis', shownState = analysisStateText(app));
     const list = h('ul', 'ui-mission-steps');
     const next = steps.find((x) => !x.done) || null;
     const fn = missionFunction(app);
@@ -1143,7 +1201,7 @@ export function buildMissionSection(app, router, { signal = null } = {}) {
         : h('span', 'ui-mission-label', label));
       list.append(li);
     }
-    wrap.replaceChildren(heading, list);
+    wrap.replaceChildren(state, heading, list);
   };
   render();
   let mounted = false;
@@ -1170,6 +1228,10 @@ export function buildMissionSection(app, router, { signal = null } = {}) {
   };
   bindNotesSub();
   const unsubBookmarks = app?.bookmarks?.subscribe?.(refresh) || null;
+  // The model is new on every progress tick; its one line is not.
+  const unsubAnalysis = app?.store?.subscribe?.((_state, patch) => {
+    if (patch && 'autoAnalysisStatus' in patch && analysisStateText(app) !== shownState) refresh();
+  }) || null;
   const onNotesAttached = () => {
     if (cleaned) return;
     bindNotesSub();
@@ -1185,6 +1247,7 @@ export function buildMissionSection(app, router, { signal = null } = {}) {
     win?.removeEventListener?.('hashchange', refresh);
     if (typeof unsubNotes === 'function') { unsubNotes(); unsubNotes = null; }
     if (typeof unsubBookmarks === 'function') unsubBookmarks();
+    if (typeof unsubAnalysis === 'function') unsubAnalysis();
   };
   doc?.addEventListener?.('hex:mission', refresh);
   doc?.addEventListener?.('hex:notes-attached', onNotesAttached);
@@ -1410,14 +1473,24 @@ function installViewportBridge() {
 }
 
 function recentQueriesKey(app) {
-  const file = app?.store?.get?.('fileInfo');
-  const id = file?.name || file?.path || 'global';
-  return `hex.ui.recentQueries:${String(id).slice(0, 80)}`;
+  const id = app?.backend?.binaryId;
+  return id ? `hex.ui.recentQueries:v2:${id}` : null;
 }
 
+// Before the content identity is ready, keep queries on the File object only.
+const pendingQueries = new WeakMap();
 function recentQueries(app) {
   try {
-    const parsed = JSON.parse(sessionStorage.getItem(recentQueriesKey(app)) || '[]');
+    const key = recentQueriesKey(app);
+    const file = app?.store?.get?.('file');
+    const pending = file && pendingQueries.get(file);
+    if (!key) return pending || [];
+    let parsed = JSON.parse(sessionStorage.getItem(key) || '[]');
+    if (pending) {
+      parsed = [...pending, ...(Array.isArray(parsed) ? parsed : []).filter(q => !pending.some(p => p.query === q?.query && p.id === q?.id))].slice(0, 6);
+      sessionStorage.setItem(key, JSON.stringify(parsed));
+      pendingQueries.delete(file);
+    }
     return Array.isArray(parsed)
       ? parsed.map(normalizeInvestigation).filter((item) => item.query)
       : [];
@@ -1437,7 +1510,10 @@ function rememberQuery(query, app) {
   const dedupKey = (item) => `${item.id ?? ''}\0${item.query}`;
   const key = dedupKey(investigation);
   const next = [investigation, ...recentQueries(app).filter((item) => dedupKey(item) !== key)].slice(0, 6);
-  try { sessionStorage.setItem(recentQueriesKey(app), JSON.stringify(next)); } catch { recordFallback('product-base:catch_L1043'); }
+  const storageKey = recentQueriesKey(app);
+  const file = app?.store?.get?.('file');
+  if (!storageKey) { if (file && typeof file === 'object') pendingQueries.set(file, next); return; }
+  try { sessionStorage.setItem(storageKey, JSON.stringify(next)); } catch { recordFallback('product-base:catch_L1043'); }
 }
 
 function goalPresetButton(preset, cls, onClick) {
@@ -1480,7 +1556,7 @@ function runInvestigation(app, query) {
 const PURPOSE_GROUPS = [
   { id: 'battle', label: ['戦闘', 'Battle'], ids: ['hp', 'attack', 'damage', 'cooldown', 'speed'] },
   { id: 'goods', label: ['お金とアイテム', 'Money and items'], ids: ['money', 'battle-money', 'item', 'purchase'] },
-  { id: 'other', label: ['記録と広告', 'Records and ads'], ids: ['score', 'medal', 'ads'] },
+  { id: 'other', label: ['成長・記録と広告', 'Progress, records and ads'], ids: ['level', 'score', 'medal', 'ads'] },
 ];
 
 export function renderInvestigate(app, router, route = null, routeContext = {}) {
@@ -1491,7 +1567,7 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
   const form = h('form', 'ui-goal-form');
   const input = h('input', 'ui-command-input');
   input.type = 'search';
-  input.placeholder = text('例：経験値が増える場所', 'e.g. XP gain');
+  input.placeholder = text('調べたい処理やキーワード', 'Operation or keyword');
   input.setAttribute('aria-label', text('調査対象', 'Search target'));
   plainTextInput(input, { enterKeyHint: 'search' });
   const submit = uiButton(text('調べる', 'Investigate'), { cls: 'ui-primary-action' });
@@ -1539,6 +1615,7 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
     { id: 'money', label: text(...GOAL_BUTTON_LABELS.money), query: text('所持金・コインを増減する処理', 'where money or coins are changed') },
     { id: 'battle-money', label: text('戦闘中のお金', 'Battle funds'), query: text('戦闘中のお金を増減する処理', 'where battle funds are changed') },
     { id: 'item', label: text(...GOAL_BUTTON_LABELS.item), query: text('アイテム・所持品を増減する処理', 'where inventory items are changed') },
+    { id: 'level', label: text(...GOAL_BUTTON_LABELS.level), query: text('レベル・経験値を書き換える処理', 'where level or experience is written') },
     { id: 'score', label: text('スコア', 'Score'), query: text('スコアが増える処理', 'where score increases') },
     { id: 'medal', label: text('メダル', 'Medals'), query: text('メダルの所持数が増える処理', 'where the medal count increases') },
     { id: 'ads', label: text(...GOAL_BUTTON_LABELS.ads), query: text('広告表示を判定する処理', 'where ad display is checked') },
@@ -1649,7 +1726,11 @@ if (app.store?.get?.('fileInfo')) {
         onReport: () => { if (!disposed) router.navigate('/results'); },
       })),
     });
-    suggestions.after(overview);
+    // REG-3D-LEADS (tests/ui/graphics-leads.test.mjs): beside the whole-file
+    // analysis that produces them, not among the twelve purposes.
+    const leads = uiButton(graphicsLeadsTitle(), { cls: 'ui-primary-action ui-investigate-all ui-investigate-3d', icon: 'goal-item',
+      onClick: () => requireFile(app, () => showGraphicsLeads(app)) });
+    suggestions.after(overview, leads);
   }
 
   const initialQuery = route?.query?.get?.('q') || '';
@@ -1854,7 +1935,7 @@ async function matchingFunctionItems(app, query, options = {}) {
         const total = Number.isSafeInteger(fast.total) && fast.total >= 0 ? fast.total : rows.length;
         const next = offset + rows.length < total ? offset + rows.length : null;
         Object.defineProperty(rows, 'queryPage', {
-          value: { offset, limit, returned: rows.length, total, next },
+          value: { offset, limit, returned: rows.length, total:fast.complete === false ? null : total, next },
           enumerable: false,
           configurable: true,
         });
@@ -2052,8 +2133,7 @@ function getClassEntities(app) {
       const keyPrefix = swiftBridge ? 'swift:' : 'objc:';
       if (seen.has(keyPrefix + strName)) continue;
       seen.add(keyPrefix + strName);
-      // As in showClass, the total includes both instance and class methods.
-      const methods = (info?.methods?.length || info?.methodList?.length || 0) + (info?.classMethods?.length || 0);
+      const methods = objcClassMethods(info).length;
       const ivars = (info?.ivars?.length || 0);
       const superName = info?.superName || info?.superclass || '';
       const metaParts = [swiftBridge
@@ -2088,7 +2168,7 @@ function getClassEntities(app) {
           ? text('Swift 列挙型', 'Swift Enum')
           : (bridge ? text('Swift クラス（ObjC ブリッジ）', 'Swift Class (ObjC Bridge)') : text('Swift クラス', 'Swift Class'));
       const fields = t.fields?.length || bridge?.info?.ivars?.length || 0;
-      const methods = t.vtable?.length || t.methods?.length || bridge?.info?.methods?.length || 0;
+      const methods = swiftTypeMethods(t, bridge?.info).length;
       const metaParts = [kindLabel];
       if (methods) metaParts.push(text(`${methods} メソッド`, `${methods} method${methods === 1 ? '' : 's'}`));
       if (fields) metaParts.push(text(`${fields} フィールド`, `${fields} field${fields === 1 ? '' : 's'}`));
@@ -2104,18 +2184,30 @@ function getClassEntities(app) {
     }
   }
 
+  const cxxRttiClasses = Array.isArray(cxxRtti?.classes)
+    ? cxxRtti.classes
+    : (cxxRtti?.classes instanceof Map ? [...cxxRtti.classes.values()] : []);
+  const virtualLabel = (count) => text(`仮想関数 ${count.toLocaleString()}`, `${count.toLocaleString()} virtual function${count === 1 ? '' : 's'}`);
   if (Array.isArray(cxxClasses)) {
+    const virtuals = new Map();
+    for (const c of cxxRttiClasses) {
+      const name = c?.className || c?.name;
+      if (name && !virtuals.has(name)) virtuals.set(name, cxxVirtualCount(c));
+    }
     for (const c of cxxClasses) {
       const name = c?.name;
       if (!name || seen.has('cxx:' + name)) continue;
       seen.add('cxx:' + name);
       const metaParts = [text('C++ クラス（RTTI / vtable）', 'C++ Class (RTTI/vtable)')];
+      const mCount = virtuals.get(name) || 0;
+      if (mCount) metaParts.push(virtualLabel(mCount));
       if (c.vtable != null) metaParts.push('vtable ' + addressText(c.vtable));
       else if (c.typeinfo != null) metaParts.push('typeinfo ' + addressText(c.typeinfo));
       items.push({
         name: String(name),
         normalizedName: String(name).toLowerCase(),
         kind: 'cxx',
+        methods: mCount,
         meta: metaParts.join(' · '),
         addr: c.vtable ?? c.typeinfo ?? c.typeName ?? null,
       });
@@ -2139,16 +2231,13 @@ function getClassEntities(app) {
     }
   }
 
-  const cxxRttiClasses = Array.isArray(cxxRtti?.classes)
-    ? cxxRtti.classes
-    : (cxxRtti?.classes instanceof Map ? [...cxxRtti.classes.values()] : []);
   for (const c of cxxRttiClasses) {
     const name = c?.className || c?.name;
     if (!name || seen.has('cxx:' + name)) continue;
     seen.add('cxx:' + name);
     const metaParts = [text('C++ クラス（RTTI）', 'C++ Class (RTTI)')];
-    const mCount = Number.isFinite(c?.methodCount) ? c.methodCount : (Array.isArray(c?.methods) ? c.methods.length : (Number.isFinite(c?.vtableSlotCount) ? c.vtableSlotCount : 0));
-    if (mCount) metaParts.push(text(`${mCount} メソッド`, `${mCount} method${mCount === 1 ? '' : 's'}`));
+    const mCount = cxxVirtualCount(c);
+    if (mCount) metaParts.push(virtualLabel(mCount));
     const vtableAddr = c?.vtableVas?.[0]?.va ?? c?.vtableVa ?? c?.vtable ?? c?.rttiVa ?? c?.typeinfoVa ?? c?.typeinfo ?? null;
     if (vtableAddr != null) metaParts.push('vtable ' + addressText(vtableAddr));
     items.push({
@@ -2313,7 +2402,19 @@ export function classItems(app, query) {
   return list;
 }
 
+/**
+ * True while the class list can be missing rows, so that its length is a floor.
+ * REG-INDEX-RESULT-COUNT (tests/issue-bainary-L5-canonical-counts.test.mjs):
+ * C++ classes join when the automatic analysis ends, and a list cut at the
+ * limit of the RTTI reader (50,000 classes) stays cut afterwards.
+ */
+export function classesIncomplete(app) {
+  if (app.getAutoAnalysisState?.()?.staged?.status === 'running') return true;
+  try { return app.v6Workbench?.getCxxRtti?.()?.truncated === true; } catch { return true; }
+}
+
 const EMPTY_DATA_LIST = Object.freeze([]);
+const DATA_GLOBAL_LIMIT = 400;
 let cachedDataRef = null;
 let cachedDataEntities = null;
 
@@ -2349,7 +2450,8 @@ function getDataEntities(app) {
 
   if (app.symbols) {
     try {
-      const globals = findGlobals(app.symbols, app.program || null, regions, { limit: 400 });
+      const globals = findGlobals(app.symbols, app.program || null, regions, { limit: DATA_GLOBAL_LIMIT });
+      if (globals.length >= DATA_GLOBAL_LIMIT) Object.defineProperty(items, 'atLeast', { value: true });
       for (const g of globals) {
         if (!g) continue;
         const name = g.readable || (g.addr != null ? addressText(g.addr) : 'global');
@@ -2507,6 +2609,7 @@ export function dataItems(app, query) {
   const all = getDataEntities(app);
   if (!q) return all;
   const list = [];
+  if (all.atLeast) Object.defineProperty(list, 'atLeast', { value: true });
   const seenGlobalAddrs = new Set();
   for (const item of all) {
     if (item.normalizedName.includes(q)) {
@@ -2603,19 +2706,23 @@ function getExternalEntities(app) {
   if (Array.isArray(symbols?.imports)) {
     for (const imp of symbols.imports) addImport(imp, true);
   }
-  if (symbols?.symbolCount && typeof symbols.symbolList === 'function') {
-    for (const imp of importList(symbols, typeof program?.callCountOf === 'function' ? program : null)) addImport(imp, true);
-  }
+  const inventory = symbols?.symbolCount && typeof symbols.symbolList === 'function'
+    ? importInventory(symbols, typeof program?.callCountOf === 'function' ? program : null)
+    : null;
+  for (const imp of inventory?.imports ?? []) addImport(imp, true);
   cachedExternalDescriptor = { fileInfo, slice, symbols, symbolsGen, imports:symbols?.imports,
     importsSnap:snapshotCollection(symbols?.imports), descriptorImports,
     descriptorSnap:snapshotCollection(descriptorImports), program, isJapanese };
-  cachedExternalItems = items;
-  return items;
+  cachedExternalItems = { items, indexMayBeLimited: !!inventory?.mayBeLimited };
+  return cachedExternalItems;
 }
 
 export function externalItems(app, query, library = null) {
+  return filterExternalItems(getExternalEntities(app).items, query, library);
+}
+
+function filterExternalItems(all, query, library) {
   const q = String(query || '').trim().toLowerCase();
-  const all = getExternalEntities(app);
   if (library != null) return all.filter(item => item.library === library && item.normalizedName.includes(q));
   if (!q) return all;
   const list = [];
@@ -2676,12 +2783,12 @@ function renderExplorer(app, router, route, routeContext = {}) {
     }
     if (savedChip) {
       const count = bookmarkListOf(app).length;
-      savedChip.textContent = text(`保存済み（${count}）`, `Saved (${count})`);
+      savedChip.textContent = count ? text(`保存済み（${count}）`, `Saved (${count})`) : text('保存済み', 'Saved');
       savedChip.setAttribute('aria-pressed', String(filterMode === 'saved'));
     }
     if (editedChip) {
       const count = collectEditedFunctions(app).size;
-      editedChip.textContent = text(`編集済み（${count}）`, `Edited (${count})`);
+      editedChip.textContent = count ? text(`編集済み（${count}）`, `Edited (${count})`) : text('編集済み', 'Edited');
       editedChip.setAttribute('aria-pressed', String(filterMode === 'edited'));
     }
     if (libraryChip) {
@@ -2786,6 +2893,10 @@ function renderExplorer(app, router, route, routeContext = {}) {
     filterBar.append(allChip, savedChip, editedChip, libraryChip, sortSelect);
     controls.append(filterBar);
   }
+  // Do not eagerly read file bytes while scrolling the virtual index.
+  if (scope === 'data') controls.append(uiButton(text('初期値を見る', 'Show initial values'), {
+    cls:'ui-secondary-action', onClick:() => requireFile(app, () => showGlobals(app)),
+  }));
   s.body.append(controls);
   const content = tabPanel(scopes, 'ui-explorer-content');
   s.body.append(content);
@@ -2811,7 +2922,10 @@ function renderExplorer(app, router, route, routeContext = {}) {
       const continuation = Number.isSafeInteger(page.next) && page.next > page.offset;
       const counts = scope === 'functions' ? getCanonicalCounts(app) : null;
       const label = counts ? functionCountLabel(counts.functions.countState, text, items.completeness === 'partial') : '';
-      const countSuffix = label ? ` · ${label}` : '';
+      // REG-FUNCTION-COUNT-LABEL: on a wide window this line is the only one
+      // left, so "1–200 / 128,695" next to 174,698 must say what it leaves out.
+      const left = Number(items?.hiddenCount) || 0;
+      const countSuffix = (left ? text(` · ライブラリ ${left.toLocaleString()} 件を除く`, ` · ${left.toLocaleString()} in libraries not shown`) : '') + (label ? ` · ${label}` : '');
       if (label) status.dataset.countState = label;
       status.textContent = !items.length ? text('0 件', '0 results') + countSuffix : total != null
         ? text(`${start.toLocaleString()}–${end.toLocaleString()} / ${total.toLocaleString()} 件${countSuffix}`, `${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()} results${countSuffix}`)
@@ -2913,6 +3027,18 @@ function renderExplorer(app, router, route, routeContext = {}) {
       content.append(emptyState(text('見つかりません', 'Nothing found'), emptyText, fallbackAction));
       return;
     }
+    // REG-INDEX-RESULT-COUNT (tests/ui/phone-status.browser.mjs): a class
+    // search for "Layer" listed its hits without saying how many. Functions
+    // state the total in the pager line, so only a search repeats it here.
+    const query = search.value.trim();
+    const counted = page ? (query && Number.isSafeInteger(page.total) ? page.total : null) : items.length;
+    if (counted != null) {
+      const atLeast = items.atLeast === true || (page != null && getCanonicalCounts(app).functions.countState !== 'complete');
+      const note = h('p', 'ui-hint ui-complete-note ui-index-count', resultCountText(counted, text, { query, atLeast }));
+      note.setAttribute('role', 'status');
+      if (!page) note.dataset.resultCount = resultCountText(counted, text, { atLeast });
+      content.append(note);
+    }
     virtual = new VirtualList({ items, rowHeight: indexRowHeight(), dense: indexRowHeight() < 44, ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
     if (scope === 'functions') {
       // Column titles sort the table, like any list with columns.
@@ -2967,7 +3093,16 @@ function renderExplorer(app, router, route, routeContext = {}) {
     pendingVirtualState = null;
     void update();
   }, 25);
-  const update = async () => {
+  if (scope === 'functions') search.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229 || indexSearch.composing || filterMode !== 'all') return;
+    const submitted = search.value.trim();
+    if (!submitted) return;
+    event.preventDefault();
+    indexSearch.cancel();
+    queryOffset = 0; pageLimit = pageSize; pendingVirtualState = null;
+    void update(submitted);
+  });
+  const update = async (submitted = null) => {
     if (disposed) return;
     if (!app.store?.get?.('fileInfo')) {
       virtual?.dispose(); virtual = null;
@@ -3034,8 +3169,23 @@ function renderExplorer(app, router, route, routeContext = {}) {
           stopPropagation: true,
           onToggled,
         });
-        if (!isSaved) return star;
         const wrap = h('span', 'ui-row-actions');
+        // REG-EXPLORER-PSEUDO (tests/ui/workbench-boundaries.browser.mjs):
+        // bookmarks may also be data. Offer this action only for function starts.
+        if (isFunctionStart(app, rowAddr)) {
+          const label = text('疑似Cで開く', 'Open in Pseudo-C');
+          const open = uiButton(text('疑似C', 'Pseudo-C'), {
+            cls:'ui-secondary-action ui-row-pseudocode', ariaLabel:label,
+            onClick:event => {
+              event.stopPropagation();
+              resetReadingMode(app.store.get('fileInfo'));
+              openAddressTarget(app, router, rowAddr, { preferTab:'pseudocode' });
+            },
+          });
+          open.title = label;
+          wrap.append(open);
+        }
+        if (!isSaved) { wrap.append(star); return wrap; }
         const noteBtn = uiButton(text('メモ', 'Edit note'), {
           cls: 'ui-secondary-action ui-row-note-btn',
           ariaLabel: text('ブックマークメモを編集', 'Edit bookmark note'),
@@ -3126,6 +3276,12 @@ function renderExplorer(app, router, route, routeContext = {}) {
         const excludeSet = hideLibrary && library?.folded?.size ? library.folded : null;
         const items = await matchingFunctionItems(app, q, { signal, offset: queryOffset, limit: pageLimit, sort: sortMode, excludeSet });
         if (!current()) return;
+        // Never open an earlier query if the user typed while the index yielded.
+        if (submitted === q && search.value.trim() === q && items.length === 1
+            && items.queryPage?.total === 1 && items.queryPage.offset === 0 && items[0]?.addr != null) {
+          openAddressTarget(app, router, items[0].addr);
+          return;
+        }
         let hiddenCount = Number(items?.hiddenCount || 0);
         const libraryLabel = (addrBig) => {
           const info = library?.byAddr?.get(addrBig.toString());
@@ -3160,8 +3316,13 @@ function renderExplorer(app, router, route, routeContext = {}) {
             onClick: () => openAddressTarget(app, router, itemAddr),
           });
           row.classList.add('ui-index-function');
-          row.title = [title, addressText(itemAddr), meta].filter(Boolean).join(' · ');
-          if (/^(sub_|loc_|fun_)[0-9a-f]+$/i.test(item.name)) row.classList.add('is-unnamed');
+          const inferred = inferredForRow(app, item);
+          if (inferred) {
+            row.classList.add('has-inferred');
+            row.querySelector('.ui-list-row-title')?.replaceChildren(h('span', 'ui-fn-symbol', title), h('span', 'ui-inferred-name', inferredText(inferred)));
+          }
+          row.title = [title, inferred && inferredText(inferred), addressText(itemAddr), meta].filter(Boolean).join(' · ');
+          if (isUnnamed(item.name)) row.classList.add('is-unnamed');
           // REG-EXPLORER-SIZE: the desktop size column and bar must use the
           // same bounded gap as the sort, including when a region ends first.
           const span = item.size ?? item.estimatedSize;
@@ -3187,7 +3348,10 @@ function renderExplorer(app, router, route, routeContext = {}) {
             'Library counts are provisional because class ownership is not yet available.',
           )));
         }
-        if (hiddenCount && items?.length) {
+        if (!q && library?.total) {
+          content.prepend(h('p', 'ui-function-breakdown', functionBreakdown(app, library, text)));
+        }
+        if (q && hiddenCount && items?.length) {
           const note = h('p', 'ui-hint ui-library-hidden-note');
           note.append(text(`ライブラリ ${hiddenCount.toLocaleString()} 件を非表示 `, `${hiddenCount.toLocaleString()} library functions hidden `));
           const label = content.querySelector('[role="status"]')?.dataset.countState;
@@ -3229,7 +3393,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
     };
     if (scope === 'external') {
       const library = route.query.get('library');
-      const items = externalItems(app, q, library);
+      const external = getExternalEntities(app);
+      const items = filterExternalItems(external.items, q, library);
       // On a narrow table every system library would read "/System/Library/…":
       // the folder is its own span so the file name can stand alone there.
       const namedPath = (row, name) => {
@@ -3267,6 +3432,12 @@ function renderExplorer(app, router, route, routeContext = {}) {
         header.append(back, label);
         content.prepend(header);
       }
+      // REG-IMPORT-LIMIT-LABEL: descriptor rows are not capped here; the
+      // supplementary symbol-index pass is bounded and may have missed rows.
+      if (external.indexMayBeLimited) content.prepend(h('p', 'ui-sub ui-import-limit', text(
+        '索引から補ったインポートには件数上限があります。一部が表示されていない可能性があります。',
+        'The supplemental import index reached a limit. Some imports may be missing.',
+      )));
       return;
     }
     if (scope === 'strings') {
@@ -3316,7 +3487,16 @@ function renderExplorer(app, router, route, routeContext = {}) {
     if (scope === 'classes') {
       try { app._syncAutoReportWasmAnalysis?.(); } catch { recordFallback('product-base:catch_L2454'); }
       syncClassTreeAction?.();
-      const items = classItems(app, q);
+      let items = classItems(app, q);
+      // REG-RELOAD-CLASSES (tests/reload-resume.test.mjs): right after a reload
+      // "No class information" was shown for a file with 13,000 classes.
+      const reading = app.classInfoPending?.() === true;
+      if (reading && !items.length) {
+        virtual?.dispose(); virtual = null;
+        content.replaceChildren(loadingState(text('クラスの情報を読み直しています…', 'Reading the class information again…')));
+        return;
+      }
+      if (reading || classesIncomplete(app)) items = Object.defineProperty(items.slice(), 'atLeast', { value: true });
       showRows(items, (item) => listRow({
         title: item.name,
         subtitle: item.meta,
@@ -3325,7 +3505,9 @@ function renderExplorer(app, router, route, routeContext = {}) {
       // The namespace / class folder tree used to be reachable only from a chip
       // inside the search sheet. It belongs with the classes it organises.
       const virtualTree = app.v6Workbench?.getVirtualTree?.();
-      if ((!virtualTree || typeof virtualTree.getChildren !== 'function') && current() && app.store?.get?.('fileInfo') && typeof app.openOverview === 'function') {
+      if (reading) {
+        content.append(h('p', 'ui-hint ui-complete-note', text('C++ のクラスを読み直しています。終わると件数が増えます。', 'C++ classes are being read again. The count grows when that is done.')));
+      } else if ((!virtualTree || typeof virtualTree.getChildren !== 'function') && current() && app.store?.get?.('fileInfo') && typeof app.openOverview === 'function') {
         // The tree is built by the whole-app analysis. Say so, and offer it.
         const entry = h('div', 'ui-class-tree-entry');
         entry.append(
@@ -3423,7 +3605,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
     void update();
   };
   document.addEventListener('hex:ui-resume-changed', onUiResumeChanged);
-  const unsubIndex = scope === 'functions' ? onFunctionIndexChange(app, () => { if (!disposed) void update(); }) : null;
+  const unsubIndex = scope === 'functions' || scope === 'classes' ? onFunctionIndexChange(app, () => { if (!disposed) void update(); }) : null;
   const isSymbolReactiveScope = scope === 'functions' || scope === 'classes' || scope === 'data' || scope === 'external' || scope === 'strings';
   const unsubStore = isSymbolReactiveScope ? (app.store?.subscribe?.((_state, patch) => {
     if (disposed || !patch) return;
@@ -3674,46 +3856,68 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         actions,
       );
     };
-    const waitingForBaseSymbols = verifiedRange.reason === 'function-symbol-missing'
-      && app.store?.get?.('symbolsReady') === false
-      && Boolean(app.analysisBaseSymbolsReady);
-    if (waitingForBaseSymbols) {
-      let disposedWait = false;
-      let settledWait = false;
-      let unsubWait = null;
-      const cleanupWait = () => {
-        if (typeof unsubWait === 'function') { unsubWait(); unsubWait = null; }
+    // REG-LATE-FUNCTION-ROUTE (v6-reactive-explorer-and-pseudocode-ux):
+    // the base table can be ready before discovery adds the requested
+    // function. Keep the alternate actions available while it is missing.
+    if (verifiedRange.reason === 'function-symbol-missing') {
+      const file = app.store?.get?.('fileInfo');
+      const slice = app.store?.get?.('sliceIndex');
+      const epoch = app.backend?.gen;
+      let waiting = app.store?.get?.('symbolsReady') === false && Boolean(app.analysisBaseSymbolsReady);
+      let disposed = false;
+      let discovery = null;
+      let unsubscribe;
+      const stop = () => {
+        disposed = true;
+        unsubscribe?.();
+        unsubscribe = null;
+        discovery?.abort();
       };
-      const onSymbolsSettled = () => {
-        if (disposedWait || settledWait) return;
-        const rechecked = app.validatedFunctionRange?.(addr);
-        if (rechecked?.ok) {
-          settledWait = true;
-          cleanupWait();
+      // REG-ROUTE-DISCOVERY: symbolsReady precedes late function starts.
+      // Ask the shared producer once for a user-requested executable address
+      // instead of waiting for unrelated indexing stages. Never invent a range.
+      const discover = async () => {
+        if (disposed || waiting || discovery || tab !== 'pseudocode' || typeof app.ensureFunctions !== 'function') return;
+        const region = app.executableRegionFor?.(addr);
+        if (!region) return;
+        discovery = new AbortController();
+        try {
+          await app.ensureFunctions(region, { signal:discovery.signal, autoWasm:true, priority:'user-visible' });
+          recheck();
+        } catch (error) {
+          if (!disposed && !error?.stale && error?.name !== 'AbortError') recordFallback('function-view:discovery');
+        }
+      };
+      const recheck = () => {
+        if (disposed) return;
+        if (file !== app.store?.get?.('fileInfo') || slice !== app.store?.get?.('sliceIndex') ||
+            epoch !== app.backend?.gen || routeContext.signal?.aborted) {
+          stop();
+          return;
+        }
+        const range = app.validatedFunctionRange?.(addr);
+        if (range?.ok) {
+          stop();
           router.navigate(route.fullPath || ('/function/' + addr.toString() + '/' + tab), { replace: true, forcePush: true });
           return;
         }
-        if (app.store?.get?.('symbolsReady') !== false) {
-          settledWait = true;
-          cleanupWait();
-          content.replaceChildren(buildUnverifiedState(rechecked?.reason || verifiedRange.reason || 'unverified-function-range'));
+        if (waiting && app.store?.get?.('symbolsReady') !== false) {
+          waiting = false;
+          content.replaceChildren(buildUnverifiedState(range?.reason || verifiedRange.reason));
+          void discover();
         }
       };
-      content.append(loadingState(text('シンボル復元を待機しています…', 'Waiting for symbol recovery…')));
-      unsubWait = app.store?.subscribe?.((_st, patch) => {
-        if (!patch || (!('symbolsReady' in patch) && !('symbolsGen' in patch))) return;
-        onSymbolsSettled();
-      }) || null;
-      Promise.resolve(app.analysisBaseSymbolsReady).then(onSymbolsSettled, onSymbolsSettled);
+      content.append(waiting
+        ? loadingState(text('シンボル復元を待機しています…', 'Waiting for symbol recovery…'))
+        : buildUnverifiedState(verifiedRange.reason));
+      unsubscribe = app.store?.subscribe?.((_st, patch) => {
+        if (patch && ('symbolsReady' in patch || 'symbolsGen' in patch || 'fileInfo' in patch ||
+            'sliceIndex' in patch || 'functionDiscoveryBusy' in patch)) recheck();
+      });
+      if (waiting) Promise.resolve(app.analysisBaseSymbolsReady).then(recheck, recheck);
+      else void discover();
       s.body.append(content);
-      return {
-        root: s.root,
-        dispose: () => {
-          disposedWait = true;
-          cleanupWait();
-          tabbar.disposeScrollStrip?.();
-        },
-      };
+      return { root: s.root, dispose: () => { stop(); tabbar.disposeScrollStrip?.(); } };
     }
     content.append(buildUnverifiedState(verifiedRange.reason || 'unverified-function-range'));
     s.body.append(content);
@@ -3743,6 +3947,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const pseudoView = activeProvenanceView?.root?.isConnected ? activeProvenanceView : null;
     let viewItems = [];
     try { viewItems = pseudoView?.viewMenuItems?.() || []; } catch { viewItems = []; }
+    const copyReading = readingItems()[1];
+    if (copyReading) viewItems.push(copyReading);
     menu(functionActionMenuItems(app, addr, { assistant, anchor: { x: r.left + r.width / 2, y: r.bottom + 4 }, viewItems }), r.left + r.width / 2, r.bottom + 4, e.currentTarget);
   } }));
   const s = screen(functionName(app, addr), { id: 'function', subtitle: addressText(addr), actions });
@@ -3755,7 +3961,28 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       `Library: ${libInfo.vendor} (${libraryKindLabel(libInfo.kind, false)})`,
     )));
   }
+  // REG-INFERRED-NAMES (tests/ui/inferred-names.test.mjs): said beside every view,
+  // below the symbol and never in its place. The names arrive after the screen.
+  const inferredNote = h('p', 'ui-hint ui-inferred-note');
+  const syncInferredNote = () => {
+    const inferred = inferredNameAt(app, addr);
+    inferredNote.hidden = !inferred;
+    if (!inferred) return;
+    inferredNote.replaceChildren(h('span', null, text('推定名 ', 'Inferred name ')), h('span', 'mono', inferred.name));
+    inferredNote.title = inferredGrounds(inferred).join('\n');
+  };
+  syncInferredNote();
+  s.body.append(inferredNote);
   const tabbar = tabs(FUNCTION_TABS, tab, (next) => {
+    if (next === 'pseudocode' && next === tab) {
+      const items = readingItems();
+      const button = tabbar.querySelector('#ui-function-panel-pseudocode-tab');
+      if (button && items.length && button.getClientRects().length) {
+        const rect = button.getBoundingClientRect();
+        menu(items, rect.left + rect.width / 2, rect.bottom + 4, button);
+      }
+      return;
+    }
     if (next === 'assembly') {
       /* From pseudo-C, open the line the reader is on, and remember it so
          the way back lands on the same line. */
@@ -3767,6 +3994,23 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     router.navigate(functionTabPath(addr, next), { replace: true });
   }, { panelId: 'ui-function-panel', label: text('関数の表示', 'Function views') });
   placeWorkspaceTabs(s, tabbar);
+  // REG-READING-LABELS (pseudocode-layout.browser.mjs): the phone title
+  // mirrors this tab. Keep its route and the original C clipboard unchanged.
+  const labelReadingMode = (enabled, copyButton) => {
+    const pseudoTab = tabbar.querySelector('#ui-function-panel-pseudocode-tab');
+    // REG-READING-TAB (ux-review-54-candidate-summary): the body and
+    // copy action also work in hosts without the full tab strip.
+    if (pseudoTab) {
+      // Preserve the patch badge that shares the tab with its text.
+      const title = enabled ? text('疑似JS', 'Pseudo-JS') : text('疑似C', 'Pseudo-C');
+      if (pseudoTab.firstChild?.nodeType === 3) pseudoTab.firstChild.textContent = title;
+      else pseudoTab.textContent = title;
+      pseudoTab.title = text('表示形式とコピー', 'Display format and copy');
+      pseudoTab.setAttribute('aria-haspopup', 'menu');
+    }
+    const label = copyButton.querySelector('span') || copyButton;
+    label.textContent = enabled ? text('Cをコピー', 'Copy C') : text('コピー', 'Copy');
+  };
   const content = tabPanel(tabbar, 'ui-workspace-content');
   content.append(loadingState(text('関数を解析しています…', 'Analysing function…')));
   s.body.append(content);
@@ -3774,6 +4018,28 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   let pendingPseudoState = routeContext?.restoredState || null;
   let activeProvenanceView = null;
   let activeAssemblyPane = null;
+  let fallbackReader = null;
+  // REG-READER-FRAME: both menus act on the current view, never a stale
+  // function's text. The normal Copy button always copies pseudo-C.
+  const readingItems = () => {
+    const view = activeProvenanceView || fallbackReader;
+    if (!view?.reading || !view.code.isConnected) return [];
+    const { button } = view.reading;
+    const live = () => view.code.isConnected && (activeProvenanceView || fallbackReader) === view;
+    /** @type {Array<{label:string, checked?:boolean, action:()=>void}>} */
+    const items = [{ label: button.textContent, checked: view.reading.enabled,
+      action: () => { if (live()) button.click(); } }];
+    if (view.reading.enabled) items.push({
+      label: text('疑似JSをコピー', 'Copy pseudo-JS'),
+      action: () => {
+        if (!live()) return;
+        const value = view.getReadingText();
+        if (value) copyText(value, text('疑似JS', 'Pseudo-JS'));
+      },
+    });
+    return items;
+  };
+  s.root._readingItems = readingItems;
 
   // REG-PATCH-MARKS (tests/ui/workbench-columns.browser.mjs): editing
   // byte 0x4ad affects the instruction at 0x4ac. Use the same active
@@ -3803,6 +4069,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   const isPatched = address => overlapsPatch(address, 4n);
   if (showPatchStatus) syncPatchStatus();
   const disposeProvenanceView = () => {
+    fallbackReader?.reading.destroy();
+    fallbackReader = null;
     activeAssemblyPane?.destroy();
     activeAssemblyPane = null;
     if (!activeProvenanceView) return;
@@ -3891,6 +4159,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   };
   document.addEventListener('hex:notes-attached', onNotesAttached);
   document.addEventListener('hex:symbol-renamed', onSymbolRenamed);
+  document.addEventListener('hex:wasm-analysis-updated', syncInferredNote);
   document.addEventListener('hex:analysis-propagated', onAnalysisPropagated);
   const viewEpoch = app.backend?.gen;
   const viewSlice = app.store.get('sliceIndex');
@@ -4378,6 +4647,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const dwarf = dwarfDisplayOptions(app, addr);
     const out = decompile(res.model, {
       ...imageOptions,
+      ...arm64DisplayOptions(app, res.model),
       allowGeneralObjcWasm: true,
       globalDataDisplay: true,
       originalNameAt: a => app.symbols?.originalExact?.(a)?.name,
@@ -4403,7 +4673,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
 
     const structuredRawLines = Array.isArray(out?.lines) ? out.lines : null;
     const fallbackRawText = decompiledText(out);
-    cachePseudocodeForApp(app, addr, fallbackRawText);
+    cachePseudocodeForApp(app, addr, fallbackRawText, res.cacheEpoch);
     const fallbackRawLines = fallbackRawText.split('\n');
 
     let cleanViewOn = true;
@@ -4527,7 +4797,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     });
 
     const findBar = createPseudocodeFindBar(code);
-    const reading = createReadingControls(text, code, () => renderFallbackLines(false));
+    const copyBtn = uiButton(text('コピー', 'Copy'), { cls: 'ui-secondary-action', onClick: () => copyText(fallbackRawText, text('疑似C', 'Pseudo-C')) });
+    const reading = createReadingControls(text, code, () => {
+      labelReadingMode(reading.enabled, copyBtn);
+      renderFallbackLines(false);
+    }, { file: app.store.get('fileInfo') });
+    let readingRows = null;
     const renderFallbackLines = (isInitial = false) => {
       tokHl?.destroy?.();
       tokHl = null;
@@ -4545,6 +4820,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       const sigIdx = findSignatureLineIndex(activeLines);
       const prelude = preludeLength(activeLines);
       syncFallbackPreludeUi(prelude);
+      readingRows = reading.enabled ? createReadingRows(activeLines, i => lineStrings[i], prelude, sigIdx) : null;
 
       const highlightLines = goalCtx && activeText ? findGoalHighlightLines(activeText, { ...goalCtx, functionAddr: addr }) : [];
       const highlightSet = new Set(highlightLines);
@@ -4598,7 +4874,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           if (plain) row.append(plain);
           plainFallbackPrelude.push({ row, lineText, hasTail });
         } else {
-          appendHighlighted(row, lineText, { ...calleeOpts, isSig, commentState, reading: reading.enabled && index >= prelude });
+          appendHighlighted(row, lineText, { ...calleeOpts, isSig, commentState, reader: readingRows, index, reading: reading.enabled && index >= prelude });
           if (notesOn && index >= prelude) {
             const lineNote = noteFor(typeof lineObj === 'object' ? lineObj : { kind: 'stmt', text: lineText });
             if (lineNote) row.append(h('span', 'tok-cmt ui-line-note', `  // ${lineNote}`));
@@ -4641,6 +4917,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     activeFallbackTokHl?.destroy?.();
     activeFallbackTokHl = null;
 
+    fallbackReader = { reading, code, getReadingText: () => readingRows?.copy() ?? null };
+    labelReadingMode(reading.enabled, copyBtn);
     renderFallbackLines(true);
 
     activeFindBar = findBar;
@@ -4670,7 +4948,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       },
     });
     toolbar.append(
-      uiButton(text('コピー', 'Copy'), { cls: 'ui-secondary-action', onClick: () => copyText(fallbackRawText, text('疑似C', 'Pseudo-C')) }),
+      copyBtn,
       reading.wrap,
       cleanToggle,
       reading.button,
@@ -4689,7 +4967,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     markMission(app, 'read-pseudo');
     const goalBanner = initialGoalSummary ? buildGoalBanner(initialGoalSummary, initialHighlightLines,
       initialFirstGoalHighlight && (() => initialFirstGoalHighlight.scrollIntoView?.({ behavior: 'smooth', block: 'center' }))) : null;
-    content.replaceChildren(...(goalBanner ? [goalBanner] : []), toolbar, findBar.root, reading.hint, foldBar, code);
+    const savedProto = savedPrototypeNotice(app, addr);
+    content.replaceChildren(...(goalBanner ? [goalBanner] : []), toolbar, findBar.root, reading.hint, ...(savedProto ? [savedProto] : []), foldBar, code);
     if (pendingPseudoState) applyPseudoState(pendingPseudoState);
 
     if (structuredRawLines && structuredRawLines.length > 0 && !fallbackSignal?.aborted && !routeSignal.aborted) {
@@ -4705,7 +4984,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     }
   };
 
+  // REG-ARM64-QUERY-AUTO (v6-reactive-explorer-and-pseudocode-ux):
+  // a declined native display must not silently queue a second decompiler.
   const renderPseudocodeTab = async () => {
+    const cacheEpoch = app.backend?.uiSuspended ? null : app.backend?.cacheEpoch;
     activeDecompileCleanup?.();
     activeDecompileCleanup = null;
     disposeProvenanceView();
@@ -4789,13 +5071,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           onClick: () => router.navigate('/explorer/functions'),
         }),
       );
-      if (reason === 'arm64-display-rejected') {
-        const link = `${functionTabPath(addr, 'pseudocode')}?simple=1`;
-        actions.append(uiButton(text('簡易版で表示', 'Show simplified version'), {
-          cls: 'ui-secondary-action',
-          onClick: () => router.navigate(link),
-        }));
-      }
       const body = reasonText(reason) || text(
         'このアドレスの関数情報を取得できませんでした。アセンブリ表示または関数一覧から確認できます。',
         'Function information could not be resolved at this address. You can inspect it in Assembly or pick a function from Explorer.',
@@ -4857,20 +5132,23 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
 
       if (app.analysisQueries) {
+        const autoWasm = arm64DisplayOptions(app).autoWasm === true;
         // A slow decompile runs off the main thread, so background analysis
         // can advance the snapshot meanwhile: re-read it and retry (bounded).
-        let res = null;
-        for (let attempt = 1; ; attempt++) {
-          const snapshot = await app.analysisQueries.snapshot({ signal: localSignal });
-          if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
-          try {
-            res = await app.analysisQueries.decompile(snapshot, addr, { signal: localSignal, globalDataDisplay: true, simpleDecompiler: route.query?.get?.('simple') === '1' });
-            break;
-          } catch (err) {
-            const stale = err?.name === 'AnalysisSnapshotStaleError' || err?.code === 'analysis-snapshot-stale';
-            if (!stale || attempt >= 3 || localSignal.aborted) throw err;
+        // REG-AUTO-FOREGROUND: keep the lease through the query API's
+        // post-conversion snapshot check, including any stale retry.
+        const res = await interactiveQuery(app, { signal:localSignal }, async () => {
+          for (let attempt = 1; ; attempt++) {
+            const snapshot = await app.analysisQueries.snapshot({ signal: localSignal });
+            if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
+            try {
+              return await app.analysisQueries.decompile(snapshot, addr, { signal: localSignal, globalDataDisplay: true, autoWasm });
+            } catch (err) {
+              const stale = err?.name === 'AnalysisSnapshotStaleError' || err?.code === 'analysis-snapshot-stale';
+              if (!stale || attempt >= 3 || localSignal.aborted) throw err;
+            }
           }
-        }
+        });
         if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
         if (res.completeness === 'unsupported' || !res.value) {
           const reason = res?.status?.reason || '';
@@ -5066,6 +5344,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           dwarf: dwarfDisplayOptions(app, addr),
           isPatched: patchRanges.length ? isInstructionPatched : null,
           onRowsRendered: () => findBarRef?.refresh(),
+          onReadingChange: enabled => labelReadingMode(enabled, copyBtn),
           prepareLineHighlights,
           text, signal:routeSignal, stringAt, dataSlots,
           symbolFor:(a) => { try { return app.symbols?.nameAt?.(a) ?? null; } catch { return null; } },
@@ -5129,6 +5408,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         provenanceViewRef = provenanceView;
         for (const type of ['pointerdown', 'keydown']) provenanceView.root.addEventListener?.(type, () => { askedFromAssembly = null; }, true);
         activeProvenanceView = provenanceView;
+        if (provenanceView.reading) labelReadingMode(provenanceView.reading.enabled, copyBtn);
         // Start only after the cancellable display-data wait. A cancelled
         // view must never start a second request behind the loading screen.
         void loadPatchedRows?.();
@@ -5147,7 +5427,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           || (typeof res.value?.pseudocode === 'string' && res.value.pseudocode)
           || (Array.isArray(res.value?.lines) ? decompiledText(res.value) : '')
           || String(code?.textContent || '');
-        cachePseudocodeForApp(app, addr, cachedPseudoText);
+        cachePseudocodeForApp(app, addr, cachedPseudoText, cacheEpoch);
         const findBar = createPseudocodeFindBar(code, { lookupAddress: provenanceView.lookupAddress });
         findBarRef = findBar;
         activeFindBar = findBar;
@@ -5155,7 +5435,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           const innerToolbar = provenanceView.root.querySelector('.ui-code-toolbar');
           if (innerToolbar) innerToolbar.prepend(...extraToolbarActions);
         }
-        code.before(findBar.root);
+        const savedProto = savedPrototypeNotice(app, addr);
+        code.before(findBar.root, ...(savedProto ? [savedProto] : []));
         content.replaceChildren(...(goalBanner ? [goalBanner] : []), provenanceView.root);
         content.append(assemblySide());
         // The screen's own style pass can decline where the worker's did not.
@@ -5189,9 +5470,20 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
       pendingFallbackImageOptions = imageOptions && typeof imageOptions === 'object' ? imageOptions : {};
       pendingFallbackSignal = localSignal;
-      renderPseudocode(res);
+      renderPseudocode({ model: res.model, cacheEpoch });
     } catch (err) {
       if (cancelledByUser || localSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
+      if (err?.code === 'AUTO_WASM_REQUIRED' && viewCurrent()) {
+        const assembly = uiButton(text('アセンブリで開く', 'Open in Assembly'), {
+          cls:'ui-primary-action ui-open-assembly',
+          onClick:() => router.navigate(functionTabPath(addr, 'assembly')),
+        });
+        content.replaceChildren(emptyState(
+          text('WASMで疑似Cを生成できませんでした', 'WASM could not generate pseudocode'),
+          '', assembly,
+        ));
+        return;
+      }
       if (reasonText(err?.message)) {
         renderUnavailablePseudocode(err.message);
         return;
@@ -6061,7 +6353,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         let arity = null;
         if (!customInputs) try {
           const snap = await app.analysisQueries.snapshot({ signal: ioSignal });
-          const dec = await app.analysisQueries.decompile(snap, addr, { signal: ioSignal });
+          const dec = await app.analysisQueries.decompile(snap, addr, { signal: ioSignal, ...arm64DisplayOptions(app) });
           const decSource = dec?.value?.pseudocode
             ?? dec?.value?.code
             ?? dec?.value?.text
@@ -6206,6 +6498,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       content.removeEventListener('contextmenu', onPseudocodeContextMenu);
       detachPseudoLongPress();
       document.removeEventListener('hex:symbol-renamed', onSymbolRenamed);
+      document.removeEventListener('hex:wasm-analysis-updated', syncInferredNote);
       document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated);
       if (typeof unsubBookmarks === 'function') unsubBookmarks();
       if (typeof unsubNotes === 'function') unsubNotes();
@@ -6558,9 +6851,11 @@ function renderDiff(app,router,routeContext = {}) {
     if (!state) {
       const file = app.store.get('fileInfo');
       const arch = app.store.get('architecture');
-      const cpu = arch && arch !== 'unknown' ? arch : text('同じ CPU', 'the same CPU');
+      const requirement = arch && arch !== 'unknown'
+        ? text(`比較元のCPU：${arch}`, `Baseline CPU: ${arch}`)
+        : text('同じCPUのファイルのみ比較できます。', 'Both files must target the same CPU.');
       host.append(emptyState(file.name || text('比較するファイル', 'Comparison file'),
-        text(`${cpu} 向けのファイルを選んでください。`, `Choose a file for ${cpu}.`),
+        requirement,
         controls, { icon: 'exchange' }));
       return;
     }
@@ -6696,7 +6991,29 @@ function renderDiff(app,router,routeContext = {}) {
   return {root:s.root,dispose:()=>{disposeVirtual();compareScope.abort('diff-route-disposed');fallbackRouteController?.abort('diff-route-disposed');}};
 }
 
-function renderAdvanced(app) {
+// REG-SECTION-DETAIL: selecting a region only updates the legacy viewer.
+// Advanced is a separate Product screen; open its Code route as well.
+export function openProductSection(app, router, region) {
+  if (!region || region.zerofill === true || !(region.size > 0n)) return false;
+  if (region.id === 'raw' || isUnmappedFileRegion(region)) {
+    const offset = region.id === 'raw' ? 0n : safeNonNegativeBigInt(region.fileOffset);
+    if (offset == null) return false;
+    const raw = app.store?.get?.('fileInfo')?.raw;
+    if (!raw || !(offset < raw.size)) return false;
+    const opened = router.navigate('/code');
+    if (!opened && router.current?.route?.id !== 'code') return false;
+    // The Code route is already open. A history-producing App jump would
+    // reinterpret this file offset as a VA when the numbers happen to overlap.
+    app.goToFileOffset(offset, { history: false });
+    return true;
+  }
+  const address = safeNonNegativeBigInt(region.vmAddr);
+  if (!regionHasFileBackedBytesAt(region, address)) return false;
+  app.selectRegion(region, { silent: true });
+  return router.navigate('/code/' + address.toString());
+}
+
+function renderAdvanced(app, router) {
   const s = screen(text('高度な機能', 'Advanced / Lab'), { id: 'advanced' });
   if (!app.store?.get?.('fileInfo')) {
     s.body.append(noFileState(app));
@@ -6704,20 +7021,22 @@ function renderAdvanced(app) {
   }
   const file = (action) => () => requireFile(app, action);
   const groups = [
-    [text('ファイルの中を見る', 'Look inside the file'), [
+    [text('ファイル', 'File'), [
       { icon: 'info', title: text('ファイル情報', 'File information'), onClick: file(() => showFileInfo(app)) },
-      { icon: 'sections', title: text('セクション詳細', 'Section details'), onClick: file(() => showSections(app)) },
+      { icon: 'sections', title: text('セクション詳細', 'Section details'), onClick: file(() => showSections(app, { openRegion: (region) => openProductSection(app, router, region) })) },
       { icon: 'structure', title: text('構造 / 生データ', 'Structure / raw data'), onClick: file(() => showStructure(app)) },
-      { icon: 'tools', title: text('解析ツール一覧', 'Analysis tools'), subtitle: text('パッチ・スクリプト・プラグイン', 'Patching, scripting, plugins'), onClick: file(() => showTools(app)) },
-      { icon: 'diff', title: text('前のバージョンと比べる', 'Compare with a previous version'), onClick: file(() => window.__hexUi?.router?.navigate('/diff')) },
+      { icon: 'goal-item', title: graphicsLeadsTitle(), subtitle: text('深度・ボーン・表示判定・カメラ・照準', 'Depth, bones, visibility, camera, aim'), onClick: file(() => showGraphicsLeads(app)) },
+      ...[cocosEntry(app)].filter(Boolean).map((engine) => ({ icon: 'structure', title: engine.title, subtitle: engine.subtitle, onClick: file(engine.open) })),
+      { icon: 'tools', title: text('解析ツール', 'Analysis tools'), subtitle: text('パッチ・スクリプト・プラグイン', 'Patching, scripting, plugins'), onClick: file(() => showTools(app)) },
+      { icon: 'diff', title: text('旧版と比較', 'Compare versions'), onClick: file(() => window.__hexUi?.router?.navigate('/diff')) },
     ]],
-    [text('プロジェクト（全作業データ）', 'Project (all of your work)'), [
-      { icon: 'export', title: text('プロジェクトを書き出す（.hexproj）', 'Export project (.hexproj)'), onClick: file(() => exportProjectFromProduct(app)) },
+    [text('プロジェクト（.hexproj）', 'Project (.hexproj)'), [
+      { icon: 'export', title: text('プロジェクトを書き出す', 'Export project'), onClick: file(() => exportProjectFromProduct(app)) },
       { icon: 'import', title: text('プロジェクトを読み込む', 'Import project'), subtitle: text('同じバイナリを開いている場合のみ復元できます。', 'Restores only onto the same file'), onClick: file(() => importProjectFromProduct(app)) },
     ]],
-    [text('変更点（名前・メモ・ブックマーク・書き換えなど）', 'Changes (names, notes, bookmarks, patches and more)'), [
-      { icon: 'export', title: text('変更点を書き出す（.json）', 'Export changes (.json)'), onClick: file(() => exportDeltaFromProduct(app)) },
-      { icon: 'import', title: text('変更点を読み込む（.json）', 'Import changes (.json)'), subtitle: text('現在の変更点をファイルの内容で置き換えます。', 'Replaces current changes with those in the file.'), onClick: file(() => importDeltaFromProduct(app)) },
+    [text('変更点（.json）', 'Changes (.json)'), [
+      { icon: 'export', title: text('変更点を書き出す', 'Export changes (.json)'), onClick: file(() => exportDeltaFromProduct(app)) },
+      { icon: 'import', title: text('変更点を読み込む', 'Import changes (.json)'), subtitle: text('現在の変更点をファイルの内容で置き換えます。', 'Replaces current changes with those in the file.'), onClick: file(() => importDeltaFromProduct(app)) },
     ]],
   ];
   for (const [title, rows] of groups) {
@@ -6739,6 +7058,7 @@ function renderAdvanced(app) {
  * to a complete Semantic IR decompilation.
  */
 const DECOMPILE_WARNING_TEXT = [
+  [/^truncated-input$/, () => ['関数の末尾まで解析できていません。', 'Only part of the function was analysed.']],
   [/^Semantic IR is explicitly truncated/, () => ['意味解析の範囲が途中で切れています（関数の後ろのほうは未解析のため部分表示）。', 'The Semantic IR is truncated; later parts of the function may be missing (partial).']],
   [/^Semantic IR covers (\d+)\/(\d+) Basic Blocks; detached exception regions/, (m) => [`意味解析が ${m[1]}/${m[2]} 基本ブロックまで対応しましたが、分離した例外領域を欠損なく保持できなかったため、関数全体を簡易版の逆コンパイラで表示しています。`, `Semantic IR covered ${m[1]}/${m[2]} basic blocks, but detached exception regions could not be preserved losslessly, so the entire function used the fallback decompiler.`]],
   [/^Semantic IR covers (\d+)\/(\d+) Basic Blocks; disconnected or indirect targets/, (m) => [`意味解析が ${m[1]}/${m[2]} 基本ブロックまで対応しましたが、未接続または間接分岐先があるため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR covered ${m[1]}/${m[2]} basic blocks, but disconnected or indirect targets caused the entire function to use the fallback decompiler.`]],
@@ -6761,7 +7081,7 @@ const DECOMPILE_WARNING_TEXT = [
   // as a call. The IR flag records an unproven forwarded return.
   [/^dropped-tail-call$/, () => ['末尾の呼び出しで、戻り値がどう引き継がれるか確認できません。', 'How the tail call forwards its return value is uncertain.']],
   [/^cfg-incomplete$/, () => ['関数の流れを最後まで追えず、出ていない処理があります。', 'The control flow is incomplete; some code is missing.']],
-  [/^wasm-style-skipped:(?:work-budget|arena-limit)$/, () => ['整形の処理上限に達したため、エンジンの出力をそのまま表示しています。', 'Formatting exceeded its work budget. Showing the original engine output.']],
+  [/^wasm-style-skipped:(?:work-budget|arena-limit)$/, () => ['整形の処理上限に達したため、エンジンの出力を表示しています（不要な型変換だけ省いています）。', 'Formatting exceeded its work budget. Showing the original engine output. Only redundant casts are removed.']],
   [/^wasm-style-skipped:engine-error$/, () => ['整形の途中でエンジンが止まったため、整形前の出力を表示しています。', 'The engine stopped while formatting. Showing its output before formatting.']],
   [/^wasm-style-skipped:guarded-scope$/, () => ['ブロックの中の変数宣言を安全に整形できないため、整形前の出力を表示しています。', 'A variable declared inside a block cannot be formatted safely. Showing the output before formatting.']],
   [/^output-truncated$/, () => ['長すぎるため、途中までの表示です。', 'The output was cut off because it is too long.']],
@@ -6878,11 +7198,26 @@ export function pickLandingFunction(app, { sample = false } = {}) {
  */
 const menuIcon = (name) => uiIcon(name, { size: 18, cls: 'menu-icon' });
 
-function addressIsMapped(app, addr) {
-  try {
-    const target = BigInt(addr);
-    return (app.store.get('regions') || []).some((r) => r.size > 0n && target >= r.vmAddr && target < r.vmAddr + r.size);
-  } catch { return false; }
+function byteRegionForJump(app, addr) {
+  const current = app.store.get('currentRegion');
+  return regionHasFileBackedBytesAt(current, addr) ? current
+    : fileBackedRegionForAddress(app.store.get('regions') || [], addr);
+}
+
+export function instructionStartForMisalignedJump(app, region, addr, mode) {
+  if (mode !== 'asm' || !region?.exec || region.disasm === false) return null;
+  const cap = region.capability ?? app.backend?.platformInfo?.capability ?? app.backend?.legacyInfo?.capability;
+  const width = cap && Object.hasOwn(cap, 'fixedInstructionSize') ? cap.fixedInstructionSize
+    : app.store.get('currentRegion')?.id === region.id ? app.viewer?.fixedInstructionSize?.() : null;
+  if (!Number.isSafeInteger(width) || width < 2) return null;
+  const offset = addr - BigInt(region.vmAddr);
+  if (offset < 0n || offset >= BigInt(region.size)) return null;
+  const delta = offset % BigInt(width);
+  return delta === 0n ? null : addr - delta;
+}
+function explainInstructionStart(start) {
+  toast(text(`命令の途中です。先頭は ${addressText(start)} です。バイト位置は16進表示で開けます。`,
+    `Inside an instruction starting at ${addressText(start)}. Use Hex for the exact byte.`));
 }
 
 /*
@@ -7979,6 +8314,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       }
       return hits;
     },
+    engineEntry: cocosSearchEntry,
     recentNavEntries,
     hasVirtualTree,
     ja,
@@ -8027,10 +8363,17 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     go.textContent = goLabel(kind);
     form.dataset.intent = kind;
   };
+  // REG-OMNIBOX-DISMISS (tests/ui/issue-bainary-L3-omnibox.test.mjs): Escape
+  // during IME composition was ignored, and the emptied field then opened the
+  // recent places. The list stays closed until that key press is over.
+  let escaping = false;
+  input.addEventListener('keyup', () => { escaping = false; });
+  input.addEventListener('compositionstart', () => { escaping = false; });
   input.addEventListener('input', () => {
     dropdownSerial++;
     dropdownController?.abort?.('dropdown-superseded');
     dropdownController = null;
+    if (escaping) { hideResults(); refreshHint(); return; }
     // Keep the previous results on screen (marked stale) until the debounced
     // refresh replaces them: clearing them on every keystroke made the list
     // blink and re-laid it out twice per key. A stale list is not actionable
@@ -8060,16 +8403,32 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     if (document.activeElement !== input || !input.value.trim() || results.hidden || activeIndex > 0) return;
     if (patch && ('symbolsGen' in patch || 'symbolsReady' in patch)) scheduleDropdown();
   });
-  input.addEventListener('focus', () => { scheduleDropdown(); });
+  // Coming back to the window restores the focus, not the wish for the list.
+  let leftWindow = false;
+  input.addEventListener('focus', () => {
+    escaping = false;
+    if (leftWindow) { leftWindow = false; return; }
+    scheduleDropdown();
+  });
+  input.addEventListener('click', () => { if (results.hidden) scheduleDropdown(); });
   // Keep the selected row until submit, just as option clicks keep focus.
   // Any other blur (including iPad Done) must clear even a fresh list.
   go.addEventListener('mousedown', (event) => { event.preventDefault(); });
   input.addEventListener('blur', hideResults);
+  input.addEventListener('blur', () => { leftWindow = document.hasFocus?.() === false; });
   input.addEventListener('keydown', (event) => {
-    if (event.isComposing || event.keyCode === 229) return;
+    if (event.isComposing || event.keyCode === 229) {
+      // The key also cancels the composition: leave that to the browser.
+      if (event.key === 'Escape' || event.code === 'Escape') { hideResults(); escaping = true; }
+      return;
+    }
+    escaping = false;
     if (event.key === 'Escape') {
+      const editing = !results.hidden && input.value.trim();
       if (!results.hidden) { event.preventDefault(); hideResults(); }
-      else { input.blur(); }
+      // On a phone the focused field covers the title. With nothing typed
+      // there is nothing to go on editing, so one press gives it back.
+      if (!editing) input.blur();
       return;
     }
     if (event.key === 'Tab') {
@@ -8086,9 +8445,14 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     }
   });
   const onDocPointerDown = (event) => {
-    if (!form.contains(event.target)) hideResults();
+    if (form.contains(event.target)) return;
+    hideResults();
+    // iOS keeps the focus in a field when plain text is tapped, and with it
+    // the field over the title.
+    if (document.activeElement === input) input.blur();
   };
-  document.addEventListener('pointerdown', onDocPointerDown);
+  // Capture: a surface that stops the event is outside all the same.
+  document.addEventListener('pointerdown', onDocPointerDown, true);
 
   let submitSerial = 0;
   let submitController = null;
@@ -8144,7 +8508,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     cancelPendingSubmit();
     unsubscribeSearch?.();
     hideResults();
-    document.removeEventListener('pointerdown', onDocPointerDown);
+    document.removeEventListener('pointerdown', onDocPointerDown, true);
     window.removeEventListener('resize', onViewportOmniboxSync);
     window.removeEventListener('scroll', onViewportOmniboxSync);
     window.removeEventListener('orientationchange', onViewportOmniboxSync);
@@ -8153,7 +8517,15 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     narrow?.removeEventListener?.('change', setPlaceholder);
     form.remove();
   };
-  return { input, refreshLanguage, destroy };
+  // REG-OMNIBOX-DISMISS: Back or a link to Code left the list over the new
+  // screen (Code takes no focus), and an Enter still being resolved could
+  // move the reader away from the screen they had chosen meanwhile.
+  const dismiss = () => {
+    cancelPendingSubmit();
+    hideResults();
+    if (document.activeElement === input) input.blur();
+  };
+  return { input, refreshLanguage, dismiss, destroy };
 }
 
 /**
@@ -8258,6 +8630,13 @@ export function installProductUI(app, { beforeStart } = {}) {
   const functionSidebar = createFunctionSidebar({
     app, text,
     query: async (q, { signal, limit, showLibraries }) => {
+      // REG-FILTER-LIBRARY-MATCHES: classify the matching addresses only.
+      // Restored tables must first recover missing Objective-C owner data.
+      if (q && !app.symbols?.restoredWithoutObjcOwners) {
+        return matchingFunctionItems(app, q, { signal, limit,
+          excludeMatch: showLibraries ? null : addr => isFoldable(libraryInfoAt(app, addr)),
+        });
+      }
       let library = null;
       try { library = await libraryIndexFor(app, { signal }); } catch (err) { if (err?.name === 'AbortError') throw err; library = null; }
       return matchingFunctionItems(app, q, { signal, limit, excludeSet: !showLibraries && library?.folded?.size ? library.folded : null });
@@ -8288,6 +8667,9 @@ export function installProductUI(app, { beforeStart } = {}) {
   };
   const onFunctionsChanged = () => { functionSidebar.invalidate(); fileMap.invalidate(); };
   document.addEventListener('hex:symbol-renamed', onFunctionsChanged);
+  // The inferred names come with this event, after the list was drawn.
+  const onInferredNames = () => functionSidebar.invalidate();
+  document.addEventListener('hex:wasm-analysis-updated', onInferredNames);
   document.addEventListener('hex:source-list', syncFunctionSidebar);
   document.addEventListener('hex:notes-attached', onFunctionsChanged);
   const unsubMapBookmarks = app.bookmarks?.subscribe?.(() => fileMap.invalidate()) || null;
@@ -8682,6 +9064,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     const stamp = info.updatedAt ?? info.restoredAt ?? '';
     return `${String(gen)}:${String(key)}:${String(stamp)}:${String(count)}`;
   };
+  let screenRestore = null;
   const syncDeltaStrip = () => {
     const info = app.lastDeltaRestore ?? app.store?.get?.('deltaRestored') ?? null;
     if (!info) {
@@ -8701,7 +9084,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       lastDeltaToken = token;
       deltaDismissed = false;
     }
-    if (info.restoredRoutePath && token !== appliedDeltaRouteToken && !userNavigatedSinceFileOpen && router?.started) {
+    if (info.restoredRoutePath && !screenRestore?.ownsRoute && token !== appliedDeltaRouteToken && !userNavigatedSinceFileOpen && router?.started) {
       appliedDeltaRouteToken = token;
       const targetPath = resolveRestoredRoutePath(info.restoredRoutePath);
       if (targetPath && router.current?.fullPath !== targetPath) {
@@ -8742,6 +9125,9 @@ export function installProductUI(app, { beforeStart } = {}) {
       if (assistant?.isOpen()) assistant.refresh();
       syncNavButtons();
       syncFunctionSidebar();
+      screenRestore?.save();
+      // The saved session names the route too: a new tab has no screen note.
+      if (screenRestore) app.scheduleDeltaSave?.();
     },
     onRoute: (route, routeContext = {}) => {
       if (!routeContext.replace && !routeContext.historyNavigation && route.fullPath !== '/code') {
@@ -8811,6 +9197,9 @@ export function installProductUI(app, { beforeStart } = {}) {
                 app.viewer?.selectAddressWhenReady?.(target, {
                   onApplied: (row) => app.store.set({ selectedRow: row }),
                 });
+              } else {
+                const start = instructionStartForMisalignedJump(app, region, target, app.viewer?.mode);
+                if (start != null) explainInstructionStart(start);
               }
             }
           } catch { recordFallback('product-base:catch_L6042'); } finally { routingCodeAddress = false; }
@@ -8835,7 +9224,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       else if (route.route.id === 'function') view = renderFunctionWorkspace(app, router, route, routeContext);
       else if (route.route.id === 'results' || route.route.id === 'finding') view = renderResults(app, router, route);
       else if (route.route.id === 'diff') view = renderDiff(app, router, routeContext);
-      else if (route.route.id === 'advanced') view = renderAdvanced(app);
+      else if (route.route.id === 'advanced') view = renderAdvanced(app, router);
       else view = renderSecondaryRoute(app, router, route, routeContext);
       routeHost.append(view.root);
       updateScreenTitle(view.root);
@@ -8850,6 +9239,9 @@ export function installProductUI(app, { beforeStart } = {}) {
     },
   });
   router._onUserNavigation = () => { userNavigatedSinceFileOpen = true; };
+  // Assigned after the router starts; the first screen has nothing to dismiss.
+  let commandCenter = null;
+  router._onScreenChange = () => commandCenter?.dismiss();
   const saveErrorBadge = h('span', 'ui-chrome-save-error status-save-error');
   saveErrorBadge.setAttribute('role', 'status');
   saveErrorBadge.setAttribute('aria-live', 'polite');
@@ -8909,9 +9301,16 @@ export function installProductUI(app, { beforeStart } = {}) {
     app.goToAddress = function goToAddressAndShowCode(addr, options = {}) {
       // Route user-requested jumps through ProductRouter even when already on /code
       // so browser Back/Forward and App.navigation stay unified.
-      if (options?.history !== false && !routingCodeAddress && router.current && addressIsMapped(app, addr)) {
+      const region = options?.history !== false && !routingCodeAddress && router.current && byteRegionForJump(app, addr);
+      if (region) {
         try {
           const targetBig = BigInt(addr);
+          const sameRegion = app.store.get('currentRegion')?.id === region.id;
+          // Generic /code jumps restore the saved mode after a forced Assembly tab
+          // or automatic Hex data landing. Validate the view the router will open.
+          const mode = sameRegion && !autoAsmForRoute && !autoHexForData ? app.viewer?.mode : app.preferredMode;
+          const start = !options?.preferPseudocode && instructionStartForMisalignedJump(app, region, targetBig, mode);
+          if (typeof start === 'bigint') { explainInstructionStart(start); return false; }
           if (options?.preferPseudocode) {
             if (openAddressInPseudocode(app, router, targetBig, { functionStart: options.functionStart ?? null })) {
               if (options?.announce) this.flash?.(targetBig);
@@ -8927,7 +9326,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       return originalGoToAddress.call(this, addr, options);
     };
   }
-  const commandCenter = installCommandCenter(app, router, actions, chrome, () => assistant);
+  commandCenter = installCommandCenter(app, router, actions, chrome, () => assistant);
   const more = uiButton('•••', { icon: 'more', iconOnly: true, cls: 'ui-more-button', ariaLabel: text('その他', 'More'), onClick: (event) => {
     const r = event.currentTarget.getBoundingClientRect();
     let hasVirtualTree = false;
@@ -8979,6 +9378,11 @@ export function installProductUI(app, { beforeStart } = {}) {
   actions.register('navigate.results', () => router.navigate('/results'));
   actions.register('function.label', (addr) => functionName(app, BigInt(addr)));
   actions.register('function.open', (addr, tab) => openAddressTarget(app, router, addr, { preferTab: tab }));
+  actions.register('function.visible-target', (owner) => {
+    const route = router.current;
+    if (owner !== app || (route?.route?.id !== 'function' && route?.route?.id !== 'code')) return undefined;
+    return commandFunctionTarget(app, route);
+  });
 
   const cleanupViewport = installViewportBridge();
   const addressBar = installAddressBar(app, router, appRoot.querySelector('.addrbar'), {
@@ -9017,6 +9421,9 @@ export function installProductUI(app, { beforeStart } = {}) {
     }
     const activeSheetEl = overlaysRoot()?.querySelector?.('.sheet:not(.parked)') || null;
     if (event.key === 'Escape' && activeSheetEl && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      // REG-NARROW-TOOLS: a menu over the inspector owns the first Escape.
+      if (event.defaultPrevented) return;
+      if (closeMenu()) { event.preventDefault(); return; }
       if (closeTopSheet()) {
         event.preventDefault();
         scheduleFocusRestore();
@@ -9098,7 +9505,11 @@ export function installProductUI(app, { beforeStart } = {}) {
       actions.run('command.focus');
       return;
     }
-    if (interactiveControl) return;
+    // A pointer click on the Flow/Pseudocode tab leaves that tab focused.
+    // B still bookmarks this function; retain native text and control keys elsewhere.
+    const bookmarkFromTab = key === 'b' && !event.shiftKey
+      && target?.closest?.('[data-screen="function"] [role="tab"]');
+    if (interactiveControl && !bookmarkFromTab) return;
     const curRoute = router.current;
     const routeId = curRoute?.route?.id;
     if (routeId !== 'code' && routeId !== 'function') return;
@@ -9261,8 +9672,19 @@ export function installProductUI(app, { beforeStart } = {}) {
   document.addEventListener('keydown', captureShortcut, true);
 
   uiRoot()?.classList.add('product-ui-ready');
+  const restore = createScreenRestore(app, router, {
+    routeHost, noteHost:deltaStrip, text,
+    resolvePath:resolveRestoredRoutePath,
+    currentSheet:openSheetTag,
+    openPicker:() => actions.run('file.open'),
+    openSheet:(sheet) => reopenClassSheet(app, sheet),
+    didNavigate:() => userNavigatedSinceFileOpen,
+    onSettled:() => queueMicrotask(() => { syncDeltaStrip(); tryLandOnFirstFunction(); }),
+  });
   if (typeof beforeStart === 'function') beforeStart({ router, actions });
   router.start();
+  screenRestore = restore;
+  restore.begin();
 
   /*
    * Code first. Opening a file used to land on the question screen (or behind
@@ -9313,7 +9735,11 @@ export function installProductUI(app, { beforeStart } = {}) {
   const unsubLandingStore = app.store?.subscribe?.((_state, patch) => {
     if (pendingLanding && patch && ('symbolsReady' in patch || 'symbolsGen' in patch)) tryLandOnFirstFunction();
   }) || null;
+  let openedFile = null;
   const onFileOpened = (event) => {
+    const file = app.store.get('file');
+    const switched = file !== openedFile;
+    openedFile = file;
     closeAllSheets();
     autoHexForData = false;
     autoAsmForRoute = false;
@@ -9324,7 +9750,10 @@ export function installProductUI(app, { beforeStart } = {}) {
     userNavigatedSinceFileOpen = false;
     landingDismissed = false;
     appliedDeltaRouteToken = null;
-    router.navigate('/code');
+    if (!screenRestore?.fileOpened({ sample:Boolean(event?.detail?.sample) })) {
+      if (switched) router.resetFileHistory('/code');
+      else router.navigate('/code');
+    }
     pendingLanding = {
       epoch: app.backend?.gen, sample: Boolean(event?.detail?.sample),
       mode: app.store.get('displayMode'), region: app.store.get('currentRegion'),
@@ -9364,8 +9793,16 @@ export function installProductUI(app, { beforeStart } = {}) {
   };
   document.addEventListener('hex:language-changed', onLanguageChanged);
 
-  const onPageHide = () => { router.capture(); app.saveWorkspace?.(); };
+  const onPageHide = () => {
+    // The empty screen of an unfinished restore must not replace the saved one.
+    if (!screenRestore?.pending) router.capture();
+    screenRestore?.save();
+    app.saveWorkspace?.();
+  };
   window.addEventListener('pagehide', onPageHide, { passive: true });
+  // A phone may discard a hidden tab without another event.
+  const onHidden = () => { if (document.hidden) onPageHide(); };
+  document.addEventListener('visibilitychange', onHidden, { passive: true });
 
   // The assistant (and its ~60 modules) loads right after the product shell
   // is up instead of before it: the shell does not wait for code it does not
@@ -9430,6 +9867,8 @@ export function installProductUI(app, { beforeStart } = {}) {
     document.removeEventListener('hex:file-opened', onFileOpened);
     document.removeEventListener('hex:language-changed', onLanguageChanged);
     window.removeEventListener('pagehide', onPageHide);
+    document.removeEventListener('visibilitychange', onHidden);
+    screenRestore?.dispose();
     destroyed = true;
     if (assistant) assistant.destroy();
     else launcher?.destroy();
@@ -9440,6 +9879,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     if (originalGoToAddress) app.goToAddress = originalGoToAddress;
     app.openInvestigate = originalOpenInvestigate;
     document.removeEventListener('hex:symbol-renamed', onFunctionsChanged);
+    document.removeEventListener('hex:wasm-analysis-updated', onInferredNames);
     document.removeEventListener('hex:notes-attached', onFunctionsChanged);
     if (typeof unsubFunctionSidebar === 'function') unsubFunctionSidebar();
     document.removeEventListener('hex:source-list', syncFunctionSidebar);

@@ -1,4 +1,5 @@
-import { trapDialogFocus } from './ui/dialog-focus.js';
+import { ipadMemoryProfile } from './core/budgets/runtime-profile.js';
+import { trapDialogFocus, visibleDialogTabStops } from './ui/dialog-focus.js';
 /*
  * UI primitives: sheets, menus, dialogs, toasts.
  * Everything is built with createElement + textContent — no innerHTML anywhere,
@@ -6,7 +7,6 @@ import { trapDialogFocus } from './ui/dialog-focus.js';
  */
 
 import { recordFallback } from './core/wasm-telemetry.js';
-import { icon } from './ui/icons.js';
 import { t } from './i18n.js';
 import { uiRoot } from './ui-root.js';
 
@@ -92,10 +92,20 @@ export class Sheet {
     /* A sheet opened from an inspector stays beside the code as well. */
     if (!size && !anchor && this.parent?.root?.classList?.contains?.('sheet-inspector')) this.root.classList.add('sheet-inspector');
     /* 深くなりすぎたら、いちばん古いものから捨てる。 */
+    const maxDepth = ipadMemoryProfile()?.sheetDepth ?? MAX_DEPTH;
     let depth = 0;
     for (let p = this.parent; p; p = p.parent) {
       depth++;
-      if (depth >= MAX_DEPTH && p.parent) { p.parent.destroyChain(); p.parent = null; break; }
+      if (depth >= maxDepth && p.parent) {
+        // REG-IPAD-SHEETS (tests/ui/ipad-comfort.test.mjs): the retained
+        // breadcrumb callbacks and focus target otherwise pin evicted sheets.
+        const discarded = p.parent;
+        p.parent = null;
+        p.returnFocus = discarded.returnFocus;
+        discarded.destroyChain();
+        for (let kept = this.parent; kept; kept = kept.parent) kept.updateHistoryChrome();
+        break;
+      }
     }
 
     const head = el('div', 'sheet-head');
@@ -104,10 +114,15 @@ export class Sheet {
     this.backBtn.setAttribute('aria-label', pickUi('戻る', 'Back'));
     this.forwardBtn = button('→', 'tb-btn sheet-nav-btn forward', () => this.goForward());
     this.forwardBtn.setAttribute('aria-label', pickUi('進む', 'Forward'));
-    for (const [button, name] of [[this.backBtn, 'back'], [this.forwardBtn, 'forward']]) {
-      const arrow = icon(name);
-      if (arrow) button.replaceChildren(arrow);
-    }
+    // REG-STARTUP-GRAPH (tests/issue-2622-startup-module-graph.mjs):
+    // use the labelled arrows immediately, load the icon catalog on demand.
+    void import('./ui/icons.js').then(({ icon }) => {
+      if (!this.root.isConnected) return;
+      for (const [button, name] of [[this.backBtn, 'back'], [this.forwardBtn, 'forward']]) {
+        const arrow = icon(name);
+        if (arrow) button.replaceChildren(arrow);
+      }
+    }).catch(() => recordFallback('ui:sheet-history-icons'));
     nav.append(this.backBtn, this.forwardBtn);
     this.titleEl = el('div', 'sheet-title', title);
     this.titleEl.id = 'sheet-title-' + (++sheetSerial);
@@ -129,8 +144,12 @@ export class Sheet {
     uiRoot()?.classList.add('sheet-open');
     requestAnimationFrame(() => {
       if (!this.root.isConnected || openSheet !== this) return;
-      const first = this.body.dataset.focus === 'start' ? null
-        : this.root.querySelector('input:not([disabled]), textarea:not([disabled])');
+      // PR #10239 (audit-track-r2-05-ui-panels and v6-rtti-tree-integration):
+      // documentless hosts may lack both an active node and CSS selectors.
+      const doc = this.root.ownerDocument;
+      if (openMenu || containsNode(this.root, doc?.activeElement)) return;
+      const first = !doc || this.body.dataset.focus === 'start' ? null
+        : visibleDialogTabStops(this.body, 'input:not([disabled]), textarea:not([disabled])')[0];
       try { (first || this.root).focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L113'); }
     });
   }
@@ -193,6 +212,7 @@ export class Sheet {
   armSwipe(head) {
     let start = null;
     head.addEventListener('pointerdown', (e) => {
+      if (e.isPrimary === false) { start = null; return; }
       if (e.pointerType !== 'touch' || e.target.closest('button')) return;
       start = { id: e.pointerId, x: e.clientX, y: e.clientY };
     });
@@ -201,7 +221,7 @@ export class Sheet {
       const dx = Math.abs(e.clientX - start.x);
       const dy = e.clientY - start.y;
       start = null;
-      if (dy > 72 && dx < 80) this.back();
+      if (dy > 72 && dy > dx * 1.5 && openSheet === this) this.back();
     });
     head.addEventListener('pointercancel', () => { start = null; });
   }
@@ -213,6 +233,10 @@ export class Sheet {
 
   /** 表示から外すだけ。中身も onClose も生かしたまま。 */
   park() {
+    if (openSheet === this) {
+      const active = document.activeElement;
+      this.parkedFocus = containsNode(this.root, active) ? active : null;
+    }
     this.root.classList.add('parked');
     this.backdrop.classList.add('parked');
     this.root.setAttribute('inert', '');
@@ -229,8 +253,15 @@ export class Sheet {
     openSheet = this;
     this.updateHistoryChrome();
     requestAnimationFrame(() => {
-      if (openSheet === this) {
-        try { this.root.focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L222'); }
+      if (openSheet === this && !containsNode(this.root, this.root.ownerDocument?.activeElement) && !openMenu) {
+        const target = this.parkedFocus?.isConnected ? this.parkedFocus : this.root;
+        this.parkedFocus = null;
+        try { target.focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L222'); }
+        // A connected control can have become hidden or disabled while parked.
+        if (target !== this.root && openSheet === this && !openMenu &&
+            !containsNode(this.root, this.root.ownerDocument?.activeElement)) {
+          this.root.focus({ preventScroll: true });
+        }
       }
     });
   }
@@ -338,6 +369,14 @@ export class Sheet {
   }
 }
 
+/** Names what the open sheet shows, so a reload can open it again. */
+export function tagOpenSheet(tag) { if (openSheet) openSheet.tag = tag; }
+/** The nearest tagged sheet from the visible one upwards, or null. */
+export function openSheetTag() {
+  for (let sheet = openSheet; sheet; sheet = sheet.parent) if (sheet.tag) return sheet.tag;
+  return null;
+}
+
 /** Esc・端末の戻る操作。1 枚だけ戻る。 */
 export function closeTopSheet() {
   if (openSheet) { openSheet.back(); return true; }
@@ -373,7 +412,7 @@ export function kvRow(k, v, sub) {
 
 /**
  * @param {string} label
- * @param {{ sub?: string | null, right?: string | null, tag?: string | null, tagClass?: string | null, disabled?: boolean, indent?: boolean, mono?: boolean, onTap?: (() => void) | null }} [opts]
+ * @param {{ sub?: string | null, right?: string | null, tag?: string | null, tagClass?: string | null, disabled?: boolean, indent?: boolean, mono?: boolean, shortcut?: string | null, onTap?: ((event: MouseEvent | KeyboardEvent) => void) | null }} [opts]
  */
 export function tapRow(label, { sub, right, tag, tagClass, disabled, indent, mono, shortcut, onTap } = {}) {
   const li = el('li', disabled ? 'disabled' : 'tappable');
@@ -496,7 +535,7 @@ function isNodeLike(target) {
   return typeof target.nodeType === 'number';
 }
 
-function isMenuTargetInside(container, target) {
+function containsNode(container, target) {
   if (!container || typeof container.contains !== 'function' || !isNodeLike(target)) return false;
   return container.contains(target);
 }
@@ -504,7 +543,7 @@ function isMenuTargetInside(container, target) {
 function armMenuDismiss(entry) {
   const created = Date.now();
   const outside = (e) => {
-    if (!openMenu || openMenu !== entry || isMenuTargetInside(entry.m, e?.target)) return;
+    if (!openMenu || openMenu !== entry || containsNode(entry.m, e?.target)) return;
     if (Date.now() - created < 50) return;
     // Native context menus consume the first outside tap. Do the same here so
     // removing the transparent backdrop cannot accidentally activate a button
@@ -520,7 +559,7 @@ function armMenuDismiss(entry) {
     }
   };
   const move = (e) => {
-    if (e && isMenuTargetInside(entry.m, e.target)) return;
+    if (e && containsNode(entry.m, e.target)) return;
     // #10217 (audit-track-r2-05-ui-panels.test.mjs): restoring the
     // function list to 660px during discovery closed the adjacent Wrap
     // menu. Only a scroll ancestor can move an explicitly anchored menu.
@@ -567,13 +606,13 @@ function touchOnly() {
   try { return typeof window !== 'undefined' && !!window.matchMedia?.('(hover: none)')?.matches; } catch { return false; }
 }
 
-export function menu(items, x, y, anchor = null) {
+export function menu(items, x, y, anchor = null, { wrapLabels = false } = {}) {
   closeMenu();
   const noKeys = touchOnly();
-  const returnFocus = document.activeElement;
+  const returnFocus = anchor?.isConnected && anchor.focus ? anchor : document.activeElement;
   const backdrop = el('div', 'backdrop');
   backdrop.style.background = 'transparent';
-  const m = el('div', 'menu');
+  const m = el('div', wrapLabels ? 'menu menu-wrap-labels' : 'menu');
   m.setAttribute('role', 'menu');
   for (const it of items) {
     if (it === '-') { m.append(el('hr')); continue; }
@@ -612,9 +651,11 @@ export function menu(items, x, y, anchor = null) {
   }
   overlays().append(backdrop, m);
 
-  const r = m.getBoundingClientRect();
   const vv = viewportRect();
   const pad = 8;
+  m.style.maxHeight = Math.max(0, vv.height - 2 * pad) + 'px';
+  m.style.maxWidth = Math.max(0, vv.width - 2 * pad) + 'px';
+  const r = m.getBoundingClientRect();
   const maxLeft = vv.left + vv.width - r.width - pad;
   const maxTop = vv.top + vv.height - r.height - pad;
   const safeX = Number.isFinite(x) ? x : (vv.left + vv.width / 2);

@@ -3,14 +3,17 @@ import { validateRenderProvenance, renderRecordWitnesses } from '../decompiler/p
 import { addrHex, parseAddress } from '../format.js';
 import { decompiledText } from '../decompile.js';
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
-import { readingLine } from '../decompiler/reading-view.js';
+import { createReadingProjector, readingLine } from '../decompiler/reading-view.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
+import { tidyDeclinedLines } from '../decompiler/declined-tidy.js';
 import { debugLayoutsWasm } from '../decompiler/ida-batch-wasm.js';
 import { cStringLiteral } from '../decompiler/string-literals.js';
 import { nameDataSlots } from '../decompiler/data-slots.js';
 import { h, uiButton, plainTextInput } from './primitives.js';
 import { createDeclarationFold } from './pseudocode-decl-fold.js';
+import { decompilerUncertainty, unknownResult } from './unknown-result-display.js';
+import { emptyBodyEnd, repeatedLossNote } from './pseudocode-quiet.js';
 import { WIDE_WINDOW } from './window-size.js';
 
 const EMPTY = Object.freeze([]);
@@ -37,25 +40,22 @@ const CMT_ADDR_RE = /^(\/\*\s*(?:block|entry|case)\s+)(0x[0-9a-fA-F]+)(\s*\*\/)$
 // REG-10194-WRAP (workbench-columns): going to an instruction rebuilds
 // the view. Retain both modes only for the lifetime of the open file.
 const wrapsByFile = new WeakMap();
+const readingFiles = new WeakSet();
+
+// An explicit "Open in pseudo-C" overrides this file's last reading mode.
+export function resetReadingMode(file) {
+  readingFiles.delete(file);
+}
 
 // The legend stays outside <pre> so Copy and line navigation still use C.
 export function createReadingControls(text, code, redraw, { quickWrap = false, file = null } = {}) {
-  const hint = h('div', 'ui-hint ui-reading-hint');
-  for (const [word, label] of [
-    ['let', text('変数を用意', 'declare a variable')],
-    ['Pointer', text('メモリの場所', 'address')],
-    ['read', text('読む', 'load')],
-    ['write', text('書く', 'store')],
-  ]) {
-    const entry = h('span');
-    entry.append(h('code', null, word), ' ', label);
-    hint.append(entry);
-  }
-  hint.append(h('div', null, text(
-    'JS風の疑似コードです。uint32 は符号なし32ビット整数です。計算規則とコピー内容は元の疑似Cのままです。',
-    'JS-style pseudocode. uint32 means an unsigned 32-bit integer. C arithmetic still applies. Copy gives the original pseudo-C.',
-  )));
-  hint.hidden = true;
+  // REG-READING-LABELS: the phone inspector reads this as plain text.
+  // Keep the copy contract visible without concatenating glossary entries.
+  const hint = h('div', 'ui-hint ui-reading-hint', text(
+    '演算はC準拠。一部はC表記。標準コピーは元の疑似C。',
+    'C arithmetic applies. Some C syntax remains. Default copy uses the original pseudo-C.',
+  ));
+  hint.hidden = !readingFiles.has(file);
   // Keep independent wrap choices for C and the longer annotated spelling.
   // REG-DEVICE-WRAP (tests/ui/pseudocode-layout.browser.mjs): main on
   // a 320px phone spans 1522px. Follow the shell until the reader chooses
@@ -83,9 +83,13 @@ export function createReadingControls(text, code, redraw, { quickWrap = false, f
     ariaLabel: text('折り返し', 'Wrap'), pressed: false, onClick: () => wrap.click(),
   }) : null;
   const button = uiButton(text('JS風に読む', 'JS-style view'), {
-    cls: 'ui-secondary-action', pressed: false,
+    cls: 'ui-secondary-action', pressed: !hint.hidden,
     onClick: () => {
       hint.hidden = !hint.hidden;
+      if (file && typeof file === 'object') {
+        if (hint.hidden) resetReadingMode(file);
+        else readingFiles.add(file);
+      }
       button.setAttribute('aria-pressed', String(!hint.hidden));
       updateWrap();
       redraw();
@@ -109,7 +113,7 @@ export function appendHighlighted(row, content, opts = {}) {
   let keywordAt = -1;
   let typeEnd = -1;
   if (opts?.reading && !commentState?.inBlockComment) {
-    content = readingLine(original, isSig);
+    content = opts.reader ? opts.reader.line(original, opts.index, isSig) : readingLine(original, isSig);
     if (content !== original) {
       row.title = original.trim();
       row.dataset.originalC = original;
@@ -117,7 +121,8 @@ export function appendHighlighted(row, content, opts = {}) {
       // inside initializers. The address grammar never consumes a member
       // access, so only a newly introduced memory. denotes a helper.
       if (!original.split('//', 1)[0].includes('memory.')) memoryAt = content.indexOf('memory.');
-      if (isSig || /^\s*let \w+: /.test(content)) {
+      if (content.trimStart().startsWith('}; let frame: stack_frame;')) keywordAt = content.indexOf('let');
+      if (isSig || /^\s*(?:let \w+: |type stack_frame = )/.test(content)) {
         keywordAt = content.search(/\S/);
         typeEnd = content.indexOf('=');
         if (typeEnd < 0) typeEnd = content.length;
@@ -235,6 +240,7 @@ export function appendHighlighted(row, content, opts = {}) {
       commentState.inBlockComment = true;
     }
     const span = h('span', cls, tokenText);
+    if (cls === 'tok-cmt' && opts?.lossNotes) repeatedLossNote(span, tokenText, opts.lossNotes);
     if (cls === 'tok-id' || cls === 'tok-internal' || cls === 'tok-fn') {
       span.setAttribute('data-tok', tokenText);
     }
@@ -273,6 +279,30 @@ function advanceCommentState(content, commentState) {
     if (!match[0]) { C_TOKEN.lastIndex++; continue; }
     if (match[1] !== undefined && match[0].startsWith('/*') && !match[0].endsWith('*/')) commentState.inBlockComment = true;
   }
+}
+
+// REG-READER-FRAME (pseudocode-light-view.test.mjs): build a JS clipboard
+// from the active function model. Folded locals and pending DOM chunks count,
+// but the C preamble, inline explanations and navigation controls do not.
+export function createReadingRows(lines, lineAt, prelude, signature) {
+  const at = i => i < lines.length ? lineAt(i).trim() : '';
+  return {
+    line: createReadingProjector(at),
+    copy() {
+      const project = createReadingProjector(at);
+      const state = { inBlockComment: false };
+      const body = [];
+      for (let i = 0; i < lines.length; i++) {
+        const source = lineAt(i);
+        if (i >= prelude) {
+          const isSig = i === signature || (lines[i]?.kind === 'sig' && source.trim() !== '{');
+          body.push(state.inBlockComment ? source : project(source, i, isSig));
+        }
+        advanceCommentState(source, state);
+      }
+      return body.join('\n');
+    },
+  };
 }
 
 export function attachTokenHighlight(codeEl, opts = {}) {
@@ -449,6 +479,42 @@ function isStaticInlineHelperLine(trimmed) {
   return delta === 0 && /\}\s*(?:\/\/.*|\/\*.*\*\/)?$/.test(trimmed);
 }
 
+// REG-HELPER-BODY-PRELUDE (tests/ui/pseudocode-quiet.test.mjs): bainary-test
+// 0x10181a5e4 opened on `static inline unsigned __int128 __hex_a64_load_q(const
+// void* p) {`, whose body is on its own rows. The fold stopped there, and 113
+// rows of helpers and externs came before the function. The engine's own
+// `__hex_` helpers belong to the definitions when a function follows them.
+// Returns the row behind the helper, or `start` when it is not one.
+const HELPER_DEFINITION = /^static\s+(?:inline|__inline__|__HEX_UNUSED)\b[^;{}=]*\b__hex_\w+\s*\([^;{}=]*\)\s*\{$/;
+function helperDefinitionEnd(lines, start) {
+  if (!HELPER_DEFINITION.test(lineTextOf(lines[start]).trim())) return start;
+  let depth = 0;
+  let inComment = false;
+  for (let i = start; i < lines.length; i++) {
+    const scanned = scanBracesOutsideStrings(lineTextOf(lines[i]), inComment);
+    inComment = scanned.inBlockComment;
+    depth += scanned.delta;
+    if (depth === 0) {
+      for (let next = i + 1; next < lines.length; next++) {
+        const code = lineTextOf(lines[next]).trim();
+        if (code.endsWith('{') && !isTypeBlockStart(code) || code === '{') return i + 1;
+      }
+      return start;
+    }
+  }
+  return start;
+}
+
+/** The first row tagged as a signature, helpers of the engine aside. */
+function taggedSignature(lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const end = helperDefinitionEnd(lines, i);
+    if (end > i) i = end - 1;
+    else if (typeof lines[i] === 'object' && lines[i]?.kind === 'sig') return i;
+  }
+  return -1;
+}
+
 // Storage attributes the decompiler puts in front of a global definition
 // (`_Alignas(16) static const uint8_t buf[68] = {`). They do not change what
 // kind of line it is, so classify the line without them.
@@ -514,6 +580,8 @@ export function findSignatureLineIndex(rawLines) {
       continue;
     }
     if (isStaticInlineHelperLine(code)) continue;
+    const helperEnd = helperDefinitionEnd(rawLines, i);
+    if (helperEnd > i) { i = helperEnd - 1; continue; }
     if (isTypeBlockStart(code)) {
       braceDepth = Math.max(0, scanned.delta);
       continue;
@@ -526,7 +594,7 @@ export function findSignatureLineIndex(rawLines) {
 }
 
 function displaySignatureIndex(lines, firstVisible) {
-  const tagged = lines.findIndex(line => line.kind === 'sig');
+  const tagged = taggedSignature(lines);
   if (tagged >= 0 && lineTextOf(lines[tagged]).trim() !== '{') return tagged;
 
   // #10201, sub_10056AB64 (tests/ui/pseudocode-first-view.browser.mjs):
@@ -562,7 +630,7 @@ function displaySignatureIndex(lines, firstVisible) {
 
 export function preludeLength(lines) {
   if (!Array.isArray(lines) || !lines.length) return 0;
-  let firstSig = lines.findIndex((line) => typeof line === 'object' && line?.kind === 'sig');
+  let firstSig = taggedSignature(lines);
   if (firstSig < 0) {
     firstSig = findSignatureLineIndex(lines);
   }
@@ -582,6 +650,8 @@ export function preludeLength(lines) {
       count++;
       continue;
     }
+    const helperEnd = braceDepth || inBlockComment ? count : helperDefinitionEnd(lines, count);
+    if (helperEnd > count) { count = helperEnd; continue; }
     const startedInComment = inBlockComment;
     const scanned = scanBracesOutsideStrings(raw, inBlockComment);
     inBlockComment = scanned.inBlockComment;
@@ -905,6 +975,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
   const openInstruction = options.onOpenInstruction ?? options.onNavigate;
   const text = options.text ?? ((_ja, en) => en);
   const navigation = createDecompilerNavigation(query, options);
+  const uncertainty = decompilerUncertainty(query, text);
   const root = h('div', 'ui-decompiler-provenance');
   const codeId = `ui-pseudocode-${++provenanceViewSeq}`;
   const code = h('pre', 'ui-pseudocode mono');
@@ -1049,10 +1120,15 @@ export function createDecompilerProvenanceView(query, options = {}) {
         row.setAttribute('aria-current', on ? 'true' : 'false');
       }
     }
+    // REG-RESULT-LOSS: an invalid lookup after a selection must also
+    // clear the address used by bookmark and assembly actions.
+    currentSelectedAddr = null;
     if (outcome.state !== 'ready') {
-      status.textContent = reasonText(outcome.reason);
+      status.setAttribute('data-certainty', 'unknown');
+      status.textContent = unknownResult(text) + ' · ' + reasonText(outcome.reason);
       return;
     }
+    status.setAttribute('data-certainty', 'confirmed');
     const recordsWithHistory = (outcome.transforms ?? EMPTY).filter(record => record.originHistory || record.suppressedRender);
     const changeHistoryPage = async offset => {
       const serial = ++action;
@@ -1187,7 +1263,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     const out = [];
     for (const value of raw) {
       const big = safeBigInt(value);
-      if (big != null) out.push(big);
+      if (big != null && big >= 0n) out.push(big);
     }
     return out;
   };
@@ -1235,7 +1311,12 @@ export function createDecompilerProvenanceView(query, options = {}) {
         row.setAttribute('aria-current', on ? 'true' : 'false');
       }
     }
-    if (!addrs.length) return;
+    if (!addrs.length) {
+      currentSelectedAddr = null;
+      status.setAttribute('data-certainty', 'unknown');
+      status.textContent = text('対応する命令は不明です。', 'Source instruction: Unknown.');
+      return;
+    }
     // A merged display row can expose several original addresses. Preserve
     // the exact requested origin rather than publishing its first neighbor.
     if (preferredAddress != null) {
@@ -1255,6 +1336,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     setToolbarAddresses(addrs, (value) => {
       if (!options.signal?.aborted && options.isCurrent?.() !== false) openInstruction?.(value);
     });
+    status.setAttribute('data-certainty', 'inferred');
     status.textContent = addrs.length > 1
       ? text(`対応する命令（${addrs.length}件）`, `Source instructions (${addrs.length})`)
       : text('対応する命令', 'Source instruction');
@@ -1306,6 +1388,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     return visibleNearest >= 0 ? visibleNearest : hiddenNearest;
   };
   const reportUnmapped = (address) => {
+    status.setAttribute('data-certainty', 'unknown');
     status.textContent = text(`${label(address)} の命令は、この疑似Cには出ていません。`, `The instruction at ${label(address)} does not appear in this pseudocode.`);
     try { options.onUnmappedAddress?.(address); } catch { recordFallback('decompiler-provenance:unmapped'); }
   };
@@ -1498,6 +1581,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
   const reading = createReadingControls(text, code, () => renderReading?.(), { quickWrap: options.hostViewMenu, file: options.wrapFile });
   if (reading.shortcut) controls.append(reading.shortcut);
   let renderReading = null;
+  let reader = null;
   addViewToggle(reading.wrap);
   if (normalizedRawLines) {
     const indexedRaw = normalizedRawLines;
@@ -1539,11 +1623,22 @@ export function createDecompilerProvenanceView(query, options = {}) {
       }
       return named.lines;
     };
+    // Independent of the string names, so a late string refresh reuses it.
+    // An engine that stopped is not asked again.
+    let declined = null;
+    const declinedLines = () => {
+      const stopped = styleSkipped === 'engine-error'
+        || (Array.isArray(query.value.warnings) && query.value.warnings.includes('wasm-style-skipped:engine-error'));
+      if (stopped) return baseClean;
+      declined ??= tidyDeclinedLines(baseClean, displaySignatureIndex(baseClean, preludeLength(baseClean)));
+      return declined;
+    };
     const styleLines = () => {
       const pass = options.idaStyle === false ? null
         : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt: recordingStringAt(stringAt), symbolFor, engineOnly: options.engineOnly === true });
       styleSkipped = pass?.styleSkipped ?? null;
-      const styled = pass?.lines ?? baseClean;
+      // Formatting was declined here or in the worker: drop redundant casts only.
+      const styled = pass && !styleSkipped ? pass.lines : declinedLines();
       const lines = options.dwarf && options.idaStyle !== false ? debugLayoutsWasm(styled, options.dwarf) ?? styled : styled;
       return applyUserVarNames(nameSlots(lines), userVarNames);
     };
@@ -1648,6 +1743,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       // history slots in the default view (navigation.test.mjs, view-sync).
       if (reading.enabled) root.insertBefore(reading.hint, code);
       else reading.hint.remove();
+      options.onReadingChange?.(reading.enabled);
       renderActiveLines();
     };
     const notesToggle = uiButton(text('行ごとの説明', 'Line notes'), {
@@ -1721,6 +1817,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       const activePrelude = preludeLength(activeLines);
       const signature = displaySignatureIndex(activeLines, activePrelude);
       const appendFolded = declarations.prepare(activeLines, signature);
+      const returnOnlyEnd = query.value.returnsImmediately === true ? emptyBodyEnd(activeLines, signature) : -1;
       syncPreludeUi(activePrelude);
       const renderEpoch = ++renderSeq;
       const origIndicesOf = (lineObj) => {
@@ -1756,6 +1853,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         isSig: false,
         text,
         commentState,
+        lossNotes: new Set(),
         resolveCallee: options.resolveCallee || null,
         onOpenCallee: options.onOpenCallee || null,
         onOpenAddress: typeof options.onNavigate === 'function'
@@ -1783,6 +1881,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (!rawLine || typeof rawLine !== 'object' || rawLine.kind === 'blank') return '';
         return '    '.repeat(Math.max(0, rawLine.indent || 0)) + (rawLine.text == null ? '' : String(rawLine.text));
       };
+      reader = reading.enabled ? createReadingRows(activeLines, lineContentAt, activePrelude, signature) : null;
       // Match the entire display model once per render, without forcing hidden
       // rows into the DOM. Only a goal search needs this extra pass.
       let firstMatch = null;
@@ -1846,7 +1945,13 @@ export function createDecompilerProvenanceView(query, options = {}) {
           if (activeLines[index + 1]?.kind !== 'decl') rowClasses.push('is-decl-last');
         }
         if (line.kind === 'case' || /^\s*(?:case\b|default\s*:)/.test(String(line.text || ''))) rowClasses.push('is-case');
+        if (index === returnOnlyEnd) {
+          const note = h('span', 'ui-pseudocode-line is-body-note');
+          note.append(h('span', 'tok-cmt', '    // ' + text('この関数は何もせずに戻ります（ret のみ）', 'This function does nothing and returns (ret only)')), h('span', null, '\n'));
+          container.append(note);
+        }
         const row = h('span', rowClasses.join(' '));
+        if (isSig) row.setAttribute('data-certainty', uncertainty.uncertainReturn || uncertainty.fallback ? 'unknown' : 'inferred');
         if (matchIndices?.has(index)) {
           highlights.apply(row, index);
           if (index === highlights.indices[0]) firstMatch = row;
@@ -1861,6 +1966,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
         } else {
           highlightOpts.isSig = isSig;
           highlightOpts.reading = reading.enabled && index >= activePrelude;
+          highlightOpts.reader = reader;
+          highlightOpts.index = index;
           appendHighlighted(row, content, highlightOpts);
           if (notesOn && index >= activePrelude) {
             const lineNote = noteFor(line);
@@ -2058,7 +2165,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
     ? text('行を選ぶと元の命令を表示します。', 'Select a line to see its instructions.')
     : sourceMap ? text('行を押すと元の命令の位置を表示します（対応は未確認）。', 'Tap a line to see its instructions (unverified mapping).')
     : reasonText(navigation.reason) + text('行を選んで元の命令を見る機能は、この関数では使えません。', ' Selecting a line to see its instructions is not available here.');
-  status.textContent = statusMessage;
+  status.setAttribute('data-certainty', navigation.available ? 'confirmed' : 'unknown');
+  status.textContent = navigation.available ? statusMessage : unknownResult(text) + ' · ' + statusMessage;
   if (!navigation.available && navigation.reason) {
     status.setAttribute('data-reason', navigation.reason);
     status.title = navigation.reason;
@@ -2077,6 +2185,14 @@ export function createDecompilerProvenanceView(query, options = {}) {
     root.append(controls, code, status, details, history);
   } else {
     root.append(controls, foldBar, code, status, details, history);
+  }
+  if (reader) root.insertBefore(reading.hint, code);
+  // Keep loss diagnostics outside the source and the transient selection
+  // status. Selecting a line must not erase them or change copied code.
+  if (uncertainty.message) {
+    const notice = h('p', 'ui-partial-note', uncertainty.message);
+    notice.setAttribute('data-certainty', 'unknown');
+    root.append(notice);
   }
   if (options.initialAddr != null && (navigation.available || sourceMap)) {
     const initAddr = safeBigInt(options.initialAddr);
@@ -2113,6 +2229,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
     },
     getCompilableText: () => compilableText,
     styleSkipped: () => styleSkipped,
+    reading: normalizedRawLines ? reading : null,
+    getReadingText: () => reader?.copy() ?? null,
     setStringAt: (fn, slots) => { if (setStringAtImpl) setStringAtImpl(fn, slots); },
     get tokenHighlight() { return tokenHighlight; },
     selectedAddress: () => currentSelectedAddr,

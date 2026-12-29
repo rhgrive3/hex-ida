@@ -516,12 +516,24 @@ export function examplePluginSource() {
   name: ${JSON.stringify(t('plugins.exampleName'))},
   description: ${JSON.stringify(t('plugins.exampleDescription'))},
   async run(hex, print) {
-    const list = (await hex.functions())
+    // The sandbox counts the whole RPC response, not just the printed rows.
+    const functions = await hex.functions(256);
+    const list = functions
       .filter((f) => f.size)
       .sort((a, b) => Number(b.size - a.size))
       .slice(0, 30);
+    print(${JSON.stringify(t('plugins.exampleSampleScope'))});
+    if (!functions.length) {
+      print(${JSON.stringify(t('plugins.exampleNoFunctions'))});
+      return;
+    }
+    if (!list.length) {
+      print(${JSON.stringify(t('plugins.exampleUnknownSizes'))});
+      for (const f of functions.slice(0, 10)) print(hex.hex(f.addr), f.name || '');
+      return;
+    }
     for (const f of list) {
-      print(hex.hex(f.addr), String(Number(f.size) / 4) + ${JSON.stringify(t('plugins.instructions'))}, f.name || '');
+      print(hex.hex(f.addr), String(f.size) + ' B', f.name || '');
     }
   },
 });`;

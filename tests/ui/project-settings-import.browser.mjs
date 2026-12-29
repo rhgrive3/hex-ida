@@ -313,6 +313,84 @@ async function run() {
       restored: ['saved', false, false], undo: false, redo: false,
     });
 
+    // File-scoped UI should not confuse two distinct binaries with the same name.
+    const lifecycle = await page.evaluate(async () => {
+      const app = window.__app, router = window.__hexUi.router;
+      const { buildSampleBinary } = await import('/js/sample.js');
+      const { showNotes } = await import('/js/tools-base.js');
+      const { closeAllSheets } = await import('/js/ui.js');
+      app.setLanguage('en');
+      const open = async (file) => {
+        await app.openFile(file); await app.analysisResumeReady; await app.symbolsReady;
+      };
+      const bytes = buildSampleBinary();
+      const a = new File([bytes, Uint8Array.of(1)], 'matching-name.bin');
+      const b = new File([bytes, Uint8Array.of(2)], 'matching-name.bin');
+      await open(a);
+      // Recent investigations must follow the content identity, not the filename.
+      const query = 'A-only documentation query';
+      const visible = () => [...document.querySelectorAll('.ui-list-row-title')].some(n => n.textContent === query);
+      const key = 'hex.ui.recentQueries:v2:' + app.backend.binaryId;
+      sessionStorage.setItem(key, JSON.stringify([{ query }]));
+      router.navigate('/investigate');
+      const sawOwnHistory = visible();
+      router.navigate('/code/' + app.symbols.funcs[0]);
+      router.navigate('/settings');
+      const info = document.querySelector('.ui-about-version');
+      info.click();
+      const dialog = document.querySelector('[role="alertdialog"]');
+      const about = !!dialog?.textContent.includes('Capstone');
+      dialog?.querySelector('button')?.click();
+      await open(b);
+      const historyEmpty = !router.canBack() && !router.canForward()
+        && !router.historyEntries().back.length;
+      router.navigate('/investigate');
+      const queryIsolated = sawOwnHistory && !visible();
+      const addr = app.symbols.funcs[0];
+      const buttons = () => {
+        showNotes(app);
+        const row = [...document.querySelectorAll('.sheet:not(.parked) button')];
+        const disabled = name => row.find(n => n.textContent === name)?.disabled;
+        const result = [disabled('Export (backup)'), disabled('Clear all'), disabled('Import')];
+        closeAllSheets();
+        return result;
+      };
+      const empty = buttons();
+      app.notes.setComment(addr, 'User annotation');
+      const populated = buttons();
+      const blob = await app.exportProjectFile();
+      await app.openFile(new File([blob], 'saved.HEXPROJ'));
+      const project = app.store.get('file') === b && app.notes.comment(addr) === 'User annotation'
+        && document.querySelector('[role="alertdialog"]')?.textContent.includes('Import project');
+      return { about, historyEmpty, queryIsolated, empty, populated, project };
+    });
+    assert.deepEqual(lifecycle, {
+      about: true, historyEmpty: true, queryIsolated: true, empty: [true, true, false],
+      populated: [false, false, false], project: true,
+    });
+
+    // REG-SAVED-PROTOTYPE-READBACK: a saved declaration is a user annotation,
+    // not a reason to substitute every a1/a2 token in pseudo-C and its copy.
+    await page.reload();
+    await page.waitForFunction(() => !!window.__hexUi);
+    const add = await page.evaluate(async () => {
+      const app = window.__app;
+      const bytes = (await import('/js/sample.js')).buildSampleBinary();
+      await app.openFile(new File([bytes, Uint8Array.of(0x52, 0x42)], 'prototype-readback.bin'));
+      await app.analysisResumeReady; await app.symbolsReady;
+      await app.ensureFunctions(app.codeRegion());
+      const fn = app.symbols.functionList(app.codeRegion(), 20).find(f => f.name === '_add');
+      app.v6.openTypeEditPopover({ va:fn.addr, kind:'function', name:fn.name });
+      return String(fn.addr);
+    });
+    await page.locator('.hex-type-edit-input:visible').fill('int add(int left, int right)');
+    await page.locator('.hex-btn-apply:visible').click();
+    await page.evaluate(addr => window.__hexUi.router.navigate('/function/' + addr + '/pseudocode'), add);
+    const notice = page.locator('.ui-user-prototype code');
+    await notice.waitFor({state:'visible'});
+    assert.equal(await notice.innerText(), 'int add(int left, int right)');
+    assert.doesNotMatch(await page.locator('pre.ui-pseudocode').first().innerText(), /Saved declaration:|保存した宣言：/);
+
     console.log(`project settings browser: PASS (${JSON.stringify(result.valid)})`);
   } finally {
     await context.close();

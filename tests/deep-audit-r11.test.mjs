@@ -11,6 +11,8 @@ const HEX_ASM_ISLAND_NONE = 0;
 const HEX_ASM_ISLAND_PAC = 7;
 const HEX_ASM_FLAG_CLOBBERS_MEM = 1 << 0;
 const HEX_ASM_FLAG_SIDE_EFFECT = 1 << 4;
+// R11-T03-1: calls write LR and may clobber the volatile x0..x18 set.
+const CALL_WRITES = (1 << 30) | ((1 << 19) - 1);
 
 const wasmBytes = fs.readFileSync(WASM_PATH);
 const wasmModule = new WebAssembly.Module(wasmBytes);
@@ -132,7 +134,7 @@ describe('Round 11 WASM build & regression tests', () => {
           const e = classifyAsmIsland(word);
           assert.equal(e.kind, HEX_ASM_ISLAND_PAC, `${name} X${rn} (0x${word.toString(16)}) must be PAC`);
           assert.equal(e.reg_read_mask, (1 << rn) >>> 0, `${name} X${rn} reg_read_mask`);
-          assert.equal(e.reg_write_mask, link ? ((1 << 30) >>> 0) : 0, `${name} X${rn} reg_write_mask`);
+          assert.equal(e.reg_write_mask, link ? CALL_WRITES : 0, `${name} X${rn} reg_write_mask`);
           assert.equal(
             e.flags,
             HEX_ASM_FLAG_SIDE_EFFECT | (link ? HEX_ASM_FLAG_CLOBBERS_MEM : 0),
@@ -160,7 +162,7 @@ describe('Round 11 WASM build & regression tests', () => {
           const e = classifyAsmIsland(word);
           assert.equal(e.kind, HEX_ASM_ISLAND_PAC, `${name} X${rn}, X${rm} must be PAC`);
           assert.equal(e.reg_read_mask, ((1 << rn) | (1 << rm)) >>> 0, `${name} X${rn}, X${rm} reg_read_mask`);
-          assert.equal(e.reg_write_mask, link ? ((1 << 30) >>> 0) : 0, `${name} X${rn}, X${rm} reg_write_mask`);
+          assert.equal(e.reg_write_mask, link ? CALL_WRITES : 0, `${name} X${rn}, X${rm} reg_write_mask`);
           assert.equal(
             e.flags,
             HEX_ASM_FLAG_SIDE_EFFECT | (link ? HEX_ASM_FLAG_CLOBBERS_MEM : 0),

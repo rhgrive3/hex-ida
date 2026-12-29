@@ -6,12 +6,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { ByteView } from '../../../js/binary/reader.js';
-import { parseChainedBindingSites, describeMachOPointerSite, resolveMachOPointer } from '../../../js/binary/macho-dyld.js';
+import { createMachOMetadataBudget } from '../../../js/binary/macho-budget.js';
+import { chainedPointerSites, parseChainedBindingSites, describeMachOPointerSite, resolveMachOPointer } from '../../../js/binary/macho-dyld.js';
 
 const IMAGE_BASE = 0x1000n;
 const SITE = 0x101000n;
 
-function makeFixture({ pointerFormat = 3, words, maxValidPointer = 0 } = {}) {
+function makeFixture({ pointerFormat = 3, words, maxValidPointer = 0, estimatedHeapBytes, starts } = {}) {
   const bytes = new Uint8Array(0x1200);
   const dv = new DataView(bytes.buffer);
   const startsOffset = 0x1c;
@@ -28,6 +29,12 @@ function makeFixture({ pointerFormat = 3, words, maxValidPointer = 0 } = {}) {
   dv.setUint16(record + 20, 1, true);
   dv.setUint16(record + 22, 0, true);
 
+  if (starts) {
+    dv.setUint32(record, 24 + starts.length * 2, true);
+    dv.setUint16(record + 22, 0x8001, true);
+    starts.forEach((offset, i) => dv.setUint16(record + 24 + i * 2,
+      offset | (i === starts.length - 1 ? 0x8000 : 0), true));
+  }
   const segment = { name: '__DATA', address: IMAGE_BASE + 0x100000n, size: 0x1000n, fileOffset: 0x100n, fileSize: 0x1000n };
   const width = pointerFormat === 3 ? 4 : 8;
   const written = [];
@@ -53,7 +60,8 @@ function makeFixture({ pointerFormat = 3, words, maxValidPointer = 0 } = {}) {
     sectionAt() { return null; },
   };
   const imports = [{ name: '_foo', sites: [] }];
-  const status = parseChainedBindingSites(new ByteView(bytes), { offset: 0, size: 0x80 }, image, imports, [segment]);
+  const budget = createMachOMetadataBudget(image, { limits: { estimatedHeapBytes } });
+  const status = parseChainedBindingSites(new ByteView(bytes), { offset: 0, size: 0x80 }, image, imports, [segment], budget);
   return { image, status, imports, written };
 }
 
@@ -117,4 +125,47 @@ test('#4120 formats 6/9 rebase decode does not regress', () => {
   assert.equal(resolveMachOPointer(f6, 0x880n, { address: SITE }), IMAGE_BASE + 0x880n);
   const { image: f9 } = makeFixture({ pointerFormat: 9, words: [[0x0, 0x800n]] });
   assert.equal(resolveMachOPointer(f9, 0x800n, { address: SITE }), IMAGE_BASE + 0x800n);
+});
+
+
+// REG-MACHO-SITE-HEAP: a single co-opted word previously reported complete
+// at 160 bytes even though just the initial columns occupy 2,048 bytes.
+test('pointer storage is budgeted before allocating initial or special records', () => {
+  const raw = 0x02901fffn;
+  const options = { words: [[0, raw]], maxValidPointer: 0x00ffffff };
+  const limited = makeFixture({ ...options, estimatedHeapBytes: 160 });
+  assert.equal(limited.status.bindingSitesComplete, false);
+  assert.ok(limited.image.metadata.machoMetadata.used.estimatedHeapBytes <= 160);
+  assert.deepEqual(chainedPointerSites(limited.image), []);
+  assert.equal(describeMachOPointerSite(limited.image, raw, SITE).status, 'incomplete-owned-page');
+
+  const normal = makeFixture({ words: [[0, 0x00102000n]] });
+  const capacity = normal.image.metadata.machoMetadata.used.estimatedHeapBytes;
+  assert.ok(capacity >= 64 * 32);
+  const special = makeFixture({ ...options, estimatedHeapBytes: capacity });
+  assert.equal(special.status.complete, false);
+  assert.deepEqual(chainedPointerSites(special.image), []);
+});
+
+test('growth accounts for both the live original and its replacement', () => {
+  const words = Array.from({ length: 65 }, (_, i) => [4 * i, (i < 64 ? 1n << 26n : 0n) | 0x102000n]);
+  const { image, status } = makeFixture({ words, estimatedHeapBytes: 64 * 32 + 128 * 32 - 1 });
+  assert.equal(status.complete, false);
+  assert.equal(chainedPointerSites(image).length, 64);
+  assert.equal(describeMachOPointerSite(image, words[64][1], SITE + 256n).status, 'incomplete-owned-page');
+});
+
+test('out-of-order starts stay sorted and unaffordable duplicates remain ambiguous', () => {
+  const words = [[0, 0x102000n], [8, 0x102004n]];
+  const sorted = makeFixture({ words, starts: [8, 0] });
+  assert.deepEqual(chainedPointerSites(sorted.image).map(s => s.address), [SITE, SITE + 8n]);
+  assert.equal(resolveMachOPointer(sorted.image, words[1][1], { address: SITE + 8n }), words[1][1]);
+  const estimatedHeapBytes = sorted.image.metadata.machoMetadata.used.estimatedHeapBytes;
+  const limited = makeFixture({ words, starts: [0, 0], estimatedHeapBytes });
+  assert.equal(limited.status.complete, false);
+  assert.equal(describeMachOPointerSite(limited.image, words[0][1], SITE).status, 'ambiguous-recorded-site');
+  assert.equal(resolveMachOPointer(limited.image, words[0][1], { address: SITE }), null);
+  assert.deepEqual(chainedPointerSites(limited.image), []);
+  const full = makeFixture({ words, starts: [0, 0] });
+  assert.deepEqual(chainedPointerSites(full.image).map(s => s.ambiguous), [true, true]);
 });

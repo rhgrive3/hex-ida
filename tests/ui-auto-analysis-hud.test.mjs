@@ -66,7 +66,7 @@ test('auto-analysis card mounts on <body> (not the hidden status bar) and shows 
     assert.ok(app.dom.stAuto.classList.contains('auto-hud'));
     assert.equal(app.dom.stAuto.hidden, false);
     assert.equal(app.dom.stAuto.dataset.state, 'running');
-    assert.equal(app.dom.stAutoText.textContent, '名前 50 / 100');
+    assert.equal(app.dom.stAutoText.textContent, '名前 50 / 100（増加中）');
     assert.equal(app.dom.stAutoCancel.hidden, false, 'Stop must be offered while running');
     assert.equal(app.dom.stAutoSteps.children.length, 4);
     assert.deepEqual(app.dom.stAutoSteps.children.map((li) => li.dataset.status), ['running', 'idle', 'idle', 'idle']);

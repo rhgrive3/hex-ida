@@ -280,3 +280,16 @@ test('#9993 batch 9: a generated label remains a prefix match only after exact m
   symbols.gen = 2;
   assert.deepEqual((await page({})).items.map(row => row.addr), [0xabn]);
 });
+
+test('REG-FILTER-LIBRARY-MATCHES: classify only matches, before counts and pagination', async () => {
+  const symbols = { funcs:[10n,20n,30n,40n], addrs:[10n,20n,30n,40n],
+    names:['other','matchOne','matchTwo','matchThree'], gen:1 };
+  const visited = [];
+  const result = await queryFunctionsFast({symbols}, 'match', {
+    limit:1, excludeMatch:addr => { visited.push(addr); return addr===20n; },
+  });
+  assert.deepEqual(visited,[20n,30n,40n]);
+  assert.equal(result.total,2);
+  assert.equal(result.excludedCount,1);
+  assert.deepEqual(result.items.map(x=>x.addr),[30n]);
+});

@@ -659,7 +659,7 @@ test('C4-03 legacy decompiler keeps its existing controls and opens the common p
   const start = tools.indexOf('export async function showDecompiler(app, addr)');
   const end = tools.indexOf('function paintCode(', start);
   const surface = tools.slice(start, end);
-  assert.match(surface, /button\('命令との双方向対応', 'chip', \(\) => showDecompilerProvenanceSheet\(app, addr\)\)/);
-  assert.match(surface, /button\('アセンブリを併記'/);
-  assert.match(surface, /button\('日本語の注釈'/);
+  assert.match(surface, /button\(pick\('命令との双方向対応', 'Map lines to instructions'\), 'chip', \(\) => showDecompilerProvenanceSheet\(app, addr\)\)/);
+  assert.match(surface, /button\(pick\('アセンブリを併記', 'Show assembly'\)/);
+  assert.match(surface, /button\(pick\('日本語の注釈', 'Show annotations'\)/);
 });

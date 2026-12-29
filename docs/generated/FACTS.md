@@ -4,16 +4,16 @@
 
 ## WASM Engine (`wasm/hex_engine.wasm`)
 
-- Raw bytes: **4,421,046 B**
-- Gzip-9 bytes (Node): **1,734,744 B** (±0.5% across zlib versions)
-- Exports: **402** / Imports: **0**
+- Raw bytes: **4,646,735 B**
+- Gzip-9 bytes (Node): **1,813,146 B** (±0.5% across zlib versions)
+- Exports: **412** / Imports: **0**
 - Linear memory ceiling: **1,280 pages (80 MiB)**
 
 ## Test Registry (`G-REGISTERED`)
 
-- Registered tests: **5210** (unregistered baseline: **0**)
-- Known-failing (with deadlines): **97**
-- By owner: COMMON=3872, independent-verify=1, WO-1=306, WO-2=212, WO-3=65, WO-4=203, WO-5=549, x86-64-isa-oracle=2
+- Registered tests: **5230** (unregistered baseline: **0**)
+- Known-failing (with deadlines): **0**
+- By owner: COMMON=3888, independent-verify=1, WO-1=309, WO-2=213, WO-3=65, WO-4=203, WO-5=549, x86-64-isa-oracle=2
 
 ## Assertion Strength (`G-STRENGTH`)
 

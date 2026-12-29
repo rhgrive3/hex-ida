@@ -56,6 +56,72 @@ void forwarded() {
   assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
 }
 
+// REG-OBJC-MULTICALL-FORWARD: save X2..X4, call a receiver factory,
+// restore the original arguments and send the same three-keyword message.
+void forwarded_after_call() {
+  const auto words = {0xa9bd7bfdu, 0xa90153f3u, 0xf90013f5u, 0xaa0203f3u, 0xaa0303f4u,
+                      0xaa0403f5u, 0x9400003au, 0xaa1303e2u, 0xaa1403e3u, 0xaa1503e4u,
+                      0x9400003au, 0xf94013f5u, 0xa94153f3u, 0xa8c37bfdu, 0xd65f03c0u};
+  const char* method = "-[Bag send:to:with:]";
+  hex_engine_user_ctx_reset();
+  bind(0x4110, "_objc_msgSend$send:to:with:", 0);
+  assert(hex_engine_user_ctx_set_flags(3u << 16, nullptr, 0) == HEX_OK);
+  const auto text = emit(method, words);
+  assert(text.find(" send:a3 to:a4 with:a5]") != std::string::npos);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+
+  // The spelling alone is insufficient. Neither a different selector with
+  // matching arity nor a missing X4 restore may invent the third argument.
+  auto check_unproven = [&](const char* target, uint32_t gp, bool restore, uint32_t flags) {
+    hex_engine_user_ctx_reset();
+    bind(0x4110, target, 0);
+    assert(hex_engine_user_ctx_set_flags(gp << 16, nullptr, 0) == HEX_OK);
+    uint32_t input[15];
+    assert(words.size() == sizeof(input) / sizeof(input[0]));
+    std::memcpy(input, words.begin(), sizeof(input));
+    if (!restore) input[9] = 0xd503201fu;  // NOP in place of MOV X4,X21
+    const auto rc = hex_engine_decompile_arm64(input, 15, 0x4000, method, std::strlen(method), flags);
+    assert(rc == HEX_ERR_UNSUPPORTED || rc == HEX_OK);
+    if (rc == HEX_OK) {
+      const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+      assert(c.find("with:a5]") == std::string::npos);
+    }
+  };
+  const char* stub = "_objc_msgSend$send:to:with:";
+  check_unproven(stub, 0, true, display);
+  check_unproven(stub, 2, true, display);
+  check_unproven("_objc_msgSend$read:to:with:", 3, true, display);
+  check_unproven(stub, 3, false, display);
+  check_unproven(stub, 3, true, display | HEX_EMIT_FLAG_RECOMPILE_C);
+}
+
+// REG-DISPLAY-INFERRED-X1: a call in a Swift bridge uses the value of
+// X1 after another call. Caller-inferred argument counts do not prove a
+// single-register result. Keep the unknown visible instead of a dangling vN.
+void inferred_post_call_gp() {
+  const auto words = {0xa9bf7bfdu, 0xd2800020u, 0x9400003eu, 0xaa0103e2u, 0xaa0003e1u,
+                      0xd2800040u, 0x9400003eu, 0xa8c17bfdu, 0xd65f03c0u};
+  const char* method = "+[Bag read]";
+  auto setup = [](uint32_t flags) {
+    hex_engine_user_ctx_reset();
+    bind(0x4100, "_produce", 1, flags);
+    bind(0x4110, "_consume", 3);
+  };
+  setup(2u);
+  const auto c = emit(method, words);
+  assert(c.find("__hex_unknown_post_call_x(0x4008, 1)") != std::string::npos);
+  assert(c.find("_consume(2, ") != std::string::npos);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_POST_CALL_VALUE);
+  assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  auto rejected = [&](uint32_t flags) {
+    return hex_engine_decompile_arm64(words.begin(), words.size(), 0x4000, method,
+                                      std::strlen(method), flags) == HEX_ERR_UNSUPPORTED;
+  };
+  assert(rejected(display | HEX_EMIT_FLAG_RECOMPILE_C));
+  setup(0u);  // A declared scalar prototype is authoritative.
+  assert(rejected(display));
+}
+
 // #10212 review: selector spelling alone cannot distinguish D0 from X2.
 void unclassified_forwarding() {
   hex_engine_user_ctx_reset();
@@ -136,8 +202,20 @@ void contradicted_guesses() {
   assert(hex_engine_user_ctx_set_flags(1u << 16, nullptr, 0) == HEX_OK);
   const auto key = emit("-[Bag at:]", {0xa9be7bfd, 0x6f00e400, 0x3d8007e0, 0x9400003d, 0xa8c27bfd, 0xd65f03c0});
   assert(key.find("[self objectForKey:__unknown_gp]") != std::string::npos);
+  // REG-OBJC-STACK-VECTOR: storing a zero to the frame does not kill
+  // Q0. Neither a familiar selector nor a fresh X2 proves the register bank.
+  for (const auto* sel : {"objectForKey:", "setPosition:"}) {
+    hex_engine_user_ctx_reset();
+    const auto symbol = std::string("_objc_msgSend$") + sel;
+    bind(0x4100, symbol.c_str(), 0);
+    const auto ambiguous = emit("-[Bag seven]", {0xa9be7bfd, 0x6f00e400, 0x3d8007e0, 0xd28000e2, 0x9400003c, 0xa8c27bfd, 0xd65f03c0});
+    assert(ambiguous.find(std::string("[self ") + sel + "__unknown_gp]") != std::string::npos);
+    assert(ambiguous.find(":7]") == std::string::npos);
+    assert(hex_engine_decompile_get_loss_flags() & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  }
+  // A known three-GP prototype resolves the same ambiguity.
   hex_engine_user_ctx_reset();
-  bind(0x4100, "_objc_msgSend$objectForKey:", 0);
+  bind(0x4100, "_objc_msgSend$objectForKey:", 3, 0);
   const auto seven = emit("-[Bag seven]", {0xa9be7bfd, 0x6f00e400, 0x3d8007e0, 0xd28000e2, 0x9400003c, 0xa8c27bfd, 0xd65f03c0});
   assert(seven.find("[self objectForKey:7]") != std::string::npos);
   // mov x2,#7 can be stale beside a value in D0 or in an unread Q0.
@@ -489,6 +567,8 @@ int main() {
   assert(hex_engine_init() == HEX_OK);
   tail();
   forwarded();
+  forwarded_after_call();
+  inferred_post_call_gp();
   verified_void();
   void_aliases();
   fp_receiver();

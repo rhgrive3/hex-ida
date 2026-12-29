@@ -60,7 +60,7 @@ export function machoSymbolTruth(image) {
   const reasons = [];
   // Sample authority inputs once: accessor-backed metadata must not change the
   // decision between validation and rendering of the normalized components.
-  const metadataBudget = metadata.machoMetadata;
+  const aggregate = metadata.machoMetadata;
   const loadCommands = metadata.loadCommands;
   const ncmds = metadata.ncmds;
   const rawChainedFixups = metadata.chainedFixups;
@@ -70,13 +70,20 @@ export function machoSymbolTruth(image) {
   // loader has positively completed its load-command scan.  A caller-created
   // metadata object with one complete subcomponent must not mint parser-wide
   // completeness merely because the other components are absent (#4935).
-  const parserScanComplete = metadataObject(metadataBudget)
-    && metadataBudget.complete === true
-    && Number.isSafeInteger(loadCommands)
-    && loadCommands >= 0
-    && Number.isSafeInteger(ncmds)
-    && ncmds >= 0
-    && loadCommands === ncmds;
+  const commandsComplete = Number.isSafeInteger(loadCommands) && loadCommands >= 0
+    && Number.isSafeInteger(ncmds) && loadCommands === ncmds;
+  // REG-RESULT-SYMTAB (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
+  // #3765 keeps malformed starts in aggregate coverage. A failure isolated to
+  // that stream cannot invalidate symbols. A shared budget stop can also skip
+  // later imports and exports, so never exempt budget:* or mixed failures.
+  const failures = aggregate?.reasons;
+  const startsOnly = commandsComplete && metadataObject(aggregate) && aggregate.complete === false
+    && metadata.functionStarts?.complete === false
+    && Array.isArray(failures) && failures.length === 1
+    && ['function-starts-invalid-payload', 'function-starts-unsupported-arch', 'function-starts:source-cache-budget']
+      .includes(failures[0]);
+  const metadataBudget = startsOnly ? { ...aggregate, complete:true, reasons:[] } : aggregate;
+  const parserScanComplete = commandsComplete && metadataObject(metadataBudget) && metadataBudget.complete === true;
   const chainedFixups = rawChainedFixups == null && parserScanComplete ? MACHO_ABSENT_COMPONENT : rawChainedFixups;
   const exportTrie = rawExportTrie == null && parserScanComplete ? MACHO_ABSENT_COMPONENT : rawExportTrie;
   const dyldBindings = rawDyldBindings == null && parserScanComplete ? MACHO_ABSENT_DYLD_BINDINGS : rawDyldBindings;
@@ -102,6 +109,33 @@ export function machoSymbolTruth(image) {
       metadataBudget: metadataBudget || null,
     },
   };
+}
+
+// PR #10239 (tests/ui/issue-bainary-L5-evidence-tab.test.mjs): a trailing
+// .dynsym byte or truncated COFF table leaves usable names, even zero names,
+// without proving a total. Keep this separate from function discovery caps.
+function binarySymbolTruth(image) {
+  if (image.format === 'macho') return machoSymbolTruth(image);
+  const metadata = image.metadata;
+  const reasons = [];
+  if (image.format === 'elf') {
+    const budget = metadata?.elfMetadata;
+    // Unwind runs after the symbol tables and can fail independently.
+    const unwindOnly = budget?.complete === false && Array.isArray(budget.reasons)
+      && budget.reasons.length > 0 && budget.reasons.every(reason => /^(?:budget:)?eh-frame-/.test(reason));
+    if (!unwindOnly) statusReasons(budget, 'elf', reasons);
+    if (metadata?.programDynamicPartial === true) reasons.push('elf:program-dynamic-incomplete');
+    if (!unwindOnly && budget?.complete !== true && !reasons.length) reasons.push('elf:symbol-metadata-unavailable');
+  } else if (image.format === 'pe') {
+    // peMetadata also covers independent directories such as exceptions.
+    const budget = metadata?.peMetadata;
+    if (budget?.complete !== false) return null;
+    for (const reason of budget.reasons || []) {
+      if (/^(?:budget:)?(?:coff[:-]|COFF symbol)/.test(reason)) reasons.push('pe:' + reason);
+    }
+    if (!reasons.length) return null;
+  } else return null;
+  return { source:'BinaryImage', normalized:true, complete:reasons.length === 0, reasons:reasons.slice(0, 64) };
 }
 
 function u64Address(value) {
@@ -945,6 +979,39 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
   return { dwarfTypes, functionDwarfTypes, dwarfGlobals, engineDwarfTypes };
 }
 
+// REG-GLOBAL-INITIAL-ID. Per-file display evidence, not a value-propagation
+// rule: loading a writable int does not make future reads constant.
+function attachInitialIntStorage(image, globals) {
+  if (!globals?.size || image.format !== 'elf' || image.fileOffset !== 0n || image.metadata?.staticLoadHeaders !== true
+      || image.metadata?.elfMetadata?.complete !== true || image.warnings?.length
+      || !['little', 'big'].includes(image.endian) || image.relocations?.length
+      || !image.sections || !image.symbols || !image.metadata.elfSectionTableAuthority?.valid) return;
+  const sections = new Map(image.sections.map(s => [s.index, s]));
+  // Even relocations kept as link metadata are outside this first, deliberately
+  // conservative contract. Check section types independently of decoded rows.
+  if (image.sections.some(s => [4, 6, 9, 19].includes(s.type))) return;
+  for (const sym of image.symbols) {
+    const address = sym.address;
+    if (sym.kind !== 'object' || !sym.defined || sym.source !== 'symtab' || sym.size !== 4n || typeof address !== 'bigint') continue;
+    const key = address.toString(16);
+    const info = globals.get(key);
+    if (info?.indexedInt !== key || info.name !== sym.name || info.cType !== 'int32_t' || info.byteSize !== 4) continue;
+    const sec = sections.get(sym.sectionIndex);
+    if (sec?.source !== 'section-header' || !sec.perms?.read || sec.perms?.execute || ![1, 8].includes(sec.type)) continue;
+    const { address:base, size, fileOffset, fileSize, flags } = sec;
+    if (typeof base !== 'bigint' || typeof size !== 'bigint' || typeof fileOffset !== 'bigint'
+        || typeof fileSize !== 'bigint' || typeof flags !== 'bigint' || (flags & 0x400n) !== 0n) continue;
+    const delta = address - base;
+    if (delta < 0n || delta + 4n > size) continue;
+    if (sec.type === 8 && fileSize === 0n) info.initialIntStorage = 'zero';
+    else if (sec.type === 1 && delta + 4n <= fileSize) {
+      const offset = fileOffset + delta;
+      if (offset >= 0n && offset + 4n <= image.fileSize && offset + 4n <= BigInt(Number.MAX_SAFE_INTEGER))
+        info.initialIntStorage = { offset:Number(offset), endian:image.endian };
+    }
+  }
+}
+
 function extractDwarfInfoForImage(image, dwarfSections) {
   const sections = collectDwarfSections(image, dwarfSections);
   if (!sections) return { funcPrototypes: {}, dwarfTypes: {}, functionDwarfTypes: {}, dwarfGlobals: new Map() };
@@ -952,7 +1019,9 @@ function extractDwarfInfoForImage(image, dwarfSections) {
     const endian = resolveDwarfEndian(image);
     const parsed = parseDebugInfo(sections, DEBUG_DEFAULT_BUDGET, { endian });
     const funcPrototypes = extractFunctionPrototypes(parsed);
-    return { funcPrototypes, ...extractDwarfStructTypesAndFunctions(parsed) };
+    const extracted = extractDwarfStructTypesAndFunctions(parsed);
+    attachInitialIntStorage(image, extracted.dwarfGlobals);
+    return { funcPrototypes, ...extracted };
   } catch {
     return { funcPrototypes: {}, dwarfTypes: {}, functionDwarfTypes: {}, dwarfGlobals: new Map() };
   }
@@ -1229,7 +1298,7 @@ export function analysisFromBinaryImage(image, { dwarfSections = null } = {}) {
     allSeedsExact, discoveryComplete, functionStartsExact: discoveryComplete && allSeedsExact,
     functionDiscovery: { complete: discoveryComplete, capped: false, reasons: discoveryComplete ? [] : ['platform-function-seeds-not-exhaustive'] },
     ...extractDwarfInfoForImage(image, dwarfSections),
-    symbolTruth: machoSymbolTruth(image),
+    symbolTruth: binarySymbolTruth(image),
     __transfer: [addrs.buffer, kinds.buffer, flags.buffer, funcs.buffer, funcEnds.buffer],
   };
 }

@@ -964,6 +964,42 @@ test('#10212 verified GP forwarding and FP, HFA and unclassified controls', asyn
   }
 });
 
+test('REG-OBJC-MULTICALL-FORWARD: verified GP arguments survive a receiver factory without JS', () => {
+  const words = Uint32Array.of(
+    0xa9bd7bfd, 0xa90153f3, 0xf90013f5, 0xaa0203f3, 0xaa0303f4, 0xaa0403f5,
+    0x9400003a, 0xaa1303e2, 0xaa1403e3, 0xaa1503e4, 0x9400003a,
+    0xf94013f5, 0xa94153f3, 0xa8c37bfd, 0xd65f03c0,
+  );
+  for (const prefix of ['_objc_msgSend$', 'imp___stubs___objc_msgSend$']) {
+    const result = wasmDecompileArm64Function({
+      words, baseAddr:0x10000n, funcName:'-[Bag send:to:with:]',
+      autoWasm:true, allowGeneralObjcWasm:true, globalDataDisplay:true,
+      userOverlayOpts:{objcMethod:{gpArgs:3}},
+      symbolFor:addr => addr === 0x10110n ? prefix + 'send:to:with:' : null,
+    });
+    assert.equal(result?.emitterId, 1);
+    assert.match(result.pseudocode, / send:a3 to:a4 with:a5\]/);
+    assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+    assert.ok(result.sourceMap?.length);
+  }
+});
+
+test('REG-DISPLAY-INFERRED-X1: preserve the unknown register after an inferred call in WASM', () => {
+  const result = wasmDecompileArm64Function({
+    words:Uint32Array.of(0xa9bf7bfd, 0xd2800020, 0x9400003e, 0xaa0103e2, 0xaa0003e1,
+      0xd2800040, 0x9400003e, 0xa8c17bfd, 0xd65f03c0),
+    baseAddr:0x10000n, funcName:'+[Bag read]',
+    autoWasm:true, allowGeneralObjcWasm:true, globalDataDisplay:true,
+    symbolFor:addr => addr === 0x10100n ? '_produce' : addr === 0x10110n ? '_consume' : null,
+  });
+  assert.equal(result?.emitterId, 1);
+  assert.match(result.pseudocode, /__hex_unknown_post_call_x\(0x10008, 1\)/);
+  assert.match(result.pseudocode, /_consume\(2, /);
+  assert.ok(result.lossReasons.includes('unresolved-post-call-value'));
+  assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+  assert.equal(result.completeness, 'partial');
+});
+
 test('#10212 selref forwarding preserves id and unresolved native call diagnostics', async () => {
   const resolved = await verifiedDispatch('openURL:options:', '@32@0:8@16@24', '_objc_msgSend', true);
   assert.match(resolved.pseudocode, /id -\[Bag openURL:options:\]/);
@@ -1402,4 +1438,84 @@ test('REG-VOID-SUPER-SELREF verified void IMP retains selector reads and dispatc
   model.addressRefs = [{addr:address.selBad, load:true, row:9}];
   app.symbols.gen++;
   assert.doesNotMatch((await view({})).pseudocode, /\[super open\]/);
+});
+
+test('REG-ARM64-QUERY-AUTO: a manual JS result cannot satisfy a later WASM-only query', async () => {
+  const { model } = makeArm64Fixture([
+    { mn:'add', ops:'w0, w0, w1', word:0x0b010000 },
+    { mn:'ret', word:0xd65f03c0 },
+  ]);
+  const manual = {engine:'js', pseudocode:'int manual(void) { return 0; }'};
+  const app = {
+    store:{ get:k => k === 'architecture' ? 'arm64' : null },
+    symbols:{gen:1, nameAt:()=>null},
+    async analyzeFunction() { return {model, startAddress:0x10000n, decompiler:manual}; },
+  };
+  const api = createAppAnalysisQueryAdapter(app);
+  const read = opts => api.decompile(null, 0x10000n, opts);
+  assert.equal((await read({})).value.pseudocode, manual.pseudocode);
+  const automatic = await read({autoWasm:true});
+  assert.equal(automatic.value.wasmAccelerated, true);
+  assert.notEqual(automatic.value.pseudocode,manual.pseudocode);
+  const {model:missing} = makeArm64Fixture([{mn:'ret'}]);
+  app.analyzeFunction = async () => ({model:missing, startAddress:0x10000n});
+  await assert.rejects(read({autoWasm:true,globalDataDisplay:true}), {code:'AUTO_WASM_REQUIRED'});
+  assert.ok((await read({globalDataDisplay:true})).value.pseudocode);
+});
+
+test('display of an already cached function uses its current ASCII or Japanese alias, not its stored signature', async () => {
+  const {displayCachedFunctionName} = await import('../../js/decompiler/wasm-user-overlay.js');
+  const projection = {name:'old_label',pseudocode:'int old_label(void) {\n/* old_label() */',
+    lines:[{text:'int old_label(void) {'}, {text:'/* old_label() */'}]};
+  for (const alias of ['new_label', '展示']) {
+    const opts = {globalDataDisplay:true,cachedDisplay:true,notes:{names:new Map([['256',alias]])},
+      addr:256n,name:'old_label',originalNameAt:()=>null};
+    const shown = displayCachedFunctionName(projection,opts.addr,opts.notes);
+    assert.equal(shown.lines[0].text,'int '+alias+'(void) {');
+    assert.equal(shown.lines[1].text,'/* old_label() */');
+    const unrelated = {...projection, name:'helperA'};
+    assert.equal(displayCachedFunctionName(unrelated,opts.addr,opts.notes),unrelated);
+    assert.equal(projection.lines[0].text,'int old_label(void) {');
+  }
+});
+
+test('renaming a function is reflected in a cached query result and never changes plain source export', async () => {
+  const {model, opts} = makeArm64Fixture([{mn:'ret',word:0xd65f03c0}]);
+  const frozen = decompile(model, opts);
+  const api = createAppAnalysisQueryAdapter({ getDecompile:async () => frozen,
+    notes:{names:new Map([[String(opts.addr),'new_user_name']])} });
+  const displayed = await api.decompile(null,opts.addr,{globalDataDisplay:true});
+  assert.match(displayed.value.pseudocode,/\bnew_user_name\s*\(/);
+  assert.ok(displayed.value.lines.some(l => /\bnew_user_name\s*\(/.test(l.text ?? l)));
+  assert.equal((await api.decompile(null,opts.addr,{})).value.pseudocode,frozen.pseudocode);
+  assert.doesNotMatch(frozen.pseudocode,/new_user_name/);
+});
+
+test('a cached recursive, non-identifier or ObjC function keeps a safe signature with its display label', async () => {
+  const {displayCachedFunctionName:show}=await import('../../js/decompiler/wasm-user-overlay.js');
+  const project=(sig,body,name,alias)=>show({name,pseudocode:sig+'\n'+body,
+    lines:[{kind:'sig',text:sig},{text:body}]},256n,{names:new Map([['256',alias]])});
+  const f='int old(void) {';
+  for(const alias of ['read next','_Atomic','read */ next']) {
+    const out=project(f,' return 1;','old',alias);
+    assert.ok(out.pseudocode.includes(f+' /* display name: '+alias.replace('*/','* /')+' */'));
+  }
+  assert.match(project('int 前の名前(void) {',' return 1;','前の名前','新しい名前').pseudocode,/int 新しい名前\(/);
+  assert.match(project('void -[Demo hello](void) {',' return;','-[Demo hello]','挨拶').pseudocode,/\[Demo hello\].*display name: 挨拶/);
+  const scoped=project('int Demo::method(void) {',' return 1;','Demo::method','new_method');
+  assert.equal(scoped.lines[0].text,'int Demo::method(void) { /* display name: new_method */');
+  const recursive=project(f,' return old();','old','other');
+  assert.equal(recursive.lines[0].text,'int old(void) { /* display name: other */');
+  assert.equal(recursive.lines[1].text,' return old();');
+});
+test('an in-flight decompile never applies notes from another file at the same address', async () => {
+  const {model,opts}=makeArm64Fixture([{mn:'ret',word:0xd65f03c0}]);
+  const frozen=decompile(model,opts);
+  let release;
+  const app={backend:{gen:1},notes:{names:new Map()},getDecompile:()=>new Promise(r=>{release=r;})};
+  const pending=createAppAnalysisQueryAdapter(app).decompile(null,opts.addr,{globalDataDisplay:true});
+  await new Promise(resolve=>setImmediate(resolve));
+  app.backend.gen++; app.notes={names:new Map([[String(opts.addr),'only_in_B']])};
+  release(frozen); const result=await pending;
+  assert.doesNotMatch(result.value?.pseudocode ?? '',/only_in_B/);
 });

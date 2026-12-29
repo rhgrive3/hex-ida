@@ -503,8 +503,8 @@ export function showClassTree(app, opts = {}) {
       'span',
       'class-tree-summary-text',
       pick(
-        `フォルダ ${folderCount.toLocaleString()} / 関数 ${fnCount.toLocaleString()}`,
-        `${folderCount.toLocaleString()} folders / ${fnCount.toLocaleString()} functions`,
+        `フォルダ ${folderCount.toLocaleString()} / 全関数 ${fnCount.toLocaleString()}`,
+        `${folderCount.toLocaleString()} folders / ${fnCount.toLocaleString()} functions in all`,
       ),
     ),
   );
@@ -665,7 +665,7 @@ export function showClassTree(app, opts = {}) {
     const subParts = [];
     if (addrLabel && primaryText !== addrLabel) subParts.push(addrLabel);
     if (hasHighOrMedSemantic && symName && symName !== primaryText) subParts.push(symName);
-    if (semanticCard?.slotIndex != null) subParts.push(`slot ${semanticCard.slotIndex}`);
+    if (semanticCard?.slotIndex != null) subParts.push(pick(`仮想関数 ${semanticCard.slotIndex}番`, `virtual function #${semanticCard.slotIndex}`));
 
     const rowBtn = button('', 'class-tree-row class-tree-func-btn', () => {
       if (addr != null) navigateToAddress(app, sheet, addr);

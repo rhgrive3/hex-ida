@@ -352,110 +352,18 @@ export function findings(strings, program, symbols, limit = 50) {
   return out.slice(0, limit);
 }
 
-export async function autoAnalyze(opts) {
-  const o = opts || {};
-  const { strings = [], region = null } = o;
-  // Progress/cancel callbacks are invocation authorities: only callable
-  // values may be invoked. Truthy non-functions must not raise TypeError
-  // mid-analysis (#3308).
-  const progress = typeof o.onProgress === 'function' ? o.onProgress : () => {};
-  const cancelled = typeof o.isCancelled === 'function' ? o.isCancelled : () => false;
-  const { createAutoControl } = await import('./analysis/auto-control-wasm.js');
-  const control = createAutoControl(o, GOALS.length);
-  const [{ autoStringSummarySteps, autoNotable, autoStringsByFunction, autoMutationSites, autoDeepUpdates }, { autoMap }, { autoEvidence }, { autoShapeIndex }, { ensureAutoModel }, { inferRoleWasm }, { autoStructure, autoIndices }, { autoTree }, { autoXref }, { autoObjc }] = await Promise.all([
-    import('./analysis/auto-summary-wasm.js'), import('./analysis/auto-map-wasm.js'),
-    import('./analysis/auto-fusion-wasm.js'), import('./analysis/auto-shapes-wasm.js'),
-    import('./analysis/auto-verify-wasm.js'), import('./analysis/auto-role-wasm.js'),
-    import('./analysis/auto-structure-wasm.js'), import('./analysis/auto-tree-wasm.js'), import('./analysis/auto-xref-wasm.js'), import('./analysis/auto-objc-wasm.js'),
+/**
+ * Class trees, vtables, virtual calls and semantic names: the part of the
+ * automatic analysis that storage cannot keep (it holds live indexes). A report
+ * restored after a reload runs only this part again.
+ */
+export async function autoStructuralAnalysis(o, { program, symbols, strings, cancelled, diagnose }) {
+  const [{ autoStringsByFunction }, { autoStructure }, { autoTree }, { autoXref }, { autoObjc }] = await Promise.all([
+    import('./analysis/auto-summary-wasm.js'), import('./analysis/auto-structure-wasm.js'),
+    import('./analysis/auto-tree-wasm.js'), import('./analysis/auto-xref-wasm.js'), import('./analysis/auto-objc-wasm.js'),
   ]);
-
-  const { program, symbols } = autoIndices(o.program ?? null, o.symbols ?? null);
-  const report = {
-    map: null, engine: null, features: [], goals: [], pinned: [], confirmed: [],
-    settled: [], unsettled: [], unexamined: [], notable: [], findings: [], deep: [],
-    diagnostics: [],
-    stats: {
-      strings: strings.length,
-      calls: program ? program.callCount : 0,
-      refs: program ? program.refCount : 0,
-      functions: symbols ? symbols.functionCount : 0,
-      statsComplete: program ? program.statsComplete : false,
-      capped: !!(program && (program.callsCapped || program.refsCapped)),
-    },
-    wasmAnalysis: null,
-    depthState: null,
-    boneCoords: null,
-    visibility: null,
-    viewProj: null,
-    aimAssist: null,
-    notes: [],
-  };
-
-  const diagnose = (phase, error, detail = null) => {
-    if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
-    const type = String(error?.type || error?.code || error?.name || 'analysis_error');
-    const message = String(error?.message || error || 'analysis failed').slice(0, 1000);
-    const retryable = !['cancelled', 'AbortError', 'scope_violation', 'invalid_tool_call'].includes(type);
-    report.diagnostics.push({ phase, type, message, retryable, detail });
-  };
-
-  progress({ phase: 'features', done: 0, all: 1 });
-  await tick();
-  const summary = await paceSteps(autoStringSummarySteps(strings, program, symbols, o), { isCancelled: cancelled });
-  if (summary.cancelled) {
-    report.notes.push('cancelled');
-    return report;
-  }
-  Object.assign(report, summary.value);
-  await tick();
-  const cryptoConstants = report.crypto.constants;
-
-  progress({ phase: 'map', done: 0, all: 1 });
-  const fields = o.fields || null;
-  report.map = autoMap({ fields, program, symbols, strings, region });
-  // PR #10225: use the engine matches for the automatic report. The manual
-  // findings() regexes are not a fallback for a missing native operation.
-  const [{ graphicsSteps }, ...graphics] = await Promise.all([
-    import('./analysis/auto-graphics-wasm.js'),
-    import('./analysis/auto-depth-state-wasm.js'),
-    import('./analysis/auto-bone-coords-wasm.js'),
-    import('./analysis/auto-visibility-wasm.js'),
-    import('./analysis/auto-view-proj-wasm.js'),
-    import('./analysis/auto-aim-assist-wasm.js'),
-  ]);
-  const fieldsAndSignals = [
-    ['depthState', 'depth_state'],
-    ['boneCoords', 'bone_coords'],
-    ['visibility', 'visibility_occlusion'],
-    ['viewProj', 'view_proj_matrix'],
-    ['aimAssist', 'aim_assist'],
-  ];
-  const batches = await paceSteps(graphicsSteps(graphics.map(m => m.spec), symbols, program, strings), { isCancelled:cancelled });
-  if (batches.cancelled) {
-    report.notes.push('cancelled');
-    return report;
-  }
-  for (const [index, [field, id]] of fieldsAndSignals.entries()) {
-    report[field] = batches.value[index];
-    // Native priority has already been applied before both caps (#10225).
-    for (const hit of report[field].matches.slice(0, 12)) {
-      const actionable = hit.callers.length > 0;
-      report.findings.push({
-        id, level:'normal', text:hit.name, addr:hit.addr, actionable,
-        status:actionable ? 'referenced' : 'unreferenced',
-        xrefsComplete:hit.xrefsComplete, users:hit.callers,
-      });
-    }
-  }
-  if (batches.value.some(group => group.total)) {
-    const { prioritizeFindings } = await import('./analysis/auto-summary-wasm.js');
-    report.findings = prioritizeFindings(report.findings);
-  }
-  report.stats.classes = fields ? fields.classCount : 0;
-  report.stats.fields = fields ? fields.fieldCount : 0;
-  await tick();
-
   let stringsByFunc=o.stringsByFunc ?? null;
+  let wasmAnalysis = null;
   try {
     const codeBytes = o.codeBytes
       || (o.region && o.region.bytes instanceof Uint8Array ? o.region.bytes : null)
@@ -476,8 +384,7 @@ export async function autoAnalyze(opts) {
       || o.swiftModel
     );
     if ((hasWasmBinaryInputs || program) && cancelled()) {
-      report.notes.push('cancelled');
-      return report;
+      return { cancelled:true, wasmAnalysis:null, stringsByFunc };
     }
     if (hasWasmBinaryInputs || program) {
       let imgTextLo = null;
@@ -531,8 +438,7 @@ export async function autoAnalyze(opts) {
         symbols,
       }), { isCancelled: cancelled });
       if (paced.cancelled) {
-        report.notes.push('cancelled');
-        return report;
+        return { cancelled:true, wasmAnalysis:null, stringsByFunc };
       }
       const wa = paced.value;
       if (
@@ -540,12 +446,111 @@ export async function autoAnalyze(opts) {
         || wa.callgraph || wa.objcSwift || wa.xrefLinks
         || wa.cxxRtti || wa.vtableRefOwners || wa.objcMethods || wa.unifiedMetadata || wa.virtualTree || wa.semanticNames || wa.classFields
       ) {
-        report.wasmAnalysis = wa;
+        wasmAnalysis = wa;
       }
     }
   } catch (error) {
     diagnose('wasm-analysis', error);
   }
+  return { cancelled:false, wasmAnalysis, stringsByFunc };
+}
+
+export async function autoAnalyze(opts) {
+  const o = opts || {};
+  const { strings = [], region = null } = o;
+  // Progress/cancel callbacks are invocation authorities: only callable
+  // values may be invoked. Truthy non-functions must not raise TypeError
+  // mid-analysis (#3308).
+  const progress = typeof o.onProgress === 'function' ? o.onProgress : () => {};
+  const cancelled = typeof o.isCancelled === 'function' ? o.isCancelled : () => false;
+  const { createAutoControl } = await import('./analysis/auto-control-wasm.js');
+  const control = createAutoControl(o, GOALS.length);
+  const [{ autoStringSummarySteps, autoNotable, autoMutationSites, autoDeepUpdates }, { autoMap }, { autoEvidence }, { autoShapeIndex }, { ensureAutoModel }, { inferRoleWasm }, { autoIndices }] = await Promise.all([
+    import('./analysis/auto-summary-wasm.js'), import('./analysis/auto-map-wasm.js'),
+    import('./analysis/auto-fusion-wasm.js'), import('./analysis/auto-shapes-wasm.js'),
+    import('./analysis/auto-verify-wasm.js'), import('./analysis/auto-role-wasm.js'),
+    import('./analysis/auto-structure-wasm.js'),
+  ]);
+
+  const { program, symbols } = autoIndices(o.program ?? null, o.symbols ?? null);
+  const report = {
+    map: null, engine: null, features: [], goals: [], pinned: [], confirmed: [],
+    settled: [], unsettled: [], unexamined: [], notable: [], findings: [], deep: [],
+    diagnostics: [],
+    stats: {
+      strings: strings.length,
+      calls: program ? program.callCount : 0,
+      refs: program ? program.refCount : 0,
+      functions: symbols ? symbols.functionCount : 0,
+      statsComplete: program ? program.statsComplete : false,
+      capped: !!(program && (program.callsCapped || program.refsCapped)),
+    },
+    wasmAnalysis: null,
+    depthState: null,
+    boneCoords: null,
+    visibility: null,
+    viewProj: null,
+    aimAssist: null,
+    notes: [],
+  };
+
+  const diagnose = (phase, error, detail = null) => {
+    if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
+    const type = String(error?.type || error?.code || error?.name || 'analysis_error');
+    const message = String(error?.message || error || 'analysis failed').slice(0, 1000);
+    const retryable = !['cancelled', 'AbortError', 'scope_violation', 'invalid_tool_call'].includes(type);
+    report.diagnostics.push({ phase, type, message, retryable, detail });
+  };
+
+  progress({ phase: 'features', done: 0, all: 1 });
+  await tick();
+  const summary = await paceSteps(autoStringSummarySteps(strings, program, symbols, o), { isCancelled: cancelled });
+  if (summary.cancelled) {
+    report.notes.push('cancelled');
+    return report;
+  }
+  Object.assign(report, summary.value);
+  await tick();
+  const cryptoConstants = report.crypto.constants;
+
+  progress({ phase: 'map', done: 0, all: 1 });
+  const fields = o.fields || null;
+  report.map = autoMap({ fields, program, symbols, strings, region });
+  // PR #10225: use the engine matches for the automatic report. The manual
+  // findings() regexes are not a fallback for a missing native operation.
+  const { GRAPHICS_GROUPS, classifyGraphics } = await import('./analysis/auto-graphics-report.js');
+  const graphics = await classifyGraphics({ symbols, program, strings, isCancelled:cancelled });
+  if (!graphics) {
+    report.notes.push('cancelled');
+    return report;
+  }
+  for (const { field, id } of GRAPHICS_GROUPS) {
+    report[field] = graphics[field];
+    // Native priority has already been applied before both caps (#10225).
+    for (const hit of report[field].matches.slice(0, 12)) {
+      const actionable = hit.callers.length > 0;
+      report.findings.push({
+        id, level:'normal', text:hit.name, addr:hit.addr, actionable,
+        status:actionable ? 'referenced' : 'unreferenced',
+        xrefsComplete:hit.xrefsComplete, users:hit.callers,
+      });
+    }
+  }
+  if (GRAPHICS_GROUPS.some(({ field }) => graphics[field].total)) {
+    const { prioritizeFindings } = await import('./analysis/auto-summary-wasm.js');
+    report.findings = prioritizeFindings(report.findings);
+  }
+  report.stats.classes = fields ? fields.classCount : 0;
+  report.stats.fields = fields ? fields.fieldCount : 0;
+  await tick();
+
+  const structural = await autoStructuralAnalysis(o, { program, symbols, strings, cancelled, diagnose });
+  if (structural.cancelled) {
+    report.notes.push('cancelled');
+    return report;
+  }
+  report.wasmAnalysis = structural.wasmAnalysis;
+  const { stringsByFunc } = structural;
 
   const all = GOALS.length;
   const rankedByGoal = new Map();

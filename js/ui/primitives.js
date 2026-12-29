@@ -106,6 +106,18 @@ const REASONS = {
     '関数検出がまだ完了していません。完了後に再確認すると件数が増える場合があります。',
     'Not all functions have been discovered yet.',
   ],
+  'function-discovery-byte-budget': [
+    '実行領域のサイズが解析上限を超えたため、関数検出を保留しました。',
+    'Function discovery was deferred because the executable regions exceed the scan size limit.',
+  ],
+  'platform-function-discovery-not-exhaustive': [
+    'ファイルのメタデータから関数の開始位置を取得しました。ほかにも関数が存在する可能性があります。',
+    'Function starts came from file metadata. Additional functions may be missing.',
+  ],
+  'unsupported-program-analysis': [
+    'このバイナリではプログラム全体の呼び出しと参照の解析に対応していません。',
+    'Whole-program call and reference analysis is unavailable for this binary.',
+  ],
   'function-scan-budget': [
     '一度に調べる関数数の上限に達したため、途中までの結果を表示しています。',
     'Reached the function scan limit, so partial results are shown.',
@@ -244,7 +256,11 @@ export function statusCodeDetails(codes) {
   return details;
 }
 
-/** Friendly status notice for one or more internal codes, with collapsible details and optional continuation button. */
+/**
+ * Status notice with collapsible details and optional continuation button.
+ * @param {string|string[]} codes
+ * @param {{actionLabel?: string, onAction?: ()=>void, lead?: string}} [options]
+ */
 export function statusNotice(codes, { actionLabel, onAction, lead = '' } = {}) {
   const rawList = (Array.isArray(codes) ? codes : [codes])
     .map((item) => String(item ?? '').trim())
