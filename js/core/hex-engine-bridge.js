@@ -9201,12 +9201,16 @@ function installObjcSlots(ex, refs, nullaryOnly = false) {
   return status === HEX_OK || status === HEX_ERR_INVALID_ARG;
 }
 
-function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence, caller) {
+function verifiedLinkedDwarfCalls(words, baseAddr, fileBytes, evidence, caller, allowGp, allowFp) {
   if (!evidence || words.length > 4096 || !(fileBytes instanceof Uint8Array) || fileBytes.length < 64) return null;
-  const segs = parseElf64LoadSegments(fileBytes, true);
+  const segs = parseElf64LoadSegments(fileBytes);
   if (!segs?.length) return null;
   const header = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
-  if (header.getUint16(16, true) !== 2 || header.getUint16(18, true) !== 183) return null; // ET_EXEC, EM_AARCH64
+  const format = header.getUint16(16, true);
+  if ((format !== 2 && format !== 3) || header.getUint16(18, true) !== 183) return null;
+  // Existing GP proofs require a static executable. A local direct BL to a
+  // file-backed FP definition in a PIE has the same PC-relative semantics.
+  const staticGp = allowGp && format === 2 && parseElf64LoadSegments(fileBytes, true)?.length;
   const elf = parseElf64SectionsAndSyms(fileBytes);
   if (!elf) return null;
 
@@ -9236,7 +9240,11 @@ function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence, caller
   for (const { i, target } of directArm64Targets(words, baseAddr)) {
     if (byTarget.has(target) || !Object.hasOwn(evidence, target.toString())) continue;
     const p = evidence[target.toString()];
-    if (p?.abi === 'int-const-char-pointer') {
+    const scalarFp = p?.abi === 'scalar-float' || p?.abi === 'scalar-double';
+    if (scalarFp) {
+      if (!allowFp || (words[i] >>> 26) !== 0b100101 || tails.has(target)) continue;
+    } else if (!staticGp) continue;
+    else if (p?.abi === 'int-const-char-pointer') {
       if (p.argCount !== 1 || (tails.has(target) && !signedCaller)) continue;
     } else if (p?.abi != null || (words[i] >>> 26) !== 0b100101 || tails.has(target)) continue;
     if (!p || !Number.isInteger(p.argCount) || p.argCount < 1 || p.argCount > 8 ||
@@ -9318,9 +9326,10 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
       || rawProtoCc === 'swiftasynccc'
       || rawProtoCc === 'swift-arm64'
       || rawProtoCc === 'darwin-swift-arm64';
-    const provenDwarfCalls = allowLinkedStorageDisplay === true && dwarfLinkedGpCalls &&
+    const provenDwarfCalls = (allowLinkedStorageDisplay || globalDataDisplay) && dwarfLinkedGpCalls &&
       !ilp32 && pointerSizeBytes !== 4 && !isSwiftAbiCall
-      ? verifiedLinkedDwarfGpCalls(words, BigInt(baseAddr), fileBytes, dwarfLinkedGpCalls, functionPrototype) : null;
+      ? verifiedLinkedDwarfCalls(words, BigInt(baseAddr), fileBytes, dwarfLinkedGpCalls, functionPrototype,
+        allowLinkedStorageDisplay, globalDataDisplay) : null;
     // Section classification and readBytes may reset engine scratch. Copy
     // bounded callee prefixes before allocating any caller data (#10016).
     const leafBodies = new Map();
@@ -9516,6 +9525,18 @@ export function wasmDecompileArm64Function({ autoWasm = false, engineOnly = fals
           // cannot prove W0. Supply PK_PTR and RET_INT from the verified
           // static definition before trying either inference path.
           const declared = !userNamed && provenDwarfCalls?.get(target);
+          if ((declared?.abi === 'scalar-float' || declared?.abi === 'scalar-double') && declared.name === baseSym) {
+            const kinds = allocEngineScratch(ex, declared.argCount);
+            if (kinds) {
+              const isDouble = declared.abi === 'scalar-double';
+              new Uint8Array(ex.memory.buffer, kinds, declared.argCount).fill(isDouble ? 5 : 6); // PK_DOUBLE/FLOAT
+              if (ex.hex_engine_user_ctx_add_call_proto(target, declared.argCount, isDouble ? 6 : 7, 0,
+                  kinds, declared.argCount) === HEX_OK) {
+                userCtxState.dirty = true;
+                continue;
+              }
+            }
+          }
           if (declared?.abi === 'int-const-char-pointer' && declared.name === baseSym &&
               (!declared.signedTail || (!userCtxState.active && functionPrototype?.name === rawName))) {
             const kind = allocEngineScratch(ex, 1);

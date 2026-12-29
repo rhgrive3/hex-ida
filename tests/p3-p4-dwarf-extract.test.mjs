@@ -7,6 +7,7 @@ import {
   decodeDwarfFrameBase,
   decodeDwarfLocation,
   parseDebugInfo,
+  extractFunctionPrototypes,
 } from '../js/analysis/debug/dwarf.js';
 import { emptyAnalysis, extractDwarfStructTypesAndFunctions } from '../js/platform/analysis-result.js';
 import { SymbolIndex } from '../js/symbols.js';
@@ -400,4 +401,106 @@ test('dwarfGlobals sets structName=null for global struct pointers and params tr
   assert.equal(fnInfo.params.p?.regIdx, 0);
   assert.equal(fnInfo.params.q?.paramIndex, 4);
   assert.equal(fnInfo.params.q?.regIdx, 2);
+});
+
+// Complete C debug definitions can establish one FP scalar ABI; neither a
+// spelling nor a partial/variadic or aggregate declaration can establish it.
+test('local homogeneous scalar FP evidence is exact and fails closed', () => {
+  const abbrev = Uint8Array.from([
+    ...abbrevEntry(1, 0x11, true, [[0x13, 0x0b]]),
+    ...abbrevEntry(2, 0x24, false, [[0x03, 0x08], [0x0b, 0x0b], [0x3e, 0x0b]]),
+    ...abbrevEntry(3, 0x2e, true, [[0x03, 0x08], [0x11, 0x01], [0x12, 0x06], [0x27, 0x0c], [0x49, 0x13]]),
+    ...abbrevEntry(4, 0x05, false, [[0x49, 0x13]]),
+    ...abbrevEntry(5, 0x18, false, []),
+    0,
+  ]);
+  const get = ({ type='double', size=8, enc=4, argType='same', prototyped=1,
+                 language=0x1d, variadic=false, count=2 } = {}) => {
+    const b = [1, language];
+    const result = 11 + b.length;
+    b.push(2, ...cstr(type), size, enc);
+    const other = 11 + b.length;
+    b.push(2, ...cstr('int'), 4, 5);
+    b.push(3, ...cstr('norm'), ...u64le(0x1000n), ...u32le(16), prototyped, ...u32le(result));
+    for (let i = 0; i < count; ++i) b.push(4, ...u32le(argType === 'same' ? result : other));
+    if (variadic) b.push(5);
+    b.push(0, 0);
+    const parsed = parseDebugInfo({ debug_abbrev:abbrev, debug_info:makeDebugInfoCU(b) });
+    return extractFunctionPrototypes(parsed)['4096']?.dwarfLinkedScalarFpCall;
+  };
+  assert.deepEqual(get(), {name:'norm',size:16,abi:'scalar-double',argCount:2});
+  assert.deepEqual(get({type:'float',size:4,count:1}), {name:'norm',size:16,abi:'scalar-float',argCount:1});
+  for (const c of [{type:'int'}, {size:4}, {enc:7}, {prototyped:0}, {count:0}, {count:9},
+                   {argType:'gp'}, {variadic:true}, {language:0x04}]) {
+    assert.equal(get(c), undefined, JSON.stringify(c));
+  }
+});
+
+// clang 18 --target=aarch64-linux-gnu -g -O2 -ffreestanding -fPIE -fno-math-errno
+// -nostdlib -fuse-ld=lld -Wl,-pie,--build-id=none,-e,forward; source:
+// #define KEEP __attribute__((noinline,used))
+// KEEP double norm(double x, double y) {return __builtin_sqrt(x*x+y*y);}
+// KEEP float normf(float x, float y) {return __builtin_sqrtf(x*x+y*y);}
+// KEEP double forward(void) {double d=norm(3.,4.);return d+1.;}
+// KEEP float forwardf(void) {float f=normf(3.f,4.f);return f+1.f;}
+
+test('actual ELF queries keep FP leaf result and the dependent calculation', async () => {
+  const { openProduct } = await import('../tools/validation/public-benchmark/product-host.mjs');
+  const fs = await import('node:fs/promises');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { gunzipSync } = await import('node:zlib');
+  const { createHash } = await import('node:crypto');
+  const bytes = gunzipSync(Buffer.from([
+    'H4sIAAAAAAACA6VWTWwbRRR+u95xN3Z+nJ+ShCSOU2KSCrJNmrRN04omJUX5a6MCFa1UyaxjO7Zq70ZruyQUKIJLkXoIEggJlVYVFyoEqipBTxXhhN',
+    'QLN6QeOSBxQ0jQA1UIM7Nv7N1Ntm7Fk+a9eW/eN/Nm5s3P5RMLr8iSBIICcBeYtirbtkm0q6GKC7WNg0r5bmiFINUVh59XbkhuqVbGsXEgo8Eju8At',
+    'JYdUwJ/OyG4pkIwTWs6i/SzOT8gsemdhO47NcQNxG7Lsku+L+Ta4cfIT4oQU6/Lqb6WU8hTjiXU5TXFBeHral88l9+VTQ/mcUV4d0nVrKXtwTCua2s',
+    'jjcZKjPLtDe5+qR0GZ7IUNPboRSPzSp/ZRHajex/XNSz/c2gzAxxDRo1IkGf1ra+szKWJEYVCPbl768Su3Tx/12RP9g/to1Kev4vNoa8t0LuFuTxxi',
+    'TWK4nmHUO1ASlK9je8iTb3//a/c/Lu+8DgbvQ+XjsD4HmS8tMyy3aEnwfFXl9UlFjZAvqbxBdUVen1IUrk9RPdLB2jtioj3SxtrbYqJ9/Ci1g3L+TS',
+    'akZikebyWBuNUeae+KN3e1BIvtV6V2mnOaxLTJjrc7A/GJ8JHwQOds67FOetgIyHts02wrjWfMpZIZuNz6Lj1owX4IxF8Kh9kafcvnJan2WvRgjSd2',
+    'Fte6nmsR5mAGQL7FT3UdVqSQXQFZsj0IBL5hDXIdVgIhuwKy3M88CrtAYQhFCdsVMsB7lBW7WQXC3BVSb1fILA8xqChqkDK+6mw3e2h5hpYmWpppmc',
+    'bAz9GyiBkxjzvzBi0n2S6aViEDGdN6S7dSGdC4gTNtCc4ky0apHFvK68Zy7GLaKuZMIzYyro1oo7HBkTJvHdkLKbOczKdhFSodQQoyeVMvwRqMYZpU',
+    'rhuU4pq9ivIaytson3TwhZxxIW1NxNB9YWEanUSettGyRYnmIkjvROt7HXbnPRjx2LMeezdKEXg/6jP1PZHr8heKaL/m076OC3GI7akkPWpsYAJvEl',
+    'rp5bCA1Cs3kajED92DunuLbfcfrt+8cm8oPvzP5wqQ4yGok0XIrWQyOEe0OTIwR6aCoXlyjKovzpH4HM2OeRIPfRD8nhw+RUbCzPAh6aeG78iRRTIa',
+    'npPpakia2Oka950Cf2557SreIiIYQQ2uW71KLZzXbbO3u26fKnW7bi3H/cp5Pc92Jz3vGN1JL3DeuM0+zHnTNvsB165XaYLz5m328/wkByvvFDj+AS',
+    '2O9RE9nkC7N7/m0e7Nr9fQ7s0r0HJGKW2tgJZaM4prBdCWjbKW1YtZ21KyQCulV0tc0wu5JdCsdN4yEyt6KpUzlqk9nSwvJ/LmUj5XLBWFrieTVvqi',
+    '0HJGxhR12mXCzGSK6aozHwVxqRStL5mFQtooCWPG0gvpykg5w1W30TT0kp6kMktVu2ZLkZv9q9ow9Kfou0zZfsZGGRtj7ABjBxk7xNg4Y4e583D1Jq',
+    'teS5V7LjF97tTUydmX4f+T+AtUdt/nPwee91VQHWa57HmvhRTvtYJY1fOOs4x8SP8CAi/eayG7PWF5T2YX/kllz39ASKlG/M85/oru/6X3X1mdh5P2',
+    'IjYA3n+f+5+oeOIX52Y/2gR+MiCjxP7qHx//1A42J96qMf/TPvg7iM/UwCd88B044Ts18Bd88PcRf7QG/j20DXv/j/hB1H3wQn7kM/4y4sdrjP+pz/',
+    'g3EH+8xvjXfcb/HfFXdny3qvS1D34FE/qTGvHf9Ylf2QU7vnje+H9y3h0OiiD+tlT9lzTucP5/duS+kzbQ8dca8T/wwd/EwNM18P8B7ptIDkgPAAA=',
+  ].join(''), 'base64'));
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), '1a6bea62641d8e70aadfc81cb10832c45479c97ad246baa18a4988636c924ecf');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'hex-dwarf-fp-call-'));
+  let product;
+  try {
+    const file = path.join(dir, 'norm.elf');
+    await fs.writeFile(file, bytes);
+    product = await openProduct(file);
+    const {app,query} = product;
+    for (const [name, callee, type, suffix] of [
+      ['forward', 'norm', 'double', ''], ['forwardf', 'normf', 'float', 'f'],
+    ]) {
+      const addr = Array.from(app.symbols.funcs).find(a => app.symbols.nameAt(a) === name);
+      const result = await query.decompile(await query.snapshot(), addr, {globalDataDisplay:true,engineOnly:true});
+      assert.equal(result.value?.wasmAccelerated, true);
+      const code = result.value.pseudocode;
+      assert.ok(code.includes('extern ' + type + ' ' + callee + '('), code);
+      assert.ok(code.includes('return ' + callee + '(3.0' + suffix + ', 4.0' + suffix + ') + 1.0' + suffix + ';'), code);
+      // The previous query populated its cache. An alternate image including
+      // the "bytes" alias must not inherit our active file's declaration.
+      for (const alternate of [{bytes}, {fileBytes:bytes}]) {
+        const lookups = [];
+        const original = app.symbols.functionPrototypeAt;
+        app.symbols.functionPrototypeAt = function(a) { lookups.push(a); return original.call(this, a); };
+        try {
+          await query.decompile(await query.snapshot(), addr, {globalDataDisplay:true,engineOnly:true,...alternate});
+          const target = Array.from(app.symbols.funcs).find(a => app.symbols.nameAt(a) === callee);
+          assert.ok(!lookups.includes(target), 'alternate bytes consulted original callee DWARF: ' + callee);
+        } finally { app.symbols.functionPrototypeAt = original; }
+      }
+    }
+  } finally {
+    await product?.close();
+    await fs.rm(dir, {recursive:true,force:true});
+  }
 });

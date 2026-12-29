@@ -238,6 +238,7 @@ struct CExpr {
   uint8_t captured_x8_lane = 0u;  // Only for a call marked kCExprFlagCapturedX8.
   uint8_t frame_step_gp_mask = 0u;  // Only for a call marked kCExprFlagFrameStep.
   uint8_t frame_step_vec_mask = 0u;  // V0..V7 overrides for a call marked kCExprFlagFrameStep.
+  bool printf_inputs_unproven = false;  // CEXPR_CALL: visible uncertainty, not an invented source signature.
   const CFuncSig* call_sig = nullptr;  // optional canonical prototype for direct CEXPR_CALL
 };
 

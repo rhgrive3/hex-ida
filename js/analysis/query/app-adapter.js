@@ -401,7 +401,7 @@ function prototypeSignatureKey(proto) {
 
 // Only pass DWARF facts for actual direct-call targets in this preview, not
 // the full debug-symbol table (or prototypes supplied as query arguments).
-function linkedDwarfCallEvidence(app, address, insns) {
+function linkedDwarfCallEvidence(app, address, insns, includeGp, includeFp) {
   if (address == null || app?.patches?.size > 0 || formatOf(app) !== 'elf' ||
       !Array.isArray(insns) || insns.length > 4096 || addressOf(insns[0]?.address) !== address) return null;
   const words = extractArm64Words(insns);
@@ -415,7 +415,8 @@ function linkedDwarfCallEvidence(app, address, insns) {
     if (!tail && (w >>> 26) !== 0b100101) continue;
     const target = address + BigInt(i + ((w << 6) >> 6)) * 4n;
     if (target <= 0n || target > 0xffffffffffffffffn || Object.hasOwn(entries, target.toString())) continue;
-    const witness = app?.symbols?.functionPrototypeAt?.(target)?.dwarfLinkedGpCall;
+    const proto = app?.symbols?.functionPrototypeAt?.(target);
+    const witness = (includeFp && proto?.dwarfLinkedScalarFpCall) || (includeGp && proto?.dwarfLinkedGpCall);
     // REG-DWARF-CALL-ABI: only the exact C pointer signature covers
     // sibling branches too. The forwarded GP preview stays BL-only.
     if (!witness || (callerOverride && witness.abi === 'int-const-char-pointer') ||
@@ -2927,6 +2928,9 @@ export function createAppAnalysisQueryAdapter(app) {
       // a DECOMPILER_QUERY_OPTION_KEYS entry: translationUnit() forwards those,
       // and its cache key must never match a display result.
       const globalDisplay = options.globalDataDisplay === true;
+      // Explicit bytes (including the short alias) can name a different ELF
+      // to the one indexed by app.symbols. Do not reuse its DWARF or cached C.
+      const externalImage = options.fileBytes != null || options.bytes != null;
       const requestedObjcSyntax = options.objcSyntax != null ? normalizeObjcSyntax(options.objcSyntax) : null;
       const address = addressOf(id) ?? result?.value?.startAddr ?? result?.value?.startAddress ?? null;
       const cachedDecompiler = result?.value?.decompiler ?? null;
@@ -2965,6 +2969,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const methodDisplay = /^[-+]\[.+ .+\]$/.test(methodName ?? '');
       if (
         cachedDecompiler
+        && !externalImage
         && !nativeOnly
         && !methodDisplay
         && (
@@ -3047,7 +3052,7 @@ export function createAppAnalysisQueryAdapter(app) {
       // A cached IMP from before a rename must not hide the new spelling.
       const unversionedNotes = displayDeclaration && app?.notes?._revCounter == null &&
         hasUserFuncNotesOverlay(app?.notes, address);
-      const decCache = app && !unversionedNotes ? (app.__hexDecompileCache ||= new Map()) : null;
+      const decCache = app && !externalImage && !unversionedNotes ? (app.__hexDecompileCache ||= new Map()) : null;
       if (cacheKey && decCache?.has(cacheKey)) {
         const cached = decCache.get(cacheKey);
         decCache.delete(cacheKey);
@@ -3055,8 +3060,9 @@ export function createAppAnalysisQueryAdapter(app) {
         return cached;
       }
       const symbolBounds = symbolBoundsForDecompile(app?.symbols);
-      const dwarfLinkedGpCalls = storageDisplay && startPatchSize === 0
-        ? linkedDwarfCallEvidence(app, address, result.value.model.instructions) : null;
+      const fpDisplay = globalDisplay && !externalImage && options.ir == null;
+      const dwarfLinkedGpCalls = (storageDisplay || fpDisplay) && startPatchSize === 0
+        ? linkedDwarfCallEvidence(app, address, result.value.model.instructions, storageDisplay, fpDisplay) : null;
       const callInputs = storageDisplay && startPatchSize === 0
         ? await linkedCallInputs(result.value.model, options.signal) : null;
       const objcDisplaySlots = globalDisplay && !startPatchSize && !options.fileBytes && !options.ir &&

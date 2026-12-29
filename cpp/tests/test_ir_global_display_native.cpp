@@ -11,6 +11,8 @@
 #include <string>
 
 #include "decompiler/ir/ir_decompile.hpp"
+#include "decompiler/ir/elf_display_printf.hpp"
+#include "decompiler/passes/arm64_ir_pipeline.hpp"
 #include "decompiler/ir/ir_global_display.hpp"
 #include "decompiler/user_context.hpp"
 #include "engine_runtime.hpp"
@@ -47,6 +49,75 @@ const CType kPtr = CType::ptr_to(CType::void_t());
 
 }  // namespace
 
+// An ELF with a checked read-only format, an actual AAPCS64 call and a
+// verified import sentinel. These tests never execute foreign code.
+static void check_printf_calls(uint8_t (&file)[512]) {
+  using P = ElfDisplayPrintf;
+  P::Format fmt{};
+  assert(P::parse("%% %-.2f %03d %u %c %s", fmt) && fmt.count == 5);
+  assert(fmt.args[0] == P::Arg::F64 && fmt.args[1] == P::Arg::I32 && fmt.args[2] == P::Arg::U32 &&
+         fmt.args[3] == P::Arg::I32 && fmt.args[4] == P::Arg::CharPtr);
+  for (auto unsupported : {"", "%", "%n", "%lld", "%hhu", "%3$g", "%#.*f", "%p", "%Lf",
+                           "%d%d%d%d%d%d%d%d", "%g%g%g%g%g%g%g%g%g"}) {
+    assert(!P::parse(unsupported, fmt));
+  }
+  assert(P::parse("traces: %%", fmt) && fmt.count == 0);
+  uint32_t words[] = {
+    0xa9bf7bfd, 0x910003fd, 0x1e6e1000, 0xf0ffffe0, 0x91002000,
+    0x528000e1, 0x940003fa, 0xa8c17bfd, 0xd65f03c0
+  }; // At 0x2000: FMOV D0,#1.0; ADRP X0,0x1000; ADD X0,X0,#8; MOV W1,#7; BL 0x3000.
+  const auto run = [&](const char* format, bool strict, std::string& text, unsigned& loss,
+                       const uint32_t* code, uint32_t count) {
+    std::memset(file + 392, 0, 40);
+    std::memcpy(file + 392, format, std::strlen(format));
+    static hex::decompiler::UserDecompileContext ctx{};
+    ctx.reset();
+    assert(ctx.add_name(0x3000u, "printf", 6) == HEX_OK);
+    assert(ctx.add_call_proto(0x3000u, 0, 9, 6, nullptr, 0) == HEX_OK);
+    assert(ctx.add_name(0x3010u, "puts", 4) == HEX_OK);
+    assert(ctx.add_call_proto(0x3010u, 0, 9, 6, nullptr, 0) == HEX_OK);
+    hex::Arena sa, oa;
+    sa.init_fixed(g_scratch, sizeof(g_scratch)); oa.init_fixed(g_out, sizeof(g_out));
+    hex::decompiler::DecompSession session{};
+    session.uctx = &ctx; session.scratch = &sa; session.emit = &oa;
+    session.display_elf = {file, sizeof(file)};
+    session.emit_flags = HEX_EMIT_FLAG_SOLE_RENDERER | HEX_EMIT_FLAG_FOLD_GLOBALS |
+                         (strict ? HEX_EMIT_FLAG_RECOMPILE_C : 0u);
+    auto status = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(session, code, count, 0x2000, "demo", 4);
+    text.assign(session.result.text ? session.result.text : "", session.result.text_len);
+    loss = session.result.loss_flags;
+    return status;
+  };
+  std::string code;
+  unsigned loss = 0;
+  for (bool strict : {false, true}) {
+    assert(run("%g %d", strict, code, loss, words, 9) == HEX_OK && has(code, "1.0, 7)") && !loss);
+    assert(run("%d %g", strict, code, loss, words, 9) == HEX_OK && has(code, "7, 1.0)") && !loss);
+  }
+  const uint32_t computes_fp[] = {
+    0xa9bf7bfd, 0x910003fd, 0x1e611001, 0xf0ffffe0, 0x91002000,
+    0x11001401, 0x52800542, 0x1e612800, 0x940003f8, 0xa8c17bfd, 0xd65f03c0
+  }; // D1 = 3.0; W1 = W0 + 5; W2 = 42; D0 = D0 + D1; BL printf.
+  for (bool strict : {false, true}) {
+    assert(run("%% %g %d %%%% %d", strict, code, loss, computes_fp, 11) == HEX_OK && !loss);
+    assert(has(code, " + 3.0, ") && has(code, ", 42)") && lacks(code, ", 42, "));
+  }
+  const uint32_t independent_effect[] = {
+    0xa9bf7bfd, 0x910003fd, 0x94000402, 0x2a0003e1, 0xf0ffffe0,
+    0x91002000, 0x940003fa, 0xa8c17bfd, 0xd65f03c0
+  }; // BL puts; MOV W1,W0; load format; BL printf.
+  assert(run("trace: marker", false, code, loss, independent_effect, 9) == HEX_OK &&
+         (loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
+  assert(has(code, "puts((const char*)a1)") && has(code, "variadic arguments not fully verified"));
+  assert(run("trace: marker", true, code, loss, independent_effect, 9) != HEX_OK);
+  // Unknown format pointer X0, only W1 explicitly prepared: X/V live-ins
+  // could also be forwarded. Preserve existing values, never assert arity.
+  words[2] = words[3] = words[4] = 0xd503201fu;
+  assert(run("%g %d", false, code, loss, words, 9) == HEX_OK && (loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
+  assert(has(code, "variadic arguments not fully verified"));
+  assert(run("%g %d", true, code, loss, words, 9) != HEX_OK);
+}
+
 // REG-ELF-DISPLAY-STRINGS: an address used as both a direct operand
 // and a load must retain its identity for the latter. In particular a
 // narrow cast, a byte copy or a local named unk_1050 is not a string.
@@ -63,6 +134,8 @@ static void check_display_literals() {
   put(196, 3, 4); put(216, 320); put(224, 32);
   put(256, 1, 4); put(260, 1, 4); put(264, 2); put(272, 0x1000); put(280, 384); put(288, 128);
   std::memcpy(file + 321, ".rodata", 8);
+  check_printf_calls(file);
+  std::memset(file + 392, 0, 40);
   std::memcpy(file + 392, "attack at dawn", 15);
   std::memcpy(file + 464, "shadowed", 9);
   hex::Arena arena;
