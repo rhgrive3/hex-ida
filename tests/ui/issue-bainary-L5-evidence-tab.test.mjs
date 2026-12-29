@@ -6,6 +6,13 @@ import { SymbolIndex } from '../../js/symbols.js';
 import { App } from '../../js/app.js';
 import { getCanonicalCounts } from '../../js/ui/canonical-counts.js';
 import { NodeBackend } from '../harness.mjs';
+import { MemoryByteSource } from '../../js/binary/source.js';
+import { parseMachOSource } from '../../js/binary/macho-source-cache.js';
+import { SparseByteBuffer } from '../../js/binary/source-reader.js';
+import { parseMachO } from '../../js/binary/macho.js';
+import { analysisFromBinaryImage, machoSymbolTruth } from '../../js/platform/analysis-result.js';
+import { augmentAnalysisResultWithChainedImports } from '../../js/chained.js';
+import { mergeMachOAnalysisResults } from '../../js/macho-analysis-merge.js';
 
 class MiniClassList {
   constructor(el) { this.el = el; this.set = new Set(); }
@@ -908,7 +915,7 @@ test('REG-RESULT-GENERATION missing or malformed symbol transport cannot establi
 // REG-RESULT-SYMTAB (#8835): one LC_SYMTAB in a thin arm64 Mach-O.
 // The malformed table starts at EOF and claims a 16-byte nlist_64.
 // The control has zero entries with both table offsets inside the slice.
-async function readMachOSymbols(outOfRange, capStarts = false) {
+function machOSymbolBytes(outOfRange, capStarts) {
   const bytes = new Uint8Array(256);
   const view = new DataView(bytes.buffer);
   const header = [0xfeedfacf, 0x0100000c, 0, 2, capStarts ? 3 : 1, capStarts ? 112 : 24, 0, 0];
@@ -924,10 +931,25 @@ async function readMachOSymbols(outOfRange, capStarts = false) {
     view.setBigUint64(104, BigInt(bytes.length), true);
     [0x26, 16, bytes.length, 2].forEach((word, i) => view.setUint32(128 + i * 4, word, true));
   }
+  return bytes;
+}
+
+async function readMachOSymbols(outOfRange, capStarts) {
+  const bytes = machOSymbolBytes(outOfRange, capStarts);
   const backend = new NodeBackend();
-  const info = await backend.open(new File([bytes], 'symbol-table.macho'));
+  const file = new File([bytes], 'symbol-table.macho');
+  const info = await backend.open(file);
   assert.equal(info.slices[0].info.symtab.valid, !outOfRange);
-  const result = await backend.analyze(0);
+  // Exercise the same legacy + platform merge as Backend's hybrid Mach-O path.
+  const legacy = await augmentAnalysisResultWithChainedImports(file, 0, await backend.analyze(0));
+  const image = await parseMachOSource(new MemoryByteSource(bytes));
+  if (capStarts) {
+    assert.equal(image.metadata.functionStarts.complete, false);
+    assert.equal(image.metadata.machoMetadata.complete, false, 'retain #3765 aggregate coverage');
+    assert.ok(image.metadata.machoMetadata.reasons.includes('function-starts-invalid-payload'));
+  }
+  const normalized = analysisFromBinaryImage(image);
+  const result = mergeMachOAnalysisResults(legacy, normalized);
   assert.equal(result.capped, outOfRange || capStarts);
   assert.equal(result.functionDiscovery.capped, capStarts);
   assert.equal(result.symbolsCapped, outOfRange);
@@ -951,6 +973,7 @@ for (const [locale, unknown] of [['en', 'Unknown'], ['ja', '不明']]) {
         await app.analysisResumeReady;
         assert.equal(await app.analysisBaseSymbolsReady, true);
         assert.equal(app.symbolTableLoaded, !outOfRange);
+        assert.equal(result.symbolTruth.complete, !outOfRange);
         assert.equal(app.symbols.functionDiscovery.capped, capStarts);
         assert.equal(app.symbols.capped, outOfRange);
         const certainty = outOfRange ? 'unknown' : 'confirmed';
@@ -966,6 +989,32 @@ for (const [locale, unknown] of [['en', 'Unknown'], ['ja', '不明']]) {
     });
   }
 }
+
+test('REG-RESULT-SYMTAB a source cache miss confined to function starts preserves symbol coverage', () => {
+  const bytes = machOSymbolBytes(false, true);
+  // The two function-start bytes are in bounds but absent from the cache.
+  const sparse = new SparseByteBuffer(bytes.length + 2);
+  sparse.add(0n, bytes);
+  const image = parseMachO(sparse, { cacheBudgetExhausted:true });
+  assert.equal(image.metadata.functionStarts.complete, false);
+  assert.equal(image.metadata.functionStarts.partialReason, 'source-cache-budget');
+  assert.equal(machoSymbolTruth(image).complete, true);
+  assert.equal(image.metadata.machoMetadata.complete, false);
+});
+
+test('REG-RESULT-SYMTAB partial function starts never mask incomplete normalized symbols or dyld metadata', () => {
+  const image = parseMachO(machOSymbolBytes(false, true));
+  const { metadata } = image;
+  const truth = updates => machoSymbolTruth({ format:'macho', metadata:{ ...metadata, ...updates } });
+  assert.equal(truth({}).complete, true);
+  assert.equal(truth({ loadCommands:0 }).complete, false);
+  assert.equal(truth({ exportTrie:{ complete:false } }).complete, false);
+  assert.equal(truth({ chainedFixups:{ complete:true, importsComplete:false } }).complete, false);
+  assert.equal(truth({ dyldBindings:{ lazy:{ complete:false } } }).complete, false);
+  assert.equal(truth({ machoMetadata:{ complete:false, reasons:['budget:function-start-record:records'] } }).complete, false);
+  const damaged = parseMachO(machOSymbolBytes(true, true));
+  assert.ok(machoSymbolTruth(damaged).reasons.includes('metadata-budget:symbol-table-truncated'));
+});
 
 test('REG-RESULT-SYMTAB incomplete symbol metadata cannot establish zero even when transport succeeded', async () => {
   const { app } = sliceFixture('en');
