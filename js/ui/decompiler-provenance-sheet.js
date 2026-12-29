@@ -1,5 +1,6 @@
 import { Sheet, copyText } from '../ui.js';
 import { pick } from '../i18n.js';
+import { onResultSourceChange, unknownResult } from './unknown-result-display.js';
 import { h, uiButton } from './primitives.js';
 import { createDecompilerProvenanceView } from './decompiler-provenance.js';
 
@@ -8,9 +9,10 @@ import { createDecompilerProvenanceView } from './decompiler-provenance.js';
  */
 export async function showDecompilerProvenanceSheet(app, address, { SheetClass = Sheet } = {}) {
   const controller = new AbortController();
+  let unsubscribe;
   const sheet = new SheetClass(
     pick('疑似Cと命令の対応', 'Pseudocode and instruction provenance'),
-    { size:'full', onClose:() => controller.abort('provenance-sheet-closed') },
+    { size:'full', onClose:() => { unsubscribe?.(); controller.abort('provenance-sheet-closed'); } },
   );
   // The shared component also works in a legacy shell without a product router.
   sheet.body.classList.add('product-ui-ready');
@@ -20,6 +22,15 @@ export async function showDecompilerProvenanceSheet(app, address, { SheetClass =
   ));
   status.setAttribute('role', 'status');
   sheet.body.append(status);
+  const unavailable = (message) => {
+    status.setAttribute('data-certainty', 'unknown');
+    status.textContent = unknownResult() + ' · ' + message;
+  };
+  unsubscribe = onResultSourceChange(app, () => {
+    controller.abort('provenance-source-changed');
+    unavailable(pick('ファイルが変わりました。関数を選び直してください。', 'File changed. Select a function again.'));
+    sheet.body.replaceChildren(status);
+  });
   const api = app?.analysisQueries;
   const backend = app?.backend;
   const generation = backend?.gen;
@@ -28,10 +39,10 @@ export async function showDecompilerProvenanceSheet(app, address, { SheetClass =
     && app?.analysisQueries === api && app?.backend === backend
     && backend?.gen === generation && app?.store?.get('sliceIndex') === slice;
   if (typeof api?.snapshot !== 'function' || typeof api?.decompile !== 'function') {
-    status.textContent = pick(
+    unavailable(pick(
       '解析クエリが利用できないため、対応表を表示できません。',
       'Analysis queries are unavailable; provenance map cannot be displayed.',
-    );
+    ));
     return sheet;
   }
   try {
@@ -39,7 +50,7 @@ export async function showDecompilerProvenanceSheet(app, address, { SheetClass =
       let onAbort = null;
       try {
         await Promise.race([
-          Promise.resolve(app.analysisBaseSymbolsReady).catch(() => {}),
+          Promise.resolve(app.analysisBaseSymbolsReady),
           new Promise((resolve) => {
             if (controller.signal.aborted) { resolve(); return; }
             onAbort = resolve;
@@ -56,10 +67,10 @@ export async function showDecompilerProvenanceSheet(app, address, { SheetClass =
     const query = await api.decompile(snapshot, address, { signal:controller.signal, globalDataDisplay:true });
     if (!isCurrent()) return sheet;
     if (query?.completeness === 'unsupported' || query?.value == null) {
-      status.textContent = pick(
+      unavailable(pick(
         'この解析結果には表示できる疑似コードがありません。',
         'No pseudocode is available for this analysis result.',
-      );
+      ));
       return sheet;
     }
     let stringAt = null;
@@ -92,10 +103,10 @@ export async function showDecompilerProvenanceSheet(app, address, { SheetClass =
     sheet.body.replaceChildren(toolbar, view.root);
   } catch (error) {
     if (isCurrent()) {
-      status.textContent = pick(
+      unavailable(pick(
         `対応表を取得できませんでした: ${error?.message ?? String(error)}`,
         `Could not load provenance map: ${error?.message ?? String(error)}`,
-      );
+      ));
     }
   }
   return sheet;

@@ -25,7 +25,7 @@ class MiniNode {
     this.childNodes = [];
     this.attrs = new Map();
     this.dataset = {};
-    this.style = { setProperty() {} };
+    this.style = { setProperty() {}, removeProperty() {} };
     this.classList = new MiniClassList(this);
     this.listeners = new Map();
     this.hidden = false;
@@ -428,4 +428,160 @@ test('Evidence retries a stale snapshot and displays newly arrived name and anal
   assert.match(panel.textContent, /New call evidence/);
   assert.doesNotMatch(panel.textContent, /Obsolete result/);
   view.dispose();
+});
+
+import { renderProductResultsRoute } from '../../js/ui/product-results.js';
+import { createAnalysisSnapshot } from '../../js/analysis/query/snapshot.js';
+import { lang, setLang } from '../../js/i18n.js';
+import { Store } from '../../js/state.js';
+
+const rendered = () => new Promise(resolve => setImmediate(resolve));
+
+function showEvidence(app) {
+  const router = { onRoute() {}, navigate() {} };
+  installCanonicalProductEvidence(app, { router });
+  return router.onRoute({ route: { id:'function' }, params:{ address:'4096', tab:'evidence' } });
+}
+
+for (const [locale, unknown] of [['en', 'Unknown'], ['ja', '不明']]) {
+  test('REG-RESULT-GAPS preserves partial evidence and distinguishes missing hops from zero ' + locale, async () => {
+    setupDom(locale);
+    const app = {
+      store: { get: key => key === 'fileInfo' ? {} : null },
+      analysisQueries: {
+        snapshot: async () => ({ snapshotId:'a' }),
+        evidence: async (_, query, page) => page.offset === 0
+          ? { value:[{ title:'Function boundary', address:' ', verdict:'unverified' }], completeness:'partial', page:{ next:1 } }
+          : { value:[{ title:'Zero', address:0n, verdict:'confirmed' }], completeness:'complete', page:{ next:null } },
+      },
+      pinpointEvidence: new Map([['4096', { reasons:[{ kind:'store' }, { kind:'store', hop:0 }] }]]),
+    };
+    const view = showEvidence(app);
+    await rendered();
+    const rows = view.root.querySelectorAll('.ui-list-row');
+    assert.ok(view.root.querySelector('.ui-partial-note')?.textContent.includes(unknown));
+    assert.ok(rows[0].textContent.includes(unknown));
+    assert.doesNotMatch(rows[0].textContent, /0x0/);
+    assert.equal(rows[0].querySelector('.evidence-badge').dataset.certainty, 'unknown');
+    assert.equal(rows[1].querySelector('.evidence-badge').dataset.certainty, 'confirmed');
+    assert.match(rows[1].textContent, /0x0/);
+    assert.doesNotMatch(rows[2].textContent, /hop 0/);
+    assert.ok(rows[2].textContent.includes(unknown));
+    assert.match(rows[3].textContent, /hop 0/);
+    view.dispose();
+  });
+
+  test('REG-RESULT-GAPS avoids empty negatives and synthetic confidence in finding details ' + locale, async t => {
+    setupDom(locale);
+    const previous = lang();
+    t.after(() => setLang(previous));
+    setLang(locale);
+    const snapshot = createAnalysisSnapshot({ binaryId:'results', analysisEpoch:1 });
+    const report = { truncated:true, findings:[] };
+    const app = { analysisQueries:{ snapshot:async () => snapshot }, autoReport:{ report } };
+    const open = id => renderProductResultsRoute(app, {}, { route:{ id:id ? 'finding' : 'results' }, params:{ id } });
+    for (const id of [null, 'missing']) {
+      const view = open(id);
+      await rendered();
+      assert.ok(view.root.textContent.includes(unknown));
+      assert.doesNotMatch(view.root.textContent, /No analysis results yet|Finding not found|まだ解析結果がありません|結果が見つかりません/);
+      view.dispose();
+    }
+    report.structuralLeads = [{ structuralOnly:true, addr:10n, reasons:[] }];
+    report.findings.push({ id:'real', verdict:'confirmed', confidence:0, addr:0n });
+    const lead = open('structure-0'), real = open('real');
+    await rendered();
+    assert.equal(lead.root.querySelector('.evidence-badge').dataset.certainty, 'unknown');
+    assert.ok(lead.root.querySelector('.ui-list-row-meta').textContent.includes(unknown));
+    assert.doesNotMatch(lead.root.textContent, /0\.00/);
+    assert.equal(real.root.querySelector('.evidence-badge').dataset.certainty, 'confirmed');
+    assert.match(real.root.textContent, /0\.00/);
+    lead.dispose();
+    real.dispose();
+  });
+}
+
+test('REG-RESULT-SWITCH a stale second page clears earlier claims and saved length', async () => {
+  setupDom('en');
+  let snapshot = createAnalysisSnapshot({ binaryId:'a' });
+  const app = {
+    analysisQueries:{ snapshot: async () => snapshot },
+    autoReport:{ report:{ findings:Array.from({ length:81 }, (_, i) => ({ title:'old binary ' + i })) } },
+  };
+  const view = renderProductResultsRoute(app, {}, { route:{ id:'results' } });
+  await rendered();
+  assert.match(view.root.textContent, /old binary/);
+  snapshot = createAnalysisSnapshot({ binaryId:'b' });
+  view.root.querySelector('.ui-secondary-action').click();
+  await rendered();
+  assert.doesNotMatch(view.root.textContent, /old binary/);
+  assert.equal(view.getState().loaded, 0);
+  assert.ok(view.root.querySelector('.ui-error-state'));
+  view.dispose();
+});
+
+test('REG-RESULT-SWITCH file changes invalidate mounted and pending Evidence views', async () => {
+  setupDom('en');
+  for (const pending of [true, false]) {
+    const store = new Store();
+    store.set({ fileInfo:{ name:'a' } });
+    const { promise, resolve } = Promise.withResolvers();
+    const app = { store, analysisQueries:{ snapshot:async () => ({}), evidence:() => promise } };
+    const view = showEvidence(app);
+    await rendered();
+    if (pending) store.set({ fileInfo:{ name:'b' } });
+    resolve({ value:[{ title:'previous file' }], completeness:'complete', page:{ next:null } });
+    await rendered();
+    if (!pending) {
+      assert.match(view.root.textContent, /previous file/);
+      store.set({ sliceIndex:1 });
+    }
+    assert.doesNotMatch(view.root.textContent, /previous file/);
+    assert.match(view.root.textContent, /Unknown/);
+    view.dispose();
+    assert.equal(store.listeners.size, 0);
+  }
+});
+
+test('REG-RESULT-GAPS indirect assembly calls keep operands and never link blanks to 0x0', async t => {
+  const { createAssemblyPane } = await import('../../js/ui/assembly-pane.js');
+  const prior = globalThis.ResizeObserver;
+  t.after(() => {
+    if (prior === undefined) delete globalThis.ResizeObserver;
+    else globalThis.ResizeObserver = prior;
+  });
+  for (const [locale, unknown] of [['en','Unknown'], ['ja','不明']]) {
+    const { doc } = setupDom(locale);
+    doc.createDocumentFragment = () => doc.createElement('fragment');
+    let load;
+    globalThis.ResizeObserver = class {
+      constructor(fn) { this.fn = fn; }
+      observe(node) { if (node.classList.contains('ui-asm-pane')) load = this.fn; }
+      disconnect() {}
+    };
+    const targets = [];
+    const pane = createAssemblyPane({
+      text:(j, e) => locale === 'ja' ? j : e,
+      load:async () => [
+        { address:' ', mnemonic:'bad' },
+        { address:4n, mnemonic:'blr', operands:'x8', isCall:true, callTarget:' ' },
+        { address:8n, mnemonic:'bl', operands:'0', isCall:true, callTarget:0n },
+        { address:12n, mnemonic:'ret' },
+      ],
+      nameAt:() => null, onOpenTarget:address => targets.push(address),
+      onClose() {}, onOpenCode() {}, onSelect() {},
+    });
+    pane.root.offsetWidth = 500;
+    load();
+    await rendered();
+    const rows = pane.root.querySelectorAll('.ui-asm-row');
+    assert.equal(rows.length, 3);
+    assert.ok(rows[0].textContent.includes(unknown));
+    assert.match(rows[0].textContent, /x8/);
+    assert.equal(rows[0].querySelector('.asm-target'), null);
+    rows[1].querySelector('.asm-target').click();
+    assert.deepEqual(targets, [0n]);
+    assert.ok(!rows[2].textContent.includes(unknown));
+    pane.destroy();
+  }
 });

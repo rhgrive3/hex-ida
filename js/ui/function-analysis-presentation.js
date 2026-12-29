@@ -1,3 +1,4 @@
+import { decompilerUncertainty, incompleteResult, resultAddress as normalizeAddressBigInt, unknownResult, verdictCertainty } from './unknown-result-display.js';
 import { pick } from '../i18n.js';
 import { functionStory, patchImpactPreview } from '../narrate.js';
 import { shortName } from '../rtti.js';
@@ -59,6 +60,36 @@ function resolveFunctionVaFromResult(rawResult, args) {
   return firstArg;
 }
 
+// REG-RESULT-CARD (tests/ui/issue-bainary-L5-overview-status.test.mjs):
+// Pseudocode may contain a default int. Only a structured prototype supplies
+// individual types. Never parse a Swift, ObjC or C++ display name as C.
+function technicalDisplay(result, model, start, partial) {
+  const prototype = model?.functionPrototype ?? result?.functionPrototype;
+  const uncertainty = decompilerUncertainty(result?.decompiler);
+  const unknown = { text:unknownResult(), certainty:'unknown' };
+  const field = (value, confirmed = false) => {
+    if (typeof value !== 'string' || /^(?:|unknown|auto|unresolved|[?—])$/i.test(value.trim())) return unknown;
+    return { text:value.trim(), certainty:confirmed ? 'confirmed' : 'inferred' };
+  };
+  const confirmed = prototype?.confirmed === true;
+  const args = prototype?.params ?? prototype?.parameters;
+  const returnType = uncertainty.uncertainReturn ? unknown
+    : field(prototype?.returnsValue === false ? 'void' : prototype?.returnType, confirmed);
+  const parameters = Array.isArray(args)
+    ? args.map(arg => field(typeof arg === 'string' ? arg : arg?.type, confirmed && arg?.confirmed !== false))
+    : null;
+  const end = normalizeAddressBigInt(model?.endAddress);
+  const validRange = !partial && start != null && end != null && end > start && model?.complete !== false;
+  return {
+    signature: uncertainty.uncertainReturn || uncertainty.fallback || parameters?.some(arg => arg.certainty === 'unknown') ? unknown
+      : field(result?.decompiler?.signature),
+    returnType,
+    arguments: parameters ?? unknown,
+    boundary:validRange ? field('0x' + start.toString(16) + '–0x' + end.toString(16), model?.boundary?.confirmed === true) : unknown,
+    decompiler: uncertainty.message || (result?.decompiler ? pick('推定', 'Inferred') : unknownResult()),
+  };
+}
+
 /**
  * 初心者向けの関数サマリーカードを構築する。
  * C やアセンブリの前提知識なしで読める日本語見出し・概要・書き換え影響プレビューを先頭に置き、
@@ -89,7 +120,12 @@ export function buildBeginnerFunctionCard(result, name = null, opts = {}) {
 
   let headline;
   const whatItDoes = [];
-  if (hasSemantic) {
+  const partial = incompleteResult(result) || incompleteResult(model) || incompleteResult(result?.decompiler);
+  const unknownPurpose = !insts.length || partial;
+  if (unknownPurpose) {
+    headline = pick('この関数の役割は不明です。', 'Function role: Unknown.');
+    whatItDoes.push(pick('解析が不完全なため、目的は不明です。', 'Purpose: Unknown. Analysis is incomplete.'));
+  } else if (hasSemantic) {
     const story = functionStory(model, displayName);
     headline = story.headline;
     if (Array.isArray(story.purpose) && story.purpose.length) {
@@ -120,7 +156,8 @@ export function buildBeginnerFunctionCard(result, name = null, opts = {}) {
     }
   }
 
-  const patchImpact = patchImpactPreview(detectPrimaryImpactKind(model, cfg));
+  if (!unknownPurpose) headline = pick('推定：', 'Inferred: ') + headline;
+  const patchImpact = unknownPurpose ? unknownResult() : patchImpactPreview(detectPrimaryImpactKind(model, cfg));
   const startBig = normalizeAddressBigInt(model?.startAddress);
   const startHex = startBig != null
     ? '0x' + startBig.toString(16).toUpperCase()
@@ -134,8 +171,10 @@ export function buildBeginnerFunctionCard(result, name = null, opts = {}) {
       architectureId: result?.architectureId ?? model?.__canonicalArchitectureId ?? null,
       abiId: result?.abiId ?? null,
       startAddress: startHex,
-      instructionCount: insts.length,
-      blockCount: blocks.length,
+      certainty: unknownPurpose ? 'unknown' : 'inferred',
+      display: technicalDisplay(result, model, startBig, partial),
+      instructionCount: Array.isArray(model?.instructions) ? insts.length : null,
+      blockCount: Array.isArray(model?.basicBlocks) || Array.isArray(model?.blocks) ? blocks.length : null,
       signature: result?.decompiler?.signature ?? null,
     }),
   };
@@ -254,7 +293,18 @@ export function installFunctionAnalysisPresentation(app) {
   const original = app?.analyzeFunctionAt;
   if (typeof original !== 'function' || original[UI_PRESENTATION_ROUTE]) return original;
   const routed = async function canonicalUiAnalyzeFunctionAt(...args) {
+    // REG-RESULT-SWITCH (tests/ui/issue-bainary-L5-overview-status.test.mjs):
+    // a reused address must never pair the old model with the new file's
+    // enrichment or queue a post-analysis update on the new binary.
+    const backend = this?.backend;
+    const generation = backend?.gen;
+    const slice = this?.store?.get?.('sliceIndex');
     const rawResult = await original.apply(this, args);
+    if (this?.backend !== backend || backend?.gen !== generation || this?.store?.get?.('sliceIndex') !== slice) {
+      const error = new Error('analysis-product-snapshot-stale');
+      error.name = 'AnalysisSnapshotStaleError';
+      throw error;
+    }
     const funcVa = resolveFunctionVaFromResult(rawResult, args);
     let v6Enrichment = null;
     if (rawResult && typeof rawResult === 'object' && funcVa != null) {
@@ -306,8 +356,10 @@ const GOAL_SYNONYMS = [
 const VERDICT_LABELS = Object.freeze({
   confirmed: ['確認済み', 'Confirmed'],
   likely: ['可能性が高い', 'Likely'],
-  ambiguous: ['候補あり', 'Ambiguous'],
-  none: ['未確認', 'Unverified'],
+  ambiguous: ['候補あり・判定不明', 'Ambiguous · Unknown'],
+  none: ['未確認・不明', 'Unverified · Unknown'],
+  contradicted: ['矛盾あり', 'Contradicted'],
+  supported: ['裏付けあり', 'Supported'],
 });
 
 const STOP_KEYWORDS = new Set([
@@ -329,25 +381,6 @@ function normalizeOffsetNumber(value) {
     if (/^\d+$/.test(trimmed)) {
       const parsed = Number.parseInt(trimmed, 10);
       return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
-    }
-  }
-  return null;
-}
-
-function normalizeAddressBigInt(value) {
-  if (value == null || value === '') return null;
-  if (typeof value === 'bigint') return value >= 0n ? value : null;
-  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (!trimmed) return null;
-    if (/^0x[0-9a-f]+$/i.test(trimmed) || /^\d+$/.test(trimmed)) {
-      try {
-        const bi = BigInt(trimmed);
-        return bi >= 0n ? bi : null;
-      } catch {
-        return null;
-      }
     }
   }
   return null;
@@ -533,10 +566,9 @@ function extractGoalKeywords(goal) {
 
 // REG-UI-VERDICT: opening the same candidate must not strengthen Likely.
 export function verdictDisplayLabel(verdict) {
-  if (!verdict) return null;
-  const key = String(verdict).toLowerCase();
+  const key = typeof verdict === 'string' ? verdict.toLowerCase() : '';
   const entry = Object.hasOwn(VERDICT_LABELS, key) ? VERDICT_LABELS[key] : null;
-  return entry ? pick(entry[0], entry[1]) : String(verdict);
+  return entry ? pick(entry[0], entry[1]) : unknownResult();
 }
 
 function inferBytesFromRegOrMnemonic(mnemonic, reg) {
@@ -1047,8 +1079,10 @@ export function buildGoalCandidateSummary({
   const matchedStrings = collectMatchedStrings({ candidate, pinpoint: scopedPinpoint, pseudocode, disasm, goalKeywords });
   const matchedSymbols = collectMatchedSymbols({ candidate, pinpoint: scopedPinpoint, pseudocode, goalKeywords });
 
-  const verdict = scopedPinpoint?.verdict ? String(scopedPinpoint.verdict).toLowerCase() : null;
-  const verdictLabel = verdictDisplayLabel(verdict);
+  const verdict = typeof scopedPinpoint?.verdict === 'string' ? scopedPinpoint.verdict.toLowerCase() : null;
+  // Keep an unrelated pinpoint out of this function's banner entirely.
+  const verdictLabel = scopedPinpoint ? verdictDisplayLabel(verdict) : null;
+  const certainty = verdictCertainty(verdict);
 
   const hasAnySignal = Boolean(
     goalText
@@ -1108,7 +1142,7 @@ export function buildGoalCandidateSummary({
       : pick(`${firstSym} に関わる関数です。`, `Involves ${firstSym}.`);
   } else if (verdictLabel) {
     headline = goalText
-      ? pick(`「${goalText}」の候補として特定された関数です（${verdictLabel}）。`, `Identified candidate for "${goalText}" (${verdictLabel}).`)
+      ? pick(`「${goalText}」の候補です（${verdictLabel}）。`, `Candidate for "${goalText}" (${verdictLabel}).`)
       : pick(`特定判定: ${verdictLabel} の候補関数です。`, `Candidate function (${verdictLabel}).`);
   } else {
     headline = pick(
@@ -1119,6 +1153,7 @@ export function buildGoalCandidateSummary({
 
   return {
     hasContext: true,
+    certainty,
     goalLabel: goalText,
     headline,
     evidence,
