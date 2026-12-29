@@ -1,3 +1,4 @@
+import { createProgramScanBudget } from '../core/budgets/region-scan.js';
 import { engineRequired, requestUsesEngine } from '../core/hex-engine-bridge.js';
 import { isStringCandidate } from '../binary/region-lookup.js';
 import { globalReferenceBatches, scanOrderOps, referenceWindow } from './auto-structure-wasm.js';
@@ -274,10 +275,6 @@ function executableRegions(app) {
   return Array.from(source || []).filter((region) => {
     try { return region?.exec === true && BigInt(region.size ?? 0) > 0n; } catch { return false; }
   });
-}
-function splitLimit(remaining, size, remainingBytes) {
-  if (!(remaining > 0) || remainingBytes <= 0n) return 0;
-  return Math.max(1, Math.min(remaining, Number((BigInt(remaining) * size + remainingBytes - 1n) / remainingBytes)));
 }
 function standardDataSection(section) {
   if (typeof section !== 'string') return false;
@@ -670,8 +667,7 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
     const scans = [], failures = [];
     const counts = new Map();
     let scannedRefs = 0;
-    let calls = PROGRAM_MERGE_LIMITS.calls, refs = PROGRAM_MERGE_LIMITS.refs, kinds = PROGRAM_MERGE_LIMITS.kindWords;
-    let remainingBytes = regions.reduce((sum, region) => sum + BigInt(region.size), 0n);
+    const scanBudget = createProgramScanBudget(regions, PROGRAM_MERGE_LIMITS);
     for (let index = 0; index < regions.length; index++) {
       if (backgroundApp) await waitForInteractive(app, controller.signal);
       throwIfAborted(controller.signal);
@@ -689,9 +685,7 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
       }, {
         architecture,
         ...(initialOptions.autoWasm ? { autoWasm:true } : {}),
-        callLimit:splitLimit(calls, size, remainingBytes),
-        refLimit:splitLimit(refs, size, remainingBytes),
-        kindLimit:splitLimit(kinds, size, remainingBytes),
+        ...scanBudget.nextRegion(size),
         analysisPriority:String(entry.producerOptions.priority || 'user-visible'),
       });
       try {
@@ -701,9 +695,7 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
           if (backgroundApp) await waitForInteractive(app, controller.signal);
           scans.push(scan);
           scannedRefs += await accumulateGlobalRefs(counts, scan, ranges, { signal:controller.signal, autoWasm:initialOptions.autoWasm, backgroundApp });
-          calls = Math.max(0, calls - Number(scan.callCount ?? scan.callFrom?.length ?? 0));
-          refs = Math.max(0, refs - Number(scan.refCount ?? scan.refFrom?.length ?? 0));
-          kinds = Math.max(0, kinds - Number(scan.kindsCovered ?? scan.kinds?.length ?? 0));
+          scanBudget.consume(scan);
         } else failures.push(`${region.id}:program-scan-cancelled`);
       } catch (error) {
         if (controller.signal.aborted || error?.code === 'AUTO_WASM_REQUIRED') throw error;
@@ -711,7 +703,6 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
       } finally {
         scanProgressOpen = false;
       }
-      remainingBytes -= size;
     }
     if (backgroundApp) await waitForInteractive(app, controller.signal);
     if (partialDiscovery || app.symbols?.functionStartsComplete !== true) failures.push('function-discovery-incomplete');

@@ -1,3 +1,4 @@
+import { splitLimit } from '../core/budgets/region-scan.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { requestUsesEngine } from '../core/hex-engine-bridge.js';
 import { runDiffInWorker } from './runtime.js';
@@ -85,10 +86,6 @@ function executableRegions(regions) {
   return Array.from(regions || []).filter((region) => {
     try { return region?.exec === true && BigInt(region.size ?? 0) > 0n && !region.zerofill; } catch { return false; }
   }).sort((a, b) => BigInt(a.vmAddr) < BigInt(b.vmAddr) ? -1 : BigInt(a.vmAddr) > BigInt(b.vmAddr) ? 1 : 0);
-}
-function splitLimit(remaining, size, remainingBytes) {
-  if (!(remaining > 0) || remainingBytes <= 0n) return 0;
-  return Math.max(1, Math.min(remaining, Number((BigInt(remaining) * size + remainingBytes - 1n) / remainingBytes)));
 }
 async function discoverBaselineFunctions(baseline, { signal = null, onProgress = null, autoWasm = false } = {}) {
   const symbols = baseline?.symbols;
