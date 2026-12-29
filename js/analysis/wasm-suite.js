@@ -1585,7 +1585,7 @@ export function* wasmStructuralSteps(opts = {}) {
     try {
       yield;
       const conditionFlows = o.autoWasm && out.cxxRtti?.byFunction?.size
-        ? yield* conditionFlowSteps(normalizedFns, o.codeBytes, xrefTextVa, arch, objcSwiftImg?.sections) : null;
+        ? yield* conditionFlowSteps(normalizedFns, o.codeBytes, xrefTextVa, arch, objcSwiftImg?.sections, out.cxxRtti) : null;
       const names = yield* buildSemanticNamesSteps({
         conditionFlows,
         autoWasm: o.autoWasm, autoTree: o.autoTree,
