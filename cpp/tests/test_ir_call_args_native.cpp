@@ -1889,7 +1889,417 @@ static void test_display_narrowed_unprototyped_wide_simd_arg() {
   CHECK(rec.validate.annotated_arg_count == 0u);
 }
 
+// Wave 2 (Track B1 + B2): narrow scalar stack arg resolution, return-only SRET_X8
+// callee_unread_x8 suppression, in-frame return-only SRET_X8 offset binding in
+// Recompile mode, and fail-closed unmapped BLR with x8.
+static void test_wave2_stack_args_and_x8_sret() {
+  const auto enc_str_w_sp = [](uint32_t rt, uint32_t imm_bytes) -> uint32_t {
+    return 0xB90003E0u | (((imm_bytes / 4u) & 0xFFFu) << 10u) | (rt & 31u);
+  };
+  const auto enc_add_x_sp = [](uint32_t rd, uint32_t imm12) -> uint32_t {
+    return 0x910003E0u | ((imm12 & 0xFFFu) << 10u) | (rd & 31u);
+  };
+  const auto enc_ldr_x_sp = [](uint32_t rt, uint32_t imm_bytes) -> uint32_t {
+    return 0xF94003E0u | (((imm_bytes / 8u) & 0xFFFu) << 10u) | (rt & 31u);
+  };
+  const auto enc_blr = [](uint32_t rn) -> uint32_t {
+    return 0xD63F0000u | ((rn & 31u) << 5u);
+  };
+
+  // 1a. Positive: narrow 4B STR W0, [sp, #0] for prototyped int32_t 9th stack arg.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),
+        enc_movz_x(8u, 42u),
+        enc_str_w_sp(8u, 0u),  // 4-byte store at [sp, #0]
+        enc_movz_x(0u, 1u), enc_movz_x(1u, 2u), enc_movz_x(2u, 3u), enc_movz_x(3u, 4u),
+        enc_movz_x(4u, 5u), enc_movz_x(5u, 6u), enc_movz_x(6u, 7u), enc_movz_x(7u, 8u),
+        enc_bl(16),
+        enc_add_sp(16u),
+        enc_ret(),
+    };
+    TypeDesc args[9];
+    for (uint32_t k = 0u; k < 8u; ++k) args[k] = t_int("uint64_t", 64u);
+    args[8] = t_int("int32_t", 32u);
+    args[8].is_signed = TriBool::TRUE_VAL;
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.args = args;
+    proto.arg_count = 9u;
+    proto.variadic = false;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.is_void = true;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
+    for (IrV2OutputIntent intent : {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile}) {
+      hex::Arena out_arena, scratch_arena;
+      out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+      scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+      IrV2Inputs in{};
+      in.words = prog;
+      in.word_count = 14u;
+      in.base_addr = kBase;
+      in.name = "narrow_stack_i32";
+      in.name_len = 16u;
+      in.abi_variant = Arm64AbiVariant::AAPCS64;
+      in.output_intent = intent;
+      in.protos = &lookup;
+      in.callee_name = fixed_callee_name;
+      IrV2Result res{};
+      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+      CHECK(res.validate.ok && res.validate.unknown_arg_count == 0u);
+    }
+  }
+
+  // 1b. Negative: mismatched partial 4B store for a 16B stack struct MUST fail closed.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),
+        enc_movz_x(8u, 42u),
+        enc_str_w_sp(8u, 0u),  // only 4 bytes written into a 16-byte struct slot
+        enc_movz_x(0u, 1u), enc_movz_x(1u, 2u), enc_movz_x(2u, 3u), enc_movz_x(3u, 4u),
+        enc_movz_x(4u, 5u), enc_movz_x(5u, 6u), enc_movz_x(6u, 7u), enc_movz_x(7u, 8u),
+        enc_bl(16),
+        enc_add_sp(16u),
+        enc_ret(),
+    };
+    MemberDesc members[2] = {};
+    members[0].type_name = "uint64_t";
+    members[0].bits = 64u;
+    members[0].bytes = 8u;
+    members[0].byte_offset = 0u;
+    members[0].alignment = 8u;
+    members[1].type_name = "uint64_t";
+    members[1].bits = 64u;
+    members[1].bytes = 8u;
+    members[1].byte_offset = 8u;
+    members[1].alignment = 8u;
+    TypeDesc big_struct{};
+    big_struct.type_name = "struct Pair16";
+    big_struct.bits = 128u;
+    big_struct.bytes = 16u;
+    big_struct.alignment = 8u;
+    big_struct.is_aggregate = TriBool::TRUE_VAL;
+    big_struct.members = members;
+    big_struct.member_count = 2u;
+    TypeDesc args[9];
+    for (uint32_t k = 0u; k < 8u; ++k) args[k] = t_int("uint64_t", 64u);
+    args[8] = big_struct;
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.args = args;
+    proto.arg_count = 9u;
+    proto.variadic = false;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.is_void = true;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
+    hex::Arena ssa_arena, site_arena;
+    ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog, 14u, kBase, &opts, &fn) == HEX_OK);
+    SsaCallAbiTable table{};
+    CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::AAPCS64, &lookup, site_arena, &table) == HEX_OK);
+    CHECK(table.count == 1u && table.sites[0].partial && table.sites[0].arg_value_ids[8] == kNoVal);
+  }
+
+  // 2. Positive: direct call with add x8, sp, #off where callee_reads proves never_reads_gp(8)
+  //    clears indirect_result_unknown even on return-only SRET_X8 prototype.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),
+        enc_add_x_sp(8u, 0u),
+        enc_bl(16),
+        enc_ldr_x_sp(0u, 0u),
+        enc_add_sp(32u),
+        enc_ret(),
+    };
+    MemberDesc members[3] = {};
+    for (uint32_t k = 0u; k < 3u; ++k) {
+      members[k].type_name = "uint64_t";
+      members[k].bits = 64u;
+      members[k].bytes = 8u;
+      members[k].byte_offset = k * 8u;
+      members[k].alignment = 8u;
+    }
+    TypeDesc sret_ty{};
+    sret_ty.type_name = "struct Triple24";
+    sret_ty.bits = 192u;
+    sret_ty.bytes = 24u;
+    sret_ty.alignment = 8u;
+    sret_ty.is_aggregate = TriBool::TRUE_VAL;
+    sret_ty.members = members;
+    sret_ty.member_count = 3u;
+    CallPrototype ret_only{};
+    ret_only.has_return = true;
+    ret_only.has_args = false;
+    ret_only.ret = sret_ty;
+    SsaCallProtoLookup lookup{resolve_fixed, &ret_only};
+
+    const uint64_t callee_addr = kBase + 2u * 4u + 16u * 4u;
+    Arm64CalleeReads cr{};
+    cr.target = callee_addr;
+    cr.reads = 0u;  // proves callee never reads x0..x8 or v0..v7
+    cr.stack = false;
+
+    hex::Arena ssa_arena, site_arena;
+    ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog, 6u, kBase, &opts, &fn) == HEX_OK);
+    SsaCallAbiTable table{};
+    CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::AAPCS64, &lookup, site_arena, &table,
+                                     nullptr, true, nullptr, &cr, 1u) == HEX_OK);
+    CHECK(table.count == 1u && table.sites[0].callee_unread_x8);
+    CHECK(!table.sites[0].indirect_result_unknown);
+  }
+
+  // 3. Return-only SRET_X8 with in-frame add x8, sp, #off and no callee_reads proof:
+  //    MUST set indirect_result_unknown AND compute indirect_result_offset < 0 in Recompile mode.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),
+        enc_add_x_sp(8u, 0u),
+        enc_bl(16),
+        enc_ldr_x_sp(0u, 0u),
+        enc_add_sp(32u),
+        enc_ret(),
+    };
+    MemberDesc members[3] = {};
+    for (uint32_t k = 0u; k < 3u; ++k) {
+      members[k].type_name = "uint64_t";
+      members[k].bits = 64u;
+      members[k].bytes = 8u;
+      members[k].byte_offset = k * 8u;
+      members[k].alignment = 8u;
+    }
+    TypeDesc sret_ty{};
+    sret_ty.type_name = "struct Triple24";
+    sret_ty.bits = 192u;
+    sret_ty.bytes = 24u;
+    sret_ty.alignment = 8u;
+    sret_ty.is_aggregate = TriBool::TRUE_VAL;
+    sret_ty.members = members;
+    sret_ty.member_count = 3u;
+    CallPrototype ret_only{};
+    ret_only.has_return = true;
+    ret_only.has_args = false;
+    ret_only.ret = sret_ty;
+    SsaCallProtoLookup lookup{resolve_fixed, &ret_only};
+
+    hex::Arena ssa_arena, site_arena;
+    ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog, 6u, kBase, &opts, &fn) == HEX_OK);
+    SsaCallAbiTable table{};
+    CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::AAPCS64, &lookup, site_arena, &table,
+                                     nullptr, true) == HEX_OK);
+    CHECK(table.count == 1u && table.sites[0].indirect_result_unknown);
+    CHECK(table.sites[0].indirect_result_offset < 0);
+  }
+
+  // 4. Negative: unmapped/indirect BLR with x8 stays fail-closed (unknown_arg_count > 0).
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),
+        enc_add_x_sp(8u, 0u),
+        enc_blr(19u),
+        enc_ldr_x_sp(0u, 0u),
+        enc_add_sp(32u),
+        enc_ret(),
+    };
+    const IrV2Result rec = decompile_words(prog, 6u, "unmapped_blr_x8", HEX_ERR_UNSUPPORTED,
+                                           IrV2OutputIntent::Recompile);
+    CHECK(!rec.validate.ok && rec.validate.unknown_arg_count > 0u);
+    CHECK(rec.validate.annotated_arg_count == 0u);
+  }
+
+  // 5. Wave 4: actually exercise resolve_stack_arg_from_token narrow-scalar branch
+  //    (expected_bytes == 8, scalar_bytes == 4, store_bytes == 4) via STR W8, [sp, #0]
+  //    for a scalar arg whose ABI slot reports bytes == 8, bits == 32.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),
+        enc_movz_x(8u, 77u),
+        enc_str_w_sp(8u, 0u),  // 4-byte store into 8-byte slot
+        enc_movz_x(0u, 1u), enc_movz_x(1u, 2u), enc_movz_x(2u, 3u), enc_movz_x(3u, 4u),
+        enc_movz_x(4u, 5u), enc_movz_x(5u, 6u), enc_movz_x(6u, 7u), enc_movz_x(7u, 8u),
+        enc_bl(16),
+        enc_add_sp(16u),
+        enc_ret(),
+    };
+    TypeDesc args[9];
+    for (uint32_t k = 0u; k < 8u; ++k) args[k] = t_int("uint64_t", 64u);
+    args[8] = t_int("int32_t", 32u);
+    args[8].is_signed = TriBool::TRUE_VAL;
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.args = args;
+    proto.arg_count = 9u;
+    proto.variadic = false;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.is_void = true;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
+    hex::Arena ssa_arena, site_arena;
+    ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog, 14u, kBase, &opts, &fn) == HEX_OK);
+    SsaCallAbiTable table{};
+    CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::AAPCS64, &lookup, site_arena, &table) == HEX_OK);
+    CHECK(table.count == 1u && !table.sites[0].partial && table.sites[0].arg_value_ids[8] != kNoVal);
+  }
+
+  // 6. Wave 4: actually exercise resolve_stack_arg_from_token wide-store branch
+  //    (store_bytes == 8 > expected_bytes == 4) using DARWIN_ARM64 where an int32_t/uint32_t
+  //    stack arg has expected_bytes == 4.
+  //    (a) Positive: explicit OP_SEXT (LDR W8 + SXTW X8, W8) stored via STR X8, [sp, #0] at rel_off == 0.
+  // #10244: SXTB, SXTH, UXTB and UXTH only preserve part of the low word.
+  const uint32_t extensions[] = {0x93407D08u, 0x93401D08u, 0x93403D08u, 0xD3401D08u, 0xD3403D08u};
+  for (const uint32_t ext : extensions) {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),
+        0xB9400008u,           // ldr w8, [x0, #0] (32-bit GP value)
+        ext,
+        enc_str_x_sp(8u, 0u),  // 8-byte store covering [sp, #0..7]
+        enc_movz_x(0u, 1u), enc_movz_x(1u, 2u), enc_movz_x(2u, 3u), enc_movz_x(3u, 4u),
+        enc_movz_x(4u, 5u), enc_movz_x(5u, 6u), enc_movz_x(6u, 7u), enc_movz_x(7u, 8u),
+        enc_bl(16),
+        enc_add_sp(16u),
+        enc_ret(),
+    };
+    TypeDesc args[9];
+    for (uint32_t k = 0u; k < 8u; ++k) args[k] = t_int("uint64_t", 64u);
+    args[8] = t_int("int32_t", 32u);
+    args[8].is_signed = TriBool::TRUE_VAL;
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.args = args;
+    proto.arg_count = 9u;
+    proto.variadic = false;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.is_void = true;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
+    hex::Arena ssa_arena, site_arena;
+    ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = false;  // preserve OP_SEXT node before folding
+    opts.preserve_unprototyped_call_args = true;
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog, 15u, kBase, &opts, &fn) == HEX_OK);
+    SsaCallAbiTable table{};
+    CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::DARWIN_ARM64, &lookup, site_arena, &table) == HEX_OK);
+    if (ext != 0x93407D08u) {
+      CHECK(table.count == 1u && table.sites[0].partial);
+      CHECK(table.sites[0].arg_value_ids[8] == kNoVal);
+      continue;
+    }
+    CHECK(table.count == 1u && !table.sites[0].partial);
+    CHECK(table.sites[0].abi.args[8].bytes == 4u);
+    const uint32_t sv_id = table.sites[0].arg_value_ids[8];
+    CHECK(sv_id != kNoVal && fn.insts[sv_id].width == 32u);
+  }
+
+  //    (b) Negative (fail-closed): non-extended 8-byte store (STR X0, [sp, #0]) for 4-byte stack arg.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),
+        enc_str_x_sp(0u, 0u),  // 8-byte raw OP_PARAM store covering 4-byte arg
+        enc_movz_x(0u, 1u), enc_movz_x(1u, 2u), enc_movz_x(2u, 3u), enc_movz_x(3u, 4u),
+        enc_movz_x(4u, 5u), enc_movz_x(5u, 6u), enc_movz_x(6u, 7u), enc_movz_x(7u, 8u),
+        enc_bl(16),
+        enc_add_sp(16u),
+        enc_ret(),
+    };
+    TypeDesc args[9];
+    for (uint32_t k = 0u; k < 8u; ++k) args[k] = t_int("uint64_t", 64u);
+    args[8] = t_int("uint32_t", 32u);
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.args = args;
+    proto.arg_count = 9u;
+    proto.variadic = false;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.is_void = true;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
+    hex::Arena ssa_arena, site_arena;
+    ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog, 13u, kBase, &opts, &fn) == HEX_OK);
+    SsaCallAbiTable table{};
+    CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::DARWIN_ARM64, &lookup, site_arena, &table) == HEX_OK);
+    CHECK(table.count == 1u && table.sites[0].abi.args[8].bytes == 4u);
+    CHECK(table.sites[0].partial && table.sites[0].arg_value_ids[8] == kNoVal);
+  }
+
+  //    (c) Negative (fail-closed): non-zero rel_off (10th int32_t arg at [sp, #4] covered by 8B STR X8, [sp, #0]).
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),
+        0xB9400008u,           // ldr w8, [x0, #0]
+        0x93407D08u,           // sxtw x8, w8 (OP_SEXT 64 <- 32)
+        enc_str_x_sp(8u, 0u),  // covers [sp, #0..7], so args[9] at [sp, #4] has rel_off == 4
+        enc_movz_x(0u, 1u), enc_movz_x(1u, 2u), enc_movz_x(2u, 3u), enc_movz_x(3u, 4u),
+        enc_movz_x(4u, 5u), enc_movz_x(5u, 6u), enc_movz_x(6u, 7u), enc_movz_x(7u, 8u),
+        enc_bl(16),
+        enc_add_sp(16u),
+        enc_ret(),
+    };
+    TypeDesc args[10];
+    for (uint32_t k = 0u; k < 8u; ++k) args[k] = t_int("uint64_t", 64u);
+    args[8] = t_int("int32_t", 32u);
+    args[8].is_signed = TriBool::TRUE_VAL;
+    args[9] = t_int("int32_t", 32u);
+    args[9].is_signed = TriBool::TRUE_VAL;
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.args = args;
+    proto.arg_count = 10u;
+    proto.variadic = false;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.is_void = true;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
+    hex::Arena ssa_arena, site_arena;
+    ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = false;
+    opts.preserve_unprototyped_call_args = true;
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog, 15u, kBase, &opts, &fn) == HEX_OK);
+    SsaCallAbiTable table{};
+    CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::DARWIN_ARM64, &lookup, site_arena, &table) == HEX_OK);
+    CHECK(table.count == 1u && table.sites[0].abi.args[9].stack_offset == 4u);
+    CHECK(table.sites[0].abi.args[9].bytes == 4u);
+    CHECK(table.sites[0].partial && table.sites[0].arg_value_ids[9] == kNoVal);
+  }
+}
+
 int main() {
+  test_wave2_stack_args_and_x8_sret();
   test_trailing_nonreturn_clobber_trim_aapcs64_vs_swift();
   test_callee_saved_spills_and_counterexamples();
   test_full_gp_prefix_locals_vs_stack_args_e2e();

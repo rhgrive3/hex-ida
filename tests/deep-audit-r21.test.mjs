@@ -4,6 +4,9 @@ import { liftX86IntegerEffects } from '../js/targets/architecture/x86_64/effects
 import { x86RegisterOperand } from '../js/targets/architecture/x86_64/effects/common.js';
 import { matchArm64CxxThunk } from '../js/targets/architecture/arm64/thunk-patterns.js';
 import { sliceIntraArm64 } from '../js/targets/architecture/arm64/intra-slice-arm64.js';
+import { arm64CodeBytes } from '../js/targets/architecture/arm64/adapter-common.js';
+import { normalizeArm64Prologue } from '../js/targets/architecture/arm64/hexsig-norm.js';
+import { evalArm64Deobf } from '../js/targets/architecture/arm64/deobf-eval-arm64.js';
 
 function packU32LE(words) {
   const buf = new Uint8Array(words.length * 4);
@@ -13,6 +16,21 @@ function packU32LE(words) {
   }
   return buf;
 }
+
+test('ARM64 adapters read unsigned words within the supplied byte view and skip partial tails', () => {
+  // SUB X0, X0, #4 followed by B #-8, with a misaligned view and three trailing bytes.
+  const words = packU32LE([0xd1001000, 0x17fffffe]);
+  const view = Uint8Array.of(0xff, ...words, 0xc0, 0x03, 0x5f, 0xd6).subarray(1, 12);
+  assert.equal(arm64CodeBytes(view), view);
+  assert.deepEqual(arm64CodeBytes([...words]), words);
+  assert.equal(arm64CodeBytes(null).length, 0);
+  assert.deepEqual(normalizeArm64Prologue(view), normalizeArm64Prologue(words));
+  assert.equal(matchArm64CxxThunk(view, 0x1000n).targetVa, 0xffcn);
+  assert.equal(matchArm64CxxThunk(view.subarray(0, 7), 0x1000n), null);
+  assert.deepEqual(sliceIntraArm64(view).edges.map(e => e.srcPort), ['x0']);
+  assert.equal(evalArm64Deobf(view, { maxSteps:8 }).stepsUsed, 2);
+  assert.equal(evalArm64Deobf(packU32LE([0x54000020])).opaquePredicates[0].result, 'unknown');
+});
 
 test('R21-T02-1: x86-64 ROL/ROR with (count & 0x1F) != 0 and (count % width) == 0 updates CF/OF and is not a NOP', () => {
   const al = x86RegisterOperand('al');

@@ -254,9 +254,12 @@ test('Review Finding 5: local-engine-base treats beginner chips as function-scop
       onActivity: () => {},
     });
     assert.equal(res.answer, 'これはテスト用のわかりやすい説明です。');
-    assert.equal(capturedBody?.currentFunction?.assembly, '', 'assembly is omitted on-demand for plain explanation questions');
+    // #9778 (T9-H4): a plain explanation also needs bounded function evidence.
+    assert.equal(capturedBody.currentFunction.assembly, '0x00001000 mov w0, #1\n0x00001004 ret');
+    assert.equal(capturedBody.currentFunction.assemblyMeta.includedInstructions, 2);
+    assert.equal(capturedBody.currentFunction.assemblyMeta.truncated, false);
 
-    // Explicit assembly question requests assembly on-demand and forwards it
+    // Explicit assembly questions carry the same function evidence.
     capturedBody = null;
     await engine.run({
       mode: 'chat',

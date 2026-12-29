@@ -5,6 +5,7 @@ import { showPatchEditor, showNotes, showComment, showRename } from '../js/tools
 import { NoteStore } from '../js/names.js';
 import { closeAllSheets } from '../js/ui.js';
 import { PatchSet } from '../js/patch.js';
+import { BookmarkStore } from '../js/cache/delta-session.js';
 
 function installMiniDom() {
   const prev = {
@@ -322,4 +323,28 @@ describe('fe-sweep-r3-track-04: tools-base regressions', () => {
     assert.equal(notesSheet.classList.contains('parked'), false, 'parent Notes sheet must be unparked and visible');
     assert.ok(notesSheet.textContent.includes('imported_fn'), 'parent Notes sheet must show imported entry');
   });
+});
+
+it('preserves a stored alias when an invalid edit is submitted and permits Unicode labels', () => {
+  env = installMiniDom();
+  const notes = new NoteStore('rename-draft', [], { memoryOnly: true });
+  notes.setName(0x1000n, '元の名');
+  const bookmarks = new BookmarkStore(), undo = [];
+  bookmarks.toggle(0x2000n, {name:'Pinned', createdAt:10});
+  const before = bookmarks.list();
+  const app = {notes, bookmarks, recordUndo:step => undo.push(step), symbols:{ nameAt:()=> '元の名', rename(){} }, viewer:{setSymbols(){}}};
+  showRename(app, 0x1000n);
+  const sheet = env.overlays.querySelector('.sheet'), input = sheet.querySelector('input');
+  const save = sheet.querySelectorAll('button').find(b => b.textContent === '決定');
+  for (const bad of ['  ', 'a'.repeat(257), 'Left\u202Eright', 'x\u0001y']) {
+    input.value = bad; save.click();
+    assert.equal(notes.nameOf(0x1000n), '元の名');
+    assert.equal(input.getAttribute('aria-invalid'), 'true');
+  }
+  input.value = '表示_更新'; save.click();
+  assert.equal(notes.nameOf(0x1000n), '表示_更新');
+  assert.deepEqual(bookmarks.list(), before);
+  assert.equal(bookmarks.has(0x1000n), false);
+  assert.deepEqual(undo, [{type:'name', addr:0x1000n, before:'元の名', after:'表示_更新'}]);
+  notes.dispose();
 });

@@ -14,11 +14,13 @@
  */
 import { pick } from '../i18n.js';
 import { uiRoot } from '../ui-root.js';
+import { bindFlowSelection } from '../graphview.js';
+import { nodeIndexForAddress, syncAddressFor } from './view-sync.js';
 import { h } from './primitives.js';
 import { icon } from './icons.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { menu } from '../ui.js';
-import { functionCountLabel, functionScopeText, getCanonicalCounts, onFunctionIndexChange } from './canonical-counts.js';
+import { functionCountLabel, functionScopeText, getCanonicalCounts, growingNote, onFunctionIndexChange } from './canonical-counts.js';
 
 
 export function installNativeShell(app, ui) {
@@ -30,6 +32,40 @@ export function installNativeShell(app, ui) {
   const wide = window.matchMedia(WIDE_WINDOW);
   const abort = new AbortController();
   const { signal } = abort;
+  if (app.backend?.memoryProfile) {
+    app._pseudocodeCache?.resize(app.backend.memoryProfile.pseudocode);
+    bindFlowSelection(root, (viewKey, nodes) => {
+      // Match the per-function view key used by both Flow render paths.
+      const prefix = `flow:${app.backend.gen}:`;
+      if (!viewKey?.startsWith(prefix)) return null;
+      const address = syncAddressFor(app, viewKey.slice(prefix.length));
+      return nodes[nodeIndexForAddress(nodes, address)]?.id;
+    }, signal);
+    const syncGraphs = (event) => {
+      const suspended = document.hidden || event.type === 'pagehide';
+      for (const graph of root.querySelectorAll('.graph-pages')) {
+        if (suspended) graph.releaseGraph();
+        else graph.restoreGraph();
+      }
+    };
+    document.addEventListener('visibilitychange', syncGraphs, { signal });
+    window.addEventListener('pagehide', syncGraphs, { signal });
+    window.addEventListener('pageshow', syncGraphs, { signal });
+  }
+
+  // REG-IPAD-KEYBOARD (tests/ui/mobile-state.mjs): the existing viewport
+  // bridge publishes height and bottom inset. Safari also pans the visible
+  // origin during keyboard animation. Leave pinch zoom under user control.
+  const viewport = window.visualViewport;
+  if (viewport) {
+    const syncOrigin = () => {
+      const top = viewport.scale === 1 ? Math.max(0, viewport.offsetTop) : 0;
+      root.style.setProperty('--ui-visual-top', top + 'px');
+    };
+    syncOrigin();
+    for (const type of ['scroll', 'resize']) viewport.addEventListener(type, syncOrigin, { passive: true, signal });
+    signal.addEventListener('abort', () => root.style.removeProperty('--ui-visual-top'), { once: true });
+  }
 
   /** @type {(selector: string) => HTMLElement | null} */
   const one = (selector) => shell.querySelector(selector);
@@ -277,7 +313,14 @@ export function installNativeShell(app, ui) {
     // Choosing something in the list closes it; its own controls do not.
     if (sideOpen && /** @type {Element | null} */ (event.target)?.closest?.('.ui-nav-item, .ai-launcher, .ui-function-list-row, .titlebar button')) setSide(false, { focus: false });
   }, { signal });
-  document.addEventListener('keydown', (event) => { if (sideOpen && event.key === 'Escape') { event.stopPropagation(); setSide(false); } }, { signal, capture: true });
+  document.addEventListener('keydown', (event) => {
+    if (!sideOpen || event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+    if (document.querySelector('.menu, .sheet:not(.parked), .dialog, [aria-modal="true"][data-open="true"]')) return;
+    if (event.target instanceof HTMLInputElement && event.target.value) return;
+    event.preventDefault();
+    event.stopPropagation();
+    setSide(false);
+  }, { signal, capture: true });
   window.addEventListener('hashchange', () => setSide(false, { focus: false }), { signal });
 
   labelInspector();
@@ -287,6 +330,7 @@ export function installNativeShell(app, ui) {
 
   /* ── arrangement ────────────────────────────────────────────────────── */
   const place = () => {
+    if (signal.aborted) return;
     const launcher = document.getElementById('ai-launcher');
     // REG-LAUNCHER-FOCUS (pseudocode-layout.browser): moving the focused
     // button from the open phone list to the iPad toolbar loses focus on
@@ -300,7 +344,7 @@ export function installNativeShell(app, ui) {
     } else {
       if (nav.parentNode !== shell) shell.append(nav);
       if (launcher && launcher.parentNode !== nav) { launcher.classList.add('is-docked'); nav.append(launcher); }
-      if (focused && !sideOpen) sideButton.focus({ preventScroll: true });
+      if (!sideOpen && (focused || sideParts().some(part => part?.contains(document.activeElement)))) sideButton.focus({ preventScroll: true });
     }
     for (const [key, value] of [['role', 'button'], ['tabindex', '0'], ['aria-haspopup', 'menu']]) {
       if (wide.matches) title.removeAttribute(key); else title.setAttribute(key, value);
@@ -331,7 +375,7 @@ export function installNativeShell(app, ui) {
     const { discovered, countState } = counts;
     const total = discovered.toLocaleString();
     const label = functionCountLabel(countState, pick);
-    set(functions, [discovered || countState !== 'indexing' ? pick(`全関数 ${total} 件`, `${total} functions in all`) : '', label].filter(Boolean).join(' · '));
+    set(functions, [discovered || countState !== 'indexing' ? pick(`全関数 ${total} 件`, `${total} functions in all`) + growingNote(countState, pick) : '', label].filter(Boolean).join(' · '));
     functions.title = [pick('ライブラリの関数も含みます', 'Includes library functions'), functionScopeText(counts, pick)].filter(Boolean).join(pick('。', '. '));
   };
   const unsubscribeIndex = onFunctionIndexChange(app, countFunctions);
@@ -342,6 +386,9 @@ export function installNativeShell(app, ui) {
   countFunctions();
   // A page range means little on a phone, where the list simply goes on.
   const totalOf = (screen) => {
+    // REG-INDEX-RESULT-COUNT: every tab but Functions named no number here.
+    const counted = /** @type {HTMLElement | null} */ (screen.querySelector('.ui-explorer-content > [data-result-count]'));
+    if (counted) return `${screen.querySelector('.ui-tab.active')?.textContent.trim() || ''} ${counted.dataset.resultCount}`.trim();
     const status = screen.querySelector('.ui-explorer-content > [role="status"]');
     const line = status?.textContent || '';
     const total = /([\d,]+\+?)\s*件/.exec(line)?.[1] || /of\s+([\d,]+\+?)/.exec(line)?.[1];
@@ -360,7 +407,7 @@ export function installNativeShell(app, ui) {
       const count = heading?.querySelector('.ui-result-count')?.textContent;
       set(sub, screen.getAttribute('data-screen') === 'function'
         ? (screen.querySelector('.ui-screen-subtitle')?.textContent || '')
-        : count || (screen.getAttribute('data-screen') === 'explorer' ? (wide.matches ? screen.querySelector('.ui-explorer-content > [role="status"]')?.textContent || '' : totalOf(screen)) : one('#tb-name')?.textContent || ''));
+        : count || (screen.getAttribute('data-screen') === 'explorer' ? (wide.matches ? screen.querySelector('.ui-explorer-content > [role="status"]:not([data-result-count])')?.textContent || totalOf(screen) : totalOf(screen)) : one('#tb-name')?.textContent || ''));
       shell.dataset.at = screen.getAttribute('data-screen') || '';
       if (shell.dataset.at === 'function') {
         const tab = screen.querySelector('.ui-workspace-head .ui-tab.active')?.textContent.trim();
@@ -381,7 +428,7 @@ export function installNativeShell(app, ui) {
     }
   };
   let queued = false;
-  const later = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; sync(); }); } };
+  const later = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; if (!signal.aborted) sync(); }); } };
   const observer = new MutationObserver(later);
   wide.addEventListener('change', later, { signal });
   const host = document.getElementById('ui-route-host');

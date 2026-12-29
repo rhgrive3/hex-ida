@@ -511,6 +511,24 @@ export class AnalysisCache {
   }
 }
 
+// Session stores expose request and transaction failures separately. A
+// successful request can still be rolled back before the transaction commits.
+export function idbRequest(request) {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error('indexeddb-request-failed'));
+  });
+}
+
+/** @returns {Promise<void>} */
+export function txDone(tx) {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error || new Error('indexeddb-transaction-aborted'));
+    tx.onerror = () => reject(tx.error || new Error('indexeddb-transaction-failed'));
+  });
+}
+
 function requestPromise(request, transaction = null) {
   return new Promise((resolve, reject) => {
     let settled = false;

@@ -176,4 +176,18 @@ console.log('Testing Swift & Objective-C Metadata Providers...');
   assert.equal(clsRecord.entityId, 'method@TestClass:+:clsSel');
 }
 
+
+// #10241 A binary identifier cannot compensate for a missing reader or class list.
+for (const [name, readAt, reason] of [
+  ['__objc_classlist', null, 'no reader is available'],
+  ['__objc_selrefs', async () => new Uint8Array(8), 'objc_classlist section is missing'],
+]) {
+  const provider = new ObjcMetadataProvider({
+    sections: [{ name, size: 8, vmAddr: 0x1000n }], binaryIdentity: 'bin', readAt,
+  });
+  const result = await provider.probe();
+  assert.equal(result.identity.verdict, 'identity-unavailable');
+  assert.equal(result.completeness.complete, false);
+  assert.ok(result.diagnostics.some(message => message.includes(reason)));
+}
 console.log('Swift & Objective-C Metadata Provider tests passed.');

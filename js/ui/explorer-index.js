@@ -1,3 +1,5 @@
+import { getCanonicalCounts } from './canonical-counts.js';
+import { discoveryIncompleteReason } from '../symbols.js';
 import { demangleSymbol } from '../analysis/types/core/symbol-demangler.js';
 import { isMappedRegion } from '../binary/region-lookup.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
@@ -128,7 +130,7 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
   }
   // REG-EXPLORER-SIZE: a text filter (or a discarded malformed row)
   // can hide intervening starts. Only unfiltered neighbours bound a gap.
-  if (!q && !invalidRows) estimateFunctionSizes(rows, sizeRegions(app), followingStart);
+  estimateFunctionSizes(rows, sizeRegions(app), app.symbols, followingStart, !q && !invalidRows);
   return attachQueryStatus(rows, result);
 }
 
@@ -202,19 +204,26 @@ function sameRegions(a, b) {
     a.every((r, i) => r.start === b[i].start && r.end === b[i].end));
 }
 
-function gapEstimator(regions) {
+function regionEndLookup(regions) {
   // Sweep the address-ordered index once, including nested executable bands.
   const active = [];
   let cursor = 0, previous = null;
+  return addr => {
+    if (!regions) return null;
+    if (previous != null && addr < previous) { cursor = 0; active.length = 0; }
+    previous = addr;
+    while (cursor < regions.length && regions[cursor].start <= addr) active.push(regions[cursor++].end);
+    while (active.length && active[active.length - 1] <= addr) active.pop();
+    return active[active.length - 1] ?? null;
+  };
+}
+
+function gapEstimator(regions, regionEndAt = regionEndLookup(regions)) {
   return (addr, next) => {
     if (next == null || next <= addr) return null;
     if (regions) {
-      if (previous != null && addr < previous) { cursor = 0; active.length = 0; }
-      previous = addr;
-      while (cursor < regions.length && regions[cursor].start <= addr) active.push(regions[cursor++].end);
-      while (active.length && active[active.length - 1] <= addr) active.pop();
-      if (!active.length) return null;
-      const end = active[active.length - 1];
+      const end = regionEndAt(addr);
+      if (end == null) return null;
       if (next > end) next = end;
     }
     const gap = next - addr;
@@ -222,12 +231,40 @@ function gapEstimator(regions) {
   };
 }
 
-function estimateFunctionSizes(entries, regions, followingStart = null) {
-  const estimate = gapEstimator(regions);
+// REG-EXPLORER-CROSS-SECTION (tests/ui/explorer-query-regressions.mjs):
+// A declared extent that exits its file-backed executable section is not
+// a function size. Report it as unknown, not as the clipped section length.
+function boundedFunctionSize(addr, size, regions, regionEndAt) {
+  if (size == null || !regions) return size;
+  const end = regionEndAt(addr);
+  const bytes = toBigAddr(size);
+  return end != null && bytes != null && bytes >= 0n && bytes <= end - addr ? size : null;
+}
+
+// #10247: SymbolIndex rejects 0x1010..0x1110 in a section ending at
+// 0x1030. The next start at 0x1020 must not turn it into a 16-byte hint.
+// Only missing/zero ends permit an estimate (explorer-query-regressions.mjs).
+function hasDeclaredExtent(symbols, addr, index) {
+  if (!symbols?.funcEnds || !symbols.funcs) return false;
+  // Pages and sorted search rows need not line up with the full index.
+  if (symbols.funcs[index] !== addr) index = symbols._floorFuncs?.(addr);
+  if (index == null || symbols.funcs[index] !== addr) return false;
+  const end = toBigAddr(symbols.funcEnds[index]);
+  return end != null && end > addr;
+}
+
+function estimateFunctionSizes(entries, regions, symbols, followingStart = null, allowEstimate = true) {
+  const regionEndAt = regionEndLookup(regions);
+  const estimate = gapEstimator(regions, regionEndAt);
   let next = 1;
   for (let i = 0; i < entries.length; i++) {
     const row = entries[i];
-    if (row.size != null) continue;
+    if (row.size != null) {
+      row.size = boundedFunctionSize(row.addr, row.size, regions, regionEndAt);
+      if (row.size == null && 'sortSizeNum' in row) row.sortSizeNum = -1;
+      continue;
+    }
+    if (!allowEstimate || hasDeclaredExtent(symbols, row.addr, i)) continue;
     if (next <= i) next = i + 1;
     while (next < entries.length && entries[next].addr === row.addr) next++;
     const gap = estimate(row.addr, entries[next]?.addr ?? followingStart);
@@ -241,14 +278,16 @@ function estimateFunctionSizes(entries, regions, followingStart = null) {
 // Saved and edited lists can include non-function bookmarks. Look up each
 // actual start in the full symbol table without building a search index.
 export function functionSizeLookup(app) {
-  const estimate = gapEstimator(sizeRegions(app));
+  const regions = sizeRegions(app);
+  const regionEndAt = regionEndLookup(regions);
+  const estimate = gapEstimator(regions, regionEndAt);
   return addr => {
     const symbols = app.symbols;
     const fn = symbols?.functionAt?.(addr);
     const start = toBigAddr(fn?.start);
     const end = toBigAddr(fn?.end);
-    if (start != null && end != null && end > start) return { size:end - start };
-    if (start !== addr) return { size:null };
+    if (start != null && end != null && end > start) return { size:boundedFunctionSize(start, end - start, regions, regionEndAt) };
+    if (start !== addr || hasDeclaredExtent(symbols, addr, fn.index)) return { size:null };
     // REG-EXPLORER-SIZE: functionAt may pick the first of several aliases.
     // Match the index's next distinct start, including in Saved and Edited.
     let next;
@@ -357,7 +396,7 @@ async function getFunctionSearchIndex(app, signal) {
   }
   if (namesByAddr) entries.sort(compareAddrBig);
   const regions = sizeRegions(app);
-  estimateFunctionSizes(entries, regions);
+  estimateFunctionSizes(entries, regions, symbols);
   functionSearchCache.set(symbols, { gen, entries, regions, funcs, length:n, ends });
   return entries;
 }
@@ -517,6 +556,8 @@ export async function queryFunctionsFast(
     const fetchLimit = needsPostProcess ? Math.max(start + count, 2000) : count;
     const rows = await queryFunctions(app, query, { signal, offset: fetchOffset, limit: fetchLimit });
     if (signal?.aborted) throw abortError();
+    const pageComplete = rows?.completeness === 'complete';
+    const reason = rows?.queryStatus?.reason ?? null;
     const rawList = Array.isArray(rows) ? rows : [];
     const matched = [];
     let excludedCount = 0;
@@ -537,17 +578,17 @@ export async function queryFunctionsFast(
       const items = matched.slice(start, start + count).map(functionItem);
       return {
         items,
-        total: matched.length,
-        excludedCount,
-        complete: (rows?.completeness ? rows.completeness === 'complete' : true) && rows?.queryPage?.next == null,
+        total: pageComplete || matched.length ? matched.length : null,
+        excludedCount, reason,
+        complete: pageComplete && rows?.queryPage?.next == null,
       };
     }
     const items = matched.map(functionItem);
     return {
       items,
-      total: rows?.queryPage?.total ?? items.length,
-      excludedCount,
-      complete: rows?.completeness ? rows.completeness === 'complete' : true,
+      total: rows?.queryPage?.total ?? (pageComplete ? items.length : null),
+      excludedCount, reason,
+      complete: pageComplete,
     };
   }
 
@@ -592,7 +633,14 @@ export async function queryFunctionsFast(
   const total = matched.length;
   const items = matched.slice(start, start + count).map(entry => functionItem(entry.byInferred
     ? { ...entry, inferred:inferredNameAt(app, entry.addr)?.name } : entry));
-  return { items, total, excludedCount, complete: true };
+  // REG-X64-QUERY-REASONS (tests/x86-64-analysis-completion.test.mjs):
+  // local matches support pagination, but a miss in a partial index cannot
+  // establish a zero total.
+  const complete = getCanonicalCounts(app).functions.countState === 'complete';
+  return {
+    items, total:complete || total > 0 ? total : null, excludedCount, complete,
+    reason:complete ? null : discoveryIncompleteReason(symbols),
+  };
 }
 
 function stringIndexState(rows) {

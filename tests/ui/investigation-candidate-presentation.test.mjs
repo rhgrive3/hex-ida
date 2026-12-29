@@ -111,7 +111,7 @@ test('candidate sheet separates field evidence from navigable function candidate
   assert.equal(await sheet.locator('.answer-summary').count(), 0, 'unrelated rank #1 cannot inherit the placeholder verdict');
 
   sheet = await show({ kind:'location', verdict:'likely', top:{ kind:'location', className:'CombatController', identity:'CombatController', base:'x19', offset:0x20n, functions:[{ addr:null }, { addr:0x1000n }] } }, [{ addr:0x20n }]);
-  await sheet.getByText('Memory location result', { exact:true }).waitFor();
+  await sheet.getByText('Memory location candidate', { exact:true }).waitFor();
   assert.match(await sheet.innerText(), /x19.*0x0*20/i);
   assert.doesNotMatch(await sheet.locator('.answer-summary .fn-name').innerText(), /CombatController/, 'accessor owner is not the accessed object');
   assert.match(await sheet.innerText(), /Access function:.*0x0*1000/i);
@@ -124,7 +124,7 @@ test('candidate sheet separates field evidence from navigable function candidate
     return groupSites([{ addr: 0x1004n, kind: 'store' }], program, null, null);
   });
   sheet = await show({ kind:'location', verdict:'ambiguous', top:{ kind:'location', fromShape:true, offset:0x20n, functions:[], sites:groupedSites } }, [{ addr:0x20n }]);
-  await sheet.getByText('Memory location result', { exact:true }).waitFor();
+  await sheet.getByText('Memory location candidate', { exact:true }).waitFor();
   assert.match(await sheet.innerText(), /Ambiguous/);
   assert.match(await sheet.innerText(), /Access function:.*0x0*1000/i);
   await sheet.getByRole('button', { name:'Pseudo-C' }).click();
@@ -143,7 +143,7 @@ test('candidate sheet separates field evidence from navigable function candidate
       sites:[{ addr:0x2000n, first:0x2004n, loads:0, stores:5 }, ...groupedSites],
     },
   }, [{ addr:0x20n }]);
-  await sheet.getByText('Memory location result', { exact:true }).waitFor();
+  await sheet.getByText('Memory location candidate', { exact:true }).waitFor();
   assert.match(await sheet.innerText(), /Access function:.*0x0*1000/i);
   await sheet.getByRole('button', { name:'Pseudo-C' }).click();
   assert.equal(await page.evaluate(() => window.__openedCandidate), 0x1000n);
@@ -161,7 +161,7 @@ test('candidate sheet separates field evidence from navigable function candidate
   assert.equal(await sheet.locator('.answer-summary').count(), 0);
 
   sheet = await show({ verdict: 'likely', top: { addr: 0x20n } });
-  await sheet.getByText('Strongest answer', { exact: true }).waitFor();
+  await sheet.getByText('Function candidate', { exact: true }).waitFor();
   assert.equal(await sheet.getByRole('button', { name: 'Pseudo-C' }).count(), 1);
   assert.doesNotMatch(await sheet.innerText(), /No navigable function candidates/);
   await sheet.getByRole('button', { name: 'Pseudo-C' }).click();
@@ -185,7 +185,7 @@ test('candidate sheet separates field evidence from navigable function candidate
   // REG-HEADLINE-FIRST: the four direct leads, and before them the headline,
   // which the ranking did not contain.
   assert.equal(await sheet.locator('.tappable').filter({ hasText: '0x000' }).visible().count(), 5);
-  assert.match(await sheet.locator('.tappable').filter({ hasText: '0x000' }).first().innerText(), /sub_80[\s\S]*Same function as the answer above/);
+  assert.match(await sheet.locator('.tappable').filter({ hasText: '0x000' }).first().innerText(), /sub_80[\s\S]*Same function as the candidate above/);
   assert.equal(await sheet.locator('details.auto-secondary .tappable').count(), 3);
   assert.match(await sheet.innerText(), /Function candidate/);
   assert.doesNotMatch(await sheet.innerText(), /Strongest answer|Display::render/);
@@ -258,11 +258,11 @@ test('candidate sheet separates field evidence from navigable function candidate
   assert.ok(bodyText.indexOf('Static evidence') < bodyText.indexOf('Ambiguous'));
   assert.match(bodyText, /2 shown.*2 listed.*1 ranked.*1 additional/);
   sheet = await show({kind:'field', verdict:'ambiguous', top:{...field, sites:[{addr:0x20n}]}}, []);
-  await sheet.getByText('Field result', {exact:true}).waitFor();
+  await sheet.getByText('Field candidate', {exact:true}).waitFor();
   assert.match(await sheet.innerText(), /Field access unknown/);
   assert.doesNotMatch(await sheet.innerText(), /Field access on/);
   sheet = await show({kind:'field', verdict:'ambiguous', top:{...field, evidence:[{code:'access-proven'}]}}, []);
-  await sheet.getByText('Field result', {exact:true}).waitFor();
+  await sheet.getByText('Field candidate', {exact:true}).waitFor();
   assert.match(await sheet.innerText(), /Field access found/);
   sheet = await show({kind:'function', verdict:'confirmed', top:{addr:0x20n}}, names);
   await sheet.getByText('Strongest answer', {exact:true}).waitFor();
@@ -300,12 +300,12 @@ test('candidate sheet separates field evidence from navigable function candidate
   sheet = await show({kind:'function', verdict:'ambiguous', top:{addr:0x40n}}, scored);
   await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
   assert.match(await sheet.locator('.answer-summary .fn-name').innerText(), /sub_40/);
-  assert.match(await firstRow(), /sub_40[\s\S]*Same function as the answer above/);
+  assert.match(await firstRow(), /sub_40[\s\S]*Same function as the candidate above/);
   assert.match(await listed(1), /#2 sub_30/);
   assert.equal(await sheet.getByText(/sub_40/).count(), 2, 'the headline and one row');
   sheet = await show({kind:'location', verdict:'likely', top:{kind:'location', offset:8n, functions:[{addr:0x50n}]}}, scored);
   await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
-  assert.match(await firstRow(), /#1 sub_50[\s\S]*Uses the memory location above/);
+  assert.match(await firstRow(), /#1 sub_50[\s\S]*Associated with the candidate location above/);
   assert.doesNotMatch(await firstRow(), /Likely/, 'the verdict is about the place, not the function');
   assert.match(await sheet.locator('.inv-candidate-count').innerText(), /3 shown \/ 3 listed/);
   sheet = await show({kind:'location', verdict:'likely', top:{kind:'location', offset:8n, functions:[{addr:0x20n}]}},
@@ -341,6 +341,65 @@ test('candidate sheet separates field evidence from navigable function candidate
     assert.match(await heading(), /sub_40/);
     assert.doesNotMatch(await sheet.innerText(), /Another candidate/);
   }
+
+  // REG-FORM-ONLY: rows without any tie to the question wait under a heading of
+  // their own; one that quotes a text does not. The count accounts for them.
+  const form = { code:'value-form', points:30, detail:{ adds:true } }, busy = { code:'popular', points:2, detail:{ n:9 } };
+  const formRows = [
+    { addr:0x30n, reasons:[form, busy] },
+    { addr:0x40n, reasons:[{ ...form, detail:{ ...form.detail, text:'boss_hp', where:'caller' } }] },
+    { addr:0x50n, reasons:[form] }, { addr:0x60n, reasons:[form] },
+    { addr:0x70n, reasons:[form, { code:'string-ref', points:5, detail:{ text:'max hp' } }] },
+  ];
+  const measuredPlace = { kind:'location', verdict:'ambiguous', top:{ kind:'location', base:'x0', offset:0xa8n, functions:[{ addr:0x30n }],
+    evidence:[{ code:'loc-size', lr:1.7, id:false, detail:{ size:4 } }, { code:'loc-rmw', lr:9, id:false, detail:{ n:1 } }] } };
+  sheet = await show(measuredPlace, formRows, 'en', 'HP', {total:5});
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  assert.match(await sheet.locator('.inv-candidate-count').innerText(), /3 shown \/ 5 listed.*2 folded below the list/);
+  const formGroup = sheet.locator('details', { hasText:'Matched by form only (2)' });
+  assert.equal(await formGroup.evaluate(d => d.open), false);
+  await formGroup.locator('summary').click();
+  assert.match(await formGroup.innerText(), /Nothing found ties them to the question[\s\S]*unknown\) \(2\)/);
+  await sheet.locator('.inv-candidate-count', { hasText:'5 shown / 5 listed' }).waitFor();
+  assert.doesNotMatch(await sheet.locator('.inv-candidate-count').innerText(), /folded/);
+  // REG-HEADLINE-RANK: the card names its function first, says that only the
+  // form chose it, and that #1 is another function.
+  assert.match(await sheet.locator('.answer-summary').innerText(), /Nothing found ties this to the question/);
+  assert.match(await listed(0), /Unverified sub_30[\s\S]*Form only[\s\S]*Associated with the candidate location above/);
+  assert.match(await sheet.locator('.cand-order').innerText(), /From #1 on are other functions/);
+  assert.match(await listed(1), /#1 sub_40[\s\S]*Weak clue[\s\S]*boss_hp/);
+  // The reason that ties a function to the question comes before what it does.
+  assert.match(await listed(2), /#2 sub_70\s+Clue Refers to "max hp"/);
+  // A place inside a function of the goal is tied to it.
+  sheet = await show({ ...measuredPlace, top:{ ...measuredPlace.top, evidence:[{ code:'loc-in-goal-fn', lr:7, id:true }] } }, formRows, 'en', 'HP', {total:5});
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  assert.doesNotMatch(await sheet.locator('.answer-summary').innerText(), /Nothing found ties/);
+  // The only rows there are open by themselves.
+  sheet = await show(null, [formRows[0], formRows[2]], 'en', 'HP', {total:2});
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  assert.equal(await sheet.locator('.tappable').filter({ hasText:'0x000' }).visible().count(), 2);
+
+  // REG-ASK-WHILE-INDEXING: the function index was published during the first
+  // run. The file is the same, so the sheet asks again; it gives up after three.
+  const asked = failures => page.evaluate(async (failures) => {
+    const {closeAllSheets} = await import('/js/ui.js');
+    const {showCandidates} = await import('/js/ui/panels/investigation.js');
+    const {investigationServiceFor} = await import('/js/analysis/investigation-service.js');
+    closeAllSheets();
+    const app = { backend:{gen:1}, symbols:{nameAt:() => null} };
+    let calls = 0;
+    investigationServiceFor(app).investigate = async () => {
+      if (calls++ < failures) throw Object.assign(new Error('investigation-analysis-binding-changed'), {code:'ANALYSIS_SNAPSHOT_STALE', stale:true});
+      return {completeness:{complete:true, reasons:[]}, ranked:{candidates:[{addr:0x20n}]}, context:{}};
+    };
+    showCandidates(app, {id:'hp', en:'HP'});
+    await new Promise(resolve => setTimeout(resolve, 60));
+    return calls;
+  }, failures);
+  assert.equal(await asked(2), 3);
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  assert.equal(await asked(9), 3);
+  await sheet.getByRole('button', {name:'Retry'}).waitFor();
 
   // REG-MATCH-VISIBLE: the word that made a long name match stays readable.
   const { clipAround } = await import('../../js/format.js');
@@ -510,7 +569,7 @@ test('candidate sheet separates field evidence from navigable function candidate
       if (seen.length !== count) throw new Error(`Expected ${count} investigations, got ${seen.length}`);
     };
     const app = {
-      backend: { gen: 1 },
+      backend: { gen: 1, binaryId: 'fixture-id' },
       store: { get: (k) => k === 'fileInfo' ? { name: 'sample.bin' } : null },
       symbols: { nameAt: () => null },
     };
@@ -537,7 +596,7 @@ test('candidate sheet separates field evidence from navigable function candidate
     await waitForCall(3);
     host.querySelector('form.ui-goal-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     await waitForCall(4);
-    sessionStorage.setItem('hex.ui.recentQueries:sample.bin', JSON.stringify([
+    sessionStorage.setItem('hex.ui.recentQueries:v2:fixture-id', JSON.stringify([
       { query: 'where HP is written', id: 'hp' },
       { query: 'where HP is written' },
     ]));

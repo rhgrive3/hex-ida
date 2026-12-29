@@ -511,17 +511,54 @@ export class PluginHost {
   }
 }
 
-export function examplePluginSource() {
-  return `hex.plugin({
-  name: ${JSON.stringify(t('plugins.exampleName'))},
-  description: ${JSON.stringify(t('plugins.exampleDescription'))},
+// REG-PLUGIN-LEGACY-EXAMPLE: installations keep their original source
+// after the app updates. Match the two exact examples shipped before #10242
+// (8403499e), not labels alone; an edited or imported plugin is not ours.
+const LEGACY_EXAMPLES = [
+  ['サンプル', '大きい関数を並べる', '命令数の多い関数から順に 30 個。処理の中心を探すときに。', ' 命令'],
+  ['Example', 'Largest functions', 'List the 30 largest functions by instruction count.', ' instructions'],
+].map(([origin, name, description, unit]) => [origin, `hex.plugin({
+  name: ${JSON.stringify(name)},
+  description: ${JSON.stringify(description)},
   async run(hex, print) {
     const list = (await hex.functions())
       .filter((f) => f.size)
       .sort((a, b) => Number(b.size - a.size))
       .slice(0, 30);
     for (const f of list) {
-      print(hex.hex(f.addr), String(Number(f.size) / 4) + ${JSON.stringify(t('plugins.instructions'))}, f.name || '');
+      print(hex.hex(f.addr), String(Number(f.size) / 4) + ${JSON.stringify(unit)}, f.name || '');
+    }
+  },
+});`]);
+
+export function isLegacyBundledExample(entry) {
+  return entry?.index === 0 && LEGACY_EXAMPLES.some(([origin, source]) =>
+    entry.origin === origin && entry.source === source);
+}
+
+export function examplePluginSource() {
+  return `hex.plugin({
+  name: ${JSON.stringify(t('plugins.exampleName'))},
+  description: ${JSON.stringify(t('plugins.exampleDescription'))},
+  async run(hex, print) {
+    // The sandbox counts the whole RPC response, not just the printed rows.
+    const functions = await hex.functions(256);
+    const list = functions
+      .filter((f) => f.size)
+      .sort((a, b) => Number(b.size - a.size))
+      .slice(0, 30);
+    print(${JSON.stringify(t('plugins.exampleSampleScope'))});
+    if (!functions.length) {
+      print(${JSON.stringify(t('plugins.exampleNoFunctions'))});
+      return;
+    }
+    if (!list.length) {
+      print(${JSON.stringify(t('plugins.exampleUnknownSizes'))});
+      for (const f of functions.slice(0, 10)) print(hex.hex(f.addr), f.name || '');
+      return;
+    }
+    for (const f of list) {
+      print(hex.hex(f.addr), String(f.size) + ' B', f.name || '');
     }
   },
 });`;

@@ -154,7 +154,18 @@ test('[E-2 P0] structured-control-projection keeps goto loc_join when unrelated 
   }, analysis);
 
   const text = out.cAst.body.map((n) => n.text).join('\n');
-  assert.ok(text.includes('if (cond) {'), 'should structure if-else');
+  // #9966: splicing a two-sided diamond whose join is not the next
+  // block risks falling through into block 99. Keep both explicit jumps.
+  assert.deepEqual(out.cAst.body.map(n => n.text), body.map(n => n.text));
+  assert.equal(text.split(`goto loc_${hex(3)};`).length - 1, 2);
+  const adjacent = body.filter(n => n.block !== 99);
+  const structured = applyStructuredControlProjection({
+    ir, types:{}, cAst:{ kind:'CProgram', body:adjacent, source:sourceOf() },
+    lines:adjacent, pseudocode:adjacent.map(n => n.text).join('\n'),
+  }, analysis);
+  assert.deepEqual(structured.cAst.body.map(n => n.text), [
+    'if (cond) {', 'x = 1;', '} else {', 'x = 2;', '}', 'return x;',
+  ]);
   assert.ok(text.includes(`goto loc_${hex(3)};`), 'must preserve goto loc_join when unrelated block intervenes');
   assert.ok(text.includes(`loc_${hex(3)}:`), 'must preserve join label');
 });
@@ -309,8 +320,15 @@ test('[E-8 P2] recognizeClamp excludes non-clamp min(x, max(x, y)) and uses same
 
   const low = expr.constant(0, 32, true);
   const historical = recognizeClamp(expr.intrinsic('min', [add1, expr.intrinsic('max', [add2, low], 32, true)], 32, true));
-  assert.equal(historical?.kind, 'clamp');
-  assert.equal(historical?.low?.value, 0n);
+  // #4159: min(v, max(v, 0)) is absorption. A real clamp needs
+  // two distinct, ordered bounds in the same domain.
+  assert.equal(historical, null);
+  const high = expr.constant(10, 32, true);
+  const actual = recognizeClamp(expr.intrinsic('min', [high, expr.intrinsic('max', [add2, low], 32, true)], 32, true));
+  assert.equal(actual?.kind, 'clamp');
+  assert.equal(actual?.low?.value, 0n);
+  assert.equal(actual?.high?.value, 10n);
+  assert.equal(actual?.value, add2);
 });
 
 // ---------------------------------------------------------------------------

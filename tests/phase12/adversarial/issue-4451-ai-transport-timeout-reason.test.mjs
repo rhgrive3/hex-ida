@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { AIRuntime } from '../../../js/ai/runtime.js';
+import { AIError, aiInterruptionError } from '../../../js/ai/schema.js';
+import { ChatGPTWebProvider } from '../../../js/ai/provider/chatgpt-web.js';
 import { WorkerAIProvider } from '../../../js/ai/provider/index.js';
 import { requestJSON } from '../../../js/ai/transport.js';
 
@@ -13,6 +15,30 @@ function abortingFetch(_url, { signal }) {
 
 async function rejectedType(promise, type) {
   await assert.rejects(promise, (error) => error?.type === type, `expected ${type}`);
+}
+
+// Only the exact deadline sentinel is a budget error. In particular, a
+// caller-supplied object cannot claim timeout by string conversion (#4451).
+for (const [reason, type, message] of [
+  ['timeout', 'budget_exhausted', 'The AI investigation timed out.'],
+  [false, 'cancelled', 'AI investigation was cancelled.'],
+  [{ toString: () => 'timeout' }, 'cancelled', 'AI investigation was cancelled.'],
+]) {
+  const signal = AbortSignal.abort(reason);
+  const matches = error => error instanceof AIError && error.type === type
+    && error.message === message && error.details === null;
+  assert.ok(matches(aiInterruptionError(reason)));
+  let calls = 0;
+  const unexpected = async () => { calls++; throw new Error('unexpected provider work'); };
+  const worker = new WorkerAIProvider({ fetchImpl: unexpected });
+  const web = new ChatGPTWebProvider({ bridge: { request: unexpected } });
+  const runtime = new AIRuntime({ context: {}, planner: false, provider: worker });
+  await assert.rejects(runtime.turn({ mode: 'chat', goal: 'pre-aborted' }, { signal }), matches);
+  await assert.rejects(worker.prepareCapabilities({ signal }), matches);
+  await assert.rejects(worker.nextTurn({}, { signal }), matches);
+  await assert.rejects(web.nextTurn({}, { signal }), matches);
+  await assert.rejects(requestJSON('/turn', {}, { signal, fetchImpl: unexpected }), matches);
+  assert.equal(calls, 0);
 }
 
 // requestJSON must preserve the semantic distinction between a turn deadline

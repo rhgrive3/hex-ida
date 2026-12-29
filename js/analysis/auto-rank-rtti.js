@@ -104,12 +104,12 @@ export function prepareAutoRtti(cxx, checks, query = null) {
     if (!populated) continue;
     column.matches.set(row.index, row.score);
     column.owners.set(names[row.index], row.flags);
-    byClass.set(row.index,0);
+    byClass.set(row.index,null);
   }
   if (!query || typeof query.vendorOf === 'function') {
     const vendors = autoVendorBatch(Array.from(byClass.keys(),i=>names[i]), null);
     let vendor=0;
-    for (const id of byClass.keys()) byClass.set(id,encodeVendor(vendors[vendor++]));
+    for (const id of byClass.keys()) byClass.set(id,vendors[vendor++]);
   }
   const displayRules = encodeLexicon(checks.slice(3).map((re,i) => [7, i, re]));
   return { autoWasm:true, columns, names, dict, mode, columnId, byClass, displayRules };
@@ -127,7 +127,7 @@ function selectClasses(batch, column, goal, opts) {
     const data = new Float64Array(buffer, ptr, n * 2);
     for (let i = 0; i < n; ++i) {
       data[2*i] = rows[i][1];
-      data[2*i+1] = batch.byClass.get(rows[i][0]);
+      data[2*i+1] = encodeVendor(batch.byClass.get(rows[i][0]), flags);
     }
     const kept = run(ptr, bytes, n, flags);
     if (kept < 0 || kept > n) return null;

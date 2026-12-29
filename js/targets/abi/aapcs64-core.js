@@ -1,4 +1,6 @@
 import { ABIPlugin } from './registry.js';
+import { complexTypeSpelling, complexBaseType, complexLayoutMatches } from './arm64-complex.js';
+import { descriptorBoolean, parameterList as callParameterList, record as nestedRecord } from './descriptor.js';
 import {
   aggregateLayoutDescriptorPresent,
   aggregateRequiresIndirectCopy,
@@ -19,11 +21,6 @@ function callPrototypeOf(insn, opts) {
   return proto;
 }
 
-function callParameterList(proto) {
-  const list = proto && (proto.args || proto.parameters || proto.params || proto.arguments);
-  return Array.isArray(list) ? list : null;
-}
-
 function scalableAAPCS64Class(type, cls) {
   const text = `${type} ${cls}`;
   const predicate = /\bsvbool_t\b|\bpredicate\b|\bsve[-_ ]?predicate\b/.test(text);
@@ -32,20 +29,8 @@ function scalableAAPCS64Class(type, cls) {
   return predicate ? 'sve-predicate' : 'sve-scalable-vector';
 }
 
-function nestedRecord(value) {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
 function aggregateBoolean(parameter, key) {
-  const owners = parameter ? [parameter] : [];
-  if (nestedRecord(parameter?.layout)) owners.push(parameter.layout);
-  if (nestedRecord(parameter?.returnAggregate)) owners.push(parameter.returnAggregate);
-  if (nestedRecord(parameter?.returnAggregate?.layout)) owners.push(parameter.returnAggregate.layout);
-  const values = owners.filter((owner) => Object.hasOwn(owner, key)).map((owner) => owner[key]);
-  if (!values.length) return { present:false, value:false };
-  if (values.some((value) => typeof value !== 'boolean')) return { present:true, value:null };
-  const normalized = values;
-  return { present:true, value:normalized.every((value) => value === normalized[0]) ? normalized[0] : null };
+  return descriptorBoolean(parameter || {}, key);
 }
 
 function scalarLayout(parameter, pointerBits = null) {
@@ -82,38 +67,7 @@ function aggregateAlignmentEvidence(parameter, includeNested = true) {
     || (BigInt(value) & (BigInt(value) - 1n)) !== 0n)) return null;
   return values.every((value) => value === values[0]) ? values[0] : null;
 }
-function complexKeyword(value) {
-  return /(?:^|[^a-z0-9_])(?:_complex|complex|__complex__|__complex)(?![a-z0-9_])/.test(value);
-}
-function complexTypeSpelling(type, cls, aggregateEvidence = false) {
-  if (complexKeyword(cls)) return true;
-  if (!complexKeyword(type)) return false;
-  if (/\b(?:struct|union|enum|record)\s+/.test(type)) return false;
-  const unqualified = type.replace(/\b(?:const|volatile|restrict|__restrict|__restrict__)\b/g,' ').trim().replace(/\s+/g,' ');
-  if (aggregateEvidence && (unqualified === 'complex' || /::|[<>]/.test(type))) return false;
-  return true;
-}
-function complexBaseType(type) {
-  return type.replace(/\b(?:_complex|complex|__complex__|__complex|const|volatile|restrict|__restrict|__restrict__)\b/g,' ').trim().replace(/\s+/g,' ');
-}
-function complexLayoutMatches(type,layout,longDoubleBits) {
-  const base=complexBaseType(type);
-  const width=({float:32,double:64,'long double':longDoubleBits})[base];
-  if (!width || !layout || layout.bits!==width*2 || layout.bytes!==width/4 || layout.padding.length) return false;
-  const spellings=width===32?['float','float_t','float32_t','f32','binary32']:width===64?['double','double_t','float64_t','f64','binary64',...(longDoubleBits===64?['long double']:[])]:['long double','_float128','__float128','float128_t','f128','binary128'];
-  // Flattening proves the component offsets, not the original member types.
-  if (layout.members.some(memberTreeExplicitNonFp)) return false;
-  const leafMembers = layout.leafMembers ?? layout.members;
-  if (!Array.isArray(leafMembers) || leafMembers.length!==2) return false;
-  return leafMembers.every((m,i)=>{
-    // #9993: complex components are unnamed. Legacy descriptors use name
-    // for the component's type, unlike named fields in an ordinary HFA.
-    const t=m.type??m.name;
-    const normalized=t==null?null:String(t).toLowerCase().replace(/\b(?:const|volatile|restrict|__restrict|__restrict__)\b/g,' ').trim().replace(/\s+/g,' ');
-    return m.bits===width && m.bytes===width/8 && m.byteOffset===i*width/8 &&
-      !memberTreeExplicitNonFp(m) && (normalized===null || spellings.includes(normalized));
-  });
-}
+
 // AUDIT-R2-D-01: mirror the native TypeDesc boundary. A pointer-like
 // aggregate tag (e.g. struct Block) cannot override explicit ABI metadata.
 // Regression: tests/abi/issue-9993-complex-type-names.test.mjs.
@@ -731,42 +685,64 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
   if (isUnsupportedAAPCS64VariantPCS(protoConvention)) {
     return { reg: null, regs: [], partial: true, unsupported: true, callingConvention: protoConvention, reason: 'aapcs64-variant-pcs-unsupported' };
   }
+  return classifyAAPCS64Return(proto, opts);
+}
+
+export function classifyAAPCS64FunctionReturn(opts = {}, swiftAggregateEvidence = false) {
+  const proto = opts?.functionPrototype || opts?.prototype || null;
+  const invalidKind = invalidStructuredReturnKind(proto);
+  if (invalidKind) return invalidKind;
+  const convention = opts?.callingConvention || proto?.callingConvention
+    || (opts?.abiMetadata?.aarch64VariantPcs ? 'aarch64-variant-pcs' : null);
+  if (isUnsupportedAAPCS64VariantPCS(convention)) {
+    return { reg: null, regs: [], partial: true, unsupported: true, callingConvention: convention, reason: 'aapcs64-variant-pcs-unsupported' };
+  }
+  return classifyAAPCS64Return(proto, opts, { functionReturn:true, swiftAggregateEvidence });
+}
+
+// Only the function classifier accepts return type and width overrides.
+// The call classifier uses the bound prototype even when its caller supplies
+// different defaults. See tests/abi/issue-9993-complex-type-names.test.mjs.
+function classifyAAPCS64Return(proto, opts, { functionReturn = false, swiftAggregateEvidence = false } = {}) {
+  const overrides = functionReturn ? opts : null;
   const pointerBits = Number(opts?.pointerBits) || (opts?.dataModel === 'ilp32' ? 32 : 64);
-  const type = String(proto.returnType || proto.ret || proto.result || '').toLowerCase();
-  const cls = String(proto.returnClass || proto.abiClass || proto.resultClass || '').toLowerCase();
+  const type = String(overrides?.returnType || proto?.returnType || proto?.ret || proto?.result || '').toLowerCase();
+  const cls = String(overrides?.returnClass || proto?.returnClass || proto?.abiClass || proto?.resultClass || '').toLowerCase();
   const isPointer = opts?.pointer === true || opts?.isPointer === true || hasAAPCS64PointerEvidence(proto, type, cls, true);
-  if (proto.void === true || type === 'void' || cls === 'void') return null;
-  const returnAggregate = proto.returnAggregate && typeof proto.returnAggregate === 'object'
+  if (functionReturn && (opts?.returnsValue === false || proto?.returnsValue === false)) return null;
+  if (proto?.void === true || type === 'void' || cls === 'void') return null;
+  const returnAggregate = proto?.returnAggregate && typeof proto.returnAggregate === 'object'
     && !Array.isArray(proto.returnAggregate) ? proto.returnAggregate : null;
-  const malformedReturnAggregate = Object.hasOwn(proto, 'returnAggregate')
-    && proto.returnAggregate != null && typeof proto.returnAggregate !== 'boolean'
+  const malformedReturnAggregate = Object.hasOwn(proto || {}, 'returnAggregate')
+    && proto?.returnAggregate != null && typeof proto.returnAggregate !== 'boolean'
     && !returnAggregate;
-  const isComplex = complexTypeSpelling(type, cls, aggregateLayoutDescriptorPresent(proto) || proto?.aggregate === true || proto?.isAggregate === true);
-  const aggregate=!isPointer&&(proto.aggregate===true||proto.isAggregate===true||!!returnAggregate
+  const isComplex = complexTypeSpelling(type, cls, swiftAggregateEvidence === true ||
+    aggregateLayoutDescriptorPresent(proto) || proto?.aggregate === true || proto?.isAggregate === true);
+  const aggregate=!isPointer&&(proto?.aggregate===true||proto?.isAggregate===true||!!returnAggregate
     || aggregateLayoutDescriptorPresent(proto)
     || malformedReturnAggregate
     || isComplex
     ||/\b(?:aggregate|struct|union|record|array|composite)\b/.test(type+' '+cls));
-  const explicitReturnBits = explicitReturnBitsOf(proto.returnBits, proto.bits);
+  const explicitReturnBits = explicitReturnBitsOf(overrides?.returnBits, proto?.returnBits, proto?.bits);
   if (!isPointer && isComplex && !aggregateLayoutDescriptorPresent(proto) && !malformedReturnAggregate) {
     if (proto?.indirectResult === true || cls === 'indirect') return explicitReturnBits != null ? indirectReturnResult(pointerBits) : { reg:null, regs:[], bits:null, bytes:null, aggregate:true, partial:true, reason:'aapcs64-aggregate-return-size-not-proven' };
-    return complexReturnWithoutLayout(proto, type, cls, opts, explicitReturnBits);
+    return complexReturnWithoutLayout(proto, type, cls, opts, explicitReturnBits, functionReturn);
   }
   const aggregateLayout = aggregate ? aggregateReturnLayout(proto, explicitReturnBits) : null;
   if (aggregate && !aggregateLayout) {
     return { reg:null, regs:[], bits:explicitReturnBits, bytes:null, aggregate:true, partial:true,
       reason:'aapcs64-aggregate-return-size-layout-unproven' };
   }
-  if ((proto.indirectResult === true || cls === 'indirect') && aggregate && explicitReturnBits == null) {
+  if ((proto?.indirectResult === true || cls === 'indirect') && aggregate && explicitReturnBits == null) {
     return { reg:null, regs:[], bits:null, bytes:null, aggregate:true, partial:true,
       reason:'aapcs64-aggregate-return-size-not-proven' };
   }
-  if (proto.indirectResult === true || cls === 'indirect') return indirectReturnResult(pointerBits);
+  if (proto?.indirectResult === true || cls === 'indirect') return indirectReturnResult(pointerBits);
   if (!isPointer && scalableReturnClass(proto,type,cls)) return null;
   const isLongDouble = !isPointer && !aggregate && /\blong\s+double\b/.test(type);
   const returnBits = aggregate
     ? explicitReturnBits ?? aggregateLayout?.bits ?? null
-    : returnBitsOf(proto.returnBits, proto.bits, isPointer ? pointerBits : (isLongDouble ? 128 : null));
+    : returnBitsOf(overrides?.returnBits, proto?.returnBits, proto?.bits, isPointer ? pointerBits : (isLongDouble ? 128 : null));
   if (aggregate && returnBits == null) {
     return { reg:null, regs:[], bits:null, bytes:null, aggregate:true, partial:true,
       reason:'aapcs64-aggregate-return-size-not-proven' };
@@ -807,6 +783,9 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
     const fpBits = (explicitReturnBits == null && /^(?:(?:const|volatile|restrict)\s+)*(?:long\s+double|_float128|__float128)\b/.test(type)) ? 128 : returnBits;
     return { reg:'v0', bits:fpBits };
   }
+  // A width alone can classify a wide call result. A function needs
+  // independent evidence that it returns an integer or aggregate.
+  if (functionReturn && !type && !cls && opts?.returnsValue !== true && proto?.returnsValue !== true) return null;
   const wideInteger=!aggregate&&(/(?:unsigned\s+)?__int128|int128_t|uint128_t/.test(type+' '+cls)||returnBits===128);
   if (aggregate && returnBits>128) return indirectReturnResult(pointerBits);
   if ((aggregate && returnBits>64) || wideInteger) {
@@ -819,108 +798,7 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
     return { reg:'x0', regs:['x0'], bits:returnBits, bytes:8, aggregate:true,
       abiClass:'integer-aggregate', pieces:pieces || [] };
   }
-  if (type || cls || proto.returnsValue === true) return { reg:'x0', bits:returnBits };
-  return null;
-}
-
-export function classifyAAPCS64FunctionReturn(opts = {}, swiftAggregateEvidence = false) {
-  const proto = opts?.functionPrototype || opts?.prototype || null;
-  const invalidKind = invalidStructuredReturnKind(proto);
-  if (invalidKind) return invalidKind;
-  const convention = opts?.callingConvention || proto?.callingConvention
-    || (opts?.abiMetadata?.aarch64VariantPcs ? 'aarch64-variant-pcs' : null);
-  if (isUnsupportedAAPCS64VariantPCS(convention)) {
-    return { reg: null, regs: [], partial: true, unsupported: true, callingConvention: convention, reason: 'aapcs64-variant-pcs-unsupported' };
-  }
-  const pointerBits = Number(opts?.pointerBits) || (opts?.dataModel === 'ilp32' ? 32 : 64);
-  const type = String(opts?.returnType || proto?.returnType || proto?.ret || proto?.result || '').toLowerCase();
-  const cls = String(opts?.returnClass || proto?.returnClass || proto?.abiClass || proto?.resultClass || '').toLowerCase();
-  const isPointer = opts?.pointer === true || opts?.isPointer === true || hasAAPCS64PointerEvidence(proto, type, cls, true);
-  if (opts?.returnsValue === false || proto?.returnsValue === false || proto?.void === true || type === 'void' || cls === 'void') return null;
-  const returnAggregate = proto?.returnAggregate && typeof proto.returnAggregate === 'object'
-    && !Array.isArray(proto.returnAggregate) ? proto.returnAggregate : null;
-  const malformedReturnAggregate = Object.hasOwn(proto || {}, 'returnAggregate')
-    && proto?.returnAggregate != null && typeof proto.returnAggregate !== 'boolean'
-    && !returnAggregate;
-  const isComplex = complexTypeSpelling(type, cls, swiftAggregateEvidence === true ||
-    aggregateLayoutDescriptorPresent(proto) || proto?.aggregate === true || proto?.isAggregate === true);
-  const aggregate=!isPointer&&(proto?.aggregate===true||proto?.isAggregate===true||!!returnAggregate
-    || aggregateLayoutDescriptorPresent(proto)
-    || malformedReturnAggregate
-    || isComplex
-    ||/\b(?:aggregate|struct|union|record|array|composite)\b/.test(type+' '+cls));
-  const explicitReturnBits = explicitReturnBitsOf(opts?.returnBits, proto?.returnBits, proto?.bits);
-  if (!isPointer && isComplex && !aggregateLayoutDescriptorPresent(proto) && !malformedReturnAggregate) {
-    if (proto?.indirectResult === true || cls === 'indirect') return explicitReturnBits != null ? indirectReturnResult(pointerBits) : { reg:null, regs:[], bits:null, bytes:null, aggregate:true, partial:true, reason:'aapcs64-aggregate-return-size-not-proven' };
-    return complexReturnWithoutLayout(proto, type, cls, opts, explicitReturnBits, true);
-  }
-  const aggregateLayout = aggregate ? aggregateReturnLayout(proto, explicitReturnBits) : null;
-  if (aggregate && !aggregateLayout) {
-    return { reg:null, regs:[], bits:explicitReturnBits, bytes:null, aggregate:true, partial:true,
-      reason:'aapcs64-aggregate-return-size-layout-unproven' };
-  }
-  if ((proto?.indirectResult === true || cls === 'indirect') && aggregate && explicitReturnBits == null) {
-    return { reg:null, regs:[], bits:null, bytes:null, aggregate:true, partial:true,
-      reason:'aapcs64-aggregate-return-size-not-proven' };
-  }
-  if (proto?.indirectResult === true || cls === 'indirect') return indirectReturnResult(pointerBits);
-  if (!isPointer && scalableReturnClass(proto,type,cls)) return null;
-  const isLongDouble = !isPointer && !aggregate && /\blong\s+double\b/.test(type);
-  const returnBits = aggregate
-    ? explicitReturnBits ?? aggregateLayout?.bits ?? null
-    : returnBitsOf(opts?.returnBits, proto?.returnBits, proto?.bits, isPointer ? pointerBits : (isLongDouble ? 128 : null));
-  if (aggregate && returnBits == null) {
-    return { reg:null, regs:[], bits:null, bytes:null, aggregate:true, partial:true,
-      reason:'aapcs64-aggregate-return-size-not-proven' };
-  }
-  if (!isPointer) {
-    const hfaMeta = aggregateBoolean(proto, 'hfa');
-    const hvaMeta = aggregateBoolean(proto, 'hva');
-    if (hfaMeta.value === null || hvaMeta.value === null) {
-      return { reg:null, regs:[], bits:returnBits, aggregate, partial:true,
-        abiClass:'aggregate-metadata-unproven', reason:'aapcs64-return-hfa-hva-metadata-invalid' };
-    }
-  }
-  if (aggregate && aggregateLayout?.bytes > Math.ceil(returnBits / 8)) {
-    if (aggregateLayout.bytes > 16) return indirectReturnResult(pointerBits);
-    return { reg:null, regs:[], bits:returnBits, bytes:aggregateLayout.bytes, aggregate:true, partial:true,
-      reason:'aapcs64-padded-aggregate-return-layout-not-represented' };
-  }
-  if (returnBits == null) return null;
-  const homogeneous = !isPointer ? homogeneousReturnInfo(proto, cls, returnBits, aggregateLayout, isComplex ? type : null, opts?.longDoubleBits === 64 ? 64 : 128) : null;
-  if (homogeneous?.metadataInvalid) {
-    return { reg:null, regs:[], bits:returnBits, aggregate, partial:true,
-      abiClass:'aggregate-metadata-unproven', reason:'aapcs64-return-hfa-hva-metadata-invalid' };
-  }
-  if (homogeneous?.invalid) return { reg:null, regs:[], bits:returnBits, aggregate:true, partial:true, reason:'aapcs64-homogeneous-return-layout-not-proven' };
-  if (homogeneous) {
-    const pieces = homogeneousReturnPieces(homogeneous);
-    return {
-      reg:pieces[0].reg, regs:pieces.map((piece) => piece.reg), pieces,
-      bits:returnBits, bytes:homogeneous.bytes, aggregate:true,
-      abiClass:homogeneous.kind, members:homogeneous.members,
-      elementBits:homogeneous.elementBits, homogeneousLayoutProven:true,
-    };
-  }
-  if (scalarFpReturn(type, cls, isPointer, aggregate)) {
-    const fpBits = (explicitReturnBits == null && /^(?:(?:const|volatile|restrict)\s+)*(?:long\s+double|_float128|__float128)\b/.test(type)) ? 128 : returnBits;
-    return { reg:'v0', bits:fpBits };
-  }
-  if (type || cls || opts?.returnsValue === true || proto?.returnsValue === true) {
-    const wideInteger=!aggregate&&(/(?:unsigned\s+)?__int128|int128_t|uint128_t/.test(type+' '+cls)||returnBits===128);
-    if (aggregate && returnBits>128) return indirectReturnResult(pointerBits);
-    if ((aggregate && returnBits>64) || wideInteger) {
-      const pieces = aggregateReturnPieces(returnBits);
-      if (!pieces) return { reg:null, partial:true, aggregate:true, reason:'aapcs64-aggregate-return-width-not-proven' };
-      return {reg:'x0',regs:pieces.map((piece) => piece.reg),bits:returnBits,bytes:pieces.length * 8,aggregate,wideInteger,pieces};
-    }
-    if (aggregate) {
-      const pieces = aggregateReturnPieces(returnBits);
-      return { reg:'x0', regs:['x0'], bits:returnBits, bytes:8, aggregate:true,
-        abiClass:'integer-aggregate', pieces:pieces || [] };
-    }
-    return { reg:'x0', bits:returnBits };
-  }
+  if (functionReturn || type || cls || proto.returnsValue === true) return { reg:'x0', bits:returnBits };
   return null;
 }
 
@@ -975,16 +853,16 @@ export const AAPCS64_ABI = new ABIPlugin({
 
 export const AAPCS64_ILP32_ABI = new ABIPlugin({
   id:'aapcs64-ilp32', semanticVersion:'1', architectureId:'arm64',
-  platformPredicate:({ platform }) => !platform || platform === 'linux' || platform === 'android' || platform === 'unknown',
+  platformPredicate:AAPCS64_ABI.platformPredicate,
   callingConventions:()=>Object.freeze(['aapcs64-ilp32', 'ilp32']),
   classifyArguments:(insn, opts = {}) => classifyAAPCS64Arguments(insn, { ...opts, dataModel:'ilp32', pointerBits:32 }),
   classifyCallReturn:(insn, opts = {}) => classifyAAPCS64CallReturn(insn, { ...opts, dataModel:'ilp32', pointerBits:32 }),
   classifyFunctionReturn:(opts = {}) => classifyAAPCS64FunctionReturn({ ...opts, dataModel:'ilp32', pointerBits:32 }),
   classifyEntryRegister:AAPCS64_ABI.classifyEntryRegister,
-  callerSaved:(context)=>callerSavedFor(context),
-  calleeSaved:()=>CALLEE_SAVED,
-  stackRules:()=>Object.freeze({ alignment:16, stackGrows:'down', argumentSlotBytes:8, variadicRegisterSaveAreas:true }),
-  redZone:()=>0,
-  unwindRules:()=>Object.freeze({ framePointer:'x29', linkRegister:'x30' }),
-  defaultUnknownCallEffects:(context)=>Object.freeze({ registerClobbers:callerSavedFor(context), memoryEffects:'unknown', mayThrow:true, stackArguments:'unknown', stackArgsMayContainPointers:true }),
+  callerSaved:AAPCS64_ABI.callerSaved,
+  calleeSaved:AAPCS64_ABI.calleeSaved,
+  stackRules:AAPCS64_ABI.stackRules,
+  redZone:AAPCS64_ABI.redZone,
+  unwindRules:AAPCS64_ABI.unwindRules,
+  defaultUnknownCallEffects:AAPCS64_ABI.defaultUnknownCallEffects,
 });

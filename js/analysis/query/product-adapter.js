@@ -1,3 +1,4 @@
+import { isPlainObject } from '../../core/validation.js';
 import { createAppAnalysisQueryAdapter as createBaseAdapter } from './app-adapter.js';
 import { scopedImmutableSourceIdentity } from './scoped-host.js';
 import { stableDigest, jsonSafe } from '../../core/identity/index.js';
@@ -6,7 +7,7 @@ import { runtimeEvidenceForApp } from '../../runtime/app-runtime.js';
 const SAFE_ROUTE = Symbol('analysis-query-safe-ui-route');
 const SAFE_FUNCTION_DISCOVERY = Symbol('analysis-query-function-discovery-single-flight');
 
-function abortIfNeeded(signal) {
+export function abortIfNeeded(signal) {
   if (!signal?.aborted) return;
   if (signal.reason instanceof Error) throw signal.reason;
   const error = new Error('AbortError');
@@ -84,12 +85,6 @@ function nonNegativeSafeInteger(value, fallback, code) {
   if (value == null) return fallback;
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw new TypeError(code);
   return value;
-}
-
-function isPlainObject(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
 }
 
 // Snapshot identity dimensions are authority-bearing scalars. A structured

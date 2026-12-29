@@ -812,3 +812,21 @@ test('identical replay includes product and edge facts, not only executable-edge
       [...b.facts.entries()].map(([id, fact]) => [id, fact.range.kind, fact.range.lower, fact.range.upper, fact.congruence.modulus]));
   }
 });
+
+test('shared pass cancellation and limits preserve the strict budget contract', async () => {
+  const { passAborted, passLimits, transactionAborted } = await import('../../../js/decompiler/phase8/contract.js');
+  const budget = {
+    cancel: true,
+    shouldAbort() { return this.cancel; },
+    limits: { zero: 0, valid: 3, fractional: 0.5, negative: -1, extra: 7 },
+  };
+  assert.equal(passAborted(budget), true);
+  budget.cancel = 1;
+  assert.equal(passAborted(budget), false);
+  assert.equal(passAborted({}), false);
+  assert.equal(passAborted({ shouldAbort() { throw new Error('cancelled'); } }), true);
+  assert.equal(passAborted(null), true);
+  assert.equal(transactionAborted(null), false);
+  assert.deepEqual(passLimits({ zero: 1, valid: 1, fractional: 4, negative: 5 }, budget),
+    { zero: 0, valid: 3, fractional: 4, negative: 5 });
+});

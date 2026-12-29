@@ -1,6 +1,7 @@
 /**
  * Objective-C / Swift 5 metadata WASM scanner with 100% parity JS fallback.
  */
+import { resolveRelative32Va, toU8, U64_MAX } from './common/scanner-input.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { isRetiredEngine, withScannerScratch } from '../core/wasm-scratch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
@@ -17,14 +18,6 @@ const SAFE_MAX_OUT = 262144;
 const DEFAULT_MAX_OUT = 65536;
 const PAC_MASK_48 = 0x0000ffffffffffffn;
 const TARGET_MASK_36 = 0xfffffffffn;
-const U64_MAX = 0xffffffffffffffffn;
-
-function toU8(bytes) {
-  if (bytes instanceof Uint8Array) return bytes;
-  if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
-  return null;
-}
 
 function clampMaxOut(rawMaxOut) {
   const n = Number(rawMaxOut);
@@ -85,21 +78,6 @@ function resolveWasmExports(opts, requiredFnName, metricTag) {
     recordFallback(`${metricTag}:init_error`);
     return null;
   }
-}
-
-function resolveRel32VaJs(secVa, off, disp) {
-  if (disp === 0) return null;
-  const uoff = BigInt(off);
-  if (uoff > U64_MAX - secVa) return null;
-  const slotVa = secVa + uoff;
-  if (disp < 0) {
-    const mag = BigInt(-disp);
-    if (mag > slotVa) return null;
-    return slotVa - mag;
-  }
-  const pos = BigInt(disp);
-  if (pos > U64_MAX - slotVa) return null;
-  return slotVa + pos;
 }
 
 function alignChunkSize(requestedChunkSize, defaultMax, align, minSize) {
@@ -353,7 +331,7 @@ function scanSwift5Rel32ChunkJs(chunk, chunkStart, chunkSecVa, inFlags, maxOut) 
     const effDisp = allowIndirect ? (disp & ~1) : disp;
     if (effDisp === 0) continue;
 
-    const targetVa = resolveRel32VaJs(chunkSecVa, off, effDisp);
+    const targetVa = resolveRelative32Va(chunkSecVa, off, effDisp);
     if (targetVa === null) continue;
 
     out.push({
@@ -513,7 +491,7 @@ function parseSingleFieldMdJs(u8, offset, secVa) {
   let flags = 0;
   let mangledTypeNameVa = 0n;
   if (mangledTypeName !== 0) {
-    const va = resolveRel32VaJs(secVa, offset, mangledTypeName);
+    const va = resolveRelative32Va(secVa, offset, mangledTypeName);
     if (va !== null) {
       mangledTypeNameVa = va;
       flags |= 1;

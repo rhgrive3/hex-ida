@@ -1,3 +1,5 @@
+import { record, positiveInteger, nonNegativeInteger, safeEnd } from './descriptor.js';
+
 /*
  * Canonical aggregate layout evidence shared by ABI profiles.
  *
@@ -8,21 +10,6 @@
  * cover the complete object. This module validates only that evidence; it
  * does not select registers or implement any ABI's placement rules.
  */
-
-function record(value) { return !!value && typeof value === 'object' && !Array.isArray(value); }
-
-function positiveInteger(value) {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
-}
-
-function nonNegativeInteger(value) {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
-}
-
-function safeEnd(offset, bytes) {
-  const end = offset + bytes;
-  return Number.isSafeInteger(end) && end > offset ? end : null;
-}
 
 const AMBIGUOUS = Symbol('ambiguous-aggregate-layout-field');
 

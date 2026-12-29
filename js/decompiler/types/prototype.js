@@ -607,6 +607,12 @@ function registerArguments(ir, types, opts, ctx) {
   if (!ctx.supported) return [];
   const candidates = registerCandidates(ctx);
   const canonicalEntries = canonicalFunctionArgumentEntries(ctx, opts);
+  const normalizePiece = (piece, index) => ({
+    ...piece,
+    index:Number.isInteger(Number(piece?.index)) ? Number(piece.index) : index,
+    piece:Number.isInteger(Number(piece?.piece)) ? Number(piece.piece) : index,
+    reg:piece?.reg ? ctx.canonical(piece.reg) : null,
+  });
   const out = [];
   const seen = new Set();
   for (const [rawReg, value] of ir?.args?.entries?.() || []) {
@@ -660,12 +666,7 @@ function registerArguments(ir, types, opts, ctx) {
       evidence:`entry SSA use classified by ABI ${ctx.adapter.id}`,
       ...(candidate.aggregate ? {
         aggregate:true,
-        pieces:(candidate.pieces || candidate.regs.map((pieceReg, index) => ({ index, piece:index, reg:pieceReg, bits:candidate.bits ?? null }))).map((piece, index) => ({
-          ...piece,
-          index:Number.isInteger(Number(piece?.index)) ? Number(piece.index) : index,
-          piece:Number.isInteger(Number(piece?.piece)) ? Number(piece.piece) : index,
-          reg:piece?.reg ? ctx.canonical(piece.reg) : null,
-        })),
+        pieces:(candidate.pieces || candidate.regs.map((pieceReg, index) => ({ index, piece:index, reg:pieceReg, bits:candidate.bits ?? null }))).map(normalizePiece),
       } : {}),
     });
   }
@@ -693,12 +694,7 @@ function registerArguments(ir, types, opts, ctx) {
           abiClass:entry.abiClass || first.abiClass,
           pointer:entry.pointer === true,
           bits:entry.bits ?? first.bits ?? null,
-          pieces:entry.pieces.map((piece, index) => ({
-            ...piece,
-            index:Number.isInteger(Number(piece?.index)) ? Number(piece.index) : index,
-            piece:Number.isInteger(Number(piece?.piece)) ? Number(piece.piece) : index,
-            reg:piece?.reg ? ctx.canonical(piece.reg) : null,
-          })),
+          pieces:entry.pieces.map(normalizePiece),
           aggregateLayoutComplete:entry.partial !== true && entry.possible !== true && entry.mustUse !== false,
           sourceOrderKnown:true,
           evidence:`canonical ABI ${ctx.adapter.semanticIdentity} aggregate declaration`,

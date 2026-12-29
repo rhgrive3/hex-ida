@@ -1,3 +1,4 @@
+import { splitLimit } from '../core/budgets/region-scan.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { requestUsesEngine } from '../core/hex-engine-bridge.js';
 import { runDiffInWorker } from './runtime.js';
@@ -86,13 +87,12 @@ function executableRegions(regions) {
     try { return region?.exec === true && BigInt(region.size ?? 0) > 0n && !region.zerofill; } catch { return false; }
   }).sort((a, b) => BigInt(a.vmAddr) < BigInt(b.vmAddr) ? -1 : BigInt(a.vmAddr) > BigInt(b.vmAddr) ? 1 : 0);
 }
-function splitLimit(remaining, size, remainingBytes) {
-  if (!(remaining > 0) || remainingBytes <= 0n) return 0;
-  return Math.max(1, Math.min(remaining, Number((BigInt(remaining) * size + remainingBytes - 1n) / remainingBytes)));
-}
-async function discoverBaselineFunctions(baseline, { signal = null, onProgress = null, autoWasm = false } = {}) {
+async function discoverBaselineFunctions(baseline, { signal = null, onProgress = null, autoWasm = false, scanSeededRegions = false } = {}) {
   const symbols = baseline?.symbols;
-  if (!symbols || symbols.functionStartsComplete === true) return symbols;
+  // The demand-driven current-file path scans executable regions even when
+  // metadata seeds are exact: e.g. Mach-O function starts omit import stubs.
+  // Metadata completeness alone must not skip only the baseline discovery.
+  if (!symbols || (!scanSeededRegions && symbols.functionStartsComplete === true)) return symbols;
   const regions = executableRegions(baseline?.slice?.regions || []);
   if (!regions.length || typeof baseline?.backend?.guessFunctions !== 'function') return symbols;
   let remaining = Math.max(0, DISCOVERY_GLOBAL_CAP - Math.min(DISCOVERY_GLOBAL_CAP, symbols.functionCount || 0));
@@ -114,7 +114,7 @@ async function discoverBaselineFunctions(baseline, { signal = null, onProgress =
     try {
       const result = await requestWithSignal(request, signal);
       const rawStarts = result?.starts;
-      if (rawStarts != null && !Array.isArray(rawStarts)) {
+      if (rawStarts != null && !Array.isArray(rawStarts) && !(rawStarts instanceof BigUint64Array)) {
         results.push({ regionId:region.id, complete:false, malformed:true, discovered:0 });
         reasons.push(`${region.id}:backend-result-malformed`);
       } else {
@@ -237,7 +237,7 @@ export function installSymmetricWorkspaceDiff(app) {
     try {
       // REG-ARM64-ENGINE-ONLY: both sides of a comparison find their functions
       // in the same way, or a changed boundary looks like a changed program.
-      await discoverBaselineFunctions(baseline, { ...options, autoWasm:requestUsesEngine(app, null) && /^arm64e?$/i.test(baseline?.architecture ?? '') });
+      await discoverBaselineFunctions(baseline, { ...options, scanSeededRegions:!!app.__demandDrivenAnalysisVersion, autoWasm:requestUsesEngine(app, null) && /^arm64e?$/i.test(baseline?.architecture ?? '') });
       throwIfAborted(options.signal);
       assertCurrent();
       baseline.functions = await createSymmetricCodeFunctionSet({

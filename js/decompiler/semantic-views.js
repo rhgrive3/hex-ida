@@ -2,7 +2,7 @@ import { OP, MK } from '../ir.js';
 import { isExactOperandForwardMove } from './semantic-core.js';
 import * as projector from '../semantics/compat/semantic-ir-v2-to-v1.js';
 import * as facade from '../ir-core.js';
-import { createProjectionIrObserver, PROJECTION_LIMITS } from '../core/identity/live-data.js';
+import { createProjectionIrObserver, createWriteListCombiner, PROJECTION_LIMITS } from '../core/identity/live-data.js';
 
 const viewBatches = new WeakMap(), expectedViews = new WeakMap();
 const MAX_VIEW_EVENTS = 1024, MAX_VIEW_WRITES = 4096, MAX_VIEW_HANDOFFS = 32;
@@ -142,22 +142,7 @@ function performView(ir, writer, source, operation, before, after, inputs, relat
   writer.selections.push({ selection, offset:event.offset });
 }
 
-const combinedWriteListCache = new WeakMap();
-function combinedWriteList(first, second) {
-  if (!second || second.length === 0) return first;
-  if (!first || first.length === 0) return second;
-  if (!Object.isFrozen(first) || !Object.isFrozen(second)) {
-    return Object.freeze([...first, ...second]);
-  }
-  let bySecond = combinedWriteListCache.get(first);
-  if (!bySecond) combinedWriteListCache.set(first, bySecond = new WeakMap());
-  let combined = bySecond.get(second);
-  if (!combined) {
-    combined = Object.freeze([...first, ...second]);
-    bySecond.set(second, combined);
-  }
-  return combined;
-}
+const combinedWriteList = createWriteListCombiner();
 
 function sealViewWriter(ir, writer) {
   if (writer.unavailable || !writer.events.length && !writer.prior) return;

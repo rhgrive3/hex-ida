@@ -468,8 +468,23 @@ struct Dictionary {
   bool test(Check key, Text s) {
     return vm.search(checks[key],s).start!=none;
   }
+  // REG-SCRAMBLED-LABEL (tests/wasm-auto-rank.test.mjs). bainary-test keeps
+  // scrambled bytes in __const that are all printable and end with zero:
+  // "<k?CC:;;C:ooo@A<<=pl>;=pAlkACm;l>kBm>lCkkoCommB@pAAB:<<k@Ap:n<o". The
+  // "Ap" in it was reported as a text about stamina. A text with six of the
+  // seven characters : to @ and no space or other sign is such data. A type,
+  // a path, an address or a format has another sign or fewer of these, and
+  // "Stamina=a;b:c<d>" has five.
+  static bool scrambled(Text s) {
+    U seen=0;
+    for(U i=0;i<s.n;++i) {
+      if(s[i]>=':' && s[i]<='@') seen|=1u<<(s[i]-':');
+      else if(!upper(s[i]) && !lower(s[i]) && !digit(s[i])) return false;
+    }
+    return __builtin_popcount(seen)>=6;
+  }
   bool exclude(Text s) {
-    if(s.n<2) return true;
+    if(s.n<2 || scrambled(s)) return true;
     if(s.n>=12 && find(s,lit(u"aAbBcCdDeFgG"))!=none) return true;
     U punct=0;
     bool high=false;
@@ -1084,9 +1099,20 @@ const Rule* vendor_rule(Dictionary& d,Text name,U kind) {
 }
 void vendor(Dictionary& d,Text name,Memory mem,U mode,U row,Output& out) {
   if(mode==VendorSymbol) {
+    const bool objc=name[0]=='-' || name[0]=='+';
     Buf b(mem,name.n*3+8,d.vm.failed);
     auto owner=owner_of(name,b);
     if(owner.n) name=owner;
+    // REG-IMPORTED-CATEGORY-VENDOR (tests/objc-imported-category-names.test.mjs):
+    // -[UIView(FBViewpointOcclusionDetectingTrackable) vp_level] extends a class
+    // of the system. Only its category says that the code belongs to an SDK.
+    const U open=objc?find(owner,lit(u"(")):none;
+    if(open<owner.n && open && open+2<owner.n && owner[owner.n-1]==')') {
+      const U before=out.used;
+      vendor(d,owner,mem,VendorName,row,out);
+      if(out.used==before) vendor(d,owner.slice(open+1,owner.n-1),mem,VendorName,row,out);
+      return;
+    }
   }
   auto direct=vendor_rule(d,name,7);
   if(direct) out.push(row,direct->id,7,0);

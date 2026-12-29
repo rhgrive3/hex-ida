@@ -1,59 +1,32 @@
 import { ABIPlugin } from './registry.js';
 import { aggregateLayoutDescriptorPresent, canonicalAggregateLayout } from './aggregate-layout.js';
+import {
+  RFLAGS_CLOBBERS, VECTOR_YMM_ALL, VECTOR_ZMMH_ALL, FLOATING_SCALAR_TYPE_RE,
+  normalizeX64ClobberStateIds, normalizedType, isExplicitBuiltinReturnType,
+} from './x86-common.js';
+import { align, callPrototypeOf, parameterList } from './descriptor.js';
 
 const INTEGER_ARGUMENT_REGISTERS = Object.freeze(['rdi','rsi','rdx','rcx','r8','r9']);
 const VECTOR_ARGUMENT_REGISTERS = Object.freeze(Array.from({ length:8 }, (_value, index) => `xmm${index}`));
-const RFLAGS_CLOBBERS = Object.freeze([
-  'RFLAGS.CF','RFLAGS.PF','RFLAGS.AF','RFLAGS.ZF','RFLAGS.SF','RFLAGS.OF','RFLAGS.DF',
-]);
 const VECTOR_XMM_CALLER_SAVED = Object.freeze(Array.from({ length:16 }, (_value, index) => `xmm${index}`));
-const VECTOR_YMM_CALLER_SAVED = Object.freeze(Array.from({ length:16 }, (_value, index) => `ymm${index}`));
-const VECTOR_ZMMH_CALLER_SAVED = Object.freeze(Array.from({ length:16 }, (_value, index) => `zmmh${index}`));
 const CALLER_SAVED_PHYSICAL_STATES = Object.freeze([
   'rax','rcx','rdx','rsi','rdi','r8','r9','r10','r11','rflags',
   ...RFLAGS_CLOBBERS,
-  ...VECTOR_YMM_CALLER_SAVED,
-  ...VECTOR_ZMMH_CALLER_SAVED,
+  ...VECTOR_YMM_ALL,
+  ...VECTOR_ZMMH_ALL,
 ]);
 const CALLER_SAVED = Object.freeze([
   'rax','rcx','rdx','rsi','rdi','r8','r9','r10','r11','rflags',
   ...RFLAGS_CLOBBERS,
   ...VECTOR_XMM_CALLER_SAVED,
-  ...VECTOR_YMM_CALLER_SAVED,
-  ...VECTOR_ZMMH_CALLER_SAVED,
+  ...VECTOR_YMM_ALL,
+  ...VECTOR_ZMMH_ALL,
 ]);
-const FLOATING_SCALAR_TYPE_RE = /(?:^|\s)(?:float|floating|double|_float16|__fp16|f16|fp16|half|f32|f64)(?:\s|$)|\bfp\b/;
 
 export function normalizeSysVAMD64ClobberStateIds(clobbers = CALLER_SAVED) {
-  const out = [];
-  const seen = new Set();
-  const add = (id) => {
-    if (typeof id !== 'string' || !id || seen.has(id)) return;
-    seen.add(id);
-    out.push(id);
-  };
-  for (const raw of Array.isArray(clobbers) ? clobbers : []) {
-    if (typeof raw !== 'string' || !raw) continue;
-    const lower = raw.trim().toLowerCase();
-    const xmmMatch = /^xmm([0-9]|1[0-5])$/.exec(lower);
-    if (xmmMatch) {
-      add(`ymm${xmmMatch[1]}`);
-      add(`zmmh${xmmMatch[1]}`);
-      continue;
-    }
-    if (lower === 'rflags' || lower === 'eflags' || lower === 'flags') {
-      add('rflags');
-      for (const flag of RFLAGS_CLOBBERS) add(flag);
-      continue;
-    }
-    if (/^rflags\.(?:cf|pf|af|zf|sf|of|df)$/.test(lower)) {
-      add(raw.trim().toUpperCase());
-      continue;
-    }
-    add(lower);
-  }
-  return Object.freeze(out);
+  return normalizeX64ClobberStateIds(clobbers);
 }
+
 const CALLEE_SAVED = Object.freeze(['rbx','rbp','rsp','r12','r13','r14','r15']);
 
 export const SYSV_AMD64_SCOPE = Object.freeze({
@@ -66,21 +39,6 @@ export const SYSV_AMD64_SCOPE = Object.freeze({
   int128:'exact-two-integer-eightbytes-with-whole-argument-register-rollback',
 });
 
-function callPrototypeOf(instruction, options) {
-  let prototype = instruction?.callPrototype ?? null;
-  if (!prototype) {
-    try { prototype = options?.callPrototypeFor?.(instruction?.callTarget ?? null, instruction) ?? null; }
-    catch { prototype = null; }
-  }
-  return prototype;
-}
-
-function parameterList(prototype) {
-  const list = prototype && (prototype.args || prototype.parameters || prototype.params || prototype.arguments);
-  return Array.isArray(list) ? list : null;
-}
-
-function normalizedType(type) { return String(type || '').trim().toLowerCase().replace(/\s+/g, ' '); }
 function normalizedReturnClass(prototype, options = {}) {
   const candidates = [options.returnClass, prototype?.returnClass, prototype?.abiClass, prototype?.resultClass];
   const raw = candidates.find((value) => value != null && value !== '');
@@ -195,10 +153,6 @@ function appendRegisterSource(sources, seen, reg, bits, extra = {}) {
   if (seen.has(reg)) return;
   seen.add(reg);
   sources.push({ t:'reg', reg, bits, ...extra });
-}
-
-function align(value, alignment) {
-  return Math.ceil(value / alignment) * alignment;
 }
 
 function declaredMaxVectorRegisterBits(options = {}) {
@@ -622,15 +576,6 @@ function aggregateReturnDescriptor(prototype, options = {}, returnBits = null) {
   return { present, layout, malformed:present && layout == null, bits:layout?.bits ?? returnBits };
 }
 
-// #10045: a new explicit builtin return type replaces inherited pointer
-// classification, but a repeated opaque typedef retains its proven metadata.
-// See tests/semantic-v2/x86-abi-floating-scalar.test.mjs.
-function isExplicitBuiltinReturnType(explicitType) {
-  const bareExplicitType = String(explicitType || '').toLowerCase()
-    .replace(/\b(?:const|volatile|restrict|__restrict|__restrict__)\b/g, '').replace(/\s+/g, ' ').trim();
-  return /^(?:(?:signed |unsigned )?(?:char|short(?: int)?|int|long(?: int| long(?: int)?)?|__int128(?:_t)?)|u?int(?:8|16|32|64|128)(?:_t)?|[iu](?:8|16|32|64)|bool|_bool|byte|half|fp16|f16|_float16|__fp16|float|double|long double|f32|f64|__m(?:128|256|512)(?:i|d)?|ptr|pointer)$/.test(bareExplicitType);
-}
-
 function hasReturnPointerEvidence(prototype, options, type, abiClass) {
   const explicitType = typeof options.returnType === 'string' && options.returnType.trim();
   const inheritedType = normalizedReturnType(prototype, {}).value;
@@ -898,37 +843,20 @@ export const SYSV_AMD64_ILP32_ABI = new ABIPlugin({
   id:'sysv-amd64-ilp32',
   semanticVersion:'2',
   architectureId:'x86_64',
-  platformPredicate:({ platform }) => !platform || ['linux','freebsd','netbsd','openbsd','solaris','unix','unknown'].includes(platform),
+  platformPredicate:SYSV_AMD64_ABI.platformPredicate,
   callingConventions:()=>Object.freeze(['sysv-amd64-ilp32', 'sysv-x32', 'ilp32']),
   classifyArguments:(insn, opts = {}) => classifySysVAMD64Arguments(insn, { ...opts, dataModel:'ilp32', pointerBits:32 }),
   classifyCallReturn:(insn, opts = {}) => classifySysVAMD64CallReturn(insn, { ...opts, dataModel:'ilp32', pointerBits:32 }),
   classifyFunctionReturn:(opts = {}) => classifySysVAMD64FunctionReturn({ ...opts, dataModel:'ilp32', pointerBits:32 }),
   classifyEntryRegister:SYSV_AMD64_ABI.classifyEntryRegister,
-  callerSaved:()=>CALLER_SAVED,
-  calleeSaved:()=>CALLEE_SAVED,
+  callerSaved:SYSV_AMD64_ABI.callerSaved,
+  calleeSaved:SYSV_AMD64_ABI.calleeSaved,
   stackRules:()=>Object.freeze({
-    alignment:16,
-    stackGrows:'down',
-    argumentSlotBytes:8,
-    returnAddressBytes:8,
-    calleeEntryAlignmentOffset:8,
-    shadowSpaceBytes:0,
-    aggregateClassification:'partial',
-    variadicRegisterSaveAreaBytes:176,
-    directionFlag:'clear-on-entry-and-return',
+    ...SYSV_AMD64_ABI.stackRules(),
     dataModel:'ilp32',
     pointerBits:32,
   }),
-  redZone:()=>128,
-  unwindRules:()=>Object.freeze({ framePointer:'rbp', returnAddress:'stack', returnAddressOffset:0 }),
-  defaultUnknownCallEffects:()=>Object.freeze({
-    registerClobbers:CALLER_SAVED,
-    physicalStateClobbers:CALLER_SAVED_PHYSICAL_STATES,
-    flagClobbers:RFLAGS_CLOBBERS,
-    memoryEffects:'unknown',
-    mayThrow:true,
-    redZonePreservedAcrossCall:false,
-    aggregateEffects:'unknown',
-    variadicEffects:'unknown',
-  }),
+  redZone:SYSV_AMD64_ABI.redZone,
+  unwindRules:SYSV_AMD64_ABI.unwindRules,
+  defaultUnknownCallEffects:SYSV_AMD64_ABI.defaultUnknownCallEffects,
 });

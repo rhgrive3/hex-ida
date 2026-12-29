@@ -43,6 +43,7 @@ enum Mod : uint8_t { Add = 1, Subtract = 2, AddConst = 4, Other = 8, FromArg = 1
 enum How : uint8_t { PlusArg = 1, MinusArg = 2, MinusOne = 4, ByFirst = 8, BySecond = 16 };
 enum Tag : uint8_t { WriteRow = 1, TextRef = 2, InlineText = 3, TextObject = 4, ObjectArg = 5, Passed = 6, ShapeRow = 7, CallEdge = 8 };
 enum RowFlag : uint8_t { Vector = 1, Global = 2, Indexed = 4, Indirect = 8 };
+constexpr uint8_t kMaskedForm = 32;      // ShapeRow.mod: the value is kept XORed with a key beside it
 
 struct Range { V kind, lo, hi; };
 struct Function { U first, last; V va; };
@@ -82,6 +83,7 @@ struct Value {
     mod : 4 = 0, x0_taint : 1 = 0, address : 1 = 0, negated : 1 = 0, mixed : 1 = 0, how : 5 = 0,
     factor : 4 = 0; // one-based argument in an FP product whose other operand is a load
 };
+constexpr U kUntouched = 15; // `factor` of a RejoinedNode; arguments go to 8
 inline bool same(const Value& a, const Value& b) {
   return a.x0_taint == b.x0_taint && a.factor == b.factor && a.generation == b.generation && a.mixed == b.mixed &&
     a.kind == b.kind && a.node == b.node && a.v == b.v && a.mod == b.mod && a.address == b.address &&
@@ -106,7 +108,7 @@ static_assert(kMaxNodes <= (1 << 13) && kMaxFunctionWords < (1 << 15) && sizeof(
 constexpr uint8_t kNodeUsesX1 = 1;
 struct Node { V off; uint16_t parent, next; uint8_t kind, selector, width, flags; };
 static_assert(sizeof(Node) == 16);
-enum NodeKind : uint8_t { GlobalSpace, ArgumentNode, ResultNode, LoadNode, ElemNode, ExpressionNode, ConstantNode, GlobalArrayNode, VersionNode, WidthNode, UnknownNode, ElementNode };
+enum NodeKind : uint8_t { GlobalSpace, ArgumentNode, ResultNode, LoadNode, ElemNode, ExpressionNode, ConstantNode, GlobalArrayNode, VersionNode, WidthNode, UnknownNode, ElementNode, MaskedNode, RejoinedNode };
 constexpr U kSpills = 48;
 struct Spill { Value value; int32_t at; U width; };
 struct Frame { Spill entries[kSpills]; U count; };
@@ -233,7 +235,31 @@ struct Output {
 
 struct CallRow { U function, site; V target; };
 static_assert(sizeof(CallRow) == 16);
-// Direct calls and tail calls of one function. No values are followed.
+constexpr U kNegative = 0x80000000u;     // CallRow.site: the callee receives a negative amount
+constexpr U kNoAmount = 0x40000000u;     // CallRow.site: which register holds the amount is not known
+// REG-MEMBER-PAYMENT (tests/member-masked-value.test.mjs): pay() is
+// add(money, -price). Both callers of add() change the money, but only the
+// other one is where it grows. Follow the register with the amount (Text.item)
+// back over plain instructions. add(table, 0, -10) takes the amount in W2: the
+// W1 before it says nothing.
+bool negative_amount(const Input& in, U first, U at, U r) {
+  for (U steps = 0; at > first && steps < 12; ++steps) {
+    const U w = in.code[--at];
+    I delta;
+    HexArm64MemAccess m;
+    if (branch_target(w, delta) || (w & 0xfc000000u) == 0x94000000u || (w & 0xfe000000u) == 0xd6000000u) return false;
+    if (hex_arm64_memory_access(w, &m)) {
+      if (m.load && !m.vector && (m.reg == r || (m.pair && m.reg2 == r) || (m.rmw && m.result_reg == r))) return false;
+      continue;
+    }
+    if (destination(w) != r) continue;
+    if ((w & 0x7fe0ffe0u) == 0x2a0003e0u) { r = w >> 16 & 31; continue; }                          // MOV
+    return (w & 0x7f2003e0u) == 0x4b0003e0u || (w & 0x7f800000u) == 0x12800000u;                  // NEG, MOVN
+  }
+  return false;
+}
+// Direct calls and tail calls of one function. No values are followed. With
+// a text table, only calls of the addresses in it.
 void calls_of(const Input& in, Output& out, U f) {
   const auto& fn = in.functions[f];
   for (U at = fn.first; at < fn.last; ++at) {
@@ -241,7 +267,11 @@ void calls_of(const Input& in, Output& out, U f) {
     if ((w & 0x7c000000u) != 0x14000000u) continue;
     const I to = I(at) + sext(w & 0x03ffffffu, 26);
     if (is_jump(w) && to >= I(fn.first) && to < I(fn.last)) continue;
-    if (auto* r = out.next<CallRow>()) *r = {f, at - fn.first, fn.va + V(to - I(fn.first)) * 4}; else return;
+    const V target = fn.va + V(to - I(fn.first)) * 4;
+    const Text* t = in.text_count ? find_text(in, target) : nullptr;
+    if (in.text_count && !t) continue;
+    const U sign = !t ? 0 : t->item < 0 || t->item > 7 ? kNoAmount : negative_amount(in, fn.first, at, U(t->item)) ? kNegative : 0;
+    if (auto* r = out.next<CallRow>()) *r = {f, (at - fn.first) | sign, target}; else return;
   }
 }
 
@@ -258,6 +288,7 @@ struct Scanner {
   bool all_escaped = false, partial = false;
   U edges[6], edge_count = 0;
   bool prepared = false;
+  U resume = 0;                          // last word of a loop followed as a whole
 
   Scanner(const Input& i, Work& w, Output& o, U f) : in(i), work(w), out(o), function(f),
     first(i.functions[f].first), last(i.functions[f].last), va(i.functions[f].va) {}
@@ -682,7 +713,218 @@ struct Scanner {
       dead = false;
     } else if (dead) { stable_only(); s.frame.count = 0; dead = false; }
     if (s.regs.r[31].kind != Stack || s.regs.r[31].mod) s.frame.count = 0;
-    if (loop) { enter_loop(at); stable_only(); }
+    if (loop && !unmask_loop(at)) { enter_loop(at); stable_only(); }
+  }
+
+  // ---- values stored XORed with a key ----
+  // REG-MEMBER-MASKED (tests/member-masked-value.test.mjs): a game that hides
+  // its money keeps "money ^ key" and "key" side by side. earn(p, n) then has
+  // neither "gold += n" nor a store: it joins the two, adds n and hands the sum
+  // to the setter of the same object. A MaskedNode is the joined value. off:
+  // first place (44 bits) and the signed distance of the second one.
+  static V masked_place(const Node& n) {
+    const V first = n.off & ((V(1) << 44) - 1);
+    const I apart = I(n.off) >> 44;
+    return apart < 0 ? first + V(apart) : first;
+  }
+  U masked_node(U parent, V first, V second, U width) {
+    const I apart = I(second - first);
+    // Two halves never overlap. Neighbours in one object: 'a ^ b' of distant
+    // fields is a comparison or a hash, not a value with its key.
+    constexpr I kApart = 64;
+    if (apart > kApart || apart < -kApart || (apart < 0 ? -apart : apart) < I(width) || first >> 44) return 0;
+    return node(MaskedNode, parent, first | V(apart) << 44, uint8_t(width));
+  }
+  // EOR of two plain loads of one object, or of a changed value with its key.
+  // Always marked Other, as every EOR: the bits identify no index or pointer.
+  bool masked(Value& out, const Value& a, const Value& b) {
+    if (from(a, MaskedNode) != from(b, MaskedNode)) {
+      const Value& sum = from(a, MaskedNode) ? a : b;
+      const Value& key = from(a, MaskedNode) ? b : a;
+      out = derived(sum);
+      // Only the key of this very pair hides the changed value again.
+      const uint8_t changed = uint8_t((sum.mod & 7) | (sum.v ? AddConst : 0));
+      if (!changed || !from(key, LoadNode) || key.mod || key.v) return true;
+      const Node pair = work.nodes[sum.node], k = work.nodes[key.node];
+      const V first = pair.off & ((V(1) << 44) - 1), second = first + V(I(pair.off) >> 44);
+      if (k.parent != pair.parent || k.width != pair.width || pair.selector || (k.off != first && k.off != second)) return true;
+      // What happened before this EOR goes into the node; the value itself starts anew, so that
+      // ((a ^ key) + 1 ^ key) + 1 is seen to change once more before its store. Every other
+      // operation clears `factor` (derived, either, uncertain).
+      if (const U id = node(RejoinedNode, sum.node, k.off == first ? second : first, uint8_t(pair.width | changed << 4))) {
+        out.node = id; out.mod = Other; out.v = 0; out.factor = kUntouched;
+        if (sum.v == ~V(0)) out.how |= MinusOne;
+      }
+      return true;
+    }
+    if (!from(a, LoadNode) || !from(b, LoadNode) || a.mod || b.mod || a.v || b.v) return false;
+    const Node x = work.nodes[a.node], y = work.nodes[b.node];
+    if (x.parent != y.parent || x.width != y.width || x.width < 4) return false;
+    const U id = masked_node(x.parent, x.off, y.off, x.width);
+    if (!id) return false;
+    out = value_of(id); out.mod = Other;
+    return true;
+  }
+  // The joined value goes back into one of its two places.
+  Value unmasked(Value v, U parent, V off, U self) const {
+    if (from(v, RejoinedNode)) { v.mod |= work.nodes[v.node].width >> 4; v.node = work.nodes[v.node].parent; }
+    const auto& n = work.nodes[v.node];
+    const V first = n.off & ((V(1) << 44) - 1);
+    if (n.parent == parent && self && (off == first || off == first + V(I(n.off) >> 44))) v.node = self;
+    return v;
+  }
+  // set(object, get() + n), inlined or not: the callee receives the object that
+  // holds the value and the changed value itself. That is the update.
+  void masked_update(U site) {
+    const Value& object = work.regs.r[0];
+    for (U k = 1; k < 4; ++k) {
+      const Value& v = work.regs.r[k];
+      if (!from(v, MaskedNode) || !(v.mod & (Add | Subtract | AddConst))) continue;
+      const Node n = work.nodes[v.node];
+      const V at = masked_place(n);
+      const bool same_object = n.parent
+        ? object.kind == Field && object.node == n.parent && !object.expr && !(object.mod & ~AddConst) && object.v <= at
+        : object.kind == Const && object.address && object.v <= at;
+      if (!same_object) continue;
+      use(v.node, nullptr, site, n.width, false);
+      use(v.node, &v, site, n.width, false);
+      access(site, true, n.parent, at, n.width, false, v.mod);
+      return;
+    }
+  }
+
+  // REG-MEMBER-MASKED-LOOP (tests/member-masked-value.test.mjs): the join is
+  // often done bytewise, with the key in reverse order:
+  //   for (i = 0; i < 4; ++i) out[i] = self[4 + i] ^ self[11 - i];
+  // A loop normally forgets every register, here also the object and the
+  // amount. Run such a loop exactly instead: only address arithmetic on known
+  // values, byte loads, EOR and byte stores to the frame, 4 or 8 rounds.
+  // Anything else, an unknown address or another number of rounds rejects it.
+  struct Byte { U parent = 0; V first = 0, second = 0; uint8_t parts = 0; };
+  bool unmask_loop(U at) {
+    constexpr U kBody = 16, kRounds = 8;
+    auto& s = work;
+    const U end = s.loop_end[at];
+    if (end <= at || end - at > kBody || s.regs.r[31].kind != Stack || s.regs.r[31].mod) return false;
+    for (U i = at + 1; i <= end; ++i) if (get(s.forward_bits, i) || get(s.back_bits, i)) return false;
+    Value r[32];
+    for (U i = 0; i < 32; ++i) r[i] = s.regs.r[i];
+    Byte bytes[32], out[kRounds];
+    V out_at[kRounds];
+    U stored = 0, written = 0;
+    I left = 0;                                                       // SUBS result
+    bool flags = false;
+    const auto number = [&](U i, V& v) {
+      if (i == 31) { v = 0; return true; }
+      v = r[i].v;
+      return r[i].kind == Const && !r[i].address && !bytes[i].parts;
+    };
+    const auto put = [&](U i, const Value& v, const Byte& b) { r[i] = v; bytes[i] = b; written |= 1u << i; };
+    for (U round = 0, i = at; ; ++i) {
+      const U w = in.code[first + i];
+      const U d = w & 31, n = w >> 5 & 31, m = w >> 16 & 31;
+      HexArm64MemAccess a;
+      if (i == end) {
+        bool again;
+        V v;
+        I delta;
+        if (!branch_target(w, delta)) return false;
+        if ((w & 0xff00001fu) == 0x54000001u) { if (!flags) return false; again = left != 0; }       // B.NE
+        else if ((w & 0x7f000000u) == 0x35000000u) { if (!number(d, v)) return false; again = (w >> 31 ? v : V(U(v))) != 0; } // CBNZ
+        else return false;
+        if (!again) break;
+        if (++round == kRounds) return false;
+        i = at - 1;
+      } else if (hex_arm64_memory_access(w, &a)) {
+        if (a.pair || a.vector || a.rmw || a.size != 1 || a.signed_ext || a.prefetch || a.base > 31 || a.load == a.store ||
+            (a.atomic_op >= HEX_ARM64_ATOMIC_EXCL_LOAD && a.atomic_op <= HEX_ARM64_ATOMIC_EXCL_STORE_PAIR) || bytes[a.base].parts) return false;
+        Value base = r[a.base];
+        const bool post = a.mode == HEX_ARM64_MEM_MODE_POST;
+        if (a.indexed) {
+          V v;
+          if (post || a.disp || (a.option != 3 && a.option != 2 && a.option != 7) || !number(a.reg2, v)) return false;
+          base.v += a.option == 2 ? V(U(v)) : v;
+        } else if (!a.has_disp) return false;
+        else if (!post) base.v += V(I(a.disp));
+        if (a.load) {
+          U parent; V off;
+          if (base.kind == Stack || !place(base, 0, parent, off) || a.reg == 31) return false;
+          put(a.reg, {}, {parent, off, 0, 1});
+        } else {
+          if (base.kind != Stack || base.mod || stored == kRounds || a.reg == 31 || bytes[a.reg].parts != 2) return false;
+          out[stored] = bytes[a.reg]; out_at[stored++] = base.v;
+        }
+        if (post || a.mode == HEX_ARM64_MEM_MODE_PRE) {
+          if (a.base == 31 || a.base == a.reg) return false;
+          if (post) base.v += V(I(a.disp));
+          put(a.base, base, {});
+        }
+      } else if ((w & 0x7fe0fc00u) == 0x4a000000u) {                   // EOR
+        if (d == 31 || n == 31 || m == 31) return false;
+        const Byte x = bytes[n], y = bytes[m];
+        if (x.parts != 1 || y.parts != 1 || x.parent != y.parent) return false;
+        put(d, {}, {x.parent, x.first, y.first, 2});
+      } else if ((w & 0x1f800000u) == 0x11000000u) {                   // ADD/SUB immediate
+        const bool sub = w >> 30 & 1, wide = w >> 31, sets = w >> 29 & 1;
+        const V imm = V(w >> 10 & 4095) << (w >> 22 & 1 ? 12 : 0);
+        if (bytes[n].parts || r[n].kind == None || (r[n].kind == Field && (r[n].expr || r[n].mod || !wide)) || (r[n].kind == Stack && !wide)) return false;
+        Value v = r[n];
+        v.v = sub ? v.v - imm : v.v + imm;
+        if (!wide) v.v = U(v.v);
+        if (sets) {
+          if (v.kind != Const || v.address) return false;
+          left = I(v.v); flags = true;
+        }
+        if (d != 31) put(d, v, {}); else if (!sets) return false;
+      } else if ((w & 0x7fe0fc00u) == 0x0b000000u && w >> 31) {        // ADD register
+        V v;
+        if (d == 31) return false;
+        const bool swap = number(n, v);
+        const U base = swap ? m : n;
+        if ((!swap && !number(m, v)) || base == 31 || bytes[base].parts || r[base].kind == None || r[base].expr || r[base].mod) return false;
+        Value sum = r[base];
+        sum.v += v;
+        put(d, sum, {});
+      } else return false;
+    }
+    if (stored != 4 && stored != 8) return false;
+    V low = out_at[0], one = out[0].first, two = out[0].second;
+    for (U i = 0; i < stored; ++i) {
+      if (out[i].parent != out[0].parent) return false;
+      if (out_at[i] < low) low = out_at[i];
+      if (out[i].first < one) one = out[i].first;
+      if (out[i].second < two) two = out[i].second;
+    }
+    U seen[3] = {};
+    for (U i = 0; i < stored; ++i) {
+      const V d[3] = {out_at[i] - low, out[i].first - one, out[i].second - two};
+      for (U k = 0; k < 3; ++k) { if (d[k] >= stored) return false; seen[k] |= 1u << d[k]; }
+    }
+    for (const U bits : seen) if (bits != (1u << stored) - 1) return false;
+    // Each half lies in memory as it is or back to front. A patch has to know which.
+    U reversed[2] = {};
+    for (U k = 0; k < 2; ++k) {
+      const auto from = [&](U i) { return k ? out[i].second - two : out[i].first - one; };
+      reversed[k] = from(0) != out_at[0] - low;
+      for (U i = 0; i < stored; ++i) if (from(i) != (reversed[k] ? stored - 1 - (out_at[i] - low) : out_at[i] - low)) return false;
+    }
+    const U id = masked_node(out[0].parent, one, two, stored);
+    if (!id) return false;
+    work.nodes[id].selector = uint8_t(one < two ? reversed[0] | reversed[1] << 1 : reversed[1] | reversed[0] << 1);
+    for (U i = 0; i < 31; ++i) if (written >> i & 1) {
+      const U taint = s.regs.r[i].x0_taint | r[i].x0_taint;
+      // An address inside the loop is not needed again; a byte has no name.
+      Value v = r[i].kind == Const ? r[i] : Value{};
+      if (r[i].kind == Stack) { v = r[i]; escape(v); }
+      v.x0_taint = taint;
+      assign(i, v);
+    }
+    Value v = value_of(id);
+    v.mod = Other;
+    access(at, false, out[0].parent, masked_place(work.nodes[id]), stored, false, 0);
+    spill(low, stored, v);
+    resume = end;
+    return true;
   }
 
   // ---- records ----
@@ -877,6 +1119,9 @@ struct Scanner {
     } else if (n.kind == LoadNode) {
       e = event(site, FieldArgument);
       if (e) { e->node = n.parent; e->off = n.off; }
+    } else if (n.kind == MaskedNode) {
+      e = event(site, FieldArgument);
+      if (e) { e->node = n.parent; e->off = masked_place(n); }
     } else e = event(site, Argument);
     if (e) { e->width = uint8_t(position); e->mod = v.mod; e->vector = vector; }
   }
@@ -919,6 +1164,7 @@ struct Scanner {
   void call(U site, V target, bool tail) {
     auto& s = work;
     ++calls;
+    masked_update(site);
     if (in.op == 0) {
       edge(site, target, tail);
       passed(site, target);
@@ -972,7 +1218,7 @@ struct Scanner {
     if (target) s.regs.v[0] = s.regs.r[0];
   }
   // A value that came out of memory or a getter, not one the caller handed in.
-  bool kept(const Value& v) const { return from(v, LoadNode) || from(v, ElementNode) || from(v, ResultNode); }
+  bool kept(const Value& v) const { return from(v, LoadNode) || from(v, ElementNode) || from(v, ResultNode) || from(v, MaskedNode) || from(v, RejoinedNode); }
   bool from(const Value& v, NodeKind kind) const { return v.kind == Field && work.nodes[v.node].kind == kind; }
   uint8_t amount(const Value& v, How how) const {
     if (!from(v, ArgumentNode) && !v.factor) return 0;
@@ -1125,13 +1371,22 @@ struct Scanner {
           access(site, false, n, off, each, m.vector, 0);
         } else if (m.store) {
           const U self = node(LoadNode, n, off, uint8_t(each));
-          const Value v = m.rmw ? atomic(self, m, i != 0) : m.vector ? s.regs.v[r] : reg(r);
+          Value v = m.rmw ? atomic(self, m, i != 0) : m.vector ? s.regs.v[r] : reg(r);
+          // REG-MEMBER-REJOINED (tests/member-masked-value.test.mjs): 10 ^ 3 joined, plus 2, stored as a plain
+          // 12 beside the key 3 is no pair any more (12 ^ 3 = 15). The two places stay known only when the
+          // changed value met its own key again and goes where the other half was. Otherwise: a plain update.
+          Value joined = v;
+          const bool rejoined = from(v, RejoinedNode) && v.mod == Other && !v.v && v.factor == kUntouched &&
+            work.nodes[v.node].off == off && (work.nodes[v.node].width & 15) == each;
+          if (rejoined) { joined.mod |= work.nodes[v.node].width >> 4; joined.node = work.nodes[v.node].parent; }
+          if (from(v, MaskedNode) || from(v, RejoinedNode)) v = unmasked(v, n, off, self);
           uint8_t mod = Unrelated;
           if (v.kind == Field && self && v.node == self) mod = v.v ? uint8_t(v.mod | AddConst) : v.mod;
           else if (v.kind == Field && v.mod) mod = Derived;
           else if (v.kind == Const) mod = Literal;
           else if (v.kind == Field && work.nodes[v.node].kind == ArgumentNode) mod = FromArg;
-          if (form) use(self, &v, site, each, m.vector);
+          if (form && rejoined && v.node == self && self) { use(joined.node, nullptr, site, each, false); use(joined.node, &joined, site, each, false); }
+          else if (form) use(self, &v, site, each, m.vector);
           access(site, true, n, off, each, m.vector, mod);
         }
       }
@@ -1555,6 +1810,7 @@ struct Scanner {
           v = element(c, expression({}, opcode, left, right), 3, 0);
         else v = expression(v, opcode, left, right, acc);
       }
+    } else if ((w & 0x7fe0fc00u) == 0x4a000000u && masked(v, reg(n), reg(m))) {              // EOR
     } else if (n < 31) v = derived(s.regs.r[n]);
     const U rd = destination(w);
     // T1-B2: all W destinations truncate, even a select of equal arms.
@@ -1571,7 +1827,10 @@ struct Scanner {
     auto& s = work;
     for (U at = 0; at < last - first; ++at) {
       const U w = in.code[first + at];
-      if (dead || get(s.forward_bits, at) || get(s.back_bits, at)) enter(at);
+      if (dead || get(s.forward_bits, at) || get(s.back_bits, at)) {
+        enter(at);
+        if (resume) { at = resume; resume = 0; continue; }
+      }
       I delta;
       if (branch_target(w, delta)) {
         const I to = I(at) + delta;
@@ -1625,7 +1884,7 @@ struct Scanner {
     const bool item = n.kind == ElementNode || exact_item;
     const auto& base = work.nodes[exact_item ? work.nodes[n.parent].parent : n.parent];
     const bool global = (!n.parent && n.kind != ResultNode) || base.kind == GlobalArrayNode;
-    const U row[] = {stores, updates, last - first, calls, u.width, global || item ? 0u : U(n.off), (u.mod & 15) != 0,
+    const U row[] = {stores, updates, last - first, calls, u.width, global || item ? 0u : U(n.kind == MaskedNode ? masked_place(n) : n.off), (u.mod & 15) != 0,
       (u.how & PlusArg) != 0, (u.how & MinusArg) != 0, (u.how & MinusOne) != 0, u.arguments,
       (u.how & ByFirst) != 0, (u.how & BySecond) != 0, u.loads, u.stores, u.zeros, global,
       base.kind == ArgumentNode && base.off, item};
@@ -1659,11 +1918,25 @@ struct Scanner {
     });
     if (!chosen) return;
     const auto& u = work.uses[chosen];
-    Row* r = row(u.site, ShapeRow, work.nodes[chosen].off);
+    const auto& n = work.nodes[chosen];
+    Row* r = row(u.site, ShapeRow, n.kind == MaskedNode ? masked_place(n) : n.off);
     if (!r) return;
-    r->width = u.width; r->mod = u.how; r->length = u.arguments;
+    r->width = u.width; r->mod = uint8_t(u.how | (n.kind == MaskedNode ? kMaskedForm : 0)); r->length = u.arguments;
     r->flags = uint8_t((u.vector ? Vector : 0) | (work.nodes[chosen].parent ? 0 : Global));
     __builtin_memcpy(r->text, &best, 4);
+    if (n.kind == MaskedNode) {
+      const I between = I(n.off) >> 44;                                // the lower place is `place`
+      const U apart = U(between < 0 ? -between : between);
+      __builtin_memcpy(r->text + 4, &apart, 4);
+      r->text[8] = uint8_t(base_parameter(n.parent));
+      r->text[9] = n.selector;                                         // 1: the lower half back to front, 2: the upper
+      HexArm64MemAccess m;
+      // The object behind an argument, and not its first bytes: add(encrypted_int*, n) of battlecats
+      // (0x100458C7C) gets the address of the value itself, for XP, items and more. x0 + 0 is no place
+      // then, and the headline for the level became that helper (REG-MEMBER-MASKED).
+      r->text[11] = r->text[8] && masked_place(n) > 0;
+      r->text[10] = !(hex_arm64_memory_access(in.code[first + u.site], &m) && m.store); // the site calls the setter
+    }
 #endif
   }
 
@@ -1786,7 +2059,7 @@ extern "C" {
 // [10] first function not scanned, [11] functions known in part (full table).
 // Tables follow in that order, then code, output, [op 0: offset counts], Work.
 // op 0: Row per write, string reference and text object. op 1: Bind per label
-// and field near it. op 2: CallRow per direct call. Functions are contiguous slices of the packed code.
+// and field near it. op 2: CallRow per direct call (of the listed texts' addresses, if any). Functions are contiguous slices of the packed code.
 HEX_WASM_EXPORT("hex_member_scan")
 int32_t hex_member_scan(uint32_t* data, uint32_t size, uint32_t op) {
   if (!data || (reinterpret_cast<uintptr_t>(data) & 7) || size < kHeader * 4 || op > 2) return -1;

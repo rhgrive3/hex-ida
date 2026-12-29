@@ -785,3 +785,40 @@ test('REG-VERIFY-COLUMNS never decodes an old layout after a successful native c
   assert.throws(()=>verifyAutoRows(base,rows('ret'),32),{code:'AUTO_WASM_REQUIRED'});
   assert.equal(calls,1);
 });
+
+test('field verifier and Pinpoint use one fallback shape with independent result objects', async () => {
+  const { makeFailClosedResult } = await import('../js/pinpoint/verify-adapter.js');
+  const { makeUnavailableFieldVerifyResult } = await import('../js/analysis/wasm-suite.js');
+  assert.equal(makeFailClosedResult, makeUnavailableFieldVerifyResult);
+  const first = makeFailClosedResult();
+  assert.equal(first.reason, 'wasm-unavailable');
+  first.verified = true;
+  assert.equal(makeFailClosedResult().verified, false);
+  assert.equal(makeFailClosedResult('cancelled').reason, 'cancelled');
+});
+
+test('#10244 LDADD is one field site with both a read and a write', async () => {
+  const m = ensureAutoModel({rawBytes:pack([0xb8210002,0xd65f03c0])}, base);
+  const use = fieldUse(m, 0n);
+  assert.deepEqual([use.loads, use.stores, use.self], [1, 1, true]);
+  assert.deepEqual(use.sites.map(s => [s.row, s.kind]), [[0, 'rmw']]);
+  assert.equal(verifyAccessor(m,{offset:0n}).setter, true);
+});
+
+test('#10244 CASP invalidates both outputs including X3 as a self alias', () => {
+  // MOV X3,X0 / CASP X2,X3,X4,X5,[X6] / STR W7,[X3,#8] / RET
+  for (const [insn, count] of [[0xd503201f,1], [0x48227cc4,0]]) {
+    const m = ensureAutoModel({rawBytes:pack([0xaa0003e3,insn,0xb9000867,0xd65f03c0])}, base);
+    assert.equal(fieldUse(m,8n).stores,count);
+    assert.equal(fieldUse(m,8n,{selfOnly:false}).stores,1);
+  }
+});
+
+test('#10244 post-store compare must reference the updated register', () => {
+  for (const [cmp, clamped] of [[0x7100011f,true], [0x7100013f,false]]) {
+    const bytes = pack([0xb9400808,0x51000508,0xb9000808,cmp,0xd65f03c0]);
+    const result = scanArm64RmwFields(bytes, {engine:'wasm', exports:getHexEngineExports()});
+    assert.equal(result.engine, 'wasm');
+    assert.deepEqual(result.hits.map(h => h.clamped), [clamped]);
+  }
+});

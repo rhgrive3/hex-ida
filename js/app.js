@@ -14,8 +14,9 @@ import { CodeViewer } from './viewer.js';
 import { addrHex, addrText, sizeText } from './format.js';
 import { alertDialog, toast, closeTopSheet, closeAllSheets, closeMenu, menu } from './ui.js';
 import { rangeCopyMenu, copyRange } from './rangecopy.js';
-import { t, setLang, detectLang, lang, isJa, pick } from './i18n.js';
-import { SymbolIndex, EMPTY_INDEX } from './symbols.js';
+import { t, setLang, detectLang, lang, isJa, pick, friendlyWarning, plainWarningText } from './i18n.js';
+import { SymbolIndex, EMPTY_INDEX, deferLargeDiscovery } from './symbols.js';
+import { LRU } from './lru.js';
 import { clearBriefCache } from './arm64.js';
 import { clearAnalysisCache, analyzeFunctionCached, supportsArm64SemanticAnalysis } from './analyze.js';
 import { proveFunctionEnd, trimModelToProvenEnd } from './analysis/function-end-proof.js';
@@ -46,7 +47,7 @@ import { createLazyAppAnalysisQueryAPI } from './analysis/query/lazy-app-adapter
 import { createPinpointEvidenceStore } from './analysis/pinpoint-evidence-store.js';
 import { appProducerAbortError, onSignalAbort, waitForAppDependency, waitForAppProducer, waitForInteractive } from './analysis/producer-wait.js';
 import { clearSchemaRecoveryTasks } from './analysis/schema-recovery-task.js';
-import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, noProgramRegionsRead, overviewInputKey, storableOverview } from './cache/analysis-resume.js';
+import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, noProgramRegionsRead, hasStaleDiscoveryReason, reusableProgramScan, overviewInputKey, storableOverview } from './cache/analysis-resume.js';
 import {
   DELTA_SESSION_VERSION,
   BookmarkStore,
@@ -60,7 +61,7 @@ import {
   parseDeltaJson,
 } from './cache/delta-session.js';
 import { attachV6Workbench, formatStagedAutoAnalysisStatus } from './ui/v6-workbench-bridge.js';
-import { installFunctionAnalysisPresentation } from './ui/function-analysis-presentation.js';
+import { observeNavigationAnalysis, installFunctionAnalysisPresentation } from './ui/function-analysis-presentation.js';
 import { isStrippedFunctionName, normalizeVaHex } from './analysis/common/v6-auto-contracts.js';
 import { libraryClassesOf } from './vendors.js';
 import { recordFallback } from './core/wasm-telemetry.js';
@@ -537,6 +538,22 @@ export class App {
     });
 
     this.backend = new Backend();
+    const profile = this.backend.memoryProfile;
+    if (profile) {
+      this.__hexDecompileCache = new LRU(profile.decompilations);
+      this.backend.onMemoryPressure = () => {
+        this._listingWindow?.controller.abort();
+        this._listingWindow = null;
+        this.__hexDecompileCache.clear();
+        // In-flight queries still hold the old cache until they settle.
+        this.__hexDecompileCache = new LRU(profile.decompilations);
+        /** @type {any} */ (this)._pseudocodeCache?.clear();
+        clearBriefCache();
+        clearAnalysisCache();
+        this.viewer.releaseTransientRows();
+      };
+      this.backend.onMemoryResume = () => this.viewer.resumeTransientRows();
+    }
     this.backend.onChunk = (regionId, chunk) => {
       this.viewer.chunkArrived(regionId, chunk);
       if (this.detailRefresh) this.detailRefresh();
@@ -903,6 +920,7 @@ export class App {
     this.v6?.dispose?.();
     this.viewer?.dispose?.();
     this.backend?.dispose?.();
+    if (this.backend?.memoryProfile) this.store?.set?.({ file: null, fileInfo: null });
   }
 
   onKey(e) {
@@ -1567,6 +1585,11 @@ export class App {
     this._listingWindow = null;
     this.semantic = null;
     if (dropCache) {
+      if (this.backend?.memoryProfile) {
+        this.viewer?.releaseTransientRows?.();
+        clearBriefCache();
+        this.__hexDecompileCache = new LRU(this.backend.memoryProfile.decompilations);
+      }
       this._clearV6AutoDeferTimer();
       this.v6?.detach?.();
       this._lastIngestedWasmAnalysis = null;
@@ -1727,16 +1750,14 @@ export class App {
       }
       return waitForAppDependency(this.functionsBusy, signal);
     }
+    // REG-X64-SEED-COVERAGE (tests/x86-64-analysis-completion.test.mjs):
+    // Even 500 exact seeds in 256 KiB cannot establish that no starts are
+    // missing. A budget deferral below must keep the index partial.
     const targets=this.programRegions();
-    const totalExecBytes = targets.reduce((n, r) => n + BigInt(r.size || 0n), 0n);
-    if ((sym.functionCount || 0) >= 500 && totalExecBytes >= 256n * 1024n) {
-      sym.functionDiscovery = { complete: true, attempted: false, skippedLargeExactSeeds: true, regions: [], reasons: [], capped: false };
-      sym.functionStartsComplete = true;
-      return sym;
-    }
     if(region && region.exec && !targets.some((r)=>r.id===region.id))targets.push(region);
     if(!targets.length)return sym;
     const regionSetKey=targets.map((r)=>r.id).join('|');
+    if (deferLargeDiscovery(sym, targets, this.store.get('architecture'), { autoWasm:strict, regionSetKey })) return sym;
     const fnController = new AbortController();
     const fnControl = { autoWasm:strict, controller: fnController, waiters: 0, settled: false, promise: null };
     const onFnProducerAbort = () => {
@@ -1846,8 +1867,18 @@ export class App {
     if(!regions.length)return null;
     const key=regions.map((r)=>r.id).join('|');
     const primary=this.codeRegion()||regions[0];
-    if((!options.autoWasm || this.program?.__hexAutoWasm === true) && this.program&&this.programKey===key&&this.program.gen===this.symbols.gen&&!noProgramRegionsRead(this.program))return this.program;
-    if(!options.autoWasm && this.programScan&&this.programKey===key&&!noProgramRegionsRead(this.programScan)){this.program=new ProgramIndex(this.programScan,this.symbols,primary);this.viewer?.setProgram?.(this.program);return this.program;}
+    if (this.programKey === key) {
+      if (this.program && (!options.autoWasm || this.program.__hexAutoWasm === true)
+          && this.program.gen === this.symbols.gen && !noProgramRegionsRead(this.program)
+          && !hasStaleDiscoveryReason(this.program, this.symbols)) return this.program;
+      const scan = !options.autoWasm && reusableProgramScan(this.programScan, this.symbols);
+      if (scan) {
+        this.program = new ProgramIndex(scan, this.symbols, primary);
+        this.programScan = scan;
+        this.viewer?.setProgram?.(this.program);
+        return this.program;
+      }
+    }
     if (this.programBusy && this.programBusyEpoch === epoch) {
       if (options.autoWasm && !this._programBusyControl?.autoWasm) {
         await waitForAppDependency(this.programBusy, signal);
@@ -1945,6 +1976,9 @@ export class App {
       if (!scans.length && failures.some(reason => reason.endsWith(':program-scan-failed'))) {
         throw new Error('program-scan-failed');
       }
+      // REG-DISCOVERY-RESUME (tests/x86-64-analysis-completion.test.mjs):
+      // even complete region scans cannot account for undiscovered callers.
+      if (this.symbols?.functionStartsComplete !== true) failures.push('function-discovery-incomplete');
       const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS,autoWasm:options.autoWasm === true},
         options.autoWasm ? scanOrderOps : null);
       throwIfAborted();
@@ -3161,6 +3195,15 @@ export class App {
         }
       }
     };
+    const scanProgress = (signal, onProgress) => (p) => {
+      if (signal?.aborted || !isCurrent()) return;
+      onProgress?.({ completed: p?.done ?? 0, total: p?.all ?? 0 });
+    };
+    const getFunctions = () => {
+      if (!isCurrent() || !this.symbols || this.symbols === EMPTY_INDEX) return [];
+      const list = typeof this.symbols.functionList === 'function' ? this.symbols.functionList() : [];
+      return Array.isArray(list) ? list : [];
+    };
     return {
       isCurrent,
       cachedStagedAnalysis,
@@ -3181,18 +3224,10 @@ export class App {
           hints: Array.isArray(info.hints) ? info.hints : [],
         };
       },
-      getFunctions: () => {
-        if (!isCurrent() || !this.symbols || this.symbols === EMPTY_INDEX) return [];
-        const list = typeof this.symbols.functionList === 'function' ? this.symbols.functionList() : [];
-        return Array.isArray(list) ? list : [];
-      },
+      getFunctions,
       readFunctionBytes,
       getFunctionAnchors,
-      getDeobfCandidates: () => {
-        if (!isCurrent() || !this.symbols || this.symbols === EMPTY_INDEX) return [];
-        const list = typeof this.symbols.functionList === 'function' ? this.symbols.functionList() : [];
-        return Array.isArray(list) ? list : [];
-      },
+      getDeobfCandidates: getFunctions,
       loadDeobfCandidateInput: () => null,
       onAutoNamedBatch: (matches) => {
         if (!isCurrent() || !this.symbols || this.symbols === EMPTY_INDEX) return [];
@@ -3308,10 +3343,7 @@ export class App {
         if (!isCurrent() || signal?.aborted) return null;
         const regions = this.store?.get?.('regions') || [];
         const hasCustomStrings = Object.prototype.hasOwnProperty.call(this, 'ensureStrings');
-        const reportStringsProgress = (p) => {
-          if (signal?.aborted || !isCurrent()) return;
-          onProgress?.({ completed: p?.done ?? 0, total: p?.all ?? 0 });
-        };
+        const reportStringsProgress = scanProgress(signal, onProgress);
         let strings = (this.stringIndex?.__hexAutoWasm === false
           || (this.stringIndex?.complete === false && this.stringIndex?.canContinue !== false))
           ? null
@@ -3370,7 +3402,8 @@ export class App {
         const hasCustomProgram = Object.prototype.hasOwnProperty.call(this, 'ensureProgram');
         // The installed browser producer returns a retryable placeholder
         // for failed reads. Go back through the producer on the next attempt.
-        let program = this.program?.__hexAutoWasm === true && !noProgramRegionsRead(this.program) ? this.program : null;
+        let program = this.program?.__hexAutoWasm === true && !noProgramRegionsRead(this.program)
+          && !hasStaleDiscoveryReason(this.program, this.symbols) ? this.program : null;
         if (!program && (regions.length > 0 || hasCustomProgram) && typeof this.ensureProgram === 'function') {
           try {
             // REG-10194-GRAPH (ux-review-51): names may arrive mid-scan.
@@ -3378,10 +3411,7 @@ export class App {
             const { ensureCurrentProgram } = await import('./analysis/shared-app-artifacts.js');
             program = await onCurrentBytes(() => ensureCurrentProgram(this, {
               autoWasm:true, signal, priority:'background',
-              onProgress: (p) => {
-                if (signal?.aborted || !isCurrent()) return;
-                onProgress?.({ completed: p?.done ?? 0, total: p?.all ?? 0 });
-              },
+              onProgress: scanProgress(signal, onProgress),
             }, isCurrent), signal);
           } catch (error) {
             if (signal?.aborted || !isCurrent()) return null;
@@ -4721,6 +4751,15 @@ export class App {
     this._fileErrorController?.abort();
     this._fileErrorController = new AbortController();
     const { signal } = this._fileErrorController;
+    // A project contains edits for the original binary, not executable bytes.
+    // Do not unload that binary or apply imported edits from an ordinary open.
+    if (/\.hexproj$/i.test(file.name || '')) {
+      alertDialog(pick('プロジェクトファイルです', 'This is a project file'), pick(
+        '元のバイナリを開いた状態で、その他メニューの「プロジェクトを読み込む」を選んでください。現在のファイルは変更していません。',
+        'Open the original binary, then choose “Import project” from the More menu. Your current file has not been changed.',
+      ), { signal });
+      return;
+    }
     const fileSize = Number(file.size);
     if (!Number.isFinite(fileSize) || fileSize <= 0) { alertDialog(t('err.emptyTitle'), t('err.emptyText'), { signal }); return; }
     const sampleOpen = !!(opts && opts.sample);
@@ -4972,16 +5011,31 @@ export class App {
       toast(t('err.notArm64', { arch: arch || pick('このファイル', 'This binary') }));
     }
 
-    // 名前と関数の一覧はここで作る。失敗しても表示自体は続けられる。
+    // REG-RESULT-GENERATION (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
+    // symbolsReady also settles on rejection. EMPTY_INDEX then contains
+    // placeholder zeros, not a successful read of an empty symbol table.
+    this.symbolTableLoaded = false;
     if (sliceIndex >= 0) {
       this.symbolsReadyEpoch = epoch;
-      const baseSymbolsReady = this.backend.analyze(sliceIndex).then((res) => {
+      const baseSymbolsReady = this.backend.analyze(sliceIndex).then((result) => {
         if (epoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return false;
         // Backend symbol results are slice-global starts, but containment needs
         // the active slice's executable region boundaries. Bind them at the
         // replacement point so every consumer (ProgramIndex, panels, Script)
         // shares the same trust boundary.
+        // REG-RESULT-SYMTAB (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
+        // The legacy aggregate cap includes LC_FUNCTION_STARTS. Persist only
+        // the symbol cap on the index when reported, retaining functionDiscovery.
+        const res = typeof result?.symbolsCapped === 'boolean'
+          ? { ...result, capped:result.symbolsCapped } : result;
         this.symbols = new SymbolIndex({ ...res, regions });
+        const incomplete = part => typeof part === 'string' ? part !== 'complete'
+          : part?.capped === true || part?.truncated === true || part?.partial === true
+            || part?.complete === false || part?.symbolsComplete === false;
+        this.symbolTableLoaded = this.symbols.symbolTransportValid
+          && (Array.isArray(res?.addrs) || ArrayBuffer.isView(res?.addrs))
+          && !incomplete(res) && !incomplete(res.completeness)
+          && (res.symbolTruth == null || (res.symbolTruth.complete === true && !incomplete(res.symbolTruth)));
         // 前回このファイルに付けた名前を戻す（元の名前より優先される）
         this._applySymbolRenames(this.notes.nameEntries(), { replace: true });
         this.viewer.setSymbols(this.symbols);
@@ -5175,7 +5229,15 @@ export class App {
         const executableRanges=regions.filter((r)=>r?.exec===true&&r.size>0n).map((r)=>({vmAddr:r.vmAddr,size:r.size}));
         const architecture=sl?.name||sl?.info?.arch||sl?.info?.architecture||null;
         const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
-        const model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, pointerFormat, { ...producerOptions, executableRanges });
+        // REG-OBJC-IMPORTED-CATEGORY (tests/objc-imported-category-names.test.mjs):
+        // bainary-test 0x1018c0eac is -[NSString(NJPurchaseAddition) JSONData].
+        // Its class pointer is a bind, so only the loader can name the class.
+        // The worker answers for the exact stored word, or not at all.
+        const bindingAt = async (address, raw) => {
+          const name = await backend.resolvePointerImport?.(raw, { address, sliceIndex:slice });
+          return name ? { name, complete:true } : null;
+        };
+        const model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, pointerFormat, { bindingAt, ...producerOptions, executableRanges });
         if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { recordFallback('app:catch_L4099'); /* best effort */ } }
         // REG-AUTO-FOREGROUND: publishing new names changes recognitionInputs
         // even if the file epoch did not change. Recheck ownership after waiting.
@@ -5480,6 +5542,9 @@ export class App {
     this.activeProject=null;
     this.noteAttachController?.abort();
     this.backend.advanceEpoch();
+    // REG-RESULT-GENERATION: reselecting the active architecture can
+    // leave all slice and readiness keys unchanged. Notify mounted views.
+    this.store.set({ backendGeneration:this.backend.gen });
     this.analysisResumeReady = Promise.resolve(false);
     this.forgetSemantics(true);
     this._resetDeltaReadiness();
@@ -5782,7 +5847,7 @@ export class App {
       });
     }
     // 関数を開いた「そのとき」だけ意味解析を走らせる（描画とは別の流れ）
-    this.analyzeFunctionAt(addr);
+    observeNavigationAnalysis(this.analyzeFunctionAt(addr));
   }
 
   /** 名前から探して移動する（サンプルの案内などで使う）。 */
@@ -5796,12 +5861,12 @@ export class App {
   }
 
   /** ファイル内の位置で移動する（構造ビューから）。 */
-  goToFileOffset(offset) {
+  goToFileOffset(offset, { history = true } = {}) {
     const info = this.store.get('fileInfo');
     if (!info) return;
     this.selectRegion(info.raw, { silent: true });
     this.setMode('hex', { remember: false });
-    this.goToAddress(offset, { announce: true, label: pick('ファイル内の位置', 'File offset') });
+    this.goToAddress(offset, { announce: true, label: pick('ファイル内の位置', 'File offset'), history });
   }
 
   /** 文字列の場所へ移動する。文字列はコードではないので 16 進で見せる。 */
@@ -5843,64 +5908,6 @@ function friendly(message) {
     return t('err.unknown');
   }
   return m || t('err.unknown');
-}
-
-/** バナー用の短い言い換え。知っている形だけ訳し、知らないものは原文のまま出す。 */
-function translateKnownWarning(message) {
-  const m = String(message || '');
-  if (/^対応していない実行ファイル形式です/.test(m)) {
-    const detail = /（([^）]+)）/.exec(m)?.[1] || '';
-    const enDetail = detail.replace(/を判定できませんでした$/, '').trim();
-    return pick(
-      m,
-      enDetail
-        ? `Unsupported executable format (could not detect ${enDetail}).`
-        : 'Unsupported executable format.',
-    );
-  }
-  return m;
-}
-
-function plainWarningText(message, summary = false) {
-  const m = String(message || '');
-  const sig = /^code signature structure is (\w+); validity remains unknown$/.exec(m);
-  if (sig && summary) return pick('署名は未確認', 'Signature unverified');
-  if (sig) return pick(`コード署名は一部のみ読み取れました（${sig[1]}）。署名の正当性は未確認ですが、解析は続行できます。`, m);
-  if (/^chained-fixups: chained import table is incomplete/.test(m)) {
-    if (summary) return pick('外部関数名は一部のみ', 'Partial imports');
-    return pick('外部関数の解決テーブル（chained-fixups）が一部欠落しています。一部の外部関数名が正しく表示されない場合がありますが、解析は続行できます。', m);
-  }
-  // REG-DEVICE-WARNING: macho-dyld marks binding-site coverage incomplete
-  // for every chained-fixups failure, including unsupported pointer formats.
-  if (/^chained-fixups: /.test(m) || /^segment \d+ uses unsupported pointer format \d+$/.test(m)) {
-    if (summary) return pick('ポインタ補正は一部のみ', 'Partial fixups');
-    if (/shared metadata budget/.test(m)) {
-      return pick('解析上限に達したため、データ内のポインタ一覧（chained-fixups）は一部のみ取得しました。',
-        'Analysis limit reached while reading chained-fixups. Some pointers were not processed.');
-    }
-  }
-  const nameless = /^Mach-O has (\d+) indirect symbol entries without a usable LC_SYMTAB record$/.exec(m);
-  if (nameless && !summary) {
-    return pick(`名前が削除された外部関数の参照が ${Number(nameless[1]).toLocaleString()} 件あります。`, m);
-  }
-  if (summary && /^対応していない実行ファイル形式です/.test(m)) return pick('形式不明', 'Unknown format');
-  if (summary) return '';
-  return translateKnownWarning(m);
-}
-
-/** 読み込み時の注意（英語の技術文）を、ふつうの言葉にする。分からないものは原文を残す。 */
-function friendlyWarning(message) {
-  const m = String(message || '');
-  const sig = /^code signature structure is (\w+); validity remains unknown$/.exec(m);
-  if (sig) {
-    return pick(
-      `コード署名の構造は一部のみ読み取れました（${sig[1]}）。署名の正当性は未確認ですが、解析は続行できます。`,
-      `The code signature is only partly readable (${sig[1]}). Its validity was not checked. Analysis continues.`,
-    );
-  }
-  if (!m) return m;
-  const localized = translateKnownWarning(m);
-  return pick(`ファイルの一部に注意点があります（解析は続行できます）: ${localized}`, `Note about this file (analysis continues): ${localized}`);
 }
 
 /* ── 起動 ───────────────────────────────────────────────────── */

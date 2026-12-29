@@ -1,3 +1,4 @@
+import { isPlainRecord } from '../../plain-record.js';
 import {
   DEV_BATCH_MAX_CALLS,
   DEV_BATCH_POLICY,
@@ -221,8 +222,3 @@ function jsonSize(value) {
 }
 
 function hasOwn(value, key) { return Object.prototype.hasOwnProperty.call(value, key); }
-function isPlainRecord(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}

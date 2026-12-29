@@ -1,3 +1,4 @@
+import { required } from './validation.js';
 import { deepFreeze } from '../core/identity/index.js';
 import { DebugAdapterError } from '../debug/adapter.js';
 import {
@@ -9,13 +10,6 @@ import { normalizeRuntimeModuleBinding } from './module-binding.js';
 
 export const RUNTIME_FACETS = Object.freeze(['debugger', 'instrumentation', 'trace', 'emulator']);
 export const RUNTIME_SESSION_STATES = Object.freeze(['opening', 'ready', 'running', 'paused', 'degraded', 'disconnected', 'closing', 'closed', 'failed']);
-
-function required(value, code, message) {
-  if (typeof value !== 'string') throw new DebugAdapterError(code, message || code);
-  const text = value.trim();
-  if (!text) throw new DebugAdapterError(code, message || code);
-  return text;
-}
 
 // #5465: the session nonce fallback accepts the same `startedAt`
 // representations the target binding accepts — non-empty strings,
@@ -273,16 +267,16 @@ function adapterFacetNames(adapter) {
 // session's admission lifecycle. A bare `(...args) => adapter.method(...args)`
 // closure captured the shared adapter with no lifecycle check, so a stale facet
 // from a closing/closed session could still drive a successor session's adapter
-// state. `admitted()` fails closed before invoking the adapter.
-function admitted(session, method) {
-  return async (...args) => {
+// state. Admission must precede even looking up the method on the adapter.
+function bindAdapterMethods(adapter, session) {
+  return name => async (...args) => {
     session.assertAdmissible();
-    return method(...args);
+    return adapter[name](...args);
   };
 }
 
 function debuggerFacet(adapter, session) {
-  const bound = (name) => admitted(session, (...args) => adapter[name](...args));
+  const bound = bindAdapterMethods(adapter, session);
   return Object.freeze({
     adapter,
     capabilities: adapter.capabilities,
@@ -316,7 +310,7 @@ function debuggerFacet(adapter, session) {
 }
 
 function traceFacet(adapter, session) {
-  const bound = (name) => admitted(session, (...args) => adapter[name](...args));
+  const bound = bindAdapterMethods(adapter, session);
   return Object.freeze({
     capabilities: adapter.capabilities,
     trace: bound('trace'),
@@ -325,7 +319,7 @@ function traceFacet(adapter, session) {
 }
 
 function instrumentationFacet(adapter, session) {
-  const bound = (name) => admitted(session, (...args) => adapter[name](...args));
+  const bound = bindAdapterMethods(adapter, session);
   return Object.freeze({
     compatibility: true,
     capabilities: adapter.capabilities,
@@ -337,7 +331,7 @@ function instrumentationFacet(adapter, session) {
 }
 
 function emulatorFacet(adapter, session) {
-  const bound = (name) => admitted(session, (...args) => adapter[name](...args));
+  const bound = bindAdapterMethods(adapter, session);
   return Object.freeze({ compatibility: true, capabilities: adapter.capabilities, launch: bound('launch'), resume: bound('resume') });
 }
 

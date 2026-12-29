@@ -39,6 +39,13 @@ function savedPlace(candidate, items, timers) {
       const timer = timers.find(row => row.site === d.site && row.writes && row.place);
       if (timer) return { item:{ key:null, place:timer.place, uses:[{ ...timer, points:reason.points, serializer:false }] }, reason };
     }
+    // REG-MEMBER-MASKED (tests/member-masked-value.test.mjs): a value kept XORed with a key has no
+    // plain store, so the search for a place answered with an unrelated counter. Where both halves
+    // are is known here, and a text beside the calls of its writer names it. That is no key: never "likely".
+    // Whether the two halves are a place that can answer is the engine's word (member_scan.cpp).
+    const mask = reason.code === 'value-form' && d?.text && !d.delegated && (d.adds || d.subtracts) ? d.masked : null;
+    if (mask?.place) return { item:{ key:null, mask, place:{ base:0n, register:`x${mask.parameter - 1}`, offset:mask.offset, size:mask.size, indirect:false },
+      uses:[{ addr:candidate.addr, site:d.site, points:reason.points, writes:true, setter:mask.setter, serializer:false }] }, reason };
     if (reason.code !== 'state-key' || !d?.writes || d.serializer) continue;
     const item = items.find(row => row.place && row.key === d.key && row.uses.some(use => use.site === d.site));
     if (item) return { item, reason };
@@ -67,7 +74,7 @@ export function preferSavedValue(pin, goal, ranked, { stateKeys = null, countdow
   }
   const placeId = candidate => {
     const other = savedPlace(candidate, items, timers)?.item.place;
-    return !other ? 0 : other.base === cell.base && other.offset === cell.offset && other.indirect === cell.indirect ? 1 : 2;
+    return !other ? 0 : other.base === cell.base && other.register === cell.register && other.offset === cell.offset && other.indirect === cell.indirect ? 1 : 2;
   };
   const { answer, verdict, order } = savedValueDecision({
     others:!!best.reason.detail?.others?.length, points:best.reason.points, named:savedAs != null, asksForMore:asksForMore(goal, savedAs),
@@ -76,7 +83,9 @@ export function preferSavedValue(pin, goal, ranked, { stateKeys = null, countdow
   writes.map(use => ({ ...use, first:use.addr === ranked[0].addr })));
   if (!answer) return pin;
   const writers = order.map(i => writes[i]);
-  const sites = writers.map(use => ({ addr:use.addr, first:use.site, firstStore:use.site, addrs:[use.site], loads:0, stores:1,
+  // earn() ends in `B set`: a call that gets the new value stored, not a store. A patch there would skip set().
+  const sites = writers.map(use => ({ addr:use.addr, first:use.site, firstStore:use.setter ? null : use.site, addrs:[use.site], loads:0, stores:use.setter ? 0 : 1,
+    ...(use.setter && { storeCall:use.site }),
     name:symbols?.nameAt?.(use.addr) ?? null }));
   // The instruction's own bytes: a value and its mask are one saved cell. An
   // address below its base is one address, so only an indirect one keeps a sign.
@@ -84,8 +93,8 @@ export function preferSavedValue(pin, goal, ranked, { stateKeys = null, countdow
   const place = { base:fold ? cell.base + at : cell.base, offset:fold ? 0n : at };
   const top = {
     key:`${cell.indirect ? '*' : ''}${cell.base}:${cell.offset}`, kind:'location', name:null,
-    base:cell.indirect ? `*(${hex(place.base)})` : hex(place.base), offset:place.offset, size:writers[0].width === undefined ? cell.size : writers[0].width,
-    fromSave:true, savedAs, functions:sites.slice(0, 12).map(({ addr, name }) => ({ addr, name })), sites, siteCount:sites.length,
+    base:cell.register ? cell.register : cell.indirect ? `*(${hex(place.base)})` : hex(place.base), offset:place.offset, size:writers[0].width === undefined ? cell.size : writers[0].width,
+    fromSave:!best.item.mask, savedAs, ...(best.item.mask && { masked:{ ...best.item.mask, callers:best.reason.detail.callers ?? [] } }), functions:sites.slice(0, 12).map(({ addr, name }) => ({ addr, name })), sites, siteCount:sites.length,
     updates:[], evidence:[], verifications:[], reasons:[best.reason],
   };
   return { goal, kind:'location', verdict, top, runnerUp:null, missing:[],

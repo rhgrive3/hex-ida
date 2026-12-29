@@ -21,7 +21,7 @@
 
 import { stableDigest } from '../../core/identity/index.js';
 
-import { ANALYSIS_KEYS, PHASE8_CONTRACT_VERSION, snapshotCanonicalPassResult, createPassResult } from './contract.js';
+import { ANALYSIS_KEYS, PHASE8_CONTRACT_VERSION, snapshotCanonicalPassResult, createPassResult, transactionAborted } from './contract.js';
 import { rewritePolicyFailure } from './rewrite-registry.js';
 // DCE registers after module initialization, avoiding a transaction/DCE import
 // cycle while preserving the exact descriptor and runner identities.
@@ -240,11 +240,6 @@ function createStagingArea(descriptor) {
   };
 }
 
-function aborted(budget) {
-  try { return typeof budget?.shouldAbort === 'function' && budget.shouldAbort() === true; }
-  catch { return true; }
-}
-
 function ownedPassResult(result, descriptor) {
   return snapshotCanonicalPassResult(result, descriptor);
 }
@@ -283,7 +278,7 @@ function runPassTransactionCore(state, pass, context = {}, budget = {}) {
       stopReason: `missing-input:${missing.join(',')}`,
     });
   }
-  if (aborted(budget)) {
+  if (transactionAborted(budget)) {
     return Object.freeze({ committed: false, result: null, invalidated: Object.freeze([]), staged: Object.freeze([]), stopReason: 'cancelled-before-start' });
   }
 
@@ -300,7 +295,7 @@ function runPassTransactionCore(state, pass, context = {}, budget = {}) {
 
   // Checked after the pass as well as before it. A pass that outlived the
   // deadline must not have its work committed as if it had finished in time.
-  if (aborted(budget)) {
+  if (transactionAborted(budget)) {
     return Object.freeze({ committed: false, result: null, invalidated: Object.freeze([]), staged: Object.freeze([]), stopReason: 'cancelled-mid-pass' });
   }
 
@@ -370,7 +365,7 @@ function runPassTransactionCore(state, pass, context = {}, budget = {}) {
 
   // Last check immediately before the only mutation point.  A cancellation
   // that arrives while validating the staged result must not become a commit.
-  if (aborted(budget)) return refuse('cancelled-before-commit');
+  if (transactionAborted(budget)) return refuse('cancelled-before-commit');
   if (descriptor === proofPass) {
     const finalProofFailure = phase8ProofApi.proofAdmissionReason(rawResult, stagedWrites, descriptor, context);
     if (finalProofFailure) return refuse(finalProofFailure);

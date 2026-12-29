@@ -30,12 +30,22 @@
  * まず使われない（"vungle" という名前の自作クラスを書く人はいない）。
  */
 import { vendorBatch, trainVendors } from './analysis/auto-rank-vendors.js';
+import { isGraphicsGoal, isRuntimeGoal } from './goals.js';
 
 const TWO_CHAR_CORROBORATION_PATTERNS = [
     { vendor: 'AppLovin MAX', re: /^_?MA(?:Banner|Rewarded|Interstitial|Native|AppOpen|Ad(?:[A-Z]|$|View|Format|Info|Error|Load)?|Sdk|Mediation|Adapter|Error)/ },
     { vendor: 'Helpshift', re: /^_?HS(?:Chat|SDK|Session|Support|Core|FAQ|Conversation|Campaigns?|Api|Config|User)/ },
   ];
-const VENDOR_PATTERNS = [
+// #10241 (tests/vendors-cpp-libs.test.mjs): std::vector<int>::push_back
+// is foldable and can influence ranking, but is not a third-party vendor.
+const CXX_STDLIB = { vendor: 'C++ std', kind: 'stdlib', re: /^_?(?:_ZN?K?St|_ZSt|_ZNKSt|__cxa_|__gxx_|__cxxabiv1|_Unwind_|__clang_|__ubsan_|__asan_)|^(?:std::|__cxxabiv1::|__gnu_cxx::|operator (?:new|delete)\b)/ };
+
+export function standardLibraryOf(name, owner, bareNamespace = false) {
+  if (!CXX_STDLIB.re.test(name) && !(bareNamespace && name === 'std')) return null;
+  return { vendor:CXX_STDLIB.vendor, kind:CXX_STDLIB.kind, confidence:'high', via:'name', owner };
+}
+
+const RANK_PATTERNS = [
   { vendor: 'IronSource LevelPlay', kind: 'ads', re: /levelplay|LPM_AD_FORMAT_|\bLPM[A-Z]/i },
   { vendor: 'IronSource', kind: 'ads', re: /ironsource|supersonic|IS_AD_UNIT_|\bIS(?:Prog|Banner|Rewarded|Interstitial|Adapter|Mediation|DemandOnly|Expired)[A-Z]/i },
   { vendor: 'Apple Swift/Foundation', kind: 'system', re: /^_?\$s(?:10Foundation|7SwiftUI|5UIKit|12CoreGraphics|7Combine|10ObjectiveC|8Dispatch|So\d+|ST|s\d+)/, textRe: /NSFoundation|SwiftUI/i },
@@ -106,7 +116,9 @@ const VENDOR_PATTERNS = [
   { vendor: 'Alamofire', kind: 'library', re: /alamofire/i },
   { vendor: 'Realm', kind: 'library', re: /realmswift|rlmobject/i },
 
-  /* 非衝突 C/C++ サードパーティライブラリ（std:: / _ZNSt / _ZSt / __cxa_ は登録しない） */
+  /* C++ 標準ライブラリ / ABI ランタイム */
+  CXX_STDLIB,
+  /* 非衝突 C/C++ サードパーティライブラリ */
   { vendor: 'Boost', kind: 'library', re: /\bboost::|_ZN5boost/ },
   { vendor: 'FFmpeg', kind: 'library', re: /\blibav[a-z]*\b|^_?(?:av(?:codec|format|filter|util|io|packet|frame|dict|opt|log|pix|sample|hw|buf|mem)_|sws_|swr_|swri_)/ },
   { vendor: 'Qt', kind: 'library', re: /\b(?:QtCore|QtGui|QtWidgets|QtNetwork|QCoreApplication|QWidget|QSaveFile|QAbstract\w+|QXmlStream\w+|QIOS[A-Z][a-z]\w*|QUI[A-Z][a-z]\w*)\b|\bQtPrivate::/ },
@@ -227,7 +239,7 @@ const GAME_VALUE_GOALS = new Set([
 
 /** 広告以外の目的（自由入力を含む）で衝突とみなす SDK 種別。 */
 const NON_ADS_CONFLICT_KINDS = new Set([
-  'ads', 'analytics', 'marketing', 'support', 'media', 'ui', 'test', 'system',
+  'ads', 'analytics', 'marketing', 'support', 'media', 'ui', 'test', 'system', 'stdlib',
 ]);
 
 /**
@@ -279,8 +291,11 @@ function buildPrefilter(patterns, forText) {
   };
 }
 
-const NAME_PREFILTER = buildPrefilter(VENDOR_PATTERNS, false);
-const TEXT_PREFILTER = buildPrefilter(VENDOR_PATTERNS, true);
+// #10244 (vendors-cpp-libs, wasm-auto-rank): std::vector is relevant
+// to ranking noise but is not a third-party SDK or a training example.
+const VENDOR_PATTERNS = RANK_PATTERNS.filter(p => p.kind !== 'stdlib');
+const NAME_PREFILTER = buildPrefilter(RANK_PATTERNS, false);
+const TEXT_PREFILTER = buildPrefilter(RANK_PATTERNS, true);
 
 function prefixesOf(name) {
   if (typeof name !== 'string') return [];
@@ -316,7 +331,7 @@ function matchPattern(name, opts) {
   const forText = !!(opts && opts.forText);
   const pf = forText ? TEXT_PREFILTER : NAME_PREFILTER;
   if (pf && !(pf.ci && pf.ci.test(s)) && !(pf.cs && pf.cs.test(s))) return null;
-  for (const p of VENDOR_PATTERNS) {
+  for (const p of opts?.ranking ? RANK_PATTERNS : VENDOR_PATTERNS) {
     const rx = forText && p.textRe ? p.textRe : p.re;
     if (rx.test(s)) return { vendor: p.vendor, kind: p.kind, via: 'name' };
   }
@@ -532,6 +547,22 @@ export function classFromSymbol(name) {
   return demangledCxxOwnerOf(name);
 }
 
+/** `-[UIView(FBAdUtils) level]` → `FBAdUtils`. Null for any other form. */
+export function categoryFromSymbol(name) {
+  return typeof name === 'string' ? /^[-+]\s*\[\s*[^\s\](]+\(([^\s\]]+)\)[\s\]]/.exec(name)?.[1] ?? null : null;
+}
+
+/**
+ * The library that a function name belongs to, or null.
+ * REG-IMPORTED-CATEGORY-VENDOR (tests/objc-imported-category-names.test.mjs):
+ * -[UIView(FBViewpointOcclusionDetectingTrackable) vp_level] extends a class of
+ * the system. Only its category says that the code belongs to an SDK. Same rule
+ * as VendorSymbol in cpp/src/analysis/auto_rank_text.cpp.
+ */
+export function vendorOfSymbol(name, learned, options) {
+  return vendorOf(classFromSymbol(name) || name, learned, options) || vendorOf(categoryFromSymbol(name), learned, options);
+}
+
 /**
  * 名前でも文字列でもいいから、SDK の名前が中に出てくるか。
  *
@@ -540,8 +571,8 @@ export function classFromSymbol(name) {
  * 当てるのは第 1 段階（誰が見ても分かる名前）だけ。接頭辞での推測はここではしない
  * ——「文字列の中にたまたま `IS` が入っていた」で SDK 扱いされては困るため。
  */
-export function vendorInText(text) {
-  const direct = matchPattern(text, { forText: true });
+export function vendorInText(text, { ranking = false } = {}) {
+  const direct = matchPattern(text, { forText: true, ranking });
   return direct ? Object.assign({ confidence: 'high' }, direct) : null;
 }
 
@@ -647,6 +678,9 @@ const LEARNED = new WeakMap();
 
 /** クラス表（FieldIndex）から、学習済みの見分け方を取る。表が無ければ null。 */
 const AUTO_LEARNED = new WeakMap();
+export function rankVendorBatch(names, learned, mode = 5) {
+  return vendorBatch(names, learned, mode, RANK_PATTERNS, VENDOR_PREFIXES);
+}
 export function autoVendorBatch(names, learned, mode = 5) {
   return vendorBatch(names, learned, mode, VENDOR_PATTERNS, VENDOR_PREFIXES);
 }
@@ -654,16 +688,19 @@ export function autoVendorBatch(names, learned, mode = 5) {
 // this function list that belong to a bundled SDK. The class table is only
 // there for Objective-C files, so train on the listed names without it.
 export function libraryClassesOf(functions, fields = null) {
-  const names = new Set();
+  const categories = new Map();
   for (const fn of functions) {
     const owner = classFromSymbol(fn?.name);
-    if (owner) names.add(owner);
+    if (owner) categories.set(owner, categoryFromSymbol(fn.name));
   }
-  const list = [...names];
+  const list = [...categories.keys()];
   if (!list.length) return new Set();
   const table = fields?.classes?.size ? fields : { classes: new Map(list.map(name => [name, null])) };
-  const hits = autoVendorBatch(list, vendorsOf(table, { autoWasm: true }));
-  return new Set(list.filter((_, i) => hits[i]));
+  const learned = vendorsOf(table, { autoWasm: true });
+  const hits = autoVendorBatch(list, learned);
+  const extensions = list.filter((owner, i) => !hits[i] && categories.get(owner));
+  const more = autoVendorBatch(extensions.map(owner => categories.get(owner)), learned);
+  return new Set([...list.filter((_, i) => hits[i]), ...extensions.filter((_, i) => more[i])]);
 }
 export function vendorsOf(fields, { autoWasm = false } = {}) {
   if (!fields || !fields.classes) return null;
@@ -697,10 +734,10 @@ export function vendorsOf(fields, { autoWasm = false } = {}) {
  * @param {string} className
  * @param {object} [learned] learnVendors の結果（あると精度が上がる）
  */
-export function vendorOf(className, learned) {
+export function vendorOf(className, learned, { ranking = false } = {}) {
   if (typeof className !== 'string' || !className) return null;
   const name = className;
-  const direct = matchPattern(name);
+  const direct = matchPattern(name, { ranking });
   if (direct) return Object.assign({ confidence: 'high' }, direct);
   if (learned) {
     const mod = swiftModuleOf(name);
@@ -740,9 +777,11 @@ export function vendorOf(className, learned) {
  * 広告の SDK は、広告のことを調べているなら正しい答えになる。
  * ゲームの数値（HP・攻撃力・所持金）を調べているときだけ外す。
  */
-export function vendorConflicts(goalId, vendor) {
+export function vendorConflicts(goalId, vendor, goalText = '') {
   if (!vendor) return false;
   if (vendor.kind === 'system') return true;
+  if (isGraphicsGoal(goalText, goalId) && (vendor.kind === 'media' || vendor.kind === 'ui')) return false;
+  if (isRuntimeGoal(goalText, goalId) && (vendor.kind === 'stdlib' || vendor.kind === 'runtime' || vendor.kind === 'library' || vendor.kind === 'engine')) return false;
   if (GAME_VALUE_GOALS.has(goalId)) return true;
   if (goalId === 'ads') return false;
   if (goalId === 'crypto' && vendor.kind === 'crypto') return false;
@@ -755,7 +794,9 @@ export function vendorConflicts(goalId, vendor) {
  * implement a goal (OpenSSL for login), but the value it stores is its own
  * state. ossl_quic_handle_frames x28@1640 was the "likely" login value.
  */
-export function vendorOwnsState(goalId, vendor) {
-  if (vendorConflicts(goalId, vendor)) return true;
-  return !!vendor && vendor.confidence !== 'low' && ['library', 'engine', 'runtime'].includes(vendor.kind);
+export function vendorOwnsState(goalId, vendor, goalText = '') {
+  if (!vendor) return false;
+  if (isRuntimeGoal(goalText, goalId) && (vendor.kind === 'stdlib' || vendor.kind === 'runtime' || vendor.kind === 'library' || vendor.kind === 'engine')) return false;
+  if (vendorConflicts(goalId, vendor, goalText)) return true;
+  return vendor.confidence !== 'low' && ['library', 'engine', 'runtime'].includes(vendor.kind);
 }

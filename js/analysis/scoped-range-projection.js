@@ -3,7 +3,7 @@
  * into a decompiler context shared with a caller or another query.
  */
 import { createWorldScope, createAssumptionSet, worldContains } from '../core/identity/world.js';
-import { deepFreeze, stableStringify, lossyTypeWitness } from '../core/identity/index.js';
+import { deepFreeze, sameIdentityData } from '../core/identity/index.js';
 import { snapshotContractData, recordFields, exactEnum, exactInteger, exactString, contractFail } from '../core/identity/structured.js';
 import { AnalysisWorkStopped, ScopedAnalysisWork } from '../core/budgets/scoped-work.js';
 import { seedAnalysisState } from '../decompiler/phase8/transaction.js';
@@ -67,8 +67,7 @@ export async function projectScopedRangeOwner(owner, semanticResult, request, { 
     }
     // Local integer IDs cannot be reused against another canonical owner.
     // Full identity and original types, never just a caller-chosen digest.
-    if (!input.ownerIdentity || stableStringify(input.ownerIdentity) !== stableStringify(identity.identity)
-      || stableStringify(lossyTypeWitness(input.ownerIdentity)) !== stableStringify(lossyTypeWitness(identity.identity))) {
+    if (!input.ownerIdentity || !sameIdentityData(input.ownerIdentity, identity.identity)) {
       return finish({ status: 'stale', reason: 'range-value-catalog-owner-changed', ranges: {
         status: 'stale', reason: 'range-value-catalog-owner-changed', values: [], exact: false,
       } });

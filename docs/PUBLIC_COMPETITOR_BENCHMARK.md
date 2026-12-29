@@ -30,6 +30,22 @@ CI Runs: Run 6-A `46453542322` (12/12 jobs passed, 10 lanes completed) and Run 6
 - **Constraints preserved**: 0 files modified in `js/decompiler/**`, 64 MiB `residentBytes` / 64 MiB ELF cache cap retained, and 0 fixture-specific branches or test-binary signature extractions (glibc signatures generated independently from Debian 12 glibc 2.36 static archives).
 - **Skipped lanes**: ObjC pseudo-C formatting (requires `js/decompiler/**` changes), Swift metadata method names (`swiftDem=19`, `nCor=11, nWrg=8`, 3-round stagnation), static glibc libc symbol naming (`28.3%`, wrg 27 across Debian 12 glibc 2.36 vs Ubuntu 24.04 glibc 2.39, 3-round stagnation), and `ui-zstd` jump p95 (bound by single-function decompile latency inside `js/decompiler/**`).
 
+### Re-executing a function with live writable globals (one linked ELF image)
+
+A file initializer is not the program's current state. Single-function IR-v2
+output for an ELF executable/shared object can declare a link anchor such as
+`__hex_live_220dd8[] __asm__("unk_220dd8")`. Bind the **link label** to the
+current storage corresponding to image VA `0x220dd8` in that exact image,
+accounting for its load base; do not allocate replacement storage, initialize
+it from the file, or assume a same-named local symbol is exported. Reads from
+other functions, zero-fill followed by writes, and overlapping address aliases
+must see the same storage. For this mode an unbound symbol is an unmet linker
+dependency, not a successful standalone re-execution. This convention is local
+to a single module: separately isolate outputs or explicitly namespace their
+anchors before combining multiple images with overlapping VAs. It does not
+reconstruct TLS, a multi-module loader, or the original source types. Ordinary
+immutable constant bytes remain available in the generated C.
+
 ## npm Scripts (`package.json`)
 
 | Script | Command | Purpose |

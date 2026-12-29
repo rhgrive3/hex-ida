@@ -1,9 +1,12 @@
+import { isPlainObject } from '../../core/validation.js';
+import { queryAddress as addressOf } from '../../core/address.js';
+import { discoveryIncompleteReason } from '../../symbols.js';
 import { scopedAnalysisHost, scopedImmutableSourceIdentity } from './scoped-host.js';
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
 import { buildOverlay } from '../../narrate.js';
 import { engineRequired, getEngineMode, X86_64_DECOMPILE_MAX_BYTES } from '../../core/hex-engine-bridge.js';
 import { decompile, extractArm64Words } from '../../decompile.js';
-import { displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
+import { displayCachedFunctionName, displayAliases, hasUserFuncNotesOverlay } from '../../decompiler/wasm-user-overlay.js';
 import { nativeCppDisplay, annotateCppDisplay } from '../../decompiler/cxx-evidence.js';
 import { signedLowReturnWidth } from '../../decompiler/linked-arm64-display.js';
 import { decompileOffThread, isReducedDecompileResult } from '../../platform/decompile-rpc.js';
@@ -1248,24 +1251,6 @@ function storeValue(app, key) {
   catch { return null; }
 }
 
-function addressOf(value) {
-  // The canonical address query boundary enforces one address-domain
-  // invariant regardless of input representation: an address is a
-  // non-negative integer. Only the number branch checked the sign before
-  // (#5196), so -1n / '-1' / 'function:-1' laundered a negative address
-  // into backend calls that the same logical value as a number could not
-  // reach.
-  if (typeof value === 'bigint') return value >= 0n ? value : null;
-  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return BigInt(value);
-  if (typeof value === 'string') {
-    const text = value.trim().replace(/^(?:fn|function):/i, '');
-    if (!text) return null;
-    try { const parsed = BigInt(text); return parsed >= 0n ? parsed : null; } catch { return null; }
-  }
-  if (value && typeof value === 'object') return addressOf(value.address ?? value.startAddress ?? value.startAddr ?? value.start ?? value.functionId ?? value.id);
-  return null;
-}
-
 const functionId = (value) => value == null ? null : `0x${BigInt(value).toString(16)}`;
 
 function nonNegativeSafeInteger(value, fallback = 0) {
@@ -1533,12 +1518,6 @@ function paged(values, page, completeness = 'complete', status = {}) {
     },
     status:{ ...status, completeness, paged:true },
   };
-}
-
-function isPlainObject(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
 }
 
 function artifactVersions(app) {
@@ -2581,7 +2560,7 @@ export function createAppAnalysisQueryAdapter(app) {
         return {
           value:rows,
           page:{ offset, limit, returned:rows.length, total:indexComplete ? count : null, next:end < count ? end : null },
-          status:{ completeness:indexComplete ? 'complete' : 'partial', paged:true, reason:indexComplete ? null : count < symbols.funcs.length ? 'function-scan-budget' : 'function-discovery-incomplete' },
+          status:{ completeness:indexComplete ? 'complete' : 'partial', paged:true, reason:indexComplete ? null : count < symbols.funcs.length ? 'function-scan-budget' : discoveryIncompleteReason(symbols) },
         };
       }
 
@@ -2611,7 +2590,7 @@ export function createAppAnalysisQueryAdapter(app) {
       return {
         value:rows,
         page:{ offset, limit, returned:rows.length, total:complete ? matched : null, next:hasMore ? offset + rows.length : null },
-        status:{ completeness:complete ? 'complete' : 'partial', paged:true, reason:complete ? null : count < symbols.funcs.length ? 'function-scan-budget' : !scanComplete ? 'function-filter-page-bounded' : 'function-discovery-incomplete' },
+        status:{ completeness:complete ? 'complete' : 'partial', paged:true, reason:complete ? null : count < symbols.funcs.length ? 'function-scan-budget' : !scanComplete ? 'function-filter-page-bounded' : discoveryIncompleteReason(symbols) },
       };
     },
 
@@ -2687,7 +2666,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const program = await app.ensureProgram({ signal:options.signal ?? null, onProgress:options.onProgress, priority:options.priority, budget:options.budget });
       if (!program?.callersOf) return unsupported(id, 'program-index-unavailable');
       if (program.graphCompleteness && (!program.graphCompleteness.supported || program.graphCompleteness.unsupported)) {
-        return unsupported(id, program.graphCompleteness.reasons?.[0] || program.queryIncompleteReason || 'unsupported-program-analysis');
+        return unsupported(id, program.queryIncompleteReason || program.graphCompleteness.reasons?.[0] || 'unsupported-program-analysis');
       }
       if (program.unsupported) {
         return unsupported(id, program.queryIncompleteReason || 'unsupported-program-analysis');
@@ -2731,7 +2710,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const program = await app.ensureProgram({ signal:options.signal ?? null, onProgress:options.onProgress, priority:options.priority, budget:options.budget });
       if (!program?.calleesOf) return unsupported(id, 'program-index-unavailable');
       if (program.graphCompleteness && (!program.graphCompleteness.supported || program.graphCompleteness.unsupported)) {
-        return unsupported(id, program.graphCompleteness.reasons?.[0] || program.queryIncompleteReason || 'unsupported-program-analysis');
+        return unsupported(id, program.queryIncompleteReason || program.graphCompleteness.reasons?.[0] || 'unsupported-program-analysis');
       }
       if (program.unsupported) {
         return unsupported(id, program.queryIncompleteReason || 'unsupported-program-analysis');
@@ -2776,7 +2755,7 @@ export function createAppAnalysisQueryAdapter(app) {
         program = await app.ensureProgram({ signal:options.signal ?? null, onProgress:options.onProgress, priority:options.priority, budget:options.budget });
         if (!program) return unsupported(id, 'program-index-unavailable');
         if (program.graphCompleteness && (!program.graphCompleteness.supported || program.graphCompleteness.unsupported)) {
-          return unsupported(id, program.graphCompleteness.reasons?.[0] || program.queryIncompleteReason || 'unsupported-program-analysis');
+          return unsupported(id, program.queryIncompleteReason || program.graphCompleteness.reasons?.[0] || 'unsupported-program-analysis');
         }
         if (program.unsupported) {
           return unsupported(id, program.queryIncompleteReason || 'unsupported-program-analysis');
@@ -2889,6 +2868,8 @@ export function createAppAnalysisQueryAdapter(app) {
     },
 
     async decompile(_snapshot, id, options = {}) {
+      const displayNotes = app?.notes, displayGeneration = app?.backend?.gen;
+      const displayFile = app?.store?.get?.('fileInfo'), displaySlice = app?.store?.get?.('sliceIndex');
       const objectScope = objectFunctionRelocations(app, id);
       let localProjection = null;
       if (objectScope) {
@@ -2904,6 +2885,15 @@ export function createAppAnalysisQueryAdapter(app) {
       // ARM64 decompiler cannot drift apart.
       let displayDeclaration = null;
       const publish = (value, completeness = null, status = {}) => {
+        // Include projections returned directly by app.getDecompile as well as
+        // cached models. Export/translation-unit callers never opt into display.
+        if (options.globalDataDisplay === true && displayNotes && app?.notes === displayNotes
+            && app?.backend?.gen === displayGeneration && app?.store?.get?.('fileInfo') === displayFile
+            && app?.store?.get?.('sliceIndex') === displaySlice && !options.signal?.aborted) {
+          const displayAddr = addressOf(id);
+          if (displayAddr != null) value = displayCachedFunctionName(value, displayAddr,
+            app.notes, app?.symbols?.originalExact?.(displayAddr)?.name);
+        }
         const { value:published, withheld, unexpected } = publicDecompilerProjection(
           displayDeclaration?.types ? objcDisplaySignature(value, displayDeclaration) : value,
         );
@@ -3018,10 +3008,19 @@ export function createAppAnalysisQueryAdapter(app) {
       // REG-OBJC-VOID-IMP (global-data-display.test.mjs): a cached integer
       // signature can predate the method index. Only a unique, verified IMP
       // matching the selected function may supply this display-only ABI.
+      // A display alias is not the identity of a verified IMP. Keep the name
+      // selected before the user override for compilation, then apply only the
+      // display label in publish(). Do not infer a method from an alias.
+      const selectedName = address == null ? null : app?.symbols?.nameAt?.(address);
+      const names = app?.notes?.names;
+      const displayAlias = !!(displayDeclaration && selectedName && names instanceof Map && names.get(String(address)) === selectedName);
+      const analysisName = displayAlias
+        ? app?.symbols?.recoveredNames?.get(address) || app?.symbols?.originalExact?.(address)?.name : selectedName;
+      const renamedIMP = displayAlias && analysisName === displayDeclaration.name;
       const objcVoidMethod = displayDeclaration?.encoding === 'v16@0:8'
         && typeof displayDeclaration.name === 'string' && /^[-+]\[[^\s\[\]]+ [A-Za-z_$][\w$]*\]$/.test(displayDeclaration.name)
         && result?.value?.model?.startAddress === address
-        && displayDeclaration.name === app?.symbols?.nameAt?.(address)
+        && displayDeclaration.name === analysisName
         && !hasUserFuncNotesOverlay(app?.notes, address);
       let rebuildCacheMeta = null;
       // REG-OBJC-DISPATCH: an earlier machine-width projection may
@@ -3031,7 +3030,7 @@ export function createAppAnalysisQueryAdapter(app) {
       // while respecting explicit type overrides.
       const methodName = globalDisplay && address != null && !startPatchSize && requestedObjcSyntax !== 'c' &&
         result?.value?.model?.startAddress === address && !hasUserFuncNotesOverlay({types:app?.notes?.types}, address)
-        ? app?.symbols?.nameAt?.(address) : null;
+        ? analysisName : null;
       const voidTwoRegisterMethod = displayDeclaration?.returnType === 'void' && displayDeclaration.types?.length === 2;
       const methodDisplay = /^[-+]\[.+ .+\]$/.test(methodName ?? '');
       if (
@@ -3155,6 +3154,12 @@ export function createAppAnalysisQueryAdapter(app) {
       const cppDisplay = nativeOnly && projectionIr && cxxEvidence
         ? nativeCppDisplay(cxxEvidence, projectionIr, address) : null;
       if (nativeOnly && projectionIr) cxxEvidence = cppDisplay?.evidence ?? null;
+      let analysisNotes = app?.notes;
+      if (renamedIMP && objcMethod) {
+        const remaining = new Map(names);
+        remaining.delete(String(address));
+        analysisNotes = Object.create(analysisNotes, {names:{value:remaining, enumerable:true}});
+      }
       let projection;
       try {
         projection = await decompileOffThread(displayModel, {
@@ -3169,12 +3174,12 @@ export function createAppAnalysisQueryAdapter(app) {
         ...(objcVoidMethod ? { objcVoidMethod:true } : {}),
         ...(dwarfLinkedGpCalls ? { dwarfLinkedGpCalls } : {}),
         ...(requestedObjcSyntax != null ? { objcSyntax: requestedObjcSyntax } : {}),
-        name:address == null ? null : app?.symbols?.nameAt?.(address),
+        name:renamedIMP && objcMethod ? analysisName : selectedName,
         addr:address,
         symbolFor:(a)=>localProjection?.imports.get(a) ?? app?.symbols?.nameAt?.(a)??null,
         ...(symbolBounds ? { symbols: symbolBounds } : {}),
         allowGeneralObjcWasm: true,
-        ...(app?.notes ? { notes: app.notes } : {}),
+        ...(analysisNotes ? { notes:analysisNotes } : {}),
         ...(functionPrototype ? { functionPrototype } : {}),
         ...(dwarfTypes ? { dwarfTypes } : {}),
         ...(functionDwarfTypes ? { functionDwarfTypes } : {}),

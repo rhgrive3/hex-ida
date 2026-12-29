@@ -1,3 +1,4 @@
+import { exactIntegerOrNull as strictBigIntOrNull } from '../core/validation.js';
 import { inRange } from './reader.js';
 
 export function sectionHasMappedAddress(sec) {
@@ -26,13 +27,6 @@ function canonicalMappingBigInt(value, fallback, field) {
     return BigInt(value.trim());
   }
   throw new TypeError(`${field} must be an exact integer`);
-}
-
-function strictBigIntOrNull(value) {
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
-  if (typeof value !== 'string' || value.trim() === '') return null;
-  try { return BigInt(value.trim()); } catch { return null; }
 }
 
 function finiteConfidence(value, fallback = 0.5) {
@@ -1761,7 +1755,18 @@ export function mergeFunctionSeeds(input, context = {}) {
         if (rLen > maxRunLen) maxRunLen = rLen;
         runEnds[runCount - 1] = i;
         if (runCount >= MAX_SORTED_RUNS) {
-          useRunMerge = false;
+          // PR #10239 (tests/chained-imports-unwind-budget.test.mjs): a
+          // disordered export tail on YWP forced all 293,794 starts into
+          // a Map. Stable sorting owned, canonical rows keeps equal-address
+          // evidence in input order and lets the same merge consume one run.
+          useRunMerge = consumeOwned;
+          for (let j = i + 1; useRunMerge && j < input.length; j++) {
+            if (typeof input[j]?.address !== 'bigint') useRunMerge = false;
+          }
+          if (useRunMerge) {
+            input = input.slice().sort((a, b) => a.address < b.address ? -1 : a.address > b.address ? 1 : 0);
+            runCount = 1;
+          }
           break;
         }
         runStarts[runCount] = i;

@@ -141,9 +141,14 @@ test('REG-MEMBER-CONTEXT: a text in the function or its caller tells equal forms
   });
   const index = await collectFieldLabels(input);
   const list = async (...q) => (await index.leads(q)).map(r => ({ name:input.name(r.addr), ...r }));
-  const order = rows => rows.map(r => r.name), equal = await list();
-  assert.deepEqual([order(equal), new Set(equal.map(r => r.points)).size], [['plain', 'give', 'eat', 'heal'], 1]);
-  assert.equal(await index.leads(['food']), index.shapes, 'no text of that kind');
+  const order = rows => rows.map(r => r.name), equal = index.shapes;
+  assert.deepEqual([equal.map(r => input.name(r.addr)), new Set(equal.map(r => r.points)).size], [['plain', 'give', 'eat', 'heal'], 1]);
+  // REG-MEMBER-NEAREST: a question without a text of its own (damage, food) does not
+  // take what callers call gold or health. Those two forms follow the unnamed ones.
+  for (const other of [await list(), await list('food')]) {
+    assert.deepEqual(order(other), ['plain', 'eat', 'give', 'heal']);
+    assert.equal(other.some(r => r.detail.where), false);
+  }
   const money = await list('money'), hp = await list('hp');
   assert.deepEqual(order(money), ['give', 'plain', 'eat', 'heal']);
   assert.deepEqual([money[0].detail.text, money[0].detail.where, money[1].detail.text], ['You found gold', 'caller', undefined]);
@@ -151,7 +156,7 @@ test('REG-MEMBER-CONTEXT: a text in the function or its caller tells equal forms
   assert.deepEqual(hp.map(r => r.detail.where), ['own', 'caller', undefined, undefined]);
   assert.ok(money[0].points === FORM && money[1].points < FORM);
   // The answer for one question must not leak into the next one.
-  assert.deepEqual(order(await list()), order(equal));
+  assert.deepEqual(order(await list()), ['plain', 'eat', 'give', 'heal']);
   assert.deepEqual(order(await list('money')), order(money));
 });
 
@@ -202,7 +207,7 @@ test('hex_member_rank op 3 rejects a malformed block', () => {
     return { code:run(ptr, bytes, 3) };
   }).code;
   assert.equal(hinted([0, 1, 0], [0, .5, 1], [0xffffffff, 1, 0]), 1);
-  for (const bad of [[[0, 1, 2]], [[0, 1.5, 0]], [[0, NaN, 0]], [[0, -1, 0]], [[1, 1, 0], [0, 1, 0]]]) assert.ok(hinted(...bad) < 0, String(bad));
+  for (const bad of [[[0, 1, 3]], [[0, 1.5, 0]], [[0, NaN, 0]], [[0, -1, 0]], [[1, 1, 0], [0, 1, 0]]]) assert.ok(hinted(...bad) < 0, String(bad));
   for (const [header, bytes, size] of [[[2, 1], 80, 72], [[2, 1, 1], 80], [[2, 1, 0xffffffff], 80], [[2, 1], 80, 88], [[0xffffffff, 1], 80], [[2, 0xffffffff], 80]]) {
     assert.ok(call(header, bytes, size) < 0, String(header));
   }

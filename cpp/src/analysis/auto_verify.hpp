@@ -130,7 +130,20 @@ inline void decode_row(Row& r, uint32_t word, const DecInsn& d) {
   HexArm64MemAccess mem{};
   if (hex_arm64_memory_access(word, &mem)) {
     if (mem.prefetch) return;
-    if (mem.rmw) { r.flags |= Unknown; return; }
+    if (mem.rmw) {
+      // #10244: CASP replaces two registers. This projection cannot encode
+      // all its inputs. Invalidate provenance (wasm-auto-verify.test.mjs).
+      if (mem.pair) { r.flags |= Unknown; return; }
+      r.base = mem.base;
+      r.size = mem.size;
+      r.bits = mem.size ? mem.size * 8u : 0u;
+      r.disp = mem.disp;
+      r.flags |= Load | Store;
+      if (r.base == sp || r.base == 29) r.flags |= Stack;
+      r.dst = mem.vector ? fp + mem.reg : reg(mem.reg);
+      r.a = mem.vector ? fp + mem.value_reg : reg(mem.value_reg);
+      return;
+    }
     r.base = mem.base;
     r.size = mem.pair ? mem.element_size : mem.size;
     r.bits = d.width ? d.width : (r.size < 4 ? 32u : r.size * 8u);

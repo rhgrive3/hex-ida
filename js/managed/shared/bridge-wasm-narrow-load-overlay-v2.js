@@ -1,3 +1,4 @@
+import { fail } from '../../core/validation.js';
 import { deepFreeze } from '../../core/identity/index.js';
 import { createSemanticIrFunction } from '../../semantics/ir/function.js';
 import { assertNotAborted, positiveInteger } from '../../semantics/ir/common.js';
@@ -15,8 +16,6 @@ const NARROW_LOADS = Object.freeze({
   0x34: Object.freeze({ mnemonic: 'i64.load32_s', sourceBits: 32, resultBits: 64, extension: 'sign', kind: 'sext' }),
   0x35: Object.freeze({ mnemonic: 'i64.load32_u', sourceBits: 32, resultBits: 64, extension: 'zero', kind: 'zext' }),
 });
-
-function fail(code) { throw new TypeError(code); }
 
 function narrowLoadContract(bundle) {
   if (bundle?.completeness === 'unknown') return null;

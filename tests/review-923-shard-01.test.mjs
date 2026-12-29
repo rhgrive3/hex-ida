@@ -147,13 +147,18 @@ test('P1-S07-007/P2-S07-001/P2-S07-003/P2-S07-013: ToolRegistry concurrent signa
   const registry = new ToolRegistry({ context: { currentFunction: { address: '0x1000' } } });
   let resolveA;
   let resolveB;
+  const started = Promise.withResolvers();
+  const recordStart = (name, signal) => {
+    seenSignals.set(name, signal);
+    if (seenSignals.size === 2) started.resolve();
+  };
   registry.register({
     name: 'tool_a',
     description: 'test A',
     scopeSupport: ['auto', 'neighborhood'],
     inputSchema: { type: 'object', properties: {} },
     execute: async (_args, exec) => {
-      seenSignals.set('a', exec.signal);
+      recordStart('a', exec.signal);
       await new Promise((r) => { resolveA = r; });
       return { ok: true, aborted: exec.signal.aborted };
     },
@@ -164,7 +169,7 @@ test('P1-S07-007/P2-S07-001/P2-S07-003/P2-S07-013: ToolRegistry concurrent signa
     scopeSupport: ['auto', 'neighborhood'],
     inputSchema: { type: 'object', properties: {} },
     execute: async (_args, exec) => {
-      seenSignals.set('b', exec.signal);
+      recordStart('b', exec.signal);
       await new Promise((r) => { resolveB = r; });
       return { ok: true, aborted: exec.signal.aborted };
     },
@@ -174,21 +179,25 @@ test('P1-S07-007/P2-S07-001/P2-S07-003/P2-S07-013: ToolRegistry concurrent signa
   const cB = new AbortController();
   const pA = registry.execute('tool_a', {}, { signal: cA.signal, scope: 'neighborhood' });
   const pB = registry.execute('tool_b', {}, { signal: cB.signal, scope: 'neighborhood' });
-  await new Promise((r) => setTimeout(r, 10));
+  await started.promise;
+  const signalWhileBothRunning = registry.executionSignal;
   resolveA();
   const resA = await pA;
   assert.equal((resA.data ?? resA.result ?? resA.raw ?? resA).ok, true);
   assert.equal(seenSignals.get('b').aborted, false);
+  assert.notEqual(seenSignals.get('a'), seenSignals.get('b'));
   resolveB();
   const resB = await pB;
+  assert.equal(signalWhileBothRunning, null);
   assert.equal((resB.data ?? resB.result ?? resB.raw ?? resB).ok, true);
+  assert.equal(registry.executionSignal, null);
   // Cached neighborhood lookup succeeds without scope_violation
   const resA2 = await registry.execute('tool_a', {}, { scope: 'neighborhood' });
   assert.equal(resA2.cached, true);
 
-  // Cycle safety in rejectUntrustedExpr / collectAddresses
+  // A new registry has no inherited signal (#5764).
   const reg2 = createHexToolRegistry({});
-  assert.equal('executionSignal' in reg2, false);
+  assert.equal(reg2.executionSignal, null);
 });
 
 test('P2-S15-011: auto-report-identity prevents out-of-order snapshot rollback', async () => {

@@ -1,12 +1,6 @@
-import { deepFreeze, jsonSafe, stableDigest, validateCanonicalIdentityNumbers } from './index.js';
+import { fail, nonEmpty as required } from '../validation.js';
+import { deepFreeze, jsonSafe, sortedStrings, stableDigest, validateCanonicalIdentityNumbers } from './index.js';
 
-function fail(code) { throw new TypeError(code); }
-function required(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
-}
 function exactRevision(value, fallback, code) {
   const resolved = value === undefined ? fallback : value;
   if (typeof resolved === 'number') {
@@ -24,22 +18,6 @@ function exactJson(value) {
   validateCanonicalIdentityNumbers(value);
   return jsonSafe(value);
 }
-function sortedStrings(value, code) {
-  if (value == null) return [];
-  if (!Array.isArray(value)) fail(code);
-  // Canonical identity semantics, identical to createArtifactId(): every entry
-  // is trimmed, and empty/whitespace-only IDs fail closed. An input dependency
-  // must never silently vanish from determinism metadata.
-  const out = [];
-  for (const item of value) {
-    if (typeof item !== 'string') fail(code);
-    const text = item.trim();
-    if (!text) fail(code);
-    out.push(text);
-  }
-  return [...new Set(out)].sort();
-}
-
 export function createDeterminismMetadata(input = {}) {
   const passVersions = exactJson(input.passVersions ?? {});
   const targetSemanticVersions = exactJson(input.targetSemanticVersions ?? {});

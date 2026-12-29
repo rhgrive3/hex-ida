@@ -1,3 +1,4 @@
+import { capHistoryLimit as cap } from '../phase8/contract.js';
 import { expr, mapChildren, mergeSource, structuralKey } from '../ast/nodes.js';
 import { printExpression, printProgram } from '../pretty/c.js';
 import { expressionOriginHistory } from '../rewrite/engine.js';
@@ -88,7 +89,6 @@ export function exactLegacySameBlockStackStore(load, ir) {
   return store;
 }
 
-const cap = (value, maximum) => Number.isSafeInteger(value) && value >= 0 ? Math.min(value, maximum) : maximum;
 const origin = inst => ({ address:inst.address, row:inst.row, ir:inst.id,
   ssaDef:inst.dst?.id, ssaUses:(inst.args || []).map(arg => arg?.value?.id).filter(id => id != null) });
 

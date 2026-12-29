@@ -1,13 +1,8 @@
+import { nonEmpty } from '../../core/validation.js';
 import { isCanonicalSemanticSsaProducerArtifact } from './build.js';
 function requireArray(value, code) {
   if (!Array.isArray(value)) throw new TypeError(code);
   return value;
-}
-function nonEmpty(value, code) {
-  if (typeof value !== 'string') throw new TypeError(code);
-  const text = value.trim();
-  if (!text) throw new TypeError(code);
-  return text;
 }
 function exactStringOrNull(value) {
   return typeof value === 'string' ? value : null;

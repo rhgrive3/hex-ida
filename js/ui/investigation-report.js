@@ -2,6 +2,8 @@
  * Investigation report: one shareable file (HTML or Markdown) with what the
  * user found and changed. Only recorded facts are written; nothing is inferred.
  */
+import { getCanonicalCounts } from './canonical-counts.js';
+import { unknownResult, verdictCertainty } from './unknown-result-display.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { cachedProductStrings, canonicalClaimFields, canonicalClaimVerdict, isUnmappedFileRegion, reportHasGaps } from '../analysis/query/product-surface.js';
 import { goalLabel } from '../goals.js';
@@ -56,7 +58,17 @@ const bytesHex = (bytes) => Array.from(bytes || [], (b) => Number(b).toString(16
 function nameAt(app, addr, savedName = '', indexRow = null) {
   try {
     const sym = app?.symbols?.nameAt?.(addr);
-    if (sym) return sym;
+    if (sym) {
+      // REG-RESULT-COUNT: the same signature match shown as a suggestion
+      // on Evidence used to become an unqualified symbol in the export.
+      const origin = app.symbols.nameEvidence?.(addr);
+      if (origin?.confirmed !== true && origin?.manual !== true
+          && ['hexsig', 'hexsig-masked', 'hexsig-struct'].includes(origin?.source)) {
+        if (indexRow) indexRow.inferred = caption(sym);
+        return savedName || `sub_${addr.toString(16).toUpperCase()}`;
+      }
+      return sym;
+    }
     const sem = app?.v6Workbench?.getSemanticName?.(addr);
     // REG-DEVICE-REPORT-15: a low-confidence label describes a missing
     // role. Export an address-based identifier for unnamed functions.
@@ -143,8 +155,8 @@ function collectIndex(app, { recorded, references, partialReferences }) {
   if (!hasFunctions && !source && !recorded.length && !partialReferences) return null;
   const functions = [];
   const strings = [];
-  let partialFunctions = app?.symbols?.functionStartsComplete === false
-    || app?.symbols?.functionDiscovery?.complete === false || app?.symbols?.functionDiscovery?.capped || !!app?.functionsBusy;
+  const counts = getCanonicalCounts(app).functions;
+  let partialFunctions = counts.certainty === 'unknown' || (hasFunctions && counts.discovered !== starts.length);
   let partialStrings = partialReferences || !source?.complete || (!!cached?.matches.length && !cached.complete);
   for (let i = 0; hasFunctions && i < Math.min(starts.length, FUNCTION_LIMIT); i++) {
     const addr = address(starts[i]);
@@ -195,7 +207,7 @@ function collectIndex(app, { recorded, references, partialReferences }) {
   for (const item of ordinary) add(item);
   const total = source?.total ?? (strings.length ? seen.size : null);
   return {
-    functions: { rows: functions, total: hasFunctions ? starts.length : null, partial: !!partialFunctions, limit: FUNCTION_LIMIT },
+    functions: { rows: functions, total: hasFunctions ? counts.discovered : null, partial: !!partialFunctions, limit: FUNCTION_LIMIT },
     strings: { rows: strings, total, partial: !!partialStrings, limit: STRING_LIMIT,
       prioritized, omitted: seen.size > STRING_LIMIT || source?.total > STRING_SAMPLE },
   };
@@ -205,8 +217,7 @@ function collectFindings(app) {
   const out = [];
   const pins = [];
   const report = app?.autoReport?.report;
-  let partial = reportHasGaps(report) || report?.partial === true || report?.complete === false
-    || report?.completeness === 'partial';
+  let partial = reportHasGaps(report);
   // REG-DEVICE-REPORT-12E: keep bounded input reads, but share one
   // output allowance. Two claim IDs can have the same visible caption.
   const append = row => {
@@ -272,7 +283,7 @@ function collectFindings(app) {
       verdict: pin.verdict,
       target,
       reasons: place ? [] : Array.isArray(reasons) ? reasons.slice(0, 12).map(reasonText).map(caption).filter(Boolean).slice(0, 3) : [],
-      ...(place && { saved:{ key:caption(pin.top.savedAs), write:place.write } }),
+      ...(place && { saved:{ key:caption(pin.top.savedAs), write:place.write, storeCall:place.storeCall } }),
     });
   };
   const ctx = app?.lastGoalContext;
@@ -400,12 +411,15 @@ function indexSections(index, ja) {
       ? { ...row, text: row.text + L(`（推定名：${row.inferred}）`, ` (inferred name: ${row.inferred})`, ja) }
       : row);
     sections.push({ heading: title + count, column, notes, rows });
-    if (section.partial) notes.push(L('索引は一部のみです。', 'Partial index.', ja));
+    if (section.partial) notes.push(L('索引は一部のみです。総件数は不明です。', 'Partial index. Total: Unknown.', ja));
+    if (section.partial && section.total > section.limit) notes.push(L(
+      `取得済みの索引 ${section.total} 件から最大 ${section.limit} 件を掲載しています。`,
+      `Showing up to ${section.limit} of ${section.total} recorded index entries.`, ja));
     if (section.total == null) { notes.push(unavailable); return; }
     if (section.prioritized && section.omitted) notes.push(L(
       `記録された文字列と検索結果を優先し、最大 ${section.limit} 件を掲載しています。`,
       `Limited to ${section.limit} strings, with recorded references and search matches first.`, ja));
-    else if (section.total > section.limit && section.omitted !== false) notes.push(L(
+    else if (!section.partial && section.total > section.limit && section.omitted !== false) notes.push(L(
       `索引 ${section.total} 件のうち先頭 ${section.limit} 件が対象です。`,
       `Limited to the first ${section.limit} of ${section.total} index entries.`, ja));
   };
@@ -419,7 +433,15 @@ function indexSections(index, ja) {
 function L(ja, en, isJa) { return isJa ? ja : en; }
 const findingReasons = (f, ja) => !f.saved ? f.reasons : [
   f.saved.key && L(`「${f.saved.key}」として保存される値`, `Saved as "${f.saved.key}"`, ja),
-  f.saved.write && L(`書き込む命令: ${f.saved.write}`, `Writing instruction: ${f.saved.write}`, ja)].filter(Boolean);
+  f.saved.write && L(`書き込む命令: ${f.saved.write}`, `Writing instruction: ${f.saved.write}`, ja),
+  f.saved.storeCall && L(`保存する処理を呼ぶ命令: ${f.saved.storeCall}`, `Calls the code that stores it: ${f.saved.storeCall}`, ja)].filter(Boolean);
+
+function reportVerdict(verdict, ja) {
+  const label = typeof verdict === 'string' && Object.hasOwn(VERDICT_TEXT, verdict)
+    ? L(...VERDICT_TEXT[verdict], ja) : L('未確認', 'Unverified', ja);
+  if (verdictCertainty(verdict) !== 'unknown' || verdict === 'unknown' || verdict === 'contradicted' || verdict === 'ambiguous') return label;
+  return label + ' · ' + unknownResult((j, e) => L(j, e, ja));
+}
 
 // REG-UI-EMPTY-REPORT (found by using the app: Export report on a freshly
 // opened ELF wrote only the file header and "Nothing recorded yet.", which read
@@ -448,20 +470,20 @@ export function reportMarkdown(model, opts = {}) {
   const out = [];
   out.push(`# ${md(model.file.name || 'Hex')} — ${L('調査レポート', 'Investigation report', ja)}`);
   out.push('');
-  out.push(`- ${L('形式', 'Format', ja)}: ${md([model.file.format, model.file.architecture].filter(Boolean).join(' · '))}`);
+  out.push(`- ${L('形式', 'Format', ja)}: ${md([model.file.format, model.file.architecture].filter(Boolean).join(' · ') || L('不明', 'Unknown', ja))}`);
   if (model.file.size != null) out.push(`- ${L('サイズ', 'Size', ja)}: ${model.file.size.toLocaleString()} bytes`);
   out.push(`- ${L('作成', 'Created', ja)}: ${md(model.generatedAt)}`);
   if (model.findings.length || model.index || model.partialFindings) {
     out.push('', `## ${L('調べた結果', 'Findings', ja)}`, '');
     if (!model.findings.length && !model.partialFindings) out.push(L('調査結果はまだ記録されていません。', 'No findings recorded yet.', ja));
-    if (model.partialFindings) out.push(L('調査結果は一部のみです。', 'Partial findings only.', ja), '');
+    if (model.partialFindings) out.push(L('調査結果は一部のみです。総件数は不明です。', 'Partial findings only. Total: Unknown.', ja), '');
   }
   if (model.findings.length) {
+    if (findings.some(f => f.verdict === 'ambiguous')) out.push(L('「候補あり」の場合、答えは不明です。', 'Ambiguous findings have no single answer. Answer: Unknown.', ja), '');
     out.push(`| ${L('目的', 'Goal', ja)} | ${L('答え', 'Answer', ja)} | ${L('判定', 'Verdict', ja)} | ${L('根拠', 'Evidence', ja)} |`, '|---|---|---|---|');
     for (const f of model.findings) {
       const target = f.target.addr != null ? `${md(f.target.label)} (\`${hex(f.target.addr)}\`)` : md(f.target.label);
-      const verdictPair = Object.hasOwn(VERDICT_TEXT, f.verdict) ? VERDICT_TEXT[f.verdict] : ['未確認', 'Unverified'];
-      out.push(`| ${md(f.goal)} | ${target} | ${L(...verdictPair, ja)} | ${findingReasons(f, ja).map(md).join(' / ')} |`);
+      out.push(`| ${md(f.goal)} | ${target} | ${reportVerdict(f.verdict, ja)} | ${findingReasons(f, ja).map(md).join(' / ')} |`);
     }
   }
   if (model.functions.length) {
@@ -481,6 +503,7 @@ export function reportMarkdown(model, opts = {}) {
   for (const { heading, column, notes, rows } of indexSections(model.index, ja)) {
     out.push('', '## ' + heading, '');
     for (const note of notes) out.push(note, '');
+    if (rows.some(row => row.addr == null)) out.push(L('「—」はアドレス不明を示します。', 'A dash (—) means address: Unknown.', ja), '');
     if (!rows.length) continue;
     out.push(`| ${L('アドレス', 'Address', ja)} | ${column} |`, '|---|---|');
     for (const row of rows) {
@@ -508,15 +531,15 @@ export function reportHtml(model, opts = {}) {
   const table = (heads, rows) => `<div class="t"><table><thead><tr>${heads.map((x) => `<th>${esc(x)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
   const parts = [];
   parts.push(`<h1>${esc(title)}</h1>`);
-  parts.push(`<p class="meta">${esc([model.file.format, model.file.architecture].filter(Boolean).join(' · '))}${model.file.size != null ? ` · ${esc(model.file.size.toLocaleString())} bytes` : ''} · ${esc(model.generatedAt)}</p>`);
+  parts.push(`<p class="meta">${esc([model.file.format, model.file.architecture].filter(Boolean).join(' · ') || L('不明', 'Unknown', ja))}${model.file.size != null ? ` · ${esc(model.file.size.toLocaleString())} bytes` : ''} · ${esc(model.generatedAt)}</p>`);
   if (model.findings.length || model.partialFindings) {
     parts.push(`<h2>${esc(L('調べた結果', 'Findings', ja))}</h2>`);
-    if (model.partialFindings) parts.push(`<p>${L('調査結果は一部のみです。', 'Partial findings only.', ja)}</p>`);
+    if (model.partialFindings) parts.push(`<p>${L('調査結果は一部のみです。総件数は不明です。', 'Partial findings only. Total: Unknown.', ja)}</p>`);
   }
   if (model.findings.length) {
+    if (findings.some(f => f.verdict === 'ambiguous')) parts.push(`<p>${L('「候補あり」の場合、答えは不明です。', 'Ambiguous findings have no single answer. Answer: Unknown.', ja)}</p>`);
     parts.push(table([L('目的', 'Goal', ja), L('答え', 'Answer', ja), L('判定', 'Verdict', ja), L('根拠', 'Evidence', ja)], model.findings.map((f) => {
-      const verdictPair = Object.hasOwn(VERDICT_TEXT, f.verdict) ? VERDICT_TEXT[f.verdict] : ['未確認', 'Unverified'];
-      return `<tr><td>${esc(f.goal)}</td><td>${esc(f.target.label)}${f.target.addr != null ? ` <code>${esc(hex(f.target.addr))}</code>` : ''}</td><td><span class="v v-${esc(f.verdict)}">${esc(L(...verdictPair, ja))}</span></td><td>${findingReasons(f, ja).map(esc).join('<br>')}</td></tr>`;
+      return `<tr><td>${esc(f.goal)}</td><td>${esc(f.target.label)}${f.target.addr != null ? ` <code>${esc(hex(f.target.addr))}</code>` : ''}</td><td><span class="v v-${esc(f.verdict)}" data-certainty="${verdictCertainty(f.verdict)}">${esc(reportVerdict(f.verdict, ja))}</span></td><td>${findingReasons(f, ja).map(esc).join('<br>')}</td></tr>`;
     })));
   }
   if (model.functions.length) {
@@ -536,7 +559,7 @@ export function reportHtml(model, opts = {}) {
     parts.push(`<h2>${esc(heading)}</h2>`);
     for (const note of notes) parts.push(`<p>${esc(note)}</p>`);
     if (rows.length) parts.push(table([L('アドレス', 'Address', ja), column], rows.map(row => {
-      const location = row.addr == null ? '—' : `<code>${esc(hex(row.addr))}</code>`;
+      const location = row.addr == null ? L('不明', 'Unknown', ja) : `<code>${esc(hex(row.addr))}</code>`;
       return `<tr><td>${location}</td><td>${esc(row.text)}</td></tr>`;
     })));
   }

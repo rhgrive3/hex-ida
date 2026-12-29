@@ -1,4 +1,6 @@
+import { queryAddress as addressOf } from '../core/address.js';
 import { requestUsesEngine } from '../core/hex-engine-bridge.js';
+import { deferLargeDiscovery } from '../symbols.js';
 import { AnalysisQueryAPI } from './query/api.js';
 import { interactiveQuery } from './interactive-priority.js';
 import { waitForAppDependency } from './producer-wait.js';
@@ -126,21 +128,6 @@ function demandArtifactIdentity(app) {
 function sameDemandArtifactOrSettled(initial, current) {
   if (initial === current) return true;
   return typeof initial === 'string' && initial.startsWith('|slice:') && typeof current === 'string' && current.endsWith(initial);
-}
-function addressOf(value) {
-  // Same canonical address-domain contract as the query adapter: an address
-  // is a non-negative integer regardless of representation. Only the number
-  // branch checked the sign before (#5196), letting -1n / '-1' /
-  // 'function:-1' reach demand-driven backend calls.
-  if (typeof value === 'bigint') return value >= 0n ? value : null;
-  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return BigInt(value);
-  if (typeof value === 'string') {
-    const text = value.trim().replace(/^(?:fn|function):/i, '');
-    if (!text) return null;
-    try { const parsed = BigInt(text); return parsed >= 0n ? parsed : null; } catch { return null; }
-  }
-  if (value && typeof value === 'object') return addressOf(value.address ?? value.startAddress ?? value.startAddr ?? value.start ?? value.functionId ?? value.id);
-  return null;
 }
 function pageOf(page = {}) {
   const rawOffset = page.offset ?? page.start ?? 0;
@@ -583,6 +570,7 @@ function installCancellableFunctionDiscovery(app) {
         }
       }
       if (symbols.functionDiscovery?.attempted === true && compatible && sameArtifact) return symbols;
+      if (deferLargeDiscovery(symbols, unique, architectureOf(app), { autoWasm, regionSetKey, discoveryKey })) return symbols;
       let entry = producers.get(key);
       if (entry?.cancelled || entry?.settled || entry?.symbols !== symbols) entry = null;
       if (!entry) {

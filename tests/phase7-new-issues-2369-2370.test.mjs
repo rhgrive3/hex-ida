@@ -18,7 +18,7 @@ test("Issue #2369: call node recovers return pointer provenance from complete ca
     returnValues: ["ret_p"],
     returnProvenance: [{ kind: "arg", argIndex: 0, offset: "16" }],
     status: {
-      snapshotId: "snapshot-1",
+      snapshotId: "snapshot-caller",
       analyzerId: "summary-test",
       analyzerVersion: "1.0.0",
       completeness: "complete",
@@ -54,6 +54,8 @@ test("Issue #2369: call node recovers return pointer provenance from complete ca
         outputs: ["call_ret"],
         call: {
           targetEntityIds: ["fn_identity"],
+          arguments: ["base"],
+          returns: ["call_ret"],
           completeness: "complete",
           memoryRead: { scope: "none" },
           memoryWrite: { scope: "none" },
@@ -77,6 +79,11 @@ test("Issue #2369: call node recovers return pointer provenance from complete ca
     snapshotId: "snapshot-caller",
     summaries: new Map([["fn_identity", calleeSummary]]),
   });
+  const stale = analyzeLocalPointsTo(ir, cfg, ssa, {
+    snapshotId: "snapshot-1",
+    summaries: new Map([["fn_identity", calleeSummary]]),
+  });
+  assert.equal(stale.pointsTo.get("call_ret").top, true, "cross-snapshot summaries cannot prove provenance");
   const callPointsTo = res.pointsTo.get("call_ret");
   assert.ok(callPointsTo, "call_ret points-to must exist");
   assert.equal(callPointsTo.top, false);
@@ -88,7 +95,7 @@ test("Issue #2369: call node recovers return pointer provenance from complete ca
 
 // Issue #2370: Mach-O compact unwind entries generate canonical unwindEntries and function starts
 test("Issue #2370: Mach-O compact unwind entries generate canonical unwindEntries and function starts", () => {
-  const buf = new Uint8Array(1024);
+  const buf = new Uint8Array(0x500);
   const dv = new DataView(buf.buffer);
   dv.setUint32(0, 0xfeedfacf, true); // MH_MAGIC_64
   dv.setUint32(4, 0x0100000c, true); // ARM64
@@ -105,7 +112,7 @@ test("Issue #2370: Mach-O compact unwind entries generate canonical unwindEntrie
   dv.setBigUint64(56, 0x100000000n, true);
   dv.setBigUint64(64, 0x1000n, true);
   dv.setBigUint64(72, 0n, true);
-  dv.setBigUint64(80, 1024n, true);
+  dv.setBigUint64(80, 0x500n, true);
   dv.setUint32(88, 5, true);
   dv.setUint32(92, 5, true);
   dv.setUint32(96, 1, true);
@@ -144,6 +151,11 @@ test("Issue #2370: Mach-O compact unwind entries generate canonical unwindEntrie
   const img = parseMachO(buf);
   assert.equal(img.unwindEntries.length, 1);
   assert.equal(img.unwindEntries[0].start, 0x100000400n);
+
+  // #8809: the original 1024-byte file ended exactly where the function
+  // starts. The same unwind record must not seed an unbacked function.
+  dv.setBigUint64(80, 1024n, true);
+  assert.equal(parseMachO(buf.slice(0, 1024)).unwindEntries.length, 0);
 
   const discovery = loaderProducer.produce({ image: img });
   const unwindEvidence = discovery.filter(e => e.kind === "unwind-entry");

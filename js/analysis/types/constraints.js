@@ -20,6 +20,7 @@
  * conclusion to certainty.
  */
 
+import { fail, sortedIds, nonEmpty as strictNonEmpty } from '../../core/validation.js';
 import { deepFreeze, stableDigest, stableStringify } from '../../core/identity/index.js';
 
 export const TYPE_CONSTRAINT_SCHEMA_VERSION = 1;
@@ -88,25 +89,18 @@ const SOFT_SET = new Set(SOFT_EVIDENCE_KINDS);
 const ORIGIN_SET = new Set(CONSTRAINT_ORIGINS);
 const NUMERIC_DESCRIPTOR_FIELDS = new Set(['widthBits', 'sizeBytes', 'totalSizeBytes', 'alignBytes', 'offset', 'strideBytes', 'length']);
 
-function fail(code) { throw new TypeError(code); }
-
 function nonEmpty(value, code) {
   const text = String(value ?? '').trim();
   if (!text) fail(code);
   return text;
 }
 
-function strictNonEmpty(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
-}
-
-function idList(values, code) {
-  if (values == null) return [];
-  if (!Array.isArray(values)) fail(code);
-  return [...new Set(values.map((value) => nonEmpty(value, code)))].sort();
+// Offset-less field metadata describes a member, not a whole aggregate.
+export function isExplicitAggregateDescriptor(descriptor) {
+  return (descriptor.kind === 'struct' || descriptor.kind === 'union')
+    && descriptor.offset == null
+    && descriptor.fieldName == null
+    && descriptor.memberType == null;
 }
 
 function toBigInt(val, fallback = 0n) {
@@ -483,7 +477,7 @@ export function createHardConstraint(input = {}) {
     kind,
     origin,
     claim: canonicalClaim,
-    evidenceIds: idList(input.evidenceIds, 'hard-constraint-invalid-evidence-ids'),
+    evidenceIds: sortedIds(input.evidenceIds, 'hard-constraint-invalid-evidence-ids', nonEmpty),
     providerVersion: input.providerVersion == null ? null : String(input.providerVersion),
     buildIdentity: input.buildIdentity == null ? null : String(input.buildIdentity),
     abiProfile,
@@ -505,7 +499,7 @@ export function createSoftEvidence(input = {}) {
     origin,
     claim: createTypeClaim(input.claim ?? {}),
     weight,
-    evidenceIds: idList(input.evidenceIds, 'soft-evidence-invalid-evidence-ids'),
+    evidenceIds: sortedIds(input.evidenceIds, 'soft-evidence-invalid-evidence-ids', nonEmpty),
   });
 }
 
@@ -861,12 +855,6 @@ export function claimsConflict(left, right) {
     // offset+size > N are hard facts that cannot both hold.
     // Only an explicitly typed aggregate can supply a whole-object bound.
     // Offset-less structural-field metadata is member evidence, not a bound.
-    const isExplicitAggregateDescriptor = (descriptor) => (
-      (descriptor.kind === 'struct' || descriptor.kind === 'union')
-      && descriptor.offset == null
-      && descriptor.fieldName == null
-      && descriptor.memberType == null
-    );
     const memberExceedsTotal = (member, total, isUnion = false) => {
       if (member == null || typeof member !== 'object') return false;
       const start = member.offset == null ? (isUnion ? 0n : null) : toBigInt(member.offset, null);

@@ -1,6 +1,6 @@
 /** Object/lifetime partitions over canonical points-to roots; not an alias owner. */
 import { createPointsToTarget, provenSeparationAuthority } from './lattice.js';
-import { createEntityId, deepFreeze, stableStringify, lossyTypeWitness } from '../../core/identity/index.js';
+import { createEntityId, deepFreeze, sameIdentityData } from '../../core/identity/index.js';
 import { assertWorldScope, assertAssumptionSet } from '../../core/identity/world.js';
 import { assertQualifiedJudgment } from '../../core/evidence/scoped.js';
 import { snapshotContractData, recordFields, exactString, exactInteger, exactEnum, stringSet, signedIntegerText, contractFail } from '../../core/identity/structured.js';
@@ -11,7 +11,6 @@ export const OBJECT_PARTITION_SCHEMA = 'object-memory-partition/v1';
 export const OBJECT_KINDS = Object.freeze(['stack', 'heap', 'global', 'tls', 'objc', 'swift', 'cpp', 'closure', 'block', 'dispatch', 'buffer', 'mapped', 'unknown']);
 const PARTITIONS = new WeakMap();
 const ELIGIBLE = new WeakSet();
-const equalData = (a, b) => stableStringify(a) === stableStringify(b) && stableStringify(lossyTypeWitness(a)) === stableStringify(lossyTypeWitness(b));
 
 export function createObjectContext(value = { kind: 'context-insensitive', callSites: [], receiverPartition: null }) {
   const data = snapshotContractData(value, { maxBytes: 32768, maxNodes: 64 });
@@ -95,7 +94,7 @@ export function assertObjectPartition(value, world = null) {
 export function compareSubobjectGeometry(left, right) {
   assertObjectPartition(left); assertObjectPartition(right);
   if (left.worldId !== right.worldId || left.assumptionsId !== right.assumptionsId) return deepFreeze({ relation: 'unknown', reason: 'object-world-mismatch', aliasAuthority: false });
-  if (!equalData(left.root, right.root) || !equalData(left.context, right.context)
+  if (!sameIdentityData(left.root, right.root) || !sameIdentityData(left.context, right.context)
     || left.lifetimeGeneration !== right.lifetimeGeneration) return deepFreeze({ relation: 'unknown', reason: 'different-or-unproven-object-instance', aliasAuthority: false });
   const a = left.subobject, b = right.subobject;
   if ([a.offset, a.size, b.offset, b.size].some((value) => value === null)) return deepFreeze({ relation: 'unknown', reason: 'unbounded-subobject', aliasAuthority: false });
@@ -130,7 +129,7 @@ export function strongUpdateEligibility(partition, { accessId, proofs = [] } = {
       assertQualifiedJudgment(candidate);
       return candidate.world === partition.worldId && candidate.assumptions === partition.assumptionsId
         && candidate.subject === partition.id && candidate.quantifier === 'all-admitted-executions' && candidate.precision === 'exact'
-        && candidate.executionStatus === 'completed' && candidate.obligations.length === 0 && equalData(candidate.value, proposition);
+        && candidate.executionStatus === 'completed' && candidate.obligations.length === 0 && sameIdentityData(candidate.value, proposition);
     });
     if (proof) accepted.push({ kind, judgmentId: proof.id });
   }

@@ -1,4 +1,5 @@
-import { AIError } from '../schema.js';
+import { AIError, aiInterruptionError } from '../schema.js';
+import { isAllowedProtocol, trackProviderRequest } from './client-request.js';
 import { validateModelDecision } from '../validation.js';
 import { AIProvider, WorkerAIProvider } from './index.js';
 
@@ -20,15 +21,10 @@ export class ChatGPTWebProvider extends AIProvider {
 
   async nextTurn(request, options = {}) {
     if (!this.available()) throw new AIError('provider_error', 'ChatGPT Web bridge is not available.');
-    if (options.signal?.aborted) throw interruptionError(options.signal);
+    if (options.signal?.aborted) throw aiInterruptionError(options.signal?.reason);
 
     const controller = new AbortController();
-    const onAbort = () => controller.abort(options.signal?.reason ?? 'cancelled');
-    if (options.signal) {
-      options.signal.addEventListener('abort', onAbort, { once: true });
-      if (options.signal.aborted) onAbort();
-    }
-    this.controllers.add(controller);
+    const untrack = trackProviderRequest(this.controllers, controller, options);
     let timeoutTimer = null;
     try {
       const timeoutMs = explicitTimeout(options.timeoutMs);
@@ -47,7 +43,7 @@ export class ChatGPTWebProvider extends AIProvider {
       return validateModelDecision(decision, (request.tools || []).map((tool) => tool.name));
     } catch (error) {
       if (controller.signal.aborted) {
-        throw interruptionError(controller.signal);
+        throw aiInterruptionError(controller.signal?.reason);
       }
       if (error?.name === 'AbortError') {
         throw new AIError('model_timeout', error?.message || 'The AI model request aborted.', {
@@ -75,8 +71,7 @@ export class ChatGPTWebProvider extends AIProvider {
       });
     } finally {
       if (timeoutTimer != null) clearTimeout(timeoutTimer);
-      this.controllers.delete(controller);
-      if (options.signal) options.signal.removeEventListener('abort', onAbort);
+      untrack();
     }
   }
 
@@ -389,22 +384,9 @@ function runtimeBuildId() {
   return typeof value === 'string' && /^[a-f0-9]{1,64}$/i.test(value) ? value : null;
 }
 
-function interruptionError(signal) {
-  const timedOut = signal?.reason === 'timeout';
-  return new AIError(
-    timedOut ? 'budget_exhausted' : 'cancelled',
-    timedOut ? 'The AI investigation timed out.' : 'AI investigation was cancelled.',
-  );
-}
-
 function explicitTimeout(value) {
   const raw = Number(value);
   return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : null;
-}
-
-function isLoopbackHostname(hostname) {
-  const value = String(hostname || '').trim().toLowerCase();
-  return value === 'localhost' || value === '127.0.0.1' || value === '[::1]' || value === '::1';
 }
 
 function apiEndpoint(path) {
@@ -412,9 +394,7 @@ function apiEndpoint(path) {
   if (!base) return path;
   try {
     const url = new URL(path, base);
-    if (url.protocol === 'https:') return url.href;
-    if (url.protocol === 'http:' && isLoopbackHostname(url.hostname)) return url.href;
-    return path;
+    return isAllowedProtocol(url) ? url.href : path;
   } catch {
     return path;
   }

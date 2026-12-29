@@ -3,8 +3,12 @@
 // dropped and the reader was told the import table is incomplete.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { machOPointersCut } from '../js/binary/macho-budget.js';
+import { parseSourceRanges } from '../js/binary/source-reader.js';
+import { MemoryByteSource } from '../js/binary/source.js';
 import { parseMachO } from '../js/binary/macho.js';
-import { buildObjcImage } from './helpers/objc-macho-image.mjs';
+import { openBinary, openBinarySource, auditBinary, functionSeed, mergeFunctionSeeds } from '../js/binary/index.js';
+import { BASE, buildObjcImage } from './helpers/objc-macho-image.mjs';
 
 const { bytes } = buildObjcImage({ unwindPages: 8 });
 
@@ -24,4 +28,283 @@ test('unwind entries cannot spend the budget of the chained import names', () =>
   assert.equal(image.metadata.chainedFixups.bindingSitesComplete, false);
   assert.ok(image.warnings.some((warning) => /shared metadata budget/.test(warning)));
   assert.ok(!image.warnings.some((warning) => /import table is incomplete/.test(warning)));
+});
+
+// REG-MACHO-DENSE-CHAINS: like battlecats, a format-6 chain in __DATA_CONST
+// consumes the old shared record limit before dyld reaches __DATA class refs.
+// Use rebases to model the combined record load of the largest observed image
+// (~1.01M), without allocating hundreds of thousands of function objects.
+function denseChains(pages = 494, withInitializer = false) {
+  const page = 0x4000;
+  const first = withInitializer ? 2 * page : page;
+  const data = first + pages * page, link = data + page;
+  const file = new Uint8Array(link + page);
+  const v = new DataView(file.buffer);
+  const u16 = (at, n) => v.setUint16(at, n, true);
+  const u32 = (at, n) => v.setUint32(at, n, true);
+  const u64 = (at, n) => v.setBigUint64(at, BigInt(n), true);
+  const text = (at, s) => file.set(Buffer.from(s), at);
+  let p = 32;
+  function segment(name, off, size, prot, section) {
+    const length = section ? 152 : 72;
+    u32(p, 0x19); u32(p + 4, length); text(p + 8, name);
+    u64(p + 24, BASE + BigInt(off)); u64(p + 32, size);
+    u64(p + 40, off); u64(p + 48, size); u32(p + 56, prot); u32(p + 60, prot);
+    if (section) {
+      u32(p + 64, 1);
+      text(p + 72, section); text(p + 88, name);
+      u64(p + 104, BASE + BigInt(off)); u64(p + 112, size); u32(p + 120, off);
+    }
+    p += length;
+  }
+  segment('__TEXT', 0, first, 5, withInitializer ? '__init_offsets' : null);
+  if (withInitializer) {
+    // Place a late-read initializer outside both the header and chain pages.
+    const section = p - 80, offset = page + 0x100;
+    u64(section + 32, BASE + BigInt(offset)); u64(section + 40, 4);
+    u32(section + 48, offset); u32(section + 64, 0x16);
+    u32(offset, 0x800); u32(0x800, 0xd65f03c0);
+  }
+  segment('__DATA_CONST', first, pages * page, 3, '__const');
+  segment('__DATA', data, page, 3, '__objc_classrefs');
+  segment('__LINKEDIT', link, page, 1);
+  u32(p, 0xc); u32(p + 4, 56); u32(p + 8, 24); text(p + 24, '/usr/lib/libobjc.A.dylib');
+  p += 56;
+  u32(p, 0x80000034); u32(p + 4, 16); u32(p + 8, link); u32(p + 12, 0x600);
+  p += 16;
+  // Undefined nlist entries must acquire sites only through matching binds.
+  const symtab = link + 0x600, strtab = symtab + 3 * 16;
+  [2, 24, symtab, 3, strtab, 64].forEach((n, i) => u32(p + i * 4, n));
+  [0xfeedfacf, 0x0100000c, 0, 2, 7, p + 24 - 32].forEach((n, i) => u32(i * 4, n));
+
+  const starts = link + 32, imports = link + 0x500, symbols = imports + 12;
+  [0, 32, imports - link, symbols - link, 3, 1, 0].forEach((n, i) => u32(link + i * 4, n));
+  u32(starts, 4);
+  function chain(segmentIndex, relative, off, count) {
+    u32(starts + 4 + segmentIndex * 4, relative);
+    const at = starts + relative;
+    u32(at, 22 + count * 2); u16(at + 4, page); u16(at + 6, 6);
+    u64(at + 8, off); u16(at + 20, count); // Each page starts at offset zero.
+  }
+  chain(1, 24, first, pages);
+  chain(2, 24 + 24 + pages * 2, data, 1);
+  let pool = 1;
+  ['_early', '_OBJC_CLASS_$_Late', '_unused'].forEach((name, i) => {
+    const entry = symtab + i * 16;
+    u32(entry, pool); file[entry + 4] = 1; u16(entry + 6, 1 << 8);
+    text(strtab + pool, name);
+    u32(imports + i * 4, (pool << 9) | 1);
+    text(symbols + pool, name); pool += name.length + 1;
+  });
+  const next = 2n << 51n, bind = 1n << 63n;
+  for (let off = first; off < data; off += 8) {
+    u64(off, ((off + 8) % page ? next : 0n) | 0x800n);
+  }
+  u64(first, bind | next);
+  u64(data, bind | 1n);
+  u64(data + 8, bind | 2n); // Looks like a bind but is past the chain terminator.
+  return { file, first: BigInt(first), last: BigInt(data) };
+}
+
+test('dense chained rebases preserve late binds without inventing adjacent sites', () => {
+  const { file, first, last } = denseChains();
+  const limited = parseMachO(file, { metadataLimits: { records: 250_000 } });
+  assert.equal(limited.metadata.machoMetadata.used.records, 250_000);
+  assert.ok(limited.metadata.machoMetadata.reasons.includes('budget:chained-pointer:records'));
+  assert.equal(limited.metadata.chainedFixups.bindingSitesComplete, false);
+  assert.equal(machOPointersCut(limited), true);
+  assert.deepEqual(limited.imports.map(i => i.sites.length), [1, 0, 0]);
+
+  const image = openBinary(file);
+  assert.equal(image.metadata.chainedFixups.bindingSitesComplete, true);
+  assert.equal(image.metadata.chainedFixups.bindingSites, 2);
+  assert.ok(image.metadata.machoMetadata.used.estimatedHeapBytes >= Number(last - first) / 8 * 32,
+    'the five retained pointer columns occupy at least 32 bytes per slot');
+  assert.ok(image.imports.every(i => i.source === 'symbol-table'));
+  assert.deepEqual(image.imports.map(i => [i.name, i.sites.map(s => [s.kind, s.offset, s.address])]), [
+    ['_early', [['chained-bind', first, BASE + first]]],
+    ['_OBJC_CLASS_$_Late', [['chained-bind', last, BASE + last]]],
+    ['_unused', []],
+  ]);
+  assert.equal(auditBinary(image).errors, 0);
+});
+
+
+// REG-MACHO-DENSE-CHAINS: page reads must not replay the pointer prefix.
+test('source-backed chain decoding needs bounded passes as the page count grows', async () => {
+  for (const pages of [8, 64]) {
+    const { file, first, last } = denseChains(pages, true);
+    const pageSize = 0x4000;
+    // Every charged pointer checks cancellation. Count across all passes,
+    // including discarded budgets, so a second walk cannot look like one.
+    let checks = 0;
+    const { signal } = new AbortController();
+    Object.defineProperty(signal, 'aborted', { get() { checks++; return false; } });
+    const image = await openBinarySource(file, { signal, ranges: {
+      pageSize, maxPageSize: pageSize, maxReads: pages + 4, maxParserPasses: 6,
+    } });
+    const { sourceReads, chainedFixups } = image.metadata;
+    assert.ok(sourceReads.parserPasses <= 6);
+    const pointers = pages * pageSize / 8;
+    assert.ok(checks >= pointers && checks < pointers * 1.5, `${checks} checks for ${pointers} pointers`);
+    assert.ok(sourceReads.requests >= pages);
+    assert.ok(sourceReads.largestRead <= pageSize);
+    assert.equal(chainedFixups.bindingSitesComplete, true);
+    assert.deepEqual(image.imports.map(i => i.sites.map(s => s.offset)), [[first], [last], []]);
+    assert.equal(auditBinary(image).errors, 0);
+  }
+});
+
+function fatContainer(thin, trailer = 0) {
+  const offset = 0x4000;
+  const file = new Uint8Array(offset + thin.length + trailer);
+  const view = new DataView(file.buffer);
+  [0xcafebabe, 1, 0x0100000c, 0, offset, thin.length, 14].forEach((value, i) => view.setUint32(i * 4, value));
+  file.set(thin, offset);
+  return file;
+}
+
+test('PR #10239 direct sparse FAT parsing charges work from a discarded slice', async () => {
+  const { file } = denseChains(4);
+  const fat = fatContainer(file, 1);
+  const used = parseMachO(file).metadata.machoMetadata.used.operations;
+  const image = await parseSourceRanges(new MemoryByteSource(fat), sparse => {
+    const parsed = parseMachO(sparse);
+    // Reading a trailer outside the selected slice forces one more parser pass.
+    sparse.subarray(fat.length - 1);
+    return parsed;
+  }, {}, { initial:[{ offset:0n, bytes:fat.subarray(0, -1) }] });
+  assert.ok(used > 0);
+  assert.equal(image.metadata.sourceReads.parserPasses, 2);
+  assert.equal(image.metadata.sourceReads.replayedOperations, used);
+  assert.equal(image.metadata.machoMetadata.used.operations, 2 * used);
+});
+
+for (const fat of [false, true]) for (const nested of [false, true]) {
+  test(`PR #10239 ${nested ? 'multi-level' : 'single'} sparse ${fat ? 'FAT' : 'thin'} slices share only their own open's replay budget`, async () => {
+    const { file } = denseChains(4);
+    const payload = fat ? fatContainer(file) : file;
+    const source = new Uint8Array(32 + payload.length + 1);
+    source.set(payload, 32);
+    const shared = Object.freeze(new MemoryByteSource(source));
+    const used = parseMachO(payload).metadata.machoMetadata.used.operations;
+    assert.equal(used, 8_356);
+    const operations = 16_711;
+    assert.equal(2 * used, operations + 1, 'the second pass would exceed the limit by one');
+    let retained;
+    const open = (initial, limit) => parseSourceRanges(shared, (sparse, options) => {
+      const slice = nested
+        ? sparse.subarray(16, source.length - 1).subarray(16)
+        : sparse.subarray(32, source.length - 1);
+      if (limit === operations) retained = slice;
+      const parsed = parseMachO(slice, options);
+      sparse.subarray(source.length - 1); // Force a restart after the full parse.
+      return parsed;
+    }, { metadataLimits:{ operations:limit } }, { initial });
+
+    // Exercise both the single-chunk view and the copy across adjacent chunks.
+    const whole = [{ offset:0n, bytes:source.subarray(0, -1) }];
+    const split = [{ offset:0n, bytes:source.subarray(0, 64) }, { offset:64n, bytes:source.subarray(64, -1) }];
+    const [limited, complete] = await Promise.all([open(whole, operations), open(split, 2 * used)]);
+    for (const image of [limited, complete]) {
+      assert.equal(image.metadata.sourceReads.parserPasses, 2);
+      assert.equal(image.metadata.sourceReads.replayedOperations, used);
+    }
+    assert.equal(limited.metadata.machoMetadata.used.operations, operations);
+    assert.ok(limited.metadata.machoMetadata.reasons.some(reason => reason.endsWith(':operations')));
+    assert.equal(complete.metadata.machoMetadata.used.operations, 2 * used);
+    assert.equal(complete.metadata.machoMetadata.complete, true);
+    assert.equal(parseMachO(retained).metadata.machoMetadata.used.operations, used,
+      'a resident parse after the open has an independent budget');
+  });
+}
+
+// REG-MACHO-REPLAY-WORK: __DATA_CONST exceeds the cache, so staging is
+// declined. Previously 28 passes spent 561,783 checks but reported 43,148.
+for (const pages of [16, 32, 64]) for (const fat of [false, true]) {
+  test(`unstaged chained fixups share one operation limit across source restarts (${pages} pages, ${fat ? 'FAT' : 'thin'})`, async () => {
+    const { file } = denseChains(pages, true);
+    const pageSize = 0x4000, operations = 50_000;
+    const { signal } = new AbortController();
+    let checks = 0;
+    Object.defineProperty(signal, 'aborted', { get() { checks++; return false; } });
+    const image = await openBinarySource(fat ? fatContainer(file) : file, {
+      signal, metadataLimits: { operations },
+      ranges: { pageSize, maxPageSize: pageSize, maxCachedBytes: Math.min(pages - 1, 23) * pageSize },
+    });
+    const { sourceReads, machoMetadata, chainedFixups } = image.metadata;
+    if (fat) assert.equal(image.metadata.fat.selected.offset, 0x4000n);
+    assert.ok(sourceReads.parserPasses > 2);
+    assert.ok(sourceReads.replayedOperations > 0 && sourceReads.replayedOperations < operations);
+    assert.ok(checks > 0 && checks <= operations, `${checks} checks across ${sourceReads.parserPasses} passes`);
+    assert.equal(machoMetadata.used.operations, operations);
+    assert.ok(machoMetadata.reasons.includes('budget:chained-pointer:operations'));
+    assert.equal(chainedFixups.bindingSitesComplete, false);
+    assert.equal(machOPointersCut(image), true);
+    assert.deepEqual(image.imports.map(i => i.sites.length), [1, 0, 0]);
+    assert.equal(auditBinary(image).errors, 0);
+  });
+}
+
+test('source restarts charge replayed operations but discard temporary site storage', async () => {
+  const { file } = denseChains(4, true);
+  const resident = openBinary(file);
+  const { used } = resident.metadata.machoMetadata;
+  const image = await openBinarySource(file, {
+    metadataLimits: { estimatedHeapBytes: used.estimatedHeapBytes },
+    ranges: { pageSize: 0x4000, prefetch: false },
+  });
+  const { sourceReads, machoMetadata, chainedFixups } = image.metadata;
+  assert.ok(sourceReads.replayedOperations >= 4 * 0x4000 / 8);
+  assert.deepEqual(machoMetadata.used, { ...used, operations: used.operations + sourceReads.replayedOperations });
+  assert.equal(chainedFixups.bindingSitesComplete, true);
+  assert.deepEqual(image.imports, resident.imports);
+});
+
+test('PR #10239: disordered exports and sorted audits avoid per-function hash tables', () => {
+  const image = parseMachO(bytes);
+  const seeds = Array.from({ length:512 }, (_, i) =>
+    functionSeed(BASE + BigInt(i * 4), { source:'function_starts', confidence:0.99 }));
+  // More than 16 descending runs, including equal-ranked aliases at one address.
+  for (let i = 63; i >= 0; i--) {
+    seeds.push(functionSeed(seeds[i].address, { source:'export', name:'export' + i }));
+  }
+  seeds.push(functionSeed(BASE, { source:'export', name:'alias' }));
+  const reference = mergeFunctionSeeds(seeds);
+  const NativeMap = Map, NativeSet = Set;
+  let maxMap = 0, maxSet = 0;
+  // Measure index cardinality synchronously, independent of GC timing.
+  try {
+    globalThis.Map = class extends NativeMap {
+      set(k, v) { super.set(k, v); maxMap = Math.max(maxMap, this.size); return this; }
+    };
+    globalThis.Set = class extends NativeSet {
+      add(k) { super.add(k); maxSet = Math.max(maxSet, this.size); return this; }
+    };
+    image.functions = mergeFunctionSeeds(seeds, { _consumeOwnedSeeds:true });
+    auditBinary(image);
+  } finally {
+    globalThis.Map = NativeMap;
+    globalThis.Set = NativeSet;
+  }
+  assert.deepEqual(image.functions, reference);
+  assert.equal(image.functions[0].name, 'export0');
+  assert.ok(maxMap < reference.length, 'merge must not index every start');
+  assert.ok(maxSet < reference.length, 'audit must not index every start');
+  const [a, b] = image.functions;
+  for (const rows of [[a, a, b], [a, b, a], [b, a, b, a]]) {
+    image.functions = rows;
+    const result = auditBinary(image);
+    assert.equal(result.issues.filter(i => i.code === 'duplicate-function').length, rows.length - 2);
+    assert.equal(result.errors, rows.length - 2);
+  }
+});
+
+test('#10239 sparse chains keep six demand reads available', async () => {
+  const { file, first } = denseChains(1);
+  new DataView(file.buffer).setBigUint64(Number(first), 0x800n, true);
+  const image = await openBinarySource(file, { ranges:{ pageSize:4096, maxPageSize:4096, maxReads:6 } });
+  assert.equal(image.metadata.chainedFixups.bindingSitesComplete, true);
+  assert.ok(image.metadata.sourceReads.requests <= 6);
+  assert.deepEqual(image.imports.map(i => i.sites.length), [0, 1, 0]);
 });

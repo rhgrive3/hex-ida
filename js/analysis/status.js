@@ -14,6 +14,7 @@
  * subsystem from inventing its own subtly different `partial` flag.
  */
 
+import { fail, sortedIds, nonEmpty } from '../core/validation.js';
 import { deepFreeze } from '../core/identity/index.js';
 
 export const ANALYSIS_STATUS_SCHEMA_VERSION = 1;
@@ -68,23 +69,6 @@ const BUDGET_CLASS_SET = new Set(ANALYSIS_BUDGET_CLASSES);
 const COMPLETENESS_RANK = new Map(ANALYSIS_COMPLETENESS.map((value, index) => [value, index]));
 const STOP_REASON_RANK = new Map(ANALYSIS_STOP_REASONS.map((value, index) => [value, index]));
 
-function fail(code) { throw new TypeError(code); }
-
-// Canonical status identities are protocol strings; never coerce arbitrary values.
-// Keep this validation on the maintainer-owned head so exact-head CI runs after generated synchronization.
-function nonEmpty(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
-}
-
-function stringList(values, code) {
-  if (values == null) return [];
-  if (!Array.isArray(values)) fail(code);
-  return [...new Set(values.map((value) => nonEmpty(value, code)))].sort();
-}
-
 /**
  * Builds the one status envelope every Phase 7 result carries.
  *
@@ -116,8 +100,8 @@ export function createAnalysisStatus(input = {}) {
     completeness,
     budgetClass,
     stopReason,
-    evidenceIds: stringList(input.evidenceIds, 'analysis-status-invalid-evidence-ids'),
-    dependencyIds: stringList(input.dependencyIds, 'analysis-status-invalid-dependency-ids'),
+    evidenceIds: sortedIds(input.evidenceIds, 'analysis-status-invalid-evidence-ids'),
+    dependencyIds: sortedIds(input.dependencyIds, 'analysis-status-invalid-dependency-ids'),
   };
   return deepFreeze(status);
 }
@@ -204,4 +188,14 @@ export function satisfiesRequirement(status, required = 'complete') {
   if (!status) return false;
   if (isFailClosedStatus(status)) return false;
   return completenessRank(status.completeness) <= completenessRank(required);
+}
+
+// Coverage flags shared by product queries, report exports and presentation.
+export function incompleteResult(result) {
+  const incomplete = state => typeof state === 'string'
+    ? /^(?:partial|truncated|unsupported|aborted|cancelled|failed|error|timeout|timed[-_]?out|unverified|unknown)$/i.test(state)
+    : state?.complete === false;
+  return result?.partial === true || result?.complete === false || result?.truncated === true
+    || result?.timedOut === true || result?.failed === true || result?.unsupported === true
+    || incomplete(result?.completeness) || incomplete(result?.status) || incomplete(result?.status?.completeness);
 }

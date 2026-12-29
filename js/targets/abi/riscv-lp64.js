@@ -1,5 +1,6 @@
 import { ABIPlugin } from './registry.js';
 import { aggregateLayoutDescriptorPresent, canonicalAggregateLayout } from './aggregate-layout.js';
+import { align, callPrototypeOf, parameterList, isPowerOfTwoAlignment as isPowerOfTwoSafeInt } from './descriptor.js';
 
 /**
  * RISC-V psABI integer calling conventions for RV64.
@@ -248,20 +249,6 @@ function vectorVariantRequested(instruction, options, prototype) {
   return callSymbol(instruction, options)?.riscvVariantCc === true;
 }
 
-function callPrototypeOf(instruction, options) {
-  let prototype = instruction?.callPrototype ?? null;
-  if (!prototype) {
-    try { prototype = options?.callPrototypeFor?.(instruction?.callTarget ?? null, instruction) ?? null; }
-    catch { prototype = null; }
-  }
-  return prototype;
-}
-
-function parameterList(prototype) {
-  const list = prototype && (prototype.args || prototype.parameters || prototype.params || prototype.arguments);
-  return Array.isArray(list) ? list : null;
-}
-
 function parameterClass(parameter) {
   const type = String(parameter?.type || parameter?.name || '').trim().toLowerCase();
   const abiClass = String(parameter?.abiClass || parameter?.class || parameter?.kind || '').trim().toLowerCase();
@@ -482,14 +469,6 @@ function registerSource(reg, bits = XLEN, extra = {}) {
   return { t:'reg', reg, bits, abiName:ABI_ALIAS[reg] ?? null, ...extra };
 }
 
-function align(value, alignment) { return Math.ceil(value / alignment) * alignment; }
-
-function isPowerOfTwoSafeInt(n) {
-  if (!Number.isSafeInteger(n) || n <= 0) return false;
-  const bn = BigInt(n);
-  return (bn & (bn - 1n)) === 0n;
-}
-
 function stackSlotAlignment(parameter, classified) {
   const rawAlign = parameter?.alignment ?? parameter?.align
     ?? parameter?.layout?.alignment ?? parameter?.layout?.align;
@@ -541,6 +520,21 @@ function aggregatePiece({ pieceIndex, reg = null, stackOffset = null, bits, byte
     byteOffset,
     abiClass,
   };
+}
+
+function integerRegisterPiece(reg, pieceIndex, bits, abiClass = 'aggregate-integer') {
+  return aggregatePiece({
+    pieceIndex, reg, abiClass, bytes:8, byteOffset:pieceIndex * 8,
+    bits:Math.min(XLEN, Math.max(1, bits - pieceIndex * XLEN)),
+  });
+}
+
+function aggregateStackPieces(stackOffset, bits, count) {
+  return Array.from({ length:count }, (_unused, pieceIndex) => aggregatePiece({
+    pieceIndex, stackOffset:stackOffset + pieceIndex * 8, abiClass:'aggregate-memory',
+    bits:Math.min(XLEN, Math.max(1, bits - pieceIndex * XLEN)),
+    bytes:8, byteOffset:pieceIndex * 8,
+  }));
 }
 
 /** With no prototype, every argument register is a possible input and the stack is unknown. */
@@ -921,14 +915,7 @@ function createClassifier(profile) {
           if (integerIndex + needed > INTEGER_ARGUMENT_REGISTERS.length) {
             variadicStackOnly = true;
             stackOffset = align(stackOffset, 16);
-            const pieces = Array.from({ length:needed }, (_unused, piece) => aggregatePiece({
-              pieceIndex:piece,
-              stackOffset:stackOffset + piece * 8,
-              bits:Math.min(XLEN, Math.max(1, classified.bits - piece * XLEN)),
-              bytes:8,
-              byteOffset:piece * 8,
-              abiClass:'aggregate-memory',
-            }));
+            const pieces = aggregateStackPieces(stackOffset, classified.bits, needed);
             const entry = {
               index, location:'stack', offset:stackOffset, offsetBase:'incoming-stack-arguments',
               bytes:16, abiClass:'aggregate-memory', pointer:false, bits:classified.bits,
@@ -971,14 +958,7 @@ function createClassifier(profile) {
             const reg = INTEGER_ARGUMENT_REGISTERS[integerIndex++];
             useInteger(reg, { purpose:'aggregate-eightbyte' });
             regs.push(reg);
-            pieces.push(aggregatePiece({
-              pieceIndex:piece,
-              reg,
-              bits:Math.min(XLEN, Math.max(1, classified.bits - piece * XLEN)),
-              bytes:8,
-              byteOffset:piece * 8,
-              abiClass:'aggregate-integer',
-            }));
+            pieces.push(integerRegisterPiece(reg, piece, classified.bits));
           }
             arguments_.push({
               index, location:'registers', regs, abiNames:regs.map((reg) => ABI_ALIAS[reg]), aggregate:true,
@@ -993,14 +973,7 @@ function createClassifier(profile) {
         }
         const slot = align(bytes, 8);
         stackOffset = align(stackOffset, slotAlignment);
-        const pieces = Array.from({ length:needed }, (_unused, piece) => aggregatePiece({
-          pieceIndex:piece,
-          stackOffset:stackOffset + piece * 8,
-          bits:Math.min(XLEN, Math.max(1, classified.bits - piece * XLEN)),
-          bytes:8,
-          byteOffset:piece * 8,
-          abiClass:'aggregate-memory',
-        }));
+        const pieces = aggregateStackPieces(stackOffset, classified.bits, needed);
         const entry = { index, location:'stack', offset:stackOffset, offsetBase:'incoming-stack-arguments', bytes:Math.max(slot, needed * 8), aggregate:true, pieces, abiClass:'aggregate-memory', bits:classified.bits };
         arguments_.push(entry); stackArguments.push(entry); stackOffset += slot;
         return;
@@ -1281,14 +1254,7 @@ function createClassifier(profile) {
         }
         if (bits > 2 * XLEN) return indirectResult();
         const fixedRegs = bits > XLEN ? INTEGER_RETURN_REGISTERS.slice(0, 2) : INTEGER_RETURN_REGISTERS.slice(0, 1);
-        const fixedPieces = fixedRegs.map((reg, pieceIndex) => aggregatePiece({
-          pieceIndex,
-          reg,
-          bits:Math.min(XLEN, Math.max(1, bits - pieceIndex * XLEN)),
-          bytes:8,
-          byteOffset:pieceIndex * 8,
-          abiClass:'aggregate-integer',
-        }));
+        const fixedPieces = fixedRegs.map((reg, pieceIndex) => integerRegisterPiece(reg, pieceIndex, bits));
         return {
           reg:fixedRegs[0], regs:fixedRegs, pieces:fixedPieces, bytes:fixedRegs.length * 8,
           abiNames:fixedRegs.map((reg) => ABI_ALIAS[reg]), bits, aggregate:true, fixedVectorAggregate:true,
@@ -1353,14 +1319,7 @@ function createClassifier(profile) {
         return { reg:parts[0].reg, regs:parts.map((part)=>part.reg), parts, pieces:parts, bits, bytes:flattening.layout.bytes, aggregate:true, abiClass:'aggregate-hard-float-flattened' };
       }
       const regs = bits > XLEN ? INTEGER_RETURN_REGISTERS.slice(0, 2) : INTEGER_RETURN_REGISTERS.slice(0, 1);
-      const pieces = regs.map((reg, pieceIndex) => aggregatePiece({
-        pieceIndex,
-        reg,
-        bits:Math.min(XLEN, Math.max(1, bits - pieceIndex * XLEN)),
-        bytes:8,
-        byteOffset:pieceIndex * 8,
-        abiClass:'aggregate-integer',
-      }));
+      const pieces = regs.map((reg, pieceIndex) => integerRegisterPiece(reg, pieceIndex, bits));
       return { reg:regs[0], regs, pieces, bytes:regs.length * 8, abiNames:regs.map((reg) => ABI_ALIAS[reg]), bits, aggregate:true };
     }
     const floating = !isPointer && (isFloatingType(type) || /\bfp\b/.test(abiClass));
@@ -1368,14 +1327,7 @@ function createClassifier(profile) {
     if (bits > 2 * XLEN) return { reg:null, bits, indirect:true, hiddenResultPointer:{ input:'x10', returned:null }, memoryResult:true };
     if (bits > XLEN) {
       const regs = [...INTEGER_RETURN_REGISTERS];
-      const pieces = regs.map((reg, pieceIndex) => aggregatePiece({
-        pieceIndex,
-        reg,
-        bits:Math.min(XLEN, Math.max(1, bits - pieceIndex * XLEN)),
-        bytes:8,
-        byteOffset:pieceIndex * 8,
-        abiClass:'integer',
-      }));
+      const pieces = regs.map((reg, pieceIndex) => integerRegisterPiece(reg, pieceIndex, bits, 'integer'));
       return { reg:regs[0], regs, pieces, bytes:regs.length * 8, abiNames:['a0','a1'], bits };
     }
     if (type || abiClass || options.returnsValue === true || prototype.returnsValue === true) {

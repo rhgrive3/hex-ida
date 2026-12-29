@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { Emulator, EmulatorFault } from '../js/emu-base.js';
-import { setLang, lang } from '../js/i18n.js';
+import { setLang, lang, plainWarningText, friendlyWarning } from '../js/i18n.js';
 
 const backendSrc = fs.readFileSync(new URL('../js/backend.js', import.meta.url), 'utf8');
 const appSrc = fs.readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
@@ -14,11 +14,32 @@ test('B3 [1]: legacySliceCapability and applySlice fallback support x86_64/x86_6
   assert.match(appSrc, /fallbackCanDisasm = !!\(slice\?\.info\?\.isArm64 \|\| \/\^\(arm64\|arm64e\|arm64_32\|x86_64\|x86_64h\|amd64\|x64\|riscv64\)\$\/i\.test\(fallbackArch\)\)/);
 });
 
-test('B3 [2a]: app.js plainWarningText and friendlyWarning translate unsupported format warnings in English UI', () => {
-  assert.match(appSrc, /function translateKnownWarning\(message\)/);
-  assert.match(appSrc, /Unsupported executable format \(could not detect/);
-  assert.match(appSrc, /return translateKnownWarning\(m\);/);
-  assert.match(appSrc, /const localized = translateKnownWarning\(m\);/);
+test('file warnings translate known messages across banner, file sheet and toast while preserving unknown diagnostics', () => {
+  const prev = lang();
+  try {
+    const warning = 'segment 4 uses unsupported pointer format 37';
+    const indirectWarning = (index) => `Mach-O indirect symbol index ${index} has no usable LC_SYMTAB record`;
+    const aggregate = 'Mach-O has 4176 indirect symbol entries without a usable LC_SYMTAB record';
+    const unrelated = 'Mach-O indirect symbol index 7 lies beyond the table';
+    setLang('ja');
+    assert.match(plainWarningText(warning), /セグメント 4.*ポインタ形式 37/);
+    assert.match(friendlyWarning(warning), /ポインタ形式 37/);
+    for (const index of ['0', '7', '4294967295']) {
+      const detail = `Mach-O の間接シンボル（インデックス ${index}）に対応する有効な LC_SYMTAB エントリがありません。`;
+      assert.equal(plainWarningText(indirectWarning(index)), detail);
+      assert.ok(friendlyWarning(indirectWarning(index)).endsWith(detail));
+    }
+    assert.match(plainWarningText(aggregate), /Mach-O の間接シンボル 4[,.\s]?176 件.*LC_SYMTAB/);
+    assert.equal(plainWarningText(unrelated), unrelated);
+    assert.equal(plainWarningText('unknown detail 0xbeef'), 'unknown detail 0xbeef');
+    setLang('en');
+    assert.equal(plainWarningText(warning), warning);
+    assert.equal(plainWarningText(indirectWarning('7')), indirectWarning('7'));
+    assert.equal(plainWarningText(aggregate), aggregate);
+    const unsupported = '対応していない実行ファイル形式です（Mach-O を判定できませんでした）';
+    assert.equal(plainWarningText(unsupported), 'Unsupported executable format (could not detect Mach-O).');
+    assert.match(friendlyWarning(unsupported), /Unsupported executable format/);
+  } finally { setLang(prev); }
 });
 
 test('B3 [2b]: emu-base.js Emulator errors and EmulatorFault messages are localized for English UI (e.g. brk #0)', async () => {
@@ -89,4 +110,77 @@ test('REG-TOOLS-I18N: detect missing English fallbacks and mismatched placeholde
   assert.equal(gaps().length, 20);
   assert.ok(refs.includes('plugins.title'));
   assert.ok(refs.includes('patches.title'));
+});
+
+// REG-CLASSIC-PSEUDO-LOCALE: catalog-only checks miss direct Japanese literals.
+// Replay a small, controlled successful worker reply; leave user symbols and code verbatim.
+test('classic pseudocode sheet, line menu and symbol detail use the selected language', async () => {
+  const { registerHooks } = await import('node:module');
+  const { installSheetDom } = await import('./helpers/sheet-dom.mjs');
+  const { closeAllSheets, closeMenu } = await import('../js/ui.js');
+  const rpc = new URL('../js/platform/decompile-rpc.js', import.meta.url).href;
+  const synthetic = 'data:text/javascript,' + encodeURIComponent(`export async function decompileOffThread() {
+    return { warnings: [], ctx: { carry: { reg: 'x0', steps: 2 } }, lines: [
+      { kind: 'sig', text: 'int 入力() {' },
+      { kind: 'stmt', text: 'return f();', addr: 4096n },
+      { kind: 'brace', text: '}' }
+    ] };
+  }`);
+  const hook = registerHooks({ resolve(id, ctx, next) {
+    const res = next(id, ctx);
+    return res.url === rpc && ctx.parentURL?.endsWith('/js/tools-base.js')
+      ? { url: synthetic, shortCircuit: true } : res;
+  } });
+  const prior = lang();
+  const globals = Object.fromEntries(['document', 'window', 'requestAnimationFrame', 'localStorage'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+  try {
+    const { showDecompiler } = await import('../js/tools-base.js');
+    for (const locale of ['en', 'ja']) {
+      const en = locale === 'en';
+      const overlays = installSheetDom();
+      setLang(locale);
+      const create = document.createElement;
+      const clicks = new WeakMap();
+      document.createElement = tag => {
+        const n = create(tag);
+        n.before = child => { const parent = n.parentNode; if (parent) { child.parentNode = parent; parent.children.splice(parent.children.indexOf(n), 0, child); } };
+        n.getBoundingClientRect = () => ({ left: 0, top: 0, width: 100, height: 80 });
+        const add = n.addEventListener.bind(n);
+        n.addEventListener = (type, fn) => { if (type === 'click') clicks.set(n, fn); add(type, fn); };
+        return n;
+      };
+      const app = {store:{get:key => key === 'currentRegion' ? { id: 0 } : undefined},
+        symbols:{nameAt:()=> '_Z3fooi'}, analyzeFunctionAt:async () => ({
+          instructions:1, model:{instructions:[{ address:4096n, row:0, isCall:true, callTarget:8192n, mnemonic:'bl', operands:'0x2000' }]}
+        })};
+      await showDecompiler(app, 4096n);
+      const buttons = () => overlays.querySelectorAll('button');
+      for (const label of en ? ['Show assembly','Show annotations','View graph','Map lines to instructions'] :
+        ['アセンブリを併記','日本語の注釈','図で見る','命令との双方向対応']) {
+        assert.ok(buttons().some(b => b.textContent === label), label);
+      }
+      assert.match(overlays.textContent, en ? /Instructions: 1 → pseudocode lines: 1/ : /1 命令 → 1 行/);
+      assert.match(overlays.textContent, en ? /Result: x0 .*2/ : /result ＝ x0（2/);
+      assert.match(overlays.textContent, /int 入力\(\)/);
+      // The real event is delegated. Supply the row as the browser's closest() result.
+      const code = overlays.querySelector('.codeview');
+      const rows = code.querySelectorAll('.cl');
+      const row = rows.find(r => r.classList.contains('tappable'));
+      assert.ok(row, 'real mapped instruction row');
+      clicks.get(code)({target:{closest:()=>row}});
+      const mg = overlays.querySelector('.menu');
+      assert.ok(mg);
+      const openName = en ? 'Show original symbol name' : 'この名前の元の形を見る';
+      assert.match(mg.textContent, en ? /Go to the first corresponding instruction/ : /対応する先頭命令へ移動/);
+      assert.match(mg.textContent, en ? /Open called function/ : /呼んでいる相手を調べる/);
+      mg.querySelectorAll('button').find(b => b.textContent === openName).click();
+      assert.match(overlays.textContent, en ? /Original linker symbol/ : /リンカが残した、そのままの名前/);
+      assert.match(overlays.textContent, /_Z3fooi/);
+      if (en) assert.doesNotMatch(overlays.textContent.replaceAll('入力',''), /[\u3040-\u30ff\u4e00-\u9fff]/);
+      closeMenu(); closeAllSheets();
+    }
+  } finally {
+    closeMenu(); closeAllSheets(); hook.deregister(); setLang(prior);
+    for (const [k, desc] of Object.entries(globals)) { if (desc) Object.defineProperty(globalThis,k,desc); else delete globalThis[k]; }
+  }
 });

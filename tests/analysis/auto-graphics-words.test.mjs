@@ -35,3 +35,16 @@ test('monsters, windows, shading and parts of words are not', async () => {
     'ambientOcclusionStrength', 'visible window', 'SetVisibility', 'guiskinned', 'GUI skinning', 'line of site', 'projection', 'frustum',
     '%s in line of sight', 'The %s arcs out of your line of sight!', 'show floor outside line of sight differently', 'bone', '', '_', 'view', 'viewmatrixes']), {});
 });
+
+test('REG-3D-ESCAPED-SPACE: a name at the start of a line in shader text is read', async () => {
+  // The string list shows a line break as the two characters `\\n`.
+  assert.deepEqual(await kinds(['gl_Position =\\nprojectionMatrix * v;', 'a;\\tgetInverseViewMatrix()', '\\r\\nViewProjection', '\\nGL_DEPTH_TEST']), {
+    'gl_Position =\\nprojectionMatrix * v;':'viewProj:projectionMatrix', 'a;\\tgetInverseViewMatrix()':'viewProj:viewMatrix',
+    '\\r\\nViewProjection':'viewProj:viewProjMatrix', '\\nGL_DEPTH_TEST':'depthState:depthEnable' });
+});
+
+test('REG-3D-PROSE: a sentence with the words "view projection" names no matrix', async () => {
+  assert.deepEqual(await kinds(['Choose the view projection of the map', 'Scale the world to viewport size', 'a new view, projected']), {});
+  assert.deepEqual(await kinds(['view projection matrix', 'view_projection', 'worldToViewport']), { 'view projection matrix':'viewProj:viewProjMatrix',
+    view_projection:'viewProj:viewProjMatrix', worldToViewport:'viewProj:worldToScreen' });
+});

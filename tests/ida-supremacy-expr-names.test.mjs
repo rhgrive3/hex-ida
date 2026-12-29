@@ -41,7 +41,7 @@ test('annotateNames renames declared sp and raw register locals without collidin
   assert.doesNotMatch(code, /\b(?:sp|x8|q0)\s*[-+]?=/, 'no raw register local assignments remain');
 });
 
-test('tidyExpressions in reexecutable mode removes redundant casts while preserving ABI, standard C types, and (uint64)(uintptr_t)', () => {
+test('tidyExpressions in reexecutable mode removes redundant casts while preserving ABI, standard C types, and pointer-to-integer conversion', () => {
   const sigRec = rec('uint64 sample(uint64 a1, uint64 a2)', { indent: 0, kind: 'sig' });
   const decl1 = rec('uint64 v1 = 0;', { kind: 'decl', cmt: '// x8' });
   const decl2 = rec('uint64 v2 = 0;', { kind: 'decl', cmt: '// x9' });
@@ -74,8 +74,10 @@ test('tidyExpressions in reexecutable mode removes redundant casts while preserv
   assert.match(text, /v1 = \*\(uint32_t \*\)\(\(uintptr_t\)a1 \+ 8\);/);
   assert.match(text, /\*\(uint32_t \*\)\(\(uintptr_t\)a1 \+ 12\) = 0(?:ULL)?;/);
   assert.match(text, /printf\(\(const char \*\)&global_1000, v1\);/);
-  // (uint64)(uintptr_t)malloc(...) preserved
-  assert.match(text, /v2 = \(uint64\)\(uintptr_t\)malloc\((?:\(size_t\))?a2\);/);
+  // ida-expr's same-width cast rule keeps the inner uintptr_t conversion.
+  assert.match(text, /uint64 v2 = 0;/);
+  assert.match(text, /v2 = \(uintptr_t\)malloc\(\(size_t\)a2\);/);
+  assert.match(text, /return \(uint32_t\)v1 \+ v2;/);
 });
 
 test('tidyExpressions strips widening switch cast in Allman-indented switch blocks', () => {
@@ -99,7 +101,8 @@ test('tidyExpressions strips widening switch cast in Allman-indented switch bloc
     reexecutable: true,
   });
   assert.ok(changed > 0);
-  assert.equal(recs[1].code, 'switch ( v1 )');
+  assert.equal(recs[1].code, 'switch (v1)');
+  assert.deepEqual(recs.slice(2).map(r => r.code), ['{', 'case 0:', 'return 1;', 'case 1:', 'return 2;', '}']);
 });
 
 test('polishLayout groups uint128 decls and never elides braces around multi-statement lines', () => {
@@ -116,7 +119,10 @@ test('polishLayout groups uint128 decls and never elides braces around multi-sta
     rec('return (int)(v1 + v2);', { indent: 1 }),
     rec('}', { indent: 0 }),
   ];
-  const out = polishLayout(input, { alignComments: false, elideBraces: true, maxVarsPerLine: 6, reexecutable: true });
+  const opts = { alignComments: false, elideBraces: true, maxVarsPerLine: 6, reexecutable: true };
+  const single = polishLayout(input.map(r => ({ ...r, code: r.code.replace('v1 = 1; return 42;', 'v1 = 1;') })), opts);
+  assert.match(single.map(r => r.code).join('\n'), /if \( a1 \)\nv1 = 1;\nreturn /);
+  const out = polishLayout(input, opts);
   assert.ok(out);
   const text = out.map((r) => `${'    '.repeat(r.indent)}${r.code}`).join('\n');
   assert.match(text, /uint128 v1 = 0, v2 = 0;/, 'uint128 zero-init decls should group');

@@ -1,5 +1,5 @@
 import { installProductUI as installBaseProductUI, syncRouteNavigation } from './product-base.js';
-import { updateScreenTitle, focusRouteHostSoon } from './primitives.js';
+import { updateScreenTitle, focusRouteHostSoon, wrapRouteView } from './primitives.js';
 import { installNativeShell } from './native-shell.js';
 import { renderProductResultsRoute } from './product-results.js';
 
@@ -35,15 +35,7 @@ function renderCanonicalProductRoute(app, router, route, routeContext = {}) {
   syncRouteNavigation(app, router, route, routeContext);
   focusRouteHostSoon(routeHost);
 
-  const originalGet = view.getState;
-  return {
-    ...view,
-    getState: () => ({ ...(originalGet ? originalGet() : {}), routeScroll: routeHost.scrollTop }),
-    restoreState: (state) => {
-      view.restoreState?.(state);
-      routeHost.scrollTop = Number(state?.routeScroll) || 0;
-    },
-  };
+  return wrapRouteView(view, routeHost);
 }
 
 /**

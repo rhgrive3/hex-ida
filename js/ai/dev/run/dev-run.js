@@ -1,3 +1,4 @@
+import { deepFreeze, normalizeTimestamp } from '../run-values.js';
 import { AGENT_PROFILE } from '../policy/agent-profile.js';
 import { assertDevDecisionPolicy, DEV_DECISION_POLICY } from '../policy/decision-policy.js';
 import { createAnalysisScopeRequest, createDevAnalysisScopeRequest } from './analysis-scope.js';
@@ -121,10 +122,4 @@ function nullableId(value, name = 'id') {
   if (typeof value !== 'string') throw new TypeError(`${name} must be a string.`);
   const id = value.trim();
   return id || null;
-}
-function normalizeTimestamp(value) { const text = String(value); if (!Number.isFinite(Date.parse(text))) throw new TypeError(`Invalid timestamp: ${value}`); return text; }
-function deepFreeze(value) {
-  if (!value || typeof value !== 'object' || Object.isFrozen(value)) return value;
-  for (const child of Object.values(value)) deepFreeze(child);
-  return Object.freeze(value);
 }

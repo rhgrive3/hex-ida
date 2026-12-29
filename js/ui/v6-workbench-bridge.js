@@ -9,7 +9,6 @@
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { detectRuntimeProfile } from '../core/budgets/runtime-profile.js';
 import { MemoryBudget } from '../core/budgets/memory-budget.js';
-import { HexDbClient } from '../cache/hexdb/hexdb-client.js';
 import { HexDbSessionPersistence, canonicalRecoveryCollection, decodeSessionSnapshot } from '../cache/hexdb/session-persistence.js';
 import {
   STAGED_AUTO_ANALYSIS_STAGES,
@@ -346,9 +345,11 @@ export function formatStagedAutoAnalysisStatus(stateOrStaged, { lang = null } = 
       const completed = Number(names.completed || 0);
       const total = Number(names.total || 0);
       if (total > 0) {
+        // REG-COUNT-GROWING: the call graph adds functions after this stage.
+        const growing = staged.stages.callgraph?.status !== AUTO_ANALYSIS_STATUS.DONE;
         text = choose(
-          `名前 ${formatNumberEn(completed)} / ${formatNumberEn(total)}`,
-          `Names ${formatNumberEn(completed)} / ${formatNumberEn(total)}`,
+          `名前 ${formatNumberEn(completed)} / ${formatNumberEn(total)}${growing ? '（増加中）' : ''}`,
+          `Names ${formatNumberEn(completed)} / ${formatNumberEn(total)}${growing ? ' (still growing)' : ''}`,
         );
       } else {
         text = choose('名前を復元中…', 'Recovering names…');
@@ -653,13 +654,8 @@ export class V6Workbench {
     this._hexdbLifecycleChain = Promise.resolve();
     this._hexdbOpGen = 0;
     this._restoredSessionMeta = null;
-    this._hexdbFactory = options.hexdbFactory || (() => new HexDbClient({
-      hostOptions: {
-        runtimeProfile: this.runtimeProfile,
-        memoryBudget: this.memoryBudget,
-      },
-      ...(options?.hexdbWorkerFactory ? { workerFactory: options.hexdbWorkerFactory } : {}),
-    }));
+    this._hexdbFactory = options.hexdbFactory;
+    this._hexdbWorkerFactory = options.hexdbWorkerFactory;
 
     this.tilResolver = new TilLiteResolver();
     this.tilPackManager = new TilPackManager({
@@ -1829,6 +1825,9 @@ export class V6Workbench {
     };
     let prevFocus = null;
     let mounted = null;
+    let focusDuringMount = null;
+    const insideOrLost = active => !active || active === doc.body || active === doc.documentElement
+      || safeElContains(mounted?.element, active);
     // PR #9993: a renderer may call onClose from destroy; restore focus once.
     let focusRestored = false;
     const restorePopoverFocus = (activeBeforeClose, wasInsideOrLost) => {
@@ -1844,30 +1843,31 @@ export class V6Workbench {
     };
     try {
       mounted = renderFn(controller, {
+        ...options,
         document: doc,
         container,
-        ...options,
         managedFocus: true,
         onClose: () => {
           const activeBeforeClose = doc.activeElement;
-          const wasInsideOrLost = !activeBeforeClose || activeBeforeClose === doc.body || activeBeforeClose === doc.documentElement
-            || safeElContains(mounted?.element, activeBeforeClose);
+          const wasInsideOrLost = insideOrLost(activeBeforeClose);
           teardownOverlay();
           if (this._activePopoverKind === kind) {
             this._activePopoverCleanup = null;
             this._activePopoverKind = null;
           }
           invokeUserOnClose();
-          restorePopoverFocus(activeBeforeClose, wasInsideOrLost);
+          if (mounted) restorePopoverFocus(activeBeforeClose, wasInsideOrLost);
+          else focusDuringMount = activeBeforeClose;
         },
       });
-      if (
-        mounted?.element
-        && typeof container.appendChild === 'function'
-        && !mounted.element.isConnected
-        && mounted.element.parentNode !== container
-      ) {
-        container.appendChild(mounted.element);
+      // UI-CLOSE-DURING-MOUNT (tests/fe-sweep-r2-track-07.test.mjs):
+      // The renderer owns insertion. A synchronous close during appendChild
+      // must not reattach the dialog or install handlers on the closed view.
+      prevFocus = previousFocus && !safeElContains(mounted?.element, previousFocus) ? previousFocus : null;
+      if (overlayAc.signal.aborted) {
+        // Only now can we tell if the focused node belonged to the closed dialog.
+        restorePopoverFocus(focusDuringMount, insideOrLost(focusDuringMount));
+        return { kind, controller, mounted: false };
       }
     } catch (err) {
       teardownOverlay();
@@ -1893,9 +1893,6 @@ export class V6Workbench {
         this.closeActivePopover();
       }, { signal: overlayAc.signal, capture: true });
     }
-    prevFocus = previousFocus && !safeElContains(mounted?.element, previousFocus)
-      ? previousFocus
-      : null;
     const stops = mounted?.element ? visibleDialogTabStops(mounted.element) : [];
     const focusTarget = stops.find(node => node.matches?.('input:not([type=checkbox]), textarea, select'))
       || stops.find(node => node.matches?.('button[aria-pressed="true"]'))
@@ -1906,8 +1903,7 @@ export class V6Workbench {
     }
     this._activePopoverCleanup = () => {
       const activeBeforeClose = doc.activeElement;
-      const wasInsideOrLost = !activeBeforeClose || activeBeforeClose === doc.body || activeBeforeClose === doc.documentElement
-        || safeElContains(mounted?.element, activeBeforeClose);
+      const wasInsideOrLost = insideOrLost(activeBeforeClose);
       teardownOverlay();
       mounted?.destroy?.();
       controller?.close?.();
@@ -2092,7 +2088,25 @@ export class V6Workbench {
       persistedType,
       pinned: resolvedPinned,
     });
-    return this._mountPopover('type-edit', renderTypeEditPopover, this.typeEditController, options);
+    const noteSource = this.app?.notes;
+    const sourceGen = this.app?.backend?.gen;
+    const sourceSlice = this.app?.store?.get?.('sliceIndex');
+    let needsPinReceipt = false;
+    return this._mountPopover('type-edit', renderTypeEditPopover, this.typeEditController, {
+      ...options,
+      canApply: () => this.app?.notes === noteSource && this.app?.backend?.gen === sourceGen
+        && this.app?.store?.get?.('sliceIndex') === sourceSlice,
+      confirmSave: this.app?.workspace?.confirmEditSave
+        ? async (tx) => {
+          const workspaceReceipt = this.app.workspace.confirmEditSave();
+          needsPinReceipt ||= tx?.beforePinned !== tx?.afterPinned;
+          const pinReceipt = needsPinReceipt ? this.sessionPersistence?.flush() : null;
+          const [saved, pin] = await Promise.all([workspaceReceipt, pinReceipt]);
+          if (pin?.ok) needsPinReceipt = false;
+          return saved === 'saved' && needsPinReceipt ? 'failed' : saved;
+        }
+        : null,
+    });
   }
 
   /** @param {any} [target] @param {any} [options] */
@@ -3183,6 +3197,16 @@ export class V6Workbench {
     return next;
   }
 
+  // #2622: the client brings all storage backends into the startup graph.
+  // Load them only for a persistent session. Keep injected factories synchronous.
+  async _loadHexdbFactory() {
+    const { HexDbClient } = await import('../cache/hexdb/hexdb-client.js');
+    this._hexdbFactory = () => new HexDbClient({
+      hostOptions: { runtimeProfile: this.runtimeProfile, memoryBudget: this.memoryBudget },
+      ...(this._hexdbWorkerFactory ? { workerFactory: this._hexdbWorkerFactory } : {}),
+    });
+  }
+
   // All access runs on the lifecycle chain: a storage key alone cannot select
   // the document in a client that is still serving the previous viewer.
   async _openSessionClient(client, key, current) {
@@ -3203,6 +3227,11 @@ export class V6Workbench {
     const current = () => !this._disposed && generation === this._hexdbOpGen && this._binaryKey === key;
     if (!current() || this._hexdbHydratedKey === key) return;
     try {
+      if (!this.hexdb && !this._hexdbFactory) {
+        await this._loadHexdbFactory();
+        // tests/hexdb-session-persistence.test.mjs: the viewer can detach during loading.
+        if (!current()) return;
+      }
       const client = this.hexdb ??= this._hexdbFactory();
       if (!client || !await this._openSessionClient(client, key, current) || !current()) return;
       // A→B→A may keep the same physical client but has fresh UI stores.
@@ -3226,6 +3255,7 @@ export class V6Workbench {
   async _writeDetachedSession(payload, existingClient) {
     // If a document closed before its first idle tick, release the temporary
     // owned client here. Never dispose an injected client.
+    if (!existingClient && !this._hexdbFactory) await this._loadHexdbFactory();
     const client = existingClient ?? this._hexdbFactory();
     if (!client) return;
     try {

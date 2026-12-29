@@ -1,3 +1,4 @@
+import { alertDialog } from '../ui.js';
 import {
   h, uiButton, screen, card, listRow, sectionTitle, emptyState, bindIndexSearch,
 } from './primitives.js';
@@ -6,6 +7,7 @@ import { plainInstructionStyleHint } from '../viewer/architecture-presentation.j
 import { CHAPTERS, codeLines, loadProgress, saveProgress, chapterById } from '../learn.js';
 import { GLOSSARY, searchGlossary } from '../glossary.js';
 import { toast } from '../ui.js';
+import { appVersionText } from './app-version.js';
 
 function list() { return h('div', 'ui-list'); }
 
@@ -129,9 +131,15 @@ function renderSettings(app, router) {
       title: 'Hex',
       subtitle: pick('端末内で解析します（AIへの質問を除く）', 'Analysis stays on this device except for AI questions'),
       meta: 'Capstone ' + (app.capstoneVersion || '5'),
+      onClick: () => alertDialog(pick('アプリ情報', 'App information'), [
+        'Hex',
+        'Capstone ' + (app.capstoneVersion || '5'),
+        pick('バイナリの解析はこの端末内で行います。AIへの質問は外部サービスを使用します。',
+          'Binary analysis runs on this device. AI questions use an external service.'),
+      ].join('\n')),
     });
     version.classList.add('ui-about-version');
-    about.body.append(version);
+    about.body.append(version, h('p', 'ui-about-build', appVersionText(pick)));
     const aboutActions = h('div', 'ui-actions');
     aboutActions.append(uiButton(pick('初回ガイドをもう一度表示', 'Show onboarding again'), {
       cls: 'ui-secondary-action',

@@ -1,4 +1,8 @@
+import { noFileActions } from './no-file-actions.js';
+import { isStaleSnapshot as staleSnapshot } from './panels/binary-snapshot.js';
 import { prettyName } from '../rtti.js';
+import { resultBadge } from './evidence-model.js';
+import { onResultSourceChange, unknownResult, verdictCertainty } from './unknown-result-display.js';
 import { findingCodeSite } from './finding-site.js';
 import { groupReportRows, partialReasons, reportPreset, reportSections, savedPlace, storedValueNote, structuralReason, supportingGapNotes } from './auto-report-view.js';
 import { missingText, proofText, reasonText as candidateReason } from '../narrate.js';
@@ -6,7 +10,7 @@ import { regionContainingAddress } from '../binary/region-lookup.js';
 import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget, openAddressInPseudocode, requiresAssemblyView } from './product.js';
 import { createProductSurfaceQueries, isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner, functionTabPath } from './registry.js';
-import { h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, tabRail, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText } from './primitives.js';
+import { h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, tabRail, placeWorkspaceTabs, focusRouteHostSoon, wrapRouteView, visibleStringText } from './primitives.js';
 import { addrHex } from '../format.js';
 import { engineRequired } from '../core/hex-engine-bridge.js';
 import { menu, toast } from '../ui.js';
@@ -14,7 +18,7 @@ import { menu, toast } from '../ui.js';
 import { indexRowHeight } from './dense-rows.js';
 import { uiRoot } from '../ui-root.js';
 import { isJa as i18nIsJa } from '../i18n.js';
-import { functionBreakdown, onFunctionIndexChange } from './canonical-counts.js';
+import { functionBreakdown, getCanonicalCounts, onFunctionIndexChange, resultCountText } from './canonical-counts.js';
 import { libraryIndexFor, libraryInfoAt, isFoldable, libraryKindLabel } from '../analysis/library-code.js';
 import { markMission } from './mission.js';
 import { WIDE_WINDOW } from './window-size.js';
@@ -40,25 +44,6 @@ function addressText(value) {
 
 function currentFunctionName(app, address) {
   return prettyName(app.symbols?.nameAt?.(address)) || `sub_${BigInt(address).toString(16).toUpperCase()}`;
-}
-
-function noFileActions(app) {
-  const actions = h('div', 'ui-actions');
-  actions.append(
-    uiButton(text('ファイルを開く', 'Open file'), {
-      cls: 'ui-primary-action',
-      onClick: () => {
-        const registry = window.__hexUi?.actions;
-        if (registry?.has?.('file.open') && typeof registry.run === 'function') registry.run('file.open');
-        else document.getElementById('file-input')?.click();
-      },
-    }),
-    uiButton(text('サンプルで試す', 'Try sample'), {
-      cls: 'ui-secondary-action',
-      onClick: () => app.openSample?.(),
-    }),
-  );
-  return actions;
 }
 
 function verdictBadge(verdict) {
@@ -130,9 +115,10 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
   let pages = 0;
   let completeness = 'complete';
   let status = null;
+  let lastPage = null;
   while (true) {
     if (pages >= MAX_CANONICAL_PAGES || value.length >= MAX_CANONICAL_ITEMS) {
-      return { value: value.slice(0, MAX_CANONICAL_ITEMS), completeness: 'partial', status, displayLimited:completeness === 'complete' };
+      return { value: value.slice(0, MAX_CANONICAL_ITEMS), completeness: 'partial', status, page:lastPage, displayLimited:completeness === 'complete' };
     }
     const pageOptions = options?.continueScan === true
       ? (offset === 0 ? options : { ...options, continueScan:false })
@@ -201,8 +187,9 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
       }
     }
     pages += 1;
+    lastPage = page;
     if (result.completeness !== 'complete') completeness = 'partial';
-    if (next === null) return { value, completeness, status };
+    if (next === null) return { value, completeness, status, page };
     offset = next;
   }
 }
@@ -222,10 +209,6 @@ function claimTitle(claim) {
 function inCodeRegion(app, address) {
   const region = regionContainingAddress(app.store?.get?.('regions') || [], address);
   return !!region?.exec;
-}
-
-function staleSnapshot(error) {
-  return error?.name === 'AnalysisSnapshotStaleError' || error?.code === 'ANALYSIS_SNAPSHOT_STALE';
 }
 
 /*
@@ -315,6 +298,7 @@ export function formatAnalysisStatus(completeness, classification = null) {
   }
   const badge = h('span', `evidence-badge evidence-${badgeKey}`, label);
   badge.dataset.evidence = badgeKey;
+  badge.dataset.certainty = clsKey === 'UNKNOWN' ? 'unknown' : verdictCertainty(badgeKey);
   badge.setAttribute('aria-label', label);
   return { key: badgeKey, label, badge };
 }
@@ -333,20 +317,7 @@ function evidenceList(items) {
 }
 
 function confidenceText(value) {
-  const n = Number(value);
-  return Number.isFinite(n) ? `${Math.round(Math.max(0, Math.min(1, n)) * 100)}%` : '—';
-}
-
-function wrapRouteView(view, routeHost) {
-  const originalGet = view.getState;
-  return {
-    ...view,
-    getState: () => ({ ...(originalGet ? originalGet() : {}), routeScroll:routeHost.scrollTop }),
-    restoreState: (state) => {
-      view.restoreState?.(state);
-      routeHost.scrollTop = Number(state?.routeScroll) || 0;
-    },
-  };
+  return Number.isFinite(value) && value >= 0 && value <= 1 ? `${Math.round(value * 100)}%` : null;
 }
 
 function prepareRouteShell(appRoot, routeHost, route) {
@@ -475,8 +446,8 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       const grid = h('div', 'ui-card-grid ui-overview-grid');
       const facts = card(text('基本情報', 'Basic facts'));
       facts.root.classList.add('ui-facts');
-      facts.body.append(listRow({ title:text('命令数', 'Instructions'), meta:String(value.facts?.instructions ?? '—') }));
-      facts.body.append(listRow({ title:text('ブロック数', 'Basic blocks'), meta:formatBlockCount(value.facts?.blocks, { instructions: value.facts?.instructions, size: value.facts?.size }) }));
+      facts.body.append(listRow({ title:text('命令数', 'Instructions'), meta:String(value.facts?.instructions ?? unknownResult(text)) }));
+      facts.body.append(listRow({ title:text('ブロック数', 'Basic blocks'), meta:value.facts?.blocks == null ? unknownResult(text) : formatBlockCount(value.facts.blocks, { instructions: value.facts?.instructions, size: value.facts?.size }) }));
       addressRow = listRow({ title:text('アドレス', 'Address'), meta:addressText(address), mono:true });
       facts.body.append(addressRow);
       syncInferredName();
@@ -499,11 +470,14 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       const identity = card(text('役割の分類', 'Role classification'));
       const role = listRow({
         title: classificationLabel(value.classification),
-        badge: evidenceBadge(value.classification === 'UNKNOWN' ? 'unverified' : 'likely'),
+        badge: resultBadge(roleClass === 'UNKNOWN' ? 'unverified' : 'likely', text),
       });
       role.classList.add('ui-role-summary');
       const reasons = h('div', 'ui-role-reasons', evidenceList(value.evidence) || text('十分な分類根拠がありません', 'Not enough classification evidence'));
-      reasons.append(h('span', null, text('確からしさ ', 'Confidence ') + confidenceText(value.confidence)));
+      const confidence = value.confidenceCertainty === 'unknown' ? null : confidenceText(value.confidence);
+      const score = h('span', null, text('確からしさ ', 'Confidence ') + (confidence ?? unknownResult(text)));
+      score.dataset.certainty = confidence == null ? 'unknown' : 'confirmed';
+      reasons.append(score);
       identity.body.append(role, reasons);
       if (value.base || value.refinement) {
         const diagnostics = h('details', 'ui-diagnostics-disclosure');
@@ -514,14 +488,14 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
             title:text('基本の分類', 'Base classification'),
             subtitle:classificationLabel(value.base.classification),
             meta:'',
-            badge:evidenceBadge(baseClassificationBadge(value, result)),
+            badge:resultBadge(baseClassificationBadge(value, result), text),
           }));
         }
         if (value.refinement) {
           diagList.append(listRow({
             title:text('意味解析による確認', 'Semantic refinement'),
             subtitle:[refinementLabel(value.refinementReason), evidenceList(value.refinement.evidence)].filter(Boolean).join(' — '),
-            badge:evidenceBadge(result.completeness === 'complete' ? 'confirmed' : 'likely'),
+            badge:resultBadge(result.completeness === 'complete' ? 'confirmed' : 'likely', text),
           }));
         }
         diagnostics.append(diagList);
@@ -538,8 +512,8 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       for (const item of rows.slice(0, 5)) {
         subsystems.body.append(listRow({
           title:item.subsystem,
-          subtitle:[evidenceList(item.evidence), text('確からしさ ', 'confidence ') + confidenceText(item.confidence)].filter(Boolean).join(' · '),
-          badge:evidenceBadge(item.confidence >= 0.72 ? 'likely' : 'unverified'),
+          subtitle:[evidenceList(item.evidence), text('確からしさ ', 'confidence ') + (confidenceText(item.confidence) ?? unknownResult(text))].filter(Boolean).join(' · '),
+          badge:resultBadge(item.confidence >= 0.72 ? 'likely' : 'unverified', text),
         }));
       }
       // Nothing inferred is not a card of its own.
@@ -595,6 +569,7 @@ function indexSummary(app) {
   const root = h('div', 'ui-stack auto-index');
   const breakdown = h('p', 'ui-function-breakdown');
   let controller;
+  let split = null;
   const refreshCounts = async () => {
     controller?.abort();
     controller = new AbortController();
@@ -604,7 +579,7 @@ function indexSummary(app) {
     breakdown.textContent = functionBreakdown(app, null, text);
     try {
       const library = await libraryIndexFor(app, { signal });
-      if (!signal.aborted) breakdown.textContent = functionBreakdown(app, library, text);
+      if (!signal.aborted) breakdown.textContent = functionBreakdown(app, split = library, text);
     } catch (error) {
       if (!signal.aborted && error?.name !== 'AbortError') {
         breakdown.textContent += text(' · 内訳不明', ' · Breakdown unavailable');
@@ -616,6 +591,7 @@ function indexSummary(app) {
     const staged = state?.staged;
     const stages = staged?.stages;
     root.hidden = !stages || staged.status === 'idle';
+    const functions = getCanonicalCounts(app).functions;
     if (root.hidden) { last = ''; return; }
     if (staged.status === 'error' || Object.values(stages).some(stage => stage?.status === 'error')) {
       if (last !== 'error') root.replaceChildren(
@@ -644,7 +620,9 @@ function indexSummary(app) {
       let meta = progress[stage.status] || text('待機中', 'Waiting');
       if (stage.status === 'done' && Number.isFinite(count)) {
         meta = count.toLocaleString();
-        if (id === 'names' && stage.total) {
+        // REG-COUNT-GROWING: no share of a total that is still growing, and
+        // no second total beside the one above when functions came later.
+        if (id === 'names' && stage.total && !functions.inProgress && (!functions.discovered || functions.discovered === stage.total)) {
           const pct = Math.round((count / stage.total) * 100);
           meta += ` / ${stage.total.toLocaleString()} (${pct}%)`;
         }
@@ -681,7 +659,18 @@ function indexSummary(app) {
   void refreshCounts();
   const stopCounts = onFunctionIndexChange(app, refreshCounts);
   const stopUpdates = app.subscribeAutoAnalysis?.(update);
-  return { root, dispose() { controller?.abort(); stopCounts(); stopUpdates?.(); } };
+  // REG-COUNT-GROWING: the call graph added 21,206 functions within one stage,
+  // and this card said 153,492 for three seconds beside 174,698 elsewhere. The
+  // library split is not recomputed for a step that the next one replaces.
+  const stopSymbols = app.store?.subscribe?.((_state, patch) => {
+    if (!patch || !('symbolsGen' in patch || 'symbolsReady' in patch)) return;
+    if (!breakdown.hidden && getCanonicalCounts(app).functions.inProgress) {
+      controller?.abort();
+      breakdown.textContent = functionBreakdown(app, split, text);
+    } else void refreshCounts();
+    update(app.getAutoAnalysisState?.());
+  });
+  return { root, dispose() { controller?.abort(); stopCounts(); stopUpdates?.(); stopSymbols?.(); } };
 }
 
 function claimReasons(claim) {
@@ -698,6 +687,7 @@ function claimReasons(claim) {
   if (place) {
     reasons.add(text('場所: ', 'Place: ') + place.label);
     if (place.write) reasons.add(text('書き込む命令: ', 'Writing instruction: ') + place.write);
+    if (place.storeCall) reasons.add(text('保存する処理を呼ぶ命令: ', 'Calls the code that stores it: ') + place.storeCall);
     for (const entry of top.reasons || []) reasons.add(candidateReason(entry));
   }
   const why = top?.why?.length ? top.why : top?.evidence;
@@ -791,7 +781,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
     host.append(emptyState(
       text('ファイルを開いてください', 'Open a file to start'),
       text('見つかった結果がここに並びます。', 'Findings appear here.'),
-      noFileActions(app),
+      noFileActions(app, text),
       { icon:'results' },
     ));
     s.body.append(host);
@@ -812,6 +802,19 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       entry?.dispose?.();
     }
   };
+  const resetResults = () => {
+    clearDisposables();
+    selectedFinding = null;
+    if (!detailId) s.heading.textContent = text('結果', 'Results');
+  };
+  const unsubscribe = onResultSourceChange(app, () => {
+    if (disposed || signal?.aborted) return;
+    disposed = true;
+    resetResults();
+    const state = emptyState(unknownResult(text), text('解析が更新されました。結果を開き直してください。', 'Analysis changed. Reopen Results.'));
+    state.dataset.certainty = 'unknown';
+    host.replaceChildren(state);
+  });
   const starterFunctionsCard = () => {
     const staged = app.getAutoAnalysisState?.()?.staged;
     const raw = Array.isArray(staged?.goalCandidatesSummary) && staged.goalCandidatesSummary.length
@@ -849,16 +852,36 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       clearDisposables();
       lastHasReport = Boolean(result.hasReport);
       const claims = result.value || [];
+      const partial = result.completeness !== 'complete' || result.truncated === true;
+      const unexamined = result.unexamined ?? result.status?.unexamined ?? 0;
+      const partialNote = [unexamined > 0
+        ? text(`未調査の項目が${unexamined}件あります。`, `${unexamined} goals were not examined.`)
+        : text('解析結果は一部のみです。', 'These results are partial.'), ...partialReasons(result.coverage ?? result.status?.coverage)].join(' ');
+      const partialNotice = () => {
+        const notice = h('p', 'ui-partial-note', partialNote + text('総件数は不明です。', ' Total: Unknown.'));
+        notice.dataset.certainty = 'unknown';
+        notice.append(uiButton(text('再解析', 'Run again'), {
+          cls:'ui-secondary-action', onClick:() => runAutomaticAnalysis(app, router),
+        }));
+        return notice;
+      };
       if (detailId) {
         const claim = claims[0];
         if (!claim) {
-          host.replaceChildren(emptyState(text('結果が見つかりません', 'Finding not found'), text('一覧から選び直してください。', 'Choose a finding from the list.'), uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action', onClick:() => router.navigate('/results') })));
+          // REG-RESULT-HARDENED: only a complete report can rule out a finding.
+          const missing = !partial && result.status?.hasReport === true;
+          const state = emptyState(missing ? text('結果が見つかりません', 'Finding not found') : unknownResult(text),
+            missing ? text('一覧から選び直してください。', 'Choose a finding from the list.')
+              : text('現在の解析では、この結果を確認できません。', 'The current analysis cannot verify this finding.'),
+            uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action', onClick:() => router.navigate('/results') }));
+          state.dataset.certainty = missing ? 'confirmed' : 'unknown';
+          host.replaceChildren(state);
           return;
         }
         const site = claimCodeSite(app, claim);
         const c = card(claimTitle(claim), { subtitle:claimPlace(app, claim, site) });
         c.root.classList.add('ui-finding-detail');
-        const verdict = evidenceBadge(verdictBadge(claim.verdict));
+        const verdict = resultBadge(verdictBadge(claim.verdict), text);
         c.root.prepend(verdict);
         const actions = h('div', 'ui-actions');
         // A claim about data (a string, a table) has no function to open;
@@ -927,16 +950,17 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         if (!reasons.length && !claim.summary && !claim.contradictions?.length) {
           c.body.append(h('p', 'ui-lead', text('判定の理由は記録されていません。', 'No explanation was recorded.')));
         }
-        if (claim.contradictions?.length) c.body.append(listRow({ title:text('矛盾する根拠', 'Contradictions'), meta:String(claim.contradictions.length), badge:evidenceBadge('unverified') }));
-        host.replaceChildren(c.root);
+        if (claim.contradictions?.length) c.body.append(listRow({ title:text('矛盾する根拠', 'Contradictions'), meta:String(claim.contradictions.length), badge:resultBadge('unverified', text) }));
+        // PR #10239 (issue-bainary-L5-evidence-tab.test.mjs): a confirmed
+        // finding can coexist with unknown coverage of the overall report.
+        if (partial) host.replaceChildren(partialNotice(), c.root);
+        else host.replaceChildren(c.root);
         return;
       }
-      const partialNote = [result.unexamined > 0
-        ? text(`未調査の項目が${result.unexamined}件あります。`, `${result.unexamined} goals were not examined.`)
-        : text('解析結果は一部のみです。', 'These results are partial.'), ...partialReasons(result.coverage)].join(' ');
       // REG-STATE-KEY-NOTE: a finished overview closes its sheet, so say it here.
       const stored = [storedValueNote(result.notes, result.coverageGaps?.storedValues), ...supportingGapNotes(result.coverageGaps)].filter(Boolean);
       if (!claims.length) {
+        resetResults();
         // Inside the empty state: beside it, a third child breaks the two-column grid.
         const withStored = (state) => { for (const line of stored) state.append(h('p', 'ui-hint', line)); return state; };
         const run = uiButton(result.hasReport ? text('再解析', 'Run again') : text('ファイル全体を解析', 'Run automatic analysis'),
@@ -944,9 +968,10 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         const index = indexSummary(app);
         disposables.push(index);
         const starters = !result.hasReport ? starterFunctionsCard() : null;
-        if (result.completeness !== 'complete') {
-          host.replaceChildren(index.root, withStored(emptyState(text('結果を確認できませんでした', 'No results available'),
-            partialNote, run)));
+        if (partial) {
+          const state = emptyState(unknownResult(text), partialNote, run);
+          state.dataset.certainty = 'unknown';
+          host.replaceChildren(index.root, withStored(state));
         } else if (result.hasReport) {
           host.replaceChildren(withStored(emptyState(text('該当する結果はありません', 'No matches'),
             text('別の名前や数値を検索できます。', 'Try a different name or value.'),
@@ -967,7 +992,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           title:claimTitle(claim),
           subtitle:[claimPlace(app, claim, site),
             claim.source?.structuralOnly ? claimReasons(claim)[0] : ''].filter(Boolean).join(' · '),
-          badge:evidenceBadge(verdictBadge(claim.verdict)),
+          badge:resultBadge(verdictBadge(claim.verdict), text),
           onClick:() => router.navigate(`/finding/${encodeURIComponent(claim.claimId)}`),
         });
         if (featured === true) {
@@ -1003,7 +1028,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         selectedFinding = { claimId:claim.claimId, snapshotId:claim.originSnapshotId };
         const pane = h('div', 'nt-detail');
         const head = h('div', 'nt-detail-head');
-        head.append(h('h2', 'nt-detail-title', claimTitle(claim)), evidenceBadge(verdictBadge(claim.verdict)));
+        head.append(h('h2', 'nt-detail-title', claimTitle(claim)), resultBadge(verdictBadge(claim.verdict), text));
         const facts = h('dl', 'nt-ins-facts');
         const at = claimPlace(app, claim, site);
         if (at) facts.append(h('dt', null, text('場所', 'Location')), h('dd', 'mono', at));
@@ -1081,17 +1106,11 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       host.replaceChildren();
       const n = groups.main.length;
       if (n) s.heading.replaceChildren(text('解析結果', 'Findings') + ' ', h('span', 'ui-result-count', text(n + '件', String(n))));
-      else s.heading.textContent = text('未確認の候補', 'Unverified leads');
+      else s.heading.textContent = text('未確認の候補（判定不明）', 'Unverified leads · Verdict: Unknown');
       // REG-AUTO-TIMEOUT (workbench-columns.browser.mjs): a partial
       // report can still contain usable rows. Keep them and offer the
       // same retry as an empty partial report.
-      if (result.completeness !== 'complete') {
-        const notice = h('p', 'ui-partial-note', partialNote);
-        notice.append(uiButton(text('再解析', 'Run again'), {
-          cls:'ui-secondary-action', onClick:() => runAutomaticAnalysis(app, router),
-        }));
-        host.append(notice);
-      }
+      if (partial) host.append(partialNotice());
       for (const line of stored) host.append(h('p', 'ui-partial-note is-line', line));
       const sections = reportSections(text).filter(([key]) => groups[key].length).map(([key, label]) => {
         const items = groups[key];
@@ -1128,8 +1147,13 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       if (!n && sections[0]?.key === 'candidates') sections[0].open();
     } catch (error) {
       if (isCurrentLoad()) {
+        resetResults();
         if (isBinaryUnboundError(error) || !app.store?.get?.('fileInfo')) host.replaceChildren(renderBinaryUnboundCard(app));
-        else host.replaceChildren(errorState(text('結果を表示できませんでした', 'Could not show results'), String(error?.message || error)));
+        else {
+          const state = errorState(text('結果を表示できませんでした。結果は不明です', 'Could not show results. Result: Unknown'), String(error?.message || error));
+          state.dataset.certainty = 'unknown';
+          host.replaceChildren(state);
+        }
       }
     }
   };
@@ -1150,6 +1174,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
     getState:() => ({ selectedFinding }),
     dispose:() => {
       disposed = true;
+      unsubscribe?.();
       if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
         document.removeEventListener('hex:auto-report-updated', onReportUpdated);
         document.removeEventListener('hex:auto-analysis-stage', onStageComplete);
@@ -1221,6 +1246,15 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
     row.append(notice);
     return row;
   };
+  // REG-INDEX-RESULT-COUNT (tests/fe-sweep-r1-track-03.test.mjs): 12/12
+  // regions were read, but neither 142,505 strings nor the hits for "Layer"
+  // were stated. The filter that fills the page already counts them.
+  const countOf = (result, query) => {
+    const count = result.page?.total ?? result.status?.matchedCount;
+    if (!Number.isSafeInteger(count)) return null;
+    const atLeast = result.page?.total == null;
+    return { full:resultCountText(count, text, { query, atLeast }), short:resultCountText(count, text, { atLeast }) };
+  };
 
   let partialRow = null;
   const run = async (continueFrom = null) => {
@@ -1231,7 +1265,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       host.replaceChildren(emptyState(
         text('ファイルを開いてください', 'Open a file to start'),
         text('ファイルの中の文字列を検索できます。', 'Search the text inside the file.'),
-        noFileActions(app),
+        noFileActions(app, text),
         { icon:'open' },
       ));
       return;
@@ -1296,11 +1330,12 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       // REG-STRINGS-OPEN (tests/fe-sweep-r1-track-03.test.mjs): the list of a
       // 44 MB app stopped at 1/15 regions until a press, and the engine needs
       // one second for the rest. Show the first rows, then finish behind them.
+      const counted = countOf(result, filter.text);
       const goesOn = !continueFrom && result.completeness !== 'complete' && result.status?.canContinue !== false && engineRequired(app);
       const buildPartialNotice = () => {
         // A press would abort the scan it asks for.
         if (goesOn) return scanStatus(loadingState(text(`残りを調べています…（${scanned}/${total} 領域）`, `Scanning the rest… (${scanned}/${total} regions)`)));
-        const lead = epochNote + text(
+        const lead = epochNote + (counted ? counted.full + text('。', '. ') : '') + text(
           `一部の結果です（${scanned}/${total} 領域を走査済み）。未走査の領域に該当項目が存在しないとは限りません。`,
           `Partial result: scanned ${scanned}/${total} regions; unscanned regions are not treated as negative evidence.`,
         );
@@ -1378,6 +1413,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       const nodes = [];
       if (result.completeness !== 'complete' && !result.displayLimited) {
         nodes.push(partialRow = buildPartialNotice());
+        if (counted) partialRow.dataset.resultCount = counted.short;
       } else if (total > 0) {
         // A finished scan is not a warning: muted hint, not the amber partial note.
         const doneNote = buildCanonicalStringsCompleteNote(total, epochNote);
@@ -1385,7 +1421,9 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
         const limitNote = result.displayLimited
           ? text(` 最初の ${items.length} 件のみ表示しています。`, ` Showing only the first ${items.length} matches.`)
           : '';
-        nodes.push(h('p', doneNote.className, doneNote.text + limitNote));
+        const note = h('p', doneNote.className, (counted ? counted.full + ' · ' : '') + doneNote.text + limitNote);
+        if (counted) note.dataset.resultCount = counted.short;
+        nodes.push(note);
       }
       nodes.push(indexColumns('strings'), virtual.root);
       host.replaceChildren(...nodes);

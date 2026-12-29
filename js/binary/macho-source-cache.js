@@ -210,6 +210,8 @@ function cacheKey(options = {}, source = null) {
       maxReadLength: normalizeScalar(sourceOpts.maxReadLength),
     },
     ranges: {
+      prefetch: options.prefetch !== false && ranges.prefetch !== false,
+      maxParserPasses: normalizeScalar(ranges.maxParserPasses),
       pageSize: normalizeScalar(ranges.pageSize),
       maxPageSize: normalizeScalar(ranges.maxPageSize),
       maxCachedBytes: normalizeScalar(ranges.maxCachedBytes),

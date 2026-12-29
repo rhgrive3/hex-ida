@@ -6,6 +6,7 @@
  * gotos rather than manufacturing source structure.
  */
 
+import { capHistoryLimit as historyCap } from './phase8/contract.js';
 import { irFor, readModifyWrite, OP, VK, MK, COND, inverseCondition, mayAliasProvenance } from '../ir.js';
 import { abiAdapterForIr } from '../ir-core.js';
 import { analyzeGraph } from '../controlflow.js';
@@ -30,8 +31,6 @@ import { applyDecompilerProfile } from './profiles.js';
 import {
   createRenderedGlobalLedger,
   isFunctionAddressTarget,
-  isReservedFunctionAddressName,
-  isReservedGlobalSymbolName,
   renderableSymbolName,
   mergeRenderedGlobalLedger,
   mixedWidthStorageBytes,
@@ -40,6 +39,11 @@ import {
   recordRenderedGlobalAddress,
   recordRenderedGlobalValue,
 } from './rendered-globals.js';
+import {
+  safeIdent, isDisallowedGlobalSymbol, isDisallowedFunctionAddressSymbol,
+  isProvablyReadOnlyDataSection, sectionAddressBounds, isKnownStructPointerType,
+  defBlockDominates, createIrValueLookup,
+} from './semantic-helpers.js';
 export { resolveDecompilerProfile, applyDecompilerProfile } from './profiles.js';
 
 const MAX_EXPR_DEPTH = 48;
@@ -245,7 +249,6 @@ export const INITIAL_CONTROL_RENDER_FORMS = Object.freeze([
   'residual-branch-goto', 'switch-header', 'switch-case-goto', 'switch-default-goto', 'one-sided-if', 'if-else',
   'residual-conditional-goto', 'residual-false-goto', 'cfg-label', 'cfg-conditional-goto', 'cfg-false-goto', 'cfg-branch-goto',
 ]);
-const historyCap = (value, maximum) => Number.isSafeInteger(value) && value >= 0 ? Math.min(value, maximum) : maximum;
 
 export function readSemanticStatementLineHistory(line, ir) {
   const entry = statementRenderLines.get(line);
@@ -255,6 +258,20 @@ export function readSemanticStatementLineHistory(line, ir) {
 export function readSemanticStatementRenderHistory(result) {
   const entry = statementRenderHistories.get(result);
   return entry && entry.ir === result.ir && entry.disposition === result.semanticStatementRenderHistory ? entry : null;
+}
+
+// Each captured history must have its own cache key within a validation batch.
+function renderHistoryValidator(ctx, rawIsCurrent) {
+  const token = {};
+  return { isCurrent() {
+    const batch = ctx.validationBatch;
+    if (!batch) return rawIsCurrent();
+    const known = batch.known(token, null);
+    if (known !== undefined) return known;
+    const current = rawIsCurrent();
+    batch.remember(token, null, current, rawIsCurrent);
+    return current;
+  } };
 }
 
 function beginStatementRenderHistory(ctx) {
@@ -284,16 +301,7 @@ function beginStatementRenderHistory(ctx) {
     const rawIsCurrent = () => sameData(ctx.model, 'calls', callsDescriptor) && sameData(ctx.ir, 'args', argsDescriptor)
       && (args == null || Object.getPrototypeOf(args) === Map.prototype && !Reflect.ownKeys(args).length && size.call(args) === bindings.length
         && bindings.every(([key, value]) => Map.prototype.has.call(args, key) && Map.prototype.get.call(args, key) === value)) && observation.matches();
-    const token = {};
-    history.canonical = { isCurrent:() => {
-      const batch = ctx.validationBatch;
-      if (!batch) return rawIsCurrent();
-      const known = batch.known(token, null);
-      if (known !== undefined) return known;
-      const current = rawIsCurrent();
-      batch.remember(token, null, current, rawIsCurrent);
-      return current;
-    } };
+    history.canonical = renderHistoryValidator(ctx, rawIsCurrent);
   } catch { history.edges = 0; }
 }
 
@@ -357,16 +365,7 @@ function beginControlRenderHistory(ctx) {
         const now = ownDataEntries(loop, 16);
         return now.length === fields.length && fields.every(([name, value], index) => now[index][0] === name && now[index][1] === value);
       }) && sets.matches() && post.matches() && data.matches(); } catch { return false; } };
-    const token = {};
-    history.canonical = { isCurrent:() => {
-      const batch = ctx.validationBatch;
-      if (!batch) return rawIsCurrent();
-      const known = batch.known(token, null);
-      if (known !== undefined) return known;
-      const current = rawIsCurrent();
-      batch.remember(token, null, current, rawIsCurrent);
-      return current;
-    } };
+    history.canonical = renderHistoryValidator(ctx, rawIsCurrent);
   } catch { history.edges = 0; }
 }
 
@@ -585,10 +584,6 @@ function line(kind, indent, text, row = null, addr = null, extra = null) {
 
 function valueOf(a) { return a && a.value ? a.value : null; }
 function hex(v) { return BigInt(v).toString(16).toUpperCase(); }
-function safeIdent(s, fallback = 'value') {
-  const x = String(s || '').replace(/^_+/, '').replace(/[^A-Za-z0-9_]/g, '_').replace(/^([0-9])/, '_$1');
-  return x || fallback;
-}
 function paren(s) { return /^[-+]?\w+(?:->\w+|\.\w+|\[[^\]]+\])*$/.test(s) || /^0x[0-9A-F]+$/.test(s) ? s : `(${s})`; }
 function isZeroVal(v) {
   return !!v && (v.const === 0n || v.const === 0 || v.reg === 'xzr' || v.reg === 'wzr' || v.reg === 'zr');
@@ -1035,47 +1030,6 @@ function cStringLiteral(text) {
   return JSON.stringify(text).replace(/\\\\([nrt])/g, '\\$1');
 }
 
-function isProvablyReadOnlyDataSection(sec) {
-  if (!sec || typeof sec !== 'object') return false;
-  if (sec.exec === true || sec.executable === true || sec.writable === true || sec.write === true
-      || sec.zerofill === true || sec.nobits === true) return false;
-  const permRaw = sec.perm ?? sec.perms ?? sec.prot;
-  if (typeof permRaw === 'string') {
-    const p = permRaw.trim().toLowerCase();
-    if (/[wx]/.test(p) || !/r/.test(p)) return false;
-  }
-  const shFlags = sec.shFlags ?? sec.sh_flags;
-  if (typeof shFlags === 'number' || typeof shFlags === 'bigint') {
-    const f = BigInt(shFlags);
-    if ((f & 1n) !== 0n || (f & 4n) !== 0n) return false; // SHF_WRITE | SHF_EXECINSTR
-  }
-  const name = String(sec.name ?? sec.section ?? sec.sectname ?? '').trim();
-  if (/^(?:\.[st]?bss(?:\.|$)|__bss$|__common$|\.[st]?data(?:\.|$)|__data$|\.text(?:\.|$)|__text$|\.plt(?:\.|$)|\.got(?:\.|$))/i.test(name)) {
-    return false;
-  }
-  if (/^(?:\.rodata(?:\.|$)|\.rdata(?:\.|$)|__cstring$|__const$|__ustring$|__TEXT,__cstring$|__TEXT,__const$)/i.test(name)) {
-    return true;
-  }
-  if (sec.readOnly === true || sec.readonly === true) return true;
-  if (sec.readable === true && sec.writable === false && sec.executable === false) return true;
-  if (typeof permRaw === 'string' && /^r-?-$/i.test(permRaw.trim())) return true;
-  return false;
-}
-
-function sectionAddressBounds(sec) {
-  if (!sec || typeof sec !== 'object') return null;
-  const rawStart = sec.addr ?? sec.vaddr ?? sec.va ?? sec.start ?? sec.address;
-  if (rawStart == null) return null;
-  let start;
-  try { start = BigInt(rawStart); } catch { return null; }
-  const rawSize = sec.size ?? sec.memsz ?? sec.length ?? sec.bytes?.length ?? sec.data?.length;
-  if (rawSize == null) return null;
-  let size;
-  try { size = BigInt(rawSize); } catch { return null; }
-  if (size <= 0n) return null;
-  return { start, end: start + size };
-}
-
 function readByteFromSection(sec, target, start, ctx) {
   const rel = Number(target - start);
   const inlineBytes = sec.bytes ?? sec.data;
@@ -1233,14 +1187,6 @@ function foldedAddressOfBin(inst) {
   }
 }
 
-function isDisallowedGlobalSymbol(name, ctx) {
-  return !name || isReservedGlobalSymbolName(name) || ctx?.reservedGlobalNames?.has?.(name) === true;
-}
-
-function isDisallowedFunctionAddressSymbol(name, ctx) {
-  return !name || isReservedFunctionAddressName(name) || ctx?.reservedGlobalNames?.has?.(name) === true;
-}
-
 function formatAddressOrGlobal(addr, ctx) {
   const target = BigInt(addr);
   if (ctx.forceUnnamedGlobals?.has?.(target) === true) return `&global_${hex(target)}`;
@@ -1387,19 +1333,6 @@ function dominatorDepth(ir, block) {
     }
   }
   return d;
-}
-
-function defBlockDominates(ir, from, to) {
-  if (from === to) return true;
-  if (from == null || to == null) return false;
-  const dom = ir.dominators?.[to];
-  if (dom && typeof dom.has === 'function') return dom.has(from);
-  let cur = to, guard = 0;
-  while (cur != null && cur >= 0 && guard++ <= (ir.blocks?.length || 0) + 1) {
-    cur = ir.idom?.[cur] ?? ir.blocks?.[cur]?.idom ?? -1;
-    if (cur === from) return true;
-  }
-  return false;
 }
 
 const BLOCK_REACH_CACHE = new WeakMap();
@@ -1873,7 +1806,7 @@ export function memoryElementType(inst, sizeBytes, types = null) {
   return `${prefix}${bytes * 8}_t`;
 }
 
-function shouldSuppressRodataStringForMem(inst, loc, types, defaultSize = 0) {
+export function shouldSuppressRodataStringForMem(inst, loc, types, defaultSize = 0) {
   const size = Number(inst?.addr?.size || inst?.size || loc?.size || defaultSize);
   if (size > 1) return true;
   if (inst?.extra?.float === true || inst?.dst?.kind === 'float') return true;
@@ -1955,19 +1888,6 @@ function hasEscapedStackFrame(ctx) {
   }
   ctx._hasEscapedStackFrame = escaped;
   return escaped;
-}
-
-const PRIMITIVE_POINTER_RE = /^(?:const\s+)?(?:void|char|signed\s+char|unsigned\s+char|short|unsigned\s+short|int|unsigned\s+int|long|unsigned\s+long|long\s+long|unsigned\s+long\s+long|float|double|bool|_Bool|size_t|ssize_t|ptrdiff_t|intptr_t|uintptr_t|u?int(?:8|16|32|64|128)(?:_t)?)\s*\*+$/i;
-
-function isKnownStructPointerType(baseType) {
-  if (!baseType || typeof baseType !== 'object') return false;
-  if (baseType.kind === 'struct' || baseType.pointee?.kind === 'struct') return true;
-  if (baseType.className || baseType.semanticType?.className || baseType.pointee?.className) return true;
-  if (baseType.kind === 'pointer') {
-    const label = String(baseType.cType || baseType.name || '').trim();
-    if (label && /\*$/.test(label) && !PRIMITIVE_POINTER_RE.test(label)) return true;
-  }
-  return false;
 }
 
 const INT64_MAX_DISP = 9223372036854775807n;
@@ -2190,20 +2110,7 @@ function nzcvMatchesCond(nzcv, cond) {
   }
 }
 
-const irValueByIdCache = new WeakMap();
-
-function lookupIrValueById(ir, id) {
-  if (!ir || id == null) return null;
-  let byId = irValueByIdCache.get(ir);
-  if (!byId || byId.size < (ir.values?.length || 0)) {
-    byId = new Map();
-    for (const v of ir.values || []) {
-      if (v && v.id != null) byId.set(v.id, v);
-    }
-    irValueByIdCache.set(ir, byId);
-  }
-  return byId.get(id) || null;
-}
+const lookupIrValueById = createIrValueLookup();
 
 function resolveConditionalArg(ref, fallbackArg, ctx) {
   if (ref == null) return valueOf(fallbackArg);

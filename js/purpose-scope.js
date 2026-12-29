@@ -1,5 +1,6 @@
 // @ts-check
-import { normalizeIdentifierBoundaries, lookupForAutoGoal } from './goals.js';
+import { normalizeIdentifierBoundaries, lookupForAutoGoal, isGraphicsGoal, isRuntimeGoal } from './goals.js';
+export { isGraphicsGoal, isRuntimeGoal };
 
 // These are likely integration roles, not proof of SDK/vendor identity. Match a
 // whole owner role, never a substring such as "ad" in "load" or "level" in a selector.
@@ -34,9 +35,10 @@ export function createPeripheralOwnerCheck(goal) {
   const lookup = lookupForAutoGoal(goal);
   if (lookup) return owner => !!(lookup.scope(owner) & 32);
   const valueGoal = VALUE_SCOPE_GOALS.has(goal?.id) || goal?.expects?.store;
-  // Respect requests specifically about integration/display layers.
+  // Respect requests specifically about integration/display/graphics layers.
   const asked = requestedScopes(goal?.text);
-  const explicitExternal = asked & 1, explicitDisplay = asked & 2;
+  const explicitExternal = asked & 1;
+  const explicitDisplay = (asked & 2) || isGraphicsGoal(goal?.text, goal?.id);
   const owners = new Map();
   return (owner) => {
     if (!owner || !valueGoal) return false;
@@ -58,7 +60,8 @@ export function createPeripheralOwnerCheck(goal) {
 // the callback writes. Keep it as weak ownership evidence; true symbol, body,
 // and reference observations are independent. Do not damp a scoped callback
 // investigation or ordinary class names with coincidental substrings.
-const LEXICAL_CLOSURE_COMPONENT = /(?:^|::)(?:lambda|\{lambda[^}]*\}|[^:]*\$_\d+)(?=::|$)/;
+// The engine numbers the second and later closures of a scope: lambda#2.
+const LEXICAL_CLOSURE_COMPONENT = /(?:^|::)(?:lambda(?:#\d+)?|\{lambda[^}]*\}|[^:]*\$_\d+)(?=::|$)/;
 export function createContextOnlyOwnerCheck(goal) {
   const lookup = lookupForAutoGoal(goal);
   if (lookup) return owner => !!(lookup.scope(owner) & 64);

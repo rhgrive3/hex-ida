@@ -41,6 +41,7 @@ export function addNameBreaks(node) {
  * }} options
  */
 export function createFunctionSidebar({ app, text, query, labelOf, currentFunction, open, isBusy, mount }) {
+  const profile = app.backend?.memoryProfile;
   const root = h('aside', 'ui-function-list');
   const head = h('div', 'ui-function-list-head');
   const search = h('input', 'ui-function-filter');
@@ -65,6 +66,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
   let destroyed = false;
   let mounted = false;
   let scrollTop = 0;
+  let suspendedView = null;
 
   const setLabels = () => {
     root.setAttribute('aria-label', text('関数一覧', 'Functions'));
@@ -74,6 +76,15 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     collapse.setAttribute('aria-label', label);
     collapse.setAttribute('aria-expanded', String(!collapsed));
     collapse.title = label;
+  };
+
+  // REG-SIDEBAR-BLANK (tests/issue-bainary-L5-canonical-counts.test.mjs): opened
+  // right after the file, the list was an empty column for 1.6 s while the
+  // library index was built. The body always says what it is waiting for.
+  const showLoading = () => {
+    const hint = h('p', 'ui-hint', isBusy() ? text('関数を探しています…', 'Finding functions…') : text('関数を読み込んでいます…', 'Loading functions…'));
+    hint.setAttribute('role', 'status');
+    body.replaceChildren(hint);
   };
 
   const listRowHeight = () => body.classList.contains('show-method-names') ? Math.max(68, rowHeightFor(4))
@@ -179,8 +190,9 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     clearTimeout(timer);
     timer = 0;
     if (destroyed) return;
-    if (!displayed || collapsed) { stale = true; return; }
+    if (!displayed || collapsed || app.backend?.uiSuspended) { stale = true; return; }
     stale = false;
+    if (!list) showLoading();
     controller?.abort('function-list-replaced');
     const own = controller = new AbortController();
     try {
@@ -190,7 +202,11 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       // REG-SIDEBAR-ANCHOR: discovery inserts functions above the reader's
       // place. Keep the row they are looking at, not the pixel offset: with
       // 40,000 new rows the same offset is a different part of the file.
-      const anchor = sameQuery ? visibleAnchor() : null;
+      // #10239 (mobile-state.mjs): preserve both a zero scroll offset
+      // and the row visible before suspension if discovery inserted rows.
+      const saved = sameQuery ? suspendedView : null;
+      const anchor = sameQuery ? visibleAnchor() ?? saved?.anchor : null;
+      suspendedView = null;
       rows = found || [];
       body.dataset.query = search.value;
       // REG-10194-NAMES (workbench-columns): the same long selector can
@@ -207,25 +223,36 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       if (!rows.length) {
         list?.dispose();
         list = null;
-        body.replaceChildren(h('p', 'ui-hint', isBusy() ? text('関数を探しています…', 'Finding functions…') : text('該当する関数はありません', 'No matching functions')));
+        if (isBusy()) showLoading();
+        else body.replaceChildren(h('p', 'ui-hint', search.value.trim() ? text('該当する関数はありません', 'No matching functions')
+          : found?.hiddenCount > 0 ? text('ライブラリ以外の関数はありません', 'Only library functions were found')
+            : text('関数は見つかりませんでした', 'No functions were found')));
       } else {
         if (list) list.setItems(rows);
         else {
-          list = new VirtualList({ items: rows, rowHeight, dense: true, overscan: 12, renderRow: rowFor, ariaLabel: text('関数一覧', 'Functions') });
+          list = new VirtualList({ items: rows, rowHeight, dense: true, overscan: profile?.sidebarOverscan ?? 12, renderRow: rowFor, ariaLabel: text('関数一覧', 'Functions') });
           body.replaceChildren(list.root);
         }
         // Names arriving in the background must not throw the reader back to the top.
+        const restored = saved != null;
         if (anchor) restoreAnchor(anchor);
+        else if (restored) { list.root.scrollTop = scrollTop; list.render(); }
+        scrollTop = 0;
         current = null;
-        markCurrent({ reveal: !anchor });
+        markCurrent({ reveal: !anchor && !restored });
       }
       showFoot(Number(found?.queryPage?.total ?? rows.length), Number(found?.hiddenCount || 0), found?.completeness === 'partial');
     } catch (error) {
-      if (own.signal.aborted || destroyed || error?.name === 'AbortError') return;
+      if (own.signal.aborted || destroyed || (list && error?.name === 'AbortError')) return;
       list?.dispose();
       list = null;
+      rows = [];
       foot.replaceChildren();
-      body.replaceChildren(h('p', 'ui-hint', text('関数一覧を表示できません', 'Could not list functions')));
+      // An abort that is not ours (the library index was replaced) leaves
+      // nothing on its way, so waiting text would never go away.
+      const failed = h('p', 'ui-hint', text('関数一覧を表示できません', 'Could not list functions'));
+      failed.setAttribute('role', 'alert');
+      body.replaceChildren(failed, uiButton(text('もう一度読み込む', 'Try again'), { cls: 'ui-secondary-action', onClick: () => void refresh() }));
     }
   }
 
@@ -299,6 +326,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
 
   root.classList.toggle('is-collapsed', collapsed);
   setLabels();
+  showLoading();
   const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
     const now = root.offsetWidth > 0;
     if (now === displayed) return;
@@ -306,6 +334,32 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     if (displayed && stale) void refresh();
   }) : null;
   observer?.observe(root);
+
+  const releaseRows = () => {
+    if (!profile) return;
+    clearTimeout(timer);
+    timer = 0;
+    controller?.abort('function-list-hidden');
+    if (list) {
+      scrollTop = list.root.scrollTop;
+      suspendedView = { anchor:visibleAnchor() };
+    }
+    list?.dispose();
+    list = null;
+    rows = [];
+    current = null;
+    body.replaceChildren();
+    stale = true;
+  };
+  const resume = () => {
+    if (mounted && displayed && stale && !destroyed && !document.hidden) void refresh();
+  };
+  const visibility = () => document.hidden ? releaseRows() : resume();
+  if (profile) {
+    document.addEventListener('visibilitychange', visibility);
+    window.addEventListener('pagehide', releaseRows);
+    window.addEventListener('pageshow', resume);
+  }
 
   const onUiResumeChanged = () => {
     if (destroyed) return;
@@ -328,11 +382,13 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
         mount(root);
         if (list) { list.root.scrollTop = scrollTop; list.render(); }
       } else if (!visible && mounted) {
-        scrollTop = list?.root.scrollTop || 0;
+        scrollTop = list?.root.scrollTop ?? scrollTop;
+        releaseRows();
         root.remove();
       }
       mounted = visible;
       if (!visible) return;
+      if (profile && !list && stale) resume();
       if (list && list.rowHeight !== listRowHeight()) invalidate();
       markCurrent();
     },
@@ -347,17 +403,19 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       rows = [];
       current = null;
       landing = null;
+      suspendedView = null;
       scrollTop = 0;
       search.value = '';
       showLibraries = app.uiResume?.explorerHideLibrary === false;
       delete body.dataset.query;
-      body.replaceChildren();
+      showLoading();
       foot.replaceChildren();
       invalidate();
     },
     refreshLanguage() {
       setLabels();
       list?.root.setAttribute('aria-label', text('関数一覧', 'Functions'));
+      if (!list) showLoading();
       invalidate();
     },
     destroy() {
@@ -366,6 +424,11 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       controller?.abort('function-list-destroyed');
       if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
         document.removeEventListener('hex:ui-resume-changed', onUiResumeChanged);
+      }
+      if (profile) {
+        document.removeEventListener('visibilitychange', visibility);
+        window.removeEventListener('pagehide', releaseRows);
+        window.removeEventListener('pageshow', resume);
       }
       unsubscribeIndex?.();
       observer?.disconnect();

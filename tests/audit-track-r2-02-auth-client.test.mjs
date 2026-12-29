@@ -445,9 +445,11 @@ test('Bug 4: poll() failure or expiry during in-flight completePairing() does no
 // ---------------------------------------------------------------------------
 test('Bug 5: userscript template fails closed when bootstrap expiry is NaN / invalid / non-string', async () => {
   const rawTemplate = await fs.readFile(new URL('../userscript/hex.user.template.js', import.meta.url), 'utf8');
-  const buildIdMatch = rawTemplate.match(/,h="([0-9a-f]{24})"/);
-  assert.ok(buildIdMatch, 'template should contain pinned buildId');
-  const buildId = buildIdMatch[1];
+  // The minifier picks the variable's letter, and it moves with every constant
+  // added to the loader. The pin is the only string of 24 hex digits.
+  const pins = [...rawTemplate.matchAll(/[\w$]="([0-9a-f]{24})"/g)];
+  assert.equal(pins.length, 1, 'template should contain one pinned buildId');
+  const buildId = pins[0][1];
 
   const runBootstrapWithExpiry = async (expiry) => {
     const code = rawTemplate.replaceAll('__HEX_ORIGIN__', BASE);

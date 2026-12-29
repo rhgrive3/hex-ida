@@ -106,6 +106,18 @@ const REASONS = {
     '関数検出がまだ完了していません。完了後に再確認すると件数が増える場合があります。',
     'Not all functions have been discovered yet.',
   ],
+  'function-discovery-byte-budget': [
+    '実行領域のサイズが解析上限を超えたため、関数検出を保留しました。',
+    'Function discovery was deferred because the executable regions exceed the scan size limit.',
+  ],
+  'platform-function-discovery-not-exhaustive': [
+    'ファイルのメタデータから関数の開始位置を取得しました。ほかにも関数が存在する可能性があります。',
+    'Function starts came from file metadata. Additional functions may be missing.',
+  ],
+  'unsupported-program-analysis': [
+    'このバイナリではプログラム全体の呼び出しと参照の解析に対応していません。',
+    'Whole-program call and reference analysis is unavailable for this binary.',
+  ],
   'function-scan-budget': [
     '一度に調べる関数数の上限に達したため、途中までの結果を表示しています。',
     'Reached the function scan limit, so partial results are shown.',
@@ -304,6 +316,21 @@ export function h(tag, cls, text) {
   if (cls) node.className = cls;
   if (text != null) node.textContent = String(text);
   return node;
+}
+
+/** @param {(offset: number) => void} [restoreScroll] For views that load content asynchronously. */
+export function wrapRouteView(view, routeHost, restoreScroll = null) {
+  const originalGet = view.getState;
+  return {
+    ...view,
+    getState: () => ({ ...(originalGet ? originalGet() : {}), routeScroll: routeHost.scrollTop }),
+    restoreState: (state) => {
+      view.restoreState?.(state);
+      const offset = Number(state?.routeScroll) || 0;
+      if (restoreScroll) restoreScroll(offset);
+      else routeHost.scrollTop = offset;
+    },
+  };
 }
 
 /* After a route renders, move focus to the route host on the next frame so

@@ -371,6 +371,16 @@ async function protocolRefs(get, listAddr, opts = {}) {
   };
 }
 
+const invalidFieldList = () => ({ items: [], completeness: { ...emptyListCompleteness(true), invalidEntries: 1, complete: false } });
+
+function pointerFieldDecoder(get, b, address) {
+  return async (offset) => {
+    const raw = readWord(get, b, offset);
+    const decoded = await decodedPointer(get, raw, address + BigInt(offset));
+    return { raw, decoded, failed: raw !== 0n && decoded == null };
+  };
+}
+
 async function parseProtocol(get, address, opts = {}) {
   if (opts?.signal?.aborted) return null;
   const L = protocolLayout(pointerBytesOf(get));
@@ -398,12 +408,7 @@ async function parseProtocol(get, address, opts = {}) {
       }
     }
   }
-  const invalidFieldList = () => ({ items: [], completeness: { ...emptyListCompleteness(true), invalidEntries: 1, complete: false } });
-  const decodeField = async (offset) => {
-    const raw = readWord(get, b, offset);
-    const decoded = await decodedPointer(get, raw, address + BigInt(offset));
-    return { raw, decoded, failed: raw !== 0n && decoded == null };
-  };
+  const decodeField = pointerFieldDecoder(get, b, address);
   const nameField = await decodeField(L.name);
   const name = await cstring(get, nameField.decoded); if (!name) return null;
   const protocolsField = await decodeField(L.protocols);
@@ -460,7 +465,7 @@ function classNameFromBinding(value) {
   return canonicalExternalClassName(rawName);
 }
 
-async function resolveExternalCategoryClassName(get, storageAddress) {
+async function resolveExternalCategoryClassName(get, storageAddress, raw) {
   if (get == null || storageAddress == null) return null;
   if (typeof get.resolveClassReference === 'function') {
     try {
@@ -472,7 +477,7 @@ async function resolveExternalCategoryClassName(get, storageAddress) {
   const bindingAt = typeof get.bindingAt === 'function' ? get.bindingAt : null;
   if (!bindingAt) return null;
   let binding = null;
-  try { binding = await bindingAt(storageAddress); } catch { return null; }
+  try { binding = await bindingAt(storageAddress, raw); } catch { return null; }
   if (!binding) return null;
   if (typeof binding === 'object' && binding.complete !== true) return null;
   return classNameFromBinding(binding);
@@ -524,12 +529,7 @@ async function parseCategory(get, address, classByAddress, opts = {}) {
   if (opts?.signal?.aborted) return null;
   const L = categoryLayout(pointerBytesOf(get));
   const b = await get(address, L.readBytes, true); if (!b || b.length < L.requiredBytes) return null;
-  const invalidFieldList = () => ({ items: [], completeness: { ...emptyListCompleteness(true), invalidEntries: 1, complete: false } });
-  const decodeField = async (offset) => {
-    const raw = readWord(get, b, offset);
-    const decoded = await decodedPointer(get, raw, address + BigInt(offset));
-    return { raw, decoded, failed: raw !== 0n && decoded == null };
-  };
+  const decodeField = pointerFieldDecoder(get, b, address);
   const nameField = await decodeField(L.name);
   const name = await cstring(get, nameField.decoded); if (!name) return null;
   const rawClassPointer = readWord(get, b, L.cls);
@@ -540,7 +540,7 @@ async function parseCategory(get, address, classByAddress, opts = {}) {
   // considered for a non-zero pointer that the numeric resolver identified as
   // an unresolved bind, never for an unknown ordinary address or null pointer.
   if (!className && classAddress == null && rawClassPointer !== 0n) {
-    const external = await resolveExternalCategoryClassName(get, address + BigInt(L.cls));
+    const external = await resolveExternalCategoryClassName(get, address + BigInt(L.cls), rawClassPointer);
     if (external) className = external;
   }
   const instanceMethodsField = await decodeField(L.instanceMethods);

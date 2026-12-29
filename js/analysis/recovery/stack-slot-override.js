@@ -2,6 +2,8 @@
 // Supports force_split, force_merge, SP vs FP-relative offsets, and 24B HexStackSlotOverride POD export.
 // Pure architecture-neutral core (INV-005: zero imports from js/targets/architecture/).
 
+import { toBigIntVa } from '../../core/address.js';
+
 export const STACK_SLOT_FLAGS = Object.freeze({
   FORCE_SPLIT: 1 << 0,
   FORCE_MERGE: 1 << 1,
@@ -10,13 +12,6 @@ export const STACK_SLOT_FLAGS = Object.freeze({
 });
 
 export const STACK_SLOT_OVERRIDE_BYTES = 24;
-
-function toBigIntVa(v) {
-  if (typeof v === 'bigint') return v;
-  if (typeof v === 'number') return BigInt(Math.trunc(v));
-  if (typeof v === 'string') return BigInt(v.trim());
-  throw new TypeError(`Invalid VA: ${v}`);
-}
 
 /**
  * @typedef {object} StackSlotOverrideEntry

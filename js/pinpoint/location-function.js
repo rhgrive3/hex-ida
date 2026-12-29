@@ -7,6 +7,7 @@
  * field のランキング核（pinpointField / narrowedPriorCount / byRecallLane / bestVerdict）は
  * js/pinpoint/rank-core.js へ単一化済みのため、ここには含めない。
  */
+import { utf8ByteLength } from '../core/utf8.js';
 import { autoVerificationAllowed } from '../analysis/auto-control-wasm.js';
 import { wasmVerifyCandidate } from '../analysis/auto-verify-wasm.js';
 import { decodeArm64Behavior } from '../analysis/wasm-behavior-classifier.js';
@@ -49,25 +50,6 @@ function getCachedStringsByFunction(program, strings) {
 const MAX_CANDIDATES = 400;
 const VERIFY_ROUND = 4;
 const MAX_ROUNDS = 3;
-const UTF8_ENCODER = typeof TextEncoder === 'function' ? new TextEncoder() : null;
-
-function utf8ByteLength(text) {
-  if (typeof text !== 'string' || !text.length) return 0;
-  if (UTF8_ENCODER) return UTF8_ENCODER.encode(text).byteLength;
-  let bytes = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code < 0x80) bytes += 1;
-    else if (code < 0x800) bytes += 2;
-    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
-      const next = text.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; i++; }
-      else bytes += 3;
-    } else bytes += 3;
-  }
-  return bytes;
-}
-
 function resultLimit(value, fallback = 12) {
   if (value == null) return fallback;
   return Number.isSafeInteger(value) && value >= 0 ? value : fallback;
@@ -165,7 +147,10 @@ export function groupSites(list, program, fields, className) {
   const byFunc = new Map();
 
   for (const s of list || []) {
-    const fn = program ? program.functionStartOf(s.addr) : null;
+    // REG-LOCATION-RANGE-ONLY (tests/location-write-site.test.mjs): a range
+    // for a known start cannot identify the function containing 0x1010.
+    // Keep each site separate when the caller only supplies functionRange.
+    const fn = typeof program?.functionStartOf === 'function' ? program.functionStartOf(s.addr) : null;
     const key = fn != null ? fn.toString() : 's' + s.addr.toString();
     if (!byFunc.has(key)) {
       const owner = fn != null && fields ? fields.ownerOf(fn) : null;
@@ -278,7 +263,7 @@ export async function pinpointLocation(opts) {
   const models = [];
   const orderedRanked = o.autoWasm
     ? (await import('../analysis/auto-function-wasm.js')).autoLocationSeeds(goal, ranked)
-    : ranked.filter((cand) => !vendorOwnsState(goal.id, cand.vendor));
+    : ranked.filter((cand) => !vendorOwnsState(goal.id, cand.vendor, goal.text));
   const toAnalyze = o.analyze ? (o.autoWasm ? orderedRanked : orderedRanked.slice(0, 8)) : [];
   for (const cand of toAnalyze) {
     if (cancelled() || spent(o)) break;
@@ -1477,7 +1462,7 @@ function buildFunctionCandidate(c, goal, o) {
    * 別々の文言はそれぞれ独立した観測として数える（同じ文言の重複は数えない）。
    */
   const fnRole = c.name ? numericSymbolRole(goal, c.name) : 'neutral';
-  const hasVendorConflict = !!(c.vendor && vendorConflicts(goal.id, c.vendor));
+  const hasVendorConflict = !!(c.vendor && vendorConflicts(goal.id, c.vendor, goal.text));
   const total = Math.max(50, o.functionCount || (o.symbols ? o.symbols.functionCount : 0) || 2000);
   if (total > 0 && fnRole !== 'non-value' && !hasVendorConflict) {
     const seenText = new Set();

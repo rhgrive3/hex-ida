@@ -1,3 +1,4 @@
+import { record, positiveInteger, nonNegativeInteger, safeEnd } from './descriptor.js';
 import { findABIPlugin, abiPluginRegistryDigest } from './registry.js';
 import { normalizeX86RegisterName, x86RegisterDescriptor } from '../architecture/x86_64/registers.js';
 
@@ -57,10 +58,6 @@ export function abiResultInvalidState(value) {
   // conservative unknown-prototype path in consumers.
   const hardState = states.find((state) => state !== 'partial');
   return hardState || (value.partial === true ? 'partial' : states[0] || null);
-}
-
-function record(value) {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
 function sameScalar(left, right) {
@@ -288,23 +285,6 @@ export function canonicalAbiHiddenResult(raw, hidden) {
     : !sameScalar(hidden.invalidation[field], expected));
 }
 
-function positiveInteger(value) {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
-}
-
-function nonNegativeInteger(value) {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
-}
-
-function offsetValue(value) {
-  return nonNegativeInteger(value);
-}
-
-function safeEnd(offset, bytes) {
-  const end = offset + bytes;
-  return Number.isSafeInteger(end) && end > offset ? end : null;
-}
-
 /*
  * Normalize a canonical aggregate's physical pieces without filling a hole.
  * Every physical span and position must be emitted by the canonical producer;
@@ -354,7 +334,7 @@ export function normalizeAbiPieces(container, rawPieces, { defaultAbiClass = nul
     const hasStack = rawStackOffset != null;
     if (hasRegister === hasStack) return null;
     if (hasRegister && declaredRegisterSet.size > 0 && !declaredRegisterSet.has(String(rawReg))) return null;
-    const stackOffset = hasStack ? offsetValue(rawStackOffset) : null;
+    const stackOffset = hasStack ? nonNegativeInteger(rawStackOffset) : null;
     if (hasStack && stackOffset == null) return null;
 
     // Canonical pieces must carry both logical width and physical byte span.
@@ -575,7 +555,7 @@ function fragmentPiecesValid(entry, pieces) {
     const end = safeEnd(byteOffset, bytes);
     if (end == null || ranges.some(([start, finish]) => byteOffset < finish && start < end)) return false;
     if (hasStack) {
-      const offset = offsetValue(piece.stackOffset ?? piece.offset);
+      const offset = nonNegativeInteger(piece.stackOffset ?? piece.offset);
       const stackEnd = offset == null ? null : safeEnd(offset, bytes);
       if (stackEnd == null || !stackAlignmentValid(offset, entry, piece)) return false;
       if (stackRanges.some(({ start, end }) => offset < end && start < stackEnd)) return false;

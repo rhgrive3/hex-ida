@@ -108,13 +108,33 @@ export function instructionMnemonic(instruction) {
   return instruction.mnemonic.trim().toLowerCase();
 }
 
+export function mnemonicOrOpcode(decoded) {
+  const raw = typeof decoded?.mnemonic === 'string' ? decoded.mnemonic : typeof decoded?.opcode === 'string' ? decoded.opcode : null;
+  return raw ? raw.trim().toLowerCase() : '';
+}
+
+export function parsedOperands(instruction) {
+  if (Array.isArray(instruction?.ops)) return instruction.ops;
+  if (Array.isArray(instruction?.parsed)) return instruction.parsed;
+  if (Array.isArray(instruction?.operandsParsed)) return instruction.operandsParsed;
+  return [];
+}
+
+export function memoryOperands(decoded) {
+  return Array.isArray(decoded?.ops) ? decoded.ops : Array.isArray(decoded?.operands) ? decoded.operands : [];
+}
+
+export function instructionOrigin(instruction, context, instructionId) {
+  return instruction?.origin ?? context?.origin ?? { instructionIds: [instructionId] };
+}
+
 export function instructionBits(op, fallback = 64) {
   const bits = op?.bits;
   if (bits == null) return fallback === 32 || fallback === 64 ? fallback : 0;
   return typeof bits === 'number' && Number.isInteger(bits) && (bits === 32 || bits === 64) ? bits : 0;
 }
 
-function strictInteger(value) {
+export function strictInteger(value) {
   if (typeof value === 'bigint') return value;
   if (typeof value === 'number' && Number.isSafeInteger(value)) return BigInt(value);
   if (typeof value === 'string') {

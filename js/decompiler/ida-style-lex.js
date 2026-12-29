@@ -13,6 +13,58 @@ export function matchParen(s, open) {
   return -1;
 }
 
+export function matchParenBackward(s, close) {
+  let depth = 0;
+  for (let i = close; i >= 0; i--) {
+    if (s[i] === ')') depth++;
+    else if (s[i] === '(' && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/** Index after a quoted literal. A backslash consumes the following character. */
+export function skipQuoted(s, open) {
+  const quote = s[open];
+  let pos = open + 1;
+  while (pos < s.length) {
+    if (s[pos] === '\\') { pos += 2; continue; }
+    if (s[pos] === quote) { pos++; break; }
+    pos++;
+  }
+  return pos;
+}
+
+/** Like matchParen, but for unmasked text that may contain literal parentheses. */
+export function matchParenQuoted(s, open) {
+  let depth = 0;
+  for (let i = open; i < s.length; i++) {
+    const c = s[i];
+    if (c === '"' || c === "'") { i = skipQuoted(s, i) - 1; continue; }
+    if (c === '(') depth++;
+    else if (c === ')' && --depth === 0) return i;
+  }
+  return -1;
+}
+
+export function stripOuterParens(s, match = matchParen) {
+  let t = s.trim();
+  while (t.startsWith('(') && t.endsWith(')') && match(t, 0) === t.length - 1) {
+    t = t.slice(1, -1).trim();
+  }
+  return t;
+}
+
+/** Last index to skip in a forward scan, or -1 at an ordinary code character. */
+export function literalOrCommentEnd(s, pos) {
+  const ch = s[pos];
+  if (ch === '"' || ch === "'") return skipQuoted(s, pos) - 1;
+  if (ch !== '/') return -1;
+  if (s[pos + 1] === '/') return s.length - 1;
+  if (s[pos + 1] !== '*') return -1;
+  const close = s.indexOf('*/', pos + 2);
+  return close < 0 ? s.length - 1 : close + 1;
+}
+
 /** Splits on `sep` at paren/bracket/brace depth 0. */
 export function splitTop(s, sep) {
   const out = [];
@@ -119,6 +171,20 @@ export function isWholeMessageSend(code) {
 
 export function isIdentCharCode(c) {
   return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+
+export function containsIdentToken(code, token) {
+  if (!token) return false;
+  const len = token.length;
+  let pos = code.indexOf(token);
+  while (pos !== -1) {
+    const leftOk = pos === 0 || !isIdentCharCode(code.charCodeAt(pos - 1));
+    const rightPos = pos + len;
+    const rightOk = rightPos === code.length || !isIdentCharCode(code.charCodeAt(rightPos));
+    if (leftOk && rightOk) return true;
+    pos = code.indexOf(token, pos + 1);
+  }
+  return false;
 }
 
 export function countIdent(code, name) {

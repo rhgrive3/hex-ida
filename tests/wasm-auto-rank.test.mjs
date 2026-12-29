@@ -264,6 +264,20 @@ test('automatic ranking preserves duplicate string decay, graph propagation, ven
   domains.forEach((d,i) => assert.ok(getWasmCallCount(d)>before[i], d));
 });
 
+// REG-SCRAMBLED-LABEL: the first text is stored at 0x101eef600 of a real game
+// and was reported as a text about stamina because it holds "Ap".
+test('scrambled printable data is not a label, a type, address or format still is', () => mode('auto', () => {
+  const scrambled = ['<k?CC:;;C:ooo@A<<=pl>;=pAlkACm;l>kBm>lCkkoCommB@pAAB:<<k@Ap:n<o', ':;<=>?@Stamina'];
+  const kept = ['Stamina:Max', 'std::vector<Stamina>', 'Stamina>=Max?', 'https://a.example/?stamina=1&b=<c>;d@e:f',
+    'stamina: <b>%d</b>; max=%d?', '<Stamina>=?; @max', 'Stamina=a;b:c<d>'];
+  const texts = [...scrambled, ...kept], hits = autoPresetTextMatches(texts).get('stamina');
+  const goal = goalFromPreset('stamina');
+  for (const [i, text] of texts.entries()) {
+    assert.equal(!!hits.get(i), i >= scrambled.length, text);
+    assert.equal(!!matchText(goal, text), i >= scrambled.length, text + ' (manual)');
+  }
+}));
+
 test('automatic vendor prefixes and RTTI method scores use native decisions', () => mode('auto', () => {
   const names = ['MABanner','MARewarded','MAThird','_TtC12VungleAdsSDK14FirstPartyData','Coin','ns::Medal',
     'std::__shared_ptr_emplace<Coin>', 'GADBannerAd','Coin::lambda','Damage','Box<Score>','Attack',
@@ -1771,4 +1785,25 @@ test('REG-NETWORK-CALL: direct API callers beat request labels even when the stu
   assert.deepEqual(mode('auto', () => rankCandidates({...input, autoWasm:true})), manual);
   assert.deepEqual(mode('auto', () => rankCandidates(input)), manual);
   assert.equal(rankCandidates({...input,goal:goalFromPreset('save')}).candidates.length, 0);
+});
+
+test('#10244 runtime goals admit stdlib and library state but exclude unrelated vendors', async () => {
+  const {autoLocationSeeds} = await import('../js/analysis/auto-function-wasm.js');
+  const ranked = ['stdlib','library','runtime','engine','analytics','system'].map(kind => ({vendor:{kind,confidence:'high'}}));
+  const kept = text => autoLocationSeeds({...goalFromPreset('score'), text}, ranked).map(c => c.vendor.kind);
+  assert.deepEqual(kept('score'), []);
+  assert.deepEqual(kept('stdlib'), ['stdlib','library','runtime','engine']);
+});
+
+test('#10244 stdlib is a ranking signal without becoming a third-party SDK', async () => {
+  const { rankVendorBatch } = await import('../js/vendors.js');
+  const names = ['std::vector<int>::push_back', '__cxa_throw'];
+  assert.deepEqual(autoVendorBatch(names, null), [null, null]);
+  const hits = rankVendorBatch(names, null);
+  assert.deepEqual(hits, names.map(name => vendorOf(name, null, { ranking:true })));
+  for (const hit of hits) {
+    assert.equal(hit.kind, 'stdlib');
+    assert.equal(vendorConflicts('score', hit), true);
+    assert.equal(vendorConflicts('score', hit, 'stdlib'), false);
+  }
 });

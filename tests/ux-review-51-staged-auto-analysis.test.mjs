@@ -246,13 +246,13 @@ test('Review 5.1: executes all 4 stages in order (names -> strings -> callgraph 
   assert.deepEqual(completedOrder, ['names', 'strings', 'callgraph', 'goals']);
   assert.ok(yieldCount >= 3, 'must yield cooperatively between stages');
 
-  assert.ok(jaStatuses.includes('名前 38,395 / 153,492'), `expected JA name progress, got: ${JSON.stringify(jaStatuses)}`);
+  assert.ok(jaStatuses.includes('名前 38,395 / 153,492（増加中）'), `expected JA name progress, got: ${JSON.stringify(jaStatuses)}`);
   assert.ok(jaStatuses.includes('文字列の参照を索引中…'), 'expected JA strings stage message');
   assert.ok(jaStatuses.includes('呼び出しグラフを構築中…'), 'expected JA callgraph stage message');
   assert.ok(jaStatuses.includes('読み始める関数を選択中…'), 'expected JA goals stage message');
   assert.ok(jaStatuses.some((s) => s === '索引作成完了 · 名前 41,200 / 153,492'), 'expected JA completion badge');
 
-  assert.ok(enStatuses.includes('Names 38,395 / 153,492'), 'expected EN name progress');
+  assert.ok(enStatuses.includes('Names 38,395 / 153,492 (still growing)'), 'expected EN name progress');
   assert.ok(enStatuses.includes('Indexing string references…'), 'expected EN strings stage message');
   assert.ok(enStatuses.includes('Building call graph…'), 'expected EN callgraph stage message');
   assert.ok(enStatuses.includes('Selecting starting functions…'), 'expected EN goals stage message');

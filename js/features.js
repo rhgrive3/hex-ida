@@ -14,6 +14,7 @@
  * ただし、これも推測でしかない。文字列が近くにあるからといって、その関数が
  * その機能そのものだとは限らない。UI ではそう言い切らないこと。
  */
+import { NON_ASCII_RE, PURE_JA_LITERAL_RE, splitTopLevelAlternation } from './analysis/common/regex-source.js';
 import { pick } from './i18n.js';
 
 /*
@@ -120,45 +121,17 @@ const ENGINES = [
     en: 'Looks like a React Native app; the UI logic lives in the JS bundle.' },
 ];
 
-const NON_ASCII_RE = /[^\x00-\x7f]/;
-const PURE_NON_ASCII_LITERAL_RE = /^[ぁ-んァ-ヶ一-龥ー々]+$/;
 const JA_RE = /[ぁ-んァ-ヶ一-龥]/;
 const WS_RE = /\s/;
 const ALNUM_ONLY_RE = /^[A-Za-z0-9_]+$/;
 const SYM_ONLY_RE = /^[\-_./\\%@#$*+]+$/;
-
-function splitTopLevelAlternation(source) {
-  const parts = [];
-  let depth = 0;
-  let inClass = false;
-  let escaped = false;
-  let start = 0;
-  for (let i = 0; i < source.length; i++) {
-    const c = source.charCodeAt(i);
-    if (escaped) { escaped = false; continue; }
-    if (c === 92) { escaped = true; continue; }
-    if (inClass) {
-      if (c === 93) inClass = false;
-      continue;
-    }
-    if (c === 91) { inClass = true; continue; }
-    if (c === 40) { depth++; continue; }
-    if (c === 41) { if (depth > 0) depth--; continue; }
-    if (c === 124 && depth === 0) {
-      parts.push(source.slice(start, i));
-      start = i + 1;
-    }
-  }
-  parts.push(source.slice(start));
-  return parts;
-}
 
 function extractAsciiSource(re) {
   const parts = splitTopLevelAlternation(re.source);
   const asciiParts = [];
   for (let i = 0; i < parts.length; i++) {
     const p = parts[i];
-    if (PURE_NON_ASCII_LITERAL_RE.test(p)) continue;
+    if (PURE_JA_LITERAL_RE.test(p)) continue;
     asciiParts.push(p);
   }
   return asciiParts.length ? asciiParts.join('|') : null;
@@ -387,7 +360,8 @@ export async function classifyFeaturesAndEngineAsync(strings, options = {}) {
 
   const metadata = [
     { id: '__objc_classname', label: pick('Objective-C クラス名', 'Objective-C class names'), items: [], matched: 0 },
-    { id: '__objc_methname', label: pick('Objective-C メソッド名', 'Objective-C method names'), items: [], matched: 0 },
+    { id: '__objc_methname', label: pick('メソッド表に同名のセレクタあり', 'Selector names found in method metadata'), items: [], matched: 0 },
+    { id: '__objc_methname_unverified', label: pick('__objc_methname のその他の文字列（用途未確認）', 'Other __objc_methname strings (unverified)'), items: [], matched: 0 },
   ];
   const counts = FEATURES.map(() => 0);
   const scanner = options.scanner;
@@ -408,7 +382,8 @@ export async function classifyFeaturesAndEngineAsync(strings, options = {}) {
     if (scanner) batch.push(null);
     if (typeof s?.text !== 'string') continue;
     const section = s.region?.section ?? s.section;
-    const group = section === metadata[0].id ? metadata[0] : section === metadata[1].id ? metadata[1] : null;
+    const group = section === metadata[0].id ? metadata[0] : section === metadata[1].id
+      ? (options.methodNames?.has(s.text) ? metadata[1] : metadata[2]) : null;
     if (group) {
       group.matched++;
       if (group.items.length < limit) group.items.push({ text: s.text, addr: s.addr });

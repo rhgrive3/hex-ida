@@ -1,3 +1,6 @@
+import { fail } from '../../core/validation.js';
+import { readCompressed } from './compressed.js';
+import { checkedRange } from './metadata-layout.js';
 import { deepFreeze } from '../../core/identity/index.js';
 import { createManagedModuleId } from '../shared/identity.js';
 import { readCilGenericMetadata } from './metadata-generics.js';
@@ -5,19 +8,9 @@ import { parseCilMethodSignature, parseCilPropertySignature } from './call-signa
 import { readCilMetadataContext } from './metadata-context.js';
 
 const METHOD_DEF_TABLE=0x06, FILE_TABLE=0x26, METHOD_ATTRIBUTE_STATIC=0x0010;
-function fail(code){throw new TypeError(code)}
-function range(bytes,off,size,code){if(!Number.isSafeInteger(off)||!Number.isSafeInteger(size)||off<0||size<0||off>bytes.length-size)fail(code)}
-function compressed(bytes,offset,code){
- if(!Number.isSafeInteger(offset)||offset<0||offset>=bytes.length)fail(code);
- const b0=bytes[offset];
- if((b0&0x80)===0)return {value:b0,next:offset+1};
- if((b0&0xc0)===0x80){if(offset+1>=bytes.length)fail(code);const value=((b0&0x3f)<<8)|bytes[offset+1];if(value<0x80)fail(code);return {value,next:offset+2}}
- if((b0&0xe0)===0xc0){if(offset+3>=bytes.length)fail(code);const value=((b0&0x1f)*0x1000000)+(bytes[offset+1]<<16)+(bytes[offset+2]<<8)+bytes[offset+3];if(value<0x4000)fail(code);return {value,next:offset+4}}
- fail(code);
-}
 function blobAt(bytes,stream,index,code){
  if(!stream||!Number.isSafeInteger(index)||index<1||index>=stream.size)fail(code);
- range(bytes,stream.offset,stream.size,code);const heap=bytes.subarray(stream.offset,stream.offset+stream.size),length=compressed(heap,index,code);
+ checkedRange(bytes,stream.offset,stream.size,code);const heap=bytes.subarray(stream.offset,stream.offset+stream.size),length=readCompressed(heap,index,code);
  if(length.next>heap.length-length.value)fail(code);
  return heap.subarray(length.next,length.next+length.value);
 }
@@ -50,7 +43,7 @@ function decodePropertyAuthority(bytes,defs,layout,blobStream,admission=null){
 }
 function skipCustomMods(blob,pos,rowCounts,code){
  while(blob[pos]===0x1f||blob[pos]===0x20){
-  const encoded=compressed(blob,pos+1,code),tag=encoded.value&0x03,rid=encoded.value>>>2,table=[0x02,0x01,0x1b][tag];
+  const encoded=readCompressed(blob,pos+1,code),tag=encoded.value&0x03,rid=encoded.value>>>2,table=[0x02,0x01,0x1b][tag];
   if(table==null||rid<1||rid>(rowCounts[table]||0))fail(code);
   pos=encoded.next;
  }
@@ -63,7 +56,7 @@ function validateManagedEntrySignature(blob,rowCounts){
  // Entry points are static, non-generic managed DEFAULT methods. HASTHIS,
  // EXPLICITTHIS, GENERIC and vararg/unmanaged calling conventions are invalid.
  if(blob[pos++]!==0x00)fail(code);
- const count=compressed(blob,pos,code);if(count.value!==0&&count.value!==1)fail(code);pos=count.next;
+ const count=readCompressed(blob,pos,code);if(count.value!==0&&count.value!==1)fail(code);pos=count.next;
  pos=skipCustomMods(blob,pos,rowCounts,code);const ret=blob[pos++];if(ret!==0x01&&ret!==0x08&&ret!==0x09)fail(code);
  if(count.value===1){
   pos=skipCustomMods(blob,pos,rowCounts,code);if(blob[pos++]!==0x1d)fail(code);
@@ -96,7 +89,7 @@ export function overlayCilMetadata(bytes,parsed,context,options={}){
  const userStrings=new Map();
  if(usStream){
   const usHeap=u8.subarray(usStream.offset,usStream.offset+usStream.size),utf16=new TextDecoder('utf-16le');
-  const usLength=(offset)=>{try{return compressed(usHeap,offset,'cil-user-string-invalid');}catch{return null;}};
+  const usLength=(offset)=>{try{return readCompressed(usHeap,offset,'cil-user-string-invalid');}catch{return null;}};
   for(let offset=1;offset<usHeap.length;){
    const length=usLength(offset);
    if(length==null)break;

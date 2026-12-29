@@ -1497,7 +1497,8 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
 uint32_t resolve_stack_arg_from_token(const SsaFunction& fn, const SpOffsetTable& sp_table,
                                       uint32_t start_tok, uint32_t snap_sp,
                                       int64_t arg_lo, int64_t arg_hi, uint32_t expected_bytes,
-                                      WalkScratch& ws) {
+                                      WalkScratch& ws, bool allow_narrow_scalar = false,
+                                      uint32_t scalar_bytes = 0u) {
   const uint32_t ni = fn.num_insts;
   if (start_tok >= ni || !ws.stamp || ws.cap < ni) return kNoVal;
   const uint32_t st_base = ws.next_base();
@@ -1603,6 +1604,41 @@ uint32_t resolve_stack_arg_from_token(const SsaFunction& fn, const SpOffsetTable
         next_tok = ins.mem_token;
       } else if (store_lo == arg_lo && store_bytes == expected_bytes) {
         finish_val(ins.src1);
+        continue;
+      } else if (allow_narrow_scalar && store_lo == arg_lo && store_bytes < expected_bytes &&
+                 (store_bytes == 1u || store_bytes == 2u || store_bytes == 4u) &&
+                 store_bytes == scalar_bytes && ins.src1 < ni) {
+        // AAPCS64/Darwin permits a narrow scalar integer store into an 8-byte
+        // stack slot with upper bytes unspecified; accept only when the store
+        // width matches the prototyped scalar width (no zero-filling).
+        const IrInst& sv = fn.insts[ins.src1];
+        if (!sv.dead && sv.reg_class == REG_CLASS_GP && sv.width > 0u && sv.width <= 64u) {
+          finish_val(ins.src1);
+          continue;
+        }
+        finish_fail();
+        continue;
+      } else if (store_lo <= arg_lo && store_hi >= arg_hi && store_bytes > expected_bytes &&
+                 ins.src1 < ni) {
+        // Wide store covering [arg_lo, arg_hi). Because `fn` is const here, we
+        // cannot materialize a new shift/extract SSA instruction; accept ONLY
+        // when an exact expected_bytes-wide SSA slice already exists (rel_off==0
+        // and the stored value is an explicit ZEXT/SEXT of that exact width).
+        const int64_t rel_off = arg_lo - store_lo;
+        const IrInst& sv = fn.insts[ins.src1];
+        if (rel_off == 0 && !sv.dead &&
+            (sv.op == OP_ZEXT || sv.op == OP_SEXT) &&
+            sv.src0 < ni && !fn.insts[sv.src0].dead &&
+            fn.insts[sv.src0].reg_class == REG_CLASS_GP &&
+            // #10244: SXTB of 0x180 changes the low word to 0xffffff80.
+            // Only an extension of the entire argument preserves its bits
+            // (test_ir_call_args_native, wide stack stores).
+            sv.imm == expected_bytes * 8u &&
+            fn.insts[sv.src0].width == expected_bytes * 8u) {
+          finish_val(sv.src0);
+          continue;
+        }
+        finish_fail();
         continue;
       } else {
         finish_fail();
@@ -2007,14 +2043,16 @@ bool verified_darwin_printf_slots(const hex::abi::CallPrototype& proto, const Ss
 
 uint32_t resolve_stack_arg_value(const SsaFunction& fn, uint32_t call_id, uint32_t snap_sp,
                                  uint32_t stack_offset, uint32_t expected_bytes,
-                                 CallAbiScratch& scratch) {
+                                 CallAbiScratch& scratch, bool allow_narrow_scalar = false,
+                                 uint32_t scalar_bytes = 0u) {
   if (call_id >= fn.num_insts || snap_sp == kNoVal) return kNoVal;
   if (expected_bytes == 0u || expected_bytes > 16u) return kNoVal;
   const int64_t arg_lo = static_cast<int64_t>(stack_offset);
   int64_t arg_hi = 0LL;
   if (__builtin_add_overflow(arg_lo, static_cast<int64_t>(expected_bytes), &arg_hi)) return kNoVal;
   return resolve_stack_arg_from_token(fn, scratch.sp_table, fn.insts[call_id].mem_token, snap_sp,
-                                      arg_lo, arg_hi, expected_bytes, scratch.walk);
+                                      arg_lo, arg_hi, expected_bytes, scratch.walk,
+                                      allow_narrow_scalar, scalar_bytes);
 }
 
 // #10016, test_unprototyped_indirect_result. The call may be the only
@@ -3155,13 +3193,27 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // FP result; the arguments stay unprototyped.
       // #10016 review 4924150592, test_x8_tail_result_only: B target
       // still needs the declared X8 binding, but defines no local D0.
+      // REG-CALLEE-READS (test_callee_reads_resolve_unknown_arguments):
+      // `mov x2,x0; bl T` leaves X1 undefined after an earlier call. When the
+      // code of T proves that it never reads X1, X8, V0-V7 or its caller's
+      // stack, there is nothing unknown to report. Without that proof every
+      // gap stays reported. A tail branch also hands over the caller's stack.
+      if (ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop != 1u)) {
+        if (const Arm64CalleeReads* r = find_callee_reads(callee_reads, callee_reads_count, ins.imm)) {
+          s.callee_unread_gp = static_cast<uint8_t>(~r->reads & 0xFFu);
+          s.callee_unread_x8 = r->never_reads_gp(8u);
+          s.callee_unread_vec = r->never_reads_vec_args();
+          s.callee_unread_stack = !r->stack;
+        }
+      }
       if (resolved && proto.has_return && !proto.caller_inferred) {
         hex::decomp::ir::IrCallSiteMaterialization rm{};
         hex::decomp::ir::materialize_call_abi(variant, s.target, proto, rm);
         // A declared indirect return does not supply the absent input
         // prototype. Report the missing binding without claiming a
-        // materialized sret argument on this unprototyped site.
-        if (rm.uses_x8_sret) s.indirect_result_unknown = true;
+        // materialized sret argument on this unprototyped site, unless
+        // machine-code analysis proves the direct callee never reads X8.
+        if (rm.uses_x8_sret && !s.callee_unread_x8) s.indirect_result_unknown = true;
         // #9993 B8 (test_pr9993_lane_c1_ir_native): a declared GP
         // result binds X0/X1 even without argument types. Keep the site
         // partial and run #10016's unknown-stack checks below. A tail
@@ -3194,19 +3246,6 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       }
       // G9: do not invent an argument count or return shape.
       s.partial = true;
-      // REG-CALLEE-READS (test_callee_reads_resolve_unknown_arguments):
-      // `mov x2,x0; bl T` leaves X1 undefined after an earlier call. When the
-      // code of T proves that it never reads X1, X8, V0-V7 or its caller's
-      // stack, there is nothing unknown to report. Without that proof every
-      // gap stays reported. A tail branch also hands over the caller's stack.
-      if (ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop != 1u)) {
-        if (const Arm64CalleeReads* r = find_callee_reads(callee_reads, callee_reads_count, ins.imm)) {
-          s.callee_unread_gp = static_cast<uint8_t>(~r->reads & 0xFFu);
-          s.callee_unread_x8 = r->never_reads_gp(8u);
-          s.callee_unread_vec = r->never_reads_vec_args();
-          s.callee_unread_stack = !r->stack;
-        }
-      }
       // GP and FP/SIMD banks overflow independently. Aggregates can spill
       // before a bank is full: a two-register GP aggregate with only x7
       // left, or a four-member HFA/HVA with only v5..v7 left.
@@ -3235,6 +3274,14 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                            (t.op == OP_PARAM && t.imm <= 7u);
         return ok_op && !operand_reads_call_clobber(fn, src0) && !inst_operands_read_call_clobber(fn, t);
       };
+      const bool allow_ret_only_sret_bridge =
+          plan_guard_copy && resolved && proto.has_return && !proto.has_args &&
+          !proto.caller_inferred && s.indirect_result_unknown &&
+          ins.op == OP_CALL && snap &&
+          scratch.sp_table.has_offset(snap->gp[8]) &&
+          scratch.sp_table.has_offset(snap->sp) &&
+          scratch.sp_table.offset_of(snap->gp[8]) >= scratch.sp_table.offset_of(snap->sp) &&
+          scratch.sp_table.offset_of(snap->gp[8]) < 0;
       // PR #10016, test_stack_bridge_more_than_8_mixed_args (corpus 1833: 8 GP
       // + 2 VEC = 10 args -> bridge_gp_prefix == 8 with V0/V1 overrides).
       // Materialized unprototyped call_args hold up to 8 GP + 8 VEC entries;
@@ -3244,7 +3291,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
            (ins.op == OP_ICALL && (!s.indirect_result_unknown ||
                                    (variant == hex::abi::Arm64AbiVariant::AAPCS64 &&
                                     valid_aapcs64_icall_target(ins.src0))))) &&
-          !(resolved && proto.has_return && !proto.caller_inferred) &&
+          (!(resolved && proto.has_return && !proto.caller_inferred) || allow_ret_only_sret_bridge) &&
           ins.call_arg_cnt <= 8u + kCallSnapVecRegs) {
         bool eligible = true, shared = false;
         const auto& sp = scratch.sp_table;
@@ -3647,8 +3694,15 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         const uint32_t expected_bytes = (b.kind == Kind::INDIRECT_STACK)
                                             ? 8u
                                             : (b.bytes > 0u ? b.bytes : ((b.bits + 7u) / 8u));
+        const uint32_t scalar_bytes = (b.kind == Kind::STACK && !b.is_aggregate &&
+                                       !b.is_hfa && !b.is_hva && !b.is_fp)
+                                          ? ((b.bits + 7u) / 8u)
+                                          : 0u;
+        const bool allow_narrow_scalar =
+            (scalar_bytes == 1u || scalar_bytes == 2u || scalar_bytes == 4u);
         uint32_t sv =
-            snap ? resolve_stack_arg_value(fn, i, snap->sp, b.stack_offset, expected_bytes, scratch)
+            snap ? resolve_stack_arg_value(fn, i, snap->sp, b.stack_offset, expected_bytes, scratch,
+                                           allow_narrow_scalar, scalar_bytes)
                  : kNoVal;
         // STP X8,X1,[SP] stores all eight bytes. The Darwin little-endian
         // %d consumes the low word. Require the full slot to reach this

@@ -1,4 +1,5 @@
 import { ByteView } from './reader.js';
+import { trackSourceOperations } from './source-reader.js';
 import { BinaryImage, functionSeed } from './model.js';
 import { chainedPointerSites, parseChainedImports, parseChainedBindingSites, parseClassicBindings, parseExportTrie, resolveMachOPointer } from './macho-dyld.js';
 import { MACHO_METADATA_LIMITS, createMachOMetadataBudget, ensureMachOMetadataBudget, markMachOMetadataPartial } from './macho-budget.js';
@@ -348,7 +349,7 @@ export function parseMachO(input, opts = {}) {
         sliceDigest: subDigest,
         sliceBytes: sub,
       },
-    });
+    }, bytes);
     image.metadata.fat = {
       slices: selected.all.map((s) => ({ arch: sliceArchName(s), cpu: s.cpu, subtype: s.subtype, offset: s.offset, size: s.size })),
       selected: { arch: sliceArchName(selected), cpu: selected.cpu, subtype: selected.subtype, offset: selected.offset, size: selected.size },
@@ -370,7 +371,7 @@ export function parseMachO(input, opts = {}) {
   });
 }
 
-function parseThin(bytes, opts) {
+function parseThin(bytes, opts, sourceRoot = undefined) {
   const kind = machoKind(bytes);
   if (!kind || kind.fat) throw new Error('not a thin Mach-O file');
   const r = new ByteView(bytes, { littleEndian: kind.littleEndian });
@@ -401,6 +402,7 @@ function parseThin(bytes, opts) {
     },
   });
   const metadataBudget = ensureMachOMetadataBudget(image, createMachOMetadataBudget(image, { signal: opts.signal, limits: opts.metadataLimits }));
+  trackSourceOperations(r.bytes, metadataBudget.used, sourceRoot);
   Object.defineProperty(metadataBudget, '__machoResidentIdentity', {
     value: { ...residentIdentity, architecture: arch, dyldCacheBinding },
     enumerable: false,
@@ -601,6 +603,11 @@ function parseThin(bytes, opts) {
     }
   };
 
+  // `pointersOnly` reads the pointer chains of an image that is already open.
+  const functionTables = opts.pointersOnly !== true;
+  if (linkeditData.chainedFixups && typeof r.bytes.prefetchRange === 'function' && !metadataBudget.stopped && !cacheBudgetExhausted) {
+    prefetchChainedMetadata(r, image, segmentOrder, linkeditData, functionTables, metadataBudget);
+  }
   if (linkeditData.codeSignature && codeSignatureDeclarationCount === 1) {
     runOptionalCacheBounded(
       'code-signature:source-cache-budget',
@@ -683,14 +690,18 @@ function parseThin(bytes, opts) {
     );
   }
   const hadFunctionStarts = !!linkeditData.functionStarts;
-  // `pointersOnly` reads the pointer chains of an image that is already open.
-  const functionTables = opts.pointersOnly !== true;
   if (linkeditData.functionStarts && functionTables) {
-    runOptionalCacheBounded(
+    const ok = runOptionalCacheBounded(
       'function-starts:source-cache-budget',
       'Mach-O LC_FUNCTION_STARTS truncated by source cache limit',
       () => { parseFunctionStarts(r, linkeditData.functionStarts, image, metadataBudget); return true; },
     );
+    // REG-RESULT-SYMTAB (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
+    // A cache miss interrupts decoding before the stream can mark itself partial.
+    if (!ok) {
+      image.metadata.functionStarts.complete = false;
+      image.metadata.functionStarts.partialReason = 'source-cache-budget';
+    }
   }
   // REG-CHAINED-IMPORTS-UNWIND-BUDGET: an app with 249,727 compact-unwind and
   // function records left none of the shared 250,000 for its 2,843 chained
@@ -953,6 +964,48 @@ function parseThin(bytes, opts) {
   };
   ISSUED_MACHO_IMAGES.set(issued, Object.freeze(authority));
   return issued;
+}
+
+// REG-MACHO-DENSE-CHAINS (tests/chained-imports-unwind-budget.test.mjs).
+// YWP took 23 parser passes, repeatedly building 293,794 function seeds before
+// the next uncached chain page. Stage bounded spans after the load commands,
+// before any large table is decoded. Only the regular parser publishes sites.
+function prefetchChainedMetadata(r, image, segments, { chainedFixups: dc, functionStarts }, functionTables, budget) {
+  if (dc.size < 28 || dc.offset + dc.size > r.length || segments.length > 64 || image.sections.length > 1024) return;
+  let remaining = BigInt(Math.min(16 * 1024 * 1024, budget.remaining('inputBytes')));
+  const stage = (off, size, reserveReads = 0) => {
+    if (size > remaining) return false;
+    remaining -= size;
+    return r.bytes.prefetchRange(off, size, reserveReads);
+  };
+  const link = segments.find(s => s.name === '__LINKEDIT');
+  if (!link || link.fileOffset > BigInt(dc.offset) || link.fileOffset + link.fileSize < BigInt(dc.offset + dc.size)
+      // #10239 (chained-imports-unwind-budget): leave demand reads for
+      // the first chain and a later bind outside the optional LINKEDIT span.
+      || !stage(link.fileOffset, link.fileSize, 2)) return;
+  // REG-MACHO-LARGE-IMAGE (tests/macho-large-image-metadata.test.mjs):
+  // A million one-byte starts exhaust the object budget before any chain.
+  // Use the byte count as an upper bound only for speculative reads. If the
+  // actual starts fit, the parser can still request the chain pages on demand.
+  if (functionTables && functionStarts?.size > Math.min(budget.remaining('records'), budget.remaining('objects'))) return;
+  if (r.u32(dc.offset) !== 0) return;
+  const starts = dc.offset + r.u32(dc.offset + 4);
+  if (starts + 4 + 4 * segments.length > dc.offset + dc.size || r.u32(starts) !== segments.length) return;
+  // __init_offsets is consumed after the entire chain walk.
+  const unwind = functionTables && image.sections.find(s => s.name === '__unwind_info');
+  if (unwind) stage(unwind.fileOffset, unwind.fileSize);
+  const init = image.sections.find(s => (s.flags & 0xff) === S_INIT_FUNC_OFFSETS);
+  if (init) stage(init.fileOffset, init.fileSize);
+  for (let i = 0; i < segments.length; ++i) {
+    const rel = r.u32(starts + 4 + i * 4);
+    const seg = segments[i];
+    if (!rel || seg.perms.execute || !seg.fileSize || starts + rel + 22 > dc.offset + dc.size) continue;
+    const p = starts + rel, size = r.u32(p), pageSize = r.u16(p + 4), pages = r.u16(p + 20);
+    if ((pageSize !== 4096 && pageSize !== 16384) || 22 + pages * 2 > size || p + size > dc.offset + dc.size
+        || r.u64(p + 8) !== seg.address - image.imageBase) continue;
+    const length = BigInt(pages * pageSize);
+    stage(seg.fileOffset, length < seg.fileSize ? length : seg.fileSize);
+  }
 }
 
 function validateMappedRange(label, address, size, fileOffset, fileSize, image) {
@@ -1772,11 +1825,13 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
       let x;
       try { x = r.uleb(p, 10, end); }
       catch (e) {
-        if (e?.code === 'BINARY_SOURCE_RANGE_MISSING') throw e;
+        // A source restart also discards the unflushed prefix of this batch.
+        // Account for those starts and the attempted decode before replay.
         if (inBatch) {
           flushBatch();
           if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
         }
+        if (e?.code === 'BINARY_SOURCE_RANGE_MISSING') throw e;
         status.complete = false; status.partialReason = 'truncated-leb';
         image.warnings.push(`LC_FUNCTION_STARTS: ${e.message}`); break;
       }

@@ -1,3 +1,4 @@
+import { capturePanelBinary } from './binary-snapshot.js';
 import { prettyName } from '../../rtti.js';
 import { COVERAGE_LABELS, coverageReason, groupReportRows, reportPreset, reportSections, savedPlace, storedValueNote, structuralReason, supportingGapNotes } from '../auto-report-view.js';
 import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
@@ -6,12 +7,14 @@ import { goalLabel } from '../../goals.js';
 import { recordPinpointEvidence } from '../../analysis/pinpoint-evidence-store.js';
 import { VERDICT } from '../../evidence.js';
 import { investigationServiceFor } from '../../analysis/investigation-service.js';
+import { closureName } from '../../analysis/cxx/auto-rtti-wasm.js';
 import { pick } from '../../i18n.js';
 import { reasonText, statusNotice, statusCodeDetails } from '../primitives.js';
-import { reasonText as candidateReason, valueForm } from '../../narrate.js';
+import { proofText, reasonText as candidateReason, valueForm } from '../../narrate.js';
 import { showField } from './field-access.js';
 import { appendJevAlternativeAction } from '../jev-advisory.js';
 import { showPatchEditor } from '../../tools.js';
+import { leaveSheet } from '../kept-sheet.js';
 import { notifyMission } from '../mission.js';
 import { pinpointMatchesAddress, validatedLocationSiteAddresses, verdictDisplayLabel } from '../function-analysis-presentation.js';
 
@@ -64,6 +67,16 @@ function reasonLabel(code) {
   return entry ? pick(entry[0], entry[1]) : structuralReason(code, pick) || String(code ?? '');
 }
 
+// REG-TYPE-TEXT (tests/ui/type-name-reason.test.mjs): the name of a C++ type is
+// stored as text too, and HP quoted "ZN9EventGame7Capsule16attachLifeEffect…E3$_0"
+// as if the game showed it. Say what it is, spelled like the class names.
+const TYPE_TEXT = /^(?:Z+N|N)K?(?:S[t\d]_?)?\d+[A-Za-z_]\w.*E/;
+function referencedType(text) {
+  if (typeof text !== 'string' || !TYPE_TEXT.test(text)) return null;
+  const name = closureName(text)?.className;
+  return name && name !== text ? name : null;
+}
+
 export function formatCandidateReason(reason) {
   if (!reason) return '';
   if (typeof reason === 'string') return reasonLabel(reason);
@@ -77,10 +90,13 @@ export function formatCandidateReason(reason) {
   const algoName = clipDetail(d.name ?? d.algo ?? reason.algo ?? '');
 
   switch (code) {
-    case 'string-ref':
+    case 'string-ref': {
+      const type = referencedType(d.text);
+      if (type) return pick(`型の名前「${clipDetail(type, 36, d.term)}」を参照`, `Refers to the type name “${clipDetail(type, 36, d.term)}”`);
       return strText
         ? pick(`"${strText}" を参照`, `Refers to "${strText}"`)
         : reasonLabel(code);
+    }
     case 'name-match': {
       const target = symName || clipDetail(d.term ?? '');
       return target
@@ -483,22 +499,31 @@ function productRouter() {
 /* The answer is a function, so open its workspace. goToFunction alone only
    moved the hidden code view: the sheet closed and the screen stayed on
    Investigate, so the tap looked like it did nothing. */
-function openFunction(app, sheet, address, tab = 'overview') {
+function openFunction(app, sheet, address, tab = 'overview', isCurrent = null) {
   if (address == null) return;
-  sheet.close();
   const target = BigInt(address);
   const router = productRouter();
+  if (router && isCurrent) {
+    leaveSheet(sheet, () => router.navigate(`/function/${target.toString()}/${tab}`), isCurrent);
+    return;
+  }
+  sheet.close();
   if (router) { router.navigate(`/function/${target.toString()}/${tab}`); return; }
   if (typeof app.goToFunction === 'function') app.goToFunction(target);
   else app.goToAddress?.(target, { announce:true });
 }
 
-function openAddress(app, sheet, address) {
+function openAddress(app, sheet, address, isCurrent = null) {
   if (address == null) return;
-  sheet.close();
   const target = BigInt(address);
-  app.goToAddress?.(target, { announce:true });
-  productRouter()?.navigate(`/code/${target.toString()}`);
+  const router = productRouter();
+  const go = () => {
+    app.goToAddress?.(target, { announce:true });
+    router?.navigate(`/code/${target.toString()}`);
+  };
+  if (router && isCurrent) { leaveSheet(sheet, go, isCurrent); return; }
+  sheet.close();
+  go();
 }
 
 /** @param {unknown} value */
@@ -517,6 +542,22 @@ function fieldOf(top) {
   const offset = navigableAddress(field.offset);
   return offset != null ? { className:String(top.className), field } : null;
 }
+/** The reason behind a memory location that has no ranked reason of its own. */
+function locationProof(top) {
+  const rows = (Array.isArray(top?.evidence) ? top.evidence : []).filter(row => row?.lr > 1);
+  const best = rows.sort((a, b) => Number(!!b.id) - Number(!!a.id) || b.lr - a.lr)[0];
+  return best ? proofText(best) : '';
+}
+
+// REG-FORM-ONLY: the headline x0 + 0xA8 of 所持金 in battlecats was also the
+// headline of HP. Its evidence is that a value is read, added to and written;
+// none of it (`id`) identifies the goal, and the card did not say so.
+function onlyFormBehind(top) {
+  if (top?.fromSave) return false;
+  if (top?.reasons?.length) return formOnlyReasons(top.reasons);
+  return Array.isArray(top?.evidence) && top.evidence.length > 0 && !top.evidence.some(row => row?.id === true);
+}
+
 function fieldLabel(target) {
   return `${target.className}.${String(target.field.name || '').replace(/^_/, '') || '?'}`;
 }
@@ -524,11 +565,84 @@ function fieldLabel(target) {
 // REG-GOAL-LEAD-NOISE (tests/ui/investigation-candidate-presentation.test.mjs):
 // 40 members of one matching class can fill the sheet. Popularity and score
 // penalties add no evidence of purpose. Keep unfamiliar or mixed evidence visible.
+// REG-FORM-ONLY (tests/ui/investigation-candidate-presentation.test.mjs): 所持金
+// in battlecats listed 40 rows, and 21 of them only said that a function adds to
+// some stored value. Nothing tied those to money, but they stood between rows
+// that quote a text of the question. How often or how large such a function is
+// adds no tie either.
+const NEUTRAL_REASONS = ['popular', 'size-penalty', 'vendor', 'numeric', 'store', 'compare'];
+const isFormOnly = reason => reason?.code === 'value-form' && !reason.detail?.text;
+function formOnlyReasons(reasons) {
+  return Array.isArray(reasons) && reasons.some(isFormOnly)
+    && reasons.every(reason => isFormOnly(reason) || NEUTRAL_REASONS.includes(typeof reason === 'string' ? reason : reason?.code));
+}
+
+// How far the recorded evidence ties a function to the question. This words the
+// kind of evidence; it is not a verdict and does not change the order.
+const TIES = {
+  strong:['強い手がかり', 'Strong clue'],
+  some:['手がかりあり', 'Clue'],
+  weak:['弱い手がかり', 'Weak clue'],
+  form:['形だけ', 'Form only'],
+};
+const TIE_OF = {
+  countdown:'strong',
+  'string-ref':'some', 'name-match':'some', 'class-owner':'some', 'state-key':'some', 'field-label':'some',
+  'callee-name':'some', 'caller-name':'some', 'crypto-const':'some',
+  'value-form':'weak', 'calls-match':'weak', 'called-by-match':'weak', 'increase-shape':'weak',
+  'virtual-update':'weak', 'partial-numeric':'weak', 'conditioned-state-check':'weak',
+};
+const TIE_ORDER = ['strong', 'some', 'weak'];
+function reasonTie(reason) {
+  const code = typeof reason === 'string' ? reason : reason?.code;
+  const d = reason?.detail ?? {};
+  if (code === 'state-key' && (d.writes || d.updates || d.serializer)) return 'strong';
+  if (code === 'field-label' && (d.keyed || d.delegated)) return d.delegated ? 'weak' : 'strong';
+  return Object.hasOwn(TIE_OF, code) ? TIE_OF[code] : null;
+}
+function tieOf(candidate) {
+  if (candidate.contradictions?.length) return { kind:'weak', label:pick('矛盾する証拠あり', 'Conflicting evidence') };
+  if (candidate.verdict && candidate.verdict !== VERDICT.NONE && candidate.verdict !== VERDICT.AMBIGUOUS) {
+    return { kind:'strong', label:verdictLabel(candidate.verdict) };
+  }
+  if (formOnlyReasons(candidate.reasons)) return { kind:'form', label:pick(...TIES.form) };
+  const kinds = (Array.isArray(candidate.reasons) ? candidate.reasons : []).map(reasonTie);
+  const kind = TIE_ORDER.find(k => kinds.includes(k));
+  return kind ? { kind, label:pick(...TIES[kind]) } : null;
+}
+
+/* The quoted text is what differs between two rows, so it stands out. */
+function appendQuoted(host, value) {
+  for (const part of value.split(/(「[^」]*」|"[^"]*"|“[^”]*”)/)) {
+    if (part) host.append(/^[「"“]/.test(part) ? el('b', 'cand-quote', part) : part);
+  }
+}
+
+/** One candidate: name, then the strongest reason and how far it goes, then
+ * the address and the rest. */
+function candidateRow({ rank, tag, name, tie, why, meta, onTap }) {
+  const row = tapRow('', { mono:true, right:'›', onTap });
+  row.classList.add('cand');
+  const main = row.children[0], title = main.children[0];
+  if (rank) title.append(el('span', 'cand-rank', rank), ' ');
+  if (tag) title.append(el('span', 'cand-tag', tag), ' ');
+  title.append(name);
+  if (why || tie) {
+    const line = el('div', 'cand-why');
+    if (tie) line.append(el('span', `cand-tie is-${tie.kind}`, tie.label), ' ');
+    appendQuoted(line, why);
+    main.append(line);
+  }
+  if (meta) main.append(el('div', 'sub cand-meta', meta));
+  return row;
+}
+
 function candidateGroup(candidate, explicitLabel) {
   if (candidate.contradictions?.length || candidate.evidenceIds?.length
       || (candidate.verdict && candidate.verdict !== VERDICT.NONE && candidate.verdict !== VERDICT.AMBIGUOUS)) return 'main';
   if (candidate.structuralOnly) return 'structure';
   if (!Array.isArray(candidate.reasons)) return 'main';
+  if (formOnlyReasons(candidate.reasons)) return 'form';
   const codes = candidate.reasons.map(reason => typeof reason === 'string' ? reason : reason?.code);
   // REG-GOAL-CALLEES (investigation-candidate-presentation.test.mjs):
   // keep call neighbours searchable without ranking every helper of main
@@ -558,17 +672,35 @@ function staticEvidence(candidates, top) {
     || codes.has('called-by-match') || codes.has('fn-caller-match');
   const references = candidates.some(row => Array.isArray(row.strings) && row.strings.length)
     || codes.has('string-ref') || codes.has('fn-string-ref') || codes.has('fn-string-exclusive');
-  const access = codes.has('access-proven') || codes.has('access-verified') || !!top?.fromSave;
+  const access = codes.has('access-proven') || codes.has('access-verified') || !!top?.fromSave || !!top?.masked;
   const status = found => found ? pick('あり', 'found') : pick('未確認', 'unknown');
   return pick(`結果全体の静的な証拠 · 呼び出し元 ${status(callers)} · 文字列参照 ${status(references)} · フィールドアクセス ${status(access)}`,
     `Static evidence across results · Callers ${status(callers)} · String references ${status(references)} · Field access ${status(access)}`);
+}
+
+// REG-MEMBER-GROWS (tests/member-masked-value.test.mjs): the function that adds
+// to an encrypted value is not where the value grows. Its callers are, and one
+// of them runs every frame without any text.
+function maskedValue({ offset, key, size, reversed, callers }, open) {
+  const rows = list(), at = (value, bit) => '+0x' + value.toString(16).toUpperCase()
+    + (reversed & bit ? pick(`（${size}バイトを逆順に並べる）`, ` (its ${size} bytes in reverse order)`) : '');
+  for (const { addr, site, adds, subtracts } of callers.slice(0, 8)) {
+    const where = adds === subtracts ? pick('変える場所 ', 'Changed at ') : adds ? pick('増やす場所 ', 'Raised at ') : pick('減らす場所 ', 'Lowered at ');
+    rows.append(tapRow(where + safeAddrHex(site), {
+      sub:pick('関数 ', 'Function ') + safeAddrHex(addr), right:'›', onTap:() => open(addr),
+    }));
+  }
+  const more = callers.length - 8;
+  return [el('div', 'hint', pick(`暗号化された値: ${at(offset, 1)} と ${at(key, 2)}を XOR すると元の数値になる（どの数値かは推定）`,
+    `Encrypted value: ${at(offset, 1)} XOR ${at(key, 2)} gives the number (which one is inferred)`)),
+  ...(callers.length ? [el('div', 'hint', pick('増減の向きは、呼び出し元が渡す量からの推定です。', 'Whether it rises or falls is inferred from the amount each caller passes.')), rows] : []), ...(more > 0 ? [el('div', 'hint', pick(`ほかに ${more} か所`, `${more} more`))] : [])];
 }
 
 // REG-LEAD-PREVIEW (tests/ui/investigation-candidate-presentation.test.mjs):
 // A sheet with only weak matches used to show no functions. Preview one per
 // kind without giving it a rank or changing the underlying evidence.
 function appendCandidateList(host, app, candidates, open, { showStructure = false, explicitLabel = false, ranked = null, answer = null, lead = null } = {}) {
-  const groups = { main:[], names:[], structure:[], references:[], callees:[] };
+  const groups = { main:[], names:[], structure:[], references:[], callees:[], form:[] };
   // REG-HEADLINE-FIRST (tests/ui/investigation-candidate-presentation.test.mjs):
   // the headline is chosen after reading instructions, the list by score before
   // that. For ガチャ in TsumTsum the headline was sub_100981140 while row #1 was
@@ -589,24 +721,38 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     const matches = answer && address === answer.address && !candidate.structuralOnly;
     const group = matches ? 'main' : candidateGroup(candidate, explicitLabel);
     const rank = groups.main.length + 1;
+    const leads = isLead(candidate);
     const tag = matches ? verdictLabel(answer.verdict)
       : candidate.structuralOnly ? pick('構造候補', 'Structural lead')
-      : group !== 'main' ? pick('未確認', 'Unverified') : rank <= 3 ? `#${rank}` : '';
+      : group !== 'main' ? pick('未確認', 'Unverified') : '';
     const symbol = address == null ? null : app.symbols?.nameAt?.(address);
     const name = matches ? answer.title : prettyName(symbol) || functionLabel(app, candidate.addr);
-    const reasons = formatCandidateReasons(candidate.reasons, 2).join(' · ');
+    // What ties the function to the question comes before what it does.
+    const listed = Array.isArray(candidate.reasons) ? candidate.reasons : [];
+    const linked = listed.filter(reason => !isFormOnly(reason) && !NEUTRAL_REASONS.includes(reason?.code ?? reason));
+    // The reason in front is the one that the word before it rates.
+    const best = TIE_ORDER.map(kind => linked.filter(reason => reasonTie(reason) === kind)).find(rows => rows.length);
+    const why = formatCandidateReasons(best ?? (linked.length ? linked : listed), 1)[0] ?? '';
+    const more = [...formatCandidateReasons(linked, 2), ...formatCandidateReasons(listed, 2)].find(text => text !== why) ?? '';
     const hint = candidate.bodyHint === 'numeric-store'
       ? pick('計算と書き込みを観測（範囲は推定）', 'Arithmetic and writes in an estimated range') : '';
-    const leads = isLead(candidate);
-    const same = !leads ? '' : lead.location ? pick('上のメモリ位置を使う関数', 'Uses the memory location above') : pick('上の答えと同じ関数', 'Same function as the answer above');
-    const sub = [safeAddrHex(candidate.addr), same, reasons, hint].filter(Boolean).join(' · ');
+    const same = !leads ? ''
+      : lead.location
+        ? lead.confirmed ? pick('上のメモリ位置を使う関数', 'Uses the memory location above')
+          : pick('上のメモリ位置候補に関連する関数', 'Associated with the candidate location above')
+        : lead.confirmed ? pick('上の答えと同じ関数', 'Same function as the answer above')
+          : pick('上の候補と同じ関数', 'Same function as the candidate above');
+    const meta = [safeAddrHex(candidate.addr), same, more, hint].filter(Boolean).join(' · ');
+    const row = shared => candidateRow({
+      rank:(tag && !matches) || shared ? '' : `#${rank}`, tag:shared ? '' : tag, name, why:shared ? '' : why, meta,
+      tie:shared || candidate.structuralOnly ? null : tieOf(candidate),
+      onTap:() => open(candidate.addr, candidate, 'pseudocode'),
+    });
     const entry = {
-      preview: !!hint || (candidate.structuralOnly && !!reasons),
-      text: [name, symbol, sub].join(' ').normalize('NFC').toLowerCase(),
-      row: () => tapRow(tag ? `${tag} ${name}` : name, {
-        mono: true,
-        sub, right:'›', onTap:() => open(candidate.addr, candidate, 'pseudocode'),
-      }),
+      why,
+      preview: !!hint || (candidate.structuralOnly && !!why),
+      text: [name, symbol, why, meta].join(' ').normalize('NFC').toLowerCase(),
+      row,
     };
     if (leads) leadEntry = entry;
     groups[group].push(entry);
@@ -619,6 +765,16 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
   const rows = items => {
     const result = list();
     result.append(...items.map(item => item.row()));
+    return result;
+  };
+  // REG-FORM-ONLY: 17 of the 27 rows of HP in battlecats had the same sentence.
+  // It is the heading of its rows, which then differ by name and address.
+  const rowsByReason = items => {
+    const result = list(), same = new Map();
+    for (const item of items) same.set(item.why, [...(same.get(item.why) ?? []), item]);
+    for (const [why, group] of same) {
+      result.append(el('li', 'grp', `${why} (${group.length})`), ...group.map(item => item.row(true)));
+    }
     return result;
   };
   const original = el('div');
@@ -637,6 +793,7 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
   // REG-GOAL-COUNTS: 40 ranked names yield one preview and 39 folded
   // rows. The pre-cutoff total is for all groups, excluding extra leads.
   const count = el('div', 'hint inv-candidate-count');
+  const notes = [];
   const folded = new Map();
   const totals = [];
   if (ranked && Number.isSafeInteger(ranked.total) && ranked.total >= 0) {
@@ -652,28 +809,44 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     }
     if (ranked.notes?.includes('query-terms-capped')) totals.push(pick('長い質問のため主な語だけで検索', 'Only the main words of this long question were used'));
     const stored = storedValueNote(ranked.notes, ranked.coverageGaps?.storedValues);
-    if (stored) totals.push(stored);
+    if (stored) notes.push([storedValueNote(ranked.notes), stored]);
   }
   let filtered = null;
   const updateCount = () => {
     let shown = visible.length;
     for (const [details, size] of folded) if (details.open) shown += size;
     shown = filtered ?? shown;
-    count.textContent = [pick(`${shown} 件表示 / 一覧 ${entries.length} 件`, `${shown} shown / ${entries.length} listed`), ...totals].join(' · ');
+    const rest = filtered == null ? entries.length - shown : 0;
+    count.textContent = [pick(`${shown} 件表示 / 一覧 ${entries.length} 件`, `${shown} shown / ${entries.length} listed`),
+      ...(rest > 0 ? [pick(`残り ${rest} 件は一覧の下に折りたたみ`, `${rest} folded below the list`)] : []), ...totals].join(' · ');
   };
   if (visible.length) original.append(rows(visible));
+  // REG-HEADLINE-RANK (tests/ui/investigation-candidate-presentation.test.mjs):
+  // for HP in battlecats the card named sub_100062184 and #1 was sub_1002215B4.
+  if (leadEntry && groups.main.length) {
+    original.prepend(el('div', 'hint cand-order', pick('先頭は上の候補の関数です。#1 からは、手がかりの点数の順に並べた別の関数です。',
+      'First comes the function of the candidate above. From #1 on are other functions, by the score of their clues.')));
+  }
   for (const [items, label] of [
     [groups.names, pick('名前の一致', 'Name matches')],
     [groups.references, pick('文字列の参照のみ', 'Text references only')],
     [groups.structure, pick('構造からの候補', 'Structural leads')],
     [groups.callees, pick('候補から呼ばれる関数', 'Called by a match')],
+    [groups.form, pick('手がかりが形だけの候補', 'Matched by form only')],
   ]) {
     if (!items.length) continue;
     const more = el('details', 'auto-secondary');
     const summary = el('summary');
     summary.append(el('span', null, `${label} (${items.length})`));
     if (items === groups.names && namePreview.length) summary.append(pick(' ＋ 上に1件', ' + 1 above'));
-    more.append(summary, rows(items));
+    more.append(summary);
+    if (items === groups.form) {
+      more.append(para(pick('値を書き換える形をしているだけで、質問との結び付きは見つかっていません。',
+        'These only have the form of code that changes a value. Nothing found ties them to the question.'), 'sub'));
+      // The only rows there are must not wait behind a heading.
+      if (!visible.length) more.open = true;
+    }
+    more.append(items === groups.form ? rowsByReason(items) : rows(items));
     folded.set(more, items.length);
     more.addEventListener('toggle', updateCount);
     original.append(more);
@@ -681,6 +854,12 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
   if (ranked) {
     updateCount();
     host.append(count);
+    for (const [short, full] of notes) {
+      if (short === full) { host.append(el('div', 'hint cand-note', full)); continue; }
+      const details = el('details', 'cand-note');
+      details.append(el('summary', null, short), el('div', 'hint', full));
+      host.append(details);
+    }
   }
   if (entries.length <= 8 && !groups.callees.length) {
     host.append(original);
@@ -777,9 +956,7 @@ export function showCandidates(app, goal, previousCount = null) {
   app.lastGoal = goal;
   notifyMission();
   void app.persistAnalysisSession?.(['lastGoal']);
-  const initialGen = app?.backend?.gen;
-  const initialFile = app?.store?.get?.('fileInfo');
-  const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile;
+  const { initialGen, isCurrentBinary } = capturePanelBinary(app);
   const controller = new AbortController();
   const sheet = new Sheet(goalLabel(goal), { onClose:() => controller.abort('candidate-sheet-closed') });
   const progress = progressView(sheet.body, () => { controller.abort('user-cancelled'); sheet.close(); });
@@ -789,6 +966,11 @@ export function showCandidates(app, goal, previousCount = null) {
     showCandidates(app, goal, count);
   });
 
+  // REG-ASK-WHILE-INDEXING (tests/ui/investigation-candidate-presentation.test.mjs):
+  // a question asked right after opening YWP ran for 90 s and ended in "the
+  // analysis changed, try again", because the function index had been published
+  // meanwhile. The file is the same, so ask again here instead of the reader.
+  let reruns = 0;
   const run = () => investigationServiceFor(app).investigate(goal, {
     signal:controller.signal,
     onProgress:(value) => { if (isCurrentBinary()) progress.update(value); },
@@ -830,7 +1012,7 @@ export function showCandidates(app, goal, previousCount = null) {
         setAt: Date.now(),
       };
       notifyMission();
-      openFunction(app, sheet, targetAddr, tab);
+      openFunction(app, sheet, targetAddr, tab, isCurrentBinary);
     };
     const resolveAnswer = (answerPin) => {
       const top = answerPin?.top;
@@ -859,16 +1041,28 @@ export function showCandidates(app, goal, previousCount = null) {
     }
     if (hasAnswer) {
       const answer = el('section', 'answer-summary');
+      // REG-CANDIDATE-CONFIDENCE (tests/ux-a5-cancel-classtree-pinpoint.test.mjs):
+      // A likely or ambiguous match is an investigation lead, not a finding.
+      const confirmed = shown.verdict === VERDICT.CONFIRMED;
       answer.append(el('h3', null, answerField
-        ? pick('見つかったフィールド', 'Field result')
-        : isLocation ? pick('見つかったメモリ位置', 'Memory location result')
-        : shown.verdict === VERDICT.AMBIGUOUS ? pick('関数の候補', 'Function candidate')
-        : pick('最も強い答え', 'Strongest answer')));
+        ? confirmed ? pick('見つかったフィールド', 'Field result') : pick('フィールドの候補', 'Field candidate')
+        : isLocation
+          ? confirmed ? pick('見つかったメモリ位置', 'Memory location result') : pick('メモリ位置の候補', 'Memory location candidate')
+          : confirmed ? pick('最も強い答え', 'Strongest answer') : pick('関数の候補', 'Function candidate')));
       const { title, addrText, strongestReason } = strongest;
       const headingText = addrText && !title.includes(addrText) ? `${title} (${addrText})` : title;
       answer.append(el('div', 'fn-name', headingText));
-      const hintParts = [verdictLabel(shown.verdict), strongestReason].filter(Boolean);
+      const hintParts = [verdictLabel(shown.verdict), strongestReason || locationProof(top)].filter(Boolean);
       answer.append(el('div', 'hint', hintParts.join(' · ')));
+      if (!confirmed && !answerField && onlyFormBehind(top)) {
+        answer.append(el('div', 'hint cand-caution', pick('質問との結び付きは見つかっていません。値の扱い方の形だけで選んだ候補です。',
+          'Nothing found ties this to the question. It was chosen only by how it handles a value.')));
+      }
+      // The list ranks functions, so a field is never its first row.
+      if (answerField && functionCandidates.length) {
+        answer.append(el('div', 'hint', pick('下の一覧は関数の候補です。このフィールドとは別に並べているので、#1 と一致するとは限りません。',
+          'The list below ranks functions apart from this field, so its #1 need not be about the field.')));
+      }
       if (answerField) {
         const fieldRow = list();
         fieldRow.append(tapRow(pick('このフィールドを使う場所', 'Where this field is used'), {
@@ -883,25 +1077,33 @@ export function showCandidates(app, goal, previousCount = null) {
         if (writeAddress != null) {
           answer.append(el('div', 'hint', pick('書き込む命令: ', 'Writing instruction: ') + safeAddrHex(writeAddress)));
         }
+        // REG-MEMBER-MASKED: a call that gets the value stored is a place to read, not one to patch.
+        const storeCall = navigableAddress(site?.storeCall) ?? null;
+        if (storeCall != null) {
+          answer.append(el('div', 'hint', pick('保存する処理を呼ぶ命令: ', 'Calls the code that stores it: ') + safeAddrHex(storeCall)));
+        }
         if (isLocation) {
           answer.append(el('div', 'hint', pick('アクセス関数: ', 'Access function: ') + functionLabel(app, jumpAddress) + ' (' + safeAddrHex(jumpAddress) + ')'));
         }
+        if (isLocation && top.masked) answer.append(...maskedValue(top.masked, addr => openCandidateFunction(addr, null, 'pseudocode')));
         const quick = el('div', 'inv-actions-row');
         const pseudoBtn = el('button', 'btn sm', pick('疑似C', 'Pseudo-C'));
         pseudoBtn.type = 'button';
         pseudoBtn.addEventListener('click', () => openCandidateFunction(jumpAddress, null, 'pseudocode'));
         const asmBtn = el('button', 'btn sm', pick('アセンブリ', 'Assembly'));
         asmBtn.type = 'button';
-        asmBtn.addEventListener('click', () => openAddress(app, sheet, writeAddress ?? jumpAddress));
+        asmBtn.addEventListener('click', () => openAddress(app, sheet, writeAddress ?? storeCall ?? jumpAddress, isCurrentBinary));
         const patchBtn = el('button', 'btn sm', pick('パッチ', 'Patch'));
         patchBtn.type = 'button';
         patchBtn.addEventListener('click', () => {
-          sheet.close();
           const target = BigInt(writeAddress ?? jumpAddress);
-          app.goToAddress?.(target, { announce:true });
+          openAddress(app, sheet, target, isCurrentBinary);
           showPatchEditor(app, target);
         });
-        quick.append(pseudoBtn, asmBtn, patchBtn);
+        const callsBtn = el('button', 'btn sm', pick('呼び出し', 'Calls'));
+        callsBtn.type = 'button';
+        callsBtn.addEventListener('click', () => openCandidateFunction(jumpAddress, null, 'calls'));
+        quick.append(pseudoBtn, asmBtn, patchBtn, callsBtn);
         answer.append(quick);
       }
       if (shown !== pin) {
@@ -950,12 +1152,19 @@ export function showCandidates(app, goal, previousCount = null) {
     host.append(el('div', 'sec-title', pick('関数候補一覧', 'Ranked function candidates')));
     appendCandidateList(host, app, functionCandidates, openCandidateFunction, {
       explicitLabel:!!goal.literalLabel, ranked:result.ranked,
-      lead:jumpAddress != null ? {address:jumpAddress, location:isLocation, reasons:Array.isArray(top.reasons) ? top.reasons : []} : null,
+      lead:jumpAddress != null ? {
+        address:jumpAddress, location:isLocation, confirmed:shown.verdict === VERDICT.CONFIRMED,
+        reasons:Array.isArray(top.reasons) ? top.reasons : [],
+      } : null,
       answer:strongest && directAddress != null && !isLocation && !answerField
         && shown.kind !== 'field' && top.kind !== 'field'
         ? {address:directAddress, verdict:shown.verdict, title:strongest.title} : null,
     });
   }).catch((error) => {
+    if (error?.stale && reruns < 2 && !controller.signal.aborted && sheet.root.isConnected && isCurrentBinary()) {
+      reruns++;
+      return run();
+    }
     progress.done();
     actions.failed(error);
   });
@@ -966,9 +1175,7 @@ export function showCandidates(app, goal, previousCount = null) {
 export function showOverview(app, options = {}, previousCount = null) {
   const { onReport, onPartialClose } = options;
   if (!app.store.get('fileInfo')) { toast(pick('先にファイルを開いてください。', 'Open a file first.')); return null; }
-  const initialGen = app?.backend?.gen;
-  const initialFile = app?.store?.get?.('fileInfo');
-  const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile;
+  const { isCurrentBinary } = capturePanelBinary(app);
   const controller = new AbortController();
   let partialReport = null;
   const sheet = new Sheet(pick('このアプリを解析しています…', 'Analysing application…'), {

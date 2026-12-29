@@ -72,6 +72,18 @@ function effectiveMaxReadLength(requested, parentLimit = null) {
   return Math.min(requested, parentLimit);
 }
 
+function validateSourceRange(size, offset, length, limit) {
+  const o = nonNegativeBigInt(offset, 'read offset');
+  const n64 = nonNegativeBigInt(length, 'read length');
+  if (limit != null && n64 > BigInt(limit)) {
+    throw new ByteSourceLimitError(`read length ${n64} exceeds the ${limit}-byte limit`);
+  }
+  if (o > size || n64 > size - o) {
+    throw new ByteSourceRangeError('read outside source', { offset: o, length: n64, size });
+  }
+  return { offset: o, length: safeNumber(n64, 'read length') };
+}
+
 export class ByteSource {
   constructor(size, { maxReadLength = DEFAULT_MAX_READ_LENGTH } = {}) {
     this.size = nonNegativeBigInt(size, 'source size');
@@ -82,15 +94,7 @@ export class ByteSource {
   }
 
   validateRange(offset, length) {
-    const o = nonNegativeBigInt(offset, 'read offset');
-    const n64 = nonNegativeBigInt(length, 'read length');
-    if (n64 > BigInt(this.maxReadLength)) {
-      throw new ByteSourceLimitError(`read length ${n64} exceeds the ${this.maxReadLength}-byte limit`);
-    }
-    if (o > this.size || n64 > this.size - o) {
-      throw new ByteSourceRangeError('read outside source', { offset: o, length: n64, size: this.size });
-    }
-    return { offset: o, length: Number(n64) };
+    return validateSourceRange(this.size, offset, length, this.maxReadLength);
   }
 
   async read(_offset, _length, _options = {}) {
@@ -201,6 +205,27 @@ export function asByteSource(input, options = {}) {
     return new DelegatingByteSource(input, options);
   }
   throw new TypeError('Expected bytes, Blob/File, or an object with size and async read(offset, length)');
+}
+
+// #5896, #6129 and REG-ELF-PREFETCH-READS (tests/performance/large-file-stability.test.mjs).
+// A table may span thousands of pages. Copy each directly into the result so
+// assembling the last page never requires retaining all previous inputs.
+export async function readBoundedRange(source, offset, length, signal, limit = source.maxReadLength) {
+  limit = effectiveMaxReadLength(limit, source.maxReadLength);
+  if (length <= limit) {
+    return source.readExactly(offset, length, { signal });
+  }
+  // REG-SPLIT-RANGE (tests/performance/large-file-stability.test.mjs):
+  // A 2.5-byte span on a two-byte source used to read a page before failing.
+  // Check the whole span and normalize numeric offsets before allocation.
+  const span = validateSourceRange(source.size, offset, length, null);
+  throwIfAborted(signal);
+  const out = new Uint8Array(span.length);
+  for (let done = 0; done < span.length; done += limit) {
+    const take = Math.min(limit, span.length - done);
+    out.set(await source.readExactly(span.offset + BigInt(done), take, { signal }), done);
+  }
+  return out;
 }
 
 export async function readExactly(source, offset, length, options = {}) {

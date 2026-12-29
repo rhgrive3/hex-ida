@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { bvSort, boolSort, BV_BINARY_OP, BV_COMPARE_OP, BOOL_CONNECTIVE_OP } from '../../../js/symbolic/expr/kinds.js';
+import { bvSort, boolSort, EXPR_KIND, BV_BINARY_OP, BV_COMPARE_OP, BOOL_CONNECTIVE_OP } from '../../../js/symbolic/expr/kinds.js';
 import {
   createBv,
   createBool,
@@ -13,7 +13,8 @@ import {
   createUnary,
 } from '../../../js/symbolic/expr/factory.js';
 import { evaluateExpr, EVAL_STATUS } from '../../../js/symbolic/expr/evaluate.js';
-import { ExhaustiveBvBackend } from '../../../js/symbolic/solver/exhaustive-backend.js';
+import { analyzeSolverExpressions } from '../../../js/symbolic/solver/query-analysis.js';
+import { collectSymbols, ExhaustiveBvBackend } from '../../../js/symbolic/solver/exhaustive-backend.js';
 import { SOLVER_STATUS } from '../../../js/symbolic/solver/result.js';
 import { CLAIM_KIND, VERIFICATION_QUERY_KIND, createVerificationQuery } from '../../../js/symbolic/verify/query.js';
 import { validateSatModel } from '../../../js/symbolic/verify/validate-model.js';
@@ -291,4 +292,24 @@ test('deterministic 1-8 bit evaluator/real-solver/exhaustive differential corpus
   } finally {
     await session.dispose();
   }
+});
+
+test('shared query snapshots preserve aliasing without reading accessors', async () => {
+  const { snapshotCanonicalQuery } = await import('../../../js/symbolic/solver/query-snapshot.js');
+  const metadata = Object.assign(Object.create(null), { label: 'before' });
+  const query = { metadata, constraints: [metadata] };
+  const snapshot = snapshotCanonicalQuery(query, 16);
+  metadata.label = 'after';
+  assert.equal(snapshot.metadata.label, 'before');
+  assert.equal(snapshot.constraints[0], snapshot.metadata);
+  assert.equal(Object.getPrototypeOf(snapshot.metadata), null);
+  let reads = 0;
+  assert.throws(() => snapshotCanonicalQuery({ get metadata() { reads++; return {}; } }, 16), /accessor-data/);
+  assert.equal(reads, 0);
+});
+
+test('shared validation preserves each collector’s empty connective diagnostic', () => {
+  const malformed = { kind: EXPR_KIND.CONNECTIVE, sort: boolSort(), op: BOOL_CONNECTIVE_OP.AND, args: [] };
+  assert.equal(collectSymbols([malformed]).unsupportedReason, 'invalid-connective-arity');
+  assert.equal(analyzeSolverExpressions([malformed]).unsupportedReason, 'invalid-connective-expression');
 });

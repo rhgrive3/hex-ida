@@ -27,7 +27,10 @@ static bool is_simple_single_stmt(LayoutCtx& ctx, const Rec& r) {
   if (r.kind == HEX_LAYOUT_KIND_DECL) return false;
   DeclInfo info;
   if (parse_local_decl(ctx, r, info)) return false;
-  return c.p[c.n - 1] == ';';
+  // REG-LAYOUT-MULTI (tests/ida-supremacy-expr-names.test.mjs): dropping
+  // braces around "v1 = 1; return 42;" makes the return unconditional.
+  // As in ida-layout.js, keep braces if any earlier semicolon is present.
+  return c.p[c.n - 1] == ';' && !str_contains_char({c.p, c.n - 1}, ';');
 }
 
 static int32_t find_matching_brace(const AVec<Rec>& recs, uint32_t open_idx) {

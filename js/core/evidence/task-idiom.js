@@ -4,10 +4,9 @@
  * order and unresolved proof obligations always remain available.
  */
 import {snapshotContractData,recordFields,exactString,exactEnum,contractFail} from '../identity/structured.js';
-import {deepFreeze,stableDigest,stableStringify,lossyTypeWitness} from '../identity/index.js';
+import { deepFreeze, stableDigest, lossyTypeWitness, typedValueKey as typed } from '../identity/index.js';
 import {checkBitvectorViewRelation} from './bv-view-proof.js';
 import {checkNativeTransformRelation,explainNativeTransformProjection} from './native-transform.js';
-const typed=v=>stableStringify([v,lossyTypeWitness(v)]);
 const TASK_VIEWS=new WeakSet();
 export function assertIssuedTaskIdiomView(v){if(!TASK_VIEWS.has(v))contractFail('issued-task-view-required');return v;}
 export const TASK_IDIOM_SCHEMA='scpa-mask-condition-idiom/v1';

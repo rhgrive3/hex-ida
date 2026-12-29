@@ -417,8 +417,31 @@ async function explorerSizes(page) {
     const cells = await rows.first().evaluate(row => [...row.querySelectorAll('.ui-list-row-title, .ui-list-row-subtitle, .nt-size')]
       .map(n => getComputedStyle(n).whiteSpace === 'nowrap' && n.clientHeight > 0 && n.scrollHeight <= n.clientHeight + 1));
     assert.deepEqual(cells, [true,true,true]);
+    for (const width of [320, 390]) {
+      await page.setViewportSize({width, height:844});
+      await settle(page);
+      const fits = await rows.first().evaluate(row => {
+        const rect = s => row.querySelector(s).getBoundingClientRect();
+        const size = rect('.nt-size'), open = rect('.ui-row-pseudocode'), star = rect('.ui-row-star');
+        return size.right <= open.left && open.right <= star.left && star.right <= row.getBoundingClientRect().right;
+      });
+      assert.ok(fits, 'size, Pseudo-C and bookmark must have separate hit areas at ' + width);
+    }
     assert.ok(await rows.first().locator('.ui-row-pseudocode').isVisible());
     assert.equal(await rows.first().locator('.ui-list-row-meta').isVisible(), false);
+    await rows.first().locator('.ui-row-pseudocode').click();
+    await page.locator('.nt-inspector .nt-ins-action:visible').first().waitFor();
+    const clearance = await page.evaluate(async () => {
+      const {store} = window.__app, before = store.get('deltaRestored');
+      try {
+        store.set({deltaRestored:{deltaKey:'narrow-pseudocode-notice', savedCount:5, updatedAt:42}});
+        await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+        const strip = document.querySelector('.ui-delta-strip').getBoundingClientRect();
+        const ins = document.querySelector('.nt-inspector').getBoundingClientRect();
+        return strip.height > 0 && ins.height > 0 && ins.bottom <= strip.top + 0.5;
+      } finally { store.set({deltaRestored:before}); }
+    });
+    assert.ok(clearance, 'restore notice must not occlude any part of function actions');
     await page.setViewportSize(viewport);
     await settle(page);
   }
@@ -470,6 +493,11 @@ async function toastClearance(page, main) {
     const stripRect = strip.getBoundingClientRect();
     const focusRetained = document.activeElement === dismiss;
     const dismissRect = dismiss.getBoundingClientRect();
+    // #10247: at the first tablet width with all four actions, preserve the
+    // touch targets without wrapping the dismiss button over the code.
+    const tabletActions = innerWidth === 820 ? [...strip.querySelectorAll('button')]
+      .map(button => button.getBoundingClientRect())
+      .map(rect => ({top:rect.top, width:rect.width, height:rect.height})) : null;
     const dismissHit = document.elementFromPoint((dismissRect.left + dismissRect.right) / 2,
       (dismissRect.top + dismissRect.bottom) / 2);
     // REG-RESTORE-NOTICE-ACTIONS: the notice must not cover the row's buttons.
@@ -486,6 +514,7 @@ async function toastClearance(page, main) {
     store.set({ deltaRestored: beforeRestore });
     if (hud) hud.hidden = wasHidden;
     return {
+      tabletActions,
       stripVisible: stripRect.width > 0 && stripRect.height > 0,
       stripDismissUsable: dismissHit === dismiss || dismiss.contains(dismissHit),
       focusRetained,
@@ -505,7 +534,78 @@ async function toastClearance(page, main) {
   assert.ok(metrics.stripVisible && metrics.stripDismissUsable && metrics.focusRetained, JSON.stringify(metrics));
   assert.equal(metrics.noticesOverlap, false, JSON.stringify(metrics));
   assert.equal(metrics.actionsCovered, 0, JSON.stringify(metrics));
+  if (metrics.tabletActions) {
+    assert.equal(metrics.tabletActions.length, 4);
+    for (const rect of metrics.tabletActions) {
+      assert.ok(rect.width >= 44 && rect.height >= 44, JSON.stringify(metrics));
+      assert.ok(Math.abs(rect.top - metrics.tabletActions[0].top) < 1, JSON.stringify(metrics));
+    }
+  }
   assert.ok(metrics.aloneMovedToCenter && metrics.stripInDock, JSON.stringify(metrics));
+}
+
+// REG-NARROW-TOOLS: exercise the shipped cascade, overlay stack and keyboard
+// routing. Examples are selected only; their code is never run.
+async function narrowToolSheets(page, main) {
+  await page.evaluate(async () => {
+    (await import('/js/i18n.js')).setLang('en');
+    (await import('/js/tools-base.js')).showScript(window.__app);
+  });
+  await page.getByRole('button', { name:'Examples', exact:true }).click();
+  const current = page.locator('.sheet:not(.parked)');
+  assert.equal(await current.locator('.sheet-title').textContent(), 'Examples');
+  const sample = current.getByRole('button', {name:/Search functions by name/});
+  assert.ok(await sample.isVisible());
+  await page.keyboard.press('Escape');
+  assert.equal(await current.locator('.sheet-title').textContent(), 'Script');
+  await page.getByRole('button', { name:'Examples', exact:true }).click();
+  await sample.click();
+  assert.equal(await current.locator('.sheet-title').textContent(), 'Script');
+  assert.match(await current.locator('textarea').inputValue(), /const word = 'init'/);
+  assert.equal(await current.locator('.script-result').textContent(), '');
+  await page.evaluate(async () => {
+    (await import('/js/ui.js')).closeAllSheets();
+    const {showTypes} = await import('/js/tools-base.js');
+    await showTypes({store:{get:key=>key==='currentRegion'?{}:null},
+      analyzeFunctionAt:async()=>({model:{instructions:[]}}),
+      notes:{typeOf:(_a,k)=>k==='ret'?('CUSTOM_T'.repeat(12)+' *'):null}}, 1n);
+  });
+  await current.getByRole('button',{name:/CUSTOM_T/}).click();
+  const checked=page.getByRole('menuitemcheckbox',{checked:true,name:'CUSTOM_T'.repeat(12)+' *',exact:true});
+  await checked.waitFor();
+  const picker=await page.locator('.menu').boundingBox();
+  assert.ok(picker.x>=0 && picker.x+picker.width<=page.viewportSize().width,JSON.stringify(picker));
+  await page.keyboard.press('Escape');
+  assert.equal(await current.locator('.sheet-title').textContent(), 'Arguments, Return & Variables');
+  assert.equal(await page.locator('.menu').count(),0);
+  await page.evaluate(async () => {
+    (await import('/js/ui.js')).closeAllSheets();
+    (await import('/js/ui/panels/search.js')).showSearch(window.__app,{kind:'hex'});
+  });
+  const bounds=await current.locator('.search-kind-controls .chips button').evaluateAll(bs=>bs.map(b=>{
+    const rect=b.getBoundingClientRect(),host=b.closest('.sheet-body').getBoundingClientRect();
+    return {x:rect.x,right:rect.right,y:rect.y,bottom:rect.bottom,hostX:host.x,hostRight:host.right};
+  }));
+  assert.equal(bounds.length,6);
+  for(const r of bounds) assert.ok(r.x>=r.hostX && r.right<=r.hostRight && r.bottom>r.y,JSON.stringify(r));
+  assert.ok(bounds[3].y>=bounds[0].bottom,'the last three modes occupy a second row');
+  await page.evaluate(async a=>{
+    (await import('/js/ui.js')).closeAllSheets();
+    window.__hexUi.router.navigate('/function/'+a+'/flow');
+  },main);
+  const panel=page.locator('[data-screen="function"]');
+  const flowTab=panel.locator('[role="tab"][aria-selected="true"]');
+  await flowTab.focus();
+  const was=await page.evaluate(a=>window.__app.bookmarks.has(BigInt(a)),main);
+  await page.keyboard.press('b');
+  assert.equal(await page.evaluate(a=>window.__app.bookmarks.has(BigInt(a)),main),!was);
+  await page.keyboard.press('b');
+  assert.equal(await page.evaluate(a=>window.__app.bookmarks.has(BigInt(a)),main),was);
+  await page.evaluate(async a=>(await import('/js/tools-base.js')).showCfg(window.__app,BigInt(a)),main);
+  await current.getByRole('button',{name:'How to read this graph'}).click();
+  const red=current.locator('li').filter({hasText:'Red edge'});
+  assert.match(await red.innerText(),/Path when the condition is false/);
+  assert.doesNotMatch(await current.innerText(),/[ぁ-んァ-ン一-龯]/);
 }
 
 async function samplePage(browser, server, locale, width, height, check) {
@@ -535,6 +635,7 @@ async function samplePage(browser, server, locale, width, height, check) {
 const browser = await chromium.launch();
 const server = await serve();
 try {
+  await samplePage(browser, server, 'en', 360, 740, narrowToolSheets);
   for (const locale of ['ja-JP', 'en']) {
     for (const [width, height] of [[1440, 900], [820, 1180]]) {
       await samplePage(browser, server, locale, width, height, async (page, main) => {
@@ -591,9 +692,14 @@ try {
       window.__hexUi.assistant.close();
       window.__hexUi.router.navigate('/code/' + main);
     }, main);
+    // #10239 REG-IPAD-BUDGET (css/ux.css) uses 44px rows at 507px and
+    // 678px. Waiting for the former 24px size prevented the anchor checks
+    // below from running. Check both the rendered and virtual row height.
+    const narrowHeight = 44;
     const changeWidth = async (width, expectedHeight) => {
       await page.setViewportSize({width, height:494});
       await page.waitForFunction(h => window.__app.viewer.rowH === h, expectedHeight);
+      assert.equal(await page.locator('#viewport .row').first().evaluate(row => row.getBoundingClientRect().height), expectedHeight);
       await settle(page);
       await page.waitForFunction(() => window.__app._resizeTimer === null && !window.__app.viewer.frame);
     };
@@ -611,7 +717,7 @@ try {
         await settle(page);
         const before = await position();
         assert.equal(before[1], inset);
-        await changeWidth(narrow, 24);
+        await changeWidth(narrow, narrowHeight);
         assert.deepEqual(await position(), before);
         await changeWidth(wide, 22);
         assert.deepEqual(await position(), before);
@@ -623,7 +729,7 @@ try {
     // At row 46 this may also hit the genuine new-height canvas limit:
     // only that final physical clamp is allowed.
     await page.evaluate(() => window.__app.viewer.goToRow(46, 'top', 10));
-    await changeWidth(678, 24);
+    await changeWidth(678, narrowHeight);
     const [actualNearEnd, expectedNearEnd] = await page.evaluate(() => {
       const v = window.__app.viewer;
       return [v.vp.scrollTop, Math.min(46 * v.rowH + 10, v.vp.scrollHeight - v.vp.clientHeight)];
@@ -631,14 +737,20 @@ try {
     assert.equal(actualNearEnd, expectedNearEnd);
     await changeWidth(1366, 22);
 
-    // At the physical end the same logical top may not fit in the next
-    // viewport. Let the scroller clamp it, without changing selected VA.
-    await page.evaluate(() => {
+    // #10239: 44px touch rows fit fewer lines than 22px desktop rows.
+    // The wide view's last top row still fits on narrowing. In the reverse
+    // direction the last touch row must clamp at the desktop scroll limit.
+    const scrollToEnd = () => page.evaluate(() => {
       const v = window.__app.viewer;
       v.goToRow(v.totalRows - 1, 'top');
     });
+    await scrollToEnd();
+    const wideEnd = await position();
+    await changeWidth(678, narrowHeight);
+    assert.deepEqual(await position(), wideEnd);
+    await scrollToEnd();
     const selectedAtEnd = (await position())[2];
-    await changeWidth(678, 24);
+    await changeWidth(1366, 22);
     assert.equal(await page.evaluate(() => {
       const { vp } = window.__app.viewer;
       return Math.abs(vp.scrollHeight - vp.clientHeight - vp.scrollTop) <= 1;

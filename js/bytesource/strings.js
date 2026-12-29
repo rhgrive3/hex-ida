@@ -1,4 +1,8 @@
+import { chooseUtf16Encodings } from '../binary/string-encoding.js';
 import { asByteSource } from '../binary/source.js';
+import '../binary/string-scan-core.js';
+
+const { printableCodePoint, utf8AtPacked } = globalThis.HexStringScanCore;
 
 const TEXT_DECODERS = {
   utf8: new TextDecoder('utf-8', { ignoreBOM: true }),
@@ -28,33 +32,6 @@ const UTF16_LOW_CLASS = new Uint8Array(256);
 UTF16_LOW_CLASS[9] = 1;
 for (let c = 0x20; c <= 0x7e; c++) UTF16_LOW_CLASS[c] = 1;
 for (let c = 0xa0; c <= 0xff; c++) UTF16_LOW_CLASS[c] = 2;
-
-function printableCodePoint(cp) {
-  if (cp === 9) return true;
-  if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) return false;
-  if (cp >= 0xd800 && cp <= 0xdfff) return false;
-  return cp <= 0x10ffff;
-}
-
-function utf8AtPacked(bytes, p, end = bytes.length) {
-  const b0 = bytes[p];
-  if (b0 < 0x80) return (b0 << 3) | 1;
-  let n;
-  let min;
-  let cp;
-  if (b0 >= 0xc2 && b0 <= 0xdf) { n = 2; min = 0x80; cp = b0 & 0x1f; }
-  else if (b0 >= 0xe0 && b0 <= 0xef) { n = 3; min = 0x800; cp = b0 & 0x0f; }
-  else if (b0 >= 0xf0 && b0 <= 0xf4) { n = 4; min = 0x10000; cp = b0 & 0x07; }
-  else return -1;
-  if (p + n > end) return -1;
-  for (let i = 1; i < n; i++) {
-    const b = bytes[p + i];
-    if ((b & 0xc0) !== 0x80) return -1;
-    cp = (cp << 6) | (b & 0x3f);
-  }
-  if (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return -1;
-  return (cp << 3) | n;
-}
 
 function incompleteUtf8Prefix(bytes, p, end = bytes.length) {
   const b0 = bytes[p];
@@ -571,14 +548,6 @@ function scanUtf8(resolveAddr, bytes, nodeBuf, base, range, min, max, out, lastO
     p = chars >= max ? q : (q < len ? q + 1 : len);
   }
   return { unfinishedStart, capped: false, lastOffset: useNumKey && lastNum >= 0 ? BigInt(lastNum) : lastOffset };
-}
-
-function chooseUtf16Encodings(image, option) {
-  if (option === false) return [];
-  if (option === 'be' || option === 'utf16be' || option === 'utf-16be') return ['utf16be'];
-  if (option === 'le' || option === 'utf16le' || option === 'utf-16le') return ['utf16le'];
-  if (option === 'both') return ['utf16le', 'utf16be'];
-  return [image?.endian === 'big' ? 'utf16be' : 'utf16le'];
 }
 
 function recordUtf16Candidate(start, end, asciiCount, cands, spans, collectSpans, useNumKey, base, baseNum, rangeStartNum, rangeEndNum, range, lastNum, lastOffset, checkLimit, state) {

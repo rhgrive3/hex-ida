@@ -1,3 +1,4 @@
+import { mnemonicOf, effectOperands as operandList } from './operands.js';
 import {
   createBitVectorValue,
   createIntrinsicEffectSummary,
@@ -14,27 +15,6 @@ const PAUTH_STATE_BITS = 64;
 const PAUTH_STATE_ID = 'PAuthState';
 export const ARM64E_PACM_ENCODING_WORD = 0xd50324ff;
 export const ARM64E_PACM_EFFECTS_SEMANTIC_VERSION = '1';
-
-function mnemonicOf(decoded) {
-  const raw = typeof decoded?.mnemonic === 'string'
-    ? decoded.mnemonic
-    : typeof decoded?.opcode === 'string'
-      ? decoded.opcode
-      : null;
-  return raw ? raw.trim().toLowerCase() : '';
-}
-
-function splitOperands(text) {
-  return String(text || '').split(',').map((part) => part.trim()).filter(Boolean);
-}
-
-function operandList(decoded) {
-  if (Array.isArray(decoded?.operands) && decoded.operands.length > 0) return decoded.operands;
-  if (Array.isArray(decoded?.ops)) return decoded.ops;
-  if (Array.isArray(decoded?.operands)) return decoded.operands;
-  if (typeof decoded?.operands === 'string') return splitOperands(decoded.operands);
-  return splitOperands(decoded?.opStr ?? decoded?.op_str ?? decoded?.operandString ?? decoded?.args);
-}
 
 function immediateValue(operand) {
   const raw = operand && typeof operand === 'object' && !Array.isArray(operand)

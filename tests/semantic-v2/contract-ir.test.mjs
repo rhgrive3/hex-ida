@@ -99,4 +99,19 @@ assert.throws(()=>createSemanticIrFunction({...baseFunction(),schemaVersion:1}),
  const controller=new AbortController();controller.abort();assert.throws(()=>createSemanticIrFunction(baseFunction(),{signal:controller.signal}),/cancelled/);
 }
 assert.throws(()=>createSemanticIrFunction(baseFunction(),{budget:{maxNodes:1}}),/budget-exceeded-maxNodes/);
+
+// #10241 The IR re-exports the strict shared validators without changing errors.
+{
+  const shared = await import('../../js/core/validation.js');
+  const ir = await import('../../js/semantics/ir/common.js');
+  assert.equal(ir.nonEmpty, shared.nonEmpty);
+  assert.equal(ir.positiveInteger, shared.positiveInteger);
+  assert.equal(ir.nonEmpty('  a  ', 'invalid-id'), 'a');
+  for (const value of ['  ', null, { toString: () => 'a' }]) {
+    assert.throws(() => ir.nonEmpty(value, 'invalid-id'), { name: 'TypeError', message: 'invalid-id' });
+  }
+  for (const value of [0, 0.5, '1', Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => ir.positiveInteger(value, 'invalid-size'), { name: 'TypeError', message: 'invalid-size' });
+  }
+}
 console.log('semantic-v2 IR contract: PASS');

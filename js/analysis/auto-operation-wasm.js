@@ -16,7 +16,12 @@ function run(size, command, n, extra, fill, read) {
   });
 }
 
-/** Words of [start, end) as an owned copy, or null outside the code. */
+/**
+ * Words of [start, end) as an owned copy, or null outside the code.
+ * @param {{ bytes: Uint8Array, textVa: bigint }} code
+ * @param {bigint} start
+ * @param {bigint} end
+ */
 function wordsOf({ bytes, textVa }, start, end) {
   const from = start - textVa, size = end - start;
   if (from < 0n || size <= 0n || from % 4n || size % 4n || end - textVa > BigInt(bytes.length)) return null;

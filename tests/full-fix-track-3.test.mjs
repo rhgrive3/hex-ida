@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { OP } from '../js/ir.js';
 import { symbolicExecute } from '../js/symbolic/executor.js';
-import { TieredBvBackend } from '../js/symbolic/solver/tiered-backend.js';
+import { TieredBvBackend, classifyTieredQuery } from '../js/symbolic/solver/tiered-backend.js';
 import { SOLVER_STATUS, createSolverResult } from '../js/symbolic/solver/result.js';
 import { verifyBoundedEquivalence } from '../js/symbolic/verify/equivalence.js';
 import { verifyConditionalEdgeFeasibility } from '../js/symbolic/verify/edge-feasibility.js';
@@ -70,12 +70,23 @@ test('[FF-T3-#1] TieredBvBackend providerEligible honors limits (exhaustiveMaxAs
   assert.equal(perCheckRes.stats.engineBackend, backend.wideBackend.id);
 
   // (b) Tight exhaustiveMaxBvWidth (4 < 8): narrow must be ineligible, wide must succeed
-  const narrowWidthRes = await defaultSession.check(satQuery8, { exhaustiveMaxBvWidth: 4 });
+  const widthLimit = { exhaustiveMaxBvWidth: 4 };
+  const limited = new TieredBvBackend(widthLimit);
+  const narrowWidthRes = await limited.createSession().check(satQuery8, widthLimit);
   assert.equal(narrowWidthRes.status, SOLVER_STATUS.SAT);
   assert.equal(narrowWidthRes.model.get(x8.symbolId), 42n);
   assert.equal(narrowWidthRes.stats.eligibility[0].eligible, false, 'narrow must be ineligible when maxBvWidth exceeds limits.exhaustiveMaxBvWidth');
   assert.equal(narrowWidthRes.stats.eligibility[1].eligible, true);
   assert.equal(narrowWidthRes.stats.engineBackend, backend.wideBackend.id);
+
+  // #9803: a per-query routing preference cannot remove an exact provider
+  // whose captured capabilities overlap. Both answers must agree.
+  assert.equal(classifyTieredQuery(satQuery8, widthLimit).tier, 'bitblast-qfbv');
+  const perCheckWidth = await defaultSession.check(satQuery8, widthLimit);
+  assert.equal(perCheckWidth.status, SOLVER_STATUS.SAT);
+  assert.equal(perCheckWidth.model[x8.symbolId], 42n);
+  assert.deepEqual(perCheckWidth.stats.eligibility.map(entry => entry.eligible), [true, true]);
+  assert.deepEqual(perCheckWidth.stats.agreementBackends, [backend.narrowBackend.id, backend.wideBackend.id]);
 
   // (c) Within both limits (4-bit, domain 16 <= 32): both narrow and wide remain eligible and agree
   const x4 = createFreshSymbol(bvSort(4), 'x4');
@@ -280,25 +291,24 @@ function makeTbzIr({ kind = 'tbz', bits = 64, bit = 0 }) {
 }
 
 test('[FF-T3-#4] executor.js legacy tbz/tbnz uses unsigned logical right shift without sign-extending negative BigInt', () => {
-  // 32-bit -1n has bits 0..31 set and bit 32 clear: BigInt.asUintN(32, -1n) >> 32n === 0n
-  const tbz32OutOfRange = symbolicExecute(makeTbzIr({ kind: 'tbz', bits: 32, bit: 32 }), {
-    symbolicArgs: { 0: -1n },
-  });
-  assert.equal(tbz32OutOfRange.paths.length, 1);
-  assert.equal(tbz32OutOfRange.paths[0].returnValue.value, 100n, 'tbz bit 32 on 32-bit -1n must see 0 (taken)');
-
-  const tbnz32OutOfRange = symbolicExecute(makeTbzIr({ kind: 'tbnz', bits: 32, bit: 32 }), {
-    symbolicArgs: { 0: -1n },
-  });
-  assert.equal(tbnz32OutOfRange.paths.length, 1);
-  assert.equal(tbnz32OutOfRange.paths[0].returnValue.value, 200n, 'tbnz bit 32 on 32-bit -1n must see 0 (fallthrough)');
-
-  // 64-bit -1n shifted by 64 must be 0, not sign-extended -1n
-  const tbz64Bit64 = symbolicExecute(makeTbzIr({ kind: 'tbz', bits: 64, bit: 64 }), {
-    symbolicArgs: { 0: -1n },
-  });
-  assert.equal(tbz64Bit64.paths.length, 1);
-  assert.equal(tbz64Bit64.paths[0].returnValue.value, 100n, 'tbz bit 64 on 64-bit -1n must see 0 (taken)');
+  // FF-T3-#4: an out-of-width test has no architectural outcome.
+  // The legacy executor must reject it before any shift or branch is chosen.
+  for (const bits of [32, 64]) {
+    for (const kind of ['tbz', 'tbnz']) {
+      const invalid = symbolicExecute(makeTbzIr({ kind, bits, bit:bits }), { symbolicArgs:{ 0:-1n } });
+      assert.equal(invalid.paths.length, 1);
+      assert.equal(invalid.paths[0].status, 'unknown');
+      assert.equal(invalid.paths[0].reason, 'unsupported-bit-test');
+      assert.equal(invalid.paths[0].returnValue, null);
+      assert.deepEqual(invalid.paths[0].takenBranches, []);
+      for (const [input, set] of [[-1n, true], [0n, false]]) {
+        const valid = symbolicExecute(makeTbzIr({ kind, bits, bit:bits - 1 }), { symbolicArgs:{ 0:input } });
+        assert.equal(valid.paths.length, 1);
+        const taken = kind === 'tbnz' ? set : !set;
+        assert.equal(valid.paths[0].returnValue.value, taken ? 100n : 200n);
+      }
+    }
+  }
 
   // 32-bit -0x80000000n has bit 31 set
   const tbz32Bit31Set = symbolicExecute(makeTbzIr({ kind: 'tbz', bits: 32, bit: 31 }), {

@@ -2,7 +2,7 @@ import { normalizeRequest } from './worker-protocol.js';
 import {
   acquireDistributedQuota, HttpError, isJsonRequest, isRetryableUpstreamFailure, jsonError,
   logRetryableFailure, MAX_REQUEST_BYTES, MAX_UPSTREAM_ATTEMPTS, readLimitedText,
-  readUpstreamFailure, releaseDistributedQuota, REQUEST_TIMEOUT_MS, upstreamError, waitForRetry,
+  readUpstreamFailure, startUpstreamRequest, upstreamError, waitForRetry,
 } from './worker-transport.js';
 
 const GEMINI_INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1/interactions';
@@ -33,14 +33,7 @@ export async function handleGemini(request, env, _executionCtx = null, auth = nu
   const quotaSid = auth?.sid ? auth.sid.trim() : request.headers.get('x-hex-session');
   const quota = await acquireDistributedQuota(request, env, quotaSid, auth);
   if (quota.response) return quota.response;
-  let quotaReleased = false;
-  const releaseQuota = async () => { if (quotaReleased) return; quotaReleased = true; await releaseDistributedQuota(quota.lease); };
-  const upstreamAbort = new AbortController();
-  const timeout = setTimeout(() => upstreamAbort.abort(new Error('Gemini request timed out.')), REQUEST_TIMEOUT_MS);
-  const abortOnDisconnect = () => upstreamAbort.abort(new Error('Client disconnected.'));
-  request.signal.addEventListener('abort', abortOnDisconnect, { once: true });
-  if (request.signal.aborted) abortOnDisconnect();
-  const cleanup = async () => { clearTimeout(timeout); request.signal.removeEventListener('abort', abortOnDisconnect); await releaseQuota(); };
+  const { upstreamAbort, cleanup } = startUpstreamRequest(request, quota, 'Gemini request timed out.');
   let streamOwned = false;
   try {
   if (upstreamAbort.signal.aborted) {

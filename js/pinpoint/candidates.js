@@ -15,6 +15,7 @@
  *   - 証拠配列の組み立て・LR 計算（L2: js/pinpoint/evidence-build.js）
  *   - prior / fuse / 検証ループ / decide（L3: js/pinpoint/rank-core.js）
  */
+import { utf8ByteLength } from '../core/utf8.js';
 import { autoFieldCandidates, autoClassLabels, autoClassReferences } from '../analysis/auto-rank-fields.js';
 import {
   lookupForAutoGoal,
@@ -67,29 +68,10 @@ export const NAME_MATCH_TIER = Object.freeze({
   VOCAB: 'vocab',
 });
 
-const UTF8_ENCODER = typeof TextEncoder === 'function' ? new TextEncoder() : null;
-
 // adaptCxxMembers 経由で正規化された C++ メンバ ivar を識別する内部 WeakSet。
 // ObjC クラスに偽装された ivar.source === 'cxx' を拒否する契約を維持しつつ、
 // opts.cxxMembers / opts.fields?.cxxMembers 経由の正規入力を許可する。
 const adaptedCxxMembers = new WeakSet();
-
-function utf8ByteLength(text) {
-  if (typeof text !== 'string' || !text.length) return 0;
-  if (UTF8_ENCODER) return UTF8_ENCODER.encode(text).byteLength;
-  let bytes = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code < 0x80) bytes += 1;
-    else if (code < 0x800) bytes += 2;
-    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
-      const next = text.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; i++; }
-      else bytes += 3;
-    } else bytes += 3;
-  }
-  return bytes;
-}
 
 function normalizeSwiftIvar(className, f, index, swiftKind = null) {
   if (!f || f.indirect) return null;
@@ -680,7 +662,7 @@ export function buildClassContext(cls, goal, categoryOf, classStringHits, vendor
     selectors,
     strings: cxx ? 0 : ((classStringHits && classStringHits.get(cls.name)) || 0),
     vendor,
-    vendorConflict: vendorConflicts(goal?.id, vendor),
+    vendorConflict: vendorConflicts(goal?.id, vendor, goal?.text),
     peripheralPurposeScope: isPeripheralOwner(cls.name),
   };
 }

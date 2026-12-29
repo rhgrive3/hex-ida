@@ -1277,13 +1277,23 @@ inline uint32_t scan_arm64_rmw_core(const uint8_t* code_ptr, uint32_t code_len,
       continue;
     }
 
-    // Mark clamp/cond on all active pending loads
+    // Mark clamp/cond only on pending loads referenced by the clamp (or conditional branches)
     if (is_clamp_or_cond(w)) {
+      const bool cond_br = is_cond_branch(w);
+      const RegUsage clamp_u = cond_br ? RegUsage{} : decode_reg_usage(w);
       uint16_t m = active_mask;
       while (m) {
         const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
         m &= static_cast<uint16_t>(m - 1u);
-        pending[i].clamped = true;
+        if (cond_br) {
+          pending[i].clamped = true;
+        } else {
+          const uint32_t vbit = pending[i].val_reg < 32u ? (1u << pending[i].val_reg) : 0u;
+          const uint32_t ref_mask = pending[i].is_float
+              ? (clamp_u.fp_read | clamp_u.fp_write)
+              : (clamp_u.gp_read | clamp_u.gp_write);
+          if ((ref_mask & vbit) != 0u) pending[i].clamped = true;
+        }
       }
     }
 
@@ -1359,6 +1369,13 @@ inline uint32_t scan_arm64_rmw_core(const uint8_t* code_ptr, uint32_t code_len,
               const uint32_t lw = read_u32_le(code_ptr, la);
               if (is_call_or_ret(lw) || is_uncond_branch(lw)) break;
               if (is_clamp_or_cond(lw)) {
+                // #10244: CMP W9 cannot clamp a W8 update. Mirror the
+                // pre-store reference test (wasm-auto-verify.test.mjs).
+                if (!is_cond_branch(lw)) {
+                  const RegUsage u = decode_reg_usage(lw);
+                  const uint32_t refs = mem.is_float ? (u.fp_read | u.fp_write) : (u.gp_read | u.gp_write);
+                  if (mem.rt >= 32u || !(refs & (1u << mem.rt))) continue;
+                }
                 clamped = true;
                 break;
               }

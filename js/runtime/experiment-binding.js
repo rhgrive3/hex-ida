@@ -5,13 +5,12 @@
  */
 import { DebugAdapterError } from '../debug/adapter.js';
 import { snapshotContractData } from '../core/identity/structured.js';
-import { stableStringify, lossyTypeWitness, deepFreeze } from '../core/identity/index.js';
+import { deepFreeze, typedValueKey as typed } from '../core/identity/index.js';
 const BINDINGS = new WeakMap();
 function moduleSnapshot(session) {
   if (!Array.isArray(session.modules) || session.modules.length > 4096) throw new DebugAdapterError('experiment-module-budget', 'runtime module snapshot must be a bounded array');
   return snapshotContractData(session.modules, { allowBigInt: true, maxNodes: 32768, maxBytes: 1048576 });
 }
-const typed = value => stableStringify([value, lossyTypeWitness(value)]);
 export function captureExperimentBinding(session, currentSession) {
   if (!session || session.closed || currentSession() !== session) throw new DebugAdapterError('experiment-session-stale', 'runtime session is not current');
   const modules = moduleSnapshot(session);

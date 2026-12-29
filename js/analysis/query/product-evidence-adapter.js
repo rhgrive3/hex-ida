@@ -1,4 +1,4 @@
-import { createAppAnalysisQueryAdapter as createProductAdapter } from './product-adapter.js';
+import { abortIfNeeded, createAppAnalysisQueryAdapter as createProductAdapter } from './product-adapter.js';
 import { runtimeEvidenceForApp } from '../../runtime/app-runtime.js';
 import { weakestCompleteness } from '../status.js';
 
@@ -8,14 +8,6 @@ const CANONICAL_VERDICTS = new Set([
 const SIGNATURE_NAME_SOURCES = new Set(['hexsig', 'hexsig-masked', 'hexsig-struct']);
 const MAX_EVIDENCE_ROWS = 5_000;
 const MAX_UPSTREAM_TOTAL_CACHE = 64;
-
-function abortIfNeeded(signal) {
-  if (!signal?.aborted) return;
-  if (signal.reason instanceof Error) throw signal.reason;
-  const error = new Error('AbortError');
-  error.name = 'AbortError';
-  throw error;
-}
 
 function upstreamTotalCacheKey(snapshot, query) {
   const snapshotId = typeof snapshot?.snapshotId === 'string' && snapshot.snapshotId ? snapshot.snapshotId : null;
@@ -272,7 +264,8 @@ export function createAppAnalysisQueryAdapter(app) {
           completeness,
           reason: supplementalCapped ? 'product-evidence-row-cap'
             : baseContinuationInvalid ? 'upstream-evidence-page-invalid'
-              : baseHasNext ? 'upstream-evidence-pagination'
+              : (baseHasNext || suffixDeferred) && combinedCompleteness(baseResult, functionResult, false) === 'complete'
+                ? 'upstream-evidence-pagination'
                 : baseResult?.status?.reason ?? functionResult?.status?.reason ?? null,
           producer: 'canonical-product-evidence-adapter/v1',
         },

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { evidenceFromExperiment } from '../js/runtime-evidence/index.js';
 import { classifyHypothesis, HypothesisVerifier } from '../js/dynamic/experiments.js';
-import { runtimeIdentityForApp } from '../js/runtime/app-runtime.js';
+import { createHexAIContext } from '../js/ai/ui/hex-context.js';
+import { runtimeIdentityForApp, runtimePlatformForApp, resetAppRuntime } from '../js/runtime/app-runtime.js';
 
 const base={experiment:{id:'e',functionAddress:0x1000n,binaryHash:'H'},testCase:{id:'c',input:{}},observation:{},comparison:{status:'supported'}};
 assert.equal(evidenceFromExperiment({...base,replayable:false}).reproducibility.replayable,false);
@@ -32,7 +33,24 @@ const app={
 };
 assert.deepEqual(await runtimeIdentityForApp(app),{contentHash:'HASH',sliceIdentity:'slice:1:U:arm64',key:'HASH|slice:1:U:arm64'});
 
-const context=fs.readFileSync('js/ai/ui/hex-context.js','utf8');
+// #540: the public context inherits runtime observations from the legacy adapter.
+const context=fs.readFileSync('js/ai/ui/hex-context-legacy.js','utf8');
+const fileInfo = app.store.get('fileInfo');
+const host = { ...app, analysisQueries:{}, store:{get:k=>k==='fileInfo'?fileInfo:app.store.get(k)} };
+const platform = await runtimePlatformForApp(host);
+const runtimeContext = createHexAIContext(host).runtime;
+const observe = () => runtimeContext.getObservations({functionAddress:0x1000n});
+const record = { binaryHash:'HASH', sliceIdentity:platform.options.sliceIdentity,
+  function:0x1000n, verdict:'confirmed', reproducibility:{replayable:true} };
+platform.evidence.push({...record, reproducibility:{replayable:false}}, {...record, observedState:{factsComplete:false}});
+assert.equal(observe().returned,2);
+assert.equal(observe().verified,false);
+platform.evidence.push(record);
+assert.equal(observe().verified,true);
+assert.equal(observe().verification.confirmedCompleteReplayable,1);
+platform.evidence.push({...record,verdict:'contradicted'});
+assert.equal(observe().verified,false);
+await resetAppRuntime(host);
 assert.doesNotMatch(context,/verified:\s*results\.length\s*>\s*0/);
 assert.match(context,/confirmedCompleteReplayable/);
 const runtime=fs.readFileSync('js/runtime/index.js','utf8');

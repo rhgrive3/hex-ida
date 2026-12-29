@@ -5,18 +5,26 @@ import { bindAutoGoal, isAutoGoal } from '../goals.js';
 import { sortedWords } from './auto-structure-wasm.js';
 import { automaticWindows, referenceSpans } from './auto-rank-bounds.js';
 import { automaticLookups } from './auto-rank-lookup.js';
-import { autoVendorBatch } from '../vendors.js';
+import { rankVendorBatch } from '../vendors.js';
 import { presetScopeLexicon } from '../purpose-scope.js';
 import { scanLexicon } from './auto-rank-text.js';
 import { PRESET_IDS, matchGoalsSteps } from './auto-rank-presets.js';
-import { ASKED, KEEP_TIES, RESTORES, SEMANTIC_ORDER, goalFlags, identitySlots, late, makePick, pick, rankLinks, scoreMachine, stage, sortReasons } from './auto-rank-score.js';
+import { RUNTIME_GOAL, ASKED, KEEP_TIES, RESTORES, SEMANTIC_ORDER, goalFlags, identitySlots, late, makePick, pick, rankLinks, scoreMachine, stage, sortReasons } from './auto-rank-score.js';
 import { increaseLeads, virtualUpdates } from './auto-operation-wasm.js';
 
 const VENDOR_KIND = new Map([
   ['system', 1], ['ads', 2], ['crypto', 3], ['purchase', 4],
-  ['analytics', 5], ['marketing', 5], ['support', 5], ['media', 5], ['ui', 5], ['test', 5],
+  ['analytics', 5], ['marketing', 5], ['support', 5], ['test', 5], ['stdlib', 5],
+  ['library', 6], ['engine', 6], ['runtime', 6],
+  ['media', 7], ['ui', 7],
 ]);
-export function encodeVendor(value) {
+export function encodeVendor(value, goalBits = 0) {
+  // #10244 (wasm-auto-rank): the four-bit wire format has no separate
+  // stdlib slot. For explicit runtime requests use Library, whose WASM
+  // conflict rule admits runtime code, and keep the confidence bit.
+  if (value?.kind === 'stdlib' && (goalBits & RUNTIME_GOAL)) {
+    return 6 | (value.confidence === 'low' ? 8 : 0);
+  }
   return value ? (VENDOR_KIND.get(value.kind) ?? 6) | (value.confidence === 'low' ? 8 : 0) : 0;
 }
 function memo(fn) {
@@ -31,7 +39,7 @@ function vendorLookup(learned, mode) {
   function load(values) {
     const names = [...new Set(values)].filter(v => !cache.has(v));
     if (!names.length) return;
-    const hits = autoVendorBatch(names, learned, mode);
+    const hits = rankVendorBatch(names, learned, mode);
     names.forEach((name,i) => cache.set(name, hits[i]));
   }
   return Object.assign(name => cache.get(name), { load });
@@ -269,7 +277,7 @@ function materializeNames(ctx, id, flags, machine) {
   for (const [i,m] of ctx.nameHits.get(id)) {
     const {addr, name} = ctx.names[i], dest = ctx.functionAt(addr, addr);
     rows.push({...makePick(addr, dest, name, m, 0, +machine.byAddr.has(dest),
-      encodeVendor(ctx.vendor(name))), site:addr, dest});
+      encodeVendor(ctx.vendor(name), flags)), site:addr, dest});
   }
   return pick(rows, 1, flags);
 }
@@ -282,8 +290,8 @@ function materializeOwners(ctx, id, flags, machine) {
     for (let k=heads[i];k;k=next[k-1]) {
       const entry=entries[k-1], shared=flagsByRow[k-1], a=entry.addr;
       const bits = +machine.byAddr.has(a) | +shared << 1 | +!!entry.primaryOwner << 2;
-      rows.push({...makePick(a, a, name, m, 0, bits, encodeVendor(ctx.vendor(name)),
-        encodeVendor(ctx.vendor(entry.primaryOwner))), entry, shared});
+      rows.push({...makePick(a, a, name, m, 0, bits, encodeVendor(ctx.vendor(name), flags),
+        encodeVendor(ctx.vendor(entry.primaryOwner), flags)), entry, shared});
     }
   }
   return pick(rows, 2, flags);
@@ -396,7 +404,7 @@ function collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, kind
   return labels;
 }
 
-function resolver(ctx, id, machine, kind) {
+function resolver(ctx, id, machine, kind, goalBits) {
   const index = ctx.ids.indexOf(id);
   const features = new Map([[null, {flags:4,score:0}], ['', {flags:4,score:0}]]);
   const owners = new Map([[null, {flags:0}]]);
@@ -430,7 +438,7 @@ function resolver(ctx, id, machine, kind) {
       const flags = c.symbol.flags, owner = owners.get(v.classOwner || null).flags;
       const emit = (type, hit, detail) => {
         const ref = hit ? attribution.push({...hit, ...detail}) - 1 : 0;
-        events.push({c, input:[c.id,flags,owner,encodeVendor(hit),ref,type]});
+        events.push({c, input:[c.id,flags,owner,encodeVendor(hit, goalBits),ref,type]});
       };
       emit(0, ctx.vendor(v.name), {where:'name',name:v.name});
       if (v.classOwner) emit(1, ctx.vendor(v.classOwner), {where:'class-owner',name:v.classOwner});
@@ -501,7 +509,7 @@ function body(ctx, machine, kind) {
   }
   for (const {c,out} of machine.execute(stage.body, events).emitted) {
     const st = c.value.stats;
-    if (out[1]) addReason(c, 'popular', out[1], {n:c.value.calledCount,complete:!ctx.program.callsCapped}, kind);
+    if (out[1] || c.value.calledCount >= 3) addReason(c, 'popular', out[1], {n:c.value.calledCount,complete:!ctx.program.callsCapped}, kind);
     if (!st) continue;
     const complete = st.covered !== false;
     if (out[2]) addReason(c, 'numeric', out[2], {mul:st.mul,div:st.div,fmul:st.fmul,farith:st.farith,complete}, kind);
@@ -643,7 +651,7 @@ export function* rankAutoGoalSteps(ctx, goal, limit, cryptoConstants, reasonKind
   const machine = scoreMachine(flags, limit);
   const labels = collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, reasonKind);
   yield;
-  const resolve = resolver(ctx, goal.id, machine, reasonKind);
+  const resolve = resolver(ctx, goal.id, machine, reasonKind, flags);
   resolve.classify(machine.rows);
   yield;
   if (ctx.program) {

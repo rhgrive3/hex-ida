@@ -1,3 +1,4 @@
+import { instructionMnemonic as mnemonicOf } from './common.js';
 import { stableStringify } from '../../../../core/identity/index.js';
 import {
   createBitVectorValue,
@@ -21,11 +22,6 @@ const ARM64_BTYPE_EXCEPTION_RETURNS = new Set(['eret','eretaa','eretab']);
 // though their mnemonic is not literally `bti`.
 export const ARM64_IMPLICIT_BTI_LANDING_MNEMONICS = new Set(['paciasp', 'pacibsp', 'paciasppc', 'pacibsppc']);
 const IMPLICIT_LANDING_PAD_KIND = 'implicit-cj';
-
-function mnemonicOf(instruction) {
-  if (typeof instruction?.mnemonic !== 'string') return '';
-  return instruction.mnemonic.trim().toLowerCase();
-}
 
 const MAX_EVIDENCE_DEPTH = 64;
 function deepCopyEvidence(value, seen = new WeakSet(), depth = 0) {

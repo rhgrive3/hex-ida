@@ -1,3 +1,5 @@
+import { assertNotAborted, limit as budgetLimit } from './work.js';
+import { fail, object, array, nonEmpty, positiveInteger, assertAllowedKeys } from '../../core/validation.js';
 import { deepFreeze, jsonSafe, stableStringify } from '../../core/identity/index.js';
 import { createOriginSet } from '../../core/identity/origin.js';
 import { analyzeSemanticDominance, dominatesBlock, withCanonicalDominanceFrontier } from '../cfg/index.js';
@@ -128,42 +130,12 @@ export function analyzeSemanticSsaDominance(cfg, options = {}) {
   return withCanonicalDominanceFrontier(dominance, dominanceFrontier);
 }
 
-function fail(code) { throw new TypeError(code); }
-function object(value, code) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) fail(code);
-  return value;
-}
-function nonEmpty(value, code) {
-  if (typeof value !== 'string') fail(code);
-  const text = value.trim();
-  if (!text) fail(code);
-  return text;
-}
-function positiveInteger(value, code) {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) fail(code);
-  return value;
-}
-function array(value, code) {
-  if (!Array.isArray(value)) fail(code);
-  return value;
-}
-function assertAllowedKeys(input, allowed, code) {
-  for (const key of Object.keys(input)) if (!allowed.has(key)) fail(`${code}:${key}`);
-}
 function requiredOrigin(input, code) {
   if (!Object.hasOwn(input, 'origin')) fail(code);
   return createOriginSet(input.origin);
 }
-function assertNotAborted(options) {
-  if (options?.signal?.aborted) {
-    const error = new Error('semantic-ssa-cancelled');
-    error.name = 'AbortError';
-    throw error;
-  }
-}
 function limit(options, key) {
-  if (options?.budget?.[key] == null) return SEMANTIC_SSA_DEFAULT_BUDGET[key];
-  return positiveInteger(options.budget[key], `semantic-ssa-invalid-budget-${key}`);
+  return budgetLimit(options, key, SEMANTIC_SSA_DEFAULT_BUDGET);
 }
 function compareText(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;

@@ -298,6 +298,15 @@
   html.product-ui-ready:has(.app.ui-code-route):not(:has(.selbar:not([hidden]))):has(.ui-delta-strip:not([hidden])) .toast {
     left: calc(var(--nt-side) + (100% - var(--nt-side)) * 4 / 5);
   }
+  /* #10247: at 820px in Japanese, wrapping the dismiss button onto a
+     second row put the restore strip 24px over the last assembly rows.
+     Keep the touch targets and trim only horizontal button padding.
+     See toastClearance in tests/ui/workbench-boundaries.browser.mjs. */
+  @media (min-width: 820px) and (max-width: 899px) {
+    html.product-ui-ready:has(.app.ui-code-route) .ui-delta-strip .ui-delta-btn {
+      padding-inline: 6px;
+    }
+  }
   @media (max-width: 819.98px) {
     /* No room for a second row of buttons beside them: as on a phone. */
     html.product-ui-ready:has(.app.ui-code-route) .ui-delta-strip .ui-delta-btn:not(.ui-delta-dismiss) { display: none; }
@@ -613,7 +622,11 @@
   .app > .ui-route-host { grid-area: 2 / 1 / 10 / -1; padding: 0 0 calc(24px + var(--ui-safe-bottom)); background: var(--nt-window); }
   .app[data-at="function"] > .ui-route-host { grid-row: 2 / 8; padding: 0; }
   .ui-route-host > .ui-screen.ui-screen { width: 100%; max-width: none; margin: 0; padding: 0; }
-  .app .ui-route-host > .ui-screen > .ui-screen-head { position: absolute; top: 0; left: 0; max-width: 100%; min-height: 0; height: 1px; margin: 0; padding: 0; border: 0; overflow: hidden; clip-path: inset(50%); pointer-events: none; white-space: nowrap; }
+  .app .ui-route-host > .ui-screen > .ui-screen-head:not(.ui-workspace-head) { position: absolute; top: 0; left: 0; max-width: 100%; min-height: 0; height: 1px; margin: 0; padding: 0; border: 0; overflow: hidden; clip-path: inset(50%); pointer-events: none; white-space: nowrap; }
+  /* Function headings own real controls. Hide just the duplicate title,
+     not the tabs or actions, and keep the strip below the app toolbar. */
+  .app .ui-route-host > .ui-screen[data-screen="function"] > .ui-workspace-head { min-height: 48px; height: auto; margin: 0; padding: 0 4px; gap: 4px; }
+  .ui-workspace-head > .ui-screen-head-copy { position: absolute; top: 0; left: 0; max-width: 100%; clip-path: inset(50%); pointer-events: none; white-space: nowrap; }
   .ui-explorer-controls { gap: 8px; background: var(--nt-window); border: 0; padding: 8px 12px; margin: 0; }
   .ui-tab-rail { height: 32px; padding: 0; border: 0; border-radius: 7px; background: var(--nt-fill); overflow: hidden; } .ui-tabs { gap: 0; border: 0; padding: 2px; } .app .ui-tab { min-height: 28px; height: 28px; padding: 0 12px; border: 0; border-radius: 5.5px; background: transparent; color: var(--nt-label); font-size: 13px; font-weight: 400; box-shadow: none; position: relative; } .app .ui-tab::after { content: ""; position: absolute; inset: -8px 0; } .app .ui-tab.active { background: var(--nt-control); color: var(--nt-label); box-shadow: 0 .5px 2px rgb(0 0 0 / .28); font-weight: 600; }
   .app .ui-search-field { height: 34px; min-height: 0; border: 0; border-radius: 7px; background: var(--nt-fill); font-size: 16px; }
@@ -1236,6 +1249,9 @@ html.ai-docked .nt-ins-facts { display: none; }
 @media (max-width: 743.98px) { .nt-wrapped-lines > span { padding-left: 3ch; text-indent: -3ch; } }
 .nt-wrapped-lines > span + span { margin-top: 4px; }
 
+.menu.menu-wrap-labels { box-sizing: border-box; min-width: min(230px, calc(100% - 16px)); max-width: calc(100% - 16px); }
+.menu.menu-wrap-labels button { white-space: normal; overflow-wrap: anywhere; text-align: start; }
+
 /* 解析: a plain menu. The function's name sits on the group it applies to, and each row says one short line. */
 .sheet.nt-tools .list > li.grp:has(.nt-tools-name) { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
 .nt-tools-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--nt-label); }
@@ -1339,7 +1355,7 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-screen[data-screen="explorer"] .ui-tab.active { background: var(--nt-rest); box-shadow: none; font-weight: 500; }
   .app .ui-screen[data-screen="explorer"] .ui-explorer-content { order: 2; flex: 1; min-height: 0; display: flex; flex-direction: column; margin: 0; padding: 0; }
   .app .ui-explorer-content > .ui-virtual-list { flex: 1; min-height: 0; height: auto; max-height: none; border: 0; }
-  .app .ui-explorer-content > [role="status"]:not(.ui-state, :has(.ui-explorer-more)) { display: none; }
+  .app .ui-explorer-content > [role="status"]:not(.ui-state, .ui-index-count, :has(.ui-explorer-more)) { display: none; }
   .app .ui-explorer-content > .ui-explorer-more.is-auto { position: absolute; width: 1px; height: 1px; min-height: 0; overflow: hidden; clip-path: inset(50%); }
 
   .app .ui-screen[data-scope="functions"] .nt-columns { display: grid; grid-template-columns: minmax(0, 1fr) 92px 66px; flex: none; height: 26px; padding: 0 16px; border-bottom: 1px solid var(--nt-hair); }
@@ -1448,7 +1464,24 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-explorer-content > .ui-explorer-more:not(.is-auto) { order: 5; flex: none; }
 }
 
+/* The version, build and commit are for copying and comparing. */
+.app .ui-about-build { margin: 0; padding: 0 14px 12px; color: var(--nt-label-2); font-size: 13px; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+
 @media (max-width: 743.98px) {
+  /* Long symbols are content, not a badge: give them their own line instead
+     of competing with the inspector group heading. */
+  .sheet.nt-tools .list > li.grp:has(.nt-tools-name) { display: grid; gap: 2px; }
+  .sheet.nt-tools .nt-tools-name { white-space: normal; overflow-wrap: anywhere; }
+
+  /* REG-NARROW-TOOLS: the native segmented control is a single clipped row.
+     Search needs all six modes visible, including the active one, without a swipe. */
+  .sheet .search-kind-controls > .chips:has(> .chip[aria-pressed]) {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+    flex: 1 1 100%; height: auto; min-width: 0; gap: 2px;
+  }
+  .sheet .search-kind-controls > .chips > .chip[aria-pressed] {
+    min-width: 0; height: auto; min-height: 36px; padding: 4px; white-space: normal; overflow-wrap: anywhere;
+  }
   /* REG-10194-SHEET: a multi-line title must contribute to the height of
      the header, with space for the grip and both history buttons. */
   .sheet .sheet-head {
@@ -1555,6 +1588,8 @@ html.ai-docked .nt-ins-facts { display: none; }
 .graphics-leads .graphics-lead { margin: 0 0 12px; }
 .graphics-leads .graphics-lead-head > div { min-width: 0; overflow-wrap: anywhere; }
 .graphics-leads .graphics-lead > li.tappable { padding-left: 28px; }
+.graphics-leads .graphics-section { margin: 16px 0 8px; font-size: 13px; font-weight: 600; }
+.graphics-leads .graphics-source { max-height: 50vh; margin: 8px 0; padding: 8px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; tab-size: 2; }
 @media (pointer: coarse), (max-width: 743.98px) {
   .sheet .graphics-leads .disc-sum { min-height: 44px; }
   .sheet .graphics-leads :is(.chip, .btn-primary) { min-height: 44px; }
@@ -1618,10 +1653,72 @@ html.ai-docked .nt-ins-facts { display: none; }
   .app .ui-screen[data-scope="functions"] .nt-columns { grid-template-columns: minmax(0, 1fr) 130px 90px var(--fn-actions); }
 }
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
-  .app .ui-screen[data-scope="functions"] .nt-columns { padding-right: 76px; }
-  .app .ui-explorer-content .ui-list-row.ui-index-function.ui-index-function { display: grid; grid-template-columns: minmax(0, 1fr) 68px; gap: 0; padding-right: 8px; }
+  /* Both visible touch targets (Pseudo-C and bookmark) occupy the tail. */
+  .app .ui-screen[data-scope="functions"] { --fn-actions: 118px; }
+  /* Use the last grid row after the inspector. A floating restore notice
+     at bottom:64px obscured the top part of the inspector buttons, and
+     taller / translated notices could cover their entire hit area. */
+  .app[data-at="function"] > .ui-delta-strip:not([hidden]) {
+    grid-area: 9 / 1 / 10 / -1;
+    position: static;
+    justify-self: stretch;
+    width: auto;
+    max-width: none;
+    margin: 0;
+  }
+  .app .ui-screen[data-scope="functions"] .nt-columns { padding-right: calc(8px + var(--fn-actions)); }
+  .app .ui-explorer-content .ui-list-row.ui-index-function.ui-index-function { display: grid; grid-template-columns: minmax(0, 1fr) var(--fn-actions); gap: 0; padding-right: 8px; }
   .app .auto-index .ui-function-breakdown { padding-inline: 16px; }
   .app .ui-index-function .ui-list-row-tail { display: flex; justify-content: flex-end; }
   .app .ui-index-function .ui-list-row-tail > :not(.ui-row-actions) { display: none; }
   .app .ui-index-function .ui-row-actions > :not(.ui-row-pseudocode) { display: none; }
+}
+
+/* REG-MISSION-NOT-PROGRESS: what the analysis does, apart from the checklist.
+   On a phone both share the row under the purposes, the state on the left. */
+.app .ui-mission-analysis { margin: 0; padding: 0 2px 6px; font: 400 12px/1.4 var(--ui-sans); color: var(--nt-label-2); }
+@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  .app .ui-mission-card .ui-mission-analysis { flex: 1 1 0; min-width: 0; max-height: 40px; padding: 0; overflow: hidden; font-size: 11px; line-height: 13px; }
+  .app .ui-mission-card .ui-mission > :is(.ui-mission-steps, .ui-quickstart-heading) { flex: none; }
+}
+
+/* REG-OMNIBOX-DISMISS: the list hangs from the field, wherever the field is.
+   On a phone a position measured before the title gave way could cover it; on a
+   wide window it starts below the toolbar, not over its last six pixels. */
+@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  .app .ui-command-center:focus-within .ui-command-results.ui-command-results { position: absolute; inset: calc(100% + 6px) 0 auto; }
+}
+@media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
+  .app .ui-command-center .ui-command-results.ui-command-results { top: calc(100% + 12px); }
+}
+
+/* REG-FORM-ONLY (tests/ui/result-list.browser.mjs): a candidate row reads top
+   down: which function, why, how far that reason goes, then the address. */
+.sheet .list > li.cand:not(.grp) { padding-block: 9px; }
+.sheet .cand > div:first-child { flex: 1 1 auto; display: grid; gap: 3px; }
+.sheet .cand .mono { overflow-wrap: anywhere; }
+.sheet .cand :is(.cand-rank, .cand-tag) { font: 600 12px/1.4 var(--ui-sans); color: var(--nt-label-2); font-variant-numeric: tabular-nums; }
+.sheet .cand .cand-why { font: 400 13px/1.55 var(--ui-sans); color: var(--nt-label); overflow-wrap: anywhere; }
+.sheet .cand .cand-quote { font-weight: 600; }
+.sheet .cand .cand-tie { display: inline-block; margin-right: 4px; padding: 0 6px; border-radius: 4px; font: 500 11px/18px var(--ui-sans); white-space: nowrap; background: var(--nt-fill-2); color: var(--nt-label); }
+.sheet .cand .cand-tie.is-strong { background: var(--ui-accent-soft); color: var(--nt-label); box-shadow: inset 0 0 0 1px var(--nt-tint); }
+.sheet .cand .cand-tie:is(.is-weak, .is-form) { background: transparent; color: var(--nt-label-2); box-shadow: inset 0 0 0 1px var(--nt-hair); }
+.sheet .list > li.cand .cand-meta { font-family: var(--ui-mono); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.sheet .answer-summary > .hint { padding: 3px 0; }
+.sheet .answer-summary > .inv-actions-row { padding: 8px 0 4px; }
+.sheet .answer-summary > .cand-caution { color: var(--nt-label); }
+.sheet details.cand-note { margin: 0 0 10px; font-size: 12px; color: var(--nt-label-2); }
+.sheet details.cand-note > summary { padding: 4px 0; }
+.sheet .inv-candidate-count.inv-candidate-count { padding-block: 2px 6px; }
+.sheet .auto-secondary > .doc-p.sub { padding: 0 12px 8px; }
+.sheet .inv-candidate-count ~ .field { margin-bottom: 10px; }
+@media (max-width: 743.98px) {
+  /* A list needs the height; the strip above still closes the sheet. */
+  .product-ui-ready .sheet.sheet.sheet:has(.inv-candidate-count) { --cand-h: calc(100dvh - 56px - env(safe-area-inset-top, 0px)); height: var(--cand-h); max-height: var(--cand-h); }
+}
+@media (pointer: coarse), (max-width: 743.98px) {
+  .sheet .cand .cand-why { font-size: 14px; }
+  .sheet .list > li.cand .cand-meta { font-size: 12px; }
+  .sheet .cand .cand-tie { font-size: 12px; line-height: 20px; }
+  .sheet details.cand-note > summary { padding: 12px 0; font-size: 13px; }
 }

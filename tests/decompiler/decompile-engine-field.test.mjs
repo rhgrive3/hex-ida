@@ -1465,6 +1465,27 @@ test('REG-VOID-SUPER-SELREF verified void IMP retains selector reads and dispatc
     assert.doesNotMatch(shown.pseudocode, /return [^;]/);
     assert.ok(shown.lossReasons.includes('unknown-call-arguments'));
   }
+  const baseline = (await view({})).pseudocode;
+  const notes = app.notes = new NoteStore(null);
+  app.symbols.originalExact = a => a === BASE ? {name} : null;
+  app.symbols.nameAt = a => notes.nameOf(a) || symbolFor(a);
+  for (const alias of ['displayName', '表示名']) {
+    notes.setName(BASE, alias, {save:false});
+    app.symbols.gen++;
+    const renamed = (await view({})).pseudocode;
+    assert.match(renamed, /\[super open\]/, renamed);
+    assert.ok(renamed.includes(alias), renamed);
+    assert.equal(renamed.slice(renamed.indexOf('\n{')), baseline.slice(baseline.indexOf('\n{')));
+  }
+  app.symbols.originalExact = () => null;
+  app.symbols.gen++;
+  assert.doesNotMatch((await view({})).pseudocode, /\[super open\]/);
+  app.symbols.recoveredNames = new Map([[BASE, name]]);
+  app.symbols.gen++;
+  assert.match((await view({})).pseudocode, /\[super open\]/);
+  notes.setName(BASE, '', {save:false});
+  app.symbols.gen++;
+  assert.equal((await view({})).pseudocode, baseline);
   assert.doesNotMatch((await view({objcSyntax:'c'})).pseudocode, /\[super open\]/);
   // A regular message can embed parameter names. Preserve the typed IMP
   // and runtime operands rather than replacing it with opaque text.
@@ -1500,6 +1521,63 @@ test('REG-ARM64-QUERY-AUTO: a manual JS result cannot satisfy a later WASM-only 
   app.analyzeFunction = async () => ({model:missing, startAddress:0x10000n});
   await assert.rejects(read({autoWasm:true,globalDataDisplay:true}), {code:'AUTO_WASM_REQUIRED'});
   assert.ok((await read({globalDataDisplay:true})).value.pseudocode);
+});
+
+test('display of an already cached function uses its current ASCII or Japanese alias, not its stored signature', async () => {
+  const {displayCachedFunctionName} = await import('../../js/decompiler/wasm-user-overlay.js');
+  const projection = {name:'old_label',pseudocode:'int old_label(void) {\n/* old_label() */',
+    lines:[{text:'int old_label(void) {'}, {text:'/* old_label() */'}]};
+  for (const alias of ['new_label', '展示']) {
+    const opts = {globalDataDisplay:true,cachedDisplay:true,notes:{names:new Map([['256',alias]])},
+      addr:256n,name:'old_label',originalNameAt:()=>null};
+    const shown = displayCachedFunctionName(projection,opts.addr,opts.notes);
+    assert.equal(shown.lines[0].text,'int '+alias+'(void) {');
+    assert.equal(shown.lines[1].text,'/* old_label() */');
+    const unrelated = {...projection, name:'helperA'};
+    assert.equal(displayCachedFunctionName(unrelated,opts.addr,opts.notes),unrelated);
+    assert.equal(projection.lines[0].text,'int old_label(void) {');
+  }
+});
+
+test('renaming a function is reflected in a cached query result and never changes plain source export', async () => {
+  const {model, opts} = makeArm64Fixture([{mn:'ret',word:0xd65f03c0}]);
+  const frozen = decompile(model, opts);
+  const api = createAppAnalysisQueryAdapter({ getDecompile:async () => frozen,
+    notes:{names:new Map([[String(opts.addr),'new_user_name']])} });
+  const displayed = await api.decompile(null,opts.addr,{globalDataDisplay:true});
+  assert.match(displayed.value.pseudocode,/\bnew_user_name\s*\(/);
+  assert.ok(displayed.value.lines.some(l => /\bnew_user_name\s*\(/.test(l.text ?? l)));
+  assert.equal((await api.decompile(null,opts.addr,{})).value.pseudocode,frozen.pseudocode);
+  assert.doesNotMatch(frozen.pseudocode,/new_user_name/);
+});
+
+test('a cached recursive, non-identifier or ObjC function keeps a safe signature with its display label', async () => {
+  const {displayCachedFunctionName:show}=await import('../../js/decompiler/wasm-user-overlay.js');
+  const project=(sig,body,name,alias)=>show({name,pseudocode:sig+'\n'+body,
+    lines:[{kind:'sig',text:sig},{text:body}]},256n,{names:new Map([['256',alias]])});
+  const f='int old(void) {';
+  for(const alias of ['read next','_Atomic','read */ next']) {
+    const out=project(f,' return 1;','old',alias);
+    assert.ok(out.pseudocode.includes(f+' /* display name: '+alias.replace('*/','* /')+' */'));
+  }
+  assert.match(project('int 前の名前(void) {',' return 1;','前の名前','新しい名前').pseudocode,/int 新しい名前\(/);
+  assert.match(project('void -[Demo hello](void) {',' return;','-[Demo hello]','挨拶').pseudocode,/\[Demo hello\].*display name: 挨拶/);
+  const scoped=project('int Demo::method(void) {',' return 1;','Demo::method','new_method');
+  assert.equal(scoped.lines[0].text,'int Demo::method(void) { /* display name: new_method */');
+  const recursive=project(f,' return old();','old','other');
+  assert.equal(recursive.lines[0].text,'int old(void) { /* display name: other */');
+  assert.equal(recursive.lines[1].text,' return old();');
+});
+test('an in-flight decompile never applies notes from another file at the same address', async () => {
+  const {model,opts}=makeArm64Fixture([{mn:'ret',word:0xd65f03c0}]);
+  const frozen=decompile(model,opts);
+  let release;
+  const app={backend:{gen:1},notes:{names:new Map()},getDecompile:()=>new Promise(r=>{release=r;})};
+  const pending=createAppAnalysisQueryAdapter(app).decompile(null,opts.addr,{globalDataDisplay:true});
+  await new Promise(resolve=>setImmediate(resolve));
+  app.backend.gen++; app.notes={names:new Map([[String(opts.addr),'only_in_B']])};
+  release(frozen); const result=await pending;
+  assert.doesNotMatch(result.value?.pseudocode ?? '',/only_in_B/);
 });
 
 test('REG-OBJC-BOOL-FORWARD: a verified B40 IMP returns in GP while its dynamic send stays unresolved', async () => {

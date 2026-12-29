@@ -1,3 +1,4 @@
+import { idbRequest, txDone } from './analysis-cache.js';
 import { SymbolIndex } from '../symbols.js';
 import { ProgramIndex } from '../program.js';
 import { stableDigest } from '../core/identity/index.js';
@@ -30,21 +31,6 @@ function runtimeAnalysisIdentity(globalObject = globalThis) {
     if (typeof value === 'string' && value.trim()) return value.trim().toLowerCase();
   }
   return DEVELOPMENT_IDENTITY;
-}
-
-function idbRequest(request) {
-  return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error || new Error('indexeddb-request-failed'));
-  });
-}
-
-function txDone(tx) {
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onabort = () => reject(tx.error || new Error('indexeddb-transaction-aborted'));
-    tx.onerror = () => reject(tx.error || new Error('indexeddb-transaction-failed'));
-  });
 }
 
 function sessionKey(binaryId, sliceIndex) {
@@ -113,6 +99,49 @@ export function noProgramRegionsRead(scan) {
   return coverage?.regionCount === 0 && coverage.expectedRegionCount > 0;
 }
 
+function exhaustiveDiscovery(symbols) {
+  return symbols?.functionStartsComplete === true && symbols.functionDiscovery?.complete === true
+    && symbols.functionDiscovery.skippedLargeExactSeeds !== true
+    && !symbols.functionStartsCapped && !symbols.functionDiscovery.capped;
+}
+
+// PR #10239 (tests/x86-64-analysis-completion.test.mjs): a symbols-only
+// checkpoint can add a 501st function without replacing the old one-edge scan.
+// Keep the exact starts inside the scan so a later save cannot relabel it.
+// Keep an independent copy so even in-place changes to the symbol checkpoint
+// cannot silently change the evidence for this scan.
+function captureProgramScan(app) {
+  const scan = app?.programScan;
+  if (!scan) return null;
+  if (Object.hasOwn(scan, 'exhaustiveStarts')) return scan;
+  const current = !app.program || app.program.gen === app.symbols?.gen;
+  return { ...scan, exhaustiveStarts:current && exhaustiveDiscovery(app.symbols) ? app.symbols.funcs.slice() : null };
+}
+
+function matchesDiscovery(scan, symbols) {
+  const starts = scan.exhaustiveStarts;
+  return exhaustiveDiscovery(symbols) && starts instanceof BigUint64Array
+    && starts.length === symbols.funcs.length
+    && starts.every((address, i) => address === symbols.funcs[i]);
+}
+
+// REG-DISCOVERY-REFRESH (tests/x86-64-analysis-completion.test.mjs):
+// confirming existing starts can finish discovery without changing gen.
+export function hasStaleDiscoveryReason(program, symbols) {
+  const reasons = program?.completeness?.reasons;
+  return exhaustiveDiscovery(symbols) && Array.isArray(reasons) && reasons.includes('function-discovery-incomplete');
+}
+
+export function reusableProgramScan(scan, symbols) {
+  if (!scan || noProgramRegionsRead(scan)) return null;
+  if (!hasStaleDiscoveryReason(scan, symbols)) return scan;
+  const reasons = scan.completeness.reasons.filter(reason => reason !== 'function-discovery-incomplete');
+  // Only another scan can prove completion. If independent limits remain,
+  // retain the observed edges and remove only the obsolete diagnostic.
+  if (!reasons.length && !scan.unsupported && !scan.callsCapped && !scan.refsCapped && !scan.callKindIncomplete) return null;
+  return { ...scan, completeness:{ ...scan.completeness, complete:false, reasons } };
+}
+
 function hasLiveTree(autoReport) {
   const tree = autoReport?.report?.wasmAnalysis?.virtualTree;
   return !!tree && typeof tree === 'object' && Object.values(tree).some(value => typeof value === 'function');
@@ -131,7 +160,7 @@ export function captureAppAnalysisState(app, fields = null) {
   }
   if (has('programScan') || has('programKey')) {
     const unread = noProgramRegionsRead(app?.programScan);
-    if (has('programScan')) out.programScan = unread ? null : app?.programScan ?? null;
+    if (has('programScan')) out.programScan = unread ? null : captureProgramScan(app);
     if (has('programKey')) out.programKey = unread ? null : app?.programKey ?? null;
   }
   if (has('shapes')) out.shapes = captureShapes(app?.shapes);
@@ -226,9 +255,24 @@ function prepareAnalysisState(app, snapshot) {
   if (Object.prototype.hasOwnProperty.call(snapshot, 'programScan') && snapshot.programScan != null
       && !noProgramRegionsRead(snapshot.programScan)) {
     const primary = app.codeRegion?.() || null;
-    prepared.programScan = snapshot.programScan;
+    // REG-DISCOVERY-RESUME (tests/x86-64-analysis-completion.test.mjs):
+    // old skippedLargeExactSeeds snapshots also persisted a complete graph.
+    // Keep observed edges but downgrade both the scan cache and live index.
+    const scan = snapshot.programScan;
+    const exhaustive = matchesDiscovery(scan, symbols) && !symbols.functionStartsCapped;
+    const reasons = Array.isArray(scan.completeness?.reasons) ? scan.completeness.reasons : [];
+    // A partial legacy scan may have no diagnostic of its own. Keep its
+    // independent limitation even after the discovery reason is resolved.
+    const unnamedLimit = !reasons.length && (scan.completeness?.complete === false || scan.complete === false || scan.truncated);
+    prepared.programScan = exhaustive ? scan : {
+      ...scan, exhaustiveStarts:null, complete:false, truncated:true,
+      completeness:{
+        ...scan.completeness, complete:false,
+        reasons:[...new Set([...(unnamedLimit ? ['program-analysis-incomplete'] : reasons), 'function-discovery-incomplete'])],
+      },
+    };
     prepared.programKey = Object.prototype.hasOwnProperty.call(snapshot, 'programKey') ? snapshot.programKey : null;
-    prepared.program = new ProgramIndex(snapshot.programScan, symbols, primary);
+    prepared.program = new ProgramIndex(prepared.programScan, symbols, primary);
   }
 
   if (snapshot.shapes?.entries) {

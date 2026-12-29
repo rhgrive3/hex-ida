@@ -2472,6 +2472,7 @@ bool is_known_noreturn_symbol(const char* sym, uint32_t len) {
     return true;
   };
   if (has_pfx("sym.imp.", 8u)) start += 8u;
+  else if (has_pfx("imp___stubs__", 13u)) start += 13u;
   else if (has_pfx("imp.", 4u)) start += 4u;
   else if (has_pfx("plt.", 4u)) start += 4u;
   else if (has_pfx("__imp_", 6u)) start += 6u;
@@ -2496,6 +2497,8 @@ bool is_known_noreturn_symbol(const char* sym, uint32_t len) {
 
   static const char* const kNoreturnNames[] = {
       "abort",
+      "abort_with_reason",
+      "abort_with_payload",
       "exit",
       "quick_exit",
       "thrd_exit",
@@ -2517,15 +2520,23 @@ bool is_known_noreturn_symbol(const char* sym, uint32_t len) {
       "cxa_bad_typeid",
       "cxa_pure_virtual",
       "cxa_deleted_virtual",
+      "cxa_call_unexpected",
       "Unwind_Resume",
       "ZSt9terminatev",
+      "clang_call_terminate",
       "objc_exception_throw",
       "objc_exception_rethrow",
+      "objc_terminate",
+      "swift_fatalError",
+      "swift_Concurrency_fatalError",
+      "swift_abortRetainUnowned",
       "swift_stdlib_reportFatalError",
       "swift_stdlib_reportFatalErrorInFile",
       "swift_unexpectedError",
       "swift_deletedMethodError",
       "swift_errorInMain",
+      "llvm_unreachable_internal",
+      // #10244: a local report_fatal_error may return (test_arm64_noreturn_call_native).
   };
   for (const char* k : kNoreturnNames) {
     uint32_t i = 0u;
@@ -6669,6 +6680,16 @@ HexStatus build_arm64_ssa(
       }
       return false;
     };
+    // R24 (tests/deep-audit-r24.test.mjs): ADRP X0; MOVI D0,#0;
+    // LDR D6,[X0,#2912]; FMOV D16,D0; RET. Reading D0 does not kill
+    // its reaching definition. The zero fits either scalar FP width
+    // (HEX-AUD-016), but only a declaration can select that bank here.
+    auto direct_fp_zero = [&](uint32_t id) {
+      if (id >= out->num_insts) return false;
+      const IrInst& v = out->insts[id];
+      return !v.dead && v.reg_class == REG_CLASS_VEC && v.op == OP_FP_MOV &&
+             v.subop == FP_MOV_IMM && v.imm == 0ULL && v.vec_arrangement == ARR_1D;
+    };
     bool try_fp_ret = !any_x0_written;
     bool display_only_gp_load = false;
     bool ambiguous_cvt_bank = false;
@@ -9074,7 +9095,7 @@ HexStatus build_arm64_ssa(
             rv = out->insts[rv].src0;
           }
           if (rv < out->num_insts) {
-            if (is_unused_explicit_scalar_fp(rv)) is_scratch = true;
+            if (is_unused_explicit_scalar_fp(rv) || direct_fp_zero(ret_vec[b])) is_scratch = true;
           }
         }
         if (!is_scratch) {
@@ -9192,7 +9213,13 @@ HexStatus build_arm64_ssa(
             if (out->insts[rv].op != OP_COPY) break;
             rv = out->insts[rv].src0;
           }
-          if (rv < out->num_insts && result_only_fp_compute(rv)) {
+          // R24: a dead FMOV of the zero does not disambiguate a page
+          // base used for addressing from an FP return. Preserve both.
+          const bool competing_zero = x0_id < out->num_insts &&
+              out->insts[x0_id].op == OP_ADDR_GLOBAL && out->insts[x0_id].subop == 1u &&
+              ((non_ret_used[x0_id >> 5u] >> (x0_id & 31u)) & 1u) &&
+              direct_fp_zero(rv) && !(live_non_ret[rv >> 5u] & (1u << (rv & 31u)));
+          if (rv < out->num_insts && (result_only_fp_compute(rv) || competing_zero)) {
             out->ret_abi_ambiguous = true;
             all_x0_scratch = false;
             break;
@@ -9680,7 +9707,9 @@ HexStatus build_arm64_ssa(
         const bool forwarded_fp = proven_forwarded_fp(ret_vec[b], out->terms[b].val);
         // Without a proven forwarded scalar result, observable non-return
         // uses may instead represent scratch from a void function.
-        if (!forwarded_fp && any_x0_written && ret_vec[b] < out->num_insts &&
+        const bool declared_zero = eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::FP &&
+                                   direct_fp_zero(ret_vec[b]);
+        if (!forwarded_fp && !declared_zero && any_x0_written && ret_vec[b] < out->num_insts &&
             ((non_flag_used[ret_vec[b] >> 5u] >> (ret_vec[b] & 31u)) & 1u) != 0u) {
           consistent = false;
           break;

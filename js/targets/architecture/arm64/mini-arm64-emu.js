@@ -2,6 +2,7 @@
 // Matches cpp/src/analysis/mini_arm64_emu.cpp flag/shift/SP semantics + WASM bridge & telemetry.
 // INV-005: Lives under js/targets/architecture/arm64/, ZERO imports from js/targets/abi/.
 
+import { signExtend, signExtendBig, isPrintableAscii, evalCond } from './adapter-common.js';
 import { getHexEngineExports } from '../../../core/hex-engine-wasm.js';
 import { recordWasmCall, recordFallback } from '../../../core/wasm-telemetry.js';
 import { isRetiredEngine, recordBridgeFailure } from '../../../core/wasm-scratch.js';
@@ -73,15 +74,6 @@ export const HEX_EMU_PROFILES = Object.freeze({
 
 const MASK64 = 0xffffffffffffffffn;
 const MASK32 = 0xffffffffn;
-
-function signExtend(val, bits) {
-  const shift = 32 - bits;
-  return (val << shift) >> shift;
-}
-
-function signExtendBig(val, bits) {
-  return BigInt.asIntN(bits, BigInt(val));
-}
 
 function decodeBitmaskImmArm64(is64, nBit, immr, imms) {
   if (!is64 && nBit !== 0) return null;
@@ -180,33 +172,6 @@ export function computeSubFlagsArm64(a, b, res, is64) {
     C: av >= bv ? 1 : 0, // ARM64: C=1 means NOT borrow
     V: (((av ^ bv) & (av ^ rv) & signBit) !== 0n) ? 1 : 0,
   };
-}
-
-function isPrintableAscii(byte) {
-  return (byte >= 0x20 && byte <= 0x7e) || byte === 0x09 || byte === 0x0a || byte === 0x0d;
-}
-
-function evalCond(cond, flags) {
-  const { N, Z, C, V } = flags;
-  switch (cond & 0xf) {
-    case 0x0: return Z === 1;
-    case 0x1: return Z === 0;
-    case 0x2: return C === 1;
-    case 0x3: return C === 0;
-    case 0x4: return N === 1;
-    case 0x5: return N === 0;
-    case 0x6: return V === 1;
-    case 0x7: return V === 0;
-    case 0x8: return C === 1 && Z === 0;
-    case 0x9: return C === 0 || Z === 1;
-    case 0xa: return N === V;
-    case 0xb: return N !== V;
-    case 0xc: return Z === 0 && N === V;
-    case 0xd: return Z === 1 || N !== V;
-    case 0xe: return true;
-    case 0xf: return true;
-    default: return false;
-  }
 }
 
 // ============================================================================

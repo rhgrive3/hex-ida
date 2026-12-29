@@ -23,14 +23,13 @@ function packWords(words) {
   return bytes;
 }
 
-test('R17-T09-1: A4 cross-block NZCV elimination preserves __hex_nzcv for unfused intra-block consumers while still eliminating NZCV on pure A4', async () => {
+test('R17-T09-1: A4 preserves original CMP operands for local and cross-block consumers across a clobber', async () => {
   await initHexEngineWasmAsync();
 
-  // Reproducer from Track 09:
-  // prod_P (cmp x0, x1) feeds cross-block T (b.eq) via __cc_0, AND has unfused intra-block
-  // consumers (csel lt + b.gt after x0 clobber) that still read __hex_nzcv.
+  // #9903: SSA captures the original operands directly. Both branches
+  // and CSEL must use the pre-ADD X0, while both sums use the new X0.
   const unfusedMixed = Uint32Array.from([
-    0xd5033fbf, // dmb sy (force arm64_general_emit path)
+    0xd5033fbf, // dmb sy
     0xeb01001f, // cmp x0, x1
     0x91000400, // add x0, x0, #1 (clobbers x0)
     0x9a84b062, // csel x2, x3, x4, lt
@@ -48,15 +47,14 @@ test('R17-T09-1: A4 cross-block NZCV elimination preserves __hex_nzcv for unfuse
     funcName: 'fn_r17_a4_unfused',
   });
   assert.ok(outMixed && typeof outMixed.pseudocode === 'string');
-  assert.match(outMixed.pseudocode, /__cc_0\s*=\s*\(/, 'expected cross-block __cc_0 snapshot');
-  assert.match(
-    outMixed.pseudocode,
-    /__cr\s*=\s*__ca\s*-\s*__cb;\s*__hex_nzcv\s*=/,
-    `expected __hex_nzcv update to be preserved for unfused intra-block consumers, got:\n${outMixed.pseudocode}`
-  );
+  assert.equal(outMixed.emitterId, 1);
+  assert.match(outMixed.pseudocode, /int64_t a1, int64_t a2,/);
+  assert.match(outMixed.pseudocode, /v2 = \(uint64_t\)a1 \+ 1;\s+if \(a1 > a2\) \{/);
+  assert.match(outMixed.pseudocode, /if \(\(uint64_t\)a1 == \(uint64_t\)a2\) \{\s+return 42;\s+\}\s+return v2;/);
+  assert.match(outMixed.pseudocode, /else \{\s+return \(uint64_t\)v2 \+ \(uint64_t\)\(a1 < a2 \? a4 : a5\);/);
+  assert.doesNotMatch(outMixed.pseudocode, /__hex_nzcv|__cc_0/);
 
-  // Pure A4 case: prod_P (cmp x0, x1) feeds b.ge L1 (fused) and L1: b.eq L2 (cross-block __cc_0),
-  // with NO unfused NZCV readers -> __hex_nzcv must stay eliminated.
+  // Pure A4: both branches consume the same CMP, with no intervening write.
   const pureA4 = Uint32Array.from([
     0xd5033fbf, // dmb sy
     0xeb01001f, // cmp x0, x1
@@ -75,6 +73,9 @@ test('R17-T09-1: A4 cross-block NZCV elimination preserves __hex_nzcv for unfuse
     funcName: 'fn_r17_a4_pure',
   });
   assert.ok(outPure && typeof outPure.pseudocode === 'string');
+  assert.equal(outPure.emitterId, 1);
+  assert.match(outPure.pseudocode, /int64_t a1, int64_t a2\)/);
+  assert.match(outPure.pseudocode, /if \(a1 >= a2\) \{\s+if \(\(uint64_t\)a1 == \(uint64_t\)a2\) \{\s+return 3;\s+\}\s+return 2;\s+\} else \{\s+return 1;/);
   assert.equal(
     outPure.pseudocode.includes('__hex_nzcv'),
     false,

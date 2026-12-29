@@ -102,6 +102,14 @@ export function parseELF(input, options = {}) {
   // happen before materializing each header object (#8714).
   const metadataBudget = createELFMetadataBudget(image, { signal: options.signal, limits: options.metadataLimits });
   const programHeaders = parseProgramHeaders(r, h, image, bits, metadataBudget);
+  // REG-GLOBAL-INITIAL-ID: an ET_EXEC alone can still be dynamically linked.
+  // Positively inventory the entire table; never infer static loading from
+  // absent imported names or an empty/partial relocation list.
+  if (h.type === ET_EXEC && programHeaders.length === h.phnum
+      && programHeaders.some(ph => ph.type === PT_LOAD)
+      && programHeaders.every(ph => [0, 1, 4, 6, 0x6474e550, 0x6474e551, 0x6474e552, 0x6474e553].includes(ph.type))) {
+    image.metadata.staticLoadHeaders = true;
+  }
   const rawSections = parseSectionHeaders(r, h, bits, image, metadataBudget);
   // Keep section-table presence separate from parse success. `[]` can mean a
   // genuinely sectionless ELF *or* a declared table that was truncated /

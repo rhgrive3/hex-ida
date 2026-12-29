@@ -1,3 +1,4 @@
+import { countUtf8Bytes } from './core/utf8.js';
 export const STRING_SCAN_BUDGET = Object.freeze({
   inputBytes: 64 * 1024 * 1024,
   resultLimit: 250_000,
@@ -12,22 +13,6 @@ const MIN_BATCH_HEAP_BYTES = 1024 * 1024;
 
 function clampNumber(value, min, max) {
   return Math.min(max, Math.max(min, value));
-}
-
-function utf8ByteLength(text) {
-  const s = String(text || '');
-  let bytes = 0;
-  for (let i = 0; i < s.length; i++) {
-    const code = s.charCodeAt(i);
-    if (code < 0x80) bytes += 1;
-    else if (code < 0x800) bytes += 2;
-    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
-      const next = s.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; i++; continue; }
-      bytes += 3;
-    } else bytes += 3;
-  }
-  return bytes;
 }
 
 /**
@@ -111,7 +96,7 @@ export class StringCollectionBudget {
 
   accept(text) {
     if (this.compact) {
-      return this.acceptBytes(utf8ByteLength(text));
+      return this.acceptBytes(countUtf8Bytes(String(text || '')));
     }
     return this.acceptBytes(String(text || '').length * 2);
   }
@@ -313,19 +298,20 @@ export class CompactStringTable {
     return this.sliceRows(0, this.#length);
   }
 
-  search(needle, offset = 0, limit = 200) {
+  search(needle, offset = 0, limit = 200, fromRow = 0) {
+    if (!Number.isSafeInteger(fromRow) || fromRow < 0) throw new RangeError('invalid-string-row');
     const q = String(needle ?? '').trim().toLowerCase();
     const start = Math.max(0, Math.floor(offset));
     const lim = Math.max(0, Math.floor(limit));
     if (!q) {
-      const rows = this.sliceRows(start, start + lim);
-      return { rows, totalMatches: this.#length };
+      const rows = this.sliceRows(fromRow + start, fromRow + start + lim);
+      return { rows, totalMatches: Math.max(0, this.#length - fromRow) };
     }
     const rawNeedleBytes = TEXT_ENCODER.encode(q);
     const asciiFast = isAsciiBytes(rawNeedleBytes);
     const rows = [];
     let totalMatches = 0;
-    for (let i = 0; i < this.#length; i++) {
+    for (let i = fromRow; i < this.#length; i++) {
       let matched = false;
       if (asciiFast) {
         matched = asciiPoolIncludes(this.#pool, this.#textOffsets[i], this.#textLengths[i], rawNeedleBytes);
@@ -456,6 +442,7 @@ export async function scanStringBatch({
   table,
   cursor,
   priorGaps = null,
+  filteredPage = null,
   batchConfig,
   signal = null,
   epoch = 0,
@@ -475,6 +462,8 @@ export async function scanStringBatch({
   let requestedBytes = 0;
   let addedCount = 0;
   let processed = 0;
+  let searchedRows = table.length;
+  let matchesNeeded = filteredPage?.remaining;
   let retentionLimited = false;
   let stalled = false;
   // REG-INDEX-GAP (issue-bainary-L2-strings-continuation): a short A
@@ -608,7 +597,7 @@ export async function scanStringBatch({
         cursor.byteOffset = Math.max(cursor.byteOffset, itemOffset);
         break;
       }
-      const byteLength = Number.isFinite(Number(item?.byteLength)) ? Number(item.byteLength) : utf8ByteLength(textStr);
+      const byteLength = Number.isFinite(Number(item?.byteLength)) ? Number(item.byteLength) : countUtf8Bytes(String(textStr || ''));
       if (table.append({ addr: row.addr, text: textStr, byteLength, region }, tableHeapLimit) === null) {
         retentionLimited = true;
         stoppedMidRegion = true;
@@ -686,6 +675,17 @@ export async function scanStringBatch({
     cursor.regionIndex += 1;
     cursor.byteOffset = 0;
     cursor.acceptedInRegion = 0;
+    // REG-STRING-FIRST-PAGE (tests/product-surface-canonical.test.mjs):
+    // after alpha and alphabet fill the page, leave the next region unread.
+    // Count only new rows using the same matcher as the published page.
+    if (filteredPage && cursor.regionIndex < targets.length && !budget.exhausted && table.length > searchedRows) {
+      matchesNeeded -= table.search(filteredPage.needle, 0, 0, searchedRows).totalMatches;
+      searchedRows = table.length;
+      if (matchesNeeded <= 0) {
+        budget.truncationReason = 'page-full';
+        break;
+      }
+    }
   }
 
   const skippedRegions = [];

@@ -7,7 +7,7 @@
  */
 import { assertSummarySpecialization } from '../../summary/specialization.js';
 import { bindScopedFlowInputs } from '../../scoped-flow-projection.js';
-import { createEntityId, deepFreeze, stableDigest, stableStringify, lossyTypeWitness } from '../../../core/identity/index.js';
+import { createEntityId, deepFreeze, stableDigest, stableStringify, lossyTypeWitness, sameIdentityData } from '../../../core/identity/index.js';
 import { assertWorldScope, assertAssumptionSet } from '../../../core/identity/world.js';
 import { snapshotContractData, recordFields, exactString, exactInteger, stringSet, contractFail } from '../../../core/identity/structured.js';
 import { assertScopedAnalysisWork } from '../../../core/budgets/scoped-work.js';
@@ -18,8 +18,6 @@ import { indexScopedFunctionEntries, scopedCallTargetRows, assertNativeTargetDem
 export const SCOPED_FLOW_INTERFACE_SCHEMA = 'canonical-function-flow-interface/v1';
 export const SCOPED_INTERPROCEDURAL_VERSION = '1.3.0';
 const MAX_FUNCTIONS = 16, MAX_BRIDGES = 4096, MAX_GAPS = 4096;
-const sameData = (a, b) => stableStringify(a) === stableStringify(b)
-  && stableStringify(lossyTypeWitness(a)) === stableStringify(lossyTypeWitness(b));
 
 function normalizePort(raw, output, projection) {
   recordFields(raw, output ? ['index', 'valueId', 'exitNodeId', 'evidenceIds'] : ['index', 'valueId', 'evidenceIds'], 'flow-interface-port-fields');
@@ -54,7 +52,7 @@ function captureInterface(value, projection, { world, assumptions, snapshotId })
   if (input.schema !== SCOPED_FLOW_INTERFACE_SCHEMA || input.worldId !== world.id || input.assumptionsId !== assumptions.id
     || input.snapshotId !== snapshotId || input.binaryId !== projection.inputIdentity.binaryId || input.functionId !== projection.functionId
     || !projection.inputIdentity.producerArtifactId || input.producerArtifactId !== projection.inputIdentity.producerArtifactId
-    || !sameData(input.ownerDigests, projection.inputIdentity.ownerDigests)) contractFail('flow-interface-source-binding');
+    || !sameIdentityData(input.ownerDigests, projection.inputIdentity.ownerDigests)) contractFail('flow-interface-source-binding');
   // World profile spells the ABI and revision, not an arbitrary platform guess.
   exactString(input.abiId, 'flow-interface-abi'); exactString(input.abiRevision, 'flow-interface-abi-revision');
   exactString(input.ownerRevision, 'flow-interface-owner-revision');
