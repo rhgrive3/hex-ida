@@ -79,7 +79,11 @@ function makeRelocatableElf64() {
 
 // Guard that all dynamic table families route through mapped-span helpers.
 {
-  const dynamic=fs.readFileSync(new URL('../js/binary/elf-dynamic.js',import.meta.url),'utf8');
+  const source = name => fs.readFileSync(new URL('../js/binary/' + name, import.meta.url), 'utf8');
+  const wrapper = source('elf-dynamic.js');
+  assert.ok(wrapper.includes('original.parseProgramDynamic(r, boundedHeaders, image, bits, opts, dynamicStrings)'));
+  assert.ok(wrapper.includes('mappedELFFileSpanForVa(image, addresses[0], sizes[0])'));
+  const dynamic = source('elf-dynamic-original.js');
   assert.match(dynamic,/mappedELFFileSpanForVa\(image, strtab, strSize\)/);
   assert.match(dynamic,/mappedELFFileSpanForVa\(image, va, n\)/);
   assert.match(dynamic,/mappedELFFileRangeForVa\(image,hashVa\)/);
@@ -87,7 +91,9 @@ function makeRelocatableElf64() {
   assert.match(extended,/mappedELFFileSpanForVa\(image,versym,count\*2\)/);
   assert.match(extended,/mappedELFFileRangeForVa\(image,verdef\)/);
   assert.match(extended,/mappedELFFileRangeForVa\(image,verneed\)/);
-  const elf=fs.readFileSync(new URL('../js/binary/elf.js',import.meta.url),'utf8');
+  assert.ok(source('elf.js').includes('parseELFCore(input, options)'));
+  assert.ok(source('elf-core.js').includes('original.parseELF(input, options)'));
+  const elf = source('elf-core-original.js');
   assert.match(elf,/parseEhFrameHeader\(r, ehFrameHdr, image, bits, metadataBudget\)/);
   assert.doesNotMatch(elf,/count > 10000000/);
 }

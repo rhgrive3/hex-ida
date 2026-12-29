@@ -13,15 +13,20 @@ for (const token of [
   'app.analysisQueries.snapshot({signal})',
   'app.analysisQueries.xrefs(',
   'app.analysisQueries.callees(',
-  'investigationServiceFor(app).buildProgram({signal})',
+  'const service = investigationServiceFor(app)',
+  'service.buildProgram({ signal, cachedOnly:true })',
+  'partial ?? await service.buildProgram({ signal })',
   'truncationReason',
   'scannedRegionIds',
   'unscannedRegionIds',
   'awaitRequest(',
 ]) assert(script.includes(token), token);
 
-assert(tools.includes("controller.abort('script-sheet-closed')"));
-assert(tools.includes('runScript(ta.value, app, write, { signal:controller.signal })'));
-assert(sandbox.includes('fn(...(m.args || []), { signal: runController.signal })'));
+assert(tools.includes("sheetController.abort('script-sheet-closed')"));
+assert(tools.includes("runController?.abort('script-sheet-closed')"));
+assert(tools.includes('runController = localController;'));
+assert(tools.includes('runScript(ta.value, app, write, { signal: localController.signal })'));
+assert.match(sandbox, /const hostContext = Object\.freeze\(\{\s*\[SANDBOX_EXECUTION_CONTEXT\]: true,\s*signal: runController\.signal,\s*\}\);/);
+assert(sandbox.includes('await fn(...m.args, hostContext)'));
 
 console.log('open-issues-script-wiring-20260830: PASS');

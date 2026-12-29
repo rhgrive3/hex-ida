@@ -34,7 +34,8 @@ function makeElfXindex({ companion = true, companionSize = 8, resolved = 1 } = {
   sh(3, { type: 2, off: 0xA0n, size: 48n, link: 2, info: 1, align: 8n, entsize: 24n });
   const sym = 0xA0 + 24;
   u32(b, sym, 1); b[sym + 4] = 0x12; b[sym + 5] = 0; u16(b, sym + 6, 0xffff);
-  u64(b, sym + 8, 0x400000n); u64(b, sym + 16, 4n);
+  // In ET_REL, st_value is an offset within the resolved section.
+  u64(b, sym + 8, 0n); u64(b, sym + 16, 4n);
   if (companion) {
     sh(4, { type: 18, off: 0xD0n, size: BigInt(companionSize), link: 3, align: 4n, entsize: 4n });
     if (companionSize >= 4) u32(b, 0xD0, 0);

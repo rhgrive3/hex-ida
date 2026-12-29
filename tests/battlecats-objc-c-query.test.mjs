@@ -106,6 +106,7 @@ test('3. query.decompile cache reuse, mismatch re-decompile, and invalid objcSyn
 
   // 3a. Cached decompiler with objcSyntax: undefined
   const undefinedCache = {
+    name: symbolsMap.get(BASE),
     pseudocode: '/* cached-undef */ int f(void) { return 1; }',
     signature: 'int -[CachedObjC run](void)',
   };
@@ -136,6 +137,7 @@ test('3. query.decompile cache reuse, mismatch re-decompile, and invalid objcSyn
 
   // 3b. Cached decompiler with objcSyntax: 'c'
   const cCache = {
+    name: symbolsMap.get(BASE),
     pseudocode: '/* cached-c */ uint64 objc_inst_Cached_run(void) { return 2; }',
     signature: 'uint64 objc_inst_Cached_run(void)',
     objcSyntax: 'c',
@@ -151,6 +153,17 @@ test('3. query.decompile cache reuse, mismatch re-decompile, and invalid objcSyn
   // Matching 'c' -> reuses cache
   const rCReuse = await apiC.decompile(snapC, BASE, { objcSyntax: 'c' });
   assert.equal(rCReuse.value.pseudocode, cCache.pseudocode);
+
+  // Matching syntax alone cannot authorize reuse after a symbol rename.
+  const renamed = makeQueryApi({
+    symbolsMap,
+    async analyzeFunction() {
+      return { startAddr: BASE, model, decompiler: { ...cCache, name: '-[Cached run]' } };
+    },
+  });
+  const rebuilt = await renamed.decompile(await renamed.snapshot(), BASE, { objcSyntax: 'c' });
+  assert.notEqual(rebuilt.value.pseudocode, cCache.pseudocode);
+  assert.match(rebuilt.value.signature, /objc_inst_SettingsVC_applyTheme_forKey/);
 
   // Requesting 'objc' or invalid value against 'c' cache -> re-decompiles in ObjC mode
   const rCtoObjc = await apiC.decompile(snapC, BASE, { objcSyntax: 'objc' });
@@ -179,6 +192,7 @@ test('4. query.translationUnit defaults to objcSyntax="c" and respects cache mat
 
   // Cached 'objc' (undefined) decompiler must be bypassed by default translationUnit() when model exists
   const staleObjcCache = {
+    name: symbolsMap.get(BASE),
     pseudocode: 'id -[SettingsVC applyTheme:forKey:](id a1) { return [a1 setValue:7]; }',
     signature: 'id -[SettingsVC applyTheme:forKey:](id a1)',
   };
@@ -199,6 +213,7 @@ test('4. query.translationUnit defaults to objcSyntax="c" and respects cache mat
 
   // Cached objcSyntax: 'c' decompiler is reused without re-decompiling
   const cachedC = {
+    name: symbolsMap.get(BASE),
     pseudocode: 'uint64_t cached_c_fn(uint64_t a1) {\n    return a1 + 42;\n}',
     signature: 'uint64_t cached_c_fn(uint64_t a1)',
     objcSyntax: 'c',

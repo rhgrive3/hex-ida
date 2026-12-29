@@ -88,11 +88,19 @@ test('Layer 3 (WASM IR pipeline): Swift symbol promotes x20 to swift_self in SSA
 
   const swiftRes = decompile(makeArm64Model('$s4Demo3FooC3addyS2iF', words));
   assert.equal(swiftRes.wasmAccelerated, true);
-  assert.match(swiftRes.pseudocode, /uint64\s+swift_self\b/);
-  assert.match(swiftRes.pseudocode, /\bswift_self\b/);
+  assert.match(swiftRes.pseudocode, /\buint64_t\s+swift_self\b/);
+  assert.match(swiftRes.pseudocode, /return a1 \+ swift_self \+ 1;/);
 
   // Same machine code with non-Swift symbol must NOT invent swift_self
-  const cRes = decompile(makeArm64Model('sub_100004000', words));
+  // AAPCS64 does not define x20 as an argument. Require an explicit
+  // rejection of that unknown input, not a successful empty fallback.
+  const ordinary = makeArm64Model('sub_100004000', words);
+  assert.throws(() => decompile(ordinary, { autoWasm: true }), {
+    code: 'AUTO_WASM_REQUIRED', message: /decompile:wasm_rejected/,
+  });
+  // mov x20, x1 establishes an ordinary value for the same register.
+  const cRes = decompile(makeArm64Model('sub_100004000', [0xAA0103F4, ...words]), { autoWasm: true });
+  assert.match(cRes.pseudocode, /return a1 \+ a2 \+ 1;/);
   assert.equal(cRes.wasmAccelerated, true);
   assert.doesNotMatch(cRes.pseudocode, /\bswift_self\b/);
 });
@@ -102,11 +110,11 @@ test('Layer 3 (WASM IR pipeline): Swift property getter ldr x0, [x20, #0x10] dec
   const words = [0xF9400A80, 0xD65F03C0];
   const res = decompile(makeArm64Model('_$s4Demo3FooC5valueSivg', words));
   assert.equal(res.wasmAccelerated, true);
-  assert.match(res.pseudocode, /uint64\s+swift_self\b/);
-  assert.match(res.pseudocode, /swift_self.*(?:16|0x10|\[2\])/);
+  assert.match(res.pseudocode, /\buint64_t\*\s+swift_self\b/);
+  assert.match(res.pseudocode, /return swift_self\[2\];/);
 });
 
-test('Layer 3 (WASM general emitter): Swift method with call preserves x20 = swift_self instead of zero-init', () => {
+test('Layer 3 (WASM IR pipeline): Swift method with call preserves x20 = swift_self instead of zero-init', () => {
   // ldr x0, [x20, #0x10] ; bl +0x10 ; add x0, x0, x20 ; ret ; ret
   const words = [
     0xF9400A80, // ldr x0, [x20, #0x10]
@@ -117,12 +125,12 @@ test('Layer 3 (WASM general emitter): Swift method with call preserves x20 = swi
   ];
   const res = decompile(makeArm64Model('_$s4Demo3FooC7computeySiyF', words));
   assert.equal(res.wasmAccelerated, true);
-  assert.match(res.pseudocode, /uint64\s+swift_self\b/);
+  assert.match(res.pseudocode, /\buint64_t\*\s+swift_self\b/);
   assert.doesNotMatch(res.pseudocode, /\bx20\s*=\s*0\b/);
-  assert.match(res.pseudocode, /(?:x20\s*=\s*swift_self|\+\s*swift_self\b)/);
+  assert.match(res.pseudocode, /return sub_100004010\(swift_self\[2\]\) \+ \(uint64_t\)swift_self;/);
 });
 
-test('Layer 3 (WASM general emitter): stripped Swift throwing call pattern auto-detects swift_error', () => {
+test('Layer 3 (WASM IR pipeline): stripped call retains its result and Swift x21 needs ABI evidence', () => {
   // mov x21, xzr ; bl +0x10 ; cbnz x21, +0x8 ; ret ; ret
   const words = [
     0xAA1F03F5, // mov x21, xzr
@@ -133,7 +141,25 @@ test('Layer 3 (WASM general emitter): stripped Swift throwing call pattern auto-
   ];
   const res = decompile(makeArm64Model('sub_100004000', words));
   assert.equal(res.wasmAccelerated, true);
-  assert.match(res.pseudocode, /uint64\s+swift_error\b/);
+  // #9903 retired the general emitter. Both arms return the call result,
+  // and x21 is cleared before the call, so it is not an incoming argument.
+  // Mirror test_arm64_swift_abi_native.cpp and verify the actual call site.
+  assert.match(res.pseudocode, /\b(v\d+) = sub_100004014\(a1, a2, a3\);\s+return \1;/);
+  assert.doesNotMatch(res.pseudocode, /\bswift_error\b/);
+  assert.equal(res.lossFlags & 2, 2); // HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS
+
+  // mov x0, x21 ; ret. For an actual live-in, check both ways to prove
+  // the Swift ABI, including a stripped function with a prototype.
+  for (const [name, options] of [
+    ['_$s4Main9throwFuncSiyKF', {}],
+    ['sub_100004000', { functionPrototype: { callingConvention: 'swiftcall' } }],
+  ]) {
+    const live = decompile(makeArm64Model(name, [0xAA1503E0, 0xD65F03C0]), options);
+    assert.equal(live.wasmAccelerated, true);
+    assert.match(live.pseudocode, /\(uint64_t swift_error\)/);
+    assert.match(live.pseudocode, /return swift_error;/);
+    assert.doesNotMatch(live.pseudocode, /\bswift_(?:self|async)\b/);
+  }
 });
 
 test('Layer 3 (WASM IR pipeline): Swift async function promotes x22 to swift_async (also via callingConvention prototype)', () => {
@@ -141,7 +167,7 @@ test('Layer 3 (WASM IR pipeline): Swift async function promotes x22 to swift_asy
   const words = [0x8B160000, 0xD65F03C0];
   const res = decompile(makeArm64Model('$s4Demo3FooC3runyyYaF', words));
   assert.equal(res.wasmAccelerated, true);
-  assert.match(res.pseudocode, /uint64\s+swift_async\b/);
+  assert.match(res.pseudocode, /\buint64_t\s+swift_async\b/);
 
   // Stripped symbol with explicit swiftcall functionPrototype also activates WASM Swift ABI
   const strippedRes = decompile(
@@ -149,7 +175,7 @@ test('Layer 3 (WASM IR pipeline): Swift async function promotes x22 to swift_asy
     { functionPrototype: { callingConvention: 'swiftcall' } },
   );
   assert.equal(strippedRes.wasmAccelerated, true);
-  assert.match(strippedRes.pseudocode, /uint64\s+swift_async\b/);
+  assert.match(strippedRes.pseudocode, /\buint64_t\s+swift_async\b/);
 });
 
 test('Layer 4: apple-arc-swift-pass and Clean View annotate __swiftcall / __swiftself / __swiftthrows / __swiftasync', () => {
