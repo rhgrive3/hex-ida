@@ -623,7 +623,8 @@ function candidateRow({ rank, tag, name, tie, why, meta, onTap }) {
   const row = tapRow('', { mono:true, right:'›', onTap });
   row.classList.add('cand');
   const main = row.children[0], title = main.children[0];
-  if (rank || tag) title.append(el('span', rank ? 'cand-rank' : 'cand-tag', rank || tag), ' ');
+  if (rank) title.append(el('span', 'cand-rank', rank), ' ');
+  if (tag) title.append(el('span', 'cand-tag', tag), ' ');
   title.append(name);
   if (why || tie) {
     const line = el('div', 'cand-why');
@@ -741,8 +742,8 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
           : pick('上の候補と同じ関数', 'Same function as the candidate above');
     const meta = [safeAddrHex(candidate.addr), same, more, hint].filter(Boolean).join(' · ');
     const row = shared => candidateRow({
-      rank:tag || shared ? '' : `#${rank}`, tag:shared ? '' : tag, name, why:shared ? '' : why, meta,
-      tie:shared || candidate.structuralOnly || (tag && !matches && group !== 'form') ? null : tieOf(candidate),
+      rank:(tag && !matches) || shared ? '' : `#${rank}`, tag:shared ? '' : tag, name, why:shared ? '' : why, meta,
+      tie:shared || candidate.structuralOnly ? null : tieOf(candidate),
       onTap:() => open(candidate.addr, candidate, 'pseudocode'),
     });
     const entry = {
