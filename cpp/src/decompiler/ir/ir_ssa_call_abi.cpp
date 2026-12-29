@@ -1,4 +1,5 @@
 #include "decompiler/ir/ir_ssa_call_abi.hpp"
+#include <hex_core/hex_core.hpp>
 
 namespace hex::decompiler::ir {
 
@@ -1976,6 +1977,34 @@ DarwinSlotResult resolve_darwin_variadic_slot(const SsaFunction& fn, uint32_t ca
                                                  scratch.walk, scratch.clean_walk);
 }
 
+// REG-DARWIN-PRINTF-SLOTS (test_verified_darwin_printf_slots): a verified
+// literal format proves the consumed arguments even if the caller saved a
+// register at SP+16. A plain variadic declaration cannot exclude a third
+// conversion. Require the exact %s,%s or %s,%d layout of the format proof.
+bool verified_darwin_printf_slots(const hex::abi::CallPrototype& proto, const SsaCallSite& site) {
+  using Kind = hex::decomp::ir::CallArgBindingKind;
+  using Class = hex::abi::AbiClass;
+  const auto& abi = site.abi;
+  if (!proto.library_proto || proto.name_only || proto.caller_inferred || proto.callee_inferred ||
+      !proto.variadic || proto.fixed_param_count != 1 || !proto.args || proto.arg_count != 3u ||
+      !proto.has_return || abi.arg_count != 3u || abi.gp_arg_mask != 1u || abi.fp_arg_mask ||
+      abi.stack_arg_bytes != 16u || abi.uses_x8_sret || abi.ret.partial ||
+      abi.ret.kind != hex::decomp::ir::CallReturnKind::GPR1 || !abi.ret.is_signed ||
+      abi.ret.bits != 32u || abi.gp_ret_mask != 1u || abi.fp_ret_mask) return false;
+  for (uint32_t i = 0; i < 3u; ++i) {
+    const auto& arg = abi.args[i];
+    if (arg.param_index != static_cast<int32_t>(i) || arg.is_aggregate ||
+        arg.is_variadic_anonymous != (i != 0u)) return false;
+    if (i == 0u ? arg.kind != Kind::REG :
+        (arg.kind != Kind::STACK || arg.stack_offset != (i - 1u) * 8u)) return false;
+    if (i == 2u && arg.abi_class == Class::INTEGER && arg.is_signed &&
+        arg.bits == 32u && arg.bytes == 4u) continue;
+    if (arg.abi_class != Class::POINTER || arg.bits != 64u || arg.bytes != 8u ||
+        !proto.args[i].type_name || hex::StringView(proto.args[i].type_name) != "const char *") return false;
+  }
+  return true;
+}
+
 uint32_t resolve_stack_arg_value(const SsaFunction& fn, uint32_t call_id, uint32_t snap_sp,
                                  uint32_t stack_offset, uint32_t expected_bytes,
                                  CallAbiScratch& scratch) {
@@ -3584,6 +3613,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
 
     // Return-only declarations already took the partial path above.
     s.arg_count = s.abi.arg_count;
+    const bool printf_slots = !plan_guard_copy && ins.op == OP_CALL &&
+        variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 && verified_darwin_printf_slots(proto, s);
     for (uint32_t a = 0u; a < s.arg_count; ++a) {
       const hex::decomp::ir::IrCallArgBinding& b = s.abi.args[a];
       using Kind = hex::decomp::ir::CallArgBindingKind;
@@ -3593,9 +3624,17 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         const uint32_t expected_bytes = (b.kind == Kind::INDIRECT_STACK)
                                             ? 8u
                                             : (b.bytes > 0u ? b.bytes : ((b.bits + 7u) / 8u));
-        const uint32_t sv =
+        uint32_t sv =
             snap ? resolve_stack_arg_value(fn, i, snap->sp, b.stack_offset, expected_bytes, scratch)
                  : kNoVal;
+        // STP X8,X1,[SP] stores all eight bytes. The Darwin little-endian
+        // %d consumes the low word. Require the full slot to reach this
+        // call unchanged and a GP source. The C backend narrows it to int.
+        if (printf_slots && snap && a == 2u && expected_bytes == 4u && sv == kNoVal) {
+          const uint32_t wide = resolve_stack_arg_value(fn, i, snap->sp, b.stack_offset, 8u, scratch);
+          if (wide < fn.num_insts && fn.insts[wide].reg_class == REG_CLASS_GP && fn.insts[wide].width == 64u)
+            sv = wide;
+        }
         s.arg_piece_value_ids[a][0] = sv;
         s.arg_value_ids[a] = sv;
         s.abi.args[a].ir_value_id = sv;
@@ -3635,7 +3674,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         bool explicit_tail = false;
         for (uint32_t a = 0u; a < s.abi.arg_count; ++a)
           if (s.abi.args[a].is_variadic_anonymous) explicit_tail = true;
-        s.variadic_extent_unknown = !explicit_tail || adjacent_store;
+        s.variadic_extent_unknown = !explicit_tail || (adjacent_store && !printf_slots);
         if (s.variadic_extent_unknown) partial = true;
       } else {
         for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r) {

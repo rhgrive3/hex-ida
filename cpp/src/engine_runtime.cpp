@@ -1,6 +1,7 @@
 #include "engine_runtime.hpp"
 #include "decompiler/ir/arm64_decode.hpp"
 #include "decompiler/ir/macho_display_imports.hpp"
+#include "decompiler/known_call_sigs_table.hpp"
 #include "core/page_broker.hpp"
 #include "decompiler/arm64_ptr_array_pass.hpp"
 #include "decompiler/decomp_session.hpp"
@@ -748,7 +749,7 @@ uint32_t hex_engine_macho_selector_ranges(const uint32_t* words, uint32_t count,
   if (!payload_size || !live_display_input(payload, payload_size) ||
       !live_display_input(ranges, sizeof(extra))) return 0;
   const auto n = macho_display_targets(words, count, base, header, file_size, rows);
-  const auto added = MachoImports().run(header, file_size, rows, n, plan, payload, payload_size, extra);
+  const auto added = MachoImports().run(header, file_size, rows, n, plan, payload, payload_size, extra, {words, count, base});
   if (added) hex::mem_copy(ranges, extra, sizeof(extra));
   return added;
 }
@@ -765,67 +766,116 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
   MachoImports::Row rows[kMachoTargets]{};
   MachoImports::Range plan[MachoImports::Parts]{};
   const auto n = macho_display_targets(words, count, base, header, file_size, rows);
-  if (!imports.run(header, file_size, rows, n, plan, payload, payload_size)) return emit();
+  if (!imports.run(header, file_size, rows, n, plan, payload, payload_size, nullptr, {words, count, base})) return emit();
 
   // REG-MACHO-DELETE-BIND: neither a user alias nor a stale symbol callback
   // may inherit an import's type. Never replace a declared prototype.
   auto& ctx = hex::decompiler::get_user_decompile_context();
   const auto names = ctx.name_count, protos = ctx.call_proto_count;
   hex::decompiler::CallProtoEntry saved[kMachoTargets]{};
-  uint32_t indices[kMachoTargets]{}, changed = 0;
+  uint32_t indices[kMachoTargets]{};
   constexpr uint8_t inferred = 2, verified = 4;
-  bool installed = true;
-  for (uint32_t i = 0; i < n; ++i) {
-    // REG-MACHO-MIXED-CALL (wasm-first-migration): a local function
-    // or a stub with missing evidence must retain its own call context.
-    if (!rows[i].length) continue;
-    const auto va = rows[i].target;
-    const auto* old = ctx.lookup_name(va);
-    if (rows[i].selector) {
-      // REG-MACHO-SELECTOR-SLOT: an X1 load identifies the dispatch
-      // name only. Preserve external annotations and dynamic ABI loss.
-      if (old || ctx.lookup_call_proto(va)) continue;
-      constexpr char prefix[] = "_objc_msgSend$";
-      char label[sizeof(prefix) + 96]{};
-      const auto len = uint32_t(sizeof(prefix) - 1 + rows[i].length);
-      hex::mem_copy(label, prefix, sizeof(prefix) - 1);
-      hex::mem_copy(label + sizeof(prefix) - 1, rows[i].selector, rows[i].length);
-      const auto sel = hex::decompiler::ir::objc_msgsend_stub_selector({label, len});
-      if (sel.empty()) continue;
-      // Preserve plain C syntax even if ObjC projection cannot represent
-      // this call. Include the VA so flattened ':' and '_' cannot collide.
-      char id[128] = "objc_";
-      uint32_t used = 5;
-      for (unsigned i = 16; i; --i)
-        id[used++] = "0123456789ABCDEF"[(va >> ((i - 1) * 4)) & 15];
-      id[used++] = '_';
-      for (size_t i = 0; i < sel.size(); ++i) id[used++] = sel[i] == ':' ? '_' : sel[i];
-      if (ctx.add_name(va, id, used) == HEX_OK) {
-        auto& entry = ctx.names[ctx.name_count - 1];
-        entry.supplies_x1 = true;
-        entry.nullary_selector = sel.find(':') == hex::StringView::npos;
+  bool added[kMachoTargets]{};
+  const auto refined = [&]() {
+    uint32_t changed = 0;
+    bool use_darwin = false;
+    bool installed = true;
+    for (uint32_t i = 0; i < n; ++i) {
+      // REG-MACHO-MIXED-CALL (wasm-first-migration): a local function
+      // or a stub with missing evidence must retain its own call context.
+      if (!rows[i].length) continue;
+      const auto va = rows[i].target;
+      const auto* old = ctx.lookup_name(va);
+      if (rows[i].selector) {
+        // REG-MACHO-SELECTOR-SLOT: an X1 load identifies the dispatch
+        // name only. Preserve external annotations and dynamic ABI loss.
+        if (old || ctx.lookup_call_proto(va)) continue;
+        constexpr char prefix[] = "_objc_msgSend$";
+        char label[sizeof(prefix) + 96]{};
+        const auto len = uint32_t(sizeof(prefix) - 1 + rows[i].length);
+        hex::mem_copy(label, prefix, sizeof(prefix) - 1);
+        hex::mem_copy(label + sizeof(prefix) - 1, rows[i].selector, rows[i].length);
+        const auto sel = hex::decompiler::ir::objc_msgsend_stub_selector({label, len});
+        if (sel.empty()) continue;
+        // Preserve plain C syntax even if ObjC projection cannot represent
+        // this call. Include the VA so flattened ':' and '_' cannot collide.
+        char id[128] = "objc_";
+        uint32_t used = 5;
+        for (unsigned i = 16; i; --i)
+          id[used++] = "0123456789ABCDEF"[(va >> ((i - 1) * 4)) & 15];
+        id[used++] = '_';
+        for (size_t i = 0; i < sel.size(); ++i) id[used++] = sel[i] == ':' ? '_' : sel[i];
+        if (ctx.add_name(va, id, used) == HEX_OK) {
+          auto& entry = ctx.names[ctx.name_count - 1];
+          added[i] = true;
+          entry.supplies_x1 = true;
+          entry.nullary_selector = sel.find(':') == hex::StringView::npos;
+        }
+        continue;
       }
-      continue;
+      const auto sym = imports.symbol(rows[i]);
+      if (old && hex::StringView(old) != sym) continue;
+      const bool format = rows[i].format_arg != 0;
+      if (format && hex_engine_decompile_get_abi_profile() == 2u) continue;
+      uint32_t index = ctx.call_proto_count;
+      if (const auto* p = ctx.lookup_call_proto(va)) {
+        index = uint32_t(p - ctx.call_protos);
+        if (p->proto_flags != inferred || p->leaf_evidence) continue;
+        indices[changed] = index;
+        saved[changed++] = *p;
+      }
+      // REG-MACHO-PRINTF: keep this call-specific evidence private to
+      // this emission. The external prototype API cannot assert a literal.
+      using namespace hex_known_sigs;
+      const uint8_t kinds[] = {PK_PTR, PK_PTR, rows[i].format_arg == 'd' ? PK_INT : PK_PTR};
+      if ((!old && ctx.add_name(va, sym.data(), sym.size()) != HEX_OK) ||
+          (format ? ctx.add_call_proto(va, 3, RET_INT, 1, kinds, 3)
+                  : ctx.add_call_proto(va, 0, RET_UINT64, inferred | verified, nullptr, 0)) != HEX_OK) {
+        installed = false;
+        break;
+      }
+      if (format) {
+        ctx.call_protos[index].verified_printf = true;
+        use_darwin = true;
+      }
+      added[i] = true;
     }
-    const auto sym = imports.symbol(rows[i]);
-    if (old && hex::StringView(old) != sym) continue;
-    if (const auto* p = ctx.lookup_call_proto(va)) {
-      if (p->proto_flags != inferred || p->leaf_evidence) continue;
-      indices[changed] = uint32_t(p - ctx.call_protos);
-      saved[changed++] = *p;
+    // REG-MACHO-DELETE-BIND: RET and B __ZdlPv can disagree about X0.
+    // A rejected refinement must leave the original partial display intact.
+    // An unconfigured session defaults to AAPCS64. The verified libSystem
+    // call requires Darwin stack varargs only during this Mach-O emission.
+    const auto* previous = g_default_decomp_session.abi;
+    if (use_darwin && !previous) g_default_decomp_session.abi = &kDarwinProfile;
+    const auto status = installed ? emit() : HEX_ERR_UNSUPPORTED;
+    g_default_decomp_session.abi = previous;
+    ctx.name_count = names;
+    ctx.call_proto_count = protos;
+    for (uint32_t i = 0; i < changed; ++i) ctx.call_protos[indices[i]] = saved[i];
+    return status;
+  };
+  auto status = refined();
+  if (status != HEX_OK) {
+    // REG-MACHO-FP-RETRY (wasm-first-migration): in fixture 4921 the
+    // D0 return of CACurrentMediaTime rejects the combined refinement.
+    // Retry once from the original context, retaining unrelated selectors
+    // and GP imports. Do not discard an existing user name or prototype.
+    bool skip_fp = false, keep = false;
+    for (uint32_t i = 0; i < n; ++i) {
+      if (!added[i]) continue;
+      hex::abi::CallPrototype proto{};
+      hex::abi::TypeDesc args[8]{};
+      if (!rows[i].selector && hex::decompiler::passes::resolve_known_library_call_proto(
+              imports.symbol(rows[i]).data(), &proto, args, 8, true) && proto.has_return &&
+          proto.ret.type_name && (hex::StringView(proto.ret.type_name) == "double" ||
+                                  hex::StringView(proto.ret.type_name) == "float")) {
+        rows[i].length = 0;
+        skip_fp = true;
+      } else {
+        keep = true;
+      }
     }
-    if ((!old && ctx.add_name(va, sym.data(), sym.size()) != HEX_OK) ||
-        ctx.add_call_proto(va, 0, 9, inferred | verified, nullptr, 0) != HEX_OK) {
-      installed = false;
-      break;
-    }
+    if (skip_fp && keep) status = refined();
   }
-  // REG-MACHO-DELETE-BIND: RET and B __ZdlPv can disagree about X0.
-  // A rejected refinement must leave the original partial display intact.
-  const auto status = installed ? emit() : HEX_ERR_UNSUPPORTED;
-  ctx.name_count = names;
-  ctx.call_proto_count = protos;
-  for (uint32_t i = 0; i < changed; ++i) ctx.call_protos[indices[i]] = saved[i];
   return status == HEX_OK ? status : emit();
 }
 

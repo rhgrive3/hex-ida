@@ -1312,7 +1312,7 @@ test('REG-CALLEE-DISPLAY-RANGES: a distant branch must also preserve the forward
 
 // REG-MACHO-DELETE-BIND. One linked ARM64 text page, a constant data
 // page and a link-edit page. Offsets in this image are relative to __TEXT.
-function deleteImportFixture({weak = false, stripped = false, local = null, selector = false, forward = false, sends = 0, jump = false} = {}) {
+function deleteImportFixture({print = null, weak = false, stripped = false, local = null, selector = false, forward = false, sends = 0, jump = false} = {}) {
   const base = 0x100000000n;
   const fileBytes = new Uint8Array(selector ? 0x10000 : 0xc000);
   const view = new DataView(fileBytes.buffer);
@@ -1345,12 +1345,13 @@ function deleteImportFixture({weak = false, stripped = false, local = null, sele
     }
     cmd += size;
   }
-  const textSize = sends ? (sends + 3) * 4 : local ? 0x200 : forward ? 36 : 8;
+  const textSize = print ? 4 * print.words.length : sends ? (sends + 3) * 4 : local ? 0x200 : forward ? 36 : 8;
   const namesAt = sends ? 0x3600 : 0x2400;
   const stubHeader = cmd + 72 + 80;
   segment('__TEXT', 0, 5, [
     ['__text', 0x1000, textSize, 0x80000400],
     ['__stubs', 0x2000, 12, 0x80000408, 12],
+    ...(print ? [['__const', 0x2300, 16, 0], ['__cstring', 0x2400, 96, 2]] : []),
     ...(selector ? [['__objc_stubs', 0x2200, 32 * (sends || 1), 0x80000400],
       ['__objc_methname', namesAt, 10, 2]] : []),
   ]);
@@ -1399,6 +1400,14 @@ function deleteImportFixture({weak = false, stripped = false, local = null, sele
   u64(0x4108, 1n << 63n); // bind to import 0
   u32(fixups + 80, (1 << 9) | (weak ? 0xfd : 1)); // symbol pool offset 1, weak lookup or library ordinal 1
   ascii(fixups + 85, '__ZdlPv');
+  if (print) {
+    ascii(dylib, '/usr/lib/libSystem.B.dylib');
+    ascii(fixups + 85, '_printf');
+    ascii(0x2400, print.format);
+    u32(0x2300, print.entry);
+    words.splice(0, words.length, ...print.words);
+    put(0x1000, words);
+  }
   if (selector) {
     ascii(dylib, '/usr/lib/libobjc.A.dylib');
     if (forward) {
@@ -1561,6 +1570,33 @@ test('REG-MACHO-SELECTOR-SLOT: both loads and both chains must agree', () => {
   }
 });
 
+// REG-MACHO-PRINTF: STP at SP+16 is a saved frame, not a third
+// conversion. A computed jump into the ADD or BL invalidates the proof.
+test('REG-MACHO-PRINTF: require exact literal, slot pair and intact control flow', () => {
+  function render(format, {table = false, entry = 0, bypass = false, twice = false} = {}) {
+    const words = [0xd10083ff, 0xa9017bfd, 0x910043fd]; // 32-byte frame
+    if (table) words.push(
+      0x71000c3f, 0x54000108, 0xaa0003f3, 0x2a0103e8, // CMP W1,#3 / B.HI default
+      0xb0000009, 0x910c0129, 0x1000008a, 0x3868692b, // X9 = table, X10 = BR + 4
+      0x8b0b094a, 0xd61f0140, 0xd503201f);
+    if (bypass) words.push(0xb4000061); // CBZ X1 into ADD
+    words.push(0xa90007e0, 0xb0000000, 0x91100000); // STP X0,X1,[SP]; X0 = format
+    words.push(0x94000000 | (0x400 - words.length));
+    if (twice) words.push(0x94000000 | (0x400 - words.length));
+    words.push(0x52800000, 0xa9417bfd, 0x910083ff, 0xd65f03c0);
+    return deleteImportFixture({print:{words, format, entry}}).run().pseudocode;
+  }
+  for (const [format, table] of [['%% %s %s', false], ['%s: %d', true]]) {
+    const body = render(format, {table});
+    assert.match(body, /_printf\(\(const char\*\)[^;]+,/);
+    if (table) assert.match(body, /, \(int32_t\)/);
+  }
+  for (const format of ['%s %n', '%s %s %s', '%s', '%s %*d', '%s %d%', '%s %d' + 'x'.repeat(96)])
+    assert.doesNotMatch(render(format), /_printf/);
+  for (const options of [{bypass:true}, {twice:true}, {table:true,entry:4}, {table:true,entry:255}])
+    assert.doesNotMatch(render('%s %d', options), /_printf/);
+});
+
 // REG-MACHO-LARGE-CALLER: 33 direct targets used to lose every import.
 // Keep the whole plan or none, including the final selector across batches.
 test('REG-MACHO-LARGE-CALLER: bounded selector batches and computed branch guard', () => {
@@ -1575,4 +1611,51 @@ test('REG-MACHO-LARGE-CALLER: bounded selector batches and computed branch guard
     assert.doesNotMatch(result.pseudocode, /_itemCount/);
     assert.ok(result.partial);
   }
+});
+
+// REG-MACHO-FP-RETRY. Fixture 4921 lost the verified retain/release
+// and selector names when the engine rejected the combined D0 evidence.
+// Use two libSystem binds here to exercise the same retry on a tiny image.
+function mixedFpImportFixture(store) {
+  const f = deleteImportFixture({local:[0xd65f03c0]});
+  f.ascii(f.dylib, '/usr/lib/libSystem.B.dylib');
+  f.u64(f.stubHeader + 40, 24); // two 12-byte stubs
+  f.u32(0x2004, 0xf9408210); // LDR X16,[X16,#0x100]
+  f.u32(0x200c, 0xd0000010);
+  f.u32(0x2010, 0xf9408610); // LDR X16,[X16,#0x108]
+  f.u32(0x2014, 0xd61f0200);
+  f.u64(0x4100, (1n << 63n) | (2n << 51n));
+  f.u64(0x4108, (1n << 63n) | 1n);
+  f.u32(f.fixups + 12, 88); // pool after two chained imports
+  f.u32(f.fixups + 16, 2);
+  f.u32(f.fixups + 84, (7 << 9) | 1);
+  f.ascii(f.fixups + 89, '_atof');
+  f.ascii(f.fixups + 95, '_strlen');
+  const words = [
+    0xa9be53f3, 0xa9017bfd, 0xaa0003f3, 0xaa0103f4, // preserve X0/X1 in X19/X20
+    0x940003ff, 0xaa1303e0, 0x940003fa, store, // BL strlen, MOV X0,X19, BL atof, STR
+    0xa9417bfd, 0xa8c253f3, 0xd65f03c0,
+  ];
+  words.forEach((w,i) => f.u32(0x1000 + 4*i, w));
+  return extra => f.run({words, ...extra});
+}
+
+test('REG-MACHO-FP-RETRY: a rejected D0 result keeps unrelated imports and explicit names', () => {
+  const run = mixedFpImportFixture(0x3d800280); // STR Q0,[X20] needs more than D0
+  const result = run();
+  assert.match(result.pseudocode, /extern __SIZE_TYPE__ _strlen\(const char\*\);/);
+  assert.match(result.pseudocode, /sub_100002000/);
+  assert.doesNotMatch(result.pseudocode, /_atof|sub_10000200C/);
+  assert.ok(result.lossReasons.includes('unknown-call-arguments'));
+  const renamed = run({symbolFor:a => a === 0x100002000n ? 'priorName' : null});
+  assert.match(renamed.pseudocode, /priorName/);
+  assert.doesNotMatch(renamed.pseudocode, /_atof/);
+  assert.ok(renamed.lossReasons.includes('unknown-call-arguments'));
+});
+
+test('REG-MACHO-FP-RETRY: a compatible scalar use keeps both verified prototypes', () => {
+  const result = mixedFpImportFixture(0xfd000280)(); // STR D0,[X20]
+  assert.match(result.pseudocode, /extern double _atof\(const char\*\);/);
+  assert.match(result.pseudocode, /extern __SIZE_TYPE__ _strlen\(const char\*\);/);
+  assert.deepEqual(result.lossReasons, []);
 });

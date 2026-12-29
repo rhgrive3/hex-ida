@@ -324,7 +324,7 @@ const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
       {"aligned_alloc", {ptr, sizes, 2}}, {"realloc", {ptr, resize, 2}},
       {"free", {CType::void_t(), resize, 1}},
       {"strlen", {size, text, 1}}, {"puts", {i32, text, 1}},
-      {"printf", {i32, text, 1, true}},
+      {"printf", {i32, text, 1, true}}, {"_printf", {i32, text, 1, true}},
       {"strcmp", {i32, text, 2}}, {"strncmp", {i32, text, 3}},
       {"memcmp", {i32, compare, 3}}, {"memcpy", {ptr, copy, 3}},
       {"memmove", {ptr, copy, 3}}, {"memset", {ptr, fill, 3}},
@@ -4191,6 +4191,19 @@ struct LoweringCtx {
       if (site && !fail_closed_unproto_decl) {
         if (const auto* sig = library_signature(*site, direct_callee, argc, direct_ret)) {
           call_e->call_sig = sig;
+          // REG-DARWIN-PRINTF-SLOTS (test_verified_darwin_printf_slots):
+          // only the verified %s,%s and %s,%d calls use this spelling.
+          // Anonymous pointers need the character type at the call itself.
+          if (direct_callee == "_printf" && argc == 3u && site->arg_count == argc &&
+              !site->variadic_extent_unknown && site->fixed_param_count == 1u) {
+            for (uint32_t i = 1u; i < argc; ++i) {
+              const auto& binding = site->abi.args[i];
+              if (binding.abi_class != hex::abi::AbiClass::POINTER || !binding.is_variadic_anonymous) continue;
+              auto*& arg = call_e->args[i];
+              arg = required_cast(sig->param_types[0], arg, ins.pc, ins.block);
+              if (!arg) return nullptr;
+            }
+          }
           // REG-MACHO-FRAME-PTR (test_verified_macho_frame_pointer):
           // an escaped SP+8 byte array passed to _objc_initWeak needs
           // void**, not the ABI's generic void*. Keep the exact pointer

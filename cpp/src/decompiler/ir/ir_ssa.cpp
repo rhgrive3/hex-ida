@@ -10347,6 +10347,20 @@ static bool unproto_arg_source_fails(const SsaFunction& fn, uint32_t root, bool 
   return false;
 }
 
+// REG-CALLEE-VOID-X0 (test_overwritten_x0): the input must be the
+// direct result of a call independently known to return void. A scalar,
+// an inferred prototype or a join cannot establish this origin.
+static bool drops_stale_x0(const SsaFunction& fn, const SsaCallRegSnapshot& sn,
+                           const SsaBuildOptions::SsaCallArgRootInfo& info) {
+  if (info.replaces_x0) return true;
+  if (!info.overwrites_void_x0 || !fn.call_arg_roots_v2 || sn.gp[0] >= fn.num_insts) return false;
+  const IrInst& prev = fn.insts[sn.gp[0]];
+  if (prev.op != OP_CALL || prev.dead) return false;
+  SsaBuildOptions::SsaCallArgRootInfo root{};
+  return fn.call_arg_roots_v2(fn.call_arg_roots_user, sn.gp[0], prev.imm, &root) &&
+         root.ret_proto_known && root.ret_is_void && !root.proto_inferred && !root.leaf_preserves_arg_tail;
+}
+
 // #10212 (test_objc_dispatch_display_native): keep the same input
 // positions before DCE and in the final argument list. A clobber, mixed
 // bank, or missing register cannot establish a forwarded GP prefix.
@@ -10959,7 +10973,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           // cannot consume a preceding void call's X0. Stop the inline
           // guess at position zero. A prepared X1 or any FP input still
           // needs its original position. Never set proto_known here.
-          if (!indirect && info.replaces_x0 && gp_count <= 1u && !fp_count &&
+          if (!indirect && drops_stale_x0(fn, sn, info) && gp_count <= 1u && !fp_count &&
               !info.selector_stub && !info.msgsend_slots && !info.forwarded_gp_end) {
             ci.src0 = ci.src1 = ci.src2 = kNoVal;
             continue;
@@ -11384,7 +11398,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r)
         if (is_written_live_arg(sn.vec[r], REG_CLASS_VEC, r)) fp_count = r + 1u;
       // Use the same boundary as the pre-DCE roots above.
-      if (info.replaces_x0 && gp_count <= 1u && !fp_count &&
+      if (drops_stale_x0(fn, sn, info) && gp_count <= 1u && !fp_count &&
           !info.selector_stub && !info.msgsend_slots && !info.forwarded_gp_end &&
           call_ins.src0 == kNoVal && call_ins.src1 == kNoVal && call_ins.src2 == kNoVal)
         continue;

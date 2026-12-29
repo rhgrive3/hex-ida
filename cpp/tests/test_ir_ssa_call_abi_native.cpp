@@ -19887,7 +19887,92 @@ static void test_stack_frame_dependency_limit() {
   }
 }
 
+// REG-DARWIN-PRINTF-SLOTS: the adjacent saved X29 must stay a spill,
+// and STP X8,X1 supplies exactly the low word of X1 for a proven %d.
+static void test_verified_darwin_printf_slots() {
+  constexpr auto darwin = Arm64AbiVariant::DARWIN_ARM64;
+  for (bool integer : {false, true}) {
+    for (unsigned mode = 0u; mode < 6u; ++mode) {
+      const uint32_t prog[] = {
+          enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16), enc_movz(0u, 0x700u),
+          enc_movz(8u, 0x800u), enc_movz(1u, 0x900u), enc_stp_x_off(8u, 1u, 31u, 0),
+          mode == 5u ? 0x390023e2u : 0xd503201fu, // STRB W2,[SP,#8] or NOP
+          enc_bl(16), enc_ldp_x_off(29u, 30u, 31u, 16), enc_add_sp(32u), enc_ret(),
+      };
+      TypeDesc str = t_ptr("const char *");
+      TypeDesc args[] = {str, mode == 4u ? t_ptr("void *") : str,
+                         integer ? t_int("int", 32u) : str};
+      ProtoEntry e{bl_target(7u, 16), make_proto(args, 3u)};
+      e.proto.variadic = true;
+      e.proto.fixed_param_count = 1;
+      e.proto.library_proto = mode != 1u;
+      e.proto.name_only = mode == 2u;
+      e.proto.caller_inferred = mode == 3u;
+      e.proto.has_return = true;
+      e.proto.ret = t_int("int", 32u);
+      ProtoTable pt{&e, 1u, 0u};
+      Built b;
+      build(b, prog, 11u, false, darwin, &pt);
+      CHECK(b.table.count == 1u && b.table.sites[0].variadic_extent_unknown);
+      SsaCallProtoLookup lookup{resolve_proto, &pt};
+      b.site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+      CHECK(materialize_ssa_call_sites(b.fn, darwin, &lookup, b.site_arena, &b.table,
+                                       nullptr, false) == HEX_OK);
+      CHECK(b.table.count == 1u);
+      const auto& s = b.table.sites[0];
+      CHECK(s.arg_count == 3u && s.fixed_param_count == 1u && s.variadic_arg_count == 0u);
+      CHECK(s.arg_value_ids[0] == def_at(b.fn, 2u));
+      CHECK(s.arg_value_ids[1] == def_at(b.fn, 3u));
+      CHECK(s.variadic_extent_unknown == (mode != 0u && mode != 5u));
+      if (mode == 5u || (integer && mode != 0u)) {
+        CHECK(s.arg_value_ids[2] == kNoVal);
+      } else {
+        CHECK(s.arg_value_ids[2] == def_at(b.fn, 4u));
+      }
+    }
+  }
+  // Forward a real X1 including arbitrary high bits. The %d conversion
+  // consumes the low 32 only. Both %s conversions take character pointers.
+  const uint32_t caller[] = {
+      enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16),
+      enc_stp_x_off(2u, 1u, 31u, 0), enc_bl(16),
+      enc_ldp_x_off(29u, 30u, 31u, 16), enc_add_sp(32u), enc_ret(),
+  };
+  for (bool integer : {false, true}) {
+    TypeDesc str = t_ptr("const char *");
+    TypeDesc args[] = {str, str, integer ? t_int("int", 32u) : str};
+    ProtoEntry e{bl_target(3u, 16), make_proto(args, 3u)};
+    e.proto.variadic = true;
+    e.proto.fixed_param_count = 1;
+    e.proto.library_proto = true;
+    e.proto.has_return = true;
+    e.proto.ret = t_int("int", 32u);
+    ProtoTable pt{&e, 1u, 0u};
+    SsaCallProtoLookup lookup{resolve_proto, &pt};
+    hex::decompiler::UserDecompileContext user{};
+    CHECK(user.add_name(e.target, "_printf", 7u) == HEX_OK);
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = caller;
+    in.word_count = 7u;
+    in.base_addr = kBase;
+    in.abi_variant = darwin;
+    in.protos = &lookup;
+    in.user_ctx = &user;
+    in.output_intent = IrV2OutputIntent::Display;
+    IrV2Result result{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &result) == HEX_OK);
+    CHECK(result.validate.ok && result.text && !(result.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
+    CHECK(std::strstr(result.text, "extern int32_t _printf(const char*, ...);"));
+    CHECK(std::strstr(result.text, integer ? "(const char*)a3, (int32_t)a2)" :
+                                            "(const char*)a3, (const char*)a2)"));
+  }
+}
+
 int main() {
+  test_verified_darwin_printf_slots();
   test_stack_frame_dependency_limit();
   test_reuse_call_table_for_leaf();
   test_resume_receiver_record();

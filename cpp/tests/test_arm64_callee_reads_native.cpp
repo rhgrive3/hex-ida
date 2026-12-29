@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "decompiler/ir/arm64_callee_reads.hpp"
+#include "decompiler/known_call_sigs_table.hpp"
+#include "decompiler/user_context.hpp"
 #include "engine_runtime.hpp"
 
 using namespace hex::decompiler::ir;
@@ -359,6 +361,42 @@ static void test_overwritten_x0() {
   }
   const std::vector<uint32_t> controls = {save, 0xd28000e1u, bl(2u, 0x100u), restore, ret};
   CHECK(run(controls, accessor, flags) == run(controls, {}, flags));
+  // REG-CALLEE-VOID-X0: a verified void release cannot supply X0 to
+  // MOV W0,#2; MOV W1,#13; MOV W2,#0; BL init. Keep other origins.
+  using namespace hex_known_sigs;
+  const std::vector<uint32_t> init{save, 0x52800040u, 0x528001a1u, 0x52800002u, bl(4u, 0x300u), restore, ret};
+  const uint8_t kind = PK_PTR;
+  auto bind_first = [&](uint32_t ret_kind) {
+    hex_engine_user_ctx_reset();
+    CHECK(hex_engine_user_ctx_add_call_proto(kVa + 0x800u, 1u, ret_kind, 0u, &kind, 1u) == HEX_OK);
+  };
+  CHECK(run(caller, init, flags) == run(caller, {}, flags));
+  bind_first(RET_UINT64);
+  CHECK(run(caller, init, flags) == run(caller, {}, flags));
+  bind_first(RET_VOID);
+  const auto unresolved = run(caller, {}, flags);
+  CHECK(unresolved.find("return sub_100400();") == std::string::npos);
+  const auto fixed = run(caller, init, flags);
+  CHECK(fixed.find("__hex_unknown_post_call_x(") == std::string::npos);
+  CHECK(fixed.find("return sub_100400();") != std::string::npos);
+  for (uint32_t w : {0xaa0003e0u, 0xf2800020u, 0xaa1403e0u, 0x91000420u, 0x00ffffffu}) {
+    auto other = init;
+    other[1] = w;
+    CHECK(run(caller, other, flags) == unresolved);
+  }
+  auto mapped = init;
+  mapped[4] = bl(4u, 7u);
+  mapped.push_back(0xaa0103e0u);  // Reads the wrapper's W1, not the caller's.
+  mapped.push_back(ret);
+  CHECK(run(caller, mapped, flags) == fixed);
+  for (uint32_t pos : {2u, 3u}) {
+    auto other = mapped;
+    other[pos] = 0x52800040u;  // An incoming inline position could still escape.
+    CHECK(run(caller, other, flags) == unresolved);
+  }
+  const std::vector<uint32_t> with_x1 = {save, bl(1u, 0x200u), 0xd28000e1u, bl(3u, 0x100u), restore, ret};
+  CHECK(run(with_x1, init, flags) == run(with_x1, {}, flags));
+  hex_engine_user_ctx_reset();
   hex_engine_scratch_reset();
 }
 

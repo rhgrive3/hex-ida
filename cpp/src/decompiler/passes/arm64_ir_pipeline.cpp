@@ -367,6 +367,14 @@ static bool fill_proto_from_entry(
     st->arg_buf[i] = make_param_type_desc(pe->arg_kinds[i]);
   }
   out->args = (clamped_arg_count > 0u) ? st->arg_buf : nullptr;
+  // REG-MACHO-PRINTF: only X0 is fixed. The two optional argument types
+  // come from the checked literal, never the number of live stack slots.
+  if (st->display && pe->verified_printf) {
+    out->library_proto = true;
+    out->fixed_param_count = 1;
+    for (uint32_t i = 0; i < clamped_arg_count; ++i)
+      if (pe->arg_kinds[i] == hex_known_sigs::PK_PTR) st->arg_buf[i].type_name = "const char *";
+  }
   // REG-ARM64-SPILL-PAIR (test_spilled_word_leaf): an inferred input
   // mask with RET_NONE proves no result shape. Even a uint64_t placeholder
   // would reject a caller reading both X0 and X1 after BL.

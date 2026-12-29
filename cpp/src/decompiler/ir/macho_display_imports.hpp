@@ -2,6 +2,7 @@
 
 #include <hex_core/hex_core.hpp>
 #include "ir_objc_swift.hpp"
+#include "arm64_decode.hpp"
 
 namespace hex::decompiler::ir {
 
@@ -12,13 +13,15 @@ namespace hex::decompiler::ir {
 class MachoDisplayImports {
  public:
   struct Range { uint32_t offset, size; };
-  struct Row { uint64_t target; uint32_t offset, length; const char* selector; };
+  struct Row { uint64_t target; uint32_t offset, length; const char* selector; char format_arg; };
+  struct Caller { const uint32_t* words; uint32_t count; uint64_t base; };
   static constexpr uint32_t header_limit = 65536, payload_limit = 1024 * 1024;
   static constexpr uint32_t batch = 32, max_targets = 4 * batch;
   enum Part { Stubs, Pointers, Fixups, Symbols, Indirect, Strings, Parts };
 
   uint32_t run(const uint8_t* head, uint32_t size, Row* rows, uint32_t count,
-               Range* request, const uint8_t* bytes, uint32_t length, Range* extra = nullptr) {
+               Range* request, const uint8_t* bytes, uint32_t length, Range* extra = nullptr,
+               Caller caller = {nullptr, 0, 0}) {
     *this = {};
     if (!head || !rows || !count || count > max_targets || !request || size < 32 ||
         !parse(head, size)) return 0;
@@ -30,6 +33,7 @@ class MachoDisplayImports {
     for (uint32_t i = 0; i < count; ++i) {
       rows[i].offset = rows[i].length = 0;
       rows[i].selector = nullptr;
+      rows[i].format_arg = 0;
       has_stub |= stub(rows[i].target) || selector_stub(rows[i].target);
     }
     if (!has_stub) return 0;
@@ -43,15 +47,27 @@ class MachoDisplayImports {
     }
     if (!bytes) return total;
     if (length < total || length > payload_limit || !parse_chains()) return 0;
-    const auto added = selectors(rows, count, bytes + total, length - total, payload_limit - total, extra);
+    Row* format = nullptr;
+    bool has_selector = false, duplicate = false, resolved = false;
+    for (uint32_t i = 0; i < count; ++i) {
+      auto& row = rows[i];
+      has_selector |= selector_stub(row.target);
+      if (!stub(row.target)) continue;
+      resolve(row);
+      if (!row.length) continue;
+      if (symbol(row) == "_printf") {
+        duplicate |= format != nullptr;
+        format = &row;
+        row.length = 0;  // A variadic name alone never proves its arguments.
+      } else resolved = true;
+    }
+    const uint32_t added = has_selector
+        ? selectors(rows, count, bytes + total, length - total, payload_limit - total, extra)
+        : (format && !duplicate ? printf_inputs(*format, caller, bytes + total, length - total,
+                                                 payload_limit - total, extra) : 0);
     if (extra) return added;
     if (length != total + added) return 0;
-    bool resolved = added != 0;
-    for (uint32_t i = 0; i < count; ++i) {
-      if (!stub(rows[i].target)) continue;
-      resolve(rows[i]);
-      resolved |= rows[i].length != 0;
-    }
+    resolved |= has_selector ? added != 0 : format && format->length;
     return resolved ? length : 0;
   }
 
@@ -69,7 +85,7 @@ class MachoDisplayImports {
   struct Chain { uint32_t page_size, pages, starts; };
   Chain got_chain_{};
   uint32_t imports_ = 0, names_ = 0, count_ = 0;
-  Range sends_{}, refs_{}, methods_{};
+  Range sends_{}, refs_{}, methods_{}, literals_{}, constants_{};
   uint64_t send_va_ = 0, ref_va_ = 0, method_va_ = 0, ref_segment_ = 0;
   uint32_t ref_index_ = 0;
   bool selector_stub(uint64_t va) const {
@@ -138,6 +154,15 @@ class MachoDisplayImports {
           if (text(s + 16, 16) != seg || addr < previous || !fits(addr, n, va + mem)) return false;
           previous = addr + n;
           const auto name = text(s, 16);
+          if (seg == "__TEXT" && (name == "__cstring" || name == "__const")) {
+            auto& r = name == "__cstring" ? literals_ : constants_;
+            const auto pos = u32(s + 48);
+            if (r.offset || !n || !fits(addr - va, n, bytes) || addr - va != pos || pos < end ||
+                u32(s + 56) || u32(s + 60) || u32(s + 64) != (name == "__cstring" ? 2u : 0u))
+              r = {UINT32_MAX, 0};
+            else r = {pos, uint32_t(n)};
+            continue;
+          }
           if (name != "__stubs" && name != "__got" && name != "__objc_selrefs" &&
               name != "__objc_methname" && name != "__objc_stubs") continue;
           if (!n || !fits(addr - va, n, bytes) || file + (addr - va) != u32(s + 48) ||
@@ -338,7 +363,7 @@ class MachoDisplayImports {
         name == "_swift_allocObject" || name == "_swift_deallocObject" ||
         name == "_swift_deallocClassInstance" || name == "_swift_beginAccess" ||
         name == "_swift_endAccess") return Swift;
-    if (name == "___stack_chk_fail" || name == "__Unwind_Resume" || name == "___assert_rtn" ||
+    if (name == "_printf" || name == "___stack_chk_fail" || name == "__Unwind_Resume" || name == "___assert_rtn" ||
         name == "_dispatch_async" || name == "_malloc" || name == "_calloc" || name == "_free" ||
         name == "_bzero" || name == "_memcpy" || name == "_memmove" || name == "_memset" ||
         name == "_memcmp" || name == "_strcmp" || name == "_strlen") return System;
@@ -388,6 +413,86 @@ class MachoDisplayImports {
     const uint64_t page = pc & ~4095ull;
     const uint64_t addr = page + displacement;
     return (displacement < 0 ? addr > page : addr < page) ? 0 : addr;
+  }
+
+  // REG-MACHO-PRINTF (wasm-first-migration): Darwin places both optional
+  // arguments at SP. Require a single use of this stub and an uninterrupted
+  // STP; ADRP X0; ADD X0; BL. Otherwise a target-wide prototype is unsafe.
+  static uint64_t literal(Caller c, uint32_t i, uint32_t reg) {
+    DecInsn d{};
+    const auto add = c.words[i + 1];
+    if ((c.words[i] & 0x9f00001f) != (0x90000000 | reg) ||
+        (add & 0xffc003ff) != (0x91000000 | reg << 5 | reg) ||
+        !decode_arm64_word(c.words[i], c.base + i * 4, c.base, c.count, &d)) return 0;
+    return d.target_addr + ((add >> 10) & 4095);
+  }
+
+  uint32_t printf_inputs(Row& row, Caller c, const uint8_t* bytes, uint32_t length,
+                         uint32_t limit, Range* extra) const {
+    if (!c.words || c.count < 4 || c.count > 256 || !literals_.size ||
+        !fits(c.base, 4 * c.count, UINT64_MAX)) return 0;
+    const auto* w = c.words;
+    uint32_t call = 0, branch = 0;
+    Range table{};
+    bool entry[256]{};
+    for (uint32_t i = 0; i < c.count; ++i) {
+      DecInsn d{};
+      if (!decode_arm64_word(w[i], c.base + 4 * i, c.base, c.count, &d)) return 0;
+      if (d.kind >= DEC_B && d.kind <= DEC_BL) {
+        if (d.target_addr == row.target) {
+          if (call || i < 3 || d.kind != DEC_BL) return 0;
+          call = i;
+        }
+        if (d.target_idx < c.count) entry[d.target_idx] = true;
+      } else if (d.kind == DEC_BR) {
+        // A bounded unsigned byte switch may jump past the pair store.
+        // Check the guard, address calculation AND every table destination.
+        if (branch || i < 9 || w[i] != 0xd61f0140 || (w[i-9] & 0xfffc03ff) != 0x7100003f ||
+            (w[i-8] & 0xff00001f) != 0x54000008 || w[i-7] != 0xaa0003f3 ||
+            w[i-6] != 0x2a0103e8 || w[i-3] != 0x1000008a || w[i-2] != 0x3868692b ||
+            w[i-1] != 0x8b0b094a) return 0;
+        const auto addr = literal(c, i-5, 9) - image_;
+        const uint32_t n = 1 + ((w[i-9] >> 10) & 255);
+        if (addr < constants_.offset || !fits(addr - constants_.offset, n, constants_.size)) return 0;
+        table = {uint32_t(addr), n};
+        branch = i;
+      }
+    }
+    if (!call || (w[call-3] & 0xffff83e0) != 0xa90003e0) return 0;
+    const auto addr = literal(c, call-2, 0) - image_;
+    if (addr < literals_.offset || addr - literals_.offset >= literals_.size) return 0;
+    const uint32_t available = literals_.size - uint32_t(addr - literals_.offset);
+    const Range string{uint32_t(addr), available < 96 ? available : 96};
+    const auto total = string.size + table.size;
+    if (total > limit) return 0;
+    if (extra && !length) {
+      extra[0] = string;
+      extra[1] = table;
+      return total;
+    }
+    if (extra || length != total) return 0;
+    for (uint32_t i = 0; i < table.size; ++i) {
+      const uint32_t dest = branch + 1 + bytes[string.size + i];
+      if (dest >= c.count) return total;
+      entry[dest] = true;
+    }
+    if (branch) for (uint32_t i = branch-8; i <= branch; ++i) if (entry[i]) return total;
+    if (entry[call-2] || entry[call-1] || entry[call]) return total;
+    const auto fmt = text(bytes, string.size);
+    char spec[2]{};
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < fmt.size(); ++i) {
+      if (fmt[i] != '%') continue;
+      if (++i == fmt.size()) return total;
+      if (fmt[i] == '%') continue;
+      if (count == 2 || (fmt[i] != 's' && fmt[i] != 'd')) return total;
+      spec[count++] = fmt[i];
+    }
+    if (count == 2 && spec[0] == 's') {
+      row.length = sizeof("_printf") - 1;
+      row.format_arg = spec[1];
+    }
+    return total;
   }
 
   void resolve_got(Row& row, uint64_t addr, uint32_t stub_id) const {

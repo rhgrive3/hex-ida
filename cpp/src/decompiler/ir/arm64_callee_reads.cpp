@@ -576,7 +576,7 @@ bool exact_gp_operands(const DecInsn& d) {
 // replaces X0 on both paths. The BL target and the eventual tail jump
 // may be unmapped. Prove this local fact independently of the complete
 // read set, without making any claim about stack arguments or callees.
-bool replaces_x0_before_call(const Ctx& c, uint64_t entry) {
+bool replaces_x0_before_call(const Ctx& c, uint64_t entry, bool& overwrites_void_x0) {
   // Forward-only paths through one bounded display prefix. A bit means
   // an incoming register may still reach this PC. Union at joins keeps
   // the unwritten path, even when the other arm did write X0.
@@ -585,7 +585,7 @@ bool replaces_x0_before_call(const Ctx& c, uint64_t entry) {
   uint64_t reached = 1u;
   uint64_t incoming[limit]{};
   incoming[0] = kAll | flags;
-  bool call = false, exit = false;
+  bool call = false, exit = false, mapped = false, all_inline_replaced = true;
   for (uint32_t i = 0u; i < limit; ++i) {
     if (!((reached >> i) & 1u)) continue;
     const uint64_t pc = entry + i * 4ULL;
@@ -600,7 +600,11 @@ bool replaces_x0_before_call(const Ctx& c, uint64_t entry) {
       // to MOV X0,X1; RET observes the incoming X1. Leave such calls
       // and local jumps to the full analysis, including their positions.
       uint32_t destination = 0u;
-      if (d.kind != DEC_RET && fetch(c, d.target_addr, &destination)) return false;
+      if (d.kind != DEC_RET && fetch(c, d.target_addr, &destination)) {
+        if (d.kind != DEC_BL) return false;
+        mapped = true;
+      }
+      if (incoming[i] & 7u) all_inline_replaced = false;
       if (d.kind == DEC_BL) call = true;
       else exit = true;
       continue;
@@ -626,7 +630,11 @@ bool replaces_x0_before_call(const Ctx& c, uint64_t entry) {
   }
   // Only a guarded call with an independent fast exit. An unguarded
   // wrapper could simply supply X0 and forward all its other inputs.
-  return call && exit;
+  // REG-CALLEE-VOID-X0 (test_overwritten_x0): MOV W0,#2; MOV W1,#13;
+  // MOV W2,#0; BL init kills the entire inline X0..X2 guess before
+  // even a mapped child can consume it. Never infer the wrapper's arity.
+  overwrites_void_x0 = call && all_inline_replaced;
+  return call && exit && !mapped;
 }
 
 bool analyze_body(Ctx& c, uint32_t self, Node* result) {
@@ -1072,7 +1080,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     if (n == UINT32_MAX || c.nodes[n].queued) continue;
     // This fact concerns only the prefix before any unexamined code.
     // Keep the complete ABI proof below independent and fail closed.
-    out[i].replaces_x0 = replaces_x0_before_call(c, targets[i]);
+    out[i].replaces_x0 = replaces_x0_before_call(c, targets[i], out[i].overwrites_void_x0);
     // Outlined fragments use their caller's locals in X9-X29, change X19-X29 or
     // move SP. A C call expresses none of that, so nothing may be concluded
     // from the argument registers of such a callee.

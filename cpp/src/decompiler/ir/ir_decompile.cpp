@@ -1630,7 +1630,10 @@ static bool resolve_call_arg_roots_v2(void* user,
     const auto* map = ctx->mapped;
     if (map && target && target != map->base_addr) {
       const auto* r = find_callee_reads(map->callee_reads, map->callee_reads_count, target);
-      if (r && ctx->display) out->replaces_x0 = r->replaces_x0;
+      if (r && ctx->display) {
+        out->replaces_x0 = r->replaces_x0;
+        out->overwrites_void_x0 = r->overwrites_void_x0;
+      }
       if (r && !r->stack) {
         uint32_t mask = r->entry_gp_inputs;
         if (mask && !(mask & (mask + 1u)) && (r->reads & ~(1ULL << 30u)) == mask) {
