@@ -45,7 +45,7 @@ test('REG-MEMBER-MASKED-LOOP: bytes joined with a reversed key, plus an amount, 
   const rows = await forms(p => { setter(p); earn(p); });
   assert.deepEqual(rows.map(r => r.name), ['earn']);
   assert.deepEqual([rows[0].detail.adds, rows[0].detail.subtracts], [true, false]);
-  assert.deepEqual(rows[0].detail.masked, { parameter:1, offset:4n, key:8n, size:4, reversed:2 });
+  assert.deepEqual(rows[0].detail.masked, { parameter:1, offset:4n, key:8n, size:4, reversed:2, setter:true });
 });
 
 test('REG-MEMBER-MASKED: two words of one object joined, changed and handed to its setter', async () => {
@@ -56,7 +56,8 @@ test('REG-MEMBER-MASKED: two words of one object joined, changed and handed to i
     // The same key joins the new value again.
     p.fn('inlined', code(addw(8, 8, 1), op.ldrw(9, 0, 0x48), eorw(8, 9, 8), op.strw(8, 0, 0x40), op.ret)); });
   assert.deepEqual(rows.map(r => r.name).sort(), ['inlined', 'virtual']);
-  assert.deepEqual(rows.find(r => r.name === 'virtual').detail.masked, { parameter:1, offset:0x40n, key:0x48n, size:4, reversed:0 });
+  assert.deepEqual(rows.find(r => r.name === 'virtual').detail.masked, { parameter:1, offset:0x40n, key:0x48n, size:4, reversed:0, setter:true });
+  assert.deepEqual(rows.find(r => r.name === 'inlined').detail.masked, { parameter:1, offset:0x40n, key:0x48n, size:4, reversed:0, setter:false });
   for (const row of rows) assert.equal(row.detail.adds, true, row.name);
 });
 
@@ -109,6 +110,25 @@ test('REG-MEMBER-GROWS: the caller without a text that raises the value follows 
   assert.deepEqual([at('defeat'), at('refund')], [-1, -1]);
 });
 
+test('REG-MEMBER-PAYMENT: the sign is read from the register that holds the amount', async () => {
+  // add(table, index, amount) and add(object, float amount): W1 says nothing about them.
+  const { found, name } = await index(p => {
+    p.fn('log', op.nop, op.ret);
+    p.fn('third', op.ldrw(8, 0, 0x30), addw(8, 8, 2), op.strw(8, 0, 0x30), op.ret);
+    p.fn('named', op.movw(1, 0), op.movw(2, 5), op.bl('third'), print(p, 'bonus cash %d'), op.ret);
+    p.fn('pays', op.movw(1, 0), movnw(2, 9), op.bl('third'), op.ret);
+    p.fn('second', movnw(1, 9), op.movw(2, 5), op.bl('third'), op.ret);
+  });
+  const rows = (await found.leads(['money'])).map(r => ({ name:name(r.addr), ...r }));
+  assert.equal(rows[0].name, 'third');
+  for (const who of ['pays', 'second']) {
+    const { detail } = rows.find(r => r.name === who);
+    assert.deepEqual([detail.gives, detail.adds, detail.subtracts], [true, false, false], who);
+    assert.match(reasonText({ code:'value-form', detail }), /変える量|changes/);
+  }
+  assert.ok(rows[0].detail.callers.every(c => !c.adds && !c.subtracts));
+});
+
 test('REG-MEMBER-HELPER / REG-MEMBER-NEAREST: a common helper and another quantity take no word from a caller', async () => {
   const { found, name } = await index(game);
   const money = (await found.leads(['money'])).map(r => ({ name:name(r.addr), ...r })), hp = (await found.leads(['hp'])).map(r => ({ name:name(r.addr), ...r }));
@@ -130,8 +150,14 @@ test('a masked value is the place of the answer, never a likely one, and its cal
   assert.deepEqual([pin.verdict, pin.top.base, pin.top.offset, pin.top.size, pin.top.fromSave], [VERDICT.AMBIGUOUS, 'x0', 4n, 4, false]);
   assert.equal(pin.top.sites[0].addr, input.at.get('earn'));
   assert.equal(describeStrongestAnswer({}, goal, pin).title, 'x0 + 0x4');
-  assert.equal(savedPlace(pin.top).write, `0x${lead.site.toString(16).toUpperCase()}`);
+  // earn() ends in `B set`. That instruction stores nothing, so it is no place to patch.
+  const [site] = pin.top.sites, call = `0x${lead.site.toString(16).toUpperCase()}`;
+  assert.deepEqual([site.firstStore, site.stores, site.storeCall], [null, 0, lead.site]);
+  assert.deepEqual([savedPlace(pin.top).write, savedPlace(pin.top).storeCall], [null, call]);
   assert.equal(pin.top.masked.callers[0].addr, input.at.get('battle'));
+  // The address of the value itself, shared by every encrypted number, is no place.
+  const own = [{ ...ranked[0], reasons:[{ ...ranked[0].reasons[0], detail:{ ...lead.detail, masked:{ ...lead.detail.masked, offset:0n, key:4n } } }] }];
+  assert.equal(preferSavedValue(counter, goal, own, {}), counter);
   // An answer that is already likely stays, and so does one without a text beside a call.
   const likely = { ...counter, verdict:VERDICT.LIKELY };
   assert.equal(preferSavedValue(likely, goal, ranked, {}), likely);

@@ -960,8 +960,9 @@ export function valueForm(d) {
   // REG-MEMBER-GROWS (tests/member-masked-value.test.mjs): the callee is known by a text near other callers.
   if (d?.gives) {
     const writer = d.writer != null ? hex(d.writer) + ' ' : '', text = d.text ? trim(d.text, 28) : '';
-    return pick('値を' + (d.adds ? '増やす' : '減らす') + '量を ' + writer + 'に渡している。同じ処理は「' + text + '」の文字がある処理からも呼ばれている（推定）',
-      'it hands ' + writer + 'an amount that ' + (d.adds ? 'raises' : 'lowers') + ' the value; code with “' + text + '” calls it too (inferred)');
+    const one = d.adds !== d.subtracts;
+    return pick('値を' + (!one ? '変える' : d.adds ? '増やす' : '減らす') + '量を ' + writer + 'に渡している。同じ処理は「' + text + '」の文字がある処理からも呼ばれている（推定）',
+      'it hands ' + writer + 'an amount that ' + (!one ? 'changes' : d.adds ? 'raises' : 'lowers') + ' the value; code with “' + text + '” calls it too (inferred)');
   }
   if (d?.delegated) return pick('呼び出し先で保存された値を変更している可能性がある（何の値かは不明）',
     'a function it calls may change a stored value (which value is unknown)');
