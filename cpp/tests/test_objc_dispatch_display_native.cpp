@@ -36,11 +36,13 @@ std::string emit(const char* method, std::initializer_list<uint32_t> words, uint
 void sdk_class_methods() {
   constexpr uint64_t base = 0x100000000ull;
   constexpr uint32_t size = 0x10000;
-  for (const auto* sel : {"arrayWithCapacity:", "dictionaryWithObjects:forKeys:", "defaultCenter", "array", "assemble"}) {
+  for (const auto* sel : {"arrayWithCapacity:", "dictionaryWithObjects:forKeys:", "defaultCenter", "array", "assemble", "dictionary"}) {
     const bool local = !std::strcmp(sel, "assemble");
-    const bool empty = local || !std::strcmp(sel, "array");
+    const bool factory = !std::strcmp(sel, "dictionary");
+    const bool empty = factory || local || !std::strcmp(sel, "array");
     const bool array = sel[0] == 'a', dict = sel[1] == 'i';
-    const auto* owner = array ? "_OBJC_CLASS_$_NSMutableArray" :
+    const auto* owner = factory ? "_OBJC_CLASS_$_NSMutableDictionary" :
+                        array ? "_OBJC_CLASS_$_NSMutableArray" :
                         dict ? "_OBJC_CLASS_$_NSDictionary" : "_OBJC_CLASS_$_NSNotificationCenter";
     const auto* provider = array || dict ? "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation" :
                                           "/System/Library/Frameworks/Foundation.framework/Foundation";
@@ -71,7 +73,7 @@ void sdk_class_methods() {
       };
       const bool alias = is("alias") || is("other") || is("unterminated");
       segment("__TEXT", 0, 5, local ? 7 : 4);
-      section("__text", 0x1000, 128, 0x80000400);
+      section("__text", 0x1000, factory ? 4096 : 128, 0x80000400);
       put(cmd+72, 12); section("__stubs", 0x2000, 12, 0x80000008);
       section("__objc_stubs", 0x2200, instance ? 64 : 32, 0x80000400);
       section("__objc_methname", 0x2400, instance || alias ? 192 : 96, 2);
@@ -175,7 +177,14 @@ void sdk_class_methods() {
       if (empty) words[n++] = 0xd10143ff; // SUB SP,SP,#80
       words[n++] = 0xa9be4ff4; words[n++] = 0xa9017bfd;
       if (instance) words[n++] = 0xa9bf57f6; // STP X22,X21,[SP,#-16]!
-      words[n++] = is("skip") ? 0xb4000040u : 0xaa0003f3u;
+      // REG-OBJC-ADJACENT-FACTORY: like the 395-word caller at 0x100edb6e0,
+      // unrelated instructions precede a locally complete receiver setup.
+      if (factory) {
+        while (n < 380) words[n++] = 0xd503201fu;
+        if (is("indirect")) words[n++] = 0xd63f0100u; // BLR X8
+        if (is("tail")) { words[n] = 0x14000000u | (0x480 - n); ++n; }
+      }
+      words[n++] = is("skip") ? 0xb4000040u : factory ? 0x36000033u : 0xaa0003f3u;
       words[n++] = 0xf0000034; // ADRP X20, 8000
       const auto send = [&]() {
         const auto delta = 0x480 - n;
@@ -194,11 +203,14 @@ void sdk_class_methods() {
         call();
         words[n++] = 0xf0000034;
       }
-      for (int i = 0; i < (array ? 2 : 1); ++i) {
+      for (int i = 0; i < (array || factory ? 2 : 1); ++i) {
+        if (factory && i) words[n++] = is("wrong-base") ? 0xf0000035 : 0xf0000034;
         words[n++] = i && is("different") ? 0xf9408a80u : 0xf9408680u;
+        if (factory && i && is("narrow")) words[n-1] = 0xb9410a80; // LDR W0,[X20,#264]
+        if (factory && i && is("gap")) words[n++] = 0xd503201f;
         if (empty && is("overwrite")) words[n++] = 0x910003e0; // ADD X0,SP,#0
         if (array && !empty) words[n++] = 0x528000a2; // W2 = 5
-        if (dict) { words[n++] = 0xaa1303e2; words[n++] = is("use") ? 0xaa0103e3u : 0xaa1303e3u; }
+        if (dict && !factory) { words[n++] = 0xaa1303e2; words[n++] = is("use") ? 0xaa0103e3u : 0xaa1303e3u; }
         send();
         if (instance) {
           words[n++] = is("replace") ? 0xaa1303e0u : 0xaa1d03fdu;
@@ -225,6 +237,8 @@ void sdk_class_methods() {
         words[n++] = is("result") ? 0xaa1303e0u : 0x52800020u;
         words[n++] = 0xa8c157f6;
       }
+      if (factory && is("back-load")) words[n++] = 0x54ffffc0; // B.EQ to second LDR
+      if (factory && is("back-call")) words[n++] = 0x37fffff3; // TBNZ to second BL
       words[n++] = 0xa9417bfd; words[n++] = 0xa8c24ff4;
       if (empty) words[n++] = 0x910143ff; // ADD SP,SP,#80
       words[n++] = 0xd65f03c0;
@@ -257,6 +271,18 @@ void sdk_class_methods() {
         assert(!ctx.lookup_name_entry(base+0x2200));
         const auto loss = hex_engine_decompile_get_loss_flags();
         const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+        if (factory) {
+          const bool typed = c.find("extern void* objc_0000000100002200_dictionary(void*);") != std::string::npos;
+          if (is("")) {
+            assert(typed && !(loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
+            const auto* call = "_dictionary((void*)*(uint64_t*)unk_100008108)";
+            const auto first = c.find(call);
+            assert(first != std::string::npos && c.find(call, first+1) != std::string::npos);
+          } else {
+            assert(!typed && (loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
+          }
+          return;
+        }
         if (local) {
           constexpr auto decl = "extern void* objc_0000000100002200_assemble(void*);";
           if (is("") || is("other")) {
@@ -321,6 +347,9 @@ void sdk_class_methods() {
       continue;
     }
     for (const auto* c : {"", "class", "provider", "weak", "weak-library", "unchained", "selector", "stale", "skip"}) run(c);
+    if (factory) {
+      for (auto* c : {"back-load", "back-call", "tail", "indirect", "short", "wrong-base", "narrow", "gap"}) run(c);
+    }
     if (empty) { run("different"); run("overwrite"); continue; }
     if (!dict) {
       for (auto* c : {"", "retain", "result", "no-setup", "override", "class", "helper", "weak-arc",

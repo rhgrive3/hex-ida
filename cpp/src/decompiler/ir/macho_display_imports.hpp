@@ -13,7 +13,7 @@ namespace hex::decompiler::ir {
 class MachoDisplayImports {
  public:
   struct Range { uint32_t offset, size; };
-  struct Row { uint64_t target; uint32_t offset, length; const char* selector; char format_arg; uint64_t veneer = 0; uint8_t class_argc = 0, instance_argc = 0; bool strong_objc = false, local_nullary = false; };
+  struct Row { uint64_t target; uint32_t offset, length; const char* selector; char format_arg; uint64_t veneer = 0; uint8_t class_argc = 0, instance_argc = 0; bool strong_objc = false, plain_nullary = false; };
   struct Caller { const uint32_t* words; uint32_t count; uint64_t base; };
   static constexpr uint32_t header_limit = 65536, payload_limit = 1024 * 1024;
   static constexpr uint32_t batch = 32, max_targets = 4 * batch;
@@ -50,7 +50,7 @@ class MachoDisplayImports {
       rows[i].selector = nullptr;
       rows[i].format_arg = 0;
       rows[i].class_argc = rows[i].instance_argc = 0;
-      rows[i].strong_objc = rows[i].local_nullary = false;
+      rows[i].strong_objc = rows[i].plain_nullary = false;
       if (rows[i].target < code_start_ || rows[i].target >= code_end_ ||
           !stub(rows[i].veneer)) rows[i].veneer = 0;
       has_stub |= stub(rows[i].target) || selector_stub(rows[i].target) || rows[i].veneer;
@@ -760,15 +760,65 @@ class MachoDisplayImports {
     return 0;
   }
 
+  // REG-OBJC-ADJACENT-FACTORY (sdk_class_methods): at 0x100edb988,
+  // +dictionary in a 395-word caller has a complete ADRP/LDR/BL setup.
+  // No values flow into this triple. Check every edge, including backward
+  // ones, before relying on either of the first two instructions. This
+  // proves only the receiver of a nullary SDK send, never a later use.
+  static constexpr uint32_t factory_words = 1024;
+  static uint64_t adjacent_factory(Caller c, uint64_t target) {
+    if (c.count > factory_words) return 0;
+    constexpr uint8_t entry = 1, send = 2;
+    uint8_t marks[factory_words]{};
+    for (uint32_t i = 0; i < c.count; ++i) {
+      const auto w = c.words[i];
+      // A64 branches, exceptions and system instructions. Reject indirect
+      // transfers and unknown encodings in this group, including BLR.
+      if ((w & 0x1c000000u) != 0x14000000u || w == 0xd503201fu || w == 0xd65f03c0u) continue;
+      const auto pc = c.base + 4 * i;
+      DecInsn d{};
+      if (!decode_arm64_word(w, pc, c.base, c.count, &d)) return 0;
+      if (d.kind != DEC_BL && d.kind != DEC_B && d.kind != DEC_B_TAIL && d.kind != DEC_B_COND &&
+          d.kind != DEC_CBZ && d.kind != DEC_CBNZ && d.kind != DEC_TBZ && d.kind != DEC_TBNZ) return 0;
+      if (d.imm_s < 0 ? d.target_addr > pc : d.target_addr < pc) return 0;
+      if (d.kind == DEC_BL) {
+        if (d.target_idx != kInvalidTargetIdx) return 0;
+        if (d.target_addr == target) marks[i] |= send;
+      } else if (d.target_addr == target) return 0;
+      else if (d.target_idx < c.count) marks[d.target_idx] |= entry;
+      else if (d.kind != DEC_B_TAIL) return 0;
+    }
+    uint64_t common = 0;
+    for (uint32_t i = 0; i < c.count; ++i) {
+      if (!(marks[i] & send)) continue;
+      if (i < 2 || ((marks[i] | marks[i-1]) & entry)) return 0;
+      const auto pc = c.base + 4 * (i-2);
+      const auto load = c.words[i-1];
+      DecInsn page{};
+      if (!decode_arm64_word(c.words[i-2], pc, c.base, c.count, &page) ||
+          page.kind != DEC_ADRP || page.rd >= 31 ||
+          (load & 0xffc003ffu) != (0xf9400000u | (uint32_t(page.rd) << 5))) return 0;
+      if (page.imm_s < 0 ? page.target_addr > (pc & ~4095ull) : page.target_addr < (pc & ~4095ull)) return 0;
+      const auto offset = uint64_t((load >> 10) & 4095) * 8;
+      if (page.target_addr > UINT64_MAX - offset) return 0;
+      const auto slot = page.target_addr + offset;
+      if (!slot || (common && common != slot)) return 0;
+      common = slot;
+    }
+    return common;
+  }
+
   // REG-OBJC-SDK-CLASS (test_objc_dispatch_display_native): a target-wide signature
   // is valid only if every direct BL uses the same classref. For example,
   // two arrayWithCapacity: sends can reload X0 from the page held in X23.
   // A CBZ into the second setup, a different slot, an unmodeled write or
   // an indirect edge must not inherit the first send's declaration.
   static uint64_t class_receiver(Caller c, uint64_t target, uint32_t argc) {
+    constexpr uint32_t max_words = 256;
+    if (c.count > max_words) return 0;
     uint64_t pages[31]{}, receiver = 0, common = 0;
     uint32_t args = 0;
-    bool entry[256]{};
+    bool entry[max_words]{};
     for (uint32_t i = 0; i < c.count; ++i) {
       const auto pc = c.base + 4 * i;
       const auto w = c.words[i];
@@ -1053,7 +1103,7 @@ class MachoDisplayImports {
                          const uint8_t* selectors, const uint32_t* slots,
                          const uint8_t* bytes, uint32_t length, uint32_t limit, Range* extra) const {
     if (!classes_.size || class_segment_ != ref_segment_ || !c.words || !c.count ||
-        c.count > 256 || count > batch || c.base < code_start_ || !fits(c.base, 4 * c.count, code_end_)) return 0;
+        c.count > factory_words || count > batch || c.base < code_start_ || !fits(c.base, 4 * c.count, code_end_)) return 0;
     const uint32_t off = uint32_t(class_va_ - class_segment_);
     const uint32_t skip = off % info.page_size;
     const auto code = 4 * c.count;
@@ -1067,10 +1117,14 @@ class MachoDisplayImports {
       const bool array = sel == "arrayWithCapacity:";
       const bool dict = sel == "dictionaryWithObjects:forKeys:";
       const bool empty_array = sel == "array";
+      const bool empty_dict = sel == "dictionary";
+      const bool factory = empty_array || empty_dict || sel == "defaultCenter";
       const bool nullary = local_sections() && rows[i].strong_objc && sel.find(':') == StringView::npos;
-      if (!array && !empty_array && !dict && sel != "defaultCenter" && !nullary) continue;
+      if (!array && !dict && !factory && !nullary) continue;
       const uint32_t argc = array ? 3 : dict ? 4 : 2;
-      const auto slot = class_receiver(c, rows[i].target, argc);
+      const auto general = class_receiver(c, rows[i].target, argc);
+      auto slot = general;
+      if (!slot && factory && rows[i].strong_objc) slot = adjacent_factory(c, rows[i].target);
       if (slot < class_va_ || slot - class_va_ >= classes_.size) continue;
       if (extra && !length) {
         extra[0] = {uint32_t(c.base - image_), code};
@@ -1084,7 +1138,7 @@ class MachoDisplayImports {
       }
       if (!bound(info, bytes + code, off - skip, uint32_t(slot - class_segment_))) continue;
       const auto word = u64(bytes + code + skip + (slot - class_va_));
-      if (nullary && word && !(word & 0x8007ffff00000000ull)) {
+      if (general && nullary && word && !(word & 0x8007ffff00000000ull)) {
         ambiguous |= candidate != count;
         candidate = i;
         obj = uint32_t(word);
@@ -1096,18 +1150,23 @@ class MachoDisplayImports {
       const auto bind = u32(f + imports_ + index * 4), ordinal = bind & 255;
       const auto pos = names_ + (bind >> 9);
       if (!ordinal || ordinal > 0xf0 || !direct_library_[ordinal] || (bind & 0x100) || pos >= ranges_[Fixups].size ||
-          libraries_[ordinal] != (array || empty_array || dict ? CoreFoundation : Foundation)) continue;
+          libraries_[ordinal] != (array || empty_array || dict || empty_dict ? CoreFoundation : Foundation)) continue;
       const auto owner = text(f + pos, ranges_[Fixups].size - pos);
-      if (((array || empty_array) && owner == "_OBJC_CLASS_$_NSMutableArray") ||
+      // NSDictionary.h declares +dictionary on NSDictionary, inherited
+      // by NSMutableDictionary. Keep the adjacent proof out of ARC tracking.
+      if ((empty_dict && owner == "_OBJC_CLASS_$_NSMutableDictionary") ||
+          ((array || empty_array) && owner == "_OBJC_CLASS_$_NSMutableArray") ||
           (dict && owner == "_OBJC_CLASS_$_NSDictionary") ||
-          (sel == "defaultCenter" && owner == "_OBJC_CLASS_$_NSNotificationCenter"))
-        rows[i].class_argc = uint8_t(argc);
+          (sel == "defaultCenter" && owner == "_OBJC_CLASS_$_NSNotificationCenter")) {
+        if (general && !empty_dict) rows[i].class_argc = uint8_t(argc);
+        else rows[i].plain_nullary = true;
+      }
     }
     if (candidate < count && !ambiguous) {
       Pages pages{bytes + size, length - size, limit - size, extra};
       auto& row = rows[candidate];
       if (local_method(pages, info, obj, slots[candidate], selectors, StringView(row.selector, row.length)) && pages.used == length - size)
-        row.local_nullary = true;
+        row.plain_nullary = true;
       return extra ? pages.request : length;
     }
     return requested && !extra ? size : 0;
