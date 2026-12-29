@@ -48,7 +48,7 @@ import { createLazyAppAnalysisQueryAPI } from './analysis/query/lazy-app-adapter
 import { createPinpointEvidenceStore } from './analysis/pinpoint-evidence-store.js';
 import { appProducerAbortError, waitForAppDependency, waitForAppProducer } from './analysis/producer-wait.js';
 import { clearSchemaRecoveryTasks } from './analysis/schema-recovery-task.js';
-import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, noProgramRegionsRead } from './cache/analysis-resume.js';
+import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, noProgramRegionsRead, hasStaleDiscoveryReason, reusableProgramScan } from './cache/analysis-resume.js';
 import {
   DELTA_SESSION_VERSION,
   BookmarkStore,
@@ -1842,8 +1842,18 @@ export class App {
     if(!regions.length)return null;
     const key=regions.map((r)=>r.id).join('|');
     const primary=this.codeRegion()||regions[0];
-    if((!options.autoWasm || this.program?.__hexAutoWasm === true) && this.program&&this.programKey===key&&this.program.gen===this.symbols.gen&&!noProgramRegionsRead(this.program))return this.program;
-    if(!options.autoWasm && this.programScan&&this.programKey===key&&!noProgramRegionsRead(this.programScan)){this.program=new ProgramIndex(this.programScan,this.symbols,primary);this.viewer?.setProgram?.(this.program);return this.program;}
+    if (this.programKey === key) {
+      if (this.program && (!options.autoWasm || this.program.__hexAutoWasm === true)
+          && this.program.gen === this.symbols.gen && !noProgramRegionsRead(this.program)
+          && !hasStaleDiscoveryReason(this.program, this.symbols)) return this.program;
+      const scan = !options.autoWasm && reusableProgramScan(this.programScan, this.symbols);
+      if (scan) {
+        this.program = new ProgramIndex(scan, this.symbols, primary);
+        this.programScan = scan;
+        this.viewer?.setProgram?.(this.program);
+        return this.program;
+      }
+    }
     if (this.programBusy && this.programBusyEpoch === epoch) {
       if (options.autoWasm && !this._programBusyControl?.autoWasm) {
         await waitForAppDependency(this.programBusy, signal);
@@ -3317,7 +3327,8 @@ export class App {
         const hasCustomProgram = Object.prototype.hasOwnProperty.call(this, 'ensureProgram');
         // The installed browser producer returns a retryable placeholder
         // for failed reads. Go back through the producer on the next attempt.
-        let program = this.program?.__hexAutoWasm === true && !noProgramRegionsRead(this.program) ? this.program : null;
+        let program = this.program?.__hexAutoWasm === true && !noProgramRegionsRead(this.program)
+          && !hasStaleDiscoveryReason(this.program, this.symbols) ? this.program : null;
         if (!program && (regions.length > 0 || hasCustomProgram) && typeof this.ensureProgram === 'function') {
           try {
             // REG-10194-GRAPH (ux-review-51): names may arrive mid-scan.

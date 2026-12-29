@@ -32,7 +32,7 @@ truncated CALL and exactly the same symbol extent.
    discovery and program results independently. `js/platform/analysis-result.js:1231-1237`
    distinguishes exact known seeds from exhaustive discovery.
    `js/app.js:1716-1718,1762,1788-1801` asks for regional discovery.
-   `js/app.js:1902-1919,1944-1948` also requests a program scan. The
+   `js/app.js:1912-1929,1954-1958` also requests a program scan. The
    installed UX uses `js/analysis/demand-driven-runtime.js:646-684,733-738`
    and `js/analysis/shared-app-artifacts.js:683-716` with the same backend.
 2. `js/backend.js:631-637,855,1349-1359,1515-1531` sends x86-64 ELF
@@ -60,10 +60,15 @@ truncated CALL and exactly the same symbol extent.
    See `js/analysis/discovery/function-discovery.js:3-27`,
    `js/app.js:1736` and `js/analysis/demand-driven-runtime.js:580`.
 6. `js/symbols.js:138-154` rejects obsolete `skippedLargeExactSeeds`
-   claims. `js/cache/analysis-resume.js:169-188` keeps observed edges but
+   claims. `js/cache/analysis-resume.js:191-211` keeps observed edges but
    downgrades the cached scan and the live graph if exhaustive discovery
    cannot be established. Direct program scans also record incomplete
-   discovery before merging results (`js/app.js:1944-1948`).
+   discovery before merging results (`js/app.js:1954-1958`).
+   When discovery finishes, both cache paths check the cause of the
+   partial result even if the symbol generation stayed the same. The
+   direct path requests a new scan if discovery was the only blocker.
+   Independent scan limits keep the result partial
+   (`js/cache/analysis-resume.js:113-133`, `js/app.js:1845-1856,3330-3331`).
 7. The region-qualified worker reason now reaches both function query
    paths. Graph queries prioritize the unsupported program operation
    (`js/analysis/query/app-adapter.js:2458,2488,2564,2608,2653`).

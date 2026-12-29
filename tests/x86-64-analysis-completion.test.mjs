@@ -230,18 +230,22 @@ function scannedRegion() {
   };
 }
 
+function programCheckpoint(state, scan = scannedRegion()) {
+  const source = seededApp(text);
+  source.symbols.functionStartsComplete = state !== 'partial';
+  source.symbols.functionDiscovery = {
+    complete:state !== 'partial', attempted:state !== 'legacy-skip',
+    ...(state === 'legacy-skip' ? { skippedLargeExactSeeds:true } : {}),
+    regions:[], reasons:[], capped:false,
+  };
+  source.programKey = text.id;
+  source.programScan = scan;
+  return structuredClone(captureAppAnalysisState(source, ['symbols', 'programScan', 'programKey']));
+}
+
 for (const state of ['legacy-skip', 'partial', 'exhaustive']) {
   test('REG-DISCOVERY-RESUME: restored callers require exhaustive starts, state=' + state, async () => {
-    const source = seededApp(text);
-    source.symbols.functionStartsComplete = state !== 'partial';
-    source.symbols.functionDiscovery = {
-      complete:state !== 'partial', attempted:state !== 'legacy-skip',
-      ...(state === 'legacy-skip' ? { skippedLargeExactSeeds:true } : {}),
-      regions:[], reasons:[], capped:false,
-    };
-    source.programKey = text.id;
-    source.programScan = scannedRegion();
-    const checkpoint = structuredClone(captureAppAnalysisState(source, ['symbols', 'programScan', 'programKey']));
+    const checkpoint = programCheckpoint(state);
     const app = seededApp(text);
     assert.equal(applyAppAnalysisState(app, checkpoint), true);
     const complete = state === 'exhaustive';
@@ -268,4 +272,78 @@ test('REG-DISCOVERY-RESUME: a fresh scan cannot prove complete callers with part
   const program = await app.ensureProgram();
   assert.equal(program.callersOf(seeds[1]).complete, false);
   assert.ok(program.completeness.reasons.includes('function-discovery-incomplete'));
+});
+
+for (const addsStart of [true, false]) {
+  test('REG-DISCOVERY-REFRESH: exhaustive discovery retries the restored graph once, addsStart=' + addsStart, async () => {
+    const newStart = text.vmAddr + 8000n;
+    let scans = 0;
+    const app = seededApp(text, {
+      guessFunctions:() => ({ starts:addsStart ? [newStart] : seeds, complete:true }),
+      scanProgram() { scans++; return scannedRegion(); },
+    });
+    assert.equal(applyAppAnalysisState(app, programCheckpoint('legacy-skip')), true);
+    const restored = await app.ensureProgram();
+    const generation = app.symbols.gen;
+    assert.equal(restored.callersOf(seeds[1]).complete, false);
+    assert.equal(scans, 0);
+    await app.ensureFunctions(text);
+    assert.equal(app.symbols.functionDiscovery.complete, true);
+    assert.equal(app.symbols.gen > generation, addsStart);
+    const refreshed = await app.ensureProgram();
+    const callers = refreshed.callersOf(seeds[1]);
+    assert.equal(callers.complete, true);
+    assert.equal(callers.length, 1);
+    assert.equal(refreshed.gen, app.symbols.gen);
+    assert.deepEqual(refreshed.completeness.reasons, []);
+    assert.equal(app.programScan.completeness.complete, true);
+    assert.equal(await app.ensureProgram(), refreshed);
+    assert.equal(scans, 1);
+  });
+}
+
+for (const limitation of ['call-budget', 'unsupported-program-analysis', 'other:program-scan-failed', 'program-analysis-incomplete']) {
+  test('REG-DISCOVERY-REFRESH: completed discovery preserves independent scan limits, reason=' + limitation, async () => {
+    const scan = scannedRegion();
+    scan.callsCapped = limitation === 'call-budget';
+    scan.unsupported = limitation === 'unsupported-program-analysis';
+    scan.completeness = { ...scan.completeness, complete:false, reasons:limitation === 'program-analysis-incomplete' ? [] : [limitation] };
+    const app = seededApp(text, {
+      guessFunctions:() => ({ starts:[text.vmAddr + 8000n], complete:true }),
+    });
+    assert.equal(applyAppAnalysisState(app, programCheckpoint('legacy-skip', scan)), true);
+    assert.equal((await app.ensureProgram()).callersOf(seeds[1]).complete, false);
+    await app.ensureFunctions(text);
+    assert.equal(app.symbols.functionStartsComplete, true);
+    const program = await app.ensureProgram();
+    assert.equal(program.callersOf(seeds[1]).complete, false);
+    assert.equal(program.completeness.complete, false);
+    assert.deepEqual(program.completeness.reasons, [limitation]);
+    assert.deepEqual(app.programScan.completeness.reasons, [limitation]);
+    assert.equal(program.callsCapped, scan.callsCapped);
+    assert.equal(program.unsupported, scan.unsupported);
+  });
+}
+
+test('REG-DISCOVERY-REFRESH: the staged graph also retries and honors a newly capped scan', async () => {
+  const original = scannedRegion();
+  original.__hexAutoWasm = true;
+  const scans = [];
+  const app = seededApp(text, {
+    guessFunctions:() => ({ starts:seeds, complete:true }),
+    scanProgram(id, progress, options) {
+      scans.push([id, options.autoWasm]);
+      const scan = scannedRegion();
+      scan.callsCapped = true;
+      scan.completeness = { complete:false, reasons:['call-budget'] };
+      return scan;
+    },
+  });
+  assert.equal(applyAppAnalysisState(app, programCheckpoint('legacy-skip', original)), true);
+  await app.ensureFunctions(text, { autoWasm:true });
+  const result = await app._buildV6AutoProviders(1, 0).indexCallGraph();
+  assert.deepEqual(scans, [[text.id, true]]);
+  assert.equal(result.partial, true);
+  assert.equal(app.program.callersOf(seeds[1]).complete, false);
+  assert.deepEqual(app.program.completeness.reasons, ['text:call-budget']);
 });
