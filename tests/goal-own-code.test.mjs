@@ -173,6 +173,17 @@ for (const autoWasm of [false, true]) {
   });
 }
 
+test('REG-CONTAINER-HEAD: the engine decides which places may answer', () => {
+  const place = (probability, offset, head = false, objectUnknown = true) => ({ offset:BigInt(offset), objectUnknown, fusion:{ probability },
+    evidence:head ? [{ code:'loc-container-head' }] : [] });
+  const rows = [place(0.3, 40), place(0.3, 8, true), place(0.3, 7), place(0.3, -7), place(0.149, 40), place(0.15, 40),
+    place(0.01, 8, true, false), place(0.01, 7, false, false)];
+  const kept = ranked => autoEvidence.answering(rows, ranked).map(row => rows.indexOf(row));
+  assert.deepEqual(kept(2), [0, 5, 6, 7]);
+  assert.deepEqual(kept(0), [0, 4, 5, 6, 7], 'no ranked functions, no floor');
+  assert.deepEqual(autoEvidence.answering([], 1), []);
+});
+
 test('REG-REFERENCE-COUNT: the release of a shared pointer is not a change of a game value', () => {
   const release = [['ldaxr', 'x9, [x8]', 0xc85ffd09], ['sub', 'x10, x9, #1', 0xd100052a],
     ['stlxr', 'w11, x10, [x8]', 0xc80bfd0a], ['cbnz', 'w11, #-12', 0x35ffffab], ['ret', '', 0xd65f03c0]];

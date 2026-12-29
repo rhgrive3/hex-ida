@@ -507,15 +507,7 @@ export async function pinpointLocation(opts) {
    * 名前が読めない以上、「確定」とは呼ばない。
    * 位置と形は確かめられても、それが HP であることの裏付けにはならないため。
    */
-  // REG-CONTAINER-HEAD (tests/goal-own-code.test.mjs): x0+8 of an unknown object
-  // is the reference count or the first word of any class. Three unrelated
-  // functions that write it made it the answer for attack, damage and cooldown
-  // of one game. An odd offset (x8+7 for stamina) is a flag or the length byte of
-  // a string. Below 15% (one star) the functions about the goal do not speak for
-  // the place. Without an owner such a place stays listed but is no answer.
-  const floor = ranked.length ? 0.15 : 0;
-  const places = list.filter((e) => !(e.objectUnknown && (e.fusion.probability < floor || Number(e.offset) % 2 !== 0
-    || e.evidence.some((x) => x.code === 'loc-container-head'))));
+  const places = (o.autoWasm ? o.autoEvidence.answering : answeringPlaces)(list, ranked.length);
   const result = decide(places, { maxVerdict: VERDICT.LIKELY, objectUnknown: places[0]?.objectUnknown });
   if (!places.length && list.length) result.missing = ['need-object-identity'];
   for (const e of list) {
@@ -1731,6 +1723,12 @@ const RMW_SUB_RE = /^(?:sub|subs|fsub|subss|subsd|dec|sbb)$/i;
 const RMW_ADD_RE = /^(?:add|adds|fadd|addss|addsd|inc|adc)$/i;
 const RMW_CLAMP_RE = /^(?:cmp|cmn|fcmp|csel|csinc|csinv|csneg|fmax|fmin|fmaxnm|fminnm|cmov\w+|b\.(?:le|lt|ge|gt|ls|lo|hi|hs|eq|ne)|cbz|cbnz|tbz|tbnz|j(?:le|l|ge|g|be|b|ae|a|s|ns|e|ne))$/i;
 const RMW_CALL_RE = /^(?:bl|blr|blraa|blrab|call|callq)$/i;
+
+/** The manual form of answering() in cpp/src/analysis/auto_fusion.cpp (REG-CONTAINER-HEAD). */
+function answeringPlaces(list, ranked) {
+  return list.filter((e) => !(e.objectUnknown && ((ranked && !(e.fusion.probability >= 0.15)) || Number(e.offset) % 2 !== 0
+    || e.evidence.some((x) => x.code === 'loc-container-head'))));
+}
 
 /*
  * REG-REFERENCE-COUNT (tests/goal-own-code.test.mjs). ldaxr; sub #1; stlxr
