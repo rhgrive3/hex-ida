@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { linkWasmStructuralHints, extractCallGraphFromProgram } from '../js/analysis/wasm-suite.js';
+import { CALL_GRAPH_NODE_LIMIT } from '../js/analysis/auto-structure-wasm.js';
 import { getWasmCallCount } from '../js/core/wasm-telemetry.js';
 import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
 
@@ -785,7 +786,7 @@ test('C9-006 negative field limits fail before reporting full queries in either 
 });
 
 test('REG-CALL-NODE-LIMIT: the last admitted function does not own the calls of those left out', () => {
-  const limit = 262144, count = limit + 70000;
+  const limit = CALL_GRAPH_NODE_LIMIT, count = limit + 70000;
   const funcs = BigUint64Array.from({ length:count }, (_, i) => 0x100000000n + BigInt(i * 8));
   const region = { vmAddr:funcs[0], size:BigInt(count * 8) };
   const symbols = { funcs, functionCount:count };

@@ -2314,14 +2314,14 @@ export function resolveStrippedCxxRtti(opts = {}) {
       ? v.offsetToTop
       : 0;
 
+    const slotStride = planned ? planned.stride : encoding === 'relative32' ? 4 : ptrSize;
     if (vtableVa != null) {
-      cls.vtableVas.push({ va: vtableVa, offsetToTop });
+      cls.vtableVas.push({ va: vtableVa, offsetToTop, slotStride });
     }
 
     const rawEntryCount = planned ? 0 : (toSafeNonNegInt(v.entryCount) ?? 0);
     if (planned ? planned.truncated : rawEntryCount > maxSlotsPerVtable) truncated = true;
     const minSlotCount = planned ? planned.minimum : Math.min(rawEntryCount,maxSlotsPerVtable);
-    const slotStride = planned ? planned.stride : encoding === 'relative32' ? 4 : ptrSize;
 
     if (vtableVa != null && minSlotCount > 0) {
       const vtableVaNum = canUseFastChained64 ? Number(vtableVa) : -1;

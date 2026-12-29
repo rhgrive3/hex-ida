@@ -10,6 +10,8 @@
  * image, the raw word and the storage address, so a neighbour's answer is the
  * one its own request would have given.
  */
+import { recordFallback } from '../core/wasm-telemetry.js';
+
 const WINDOW_BYTES = 16384;
 const MAX_WINDOWS = 256;
 
@@ -17,23 +19,27 @@ const MAX_WINDOWS = 256;
  * @param {{
  *   read: (address: bigint, length: number) => Promise<Uint8Array | null>,
  *   resolveMany: (request: { addresses: BigUint64Array, raws: BigUint64Array }) =>
- *     Promise<{ resolved: Uint8Array, targets: BigUint64Array } | null>,
+ *     Promise<{ resolved: Uint8Array, targets: BigUint64Array, imports?: [number, string][] } | null>,
  *   resolveOne: (raw: bigint, context: any) => Promise<any>,
+ *   importOne?: (raw: bigint, context: any) => Promise<string | null>,
  *   boundsOf?: (address: bigint) => { start: bigint, end: bigint } | null,
  *   pointerBytes?: number,
  * }} io
  */
-export function createPointerWindowResolver({ read, resolveMany, resolveOne, boundsOf = () => null, pointerBytes = 8 }) {
-  /** @type {Map<bigint, Promise<Map<bigint, { raw: bigint, target: bigint | null }> | null>>} */
+export function createPointerWindowResolver({ read, resolveMany, resolveOne, importOne = async () => null, boundsOf = () => null, pointerBytes = 8 }) {
+  /** @type {Map<bigint, Promise<Map<bigint, { raw: bigint, target: bigint | null, name: string | null | undefined }> | null>>} */
   const windows = new Map();
 
+  // Only a cancellation ends the build. Any other failure says nothing about
+  // the single word, so that word is asked for by itself.
+  const unlessCancelled = error => {
+    if (error?.name === 'AbortError' || error?.reason === 'aborted' || error?.reason === 'budget-exhausted') throw error;
+    recordFallback('pointer-window:block_error', error);
+    return null;
+  };
+
   async function load(base, length) {
-    const bytes = await read(base, length).catch(error => {
-      // Only a cancelled read ends the build. An unreadable
-      // block says nothing about the single word.
-      if (error?.name === 'AbortError' || error?.reason === 'aborted' || error?.reason === 'budget-exhausted') throw error;
-      return null;
-    });
+    const bytes = await read(base, length).catch(unlessCancelled);
     if (!bytes || bytes.length < pointerBytes) return null;
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const addresses = [], raws = [];
@@ -42,17 +48,16 @@ export function createPointerWindowResolver({ read, resolveMany, resolveOne, bou
       addresses.push(base + BigInt(at));
       raws.push(raw);
     }
-    const reply = await resolveMany({ addresses:BigUint64Array.from(addresses), raws:BigUint64Array.from(raws) });
+    const reply = await resolveMany({ addresses:BigUint64Array.from(addresses), raws:BigUint64Array.from(raws) }).catch(unlessCancelled);
     if (!reply || reply.resolved?.length !== raws.length || reply.targets?.length !== raws.length) return null;
+    const names = reply.imports ? new Map(reply.imports) : null;
     return new Map(addresses.map((address, i) =>
-      [address, { raw:raws[i], target:reply.resolved[i] ? reply.targets[i] : null }]));
+      [address, { raw:raws[i], target:reply.resolved[i] ? reply.targets[i] : null, name:names ? names.get(i) ?? null : undefined }]));
   }
 
-  return async function resolve(rawValue, context = {}) {
-    const { address } = context;
-    if (typeof rawValue !== 'bigint' || typeof address !== 'bigint' || address % BigInt(pointerBytes)) {
-      return resolveOne(rawValue, context);
-    }
+  // The block's answer for this storage word, or null when it has none.
+  async function rowFor(rawValue, { address }) {
+    if (typeof rawValue !== 'bigint' || typeof address !== 'bigint' || address % BigInt(pointerBytes)) return null;
     // A section can start or end inside the block. Never read across its edge:
     // the bytes there belong to nothing this address is part of.
     const section = boundsOf(address);
@@ -60,7 +65,7 @@ export function createPointerWindowResolver({ read, resolveMany, resolveOne, bou
     if (section) {
       if (section.start > base) base = section.start;
       if (section.end < end) end = section.end;
-      if (base % BigInt(pointerBytes)) return resolveOne(rawValue, context);
+      if (base % BigInt(pointerBytes)) return null;
     }
     let pending = windows.get(base);
     if (!pending) {
@@ -70,6 +75,18 @@ export function createPointerWindowResolver({ read, resolveMany, resolveOne, bou
     }
     const row = (await pending)?.get(address);
     // Patched or relocated input: answer for the word the caller really read.
-    return row && row.raw === rawValue ? row.target : resolveOne(rawValue, context);
+    return row && row.raw === rawValue ? row : null;
+  }
+
+  return {
+    async resolve(rawValue, context = {}) {
+      const row = await rowFor(rawValue, context);
+      return row ? row.target : resolveOne(rawValue, context);
+    },
+    /** Name of the import the storage word is bound to, or null. */
+    async importName(rawValue, context = {}) {
+      const row = await rowFor(rawValue, context);
+      return row && row.name !== undefined ? row.name : importOne(rawValue, context);
+    },
   };
 }

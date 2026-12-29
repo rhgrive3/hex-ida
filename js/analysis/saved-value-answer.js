@@ -58,7 +58,13 @@ export function preferSavedValue(pin, goal, ranked, { stateKeys = null, countdow
   if (goal?.expects?.call) return pin;
   const items = stateKeys?.items || [], timers = countdowns?.rows || [], best = savedPlace(ranked?.[0], items, timers);
   if (!best) return pin;
-  const cell = best.item.place, savedAs = best.item.key, writes = best.item.uses.filter(use => use.writes);
+  const cell = best.item.place, savedAs = best.item.key;
+  // One row per write. The further writes of a function follow its listed one.
+  const writes = [];
+  for (const use of best.item.uses) if (use.writes) {
+    const access = writes.length;
+    for (const part of [null, ...use.parts || []]) writes.push({ ...use, ...part, access });
+  }
   const placeId = candidate => {
     const other = savedPlace(candidate, items, timers)?.item.place;
     return !other ? 0 : other.base === cell.base && other.offset === cell.offset && other.indirect === cell.indirect ? 1 : 2;

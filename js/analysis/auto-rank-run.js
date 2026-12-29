@@ -14,9 +14,9 @@ import { increaseLeads, virtualUpdates } from './auto-operation-wasm.js';
 
 const VENDOR_KIND = new Map([
   ['system', 1], ['ads', 2], ['crypto', 3], ['purchase', 4],
-  ['analytics', 5], ['marketing', 5], ['support', 5], ['ui', 5], ['test', 5],
-  ['library', 6], ['engine', 6], ['runtime', 6], ['stdlib', 6],
-  ['media', 7],
+  ['analytics', 5], ['marketing', 5], ['support', 5], ['test', 5], ['stdlib', 5],
+  ['library', 6], ['engine', 6], ['runtime', 6],
+  ['media', 7], ['ui', 7],
 ]);
 export function encodeVendor(value) {
   return value ? (VENDOR_KIND.get(value.kind) ?? 6) | (value.confidence === 'low' ? 8 : 0) : 0;

@@ -117,6 +117,14 @@ const VENDOR_PATTERNS = [
   { vendor: 'FreeType', kind: 'library', re: /^_?FTC?_/ },
   { vendor: 'SQLite', kind: 'library', re: /^_?sqlite3_/ },
   { vendor: 'OpenSSL', kind: 'library', re: /^_?(?:SSL|EVP|CRYPTO|OPENSSL|X509|ASN1|BIO|PEM|HMAC|OSSL|BORINGSSL)_|\bbssl::/ },
+  // REG-EMBEDDED-LIBRARY (tests/rust-v0-goal-names.test.mjs). Statically linked
+  // internals reach the goals too: ossl_qrl_enc_level_set_key_update was a
+  // "likely" player level and ZSTD_litLengthPrice a purchase price. Only
+  // prefixes owned by the library itself, matched with their case.
+  { vendor: 'OpenSSL', kind: 'library', re: /^_?(?:ossl|openssl|ssl3|tls1|dtls1|OCSP|PKCS7|PKCS12|i2d|d2i)_/ },
+  { vendor: 'Zstandard', kind: 'library', re: /^_?(?:ZSTD|ZSTDMT|ZDICT|HUF|FSE)_/ },
+  { vendor: 'LZ4', kind: 'library', re: /^_?(?:LZ4|LZ4F|LZ4HC)_/ },
+  { vendor: 'Mbed TLS', kind: 'library', re: /^_?mbedtls_/ },
   { vendor: 'libpng', kind: 'library', re: /^_?png_(?:create|destroy|read|write|set|get)/ },
   { vendor: 'Skia', kind: 'library', re: /\bSk(?:Canvas|Paint|Bitmap|Image|Surface|Shader|Path)\b/ },
   { vendor: 'ICU', kind: 'library', re: /\bicu(?:_\d+)?::/ },
@@ -222,8 +230,7 @@ const GAME_VALUE_GOALS = new Set([
 
 /** 広告以外の目的（自由入力を含む）で衝突とみなす SDK 種別。 */
 const NON_ADS_CONFLICT_KINDS = new Set([
-  'ads', 'analytics', 'marketing', 'support', 'media', 'ui', 'test', 'system',
-  'library', 'runtime', 'stdlib',
+  'ads', 'analytics', 'marketing', 'support', 'media', 'ui', 'test', 'system', 'stdlib',
 ]);
 
 /**
@@ -646,6 +653,21 @@ const AUTO_LEARNED = new WeakMap();
 export function autoVendorBatch(names, learned, mode = 5) {
   return vendorBatch(names, learned, mode, VENDOR_PATTERNS, VENDOR_PREFIXES);
 }
+// REG-STARTER-NAMES (tests/v6-beginner-auto-guide.test.mjs). The classes in
+// this function list that belong to a bundled SDK. The class table is only
+// there for Objective-C files, so train on the listed names without it.
+export function libraryClassesOf(functions, fields = null) {
+  const names = new Set();
+  for (const fn of functions) {
+    const owner = classFromSymbol(fn?.name);
+    if (owner) names.add(owner);
+  }
+  const list = [...names];
+  if (!list.length) return new Set();
+  const table = fields?.classes?.size ? fields : { classes: new Map(list.map(name => [name, null])) };
+  const hits = autoVendorBatch(list, vendorsOf(table, { autoWasm: true }));
+  return new Set(list.filter((_, i) => hits[i]));
+}
 export function vendorsOf(fields, { autoWasm = false } = {}) {
   if (!fields || !fields.classes) return null;
   const cache = autoWasm ? AUTO_LEARNED : LEARNED;
@@ -731,4 +753,16 @@ export function vendorConflicts(goalId, vendor, goalText = '') {
   if (goalId === 'crypto' && vendor.kind === 'crypto') return false;
   if (goalId === 'purchase' && (vendor.kind === 'purchase' || vendor.kind === 'ads')) return false;
   return NON_ADS_CONFLICT_KINDS.has(vendor.kind);
+}
+
+/**
+ * REG-LIBRARY-STATE (tests/rust-v0-goal-names.test.mjs). A known library can
+ * implement a goal (OpenSSL for login), but the value it stores is its own
+ * state. ossl_quic_handle_frames x28@1640 was the "likely" login value.
+ */
+export function vendorOwnsState(goalId, vendor, goalText = '') {
+  if (!vendor) return false;
+  if (isRuntimeGoal(goalText, goalId) && (vendor.kind === 'stdlib' || vendor.kind === 'runtime' || vendor.kind === 'library' || vendor.kind === 'engine')) return false;
+  if (vendorConflicts(goalId, vendor, goalText)) return true;
+  return vendor.confidence !== 'low' && ['library', 'engine', 'runtime'].includes(vendor.kind);
 }

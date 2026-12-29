@@ -8,7 +8,7 @@ const families = Object.values(FAMILY);
 const groups = [null, ...Object.values(GROUP)];
 const verdicts = ['none', 'ambiguous', 'likely', 'confirmed'];
 const missing = ['need-name-evidence', 'need-verification', 'need-independent-evidence',
-  'need-more-evidence', 'need-separation', 'unverified-rival', 'no-name', 'verification-budget', 'unverified-contender', 'no-physical-offset', 'scope-unverified', 'no-candidate'];
+  'need-more-evidence', 'need-separation', 'unverified-rival', 'no-name', 'verification-budget', 'unverified-contender', 'no-physical-offset', 'scope-unverified', 'no-candidate', 'need-object-identity'];
 // Dictionary order is the stable wire ID for a code, including when
 // different factories share the same observation.
 const codes = new Map([...Object.keys(EVIDENCE), ...Object.keys(ADAPTER_EVIDENCE)].sort().map((key,i) => [key,i]));
@@ -142,6 +142,7 @@ function decide(list, opts = {}) {
   const f = top?.fusion, details = meta.get(f);
   const d = new Float64Array(H);
   d[16] = Number(!top);
+  d[17] = Number(opts.objectUnknown === true);
   if (top) d.set([f.logOdds, Number(!!runnerUp), runnerUp?.fusion.logOdds ?? 0, f.probability, f.identifying,
     f.verified, details.mask, Number(opts.allowTrustedTwoGroup === true), Number(opts.hasUnverifiedNameRival === true),
     verdicts.indexOf(opts.maxVerdict), details.unknown]);
@@ -161,7 +162,7 @@ function orderPacket(list, field, preset = false) {
   for (let i=0;i<list.length;++i) {
     const c=list[i], key=keys[i], at=H+9*i;
     if (!preset) {
-      d[at]=Number(!!c.recallLane);
+      d[at]=Number(!!(field ? c.recallLane : c.objectUnknown));
       d[at+1]=c.fusion.logOdds;
       d[at+2]=c.fusion.rawLogOdds;
       d[at+3]=Number(!!c.askedBySpelling);
@@ -512,10 +513,11 @@ function rankFields(rows,goal,opts,fuseOpts,maxCandidates) {
   return result;
 }
 
-function finishFunctions(candidates, result, analyze, exhausted) {
+function finishFunctions(candidates, result, analyze, exhausted, inPassing = false) {
   const ids=new Map(), d=new Float64Array(H+candidates.length*7);
   d.set([verdicts.indexOf(result.verdict),result.top?.fusion.logOdds??-Infinity,
     result.top?.fusion.probability??0,result.margin??0,flag(analyze),flag(exhausted)]);
+  d[10]=flag(inPassing);
   for (const [i,c] of candidates.entries()) {
     const addr=c.addr??c.address;
     d.set([addr==null ? 0 : intern(ids,BigInt(addr).toString()),flag(c.verified),
@@ -525,6 +527,7 @@ function finishFunctions(candidates, result, analyze, exhausted) {
   const missing=result.missing.slice();
   if (d[6]) missing.push('unverified-contender');
   if (d[7]) missing.push('verification-budget');
+  if (d[10]) missing.push('need-text-focus');
   return { result:{...result,verdict:verdicts[d[0]],missing}, tiedVerified:d[9],
     candidates:Array.from({length:d[8]},(_,i)=>candidates[d[H+i*7+6]]) };
 }
@@ -534,13 +537,13 @@ export const autoEvidence = Object.freeze({ fuse, fuseBatch, decide, order, expl
 
 /** Whether the saved value is the answer, how sure, and its writers in order (REG-SAVED-VALUE-ANSWER). */
 export function savedValueDecision({ others, points, named, asksForMore, known, knownPlace }, ranked, writes) {
-  const data = new Float64Array(H + 2 * ranked.length + 6 * writes.length);
+  const data = new Float64Array(H + 2 * ranked.length + 7 * writes.length);
   data.set([+others, points ?? NaN, +named, +asksForMore, known, +knownPlace]);
   ranked.forEach((row, i) => data.set([row.score, row.place], H + 2 * i));
   const at = H + 2 * ranked.length;
-  writes.forEach((w, i) => data.set([+w.first, +w.serializer, w.points ?? NaN, w.at ?? 0, w.width ?? NaN], at + 6 * i));
+  writes.forEach((w, i) => data.set([+w.first, +w.serializer, w.points ?? NaN, w.at ?? 0, w.width ?? NaN, w.access ?? i], at + 7 * i));
   send(data, 28, ranked.length, writes.length);
   const order = new Array(data[8]);
-  writes.forEach((_, i) => { if (data[at + 6 * i + 5] >= 0) order[data[at + 6 * i + 5]] = i; });
+  writes.forEach((_, i) => { if (data[at + 7 * i + 6] >= 0) order[data[at + 7 * i + 6]] = i; });
   return { answer:data[6] === 1, verdict:verdicts[data[7]], order };
 }

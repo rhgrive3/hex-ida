@@ -205,6 +205,7 @@ function cacheKey(options = {}, source = null) {
     dyldCache: dyldCacheKey(options.dyldCache),
     sourceContent: sourceContentIdentity(source),
     metadataLimits: resolveMachOMetadataLimits(options.metadataLimits || {}),
+    pointersOnly: options.pointersOnly === true,
     source: {
       maxReadLength: normalizeScalar(sourceOpts.maxReadLength),
     },

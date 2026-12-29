@@ -397,8 +397,184 @@ export async function readVtable(read,vtableAddr,symbols,maxSlots=64,opts={}){
 // and export. Offset labels (e.g. __Z3foov+0x40) need their suffix intact.
 /** @param {string | null | undefined} name */
 export function prettyName(name) {
+  // REG-RUST-V0-NAME: function lists showed _RNvMs7_NtCsjr… for Rust code.
+  const rust = rustV0Callable(name);
+  if (rust) return (rust.owner ? rust.owner + '::' : '') + rust.leaf + (rust.special ? `::{${rust.special}}` : '');
   if (!name || !isMangled(name)) return name;
   const offset = name.match(/\+0x[0-9a-f]+$/i)?.[0] || '';
   const symbol = offset ? name.slice(0, -offset.length) : name;
   return (shortName(symbol) || symbol) + offset;
+}
+
+/*
+ * REG-RUST-V0-NAME (tests/rust-v0-goal-names.test.mjs)
+ *
+ * A Rust v0 symbol spells crate hashes, back references and generic arguments
+ * next to its real words. Searching that spelling invented evidence:
+ *   _RNvXsz_NtCs8xXCd10qIOL_17cryptography_x5096common…5clone
+ * matched "cooldown", because the crate hash 8xXCd10qIOL splits into "Cd".
+ *
+ * Read the symbol by its grammar and keep the callable and its enclosing type.
+ * An ordinary name can also start with _R (_RewardCoin, _RC4_set_key), so
+ * anything that is not one complete v0 symbol returns null and keeps the
+ * existing treatment. RustV0 in auto_rank_words.hpp is the same reader for
+ * automatic analysis. The rustc grammar: RFC 2603.
+ */
+const RUST_MAX_DEPTH = 64;
+const RUST_MAX_STEPS = 4096;
+const RUST_BASIC_TYPES = 'abcdefhijlmnopstuvxyz';
+const RUST_INTEGER_TYPES = 'abchijlmnostxy';
+
+/** @typedef {{leaf:string, owner:string, root:string, special:string}} RustPath */
+
+/**
+ * @param {unknown} symbol
+ * @returns {RustPath | null}
+ */
+export function rustV0Callable(symbol) {
+  if (typeof symbol !== 'string') return null;
+  const name = symbol;
+  const start = name.startsWith('_R') ? 2 : name.startsWith('__R') ? 3 : 0;
+  if (!start || !'NIXYM'.includes(name[start] || ' ')) return null;
+  let i = start, steps = 0, depth = 0, bad = false;
+  /** @type {RustPath} */
+  const none = { leaf: '', owner: '', root: '', special: '' };
+
+  const eat = (c) => (name[i] === c ? (i++, true) : false);
+  const fail = () => { bad = true; return none; };
+  function base62() {
+    if (eat('_')) return 0;
+    let value = 0;
+    while (/[0-9A-Za-z]/.test(name[i] || '')) {
+      const c = name.charCodeAt(i++);
+      // Crate hashes are 64-bit. Only small back reference offsets need a value.
+      if (value < 10000000) value = value * 62 + (c < 58 ? c - 48 : c > 96 ? c - 87 : c - 29);
+    }
+    if (!eat('_')) bad = true;
+    return value + 1;
+  }
+  function word() {
+    const punycode = eat('u');
+    const first = i;
+    let size = 0;
+    while (name[i] >= '0' && name[i] <= '9') {
+      size = size * 10 + (name.charCodeAt(i++) - 48);
+      if (size > name.length || (i - first === 1 && size === 0)) break;
+    }
+    if (i === first) { bad = true; return ''; }
+    eat('_');
+    if (size > name.length - i) { bad = true; return ''; }
+    const text = name.slice(i, i += size);
+    // Only the basic code points before the last delimiter are literal text.
+    return punycode ? text.slice(0, Math.max(0, text.lastIndexOf('_'))) : text;
+  }
+  function identifier() {
+    if (eat('s')) base62();
+    return word();
+  }
+  // A back reference must point strictly before itself.
+  function backref(read) {
+    const at = i - 1, target = start + base62();
+    if (bad || target >= at) return fail();
+    const resume = i;
+    i = target;
+    const result = read();
+    i = resume;
+    return result;
+  }
+  function nested(read) {
+    if (bad || ++steps > RUST_MAX_STEPS || depth >= RUST_MAX_DEPTH) return fail();
+    ++depth;
+    const result = read();
+    --depth;
+    return bad ? none : result;
+  }
+  const owned = (type, root) => ({ leaf: type.leaf, owner: '', root, special: '' });
+
+  function path() { return nested(readPath); }
+  function readPath() {
+    const tag = name[i++];
+    if (tag === 'C') {
+      const crate = identifier();
+      return { leaf: crate, owner: '', root: crate, special: '' };
+    }
+    if (tag === 'N') {
+      const space = name[i++] || '';
+      if (!/[A-Za-z]/.test(space)) return fail();
+      const parent = path(), own = identifier();
+      // Closures and compiler shims ({shim:vtable}) belong to their function.
+      return own && space > 'Z' ? { leaf: own, owner: parent.leaf, root: parent.root, special: '' }
+        : { ...parent, special: space === 'C' ? 'closure' : own || 'item' };
+    }
+    if (tag === 'M' || tag === 'X') {
+      if (eat('s')) base62();
+      const { root } = path(), self = type();
+      if (tag === 'X') path();
+      return owned(self, root);
+    }
+    if (tag === 'Y') {
+      const self = type();
+      return owned(self, path().root);
+    }
+    if (tag === 'I') {
+      const base = path();
+      while (!bad && !eat('E')) argument();
+      return base;
+    }
+    return tag === 'B' ? backref(path) : fail();
+  }
+  function argument() {
+    if (eat('L')) base62();
+    else if (eat('K')) constant();
+    else type();
+  }
+  function type() { return nested(readType); }
+  function readType() {
+    const tag = name[i] || ' ';
+    if (RUST_BASIC_TYPES.includes(tag)) { i++; return none; }
+    if ('CNMXYI'.includes(tag)) return path();
+    i++;
+    if (tag === 'B') return backref(type);
+    if (tag === 'S' || tag === 'P' || tag === 'O') return type();
+    if (tag === 'A') { const item = type(); constant(); return item; }
+    if (tag === 'R' || tag === 'Q') { if (eat('L')) base62(); return type(); }
+    if (tag === 'T') { while (!bad && !eat('E')) type(); return none; }
+    if (tag === 'F') {
+      if (eat('G')) base62();
+      eat('U');
+      if (eat('K') && !eat('C')) word();
+      while (!bad && !eat('E')) type();
+      type();
+      return none;
+    }
+    if (tag === 'D') {
+      if (eat('G')) base62();
+      let first = null;
+      while (!bad && !eat('E')) {
+        const item = path();
+        first ??= item;
+        while (!bad && eat('p')) { word(); if (eat('K')) constant(); else type(); }
+      }
+      if (!eat('L')) return fail();
+      base62();
+      return first || none;
+    }
+    return fail();
+  }
+  function constant() { return nested(readConstant); }
+  function readConstant() {
+    const tag = name[i++] || ' ';
+    if (tag === 'p') return none;
+    if (tag === 'B') return backref(constant);
+    if (!RUST_INTEGER_TYPES.includes(tag)) return fail();
+    eat('n');
+    while (/[0-9a-f]/.test(name[i] || '')) i++;
+    return eat('_') ? none : fail();
+  }
+
+  const result = path();
+  // Optional instantiating crate, then nothing or a compiler suffix (.llvm.…).
+  if (!bad && i < name.length && name[i] !== '.' && name[i] !== '$') path();
+  if (bad || !result.leaf || (i < name.length && name[i] !== '.' && name[i] !== '$')) return null;
+  return result;
 }

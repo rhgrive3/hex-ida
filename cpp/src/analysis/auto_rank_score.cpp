@@ -79,8 +79,8 @@ constexpr U none=UINT32_MAX;
 bool conflicts(U goal,U v) {
   v&=7;
   if(!v || (goal&NoVendorConflicts)) return false;
-  if(v==Graphics) return !(goal&GraphicsGoal);
-  if(v==Library) return !(goal&RuntimeGoal);
+  if(v==Graphics) return !(goal&(GraphicsGoal|Ads));
+  if(v==Library) return (goal&Game) && !(goal&RuntimeGoal);
   if(v==System || (goal&Game)) return true;
   if(goal&Ads) return false;
   if((goal&Crypto) && v==Security) return false;

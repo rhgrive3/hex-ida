@@ -170,6 +170,47 @@ async function findings() {
       await page.goForward();
       await page.waitForURL(code);
     });
+    await check(`${name}: REG-RESULT-SECTIONS: folded leads are named on the first screen and open from there`, async () => {
+      await go(page, '/results?sections');
+      const results = page.locator('[data-screen="results"]');
+      const jump = results.locator('.ui-result-jump button').filter({ hasText: '参照元が未確認の手がかり 1' });
+      await jump.waitFor();
+      const box = await jump.boundingBox();
+      assert.ok(box.y >= 0 && box.y + box.height <= height, JSON.stringify(box));
+      const section = results.locator('details.auto-secondary');
+      assert.equal(await section.evaluate((el) => el.open), false);
+      await jump.click();
+      const row = section.locator('button.ui-list-row');
+      await row.waitFor();
+      assert.equal(await row.count(), 1);
+      const at = await row.boundingBox();
+      assert.ok(at.y >= 0 && at.y + at.height <= height, JSON.stringify(at));
+      // Without a supported finding the candidates are the result.
+      await page.evaluate(() => {
+        const app = window.__app;
+        window.__savedReport = app.autoReport;
+        const { goals, strings } = app.autoReport.report;
+        const { addr } = app.symbols.functionList(app.codeRegion(), 50).find((f) => f.name === '_apply_damage');
+        const evidence = [{ code: 'fn-string-exclusive', kind: 'fact', detail: { text: '波動耐性:%d %d%%', users: 1, of: 9 } }];
+        const lead = (p) => ({ goal: p.goal, verdict: 'ambiguous', candidates: [], top: { kind: 'function', key: String(addr), addr, evidence } });
+        app.autoReport = { ...app.autoReport, report: { ...app.autoReport.report, strings,
+          goals: goals.map(lead), pinned: [], confirmed: [] } };
+      });
+      try {
+        await go(page, '/results?leads');
+        await results.locator('details.auto-secondary[open] button.ui-list-row').first().waitFor();
+        assert.equal(await results.locator('.ui-result-jump').count(), 0);
+        // REG-LEAD-CLUE: the row says why, below the place and not over it.
+        const lead = results.locator('details.auto-secondary[open] button.ui-list-row').first();
+        const parts = await lead.evaluate((el) => ['title', 'subtitle'].map((n) => el.querySelector(`.ui-list-row-${n}`))
+          .concat(el.querySelector('.ui-finding-clue')).map((n) => { const r = n.getBoundingClientRect(); return [n.textContent, r.top, r.bottom]; }));
+        assert.match(parts[2][0], /波動耐性:%d %d%%/);
+        assert.ok(parts[0][2] <= parts[1][1] + 1 && parts[1][2] <= parts[2][1] + 1, JSON.stringify(parts));
+        assert.equal(await results.locator('details.auto-secondary[open]').count(), 1);
+      } finally {
+        await page.evaluate(() => { window.__app.autoReport = window.__savedReport; });
+      }
+    });
     await check(`${name}: REG-FINDING-TO-CODE: a field whose code was not read yet leads to its uses`, async () => {
       await page.evaluate(() => {
         const top = window.__app.autoReport.report.pinned.find((p) => p.goal?.id === 'hp').top;

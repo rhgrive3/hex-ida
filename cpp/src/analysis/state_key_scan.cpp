@@ -32,7 +32,7 @@ constexpr U kSpills = 512;             // eight-byte slots above SP
 
 enum RangeKind : V { StringRange = 1, StateRange = 2 };
 enum SummaryFlag : U { ReturnsAddress = 1, ReturnsPointer = 2, LoadsArg = 4, StoresArg = 8, Forwards = 16 };
-enum AccessFlag : U { Read = 1, Write = 2, Escapes = 4, Reset = 8, Update = 16 };
+enum AccessFlag : U { Read = 1, Write = 2, Escapes = 4, Reset = 8, Update = 16, Part = 64 };
 
 struct Range { V kind, lo, hi; };
 struct Function { U first, last; };
@@ -367,7 +367,7 @@ struct Scanner {
           if ((flags & Write) && !(s.field_flags[i] & Write)) {
             s.field_sites[i] = site;
             s.fields[i].span = f.span; // 0: a callee stores, of a width not known here
-          }
+          } else if ((flags & Write) && g.span && f.span > g.span) wider(site, f, flags, i);
           // Load, then clear: still only a reset until a computed store follows.
           s.field_flags[i] |= flags & (s.field_flags[i] & Write ? ~U(Reset) : ~U(0));
           if ((flags & Write) && !(flags & Reset)) s.field_flags[i] &= ~U(Reset);
@@ -386,6 +386,20 @@ struct Scanner {
       e.site = site; e.flags = uint8_t(flags); e.kind = f.kind; e.shared = f.shared; e.off = f.off; e.base = f.base;
       e.length = f.span;
     }
+  }
+  // REG-SAVED-VALUE-PARTS (tests/saved-value-answer.test.mjs): four bytes and
+  // then eight at one start. The later store also writes the second half, so it
+  // keeps a field of its own. Lookups still find the first one.
+  void wider(U site, const Field& f, U flags, U first) {
+    auto& s = work;
+    for (U i = first + 1; i < s.field_count; ++i) {
+      const auto& g = s.fields[i];
+      if (g.kind == f.kind && absolute(g) == absolute(f) && (f.kind == Const || g.off == f.off) && g.span >= f.span) return;
+    }
+    if (s.field_count == kMaxFields) { s.dropped = 1; return; }
+    s.fields[s.field_count] = f;
+    s.field_flags[s.field_count] = flags;
+    s.field_sites[s.field_count++] = site;
   }
   static V absolute(const Field& f) { return f.kind == Const ? f.base + V(int64_t(f.off)) : f.base; }
 
@@ -950,6 +964,19 @@ int32_t hex_state_key_scan(uint32_t* data, uint32_t size, uint32_t op) {
         if (!full) reinterpret_cast<Access*>(p)[count++] = {i, s.field_sites[k], c, s.cell_flags[c], U(at), f.span};
         s.cell_flags[c] = 0;
       }
+      // REG-SAVED-VALUE-PARTS (PR #10232, tests/saved-value-answer.test.mjs): a
+      // function that writes +0 and then +4 is listed at +0, so it was no writer
+      // of an answer at +4. A write that reaches past the listed one follows as
+      // a part of the same access. It is not another access: no vote counts it.
+      for (U j = 0; j < s.field_count && !full; ++j) if (s.field_flags[j] & Write) cells.holding(s.fields[j], [&](U c) {
+        const U k = s.cell_fields[c];
+        const Field &f = s.fields[j], &listed = s.fields[k];
+        const V at = place(f.kind, f.base, f.off).at, from = place(listed.kind, listed.base, listed.off).at;
+        if (full || j == k || !listed.span || (f.span && at - from + f.span <= listed.span)) return;
+        if (count == capacity) { full = true; return; }
+        const V cell = place(in.cells[c].kind, in.cells[c].base, in.cells[c].off).at;
+        reinterpret_cast<Access*>(p)[count++] = {i, s.field_sites[j], c, Part | Write, U(at - cell), f.span};
+      });
     }
     if (full) { count = before; break; }
     partial += s.dropped;

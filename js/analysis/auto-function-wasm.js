@@ -16,12 +16,13 @@ const outputs = ['', 'fn-string-ref', 'fn-name-match', 'fn-callee-match', 'fn-ca
   'fn-numeric', 'fn-called-often', 'fn-too-large', 'third-party-class', 'library-prefix-class', 'fn-crypto-const', 'fn-state-key', 'fn-field-label', 'fn-value-form'];
 const structure = ['fn-writes-field', 'fn-field-rmw-clamped', 'fn-field-rmw', 'fn-store-observed',
   'fn-formula-verified', 'fn-name-exact', 'fn-selector', 'fn-string-ref', 'fn-string-exclusive',
-  'fn-string-relay', 'fn-caller-write-target', 'fn-name-match', 'fn-owner-class'];
+  'fn-string-relay', 'fn-caller-write-target', 'fn-name-match', 'fn-owner-class',
+  'fn-touches-field', 'fn-crypto-const', 'fn-shape-site'];
 const kinds = ['', 'direct', 'indirect-resolved', 'tail'];
 const W = 16;
 const mode = { reasons:0, seeds:1, frontier:2, edges:4, expanded:5,
   verify:6, relay:7, anchors:8, shapes:9, location:11, ranked:12, thin:13, local:14,
-  merge:15, mergeLabels:16, owners:17, visits:18, prior:19 };
+  merge:15, mergeLabels:16, owners:17, visits:18, prior:19, focus:20 };
 
 // Scratch is never live across a ProgramIndex query, owner lookup or evidence
 // factory call. The indirection vector carries native selections and ordering.
@@ -57,7 +58,7 @@ function idBatch(command,ids,key) {
     const view=new Uint32Array(buffer,ptr,n);
     view.set(ids);
     const used=merge ? run(ptr,size,command,key,n) : run(ptr,size,command,n,key);
-    if (command===mode.prior) return used===0 || used===1 ? used : null;
+    if (command===mode.prior || command===mode.focus) return used===0 || used===1 ? used : null;
     return used<0 || used>(merge?n-key:n) ? null : view.slice(0,used);
   });
 }
@@ -385,7 +386,14 @@ export function autoFunctions(o, goal, ranked) {
       evidence:ev,verifications:[],updates:[],fusion:null};
   }
   const canBatch=(c,i)=>plainInputs(c,owners[i]);
-  return {build,inputs,universe,canBatch,project,preload,verify,relay,mergeFunctions,shapeSeeds,callers,localCores};
+  // REG-TEXT-FOCUS (tests/pinpoint-text-focus.test.mjs)
+  function namedInPassing(c, texts) {
+    if (!texts.length) return false;
+    lookup.preload(texts,[],[],false);
+    const ids=new Map(), rows=Uint32Array.from(texts,text=>token(ids,text)<<1 | +!!lookup.text(text));
+    return !!idBatch(mode.focus,rows,bits(c));
+  }
+  return {namedInPassing,build,inputs,universe,canBatch,project,preload,verify,relay,mergeFunctions,shapeSeeds,callers,localCores};
 }
 
 // REG-CALLER-VISITS (tests/wasm-auto-rank.test.mjs). A site getter can
