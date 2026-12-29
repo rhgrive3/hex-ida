@@ -744,17 +744,19 @@ async function controls() {
     const { page, close } = await open(width, height);
     if (name === 'phone') await check('REG-UI-SAMPLE-NAME: the narrowest phone shows the whole name and wraps from its menu', async () => {
       await page.setViewportSize({ width: 320, height: 568 });
-      await pseudocode(page, '_apply_damage');
-      const title = page.locator('.nt-title-name');
-      await title.filter({ hasText: /^_apply_damage$/ }).waitFor();
-      assert.deepEqual(await title.evaluate(el => [el.clientWidth > 0, el.scrollWidth <= el.clientWidth]), [true, true]);
-      await openTitleMenu(page);
-      const wrap = titleItem(page, '折り返し'), before = await wrap.getAttribute('aria-checked');
-      await wrap.tap();
-      assert.notEqual(await page.locator('.ui-code-toolbar .ui-quick-wrap').getAttribute('aria-pressed'), before);
-      await openTitleMenu(page);
-      await wrap.tap();
-      await page.setViewportSize({ width, height });
+      try {
+        await pseudocode(page, '_apply_damage');
+        const title = page.locator('.nt-title-name');
+        await title.filter({ hasText: /^_apply_damage$/ }).waitFor();
+        assert.deepEqual(await title.evaluate(el => [el.clientWidth > 0, el.scrollWidth <= el.clientWidth]), [true, true]);
+        const pressed = page.locator('.ui-code-toolbar .ui-quick-wrap'), wrap = titleItem(page, '折り返し');
+        for (const [from, to] of [['true', 'false'], ['false', 'true']]) {
+          await openTitleMenu(page);
+          assert.equal(await wrap.getAttribute('aria-checked'), from);
+          await wrap.tap();
+          assert.equal(await pressed.getAttribute('aria-pressed'), to);
+        }
+      } finally { await page.setViewportSize({ width, height }); }
     });
     if (name === 'phone') await check('REG-10194-WRAP: returning to C preserves the wrap choice for this file', async () => {
       await pseudocode(page, '_apply_damage');

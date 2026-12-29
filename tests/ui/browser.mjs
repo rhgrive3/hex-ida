@@ -487,7 +487,7 @@ async function checkFirstRead(browser, browserName, baseUrl) {
     const run = results.locator('.ui-primary-action');
     await run.waitFor();
     check(label + ': initial results distinguish indexing from the goal scan',
-      await results.locator('.ui-card').first().locator('.ui-list-row').count() === 4 && !await page.evaluate(() => !!window.__app.autoReport?.report));
+      await results.locator('.ui-card').filter({ hasText: ja ? '索引作成時の件数' : 'Counts at indexing' }).locator('.ui-list-row').count() === 4 && !await page.evaluate(() => !!window.__app.autoReport?.report));
     await run.tap();
     const unused = ja ? '参照元が未確認の手がかり' : 'Leads without known references';
     await results.locator('details.auto-secondary').filter({ hasText:unused }).waitFor();
