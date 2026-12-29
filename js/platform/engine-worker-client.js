@@ -381,9 +381,13 @@ export function createEngineClient({
 
   async function loadBinary(binaryId, bytes, { retainForRespawn = false } = {}) {
     const id = String(binaryId || 'default');
-    const view = ArrayBuffer.isView(bytes)
-      ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-      : new Uint8Array(bytes);
+    // REG-WORKER-BYTE-WINDOW (tests/performance/large-file-stability.test.mjs):
+    // Uint16Array.of(0x1234, 0x5678) must yield [52, 120] and stay attached.
+    // The typed-array constructor converts elements into independent bytes.
+    // DataView has no elements to convert; snapshot its byte window.
+    const view = bytes instanceof DataView
+      ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength).slice()
+      : bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     // Snapshot retained bytes; the caller may later mutate or transfer its view.
     // Only the non-retained path transfers the caller's buffer to the Worker.
     const snapshot = retainForRespawn ? new Uint8Array(view) : null;

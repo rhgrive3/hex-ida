@@ -30,6 +30,22 @@ test('REG-ELF-PREFETCH-READS counts physical reads before fetching a split table
   assert.equal(image.imports[0].name, 'puts', 'valid split metadata must still decode');
 });
 
+test('REG-ELF-PREFIX-WINDOW keeps the two-read parser budget when only local headers fit', async () => {
+  const bytes = makeElf64Fixture();
+  const reads = [];
+  const source = asByteSource({
+    size: bytes.length, maxReadLength: 1024,
+    async read(offset, length) {
+      reads.push([offset, length]);
+      return bytes.slice(Number(offset), Number(offset) + length);
+    },
+  });
+  const image = await openBinarySource(source, { ranges: { maxCachedBytes: 2048, maxReads: 2 } });
+  assert.equal(image.imports[0].name, 'puts');
+  assert.ok(image.metadata.sourceReads.requests <= 2);
+  assert.ok(reads.length <= 5, 'one probe, two prefetch reads and at most two parser reads');
+});
+
 test('REG-ELF-PREFETCH-PARTIAL preserves a split section table at EOF for the fallback parser', async () => {
   const bytes = makeElf64Fixture();
   const size = 128n << 20n;
@@ -156,6 +172,21 @@ test('REG-WORKER-BYTE-WINDOW transfers only the selected bytes without detaching
       assert.equal((await client.loadBinary('shared', view.fill(7))).ok, true);
       checkWorkerSnapshot(view, received);
     }
+    for (const retainForRespawn of [false, true]) {
+      const words = Uint16Array.of(0x1234, 0x5678);
+      assert.equal((await client.loadBinary('words', words, { retainForRespawn })).ok, true);
+      assert.deepEqual([...received], [52, 120]);
+      assert.equal(words.buffer.detached, false);
+      assert.deepEqual([...words], [0x1234, 0x5678]);
+    }
+    const data = new DataView(Uint8Array.of(1, 2, 3, 4).buffer, 1, 2);
+    assert.equal((await client.loadBinary('data', data)).ok, true);
+    assert.deepEqual([...received], [2, 3]);
+    assert.equal(data.buffer.detached, false);
+    const raw = Uint8Array.of(6, 7).buffer;
+    assert.equal((await client.loadBinary('raw', raw)).ok, true);
+    assert.equal(raw.detached, true);
+    assert.deepEqual([...received], [6, 7]);
     const whole = Uint8Array.of(4, 5);
     assert.equal((await client.loadBinary('whole', whole)).ok, true);
     assert.equal(whole.buffer.detached, true);
@@ -200,6 +231,49 @@ test('REG-WORKER-BYTE-WINDOW direct loads cannot pin unaccounted backing stores'
   } finally {
     clearBinaryStore();
   }
+});
+
+test('REG-WORKER-LOAD-ACK reports the stored length when a shared view grows during the copy', async () => {
+  const shared = new SharedArrayBuffer(5, { maxByteLength: 1024 });
+  // Make the race deterministic by growing just after the admission length
+  // was captured, while constructing the fixed-length source window.
+  class GrowingView extends Uint8Array {
+    get byteOffset() {
+      shared.grow(1024);
+      return super.byteOffset;
+    }
+  }
+  const bytes = new GrowingView(shared).fill(7);
+  const replies = [];
+  const dispatcher = createWorkerMessageDispatcher(msg => replies.push(msg));
+  clearBinaryStore();
+  try {
+    await dispatcher.handleMessage({ type: 'call', id: 1, method: 'binary.load', args: { bytes } });
+    assert.equal(replies[0].ok, true);
+    assert.equal(bytes.byteLength, 1024);
+    assert.equal(getStoredBinary('default').byteLength, 5);
+    assert.equal(getBinaryStoreStats().bytes, 5);
+    assert.equal(replies[0].value.byteLength, 5);
+  } finally {
+    clearBinaryStore();
+  }
+});
+
+test('REG-WO5-B1 caps RSS and simultaneous heap plus ArrayBuffer samples independently', async () => {
+  const { MemoryPeaks } = await import('../../tools/perf/large-binary-memory.mjs');
+  const peaks = new MemoryPeaks();
+  const mib = 1024 * 1024;
+  const size = 128 * mib;
+  const limit = 384 * mib;
+  peaks.sample({ heapUsed: 300 * mib, arrayBuffers: 60 * mib });
+  peaks.sample({ heapUsed: 84 * mib, arrayBuffers: 300 * mib });
+  assert.equal(peaks.sampledPeakCombinedBytes, limit, 'separate peaks must not be added');
+  assert.equal(peaks.passesB1(size, limit), true);
+  assert.equal(peaks.passesB1(size, limit + 1), false);
+  peaks.sample({ heapUsed: 184 * mib, arrayBuffers: 200 * mib + 1 });
+  peaks.sample({ heapUsed: 1, arrayBuffers: 1 });
+  assert.equal(peaks.sampledPeakCombinedBytes, limit + 1);
+  assert.equal(peaks.passesB1(size, limit), false);
 });
 
 test('large sparse loaders, bounded malformed headers and WASM reopen after cancellation', async () => {

@@ -1,6 +1,6 @@
 import { detectBinary } from './detect.js';
 import { parseELF } from './elf-loader.js';
-import { prefetchELFRanges } from './elf-prefetch.js';
+import { prefetchELFMetadata } from './elf-prefetch.js';
 import { ByteView } from './reader.js';
 import { asByteSource, readBoundedRange } from './source.js';
 import { parseSourceRanges } from './source-reader.js';
@@ -96,8 +96,17 @@ async function parseELFSourceWithPrefix(source, opts, prefix, rangeOptions) {
   let initial = [{ offset: 0n, bytes: prefix }];
   if (rangeOptions.prefetch !== false && opts.prefetch !== false) {
     try {
-      const prefetched = await prefetchELFRanges(source, prefix, ranges);
-      if (prefetched.length > 0) initial = prefetched;
+      const { chunks, partial } = await prefetchELFMetadata(source, prefix, ranges);
+      // REG-ELF-PREFIX-WINDOW (tests/performance/large-file-stability.test.mjs):
+      // With two 1024-byte reads, seeding only the headers moves the first
+      // miss from byte 20 to 640 and skips the imports. Keep the prefix-only
+      // read-ahead when it covers the partial seed. Preserve distant tables
+      // without retrying the parser or spending a second read budget.
+      const readAhead = Math.min(source.maxReadLength, ranges.pageSize ?? 256 * 1024,
+        ranges.maxCachedBytes ?? Infinity);
+      if (chunks.length && (!partial || chunks.some(c => c.offset + BigInt(c.bytes.length) > BigInt(readAhead)))) {
+        initial = chunks;
+      }
     } catch (error) {
       // Budget exhaustion returns partial ranges. Only retry failed probes,
       // never an explicitly cancelled load.

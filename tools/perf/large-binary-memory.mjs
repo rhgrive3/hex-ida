@@ -31,6 +31,7 @@ import { scanSourceStrings } from '../../js/bytesource/strings.js';
 import { RangeReader } from '../../js/bytesource/range-reader.js';
 import { resolveStrippedObjcMethods, resolveStrippedObjcMethodsFromReader } from '../../js/analysis/apple/objc-method-resolver.js';
 
+const MIB = 1024 * 1024;
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const FIXTURES_DIR = path.join(ROOT, 'tests', '.real-fixtures');
 
@@ -175,17 +176,35 @@ export async function ensureSynthetic170MbMachO(targetPath) {
   return targetPath;
 }
 
+export class MemoryPeaks {
+  sampledPeakHeapBytes = 0;
+  sampledPeakArrayBuffersBytes = 0;
+  sampledPeakCombinedBytes = 0;
+
+  sample({ heapUsed, arrayBuffers }) {
+    this.sampledPeakHeapBytes = Math.max(this.sampledPeakHeapBytes, heapUsed);
+    this.sampledPeakArrayBuffersBytes = Math.max(this.sampledPeakArrayBuffersBytes, arrayBuffers);
+    this.sampledPeakCombinedBytes = Math.max(this.sampledPeakCombinedBytes, heapUsed + arrayBuffers);
+  }
+
+  // REG-WO5-B1 (tests/performance/large-file-stability.test.mjs): a 128 MiB
+  // file fails above 384 MiB on either metric. Heap and buffer peaks can
+  // occur at different stages, so only sum values from the same sample.
+  passesB1(size, peakRss) {
+    const limit = size + 256 * MIB;
+    return peakRss <= limit && this.sampledPeakCombinedBytes <= limit;
+  }
+}
+
 async function profileBinary(label, filePath) {
   const started = performance.now();
   const { size, sha256 } = await sha256FileStream(filePath);
   const stages = [];
-  let peakHeap = 0;
-  let peakAb = 0;
+  const peaks = new MemoryPeaks();
 
   const recordStage = (name, ms, extra = {}) => {
     const m = snapMem();
-    peakHeap = Math.max(peakHeap, m.heapUsed);
-    peakAb = Math.max(peakAb, m.arrayBuffers);
+    peaks.sample(m);
     stages.push({
       stage: name,
       ms: Number(ms.toFixed(1)),
@@ -250,18 +269,18 @@ async function profileBinary(label, filePath) {
       filePath,
       elapsedMs: performance.now() - started,
       peakRssBytes: peakRss,
-      sampledPeakHeapBytes: peakHeap,
-      sampledPeakArrayBuffersBytes: peakAb,
+      ...peaks,
       sizeBytes: size,
       sizeMiB: mb(size),
       sha256,
       peakRssMiB: mb(peakRss),
-      peakHeapMiB: mb(peakHeap),
-      peakArrayBuffersMiB: mb(peakAb),
+      peakHeapMiB: mb(peaks.sampledPeakHeapBytes),
+      peakArrayBuffersMiB: mb(peaks.sampledPeakArrayBuffersBytes),
+      peakCombinedMiB: mb(peaks.sampledPeakCombinedBytes),
       rssRatio: Number((peakRss / size).toFixed(2)),
       firstScreenMs: Number((openMs + descMs).toFixed(1)),
       b1LimitMiB: Number((mb(size) + 256).toFixed(2)),
-      b1Pass: peakRss <= size + 256 * MIB,
+      b1Pass: peaks.passesB1(size, peakRss),
       b2Pass: (openMs + descMs) <= 10_000,
       readerStats: reader.stats(),
       stages,
@@ -375,7 +394,6 @@ function compareObjcModes() {
   }
 }
 
-const MIB = 1024 * 1024;
 const TEXT_VA = 0x100000300n;
 
 // Keep the files sparse even on machines without sparse filesystem support.
@@ -483,12 +501,8 @@ export async function stressLargeFiles({ count = 32768, cycles = 12 } = {}) {
   const { makeElf64Fixture, makePe64Fixture, makeFatMachOFixture, makeMachO64Fixture } =
     await import('../../tests/universal-binary.mjs');
   const cases = [];
-  let peakHeap = 0, peakBuffers = 0;
-  function sample() {
-    const m = process.memoryUsage();
-    peakHeap = Math.max(peakHeap, m.heapUsed);
-    peakBuffers = Math.max(peakBuffers, m.arrayBuffers);
-  }
+  const peaks = new MemoryPeaks();
+  const sample = () => peaks.sample(process.memoryUsage());
   async function run(label, size, parts, check) {
     const reader = sparseReader(size, parts, sample);
     const t0 = performance.now();
@@ -579,7 +593,7 @@ export async function stressLargeFiles({ count = 32768, cycles = 12 } = {}) {
   }
   await openDense('reopen', false);
   return { cases, retained, peakRssBytes: process.resourceUsage().maxRSS * 1024,
-    sampledPeakHeapBytes: peakHeap, sampledPeakArrayBuffersBytes: peakBuffers, elapsedMs: performance.now() - started };
+    ...peaks, elapsedMs: performance.now() - started };
 }
 
 // REG-PROFILE-RSS: the 170 MiB sample previously inherited the allocator
@@ -614,18 +628,18 @@ async function stressFileBackedMachO() {
     }
     const profile = profileInChild('Mach-O file-backed', filePath);
     const { label, sizeBytes, elapsedMs, peakRssBytes, sampledPeakHeapBytes, sampledPeakArrayBuffersBytes,
-      firstScreenMs, b1Pass, b2Pass, readerStats, stages } = profile;
+      sampledPeakCombinedBytes, firstScreenMs, b1Pass, b2Pass, readerStats, stages } = profile;
     assert.equal(sizeBytes, size);
     assert.equal(stages[1].functions, count);
     assert.equal(stages[1].symbols, count);
     assert.ok(stages[3].strings >= count && !stages[3].capped && !stages[3].cancelled);
     assert.ok(readerStats.bytesRead >= dataSize);
-    assert.ok(b1Pass, `B1 peak RSS ${peakRssBytes} exceeded ${size + 256 * MIB} bytes`);
+    assert.ok(b1Pass, `B1 peak RSS ${peakRssBytes} or heap + ArrayBuffers ${sampledPeakCombinedBytes} exceeded ${size + 256 * MIB} bytes`);
     assert.ok(b2Pass, `B2 first screen ${firstScreenMs} exceeded 10000 ms`);
     return { label, size, bytesRead: readerStats.bytesRead, cachedBytes: readerStats.cachedBytes,
       functions: stages[1].functions, symbols: stages[1].symbols, strings: stages[3].strings,
       ms: elapsedMs, peakRssBytes, sampledPeakHeapBytes, sampledPeakArrayBuffersBytes,
-      firstScreenMs, b1Pass, b2Pass };
+      sampledPeakCombinedBytes, firstScreenMs, b1Pass, b2Pass };
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -644,7 +658,7 @@ async function main() {
     const result = JSON.parse(output);
     const fileCase = await stressFileBackedMachO();
     result.cases.push(fileCase);
-    for (const metric of ['peakRssBytes', 'sampledPeakHeapBytes', 'sampledPeakArrayBuffersBytes']) {
+    for (const metric of ['peakRssBytes', 'sampledPeakHeapBytes', 'sampledPeakArrayBuffersBytes', 'sampledPeakCombinedBytes']) {
       result[metric] = Math.max(result[metric], fileCase[metric]);
     }
     result.elapsedMs = performance.now() - started;
@@ -700,10 +714,10 @@ async function main() {
   lines.push('');
   lines.push('## Summary');
   lines.push('');
-  lines.push('| Binary | Size (MiB) | SHA-256 (prefix) | First Screen (ms) | Peak RSS (MiB) | Peak Heap (MiB) | Peak ArrayBuf (MiB) | B1 Limit (MiB) | B1 | B2 (<10s) |');
-  lines.push('|---|---:|---|---:|---:|---:|---:|---:|---|---|');
+  lines.push('| Binary | Size (MiB) | SHA-256 (prefix) | First Screen (ms) | Peak RSS (MiB) | Peak Heap (MiB) | Peak ArrayBuf (MiB) | Peak Heap + ArrayBuf (MiB) | B1 Limit (MiB) | B1 | B2 (<10s) |');
+  lines.push('|---|---:|---|---:|---:|---:|---:|---:|---:|---|---|');
   for (const r of results) {
-    lines.push(`| ${r.label} | ${r.sizeMiB} | \`${r.sha256.slice(0, 12)}\` | ${r.firstScreenMs} | ${r.peakRssMiB} | ${r.peakHeapMiB} | ${r.peakArrayBuffersMiB} | ${r.b1LimitMiB} | ${r.b1Pass ? 'PASS' : 'FAIL'} | ${r.b2Pass ? 'PASS' : 'FAIL'} |`);
+    lines.push(`| ${r.label} | ${r.sizeMiB} | \`${r.sha256.slice(0, 12)}\` | ${r.firstScreenMs} | ${r.peakRssMiB} | ${r.peakHeapMiB} | ${r.peakArrayBuffersMiB} | ${r.peakCombinedMiB} | ${r.b1LimitMiB} | ${r.b1Pass ? 'PASS' : 'FAIL'} | ${r.b2Pass ? 'PASS' : 'FAIL'} |`);
   }
   lines.push('');
   lines.push('## Stage-by-Stage Breakdown');

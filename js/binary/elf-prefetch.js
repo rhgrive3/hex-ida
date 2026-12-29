@@ -62,14 +62,19 @@ function vaToOffset(segments, va, size = 1) {
 class PrefetchBudgetExceeded extends Error {}
 
 export async function prefetchELFRanges(source, prefix, options = {}) {
+  return (await prefetchELFMetadata(source, prefix, options)).chunks;
+}
+
+export async function prefetchELFMetadata(source, prefix, options = {}) {
   const preloadedChunks = [];
   try {
-    return await collectELFRanges(source, prefix, options, preloadedChunks);
+    const chunks = await collectELFRanges(source, prefix, options, preloadedChunks);
+    return { chunks, partial: false };
   } catch (error) {
     // REG-ELF-PREFETCH-PARTIAL (tests/performance/large-file-stability.test.mjs):
     // Four reads can fetch the ELF tables but leave no room for .shstrtab.
     // Returning the tables lets the parser spend its own reads on missing data.
-    if (error instanceof PrefetchBudgetExceeded) return preloadedChunks;
+    if (error instanceof PrefetchBudgetExceeded) return { chunks: preloadedChunks, partial: true };
     throw error;
   }
 }

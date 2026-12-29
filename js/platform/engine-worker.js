@@ -103,7 +103,10 @@ function storeBinaryBounded(id, bytes) {
   }
   binaryStore.set(id, bytes);
   binaryStoreBytes += bytes.byteLength;
-  return evicted;
+  // REG-WORKER-LOAD-ACK (tests/performance/large-file-stability.test.mjs):
+  // The caller's shared view can grow from 5 to 1024 during the copy.
+  // Acknowledge exactly the bytes committed and charged above.
+  return { byteLength: bytes.byteLength, evicted };
 }
 
 export function getCompiledWasmModule() {
@@ -140,8 +143,8 @@ registerHandler('binary.load', async (args, { budget }) => {
   } else {
     throw new TypeError('binary.load requires Uint8Array, ArrayBuffer, TypedArray, or Blob');
   }
-  const evicted = storeBinaryBounded(id, bytes);
-  return { binaryId: id, byteLength: bytes.byteLength, ...(evicted.length > 0 ? { evicted } : {}) };
+  const { byteLength, evicted } = storeBinaryBounded(id, bytes);
+  return { binaryId: id, byteLength, ...(evicted.length > 0 ? { evicted } : {}) };
 });
 
 registerHandler('binary.release', async (args, { budget }) => {
