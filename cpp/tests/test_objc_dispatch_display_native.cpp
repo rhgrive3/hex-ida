@@ -36,7 +36,8 @@ std::string emit(const char* method, std::initializer_list<uint32_t> words, uint
 void sdk_class_methods() {
   constexpr uint64_t base = 0x100000000ull;
   constexpr uint32_t size = 0x10000;
-  for (const auto* sel : {"arrayWithCapacity:", "dictionaryWithObjects:forKeys:", "defaultCenter"}) {
+  for (const auto* sel : {"arrayWithCapacity:", "dictionaryWithObjects:forKeys:", "defaultCenter", "array"}) {
+    const bool empty = !std::strcmp(sel, "array");
     const bool array = sel[0] == 'a', dict = sel[1] == 'i';
     const auto* owner = array ? "_OBJC_CLASS_$_NSMutableArray" :
                         dict ? "_OBJC_CLASS_$_NSDictionary" : "_OBJC_CLASS_$_NSNotificationCenter";
@@ -118,6 +119,9 @@ void sdk_class_methods() {
       }
       auto* words = reinterpret_cast<uint32_t*>(f + 0x1000);
       uint32_t n = 0;
+      // REG-OBJC-ARRAY-CLASS: stripped callers have no pre-bound name
+      // or inferred ABI. Repeated sends share one verified classref.
+      if (empty) words[n++] = 0xd10143ff; // SUB SP,SP,#80
       words[n++] = 0xa9be4ff4; words[n++] = 0xa9017bfd;
       if (instance) words[n++] = 0xa9bf57f6; // STP X22,X21,[SP,#-16]!
       words[n++] = is("skip") ? 0xb4000040u : 0xaa0003f3u;
@@ -141,7 +145,8 @@ void sdk_class_methods() {
       }
       for (int i = 0; i < (array ? 2 : 1); ++i) {
         words[n++] = i && is("different") ? 0xf9408a80u : 0xf9408680u;
-        if (array) words[n++] = 0x528000a2; // W2 = 5
+        if (empty && is("overwrite")) words[n++] = 0x910003e0; // ADD X0,SP,#0
+        if (array && !empty) words[n++] = 0x528000a2; // W2 = 5
         if (dict) { words[n++] = 0xaa1303e2; words[n++] = is("use") ? 0xaa0103e3u : 0xaa1303e3u; }
         send();
         if (instance) {
@@ -169,8 +174,10 @@ void sdk_class_methods() {
         words[n++] = is("result") ? 0xaa1303e0u : 0x52800020u;
         words[n++] = 0xa8c157f6;
       }
-      words[n++] = 0xa9417bfd; words[n++] = 0xa8c24ff4; words[n++] = 0xd65f03c0;
-      bind(base+0x2200, label.c_str(), 1);
+      words[n++] = 0xa9417bfd; words[n++] = 0xa8c24ff4;
+      if (empty) words[n++] = 0x910143ff; // ADD SP,SP,#80
+      words[n++] = 0xd65f03c0;
+      if (!empty) bind(base+0x2200, label.c_str(), 1);
       auto* plan = static_cast<uint32_t*>(hex_engine_scratch_alloc(33*8));
       auto* data = static_cast<uint8_t*>(hex_engine_scratch_alloc(size));
       assert(data && plan);
@@ -189,10 +196,23 @@ void sdk_class_methods() {
         }
         assert(used == end);
       }
-      const char* method = "-[Wrapper make]";
+      const char* method = empty ? "fixture" : "-[Wrapper make]";
       assert(hex_engine_decompile_arm64_macho_display(words, n, base+0x1000, method, std::strlen(method),
           display | HEX_EMIT_FLAG_SOLE_RENDERER, f, size, data, used) == HEX_OK);
       const auto& ctx = hex::decompiler::get_user_decompile_context();
+      if (empty) {
+        assert(!ctx.lookup_call_proto(base+0x2200));
+        assert(!ctx.lookup_name_entry(base+0x2200));
+        const auto loss = hex_engine_decompile_get_loss_flags();
+        const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+        if (is("")) {
+          assert(!loss);
+          const auto first = c.find("_array(*(uint64_t*)unk_100008108)");
+          assert(first != std::string::npos);
+          assert(c.find("_array(*(uint64_t*)unk_100008108)", first + 1) != std::string::npos);
+        } else assert(loss & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+        return;
+      }
       assert(ctx.lookup_call_proto(base+0x2200)->proto_flags == 2);
       assert(!ctx.lookup_name_entry(base+0x2200)->supplies_x1);
       const auto loss = hex_engine_decompile_get_loss_flags();
@@ -228,6 +248,7 @@ void sdk_class_methods() {
 
     };
     for (const auto* c : {"", "class", "provider", "weak", "weak-library", "unchained", "selector", "stale", "skip"}) run(c);
+    if (empty) { run("different"); run("overwrite"); continue; }
     if (!dict) {
       for (auto* c : {"", "retain", "result", "no-setup", "override", "class", "helper", "weak-arc",
                       "wrong-arc-owner", "action", "rename", "replace", "join-write"})

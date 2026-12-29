@@ -724,6 +724,9 @@ class MachoDisplayImports {
         receiver = args = 0;
         continue;
       }
+      // REG-OBJC-ARRAY-CLASS (sdk_class_methods): SUB SP,SP,#80 and
+      // ADD SP,SP,#80 change no GP argument or saved page register.
+      if ((w & 0xbf8003ffu) == 0x910003ffu) continue;
       if (d.rd >= 31) return 0;
       uint64_t page = 0;
       if (d.rd == 0) receiver = 0;
@@ -837,7 +840,7 @@ class MachoDisplayImports {
   }
 
   // REG-OBJC-SDK-CLASS: iOS Foundation NSArray.h, NSDictionary.h and
-  // NSNotification.h declare these three object-returning class methods.
+  // NSNotification.h declare these object-returning class methods.
   // Check a strong class bind independently of the selector and dispatch
   // binds. Use its declaration only, never replace the mutable X0 load.
   uint32_t class_methods(Row* rows, uint32_t count, Caller c, const Chain& info,
@@ -855,7 +858,8 @@ class MachoDisplayImports {
       const StringView sel(rows[i].selector, rows[i].length);
       const bool array = sel == "arrayWithCapacity:";
       const bool dict = sel == "dictionaryWithObjects:forKeys:";
-      if (!array && !dict && sel != "defaultCenter") continue;
+      const bool empty_array = sel == "array";
+      if (!array && !empty_array && !dict && sel != "defaultCenter") continue;
       const uint32_t argc = array ? 3 : dict ? 4 : 2;
       const auto slot = class_receiver(c, rows[i].target, argc);
       if (slot < class_va_ || slot - class_va_ >= classes_.size) continue;
@@ -877,11 +881,11 @@ class MachoDisplayImports {
       const auto bind = u32(f + imports_ + index * 4), ordinal = bind & 255;
       const auto pos = names_ + (bind >> 9);
       if (!ordinal || ordinal > 0xf0 || !direct_library_[ordinal] || (bind & 0x100) || pos >= ranges_[Fixups].size ||
-          libraries_[ordinal] != (array || dict ? CoreFoundation : Foundation)) continue;
+          libraries_[ordinal] != (array || empty_array || dict ? CoreFoundation : Foundation)) continue;
       const auto owner = text(f + pos, ranges_[Fixups].size - pos);
-      if ((array && owner == "_OBJC_CLASS_$_NSMutableArray") ||
+      if (((array || empty_array) && owner == "_OBJC_CLASS_$_NSMutableArray") ||
           (dict && owner == "_OBJC_CLASS_$_NSDictionary") ||
-          (argc == 2 && owner == "_OBJC_CLASS_$_NSNotificationCenter"))
+          (sel == "defaultCenter" && owner == "_OBJC_CLASS_$_NSNotificationCenter"))
         rows[i].class_argc = uint8_t(argc);
     }
     return requested ? size : 0;

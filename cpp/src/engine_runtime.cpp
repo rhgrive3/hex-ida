@@ -909,6 +909,14 @@ HexStatus hex_engine_decompile_arm64_macho_display(const uint32_t* words, uint32
           added[i] = true;
           entry.supplies_x1 = true;
           entry.nullary_selector = sel.find(':') == hex::StringView::npos;
+          // REG-OBJC-ARRAY-CLASS: for a verified zero-argument class
+          // method the plain C stub consumes only X0. It reloads X1.
+          if (rows[i].class_argc == 2 && rows[i].strong_objc && entry.nullary_selector &&
+              (flags & HEX_EMIT_FLAG_FOLD_GLOBALS)) {
+            const uint8_t arg = hex_known_sigs::PK_PTR;
+            if (ctx.add_call_proto(va, 1, hex_known_sigs::RET_PTR, 0, &arg, 1) != HEX_OK)
+              installed = false;
+          }
         }
         continue;
       }
