@@ -2536,7 +2536,7 @@ bool is_known_noreturn_symbol(const char* sym, uint32_t len) {
       "swift_deletedMethodError",
       "swift_errorInMain",
       "llvm_unreachable_internal",
-      "report_fatal_error",
+      // #10244: a local report_fatal_error may return (test_arm64_noreturn_call_native).
   };
   for (const char* k : kNoreturnNames) {
     uint32_t i = 0u;

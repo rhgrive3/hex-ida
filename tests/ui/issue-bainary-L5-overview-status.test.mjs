@@ -264,3 +264,20 @@ test('REG-RESULT-COUNT a missing region size leaves the total unknown, including
   assert.equal(bytes([0n]), 0n);
   assert.equal(bytes([10n, 20n]), 30n);
 });
+
+test('#10239 fire-and-forget navigation consumes a stale analysis rejection', async () => {
+  const { analyzeForNavigation } = await import('../../js/ui/function-analysis-presentation.js');
+  const { installFunctionAnalysisPresentation } = await import('../../js/ui/function-analysis-presentation.js');
+  const { promise, resolve } = Promise.withResolvers();
+  let started = false;
+  const app = {
+    backend:{ gen:1 },
+    analyzeFunctionAt() { started = true; return promise; },
+  };
+  installFunctionAnalysisPresentation(app);
+  analyzeForNavigation(app, 0n);
+  assert.equal(started,true);
+  app.backend.gen++;
+  resolve(null);
+  await new Promise(done => setImmediate(done));
+});

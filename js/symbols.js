@@ -1271,10 +1271,16 @@ export function deferLargeDiscovery(symbols, regions, architecture, context) {
       code:'FUNCTION_DISCOVERY_INCOMPLETE', discovery:symbols.functionDiscovery, reasons,
     });
   }
+  // #10239 (x86-64-analysis-completion): retain the exact same stamp
+  // across unchanged byte deferrals without claiming a scan was attempted.
+  const prior = symbols.functionDiscovery;
+  if (context.discoveryKey && prior?.discoveryKey === context.discoveryKey
+      && (prior.autoWasm || !context.autoWasm) && prior.byteDeferred === true
+      && prior.complete === false && symbols.functionStartsComplete === false) return true;
   symbols.functionStartsComplete = false;
   symbols.functionStartsCapped = true;
   symbols.functionDiscovery = {
-    ...context, complete:false, attempted:false, capped:true, reasons,
+    ...context, byteDeferred:true, complete:false, attempted:false, capped:true, reasons,
     regions:regions.map(r => ({ regionId:r.id, skipped:true, complete:false })),
   };
   return true;

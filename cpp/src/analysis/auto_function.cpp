@@ -326,7 +326,10 @@ int32_t hex_auto_function(uint8_t* block,U bytes,U stage,U count,U tail) {
         // ossl_quic_handle_frames was the "likely" login state (x28@1640).
         // A recognized library (6) can implement a goal. The value it stores
         // is its own. Low-confidence matches (6|8) still seed locations.
-        if(data[i][0]!=6 && !vendor_conflict(h[0],data[i][0])) keep(i);
+        // #10244: runtime searches may explicitly target a library's
+        // own state (wasm-auto-rank.test.mjs).
+        constexpr U runtime_goal=16384, library=6;
+        if((data[i][0]!=library || (static_cast<U>(h[0])&runtime_goal)) && !vendor_conflict(h[0],data[i][0])) keep(i);
         if(used==8) break;
       } else {
         if(i==60) break;

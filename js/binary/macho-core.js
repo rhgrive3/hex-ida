@@ -973,14 +973,16 @@ function parseThin(bytes, opts, sourceRoot = undefined) {
 function prefetchChainedMetadata(r, image, segments, { chainedFixups: dc, functionStarts }, functionTables, budget) {
   if (dc.size < 28 || dc.offset + dc.size > r.length || segments.length > 64 || image.sections.length > 1024) return;
   let remaining = BigInt(Math.min(16 * 1024 * 1024, budget.remaining('inputBytes')));
-  const stage = (off, size) => {
+  const stage = (off, size, reserveReads = 0) => {
     if (size > remaining) return false;
     remaining -= size;
-    return r.bytes.prefetchRange(off, size);
+    return r.bytes.prefetchRange(off, size, reserveReads);
   };
   const link = segments.find(s => s.name === '__LINKEDIT');
   if (!link || link.fileOffset > BigInt(dc.offset) || link.fileOffset + link.fileSize < BigInt(dc.offset + dc.size)
-      || !stage(link.fileOffset, link.fileSize)) return;
+      // #10239 (chained-imports-unwind-budget): leave demand reads for
+      // the first chain and a later bind outside the optional LINKEDIT span.
+      || !stage(link.fileOffset, link.fileSize, 2)) return;
   // REG-MACHO-LARGE-IMAGE (tests/macho-large-image-metadata.test.mjs):
   // A million one-byte starts exhaust the object budget before any chain.
   // Use the byte count as an upper bound only for speculative reads. If the

@@ -1629,6 +1629,10 @@ uint32_t resolve_stack_arg_from_token(const SsaFunction& fn, const SpOffsetTable
             (sv.op == OP_ZEXT || sv.op == OP_SEXT) &&
             sv.src0 < ni && !fn.insts[sv.src0].dead &&
             fn.insts[sv.src0].reg_class == REG_CLASS_GP &&
+            // #10244: SXTB of 0x180 changes the low word to 0xffffff80.
+            // Only an extension of the entire argument preserves its bits
+            // (test_ir_call_args_native, wide stack stores).
+            sv.imm == expected_bytes * 8u &&
             fn.insts[sv.src0].width == expected_bytes * 8u) {
           finish_val(sv.src0);
           continue;

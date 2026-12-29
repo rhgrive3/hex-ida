@@ -14,7 +14,12 @@ export class ProductNodeWorker {
         for(const [message,transfer] of this.queue) this.thread.postMessage(message,transfer);
         this.queue=[];
       } else if(packet.kind==='message') this.emit('message', {data:packet.message});
-      else this.emit('error', {message:packet.message});
+      else {
+        const error = packet.wasmTrap ? new WebAssembly.RuntimeError(packet.detail)
+          : Object.assign(new Error(packet.detail), {name:packet.name});
+        if (packet.code) error.code = packet.code;
+        this.emit('error', {message:packet.message, error});
+      }
     });
     this.thread.on('error', error=>this.emit('error',{message:error.message,error}));
     this.thread.on('exit', code=>{active.delete(this);clearTimeout(this.timer);if(!this.closed)this.emit('error',{message:`worker-exited:${code}`});});

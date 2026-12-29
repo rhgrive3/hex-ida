@@ -299,3 +299,12 @@ test('PR #10239: disordered exports and sorted audits avoid per-function hash ta
     assert.equal(result.errors, rows.length - 2);
   }
 });
+
+test('#10239 sparse chains keep six demand reads available', async () => {
+  const { file, first } = denseChains(1);
+  new DataView(file.buffer).setBigUint64(Number(first), 0x800n, true);
+  const image = await openBinarySource(file, { ranges:{ pageSize:4096, maxPageSize:4096, maxReads:6 } });
+  assert.equal(image.metadata.chainedFixups.bindingSitesComplete, true);
+  assert.ok(image.metadata.sourceReads.requests <= 6);
+  assert.deepEqual(image.imports.map(i => i.sites.length), [0, 1, 0]);
+});

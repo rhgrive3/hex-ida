@@ -1786,3 +1786,11 @@ test('REG-NETWORK-CALL: direct API callers beat request labels even when the stu
   assert.deepEqual(mode('auto', () => rankCandidates(input)), manual);
   assert.equal(rankCandidates({...input,goal:goalFromPreset('save')}).candidates.length, 0);
 });
+
+test('#10244 runtime goals admit stdlib and library state but exclude unrelated vendors', async () => {
+  const {autoLocationSeeds} = await import('../js/analysis/auto-function-wasm.js');
+  const ranked = ['stdlib','library','runtime','engine','analytics','system'].map(kind => ({vendor:{kind,confidence:'high'}}));
+  const kept = text => autoLocationSeeds({...goalFromPreset('score'), text}, ranked).map(c => c.vendor.kind);
+  assert.deepEqual(kept('score'), []);
+  assert.deepEqual(kept('stdlib'), ['stdlib','library','runtime','engine']);
+});

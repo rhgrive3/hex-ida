@@ -340,10 +340,10 @@ for (const [lang, reason, rows] of [
 const fixtureAddress = 0x1000n;
 const inferenceTitle = 'Function name inferred by signature matching';
 
-function mountNameEvidence(symbols, getEvidence) {
+function mountNameEvidence(symbols, getEvidence, analyzeFunction = undefined) {
   setupDom('en');
   const store = { get: k => k === 'fileInfo' ? { binaryId:'fixture-signature-evidence' } : null };
-  const analysisQueries = new AnalysisQueryAPI(createAppAnalysisQueryAdapter({ store, symbols, getEvidence }));
+  const analysisQueries = new AnalysisQueryAPI(createAppAnalysisQueryAdapter({ store, symbols, getEvidence, analyzeFunction }));
   const app = {
     store,
     analysisQueries,
@@ -1226,4 +1226,45 @@ test('REG-RESULT-SYMTAB incomplete symbol metadata cannot establish zero even wh
   const counts = getCanonicalCounts(app).functions;
   assert.equal(counts.symbolTable, 1, 'keep observed entries when the total is unknown');
   assert.equal(counts.symbolTableCertainty, 'unknown');
+});
+
+test('#10239 incomplete PE imports do not certify zero symbols', async () => {
+  const bytes = makePe64Fixture();
+  new DataView(bytes.buffer).setUint32(0x98 + 112 + 12, 0x900, true);
+  const image = await openBinarySource(bytes);
+  assert.ok(image.metadata.peMetadata.reasons.includes('imports-partial'));
+  assert.equal(analysisFromBinaryImage(image).symbolTruth?.complete, false);
+});
+
+test('#10239 ELF relocation and section diagnostics are independent of symbols', async () => {
+  const image = await openBinarySource(elfSymbolTable(24));
+  const budget = image.metadata.elfMetadata;
+  budget.complete = false;
+  budget.reasons.push('relocations:1:target-span', 'dynamic-section:4:entry-size');
+  assert.equal(analysisFromBinaryImage(image).symbolTruth.complete, true);
+  budget.reasons.push('symbols:3:trailing-bytes');
+  assert.equal(analysisFromBinaryImage(image).symbolTruth.complete, false);
+});
+
+test('#10239 complete final evidence page clears only pagination status', async () => {
+  setupDom('en');
+  const app = { store:new Store(), analysisQueries:{
+    snapshot:async () => ({ snapshotId:'a', binaryId:'fixture', analysisEpoch:1 }),
+    evidence:async (_, query, page) => page.offset === 0
+      ? { value:[{ title:'First' }], completeness:'partial', status:{ reason:'upstream-evidence-pagination' }, page:{ next:1 } }
+      : { value:[{ title:'Last' }], completeness:'complete', page:{ next:null, total:2 } },
+  }};
+  app.store.set({ fileInfo:{ name:'fixture' }, sliceIndex:0 });
+  const view = showEvidence(app);
+  await rendered();
+  assert.equal(view.root.querySelectorAll('.ui-list-row').length, 2);
+  assert.equal(view.root.querySelector('.ui-partial-note'), null);
+});
+
+test('#10239 production adapter returns all 101 evidence rows without an unknown total', async () => {
+  const rows = Array.from({length:101}, (_,i) => ({id:'row'+i, title:'Row '+i, verdict:'confirmed'}));
+  const { view } = mountNameEvidence(new SymbolIndex(), async () => rows, async () => ({ evidence:[] }));
+  await rendered();
+  assert.equal(view.root.querySelectorAll('.ui-list-row').length, 101);
+  assert.ok(!view.root.querySelector('.ui-partial-note'));
 });

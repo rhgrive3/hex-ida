@@ -272,7 +272,8 @@ export function createAppAnalysisQueryAdapter(app) {
           completeness,
           reason: supplementalCapped ? 'product-evidence-row-cap'
             : baseContinuationInvalid ? 'upstream-evidence-page-invalid'
-              : baseHasNext ? 'upstream-evidence-pagination'
+              : (baseHasNext || suffixDeferred) && combinedCompleteness(baseResult, functionResult, false) === 'complete'
+                ? 'upstream-evidence-pagination'
                 : baseResult?.status?.reason ?? functionResult?.status?.reason ?? null,
           producer: 'canonical-product-evidence-adapter/v1',
         },
