@@ -77,7 +77,7 @@ const { rewritePointers } = idaPointersMod;
 import { floatDeclaratorNames, isFloatOperandType, structureLoops } from './ida-structure.js';
 import { annotateNames } from './ida-names.js';
 import { polishLayout, looksLikeDeclarationStmt } from './ida-layout.js';
-import { idaStyleCoreWasm, NativeStyleDeclined } from './ida-style-wasm-bridge.js';
+import { engineOnlyStyle, idaStyleCoreWasm, NativeStyleDeclined } from './ida-style-wasm-bridge.js';
 import { rewriteTypedPointersOnLines } from './ida-ptr-array-wasm-bridge.js';
 import { eliminateDeadPreCallStores } from './ida-precall-dce.js';
 export const IDA_STAGE_ORDER = Object.freeze(['structure', 'types', 'variables', 'names', 'layout']);
@@ -4293,8 +4293,11 @@ function idaStyleCore(lines, options, plan = null) {
       const effDepth = Math.max(0, prevDepth - leadingCloses);
       // Single-line inline block: e.g. `if (x > 1) { int *x = (int *)0; consume(...); }`
       if (open > 0 && prevDepth + open >= 2 && trimmed.includes(';')) {
-        const firstOpen = trimmed.indexOf('{');
-        const innerSlice = firstOpen >= 0 ? trimmed.slice(firstOpen + 1) : '';
+        // REG-STYLE-INLINE-UNION: `((union { uint32_t from; float to; }){ .from = v }).to`
+        // names members, not variables of the function.
+        const block = trimmed.replace(/\b(?:union|struct)\b\s*(?:[A-Za-z_]\w*\s*)?\{[^{}]*\}/g, 'union_t');
+        const firstOpen = block.indexOf('{');
+        const innerSlice = firstOpen >= 0 ? block.slice(firstOpen + 1) : '';
         const stripped = innerSlice.replace(/\}\s*$/, '');
         for (const seg of stripped.split(';')) {
           const st = seg.trim();
@@ -4357,10 +4360,10 @@ function idaStyleCore(lines, options, plan = null) {
       if (demoted !== preBody) wasmInputLines = [...preRecs.slice(0, pOpen + 1), ...demoted, ...preRecs.slice(pClose)].map((r) => recToLine(r, preObj));
     }
   }
-  // REG-WASM-OPTIONAL-STYLE (wasm-pseudoc-batch): an inline vector
-  // bitcast has nested field declarations. Preserve the original unit
-  // and mapping instead of routing this scope through either rewriter.
-  if (options?.autoWasm && (hasAllmanStateMachine || hasNestedBodyDecl)) {
+  // REG-WASM-OPTIONAL-STYLE (wasm-pseudoc-batch): a declaration that shadows
+  // another one keeps the original unit and mapping instead of going through
+  // either rewriter. REG-STYLE-ENGINE-ONLY: the ARM64 screen does the same.
+  if ((options?.autoWasm || engineOnlyStyle(options)) && (hasAllmanStateMachine || hasNestedBodyDecl)) {
     throw new NativeStyleDeclined('guarded-scope');
   }
   const wasmRes = (hasAllmanStateMachine || hasNestedBodyDecl) ? undefined : idaStyleCoreWasm(wasmInputLines, wasmOpts, {
@@ -17410,7 +17413,13 @@ export function idaStyleLines(lines, options = {}) {
       const chunkOpts = reexecutable
         ? { ...options, reexecutable: true, hideCompilePrelude: false, hideHelpers: false }
         : (from === 0 ? options : { ...options, hideCompilePrelude: true });
-      let done = idaStyleCore(part, chunkOpts, unit?.plans[c]);
+      let done;
+      try { done = idaStyleCore(part, chunkOpts, unit?.plans[c]); } catch (error) {
+        // REG-STYLE-HELPER-SCOPE: a `static` helper of the compile prelude that
+        // cannot be styled stays as it is; the function being read comes last.
+        if (!(error instanceof NativeStyleDeclined) || error.message !== 'guarded-scope' || c === chunks.length - 1) throw error;
+        done = null;
+      }
       if (done && !reexecutable) {
         // REG-IDA-CALL-ARGUMENT-LOSS: Folding t = f(/* arguments unknown */)
         // into return t can render f() in the native style core. Reuse the

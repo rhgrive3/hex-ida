@@ -293,9 +293,8 @@ export async function runStringsScan({ page, baseUrl, binaryPath, timeoutMs, col
       // The list goes on without a press while it says that it is scanning.
       const scanning = () => page.evaluate(() => !!document.querySelector('.ui-explorer-content .ui-strings-status .ui-loading-state'));
       const until = Date.now() + Math.min(timeoutMs, 120000);
-      const goesOn = await scanning();
       while (await scanning() && Date.now() < until) await page.waitForTimeout(100);
-      if (goesOn || (await readRoundState()).scannedRegions > state.scannedRegions) { continuesByItself = true; continueButtonEffective = true; continue; }
+      if ((await readRoundState()).scannedRegions > state.scannedRegions) { continuesByItself = true; continueButtonEffective = true; continue; }
       break;
     }
 

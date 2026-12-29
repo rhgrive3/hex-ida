@@ -4425,7 +4425,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         };
       }
       let active = structuredRawLines;
-      if (cleanViewOn && !out.warnings?.includes('wasm-style-skipped:work-budget')) {
+      if (cleanViewOn && !styleDeclined(out.warnings)) {
         try {
           const cleaned = formatCleanViewLines(structuredRawLines, {
             hideTypedefPrelude: false,
@@ -4437,6 +4437,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             hideCompilePrelude: false,
             stringAt,
             symbolFor,
+            engineOnly: engineRequired(app),
           });
           const lines = Array.isArray(styled?.lines) ? styled.lines : baseClean;
           active = nameDataSlots(dwarf ? debugLayoutsWasm(lines, dwarf) ?? lines : lines, activeDataSlots).lines;
@@ -5093,7 +5094,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           hostViewMenu: true,
           // REG-LIGHTNINGCSS-STYLE (pseudocode-offthread-decompile.test):
           // do not repeat the declined whole-body pass on each string refresh.
-          idaStyle: !res.value.warnings?.includes('wasm-style-skipped:work-budget'),
+          idaStyle: !styleDeclined(res.value.warnings),
           engineOnly: engineRequired(app),
           wrapFile: app.store.get('fileInfo'),
           functionComment,
@@ -5157,7 +5158,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         code.before(findBar.root);
         content.replaceChildren(...(goalBanner ? [goalBanner] : []), provenanceView.root);
         content.append(assemblySide());
-        const notice = decompileNotice(res);
+        // The screen's own style pass can decline where the worker's did not.
+        const skipped = provenanceViewRef?.styleSkipped?.();
+        const notice = decompileNotice(skipped && !styleDeclined(res.value?.warnings)
+          ? { ...res, value:{ ...res.value, warnings:[...(res.value?.warnings || []), `wasm-style-skipped:${skipped}`] } } : res);
         if (notice) {
           // Sits inside the toolbar row (an ⓘ summary) so it costs no extra line.
           const innerToolbar = provenanceView.root.querySelector('.ui-code-toolbar');
@@ -6758,8 +6762,13 @@ const DECOMPILE_WARNING_TEXT = [
   [/^dropped-tail-call$/, () => ['末尾の呼び出しで、戻り値がどう引き継がれるか確認できません。', 'How the tail call forwards its return value is uncertain.']],
   [/^cfg-incomplete$/, () => ['関数の流れを最後まで追えず、出ていない処理があります。', 'The control flow is incomplete; some code is missing.']],
   [/^wasm-style-skipped:(?:work-budget|arena-limit)$/, () => ['整形の処理上限に達したため、エンジンの出力をそのまま表示しています。', 'Formatting exceeded its work budget. Showing the original engine output.']],
+  [/^wasm-style-skipped:engine-error$/, () => ['整形の途中でエンジンが止まったため、整形前の出力を表示しています。', 'The engine stopped while formatting. Showing its output before formatting.']],
+  [/^wasm-style-skipped:guarded-scope$/, () => ['ブロックの中に同じ名前の変数があるため、整形前の出力を表示しています。', 'A block declares a variable of the same name. Showing the output before formatting.']],
   [/^output-truncated$/, () => ['長すぎるため、途中までの表示です。', 'The output was cut off because it is too long.']],
 ];
+
+/** The worker's style pass declined this body, so the screen shows it as it came. */
+const styleDeclined = warnings => Array.isArray(warnings) && warnings.some(w => String(w).startsWith('wasm-style-skipped:'));
 
 function decompileNotice(res) {
   const value = res?.value || {};

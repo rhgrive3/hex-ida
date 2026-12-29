@@ -10443,6 +10443,7 @@ static void alias_multi_ptr_cast_locals_post(
           AVec<MultiDeclItemR15> mitems{};
           Str mcmt{};
           bool mexcl = false;
+          const uint32_t names = a.mark();  // REG-STYLE-RECLAIM
           if (parse_multi_decl_r15_post(a, rb.code, mbase, mitems, mcmt, mexcl, oom)) {
             for (uint32_t ii = 0u; ii < mitems.len; ++ii) {
               if (mitems[ii].name.eq(x)) {
@@ -10451,6 +10452,7 @@ static void alias_multi_ptr_cast_locals_post(
                 break;
               }
             }
+            if (!a.oom) a.rewind(names);
             if (has_decl_bi) break;
           } else if (oom) { ctx.oom = true; return; }
         }
@@ -12842,10 +12844,12 @@ static void alias_u64_scalar32_post(
         Str mbase{}, mcmt{};
         AVec<MultiDeclItemR15> mitems{};
         bool mexcl = false;
+        const uint32_t names = a.mark();  // REG-STYLE-RECLAIM: a lookup keeps nothing
         if (parse_multi_decl_r15_post(a, rb.code, mbase, mitems, mcmt, mexcl, oom)) {
           for (uint32_t ii = 0u; ii < mitems.len; ++ii) {
             if (mitems[ii].name.eq(x)) { decl_bi_val = bi; has_decl_bi = true; break; }
           }
+          if (!a.oom) a.rewind(names);
           if (has_decl_bi) break;
         } else if (oom) { ctx.oom = true; return; }
       }

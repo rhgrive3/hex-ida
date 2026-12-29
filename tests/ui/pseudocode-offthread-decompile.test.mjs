@@ -16,8 +16,8 @@ function renderPseudocodeTabSource() {
 }
 
 test('REG-LIGHTNINGCSS-STYLE: neither display path retries a declined lift on the main thread', () => {
-  assert.match(renderPseudocodeTabSource(), /idaStyle:\s*!res\.value\.warnings\?\.includes\('wasm-style-skipped:work-budget'\)/);
-  assert.match(productBase, /if \(cleanViewOn && !out\.warnings\?\.includes\('wasm-style-skipped:work-budget'\)\)/);
+  assert.match(renderPseudocodeTabSource(), /idaStyle:\s*!styleDeclined\(res\.value\.warnings\)/);
+  assert.match(productBase, /if \(cleanViewOn && !styleDeclined\(out\.warnings\)\)/);
   assert.match(productBase, /Formatting exceeded its work budget\. Showing the original engine output\./);
 });
 

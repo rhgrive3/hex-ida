@@ -580,6 +580,7 @@ export async function showDecompiler(app, addr) {
         hideCompilePrelude: true,
         stringAt,
         symbolFor: (a) => { try { return app.symbols?.nameAt?.(a) ?? null; } catch { return null; } },
+        engineOnly: engineRequired(app),
       }).lines, dataSlots).lines;
     }
     return cleanLinesCache;

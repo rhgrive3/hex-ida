@@ -702,8 +702,21 @@ function invokeStyleCoreOnce(ex, params) {
 // screen styled one of 200 functions of a 44 MB app again in JavaScript,
 // because the engine had run out of space for it. It now shows the engine's
 // own text, as the worker already did.
-function declineStyle(options, reason) {
-  if (options?.engineOnly === true || (options?.autoWasm && reason === 'ida_style_full:rc_-2')) throw new NativeStyleDeclined('arena-limit');
+// A failure of the engine declines too. It is not a matter of room, so it has
+// its own reason and stays in the telemetry.
+export function engineOnlyStyle(options) {
+  if (options?.engineOnly !== true) return false;
+  const mode = options._engine !== undefined ? options._engine : getEngineMode();
+  return typeof mode !== 'string' || mode.trim().toLowerCase() !== 'js';
+}
+
+/** The answer when the engine did not style the function: declined, or `undefined` for the JavaScript pass. */
+function unstyled(options, reason) {
+  const noRoom = reason === 'ida_style_full:rc_-2' || reason === 'ida_style_full:scratch_budget';
+  if (noRoom && (options?.autoWasm || engineOnlyStyle(options))) throw new NativeStyleDeclined('arena-limit');
+  if (reason) recordFallback(reason);
+  if (engineOnlyStyle(options)) throw new NativeStyleDeclined('engine-error');
+  return undefined;
 }
 
 /**
@@ -727,8 +740,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
     return undefined;
   }
   if (!isWasmBulkMemorySupported()) {
-    recordFallback('ida_style_full:wasm_unavailable');
-    return undefined;
+    return unstyled(options, 'ida_style_full:wasm_unavailable');
   }
 
   const ex = getHexEngineExports(options);
@@ -736,8 +748,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
       typeof ex.hex_engine_scratch_alloc !== 'function' ||
       typeof ex.hex_engine_scratch_reset !== 'function' ||
       !ex.memory) {
-    recordFallback('ida_style_full:wasm_unavailable');
-    return undefined;
+    return unstyled(options, 'ida_style_full:wasm_unavailable');
   }
 
   if (!Array.isArray(lines) || lines.length === 0) return null;
@@ -824,11 +835,9 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
     premasked: false,
   });
 
-  if (res1.status === 'failed') return undefined;
+  if (res1.status === 'failed') return unstyled(options);
   if (res1.status === 'fallback') {
-    declineStyle(options, res1.reason);
-    recordFallback(res1.reason);
-    return undefined;
+    return unstyled(options, res1.reason);
   }
   if (res1.status === 'unchanged') {
     recordWasmCall('ida_style_full');
@@ -903,8 +912,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
   const openIdx = meta1.outOpenIdx;
   const closeIdx = meta1.outCloseIdx;
   if (sigIdx < 0 || openIdx <= sigIdx || closeIdx <= openIdx || closeIdx >= recs1.length) {
-    recordFallback('ida_style_full:phase_split_bounds');
-    return undefined;
+    return unstyled(options, 'ida_style_full:phase_split_bounds');
   }
 
   const prefix = recs1.slice(0, openIdx + 1);
@@ -919,8 +927,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
       const nextBody = callbacks.applyStringAt(body, options);
       if (Array.isArray(nextBody)) body = nextBody;
     } catch {
-      recordFallback('ida_style_full:stringAt_exception');
-      return undefined;
+      return unstyled(options, 'ida_style_full:stringAt_exception');
     }
   }
 
@@ -934,8 +941,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
       });
       if (Array.isArray(nextBody)) body = nextBody;
     } catch {
-      recordFallback('ida_style_full:annotateNames_exception');
-      return undefined;
+      return unstyled(options, 'ida_style_full:annotateNames_exception');
     }
   }
 
@@ -966,7 +972,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
   }
 
   const call2Flags = (baseFlags | HEX_STYLE_OPT_INPUT_PREMASKED | HEX_STYLE_OPT_HAS_BODY_INDENT) >>> 0;
-  if (isRetiredEngine(ex)) return undefined;
+  if (isRetiredEngine(ex)) return unstyled(options);
   const res2 = invokeStyleCoreOnce(ex, {
     inRecs: inRecs2,
     phaseMask: HEX_STYLE_PHASE_POST_NAMES,
@@ -985,11 +991,9 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
     premasked: true,
   });
 
-  if (res2.status === 'failed') return undefined;
+  if (res2.status === 'failed') return unstyled(options);
   if (res2.status === 'fallback') {
-    declineStyle(options, res2.reason);
-    recordFallback(res2.reason);
-    return undefined;
+    return unstyled(options, res2.reason);
   }
   if (res2.status === 'unchanged') {
     recordWasmCall('ida_style_full');

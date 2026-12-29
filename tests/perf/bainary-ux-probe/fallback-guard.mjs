@@ -18,7 +18,7 @@ export const FALLBACK_CHANNEL = 'hex-probe-fallbacks';
 export const NOT_ENGINE = /^(?:ui|app|router|session|session-persistence|delta-session|workspace|notes-idb|product-base|navigation|export-interop|viewer|panels-base|tools-base|page-inspector|class-tree|v6-workbench-bridge|assistant-host|chatgpt-[a-z-]+|gemini|planner|plugins|plugin-api-core|remote-[a-z]+|client|iframe-worker-pool|parent-worker-runtime):/i;
 /* The engine rejected a function. The screen then says so and offers Assembly;
  * the scenario fails when it shows the JavaScript renderer instead. */
-export const REFUSAL = /^decompile:wasm_status_\d+$/;
+export const REFUSAL = /^decompile:wasm_status_[34]$/;
 export const isEngineFallback = (key) => !NOT_ENGINE.test(key) && !REFUSAL.test(key);
 
 export function forbidEngineFallbacks(forbid) {

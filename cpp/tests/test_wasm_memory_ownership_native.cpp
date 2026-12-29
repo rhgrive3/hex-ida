@@ -106,7 +106,7 @@ void test_volatile_arena_invalid_slot_preserves_til() {
 void test_profile_switch_checks_capacity() {
   assert(hex_type_arena_init() == HEX_OK);
   assert(hex_get_runtime_profile() == HEX_PROFILE_MOBILE);
-  // Desktop profile requires 48 MiB, which exceeds native 8 MiB backing (and, with the decompiler reserve, the 80 MiB WASM ceiling).
+  // Desktop profile requires 48 MiB, which exceeds native 18 MiB backing (and, with the decompiler reserve, the 80 MiB WASM ceiling).
   assert(hex_set_runtime_profile(HEX_PROFILE_DESKTOP) == HEX_ERR_RESOURCE_LIMIT);
   assert(hex_get_runtime_profile() == HEX_PROFILE_MOBILE);
   std::printf("  [PASS] hex_set_runtime_profile rejects oversized tier fail-closed\n");

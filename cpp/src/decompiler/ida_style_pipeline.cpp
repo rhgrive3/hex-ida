@@ -1707,6 +1707,10 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
       if (!expand_one_liners(ctx, tmp1, tmp2)) return -HEX_ERR_OOM;
       body = tmp2;
     }
+    if (!compact_doc_if_needed(ctx, prelude, sig_rec, open_rec, body, close_rec, tail,
+                               all_input_recs, sig, renamed_float_names)) {
+      return -HEX_ERR_OOM;
+    }
     refresh_decl_flags(body, ctx.body_indent);
     {
       AVec<StyleRec> split_out{};
@@ -1926,6 +1930,10 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
           if (ctx.check_oom()) return -HEX_ERR_OOM;
         }
       }
+    }
+    if (!compact_doc_if_needed(ctx, prelude, sig_rec, open_rec, body, close_rec, tail,
+                               all_input_recs, sig, renamed_float_names)) {
+      return -HEX_ERR_OOM;
     }
     if (ctx.reexecutable() && !ctx.over_budget(body.len)) {
       run_post_alias_multi_ptr_cast(ctx, sig_rec, sig, body);

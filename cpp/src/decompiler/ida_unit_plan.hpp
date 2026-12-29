@@ -72,6 +72,27 @@ void planGlobal(Arena& a,Str text,PlanRow& out) {
   out={Global,start,a.pos-start};
 }
 
+// The statement with each `union { ... }` or `struct tag { ... }` cut to its keyword.
+Str withoutMemberLists(Arena& a,Str t) {
+  if (!contains(t,lit("union")) && !contains(t,lit("struct"))) return t;
+  const U mark=a.pos;
+  U from=0;
+  bool block=false;
+  tokens(t,block,[&](Str word,U k) {
+    if (k<from || (!eq(word,"union") && !eq(word,"struct"))) return;
+    Cursor c{t,k+word.n};
+    c.space(); c.id(); c.space();
+    if (c.at()!='{') return;
+    U end=c.i+1;
+    while (end<t.n && t.p[end]!='{' && t.p[end]!='}') ++end;
+    if (end>=t.n || t.p[end]!='}') return;
+    a.put(sub(t,from,k+word.n)); a.put("_t");
+    from=end+1;
+  });
+  a.put(sub(t,from,t.n));
+  return a.since(mark);
+}
+
 bool inspectBody(Arena& a,Row* rows,Chunk chunk,PlanRow* plan) {
   U n=chunk.close-chunk.sig+1;
   const U mark=a.pos;
@@ -119,11 +140,16 @@ bool inspectBody(Arena& a,Row* rows,Chunk chunk,PlanRow* plan) {
       }
     }
     if (open && depth+open>=2 && findChar(t,';')<t.n) {
-      U start=findChar(t,'{')+1;
-      for (U j=start;j<t.n;++j) if (t.p[j]==';') {
-        if (unitDecl(str_trim(sub(t,start,j+1)))) guard=true;
+      // REG-STYLE-INLINE-UNION (tests/style-engine-only.test.mjs):
+      // `((union { uint32_t from; float to; }){ .from = v }).to` names members.
+      const U text=a.pos;
+      Str inline_=withoutMemberLists(a,t);
+      U start=findChar(inline_,'{')+1;
+      for (U j=start;j<inline_.n;++j) if (inline_.p[j]==';') {
+        if (unitDecl(str_trim(sub(inline_,start,j+1)))) guard=true;
         start=j+1;
       }
+      a.pos=text;
     }
     if ((rows[i].flags&4) && !(decl && level==1 && open==close &&
           (!open || (!leading && findChar(t,'=')<t.n)))) {
