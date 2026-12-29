@@ -1794,3 +1794,16 @@ test('#10244 runtime goals admit stdlib and library state but exclude unrelated 
   assert.deepEqual(kept('score'), []);
   assert.deepEqual(kept('stdlib'), ['stdlib','library','runtime','engine']);
 });
+
+test('#10244 stdlib is a ranking signal without becoming a third-party SDK', async () => {
+  const { rankVendorBatch } = await import('../js/vendors.js');
+  const names = ['std::vector<int>::push_back', '__cxa_throw'];
+  assert.deepEqual(autoVendorBatch(names, null), [null, null]);
+  const hits = rankVendorBatch(names, null);
+  assert.deepEqual(hits, names.map(name => vendorOf(name, null, { ranking:true })));
+  for (const hit of hits) {
+    assert.equal(hit.kind, 'stdlib');
+    assert.equal(vendorConflicts('score', hit), true);
+    assert.equal(vendorConflicts('score', hit, 'stdlib'), false);
+  }
+});

@@ -5,7 +5,7 @@ import { bindAutoGoal, isAutoGoal } from '../goals.js';
 import { sortedWords } from './auto-structure-wasm.js';
 import { automaticWindows, referenceSpans } from './auto-rank-bounds.js';
 import { automaticLookups } from './auto-rank-lookup.js';
-import { autoVendorBatch } from '../vendors.js';
+import { rankVendorBatch } from '../vendors.js';
 import { presetScopeLexicon } from '../purpose-scope.js';
 import { scanLexicon } from './auto-rank-text.js';
 import { PRESET_IDS, matchGoalsSteps } from './auto-rank-presets.js';
@@ -39,7 +39,7 @@ function vendorLookup(learned, mode) {
   function load(values) {
     const names = [...new Set(values)].filter(v => !cache.has(v));
     if (!names.length) return;
-    const hits = autoVendorBatch(names, learned, mode);
+    const hits = rankVendorBatch(names, learned, mode);
     names.forEach((name,i) => cache.set(name, hits[i]));
   }
   return Object.assign(name => cache.get(name), { load });

@@ -61,7 +61,7 @@ import {
   parseDeltaJson,
 } from './cache/delta-session.js';
 import { attachV6Workbench, formatStagedAutoAnalysisStatus } from './ui/v6-workbench-bridge.js';
-import { analyzeForNavigation, installFunctionAnalysisPresentation } from './ui/function-analysis-presentation.js';
+import { observeNavigationAnalysis, installFunctionAnalysisPresentation } from './ui/function-analysis-presentation.js';
 import { isStrippedFunctionName, normalizeVaHex } from './analysis/common/v6-auto-contracts.js';
 import { libraryClassesOf } from './vendors.js';
 import { recordFallback } from './core/wasm-telemetry.js';
@@ -5844,7 +5844,7 @@ export class App {
       });
     }
     // 関数を開いた「そのとき」だけ意味解析を走らせる（描画とは別の流れ）
-    analyzeForNavigation(this, addr);
+    observeNavigationAnalysis(this.analyzeFunctionAt(addr));
   }
 
   /** 名前から探して移動する（サンプルの案内などで使う）。 */

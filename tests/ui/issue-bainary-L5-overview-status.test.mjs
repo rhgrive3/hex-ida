@@ -266,8 +266,7 @@ test('REG-RESULT-COUNT a missing region size leaves the total unknown, including
 });
 
 test('#10239 fire-and-forget navigation consumes a stale analysis rejection', async () => {
-  const { analyzeForNavigation } = await import('../../js/ui/function-analysis-presentation.js');
-  const { installFunctionAnalysisPresentation } = await import('../../js/ui/function-analysis-presentation.js');
+  const { observeNavigationAnalysis, installFunctionAnalysisPresentation } = await import('../../js/ui/function-analysis-presentation.js');
   const { promise, resolve } = Promise.withResolvers();
   let started = false;
   const app = {
@@ -275,7 +274,7 @@ test('#10239 fire-and-forget navigation consumes a stale analysis rejection', as
     analyzeFunctionAt() { started = true; return promise; },
   };
   installFunctionAnalysisPresentation(app);
-  analyzeForNavigation(app, 0n);
+  observeNavigationAnalysis(app.analyzeFunctionAt(0n));
   assert.equal(started,true);
   app.backend.gen++;
   resolve(null);

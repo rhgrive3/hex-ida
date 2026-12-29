@@ -291,8 +291,8 @@ export function decorateFunctionAnalysisForUi(result, opts = {}) {
 
 // #10239: navigation is fire-and-forget, but callers awaiting analysis
 // still need the stale rejection (issue-bainary-L5-overview-status).
-export function analyzeForNavigation(app, address) {
-  Promise.resolve(app.analyzeFunctionAt(address)).catch(error => {
+export function observeNavigationAnalysis(analysis) {
+  Promise.resolve(analysis).catch(error => {
     if (error?.name !== 'AnalysisSnapshotStaleError' && error?.name !== 'AbortError') {
       console.error('Function navigation failed', error);
     }
